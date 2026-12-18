@@ -58,53 +58,108 @@ impl Scan {
         const LO: u64 = 0x0101_0101_0101_0101;
         const HI: u64 = 0x8080_8080_8080_8080;
         #[inline(always)]
-        fn has_0f(word: &[u8]) -> u64 {
+        fn has_0f(bytes: &[u8], at: usize) -> u64 {
             let w = u64::from_le_bytes([
-                word[0], word[1], word[2], word[3],
-                word[4], word[5], word[6], word[7],
+                bytes[at],
+                bytes[at + 1],
+                bytes[at + 2],
+                bytes[at + 3],
+                bytes[at + 4],
+                bytes[at + 5],
+                bytes[at + 6],
+                bytes[at + 7],
             ]) ^ MASK0F;
             w.wrapping_sub(LO) & !w & HI
         }
-        let mut i = 0;
-        while i < bytes.len() {
-            // Every refused instruction starts with 0x0F: words holding none, after
-            // history holding none, are skipped whole (a launch scans megabytes).
-            if self.history[0] != 0x0F && self.history[1] != 0x0F {
-                let from = i;
-                while i + 32 <= bytes.len() {
-                    let m = has_0f(&bytes[i..i + 8])
-                        | has_0f(&bytes[i + 8..i + 16])
-                        | has_0f(&bytes[i + 16..i + 24])
-                        | has_0f(&bytes[i + 24..i + 32]);
-                    if m != 0 { break; }
-                    i += 32;
+        #[inline(always)]
+        fn check_mask(bytes: &[u8], base: usize, mut mask: u64) -> Option<usize> {
+            while mask != 0 {
+                // Lowest set bit is at 8*k + 7 for the first 0x0F lane in little-endian order.
+                // Note: a 0x0F lane can borrow into an immediately following 0x0E lane (0x01 after XOR),
+                // so verify `bytes[pos] == 0x0F` on each candidate lane.
+                let k = (mask.trailing_zeros() >> 3) as usize;
+                let pos = base + k;
+                if bytes[pos] == 0x0F && refused(bytes[pos + 1], bytes[pos + 2]) {
+                    return Some(pos);
                 }
-                while i + 8 <= bytes.len() {
-                    let m = has_0f(&bytes[i..i + 8]);
-                    if m != 0 {
-                        // First 0x0F in little-endian word: lowest set bit is at 8*k + 7.
-                        i += (m.trailing_zeros() >> 3) as usize;
-                        break;
-                    }
-                    i += 8;
-                }
-                if i > from {
-                    let delta = i - from;
-                    self.history = if delta >= 2 {
-                        [bytes[i - 2], bytes[i - 1]]
-                    } else {
-                        [self.history[1], bytes[i - 1]]
-                    };
-                    self.seen += delta as u64;
-                    if i == bytes.len() { break; }
-                }
+                mask &= mask - 1;
             }
-            let b = bytes[i];
-            i += 1;
+            None
+        }
+
+        let prime_bias = if primed { 2i64 } else { 0i64 };
+        let len = bytes.len();
+
+        // Pure-integer SWAR 64-bit fast-path (zero FPU/SSE/AVX; safe in Ring 0).
+        // When len >= 10, every byte in a full 8-byte word at `i` (with `i + 10 <= len`)
+        // has its two lookahead bytes `i + k + 1` and `i + k + 2` in-bounds, so any 0x0F
+        // lane is verified inline from the bitmask without falling back to scalar or
+        // recomputing `has_0f`.
+        if len >= 10 {
+            let base_seen = self.seen as i64 - prime_bias;
+            if self.seen >= 2 && self.history[0] == 0x0F && refused(self.history[1], bytes[0]) {
+                return Some(base_seen - 2);
+            }
+            if self.seen >= 1 && self.history[1] == 0x0F && refused(bytes[0], bytes[1]) {
+                return Some(base_seen - 1);
+            }
+
+            let mut i = 0usize;
+            while i + 34 <= len {
+                let m0 = has_0f(bytes, i);
+                let m1 = has_0f(bytes, i + 8);
+                let m2 = has_0f(bytes, i + 16);
+                let m3 = has_0f(bytes, i + 24);
+                if (m0 | m1 | m2 | m3) != 0 {
+                    if m0 != 0 {
+                        if let Some(pos) = check_mask(bytes, i, m0) {
+                            return Some(base_seen + pos as i64);
+                        }
+                    }
+                    if m1 != 0 {
+                        if let Some(pos) = check_mask(bytes, i + 8, m1) {
+                            return Some(base_seen + pos as i64);
+                        }
+                    }
+                    if m2 != 0 {
+                        if let Some(pos) = check_mask(bytes, i + 16, m2) {
+                            return Some(base_seen + pos as i64);
+                        }
+                    }
+                    if m3 != 0 {
+                        if let Some(pos) = check_mask(bytes, i + 24, m3) {
+                            return Some(base_seen + pos as i64);
+                        }
+                    }
+                }
+                i += 32;
+            }
+            while i + 10 <= len {
+                let m = has_0f(bytes, i);
+                if m != 0 {
+                    if let Some(pos) = check_mask(bytes, i, m) {
+                        return Some(base_seen + pos as i64);
+                    }
+                }
+                i += 8;
+            }
+            while i + 2 < len {
+                if bytes[i] == 0x0F && refused(bytes[i + 1], bytes[i + 2]) {
+                    return Some(base_seen + i as i64);
+                }
+                i += 1;
+            }
+            self.history = [bytes[len - 2], bytes[len - 1]];
+            self.seen += len as u64;
+            return None;
+        }
+
+        // Scalar tail for short slices (< 10 bytes).
+        for &b in bytes {
             let [h0, h1] = self.history;
             if self.seen >= 2 && h0 == 0x0F && refused(h1, b) {
                 let start = self.seen as i64 - 2;
-                return Some(if primed { start - 2 } else { start });
+                return Some(start - prime_bias);
             }
             self.history = [h1, b];
             self.seen += 1;

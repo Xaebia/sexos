@@ -63,11 +63,16 @@ impl Frame{
   if port>config.source_base{Some((port-config.source_base)as u32)}else{None}
  }
 }
-struct Adapter{rx:alloc::collections::VecDeque<Frame>,tx:alloc::collections::VecDeque<Frame>,capacity:usize}
+struct Adapter{rx:alloc::collections::VecDeque<Frame>,tx:alloc::collections::VecDeque<Frame>,capacity:usize,
+    /// Times the stack could not take a received frame because the TX queue was full (diagnostics).
+    rx_held:u64,
+    /// Diagnostics for `[net.engine]`: frames into and out of the stack, and the deepest
+    /// each queue got since the last report.
+    rx_in:u64,tx_out:u64,rx_peak:usize,tx_peak:usize}
 impl Adapter{
     fn new(capacity:usize)->Self{
         let cap=capacity.clamp(1,ADAPTER_MAX_BURST);
-        Self{rx:alloc::collections::VecDeque::with_capacity(cap),tx:alloc::collections::VecDeque::with_capacity(cap),capacity:cap}
+        Self{rx:alloc::collections::VecDeque::with_capacity(cap),tx:alloc::collections::VecDeque::with_capacity(cap),capacity:cap,rx_held:0,rx_in:0,tx_out:0,rx_peak:0,tx_peak:0}
     }
     fn capacity(&self)->usize{self.capacity}
     fn set_capacity(&mut self,capacity:usize){
@@ -84,7 +89,7 @@ impl Adapter{
         if self.rx_is_full(){return Err(Error::Busy);}
         self.rx.push_back(frame);Ok(())
     }
-    fn pop_tx(&mut self)->Option<Frame>{self.tx.pop_front()}
+    fn pop_tx(&mut self)->Option<Frame>{let f=self.tx.pop_front();if f.is_some(){self.tx_out+=1;}f}
     fn has_tx(&self)->bool{!self.tx.is_empty()}
     fn retain_tx<F:FnMut(&Frame)->bool>(&mut self,f:F){self.tx.retain(f);}
     fn clear(&mut self){self.rx.clear();self.tx.clear();}
@@ -105,8 +110,13 @@ impl Device for Adapter{
     type RxToken<'a>=Receive where Self:'a;
     type TxToken<'a>=Transmit<'a> where Self:'a;
     fn receive(&mut self,_:Instant)->Option<(Receive,Transmit<'_>)>{
-        if self.tx.len()>=self.capacity{return None;}
-        Some((Receive(self.rx.pop_front()?),Transmit(&mut self.tx,self.capacity)))
+        // A received frame may still be taken while the TX queue is full, up to twice
+        // its capacity: its reply is at most an ACK, and refusing it would also hold back
+        // the ACKs that free the send window while the link's TX ring is busy.
+        self.tx_peak=self.tx_peak.max(self.tx.len());self.rx_peak=self.rx_peak.max(self.rx.len());
+        if self.tx.len()>=self.capacity*2{if !self.rx.is_empty(){self.rx_held+=1;}return None;}
+        let frame=self.rx.pop_front()?;self.rx_in+=1;
+        Some((Receive(frame),Transmit(&mut self.tx,self.capacity*2)))
     }
     fn transmit(&mut self,_:Instant)->Option<Transmit<'_>>{
         if self.tx.len()>=self.capacity{None}else{Some(Transmit(&mut self.tx,self.capacity))}
@@ -200,6 +210,21 @@ impl Address{
 }
 /// What a lookup in both families found.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub struct Answers{pub v6:Option<[u8;16]>,pub v4:Option<[u8;4]>}
+impl Answers {
+    fn ordered(self, source6: Option<[u8; 16]>, routed4: bool) -> [Option<Address>; 2] {
+        let v4 = self.v4.map(Address::V4);
+        let v6 = self.v6.map(Address::V6);
+        // A site-local SLAAC prefix alone does not give a host a global IPv6
+        // source. Keep the AAAA answer as a fallback for translated networks.
+        let site_local = |a: [u8; 16]| a[0] == 0xfe && a[1] & 0xc0 == 0xc0;
+        let global_destination = self.v6.is_some_and(|a| a[0] & 0xe0 == 0x20);
+        if routed4 && source6.is_some_and(site_local) && global_destination {
+            [v4, v6]
+        } else {
+            [v6, v4]
+        }
+    }
+}
 /// After the first family's answer, how long to wait for the other's (RFC 8305's
 /// resolution delay).
 pub const RESOLUTION_DELAY_MS:u64=50;
@@ -307,6 +332,10 @@ impl<'a> Engine<'a>{
     pub fn open_addresses(&self)->alloc::vec::Vec<(Address,u8)>{
         let leased=self.open_lease().is_some();
         self.iface.ip_addrs().iter().filter(|c|leased||matches!(c,IpCidr::Ipv6(_))).map(|c|(Address::of(c.address()),c.prefix_len())).collect()
+    }
+    pub fn open_answer_order(&self, answers: Answers) -> impl Iterator<Item = Address> {
+        let routed4 = self.open_lease().and_then(|lease| lease.gateway).is_some();
+        answers.ordered(self.open_global6(), routed4).into_iter().flatten()
     }
     pub fn open_lease(&self)->Option<Lease>{self.open.as_ref()?.lease}
     /// Open-internet flows made so far.
@@ -578,6 +607,22 @@ impl<'a> Engine<'a>{
             _=>OpenState::Closed,
         }
     }
+    /// Why flow `flow` is no longer open, for the record: "reset" (the peer's RST),
+    /// "timeout" (closed with its peer still set: 30 s with nothing from the peer, or a
+    /// local abort), "fin" (the peer closed its side), or None while open; then its
+    /// unsent and unread bytes, the TX frame queue and its capacity, and how often a
+    /// received frame waited because that queue was full.
+    pub fn open_close_detail(&self,flow:usize)->Option<(&'static str,usize,usize,usize,usize,u64)>{
+        let h=self.tcp_handle(flow).ok()?;
+        let f=self.flows.get::<tcp::Socket>(h);
+        let why=match f.state(){
+            State::Closed if f.remote_endpoint().is_none()=>"reset",
+            State::Closed=>"timeout",
+            State::CloseWait|State::LastAck|State::Closing|State::TimeWait=>"fin",
+            _=>return None,
+        };
+        Some((why,f.send_queue(),f.recv_queue(),self.adapter.tx_len(),self.adapter.capacity(),self.adapter.rx_held))
+    }
     pub fn open_send(&mut self,flow:usize,bytes:&[u8])->Result<usize,Error>{
         let flow=self.flows.get_mut::<tcp::Socket>(self.tcp_handle(flow)?);
         // A flow the peer or we closed takes nothing more: say so, rather than 0 forever.
@@ -702,6 +747,12 @@ impl<'a> Engine<'a>{
     pub fn set_burst_capacity(&mut self,capacity:usize){self.adapter.set_capacity(capacity);}
     pub fn rx_queued(&self)->usize{self.adapter.rx_len()}
     pub fn tx_queued(&self)->usize{self.adapter.tx_len()}
+    /// For `[net.engine]`: (frames into the stack, frames out of it, received frames
+    /// held for TX room, deepest RX queue, deepest TX queue, capacity). The peaks
+    /// restart after each call.
+    pub fn engine_report(&mut self)->(u64,u64,u64,usize,usize,usize){
+        let a=&mut self.adapter;let r=(a.rx_in,a.tx_out,a.rx_held,a.rx_peak,a.tx_peak,a.capacity);a.rx_peak=0;a.tx_peak=0;r
+    }
     pub fn submit_frame(&mut self,bytes:&[u8])->Result<(),Error>{
         if self.stopped{return Err(Error::Stopped);}if self.adapter.rx_is_full(){return Err(Error::Busy);}
         if !(14..=MAX_FRAME).contains(&bytes.len()){return Err(Error::Length);}

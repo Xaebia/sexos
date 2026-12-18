@@ -16,6 +16,20 @@ static INTERACTION_LOG_BUDGET: core::sync::atomic::AtomicU32 =
 /// for deterministic focus-tracking in synthetic proofs.
 /// On success, also emits budgeted [shell.selected.options] marker
 /// with the selected frame/surface and computed options mask.
+/// A right-button press on a window's content focuses that window first, as a
+/// left click does, so the field under the pointer takes the keys that follow
+/// its context menu (Cut/Paste, or typing after the menu closes).
+pub(crate) unsafe fn right_press_focus(button: u8, pressed: bool) {
+    if button != 2 || !pressed { return; }
+    // A panel item with a menu opens it on a right press too.
+    if crate::tray_items_glue::right_press(POINTER_X, POINTER_Y) { return; }
+    if let HitTarget::Surface(sid) = hit_test_at(POINTER_X, POINTER_Y) {
+        if sid != FOCUSED_SURFACE_ID && surface_is_alive(sid) {
+            let ok = try_set_focus(sid);
+            sex_pdx::serial_record!("[shell.click_focus.right] id={} ok={}", sid, ok as u8);
+        }
+    }
+}
 pub(crate) unsafe fn try_set_focus(sid: u64) -> bool {
     try_set_focus_inner(sid,true)
 }
@@ -117,26 +131,6 @@ pub(crate) unsafe fn try_set_focus_inner(sid: u64,refresh_children:bool) -> bool
     if SURFACE_ID_LIFETIME_INPUT_SAFETY_PROOF_ENABLED {
         surface_input_lifetime_mark_focus_live(sid, 1, 1);
         surface_input_lifetime_try_done();
-    }
-    if VISIBLE_FOCUS_TOPBAR_PROOF_ENABLED {
-        let new_frame = frame_for_surface(sid).unwrap_or(0);
-        let old_frame = frame_for_surface(old_focus).unwrap_or(0);
-        let active_scene: u8 = if new_frame != 0 {
-            let mut in_active = false;
-            for f in FRAMES.iter() {
-                if let Some(frame) = f {
-                    if frame.frame_id == new_frame && frame.scene_id == ACTIVE_SCENE_IDX {
-                        in_active = true; break;
-                    }
-                }
-            }
-            in_active as u8
-        } else { 0u8 };
-        serial_println!("[shell.focus.visible] old={} new={} frame={} sid={} active={} reason=focus_set",
-            old_focus, sid, new_frame, sid, active_scene);
-        if new_frame != 0 {
-            emit_chrome_diagnostics(new_frame, "focus_set");
-        }
     }
     pdx_call(SLOT_DISPLAY, 0xED, sid, 0, 0);
     // Selected window options: frame, surface, and computed mask.

@@ -26,7 +26,7 @@ menu_drop = []
 budget_mib = 1024
 
 [edition.ultralight]
-name = "Ultralight"
+name = "Lite"
 summary = "The same desktop with a small app set, for old and low-memory machines"
 channel = "ultralight"
 bootable = true
@@ -43,10 +43,14 @@ programs = [
 ]
 firmware = ["*", "-NVGSP.PAK"]
 menu_drop = ["SexOS with NVIDIA GPU"]
-budget_mib = 128
+# 128 -> 132 (2026-12-18, x17 rollup #1504): Lite measured 125.9 MiB on master
+# 42a3ab1d0 and 130.0 with the rollup. Most of the +4.1 is #1387's shared font pool,
+# which ships in firmware/fonts.pack for every edition (flagship firmware 47.2 -> 49.9),
+# plus +0.4 boot services. One build serves every edition.
+budget_mib = 132
 
 [edition.server]
-name = "Server"
+name = "Server Desktop"
 summary = "Storage, network, remote admin, VMs and model serving; boots to a console"
 channel = "server"
 # Server v1 is a console server: the desktop's boot services with no desktop apps, so
@@ -62,4 +66,7 @@ programs = [
 # Wired and virtio networks first: no Wi-Fi, sound DSP or NVIDIA firmware.
 firmware = []
 menu_drop = ["SexOS with NVIDIA GPU"]
-budget_mib = 64
+# 64 -> 68 (2026-12-17, #1315): the boot reader Kaleidoscope runs its scripts on
+# sex-js (QuickJS) instead of its own interpreter, +4.5 MiB of boot services. One
+# build serves every edition, so it cannot leave sex-js out for Server alone.
+budget_mib = 68

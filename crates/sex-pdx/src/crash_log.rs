@@ -190,11 +190,6 @@ pub struct Record {
     pub message: [u8; MESSAGE_BYTES],
 }
 
-fn fnv(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes { h ^= b as u64; h = h.wrapping_mul(0x0000_0100_0000_01b3); }
-    h
-}
 fn put(out: &mut [u8], at: usize, v: &[u8]) { out[at..at + v.len()].copy_from_slice(v); }
 fn u32_at(b: &[u8], at: usize) -> u32 { u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) }
 fn u64_at(b: &[u8], at: usize) -> u64 { u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) }
@@ -241,13 +236,13 @@ impl Record {
         let len = (self.message_len as usize).min(MESSAGE_BYTES);
         put(out, at::MESSAGE_LEN, &(len as u16).to_le_bytes());
         put(out, at::MESSAGE, &self.message[..len]);
-        let sum = fnv(&out[..at::CHECKSUM]);
+        let sum = fnv64(&out[..at::CHECKSUM]);
         put(out, at::CHECKSUM, &sum.to_le_bytes());
     }
     /// A record whose magic, kind, length and checksum all hold; anything else is not one.
     pub fn decode(b: &[u8]) -> Option<Self> {
         if b.len() < RECORD_BYTES || b[..8] != MAGIC { return None; }
-        if u64_at(b, at::CHECKSUM) != fnv(&b[..at::CHECKSUM]) { return None; }
+        if u64_at(b, at::CHECKSUM) != fnv64(&b[..at::CHECKSUM]) { return None; }
         let kind = Kind::from_u8(b[at::KIND])?;
         let len = u16::from_le_bytes([b[at::MESSAGE_LEN], b[at::MESSAGE_LEN + 1]]) as usize;
         if len > MESSAGE_BYTES { return None; }

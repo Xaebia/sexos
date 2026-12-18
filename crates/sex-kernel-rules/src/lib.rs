@@ -8,12 +8,14 @@
 //! host tests in `tests/` include these files directly and run them without one.
 #![cfg_attr(not(test), no_std)]
 
+pub mod boot_fb_inventory;
 pub mod boot_frame_reservations;
 pub mod console_font;
 pub mod fault_transaction;
 pub mod ipc_ring;
 pub mod ipc_v2;
 pub mod paging_state;
+pub mod pku_callgate_model;
 pub mod scheduler_deadline;
 pub mod scheduler_queue;
 pub mod self_wait;

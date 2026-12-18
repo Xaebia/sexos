@@ -21,6 +21,76 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'apps/spindle/src/main.rs', '2811ae055a042842c4609d02ea5a4a8e160961fb7bb649f54ed01d02e404952a'),  # merge only: the x17 tree's idle loop (tether wake_in, PR 1511) kept; the rollup's next_wait_ms loop not taken; no wait added, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', '004d3c3ee86c81a1e292d7f8a642368f773ac737d7efd6e9edfcaf72226816d2'),  # merge only: the x17 tree's loop kept as is, plus the rollup's 10 s [net.engine] report line; no wait added or changed, 2026-12-18
+
+    ('observer', 'kernel/src/app_resources.rs', '619838006bec92261fcea4daf28b116b62f1fbe4bf182e5a8712f939895fca31'),  # merge of rollup 1504 with the RTX fold: both sides' reviewed changes, no new observer path, 2026-12-18
+
+    ('timed', 'kernel/src/init.rs', 'fn-v1:63adcb843c3345307e10f18b1b940278a7bbef2f896805cf0c09412da7b1f346'),  # merge of rollup 1504 with the RTX fold: SEALED route table replaces three hand grants, GPU sweep grant loop kept; no wait added, 2026-12-18
+
+    ('observer', 'kernel/src/app_resources.rs', 'b3a941875178f967d8ab638117394d9208ce453246106a49b9f21db8446f9850'),  # watches(holder, client): a read of the watch table under the program table lock (no observer change; GPU memory loan), 2026-12-06, 2026-12-06
+    ('timed', 'kernel/src/init.rs', 'fn-v1:d84f13ac54760bebbe8a0cc21f7d8242e0cc4b1b9fc71738903fff9fdb51a9c6'),  # GPU service joins boot routes (Files firmware read) and gets a service arena; no wait change, 2026-12-10
+    ('timed', 'servers/sexnet/src/main.rs', '84f049a68599698cb5d13cc0f31b7f004913a9ddeaab22fc86b2284c34a532ff'),  # PR 1324: wired path back to master (fresh ticks per call, wired irq takes any bit); Wi-Fi sleeps unchanged, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', '0766e2014875d87c50acb6c871f87d5ab6e8322db750f345f4f143cad9bdb12b'),  # PR 1324: requests use fresh ticks after the listen and sexnet yields after each message again; waits unchanged, 2026-12-17
+
+    ('timed', 'servers/sexnet/src/main.rs', '607f3fb3ea58a819c5a9cec2f50185429b71b4b3aa64776d34f69d236d6ed349'),  # Wi-Fi idle waits 64 ticks on its own task (#1324); wired path unchanged, 2026-12-17
+
+    ('timed', 'servers/sexnet/src/main.rs', 'd5903b1da5dec900b12382eb7b452fe2e79d198de38f63ea20ab238e9b4c22bb'),  # Wi-Fi idle waits 64 ticks on its own task (#1324); wired path unchanged; network jobs no longer throttled, 2026-12-17
+
+    ('timed', 'servers/sexnet/src/main.rs', 'e9dd918a188e07b8630851af03f80b815611dbdad76b5b786125a23709afadae'),  # #1324: Wi-Fi MSI/MSI-X armed, idle sexnet sleeps 64 ms; wifi_transport keeps polling, 2026-12-17
+
+    ('timed', 'servers/sexnet/src/main.rs', '8ebbfe9214e71a9a5b6fe4bc58474caafbf1ac15380b5a417c9a1d0f133a557b'),  # PR 1324 after merge: source receipts read fresh ticks again; Wi-Fi transport joins the timed receive loop via polling; no new wait, 2026-12-12, 2026-12-12
+
+    ('timed', 'servers/sexnet/src/main.rs', '92e893950d90ef8c04163b737898a8ebed52c1718dc5608d08cf964c45abc956'),  # merge of master (wired D3hot when Wi-Fi carries IP) into Wi-Fi MSI idle #1324; irq take skips a sleeping wired card, no new wait, 2026-12-12, 2026-12-12
+
+    ('timed', 'servers/sexnet/src/main.rs', '28489b45c466eb552704e842c8231609a4902cc2c9782b305edbb9707383969d'),  # O(1) lifecycle owner lookup, cached region VA, and shared tick timestamp (two-tick fallback envelope unchanged), 2026-12-07
+
+    ('timed', 'servers/sexnet/src/main.rs', 'fb66778aeb3572287571b4639a30f57eb7ce0c168ae9f00472e5dcef7ca531df'),  # Wi-Fi MSI-X/MSI interrupt arming and 64-tick idle sleep (two-tick fallback envelope unchanged), 2026-12-07
+    ('observer', 'servers/silk-shell/src/main.rs', 'wait-v2:d51a2850b21e23655598c70aac239b3a6db6868c6e21fa73a9f71c6307d9ad1e'),  # x17 rollup: #1306 proof switch removal deletes yield spins from proof-only code; live observer path unchanged, 2026-12-17
+
+    ('timed', 'servers/sexnet/src/main.rs', 'f86928ea80829d09493729fad56d317ee4fd2dd94f2c81a46ec2ed73ede16a23'),  # x17 rollup: #1293 proof-profile removal; live wait loop unchanged, 2026-12-17
+
+    ('timed', 'apps/spindle/src/main.rs', '6e3f8d1cf5bfcff65c0e64540d809cb33b18c950a8b96cef63e6997a8e35896f'),  # x17 rollup: #1460 timed wait (sys_wait_self_ticks on the earliest deadline, wakes on any message) combined with #1301 switch removal, 2026-12-17
+
+    ('observer', 'crates/sex-pdx/src/app_catalog.rs', '3079d8432443bcd46212ae535e4fe5a83a13e06e435e6b170faceff6d58b3fcd'),  # program rows 17-32 (no observer change), 2026-12-08
+    ('timed', 'servers/sexnet/src/main.rs', 'de269b5bf9c9d256bc0151f41bb288f7a4a0b9086ba1af9a373e518b7e525101'),  # L13 merge: master's x9_dma_fast mod plus our mod hw_trace; no wait changed, 2026-12-12
+
+    ('timed', 'servers/sexnet/src/main.rs', '05daf8b203e4de60382c2cd25d6503d58a905f89c9abd43058b6fc012e390043'),  # L13 adds mod hw_trace only; no wait changed, 2026-12-10
+    ('timed', 'apps/spindle/src/main.rs', 'd07233e81608547dde4623822494a9035659d29364c4fcf479b26387dce899d8'),  # PR 1462 merged with 1460: only the tether help text differs from 1460's pinned wait loop, 2026-12-12
+
+    ('acpi', '830b1f7b748d7422beb32928c35b2177cd08c07da66c79cbbb07c0e8bdaa5c6b', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # merge of master into #1300 (Tiger Lake C-states); no new wait, 2026-12-12, 2026-12-12
+
+    ('acpi', 'f1d4db0b20e4c181b3bd2b3e72bea4244bbbda7177d8ec33bdb38ad7e8ed07a7', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi logs raw _CST entries and drops 1000us _CST filter; self-wait unchanged, 2026-12-07
+    ('acpi', 'b7c7df164903867943bd4e37e3068c7f6fafc8da4d3305af39671768518f143b', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # merge of master into #1291 (Tiger Lake C-states); no new wait, 2026-12-12, 2026-12-12
+
+    ('acpi', '743793c85941e88d60a4ecfc2d72c12085483b0bd8c59a9bc7886e93fa1a5485', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi boot-only _OSC/_PDC (0x031A) + _CST fallback; main loop self-wait unchanged, 2026-12-07
+
+    ('acpi', 'c641b035679f8cc39d958ca6d72ec38cc60d050e80d20fdc3313f300aa67d3bc', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi boot-only _OSC/_PDC + _CST fallback; main loop self-wait unchanged, 2026-12-07
+
+    ('acpi', 'cce0148487b0f240206a90c8077b75d270240cec94cbcddaa90802b6e01f19ec', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi boot-only _OSC/_PDC + _CST fallback; main loop self-wait unchanged, 2026-12-07
+
+    ('acpi', '60ef59d415591cd7bb9ad75ed3dbc89dcd37b73b9c1e631d86efa491436e5cf4', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi boot-only Tiger Lake MWAIT fallback; main loop self-wait unchanged, 2026-12-07
+
+    ('acpi', '94a8b19c94d65fbf93e4785d9d054e4aa2ad484308f635b415f2fd91d192dd0b', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi boot-only Tiger Lake MWAIT fallback; main loop self-wait unchanged, 2026-12-07
+    ('timed', 'kernel/src/init.rs', 'fn-v1:ea50813f6b29c1a070ab256a2cc966cdec52f272cdf3a7901070070ac7a4e44b'),  # three plain route grants to the network service became rows of sex_pdx::boot_routes::SEALED; no wait, park or timer line changed, 2026-12-06
+    ('observer', 'kernel/src/app_resources.rs', '04ce1d15d9d2932849776c818da8edefe94dc54e4d39b03b72bd1e38ad9970d5'),  # capture_boot_image takes the image spans from the one shared loader instead of parsing the ELF again; no wait or notice code changed, 2026-12-06
+
+    ('timed', 'servers/sexnet/src/main.rs', '5863b3647af5c1e9a1b7745eaf0d39cbf38a6ec14daeeef2216a83abd30d5311'),  # merge origin/master with [net.engine] report every 10 s and link_tx_full counter (no wait change; PR #1191), 2026-12-13
+
+    ('timed', 'servers/sexnet/src/main.rs', '31c4c02efb3e56283b382bd8ebec539de3fd593530c6a305557b17be16323e9a'),  # [net.engine] report every 10 s + link_tx_full count (no wait change; L06), 2026-12-06
+    ('timed', 'servers/sexusb/src/main.rs', '9d06b3d878101bbaedf76a4261096b51537cd36b38cbae3d028536f356c789eb'),  # interrupt-driven xHCI idle wait (sys_wait_self or 64-tick coarse poll), 2026-12-07
+    ('timed', 'kernel/src/interrupts.rs', 'fn-v1:659ba88fff99c6a94c1f8b1020af9a5bace3457193e262f039be324fb0ec74b0'),  # page_fault_handler demand-pages sexfiles program image region; wait shape unchanged, 2026-12-08
+    ('observer', 'servers/silk-shell/src/main.rs', 'wait-v2:05d0b0e3f7f2833591ff9eeef8d7feb210958631d8c27b26ac0bc902a8ba5d64'),  # full-screen pending check moved to its own yield/continue line before the idle check; same condition set, no new wait, 2026-12-10
+    ('acpi', 'fc3a6d5b44582db2bfcb9199b6af6bf6365902106f4cb7b7797a651fd58fc014', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # merge of master into quieter GPU power log; no new wait, 2026-12-11
+
+    ('acpi', 'fc3a6d5b44582db2bfcb9199b6af6bf6365902106f4cb7b7797a651fd58fc014', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # fw dump logged only on change; no new wait, 2026-12-10
+    ('timed', 'servers/sexnet/src/main.rs', 'f24b4c4fca9a81bb28b6c68b44c58305b51496fe2cac5df63377b9f9c179fe2d'),  # declare x9_dma_fast module in sexnet; receive loop and two-tick wait envelope unchanged, 2026-12-11
+
+    ('acpi', 'd86b7a0311882275476ee18f803f5bdb95ada42c8dc04b48ea839faa45f4ca74', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # power.rs adds BACKLIGHT_SET_PERCENT constant for absolute backlight percent; no wait or blocking change, 2026-12-09
+
+    ('observer', 'kernel/src/service_restart.rs', '1012a6dd88daadf52f48a92c2f087d6ba0f974612fa6300395fa9948a7d0d69b'),  # zero-skipping pristine capture and 2 MiB PT walk (no observer/locking change), 2026-12-08
     ('timed', 'servers/sexnet/src/main.rs', '28846127f1d3e1a5993a30915ccff50b6b0f73834e8892b30bd1df51d8cc6046'),  # put wired PCI NIC into D3hot when Wi-Fi takes IP transport and restore D0 on drop; receive loop and two-tick envelope unchanged (#1335), 2026-12-08
 
     ('acpi', 'd86b7a0311882275476ee18f803f5bdb95ada42c8dc04b48ea839faa45f4ca74', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # merge of master (A14 s2idle) into the hybrid graphics broker; no new blocking wait, 2026-12-06
@@ -28,10 +98,23 @@ PINS = (
     ('acpi', '828d144dfaa844c585829e2ef9741a786695c6c32d1544dce3c8e24c01fd8fa2', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # sexacpi polls GPE0 status and runs the firmware's \_GPE._L0F for GPE 0x0f (HDMI hot-plug); no new blocking wait, 2026-12-06
 
     ('acpi', 'db812bf767b78ad6abbaae3f2b686457b634ec77b60afdab022c243d930bd691', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # RTX hybrid graphics H1: broker wakes PD 53 after power-on and asks it to release before a cut, waiting for its answer (64-tick main loop wait unchanged), 2026-12-06
+    ('timed', 'apps/spindle/src/main.rs', '764688aa4d8f1ab3431ee1d8575831b34fd694b49ac0b37e47110638f4a42a29'),  # Pass cached loop tick to TETHER.receive; bounded sys_wait_self_ticks(1..=64) wait loop unchanged, 2026-12-07
+
+    ('timed', 'apps/spindle/src/main.rs', 'f005173b49f0e553d51d9b11cbf61ce979ca1d76925058c6ff53c622df1560d7'),  # Main loop sleeps via bounded sys_wait_self_ticks(1..=64) computed from earliest subsystem timer and wakes immediately on any incoming PDX message, 2026-12-07
+
+    ('timed', 'apps/spindle/src/main.rs', '2732ab771350b7fba1b396d809b1241de32fccd0b82f738115b6c77f9c535634'),  # Idle tether/recorder loop sleeps via bounded sys_wait_self_ticks(10) (keeping TETHER.in_call() on fast path) and wakes immediately on any incoming PDX message, 2026-12-07
+
+    ('timed', 'apps/spindle/src/main.rs', 'bf930e96656c92a84e5871b5ac8d2cad77d78ae7b3c427cbe8a98a0a7be08a79'),  # Idle tether/recorder loop sleeps via bounded sys_wait_self_ticks(10) and wakes immediately on any incoming PDX message, 2026-12-07
+    ('observer', 'servers/silk-shell/src/main.rs', 'wait-v2:ff2aeddd212dcab5441d148dc5a8192b64135bcdedac9abf016ef108b589be49'),  # Retired 25 zero-ref proof switches (batch 1g); main event loop and observer waits unchanged, 2026-12-07
+    ('timed', 'servers/sexnet/src/main.rs', 'bc6b4554c2fb6b28191e5bcb50156eb133e1dffcd1ca653d26204f5a4df1e791'),  # Retired dead SEXNET_PROOF_PROFILE_ENABLED block and helpers (archived at archive/sexnet-proof-profile-2026-12-07); live sex_net::Engine receive loop and two-tick envelope unchanged, 2026-12-07
 
     ('acpi', '13b46d9af778b297818672a6dcc818fd3a58972494a8e3010e9719b8b388eba2', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # AMD s2idle (#1163) merged with dGPU lease handover; wait loop unchanged, 2026-12-06
 
     ('acpi', '141d89ec80747f965a056fcb768de6bf6a88ba48f76f9cfc4dfb8839d9e1c87f', 'd2aa4655ffa8ed42085f5b42b927b7dd2e7b4d1d711bc88fb63659efa57f06e4'),  # AMD s2idle path in amd.rs + laptop::lps0 split; sexacpi wait loop unchanged, 2026-12-06
+    ('observer', 'kernel/src/crash_log.rs', '67b6675b3f60e0092dce27ca40648716efb8d0da63dd0cc075729328d6ccb97b'),  # Crash record ring and pstore observer; deduplicated fnv64 and OP_LOG_HEAD/OP_LOG_TAIL, no self-wait logic, 2026-12-07
+
+    ('observer', 'crates/sex-pdx/src/crash_log.rs', '9ea798ee7c50826370c718b5d480496f155db01ca43ee57eec5305574c7b7f7f'),  # Pure wire/checksum definitions; deduplicated fnv() into fnv64(), no self-wait logic, 2026-12-07
+
     ('acpi', '8f846ae8af830a680f6134d961be167240561a1343a1bddc3eda6d136ac49cb9', 'a4b0dae71dae0a8c6668e11daf8f888fe21929421390f9fb63b30358e22badea'),  # RTX hybrid graphics: sexacpi skips driver-held GPUs at boot, QEMU gate loop waits for the lease hand-over (64-tick wait unchanged), 2026-12-06
 
     ('observer', 'kernel/src/service_restart.rs', 'cb4ebb5c3e5b78731be650d85d8b04d5a87025459126eaa85457c589a7ddcd65'),  # a dead holder's hand-over leases park (lease_handover::holder_died; no observer change), 2026-12-06
@@ -166,6 +249,7 @@ PINS = (
     ('timed', 'kernel/src/scheduler.rs', '25c0bc835f30039f947f28bc79ed567e1c742e17ea3c9a8e0663b5f502c9d642'),  # per-task self-wait sampling (task_count), 2026-11-17
 
     ('timed', 'crates/sex-kernel-rules/src/self_wait.rs', '0e7b60adbce245427e67bf1bb0ba20ddb929c304efbad13ce078fa79e43e4eaf'),
+    ('timed', 'crates/sex-kernel-rules/src/self_wait.rs', '68160593c00b39ab7df45ad3d4623c090c1dd16357e7723b1167b8cb3869e8ed'),  # BOOT_MAIN_CAPACITY 64 -> 128 for 61 catalog rows (no wait change), 2026-12-05
 
     ('timed', 'crates/sex-kernel-rules/src/task_ownership.rs', '57e00d7269315b5810adb7d43bcc75e92a140b6fa02b1c2dd8c15533757564f6'),
 

@@ -29,7 +29,8 @@
 //!   of a change the trace cannot vouch for.
 //!
 //! Interrupts, clock readings and DMA replies are handed out at the point of
-//! the run where they happened, counted in register reads.
+//! the run where they happened: once the register read just before them on the
+//! machine has been answered here.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -41,6 +42,9 @@ use crate::irq::Irq;
 use crate::regs::{Regs, GONE};
 use crate::trace::{self, Event, TraceSink};
 use crate::wait::Clock;
+
+/// Longest `R` run a trace may hold (a poll loop's bound, with room).
+pub const MAX_RUN: u32 = 4_000_000;
 
 /// One event of a parsed trace, owning its bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,7 +114,22 @@ impl Trace {
         let open = format!("[trace.{name}] ");
         let mut t = Trace::default();
         let mut next = 0u64;
-        for (n, line) in log.lines().enumerate() {
+        let mut seen: Vec<String> = Vec::new();
+        // Spindle's screen wraps long lines at a space and indents the rest: a
+        // trace line without its closing quote takes the indented lines back.
+        let mut lines: Vec<String> = Vec::new();
+        for l in log.lines() {
+            match lines.last_mut() {
+                Some(prev) if l.starts_with("  ") && prev.contains("[trace.") && !prev.trim_end().ends_with('"') => {
+                    let t = prev.trim_end().len();
+                    prev.truncate(t);
+                    prev.push(' ');
+                    prev.push_str(l.trim());
+                }
+                _ => lines.push(l.to_string()),
+            }
+        }
+        for (n, line) in lines.iter().enumerate() {
             let Some(at) = line.find(&open) else { continue };
             let rest = &line[at + open.len()..];
             if rest.starts_with("end=") {
@@ -121,17 +140,27 @@ impl Trace {
                 }
                 continue;
             }
+            // A cut or wrapped line (a screen echo of the log) is never whole.
+            let rest = rest.trim_end();
+            if !rest.ends_with('"') { continue; }
             let err = |what: String| ParseError { line: n + 1, what };
             let seq = rest.strip_prefix("s=").and_then(|r| r.split(' ').next()).and_then(|s| s.parse::<u64>().ok())
                 .ok_or_else(|| err("no s=".into()))?;
+            // A log that shows the same lines twice (a `hw` query echoing the
+            // boot log) repeats a line already taken: skip it.
+            // Spindle cuts echoed lines at the screen width, so an echo of a
+            // line already taken (below the next `s`, not a restart at 0) is skipped.
+            if (seq > 0 && seq < next) || (seq == 0 && seen.first().is_some_and(|l| l == rest)) { continue; }
             if seq == 0 && next != 0 {
                 // A second session of the same driver (it restarted): keep the
                 // newest whole one.
                 t = Trace::default();
                 next = 0;
+                seen.clear();
             }
             if seq != next { return Err(err(format!("line s={seq} came after s={}; {} line(s) lost", next.wrapping_sub(1) as i64, seq.saturating_sub(next)))); }
             next += 1;
+            seen.push(rest.to_string());
             let body = rest.split_once(" e=").map(|(_, e)| e.trim().trim_matches('"')).ok_or_else(|| err("no e=".into()))?;
             for ev in body.split(';') {
                 if ev.is_empty() { continue; }
@@ -146,6 +175,13 @@ impl Trace {
         let mut it = rest.split_whitespace();
         let ev = match word {
             "r" => Ev::Read(hex32(it.next())?, hex32(it.next())?),
+            "R" => {
+                let (off, val, n) = (hex32(it.next())?, hex32(it.next())?, hex32(it.next())?);
+                if n == 0 || n > MAX_RUN { return Err(format!("read run of {n} (1..={MAX_RUN})")); }
+                if it.next().is_some() { return Err("extra words".into()); }
+                self.events.extend(core::iter::repeat_n(Ev::Read(off, val), n as usize));
+                return Ok(());
+            }
             "w" => Ev::Write(hex32(it.next())?, hex32(it.next())?),
             "c" => Ev::CfgRead(hex32(it.next())?, hex32(it.next())?),
             "C" => Ev::CfgWrite(hex32(it.next())?, hex32(it.next())?),
@@ -153,7 +189,9 @@ impl Trace {
             "t" => Ev::Time(it.next().ok_or("missing time")?.parse().map_err(|_| "bad time")?),
             "d" | "d+" => {
                 let off = hex64(it.next())?;
-                let bytes = hex_bytes(it.next().unwrap_or(""))?;
+                // A wrapped hex blob comes back with a space in it.
+                let blob: String = it.by_ref().collect();
+                let bytes = hex_bytes(&blob)?;
                 if word == "d+" {
                     match self.events.last_mut() {
                         Some(Ev::Dma(start, have)) if *start + have.len() as u64 == off => { have.extend(bytes); return Ok(()); }
@@ -189,9 +227,15 @@ impl Trace {
             out.push_str(&s);
             out.push('\n');
         }
-        for e in &self.events {
-            let _ = trace::write_event(&mut out, &e.as_event());
+        let mut i = 0;
+        while i < self.events.len() {
+            let e = &self.events[i];
+            let mut n = 1;
+            if let Ev::Read(..) = e { while self.events.get(i + n) == Some(e) && n < MAX_RUN as usize { n += 1; } }
+            let ev = match (e, n) { (Ev::Read(o, v), n) if n > 1 => Event::ReadRun { off: *o, val: *v, n: n as u32 }, _ => e.as_event() };
+            let _ = trace::write_event(&mut out, &ev);
             out.push('\n');
+            i += n;
         }
         out
     }
@@ -217,6 +261,7 @@ impl Ev {
     fn from_event(e: &Event) -> Option<Ev> {
         Some(match *e {
             Event::Read { off, val } => Ev::Read(off, val),
+            Event::ReadRun { .. } => return None,
             Event::Write { off, val } => Ev::Write(off, val),
             Event::CfgRead { off, val } => Ev::CfgRead(off, val),
             Event::CfgWrite { off, val } => Ev::CfgWrite(off, val),
@@ -237,6 +282,7 @@ impl TraceSink for Trace {
         if let (Event::DmaMore { off, bytes }, Some(Ev::Dma(start, have))) = (*e, self.events.last_mut()) {
             if *start + have.len() as u64 == off { have.extend_from_slice(bytes); return; }
         }
+        if let Event::ReadRun { off, val, n } = *e { self.events.extend(core::iter::repeat_n(Ev::Read(off, val), n.min(MAX_RUN) as usize)); return; }
         if let Some(ev) = Ev::from_event(e) { self.events.push(ev); }
     }
 }
@@ -251,17 +297,25 @@ enum Sp { M, C }
 #[derive(Default)]
 struct Answers { queue: VecDeque<u32>, last: Option<u32> }
 
+/// When an interrupt, clock reading or DMA reply of the recording comes due:
+/// once the register read just before it has been answered (its `k`th read of
+/// that register), so a driver that polls other registers more or less often
+/// than on the machine still gets it at the same point of its own work.
+/// `seq` keeps recording order among things due together.
+#[derive(Clone, Copy, Debug)]
+struct Gate { key: Option<(Sp, u32)>, k: usize, seq: usize }
+
 struct State {
     events: Vec<Ev>,
     mode: Mode,
     cursor: usize,
     reads: HashMap<(Sp, u32), Answers>,
     seen_writes: HashMap<(Sp, u32), Vec<u32>>,
-    /// (reads before it, bits)
-    irqs: VecDeque<(usize, u64)>,
-    /// (reads before it, ms)
-    times: Vec<(usize, u64)>,
-    dma: HashMap<u64, VecDeque<(usize, Vec<u8>)>>,
+    irqs: VecDeque<(Gate, u64)>,
+    times: Vec<(Gate, u64)>,
+    dma: HashMap<u64, VecDeque<(Gate, Vec<u8>)>>,
+    /// Recorded reads answered so far, per register.
+    served_by: HashMap<(Sp, u32), usize>,
     served: usize,
     extra_ms: u64,
     report: Report,
@@ -317,19 +371,26 @@ impl State {
     fn new(trace: &Trace, mode: Mode) -> State {
         let mut s = State {
             events: trace.events.clone(), mode, cursor: 0, reads: HashMap::new(), seen_writes: HashMap::new(),
-            irqs: VecDeque::new(), times: Vec::new(), dma: HashMap::new(), served: 0, extra_ms: 0,
+            irqs: VecDeque::new(), times: Vec::new(), dma: HashMap::new(), served_by: HashMap::new(), served: 0, extra_ms: 0,
             report: Report { strict: mode == Mode::Strict, events: trace.events.len(), ..Report::default() },
         };
         let mut reads = 0usize;
-        for e in &trace.events {
+        let mut gate = Gate { key: None, k: 0, seq: 0 };
+        for (seq, e) in trace.events.iter().enumerate() {
+            gate.seq = seq;
             match e {
-                Ev::Read(o, v) => { s.reads.entry((Sp::M, *o)).or_default().queue.push_back(*v); reads += 1; }
-                Ev::CfgRead(o, v) => { s.reads.entry((Sp::C, *o)).or_default().queue.push_back(*v); reads += 1; }
+                Ev::Read(o, v) | Ev::CfgRead(o, v) => {
+                    let key = (if matches!(e, Ev::Read(..)) { Sp::M } else { Sp::C }, *o);
+                    let a = s.reads.entry(key).or_default();
+                    a.queue.push_back(*v);
+                    gate = Gate { key: Some(key), k: a.queue.len(), seq };
+                    reads += 1;
+                }
                 Ev::Write(o, v) => s.seen_writes.entry((Sp::M, *o)).or_default().push(*v),
                 Ev::CfgWrite(o, v) => s.seen_writes.entry((Sp::C, *o)).or_default().push(*v),
-                Ev::Irq(b) => s.irqs.push_back((reads, *b)),
-                Ev::Time(t) => s.times.push((reads, *t)),
-                Ev::Dma(o, b) => s.dma.entry(*o).or_default().push_back((reads, b.clone())),
+                Ev::Irq(b) => s.irqs.push_back((gate, *b)),
+                Ev::Time(t) => s.times.push((gate, *t)),
+                Ev::Dma(o, b) => s.dma.entry(*o).or_default().push_back((gate, b.clone())),
                 Ev::Mark(_) => {}
             }
         }
@@ -377,7 +438,13 @@ impl State {
             return GONE;
         };
         match a.queue.pop_front() {
-            Some(v) => { a.last = Some(v); self.served += 1; self.report.reads_served += 1; v }
+            Some(v) => {
+                a.last = Some(v);
+                self.served += 1;
+                *self.served_by.entry((sp, off)).or_default() += 1;
+                self.report.reads_served += 1;
+                v
+            }
             None => {
                 self.report.reads_beyond += 1;
                 // Past the recording on this register, time moves on its own so
@@ -400,16 +467,20 @@ impl State {
 
     fn take_irq(&mut self) -> u64 {
         let mut bits = 0;
-        while let Some(&(at, b)) = self.irqs.front() {
-            if at > self.served { break; }
+        while let Some(&(g, b)) = self.irqs.front() {
+            if !self.due(g) { break; }
             bits |= b;
             self.irqs.pop_front();
         }
         bits
     }
 
+    fn due(&self, g: Gate) -> bool {
+        g.key.is_none_or(|k| self.served_by.get(&k).copied().unwrap_or(0) >= g.k)
+    }
+
     fn now(&self) -> u64 {
-        let i = self.times.partition_point(|&(at, _)| at <= self.served);
+        let i = self.times.iter().take_while(|&&(g, _)| self.due(g)).count();
         let base = if i == 0 { self.times.first().map_or(0, |t| t.1) } else { self.times[i - 1].1 };
         base + self.extra_ms
     }
@@ -417,13 +488,28 @@ impl State {
     fn sleep(&mut self, ms: u64) {
         // While the recording still has clock readings ahead, time follows it;
         // past them, a sleep moves the clock.
-        let ahead = self.times.last().is_some_and(|&(at, _)| at > self.served);
+        let ahead = self.times.last().is_some_and(|&(g, _)| !self.due(g));
         if !ahead { self.extra_ms += ms.max(1); }
     }
 
+    fn dma_due(&mut self) -> Vec<(u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        let offs: Vec<u64> = self.dma.keys().copied().collect();
+        for off in offs {
+            while let Some(&(g, _)) = self.dma[&off].front() {
+                if !self.due(g) { break; }
+                let (g, b) = self.dma.get_mut(&off).unwrap().pop_front().unwrap();
+                out.push((g.seq, off, b));
+            }
+        }
+        out.sort_by_key(|&(at, off, _)| (at, off));
+        out.into_iter().map(|(_, off, b)| (off, b)).collect()
+    }
+
     fn dma(&mut self, off: u64) -> Option<Vec<u8>> {
-        let q = self.dma.get_mut(&off)?;
-        match q.front() { Some(&(at, _)) if at <= self.served => q.pop_front().map(|(_, b)| b), _ => None }
+        let g = self.dma.get(&off)?.front()?.0;
+        if !self.due(g) { return None; }
+        self.dma.get_mut(&off)?.pop_front().map(|(_, b)| b)
     }
 }
 
@@ -444,6 +530,10 @@ impl Player {
     /// The bytes the device had left in DMA memory at `off` by this point of the
     /// run, if the recording has a reply there (each reply is handed out once).
     pub fn dma(&self, off: u64) -> Option<Vec<u8>> { self.st.borrow_mut().dma(off) }
+    /// Every DMA reply due by this point of the run, oldest first, each handed
+    /// out once: for drivers that read DMA memory through pointers, copy these
+    /// into the host's pool after each register read (a ring the device fills).
+    pub fn dma_due(&self) -> Vec<(u64, Vec<u8>)> { self.st.borrow_mut().dma_due() }
     /// The report so far (recorded reads never asked for count as unused).
     pub fn report(&self) -> Report {
         let st = self.st.borrow();

@@ -33,6 +33,7 @@
 //! the caller has made visible to the GPU (DMA), so the same code runs in the
 //! `sexgpu-nv` service and against a simulated GPU in the host tests. No heap.
 #![no_std]
+extern crate alloc;
 
 pub mod bar2;
 pub mod boot;
@@ -64,6 +65,7 @@ pub mod external_vas;
 pub mod falcon;
 pub mod fifo;
 pub mod fw;
+pub mod gpudirect_compute;
 pub mod gr_context;
 pub mod gr_channel_context;
 pub mod gr_child_dma;
@@ -80,6 +82,7 @@ pub mod interrupts;
 pub mod layout;
 pub mod libos;
 pub mod msgq;
+pub mod nvdec;
 pub mod nvk_queue;
 pub mod memory_list;
 pub mod pack;
@@ -91,6 +94,9 @@ pub mod regs;
 pub mod retirement_gate;
 pub mod rm;
 pub mod rm_tree;
+pub mod program_slot;
+pub mod program_vram;
+pub mod vas_map;
 pub mod reserved_pdes;
 pub mod r535_vas;
 pub mod rm_vram;
@@ -106,6 +112,11 @@ pub mod vbios;
 pub trait Mmio {
     fn read(&mut self, offset: u32) -> u32;
     fn write(&mut self, offset: u32, value: u32);
+    /// Write an 8-byte aligned 64-bit word (e.g. for bulk PRAMIN streaming).
+    fn write64(&mut self, offset: u32, value: u64) {
+        self.write(offset, value as u32);
+        self.write(offset + 4, (value >> 32) as u32);
+    }
     fn modify(&mut self, offset: u32, clear: u32, set: u32) -> u32 {
         let v = self.read(offset);
         self.write(offset, (v & !clear) | set);

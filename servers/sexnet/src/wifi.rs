@@ -23,10 +23,12 @@ struct Mmio { base: u64, length: u64 }
 impl csr::Registers for Mmio {
     fn read(&mut self, offset: u32) -> u32 {
         if offset % 4 != 0 || offset as u64 + 4 > self.length { return u32::MAX; }
-        unsafe { ((self.base + offset as u64) as *const u32).read_volatile() }
+        let v = unsafe { ((self.base + offset as u64) as *const u32).read_volatile() };
+        crate::hw_trace::read(offset, v)
     }
     fn write(&mut self, offset: u32, value: u32) {
         if offset % 4 != 0 || offset as u64 + 4 > self.length { return; }
+        crate::hw_trace::write(offset, value);
         unsafe { ((self.base + offset as u64) as *mut u32).write_volatile(value) }
     }
 }
@@ -55,6 +57,7 @@ impl context::DmaRead for Pool {
         core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
         // SAFETY: as in `write`.
         unsafe { volatile_copy(out.as_mut_ptr(), (self.base + offset) as *const u8, out.len()) }
+        crate::hw_trace::dma(offset, out);
     }
 }
 /// Copies `n` bytes with volatile accesses, eight at a time where both sides allow:
@@ -73,6 +76,11 @@ unsafe fn volatile_copy(dst: *mut u8, src: *const u8, n: usize) {
 
 pub struct Wifi {
     mmio: Mmio,
+    /// `wifi trace on`: record the next bring-up (crate::hw_trace).
+    trace_next: bool,
+    /// PCI device and subsystem device ids, for the trace's facts.
+    device: u16,
+    sub_device: u16,
     pool: Pool,
     bringup: Bringup,
     last: csr::Step,
@@ -125,6 +133,8 @@ pub struct Wifi {
     /// line says it: Spindle's `wifi` shows it (`wifi_status::WHY`), since the boot
     /// log may have moved past that line by the time anyone asks.
     why: Why,
+    /// True when MSI-X interrupt registers (`0x2800..`) are armed rather than legacy/MSI `CSR_INT`.
+    irq_msix: bool,
 }
 
 /// The newest failure's text, cut at `ws::WHY_BYTES`.
@@ -166,8 +176,9 @@ const SETTLE_TICKS: u64 = 10;
 const RX_FRAMES: usize = 256;
 /// The chip's .ucode, inflated from the firmware pack (the largest is 1.75 MB).
 static mut FIRMWARE: [u8; 2 << 20] = [0; 2 << 20];
-/// Stage X2: frames one block-ack session holds until the gap before them fills.
-static mut BA_SLOTS: sex_wifi::ba::Slots = sex_wifi::ba::Slots::EMPTY;
+/// Stage X2: frames the block-ack sessions hold until the gap before them fills
+/// (one window per session).
+static mut BA_SLOTS: [sex_wifi::ba::Slots; sex_wifi::ba::SESSIONS] = [sex_wifi::ba::Slots::EMPTY; sex_wifi::ba::SESSIONS];
 static mut LINK_RX: [[u8; wlink::MAX_ETHERNET]; RX_FRAMES] = [[0; wlink::MAX_ETHERNET]; RX_FRAMES];
 /// The receive queue, and what IPv4 went by (for `[wifi.link.ip]`: whether DHCP
 /// requests leave and answers come back).
@@ -353,8 +364,8 @@ impl Wifi {
         };
         sex_pdx::serial_record!("[wifi.prepared] pool={} used={} rx_pages={} bus={:#x}",
             dma.length, bringup.layout.end, context::RX_BUFFERS, bus);
-        Some(Wifi { mmio, pool, bringup, last: csr::Step::Ready, file, pnvm, hw_rev, rf_id, init: None, last_init: None, scan: None, scans: 0, enabled: true, join: None, joined_ssid: [0; 32], joined_ssid_len: 0, joined_bss: None, joined_rssi: 0, joined_channel: 0, joined_security: 0, dhcp_ip: None, assoc: None, rsna: None, password: [0; ws::PASSWORD_MAX], password_len: 0, link: None, rx: RxQueue::EMPTY, finished: false,
-            saved: None, restart_at: None, want_join: false, attempts: 0, restarts: 0, settle_until: 0, why: Why::NONE })
+        Some(Wifi { mmio, trace_next: false, device: identity.product, sub_device, pool, bringup, last: csr::Step::Ready, file, pnvm, hw_rev, rf_id, init: None, last_init: None, scan: None, scans: 0, enabled: true, join: None, joined_ssid: [0; 32], joined_ssid_len: 0, joined_bss: None, joined_rssi: 0, joined_channel: 0, joined_security: 0, dhcp_ip: None, assoc: None, rsna: None, password: [0; ws::PASSWORD_MAX], password_len: 0, link: None, rx: RxQueue::EMPTY, finished: false,
+            saved: None, restart_at: None, want_join: false, attempts: 0, restarts: 0, settle_until: 0, why: Why::NONE, irq_msix: false })
     }
 
     /// True while the chip is busy (starting, scanning, joining) or recovering.
@@ -376,13 +387,16 @@ impl Wifi {
         if self.join.is_some() { return self.advance_join(now_ticks); }
         if self.scan.is_some() { return self.advance_scan(now_ticks); }
         if self.init.is_some() { return self.advance_init(now_ticks); }
+        if crate::hw_trace::on() { crate::hw_trace::tap().time(now_ticks); }
         let more = self.bringup.advance(&mut self.mmio, &mut self.pool, now_ticks * 1000);
         let step = self.bringup.boot.step;
         if step != self.last {
             sex_pdx::serial_record!("[wifi.step] from={:?} to={:?} ticks={}", self.last, step, now_ticks);
             self.last = step;
+            if crate::hw_trace::on() { mark_step(step); }
         }
         if more { return; }
+        crate::hw_trace::finish();
         use csr::Registers;
         match (step, self.bringup.alive) {
             (csr::Step::Alive, Some(a)) => {
@@ -504,6 +518,7 @@ impl Wifi {
     /// Stops the chip and starts it again from the beginning; a scan follows its init.
     fn restart(&mut self, now_ticks: u64) {
         self.restart_at = None;
+        self.irq_msix = false;
         let stopped = csr::stop(&mut self.mmio);
         self.init = None; self.last_init = None; self.scan = None; self.join = None; self.assoc = None; self.rsna = None;
         self.link = None; self.rx = RxQueue::EMPTY; self.joined_bss = None; self.dhcp_ip = None;
@@ -512,6 +527,20 @@ impl Wifi {
         self.restarts = self.restarts.wrapping_add(1);
         let chip = self.bringup.boot.chip;
         let (base, bytes) = (self.bringup.base, self.pool.length);
+        if core::mem::take(&mut self.trace_next) {
+            // Facts the replay test needs to rebuild this bring-up on the host.
+            crate::hw_trace::start();
+            let t = crate::hw_trace::tap();
+            t.meta_hex("dev", self.device as u64);
+            t.meta_hex("sub", self.sub_device as u64);
+            t.meta_hex("rev", self.hw_rev as u64);
+            t.meta_hex("rf", self.rf_id as u64);
+            t.meta_hex("bus", base);
+            t.meta_hex("pool", bytes);
+            t.meta("fw", chip.firmware);
+            t.time(now_ticks);
+            mark_step(csr::Step::Ready);
+        }
         let prepared = Firmware::parse(self.file).ok()
             .map(|fw| Bringup::prepare(chip, &fw, &mut self.pool, base, bytes, self.hw_rev, now_ticks * 1000));
         sex_pdx::serial_record!("[wifi.restart] count={} dma_stopped={} rejoin={} attempt={} ticks={}",
@@ -596,6 +625,7 @@ impl Wifi {
         if !on {
             if !self.enabled { return; }
             self.enabled = false;
+            self.irq_msix = false;
             let _ = csr::stop(&mut self.mmio);
             self.init = None; self.last_init = None; self.scan = None;
             self.join = None; self.assoc = None; self.rsna = None;
@@ -868,6 +898,24 @@ impl Wifi {
     pub fn link_up(&self) -> bool { self.link.as_ref().is_some_and(|l| l.up()) }
     pub fn link_mac(&self) -> Option<[u8; 6]> { self.link.as_ref().map(|l| l.me()) }
     pub fn link_ready(&self) -> bool { self.link.as_ref().is_some_and(|l| l.ready()) }
+    pub fn has_rx_queued(&self) -> bool { self.rx.count > 0 }
+
+    /// Arms MSI-X (`msix = true`) or MSI (`msix = false`) interrupts on the chip.
+    pub fn arm_interrupts(&mut self, msix: bool) -> bool {
+        if msix && self.mmio.length < csr::CSR_MSIX_MIN_BAR_BYTES { return false; }
+        let ok = csr::enable_interrupts(&mut self.mmio, self.bringup.boot.chip.family, msix);
+        if ok { self.irq_msix = msix; }
+        ok
+    }
+    /// Masks and clears chip interrupts.
+    pub fn disarm_interrupts(&mut self) {
+        csr::disarm_interrupts(&mut self.mmio, self.irq_msix);
+        self.irq_msix = false;
+    }
+    /// Acknowledges pending chip interrupt causes and clears MSI-X automask.
+    pub fn acknowledge_interrupts(&mut self) {
+        let _ = csr::acknowledge_interrupts(&mut self.mmio, self.irq_msix);
+    }
     /// Logs the link's counters now (`[wifi.link.now]`, `[wifi.link.now2]`): Spindle's
     /// `wifi` shows them, since typing alone can push older lines out of the log's tail.
     pub fn log_link_now(&self) {
@@ -877,9 +925,9 @@ impl Wifi {
         let (ssn, last) = t.last.map_or((0, 0), |s| (s.ssn, s.status));
         sex_pdx::serial_record!("[wifi.link.now] up={} ready={} sent={} ok={} failed={} queued={} cur={} hw={} tail_hw={} ssn={} last={:#x} skew={} full={}",
             l.up() as u8, l.ready() as u8, l.sent, l.tx_ok, l.tx_failed, t.queued, t.cur, t.hw, t.tail_hw(), ssn, last, t.ssn_skew, q.tx_full);
-        if l.ba_bypass || !l.replay_check { sex_pdx::serial_record!("[wifi.link.now5] tests: ba={} replay={} ba_gave_up={}", if l.ba_bypass { "off" } else { "on" }, if l.replay_check { "on" } else { "off" }, l.ba_gave_up); }
+        if l.ba_bypass || !l.replay_check || l.ba_gave_up > 0 { sex_pdx::serial_record!("[wifi.link.now5] tests: ba={} replay={} ba_gave_up={}", if l.ba_bypass { "off" } else { "on" }, if l.replay_check { "on" } else { "off" }, l.ba_gave_up); }
         sex_pdx::serial_record!("[wifi.link.now2] rx={} dropped={} last_drop={:?} overflow={} queued_in={} v4_out={} v4_in={} arp={}/{} unicast_in={} missed_beacons={} ba={} flushes={}",
-            l.received, l.dropped, l.last_drop, q.overflow, q.count, q.tx_v4, q.rx_v4, q.tx_arp, q.rx_arp, q.unicast_in, l.missed_beacons, l.ba.is_some() as u8, l.ba_flushes);
+            l.received, l.dropped, l.last_drop, q.overflow, q.count, q.tx_v4, q.rx_v4, q.tx_arp, q.rx_arp, q.unicast_in, l.missed_beacons, l.sessions().count(), l.ba_flushes);
         let x = &l.rx_stats;
         let (old, dup) = l.replay_split();
         sex_pdx::serial_record!("[wifi.link.now6] tid_in={:?} not_decrypted={:?} replays={:?} replay_old={} replay_dup={} sw_ok={} sw_fail={}", x.tid_in, x.tid_not_decrypted, x.replays, old, dup, x.sw_ok, x.sw_fail);
@@ -896,11 +944,13 @@ impl Wifi {
                 p.polls, p.busy, p.frames, p.max_batch, per(p.poll_cycles, p.polls), per(p.poll_cycles, p.frames), p.turns, per(p.turn_cycles, p.turns), per(p.turn_cycles, p.frames), p.sleeps, p.sleep_ticks);
         }
         let (status, reorder) = l.last_unicast.unwrap_or((0, 0));
-        match l.ba.as_ref() {
-            Some(b) => sex_pdx::serial_record!("[wifi.link.now4] ba tid={} window={} head={} stored={} passed={} released={} dropped={} in_a_row={} dup_flagged={} last_status={:#x} reorder={:#x}",
-                b.tid, b.window, b.head(), b.stored, b.passed, b.released, b.dropped, b.consecutive_drops, l.dup_flagged, status, reorder),
-            None => sex_pdx::serial_record!("[wifi.link.now4] ba=none dup_flagged={} last_status={:#x} reorder={:#x}", l.dup_flagged, status, reorder),
+        let mut any = false;
+        for b in l.sessions() {
+            any = true;
+            sex_pdx::serial_record!("[wifi.link.now4] ba tid={} window={} head={} stored={} passed={} released={} dropped={} in_a_row={} dup_flagged={} last_status={:#x} reorder={:#x}",
+                b.tid, b.window, b.head(), b.stored, b.passed, b.released, b.dropped, b.consecutive_drops, l.dup_flagged, status, reorder);
         }
+        if !any { sex_pdx::serial_record!("[wifi.link.now4] ba=none dup_flagged={} last_status={:#x} reorder={:#x}", l.dup_flagged, status, reorder); }
         if let Some(m) = l.malformed {
             // Header, CCMP header and the start of the body, to see which check refused it.
             let mut hex = [0u8; 2 * wlink::MALFORMED_HEAD];
@@ -916,6 +966,14 @@ impl Wifi {
     }
     /// A field test knob (`wifi_status::TUNE`), for this boot.
     pub fn tune(&mut self, knob: u64, on: bool) {
+        if knob == ws::TUNE_TRACE {
+            // Record the next bring-up: restart the chip now with the trace armed.
+            self.trace_next = on;
+            // The saved network (if any) is joined again after the recorded bring-up.
+            if on { self.want_join = self.saved.is_some(); self.restart_at = Some(0); } else { crate::hw_trace::finish(); }
+            sex_pdx::serial_record!("[wifi.tune] knob=trace on={}", on as u8);
+            return;
+        }
         let Some(l) = self.link.as_mut() else { return };
         match knob {
             ws::TUNE_BA => l.ba_bypass = !on,
@@ -949,7 +1007,7 @@ impl Wifi {
     /// Reads the air into the receive queue, then offers queued frames, oldest
     /// first, to `submit` (the IP stack) until it refuses one; each leaves the queue
     /// when taken. Returns whether a frame was taken. Logs a link loss.
-    pub fn link_receive(&mut self, mut submit: impl FnMut(&[u8]) -> bool) -> bool {
+    pub fn link_receive(&mut self, now_ticks: u64, mut submit: impl FnMut(&[u8]) -> bool) -> bool {
         let (Some(l), Some(i)) = (self.link.as_mut(), self.init.as_mut()) else { return false };
         let before = (l.received, l.dropped);
         let keys = (l.rekey_messages, l.rekeyed);
@@ -964,7 +1022,7 @@ impl Wifi {
         // SAFETY: sexnet runs one thread, and only this link touches BA_SLOTS.
         let slots = unsafe { &mut *core::ptr::addr_of_mut!(BA_SLOTS) };
         let (t0, had) = (tsc(), q.count as u64 + q.overflow);
-        let up = l.poll_with(&mut self.bringup, &mut i.cmdq, &mut self.mmio, &mut self.pool, sex_pdx::get_ticks() * 1000, Some(slots), |frame| {
+        let up = l.poll_with(&mut self.bringup, &mut i.cmdq, &mut self.mmio, &mut self.pool, now_ticks * 1000, Some(slots), |frame| {
             // Frames to us alone (not broadcast or multicast): on the x17 none were seen.
             if frame[0] & 1 == 0 {
                 q.unicast_in += 1;
@@ -1019,8 +1077,9 @@ impl Wifi {
             sex_pdx::serial_record!("[wifi.rate] control={:?} rate={:#x}", l.rate_control, l.rate);
         }
         if (l.ba_sessions, l.ba_declined, l.ba_flushes) != block_ack {
-            let (tid, window) = l.ba.as_ref().map_or((0xff, 0), |s| (s.tid, s.window));
-            sex_pdx::serial_record!("[wifi.ba] sessions={} declined={} flushes={} tid={} window={}", l.ba_sessions, l.ba_declined, l.ba_flushes, tid, window);
+            // Bit per TID with a session open now.
+            let tids = l.sessions().fold(0u8, |m, s| m | 1 << (s.tid & 7));
+            sex_pdx::serial_record!("[wifi.ba] sessions={} declined={} flushes={} open={} tids={:#04x}", l.ba_sessions, l.ba_declined, l.ba_flushes, l.sessions().count(), tids);
         }
         if (l.rekey_messages, l.rekeyed) != keys {
             sex_pdx::serial_record!("[wifi.rekey] messages={} installed={} error={:?}", l.rekey_messages, l.rekeyed, l.rekey_error);
@@ -1208,5 +1267,21 @@ pub fn request(wifi: Option<&mut Wifi>, caller: u32, action: u64, a: u64, b: u64
         (ws::WHY, Some(w)) => w.why_part(a),
         (ws::PASSWORD, Some(w)) if caller != 6 => if w.password_part(a, b) { w.state().word() } else { ws::REFUSED },
         _ => ws::REFUSED,
+    }
+}
+
+/// The step mark the replay test compares its own steps with.
+fn mark_step(step: csr::Step) {
+    let mut b = [0u8; 48];
+    let mut w = Fixed { b: &mut b, n: 0 };
+    let _ = core::fmt::Write::write_fmt(&mut w, format_args!("step {:?}", step));
+    let n = w.n;
+    crate::hw_trace::tap().mark(core::str::from_utf8(&b[..n]).unwrap_or("step ?"));
+}
+struct Fixed<'a> { b: &'a mut [u8], n: usize }
+impl core::fmt::Write for Fixed<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for &c in s.as_bytes() { if self.n < self.b.len() { self.b[self.n] = c; self.n += 1; } }
+        Ok(())
     }
 }

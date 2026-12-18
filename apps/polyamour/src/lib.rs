@@ -61,6 +61,8 @@ pub mod uv_unwrap;
 pub mod uvedit;
 
 #[cfg(target_arch = "x86_64")]
+pub mod ruffle_menu;
+#[cfg(target_arch = "x86_64")]
 pub(crate) use sex_pdx::brand;
 #[cfg(not(target_arch = "x86_64"))]
 #[allow(dead_code, unused_imports)]

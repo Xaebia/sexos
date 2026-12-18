@@ -58,17 +58,6 @@ static LAST_POLLED:AtomicU64=AtomicU64::new(0);
 static NEXT_TASK:AtomicU32=AtomicU32::new(0x8000_0000);
 static WHEEL:[[AtomicU64;WHEEL_WORDS];WHEEL_SLOTS]=[const{[const{AtomicU64::new(0)};WHEEL_WORDS]};WHEEL_SLOTS];
 
-/// How many records and how much memory this machine can spare. Small machines keep
-/// a token pool, so the same code runs everywhere.
-const fn sizing(free_bytes:u64)->(usize,u64){
-    let mib=1024*1024;
-    if free_bytes<768*mib{return(16,4*mib)}
-    let spare=free_bytes-512*mib;
-    let pool=if spare>=1024*mib{1024*mib}else if spare>=512*mib{512*mib}else{256*mib};
-    let records=pool/(128*1024);
-    (if records>CAPACITY as u64{CAPACITY}else{records as usize},pool)
-}
-
 static LOCKED:AtomicBool=AtomicBool::new(false);
 struct Held;
 impl Drop for Held{fn drop(&mut self){LOCKED.store(false,Ordering::Release);}}
@@ -86,7 +75,7 @@ fn virtual_page(index:usize,page:usize)->u64{ARENA+index as u64*SLICE+page as u6
 pub fn init(shell:u32){
     assert_eq!(crate::ipc::BOOT_PHASE.load(Ordering::Acquire),crate::ipc::BootPhase::RegistryBuild as u8,"RECORDS_AFTER_BOOT");
     let free=crate::memory::allocator::debug_global_free_frames()*PAGE;
-    let (count,pool_bytes)=sizing(free);
+    let (count,pool_bytes)=sex_program_rules::record_pool::sizing(free,CAPACITY);
     // The pool is a stack of frames, so it need not be one block: a 2 GiB machine may have
     // no 512 MiB block left whole. Take the largest blocks there are, each a BOOT region.
     let frames=(pool_bytes/PAGE) as usize;

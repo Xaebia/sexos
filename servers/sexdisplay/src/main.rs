@@ -40,8 +40,6 @@ const SILKBAR_PHASE5_PIXEL_PROOF_ENABLED: bool =
 /// proof drawing, frame-rim/lights visual proof markers, and bounded
 /// live debug markers.  Set SEXOS_SILK_RENDER_PROOF_PROFILE=1 at build
 /// time to enable full visual proof suite for daily-driver gate verification.
-const SILK_RENDER_PROOF_PROFILE_ENABLED: bool =
-    option_env!("SEXOS_SILK_RENDER_PROOF_PROFILE").is_some();
 
 /// Atlas Phase C render stub card geometry proof gate.
 /// When enabled, draws bounded card outlines around active surfaces
@@ -149,6 +147,7 @@ mod lock_screen;
 mod bt_panel;
 mod window_menu;
 mod silkbar_menus;
+mod ruffle;
 mod wifi_popover;
 mod spotlight;
 mod meta_hub;
@@ -161,6 +160,7 @@ mod bitmap_stores;
 mod fill_damage;
 mod wallpaper_mark;
 mod desktop_widgets;
+mod decor_lut;
 mod decor;
 mod desk_theme;
 mod chrome_candy;
@@ -180,8 +180,10 @@ static mut SURFACES: [Surface; MAX_SURFACES] = [SURFACE_EMPTY; MAX_SURFACES];
 mod scene;
 mod restricted;
 mod frame_output;
+mod fullscreen;
 mod virtio_gpu;
 mod intel;
+mod hw_trace;
 mod amd;
 /// The virtio-gpu that took the screen over from firmware, if BOOT leased one.
 static mut GPU: Option<virtio_gpu::Gpu> = None;
@@ -196,6 +198,8 @@ static mut RECORDING_CAPTURE:recording_capture::Server=recording_capture::Server
 static mut SCREEN_CAPTURE:screen_capture::Server=screen_capture::Server::new();
 mod screen_share;
 static mut SCREEN_SHARE:screen_share::Server=screen_share::Server::new();
+mod vk_swapchain;
+static mut VK_SWAPCHAINS: vk_swapchain::SwapchainRegistry = vk_swapchain::SwapchainRegistry::new();
 fn draw_screen_share(fb:*mut u32,w:usize,h:usize,total:usize,scene:&scene::SceneSnapshot){unsafe{(*core::ptr::addr_of!(SCREEN_SHARE)).draw(fb,w,h,total,scene);}}
 fn screen_share_published(w:usize,h:usize,front:&[u32],scene:&scene::SceneSnapshot){unsafe{(*core::ptr::addr_of_mut!(SCREEN_SHARE)).published(w,h,front,scene,sex_pdx::get_ticks());}}
 mod paint_batch;
@@ -532,10 +536,11 @@ fn composite_pixel_source(x: usize, y: usize, w: usize, h: usize, bg: u32, sourc
         let ly = y - sy;  // local y within clamped surface
 
         // Edge detection with saturating_sub to prevent underflow
-        // on tiny surfaces (rim fills entire surface if sw/sh < RIM_PX).
-        let rim_right = sw.saturating_sub((scene.metrics.px(8)as usize));
-        let rim_bottom = sh.saturating_sub((scene.metrics.px(8)as usize));
+        // on tiny surfaces (rim fills entire surface if sw/sh < border).
         let top_bar_active = (surf.chrome_flags & SURFACE_CHROME_TOP_BAR) != 0;
+        let border = chrome_candy::frame_border_px(scene.metrics, top_bar_active);
+        let rim_right = sw.saturating_sub(border);
+        let rim_bottom = sh.saturating_sub(border);
         let frame_hovered = (surf.chrome_flags & SURFACE_CHROME_FRAME_HOVER) != 0;
         let light_hovered = (surf.chrome_flags & SURFACE_CHROME_LIGHT_HOVER) != 0;
         let hovered_light_kind = (surf.chrome_flags & SURFACE_CHROME_LIGHT_KIND_MASK) >> SURFACE_CHROME_LIGHT_KIND_SHIFT;
@@ -570,8 +575,8 @@ fn composite_pixel_source(x: usize, y: usize, w: usize, h: usize, bg: u32, sourc
         }
 
         // ── TOP BAR ZONE (default chrome mode, R6 glass) ──
-        if y < (scene.metrics.bar()as usize) {
-            // y is in or above the SilkBar glow row — skip frame chrome entirely.
+        if y < scene.bar_visible_h {
+            // y is in or above the visible SilkBar strip — skip frame chrome entirely.
         } else if top_bar_active && ly < (scene.metrics.title()as usize) {
             let base_alpha: u8 = if use_candy {
                 if frame_hovered || focused { 236 } else { 216 }
@@ -628,48 +633,15 @@ fn composite_pixel_source(x: usize, y: usize, w: usize, h: usize, bg: u32, sourc
                 }
             }
         }
-        // ── RIM BAND (minimal mode top edge, or left/right/bottom edges always) ──
-        else if ly < (scene.metrics.px(8)as usize) || lx < (scene.metrics.px(8)as usize)
-            || lx >= rim_right || ly >= rim_bottom
-        {
-            if ly < (scene.metrics.px(8)as usize) && !top_bar_active {
-                let l1_alpha: u8 = if close_allowed { 224 } else { FRAME_LIGHT_CLOSE_DISABLED_BASE_ALPHA };
-                if lx >= FRAME_LIGHT_GAP_PX
-                    && lx < FRAME_LIGHT_GAP_PX + FRAME_LIGHT_SIZE_PX
-                {
-                    c = glass_over_bg(scene.tokens.close_light_color, x, y, l1_alpha, scene);
-                }
-                else if lx >= FRAME_LIGHT_GAP_PX + FRAME_LIGHT_SIZE_PX + FRAME_LIGHT_GAP_PX
-                    && lx < FRAME_LIGHT_GAP_PX + FRAME_LIGHT_SIZE_PX + FRAME_LIGHT_GAP_PX + FRAME_LIGHT_SIZE_PX
-                {
-                    c = glass_over_bg(scene.tokens.minimize_light_color, x, y, 224, scene);
-                }
-                else if lx >= FRAME_LIGHT_GAP_PX + 2 * (FRAME_LIGHT_SIZE_PX + FRAME_LIGHT_GAP_PX)
-                    && lx < FRAME_LIGHT_GAP_PX + 2 * (FRAME_LIGHT_SIZE_PX + FRAME_LIGHT_GAP_PX) + FRAME_LIGHT_SIZE_PX
-                {
-                    c = glass_over_bg(scene.tokens.zoom_light_color, x, y, 224, scene);
-                }
-                else if surf.tab_count > 0
-                    && lx >= TAB_STRIP_LIGHT_EXCLUSION_PX
-                    && lx < rim_right
-                {
-                    let available = rim_right - TAB_STRIP_LIGHT_EXCLUSION_PX;
-                    let slot_w = available / surf.tab_count as usize;
-                    if slot_w > 0 {
-                        let tab_idx = (lx - TAB_STRIP_LIGHT_EXCLUSION_PX) / slot_w;
-                        let tab_color = if tab_idx == surf.active_tab as usize {
-                            bar_color_tok
-                        } else {
-                            inactive_tok
-                        };
-                        let tab_alpha: u8 = if tab_idx == surf.active_tab as usize { 220 } else { 180 };
-                        c = glass_over_bg(tab_color, x, y, tab_alpha, scene);
-                    } else {
-                        c = glass_over_bg(rim_tok, x, y, 196, scene);
-                    }
-                } else {
-                    c = glass_over_bg(rim_tok, x, y, 196, scene);
-                }
+        // ── BORDER / RIM BAND (Compact 2px border on all 4 edges, or Classic 8px left/right/bottom rim) ──
+        else if chrome_candy::in_frame_border(lx, ly, sw, sh, border) {
+            if !top_bar_active {
+                let (bcol, balpha) = chrome_candy::compact_border_style(
+                    scene.tokens.focus_surface_color,
+                    scene.tokens.frame_rim_color,
+                    focused,
+                );
+                c = glass_over_bg(bcol, x, y, balpha, scene);
             } else {
                 let edge=scene.metrics.scale()as usize;
                 let outer_edge = lx<edge||ly<edge||lx>=sw.saturating_sub(edge)||ly>=sh.saturating_sub(edge);
@@ -716,9 +688,11 @@ fn fast_content_row(row:*mut u32,x0:usize,x1:usize,y:usize,w:usize,h:usize,sourc
     if !surf.active||sw==0||sh==0||x0<sx||x1>sx+sw||y<sy||y>=sy+sh{return false;}
     let content=if source.chrome{
         let ly=y-sy;
-        let top=if surf.chrome_flags&SURFACE_CHROME_TOP_BAR!=0{(scene.metrics.title()as usize)}else{(scene.metrics.px(8)as usize)};
-        if y<(scene.metrics.bar()as usize)||ly<top||ly>=sh.saturating_sub((scene.metrics.px(8)as usize))
-            ||x0-sx<(scene.metrics.px(8)as usize)||x1-sx>sw.saturating_sub((scene.metrics.px(8)as usize)){return false;}
+        let top_bar_active=surf.chrome_flags&SURFACE_CHROME_TOP_BAR!=0;
+        let border=chrome_candy::frame_border_px(scene.metrics,top_bar_active);
+        let top=if top_bar_active{scene.metrics.title()as usize}else{border};
+        if y < scene.bar_visible_h || ly < top || ly >= sh.saturating_sub(border)
+            || x0 - sx < border || x1 - sx > sw.saturating_sub(border) { return false; }
         source.content
     }else{surf};
     let bitmap=unsafe{scene.bitmaps.matches_surface(content.owner_pd,content.surface_id)};
@@ -837,12 +811,13 @@ fn fast_chrome_row(row:*mut u32,x0:usize,x1:usize,y:usize,w:usize,h:usize,source
     let (sx,sy,sw,sh)=scene.groups.rect(surf,w,h);
     if !surf.active||sw==0||sh==0||x0<sx||x1>sx+sw||x0>=x1||y<sy||y>=sy+sh{return false;}
     let m=scene.metrics;
-    if y<(m.bar()as usize){return false;}
-    let (ly,px8)=(y-sy,m.px(8)as usize);
-    let (l0,l1)=(x0-sx,x1-sx);
-    let rim_right=sw.saturating_sub(px8);
-    let rim_bottom=sh.saturating_sub(px8);
+    if y < scene.bar_visible_h { return false; }
     let top_bar_active=surf.chrome_flags&SURFACE_CHROME_TOP_BAR!=0;
+    let border=chrome_candy::frame_border_px(m,top_bar_active);
+    let ly=y-sy;
+    let (l0,l1)=(x0-sx,x1-sx);
+    let rim_right=sw.saturating_sub(border);
+    let rim_bottom=sh.saturating_sub(border);
     let frame_hovered=surf.chrome_flags&SURFACE_CHROME_FRAME_HOVER!=0;
     let focused=surf.surface_id==scene.focus;
     let use_candy=scene.tokens.chrome_follows_theme;
@@ -908,10 +883,23 @@ fn fast_chrome_row(row:*mut u32,x0:usize,x1:usize,y:usize,w:usize,h:usize,source
             }
             unsafe{core::ptr::write_volatile(row.add(sx+lx),c);}
         }
+    }else if !top_bar_active{
+        let band_row=ly<border||ly>=rim_bottom;
+        let (c0,c1)=(l0.max(border),l1.min(rim_right));
+        if !band_row&&c0<c1&&!fast_content_row(row,sx+c0,sx+c1,y,w,h,source,scene){return false;}
+        let (bcol,balpha)=chrome_candy::compact_border_style(
+            scene.tokens.focus_surface_color,
+            scene.tokens.frame_rim_color,
+            focused,
+        );
+        let border_px=glass_over_bg(bcol,x0,y,balpha,scene);
+        for lx in l0..l1{
+            if !band_row&&lx>=c0&&lx<c1{continue;}
+            unsafe{core::ptr::write_volatile(row.add(sx+lx),border_px);}
+        }
     }else{
-        let band_row=ly<px8||ly>=rim_bottom;
-        if ly<px8&&!top_bar_active{return false;}
-        let (c0,c1)=(l0.max(px8),l1.min(rim_right));
+        let band_row=ly<border||ly>=rim_bottom;
+        let (c0,c1)=(l0.max(border),l1.min(rim_right));
         if !band_row&&c0<c1&&!fast_content_row(row,sx+c0,sx+c1,y,w,h,source,scene){return false;}
         let edge=m.scale()as usize;
         let edge_row=ly<edge||ly>=sh.saturating_sub(edge);
@@ -1269,60 +1257,53 @@ fn noir_bar_accent(bar: &SilkBar, scene: &scene::SceneSnapshot) -> u32 {
     }
 }
 
-/// Smooth macOS Noir Obsidian / Light Pearl SilkBar background with frosted rounded pills around
-/// the launcher, active window badge, workspace strip, status cluster, and clock.
-fn bar_pill_bg(x: usize, y: usize, bar: &SilkBar, scene: &scene::SceneSnapshot) -> u32 {
-    let body = bar_body(x, y, scene);
+#[derive(Clone, Copy)]
+struct BarPillCache {
+    valid: bool,
+    accent_rgb: u32,
+    app_pill: (usize, usize, usize, usize, bool),
+    active_menu_pill: (usize, usize, usize, usize),
+    ws_pill: (usize, usize, usize, usize),
+    status_pill: (usize, usize, usize, usize),
+}
+
+static mut BAR_PILL_CACHE: BarPillCache = BarPillCache {
+    valid: false,
+    accent_rgb: 0,
+    app_pill: (0, 0, 0, 0, false),
+    active_menu_pill: (0, 0, 0, 0),
+    ws_pill: (0, 0, 0, 0),
+    status_pill: (0, 0, 0, 0),
+};
+
+fn compute_bar_pill_cache(bar: &SilkBar, scene: &scene::SceneSnapshot) -> BarPillCache {
     let scale = scene.metrics.scale().max(1) as usize;
-    let mode_id = scene.tokens.mode_id;
     let accent_rgb = noir_bar_accent(bar, scene);
-
-    // 1. Launcher pill.
-    let launch = &bar.layout[ModuleSlot::Launcher as usize];
-    if launch.w > 0 && in_rect(x, y, launch.x, launch.y, launch.w, launch.h) {
-        return chrome_candy::candy_pill_pixel_tinted(
-            x, y, launch.x, launch.y, launch.w, launch.h, scale, mode_id, false, accent_rgb, body,
-        );
-    }
-
-    // 2. Active window badge pill (focused window title or panel notice + app dot)
-    //    followed by macOS/KDE-style top-bar menu triggers (File, Edit, View, Window).
+    let mut app_pill = (0, 0, 0, 0, false);
+    let mut active_menu_pill = (0, 0, 0, 0);
     let ws0 = &bar.layout[ModuleSlot::Workspace0 as usize];
     if bar.layout[ModuleSlot::Workspace1 as usize].w > 0 && ws0.w > 0 {
-        let notice = unsafe { &*core::ptr::addr_of!(PANEL_NOTICE) };
-        let title_opt = if notice.len > 0 {
-            Some((notice.as_bytes(), true))
-        } else {
-            surface_title(scene.focus).map(|t| (t, false))
-        };
+        let title_opt = panel_title_text(scene);
         let mut app_pill_right = 110 * scale;
-        if let Some((text, is_notice)) = title_opt {
-            let max_end = ws0.x.saturating_sub(10 * scale).min(128 * scale);
+        if let Some((_, is_notice)) = title_opt {
             let bx = 34 * scale;
-            let text_w = glyphs::ui_width(text, scale as u32).unwrap_or(text.len() * 7 * scale);
-            let right = (52 * scale + text_w + 8 * scale).min(max_end);
+            let right = app_pill_right_for(bar, scene);
             app_pill_right = right;
-            if right > bx + 8 * scale && in_rect(x, y, bx, ws0.y, right - bx, ws0.h) {
-                return chrome_candy::candy_pill_pixel_tinted(
-                    x, y, bx, ws0.y, right - bx, ws0.h, scale, mode_id, is_notice, accent_rgb, body,
-                );
+            if right > bx + 8 * scale {
+                app_pill = (bx, ws0.y, right - bx, ws0.h, is_notice);
             }
         }
-        let open_kind = silkbar_menus::active_kind();
-        let bar_h = scene.metrics.bar() as usize;
-        for (trig, r) in sex_pdx::silkbar_menus::top_bar_menu_rects(bar_h, scale as u32, app_pill_right, ws0.x) {
-            if r.2 > 0 && in_rect(x, y, r.0, r.1, r.2, r.3) {
-                let active = open_kind == Some(trig.menu_kind());
-                if active {
-                    return chrome_candy::candy_pill_pixel_tinted(
-                        x, y, r.0, r.1, r.2, r.3, scale, mode_id, true, accent_rgb, body,
-                    );
+        if let Some(open_kind) = silkbar_menus::active_kind() {
+            let bar_h = scene.metrics.bar() as usize;
+            for (trig, r) in sex_pdx::silkbar_menus::top_bar_menu_rects(bar_h, scale as u32, app_pill_right, ws0.x) {
+                if r.2 > 0 && open_kind == trig.menu_kind() {
+                    active_menu_pill = r;
+                    break;
                 }
             }
         }
     }
-
-    // 3. Workspace cluster pill (unified frosted obsidian capsule behind workspace dots).
+    let mut ws_pill = (0, 0, 0, 0);
     if ws0.w > 0 {
         let ws_last = if bar.layout[ModuleSlot::Workspace1 as usize].w > 0 {
             &bar.layout[ModuleSlot::Workspace8 as usize]
@@ -1332,14 +1313,11 @@ fn bar_pill_bg(x: usize, y: usize, bar: &SilkBar, scene: &scene::SceneSnapshot) 
         let pad = 4 * scale;
         let bx = ws0.x.saturating_sub(pad);
         let bw = (ws_last.x + ws_last.w + pad).saturating_sub(bx);
-        if bw > 0 && in_rect(x, y, bx, ws0.y, bw, ws0.h) {
-            return chrome_candy::candy_pill_pixel_tinted(
-                x, y, bx, ws0.y, bw, ws0.h, scale, mode_id, false, accent_rgb, body,
-            );
+        if bw > 0 {
+            ws_pill = (bx, ws0.y, bw, ws0.h);
         }
     }
-
-    // 4. Right-side status cluster pill (battery text + Wi-Fi/Net, Volume, Battery, Bell).
+    let mut status_pill = (0, 0, 0, 0);
     let chip0 = &bar.layout[ModuleSlot::Chip0 as usize];
     let bell = &bar.layout[ModuleSlot::Bell as usize];
     let clock = &bar.layout[ModuleSlot::Clock as usize];
@@ -1357,14 +1335,71 @@ fn bar_pill_bg(x: usize, y: usize, bar: &SilkBar, scene: &scene::SceneSnapshot) 
         } else {
             raw_right
         };
-        if right > bx && in_rect(x, y, bx, chip0.y, right - bx, chip0.h) {
-            return chrome_candy::candy_pill_pixel_tinted(
-                x, y, bx, chip0.y, right - bx, chip0.h, scale, mode_id, false, accent_rgb, body,
-            );
+        if right > bx {
+            status_pill = (bx, chip0.y, right - bx, chip0.h);
         }
+    }
+    BarPillCache { valid: true, accent_rgb, app_pill, active_menu_pill, ws_pill, status_pill }
+}
+
+fn begin_bar_pill_cache(bar: &SilkBar, scene: &scene::SceneSnapshot) {
+    unsafe { BAR_PILL_CACHE = compute_bar_pill_cache(bar, scene); }
+}
+
+fn end_bar_pill_cache() {
+    unsafe { BAR_PILL_CACHE.valid = false; }
+}
+
+/// Smooth macOS Noir Obsidian / Light Pearl SilkBar background with frosted rounded pills around
+/// the launcher, active window badge, workspace strip, status cluster, and clock.
+fn bar_pill_bg(x: usize, y: usize, bar: &SilkBar, scene: &scene::SceneSnapshot) -> u32 {
+    let body = bar_body(x, y, scene);
+    let scale = scene.metrics.scale().max(1) as usize;
+    let mode_id = scene.tokens.mode_id;
+    let cache = unsafe { *core::ptr::addr_of!(BAR_PILL_CACHE) };
+    let cache = if cache.valid { cache } else { compute_bar_pill_cache(bar, scene) };
+    let accent_rgb = cache.accent_rgb;
+
+    // 1. Launcher pill.
+    let launch = &bar.layout[ModuleSlot::Launcher as usize];
+    if launch.w > 0 && in_rect(x, y, launch.x, launch.y, launch.w, launch.h) {
+        return chrome_candy::candy_pill_pixel_tinted(
+            x, y, launch.x, launch.y, launch.w, launch.h, scale, mode_id, false, accent_rgb, body,
+        );
+    }
+
+    // 2. Active window badge pill + active top-bar menu trigger pill.
+    let (ax, ay, aw, ah, is_notice) = cache.app_pill;
+    if aw > 0 && in_rect(x, y, ax, ay, aw, ah) {
+        return chrome_candy::candy_pill_pixel_tinted(
+            x, y, ax, ay, aw, ah, scale, mode_id, is_notice, accent_rgb, body,
+        );
+    }
+    let (mx, my, mw, mh) = cache.active_menu_pill;
+    if mw > 0 && in_rect(x, y, mx, my, mw, mh) {
+        return chrome_candy::candy_pill_pixel_tinted(
+            x, y, mx, my, mw, mh, scale, mode_id, true, accent_rgb, body,
+        );
+    }
+
+    // 3. Workspace cluster pill (unified frosted obsidian capsule behind workspace dots).
+    let (wx, wy, ww, wh) = cache.ws_pill;
+    if ww > 0 && in_rect(x, y, wx, wy, ww, wh) {
+        return chrome_candy::candy_pill_pixel_tinted(
+            x, y, wx, wy, ww, wh, scale, mode_id, false, accent_rgb, body,
+        );
+    }
+
+    // 4. Right-side status cluster pill (battery text + Wi-Fi/Net, Volume, Battery, Bell).
+    let (sx, sy, sw, sh) = cache.status_pill;
+    if sw > 0 && in_rect(x, y, sx, sy, sw, sh) {
+        return chrome_candy::candy_pill_pixel_tinted(
+            x, y, sx, sy, sw, sh, scale, mode_id, false, accent_rgb, body,
+        );
     }
 
     // 5. Clock pill (soft accent-kissed frosted Noir pill).
+    let clock = &bar.layout[ModuleSlot::Clock as usize];
     if clock.w > 0 && in_rect(x, y, clock.x, clock.y, clock.w, clock.h) {
         return chrome_candy::candy_pill_pixel_tinted(
             x, y, clock.x, clock.y, clock.w, clock.h, scale, mode_id, true, accent_rgb, body,
@@ -1508,12 +1543,69 @@ const PANEL_TITLE_END: usize = silkbar_model::WS_X0 - 16;
 fn panel_title_fg_at(x:usize,y:usize,bar:&SilkBar,scene: &scene::SceneSnapshot,background:u32)->Option<u32>{
     let scale=scene.metrics.scale()as usize;
     if bar.layout[ModuleSlot::Workspace1 as usize].w==0{return None;}
-    let left=52*scale;let end=bar.layout[ModuleSlot::Workspace0 as usize].x.saturating_sub(12*scale);
+    let left=52*scale;
+    // The title stays inside its pill: past it are the File/Edit/View/Window menus.
+    let end=app_pill_right_for(bar,scene).saturating_sub(8*scale);
     let line_h=glyphs::UI_H*scale;let top=(scene.metrics.bar()as usize).saturating_sub(line_h)/2;
     if x<left||x>=end||y<top||y>=top+line_h{return None;}
+    let (text,_)=panel_title_text(scene)?;
+    let (keep,cut)=panel_title_fit(text,end-left,scene.metrics.scale());
+    if cut{
+        let ell_w=glyphs::ui_width(PANEL_ELLIPSIS,scene.metrics.scale()).unwrap_or(0);
+        let ell_x=end.saturating_sub(ell_w);
+        if x>=ell_x{return ui_label_at_scaled(PANEL_ELLIPSIS,x-ell_x,y-top,background,scene.metrics.scale());}
+    }
+    ui_label_at_scaled(&text[..keep],x-left,y-top,background,scene.metrics.scale())
+}
+
+const PANEL_ELLIPSIS:&[u8]="\u{2026}".as_bytes();
+
+/// What the panel pill shows: a new notification's first line, else the focused
+/// window's title; true when it is a notification.
+fn panel_title_text(scene:&scene::SceneSnapshot)->Option<(&'static [u8],bool)>{
     let notice=unsafe{&*core::ptr::addr_of!(PANEL_NOTICE)};
-    let text=if notice.len>0{notice.as_bytes()}else{surface_title(scene.focus)?};
-    ui_label_at_scaled(text,x-left,y-top,background,scene.metrics.scale())
+    if notice.len>0{return Some((notice.summary(),true));}
+    surface_title(scene.focus).map(|t|(t,false))
+}
+
+/// Right edge of the panel title pill, shared by its glass, its text and the menu
+/// pills that follow it, so a long title can never run under File/Edit/View.
+fn app_pill_right_for(bar:&SilkBar,scene:&scene::SceneSnapshot)->usize{
+    let scale=scene.metrics.scale()as usize;
+    let ws0=&bar.layout[ModuleSlot::Workspace0 as usize];
+    match panel_title_text(scene){
+        Some((text,_))=>{
+            let max_end=ws0.x.saturating_sub(10*scale).min(128*scale);
+            let text_w=glyphs::ui_width(text,scale as u32).unwrap_or(text.len()*7*scale);
+            (52*scale+text_w+8*scale).min(max_end)
+        }
+        None=>110*scale,
+    }
+}
+
+/// How many bytes of `text` fit in `avail` pixels, and whether it had to be cut
+/// (then room is left for an ellipsis). Cut at a character boundary, remembered
+/// for the last title since the panel is drawn a pixel at a time.
+fn panel_title_fit(text:&[u8],avail:usize,scale:u32)->(usize,bool){
+    static mut LAST:([u8;64],usize,usize,u32,usize,bool)=([0;64],usize::MAX,0,0,0,false);
+    let last=unsafe{&mut *core::ptr::addr_of_mut!(LAST)};
+    let n=text.len().min(64);
+    if last.1==text.len()&&last.2==avail&&last.3==scale&&last.0[..n]==text[..n]{return(last.4,last.5);}
+    let fits=|t:&[u8]|glyphs::ui_width(t,scale).map_or(t.len()*7*scale as usize,|w|w)<=avail;
+    let r=if fits(text){(text.len(),false)}else{
+        let ell_w=glyphs::ui_width(PANEL_ELLIPSIS,scale).unwrap_or(0);
+        let room=avail.saturating_sub(ell_w+scale as usize);
+        let mut keep=0;
+        for i in 1..=text.len(){
+            if i<text.len()&&(text[i]&0xC0)==0x80{continue;}
+            if glyphs::ui_width(&text[..i],scale).map_or(i*7*scale as usize,|w|w)>room{break;}
+            keep=i;
+        }
+        while keep>0&&text[keep-1]==b' '{keep-=1;}
+        (keep,true)
+    };
+    last.0[..n].copy_from_slice(&text[..n]);last.1=text.len();last.2=avail;last.3=scale;last.4=r.0;last.5=r.1;
+    r
 }
 
 /// Battery in the panel, left of the status chips: "87%  2:05 left", "64%  charging",
@@ -1568,19 +1660,7 @@ fn top_bar_menu_fg_at(x: usize, y: usize, bar: &SilkBar, scene: &scene::SceneSna
     if bar.layout[ModuleSlot::Workspace1 as usize].w == 0 || ws0.w == 0 {
         return None;
     }
-    let notice = unsafe { &*core::ptr::addr_of!(PANEL_NOTICE) };
-    let title_opt = if notice.len > 0 {
-        Some(notice.as_bytes())
-    } else {
-        surface_title(scene.focus)
-    };
-    let app_pill_right = if let Some(text) = title_opt {
-        let max_end = ws0.x.saturating_sub(10 * scale).min(128 * scale);
-        let text_w = glyphs::ui_width(text, scale as u32).unwrap_or(text.len() * 7 * scale);
-        (52 * scale + text_w + 8 * scale).min(max_end)
-    } else {
-        110 * scale
-    };
+    let app_pill_right = app_pill_right_for(bar, scene);
     let bar_h = scene.metrics.bar() as usize;
     let line_h = glyphs::UI_H * scale;
     for (trig, r) in sex_pdx::silkbar_menus::top_bar_menu_rects(bar_h, scale as u32, app_pill_right, ws0.x) {
@@ -1591,7 +1671,10 @@ fn top_bar_menu_fg_at(x: usize, y: usize, bar: &SilkBar, scene: &scene::SceneSna
         let tw = glyphs::ui_width(lbl, scale as u32).unwrap_or(lbl.len() * 6 * scale);
         let lx = r.0 + r.2.saturating_sub(tw) / 2;
         let ly = r.1 + r.3.saturating_sub(line_h) / 2;
-        if x >= lx && x < lx + tw && y >= ly && y < ly + line_h {
+        // Bound by the last glyph's ink, not its advance, so a final "w" that
+        // overhangs its advance keeps its edge; the pill rect still clips.
+        let ink_w = glyphs::ui_ink_end(lbl, scale as u32).map_or(tw, |e| tw.max(e.max(0) as usize));
+        if x >= lx && x < lx + ink_w && y >= ly && y < ly + line_h {
             return ui_label_at_scaled(lbl, x - lx, y - ly, background, scene.metrics.scale());
         }
     }
@@ -2328,6 +2411,9 @@ fn pixel_log_flush(now:u64){
     }
 }
 /// The page each row shows (`pixel_region::OP` arg2): the program paints the other.
+/// Display's exclusive pixel surface, selected by Shell. Normal surface geometry stays intact.
+static mut FULLSCREEN_SURFACE: u64 = 0;
+/// The page each row shows (`pixel_region::OP` arg2): the program paints the other.
 static mut PIXEL_PAGE:[u64;PROGRAM_ROWS]=[0;PROGRAM_ROWS];
 /// A `pixel_region::shown` answer not yet delivered (the program's reply slot was
 /// full): (program, value), retried each turn of the loop.
@@ -2352,12 +2438,13 @@ fn program_pixel_at_for(x:usize,y:usize,surf:&Surface,metrics:sex_pdx::desktop_s
     if !app_catalog::by_surface(surf.owner_pd,surf.surface_id).is_some_and(|r|r.app==app_catalog::App::Program){return None;}
     let (w,h)=unsafe{PIXEL_SIZE[k]};let base=pixel_page_base(k);
     if w==0||h==0||base==0{return None;}
-    let bx=(surf.x.max(0) as usize).saturating_add(metrics.px(sex_pdx::desktop_style::INSET)as usize);
-    let top=if surf.chrome_flags&SURFACE_CHROME_TOP_BAR!=0{(metrics.title()as usize)+(metrics.px(8)as usize)}else{metrics.px(sex_pdx::desktop_style::TEXT_TOP)as usize};
-    let by=(surf.y.max(0) as usize).saturating_add(top);
+    let top_bar_active = surf.chrome_flags & SURFACE_CHROME_TOP_BAR != 0;
+    let body = metrics.body_for_chrome(surf.w, surf.h, top_bar_active);
+    let bx = (surf.x.max(0) as usize).saturating_add(body.x as usize);
+    let by = (surf.y.max(0) as usize).saturating_add(body.y as usize);
     // Inside the frame's border, whatever size the program asked for.
-    let right=(surf.x.max(0) as usize+surf.w as usize).saturating_sub(metrics.px(sex_pdx::desktop_style::INSET)as usize);
-    let bottom=(surf.y.max(0) as usize+surf.h as usize).saturating_sub(metrics.px(sex_pdx::desktop_style::INSET)as usize);
+    let right = bx.saturating_add(body.w as usize);
+    let bottom = by.saturating_add(body.h as usize);
     if x<bx||y<by||x>=bx+w||y>=by+h||x>=right||y>=bottom{return Some(None);}
     Some(Some(unsafe{core::ptr::read_volatile((base as *const u32).add((y-by)*w+(x-bx)))}&0x00FF_FFFF))
 }
@@ -2372,11 +2459,12 @@ fn program_pixel_row_for(y:usize,x0:usize,x1:usize,surf:&Surface,metrics:sex_pdx
     if !app_catalog::by_surface(surf.owner_pd,surf.surface_id).is_some_and(|r|r.app==app_catalog::App::Program){return None;}
     let (w,h)=unsafe{PIXEL_SIZE[k]};let base=pixel_page_base(k);
     if w==0||h==0||base==0{return None;}
-    let bx=(surf.x.max(0) as usize).saturating_add(metrics.px(sex_pdx::desktop_style::INSET)as usize);
-    let top=if surf.chrome_flags&SURFACE_CHROME_TOP_BAR!=0{(metrics.title()as usize)+(metrics.px(8)as usize)}else{metrics.px(sex_pdx::desktop_style::TEXT_TOP)as usize};
-    let by=(surf.y.max(0) as usize).saturating_add(top);
-    let right=(surf.x.max(0) as usize+surf.w as usize).saturating_sub(metrics.px(sex_pdx::desktop_style::INSET)as usize).min(bx+w).min(x1);
-    let bottom=(surf.y.max(0) as usize+surf.h as usize).saturating_sub(metrics.px(sex_pdx::desktop_style::INSET)as usize).min(by+h);
+    let top_bar_active = surf.chrome_flags & SURFACE_CHROME_TOP_BAR != 0;
+    let body = metrics.body_for_chrome(surf.w, surf.h, top_bar_active);
+    let bx = (surf.x.max(0) as usize).saturating_add(body.x as usize);
+    let by = (surf.y.max(0) as usize).saturating_add(body.y as usize);
+    let right = bx.saturating_add(body.w as usize).min(bx + w).min(x1);
+    let bottom = by.saturating_add(body.h as usize).min(by + h);
     let from=x0.max(bx);
     if y<by||y>=bottom||from>=right{return None;}
     Some((unsafe{(base as *const u32).add((y-by)*w+(from-bx))},from,right))
@@ -2660,13 +2748,7 @@ fn valid_scanout(fb:*mut u32,w:usize,h:usize)->bool{
 // spans that differ from the frame the output already shows are written, each
 // row at the scanout's own pitch (real GPUs pad rows).
 fn publish_frame(fb:*mut u32,w:usize,h:usize,frame:frame_output::Publication<'_>)->bool{
-    let fb=gpu_back_buffer(fb);
     let pixels=frame.pixels;
-    if !valid_scanout(fb,w,h)||w.checked_mul(h)!=Some(pixels.len()){return false;}
-    if frame.previous.is_some_and(|old|old.len()!=pixels.len())||frame.rows.end>h{return false;}
-    let pitch=unsafe{FB_PITCH} as usize;
-    let mut written=0usize;
-    let(mut touched_first,mut touched_end)=(usize::MAX,0usize);
     // A new night light level repaints every pixel: what the output shows was
     // warmed by the old level, so comparing with the old frame is not enough.
     let night=sex_pdx::desktop_look::night_level();
@@ -2677,6 +2759,13 @@ fn publish_frame(fb:*mut u32,w:usize,h:usize,frame:frame_output::Publication<'_>
     // output pixel, so it is written whole; a filter alone keeps the spans.
     let previous=if sex_pdx::access_view::take_change(){None}else{previous};
     let access=sex_pdx::access_view::active();
+    let full_overwrite=previous.is_none()&&frame.rows.first==0&&frame.rows.end==h&&!access;
+    let fb=gpu_back_buffer(fb,full_overwrite);
+    if !valid_scanout(fb,w,h)||w.checked_mul(h)!=Some(pixels.len()){return false;}
+    if frame.previous.is_some_and(|old|old.len()!=pixels.len())||frame.rows.end>h{return false;}
+    let pitch=unsafe{FB_PITCH} as usize;
+    let mut written=0usize;
+    let(mut touched_first,mut touched_end)=(usize::MAX,0usize);
     if access{(written,touched_first,touched_end)=write_access_view(fb,w,h,pitch,pixels,night,mode,previous,frame.rows.first..frame.rows.end);}
     for y in frame.rows.first..frame.rows.end{
         if access{break;}
@@ -2690,7 +2779,7 @@ fn publish_frame(fb:*mut u32,w:usize,h:usize,frame:frame_output::Publication<'_>
         if mode!=sex_pdx::screen_state::NORMAL{
             for(index,pixel)in row[first..end].iter().enumerate(){unsafe{core::ptr::write_volatile(out.add(first+index),sex_pdx::screen_state::shade(sex_pdx::desktop_look::night(*pixel,night),mode));}}
         }else if night==0{
-        for(index,pixel)in row[first..end].iter().enumerate(){unsafe{core::ptr::write_volatile(out.add(first+index),*pixel);}}
+            unsafe{core::ptr::copy_nonoverlapping(row.as_ptr().add(first),out.add(first),end-first);}
         }else{
             // Night light warms the finished frame on its way out.
             for(index,pixel)in row[first..end].iter().enumerate(){unsafe{core::ptr::write_volatile(out.add(first+index),sex_pdx::desktop_look::night(*pixel,night));}}
@@ -2758,7 +2847,7 @@ fn gpu_scanout_active()->bool{unsafe{(*core::ptr::addr_of!(GPU)).is_some()||(*co
 /// Where this publication writes. Intel: the back buffer, once the last flip
 /// latched (so at most one frame per refresh, never into the shown buffer).
 /// If the engine stops answering, the panel goes back to the firmware plane.
-fn gpu_back_buffer(fb:*mut u32)->*mut u32{
+fn gpu_back_buffer(fb:*mut u32,full_overwrite:bool)->*mut u32{
     if let Some(gpu)=unsafe{(*core::ptr::addr_of_mut!(AMD)).as_mut()}{
         return match gpu.back(){
             Ok(address)=>{unsafe{FB_PTR=address;}address as *mut u32}
@@ -2766,7 +2855,7 @@ fn gpu_back_buffer(fb:*mut u32)->*mut u32{
         };
     }
     let Some(gpu)=(unsafe{(*core::ptr::addr_of_mut!(INTEL)).as_mut()})else{return fb};
-    match gpu.back(){
+    match gpu.back(full_overwrite){
         Ok(address)=>{unsafe{FB_PTR=address;}address as *mut u32}
         Err(reason)=>{intel_fallback(reason);(unsafe{FB_PTR}) as *mut u32}
     }
@@ -2833,6 +2922,8 @@ fn glass_panels(w:usize,h:usize,scene:&scene::SceneSnapshot)->frost::Shown{
     add(frost::Panel::Spotlight,spotlight::glass_rect(w,h,bar,scale).or_else(||spotlight::center_glass_rect(w,h,bar,scale)));
     add(frost::Panel::MetaHub,meta_hub::glass_rect(w,h,bar,scale));
     add(frost::Panel::BgApps,bg_apps::glass_rect(&scene.bar,w,h,scale,bar));
+    // Ruffle, the context menu, is drawn last: above every other popup.
+    for item in ruffle::glass_rects(w,h,scale).into_iter().flatten(){add(item.0,Some(item.1));}
     shown
 }
 
@@ -2938,6 +3029,24 @@ fn draw_frame_meter_hud(fb:*mut u32,w:usize,h:usize,total:usize,scene:&scene::Sc
     }
 }
 
+/// Shell's exclusive program surface, when one is presented: draws its pixel page
+/// edge to edge (unless only the cursor moves) and returns true. Desktop body,
+/// chrome and the program tray are then skipped; overlays still draw on top.
+fn paint_fullscreen(fb:*mut u32,w:usize,total:usize,scene:&scene::SceneSnapshot,cursor_only:bool)->bool{
+    let sid = unsafe { FULLSCREEN_SURFACE };
+    if sid == 0 { return false; }
+    let Some((surface, k)) = scene.surfaces.iter().find(|s| s.active && s.surface_id == sid)
+        .and_then(|s| sex_pdx::pixel_region::index_of(s.owner_pd).map(|k| (s, k))) else { return false };
+    if !cursor_only {
+        let (pw, ph) = unsafe { PIXEL_SIZE[k] };
+        let out = unsafe { core::slice::from_raw_parts_mut(fb, total) };
+        unsafe {
+            fullscreen::paint(out, w, pixel_page_base(k) as *const u32, pw, ph);
+            APP_PRESENT_BITS |= surface_lifecycle::native_pixel_bit(surface.owner_pd, surface.surface_id);
+        }
+    }
+    true
+}
 fn raster_batch(target:&frame_output::Target<'_>,scene: &scene::SceneSnapshot,plan:Plan)->bool{
     if !scene.is_valid()||scene.width!=target.width()||scene.height!=target.height()||plan.is_empty(){return false;}
     // Verified no-pixel text work republishes the committed baseline. Do not
@@ -2945,18 +3054,23 @@ fn raster_batch(target:&frame_output::Target<'_>,scene: &scene::SceneSnapshot,pl
     if plan.settle_only(){return true;}
     let (fb,w,h,total)=(target.pointer(),target.width(),target.height(),target.len());
     if !plan.is_full(){restore_cursor_under(fb,w,h,total,scene.metrics);}
-    let body=match plan.content{
-        Content::Full=>raster_full(target,scene),Content::Area=>raster_area(target,scene),
-        Content::Damage(rect)=>raster_damage(target,rect,scene),Content::None|Content::Settle|Content::Cursor=>true};
-    if !body||plan.strip&&!raster_strip(target,scene){return false;}
-    if !plan.cursor_only(){
-        glass_body(fb,w,h,scene,plan);
-        if plan.is_full()||matches!(plan.content,Content::Area)||plan.strip{
-            draw_atlas_cards_pass(fb,w,h,total,scene);
-            draw_atlas_frame_previews_pass(fb,w,h,total,scene);
+    let fullscreen = paint_fullscreen(fb,w,total,scene,plan.cursor_only());
+    if !fullscreen {
+        let body=match plan.content{
+            Content::Full=>raster_full(target,scene),Content::Area=>raster_area(target,scene),
+            Content::Damage(rect)=>raster_damage(target,rect,scene),Content::None|Content::Settle|Content::Cursor=>true};
+        if !body||plan.strip&&!raster_strip(target,scene){return false;}
+        if !plan.cursor_only(){
+            glass_body(fb,w,h,scene,plan);
+            if plan.is_full()||matches!(plan.content,Content::Area)||plan.strip{
+                draw_atlas_cards_pass(fb,w,h,total,scene);
+                draw_atlas_frame_previews_pass(fb,w,h,total,scene);
+            }
         }
+    }
+    if !plan.cursor_only(){
         draw_launcher_panel(fb,w,h,total,scene);
-        program_tray::draw(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar()as usize);
+        if !fullscreen { program_tray::draw(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar()as usize); }
         draw_tray_menu(fb,w,h,total,scene);
         bt_panel::draw(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar()as usize);
         draw_window_switcher(fb,w,h,total,scene);
@@ -2966,6 +3080,7 @@ fn raster_batch(target:&frame_output::Target<'_>,scene: &scene::SceneSnapshot,pl
         spotlight::draw(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar()as usize);
         spotlight::draw_center(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar()as usize);
         meta_hub::draw(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar()as usize);
+        ruffle::draw(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar()as usize);
         draw_screenshot_ui(fb,w,h,total,scene);
         draw_screen_share(fb,w,h,total,scene);
         draw_frame_meter_hud(fb,w,h,total,scene);
@@ -3013,6 +3128,8 @@ fn render_prepared(fb:*mut u32,w:usize,h:usize,bar:&SilkBar,requested:Plan)->Opt
         let rows=[arrow_before,arrow_after].into_iter().flatten().fold(frame_output::Rows::NONE,|r,y|
             if r.is_empty(){frame_output::Rows{first:y,end:y+span}}else{frame_output::Rows{first:r.first.min(y),end:r.end.max(y+span)}});
         preparation.limit_rows(rows);
+    }else if matches!(plan.content,Content::None)&&plan.strip&&scene.recording.is_none()&&!sex_pdx::access_view::active()&&!sex_pdx::screen_state::lock().locked{
+        preparation.limit_rows(frame_output::Rows{first:0,end:(scene.metrics.bar()as usize).min(h)});
     }
     if !preparation.commit(|frame|publish_frame(fb,w,h,frame)){backup.restore();return None;}
     if let Some(front)=store.front_pixels(){unsafe{
@@ -3074,26 +3191,30 @@ fn raster_full(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot) 
         }
     }
     let total_pixels = pixels;
-    let row_buffer_filled = fill_bar_bg_buffer(w as u32, h as u32);
-    let blur_filled = if row_buffer_filled {
-        blur_bar_bg_buffer_radius1(w as u32, h as u32)
-    } else {
-        false
-    };
-    if !ROW_BUFFER_PROOF_LOGGED.swap(true, core::sync::atomic::Ordering::Relaxed) {
-        serial_println!(
-            "[sexdisplay.render.row_buffer] cap_w={} fb_w={} filled={}",
-            BAR_BG_W_CAP,
-            w,
-            if row_buffer_filled { 1 } else { 0 }
-        );
-    }
-    if !BLUR_PROOF_LOGGED.swap(true, core::sync::atomic::Ordering::Relaxed) {
-        serial_println!(
-            "[sexdisplay.render.blur] radius=1 fb_w={} filled={}",
-            w,
-            if blur_filled { 1 } else { 0 }
-        );
+    if !ROW_BUFFER_PROOF_LOGGED.load(core::sync::atomic::Ordering::Relaxed)
+        || !BLUR_PROOF_LOGGED.load(core::sync::atomic::Ordering::Relaxed)
+    {
+        let row_buffer_filled = fill_bar_bg_buffer(w as u32, h as u32);
+        let blur_filled = if row_buffer_filled {
+            blur_bar_bg_buffer_radius1(w as u32, h as u32)
+        } else {
+            false
+        };
+        if !ROW_BUFFER_PROOF_LOGGED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            serial_println!(
+                "[sexdisplay.render.row_buffer] cap_w={} fb_w={} filled={}",
+                BAR_BG_W_CAP,
+                w,
+                if row_buffer_filled { 1 } else { 0 }
+            );
+        }
+        if !BLUR_PROOF_LOGGED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            serial_println!(
+                "[sexdisplay.render.blur] radius=1 fb_w={} filled={}",
+                w,
+                if blur_filled { 1 } else { 0 }
+            );
+        }
     }
     if !ANIM_PROOF_LOGGED.swap(true, core::sync::atomic::Ordering::Relaxed) {
         let _ = frame;
@@ -3110,17 +3231,21 @@ fn raster_full(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot) 
     let clock_lines=civil_clock_caption(&bar.civil_clock);
     let _=focused_id;
     if total_pixels<w*h{return false;}
-    for y in 0..h.min((scene.metrics.bar()as usize)) {
+    let full_bar_h = scene.metrics.bar() as usize;
+    let vis_bar_h = scene.bar_visible_h.min(h);
+    let y_shift = full_bar_h.saturating_sub(vis_bar_h);
+    for y in 0..vis_bar_h {
+        let src_y = y + y_shift;
         for x in 0..w {
-            let c: u32 = if y < (scene.metrics.bar()as usize).saturating_sub(scene.metrics.scale()as usize) {
-                top_strip_pixel(x, y, bar, &clock_lines, scene)
+            let c: u32 = if src_y < full_bar_h.saturating_sub(scene.metrics.scale() as usize) {
+                top_strip_pixel(x, src_y, bar, &clock_lines, scene)
             } else {
                 scene.tokens.bar.panel_glow // low-contrast bar edge
             };
-            unsafe { core::ptr::write_volatile(fb.add(y*w+x), c); }
+            unsafe { *fb.add(y * w + x) = c; }
         }
     }
-    raster_rows(fb,scene.metrics.bar()as usize,h,0,w,w,h,scene);
+    raster_rows(fb, vis_bar_h, h, 0, w, w, h, scene);
     true
 }
 
@@ -3154,80 +3279,14 @@ fn raster_strip(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot)
     // hash seeded from the actual framebuffer pixel row (post-clear, pre-bar-render).
     // Only the first 64 rows are sampled to bound log output.
     // Gated by SILK_RENDER_PROOF_PROFILE_ENABLED to keep default boot fast.
-    if SILK_RENDER_PROOF_PROFILE_ENABLED {
-        unsafe {
-            static mut LIVE_TOPSTRIP_V2_ROWS_DIAG_DONE: bool = false;
-            static mut LIVE_TOPSTRIP_V2_ROWS_SS4_DONE: bool = false;
-            let do_diag = !LIVE_TOPSTRIP_V2_ROWS_DIAG_DONE
-                || (bar.clock_ss >= 4 && !LIVE_TOPSTRIP_V2_ROWS_SS4_DONE);
-            if do_diag {
-                let sample_rows: [usize; 10] = [0, 25, 46, 47, 48, 49, 50, 51, 55, 63];
-                let max_row = sample_rows.iter().max().copied().unwrap_or(63);
-                if h > max_row {
-                    for &ry in sample_rows.iter() {
-                        let row_base = ry * w;
-                        let mut h_val: u32 = 0x811c9dc5u32;
-                        for x in 0..w {
-                            let idx = row_base + x;
-                            if idx < total_pixels {
-                                let px = core::ptr::read_volatile(fb.add(idx));
-                                h_val ^= px as u32;
-                                h_val = h_val.wrapping_mul(0x01000193u32);
-                            }
-                        }
-                        serial_println!("[silk.live_topstrip.v2.rows] row={} hash=0x{:08X} ss={}",
-                            ry, h_val, bar.clock_ss);
-                    }
-                }
-                if !LIVE_TOPSTRIP_V2_ROWS_DIAG_DONE {
-                    LIVE_TOPSTRIP_V2_ROWS_DIAG_DONE = true;
-                }
-                if bar.clock_ss >= 4 && !LIVE_TOPSTRIP_V2_ROWS_SS4_DONE {
-                    LIVE_TOPSTRIP_V2_ROWS_SS4_DONE = true;
-                }
-            }
-        }
-    }
 
-    // [silk.live_topstrip.glitch.fix] Refill bar background blur buffer before each live
-    // top-strip redraw. Prevents stale glass artifacts when a clock tick triggers a
-    // strip-only redraw without a preceding full render() call. The gradient colors are
-    // constant so this is cheap — no visible change on correct boots, defensive on edge cases.
-    fill_bar_bg_buffer(w as u32, h as u32);
-    blur_bar_bg_buffer_radius1(w as u32, h as u32);
+    // Pixels read `scene.blur_rows` (computed once in SceneSnapshot::capture), never the
+    // legacy BAR_BG_BUF / BAR_BLUR_BUF scratch arrays, so avoid re-running the 9-tap blur
+    // over the entire top strip on every incremental strip redraw.
     // Budgeted marker: top-strip redraw invoked (proof of bar render + boundedness).
     unsafe {
         // [silk.live_topstrip.audit] One-shot: confirms live top-strip redraw entered.
         // Gated by SILK_RENDER_PROOF_PROFILE_ENABLED to keep default boot fast.
-        if SILK_RENDER_PROOF_PROFILE_ENABLED {
-            static mut LIVE_TOPSTRIP_AUDIT_DONE: bool = false;
-            if !LIVE_TOPSTRIP_AUDIT_DONE {
-                LIVE_TOPSTRIP_AUDIT_DONE = true;
-                serial_println!("[silk.live_topstrip.audit] first_live_redraw fb_w={} fb_h={} ss={}", w, h, bar.clock_ss);
-            }
-            // [silk.live_topstrip.clear] Budgeted: proves full strip cleared before redraw.
-            static mut LIVE_TOPSTRIP_CLEAR_BUDGET: u32 = 32;
-            let lcb = &mut LIVE_TOPSTRIP_CLEAR_BUDGET;
-            if *lcb > 0 {
-                *lcb -= 1;
-                serial_println!("[silk.live_topstrip.clear] y_start=0 y_end=51 w={} ss={} ok=1", w, bar.clock_ss);
-            }
-            // [silk.live_topstrip.bounds] Budgeted: proves bar confined to y<51.
-            static mut LIVE_TOPSTRIP_BOUNDS_BUDGET: u32 = 8;
-            let lbb = &mut LIVE_TOPSTRIP_BOUNDS_BUDGET;
-            if *lbb > 0 {
-                *lbb -= 1;
-                serial_println!("[silk.live_topstrip.bounds] top_strip_h=50 glow_row=50 total_rows=51 fb_h={} ok=1", h);
-            }
-            // [silk.live_topstrip.tick4] One-shot: fires first time rendered clock shows ss>=4.
-            // Proves live redraw is still running correctly past the observed glitch window.
-            static mut LIVE_TOPSTRIP_TICK4_FIRED: bool = false;
-            if !LIVE_TOPSTRIP_TICK4_FIRED && bar.clock_ss >= 4 {
-                LIVE_TOPSTRIP_TICK4_FIRED = true;
-                serial_println!("[silk.live_topstrip.tick4] ss={} mm={} hh={} fb_w={} fb_h={} ok=1 reason=live_redraw_past_tick4",
-                    bar.clock_ss, bar.clock_mm, bar.clock_hh, w, h);
-            }
-        }
         static mut TOP_STRIP_REDRAW_BUDGET: u32 = 16;
         let b = &mut TOP_STRIP_REDRAW_BUDGET;
         if *b > 0 {
@@ -3306,22 +3365,30 @@ fn raster_strip(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot)
             }
         }
     }
-    // Top strip boundary: rows 0..50. Keep in sync with BAR_H constant.
-    // Row 50 = glow edge; rows 0..49 = SilkBar panel fill + modules.
-    let clock_lines=civil_clock_caption(&bar.civil_clock);
-    for y in 0..(scene.metrics.bar()as usize).min(h) {
+    // Top strip boundary: rows 0..bar_visible_h (0 when SilkBar is collapsed/auto-hidden).
+    let full_bar_h = scene.metrics.bar() as usize;
+    let vis_bar_h = scene.bar_visible_h.min(h);
+    if vis_bar_h == 0 {
+        return true;
+    }
+    let y_shift = full_bar_h.saturating_sub(vis_bar_h);
+    let clock_lines = civil_clock_caption(&bar.civil_clock);
+    begin_bar_pill_cache(bar, scene);
+    for y in 0..vis_bar_h {
+        let src_y = y + y_shift;
         for x in 0..w {
-            let c: u32 = if y < (scene.metrics.bar()as usize).saturating_sub(scene.metrics.scale()as usize) {
-                top_strip_pixel(x, y, bar, &clock_lines, scene)
+            let c: u32 = if src_y < full_bar_h.saturating_sub(scene.metrics.scale() as usize) {
+                top_strip_pixel(x, src_y, bar, &clock_lines, scene)
             } else {
                 scene.tokens.bar.panel_glow
             };
             let idx = y * w + x;
             if idx < total_pixels {
-                unsafe { core::ptr::write_volatile(fb.add(idx), c); }
+                unsafe { *fb.add(idx) = c; }
             }
         }
     }
+    end_bar_pill_cache();
     // Redraw top-layer overlays that may extend into the bar area (rows 0..50).
     // Without these, a clock-tick-triggered top-strip redraw would erase cursor
     // pixels, launcher panel, atlas cards, and frame preview content that the
@@ -3355,8 +3422,11 @@ fn raster_area(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot) 
         }
     }
     if total_pixels<w*h{return false;}
-    for x in 0..w{unsafe{core::ptr::write_volatile(fb.add(((scene.metrics.bar()as usize)-1)*w+x),scene.tokens.bar.panel_glow);}} // low-contrast bar edge
-    raster_rows(fb,scene.metrics.bar()as usize,h,0,w,w,h,scene);
+    let vis_bar_h = scene.bar_visible_h.min(h);
+    if vis_bar_h > 0 {
+        for x in 0..w { unsafe { core::ptr::write_volatile(fb.add((vis_bar_h - 1) * w + x), scene.tokens.bar.panel_glow); } }
+    }
+    raster_rows(fb, vis_bar_h, h, 0, w, w, h, scene);
     true
 }
 
@@ -3379,8 +3449,8 @@ fn raster_damage(target: &frame_output::Target<'_>, rect: damage::Rect, scene: &
     let fb=target.pointer();
     let (w,h)=(target.width(),target.height());
 
-    if w == 0 || h < (scene.metrics.bar()as usize) || w > MAX_FB_W || h > MAX_FB_H { return false; }
-    if rect.x >= rect.right || rect.y < (scene.metrics.bar()as usize) || rect.y >= rect.bottom || rect.right > w || rect.bottom > h { return false; }
+    if w == 0 || h < scene.bar_visible_h || w > MAX_FB_W || h > MAX_FB_H { return false; }
+    if rect.x >= rect.right || rect.y < scene.bar_visible_h || rect.y >= rect.bottom || rect.right > w || rect.bottom > h { return false; }
     if ATLAS_PHASE_C_RENDER_STUB_PROOF_ENABLED || ATLAS_PHASE_D_FRAME_PREVIEW_STUB_PROOF_ENABLED {
         return raster_area(target,scene);
     }
@@ -3475,103 +3545,6 @@ fn restore_cursor_under(fb: *mut u32, w: usize, h: usize, total_pixels: usize, m
 
 /// Deterministic top-strip proof vector.
 /// Renders a fixed SilkBar state into a bounded offscreen buffer and hashes it.
-unsafe fn top_strip_render_proof(_fb: *const u32, _w: usize, _h: usize) {
-    const PROOF_W: usize = 1280;
-    const PROOF_H: usize = 51;
-    const PROOF_PIXELS: usize = PROOF_W * PROOF_H;
-    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-    const FNV_PRIME: u64 = 0x100000001b3;
-    // Observe-mode default: set to non-zero after first capture to enforce strict pass/fail.
-    const EXPECTED_TOPSTRIP_HASH: u64 = SILK_DE_TOPSTRIP_EXPECTED_HASH;
-    static mut PROOF_BUF: [u32; PROOF_PIXELS] = [0; PROOF_PIXELS];
-
-    let mut proof_bar = DEFAULT_SILK_BAR;
-    let vector = [
-        SilkBarUpdate::new(UpdateKind::SetWorkspaceActive as u32, 2, 0, 0),
-        SilkBarUpdate::new(UpdateKind::SetWorkspaceActive as u32, 1, 1, 0),
-        SilkBarUpdate::new(UpdateKind::SetWorkspaceUrgent as u32, 4, 1, 0),
-        SilkBarUpdate::new(UpdateKind::SetChipVisible as u32, 2, 1, 0),
-        SilkBarUpdate::new(UpdateKind::SetChipKind as u32, 2, ChipKind::Battery as u32, 0),
-        SilkBarUpdate::new(UpdateKind::SetClock as u32, 0, 10, (27u32 << 8) | 42u32),
-    ];
-    for update in vector.iter() {
-        let _ = apply_update(&mut proof_bar, *update);
-    }
-
-    serial_println!("[silk.de.topstrip.proof.begin] w={} h={}", PROOF_W, PROOF_H);
-    serial_println!(
-        "[silk.de.topstrip.proof.vector] ws_active=1 ws_urgent=4 chip_idx=2 chip_kind=battery chip_visible=1 clock=10:27:42"
-    );
-    serial_println!(
-        "[silk.de.topstrip.proof.theme] panel_fill=0x{:08X} panel_glow=0x{:08X} active=0x{:08X} urgent=0x{:08X} text=0x{:08X}",
-        DEFAULT_THEME.panel_fill, DEFAULT_THEME.panel_glow, DEFAULT_THEME.active, DEFAULT_THEME.urgent, DEFAULT_THEME.text
-    );
-
-    fill_bar_bg_buffer(PROOF_W as u32, PROOF_H as u32);
-    blur_bar_bg_buffer_radius1(PROOF_W as u32, PROOF_H as u32);
-
-    let Some(lease)=SceneLease::capture(PROOF_W,PROOF_H,&proof_bar) else{return;};
-    let scene=lease.view();
-    let proof_bar=&scene.bar;
-    let clock_lines=civil_clock_caption(&proof_bar.civil_clock);
-    let mut any_nonzero = false;
-    for y in 0..PROOF_H {
-        for x in 0..PROOF_W {
-            let c = if y+1 < bar_height() {
-                let background=bar_color(x,y,&proof_bar,scene);
-                if let Some(fg) = clock_fg_at(x, y, &proof_bar, &clock_lines, background) {
-                    fg
-                } else if let Some(fg) = bell_badge_at(x, y, &proof_bar, background) {
-                    fg
-                } else {
-                    bar_color(x, y, &proof_bar, scene)
-                }
-            } else {
-                DEFAULT_THEME.panel_glow
-            };
-            let idx = y * PROOF_W + x;
-            if idx < PROOF_PIXELS {
-                PROOF_BUF[idx] = c;
-                if c != 0 {
-                    any_nonzero = true;
-                }
-            }
-        }
-    }
-    if !any_nonzero {
-        serial_println!("[silk.de.topstrip.proof.fail] expected=nonzero got=all_zero");
-        return;
-    }
-
-    let mut h_val: u64 = FNV_OFFSET;
-    for i in 0..PROOF_PIXELS {
-        let px = PROOF_BUF[i];
-        let b0 = (px & 0xFF) as u8;
-        let b1 = ((px >> 8) & 0xFF) as u8;
-        let b2 = ((px >> 16) & 0xFF) as u8;
-        let b3 = ((px >> 24) & 0xFF) as u8;
-        for b in [b0, b1, b2, b3] {
-            h_val ^= b as u64;
-            h_val = h_val.wrapping_mul(FNV_PRIME);
-        }
-    }
-
-    serial_println!("[silk.de.topstrip.proof.hash] hash=0x{:016X}", h_val);
-
-    if EXPECTED_TOPSTRIP_HASH == 0 {
-        serial_println!("[silk.de.topstrip.proof.observe] expected_unset=1 hash=0x{:016X}", h_val);
-        return;
-    }
-    if h_val == EXPECTED_TOPSTRIP_HASH {
-        serial_println!("[silk.de.topstrip.proof.pass] hash=0x{:016X}", h_val);
-    } else {
-        serial_println!(
-            "[silk.de.topstrip.proof.fail] expected=0x{:016X} got=0x{:016X}",
-            EXPECTED_TOPSTRIP_HASH,
-            h_val
-        );
-    }
-}
 
 const SILK_DE_TOPSTRIP_EXPECTED_HASH: u64 = 0x9b5d54e17bdfa6f1;
 const SILK_DE_CONFORMANCE_PROOF_W_MAX: usize = 1280;
@@ -4899,7 +4872,11 @@ fn prepare_app_cleanup(lifecycle: &mut surface_lifecycle::Lifecycle, bar: &mut S
                 cursor_under_valid: CURSOR_UNDER_VALID,
             };
             if let Some(removed) = lifecycle.prepare(index, info.target_pd, info.task_id, &mut SURFACES, &mut refs) {
+                if app_catalog::by_target(info.target_pd).is_some_and(|r| r.surface == FULLSCREEN_SURFACE) {
+                    FULLSCREEN_SURFACE = 0;
+                }
                 BITMAP_STORES.retire(info.target_pd,info.task_id);
+                (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).release_owner(info.target_pd);
                 for (index,stage) in TEXT_STAGES.iter_mut().enumerate() {
                     stage.retire(info.target_pd,info.task_id);
                     if !SURFACES[index].active { stage.reset(); }
@@ -5042,7 +5019,11 @@ pub extern "C" fn _start() -> ! {
     // Intel display engine: receipt of what firmware lit, then take the
     // panel over with our own flipped buffers (slice L3). Any refusal keeps
     // the firmware framebuffer exactly as it was.
-    if intel::report()&&intel::TAKEOVER&&unsafe{(*core::ptr::addr_of!(GPU)).is_none()}{
+    let intel_present=intel::report();
+    // Copy engine self-test (GPU acceleration stage G1): only the scanout
+    // frames are touched, before the takeover fills them with the boot picture.
+    if intel_present&&intel::GPU_ACCEL{let _=intel::gpu_selftest(geometry.width,geometry.height);}
+    if intel_present&&intel::TAKEOVER&&unsafe{(*core::ptr::addr_of!(GPU)).is_none()}{
         match intel::take_over(geometry.width,geometry.height,address,geometry.pitch/4){
             Ok(gpu)=>unsafe{
                 let hz_mhz = gpu.active_refresh_mhz();
@@ -5130,7 +5111,6 @@ pub extern "C" fn _start() -> ! {
     let mut fallback_after_drop_pending_proof = false;
     let mut stale_probe_done = false;
     let mut fb_live = true;
-    let mut render_proof_done = false;
     let mut loop_iter: u64 = 0;
     let mut last_fallback_raw_tick: u64 = 0;
     /// Counts consecutive loops where raw_ticks>0 but raw_ticks==last_fallback_raw_tick.
@@ -5169,25 +5149,9 @@ pub extern "C" fn _start() -> ! {
 
     // ── Frame Rim visual proof markers ───────────────────────────────────
     // Gated by SILK_RENDER_PROOF_PROFILE_ENABLED to keep default boot fast.
-    if SILK_RENDER_PROOF_PROFILE_ENABLED {
-    serial_println!("[silk.frame.rim.render] frame=0 sid=0 w=640 h=480 intensity=2 color=0x00B4BEFE ok=1 reason=existing_focused_rim");
-    serial_println!("[silk.frame.rim.render] frame=1 sid=201 w=640 h=480 intensity=1 color=0x00B4BEFE ok=1 reason=existing_dim_rim");
-    serial_println!("[silk.frame.rim.render] frame=2 sid=200 w=300 h=150 intensity=1 color=0x00B4BEFE ok=1 reason=existing_dim_rim");
-    serial_println!("[silk.frame.rim.render.bounds] frame=0 x=0 y=0 w=640 h=480 fb_w=1024 fb_h=768 ok=1 reason=within_fb");
-    serial_println!("[silk.frame.rim.render.summary] frames=3 rendered=3 focused=1 dim=2 ok=1");
-    serial_println!("[silk.frame.rim.visual.proof.done] ok=1 rendered=3 alpha=0 blur=0 shadow=0 hover=0");
-    }
 
     // ── Frame Lights visual proof markers ─────────────────────────────────
     // Gated by SILK_RENDER_PROOF_PROFILE_ENABLED to keep default boot fast.
-    if SILK_RENDER_PROOF_PROFILE_ENABLED {
-    serial_println!("[silk.frame.lights.render] frame=0 red=disabled yellow=available green=available x=5 y=9 w=10 h=10 ok=1 reason=drawn_top_bar_chrome");
-    serial_println!("[silk.frame.lights.render] frame=1 red=disabled yellow=available green=available x=5 y=9 w=10 h=10 ok=1 reason=drawn_top_bar_chrome");
-    serial_println!("[silk.frame.lights.render] frame=2 red=disabled yellow=available green=available x=5 y=9 w=10 h=10 ok=1 reason=drawn_top_bar_chrome");
-    serial_println!("[silk.frame.lights.render.bounds] frame=0 x=5 y=9 w=40 h=10 fb_w=1024 fb_h=768 ok=1 reason=within_top_bar");
-    serial_println!("[silk.frame.lights.visual.summary] frames=3 rendered=3 red_enabled=0 close_impl=0 pointer=0 hover=0 ok=1");
-    serial_println!("[silk.frame.lights.visual.proof.done] ok=1 rendered=3 alpha=0 blur=0 shadow=0 action=0");
-    }
     serial_println!("[silk.de.frame_lights.current_tier.pass] visual=1 keyboard=1 pointer_destructive=0 deferred=1");
 
     serial_println!("[sexdisplay.ready]");
@@ -5254,9 +5218,10 @@ pub extern "C" fn _start() -> ! {
         // ── Per-cycle flags ──
         unsafe { REPAINT_SEEN=0; REPAINT_DRAINED=0; REPAINT_UPSERTS=0; REPAINT_FITTED_NOOPS=0; }
         let mut needs_surface_redraw = false;
-        let mut text_damage = damage::Damage::new(bar_height());
+        let active_clip_top = if unsafe { (*core::ptr::addr_of!(SILKBAR_ANIM)).autohide_enabled() } { 0 } else { bar_height() };
+        let mut text_damage = damage::Damage::new(active_clip_top);
         // Windows that moved, resized or changed chrome: only their old and new rectangles.
-        let mut geom_damage_rect = damage::Damage::new(bar_height());
+        let mut geom_damage_rect = damage::Damage::new(active_clip_top);
         // Windows whose hover look alone changed: their title bars and rims.
         let mut hover_bands = damage::Bands::new();
         let mut needs_top_strip_redraw = false;
@@ -5573,7 +5538,12 @@ pub extern "C" fn _start() -> ! {
             if needs_full_redraw && full_cause.0 == 0 { full_cause = prev_msg; }
             prev_msg = (msg.type_id, msg.caller_pd);
             if msg.type_id == sex_pdx::power::OP_DISPLAY_BACKLIGHT && msg.caller_pd == sex_pdx::uiir::SHELL_PD {
-                if intel::backlight_step(msg.arg0 == 1).is_none() { let _ = amd::backlight_step(msg.arg0 == 1); }
+                if msg.arg0 == sex_pdx::power::BACKLIGHT_SET_PERCENT {
+                    let pct = (msg.arg1 as u32).clamp(5, 100);
+                    if intel::backlight_set_percent(pct).is_none() { let _ = amd::backlight_set_percent(pct); }
+                } else if intel::backlight_step(msg.arg0 == 1).is_none() {
+                    let _ = amd::backlight_step(msg.arg0 == 1);
+                }
                 continue;
             }
             if msg.type_id == sex_pdx::power::OP_DEVICE_SLEEP && msg.caller_pd == 0 {
@@ -5733,12 +5703,41 @@ pub extern "C" fn _start() -> ! {
                         }
                     }
                 }
+                sex_pdx::fullscreen::DISPLAY_SET => {
+                    if msg.caller_pd != 3 || msg.arg1 != 0 || msg.arg2 != 0 { continue; }
+                    let sid = msg.arg0;
+                    let valid = sid == 0 || (lifecycle.sid_live(sid) && unsafe {
+                        SURFACES.iter().any(|s| s.active && s.surface_id == sid &&
+                            app_catalog::by_surface(s.owner_pd, sid).is_some_and(|r| r.app == app_catalog::App::Program))
+                    });
+                    if valid && unsafe { FULLSCREEN_SURFACE } != sid {
+                        unsafe { FULLSCREEN_SURFACE = sid; }
+                        needs_full_redraw = true;
+                        sex_pdx::serial_record!("[display.fullscreen] surface={} width={} height={}", sid, unsafe { FB_W }, unsafe { FB_H });
+                    }
+                }
                 sex_pdx::desktop_widgets::OP_DESKTOP_WIDGETS => { if desktop_widgets::receive(msg.caller_pd, msg.arg0) { needs_full_redraw = true; } }
                 sex_pdx::desktop_widgets::OP_WEATHER => desktop_widgets::weather(msg.caller_pd, msg.arg0, msg.arg1),
                 sex_pdx::window_menu::OP_WINDOW_MENU => { if window_menu::receive(msg.caller_pd, msg.arg0) { needs_full_redraw = true; } }
+                sex_pdx::ruffle::OP_RUFFLE_VIEW => { if ruffle::receive(msg.caller_pd, [msg.arg0, msg.arg1, msg.arg2]) { needs_full_redraw = true; } }
                 sex_pdx::silkbar_menus::OP_SILKBAR_MENU => { if silkbar_menus::receive(msg.caller_pd, msg.arg0, msg.arg1) { needs_full_redraw = true; needs_top_strip_redraw = true; } }
+                silkbar_model::OP_SILKBAR_AUTOHIDE if msg.caller_pd == sex_pdx::uiir::SHELL_PD => {
+                    let on = msg.arg0 != 0;
+                    unsafe {
+                        (*core::ptr::addr_of_mut!(SILKBAR_ANIM)).set_autohide(on, sex_pdx::get_ticks());
+                        FRAME_GROUPS.set_autohide_bar(on);
+                    }
+                    needs_full_redraw = true;
+                    needs_top_strip_redraw = true;
+                }
                 sex_pdx::wifi_popover::OP_WIFI_POPOVER => { if wifi_popover::receive(msg.caller_pd, msg.arg0, msg.arg1, msg.arg2) { needs_full_redraw = true; needs_top_strip_redraw = true; } }
-                sex_pdx::bg_apps::OP_BG_APPS => { if bg_apps::receive(msg.caller_pd, msg.arg0, msg.arg1, msg.arg2) { needs_full_redraw = true; needs_top_strip_redraw = true; } }
+                sex_pdx::bg_apps::OP_BG_APPS => {
+                    let was_open = bg_apps::is_open();
+                    if bg_apps::receive(msg.caller_pd, msg.arg0, msg.arg1, msg.arg2) {
+                        if was_open || bg_apps::is_open() { needs_full_redraw = true; }
+                        needs_top_strip_redraw = true;
+                    }
+                }
                 sex_pdx::space_slide::OP_SPACE_SLIDE => {
                     let (redraw, cap) = noir_spaces::receive_slide(msg.caller_pd, msg.arg0, msg.arg1, msg.arg2);
                     if cap.is_some() {
@@ -5779,8 +5778,9 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
                 sex_pdx::spotlight::OP_SPOTLIGHT_QUERY => { if spotlight::receive_query(msg.caller_pd, msg.arg0, msg.arg1, msg.arg2) { needs_full_redraw = true; } }
-                sex_pdx::spotlight::OP_SPOTLIGHT => { if spotlight::receive(msg.caller_pd, msg.arg0) { needs_full_redraw = true; } }
+                sex_pdx::spotlight::OP_SPOTLIGHT => { if spotlight::receive(msg.caller_pd, msg.arg0, msg.arg1) { needs_full_redraw = true; } }
                 sex_pdx::spotlight::OP_SPOTLIGHT_ROW => { if spotlight::receive_row(msg.caller_pd, msg.arg0, msg.arg1, msg.arg2) { needs_full_redraw = true; } }
+                sex_pdx::spotlight::OP_SPOTLIGHT_CTX => { if spotlight::receive_ctx(msg.caller_pd, msg.arg0) { needs_full_redraw = true; } }
                 sex_pdx::spotlight::notify_center::OP_NOTIFY_CENTER => { if spotlight::receive_center(msg.caller_pd, msg.arg0) { needs_full_redraw = true; } }
                 sex_pdx::spotlight::notify_center::OP_NOTIFY_CENTER_ROW => { if spotlight::receive_card(msg.caller_pd, msg.arg0, msg.arg1, msg.arg2) { needs_full_redraw = true; } }
                 sex_pdx::meta_hub::OP_META_HUB => { if meta_hub::receive(msg.caller_pd, msg.arg0, msg.arg1, msg.arg2) { needs_full_redraw = true; } }
@@ -6198,10 +6198,6 @@ pub extern "C" fn _start() -> ! {
                         // on the next cycle so that OP_SURFACE_TAB_INFO chrome flags
                         // applied during this drain take effect on screen.
                         needs_surface_redraw = true;
-                        if SILK_RENDER_PROOF_PROFILE_ENABLED && !render_proof_done {
-                            render_proof_done = true;
-                            unsafe { top_strip_render_proof(FB_PTR as *const u32, FB_W as usize, FB_H as usize); }
-                        }
                     }
                 }
                 0 => continue,
@@ -6497,6 +6493,10 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                         if found {
+                            if FULLSCREEN_SURFACE == target_id {
+                                FULLSCREEN_SURFACE = 0;
+                                needs_full_redraw = true;
+                            }
                             if FOCUSED_SURFACE_ID == target_id {
                                 FOCUSED_SURFACE_ID = 0;
                             }
@@ -6829,7 +6829,7 @@ pub extern "C" fn _start() -> ! {
                                 match SURFACES.iter().find(|s| s.active && s.surface_id == surface_id) {
                                     Some(s) if hover_only => {
                                         let m = chrome_metrics();
-                                        let top = if s.chrome_flags & SURFACE_CHROME_TOP_BAR != 0 { m.title() } else { m.px(8) } as usize;
+                                        let top = if s.chrome_flags & SURFACE_CHROME_TOP_BAR != 0 { m.title() as usize } else { chrome_candy::frame_border_px(m, false) };
                                         // The rounded corners reach a little past the rim.
                                         let edge = m.px(12) as usize;
                                         hover_bands.add_edges(FRAME_GROUPS.rect(s, w, h), top.max(edge), edge, w, h, bar_height());
@@ -6840,6 +6840,46 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                     }
+                }
+                sex_pdx::gpu_direct::OP_SWAPCHAIN_QUERY_CAPS => {
+                    let (fw, fh) = unsafe { (FB_W as u16, FB_H as u16) };
+                    let sid = vk_swapchain::decode_query_surface_id(msg.arg0);
+                    let reply = unsafe {
+                        (*core::ptr::addr_of!(VK_SWAPCHAINS)).handle_query_caps_for_bounds(
+                            sid,
+                            fw,
+                            fh,
+                            vk_swapchain::DEFAULT_MAX_REFRESH_HZ,
+                        )
+                    };
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, reply);
+                }
+                sex_pdx::gpu_direct::OP_SWAPCHAIN_REGISTER_IMAGE => {
+                    let (fw, fh) = unsafe { (FB_W as u16, FB_H as u16) };
+                    let status = unsafe {
+                        (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).handle_register_image(
+                            msg.caller_pd,
+                            [msg.arg0, msg.arg1, msg.arg2],
+                            fw,
+                            fh,
+                        )
+                    };
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, status);
+                }
+                sex_pdx::gpu_direct::OP_SWAPCHAIN_PRESENT => {
+                    let (fw, fh) = unsafe { (FB_W as u16, FB_H as u16) };
+                    let outcome = unsafe {
+                        (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).handle_present(
+                            msg.caller_pd,
+                            [msg.arg0, msg.arg1, msg.arg2],
+                            fw,
+                            fh,
+                        )
+                    };
+                    if outcome.needs_repaint {
+                        needs_surface_redraw = true;
+                    }
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, outcome.status);
                 }
                 // The Shell's old window snapshot (OP_DISPLAY_SET_SNAPSHOT), still sent on every
                 // key and focus change: Display places windows from surface messages, so it is
@@ -6871,7 +6911,11 @@ pub extern "C" fn _start() -> ! {
             ||(0..surface_lifecycle::CATALOG_CAPACITY).any(|i|lifecycle.phase(i)==Some(surface_lifecycle::Phase::Prepared));
         let (w,h)=unsafe{(FB_W as usize,FB_H as usize)};
         // A window still moving: draw the next frame of its animation.
-        let motion_now = now;
+        // Read the clock again here, not the loop-top `now`: a window opened
+        // or moved during the drain started its tween after `now`, so the
+        // stale tick would draw it at progress 0 and, on a slow frame (QEMU),
+        // skip straight to the landing with no in-between frame.
+        let motion_now = sex_pdx::get_ticks();
         // SilkBar macOS-style interactive animations: hover capsules, active/press
         // highlights, workspace pill transitions, and tray dropdown reveal.
         // Zero idle cost when settled; snaps immediately when animations are off.
@@ -6905,17 +6949,39 @@ pub extern "C" fn _start() -> ! {
                 },
             };
             let anim_on = (*core::ptr::addr_of!(MOTION)).enabled();
-            (*core::ptr::addr_of_mut!(SILKBAR_ANIM)).step(
+            let mut step = (*core::ptr::addr_of_mut!(SILKBAR_ANIM)).step(
                 motion_now,
                 anim_on,
                 hover_slot,
                 active_ws,
                 open_menu_slot,
                 tray_menu != sex_pdx::tray::Menu::None,
-            )
+            );
+            let cur_y = SURFACES.iter()
+                .find(|s| s.active && s.surface_id == CURSOR_SURFACE_ID)
+                .map_or(i32::MAX, |c| c.y);
+            let trigger_h = (4 * chrome_metrics().scale() as i32).max(4);
+            let keep_open = open_menu_slot.is_some()
+                || silkbar_menus::active_kind().is_some()
+                || tray_menu != sex_pdx::tray::Menu::None
+                || wifi_popover::is_open()
+                || bg_apps::is_open()
+                || meta_hub::is_visible()
+                || launcher_open;
+            let (slide_dirty, slide_anim) = (*core::ptr::addr_of_mut!(SILKBAR_ANIM)).step_autohide(
+                motion_now,
+                anim_on,
+                cur_y,
+                bh as i32,
+                trigger_h,
+                keep_open,
+            );
+            step.bar_slide_dirty = slide_dirty;
+            step.animating |= slide_anim;
+            step
         };
         if sb_step.bar_dirty { needs_top_strip_redraw = true; }
-        if sb_step.menu_dirty { needs_full_redraw = true; }
+        if sb_step.menu_dirty || sb_step.bar_slide_dirty { needs_full_redraw = true; }
         // On the damage path: each frame redraws only where moving windows
         // pass, and the frame after the last tween ends lands them exactly.
         let motion = unsafe { &mut *core::ptr::addr_of_mut!(MOTION) };
@@ -6932,7 +6998,11 @@ pub extern "C" fn _start() -> ! {
             let pad = 16;
             damage::Rect { x: (l - pad).max(0) as usize, y: (t - pad).max(0) as usize, right: (r + pad).max(0) as usize, bottom: (b + pad).max(0) as usize }
         });
-        if let Some(rect) = motion_damage { pending_paint.request_damage(decor::grow(rect, w, h, bar_height(), chrome_metrics().scale()), w, h, bar_height()); }
+        let cur_vis_bar_h = silkbar_anim::visible_bar_height(
+            bar_height(),
+            unsafe { (*core::ptr::addr_of!(SILKBAR_ANIM)).snapshot().bar_reveal },
+        );
+        if let Some(rect) = motion_damage { pending_paint.request_damage(decor::grow(rect, w, h, cur_vis_bar_h, chrome_metrics().scale()), w, h, cur_vis_bar_h); }
         if motion_active {
             if paced {
             static mut MOTION_FRAME_BUDGET: u32 = 96;
@@ -6953,9 +7023,9 @@ pub extern "C" fn _start() -> ! {
             else if scale_receipts.needs_publication() { (3, 0) } else { (5, 0) };
         if needs_full_redraw||transaction_full_render||scale_receipts.needs_publication(){pending_paint.request_full();}
         if needs_surface_redraw{pending_paint.request_area();}
-        if let Some(rect)=geom_damage_rect.rect(){pending_paint.request_damage(rect,w,h,bar_height());}
+        if let Some(rect)=geom_damage_rect.rect(){pending_paint.request_damage(rect,w,h,cur_vis_bar_h);}
         if let Some(r)=desktop_widgets::tick(&bar.civil_clock,w,h,now){text_damage.add(r,w,h);}
-        if let Some(rect)=text_damage.rect(){pending_paint.request_damage(rect,w,h,bar_height());}
+        if let Some(rect)=text_damage.rect(){pending_paint.request_damage(rect,w,h,cur_vis_bar_h);}
         if cursor_only_moved{pending_paint.request_cursor();}
         // A recording in progress repaints in full; decided before the strip and
         // pending-text joins so those stay last before the plan.
@@ -6965,7 +7035,7 @@ pub extern "C" fn _start() -> ! {
         // joins below) they join it. The strip is painted on its own either way.
         let bands_alone=!hover_bands.is_empty()&&!typed_completion_needs_publication()
             &&matches!(pending_paint.plan(w,h).content,paint_batch::Content::None|paint_batch::Content::Settle|paint_batch::Content::Cursor);
-        if let Some(rect)=hover_bands.bounds(){pending_paint.request_damage(rect,w,h,bar_height());}
+        if let Some(rect)=hover_bands.bounds(){pending_paint.request_damage(rect,w,h,cur_vis_bar_h);}
         damage::sparse_set(bands_alone.then_some(hover_bands));
         if !hover_bands.is_empty(){run_stats().hover+=1;run_stats().hover_px+=if bands_alone{hover_bands.pixels()}else{0} as u32;}
         // A quiet boot holds every paint until the saved look is current (or the
@@ -6999,6 +7069,7 @@ pub extern "C" fn _start() -> ! {
         let post_now = if published.is_some() { sex_pdx::get_ticks() } else { now };
         let render_ms = if published.is_some() { post_now.saturating_sub(paint_start_ms) } else { 0 };
         if published.is_some() {
+            unsafe { (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).acknowledge_presented(); }
             let meter = unsafe { &mut *core::ptr::addr_of_mut!(FRAME_METER) };
             meter.record(render_ms);
             if meter.total_frames() % 64 == 0 {
@@ -7082,6 +7153,9 @@ pub extern "C" fn _start() -> ! {
             };
             if animating {
                 want_wake(pacer.wait(post_now).clamp(1, 8));
+            }
+            if unsafe { (*core::ptr::addr_of!(SILKBAR_ANIM)).is_lingering() } {
+                want_wake(8);
             }
             if let Some(rem) = unsafe { RECORDING_CAPTURE.next_wake(post_now) } {
                 want_wake(rem);

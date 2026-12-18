@@ -353,17 +353,123 @@ fn cstates(aml: &Aml, cpu: &AmlName) -> (Vec<(u8, u16, u32)>, Option<CstDiag>) {
         if state.len() < 4 { continue; }
         let Object::Buffer(reg) = &*state[0] else { continue };
         let (Some(kind), Some(latency)) = (int_of(&state[1]), int_of(&state[2])) else { continue };
-        if entries == 0 && reg.len() >= 6 { first = (reg[3], reg[4], reg[5], kind, latency); }
+        let (space, width, offset) = if reg.len() >= 6 { (reg[3], reg[4], reg[5]) } else { (0, 0, 0) };
+        if entries == 0 && reg.len() >= 6 { first = (space, width, offset, kind, latency); }
+        let idx = entries;
         entries += 1;
         // Generic register descriptor: 0x82, len(2), space, width, offset, access, address(8).
-        if reg.len() < 12 || reg[0] != 0x82 || reg[3] != 0x7F || reg[4] != 1 || reg[5] != 2 { continue; }
-        let hint = u32::from_le_bytes([reg[7], reg[8], reg[9], reg[10]]);
-        if kind >= 2 && latency <= 1000 { out.push((kind as u8, latency as u16, hint)); }
+        let ffh = reg.len() >= 12 && reg[0] == 0x82 && space == 0x7F && width == 1 && offset == 2;
+        let hint = if reg.len() >= 11 { u32::from_le_bytes([reg[7], reg[8], reg[9], reg[10]]) } else { 0 };
+        let accepted = ffh && kind >= 2 && latency <= u16::MAX as u64;
+        serial_println!("[sexacpi.cst.raw] index={} kind={} latency_us={} hint={:#x} space={:#x} width={} offset={} accepted={}",
+            idx, kind, latency, hint, space, width, offset, accepted as u8);
+        if accepted { out.push((kind as u8, latency as u16, hint)); }
     }
     let diag = if out.is_empty() {
         Some(CstDiag::Filtered { entries, first_space: first.0, first_width: first.1, first_offset: first.2, first_kind: first.3, first_latency: first.4 })
     } else { None };
     (out, diag)
+}
+
+/// Evaluates processor `_OSC` (or `_PDC` fallback) on ACPI processor objects so Intel
+/// `CpuSsdt` firmware dynamically loads `Cpu0Cst` / `ApCst` SSDTs via AML `Load` before
+/// `_CST` is queried. Advertises ONLY `ACPI_PROC_CAP_C_CAPABILITY_SMP` (`0x031A`) from
+/// Linux `include/acpi/proc_cap_intel.h` (used by `arch_acpi_set_proc_cap_bits()` in
+/// `arch/x86/include/asm/acpi.h`), omitting P-state, HWP, and T-state/throttling bits
+/// so firmware does not expect SexOS to manage `Cpu0Ist`/`Cpu0Hwp`/`Cpu0Tst`.
+/// A failed `_OSC`/`_PDC` or `Load` only logs and falls back without panicking `sexacpi`.
+fn processor_osc(aml: &Aml, cpus: &[AmlName]) {
+    // Intel processor _OSC UUID: 4077A616-290C-47BE-9EBD-D87058713953 (mixed-endian).
+    const UUID: [u8; 16] = [0x16, 0xA6, 0x77, 0x40, 0x0C, 0x29, 0xBE, 0x47, 0x9E, 0xBD, 0xD8, 0x70, 0x58, 0x71, 0x39, 0x53];
+    // Linux include/acpi/proc_cap_intel.h: ACPI_PROC_CAP_C_CAPABILITY_SMP
+    //   0x0002 = ACPI_PROC_CAP_C_C1_HALT   (C1 via HLT)
+    //   0x0008 = ACPI_PROC_CAP_SMP_C1PT    (SMP C1)
+    //   0x0010 = ACPI_PROC_CAP_SMP_C2C3    (SMP C2/C3)
+    //   0x0100 = ACPI_PROC_CAP_C_C1_FFH    (C1 via MWAIT/FFH)
+    //   0x0200 = ACPI_PROC_CAP_C_C2C3_FFH  (C2/C3 via MWAIT/FFH)
+    const CAPS: u32 = 0x0002 | 0x0008 | 0x0010 | 0x0100 | 0x0200; // 0x031A
+    for (idx, cpu) in cpus.iter().enumerate() {
+        let mut osc_buf = [0u8; 8];
+        osc_buf[4..8].copy_from_slice(&CAPS.to_le_bytes());
+        let osc_args = alloc::vec![
+            WrappedObject::new(Object::Buffer(UUID.to_vec())),
+            WrappedObject::new(Object::Integer(1)),
+            WrappedObject::new(Object::Integer(2)),
+            WrappedObject::new(Object::Buffer(osc_buf.to_vec())),
+        ];
+        match eval_result(aml, cpu, "_OSC", osc_args) {
+            Ok(Some(res)) => {
+                if idx == 0 {
+                    let status = if let Object::Buffer(b) = &*res {
+                        if b.len() >= 4 { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { 0 }
+                    } else { 0 };
+                    serial_println!("[sexacpi.cpu.osc] cpu={} method=_OSC ok=1 caps={:#x} status={:#x}", cpu, CAPS, status);
+                }
+                continue;
+            }
+            Err(e) => {
+                if idx == 0 {
+                    serial_println!("[sexacpi.cpu.osc] cpu={} method=_OSC ok=0 caps={:#x} err={:?}", cpu, CAPS, e);
+                }
+                continue;
+            }
+            Ok(None) => {}
+        }
+        let mut pdc_buf = [0u8; 12];
+        pdc_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        pdc_buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+        pdc_buf[8..12].copy_from_slice(&CAPS.to_le_bytes());
+        let pdc_args = alloc::vec![WrappedObject::new(Object::Buffer(pdc_buf.to_vec()))];
+        match eval_result(aml, cpu, "_PDC", pdc_args) {
+            Ok(Some(_)) if idx == 0 => serial_println!("[sexacpi.cpu.osc] cpu={} method=_PDC ok=1 caps={:#x}", cpu, CAPS),
+            Ok(None) if idx == 0 => serial_println!("[sexacpi.cpu.osc] cpu={} method=none ok=0 caps={:#x}", cpu, CAPS),
+            Err(e) if idx == 0 => serial_println!("[sexacpi.cpu.osc] cpu={} method=_PDC ok=0 caps={:#x} err={:?}", cpu, CAPS, e),
+            _ => {}
+        }
+    }
+}
+
+/// Named-guess CPU-model MWAIT fallback used ONLY if firmware still omits `_CST` after
+/// `_OSC`/`_PDC` + AML `Load`. Upstream Linux `drivers/idle/intel_idle.c` has NO Tiger Lake
+/// table (`intel_idle_ids` omits TGL; Linux relies on firmware `_CST` loaded via `_OSC`).
+/// These entries are an explicit guess adapted from `skl_cstates[]` (lines 736-803) and
+/// `adl_l_cstates[]` (lines 918-958) for `INTEL_TIGERLAKE_L (0x8C)` / `INTEL_TIGERLAKE (0x8D)`:
+///   - C6  (ACPI C2, hint 0x20): exit_latency = 85 us  (guess from `skl_cstates[]` & Dell TGL-H)
+///   - C8  (ACPI C3, hint 0x40): exit_latency = 200 us (guess from `skl_cstates[]` & `adl_l_cstates[]`)
+///   - C10 (ACPI C3, hint 0x60): exit_latency = 230 us (guess from `adl_l_cstates[]`; `skl_cstates[]`
+///     uses 890 us and Dell TGL-H `_CST` uses 253 us — 230 us keeps `2 * latency <= 1000 us`).
+/// Every entry is gated on `CPUID(5, 0).edx` reporting >= 1 hardware sub-state; non-matching
+/// CPUs return `None` and keep the HLT fallback.
+fn intel_fallback_cstates() -> Option<(u8, Vec<(u8, u16, u32)>)> {
+    let leaf0 = core::arch::x86_64::__cpuid_count(0, 0);
+    if leaf0.eax < 5 || leaf0.ebx != u32::from_le_bytes(*b"Genu")
+        || leaf0.edx != u32::from_le_bytes(*b"ineI")
+        || leaf0.ecx != u32::from_le_bytes(*b"ntel")
+    {
+        return None;
+    }
+    let sig = core::arch::x86_64::__cpuid_count(1, 0).eax;
+    let base_fam = (sig >> 8) & 0xF;
+    let ext_fam = (sig >> 20) & 0xFF;
+    let family = if base_fam == 0xF { base_fam + ext_fam } else { base_fam };
+    let base_mod = (sig >> 4) & 0xF;
+    let ext_mod = (sig >> 16) & 0xF;
+    let model = if base_fam == 6 || base_fam == 0xF { (ext_mod << 4) | base_mod } else { base_mod } as u8;
+    if family != 6 || !matches!(model, 0x8C | 0x8D) { return None; }
+    let mwait_edx = core::arch::x86_64::__cpuid_count(5, 0).edx;
+    const TIGERLAKE: [(u8, u16, u32); 3] = [
+        (2, 85, 0x20),  // C6  (intel_idle.c skl_cstates[])
+        (3, 200, 0x40), // C8  (intel_idle.c skl_cstates[] / adl_l_cstates[])
+        (3, 230, 0x60), // C10 (intel_idle.c adl_l_cstates[])
+    ];
+    let mut out = Vec::new();
+    for &(kind, latency, hint) in &TIGERLAKE {
+        let cstate = (hint >> 4) & 0xF;
+        let substate = hint & 0xF;
+        let supported = (mwait_edx >> ((cstate + 1) * 4)) & 0xF;
+        if supported > substate { out.push((kind, latency, hint)); }
+    }
+    (!out.is_empty()).then_some((model, out))
 }
 
 // ── Discrete GPU power (D3cold) ────────────────────────────────────────────
@@ -521,30 +627,37 @@ fn acpi_on(aml: &Aml, dev: &AmlName, cut: &[AmlName], log: &mut String) {
 
 /// The firmware state the x17's dGPU power methods (`PG00._ON/_OFF` -> `PGON/PGOF`) branch
 /// on, and the levels of the power and reset GPIOs they drive. Read only; logged around
-/// every power step so a failed step shows what the firmware saw.
+/// every power step so a failed step shows what the firmware saw. Logged when a phase reads
+/// differently from its last log (first cycle, then changes only): every HDMI plug-in wakes
+/// the GPU, and four two-line dumps per cycle pushed driver lines out of the log ring.
 const FW_NAMES: [&str; 22] = ["TDGC", "DGCX", "OSYS", "SGGP", "P1GP", "OPCE", "DGPS", "GPRF", "CTXT", "S1B1", "SCB1",
     "P1L0", "P1VI", "IVD1", "PWE1", "PWG1", "PWA1", "HRE1", "HRG1", "HRA1", "VEID", "PG00._STA"];
+/// Hash (FNV-1a) of each phase's last logged dump: before_on, after_on, before_off, after_off.
+static FW_LAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 fn fw_state(aml: &Aml, dev: &AmlName, phase: &str) {
     use core::fmt::Write;
     let mut line = String::new();
+    let mut gpio = String::new();
     for n in FW_NAMES {
         match aml.read_value(n, dev) {
             Some(v) => { let _ = write!(line, " {}={:#x}", n, v); }
             None => { let _ = write!(line, " {}=none", n); }
         }
     }
-    // Two lines: the x17's log viewer cuts an entry after three screen rows.
-    serial_println!("[sexacpi.gpu.fw] phase={}{}", phase, line);
-    line.clear();
     // \_SB.GGOV (pad) = the output level of a GPIO pad: power enable and reset.
     for (what, pad) in [("power", "PWG1"), ("reset", "HRG1")] {
         let level = aml.read_value(pad, dev).and_then(|p| {
             let ggov = AmlName::from_str("\\_SB.GGOV").ok()?;
             aml.evaluate_if_present(ggov, alloc::vec![WrappedObject::new(Object::Integer(p))]).ok().flatten()
         }).and_then(|o| int_of(&o));
-        let _ = write!(line, " {}_gpio={}", what, level.map_or(String::from("none"), |v| alloc::format!("{}", v)));
+        let _ = write!(gpio, " {}_gpio={}", what, level.map_or(String::from("none"), |v| alloc::format!("{}", v)));
     }
-    serial_println!("[sexacpi.gpu.fw] phase={} gpio:{}", phase, line);
+    let slot = ["before_on", "after_on", "before_off", "after_off"].iter().position(|p| *p == phase);
+    let hash = line.bytes().chain(gpio.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    if let Some(i) = slot { if FW_LAST[i].swap(hash, Ordering::Relaxed) == hash { return; } }
+    // Two lines: the x17's log viewer cuts an entry after three screen rows.
+    serial_println!("[sexacpi.gpu.fw] phase={}{}", phase, line);
+    serial_println!("[sexacpi.gpu.fw] phase={} gpio:{}", phase, gpio);
 }
 
 struct Gpu { index: usize, gpu: Bdf, label: &'static str, chain: Vec<Bdf>, port_alone: bool }
@@ -1012,17 +1125,19 @@ fn load() -> Option<&'static Aml> {
     }
     let tables = streams.len();
     let mut loaded = 0;
+    let mut oems: Vec<&'static str> = Vec::new();
     for (i, stream) in streams.into_iter().enumerate() {
+        // ACPI SDT header bytes 16..24 hold the 8-byte OEM Table ID.
+        let oem = core::str::from_utf8(&stream[16..24]).unwrap_or("?").trim_end_matches(['\0', ' ']);
+        oems.push(oem);
         match bounded(|| aml.load_table(&stream[36..])) {
             Ok(()) => loaded += 1,
             Err(e) => {
-                // ACPI SDT header bytes 16..24 hold the 8-byte OEM Table ID.
-                let oem = core::str::from_utf8(&stream[16..24]).unwrap_or("?").trim_end_matches(['\0', ' ']);
                 serial_println!("[sexacpi.table.err] index={} oem={} len={} err={:?}", i, oem, stream.len(), e);
             }
         }
     }
-    serial_println!("[sexacpi.tables] loaded={} of={}", loaded, tables);
+    serial_println!("[sexacpi.tables] loaded={} of={} oems={:?}", loaded, tables, oems);
     (loaded > 0).then_some(aml)
 }
 
@@ -1055,6 +1170,7 @@ pub extern "C" fn _start() -> ! {
             }
         }
         let devices = inventory(aml);
+        processor_osc(aml, &devices.processors);
         let (cstate, cst_diag) = match devices.processors.first() {
             Some(cpu) => cstates(aml, cpu),
             None => (Vec::new(), None),
@@ -1066,14 +1182,29 @@ pub extern "C" fn _start() -> ! {
         | (devices.thermal.len().min(255) as u64) << 16 | (devices.i2c_hid.len().min(255) as u64) << 24 | 1 << 32;
     let _ = w::call4(w::FW_INVENTORY, counts, s5, 0);
     let mut last_idle_err = w::OK;
-    let idle = cstate.iter().fold(u64::MAX, |any, &(kind, latency, hint)| {
+    let mut fallback_model: Option<(u8, usize)> = None;
+    let effective_cstates = if cstate.is_empty() && matches!(cst_diag, Some(CstDiag::NoCst) | None) {
+        if let Some((model, states)) = intel_fallback_cstates() {
+            fallback_model = Some((model, states.len()));
+            states
+        } else {
+            cstate
+        }
+    } else {
+        cstate
+    };
+    let idle = effective_cstates.iter().fold(u64::MAX, |any, &(kind, latency, hint)| {
         let r = w::call4(w::FW_IDLE, kind as u64 | (latency as u64) << 8 | (hint as u64) << 32, 0, 0)[0];
         if r == w::OK { r } else { last_idle_err = r; any }
     });
-    if idle != w::OK {
+    if idle == w::OK {
+        if let Some((model, count)) = fallback_model {
+            serial_println!("[sexacpi.idle.fallback] idle=mwait source=intel_model_guess model={:#x} states={} reason=no_cst", model, count);
+        }
+    } else {
         if devices.processors.is_empty() {
             serial_println!("[sexacpi.idle.fallback] idle=hlt reason=no_processors");
-        } else if cstate.is_empty() {
+        } else if effective_cstates.is_empty() {
             let cpu = &devices.processors[0];
             match cst_diag {
                 Some(CstDiag::NoCst) | None => serial_println!("[sexacpi.idle.fallback] idle=hlt reason=no_cst cpu={}", cpu),
@@ -1084,7 +1215,7 @@ pub extern "C" fn _start() -> ! {
                 }
             }
         } else {
-            serial_println!("[sexacpi.idle.fallback] idle=hlt reason=fw_idle_rejected states={} err={:#x}", cstate.len(), last_idle_err);
+            serial_println!("[sexacpi.idle.fallback] idle=hlt reason=fw_idle_rejected states={} err={:#x}", effective_cstates.len(), last_idle_err);
         }
     }
     serial_println!("[sexacpi.ready] aml=1 batteries={} ac={} lids={} thermal={} processors={} i2c_hid={} s5={:#x} idle={} ec={} backlight={}",

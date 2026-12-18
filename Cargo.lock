@@ -548,6 +548,7 @@ dependencies = [
 name = "batik-core"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "libm",
  "miniz_oxide 0.9.1",
  "sex-archive",
@@ -695,6 +696,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -728,6 +730,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdeb9d870516001442e364c5220d3574d2da8dc765554b4a617230d33fa58ef5"
 dependencies = [
  "objc2 0.6.5",
+]
+
+[[package]]
+name = "bobbinrun"
+version = "0.1.0"
+dependencies = [
+ "sex-bobbin",
+ "sex-pdx",
+ "sex-satin",
 ]
 
 [[package]]
@@ -916,6 +927,7 @@ name = "cabaret-plugins"
 version = "0.1.0"
 dependencies = [
  "cabaret-core",
+ "crc32fast",
  "libm",
  "sex-color",
  "sex-wasm",
@@ -925,6 +937,7 @@ dependencies = [
 name = "cabaret-proto"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "libm",
  "sha2 0.10.9",
 ]
@@ -938,6 +951,7 @@ dependencies = [
  "sex-dav",
  "sex-fetch",
  "sex-font",
+ "sex-office",
  "sex-pdx",
  "sex-theme",
 ]
@@ -1410,6 +1424,7 @@ dependencies = [
 name = "corset-core"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "sex-crypt",
  "sex-disk",
  "sex-volumes",
@@ -2006,6 +2021,7 @@ dependencies = [
  "fiat-crypto",
  "rustc_version",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -2168,6 +2184,7 @@ dependencies = [
  "const-oid 0.10.3",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -2363,6 +2380,7 @@ dependencies = [
  "ed25519",
  "sha2 0.10.9",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -4142,6 +4160,7 @@ checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 dependencies = [
  "ctutils",
  "typenum",
+ "zeroize",
 ]
 
 [[package]]
@@ -4813,11 +4832,13 @@ dependencies = [
  "linked_list_allocator",
  "sex-graphics",
  "sex-http",
+ "sex-js",
  "sex-net-config",
  "sex-pdx",
  "sex-time",
  "sex-tls",
  "sex-web",
+ "sha2 0.10.9",
  "silkclient",
  "spin",
 ]
@@ -4963,6 +4984,7 @@ dependencies = [
 name = "leeloo-keychain"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "chacha20poly1305",
  "hmac 0.12.1",
  "sha2 0.10.9",
@@ -5163,6 +5185,7 @@ dependencies = [
 name = "loom-remote"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "hmac 0.12.1",
  "sex-http",
  "sex-ssh",
@@ -5337,6 +5360,7 @@ dependencies = [
  "pkcs8 0.11.0",
  "shake",
  "signature 3.0.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -5351,6 +5375,7 @@ dependencies = [
  "rand_core 0.10.1",
  "sha3",
  "shake",
+ "zeroize",
 ]
 
 [[package]]
@@ -5478,6 +5503,7 @@ dependencies = [
  "ctutils",
  "hybrid-array",
  "num-traits",
+ "zeroize",
 ]
 
 [[package]]
@@ -5550,6 +5576,7 @@ dependencies = [
  "once_cell",
  "pp-rs",
  "rustc-hash 1.1.0",
+ "spirv",
  "thiserror 2.0.21",
  "unicode-ident",
 ]
@@ -5798,6 +5825,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "nvkpin"
+version = "0.1.0"
+dependencies = [
+ "sex-pdx",
 ]
 
 [[package]]
@@ -6208,6 +6242,10 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 [[package]]
 name = "patchwork"
 version = "0.1.0"
+dependencies = [
+ "sex-crypt",
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "path_abs"
@@ -6235,6 +6273,9 @@ dependencies = [
  "sex-image",
  "sex-office",
  "sex-std",
+ "sex-theme",
+ "sha2 0.10.9",
+ "unicode-segmentation",
  "vellum-edit",
 ]
 
@@ -6258,6 +6299,7 @@ dependencies = [
  "sex-font",
  "sex-pdx",
  "sex-theme",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -6540,9 +6582,12 @@ dependencies = [
 name = "polyamour"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "crc32fast",
  "png 0.18.1",
  "polyamour-wasm",
  "sex-3d",
+ "sex-font",
  "sex-icons",
  "sex-office",
  "sex-pdx",
@@ -6764,6 +6809,8 @@ name = "quil-core"
 version = "0.1.0"
 dependencies = [
  "memchr",
+ "miniz_oxide 0.9.1",
+ "sha1 0.10.7",
 ]
 
 [[package]]
@@ -7690,6 +7737,32 @@ name = "sex-acp"
 version = "0.1.0"
 
 [[package]]
+name = "sex-acquire"
+version = "0.1.0"
+dependencies = [
+ "sex-torrent",
+]
+
+[[package]]
+name = "sex-acquire-server"
+version = "0.1.0"
+dependencies = [
+ "sex-acquire",
+ "sex-torrent",
+]
+
+[[package]]
+name = "sex-agent"
+version = "0.1.0"
+
+[[package]]
+name = "sex-agent-server"
+version = "0.1.0"
+dependencies = [
+ "sex-agent",
+]
+
+[[package]]
 name = "sex-amd-pm"
 version = "0.1.0"
 dependencies = [
@@ -7704,6 +7777,7 @@ dependencies = [
  "sex-fetch",
  "sex-font",
  "sex-pdx",
+ "sex-scene-gpu",
  "sex-spell",
  "sex-textedit",
  "sex-theme",
@@ -7734,8 +7808,17 @@ name = "sex-bt"
 version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
+ "crc32fast",
  "p256",
 ]
+
+[[package]]
+name = "sex-build"
+version = "0.1.0"
+
+[[package]]
+name = "sex-build-gpu"
+version = "0.1.0"
 
 [[package]]
 name = "sex-calendar"
@@ -7753,6 +7836,8 @@ dependencies = [
 name = "sex-cobrowse"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "crc32fast",
  "miniz_oxide 0.9.1",
  "serde_json",
  "sex-html",
@@ -7778,6 +7863,31 @@ version = "0.1.0"
 dependencies = [
  "libm",
  "sex-image",
+]
+
+[[package]]
+name = "sex-comms"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "hmac 0.12.1",
+ "serde",
+ "serde_json",
+ "sex-ice",
+ "sex-rtc",
+ "sex-sdp",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "shibari",
+]
+
+[[package]]
+name = "sex-comms-server"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sex-comms",
 ]
 
 [[package]]
@@ -7814,18 +7924,47 @@ version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
  "argon2",
+ "blake3",
+ "ed25519-dalek",
+ "hkdf",
+ "ml-dsa",
+ "ml-kem",
  "sha2 0.10.9",
+ "slh-dsa",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
 name = "sex-dav"
 version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+]
+
+[[package]]
+name = "sex-debrid"
+version = "0.1.0"
+dependencies = [
+ "sex-torrent",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "sex-debrid-server"
+version = "0.1.0"
+dependencies = [
+ "sex-debrid",
+]
 
 [[package]]
 name = "sex-disk"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "crc32fast",
  "ed25519-compact",
+ "sex-crypt",
  "sha2 0.10.9",
 ]
 
@@ -7860,6 +7999,23 @@ dependencies = [
  "sex-image",
  "sex-xml",
  "zune-inflate",
+]
+
+[[package]]
+name = "sex-edge"
+version = "0.1.0"
+dependencies = [
+ "sex-http",
+ "sex-ice",
+ "sex-shields",
+ "sex-wg",
+]
+
+[[package]]
+name = "sex-edge-server"
+version = "0.1.0"
+dependencies = [
+ "sex-edge",
 ]
 
 [[package]]
@@ -7902,6 +8058,7 @@ dependencies = [
 name = "sex-fetch"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "psl",
  "zune-inflate",
 ]
@@ -7924,9 +8081,12 @@ dependencies = [
 name = "sex-gl"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "libm",
  "naga",
  "pp-rs",
+ "sex-app",
+ "sex-pdx",
 ]
 
 [[package]]
@@ -7963,6 +8123,7 @@ dependencies = [
 name = "sex-graphics"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "sex-pdx",
  "sex-theme",
 ]
@@ -7986,6 +8147,10 @@ version = "0.1.0"
 [[package]]
 name = "sex-hotswap"
 version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "sex-html"
@@ -7995,8 +8160,10 @@ version = "0.1.0"
 name = "sex-http"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "psl",
  "sex-net-config",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -8050,6 +8217,14 @@ name = "sex-imsm"
 version = "0.1.0"
 
 [[package]]
+name = "sex-init"
+version = "0.1.0"
+
+[[package]]
+name = "sex-io-ring"
+version = "0.1.0"
+
+[[package]]
 name = "sex-iommu"
 version = "0.1.0"
 
@@ -8057,6 +8232,7 @@ version = "0.1.0"
 name = "sex-js"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "serde_json",
  "sex-app",
  "sex-fetch",
@@ -8068,6 +8244,7 @@ dependencies = [
  "sex-webaudio",
  "sha2 0.10.9",
  "wasmi",
+ "wasmparser 0.228.0",
 ]
 
 [[package]]
@@ -8173,6 +8350,7 @@ dependencies = [
 name = "sex-mail"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "leeloo-keychain",
 ]
 
@@ -8198,6 +8376,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-media-srv"
+version = "0.1.0"
+dependencies = [
+ "sex-ebook",
+ "sex-episodes",
+ "sex-xml",
+]
+
+[[package]]
+name = "sex-media-srv-server"
+version = "0.1.0"
+dependencies = [
+ "sex-media-srv",
+]
+
+[[package]]
 name = "sex-mesh"
 version = "0.1.0"
 dependencies = [
@@ -8206,14 +8400,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-migrate"
+version = "0.1.0"
+dependencies = [
+ "leeloo-trousseau",
+ "serde",
+ "serde_json",
+ "sex-multipass",
+ "sha2 0.10.9",
+ "shibari",
+ "tempfile",
+]
+
+[[package]]
 name = "sex-multipass"
 version = "0.1.0"
 dependencies = [
+ "chacha20poly1305",
+ "hmac 0.12.1",
+ "leeloo-trousseau",
  "p256",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "shibari",
+ "zeroize",
 ]
 
 [[package]]
@@ -8243,6 +8454,19 @@ dependencies = [
  "sex-font",
  "sex-icons",
  "sex-pdx",
+ "sex-theme",
+]
+
+[[package]]
+name = "sex-ops"
+version = "0.1.0"
+
+[[package]]
+name = "sex-ops-app"
+version = "0.1.0"
+dependencies = [
+ "sex-ops",
+ "sex-std",
 ]
 
 [[package]]
@@ -8398,6 +8622,7 @@ name = "sex-ssh"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "base64 0.23.1",
  "ed25519-compact",
  "ml-kem",
  "p256",
@@ -8413,6 +8638,10 @@ dependencies = [
  "sex-pdx",
  "sex-vt",
 ]
+
+[[package]]
+name = "sex-suspend"
+version = "0.1.0"
 
 [[package]]
 name = "sex-textedit"
@@ -8471,7 +8700,9 @@ dependencies = [
 name = "sex-torrent"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "crypto-bigint",
+ "sex-disk",
  "sex-episodes",
  "sha1 0.10.7",
  "sha2 0.10.9",
@@ -8486,6 +8717,25 @@ name = "sex-uvc"
 version = "0.1.0"
 dependencies = [
  "sex-image",
+]
+
+[[package]]
+name = "sex-vault"
+version = "0.1.0"
+dependencies = [
+ "hmac 0.12.1",
+ "sex-calendar",
+ "sex-dav",
+ "sex-vcard",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "sex-vault-server"
+version = "0.1.0"
+dependencies = [
+ "sex-vault",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -8508,6 +8758,8 @@ version = "0.1.0"
 name = "sex-vt"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "crc32fast",
  "miniz_oxide 0.8.9",
  "regex-automata",
  "rustybuzz",
@@ -8530,13 +8782,18 @@ dependencies = [
 name = "sex-web"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "crc32fast",
  "libm",
+ "serde_json",
  "sex-canvas",
  "sex-fetch",
  "sex-font",
+ "sex-gl",
  "sex-html",
  "sex-image",
  "sex-js",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -8576,6 +8833,13 @@ name = "sex-xml"
 version = "0.1.0"
 
 [[package]]
+name = "sex-youtube"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "sex-zebra"
 version = "0.1.0"
 dependencies = [
@@ -8602,6 +8866,7 @@ dependencies = [
 name = "sexbell"
 version = "0.1.0"
 dependencies = [
+ "harness",
  "linked_list_allocator",
  "sex-acp",
  "sex-hda-realtek",
@@ -8614,9 +8879,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "sexbench"
+version = "0.1.0"
+dependencies = [
+ "sex-app",
+ "sex-pdx",
+]
+
+[[package]]
+name = "sexbuild"
+version = "0.1.0"
+dependencies = [
+ "sex-build",
+ "sex-std",
+]
+
+[[package]]
+name = "sexc-pool"
+version = "0.1.0"
+
+[[package]]
 name = "sexdisplay"
 version = "0.1.0"
 dependencies = [
+ "harness",
  "sex-font",
  "sex-gpu-amd",
  "sex-gpu-intel",
@@ -8697,6 +8983,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sexinit"
+version = "0.1.0"
+dependencies = [
+ "linked_list_allocator",
+ "sex-init",
+ "sex-pdx",
+]
+
+[[package]]
 name = "sexinput"
 version = "0.1.0"
 dependencies = [
@@ -8714,6 +9009,7 @@ name = "sexnet"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.1",
+ "harness",
  "leeloo-keychain",
  "libsys",
  "linked_list_allocator",
@@ -8731,13 +9027,30 @@ dependencies = [
 name = "sexport"
 version = "0.1.0"
 dependencies = [
- "libm",
  "sex-app",
- "sex-archive",
  "sex-fetch",
  "sex-image",
  "sex-pdx",
+ "sexport-ui",
+ "weft",
+]
+
+[[package]]
+name = "sexport-core"
+version = "0.1.0"
+source = "git+https://github.com/xirtus/sexport?rev=d1b17dc03ecd28935ff6faa2e989ded446ca1d65#d1b17dc03ecd28935ff6faa2e989ded446ca1d65"
+dependencies = [
+ "sex-archive",
+ "sex-fetch",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "sexport-ui"
+version = "0.1.0"
+source = "git+https://github.com/xirtus/sexport?rev=d1b17dc03ecd28935ff6faa2e989ded446ca1d65#d1b17dc03ecd28935ff6faa2e989ded446ca1d65"
+dependencies = [
+ "sexport-core",
  "weft",
 ]
 
@@ -8762,6 +9075,7 @@ dependencies = [
  "libsys",
  "linked_list_allocator",
  "serde",
+ "sex-disk",
  "sex-pdx",
  "sex-rt",
  "spin",
@@ -8926,6 +9240,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
 dependencies = [
  "digest 0.11.3",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -8936,6 +9251,7 @@ dependencies = [
  "sex-config",
  "sex-graphics",
  "sex-ime",
+ "sex-init",
  "sex-keymap",
  "sex-pdx",
  "sex-rt",
@@ -9048,6 +9364,26 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "slh-dsa"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0dd7976c8380341ee0de5d3f492465e8dd7d4f8a8d77819676346de9143313a8"
+dependencies = [
+ "const-oid 0.10.3",
+ "digest 0.11.3",
+ "hmac 0.13.0",
+ "hybrid-array",
+ "pkcs8 0.11.0",
+ "rand_core 0.10.1",
+ "sha2 0.11.1",
+ "shake",
+ "signature 3.0.0",
+ "typenum",
+ "zerocopy 0.8.63",
+ "zeroize",
+]
 
 [[package]]
 name = "slotmap"
@@ -9187,6 +9523,7 @@ dependencies = [
  "sex-graphics",
  "sex-pdx",
  "sex-time",
+ "tether-proto",
 ]
 
 [[package]]
@@ -9197,6 +9534,7 @@ version = "0.1.0"
 name = "spindle-shell"
 version = "0.1.0"
 dependencies = [
+ "sex-init",
  "sex-shape",
 ]
 
@@ -9216,6 +9554,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d96d2d1d716fb500937168cc09353ffdc7a012be8475ac7308e1bdf0e3923300"
 dependencies = [
  "lock_api",
+]
+
+[[package]]
+name = "spirv"
+version = "0.4.0+sdk-1.4.341.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9571ea910ebd84c86af4b3ed27f9dbdc6ad06f17c5f96146b2b671e2976744f"
+dependencies = [
+ "bitflags 2.13.1",
 ]
 
 [[package]]
@@ -9242,11 +9589,14 @@ dependencies = [
 name = "splicy"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "sex-app",
+ "sex-font",
  "sex-media",
  "sex-office",
  "sex-pdx",
  "sex-splice",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -9263,6 +9613,9 @@ name = "sponge-cursor"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "spreadeagle"
@@ -9272,8 +9625,10 @@ dependencies = [
  "gridcraft-engine",
  "quick-xml 0.41.0",
  "serde_json",
+ "sex-font",
  "sex-office",
  "sex-std",
+ "sex-theme",
  "zip 3.0.0",
 ]
 
@@ -10063,12 +10418,16 @@ dependencies = [
 name = "tether-bridge"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "tether-proto",
 ]
 
 [[package]]
 name = "tether-proto"
 version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "textwrap"
@@ -11187,6 +11546,7 @@ dependencies = [
  "egui",
  "png 0.18.1",
  "sex-egui",
+ "sex-font",
  "sex-std",
  "soma-core",
  "spindle-shell",
@@ -11267,6 +11627,8 @@ dependencies = [
  "hayro",
  "lopdf",
  "miniz_oxide 0.9.1",
+ "p256",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -11666,6 +12028,7 @@ dependencies = [
  "sex-uvc",
  "sex-web",
  "sex-webaudio",
+ "sex-youtube",
 ]
 
 [[package]]
@@ -12398,6 +12761,7 @@ checksum = "c7e468321c81fb07fa7f4c636c3972b9100f0346e5b6a9f2bd0603a52f7ed277"
 dependencies = [
  "curve25519-dalek",
  "rand_core 0.6.4",
+ "zeroize",
 ]
 
 [[package]]

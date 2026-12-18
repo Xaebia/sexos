@@ -252,6 +252,73 @@ fn pattern(index: usize, seed: u8) -> u8 {
     (index as u8).wrapping_mul(53) ^ (index >> 8) as u8 ^ seed
 }
 
+/// GA104 `AMPERE_DMA_COPY_B` (`0xC7B5`) method offsets for hardware-accelerated
+/// inline-constant VRAM zeroing (matching `clc7b5.h`).
+pub const CE2_METHOD_SET_SEMAPHORE_A: u32 = 0x0240;
+pub const CE2_METHOD_LAUNCH_DMA: u32 = 0x0300;
+pub const CE2_METHOD_OFFSET_OUT_UPPER: u32 = 0x0408;
+pub const CE2_METHOD_LINE_LENGTH_IN: u32 = 0x0418;
+pub const CE2_METHOD_SET_REMAP_CONST_A: u32 = 0x0700;
+pub const CE2_METHOD_SET_REMAP_COMPONENTS: u32 = 0x0708;
+
+/// `NVC7B5_SET_REMAP_COMPONENTS`: `DST_X = CONST_A (4)`, `DST_Y/Z/W = NO_WRITE (6)`,
+/// `COMPONENT_SIZE = FOUR (3)` (4 bytes), `NUM_SRC_COMPONENTS = ONE (0)`,
+/// `NUM_DST_COMPONENTS = ONE (0)`. Each element in `LINE_LENGTH_IN` zeroes 4 bytes.
+pub const CE2_REMAP_COMPONENTS_ZERO_4B: u32 =
+    4 | (6 << 4) | (6 << 8) | (6 << 12) | (3 << 16);
+
+/// `NVC7B5_LAUNCH_DMA` for linear inline-zero with completion fence:
+/// `DATA_TRANSFER_TYPE = NON_PIPELINED (2)`, `FLUSH_ENABLE = TRUE (1 << 2)`,
+/// `SEMAPHORE_TYPE = RELEASE_ONE_WORD_SEMAPHORE (1 << 3)`,
+/// `SRC_MEMORY_LAYOUT = PITCH (1 << 7)`, `DST_MEMORY_LAYOUT = PITCH (1 << 8)`,
+/// `REMAP_ENABLE = TRUE (1 << 10)`, `DISABLE_PLC = TRUE (1 << 26)`.
+pub const CE2_LAUNCH_DMA_INLINE_ZERO: u32 =
+    2 | (1 << 2) | (1 << 3) | (1 << 7) | (1 << 8) | (1 << 10) | (1 << 26);
+
+/// Encode a 15-word `AMPERE_DMA_COPY_B` (`0xC7B5`) push-buffer descriptor that
+/// zeroes `bytes` (4-byte aligned, non-empty) at GPU VA `dst` using
+/// `SET_REMAP_CONST_A = 0` + `REMAP_ENABLE = 1`, then releases a one-word
+/// completion semaphore `payload` at GPU VA `fence`.
+///
+/// Method offsets and bit fields follow NVIDIA's `clc7b5.h` and R535 UVM's
+/// `uvm_hal_ampere_ce_plc_mode_c7b5` (`DISABLE_PLC = 1`).
+pub fn ce2_inline_zero(dst: u64, bytes: u32, fence: u64, payload: u32) -> Option<[u32; 15]> {
+    const CE_VA_LIMIT: u64 = 1 << 49;
+    const SEC_OP_INC_METHOD: u32 = 1;
+    let bytes64 = u64::from(bytes);
+    if bytes == 0
+        || bytes % 4 != 0
+        || dst % 4 != 0
+        || fence % 4 != 0
+        || dst > CE_VA_LIMIT - bytes64
+        || fence > CE_VA_LIMIT - 4
+    {
+        return None;
+    }
+    // Never overwrite the completion semaphore with the zero fill.
+    if dst < fence + 4 && fence < dst + bytes64 {
+        return None;
+    }
+    let inc = |method, count| sex_satin::push::header(SEC_OP_INC_METHOD, sex_satin::push::SUBC_COPY, method, count);
+    Some([
+        inc(CE2_METHOD_SET_SEMAPHORE_A, 3),
+        (fence >> 32) as u32,
+        fence as u32,
+        payload,
+        inc(CE2_METHOD_SET_REMAP_CONST_A, 1),
+        0,
+        inc(CE2_METHOD_SET_REMAP_COMPONENTS, 1),
+        CE2_REMAP_COMPONENTS_ZERO_4B,
+        inc(CE2_METHOD_OFFSET_OUT_UPPER, 2),
+        (dst >> 32) as u32,
+        dst as u32,
+        inc(CE2_METHOD_LINE_LENGTH_IN, 1),
+        bytes / 4,
+        inc(CE2_METHOD_LAUNCH_DMA, 1),
+        CE2_LAUNCH_DMA_INLINE_ZERO,
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +385,40 @@ mod tests {
             dma.page_mut(Page::Fence)[..8].copy_from_slice(&[3, 0, 0, 0, 4, 0, 0, 0]);
         }
         assert_eq!(unsafe { dma.verify(3) }, Verification::Complete);
+    }
+
+    #[test]
+    fn ce2_inline_zero_encodes_exact_ga104_c7b5_remap_and_launch_words() {
+        let dst = 0x1_2000_0000u64;
+        let bytes = 0x1_0000u32; // 64 KiB chunk
+        let fence = 0x0070_0000u64;
+        let payload = 0xdead_beefu32;
+        let words = ce2_inline_zero(dst, bytes, fence, payload).unwrap();
+
+        // Subchannel 4 (SUBC_COPY), SEC_OP_INC_METHOD = 1.
+        let hdr = |m: u32, c: u32| (1 << 29) | (c << 16) | (4 << 13) | (m >> 2);
+        assert_eq!(words[0], hdr(0x0240, 3));
+        assert_eq!(words[1], 0x0);
+        assert_eq!(words[2], 0x0070_0000);
+        assert_eq!(words[3], payload);
+        assert_eq!(words[4], hdr(0x0700, 1)); // SET_REMAP_CONST_A
+        assert_eq!(words[5], 0);              // constant = 0
+        assert_eq!(words[6], hdr(0x0708, 1)); // SET_REMAP_COMPONENTS
+        assert_eq!(words[7], 0x0003_6664);    // DST_X=CONST_A, Y/Z/W=NO_WRITE, SIZE=4B, 1 comp
+        assert_eq!(words[8], hdr(0x0408, 2)); // OFFSET_OUT_UPPER / LOWER
+        assert_eq!(words[9], 0x1);
+        assert_eq!(words[10], 0x2000_0000);
+        assert_eq!(words[11], hdr(0x0418, 1)); // LINE_LENGTH_IN
+        assert_eq!(words[12], bytes / 4);      // 16384 4-byte elements
+        assert_eq!(words[13], hdr(0x0300, 1)); // LAUNCH_DMA
+        assert_eq!(words[14], 0x0400_058e);    // NON_PIPELINED|FLUSH|1W_SEM|PITCH|REMAP|DISABLE_PLC
+
+        // Rejects zero length, unaligned dst/bytes/fence, out-of-VA-range, and fence overlap.
+        assert!(ce2_inline_zero(dst, 0, fence, 1).is_none());
+        assert!(ce2_inline_zero(dst, 6, fence, 1).is_none());
+        assert!(ce2_inline_zero(dst + 2, 4096, fence, 1).is_none());
+        assert!(ce2_inline_zero(dst, 4096, fence + 2, 1).is_none());
+        assert!(ce2_inline_zero(dst, 4096, dst + 16, 1).is_none());
+        assert!(ce2_inline_zero((1 << 49) - 4, 8, fence, 1).is_none());
     }
 }

@@ -25,42 +25,10 @@ pub extern "C" fn trampoline_main() {
         "SEXFILES_MEMORY_AUTHORITY_NEGATIVE_FAILED");
     // SLOT_STORAGE is statically assigned; no dynamic registration call is used here.
     serial_println!("[sexfiles.trampoline.before_register] slot=1 ok=1");
-    // Optional RamFS proof run (compile-time flag).
-    // Matches the silk-shell SCENE_SETTINGS_PROTOCOL_PROOF pattern.
-    const RAMFS_PROOF_ENABLED: bool =
-        option_env!("SEXFILES_RAMFS_PROOF").is_some();
-    if RAMFS_PROOF_ENABLED {
-        crate::proof::run_all_proofs();
-    }
-    const DISKFS_OBJECT_TABLE_PROOF_ENABLED: bool =
-        option_env!("SEXOS_DISKFS_OBJECT_TABLE_PROOF").is_some();
-    if DISKFS_OBJECT_TABLE_PROOF_ENABLED {
-        crate::proof::run_diskfs_object_table_proofs();
-    }
-    const SEXFILES_JOURNAL_PROOF_ENABLED: bool =
-        option_env!("SEXOS_SEXFILES_JOURNAL_PROOF").is_some();
-    if SEXFILES_JOURNAL_PROOF_ENABLED {
-        crate::proof::run_sexfiles_journal_proofs();
-    }
-    const SEXFILES_REPLAY_PROOF_ENABLED: bool =
-        option_env!("SEXOS_SEXFILES_REPLAY_PROOF").is_some();
-    if SEXFILES_REPLAY_PROOF_ENABLED {
-        crate::proof::run_sexfiles_replay_proofs();
-    }
     const SEXFILES_CAP_RECORD_PROOF_ENABLED: bool =
         option_env!("SEXOS_SEXFILES_CAP_RECORD_PROOF").is_some();
     if SEXFILES_CAP_RECORD_PROOF_ENABLED {
         crate::proof::run_sexfiles_cap_record_proofs();
-    }
-    const LINEN_SEXFILES_METADATA_PROOF_ENABLED: bool =
-        option_env!("SEXOS_LINEN_SEXFILES_METADATA_PROOF").is_some();
-    if LINEN_SEXFILES_METADATA_PROOF_ENABLED {
-        crate::proof::run_linen_sexfiles_metadata_proofs();
-    }
-    const SEXFILES_FAULT_INJECTION_PROOF_ENABLED: bool =
-        option_env!("SEXOS_SEXFILES_FAULT_INJECTION_PROOF").is_some();
-    if SEXFILES_FAULT_INJECTION_PROOF_ENABLED {
-        crate::proof::run_sexfiles_fault_injection_proofs();
     }
     const SEXFILES_REAL_BLOCK_PROOF_ENABLED: bool =
         option_env!("SEXOS_SEXFILES_REAL_BLOCK_PROOF").is_some();
@@ -76,11 +44,6 @@ pub extern "C" fn trampoline_main() {
         option_env!("SEXOS_SEXFILES_EXTENT_PROOF").is_some();
     if SEXFILES_EXTENT_PROOF_ENABLED {
         crate::proof::run_sexfiles_extent_proofs();
-    }
-    const SEXFILES_CHECKPOINT_PROOF_ENABLED: bool =
-        option_env!("SEXOS_SEXFILES_CHECKPOINT_PROOF").is_some();
-    if SEXFILES_CHECKPOINT_PROOF_ENABLED {
-        crate::proof::run_sexfiles_checkpoint_proofs();
     }
     const DISKFS_100_AP4_WRITE_PROOF_ENABLED: bool =
         cfg!(sexfiles_diskfs100_ap4_write);
@@ -163,25 +126,14 @@ pub extern "C" fn trampoline_main() {
     }
 
     const DISKFS_MULTI_OBJECT_PROOF_ENABLED: bool = cfg!(sexfiles_diskfs_multi_object_proof);
-    const SEXFILES_ROUTE_AUDIT_ONLY: bool = option_env!("SEXFILES_ROUTE_AUDIT_ONLY").is_some();
     if DISKFS_MULTI_OBJECT_PROOF_ENABLED {
-        if SEXFILES_ROUTE_AUDIT_ONLY {
-            serial_println!("[sexfiles.disk.multi.skip] reason=route_audit");
-        } else {
-            crate::proof::run_diskfs_multi_object_proofs();
-        }
+        crate::proof::run_diskfs_multi_object_proofs();
     }
 
     const SEXOBJECT_VIEW_PROOF_ENABLED: bool =
         option_env!("SEXOS_SEXOBJECT_VIEW_PROOF").is_some();
     if SEXOBJECT_VIEW_PROOF_ENABLED {
         crate::proof::run_sexobject_view_proof();
-    }
-
-    const LINEN_DISK_OBJECT_PROOF_ENABLED: bool =
-        option_env!("SEXOS_LINEN_DISK_OBJECT_PROOF").is_some();
-    if LINEN_DISK_OBJECT_PROOF_ENABLED {
-        crate::proof::run_linen_disk_object_proof();
     }
 
     const SEXFS_V0_SUPERBLOCK_FORMAT_MOUNT_PROOF_ENABLED: bool =
@@ -268,7 +220,7 @@ pub extern "C" fn trampoline_main() {
                 d
             } else {
                 // Listen on slot 0 (self message ring — all servers use this pattern).
-                let m = if bindings_pending||crate::restricted_runtime::pending()||crate::restricted_io::pending()||crate::fs_service::replies_pending()||crate::fs_service::writes_pending()||crate::fs_service::heal_pending()||crate::fs_service::layout_pending()||crate::organize::pending()||history.pending()||probes.pending()||documents.pending(){match sex_pdx::pdx_try_listen_raw(0){Some(m)=>m,None=>{documents.progress(&mut vfs::DocumentBackend);crate::fs_service::commit_when_idle();crate::fs_service::heal_idle();crate::fs_service::layout_idle();crate::fs_service::organize_idle();sex_pdx::sys_yield();continue}}}else{pdx_listen_raw(0)};
+                let m = if bindings_pending||crate::restricted_runtime::pending()||crate::restricted_io::pending()||crate::fs_service::replies_pending()||crate::fs_service::writes_pending()||crate::fs_service::heal_pending()||crate::fs_service::layout_pending()||crate::organize::pending()||crate::volumes::usb_pending()||history.pending()||probes.pending()||documents.pending(){match sex_pdx::pdx_try_listen_raw(0){Some(m)=>{crate::fs_service::spin_note(true);m},None=>{crate::fs_service::spin_note(false);documents.progress(&mut vfs::DocumentBackend);crate::fs_service::commit_when_idle();crate::volumes::usb_poll_idle();crate::fs_service::heal_idle();crate::fs_service::layout_idle();crate::fs_service::organize_idle();sex_pdx::sys_yield();continue}}}else{pdx_listen_raw(0)};
                 crate::defer_queue::Stamped { message: (m.type_id, m.caller_pd, m.arg0, m.arg1, m.arg2), caller_task: m.caller_task }
             };
         let (msg_type, msg_caller, msg_a0, msg_a1, msg_a2) = stamped.message;
@@ -334,7 +286,7 @@ pub extern "C" fn trampoline_main() {
             sex_pdx::power::ready(flushed);
             continue;
         }
-        if msg.type_id==sex_pdx::usb_disk::OP_CHANGED{crate::volumes::usb_changed(msg.caller_pd);continue;}
+        if msg.type_id==sex_pdx::usb_disk::OP_CHANGED{crate::volumes::usb_notify(msg.caller_pd);continue;}
         if crate::recording_runtime::message(&msg){continue;}
         // Helper macro: when nothing else is pending, answer and wait for the next
         // request in a single kernel entry via `pdx_reply_recv` (sys 103); otherwise
@@ -347,6 +299,7 @@ pub extern "C" fn trampoline_main() {
                     && !crate::fs_service::replies_pending()
                     && !crate::fs_service::writes_pending()
                     && !crate::organize::pending()
+                    && !crate::volumes::usb_pending()
                     && !history.pending()
                     && !probes.pending()
                     && !documents.pending()
@@ -365,6 +318,7 @@ pub extern "C" fn trampoline_main() {
                     && !crate::fs_service::replies_pending()
                     && !crate::fs_service::writes_pending()
                     && !crate::organize::pending()
+                    && !crate::volumes::usb_pending()
                     && !history.pending()
                     && !probes.pending()
                     && !documents.pending()
@@ -404,6 +358,10 @@ pub extern "C" fn trampoline_main() {
         }
         if msg.type_id==sex_pdx::program_store::OP{
             if caller==3{let word=if crate::recording_runtime::image_busy(){sex_pdx::program_store::failed(sex_pdx::program_store::IMAGE_BUSY)}else{crate::program_store::load([msg.arg0,msg.arg1],msg.arg2 as u32)};reply_fast_queued!(caller,word);}
+            continue;
+        }
+        if msg.type_id==sex_pdx::app_permissions::OP{
+            if caller==3{let word=crate::program_store::handle_permissions([msg.arg0,msg.arg1],msg.arg2);reply_fast_queued!(caller,word);}
             continue;
         }
         if msg.type_id==sex_pdx::document::OP{

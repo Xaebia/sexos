@@ -36,6 +36,21 @@ fn state_line_round_trip_and_steps() {
 }
 
 #[test]
+fn trial_that_cannot_read_the_disk_goes_back() {
+    let st = State { version: 3, candidate: 4, current: Slot::B, trial: Trial::Pending, prev: 3, once: 0 };
+    let started = st.on_start(Slot::B).unwrap();
+    // Started, the desktop answers, but the data disk is in a format it cannot read.
+    let gone = started.on_unreadable(Slot::B).unwrap();
+    assert_eq!((gone.trial, gone.version, gone.default_entry()), (Trial::Failed, 3, 3));
+    // Never marked healthy afterwards, and an accepted system is never failed this way.
+    assert_eq!(gone.on_healthy(Slot::B), None);
+    let ok = started.on_healthy(Slot::B).unwrap();
+    assert_eq!(ok.on_unreadable(Slot::B), None);
+    // Booted in the other slot: not this trial's business.
+    assert_eq!(started.on_unreadable(Slot::A), None);
+}
+
+#[test]
 fn index_needs_the_release_key() {
     let img = vec![0x42u8; 4096];
     let idx = index_for(&img, 9);
@@ -253,4 +268,72 @@ fn esp_files_and_compose_keep_esp_paths() {
     let text = core::str::from_utf8(&out).unwrap();
     assert!(text.contains("MODULE_PATH=boot:///EFI/SEXOS/NVGSP.PAK\n"));
     assert!(!text.contains("boot:///servers/a"));
+}
+
+#[cfg(feature = "hybrid-ota")]
+#[test]
+fn root_delegated_hybrid_ota_and_sha384_blake3_enforced() {
+    use sex_crypt::hybrid::{blake3_hash, sha384, HybridSignKey, RootSignKey};
+    let hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
+    let img = vec![0xA5u8; 4096];
+    let mut dev = MemDev(img.clone());
+    let d = hash_all(&mut dev, 0, img.len() as u64).unwrap();
+    assert_eq!(d.sha384, sha384(&img));
+    assert_eq!(d.blake3, Some(blake3_hash(&img)));
+
+    let index_txt = format!(
+        "# SexOS release\nversion=42\nimage=sexos-boot.img\nsha256={}\nsha384={}\nblake3={}\nbytes={}\n",
+        hex(&d.sha256), hex(&d.sha384), hex(&d.blake3.unwrap()), img.len()
+    );
+    let root = RootSignKey::from_seeds([1; 32], [2; 32], [3; 32], [4; 32]);
+    let rel = HybridSignKey::from_seeds([5; 32], [6; 32]);
+    let rel_vk = rel.verifying_key().to_bytes();
+    let del_sig = root.sign(ROOT_DELEGATION_DOMAIN, &rel_vk).unwrap();
+    let hsig = rel.sign(HYBRID_INDEX_DOMAIN, index_txt.as_bytes()).unwrap();
+
+    // Valid 2-tier root -> delegation -> release -> manifest chain passes (including # comment in hpub).
+    let hpub_file = format!("# comment\n{}\n", hex(&rel_vk));
+    let parsed = verify_root_delegated_index(
+        index_txt.as_bytes(),
+        hex(&hsig.to_bytes()).as_bytes(),
+        hpub_file.as_bytes(),
+        hex(&del_sig.to_bytes()).as_bytes(),
+        &root.verifying_key().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(parsed.version, 42);
+    assert!(d.matches(&parsed));
+
+    // Tampered sha384 or blake3 in index MUST fail Digests::matches even when sha256 matches.
+    let mut bad_384 = parsed.clone();
+    bad_384.sha384.as_mut().unwrap()[0] ^= 0xFF;
+    assert!(!d.matches(&bad_384));
+    let mut bad_b3 = parsed.clone();
+    bad_b3.blake3.as_mut().unwrap()[0] ^= 0xFF;
+    assert!(!d.matches(&bad_b3));
+
+    // Malformed sha384 line MUST be rejected (not silently ignored).
+    let corrupt = format!("version=42\nimage=sexos-boot.img\nsha256={}\nsha384=deadbeef\nbytes=4096\n", hex(&d.sha256));
+    assert!(Index::parse(corrupt.as_bytes()).is_err());
+
+    // Wrong root key or tampered delegation MUST be refused.
+    let other_root = RootSignKey::from_seeds([9; 32], [8; 32], [7; 32], [6; 32]);
+    assert!(verify_root_delegated_index(
+        index_txt.as_bytes(),
+        &hsig.to_bytes(),
+        &rel_vk,
+        &del_sig.to_bytes(),
+        &other_root.verifying_key().to_bytes(),
+    )
+    .is_err());
+    let mut bad_del = del_sig.to_bytes();
+    bad_del[0] ^= 1;
+    assert!(verify_root_delegated_index(
+        index_txt.as_bytes(),
+        &hsig.to_bytes(),
+        &rel_vk,
+        &bad_del,
+        &root.verifying_key().to_bytes(),
+    )
+    .is_err());
 }

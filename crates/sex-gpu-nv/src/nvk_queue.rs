@@ -115,11 +115,28 @@ pub enum Drain {
 pub struct Queues {
     slots: [Option<Context>; MAX_CONTEXTS],
     ranges: Ranges,
+    extra_range: (u64, u64),
 }
 
 impl Queues {
     pub const fn new(ranges: Ranges) -> Self {
-        Self { slots: [None; MAX_CONTEXTS], ranges }
+        Self { slots: [None; MAX_CONTEXTS], ranges, extra_range: (0, 0) }
+    }
+
+    /// Admit one additional VA range (for example, the legacy `nvkpin` bind
+    /// window alongside Mesa's `usable` and `replay` ranges).
+    pub const fn with_extra_range(mut self, extra: (u64, u64)) -> Self {
+        self.extra_range = extra;
+        self
+    }
+
+    fn holds_range(&self, va: u64, bytes: u64) -> bool {
+        if self.ranges.holds(va, bytes) {
+            return true;
+        }
+        let (start, limit) = self.extra_range;
+        start < limit
+            && va.checked_add(bytes).is_some_and(|end| start <= va && end <= limit)
     }
 
     /// A context with Mesa's engine mask: either hardware engines or BIND alone.
@@ -236,21 +253,21 @@ impl Queues {
         let fault = |r: Result<(), ()>| r.map_err(|()| LOST_FAULT);
         match op {
             Op::Exec { va, bytes, no_prefetch } => {
-                if binder || !self.ranges.holds(va, u64::from(bytes)) { return Err(LOST_RECORD); }
+                if binder || !self.holds_range(va, u64::from(bytes)) { return Err(LOST_RECORD); }
                 fault(gpu.exec(slot, va, bytes, no_prefetch))?;
             }
             Op::Bind { va, object, offset, bytes, kind } => {
                 let fits = gpu.object_bytes(object)
                     .is_some_and(|size| offset.checked_add(bytes).is_some_and(|end| end <= size));
-                if !binder || !fits || !self.ranges.holds(va, bytes) { return Err(LOST_RECORD); }
+                if !binder || !fits || !self.holds_range(va, bytes) { return Err(LOST_RECORD); }
                 fault(gpu.bind(va, object, offset, bytes, kind))?;
             }
             Op::Unbind { va, bytes } => {
-                if !binder || !self.ranges.holds(va, bytes) { return Err(LOST_RECORD); }
+                if !binder || !self.holds_range(va, bytes) { return Err(LOST_RECORD); }
                 fault(gpu.unbind(va, bytes))?;
             }
             Op::Sparse { va, bytes, on } => {
-                if !binder || !self.ranges.holds(va, bytes) { return Err(LOST_RECORD); }
+                if !binder || !self.holds_range(va, bytes) { return Err(LOST_RECORD); }
                 fault(gpu.sparse(va, bytes, on))?;
             }
             Op::Wait { context, point } => {

@@ -58,9 +58,9 @@ pub struct NoirFont {
 impl NoirFont {
     pub fn new() -> Self {
         Self {
-            sans: Font::new(sex_font::GEIST_SANS).expect("GEIST_SANS"),
-            sans_bold: Font::new(sex_font::GEIST_SANS_BOLD).expect("GEIST_SANS_BOLD"),
-            mono: Font::new(sex_font::GEIST_MONO).expect("GEIST_MONO"),
+            sans: sex_font::resolve_font(false, sex_font::Weight::Regular, false).expect("GEIST_SANS"),
+            sans_bold: sex_font::resolve_font(false, sex_font::Weight::Bold, false).expect("GEIST_SANS_BOLD"),
+            mono: sex_font::resolve_font(true, sex_font::Weight::Regular, false).expect("GEIST_MONO"),
             cache: BTreeMap::new(),
             acc: Vec::new(),
         }

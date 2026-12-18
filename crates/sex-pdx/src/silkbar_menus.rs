@@ -29,6 +29,12 @@ pub const FLAG_MUTED: u8 = 1 << 2;
 pub const FLAG_ON_AC: u8 = 1 << 3;
 pub const FLAG_CHARGING: u8 = 1 << 4;
 pub const FLAG_GROUPED: u8 = 1 << 5;
+/// SilkBarContext-specific flags (disjoint from WindowContext):
+/// - bit 0: SilkBar auto-hide enabled
+/// - bit 1: `FLAG_FLOATING` (windows float freely)
+/// - bit 2: Classic window title bars enabled (`false` = Compact borderless)
+pub const FLAG_SILKBAR_AUTOHIDE: u8 = 1 << 0;
+pub const FLAG_TITLE_BARS: u8 = 1 << 2;
 pub const FLAG_PROFILE_SHIFT: u8 = 6;
 pub const FLAG_PROFILE_MASK: u8 = 0b11 << FLAG_PROFILE_SHIFT;
 
@@ -58,6 +64,8 @@ pub enum MenuKind {
     DesktopContext = 10,
     /// Right-click context menu on window titlebar.
     WindowContext = 11,
+    /// Right-click context menu on the top SilkBar.
+    SilkBarContext = 12,
 }
 
 impl MenuKind {
@@ -74,6 +82,7 @@ impl MenuKind {
             9 => Some(Self::ClockPopover),
             10 => Some(Self::DesktopContext),
             11 => Some(Self::WindowContext),
+            12 => Some(Self::SilkBarContext),
             _ => None,
         }
     }
@@ -114,6 +123,7 @@ impl MenuKind {
             Self::VolumePopover => 264,
             Self::DesktopContext => 216,
             Self::WindowContext => 240,
+            Self::SilkBarContext => 252,
         }
     }
 }
@@ -212,6 +222,9 @@ pub enum MenuAction {
     ForceQuitApps,
     LockScreen,
     QuitApp,
+    ToggleSilkbarAutohide,
+    ToggleWindowTitleBars,
+    ToggleWindowsFloat,
 }
 
 impl MenuAction {
@@ -264,6 +277,9 @@ impl MenuAction {
             Self::ForceQuitApps => "force_quit_apps",
             Self::LockScreen => "lock_screen",
             Self::QuitApp => "quit_app",
+            Self::ToggleSilkbarAutohide => "toggle_silkbar_autohide",
+            Self::ToggleWindowTitleBars => "toggle_window_title_bars",
+            Self::ToggleWindowsFloat => "toggle_windows_float",
         }
     }
 
@@ -376,6 +392,7 @@ impl MenuState {
             MenuKind::ClockPopover => 5,
             MenuKind::DesktopContext => 6,
             MenuKind::WindowContext => 13,
+            MenuKind::SilkBarContext => 4,
         }
     }
 
@@ -490,6 +507,32 @@ impl MenuState {
             (MenuKind::WindowContext, 11) => RowSpec::item("Minimize", MenuAction::MinimizeWindow).sep(),
             (MenuKind::WindowContext, 12) => RowSpec::item("Close Window", MenuAction::CloseWindow).key("Super+W").sep().danger(),
 
+            // Top SilkBar right-click context menu
+            (MenuKind::SilkBarContext, 0) => {
+                let on = self.flags & FLAG_SILKBAR_AUTOHIDE != 0;
+                RowSpec::item("Auto-Hide SilkBar", MenuAction::ToggleSilkbarAutohide)
+                    .key(if on { "ON" } else { "OFF" })
+                    .active(on)
+            }
+            (MenuKind::SilkBarContext, 1) => {
+                let classic = self.flags & FLAG_TITLE_BARS != 0;
+                RowSpec::item(
+                    if classic { "Window Style: Classic" } else { "Window Style: Compact" },
+                    MenuAction::ToggleWindowTitleBars,
+                )
+                .sep()
+            }
+            (MenuKind::SilkBarContext, 2) => {
+                let float_mode = self.floating();
+                RowSpec::item(
+                    if float_mode { "Window Mode: Float Freely" } else { "Window Mode: Auto-Tile" },
+                    MenuAction::ToggleWindowsFloat,
+                )
+            }
+            (MenuKind::SilkBarContext, 3) => {
+                RowSpec::item("Desktop Settings...", MenuAction::DisplaySettings).sep()
+            }
+
             _ => return None,
         })
     }
@@ -579,9 +622,25 @@ pub const fn rect_contains(r: Rect, x: usize, y: usize) -> bool {
     x >= r.0 && y >= r.1 && x - r.0 < r.2 && y - r.1 < r.3
 }
 
+/// Logical (1x) width of each top-bar menu pill: the title's Geist SemiBold 13 px
+/// advance (File 23, Edit 25, View 31, Window 51) plus 4 px each side, so no title
+/// is cut at its pill edge. `tests/silkbar_menu_labels.rs` in sex-font re-measures
+/// the titles against these widths at every scale.
+pub const TOP_BAR_MENU_W: [(TopBarTrigger, usize); 4] = [
+    (TopBarTrigger::File, 31),
+    (TopBarTrigger::Edit, 33),
+    (TopBarTrigger::View, 39),
+    (TopBarTrigger::Window, 59),
+];
+
+/// Right edge (1x) the menu pills never cross, so `(300*s, 14*s)` in
+/// `virtio_gpu_gate.py` stays untouched bar glass. The longest app pill ends at
+/// 128 px, so all four pills (168 px with gaps) always fit from 132 px.
+pub const TOP_BAR_MENU_MAX_RIGHT: usize = 300;
+
 /// Computes the 4 top-bar contextual menu pill rects (`File`, `Edit`, `View`, `Window`)
-/// immediately to the right of the active window badge, while keeping strictly left of
-/// `290 * scale` (so pixel `(300, 14)` in `virtio_gpu_gate.py` remains untouched bar glass).
+/// immediately to the right of the active window badge, while keeping left of
+/// `TOP_BAR_MENU_MAX_RIGHT * scale`.
 pub fn top_bar_menu_rects(
     bar_h: usize,
     scale: u32,
@@ -589,26 +648,21 @@ pub fn top_bar_menu_rects(
     ws0_x: usize,
 ) -> [(TopBarTrigger, Rect); 4] {
     let s = scale.clamp(1, 3) as usize;
-    let max_right = ws0_x.saturating_sub(8 * s).min(290 * s);
+    let max_right = ws0_x.saturating_sub(8 * s).min(TOP_BAR_MENU_MAX_RIGHT * s);
     let y = 3 * s;
     let h = bar_h.saturating_sub(6 * s);
-    let specs: [(TopBarTrigger, usize); 4] = [
-        (TopBarTrigger::File, 32 * s),
-        (TopBarTrigger::Edit, 32 * s),
-        (TopBarTrigger::View, 34 * s),
-        (TopBarTrigger::Window, 48 * s),
-    ];
     let gap = 2 * s;
-    // Start just after the active app pill, clamped so all 4 fit before max_right if possible.
-    let total_w: usize = 32 * s + 32 * s + 34 * s + 48 * s + 3 * gap;
     let min_start = 114 * s;
+    let total_w: usize = TOP_BAR_MENU_W.iter().map(|&(_, w)| w * s).sum::<usize>() + 3 * gap;
     let mut x = app_pill_right.saturating_add(4 * s).max(min_start);
     if x + total_w > max_right {
-        // Still keep menus strictly < max_right; drop trailing items if narrow.
+        // Narrow bar: start right after the app pill instead of at min_start.
         x = app_pill_right.saturating_add(4 * s);
     }
     let mut out = [(TopBarTrigger::File, (0, 0, 0, 0)); 4];
-    for (i, &(trig, w)) in specs.iter().enumerate() {
+    for (i, &(trig, w1)) in TOP_BAR_MENU_W.iter().enumerate() {
+        let w = w1 * s;
+        // Keep menus strictly within max_right; drop trailing items if narrow.
         if x + w <= max_right && h > 0 {
             out[i] = (trig, (x, y, w, h));
             x += w + gap;
@@ -853,5 +907,54 @@ impl Controller {
                 _ => PressResult::Inside,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod silkbar_context_tests {
+    use super::*;
+
+    #[test]
+    fn silkbar_context_menu_wire_rows_and_press() {
+        let mut st = MenuState::new(MenuKind::SilkBarContext, 240, 32);
+        st.flags = FLAG_SILKBAR_AUTOHIDE | FLAG_FLOATING; // Auto-Hide ON, Compact (title_bars=0), Float Freely
+        let (w0, w1) = st.wire();
+        let dec = MenuState::decode(w0, w1).expect("decode SilkBarContext");
+        assert_eq!(dec.kind, MenuKind::SilkBarContext);
+        assert_eq!(dec.row_count(), 4);
+
+        let r0 = dec.row(0).unwrap();
+        assert_eq!(r0.label, "Auto-Hide SilkBar");
+        assert_eq!(r0.shortcut, "ON");
+        assert!(r0.active);
+        assert_eq!(r0.action, MenuAction::ToggleSilkbarAutohide);
+
+        let r1 = dec.row(1).unwrap();
+        assert_eq!(r1.label, "Window Style: Compact");
+        assert_eq!(r1.action, MenuAction::ToggleWindowTitleBars);
+
+        let r2 = dec.row(2).unwrap();
+        assert_eq!(r2.label, "Window Mode: Float Freely");
+        assert_eq!(r2.action, MenuAction::ToggleWindowsFloat);
+
+        let r3 = dec.row(3).unwrap();
+        assert_eq!(r3.label, "Desktop Settings...");
+        assert_eq!(r3.action, MenuAction::DisplaySettings);
+
+        // Verify flipped flags.
+        st.flags = FLAG_TITLE_BARS; // Auto-Hide OFF, Classic, Auto-Tile
+        assert_eq!(st.row(0).unwrap().shortcut, "OFF");
+        assert!(!st.row(0).unwrap().active);
+        assert_eq!(st.row(1).unwrap().label, "Window Style: Classic");
+        assert_eq!(st.row(2).unwrap().label, "Window Mode: Auto-Tile");
+
+        // Verify controller click on row 0 dispatches ToggleSilkbarAutohide and closes.
+        let mut ctrl = Controller::new();
+        ctrl.open(dec);
+        let layout = Layout::new(&dec, 1920, 1080, 1).unwrap();
+        let (rx, ry, rw, rh) = layout.row_rect(0);
+        let res = ctrl.press((rx + rw / 2) as i32, (ry + rh / 2) as i32, 1920, 1080, 1);
+        assert_eq!(res, PressResult::Action { action: MenuAction::ToggleSilkbarAutohide, closed: true });
+        assert!(!ctrl.is_open());
     }
 }

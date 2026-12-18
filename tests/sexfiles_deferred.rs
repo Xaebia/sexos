@@ -7,15 +7,17 @@ pub mod app_lifecycle;
 #[path = "../servers/sexfiles/src/defer_queue.rs"]
 mod queue;
 use app_lifecycle::OP_APP_EXIT;
-// Independent actual-BOOT goldens: 45 terminal lanes, 19 document clients.
-const APP_TARGETS:[u64;45]=[9,12,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,56,57,58,59,60,61,62,63];
+// Independent actual-BOOT goldens: 61 terminal lanes, 19 document clients.
+const APP_TARGETS:[u64;61]=[9,12,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79];
+/// Places for ordinary requests: `REQUESTS` in the queue.
+const ORDINARY:u64=64;
 const DOCUMENT_TARGETS:[u32;19]=[9,16,18,19,20,21,22,23,32,33,34,35,36,37,38,39,15,30,31];
 #[test]
 fn full_ordinary_backlog_cannot_consume_kernel_terminal_capacity() {
     assert_eq!(APP_TARGETS,app_catalog::TARGETS.map(u64::from));
     assert_eq!(DOCUMENT_TARGETS,app_catalog::DOCUMENT_TARGETS);
     let mut q = queue::Deferred::new();
-    let requests: Vec<_> = (0..8).map(|i| (0x4D, 9, i, 0, 0)).collect();
+    let requests: Vec<_> = (0..ORDINARY).map(|i| (0x4D, 9, i, 0, 0)).collect();
     for &m in &requests {
         assert!(q.push(m));
     }
@@ -23,7 +25,7 @@ fn full_ordinary_backlog_cannot_consume_kernel_terminal_capacity() {
     for pd in APP_TARGETS {
         assert!(q.push((OP_APP_EXIT, 0, pd, pd, 0)));
     }
-    assert_eq!(q.len(), 53);
+    assert_eq!(q.len(), 61+ORDINARY as usize);
     // Replayed hints coalesce and cannot crowd out another terminal subject.
     for _ in 0..100 {
         assert!(q.push((OP_APP_EXIT, 0, 9, 9, 0)));
@@ -61,33 +63,35 @@ fn forged_or_wide_exit_payloads_have_no_priority_and_queue_is_reusable() {
 #[test]
 fn ordinary_pressure_cannot_steal_any_incarnation_document_window(){
  let mut q=queue::Deferred::new();let mut expected=vec![];
- for i in 0..8{let m=(0x99,12,i,0,0);assert!(q.push(m));expected.push(m);}
+ for i in 0..ORDINARY{let m=(0x99,12,i,0,0);assert!(q.push(m));expected.push(m);}
  for seq in 1..=4{for pd in DOCUMENT_TARGETS{let r=document::Request{seq,kind:document::READ,object:3,offset:(seq-1)*4,a:4,b:0};let m=(document::OP,pd,r.header(),r.a,r.b);assert!(q.push(m));expected.push(m);}}
- assert_eq!(q.len(),84);
+ assert_eq!(q.len(),76+ORDINARY as usize);
  for pd in DOCUMENT_TARGETS{let r=document::Request{seq:5,kind:document::READ,object:3,offset:16,a:4,b:0};assert!(!q.push((document::OP,pd,r.header(),r.a,r.b)));}
- assert!(!q.push((0x99,12,8,0,0)));
+ assert!(!q.push((0x99,12,ORDINARY,0,0)));
  for pd in APP_TARGETS{assert!(q.push((OP_APP_EXIT,0,pd,pd,0)));}
- assert_eq!(q.len(),129);
+ assert_eq!(q.len(),137+ORDINARY as usize);
  for pd in APP_TARGETS{assert_eq!(q.pop(),Some((OP_APP_EXIT,0,pd,pd,0)));}
- for m in expected{assert_eq!(q.pop(),Some(m));assert!(q.push(m));assert_eq!(q.len(),84);}
+ for m in expected{assert_eq!(q.pop(),Some(m));assert!(q.push(m));assert_eq!(q.len(),76+ORDINARY as usize);}
  // The second pass preserves the same FIFO and restores all capacity.
- for _ in 0..84{assert!(q.pop().is_some());}assert_eq!(q.pop(),None);
+ for _ in 0..76+ORDINARY{assert!(q.pop().is_some());}assert_eq!(q.pop(),None);
 }
 #[test]
 fn foreign_and_malformed_document_messages_cannot_take_reserved_capacity(){
  let mut q=queue::Deferred::new();let r=document::Request{seq:1,kind:document::INFO,object:3,offset:0,a:0,b:0};
- for pd in [0,1,3,12,17,24,25,u32::MAX]{assert!(q.push((document::OP,pd,r.header(),0,0)));}
+ for pd in (0..ORDINARY as usize).map(|n|[0,1,3,12,17,24,25,u32::MAX][n%8]){assert!(q.push((document::OP,pd,r.header(),0,0)));}
  assert!(!q.push((document::OP,9,0,0,0)));
  for pd in DOCUMENT_TARGETS{assert!(q.push((document::OP,pd,r.header(),0,0)));}
 }
 #[test]
 fn exact_abort_has_independent_capacity_after_all_data_and_ordinary_slots(){
  let mut q=queue::Deferred::new();let mut expected=vec![];
- for i in 0..8{let m=(0x99,12,i,0,0);assert!(q.push(m));expected.push(m);}
+ for i in 0..ORDINARY{let m=(0x99,12,i,0,0);assert!(q.push(m));expected.push(m);}
  for pd in DOCUMENT_TARGETS{for seq in 1..=4{let r=document::Request{seq,kind:document::WRITE,object:3,offset:(seq-1)*16,a:0,b:0};let m=(document::OP,pd,r.header(),0,0);assert!(q.push(m));expected.push(m);}}
  for pd in DOCUMENT_TARGETS{let r=document::Request{seq:5,kind:document::ABORT,object:0,offset:0,a:0,b:0};let m=(document::OP,pd,r.header(),0,0);assert!(q.push(m));assert!(q.push(m));expected.push(m);}
- assert_eq!(q.len(),103);
- for pd in APP_TARGETS{assert!(q.push((OP_APP_EXIT,0,pd,pd,0)));}assert_eq!(q.len(),148);
+ assert_eq!(q.len(),95+ORDINARY as usize);
+ for pd in APP_TARGETS{assert!(q.push((OP_APP_EXIT,0,pd,pd,0)));}assert_eq!(q.len(),156+ORDINARY as usize);
+/// Places for ordinary requests: `REQUESTS` in the queue.
+const ORDINARY:u64=64;
  for pd in APP_TARGETS{assert_eq!(q.pop(),Some((OP_APP_EXIT,0,pd,pd,0)));}
  for m in expected{assert_eq!(q.pop(),Some(m));}assert_eq!(q.pop(),None);
 }
@@ -106,17 +110,17 @@ fn last_quil_and_browser_keep_independent_abort_slots_at_absolute_capacity(){
  // Independent current-BOOT golden: 16 Quil and all three Browser incarnations.
  let owners=DOCUMENT_TARGETS;
  assert_eq!(document::WINDOW,4,"fixture pins the admitted wire window");
- for n in 0..8{let m=(0x99,12,n,0,0);assert!(q.push(m));expected.push(m);}
+ for n in 0..ORDINARY{let m=(0x99,12,n,0,0);assert!(q.push(m));expected.push(m);}
  for pd in owners{for seq in 1..=4{
   let r=document::Request{seq,kind:document::WRITE,object:3,offset:(seq-1)*16,a:seq as u64,b:0};
   let m=(document::OP,pd,r.header(),r.a,r.b);assert!(q.push(m));expected.push(m);
  }}
  let abort=|pd,seq|(document::OP,pd,document::Request{seq,kind:document::ABORT,object:0,offset:0,a:0,b:0}.header(),0,0);
  for pd in owners{let m=abort(pd,5);assert!(q.push(m));expected.push(m);}
- assert_eq!(q.len(),103);
+ assert_eq!(q.len(),95+ORDINARY as usize);
  for (pd,seq) in [(39,6),(31,7)]{
   let old=abort(pd,5);let new=abort(pd,seq);
-  assert!(q.push(new));assert_eq!(q.len(),103);
+  assert!(q.push(new));assert_eq!(q.len(),95+ORDINARY as usize);
   expected.remove(expected.iter().position(|m|*m==old).unwrap());expected.push(new);
   assert!(q.push(new),"exact repeated abort coalesces");
   assert!(!q.push(old),"stale abort cannot displace the retained request");
@@ -198,7 +202,7 @@ fn exact_task_retirement_frees_only_its_requests_before_rebind() {
     assert_eq!(q.pop_stamped(), Some(next));
     assert_eq!(q.pop_stamped(), Some(peer));
     assert_eq!(q.pop_stamped(), None);
-    for _ in 0..8 {
+    for _ in 0..ORDINARY {
         assert!(q.push_stamped(next));
     }
     assert!(!q.push_stamped(old));

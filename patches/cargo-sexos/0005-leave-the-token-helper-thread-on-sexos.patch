@@ -1,0 +1,22 @@
+# SexOS B6: native cargo. Source: src/tools/cargo in the same archive, after 0004.
+# cargo's token helper thread is joined when a build ends. On Linux a signal wakes it;
+# the in-process client SexOS gets has no such wake, so when the thread waited for a
+# token the join never returned and cargo stayed after "Finished" (seen under KVM in
+# cargo_program_gate.py, second build of the whole workspace). The thread is left
+# to end with the program.
+--- a/src/tools/cargo/src/compiler/job_queue/mod.rs	2026-12-12 05:53:38.864684482 +0000
++++ b/src/tools/cargo/src/compiler/job_queue/mod.rs	2026-12-12 05:53:38.895035780 +0000
+@@ -548,6 +548,13 @@
+ 
+         thread::scope(move |scope| {
+             let (result,) = state.drain_the_queue(build_runner, scope, &helper);
++            // SexOS: the jobserver crate's in-process client cannot wake a helper
++            // thread that waits for a token (its `join` says so), and tokens still
++            // in the message queue are never given back, so joining it here can
++            // wait for ever. The thread ends with the program.
++            if cfg!(target_os = "hermit") {
++                std::mem::forget(helper);
++            }
+             result
+         })
+     }

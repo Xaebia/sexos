@@ -98,6 +98,7 @@ pub(crate) unsafe fn display_scale_receive(msg:&sex_pdx::PdxMessage)->bool {
         if let Some((x,y,w,h))=get_surface_bounds(row.frame()){native_child_geometry(row.frame(),x,y,w,h);program_resize_note(row.frame(),w,h);}
     }
     sex_pdx::serial_record!("[shell.display.scale.applied] scale={} receipt={:#x} cpu_publication=1",scale,msg.arg0);
+    config_watch::on_display_scale_applied(scale);
     true
 }
 
@@ -244,7 +245,7 @@ pub(crate) unsafe fn adopt_running_apps() {
         let mut tabs: [Option<ShellTab>; MAX_TABS_PER_FRAME as usize] = [None; MAX_TABS_PER_FRAME as usize];
         tabs[0] = Some(ShellTab { surface_id: frame_surface, title_id: entry.surface, flags: 0 });
         FRAMES[slot_idx] = Some(ShellFrame { frame_id: (slot_idx + 10) as u32, active_tab: 0, tab_count: 1, tabs,
-            scene_id: ACTIVE_SCENE_IDX, flags: FRAME_FLAG_TOP_BAR, normal_x: 200, normal_y: 100, normal_w: 600, normal_h: 400 });
+            scene_id: ACTIVE_SCENE_IDX, flags: default_frame_window_flags(), normal_x: 200, normal_y: 100, normal_w: 600, normal_h: 400 });
         if let Some(e) = APP_CUSTODY[index].as_mut() { e.bounds = Some((200, 100, 600, 400)); }
         lifecycle_register(frame_surface, LifecycleState::Visible);
         pdx_call(SLOT_DISPLAY, 0xEC, frame_surface, (100u64) << 32 | 200u64, (400u64) << 32 | 600u64);
@@ -261,6 +262,7 @@ pub(crate) unsafe fn adopt_running_apps() {
 /// empty: register as window manager again, put the cursor and the active scene's
 /// windows back, and send every view's content and the focus again.
 pub(crate) unsafe fn display_came_back() {
+    fullscreen::display_restarted();
     DISPLAY_SCALE.cancel();
     if let Ok(physical)=sex_pdx::display_boot::physical(){sex_pdx::desktop_style::set_ui_scale(sex_pdx::desktop_style::chrome::fit_scale(desktop_width()as u32,physical.scale,silkbar_model::MIN_CHROME_WIDTH));}
     static mut COMEBACKS: u32 = 0;

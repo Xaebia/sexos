@@ -6,8 +6,10 @@ extern crate alloc;
 
 pub mod acp;
 pub mod auth;
+pub mod discovery;
 pub mod frame;
 pub mod rpc;
+pub mod x9_cluster;
 
 #[cfg(test)]
 mod tests {

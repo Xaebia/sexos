@@ -94,25 +94,30 @@ fn init_locked() {
 /// not routed on this machine). The input ring's reader calls this when the ring is
 /// empty, so a keyboard whose interrupt never arrives still types, at the reader's pace.
 /// A byte is taken only once it has waited `STUCK_TICKS` with no IRQ1 taking it: where
-/// IRQ1 works it always wins, and the poller never races its handler for port 0x60
-/// (a racing pair reads one byte twice and doubles or breaks key sequences).
-pub fn take_pending() -> Option<u8> {
-    if !KEYBOARD_READY.load(Ordering::Acquire) { return None; }
+/// IRQ1 works it always wins. The byte goes into the ring through `queue`, under the
+/// same lock as IRQ1's read: IRQ1 lands on another core, and a byte this path handed
+/// back directly could overtake the one IRQ1 had just read and not yet queued (a
+/// release behind the next press of the same key: Shell drops that press as a repeat).
+pub fn take_pending(queue: impl FnOnce(u8) -> bool) {
+    if !KEYBOARD_READY.load(Ordering::Acquire) { return; }
+    let port = PORT.lock();
     let s = status();
     if s == 0xFF || s & OUTPUT_FULL == 0 || s & AUX_DATA != 0 {
         PENDING_SINCE.store(0, Ordering::Relaxed);
-        return None;
+        return;
     }
     let now = crate::interrupts::TICKS.load(Ordering::Relaxed).max(1);
     let since = PENDING_SINCE.load(Ordering::Relaxed);
-    if since == 0 { PENDING_SINCE.store(now, Ordering::Relaxed); return None; }
-    if now.saturating_sub(since) < STUCK_TICKS { return None; }
+    if since == 0 { PENDING_SINCE.store(now, Ordering::Relaxed); return; }
+    if now.saturating_sub(since) < STUCK_TICKS { return; }
     PENDING_SINCE.store(0, Ordering::Relaxed);
-    let byte = unsafe { Port::<u8>::new(0x60).read() };
+    let queued = queue(unsafe { Port::<u8>::new(0x60).read() });
+    drop(port);
     let n = POLLED.fetch_add(1, Ordering::Relaxed) + 1;
-    if n <= 4 || n.is_power_of_two() { crate::serial_println!("[kernel.ps2.polled] n={}", n); }
-    Some(byte)
+    if n <= 4 || n.is_power_of_two() { crate::serial_println!("[kernel.ps2.polled] n={} queued={}", n, queued as u8); }
 }
+/// Port 0x60 and the input ring's tail, taken together (see `take_pending`).
+static PORT: spin::Mutex<()> = spin::Mutex::new(());
 static POLLED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// When the poller first saw the byte now waiting (TICKS, 0 = none waiting).
 static PENDING_SINCE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -124,19 +129,20 @@ pub fn is_keyboard_ready() -> bool {
     KEYBOARD_READY.load(Ordering::Acquire)
 }
 
-/// Reads a single byte from the PS/2 keyboard data port.
-/// Returns None if keyboard was not initialized, or if the controller holds no byte
-/// (the polled path in `take_pending` may already have taken the one this IRQ1 raised).
-pub fn read_scancode() -> Option<u8> {
+/// Reads a single byte from the PS/2 keyboard data port and hands it to `queue` before
+/// the poller in `take_pending` may read the next. None if the keyboard was not
+/// initialized, or if the controller holds no byte (the poller took this IRQ1's byte).
+pub fn read_scancode<R>(queue: impl FnOnce(u8) -> R) -> Option<(u8, R)> {
     if !KEYBOARD_READY.load(Ordering::Acquire) {
         return None;
     }
+    let _port = PORT.lock();
     if status() & OUTPUT_FULL == 0 {
         return None;
     }
     PENDING_SINCE.store(0, Ordering::Relaxed);
-    let mut port: Port<u8> = Port::new(0x60);
-    Some(unsafe { port.read() })
+    let byte = unsafe { Port::<u8>::new(0x60).read() };
+    Some((byte, queue(byte)))
 }
 
 /// Legacy raw read (for callers that don't check readiness — returns 0 if absent).

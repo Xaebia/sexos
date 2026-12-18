@@ -16,6 +16,8 @@ pub mod client;
 pub mod des;
 pub mod keysym;
 pub mod server;
+pub mod sxrd;
+pub mod target;
 mod zrle;
 
 use alloc::vec::Vec;
