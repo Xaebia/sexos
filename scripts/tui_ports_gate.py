@@ -77,7 +77,10 @@ def main():
   g['wait'](r'\[app.private.retired\] target=41 ',0,120);time.sleep(2)
   do(f'pkg trust {key}',r'\[files\.pkg\.trusted\] key='+key[:16])
   do(f'pkg refresh {base}store',rf'\[files\.pkg\.catalog\] packages={len(TOOLS)}\n')
-  # A folder for yazi to show.
+  # A folder for yazi to show. A fresh disk has no /data until a program
+  # runs (see aftercare_gate.py), so make it first and take any answer.
+  s=len(t());type_line('mkdir /data')
+  g['wait'](r'\[spindle\.fs\.result\] kind=3 status=\d+ ',s,60)
   s=len(t());type_line('mkdir /data/tui')
   g['wait'](r'\[spindle\.fs\.result\] kind=3 status=0 ',s,60)
   s=len(t());type_line('write /data/tui/hello-yazi.txt hi')
