@@ -323,6 +323,7 @@ fn shader_language_kernels_compile() {
         ("lang_control_flow", s::control_flow()),
         ("lang_vectors", s::vectors()),
         ("lang_atomics", s::atomics()),
+        ("lang_narrow_ints", s::narrow_ints()),
     ];
     for (name, spv) in &all {
         let k = compile(spv).unwrap_or_else(|e| panic!("{name}: {e:?}"));
@@ -342,6 +343,12 @@ fn shader_language_kernels_compile() {
                 assert!(has(&k, &|o| matches!(o, sm86::Op::Atoms { .. })), "shared atomics are ATOMS");
                 assert!(has(&k, &|o| matches!(o, sm86::Op::Red { .. })), "unread global atomics are RED");
                 assert!(has(&k, &|o| matches!(o, sm86::Op::AtomgCas { .. })), "compare-exchange is ATOMG.CAS");
+            }
+            "lang_narrow_ints" => {
+                for m in [sm86::Mem::U8, sm86::Mem::S8, sm86::Mem::U16] {
+                    assert!(has(&k, &|o| matches!(o, sm86::Op::Ldg { mem, .. } if *mem == m)), "LDG {m:?}");
+                }
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Stg { mem: sm86::Mem::U8, .. })), "STG.U8");
             }
             _ => {}
         }

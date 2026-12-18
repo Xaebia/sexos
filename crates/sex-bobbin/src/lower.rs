@@ -187,6 +187,10 @@ struct Lower {
     phi_vals: BTreeMap<u32, Val>,
     /// Vector constants: their component ids.
     cconsts: BTreeMap<u32, Vec<u32>>,
+    /// Each vector type's component type.
+    elem_ty: BTreeMap<u32, u32>,
+    /// Result type of each id (from instructions whose first operand is a type).
+    id_ty: BTreeMap<u32, u32>,
 }
 
 impl Lower {
@@ -262,10 +266,51 @@ impl Lower {
     /// A 32-bit scalar, or a 16-bit float (kept in a register's low half; buffers of
     /// them are read and written with LDG/STG.U16).
     fn scalar32_or_f16(&self, ty: u32) -> Result<(), Error> {
-        if self.is_f16(ty) {
+        if self.is_f16(ty) || self.narrow(ty).is_some() {
             return Ok(());
         }
         self.scalar32(ty)
+    }
+    /// An 8- or 16-bit integer type: (bits, signed). Such values live in a 32-bit
+    /// register zero-extended (unsigned) or sign-extended (signed), as SPIR-V spells
+    /// their constants.
+    fn type_of(&self, id: u32) -> Result<u32, Error> {
+        self.id_ty.get(&id).copied().ok_or(Error::Shape("operand type"))
+    }
+    fn narrow(&self, ty: u32) -> Option<(u32, bool)> {
+        let ty = match self.tys.get(&ty) {
+            Some(Ty::Vector { .. }) => *self.elem_ty.get(&ty)?,
+            _ => ty,
+        };
+        match self.tys.get(&ty) {
+            Some(Ty::Int { width, signed }) if *width == 8 || *width == 16 => Some((*width, *signed)),
+            _ => None,
+        }
+    }
+    /// `x` cut to its low `bits` and zero- or sign-extended back to 32.
+    fn extend(&mut self, x: Val, bits: u32, signed: bool) -> Result<Val, Error> {
+        if let Val::Vec { n, r } = x {
+            let mut out = [VRZ; 4];
+            for k in 0..n as usize {
+                let e = self.extend(Val::R(r[k]), bits, signed)?;
+                out[k] = self.reg(e)?;
+            }
+            return Ok(Val::Vec { n, r: out });
+        }
+        if let Val::K(k) = x {
+            let sh = 32 - bits;
+            return Ok(Val::K(if signed { ((k << sh) as i32 >> sh) as u32 } else { k & ((1u32 << bits) - 1) }));
+        }
+        let a = self.reg(x)?;
+        let d = (self.val(1), 0);
+        if signed {
+            let t = (self.val(1), 0);
+            self.emit(OpR::Shf { d: t, a, s: SrcR::Imm(32 - bits), right: false, signed: false });
+            self.emit(OpR::Shf { d, a: t, s: SrcR::Imm(32 - bits), right: true, signed: true });
+        } else {
+            self.emit(OpR::Lop3 { d, a, b: SrcR::Imm((1u32 << bits) - 1), c: VRZ, lut: 0xc0 });
+        }
+        Ok(Val::R(d))
     }
     /// `d = op(a, b(, c))` on halves in the low 16 bits (HADD2/HMUL2/HFMA2 with every
     /// source's low half broadcast, as ptxas does for scalar `.f16`).
@@ -557,7 +602,7 @@ impl Lower {
                 }
                 Val::Vec { n: n as u8, r }
             }
-            Some(Ty::Int { width: 32, .. } | Ty::Float { width: 32 }) => Val::R((self.val(1), 0)),
+            Some(Ty::Int { width: 8 | 16 | 32, .. } | Ty::Float { width: 16 | 32 }) => Val::R((self.val(1), 0)),
             _ => return Err(Error::Shape("OpPhi of this type")),
         };
         self.phi_vals.insert(id, v);
@@ -928,6 +973,8 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
         bconsts: BTreeMap::new(),
         phi_vals: BTreeMap::new(),
         cconsts: BTreeMap::new(),
+        elem_ty: BTreeMap::new(),
+        id_ty: BTreeMap::new(),
     };
     let mut entry = None;
     let mut in_fn = false;
@@ -938,6 +985,10 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
     for i in m.insts() {
         let a = i.args;
         let arg = |n: usize| a.get(n).copied().ok_or(Error::Truncated);
+        let typed = matches!(i.op, op::CONSTANT | op::CONSTANT_TRUE | op::CONSTANT_FALSE | op::CONSTANT_NULL | op::CONSTANT_COMPOSITE | op::VARIABLE | op::UNDEF);
+        if let (true, Some(&t), Some(&id)) = (typed && !in_fn, a.first(), a.get(1)) {
+            l.id_ty.insert(id, t);
+        }
         if in_fn {
             let f = funcs.get_mut(&cur).ok_or(Error::Truncated)?;
             match i.op {
@@ -998,6 +1049,7 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
             }
             op::TYPE_VECTOR => {
                 l.tys.insert(arg(0)?, Ty::Vector { n: arg(2)? });
+                l.elem_ty.insert(arg(0)?, arg(1)?);
             }
             op::TYPE_ARRAY | op::TYPE_RUNTIME_ARRAY => {
                 l.tys.insert(arg(0)?, Ty::Array { elem: arg(1)? });
@@ -1511,6 +1563,11 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
         let (opc, a) = &body[at];
         let opc = *opc;
         let arg = |n: usize| a.get(n).copied().ok_or(Error::Truncated);
+        if let (Some(&t), Some(&id)) = (a.first(), a.get(1)) {
+            if l.tys.contains_key(&t) {
+                l.id_ty.insert(id, t);
+            }
+        }
         let next = order.get(block).copied();
         if unrolled {
             // One trip of an unrolled loop: straight-line code, so its labels, loop
@@ -1690,7 +1747,14 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 let v = match l.get(ptr)? {
                     Val::BufPtr { binding, index, stride, offset } => {
                         l.scalar32_or_f16(ty)?;
-                        let mem = if l.is_f16(ty) { Mem::U16 } else { Mem::B32 };
+                        let mem = match l.narrow(ty) {
+                            Some((8, false)) => Mem::U8,
+                            Some((8, true)) => Mem::S8,
+                            Some((16, true)) => Mem::S16,
+                            Some(_) => Mem::U16,
+                            None if l.is_f16(ty) => Mem::U16,
+                            None => Mem::B32,
+                        };
                         let (addr, off) = l.address(binding, index, stride, offset)?;
                         let d = (l.val(1), 0);
                         l.emit(OpR::Ldg { d, addr, off, mem });
@@ -1727,8 +1791,12 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                         let v = l.get(obj)?;
                         let data = l.reg(v)?;
                         let (addr, off) = l.address(binding, index, stride, offset)?;
-                        // Only 16-bit elements have a 2-byte stride.
-                        let mem = if stride == 2 { Mem::U16 } else { Mem::B32 };
+                        // Only 8- and 16-bit elements have a 1- or 2-byte stride.
+                        let mem = match stride {
+                            1 => Mem::U8,
+                            2 => Mem::U16,
+                            _ => Mem::B32,
+                        };
                         l.emit(OpR::Stg { addr, data, off, mem });
                     }
                     Val::VarPtr { var, comp } => {
@@ -2182,7 +2250,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 };
                 let n = match l.tys.get(&pointee) {
                     Some(Ty::Vector { n }) => *n,
-                    Some(Ty::Int { width: 32, .. }) | Some(Ty::Float { width: 32 }) => 1,
+                    Some(Ty::Int { width: 8 | 16 | 32, .. }) | Some(Ty::Float { width: 16 | 32 }) => 1,
                     _ => return Err(Error::Shape("local variable of this type (stage V2)")),
                 };
                 if !(1..=4).contains(&n) {
@@ -2213,6 +2281,26 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     l.vals.insert(id, v);
                 }
             }
+            op::U_CONVERT | op::S_CONVERT => {
+                // Integer width changes. Narrow values are already extended by their own
+                // signedness; widening re-extends by the instruction's, narrowing cuts.
+                let (to, from) = (l.narrow(arg(0)?), l.narrow(l.type_of(arg(2)?)?));
+                let x = l.get(arg(2)?)?;
+                let signed = opc == op::S_CONVERT;
+                let v = match (from, to) {
+                    // Widening by the value's own extension: already in its register.
+                    (Some((_, s)), None) if s == signed => x,
+                    (Some((fb, s)), Some((tb, ts))) if tb > fb && s == signed && ts == signed => x,
+                    (Some((bits, _)), None) => l.extend(x, bits, signed)?,
+                    (Some((fb, _)), Some((tb, ts))) if tb > fb => {
+                        let w = l.extend(x, fb, signed)?;
+                        l.extend(w, tb, ts)?
+                    }
+                    (_, Some((bits, s))) => l.extend(x, bits, s)?,
+                    (None, None) => x,
+                };
+                l.vals.insert(arg(1)?, v);
+            }
             op::CONVERT_U_TO_F => {
                 let v = l.get(arg(2)?)?;
                 let r = l.u32_to_f32(v)?;
@@ -2221,6 +2309,33 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
             // Debug information.
             op::SOURCE | op::SOURCE_EXTENSION | op::NAME | op::MEMBER_NAME | op::LINE | op::NO_LINE => {}
             other => return Err(Error::Unsupported(other)),
+        }
+        // 8- and 16-bit results wrap at their width: back to the canonical extension.
+        if matches!(
+            opc,
+            op::I_ADD
+                | op::I_SUB
+                | op::I_MUL
+                | op::SHIFT_LEFT_LOGICAL
+                | op::NOT
+                | op::S_NEGATE
+                | op::BITCAST
+                | op::S_DIV
+                | op::S_REM
+                | op::S_MOD
+        ) {
+            if let Some((bits, signed)) = l.narrow(arg(0)?) {
+                let v = l.get(arg(1)?)?;
+                let v = l.extend(v, bits, signed)?;
+                l.vals.insert(arg(1)?, v);
+            }
+        }
+        if matches!(opc, op::SHIFT_RIGHT_LOGICAL | op::SHIFT_RIGHT_ARITHMETIC) {
+            if let Some((_, signed)) = l.narrow(arg(0)?) {
+                if signed != (opc == op::SHIFT_RIGHT_ARITHMETIC) {
+                    return Err(Error::Shape("8/16-bit shift right of the other signedness"));
+                }
+            }
         }
     }
     Ok(None)
