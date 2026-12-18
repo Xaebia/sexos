@@ -354,7 +354,10 @@ pub(crate) mod watch {
             // Said when every thread seen so far has waited long or been out of any
             // wait long (asleep elsewhere, or busy), and then every five minutes.
             let quiet = TABLE[..known].iter().all(|slot| now.saturating_sub(slot.since.load(Relaxed)) >= LONG_MS);
-            if known == 0 || !quiet || !TABLE[..known].iter().any(long) || now.saturating_sub(said) < 300_000 { continue; }
+            // A request to Files that has no answer for as long counts as a wait too.
+            let f = sex_app::files::flight();
+            let files_long = f.stage != 0 && now.saturating_sub(f.since) >= LONG_MS;
+            if !quiet || !(files_long || TABLE[..known].iter().any(long)) || now.saturating_sub(said) < 300_000 { continue; }
             said = now;
             for (n, slot) in TABLE[..known].iter().enumerate() {
                 let (op, at, since) = (slot.op.load(Relaxed), slot.at.load(Relaxed), slot.since.load(Relaxed));
@@ -363,6 +366,8 @@ pub(crate) mod watch {
                 sex_pdx::serial_record!("[std.watch] target={} task={} thread={} op={} at={:#x} expected={} now={} for_ms={} waits={}",
                     me.0, me.1, n + 1, op, at, slot.expected.load(Relaxed), value, now.saturating_sub(since), slot.waits.load(Relaxed));
             }
+            sex_pdx::serial_record!("[std.watch.files] target={} task={} stage={} kind={} seq={} for_ms={} turn_waiters={}",
+                me.0, me.1, f.stage, f.kind, f.seq, now.saturating_sub(f.since), f.turn_waiters);
             sex_pdx::serial_record!("[std.watch.end] target={} task={} threads_seen={} started={}", me.0, me.1, NEXT.load(Relaxed), super::NEXT_TID.load(Relaxed));
         }
     }
