@@ -3,7 +3,8 @@
 //! RTX 3070 with the same inputs and the same expected outputs (Zebra's CPU
 //! references for its five AI kernels, computed values for the rest). Bobbin compiles
 //! each SPIR-V here on the x17; each kernel is one launch through the NVK v3 service
-//! (bobbinrun's loan and bind path). Receipts: `[bobbinsuite] ...`, one `case=` line
+//! (bobbinrun's loan and bind path). Two more cases run Bobbin's hand-written
+//! tensor-core kernels (IMMA int8, HMMA f16). Receipts: `[bobbinsuite] ...`, one `case=` line
 //! per kernel, then `complete passed=N/N`.
 #![no_std]
 #![no_main]
@@ -113,7 +114,9 @@ enum Want {
 
 struct Case {
     name: &'static str,
+    /// SPIR-V for Bobbin to compile here, or a kernel Bobbin wrote in machine code.
     spirv: Vec<u32>,
+    built: Option<sex_bobbin::Kernel>,
     /// Initial contents of each binding.
     buffers: Vec<Vec<u32>>,
     push: Vec<u32>,
@@ -145,20 +148,20 @@ fn cases() -> Vec<Case> {
     // vector_add: c = a + b over 1000 of 1024.
     let a: Vec<f32> = (0..1024).map(|i| i as f32 * 0.5).collect();
     let b: Vec<f32> = (0..1024).map(|i| 3.0 - i as f32).collect();
-    v.push(Case { name: "vector_add", spirv: s::vector_add(),
+    v.push(Case { name: "vector_add", built: None, spirv: s::vector_add(),
         buffers: vec![a.iter().map(|x| x.to_bits()).collect(), b.iter().map(|x| x.to_bits()).collect(), vec![0xdead_beef; 1024]],
         push: vec![1000], groups: [16, 1, 1], out: (2, 0),
         want: Want::Exact((0..1024).map(|i| if i < 1000 { (a[i] + b[i]).to_bits() } else { 0xdead_beef }).collect()) });
     // saxpy: y = fma(2.5, x, y) over 300 of 384 (f64 product then f32: within 1 ulp of fma).
     let x: Vec<f32> = (0..384).map(|i| (i as f32) * 0.013 - 2.0).collect();
     let y: Vec<f32> = (0..384).map(|i| i as f32 / 7.0).collect();
-    v.push(Case { name: "saxpy", spirv: s::saxpy(),
+    v.push(Case { name: "saxpy", built: None, spirv: s::saxpy(),
         buffers: vec![x.iter().map(|t| t.to_bits()).collect(), y.iter().map(|t| t.to_bits()).collect()],
         push: vec![300, 2.5f32.to_bits()], groups: [3, 1, 1], out: (1, 0),
         want: Want::Close((0..384).map(|i| if i < 300 { ((2.5f64 * x[i] as f64 + y[i] as f64) as f32).to_bits() } else { y[i].to_bits() }).collect(), 1e-3) });
     // int_mix: shifts, xor, and, or, multiply, subtract.
     let xi: Vec<u32> = (0..256u32).map(|i| i.wrapping_mul(2654435761)).collect();
-    v.push(Case { name: "int_mix", spirv: s::int_mix(), buffers: vec![xi.clone(), vec![0; 256]], push: vec![], groups: [8, 1, 1], out: (1, 0),
+    v.push(Case { name: "int_mix", built: None, spirv: s::int_mix(), buffers: vec![xi.clone(), vec![0; 256]], push: vec![], groups: [8, 1, 1], out: (1, 0),
         want: Want::Exact(xi.iter().map(|&t| ((t << 3) ^ (t >> 1)) & 0xff | t.wrapping_mul(7).wrapping_sub(5)).collect()) });
     // udiv_umod: division edges including divisors of 2^31 and up.
     let pairs: Vec<(u32, u32)> = (0..64u32).map(|i| {
@@ -167,7 +170,7 @@ fn cases() -> Vec<Case> {
     }).collect();
     let mut want = vec![0u32; 128];
     for (i, (a, b)) in pairs.iter().enumerate() { want[i] = a / b; want[i + 64] = a % b; }
-    v.push(Case { name: "udiv_umod", spirv: s::udiv_umod(),
+    v.push(Case { name: "udiv_umod", built: None, spirv: s::udiv_umod(),
         buffers: vec![pairs.iter().map(|p| p.0).collect(), pairs.iter().map(|p| p.1).collect(), vec![0; 128]],
         push: vec![], groups: [1, 1, 1], out: (2, 0), want: Want::Exact(want) });
     // residue_gemm: one Ozaki slice, 13 x 11 times 11 x 9, residues mod 251.
@@ -177,14 +180,14 @@ fn cases() -> Vec<Case> {
     let rb: Vec<i32> = (0..kd * n).map(|t| r(t + 1000)).collect();
     let mut want = vec![0xdead_beefu32; m * n + 64];
     for i in 0..m { for j in 0..n { want[i * n + j] = (0..kd).map(|t| ra[i * kd + t] * rb[t * n + j]).sum::<i32>() as u32; } }
-    v.push(Case { name: "residue_gemm", spirv: s::residue_gemm(),
+    v.push(Case { name: "residue_gemm", built: None, spirv: s::residue_gemm(),
         buffers: vec![ra.iter().map(|&t| t as u32).collect(), rb.iter().map(|&t| t as u32).collect(), vec![0xdead_beef; m * n + 64]],
         push: vec![(m * n) as u32, n as u32, kd as u32], groups: [2, 1, 1], out: (2, 0), want: Want::Exact(want) });
     // Zebra's five AI kernels against Zebra's CPU references.
     let input = words(include_bytes!("../../../crates/sex-satin/tests/zebra/dequant_q4k.in.bin"));
     let want = words(include_bytes!("../../../crates/sex-satin/tests/zebra/dequant_q4k.out.bin"));
     let nq = want.len();
-    v.push(Case { name: "zebra_dequant_q4k", spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/dequant_q4k.spv")),
+    v.push(Case { name: "zebra_dequant_q4k", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/dequant_q4k.spv")),
         buffers: vec![input, vec![0; nq]], push: vec![nq as u32], groups: [(nq as u32).div_ceil(256), 1, 1], out: (1, 0), want: Want::Exact(want) });
     let x = words(include_bytes!("../../../crates/sex-satin/tests/zebra/rope.x.in.bin"));
     let freq = words(include_bytes!("../../../crates/sex-satin/tests/zebra/rope.freq.bin"));
@@ -192,29 +195,29 @@ fn cases() -> Vec<Case> {
         (0u32, "zebra_rope_mode0", words(include_bytes!("../../../crates/sex-satin/tests/zebra/rope.mode0.out.bin"))),
         (1, "zebra_rope_mode1", words(include_bytes!("../../../crates/sex-satin/tests/zebra/rope.mode1.out.bin"))),
     ] {
-        v.push(Case { name, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/rope.spv")),
+        v.push(Case { name, built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/rope.spv")),
             buffers: vec![x.clone(), freq.clone()], push: vec![4, 64, 64, 37, mode], groups: [(4u32 * 64 / 2).div_ceil(64), 1, 1],
             out: (0, 0), want: Want::Close(want, 1.0) });
     }
     let x = words(include_bytes!("../../../crates/sex-satin/tests/zebra/rms_norm.x.in.bin"));
     let w = words(include_bytes!("../../../crates/sex-satin/tests/zebra/rms_norm.w.in.bin"));
     let n2 = x.len();
-    v.push(Case { name: "zebra_rms_norm", spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/rms_norm.spv")),
+    v.push(Case { name: "zebra_rms_norm", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/rms_norm.spv")),
         buffers: vec![x, w, vec![0; n2]], push: vec![1000, 1e-5f32.to_bits()], groups: [2, 1, 1], out: (2, 0),
         want: Want::Close(words(include_bytes!("../../../crates/sex-satin/tests/zebra/rms_norm.out.bin")), 1e-3) });
-    v.push(Case { name: "zebra_softmax", spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/softmax.spv")),
+    v.push(Case { name: "zebra_softmax", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/softmax.spv")),
         buffers: vec![words(include_bytes!("../../../crates/sex-satin/tests/zebra/softmax.in.bin"))], push: vec![700, 768], groups: [3, 1, 1],
         out: (0, 0), want: Want::Close(words(include_bytes!("../../../crates/sex-satin/tests/zebra/softmax.out.bin")), 1e-3) });
     let mut want = words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_q4k.out.bin"));
     want.extend([0, 0]);
-    v.push(Case { name: "zebra_matvec_q4k", spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_q4k.spv")),
+    v.push(Case { name: "zebra_matvec_q4k", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_q4k.spv")),
         buffers: vec![words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_q4k.w.in.bin")),
                       words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_q4k.x.in.bin")), vec![0; 8]],
         push: vec![512, 6], groups: [2, 1, 1], out: (2, 0), want: Want::Close(want, 1e-3) });
     // Regressions: a predicated copy in a loop; unrolling, folding, fusing and halves.
     let mut want = vec![0u32; 128];
     for g in 0..32u32 { want[g as usize] = 10 + g; for i in 0..3u32 { want[(32 + g * 3 + i) as usize] = i + 10 + g; } }
-    v.push(Case { name: "pred_copy_in_loop", spirv: spv(include_bytes!("../../../crates/sex-satin/tests/regress/pred_copy_in_loop.spv")),
+    v.push(Case { name: "pred_copy_in_loop", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/regress/pred_copy_in_loop.spv")),
         buffers: vec![vec![0; 128]], push: vec![], groups: [1, 1, 1], out: (0, 0), want: Want::Exact(want) });
     let xs: Vec<f32> = (0..128).map(|i| (i % 7) as f32 - 3.0).chain([1.0 + 1.0 / 4096.0, 1.0 + 1.0 / 4096.0, -1.0]).collect();
     let halves = [0x3c00u16, 0x8000, 0x7c00, 0xfc00, 0x0001, 0x03ff, 0x7bff, 0x7e00];
@@ -228,16 +231,43 @@ fn cases() -> Vec<Case> {
         let row = [sx, t, u, half_bits_to_f32(halves[g % 8]), half_bits_to_f32(halves[(g + 3) % 8]), p, 4.0];
         for (n, w) in row.iter().enumerate() { want[g * 7 + n] = w.to_bits(); }
     }
-    v.push(Case { name: "unroll_fold_fuse", spirv: spv(include_bytes!("../../../crates/sex-satin/tests/regress/unroll_fold_fuse.spv")),
+    v.push(Case { name: "unroll_fold_fuse", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/regress/unroll_fold_fuse.spv")),
         buffers: vec![xs.iter().map(|t| t.to_bits()).collect(), hs, vec![0; 32 * 7]], push: vec![], groups: [1, 1, 1],
         out: (2, 0), want: Want::Exact(want) });
+    // Tensor cores: an int8 Ozaki-style slice (IMMA) and an f16 GEMM (HMMA), machine
+    // code from Bobbin's sm_86 emitter; inputs as in Satin's simulator tests.
+    let (m, n, kd) = (32usize, 24usize, 64usize);
+    let r8 = |t: usize| (((t.wrapping_mul(2654435761) >> 7) % 251) as i32 - 125) as i8;
+    let a8: Vec<i8> = (0..m * kd).map(r8).collect();
+    let b8: Vec<i8> = (0..n * kd).map(|i| r8(i + 5000)).collect();
+    let pack8 = |v: &[i8]| -> Vec<u32> { v.chunks(4).map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8])).collect() };
+    let mut want = vec![0u32; m * n];
+    for i in 0..m { for j in 0..n { want[i * n + j] = (0..kd).map(|t| a8[i * kd + t] as i32 * b8[j * kd + t] as i32).sum::<i32>() as u32; } }
+    v.push(Case { name: "imma_tile", spirv: Vec::new(), built: sex_bobbin::imma::tile_mma(sex_bobbin::imma::Mma::S8, 2),
+        buffers: vec![pack8(&a8), pack8(&b8), vec![0xdead_beef; m * n]], push: vec![kd as u32, n as u32],
+        groups: [(n / 8) as u32, (m / 16) as u32, 1], out: (2, 0), want: Want::Exact(want) });
+    let (m, n, kd) = (32usize, 16usize, 48usize);
+    let val = |t: usize| ((t.wrapping_mul(2654435761) >> 9) % 15) as i32 - 7;
+    let to_half = |v: i32| -> u16 {
+        if v == 0 { return 0; }
+        let a = v.unsigned_abs(); let e = 31 - a.leading_zeros(); let man = (a << (10 - e)) & 0x3ff;
+        ((v < 0) as u16) << 15 | ((e + 15) as u16) << 10 | man as u16
+    };
+    let ah: Vec<i32> = (0..m * kd).map(val).collect();
+    let bh: Vec<i32> = (0..n * kd).map(|i| val(i + 777)).collect();
+    let pack16 = |v: &[i32]| -> Vec<u32> { v.chunks(2).map(|c| to_half(c[0]) as u32 | (to_half(c[1]) as u32) << 16).collect() };
+    let mut want = vec![0u32; m * n];
+    for i in 0..m { for j in 0..n { want[i * n + j] = ((0..kd).map(|t| ah[i * kd + t] * bh[j * kd + t]).sum::<i32>() as f32).to_bits(); } }
+    v.push(Case { name: "hmma_tile", spirv: Vec::new(), built: sex_bobbin::imma::tile_mma(sex_bobbin::imma::Mma::F16, 3),
+        buffers: vec![pack16(&ah), pack16(&bh), vec![0xdead_beef; m * n]], push: vec![(kd * 2) as u32, n as u32],
+        groups: [(n / 8) as u32, (m / 16) as u32, 1], out: (2, 0), want: Want::Exact(want) });
     v
 }
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let started = sex_pdx::get_ticks();
-    let cases = cases();
+    let mut cases = cases();
     let epoch = call(v3::Call::Open).unwrap_or_else(|e| stop("open", e));
     let mut contexts = [(0u64, 0u64, 0u64); 2];
     for (n, engines) in [QUEUE_COMPUTE, v3::ENGINE_BIND].into_iter().enumerate() {
@@ -303,11 +333,14 @@ pub extern "C" fn _start() -> ! {
 
     let mut passed = 0usize;
     let mut point = 0u64;
-    for case in cases.iter() {
+    for case in cases.iter_mut() {
         let t0 = sex_pdx::get_ticks();
-        let k = match sex_bobbin::compile(&case.spirv) {
-            Ok(k) => k,
-            Err(_) => { sex_pdx::serial_record!("[bobbinsuite] case={} result=fail reason=compile", case.name); continue; }
+        let k = match case.built.take() {
+            Some(k) => k,
+            None => match sex_bobbin::compile(&case.spirv) {
+                Ok(k) => k,
+                Err(_) => { sex_pdx::serial_record!("[bobbinsuite] case={} result=fail reason=compile", case.name); continue; }
+            },
         };
         let compile_ms = sex_pdx::get_ticks().saturating_sub(t0);
         if k.bytes.len() as u64 > ROOT1_AT - PROGRAM1_AT {

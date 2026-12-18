@@ -234,6 +234,51 @@ impl Gpu {
                 }
                 moved = true;
             }
+            // HMMA.16816.F32, warp by warp: m16n8k16 f16 fragments (A a0/a2 row g,
+            // a1/a3 row g + 8, k = 2t + half (+8 for a2/a3); B b0/b1 col g, k = 2t + half
+            // (+8 for b1); C as for IMMA). Products of halves are exact in f32; sums go
+            // in k order (tests use values whose sums are exact).
+            for w in 0..ths.len().div_ceil(32) {
+                let n = ths.len();
+                let warp = &mut ths[w * 32..((w + 1) * 32).min(n)];
+                let Some(Ev::Hmma { pc, .. }) = warp.first().and_then(|t| t.at) else { continue };
+                if warp.len() != 32 || !warp.iter().all(|t| !t.done && matches!(t.at, Some(Ev::Hmma { pc: q, .. }) if q == pc)) {
+                    continue;
+                }
+                let (mut am, mut bm, mut cm) = ([[0f32; 16]; 16], [[0f32; 8]; 16], [[0f32; 8]; 16]);
+                let hf = |w: u32, j: usize| half_bits_to_f32((w >> (16 * j)) as u16);
+                for (l, t) in warp.iter().enumerate() {
+                    let Some(Ev::Hmma { a, b, c, .. }) = t.at else { unreachable!() };
+                    let (g, q) = (l / 4, l % 4);
+                    for j in 0..2 {
+                        am[g][2 * q + j] = hf(a[0], j);
+                        am[g + 8][2 * q + j] = hf(a[1], j);
+                        am[g][2 * q + j + 8] = hf(a[2], j);
+                        am[g + 8][2 * q + j + 8] = hf(a[3], j);
+                        bm[2 * q + j][g] = hf(b[0], j);
+                        bm[2 * q + j + 8][g] = hf(b[1], j);
+                    }
+                    cm[g][2 * q] = f32::from_bits(c[0]);
+                    cm[g][2 * q + 1] = f32::from_bits(c[1]);
+                    cm[g + 8][2 * q] = f32::from_bits(c[2]);
+                    cm[g + 8][2 * q + 1] = f32::from_bits(c[3]);
+                }
+                for i in 0..16 {
+                    for jn in 0..8 {
+                        cm[i][jn] += (0..16).map(|k| am[i][k] * bm[k][jn]).sum::<f32>();
+                    }
+                }
+                for (l, t) in warp.iter_mut().enumerate() {
+                    let Some(Ev::Hmma { d, .. }) = t.at else { unreachable!() };
+                    let (g, q) = (l / 4, l % 4);
+                    let v = [cm[g][2 * q], cm[g][2 * q + 1], cm[g + 8][2 * q], cm[g + 8][2 * q + 1]];
+                    for (k, x) in v.iter().enumerate() {
+                        t.r[d as usize + k] = x.to_bits();
+                    }
+                    t.at = None;
+                }
+                moved = true;
+            }
             // The workgroup barrier.
             let live: Vec<usize> = (0..ths.len()).filter(|&i| !ths[i].done).collect();
             if !moved && live.iter().all(|&i| matches!(ths[i].at, Some(Ev::Bar))) {
@@ -315,6 +360,16 @@ impl Gpu {
                     let c4 = [reg(&r, cn), reg(&r, cn + 1), reg(&r, cn + 2), reg(&r, cn + 3)];
                     assert!(d + 3 < regs as u64, "IMMA D beyond REGISTER_COUNT_V");
                     out!(Ev::Imma { pc: pc - 16, d, a: a4, b: b2, c: c4 })
+                }
+                (_, 0x23c) => {
+                    // HMMA.16816.F32 with f16 inputs (ptxas's modifier byte 0x18 only).
+                    assert_eq!(f(72, 8), 0x18, "HMMA modifiers");
+                    let (an, bn, cn) = (f(24, 8), f(32, 8), f(64, 8));
+                    let a4 = [reg(&r, an), reg(&r, an + 1), reg(&r, an + 2), reg(&r, an + 3)];
+                    let b2 = [reg(&r, bn), reg(&r, bn + 1)];
+                    let c4 = [reg(&r, cn), reg(&r, cn + 1), reg(&r, cn + 2), reg(&r, cn + 3)];
+                    assert!(d + 3 < regs as u64, "HMMA D beyond REGISTER_COUNT_V");
+                    out!(Ev::Hmma { pc: pc - 16, d, a: a4, b: b2, c: c4 })
                 }
                 (_, 0x226) => {
                     // IDP.4A.S8.S8: c + the dot product of a and b as four signed bytes.
@@ -583,6 +638,8 @@ enum Ev {
     Shfl { pc: u64, d: u64, val: u32, lane: u32 },
     /// At an IMMA.16832.S8.S8: its address, D, and this lane's A (4), B (2), C (4).
     Imma { pc: u64, d: u64, a: [u32; 4], b: [u32; 2], c: [u32; 4] },
+    /// At an HMMA.16816.F32 (f16 inputs): the same fields.
+    Hmma { pc: u64, d: u64, a: [u32; 4], b: [u32; 2], c: [u32; 4] },
 }
 
 struct Th {
@@ -1097,6 +1154,39 @@ fn residue_gemm_imma_runs() {
         for j in 0..n {
             let want: i32 = (0..kd).map(|t| a[i * kd + t] as i32 * bt[j * kd + t] as i32).sum();
             assert_eq!(c[i * n + j] as i32, want, "c[{i},{j}]");
+        }
+    }
+}
+
+/// The same tile kernel on HMMA.16816.F32 (f16 inputs, f32 sums): 32 x 48 times
+/// 48 x 16 halves with small integer values, so every sum is exact in any order.
+#[test]
+fn tile_mma_f16_runs() {
+    use sex_bobbin::imma::{tile_mma, Mma};
+    let (m, n, kd) = (32usize, 16usize, 48usize); // K = 48 halves = 96 bytes = 3 steps
+    let k = tile_mma(Mma::F16, 3).unwrap();
+    sex_bobbin::sched::verify(&k.code).unwrap();
+    let val = |s: usize| ((s.wrapping_mul(2654435761) >> 9) % 15) as i32 - 7;
+    let to_half = |v: i32| -> u16 { if v == 0 { 0 } else { let a = v.unsigned_abs(); let e = 31 - a.leading_zeros(); let man = (a << (10 - e)) & 0x3ff; ((v < 0) as u16) << 15 | ((e + 15) as u16) << 10 | man as u16 } };
+    let a: Vec<i32> = (0..m * kd).map(val).collect();
+    let bt: Vec<i32> = (0..n * kd).map(|i| val(i + 777)).collect();
+    for v in -7..=7 { assert_eq!(half_bits_to_f32(to_half(v)), v as f32); }
+    let pack = |v: &[i32]| -> Vec<u32> { v.chunks(2).map(|c| to_half(c[0]) as u32 | (to_half(c[1]) as u32) << 16).collect() };
+    let mut cx = Ctx::new();
+    let va = cx.buffer_u32(&pack(&a));
+    let vb = cx.buffer_u32(&pack(&bt));
+    let vc = cx.buffer_u32(&vec![0xdead_beef; m * n]);
+    let mut root = Root::default();
+    root.set_buffer(0, va, (m * kd * 2) as u32).unwrap();
+    root.set_buffer(1, vb, (n * kd * 2) as u32).unwrap();
+    root.set_buffer(2, vc, (m * n * 4) as u32).unwrap();
+    root.set_push(0, &[(kd * 2) as u32, n as u32]).unwrap();
+    cx.run(&k, &mut root, [(n / 8) as u32, (m / 16) as u32, 1]);
+    let c = cx.read(vc, m * n);
+    for i in 0..m {
+        for j in 0..n {
+            let want: i32 = (0..kd).map(|t| a[i * kd + t] * bt[j * kd + t]).sum();
+            assert_eq!(f32::from_bits(c[i * n + j]), want as f32, "c[{i},{j}]");
         }
     }
 }
