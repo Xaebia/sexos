@@ -34,6 +34,7 @@ members = [
     "apps/nvkpin",
     "apps/bobbinrun",
     "apps/ozakirun",
+    "apps/bobbinsuite",
     "apps/jot",
     "apps/term",
     "apps/files",
