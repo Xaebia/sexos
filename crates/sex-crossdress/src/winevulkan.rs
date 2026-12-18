@@ -1770,12 +1770,12 @@ pub fn unix_call(p: &mut WinProcess, code: u32, args: u64, host: &mut impl Host)
         return crate::win32::Outcome::Return(crate::nt::STATUS_SUCCESS);
     }
     let entry_id = code - 1;
-    let mut regs = Regs::default();
-    regs.rcx = read_u64(&p.cell, args).unwrap_or(0);
-    regs.rdx = read_u64(&p.cell, args + 8).unwrap_or(0);
-    regs.r8 = read_u64(&p.cell, args + 16).unwrap_or(0);
-    regs.r9 = read_u64(&p.cell, args + 24).unwrap_or(0);
-    let ret = dispatch(p, entry_id, &regs, host);
+    let mut g = Regs::default();
+    g.rcx = read_u64(&p.cell, args).unwrap_or(0);
+    g.rdx = read_u64(&p.cell, args + 8).unwrap_or(0);
+    g.r8 = read_u64(&p.cell, args + 16).unwrap_or(0);
+    g.r9 = read_u64(&p.cell, args + 24).unwrap_or(0);
+    let ret = dispatch(p, entry_id, &g, host);
     let _ = write_u64(&mut p.cell, args + 32, ret);
     crate::win32::Outcome::Return(ret)
 }
@@ -2747,12 +2747,12 @@ mod tests {
 
         // Now drive full Vulkan 1.3 + WSI + Present lifecycle through dispatch()
         let call = |p: &mut WinProcess, host: &mut VkTestHost, name: &str, a: [u64; 4]| -> u64 {
-            let mut regs = p.initial_state().regs;
-            regs.rcx = a[0];
-            regs.rdx = a[1];
-            regs.r8 = a[2];
-            regs.r9 = a[3];
-            dispatch(p, entrypoint_id(name).unwrap(), &regs, host)
+            let mut g = p.initial_state().regs;
+            g.rcx = a[0];
+            g.rdx = a[1];
+            g.r8 = a[2];
+            g.r9 = a[3];
+            dispatch(p, entrypoint_id(name).unwrap(), &g, host)
         };
 
         assert_eq!(call(&mut p, &mut host, "vkCreateInstance", [inst_ci, 0, inst_out, 0]), 0);
@@ -2921,12 +2921,12 @@ mod tests {
         let hwnd = p.windows.create_window(0, "LiveDXVK", "LiveDXVK", 0x10CF_0000, 0, 0, 1280, 720, p.base, &mut host);
 
         let call = |p: &mut WinProcess, host: &mut LiveHost, name: &str, a: [u64; 4]| -> u64 {
-            let mut regs = p.initial_state().regs;
-            regs.rcx = a[0];
-            regs.rdx = a[1];
-            regs.r8 = a[2];
-            regs.r9 = a[3];
-            dispatch(p, entrypoint_id(name).unwrap(), &regs, host)
+            let mut g = p.initial_state().regs;
+            g.rcx = a[0];
+            g.rdx = a[1];
+            g.r8 = a[2];
+            g.r9 = a[3];
+            dispatch(p, entrypoint_id(name).unwrap(), &g, host)
         };
 
         let inst_out = scratch + 0x10;

@@ -170,16 +170,16 @@ impl Default for WindowManager {
 }
 
 /// Reads Windows x64 integer/pointer argument `idx` (0..3 in RCX/RDX/R8/R9, >=4 on guest stack).
-pub fn win64_arg(cell: &Cell, regs: &Regs, idx: usize) -> Option<u64> {
+pub fn win64_arg(cell: &Cell, g: &Regs, idx: usize) -> Option<u64> {
     match idx {
-        0 => Some(regs.rcx),
-        1 => Some(regs.rdx),
-        2 => Some(regs.r8),
-        3 => Some(regs.r9),
+        0 => Some(g.rcx),
+        1 => Some(g.rdx),
+        2 => Some(g.r8),
+        3 => Some(g.r9),
         _ => {
             let mut b = [0u8; 8];
             // RSP points at return address; [rsp+8..rsp+0x28) is 32-byte home space.
-            cell.read_user(regs.rsp.wrapping_add(0x28 + 8 * (idx as u64 - 4)), &mut b)?;
+            cell.read_user(g.rsp.wrapping_add(0x28 + 8 * (idx as u64 - 4)), &mut b)?;
             Some(u64::from_le_bytes(b))
         }
     }
@@ -1245,10 +1245,13 @@ mod tests {
         stack_args[8..16].copy_from_slice(&720u64.to_le_bytes()); // cy
         stack_args[16..24].copy_from_slice(&0u64.to_le_bytes()); // flags
         p.cell.write_user(regs.rsp + 0x28, &stack_args).unwrap();
-        regs.rcx = hwnd;
-        regs.rdx = 0;
-        regs.r8 = 0;
-        regs.r9 = 0;
+        {
+            let g = &mut regs;
+            g.rcx = hwnd;
+            g.rdx = 0;
+            g.r8 = 0;
+            g.r9 = 0;
+        }
         assert_eq!(
             call_window_api(&mut p, "user32.dll", "SetWindowPos", &mut regs, &mut host),
             Some(1)
