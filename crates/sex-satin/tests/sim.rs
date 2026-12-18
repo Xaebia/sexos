@@ -542,6 +542,31 @@ impl Gpu {
                     let v = (a as u64 * b).wrapping_add(cc);
                     set(&mut r, d, (v >> 32) as u32);
                 }
+                (_, 0x230 | 0x231 | 0x232) if !bit(78) => {
+                    // HADD2 / HFMA2 / HMUL2 on two halves, each source swizzled (0 = both
+                    // halves, 2 = low half twice, 3 = high half twice), round to nearest.
+                    let sw = |x: u32, s: u64| match s {
+                        0 => x,
+                        2 => (x & 0xffff) * 0x1_0001,
+                        3 => (x >> 16) * 0x1_0001,
+                        _ => panic!("half swizzle {s}"),
+                    };
+                    let op = f(0, 12) & 0xff;
+                    let av = sw(a, f(74, 2));
+                    let bv = sw(reg(&r, f(32, 8)), f(60, 2));
+                    let cv = if op == 0x31 { sw(reg(&r, f(64, 8)), f(81, 2)) } else { 0 };
+                    let h = |x: u32, j: u32| half_bits_to_f32((x >> (16 * j)) as u16) as f64;
+                    let mut out = 0u32;
+                    for j in 0..2 {
+                        let v = match op {
+                            0x30 => h(av, j) + h(bv, j),
+                            0x32 => h(av, j) * h(bv, j),
+                            _ => h(av, j) * h(bv, j) + h(cv, j),
+                        };
+                        out |= (f64_to_half_bits(v) as u32) << (16 * j);
+                    }
+                    set(&mut r, d, out);
+                }
                 (_, 0x230) => {
                     // HADD2.F32 d, -RZ, b.H0_H0 / .H1_H1: one half of b, exactly, as f32.
                     assert_eq!(f(24, 8), 255, "HADD2.F32 a is -RZ");
@@ -1069,6 +1094,29 @@ fn a_copy_under_an_if_in_a_loop_keeps_its_iteration() {
 }
 
 /// IEEE half to f32, exactly: normals, subnormals, zeros, infinities and NaNs.
+/// Nearest-even IEEE half for `v` (overflow to infinity, subnormals kept).
+fn f64_to_half_bits(v: f64) -> u16 {
+    let sign = if v.is_sign_negative() { 0x8000u16 } else { 0 };
+    let a = v.abs();
+    if a.is_nan() {
+        return 0x7e00;
+    }
+    // Quantum of the half binade holding `a` (subnormal quantum 2^-24).
+    let e = if a < f64::MIN_POSITIVE { -24 } else { (a.log2().floor() as i32).max(-14) - 10 };
+    let q = (2f64).powi(e);
+    let mut m = (a / q).round_ties_even();
+    let mut e = e;
+    if m >= 2048.0 {
+        m /= 2.0;
+        e += 1;
+    }
+    let v = m * (2f64).powi(e);
+    if v >= 65520.0 {
+        return sign | 0x7c00;
+    }
+    sign | sex_bobbin::tensor::f32_to_f16(v as f32)
+}
+
 fn half_bits_to_f32(h: u16) -> f32 {
     let sign = ((h >> 15) as u32) << 31;
     let exp = ((h >> 10) & 0x1f) as u32;
