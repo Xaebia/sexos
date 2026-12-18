@@ -100,6 +100,22 @@ pub struct Kernel {
     /// Shared memory per workgroup, and named barriers used (0 or 1).
     pub shared_bytes: u32,
     pub barriers: u32,
+    /// Local memory per thread in bytes (register spills); the QMD's
+    /// SHADER_LOCAL_MEMORY_LOW_SIZE. 0 when every value fits in registers.
+    pub local_bytes: u32,
+}
+
+/// Compiler limits, for tests that want spills without a 254-register kernel.
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    /// Registers a thread may use (R0..R(max-1)); at most 253.
+    pub max_regs: u32,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options { max_regs: 253 }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -868,6 +884,12 @@ fn compare(l: &mut Lower, opc: u16, x: Val, y: Val) -> Result<Val, Error> {
 }
 
 pub fn compile(words: &[u32]) -> Result<Kernel, Error> {
+    compile_with(words, &Options::default())
+}
+
+/// [`compile`] under explicit limits.
+pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
+    let limit = opts.max_regs.clamp(16, 253) as usize;
     let m = Module::parse(words)?;
     let mut l = Lower {
         tys: BTreeMap::new(),
@@ -1122,20 +1144,29 @@ pub fn compile(words: &[u32]) -> Result<Kernel, Error> {
         let mut widths = l.widths.clone();
         let mut next_pred = l.next_pred;
         let mut demoted = 0;
+        // Too many values live at once: the cheapest long-lived one waits in local memory.
+        let (mut slots, mut temps, mut spills) = (0u32, BTreeSet::new(), 0u32);
         let (out, regs) = loop {
-            match allocate(&code, &widths, &loops) {
+            match allocate(&code, &widths, &loops, limit) {
                 Err(Error::Shape(TOO_MANY_PREDS)) if demoted < 128 => {
                     demote_pred(&mut code, &mut widths, &mut label_at, &mut loops, &mut next_pred)?;
                     demoted += 1;
                 }
+                Err(Error::Shape(OUT_OF_REGS)) if slots < MAX_SPILLS && spills < 4 * MAX_SPILLS => {
+                    spills += 1;
+                    slots += spill_reg(&mut code, &mut widths, &mut label_at, &mut loops, &mut temps, slots)?;
+                }
                 r => break r?,
             }
         };
-        tried.push((resident_warps(regs, threads, l.shared_bytes), code, label_at, out, regs));
+        tried.push((resident_warps(regs, threads, l.shared_bytes), code, label_at, out, regs, slots * 4));
     }
+    // Spilling costs a memory round trip per use: only the variants that spill least.
+    let least = tried.iter().map(|t| t.5).min().unwrap_or(0);
+    tried.retain(|t| t.5 == least);
     let enough = tried.iter().map(|t| t.0).max().unwrap_or(0).min(MIN_RESIDENT_WARPS);
     let pick = tried.iter().position(|t| t.0 >= enough).unwrap_or(0);
-    let (_, vcode, label_at, mut code, regs) = tried.swap_remove(pick);
+    let (_, vcode, label_at, mut code, regs, local_bytes) = tried.swap_remove(pick);
     l.code = vcode;
     l.label_at = label_at;
     // Drop the copies propagated away and the moves allocation made no-ops, then point
@@ -1177,6 +1208,7 @@ pub fn compile(words: &[u32]) -> Result<Kernel, Error> {
         push_bytes: l.push_bytes,
         shared_bytes: l.shared_bytes,
         barriers: l.barriers,
+        local_bytes,
     })
 }
 
@@ -2305,7 +2337,7 @@ fn scan(ranges: &[Option<(usize, usize)>], widths: &dyn Fn(usize) -> usize, slot
                 }
                 r += align;
             }
-            let r = found.ok_or(Error::Shape("out of registers (no spilling yet)"))?;
+            let r = found.ok_or(Error::Shape(OUT_OF_REGS))?;
             for x in r..r + w {
                 owner[x] = Some(v);
             }
@@ -2925,8 +2957,35 @@ fn copy_propagate(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, us
 
 /// Register and predicate allocation by linear scan over live ranges, with loops
 /// keeping everything they name alive throughout. Multi-word values get an aligned run.
-fn allocate(code: &[VInstr], widths: &[u8], loops: &[(usize, usize)]) -> Result<(Vec<Instr>, u32), Error> {
-    const LIMIT: usize = 253;
+fn allocate(code: &[VInstr], widths: &[u8], loops: &[(usize, usize)], limit: usize) -> Result<(Vec<Instr>, u32), Error> {
+    let vr = live_ranges(code, widths, loops);
+    let mut prefs: Vec<Ref> = Vec::new();
+    for (i, vi) in code.iter().enumerate() {
+        pred_refs(vi, i, &mut prefs);
+    }
+    let (phys, high) = scan(&vr, &|v| widths[v] as usize, limit, code.len())?;
+    let pr = ranges(VP_USER_MAX as usize, &mut prefs, loops);
+    let (pmap, _) = scan(&pr, &|_| 1, USER_PREDS as usize, code.len()).map_err(|_| Error::Shape(TOO_MANY_PREDS))?;
+
+    let mut out = Vec::with_capacity(code.len() + 2);
+    for vi in code {
+        let op = vi.op.map(|r: VReg| if r == VRZ { sm86::RZ } else { phys[r.0 as usize] + r.1 });
+        let op = op.map_preds(|p| phys_pred(&pmap, p));
+        let mut ins = Instr::new(op);
+        if let Some((p, not)) = vi.pred {
+            ins.pred = phys_pred(&pmap, p);
+            ins.pred_not = not;
+        }
+        out.push(ins);
+    }
+    // Ampere allocates registers per thread in steps of 8; R0..R(high-1) are used.
+    let regs = ((high as u32).max(1) + 7) & !7;
+    Ok((out, regs.max(16)))
+}
+
+
+/// Each virtual register's live range, as positions in `code`.
+fn live_ranges(code: &[VInstr], widths: &[u8], loops: &[(usize, usize)]) -> Vec<Option<(usize, usize)>> {
     // Values written more than once (local variables, the division's running values):
     // a predicated write keeps the old value in the other lanes, so it reads it. So
     // does one written once in a loop and read where it may not have run this
@@ -2958,7 +3017,6 @@ fn allocate(code: &[VInstr], widths: &[u8], loops: &[(usize, usize)]) -> Result<
         });
     }
     let mut refs: Vec<Ref> = Vec::new();
-    let mut prefs: Vec<Ref> = Vec::new();
     for (i, vi) in code.iter().enumerate() {
         vi.op.regs(&mut |r: VReg, def, _w| {
             if r != VRZ {
@@ -2967,27 +3025,8 @@ fn allocate(code: &[VInstr], widths: &[u8], loops: &[(usize, usize)]) -> Result<
                 refs.push((v, i, !def || partial));
             }
         });
-        pred_refs(vi, i, &mut prefs);
     }
-    let vr = ranges(widths.len(), &mut refs, loops);
-    let (phys, high) = scan(&vr, &|v| widths[v] as usize, LIMIT, code.len())?;
-    let pr = ranges(VP_USER_MAX as usize, &mut prefs, loops);
-    let (pmap, _) = scan(&pr, &|_| 1, USER_PREDS as usize, code.len()).map_err(|_| Error::Shape(TOO_MANY_PREDS))?;
-
-    let mut out = Vec::with_capacity(code.len() + 2);
-    for vi in code {
-        let op = vi.op.map(|r: VReg| if r == VRZ { sm86::RZ } else { phys[r.0 as usize] + r.1 });
-        let op = op.map_preds(|p| phys_pred(&pmap, p));
-        let mut ins = Instr::new(op);
-        if let Some((p, not)) = vi.pred {
-            ins.pred = phys_pred(&pmap, p);
-            ins.pred_not = not;
-        }
-        out.push(ins);
-    }
-    // Ampere allocates registers per thread in steps of 8; R0..R(high-1) are used.
-    let regs = ((high as u32).max(1) + 7) & !7;
-    Ok((out, regs.max(16)))
+    ranges(widths.len(), &mut refs, loops)
 }
 
 /// Conservative scheduling: fixed-latency ops stall long enough for any consumer;
@@ -3280,6 +3319,9 @@ fn atomic(l: &mut Lower, ptr: u32, op: AtomOp, signed: bool, v: Val, cmp: Option
 }
 
 const TOO_MANY_PREDS: &str = "more than 4 conditions live at once";
+const OUT_OF_REGS: &str = "out of registers";
+/// Spill slots (4 bytes each) a kernel may use before Bobbin gives up.
+const MAX_SPILLS: u32 = 1024;
 
 /// Keeps the condition with the longest live range in a register (0 or 1) instead of
 /// a predicate: a SEL after each write, and an ISETP into a fresh, short-lived predicate
@@ -3357,4 +3399,134 @@ fn demote_pred(code: &mut Vec<VInstr>, widths: &mut Vec<u8>, label_at: &mut BTre
     }
     *code = out;
     Ok(())
+}
+
+/// Moves one value to local memory: of those live across the point of most pressure,
+/// the one with the longest range per reference (32-bit values first). After each
+/// write it is stored to its slots (`STL`, one per 32-bit part); each instruction that
+/// reads it, writes it under a guard (other lanes keep the old value) or writes only
+/// part of it first loads it into fresh registers (`LDL`). Returns the slots used.
+fn spill_reg(
+    code: &mut Vec<VInstr>,
+    widths: &mut Vec<u8>,
+    label_at: &mut BTreeMap<u32, usize>,
+    loops: &mut Vec<(usize, usize)>,
+    temps: &mut BTreeSet<u32>,
+    slot: u32,
+) -> Result<u32, Error> {
+    let vr = live_ranges(code, widths, loops);
+    let n = widths.len();
+    let (mut wide, mut nrefs) = (alloc::vec![false; n], alloc::vec![0u32; n]);
+    for vi in code.iter() {
+        vi.op.regs(&mut |r: VReg, _, w| {
+            if r != VRZ {
+                wide[r.0 as usize] |= w != 1 || r.1 != 0;
+                nrefs[r.0 as usize] += 1;
+            }
+        });
+    }
+    let mut delta = alloc::vec![0i64; code.len() + 2];
+    for (v, r) in vr.iter().enumerate() {
+        if let Some((a, b)) = r {
+            delta[*a] += widths[v] as i64;
+            delta[*b + 1] -= widths[v] as i64;
+        }
+    }
+    let (mut live, mut peak, mut at) = (0i64, -1i64, 0usize);
+    for (i, d) in delta.iter().enumerate().take(code.len()) {
+        live += d;
+        if live > peak {
+            peak = live;
+            at = i;
+        }
+    }
+    let victim = vr
+        .iter()
+        .enumerate()
+        .filter_map(|(v, r)| {
+            let (a, b) = (*r)?;
+            let ok = a <= at && at <= b && b > a + 1 && !temps.contains(&(v as u32));
+            let plain = widths[v] == 1 && !wide[v];
+            ok.then(|| (plain, ((b - a) as u64) * 1024 / nrefs[v].max(1) as u64, v as u32))
+        })
+        .max()
+        .map(|(_, _, v)| v)
+        .ok_or(Error::Shape(OUT_OF_REGS))?;
+    let w = widths[victim as usize];
+    let plain = w == 1 && !wide[victim as usize];
+    let off = (slot * 4) as i32;
+    // A constant is made again where it is read instead of kept in memory.
+    let mut defs = code.iter().enumerate().filter(|(_, vi)| {
+        let mut d = false;
+        vi.op.regs(&mut |r: VReg, def, _| d |= def && r.0 == victim && r != VRZ);
+        d
+    });
+    let remat = match (defs.next(), defs.next()) {
+        (Some((at, vi)), None) if plain && vi.pred.is_none() => match vi.op {
+            OpR::Mov { s: SrcR::Imm(k), .. } => Some((at, k)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(code.len() + 16);
+    let mut start_new = alloc::vec![0usize; code.len() + 1];
+    let mut self_new = alloc::vec![0usize; code.len() + 1];
+    for (i, vi) in code.iter().enumerate() {
+        start_new[i] = out.len();
+        let (mut reads, mut writes) = (false, false);
+        vi.op.regs(&mut |r: VReg, def, _| {
+            if r.0 == victim && r != VRZ {
+                if def { writes = true } else { reads = true }
+            }
+        });
+        let mut vi = *vi;
+        if let Some((def_at, k)) = remat {
+            self_new[i] = out.len();
+            if i == def_at {
+                out.push(VInstr { pred: vi.pred, op: OpR::Nop, target: None });
+                continue;
+            }
+            if reads {
+                let t = widths.len() as u32;
+                widths.push(1);
+                temps.insert(t);
+                out.push(VInstr { pred: None, op: OpR::Mov { d: (t, 0), s: SrcR::Imm(k) }, target: None });
+                self_new[i] = out.len();
+                vi.op = vi.op.map(|r: VReg| if r.0 == victim && r != VRZ { (t, r.1) } else { r });
+            }
+            out.push(vi);
+            continue;
+        }
+        if reads || writes {
+            let t = widths.len() as u32;
+            widths.push(w);
+            temps.insert(t);
+            if reads || vi.pred.is_some() || !plain {
+                for k in 0..w {
+                    out.push(VInstr { pred: None, op: OpR::Ldl { d: (t, k), addr: VRZ, off: off + 4 * k as i32 }, target: None });
+                }
+            }
+            vi.op = vi.op.map(|r: VReg| if r.0 == victim && r != VRZ { (t, r.1) } else { r });
+            self_new[i] = out.len();
+            out.push(vi);
+            if writes {
+                for k in 0..w {
+                    out.push(VInstr { pred: None, op: OpR::Stl { addr: VRZ, data: (t, k), off: off + 4 * k as i32 }, target: None });
+                }
+            }
+        } else {
+            self_new[i] = out.len();
+            out.push(vi);
+        }
+    }
+    start_new[code.len()] = out.len();
+    self_new[code.len()] = out.len();
+    for at in label_at.values_mut() {
+        *at = start_new[*at];
+    }
+    for lp in loops.iter_mut() {
+        *lp = (start_new[lp.0], self_new[lp.1]);
+    }
+    *code = out;
+    Ok(if remat.is_some() { 0 } else { w as u32 })
 }

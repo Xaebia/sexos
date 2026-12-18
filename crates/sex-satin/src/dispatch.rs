@@ -39,7 +39,7 @@ pub struct Slots {
 
 pub fn record(p: &mut Push, k: &Kernel, root: &mut Root, s: Slots, groups: [u32; 3], release: Option<(u64, u32)>) -> Result<qmd::Qmd, Error> {
     root.set_groups(groups);
-    let q = qmd::build(&Launch {
+    let mut q = qmd::build(&Launch {
         program: s.program,
         regs: k.regs,
         local_size: k.local_size,
@@ -50,6 +50,9 @@ pub fn record(p: &mut Push, k: &Kernel, root: &mut Root, s: Slots, groups: [u32;
         root_bytes: sex_bobbin::abi::ROOT_SIZE,
         release,
     })?;
+    if k.local_bytes > 0 {
+        qmd::set_local_bytes(&mut q, k.local_bytes)?;
+    }
     push::upload_inline(p, s.root, &root.0)?;
     push::upload_inline(p, s.qmd, &q.0)?;
     push::dispatch(p, s.qmd)?;

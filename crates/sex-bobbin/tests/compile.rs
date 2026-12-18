@@ -398,3 +398,25 @@ fn half_math_compiles_and_goes_to_the_oracle() {
     sex_bobbin::sched::verify(&k.code).unwrap();
     save("half_math", &k);
 }
+
+/// Register spills: in 16 registers the float kernel keeps values in local memory, its
+/// QMD size covers every slot, and the code goes to the nvdisasm oracle.
+#[test]
+fn spills_go_to_local_memory() {
+    let opts = sex_bobbin::Options { max_regs: 16 };
+    let k = sex_bobbin::compile_with(&sex_bobbin::samples::float_math(), &opts).unwrap();
+    save("lang_float_math_spilled", &k);
+    assert_eq!(k.regs, 16);
+    let (mut ldl, mut stl, mut top) = (0, 0, 0);
+    for i in &k.code {
+        match i.op {
+            sm86::Op::Ldl { addr, off, .. } => { ldl += 1; assert_eq!(addr, sm86::RZ); top = top.max(off + 4); }
+            sm86::Op::Stl { addr, off, .. } => { stl += 1; assert_eq!(addr, sm86::RZ); top = top.max(off + 4); }
+            _ => {}
+        }
+    }
+    assert!(ldl > 0 && stl > 0, "spill code");
+    assert_eq!(k.local_bytes, top as u32, "local memory covers every slot");
+    // The default limit never spills these kernels.
+    assert_eq!(compile(&sex_bobbin::samples::float_math()).unwrap().local_bytes, 0);
+}

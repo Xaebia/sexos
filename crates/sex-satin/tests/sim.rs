@@ -1459,9 +1459,26 @@ impl sex_bobbin::samples::lang::FloatMath for StdMath {
 /// simulated GPU against plain Rust (the same cases `run bobbinsuite` runs on the RTX).
 #[test]
 fn shader_language_kernels_run() {
+    run_lang(&sex_bobbin::Options::default());
+}
+
+/// The same kernels squeezed into 16 registers: values spill to local memory (LDL/STL)
+/// and every result must still match.
+#[test]
+fn shader_language_kernels_run_with_spills() {
+    let spilled = run_lang(&sex_bobbin::Options { max_regs: 16 });
+    assert!(spilled >= 3, "only {spilled} kernels spilled");
+}
+
+/// Runs every stage-V4 kernel; returns how many used local memory.
+fn run_lang(opts: &sex_bobbin::Options) -> usize {
     use sex_bobbin::samples::lang;
+    let mut spilled = 0;
     for case in lang::cases(&StdMath) {
-        let k = compile(&case.spirv).unwrap_or_else(|e| panic!("{}: {e:?}", case.name));
+        let k = sex_bobbin::compile_with(&case.spirv, opts).unwrap_or_else(|e| panic!("{}: {e:?}", case.name));
+        sex_bobbin::sched::verify(&k.code).unwrap_or_else(|e| panic!("{}: {e}", case.name));
+        assert!(k.regs <= opts.max_regs.max(16), "{}: {} registers", case.name, k.regs);
+        spilled += (k.local_bytes > 0) as usize;
         let mut cx = Ctx::new();
         let mut root = Root::default();
         let vas: Vec<u64> = case.buffers.iter().map(|b| cx.buffer_u32(b)).collect();
@@ -1472,10 +1489,11 @@ fn shader_language_kernels_run() {
         for (binding, want, tol) in &case.checks {
             let got = cx.read(vas[*binding], want.len());
             for (i, ((&g, &w), &t)) in got.iter().zip(want).zip(tol).enumerate() {
-                assert!(lang::close(g, w, t), "{} binding {binding} word {i}: got {g:#010x} ({}) want {w:#010x} ({})", case.name, f32::from_bits(g), f32::from_bits(w));
+                assert!(lang::close(g, w, t), "{} (local {} bytes) binding {binding} word {i}: got {g:#010x} ({}) want {w:#010x} ({})", case.name, k.local_bytes, f32::from_bits(g), f32::from_bits(w));
             }
         }
     }
+    spilled
 }
 
 #[test]
