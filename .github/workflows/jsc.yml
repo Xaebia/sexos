@@ -1,0 +1,72 @@
+name: JavaScriptCore for SexOS
+
+# WebKit port, stage 1 (ports/jsc/README.md): WebKit's JavaScript engine built as a
+# SexOS program from WebKit's own sources. Not part of the merge gate. A long run:
+# the full log and the list of distinct errors are kept as artifacts.
+on:
+  push:
+    branches-ignore: [master]
+    paths:
+    - 'ports/jsc/**'
+    - '.github/workflows/jsc.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jsc-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  jsc:
+    name: jsc builds for SexOS
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+    - uses: actions/checkout@v4
+    - name: Tools
+      run: |
+        bash scripts/ci/apt_install.sh \
+          clang-20 lld-20 llvm-20 clang lld llvm musl-dev cmake ninja-build meson pkgconf ruby perl
+        rustup show
+    - name: Rust std sources cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: sysroot
+    - name: libc++ cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          target/libcxx/lib
+          target/libcxx/bin
+          target/libcxx/include
+          target/libcxx/include-c
+        key: libcxx-${{ hashFiles('scripts/build_libcxx.sh', 'scripts/sexos_clang.sh') }}
+    - name: ICU cache
+      uses: actions/cache@v4
+      with:
+        path: target/sysroot-packages
+        key: sysroot-packages-${{ hashFiles('scripts/sysroot_packages/**', 'scripts/build_libcxx.sh', 'scripts/sexos_clang.sh') }}
+    - name: Build the sysroot (with ICU)
+      run: SEXOS_SYSROOT_PACKAGES="icu" bash scripts/build_sysroot.sh
+    - name: Build jsc
+      run: |
+        set -o pipefail
+        JSC_KEEP_GOING=1 bash ports/jsc/build_jsc.sh "$RUNNER_TEMP/jsc" 2>&1 | tee "$RUNNER_TEMP/jsc-build.log" | tail -n 400
+    - name: Distinct errors
+      if: always()
+      run: |
+        log="$RUNNER_TEMP/jsc-build.log"
+        [ -f "$log" ] || exit 0
+        grep -E 'error:|undefined symbol|CMake Error' "$log" | sed -E 's#^.*/(Source|WebKit)/#\1/#; s#:[0-9]+:[0-9]+:#:#' | sort | uniq -c | sort -rn > "$RUNNER_TEMP/jsc-errors.txt" || true
+        { echo "### jsc build: distinct errors"; echo '```'; head -n 80 "$RUNNER_TEMP/jsc-errors.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: jsc-build
+        path: |
+          ${{ runner.temp }}/jsc-build.log
+          ${{ runner.temp }}/jsc-errors.txt
+          ${{ runner.temp }}/jsc/build/bin/jsc
+        if-no-files-found: ignore
