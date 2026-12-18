@@ -24,6 +24,11 @@ ROWS = {
     'ahci_only': (['-device', 'ahci,id=ahci', '-drive', 'if=none,id=sata,file={disk},format=raw',
                    '-device', 'ide-hd,drive=sata,bus=ahci.0'],
                   [b'[sexdrive.ahci.ready]', b'ahci=1']),
+    # A KVM server with only a virtio disk (modern 1af4:1042): sexdrive drives it
+    # when no NVMe or AHCI controller is there.
+    'virtio_blk_only': (['-drive', 'if=none,id=vd,file={disk},format=raw',
+                         '-device', 'virtio-blk-pci,drive=vd,disable-legacy=on'],
+                        [b'[sexdrive.virtio.ready] product=0x1042']),
     'e1000_82540': (['-netdev', 'user,id=n0', '-device', 'e1000,netdev=n0'], [b'[sexnet.ether.ready]']),
     'hda_output': (['-audiodev', 'none,id=a0', '-device', 'intel-hda', '-device', 'hda-output,audiodev=a0'],
                    [b'[bell.hda.ready]']),
@@ -43,7 +48,7 @@ def boot(iso, name, out, seconds):
     disk, serial = out / f'disk-{name}.img', out / f'serial-{name}.log'
     with disk.open('wb') as f: f.truncate(256 << 20)
     serial.write_bytes(b'')
-    storage = [] if name == 'ahci_only' else NVME
+    storage = [] if name in ('ahci_only', 'virtio_blk_only') else NVME
     args = [x.format(disk=disk) for x in storage + extra]
     nic = [] if any(x.startswith('user,') for x in args) else ['-nic', 'none']
     cmd = ['qemu-system-x86_64', '-M', 'q35', '-cpu', 'max,+pku,+rdseed', '-m', '2G', '-vga', 'none',

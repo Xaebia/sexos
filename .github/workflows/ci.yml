@@ -136,6 +136,8 @@ jobs:
       run: bash scripts/volumes_host_gate.sh
     - name: Program record pool size rule on the host
       run: bash scripts/record_pool_host_gate.sh
+    - name: Program row pool rules on the host
+      run: bash scripts/program_pool_host_gate.sh
     - name: Boot framebuffer inventory rules on the host
       run: bash scripts/boot_fb_inventory_host_gate.sh
     - name: IOMMU tables, page tables and lending window on the host
@@ -232,6 +234,8 @@ jobs:
       run: cargo test --locked -p sex-extensions
     - name: Kaleidoscope agent control (MCP over HTTP, page snapshots, screenshots)
       run: cargo test --locked -p sex-cobrowse
+    - name: X9 compute offload scheduler and RRNS sharded matrix offload
+      run: cargo test --locked -p sex-x9-offload
     - name: Settings schema, file format, protocol and the Settings program's pages
       run: bash scripts/settings_host_gate.sh
     - name: egui backend (input mapping, CPU rasterizer, whole frames of the egui demo)
@@ -295,7 +299,7 @@ jobs:
         cargo test --locked -p sex-pdx --test speech_voice
         cargo test --locked -p sex-pdx --test a11y
     - name: Screen sharing wire, picker layout, bank and Shell custody on the host
-      run: cargo test --locked -p sex-pdx --test screen_share && cargo test --locked -p sex-pdx --test program_image && cargo test --locked -p sex-pdx --test boot_routes && cargo test --locked -p sex-pdx --test launcher_present
+      run: cargo test --locked -p sex-pdx --test screen_share && cargo test --locked -p sex-pdx --test program_image && cargo test --locked -p sex-pdx --test boot_routes && cargo test --locked -p sex-pdx --test launcher_present && cargo test --locked -p sex-pdx --test program_pool
     - name: Tatami settings pages and pointer settings wire on the host
       run: cargo test --locked -p settings && cargo test --locked -p sex-pdx --test pointer_settings
     - name: Denim page compression (compressed RAM codec)

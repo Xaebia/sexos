@@ -36,6 +36,8 @@ pub fn memory_region_view(_:u64,_:u64,_:u64,_:u8)->Result<memory_region::RegionV
 #[path="../servers/sexdisplay/src/damage.rs"]mod damage;
 use paint_batch::{Content,Plan};
 #[path="../crates/sex-pdx/src/app_catalog.rs"]pub mod app_catalog;
+#[path="../crates/sex-pdx/src/program_pool.rs"]#[allow(dead_code)]pub mod program_pool;
+#[path="../crates/sex-pdx/src/program_rows.rs"]#[allow(dead_code)]pub mod program_rows;
 #[path="../crates/sex-pdx/src/app_lifecycle.rs"]mod app_lifecycle_sdk;
 pub mod app_lifecycle{
  pub use crate::app_lifecycle_sdk::*;
