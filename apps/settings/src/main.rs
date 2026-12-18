@@ -1801,6 +1801,15 @@ pub extern "C" fn _start() -> ! {
                             }
                             UiAction::EnrollFingerprint => {
                                 if sex_pdx::usb_auth::enroll_fingerprint(1) {
+                                    // Record biometric enrollment handle sealed inside Leeloo keychain (never plaintext on disk).
+                                    let _ = sex_app::keychain::add(
+                                        "biometric.fp.1",
+                                        sex_pdx::usb_auth::BIOMETRIC_KEYCHAIN_KIND,
+                                        "",
+                                        "settings,silk-shell",
+                                        "Enrolled USB fingerprint slot 1 (MOC preferred)",
+                                        "enrolled:slot=1",
+                                    );
                                     refresh_hw_auth_live(gui);
                                     m.say("Fingerprint enrollment started — touch the sensor 3 times.");
                                 } else {

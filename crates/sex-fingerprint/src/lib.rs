@@ -21,7 +21,8 @@ pub use enroll::{
 pub use protocol::{
     decode_goodix_frame, decode_synaptics_reply, encode_elan_cmd, encode_goodix_frame,
     encode_synaptics_cmd, identify, DriverState, FingerEvent, FingerprintDriver,
-    FingerprintError, ImageQuality, RawImage, SensorFamily, SensorModel, UsbTransfer,
+    FingerprintError, ImageQuality, MatchMode, RawImage, SensorCaps, SensorFamily, SensorModel,
+    UsbTransfer,
 };
 pub use template::{extract_template, match_templates, FingerprintTemplate, Minutia, MinutiaKind};
 
@@ -72,6 +73,36 @@ mod tests {
         let e2 = identify(0x04f3, 0x0c58).expect("elan 0c58");
         assert_eq!(e2.family, SensorFamily::Elan);
         assert!(identify(0x1234, 0x5678).is_none());
+        assert_eq!(FingerprintDriver::new(g1).caps().preferred_mode, MatchMode::HostTemplate);
+        assert_eq!(FingerprintDriver::new(g2).caps().preferred_mode, MatchMode::MatchOnChip);
+        assert_eq!(FingerprintDriver::new(s1).caps().preferred_mode, MatchMode::MatchOnChip);
+        assert_eq!(FingerprintDriver::new(e1).caps().preferred_mode, MatchMode::MatchOnChip);
+        let e_raw = identify(0x04f3, 0x0c00).unwrap();
+        assert_eq!(FingerprintDriver::new(e_raw).caps().preferred_mode, MatchMode::HostTemplate);
+    }
+
+    #[test]
+    fn moc_commands_and_template_sealed_payload_roundtrip() {
+        let model = identify(0x06cb, 0x00bd).unwrap();
+        let mut drv = FingerprintDriver::new(model);
+        let _ = drv.start_init();
+        let _ = drv.on_init_response(&[0x00, 0x00, 1, 2]).unwrap().unwrap();
+        assert!(drv.on_init_response(&[0x00, 0x00]).unwrap().is_none());
+        assert!(drv.prefers_match_on_chip());
+        assert_eq!(drv.begin_moc_enroll(2).unwrap().len(), 2);
+        assert_eq!(drv.begin_moc_verify().unwrap().len(), 2);
+        assert_eq!(drv.on_moc_verify_reply(&[0x00, 0x00, 2]).unwrap(), Some(2));
+        assert_eq!(drv.on_moc_verify_reply(&[0x01, 0x00]).unwrap(), None);
+
+        let img = synthetic_finger(96, 96, 4, 0, 0);
+        let tpl = extract_template(&img).unwrap();
+        let blob = tpl.to_sealed_payload();
+        assert!(blob.starts_with(b"SXFP1"));
+        assert_eq!(FingerprintTemplate::from_sealed_payload(&blob).unwrap(), tpl);
+        assert_eq!(
+            FingerprintTemplate::from_sealed_payload(b"PLAIN"),
+            Err(FingerprintError::MalformedPacket)
+        );
     }
 
     #[test]

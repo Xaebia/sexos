@@ -6467,9 +6467,11 @@
       const pk = opts && opts.publicKey;
       if (!pk) return Promise.reject(domError('Only publicKey credentials are supported.', 'NotSupportedError'));
       const rpId = String((pk.rp && pk.rp.id) || location.hostname || '');
-      const ch = String(pk.challenge ? pk.challenge.length || 1 : 0);
-      const uid = String((pk.user && pk.user.id && pk.user.id.length) || 1);
-      const r = H(OP.WEBAUTHN, 'create', rpId, ch, uid);
+      const chBytes = pk.challenge ? decodeView(pk.challenge) : new Uint8Array(0);
+      const chB64 = chBytes.length ? btoa(latin1(chBytes, chBytes.length)) : '';
+      const uidBytes = (pk.user && pk.user.id) ? decodeView(pk.user.id) : new Uint8Array([1]);
+      const uidB64 = uidBytes.length ? btoa(latin1(uidBytes, uidBytes.length)) : '';
+      const r = H(OP.WEBAUTHN, 'create', rpId, String(location.origin || ''), chB64, uidB64);
       if (!r || r[0] === '!') return Promise.reject(domError(r ? r.slice(1) : 'Authenticator unavailable', 'NotAllowedError'));
       return Promise.resolve({ type: 'public-key', id: r, rawId: new Uint8Array(0).buffer, response: {} });
     },
@@ -6477,8 +6479,9 @@
       const pk = opts && opts.publicKey;
       if (!pk) return Promise.reject(domError('Only publicKey credentials are supported.', 'NotSupportedError'));
       const rpId = String(pk.rpId || location.hostname || '');
-      const ch = String(pk.challenge ? pk.challenge.length || 1 : 0);
-      const r = H(OP.WEBAUTHN, 'get', rpId, ch, '0');
+      const chBytes = pk.challenge ? decodeView(pk.challenge) : new Uint8Array(0);
+      const chB64 = chBytes.length ? btoa(latin1(chBytes, chBytes.length)) : '';
+      const r = H(OP.WEBAUTHN, 'get', rpId, String(location.origin || ''), chB64, '');
       if (!r || r[0] === '!') return Promise.reject(domError(r ? r.slice(1) : 'Authenticator unavailable', 'NotAllowedError'));
       return Promise.resolve({ type: 'public-key', id: r, rawId: new Uint8Array(0).buffer, response: {} });
     },

@@ -25,6 +25,8 @@ pub(super) struct FidoKey {
     pub(super) supports_cbor: bool,
     pub(super) supports_rk: bool,
     pub(super) supports_uv: bool,
+    pub(super) staged_hash: [u8; 32],
+    pub(super) staged_mask: u8,
 }
 
 impl FidoKey {
@@ -43,6 +45,8 @@ impl FidoKey {
             supports_cbor: false,
             supports_rk: false,
             supports_uv: false,
+            staged_hash: [0u8; 32],
+            staged_mask: 0,
         }
     }
 }
@@ -235,10 +239,34 @@ impl Usb {
                 }
                 0
             }
-            // MakeCredential probe/request with deterministic clientDataHash seed
+            // Stage bytes 0..16 or 16..32 of the real 32-byte SHA-256 clientDataHash.
+            sex_pdx::usb_auth::FIDO_HASH_LO => {
+                if let Some(f) = self.fido.as_mut() {
+                    sex_pdx::usb_auth::unpack_hash_half(&mut f.staged_hash, false, arg0, arg1);
+                    f.staged_mask |= 0b01;
+                }
+                0
+            }
+            sex_pdx::usb_auth::FIDO_HASH_HI => {
+                if let Some(f) = self.fido.as_mut() {
+                    sex_pdx::usb_auth::unpack_hash_half(&mut f.staged_hash, true, arg0, arg1);
+                    f.staged_mask |= 0b10;
+                }
+                0
+            }
+            // MakeCredential consuming the staged 32-byte SHA-256 clientDataHash.
             2 => {
-                let hash = [arg0 as u8; 32];
-                let uid = arg1.to_le_bytes();
+                let hash = {
+                    let Some(f) = self.fido.as_mut() else { return u64::MAX };
+                    if f.staged_mask != 0b11 {
+                        return u64::MAX;
+                    }
+                    let h = f.staged_hash;
+                    f.staged_hash = [0u8; 32];
+                    f.staged_mask = 0;
+                    h
+                };
+                let uid = arg0.to_le_bytes();
                 let req = MakeCredentialRequest {
                     client_data_hash: hash,
                     rp: RelyingParty { id: "sexos.local", name: Some("SexOS") },
@@ -259,9 +287,18 @@ impl Usb {
                 }
                 u64::MAX
             }
-            // GetAssertion
+            // GetAssertion consuming the staged 32-byte SHA-256 clientDataHash.
             3 => {
-                let hash = [arg0 as u8; 32];
+                let hash = {
+                    let Some(f) = self.fido.as_mut() else { return u64::MAX };
+                    if f.staged_mask != 0b11 {
+                        return u64::MAX;
+                    }
+                    let h = f.staged_hash;
+                    f.staged_hash = [0u8; 32];
+                    f.staged_mask = 0;
+                    h
+                };
                 let req = GetAssertionRequest {
                     rp_id: "sexos.local",
                     client_data_hash: hash,

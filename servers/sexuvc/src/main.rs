@@ -2,10 +2,12 @@
 //! SexUVC: SexOS native Userspace USB Video Class (UVC) Webcam Driver Server.
 //!
 //! Modeled after `servers/cufflinks`: `#![no_std]`, `#![no_main]`, `GPL-3.0-only`.
-//! Wraps `sex_uvc`: enumerates UVC interface descriptors, negotiates Probe/Commit,
-//! enforces per-client camera capability grants, runs the UVC 1.5 metadata pipeline,
-//! Software ISP 3A (AE/AWB/Focus + Collar privacy shutter), multi-camera switching,
-//! and Cabaret Virtual Camera loopback (`VirtualCamRing`) into `FrameBank`.
+//! Wraps `sex_uvc`: enumerates UVC interface descriptors (`uvcvideo` provenance: standard
+//! UVC 1.0/1.1/1.5 webcams such as Chicony `0x04f2`, Sonix `0x0c45`, Logitech `0x046d`,
+//! Quanta `0x0408`, ASUS `0x13d3`, Lenovo `0x5986`, and QEMU `0x1d6b:0x0002`), negotiates
+//! Probe/Commit, enforces per-client camera capability grants, runs the UVC 1.5 metadata
+//! pipeline, Software ISP 3A (AE/AWB/Focus + Collar privacy shutter), multi-camera
+//! switching, and Cabaret Virtual Camera loopback (`VirtualCamRing`) into `FrameBank`.
 
 #![no_std]
 #![no_main]

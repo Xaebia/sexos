@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Minutiae / ridge-orientation template extraction and 1:N biometric matching (`#![no_std]` + `alloc`).
+//!
+//! Security policy: biometric templates MUST NEVER be persisted as plaintext files on disk.
+//! Any persistent storage of an [`EnrolledPrint`] blob MUST go through the Leeloo keychain
+//! (`sex_app::keychain::seal` / `sex_app::keychain::add`), and sensors with `supports_moc = true`
+//! prefer hardware Match-on-Chip where templates stay inside the sensor's secure element.
 
 use alloc::vec::Vec;
 use crate::protocol::{FingerprintError, RawImage};
@@ -188,4 +193,63 @@ pub fn match_templates(a: &FingerprintTemplate, b: &FingerprintTemplate) -> u16 
 fn circular_diff(a: u8, b: u8) -> u8 {
     let d = a.abs_diff(b);
     d.min(255u8.wrapping_sub(d).saturating_add(1))
+}
+
+/// Magic header for serialized biometric template blobs passed to Leeloo keychain sealing.
+const TEMPLATE_BLOB_MAGIC: [u8; 5] = *b"SXFP1";
+
+impl FingerprintTemplate {
+    /// Encode template into a compact binary blob suitable for Leeloo keychain sealing.
+    pub fn to_sealed_payload(&self) -> Vec<u8> {
+        let count = self.minutiae.len().min(MAX_MINUTIAE);
+        let mut out = Vec::with_capacity(5 + 2 + 2 + 1 + GRID_W * GRID_H + 1 + count * 8);
+        out.extend_from_slice(&TEMPLATE_BLOB_MAGIC);
+        out.extend_from_slice(&self.width.to_le_bytes());
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.push(self.quality);
+        out.extend_from_slice(&self.orientation_grid);
+        out.push(count as u8);
+        for m in self.minutiae.iter().take(count) {
+            out.extend_from_slice(&m.x.to_le_bytes());
+            out.extend_from_slice(&m.y.to_le_bytes());
+            out.push(m.angle);
+            out.push(match m.kind { MinutiaKind::Ending => 0, MinutiaKind::Bifurcation => 1 });
+            out.extend_from_slice(&m.strength.to_le_bytes());
+        }
+        out
+    }
+
+    /// Decode a binary template blob opened from Leeloo keychain.
+    pub fn from_sealed_payload(raw: &[u8]) -> Result<Self, FingerprintError> {
+        let min_len = 5 + 2 + 2 + 1 + GRID_W * GRID_H + 1;
+        if raw.len() < min_len || raw[0..5] != TEMPLATE_BLOB_MAGIC {
+            return Err(FingerprintError::MalformedPacket);
+        }
+        let width = u16::from_le_bytes([raw[5], raw[6]]);
+        let height = u16::from_le_bytes([raw[7], raw[8]]);
+        let quality = raw[9];
+        let mut orientation_grid = [0u8; GRID_W * GRID_H];
+        orientation_grid.copy_from_slice(&raw[10..10 + GRID_W * GRID_H]);
+        let count = raw[10 + GRID_W * GRID_H] as usize;
+        let body = &raw[min_len..];
+        if count > MAX_MINUTIAE || body.len() != count * 8 {
+            return Err(FingerprintError::MalformedPacket);
+        }
+        let mut minutiae = Vec::with_capacity(count);
+        for chunk in body.chunks_exact(8) {
+            let kind = match chunk[5] {
+                0 => MinutiaKind::Ending,
+                1 => MinutiaKind::Bifurcation,
+                _ => return Err(FingerprintError::MalformedPacket),
+            };
+            minutiae.push(Minutia {
+                x: u16::from_le_bytes([chunk[0], chunk[1]]),
+                y: u16::from_le_bytes([chunk[2], chunk[3]]),
+                angle: chunk[4],
+                kind,
+                strength: u16::from_le_bytes([chunk[6], chunk[7]]),
+            });
+        }
+        Ok(Self { width, height, quality, orientation_grid, minutiae })
+    }
 }

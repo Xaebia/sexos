@@ -26,6 +26,43 @@ pub const FIDO_WINK: u64 = 1;
 pub const FIDO_MAKE_CREDENTIAL: u64 = 2;
 pub const FIDO_GET_ASSERTION: u64 = 3;
 pub const FIDO_CLIENT_PIN_RETRIES: u64 = 4;
+/// Stage bytes `0..16` of the 32-byte SHA-256 `clientDataHash` (`arg1 = [0..8]`, `arg2 = [8..16]`).
+pub const FIDO_HASH_LO: u64 = 5;
+/// Stage bytes `16..32` of the 32-byte SHA-256 `clientDataHash` (`arg1 = [16..24]`, `arg2 = [24..32]`).
+pub const FIDO_HASH_HI: u64 = 6;
+
+/// Leeloo keychain prefix/kind for sealed biometric fingerprint templates (never plaintext on disk).
+pub const BIOMETRIC_KEYCHAIN_PREFIX: &str = "biometric.fp.";
+pub const BIOMETRIC_KEYCHAIN_KIND: &str = "biometric";
+
+/// Pure caller authorization helper enforced at `SexUSB` (`OP_USB_FIDO`, `OP_USB_FINGERPRINT`, `OP_TBT_APPROVAL`).
+#[inline]
+pub const fn fido_caller_allowed(caller_pd: u32) -> bool {
+    caller_pd == crate::shell_ready::SHELL_PD_ID
+}
+
+#[inline]
+pub fn pack_hash_lo(hash: &[u8; 32]) -> (u64, u64) {
+    (
+        u64::from_le_bytes([hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7]]),
+        u64::from_le_bytes([hash[8], hash[9], hash[10], hash[11], hash[12], hash[13], hash[14], hash[15]]),
+    )
+}
+
+#[inline]
+pub fn pack_hash_hi(hash: &[u8; 32]) -> (u64, u64) {
+    (
+        u64::from_le_bytes([hash[16], hash[17], hash[18], hash[19], hash[20], hash[21], hash[22], hash[23]]),
+        u64::from_le_bytes([hash[24], hash[25], hash[26], hash[27], hash[28], hash[29], hash[30], hash[31]]),
+    )
+}
+
+#[inline]
+pub fn unpack_hash_half(dst: &mut [u8; 32], hi: bool, a: u64, b: u64) {
+    let off = if hi { 16 } else { 0 };
+    dst[off..off + 8].copy_from_slice(&a.to_le_bytes());
+    dst[off + 8..off + 16].copy_from_slice(&b.to_le_bytes());
+}
 
 /// `OP_USB_FINGERPRINT` sub-operations (`arg0`).
 pub const FP_STATUS: u64 = 0;
@@ -74,6 +111,7 @@ impl FidoStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FingerprintStatus {
     pub ready: bool,
+    pub moc: bool,
     pub enrolled_count: u8,
     pub last_matched_id: u32,
 }
@@ -81,6 +119,7 @@ pub struct FingerprintStatus {
 impl FingerprintStatus {
     pub const ABSENT: Self = Self {
         ready: false,
+        moc: false,
         enrolled_count: 0,
         last_matched_id: 0,
     };
@@ -91,6 +130,7 @@ impl FingerprintStatus {
         }
         Some(Self {
             ready: (raw & 1) != 0,
+            moc: (raw & (1 << 1)) != 0,
             enrolled_count: ((raw >> 8) & 0xFF) as u8,
             last_matched_id: ((raw >> 16) & 0xFFFF_FFFF) as u32,
         })
@@ -122,22 +162,39 @@ pub fn shell_auth_call(opcode: u64, sub_op: u64, arg1: u64, arg2: u64) -> Option
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub fn shell_auth_call(_opcode: u64, _sub_op: u64, _arg1: u64, _arg2: u64) -> Option<u64> {
+    None
+}
+
 pub fn query_fido() -> Option<FidoStatus> {
     shell_auth_call(OP_USB_FIDO, FIDO_STATUS, 0, 0).and_then(FidoStatus::decode)
 }
 
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn fido_request(sub_op: u64, arg1: u64, arg2: u64) -> Option<u64> {
     shell_auth_call(OP_USB_FIDO, sub_op, arg1, arg2).filter(|&v| v != u64::MAX)
 }
 
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn fido_make_credential(client_data_hash: &[u8; 32], user_id: u64) -> Option<u64> {
+    let (lo0, lo1) = pack_hash_lo(client_data_hash);
+    let (hi0, hi1) = pack_hash_hi(client_data_hash);
+    if fido_request(FIDO_HASH_LO, lo0, lo1) != Some(0) { return None; }
+    if fido_request(FIDO_HASH_HI, hi0, hi1) != Some(0) { return None; }
+    fido_request(FIDO_MAKE_CREDENTIAL, user_id, 0)
+}
+
+pub fn fido_get_assertion(client_data_hash: &[u8; 32]) -> Option<u64> {
+    let (lo0, lo1) = pack_hash_lo(client_data_hash);
+    let (hi0, hi1) = pack_hash_hi(client_data_hash);
+    if fido_request(FIDO_HASH_LO, lo0, lo1) != Some(0) { return None; }
+    if fido_request(FIDO_HASH_HI, hi0, hi1) != Some(0) { return None; }
+    fido_request(FIDO_GET_ASSERTION, 0, 0)
+}
+
 pub fn query_fingerprint() -> Option<FingerprintStatus> {
     shell_auth_call(OP_USB_FINGERPRINT, FP_STATUS, 0, 0).and_then(FingerprintStatus::decode)
 }
 
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn enroll_fingerprint(finger_id: u32) -> bool {
     shell_auth_call(OP_USB_FINGERPRINT, FP_ENROLL, finger_id.max(1) as u64, 0) == Some(0)
 }
@@ -154,9 +211,26 @@ mod tests {
         assert_eq!(f.keepalive_code, 2);
 
         assert_eq!(FingerprintStatus::decode(u64::MAX), None);
-        let fp = FingerprintStatus::decode(1 | (3 << 8) | (7 << 16)).unwrap();
-        assert!(fp.ready);
+        let fp = FingerprintStatus::decode(0b11 | (3 << 8) | (7 << 16)).unwrap();
+        assert!(fp.ready && fp.moc);
         assert_eq!(fp.enrolled_count, 3);
         assert_eq!(fp.last_matched_id, 7);
+    }
+
+    #[test]
+    fn client_data_hash_stages_all_32_distinct_bytes_and_caller_gate() {
+        let mut expected = [0u8; 32];
+        for (idx, b) in expected.iter_mut().enumerate() {
+            *b = (idx as u8).wrapping_mul(19).wrapping_add(5);
+        }
+        let (lo0, lo1) = pack_hash_lo(&expected);
+        let (hi0, hi1) = pack_hash_hi(&expected);
+        let mut reconstructed = [0u8; 32];
+        unpack_hash_half(&mut reconstructed, false, lo0, lo1);
+        unpack_hash_half(&mut reconstructed, true, hi0, hi1);
+        assert_eq!(reconstructed, expected);
+        assert!(fido_caller_allowed(crate::shell_ready::SHELL_PD_ID));
+        assert!(!fido_caller_allowed(0));
+        assert!(!fido_caller_allowed(15));
     }
 }

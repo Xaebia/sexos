@@ -3787,16 +3787,15 @@ fn draw_cursor_z_top(fb: *mut u32, w: usize, h: usize, total_pixels: usize, save
     unsafe {
         for surf in scene.surfaces.iter() {
             if !surf.active || surf.surface_id != CURSOR_SURFACE_ID { continue; }
-            let (raw_x, raw_y) = (surf.x, surf.y);
-            let ox = raw_x.max(0) as usize; // primary-pipe clamped origin for software draw
-            let oy = raw_y.max(0) as usize;
+            let ox = surf.x.max(0) as usize; // primary-pipe clamped origin for software draw
+            let oy = surf.y.max(0) as usize;
             // Save-under capture: full 8x16 rect, same clip rules as the
             // arrow write loop below, read-only against the framebuffer.
             // HiDPI: each arrow bit covers cs x cs pixels.
             let cs = scene.metrics.scale() as usize;
             sex_pdx::access_view::set_pointer(ox, oy);
-            // Hardware cursor plane: route signed global coords to primary or secondary pipe.
-            if hw_cursor(raw_x, raw_y, cs) {
+            // Hardware cursor plane: encode signed i32 bits losslessly into usize for host-gate ABI compat.
+            if hw_cursor(surf.x as u32 as usize, surf.y as u32 as usize, cs) {
                 // No drawn arrow this frame: an old save-under is stale now.
                 CURSOR_UNDER_VALID = false;
                 PREPARED_CURSOR=Some(PreparedCursor{x:ox,y:oy,seq:INPUT_TRACE_LAST_SEQ,shell_tick:INPUT_TRACE_LAST_SHELL_TICK});
@@ -3849,21 +3848,21 @@ fn draw_cursor_z_top(fb: *mut u32, w: usize, h: usize, total_pixels: usize, save
             break;
         }
         // No pointer, or drawn in software this frame: no cursor plane either.
-        hw_cursor(i32::MIN, 0, 0);
+        hw_cursor(usize::MAX, 0, 0);
     }
 }
 
 /// Show the pointer on the active monitor's hardware cursor plane; false when it
 /// must be drawn in software (no plane, magnifier zooming it, screen off shading it).
-fn hw_cursor(x: i32, y: i32, scale: usize) -> bool {
+fn hw_cursor(x: usize, y: usize, scale: usize) -> bool {
     unsafe { HW_CURSOR_SCALE = 0; }
-    let hidden = (x == i32::MIN && scale == 0)
+    let hidden = x == usize::MAX
         || sex_pdx::access_view::active()
         || sex_pdx::screen_state::mode() == sex_pdx::screen_state::OFF;
     let (mon_id, px, py) = if hidden {
         (0u32, usize::MAX, 0)
     } else {
-        let (_, _, id, mx, my) = unsafe { topology_pointer_coords(x, y) };
+        let (_, _, id, mx, my) = unsafe { topology_pointer_coords(x as u32 as i32, y as u32 as i32) };
         (id, mx, my)
     };
     let is_mirror = unsafe { topology_secondary_mirror() };
@@ -6573,7 +6572,7 @@ pub extern "C" fn _start() -> ! {
                                     slot.y = cy;
                                     run_stats_move(sex_pdx::get_ticks());
                                     if HW_CURSOR_SCALE != 0 && fb_live {
-                                        hw_cursor(cx, cy, HW_CURSOR_SCALE);
+                                        hw_cursor(cx as u32 as usize, cy as u32 as usize, HW_CURSOR_SCALE);
                                     }
                                 } else {
                                     found = slot.x != new_x || slot.y != new_y;
@@ -7330,15 +7329,14 @@ pub extern "C" fn _start() -> ! {
         let paint_start_ms = if fb_live && !plan.is_empty() { sex_pdx::get_ticks() } else { 0 };
         let published=if fb_live&&!plan.is_empty(){
             clock_canon_apply_to_bar(&mut bar);
-            let res = unsafe{render_prepared(FB_PTR as *mut u32,w,h,&bar,plan)};
-            if res.is_some() {
-                unsafe { render_secondary_output(&bar); }
-            }
-            res
+            unsafe{render_prepared(FB_PTR as *mut u32,w,h,&bar,plan)}
         }else{None};
         // Only this completed publication discharges the retained requirements.
         // The service performs no intake during prepare/publish/receipt handling.
         pending_paint.complete(published.is_some());
+        if published.is_some() {
+            unsafe { render_secondary_output(&bar); }
+        }
         if published.is_some() && first_paint_wait.take().is_some() {
             let (mode, _) = sex_pdx::desktop_look::theme();
             sex_pdx::serial_record!("[boot.firstpaint.display_surface] ok=1 settings={} mode={}",

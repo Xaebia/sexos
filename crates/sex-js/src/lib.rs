@@ -288,7 +288,7 @@ pub mod op {
     /// dispatches `pictures\n` + one `SRC\tOK\tWIDTH\tHEIGHT` line per picture that
     /// landed or failed, and their elements hear `load` or `error`.
     pub const PICTURE: u32 = 81;
-    /// WebAuthn (`navigator.credentials.create` / `.get`): `(verb, rp_id, challenge, user_id)`.
+    /// WebAuthn (`navigator.credentials.create` / `.get`): `(verb, rp_id, origin, challenge_b64, user_id_b64)`.
     pub const WEBAUTHN: u32 = 103;
 }
 

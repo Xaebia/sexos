@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! USB biometric fingerprint sensor hook in SexUSB (`crates/sex-fingerprint/`).
+//!
+//! Supported hardware USB VID:PIDs & studied Linux `libfprint` drivers:
+//! - Goodix `0x27c6:0x538d/533c/530c/532d/5395/5385/55b4/55a4/5503/5584` (`goodixmoc`)
+//! - Synaptics Prometheus `0x06cb:0x00bd/00df/009a/00fc/00f9` (`synaptics`)
+//! - ELAN `0x04f3:0x0c4b/0c58/0c6e/0c4c/0c5e/0c00` (`elanmoc` / `elan`)
+//!
+//! Hardware Match-on-Chip (`sensor_caps.supports_moc`) is preferred when supported;
+//! host-side templates are never written plaintext to disk (sealed in Leeloo keychain).
 
 use alloc::vec::Vec;
 use sex_fingerprint::{
@@ -30,6 +38,7 @@ pub(super) struct FingerprintDevice {
     pub(super) enroll: Option<EnrollmentSession>,
     pub(super) enrolled: Vec<EnrolledPrint>,
     pub(super) last_matched_id: Option<u32>,
+    pub(super) moc_verify_pending: bool,
 }
 
 /// Scan configuration descriptor for bulk IN/OUT and optional interrupt IN endpoints
@@ -164,7 +173,13 @@ impl Usb {
             enroll: None,
             enrolled: Vec::new(),
             last_matched_id: None,
+            moc_verify_pending: false,
         };
+        let caps = fp.driver.caps();
+        log!("[sexusb.fingerprint.caps] slot={} family={} moc={} preferred={} model=\"{}\"",
+            slot, model.family.name(), caps.supports_moc as u8,
+            match caps.preferred_mode { sex_fingerprint::MatchMode::MatchOnChip => "moc", sex_fingerprint::MatchMode::HostTemplate => "host" },
+            hw_desc.map_or(model.name, |d| d.model));
         Self::issue_fp_xfer(&mut self.x, slot, &mut fp, &init_xfer);
         Self::issue_fp_xfer(&mut self.x, slot, &mut fp, &UsbTransfer::BulkIn { ep: model.bulk_in_ep, max_len: 512 });
         self.fp = Some(fp);
@@ -268,10 +283,30 @@ impl Usb {
                 }
             }
             DriverState::WaitingFinger => {
+                if fp.moc_verify_pending && !is_intr {
+                    fp.moc_verify_pending = false;
+                    match fp.driver.on_moc_verify_reply(slice) {
+                        Ok(Some(id)) => {
+                            fp.last_matched_id = Some(id);
+                            log!("[sexusb.fingerprint.moc_verify] slot={} matched={}", slot, id);
+                        }
+                        Ok(None) => log!("[sexusb.fingerprint.moc_verify] slot={} matched=0", slot),
+                        Err(err) => log!("[sexusb.fingerprint.moc_err] slot={} err={:?}", slot, err),
+                    }
+                    if let Ok(xfers) = fp.driver.begin_wait_finger() {
+                        for xf in &xfers { Self::issue_fp_xfer(&mut self.x, slot, fp, xf); }
+                    }
+                    return true;
+                }
                 match fp.driver.on_finger_event(slice) {
                     Ok(FingerEvent::Present) => {
-                        log!("[sexusb.fingerprint.finger] slot={} present=1", slot);
-                        if let Ok(xfers) = fp.driver.begin_capture() {
+                        log!("[sexusb.fingerprint.finger] slot={} present=1 moc={}", slot, fp.driver.prefers_match_on_chip() as u8);
+                        if fp.driver.prefers_match_on_chip() && fp.enroll.is_none() {
+                            if let Ok(xfers) = fp.driver.begin_moc_verify() {
+                                fp.moc_verify_pending = true;
+                                for xf in &xfers { Self::issue_fp_xfer(&mut self.x, slot, fp, xf); }
+                            }
+                        } else if let Ok(xfers) = fp.driver.begin_capture() {
                             for xf in &xfers { Self::issue_fp_xfer(&mut self.x, slot, fp, xf); }
                         }
                     }
@@ -336,10 +371,18 @@ impl Usb {
         let Some(fp) = self.fp.as_mut() else { return u64::MAX };
         match op {
             0 => ((fp.driver.state() == DriverState::Ready || fp.driver.state() == DriverState::WaitingFinger) as u64)
+                | ((fp.driver.prefers_match_on_chip() as u64) << 1)
                 | ((fp.enrolled.len() as u64) << 8)
                 | ((fp.last_matched_id.unwrap_or(0) as u64) << 16),
             1 => {
-                fp.enroll = Some(EnrollmentSession::new(finger_id.max(1) as u32, "Finger", 3));
+                let id = finger_id.max(1) as u32;
+                fp.enroll = Some(EnrollmentSession::new(id, "Finger", 3));
+                if fp.driver.prefers_match_on_chip() {
+                    let slot = self.dev[fp.dev].slot;
+                    if let Ok(xfers) = fp.driver.begin_moc_enroll(id) {
+                        for xf in &xfers { Self::issue_fp_xfer(&mut self.x, slot, fp, xf); }
+                    }
+                }
                 0
             }
             _ => u64::MAX,

@@ -1,5 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! USB bulk/interrupt biometric protocol drivers for Goodix, Synaptics, and Elan sensors.
+//!
+//! Supported hardware USB IDs & studied Linux `libfprint` driver provenance:
+//! - Goodix `0x27c6:0x538d, 0x533c, 0x530c, 0x532d, 0x5395, 0x5385, 0x55b4, 0x55a4, 0x5503, 0x5584`
+//!   (studied Linux `libfprint` `drivers/goodixmoc/`: MOC 55xx/53xx & image framing)
+//! - Synaptics Prometheus / Metallica `0x06cb:0x00bd, 0x00df, 0x009a, 0x00fc, 0x00f9`
+//!   (studied Linux `libfprint` `drivers/synaptics/`: VCSFW/Prometheus Match-on-Chip)
+//! - ELAN `0x04f3:0x0c4b, 0x0c58, 0x0c6e, 0x0c4c, 0x0c5e, 0x0c00`
+//!   (studied Linux `libfprint` `drivers/elanmoc/` & `drivers/elan.c`: MOC & raw image)
+//!
+//! Policy: when `SensorModel::supports_moc` is true, SexOS prefers hardware
+//! Match-on-Chip (`MatchMode::MatchOnChip`) over host-side template matching.
 
 use alloc::vec::Vec;
 
@@ -21,6 +32,23 @@ impl SensorFamily {
     }
 }
 
+/// Preferred biometric matching mode for an attached reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchMode {
+    /// Hardware Match-on-Chip (templates sealed inside reader's secure element).
+    MatchOnChip,
+    /// Host-side minutiae template matching (`Leeloo` keychain-sealed storage only).
+    HostTemplate,
+}
+
+/// Capabilities reported for an attached USB biometric sensor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SensorCaps {
+    pub supports_moc: bool,
+    pub preferred_mode: MatchMode,
+    pub max_moc_slots: u8,
+}
+
 /// Hardware identification and USB endpoint defaults for a known sensor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SensorModel {
@@ -33,6 +61,7 @@ pub struct SensorModel {
     pub bulk_out_ep: u8,
     pub bulk_in_ep: u8,
     pub intr_in_ep: Option<u8>,
+    pub supports_moc: bool,
 }
 
 /// Identify a USB fingerprint reader by `(vendor, product)`.
@@ -49,6 +78,7 @@ pub fn identify(vendor: u16, product: u16) -> Option<SensorModel> {
             bulk_out_ep: 0x01,
             bulk_in_ep: 0x82,
             intr_in_ep: None,
+            supports_moc: false,
         }),
         (0x27c6, 0x55b4 | 0x55a4 | 0x5503 | 0x5584) => Some(SensorModel {
             vendor,
@@ -60,6 +90,7 @@ pub fn identify(vendor: u16, product: u16) -> Option<SensorModel> {
             bulk_out_ep: 0x01,
             bulk_in_ep: 0x82,
             intr_in_ep: None,
+            supports_moc: true,
         }),
         (0x27c6, p) if (p & 0xFF00) == 0x5300 => Some(SensorModel {
             vendor,
@@ -71,6 +102,7 @@ pub fn identify(vendor: u16, product: u16) -> Option<SensorModel> {
             bulk_out_ep: 0x01,
             bulk_in_ep: 0x82,
             intr_in_ep: None,
+            supports_moc: false,
         }),
         (0x27c6, p) if (p & 0xFF00) == 0x5500 => Some(SensorModel {
             vendor,
@@ -82,6 +114,7 @@ pub fn identify(vendor: u16, product: u16) -> Option<SensorModel> {
             bulk_out_ep: 0x01,
             bulk_in_ep: 0x82,
             intr_in_ep: None,
+            supports_moc: true,
         }),
         // Synaptics Prometheus / MIS sensors (ThinkPad X1/T/P series, HP EliteBook)
         (0x06cb, 0x00bd) => Some(SensorModel {
@@ -94,6 +127,7 @@ pub fn identify(vendor: u16, product: u16) -> Option<SensorModel> {
             bulk_out_ep: 0x01,
             bulk_in_ep: 0x81,
             intr_in_ep: Some(0x83),
+            supports_moc: true,
         }),
         (0x06cb, 0x00df | 0x009a | 0x00fc | 0x00f9) => Some(SensorModel {
             vendor,
@@ -105,9 +139,22 @@ pub fn identify(vendor: u16, product: u16) -> Option<SensorModel> {
             bulk_out_ep: 0x01,
             bulk_in_ep: 0x81,
             intr_in_ep: Some(0x83),
+            supports_moc: true,
         }),
-        // Elan MOC / Image sensors (ASUS, Acer, Lenovo, Dell)
-        (0x04f3, 0x0c4b | 0x0c58 | 0x0c00 | 0x0c6e | 0x0c4c | 0x0c5e) => Some(SensorModel {
+        // Elan MOC sensors (ASUS, Acer, Lenovo, Dell) vs raw image 0x0c00
+        (0x04f3, 0x0c4b | 0x0c58 | 0x0c6e | 0x0c4c | 0x0c5e) => Some(SensorModel {
+            vendor,
+            product,
+            family: SensorFamily::Elan,
+            name: "ELAN MOC USB Fingerprint Sensor",
+            width: 96,
+            height: 96,
+            bulk_out_ep: 0x01,
+            bulk_in_ep: 0x82,
+            intr_in_ep: Some(0x83),
+            supports_moc: true,
+        }),
+        (0x04f3, 0x0c00) => Some(SensorModel {
             vendor,
             product,
             family: SensorFamily::Elan,
@@ -117,6 +164,7 @@ pub fn identify(vendor: u16, product: u16) -> Option<SensorModel> {
             bulk_out_ep: 0x01,
             bulk_in_ep: 0x82,
             intr_in_ep: Some(0x83),
+            supports_moc: false,
         }),
         _ => None,
     }
@@ -301,6 +349,93 @@ impl FingerprintDriver {
 
     pub fn firmware_version(&self) -> &[u8] {
         &self.fw_version[..self.fw_len]
+    }
+
+    /// Capabilities for the bound sensor; prefers Match-on-Chip whenever supported.
+    pub const fn caps(&self) -> SensorCaps {
+        SensorCaps {
+            supports_moc: self.model.supports_moc,
+            preferred_mode: if self.model.supports_moc {
+                MatchMode::MatchOnChip
+            } else {
+                MatchMode::HostTemplate
+            },
+            max_moc_slots: if self.model.supports_moc { 10 } else { 0 },
+        }
+    }
+
+    pub const fn prefers_match_on_chip(&self) -> bool {
+        self.model.supports_moc
+    }
+
+    /// Issue a hardware Match-on-Chip verify request when `supports_moc` is true.
+    pub fn begin_moc_verify(&mut self) -> Result<Vec<UsbTransfer>, FingerprintError> {
+        if !self.model.supports_moc {
+            return Err(FingerprintError::UnsupportedDevice);
+        }
+        if !matches!(self.state, DriverState::Ready | DriverState::WaitingFinger) {
+            return Err(FingerprintError::InvalidState);
+        }
+        let ep = self.model.bulk_out_ep;
+        let cmd = match self.model.family {
+            SensorFamily::Goodix => encode_goodix_frame(0xA4, &[0x01]),
+            SensorFamily::Synaptics => encode_synaptics_cmd(0x45, self.next_seq(), &[0x00]),
+            SensorFamily::Elan => encode_elan_cmd(0xFF, 0x03, 0x00),
+        };
+        Ok(alloc::vec![
+            UsbTransfer::BulkOut { ep, data: cmd },
+            UsbTransfer::BulkIn { ep: self.model.bulk_in_ep, max_len: 64 },
+        ])
+    }
+
+    /// Issue a hardware Match-on-Chip enrollment commit for `finger_id` when `supports_moc` is true.
+    pub fn begin_moc_enroll(&mut self, finger_id: u32) -> Result<Vec<UsbTransfer>, FingerprintError> {
+        if !self.model.supports_moc {
+            return Err(FingerprintError::UnsupportedDevice);
+        }
+        let slot = (finger_id.max(1) as u8).min(10);
+        let ep = self.model.bulk_out_ep;
+        let cmd = match self.model.family {
+            SensorFamily::Goodix => encode_goodix_frame(0xA6, &[slot]),
+            SensorFamily::Synaptics => encode_synaptics_cmd(0x46, self.next_seq(), &[slot]),
+            SensorFamily::Elan => encode_elan_cmd(0xFF, 0x01, slot),
+        };
+        Ok(alloc::vec![
+            UsbTransfer::BulkOut { ep, data: cmd },
+            UsbTransfer::BulkIn { ep: self.model.bulk_in_ep, max_len: 64 },
+        ])
+    }
+
+    /// Decode a Match-on-Chip verify response packet into `Some(matched_finger_id)` or `None`.
+    pub fn on_moc_verify_reply(&self, raw: &[u8]) -> Result<Option<u32>, FingerprintError> {
+        if !self.model.supports_moc {
+            return Err(FingerprintError::UnsupportedDevice);
+        }
+        match self.model.family {
+            SensorFamily::Goodix => {
+                let (cmd, payload) = decode_goodix_frame(raw)?;
+                if cmd == 0xA4 && payload.len() >= 2 && payload[0] == 0 {
+                    Ok(Some((payload[1] as u32).max(1)))
+                } else {
+                    Ok(None)
+                }
+            }
+            SensorFamily::Synaptics => {
+                let (status, payload) = decode_synaptics_reply(raw)?;
+                if status == 0 && !payload.is_empty() && payload[0] > 0 {
+                    Ok(Some(payload[0] as u32))
+                } else {
+                    Ok(None)
+                }
+            }
+            SensorFamily::Elan => {
+                if raw.len() >= 2 && raw[0] == 0x40 && raw[1] > 0 && raw[1] < 0xF0 {
+                    Ok(Some(raw[1] as u32))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
     }
 
     /// Begin or advance initialization, yielding the next USB transfer to issue.

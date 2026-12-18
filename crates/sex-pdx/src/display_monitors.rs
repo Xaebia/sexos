@@ -89,12 +89,15 @@ fn display_call_sync(opcode: u64, arg0: u64, arg1: u64, arg2: u64) -> Option<u64
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+fn display_call_sync(_opcode: u64, _arg0: u64, _arg1: u64, _arg2: u64) -> Option<u64> {
+    None
+}
+
 pub fn query_monitors() -> Option<MonitorSummary> {
     display_call_sync(OP_MONITOR_QUERY, 0, 0, 0).map(MonitorSummary::unpack)
 }
 
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn arrange_monitor(
     monitor_id: u32,
     kind: Arrangement,

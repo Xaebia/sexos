@@ -103,12 +103,16 @@ struct PendingUsbAuth {
 }
 
 static mut PENDING_USB_AUTH: [Option<PendingUsbAuth>; 8] = [None; 8];
+static mut PENDING_FIDO_STAGER: Option<(u32, u64)> = None;
 
 /// Mediates `OP_USB_FIDO` and `OP_USB_FINGERPRINT` between authorized desktop clients
 /// (`Settings`, `Spindle`, `Web`/`Browser`) and `SexUSB` over `SLOT_SHELL_USB`.
 pub(crate) unsafe fn usb_auth_receive(msg: &sex_pdx::PdxMessage) -> bool {
     use sex_pdx::app_catalog::{self, App};
-    use sex_pdx::usb_auth::{FP_STATUS, OP_USB_FIDO, OP_USB_FINGERPRINT, USB_PD};
+    use sex_pdx::usb_auth::{
+        FIDO_GET_ASSERTION, FIDO_HASH_HI, FIDO_HASH_LO, FIDO_MAKE_CREDENTIAL, FP_STATUS,
+        OP_USB_FIDO, OP_USB_FINGERPRINT, USB_PD,
+    };
 
     if msg.type_id == 1 && msg.caller_pd == USB_PD {
         let now = sex_pdx::get_ticks();
@@ -150,6 +154,21 @@ pub(crate) unsafe fn usb_auth_receive(msg: &sex_pdx::PdxMessage) -> bool {
     }
 
     let now = sex_pdx::get_ticks();
+    if msg.type_id == OP_USB_FIDO
+        && matches!(msg.arg0, FIDO_HASH_LO | FIDO_HASH_HI | FIDO_MAKE_CREDENTIAL | FIDO_GET_ASSERTION)
+    {
+        if let Some((owner, ts)) = PENDING_FIDO_STAGER {
+            if now.saturating_sub(ts) < 2_000 && owner != msg.caller_pd {
+                let _ = pdx_reply(msg.caller_pd, u64::MAX);
+                return true;
+            }
+        }
+        if matches!(msg.arg0, FIDO_HASH_LO | FIDO_HASH_HI) {
+            PENDING_FIDO_STAGER = Some((msg.caller_pd, now));
+        } else {
+            PENDING_FIDO_STAGER = None;
+        }
+    }
     let queue = &mut *core::ptr::addr_of_mut!(PENDING_USB_AUTH);
     for slot in queue.iter_mut() {
         if slot.is_some_and(|p| now.saturating_sub(p.sent_at) >= 2_000) {

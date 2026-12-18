@@ -43,31 +43,31 @@ pub const CTRL_PRIVACY_SHUTTER: u64 = 1;
 pub const CTRL_AE_TARGET_LUMA: u64 = 2;
 pub const CTRL_FOCUS: u64 = 3;
 
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn uvc_client_call(op: u64, arg0: u64, arg1: u64, arg2: u64) -> bool {
+    crate::pdx_call_checked(CLIENT_NOTIFY_SLOT, op, arg0, arg1, arg2).is_ok()
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+fn uvc_client_call(_op: u64, _arg0: u64, _arg1: u64, _arg2: u64) -> bool {
+    false
+}
+
 /// Program row client helper: switch active SexUVC camera (`None` = Cabaret virtual cam, `Some(slot)` = physical UVC slot).
-#[cfg(target_os = "none")]
 pub fn switch_camera(slot: Option<usize>) -> bool {
     let arg0 = slot.map_or(u64::MAX, |s| s as u64);
-    crate::pdx_call_checked(CLIENT_NOTIFY_SLOT, OP_CLIENT_SWITCH_CAM, arg0, 0, 0).is_ok()
+    uvc_client_call(OP_CLIENT_SWITCH_CAM, arg0, 0, 0)
 }
 
 /// Program row client helper: adjust SexUVC ISP 3A or Collar privacy shutter (`CTRL_*`).
-#[cfg(target_os = "none")]
 pub fn set_3a_control(kind: u64, value: u64) -> bool {
-    crate::pdx_call_checked(CLIENT_NOTIFY_SLOT, OP_CLIENT_3A_CONTROL, kind, value, 0).is_ok()
+    uvc_client_call(OP_CLIENT_3A_CONTROL, kind, value, 0)
 }
 
 /// Program row client helper: configure/push Cabaret virtual camera stream on SexUVC.
-#[cfg(target_os = "none")]
 pub fn set_virtual_cam(active: bool, width: u16, height: u16, fps: u16) -> bool {
     let dims = (width as u64) | ((height as u64) << 16);
-    crate::pdx_call_checked(
-        CLIENT_NOTIFY_SLOT,
-        OP_CLIENT_VIRTUAL_CAM,
-        active as u64,
-        dims,
-        fps as u64,
-    )
-    .is_ok()
+    uvc_client_call(OP_CLIENT_VIRTUAL_CAM, active as u64, dims, fps as u64)
 }
 
 /// Maximum advertised formats in the shared header.
