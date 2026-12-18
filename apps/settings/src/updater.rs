@@ -20,6 +20,8 @@ pub const OTA_HSIG_REL: &str = "ota/sexos-update.hsig";
 pub const OTA_HPUB_REL: &str = "ota/sexos-update.hpub";
 pub const OTA_DELEGATION_REL: &str = "ota/sexos-update.delegation";
 pub const OTA_QUORUM_REL: &str = "ota/sexos-update.quorum";
+pub const OTA_PROGRAMS_REL: &str = "ota/sexos-programs.txt";
+pub const OTA_NVGSP_REL: &str = "ota/NVGSP.PAK";
 pub const OTA_DELTA_REL: &str = "ota/sexos-update.delta";
 pub const OTA_IMAGE_REL: &str = "ota/sexos-boot.img";
 
@@ -141,6 +143,9 @@ pub struct IndexHints {
     pub has_delta: bool,
     pub epoch: Option<u64>,
     pub threshold: usize,
+    pub has_programs_manifest: bool,
+    pub has_nvgsp: bool,
+    pub nvgsp_bytes: Option<u64>,
 }
 
 pub fn parse_index_hints(data: &[u8]) -> IndexHints {
@@ -148,6 +153,9 @@ pub fn parse_index_hints(data: &[u8]) -> IndexHints {
         has_delta: false,
         epoch: None,
         threshold: 1,
+        has_programs_manifest: false,
+        has_nvgsp: false,
+        nvgsp_bytes: None,
     };
     for raw in data.split(|&b| b == b'\n') {
         let line = trim_ascii(raw);
@@ -162,9 +170,37 @@ pub fn parse_index_hints(data: &[u8]) -> IndexHints {
             if let Some(n) = parse_u64(v) {
                 hints.threshold = (n as usize).max(1);
             }
+        } else if line.starts_with(b"programs_sha256=") {
+            hints.has_programs_manifest = true;
+        } else if line.starts_with(b"nvgsp_sha256=") {
+            hints.has_nvgsp = true;
+        } else if let Some(v) = line.strip_prefix(b"nvgsp_bytes=") {
+            hints.nvgsp_bytes = parse_u64(v);
+            hints.has_nvgsp = true;
         }
     }
     hints
+}
+
+/// Planned bundle artifacts to fetch alongside `sexos-update.txt`:
+/// `(remote_name, local_rel, max_bytes, required)`.
+pub fn plan_bundle_artifacts(hints: IndexHints) -> Vec<(&'static str, &'static str, usize, bool)> {
+    let mut list = alloc::vec![
+        ("sexos-update.sig", OTA_SIG_REL, 4096, false),
+        ("sexos-update.hsig", OTA_HSIG_REL, SIG_MAX_BYTES, false),
+        ("sexos-update.hpub", OTA_HPUB_REL, SIG_MAX_BYTES, false),
+        ("sexos-update.delegation", OTA_DELEGATION_REL, DELEGATION_MAX_BYTES, false),
+        ("sexos-update.quorum", OTA_QUORUM_REL, DELEGATION_MAX_BYTES, false),
+        ("sexos-programs.txt", OTA_PROGRAMS_REL, DELEGATION_MAX_BYTES, hints.has_programs_manifest),
+    ];
+    if hints.has_nvgsp {
+        let cap = hints
+            .nvgsp_bytes
+            .map(|b| (b as usize).clamp(4096, IMAGE_MAX_BYTES))
+            .unwrap_or(IMAGE_MAX_BYTES);
+        list.push(("NVGSP.PAK", OTA_NVGSP_REL, cap, true));
+    }
+    list
 }
 
 /// Builds `<base_feed_dir>/<artifact>` into `out`, returning length if valid HTTP/HTTPS URL.
@@ -452,13 +488,26 @@ pub mod live {
         sex_app::files::write(window, OTA_INDEX_REL.as_bytes(), &index_body)
             .map_err(|_| "could not write /data/tatami/ota/sexos-update.txt")?;
 
-        let _ = fetch_optional_artifact(window, feed_url, "sexos-update.sig", OTA_SIG_REL, 4096, http_get);
-        let _ = fetch_optional_artifact(window, feed_url, "sexos-update.hsig", OTA_HSIG_REL, SIG_MAX_BYTES, http_get);
-        let _ = fetch_optional_artifact(window, feed_url, "sexos-update.hpub", OTA_HPUB_REL, SIG_MAX_BYTES, http_get);
-        let _ = fetch_optional_artifact(window, feed_url, "sexos-update.delegation", OTA_DELEGATION_REL, DELEGATION_MAX_BYTES, http_get);
-        let _ = fetch_optional_artifact(window, feed_url, "sexos-update.quorum", OTA_QUORUM_REL, DELEGATION_MAX_BYTES, http_get);
-        let _ = sex_app::files::sync(window);
         let hints = parse_index_hints(&index_body);
+        if !hints.has_nvgsp {
+            let _ = sex_app::files::remove(window, OTA_NVGSP_REL.as_bytes());
+        }
+        for (remote, local, max_bytes, required) in plan_bundle_artifacts(hints) {
+            match fetch_optional_artifact(window, feed_url, remote, local, max_bytes, http_get) {
+                Ok(true) => {}
+                Ok(false) if !required => {}
+                Ok(false) => {
+                    return Err(if remote == "sexos-programs.txt" {
+                        "missing sexos-programs.txt required by release manifest"
+                    } else {
+                        "missing NVGSP.PAK required by release manifest"
+                    });
+                }
+                Err(e) if required => return Err(e),
+                Err(_) => {}
+            }
+        }
+        let _ = sex_app::files::sync(window);
         Ok((index_body, hints))
     }
 
@@ -771,10 +820,23 @@ mod tests {
 
     #[test]
     fn parses_index_hints_and_progress() {
-        let hints = parse_index_hints(b"version=9\nepoch=12\nthreshold=2\ndelta_plan_sha256=aaaa\n");
+        let hints = parse_index_hints(
+            b"version=9\nepoch=12\nthreshold=2\ndelta_plan_sha256=aaaa\nprograms_sha256=bbbb\nnvgsp_sha256=cccc\nnvgsp_bytes=40960000\n",
+        );
         assert!(hints.has_delta);
         assert_eq!(hints.epoch, Some(12));
         assert_eq!(hints.threshold, 2);
+        assert!(hints.has_programs_manifest);
+        assert!(hints.has_nvgsp);
+        assert_eq!(hints.nvgsp_bytes, Some(40960000));
+
+        let plan = plan_bundle_artifacts(hints);
+        assert!(plan.iter().any(|(r, l, _, req)| *r == "sexos-programs.txt" && *l == OTA_PROGRAMS_REL && *req));
+        assert!(plan.iter().any(|(r, l, cap, req)| *r == "NVGSP.PAK" && *l == OTA_NVGSP_REL && *cap == 40960000 && *req));
+
+        let basic_plan = plan_bundle_artifacts(parse_index_hints(b"version=1\n"));
+        assert!(basic_plan.iter().any(|(r, _, _, req)| *r == "sexos-programs.txt" && !*req));
+        assert!(!basic_plan.iter().any(|(r, _, _, _)| *r == "NVGSP.PAK"));
 
         let mut pbuf = [0u8; 64];
         let n = format_progress(b"Downloading ", 16 * 1024 * 1024, 32 * 1024 * 1024, &mut pbuf);

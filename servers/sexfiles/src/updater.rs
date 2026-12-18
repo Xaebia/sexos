@@ -311,6 +311,26 @@ fn copy_esp_firmware_from_fs(
     }
 }
 
+fn commit_esp_firmware_bytes(
+    disk: &mut RawDisk,
+    sys: &System,
+    nv_bytes: &[u8],
+) -> Result<(), Error> {
+    let Some(name) = esp_name(nv_bytes) else {
+        return Err(Error::BundleInconsistent);
+    };
+    let dest = format!("{}/{}", sex_disk::install::ESP_FIRMWARE_DIR, name);
+    let mut win = sex_disk::Window::new(disk, sys.esp.first, sys.esp.sectors)?;
+    let f = sex_disk::fat::Fat::open(&mut win)?;
+    f.mkdir_p(&mut win, sex_disk::install::ESP_FIRMWARE_DIR)?;
+    f.write_file(&mut win, &dest, nv_bytes)?;
+    if DiskFs::diskfs_block_sync() != 0 {
+        return Err(Error::Io);
+    }
+    sex_pdx::serial_record!("[files.update.esp_firmware] dest={} bytes={} ok=1", dest, nv_bytes.len());
+    Ok(())
+}
+
 fn esp_firmware(fs: &mut Fs<'static, crate::fs_service::Disk>, path: &[u8]) -> (u8, String) {
     let Some((mut disk, sys, _, _)) = installed() else {
         return (w::DENIED, String::from("Not copied: this system was not started from a grafted slot.\n"));
@@ -359,6 +379,7 @@ fn verify_manifest(
         format!("Not updated. {}\n", why(e))
     })?;
 
+    let revoked = revoked_keys();
     if let Some(ref q_bytes) = quorum_raw {
         let quorum = update::QuorumManifest::parse(q_bytes).map_err(|e| {
             sex_pdx::serial_record!("[files.update.refused] mode=quorum error={:?}", e);
@@ -381,7 +402,6 @@ fn verify_manifest(
                 return Err(String::from("Not updated. This build has no release key, so it takes no updates.\n"));
             }
         }
-        let revoked = revoked_keys();
         let (idx, signers) = update::verify_quorum_index(
             index_bytes,
             &quorum,
@@ -410,10 +430,15 @@ fn verify_manifest(
     }
 
     if let Some(ch) = ota_channel() {
-        if let Some(ref mf_ch) = parsed_preview.channel {
-            if !mf_ch.eq_ignore_ascii_case(ch) {
+        match parsed_preview.channel.as_deref() {
+            Some(mf_ch) if mf_ch.eq_ignore_ascii_case(ch) => {}
+            Some(mf_ch) => {
                 sex_pdx::serial_record!("[files.update.refused] reason=channel_mismatch want={} got={}", ch, mf_ch);
                 return Err(format!("Not updated. Release channel '{}' does not match subscribed '{}'.\n", mf_ch, ch));
+            }
+            None => {
+                sex_pdx::serial_record!("[files.update.refused] reason=channel_missing want={}", ch);
+                return Err(format!("Not updated. Release manifest omits required channel '{}'.\n", ch));
             }
         }
     }
@@ -426,7 +451,15 @@ fn verify_manifest(
         let hpub = read_file(fs, &hpub_path, 8 * 1024).map_err(|_| String::from("Not updated. Missing hybrid release key.\n"))?;
         let delegation = read_file(fs, &del_path, 128 * 1024).map_err(|_| String::from("Not updated. Missing root delegation.\n"))?;
         let hsig = read_file(fs, &hsig_path, 12 * 1024).map_err(|_| String::from("Not updated. Missing hybrid signature.\n"))?;
-        return update::verify_root_delegated_index(index_bytes, &hsig, &hpub, &delegation, &root)
+        return update::verify_root_delegated_index_checked(
+            index_bytes,
+            &hsig,
+            &hpub,
+            &delegation,
+            &root,
+            ota_channel(),
+            &revoked,
+        )
             .map(|i| {
                 sex_pdx::serial_record!("[files.update.verified] mode=root_delegated_slhdsa_mldsa87 version={} epoch={}", i.version, i.effective_epoch());
                 i
@@ -439,7 +472,7 @@ fn verify_manifest(
 
     if let Some(hkey) = hybrid_release_key() {
         let hsig = read_file(fs, &hsig_path, 12 * 1024).map_err(|_| String::from("Not updated. Missing hybrid signature.\n"))?;
-        return update::verify_hybrid_index(index_bytes, &hsig, &hkey)
+        return update::verify_hybrid_index_checked(index_bytes, &hsig, &hkey, ota_channel(), &revoked)
             .map(|i| {
                 sex_pdx::serial_record!("[files.update.verified] mode=hybrid_ed25519_mldsa87 version={} epoch={}", i.version, i.effective_epoch());
                 i
@@ -452,7 +485,7 @@ fn verify_manifest(
 
     if let Some(key) = release_key() {
         let sig = read_file(fs, sig_path, 512).map_err(|_| String::from("Not updated. Missing release signature.\n"))?;
-        return update::verify_index(index_bytes, &sig, &key)
+        return update::verify_index_checked(index_bytes, &sig, &key, ota_channel(), &revoked)
             .map(|i| {
                 sex_pdx::serial_record!("[files.update.verified] mode=legacy_ed25519 version={} epoch={}", i.version, i.effective_epoch());
                 i
@@ -515,7 +548,7 @@ pub fn run(fs: &mut Fs<'static, crate::fs_service::Disk>, paths: &[u8], out: &mu
     let running_epoch = st.effective_epoch().max(health.highest_healthy_epoch());
     let offered_epoch = index.effective_epoch();
 
-    if offered_epoch < running_epoch || (index.version > st.version && offered_epoch <= running_epoch && index.security_epoch.is_some()) {
+    if offered_epoch < running_epoch {
         sex_pdx::serial_record!("[files.update.rollback_refused] running_epoch={} offered_epoch={}", running_epoch, offered_epoch);
         text.push_str(&format!("Not updated. Anti-rollback rejected epoch {} (running {}).\n", offered_epoch, running_epoch));
         return finish(w::DENIED, text, out);
@@ -559,7 +592,7 @@ pub fn run(fs: &mut Fs<'static, crate::fs_service::Disk>, paths: &[u8], out: &mu
         }
     }
     let staged_nvgsp_path = sibling_path(index_path, b"NVGSP.PAK");
-    if let Some(nv_bytes) = read_optional(fs, &staged_nvgsp_path, 64 * 1024 * 1024) {
+    let validated_nvgsp = if let Some(nv_bytes) = read_optional(fs, &staged_nvgsp_path, 64 * 1024 * 1024) {
         if !update::valid_nvgsp_header(&nv_bytes) {
             text.push_str("Not updated. Staged NVGSP.PAK firmware pack has an invalid header.\n");
             return finish(w::DENIED, text, out);
@@ -577,10 +610,11 @@ pub fn run(fs: &mut Fs<'static, crate::fs_service::Disk>, paths: &[u8], out: &mu
                 return finish(w::DENIED, text, out);
             }
         }
-        if let Err((_, msg)) = copy_esp_firmware_from_fs(fs, &mut disk, &sys, &staged_nvgsp_path) {
-            return finish(w::DENIED, msg, out);
-        }
-    }
+        Some(nv_bytes)
+    } else {
+        None
+    };
+    let staged_nvgsp_deferred = validated_nvgsp.is_some();
 
     let booted = sys.slot(slot).1;
     let disk_format = fs.version();
@@ -608,7 +642,23 @@ pub fn run(fs: &mut Fs<'static, crate::fs_service::Disk>, paths: &[u8], out: &mu
                     }
                     Ok(())
                 };
-                match update::apply_delta_plan_checked(&mut disk, &sys, booted, &index, &plan, &mut progress, &mut check_reads)
+                let mut commit_esp = |dev: &mut RawDisk, s: &System| -> Result<(), Error> {
+                    if let Some(ref nv_bytes) = validated_nvgsp {
+                        commit_esp_firmware_bytes(dev, s, nv_bytes)?;
+                    }
+                    Ok(())
+                };
+                match update::apply_delta_plan_with_hooks(
+                    &mut disk,
+                    &sys,
+                    booted,
+                    &index,
+                    &plan,
+                    &mut progress,
+                    staged_nvgsp_deferred,
+                    &mut check_reads,
+                    &mut commit_esp,
+                )
                     .and_then(|s| if DiskFs::diskfs_block_sync() == 0 { Ok(s) } else { Err(Error::Io) })
                 {
                     Ok(target) => {
@@ -667,7 +717,22 @@ pub fn run(fs: &mut Fs<'static, crate::fs_service::Disk>, paths: &[u8], out: &mu
             _ => "updating",
         };
     };
-    let result = update::apply(&mut disk, &sys, booted, &index, &mut FileDev { fs, id: image.id, sectors: image.size / SECTOR as u64 }, &mut progress)
+    let mut commit_esp = |dev: &mut RawDisk, s: &System| -> Result<(), Error> {
+        if let Some(ref nv_bytes) = validated_nvgsp {
+            commit_esp_firmware_bytes(dev, s, nv_bytes)?;
+        }
+        Ok(())
+    };
+    let result = update::apply_with_hooks(
+        &mut disk,
+        &sys,
+        booted,
+        &index,
+        &mut FileDev { fs, id: image.id, sectors: image.size / SECTOR as u64 },
+        &mut progress,
+        staged_nvgsp_deferred,
+        &mut commit_esp,
+    )
         .and_then(|s| if DiskFs::diskfs_block_sync() == 0 { Ok(s) } else { Err(Error::Io) });
     match result {
         Ok(target) => {

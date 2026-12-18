@@ -590,3 +590,257 @@ fn delta_plan_staging_base_mismatch_fallback_and_quorum_m_of_n() {
         Error::DeltaBaseMismatch
     );
 }
+
+#[cfg(feature = "hybrid-ota")]
+#[test]
+fn same_epoch_version_bump_succeeds_in_full_and_delta() {
+    use crate::fat::{self, Fat};
+    use patchwork::ota_delta_server::DeltaChunkPlan;
+
+    let make_img = |tag: &[u8]| -> Vec<u8> {
+        let mut img = MemDev(vec![0u8; 40 << 20]);
+        fat::format_fat32(&mut img, b"SEXOS      ").unwrap();
+        let f = Fat::open(&mut img).unwrap();
+        f.mkdir_p(&mut img, "/EFI/BOOT").unwrap();
+        f.write_file(
+            &mut img,
+            "/LIMINE.CFG",
+            b"TIMEOUT=1\n:SexOS\n    PROTOCOL=limine\n    KERNEL_PATH=boot:///KERNEL\n",
+        )
+        .unwrap();
+        f.write_file(&mut img, "/EFI/BOOT/BOOTX64.EFI", &[0x5Au8; 4096]).unwrap();
+        f.write_file(&mut img, "/KERNEL", tag).unwrap();
+        img.0
+    };
+    let v1 = make_img(b"kernel-v1");
+    let v2 = make_img(b"kernel-v2");
+    let v3 = make_img(b"kernel-v3");
+
+    let mut d = MemDev(vec![0u8; 2 << 30]);
+    let mut p = install::plan(&mut d, Mode::WholeDisk, &seeds(101)).unwrap();
+    install::apply(&mut d, &mut p, &mut MemDev(v1.clone()), &mut |_| {}).unwrap();
+    let sys = System::find(&mut d).unwrap();
+
+    // Bump epoch to 5 on the running v1 state, then offer v2 with epoch=5 (equal to running epoch).
+    let menu = sys.read_menu(&mut d).unwrap();
+    let st_e5 = State { version: 1, candidate: 1, current: Slot::A, trial: Trial::None, prev: 2, once: 0, attempts: 0, epoch: 5 };
+    sys.write_menu(&mut d, &restate(&menu, &st_e5).unwrap()).unwrap();
+
+    let hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
+    let idx_v2_txt = format!(
+        "version=2\nepoch=5\nimage=sexos-boot.img\nsha256={}\nbytes={}\n",
+        hex(&Sha256::digest(&v2)),
+        v2.len()
+    );
+    let idx_v2 = Index::parse(idx_v2_txt.as_bytes()).unwrap();
+    assert_eq!(apply(&mut d, &sys, p.slot_a_guid, &idx_v2, &mut MemDev(v2.clone()), &mut |_| {}).unwrap(), Slot::B);
+
+    // Promote Slot B healthy (version=2, epoch=5), then offer delta v2->v3 also at epoch=5.
+    let menu_b = sys.read_menu(&mut d).unwrap();
+    let st_b = State { version: 2, candidate: 2, current: Slot::B, trial: Trial::None, prev: 2, once: 0, attempts: 0, epoch: 5 };
+    sys.write_menu(&mut d, &restate(&menu_b, &st_b).unwrap()).unwrap();
+
+    let plan = DeltaChunkPlan::from_images(&v2, &v3, 4096);
+    let idx_v3_txt = format!(
+        "version=3\nepoch=5\nimage=sexos-boot.img\nsha256={}\nbytes={}\ndelta_plan_sha256={}\n",
+        hex(&Sha256::digest(&v3)),
+        v3.len(),
+        hex(&plan.canonical_digest())
+    );
+    let idx_v3 = Index::parse(idx_v3_txt.as_bytes()).unwrap();
+    assert_eq!(apply_delta_plan(&mut d, &sys, p.slot_b_guid, &idx_v3, &plan, &mut |_| {}).unwrap(), Slot::A);
+}
+
+#[cfg(feature = "hybrid-ota")]
+#[test]
+fn channel_omitted_and_revoked_keys_rejected_across_all_verifiers() {
+    use patchwork::hybrid_ota::RootDelegation;
+    use patchwork::ota_delta_server::OtaChannel;
+    use sex_crypt::hybrid::{blake3_hash, sha384, HybridSignKey, RootSignKey};
+
+    let hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
+    let dummy = vec![0x11u8; 4096];
+    let idx_no_ch = format!(
+        "version=9\nepoch=9\nimage=sexos-boot.img\nsha256={}\nsha384={}\nblake3={}\nbytes={}\n",
+        hex(&Sha256::digest(&dummy)),
+        hex(&sha384(&dummy)),
+        hex(&blake3_hash(&dummy)),
+        dummy.len()
+    );
+    let idx_with_ch = format!("{idx_no_ch}channel=stable\n");
+
+    // 1. Legacy Ed25519
+    let ed = key();
+    let ed_pk: [u8; 32] = *ed.pk;
+    let ed_fp = {
+        let h: [u8; 32] = Sha256::digest(&ed_pk).into();
+        hex(&h)
+    };
+    let ed_sig_no_ch = sign(idx_no_ch.as_bytes());
+    let ed_sig_ch = sign(idx_with_ch.as_bytes());
+    assert_eq!(
+        verify_index_checked(idx_no_ch.as_bytes(), &ed_sig_no_ch, &ed_pk, Some("stable"), &[]).unwrap_err(),
+        Error::BadSignature
+    );
+    assert_eq!(
+        verify_index_checked(idx_with_ch.as_bytes(), &ed_sig_ch, &ed_pk, Some("stable"), &[ed_fp.as_str()]).unwrap_err(),
+        Error::BadSignature
+    );
+    assert!(verify_index_checked(idx_with_ch.as_bytes(), &ed_sig_ch, &ed_pk, Some("stable"), &[]).is_ok());
+
+    // 2. Hybrid direct
+    let hk = HybridSignKey::from_seeds([31; 32], [32; 32]);
+    let hk_vk = hk.verifying_key().to_bytes();
+    let hk_fp = format!("sha256:{}", hex(&Sha256::digest(&hk_vk)));
+    let hs_no_ch = hk.sign(HYBRID_INDEX_DOMAIN, idx_no_ch.as_bytes()).unwrap().to_bytes();
+    let hs_ch = hk.sign(HYBRID_INDEX_DOMAIN, idx_with_ch.as_bytes()).unwrap().to_bytes();
+    assert_eq!(
+        verify_hybrid_index_checked(idx_no_ch.as_bytes(), &hs_no_ch, &hk_vk, Some("stable"), &[]).unwrap_err(),
+        Error::BadSignature
+    );
+    assert_eq!(
+        verify_hybrid_index_checked(idx_with_ch.as_bytes(), &hs_ch, &hk_vk, Some("stable"), &[hk_fp.as_str()]).unwrap_err(),
+        Error::BadSignature
+    );
+    assert!(verify_hybrid_index_checked(idx_with_ch.as_bytes(), &hs_ch, &hk_vk, Some("stable"), &[]).is_ok());
+
+    // 3. Root-delegated
+    let root = RootSignKey::from_seeds([41; 32], [42; 32], [43; 32], [44; 32]);
+    let root_vk = root.verifying_key().to_bytes();
+    let del_sig = root.sign(ROOT_DELEGATION_DOMAIN, &hk_vk).unwrap().to_bytes();
+    assert_eq!(
+        verify_root_delegated_index_checked(idx_no_ch.as_bytes(), &hs_no_ch, &hk_vk, &del_sig, &root_vk, Some("stable"), &[]).unwrap_err(),
+        Error::BadSignature
+    );
+    assert_eq!(
+        verify_root_delegated_index_checked(idx_with_ch.as_bytes(), &hs_ch, &hk_vk, &del_sig, &root_vk, Some("stable"), &[hk_fp.as_str()]).unwrap_err(),
+        Error::BadSignature
+    );
+    assert!(verify_root_delegated_index_checked(idx_with_ch.as_bytes(), &hs_ch, &hk_vk, &del_sig, &root_vk, Some("stable"), &[]).is_ok());
+
+    // 4. Quorum manifest omitting channel fails, and revoked signer id fails.
+    let del = RootDelegation::issue(&root, "rel-revoked", OtaChannel::Stable, 1, 50, hk.verifying_key()).unwrap();
+    let q_no_ch = QuorumManifest::parse(
+        format!("threshold=1\nsigner=rel-revoked {}\n", hex(&hs_no_ch)).as_bytes()
+    ).unwrap();
+    assert_eq!(
+        verify_quorum_index(idx_no_ch.as_bytes(), &q_no_ch, 1, Some("stable"), None, &[("rel-revoked", &hk_vk)], &[]).unwrap_err(),
+        Error::BadSignature
+    );
+    let q_del = QuorumManifest::parse(
+        format!(
+            "threshold=1\nchannel=stable\nsigner=rel-revoked {} 1 50 {} {}\n",
+            hex(&hs_ch),
+            hex(&del.release_vk.to_bytes()),
+            hex(&del.root_signature.to_bytes())
+        ).as_bytes()
+    ).unwrap();
+    assert_eq!(
+        verify_quorum_index(idx_with_ch.as_bytes(), &q_del, 1, Some("stable"), Some(&root_vk), &[], &["rel-revoked"]).unwrap_err(),
+        Error::BadSignature
+    );
+    assert!(verify_quorum_index(idx_with_ch.as_bytes(), &q_del, 1, Some("stable"), Some(&root_vk), &[], &[]).is_ok());
+}
+
+#[cfg(feature = "hybrid-ota")]
+#[test]
+fn failed_update_leaves_existing_esp_nvgsp_untouched_while_success_commits() {
+    use crate::fat::{self, Fat};
+    use patchwork::ota_delta_server::DeltaChunkPlan;
+
+    let make_img = |tag: &[u8]| -> Vec<u8> {
+        let mut img = MemDev(vec![0u8; 40 << 20]);
+        fat::format_fat32(&mut img, b"SEXOS      ").unwrap();
+        let f = Fat::open(&mut img).unwrap();
+        f.mkdir_p(&mut img, "/EFI/BOOT").unwrap();
+        f.write_file(
+            &mut img,
+            "/LIMINE.CFG",
+            b"TIMEOUT=1\n:SexOS\n    PROTOCOL=limine\n    KERNEL_PATH=boot:///KERNEL\n    MODULE_PATH=boot:///EFI/SEXOS/NVGSP.PAK\n",
+        )
+        .unwrap();
+        f.write_file(&mut img, "/EFI/BOOT/BOOTX64.EFI", &[0x5Au8; 4096]).unwrap();
+        f.write_file(&mut img, "/KERNEL", tag).unwrap();
+        img.0
+    };
+    let v1 = make_img(b"kernel-nv-v1");
+    let v2 = make_img(b"kernel-nv-v2");
+
+    let mut d = MemDev(vec![0u8; 2 << 30]);
+    let mut p = install::plan(&mut d, Mode::WholeDisk, &seeds(102)).unwrap();
+    install::apply(&mut d, &mut p, &mut MemDev(v1.clone()), &mut |_| {}).unwrap();
+    let sys = System::find(&mut d).unwrap();
+
+    let old_nv = b"SEXNVFW\x00OLD_NVGSP_PACK".to_vec();
+    let new_nv = b"SEXNVFW\x00NEW_NVGSP_PACK".to_vec();
+    {
+        let mut esp = Window::new(&mut d, sys.esp.first, sys.esp.sectors).unwrap();
+        let f = Fat::open(&mut esp).unwrap();
+        f.mkdir_p(&mut esp, "/EFI/SEXOS").unwrap();
+        f.write_file(&mut esp, "/EFI/SEXOS/NVGSP.PAK", &old_nv).unwrap();
+    }
+
+    let hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
+    let plan = DeltaChunkPlan::from_images(&v1, &v2, 4096);
+    let idx_txt = format!(
+        "version=2\nepoch=2\nimage=sexos-boot.img\nsha256={}\nbytes={}\ndelta_plan_sha256={}\nnvgsp_sha256={}\nnvgsp_bytes={}\n",
+        hex(&Sha256::digest(&v2)),
+        v2.len(),
+        hex(&plan.canonical_digest()),
+        hex(&Sha256::digest(&new_nv)),
+        new_nv.len()
+    );
+    let idx = Index::parse(idx_txt.as_bytes()).unwrap();
+
+    // Inject a failure during post_verify (or DeltaBaseMismatch) — before_menu MUST NOT run, so ESP keeps old_nv.
+    let mut fail_post = |_dev: &mut MemDev<Vec<u8>>, _lba: u64, _bytes: u64| -> Result<(), Error> {
+        Err(Error::BundleInconsistent)
+    };
+    let mut write_new_nv = |dev: &mut MemDev<Vec<u8>>, s: &System| -> Result<(), Error> {
+        let mut esp = Window::new(dev, s.esp.first, s.esp.sectors)?;
+        let f = Fat::open(&mut esp)?;
+        f.write_file(&mut esp, "/EFI/SEXOS/NVGSP.PAK", &new_nv).map(|_| ())
+    };
+    assert_eq!(
+        apply_delta_plan_with_hooks(
+            &mut d,
+            &sys,
+            p.slot_a_guid,
+            &idx,
+            &plan,
+            &mut |_| {},
+            true,
+            &mut fail_post,
+            &mut write_new_nv,
+        )
+        .unwrap_err(),
+        Error::BundleInconsistent
+    );
+    {
+        let mut esp = Window::new(&mut d, sys.esp.first, sys.esp.sectors).unwrap();
+        let f = Fat::open(&mut esp).unwrap();
+        assert_eq!(f.read_file(&mut esp, "/EFI/SEXOS/NVGSP.PAK").unwrap(), old_nv);
+    }
+
+    // With valid post_verify, before_menu commits new_nv onto ESP right before LIMINE.CFG update.
+    assert_eq!(
+        apply_delta_plan_with_hooks(
+            &mut d,
+            &sys,
+            p.slot_a_guid,
+            &idx,
+            &plan,
+            &mut |_| {},
+            true,
+            &mut |_, _, _| Ok(()),
+            &mut write_new_nv,
+        )
+        .unwrap(),
+        Slot::B
+    );
+    {
+        let mut esp = Window::new(&mut d, sys.esp.first, sys.esp.sectors).unwrap();
+        let f = Fat::open(&mut esp).unwrap();
+        assert_eq!(f.read_file(&mut esp, "/EFI/SEXOS/NVGSP.PAK").unwrap(), new_nv);
+    }
+}

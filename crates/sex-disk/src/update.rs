@@ -513,19 +513,114 @@ impl Index {
     }
 }
 
+pub fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use core::fmt::Write;
+        let _ = write!(s, "{:02x}", b);
+    }
+    s
+}
+
+/// Lowercase hex SHA-256 fingerprint of a public verifying key.
+pub fn key_fingerprint_hex(key_bytes: &[u8]) -> String {
+    let digest: [u8; 32] = Sha256::digest(key_bytes).into();
+    hex_encode(&digest)
+}
+
+/// Checks whether a signer is revoked by `key_id`, raw SHA-256 key fingerprint hex,
+/// or `sha256:<hex>` prefix.
+pub fn is_key_revoked(key_id: Option<&str>, key_bytes: &[u8], revoked: &[&str]) -> bool {
+    if revoked.is_empty() {
+        return false;
+    }
+    let fp = key_fingerprint_hex(key_bytes);
+    revoked.iter().any(|entry| {
+        let r = entry.trim();
+        if r.is_empty() {
+            return false;
+        }
+        if let Some(id) = key_id {
+            if id == r {
+                return true;
+            }
+        }
+        let hex_part = r.strip_prefix("sha256:").unwrap_or(r);
+        hex_part.eq_ignore_ascii_case(&fp)
+    })
+}
+
+/// Enforces `channel` binding when the device is subscribed to a specific OTA channel.
+/// If `expected_channel` is `Some(_)`, the manifest MUST explicitly carry a matching `channel=`.
+pub fn verify_channel(index: &Index, expected_channel: Option<&str>) -> Result<(), Error> {
+    if let Some(exp) = expected_channel {
+        match index.channel.as_deref() {
+            Some(actual) if actual.eq_ignore_ascii_case(exp) => {}
+            _ => return Err(Error::BadSignature),
+        }
+    }
+    Ok(())
+}
+
+/// Extracts an optional `# key_id=<id>` or `key_id=<id>` annotation from a key file.
+pub fn extract_key_id(key_file: &[u8]) -> Option<&str> {
+    let s = core::str::from_utf8(key_file).ok()?;
+    for line in s.lines() {
+        let t = line.trim().trim_start_matches('#').trim();
+        if let Some(rest) = t.strip_prefix("key_id=") {
+            let id = rest.trim();
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
 /// Checks `sig` (64 bytes, or 128 hex digits) over `index` with the release key, then reads it.
 pub fn verify_index(index: &[u8], sig: &[u8], key: &[u8; 32]) -> Result<Index, Error> {
+    verify_index_checked(index, sig, key, None, &[])
+}
+
+/// Like [`verify_index`], enforcing optional channel binding and key revocation list.
+pub fn verify_index_checked(
+    index: &[u8],
+    sig: &[u8],
+    key: &[u8; 32],
+    expected_channel: Option<&str>,
+    revoked: &[&str],
+) -> Result<Index, Error> {
+    if is_key_revoked(Some("release"), key, revoked) {
+        return Err(Error::BadSignature);
+    }
     let sig: [u8; 64] = if sig.len() == 64 { sig.try_into().unwrap() } else { unhex::<64>(sig).ok_or(Error::BadSignature)? };
     let pk = ed25519_compact::PublicKey::new(*key);
     pk.verify(index, &ed25519_compact::Signature::new(sig)).map_err(|_| Error::BadSignature)?;
-    Index::parse(index)
+    let parsed = Index::parse(index)?;
+    verify_channel(&parsed, expected_channel)?;
+    Ok(parsed)
 }
 
 /// Checks a dual-mandatory `Ed25519 + ML-DSA-87` hybrid signature (raw bytes or hex) over
 /// `index` with `vk_bytes` (2624 bytes), then parses the index.
 #[cfg(feature = "hybrid-ota")]
 pub fn verify_hybrid_index(index: &[u8], sig: &[u8], vk_bytes: &[u8]) -> Result<Index, Error> {
+    verify_hybrid_index_checked(index, sig, vk_bytes, None, &[])
+}
+
+/// Like [`verify_hybrid_index`], enforcing optional channel binding and key revocation list.
+#[cfg(feature = "hybrid-ota")]
+pub fn verify_hybrid_index_checked(
+    index: &[u8],
+    sig: &[u8],
+    vk_bytes: &[u8],
+    expected_channel: Option<&str>,
+    revoked: &[&str],
+) -> Result<Index, Error> {
     use sex_crypt::hybrid::{HybridSignature, HybridVerifyKey, HYBRID_SIG_LEN};
+    if is_key_revoked(Some("release-hybrid"), vk_bytes, revoked) {
+        return Err(Error::BadSignature);
+    }
     let vk = HybridVerifyKey::from_bytes(vk_bytes).map_err(|_| Error::BadSignature)?;
     let sig_bytes = if sig.len() == HYBRID_SIG_LEN {
         sig.to_vec()
@@ -534,7 +629,9 @@ pub fn verify_hybrid_index(index: &[u8], sig: &[u8], vk_bytes: &[u8]) -> Result<
     };
     let hsig = HybridSignature::from_bytes(&sig_bytes).map_err(|_| Error::BadSignature)?;
     vk.verify(HYBRID_INDEX_DOMAIN, index, &hsig).map_err(|_| Error::BadSignature)?;
-    Index::parse(index)
+    let parsed = Index::parse(index)?;
+    verify_channel(&parsed, expected_channel)?;
+    Ok(parsed)
 }
 
 /// Verifies a 2-tier root-delegated update: first checks that the pinned offline
@@ -548,13 +645,34 @@ pub fn verify_root_delegated_index(
     delegation_sig: &[u8],
     root_vk_bytes: &[u8],
 ) -> Result<Index, Error> {
+    verify_root_delegated_index_checked(index, hsig, release_vk, delegation_sig, root_vk_bytes, None, &[])
+}
+
+/// Like [`verify_root_delegated_index`], enforcing optional channel binding and key revocation list.
+#[cfg(feature = "hybrid-ota")]
+pub fn verify_root_delegated_index_checked(
+    index: &[u8],
+    hsig: &[u8],
+    release_vk: &[u8],
+    delegation_sig: &[u8],
+    root_vk_bytes: &[u8],
+    expected_channel: Option<&str>,
+    revoked: &[&str],
+) -> Result<Index, Error> {
     use sex_crypt::hybrid::{RootSignature, RootVerifyKey, HYBRID_VK_LEN, ROOT_SIG_LEN};
+    if is_key_revoked(Some("root"), root_vk_bytes, revoked) {
+        return Err(Error::BadSignature);
+    }
     let root_vk = RootVerifyKey::from_bytes(root_vk_bytes).map_err(|_| Error::BadSignature)?;
+    let key_id_hint = extract_key_id(release_vk);
     let rel_bytes = if release_vk.len() == HYBRID_VK_LEN {
         release_vk.to_vec()
     } else {
         unhex_vec(release_vk).ok_or(Error::BadSignature)?
     };
+    if is_key_revoked(key_id_hint.or(Some("release-hybrid")), &rel_bytes, revoked) {
+        return Err(Error::BadSignature);
+    }
     let del_bytes = if delegation_sig.len() == ROOT_SIG_LEN {
         delegation_sig.to_vec()
     } else {
@@ -564,7 +682,7 @@ pub fn verify_root_delegated_index(
     root_vk
         .verify(ROOT_DELEGATION_DOMAIN, &rel_bytes, &del_sig)
         .map_err(|_| Error::BadSignature)?;
-    verify_hybrid_index(index, hsig, &rel_bytes)
+    verify_hybrid_index_checked(index, hsig, &rel_bytes, expected_channel, revoked)
 }
 
 /// One signer's entry in an M-of-N [`QuorumManifest`] (`sexos-update.quorum`).
@@ -672,12 +790,8 @@ pub fn verify_quorum_index(
         .max(quorum.threshold)
         .max(1);
 
+    verify_channel(&idx, expected_channel)?;
     if let Some(exp_ch) = expected_channel {
-        if let Some(ref mf_ch) = idx.channel {
-            if !mf_ch.eq_ignore_ascii_case(exp_ch) {
-                return Err(Error::BadSignature);
-            }
-        }
         if let Some(ref q_ch) = quorum.channel {
             if !q_ch.eq_ignore_ascii_case(exp_ch) {
                 return Err(Error::BadSignature);
@@ -686,7 +800,12 @@ pub fn verify_quorum_index(
     }
 
     let root_vk = match root_vk_bytes {
-        Some(b) => Some(RootVerifyKey::from_bytes(b).map_err(|_| Error::BadSignature)?),
+        Some(b) => {
+            if is_key_revoked(Some("root"), b, revoked_key_ids) {
+                return Err(Error::BadSignature);
+            }
+            Some(RootVerifyKey::from_bytes(b).map_err(|_| Error::BadSignature)?)
+        }
         None => None,
     };
 
@@ -703,7 +822,7 @@ pub fn verify_quorum_index(
         if !seen.insert(entry.key_id.as_str()) {
             return Err(Error::BadSignature);
         }
-        if revoked_key_ids.iter().any(|r| *r == entry.key_id) {
+        if is_key_revoked(Some(&entry.key_id), &[], revoked_key_ids) {
             return Err(Error::BadSignature);
         }
 
@@ -714,6 +833,9 @@ pub fn verify_quorum_index(
                 return Err(Error::BadSignature);
             }
             let rel_bytes = unhex_vec(vk_hex.as_bytes()).ok_or(Error::BadSignature)?;
+            if is_key_revoked(Some(&entry.key_id), &rel_bytes, revoked_key_ids) {
+                return Err(Error::BadSignature);
+            }
             let rel_vk = HybridVerifyKey::from_bytes(&rel_bytes).map_err(|_| Error::BadSignature)?;
             let del_bytes = unhex_vec(del_hex.as_bytes()).ok_or(Error::BadSignature)?;
             let root_sig = RootSignature::from_bytes(&del_bytes).map_err(|_| Error::BadSignature)?;
@@ -735,6 +857,9 @@ pub fn verify_quorum_index(
                 .map_err(|_| Error::BadSignature)?;
             approved.push(entry.key_id.clone());
         } else if let Some((_, raw_vk)) = trusted_keys.iter().find(|(id, _)| *id == entry.key_id) {
+            if is_key_revoked(Some(&entry.key_id), raw_vk, revoked_key_ids) {
+                return Err(Error::BadSignature);
+            }
             if raw_vk.len() == 32 && sig_bytes.len() == 64 {
                 let pk: [u8; 32] = (*raw_vk).try_into().unwrap();
                 let sig: [u8; 64] = sig_bytes.try_into().unwrap();
@@ -942,11 +1067,24 @@ pub fn verify_slot_fat_modules<I: BlockDev + ?Sized>(
 
 /// Verifies ESP `boot:///EFI/...` modules required by entry 1 and validates `/EFI/SEXOS/NVGSP.PAK`
 /// (`SEXNVFW` header + optional `nvgsp_sha256` / `nvgsp_bytes` from the signed index).
+/// When `staged_nvgsp_deferred` is true, a validated replacement `NVGSP.PAK` is pending commit
+/// via `before_menu` after slot verification succeeds, so the pre-commit ESP copy is not
+/// required to match the new `nvgsp_sha256` yet.
 pub fn verify_esp_firmware<D: BlockDev + ?Sized>(
     dev: &mut D,
     sys: &System,
     image_cfg: &str,
     index: &Index,
+) -> Result<(), Error> {
+    verify_esp_firmware_inner(dev, sys, image_cfg, index, false)
+}
+
+fn verify_esp_firmware_inner<D: BlockDev + ?Sized>(
+    dev: &mut D,
+    sys: &System,
+    image_cfg: &str,
+    index: &Index,
+    staged_nvgsp_deferred: bool,
 ) -> Result<(), Error> {
     let entry1_esp = esp_files(image_cfg.as_bytes(), 1);
     let mut esp = Window::new(dev, sys.esp.first, sys.esp.sectors)?;
@@ -956,6 +1094,9 @@ pub fn verify_esp_firmware<D: BlockDev + ?Sized>(
         if e.is_dir || e.size == 0 {
             return Err(Error::BundleInconsistent);
         }
+    }
+    if staged_nvgsp_deferred {
+        return Ok(());
     }
     let nvgsp_path = "/EFI/SEXOS/NVGSP.PAK";
     match esp_fat.find(&mut esp, nvgsp_path) {
@@ -1006,10 +1147,25 @@ pub fn verify_staged_bundle<D: BlockDev + ?Sized, I: BlockDev + ?Sized>(
 /// written. Until the menu's last write the running system's menu is untouched, so a
 /// failure anywhere before leaves every start as it was.
 pub fn apply<D: BlockDev + ?Sized, I: BlockDev + ?Sized>(dev: &mut D, sys: &System, booted: Guid, index: &Index, image: &mut I, progress: &mut dyn FnMut(&str)) -> Result<Slot, Error> {
+    apply_with_hooks(dev, sys, booted, index, image, progress, false, &mut |_, _| Ok(()))
+}
+
+/// Like [`apply`], running `before_menu(dev, sys)` only after the standby slot has been
+/// written, read back, hash-verified, and bundle-verified (just before `LIMINE.CFG` commits).
+pub fn apply_with_hooks<D: BlockDev + ?Sized, I: BlockDev + ?Sized>(
+    dev: &mut D,
+    sys: &System,
+    booted: Guid,
+    index: &Index,
+    image: &mut I,
+    progress: &mut dyn FnMut(&str),
+    staged_nvgsp_deferred: bool,
+    before_menu: &mut dyn FnMut(&mut D, &System) -> Result<(), Error>,
+) -> Result<Slot, Error> {
     let running = sys.slot_of(booted).ok_or(Error::Unsupported)?;
     let old = sys.read_menu(dev)?;
     let st = State::parse(&old)?;
-    if index.version <= st.version || index.effective_epoch() <= st.effective_epoch() {
+    if index.version <= st.version || index.effective_epoch() < st.effective_epoch() {
         return Err(Error::Older);
     }
     // The menu already starts the other slot next: overwriting it now could leave the
@@ -1026,7 +1182,8 @@ pub fn apply<D: BlockDev + ?Sized, I: BlockDev + ?Sized>(dev: &mut D, sys: &Syst
         let img = Fat::open(image)?;
         String::from_utf8(img.read_file(image, "/limine.cfg")?).map_err(|_| Error::Corrupt)?
     };
-    verify_staged_bundle(dev, sys, image, &cfg, index)?;
+    verify_slot_fat_modules(image, &cfg)?;
+    verify_esp_firmware_inner(dev, sys, &cfg, index, staged_nvgsp_deferred)?;
     let mut menu = update_menu(&old, &cfg, (target, guid), booted, index.version)?;
     if index.effective_epoch() > st.effective_epoch() {
         let mut new_st = State::parse(&menu)?;
@@ -1044,6 +1201,7 @@ pub fn apply<D: BlockDev + ?Sized, I: BlockDev + ?Sized>(dev: &mut D, sys: &Syst
     }
     progress("reading the slot back");
     if !hash_all(dev, extent.first, index.bytes)?.matches(index) { return Err(Error::Io); }
+    before_menu(dev, sys)?;
     progress("pointing the boot menu at it");
     sys.write_menu(dev, &menu)?;
     Ok(target)
@@ -1064,7 +1222,7 @@ pub fn apply_delta_plan<D: BlockDev + ?Sized>(
     plan: &patchwork::ota_delta_server::DeltaChunkPlan,
     progress: &mut dyn FnMut(&str),
 ) -> Result<Slot, Error> {
-    apply_delta_plan_checked(dev, sys, booted, index, plan, progress, &mut |_, _, _| Ok(()))
+    apply_delta_plan_with_hooks(dev, sys, booted, index, plan, progress, false, &mut |_, _, _| Ok(()), &mut |_, _| Ok(()))
 }
 
 /// Like [`apply_delta_plan`], with a caller-supplied pre-menu validation hook over
@@ -1079,12 +1237,29 @@ pub fn apply_delta_plan_checked<D: BlockDev + ?Sized>(
     progress: &mut dyn FnMut(&str),
     post_verify: &mut dyn FnMut(&mut D, u64, u64) -> Result<(), Error>,
 ) -> Result<Slot, Error> {
+    apply_delta_plan_with_hooks(dev, sys, booted, index, plan, progress, false, post_verify, &mut |_, _| Ok(()))
+}
+
+/// Like [`apply_delta_plan_checked`], adding `before_menu(dev, sys)` after all slot & bundle
+/// checks succeed (so staged ESP firmware like `NVGSP.PAK` is never written before slot validation).
+#[cfg(feature = "hybrid-ota")]
+pub fn apply_delta_plan_with_hooks<D: BlockDev + ?Sized>(
+    dev: &mut D,
+    sys: &System,
+    booted: Guid,
+    index: &Index,
+    plan: &patchwork::ota_delta_server::DeltaChunkPlan,
+    progress: &mut dyn FnMut(&str),
+    staged_nvgsp_deferred: bool,
+    post_verify: &mut dyn FnMut(&mut D, u64, u64) -> Result<(), Error>,
+    before_menu: &mut dyn FnMut(&mut D, &System) -> Result<(), Error>,
+) -> Result<Slot, Error> {
     use patchwork::ota_delta_server::{constant_time_eq, sha256, DeltaChunk};
 
     let running = sys.slot_of(booted).ok_or(Error::Unsupported)?;
     let old = sys.read_menu(dev)?;
     let st = State::parse(&old)?;
-    if index.version <= st.version || index.effective_epoch() <= st.effective_epoch() {
+    if index.version <= st.version || index.effective_epoch() < st.effective_epoch() {
         return Err(Error::Older);
     }
     if st.trial == Trial::Pending {
@@ -1231,7 +1406,8 @@ pub fn apply_delta_plan_checked<D: BlockDev + ?Sized>(
         verify_slot_fat_modules(&mut slot_win, &cfg_str)?;
         cfg_str
     };
-    verify_esp_firmware(dev, sys, &cfg, index)?;
+    verify_esp_firmware_inner(dev, sys, &cfg, index, staged_nvgsp_deferred)?;
+    before_menu(dev, sys)?;
 
     let menu = update_menu(&old, &cfg, (target, dst_guid), booted, index.version)?;
     progress("pointing the boot menu at it");
