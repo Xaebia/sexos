@@ -14,6 +14,13 @@ fn main() -> Result<(), Box<dyn error::Error>> {
     // SexOS: an ordinary program's 8 MiB stack, as on Linux (apps/rg/build.rs).
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("hermit") {
         println!("cargo:rustc-link-arg-bins=-zstack-size=8388608");
+        // SexOS: the image build relinks at another layout when the program holds a
+        // refused instruction (SEX_LAYOUT_SEED); without this every seed links the same.
+        println!("cargo:rerun-if-env-changed=SEX_LAYOUT_SEED");
+        if let Some(seed) = std::env::var("SEX_LAYOUT_SEED").ok().filter(|s| !s.is_empty() && s != "0") {
+            println!("cargo:rustc-link-arg-bins=--shuffle-sections=.rodata*={seed}");
+            println!("cargo:rustc-link-arg-bins=--shuffle-sections=.text*={seed}");
+        }
     }
     let out_dir = env::var_os("OUT_DIR").expect("No OUT_DIR variable.");
     // SexOS: the package is apps/tokei; languages.json and the template are here in the
