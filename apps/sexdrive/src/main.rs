@@ -1310,6 +1310,25 @@ fn probe_layout() {
     unsafe { LENS = lens; }
     let (kind, base, sectors) = layout_parts(lens);
     sex_pdx::serial_record!("[sexdrive.disk.layout] kind={} base={} sectors={} disk={}", kind, base, sectors, disk_sectors());
+    if matches!(lens, Lens::Store { .. }) && !raid::writes_refused() {
+        early_boot_update_tick();
+    }
+}
+
+fn early_boot_update_tick() {
+    let Ok(view) = sex_pdx::memory_region_view(sex_pdx::fs::BOOT_FACTS_SLOT, 0, 4096, QUERY_VIEW | READ) else { return };
+    let facts = unsafe { core::slice::from_raw_parts(view.virtual_address as *const u8, 96) };
+    if let Ok(Some(next)) = sex_disk::update::tick_early_boot_from_facts(&mut RawDisk, facts) {
+        let flushed = nvme_flush() == 0;
+        sex_pdx::serial_record!(
+            "[sexdrive.update.early_boot] slot={:?} trial={:?} attempts={} default_entry={} flushed={}",
+            next.current,
+            next.trial,
+            next.attempts,
+            next.default_entry(),
+            flushed as u8
+        );
+    }
 }
 
 fn layout_parts(lens: Lens) -> (&'static str, u64, u64) {
@@ -1325,17 +1344,32 @@ fn layout_parts(lens: Lens) -> (&'static str, u64, u64) {
     }
 }
 
-/// Reads whole sectors for the probe through the ordinary read path.
+/// Reads and writes whole sectors for layout probe and pre-Files early-boot update ticks.
 struct RawDisk;
 impl sex_disk::BlockDev for RawDisk {
     fn sectors(&self) -> u64 { disk_sectors() }
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), sex_disk::Error> {
-        unsafe { RAW = true; }
-        let status = nvme_read_into_mapped_va(lba * NVME_LBA_BYTES, buf.len() as u64, buf.as_mut_ptr() as u64, 0);
-        unsafe { RAW = false; }
-        if status == 0 { Ok(()) } else { Err(sex_disk::Error::Io) }
+        const STEP: usize = 4096;
+        for (i, chunk) in buf.chunks_mut(STEP).enumerate() {
+            let byte_off = lba.checked_mul(NVME_LBA_BYTES).and_then(|b| b.checked_add((i * STEP) as u64)).ok_or(sex_disk::Error::Invalid)?;
+            unsafe { RAW = true; }
+            let status = nvme_read_into_mapped_va(byte_off, chunk.len() as u64, chunk.as_mut_ptr() as u64, 0);
+            unsafe { RAW = false; }
+            if status != 0 { return Err(sex_disk::Error::Io); }
+        }
+        Ok(())
     }
-    fn write(&mut self, _: u64, _: &[u8]) -> Result<(), sex_disk::Error> { Err(sex_disk::Error::Io) }
+    fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), sex_disk::Error> {
+        const STEP: usize = 4096;
+        for (i, chunk) in buf.chunks(STEP).enumerate() {
+            let byte_off = lba.checked_mul(NVME_LBA_BYTES).and_then(|b| b.checked_add((i * STEP) as u64)).ok_or(sex_disk::Error::Invalid)?;
+            unsafe { RAW = true; }
+            let status = nvme_write_one_block(byte_off, chunk.len() as u64, chunk.as_ptr() as u64);
+            unsafe { RAW = false; }
+            if status != 0 { return Err(sex_disk::Error::Io); }
+        }
+        Ok(())
+    }
 }
 
 /// BLOCK_LAYOUT's reply: kind in the low byte, the whole disk's sectors above it.

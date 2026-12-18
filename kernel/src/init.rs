@@ -339,7 +339,7 @@ pub fn init() {
     // Denim's store grows with what it holds.
     crate::service_memory::reserve(denim_id);
     crate::boot_memory::init_boot_image(sexfiles_id);
-    crate::boot_memory::init_boot_facts(sexfiles_id);
+    crate::boot_memory::init_boot_facts(sexfiles_id, sexdrive_id);
     crate::boot_memory::init_web_regions(sexnet_id);
     crate::program_tenancy::claim_regions();
     // The network service parses the internet, so it is the one most likely to fall over.
