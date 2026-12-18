@@ -142,8 +142,26 @@ impl Kind {
 /// The BOOT services by domain id (1-based), as BOOT spawns them.
 pub const SERVICE_NAMES: [&str; 15] = ["Display", "Drive", "Shell", "Input", "USB", "Bar", "Linen",
     "Store", "Quil", "Bell", "Files", "Spindle", "Network", "Pager", "Browser"];
+/// Optional BOOT services spawned at protection domains `50..=55`.
+pub const OPTIONAL_SERVICE_NAMES: [&str; 6] = [
+    "sexacpi", "denim", "cufflinks", "sexgpu-nv", "saddle", "sexuvc",
+];
 pub fn domain_name(pd: u32) -> &'static str {
-    match pd { 1..=15 => SERVICE_NAMES[pd as usize - 1], _ => "program" }
+    match pd {
+        1..=15 => SERVICE_NAMES[pd as usize - 1],
+        50..=55 => OPTIONAL_SERVICE_NAMES[pd as usize - 50],
+        _ => "program",
+    }
+}
+/// Looks up a BOOT service PD (`1..=15` or `50..=55`) by name or short alias.
+pub fn service_pd(name: &str) -> Option<u32> {
+    if let Some(i) = SERVICE_NAMES.iter().position(|n| n.eq_ignore_ascii_case(name)) {
+        return Some(i as u32 + 1);
+    }
+    if let Some(i) = OPTIONAL_SERVICE_NAMES.iter().position(|n| n.eq_ignore_ascii_case(name)) {
+        return Some(i as u32 + 50);
+    }
+    server_pd_by_name(name)
 }
 
 /// Field offsets in a record.
@@ -489,5 +507,22 @@ mod pushfile_tests {
         assert!(parse_pushfile_header("SEXOS-PUSHFILE /a 16777217 abcd").is_none());
         assert!(parse_pushfile_header("SEXOS-PUSHFILE /a 10 nothex").is_none());
         assert!(parse_pushfile_header("SEXOS-PUSHFILE /a\x01b 10 abcd").is_none());
+    }
+
+    #[test]
+    fn service_names_cover_pds_1_to_15_and_50_to_55() {
+        assert_eq!(domain_name(1), "Display");
+        assert_eq!(domain_name(15), "Browser");
+        assert_eq!(domain_name(50), "sexacpi");
+        assert_eq!(domain_name(51), "denim");
+        assert_eq!(domain_name(52), "cufflinks");
+        assert_eq!(domain_name(53), "sexgpu-nv");
+        assert_eq!(domain_name(54), "saddle");
+        assert_eq!(domain_name(55), "sexuvc");
+        assert_eq!(domain_name(41), "program");
+        assert_eq!(service_pd("sexacpi"), Some(50));
+        assert_eq!(service_pd("SADDLE"), Some(54));
+        assert_eq!(service_pd("sexuvc"), Some(55));
+        assert_eq!(service_pd("network"), Some(13));
     }
 }

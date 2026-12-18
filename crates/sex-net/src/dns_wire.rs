@@ -4,12 +4,12 @@
 //! Supported replies bind one case-insensitive canonical A/IN question, at most
 //! 32 answer records and 16 combined authority/additional records. Bounded
 //! registered-boundary backward compression and up to four CNAME links are
-//! supported. Extra sections accept only IN A/CNAME/NS/SOA/AAAA with known RDATA
-//! structure; they never supply the selected address. No EDNS, TCP fallback,
-//! DNSSEC/authenticity, caching or endpoint authority is established.
+//! supported. Extra sections accept IN A/CNAME/NS/SOA/AAAA with known RDATA
+//! structure and skip EDNS0 OPT (type 41) records; they never supply the selected address.
 //! UDP source/destination endpoint binding belongs to the private transport job.
 
 pub const MAX_BYTES: usize = 512;
+pub const TCP_MAX_BYTES: usize = 4096;
 /// Big sites answer with an alias and many addresses (a CNAME and 9 A records
 /// for www.youtube-nocookie.com); a 512-byte reply holds at most about 30.
 pub const MAX_ANSWERS: usize = 32;
@@ -24,6 +24,7 @@ pub struct Answer { pub address: [u8; 4], pub ttl: u32 }
 pub struct Found { pub kind: u16, pub address: [u8; 16], pub ttl: u32 }
 pub const A: u16 = 1;
 pub const AAAA: u16 = 28;
+pub const OPT: u16 = 41;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -99,7 +100,7 @@ const MAX_EXTRA: usize = 16;
 const MAX_RECORDS: usize = MAX_ANSWERS + MAX_EXTRA;
 const MAX_NAME: usize = 255;
 const MAX_HOPS: usize = 16;
-const MAX_CHAIN: usize = 4;
+const MAX_CHAIN: usize = 8;
 #[derive(Clone, Copy)]
 struct Name { bytes: [u8; MAX_NAME], length: usize }
 impl Name {
@@ -108,12 +109,14 @@ impl Name {
         self.bytes[..self.length] == other.bytes[..other.length]
     }
 }
-struct Boundaries([u8; MAX_BYTES / 8]);
+struct Boundaries([u8; TCP_MAX_BYTES / 8]);
 impl Boundaries {
     fn has(&self, offset: usize) -> bool {
-        offset < MAX_BYTES && self.0[offset / 8] & (1 << (offset % 8)) != 0
+        offset < TCP_MAX_BYTES && self.0[offset / 8] & (1 << (offset % 8)) != 0
     }
-    fn insert(&mut self, offset: usize) { self.0[offset / 8] |= 1 << (offset % 8); }
+    fn insert(&mut self, offset: usize) {
+        if offset < TCP_MAX_BYTES { self.0[offset / 8] |= 1 << (offset % 8); }
+    }
 }
 /// Decode into one reused scratch. Only boundaries of *completed* prior names
 /// are registered; field bytes, label payload and the current name are excluded.
@@ -179,7 +182,8 @@ fn read_record(bytes: &[u8], cursor: &mut usize, known: &mut Boundaries, answer:
     *cursor = name(bytes, owner, known, true, scratch)?;
     let fields = take(bytes, cursor, 10)?;
     let kind = u16::from_be_bytes([fields[0], fields[1]]);
-    if fields[2..4] != [0, 1] { return Err(Error::Unsupported); }
+    // RFC 6891 §6.1.2: EDNS0 OPT encodes UDP payload size in CLASS and extended RCODE/flags in TTL.
+    if kind != OPT && fields[2..4] != [0, 1] { return Err(Error::Unsupported); }
     let length = u16::from_be_bytes([fields[8], fields[9]]) as usize;
     let data = *cursor;
     let end = data.checked_add(length).ok_or(Error::Malformed)?;
@@ -196,10 +200,11 @@ fn read_record(bytes: &[u8], cursor: &mut usize, known: &mut Boundaries, answer:
             if next.checked_add(20) != Some(end) { return Err(Error::Malformed); }
         },
         28 if !answer || wanted == AAAA => if length != 16 { return Err(Error::Malformed); },
+        OPT if !answer => {},
         _ => return Err(Error::Unsupported),
     }
     *cursor = end;
-    Ok(Record { owner: owner as u16, data: data as u16, kind, ttl: ttl(&fields[4..8]) })
+    Ok(Record { owner: owner as u16, data: data as u16, kind, ttl: if kind == OPT { 0 } else { ttl(&fields[4..8]) } })
 }
 /// Check aliases across all accepted sections, including unrelated names. Each
 /// pair is visited once; duplicate CNAMEs may agree but cannot conflict or own
@@ -252,17 +257,28 @@ pub fn parse(expected_id: u16, response: &[u8]) -> Result<Option<Answer>, Error>
 pub fn parse_name(expected_id: u16, wanted: &[u8], response: &[u8]) -> Result<Option<Answer>, Error> {
     Ok(parse_type(expected_id, wanted, A, response)?.map(|f| Answer { address: [f.address[0], f.address[1], f.address[2], f.address[3]], ttl: f.ttl }))
 }
+/// True when the DNS header carries the `TC` (truncation) flag (`flags & 0x0200 != 0`).
+pub fn has_tc_flag(response: &[u8]) -> bool {
+    response.len() >= 12 && (u16::from_be_bytes([response[2], response[3]]) & 0x0200) != 0
+}
 /// The same strict parse for a `query_type` question of `kind`: its answer's address.
 pub fn parse_type(expected_id: u16, wanted: &[u8], kind: u16, response: &[u8]) -> Result<Option<Found>, Error> {
+    parse_type_limit(expected_id, wanted, kind, response, MAX_BYTES)
+}
+/// Strict parse for TCP/DoT/DoH DNS messages up to [`TCP_MAX_BYTES`] (4096 bytes).
+pub fn parse_type_tcp(expected_id: u16, wanted: &[u8], kind: u16, response: &[u8]) -> Result<Option<Found>, Error> {
+    parse_type_limit(expected_id, wanted, kind, response, TCP_MAX_BYTES)
+}
+fn parse_type_limit(expected_id: u16, wanted: &[u8], kind: u16, response: &[u8], max_bytes: usize) -> Result<Option<Found>, Error> {
     if kind != A && kind != AAAA { return Err(Error::Unsupported); }
     if expected_id == 0 { return Err(Error::InvalidId); }
-    if response.len() > MAX_BYTES { return Err(Error::Oversized); }
+    if response.len() > max_bytes { return Err(Error::Oversized); }
     if response.len() < 12 { return Err(Error::Truncated); }
     let id = u16_at(response, 0)?;
     if id == 0 { return Err(Error::InvalidId); }
     if id != expected_id { return Ok(None); }
     if u16_at(response, 4)? != 1 { return Err(Error::Malformed); }
-    let mut known = Boundaries([0; MAX_BYTES / 8]);
+    let mut known = Boundaries([0; TCP_MAX_BYTES / 8]);
     let mut current = Name::new();
     let mut scratch = Name::new();
     let mut cursor = name(response, 12, &mut known, true, &mut current)?;
@@ -500,9 +516,9 @@ mod tests {
             else {assert_eq!(parse(ID,&packet),Err(Error::Malformed));}
         }
     }
-    #[test] fn cname_four_links_are_accepted_fifth_and_cycles_are_rejected() {
-        assert_eq!(parse(ID,&chain(4)),Ok(Some(Answer{address:ADDRESS,ttl:47})));
-        assert_eq!(parse(ID,&chain(5)),Err(Error::Unsupported));
+    #[test] fn cname_eight_links_are_accepted_ninth_and_cycles_are_rejected() {
+        assert_eq!(parse(ID,&chain(8)),Ok(Some(Answer{address:ADDRESS,ttl:43})));
+        assert_eq!(parse(ID,&chain(9)),Err(Error::Unsupported));
         let mut packet=response();rr(&mut packet,0,NAME,5,&pointer(12),60);
         assert_eq!(parse(ID,&packet),Err(Error::Malformed));
         let mut packet=response();rr(&mut packet,0,NAME,5,&wire("alias.sexos.test"),60);rr(&mut packet,0,&wire("alias.sexos.test"),5,NAME,60);
@@ -545,8 +561,39 @@ mod tests {
         rr(&mut packet,2,&ns,28,&[0;16],60);rr(&mut packet,2,&ns,1,&[192,0,2,1],60);
         assert_eq!(parse(ID,&packet),Ok(Some(Answer{address:ADDRESS,ttl:60})));
         for cut in 0..packet.len() {assert!(parse(ID,&packet[..cut]).is_err(),"cut={cut}");}
-        let mut unsupported=valid(true);rr(&mut unsupported,2,&[0],41,&[],0);
+        let mut unsupported=valid(true);rr(&mut unsupported,2,&[0],99,&[],0);
         assert_eq!(parse(ID,&unsupported),Err(Error::Unsupported));
+    }
+    #[test] fn edns0_opt_record_is_accepted_and_skipped() {
+        let mut packet = valid(true);
+        // Append EDNS0 OPT (type 41) in additional section with UDP payload size 4096 (0x1000) and option RDATA.
+        packet[11] = 1; // ARCOUNT = 1
+        packet.push(0); // root name
+        packet.extend_from_slice(&41u16.to_be_bytes()); // TYPE = OPT
+        packet.extend_from_slice(&4096u16.to_be_bytes()); // CLASS = UDP payload size
+        packet.extend_from_slice(&0x0000_8000u32.to_be_bytes()); // extended RCODE/flags (DO bit)
+        packet.extend_from_slice(&4u16.to_be_bytes()); // RDLEN = 4
+        packet.extend_from_slice(&[0x00, 0x0a, 0x00, 0x00]); // opaque EDNS option
+        assert_eq!(parse(ID, &packet), Ok(Some(Answer { address: ADDRESS, ttl: 60 })));
+    }
+    #[test] fn parse_type_tcp_accepts_large_responses_up_to_4096() {
+        let mut packet = valid(true);
+        for n in 1..=30u8 { append_a(&mut packet, true, [192, 0, 2, n], 120); }
+        // Pad with an EDNS0 OPT record containing large opaque payload so total exceeds 512 bytes.
+        packet[11] = 1;
+        packet.push(0);
+        packet.extend_from_slice(&41u16.to_be_bytes());
+        packet.extend_from_slice(&4096u16.to_be_bytes());
+        packet.extend_from_slice(&0u32.to_be_bytes());
+        packet.extend_from_slice(&300u16.to_be_bytes());
+        packet.extend(core::iter::repeat_n(0xAAu8, 300));
+        assert!(packet.len() > MAX_BYTES && packet.len() <= TCP_MAX_BYTES);
+        assert_eq!(parse_type(ID, NAME, A, &packet), Err(Error::Oversized));
+        let found = parse_type_tcp(ID, NAME, A, &packet).unwrap().unwrap();
+        assert_eq!(found.address[..4], ADDRESS);
+        let mut too_big = valid(true);
+        too_big.resize(TCP_MAX_BYTES + 1, 0);
+        assert_eq!(parse_type_tcp(ID, NAME, A, &too_big), Err(Error::Oversized));
     }
     #[test] fn malformed_late_auxiliary_rdata_and_cname_extent_cannot_return_earlier_a() {
         for (kind,data) in [(2,&[0xC0][..]),(6,&[0,0,0][..]),(28,&[0;15][..]),(5,&[0,0][..])] {
