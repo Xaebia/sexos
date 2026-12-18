@@ -2057,9 +2057,9 @@ fn render_home_encryption_card(
     draw_candy_badge(buf, w, h, x + 16, y + 34, 128, 20, badge_col, pal);
     draw_sans_bold(buf, w, h, g, x + 24, y + 37, 114, 10, badge_lbl, badge_ink);
     let desc: &[u8] = match gui.account.home_state {
-        2 => b"/.home.sexcrypt is active and mounted.",
-        1 => b"/.home.sexcrypt is sealed until unlocked.",
-        _ => b"Encrypt /home with AES-XTS (8+ char passphrase).",
+        2 => b"/.home.sexcrypt is unlocked (Keyholder recovery escrow active).",
+        1 => b"/.home.sexcrypt is sealed (unlock or recover via 24-word backup).",
+        _ => b"Opt-in AES-XTS /home (requires confirmed & sealed backup).",
     };
     draw_sans_sm(buf, w, h, g, x + 154, y + 36, cw - 332, desc, pal.text_dim);
 

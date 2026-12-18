@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use sex_crypt::{
-    authorize_volume_caller, cost, header, header_with_entropy, rewrap, rewrap_with_entropy,
-    unlock, unlock_zeroizing, Cost, EntropySource, Error, Xts, HEADER, KEY,
+    authorize_volume_caller, cost, has_recovery_slot, header, header_with_entropy,
+    header_with_recovery_entropy, rewrap, rewrap_with_entropy, rewrap_with_recovery_entropy,
+    unlock, unlock_with_recovery_zeroizing, unlock_zeroizing, Cost, EntropySource, Error, Xts,
+    HEADER, KEY,
 };
 
 #[test]
@@ -173,4 +175,34 @@ fn test_xts_wipe_zeroes_key_schedule_and_caller_auth() {
         core::slice::from_raw_parts((&xts as *const Xts).cast::<u8>(), core::mem::size_of::<Xts>())
     };
     assert!(bytes.iter().all(|&b| b == 0), "Xts key schedule must be zeroed in RAM");
+}
+
+#[test]
+fn test_recovery_slot_unlock_rewrap_preservation_and_lost_passkey_reset() {
+    let fast_cost = Cost { memory_kib: 64, passes: 1, lanes: 1 };
+    let mut rng = MockEntropy { fail: false, seed: 19 };
+    let (hdr, master, rec_key) =
+        header_with_recovery_entropy(b"initial-passkey", fast_cost, &mut rng).unwrap();
+    assert!(has_recovery_slot(&hdr));
+    assert_eq!(&*unlock_zeroizing(&hdr, b"initial-passkey").unwrap(), &*master);
+    assert_eq!(&*unlock_with_recovery_zeroizing(&hdr, &*rec_key).unwrap(), &*master);
+    assert_eq!(
+        unlock_with_recovery_zeroizing(&hdr, &[0x99u8; 32]).unwrap_err(),
+        Error::WrongPassword
+    );
+
+    // Normal passkey rotation preserves the recovery slot intact.
+    let hdr_rotated =
+        rewrap_with_entropy(&hdr, b"initial-passkey", b"changed-passkey", &mut rng).unwrap();
+    assert!(has_recovery_slot(&hdr_rotated));
+    assert_eq!(&*unlock_zeroizing(&hdr_rotated, b"changed-passkey").unwrap(), &*master);
+    assert_eq!(&*unlock_with_recovery_zeroizing(&hdr_rotated, &*rec_key).unwrap(), &*master);
+
+    // Forgotten passkey recovery rewraps with a new passkey while keeping master key & recovery slot.
+    let hdr_recovered =
+        rewrap_with_recovery_entropy(&hdr_rotated, &*rec_key, b"recovered-passkey", &mut rng).unwrap();
+    assert!(has_recovery_slot(&hdr_recovered));
+    assert_eq!(unlock(&hdr_recovered, b"changed-passkey").unwrap_err(), Error::WrongPassword);
+    assert_eq!(&*unlock_zeroizing(&hdr_recovered, b"recovered-passkey").unwrap(), &*master);
+    assert_eq!(&*unlock_with_recovery_zeroizing(&hdr_recovered, &*rec_key).unwrap(), &*master);
 }

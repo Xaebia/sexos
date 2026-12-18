@@ -14,8 +14,9 @@ use crate::{Device, Error, Fs, Kind, Memory, BLOCK};
 use alloc::vec::Vec;
 use leeloo_keychain::volume_vault::{VaultError, VolumeVault};
 use sex_crypt::{
-    authorize_volume_caller, header_with_entropy, rewrap_with_entropy, unlock_zeroizing, Cost,
-    EntropySource, Error as CryptError, Xts, HEADER, MAGIC as CRYPT_MAGIC,
+    authorize_volume_caller, header_with_entropy, header_with_recovery_entropy, rewrap_with_entropy,
+    rewrap_with_recovery_entropy, unlock_with_recovery_zeroizing, unlock_zeroizing, Cost,
+    EntropySource, Error as CryptError, Xts, HEADER, MAGIC as CRYPT_MAGIC, RECOVERY_KEY_BYTES,
 };
 use shibari::{Knot, Owner};
 
@@ -198,6 +199,98 @@ impl<D: Device> EncryptedVolume<D> {
             let _ = vault.lock_volume(caller_pd, owner, knot);
         })?;
         Ok(Self { fs, knot, owner })
+    }
+
+    /// Formats a fresh passkey-bound encrypted `sexfs` volume with a hardware-entropy
+    /// `SEXRCOV1` recovery escrow slot, returning `(volume, recovery_key)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn format_encrypted_with_recovery(
+        mut inner: D,
+        passkey: &[u8],
+        cost: Cost,
+        rng: &mut dyn EntropySource,
+        vault: &mut VolumeVault,
+        caller_pd: u32,
+        owner: Owner,
+        label: &str,
+        mem: Memory<'static>,
+    ) -> Result<(Self, zeroize::Zeroizing<[u8; RECOVERY_KEY_BYTES]>), Error> {
+        check_volume_caller(caller_pd, true)?;
+        if inner.blocks() < 16 {
+            return Err(Error::NoSpace);
+        }
+        let (hdr, master, recovery_key) =
+            header_with_recovery_entropy(passkey, cost, rng).map_err(map_crypt_err)?;
+        let hdr_block: [u8; BLOCK] = hdr;
+        inner.write(0, &hdr_block).map_err(|_| Error::Io)?;
+        inner.flush().map_err(|_| Error::Io)?;
+        let knot = vault
+            .tie_volume_key(caller_pd, owner, label, master)
+            .map_err(map_vault_err)?;
+        let dev = vault
+            .with_volume_key(caller_pd, owner, knot, |k| EncryptedBlockDev {
+                inner,
+                xts: Xts::new(k),
+            })
+            .map_err(map_vault_err)?;
+        let mut fs = Fs::format(dev, mem).inspect_err(|_| {
+            let _ = vault.lock_volume(caller_pd, owner, knot);
+        })?;
+        fs.commit().inspect_err(|_| {
+            let _ = vault.lock_volume(caller_pd, owner, knot);
+        })?;
+        Ok((Self { fs, knot, owner }, recovery_key))
+    }
+
+    /// Unlocks an encrypted `sexfs` volume using its `SEXRCOV1` recovery key.
+    pub fn unlock_with_recovery(
+        mut inner: D,
+        recovery_key: &[u8],
+        vault: &mut VolumeVault,
+        caller_pd: u32,
+        owner: Owner,
+        label: &str,
+        mem: Memory<'static>,
+    ) -> Result<Self, Error> {
+        check_volume_caller(caller_pd, true)?;
+        if recovery_key.is_empty() {
+            return Err(Error::PermissionDenied);
+        }
+        let mut hdr = [0u8; HEADER];
+        inner.read(0, &mut hdr).map_err(|_| Error::Io)?;
+        let master = unlock_with_recovery_zeroizing(&hdr, recovery_key).map_err(map_crypt_err)?;
+        let knot = vault
+            .tie_volume_key(caller_pd, owner, label, master)
+            .map_err(map_vault_err)?;
+        let dev = vault
+            .with_volume_key(caller_pd, owner, knot, |k| EncryptedBlockDev {
+                inner,
+                xts: Xts::new(k),
+            })
+            .map_err(map_vault_err)?;
+        let fs = Fs::mount(dev, mem).inspect_err(|_| {
+            let _ = vault.lock_volume(caller_pd, owner, knot);
+        })?;
+        Ok(Self { fs, knot, owner })
+    }
+
+    /// Resets a lost passkey using the `SEXRCOV1` recovery key on a locked device
+    /// without touching encrypted volume data blocks.
+    pub fn recover_and_rewrap_passkey(
+        inner: &mut D,
+        recovery_key: &[u8],
+        new_passkey: &[u8],
+        rng: &mut dyn EntropySource,
+        caller_pd: u32,
+    ) -> Result<(), Error> {
+        check_volume_caller(caller_pd, true)?;
+        let mut hdr = [0u8; HEADER];
+        inner.read(0, &mut hdr).map_err(|_| Error::Io)?;
+        let next =
+            rewrap_with_recovery_entropy(&hdr, recovery_key, new_passkey, rng).map_err(map_crypt_err)?;
+        inner.write(0, &next).map_err(|_| Error::Io)?;
+        inner.flush().map_err(|_| Error::Io)?;
+        Ok(())
     }
 
     /// Rotates the wrapping passkey without re-encrypting volume data blocks.

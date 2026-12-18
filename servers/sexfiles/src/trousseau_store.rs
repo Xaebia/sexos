@@ -34,6 +34,12 @@ impl Disk for Own {
 }
 
 static mut TROUSSEAU: Trousseau = Trousseau::new();
+static mut VERIFIED_PHRASE_KEY: Option<[u8; 32]> = None;
+
+/// Consumes a verified 32-byte Trousseau key proved via `PHRASE_ACCESS` or `RESTORE`.
+pub fn take_verified_phrase_key() -> Option<[u8; 32]> {
+    unsafe { core::ptr::addr_of_mut!(VERIFIED_PHRASE_KEY).as_mut().and_then(|k| k.take()) }
+}
 
 /// Serves one request; the reply word, or None for a PUT_WORD (which gets none).
 pub fn handle(caller: u32, arg0: u64, arg1: u64) -> Option<u64> {
@@ -50,6 +56,16 @@ pub fn handle(caller: u32, arg0: u64, arg1: u64) -> Option<u64> {
     let mut own = Own { entropy, used: 0 };
     let word = unsafe { (*core::ptr::addr_of_mut!(TROUSSEAU)).serve(&mut own, settings, arg0, arg1) }?;
     let (status, value) = sex_config::trousseau::decode_reply(word).unwrap_or((0xFF, 0));
+    if settings && status == sex_config::trousseau::OK && matches!(verb, sex_config::trousseau::RESTORE | sex_config::trousseau::PHRASE_ACCESS) {
+        if let Some(mut raw) = own.read(sex_config::trousseau::KEY_PATH, 64) {
+            if raw.len() == 32 {
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&raw);
+                unsafe { VERIFIED_PHRASE_KEY = Some(k); }
+            }
+            for b in raw.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) }; }
+        }
+    }
     // Never the words or the access token: only what was asked and how it went.
     let shown = if matches!(verb, sex_config::trousseau::SEAL | sex_config::trousseau::RESTORE | sex_config::trousseau::STATE) { value } else { 0 };
     sex_pdx::serial_record!("[files.trousseau] caller={} verb={} status={} value={}", caller, verb, status, shown);

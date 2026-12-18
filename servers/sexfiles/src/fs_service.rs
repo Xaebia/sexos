@@ -1996,13 +1996,13 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         let (status, value) = crate::fs_disks::handle(fs, run, whole, &name, r, &mut region[w::PATH_BYTES..w::CACHE_AT]);
         return w::reply(r.seq, status, value);
     }
-    if matches!(r.kind, sex_pdx::home_lock::SETUP | sex_pdx::home_lock::UNLOCK | sex_pdx::home_lock::LOCK | sex_pdx::home_lock::STATE | sex_pdx::home_lock::CHANGE) {
+    if matches!(r.kind, sex_pdx::home_lock::SETUP | sex_pdx::home_lock::UNLOCK | sex_pdx::home_lock::LOCK | sex_pdx::home_lock::STATE | sex_pdx::home_lock::CHANGE | sex_pdx::home_lock::RECOVER) {
         // Only Spindle, Shell, a run holding the whole filesystem, or system Tatami Settings
-        // (for SETUP / STATE / CHANGE during OOBE and Accounts/Privacy).
+        // (for SETUP / STATE / CHANGE / RECOVER during OOBE and Accounts/Privacy).
         if let Some(k) = program {
             let b = unsafe { (*core::ptr::addr_of!(BINDINGS))[k] }.unwrap();
             let tatami_ok = is_settings(&b)
-                && matches!(r.kind, sex_pdx::home_lock::SETUP | sex_pdx::home_lock::STATE | sex_pdx::home_lock::CHANGE);
+                && matches!(r.kind, sex_pdx::home_lock::SETUP | sex_pdx::home_lock::STATE | sex_pdx::home_lock::CHANGE | sex_pdx::home_lock::RECOVER);
             if !tatami_ok && !b.args[..b.args_len].split(|c| *c == b' ').any(|t| t == b"@/") {
                 sex_pdx::serial_record!("[files.program.denied] target={} task={} bound={} kind={} why=home_needs_whole args={}", caller, b.task, b.task, r.kind, core::str::from_utf8(&b.args[..b.args_len]).unwrap_or("?"));
                 return w::reply(r.seq, w::DENIED, 0);
@@ -2757,7 +2757,11 @@ fn prepare(fs: *mut Fs<'static, Disk>, r: w::Request, path: &[u8], data: &mut [u
 /// bound it to, never a name the program claims; and the program came from the system
 /// (the disk program store or `/bin/NAME`), not another file with the same base name.
 pub fn is_collar_policy_path(p: &[u8]) -> bool {
-    p == b"/system/collar/grants" || p == b"/system/collar/rules" || p == b"/system/collar/diary"
+    p == b"/system/collar/grants"
+        || p == b"/system/collar/rules"
+        || p == b"/system/collar/diary"
+        || p == b"/system/home.recovery.escrow"
+        || w::saving::is_saving_of(p, b"/system/home.recovery.escrow")
 }
 
 pub fn is_choke_or_perm_path(p: &[u8]) -> bool {

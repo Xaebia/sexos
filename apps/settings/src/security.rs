@@ -44,6 +44,24 @@ pub const fn caller_is_keyholder_allowed(
     account_exists && (home_state == HOME_STATE_UNLOCKED || keyholder_verified)
 }
 
+/// Pure opt-in precondition check for encrypting `/home` from Settings (Round 0 Rule):
+/// Existing stores are NEVER auto-converted; opt-in from Settings requires `/home` to be
+/// currently unencrypted (`home_state == 0`) AND a verified sealed backup (`key && confirmed && sealed > 0`).
+pub const fn can_opt_in_home_encryption(
+    home_state: u32,
+    backup_key: bool,
+    backup_confirmed: bool,
+    backup_sealed: u64,
+) -> Result<(), &'static [u8]> {
+    if home_state != 0 {
+        return Err(b"/home is already encrypted.");
+    }
+    if !backup_key || !backup_confirmed || backup_sealed == 0 {
+        return Err(b"Create, confirm, and seal a backup first (Accounts -> Backup).");
+    }
+    Ok(())
+}
+
 pub const GRANT_RIGHTS: [(Right, &[u8]); 5] = [
     (Right::Network, b"network"),
     (Right::Disks, b"disks"),
@@ -422,6 +440,13 @@ mod tests {
         assert!(caller_is_keyholder_allowed(true, true, HOME_STATE_UNLOCKED, false));
         assert!(caller_is_keyholder_allowed(true, true, 0, true));
         assert!(!caller_is_keyholder_allowed(true, false, HOME_STATE_UNLOCKED, true));
+
+        // Settings /home encryption opt-in refuses without a verified & sealed backup.
+        assert!(can_opt_in_home_encryption(0, false, false, 0).is_err());
+        assert!(can_opt_in_home_encryption(0, true, false, 0).is_err());
+        assert!(can_opt_in_home_encryption(0, true, true, 0).is_err());
+        assert!(can_opt_in_home_encryption(1, true, true, 100).is_err());
+        assert_eq!(can_opt_in_home_encryption(0, true, true, 100), Ok(()));
 
         // Selected PDX args pack losslessly into 8 bytes for all GRANT_TARGETS.
         let (_a0, _a1, a2) = sec.selected_grant_args();
