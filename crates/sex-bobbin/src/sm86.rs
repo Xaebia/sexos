@@ -1340,11 +1340,19 @@ pub fn text(i: &Instr, pc: u64) -> String {
             alloc::format!("S2R {}, {name}", reg(d))
         }
         Op::Imad { d, a, b, c, signed } => {
-            // nvdisasm names a multiply by 2^n with no addend IMAD.SHL.
-            let shl = matches!(b, SrcR::Imm(k) if k.is_power_of_two() && k > 1) && c == RZ;
+            // nvdisasm names a multiply by 2^n with no addend IMAD.SHL,
+            // and a multiply by 1 with no addend IMAD.MOV.
+            let subop = if c == RZ {
+                match b {
+                    SrcR::Imm(1) => ".MOV",
+                    SrcR::Imm(k) if k.is_power_of_two() && k > 1 => ".SHL",
+                    _ => "",
+                }
+            } else {
+                ""
+            };
             alloc::format!(
-                "IMAD{}{} {}, {}, {}, {}",
-                if shl { ".SHL" } else { "" },
+                "IMAD{subop}{} {}, {}, {}, {}",
                 if signed { "" } else { ".U32" },
                 reg(d),
                 reg(a),

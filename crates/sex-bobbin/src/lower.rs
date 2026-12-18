@@ -733,6 +733,7 @@ impl Lower {
     fn shared_address(&mut self, base: u32, index: Opnd, stride: u32, offset: u32) -> (VReg, i32) {
         match index {
             Opnd::K(k) => (VRZ, (base + offset + stride * k) as i32),
+            Opnd::R(r) if stride == 1 => (r, (base + offset) as i32),
             Opnd::R(r) => {
                 let a = (self.val(1), 0);
                 self.emit(OpR::Imad { d: a, a: r, b: SrcR::Imm(stride), c: VRZ, signed: true });
@@ -2403,6 +2404,9 @@ fn fold_dyn_index(l: &mut Lower, old_idx: Opnd, old_stride: u32, new_r: VReg, ne
     match old_idx {
         Opnd::K(k) => {
             let base_b = k * old_stride;
+            if base_b == 0 && new_stride == 1 {
+                return Opnd::R(new_r);
+            }
             let d = (l.val(1), 0);
             if base_b == 0 {
                 l.emit(OpR::Imad { d, a: new_r, b: SrcR::Imm(new_stride), c: VRZ, signed: false });

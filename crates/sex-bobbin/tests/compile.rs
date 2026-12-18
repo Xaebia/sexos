@@ -261,6 +261,13 @@ fn zebra_v2_kernels_compile() {
         let bssy = kern.code.iter().filter(|i| matches!(i.op, sm86::Op::Bssy { .. })).count();
         let bsync = kern.code.iter().filter(|i| matches!(i.op, sm86::Op::Bsync { .. })).count();
         assert_eq!((bssy, bsync), (loops, loops), "{name}: one convergence barrier per loop");
+        assert!(
+            !kern.code.iter().any(|i| matches!(
+                i.op,
+                sm86::Op::Imad { b: sm86::SrcR::Imm(1), c: sm86::RZ, .. }
+            )),
+            "{name}: shared_address should not emit redundant IMAD * 1"
+        );
         save(name, kern);
     }
     assert_eq!((rms.shared_bytes, rms.barriers), (1024, 1));

@@ -21,8 +21,8 @@ use sex_satin::graphics::{
 use sex_satin::push::{self, Push};
 use sex_satin::root::Root;
 
-/// GPU VAS base for the single 16 MiB pinned scene loan (`4096 * 4096`).
-const BIND_VA: u64 = 0x0100_0000;
+/// GPU VAS base inside `sex-gpu-nv`'s `VA_USABLE_START` (`[0x1_2000_0000, 1 << 38)`).
+const BIND_VA: u64 = 0x1_2000_0000;
 const SCENE_PAGES: u64 = 4096;
 const SCENE_BYTES: u64 = SCENE_PAGES * 4096;
 
@@ -93,6 +93,16 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 fn stop(step: &str, why: &str) -> ! {
     sex_pdx::serial_record!("[bobbinscene] stopped step={} reason={}", step, why);
     sex_pdx::task_finish(2);
+}
+
+fn must<T, E: core::fmt::Debug>(step: &str, r: Result<T, E>) -> T {
+    match r {
+        Ok(v) => v,
+        Err(err) => {
+            sex_pdx::serial_record!("[bobbinscene] failed step={} err={:?}", step, err);
+            sex_pdx::task_finish(2);
+        }
+    }
 }
 
 fn call(c: v3::Call) -> Result<u64, &'static str> {
@@ -258,32 +268,38 @@ pub extern "C" fn _start() -> ! {
 
         // Build Pass 1: Compute Cull
         let mut cull_root = Root::default();
-        let _ = cull_root.set_buffer(0, BIND_VA + META_AT, (meta.len() * 4) as u32);
-        let _ = cull_root.set_buffer(1, BIND_VA + VIS_AT, (scene.draws.len() * 4) as u32);
-        let _ = cull_root.set_buffer(2, BIND_VA + VIS_CNT_AT, 4);
-        let _ = cull_root.set_push(0, &[scene.draws.len() as u32]);
+        must("cull_root.set_buffer(0)", cull_root.set_buffer(0, BIND_VA + META_AT, (meta.len() * 4) as u32));
+        must("cull_root.set_buffer(1)", cull_root.set_buffer(1, BIND_VA + VIS_AT, (scene.draws.len() * 4) as u32));
+        must("cull_root.set_buffer(2)", cull_root.set_buffer(2, BIND_VA + VIS_CNT_AT, 4));
+        must("cull_root.set_push", cull_root.set_push(0, &[scene.draws.len() as u32]));
         let mut pb1 = vec![0u32; 2048];
         let mut p1 = Push::new(&mut pb1);
-        let _ = push::compute_setup(
-            &mut p1,
-            &push::ComputeSetup {
-                local_memory: BIND_VA + LOCAL_AT,
-                local_memory_bytes: LOCAL_BYTES,
-                local_per_tpc: 0,
-                max_sm_count: MAX_SM_COUNT,
-            },
+        must(
+            "cull.compute_setup",
+            push::compute_setup(
+                &mut p1,
+                &push::ComputeSetup {
+                    local_memory: BIND_VA + LOCAL_AT,
+                    local_memory_bytes: LOCAL_BYTES,
+                    local_per_tpc: 0,
+                    max_sm_count: MAX_SM_COUNT,
+                },
+            ),
         );
-        let _ = dispatch::record(
-            &mut p1,
-            &shaders.cull,
-            &mut cull_root,
-            Slots {
-                program: BIND_VA + PROG_CULL_AT,
-                root: BIND_VA + ROOT_CULL_AT,
-                qmd: BIND_VA + QMD_CULL_AT,
-            },
-            [1, 1, 1],
-            Some((BIND_VA + FENCE_AT, 1)),
+        must(
+            "cull.dispatch",
+            dispatch::record(
+                &mut p1,
+                &shaders.cull,
+                &mut cull_root,
+                Slots {
+                    program: BIND_VA + PROG_CULL_AT,
+                    root: BIND_VA + ROOT_CULL_AT,
+                    qmd: BIND_VA + QMD_CULL_AT,
+                },
+                [1, 1, 1],
+                Some((BIND_VA + FENCE_AT, 1)),
+            ),
         );
         write_u32s(loan_cpu, ROOT_CULL_AT, &cull_root.0);
         write_u32s(loan_cpu, PUSH_CULL_AT, p1.words());
@@ -291,119 +307,146 @@ pub extern "C" fn _start() -> ! {
         // Build Pass 2: 0xC797 AMPERE_A 3D Scene Render
         let mut pb3d = vec![0u32; 2048];
         let mut p3 = Push::new(&mut pb3d);
-        let _ = graphics::init(&mut p3);
-        let _ = graphics::set_render_targets(
-            &mut p3,
-            Some(&ColorTarget {
-                va: BIND_VA + COLOR_AT,
-                width: WIDTH,
-                height: HEIGHT,
-                pitch: WIDTH * 4,
-                format: graphics::RGBA8_UNORM,
-            }),
-            Some(&DepthTarget {
-                va: BIND_VA + DEPTH_AT,
-                width: WIDTH,
-                height: HEIGHT,
-                format: graphics::Z32_FLOAT,
-            }),
+        must("3d.init", graphics::init(&mut p3));
+        must(
+            "3d.render_targets",
+            graphics::set_render_targets(
+                &mut p3,
+                Some(&ColorTarget {
+                    va: BIND_VA + COLOR_AT,
+                    width: WIDTH,
+                    height: HEIGHT,
+                    pitch: WIDTH * 4,
+                    format: graphics::RGBA8_UNORM,
+                }),
+                Some(&DepthTarget {
+                    va: BIND_VA + DEPTH_AT,
+                    width: WIDTH,
+                    height: HEIGHT,
+                    format: graphics::Z32_FLOAT,
+                }),
+            ),
         );
-        let _ = graphics::clear_surface(&mut p3, WIDTH, HEIGHT, Some(bg_color), Some(1.0));
-        let _ = graphics::set_viewport_and_scissor(
-            &mut p3,
-            &Viewport { x: 0.0, y: 0.0, width: WIDTH as f32, height: HEIGHT as f32, min_depth: 0.0, max_depth: 1.0 },
+        must("3d.clear", graphics::clear_surface(&mut p3, WIDTH, HEIGHT, Some(bg_color), Some(1.0)));
+        must(
+            "3d.viewport",
+            graphics::set_viewport_and_scissor(
+                &mut p3,
+                &Viewport { x: 0.0, y: 0.0, width: WIDTH as f32, height: HEIGHT as f32, min_depth: 0.0, max_depth: 1.0 },
+            ),
         );
-        let _ = graphics::set_raster_depth_blend(
-            &mut p3,
-            true,
-            true,
-            CompareOp::Less,
-            CullMode::Back,
-            FrontFace::CounterClockwise,
-            false,
+        must(
+            "3d.raster",
+            graphics::set_raster_depth_blend(
+                &mut p3,
+                true,
+                true,
+                CompareOp::Less,
+                CullMode::Back,
+                FrontFace::CounterClockwise,
+                false,
+            ),
         );
-        let _ = graphics::set_vertex_stream(
-            &mut p3,
-            0,
-            BIND_VA + VB_AT,
-            vbytes.len() as u32,
-            core::mem::size_of::<SceneVertex>() as u32,
-            false,
+        must(
+            "3d.vstream",
+            graphics::set_vertex_stream(
+                &mut p3,
+                0,
+                BIND_VA + VB_AT,
+                vbytes.len() as u32,
+                core::mem::size_of::<SceneVertex>() as u32,
+                false,
+            ),
         );
-        let _ = graphics::set_vertex_attributes(
-            &mut p3,
-            &[
-                VertexAttr { location: 0, stream: 0, offset: 0, components: 3 },
-                VertexAttr { location: 1, stream: 0, offset: 12, components: 3 },
-            ],
+        must(
+            "3d.vattrs",
+            graphics::set_vertex_attributes(
+                &mut p3,
+                &[
+                    VertexAttr { location: 0, stream: 0, offset: 0, components: 3 },
+                    VertexAttr { location: 1, stream: 0, offset: 12, components: 3 },
+                ],
+            ),
         );
-        let _ = graphics::set_index_buffer(
-            &mut p3,
-            BIND_VA + IB_AT,
-            (scene.indices.len() * 4) as u32,
-            IndexType::U32,
+        must(
+            "3d.ib",
+            graphics::set_index_buffer(
+                &mut p3,
+                BIND_VA + IB_AT,
+                (scene.indices.len() * 4) as u32,
+                IndexType::U32,
+            ),
         );
-        let _ = graphics::bind_shader(&mut p3, ShaderSlot::Vertex, BIND_VA + PROG_VS_AT, shaders.vertex.regs);
-        let _ = graphics::bind_shader(&mut p3, ShaderSlot::Fragment, BIND_VA + PROG_FS_AT, shaders.fragment.regs);
+        must("3d.bind_vs", graphics::bind_shader(&mut p3, ShaderSlot::Vertex, BIND_VA + PROG_VS_AT, shaders.vertex.regs));
+        must("3d.bind_fs", graphics::bind_shader(&mut p3, ShaderSlot::Fragment, BIND_VA + PROG_FS_AT, shaders.fragment.regs));
         for (i, draw) in scene.draws.iter().enumerate() {
             let mut r = Root::default();
-            let _ = r.set_push(
-                0,
-                &[
-                    draw.offset_xyz[0].to_bits(),
-                    draw.offset_xyz[1].to_bits(),
-                    draw.offset_xyz[2].to_bits(),
-                    draw.scale.to_bits(),
-                    draw.base_color[0].to_bits(),
-                    draw.base_color[1].to_bits(),
-                    draw.base_color[2].to_bits(),
-                    draw.base_color[3].to_bits(),
-                    draw.instance_step_x.to_bits(),
-                    1.45f32.to_bits(),
-                    (1.45f32 * WIDTH as f32 / HEIGHT as f32).to_bits(),
+            must(
+                "3d.draw_push",
+                r.set_push(
                     0,
-                    0.36f32.to_bits(),
-                    0.80f32.to_bits(),
-                    (-0.48f32).to_bits(),
-                    draw.alpha_cutout.to_bits(),
-                ],
+                    &[
+                        draw.offset_xyz[0].to_bits(),
+                        draw.offset_xyz[1].to_bits(),
+                        draw.offset_xyz[2].to_bits(),
+                        draw.scale.to_bits(),
+                        draw.base_color[0].to_bits(),
+                        draw.base_color[1].to_bits(),
+                        draw.base_color[2].to_bits(),
+                        draw.base_color[3].to_bits(),
+                        draw.instance_step_x.to_bits(),
+                        1.45f32.to_bits(),
+                        (1.45f32 * WIDTH as f32 / HEIGHT as f32).to_bits(),
+                        0,
+                        0.36f32.to_bits(),
+                        0.80f32.to_bits(),
+                        (-0.48f32).to_bits(),
+                        draw.alpha_cutout.to_bits(),
+                    ],
+                ),
             );
             let r_va = BIND_VA + ROOT_3D_BASE + (i as u64) * (abi::ROOT_SIZE as u64);
             write_u32s(loan_cpu, ROOT_3D_BASE + (i as u64) * (abi::ROOT_SIZE as u64), &r.0);
-            let _ = graphics::bind_root_cb(&mut p3, ShaderSlot::Vertex, r_va, abi::ROOT_SIZE);
-            let _ = graphics::bind_root_cb(&mut p3, ShaderSlot::Fragment, r_va, abi::ROOT_SIZE);
-            let _ = graphics::draw_indexed(
-                &mut p3,
-                PrimitiveTopology::Triangles,
-                draw.first_index,
-                draw.index_count,
-                draw.vertex_offset,
-                draw.instance_count,
-                0,
+            must("3d.bind_cb_vs", graphics::bind_root_cb(&mut p3, ShaderSlot::Vertex, r_va, abi::ROOT_SIZE));
+            must("3d.bind_cb_fs", graphics::bind_root_cb(&mut p3, ShaderSlot::Fragment, r_va, abi::ROOT_SIZE));
+            must(
+                "3d.draw",
+                graphics::draw_indexed(
+                    &mut p3,
+                    PrimitiveTopology::Triangles,
+                    draw.first_index,
+                    draw.index_count,
+                    draw.vertex_offset,
+                    draw.instance_count,
+                    0,
+                ),
             );
         }
-        let _ = graphics::release_fence(&mut p3, BIND_VA + FENCE_AT, 2);
+        must("3d.fence", graphics::release_fence(&mut p3, BIND_VA + FENCE_AT, 2));
         write_u32s(loan_cpu, PUSH_3D_AT, p3.words());
 
         // Build Pass 3: Compute Post-Process + Checksum
         let mut post_root = Root::default();
-        let _ = post_root.set_buffer(0, BIND_VA + COLOR_AT, (n_pixels * 4) as u32);
-        let _ = post_root.set_buffer(1, BIND_VA + POST_AT, (n_pixels * 4) as u32);
-        let _ = post_root.set_buffer(2, BIND_VA + CHK_AT, 8);
-        let _ = post_root.set_push(0, &[n_pixels as u32, bg_packed]);
+        must("post_root.set_buffer(0)", post_root.set_buffer(0, BIND_VA + COLOR_AT, (n_pixels * 4) as u32));
+        must("post_root.set_buffer(1)", post_root.set_buffer(1, BIND_VA + POST_AT, (n_pixels * 4) as u32));
+        must("post_root.set_buffer(2)", post_root.set_buffer(2, BIND_VA + CHK_AT, 8));
+        must("post_root.set_push", post_root.set_push(0, &[n_pixels as u32, bg_packed]));
         let mut pb_post = vec![0u32; 1024];
         let mut pp = Push::new(&mut pb_post);
-        let _ = dispatch::record(
-            &mut pp,
-            &shaders.post,
-            &mut post_root,
-            Slots {
-                program: BIND_VA + PROG_POST_AT,
-                root: BIND_VA + ROOT_POST_AT,
-                qmd: BIND_VA + QMD_POST_AT,
-            },
-            [(n_pixels as u32).div_ceil(32), 1, 1],
-            Some((BIND_VA + FENCE_AT, 3)),
+        must(
+            "post.dispatch",
+            dispatch::record(
+                &mut pp,
+                &shaders.post,
+                &mut post_root,
+                Slots {
+                    program: BIND_VA + PROG_POST_AT,
+                    root: BIND_VA + ROOT_POST_AT,
+                    qmd: BIND_VA + QMD_POST_AT,
+                },
+                [(n_pixels as u32).div_ceil(32), 1, 1],
+                Some((BIND_VA + FENCE_AT, 3)),
+            ),
         );
         write_u32s(loan_cpu, ROOT_POST_AT, &post_root.0);
         write_u32s(loan_cpu, PUSH_POST_AT, pp.words());
@@ -453,11 +496,14 @@ pub extern "C" fn _start() -> ! {
             fg_pixels,
             checksum
         );
+        if vis_verts == 0 || fg_pixels == 0 || checksum == 0 {
+            stop("verify", "zero_output");
+        }
     }
 
-    let _ = call(v3::Call::MemUnpin { epoch, object: obj });
-    let _ = call(v3::Call::CtxDestroy { context: ctx });
-    let _ = call(v3::Call::CtxDestroy { context: ctx_bind });
-    let _ = call(v3::Call::Close { epoch });
+    must("mem_unpin", call(v3::Call::MemUnpin { epoch, object: obj }));
+    must("ctx_destroy", call(v3::Call::CtxDestroy { context: ctx }));
+    must("ctx_bind_destroy", call(v3::Call::CtxDestroy { context: ctx_bind }));
+    must("close", call(v3::Call::Close { epoch }));
     sex_pdx::task_finish(0);
 }
