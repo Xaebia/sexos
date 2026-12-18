@@ -10,19 +10,27 @@
 //! flush commits that one too, so a power cut leaves both whole. Locking writes it out,
 //! forgets the key, and ends every grant into `/home`.
 //!
-//! The key lives in Files' memory while home is unlocked, as the plaintext it serves does:
-//! Files is the storage server that already sees every file, and the kernel never holds
-//! either.
+//! The key lives in Files' memory (sealed inside `Shibari` `VolumeVault`) while home is
+//! unlocked, as the plaintext it serves does: Files is the storage server that already sees
+//! every file, and the kernel never holds either. Unencrypted `/store` volumes coexist
+//! seamlessly with `/.home.sexcrypt` and full-volume encryption via
+//! `sexfs::crypt::{mount_store_coexist, migrate_unencrypted_to_encrypted}`.
 use crate::fs_service::Disk as FsDisk;
 use alloc::vec;
-use sex_crypt::{Cost, Xts, HEADER, KEY};
+use leeloo_keychain::volume_vault::VolumeVault;
+use sex_crypt::{Cost, HardwareEntropy, Xts, HEADER, KEY};
 use sex_pdx::fs as w;
 use sex_pdx::home_lock as h;
 use sexfs::{Device, Error, Fs, Memory, Slot, BLOCK};
+use shibari::{Knot, Owner};
 
 /// The system filesystem, lent for the length of one request on `/home`.
 static mut MAIN: *mut Fs<'static, FsDisk> = core::ptr::null_mut();
 static mut HOME: Option<Fs<'static, HomeDev>> = None;
+static mut VAULT: Option<VolumeVault> = None;
+static mut HOME_KNOT: Option<Knot> = None;
+const FILES_PD: u32 = 11;
+const FILES_OWNER: Owner = Owner(FILES_PD);
 /// Blocks the home filesystem keeps in memory.
 const CACHE: usize = 256;
 
@@ -82,21 +90,19 @@ fn memory(blocks: u64) -> Memory<'static> {
     }
 }
 
-/// Random bytes from the CPU (RDRAND), or None on a CPU without it.
+/// Fail-closed hardware entropy (`asm!` `rdseed`/`rdrand`, never timer-only).
 fn random(out: &mut [u8]) -> Option<()> {
-    let ecx = core::arch::x86_64::__cpuid(1).ecx;
-    if ecx & (1 << 30) == 0 { return None; }
-    for chunk in out.chunks_mut(8) {
-        let mut word = 0u64;
-        let mut ok = 0u8;
-        for _ in 0..32 {
-            unsafe { core::arch::asm!("rdrand {w}", "setc {c}", w = out(reg) word, c = out(reg_byte) ok, options(nomem, nostack)); }
-            if ok == 1 { break; }
-        }
-        if ok != 1 { return None; }
-        chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
+    sex_crypt::hardware_entropy(out).ok()
+}
+
+fn vault() -> Result<&'static mut VolumeVault, u8> {
+    let v = unsafe { &mut *core::ptr::addr_of_mut!(VAULT) };
+    if v.is_none() {
+        let mut salt = [0u8; 8];
+        random(&mut salt).ok_or(w::UNSUPPORTED)?;
+        *v = Some(VolumeVault::new(u64::from_le_bytes(salt), 4));
     }
-    Some(())
+    Ok(v.as_mut().unwrap())
 }
 
 /// Runs `f` with the system filesystem lent to home's device.
@@ -157,13 +163,7 @@ fn control_here(main: &mut Fs<'static, FsDisk>, kind: u8, mib: u64, secret: &[u8
         _ => Err(w::INVALID),
     }
 }
-/// The header, built on the heap: the key derivation runs deep in Files' small stack.
-#[inline(never)]
-fn wrap(password: &[u8], salt: &[u8; 32], master: &[u8; KEY]) -> Result<alloc::boxed::Box<[u8; HEADER]>, u8> {
-    let mut h = alloc::boxed::Box::new([0u8; HEADER]);
-    sex_crypt::header_into(&mut h, password, salt, master, Cost::SMALL).map_err(crypt_status)?;
-    Ok(h)
-}
+/// The header, built on the heap: Argon2id `m=64 MiB, t=3` runs on Files' deep stack.
 #[inline(never)]
 fn setup(main: &mut Fs<'static, FsDisk>, mib: u64, password: &[u8]) -> Result<u32, u8> {
     if main.open(h::IMAGE).is_ok() { return Err(w::EXISTS); }
@@ -174,12 +174,11 @@ fn setup(main: &mut Fs<'static, FsDisk>, mib: u64, password: &[u8]) -> Result<u3
         let mut name = [0u8; sexfs::NAME_MAX];
         if main.read_dir(st.id, 0, &mut name).map_err(crate::fs_service::status)?.is_some() { return Err(w::NOT_EMPTY); }
     }
-    let mut seed = [0u8; 32 + KEY];
-    random(&mut seed).ok_or(w::UNSUPPORTED)?;
-    let salt: [u8; 32] = seed[..32].try_into().unwrap();
-    let master: [u8; KEY] = seed[32..].try_into().unwrap();
+    let v = vault()?;
     let start = sex_pdx::get_ticks();
-    let header = wrap(password, &salt, &master)?;
+    let mut rng = HardwareEntropy;
+    let (header, master) = sex_crypt::header_with_entropy(password, Cost::PASSKEY_DEFAULT, &mut rng).map_err(crypt_status)?;
+    let knot = v.tie_volume_key(FILES_PD, FILES_OWNER, "sexfs:/home", master).map_err(|_| w::NO_SPACE)?;
     let blocks = mib * 1024 * 1024 / BLOCK as u64;
     let now = sex_pdx::civil_time_ms().map(|ms| ms / 1000).unwrap_or(0);
     let made = (|| -> Result<u64, Error> {
@@ -190,43 +189,55 @@ fn setup(main: &mut Fs<'static, FsDisk>, mib: u64, password: &[u8]) -> Result<u3
         main.commit()?;
         Ok(id)
     })();
-    let id = match made { Ok(id) => id, Err(e) => { let _ = main.rollback(); return Err(crate::fs_service::status(e)); } };
-    let dev = HomeDev { id, blocks, xts: Xts::new(&master) };
+    let id = match made { Ok(id) => id, Err(e) => { let _ = main.rollback(); let _ = v.lock_volume(FILES_PD, FILES_OWNER, knot); return Err(crate::fs_service::status(e)); } };
+    let dev = v.with_volume_key(FILES_PD, FILES_OWNER, knot, |k| HomeDev { id, blocks, xts: Xts::new(k) }).map_err(|_| w::DENIED)?;
     let formatted = lend(main, || Fs::format(dev, memory(blocks)).and_then(|mut fs| { fs.commit()?; Ok(fs) }));
     match formatted {
         Ok(fs) => {
             *home() = Some(fs);
-            sex_pdx::serial_record!("[files.home.setup] mib={} kdf_ms={} cost_kib={}", mib, sex_pdx::get_ticks().saturating_sub(start), Cost::SMALL.memory_kib);
+            unsafe { HOME_KNOT = Some(knot); }
+            sex_pdx::serial_record!("[files.home.setup] mib={} kdf_ms={} cost_kib={} shibari=1", mib, sex_pdx::get_ticks().saturating_sub(start), Cost::PASSKEY_DEFAULT.memory_kib);
             Ok(0)
         }
-        Err(e) => { sex_pdx::serial_record!("[files.home.setup.failed] error={:?}", e); Err(crate::fs_service::status(e)) }
+        Err(e) => {
+            let _ = v.lock_volume(FILES_PD, FILES_OWNER, knot);
+            sex_pdx::serial_record!("[files.home.setup.failed] error={:?}", e);
+            Err(crate::fs_service::status(e))
+        }
     }
 }
 #[inline(never)]
 fn unlock(main: &mut Fs<'static, FsDisk>, password: &[u8]) -> Result<u32, u8> {
     if home().is_some() { return Ok(0); }
+    let v = vault()?;
     let st = main.open(h::IMAGE).map_err(|_| w::NOT_FOUND)?;
     let mut header = vec![0u8; HEADER];
     let n = main.read(st.id, 0, &mut header).map_err(crate::fs_service::status)?;
     if n != HEADER { return Err(w::CORRUPT); }
     let start = sex_pdx::get_ticks();
-    let master = match sex_crypt::unlock(&header, password) {
+    let master = match sex_crypt::unlock_zeroizing(&header, password) {
         Ok(k) => k,
         Err(e) => {
             sex_pdx::serial_record!("[files.home.unlock.refused] why={:?} ms={}", e, sex_pdx::get_ticks().saturating_sub(start));
             return Err(crypt_status(e));
         }
     };
+    let knot = v.tie_volume_key(FILES_PD, FILES_OWNER, "sexfs:/home", master).map_err(|_| w::NO_SPACE)?;
     let blocks = (st.size / BLOCK as u64).saturating_sub(1);
-    let dev = HomeDev { id: st.id, blocks, xts: Xts::new(&master) };
+    let dev = v.with_volume_key(FILES_PD, FILES_OWNER, knot, |k| HomeDev { id: st.id, blocks, xts: Xts::new(k) }).map_err(|_| w::DENIED)?;
     match lend(main, || Fs::mount(dev, memory(blocks))) {
         Ok(fs) => {
             let s = fs.statfs();
             *home() = Some(fs);
-            sex_pdx::serial_record!("[files.home.unlocked] ms={} total={} free={} generation={}", sex_pdx::get_ticks().saturating_sub(start), s.total, s.free, s.generation);
+            unsafe { HOME_KNOT = Some(knot); }
+            sex_pdx::serial_record!("[files.home.unlocked] ms={} total={} free={} generation={} shibari=1", sex_pdx::get_ticks().saturating_sub(start), s.total, s.free, s.generation);
             Ok(0)
         }
-        Err(e) => { sex_pdx::serial_record!("[files.home.mount.failed] error={:?}", e); Err(crate::fs_service::status(e)) }
+        Err(e) => {
+            let _ = v.lock_volume(FILES_PD, FILES_OWNER, knot);
+            sex_pdx::serial_record!("[files.home.mount.failed] error={:?}", e);
+            Err(crate::fs_service::status(e))
+        }
     }
 }
 /// A new password for the same key: only the header changes.
@@ -238,10 +249,9 @@ fn change(main: &mut Fs<'static, FsDisk>, old_len: usize, both: &[u8]) -> Result
     let st = main.open(h::IMAGE).map_err(|_| w::NOT_FOUND)?;
     let mut header = vec![0u8; HEADER];
     if main.read(st.id, 0, &mut header).map_err(crate::fs_service::status)? != HEADER { return Err(w::CORRUPT); }
-    let mut salt = [0u8; 32];
-    random(&mut salt).ok_or(w::UNSUPPORTED)?;
     let start = sex_pdx::get_ticks();
-    let next = match sex_crypt::rewrap(&header, old, new, &salt) {
+    let mut rng = HardwareEntropy;
+    let next = match sex_crypt::rewrap_with_entropy(&header, old, new, &mut rng) {
         Ok(h) => h,
         Err(e) => {
             sex_pdx::serial_record!("[files.home.change.refused] why={:?}", e);
@@ -260,12 +270,21 @@ fn lock(main: &mut Fs<'static, FsDisk>) -> Result<u32, u8> {
     let r = lend(main, || fs.commit());
     if let Err(e) = r { *home() = Some(fs); sex_pdx::serial_record!("[files.home.lock.failed] error={:?}", e); return Err(crate::fs_service::status(e)); }
     drop(fs);
+    if let Some(knot) = unsafe { HOME_KNOT.take() } {
+        if let Ok(v) = vault() { let _ = v.lock_volume(FILES_PD, FILES_OWNER, knot); }
+    }
     crate::fs_service::revoke_under(h::HOME);
-    sex_pdx::serial_record!("[files.home.locked]");
+    sex_pdx::serial_record!("[files.home.locked] shibari_wiped=1");
     Ok(0)
 }
 fn crypt_status(e: sex_crypt::Error) -> u8 {
-    match e { sex_crypt::Error::WrongPassword => h::WRONG_PASSWORD, sex_crypt::Error::NotEncrypted | sex_crypt::Error::Corrupt => w::CORRUPT, sex_crypt::Error::NoMemory => w::NO_SPACE }
+    match e {
+        sex_crypt::Error::WrongPassword => h::WRONG_PASSWORD,
+        sex_crypt::Error::PermissionDenied => w::DENIED,
+        sex_crypt::Error::NoEntropy => w::UNSUPPORTED,
+        sex_crypt::Error::NotEncrypted | sex_crypt::Error::Corrupt => w::CORRUPT,
+        sex_crypt::Error::NoMemory => w::NO_SPACE,
+    }
 }
 
 /// A request on `/home` or under it; `inner` is the path inside the volume.

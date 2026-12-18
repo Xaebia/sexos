@@ -612,6 +612,7 @@ mod runtime {
             self.save_tether.len = n;
             self.save_tether.active = true;
             self.share(&self.save_tether.buf.clone()[..n]);
+            unsafe { (*core::ptr::addr_of_mut!(crate::setup_command::SETUP)).auto_defer_tether(); }
         }
 
         fn send_fs(&mut self, kind: u8, path: &[u8], offset: u64, length: u64, data: Option<&[u8]>) -> bool {
@@ -831,6 +832,7 @@ mod runtime {
                                 }
                                 // Keep the shared copy every program reads in step with it.
                                 self.share(&copy[..n]);
+                                unsafe { (*core::ptr::addr_of_mut!(crate::setup_command::SETUP)).auto_defer_tether(); }
                                 let wifi_joining = unsafe { (*core::ptr::addr_of!(crate::wifi_command::WIFI)).auto_joining() };
                                 if wifi_joining {
                                     self.pending_tether[..target.len()].copy_from_slice(target);

@@ -881,7 +881,10 @@ fn bring_up() -> State {
     } else { bring_up_on(sectors) };
     // No SexOS filesystem here (a Windows RAID volume, say): its own volumes, read only.
     if matches!(state, State::Absent) && sectors >= DEVICE_MIN_SECTORS { crate::volumes::attach_device(sectors); }
-    if matches!(state, State::Ready(_)) { crate::organize::mounted(); } else { crate::organize::unmounted(); }
+    if matches!(state, State::Ready(_)) {
+        crate::organize::mounted();
+        crate::program_store::push_choke_firewall();
+    } else { crate::organize::unmounted(); }
     crate::updater::disk_readable(matches!(state, State::Ready(_)));
     state
 }
@@ -1092,6 +1095,7 @@ pub fn status(e: Error) -> u8 {
         Error::Io | Error::Poisoned => w::IO, Error::Corrupt => w::CORRUPT, Error::NoSpace => w::NO_SPACE, Error::NotFound => w::NOT_FOUND,
         Error::Exists => w::EXISTS, Error::NotDir => w::NOT_DIR, Error::IsDir => w::IS_DIR, Error::NotEmpty => w::NOT_EMPTY,
         Error::Name | Error::TooBig => w::NAME, Error::Unformatted | Error::TooNew => w::UNAVAILABLE, Error::Stale => w::STALE,
+        Error::PermissionDenied => w::DENIED,
     }
 }
 /// A client's reply slot may hold another service's answer, so ours waits its turn.
@@ -1398,7 +1402,12 @@ pub fn bind(target: u32, task: u32) {
             if !grant_picked(b, &cwd[1..]) { sex_pdx::serial_record!("[files.pipe.cwd.denied] row={} why=full", index); }
         }
     }
-    if let Some(b) = &bindings[index] { remember_binding(index, b); }
+    if let Some(b) = &bindings[index] {
+        remember_binding(index, b);
+        if let Some(prog) = program_name_from_root(&b.root[..b.len]) {
+            crate::program_store::push_program_net_policy(target, prog);
+        }
+    }
     crate::console_relay::bound(launcher, index, target, task);
     unsafe { (*core::ptr::addr_of_mut!(PICKS))[index] = None; }
     sex_pdx::serial_record!("[files.program.bound] target={} task={} root={}", target, task, core::str::from_utf8(&root[..len]).unwrap_or("?"));
@@ -1457,12 +1466,21 @@ fn confine(binding: &Binding, path: &[u8], out: &mut [u8; w::PATH_BYTES]) -> Opt
         // (Observe/Dev/FullControl), and F12 kill switch, and needs full `@/` access to
         // deploy `/bin/*` binaries and configs unattended when launched from Spotlight.
         let tether_sys = binding.system && root == b"/data/tether";
-        // System-installed Settings (tatami) manages `/system/app-permissions.cfg`
-        // for live per-app Spotlight network overrides.
-        let settings_perms = binding.system
-            && root == b"/data/tatami"
-            && (path == b"@/system/app-permissions.cfg"
-                || w::saving::is_saving_of(path, b"@/system/app-permissions.cfg"));
+        // System-installed Settings (tatami / settings) manages `/system/app-permissions.cfg`
+        // and `/system/choke/rules` (read/write) and inspects `/system/collar/{rules,grants,diary}`
+        // (read-only via Files; mutations go through authenticated Collar PDX ops).
+        let settings_root = root == b"/data/tatami" || root == b"/data/settings";
+        let settings_rw = [
+            b"@/system/app-permissions.cfg".as_slice(),
+            b"@/system/choke/rules",
+        ]
+        .iter()
+        .any(|p| path == *p || w::saving::is_saving_of(path, p));
+        let settings_ro = matches!(
+            path,
+            b"@/system/collar/rules" | b"@/system/collar/grants" | b"@/system/collar/diary"
+        );
+        let settings_perms = binding.system && settings_root && (settings_rw || settings_ro);
         let granted = own || tether_sys || settings_perms || binding.args[..binding.args_len].split(|b| *b == b' ').chain(binding.picked[..binding.picked_len].split(|b| *b == b' ')).filter(|t| t.len() > 1 && t[0] == b'@').any(|token| {
             token == path || path.starts_with(token) && (token.ends_with(b"/") || path[token.len()] == b'/')
                 // A run given one file may replace it whole (`w::saving`): the bytes go
@@ -1761,11 +1779,12 @@ pub fn handle(caller: u32, caller_task: u32, a: u64, offset: u64, length: u64) -
             let bound = unsafe { (*core::ptr::addr_of!(BINDINGS))[k] };
             // A program may eject (UNMOUNT) a volume its grant covers whole, checked with
             // its other paths below; mounting stays Spindle's. Tatami Settings may also
-            // invoke the safe partition installer (`w::INSTALL`).
+            // invoke the safe partition installer (`w::INSTALL`) and signed self-updater
+            // (`w::UPDATE`, with paths confined to `/data/tatami`).
             // The system-installed Tether may apply a signed update (Full Control on its
             // side): Files still checks the release signature, the version and the image.
             if r.kind == w::MOUNT
-                || (r.kind == w::UPDATE && !bound.is_some_and(|b| is_system_tether(&b)))
+                || (r.kind == w::UPDATE && !bound.is_some_and(|b| is_system_tether(&b) || is_settings(&b)))
                 || (r.kind == w::INSTALL && !bound.is_some_and(|b| is_settings(&b)))
             {
                 return w::reply(r.seq, w::DENIED, 0);
@@ -1882,12 +1901,51 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         return match result { Ok(n) => w::reply(r.seq, w::OK, n), Err(e) => w::reply(r.seq, status(e), 0) };
     }
     if r.kind == w::UPDATE {
-        let State::Ready(fs) = state else { return w::reply(r.seq, w::UNAVAILABLE, 0) };
         let path_len = (r.path_len as usize).min(w::PATH_BYTES);
         let mut path = [0u8; w::PATH_BYTES];
         path[..path_len].copy_from_slice(&region[..path_len]);
-        if writes_pending() { commit_writes(fs); }
-        let result = crate::updater::run(fs, &path[..path_len], &mut region[w::PATH_BYTES..]);
+        let binding = program.and_then(|k| unsafe { (*core::ptr::addr_of!(BINDINGS))[k] });
+        let mut confined = [0u8; w::PATH_BYTES];
+        let mut confined_len = 0usize;
+        let run_paths: &[u8] = if let Some(b) = binding.filter(|b| is_settings(b)) {
+            let raw = &path[..path_len];
+            if raw == crate::updater::ROLLBACK
+                || raw.starts_with(b"rollback\0")
+                || raw.starts_with(crate::updater::ONCE)
+                || raw.starts_with(crate::updater::ESP_FIRMWARE)
+            {
+                return w::reply(r.seq, w::DENIED, 0);
+            }
+            for (idx, part) in raw.split(|c| *c == 0).enumerate() {
+                if idx > 0 {
+                    if confined_len >= confined.len() { return w::reply(r.seq, w::DENIED, 0); }
+                    confined[confined_len] = 0;
+                    confined_len += 1;
+                }
+                if part.is_empty() { continue; }
+                let mut abs = [0u8; w::PATH_BYTES];
+                let Some(n) = confine(&b, part, &mut abs) else {
+                    return w::reply(r.seq, w::DENIED, 0);
+                };
+                if confined_len + n > confined.len() { return w::reply(r.seq, w::DENIED, 0); }
+                confined[confined_len..confined_len + n].copy_from_slice(&abs[..n]);
+                confined_len += n;
+            }
+            &confined[..confined_len]
+        } else {
+            &path[..path_len]
+        };
+        let is_rollback = run_paths == crate::updater::ROLLBACK || run_paths.starts_with(b"rollback\0");
+        let is_once = run_paths.starts_with(crate::updater::ONCE);
+        let fs = match state {
+            State::Ready(fs) => {
+                if writes_pending() { commit_writes(fs); }
+                Some(fs)
+            }
+            _ if is_rollback || is_once => None,
+            _ => return w::reply(r.seq, w::UNAVAILABLE, 0),
+        };
+        let result = crate::updater::run(fs, run_paths, &mut region[w::PATH_BYTES..]);
         return match result { Ok((st, n)) => w::reply(r.seq, st, n), Err(e) => w::reply(r.seq, status(e), 0) };
     }
     if r.kind == sex_pdx::package::KIND {
@@ -1939,10 +1997,13 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         return w::reply(r.seq, status, value);
     }
     if matches!(r.kind, sex_pdx::home_lock::SETUP | sex_pdx::home_lock::UNLOCK | sex_pdx::home_lock::LOCK | sex_pdx::home_lock::STATE | sex_pdx::home_lock::CHANGE) {
-        // Only Spindle, Shell or a run holding the whole filesystem.
+        // Only Spindle, Shell, a run holding the whole filesystem, or system Tatami Settings
+        // (for SETUP / STATE / CHANGE during OOBE and Accounts/Privacy).
         if let Some(k) = program {
             let b = unsafe { (*core::ptr::addr_of!(BINDINGS))[k] }.unwrap();
-            if !b.args[..b.args_len].split(|c| *c == b' ').any(|t| t == b"@/") {
+            let tatami_ok = is_settings(&b)
+                && matches!(r.kind, sex_pdx::home_lock::SETUP | sex_pdx::home_lock::STATE | sex_pdx::home_lock::CHANGE);
+            if !tatami_ok && !b.args[..b.args_len].split(|c| *c == b' ').any(|t| t == b"@/") {
                 sex_pdx::serial_record!("[files.program.denied] target={} task={} bound={} kind={} why=home_needs_whole args={}", caller, b.task, b.task, r.kind, core::str::from_utf8(&b.args[..b.args_len]).unwrap_or("?"));
                 return w::reply(r.seq, w::DENIED, 0);
             }
@@ -2136,6 +2197,20 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
     }
     // Its sealed file changes only through it.
     if !read_only && (path == sex_pdx::home_lock::IMAGE || rename_halves.is_some_and(|(_, b)| b == sex_pdx::home_lock::IMAGE)) { return w::reply(r.seq, w::DENIED, 0); }
+    // Security policy files (`/system/choke/*`, `/system/collar/*`, `/system/app-permissions.cfg`):
+    // - `/system/collar/*` may never be directly mutated by user programs (Collar PDX ops only).
+    // - `/system/choke/rules` and `/system/app-permissions.cfg` may only be mutated by Settings or `@/`.
+    // Enforce on BOTH source `path` and rename destination `b` (Rule 3).
+    if !read_only {
+        let is_prog = program.is_some();
+        let is_settings = is_prog
+            && program_name(caller, sex_pdx::app_permissions::is_security_file_writer) == Some(true);
+        let src_ok = may_mutate_security_path(is_prog, is_settings, path);
+        let dst_ok = rename_halves.map_or(true, |(_, b)| may_mutate_security_path(is_prog, is_settings, b));
+        if !src_ok || !dst_ok {
+            return w::reply(r.seq, w::DENIED, 0);
+        }
+    }
     // A mounted image changes only through its volume.
     if matches!(r.kind, w::WRITE | w::TRUNCATE | w::REMOVE) && fs.open(path).is_ok_and(|st| crate::volumes::busy(st.id)) {
         return w::reply(r.seq, w::DENIED, 0);
@@ -2165,7 +2240,15 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
                 if publish && fs.has_changes() { return w::reply(r.seq, w::IO, 0); }
             }
             if r.kind == w::SYNC { unsafe { UNCOMMITTED = 0; } }
-            if !read_only { crate::organize::after(fs, r.kind, path); }
+            if !read_only {
+                crate::organize::after(fs, r.kind, path);
+                let written_path = rename_halves.map_or(path, |(_, b)| b);
+                if written_path == b"/system/choke/rules" && (!grouped || r.kind == w::RENAME) {
+                    crate::program_store::push_choke_firewall();
+                } else if written_path == sex_pdx::app_permissions::CONFIG_PATH && (!grouped || r.kind == w::RENAME) {
+                    push_all_bound_net_policies();
+                }
+            }
             w::reply(r.seq, w::OK, value)
         }
         Err(e) => {
@@ -2673,12 +2756,48 @@ fn prepare(fs: *mut Fs<'static, Disk>, r: w::Request, path: &[u8], data: &mut [u
 /// True when `caller` is a live program run from `/data/NAME`: the folder Files
 /// bound it to, never a name the program claims; and the program came from the system
 /// (the disk program store or `/bin/NAME`), not another file with the same base name.
+pub fn is_collar_policy_path(p: &[u8]) -> bool {
+    p == b"/system/collar/grants" || p == b"/system/collar/rules" || p == b"/system/collar/diary"
+}
+
+pub fn is_choke_or_perm_path(p: &[u8]) -> bool {
+    p == b"/system/choke/rules"
+        || p == sex_pdx::app_permissions::CONFIG_PATH
+        || w::saving::is_saving_of(p, b"/system/choke/rules")
+        || w::saving::is_saving_of(p, sex_pdx::app_permissions::CONFIG_PATH)
+}
+
+/// Pure security-file mutation check shared across path and handle paths (Rule 3).
+pub fn may_mutate_security_path(is_program: bool, is_trusted_settings: bool, p: &[u8]) -> bool {
+    if is_collar_policy_path(p) {
+        return !is_program;
+    }
+    if is_choke_or_perm_path(p) {
+        return !is_program || is_trusted_settings;
+    }
+    true
+}
+
+pub use sex_pdx::app_permissions::program_name_from_root;
+
 pub fn program_is(caller: u32, name: &[u8]) -> bool { program_name(caller, |n| n == name) == Some(true) }
 /// `f` of the NAME a live system program run in row `caller` was bound to (`program_is`).
 pub fn program_name<R>(caller: u32, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
     let b = unsafe { (*core::ptr::addr_of!(BINDINGS))[program_index(caller)?] }?;
     (program_live(caller, b.task) && b.system).then_some(())?;
-    b.root[..b.len].strip_prefix(sex_pdx::program_store::DATA).map(f)
+    program_name_from_root(&b.root[..b.len]).map(f)
+}
+
+pub fn push_all_bound_net_policies() {
+    let bindings = unsafe { &*core::ptr::addr_of!(BINDINGS) };
+    let rows = sex_pdx::app_catalog::INCARNATIONS.iter().filter(|i| i.app == sex_pdx::app_catalog::App::Program);
+    for (k, row) in rows.enumerate() {
+        if let Some(b) = bindings.get(k).and_then(|b| b.as_ref()) {
+            if let Some(prog) = program_name_from_root(&b.root[..b.len]) {
+                crate::program_store::push_program_net_policy(row.target, prog);
+            }
+        }
+    }
 }
 /// Files' own small files (settings): read whole, at most `out.len()` bytes.
 pub fn read_own(path: &[u8], out: &mut [u8]) -> Option<usize> {
@@ -2691,6 +2810,13 @@ pub fn read_own(path: &[u8], out: &mut [u8]) -> Option<usize> {
         match fs.read(st.id, n as u64, &mut out[n..]) { Ok(0) => break, Ok(got) => n += got, Err(_) => return None }
     }
     Some(n)
+}
+/// Whether Files' own path `path` exists (file or folder), bringing up the disk if needed.
+pub fn own_path_exists(path: &[u8]) -> bool {
+    let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
+    if matches!(state, State::Untried) { *state = bring_up(); }
+    let State::Ready(fs) = state else { return false };
+    fs.open(path).is_ok()
 }
 /// Replaces Files' own file `path` (its folder is made if missing) and commits at once.
 pub fn replace_own(path: &[u8], data: &[u8]) -> bool {
@@ -2763,6 +2889,113 @@ pub fn autofill_identity(subject:sex_pdx::autofill::Subject,part:usize)->u64{
         if name.len()<=16 {for (i,out) in bytes.iter_mut().enumerate(){if let Some(v)=name.get(part*3+i){*out=*v;}}}
     }}}
     sex_pdx::autofill::identity_reply(subject.task,part,bytes)
+}
+
+/// Authenticated Collar Keyholder PDX ops (`OP_KEYHOLDER_GRANT`, `OP_KEYHOLDER_EXTEND`, `OP_KEYHOLDER_REVOKE`)
+/// on `SLOT_STORAGE`: verifies caller via kernel-bound program name (`tatami`/`settings`) or Shell PD (3).
+pub fn handle_collar_pdx(caller: u32, type_id: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 {
+    use alloc::string::String;
+    use sex_collar::{
+        collar_pdx_caller_allowed, decode_pdx_ok, encode_pdx_err, encode_pdx_ok,
+        format_diary_line, parse_rules, unpack_target_word, Right, TimedGrantError,
+        TimedGrantStore, DIARY_PATH, OP_KEYHOLDER_EXTEND, OP_KEYHOLDER_GRANT,
+        OP_KEYHOLDER_REVOKE, RULES_PATH, TIMED_GRANTS_MAX_BYTES, TIMED_GRANTS_PATH,
+    };
+
+    let is_settings =
+        program_name(caller, sex_pdx::app_permissions::is_security_file_writer) == Some(true);
+    if !collar_pdx_caller_allowed(caller, is_settings) {
+        return encode_pdx_err(TimedGrantError::PermissionDenied);
+    }
+
+    let mut gbuf = [0u8; TIMED_GRANTS_MAX_BYTES];
+    let mut store = read_own(TIMED_GRANTS_PATH.as_bytes(), &mut gbuf)
+        .and_then(|n| core::str::from_utf8(&gbuf[..n]).ok())
+        .and_then(|s| TimedGrantStore::parse(s).ok())
+        .unwrap_or_else(TimedGrantStore::new);
+
+    let mut rbuf = [0u8; 4096];
+    let rules = read_own(RULES_PATH.as_bytes(), &mut rbuf)
+        .and_then(|n| core::str::from_utf8(&rbuf[..n]).ok())
+        .and_then(|s| parse_rules(s).ok())
+        .unwrap_or_default();
+
+    let now_s = sex_pdx::get_ticks() / 1000;
+    let mut new_diary = store.sweep_expired(now_s);
+
+    let res = match type_id {
+        OP_KEYHOLDER_GRANT => {
+            let right_code = (arg0 & 0xFF) as u8;
+            let ttl_secs = arg0 >> 8;
+            let mut tbuf = [0u8; 8];
+            let target = unpack_target_word(arg2, &mut tbuf);
+            match Right::from_u8(right_code) {
+                None => Err(TimedGrantError::InvalidTarget),
+                Some(right) => store
+                    .grant_elevation(
+                        true,
+                        true,
+                        &rules,
+                        right,
+                        target,
+                        ttl_secs,
+                        "tatami:keyholder",
+                        now_s,
+                    )
+                    .map(|(g, rec)| {
+                        new_diary.push(rec);
+                        g.expires_at
+                    }),
+            }
+        }
+        OP_KEYHOLDER_EXTEND => store
+            .extend_elevation(true, true, &rules, arg0, arg1, now_s)
+            .map(|(g, rec)| {
+                new_diary.push(rec);
+                g.expires_at
+            }),
+        OP_KEYHOLDER_REVOKE => store
+            .revoke_elevation(true, true, arg1, now_s)
+            .map(|rec| {
+                new_diary.push(rec);
+                now_s
+            }),
+        _ => Err(TimedGrantError::PermissionDenied),
+    };
+
+    if res.is_ok() || !new_diary.is_empty() {
+        let encoded_grants = store.encode();
+        let _ = replace_own(TIMED_GRANTS_PATH.as_bytes(), encoded_grants.as_bytes());
+        if !new_diary.is_empty() {
+            let mut dbuf = [0u8; 4096];
+            let existing = read_own(DIARY_PATH.as_bytes(), &mut dbuf)
+                .and_then(|n| core::str::from_utf8(&dbuf[..n]).ok())
+                .unwrap_or("");
+            let mut out = String::from(existing);
+            for rec in &new_diary {
+                out.push_str(&format_diary_line(rec));
+                out.push('\n');
+            }
+            if out.len() > 3500 {
+                if let Some(cut) = out[out.len() - 3500..].find('\n') {
+                    out = String::from(&out[out.len() - 3500 + cut + 1..]);
+                }
+            }
+            let _ = replace_own(DIARY_PATH.as_bytes(), out.as_bytes());
+        }
+    }
+
+    let word = match res {
+        Ok(val) => encode_pdx_ok(val),
+        Err(err) => encode_pdx_err(err),
+    };
+    sex_pdx::serial_record!(
+        "[files.collar.keyholder] caller={} op={:#x} ok={}",
+        caller,
+        type_id,
+        decode_pdx_ok(word).is_some() as u8
+    );
+    word
 }
 
 /// Stop ambient authority and retained old-run acknowledgments before the row's

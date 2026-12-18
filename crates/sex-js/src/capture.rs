@@ -86,7 +86,7 @@ impl Capture {
     /// machine), as the specification requires.
     pub fn secure(&self, origin: &str) -> bool {
         if self.any_origin { return true; }
-        if origin.starts_with("https://") { return true; }
+        if origin.starts_with("https://") || origin == "about:meet" { return true; }
         let Some(rest) = origin.strip_prefix("http://") else { return false };
         let host = rest.rsplit_once(':').map_or(rest, |(h, _)| h);
         host == "localhost" || host.ends_with(".localhost") || host == "127.0.0.1" || host == "[::1]"

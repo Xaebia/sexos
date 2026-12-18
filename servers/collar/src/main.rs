@@ -12,8 +12,9 @@ use collar::{
     ConsentRequestId, ConsentStatus, DenyReason, GuardDecision, MemoryDiary, ReplyStatus,
     TaintLevel, OP_COLLAR_AGENT_CHECK, OP_COLLAR_AGENT_CONSENT, OP_COLLAR_AGENT_ROLLBACK,
     OP_COLLAR_AGENT_TAINT, OP_COLLAR_CHECK, OP_COLLAR_CONSENT_DECIDE, OP_COLLAR_CONSENT_POLL,
-    OP_COLLAR_DIARY_COUNT, OP_COLLAR_RELOAD_RULES, OP_COLLAR_REQUEST, OP_COLLAR_REVOKE,
-    OP_COLLAR_SESSION_LOCK, OP_COLLAR_SESSION_UNLOCK, SILK_SHELL_PD,
+    OP_COLLAR_DIARY_COUNT, OP_COLLAR_EXTEND, OP_COLLAR_KEYHOLDER_GRANT, OP_COLLAR_RELOAD_RULES,
+    OP_COLLAR_REQUEST, OP_COLLAR_REVOKE, OP_COLLAR_SESSION_LOCK, OP_COLLAR_SESSION_UNLOCK,
+    SILK_SHELL_PD,
 };
 use sex_collar::Right;
 use sex_pdx::{pdx_listen_raw, pdx_reply, serial_record, sys_yield};
@@ -166,9 +167,12 @@ pub extern "C" fn _start() -> ! {
                 let removed = if msg.arg0 != 0 {
                     service.revoke_run(msg.caller_pd, msg.arg0, now)
                 } else if msg.arg1 != 0 {
-                    // Only the grant's holder, or Silk Shell, may revoke a single grant.
+                    // Only the grant's holder or Silk Shell may revoke a single grant directly;
+                    // Tatami Keyholder requests route through `sexfiles::handle_collar_pdx`.
                     let owner = service.grant_owner(msg.arg1);
-                    if owner == Some(msg.caller_pd) || (owner.is_some() && msg.caller_pd == SILK_SHELL_PD) {
+                    if owner == Some(msg.caller_pd)
+                        || (owner.is_some() && msg.caller_pd == SILK_SHELL_PD)
+                    {
                         service.revoke_grant(msg.arg1, now) as usize
                     } else {
                         0
@@ -225,6 +229,48 @@ pub extern "C" fn _start() -> ! {
             OP_COLLAR_DIARY_COUNT => encode_reply(ReplyStatus::Ok {
                 count: service.diary_count(),
             }),
+            // arg0: grant_id, arg1: extra_ttl_secs (Silk Shell direct route; Tatami routes via sexfiles)
+            OP_COLLAR_EXTEND => {
+                match service.extend_grant(msg.caller_pd, false, msg.arg0, msg.arg1, now) {
+                    Ok(g) => encode_reply(ReplyStatus::Granted {
+                        expires_at: g.expires_at,
+                    }),
+                    Err(reason) => encode_reply(ReplyStatus::Denied { reason }),
+                }
+            }
+            // arg0: (right_code: u8) | (ttl_secs << 8), arg1: target_pd | (run_id << 32), arg2: packed target
+            OP_COLLAR_KEYHOLDER_GRANT => {
+                let right_code = (msg.arg0 & 0xFF) as u8;
+                let ttl_secs = msg.arg0 >> 8;
+                let target_pd = msg.arg1 as u32;
+                let run = (msg.arg1 >> 32).max(1);
+                let mut buf = [0u8; 8];
+                let target = unpack_target(msg.arg2, &mut buf);
+                match Right::from_u8(right_code) {
+                    None => encode_reply(ReplyStatus::Denied {
+                        reason: DenyReason::InvalidRight,
+                    }),
+                    Some(right) => {
+                        let actor = alloc::format!("keyholder:{}", msg.caller_pd);
+                        match service.grant_keyholder_elevation(
+                            msg.caller_pd,
+                            false,
+                            target_pd,
+                            &actor,
+                            right,
+                            target,
+                            run,
+                            ttl_secs,
+                            now,
+                        ) {
+                            Ok(g) => encode_reply(ReplyStatus::Granted {
+                                expires_at: g.expires_at,
+                            }),
+                            Err(reason) => encode_reply(ReplyStatus::Denied { reason }),
+                        }
+                    }
+                }
+            }
             OP_COLLAR_SESSION_LOCK => {
                 if msg.caller_pd != SILK_SHELL_PD {
                     encode_reply(ReplyStatus::Denied {

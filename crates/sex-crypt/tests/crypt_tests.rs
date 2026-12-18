@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use sex_crypt::{cost, header, rewrap, unlock, Cost, Error, Xts, HEADER, KEY};
+use sex_crypt::{
+    authorize_volume_caller, cost, header, header_with_entropy, rewrap, rewrap_with_entropy,
+    unlock, unlock_zeroizing, Cost, EntropySource, Error, Xts, HEADER, KEY,
+};
 
 #[test]
 fn test_header_validation_and_corruption() {
@@ -99,4 +102,75 @@ fn test_rewrap_and_key_preservation() {
     // New password recovers identical master key
     let recovered = unlock(&h2, pwd2).unwrap();
     assert_eq!(recovered, master);
+}
+
+struct MockEntropy {
+    fail: bool,
+    seed: u8,
+}
+
+impl EntropySource for MockEntropy {
+    fn fill_entropy(&mut self, out: &mut [u8]) -> Result<(), Error> {
+        if self.fail {
+            return Err(Error::NoEntropy);
+        }
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = self.seed.wrapping_add((i as u8).wrapping_mul(17)).wrapping_add(1);
+        }
+        self.seed = self.seed.wrapping_add(31);
+        Ok(())
+    }
+}
+
+#[test]
+fn test_fail_closed_entropy_and_passkey_argon2id_64mib_t3() {
+    let mut broken_rng = MockEntropy { fail: true, seed: 0 };
+    assert_eq!(
+        header_with_entropy(b"passkey-prf-secret", Cost::PASSKEY_DEFAULT, &mut broken_rng).err(),
+        Some(Error::NoEntropy)
+    );
+    assert_eq!(Cost::PASSKEY_DEFAULT.memory_kib, 64 * 1024);
+    assert_eq!(Cost::PASSKEY_DEFAULT.passes, 3);
+
+    let mut rng = MockEntropy { fail: false, seed: 7 };
+    let (hdr, master) = header_with_entropy(b"passkey-prf-secret", Cost::PASSKEY_DEFAULT, &mut rng).unwrap();
+    assert_eq!(cost(&hdr).unwrap(), Cost::PASSKEY_DEFAULT);
+
+    // Wrong passkey returns explicit auth error
+    let err = unlock_zeroizing(&hdr, b"wrong-passkey").unwrap_err();
+    assert_eq!(err, Error::WrongPassword);
+    assert!(err.is_auth_denied());
+
+    // Empty passkey refused
+    assert_eq!(
+        header_with_entropy(b"", Cost::PASSKEY_DEFAULT, &mut rng).err(),
+        Some(Error::PermissionDenied)
+    );
+
+    // Correct passkey unlocks identical master key
+    let unlocked = unlock_zeroizing(&hdr, b"passkey-prf-secret").unwrap();
+    assert_eq!(&*unlocked, &*master);
+
+    // Rewrap fails closed when entropy fails
+    assert_eq!(
+        rewrap_with_entropy(&hdr, b"passkey-prf-secret", b"new-passkey", &mut broken_rng).err(),
+        Some(Error::NoEntropy)
+    );
+    let hdr2 = rewrap_with_entropy(&hdr, b"passkey-prf-secret", b"new-passkey", &mut rng).unwrap();
+    assert_eq!(&*unlock_zeroizing(&hdr2, b"new-passkey").unwrap(), &*master);
+}
+
+#[test]
+fn test_xts_wipe_zeroes_key_schedule_and_caller_auth() {
+    assert_eq!(authorize_volume_caller(0, true), Err(Error::PermissionDenied));
+    assert_eq!(authorize_volume_caller(11, false), Err(Error::PermissionDenied));
+    assert_eq!(authorize_volume_caller(11, true), Ok(()));
+
+    let key = [0xA5u8; KEY];
+    let mut xts = Xts::new(&key);
+    xts.wipe();
+    let bytes = unsafe {
+        core::slice::from_raw_parts((&xts as *const Xts).cast::<u8>(), core::mem::size_of::<Xts>())
+    };
+    assert!(bytes.iter().all(|&b| b == 0), "Xts key schedule must be zeroed in RAM");
 }

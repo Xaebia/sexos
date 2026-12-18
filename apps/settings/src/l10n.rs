@@ -30,6 +30,20 @@ pub fn strings(index: usize) -> &'static Strings {
 /// Message `id` in language `index`.
 pub fn t(index: usize, id: &str) -> String { strings(index).get(id) }
 
+/// Message `id` in language `index`, falling back to `fallback` when the
+/// catalogue has no entry for `id` yet.
+pub fn t_or(index: usize, id: &str, fallback: &str) -> String {
+    let s = strings(index);
+    if s.has_local(id) {
+        s.get(id)
+    } else if index != ENGLISH {
+        let en = strings(ENGLISH);
+        if en.has_local(id) { en.get(id) } else { String::from(fallback) }
+    } else {
+        String::from(fallback)
+    }
+}
+
 /// Message `id` with arguments in language `index`.
 pub fn tf(index: usize, id: &str, args: &[(&str, Arg)]) -> String { strings(index).format(id, args) }
 

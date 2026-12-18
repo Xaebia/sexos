@@ -21,6 +21,16 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('observer', 'kernel/src/crash_log.rs', '080b43b5640ba15dd71aa2f11fb4cbf476bbf14adfb517d174afc3f60420873a'),  # OP_BOOT_MEASURE syscall read handler for measured boot digest; no observer wait change, 2026-12-18
+
+    ('observer', 'crates/sex-pdx/src/crash_log.rs', 'adaced22fdaabe7a4410f694ca47d1e55f85a565e52407e012e08d048dd222c9'),  # MeasuredBoot wire format and OP_BOOT_MEASURE caller check; no wait logic, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', '86b29b115969072b224c16fa6665ef9166344e3b762620a0b9eb05b0776725b6'),  # Route keychain/net policy control op to web.net_control; wait shape unchanged, 2026-12-18
+
+    ('timed', 'apps/spindle/src/main.rs', '4e50f615aaa0f689122092d1b3570e3bd672c99b65b7871c50a0d28b45059958'),  # Measured boot status in crashes_command; wait shape unchanged, 2026-12-18
+
+    ('timed', 'apps/spindle/src/main.rs', '9334bd0c086d59df3f77e260b44e6f4fcf64c26a79194140575b8b89f7d8e464'),  # Add setup command dispatch/help/receive in apps/spindle/src/main.rs; timed main loop wait unchanged, 2026-12-18
+
     ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of master (RTX fold 1501) with the program pool lifecycle grants: both reviewed, grants only at BOOT, 2026-12-18
 
     ('observer', 'kernel/src/app_resources.rs', '02e686f6638e9ecc21b7d7c62405974c6d63882bfa03b3df91490555ce27f390'),  # master merged (rollup 1504 loader change) with the pool's per-holder lifecycle slot lookup in init; grant data unchanged, 2026-12-18
@@ -48,6 +58,8 @@ PINS = (
     ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:5d67341567a6cc391eb8b204f050c703b6984d4fb7eb78c3271bb669b76e0ba3'),  # program pool: program_pool is now re-exported from app_catalog (pub use); no wait, yield or listen changed, 2026-12-18
 
     ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:4d14fb9c83a811b26ec54b9bf8dbc17bb95fa45d2fb2df446283b65037c5de80'),  # program_pool module line and a compile-time check that its call number equals app_lifecycle::SYS_INFO; no wait added or changed, 2026-12-18
+    ('timed', 'apps/spindle/src/main.rs', 'd41620e8b5c697019b3dfc7a43f0045d5ade19a4cdec719f3782522547646ebb'),  # only added repair/rollback help lines and dispatch arm; wait loops untouched, 2026-12-18
+
     ('observer', 'kernel/src/app_resources.rs', '619838006bec92261fcea4daf28b116b62f1fbe4bf182e5a8712f939895fca31'),  # Merge of the boot image capture change (PR 1504: capture_boot_image takes segment spans from the shared image parse) with the GPU memory loan (PR 1501: watches, end_loans). Both were pinned separately; no observer path changed by the merge., 2026-12-18
 
     ('timed', 'kernel/src/init.rs', 'fn-v1:63adcb843c3345307e10f18b1b940278a7bbef2f896805cf0c09412da7b1f346'),  # Merge of the boot route tables (PR 1504: PAGING, CLOSE, SEALED rows through grant_routes) with the GPU service additions (PR 1501: sexgpu_id in service_ids, service_memory::reserve, SWEEP_SLOT 265 grant loop). No wait or timer code changed., 2026-12-18

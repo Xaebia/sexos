@@ -66,8 +66,20 @@ pub fn handle_permissions(name: [u64; 2], verb: u64) -> u64 {
     let mut ok = true;
     let mut dirty = false;
 
+    if verb == ap::VERB_GET {
+        let rep = ap::encode_reply_full(
+            true,
+            table.effective_network(prog),
+            table.override_of(prog).and_then(|e| e.net).is_some(),
+            default_net,
+            table.effective_cam(prog),
+            table.effective_mic(prog),
+        );
+        return rep;
+    }
+    let default_cam = ap::default_cam(prog);
+    let default_mic = ap::default_mic(prog);
     match verb {
-        ap::VERB_GET => {}
         ap::VERB_SET_NET_OFF => {
             if !default_net {
                 table.clear_net(prog);
@@ -86,6 +98,8 @@ pub fn handle_permissions(name: [u64; 2], verb: u64) -> u64 {
         }
         ap::VERB_RESET => {
             table.clear_net(prog);
+            table.clear_cam(prog);
+            table.clear_mic(prog);
             dirty = true;
         }
         ap::VERB_TOGGLE_NET => {
@@ -97,6 +111,22 @@ pub fn handle_permissions(name: [u64; 2], verb: u64) -> u64 {
             }
             dirty = ok;
         }
+        ap::VERB_SET_CAM_OFF => {
+            if !default_cam { table.clear_cam(prog); } else { ok = table.set_cam(prog, false); }
+            dirty = ok;
+        }
+        ap::VERB_SET_CAM_ON => {
+            if default_cam { table.clear_cam(prog); } else { ok = table.set_cam(prog, true); }
+            dirty = ok;
+        }
+        ap::VERB_SET_MIC_OFF => {
+            if !default_mic { table.clear_mic(prog); } else { ok = table.set_mic(prog, false); }
+            dirty = ok;
+        }
+        ap::VERB_SET_MIC_ON => {
+            if default_mic { table.clear_mic(prog); } else { ok = table.set_mic(prog, true); }
+            dirty = ok;
+        }
         _ => {
             ok = false;
         }
@@ -106,6 +136,9 @@ pub fn handle_permissions(name: [u64; 2], verb: u64) -> u64 {
         let out = unsafe { &mut *core::ptr::addr_of_mut!(PERM_OUT_BUF) };
         let written = table.serialize(out);
         ok = crate::fs_service::replace_own(ap::CONFIG_PATH, &out[..written]);
+        if ok {
+            crate::fs_service::push_all_bound_net_policies();
+        }
     }
 
     let effective = table.effective_network(prog);
@@ -120,7 +153,78 @@ pub fn handle_permissions(name: [u64; 2], verb: u64) -> u64 {
             ok as u8
         );
     }
-    ap::encode_reply(ok, effective, overridden, default_net)
+    ap::encode_reply_full(
+        ok,
+        effective,
+        overridden,
+        default_net,
+        table.effective_cam(prog),
+        table.effective_mic(prog),
+    )
+}
+
+fn send_net_op(a0: u64, a1: u64, a2: u64) -> bool {
+    let k = sex_pdx::config::schema::keychain::NET_SLOT;
+    let op = sex_pdx::config::schema::keychain::NET_OP;
+    for _ in 0..16 {
+        match sex_pdx::pdx_call(k, op, a0, a1, a2) {
+            (0, _) => return true,
+            (sex_pdx::ERR_SERVICE_NOT_READY, _) => sex_pdx::sys_yield(),
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Computes `effective_network(name)` from `/system/app-permissions.cfg` (ensuring
+/// Spindle & Tether are never blocked on upgraded machines) and pushes it to `sexnet`.
+pub fn push_program_net_policy(target_pd: u32, name: &[u8]) {
+    use sex_pdx::app_permissions as ap;
+    let cfg_buf = unsafe { &mut *core::ptr::addr_of_mut!(PERM_BUF) };
+    let mut table = match crate::fs_service::read_own(ap::CONFIG_PATH, cfg_buf) {
+        Some(n) => ap::PermissionTable::parse(&cfg_buf[..n]),
+        None => ap::PermissionTable::new(),
+    };
+    table.ensure_recovery_allows();
+    let net_ok = core::str::from_utf8(name)
+        .ok()
+        .is_some_and(|s| table.effective_network(s));
+    let (a0, a1, a2) = ap::encode_policy_bind(target_pd, net_ok, name);
+    let sent = send_net_op(a0, a1, a2);
+    sex_pdx::serial_record!(
+        "[files.net.policy] target={} program={} net={} sent={}",
+        target_pd,
+        core::str::from_utf8(name).unwrap_or("?"),
+        net_ok as u8,
+        sent as u8
+    );
+}
+
+const DEFAULT_CHOKE_BYTES: &[u8] = b"# SexOS Choke Firewall\nspindle allow out any\ntether allow out any\ntether allow listen any\n";
+
+/// Pushes `/system/choke/rules` (or the default Spindle/Tether allow rules if absent)
+/// to `sexnet` over `NET_SLOT` (`FILES_PD = 11` only).
+pub fn push_choke_firewall() {
+    use sex_pdx::app_permissions as ap;
+    let mut buf = [0u8; ap::FIREWALL_MAX_BYTES];
+    let bytes: &[u8] = match crate::fs_service::read_own(b"/system/choke/rules", &mut buf) {
+        Some(n) if n > 0 => &buf[..n],
+        _ => DEFAULT_CHOKE_BYTES,
+    };
+    if !send_net_op(ap::NET_FIREWALL_BEGIN as u64, bytes.len() as u64, 0) {
+        return;
+    }
+    for (piece, chunk) in bytes.chunks(16).enumerate() {
+        let mut w = [0u8; 16];
+        w[..chunk.len()].copy_from_slice(chunk);
+        let a1 = u64::from_le_bytes(w[0..8].try_into().unwrap());
+        let a2 = u64::from_le_bytes(w[8..16].try_into().unwrap());
+        if !send_net_op(ap::NET_FIREWALL_PUT as u64 | ((piece as u64) << 8), a1, a2) {
+            return;
+        }
+    }
+    let ok = send_net_op(ap::NET_FIREWALL_COMMIT as u64, 0, 0);
+    sex_pdx::serial_record!("[files.net.firewall] bytes={} pushed={}", bytes.len(), ok as u8);
 }
 
 pub fn load(name: [u64; 2], requester: u32) -> u64 {

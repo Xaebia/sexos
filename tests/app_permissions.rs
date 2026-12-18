@@ -71,8 +71,24 @@ fn spotlight_right_click_permission_reply_round_trip() {
             effective_net: true,
             overridden: true,
             default_net: false,
+            effective_cam: false,
+            effective_mic: false,
         })
     );
+    let wf = encode_reply_full(true, true, false, true, true, false);
+    assert_eq!(
+        decode_reply(wf),
+        Some(PermissionReply {
+            ok: true,
+            effective_net: true,
+            overridden: false,
+            default_net: true,
+            effective_cam: true,
+            effective_mic: false,
+        })
+    );
+    assert!(default_cam("kaleidoscope") && default_mic("kaleidoscope"));
+    assert!(!default_cam("jot") && !default_mic("jot"));
     // Reject wrong tag or reserved bits.
     assert_eq!(decode_reply(0), None);
     assert_eq!(decode_reply(w | (1 << 12)), None);
@@ -83,7 +99,7 @@ fn startup_network_defaults_grant_tether_and_deny_offline_apps() {
     assert!(default_network("tether"));
     assert!(!default_network("mesh"));
     assert!(!default_network("jot"));
-    // Explicit override in `/system/app-permissions.cfg` still revokes tether's +net.
+    // Explicit override in `/system/app-permissions.cfg` still revokes tether's +net until recovery sweep.
     let mut table = PermissionTable::new();
     assert!(table.set_net("tether", false));
     let reply = program_store::loaded_with_net_override(
@@ -91,4 +107,35 @@ fn startup_network_defaults_grant_tether_and_deny_offline_apps() {
         table.override_of("tether").and_then(|e| e.net),
     );
     assert_eq!(program_store::decode_reply_net_override(reply), Some(false));
+}
+
+#[test]
+fn upgraded_machine_and_caller_auth_rules_never_block_spindle_tether() {
+    // Rule 1 + Rule 2: upgraded machine config with stale net=0 on spindle/tether is cleaned
+    // on boot without wiping user preferences for other apps.
+    let mut upgraded = PermissionTable::parse(b"spindle net=0\ntether net=0\nquil net=1\nloom net=0\n");
+    upgraded.ensure_recovery_allows();
+    assert!(upgraded.effective_network("spindle"));
+    assert!(upgraded.effective_network("tether"));
+    assert!(upgraded.effective_network("quil"));
+    assert!(!upgraded.effective_network("loom"));
+
+    // Rule 3: pure caller checks for net policy pushes and security file writes.
+    assert!(is_policy_pusher(FILES_PD));
+    assert!(!is_policy_pusher(0));
+    assert!(!is_policy_pusher(25));
+    assert!(is_security_file_writer(b"tatami"));
+    assert!(is_security_file_writer(b"settings"));
+    assert!(!is_security_file_writer(b"quil"));
+    assert!(!is_security_file_writer(b"web"));
+    assert_eq!(program_name_from_root(b"/data/streamtube"), Some(b"streamtube".as_slice()));
+    assert_eq!(program_name_from_root(b"/bin/spindle"), Some(b"spindle".as_slice()));
+    assert_eq!(program_name_from_root(b"/tmp/evil"), None);
+
+    let (a0, a1, a2) = encode_policy_bind(42, true, b"streamtube");
+    let decoded = decode_policy_bind(a0, a1, a2).unwrap();
+    assert_eq!(decoded.0, 42);
+    assert!(decoded.1);
+    assert_eq!(&decoded.2[..decoded.3], b"streamtube");
+    assert_eq!(decode_policy_bind(0, a1, a2), None);
 }

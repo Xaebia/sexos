@@ -17,8 +17,12 @@
 #![cfg_attr(not(test), no_std)]
 #[cfg(feature = "repair")]
 extern crate alloc;
+#[cfg(all(not(feature = "repair"), feature = "crypt"))]
+extern crate alloc;
 #[cfg(feature = "repair")]
 pub mod check;
+#[cfg(feature = "crypt")]
+pub mod crypt;
 #[cfg(all(test, feature = "repair"))]
 mod powercut;
 
@@ -88,7 +92,9 @@ const REC_HEAD: usize = KEY_BYTES + 2;
 pub enum Error { Io, Corrupt, NoSpace, NotFound, Exists, NotDir, IsDir, NotEmpty, Name, TooBig, Poisoned, Unformatted, Stale,
     /// The disk holds a sound superblock of a newer format than this sexfs reads: leave
     /// it alone (never repair or format it); a newer system reads it.
-    TooNew }
+    TooNew,
+    /// Wrong passkey, missing authorization, or locked encrypted volume.
+    PermissionDenied }
 pub type Result<T> = core::result::Result<T, Error>;
 
 pub trait Device {

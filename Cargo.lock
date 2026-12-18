@@ -1163,6 +1163,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hmac 0.13.0",
  "keepass",
+ "leeloo-keychain",
  "rust-argon2",
  "sha1 0.11.0",
  "sha2 0.11.1",
@@ -6595,10 +6596,18 @@ dependencies = [
 name = "leeloo-keychain"
 version = "0.1.0"
 dependencies = [
+ "aes 0.9.4",
+ "argon2",
  "base64 0.23.1",
+ "cbc",
+ "chacha20 0.10.2",
  "chacha20poly1305",
  "hmac 0.12.1",
+ "miniz_oxide 0.8.9",
+ "salsa20",
  "sha2 0.10.9",
+ "shibari",
+ "zeroize",
 ]
 
 [[package]]
@@ -7971,6 +7980,7 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 name = "patchwork"
 version = "0.1.0"
 dependencies = [
+ "ed25519-compact",
  "sex-crypt",
  "sha2 0.10.9",
 ]
@@ -9655,18 +9665,26 @@ dependencies = [
 name = "settings"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "chacha20poly1305",
+ "hmac 0.12.1",
+ "leeloo-accounts",
  "leeloo-keychain",
  "leeloo-trousseau",
  "leeloo-wink",
+ "serde_json",
  "sex-app",
+ "sex-collar",
  "sex-config",
  "sex-fetch",
  "sex-font",
  "sex-keymap",
  "sex-l10n",
+ "sex-net",
  "sex-pdx",
  "sex-shape",
  "sex-theme",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -9913,6 +9931,7 @@ dependencies = [
  "blake3",
  "crc32fast",
  "ed25519-compact",
+ "patchwork",
  "sex-crypt",
  "sha2 0.10.9",
 ]
@@ -10233,6 +10252,7 @@ dependencies = [
  "sex-pdx",
  "sex-program-rules",
  "sex-vmd",
+ "sha2 0.10.9",
  "spin",
  "spinning_top 0.3.0",
  "tap",
@@ -10883,6 +10903,9 @@ dependencies = [
 name = "sexfiles"
 version = "0.1.0"
 dependencies = [
+ "leeloo-keychain",
+ "patchwork",
+ "sex-collar",
  "sex-config",
  "sex-crypt",
  "sex-disk",
@@ -10894,6 +10917,7 @@ dependencies = [
  "sex-volumes",
  "sexfs",
  "sha2 0.10.9",
+ "shibari",
  "spin",
  "zeroize",
 ]
@@ -10901,6 +10925,12 @@ dependencies = [
 [[package]]
 name = "sexfs"
 version = "0.1.0"
+dependencies = [
+ "leeloo-keychain",
+ "sex-crypt",
+ "shibari",
+ "zeroize",
+]
 
 [[package]]
 name = "sexgate"
@@ -13279,6 +13309,7 @@ name = "valentine"
 version = "0.1.0"
 dependencies = [
  "sex-app",
+ "sex-html",
  "sex-mail",
  "sex-pdx",
  "weft",
@@ -14193,6 +14224,7 @@ dependencies = [
  "sex-web",
  "sex-webaudio",
  "sex-youtube",
+ "silkbar-model",
 ]
 
 [[package]]

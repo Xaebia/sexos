@@ -116,6 +116,7 @@ mod sweep_command;
 mod power_command;
 mod score_command;
 mod play_command;
+mod setup_command;
 static mut HISTORY_STATUS:sex_pdx::spindle_status::Publisher=sex_pdx::spindle_status::Publisher::new(0,0);
 static mut HISTORY_IO:history_persistence::Client=history_persistence::Client::new();
 
@@ -773,6 +774,22 @@ fn service_state_command(args: &[u8], sb: &mut Scrollback) {
 
 fn crashes_command(sb: &mut Scrollback) {
     use sex_pdx::crash_log as crash;
+    if let Some(mb) = crash::boot_measure() {
+        let mut line = [0u8; 160];
+        let mut dhex = [0u8; 64];
+        let hn = crash::hex_into(&mb.digest, &mut dhex);
+        let dstr = core::str::from_utf8(&dhex[..hn]).unwrap_or("?");
+        let n = {
+            let mut w = Cursor { buf: &mut line, len: 0 };
+            let _ = core::fmt::Write::write_fmt(&mut w, format_args!("Measured boot: {} ({} modules), digest {}...", mb.status.label(), mb.module_count, &dstr[..hn.min(16)]));
+            w.len
+        };
+        sb.push(&line[..n]);
+        serial_println!("[spindle.crashes.boot_measure] status={} modules={} digest={}", mb.status.label(), mb.module_count, dstr);
+    } else {
+        sb.push(b"Measured boot: unverified (unavailable).");
+        serial_println!("[spindle.crashes.boot_measure] status=unverified modules=0");
+    }
     let Some((count, boot)) = crash::status() else { sb.push(b"Crash records are not available here."); return };
     serial_println!("[spindle.crashes] count={}", count);
     if count == 0 { sb.push(b"Nothing has crashed. No records from this start or earlier ones."); return; }
@@ -867,6 +884,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
         b"boot-reconnect"=>{unsafe{(*core::ptr::addr_of_mut!(autoconf::AUTOCONF)).trigger_reconnect(sb);}true},
         b"hotswap"=>{tether_command::hotswap_command(args,sb);true},
         b"play"=>{unsafe{play_command::PLAY.command(args,sb);}true},
+        b"setup"=>{unsafe{(*core::ptr::addr_of_mut!(setup_command::SETUP)).start(args,sb);}true},
         b"sweep"=>{sweep_command::command(args,sb);true},
         b"power"=>{power_command::power_command(sb);true},
         b"score"=>{score_command::command(args,sb);true},
@@ -904,8 +922,9 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             sb.push(b"  graft [go] [GIB] [IMG]   put SexOS beside the other systems on this disk; without go, only plans");
             sb.push(b"  graft parts              list GPT partitions (type, size, replaceable status)");
             sb.push(b"  graft replace N [go]     safely replace ONLY partition #N with SexOS A/B + Store");
-            sb.push(b"  update [URL]           get the newest signed release into the other system slot, tried once");
-            sb.push(b"  boot once ENTRY|nvidia start a boot menu entry on the next start only, then restart");
+            sb.push(b"  graft repair [go] [IMG]  scan & repair GPT/ESP/broken slot without touching /store (alias: repair)");
+            sb.push(b"  update [URL|rollback]    install newest signed release, or roll back to previous slot");
+            sb.push(b"  boot once ENTRY|nvidia | boot rollback   one-time boot entry or safe rollback");
             sb.push(b"  firmware nvidia [PATH] put the NVIDIA GPU firmware (fetched to /NVGSP.PAK) on the EFI partition");
             sb.push(b"  gpu nvidia on|off|status power the NVIDIA GPU on or back off (D3cold) without a reboot");
             sb.push(b"  spawn N C    start C background copies of program N");
@@ -922,6 +941,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             sb.push(b"  hw [all|TEXT|save [PATH]]  hardware report from the boot log; save writes it to a file");
             sb.push(b"  hw record [PATH|off]  rewrite the hardware report every 30 s (two files in turn)");
             sb.push(b"  tether HOST[:PORT]|find|off|sweep  stream Spindle to tether_host.py (find: search the LAN) or run Wi-Fi sweep");
+            sb.push(b"  setup [later|status]  defer first-boot setup (setup.later=1) or check setup status");
             sb.push(b"  sweep sched|ipc|nvme|all  real-hardware syscall, IPC v2, and NVMe read benchmarks");
             sb.push(b"  power | profile [NAME] | fan  ACPI sensors, AWCC fan RPMs, and thermal profiles");
             sb.push(b"  score [boot|mem|idle|power|launch NAME TAG]  numbers for the x17 vs Linux scoreboard");
@@ -1536,7 +1556,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
         b"firmware" => {unsafe{update_command::firmware(args,sb);}true},
         b"pkg" => {unsafe{pkg_command::PKG.command(args,sb);}true},
         b"silk" => {unsafe{(*core::ptr::addr_of_mut!(silk_command::SILK)).command(args,sb);}true},
-        b"cd"|b"pwd"|b"mkdir"|b"rm"|b"mv"|b"cat"|b"sum"|b"write"|b"append"|b"touch"|b"df"|b"graft"|b"install"|b"mount"|b"unmount"|b"organize" => unsafe{fs_commands::FS.submit_line(cmd,args,sb)},
+        b"cd"|b"pwd"|b"mkdir"|b"rm"|b"mv"|b"cat"|b"sum"|b"write"|b"append"|b"touch"|b"df"|b"graft"|b"install"|b"repair"|b"mount"|b"unmount"|b"organize" => unsafe{fs_commands::FS.submit_line(cmd,args,sb)},
         // Dreamroot (formerly Date, program `date`): the calendar window. `run +net dreamroot`
         // adds the network for CalDAV.
         b"dreamroot" => {
@@ -2975,6 +2995,7 @@ pub extern "C" fn _start() -> ! {
         if msg.type_id==1&&msg.caller_pd==11&&unsafe{autoconf::AUTOCONF.receive(msg.arg0,sb)}{if sb.total_lines!=capture_lines{unsafe{content_render(&line,sb);}}continue;}
         if msg.type_id==1&&msg.caller_pd==11&&unsafe{play_command::PLAY.receive(msg.arg0,sb)}{unsafe{content_render(&line,sb);}continue;}
         if msg.type_id==1&&msg.caller_pd==11&&unsafe{fs_commands::FS.receive(msg.arg0,sb)}{unsafe{content_render(&line,sb);}continue;}
+        if msg.type_id==1&&msg.caller_pd==11&&unsafe{(*core::ptr::addr_of_mut!(setup_command::SETUP)).receive(msg.arg0,sb)}{if sb.total_lines!=capture_lines{unsafe{content_render(&line,sb);}}continue;}
         if let Some(r)=unsafe{DISPLAY_IO.receive(msg.caller_pd,msg.arg0)}{
             sex_pdx::serial_record!("[spindle.display.batch.admitted] target={} sid={} sequence={} paint={} bytes={}",instance_pd(),r.surface,r.stamp.sequence,r.stamp.paint,r.bytes);
             continue;

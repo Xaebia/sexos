@@ -150,3 +150,94 @@ fn remote_pictures_stay_blocked_and_search_finds() {
     for r in typed(&mut ui, "eight") { v.on(&mut ui, &r); }
     assert_eq!(v.rows().iter().map(|r| r.uid).collect::<Vec<_>>(), [3]);
 }
+
+#[test]
+fn html_email_renders_safely_and_contact_autocomplete_suggests() {
+    let srv = Store::shared();
+    srv.borrow_mut().add_user("bob@example.org", "pw");
+    let html_msg = concat!(
+        "From: Alice <alice@example.org>\r\n",
+        "To: bob@example.org\r\n",
+        "Subject: Quarterly Update\r\n",
+        "Date: Sat, 14 Nov 2026 04:00:00 +0000\r\n",
+        "Message-ID: <html1@x>\r\n",
+        "Content-Type: text/html; charset=utf-8\r\n\r\n",
+        "<h1>Highlights</h1><p>Read <a href=\"https://sexos.org/notes\">notes</a>.</p>",
+        "<script>evil()</script><img src=\"https://tracker.example/x.png\" alt=\"Tracker\">\r\n",
+    ).as_bytes().to_vec();
+    srv.borrow_mut().deliver("bob@example.org", "INBOX", vec![], html_msg);
+    let mut s = Mailstore::default();
+    let a = store::guess_account("Bob", "bob@example.org");
+    s.put_account(a.clone());
+    let mut c = imap::Client::connect(FixtureConn::imap(&srv)).unwrap();
+    c.authenticate(&Auth::Plain { user: "bob@example.org", password: "pw" }).unwrap();
+    let mut bodies = MemoryBodies::default();
+    sync::folders(&mut c, &mut s, &a.id, &mut bodies).unwrap();
+    sync::folder(&mut c, &mut s, &a.id, "INBOX", 50, &mut bodies).unwrap();
+
+    let mut ui = ui();
+    let mut v = Valentine::build(&mut ui, s, Outbox::default());
+    let path = store::body_path(&a.id, "INBOX", v.store.folder(&a.id, "INBOX").unwrap().uid_validity, 1);
+    let raw = bodies.0.get(&path).unwrap().clone();
+    v.show(&mut ui, Ref { account: a.id.clone(), folder: "INBOX".into(), uid: 1 }, &raw);
+    assert!(ui.text_of(v.widget("note").unwrap()).contains("not loaded"));
+    assert!(!v.contacts.suggest("ali", 4).is_empty());
+
+    // Open composer and type "ali" in To -> autocomplete cache finds Alice.
+    for r in ui.handle(Event::Key(Key { control: true, ..Key::typed('n') })) { v.on(&mut ui, &r); }
+    assert_eq!(v.view, View::Compose);
+    let to = v.widget("to").unwrap();
+    ui.focus(Some(to));
+    for r in typed(&mut ui, "ali") { v.on(&mut ui, &r); }
+    assert_eq!(v.contacts.suggest("ali", 4)[0].email, "alice@example.org");
+}
+
+#[test]
+fn oauth_setup_enables_add_and_saves_signin_oauth() {
+    let mut ui = ui();
+    let mut v = Valentine::build(&mut ui, Mailstore::default(), Outbox::default());
+    assert_eq!(v.view, View::Setup);
+
+    let email = v.widget("email").unwrap();
+    ui.focus(Some(email));
+    for r in typed(&mut ui, "ada@gmail.com") { v.on(&mut ui, &r); }
+    ui.focus(v.widget("name"));
+    for r in typed(&mut ui, "Ada") { v.on(&mut ui, &r); }
+
+    let oauth_btn = v.widget("oauth-button").unwrap();
+    let add_btn = v.widget("add").unwrap();
+    assert!(ui.is_enabled(oauth_btn));
+    assert!(!ui.is_enabled(add_btn));
+
+    let out = v.on(&mut ui, &Response::Clicked(oauth_btn));
+    let account = match &out[..] {
+        [Do::OAuthStart(a)] => a.clone(),
+        o => panic!("expected OAuthStart, got {o:?}"),
+    };
+    v.show_oauth_prompt(&mut ui, "https://accounts.google.com/o/oauth2/v2/auth?state=s1");
+
+    let code_id = v.widget("oauth-code").unwrap();
+    ui.focus(Some(code_id));
+    for r in typed(&mut ui, "http://127.0.0.1:48123/callback?code=c1&state=s1") { v.on(&mut ui, &r); }
+    let ex = v.on(&mut ui, &Response::Clicked(v.widget("oauth-finish").unwrap()));
+    match &ex[..] {
+        [Do::OAuthExchange { account: a, pasted }] => {
+            assert_eq!(a.id, account.id);
+            assert!(pasted.contains("code=c1"));
+        }
+        o => panic!("expected OAuthExchange, got {o:?}"),
+    }
+
+    // Program seals token into oauth.sealed, updates oauth_accounts, and finishes prompt.
+    v.set_oauth_accounts(&mut ui, vec![account.id.clone()]);
+    v.finish_oauth_prompt(&mut ui, true, "OAuth2 signed in (token sealed in Valentine vault)");
+
+    assert!(ui.text_of(v.widget("key-state").unwrap()).contains("✓"));
+    assert!(ui.text_of(v.widget("setup-problems").unwrap()).is_empty());
+    assert!(ui.is_enabled(add_btn));
+
+    assert_eq!(v.on(&mut ui, &Response::Clicked(add_btn)), vec![Do::Accounts]);
+    assert_eq!(v.view, View::Reader);
+    assert_eq!(v.store.accounts.len(), 1);
+    assert_eq!(v.store.accounts[0].sign_in, store::SignIn::OAuth);
+}

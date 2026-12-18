@@ -21,6 +21,27 @@ impl<C: Conn> Client<C> {
         Ok(c)
     }
 
+    /// Connect over plaintext TCP (port 587) and upgrade to TLS via STARTTLS (RFC 3207).
+    pub fn connect_starttls(conn: C, client_name: &str) -> Result<Self> {
+        let mut c = Self::connect(conn, client_name)?;
+        if !c.has_extension("STARTTLS") {
+            return Err(Error::Refused("SMTP server does not advertise STARTTLS".into()));
+        }
+        c.command("STARTTLS", 220)?;
+        c.io.ensure_clean_starttls()?;
+        c.io.conn.start_tls()?;
+        let r = c.command(&format!("EHLO {client_name}"), 250)?;
+        c.extensions = r.lines.iter().skip(1).map(|l| l.to_ascii_uppercase()).collect();
+        Ok(c)
+    }
+
+    pub fn has_extension(&self, ext: &str) -> bool {
+        self.extensions.iter().any(|e| {
+            let head = e.split_whitespace().next().unwrap_or("");
+            head.eq_ignore_ascii_case(ext)
+        })
+    }
+
     pub fn into_conn(self) -> C { self.io.conn }
 
     pub fn reply(&mut self) -> Result<Reply> {

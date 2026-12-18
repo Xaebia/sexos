@@ -238,6 +238,8 @@ static mut FOCUSED_SURFACE_ID: u64 = 0;
 static mut MOTION: sex_pdx::window_motion::Motion<32> = sex_pdx::window_motion::Motion::new();
 /// Animation frames at 60 Hz (pacing.rs).
 static mut PACER: pacing::Pacer = pacing::Pacer::new();
+/// Detected panel refresh rate in millihertz (for `display.refresh_rate = auto`).
+static mut HARDWARE_REFRESH_MHZ: u32 = 60_000;
 /// Frame times for the Super+Shift+F HUD and the periodic serial summary.
 static mut FRAME_METER: pacing::FrameMeter = pacing::FrameMeter::new();
 /// Draws moving windows at their tweened geometry in this frame's scene.
@@ -3089,8 +3091,11 @@ fn raster_batch(target:&frame_output::Target<'_>,scene: &scene::SceneSnapshot,pl
     lock_screen::draw(fb,w,h,total);
     draw_cursor_z_top(fb,w,h,total,true,scene);
     // Protected marker is the final writer: network/chrome/cursor cannot hide it.
+    let paint_rec=||unsafe{recording_indicator::paint(fb,w,h,&scene.bar,scene.metrics.scale(),DEFAULT_THEME.urgent,DEFAULT_THEME.chip_fill)};
     if scene.recording.is_some() {
-        if !unsafe{recording_indicator::paint(fb,w,h,&scene.bar,scene.metrics.scale(),DEFAULT_THEME.urgent,DEFAULT_THEME.chip_fill)}{return false;}
+        if !paint_rec(){return false;}
+    }else if scene.bar.bell_state.media_capture_mask!=0{
+        if !paint_rec(){return false;}
     }
     true
 }
@@ -3122,13 +3127,13 @@ fn render_prepared(fb:*mut u32,w:usize,h:usize,bar:&SilkBar,requested:Plan)->Opt
     // A cursor-only frame wrote only where the arrow was and where it is now (the
     // lock screen, a recording marker and the magnifier paint more): publication
     // compares those rows, not both whole frames, for every pointer move.
-    if plan.cursor_only()&&scene.recording.is_none()&&!sex_pdx::access_view::active()&&!sex_pdx::screen_state::lock().locked{
+    if plan.cursor_only()&&scene.recording.is_none()&&scene.bar.bell_state.media_capture_mask==0&&!sex_pdx::access_view::active()&&!sex_pdx::screen_state::lock().locked{
         let span=CURSOR_ARROW_H*(scene.metrics.scale()as usize).max(3);
         let arrow_after=unsafe{CURSOR_UNDER_VALID.then_some(CURSOR_UNDER_Y)};
         let rows=[arrow_before,arrow_after].into_iter().flatten().fold(frame_output::Rows::NONE,|r,y|
             if r.is_empty(){frame_output::Rows{first:y,end:y+span}}else{frame_output::Rows{first:r.first.min(y),end:r.end.max(y+span)}});
         preparation.limit_rows(rows);
-    }else if matches!(plan.content,Content::None)&&plan.strip&&scene.recording.is_none()&&!sex_pdx::access_view::active()&&!sex_pdx::screen_state::lock().locked{
+    }else if matches!(plan.content,Content::None)&&plan.strip&&scene.recording.is_none()&&scene.bar.bell_state.media_capture_mask==0&&!sex_pdx::access_view::active()&&!sex_pdx::screen_state::lock().locked{
         preparation.limit_rows(frame_output::Rows{first:0,end:(scene.metrics.bar()as usize).min(h)});
     }
     if !preparation.commit(|frame|publish_frame(fb,w,h,frame)){backup.restore();return None;}
@@ -4854,6 +4859,8 @@ fn browser_text_binding_live(lifecycle: &surface_lifecycle::Lifecycle, owner: u3
     binding.admits(owner, task, sid) && bitmap_binding_live(lifecycle, binding)
 }
 
+static mut MEDIA_CAPTURE_TRACKER: silkbar_model::MediaCaptureTracker = silkbar_model::MediaCaptureTracker::new();
+
 fn prepare_app_cleanup(lifecycle: &mut surface_lifecycle::Lifecycle, bar: &mut SilkBar) -> bool {
     // A retained scene cannot be retired or release cleanup custody.
     if unsafe{(*core::ptr::addr_of!(RENDER_SCENE)).is_valid()}{return false;}
@@ -4883,6 +4890,7 @@ fn prepare_app_cleanup(lifecycle: &mut surface_lifecycle::Lifecycle, bar: &mut S
                 }
                 FOCUSED_SURFACE_ID = refs.focused_sid;
                 bar.phase1.active_app_sid = refs.active_app_sid;
+                let _ = MEDIA_CAPTURE_TRACKER.retire_owner(bar, info.target_pd);
                 TOKEN_BUF_OWNER = refs.token_owner;
                 TOKEN_BUF_CALL1_RECEIVED = refs.token_pending;
                 if !refs.token_pending { TOKEN_BUF_ARG0 = 0; TOKEN_BUF_ARG1 = 0; TOKEN_BUF_ARG2 = 0; }
@@ -5027,6 +5035,7 @@ pub extern "C" fn _start() -> ! {
         match intel::take_over(geometry.width,geometry.height,address,geometry.pitch/4){
             Ok(gpu)=>unsafe{
                 let hz_mhz = gpu.active_refresh_mhz();
+                HARDWARE_REFRESH_MHZ = hz_mhz;
                 (*core::ptr::addr_of_mut!(PACER)).set_refresh_mhz(hz_mhz);
                 (*core::ptr::addr_of_mut!(FRAME_METER)).set_refresh_mhz(hz_mhz);
                 FB_PTR=gpu.front_address();FB_PITCH=gpu.pitch() as u32;INTEL=Some(gpu);
@@ -5039,6 +5048,7 @@ pub extern "C" fn _start() -> ! {
         match amd::take_over(geometry.width,geometry.height,address,geometry.pitch/4){
             Ok(gpu)=>unsafe{
                 let hz_mhz = gpu.active_refresh_mhz();
+                HARDWARE_REFRESH_MHZ = hz_mhz;
                 (*core::ptr::addr_of_mut!(PACER)).set_refresh_mhz(hz_mhz);
                 (*core::ptr::addr_of_mut!(FRAME_METER)).set_refresh_mhz(hz_mhz);
                 FB_PTR=gpu.front_address();FB_PITCH=gpu.pitch() as u32;AMD=Some(gpu);
@@ -5803,6 +5813,16 @@ pub extern "C" fn _start() -> ! {
                             needs_full_redraw = true;
                             sex_pdx::serial_record!("[display.frame.meter.hud] on={} frames={} p95={} p99={} slow={}", meter.hud_enabled() as u8, meter.total_frames(), meter.percentile(95), meter.percentile(99), meter.slow_frames());
                         }
+                        if msg.arg2 & (1 << 2) != 0 {
+                            let choice = ((msg.arg2 >> 8) & 0xFF) as usize;
+                            let target_mhz = pacing::mhz_for_refresh_choice(choice, unsafe { HARDWARE_REFRESH_MHZ });
+                            let pacer = unsafe { &mut *core::ptr::addr_of_mut!(PACER) };
+                            if pacer.refresh_hz() != (target_mhz + 500) / 1000 {
+                                pacer.set_refresh_mhz(target_mhz);
+                                meter.set_refresh_mhz(target_mhz);
+                                sex_pdx::serial_record!("[display.refresh] choice={} hz={}", choice, pacer.refresh_hz());
+                            }
+                        }
                         let dir = msg.arg1 as u8 as i8;
                         if dir != 0 { motion.workspace(dir, unsafe { FB_W } as u32 / 8, sex_pdx::get_ticks()); }
                         sex_pdx::serial_record!("[display.motion] on={} dir={}", motion.enabled() as u8, dir);
@@ -5981,6 +6001,13 @@ pub extern "C" fn _start() -> ! {
                                 static mut CIVIL_REJECT_BUDGET:u8=32;
                                 unsafe{if CIVIL_REJECT_BUDGET>0{CIVIL_REJECT_BUDGET-=1;sex_pdx::serial_record!("[sexdisplay.clock.civil.rejected] pd={} task={} reason={:?} effects=0",msg.caller_pd,msg.caller_task,error);}}
                             },
+                        }
+                        continue;
+                    }
+                    if msg.arg0 as u32 == UpdateKind::SetMediaCapture as u32 {
+                        if unsafe { MEDIA_CAPTURE_TRACKER.apply(&mut bar, msg.caller_pd, msg.arg0, msg.arg1, msg.arg2) } == Ok(true) {
+                            pending_paint.request_full();
+                            needs_top_strip_redraw = true;
                         }
                         continue;
                     }

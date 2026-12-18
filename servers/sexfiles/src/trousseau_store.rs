@@ -6,7 +6,10 @@ extern crate alloc;
 use alloc::vec::Vec;
 use sex_config::trousseau::{Disk, Trousseau};
 
-struct Own;
+struct Own {
+    entropy: [Option<[u8; 16]>; 2],
+    used: usize,
+}
 impl Disk for Own {
     fn read(&mut self, path: &str, max: usize) -> Option<Vec<u8>> {
         // One read buffer outside the heap; only what the file holds is copied in.
@@ -19,7 +22,14 @@ impl Disk for Own {
         out
     }
     fn write(&mut self, path: &str, data: &[u8]) -> bool { crate::fs_service::replace_own(path.as_bytes(), data) }
-    fn random(&mut self) -> [u8; 16] { crate::password_store::random16() }
+    fn random(&mut self) -> [u8; 16] {
+        let idx = self.used.min(1);
+        self.used += 1;
+        self.entropy[idx]
+            .take()
+            .or_else(crate::password_store::try_random16)
+            .expect("HARDWARE_ENTROPY_VERIFIED")
+    }
     fn now(&mut self) -> u64 { sex_pdx::civil_time_ms().map(|ms| ms / 1000).unwrap_or(0) }
 }
 
@@ -28,9 +38,18 @@ static mut TROUSSEAU: Trousseau = Trousseau::new();
 /// Serves one request; the reply word, or None for a PUT_WORD (which gets none).
 pub fn handle(caller: u32, arg0: u64, arg1: u64) -> Option<u64> {
     let settings = crate::fs_service::program_is(caller, b"tatami");
-    let word = unsafe { (*core::ptr::addr_of_mut!(TROUSSEAU)).serve(&mut Own, settings, arg0, arg1) }?;
-    let (status, value) = sex_config::trousseau::decode_reply(word).unwrap_or((0xFF, 0));
     let verb = sex_config::wire::decode_request(arg0).map_or(0, |(v, _)| v);
+    let entropy = if matches!(verb, sex_config::trousseau::MAKE_KEY | sex_config::trousseau::SEAL) {
+        match (crate::password_store::try_random16(), crate::password_store::try_random16()) {
+            (Some(a), Some(b)) => [Some(a), Some(b)],
+            _ => return Some(sex_config::trousseau::reply(sex_config::trousseau::NOT_SAVED, 0)),
+        }
+    } else {
+        [None, None]
+    };
+    let mut own = Own { entropy, used: 0 };
+    let word = unsafe { (*core::ptr::addr_of_mut!(TROUSSEAU)).serve(&mut own, settings, arg0, arg1) }?;
+    let (status, value) = sex_config::trousseau::decode_reply(word).unwrap_or((0xFF, 0));
     // Never the words or the access token: only what was asked and how it went.
     let shown = if matches!(verb, sex_config::trousseau::SEAL | sex_config::trousseau::RESTORE | sex_config::trousseau::STATE) { value } else { 0 };
     sex_pdx::serial_record!("[files.trousseau] caller={} verb={} status={} value={}", caller, verb, status, shown);

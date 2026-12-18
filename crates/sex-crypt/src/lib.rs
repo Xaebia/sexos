@@ -15,6 +15,7 @@ pub mod hybrid;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::{Aes256, Block};
 use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
 
 pub const MAGIC: &[u8; 8] = b"SEXCRYPT";
 pub const VERSION: u32 = 1;
@@ -31,25 +32,161 @@ pub enum Error {
     Corrupt,
     /// Not enough memory for the key derivation the header asks for.
     NoMemory,
+    /// Hardware entropy source (`rdseed`/`rdrand`) unavailable or exhausted (fail-closed).
+    NoEntropy,
+    /// Caller lacks permission to unwrap or mutate volume key material.
+    PermissionDenied,
+}
+
+impl Error {
+    pub const fn is_auth_denied(self) -> bool {
+        matches!(self, Self::WrongPassword | Self::PermissionDenied)
+    }
+}
+
+/// Pure caller authorization check for volume key operations (Rule 3).
+/// Rejects unbound domain 0 and untrusted callers before touching key material.
+pub const fn authorize_volume_caller(caller_pd: u32, is_trusted_service: bool) -> Result<(), Error> {
+    if caller_pd == 0 || !is_trusted_service {
+        Err(Error::PermissionDenied)
+    } else {
+        Ok(())
+    }
+}
+
+/// Fail-closed hardware entropy source for salts, nonces, and master keys.
+pub trait EntropySource {
+    fn fill_entropy(&mut self, out: &mut [u8]) -> Result<(), Error>;
+}
+
+/// Hardware CPU entropy (`asm!` `rdseed` -> `rdrand`, fail-closed, zero timer fallback,
+/// zero LLVM intrinsics).
+pub struct HardwareEntropy;
+
+impl EntropySource for HardwareEntropy {
+    fn fill_entropy(&mut self, out: &mut [u8]) -> Result<(), Error> {
+        hardware_entropy(out)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn cpuid_asm(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
+    let eax: u32;
+    let mut ebx: u64 = 0;
+    let ecx: u32;
+    let edx: u32;
+    unsafe {
+        core::arch::asm!(
+            "xchg {ebx_tmp}, rbx",
+            "cpuid",
+            "xchg {ebx_tmp}, rbx",
+            ebx_tmp = inout(reg) ebx,
+            inout("eax") leaf => eax,
+            inout("ecx") subleaf => ecx,
+            lateout("edx") edx,
+            options(nomem, nostack),
+        );
+    }
+    (eax, ebx as u32, ecx, edx)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn hw_rand64() -> Result<u64, Error> {
+    let (max_leaf, _, _, _) = cpuid_asm(0, 0);
+    let has_rdseed = max_leaf >= 7 && (cpuid_asm(7, 0).1 & (1 << 18)) != 0;
+    if has_rdseed {
+        for _ in 0..32 {
+            let word: u64;
+            let ok: u8;
+            unsafe {
+                core::arch::asm!(
+                    "rdseed {w}",
+                    "setc {c}",
+                    w = out(reg) word,
+                    c = out(reg_byte) ok,
+                    options(nomem, nostack),
+                );
+            }
+            if ok == 1 {
+                return Ok(word);
+            }
+        }
+    }
+    let has_rdrand = max_leaf >= 1 && (cpuid_asm(1, 0).2 & (1 << 30)) != 0;
+    if has_rdrand {
+        for _ in 0..32 {
+            let word: u64;
+            let ok: u8;
+            unsafe {
+                core::arch::asm!(
+                    "rdrand {w}",
+                    "setc {c}",
+                    w = out(reg) word,
+                    c = out(reg_byte) ok,
+                    options(nomem, nostack),
+                );
+            }
+            if ok == 1 {
+                return Ok(word);
+            }
+        }
+    }
+    Err(Error::NoEntropy)
+}
+
+/// Fills `out` using fail-closed CPU hardware entropy (`asm!` `rdseed`/`rdrand`).
+/// Never falls back to timers/TSC and never uses LLVM intrinsics.
+pub fn hardware_entropy(out: &mut [u8]) -> Result<(), Error> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        for chunk in out.chunks_mut(8) {
+            let mut word = hw_rand64()?;
+            chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
+            word.zeroize();
+        }
+        Ok(())
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = out;
+        Err(Error::NoEntropy)
+    }
 }
 
 /// Argon2id cost: memory in KiB, passes, lanes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cost { pub memory_kib: u32, pub passes: u32, pub lanes: u32 }
 impl Cost {
-    /// About a second on one core of a laptop; more under QEMU's software CPU.
+    /// Production passkey KDF profile: Argon2id `m=64 MiB, t=3, p=1`.
     pub const DEFAULT: Cost = Cost { memory_kib: 64 * 1024, passes: 3, lanes: 1 };
-    /// For a service whose memory is small: 16 MiB, more passes (RFC 9106's second
-    /// recommended option scaled down, still far above what a GPU farm likes).
+    /// Explicit alias for the mandatory passkey baseline (`m=64 MiB, t=3`).
+    pub const PASSKEY_DEFAULT: Cost = Self::DEFAULT;
+    /// Legacy/constrained profile: 16 MiB, 4 passes. Existing headers keep unlocking.
     pub const SMALL: Cost = Cost { memory_kib: 16 * 1024, passes: 4, lanes: 1 };
 }
 
 /// XTS-AES-256 with a 512-bit key: the first half encrypts, the second makes tweaks.
+/// Zeroes key-schedule memory on drop/lock.
 pub struct Xts { data: Aes256, tweak: Aes256 }
+
+impl Drop for Xts {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
 
 impl Xts {
     pub fn new(key: &[u8; KEY]) -> Xts {
         Xts { data: Aes256::new_from_slice(&key[..32]).unwrap(), tweak: Aes256::new_from_slice(&key[32..]).unwrap() }
+    }
+    /// Scrubs AES key schedules in RAM (called automatically on Drop).
+    pub fn wipe(&mut self) {
+        let ptr = (self as *mut Self).cast::<u8>();
+        let len = core::mem::size_of::<Self>();
+        for i in 0..len {
+            unsafe { core::ptr::write_volatile(ptr.add(i), 0); }
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     }
     fn first_tweak(&self, unit: u64) -> [u8; 16] {
         let mut t = [0u8; 16];
@@ -74,18 +211,27 @@ impl Xts {
             for i in (1..16).rev() { t[i] = (t[i] << 1) | (t[i - 1] >> 7); }
             t[0] = (t[0] << 1) ^ (carry * 0x87);
         }
+        t.zeroize();
     }
 }
 
-fn kek(password: &[u8], salt: &[u8; 32], cost: Cost) -> Result<[u8; KEY], Error> {
+fn kek(password: &[u8], salt: &[u8; 32], cost: Cost) -> Result<Zeroizing<[u8; KEY]>, Error> {
     let params = argon2::Params::new(cost.memory_kib, cost.passes, cost.lanes, Some(KEY)).map_err(|_| Error::Corrupt)?;
     let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
     // Its working memory is asked for, not assumed: a server that can't grow says so.
     let mut blocks: alloc::vec::Vec<argon2::Block> = alloc::vec::Vec::new();
     blocks.try_reserve_exact(cost.memory_kib as usize).map_err(|_| Error::NoMemory)?;
     blocks.resize(cost.memory_kib as usize, argon2::Block::default());
-    let mut out = [0u8; KEY];
-    a.hash_password_into_with_memory(password, salt, &mut out, &mut blocks[..]).map_err(|_| Error::Corrupt)?;
+    let mut out = Zeroizing::new([0u8; KEY]);
+    let res = a.hash_password_into_with_memory(password, salt, &mut *out, &mut blocks[..]);
+    let block_bytes = unsafe {
+        core::slice::from_raw_parts_mut(
+            blocks.as_mut_ptr().cast::<u8>(),
+            blocks.len() * core::mem::size_of::<argon2::Block>(),
+        )
+    };
+    block_bytes.zeroize();
+    res.map_err(|_| Error::Corrupt)?;
     Ok(out)
 }
 fn check(master: &[u8; KEY]) -> [u8; 32] {
@@ -112,11 +258,29 @@ pub fn header_into(h: &mut [u8; HEADER], password: &[u8], salt: &[u8; 32], maste
     h[16..20].copy_from_slice(&cost.passes.to_le_bytes());
     h[20..24].copy_from_slice(&cost.lanes.to_le_bytes());
     h[32..64].copy_from_slice(salt);
-    let mut wrapped = *master;
-    Xts::new(&kek(password, salt, cost)?).encrypt(WRAP_UNIT, &mut wrapped);
-    h[64..128].copy_from_slice(&wrapped);
+    let mut wrapped = Zeroizing::new(*master);
+    let k = kek(password, salt, cost)?;
+    Xts::new(&k).encrypt(WRAP_UNIT, &mut *wrapped);
+    h[64..128].copy_from_slice(&*wrapped);
     h[128..160].copy_from_slice(&check(master));
     Ok(())
+}
+/// Generates a fresh 32-byte salt and 64-byte master key from `rng` (fail-closed) and
+/// wraps the volume key using Argon2id (`cost`, e.g., `Cost::PASSKEY_DEFAULT`).
+pub fn header_with_entropy(
+    passkey: &[u8],
+    cost: Cost,
+    rng: &mut dyn EntropySource,
+) -> Result<([u8; HEADER], Zeroizing<[u8; KEY]>), Error> {
+    if passkey.is_empty() {
+        return Err(Error::PermissionDenied);
+    }
+    let mut salt = Zeroizing::new([0u8; 32]);
+    let mut master = Zeroizing::new([0u8; KEY]);
+    rng.fill_entropy(&mut *salt)?;
+    rng.fill_entropy(&mut *master)?;
+    let hdr = header(passkey, &salt, &master, cost)?;
+    Ok((hdr, master))
 }
 /// The cost a header asks for, or why it can't be read.
 pub fn cost(h: &[u8]) -> Result<Cost, Error> {
@@ -128,19 +292,39 @@ pub fn cost(h: &[u8]) -> Result<Cost, Error> {
     if !(8..=1024 * 1024).contains(&c.memory_kib) || !(1..=16).contains(&c.passes) || !(1..=8).contains(&c.lanes) { return Err(Error::Corrupt); }
     Ok(c)
 }
-/// The volume's key, if `password` is the one it was wrapped with.
-pub fn unlock(h: &[u8], password: &[u8]) -> Result<[u8; KEY], Error> {
+/// The volume's key wrapped in `Zeroizing`, if `password` is the one it was wrapped with.
+pub fn unlock_zeroizing(h: &[u8], password: &[u8]) -> Result<Zeroizing<[u8; KEY]>, Error> {
     let cost = cost(h)?;
     let salt: [u8; 32] = h[32..64].try_into().unwrap();
-    let mut master: [u8; KEY] = h[64..128].try_into().unwrap();
-    Xts::new(&kek(password, &salt, cost)?).decrypt(WRAP_UNIT, &mut master);
+    let mut master = Zeroizing::new([0u8; KEY]);
+    master.copy_from_slice(&h[64..128]);
+    let k = kek(password, &salt, cost)?;
+    Xts::new(&k).decrypt(WRAP_UNIT, &mut *master);
     if check(&master)[..] != h[128..160] { return Err(Error::WrongPassword); }
     Ok(master)
 }
+/// The volume's key, if `password` is the one it was wrapped with.
+pub fn unlock(h: &[u8], password: &[u8]) -> Result<[u8; KEY], Error> {
+    unlock_zeroizing(h, password).map(|z| *z)
+}
 /// The same volume key under a new password (and a new salt).
 pub fn rewrap(h: &[u8], old: &[u8], new: &[u8], salt: &[u8; 32]) -> Result<[u8; HEADER], Error> {
-    let master = unlock(h, old)?;
+    let master = unlock_zeroizing(h, old)?;
     header(new, salt, &master, cost(h)?)
+}
+/// Rewraps an existing volume header under a new passkey using fail-closed entropy for the new salt.
+pub fn rewrap_with_entropy(
+    h: &[u8],
+    old: &[u8],
+    new: &[u8],
+    rng: &mut dyn EntropySource,
+) -> Result<[u8; HEADER], Error> {
+    if new.is_empty() {
+        return Err(Error::PermissionDenied);
+    }
+    let mut salt = Zeroizing::new([0u8; 32]);
+    rng.fill_entropy(&mut *salt)?;
+    rewrap(h, old, new, &salt)
 }
 
 #[cfg(test)]

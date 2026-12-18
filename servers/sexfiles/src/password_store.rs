@@ -10,34 +10,31 @@ const CALLERS: usize = 8;
 const SHELL: u32 = 3;
 static mut STAGES: [(u32, Staging); CALLERS] = [const { (0, Staging::new()) }; CALLERS];
 
-struct Disk;
+struct Disk {
+    salt: Option<[u8; 16]>,
+}
 impl Store for Disk {
     fn load(&mut self, out: &mut [u8; STORED_MAX]) -> Option<usize> {
         crate::fs_service::read_own(PATH, out).filter(|n| *n > 0)
     }
     fn save(&mut self, text: &[u8]) -> bool { crate::fs_service::replace_own(PATH, text) }
-    fn salt(&mut self) -> [u8; 16] { random16() }
+    fn salt(&mut self) -> [u8; 16] {
+        self.salt.expect("SET_SALT_VERIFIED")
+    }
 }
 
 /// Whether `/system/password` holds a password.
-pub fn is_set() -> bool { let mut out = [0u8; STORED_MAX]; Disk.load(&mut out).is_some() }
+pub fn is_set() -> bool {
+    let mut out = [0u8; STORED_MAX];
+    Disk { salt: None }.load(&mut out).is_some()
+}
 
-/// A salt need only be unique: the CPU's RDRAND, mixed with time and a counter.
-pub fn random16() -> [u8; 16] {
-    static mut COUNT: u64 = 0;
+/// Hardware entropy only (`asm!` `rdseed` -> `rdrand` via `sex-crypt`), fail-closed.
+/// Never falls back to timers/ticks or zero salts.
+pub fn try_random16() -> Option<[u8; 16]> {
     let mut out = [0u8; 16];
-    for half in out.chunks_mut(8) {
-        let mut r: u64 = 0;
-        let mut ok: u8 = 0;
-        for _ in 0..10 {
-            unsafe { core::arch::asm!("rdrand {r}", "setc {ok}", r = out(reg) r, ok = out(reg_byte) ok, options(nomem, nostack)); }
-            if ok != 0 { break; }
-        }
-        let count = unsafe { COUNT += 1; COUNT };
-        let mixed = r ^ sex_pdx::get_ticks().rotate_left(17) ^ count.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        half.copy_from_slice(&mixed.to_le_bytes());
-    }
-    out
+    sex_crypt::hardware_entropy(&mut out).ok()?;
+    Some(out)
 }
 
 fn stage(caller: u32) -> &'static mut Staging {
@@ -74,6 +71,19 @@ fn on_deep_stack(f: &mut dyn FnMut()) {
 pub fn handle(caller: u32, arg0: u64, arg1: u64) -> Option<u64> {
     let may_set = crate::fs_service::program_is(caller, b"tatami");
     let mut status = s::INVALID;
+    let is_set_verb = sex_config::wire::decode_request(arg0).is_some_and(|(v, _)| v == s::SET);
+    let verified_salt = if is_set_verb {
+        match try_random16() {
+            Some(salt) => Some(salt),
+            None => {
+                stage(caller).staged(arg1 as usize);
+                sex_pdx::serial_record!("[files.password] caller={} verb={} status=no_entropy", caller, s::SET);
+                return Some(s::reply(s::NOT_SAVED));
+            }
+        }
+    } else {
+        None
+    };
     // The lock screen's password also opens the encrypted home: keep a copy before
     // CHECK wipes the staged bytes.
     let check = sex_config::wire::decode_request(arg0).is_some_and(|(v, _)| v == s::CHECK);
@@ -81,7 +91,8 @@ pub fn handle(caller: u32, arg0: u64, arg1: u64) -> Option<u64> {
     let n = (arg1 as usize).min(s::MAX);
     let for_home = check && caller == SHELL && n > 0;
     if for_home { home[..n].copy_from_slice(stage(caller).staged(n)); }
-    on_deep_stack(&mut || status = s::serve(stage(caller), may_set, arg0, arg1, &mut Disk));
+    let mut disk = Disk { salt: verified_salt };
+    on_deep_stack(&mut || status = s::serve(stage(caller), may_set, arg0, arg1, &mut disk));
     if for_home && matches!(status, s::OK | s::NO_PASSWORD) {
         if let Some(st) = crate::fs_service::home_unlock_from_lock_screen(&home[..n]) {
             sex_pdx::serial_record!("[files.password.home] status={}", st);

@@ -52,6 +52,97 @@ pub const fn effective_boot_mask(raw_mask: i32, customized: bool, quiet_desktop:
     }
 }
 
+/// True when first-boot OOBE (`setup.done == 0 && setup.later == 0`) should suppress
+/// background login startup apps on a fresh quiet desktop boot.
+pub const fn should_suppress_for_oobe(
+    setup_done: i32,
+    setup_later: i32,
+    quiet_desktop: bool,
+    restarts: u32,
+) -> bool {
+    setup_done == 0 && setup_later == 0 && quiet_desktop && restarts == 0
+}
+
+/// Effective `startup.programs` mask considering OOBE clutter suppression.
+/// Essential remote/session connectivity (`DEFAULT_STARTUP_MASK`, i.e. `tether` and
+/// `spindle`) is NEVER held behind OOBE; only extra user clutter is suppressed.
+pub const fn effective_boot_mask_with_oobe(
+    raw_mask: i32,
+    customized: bool,
+    quiet_desktop: bool,
+    oobe_blocking: bool,
+) -> i32 {
+    let base = effective_boot_mask(raw_mask, customized, quiet_desktop);
+    if oobe_blocking {
+        base & sex_config::DEFAULT_STARTUP_MASK
+    } else {
+        base
+    }
+}
+
+/// Remaining startup mask once OOBE finishes: clears any apps already launched
+/// during OOBE so `tether` is never started twice while releasing deferred extras.
+pub const fn remaining_after_oobe(full_mask: i32, launched_mask: i32) -> i32 {
+    full_mask & !launched_mask
+}
+
+/// Pure OOBE-aware startup-plan state transition helper shared by `poll()` and host tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StartupProgress {
+    pub done: bool,
+    pub deferred_for_oobe: bool,
+    pub launched_mask: i32,
+    pub has_plan: bool,
+    pub next: usize,
+}
+
+impl StartupProgress {
+    pub const fn new() -> Self {
+        Self {
+            done: false,
+            deferred_for_oobe: false,
+            launched_mask: 0,
+            has_plan: false,
+            next: 0,
+        }
+    }
+
+    /// Prepares `self` for building/continuing the plan at the current `oobe_blocking`
+    /// state. Returns `true` if any previously built OOBE plan must be discarded so
+    /// deferred non-default apps are planned now that OOBE cleared.
+    pub fn begin_poll(&mut self, oobe_blocking: bool) -> bool {
+        if self.deferred_for_oobe && !oobe_blocking {
+            self.deferred_for_oobe = false;
+            self.has_plan = false;
+            self.next = 0;
+            return true;
+        }
+        if oobe_blocking {
+            self.deferred_for_oobe = true;
+        }
+        false
+    }
+
+    pub fn record_launched(&mut self, program: &str) {
+        if let Some(idx) = sex_config::program_index(program.as_bytes()).filter(|&i| i < 31) {
+            self.launched_mask |= 1i32 << idx;
+        }
+        self.next += 1;
+    }
+
+    /// Marks completion when the current plan has no remaining entries.
+    /// Returns `true` if `done` transitioned to `true`.
+    pub fn finish_plan(&mut self, oobe_blocking: bool) -> bool {
+        if oobe_blocking {
+            self.deferred_for_oobe = true;
+            false
+        } else {
+            self.done = true;
+            true
+        }
+    }
+}
+
 /// Next program in [`PROGRAMS`] at or after `from` that `startup::poll` should launch.
 /// When `quiet_desktop` is true, `"spindle"` is owned by `boot_windows::poll` (which
 /// handles the Whorl fallback) so it is skipped here to avoid launching Spindle twice.
@@ -72,10 +163,7 @@ pub fn next_startup_program(mask: i32, from: usize, quiet_desktop: bool) -> Opti
 /// Planned program names ready to launch at login, in DAG wave order.
 static mut PLAN: Option<Vec<String>> = None;
 #[cfg(not(test))]
-/// The next index into `PLAN` to launch.
-static mut NEXT: usize = 0;
-#[cfg(not(test))]
-static mut DONE: bool = false;
+static mut PROGRESS: StartupProgress = StartupProgress::new();
 
 #[cfg(not(test))]
 unsafe fn build_plan(mask: i32) -> Vec<String> {
@@ -139,34 +227,46 @@ unsafe fn build_plan(mask: i32) -> Vec<String> {
 #[cfg(not(test))]
 /// From the main loop.
 pub unsafe fn poll() {
-    if DONE || !crate::config_watch::current() || crate::lock::locked() || crate::boot_windows::spindle_pending() {
+    let oobe_blocking = crate::boot_windows::oobe_blocking();
+    let progress = &mut *core::ptr::addr_of_mut!(PROGRESS);
+    if progress.done || !crate::config_watch::current() || crate::lock::locked() || crate::boot_windows::spindle_pending() {
         return;
     }
     if sex_pdx::crash_log::restarts() > 0 {
-        DONE = true;
+        progress.done = true;
         sex_pdx::serial_record!("[shell.startup.skipped] reason=restarted");
         return;
     }
-    let mask = effective_boot_mask(
+    let mask = effective_boot_mask_with_oobe(
         crate::config_watch::value(id::STARTUP),
         crate::config_watch::value(id::STARTUP_CUSTOMIZED) != 0,
         crate::boot_windows::quiet(),
+        oobe_blocking,
     );
     let plan_slot = &mut *core::ptr::addr_of_mut!(PLAN);
-    let plan = plan_slot.get_or_insert_with(|| build_plan(mask));
-    let Some(name) = plan.get(NEXT) else {
-        DONE = true;
-        sex_pdx::serial_record!("[shell.startup.done] chosen={}", mask.count_ones());
+    if progress.begin_poll(oobe_blocking) {
+        *plan_slot = None;
+    }
+    let effective = remaining_after_oobe(mask, progress.launched_mask);
+    let plan = plan_slot.get_or_insert_with(|| {
+        progress.has_plan = true;
+        build_plan(effective)
+    });
+    let Some(name) = plan.get(progress.next) else {
+        if progress.finish_plan(oobe_blocking) {
+            sex_pdx::serial_record!("[shell.startup.done] chosen={}", mask.count_ones());
+        }
         return;
     };
     let Some(packed) = sex_pdx::program_store::pack_name(name.as_bytes()) else {
-        NEXT += 1;
+        progress.next += 1;
         return;
     };
     // Another start is under way (a person's, or the last of these): try again later.
     if !crate::program_start_own(packed) {
         return;
     }
+    progress.record_launched(name);
     // Grant default `+net` for network startup apps (e.g. `tether`), matching Spotlight.
     // `program_start_own` sets `PROGRAM_OWN_LAUNCH`, so per-app overrides in
     // `/system/app-permissions.cfg` still take precedence when Files replies.
@@ -174,7 +274,6 @@ pub unsafe fn poll() {
         crate::PROGRAM_NETWORK = true;
     }
     sex_pdx::serial_record!("[shell.startup.run] program={}", name);
-    NEXT += 1;
 }
 
 #[cfg(test)]
@@ -264,5 +363,85 @@ mod tests {
         // Quiet desktop boot inherits defaults when uncustomized, and honours 0 when customized.
         assert_eq!(effective_boot_mask(0, false, true), DEFAULT_STARTUP_MASK);
         assert_eq!(effective_boot_mask(0, true, true), 0);
+    }
+
+    #[test]
+    fn first_boot_oobe_triggers_only_when_setup_pending_and_never_holds_tether() {
+        let cfg = Config::new();
+        assert_eq!(cfg.value(id::SETUP_DONE), 0);
+        assert_eq!(cfg.value(id::SETUP_LATER), 0);
+        let mesh_bit = 1 << sex_config::program_index(b"mesh").unwrap();
+
+        // First boot on quiet desktop: OOBE auto-launches, keeps tether/spindle enabled,
+        // and suppresses non-essential extra startup clutter (e.g. mesh).
+        assert!(should_suppress_for_oobe(0, 0, true, 0));
+        let during_oobe = effective_boot_mask_with_oobe(
+            cfg.value(id::STARTUP) | mesh_bit,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(during_oobe, DEFAULT_STARTUP_MASK);
+        assert_eq!(collect(during_oobe, true), vec!["tether"]);
+
+        // Once user completes setup (SETUP_DONE = 1) or clicks "Set Up Later" (SETUP_LATER = 1),
+        // extra startup apps are released too.
+        assert!(!should_suppress_for_oobe(1, 0, true, 0));
+        assert!(!should_suppress_for_oobe(0, 1, true, 0));
+        assert!(!should_suppress_for_oobe(1, 1, true, 0));
+        assert_eq!(
+            effective_boot_mask_with_oobe(cfg.value(id::STARTUP) | mesh_bit, true, true, false),
+            DEFAULT_STARTUP_MASK | mesh_bit
+        );
+        // After OOBE finishes, already-launched `tether` is masked out so only deferred extras run.
+        let tether_bit = 1 << sex_config::program_index(b"tether").unwrap();
+        let remaining = remaining_after_oobe(
+            effective_boot_mask_with_oobe(cfg.value(id::STARTUP) | mesh_bit, true, true, false),
+            tether_bit,
+        );
+        assert_eq!(collect(remaining, true), vec!["mesh"]);
+
+        // Crash-restarted shell or non-quiet proof VM never auto-launches/blocks OOBE.
+        assert!(!should_suppress_for_oobe(0, 0, true, 1));
+        assert!(!should_suppress_for_oobe(0, 0, false, 0));
+    }
+
+    #[test]
+    fn tether_launch_during_oobe_followed_immediately_by_oobe_clear_still_runs_deferred_extras() {
+        let mesh_bit = 1 << sex_config::program_index(b"mesh").unwrap();
+        let raw_mask = DEFAULT_STARTUP_MASK | mesh_bit;
+        let mut p = StartupProgress::new();
+        let mut plan: Option<Vec<&'static str>> = None;
+
+        // Poll 1 (`oobe_blocking = true`): builds OOBE plan with `tether` only, launches `tether`
+        // (`next` becomes 1), and sets `deferred_for_oobe = true` on the same poll.
+        assert!(!p.begin_poll(true));
+        assert!(p.deferred_for_oobe);
+        let mask1 = effective_boot_mask_with_oobe(raw_mask, true, true, true);
+        let list1 = plan.get_or_insert_with(|| {
+            p.has_plan = true;
+            collect(remaining_after_oobe(mask1, p.launched_mask), true)
+        });
+        assert_eq!(*list1, vec!["tether"]);
+        let name1 = list1[p.next];
+        p.record_launched(name1);
+        assert_eq!(p.next, 1);
+        assert!(!p.done);
+
+        // OOBE clears before Poll 2 (e.g. remote `setup later` or `tatami` exit):
+        // Poll 2 MUST rebuild the plan (clearing the exhausted OOBE plan) instead of setting `done`.
+        assert!(p.begin_poll(false));
+        plan = None;
+        let mask2 = effective_boot_mask_with_oobe(raw_mask, true, true, false);
+        let list2 = plan.get_or_insert_with(|| {
+            p.has_plan = true;
+            collect(remaining_after_oobe(mask2, p.launched_mask), true)
+        });
+        assert_eq!(*list2, vec!["mesh"]);
+        let name2 = list2[p.next];
+        p.record_launched(name2);
+        assert!(list2.get(p.next).is_none());
+        assert!(p.finish_plan(false));
+        assert!(p.done);
     }
 }

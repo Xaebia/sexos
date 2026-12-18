@@ -18,8 +18,11 @@ mod l10n;
 mod grants;
 mod model;
 mod os_migrator;
+mod password_manager;
 mod profile_sync;
+mod security;
 mod setup;
+mod updater;
 mod updates;
 mod wink;
 
@@ -84,8 +87,98 @@ fn save_app_perms(window: &mut Window, m: &mut Model, gui: &GuiState, notice: &s
     }
 }
 
+fn caller_is_keyholder(gui: &GuiState) -> bool {
+    security::caller_is_keyholder_allowed(
+        gui.account.password_set,
+        gui.account.exists,
+        gui.account.home_state,
+        gui.security.keyholder_verified,
+    )
+}
+
+fn send_collar_pdx(op: u64, a0: u64, a1: u64, a2: u64) -> Option<u64> {
+    match sex_pdx::pdx_call_wait(sex_pdx::SLOT_STORAGE, op, a0, a1, a2) {
+        (0, word) => sex_collar::decode_pdx_ok(word),
+        _ => None,
+    }
+}
+
+fn verify_keyholder_password(window: &mut Window, m: &mut Model, gui: &mut GuiState) {
+    let n = gui.security.pass_len;
+    if n == 0 {
+        gui.security.note = b"Enter lock password to authorize Keyholder.";
+        gui.security.note_bad = true;
+        m.say("Enter lock password first.");
+        return;
+    }
+    let mut tmp = [0u8; 64];
+    tmp[..n].copy_from_slice(&gui.security.pass_buf[..n]);
+    gui.security.wipe_pass();
+    let res = settings::password(sex_config::secret::CHECK, &tmp[..n]);
+    for b in tmp.iter_mut() {
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    match res {
+        Ok(sex_config::secret::OK) | Ok(sex_config::secret::NO_PASSWORD) => {
+            gui.security.keyholder_verified = true;
+            gui.security.note = b"Keyholder session verified.";
+            gui.security.note_bad = false;
+            m.say("Keyholder verified.");
+        }
+        _ => {
+            gui.security.keyholder_verified = false;
+            gui.security.note = b"Incorrect lock password.";
+            gui.security.note_bad = true;
+            m.say("Keyholder password verification failed.");
+        }
+    }
+    let _ = window;
+}
+
+fn save_choke_rules(window: &mut Window, m: &mut Model, gui: &GuiState, notice: &str) {
+    let mut buf = [0u8; sex_pdx::app_permissions::FIREWALL_MAX_BYTES];
+    let n = gui.security.firewall.serialize(&mut buf);
+    match sex_app::files::write(window, sex_net::firewall::CHOKE_RULES_PATH_AT, &buf[..n]) {
+        Ok(()) => m.say(notice),
+        Err(_) => m.say("Could not save Choke firewall rules."),
+    }
+}
+
+fn load_security(window: &mut Window, m: &mut Model, gui: &mut GuiState) {
+    let mut gbuf = [0u8; sex_collar::TIMED_GRANTS_MAX_BYTES];
+    let mut rbuf = [0u8; 4096];
+    let mut dbuf = [0u8; 4096];
+    let mut cbuf = [0u8; sex_pdx::app_permissions::FIREWALL_MAX_BYTES];
+    let grants_s = sex_app::files::read(window, sex_collar::TIMED_GRANTS_PATH_AT.as_bytes(), &mut gbuf)
+        .ok()
+        .and_then(|n| core::str::from_utf8(&gbuf[..n]).ok());
+    let rules_s = sex_app::files::read(window, b"@/system/collar/rules", &mut rbuf)
+        .ok()
+        .and_then(|n| core::str::from_utf8(&rbuf[..n]).ok());
+    let diary_s = sex_app::files::read(window, sex_collar::DIARY_PATH_AT.as_bytes(), &mut dbuf)
+        .ok()
+        .and_then(|n| core::str::from_utf8(&dbuf[..n]).ok());
+    let choke_s = sex_app::files::read(window, sex_net::firewall::CHOKE_RULES_PATH_AT, &mut cbuf)
+        .ok()
+        .and_then(|n| core::str::from_utf8(&cbuf[..n]).ok());
+    let now_s = sex_pdx::get_ticks() / 1000;
+    if gui.security.load(grants_s, rules_s, diary_s, choke_s, now_s) {
+        // Trigger authoritative Collar PDX sweep & reload read-only view.
+        let _ = send_collar_pdx(sex_collar::OP_KEYHOLDER_REVOKE, 0, 0, 0);
+        if let Ok(n) = sex_app::files::read(window, sex_collar::TIMED_GRANTS_PATH_AT.as_bytes(), &mut gbuf) {
+            if let Ok(s) = core::str::from_utf8(&gbuf[..n]) {
+                let _ = gui.security.load(Some(s), rules_s, diary_s, choke_s, now_s);
+            }
+        }
+        m.say("Auto-revoked expired Keyholder grants.");
+    } else {
+        let _ = m;
+    }
+}
+
 fn load_grants(window: &mut Window, m: &mut Model, gui: &mut GuiState, rows: &mut [grants::Row; grants::ROWS_MAX]) -> usize {
     load_app_perms(window, gui);
+    load_security(window, m, gui);
     let (status, report) = sex_app::files::package(window, pkg::GRANTS, b"", 0);
     let n = if status == sex_pdx::fs::OK { grants::parse(&report, rows) } else { 0 };
     let defaults = [m.values.value(sex_config::id::FIRST_RUN_NETWORK), m.values.value(sex_config::id::FIRST_RUN_MICROPHONE)];
@@ -141,6 +234,14 @@ fn load_info(window: &mut Window, m: &mut Model, gui: &mut GuiState, page: &str)
         gui.updates.local_version = updates::parse_local_version(data);
         if !gui.updates.config_loaded {
             load_dotfiles_config(window, gui);
+        }
+        if gui.updates.system_status_len == 0 {
+            let ufacts = updater::UpdateFacts::parse(data);
+            if ufacts.installed {
+                let mut sbuf = [0u8; 96];
+                let sn = ufacts.format_status_banner(&mut sbuf);
+                gui.updates.set_system_status(&sbuf[..sn]);
+            }
         }
     }
     let mut text = [0u8; model::INFO_MAX];
@@ -274,87 +375,20 @@ fn save_dotfiles_config(window: &mut Window, gui: &mut GuiState, m: &mut Model) 
     false
 }
 
-/// Fetches `sexos-update.txt` from the configured release feed URL and compares against local version.
+/// Fetches `sexos-update.txt` + signatures, verifies them via `sexfiles`, and updates status.
 fn check_system_update(window: &mut Window, gui: &mut GuiState, m: &mut Model) {
     let _ = load_info(window, m, gui, "updates");
-    let mut url_buf = [0u8; 256];
-    let Some(url_len) = updates::build_update_index_url(gui.updates.config.feed_url_str(), &mut url_buf) else {
-        gui.updates.update_result = updates::UpdateCheckResult::Error;
-        gui.updates.set_system_status(b"Invalid release feed URL (must start with https:// or http://).");
-        m.say("Invalid release feed URL.");
-        return;
-    };
-    let url = core::str::from_utf8(&url_buf[..url_len]).unwrap_or("");
-    gui.updates.set_system_status(b"Checking for SexOS updates...");
-    m.say("Checking for SexOS updates...");
-    show(window, m, gui);
-
-    match http_get_bounded(window, url, None, updates::UPDATE_INDEX_MAX_BYTES) {
-        Ok((200, body)) => {
-            if let Some(index) = updates::parse_update_index(&body) {
-                let local = gui.updates.local_version.unwrap_or(0);
-                let result = updates::compare_update(local, index);
-                gui.updates.update_result = result;
-                gui.updates.system_checked = true;
-                let mut banner = [0u8; 96];
-                let blen = updates::format_update_banner(result, &mut banner);
-                gui.updates.set_system_status(&banner[..blen]);
-                sex_pdx::serial_record!(
-                    "[settings.updates.check] local={} remote={} bytes={}",
-                    local,
-                    index.version,
-                    index.bytes
-                );
-                m.say(core::str::from_utf8(&banner[..blen]).unwrap_or("Update check complete."));
-            } else {
-                gui.updates.update_result = updates::UpdateCheckResult::Error;
-                gui.updates.set_system_status(b"Update check failed: invalid sexos-update.txt format.");
-                m.say("Invalid sexos-update.txt response.");
-            }
-        }
-        Ok((status, _)) => {
-            gui.updates.update_result = updates::UpdateCheckResult::Error;
-            let msg = format!("Update check failed: HTTP {}", status);
-            gui.updates.set_system_status(msg.as_bytes());
-            sex_pdx::serial_record!("[settings.updates.check] http_status={}", status);
-            m.say("Update check failed.");
-        }
-        Err(why) => {
-            gui.updates.update_result = updates::UpdateCheckResult::Error;
-            let msg = format!("Update check failed: {}", why);
-            gui.updates.set_system_status(msg.as_bytes());
-            sex_pdx::serial_record!("[settings.updates.check] error={}", why);
-            m.say("Update check failed.");
-        }
-    }
+    #[cfg(all(not(test), target_os = "none"))]
+    updater::live::check_and_verify(window, gui, m, show, http_get_bounded);
 }
 
-/// Launches Spindle (with network) to run the signed A/B system update, or guides the user cleanly.
-fn install_system_update(gui: &mut GuiState, m: &mut Model) {
-    let custom_feed = gui.updates.config.feed_url_len > 0
-        && gui.updates.config.feed_url_str() != updates::DEFAULT_FEED_URL;
-    match sex_app::launch::run(b"spindle", b"", true, 1) {
-        Ok(()) => {
-            if custom_feed {
-                let msg = format!("Spindle launched - run: update {}", gui.updates.config.feed_url_str());
-                gui.updates.set_system_status(msg.as_bytes());
-            } else {
-                gui.updates.set_system_status(b"Spindle launched! Run 'update' to graft the new SexOS release.");
-            }
-            sex_pdx::serial_record!("[settings.updates.install] launched=spindle");
-            m.say("Spindle launched for SexOS update.");
-        }
-        Err(_) => {
-            if custom_feed {
-                let msg = format!("Open Spindle (Super+Enter) & run: update {}", gui.updates.config.feed_url_str());
-                gui.updates.set_system_status(msg.as_bytes());
-            } else {
-                gui.updates.set_system_status(b"Open Spindle (Super+Enter) and run: update");
-            }
-            sex_pdx::serial_record!("[settings.updates.install] launched=guide");
-            m.say("Open Spindle (Super+Enter) and run 'update'.");
-        }
-    }
+/// Directly verifies, downloads (Patchwork delta with full-image fallback), and stages the OTA
+/// update into the inactive A/B slot via `sexfiles` `w::UPDATE`.
+fn install_system_update(window: &mut Window, gui: &mut GuiState, m: &mut Model) {
+    let _ = load_info(window, m, gui, "updates");
+    #[cfg(all(not(test), target_os = "none"))]
+    updater::live::install_direct(window, gui, m, show, http_get_bounded);
+    let _ = load_info(window, m, gui, "updates");
 }
 
 /// Syncs known dotfiles from `https://raw.githubusercontent.com/<owner>/<repo>/<branch>/<path>`.
@@ -463,29 +497,33 @@ fn about_lines(k: &about::Facts, text: &mut [u8]) -> usize {
 }
 
 /// Queries `sexfiles` for the raw GPT partition table (`INSTALL_LIST | INSTALL_LIST_RAW`).
-fn refresh_install_parts(window: &mut Window, gui: &mut GuiState, m: &mut Model) {
+fn refresh_install_parts_raw(window: &mut Window, gui: &mut GuiState) -> &'static str {
     let mut raw = [0u8; 2048];
     let flags = sex_pdx::fs::INSTALL_LIST | sex_pdx::fs::INSTALL_LIST_RAW;
     match sex_app::files::install(window, b"", 0, flags, &mut raw) {
         Ok(n) => {
             gui.install.parse_raw(&raw[..n]);
             sex_pdx::serial_record!("[settings.install.list] parts={} total_sectors={}", gui.install.part_count, gui.install.total_sectors);
-            m.say("Disk partition table refreshed.");
+            "Disk partition table refreshed."
         }
         Err(e) => {
             gui.install.loaded = true;
             gui.install.set_report(b"Unable to read disk partitions from Files.");
             sex_pdx::serial_record!("[settings.install.list] error={}", e);
-            m.say("Could not read disk partition table.");
+            "Could not read disk partition table."
         }
     }
 }
 
+fn refresh_install_parts(window: &mut Window, gui: &mut GuiState, m: &mut Model) {
+    let msg = refresh_install_parts_raw(window, gui);
+    m.say(msg);
+}
+
 /// Dispatches a dry-run (`go = false`) or atomic (`go = true`) install request to `sexfiles`.
-fn run_install_action(window: &mut Window, gui: &mut GuiState, m: &mut Model, go: bool) {
+fn run_install_raw(window: &mut Window, gui: &mut GuiState, go: bool) -> (bool, &'static str) {
     let Some(row) = gui.install.selected_row().copied() else {
-        m.say("Select a replaceable partition or Free Space first.");
-        return;
+        return (false, "Select a replaceable partition or Free Space first.");
     };
     let (offset, mut flags) = if row.kind == candy_gui::DiskPartKind::FreeSpace {
         (0u64, 0u64)
@@ -494,8 +532,6 @@ fn run_install_action(window: &mut Window, gui: &mut GuiState, m: &mut Model, go
     };
     if go {
         flags |= sex_pdx::fs::INSTALL_GO;
-        m.say("Grafting SexOS... Do not power off.");
-        show(window, m, gui);
     }
     let mut out = [0u8; 2048];
     match sex_app::files::install(window, b"", offset, flags, &mut out) {
@@ -503,14 +539,79 @@ fn run_install_action(window: &mut Window, gui: &mut GuiState, m: &mut Model, go
             gui.install.set_report(&out[..n]);
             gui.install.plan_ready = !go;
             sex_pdx::serial_record!("[settings.install.run] go={} part={} bytes={}", go as u8, offset, n);
-            m.say(if go { "Graft completed. Reboot to start SexOS." } else { "Dry-run plan ready. Nothing written yet." });
+            (true, if go { "Graft completed. Reboot to start SexOS." } else { "Dry-run plan ready. Nothing written yet." })
         }
         Err(e) => {
             gui.install.set_report(b"Graft request was refused by Files.");
             sex_pdx::serial_record!("[settings.install.run] go={} part={} error={}", go as u8, offset, e);
-            m.say("Graft request failed.");
+            (false, "Graft request failed.")
         }
     }
+}
+
+fn run_install_action(window: &mut Window, gui: &mut GuiState, m: &mut Model, go: bool) {
+    if gui.install.selected_row().is_none() {
+        m.say("Select a replaceable partition or Free Space first.");
+        return;
+    }
+    if go {
+        m.say("Grafting SexOS... Do not power off.");
+        show(window, m, gui);
+    }
+    let (_, msg) = run_install_raw(window, gui, go);
+    m.say(msg);
+}
+
+/// Probes `/EFI/SEXOS/NVGSP.PAK` (via `facts::UPDATES` `nvgsp=`) and fallback `/firmware/NVGSP.PAK`.
+fn probe_nvgsp_status(window: &mut Window, gui: &mut GuiState) -> setup::NvgspStatus {
+    let mut buf = [0u8; 1024];
+    let on_esp = match sex_app::files::facts(window, sex_pdx::facts::UPDATES, &mut buf) {
+        Ok(n) => facts::field(&buf[..n], "nvgsp") == Some(b"1"),
+        Err(_) => false,
+    };
+    let status = if on_esp {
+        setup::NvgspStatus::OnEsp
+    } else if sex_app::files::size(window, b"/firmware/NVGSP.PAK").is_ok()
+        || sex_app::files::size(window, b"/NVGSP.PAK").is_ok()
+    {
+        setup::NvgspStatus::InStoreOnly
+    } else {
+        setup::NvgspStatus::Missing
+    };
+    gui.nvgsp_status = status;
+    sex_pdx::serial_record!("[settings.nvgsp] status={}", status.badge());
+    status
+}
+
+/// Queries encrypted `/home` state (`sex_pdx::home_lock::STATE`) and suggested size from `STORAGE` facts.
+fn refresh_home_state(window: &mut Window, gui: &mut GuiState) {
+    let mut sbuf = [0u8; 1024];
+    if let Ok(sn) = sex_app::files::facts(window, sex_pdx::facts::STORAGE, &mut sbuf) {
+        let mut s = setup::Setup::new();
+        s.apply_storage_facts(&sbuf[..sn]);
+        gui.account.home_mib = s.home_mib;
+    }
+    match sex_app::files::home_state(window) {
+        Ok(st) => {
+            gui.account.home_loaded = true;
+            gui.account.home_state = st;
+            gui.account.home_note_bad = false;
+            if st == 1 {
+                gui.security.keyholder_verified = false;
+                gui.security.wipe_pass();
+            }
+        }
+        Err(e) => {
+            gui.account.home_loaded = false;
+            sex_pdx::serial_record!("[settings.home] state=err status={}", e);
+        }
+    }
+    sex_pdx::serial_record!(
+        "[settings.home] loaded={} state={} mib={}",
+        gui.account.home_loaded as u8,
+        gui.account.home_state,
+        gui.account.home_mib
+    );
 }
 
 /// Bounded-timeout `sexnet` Wi-Fi status RPC (`sex_pdx::wifi_status`).
@@ -546,7 +647,7 @@ fn load_wifi_conf(window: &mut Window, gui: &mut GuiState) {
 }
 
 /// Persists `gui.wifi.known` to `/data/wifi.conf` in the multi-network format shared with Spindle.
-fn save_wifi_conf(window: &mut Window, gui: &GuiState, m: &mut Model) -> bool {
+fn save_wifi_conf_raw(window: &mut Window, gui: &GuiState) -> bool {
     let _ = sex_app::files::mkdir(window, b"/data");
     let mut buf = [0u8; candy_gui::WIFI_CONF_MAX];
     let n = gui.wifi.serialize_wifi_conf(&mut buf);
@@ -555,10 +656,16 @@ fn save_wifi_conf(window: &mut Window, gui: &GuiState, m: &mut Model) -> bool {
             sex_pdx::serial_record!("[settings.wifi.save] known={} bytes={}", gui.wifi.known_count, n);
             true
         }
-        Err(_) => {
-            m.say("Could not write /data/wifi.conf.");
-            false
-        }
+        Err(_) => false,
+    }
+}
+
+fn save_wifi_conf(window: &mut Window, gui: &GuiState, m: &mut Model) -> bool {
+    if save_wifi_conf_raw(window, gui) {
+        true
+    } else {
+        m.say("Could not write /data/wifi.conf.");
+        false
     }
 }
 
@@ -626,14 +733,13 @@ fn refresh_wifi_live(gui: &mut GuiState) {
 }
 
 /// Attempts to join `ssid` using `sexnet` if it appears in the current scan list.
-fn wifi_join_ssid(gui: &mut GuiState, ssid: &[u8], pass: &[u8], m: &mut Model) {
+fn wifi_join_raw(gui: &mut GuiState, ssid: &[u8], pass: &[u8]) -> &'static str {
     use sex_pdx::wifi_status as ws;
     let found = (0..gui.wifi.scan_count)
         .find(|&i| gui.wifi.scanned[i].ssid_bytes() == ssid)
         .map(|i| gui.wifi.scanned[i].scan_idx as u64);
     let Some(scan_idx) = found else {
-        m.say("Saved to /data/wifi.conf (auto-connects when in range).");
-        return;
+        return "Saved to /data/wifi.conf (auto-connects when in range).";
     };
     if pass.len() >= ws::PASSWORD_MIN {
         let parts = (pass.len() + 6) / 7;
@@ -646,7 +752,11 @@ fn wifi_join_ssid(gui: &mut GuiState, ssid: &[u8], pass: &[u8], m: &mut Model) {
     let _ = wifi_rpc(ws::JOIN, scan_idx, 0);
     gui.wifi.set_active_ssid(ssid);
     gui.wifi.set_status(b"Connecting...");
-    m.say("Saved to /data/wifi.conf and joining Wi-Fi...");
+    "Saved to /data/wifi.conf and joining Wi-Fi..."
+}
+
+fn wifi_join_ssid(gui: &mut GuiState, ssid: &[u8], pass: &[u8], m: &mut Model) {
+    m.say(wifi_join_raw(gui, ssid, pass));
 }
 
 fn submit_wifi_join(window: &mut Window, gui: &mut GuiState, m: &mut Model) {
@@ -694,6 +804,22 @@ fn show_setup(window: &mut Window, gui: &mut GuiState, s: &setup::Setup, status:
     window.show_pixels(w, h);
 }
 
+fn apply_gpu_mode_live(choice: i32) {
+    use sex_pdx::power as p;
+    let dgpu_mode = match choice {
+        1 => p::DGPU_ON,
+        2 => p::DGPU_OFF,
+        _ => p::DGPU_AUTO,
+    };
+    let r = p::control(p::CTL_DGPU, dgpu_mode);
+    sex_pdx::serial_record!(
+        "[settings.gpu.mode] choice={} dgpu_mode={} status={}",
+        choice,
+        dgpu_mode,
+        match r { Ok(()) => 0, Err(e) => e }
+    );
+}
+
 fn persist_setting(
     m: &mut Model,
     live_arena: &model::LiveConfigPublisher,
@@ -701,6 +827,9 @@ fn persist_setting(
     value: i32,
     generation: &mut u64,
 ) -> bool {
+    if key_id == id::GPU_MODE {
+        apply_gpu_mode_live(value);
+    }
     if key_id == id::STARTUP && m.values.value(id::STARTUP_CUSTOMIZED) == 0 {
         let pairs = [(id::STARTUP_CUSTOMIZED, 1), (id::STARTUP, value)];
         return persist_setting_batch(m, live_arena, &pairs, generation);
@@ -757,6 +886,9 @@ fn persist_setting_batch(
     let mut last_err: Option<sex_app::settings::Error> = None;
 
     for &(key_id, value) in pairs {
+        if key_id == id::GPU_MODE {
+            apply_gpu_mode_live(value);
+        }
         if key_id == id::STARTUP
             && m.values.value(id::STARTUP_CUSTOMIZED) == 0
             && !committed.iter().any(|&(k, _)| k == id::STARTUP_CUSTOMIZED)
@@ -941,24 +1073,79 @@ fn restore_run(window: &mut Window, gui: &mut GuiState) {
     load_backup(gui);
 }
 
+const TOTP_PREFIX: &str = "totp.";
+
+fn totp_entry_name(name: &str) -> Option<String> {
+    let full = alloc::format!("{TOTP_PREFIX}{name}");
+    leeloo_keychain::valid_name(full.as_bytes()).then_some(full)
+}
+
+fn set_totp_for(name: &str, secret_input: &str) {
+    let Some(totp_name) = totp_entry_name(name) else { return };
+    if let Some(raw) = password_manager::parse_totp_secret(secret_input) {
+        let b32 = leeloo_accounts::totp::base32(&raw);
+        let _ = sex_app::keychain::add(&totp_name, "token", "localhost", "tatami", "2fa-totp", &b32);
+    }
+}
+
+fn remove_totp_for(name: &str) {
+    if let Some(totp_name) = totp_entry_name(name) {
+        let _ = sex_app::keychain::prune(&totp_name);
+    }
+}
+
+fn refresh_totp_rows(gui: &mut GuiState) {
+    for i in 0..gui.keychain.count {
+        let r = &mut gui.keychain.rows[i];
+        if !r.has_totp {
+            r.totp_code.wipe();
+            r.totp_rem = 0;
+            continue;
+        }
+        let name = core::str::from_utf8(r.name.bytes()).unwrap_or("");
+        if let Some(totp_name) = totp_entry_name(name) {
+            if let Ok((code, rem)) = sex_app::keychain::totp(&totp_name) {
+                let code_s = alloc::format!("{code:06}");
+                r.totp_code.set(code_s.as_bytes());
+                r.totp_rem = rem;
+                continue;
+            }
+        }
+        r.totp_code.wipe();
+        r.totp_rem = 0;
+    }
+}
+
 /// The Keychain card: entries (never values) and the three latest uses.
 fn load_keychain(gui: &mut GuiState) {
     let k = &mut gui.keychain;
+    let mut totp_owners: Vec<String> = Vec::new();
     match sex_app::keychain::list_all() {
         Ok(all) => {
             k.available = true;
-            k.count = all.len().min(candy_gui::KEY_ROWS);
-            k.more = all.len() - k.count;
-            for (row, e) in k.rows.iter_mut().zip(all.iter()) {
+            let mut primary = Vec::new();
+            for e in all {
+                if let Some(owner) = e.item.name.strip_prefix(TOTP_PREFIX) {
+                    totp_owners.push(owner.into());
+                } else {
+                    primary.push(e);
+                }
+            }
+            k.count = primary.len().min(candy_gui::KEY_ROWS);
+            k.more = primary.len() - k.count;
+            for (row, e) in k.rows.iter_mut().zip(primary.iter()) {
                 row.name.set(e.item.name.as_bytes());
                 row.kind.set(e.item.kind.as_bytes());
                 row.sites.set(e.item.hosts.join(", ").as_bytes());
                 row.apps.set(e.programs.join(", ").as_bytes());
                 row.last_used = e.last_used;
+                row.has_totp = totp_owners.iter().any(|o| o == &e.item.name);
             }
         }
         Err(e) => { k.available = false; k.count = 0; k.more = 0; sex_pdx::serial_record!("[settings.keychain] list=fail status={}", e); }
     }
+    refresh_totp_rows(gui);
+    let k = &mut gui.keychain;
     k.uses_n = 0;
     if let Ok(log) = sex_app::keychain::uses() {
         for (when, program, name) in log.iter().rev().take(3) {
@@ -977,20 +1164,240 @@ fn load_keychain(gui: &mut GuiState) {
     sex_pdx::serial_record!("[settings.keychain] available={} entries={} uses={}", k.available as u8, k.count + k.more, k.uses_n);
 }
 
-/// Adds the form's entry; the typed key is wiped whatever happens.
+/// Adds or updates the form's entry; the typed key is wiped whatever happens.
 fn keychain_add(gui: &mut GuiState) {
     let k = &mut gui.keychain;
     fn text(b: &[u8]) -> &str { core::str::from_utf8(b).unwrap_or("") }
     let (kind, _) = candy_gui::KEY_KINDS[k.kind % candy_gui::KEY_KINDS.len()];
-    let r = sex_app::keychain::add(text(k.name.bytes()), kind, text(k.sites.bytes()), text(k.apps.bytes()), "", text(k.value.bytes()));
+    let name_str = String::from(text(k.name.bytes()));
+    let totp_str = String::from(text(k.totp.bytes()));
+    let was_edit = k.editing_row.is_some();
+    let r = sex_app::keychain::add(&name_str, kind, text(k.sites.bytes()), text(k.apps.bytes()), "", text(k.value.bytes()));
     k.value.wipe();
     match r {
-        Ok(()) => { k.clear_form(); k.note = b"Added. Only the apps and sites listed can use it."; k.note_bad = false; }
+        Ok(()) => {
+            if !totp_str.trim().is_empty() {
+                set_totp_for(&name_str, &totp_str);
+            }
+            k.clear_form();
+            k.note = if was_edit { b"Updated entry. Only the apps and sites listed can use it." } else { b"Added. Only the apps and sites listed can use it." };
+            k.note_bad = false;
+        }
         Err(sex_app::keychain::k::FULL) => { k.note = b"The keychain is full: prune a key first."; k.note_bad = true; }
         Err(sex_app::keychain::k::INVALID) => { k.note = b"Check the name, the sites and the key: one of them can't be used."; k.note_bad = true; }
         Err(_) => { k.note = b"The key could not be added."; k.note_bad = true; }
     }
     load_keychain(gui);
+}
+
+fn keychain_generate(gui: &mut GuiState) {
+    let k = &mut gui.keychain;
+    let res = if k.gen_passphrase {
+        password_manager::generate_passphrase(password_manager::PassphraseOptions::default())
+    } else {
+        password_manager::generate_password(password_manager::PasswordOptions::default())
+    };
+    match res {
+        Ok(generated) => {
+            k.value.set(generated.as_bytes());
+            k.note = if k.gen_passphrase {
+                b"Generated a 5-word BIP-39 passphrase into Key."
+            } else {
+                b"Generated a 20-char random password into Key."
+            };
+            k.note_bad = false;
+        }
+        Err(_) => {
+            k.note = b"Hardware CSPRNG unavailable; cannot generate key.";
+            k.note_bad = true;
+        }
+    }
+}
+
+fn keychain_edit(gui: &mut GuiState, row: usize) {
+    if row >= gui.keychain.count { return; }
+    let r = gui.keychain.rows[row];
+    let k = &mut gui.keychain;
+    k.name.set(r.name.bytes());
+    k.sites.set(r.sites.bytes());
+    k.apps.set(r.apps.bytes());
+    k.value.wipe();
+    k.totp.wipe();
+    k.kind = candy_gui::KEY_KINDS.iter().position(|(w, _)| w.as_bytes() == r.kind.bytes()).unwrap_or(2);
+    k.editing_row = Some(row);
+    k.focus = Some(candy_gui::KeyField::Value);
+    k.note = if r.has_totp {
+        b"Editing entry: secret & 2FA remain sealed in Keychain unless replaced."
+    } else {
+        b"Editing entry: update Sites/Apps/2FA and enter or Generate Key, then Save Changes."
+    };
+    k.note_bad = false;
+}
+
+fn keychain_copy_totp(window: &mut Window, gui: &mut GuiState, row: usize) {
+    if row >= gui.keychain.count { return; }
+    refresh_totp_rows(gui);
+    let r = gui.keychain.rows[row];
+    if !r.has_totp { return; }
+    if let Ok(code) = core::str::from_utf8(r.totp_code.bytes()) {
+        let _ = sex_app::clipboard::copy(window, code);
+        gui.keychain.note = b"Copied 6-digit 2FA code to clipboard.";
+        gui.keychain.note_bad = false;
+    }
+}
+
+fn collect_vault_entries_for_export(gui: &GuiState) -> Vec<password_manager::VaultEntry> {
+    let edited_secret = core::str::from_utf8(gui.keychain.value.bytes()).unwrap_or("").trim();
+    let edited_totp = core::str::from_utf8(gui.keychain.totp.bytes()).unwrap_or("").trim();
+    let mut out = Vec::new();
+    for i in 0..gui.keychain.count {
+        let r = &gui.keychain.rows[i];
+        let name = core::str::from_utf8(r.name.bytes()).unwrap_or("").to_string();
+        let kind = core::str::from_utf8(r.kind.bytes()).unwrap_or("password").to_string();
+        let sites = core::str::from_utf8(r.sites.bytes()).unwrap_or("").to_string();
+        let apps = core::str::from_utf8(r.apps.bytes()).unwrap_or("").to_string();
+        let totp_secret = if gui.keychain.editing_row == Some(i) && !edited_totp.is_empty() {
+            edited_totp.to_string()
+        } else {
+            String::new()
+        };
+        // Raw keychain secret & 2FA values never leave Leeloo Keychain unless explicitly entered
+        // in the editor buffer for the selected row; otherwise export metadata + placeholder.
+        let password = if gui.keychain.editing_row == Some(i) && !edited_secret.is_empty() {
+            edited_secret.to_string()
+        } else {
+            String::from(password_manager::SEALED_PLACEHOLDER)
+        };
+        out.push(password_manager::VaultEntry {
+            name,
+            kind,
+            sites,
+            apps,
+            username: String::new(),
+            password,
+            totp_secret,
+            note: String::from("Exported from Leeloo Keychain"),
+        });
+    }
+    out
+}
+
+fn keychain_export_vault(window: &mut Window, gui: &mut GuiState, kdbx: bool) {
+    let pass = core::str::from_utf8(gui.keychain.vault_pass.bytes()).unwrap_or("").to_string();
+    if pass.is_empty() {
+        gui.keychain.note = b"Type a Vault Key passphrase first to encrypt the export.";
+        gui.keychain.note_bad = true;
+        return;
+    }
+    let entries = collect_vault_entries_for_export(gui);
+    let Ok(entropy) = password_manager::hardware_entropy_40() else {
+        gui.keychain.note = b"Hardware CSPRNG unavailable; export aborted.";
+        gui.keychain.note_bad = true;
+        return;
+    };
+    let payload = if kdbx {
+        password_manager::export_kdbx(&entries, &pass, entropy)
+    } else {
+        password_manager::export_encrypted_json(&entries, &pass, entropy).map(|s| s.into_bytes())
+    };
+    let Ok(bytes) = payload else {
+        gui.keychain.note = b"Could not encrypt vault export.";
+        gui.keychain.note_bad = true;
+        return;
+    };
+    let default_name: &[u8] = if kdbx { b"leeloo-vault.kdbx" } else { b"leeloo-vault.json" };
+    let mut out = [0u8; sex_pdx::fs::PATH_BYTES];
+    let Ok(path) = sex_app::files::pick(window, sex_app::files::Pick::Save, default_name, &mut out).map(|p| p.to_vec()) else {
+        return;
+    };
+    match sex_app::files::write(window, &path, &bytes) {
+        Ok(()) => {
+            gui.keychain.vault_pass.wipe();
+            gui.keychain.note = if kdbx {
+                b"Exported standard KDBX 4.1 vault (2FA + metadata; sealed keys stay in Keychain)."
+            } else {
+                b"Exported encrypted JSON vault."
+            };
+            gui.keychain.note_bad = false;
+        }
+        Err(_) => {
+            gui.keychain.note = b"Could not save vault file.";
+            gui.keychain.note_bad = true;
+        }
+    }
+}
+
+fn keychain_import_vault(window: &mut Window, gui: &mut GuiState) {
+    let pass = core::str::from_utf8(gui.keychain.vault_pass.bytes()).unwrap_or("").to_string();
+    let mut out = [0u8; sex_pdx::fs::PATH_BYTES];
+    let Ok(path) = sex_app::files::pick(window, sex_app::files::Pick::Open, b"", &mut out).map(|p| p.to_vec()) else {
+        return;
+    };
+    let Ok(size) = sex_app::files::size(window, &path) else {
+        gui.keychain.note = b"Could not read vault file.";
+        gui.keychain.note_bad = true;
+        return;
+    };
+    let mut buf = alloc::vec![0u8; (size as usize).min(2 << 20)];
+    let Ok(n) = sex_app::files::read_at(window, &path, 0, &mut buf) else {
+        gui.keychain.note = b"Could not read vault file.";
+        gui.keychain.note_bad = true;
+        return;
+    };
+    buf.truncate(n);
+    match password_manager::import_vault_auto(&buf, &pass) {
+        Ok(entries) => {
+            let mut imported = 0usize;
+            let mut sealed_skipped = 0usize;
+            let mut totp_updated = 0usize;
+            for e in entries {
+                if e.is_sealed_placeholder() {
+                    sealed_skipped += 1;
+                    if !e.totp_secret.is_empty() && leeloo_keychain::valid_name(e.name.as_bytes()) {
+                        set_totp_for(&e.name, &e.totp_secret);
+                        totp_updated += 1;
+                    }
+                    continue;
+                }
+                if !leeloo_keychain::valid_name(e.name.as_bytes()) || !leeloo_keychain::valid_value(e.password.as_bytes()) {
+                    continue;
+                }
+                let kind = if matches!(e.kind.as_str(), "api_key" | "token" | "password") { e.kind.as_str() } else { "password" };
+                let sites = if e.sites.is_empty() { e.name.as_str() } else { e.sites.as_str() };
+                let apps = if e.apps.is_empty() { "web" } else { e.apps.as_str() };
+                if sex_app::keychain::add(&e.name, kind, sites, apps, &e.note, &e.password).is_ok() {
+                    if !e.totp_secret.is_empty() {
+                        set_totp_for(&e.name, &e.totp_secret);
+                    }
+                    imported += 1;
+                }
+            }
+            gui.keychain.vault_pass.wipe();
+            if imported > 0 {
+                gui.keychain.note = b"Imported vault entries into Leeloo Keychain.";
+                gui.keychain.note_bad = false;
+            } else if sealed_skipped > 0 {
+                gui.keychain.note = if totp_updated > 0 {
+                    b"Sealed placeholder entries kept unchanged; 2FA secrets restored."
+                } else {
+                    b"Skipped sealed placeholder entries (use Edit to set or re-enter secrets)."
+                };
+                gui.keychain.note_bad = false;
+            } else {
+                gui.keychain.note = b"No compatible entries found in vault.";
+                gui.keychain.note_bad = true;
+            }
+            load_keychain(gui);
+        }
+        Err(password_manager::VaultError::EmptyPassphrase) => {
+            gui.keychain.note = b"Enter the Vault Key passphrase first, then Import Vault.";
+            gui.keychain.note_bad = true;
+        }
+        Err(_) => {
+            gui.keychain.note = b"Wrong Vault Key passphrase or unsupported vault format.";
+            gui.keychain.note_bad = true;
+        }
+    }
 }
 
 /// `tatami keychain NAME<TAB>SITES<TAB>APPS`: another app (Valentine adding a mail
@@ -1021,7 +1428,9 @@ fn keychain_from_args(window: &mut Window, m: &mut Model, gui: &mut GuiState) {
 fn keychain_prune(gui: &mut GuiState, row: usize) {
     if row >= gui.keychain.count { return; }
     let name = gui.keychain.rows[row].name;
-    let r = sex_app::keychain::prune(core::str::from_utf8(name.bytes()).unwrap_or(""));
+    let name_str = core::str::from_utf8(name.bytes()).unwrap_or("");
+    let r = sex_app::keychain::prune(name_str);
+    if r.is_ok() { remove_totp_for(name_str); }
     gui.keychain.note = if r.is_ok() { b"Pruned. Apps can no longer use it." } else { b"The key could not be pruned." };
     gui.keychain.note_bad = r.is_err();
     load_keychain(gui);
@@ -1128,6 +1537,9 @@ fn sync_page_for_view(m: &mut Model, v: SidebarView) {
 /// phone's passkey is made for it), then the Wink sheet opens. The status line says what
 /// is missing instead.
 fn setup_add_phone(gui: &mut GuiState, s: &mut setup::Setup) -> &'static [u8] {
+    if s.existing_account || gui.account.exists || gui.account.password_set || gui.account.phone {
+        return b"Existing account security is managed in Users & Accounts.";
+    }
     if s.name_len == 0 { s.focus(setup::Field::Name); return b"Type your name first, then add your phone."; }
     let r = settings::set_account_name(s.name());
     sex_pdx::serial_record!("[settings.setup] add_phone name_len={} status={}", s.name_len, match r { Ok(()) => 0, Err(e) => e });
@@ -1140,18 +1552,39 @@ fn setup_add_phone(gui: &mut GuiState, s: &mut setup::Setup) -> &'static [u8] {
     b""
 }
 
-/// Saves what a setup step answered; false if Files did not take it.
-fn setup_out(out: setup::Out, live_arena: Option<&model::LiveConfigPublisher>) -> bool {
+fn commit_oobe_live(live_arena: Option<&model::LiveConfigPublisher>, key_id: u16, value: i32) {
+    if key_id == id::GPU_MODE {
+        apply_gpu_mode_live(value);
+    }
+    let r = settings::set(key_id, value);
+    sex_pdx::serial_record!("[settings.setup.live] key={} value={} status={}", key_id, value, r.err().unwrap_or(0));
+    if r.is_ok() || r == Err(sex_pdx::config::NOT_SAVED) {
+        if let Some(arena) = live_arena {
+            let _ = arena.commit_setting(key_id, value);
+        }
+    }
+}
+
+/// Saves what a setup step answered; false if Files or home_lock did not take it.
+fn setup_out(
+    window: &mut Window,
+    out: setup::Out,
+    live_arena: Option<&model::LiveConfigPublisher>,
+    gui: &mut GuiState,
+) -> (bool, &'static [u8]) {
     match out {
-        setup::Out::Nothing | setup::Out::Stay => true,
+        setup::Out::Nothing | setup::Out::Stay => (true, b""),
         setup::Out::Values(values) => {
             let mut committed: Vec<(u16, i32)> = Vec::new();
             let mut ok = true;
             for &(k, v) in values.iter().filter(|(k, _)| *k != 0) {
-                if settings::set(k, v).is_ok() {
-                    committed.push((k, v));
-                } else {
-                    ok = false;
+                if k == id::GPU_MODE {
+                    apply_gpu_mode_live(v);
+                }
+                match settings::set(k, v) {
+                    Ok(()) => committed.push((k, v)),
+                    Err(e) if e == sex_pdx::config::NOT_SAVED => committed.push((k, v)),
+                    Err(_) => ok = false,
                 }
             }
             if !committed.is_empty() {
@@ -1159,32 +1592,135 @@ fn setup_out(out: setup::Out, live_arena: Option<&model::LiveConfigPublisher>) -
                     let _ = arena.commit_batch(&committed);
                 }
             }
-            ok
+            (ok, b"")
         }
-        setup::Out::Account { name, name_len, mut password, password_len } => {
-            // The name goes to the same account Users & Accounts edits (`sex_config::account`).
-            let named = name_len == 0 || {
+        setup::Out::Account {
+            name,
+            name_len,
+            mut password,
+            password_len,
+            encrypt_home,
+            home_mib,
+        } => {
+            // Never overwrite an existing account, password, passkey, or encrypted /home.
+            let named = name_len == 0 || gui.account.exists || {
                 let r = settings::set_account_name(&name[..name_len]);
-                sex_pdx::serial_record!("[settings.setup] account name_len={} status={}", name_len, match r { Ok(()) => 0, Err(e) => e });
+                sex_pdx::serial_record!(
+                    "[settings.setup] account name_len={} status={}",
+                    name_len,
+                    match r { Ok(()) => 0, Err(e) => e }
+                );
                 r.is_ok()
             };
-            let locked = password_len == 0 || settings::password(sex_config::secret::SET, &password[..password_len]) == Ok(sex_config::secret::OK);
-            for b in password.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) }; }
-            named && locked
+            let locked = password_len == 0
+                || gui.account.password_set
+                || settings::password(sex_config::secret::SET, &password[..password_len])
+                    == Ok(sex_config::secret::OK);
+            let mut msg: &'static [u8] = b"";
+            let home_ok = if !encrypt_home || password_len < setup::HOME_PASSWORD_MIN {
+                true
+            } else {
+                let cur = sex_app::files::home_state(window).unwrap_or(sex_pdx::home_lock::STATE_NONE);
+                if cur != sex_pdx::home_lock::STATE_NONE {
+                    refresh_home_state(window, gui);
+                    true
+                } else {
+                    let mib = home_mib.max(16);
+                    let r = sex_app::files::home_setup(window, mib, &password[..password_len]);
+                    sex_pdx::serial_record!(
+                        "[settings.setup.home] mib={} status={}",
+                        mib,
+                        match r { Ok(()) => 0, Err(e) => e }
+                    );
+                    if r.is_ok() {
+                        refresh_home_state(window, gui);
+                        true
+                    } else {
+                        msg = b"Account saved, but /home encryption failed (retry in Privacy).";
+                        false
+                    }
+                }
+            };
+            for b in password.iter_mut() {
+                unsafe { core::ptr::write_volatile(b, 0) };
+            }
+            (named && locked && home_ok, msg)
         }
     }
 }
 
-/// The setup assistant: runs until its last step, "Set Up Later", or until the
+fn on_oobe_step_entered(window: &mut Window, gui: &mut GuiState, s: &mut setup::Setup) {
+    match s.step {
+        setup::Step::Wifi => {
+            if !gui.wifi.loaded {
+                load_wifi_conf(window, gui);
+            }
+            refresh_wifi_live(gui);
+        }
+        setup::Step::Display => {
+            s.nvgsp = probe_nvgsp_status(window, gui);
+        }
+        setup::Step::Install if s.boot_mode.is_live() && !gui.install.loaded => {
+            let _ = refresh_install_parts_raw(window, gui);
+        }
+        _ => {}
+    }
+}
+
+/// The 8-step setup assistant: runs until its last step, "Set Up Later", or until the
 /// window closes. Every choice is a click (or the keys: Up/Down, Tab, Enter, Esc).
 fn first_start(window: &mut Window, live_arena: Option<&model::LiveConfigPublisher>) {
     let gui = unsafe { &mut *core::ptr::addr_of_mut!(GUI) };
     // A grafted system carries the language picked before the graft: setup speaks it.
-    let mut s = setup::Setup::suggesting(sex_app::settings::get(sex_config::id::LANGUAGE).unwrap_or(0));
+    let mut s = setup::Setup::suggesting(settings::get(id::LANGUAGE).unwrap_or(0));
+    if let Ok(v) = settings::get(id::FORMATS) { s.set_formats(v.max(0) as usize); }
+    if let Ok(v) = settings::get(id::HOUR24) { s.hour24 = v != 0; }
+    if let Ok(v) = settings::get(id::LAYOUT) {
+        if v >= 0 && (v as usize) < sex_config::LAYOUTS.len() {
+            s.layout = v as usize;
+        }
+    }
+    if let Ok(v) = settings::get(id::ZONE) {
+        if v >= 0 && (v as usize) < sex_config::ZONES.len() {
+            s.zone = v as usize;
+            s.zone_touched = true;
+        }
+    }
+    if let Ok(v) = settings::get(id::NTP) { s.ntp_auto = v != 0; }
+    if let Ok(v) = settings::get(id::SCALE) { s.set_display_scale(v); }
+    if let Ok(v) = settings::get(id::NIGHT_LIGHT) { s.set_night_light(v); }
+    if let Ok(v) = settings::get(id::REFRESH_RATE) { s.set_refresh_rate(v.max(0) as usize); }
+    if let Ok(v) = settings::get(id::GPU_MODE) { s.set_gpu_mode(v.max(0) as usize); }
+
     load_account(gui);
+    refresh_home_state(window, gui);
     if gui.account.exists { s.set_name(gui.account.name()); }
+    s.mark_existing_account(
+        gui.account.exists,
+        gui.account.password_set,
+        gui.account.phone,
+        gui.account.home_state,
+    );
+    s.home_mib = gui.account.home_mib;
+    let initial_done = settings::get(id::SETUP_DONE).unwrap_or(0);
+    let initial_later = settings::get(id::SETUP_LATER).unwrap_or(0);
+
+    let mut fbuf = [0u8; 1024];
+    if let Ok(n) = sex_app::files::facts(window, sex_pdx::facts::UPDATES, &mut fbuf) {
+        s.set_boot_mode_from_facts(&fbuf[..n]);
+    }
+    if let Ok(n) = sex_app::files::facts(window, sex_pdx::facts::STORAGE, &mut fbuf) {
+        s.apply_storage_facts(&fbuf[..n]);
+    }
+    s.nvgsp = probe_nvgsp_status(window, gui);
+    load_wifi_conf(window, gui);
+    refresh_wifi_live(gui);
+    if s.boot_mode.is_live() {
+        let _ = refresh_install_parts_raw(window, gui);
+    }
+
     let mut status: &[u8] = b"";
-    sex_pdx::serial_record!("[settings.setup] step=start");
+    sex_pdx::serial_record!("[settings.setup] step=start live={}", s.boot_mode.is_live() as u8);
     let mut dirty = true;
     let mut hover_due: Option<u64> = None;
     loop {
@@ -1210,7 +1746,18 @@ fn first_start(window: &mut Window, live_arena: Option<&model::LiveConfigPublish
             if now >= due { dirty = true; continue; }
             match window.next_within(due - now) { Some(e) => e, None => continue }
         } else {
-            window.next()
+            match window.next_within(1000) {
+                Some(e) => e,
+                None => {
+                    if (initial_done == 0 && settings::get(id::SETUP_DONE).is_ok_and(|v| v != 0))
+                        || (initial_later == 0 && settings::get(id::SETUP_LATER).is_ok_and(|v| v != 0))
+                    {
+                        sex_pdx::serial_record!("[settings.setup] remote_deferred=1");
+                        return;
+                    }
+                    continue;
+                }
+            }
         };
         if matches!(event, Event::Key(_) | Event::Resize { .. }) { dirty = true; }
         let step = s.step;
@@ -1220,21 +1767,185 @@ fn first_start(window: &mut Window, live_arena: Option<&model::LiveConfigPublish
                 let hit = gui.hit_at(p.x as i32, p.y as i32);
                 match p.kind {
                     // Redraw only when the hovered button changes (not per motion).
-                    PointerKind::Move => { if gui.hovered != hit { gui.hovered = hit; hover_due = Some(sex_pdx::get_ticks() + HOVER_SETTLE_MS); } else if hover_due.is_some() { hover_due = Some(sex_pdx::get_ticks() + HOVER_SETTLE_MS); } continue; }
-                    PointerKind::Up { button: 0 } => { if gui.pressed.take().is_some() { dirty = true; } continue; }
+                    PointerKind::Move => {
+                        if gui.hovered != hit {
+                            gui.hovered = hit;
+                            hover_due = Some(sex_pdx::get_ticks() + HOVER_SETTLE_MS);
+                        } else if hover_due.is_some() {
+                            hover_due = Some(sex_pdx::get_ticks() + HOVER_SETTLE_MS);
+                        }
+                        continue;
+                    }
+                    PointerKind::Up { button: 0 } => {
+                        if gui.pressed.take().is_some() { dirty = true; }
+                        continue;
+                    }
                     PointerKind::Down { button: 0 } => {
                         dirty = true;
                         gui.pressed = hit;
                         status = b"";
                         match hit {
-                            Some(UiAction::SetupPick(i)) => { s.pick(i); continue; }
-                            Some(UiAction::SetupBack) => { s.back(); continue; }
+                            Some(UiAction::SetupPick(i)) => {
+                                s.pick(i);
+                                if s.step == setup::Step::Layout {
+                                    commit_oobe_live(live_arena, id::LAYOUT, s.layout as i32);
+                                }
+                                continue;
+                            }
+                            Some(UiAction::SetupBack) => {
+                                s.back();
+                                on_oobe_step_entered(window, gui, &mut s);
+                                continue;
+                            }
                             Some(UiAction::SetupNext) => s.next(),
                             Some(UiAction::SetupSkip) => s.later(),
-                            Some(UiAction::SetupFocus(f)) => { s.focus(match f { 0 => setup::Field::Name, 1 => setup::Field::Password, _ => setup::Field::Confirm }); continue; }
-                            Some(UiAction::SetupGoto(i)) => { s.goto(i); continue; }
-                            Some(UiAction::WinkAddPhone) => { status = setup_add_phone(gui, &mut s); continue; }
-                            Some(UiAction::WinkClose) => { wink_close(window, gui); continue; }
+                            Some(UiAction::SetupFocus(f)) => {
+                                s.focus(match f {
+                                    0 => setup::Field::Name,
+                                    1 => setup::Field::Password,
+                                    _ => setup::Field::Confirm,
+                                });
+                                continue;
+                            }
+                            Some(UiAction::SetupGoto(i)) => {
+                                s.goto(i);
+                                on_oobe_step_entered(window, gui, &mut s);
+                                continue;
+                            }
+                            Some(UiAction::SetupFormatsStep(fwd)) => {
+                                s.cycle_formats(fwd);
+                                commit_oobe_live(live_arena, id::FORMATS, s.formats as i32);
+                                continue;
+                            }
+                            Some(UiAction::SetupToggleHour24) => {
+                                s.toggle_hour24();
+                                commit_oobe_live(live_arena, id::HOUR24, if s.hour24 { 1 } else { 0 });
+                                continue;
+                            }
+                            Some(UiAction::SetupKeyTestFocus) => {
+                                s.focus_key_test(true);
+                                continue;
+                            }
+                            Some(UiAction::WifiScan) => {
+                                let _ = wifi_rpc(sex_pdx::wifi_status::SCAN, 0, 0);
+                                refresh_wifi_live(gui);
+                                status = b"Wi-Fi scan requested.";
+                                continue;
+                            }
+                            Some(UiAction::WifiSelectScan(idx)) => {
+                                if idx < gui.wifi.scan_count {
+                                    let net = gui.wifi.scanned[idx];
+                                    s.set_wifi_network(net.ssid_bytes(), net.security);
+                                    gui.wifi.select_scanned(idx);
+                                }
+                                continue;
+                            }
+                            Some(UiAction::SetupWifiFocusSsid) => {
+                                s.focus_wifi(setup::WifiField::Ssid);
+                                continue;
+                            }
+                            Some(UiAction::SetupWifiFocusPass) => {
+                                s.focus_wifi(setup::WifiField::Password);
+                                continue;
+                            }
+                            Some(UiAction::SetupWifiOfflineSkip) => s.skip_wifi(),
+                            Some(UiAction::WifiJoinSubmit) => {
+                                let ssid = s.wifi_ssid_bytes();
+                                let pass = s.wifi_pass_bytes();
+                                if ssid.is_empty() || ssid.len() > 32 {
+                                    status = b"Enter or pick a Wi-Fi network SSID first.";
+                                    continue;
+                                }
+                                if !pass.is_empty() && !(setup::HOME_PASSWORD_MIN..=63).contains(&pass.len()) {
+                                    s.problem = setup::Needs::WifiPassShort;
+                                    status = b"WPA2/WPA3 passphrase must be 8-63 characters.";
+                                    continue;
+                                }
+                                gui.wifi.upsert_known(ssid, pass);
+                                let _ = save_wifi_conf_raw(window, gui);
+                                status = wifi_join_raw(gui, ssid, pass).as_bytes();
+                                refresh_wifi_live(gui);
+                                continue;
+                            }
+                            Some(UiAction::SetupToggleNtp) => {
+                                s.toggle_ntp();
+                                commit_oobe_live(live_arena, id::NTP, if s.ntp_auto { 1 } else { 0 });
+                                continue;
+                            }
+                            Some(UiAction::SetupZoneUseSuggested) => {
+                                s.use_suggested_zone();
+                                continue;
+                            }
+                            Some(UiAction::SetupToggleEncryptHome) => {
+                                s.toggle_encrypt_home();
+                                continue;
+                            }
+                            Some(UiAction::SetupSetScale(v)) => {
+                                s.set_display_scale(v);
+                                commit_oobe_live(live_arena, id::SCALE, s.display_scale);
+                                continue;
+                            }
+                            Some(UiAction::SetupSetNightLight(v)) => {
+                                s.set_night_light(v);
+                                commit_oobe_live(live_arena, id::NIGHT_LIGHT, s.night_light);
+                                continue;
+                            }
+                            Some(UiAction::SetupStepRefreshRate(fwd)) => {
+                                s.step_refresh_rate(fwd);
+                                commit_oobe_live(live_arena, id::REFRESH_RATE, s.refresh_rate as i32);
+                                continue;
+                            }
+                            Some(UiAction::SetupSetGpuMode(idx)) => {
+                                s.set_gpu_mode(idx);
+                                commit_oobe_live(live_arena, id::GPU_MODE, s.gpu_mode as i32);
+                                continue;
+                            }
+                            Some(UiAction::SelectInstallPart(idx)) => {
+                                status = if gui.install.select_part(idx) {
+                                    b"Graft target selected."
+                                } else {
+                                    b"That partition is protected and cannot be replaced."
+                                };
+                                continue;
+                            }
+                            Some(UiAction::InstallRefresh) => {
+                                status = refresh_install_parts_raw(window, gui).as_bytes();
+                                continue;
+                            }
+                            Some(UiAction::InstallPlan) => {
+                                let (_, msg) = run_install_raw(window, gui, false);
+                                status = msg.as_bytes();
+                                continue;
+                            }
+                            Some(UiAction::InstallExecute) => {
+                                if gui.install.selected_row().is_none() {
+                                    status = b"Select a replaceable partition or Free Space first.";
+                                    continue;
+                                }
+                                show_setup(window, gui, &s, b"Grafting SexOS... Do not power off.");
+                                let (ok, msg) = run_install_raw(window, gui, true);
+                                if ok {
+                                    s.install_done = true;
+                                }
+                                status = msg.as_bytes();
+                                continue;
+                            }
+                            Some(UiAction::SetupReboot) => {
+                                commit_oobe_live(live_arena, id::SETUP_DONE, 1);
+                                commit_oobe_live(live_arena, id::SETUP_LATER, 0);
+                                let _ = sex_app::files::sync(window);
+                                let _ = sex_pdx::power::request(sex_pdx::power::RESTART);
+                                status = b"Reboot requested; power-cycle if VM/hardware waits.";
+                                continue;
+                            }
+                            Some(UiAction::WinkAddPhone) => {
+                                status = setup_add_phone(gui, &mut s);
+                                continue;
+                            }
+                            Some(UiAction::WinkClose) => {
+                                wink_close(window, gui);
+                                continue;
+                            }
                             _ => continue,
                         }
                     }
@@ -1242,13 +1953,20 @@ fn first_start(window: &mut Window, live_arena: Option<&model::LiveConfigPublish
                 }
             }
             // The Wink sheet is open: Esc closes it, other keys wait.
-            Event::Key(key) if gui.wink.is_some() => { if key.code == ESC { wink_close(window, gui); } continue; }
+            Event::Key(key) if gui.wink.is_some() => {
+                if key.code == ESC { wink_close(window, gui); }
+                continue;
+            }
             Event::Key(key) => {
                 status = b"";
                 match (sex_app::nav(key), key.code) {
                     (Some(Nav::Up), _) => { s.up_down(false); continue; }
                     (Some(Nav::Down), _) => { s.up_down(true); continue; }
-                    (_, ESC) => { s.back(); continue; }
+                    (_, ESC) => {
+                        s.back();
+                        on_oobe_step_entered(window, gui, &mut s);
+                        continue;
+                    }
                     (_, BACKSPACE) => { s.backspace(); continue; }
                     (_, ENTER) => s.enter(),
                     (_, TAB) => { s.tab(); continue; }
@@ -1258,23 +1976,35 @@ fn first_start(window: &mut Window, live_arena: Option<&model::LiveConfigPublish
             _ => continue,
         };
         if matches!(out, setup::Out::Stay) { continue; }
-        let mut ok = setup_out(out, live_arena);
-        if s.step == setup::Step::Done && step == setup::Step::Idle {
-            let done_ok = settings::set(setup::FINISHED.0, setup::FINISHED.1).is_ok();
-            if done_ok {
-                if let Some(arena) = live_arena {
-                    let _ = arena.commit_setting(setup::FINISHED.0, setup::FINISHED.1);
-                }
-            }
-            ok &= done_ok;
+        let pending_account = matches!(out, setup::Out::Account { encrypt_home: true, .. });
+        let (mut ok, custom_msg) = setup_out(window, out, live_arena, gui);
+        if pending_account {
+            s.resolve_account_commit(ok, gui.account.home_state);
+        } else if s.step == setup::Step::Account {
+            s.home_state = gui.account.home_state;
+            s.has_encrypted_home = gui.account.home_state != 0;
+        }
+        if s.step != step {
+            on_oobe_step_entered(window, gui, &mut s);
         }
         sex_pdx::serial_record!("[settings.setup] step={:?} ok={}", step, ok as u8);
-        if !ok { status = b"That could not be saved; it can be changed later in Settings."; }
+        if !custom_msg.is_empty() {
+            status = custom_msg;
+        } else if !ok {
+            status = b"That could not be saved; it can be changed later in Settings.";
+        }
     }
 }
 /// How long the pointer rests before a hover highlight is drawn.
 const HOVER_SETTLE_MS: u64 = 60;
 fn window_close() -> ! { sex_pdx::task_finish(0) }
+
+fn setup_arg_requested(window: &mut Window) -> bool {
+    let mut buf = [0u8; sex_pdx::fs::ARGS_MAX];
+    let args = sex_app::files::args(window, &mut buf);
+    let trimmed = core::str::from_utf8(args).unwrap_or("").trim();
+    trimmed == "--setup" || trimmed == "setup" || trimmed.split_whitespace().any(|a| a == "--setup")
+}
 
 #[cfg(not(test))]
 #[no_mangle]
@@ -1284,7 +2014,9 @@ pub extern "C" fn _start() -> ! {
     let live_arena = alloc::boxed::Box::new(
         model::LiveConfigPublisher::new().expect("SharedConfigArena initialization failed"),
     );
-    if settings::get(sex_config::id::SETUP_DONE).is_ok_and(|done| done == 0) {
+    let pending_oobe = settings::get(sex_config::id::SETUP_DONE).is_ok_and(|done| done == 0)
+        && settings::get(sex_config::id::SETUP_LATER).is_ok_and(|later| later == 0);
+    if pending_oobe || setup_arg_requested(&mut window) {
         first_start(&mut window, Some(&live_arena));
     }
     let (values, mut generation) = load();
@@ -1294,6 +2026,8 @@ pub extern "C" fn _start() -> ! {
     gui.about.kernel = collect_kernel_facts();
     // Without a name yet, the sidebar's account card says "Add your name" (highlighted).
     load_account(gui);
+    refresh_home_state(&mut window, gui);
+    let _ = probe_nvgsp_status(&mut window, gui);
     let mut rows = [grants::Row::EMPTY; grants::ROWS_MAX];
     let mut hashing = false;
     keychain_from_args(&mut window, &mut m, gui);
@@ -1344,6 +2078,17 @@ pub extern "C" fn _start() -> ! {
                 m.values = values;
                 generation = g;
                 let _ = live_arena.sync_from_config(&m.values);
+                show(&mut window, &m, gui);
+            } else if gui.view == SidebarView::Accounts && gui.keychain.rows[..gui.keychain.count].iter().any(|r| r.has_totp) {
+                refresh_totp_rows(gui);
+                show(&mut window, &m, gui);
+            } else if gui.view == SidebarView::Privacy && gui.security.loaded {
+                let now_s = sex_pdx::get_ticks() / 1000;
+                if gui.security.sweep_expired(now_s) {
+                    let _ = send_collar_pdx(sex_collar::OP_KEYHOLDER_REVOKE, 0, 0, 0);
+                    load_security(&mut window, &mut m, gui);
+                    m.say("Auto-revoked expired Keyholder grant.");
+                }
                 show(&mut window, &m, gui);
             }
             continue;
@@ -1435,8 +2180,11 @@ pub extern "C" fn _start() -> ! {
                         if !matches!(act, UiAction::RestoreFocus | UiAction::RestoreRun) {
                             gui.account.restore_editing = false;
                         }
-                        if !matches!(act, UiAction::KeychainFocus(_) | UiAction::KeychainKind | UiAction::KeychainAdd) {
+                        if !matches!(act, UiAction::KeychainFocus(_) | UiAction::KeychainKind | UiAction::KeychainAdd | UiAction::KeychainGenerate | UiAction::KeychainGenMode | UiAction::KeychainEdit(_) | UiAction::KeychainCancelEdit) {
                             gui.keychain.focus = None;
+                        }
+                        if !matches!(act, UiAction::KeyholderPassFocus | UiAction::KeyholderPassVerify) {
+                            gui.security.pass_focused = false;
                         }
                         if !matches!(act, UiAction::FocusSearch | UiAction::ClearSearch) {
                             gui.search_focused = false;
@@ -1457,6 +2205,10 @@ pub extern "C" fn _start() -> ! {
                                         load_wifi_conf(&mut window, gui);
                                     }
                                     refresh_wifi_live(gui);
+                                } else if v == SidebarView::Display {
+                                    let _ = probe_nvgsp_status(&mut window, gui);
+                                } else if matches!(v, SidebarView::Accounts | SidebarView::Privacy) {
+                                    refresh_home_state(&mut window, gui);
                                 }
                             }
                             UiAction::FocusSearch => {
@@ -1537,10 +2289,32 @@ pub extern "C" fn _start() -> ! {
                             UiAction::OpenMenu(kid) => {
                                 gui.open_menu(kid, m.values.value(kid));
                             }
-                            UiAction::CloseMenu | UiAction::SetupPick(_) | UiAction::SetupNext | UiAction::SetupBack | UiAction::SetupSkip | UiAction::SetupFocus(_) | UiAction::SetupGoto(_) => {}
+                            UiAction::CloseMenu
+                            | UiAction::SetupPick(_)
+                            | UiAction::SetupNext
+                            | UiAction::SetupBack
+                            | UiAction::SetupSkip
+                            | UiAction::SetupFocus(_)
+                            | UiAction::SetupGoto(_)
+                            | UiAction::SetupFormatsStep(_)
+                            | UiAction::SetupToggleHour24
+                            | UiAction::SetupKeyTestFocus
+                            | UiAction::SetupWifiFocusSsid
+                            | UiAction::SetupWifiFocusPass
+                            | UiAction::SetupWifiOfflineSkip
+                            | UiAction::SetupToggleNtp
+                            | UiAction::SetupZoneUseSuggested
+                            | UiAction::SetupToggleEncryptHome
+                            | UiAction::SetupSetScale(_)
+                            | UiAction::SetupSetNightLight(_)
+                            | UiAction::SetupStepRefreshRate(_)
+                            | UiAction::SetupSetGpuMode(_)
+                            | UiAction::SetupReboot => {}
                             UiAction::ResumeSetup => {
                                 first_start(&mut window, Some(&live_arena));
                                 load_account(gui);
+                                refresh_home_state(&mut window, gui);
+                                let _ = probe_nvgsp_status(&mut window, gui);
                                 let (values, g2) = load();
                                 m.values = values;
                                 generation = g2;
@@ -1605,6 +2379,38 @@ pub extern "C" fn _start() -> ! {
                                     }
                                 }
                             }
+                            UiAction::ToggleAppCam(idx) => {
+                                let bin = gui.spotlight_perm_row(idx).map(|(b, _)| {
+                                    let mut arr = [0u8; sex_pdx::app_permissions::MAX_NAME_LEN];
+                                    let len = b.len().min(arr.len());
+                                    arr[..len].copy_from_slice(&b.as_bytes()[..len]);
+                                    (arr, len)
+                                });
+                                if let Some((arr, len)) = bin {
+                                    if let Ok(name) = core::str::from_utf8(&arr[..len]) {
+                                        let next = !gui.app_perms.effective_cam(name);
+                                        if gui.app_perms.set_cam(name, next) {
+                                            save_app_perms(&mut window, &mut m, gui, if next { "Enabled Camera permission (+cam)." } else { "Denied Camera permission (cam=0)." });
+                                        }
+                                    }
+                                }
+                            }
+                            UiAction::ToggleAppMic(idx) => {
+                                let bin = gui.spotlight_perm_row(idx).map(|(b, _)| {
+                                    let mut arr = [0u8; sex_pdx::app_permissions::MAX_NAME_LEN];
+                                    let len = b.len().min(arr.len());
+                                    arr[..len].copy_from_slice(&b.as_bytes()[..len]);
+                                    (arr, len)
+                                });
+                                if let Some((arr, len)) = bin {
+                                    if let Ok(name) = core::str::from_utf8(&arr[..len]) {
+                                        let next = !gui.app_perms.effective_mic(name);
+                                        if gui.app_perms.set_mic(name, next) {
+                                            save_app_perms(&mut window, &mut m, gui, if next { "Enabled Microphone permission (+mic)." } else { "Denied Microphone permission (mic=0)." });
+                                        }
+                                    }
+                                }
+                            }
                             UiAction::ResetAppNet(idx) => {
                                 let bin = gui.spotlight_perm_row(idx).map(|(b, _)| {
                                     let mut arr = [0u8; sex_pdx::app_permissions::MAX_NAME_LEN];
@@ -1614,12 +2420,13 @@ pub extern "C" fn _start() -> ! {
                                 });
                                 if let Some((arr, len)) = bin {
                                     if let Ok(name) = core::str::from_utf8(&arr[..len]) {
-                                        if gui.app_perms.clear_net(name) {
+                                        let cleared = gui.app_perms.clear_net(name) | gui.app_perms.clear_cam(name) | gui.app_perms.clear_mic(name);
+                                        if cleared {
                                             save_app_perms(
                                                 &mut window,
                                                 &mut m,
                                                 gui,
-                                                "Reset app to built-in Spotlight +net default.",
+                                                "Reset app to built-in Spotlight defaults.",
                                             );
                                         }
                                     }
@@ -1627,6 +2434,12 @@ pub extern "C" fn _start() -> ! {
                             }
                             UiAction::StartPassword => {
                                 m.start_password();
+                            }
+                            UiAction::HomeEncryptStart => {
+                                m.start_home_encrypt();
+                            }
+                            UiAction::HomeChangePasswordStart => {
+                                m.start_home_change();
                             }
                             UiAction::FocusAccountName => {
                                 if !gui.account.editing { gui.account.start_edit(); }
@@ -1687,6 +2500,14 @@ pub extern "C" fn _start() -> ! {
                             UiAction::KeychainFocus(field) => gui.keychain.focus = Some(field),
                             UiAction::KeychainKind => gui.keychain.kind = (gui.keychain.kind + 1) % candy_gui::KEY_KINDS.len(),
                             UiAction::KeychainAdd => keychain_add(gui),
+                            UiAction::KeychainGenerate => keychain_generate(gui),
+                            UiAction::KeychainGenMode => gui.keychain.gen_passphrase = !gui.keychain.gen_passphrase,
+                            UiAction::KeychainEdit(row) => keychain_edit(gui, row),
+                            UiAction::KeychainCancelEdit => gui.keychain.clear_form(),
+                            UiAction::KeychainCopyTotp(row) => keychain_copy_totp(&mut window, gui, row),
+                            UiAction::KeychainExportJson => keychain_export_vault(&mut window, gui, false),
+                            UiAction::KeychainExportKdbx => keychain_export_vault(&mut window, gui, true),
+                            UiAction::KeychainImportVault => keychain_import_vault(&mut window, gui),
                             UiAction::KeychainPrune(row) => keychain_prune(gui, row),
                             UiAction::CancelPassword => {
                                 m.password_key(27);
@@ -1720,11 +2541,14 @@ pub extern "C" fn _start() -> ! {
                                 check_system_update(&mut window, gui, &mut m);
                             }
                             UiAction::InstallSystemUpdate => {
-                                install_system_update(gui, &mut m);
+                                install_system_update(&mut window, gui, &mut m);
                             }
                             UiAction::RefreshUpdates => {
+                                gui.updates.system_status_len = 0;
                                 let _ = load_info(&mut window, &mut m, gui, "updates");
-                                gui.updates.set_system_status(b"A/B slot status refreshed from Files.");
+                                if gui.updates.system_status_len == 0 {
+                                    gui.updates.set_system_status(b"A/B slot status refreshed from Files.");
+                                }
                                 m.say("Update status refreshed.");
                             }
                             UiAction::SaveDotfilesConfig => {
@@ -1777,6 +2601,110 @@ pub extern "C" fn _start() -> ! {
                             UiAction::WifiJoinSubmit => {
                                 submit_wifi_join(&mut window, gui, &mut m);
                             }
+                            UiAction::KeyholderTargetCycle => {
+                                gui.security.grant_target_idx = (gui.security.grant_target_idx + 1) % security::GRANT_TARGETS.len();
+                            }
+                            UiAction::KeyholderRightCycle => {
+                                gui.security.grant_right_idx = (gui.security.grant_right_idx + 1) % security::GRANT_RIGHTS.len();
+                            }
+                            UiAction::KeyholderDurationCycle => {
+                                gui.security.grant_dur_idx = (gui.security.grant_dur_idx + 1) % security::GRANT_DURATIONS.len();
+                            }
+                            UiAction::KeyholderPassFocus => {
+                                gui.security.pass_focused = true;
+                                m.say("Type lock password and click Verify Keyholder.");
+                            }
+                            UiAction::KeyholderPassVerify => {
+                                verify_keyholder_password(&mut window, &mut m, gui);
+                            }
+                            UiAction::KeyholderGrantIssue => {
+                                if !caller_is_keyholder(gui) {
+                                    gui.security.note = b"Verify lock password or unlock /home to authorize Keyholder.";
+                                    gui.security.note_bad = true;
+                                    m.say("Keyholder authentication required.");
+                                } else {
+                                    let (a0, a1, a2) = gui.security.selected_grant_args();
+                                    if send_collar_pdx(sex_collar::OP_KEYHOLDER_GRANT, a0, a1, a2).is_some() {
+                                        load_security(&mut window, &mut m, gui);
+                                        gui.security.note = b"Issued timed Keyholder elevation grant over PDX.";
+                                        gui.security.note_bad = false;
+                                        m.say("Issued timed Keyholder elevation grant.");
+                                    } else {
+                                        gui.security.note = b"Collar refused timed grant.";
+                                        gui.security.note_bad = true;
+                                        m.say("Keyholder elevation grant refused.");
+                                    }
+                                }
+                            }
+                            UiAction::KeyholderGrantExtend(id) => {
+                                if !caller_is_keyholder(gui) {
+                                    gui.security.note = b"Verify lock password or unlock /home to authorize Keyholder.";
+                                    gui.security.note_bad = true;
+                                    m.say("Keyholder authentication required.");
+                                } else if send_collar_pdx(sex_collar::OP_KEYHOLDER_EXTEND, id, 300, 0).is_some() {
+                                    load_security(&mut window, &mut m, gui);
+                                    gui.security.note = b"Extended Keyholder timed grant (+5m).";
+                                    gui.security.note_bad = false;
+                                    m.say("Extended Keyholder grant (+5m).");
+                                } else {
+                                    gui.security.note = b"Could not extend Keyholder grant.";
+                                    gui.security.note_bad = true;
+                                    m.say("Could not extend Keyholder grant.");
+                                }
+                            }
+                            UiAction::KeyholderGrantRevoke(id) => {
+                                if !caller_is_keyholder(gui) {
+                                    gui.security.note = b"Verify lock password or unlock /home to authorize Keyholder.";
+                                    gui.security.note_bad = true;
+                                    m.say("Keyholder authentication required.");
+                                } else if send_collar_pdx(sex_collar::OP_KEYHOLDER_REVOKE, 0, id, 0).is_some() {
+                                    load_security(&mut window, &mut m, gui);
+                                    gui.security.note = b"Revoked Keyholder timed grant.";
+                                    gui.security.note_bad = false;
+                                    m.say("Revoked Keyholder timed grant.");
+                                } else {
+                                    gui.security.note = b"Could not revoke Keyholder grant.";
+                                    gui.security.note_bad = true;
+                                    m.say("Could not revoke Keyholder grant.");
+                                }
+                            }
+                            UiAction::ChokeAppCycle => {
+                                gui.security.fw_app_idx = (gui.security.fw_app_idx + 1) % security::CHOKE_APPS.len();
+                            }
+                            UiAction::ChokeActionToggle => {
+                                gui.security.fw_allow = !gui.security.fw_allow;
+                            }
+                            UiAction::ChokeDirToggle => {
+                                gui.security.fw_dir_out = !gui.security.fw_dir_out;
+                            }
+                            UiAction::ChokeTargetCycle => {
+                                gui.security.fw_target_idx = (gui.security.fw_target_idx + 1) % security::CHOKE_TARGETS.len();
+                            }
+                            UiAction::ChokeAddRule => {
+                                if gui.security.add_firewall_rule() {
+                                    save_choke_rules(&mut window, &mut m, gui, "Saved Choke firewall rule.");
+                                } else {
+                                    m.say("Could not add Choke firewall rule.");
+                                }
+                            }
+                            UiAction::ChokeResetDefaults => {
+                                gui.security.reset_firewall_defaults();
+                                save_choke_rules(&mut window, &mut m, gui, "Restored default Choke firewall rules.");
+                            }
+                            UiAction::ChokeToggleRule(idx) => {
+                                if gui.security.toggle_firewall_rule(idx) {
+                                    save_choke_rules(&mut window, &mut m, gui, "Updated Choke firewall rule.");
+                                } else {
+                                    m.say("Protected recovery rule cannot be blocked.");
+                                }
+                            }
+                            UiAction::ChokeRemoveRule(idx) => {
+                                if gui.security.remove_firewall_rule(idx) {
+                                    save_choke_rules(&mut window, &mut m, gui, "Removed Choke firewall rule.");
+                                } else {
+                                    m.say("Protected recovery rule cannot be removed.");
+                                }
+                            }
                         }
                         if m.page != old_page && m.on_privacy() { load_grants(&mut window, &mut m, gui, &mut rows); }
                         if m.page != old_page { hashing = m.info_page().is_some_and(|info| load_info(&mut window, &mut m, gui, info)); }
@@ -1788,6 +2716,20 @@ pub extern "C" fn _start() -> ! {
             }
             Event::Key(key) => {
                 sex_pdx::serial_record!("[settings.key] code={} page={} row={}", key.code, m.page, m.row);
+                if gui.view == SidebarView::Privacy && gui.security.pass_focused {
+                    match key.code {
+                        ESC => gui.security.wipe_pass(),
+                        BACKSPACE => gui.security.backspace_pass(),
+                        ENTER => verify_keyholder_password(&mut window, &mut m, gui),
+                        _ => {
+                            if let Some(c) = sex_app::typed(key) {
+                                gui.security.type_pass_char(c);
+                            }
+                        }
+                    }
+                    show(&mut window, &m, gui);
+                    continue;
+                }
                 if gui.view == SidebarView::Wifi && gui.wifi.focus != candy_gui::WifiFieldFocus::None {
                     match key.code {
                         ESC => gui.wifi.focus = candy_gui::WifiFieldFocus::None,
@@ -1952,17 +2894,58 @@ pub extern "C" fn _start() -> ! {
                 }
                 if m.page != page && m.on_privacy() { load_grants(&mut window, &mut m, gui, &mut rows); }
                 if m.page != page { hashing = m.info_page().is_some_and(|info| load_info(&mut window, &mut m, gui, info)); }
-                if let Change::Password(mut typed, n) = change {
-                    let result = settings::password(sex_config::secret::SET, &typed[..n]);
-                    for b in typed.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) }; }
-                    sex_pdx::serial_record!("[settings.password] status={}", match result { Ok(s) => s, Err(e) => e });
-                    m.say(match result { Ok(sex_config::secret::OK) => "Lock password set.", Ok(_) | Err(_) => "The password could not be saved." });
-                    gui.account.password_set = settings::password_set().unwrap_or(gui.account.password_set);
-                }
-                if let Change::Set(key_id, value) = change {
-                    if persist_setting(&mut m, &live_arena, key_id, value, &mut generation) && m.on_privacy() {
-                        load_grants(&mut window, &mut m, gui, &mut rows);
+                match change {
+                    Change::Password(mut typed, n) => {
+                        let result = settings::password(sex_config::secret::SET, &typed[..n]);
+                        for b in typed.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) }; }
+                        sex_pdx::serial_record!("[settings.password] status={}", match result { Ok(s) => s, Err(e) => e });
+                        m.say(match result { Ok(sex_config::secret::OK) => "Lock password set.", Ok(_) | Err(_) => "The password could not be saved." });
+                        gui.account.password_set = settings::password_set().unwrap_or(gui.account.password_set);
                     }
+                    Change::HomeEncrypt(mut typed, n) => {
+                        let mib = gui.account.home_mib.max(16);
+                        let res = sex_app::files::home_setup(&mut window, mib, &typed[..n]);
+                        for b in typed.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) }; }
+                        sex_pdx::serial_record!("[settings.home.setup] mib={} status={}", mib, match res { Ok(()) => 0, Err(e) => e });
+                        refresh_home_state(&mut window, gui);
+                        match res {
+                            Ok(()) => {
+                                gui.account.home_note = b"Encrypted /home created (AES-XTS /.home.sexcrypt).";
+                                gui.account.home_note_bad = false;
+                                m.say("Encrypted /home created and unlocked.");
+                            }
+                            Err(_) => {
+                                gui.account.home_note = b"Could not encrypt /home (need 8+ chars and free space).";
+                                gui.account.home_note_bad = true;
+                                m.say("Could not encrypt /home.");
+                            }
+                        }
+                    }
+                    Change::HomeChange { mut old, old_len, mut new, new_len } => {
+                        let res = sex_app::files::home_change(&mut window, &old[..old_len], &new[..new_len]);
+                        for b in old.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) }; }
+                        for b in new.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) }; }
+                        sex_pdx::serial_record!("[settings.home.change] status={}", match res { Ok(()) => 0, Err(e) => e });
+                        refresh_home_state(&mut window, gui);
+                        match res {
+                            Ok(()) => {
+                                gui.account.home_note = b"Encrypted /home passphrase updated.";
+                                gui.account.home_note_bad = false;
+                                m.say("Encrypted /home passphrase changed.");
+                            }
+                            Err(_) => {
+                                gui.account.home_note = b"Could not change /home passphrase (check old passphrase).";
+                                gui.account.home_note_bad = true;
+                                m.say("Could not change /home passphrase.");
+                            }
+                        }
+                    }
+                    Change::Set(key_id, value) => {
+                        if persist_setting(&mut m, &live_arena, key_id, value, &mut generation) && m.on_privacy() {
+                            load_grants(&mut window, &mut m, gui, &mut rows);
+                        }
+                    }
+                    Change::None => {}
                 }
                 show(&mut window, &m, gui);
             }
