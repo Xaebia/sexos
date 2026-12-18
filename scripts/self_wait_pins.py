@@ -21,6 +21,14 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('acpi', 'bcbc3079de13108fec7f59c4339dc761e00e053385bdf8024422497f9e8a4036', 'a5a0416946e7362580065f1e70ab78c15c5d87d11dac9bbbb5cfca54f0e680fe'),  # mw5(n13) + Lane 0 s2idle PRW wake GPEs around FW_SLEEP_COMMIT; sexacpi wait loop unchanged, 2026-12-18
+
+    ('timed', 'servers/sexusb/src/main.rs', '9162026728d2f5fd3366008d778b48da4338aa170c1385b86cfbc0d71a4f9c33'),  # bt/uvc/suspend additions keep USB main wait cadence unchanged, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', '6bcf0bd6706b0791eefc002a2ed6ed9123323d846a7448502fc69f40397f6891'),  # wifi_irq idle/armed fallback preserves NetIrq timed wait shape, 2026-12-18
+
+    ('timed', 'apps/spindle/src/main.rs', 'ccc67ea3ab057462d2f64800533addd65e27d6610be791875fc5b3971be3f662'),  # sleep_command bounded to 1..60s clamped 500ms ticks; main loop unchanged, 2026-12-18
+
     ('timed', 'servers/sexnet/src/main.rs', '1b56a1fc6364655d9bbb3679435ed66f3d69262c7d9732ae9b634126ec166fd5'),  # Merge origin/master NET_SLOTS change in network_owner; wait loop unchanged, 2026-12-18
 
     ('timed', 'kernel/src/init.rs', 'fn-v1:bcf0d618772214eec447280e90e08cd5bb085c56ea0746e14ebdf94c604bc9a5'),  # Merge of Gemini mw3 a14-hw (sexacpi_id in boot route Ids, sealed Acpi->Display/Bell routes) with master's sexgpu_id; Acpi moved to Svc 17. No wait or timer code changed., 2026-12-18
