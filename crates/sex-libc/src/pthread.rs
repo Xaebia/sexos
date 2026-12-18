@@ -67,6 +67,14 @@ pub(crate) fn stack_bounds_of(th: pthread_t) -> Option<(usize, usize)> {
     let (low, bytes) = unsafe { (*th).stack };
     if bytes != 0 { return Some((low, bytes)); }
     if th != core::ptr::addr_of_mut!(MAIN) { return None; }
+    #[cfg(target_os = "hermit")]
+    {
+        extern "C" { fn sys_sexos_main_stack(low: *mut usize, bytes: *mut usize) -> i32; }
+        let (mut mlow, mut mbytes) = (0usize, 0usize);
+        if unsafe { sys_sexos_main_stack(&mut mlow, &mut mbytes) } == 0 && mbytes != 0 {
+            return Some((mlow, mbytes));
+        }
+    }
     init_main_stack();
     let top = MAIN_STACK_TOP.load(Ordering::Acquire);
     let size = crate::cxx::main_stack_size();
@@ -213,7 +221,9 @@ pub unsafe extern "C" fn pthread_timedjoin_np(th: pthread_t, result: *mut *mut c
 }
 
 /// GNU: the attributes of a running thread, including its stack (JavaScriptCore's
-/// garbage collector scans it). Works for both workers and the main task.
+/// garbage collector scans it). Workers answer from their record; the main task from
+/// sex-std (`sys_sexos_main_stack`: the entry page and PT_GNU_STACK size), falling
+/// back to `MAIN_STACK_TOP` + `PT_GNU_STACK` on `target_os = "none"`.
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub unsafe extern "C" fn pthread_getattr_np(th: pthread_t, a: *mut pthread_attr_t) -> c_int {
     if th.is_null() || a.is_null() { return crate::EINVAL; }
