@@ -13,13 +13,13 @@ forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'Repaired \(']
 [[step]]
 send = "update rollback"
 wait = 8
-expect = ['(Rolled back default boot|Not rolled back:)']
+expect = ['(Rolled back default boot to system slot (A|B)|Not rolled back:)']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 
 [[step]]
 send = "boot rollback"
 wait = 8
-expect = ['(Rolled back default boot|Not rolled back:)']
+expect = ['(Rolled back default boot to system slot (A|B)|Not rolled back:)']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 
 [[step]]
