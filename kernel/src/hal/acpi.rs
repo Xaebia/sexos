@@ -1138,11 +1138,13 @@ fn read_sensors(take_button: bool) -> [u64; 5] {
         Some(words) => [w::OK, words[0], words[1], words[2], 0],
         None => w::Sensors::default().encode(),
     };
-    r[2] = (r[2] & !(7 << 20 | 3 << 24 | 1 << 34 | (0xFF << 35)))
+    let s3_ready = (S3_TYP.load(Ordering::Acquire) != u32::MAX && FACS_PHYS.load(Ordering::Acquire) != 0 && S3_WAKE_PHYS.load(Ordering::Acquire) != 0) as u64;
+    r[2] = (r[2] & !(7 << 20 | 3 << 24 | 1 << 34 | (0xFF << 35) | 1 << 43))
         | ((PROFILE.load(Ordering::Relaxed) as u64 + 1) << 20)
         | ((SLEEPING.load(Ordering::Relaxed) as u64) << 25)
         | ((DOCKED_DISPLAY.load(Ordering::Acquire) as u64) << 34)
-        | ((WAKE_COUNT.load(Ordering::Acquire) as u64) << 35);
+        | ((WAKE_COUNT.load(Ordering::Acquire) as u64) << 35)
+        | (s3_ready << 43);
     let pressed = if take_button { BUTTON_PRESSED.swap(false, Ordering::AcqRel) } else { BUTTON_PRESSED.load(Ordering::Acquire) };
     if pressed { r[2] |= 1 << 24; }
     r
@@ -1214,7 +1216,10 @@ fn control(caller: u32, word: u64) -> [u64; 5] {
         }
         w::CTL_SLEEP_SOAK => {
             let secs = (value & 0x7F).clamp(1, 30);
-            let tgt = if (value & 0x80) != 0 { w::SLEEP_TARGET_S3 } else { w::SLEEP_TARGET_S0IX };
+            let want_s3 = (value & 0x80) != 0;
+            let s3_ready = S3_TYP.load(Ordering::Acquire) != u32::MAX && FACS_PHYS.load(Ordering::Acquire) != 0 && S3_WAKE_PHYS.load(Ordering::Acquire) != 0;
+            if want_s3 && !s3_ready { return [w::UNAVAILABLE, 0, 0, 0, 0]; }
+            let tgt = if want_s3 { w::SLEEP_TARGET_S3 } else { w::SLEEP_TARGET_S0IX };
             let prev_wakes = WAKE_COUNT.load(Ordering::Acquire) as u64;
             if queue_control(word)[0] == w::OK {
                 [w::OK, prev_wakes, 0, 0, 0]
@@ -1223,6 +1228,7 @@ fn control(caller: u32, word: u64) -> [u64; 5] {
                 if r[0] == w::OK { [w::OK, prev_wakes, r[1], r[2], 0] } else { r }
             }
         }
+        w::CTL_SLEEP_POLICY => queue_control(word),
         w::CTL_CHARGE if !w::charge_value_ok(value) => [w::INVALID, 0, 0, 0, 0],
         w::CTL_THERMAL_PROFILE if value > w::THERMAL_GMODE => [w::INVALID, 0, 0, 0, 0],
         w::CTL_BRIGHTNESS_STEP | w::CTL_BRIGHTNESS_SET | w::CTL_CHARGE | w::CTL_THERMAL_PROFILE..=w::CTL_DGPU_USE => queue_control(word),
@@ -1288,6 +1294,7 @@ pub fn invoke(pd: &crate::capability::ProtectionDomain, slot: u64, op: u64, arg:
             let cmd = arg & 0xFF;
             let allowed = match cmd {
                 w::CTL_SLEEP => w::can_sleep_control(grant.rights),
+                w::CTL_SLEEP_POLICY => w::can_sleep_policy(grant.rights),
                 w::CTL_SLEEP_SOAK => w::can_soak_sleep(grant.rights),
                 w::CTL_DOCKED_DISPLAY => w::can_report_docked_display(pd.id, grant.rights),
                 w::CTL_PROFILE | w::CTL_THERMAL_PROFILE..=w::CTL_DGPU_USE => has(w::REQUEST) || has(w::PROFILE),

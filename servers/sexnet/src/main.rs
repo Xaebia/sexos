@@ -881,7 +881,9 @@ pub extern "C" fn _start() -> ! {
                 sex_pdx::serial_record!("[sexnet.sleep] asleep=1 d3hot={} wifi={}",d3_ok as u8, wifi_ok as u8);
             } else {
                 system_asleep=false;
+                let wifi_present = wifi.is_some();
                 let wifi_ok = wifi.as_mut().is_some_and(|w| w.device_sleep(false, now));
+                let wired_present = wired_asleep;
                 let mut d0_ok=false;
                 if wired_asleep {
                     d0_ok=sex_pdx::device::set_power(sex_pdx::SLOT_NIC,sex_pdx::device::D0|sex_pdx::device::PME_WAKE).is_ok();
@@ -891,8 +893,9 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
                 net_irq.reset();
-                let _=sex_pdx::device::sleep_ack(false,0);
-                sex_pdx::serial_record!("[sexnet.sleep] asleep=0 d0={} wifi={}",d0_ok as u8, wifi_ok as u8);
+                let ok = (!wifi_present || wifi_ok) && (!wired_present || d0_ok);
+                let _=sex_pdx::device::sleep_ack(false, if ok { 0 } else { 1 });
+                sex_pdx::serial_record!("[sexnet.sleep] asleep=0 ok={} d0={} wifi={}", ok as u8, d0_ok as u8, wifi_ok as u8);
             }
             continue;
         }

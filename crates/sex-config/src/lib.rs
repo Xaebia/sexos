@@ -199,11 +199,11 @@ pub mod id {
     /// Auto-hide SilkBar (0 = always visible, 1 = collapse & reveal on top-edge hover for 2.5s).
     pub const SILKBAR_AUTOHIDE: u16 = 68;
     /// Suspend when the laptop lid closes (1 = sleep on lid close, 0 = ignore).
-    pub const SLEEP_ON_LID_CLOSE: u16 = 69;
+    pub const SLEEP_ON_LID_CLOSE: u16 = 78;
     /// Keep awake when lid closes while docked to an external display (1 = inhibit, 0 = sleep anyway).
-    pub const SLEEP_DOCKED_LID_OVERRIDE: u16 = 70;
+    pub const SLEEP_DOCKED_LID_OVERRIDE: u16 = 79;
     /// Preferred suspend target (`0 = auto`, `1 = s0ix`, `2 = s3`).
-    pub const SLEEP_TARGET: u16 = 71;
+    pub const SLEEP_TARGET: u16 = 80;
 }
 
 /// Programs (program store names) the Shell may start at login and whose

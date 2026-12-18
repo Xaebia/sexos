@@ -4056,7 +4056,7 @@ fn device_sleep(asleep: bool) {
 
 fn service_next_request(next: &mut Option<sex_pdx::PdxMessage>){
     let msg = next.take().unwrap_or_else(|| pdx_listen_raw(0));
-    if msg.type_id == sex_pdx::power::OP_DEVICE_SLEEP && msg.caller_pd == 0 { device_sleep(msg.arg0 == 1); return; }
+    if msg.type_id == sex_pdx::power::OP_DEVICE_SLEEP && sex_pdx::power::device_sleep_caller_allowed(msg.caller_pd) { device_sleep(msg.arg0 == 1); return; }
     // BLOCK_READ is numeric 1 in the public ABI, not a receipt kind.
     let cmd = msg.type_id;
     let offset = msg.arg0;

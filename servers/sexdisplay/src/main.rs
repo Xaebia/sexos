@@ -5557,10 +5557,14 @@ pub extern "C" fn _start() -> ! {
             }
             if msg.type_id == sex_pdx::power::OP_DEVICE_SLEEP && sex_pdx::power::device_sleep_caller_allowed(msg.caller_pd) {
                 let asleep = msg.arg0 == 1;
-                let intel = intel::device_sleep(asleep);
-                let _amd = amd::device_sleep(asleep);
-                sex_pdx::serial_record!("[sexdisplay.sleep] asleep={} intel={} amd={}", msg.arg0, intel as u8, _amd as u8);
-                let _ = sex_pdx::device::sleep_ack(asleep, 0);
+                let (intel_present, intel_ok) = intel::device_sleep(asleep);
+                let (amd_present, amd_ok) = amd::device_sleep(asleep);
+                let ok = (!intel_present || intel_ok) && (!amd_present || amd_ok);
+                sex_pdx::serial_record!(
+                    "[sexdisplay.sleep] asleep={} ok={} intel={} amd={}",
+                    msg.arg0, ok as u8, (intel_present && intel_ok) as u8, (amd_present && amd_ok) as u8
+                );
+                let _ = sex_pdx::device::sleep_ack(asleep, if ok { 0 } else { 1 });
                 if !asleep { needs_full_redraw = true; }
                 continue;
             }

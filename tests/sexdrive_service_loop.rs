@@ -5,7 +5,7 @@ use std::sync::{Mutex,mpsc};
 #[macro_export]macro_rules! serial_record{($($t:tt)*)=>{}}
 macro_rules! serial_println{($($t:tt)*)=>{}}
 include!(env!("SEXDRIVE_SERVICE_ABI_SOURCE"));
-pub mod power{pub const OP_DEVICE_SLEEP:u64=0x50F3;}
+pub mod power{pub const OP_DEVICE_SLEEP:u64=0x50F3;pub fn device_sleep_caller_allowed(caller_pd:u32)->bool{caller_pd==0}}
 pub mod fs{pub const BLOCK_READ_DEVICE_RUNS:u64=10;}
 const SLOT_NVME_HOST:u64=0;const NVME_LBA_BYTES:u64=BLOCK_SECTOR_SIZE;const WRITE_PROOF_LBA:u64=2047;
 #[derive(Clone,Copy)]struct RegionView{virtual_address:u64}

@@ -184,8 +184,15 @@ pub const fn rapl_access(rights: u8) -> RaplAccess {
     else { RaplAccess::Denied }
 }
 pub const fn can_sleep_control(rights: u8) -> bool { rights & REQUEST != 0 }
+pub const fn can_sleep_policy(rights: u8) -> bool { rights & REQUEST != 0 }
 pub const fn can_soak_sleep(rights: u8) -> bool {
     (rights & REQUEST != 0) || ((rights & (PROFILE | RESTART_ONLY)) == (PROFILE | RESTART_ONLY))
+}
+pub const fn pack_sleep_policy(lid_close: bool, docked_override: bool, target: u8) -> u8 {
+    (lid_close as u8) | ((docked_override as u8) << 1) | ((target & 3) << 2)
+}
+pub const fn unpack_sleep_policy(v: u8) -> (bool, bool, u8) {
+    ((v & 1) != 0, (v & 2) != 0, (v >> 2) & 3)
 }
 pub const DISPLAY_PD: u32 = 1;
 pub const fn can_report_docked_display(pd: u32, rights: u8) -> bool {
@@ -301,6 +308,8 @@ pub struct Sensors {
     pub docked_display: bool,
     /// Wrapping count of completed system sleep->wake cycles since boot.
     pub wake_count: u8,
+    /// True when ACPI S3 waking vector + `_S3_` sleep types are ready in firmware.
+    pub s3_ready: bool,
 }
 impl Sensors {
     pub fn encode(&self) -> [u64; 5] {
@@ -318,7 +327,7 @@ impl Sensors {
         let hot = self.hottest_decikelvin.map_or(0, |v| v as u64 | 1 << 32)
             | self.critical_decikelvin.map_or(0, |c| (c as u64) << 33 | 1 << 49)
             | (self.thermal_critical as u64) << 50;
-        [OK, battery, ac | lid << 2 | light | profile | (self.button_pressed as u64) << 24 | (self.sleeping as u64) << 25 | (self.mic_mute_events as u64) << 26 | (self.docked_display as u64) << 34 | (self.wake_count as u64) << 35, hot, 0]
+        [OK, battery, ac | lid << 2 | light | profile | (self.button_pressed as u64) << 24 | (self.sleeping as u64) << 25 | (self.mic_mute_events as u64) << 26 | (self.docked_display as u64) << 34 | (self.wake_count as u64) << 35 | (self.s3_ready as u64) << 43, hot, 0]
     }
     pub fn decode(raw: [u64; 5]) -> Result<Self, u64> {
         if raw[0] != OK { return Err(raw[0]); }
@@ -342,6 +351,7 @@ impl Sensors {
             mic_mute_events: (m >> 26) as u8,
             docked_display: m & 1 << 34 != 0,
             wake_count: (m >> 35) as u8,
+            s3_ready: m & 1 << 43 != 0,
         })
     }
 }
@@ -409,6 +419,8 @@ pub const CTL_DGPU_USE: u64 = 9;
 pub const CTL_DOCKED_DISPLAY: u64 = 10;
 /// Single timed RTC-wake sleep soak cycle: `value = (secs & 0x7F) | (s3 << 7)`.
 pub const CTL_SLEEP_SOAK: u64 = 11;
+/// Sync sleep settings from config: `pack_sleep_policy(lid_close, docked_override, target)`.
+pub const CTL_SLEEP_POLICY: u64 = 12;
 pub const BUTTON_FALLBACK_TICKS: u64 = 10_000;
 pub const fn control_word(command: u64, value: u8) -> u64 { command | (value as u64) << 8 }
 
@@ -577,7 +589,7 @@ mod tests {
         assert_eq!(Sensors::decode(s.encode()), Ok(s));
         let s = Sensors { battery_percent: Some(41), on_ac: Some(false), battery_minutes: Some(125), battery_health: Some(93), battery_critical: true,
             brightness: Some(60), critical_decikelvin: Some(3782), thermal_critical: true, hottest_decikelvin: Some(3800), profile: Some(PROFILE_SAVER),
-            button_pressed: true, sleeping: true, mic_mute_events: 7, ..Default::default() };
+            button_pressed: true, sleeping: true, mic_mute_events: 7, docked_display: true, wake_count: 9, s3_ready: true, ..Default::default() };
         assert_eq!(Sensors::decode(s.encode()), Ok(s));
         // The old layout (words written before these fields existed) still decodes.
         let old = [OK, 87 | 1 << 8 | 1 << 9, 1 | 2 | 4, 3132 | 1 << 32, 0];
@@ -613,7 +625,13 @@ mod tests {
         assert!(!can_soak_sleep(0));
         assert!(can_report_docked_display(DISPLAY_PD, SENSE));
         assert!(can_report_docked_display(99, REQUEST));
+        assert!(!can_report_docked_display(DISPLAY_PD, 0));
+        assert!(!can_report_docked_display(DISPLAY_PD, PROFILE));
         assert!(!can_report_docked_display(12, SENSE | PROFILE));
+        assert!(can_sleep_policy(REQUEST));
+        assert!(!can_sleep_policy(SENSE | PROFILE | RESTART_ONLY | FLUSH | FIRMWARE));
+        assert_eq!(unpack_sleep_policy(pack_sleep_policy(true, false, 2)), (true, false, 2));
+        assert_eq!(unpack_sleep_policy(pack_sleep_policy(false, true, 1)), (false, true, 1));
         assert!(device_sleep_caller_allowed(0));
         assert!(!device_sleep_caller_allowed(1));
         assert!(!device_sleep_caller_allowed(12));

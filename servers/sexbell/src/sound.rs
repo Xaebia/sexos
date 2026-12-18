@@ -1132,28 +1132,40 @@ fn usb_check() {
 pub fn present() -> bool { usb_check(); player().is_some() }
 
 /// The machine is going to sleep or woke: the HDA codecs go to D3 and back.
-pub fn device_sleep(asleep: bool) -> u32 {
-    let Some(p) = player() else { return 0 };
+/// Returns `(codec_groups_or_cards_touched, ok)`.
+pub fn device_sleep(asleep: bool) -> (u32, bool) {
+    let Some(p) = player() else { return (0, true) };
     match &mut p.card {
         Card::Hda(h) if asleep => {
-            if p.hda_asleep { return 0; }
+            if p.hda_asleep { return (0, true); }
             p.hda_asleep = true;
             p.started = false;
             let groups = h.sleep_enter();
-            let _ = sex_pdx::device::set_power(v::SLOT_SOUND, sex_pdx::device::D3HOT);
-            groups
+            let d3_ok = sex_pdx::device::set_power(v::SLOT_SOUND, sex_pdx::device::D3HOT).is_ok();
+            (groups, d3_ok)
         }
         Card::Hda(h) => {
-            let _ = sex_pdx::device::set_power(v::SLOT_SOUND, sex_pdx::device::D0);
+            let d0_ok = sex_pdx::device::set_power(v::SLOT_SOUND, sex_pdx::device::D0).is_ok();
             let (groups, reset) = h.sleep_resume();
             p.hda_asleep = false;
             if reset { p.forget_flying(); p.started = false; }
-            groups
+            let ok = d0_ok && groups > 0;
+            if !ok {
+                sex_pdx::serial_record!("[bell.hda.resume.fail] d0={} groups={}", d0_ok as u8, groups);
+            }
+            (groups, ok)
         }
-        Card::Acp(a) => acp_sleep(a, asleep),
+        Card::Acp(a) => {
+            let ok = acp_sleep(a, asleep) != 0;
+            (ok as u32, ok)
+        }
         // Two PCI functions: each runs its own sleep sequence.
-        Card::Pair(p) => acp_sleep(&mut p.laptop, asleep) + p.monitors.power(asleep),
-        _ => 0,
+        Card::Pair(p) => {
+            let acp_ok = acp_sleep(&mut p.laptop, asleep) != 0;
+            let hm = p.monitors.power(asleep);
+            (acp_ok as u32 + hm, acp_ok)
+        }
+        _ => (0, true),
     }
 }
 

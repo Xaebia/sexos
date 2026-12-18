@@ -253,72 +253,10 @@ fn gpu_telemetry() -> Option<sex_pdx::nvidia_gpu::v3::Telemetry> {
     }
 }
 
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
-}
-
-#[derive(Clone, Copy, Default)]
-struct FaultCounts([u32; sex_suspend::SOAK_DEVICE_COUNT]);
-
-fn scan_hardware_present_and_faults() -> (sex_suspend::DeviceHealthMask, FaultCounts) {
-    use sex_suspend::SoakDevice as D;
-    let mut present = sex_suspend::DeviceHealthMask::new();
-    let mut faults = FaultCounts::default();
-    let _ = crate::hw_command::walk(|line| {
-        if contains_bytes(line, b"[sexdrive.nvme.drive]") || contains_bytes(line, b"[kernel.pci.nvme.found]") {
-            present.set(D::Nvme, true, true);
-        }
-        if contains_bytes(line, b"[wifi.chip]") || contains_bytes(line, b"[wifi.ready]") || contains_bytes(line, b"[sexnet.wifi.") {
-            present.set(D::Wifi, true, true);
-        }
-        if contains_bytes(line, b"[bell.hda.ready]") || contains_bytes(line, b"[bell.hda.codec]") {
-            present.set(D::Hda, true, true);
-        }
-        if contains_bytes(line, b"[display.intel") || contains_bytes(line, b"[display.amd") {
-            present.set(D::Igpu, true, true);
-        }
-        if contains_bytes(line, b"[nvidia.gpu]") || contains_bytes(line, b"[nvidia.rm.ready]") {
-            present.set(D::Rtx, true, true);
-        }
-        if contains_bytes(line, b"[sexusb.xhci.") || contains_bytes(line, b"[usb.host.controller.found]") || contains_bytes(line, b"[sexusb.controllers]") {
-            present.set(D::Usb, true, true);
-        }
-        if contains_bytes(line, b"[sexdrive.nvme.reprovision.err]")
-            || (contains_bytes(line, b"[sexdrive.sleep]") && contains_bytes(line, b"ok=0"))
-            || (contains_bytes(line, b"[service.restarted]") && contains_bytes(line, b"pd=2 "))
-        {
-            faults.0[D::Nvme.index()] = faults.0[D::Nvme.index()].saturating_add(1);
-        }
-        if (contains_bytes(line, b"[sexnet.sleep]") && contains_bytes(line, b"ok=0"))
-            || contains_bytes(line, b"[wifi.failed]")
-            || (contains_bytes(line, b"[service.restarted]") && contains_bytes(line, b"pd=13 "))
-        {
-            faults.0[D::Wifi.index()] = faults.0[D::Wifi.index()].saturating_add(1);
-        }
-        if (contains_bytes(line, b"[bell.hda.sleep]") && contains_bytes(line, b"ok=0"))
-            || (contains_bytes(line, b"[service.restarted]") && contains_bytes(line, b"pd=10 "))
-        {
-            faults.0[D::Hda.index()] = faults.0[D::Hda.index()].saturating_add(1);
-        }
-        if (contains_bytes(line, b"[display.intel.sleep]") && contains_bytes(line, b"ok=0"))
-            || (contains_bytes(line, b"[display.amd.backlight.sleep]") && contains_bytes(line, b"ok=0"))
-            || (contains_bytes(line, b"[service.restarted]") && contains_bytes(line, b"pd=1 "))
-        {
-            faults.0[D::Igpu.index()] = faults.0[D::Igpu.index()].saturating_add(1);
-        }
-        if contains_bytes(line, b"[nvidia.sleep] wake_fault=")
-            || (contains_bytes(line, b"[service.restarted]") && contains_bytes(line, b"pd=53 "))
-        {
-            faults.0[D::Rtx.index()] = faults.0[D::Rtx.index()].saturating_add(1);
-        }
-        if (contains_bytes(line, b"[sexusb.xhci.crs]") && contains_bytes(line, b"running=0"))
-            || (contains_bytes(line, b"[sexusb.sleep]") && contains_bytes(line, b"running=0"))
-            || (contains_bytes(line, b"[service.restarted]") && contains_bytes(line, b"pd=5 "))
-        {
-            faults.0[D::Usb.index()] = faults.0[D::Usb.index()].saturating_add(1);
-        }
-    }, crate::hw_command::Pick::All);
-    (present, faults)
+fn scan_hw_log() -> sex_suspend::SoakLogScan {
+    let mut scan = sex_suspend::SoakLogScan::new();
+    let _ = crate::hw_command::walk(|line| scan.feed_line(line), crate::hw_command::Pick::All);
+    scan
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -335,7 +273,7 @@ pub struct SleepSoakRunner {
     wake_secs: u8,
     tracker: sex_suspend::SleepSoakTracker,
     baseline: sex_suspend::DeviceHealthMask,
-    prev_faults: FaultCounts,
+    prev_scan: sex_suspend::SoakLogScan,
     cycle_started_at: u64,
     next_action_at: u64,
     wake_seq_before: u8,
@@ -349,7 +287,7 @@ impl SleepSoakRunner {
             wake_secs: 1,
             tracker: sex_suspend::SleepSoakTracker::new(0, 0),
             baseline: sex_suspend::DeviceHealthMask::new(),
-            prev_faults: FaultCounts([0; sex_suspend::SOAK_DEVICE_COUNT]),
+            prev_scan: sex_suspend::SoakLogScan::new(),
             cycle_started_at: 0,
             next_action_at: 0,
             wake_seq_before: 0,
@@ -369,8 +307,12 @@ impl SleepSoakRunner {
             self.finish(true, sb);
             return false;
         };
-        let (_, faults) = scan_hardware_present_and_faults();
-        self.prev_faults = faults;
+        if self.target_s3 && !s.s3_ready {
+            say!(sb, "sleep soak: S3 unavailable on this firmware (refusing downgrade to s0ix).");
+            self.finish(true, sb);
+            return false;
+        }
+        self.prev_scan = scan_hw_log();
         self.wake_seq_before = s.wake_count;
         self.cycle_started_at = now;
         self.next_action_at = now + (self.wake_secs as u64).saturating_mul(1000) + 10_000;
@@ -407,25 +349,22 @@ impl SleepSoakRunner {
             SoakPhase::Idle => false,
             SoakPhase::WaitingWake => {
                 let Ok(s) = p::sensors() else { return false };
+                let scan_now = scan_hw_log();
+                let refused = scan_now.acpi_refused > self.prev_scan.acpi_refused;
                 let woke = !s.sleeping && s.wake_count != self.wake_seq_before;
                 let timed_out = now >= self.next_action_at;
-                if !woke && !timed_out { return false; }
+                if !woke && !timed_out && !refused { return false; }
 
                 let elapsed = now.saturating_sub(self.cycle_started_at);
-                let (_, faults_now) = scan_hardware_present_and_faults();
-                let mut health = sex_suspend::DeviceHealthMask::new();
-                for d in sex_suspend::SoakDevice::ALL {
-                    let present = self.baseline.is_present(d);
-                    let faulted = timed_out || faults_now.0[d.index()] > self.prev_faults.0[d.index()];
-                    health.set(d, present, present && !faulted);
-                }
+                let (health, _) = scan_now.health_delta(&self.prev_scan, self.baseline, timed_out);
                 let tgt_enum = if self.target_s3 { sex_suspend::SleepTarget::S3 } else { sex_suspend::SleepTarget::S0ix };
+                let wake_ok = woke && !timed_out && !refused;
                 let report = self.tracker.record_cycle(
                     tgt_enum,
                     Some(sex_suspend::WakeSource::Rtc),
                     elapsed,
                     health,
-                    !timed_out,
+                    wake_ok,
                 );
                 let tgt = if self.target_s3 { "s3" } else { "s0ix" };
                 let b = |d: sex_suspend::SoakDevice| -> u8 {
@@ -434,7 +373,7 @@ impl SleepSoakRunner {
                 say!(
                     sb,
                     "[sleep.soak] cycle={} target={} wake={} elapsed_ms={} nvme={} wifi={} hda={} igpu={} rtx={} usb={} lost={}",
-                    report.cycle, tgt, (!timed_out) as u8, report.elapsed_ms,
+                    report.cycle, tgt, wake_ok as u8, report.elapsed_ms,
                     b(sex_suspend::SoakDevice::Nvme),
                     b(sex_suspend::SoakDevice::Wifi),
                     b(sex_suspend::SoakDevice::Hda),
@@ -443,8 +382,8 @@ impl SleepSoakRunner {
                     b(sex_suspend::SoakDevice::Usb),
                     report.lost_this_cycle,
                 );
-                if self.tracker.completed >= self.tracker.target_cycles || timed_out {
-                    self.finish(timed_out, sb);
+                if self.tracker.completed >= self.tracker.target_cycles || timed_out || refused {
+                    self.finish(timed_out || refused, sb);
                 } else {
                     self.phase = SoakPhase::Cooldown;
                     self.next_action_at = now + 250;
@@ -473,8 +412,8 @@ pub fn sleep_command(args: &[u8], sb: &mut Scrollback) {
                     let lid = match s.lid_open { Some(true) => "open", Some(false) => "closed", None => "n/a" };
                     say!(
                         sb,
-                        "sleep: sleeping={} lid={} docked_display={} wakes={}",
-                        s.sleeping as u8, lid, s.docked_display as u8, s.wake_count
+                        "sleep: sleeping={} lid={} docked_display={} s3_ready={} wakes={}",
+                        s.sleeping as u8, lid, s.docked_display as u8, s.s3_ready as u8, s.wake_count
                     );
                 }
                 Err(e) => say!(sb, "sleep: sensors unavailable (status={:#x})", e),
@@ -510,16 +449,20 @@ pub fn sleep_command(args: &[u8], sb: &mut Scrollback) {
                     return;
                 }
             }
-            let (baseline, faults) = scan_hardware_present_and_faults();
-            runner.baseline = baseline;
-            runner.prev_faults = faults;
+            if target_s3 && p::sensors().is_ok_and(|s| !s.s3_ready) {
+                say!(sb, "sleep soak: S3 not supported/ready on this firmware (`_S3_`/FACS absent).");
+                return;
+            }
+            let scan = scan_hw_log();
+            runner.baseline = scan.present;
+            runner.prev_scan = scan;
             runner.target_s3 = target_s3;
             runner.wake_secs = 1;
-            runner.tracker = sex_suspend::SleepSoakTracker::new(cycles, baseline.present);
+            runner.tracker = sex_suspend::SleepSoakTracker::new(cycles, scan.present.present);
             say!(
                 sb,
                 "sleep soak: starting cycles={} target={} baseline={:#x} (Tether remains unblocked)",
-                cycles, if target_s3 { "s3" } else { "s0ix" }, baseline.present
+                cycles, if target_s3 { "s3" } else { "s0ix" }, scan.present.present
             );
             let _ = runner.trigger_cycle(sex_pdx::get_ticks(), sb);
         }

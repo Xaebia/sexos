@@ -674,8 +674,9 @@ impl Wifi {
                 self.want_join = self.saved.is_some();
                 self.restart(now_ticks);
             }
-            sex_pdx::serial_record!("[wifi.sleep] asleep=0 d0={} enabled={} rejoin={}", d0 as u8, self.enabled as u8, self.want_join as u8);
-            d0
+            let ok = d0 && (!self.enabled || !self.finished);
+            sex_pdx::serial_record!("[wifi.sleep] asleep=0 ok={} d0={} enabled={} rejoin={}", ok as u8, d0 as u8, self.enabled as u8, self.want_join as u8);
+            ok
         }
     }
 

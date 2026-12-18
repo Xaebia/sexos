@@ -495,6 +495,32 @@ impl AcpiPowerGovernor {
         self.sleep.register_device(device)
     }
 
+    /// Applies user sleep settings synced from `sex-config` (`SLEEP_ON_LID_CLOSE`,
+    /// `SLEEP_DOCKED_LID_OVERRIDE`, `SLEEP_TARGET`).
+    pub fn set_sleep_policy(
+        &mut self,
+        lid_close_sleep: bool,
+        ignore_lid_when_docked: bool,
+        preferred_target: u8,
+        s3_ready: bool,
+    ) {
+        self.config.lid_close_sleep = lid_close_sleep;
+        self.config.ignore_lid_when_docked = ignore_lid_when_docked;
+        let target = match preferred_target {
+            1 => SleepTarget::S0ix,
+            2 => if s3_ready { SleepTarget::S3 } else { SleepTarget::S0ix },
+            _ => if s3_ready { SleepTarget::S3 } else { SleepTarget::S0ix },
+        };
+        self.config.lid_close_target = target;
+        self.config.idle_sleep_target = target;
+    }
+
+    /// Synchronizes tracked lid state after an external `CTL_SLEEP` cycle so the next
+    /// periodic governor poll does not re-trigger a second suspend for the same closure.
+    pub fn note_lid_state(&mut self, lid_open: Option<bool>) {
+        self.lid_open = lid_open;
+    }
+
     /// Switches the user-requested [`PowerProfile`], immediately coordinating
     /// the fan curve preset, CPU turbo/P-state cap %, and idle-sleep timeout.
     ///
@@ -1359,5 +1385,147 @@ mod tests {
             );
         }
         assert_eq!(PowerProfile::from_u8(3), None);
+    }
+
+    #[test]
+    fn sleep_policy_disables_lid_close_suspend_and_respects_target() {
+        let mut gov = sample_governor();
+        // Start with lid open, then configure SLEEP_ON_LID_CLOSE = 0 and SLEEP_TARGET = 1 (s0ix).
+        let _ = gov.update(
+            GovernorInput {
+                now_ms: 1_000,
+                dt_ms: 1_000,
+                temp_mc: 45 * MC_PER_C,
+                on_ac: Some(true),
+                lid_open: Some(true),
+                battery_percent: Some(90),
+                charging: false,
+                discharging: false,
+                rate_mw: 0,
+                remaining_mwh: 0,
+                full_mwh: 0,
+                idle_secs: 0,
+                external_display_connected: false,
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+
+        gov.set_sleep_policy(false, true, 1, true);
+        assert_eq!(gov.config().lid_close_sleep, false);
+        assert_eq!(gov.config().lid_close_target, SleepTarget::S0ix);
+
+        // Lid closes while SLEEP_ON_LID_CLOSE == 0: governor must NOT enter sleep.
+        let tick = gov.update(
+            GovernorInput {
+                now_ms: 2_000,
+                dt_ms: 1_000,
+                temp_mc: 45 * MC_PER_C,
+                on_ac: Some(true),
+                lid_open: Some(false),
+                battery_percent: Some(90),
+                charging: false,
+                discharging: false,
+                rate_mw: 0,
+                remaining_mwh: 0,
+                full_mwh: 0,
+                idle_secs: 0,
+                external_display_connected: false,
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        assert_eq!(tick.action, GovernorAction::None);
+        assert_eq!(gov.power_state(), PowerState::Working);
+
+        // Re-open lid, enable lid_close_sleep with preferred S0ix target, and close again.
+        let _ = gov.update(
+            GovernorInput {
+                now_ms: 3_000,
+                dt_ms: 1_000,
+                temp_mc: 45 * MC_PER_C,
+                on_ac: Some(true),
+                lid_open: Some(true),
+                battery_percent: Some(90),
+                charging: false,
+                discharging: false,
+                rate_mw: 0,
+                remaining_mwh: 0,
+                full_mwh: 0,
+                idle_secs: 0,
+                external_display_connected: false,
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        gov.set_sleep_policy(true, true, 1, true);
+        let tick2 = gov.update(
+            GovernorInput {
+                now_ms: 4_000,
+                dt_ms: 1_000,
+                temp_mc: 45 * MC_PER_C,
+                on_ac: Some(true),
+                lid_open: Some(false),
+                battery_percent: Some(90),
+                charging: false,
+                discharging: false,
+                rate_mw: 0,
+                remaining_mwh: 0,
+                full_mwh: 0,
+                idle_secs: 0,
+                external_display_connected: false,
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        assert!(matches!(
+            tick2.action,
+            GovernorAction::EnteredSleep {
+                target: SleepTarget::S0ix,
+                reason: SleepReason::LidClosed,
+                ..
+            }
+        ));
+
+        // Explicit target selection rejects S3 when s3_ready == false (no silent downgrade).
+        assert_eq!(
+            resolve_sleep_target(Some(SleepTarget::S3), 0, false),
+            Err("s3_unavailable")
+        );
+        assert_eq!(
+            resolve_sleep_target(None, 2, false),
+            Err("s3_unavailable")
+        );
+        assert_eq!(
+            resolve_sleep_target(None, 1, true),
+            Ok(SleepTarget::S0ix)
+        );
+        assert_eq!(
+            resolve_sleep_target(None, 0, true),
+            Ok(SleepTarget::S3)
+        );
+    }
+}
+
+/// Resolves the sleep target honoring explicit soak/command request or `SLEEP_TARGET` policy.
+/// Never silently downgrades an explicit S3 request to S0ix when firmware lacks S3 support.
+pub fn resolve_sleep_target(
+    explicit: Option<sleep_state::SleepTarget>,
+    policy_target: u8,
+    s3_ready: bool,
+) -> Result<sleep_state::SleepTarget, &'static str> {
+    use sleep_state::SleepTarget;
+    match explicit {
+        Some(SleepTarget::S3) => {
+            if s3_ready { Ok(SleepTarget::S3) } else { Err("s3_unavailable") }
+        }
+        Some(other) => Ok(other),
+        None => match policy_target {
+            1 => Ok(SleepTarget::S0ix),
+            2 => {
+                if s3_ready { Ok(SleepTarget::S3) } else { Err("s3_unavailable") }
+            }
+            _ => Ok(if s3_ready { SleepTarget::S3 } else { SleepTarget::S0ix }),
+        },
     }
 }

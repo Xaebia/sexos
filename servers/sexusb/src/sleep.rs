@@ -47,20 +47,22 @@ impl Usb {
         }
     }
 
-    /// The machine is going to sleep (true) or has woken. Returns the ports/controllers changed.
-    pub fn device_sleep(&mut self, asleep: bool) -> u32 {
+    /// The machine is going to sleep (true) or has woken. Returns `(ports_touched, ok)`.
+    pub fn device_sleep(&mut self, asleep: bool) -> (u32, bool) {
         if !asleep {
+            let mut all_ok = true;
             for c in 0..self.controllers {
                 self.select(c);
                 let slot = self.x.lease_slot;
-                let _ = sex_pdx::device::set_power(slot, sex_pdx::device::D0 | sex_pdx::device::PME_WAKE);
-                let _ = sex_pdx::device_command(slot, sex_pdx::pci_command::NIC_BITS as u64, 0);
-                self.x.resume_controller();
+                let d0_ok = sex_pdx::device::set_power(slot, sex_pdx::device::D0 | sex_pdx::device::PME_WAKE).is_ok();
+                let cmd_ok = sex_pdx::device_command(slot, sex_pdx::pci_command::NIC_BITS as u64, 0).is_ok();
+                let running = self.x.resume_controller();
+                all_ok &= d0_ok && cmd_ok && running;
             }
             self.set_port_wake(false);
             let n = self.resume_all();
             self.ack_interrupts();
-            return n;
+            return (n, all_ok);
         }
         let mut n = 0;
         for i in 0..MAX_DEVICES {
@@ -92,7 +94,7 @@ impl Usb {
             let pme = sex_pdx::device::set_power(self.x.lease_slot, sex_pdx::device::D3HOT | sex_pdx::device::PME_WAKE).is_ok();
             log!("[sexusb.ctl.sleep] ctl={} pme_d3hot={}", c, pme as u8);
         }
-        n
+        (n, true)
     }
 
     /// Resume every port suspended for sleep.

@@ -1259,6 +1259,7 @@ pub extern "C" fn _start() -> ! {
     let mut last_gov_tick = 0u64;
     let mut last = w::Sensors::default();
     let mut docked_display = false;
+    let mut sleep_policy_target: u8 = 0;
     let mut mic_mute_events = 0u8;
     let mut gpe_seen = [0u32; 256];
     let mut governor = power_governor::AcpiPowerGovernor::new();
@@ -1388,8 +1389,14 @@ pub extern "C" fn _start() -> ! {
             match ev {
                 laptop::ControlEvent::Sleep(enter) => sleep_req = Some((enter, None, 0)),
                 laptop::ControlEvent::Soak { wake_secs, s3 } => {
-                    let tgt = if s3 && s3_ready { sleep_state::SleepTarget::S3 } else { sleep_state::SleepTarget::S0ix };
+                    let tgt = if s3 { sleep_state::SleepTarget::S3 } else { sleep_state::SleepTarget::S0ix };
                     sleep_req = Some((true, Some(tgt), wake_secs));
+                }
+                laptop::ControlEvent::SleepPolicy { lid_close, docked_override, target } => {
+                    sleep_policy_target = target;
+                    governor.set_sleep_policy(lid_close, docked_override, target, s3_ready);
+                    serial_println!("[sexacpi.sleep.policy] lid_close={} docked_override={} target={}",
+                        lid_close as u8, docked_override as u8, target);
                 }
                 laptop::ControlEvent::DockedDisplay(docked) => {
                     docked_display = docked;
@@ -1398,9 +1405,16 @@ pub extern "C" fn _start() -> ! {
             }
         });
         if let Some((enter, explicit_tgt, rtc_secs)) = sleep_req {
-            let tgt = explicit_tgt.unwrap_or_else(|| if s3_ready { sleep_state::SleepTarget::S3 } else { sleep_state::SleepTarget::S0ix });
-            run_sleep_cycle(enter, tgt, rtc_secs, aml, &mut light, &mut asus, &mut amd, &mut governor, &mut orchestrator);
-            refresh = true;
+            match power_governor::resolve_sleep_target(explicit_tgt, sleep_policy_target, s3_ready) {
+                Ok(tgt) => {
+                    run_sleep_cycle(enter, tgt, rtc_secs, aml, &mut light, &mut asus, &mut amd, &mut governor, &mut orchestrator);
+                    governor.note_lid_state(last.lid_open);
+                    refresh = true;
+                }
+                Err(reason) => {
+                    serial_println!("[sexacpi.suspend.refused] target=s3 reason={}", reason);
+                }
+            }
         }
         drive_all(aml, &mut parked_gpus);
         for event in laptop::notifications(aml, &devices, &light, hotkeys.as_ref(), &mut asus) {

@@ -21,6 +21,14 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('acpi', '22752c1d8395933daf8adc6474818019ce3d9e65a08a2fe0ccc452b9e65209db', '2091b947a395b68bdfec1603f7d69b627cafdaf0ddf02ffdc5101f1e8c33c1b8'),  # sleep policy sync and explicit S3 refusal preserve non-blocking ACPI loop, 2026-12-18
+
+    ('acpi', '22752c1d8395933daf8adc6474818019ce3d9e65a08a2fe0ccc452b9e65209db', 'a3096a0da2a9153f3f69f02f53f7bc4aa5c19ad7b195b05aba5134b1abaf2475'),  # sleep policy sync and explicit S3 refusal preserve non-blocking ACPI loop, 2026-12-18
+
+    ('timed', 'servers/sexusb/src/main.rs', '4418da5e4be986963ce300c905f1d910cb1fad99a7e856a8c232ae5cd5309025'),  # OP_DEVICE_SLEEP wake running check and nonzero sleep_ack leave bounded xHCI wait loop unchanged, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', 'd387311a0c7f89eb0a3d531a6c33f010e7990bf70b08b2c17f66e86057e301e7'),  # OP_DEVICE_SLEEP wake health status and nonzero sleep_ack leave event-driven wait unchanged, 2026-12-18
+
     ('acpi', '299ec19677e722893fdc130590de6d189399b137eb502eb652ef527cbf74e843', '72cb18b35c99ab29e7c7e317195892a37cb8f67932269a1370e020694aab7b61'),  # s2idle/S3 soak wake sources and docked override preserve non-blocking ACPI service loop, 2026-12-18
 
     ('timed', 'servers/sexusb/src/main.rs', 'd0e06a3ba8152132b1a5d8fe9d62cfd5c3f817ce878ec2cd9f743847b50e81f2'),  # set_lease_slot and OP_DEVICE_SLEEP auth leave bounded xHCI wait loop unchanged, 2026-12-18

@@ -1,2 +1,2 @@
-change = 396
-reason = "Raised. Megawave 5 Lane N1 kernel-mode additions: ring-0 mechanisms (338 lines across apic.rs, keyboard.rs, pci_power.rs, device_irq.rs, hal/acpi.rs) plus linked crate shared helpers in crates/sex-pcipm (pm::restore_after_reset for No_Soft_Reset / D3cold S3 recovery) and crates/sex-pdx/src/power.rs (CTL_DOCKED_DISPLAY, CTL_SLEEP_SOAK, sleep commit packing, Sensors wake_count/docked_display bits, pure caller auth helpers)."
+change = 409
+reason = "Raised. Megawave 5 Lane N1 kernel-mode additions: ring-0 mechanisms (351 lines across apic.rs, keyboard.rs, pci_power.rs, device_irq.rs, hal/acpi.rs) plus linked crate shared helpers in crates/sex-pcipm (pm::restore_after_reset for No_Soft_Reset / D3cold S3 recovery) and crates/sex-pdx/src/power.rs (CTL_DOCKED_DISPLAY, CTL_SLEEP_SOAK, CTL_SLEEP_POLICY, sleep commit/policy packing, Sensors wake_count/docked_display/s3_ready bits, pure caller auth helpers)."
