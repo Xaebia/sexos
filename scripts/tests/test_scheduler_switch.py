@@ -10,7 +10,7 @@ spec.loader.exec_module(checker)
 
 def valid():
     return ["cli", "mov r12, rsi", "mov rsp, qword ptr [rsi + 0xc0]", "and rsp, -0x10",
-            "call 0xffff1234 <scheduler_finish_switch>", "mov rsp, qword ptr [r12 + 0xc0]",
+            "call 0xffff1234 <sex_k_finish_switch>", "mov rsp, qword ptr [r12 + 0xc0]",
             "wrpkru", "swapgs"] + ["pop " + r for r in
             ("rax", "rbx", "rcx", "rdx", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")] + ["add rsp, 0x8", "iretq"]
 

@@ -203,6 +203,22 @@ class KernelGuardrails(unittest.TestCase):
                                   "spec/privileged/sex_pdx_modules.txt: add one line each after checking the "
                                   "module holds interface definitions, or count it as kernel-mode code")
 
+    def test_rustfmt_skip_only_on_assembly(self):
+        # The code budget counts lines after rustfmt, so an item rustfmt skips is
+        # counted as written. That is allowed for hand-laid assembly only (and the one
+        # table of BOOT names in init.rs).
+        for path in sorted((ROOT / "kernel/src").rglob("*.rs")):
+            lines = path.read_text().splitlines()
+            for number, line in enumerate(lines):
+                if "#[rustfmt::skip]" not in line:
+                    continue
+                following = "\n".join(lines[number + 1:number + 8])
+                named = path.name == "init.rs" and "const BOOT: [&str; 16]" in following
+                self.assertTrue(
+                    named or "naked_asm!(" in following or "asm!(" in following,
+                    f"{path.relative_to(ROOT)}:{number + 1}: rustfmt::skip on something that is not assembly",
+                )
+
     def test_kernel_budget_files(self):
         for folder in (BUDGET_DIR, PRIVILEGED_BUDGET_DIR):
             self.check_budget_files(budget_entries(folder), folder.name)

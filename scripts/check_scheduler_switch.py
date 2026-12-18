@@ -38,7 +38,7 @@ def validate(instructions):
 
     cli = one(lambda x: x == "cli", "CLI")
     capture = one(lambda x: x == "movr12,rsi", "callee-saved next-context capture")
-    callback = one(lambda x: x.startswith("call") and "<scheduler_finish_switch>" in x,
+    callback = one(lambda x: x.startswith("call") and "<sex_k_finish_switch>" in x,
                    "post-stack-switch callback")
     pivots = [i for i, line in enumerate(compact)
               if re.fullmatch(r"movrsp,(?:qwordptr)?\[(?:rsi|r12)\+0xc0\]", line)]

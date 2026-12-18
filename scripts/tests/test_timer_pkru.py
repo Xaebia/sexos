@@ -12,11 +12,11 @@ SPEC.loader.exec_module(CHECKER)
 def valid():
     registers = ("rax", "rbx", "rcx", "rdx", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")
     return [
-        "swapgs", "cmp byte ptr [rip + 0x20], 0x0 # <PKU_ENABLED>", "je 0x40",
+        "swapgs", "cmp byte ptr [rip + 0x20], 0x0 # <sex_k_pku_enabled>", "je 0x40",
         "xor ecx, ecx", "rdpkru", "mov qword ptr [rsp + 0x78], rax",
         "xor eax, eax", "xor ecx, ecx", "xor edx, edx", "wrpkru",
         "sub rsp, 0x8", "call 0x80 <timer_interrupt_handler>", "add rsp, 0x8",
-        "cmp byte ptr [rip + 0x20], 0x0 # <PKU_ENABLED>", "je 0x90",
+        "cmp byte ptr [rip + 0x20], 0x0 # <sex_k_pku_enabled>", "je 0x90",
         "mov eax, dword ptr [rsp + 0x78]", "xor ecx, ecx", "xor edx, edx", "wrpkru",
         "swapgs",
     ] + ["pop " + register for register in registers] + ["add rsp, 0x8", "iretq"]

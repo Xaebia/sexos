@@ -1,0 +1,2 @@
+change = 17
+reason = "Raised. The nine interrupt handlers the compiler wrote entry code for (extern \"x86-interrupt\") and the 64 device vectors now enter through the kernel's own switching stub: nine stub lines and nine export-name lines, less the `sym` operand lines that left the assembly. Entry code cannot be a server. The compiler on SexOS (Cranelift) has neither that calling convention nor `sym` operands, so the kernel could not be built on SexOS before."

@@ -55,7 +55,7 @@ def validate(instructions):
         raise ValueError("kernel entry must open PKRU with ECX=EDX=0")
     if code[restore - 2:restore] != ["xorecx,ecx", "xoredx,edx"] or restore != load + 3:
         raise ValueError("return restore requires saved EAX and ECX=EDX=0")
-    guards = [i for i, item in enumerate(code) if item.startswith("cmp") and "<pku_enabled>" in item]
+    guards = [i for i, item in enumerate(code) if item.startswith("cmp") and "<sex_k_pku_enabled>" in item]
     if len(guards) != 2 or not guards[0] < read < call < guards[1] < load:
         raise ValueError("entry and return each require PKU capability guard")
     if any(not code[i + 1].startswith("je") for i in guards):

@@ -56,6 +56,7 @@ const _: () = assert!(sex_gate::template::LEN as u64 <= STUB_BYTES && MAX_STUBS 
 const _: () = assert!(sex_gate::AREA_SHIFT == 18 && STUBS + MAX_STUBS as u64 * STUB_BYTES <= 0x4000_0000);
 
 /// Set by the first bind; from then on every switch loads TSC_AUX.
+#[export_name = "sex_k_gates_on"]
 pub static ON: AtomicBool = AtomicBool::new(false);
 static USABLE: AtomicBool = AtomicBool::new(false);
 static AREAS: AtomicU64 = AtomicU64::new(0);

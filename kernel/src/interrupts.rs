@@ -30,12 +30,12 @@ pub fn register_irq_route(vector: u8, pd_id: u32) {
 lazy_static! {
     static ref IDT: InterruptDescriptorTable = {
         let mut idt = InterruptDescriptorTable::new();
-        idt.breakpoint.set_handler_fn(breakpoint_handler);
         unsafe {
+            idt.breakpoint.set_handler_addr(x86_64::VirtAddr::new(breakpoint_stub as *const () as u64));
             // NMIs can land between SYSCALL and the stack switch, or between `pop rsp` and
             // SYSRET, when RSP is the caller's: they always take their own stack.
-            idt.non_maskable_interrupt.set_handler_fn(nmi_handler).set_stack_index(gdt::NMI_IST_INDEX as u16 + 1);
-            idt.double_fault.set_handler_fn(double_fault_handler)
+            idt.non_maskable_interrupt.set_handler_addr(x86_64::VirtAddr::new(nmi_stub as *const () as u64)).set_stack_index(gdt::NMI_IST_INDEX as u16 + 1);
+            idt.double_fault.set_handler_addr(x86_64::VirtAddr::new(double_fault_stub as *const () as u64))
                 .set_stack_index(gdt::DOUBLE_FAULT_IST_INDEX as u16 + 1);
             
             // critical stubs (naked)
@@ -49,19 +49,22 @@ lazy_static! {
             idt.x87_floating_point.set_handler_addr(x86_64::VirtAddr::new(x87_floating_point_stub as *const () as u64));
             idt.simd_floating_point.set_handler_addr(x86_64::VirtAddr::new(simd_floating_point_stub as *const () as u64));
             idt.alignment_check.set_handler_addr(x86_64::VirtAddr::new(alignment_check_stub as *const () as u64));
-            idt[0x20].set_handler_addr(x86_64::VirtAddr::new(timer_interrupt_stub as *const () as u64));
-            idt[crate::smp::PREEMPT_VECTOR].set_handler_addr(x86_64::VirtAddr::new(preempt_interrupt_stub as *const () as u64));
+            // Every vector that enters through `switching_stub!`.
+            let mut set = |vector: u8, stub: unsafe extern "C" fn()| {
+                idt[vector].set_handler_addr(x86_64::VirtAddr::new(stub as *const () as u64));
+            };
+            set(0x20, timer_interrupt_stub);
+            set(crate::smp::PREEMPT_VECTOR, preempt_interrupt_stub);
+            set(0x40, revoke_key_stub);
+            set(0x21, keyboard_interrupt_stub);
+            set(0x22, generic_irq_stub);
+            set(crate::hal::acpi::SCI_VECTOR, sci_stub);
+            set(crate::smp::tlb::VECTOR, tlb_shootdown_stub);
+            set(crate::smp::WAKE_VECTOR, wake_stub);
+            for (i, stub) in crate::device_irq::HANDLERS.iter().enumerate() {
+                set(crate::device_irq::FIRST_VECTOR + i as u8, *stub);
+            }
         }
-
-        idt[0x40].set_handler_fn(revoke_key_handler);
-        idt[0x21].set_handler_fn(keyboard_interrupt_handler);
-        idt[0x22].set_handler_fn(generic_irq_handler); 
-        for (i, handler) in crate::device_irq::HANDLERS.iter().enumerate() {
-            idt[crate::device_irq::FIRST_VECTOR + i as u8].set_handler_fn(*handler);
-        }
-        idt[crate::hal::acpi::SCI_VECTOR].set_handler_fn(sci_handler);
-        idt[crate::smp::tlb::VECTOR].set_handler_fn(tlb_shootdown_handler);
-        idt[crate::smp::WAKE_VECTOR].set_handler_fn(wake_handler);
         idt
     };
 }
@@ -124,6 +127,7 @@ pub extern "C" fn syscall_stub_before_dispatch() {
     serial_println!("syscall.stub.before.dispatch");
 }
 
+#[rustfmt::skip] // assembly keeps its hand-set lines
 #[unsafe(naked)]
 pub unsafe extern "C" fn syscall_entry() {
     core::arch::naked_asm!(
@@ -149,7 +153,7 @@ pub unsafe extern "C" fn syscall_entry() {
         "push r9",          // Save Arg 5 (r9)
 
         // 2. Read and Save User PKRU, then Enter God Mode (single PKU_ENABLED check)
-        "cmp byte ptr [rip + {pku_enabled}], 0",
+        "cmp byte ptr [rip + sex_k_pku_enabled], 0",
         "je 90f",
         "xor ecx, ecx",
         "rdpkru",
@@ -223,7 +227,7 @@ pub unsafe extern "C" fn syscall_entry() {
         // 9. Restore PKRU Mask
         "pop rdi",          // Pop original PKRU mask into rdi
         "push rax",         // Stash return value
-        "cmp byte ptr [rip + {pku_enabled}], 0",
+        "cmp byte ptr [rip + sex_k_pku_enabled], 0",
         "je 93f",
         "mov rax, rdi",
         "xor ecx, ecx",
@@ -249,7 +253,6 @@ pub unsafe extern "C" fn syscall_entry() {
         "pop rsp",          // Restore user RSP from per-task kernel stack (pushed at entry)
         "swapgs",
         "sysretq",
-        pku_enabled = sym crate::pku::PKU_ENABLED,
     );
 }
 
@@ -264,12 +267,13 @@ pub extern "C" fn syscall_handler(regs: &mut SyscallRegs) -> u64 {
 
 // ── Assembly Stubs ──────────────────────────────────────────────────────────
 
-macro_rules! switching_stub { ($name:ident, $handler:ident) => {
+#[rustfmt::skip] // assembly keeps its hand-set lines
+macro_rules! switching_stub { ($name:ident, $handler:expr, $push:literal) => {
 #[unsafe(naked)]
 pub unsafe extern "C" fn $name() {
     core::arch::naked_asm!(
         "cld", // the interrupted code may have DF set (a backward memmove); Rust code needs it clear
-        "push 0", // DUMMY ERROR CODE
+        $push, // a dummy error code where the CPU pushes none
         "push r15", "push r14", "push r13", "push r12", "push r11", "push r10", "push r9", "push r8",
         "push rdi", "push rsi", "push rbp", "push rdx", "push rcx", "push rbx", "push rax",
         
@@ -282,7 +286,7 @@ pub unsafe extern "C" fn $name() {
         "1:",
         "lfence", // no speculative GS use down the unswapped path (CVE-2019-1125)
 
-        "cmp byte ptr [rip + {pku_enabled}], 0",
+        "cmp byte ptr [rip + sex_k_pku_enabled], 0",
         "je 3f",
         // Reuse the dummy error qword after all GPRs are saved. A returning
         // NoRunnable/kernel timer must restore entry PKRU, not leave it open.
@@ -298,10 +302,10 @@ pub unsafe extern "C" fn $name() {
 
         "sub rsp, 8", // ALIGN STACK TO 16 BYTES
         "lea rdi, [rsp + 136]", // rdi points to InterruptStackFrame (RIP)
-        "call {handler}",
+        concat!("call ", $handler), // by name: the SexOS compiler's assembler takes no `sym`
         "add rsp, 8", // UNDO ALIGNMENT
 
-        "cmp byte ptr [rip + {pku_enabled}], 0",
+        "cmp byte ptr [rip + sex_k_pku_enabled], 0",
         "je 4f",
         "mov eax, [rsp + 120]",
         "xor ecx, ecx",
@@ -319,15 +323,26 @@ pub unsafe extern "C" fn $name() {
         "pop r8", "pop r9", "pop r10", "pop r11", "pop r12", "pop r13", "pop r14", "pop r15",
         "add rsp, 8", // DISCARD DUMMY ERROR CODE
         "iretq",
-        pku_enabled = sym crate::pku::PKU_ENABLED,
-        handler = sym $handler,
     );
 }
 }}
 // Interrupts that may switch tasks: the frame they push is the one switch_to resumes.
-switching_stub!(timer_interrupt_stub, timer_interrupt_handler);
-switching_stub!(preempt_interrupt_stub, preempt_interrupt_handler);
+switching_stub!(timer_interrupt_stub, "timer_interrupt_handler", "push 0");
+switching_stub!(preempt_interrupt_stub, "preempt_interrupt_handler", "push 0");
+// The rest switch no task; they share the stub so the compiler needs no interrupt
+// calling convention of its own (the one on SexOS has none).
+pub(crate) use switching_stub;
+switching_stub!(wake_stub, "sex_k_irq_wake", "push 0");
+switching_stub!(tlb_shootdown_stub, "sex_k_irq_tlb_shootdown", "push 0");
+switching_stub!(nmi_stub, "sex_k_irq_nmi", "push 0");
+switching_stub!(breakpoint_stub, "sex_k_irq_breakpoint", "push 0");
+switching_stub!(double_fault_stub, "sex_k_irq_double_fault", "nop");
+switching_stub!(keyboard_interrupt_stub, "sex_k_irq_keyboard", "push 0");
+switching_stub!(sci_stub, "sex_k_irq_sci", "push 0");
+switching_stub!(generic_irq_stub, "sex_k_irq_generic", "push 0");
+switching_stub!(revoke_key_stub, "sex_k_irq_revoke_key", "push 0");
 
+#[rustfmt::skip] // assembly keeps its hand-set lines
 #[unsafe(naked)]
 pub unsafe extern "C" fn page_fault_stub() {
     core::arch::naked_asm!(
@@ -345,7 +360,7 @@ pub unsafe extern "C" fn page_fault_stub() {
 
         // A user fault opens every key for the kernel. A kernel fault keeps PKRU: the
         // SMAP audit returns to the faulting code, which may run under a program's PKRU.
-        "cmp byte ptr [rip + {pku_enabled}], 0",
+        "cmp byte ptr [rip + sex_k_pku_enabled], 0",
         "je 4f",
         "xor eax, eax",
         "xor ecx, ecx",
@@ -372,10 +387,10 @@ pub unsafe extern "C" fn page_fault_stub() {
         "pop r8", "pop r9", "pop r10", "pop r11", "pop r12", "pop r13", "pop r14", "pop r15",
         "add rsp, 8", // DISCARD ERROR CODE
         "iretq",
-        pku_enabled = sym crate::pku::PKU_ENABLED,
     );
 }
 
+#[rustfmt::skip] // assembly keeps its hand-set lines
 #[unsafe(naked)]
 pub unsafe extern "C" fn general_protection_fault_stub() {
     core::arch::naked_asm!(
@@ -392,7 +407,7 @@ pub unsafe extern "C" fn general_protection_fault_stub() {
         "1:",
         "lfence", // no speculative GS use down the unswapped path (CVE-2019-1125)
 
-        "cmp byte ptr [rip + {pku_enabled}], 0",
+        "cmp byte ptr [rip + sex_k_pku_enabled], 0",
         "je 3f",
         "xor eax, eax",
         "xor ecx, ecx",
@@ -416,13 +431,13 @@ pub unsafe extern "C" fn general_protection_fault_stub() {
         "pop r8", "pop r9", "pop r10", "pop r11", "pop r12", "pop r13", "pop r14", "pop r15",
         "add rsp, 8", // DISCARD ERROR CODE
         "iretq",
-        pku_enabled = sym crate::pku::PKU_ENABLED,
     );
 }
 
 /// A stub for a CPU fault: saves the registers in the same layout as the page-fault
 /// stub (a dummy error code when the CPU pushes none) and calls `cpu_fault_handler`
 /// with the vector.
+#[rustfmt::skip] // assembly keeps its hand-set lines
 macro_rules! cpu_fault_stub {
     ($name:ident, $vector:literal, $push_error:literal) => {
         #[unsafe(naked)]
@@ -438,7 +453,7 @@ macro_rules! cpu_fault_stub {
                 "swapgs",
                 "1:",
                 "lfence", // no speculative GS use down the unswapped path (CVE-2019-1125)
-                "cmp byte ptr [rip + {pku_enabled}], 0",
+                "cmp byte ptr [rip + sex_k_pku_enabled], 0",
                 "je 3f",
                 "xor eax, eax",
                 "xor ecx, ecx",
@@ -460,7 +475,6 @@ macro_rules! cpu_fault_stub {
                 "pop r8", "pop r9", "pop r10", "pop r11", "pop r12", "pop r13", "pop r14", "pop r15",
                 "add rsp, 8",
                 "iretq",
-                pku_enabled = sym crate::pku::PKU_ENABLED,
             );
         }
     };
@@ -899,11 +913,11 @@ pub extern "C" fn general_protection_fault_handler(
 
 /// Only ends a halt: the idle loop looks at its queue when this returns, and a
 /// running task reaches its queue at the next tick.
-extern "x86-interrupt" fn wake_handler(_frame: InterruptStackFrame) {
+#[export_name = "sex_k_irq_wake"] extern "C" fn wake_handler(_frame: &mut InterruptStackFrame) {
     unsafe { send_eoi(); }
 }
 
-extern "x86-interrupt" fn tlb_shootdown_handler(_frame: InterruptStackFrame) {
+#[export_name = "sex_k_irq_tlb_shootdown"] extern "C" fn tlb_shootdown_handler(_frame: &mut InterruptStackFrame) {
     crate::smp::tlb::service();
     unsafe { send_eoi(); }
 }
@@ -919,22 +933,22 @@ pub unsafe fn send_eoi() {
 
 /// Another core is stopping the machine: this one halts for good, so nothing draws over
 /// the stop screen. Any other NMI is left alone.
-extern "x86-interrupt" fn nmi_handler(_frame: InterruptStackFrame) {
+#[export_name = "sex_k_irq_nmi"] extern "C" fn nmi_handler(_frame: &mut InterruptStackFrame) {
     if crate::console::stopping() {
         loop { x86_64::instructions::interrupts::disable(); x86_64::instructions::hlt(); }
     }
 }
 
-extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {
+#[export_name = "sex_k_irq_breakpoint"] extern "C" fn breakpoint_handler(stack_frame: &mut InterruptStackFrame) {
     serial_println!("EXCEPTION: BREAKPOINT\n{:#?}", stack_frame);
 }
 
-extern "x86-interrupt" fn double_fault_handler(stack_frame: InterruptStackFrame, _error_code: u64) -> ! {
+#[export_name = "sex_k_irq_double_fault"] extern "C" fn double_fault_handler(stack_frame: &mut InterruptStackFrame) -> ! {
     serial_println!("EXCEPTION: DOUBLE FAULT\n{:#?}", stack_frame);
     panic!("DOUBLE FAULT");
 }
 
-extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStackFrame) {
+#[export_name = "sex_k_irq_keyboard"] extern "C" fn keyboard_interrupt_handler(_stack_frame: &mut InterruptStackFrame) {
     let irq_n = PS2_IRQ1_LOG_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     if irq_n <= 16 {
         serial_println!("[ps2.irq1.entry] n={}", irq_n);
@@ -1000,12 +1014,12 @@ fn wake_input_listener() {
     if let Some(d) = crate::ipc::DOMAIN_REGISTRY.get(pd) { crate::scheduler::unpark_thread(d.main_task.load(Ordering::Acquire)); }
 }
 /// ACPI SCI: the power button. Status is cleared before EOI (the line is level triggered).
-extern "x86-interrupt" fn sci_handler(_stack_frame: InterruptStackFrame) {
+#[export_name = "sex_k_irq_sci"] extern "C" fn sci_handler(_stack_frame: &mut InterruptStackFrame) {
     crate::hal::acpi::sci();
     unsafe { send_eoi(); }
 }
-extern "x86-interrupt" fn generic_irq_handler(_stack_frame: InterruptStackFrame) { route_interrupt(0x22); }
-extern "x86-interrupt" fn revoke_key_handler(_stack_frame: InterruptStackFrame) {
+#[export_name = "sex_k_irq_generic"] extern "C" fn generic_irq_handler(_stack_frame: &mut InterruptStackFrame) { route_interrupt(0x22); }
+#[export_name = "sex_k_irq_revoke_key"] extern "C" fn revoke_key_handler(_stack_frame: &mut InterruptStackFrame) {
     crate::hal::tlb_flush_local();
     unsafe { send_eoi(); }
 }

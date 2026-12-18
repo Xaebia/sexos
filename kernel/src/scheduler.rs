@@ -782,6 +782,7 @@ impl Scheduler {
     /// key, and a service moves only once it has been proven away from core 0.
     fn attempt_steal(&self) -> *mut Task { ptr::null_mut() }
 
+    #[rustfmt::skip] // assembly keeps its hand-set lines
     #[unsafe(naked)]
     pub unsafe extern "C" fn switch_to(_old_context: *mut TaskContext, next_context: *const TaskContext) -> ! {
         core::arch::naked_asm!(
@@ -800,7 +801,7 @@ impl Scheduler {
             "mov r12, rsi",
             "mov rsp, [r12 + 0xC0]",
             "and rsp, -16",
-            "call {finish_switch}",
+            "call sex_k_finish_switch",
             "mov rsi, r12",
             "mov rsp, [rsi + 0xC0]",
             // The next task's thread pointer (TaskContext.fs_base at 0xC8):
@@ -816,7 +817,7 @@ impl Scheduler {
             "5:",
             // The next task's gate identity for RDPID (TaskContext.gate_aux at 0xD0):
             // skip WRMSR when unchanged on this core (cached in CoreLocal::last_gate_aux at gs:[48]).
-            "cmp byte ptr [rip + {gates_on}], 0",
+            "cmp byte ptr [rip + sex_k_gates_on], 0",
             "je 4f",
             "mov eax, [rsi + 0xD0]",
             "cmp rax, gs:[48]",
@@ -827,7 +828,7 @@ impl Scheduler {
             "wrmsr",
             "4:",
             // Only now narrow PKRU; the Rust callback ran with kernel access.
-            "cmp byte ptr [rip + {pku_enabled}], 0",
+            "cmp byte ptr [rip + sex_k_pku_enabled], 0",
             "je 2f",
             "mov eax, [rsi + 0x80]", // TaskContext.pkru at offset 0x80
             "xor ecx, ecx",
@@ -862,9 +863,6 @@ impl Scheduler {
             "add rsp, 8",  // skip dummy error code
             "iretq",
 
-            finish_switch = sym scheduler_finish_switch,
-            pku_enabled = sym crate::pku::PKU_ENABLED,
-            gates_on = sym crate::gate::ON,
         );
     }
 }
@@ -938,7 +936,7 @@ fn branch_barrier(core: u32, next: u64) {
 
 /// Called only by switch_to after its RSP pivot, before user PKRU restoration.
 /// No context-to-Task cast is valid: Task's Rust layout is intentionally opaque.
-#[no_mangle]
+#[export_name = "sex_k_finish_switch"]
 pub extern "C" fn scheduler_finish_switch() {
     let core = crate::core_local::CoreLocal::get().core_id;
     let sched = &SCHEDULERS[core as usize];
@@ -982,11 +980,12 @@ unsafe fn leave_dead_task(sched: &Scheduler, current: *mut Task) -> ! {
     assert!(sched.pending_outgoing.swap(current, Ordering::AcqRel).is_null());
     assert!(sched.current_task.compare_exchange(current, ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire).is_ok());
     let stack = crate::core_local::CoreLocal::get().idle_stack;
-    core::arch::asm!("mov rsp, {stack}", "and rsp, -16", "call {idle}", "ud2",
-        stack = in(reg) stack, idle = sym idle_core, options(noreturn));
+    core::arch::asm!("mov rsp, {stack}", "and rsp, -16", "call sex_k_idle_core", "ud2",
+        stack = in(reg) stack, options(noreturn));
 }
 
 /// A core with no task: on its own stack, waiting for work.
+#[export_name = "sex_k_idle_core"]
 pub extern "C" fn idle_core() -> ! {
     scheduler_finish_switch();
     let core = crate::core_local::CoreLocal::get().core_id as usize;

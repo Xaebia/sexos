@@ -21,6 +21,10 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'kernel/src/interrupts.rs', 'fn-v1:be9d66486280b3129c73b901c51594d8408bfb55683adfa344e16719d44d5112'),  # Entry code only: the nine compiler-made interrupt entries now use the same switching stub as the timer; no handler body, wait or timer path changed. Reviewed by the kernel thread 2026-12-18 23:24Z., 2026-12-18
+
+    ('timed', 'kernel/src/interrupts.rs', 'fn-v1:5dffc22c97f0ccc89c124c194350c8a69568a6bf9d47546e748e34bc7c466bf2'),  # Entry code only: the nine compiler-made interrupt entries now use the same switching stub as the timer; no handler body, wait or timer path changed., 2026-12-18
+
     ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of master (RTX fold 1501) with the program pool lifecycle grants: both reviewed, grants only at BOOT, 2026-12-18
 
     ('observer', 'kernel/src/app_resources.rs', '02e686f6638e9ecc21b7d7c62405974c6d63882bfa03b3df91490555ce27f390'),  # master merged (rollup 1504 loader change) with the pool's per-holder lifecycle slot lookup in init; grant data unchanged, 2026-12-18
