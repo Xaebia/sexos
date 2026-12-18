@@ -10,3 +10,9 @@ saved and every following run started cold again.
 - `image` job limit 90 -> 120 min; the build step itself stops at 105 min.
 - The master target cache is saved with `always()`, so a failed or timed-out
   master build still leaves what compiled for the next run.
+
+Same day, later: in the 1533 group (Organza adds a crate, so Cargo.lock changed)
+Proof builds (views) and (app-resource) hit their 80 min limit while runners were
+full, and the 145 min waiters of 1540 and 1537 were cancelled while deeper groups
+were still running. Proof builds (all and crash) now get 120 min; a merge-queue
+waiter gets 300 min.

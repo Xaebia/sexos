@@ -39,8 +39,9 @@ jobs:
   changes:
     name: What this change needs
     runs-on: ubuntu-26.04
-    # A merge-queue run may wait here for the deeper entry (the queue's timeout is 150).
-    timeout-minutes: ${{ github.event_name == 'merge_group' && 145 || 5 }}
+    # A merge-queue run may wait here for the deeper entry. 300: deep groups took over
+    # 2 h on 2026-12-18 and the 145 min waiters of 1540 and 1537 were cancelled.
+    timeout-minutes: ${{ github.event_name == 'merge_group' && 300 || 5 }}
     permissions:
       contents: read
       actions: write
@@ -1274,7 +1275,8 @@ jobs:
     runs-on: ubuntu-26.04
     # A Cargo.lock change (crates added or removed) misses the exact build cache and
     # rebuilds cold, which takes ~45 minutes here; 40 left such PRs no way to pass.
-    timeout-minutes: 80
+    # 120: on 2026-12-18 (runners full, cache 1 h old) views and app-resource hit 80.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -1331,7 +1333,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.scope == 'full'
     runs-on: ubuntu-26.04
-    timeout-minutes: 80
+    timeout-minutes: 120
     outputs:
       image: ${{ steps.packed.outputs.image }}
     steps:
