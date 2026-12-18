@@ -1084,7 +1084,7 @@ fn dispatch_with_backend(
                     write_u64(cell, devs_va + (i as u64) * 8, g);
                 }
                 write_u32(cell, count_va, n as u32);
-                VK_SUCCESS as i64
+                if n < phys.len() { 5 /* VK_INCOMPLETE */ } else { VK_SUCCESS as i64 }
             }
         }
         "vkGetPhysicalDeviceProperties" => {
@@ -2759,6 +2759,8 @@ mod tests {
         let g_inst = read_u64(&p.cell, inst_out).unwrap();
         assert_eq!(read_u64(&p.cell, g_inst).unwrap(), VK_ICD_LOADER_MAGIC);
 
+        assert_eq!(call(&mut p, &mut host, "vkEnumeratePhysicalDevices", [g_inst, phys_cnt, 0, 0]), 0);
+        assert_eq!(read_u32(&p.cell, phys_cnt).unwrap(), 1);
         assert_eq!(call(&mut p, &mut host, "vkEnumeratePhysicalDevices", [g_inst, phys_cnt, phys_out, 0]), 0);
         assert_eq!(read_u32(&p.cell, phys_cnt).unwrap(), 1);
         let g_phys = read_u64(&p.cell, phys_out).unwrap();
@@ -2790,7 +2792,9 @@ mod tests {
 
         // Allocate CommandBuffer, record BeginRendering + EDS3 + DrawIndexed + EndRendering, submit, Present
         let cmd_out = scratch + 0x600;
-        assert_eq!(call(&mut p, &mut host, "vkAllocateCommandBuffers", [g_dev, scratch + 0x620, cmd_out, 0]), 0);
+        let cmd_ai = scratch + 0x620;
+        p.cell.write_user(cmd_ai + 28, &1u32.to_le_bytes()).unwrap();
+        assert_eq!(call(&mut p, &mut host, "vkAllocateCommandBuffers", [g_dev, cmd_ai, cmd_out, 0]), 0);
         let g_cmd = read_u64(&p.cell, cmd_out).unwrap();
         assert_eq!(read_u64(&p.cell, g_cmd).unwrap(), VK_ICD_LOADER_MAGIC);
 
@@ -2934,6 +2938,7 @@ mod tests {
         let g_inst = read_u64(&p.cell, inst_out).unwrap();
         let phys_cnt = scratch + 0x30;
         let phys_out = scratch + 0x38;
+        assert_eq!(call(&mut p, &mut host, "vkEnumeratePhysicalDevices", [g_inst, phys_cnt, 0, 0]), 0);
         assert_eq!(call(&mut p, &mut host, "vkEnumeratePhysicalDevices", [g_inst, phys_cnt, phys_out, 0]), 0);
         let g_phys = read_u64(&p.cell, phys_out).unwrap();
         let dev_out = scratch + 0x40;
