@@ -771,6 +771,156 @@
    "vendor_name": "Realtek"
   },
   {
+   "device": "46d4",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "UHD Graphics (Alder Lake-N / Twin Lake N150)",
+   "seen": [],
+   "service": "Display",
+   "support": "Firmware",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "46d1",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "UHD Graphics (Alder Lake-N / Twin Lake N150)",
+   "seen": [],
+   "service": "Display",
+   "support": "Firmware",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "46a6",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "Iris Xe / UHD Graphics (Alder Lake-U)",
+   "seen": [],
+   "service": "Display",
+   "support": "Firmware",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "46a8",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "Iris Xe / UHD Graphics (Alder Lake-U)",
+   "seen": [],
+   "service": "Display",
+   "support": "Firmware",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "46b3",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "Iris Xe / UHD Graphics (Alder Lake-U)",
+   "seen": [],
+   "service": "Display",
+   "support": "Firmware",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "54c4",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "Alder Lake-N / Twin Lake SDHCI eMMC 5.1",
+   "seen": [],
+   "service": "Drive",
+   "support": "InProgress",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "463e",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "Alder Lake-U Thunderbolt 4 NHI",
+   "seen": [],
+   "service": "Usb",
+   "support": "InProgress",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "466d",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "Alder Lake-U Thunderbolt 4 NHI",
+   "seen": [],
+   "service": "Usb",
+   "support": "InProgress",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "1166",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "ASM1166 6-port SATA AHCI",
+   "seen": [],
+   "service": "Drive",
+   "support": "Driven",
+   "vendor": "1b21",
+   "vendor_name": "ASMedia"
+  },
+  {
+   "device": "0612",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "ASM1061/1062 SATA AHCI",
+   "seen": [],
+   "service": "Drive",
+   "support": "Driven",
+   "vendor": "1b21",
+   "vendor_name": "ASMedia"
+  },
+  {
+   "device": "2824",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "ASM2824 PCIe 3.0 Switch",
+   "seen": [],
+   "service": "Kernel",
+   "support": "Platform",
+   "vendor": "1b21",
+   "vendor_name": "ASMedia"
+  },
+  {
+   "device": "04c0",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "AQC113 10GbE",
+   "seen": [],
+   "service": "Net",
+   "support": "Planned",
+   "vendor": "1d6a",
+   "vendor_name": "Aquantia"
+  },
+  {
+   "device": "94c0",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "AQC113 10GbE",
+   "seen": [],
+   "service": "Net",
+   "support": "Planned",
+   "vendor": "1d6a",
+   "vendor_name": "Aquantia"
+  },
+  {
+   "device": "07b1",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "AQC107 10GbE",
+   "seen": [],
+   "service": "Net",
+   "support": "Planned",
+   "vendor": "1d6a",
+   "vendor_name": "Aquantia"
+  },
+  {
+   "device": "87b1",
+   "group": "ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U)",
+   "model": "AQC107 10GbE",
+   "seen": [],
+   "service": "Net",
+   "support": "Planned",
+   "vendor": "1d6a",
+   "vendor_name": "Aquantia"
+  },
+  {
    "device": "249c",
    "group": "NVIDIA Ampere laptop GPUs (the x17 R1 sold the 3060, 3070 and 3080)",
    "model": "GeForce RTX 3080 Laptop (GA104)",
@@ -973,10 +1123,10 @@
   {
    "device": "1000",
    "group": "virtio",
-   "model": "network device (legacy)",
+   "model": "network device (transitional)",
    "seen": [],
    "service": "Net",
-   "support": "Planned",
+   "support": "Driven",
    "vendor": "1af4",
    "vendor_name": "virtio"
   },
@@ -986,7 +1136,7 @@
    "model": "block device",
    "seen": [],
    "service": "Drive",
-   "support": "Planned",
+   "support": "Driven",
    "vendor": "1af4",
    "vendor_name": "virtio"
   },
@@ -996,7 +1146,7 @@
    "model": "block device",
    "seen": [],
    "service": "Drive",
-   "support": "Planned",
+   "support": "Driven",
    "vendor": "1af4",
    "vendor_name": "virtio"
   },
