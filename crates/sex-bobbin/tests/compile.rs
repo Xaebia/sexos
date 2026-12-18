@@ -92,6 +92,17 @@ fn residue_gemm_compiles_with_one_loop() {
     save("residue_gemm", &k);
 }
 
+/// The Ozaki slice on the int8 tensor cores: scheduled safely (IMMA waits 24 cycles,
+/// stretched over the instructions between), and saved for the nvdisasm oracle.
+#[test]
+fn residue_gemm_imma_schedules_and_goes_to_the_oracle() {
+    let k = sex_bobbin::imma::residue_gemm_imma(4).unwrap();
+    sex_bobbin::sched::verify(&k.code).unwrap();
+    assert_eq!(k.code.iter().filter(|i| matches!(i.op, sm86::Op::Imma16832 { .. })).count(), 4);
+    assert!(sex_bobbin::imma::residue_gemm_imma(0).is_none());
+    save("residue_gemm_imma", &k);
+}
+
 #[test]
 fn int_mix_listing() {
     let k = compile(&int_mix()).unwrap();

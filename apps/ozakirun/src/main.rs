@@ -8,6 +8,8 @@
 //! Pass condition: every GPU residue slice equals the CPU's (`int8_mod_gemm_slice`),
 //! the GPU-built result is bit-identical to the all-CPU Ozaki result, and both agree
 //! with a plain f64 product to within 1e-13 of the largest entry.
+//! Each slice also runs on the int8 tensor cores (`imma::residue_gemm_imma`, one
+//! IMMA.16832.S8.S8 per 16 x 8 tile) and must give the same residues (`imma_wrong=0`).
 //! Same loan and NVK v3 path as `bobbinrun`. Receipts: `[ozakirun] ...`.
 #![no_std]
 #![no_main]
@@ -33,6 +35,13 @@ const FENCE1_AT: u64 = 0x5800;
 const A_AT: u64 = 0x6000;
 const B_AT: u64 = 0x7000;
 const C_AT: u64 = 0x8000; // 1024 words + 1024 untouched
+// The tensor-core pass: its code, root, QMD, and the slice as packed bytes.
+const PROGRAM2_AT: u64 = 0x3000;
+const ROOT2_AT: u64 = 0x5100;
+const QMD2_AT: u64 = 0x5500;
+const A2_AT: u64 = 0xa000; // 32 x 32 bytes, row-major
+const B2_AT: u64 = 0xa400; // 32 x 32 bytes, column-major
+const C2_AT: u64 = 0xa800; // 32 x 32 i32
 /// Local-memory window base. Bobbin kernels never spill (no local memory), so the
 /// per-TPC size is 0 and the GPU never reads it; it is still mapped loan memory.
 const LOCAL_AT: u64 = 0xc000;
@@ -123,7 +132,11 @@ pub extern "C" fn _start() -> ! {
     let k = sex_bobbin::compile(&sex_bobbin::samples::residue_gemm()).unwrap_or_else(|_| stop("compile", "bobbin"));
     sex_pdx::serial_record!("[ozakirun] compiled kernel=residue_gemm bytes={} regs={} local={}x{}x{} ms={}",
         k.bytes.len(), k.regs, k.local_size[0], k.local_size[1], k.local_size[2], sex_pdx::get_ticks().saturating_sub(started));
-    if k.bytes.len() as u64 > ROOT1_AT - PROGRAM1_AT { stop("compile", "code_too_big"); }
+    if k.bytes.len() as u64 > PROGRAM2_AT - PROGRAM1_AT { stop("compile", "code_too_big"); }
+    let k2 = sex_bobbin::imma::residue_gemm_imma((K / 32) as u32).unwrap_or_else(|| stop("compile", "imma"));
+    sex_pdx::serial_record!("[ozakirun] built kernel=residue_gemm_imma bytes={} regs={} imma={}",
+        k2.bytes.len(), k2.regs, K / 32);
+    if k2.bytes.len() as u64 > ROOT1_AT - PROGRAM2_AT { stop("compile", "imma_too_big"); }
 
     // CPU side: schedule, scaling, residue slices, and the all-CPU Ozaki result.
     let a: alloc::vec::Vec<f64> = (0..M * K).map(|i| input(0xa11c_e5ed, i)).collect();
@@ -181,6 +194,19 @@ pub extern "C" fn _start() -> ! {
         shared_bytes: k.shared_bytes, barriers: k.barriers,
         root: gpu(ROOT1_AT), root_bytes: sex_bobbin::abi::ROOT_SIZE, release: None,
     }).unwrap_or_else(|_| stop("qmd", "build"));
+    let groups2 = [(N / 8) as u32, (M / 16) as u32, 1];
+    let mut root2 = Root::default();
+    let rooted2 = root2.set_buffer(0, gpu(A2_AT), (M * K) as u32).is_ok()
+        && root2.set_buffer(1, gpu(B2_AT), (K * N) as u32).is_ok()
+        && root2.set_buffer(2, gpu(C2_AT), (M * N * 4) as u32).is_ok()
+        && root2.set_push(0, &[K as u32, N as u32]).is_ok();
+    if !rooted2 { stop("root", "imma"); }
+    root2.set_groups(groups2);
+    let qmd2 = qmd::build(&qmd::Launch {
+        program: gpu(PROGRAM2_AT), regs: k2.regs, local_size: k2.local_size, groups: groups2,
+        shared_bytes: k2.shared_bytes, barriers: k2.barriers,
+        root: gpu(ROOT2_AT), root_bytes: sex_bobbin::abi::ROOT_SIZE, release: None,
+    }).unwrap_or_else(|_| stop("qmd", "imma"));
     // SAFETY: this run's own fresh pages; the GPU sees them only after the pin below.
     unsafe {
         core::ptr::write_bytes(base as *mut u8, 0, BYTES as usize);
@@ -189,6 +215,11 @@ pub extern "C" fn _start() -> ! {
         }
         for (i, w) in root.0.iter().enumerate() { word(ROOT1_AT).add(i).write_volatile(*w); }
         for (i, w) in qmd1.0.iter().enumerate() { word(QMD1_AT).add(i).write_volatile(*w); }
+        for (i, c) in k2.bytes.chunks_exact(4).enumerate() {
+            word(PROGRAM2_AT).add(i).write_volatile(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        }
+        for (i, w) in root2.0.iter().enumerate() { word(ROOT2_AT).add(i).write_volatile(*w); }
+        for (i, w) in qmd2.0.iter().enumerate() { word(QMD2_AT).add(i).write_volatile(*w); }
     }
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     let access = sex_pdx::dma_lend::DEVICE_READ | sex_pdx::dma_lend::DEVICE_WRITE;
@@ -234,13 +265,14 @@ pub extern "C" fn _start() -> ! {
     // One launch per modulus: write that slice's residues, run, reduce, compare.
     let gpu_started = sex_pdx::get_ticks();
     let mut gpu_sl = vec![0i8; slices * M * N];
-    let (mut wrong, mut untouched_bad) = (0u32, 0u32);
+    let (mut wrong, mut untouched_bad, mut imma_wrong) = (0u32, 0u32, 0u32);
     for s in 0..slices {
         let fence_word = FENCE_BASE + s as u32;
         let mut words = [0u32; 64];
         let mut p = Push::new(&mut words);
         let built = push::compute_setup(&mut p, &setup).is_ok()
             && push::dispatch(&mut p, gpu(QMD1_AT)).is_ok()
+            && push::dispatch(&mut p, gpu(QMD2_AT)).is_ok()
             && push::release_semaphore(&mut p, gpu(FENCE1_AT), fence_word).is_ok();
         if !built { stop("push", "slice"); }
         let len = p.len();
@@ -250,6 +282,19 @@ pub extern "C" fn _start() -> ! {
             for i in 0..M * K { word(A_AT).add(i).write_volatile(a_sl[s * M * K + i] as i32 as u32); }
             for i in 0..K * N { word(B_AT).add(i).write_volatile(b_sl[s * K * N + i] as i32 as u32); }
             for i in 0..2 * M * N { word(C_AT).add(i).write_volatile(UNTOUCHED); }
+            // Packed bytes for the tensor cores: A row-major, B column-major.
+            let pack = |at: u64, i: usize, b: [i8; 4]| word(at).add(i).write_volatile(u32::from_le_bytes(b.map(|x| x as u8)));
+            for i in 0..M * K / 4 {
+                let o = s * M * K + 4 * i;
+                pack(A2_AT, i, [a_sl[o], a_sl[o + 1], a_sl[o + 2], a_sl[o + 3]]);
+            }
+            for j in 0..N {
+                for t in (0..K).step_by(4) {
+                    let at = |tt: usize| b_sl[s * K * N + tt * N + j];
+                    pack(B2_AT, (j * K + t) / 4, [at(t), at(t + 1), at(t + 2), at(t + 3)]);
+                }
+            }
+            for i in 0..M * N { word(C2_AT).add(i).write_volatile(UNTOUCHED); }
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         if let Err(e) = run(0, &[exec(PUSH1_AT, len), seal(s as u64 + 1)], s as u64 + 1) { stop("exec", e); }
@@ -271,6 +316,17 @@ pub extern "C" fn _start() -> ! {
         }
         for i in M * N..2 * M * N {
             if unsafe { word(C_AT).add(i).read_volatile() } != UNTOUCHED { untouched_bad += 1; }
+        }
+        for i in 0..M * N {
+            let sum = unsafe { word(C2_AT).add(i).read_volatile() } as i32;
+            let r = oz::center_mod_i8(sum, modulus);
+            if r != cpu_sl[s * M * N + i] {
+                if imma_wrong == 0 {
+                    sex_pdx::serial_record!("[ozakirun] imma_first_wrong slice={} m={} i={} gpu_sum={} gpu={} cpu={}",
+                        s, modulus, i, sum, r, cpu_sl[s * M * N + i]);
+                }
+                imma_wrong += 1;
+            }
         }
     }
     let gpu_ms = sex_pdx::get_ticks().saturating_sub(gpu_started);
@@ -294,13 +350,13 @@ pub extern "C" fn _start() -> ! {
     let mut agree_bits = 0u32;
     let mut x = rel;
     while x > 0.0 && x < 0.5 && agree_bits < 64 { x *= 2.0; agree_bits += 1; }
-    sex_pdx::serial_record!("[ozakirun] slices={} m={} n={} k={} wrong={} untouched_bad={} identical={}/{} agree_bits={} gpu_ms={} ms={}",
-        slices, M, N, K, wrong, untouched_bad, identical, M * N, if rel == 0.0 { 64 } else { agree_bits }, gpu_ms,
+    sex_pdx::serial_record!("[ozakirun] slices={} m={} n={} k={} wrong={} untouched_bad={} identical={}/{} agree_bits={} imma_wrong={} gpu_ms={} ms={}",
+        slices, M, N, K, wrong, untouched_bad, identical, M * N, if rel == 0.0 { 64 } else { agree_bits }, imma_wrong, gpu_ms,
         sex_pdx::get_ticks().saturating_sub(started));
-    let ok = wrong == 0 && untouched_bad == 0 && identical == M * N && (rel == 0.0 || agree_bits >= 43);
+    let ok = wrong == 0 && untouched_bad == 0 && identical == M * N && (rel == 0.0 || agree_bits >= 43) && imma_wrong == 0;
     if ok {
         sex_pdx::serial_record!("[ozakirun] complete fp64_gemm={}x{}x{} slices={} (Ozaki II residues summed on the GPU)", M, N, K, slices);
         sex_pdx::task_finish(0);
     }
-    stop("check", if wrong != 0 { "slices" } else if untouched_bad != 0 { "untouched" } else if identical != M * N { "crt" } else { "accuracy" });
+    stop("check", if imma_wrong != 0 && wrong == 0 { "imma_slices" } else if wrong != 0 { "slices" } else if untouched_bad != 0 { "untouched" } else if identical != M * N { "crt" } else { "accuracy" });
 }
