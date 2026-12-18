@@ -46,6 +46,10 @@ pub const PRUNE: u8 = 9;
 /// Settings only. Files copies the use log to [`USES_FILE`] in Settings' folder, one
 /// use per line: time, program, entry, separated by tabs. value = how many.
 pub const USES: u8 = 10;
+/// Settings only. arg1 = length of entry name put. Files computes the 6-digit RFC 6238
+/// TOTP code from the entry stored inside [`STORE_PATH`] without revealing its secret;
+/// value = `code | (remaining_secs << 24)`.
+pub const TOTP: u8 = 11;
 
 pub const OK: u8 = 0;
 /// No such entry, or not one the caller may use (the same answer, so a program cannot
@@ -321,7 +325,7 @@ mod serve {
                     None => (INVALID, 0),
                 },
                 STEP => self.step(host, who.pd),
-                ADD | PRUNE | USES if !settings => (DENIED, 0),
+                ADD | PRUNE | USES | TOTP if !settings => (DENIED, 0),
                 ADD => match self.take_staged(who.pd, arg1) { Some(text) => add(host, text), None => (INVALID, 0) },
                 PRUNE => match self.take_staged(who.pd, arg1) {
                     Some(name) => match load(host) {
@@ -334,6 +338,10 @@ mod serve {
                     let log = host.read(USES_PATH, 64 * 1024).unwrap_or_default();
                     let n = log.iter().filter(|b| **b == b'\n').count() as u64;
                     if host.write(&own(program, USES_FILE), &log) { (OK, n) } else { (NOT_SAVED, 0) }
+                }
+                TOTP => match self.take_staged(who.pd, arg1) {
+                    Some(name) => totp(host, &name),
+                    None => (INVALID, 0),
                 }
                 _ => (INVALID, 0),
             };
@@ -526,6 +534,18 @@ mod serve {
         }
     }
 
+    fn totp(host: &mut impl Host, name: &[u8]) -> (u8, u64) {
+        let s = match load(host) { Ok(s) => s, Err(e) => return (e, 0) };
+        let Some(e) = s.entries.iter().find(|e| e.name.as_bytes() == name) else { return (NONE, 0) };
+        let Ok(b32) = core::str::from_utf8(&e.value) else { return (INVALID, 0) };
+        let Some(mut secret) = leeloo_accounts::totp::unbase32(b32) else { return (INVALID, 0) };
+        let now = host.now();
+        let code = leeloo_accounts::totp::code_at(&secret, now);
+        let rem = leeloo_accounts::totp::PERIOD - (now % leeloo_accounts::totp::PERIOD);
+        lk::wipe(&mut secret);
+        (OK, (code as u64) | (rem << 24))
+    }
+
     #[cfg(test)]
     mod tests {
         extern crate std;
@@ -691,6 +711,24 @@ mod serve {
             assert_eq!(ask(&mut k, &mut h, SEXPORT, OPEN, 0, b"b\0c").0, OK);
             assert_eq!(ask(&mut k, &mut h, SEXPORT, STEP, 0, b"").0, OK);
             assert_eq!(h.files["/data/sexport/c"], b"hello".to_vec());
+        }
+
+        #[test]
+        fn totp_lives_in_the_same_keychain_and_never_leaves_the_store() {
+            let (mut k, mut h) = with_nexus();
+            let t = entry_text("totp.github.com", "token", "localhost", "tatami", "2fa-totp", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+            assert_eq!(ask(&mut k, &mut h, SEXPORT, ADD, 0, t.as_bytes()).0, DENIED);
+            assert_eq!(ask(&mut k, &mut h, TATAMI, ADD, 0, t.as_bytes()).0, OK);
+            // Non-Settings apps cannot query TOTP codes or see the tatami-only entry in LIST.
+            assert_eq!(ask(&mut k, &mut h, SEXPORT, TOTP, 0, b"totp.github.com").0, DENIED);
+            assert_eq!(ask(&mut k, &mut h, SEXPORT, LIST, 0, b""), (OK, 1));
+            assert!(!String::from_utf8(h.files["/data/sexport/.keychain.list"].clone()).unwrap().contains("GEZDGNBV"));
+            // Settings computes RFC 6238 code at host.now() = 1_800_000_000 without secret leaving Files.
+            let (st, val) = ask(&mut k, &mut h, TATAMI, TOTP, 0, b"totp.github.com");
+            assert_eq!(st, OK);
+            let expected = leeloo_accounts::totp::code_at(b"12345678901234567890", 1_800_000_000);
+            assert_eq!(val & 0xFF_FFFF, expected as u64);
+            assert_eq!(val >> 24, 30);
         }
     }
 }
