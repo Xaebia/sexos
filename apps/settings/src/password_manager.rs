@@ -30,7 +30,7 @@ const SYMBOLS: &[u8] = b"!@#$%^&*-_=+?";
 pub const KDBX_SIG1: u32 = kdbx4::KDBX_SIG1;
 pub const KDBX_SIG2: u32 = kdbx4::KDBX_SIG2;
 pub const SEALED_PLACEHOLDER: &str = "[sealed-in-leeloo-keychain]";
-const DEFAULT_KDF_ITERS: u32 = 10_000;
+pub const DEFAULT_KDF_ITERS: u32 = 600_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PasswordOptions {
@@ -90,6 +90,7 @@ impl VaultEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VaultError {
     EmptyPassphrase,
+    EntropyUnavailable,
     InvalidFormat,
     UnsupportedVersion,
     WrongPassphraseOrCorrupt,
@@ -143,45 +144,68 @@ impl SeedRng {
     }
 }
 
-/// Mixes CPU hardware RNG (`RDRAND`) + `RDTSC` + kernel ticks via SHA-256.
-pub fn hardware_entropy_40() -> [u8; 40] {
+/// Collects 40 bytes of real CSPRNG entropy (`RDSEED` preferred, `RDRAND` fallback via
+/// inline `asm!` on SexOS `x86_64`, or OS `/dev/urandom` on host tests).
+/// Never falls back to timers/RDTSC and never uses `_rdrand64_step`; fails closed if unavailable.
+pub fn hardware_entropy_40() -> Result<[u8; 40], VaultError> {
     let mut raw = [0u8; 64];
-    let ticks = {
-        #[cfg(not(test))]
-        {
-            sex_pdx::get_ticks()
-        }
-        #[cfg(test)]
-        {
-            0x1234_5678_9ABC_DEF0u64
-        }
-    };
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     unsafe {
+        let has_rdseed = core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 18) != 0;
         let has_rdrand = core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0;
-        for (i, chunk) in raw.chunks_mut(8).enumerate() {
-            let mut v = core::arch::x86_64::_rdtsc()
-                .rotate_left((i as u32) * 13)
-                ^ ticks.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            if has_rdrand {
-                let mut r = 0u64;
-                for _ in 0..10 {
-                    if core::arch::x86_64::_rdrand64_step(&mut r) == 1 {
-                        break;
-                    }
+        if !has_rdseed && !has_rdrand {
+            return Err(VaultError::EntropyUnavailable);
+        }
+        for chunk in raw.chunks_mut(8) {
+            let mut ok_word = false;
+            let mut word = 0u64;
+            for _ in 0..128 {
+                let ok: u8;
+                if has_rdseed {
+                    core::arch::asm!(
+                        "rdseed {w}",
+                        "setc {ok}",
+                        w = out(reg) word,
+                        ok = out(reg_byte) ok,
+                        options(nomem, nostack),
+                    );
+                } else {
+                    core::arch::asm!(
+                        "rdrand {w}",
+                        "setc {ok}",
+                        w = out(reg) word,
+                        ok = out(reg_byte) ok,
+                        options(nomem, nostack),
+                    );
                 }
-                v ^= r;
+                if ok != 0 {
+                    ok_word = true;
+                    break;
+                }
+                core::ptr::write_volatile(&mut word, 0);
+                core::hint::spin_loop();
             }
-            chunk.copy_from_slice(&v.to_le_bytes());
+            if !ok_word {
+                leeloo_keychain::wipe(&mut raw);
+                return Err(VaultError::EntropyUnavailable);
+            }
+            chunk.copy_from_slice(&word.to_le_bytes());
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(target_os = "none"))]
     {
-        for (i, chunk) in raw.chunks_mut(8).enumerate() {
-            let v = ticks.wrapping_add((i as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
-            chunk.copy_from_slice(&v.to_le_bytes());
-        }
+        extern crate std;
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom")
+            .map_err(|_| VaultError::EntropyUnavailable)?;
+        f.read_exact(&mut raw)
+            .map_err(|_| VaultError::EntropyUnavailable)?;
     }
+    #[cfg(all(target_os = "none", not(target_arch = "x86_64")))]
+    {
+        return Err(VaultError::EntropyUnavailable);
+    }
+
     let h1 = Sha256::digest(&raw);
     let mut h2_in = [0u8; 33];
     h2_in[..32].copy_from_slice(&h1);
@@ -190,12 +214,14 @@ pub fn hardware_entropy_40() -> [u8; 40] {
     let mut out = [0u8; 40];
     out[..32].copy_from_slice(&h1);
     out[32..].copy_from_slice(&h2[..8]);
-    out
+    leeloo_keychain::wipe(&mut raw);
+    leeloo_keychain::wipe(&mut h2_in);
+    Ok(out)
 }
 
-pub fn generate_password(opts: PasswordOptions) -> String {
-    let e = hardware_entropy_40();
-    generate_password_with_seed(opts, e[..32].try_into().unwrap())
+pub fn generate_password(opts: PasswordOptions) -> Result<String, VaultError> {
+    let e = hardware_entropy_40()?;
+    Ok(generate_password_with_seed(opts, e[..32].try_into().unwrap()))
 }
 
 pub fn generate_password_with_seed(opts: PasswordOptions, seed: [u8; 32]) -> String {
@@ -233,9 +259,9 @@ pub fn generate_password_with_seed(opts: PasswordOptions, seed: [u8; 32]) -> Str
     String::from_utf8(chars).unwrap_or_default()
 }
 
-pub fn generate_passphrase(opts: PassphraseOptions) -> String {
-    let e = hardware_entropy_40();
-    generate_passphrase_with_seed(opts, e[..32].try_into().unwrap())
+pub fn generate_passphrase(opts: PassphraseOptions) -> Result<String, VaultError> {
+    let e = hardware_entropy_40()?;
+    Ok(generate_passphrase_with_seed(opts, e[..32].try_into().unwrap()))
 }
 
 pub fn generate_passphrase_with_seed(opts: PassphraseOptions, seed: [u8; 32]) -> String {
@@ -306,6 +332,7 @@ pub fn parse_totp_secret(input: &str) -> Option<Vec<u8>> {
     if decoded.is_empty() { None } else { Some(decoded) }
 }
 
+#[cfg(test)]
 /// Returns `(6-digit code, seconds remaining in current 30s step)`.
 pub fn live_totp_code(secret: &[u8], unix_secs: u64) -> (String, u64) {
     let code = totp::code_at(secret, unix_secs);
@@ -369,7 +396,7 @@ pub fn import_encrypted_json(data: &[u8], passphrase: &str) -> Result<Vec<VaultE
     if v.get("format").and_then(|x| x.as_str()) != Some("sexos.leeloo.vault/v1") {
         return Err(VaultError::UnsupportedVersion);
     }
-    let iters = v.get("iterations").and_then(|x| x.as_u64()).unwrap_or(DEFAULT_KDF_ITERS as u64).clamp(1, 200_000) as u32;
+    let iters = v.get("iterations").and_then(|x| x.as_u64()).unwrap_or(DEFAULT_KDF_ITERS as u64).clamp(1, 2_000_000) as u32;
     let salt = B64.decode(v.get("salt").and_then(|x| x.as_str()).ok_or(VaultError::InvalidFormat)?).map_err(|_| VaultError::InvalidFormat)?;
     let nonce_bytes = B64.decode(v.get("nonce").and_then(|x| x.as_str()).ok_or(VaultError::InvalidFormat)?).map_err(|_| VaultError::InvalidFormat)?;
     let ct = B64.decode(v.get("ciphertext").and_then(|x| x.as_str()).ok_or(VaultError::InvalidFormat)?).map_err(|_| VaultError::InvalidFormat)?;
@@ -593,10 +620,32 @@ mod tests {
 
         let enc_json = export_encrypted_json(&entries, "master-pw", [0x11; 40]).unwrap();
         assert!(enc_json.contains("sexos.leeloo.vault/v1"));
+        assert!(enc_json.contains("\"iterations\":600000"));
         assert!(!enc_json.contains("correct-horse-battery-staple"));
         let dec_json = import_vault_auto(enc_json.as_bytes(), "master-pw").unwrap();
         assert_eq!(dec_json, entries);
         assert_eq!(import_vault_auto(enc_json.as_bytes(), "wrong"), Err(VaultError::WrongPassphraseOrCorrupt));
+
+        // Legacy 10_000-iteration export must still import cleanly via envelope parameter.
+        let legacy_salt = [0x33u8; 16];
+        let legacy_nonce = [0x44u8; 24];
+        let legacy_key = pbkdf2_hmac_sha256(b"legacy-pw", &legacy_salt, 10_000);
+        let legacy_plain = entries_to_json(&entries);
+        let legacy_ct = XChaCha20Poly1305::new((&legacy_key).into())
+            .encrypt(XNonce::from_slice(&legacy_nonce), Payload { msg: legacy_plain.as_bytes(), aad: b"sexos.leeloo.vault/v1" })
+            .unwrap();
+        let legacy_json = format!(
+            "{{\"format\":\"sexos.leeloo.vault/v1\",\"kdf\":\"pbkdf2-hmac-sha256\",\"iterations\":10000,\"salt\":{},\"nonce\":{},\"ciphertext\":{}}}",
+            json_str(&B64.encode(legacy_salt)),
+            json_str(&B64.encode(legacy_nonce)),
+            json_str(&B64.encode(&legacy_ct)),
+        );
+        assert_eq!(import_vault_auto(legacy_json.as_bytes(), "legacy-pw").unwrap(), entries);
+
+        let e1 = hardware_entropy_40().unwrap();
+        let e2 = hardware_entropy_40().unwrap();
+        assert_ne!(e1, [0u8; 40]);
+        assert_ne!(e1, e2);
 
         let kdbx = export_kdbx(&entries, "kdbx-pw", [0x22; 40]).unwrap();
         assert_eq!(&kdbx[0..4], &KDBX_SIG1.to_le_bytes());

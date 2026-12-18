@@ -6,11 +6,24 @@
 //! Microsoft, or custom), parses loopback/redirect callback URLs or pasted codes,
 //! formats form-urlencoded token exchange/refresh bodies, and parses JSON token replies.
 
+//! - Redirect modes supported on SexOS:
+//!   - **loopback** (default): `http://127.0.0.1:48123/callback` (user signs in inside
+//!     Kaleidoscope and pastes back the final redirect URL carrying `?code=...&state=...`).
+//!   - **oob**: user copies the raw authorization code shown by the provider and pastes
+//!     it directly when no query string / callback URL is available.
+//! - **Client IDs**: never hardcoded in source; callers supply the configured OAuth2
+//!   client ID (e.g. from `/data/valentine/oauth_clients.cfg` or Leeloo Keychain metadata).
+
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+
+/// Loopback redirect URI used for interactive browser sign-in (`loopback` mode).
+pub const LOOPBACK_REDIRECT_URI: &str = "http://127.0.0.1:48123/callback";
+/// Out-of-band / manual copy-paste redirect URI (`oob` mode).
+pub const OOB_REDIRECT_URI: &str = "urn:ietf:wg:oauth:2.0:oob";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OAuthProvider {
@@ -28,7 +41,7 @@ pub const GOOGLE_OAUTH: OAuthProvider = OAuthProvider {
     auth_url: "https://accounts.google.com/o/oauth2/v2/auth",
     token_url: "https://oauth2.googleapis.com/token",
     scope: "https://mail.google.com/",
-    default_client_id: "valentine-sexos-mail",
+    default_client_id: "",
 };
 
 pub const MICROSOFT_OAUTH: OAuthProvider = OAuthProvider {
@@ -37,7 +50,7 @@ pub const MICROSOFT_OAUTH: OAuthProvider = OAuthProvider {
     auth_url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
     token_url: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
     scope: "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access",
-    default_client_id: "valentine-sexos-mail",
+    default_client_id: "",
 };
 
 pub fn provider_for_email(email: &str) -> Option<&'static OAuthProvider> {
@@ -244,6 +257,7 @@ pub fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OAuthError {
+    MissingClientId,
     MissingCode,
     StateMismatch,
     ProviderError { error: String, description: Option<String> },
@@ -252,7 +266,35 @@ pub enum OAuthError {
 
 impl PkceSession {
     /// Creates a new PKCE session from 48 random bytes (`entropy[..32]` for verifier,
-    /// `entropy[32..48]` for CSRF state).
+    /// `entropy[32..48]` for CSRF state). Refuses empty `client_id`.
+    pub fn try_start(
+        provider: &OAuthProvider,
+        email: &str,
+        redirect_uri: &str,
+        client_id: Option<&str>,
+        entropy: [u8; 48],
+    ) -> Result<Self, OAuthError> {
+        let cid = client_id
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| (!provider.default_client_id.trim().is_empty()).then_some(provider.default_client_id))
+            .ok_or(OAuthError::MissingClientId)?;
+        let verifier = URL_SAFE_NO_PAD.encode(&entropy[..32]);
+        let challenge = s256_challenge(&verifier);
+        let state = URL_SAFE_NO_PAD.encode(&entropy[32..48]);
+        Ok(Self {
+            verifier,
+            challenge,
+            state,
+            redirect_uri: redirect_uri.into(),
+            client_id: cid.trim().into(),
+            auth_url: provider.auth_url.into(),
+            token_url: provider.token_url.into(),
+            scope: provider.scope.into(),
+            login_hint: email.trim().into(),
+        })
+    }
+
+    /// Creates a new PKCE session; panics if `client_id` is absent. Prefer [`Self::try_start`].
     pub fn start(
         provider: &OAuthProvider,
         email: &str,
@@ -260,20 +302,8 @@ impl PkceSession {
         client_id: Option<&str>,
         entropy: [u8; 48],
     ) -> Self {
-        let verifier = URL_SAFE_NO_PAD.encode(&entropy[..32]);
-        let challenge = s256_challenge(&verifier);
-        let state = URL_SAFE_NO_PAD.encode(&entropy[32..48]);
-        Self {
-            verifier,
-            challenge,
-            state,
-            redirect_uri: redirect_uri.into(),
-            client_id: client_id.unwrap_or(provider.default_client_id).into(),
-            auth_url: provider.auth_url.into(),
-            token_url: provider.token_url.into(),
-            scope: provider.scope.into(),
-            login_hint: email.trim().into(),
-        }
+        Self::try_start(provider, email, redirect_uri, client_id, entropy)
+            .expect("OAuth client_id must be configured")
     }
 
     /// Builds the interactive browser authorization URL (RFC 7636 S256).
@@ -564,15 +594,20 @@ mod tests {
 
     #[test]
     fn auth_url_callback_and_token_round_trip() {
-        let sess = PkceSession::start(
+        assert_eq!(
+            PkceSession::try_start(&MICROSOFT_OAUTH, "alice@outlook.com", LOOPBACK_REDIRECT_URI, None, [7u8; 48]),
+            Err(OAuthError::MissingClientId)
+        );
+        let sess = PkceSession::try_start(
             &MICROSOFT_OAUTH,
             "alice@outlook.com",
-            "http://127.0.0.1:48123/callback",
-            None,
+            LOOPBACK_REDIRECT_URI,
+            Some("test-ms-client-id"),
             [7u8; 48],
-        );
+        ).unwrap();
         let url = sess.authorization_url();
         assert!(url.starts_with("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?"));
+        assert!(url.contains("client_id=test-ms-client-id"));
         assert!(url.contains("code_challenge_method=S256"));
         assert!(url.contains("login_hint=alice%40outlook.com"));
 

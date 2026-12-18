@@ -3089,8 +3089,11 @@ fn raster_batch(target:&frame_output::Target<'_>,scene: &scene::SceneSnapshot,pl
     lock_screen::draw(fb,w,h,total);
     draw_cursor_z_top(fb,w,h,total,true,scene);
     // Protected marker is the final writer: network/chrome/cursor cannot hide it.
+    let paint_rec=||unsafe{recording_indicator::paint(fb,w,h,&scene.bar,scene.metrics.scale(),DEFAULT_THEME.urgent,DEFAULT_THEME.chip_fill)};
     if scene.recording.is_some() {
-        if !unsafe{recording_indicator::paint(fb,w,h,&scene.bar,scene.metrics.scale(),DEFAULT_THEME.urgent,DEFAULT_THEME.chip_fill)}{return false;}
+        if !paint_rec(){return false;}
+    }else if scene.bar.bell_state.media_capture_mask!=0{
+        if !paint_rec(){return false;}
     }
     true
 }
@@ -3122,13 +3125,13 @@ fn render_prepared(fb:*mut u32,w:usize,h:usize,bar:&SilkBar,requested:Plan)->Opt
     // A cursor-only frame wrote only where the arrow was and where it is now (the
     // lock screen, a recording marker and the magnifier paint more): publication
     // compares those rows, not both whole frames, for every pointer move.
-    if plan.cursor_only()&&scene.recording.is_none()&&!sex_pdx::access_view::active()&&!sex_pdx::screen_state::lock().locked{
+    if plan.cursor_only()&&scene.recording.is_none()&&scene.bar.bell_state.media_capture_mask==0&&!sex_pdx::access_view::active()&&!sex_pdx::screen_state::lock().locked{
         let span=CURSOR_ARROW_H*(scene.metrics.scale()as usize).max(3);
         let arrow_after=unsafe{CURSOR_UNDER_VALID.then_some(CURSOR_UNDER_Y)};
         let rows=[arrow_before,arrow_after].into_iter().flatten().fold(frame_output::Rows::NONE,|r,y|
             if r.is_empty(){frame_output::Rows{first:y,end:y+span}}else{frame_output::Rows{first:r.first.min(y),end:r.end.max(y+span)}});
         preparation.limit_rows(rows);
-    }else if matches!(plan.content,Content::None)&&plan.strip&&scene.recording.is_none()&&!sex_pdx::access_view::active()&&!sex_pdx::screen_state::lock().locked{
+    }else if matches!(plan.content,Content::None)&&plan.strip&&scene.recording.is_none()&&scene.bar.bell_state.media_capture_mask==0&&!sex_pdx::access_view::active()&&!sex_pdx::screen_state::lock().locked{
         preparation.limit_rows(frame_output::Rows{first:0,end:(scene.metrics.bar()as usize).min(h)});
     }
     if !preparation.commit(|frame|publish_frame(fb,w,h,frame)){backup.restore();return None;}
@@ -4854,6 +4857,8 @@ fn browser_text_binding_live(lifecycle: &surface_lifecycle::Lifecycle, owner: u3
     binding.admits(owner, task, sid) && bitmap_binding_live(lifecycle, binding)
 }
 
+static MEDIA_CAPTURE_OWNER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 fn prepare_app_cleanup(lifecycle: &mut surface_lifecycle::Lifecycle, bar: &mut SilkBar) -> bool {
     // A retained scene cannot be retired or release cleanup custody.
     if unsafe{(*core::ptr::addr_of!(RENDER_SCENE)).is_valid()}{return false;}
@@ -4883,6 +4888,10 @@ fn prepare_app_cleanup(lifecycle: &mut surface_lifecycle::Lifecycle, bar: &mut S
                 }
                 FOCUSED_SURFACE_ID = refs.focused_sid;
                 bar.phase1.active_app_sid = refs.active_app_sid;
+                if MEDIA_CAPTURE_OWNER.load(core::sync::atomic::Ordering::Relaxed) == info.target_pd {
+                    MEDIA_CAPTURE_OWNER.store(0, core::sync::atomic::Ordering::Relaxed);
+                    bar.bell_state.media_capture_mask = 0;
+                }
                 TOKEN_BUF_OWNER = refs.token_owner;
                 TOKEN_BUF_CALL1_RECEIVED = refs.token_pending;
                 if !refs.token_pending { TOKEN_BUF_ARG0 = 0; TOKEN_BUF_ARG1 = 0; TOKEN_BUF_ARG2 = 0; }
@@ -6002,6 +6011,11 @@ pub extern "C" fn _start() -> ! {
 
                     let (applied, kind) = handle_silkbar_update(&mut bar, msg.arg0, msg.arg1, msg.arg2);
                     let mut should_redraw_top_strip = kind != UpdateKind::SetClock as u32;
+                    if applied && kind == UpdateKind::SetMediaCapture as u32 {
+                        MEDIA_CAPTURE_OWNER.store(if bar.bell_state.media_capture_mask != 0 { msg.caller_pd } else { 0 }, core::sync::atomic::Ordering::Relaxed);
+                        pending_paint.request_full();
+                        should_redraw_top_strip = true;
+                    }
                     if applied {
                         desk_theme::set_tint_idx(bar.phase1.accent_tint_idx);
                         if kind == UpdateKind::SetClock as u32 {

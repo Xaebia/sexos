@@ -942,84 +942,44 @@ fn restore_run(window: &mut Window, gui: &mut GuiState) {
     load_backup(gui);
 }
 
-const TOTP_SEALED: &str = "totp_secrets.sealed";
-const TOTP_TMP: &str = "totp_secrets.tmp";
+const TOTP_PREFIX: &str = "totp.";
 
-fn load_totp_entries() -> Vec<(String, String)> {
-    let Ok(_) = sex_app::keychain::open(TOTP_SEALED, TOTP_TMP, |_, _| {}) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let p = alloc::format!("/{TOTP_TMP}");
-    if let Ok(st) = sex_app::files::direct::stat(p.as_bytes()) {
-        let sz = (st.size as usize).min(64 * 1024);
-        let mut buf = alloc::vec![0u8; sz];
-        if let Ok(n) = sex_app::files::direct::read_at(p.as_bytes(), 0, &mut buf) {
-            let text = core::str::from_utf8(&buf[..n]).unwrap_or("");
-            for line in text.lines() {
-                if let Some((k, v)) = line.split_once('\t') {
-                    if !k.is_empty() && !v.is_empty() {
-                        out.push((k.into(), v.into()));
-                    }
-                }
-            }
-        }
-    }
-    let _ = sex_app::files::direct::remove(p.as_bytes());
-    out
-}
-
-fn save_totp_entries(entries: &[(String, String)]) {
-    let mut raw = String::new();
-    for (k, v) in entries {
-        raw.push_str(k);
-        raw.push('\t');
-        raw.push_str(v);
-        raw.push('\n');
-    }
-    let p = alloc::format!("/{TOTP_TMP}");
-    let _ = sex_app::files::direct::remove(p.as_bytes());
-    if sex_app::files::direct::create(p.as_bytes()).is_ok() {
-        let _ = sex_app::files::direct::write_at(p.as_bytes(), 0, raw.as_bytes());
-        let _ = sex_app::keychain::seal(TOTP_TMP, TOTP_SEALED, |_, _| {});
-        let _ = sex_app::files::direct::remove(p.as_bytes());
-    }
+fn totp_entry_name(name: &str) -> Option<String> {
+    let full = alloc::format!("{TOTP_PREFIX}{name}");
+    leeloo_keychain::valid_name(full.as_bytes()).then_some(full)
 }
 
 fn set_totp_for(name: &str, secret_input: &str) {
-    let mut list = load_totp_entries();
-    list.retain(|(k, _)| k != name);
+    let Some(totp_name) = totp_entry_name(name) else { return };
     if let Some(raw) = password_manager::parse_totp_secret(secret_input) {
-        list.push((name.into(), leeloo_accounts::totp::base32(&raw)));
+        let b32 = leeloo_accounts::totp::base32(&raw);
+        let _ = sex_app::keychain::add(&totp_name, "token", "localhost", "tatami", "2fa-totp", &b32);
     }
-    save_totp_entries(&list);
 }
 
 fn remove_totp_for(name: &str) {
-    let mut list = load_totp_entries();
-    let before = list.len();
-    list.retain(|(k, _)| k != name);
-    if list.len() != before {
-        save_totp_entries(&list);
+    if let Some(totp_name) = totp_entry_name(name) {
+        let _ = sex_app::keychain::prune(&totp_name);
     }
 }
 
 fn refresh_totp_rows(gui: &mut GuiState) {
-    let list = load_totp_entries();
-    let now_s = sex_pdx::civil_time_ms().unwrap_or(0) / 1000;
     for i in 0..gui.keychain.count {
         let r = &mut gui.keychain.rows[i];
+        if !r.has_totp {
+            r.totp_code.wipe();
+            r.totp_rem = 0;
+            continue;
+        }
         let name = core::str::from_utf8(r.name.bytes()).unwrap_or("");
-        if let Some((_, b32)) = list.iter().find(|(k, _)| k == name) {
-            if let Some(sec) = password_manager::parse_totp_secret(b32) {
-                let (code, rem) = password_manager::live_totp_code(&sec, now_s);
-                r.has_totp = true;
-                r.totp_code.set(code.as_bytes());
+        if let Some(totp_name) = totp_entry_name(name) {
+            if let Ok((code, rem)) = sex_app::keychain::totp(&totp_name) {
+                let code_s = alloc::format!("{code:06}");
+                r.totp_code.set(code_s.as_bytes());
                 r.totp_rem = rem;
                 continue;
             }
         }
-        r.has_totp = false;
         r.totp_code.wipe();
         r.totp_rem = 0;
     }
@@ -1028,17 +988,27 @@ fn refresh_totp_rows(gui: &mut GuiState) {
 /// The Keychain card: entries (never values) and the three latest uses.
 fn load_keychain(gui: &mut GuiState) {
     let k = &mut gui.keychain;
+    let mut totp_owners: Vec<String> = Vec::new();
     match sex_app::keychain::list_all() {
         Ok(all) => {
             k.available = true;
-            k.count = all.len().min(candy_gui::KEY_ROWS);
-            k.more = all.len() - k.count;
-            for (row, e) in k.rows.iter_mut().zip(all.iter()) {
+            let mut primary = Vec::new();
+            for e in all {
+                if let Some(owner) = e.item.name.strip_prefix(TOTP_PREFIX) {
+                    totp_owners.push(owner.into());
+                } else {
+                    primary.push(e);
+                }
+            }
+            k.count = primary.len().min(candy_gui::KEY_ROWS);
+            k.more = primary.len() - k.count;
+            for (row, e) in k.rows.iter_mut().zip(primary.iter()) {
                 row.name.set(e.item.name.as_bytes());
                 row.kind.set(e.item.kind.as_bytes());
                 row.sites.set(e.item.hosts.join(", ").as_bytes());
                 row.apps.set(e.programs.join(", ").as_bytes());
                 row.last_used = e.last_used;
+                row.has_totp = totp_owners.iter().any(|o| o == &e.item.name);
             }
         }
         Err(e) => { k.available = false; k.count = 0; k.more = 0; sex_pdx::serial_record!("[settings.keychain] list=fail status={}", e); }
@@ -1077,8 +1047,6 @@ fn keychain_add(gui: &mut GuiState) {
         Ok(()) => {
             if !totp_str.trim().is_empty() {
                 set_totp_for(&name_str, &totp_str);
-            } else if was_edit {
-                remove_totp_for(&name_str);
             }
             k.clear_form();
             k.note = if was_edit { b"Updated entry. Only the apps and sites listed can use it." } else { b"Added. Only the apps and sites listed can use it." };
@@ -1093,39 +1061,45 @@ fn keychain_add(gui: &mut GuiState) {
 
 fn keychain_generate(gui: &mut GuiState) {
     let k = &mut gui.keychain;
-    let generated = if k.gen_passphrase {
+    let res = if k.gen_passphrase {
         password_manager::generate_passphrase(password_manager::PassphraseOptions::default())
     } else {
         password_manager::generate_password(password_manager::PasswordOptions::default())
     };
-    k.value.set(generated.as_bytes());
-    k.note = if k.gen_passphrase {
-        b"Generated a 5-word BIP-39 passphrase into Key."
-    } else {
-        b"Generated a 20-char random password into Key."
-    };
-    k.note_bad = false;
+    match res {
+        Ok(generated) => {
+            k.value.set(generated.as_bytes());
+            k.note = if k.gen_passphrase {
+                b"Generated a 5-word BIP-39 passphrase into Key."
+            } else {
+                b"Generated a 20-char random password into Key."
+            };
+            k.note_bad = false;
+        }
+        Err(_) => {
+            k.note = b"Hardware CSPRNG unavailable; cannot generate key.";
+            k.note_bad = true;
+        }
+    }
 }
 
 fn keychain_edit(gui: &mut GuiState, row: usize) {
     if row >= gui.keychain.count { return; }
     let r = gui.keychain.rows[row];
-    let totp_list = load_totp_entries();
-    let name_str = core::str::from_utf8(r.name.bytes()).unwrap_or("");
     let k = &mut gui.keychain;
     k.name.set(r.name.bytes());
     k.sites.set(r.sites.bytes());
     k.apps.set(r.apps.bytes());
     k.value.wipe();
+    k.totp.wipe();
     k.kind = candy_gui::KEY_KINDS.iter().position(|(w, _)| w.as_bytes() == r.kind.bytes()).unwrap_or(2);
-    if let Some((_, b32)) = totp_list.iter().find(|(n, _)| n == name_str) {
-        k.totp.set(b32.as_bytes());
-    } else {
-        k.totp.wipe();
-    }
     k.editing_row = Some(row);
     k.focus = Some(candy_gui::KeyField::Value);
-    k.note = b"Editing entry: update Sites/Apps/2FA and enter or Generate Key, then Save Changes.";
+    k.note = if r.has_totp {
+        b"Editing entry: secret & 2FA remain sealed in Keychain unless replaced."
+    } else {
+        b"Editing entry: update Sites/Apps/2FA and enter or Generate Key, then Save Changes."
+    };
     k.note_bad = false;
 }
 
@@ -1142,8 +1116,8 @@ fn keychain_copy_totp(window: &mut Window, gui: &mut GuiState, row: usize) {
 }
 
 fn collect_vault_entries_for_export(gui: &GuiState) -> Vec<password_manager::VaultEntry> {
-    let totp_list = load_totp_entries();
     let edited_secret = core::str::from_utf8(gui.keychain.value.bytes()).unwrap_or("").trim();
+    let edited_totp = core::str::from_utf8(gui.keychain.totp.bytes()).unwrap_or("").trim();
     let mut out = Vec::new();
     for i in 0..gui.keychain.count {
         let r = &gui.keychain.rows[i];
@@ -1151,9 +1125,13 @@ fn collect_vault_entries_for_export(gui: &GuiState) -> Vec<password_manager::Vau
         let kind = core::str::from_utf8(r.kind.bytes()).unwrap_or("password").to_string();
         let sites = core::str::from_utf8(r.sites.bytes()).unwrap_or("").to_string();
         let apps = core::str::from_utf8(r.apps.bytes()).unwrap_or("").to_string();
-        let totp_secret = totp_list.iter().find(|(n, _)| *n == name).map(|(_, s)| s.clone()).unwrap_or_default();
-        // Raw keychain secret values never leave Files/Multipass unless explicitly revealed/entered
-        // in the editor buffer for the selected row; otherwise export metadata + TOTP + placeholder.
+        let totp_secret = if gui.keychain.editing_row == Some(i) && !edited_totp.is_empty() {
+            edited_totp.to_string()
+        } else {
+            String::new()
+        };
+        // Raw keychain secret & 2FA values never leave Leeloo Keychain unless explicitly entered
+        // in the editor buffer for the selected row; otherwise export metadata + placeholder.
         let password = if gui.keychain.editing_row == Some(i) && !edited_secret.is_empty() {
             edited_secret.to_string()
         } else {
@@ -1181,7 +1159,11 @@ fn keychain_export_vault(window: &mut Window, gui: &mut GuiState, kdbx: bool) {
         return;
     }
     let entries = collect_vault_entries_for_export(gui);
-    let entropy = password_manager::hardware_entropy_40();
+    let Ok(entropy) = password_manager::hardware_entropy_40() else {
+        gui.keychain.note = b"Hardware CSPRNG unavailable; export aborted.";
+        gui.keychain.note_bad = true;
+        return;
+    };
     let payload = if kdbx {
         password_manager::export_kdbx(&entries, &pass, entropy)
     } else {
@@ -1904,6 +1886,38 @@ pub extern "C" fn _start() -> ! {
                                     }
                                 }
                             }
+                            UiAction::ToggleAppCam(idx) => {
+                                let bin = gui.spotlight_perm_row(idx).map(|(b, _)| {
+                                    let mut arr = [0u8; sex_pdx::app_permissions::MAX_NAME_LEN];
+                                    let len = b.len().min(arr.len());
+                                    arr[..len].copy_from_slice(&b.as_bytes()[..len]);
+                                    (arr, len)
+                                });
+                                if let Some((arr, len)) = bin {
+                                    if let Ok(name) = core::str::from_utf8(&arr[..len]) {
+                                        let next = !gui.app_perms.effective_cam(name);
+                                        if gui.app_perms.set_cam(name, next) {
+                                            save_app_perms(&mut window, &mut m, gui, if next { "Enabled Camera permission (+cam)." } else { "Denied Camera permission (cam=0)." });
+                                        }
+                                    }
+                                }
+                            }
+                            UiAction::ToggleAppMic(idx) => {
+                                let bin = gui.spotlight_perm_row(idx).map(|(b, _)| {
+                                    let mut arr = [0u8; sex_pdx::app_permissions::MAX_NAME_LEN];
+                                    let len = b.len().min(arr.len());
+                                    arr[..len].copy_from_slice(&b.as_bytes()[..len]);
+                                    (arr, len)
+                                });
+                                if let Some((arr, len)) = bin {
+                                    if let Ok(name) = core::str::from_utf8(&arr[..len]) {
+                                        let next = !gui.app_perms.effective_mic(name);
+                                        if gui.app_perms.set_mic(name, next) {
+                                            save_app_perms(&mut window, &mut m, gui, if next { "Enabled Microphone permission (+mic)." } else { "Denied Microphone permission (mic=0)." });
+                                        }
+                                    }
+                                }
+                            }
                             UiAction::ResetAppNet(idx) => {
                                 let bin = gui.spotlight_perm_row(idx).map(|(b, _)| {
                                     let mut arr = [0u8; sex_pdx::app_permissions::MAX_NAME_LEN];
@@ -1913,12 +1927,13 @@ pub extern "C" fn _start() -> ! {
                                 });
                                 if let Some((arr, len)) = bin {
                                     if let Ok(name) = core::str::from_utf8(&arr[..len]) {
-                                        if gui.app_perms.clear_net(name) {
+                                        let cleared = gui.app_perms.clear_net(name) | gui.app_perms.clear_cam(name) | gui.app_perms.clear_mic(name);
+                                        if cleared {
                                             save_app_perms(
                                                 &mut window,
                                                 &mut m,
                                                 gui,
-                                                "Reset app to built-in Spotlight +net default.",
+                                                "Reset app to built-in Spotlight defaults.",
                                             );
                                         }
                                     }

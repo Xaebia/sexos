@@ -9,6 +9,7 @@
   .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
   .title { font-size: 20px; font-weight: bold; color: #f0f6fc; }
   .badge { padding: 4px 10px; border-radius: 12px; font-size: 12px; background: #21262d; color: #8b949e; }
+  .badge.live { background: #3b1219; color: #ff7b72; border: 1px solid #f85149; }
   .grid { display: flex; gap: 16px; margin-bottom: 16px; }
   .pane { flex: 1; background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 10px; }
   .pane-title { font-size: 12px; color: #8b949e; margin-bottom: 8px; }
@@ -30,7 +31,10 @@
 <div class="wrap">
   <div class="top">
     <div class="title">Kaleidoscope Meet</div>
-    <div id="statusBadge" class="badge">Idle — ready to start loopback or call</div>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <div id="recIndicator" class="badge" style="display:none;">REC ● Camera &amp; Mic Active</div>
+      <div id="statusBadge" class="badge">Idle — ready to start loopback or call</div>
+    </div>
   </div>
 
   <div class="grid">
@@ -76,6 +80,7 @@
 (function() {
   const localVideo = document.getElementById('localVideo');
   const remoteVideo = document.getElementById('remoteVideo');
+  const recIndicator = document.getElementById('recIndicator');
   const badge = document.getElementById('statusBadge');
   const statsOut = document.getElementById('statsOut');
   const chatLog = document.getElementById('chatLog');
@@ -112,11 +117,27 @@
     badge.textContent = text;
   }
 
+  function updateRecIndicator() {
+    const camActive = !!(localStream && localStream.getVideoTracks().some(t => t.readyState === 'live' && t.enabled));
+    const micActive = !!(localStream && localStream.getAudioTracks().some(t => t.readyState === 'live' && t.enabled));
+    if (camActive || micActive) {
+      const parts = [];
+      if (camActive) parts.push('Camera');
+      if (micActive) parts.push('Mic');
+      recIndicator.textContent = 'REC ● ' + parts.join(' & ') + ' Active';
+      recIndicator.className = 'badge live';
+      recIndicator.style.display = 'inline-block';
+    } else {
+      recIndicator.style.display = 'none';
+    }
+  }
+
   async function ensureMedia() {
     if (!localStream) {
       localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
       localVideo.srcObject = localStream;
     }
+    updateRecIndicator();
     return localStream;
   }
 
@@ -174,7 +195,12 @@
       if (statsTimer) clearInterval(statsTimer);
       statsTimer = setInterval(pollStats, 500);
     } catch (err) {
-      setStatus('Error: ' + (err && err.message ? err.message : String(err)));
+      const msg = (err && err.message ? err.message : String(err));
+      const denied = msg.toLowerCase().includes('denied') || (err && err.name === 'NotAllowedError');
+      setStatus(denied
+        ? 'Denied by browser/site or /system/app-permissions.cfg (check Settings > Privacy > Cam & Mic)'
+        : ('Error: ' + msg));
+      updateRecIndicator();
       btnStart.disabled = false;
       btnHangup.disabled = true;
     }
@@ -215,6 +241,7 @@
     btnHangup.disabled = true;
     btnScreen.textContent = 'Share Screen';
     btnScreen.className = '';
+    updateRecIndicator();
     setStatus('Call ended');
   }
 
@@ -226,6 +253,7 @@
     if (localStream) for (const t of localStream.getAudioTracks()) t.enabled = micOn;
     btnMic.textContent = micOn ? 'Mic: On' : 'Mic: Muted';
     btnMic.className = micOn ? '' : 'danger';
+    updateRecIndicator();
   };
 
   btnCam.onclick = () => {
@@ -233,6 +261,7 @@
     if (localStream) for (const t of localStream.getVideoTracks()) t.enabled = camOn;
     btnCam.textContent = camOn ? 'Camera: On' : 'Camera: Off';
     btnCam.className = camOn ? '' : 'danger';
+    updateRecIndicator();
   };
 
   btnAec.onclick = async () => {

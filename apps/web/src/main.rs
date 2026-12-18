@@ -553,6 +553,8 @@ struct Browser {
     extensions: extensions::Extensions,
     /// The camera and microphone pages asked for, and the question card.
     capture: capture::Capture,
+    /// Last `(cam | (mic << 1))` tally bitmask sent to SilkBar / SexDisplay.
+    media_tally: u8,
     /// Pages' WebRTC peer connections: their sockets and codecs.
     rtc: rtc::Rtc,
     /// The camera picture last given to the senders (`capture.seq`).
@@ -1388,6 +1390,9 @@ impl Browser {
             CAPTURING.store(now.0 as u8 | (now.1 as u8) << 1, core::sync::atomic::Ordering::Relaxed);
             now
         };
+        if SERVING.load(core::sync::atomic::Ordering::Relaxed).is_null() {
+            self.sync_media_tally();
+        }
         // A single pane repaints every pixel, including the sidebar and chrome.
         // Split views need the other pane's pixels carried into the back buffer.
         let pane = if self.split_pair().is_some() { self.pane() } else { (0, 0) };
@@ -2632,9 +2637,26 @@ impl Browser {
 
     /// Answers the page, shows the camera in its stream elements, and keeps the
     /// microphone flowing. Returns how soon to come back.
+    fn sync_media_tally(&mut self) {
+        let mask = (self.capture.using.0 as u8) | ((self.capture.using.1 as u8) << 1);
+        if mask != self.media_tally {
+            self.media_tally = mask;
+            #[cfg(target_os = "none")]
+            let _ = sex_pdx::pdx_call(
+                sex_pdx::SLOT_DISPLAY,
+                silkbar_model::OP_SILKBAR_UPDATE,
+                silkbar_model::UpdateKind::SetMediaCapture as u64,
+                mask as u64,
+                0,
+            );
+        }
+    }
+
+    /// Runs the capture devices and delivers frames/answers.
     #[inline(never)]
     fn capture_tick(&mut self) -> Option<u64> {
         let ((fresh, fresh_screen), card, next) = self.capture.tick(sex_pdx::get_ticks());
+        self.sync_media_tally();
         if card { self.frame_dirty = true; }
         let owner = self.doc.get().owner();
         let answers: Vec<String> = self.capture.answers.drain(..).filter(|(o, _)| *o == owner).map(|(_, t)| t).collect();
@@ -4292,7 +4314,7 @@ pub extern "C" fn _start() -> ! {
         fullscreen_clicks: Default::default(), fullscreen_f_down: false, #[cfg(feature = "baseline-jit")] jit_enabled: !given.split_ascii_whitespace().any(|a| a == "--no-jit"), code_cache: alloc::rc::Rc::new(core::cell::RefCell::new(sex_js::CodeCache::new(CODE_CACHE_BYTES))), window, surface, reported_size: (width, height), fonts, page, doc, sheets: Vec::new(), timer: None, timeline: Default::default(), animating: false, canvases: sex_web::canvas::PageCanvases::new(), media: Vec::new(), media_asked: false, watch_runtime: None, media_loads: Vec::new(), fetch_waiting: Vec::new(), fetch_going: Vec::new(), pictures: Default::default(), url: String::new(), history: Vec::new(), scroll: 0, focus: None, editing: None, status: None, buf: Vec::new(), full_redraw: true, jar: Default::default(), storage: Default::default(), jarbox: Default::default(), press_link: None, script_scroll: 0, hover_css: false, post: None, import_map: Vec::new(), view, parent: None, frames: Vec::new(), in_frame: None, frame_dirty: false, referrer_next: None, reader_pending: None, nav_from: None, frames_check: false,
         tabs: Vec::new(), active: 0, forward: Vec::new(), profile: Default::default(), code_store: Default::default(), http_cache: Default::default(), prefetched: Vec::new(), prefetch_going: Vec::new(), suggestions: Vec::new(), chosen: None,
         find: None, find_at: 0, marks: Vec::new(), finding: false, laid_zoom: 100, layout_pacing: Default::default(), stop: false, stop_looked: 0, backlog: Vec::new(), in_tick: false, sockets: Vec::new(), downloads: Vec::new(), download_resumes: Vec::new(), download_failures: Vec::new(), download_events: Vec::new(), download_status: None, web_fonts: Vec::new(),
-        shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new(), autofill: autofill::AutofillManager::new() };
+        shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), media_tally: 0, rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new(), autofill: autofill::AutofillManager::new() };
     b.profile = profile::Profile::load(&mut b.window, wall());
     b.vertical = profile::vertical_tabs(&mut b.window);
     b.view = b.page_view();

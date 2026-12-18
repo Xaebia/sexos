@@ -36,9 +36,17 @@ fn settings_kdbx4_export_opens_in_keepass_and_chastity() {
 
     let kdbx_bytes = encode_kdbx4(&entries, "vault-master-pass", [0x2A; 40]).unwrap();
 
-    // 1. Open with upstream keepass 0.17 parser directly.
+    // 1. Open with upstream keepass 0.17 parser directly and assert standard Argon2id cost (64 MiB, t=3, p=1).
     let db = Database::parse(&kdbx_bytes, DatabaseKey::new().with_password("vault-master-pass"))
         .expect("keepass-rs should open leeloo KDBX4 export");
+    match &db.config.kdf_config {
+        KdfConfig::Argon2id { memory, iterations, parallelism, .. } => {
+            assert_eq!(*memory, 64 * 1024 * 1024);
+            assert_eq!(*iterations, 3);
+            assert_eq!(*parallelism, 1);
+        }
+        other => panic!("expected Argon2id KDF, got {other:?}"),
+    }
     let parsed_entries: Vec<_> = db.iter_all_entries().collect();
     assert_eq!(parsed_entries.len(), 2);
     let gh_raw = parsed_entries.iter().find(|e| e.get_title() == Some("github.com")).unwrap();

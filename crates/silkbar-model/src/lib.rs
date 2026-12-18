@@ -227,7 +227,8 @@ pub struct BellState {
     /// Bit 0: bell_available (1 = Bell responded, 0 = unreachable/timeout).
     /// Bits 1-7: reserved (future: mute indicator, overflow flag, etc.).
     pub flags: u8,
-    _pad: u8,
+    /// Active browser/app live media capture bits (bit 0 = camera, bit 1 = mic).
+    pub media_capture_mask: u8,
 }
 
 /// Phase 1 ABI extension (v4): fields added after BellState.
@@ -451,6 +452,8 @@ pub enum UpdateKind {
     /// Versioned source-bound UTC snapshots; only the exact-metadata receiver
     /// may apply this form. Generic apply_update deliberately rejects it.
     SetCivilClock = 11,
+    /// Active camera/microphone capture mask (`a = bit 0 camera | bit 1 mic`).
+    SetMediaCapture = 12,
 }
 
 /// ABI-stable update message for mutating a `SilkBar` from a PDX caller.
@@ -596,6 +599,11 @@ pub fn apply_update(bar: &mut SilkBar, update: SilkBarUpdate) -> bool {
             bar.phase1.palette_open      = (update.a & 1) != 0;
             bar.phase1.palette_selected  = ((update.a >> 1) & 0xFF) as u8;
             bar.phase1.palette_available = ((update.a >> 9) & 0xFF) as u8;
+            true
+        }
+        12 => {
+            // SetMediaCapture: a = bitmask (bit 0 cam | bit 1 mic)
+            bar.bell_state.media_capture_mask = (update.a & 0x3) as u8;
             true
         }
         _ => false,
@@ -963,7 +971,7 @@ pub const DEFAULT_SILK_BAR: SilkBar = SilkBar {
         total_visible: 0,
         redacted_count: 0,
         flags: 0,
-        _pad: 0,
+        media_capture_mask: 0,
     },
     phase1: SilkBarPhase1Ext {
         active_app_sid: 0,

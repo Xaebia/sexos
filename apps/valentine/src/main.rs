@@ -42,6 +42,7 @@ mod program {
     const STORE: &str = "store.txt";
     const OUTBOX: &str = "outbox.txt";
     const CONTACTS: &str = "contacts.txt";
+    const OAUTH_CLIENTS: &str = "oauth_clients.cfg";
     const OAUTH_TMP: &str = "oauth_tmp.txt";
     const OAUTH_SEALED: &str = "oauth.sealed";
     /// Messages fetched per folder per round; the rest come in later rounds.
@@ -230,26 +231,87 @@ mod program {
         next_check: u64,
     }
 
-    fn entropy48() -> [u8; 48] {
+    /// Real hardware CSPRNG bytes (`RDSEED` preferred, `RDRAND` fallback via inline `asm!`).
+    /// Never falls back to timers/ticks and never uses `_rdrand64_step` intrinsics; fails closed.
+    fn try_entropy48() -> Result<[u8; 48], &'static str> {
         let mut out = [0u8; 48];
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            let rdrand = core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0;
-            for (i, chunk) in out.chunks_mut(8).enumerate() {
-                let mut v = core::arch::x86_64::_rdtsc()
-                    .rotate_left((i as u32) * 11)
-                    ^ sex_pdx::get_ticks().wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                if rdrand {
-                    let mut r = 0u64;
-                    for _ in 0..10 {
-                        if core::arch::x86_64::_rdrand64_step(&mut r) == 1 { break; }
+            let has_rdseed = core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 18) != 0;
+            let has_rdrand = core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0;
+            if !has_rdseed && !has_rdrand {
+                return Err("CPU lacks hardware RNG (RDSEED/RDRAND)");
+            }
+            for chunk in out.chunks_mut(8) {
+                let mut ok_word = false;
+                let mut word = 0u64;
+                for _ in 0..128 {
+                    let ok: u8;
+                    if has_rdseed {
+                        core::arch::asm!(
+                            "rdseed {w}",
+                            "setc {ok}",
+                            w = out(reg) word,
+                            ok = out(reg_byte) ok,
+                            options(nomem, nostack),
+                        );
+                    } else {
+                        core::arch::asm!(
+                            "rdrand {w}",
+                            "setc {ok}",
+                            w = out(reg) word,
+                            ok = out(reg_byte) ok,
+                            options(nomem, nostack),
+                        );
                     }
-                    v ^= r;
+                    if ok != 0 {
+                        ok_word = true;
+                        break;
+                    }
+                    core::ptr::write_volatile(&mut word, 0);
+                    core::hint::spin_loop();
                 }
-                chunk.copy_from_slice(&v.to_le_bytes());
+                if !ok_word {
+                    for b in out.iter_mut() { core::ptr::write_volatile(b, 0); }
+                    return Err("Hardware RNG retry limit reached");
+                }
+                chunk.copy_from_slice(&word.to_le_bytes());
+            }
+            return Ok(out);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        Err("Hardware RNG unavailable on this architecture")
+    }
+
+    fn oauth_client_id_for(provider_id: &str) -> Option<(String, String)> {
+        if let Some(raw) = read_all(OAUTH_CLIENTS, 16 * 1024) {
+            let text = String::from_utf8_lossy(&raw);
+            let mut client_id: Option<String> = None;
+            let mut redirect_mode = String::from(oauth::LOOPBACK_REDIRECT_URI);
+            for line in text.lines() {
+                let line = line.split('#').next().unwrap_or("").trim();
+                let Some((k, v)) = line.split_once('=') else { continue };
+                let (k, v) = (k.trim(), v.trim());
+                if k.eq_ignore_ascii_case(provider_id) && !v.is_empty() {
+                    client_id = Some(v.to_string());
+                } else if (k.eq_ignore_ascii_case("redirect") || k.eq_ignore_ascii_case("redirect_mode"))
+                    && v.eq_ignore_ascii_case("oob")
+                {
+                    redirect_mode = String::from(oauth::OOB_REDIRECT_URI);
+                }
+            }
+            if let Some(cid) = client_id {
+                return Some((cid, redirect_mode));
             }
         }
-        out
+        // Also permit non-secret client_id metadata stored via Keychain entry `oauth.<provider>` note.
+        if let Ok(items) = sex_app::keychain::list() {
+            let want = alloc::format!("oauth.{provider_id}");
+            if let Some(item) = items.into_iter().find(|i| i.name == want && !i.note.trim().is_empty()) {
+                return Some((item.note.trim().to_string(), String::from(oauth::LOOPBACK_REDIRECT_URI)));
+            }
+        }
+        None
     }
 
     fn civil() -> i64 { (sex_pdx::civil_time_ms().unwrap_or(0) / 1000) as i64 }
@@ -624,7 +686,22 @@ mod program {
 
         fn oauth_start(&mut self, a: Account) {
             let provider = oauth::provider_for_email(&a.email).unwrap_or(&oauth::MICROSOFT_OAUTH);
-            let sess = PkceSession::start(provider, &a.email, "http://127.0.0.1:48123/callback", None, entropy48());
+            let Some((client_id, redirect_uri)) = oauth_client_id_for(provider.id) else {
+                self.v.finish_oauth_prompt(
+                    &mut self.app.ui,
+                    false,
+                    &format!("Configure {}=<client_id> in /data/valentine/{} (supports loopback/oob redirect).", provider.id, OAUTH_CLIENTS),
+                );
+                return;
+            };
+            let Ok(entropy) = try_entropy48() else {
+                self.v.finish_oauth_prompt(&mut self.app.ui, false, "Hardware CSPRNG unavailable for OAuth2 PKCE.");
+                return;
+            };
+            let Ok(sess) = PkceSession::try_start(provider, &a.email, &redirect_uri, Some(&client_id), entropy) else {
+                self.v.finish_oauth_prompt(&mut self.app.ui, false, "Invalid OAuth2 client configuration.");
+                return;
+            };
             let auth_url = sess.authorization_url();
             let _ = sex_app::clipboard::copy(&mut self.app.window, &auth_url);
             let _ = launch::run(b"kaleidoscope", auth_url.as_bytes(), false, 0);

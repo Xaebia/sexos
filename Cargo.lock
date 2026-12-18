@@ -14207,6 +14207,7 @@ dependencies = [
  "sex-web",
  "sex-webaudio",
  "sex-youtube",
+ "silkbar-model",
 ]
 
 [[package]]

@@ -1234,6 +1234,8 @@ pub enum UiAction {
     StepRow(usize, bool),
     SetGrant(usize, bool),
     ToggleAppNet(usize),
+    ToggleAppCam(usize),
+    ToggleAppMic(usize),
     ResetAppNet(usize),
     StartPassword,
     CancelPassword,
@@ -2456,10 +2458,26 @@ fn render_privacy(
         draw_sans_bold(buf, w, h, g, x + 174, ry + 12, 86, 11, st_lbl, st_fg);
 
         let toggle_act = UiAction::ToggleAppNet(i);
-        let has_override = net_override.is_some();
+        let has_media = matches!(bin, "kaleidoscope" | "web" | "cabaret");
+        let has_override = net_override.is_some()
+            || (has_media && (gui.app_perms.override_of(bin).and_then(|e| e.cam).is_some() || gui.app_perms.override_of(bin).and_then(|e| e.mic).is_some()));
         let toggle_w = 96;
         let reset_w = 56;
-        let tx = if has_override { x + cw - toggle_w - reset_w - 20 } else { x + cw - toggle_w - 14 };
+        let media_w = if has_media { 98 } else { 0 };
+        let tx = x + cw - toggle_w - (if has_override { reset_w + 6 } else { 0 }) - media_w - 14;
+        if has_media {
+            let cam_on = gui.app_perms.effective_cam(bin);
+            let mic_on = gui.app_perms.effective_mic(bin);
+            let cam_act = UiAction::ToggleAppCam(i);
+            let mic_act = UiAction::ToggleAppMic(i);
+            let cx = tx - 98;
+            draw_candy_button(buf, w, h, cx, ry + 8, 44, 22, 6, if cam_on { ButtonStyle::Active } else { ButtonStyle::Danger }, gui.btn_state(cam_act), pal);
+            draw_sans_sm(buf, w, h, g, cx + 8, ry + 12, 30, b"Cam", pal.text);
+            gui.push_hit(cx, ry + 6, 44, 26, cam_act);
+            draw_candy_button(buf, w, h, cx + 48, ry + 8, 44, 22, 6, if mic_on { ButtonStyle::Active } else { ButtonStyle::Danger }, gui.btn_state(mic_act), pal);
+            draw_sans_sm(buf, w, h, g, cx + 58, ry + 12, 30, b"Mic", pal.text);
+            gui.push_hit(cx + 48, ry + 6, 44, 26, mic_act);
+        }
         let (btn_style, btn_lbl): (ButtonStyle, &[u8]) = if eff_net {
             (ButtonStyle::Active, b"Disable +net")
         } else {

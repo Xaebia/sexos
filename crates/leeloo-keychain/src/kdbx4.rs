@@ -84,8 +84,8 @@ const MAX_AES_KDF_ROUNDS: u64 = 20_000_000;
 const MAX_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 const HMAC_BLOCK_SIZE: usize = 1024 * 1024;
 
-// Export Argon2id parameters: 4 MiB, 3 passes, 1 lane (fits SexOS app heap while remaining standard Argon2id).
-const EXPORT_ARGON2_MEM_BYTES: u64 = 4 * 1024 * 1024;
+// Export Argon2id parameters: 64 MiB, 3 passes, 1 lane (KeePassXC standard Argon2id).
+const EXPORT_ARGON2_MEM_BYTES: u64 = 64 * 1024 * 1024;
 const EXPORT_ARGON2_ITERS: u64 = 3;
 const EXPORT_ARGON2_PAR: u32 = 1;
 
