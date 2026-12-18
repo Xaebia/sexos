@@ -9,7 +9,7 @@ What SexOS drives today, device by device, and what real machines have shown. Tw
 
 Any device not named below falls under the class rules at the end. To add a device, add its row to `crates/sex-hwdb`; to write its driver, start from the driver SDK (`docs/sdk/DRIVER_SDK.md`).
 
-96 named devices, 50 of them working on master. 0 real machines reported.
+104 named devices, 58 of them working on master. 0 real machines reported.
 
 ## Support levels
 
@@ -53,6 +53,10 @@ No real-machine report yet. The first will come from the Alienware x17 R1 (`docs
 | Device | PCI id | Support | Seen on |
 |---|---|---|---|
 | AMD/ATI Radeon 8060S / 8050S (Strix Halo, RDNA 3.5) | `1002:1586` | firmware |  |
+| Intel Intel Arc Graphics 130V/140V (Lunar Lake, Xe2) | `8086:64a0` | firmware |  |
+| Intel Intel Arc Graphics 130V/140V (Lunar Lake, Xe2) | `8086:64b0` | firmware |  |
+| Intel Intel Graphics (Arrow Lake) | `8086:7d51` | firmware |  |
+| Intel Intel Graphics (Arrow Lake) | `8086:7d67` | firmware |  |
 | Intel Iris Xe Graphics (Tiger Lake GT2) | `8086:9a49` | firmware |  |
 | Intel UHD Graphics (Tiger Lake-H GT1) | `8086:9a60` | firmware |  |
 | Intel UHD Graphics (Tiger Lake-H) | `8086:9a68` | firmware |  |
@@ -104,7 +108,7 @@ No real-machine report yet. The first will come from the Alienware x17 R1 (`docs
 | Realtek RTL8111/8168 Gigabit | `10ec:8168` | driven |  |
 | Realtek RTL8125 2.5GbE | `10ec:8125` | driven |  |
 | Realtek RTL8139 Fast Ethernet | `10ec:8139` | none |  |
-| Realtek Realtek RTL8852CE Wi-Fi 6E | `10ec:c852` | planned |  |
+| Realtek Realtek RTL8852CE Wi-Fi 6E | `10ec:c852` | in_progress |  |
 | Unknown vendor MediaTek MT7922 Wi-Fi 6E | `0b48:7922` | in_progress |  |
 | virtio network device | `1af4:1041` | driven |  |
 | virtio network device (legacy) | `1af4:1000` | planned |  |
@@ -113,9 +117,11 @@ No real-machine report yet. The first will come from the Alienware x17 R1 (`docs
 
 | Device | PCI id | Support | Seen on |
 |---|---|---|---|
-| AMD AMD Audio Coprocessor (ACP, built-in mics) | `1022:15e2` | planned |  |
+| AMD AMD Audio Coprocessor (ACP, built-in mics) | `1022:15e2` | in_progress |  |
 | AMD/ATI Radeon HD Audio (HDMI/DP, Strix Halo) | `1002:1640` | planned |  |
+| Intel Arrow Lake HD Audio (cAVS/SST) | `8086:7728` | driven |  |
 | Intel ICH9 HD Audio (QEMU) | `8086:293e` | driven |  |
+| Intel Lunar Lake HD Audio (cAVS/ACE2) | `8086:a828` | driven |  |
 | Intel Tiger Lake-H HD Audio (cAVS) | `8086:43c8` | driven |  |
 | Intel Tiger Lake-LP HD Audio (cAVS) | `8086:a0c8` | driven |  |
 | NVIDIA GA102 HD Audio (HDMI/DP) | `10de:1aef` | planned |  |
@@ -155,7 +161,9 @@ No real-machine report yet. The first will come from the Alienware x17 R1 (`docs
 
 | Device | PCI id | Support | Seen on |
 |---|---|---|---|
+| AMD AMD Family 1Ah Data Fabric (Strix Halo) | `1022:1122` | platform |  |
 | AMD AMD Platform Security Processor (CCP/ASP) | `1022:17e0` | platform |  |
+| AMD AMD Strix Halo Root Complex (NBIO 7.11) | `1022:1507` | platform |  |
 | Intel ICH9 LPC bridge (QEMU) | `8086:2918` | platform |  |
 | Intel ICH9 SMBus (QEMU) | `8086:2930` | platform |  |
 | Intel Q35 host bridge (QEMU) | `8086:29c0` | platform |  |

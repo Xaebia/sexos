@@ -391,6 +391,86 @@
    "vendor_name": "Intel"
   },
   {
+   "device": "7d51",
+   "group": "Intel Arrow Lake / Lunar Lake platforms (Core Ultra Series 2)",
+   "model": "Intel Graphics (Arrow Lake)",
+   "seen": [],
+   "service": "Display",
+   "support": "Firmware",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "7d67",
+   "group": "Intel Arrow Lake / Lunar Lake platforms (Core Ultra Series 2)",
+   "model": "Intel Graphics (Arrow Lake)",
+   "seen": [],
+   "service": "Display",
+   "support": "Firmware",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "64a0",
+   "group": "Intel Arrow Lake / Lunar Lake platforms (Core Ultra Series 2)",
+   "model": "Intel Arc Graphics 130V/140V (Lunar Lake, Xe2)",
+   "seen": [],
+   "service": "Display",
+   "support": "Firmware",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "64b0",
+   "group": "Intel Arrow Lake / Lunar Lake platforms (Core Ultra Series 2)",
+   "model": "Intel Arc Graphics 130V/140V (Lunar Lake, Xe2)",
+   "seen": [],
+   "service": "Display",
+   "support": "Firmware",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "7728",
+   "group": "Intel Arrow Lake / Lunar Lake platforms (Core Ultra Series 2)",
+   "model": "Arrow Lake HD Audio (cAVS/SST)",
+   "seen": [],
+   "service": "Bell",
+   "support": "Driven",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "a828",
+   "group": "Intel Arrow Lake / Lunar Lake platforms (Core Ultra Series 2)",
+   "model": "Lunar Lake HD Audio (cAVS/ACE2)",
+   "seen": [],
+   "service": "Bell",
+   "support": "Driven",
+   "vendor": "8086",
+   "vendor_name": "Intel"
+  },
+  {
+   "device": "1507",
+   "group": "Linux `lspci -nn` reports of Strix Halo machines; a SexOS census on the A14 confirms them",
+   "model": "AMD Strix Halo Root Complex (NBIO 7.11)",
+   "seen": [],
+   "service": "Kernel",
+   "support": "Platform",
+   "vendor": "1022",
+   "vendor_name": "AMD"
+  },
+  {
+   "device": "1122",
+   "group": "Linux `lspci -nn` reports of Strix Halo machines; a SexOS census on the A14 confirms them",
+   "model": "AMD Family 1Ah Data Fabric (Strix Halo)",
+   "seen": [],
+   "service": "Kernel",
+   "support": "Platform",
+   "vendor": "1022",
+   "vendor_name": "AMD"
+  },
+  {
    "device": "1586",
    "group": "Linux `lspci -nn` reports of Strix Halo machines; a SexOS census on the A14 confirms them",
    "model": "Radeon 8060S / 8050S (Strix Halo, RDNA 3.5)",
@@ -416,7 +496,7 @@
    "model": "AMD Audio Coprocessor (ACP, built-in mics)",
    "seen": [],
    "service": "Bell",
-   "support": "Planned",
+   "support": "InProgress",
    "vendor": "1022",
    "vendor_name": "AMD"
   },
