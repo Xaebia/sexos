@@ -17,6 +17,7 @@ use rustls_pki_types::{alg_id, AlgorithmIdentifier, InvalidSignature, ServerName
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
 mod provider;
+pub mod quic;
 mod x25519;
 pub use crate::Failure;
 /// Plaintext either way, and encrypted bytes waiting to go out, are held to this much.
@@ -138,6 +139,58 @@ fn with_gate_root(hex: &str) -> &'static [rustls_pki_types::TrustAnchor<'static>
 static TEST_ROOTS: std::sync::Mutex<Vec<rustls_pki_types::TrustAnchor<'static>>> = std::sync::Mutex::new(Vec::new());
 #[cfg(test)]
 fn roots() -> &'static [rustls_pki_types::TrustAnchor<'static>] { std::boxed::Box::leak(TEST_ROOTS.lock().unwrap().clone().into_boxed_slice()) }
+
+pub(super) fn verify_quic_server_cert(
+    host: &str,
+    seconds: u32,
+    chain: &[&[u8]],
+) -> Result<(), &'static str> {
+    let leaf = chain.first().ok_or("empty certificate chain")?;
+    let leaf_der = rustls_pki_types::CertificateDer::from(*leaf);
+    let end = webpki::EndEntityCert::try_from(&leaf_der).map_err(|_| "invalid leaf certificate")?;
+    let intermediates: Vec<rustls_pki_types::CertificateDer<'_>> = chain[1..]
+        .iter()
+        .map(|d| rustls_pki_types::CertificateDer::from(*d))
+        .collect();
+    let now = UnixTime::since_unix_epoch(core::time::Duration::from_secs(seconds as u64));
+    end.verify_for_usage(
+        ALGORITHMS,
+        roots(),
+        &intermediates,
+        now,
+        webpki::KeyUsage::server_auth(),
+        None,
+        None,
+    )
+    .map_err(|_| "certificate chain verification failed")?;
+    let sni = ServerName::try_from(host).map_err(|_| "invalid server name")?;
+    end.verify_is_valid_for_subject_name(&sni)
+        .map_err(|_| "certificate hostname mismatch")?;
+    Ok(())
+}
+
+pub(super) fn verify_quic_cert_verify(
+    leaf_der: &[u8],
+    scheme: u16,
+    signed_data: &[u8],
+    signature: &[u8],
+) -> Result<(), &'static str> {
+    let cert_der = rustls_pki_types::CertificateDer::from(leaf_der);
+    let end = webpki::EndEntityCert::try_from(&cert_der).map_err(|_| "invalid leaf cert")?;
+    let alg: &dyn SignatureVerificationAlgorithm = match scheme {
+        0x0403 => &P256Sha256,
+        0x0503 => &P384Sha384,
+        0x0804 => &RsaPssSha256,
+        0x0805 => &RsaPssSha384,
+        0x0806 => &RsaPssSha512,
+        0x0401 => &RsaPkcs1Sha256,
+        0x0501 => &RsaPkcs1Sha384,
+        0x0601 => &RsaPkcs1Sha512,
+        _ => return Err("unsupported CertificateVerify signature scheme"),
+    };
+    end.verify_signature(alg, signed_data, signature)
+        .map_err(|_| "CertificateVerify signature mismatch")
+}
 
 /// Certificates are checked at the time the service read when the session started.
 /// Backed by an `AtomicU32` so `Arc<ClientConfig>` can be shared and reused across
