@@ -8,6 +8,8 @@ on:
     branches-ignore: [master]
     paths:
     - 'ports/jsc/**'
+    - 'crates/sex-libc/**'
+    - 'scripts/build_sysroot.sh'
     - '.github/workflows/jsc.yml'
   workflow_dispatch:
 
