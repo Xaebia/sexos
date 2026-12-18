@@ -148,6 +148,8 @@ mod nvk_submit;
 mod nvk_v3_fixture;
 #[cfg(any(feature = "diagnostic-nvk-program-channels", feature = "nvk-program-service"))]
 mod program_channel;
+#[cfg(feature = "organza-service")]
+mod organza_service;
 #[cfg(any(feature = "gpu-clean-release", feature = "nvk-program-service", feature = "nvk-resource-v2-plan", feature = "diagnostic-vram-alloc", feature = "diagnostic-vram-memlist", feature = "diagnostic-gsp-reload", feature = "diagnostic-sysmem-copy", feature = "diagnostic-compute-admission", feature = "diagnostic-compute-gr-child", feature = "diagnostic-compute-gr-fresh-c56f", feature = "diagnostic-hdmi-prepare", feature = "diagnostic-hdmi-scdc-readback", feature = "diagnostic-hdmi-i2c-402c-ports", feature = "diagnostic-hdmi-i2c-402c-read"))]
 mod vtd_guard;
 #[cfg(any(feature = "diagnostic-gsp-reload", feature = "diagnostic-copy-gsp-unload", feature = "gpu-clean-release"))]
@@ -1406,12 +1408,17 @@ fn release_when_asked(
             .ok();
             #[cfg(not(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels"))))]
             let _ = (info, vendor, product, bars, runtime_dma);
+            // Organza on the internal lane, with DMA the lanes left over.
+            #[cfg(feature = "organza-service")]
+            let mut organza = nvk_rt.as_deref_mut().and_then(|rt| organza_service::Organza::start(rt, &mut session, bar0));
             let request = serve_until_release(
                 &mut session,
                 bar0,
                 hotplug,
                 #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
                 nvk_rt.as_deref_mut(),
+                #[cfg(feature = "organza-service")]
+                organza.as_mut(),
             );
             #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
             if let Some(mut rt) = nvk_rt {
@@ -1438,6 +1445,8 @@ fn serve_until_release(
     hotplug: &mut [HdmiHotplug],
     #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
     mut nvk_rt: Option<&mut program_channel::LiveNvkV3<'static>>,
+    #[cfg(feature = "organza-service")]
+    mut organza: Option<&mut organza_service::Organza>,
 ) -> sex_pdx::PdxMessage {
     log!("[nvidia.release] ready holds=0");
     // Same idle work as serve_rm_events (HDMI hot-plug reports included):
@@ -1447,6 +1456,11 @@ fn serve_until_release(
     let mut last_clients = 0u8;
     loop {
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
+            // Display's frames for Organza (OP_FRAME / OP_FORGET).
+            #[cfg(feature = "organza-service")]
+            if let (Some(o), Some(rt)) = (organza.as_deref_mut(), nvk_rt.as_deref_mut()) {
+                if o.handle(session, bar0, &mut rt.clock, &m) { continue; }
+            }
             if m.type_id == sex_pdx::power::OP_DEVICE_SLEEP && m.caller_pd == 0 {
                 let asleep = m.arg0 == 1;
                 #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]

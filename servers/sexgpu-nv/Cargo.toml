@@ -6,6 +6,7 @@ license = "GPL-3.0-only"
 description = "sexgpu-nv: SexOS's native NVIDIA GPU service (GSP-RM boot on Ampere/Ada)"
 
 [dependencies]
+organza = { path = "../../crates/organza", optional = true }
 sex-pdx = { path = "../../crates/sex-pdx" }
 sex-gpu-nv = { path = "../../crates/sex-gpu-nv" }
 sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
@@ -14,7 +15,7 @@ linked_list_allocator = "0.10.5"
 [features]
 # Hybrid graphics + default NVK v3 GPU service: every default NVIDIA build
 # serves NVK v3 programs and gives the RTX back live on RELEASE_OP.
-default = ["gpu-clean-release", "nvk-program-service"]
+default = ["gpu-clean-release", "nvk-program-service", "organza-service"]
 diagnostic-boot-vtd-samples = []
 diagnostic-ga104-flush-page = []
 diagnostic-gsp-empty-start = ["diagnostic-boot-vtd-samples"]
@@ -105,6 +106,9 @@ diagnostic-nvk-program-irq = ["diagnostic-nvk-program-channels"]
 # Production NVK v3 service integrated into gpu-clean-release / serve_until_release.
 # (The standalone two-program proof remains opt-in under `diagnostic-nvk-program-channels`.)
 nvk-program-service = ["diagnostic-ga104-flush-page"]
+# Organza (Display's GPU compositor) on the internal NVK lane (lane 3), driven by
+# the service's own session: self-test at start, then Display's frames.
+organza-service = ["nvk-program-service", "dep:organza"]
 diagnostic-compute-gr-mesa-add-one = ["diagnostic-compute-gr-fresh-token"]
 diagnostic-compute-gr-vram-add-one = ["diagnostic-compute-gr-fresh-token"]
 nvk-submit-service = ["diagnostic-compute-gr-mesa-add-one"]
