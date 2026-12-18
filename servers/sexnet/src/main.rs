@@ -57,7 +57,7 @@ fn new_engine(config:sex_pdx::network_config::Config,mac:[u8;6],seed:u64)->sex_n
 fn network_owner(caller:u32)->Option<jobs::Identity>{
     if restricted::denied(caller){return None;}
     use sex_pdx::app_lifecycle as a;
-    for slot in a::SLOTS{
+    for slot in sex_pdx::program_rows::NET_SLOTS{
         let Ok(c)=a::catalog(slot)else{continue;};
         if c.target_pd==caller&&caller!=0&&c.task_id!=0&&a::info(slot)==Err(a::LIVE){
             return Some(jobs::Identity{pd:caller,task:c.task_id});
