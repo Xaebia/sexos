@@ -221,6 +221,9 @@ pub struct Setup {
     pub done: [bool; 8],
     /// A password was set during this setup.
     pub has_password: bool,
+    /// True when an account, lock password, passkey, or encrypted `/home` already exists on disk;
+    /// skips login & home-lock setup steps completely and never overwrites them.
+    pub existing_account: bool,
 }
 
 /// What finishing a step asks Settings to do.
@@ -304,6 +307,33 @@ impl Setup {
             problem: Needs::Nothing,
             done: [false; 8],
             has_password: false,
+            existing_account: false,
+        }
+    }
+
+    /// Records whether an account, lock password, phone passkey, or encrypted `/home`
+    /// already exists on disk. When true, login and home-lock setup are skipped completely.
+    pub fn mark_existing_account(
+        &mut self,
+        has_account: bool,
+        has_password: bool,
+        has_phone: bool,
+        home_state: u32,
+    ) {
+        self.has_password = has_password;
+        self.home_state = home_state;
+        self.has_encrypted_home = home_state != 0;
+        if home_state != 0 {
+            self.encrypt_home = true;
+        }
+        self.existing_account = has_account || has_password || has_phone || home_state != 0;
+        if self.existing_account {
+            self.done[5] = true;
+            wipe(&mut self.password, &mut self.password_len);
+            wipe(&mut self.confirm, &mut self.confirm_len);
+            if self.step == Step::Account {
+                self.step = Step::Display;
+            }
         }
     }
 
@@ -377,7 +407,13 @@ impl Setup {
     /// 1-based step progress `(current, total)` for the progress bar.
     pub fn progress(&self) -> (usize, usize) {
         let idx = self.index();
-        ((idx + 1).min(STEPS.len()), STEPS.len())
+        if self.existing_account {
+            let adj = if idx > 5 { idx.saturating_sub(1) } else { idx };
+            let total = STEPS.len() - 1;
+            ((adj + 1).min(total), total)
+        } else {
+            ((idx + 1).min(STEPS.len()), STEPS.len())
+        }
     }
 
     /// The time zone marked "Suggested": the picked language's usual one.
@@ -418,6 +454,7 @@ impl Setup {
             Step::Language if self.language.is_none() => Needs::Language,
             Step::Wifi if self.wifi_pass_len > 0 && self.wifi_pass_len < HOME_PASSWORD_MIN => Needs::WifiPassShort,
             Step::Zone if self.zones().next().is_none() => Needs::Zone,
+            Step::Account if self.existing_account => Needs::Nothing,
             Step::Account if self.encrypt_home && self.home_state == 0 && self.password_len == 0 => {
                 Needs::PasswordRequired
             }
@@ -696,6 +733,9 @@ impl Setup {
 
     /// The rail: jump back to a step already answered.
     pub fn goto(&mut self, index: usize) {
+        if self.existing_account && index == 5 {
+            return;
+        }
         if index < STEPS.len() && (index < self.index() || self.done[index]) {
             self.step = STEPS[index].0;
             self.problem = Needs::Nothing;
@@ -767,7 +807,7 @@ impl Setup {
             Step::Wifi => Step::Layout,
             Step::Zone => Step::Wifi,
             Step::Account => Step::Zone,
-            Step::Display => Step::Account,
+            Step::Display => if self.existing_account { Step::Zone } else { Step::Account },
             Step::Install => Step::Display,
             s => s,
         };
@@ -845,7 +885,7 @@ impl Setup {
                 Out::Nothing
             }
             Step::Zone => {
-                self.step = Step::Account;
+                self.step = if self.existing_account { Step::Display } else { Step::Account };
                 Out::Values([
                     (id::ZONE, self.zone as i32),
                     (id::NTP, if self.ntp_auto { 1 } else { 0 }),
@@ -854,6 +894,13 @@ impl Setup {
                     (0, 0),
                     (0, 0),
                 ])
+            }
+            Step::Account if self.existing_account => {
+                self.step = Step::Display;
+                wipe(&mut self.password, &mut self.password_len);
+                wipe(&mut self.confirm, &mut self.confirm_len);
+                self.field = Field::Name;
+                Out::Nothing
             }
             Step::Account => {
                 let (password, password_len) = (self.password, self.password_len);
@@ -1173,5 +1220,34 @@ mod tests {
         assert_eq!(s.home_mib, 2048);
         assert_eq!(s.home_state, 2);
         assert!(s.has_encrypted_home);
+    }
+
+    #[test]
+    fn existing_account_or_passkey_skips_login_and_home_lock_steps() {
+        for (has_account, has_password, has_phone, home_state) in [
+            (true, false, false, 0),
+            (false, true, false, 0),
+            (false, false, true, 0),
+            (false, false, false, 1),
+        ] {
+            let mut s = Setup::new();
+            s.mark_existing_account(has_account, has_password, has_phone, home_state);
+            assert!(s.existing_account);
+            s.step = Step::Zone;
+            assert!(matches!(s.next(), Out::Values([(id::ZONE, _), ..])));
+            assert_eq!(s.step, Step::Display);
+            assert_eq!(s.progress(), (6, 7));
+
+            // Back skips Account too; goto(5) cannot land on Account.
+            s.back();
+            assert_eq!(s.step, Step::Zone);
+            s.goto(5);
+            assert_eq!(s.step, Step::Zone);
+
+            // Defensive guard: even if forced onto Step::Account, next() never emits Out::Account.
+            s.step = Step::Account;
+            assert!(matches!(s.next(), Out::Nothing));
+            assert_eq!(s.step, Step::Display);
+        }
     }
 }

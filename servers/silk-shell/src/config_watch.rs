@@ -17,7 +17,7 @@ const POLL_TICKS: u64 = 500;
 const QUEUE: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Asked { Nothing, Generation, Next, Set, Program, Present }
+enum Asked { Nothing, Generation, Next, Set, Program, Present, BootEvidence }
 /// Program rows whose program the Shell still has to ask Files about.
 const ROWS: usize = 8;
 
@@ -63,6 +63,10 @@ struct Watch {
     present_owed: u8,
     /// Launcher entries whose program Files said this machine lacks.
     absent: u64,
+    /// Disk evidence flags (`sex_pdx::config::evidence`) collected on first boot walk.
+    boot_evidence: i32,
+    /// True while the initial `BOOT_EVIDENCE` query is still owed.
+    evidence_owed: bool,
 }
 
 static mut WATCH: Watch = Watch {
@@ -70,6 +74,7 @@ static mut WATCH: Watch = Watch {
     queue: [(0, 0); QUEUE], queued: 0, look_owed: false, motion_owed: false, scale_target: None, scale_prev: 0,
     zone_owed: false, volume_owed: false, mute_owed: false, time_owed: false, pointer_owed: false, pointer_at: 0,
     gpu_owed: false, walked: false, rows: [0; ROWS], row_count: 0, present_owed: 0, absent: 0,
+    boot_evidence: 0, evidence_owed: false,
 };
 
 fn watch() -> &'static mut Watch { unsafe { &mut *core::ptr::addr_of_mut!(WATCH) } }
@@ -99,6 +104,8 @@ pub fn on_display_scale_applied(applied: u32) {
 }
 /// True once the Shell holds the person's settings (the first walk ended).
 pub fn current() -> bool { watch().walked }
+/// Disk evidence flags (`sex_pdx::config::evidence`) collected on boot.
+pub fn boot_evidence() -> i32 { watch().boot_evidence }
 /// True when the set `key` holds item `index`.
 pub fn holds(key: u16, index: usize) -> bool { watch().copy.holds(key, index) }
 /// A program row now runs something new: ask Files which program (`program_notify`).
@@ -144,6 +151,10 @@ pub fn poll() {
         ask(w, Asked::Set, c::SET, key, value as u32 as u64);
         return;
     }
+    if w.evidence_owed {
+        ask(w, Asked::BootEvidence, c::BOOT_EVIDENCE, 0, 0);
+        return;
+    }
     if w.row_count > 0 {
         let row = w.rows[0];
         ask(w, Asked::Program, c::PROGRAM, row as u16, 0);
@@ -183,29 +194,43 @@ pub fn receive(msg: &sex_pdx::PdxMessage) -> bool {
                 // A walk from the start (the first, or Files restarted): the keyboard
                 // settings hold even where none changed from their defaults.
                 if w.seen == Some(0) { keyboard(w); give_pointer(w); }
+                if !w.walked {
+                    w.evidence_owed = true;
+                    ask(w, Asked::BootEvidence, c::BOOT_EVIDENCE, 0, 0);
+                } else {
+                    w.seen = Some(w.target);
+                    sex_pdx::serial_record!("[shell.config.current] generation={}", w.target);
+                }
+            }
+        }
+        Asked::BootEvidence => {
+            w.evidence_owed = false;
+            if r.status == c::OK {
+                w.boot_evidence = r.value;
+            }
+            if !w.walked {
                 // The first walk: Display may hold another theme than the
                 // person's (the Shell restarted), so show the look once.
-                if !w.walked {
-                    w.look_owed = true;
-                    // Once per start, with the desktop up: the memory still free, for the
-                    // editions' memory report (scripts/ram_sizes_gate.py).
-                    sex_pdx::serial_record!("[shell.desktop.memory] free_pages={}", sex_pdx::system_stats::overview().map_or(0, |o| o.free_pages));
-                    if w.copy.value(id::ANIMATIONS) == 0 { w.motion_owed = true; }
-                    if w.copy.value(id::REFRESH_RATE) != 0 {
-                        crate::animations::set_refresh_choice(w.copy.value(id::REFRESH_RATE));
-                        w.motion_owed = true;
-                    }
-                    if w.copy.value(id::GPU_MODE) != 0 { give_gpu_mode(w); }
-                    if w.copy.value(id::MUTE) != 0 { w.mute_owed = true; }
-                    if w.copy.value(id::SCALE) != 0 { request_scale(w); }
-                    if w.copy.value(id::SILKBAR_AUTOHIDE) != 0 {
-                        unsafe { crate::set_silkbar_autohide(true); }
-                    }
+                w.look_owed = true;
+                // Once per start, with the desktop up: the memory still free, for the
+                // editions' memory report (scripts/ram_sizes_gate.py).
+                sex_pdx::serial_record!("[shell.desktop.memory] free_pages={}", sex_pdx::system_stats::overview().map_or(0, |o| o.free_pages));
+                if w.copy.value(id::ANIMATIONS) == 0 { w.motion_owed = true; }
+                if w.copy.value(id::REFRESH_RATE) != 0 {
+                    crate::animations::set_refresh_choice(w.copy.value(id::REFRESH_RATE));
+                    w.motion_owed = true;
                 }
-                w.seen = Some(w.target);
-                w.walked = true;
-                sex_pdx::serial_record!("[shell.config.current] generation={}", w.target);
+                if w.copy.value(id::GPU_MODE) != 0 { give_gpu_mode(w); }
+                if w.copy.value(id::MUTE) != 0 { w.mute_owed = true; }
+                if w.copy.value(id::SCALE) != 0 { request_scale(w); }
+                if w.copy.value(id::SILKBAR_AUTOHIDE) != 0 {
+                    unsafe { crate::set_silkbar_autohide(true); }
+                }
             }
+            w.seen = Some(w.target);
+            w.walked = true;
+            sex_pdx::serial_record!("[shell.boot.evidence] flags={:#x}", w.boot_evidence);
+            sex_pdx::serial_record!("[shell.config.current] generation={}", w.target);
         }
         Asked::Program => {
             if w.row_count > 0 && w.rows[0] as u16 == r.key { w.rows.copy_within(1..w.row_count, 0); w.row_count -= 1; }

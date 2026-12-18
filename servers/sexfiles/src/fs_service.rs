@@ -2695,6 +2695,13 @@ pub fn read_own(path: &[u8], out: &mut [u8]) -> Option<usize> {
     }
     Some(n)
 }
+/// Whether Files' own path `path` exists (file or folder), bringing up the disk if needed.
+pub fn own_path_exists(path: &[u8]) -> bool {
+    let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
+    if matches!(state, State::Untried) { *state = bring_up(); }
+    let State::Ready(fs) = state else { return false };
+    fs.open(path).is_ok()
+}
 /// Replaces Files' own file `path` (its folder is made if missing) and commits at once.
 pub fn replace_own(path: &[u8], data: &[u8]) -> bool {
     let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };

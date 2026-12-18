@@ -64,16 +64,19 @@ pub const fn should_suppress_for_oobe(
 }
 
 /// Effective `startup.programs` mask considering OOBE clutter suppression.
+/// Essential remote/session connectivity (`DEFAULT_STARTUP_MASK`, i.e. `tether` and
+/// `spindle`) is NEVER held behind OOBE; only extra user clutter is suppressed.
 pub const fn effective_boot_mask_with_oobe(
     raw_mask: i32,
     customized: bool,
     quiet_desktop: bool,
     oobe_blocking: bool,
 ) -> i32 {
+    let base = effective_boot_mask(raw_mask, customized, quiet_desktop);
     if oobe_blocking {
-        0
+        base & sex_config::DEFAULT_STARTUP_MASK
     } else {
-        effective_boot_mask(raw_mask, customized, quiet_desktop)
+        base
     }
 }
 
@@ -165,7 +168,7 @@ unsafe fn build_plan(mask: i32) -> Vec<String> {
 /// From the main loop.
 pub unsafe fn poll() {
     let oobe_blocking = crate::boot_windows::oobe_blocking();
-    if DONE || !crate::config_watch::current() || crate::lock::locked() || oobe_blocking || crate::boot_windows::spindle_pending() {
+    if DONE || !crate::config_watch::current() || crate::lock::locked() || crate::boot_windows::spindle_pending() {
         return;
     }
     if sex_pdx::crash_log::restarts() > 0 {
@@ -294,26 +297,32 @@ mod tests {
     }
 
     #[test]
-    fn first_boot_oobe_triggers_only_when_setup_pending_and_suppresses_clutter() {
+    fn first_boot_oobe_triggers_only_when_setup_pending_and_never_holds_tether() {
         let cfg = Config::new();
         assert_eq!(cfg.value(id::SETUP_DONE), 0);
         assert_eq!(cfg.value(id::SETUP_LATER), 0);
+        let mesh_bit = 1 << sex_config::program_index(b"mesh").unwrap();
 
-        // First boot on quiet desktop: OOBE auto-launches and suppresses background startup apps.
+        // First boot on quiet desktop: OOBE auto-launches, keeps tether/spindle enabled,
+        // and suppresses non-essential extra startup clutter (e.g. mesh).
         assert!(should_suppress_for_oobe(0, 0, true, 0));
-        assert_eq!(
-            effective_boot_mask_with_oobe(cfg.value(id::STARTUP), false, true, true),
-            0
+        let during_oobe = effective_boot_mask_with_oobe(
+            cfg.value(id::STARTUP) | mesh_bit,
+            true,
+            true,
+            true,
         );
+        assert_eq!(during_oobe, DEFAULT_STARTUP_MASK);
+        assert_eq!(collect(during_oobe, true), vec!["tether"]);
 
         // Once user completes setup (SETUP_DONE = 1) or clicks "Set Up Later" (SETUP_LATER = 1),
-        // OOBE suppression clears and normal startup apps (tether) are released.
+        // extra startup apps are released too.
         assert!(!should_suppress_for_oobe(1, 0, true, 0));
         assert!(!should_suppress_for_oobe(0, 1, true, 0));
         assert!(!should_suppress_for_oobe(1, 1, true, 0));
         assert_eq!(
-            effective_boot_mask_with_oobe(cfg.value(id::STARTUP), false, true, false),
-            DEFAULT_STARTUP_MASK
+            effective_boot_mask_with_oobe(cfg.value(id::STARTUP) | mesh_bit, true, true, false),
+            DEFAULT_STARTUP_MASK | mesh_bit
         );
 
         // Crash-restarted shell or non-quiet proof VM never auto-launches/blocks OOBE.

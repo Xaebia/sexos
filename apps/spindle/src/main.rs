@@ -116,6 +116,7 @@ mod sweep_command;
 mod power_command;
 mod score_command;
 mod play_command;
+mod setup_command;
 static mut HISTORY_STATUS:sex_pdx::spindle_status::Publisher=sex_pdx::spindle_status::Publisher::new(0,0);
 static mut HISTORY_IO:history_persistence::Client=history_persistence::Client::new();
 
@@ -867,6 +868,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
         b"boot-reconnect"=>{unsafe{(*core::ptr::addr_of_mut!(autoconf::AUTOCONF)).trigger_reconnect(sb);}true},
         b"hotswap"=>{tether_command::hotswap_command(args,sb);true},
         b"play"=>{unsafe{play_command::PLAY.command(args,sb);}true},
+        b"setup"=>{unsafe{(*core::ptr::addr_of_mut!(setup_command::SETUP)).start(args,sb);}true},
         b"sweep"=>{sweep_command::command(args,sb);true},
         b"power"=>{power_command::power_command(sb);true},
         b"score"=>{score_command::command(args,sb);true},
@@ -922,6 +924,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             sb.push(b"  hw [all|TEXT|save [PATH]]  hardware report from the boot log; save writes it to a file");
             sb.push(b"  hw record [PATH|off]  rewrite the hardware report every 30 s (two files in turn)");
             sb.push(b"  tether HOST[:PORT]|find|off|sweep  stream Spindle to tether_host.py (find: search the LAN) or run Wi-Fi sweep");
+            sb.push(b"  setup [later|status]  defer first-boot setup (setup.later=1) or check setup status");
             sb.push(b"  sweep sched|ipc|nvme|all  real-hardware syscall, IPC v2, and NVMe read benchmarks");
             sb.push(b"  power | profile [NAME] | fan  ACPI sensors, AWCC fan RPMs, and thermal profiles");
             sb.push(b"  score [boot|mem|idle|power|launch NAME TAG]  numbers for the x17 vs Linux scoreboard");
@@ -2975,6 +2978,7 @@ pub extern "C" fn _start() -> ! {
         if msg.type_id==1&&msg.caller_pd==11&&unsafe{autoconf::AUTOCONF.receive(msg.arg0,sb)}{if sb.total_lines!=capture_lines{unsafe{content_render(&line,sb);}}continue;}
         if msg.type_id==1&&msg.caller_pd==11&&unsafe{play_command::PLAY.receive(msg.arg0,sb)}{unsafe{content_render(&line,sb);}continue;}
         if msg.type_id==1&&msg.caller_pd==11&&unsafe{fs_commands::FS.receive(msg.arg0,sb)}{unsafe{content_render(&line,sb);}continue;}
+        if msg.type_id==1&&msg.caller_pd==11&&unsafe{(*core::ptr::addr_of_mut!(setup_command::SETUP)).receive(msg.arg0,sb)}{if sb.total_lines!=capture_lines{unsafe{content_render(&line,sb);}}continue;}
         if let Some(r)=unsafe{DISPLAY_IO.receive(msg.caller_pd,msg.arg0)}{
             sex_pdx::serial_record!("[spindle.display.batch.admitted] target={} sid={} sequence={} paint={} bytes={}",instance_pd(),r.surface,r.stamp.sequence,r.stamp.paint,r.bytes);
             continue;

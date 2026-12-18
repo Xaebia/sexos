@@ -31,7 +31,59 @@ fn table() -> &'static mut Config {
 fn writer(caller: u32) -> bool {
     caller == SHELL
         || sex_pdx::app_catalog::SPINDLE_TARGETS.contains(&caller) && crate::spindle_history::live(caller)
+        || crate::fs_service::program_is(caller, b"spindle")
         || crate::fs_service::program_is(caller, b"tatami")
+}
+
+fn non_empty_own(path: &[u8]) -> bool {
+    let mut b = [0u8; 1];
+    crate::fs_service::read_own(path, &mut b).is_some_and(|n| n > 0)
+}
+
+fn has_tether_pairing(path: &[u8]) -> bool {
+    let mut buf = [0u8; 256];
+    let Some(n) = crate::fs_service::read_own(path, &mut buf) else { return false };
+    buf[..n].split(|&b| b == b'\n').any(|raw| {
+        let mut s = raw;
+        while let [b' ' | b'\t' | b'\r', rest @ ..] = s { s = rest; }
+        while let [rest @ .., b' ' | b'\t' | b'\r'] = s { s = rest; }
+        !s.is_empty() && s[0] != b'#'
+    })
+}
+
+fn collect_boot_evidence() -> i32 {
+    use sex_pdx::config::evidence;
+    let mut flags = 0i32;
+    if crate::fs_service::own_path_exists(sex_pdx::home_lock::IMAGE)
+        || crate::fs_service::own_path_exists(b"/Machine/Settings/layout")
+        || crate::fs_service::own_path_exists(b"/Home")
+        || crate::fs_service::own_path_exists(b"/home")
+    {
+        flags |= evidence::HOME;
+    }
+    if crate::account_store::has_account() {
+        flags |= evidence::ACCOUNT;
+    }
+    if crate::password_store::is_set() {
+        flags |= evidence::PASSWORD;
+    }
+    if crate::fs_service::own_path_exists(PATH)
+        || crate::fs_service::own_path_exists(b"/system/app-permissions.cfg")
+        || crate::fs_service::own_path_exists(b"/system/bluetooth.bonds")
+        || crate::fs_service::own_path_exists(b"/system/server.toml")
+        || crate::fs_service::own_path_exists(b"/system/sv.cfg")
+        || crate::fs_service::own_path_exists(b"/system/keychain")
+        || crate::fs_service::own_path_exists(b"/system/trousseau")
+    {
+        flags |= evidence::SETTINGS;
+    }
+    if has_tether_pairing(b"/data/tether.conf") || has_tether_pairing(sex_pdx::fs::TETHER_HOST) {
+        flags |= evidence::TETHER;
+    }
+    if non_empty_own(b"/data/wifi.conf") {
+        flags |= evidence::WIFI;
+    }
+    flags
 }
 
 /// One request; the word to reply with.
@@ -48,6 +100,13 @@ pub fn handle(caller: u32, arg0: u64, arg1: u64) -> u64 {
         if caller != SHELL || chunk > 1 { return c::Reply { status: c::DENIED, key: chunk, value: 0 }.word(); }
         let absent = crate::launcher_present::absent(chunk as usize);
         return c::Reply { status: c::OK, key: chunk, value: absent as i32 }.word();
+    }
+    // The Shell asks at boot whether any existing user/config/Tether evidence exists on disk.
+    if let Some((c::BOOT_EVIDENCE, _)) = c::decode_request(arg0) {
+        if caller != SHELL { return c::Reply { status: c::DENIED, key: 0, value: 0 }.word(); }
+        let flags = collect_boot_evidence();
+        sex_pdx::serial_record!("[files.config.evidence] flags={:#x}", flags);
+        return c::Reply { status: c::OK, key: 0, value: flags }.word();
     }
     let reply = c::serve(table(), writer(caller), arg0, arg1, |config| {
         let mut text = [0u8; TEXT_MAX];

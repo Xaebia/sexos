@@ -22,6 +22,21 @@ pub const PROGRAM: u8 = 5;
 /// program this machine does not have (not in `/bin`, the program store or on mounted
 /// media), so the launcher shows only what can start.
 pub const PRESENT: u8 = 6;
+/// Shell only. Reply: value is a bitmask of [`evidence`] flags found on disk
+/// (existing `/home` or layout, account/passkey, password, `/system` config/settings,
+/// Tether host/paired Mac id, saved Wi-Fi). Zero means a truly fresh disk.
+pub const BOOT_EVIDENCE: u8 = 7;
+
+/// Bitflags returned by [`BOOT_EVIDENCE`]. Any non-zero bit indicates an existing
+/// or upgraded installation rather than a fresh disk.
+pub mod evidence {
+    pub const HOME: i32 = 1 << 0;
+    pub const ACCOUNT: i32 = 1 << 1;
+    pub const PASSWORD: i32 = 1 << 2;
+    pub const SETTINGS: i32 = 1 << 3;
+    pub const TETHER: i32 = 1 << 4;
+    pub const WIFI: i32 = 1 << 5;
+}
 
 pub const OK: u8 = 0;
 pub const UNKNOWN_KEY: u8 = 1;
@@ -105,7 +120,26 @@ mod tests {
         }
         assert_eq!(Reply::decode(0xF5 << 56), None);
         assert_eq!(decode_request(request(SET, 300)), Some((SET, 300)));
+        assert_eq!(decode_request(request(BOOT_EVIDENCE, 0)), Some((BOOT_EVIDENCE, 0)));
         assert_eq!(decode_request(1 << 30), None);
+    }
+
+    #[test]
+    fn boot_evidence_flags_are_distinct() {
+        let flags = [
+            evidence::HOME,
+            evidence::ACCOUNT,
+            evidence::PASSWORD,
+            evidence::SETTINGS,
+            evidence::TETHER,
+            evidence::WIFI,
+        ];
+        let mut combined = 0;
+        for f in flags {
+            assert_eq!(f.count_ones(), 1);
+            assert_eq!(combined & f, 0);
+            combined |= f;
+        }
     }
     #[test]
     fn serve_checks_writer_range_and_saves_once() {

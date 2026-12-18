@@ -126,6 +126,7 @@ pub const COMMANDS: &[&[u8]] = &[
     b"search",
     b"servers",
     b"session",
+    b"setup",
     b"sexshop",
     b"sextime",
     b"silk",

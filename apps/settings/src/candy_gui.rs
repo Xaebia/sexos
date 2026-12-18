@@ -4586,7 +4586,8 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
         let cur = s.index();
         for (i, &(step_kind, name_id)) in setup::STEPS.iter().enumerate() {
             let here = i == cur;
-            let reach = i < cur || s.done[i];
+            let skipped_existing = s.existing_account && step_kind == Step::Account;
+            let reach = (i < cur || s.done[i]) && !skipped_existing;
             let act = UiAction::SetupGoto(i);
             if here {
                 fill_rounded_rect(buf, w, h, cx + 12, ry, rail_w - 24, 34, 9, pal.selection);
@@ -4999,6 +5000,18 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
             let ntp_act = UiAction::SetupToggleNtp;
             draw_noir_toggle(buf, w, h, px + pw - 54, ntp_y + 5, 42, 22, s.ntp_auto, gui.btn_state(ntp_act), &pal);
             gui.push_hit(px, ntp_y, pw, 32, ntp_act);
+        }
+        Step::Account if s.existing_account => {
+            draw_noir_well(buf, w, h, px, ry, pw, 72, 10, pal.hairline, &pal);
+            draw_sans_bold(
+                buf, w, h, g, px + 14, ry + 14, pw - 28, 13,
+                b"Existing account & security preserved", pal.mint,
+            );
+            draw_sans_sm(
+                buf, w, h, g, px + 14, ry + 38, pw - 28,
+                b"Your login, passkey, and /home lock already exist on disk and will not be changed.",
+                pal.text_dim,
+            );
         }
         Step::Account => {
             let name_focus = s.field == setup::Field::Name;
@@ -5489,6 +5502,16 @@ mod tests {
         render_setup_gui(&mut buf, 1100, 720, &mut g, &mut gui, &s, b"");
         assert!(has(&gui, UiAction::InstallPlan));
         assert!(has(&gui, UiAction::InstallExecute));
+
+        // With an existing login/account, Account & home-lock setup are skipped and never clickable.
+        let mut s2 = Setup::new();
+        s2.mark_existing_account(true, true, false, 1);
+        s2.step = Step::Display;
+        render_setup_gui(&mut buf, 1100, 720, &mut g, &mut gui, &s2, b"");
+        assert!(!has(&gui, UiAction::SetupGoto(5)));
+        assert!(!has(&gui, UiAction::SetupToggleEncryptHome));
+        assert!(!has(&gui, UiAction::SetupFocus(0)));
+        assert!(!has(&gui, UiAction::WinkAddPhone));
     }
 
     #[test]

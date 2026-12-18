@@ -12,7 +12,8 @@ rustc --edition 2021 --test -A dead_code --extern sex_config="$out/libsex_config
 "$out/settings-model" -q
 # Setup's Language step reads sex-l10n's language table (which needs libm): built by cargo.
 cargo build -q --locked -p sex-l10n
-rustc --edition 2021 --test -A dead_code --extern sex_config="$out/libsex_config.rlib" --extern sex_l10n=target/debug/libsex_l10n.rlib -L dependency=target/debug/deps apps/settings/src/setup.rs -o "$out/settings-setup"
+tdir="${CARGO_TARGET_DIR:-target}"
+rustc --edition 2021 --test -A dead_code --extern sex_config="$out/libsex_config.rlib" --extern sex_l10n="$tdir/debug/libsex_l10n.rlib" -L dependency="$tdir/debug/deps" apps/settings/src/setup.rs -o "$out/settings-setup"
 "$out/settings-setup" -q
 rustc --edition 2021 --test -A dead_code apps/settings/src/grants.rs -o "$out/settings-grants"
 "$out/settings-grants" -q
@@ -32,6 +33,8 @@ rustc --edition 2021 --test -A dead_code tests/screen_state.rs -o "$out/screen-s
 rustc --edition 2021 --test servers/silk-shell/src/idle_media.rs -o "$out/idle-media" && "$out/idle-media" -q
 # Startup-at-login single source of truth: tether & spindle enabled by default, unticking suppresses boot launch.
 rustc --edition 2021 --test --extern sex_config="$out/libsex_config.rlib" servers/silk-shell/src/startup.rs -o "$out/shell-startup" && "$out/shell-startup" -q
+# First-boot OOBE vs upgraded-system deferral & immediate Spindle/Tether launch.
+rustc --edition 2021 --test --extern sex_config="$out/libsex_config.rlib" servers/silk-shell/src/boot_windows.rs -o "$out/shell-boot-windows" && "$out/shell-boot-windows" -q
 # Dynamic Spotlight & Settings per-app permissions (/system/app-permissions.cfg).
 rustc --edition 2021 --test tests/app_permissions.rs -o "$out/app-permissions" && "$out/app-permissions" -q
 # Hyprland UX (focus-follows-mouse, compact tile drag/resize) & dormant Quil/Linen exclusion.

@@ -1222,6 +1222,9 @@ fn sync_page_for_view(m: &mut Model, v: SidebarView) {
 /// phone's passkey is made for it), then the Wink sheet opens. The status line says what
 /// is missing instead.
 fn setup_add_phone(gui: &mut GuiState, s: &mut setup::Setup) -> &'static [u8] {
+    if s.existing_account || gui.account.exists || gui.account.password_set || gui.account.phone {
+        return b"Existing account security is managed in Users & Accounts.";
+    }
     if s.name_len == 0 { s.focus(setup::Field::Name); return b"Type your name first, then add your phone."; }
     let r = settings::set_account_name(s.name());
     sex_pdx::serial_record!("[settings.setup] add_phone name_len={} status={}", s.name_len, match r { Ok(()) => 0, Err(e) => e });
@@ -1284,8 +1287,8 @@ fn setup_out(
             encrypt_home,
             home_mib,
         } => {
-            // The name goes to the same account Users & Accounts edits (`sex_config::account`).
-            let named = name_len == 0 || {
+            // Never overwrite an existing account, password, passkey, or encrypted /home.
+            let named = name_len == 0 || gui.account.exists || {
                 let r = settings::set_account_name(&name[..name_len]);
                 sex_pdx::serial_record!(
                     "[settings.setup] account name_len={} status={}",
@@ -1295,6 +1298,7 @@ fn setup_out(
                 r.is_ok()
             };
             let locked = password_len == 0
+                || gui.account.password_set
                 || settings::password(sex_config::secret::SET, &password[..password_len])
                     == Ok(sex_config::secret::OK);
             let mut msg: &'static [u8] = b"";
@@ -1376,13 +1380,15 @@ fn first_start(window: &mut Window, live_arena: Option<&model::LiveConfigPublish
     load_account(gui);
     refresh_home_state(window, gui);
     if gui.account.exists { s.set_name(gui.account.name()); }
-    s.has_password = gui.account.password_set;
-    s.home_state = gui.account.home_state;
+    s.mark_existing_account(
+        gui.account.exists,
+        gui.account.password_set,
+        gui.account.phone,
+        gui.account.home_state,
+    );
     s.home_mib = gui.account.home_mib;
-    s.has_encrypted_home = gui.account.home_state != 0;
-    if s.home_state != 0 {
-        s.encrypt_home = true;
-    }
+    let initial_done = settings::get(id::SETUP_DONE).unwrap_or(0);
+    let initial_later = settings::get(id::SETUP_LATER).unwrap_or(0);
 
     let mut fbuf = [0u8; 1024];
     if let Ok(n) = sex_app::files::facts(window, sex_pdx::facts::UPDATES, &mut fbuf) {
@@ -1425,7 +1431,18 @@ fn first_start(window: &mut Window, live_arena: Option<&model::LiveConfigPublish
             if now >= due { dirty = true; continue; }
             match window.next_within(due - now) { Some(e) => e, None => continue }
         } else {
-            window.next()
+            match window.next_within(1000) {
+                Some(e) => e,
+                None => {
+                    if (initial_done == 0 && settings::get(id::SETUP_DONE).is_ok_and(|v| v != 0))
+                        || (initial_later == 0 && settings::get(id::SETUP_LATER).is_ok_and(|v| v != 0))
+                    {
+                        sex_pdx::serial_record!("[settings.setup] remote_deferred=1");
+                        return;
+                    }
+                    continue;
+                }
+            }
         };
         if matches!(event, Event::Key(_) | Event::Resize { .. }) { dirty = true; }
         let step = s.step;
@@ -1691,7 +1708,8 @@ pub extern "C" fn _start() -> ! {
     let live_arena = alloc::boxed::Box::new(
         model::LiveConfigPublisher::new().expect("SharedConfigArena initialization failed"),
     );
-    let pending_oobe = settings::get(sex_config::id::SETUP_DONE).is_ok_and(|done| done == 0);
+    let pending_oobe = settings::get(sex_config::id::SETUP_DONE).is_ok_and(|done| done == 0)
+        && settings::get(sex_config::id::SETUP_LATER).is_ok_and(|later| later == 0);
     if pending_oobe || setup_arg_requested(&mut window) {
         first_start(&mut window, Some(&live_arena));
     }
