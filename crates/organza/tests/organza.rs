@@ -140,7 +140,7 @@ fn wire_roundtrip_and_checks() {
     use organza::wire::*;
     let mut page = vec![0u8; PAGE_BYTES];
     let h = Header { sequence: 42, target: 1, clip: Rect::new(0, 0, 4000, 4000), sources: 0, items: 0 };
-    let src = [Source { kind: SourceKind::AppPage, row: 3, page: 1, opaque: true, width: 640, height: 400, pitch: 2560 }];
+    let src = [Source { kind: SourceKind::AppPage, row: 3, page: 1, opaque: true, width: 640, height: 400, pitch: 2560, va: 0x7000_0000 }];
     let items = [
         WireItem { source: 0, op: Op::Copy, alpha: 255, dst: Rect::new(0, 0, 1920, 36), sx: 0, sy: 0, color: 0xff181018 },
         WireItem { source: 1, op: Op::Copy, alpha: 255, dst: Rect::new(-20, 100, 640, 400), sx: 0, sy: 0, color: 0 },
