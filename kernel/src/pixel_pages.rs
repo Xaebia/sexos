@@ -6,6 +6,7 @@
 //! when the row's run retires. A window nobody opens costs no memory, and a small window
 //! only the pages it paints. Nothing is minted: views, keys and rights were fixed at BOOT.
 use crate::app_resource_state::PHYSICAL_MASK;
+use alloc::vec::Vec;
 use spin::Mutex;
 
 #[derive(Clone, Copy)]
@@ -51,10 +52,25 @@ pub fn commit(pd: u32, va: u64) -> Option<bool> {
     Some(true)
 }
 
+/// The frames behind `pages` pages at `va` of `display`'s view of row `target`, for a
+/// device loan (`iommu::lend_client`): every page must have been drawn to.
+pub fn frames(target: u32, display: u32, va: u64, pages: usize, out: &mut Vec<u64>) -> Option<()> {
+    let rows = ROWS.lock();
+    let row = rows.iter().flatten().find(|r| r.target == target && r.display == display)?;
+    let end = va.checked_sub(row.shown)?.checked_add(pages as u64 * 4096)?;
+    (va & 0xFFF == 0 && end <= row.length).then_some(())?;
+    for page in 0..pages as u64 {
+        let leaf = crate::boot_memory::existing_leaf_address(va + page * 4096)?;
+        let entry = unsafe { core::ptr::read_volatile(leaf as *const u64) };
+        out.push(Some(entry & PHYSICAL_MASK).filter(|_| entry & 1 != 0)?);
+    }
+    Some(())
+}
+
 /// Row `target`'s run has ended: its pixel frames go back for anyone to use, after one
 /// shootdown. A later touch (Display reading a closed window) gets a fresh zeroed page.
 pub fn release(target: u32) {
-    let (mut frames, mut pages) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
+    let (mut frames, mut pages) = (Vec::new(), Vec::new());
     {
         let mut rows = ROWS.lock();
         let Some(row) = rows.iter_mut().flatten().find(|r| r.target == target && r.held != 0) else { return };
