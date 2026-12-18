@@ -1,0 +1,2 @@
+change = 14
+reason = "Raised. virtio-blk (modern 0x1042, transitional 0x1001) leases to sexdrive: devmgr skips the generic virtio DMA pool for block and transitional net (both already hold pools from boot_memory), and pci_command names the matching DMA region when sexdrive or sexnet turns on bus mastering. Both are the kernel's device-lease authority, which cannot move to a server. Measured 28,301 on master 685bb97a0."

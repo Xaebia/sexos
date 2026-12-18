@@ -126,7 +126,7 @@ b31453fe0f2ad75a6efda46aa19bd69ff0d925bc4a313a0334f849bd6a4f7967  crates/sex-pdx
 
 c7325b30965ac39376c5f7d5be7bb63a3b32fb08f5214bdf7e0d437ff42a52d6  crates/sex-pdx/src/usb_net.rs
 
-1a0fe38cf9766f5cb2f65a66caaa6ff8bd370e85f5a18d143f88efbf9e6f31ab  crates/sex-pdx/src/virtio.rs
+7054bbff9860afef088b00204694c36b1ac0e2623abb0579c69817097b99c14f  crates/sex-pdx/src/virtio.rs
 
 d37be13730d592b0f5f97d7b3d59e0098bf77b0c303592cfe6eb7541e7ee996c  crates/sex-pdx/src/vm.rs
 
@@ -174,7 +174,7 @@ f25562e67603fc36890b49da80e63df399abc735214e9c6486594cd49f06b536  kernel/src/ipc
 
 cae67c2ff9adc1e53c84114f80246865f1b7dd70b6a2718098d45738ed846fda  kernel/src/ipc/sender.rs
 
-646e93c11650a16204f4026de1936432986934aa392c45ed3ce25af9f09300d3  kernel/src/pci_command.rs
+6c3f6678725386872a817ec9ee4aa410aa39a565320849d75efb6dabfb8f9746  kernel/src/pci_command.rs
 
 1012a6dd88daadf52f48a92c2f087d6ba0f974612fa6300395fa9948a7d0d69b  kernel/src/service_restart.rs
 
