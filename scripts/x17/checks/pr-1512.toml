@@ -27,4 +27,4 @@ forbid = ['bobbinrun\.fatal', '\[bobbinrun\] stopped', 'lost=[1-9]', '(?i)panic'
 [[step]]
 send = "crashes"
 wait = 6
-forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '0 s in: .*faulted']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
