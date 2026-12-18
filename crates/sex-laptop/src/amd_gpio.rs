@@ -32,6 +32,13 @@ pub const SUMMARY1: u32 = 0x2FC;
 pub const EOI: u32 = 1 << 29;
 /// Pins the summary covers (banks 0-2: pins 0-62, 64-127, 128-183).
 pub const PINS: u16 = 46 * 4;
+/// Remote GPIO (RGPIO) bank base pin index, count (`256..272`), wake/int status, and mux offset
+/// (Linux `pinctrl-amd.h`: `AMD_GPIO_RGPIO_PIN_BASE`, `WAKE_INT_STATUS_REG_RGPIO`).
+pub const RGPIO_BASE: u16 = 256;
+pub const RGPIO_COUNT: u16 = 16;
+pub const RGPIO_END: u16 = RGPIO_BASE + RGPIO_COUNT;
+pub const RGPIO_SUMMARY: u32 = 0x0F4;
+pub const RGPIO_MUX_OFFSET: u32 = 0x0C0;
 
 // Pin register bits.
 pub const LEVEL_TRIG: u32 = 1 << 8;
@@ -57,8 +64,21 @@ const W1C: u32 = INT_STS | WAKE_STS;
 pub enum Active { High, Low, Both }
 
 /// Byte offset of `pin`'s register, or `None` for pin 63 and pins past the summary.
+/// True when `pin` belongs to the secondary Remote GPIO (`RGPIO`, 256..272) bank.
+pub const fn is_rgpio(pin: u16) -> bool {
+    pin >= RGPIO_BASE && pin < RGPIO_END
+}
+
+/// Register byte offset of `pin` inside its controller bank (primary GPIO for `0..184`
+/// excluding reserved pin 63; RGPIO bank for `256..272`).
 pub const fn pin_offset(pin: u16) -> Option<u32> {
-    if pin == 63 || pin >= PINS { None } else { Some(pin as u32 * 4) }
+    if is_rgpio(pin) {
+        Some((pin - RGPIO_BASE) as u32 * 4)
+    } else if pin == 63 || pin >= PINS {
+        None
+    } else {
+        Some(pin as u32 * 4)
+    }
 }
 
 /// A pin register as read.
@@ -148,6 +168,23 @@ pub fn unmask(reg: u32) -> u32 { reg | INT_UNMASK }
 /// through `handle_level_irq`, which masks it, and the threaded I2C HID handler
 /// unmasks it when done). An edge pin is acknowledged and left delivering.
 pub fn service(pin: u16, hold: bool, mut read: impl FnMut(u32) -> u32, mut write: impl FnMut(u32, u32)) -> Serviced {
+    if is_rgpio(pin) {
+        let mut out = Serviced::default();
+        let summary = read(RGPIO_SUMMARY);
+        for i in 0..RGPIO_COUNT {
+            if summary >> i & 1 == 0 { continue; }
+            let p = RGPIO_BASE + i;
+            let Some(at) = pin_offset(p) else { continue };
+            if !Pin(read(at)).pending() { continue; }
+            let mine = p == pin;
+            let now = read(at);
+            write(at, ack(now, mine && !hold));
+            if mine { out.ours = true } else { out.others += 1 }
+        }
+        let m = read(MASTER);
+        write(MASTER, m | EOI);
+        return out;
+    }
     let mut out = Serviced::default();
     let (s0, s1) = (read(SUMMARY0), read(SUMMARY1));
     for g in pending_groups(s0, s1) {
@@ -162,6 +199,33 @@ pub fn service(pin: u16, hold: bool, mut read: impl FnMut(u32) -> u32, mut write
     }
     let m = read(MASTER);
     write(MASTER, m | EOI);
+    out
+}
+
+/// Services an RGPIO pin when the RGPIO register block lives at a separate base
+/// offset from the primary GPIO controller's `MASTER` (EOI) register.
+pub fn service_rgpio(
+    pin: u16,
+    hold: bool,
+    mut read_rgpio: impl FnMut(u32) -> u32,
+    mut write_rgpio: impl FnMut(u32, u32),
+    mut read_primary: impl FnMut(u32) -> u32,
+    mut write_primary: impl FnMut(u32, u32),
+) -> Serviced {
+    let mut out = Serviced::default();
+    let summary = read_rgpio(RGPIO_SUMMARY);
+    for i in 0..RGPIO_COUNT {
+        if summary >> i & 1 == 0 { continue; }
+        let p = RGPIO_BASE + i;
+        let Some(at) = pin_offset(p) else { continue };
+        if !Pin(read_rgpio(at)).pending() { continue; }
+        let mine = p == pin;
+        let now = read_rgpio(at);
+        write_rgpio(at, ack(now, mine && !hold));
+        if mine { out.ours = true } else { out.others += 1 }
+    }
+    let m = read_primary(MASTER);
+    write_primary(MASTER, m | EOI);
     out
 }
 
@@ -183,6 +247,16 @@ mod tests {
                         if a < 0x2E0 && a != MASTER && v & PENDING != 0 { bits |= 1 << (a / 16); }
                     }
                     if at == SUMMARY0 { bits as u32 } else { (bits >> 32) as u32 }
+                }
+                RGPIO_SUMMARY => {
+                    let mut bits = 0u32;
+                    for i in 0..RGPIO_COUNT {
+                        let at = i as u32 * 4;
+                        if self.regs.get(&at).copied().unwrap_or(0) & PENDING != 0 {
+                            bits |= 1 << i;
+                        }
+                    }
+                    bits
                 }
                 _ => *self.regs.get(&at).unwrap_or(&0),
             }
@@ -283,8 +357,45 @@ mod tests {
         assert_eq!(pin_offset(63), None);
         assert_eq!(pin_offset(62), Some(0xF8));
         assert_eq!(pin_offset(PINS), None);
+        assert_eq!(pin_offset(255), None);
+        assert_eq!(pin_offset(272), None);
         let g: Vec<u16> = pending_groups(1 << 2 | 1 << 31, 1 << 13 | 1 << 20).collect();
         assert_eq!(g, vec![2, 31, 45], "bits past 45 are ignored");
         assert!(is_controller("AMDI0030") && !is_controller("INT34C6"));
+    }
+
+    #[test]
+    fn rgpio_pins_above_256_offset_service_and_eoi() {
+        assert!(!is_rgpio(255) && is_rgpio(256) && is_rgpio(271) && !is_rgpio(272));
+        assert_eq!(pin_offset(256), Some(0));
+        assert_eq!(pin_offset(261), Some(20));
+        assert_eq!(pin_offset(271), Some(60));
+
+        let mut rgpio = Fake::default();
+        let mut primary = Fake::default();
+        let at_261 = pin_offset(261).unwrap();
+        let at_265 = pin_offset(265).unwrap();
+        rgpio.write(at_261, configure(0, true, Active::Low));
+        rgpio.write(at_265, configure(0, true, Active::Low));
+        rgpio.fire(261);
+        rgpio.fire(265);
+
+        let r = {
+            let rg = core::cell::RefCell::new(&mut rgpio);
+            let pr = core::cell::RefCell::new(&mut primary);
+            service_rgpio(
+                261,
+                true,
+                |a| rg.borrow().read(a),
+                |a, v| rg.borrow_mut().write(a, v),
+                |a| pr.borrow().read(a),
+                |a, v| pr.borrow_mut().write(a, v),
+            )
+        };
+        assert_eq!(r, Serviced { ours: true, others: 1 });
+        assert_eq!(primary.eois, 1);
+        assert_eq!(rgpio.read(RGPIO_SUMMARY), 0);
+        assert_eq!(rgpio.read(at_261) & INT_UNMASK, 0, "held level rgpio pin stays masked");
+        assert!(!Pin(rgpio.read(at_265)).delivers(), "unhandled rgpio pin masked");
     }
 }

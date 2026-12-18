@@ -14,7 +14,7 @@ pub const SLOT_DMA_REGION:u64=32;
 #[path="../crates/sex-pdx/src/app_catalog.rs"]pub mod app_catalog;
 #[derive(Clone,Copy,Debug)]pub struct PdxMessage{pub type_id:u64,pub arg0:u64,pub arg1:u64,pub arg2:u64,pub caller_pd:u32,pub caller_task:u32}
 pub fn pdx_call_checked(_:u64,_:u64,_:u64,_:u64,_:u64)->Result<u64,u64>{Err(u64::MAX)}
-mod device_lease{#[derive(PartialEq)]pub struct Kind;#[allow(non_upper_case_globals)]impl Kind{pub const NvidiaGpu:Kind=Kind;pub fn view_max(&self)->u64{65536}pub fn of_class(_:u32)->Option<Kind>{None}pub fn registers_end(&self)->u64{u64::MAX}pub fn dma(&self)->(u32,u64){(0,0)}pub fn dma_slot(&self)->u64{sex_pdx::SLOT_DMA_REGION}}}
+mod device_lease{#[derive(PartialEq)]pub struct Kind;#[allow(non_upper_case_globals)]impl Kind{pub const NvidiaGpu:Kind=Kind;pub fn view_max(&self)->u64{65536}pub fn of_device(_:u32,_:u16)->Option<Kind>{None}pub fn registers_end(&self)->u64{u64::MAX}pub fn dma(&self)->(u32,u64){(0,0)}pub fn dma_slot(&self)->u64{sex_pdx::SLOT_DMA_REGION}}}
 #[path="../crates/sex-pdx/src/memory_region.rs"]pub mod memory_region;
 #[path="../kernel/src/capability_slot.rs"]mod capability_slot;
 #[path="../kernel/src/nic_boot.rs"]mod nic_boot;

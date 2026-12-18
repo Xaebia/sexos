@@ -177,16 +177,35 @@ fn exact(vendor: u16, device: u16) -> Option<Device> {
         (0x8086, 0x9a1b) | (0x8086, 0x9a1d) => known("Tiger Lake Thunderbolt 4 NHI", Usb, InProgress),
         (0x8086, 0x9a1f) | (0x8086, 0x9a21) => known("Tiger Lake-H Thunderbolt 4 NHI", Usb, InProgress),
         (0x8086, 0x1137) => known("Maple Ridge Thunderbolt 4 NHI", Usb, Planned),
+        // Intel Arrow Lake / Lunar Lake platforms (Core Ultra Series 2).
+        (0x8086, 0x7d51) | (0x8086, 0x7d67) => known("Intel Graphics (Arrow Lake)", Display, Firmware),
+        (0x8086, 0x64a0) | (0x8086, 0x64b0) => known("Intel Arc Graphics 130V/140V (Lunar Lake, Xe2)", Display, Firmware),
+        (0x8086, 0x7728) => known("Arrow Lake HD Audio (cAVS/SST)", Bell, Driven),
+        (0x8086, 0xa828) => known("Lunar Lake HD Audio (cAVS/ACE2)", Bell, Driven),
         // AMD Strix Halo platform (ASUS TUF A14 2026 FA401EA, Ryzen AI Max+ 392). Ids from
         // Linux `lspci -nn` reports of Strix Halo machines; a SexOS census on the A14 confirms them.
+        (0x1022, 0x1507) => known("AMD Strix Halo Root Complex (NBIO 7.11)", Kernel, Platform),
+        (0x1022, 0x1122) => known("AMD Family 1Ah Data Fabric (Strix Halo)", Kernel, Platform),
         (0x1002, 0x1586) => known("Radeon 8060S / 8050S (Strix Halo, RDNA 3.5)", Display, Firmware),
         (0x1002, 0x1640) => known("Radeon HD Audio (HDMI/DP, Strix Halo)", Bell, Planned),
-        (0x1022, 0x15e2) => known("AMD Audio Coprocessor (ACP, built-in mics)", Bell, Planned),
+        (0x1022, 0x15e2) => known("AMD Audio Coprocessor (ACP, built-in mics)", Bell, InProgress),
         (0x1022, 0x17e0) => known("AMD Platform Security Processor (CCP/ASP)", Kernel, Platform),
         (0x1022, 0x17f0) => known("AMD XDNA 2 NPU", Nothing, Planned),
         (0x1022, 0x1587) => known("AMD USB 3.x xHCI (Strix Halo)", Usb, Driven),
-        (0x10ec, 0xc852) => known("Realtek RTL8852CE Wi-Fi 6E", Net, Planned),
+        (0x10ec, 0xc852) => known("Realtek RTL8852CE Wi-Fi 6E", Net, InProgress),
         (0x144d, 0xa80d) => known("NVMe SSD (Samsung PM9C1a)", Drive, Driven),
+        // MediaTek Wi-Fi (Linux mt76 mt7921e/mt7925e). The driver core is crates/sex-wifi-mt76
+        // (boot to firmware ready proven on a simulated chip; no card tried yet).
+        (0x14c3, 0x7961) => known("MediaTek MT7921 Wi-Fi 6", Net, InProgress),
+        (0x14c3, 0x0608) => known("MediaTek MT7921K (AMD RZ608) Wi-Fi 6E", Net, InProgress),
+        (0x14c3, 0x7922) | (0x0b48, 0x7922) => known("MediaTek MT7922 Wi-Fi 6E", Net, InProgress),
+        (0x14c3, 0x0616) => known("MediaTek MT7922 (AMD RZ616) Wi-Fi 6E", Net, InProgress),
+        (0x14c3, 0x7920) => known("MediaTek MT7920 Wi-Fi 6", Net, InProgress),
+        (0x14c3, 0x7925) => known("MediaTek MT7925 Wi-Fi 7", Net, InProgress),
+        (0x14c3, 0x0717) => known("MediaTek MT7925 (AMD RZ717) Wi-Fi 7", Net, InProgress),
+        (0x14c3, 0x7902) => known("MediaTek MT7902 Wi-Fi 6E", Net, Planned),
+        (0x14c3, 0x7927) | (0x14c3, 0x6639) | (0x14c3, 0x0738) => known("MediaTek MT7927 Wi-Fi 7", Net, Planned),
+        (0x14c3, 0x7928) | (0x14c3, 0x7935) => known("MediaTek MT7928 Wi-Fi 7", Net, Planned),
         // Intel Wi-Fi (iwlwifi family). Killer AX1675 is an AX210 or AX211 module.
         (0x8086, 0x2725) => known("Wi-Fi 6E AX210 / Killer AX1675x", Net, InProgress),
         (0x8086, 0x2723) => known("Wi-Fi 6 AX200 / Killer AX1650x", Net, InProgress),
@@ -309,7 +328,12 @@ pub fn advice(id: Id) -> Option<&'static str> {
         (0x03, _) if id.vendor == 0x1002 && id.device == 0x1586 => Some("Radeon 8060S runs on the firmware framebuffer until the native display takeover lands: the panel stays at its boot mode"),
         (0x03, _) if id.vendor == 0x10de => Some("NVIDIA GPU has no native driver yet: the picture comes from the firmware framebuffer. On a laptop, Hybrid mode lets the Intel GPU drive the panel"),
         (0x02, 0x80) if id.vendor == 0x8086 => Some("Intel Wi-Fi driver is new and untried on this machine: join with Spindle `wifi join N PASSWORD`; if it fails, use Ethernet and save `hw` output"),
-        (0x02, 0x80) if id.vendor == 0x10ec && id.device == 0xc852 => Some("Realtek RTL8852CE Wi-Fi driver is planned, not written: use a USB Ethernet adapter or USB tether"),
+        (0x02, 0x80) if id.vendor == 0x10ec && id.device == 0xc852 => Some("Realtek RTL8852CE Wi-Fi driver is new and untried on this machine: join with Spindle `wifi join N PASSWORD`; if it fails, use Ethernet and save `hw` output"),
+        (0x02, 0x80) if matches!((id.vendor, id.device),
+            (0x14c3, 0x7961 | 0x0608 | 0x7922 | 0x0616 | 0x7920 | 0x7925 | 0x0717) | (0x0b48, 0x7922)) =>
+            Some("MediaTek Wi-Fi driver is new and untried on this machine: join with Spindle `wifi join N PASSWORD`; if it fails, use Ethernet and save `hw` output"),
+        (0x02, 0x80) if id.vendor == 0x14c3 =>
+            Some("MediaTek Wi-Fi driver for this chip is planned, not written: use a USB Ethernet adapter or USB tether"),
         (0x02, 0x80) => Some("no Wi-Fi driver for this maker yet: use Ethernet"),
         _ => None,
     }

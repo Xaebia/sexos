@@ -146,6 +146,71 @@ impl PowerMode {
     pub const fn from_mask(mask: u32) -> PowerMode {
         if mask & 1 != 0 { PowerMode::ClockStop } else if mask & 2 != 0 { PowerMode::PowerOff } else { PowerMode::Keep }
     }
+    pub const fn mask(self) -> u32 {
+        match self { PowerMode::Keep => 0, PowerMode::ClockStop => 1, PowerMode::PowerOff => 2 }
+    }
+}
+
+/// ACPI `_DSD` Device Properties UUID (`daffd814-6eba-4d8c-8a91-bc9bbf4aa301`)
+/// in ACPI little-endian byte order.
+pub const DISCO_UUID: [u8; 16] = [
+    0x14, 0xd8, 0xff, 0xda, 0xba, 0x6e, 0x8c, 0x4d, 0x8a, 0x91, 0xbc, 0x9b, 0xbf, 0x4a, 0xa3, 0x01,
+];
+
+/// SoundWire DisCo properties read from ACPI `_DSD` (`amd-sdw-power-mode`,
+/// `amd-sdw-wakeup-enable`, and MIPI clock-stop / clock properties).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiscoProps {
+    pub power_mode: PowerMode,
+    pub wake_en: bool,
+    pub clock_stop_mode1: bool,
+    pub clock_stop_simple: bool,
+    pub max_clock_hz: u32,
+}
+
+impl Default for DiscoProps {
+    fn default() -> Self {
+        Self {
+            power_mode: PowerMode::PowerOff,
+            wake_en: false,
+            clock_stop_mode1: false,
+            clock_stop_simple: false,
+            max_clock_hz: 0,
+        }
+    }
+}
+
+impl DiscoProps {
+    /// Applies one ACPI `_DSD` integer property `(key, value)` if recognized.
+    pub fn apply(&mut self, key: &str, value: u64) -> bool {
+        match key {
+            "amd-sdw-power-mode" => self.power_mode = PowerMode::from_mask(value as u32),
+            "amd-sdw-wakeup-enable" => self.wake_en = value != 0,
+            "mipi-sdw-clock-stop-mode1-supported" => self.clock_stop_mode1 = value != 0,
+            "mipi-sdw-simplified-clockstopprepare-sm-supported" => self.clock_stop_simple = value != 0,
+            "mipi-sdw-max-clock-frequency" => self.max_clock_hz = value as u32,
+            _ => return false,
+        }
+        true
+    }
+
+    pub const fn encode(&self) -> u64 {
+        (self.power_mode.mask() as u64 & 0x3)
+            | ((self.wake_en as u64) << 2)
+            | ((self.clock_stop_mode1 as u64) << 3)
+            | ((self.clock_stop_simple as u64) << 4)
+            | ((self.max_clock_hz as u64) << 32)
+    }
+
+    pub const fn decode(word: u64) -> Self {
+        Self {
+            power_mode: PowerMode::from_mask((word & 0x3) as u32),
+            wake_en: (word >> 2) & 1 != 0,
+            clock_stop_mode1: (word >> 3) & 1 != 0,
+            clock_stop_simple: (word >> 4) & 1 != 0,
+            max_clock_hz: (word >> 32) as u32,
+        }
+    }
 }
 
 /// A peripheral on the bus as the clock-stop sequence sees it (its DisCo and driver
@@ -698,5 +763,36 @@ impl Manager {
         self.w(m, STATE_CHANGE_STATUS_8TO11, 0);
         self.w(m, STATE_CHANGE_STATUS_0TO7, 0);
         (lo, hi)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disco_props_apply_and_round_trip() {
+        let mut d = DiscoProps::default();
+        assert_eq!(d.power_mode, PowerMode::PowerOff);
+        assert!(!d.wake_en);
+
+        assert!(d.apply("amd-sdw-power-mode", 1));
+        assert!(d.apply("amd-sdw-wakeup-enable", 1));
+        assert!(d.apply("mipi-sdw-clock-stop-mode1-supported", 1));
+        assert!(d.apply("mipi-sdw-simplified-clockstopprepare-sm-supported", 1));
+        assert!(d.apply("mipi-sdw-max-clock-frequency", 12_000_000));
+        assert!(!d.apply("unrelated-prop", 42));
+
+        assert_eq!(d.power_mode, PowerMode::ClockStop);
+        assert!(d.wake_en);
+        assert!(d.clock_stop_mode1);
+        assert!(d.clock_stop_simple);
+        assert_eq!(d.max_clock_hz, 12_000_000);
+
+        assert_eq!(DiscoProps::decode(d.encode()), d);
+
+        d.apply("amd-sdw-power-mode", 0);
+        assert_eq!(d.power_mode, PowerMode::Keep);
+        assert_eq!(DiscoProps::decode(d.encode()), d);
     }
 }

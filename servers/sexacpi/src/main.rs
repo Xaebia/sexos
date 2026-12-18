@@ -1253,6 +1253,7 @@ pub extern "C" fn _start() -> ! {
             }
         }
         if !touchpads.is_empty() { touchpad::send(&mut touchpads); }
+        if let Some(a) = amd.as_mut() { a.send_platform_caps(); }
         // Firmware events: EC queries run `_Qxx`, which notify devices.
         if let Some(dev) = &ec { laptop::ec_events(aml, dev); }
         let mut refresh = laptop::controls(aml, &mut light, &mut awcc, &mut charge, &mut asus, &mut parked_gpus, &mut amd);

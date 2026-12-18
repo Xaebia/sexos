@@ -10,6 +10,9 @@ fn intel_and_amd_touchpads_round_trip() {
         // The A14 shape: FCH I2C1, pin 9 level low behind the GPIO controller's line 7.
         Found { address: 0x2c, khz: 400, hid_register: 0x20, gpio_pin: Some(9), irq: Some(Irq { gsi: 7, edge: false, active_low: true }),
             platform: Some(0xFEDC_3000), clock_mhz: 150, amd_pin: Some(AmdPin { pin: 9, edge: false, active_low: true, offset: 0x500 }), ..Default::default() },
+        // Shared PSP bus (`AMDI0019`) + RGPIO pin >= 256 in secondary bank offset.
+        Found { address: 0x2c, khz: 400, hid_register: 0x20, gpio_pin: Some(261), irq: Some(Irq { gsi: 7, edge: false, active_low: true }),
+            platform: Some(0xFEDC_4000), clock_mhz: 150, amd_pin: Some(AmdPin { pin: 261, edge: false, active_low: true, offset: 0x800 }), psp_shared: true, ..Default::default() },
     ] {
         assert_eq!(Found::decode(f.encode()), Some(f));
     }

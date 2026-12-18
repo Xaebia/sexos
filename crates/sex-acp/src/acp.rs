@@ -180,6 +180,16 @@ impl<M: Mmio> Acp<M> {
         self.mmio.write(r::EXTERNAL_INTR_ENB, 0);
     }
 
+    /// Arms (`on = true`) or masks (`on = false`) ACP host interrupt delivery.
+    pub fn arm_interrupts(&mut self, on: bool) {
+        if on {
+            self.mmio.write(r::EXTERNAL_INTR_ENB, 1);
+        } else {
+            self.mmio.write(r::EXTERNAL_INTR_ENB, 0);
+            let _ = self.take_interrupts();
+        }
+    }
+
     /// Takes and clears the pending host interrupts: (`EXTERNAL_INTR_STAT`,
     /// `EXTERNAL_INTR_STAT1`). An error also clears the error reasons.
     pub fn take_interrupts(&mut self) -> (u32, u32) {

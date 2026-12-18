@@ -21,6 +21,22 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'servers/sexnet/src/main.rs', '1b56a1fc6364655d9bbb3679435ed66f3d69262c7d9732ae9b634126ec166fd5'),  # Merge origin/master NET_SLOTS change in network_owner; wait loop unchanged, 2026-12-18
+
+    ('timed', 'kernel/src/init.rs', 'fn-v1:bcf0d618772214eec447280e90e08cd5bb085c56ea0746e14ebdf94c604bc9a5'),  # Merge of Gemini mw3 a14-hw (sexacpi_id in boot route Ids, sealed Acpi->Display/Bell routes) with master's sexgpu_id; Acpi moved to Svc 17. No wait or timer code changed., 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', '8736223a7623d33ecc9efae2e4aa4971b817f2fa6845b40940abf37ad77f57e1'),  # Use armed_bits(lease.bits()) on net_irq and mod wifi_mt76 dispatch; wait shape safe, 2026-12-18
+
+    ('acpi', '9fa4f06e62ff3ccda1c3e804a3120584016993acd5434de939e52d331776164a', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # Call send_platform_caps on boot in servers/sexacpi/src/main.rs to forward ATIF caps and SoundWire DisCo props; wait loop unchanged, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', 'd194ef896d1af9f86743a30ee9bb358d5dd3822f7df8d4ff961f0e9d26da4f3e'),  # Add mod wifi_mt76 dispatch alongside wifi_rtw and wire irq_wait idle sleep; wait shape safe, 2026-12-18
+
+    ('timed', 'kernel/src/init.rs', 'fn-v1:f4d2c7e125f1956723a70465aa6d8fba0649508f54ae51dcc7243272d924495b'),  # Add sexacpi_id to boot_routes::EARLY Ids array for sealed Acpi->Display/Bell routes; wait shape unchanged, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', '643322e604d6eadb9fec451b5224ef09d4a7e5e7a6897c077d4c8ad1e9626020'),  # PR 1324 + PR 1412 + PR 1463: Wi-Fi MSI-X irq_wait 64 ms idle sleep (when armed) and RTL8852CE dispatch; receive loop two-tick wait unchanged, 2026-12-18
+
+    ('timed', 'apps/spindle/src/main.rs', '3c08ea7cf684d33c2ac0e76135e13070cfb75e5fb6ec4cae0ce3d6a476cf5bdf'),  # PR 1196: 5 GHz selection + hidden 5 GHz rescan wiring; sys_wait_self_ticks main loop wait unchanged, 2026-12-18
+
     ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of master (RTX fold 1501) with the program pool lifecycle grants: both reviewed, grants only at BOOT, 2026-12-18
 
     ('observer', 'kernel/src/app_resources.rs', '02e686f6638e9ecc21b7d7c62405974c6d63882bfa03b3df91490555ce27f390'),  # master merged (rollup 1504 loader change) with the pool's per-holder lifecycle slot lookup in init; grant data unchanged, 2026-12-18

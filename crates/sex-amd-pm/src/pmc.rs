@@ -111,7 +111,7 @@ pub fn identify(root: u16, model: u8) -> Result<Info, Unsupported> {
         0x14D8 => v1(Soc::Cb, MSG_OS_HINT, Some(0xD14), 12),
         0x14E8 => v1(Soc::Ps, MSG_OS_HINT, Some(0xD14), 21),
         0x1507 | 0x1122 => {
-            let m70 = model == 0x70;
+            let m70 = matches!(model, 0x70..=0x7f);
             Info { soc: if m70 { Soc::Fam1ahM70 } else { Soc::Fam1ah }, root, mailbox: mailbox::PMC_1AH, os_hint: MSG_OS_HINT,
                 scratch: Some(0xF14), ips: if m70 { &IP_SOC15_V2 } else { &IP_SOC15 } }
         }
@@ -343,6 +343,7 @@ mod tests {
         assert_eq!(m70.scratch, Some(0xF14));
         assert_eq!(m70.ips.len(), 25);
         assert_eq!(identify(0x1122, 0x70).unwrap().soc, Soc::Fam1ahM70);
+        assert_eq!(identify(0x1507, 0x72).unwrap().soc, Soc::Fam1ahM70);
         let other = identify(0x1507, 0x24).unwrap();
         assert_eq!((other.soc, other.ips.len()), (Soc::Fam1ah, 22));
         let ps = identify(0x14E8, 0x74).unwrap();
