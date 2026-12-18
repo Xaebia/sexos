@@ -49,14 +49,31 @@ fn llvm_mc_disassemble(bytes: &[u8]) -> Option<Vec<String>> {
     )
 }
 
+/// LLVM <23 prints `v_dot4_i32_iu8 d, s0, s1, s2 neg_lo:[1,1,0]` while LLVM 23+
+/// prints its identical-encoding alias `v_dot4_i32_i8 d, s0, s1, s2`.
+fn normalize_llvm_alias(line: &str) -> String {
+    if let Some(rest) = line
+        .strip_prefix("v_dot4_i32_iu8 ")
+        .and_then(|s| s.strip_suffix(" neg_lo:[1,1,0]"))
+    {
+        format!("v_dot4_i32_i8 {rest}")
+    } else {
+        line.to_string()
+    }
+}
+
 fn assert_matches_llvm(name: &str, code: &[Instr], bytes: &[u8]) {
     assert_eq!(bytes.len() % 256, 0, "{name}: must be 256-byte aligned");
     let ours: Vec<String> = listing(code)
         .lines()
-        .map(|l| l.trim().to_string())
+        .map(|l| normalize_llvm_alias(l.trim()))
         .filter(|l| !l.is_empty())
         .collect();
     if let Some(theirs) = llvm_mc_disassemble(bytes) {
+        let theirs: Vec<String> = theirs
+            .iter()
+            .map(|l| normalize_llvm_alias(l.trim()))
+            .collect();
         assert_eq!(
             ours.len(),
             theirs.len(),
