@@ -296,7 +296,7 @@ fn round_pill_pixel(x: usize, y: usize, r: Rect, rad: usize, border: usize, fill
 pub fn bar_bg_at(x: usize, y: usize, bar: &SilkBar, scene: &SceneSnapshot, body: u32) -> Option<u32> {
     let scale = scene.metrics.scale();
     let s = scale.max(1) as usize;
-    let bar_h = scene.metrics.bar() as usize;
+    let bar_h = scene.metrics.bar_pct() as usize;
     let st = unsafe { &(*core::ptr::addr_of!(RX)).shown };
     let bl = bar_layout(bar, scale, bar_h);
     let c = colors();
@@ -343,7 +343,7 @@ pub fn bar_bg_at(x: usize, y: usize, bar: &SilkBar, scene: &SceneSnapshot, body:
 pub fn bar_fg_at(x: usize, y: usize, bar: &SilkBar, scene: &SceneSnapshot, background: u32) -> Option<u32> {
     let scale = scene.metrics.scale();
     let s = scale.max(1) as usize;
-    let bar_h = scene.metrics.bar() as usize;
+    let bar_h = scene.metrics.bar_pct() as usize;
     let st = unsafe { &(*core::ptr::addr_of!(RX)).shown };
     let bl = bar_layout(bar, scale, bar_h);
     let c = colors();

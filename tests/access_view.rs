@@ -78,6 +78,17 @@ fn filters() {
     assert_ne!(apply(0x00FF_0000, Filter::RedGreen), 0x00FF_0000);
     assert_ne!(apply(0x0000_00FF, Filter::BlueYellow), 0x0000_00FF);
     assert_eq!(apply(0xFF12_3456, Filter::None), 0x0012_3456);
+    for (_, f) in FILTERS {
+        let src = [0xFF80_8080, 0x0010_2030, 0x80E1_1D48, 0x007A_A2F7];
+        let mut span = src;
+        apply_span(&mut span, f);
+        let mut argb = src;
+        apply_span_argb(&mut argb, f);
+        for i in 0..src.len() {
+            assert_eq!(span[i], apply(src[i], f));
+            assert_eq!(argb[i], (src[i] & 0xFF00_0000) | (apply(src[i], f) & 0x00FF_FFFF));
+        }
+    }
 }
 
 #[test]

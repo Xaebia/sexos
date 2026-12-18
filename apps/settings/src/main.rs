@@ -1498,14 +1498,35 @@ pub extern "C" fn _start() -> ! {
                                 gui.save_undo(&m.values);
                                 gui.active_profile = None;
                                 let next = if m.values.value(kid) == 0 { 1 } else { 0 };
-                                if persist_setting(&mut m, &live_arena, kid, next, &mut generation) && m.on_privacy() {
+                                if kid == id::SCREEN_READER {
+                                    let next_verb = if next != 0 && m.values.value(id::READER_VERBOSITY) == 0 {
+                                        2
+                                    } else if next == 0 {
+                                        0
+                                    } else {
+                                        m.values.value(id::READER_VERBOSITY)
+                                    };
+                                    persist_setting_batch(
+                                        &mut m,
+                                        &live_arena,
+                                        &[(id::SCREEN_READER, next), (id::READER_VERBOSITY, next_verb)],
+                                        &mut generation,
+                                    );
+                                } else if persist_setting(&mut m, &live_arena, kid, next, &mut generation) && m.on_privacy() {
                                     load_grants(&mut window, &mut m, gui, &mut rows);
                                 }
                             }
                             UiAction::SetSettingValue(kid, val) => {
                                 gui.save_undo(&m.values);
                                 gui.active_profile = None;
-                                if persist_setting(&mut m, &live_arena, kid, val, &mut generation) && m.on_privacy() {
+                                if kid == id::READER_VERBOSITY {
+                                    persist_setting_batch(
+                                        &mut m,
+                                        &live_arena,
+                                        &[(id::READER_VERBOSITY, val), (id::SCREEN_READER, (val != 0) as i32)],
+                                        &mut generation,
+                                    );
+                                } else if persist_setting(&mut m, &live_arena, kid, val, &mut generation) && m.on_privacy() {
                                     load_grants(&mut window, &mut m, gui, &mut rows);
                                 }
                             }
@@ -1642,6 +1663,24 @@ pub extern "C" fn _start() -> ! {
                                     &mut generation,
                                 );
                                 m.say("Reset all remembered close behaviors.");
+                            }
+                            UiAction::StepA11yFontScale(delta) => {
+                                let mut cfg = candy_gui::a11y_config_from(&m.values);
+                                let next = cfg.step_font_scale(delta) as i32;
+                                persist_setting(&mut m, &live_arena, id::FONT_SCALE_PCT, next, &mut generation);
+                                m.say("Updated UI text scale.");
+                            }
+                            UiAction::ApplyA11yHighContrastPreset => {
+                                let preset = a11y_settings::A11yConfig::high_contrast_preset();
+                                let pairs = candy_gui::a11y_config_pairs(&preset);
+                                persist_setting_batch(&mut m, &live_arena, &pairs, &mut generation);
+                                m.say("High contrast accessibility preset applied.");
+                            }
+                            UiAction::ResetA11yDefaults => {
+                                let std_cfg = a11y_settings::A11yConfig::standard();
+                                let pairs = candy_gui::a11y_config_pairs(&std_cfg);
+                                persist_setting_batch(&mut m, &live_arena, &pairs, &mut generation);
+                                m.say("Reset accessibility settings to standard defaults.");
                             }
                             UiAction::ResetCloseOverride(bit) => {
                                 if bit < 31 {
