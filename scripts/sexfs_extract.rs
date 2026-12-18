@@ -2,6 +2,9 @@
 #[path = "../crates/sexfs/src/lib.rs"]
 mod sexfs;
 use sexfs::{Device, BLOCK};
+#[path = "../crates/sex-pdx/src/program_pool.rs"]
+#[allow(dead_code)]
+mod program_pool;
 #[path = "../crates/sex-pdx/src/fs.rs"]
 mod file_protocol;
 mod app_catalog {

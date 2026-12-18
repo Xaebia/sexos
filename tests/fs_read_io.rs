@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 #[path="../crates/sex-pdx/src/app_catalog.rs"] mod app_catalog;
 #[path="../crates/sex-pdx/src/fs.rs"] mod fs;
+#[path="../crates/sex-pdx/src/program_pool.rs"] #[allow(dead_code)] mod program_pool;
 use fs::ReadIoStats as Stats;
 
 #[test]

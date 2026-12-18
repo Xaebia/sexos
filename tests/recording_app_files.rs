@@ -7,7 +7,9 @@ use std::{alloc::{alloc_zeroed,dealloc,Layout},collections::VecDeque,sync::Mutex
 #[path="../crates/sex-pdx/src/memory_region.rs"]pub mod memory_region;
 pub use memory_region::MemoryRegionInfo;
 pub mod recording {pub const TURN_BYTES:usize=32768;}
+#[path = "../crates/sex-pdx/src/program_pool.rs"] pub mod program_pool;
 pub mod app_catalog {
+    pub use super::program_pool;
     pub const SPINDLE_TARGETS:[u32;2]=[12,35];
     pub struct Row{pub ordinal:u8}
     pub fn by_target(target:u32)->Option<Row>{(target==42).then_some(Row{ordinal:1})}
