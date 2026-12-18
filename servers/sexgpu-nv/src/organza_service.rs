@@ -34,6 +34,8 @@ pub(super) const DMA_BYTES: usize = PUSH_BYTES + 2 * SURF_BYTES;
 const WAIT_MS: u64 = 200;
 /// Where Display's two frame spans sit in the lane's address space.
 const FRAME_VA: u64 = 0x1_8000_0000;
+/// Off until the kernel lends GPU_SLOT through PD53's large window.
+const FRAMES_LARGE_WINDOW: bool = false;
 /// The read check: one linear block from the start of span 0, as a
 /// 2048 x 16 surface (128 KiB, the readback's size).
 const CHECK_W: u32 = 2048;
@@ -245,9 +247,21 @@ impl Organza {
             log!("{} frames stopped step=view", LABEL);
             return None;
         };
+        // A standing loan in the small slot window makes every VT-d drain answer
+        // VTD_ACTIVE_LOANS, which stops all NVK waits (x17 v512). Frames wait for a
+        // large-window lend of GPU_SLOT (asked of the kernel thread).
+        if !FRAMES_LARGE_WINDOW {
+            log!("{} frames waiting=large_window bytes={}", LABEL, info.length);
+            return None;
+        }
         let loan = match dma_lend::lend(df::GPU_SLOT, 0, info.length, dma_lend::DEVICE_READ | dma_lend::DEVICE_WRITE) {
             Ok(loan) => loan,
             Err(status) => { log!("{} frames stopped step=lend status={:#x} bytes={}", LABEL, status, info.length); return None; }
+        };
+        // Any failure from here gives the loan back: an unbound loan must not stay out.
+        let give_back = |why: &str, n: usize| {
+            log!("{} frames stopped step={} pins={}", LABEL, why, n);
+            let _ = dma_lend::give_back(loan.device_address);
         };
         // Pins hold at most MAX_PIN_PAGES each; consecutive binds make one range.
         let pages = info.length / PAGE;
@@ -256,7 +270,8 @@ impl Organza {
         while done < pages {
             let step = (pages - done).min(lane!(self).max_pin_pages());
             let Some(object) = lane!(self).pin_device(loan.device_address + done * PAGE, step).filter(|_| n < records.len()) else {
-                log!("{} frames stopped step=pin at_page={} pages={}", LABEL, done, pages);
+                for r in &records[..n] { lane!(self).unpin_device(r.w[1]); }
+                give_back("pin", n);
                 return None;
             };
             records[n] = bind(FRAME_VA + done * PAGE, object, step * PAGE);
@@ -266,7 +281,10 @@ impl Organza {
         let ok = lane!(self).submit_internal(session, bar0, clock, self.bind, &records[..n])
             .is_some_and(|p| lane!(self).wait_internal(session, bar0, clock, self.bind, p, WAIT_MS));
         if !ok {
-            log!("{} frames stopped step=bind pins={}", LABEL, n);
+            // A bind that may have half happened keeps its pins; the loan goes back
+            // only once nothing is bound (unpin refuses a bound object).
+            if records[..n].iter().all(|r| lane!(self).unpin_device(r.w[1])) { give_back("bind", n); }
+            else { log!("{} frames stopped step=bind pins={} kept=1", LABEL, n); }
             return None;
         }
         log!("{} frames lent=1 bytes={} pages={} pins={} device={:#x} peer={}", LABEL, info.length, pages, n,
@@ -343,8 +361,7 @@ impl Organza {
     /// copy every item into the named frame span, wait for the GPU.
     fn frame(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock, sequence: u64) -> u64 {
         let started = tsc();
-        let Some(frames) = self.frames else { return wire::BUSY };
-        let Some(view) = self.scene_view() else { return wire::BUSY };
+        let Some(view) = self.scene_view() else { return wire::GPU_LOST };
         // SAFETY: PD53's own static, only touched here; the view is SCENE_BYTES long.
         let page = unsafe {
             let copy = &mut *core::ptr::addr_of_mut!(SCENE_COPY);
@@ -353,7 +370,7 @@ impl Organza {
         };
         let Some((w, h)) = wire::Page::frame_size(page) else { return wire::BAD_PAGE };
         let Some(layout) = sex_pdx::display_frames::Layout::new(w as u64, h as u64, w as u64 * 4) else { return wire::BAD_PAGE };
-        if layout.total_bytes() > frames.bytes || (w * 4) % 64 != 0 { return wire::BAD_PAGE; }
+        if (w * 4) % 64 != 0 { return wire::BAD_PAGE; }
         let mut sources = [None; wire::MAX_SOURCES];
         let mut items = [None; wire::MAX_ITEMS];
         let Some(header) = wire::Page::decode(page, w, h, &mut sources, &mut items) else { return wire::BAD_PAGE };
@@ -370,6 +387,13 @@ impl Organza {
                 None => return wire::UNKNOWN_SOURCE,
             }
         }
+        // Without Display's frames (no large-window lend yet) the loans above
+        // are still proven; GPU_LOST turns Display's link off for this boot.
+        let Some(frames) = self.frames else {
+            log!("{} frame stopped step=frames sequence={} sources={}", LABEL, sequence, header.sources);
+            return wire::GPU_LOST;
+        };
+        if layout.total_bytes() > frames.bytes { return wire::BAD_PAGE; }
         let target = Surface { va: FRAME_VA + header.target as u64 * layout.span_bytes(), pitch: w * 4, width: w, height: h,
             format: Format::Xrgb8888 };
         let mut list = [Item::Fill { rect: Rect::new(0, 0, 0, 0), color: 0 }; wire::MAX_ITEMS];

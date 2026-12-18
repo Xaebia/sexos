@@ -197,10 +197,9 @@ mod link {
 
     use sex_pdx::display_frames::{SCENE_BYTES, SCENE_REGION_ID, SCENE_SLOT};
 
-    /// Display's route to the GPU service (asked of the kernel thread as
-    /// display_frames::GPU_ROUTE_SLOT). PENDING: until it exists the call
-    /// fails and Display keeps the CPU path.
-    const GPU_ROUTE_SLOT: u64 = 0;
+    /// Display's route to the GPU service (kernel PR 1535): absent on a boot
+    /// without it, and then the call fails and Display keeps the CPU path.
+    use sex_pdx::display_frames::GPU_ROUTE_SLOT;
 
     static mut SEQUENCE: u64 = 0;
     /// Display's view of the scene page: 0 not looked up, 1 absent, else its address.
