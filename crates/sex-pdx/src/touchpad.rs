@@ -101,6 +101,9 @@ pub struct Found {
     /// The pad's pin when its interrupt comes through the AMD FCH GPIO controller; `irq`
     /// is then that controller's shared line.
     pub amd_pin: Option<AmdPin>,
+    /// True when the AMD FCH controller (`AMDI0019`) shares the I2C bus with the PSP
+    /// and requires bus-idle / semaphore arbitration around transactions.
+    pub psp_shared: bool,
 }
 
 /// An I/O APIC line as the I/O APIC sees it (after any pad inversion).
@@ -119,14 +122,15 @@ impl Found {
         let a1 = self.hid_register as u64 | self.gpio_pin.map_or(0, |p| p as u64 | 1 << 16) << 16
             | self.irq.map_or(0, |i| (i.gsi as u64 & 0x3ff) | 1 << 10 | (i.edge as u64) << 11 | (i.active_low as u64) << 12) << 33
             | self.amd_pin.map_or(0, |p| 1 << 46 | (p.edge as u64) << 47 | (p.active_low as u64) << 48)
-            | (self.clock_mhz as u64) << 49;
+            | (self.clock_mhz as u64) << 49
+            | (self.psp_shared as u64) << 57;
         let a2 = self.counts.map_or(0, |(h, l, s)| h as u64 | (l as u64) << 16 | (s as u64) << 32 | 1 << 48)
             | self.amd_pin.map_or(0, |p| (p.offset as u64 & 0xfff) << 49);
         [a0, a1, a2]
     }
     pub fn decode(w: [u64; 3]) -> Option<Self> {
         let [a0, a1, a2] = w;
-        if a1 >> 57 != 0 || a2 >> 61 != 0 { return None; }
+        if a1 >> 58 != 0 || a2 >> 61 != 0 { return None; }
         if a0 >> 43 & 1 == 0 && a0 >> 44 != 0 { return None; }
         let khz = (a0 >> 16 & 0xffff) as u32;
         if khz == 0 { return None; }
@@ -144,6 +148,7 @@ impl Found {
             platform: (a0 >> 43 & 1 != 0).then_some(((a0 >> 44) << 12) as u32),
             clock_mhz: (a1 >> 49) as u8,
             amd_pin: amd.then(|| AmdPin { pin: gpio_pin.unwrap_or(0), edge: a1 >> 47 & 1 != 0, active_low: a1 >> 48 & 1 != 0, offset: (a2 >> 49 & 0xfff) as u16 }),
+            psp_shared: a1 >> 57 & 1 != 0,
         })
     }
 }

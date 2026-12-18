@@ -14,6 +14,8 @@ pub mod verb {
     pub const GET_PIN_SENSE: u32 = 0xf09;
     pub const GET_PIN_WIDGET_CONTROL: u32 = 0xf07;
     pub const SET_PIN_WIDGET_CONTROL: u32 = 0x707;
+    pub const SET_UNSOLICITED_ENABLE: u32 = 0x708;
+    pub const UNSOL_ENABLE_BIT: u32 = 1 << 7;
     pub const SET_AMP_GAIN_MUTE: u32 = 0x3;
     pub const SET_EAPD_BTLENABLE: u32 = 0x70c;
     pub const SET_GPIO_DATA: u32 = 0x715;

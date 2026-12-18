@@ -298,6 +298,30 @@ pub mod dccg {
 pub const SEG3_GUESS: u32 = 0x9000;
 pub const fn s3(seg3: u32, reg: u32) -> u32 { (seg3 + reg) * 4 }
 
+/// Highest dword offset touched in MPC (segment 3): instance 3's MCM 3DLUT mode.
+pub const MPC_MAX_DWORD: u32 = mpc::MCM_3DLUT_MODE + 3 * mpc::MCM_STRIDE;
+
+/// True when `reg_bytes` (e.g. `AMD_REGISTERS`) covers segment 2 DCN registers
+/// up through PWRSEQ and segment 3 MPC registers at `seg3`.
+pub const fn registers_ready(reg_bytes: u64, seg3: u32) -> bool {
+    let min_seg2 = crate::backlight::pwrseq(1, crate::backlight::BL_PWM_GRP1_REG_LOCK) as u64 + 4;
+    let max_seg3 = (seg3 as u64 + MPC_MAX_DWORD as u64 + 1) * 4;
+    reg_bytes >= min_seg2 && max_seg3 <= reg_bytes
+}
+
+/// Resolves DCN segment 3 (MPC base in dwords) from IP discovery when present
+/// and fitting inside `reg_bytes`, otherwise safely falling back to [`SEG3_GUESS`].
+pub fn resolve_seg3(discovery: Option<&crate::discovery::Discovery<'_>>, reg_bytes: u64) -> (u32, bool) {
+    if let Some(d) = discovery {
+        if let Some(seg3) = d.find(crate::discovery::hw::DMU, 0).and_then(|ip| ip.base(3)) {
+            if seg3 != 0 && registers_ready(reg_bytes, seg3) {
+                return (seg3, true);
+            }
+        }
+    }
+    (SEG3_GUESS, false)
+}
+
 /// HUBP / HUBPREQ / HUBPRET (one stride for all three), segment 2.
 pub mod hubp {
     pub const STRIDE: u32 = 0xDC;
@@ -657,4 +681,121 @@ pub mod vpg {
     pub const HDMI_DB_DISABLE: u32 = 1 << 12;
     pub const AFMT_CNTL: u32 = 0x20BA;
     pub const AFMT_AUDIO_CLOCK_EN: u32 = 1 << 0;
+}
+
+/// DCN 3.5+ HUBP / DPP / MPC / OPTC (OTG+ODM) plane scanout & page-flip coordination.
+///
+/// Studied against Linux `drivers/gpu/drm/amd/display/dc/` (`dcn35_hubp.c`, `dcn35_dpp.c`,
+/// `dcn35_mpc.c`, `dcn35_optc.c`) and AMD's `dcn_3_5_1_offset.h` / `dcn_3_5_1_sh_mask.h`.
+///
+/// Assumptions / guesses (Rule 9):
+/// - `seg3` defaults to `SEG3_GUESS` (0x9000, Yellow Carp DCN 3.1 family) when IP discovery
+///   is unavailable; real hardware may place MPC at a different segment 3 base.
+/// - Linear ARGB8888 scanout assumes UEFI GOP or `wire::light` already allocated DET for `pipe`.
+pub mod scanout {
+    use super::{dpp, hubp, mpc, odm, otg, set, update};
+    use crate::asic::{Asic, Layout};
+    use crate::{plane, Error, Mmio};
+
+    /// Plane scanout configuration for a single DCN 3.5+ HUBP->DPP->MPC->OPTC pipeline.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PlaneScanout {
+        pub pipe: u32,
+        pub otg: u32,
+        pub opp: u32,
+        pub seg3: u32,
+        /// Linear ARGB8888 surface address in display address space (256-byte aligned, <= 48-bit).
+        pub address: u64,
+        pub pitch_px: u32,
+        pub width: u32,
+        pub height: u32,
+    }
+
+    /// Programs HUBP, DPP, MPC, and OPTC (ODM + OTG lock) for linear ARGB8888 scanout on DCN 3.5+.
+    pub fn program_plane_scanout(m: &mut impl Mmio, asic: &Asic, cfg: &PlaneScanout) -> Result<(), Error> {
+        if asic.layout != Layout::Dcn35 {
+            return Err(Error::NotSupported);
+        }
+        if cfg.width == 0 || cfg.height == 0 || cfg.pitch_px < cfg.width || cfg.address & 0xFF != 0 || cfg.address >> 48 != 0 {
+            return Err(Error::BadArgument);
+        }
+        if cfg.pipe >= asic.pipes || cfg.otg >= asic.otgs {
+            return Err(Error::BadArgument);
+        }
+
+        plane::otg_lock(m, asic, cfg.otg);
+
+        // OPTC / ODM: route `opp` into `otg` as a single active segment and enable ODM input clock.
+        update(m, odm::at(cfg.otg, odm::INPUT_CLOCK_CONTROL), &[
+            (odm::INPUT_CLK_GATE_DIS, 1),
+            (odm::INPUT_CLK_EN, 1),
+        ]);
+        update(m, odm::at(cfg.otg, odm::DATA_SOURCE_SELECT), &[
+            (odm::NUM_OF_INPUT_SEGMENT, 0),
+            (odm::SEG0_SRC_SEL, cfg.opp),
+        ]);
+        set(m, odm::at(cfg.otg, odm::WIDTH_CONTROL), &[(odm::SEGMENT_WIDTH, cfg.width)]);
+
+        // HUBP: enable clock, set linear ARGB8888, pitch, primary viewport, VTG select, unblank, and address.
+        update(m, hubp::at(cfg.pipe, hubp::CLK_CNTL), &[(hubp::CLOCK_ENABLE, 1)]);
+        set(m, hubp::at(cfg.pipe, hubp::SURFACE_CONFIG), &[(hubp::SURFACE_PIXEL_FORMAT, hubp::PIXEL_FORMAT_ARGB8888)]);
+        set(m, hubp::at(cfg.pipe, hubp::TILING_CONFIG), &[(hubp::SW_MODE, 0)]);
+        set(m, hubp::at(cfg.pipe, hubp::SURFACE_PITCH), &[(hubp::PITCH, cfg.pitch_px - 1)]);
+        m.write(hubp::at(cfg.pipe, hubp::PRI_VIEWPORT_START), 0);
+        set(m, hubp::at(cfg.pipe, hubp::PRI_VIEWPORT_DIMENSION), &[
+            (hubp::VP_LO, cfg.width),
+            (hubp::VP_HI, cfg.height),
+        ]);
+        update(m, hubp::at(cfg.pipe, hubp::DCHUBP_CNTL), &[
+            (hubp::BLANK_EN, 0),
+            (hubp::VTG_SEL, cfg.otg),
+        ]);
+        plane::flip(m, cfg.pipe, cfg.address)?;
+
+        // DPP: enable clock, bypass colour management/scaler for linear ARGB8888, match output size.
+        update(m, dpp::at(cfg.pipe, dpp::DPP_CONTROL), &[(dpp::DPP_CLOCK_ENABLE, 1)]);
+        set(m, dpp::at(cfg.pipe, dpp::CNVC_SURFACE_PIXEL_FORMAT), &[(dpp::CNVC_PIXEL_FORMAT, hubp::PIXEL_FORMAT_ARGB8888)]);
+        set(m, dpp::at(cfg.pipe, dpp::FORMAT_CONTROL), &[
+            (dpp::FORMAT_EXPANSION_MODE, dpp::EXPANSION_MODE_ZERO),
+            (dpp::CNVC_BYPASS, 1),
+        ]);
+        m.write(dpp::at(cfg.pipe, dpp::RECOUT_START), 0);
+        set(m, dpp::at(cfg.pipe, dpp::RECOUT_SIZE), &[(dpp::SIZE_W, cfg.width), (dpp::SIZE_H, cfg.height)]);
+        set(m, dpp::at(cfg.pipe, dpp::MPC_SIZE), &[(dpp::SIZE_W, cfg.width), (dpp::SIZE_H, cfg.height)]);
+        set(m, dpp::at(cfg.pipe, dpp::CM_CONTROL), &[(dpp::CM_BYPASS, 1)]);
+
+        // MPC: bind MPCC[pipe] top layer -> OPP[opp] in top-layer-only mode.
+        set(m, mpc::mpcc(cfg.seg3, cfg.pipe, mpc::TOP_SEL), &[(mpc::SEL, cfg.pipe)]);
+        set(m, mpc::mpcc(cfg.seg3, cfg.pipe, mpc::BOT_SEL), &[(mpc::SEL, 0xF)]);
+        set(m, mpc::mpcc(cfg.seg3, cfg.pipe, mpc::OPP_ID), &[(mpc::SEL, cfg.opp)]);
+        set(m, mpc::mpcc(cfg.seg3, cfg.pipe, mpc::CONTROL), &[(mpc::MODE, mpc::BLEND_MODE_TOP_LAYER_ONLY)]);
+        set(m, mpc::out_mux(cfg.seg3, cfg.opp), &[(mpc::OUT_MUX, cfg.pipe)]);
+
+        plane::otg_unlock(m, asic, cfg.otg);
+        Ok(())
+    }
+
+    /// Arms an atomic vsync page flip across all ODM pipes on `otg_index` under OPTC master lock.
+    pub fn flip_pipes(m: &mut impl Mmio, asic: &Asic, otg_index: u32, pipes: &[Option<u32>], address: u64) -> Result<(), Error> {
+        if asic.layout != Layout::Dcn35 {
+            return Err(Error::NotSupported);
+        }
+        plane::otg_lock(m, asic, otg_index);
+        let res = pipes.iter().flatten().try_for_each(|&p| plane::flip(m, p, address));
+        plane::otg_unlock(m, asic, otg_index);
+        res
+    }
+
+    /// True if any pipe's HUBP flip is still pending scanout latch.
+    pub fn any_flip_pending(m: &mut impl Mmio, pipes: &[Option<u32>]) -> bool {
+        pipes.iter().flatten().any(|&p| !plane::flip_done(m, p))
+    }
+
+    /// Current OTG master enable and frame count snapshot (`(enabled, frame_count)`).
+    pub fn otg_status(m: &mut impl Mmio, asic: &Asic, otg_index: u32) -> (bool, u32) {
+        let late = crate::regs::otg_late(asic.layout);
+        let ctrl = m.read(otg::at(otg_index, late.control));
+        let fc = plane::frame_count(m, asic, otg_index);
+        (ctrl & otg::MASTER_EN != 0, fc)
+    }
 }

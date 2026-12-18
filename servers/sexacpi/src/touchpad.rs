@@ -39,12 +39,7 @@ fn read32(address: u64) -> Option<u32> {
 }
 
 fn hid_of(aml: &Aml, dev: &AmlName) -> Option<alloc::string::String> {
-    let o = eval(aml, dev, "_HID", Vec::new())?;
-    match &*o {
-        Object::Integer(v) => Some(alloc::string::String::from_utf8_lossy(&w::eisa_id(*v as u32)).into_owned()),
-        Object::String(s) => Some(s.clone()),
-        _ => None,
-    }
+    crate::ids_of(aml, dev).into_iter().next()
 }
 
 /// The I/O APIC input behind a `GpioInt` pin, or why there is none.
@@ -107,24 +102,44 @@ fn crs_memory_irq(aml: &Aml, dev: &AmlName) -> Result<((u32, u32), Option<Irq>),
     Ok((mem.ok_or("no_memory")?, irq))
 }
 
-/// An AMD FCH I2C controller (no `_ADR`): its register address, which must be one of
-/// the pages BOOT lent Input, and its input clock in MHz.
-fn fch_controller(aml: &Aml, controller: &AmlName) -> Result<(u32, u8), &'static str> {
-    let hid = hid_of(aml, controller).ok_or("controller_no_adr")?;
-    if hid == "AMDI0019" { return Err("controller_shared_with_psp"); }
-    let mhz = sex_i2c_dw::timing::amd_clock(&hid).ok_or("controller_no_adr")? / 1_000_000;
+/// An AMD FCH I2C controller (no `_ADR`): its register address, input clock in MHz,
+/// and whether the bus is shared with the AMD PSP (`AMDI0019` with `_SEM != 0`).
+/// Checks both `_HID` and `_CID` so compatible IDs (`AMDI0010`/`AMDI0019`) resolve.
+fn fch_controller(aml: &Aml, controller: &AmlName) -> Result<(u32, u8, bool), &'static str> {
+    let ids = crate::ids_of(aml, controller);
+    let (hid, mhz) = ids.iter().find_map(|id| {
+        sex_i2c_dw::timing::amd_clock(id).map(|hz| (id.clone(), hz / 1_000_000))
+    }).ok_or("controller_no_adr")?;
+    let sem = eval_int(aml, controller, "_SEM");
+    let psp_shared = hid == "AMDI0019" && sem != Some(0);
     let ((base, _), _) = crs_memory_irq(aml, controller).map_err(|_| "controller_no_crs")?;
-    serial_println!("[sexacpi.touchpad.fch] controller={} hid={} base={:#x} lent={}", controller, hid, base, t::amd_slot(base).is_some() as u8);
-    if base & 0xfff != 0 || t::amd_slot(base).is_none() || base & !0xfff == t::AMD_GPIO_PAGE { return Err("controller_not_lent"); }
-    Ok((base, mhz as u8))
+    serial_println!("[sexacpi.touchpad.fch] controller={} hid={} base={:#x} lent={} psp_shared={} sem={}",
+        controller, hid, base, t::amd_slot(base).is_some() as u8, psp_shared as u8, sem.map_or(-1, |v| v as i64));
+    if base & 0xfff != 0 || t::amd_slot(base).is_none() || base & !0xfff == t::AMD_GPIO_PAGE & !0xfff { return Err("controller_not_lent"); }
+    Ok((base, mhz as u8, psp_shared))
 }
 
 /// A pad pin on the AMD FCH GPIO controller: the controller's shared line and the pin.
 fn amd_line(aml: &Aml, path: &AmlName, pin: u16, edge: bool, active_low: bool) -> Result<(Irq, AmdPin), &'static str> {
-    let ((base, _), irq) = crs_memory_irq(aml, path).map_err(|_| "gpio_no_crs")?;
+    let crs = eval(aml, path, "_CRS", Vec::new()).ok_or("gpio_no_crs")?;
+    let Object::Buffer(bytes) = &*crs else { return Err("gpio_crs_not_buffer") };
+    let (mut bases, mut irq) = (Vec::new(), None);
+    resources::parse(bytes, |r| match r {
+        Resource::Memory { base, .. } => bases.push(base),
+        Resource::Interrupt { number, edge, active_low } if irq.is_none() && number <= 0x3ff => {
+            irq = Some(Irq { gsi: number as u16, edge, active_low })
+        }
+        _ => {}
+    });
     let irq = irq.ok_or("gpio_no_line")?;
-    serial_println!("[sexacpi.touchpad.gpio] chip=amd pin={} base={:#x} line={} edge={} active_low={}", pin, base, irq.gsi, edge as u8, active_low as u8);
-    if base & !0xfff != t::AMD_GPIO_PAGE { return Err("gpio_not_lent"); }
+    let base = if amd_gpio::is_rgpio(pin) {
+        bases.get(1).copied().or_else(|| bases.first().copied())
+    } else {
+        bases.first().copied()
+    }.ok_or("gpio_no_crs")?;
+    serial_println!("[sexacpi.touchpad.gpio] chip=amd pin={} base={:#x} rgpio={} line={} edge={} active_low={}",
+        pin, base, amd_gpio::is_rgpio(pin) as u8, irq.gsi, edge as u8, active_low as u8);
+    if base & !0xfff != t::AMD_GPIO_PAGE & !0xfff { return Err("gpio_not_lent"); }
     if amd_gpio::pin_offset(pin).is_none() { return Err("gpio_pin_unknown"); }
     Ok((irq, AmdPin { pin, edge, active_low, offset: (base & 0xfff) as u16 }))
 }
@@ -137,27 +152,36 @@ fn path_from(bytes: &[u8], scope: &AmlName) -> Option<AmlName> {
 }
 
 fn hid_register(aml: &Aml, dev: &AmlName) -> Option<u16> {
+    use sex_hid_touch::acpi_hid::{decode_hid_descriptor_register, dsm_supports_hid_descriptor, DSM_FN_HID_DESCRIPTOR_ADDR, DSM_FN_SUPPORTED, UUID_I2C_HID};
     for rev in [1u64, 0u64] {
-        let args = alloc::vec![
-            WrappedObject::new(Object::Buffer(dsm_uuid().to_vec())),
+        // Check _DSM function 0 (supported functions bitmask) if present; fall back cleanly if omitted.
+        let q0_args = alloc::vec![
+            WrappedObject::new(Object::Buffer(UUID_I2C_HID.to_vec())),
             WrappedObject::new(Object::Integer(rev)),
-            WrappedObject::new(Object::Integer(1)),
+            WrappedObject::new(Object::Integer(DSM_FN_SUPPORTED)),
+            WrappedObject::new(Object::Package(Vec::new())),
+        ];
+        if let Some(q0) = eval(aml, dev, "_DSM", q0_args) {
+            if let Object::Buffer(mask) = &*q0 {
+                if !mask.is_empty() && !dsm_supports_hid_descriptor(mask) {
+                    continue;
+                }
+            }
+        }
+        let args = alloc::vec![
+            WrappedObject::new(Object::Buffer(UUID_I2C_HID.to_vec())),
+            WrappedObject::new(Object::Integer(rev)),
+            WrappedObject::new(Object::Integer(DSM_FN_HID_DESCRIPTOR_ADDR)),
             WrappedObject::new(Object::Package(Vec::new())),
         ];
         let Some(o) = eval(aml, dev, "_DSM", args) else { continue };
         match &*o {
             Object::Integer(v) => return Some(*v as u16),
-            Object::Buffer(b) if b.len() >= 2 => return Some(u16::from_le_bytes([b[0], b[1]])),
-            Object::Buffer(b) if b.len() == 1 => return Some(b[0] as u16),
+            Object::Buffer(b) => if let Some(reg) = decode_hid_descriptor_register(b) { return Some(reg); },
             _ => {}
         }
     }
     None
-}
-
-/// `3cdff6f7-4267-4555-ad05-b30a3d8938de` in ACPI's byte order (HID over I2C 1.0 §5.1).
-fn dsm_uuid() -> [u8; 16] {
-    [0xF7, 0xF6, 0xDF, 0x3C, 0x67, 0x42, 0x55, 0x45, 0xAD, 0x05, 0xB3, 0x0A, 0x3D, 0x89, 0x38, 0xDE]
 }
 
 fn power_on(aml: &Aml, dev: &AmlName) {
@@ -263,7 +287,7 @@ pub fn describe(aml: &Aml, dev: &AmlName) -> Result<Found, &'static str> {
         (Some(i), _) => Ok(i),
         (None, Some((pin, edge, active_low, source))) => {
             let path = path_from(source, dev);
-            let amd = path.as_ref().and_then(|p| hid_of(aml, p)).is_some_and(|h| amd_gpio::is_controller(&h));
+            let amd = path.as_ref().is_some_and(|p| crate::ids_of(aml, p).iter().any(|h| amd_gpio::is_controller(h)));
             match (amd, path) {
                 (true, Some(path)) => amd_line(aml, &path, *pin, *edge, *active_low).map(|(irq, p)| { amd_pin = Some(p); irq }),
                 _ => gpio_line(aml, dev, *pin, *edge, *active_low, source),
@@ -276,6 +300,7 @@ pub fn describe(aml: &Aml, dev: &AmlName) -> Result<Found, &'static str> {
         bus: 0, device: (adr >> 16) as u8 & 31, function: (adr & 7) as u8, address, ten_bit, khz, hid_register: hid,
         counts: counts(aml, &controller, khz), gpio_pin: gpio.map(|g| g.0), irq: irq.ok(),
         platform: platform.map(|p| p.0), clock_mhz: platform.map_or(0, |p| p.1), amd_pin,
+        psp_shared: platform.is_some_and(|p| p.2),
     })
 }
 

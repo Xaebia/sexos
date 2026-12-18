@@ -17,10 +17,14 @@ pub struct Frame {
     pub count: usize,
     /// The pad's own click (clickpads press the whole surface).
     pub button: bool,
+    /// Bitmask of contact IDs (`1 << (id & 31)`) that were flagged as a palm
+    /// (Tip=1 with Confidence=0 or oversized Width/Height) in this report.
+    pub palm_mask: u32,
 }
 impl Frame {
     pub fn down(&self) -> impl Iterator<Item = &Contact> { self.contacts[..self.count].iter().filter(|c| c.down) }
     pub fn fingers(&self) -> usize { self.down().count() }
+    pub fn any_palm(&self) -> bool { self.palm_mask != 0 }
 }
 
 /// A relative pointer report from a touchpad's fallback Mouse collection.
@@ -54,27 +58,116 @@ pub fn decode(l: &Layout, raw: &[u8]) -> Option<Frame> {
     let reported = l.field(d::PAGE_DIGITIZER, d::USAGE_CONTACT_COUNT).and_then(|c| d::value(c, report)).map(|v| v.max(0) as usize);
     let slots = (l.fingers as usize).min(d::MAX_FINGERS);
     let mut n = reported.map_or(slots, |c| c.min(slots));
-    // Hybrid single-slot pads send Contact Count = 0 on continuation packets while tip is down.
-    if n == 0 && slots == 1 {
-        let tip0 = l.finger_field(0, d::PAGE_DIGITIZER, d::USAGE_TIP_SWITCH)
-            .and_then(|fd| d::value(fd, report)).unwrap_or(0) != 0;
-        if tip0 { n = 1; }
+    // Hybrid single/multi-slot pads send Contact Count = 0 on continuation packets while tips are down.
+    if n == 0 && slots >= 1 {
+        let mut active = 0usize;
+        for i in 0..slots {
+            if l.finger_field(i as u8, d::PAGE_DIGITIZER, d::USAGE_TIP_SWITCH)
+                .and_then(|fd| d::value(fd, report))
+                .unwrap_or(0) != 0
+            {
+                active = i + 1;
+            }
+        }
+        n = active;
     }
+    let mut palm_mask = 0u32;
     for i in 0..n {
         let i8 = i as u8;
         let get = |page, usage| l.finger_field(i8, page, usage).and_then(|fd| d::value(fd, report));
         let tip = get(d::PAGE_DIGITIZER, d::USAGE_TIP_SWITCH).unwrap_or(0) != 0;
         let confident = get(d::PAGE_DIGITIZER, d::USAGE_CONFIDENCE).map_or(true, |v| v != 0);
+        let oversized = l.finger_field(i8, d::PAGE_DIGITIZER, d::USAGE_WIDTH).is_some_and(|fw| {
+            let max_w = fw.logical_max.max(1);
+            d::value(fw, report).is_some_and(|w| w * 2 >= max_w)
+        }) || l.finger_field(i8, d::PAGE_DIGITIZER, d::USAGE_HEIGHT).is_some_and(|fh| {
+            let max_h = fh.logical_max.max(1);
+            d::value(fh, report).is_some_and(|h| h * 2 >= max_h)
+        });
+        let id = get(d::PAGE_DIGITIZER, d::USAGE_CONTACT_ID).unwrap_or(i as i32) as u8;
+        let is_palm = tip && (!confident || oversized);
+        if is_palm {
+            palm_mask |= 1u32 << (id & 31);
+        }
         f.contacts[i] = Contact {
-            id: get(d::PAGE_DIGITIZER, d::USAGE_CONTACT_ID).unwrap_or(i as i32) as u8,
+            id,
             x: get(d::PAGE_DESKTOP, d::USAGE_X)?,
             y: get(d::PAGE_DESKTOP, d::USAGE_Y)?,
-            down: tip && confident,
+            down: tip && confident && !oversized,
         };
     }
     f.count = n;
     f.button = l.field(d::PAGE_BUTTON, 1).and_then(|b| d::value(b, report)).unwrap_or(0) != 0;
+    f.palm_mask = palm_mask;
     Some(f)
+}
+
+/// Stateful assembler for hybrid multi-packet Precision Touchpad reports (Synaptics/ELAN)
+/// where a descriptor carries fewer finger slots than `Contact Count` (first packet has
+/// `Contact Count = N > slots`, continuation packets carry `Contact Count = 0`).
+#[derive(Clone, Debug, Default)]
+pub struct FrameAssembler {
+    pending: Frame,
+    expected: usize,
+}
+
+impl FrameAssembler {
+    pub const fn new() -> Self {
+        Self {
+            pending: Frame {
+                contacts: [Contact { id: 0, x: 0, y: 0, down: false }; d::MAX_FINGERS],
+                count: 0,
+                button: false,
+                palm_mask: 0,
+            },
+            expected: 0,
+        }
+    }
+
+    /// Feeds one raw input report; returns `Some(Frame)` once all expected contacts for
+    /// this scan are present (immediately for single-packet reports).
+    pub fn push(&mut self, l: &Layout, raw: &[u8]) -> Option<Frame> {
+        let report = if l.uses_report_ids {
+            let first = *raw.first()?;
+            if Some(first) != l.touch_report { return None; }
+            &raw[1..]
+        } else {
+            if l.touch_report.is_none() { return None; }
+            raw
+        };
+        let reported = l.field(d::PAGE_DIGITIZER, d::USAGE_CONTACT_COUNT)
+            .and_then(|c| d::value(c, report))
+            .map(|v| v.max(0) as usize);
+        let slots = (l.fingers as usize).min(d::MAX_FINGERS);
+        let part = decode(l, raw)?;
+
+        if let Some(cnt) = reported {
+            if cnt > slots && slots > 0 {
+                // First packet of a multi-packet hybrid scan.
+                self.pending = part;
+                self.expected = cnt.min(d::MAX_FINGERS);
+                return None;
+            }
+            if cnt == 0 && self.expected > 0 {
+                // Continuation packet: append slot contacts until `expected` reached.
+                for c in part.contacts[..part.count].iter().copied() {
+                    if self.pending.count < self.expected && self.pending.count < d::MAX_FINGERS {
+                        self.pending.contacts[self.pending.count] = c;
+                        self.pending.count += 1;
+                    }
+                }
+                self.pending.palm_mask |= part.palm_mask;
+                self.pending.button |= part.button;
+                if self.pending.count >= self.expected {
+                    self.expected = 0;
+                    return Some(self.pending);
+                }
+                return None;
+            }
+        }
+        self.expected = 0;
+        Some(part)
+    }
 }
 
 /// Decodes a Mouse-collection report when the touchpad is in mouse emulation mode.

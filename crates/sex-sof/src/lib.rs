@@ -22,6 +22,7 @@
 //! Studied: Linux `sound/soc/sof/intel/` and SOF's `include/ipc/` (BSD-3-Clause).
 #![no_std]
 
+pub mod amd_acp;
 pub mod boot;
 pub mod fw;
 pub mod hw;

@@ -257,6 +257,18 @@ def markdown(data):
         cls = "any" if c["class"] == "_" else ".".join(x[2:] if x != "_" else "*" for x in (c["class"], c["subclass"], c["prog_if"]))
         svc = SERVICES.get(c["service"], (c["service"].lower(), ""))[0]
         out.append(f"| {c['name']} | {cls} | {c['only']} | {svc} | {SUPPORT[c['support']][0]} |")
+    out += [
+        "",
+        "## ASUS TUF A14 (Strix Point / Strix Halo) bringup checklist",
+        "",
+        "Checklist before declaring second-machine desktop parity on physical A14 hardware:",
+        "",
+        "- [ ] **Display + Accel (`sexdisplay`)**: DCN 3.5+ HUBP/DPP/MPC/OPTC plane scanout & page-flip cleanly lights native eDP panel; SMU DPM handshake + GFX1151 SDMA/PM4 2D blit selftest passes (`amd-display-*` trace filed via `docs/sdk/HARDWARE_REPLAY.md`).",
+        "- [ ] **Precision Touchpad (`sexinput` + `sexacpi`)**: DesignWare I2C-HID (`3cdff6f7-4267-4555-ad05-b30a3d8938de` `_DSM`) enumerates Synaptics/ELAN PTP report descriptor, hybrid multi-packet frames, two-finger scroll/tap, clickpad, and palm rejection.",
+        "- [ ] **Audio (`sexbell`)**: AMD ACP 6.3/7.0 (`1022:15e2`) SoundWire RT721 or HDA Realtek ALC287 (`Plan::apply_all` + `enable_jack_unsol`) plays PCM audio and detects headphone jack insertion/removal.",
+        "- [ ] **Wi-Fi (`sexnet`)**: MediaTek MT7925/RZ717 (`14c3:7925`/`0717`, `mt76` connac3) or Realtek RTL8852CE (`10ec:c852`) probes cleanly (`wifi-mt76-*` trace filed), associates with WPA2/WPA3 AP, and passes DHCP/HTTP smoke test.",
+        "- [ ] **Suspend (`sexacpi`)**: AMD `PNP0D80` LPS0 `_DSM` + `AMDI0007`/SMU `OS_HINT` (`S0i3`) enters and wakes via `_PRW` GPE0 wake mask (`[sexacpi.amd.s0i3]`), restoring display, touchpad, Wi-Fi, and audio.",
+    ]
     return "\n".join(out) + "\n"
 
 

@@ -1,0 +1,13 @@
+name = "pr-1196"
+about = "Wi-Fi auto-join still joins at boot; hidden 5 GHz rescan is logged only when such a network is near"
+proof = "P3"
+
+[[step]]
+grep = '\[spindle\.wifi\.auto\]'
+within = 20
+
+[[step]]
+send = "wifi status"
+wait = 8
+expect = ['(?i)connected|joined|ssid=']
+forbid = ['(?i)panic']

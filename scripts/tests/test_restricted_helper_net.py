@@ -13,30 +13,36 @@ class NetPolicy(unittest.TestCase):
     def test_actual_all_task_row_flow_revocation(self):
         source = (ROOT / 'servers/sexnet/src/web.rs').read_text()
         rust = r'''
-#[derive(Clone,Copy,PartialEq,Eq)]struct Identity{pd:u32,task:u32}
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]struct Identity{pd:u32,task:u32}
 struct Engine<'a>{closed:Vec<(u8,usize)>,_l:core::marker::PhantomData<&'a ()>}
-impl Engine<'_>{fn open_udp_close(&mut self,index:usize){self.closed.push((1,index));}}
+impl Engine<'_>{fn open_udp_close(&mut self,index:usize){self.closed.push((1,index));}fn open_release_slot(&mut self,query_id:u16){self.closed.push((2,query_id as usize));}}
 struct Slot{owner:Option<(Identity,u8)>}
 impl Slot{fn free(&mut self,index:usize,engine:Option<&mut Engine<'static>>){self.owner=None;if let Some(e)=engine{e.closed.push((0,index));}}}
-struct SecureResolve{who:Identity,flow:usize}
-struct Service{bound:[u32;2],slots:Vec<Slot>,sockets:Vec<Option<(Identity,u8)>>,resolving:Option<(Identity,u64)>,secure_resolve:Option<SecureResolve>}
+#[derive(Clone,Copy,PartialEq,Eq)]enum SecurePhase{Connecting,Handshake,Exchange,Done}
+struct PlainResolveSlot{who:Identity,query_id:u16}
+struct SecureResolve{waiters:Vec<Identity>,flow:usize,phase:SecurePhase}
+struct Service{bound:[u32;2],slots:Vec<Slot>,sockets:Vec<Option<(Identity,u8)>>,plain_resolves:Vec<PlainResolveSlot>,secure_resolves:Vec<SecureResolve>}
 fn program_index(pd:u32)->Option<usize>{match pd{43=>Some(0),44=>Some(1),_=>None}}
 impl Service {
-''' + function(source, 'pub fn quarantine(') + r'''
+''' + function(source, 'pub fn quarantine(') + '\n' + function(source, 'fn release_plain_query_if_unused(') + r'''
 }
 #[test]fn all_target_tasks_closed_foreign_owners_untouched(){
  let own=Identity{pd:43,task:1};let stale=Identity{pd:43,task:2};let foreign=Identity{pd:44,task:3};
- let mut state=Service{bound:[2,3],slots:vec![Slot{owner:Some((own,0))},Slot{owner:Some((stale,0))},Slot{owner:Some((foreign,0))}],sockets:vec![Some((own,0)),Some((stale,0)),Some((foreign,0))],resolving:Some((stale,1)),secure_resolve:None};
+ let mut state=Service{bound:[2,3],slots:vec![Slot{owner:Some((own,0))},Slot{owner:Some((stale,0))},Slot{owner:Some((foreign,0))}],sockets:vec![Some((own,0)),Some((stale,0)),Some((foreign,0))],
+  plain_resolves:vec![PlainResolveSlot{who:stale,query_id:7},PlainResolveSlot{who:foreign,query_id:8},PlainResolveSlot{who:own,query_id:8}],secure_resolves:Vec::new()};
  let mut engine=Engine{closed:Vec::new(),_l:core::marker::PhantomData};state.quarantine(43,Some(&mut engine));
  assert_eq!(state.bound,[0,3]);assert!(state.slots[0].owner.is_none()&&state.slots[1].owner.is_none());assert!(state.slots[2].owner.is_some());
- assert!(state.sockets[0].is_none()&&state.sockets[1].is_none()&&state.sockets[2].is_some());assert!(state.resolving.is_none());assert_eq!(engine.closed,vec![(0,0),(0,1),(1,0),(1,1)]);
- state.quarantine(43,Some(&mut engine));assert_eq!(engine.closed.len(),4);
- state.resolving=Some((foreign,1));state.quarantine(43,None);assert!(state.resolving.is_some());
- // A DoH/DoT lookup the row started is ended with its flow; a foreign one stays.
- state.slots[0].owner=Some((own,0));state.secure_resolve=Some(SecureResolve{who:own,flow:0});state.quarantine(43,None);
- assert!(state.secure_resolve.is_none()&&state.slots[0].owner.is_none());
- state.slots[2].owner=Some((foreign,0));state.secure_resolve=Some(SecureResolve{who:foreign,flow:2});state.quarantine(43,None);
- assert!(state.secure_resolve.is_some()&&state.slots[2].owner.is_some());
+ assert!(state.sockets[0].is_none()&&state.sockets[1].is_none()&&state.sockets[2].is_some());
+ // The row's plain lookups end; a query id a foreign task still waits on is not released.
+ assert_eq!(state.plain_resolves.len(),1);assert_eq!(state.plain_resolves[0].who,foreign);
+ assert_eq!(engine.closed,vec![(0,0),(0,1),(1,0),(1,1),(2,7)]);
+ state.quarantine(43,Some(&mut engine));assert_eq!(engine.closed.len(),5);
+ // A DoH/DoT lookup only the row waits on is ended with its flow; a shared or foreign one stays.
+ state.slots[0].owner=Some((own,0));state.secure_resolves=vec![SecureResolve{waiters:vec![own],flow:0,phase:SecurePhase::Exchange}];
+ state.slots[0].owner=Some((foreign,0));state.quarantine(43,None);
+ assert!(state.secure_resolves.is_empty()&&state.slots[0].owner.is_none());
+ state.slots[2].owner=Some((foreign,0));state.secure_resolves=vec![SecureResolve{waiters:vec![own,foreign],flow:2,phase:SecurePhase::Handshake}];state.quarantine(43,None);
+ assert_eq!(state.secure_resolves.len(),1);assert_eq!(state.secure_resolves[0].waiters,vec![foreign]);assert!(state.slots[2].owner.is_some());
 }
 '''
         with tempfile.TemporaryDirectory() as d:
@@ -51,7 +57,10 @@ impl Service {
         source = (ROOT / 'servers/sexnet/src/main.rs').read_text()
         self.assertLess(source.index('restriction.initialize('), source.index('    command_probe();'))
         owner = function(source, 'fn network_owner(')
-        self.assertLess(owner.index('restricted::denied(caller)'), owner.index('for slot'))
+        # The denial check comes before any app lifecycle slot lookup (a slot loop or
+        # the catalog lookup by target).
+        lookup = owner.index('for slot') if 'for slot' in owner else owner.index('by_target(caller)')
+        self.assertLess(owner.index('restricted::denied(caller)'), lookup)
         intake = source.index('        if restriction.message(')
         self.assertLess(intake, source.index('app_custody.reborn', intake))
         self.assertLess(intake, source.index('web.handle(', intake))

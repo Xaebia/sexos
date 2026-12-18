@@ -58,8 +58,8 @@ impl Bus for OnBus<'_> {
     }
 }
 
-/// The pad's pin on the AMD FCH GPIO controller.
-struct FchPin { regs: Mmio, pin: AmdPin }
+/// The pad's pin on the AMD FCH GPIO controller (plus primary GPIO block for RGPIO EOI).
+struct FchPin { primary: Mmio, regs: Mmio, pin: AmdPin }
 impl FchPin {
     fn update(&mut self, f: impl Fn(u32) -> u32) {
         if let Some(at) = amd_gpio::pin_offset(self.pin.pin) { let v = self.regs.read(at); self.regs.write(at, f(v)); }
@@ -105,7 +105,7 @@ static mut TUNING: Tuning = Tuning::DEFAULT;
 pub fn tune(t: Tuning) {
     unsafe { *core::ptr::addr_of_mut!(TUNING) = t; }
     if let Some(p) = unsafe { (*core::ptr::addr_of_mut!(PAD)).as_mut() } {
-        p.rec.config = Config::tuned(p.tp.extent.0, t);
+        p.rec.config = Config::tuned_with_extent(p.tp.extent.0, p.tp.extent.1, t);
     }
     serial_println!("[sexinput.touchpad.tune] speed={} accel={} scroll={} tap={} natural={} gestures={}",
         t.speed, t.accel, t.scroll, t.tap as u8, t.natural_scroll as u8, t.gestures as u8);
@@ -174,18 +174,24 @@ fn init_fch(f: &Found, base: u32) -> Result<Controller<Mmio>, &'static str> {
         serial_println!("[touchpad.i2c.fail] fch={:#x} err={:?}", base, e);
         "not_designware"
     })?;
+    ctrl.set_psp_shared(f.psp_shared);
     let hold = ctrl.keep_sda_hold();
     let (tx, rx) = ctrl.fifo_depths();
-    serial_println!("[sexinput.i2c.ready] fch={:#x} clock_mhz={} speed={} high={} low={} hold={:#x} from_firmware={} fifo={}/{} version={:#x}",
-        base, f.clock_mhz, f.khz.min(400), counts.high, counts.low, hold, f.counts.is_some() as u8, tx, rx, ctrl.version);
+    serial_println!("[sexinput.i2c.ready] fch={:#x} clock_mhz={} speed={} high={} low={} hold={:#x} from_firmware={} psp_shared={} fifo={}/{} version={:#x}",
+        base, f.clock_mhz, f.khz.min(400), counts.high, counts.low, hold, f.counts.is_some() as u8, f.psp_shared as u8, tx, rx, ctrl.version);
     Ok(ctrl)
 }
 
 /// The AMD FCH GPIO controller's registers for `pin`, in the lent GPIO page.
 fn fch_pin(pin: AmdPin) -> Option<FchPin> {
     let view = sex_pdx::memory_region_full_view(t::amd_slot(t::AMD_GPIO_PAGE)?, m::QUERY_VIEW | m::READ | m::WRITE).ok()?;
+    let pri_off = (t::AMD_GPIO_PAGE & 0xfff) as usize;
     let offset = pin.offset as usize;
-    Some(FchPin { regs: Mmio { base: view.virtual_address as usize + offset, length: (view.length as usize).saturating_sub(offset) }, pin })
+    Some(FchPin {
+        primary: Mmio { base: view.virtual_address as usize + pri_off, length: (view.length as usize).saturating_sub(pri_off) },
+        regs: Mmio { base: view.virtual_address as usize + offset, length: (view.length as usize).saturating_sub(offset) },
+        pin,
+    })
 }
 
 /// Safe read-only probe for a valid HID-over-I2C 1.00 descriptor on `ctrl`.
@@ -203,11 +209,12 @@ fn scan_bus_readonly(ctrl: &mut Controller<Mmio>, preferred_reg: Option<u16>) ->
 
 fn finish_pad(ctrl: Controller<Mmio>, at: (u8, u8, u8), address: u16, hid_reg: u16, tp: Touchpad, irq: Option<Irq>, fch: Option<FchPin>) -> Pad {
     let mode_str = if tp.touch_mode { "ptp" } else if tp.layout.touch_report.is_some() { "touch" } else { "mouse" };
-    serial_println!("[sexinput.touchpad.ready] vendor={:#06x} product={:#06x} extent={}x{} fingers={} touch_mode={} report={:?} input_len={}",
-        tp.hid.vendor_id, tp.hid.product_id, tp.extent.0, tp.extent.1, tp.layout.fingers, tp.touch_mode as u8, tp.layout.touch_report, tp.input_len());
+    let cfg = Config::tuned_with_extent(tp.extent.0, tp.extent.1, unsafe { TUNING });
+    serial_println!("[sexinput.touchpad.ready] vendor={:#06x} product={:#06x} extent={}x{} palm_edge={} fingers={} touch_mode={} report={:?} input_len={}",
+        tp.hid.vendor_id, tp.hid.product_id, tp.extent.0, tp.extent.1, cfg.edge_palm_margin, tp.layout.fingers, tp.touch_mode as u8, tp.layout.touch_report, tp.input_len());
     serial_println!("[touchpad.ready] pci={:02x}:{:02x}.{} addr={:#x} reg={:#x} vid={:#06x} pid={:#06x} rdesc={} mode={} fingers={}",
         at.0, at.1, at.2, address, hid_reg, tp.hid.vendor_id, tp.hid.product_id, tp.hid.report_desc_length, mode_str, tp.layout.fingers);
-    let rec = Recognizer::new(Config::tuned(tp.extent.0, unsafe { TUNING }));
+    let rec = Recognizer::new(cfg);
     let mut pad = Pad {
         ctrl, fch, address, tp, rec, pace: Pace::polling(), line_bit: None, fired: false, again: false,
         next_poll: 0, failures: 0, last_error: None, asleep: false, mouse_buttons: 0, first_report_logged: false,
@@ -327,7 +334,19 @@ pub fn take_interrupt() {
     // once, since a level pad pin stays masked at the controller until it is read.
     let (pin, hold) = (f.pin.pin, !f.pin.edge);
     let regs = core::cell::RefCell::new(&mut f.regs);
-    let s = amd_gpio::service(pin, hold, |a| regs.borrow_mut().read(a), |a, v| regs.borrow_mut().write(a, v));
+    let s = if amd_gpio::is_rgpio(pin) {
+        let pri = core::cell::RefCell::new(&mut f.primary);
+        amd_gpio::service_rgpio(
+            pin,
+            hold,
+            |a| regs.borrow_mut().read(a),
+            |a, v| regs.borrow_mut().write(a, v),
+            |a| pri.borrow_mut().read(a),
+            |a, v| pri.borrow_mut().write(a, v),
+        )
+    } else {
+        amd_gpio::service(pin, hold, |a| regs.borrow_mut().read(a), |a, v| regs.borrow_mut().write(a, v))
+    };
     let _ = sex_pdx::device::line_mask(0, false);
     if s.others != 0 { serial_println!("[sexinput.touchpad.gpio.others] masked={}", s.others); }
     if s.ours { p.fired = true; }

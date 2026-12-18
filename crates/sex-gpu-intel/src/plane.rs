@@ -29,13 +29,32 @@ impl Surface {
 /// firmware's other control bits (gamma, CSC, pipe bottom colour). SURF is
 /// written last because it arms the update.
 pub fn set_primary(m: &mut impl Mmio, p: u32, s: &Surface, x: u32, y: u32) -> Result<(), Error> {
-    if !s.valid() { return Err(Error::BadArgument); }
+    set_primary_viewport(m, p, s, x, y, 0, 0, s.width, s.height)
+}
+
+/// Program the primary plane to scan a `(src_x, src_y, view_w, view_h)` viewport
+/// from `s` at plane position `(pos_x, pos_y)`. SURF is written last to arm.
+#[allow(clippy::too_many_arguments)]
+pub fn set_primary_viewport(
+    m: &mut impl Mmio,
+    p: u32,
+    s: &Surface,
+    pos_x: u32,
+    pos_y: u32,
+    src_x: u32,
+    src_y: u32,
+    view_w: u32,
+    view_h: u32,
+) -> Result<(), Error> {
+    if !s.valid() || view_w == 0 || view_h == 0 || src_x + view_w > s.width || src_y + view_h > s.height {
+        return Err(Error::BadArgument);
+    }
     let ctl = m.read(plane(p, 1, PLANE_CTL));
     m.write(plane(p, 1, PLANE_CTL), (ctl & !(PLANE_FORMAT_MASK | PLANE_TILED_MASK)) | PLANE_ENABLE | PLANE_FORMAT_XRGB8888 | PLANE_TILED_LINEAR);
     m.write(plane(p, 1, PLANE_STRIDE), s.stride_bytes / STRIDE_UNIT);
-    m.write(plane(p, 1, PLANE_POS), y << 16 | x);
-    m.write(plane(p, 1, PLANE_SIZE), (s.height - 1) << 16 | (s.width - 1));
-    m.write(plane(p, 1, PLANE_OFFSET), 0);
+    m.write(plane(p, 1, PLANE_POS), pos_y << 16 | pos_x);
+    m.write(plane(p, 1, PLANE_SIZE), (view_h - 1) << 16 | (view_w - 1));
+    m.write(plane(p, 1, PLANE_OFFSET), src_y << 16 | src_x);
     m.write(plane(p, 1, PLANE_SURF), s.ggtt);
     Ok(())
 }
@@ -53,6 +72,32 @@ pub fn flip_done(m: &mut impl Mmio, p: u32, ggtt: u32) -> bool {
 }
 
 pub fn frame_count(m: &mut impl Mmio, p: u32) -> u32 { m.read(pipe(p, FRMCOUNT)) }
+
+/// The refresh the pipe really runs at, in millihertz, from the engine's own
+/// clock: the frame time stamp (microseconds, latched at each vblank start)
+/// read `frames` frames apart. Needs no operating system timer, so nothing
+/// that wakes the caller early can skew it. None when the pipe does not count
+/// frames within `budget` reads or the time stamp does not move.
+pub fn measure_refresh_mhz(m: &mut impl Mmio, p: u32, frames: u32, budget: u32) -> Option<u32> {
+    let mut left = budget.max(1);
+    // Read the frame counter until it is `steps` past `from`.
+    let mut until = |m: &mut dyn Mmio, from: u32, steps: u32| -> Option<u32> {
+        loop {
+            let now = m.read(pipe(p, FRMCOUNT));
+            if now.wrapping_sub(from) >= steps { return Some(now); }
+            left -= 1;
+            if left == 0 { return None; }
+        }
+    };
+    let start = m.read(pipe(p, FRMCOUNT));
+    let f0 = until(m, start, 1)?;
+    let t0 = m.read(pipe(p, FRMTMSTMP));
+    let f1 = until(m, f0, frames.max(1))?;
+    let t1 = m.read(pipe(p, FRMTMSTMP));
+    let us = t1.wrapping_sub(t0) as u64;
+    if us == 0 { return None; }
+    Some((f1.wrapping_sub(f0) as u64 * 1_000_000_000 / us) as u32)
+}
 
 /// Wait for the pipe's frame counter to advance (one vblank).
 pub fn wait_vblank(m: &mut impl Mmio, p: u32, budget: u32) -> Result<u32, Error> {

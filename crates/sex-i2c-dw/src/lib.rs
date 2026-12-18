@@ -68,9 +68,17 @@ pub const CMD_RESTART: u32 = 1 << 10;
 pub const INTR_TX_ABRT: u32 = 1 << 6;
 pub const INTR_STOP_DET: u32 = 1 << 9;
 
+pub const STATUS_ACTIVITY: u32 = 1 << 0;
 pub const STATUS_TFNF: u32 = 1 << 1;
 pub const STATUS_RFNE: u32 = 1 << 3;
 pub const STATUS_MST_ACTIVITY: u32 = 1 << 5;
+pub const STATUS_SLV_ACTIVITY: u32 = 1 << 6;
+
+/// Arbitration hook for AMD `AMDI0019` DesignWare I2C controllers shared with the PSP.
+pub trait PspSemaphore {
+    fn acquire(&mut self) -> Result<(), Error>;
+    fn release(&mut self);
+}
 
 pub const ABRT_7B_ADDR_NOACK: u32 = 1 << 0;
 pub const ABRT_10ADDR1_NOACK: u32 = 1 << 1;
@@ -123,6 +131,7 @@ pub struct Controller<R: Regs> {
     tx_depth: u32,
     rx_depth: u32,
     target: Option<u16>,
+    psp_shared: bool,
     pub version: u32,
 }
 
@@ -144,7 +153,7 @@ impl<R: Regs> Controller<R> {
         // smallest depth any Intel or AMD part has.
         let (tx_depth, rx_depth) = if param == 0 { (16, 16) } else { (((param >> 16) & 0xff) + 1, ((param >> 8) & 0xff) + 1) };
         let counts = if counts.high == 0 || counts.low == 0 { timing::counts(timing::INTEL_TGL_HZ, speed, 300) } else { counts };
-        let mut c = Self { regs, tx_depth, rx_depth, target: None, version };
+        let mut c = Self { regs, tx_depth, rx_depth, target: None, psp_shared: false, version };
         c.enable(false)?;
         let con = CON_MASTER | CON_RESTART_EN | CON_SLAVE_DISABLE
             | match speed { Speed::Standard => CON_SPEED_STANDARD, Speed::Fast => CON_SPEED_FAST };
@@ -163,6 +172,19 @@ impl<R: Regs> Controller<R> {
     }
 
     pub fn fifo_depths(&self) -> (u32, u32) { (self.tx_depth, self.rx_depth) }
+
+    /// Marks this controller as shared with the AMD PSP (`AMDI0019`), enabling bus-idle
+    /// arbitration checks before re-programming `IC_TAR` and bounded retry on arbitration loss.
+    pub fn set_psp_shared(&mut self, shared: bool) {
+        self.psp_shared = shared;
+        if shared {
+            self.target = None;
+        }
+    }
+
+    pub fn psp_shared(&self) -> bool {
+        self.psp_shared
+    }
 
     /// Linux's `i2c_dw_set_sda_hold` when firmware named no hold time: keep the
     /// controller's own `IC_SDA_HOLD` and, on blocks from version 1.11 (`0x3131312A`),
@@ -207,21 +229,62 @@ impl<R: Regs> Controller<R> {
         Ok(())
     }
 
-    /// One combined transfer: `write` (if any), then a repeated start and `read` (if
-    /// any), then a stop.
-    pub fn transfer(&mut self, address: u16, write: &[u8], read: &mut [u8]) -> Result<(), Error> {
-        let total = write.len() + read.len();
-        if total == 0 || total > MAX_TRANSFER { return Err(Error::Length); }
-        self.select(address)?;
-        let mut budget = POLL_BUDGET;
+    /// Waits for both master and general bus activity to settle (used before modifying
+    /// `IC_ENABLE` / `IC_TAR` on PSP-shared `AMDI0019` buses and before transfers).
+    fn wait_bus_idle(&mut self, mask: u32, mut budget: u32) -> Result<u32, Error> {
         loop {
             let status = self.regs.read(IC_STATUS);
             // All ones: the controller is gone (powered down or off the bus), and
             // no amount of polling brings it back.
-            if status == u32::MAX { self.target = None; return Err(Error::Timeout); }
-            if status & STATUS_MST_ACTIVITY == 0 { break; }
+            if status == u32::MAX {
+                self.target = None;
+                return Err(Error::Timeout);
+            }
+            if status & mask == 0 {
+                return Ok(budget);
+            }
             budget = budget.checked_sub(1).ok_or(Error::Timeout)?;
         }
+    }
+
+    /// One combined transfer: `write` (if any), then a repeated start and `read` (if
+    /// any), then a stop.
+    pub fn transfer(&mut self, address: u16, write: &[u8], read: &mut [u8]) -> Result<(), Error> {
+        let attempts = if self.psp_shared { 4 } else { 1 };
+        for attempt in 0..attempts {
+            match self.transfer_once(address, write, read) {
+                Err(Error::ArbitrationLost) if attempt + 1 < attempts => {
+                    self.target = None;
+                }
+                other => return other,
+            }
+        }
+        Err(Error::ArbitrationLost)
+    }
+
+    /// Combined transfer protected by a caller-supplied PSP mailbox semaphore.
+    pub fn transfer_with_psp(
+        &mut self,
+        address: u16,
+        write: &[u8],
+        read: &mut [u8],
+        sem: &mut impl PspSemaphore,
+    ) -> Result<(), Error> {
+        sem.acquire()?;
+        let res = self.transfer(address, write, read);
+        sem.release();
+        res
+    }
+
+    fn transfer_once(&mut self, address: u16, write: &[u8], read: &mut [u8]) -> Result<(), Error> {
+        let total = write.len() + read.len();
+        if total == 0 || total > MAX_TRANSFER { return Err(Error::Length); }
+        let mut budget = POLL_BUDGET;
+        if self.psp_shared {
+            budget = self.wait_bus_idle(STATUS_ACTIVITY | STATUS_MST_ACTIVITY | STATUS_SLV_ACTIVITY, budget)?;
+        }
+        self.select(address)?;
+        budget = self.wait_bus_idle(STATUS_MST_ACTIVITY, budget)?;
         self.drain_rx();
         let _ = self.regs.read(IC_CLR_INTR);
         let (mut sent, mut received) = (0usize, 0usize);
@@ -405,5 +468,53 @@ mod tests {
         let mut c = Controller::new(sim, Speed::Fast, counts(), true).unwrap();
         let mut out = [0u8; 1];
         assert_eq!(c.read(0x50, &mut out), Err(Error::Timeout));
+    }
+
+    #[test]
+    fn psp_shared_acquires_semaphore_and_retries_arbitration_loss() {
+        struct ArbitratingRegs {
+            inner: Sim<Eeprom>,
+            busy_polls: u32,
+            aborts_left: u32,
+        }
+        impl Regs for ArbitratingRegs {
+            fn read(&mut self, offset: u32) -> u32 {
+                if offset == IC_STATUS && self.busy_polls > 0 {
+                    self.busy_polls -= 1;
+                    return STATUS_ACTIVITY | STATUS_MST_ACTIVITY;
+                }
+                if offset == IC_RAW_INTR_STAT && self.aborts_left > 0 {
+                    self.aborts_left -= 1;
+                    return INTR_TX_ABRT;
+                }
+                if offset == IC_TX_ABRT_SOURCE {
+                    return ABRT_ARB_LOST;
+                }
+                self.inner.read(offset)
+            }
+            fn write(&mut self, offset: u32, value: u32) {
+                self.inner.write(offset, value);
+            }
+        }
+        struct FakeSem { acquires: u32, releases: u32 }
+        impl PspSemaphore for FakeSem {
+            fn acquire(&mut self) -> Result<(), Error> { self.acquires += 1; Ok(()) }
+            fn release(&mut self) { self.releases += 1; }
+        }
+
+        let regs = ArbitratingRegs {
+            inner: Sim::new(0x2c, Eeprom { mem: [0x5a; 256], at: 0 }),
+            busy_polls: 3,
+            aborts_left: 2,
+        };
+        let mut c = Controller::new(regs, Speed::Fast, timing::linux_counts(timing::AMD_FCH_HZ, Speed::Fast), false).unwrap();
+        c.set_psp_shared(true);
+        assert!(c.psp_shared());
+
+        let mut sem = FakeSem { acquires: 0, releases: 0 };
+        let mut out = [0u8; 2];
+        c.transfer_with_psp(0x2c, &[0], &mut out, &mut sem).unwrap();
+        assert_eq!(out, [0x5a, 0x5a]);
+        assert_eq!((sem.acquires, sem.releases), (1, 1));
     }
 }

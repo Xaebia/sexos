@@ -4,7 +4,7 @@
 //! numbers were worked out from the Linux formulas (`dcn301_panel_cntl.c`,
 //! `dce_driver_set_backlight`, `amdgpu_dm_backlight.c`, `power_abm.c`) by hand
 //! and a transcription in Python, not from this crate.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use sex_gpu_amd::backlight::{self, atif, Backlight, Caps, Lut, PanelCntl};
 use sex_gpu_amd::{Error, Mmio};
 
@@ -242,4 +242,65 @@ fn a_key_from_firmware_level_to_registers() {
     assert_eq!(a.user, 36700);
     assert_eq!(r.writes[..3], [(PWM, 0xC000_0000 | 37164), (PWM2, 0x10), (PERIOD, 0x000C_0FA0)]);
     assert_eq!(*r.writes.last().unwrap(), (LOCK, 0x8000_0000));
+}
+
+#[derive(Default)]
+struct FakeAux {
+    dpcd: BTreeMap<u32, u8>,
+}
+
+impl backlight::AuxChannel for FakeAux {
+    fn dpcd_read(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), sex_gpu_amd::Error> {
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = *self.dpcd.get(&(addr + i as u32)).unwrap_or(&0);
+        }
+        Ok(())
+    }
+    fn dpcd_write(&mut self, addr: u32, data: &[u8]) -> Result<(), sex_gpu_amd::Error> {
+        for (i, &b) in data.iter().enumerate() {
+            self.dpcd.insert(addr + i as u32, b);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn aux_backlight_oled_init_step_wake_and_caps_pack() {
+    let mut aux = FakeAux::default();
+    aux.dpcd.insert(backlight::DPCD_EDP_GENERAL_CAP_1,
+        backlight::EDP_TCON_BACKLIGHT_ADJUSTMENT_CAP | backlight::EDP_BACKLIGHT_AUX_ENABLE_CAP);
+    aux.dpcd.insert(backlight::DPCD_EDP_BACKLIGHT_ADJUSTMENT_CAP,
+        backlight::EDP_BACKLIGHT_AUX_SET_CAP | backlight::EDP_BACKLIGHT_BRIGHTNESS_AUX_BYTE_COUNT);
+    aux.dpcd.insert(backlight::DPCD_EDP_PWMGEN_BIT_COUNT, 12);
+    // Initial 50% (0x8000 >> 4 = 0x800 => 0x8000 in MSB/LSB 12-bit left-aligned).
+    aux.dpcd.insert(backlight::DPCD_EDP_BACKLIGHT_BRIGHTNESS_MSB, 0x80);
+    aux.dpcd.insert(backlight::DPCD_EDP_BACKLIGHT_BRIGHTNESS_LSB, 0x00);
+
+    let mut bl = backlight::AuxBacklight::init(&mut aux, Caps::DEFAULT).unwrap();
+    assert_eq!(bl.bits, 12);
+    assert!(bl.two_byte);
+    assert!(bl.aux_enable);
+    assert_eq!(aux.dpcd.get(&backlight::DPCD_EDP_BACKLIGHT_MODE_SET), Some(&backlight::EDP_BACKLIGHT_CONTROL_MODE_DPCD));
+    assert_eq!(aux.dpcd.get(&backlight::DPCD_EDP_DISPLAY_CONTROL), Some(&backlight::EDP_BACKLIGHT_ENABLE));
+
+    let (from, to, applied) = bl.step(&mut aux, true).unwrap();
+    assert_eq!(to, backlight::step_percent(from, true));
+    assert!(applied.duty > 0);
+    assert!(aux.dpcd.contains_key(&backlight::DPCD_EDP_BACKLIGHT_BRIGHTNESS_MSB));
+
+    // Reset mode and verify wake restores DPCD mode and brightness.
+    aux.dpcd.insert(backlight::DPCD_EDP_BACKLIGHT_MODE_SET, 0);
+    aux.dpcd.insert(backlight::DPCD_EDP_DISPLAY_CONTROL, 0);
+    let w = bl.wake(&mut aux).unwrap();
+    assert_eq!(w.user, applied.user);
+    assert_eq!(aux.dpcd.get(&backlight::DPCD_EDP_BACKLIGHT_MODE_SET), Some(&backlight::EDP_BACKLIGHT_CONTROL_MODE_DPCD));
+    assert_eq!(aux.dpcd.get(&backlight::DPCD_EDP_DISPLAY_CONTROL), Some(&backlight::EDP_BACKLIGHT_ENABLE));
+
+    // Compact ATIF Caps pack/unpack round-trip.
+    let atif_caps = Caps::from_atif(&atif_answer()).unwrap();
+    let packed = atif_caps.pack_summary();
+    let unpacked = Caps::unpack_summary(packed).unwrap();
+    assert_eq!(unpacked.min_input_signal, atif_caps.min_input_signal);
+    assert_eq!(unpacked.max_input_signal, atif_caps.max_input_signal);
+    assert_eq!((unpacked.ac_level, unpacked.dc_level), (atif_caps.ac_level, atif_caps.dc_level));
 }

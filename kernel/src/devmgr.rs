@@ -88,7 +88,7 @@ pub fn init(sexdrive_pd_id: u32, sexdisplay_pd_id: u32, sexusb_pd_id: u32, sexne
             }
             Lease::Hda => class_lease(&dev, crate::device_lease::Kind::Hda, pd, slot, first),
             Lease::Ahci => class_lease(&dev, crate::device_lease::Kind::Ahci, pd, slot, first),
-            Lease::Wifi => class_lease(&dev, crate::device_lease::Kind::Wifi, pd, slot, first),
+            Lease::Wifi => class_lease(&dev, crate::device_lease::Kind::wifi(dev.vendor_id), pd, slot, first),
             Lease::SerialIo => class_lease(&dev, crate::device_lease::Kind::SerialIo, pd, slot, first),
             Lease::Thunderbolt => class_lease(&dev, crate::device_lease::Kind::Thunderbolt, pd, slot, first),
             Lease::NvidiaGpu => class_lease(&dev, crate::device_lease::Kind::NvidiaGpu, pd, slot, first),
@@ -217,7 +217,10 @@ fn display_registers_lease(dev: &crate::hal::pci::PciDevice, pd: &ProtectionDoma
     };
     pd.grant_capability(slot, cap(dev, Some(view), None, None, 0x03_00_00 | dev.prog_if as u32, (0, view.length as u32)));
     serial_println!("[kernel.cap.display.grant] pd={} slot={} vendor={:04x} device={:04x} bar={} bytes={}", pd.id, slot, dev.vendor_id, dev.device_id, bar, view.length);
-    if dev.vendor_id == 0x8086 { crate::boot_memory::intel_scanout(pd, dev); }
+    if dev.vendor_id == 0x8086 {
+        crate::boot_memory::intel_scanout(pd, dev);
+        crate::intel_rc6::enable(dev);
+    }
     if dev.vendor_id == 0x1002 { crate::boot_memory::amd_scanout(pd, dev); crate::boot_memory::amd_vbios(pd, dev); }
     true
 }

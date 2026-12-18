@@ -1,0 +1,20 @@
+name = "mw5-n13-tuf-a14"
+about = "Rule 1 regression gate for MW5 N13 (ASUS TUF A14): Intel+RTX x17 R2/R1 boots cleanly with zero AMD probe interference on display, touchpad, audio, Wi-Fi, or s2idle"
+proof = "P3"
+
+[[step]]
+send = "status"
+wait = 6
+expect = ['sexdisplay', 'sexinput', 'sexbell', 'sexnet', 'sexacpi']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[sexacpi\.amd', '\[sexdisplay\.amd', '\[bell\.acp\.ready']
+
+[[step]]
+send = "wifi"
+wait = 8
+expect = ['(?i)connected']
+forbid = ['(?i)panic', 'wifi\.mt76', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

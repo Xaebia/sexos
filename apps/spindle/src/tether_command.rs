@@ -75,6 +75,8 @@ const DISC_FLOW: u8 = 3;
 const DISCOVER_MS: u64 = 5_000;
 /// Between questions while searching (a lost broadcast is asked again).
 const FIND_EVERY_MS: u64 = 1_000;
+/// How often a live tether polls `OP_LOG_TAIL` for new kernel/service lines.
+const TAIL_POLL_MS: u64 = 1_000;
 const DISC_POLL_MS: u64 = 100;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -265,6 +267,9 @@ pub struct Tether {
     /// The boot log head's next offset to send; `usize::MAX` once it all went.
     log_at: usize,
     log_total: usize,
+    /// `OP_LOG_TAIL` cursor (persists across reconnects so no log lines are lost).
+    tail_at: usize,
+    tail_next_at: u64,
     /// Scrollback lines (counted since Spindle started) already sent.
     lines_sent: u32,
     inbound: [u8; IN_MAX],
@@ -310,7 +315,7 @@ pub struct Tether {
 pub static mut TETHER: Tether = Tether {
     phase: Phase::Idle, seq: 0, sent: false, sent_at: 0, call: Call::Plain, next_at: 0, deadline: 0, told_v4: false,
     host: [0; 128], host_len: 0, port: DEFAULT_PORT, address: [0; 4],
-    out: [0; OUT_MAX], out_len: 0, log_at: 0, log_total: 0, lines_sent: 0,
+    out: [0; OUT_MAX], out_len: 0, log_at: 0, log_total: 0, tail_at: usize::MAX, tail_next_at: 0, lines_sent: 0,
     inbound: [0; IN_MAX], in_len: 0, queue: [[0; CMD_MAX]; QUEUE], queue_len: [0; QUEUE],
     queue_head: 0, queue_count: 0, empty_receives: 0, recv_turn: false, bytes_out: 0, commands: 0, listening: false,
     sweep: SWEEP_IDLE,
@@ -707,6 +712,7 @@ impl Tether {
         self.queue_head = 0;
         self.log_at = 0;
         self.log_total = 0;
+        self.tail_next_at = 0;
         self.bytes_out = 0;
         self.commands = 0;
         self.empty_receives = 0;
@@ -879,6 +885,14 @@ impl Tether {
             if done {
                 self.put(b"\n--- end of boot log head ---\n--- spindle ---\n");
                 sex_pdx::serial_record!("[spindle.tether.log] bytes={}", self.log_at);
+                let written = log::log_at(usize::MAX, &mut chunk).map_or(0, |(_, w)| w);
+                let oldest = written.saturating_sub(log::LOG_TAIL_BYTES);
+                if self.tail_at == usize::MAX {
+                    self.tail_at = self.log_total.max(oldest);
+                } else if self.tail_at < self.log_total {
+                    self.tail_at = self.log_total;
+                }
+                self.tail_next_at = now;
                 self.log_at = usize::MAX;
             }
             return;
@@ -900,6 +914,34 @@ impl Tether {
             self.put(line);
             self.put(b"\n");
             self.lines_sent += 1;
+        }
+        if self.out_len == 0 && self.lines_sent >= sb.total_lines && self.tail_at != usize::MAX && now >= self.tail_next_at {
+            self.tail_next_at = now + TAIL_POLL_MS;
+            let mut chunk = [0u8; log::LOG_CHUNK];
+            while self.out_len + log::LOG_CHUNK + 64 <= OUT_MAX {
+                match log::log_at(self.tail_at, &mut chunk) {
+                    Some((0, 0)) | None => break,
+                    Some((0, written)) => {
+                        let oldest_tail = written.saturating_sub(log::LOG_TAIL_BYTES);
+                        if self.tail_at < oldest_tail {
+                            let skipped = oldest_tail - self.tail_at;
+                            let mut t = Text { buf: [0; 160], len: 0 };
+                            let _ = core::fmt::Write::write_fmt(&mut t, format_args!("[tether.log.tail] skipped={} bytes\n", skipped));
+                            let n = t.len;
+                            let b = t.buf;
+                            self.put(&b[..n]);
+                            self.tail_at = oldest_tail;
+                            continue;
+                        }
+                        break;
+                    }
+                    Some((n, _)) => {
+                        self.put(&chunk[..n]);
+                        self.tail_at += n;
+                        if n < log::LOG_CHUNK { break; }
+                    }
+                }
+            }
         }
     }
 

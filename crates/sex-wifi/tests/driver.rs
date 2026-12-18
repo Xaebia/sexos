@@ -1521,6 +1521,27 @@ fn scan_keeps_the_strongest_networks_when_full() {
     assert!(s.networks().all(|n| n.rssi >= -90 + 4), "the four weakest gave way");
 }
 
+#[test]
+fn rescan_keeps_a_revealed_five_ghz_ssid() {
+    let options = scan::Options { mac: STA, ext_channel: true, ds_param: false, has_5ghz: true, max_channels: 67 };
+    let bssid = [0x54, 0x07, 0x7d, 0x62, 0x0a, 0x19];
+    let mut s = scan::Scan::new(devices::Family::Ax210, &[], &options, 0);
+    // The x17 saw this BSSID hidden in one boot and named Midnight1 in another.
+    s.heard(&beacon_from(bssid, b"", 36, None), -60, 36);
+    s.heard(&beacon_from(bssid, b"Midnight1", 36, None), -72, 36);
+    let seen = s.networks().next().unwrap();
+    assert_eq!(seen.bss.ssid(), b"Midnight1");
+    assert_eq!(seen.rssi, -60);
+    s.heard(&beacon_from(bssid, b"", 36, None), -50, 36);
+    let seen = s.networks().next().unwrap();
+    assert_eq!(seen.bss.ssid(), b"Midnight1");
+    assert_eq!(seen.rssi, -50);
+    let mut next = scan::Scan::new(devices::Family::Ax210, &[], &options, 1);
+    next.keep_networks(&s);
+    next.heard(&beacon_from(bssid, b"", 36, None), -45, 36);
+    assert_eq!(next.networks().next().unwrap().bss.ssid(), b"Midnight1");
+}
+
 /// The x17 up to `[wifi.ready]` with the scan's Home network heard, ready to join.
 fn x17_ready() -> (init::Init, bringup::Bringup, Memory, Chip, Firmware, w::Bss, join::Versions) {
     let pnvm = pnvm_file(&[(X17_SKU, 0x10d, 0x30)]);
@@ -2421,6 +2442,48 @@ fn tx_release_frees_up_to_the_answered_ring_entry() {
     assert!(q.ssn_skew > 0);
 }
 
+#[test]
+fn msix_and_msi_interrupt_enable_ack_and_disarm() {
+    let mut hw = Chip::new();
+    hw.regs.insert(csr::GP_CNTRL, csr::GP_MAC_CLOCK_READY);
+    // MSI-X on AX210: UREG_CHICK shifted by +0x30_0000, RX queue 0 + non-RX IVARs mapped to vector 0.
+    assert!(csr::enable_interrupts(&mut hw, devices::Family::Ax210, true));
+    let chick_addr = csr::umac_prph(devices::Family::Ax210, csr::UREG_CHICK);
+    assert!(hw.prph_writes.iter().any(|&(a, v)| a == (chick_addr & 0x00ff_ffff) && (v & csr::UREG_CHICK_MSIX_ENABLE) != 0 && (v & csr::UREG_CHICK_MSI_ENABLE) == 0));
+    assert_eq!(hw.regs.get(&csr::CSR_MSIX_RX_IVAR_AD_REG), Some(&0xffff_ff80));
+    assert_eq!(hw.regs.get(&csr::CSR_MSIX_IVAR_AD_REG), Some(&0x8080_8080));
+    // All 48 non-RX IVAR entries (including SW_ERR at +41 and HW_ERR at +45) mapped.
+    assert_eq!(hw.regs.get(&(csr::CSR_MSIX_IVAR_AD_REG + 44)), Some(&0x8080_8080));
+    assert_eq!(hw.regs.get(&csr::CSR_MSIX_FH_INT_MASK_AD), Some(&!csr::MSIX_FH_INT_CAUSES_Q0));
+    assert_eq!(hw.regs.get(&csr::CSR_MSIX_HW_INT_MASK_AD), Some(&!csr::MSIX_HW_INT_MASK_INIT));
+    assert_eq!(hw.regs.get(&csr::INT_MASK), Some(&0));
+
+    // Acknowledge W1Cs FH/HW causes and clears automask vector 0.
+    hw.regs.insert(csr::CSR_MSIX_FH_INT_CAUSES_AD, csr::MSIX_FH_INT_CAUSES_Q0);
+    hw.regs.insert(csr::CSR_MSIX_HW_INT_CAUSES_AD, csr::MSIX_HW_INT_CAUSES_REG_RF_KILL);
+    hw.writes.clear();
+    let (fh, hw_cause) = csr::acknowledge_interrupts(&mut hw, true);
+    assert_eq!((fh, hw_cause), (csr::MSIX_FH_INT_CAUSES_Q0, csr::MSIX_HW_INT_CAUSES_REG_RF_KILL));
+    assert!(hw.writes.contains(&(csr::CSR_MSIX_FH_INT_CAUSES_AD, csr::MSIX_FH_INT_CAUSES_Q0)));
+    assert!(hw.writes.contains(&(csr::CSR_MSIX_HW_INT_CAUSES_AD, csr::MSIX_HW_INT_CAUSES_REG_RF_KILL)));
+    assert!(hw.writes.contains(&(csr::CSR_MSIX_AUTOMASK_ST_AD, 1)));
+
+    // Disarm masks all MSI-X causes.
+    csr::disarm_interrupts(&mut hw, true);
+    assert_eq!(hw.regs.get(&csr::CSR_MSIX_FH_INT_MASK_AD), Some(&u32::MAX));
+    assert_eq!(hw.regs.get(&csr::CSR_MSIX_HW_INT_MASK_AD), Some(&u32::MAX));
+
+    // MSI fallback uses CSR_INT / CSR_INT_MASK.
+    assert!(csr::enable_interrupts(&mut hw, devices::Family::Ax210, false));
+    assert_eq!(hw.regs.get(&csr::INT_MASK), Some(&csr::INT_MASK_INIT));
+    hw.regs.insert(csr::INT, csr::INT_FH_RX);
+    hw.writes.clear();
+    let (cause, _) = csr::acknowledge_interrupts(&mut hw, false);
+    assert_eq!(cause, csr::INT_FH_RX);
+    assert!(hw.writes.contains(&(csr::INT, csr::INT_FH_RX)));
+    assert!(hw.writes.contains(&(csr::FH_INT_STATUS, u32::MAX)));
+}
+
 /// x17 v420: a retried A-MPDU (the AP missed our block ack) arrives as firmware
 /// duplicates. They are dropped but must not count toward giving up on the
 /// session: 14 in a row of them had switched reordering off for the whole boot.
@@ -2441,4 +2504,84 @@ fn block_ack_duplicates_do_not_end_a_session() {
     let n = ba::delba(&mut out, &[1; 6], &[2; 6], 7, 6, ba::REASON_UNSPECIFIED);
     assert_eq!(&out[24..n], &[ba::CATEGORY_BLOCK_ACK, ba::DELBA, 0x00, 0x60, 1, 0], "TID 6, recipient, reason 1");
     assert_eq!(&out[4..10], &[1; 6]);
+}
+
+#[test]
+fn beacon_filter_uses_linux_defaults() {
+    let mut c = [0u8; sex_wifi::join::BEACON_FILTER_BYTES];
+    sex_wifi::join::beacon_filter_on(&mut c);
+    let w = |buf: &[u8], i: usize| u32::from_le_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap());
+    assert_eq!((w(&c, 0), w(&c, 1), w(&c, 2), w(&c, 3), w(&c, 4), w(&c, 5)), (5, 1, 72, 112, 1, 5));
+    assert_eq!((w(&c, 6), w(&c, 7), w(&c, 8), w(&c, 9), w(&c, 10)), (1, 0, 0, 6, 0));
+    assert!((11..15).all(|i| w(&c, i) == 0));
+
+    sex_wifi::join::beacon_filter_with(&mut c, true);
+    assert_eq!(w(&c, 10), 1);
+}
+
+#[test]
+fn adaptive_power_settles_enters_ps_and_reverts_on_burst_or_missed_beacon() {
+    use sex_wifi::join::{mac_power_awake, mac_power_ps, AdaptivePower, DEFAULT_PS_DATA_TIMEOUT_US, MAC_POWER_BYTES};
+
+    let target = sex_wifi::join::Target {
+        bssid: [1; 6], channel: 36, beacon_interval: 100, dtim_period: 2,
+        basic_cck: 0, basic_ofdm: 0, rates: 0,
+        short_slot: false, short_preamble: false,
+        peer: sex_wifi::ax::Peer::default(), ours: sex_wifi::ax::Ours::default(),
+    };
+    let (mut awake, mut ps_cmd) = ([0u8; MAC_POWER_BYTES], [0u8; MAC_POWER_BYTES]);
+    mac_power_awake(&mut awake, &target);
+    mac_power_ps(&mut ps_cmd, &target);
+    assert_eq!(u16::from_le_bytes([awake[4], awake[5]]), 0);
+    assert_eq!(u16::from_le_bytes([ps_cmd[4], ps_cmd[5]]), 1 << 1);
+    assert_eq!(u32::from_le_bytes(ps_cmd[16..20].try_into().unwrap()), DEFAULT_PS_DATA_TIMEOUT_US);
+    assert_eq!(u32::from_le_bytes(ps_cmd[20..24].try_into().unwrap()), DEFAULT_PS_DATA_TIMEOUT_US);
+
+    let mut ap = AdaptivePower::default();
+    ap.on_link_up(1_000);
+    // Do not enter PS before DHCP is settled or before settle hold-off expires.
+    assert_eq!(ap.poll(5_000, false, 0, 0), None);
+    assert!(!ap.ps_active);
+    assert_eq!(ap.poll(3_500, true, 0, 0), None);
+    // Once settled and idle, enters PS.
+    assert_eq!(ap.poll(4_000, true, 0, 0), Some(true));
+    assert!(ap.ps_active);
+    // Traffic burst immediately reverts to CAM and holds off re-entry.
+    assert_eq!(ap.poll(4_100, true, AdaptivePower::BURST_FRAMES, 0), Some(false));
+    assert!(!ap.ps_active);
+    assert_eq!(ap.poll(6_000, true, AdaptivePower::BURST_FRAMES, 0), None);
+    // After burst hold + idle window, re-enters PS.
+    assert_eq!(ap.poll(8_500, true, AdaptivePower::BURST_FRAMES, 0), Some(true));
+    assert!(ap.ps_active);
+    // Missed beacon immediately reverts to CAM with longer hold-off.
+    assert_eq!(ap.poll(8_600, true, AdaptivePower::BURST_FRAMES, 1), Some(false));
+    assert!(!ap.ps_active);
+    assert_eq!(ap.poll(15_000, true, AdaptivePower::BURST_FRAMES, 1), None);
+}
+
+#[test]
+fn pcie_ids_probes_a14_cards_without_claiming_x17_intel() {
+    use sex_wifi::pcie_ids::{is_amd_a14_wlan, probe, DriverBackend};
+
+    let mt7925 = probe(0x14c3, 0x7925).expect("MT7925");
+    assert_eq!(mt7925.backend, DriverBackend::MediatekMt76);
+    assert!(mt7925.wifi7);
+    assert_eq!(mt7925.bar0_min_bytes, 2 * 1024 * 1024);
+    assert!(is_amd_a14_wlan(0x14c3, 0x7925));
+
+    let rz717 = probe(0x14c3, 0x0717).expect("RZ717");
+    assert_eq!(rz717.backend, DriverBackend::MediatekMt76);
+    assert!(rz717.wifi7);
+
+    let rtw = probe(0x10ec, 0xc852).expect("RTL8852CE");
+    assert_eq!(rtw.backend, DriverBackend::RealtekRtw89);
+    assert!(!rtw.wifi7);
+    assert_eq!(rtw.bar0_min_bytes, 1024 * 1024);
+    assert!(is_amd_a14_wlan(0x10ec, 0xc852));
+
+    // Rule 1: Intel Killer 1675x on Alienware x17 R2 stays IntelIwl and is never claimed as A14 WLAN
+    let x17 = probe(0x8086, 0x2725).expect("x17 Killer 1675x");
+    assert_eq!(x17.backend, DriverBackend::IntelIwl);
+    assert!(!is_amd_a14_wlan(0x8086, 0x2725));
+    assert!(probe(0x10de, 0x249d).is_none());
 }

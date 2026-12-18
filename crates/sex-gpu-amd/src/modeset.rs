@@ -778,22 +778,38 @@ pub fn read_sink<H: Host, A: Aux>(ctx: &mut Ctx<'_, '_, '_, H, A>, edp: bool) ->
     Ok(Sink { caps, sst_split_sdp: split })
 }
 
-/// Turn a lit head off (`dcn20_reset_back_end_for_pipe` for a DP/eDP stream).
-/// HDMI teardown (SCDC, info packets, the TMDS symclk workaround) is not written.
+/// Turn a lit head off (`dcn20_reset_back_end_for_pipe` for DP/eDP and HDMI).
 pub fn teardown<H: Host, A: Aux>(ctx: &mut Ctx<'_, '_, '_, H, A>, lit: &Lit) -> Result<(), Failed> {
     let h = &lit.head;
-    if !h.signal.is_dp() { return Err(fail("link_set_dpms_off", Why::Unsupported)); }
-    // dce110_blank_stream
-    if h.edp() { ctx.edp_backlight(h, false)?; }
-    ctx.dp_blank(h);
-    if h.edp() { ctx.edp_t9(); } else { ctx.delay(60_000); }
-    // link_set_dpms_off: plain DP disables the link first, eDP the stream first.
-    let stream_first = h.signal != Signal::DisplayPort;
-    if !stream_first { ctx.disable_link_dp(h)?; }
-    // dce110_disable_stream (DP info packets are not running).
-    ctx.reset_stream_encoder(h);
-    ctx.disable_symclk_se(h.dig, h.phy);
-    if stream_first { ctx.disable_link_dp(h)?; }
+    if h.signal.is_dp() {
+        // dce110_blank_stream
+        if h.edp() { ctx.edp_backlight(h, false)?; }
+        ctx.dp_blank(h);
+        if h.edp() { ctx.edp_t9(); } else { ctx.delay(60_000); }
+        // link_set_dpms_off: plain DP disables the link first, eDP the stream first.
+        let stream_first = h.signal != Signal::DisplayPort;
+        if !stream_first { ctx.disable_link_dp(h)?; }
+        // dce110_disable_stream (DP info packets are not running).
+        ctx.reset_stream_encoder(h);
+        ctx.disable_symclk_se(h.dig, h.phy);
+        if stream_first { ctx.disable_link_dp(h)?; }
+    } else if h.signal == Signal::Hdmi {
+        // dce110_blank_stream + disable_hdmi_info_packets + link_set_dpms_off (HDMI):
+        // set AVMUTE, stop HDMI info packets / scrambling, disable TMDS PHY output,
+        // then reset stream encoder and symclk before turning off the OTG.
+        update(ctx.m, ctx.fe(h, dig::HDMI_GC), &[(dig::HDMI_GC_AVMUTE, 1)]);
+        update(ctx.m, ctx.fe(h, dig::HDMI_VBI_PACKET_CONTROL), &[
+            (dig::HDMI_GC_CONT, 0),
+            (dig::HDMI_GC_SEND, 0),
+            (dig::HDMI_NULL_SEND, 0),
+        ]);
+        update(ctx.m, ctx.fe(h, dig::HDMI_CONTROL), &[(dig::HDMI_DATA_SCRAMBLE_EN, 0)]);
+        ctx.link_enc_disable_output(h, Signal::Hdmi)?;
+        ctx.reset_stream_encoder(h);
+        ctx.disable_symclk_se(h.dig, h.phy);
+    } else {
+        return Err(fail("link_set_dpms_off", Why::Unsupported));
+    }
     // optc35_disable_crtc
     let o = h.otg;
     update(ctx.m, odm::at(o, odm::DATA_SOURCE_SELECT), &[(odm::SEG0_SRC_SEL, 0xF), (odm::SEG1_SRC_SEL, 0xF), (odm::SEG2_SRC_SEL, 0xF),

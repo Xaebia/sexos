@@ -1,0 +1,2 @@
+change = 11
+reason = "Raised. PR 1412: BOOT leases Realtek RTL8852CE's BAR2 register block and 8 MiB DMA pool (boot_memory.rs), adds Kind::WifiRtw to pci_command.rs, and selects Kind::wifi(vendor_id) in devmgr.rs. Leasing PCI BAR2/DMA and enabling PCI memory/bus-master decode is genuine ring-0 mechanism. Matching privileged file: spec/privileged_budget/2026-12-12-wifi-rtw-lease.toml."

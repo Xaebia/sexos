@@ -205,3 +205,22 @@ fn stamped_task_is_not_a_family_or_shell_suboperation_grant(){
  let zero=app_custody::Entry::new(40,15,0,300);
  for actual in [0,15,150]{assert!(!zero.allows_operation(actual,0xFA,[300,300,15<<8]));}
 }
+#[test]
+fn usb_auth_custody_allows_only_expected_live_roles(){
+ let settings=app_custody::Entry::new(240,41,410,358);
+ let spindle=app_custody::Entry::new(39,12,120,154);
+ let browser=app_custody::Entry::new(40,15,150,300);
+ let quil=app_custody::Entry::new(38,9,90,156);
+ for op in [0x348u64,0x349]{
+  for e in [settings,spindle]{
+   assert!(e.allows_operation(e.task,op,[0,0,0]));
+   assert!(!e.allows_operation(0,op,[0,0,0]));
+   assert!(!e.allows_operation(e.task+1,op,[0,0,0]));
+   let mut closing=e;closing.close_pending=true;assert!(!closing.allows_operation(e.task,op,[0,0,0]));
+   let mut dead=e;dead.dead=true;assert!(!dead.allows_operation(e.task,op,[0,0,0]));
+  }
+  assert!(!quil.allows_operation(quil.task,op,[0,0,0]));
+ }
+ assert!(browser.allows_operation(browser.task,0x348,[0,0,0]));
+ assert!(!browser.allows_operation(browser.task,0x349,[0,0,0]));
+}

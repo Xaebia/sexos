@@ -226,54 +226,233 @@ Linux's quirks are kept on purpose:
 
 No guesses in R9a.
 
-## R9b: sexnet hookup — stopped, kernel change needed
+## R9b: sexnet hookup
 
-Nothing under `servers/sexnet`, `crates/sex-hwdb`, `crates/sex-pdx` or
-`kernel` was changed. Three things stand between the driver and the Wi-Fi
-lease. All three are kernel-side (or `sex-pdx` constants the kernel acts
-on):
+This replaces the earlier "stopped, kernel change needed" note. The three
+kernel-side blockers it listed (BAR2, the view size, the pool size) are
+now fixed in the lease. Branch `claude/wifi-r9b-sexnet`, stacked on R9a
+(PR #1210).
 
-1. **The register BAR is BAR2.** Linux maps `bar_id = 2`
-   (`rtw89_pci_setup_mapped_mem`). BAR0 of the RTL8852CE is an I/O BAR.
-   - `sex_pdx::lease_kind::Kind::Wifi.bar()` is 0 for every Wi-Fi chip.
-   - `PciDevice::probe_boot_bar_any` refuses I/O BARs, so a
-     `Match::id(0x10ec, 0xc852, .., Lease::Wifi, 22)` entry would only log
-     `[kernel.cap.class.skip] reason=invalid_bar`.
-   - The fix: a Realtek-aware BAR choice in `class_lease` / `class_bar`, or a
-     lease kind of its own.
-2. **The register view is too small.**
-   - `Kind::Wifi.view_max()` is 64 KiB and `registers_end()` is 0x2000.
-   - The BB window starts at 0x10000 (`phy::CR_BASE`) and runs to 0x1ffff.
-     The driver needs at least 128 KiB of the 1 MiB BAR2.
-3. **The DMA pool is too small.**
-   - `WIFI_DMA_BYTES` is 4 MiB.
-   - Linux's ring sizes need more: 256 BDs per TX ring, and 256 RXQ + 256
-     RPQ buffers of 11454 bytes. `pcie::Layout::standard` is 6,455,296
-     bytes. With `tx::WdLayout::standard` (512 WD pages per channel) the
-     end is at 7,241,728 bytes.
-   - The pool needs 8 MiB, or a separate Realtek pool size. A smaller
-     `Layout::plan` would depart from Linux's ring sizes.
+### Commits
 
-One build-side item, not kernel: `scripts/make_wifi_firmware_pack.py` packs
-only `iwlwifi-*` / `ibt-*`. `rtw89/rtw8852c_fw.bin` (and `_fw-1`, `_fw-2`
-for newer cuts) must be added to `wifi.pack`. `scripts/fetch_rtw_firmware.sh`
-already fetches them for the host tests.
+1. `fcb44f6b` lease: the Realtek lease gets BAR2, its AX register map and
+   an 8 MiB pool.
+2. `0c0ca88e` hwdb: 10ec:c852 is leased to sexnet. Its status is now
+   InProgress (it was Planned).
+3. `bf8f94e2` wifi pack: carries the RTL8852C firmware Linux would load.
+4. `b6005474` sex-wifi-rtw: RX DCK track re-run, with Linux's 20 tries.
+5. `d20c8598` sex-wifi-rtw: the driver object over the steppers.
+6. `656db623` sex-wifi: the station over the driver, plus the end-to-end
+   sim test.
+7. `a5c4de92` sexnet: the Realtek driver behind the Wi-Fi seam.
 
-The service-facing driver object depends on the pool decision in item 3
-(its memory plan), so it was not written either. Still to do once the
-kernel side is decided:
+### Lease and kernel
 
-- the driver object: Boot → efuse → phycap → Start → AddInterface →
-  SetChannel → HwScan → Join → keys, TX/RX, track every 2 s with RX DCK
-  wrapped in `coex.wl_rfk`, LPS/IPS with the coex `LeaveLps` handshake;
-- an end-to-end sim test: scan → join → EAPOL out/in → keys → data;
-- the sexnet Wi-Fi driver seam: today `servers/sexnet/src/wifi.rs` is
-  Intel-only, and its public surface (`open`, `pending`, `advance`,
-  `link_*`, `request`) is the de-facto interface;
-- the hwdb entry, moving the hwdb status/advice from Planned.
+- **New kind.** `sex_pdx::lease_kind::Kind::WifiRtw`, picked by
+  `Kind::wifi(vendor)` / `Kind::of_device(class, vendor)` for vendor
+  0x10ec. Its shape:
+  - BAR2 (Linux `bar_id = 2`);
+  - `registers_end` 0x40020: the CMAC table entry at
+    R_AX_INDIR_ACCESS_ENTRY 0x40000, 32 bytes. This is the highest offset
+    the crate touches;
+  - `view_max` 512 KiB;
+  - DMA `RTW_DMA_BYTES` = 8 MiB, in the same slots 22/23/24 and region id
+    0x4400 as Intel;
+  - wakes.
+- **Kernel.** Five lines changed in place, net 0. The kernel budget is
+  unchanged, so no budget file was needed. `test_kernel_design_guardrails`
+  passes. The lines:
+  - `devmgr.rs`: `Lease::Wifi` takes `Kind::wifi(dev.vendor_id)`;
+  - `boot_memory.rs`: `class_dma` loads the firmware pack for `Wifi` and
+    for `WifiRtw`;
+  - `pci_command.rs`: `of_class(class)` became
+    `of_device(class, vendor_id)` (×5).
+- **ABI changes.** `spec/abi_inputs.sha256` was re-pinned. The changes:
+  - the new lease kind `WifiRtw`;
+  - a Realtek class-Wi-Fi lease now gets BAR2 (up to 512 KiB) and an 8 MiB
+    pool, where it used to get BAR0 / 64 KiB / 4 MiB;
+  - the command path recognises a lease by (class, vendor), not by class
+    alone.
+- **Allocations.** No new numbers: same slots, same region id.
 
-License note for that work: the shared supplicant (`sex-wifi`: `eapol`,
-`sae`, `wpa3_sae`) is GPL-3.0-only, and `sex-wifi-rtw` is GPL-2.0-or-later OR
-MIT. The supplicant should therefore meet the Realtek driver in sexnet
-(GPL-3.0), not as a dependency of `sex-wifi-rtw`. The crate exposes raw
-802.11 frames, EAPOL included.
+### hwdb
+
+`Match::id(0x10ec, 0xc852, Lease::Wifi, 22)` is in NET. The status is
+InProgress, and the advice now points at Spindle's
+`wifi join N PASSWORD`, with USB Ethernet or a USB tether as the fallback.
+`docs/HARDWARE.md` and `docs/hardware.json` were regenerated.
+10ec:c822 stays unclaimed.
+
+### Firmware pack
+
+`make_wifi_firmware_pack.py --rtw-firmware` adds the first file present
+of `rtw8852c_fw-2.bin`, `-1`, then the plain one: Linux's order. The file
+is stored, not compressed, and sexnet uses it in place.
+`sexos_build_trace.sh` fetches it (`fetch_rtw_firmware.sh`). The Intel
+files and the way they are looked up are unchanged. The pack gains one
+2.7 MB entry.
+
+### Driver object (`sex_wifi_rtw::driver`)
+
+- **`Probe`.** Power on, the secure-boot efuse bytes (DDV 0x5EC, 2 bytes),
+  power off. The caller then parses the image with `secure_boot()`.
+- **`Driver`.** Bring-up runs Boot → efuse → phycap → Start (the coex
+  notices where Linux makes them) → AddInterface (coex role START) → the
+  first channel (coex switch_band) → `Event::Ready`.
+- **Commands:**
+  - `scan` (HwScan; coex scan start/finish; the operating channel
+    restored);
+  - `connect` (the channel when it differs, `set_bss` + `bssid_changed`,
+    `sta_add` with its RfkChannel calibration);
+  - `associated` (`sta_assoc`);
+  - `add_key` (security CAM + address CAM; returns `hw_key_idx`);
+  - `disconnect` (disassoc, disconnect, remove, BSSID cleared);
+  - `set_radio` (IPS; on leave the core is started again: Boot + Start,
+    SetChannel, VifInit);
+  - `send`.
+- **Events:** Ready, Failed, ScanFrame, ScanDone, Settled, KeyFailed,
+  Frame, TxDone.
+- **Periodic work:**
+  - every 2 s (RTW89_TRACK_WORK_PERIOD), `Track` with its requests: LPS
+    leave/enter through `ps`, the RA update through `Join`, and the RX DCK
+    re-run (`rxdck::RxDckTrack`, below) with `coex.wl_rfk` START/STOP
+    around it, phy_map = paths AB | PHY0 | band;
+  - every 100 ms (RTW89_TRACK_PS_WORK_PERIOD), the PS track;
+  - the CFO work when due.
+- **Ordering.** Coex runs before anything that waits on it. Its `LeaveLps`
+  runs `ps::Op::LeaveLps`, then `coex.pass()`. The RX PPDU reports feed
+  `Join::rx_rssi` and `Track::on_ppdu`. OUTSRC C2H events go to
+  `coex.c2h`.
+- **Pool (`driver::Pool::plan`).** `pcie::Layout::standard` (6,455,296
+  bytes), then `tx::WdLayout::standard` (ending at 7,241,728), then
+  256 × 2 KiB TX frame buffers, which end at 7,766,016 of 8,388,608.
+- **Firmware elements.** `with_container` uses `Tables::with_firmware(c, 0)`.
+  `txpwr::Rfe::with_firmware` is applied once the efuse gives the RFE type.
+  Chip AID 0: the 8852C sets none.
+- **RX DCK track** (`rxdck.rs`, `rtw8852c_rx_dck_track`):
+  1. the scheduler is stopped (`R_AX_CTN_DRV_TXEN`, CMAC guarded);
+  2. `_ctrl_ch` moves both paths to `_rx_dck_channel_calc`'s channel: DAV
+     through SWSI, DDV through the direct window, twice as in Linux's loop;
+  3. `_rx_dck` with retry_limit 20 (`_rx_dck_rek_check`, threshold 10,
+     between tries; the recovery after the last try);
+  4. the channel goes back;
+  5. the scheduler is resumed.
+
+  The channel calibrations keep a retry limit of 1.
+
+### Station (`sex_wifi::rtw_sta`) and sexnet
+
+- **Why in `sex-wifi`.** The station sits there because the supplicant is
+  GPL-3.0-only. `sex-wifi` now depends on `sex-wifi-rtw`
+  (GPL-2.0-or-later OR MIT), which is compatible.
+- **What the station does:**
+  - scan results (`parse_bss`);
+  - open authentication and association (`ieee80211::auth` /
+    `assoc_request`, mac80211's 200 ms × 3);
+  - WPA2-PSK with `eapol::Supplicant`. EAPOL goes out on the control port,
+    unencrypted, and message 4 goes out before the keys go in;
+  - the pairwise key, then the group key, into the security CAM through
+    `Driver::add_key`;
+  - Ethernet ↔ 802.11 (`from_ethernet` / `to_ethernet`);
+  - RX: chip-decrypted frames have their CCMP header and MIC removed and
+    their PN checked per key, which is mac80211 with RX_FLAG_DECRYPTED only.
+- **sexnet.**
+  - `wifi_dev::Wifi` = `Intel(wifi::Wifi) | Realtek(wifi_rtw::Wifi)`. `open`
+    tries Intel first. `main.rs` calls `wifi_dev::Wifi::open` and
+    `wifi_dev::request`.
+  - `wifi_rtw` maps the lease (BAR2 view, 8 MiB pool), takes the firmware
+    from the pack, runs the probe, keeps the container / image / driver in
+    statics, and answers the same `wifi_status` actions as Intel. Rate and
+    RSSI are on `[wifi.rtw.phase]` and `[wifi.link.now]`, and DHCP's
+    address on ACTIVE_IP4.
+  - The self-wait pin for sexnet `main.rs` was re-added after review.
+
+### How x17 (Intel AX201) was kept identical
+
+- `Kind::Wifi`, `WIFI_DMA_BYTES` and the Intel class lease are unchanged.
+  `tests/lease_kind.rs` asserts the Intel shape (BAR0, 0x2000, 64 KiB,
+  4 MiB) and that vendor 0x8086 maps to `Kind::Wifi`. The kernel's only
+  change for Intel is `of_device`, which gives the same `Kind::Wifi` for
+  vendor 0x8086.
+- `wifi.rs` changed in two places only:
+  - an early `return None` in `open` when the leased vendor is not 0x8086.
+    For the x17's 8086 lease that line is never taken;
+  - `dhcp_ack_ip` became `pub(crate)`.
+- `wifi_dev::open` calls Intel's `open` first. Every Intel call is
+  forwarded unchanged. `wifi_dev::request` passes `None` and Intel to
+  `wifi::request` as before.
+- `wifi_host_gate.sh` passes (the Intel driver core and the supplicant).
+  The sexnet service / jobs / transport host gates pass.
+- The wifi pack keeps the Intel files byte for byte and gains the Realtek
+  entry. Intel looks files up by name.
+
+### Tests
+
+- `wifi_rtw_host_gate.sh` (now also runs `sex-wifi --test
+  rtw_end_to_end`).
+- New tests:
+  - `tests/rxdck.rs` (scheduler stop/restore, the CFGCH writes to the
+    calibration channel and back, DAV and DDV);
+  - `tests/rfk.rs::rx_dck_retries_until_the_check_passes_or_the_limit`
+    (20 tries / 19 failed checks on a bad path, 1 on a good path, the
+    recovery after the last only);
+  - `tests/driver.rs`:
+    - the pool in 8 MiB (and not in 4);
+    - probe → ready → scan → connect → auth TX acked → assoc → key in
+      SEC CAM → encrypted TX → RX with RSSI → two track periods →
+      disconnect → IPS off/on (second boot);
+    - the RX DCK re-run on 5 GHz channel 36 through channel 100 and back,
+      coex told it stopped;
+  - `sex-wifi/tests/rtw_end_to_end.rs`, with the test as the AP:
+    - scan (WPA2 beacon on 6);
+    - join (open authentication, association with our RSN element);
+    - messages 1–4 through `authenticator::*`;
+    - two SEC CAM commands;
+    - one data frame out (Protected, LLC/IP intact);
+    - one in (CCMP header and MIC removed);
+    - a replay and an undecrypted frame dropped.
+
+### Guesses
+
+- **G1.** The host sets the Protected bit on frames the chip encrypts. The
+  8852C has hw_sec_hdr: the chip inserts the CCMP header. mac80211 itself
+  is not in the pinned tree.
+- **G2.** The MLME timers: authentication / association 200 ms × 3 tries
+  (mac80211's IEEE80211_AUTH_TIMEOUT / ASSOC_TIMEOUT and MAX_TRIES). Taken
+  from mac80211 as remembered, not from the pinned tree.
+- **G3.** The 4-way handshake deadline of 10 s (wpa_supplicant's EAPOL
+  timeout, as remembered).
+- **G4.** `ltr_enabled: true` in sexnet. Linux reads the PCIe LTR
+  capability; sexnet does not read config space here.
+- **G5.** The first channel after AddInterface is 2.4 GHz channel 1
+  (mac80211's default chandef: the first channel of the first band, as
+  remembered).
+
+### Deviations
+
+- **LPS with BEACON_TRACKING firmware (0.27.129.1 and later).** There are
+  no beacon statistics, so `bcn_track_can_lps` stays false and LPS is never
+  entered. With older firmware, `bcn_timeout` is 80 × beacon_int / 100,
+  Linux's value when it has no beacon count.
+- **Legacy association only.** No HT/VHT/HE capability elements are sent,
+  so `StaInfo` carries only legacy rates and the rates cap at 54 Mbit/s.
+  There is no A-MPDU TX (`ampdu_factor` / `density` 0), and data goes out
+  as non-QoS.
+- **WPA3 / SAE is not on this path** (the Intel path only). Frames the chip
+  did not decrypt are dropped: there is no software CCMP.
+- **IPS:** `VifDeinit` and `SerAssert` requests are passed without action
+  (counted in `report.ps_passed`). The chip is powered off right after
+  `VifDeinit`, and there is no SER recovery.
+- **The RA update** asked by track runs to completion inline.
+- **The probe's boot cycle** is collapsed into one, as in R6a.
+- **`StaInfo` capabilities** are not intersected with ours.
+
+### Left
+
+- A radio run on the ASUS TUF A14. Nothing here has touched the real chip.
+- HT/VHT/HE association and A-MPDU.
+- Beacon statistics, so that LPS works with current firmware.
+- The specific-packet coex notifications (DHCP / EAPOL / ARP), as listed
+  in the R9a deviations.
+- SER recovery.
+- Reading LTR from config space (G4).

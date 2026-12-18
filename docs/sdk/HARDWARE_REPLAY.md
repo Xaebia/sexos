@@ -67,7 +67,13 @@ Say which in the PR body: `replay: faithful on wifi-2026-12-07-boot1` or
     cargo test -p harness --features mock,replay          # format and player
     cargo test -p harness-template                         # the example
     cargo test -p sex-gpu-intel --test hw_replay           # Intel display readout
+    cargo test -p sex-gpu-amd --test hw_replay             # AMD DCN 3.5+ readout (A14/Radeon 8060S)
+    cargo test -p sex-wifi-mt76 --test hw_replay           # MediaTek MT7921/MT7925 probe (A14)
     SEXOS_WIFI_FIRMWARE_DIR=target/wifi-firmware cargo test -p sex-wifi --test hw_replay
+
+Planned capture files for ASUS TUF A14 hardware trace intake:
+- `hw-reports/traces/a14/amd-display-<date>.trace` (consumed by `sex-gpu-amd --test hw_replay`)
+- `hw-reports/traces/a14/wifi-mt76-<date>.trace` (consumed by `sex-wifi-mt76 --test hw_replay`)
 
 `scripts/driver_sdk_host_gate.sh` (CI host job) runs the first three;
 `scripts/wifi_host_gate.sh` runs the Wi-Fi one with the fetched firmware.

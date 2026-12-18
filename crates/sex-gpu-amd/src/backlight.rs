@@ -74,9 +74,33 @@ pub const SINK_EXT_SDR_AUX: u8 = 1 << 0;
 pub const SINK_EXT_HDR_AUX: u8 = 1 << 1;
 pub const SINK_EXT_OLED: u8 = 1 << 4;
 
+// VESA eDP DPCD backlight registers (drm_dp_helper.h, 0x700..0x72f).
+pub const DPCD_EDP_GENERAL_CAP_1: u32 = 0x701;
+pub const EDP_TCON_BACKLIGHT_ADJUSTMENT_CAP: u8 = 1 << 0;
+pub const EDP_BACKLIGHT_PIN_ENABLE_CAP: u8 = 1 << 1;
+pub const EDP_BACKLIGHT_AUX_ENABLE_CAP: u8 = 1 << 2;
+pub const DPCD_EDP_BACKLIGHT_ADJUSTMENT_CAP: u32 = 0x702;
+pub const EDP_BACKLIGHT_AUX_SET_CAP: u8 = 1 << 1;
+pub const EDP_BACKLIGHT_BRIGHTNESS_AUX_BYTE_COUNT: u8 = 1 << 2;
+pub const DPCD_EDP_DISPLAY_CONTROL: u32 = 0x720;
+pub const EDP_BACKLIGHT_ENABLE: u8 = 1 << 0;
+pub const DPCD_EDP_BACKLIGHT_MODE_SET: u32 = 0x721;
+pub const EDP_BACKLIGHT_CONTROL_MODE_MASK: u8 = 0x3;
+pub const EDP_BACKLIGHT_CONTROL_MODE_DPCD: u8 = 0x2;
+pub const DPCD_EDP_BACKLIGHT_BRIGHTNESS_MSB: u32 = 0x722;
+pub const DPCD_EDP_BACKLIGHT_BRIGHTNESS_LSB: u32 = 0x723;
+pub const DPCD_EDP_PWMGEN_BIT_COUNT: u32 = 0x724;
+pub const EDP_PWMGEN_BIT_COUNT_MASK: u8 = 0x1f;
+
 /// `amdgpu_dm_update_connector_ext_caps` with the default `amdgpu_backlight=-1`:
 /// AUX backlight only for an OLED sink (the SDR/HDR AUX bits are commented out there).
 pub const fn aux_support(sink_ext_caps: u8) -> bool { sink_ext_caps & SINK_EXT_OLED != 0 }
+
+/// DPCD AUX channel for eDP AUX backlight control.
+pub trait AuxChannel {
+    fn dpcd_read(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), Error>;
+    fn dpcd_write(&mut self, addr: u32, data: &[u8]) -> Result<(), Error>;
+}
 
 /// `panel_cntl->stored_backlight_registers` (the parts this path keeps).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -329,6 +353,60 @@ impl Caps {
     pub fn user_for_percent(&self, percent: u32) -> u32 { (self.range().1 * percent + 50) / 100 }
     /// The inverse, rounded: what Display shows and steps.
     pub fn percent_of(&self, user: u32) -> u32 { let max = self.range().1; if max == 0 { 0 } else { (user * 100 + max / 2) / max } }
+
+    /// Packs the scalar ATIF backlight parameters into 2 u64 words for IPC hand-off
+    /// (preserving min/max signal, AC/DC levels, data point count, and firmware flag).
+    pub fn pack_summary(&self) -> [u64; 2] {
+        let w0 = (self.min_input_signal.clamp(0, 255) as u64)
+            | ((self.max_input_signal.clamp(0, 255) as u64) << 8)
+            | ((self.ac_level as u64) << 16)
+            | ((self.dc_level as u64) << 24)
+            | ((self.data_points.min(DATA_POINTS as u8) as u64) << 32)
+            | ((self.from_firmware as u64) << 40);
+        // Pack up to 4 representative curve points (quarter-steps) into w1 so a linear/simple
+        // firmware curve survives compactly without heap or large shared regions.
+        let mut w1 = 0u64;
+        let n = (self.data_points as usize).min(DATA_POINTS);
+        if n > 0 {
+            for slot in 0..4usize {
+                let idx = (slot * n / 4).min(n - 1);
+                let (lum, sig) = self.luminance_data[idx];
+                w1 |= ((lum as u64) | ((sig as u64) << 8)) << (slot * 16);
+            }
+        }
+        [w0, w1]
+    }
+
+    /// Unpacks [`Caps::pack_summary`] back into a validated [`Caps`] structure.
+    pub fn unpack_summary(w: [u64; 2]) -> Option<Caps> {
+        let min_input_signal = (w[0] & 0xff) as i32;
+        let max_input_signal = ((w[0] >> 8) & 0xff) as i32;
+        let ac_level = ((w[0] >> 16) & 0xff) as u8;
+        let dc_level = ((w[0] >> 24) & 0xff) as u8;
+        let data_points = ((w[0] >> 32) & 0xff) as u8;
+        let from_firmware = ((w[0] >> 40) & 1) != 0;
+        if data_points as usize > DATA_POINTS { return None; }
+        let mut luminance_data = [(0u8, 0u8); DATA_POINTS];
+        let mut packed_pts = 0u8;
+        if data_points > 0 && w[1] != 0 {
+            let n = (data_points as usize).min(4);
+            for slot in 0..n {
+                let pair = ((w[1] >> (slot * 16)) & 0xffff) as u16;
+                luminance_data[slot] = ((pair & 0xff) as u8, (pair >> 8) as u8);
+            }
+            packed_pts = n as u8;
+        }
+        let c = Caps {
+            min_input_signal,
+            max_input_signal,
+            ac_level,
+            dc_level,
+            data_points: packed_pts,
+            luminance_data,
+            from_firmware,
+        };
+        c.valid().then_some(c)
+    }
 }
 
 /// `struct dm_acpi_atif_backlight_caps` as `dm_query_extended_brightness_caps`
@@ -481,5 +559,116 @@ impl Backlight {
         self.panel.hw_init(m);
         let user = self.user;
         self.set_user(m, user, tries)
+    }
+}
+
+/// An eDP panel's AUX (DPCD `0x720..`) backlight for OLED panels (`DP_SOURCE_SINK_CAP`
+/// bit 4 / VESA eDP DPCD brightness).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuxBacklight {
+    pub caps: Caps,
+    pub lut: Lut,
+    pub user: u32,
+    pub bits: u8,
+    pub two_byte: bool,
+    pub aux_enable: bool,
+}
+
+impl AuxBacklight {
+    /// Probes eDP DPCD `0x701..0x724`, switches the TCON to DPCD brightness mode
+    /// (`0x721`), enables backlight via AUX if supported (`0x720`), and reads
+    /// the current brightness level (`0x722..0x723`).
+    pub fn init(aux: &mut impl AuxChannel, caps: Caps) -> Result<Self, Error> {
+        let mut gcap = [0u8; 2];
+        aux.dpcd_read(DPCD_EDP_GENERAL_CAP_1, &mut gcap)?;
+        if gcap[0] & EDP_TCON_BACKLIGHT_ADJUSTMENT_CAP == 0 || gcap[1] & EDP_BACKLIGHT_AUX_SET_CAP == 0 {
+            return Err(Error::NotSupported);
+        }
+        let aux_enable = gcap[0] & EDP_BACKLIGHT_AUX_ENABLE_CAP != 0;
+        let byte_count_cap = gcap[1] & EDP_BACKLIGHT_BRIGHTNESS_AUX_BYTE_COUNT != 0;
+        let mut bit_reg = [0u8; 1];
+        let bits = match aux.dpcd_read(DPCD_EDP_PWMGEN_BIT_COUNT, &mut bit_reg) {
+            Ok(()) => {
+                let raw = bit_reg[0] & EDP_PWMGEN_BIT_COUNT_MASK;
+                if raw == 0 { if byte_count_cap { 16 } else { 8 } } else { raw.clamp(8, 16) }
+            }
+            Err(_) => if byte_count_cap { 16 } else { 8 },
+        };
+        let two_byte = bits > 8 || byte_count_cap;
+
+        let mut mode = [0u8; 1];
+        aux.dpcd_read(DPCD_EDP_BACKLIGHT_MODE_SET, &mut mode)?;
+        let new_mode = (mode[0] & !EDP_BACKLIGHT_CONTROL_MODE_MASK) | EDP_BACKLIGHT_CONTROL_MODE_DPCD;
+        if new_mode != mode[0] {
+            aux.dpcd_write(DPCD_EDP_BACKLIGHT_MODE_SET, &[new_mode])?;
+        }
+        if aux_enable {
+            let mut disp = [0u8; 1];
+            if aux.dpcd_read(DPCD_EDP_DISPLAY_CONTROL, &mut disp).is_ok() && disp[0] & EDP_BACKLIGHT_ENABLE == 0 {
+                aux.dpcd_write(DPCD_EDP_DISPLAY_CONTROL, &[disp[0] | EDP_BACKLIGHT_ENABLE])?;
+            }
+        }
+        let level16 = Self::read_level16(aux, bits, two_byte)?;
+        let user = if level16 == 0 { caps.user_for_percent(caps.ac_level as u32) } else { caps.to_user(level16) };
+        Ok(Self { caps, lut: Lut::new(&caps), user, bits, two_byte, aux_enable })
+    }
+
+    fn read_level16(aux: &mut impl AuxChannel, bits: u8, two_byte: bool) -> Result<u32, Error> {
+        let max_raw = (1u32 << bits) - 1;
+        let raw = if two_byte {
+            let mut b = [0u8; 2];
+            aux.dpcd_read(DPCD_EDP_BACKLIGHT_BRIGHTNESS_MSB, &mut b)?;
+            (((b[0] as u32) << 8) | b[1] as u32) >> (16 - bits)
+        } else {
+            let mut b = [0u8; 1];
+            aux.dpcd_read(DPCD_EDP_BACKLIGHT_BRIGHTNESS_MSB, &mut b)?;
+            b[0] as u32
+        };
+        Ok(((raw.min(max_raw) as u64 * 0xFFFF + max_raw as u64 / 2) / max_raw as u64) as u32)
+    }
+
+    pub fn percent(&self) -> u32 { self.caps.percent_of(self.user) }
+
+    pub fn set_user(&mut self, aux: &mut impl AuxChannel, user: u32) -> Result<Applied, Error> {
+        self.user = user;
+        let millipercent = self.caps.to_millipercent(user);
+        let pwm = self.lut.pwm(millipercent);
+        let max_raw = (1u32 << self.bits) - 1;
+        let raw = ((pwm as u64 * max_raw as u64 + 0x7FFF) / 0xFFFF) as u32;
+        if self.two_byte {
+            let val16 = (raw << (16 - self.bits)) as u16;
+            aux.dpcd_write(DPCD_EDP_BACKLIGHT_BRIGHTNESS_MSB, &[(val16 >> 8) as u8, val16 as u8])?;
+        } else {
+            aux.dpcd_write(DPCD_EDP_BACKLIGHT_BRIGHTNESS_MSB, &[raw.min(0xFF) as u8])?;
+        }
+        Ok(Applied { user, millipercent, pwm, duty: raw })
+    }
+
+    pub fn set_percent(&mut self, aux: &mut impl AuxChannel, percent: u32) -> Result<Applied, Error> {
+        let user = self.caps.user_for_percent(percent.min(100));
+        self.set_user(aux, user)
+    }
+
+    pub fn step(&mut self, aux: &mut impl AuxChannel, up: bool) -> Result<(u32, u32, Applied), Error> {
+        let from = self.percent();
+        let to = step_percent(from, up);
+        let a = self.set_percent(aux, to)?;
+        Ok((from, to, a))
+    }
+
+    pub fn wake(&mut self, aux: &mut impl AuxChannel) -> Result<Applied, Error> {
+        let mut mode = [0u8; 1];
+        if aux.dpcd_read(DPCD_EDP_BACKLIGHT_MODE_SET, &mut mode).is_ok() {
+            let want = (mode[0] & !EDP_BACKLIGHT_CONTROL_MODE_MASK) | EDP_BACKLIGHT_CONTROL_MODE_DPCD;
+            let _ = aux.dpcd_write(DPCD_EDP_BACKLIGHT_MODE_SET, &[want]);
+        }
+        if self.aux_enable {
+            let mut disp = [0u8; 1];
+            if aux.dpcd_read(DPCD_EDP_DISPLAY_CONTROL, &mut disp).is_ok() {
+                let _ = aux.dpcd_write(DPCD_EDP_DISPLAY_CONTROL, &[disp[0] | EDP_BACKLIGHT_ENABLE]);
+            }
+        }
+        let user = self.user;
+        self.set_user(aux, user)
     }
 }

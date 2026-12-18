@@ -1,0 +1,2 @@
+change = 12
+reason = "PR 1412 (A14 Realtek RTL8852CE Wi-Fi): the lease kind is chosen by class AND vendor (Kind::of_device), so the Realtek part gets its BAR2 view and 8 MiB DMA pool while Intel keeps its BAR0/4 MiB shape. Lease shape and DMA authority are checked in the kernel's pci_command/devmgr path, which cannot move to a server; the 12 lines are rustfmt wrapping of the longer calls plus one match arm."

@@ -1,0 +1,23 @@
+# PR 1531: mw3(a14-hw) ATIF/DisCo routes, mt76 wifi, adaptive PS & Intel refresh control.
+# Verifies zero regression on x17 Intel+RTX (Intel 360Hz display + Wi-Fi PS intact,
+# and no AMD ATIF/DisCo/mt76 activation on non-AMD hardware).
+name = "pr-1531"
+about = "Rule 1 x17 non-regression check for PR #1531 (Intel display refresh/pacing and Wi-Fi PS intact; zero AMD ATIF/DisCo/mt76 noise)"
+proof = "P3"
+
+[[step]]
+send = "hw display.intel"
+wait = 6
+expect = ['\[display\.intel\]']
+forbid = ['\[display\.amd', '\[sexacpi\.amd\.atif', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "wifi"
+wait = 8
+expect = ['(?i)connected']
+forbid = ['wifi\.mt76', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

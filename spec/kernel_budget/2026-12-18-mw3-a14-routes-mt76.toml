@@ -1,0 +1,2 @@
+change = 4
+reason = "Raised. Wire sexacpi_id into boot_routes::EARLY Ids table (kernel/src/init.rs) for sealed Acpi->Display/Bell capability routes and grant SLOT_WIFI_FIRMWARE for Kind::WifiMt76 (kernel/src/boot_memory.rs). Both are pure ring-0 capability/lease plumbing."

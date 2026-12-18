@@ -338,6 +338,36 @@ impl Plan {
     pub fn set_mic_led(&self, c: &mut impl Codec, afg: u8, gpio_data: &mut u8, muted: bool) {
         if let Some(l) = self.mic_led { led(c, afg, gpio_data, l, self.mic_polarity, muted); }
     }
+
+    /// Runs the full Realtek ALC2xx bring-up sequence (`chip::pre_init`, pin config
+    /// overrides, fixup verbs, pin controls, GPIO setup, and `chip::init` headphone
+    /// de-pop when `hp_pin` is known).
+    pub fn apply_all(
+        &self,
+        c: &mut impl Codec,
+        vendor_id: u32,
+        coef0: u32,
+        afg: u8,
+        hp_pin: Option<u8>,
+        hp_init: &mut crate::chip::HpInit,
+    ) {
+        crate::chip::pre_init(c, vendor_id, coef0);
+        self.apply_pre_probe(c);
+        self.apply_probe(c);
+        self.apply_gpio(c, afg, self.gpio_data);
+        if let (Some(variant), Some(hp)) = (crate::chip::Variant::of(vendor_id, coef0), hp_pin) {
+            crate::chip::init(c, variant, hp, hp_init, crate::chip::Wake::Boot);
+        }
+    }
+
+    /// Arms HDA unsolicited jack-sense events (`SET_UNSOLICITED_ENABLE` with unique tag)
+    /// on every analog jack pin that supports presence detection.
+    pub fn enable_jack_unsol(c: &mut impl Codec, sense_pins: &[u8]) {
+        for (idx, &pin) in sense_pins.iter().enumerate() {
+            let tag = ((idx as u32) + 1) & 0x3f;
+            c.write(pin, verb::SET_UNSOLICITED_ENABLE, verb::UNSOL_ENABLE_BIT | tag);
+        }
+    }
 }
 
 fn led(c: &mut impl Codec, afg: u8, gpio_data: &mut u8, l: Led, polarity: bool, lit: bool) {

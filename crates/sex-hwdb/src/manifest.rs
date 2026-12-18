@@ -165,8 +165,9 @@ pub const USB: Manifest = Manifest {
 };
 
 /// sexnet: modern virtio-net, Intel and Realtek wired Ethernet (the model table in
-/// `sex_pdx::pci_command` decides which parts have a known register layout), and Intel
-/// Wi-Fi (the chip table in `sex_wifi::devices` decides which ones it can start).
+/// `sex_pdx::pci_command` decides which parts have a known register layout), Intel
+/// Wi-Fi (the chip table in `sex_wifi::devices` decides which ones it can start),
+/// Realtek's RTL8852CE (`sex_wifi_rtw`), and MediaTek MT7921/MT7922/MT7925 (`sex_wifi_mt76`).
 pub const NET: Manifest = Manifest {
     service: Service::Net, max_devices: 0, vectors: 1,
     matches: &[
@@ -176,6 +177,15 @@ pub const NET: Manifest = Manifest {
         Match::vendor_class(0x10ec, 0x02_00_00, CLASS, Lease::Nic, 19),
         Match::vendor_class(0x1186, 0x02_00_00, CLASS, Lease::Nic, 19),
         Match::vendor_class(0x8086, 0x02_80_00, CLASS, Lease::Wifi, 22),
+        Match::id(0x10ec, 0xc852, Lease::Wifi, 22),
+        Match::id(0x14c3, 0x7961, Lease::Wifi, 22),
+        Match::id(0x14c3, 0x0608, Lease::Wifi, 22),
+        Match::id(0x14c3, 0x7922, Lease::Wifi, 22),
+        Match::id(0x0b48, 0x7922, Lease::Wifi, 22),
+        Match::id(0x14c3, 0x0616, Lease::Wifi, 22),
+        Match::id(0x14c3, 0x7920, Lease::Wifi, 22),
+        Match::id(0x14c3, 0x7925, Lease::Wifi, 22),
+        Match::id(0x14c3, 0x0717, Lease::Wifi, 22),
     ],
 };
 

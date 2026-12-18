@@ -4,7 +4,7 @@
 use sex_pdx::boot_routes::*;
 use sex_pdx::boot_routes::Svc::*;
 
-const FULL: Ids = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+const FULL: Ids = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 50];
 
 fn log(routes: &[Route], ids: &Ids) -> Vec<String> {
     let mut lines = Vec::new();
@@ -140,4 +140,30 @@ fn paging_and_close_routes_log_what_they_always_did() {
     assert!(log(&SEALED, &FULL).is_empty() && SEALED.iter().all(|route| route.flags & FRESH != 0 && route.ends(&FULL).is_some()));
     assert_eq!(PAGING[0].slot, sex_pdx::program_store::SHELL_ROUTE_SLOT);
     assert!(PAGING[0].flags & FRESH != 0 && CLOSE.iter().all(|route| route.flags & FRESH != 0));
+}
+
+#[test]
+fn sealed_routes_do_not_collide_with_program_pool_or_catalog() {
+    use sex_pdx::{app_catalog, program_pool};
+    let shell_pool_start = program_pool::BASE as u64;
+    let shell_pool_end = program_pool::Holder::Shell.end() as u64;
+    for route in SEALED.iter() {
+        assert!(route.slot < program_pool::TABLE_SLOTS as u64);
+        if route.to == Shell {
+            assert!(route.slot != program_pool::POOL_SLOT as u64, "SEALED Shell slot {} aliases POOL_SLOT", route.slot);
+            assert!(
+                route.slot < shell_pool_start || route.slot >= shell_pool_end,
+                "SEALED Shell slot {} overlaps program_pool::Holder::Shell ({shell_pool_start}..{shell_pool_end})",
+                route.slot
+            );
+            for row in app_catalog::INCARNATIONS.iter() {
+                assert_ne!(route.slot, row.lifecycle_slot as u64);
+                assert_ne!(route.slot, row.close_slot);
+                assert_ne!(route.slot, row.route_slot);
+                if let Some(act) = row.activation_slot {
+                    assert_ne!(route.slot, act as u64);
+                }
+            }
+        }
+    }
 }

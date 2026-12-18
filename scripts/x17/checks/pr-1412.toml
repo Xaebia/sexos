@@ -1,0 +1,14 @@
+name = "pr-1412"
+about = "Realtek Wi-Fi seam: Intel AX201 still opens first and connects; lease path unchanged for Intel"
+proof = "P3"
+
+[[step]]
+send = "wifi"
+wait = 8
+expect = ['(?i)connected']
+forbid = ['(?i)panic', '(?i)realtek', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

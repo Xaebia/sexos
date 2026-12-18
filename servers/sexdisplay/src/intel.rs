@@ -44,9 +44,10 @@ fn dtd(d: &[u8]) -> Option<(u32, u32, u32)> {
     Some((w, h, (clock * 1000 / total) as u32))
 }
 
-/// The refresh the pipe really runs at: frames counted over a quarter second
-/// of timer ticks (1 ms), starting on a frame edge. Tells 60 from 165 Hz on
-/// the first x17 boot without trusting firmware's tables.
+/// The refresh the pipe really runs at, millihertz. The engine's own frame
+/// time stamps over 16 frames first: the x17's first receipts printed 0 here
+/// because the timer wait below returns early whenever a message is waiting.
+/// Frames counted over timer ticks (1 ms) stay as the fallback.
 fn measure_refresh(bar: &mut Bar, p: u32) -> u32 {
     crate::hw_trace::pause(true);
     let r = measure_refresh_untraced(bar, p);
@@ -54,6 +55,7 @@ fn measure_refresh(bar: &mut Bar, p: u32) -> u32 {
     r
 }
 fn measure_refresh_untraced(bar: &mut Bar, p: u32) -> u32 {
+    if let Some(mhz) = sex_gpu_intel::plane::measure_refresh_mhz(bar, p, 16, 8_000_000) { return mhz; }
     let frame = |b: &mut Bar| b.read(regs::pipe(p, regs::FRMCOUNT));
     let start = frame(bar);
     let mut spins = 0u32;
@@ -126,12 +128,26 @@ pub fn report() -> bool {
         let mn = refresh::read(&mut bar, p);
         let wm = watermarks::read(&mut bar, p, watermarks::Which::Plane(1));
         let cur = watermarks::read(&mut bar, p, watermarks::Which::Cursor);
-        sex_pdx::serial_record!("[display.intel.link] pipe={} tu={} data_m={:#x} data_n={:#x} link_m={:#x} link_n={:#x} link_use_bp={} cdclk_khz={} ddb_blocks={} wm_levels={} wm0={:#x} wm_trans={:#x} cursor_ddb={} cursor_levels={}",
+        // The link rate from the port's PLL, and the pixel clock and refresh
+        // that rate and link M/N say the stream really has: the timings alone
+        // cannot tell 240 Hz on HBR2 from 360 Hz on HBR3.
+        let link_khz = dpll::port_link_khz(&mut bar, port).unwrap_or(0);
+        let link_khz = dpll::DP_RATES.iter().copied().find(|r| r.abs_diff(link_khz) * 200 < *r).unwrap_or(link_khz);
+        let pixel_khz = mn.pixel_khz(link_khz);
+        let stream = Timing { clock_khz: pixel_khz, h: r.h, v: r.v, flags: r.flags };
+        sex_pdx::serial_record!("[display.intel.link] pipe={} tu={} data_m={:#x} data_n={:#x} link_m={:#x} link_n={:#x} link_use_bp={} cdclk_khz={} ddb_blocks={} wm_levels={} wm0={:#x} wm_trans={:#x} cursor_ddb={} cursor_levels={} link_khz={} pixel_khz={} stream_mhz={} lanes={}",
             (b'A' + p as u8) as char, mn.tu, mn.data_m, mn.data_n, mn.link_m, mn.link_n, mn.link_use_bp(), refresh::cdclk_khz(&mut bar),
-            wm.ddb_blocks(), wm.enabled_levels(), wm.levels[0], wm.trans, cur.ddb_blocks(), cur.enabled_levels());
-        if (p as usize) < 4 { unsafe { (*core::ptr::addr_of_mut!(PANEL)).measured_mhz[p as usize] = refresh_mhz; } }
+            wm.ddb_blocks(), wm.enabled_levels(), wm.levels[0], wm.trans, cur.ddb_blocks(), cur.enabled_levels(),
+            link_khz, pixel_khz, stream.refresh_mhz(),
+            if port == u32::MAX { 0 } else { match (bar.read(regs::ddi_buf_ctl(port)) & modeset::BUF_PORT_WIDTH_MASK) >> 1 { 0 => 1, 1 => 2, _ => 4 } });
+        if (p as usize) < 4 {
+            let panel = unsafe { &mut *core::ptr::addr_of_mut!(PANEL) };
+            panel.measured_mhz[p as usize] = refresh_mhz;
+            panel.stream_khz[p as usize] = pixel_khz;
+        }
     }
     let live = hotplug::scan(&mut bar);
+    unsafe { PORT_MASK = live; }
     let mut names = [0u8; 64];
     let mut n = 0;
     for (i, &p) in PORTS.iter().enumerate() {
@@ -163,7 +179,12 @@ pub fn report() -> bool {
                             regs::port_name(port), i, w, h, mhz, u16::from_le_bytes([d[0], d[1]]) as u32 * 10);
                     }
                 }
-                // Every timing (base block and CTA extension), kept for refresh changes.
+                // The whole EDID, so a mode this parser does not know yet can
+                // still be read off the receipt.
+                for (i, row) in edid[..len].chunks(32).enumerate() {
+                    sex_pdx::serial_record!("[display.intel.edid.hex] port={} offset={} bytes={:02x?}", regs::port_name(port), i * 32, row);
+                }
+                // Every timing (base block, CTA and DisplayID extensions), kept for refresh changes.
                 let panel = unsafe { &mut *core::ptr::addr_of_mut!(PANEL) };
                 panel.count = timing::edid_timings(&edid[..len], &mut panel.timings);
                 for t in &panel.timings[..panel.count] {
@@ -196,6 +217,33 @@ const LATCH_TICKS: u32 = 200;
 /// The takeover's own wait spins (once, at boot): roughly the same span.
 const TAKE_READS: u32 = 400_000;
 
+/// Secondary external pipe lit on hotplug (Type-C / Thunderbolt / DP).
+#[derive(Clone, Copy)]
+struct SecondaryPipe {
+    port: u32,
+    pipe: u32,
+    pll: u32,
+    is_tbt: bool,
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+    mirror: bool,
+    cursor: Option<Cursor>,
+}
+
+/// Hotplug change observed on an external port (Type-C DP-alt, Thunderbolt, or combo DP/HDMI).
+#[derive(Clone, Copy)]
+pub struct HotplugEvent {
+    pub port: u32,
+    pub plugged: bool,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+    pub is_tbt: bool,
+}
+
+static mut PORT_MASK: u32 = 0;
+
 pub struct Intel {
     bar: Bar,
     chain: Chain,
@@ -208,6 +256,7 @@ pub struct Intel {
     /// Rows the back buffer lacks: what the last flip changed on the front.
     behind: (usize, usize),
     refresh: Option<Refresh>,
+    secondary: Option<SecondaryPipe>,
 }
 
 /// Write back cache lines so the display engine, which does not snoop the
@@ -293,15 +342,15 @@ pub fn take_over(width: u32, height: u32, boot_fb: u64, boot_pitch_px: u32) -> R
     let cursor = Cursor::new(chain.pipe, 64, layout.ggtt(2) as u32);
     sex_pdx::serial_record!("[display.intel.takeover] takeover=1 pipe={} width={} height={} stride={} buffers={:#x},{:#x} firmware_surf={:#x} cursor_plane={} source=boot_copy modeset=0",
         (b'A' + chain.pipe as u8) as char, width, height, layout.stride, buffers[0], buffers[1], chain.saved.surf, cursor.is_some() as u8);
-    let mut intel = Intel { bar, chain, cursor, cursor_scale: 0, va: so.virtual_address, layout, width: w, height: h, behind: (0, 0), refresh: None };
+    let mut intel = Intel { bar, chain, cursor, cursor_scale: 0, va: so.virtual_address, layout, width: w, height: h, behind: (0, 0), refresh: None, secondary: None };
     intel.refresh = intel.panel_refresh();
     if intel.refresh.is_some() { let _ = intel.set_refresh(0); }
     Ok(intel)
 }
 
 /// The eDP panel's EDID timings and the refresh each pipe measured at boot.
-struct Panel { timings: [Timing; 12], count: usize, measured_mhz: [u32; 4] }
-static mut PANEL: Panel = Panel { timings: [Timing { clock_khz: 0, h: [0; 4], v: [0; 4], flags: 0 }; 12], count: 0, measured_mhz: [0; 4] };
+struct Panel { timings: [Timing; 12], count: usize, measured_mhz: [u32; 4], stream_khz: [u32; 4] }
+static mut PANEL: Panel = Panel { timings: [Timing { clock_khz: 0, h: [0; 4], v: [0; 4], flags: 0 }; 12], count: 0, measured_mhz: [0; 4], stream_khz: [0; 4] };
 
 /// Refresh control on the taken-over pipe: firmware's mode and watermarks,
 /// and the mode running now.
@@ -325,6 +374,26 @@ impl Intel {
     /// When `full_overwrite` is true, the caller is about to overwrite every
     /// scanout row, so catching up `self.behind` from front to back is skipped.
     pub fn back(&mut self, full_overwrite: bool) -> Result<u64, &'static str> {
+        // In extended dual-head mode (`secondary` present and not mirrored), primary renders into
+        // buffer 0 while buffer 1 holds the secondary monitor's independent framebuffer.
+        if self.secondary.is_some_and(|s| !s.mirror) {
+            if self.chain.front != 0 {
+                let mut back = Err("flip_never_latched");
+                for _ in 0..LATCH_TICKS {
+                    if let Ok(b) = self.chain.back(&mut self.bar, LATCH_READS) { back = Ok(b); break; }
+                    let _ = sex_pdx::sys_wait_self_ticks(1);
+                }
+                let _ = back?;
+                if !full_overwrite {
+                    let bytes = (self.layout.stride * self.height as u64) as usize;
+                    unsafe { core::ptr::copy_nonoverlapping(self.buffer(1) as *const u8, self.buffer(0) as *mut u8, bytes); }
+                    flush(self.buffer(0), bytes as u64);
+                }
+                self.chain.flip(&mut self.bar).map_err(|_| "flip")?;
+                self.behind = (0, 0);
+            }
+            return Ok(self.buffer(0));
+        }
         // Sleep a tick at a time instead of spinning while the engine scans.
         let mut back = Err("flip_never_latched");
         for _ in 0..LATCH_TICKS {
@@ -375,12 +444,31 @@ impl Intel {
     /// Rows `first..end` of the back buffer are drawn: make them visible to
     /// the engine and flip at the next vblank.
     pub fn present(&mut self, first: usize, end: usize) -> Result<(), &'static str> {
+        if self.secondary.is_some_and(|s| !s.mirror) {
+            let end = end.min(self.height);
+            if end > first {
+                flush(self.buffer(0) + first as u64 * self.layout.stride, (end - first) as u64 * self.layout.stride);
+            }
+            self.behind = (0, 0);
+            return Ok(());
+        }
         let back = 1 - self.chain.front;
         let end = end.min(self.height);
         if end > first {
             flush(self.buffer(back) + first as u64 * self.layout.stride, (end - first) as u64 * self.layout.stride);
         }
         self.chain.flip(&mut self.bar).map_err(|_| "flip")?;
+        if let Some(sec) = self.secondary.filter(|s| s.mirror) {
+            let view_w = sec.width.min(self.chain.width);
+            let view_h = sec.height.min(self.chain.height);
+            let s = sex_gpu_intel::plane::Surface {
+                ggtt: self.chain.buffers[self.chain.front],
+                stride_bytes: self.chain.stride_bytes,
+                width: self.chain.width,
+                height: self.chain.height,
+            };
+            let _ = sex_gpu_intel::plane::set_primary_viewport(&mut self.bar, sec.pipe, &s, 0, 0, 0, 0, view_w, view_h);
+        }
         self.behind = (first, end);
         let n = self.chain.flips;
         if n <= 4 || n % 256 == 0 {
@@ -390,10 +478,47 @@ impl Intel {
         Ok(())
     }
 
-    /// Hardware cursor: draw the arrow once per scale into the cursor image,
-    /// then every move is two register writes and no pixels.
-    pub fn cursor(&mut self, x: usize, y: usize, scale: usize, bitmap: &[u8; 16], color: u32) -> bool {
-        let Some(cur) = self.cursor.as_mut() else { return false };
+    /// Extended-mode secondary output target `(va, width, height, pitch_px, is_mirror)`.
+    pub fn secondary_target(&self) -> Option<(*mut u32, usize, usize, usize, bool)> {
+        let sec = self.secondary?;
+        Some((self.buffer(1) as *mut u32, sec.width as usize, sec.height as usize, (sec.stride_bytes / 4) as usize, sec.mirror))
+    }
+
+    /// Flush and program the secondary pipe's independent extended scanout buffer.
+    pub fn present_secondary(&mut self) {
+        let Some(sec) = self.secondary.filter(|s| !s.mirror) else { return };
+        flush(self.buffer(1), sec.stride_bytes as u64 * sec.height as u64);
+        let s = sex_gpu_intel::plane::Surface {
+            ggtt: self.layout.ggtt(1) as u32,
+            stride_bytes: sec.stride_bytes,
+            width: sec.width,
+            height: sec.height,
+        };
+        let _ = sex_gpu_intel::plane::set_primary_viewport(&mut self.bar, sec.pipe, &s, 0, 0, 0, 0, sec.width, sec.height);
+    }
+
+    /// Switch secondary pipe between extended desktop and primary mirror.
+    pub fn set_secondary_mirror(&mut self, mirror: bool) {
+        let Some(mut sec) = self.secondary else { return };
+        if sec.mirror == mirror { return; }
+        sec.mirror = mirror;
+        self.secondary = Some(sec);
+        if mirror {
+            let view_w = sec.width.min(self.chain.width);
+            let view_h = sec.height.min(self.chain.height);
+            let s = sex_gpu_intel::plane::Surface {
+                ggtt: self.chain.buffers[self.chain.front],
+                stride_bytes: self.chain.stride_bytes,
+                width: self.chain.width,
+                height: self.chain.height,
+            };
+            let _ = sex_gpu_intel::plane::set_primary_viewport(&mut self.bar, sec.pipe, &s, 0, 0, 0, 0, view_w, view_h);
+        } else {
+            self.present_secondary();
+        }
+    }
+
+    fn ensure_cursor_image(&mut self, scale: usize, bitmap: &[u8; 16], color: u32) -> bool {
         if scale == 0 || scale * 16 > 64 { return false; }
         if scale != self.cursor_scale {
             let image = (self.va + self.layout.cursor) as *mut u32;
@@ -406,15 +531,44 @@ impl Intel {
             flush(self.va + self.layout.cursor, 64 * 64 * 4);
             self.cursor_scale = scale;
         }
+        true
+    }
+
+    /// Hardware cursor: draw the arrow once per scale into the cursor image,
+    /// then every move is two register writes and no pixels.
+    pub fn cursor(&mut self, x: usize, y: usize, scale: usize, bitmap: &[u8; 16], color: u32) -> bool {
+        self.hide_secondary_cursor();
+        let Some(_) = self.cursor else { return false };
+        if !self.ensure_cursor_image(scale, bitmap, color) { return false; }
         let (x, y) = (x.min(self.width) as i32, y.min(self.height) as i32);
+        let cur = self.cursor.as_mut().unwrap();
         let first = !cur.shown;
         if cur.show(&mut self.bar, x, y).is_err() { return false; }
         if first { sex_pdx::serial_record!("[display.intel.cursor] plane=1 size=64 scale={} x={} y={}", scale, x, y); }
         true
     }
 
+    /// Show hardware cursor on the secondary pipe at output-local `(x, y)`.
+    pub fn secondary_cursor(&mut self, x: usize, y: usize, scale: usize, bitmap: &[u8; 16], color: u32) -> bool {
+        self.hide_cursor();
+        let Some(sec_cur) = self.secondary.and_then(|s| s.cursor) else { return false };
+        let (sw, sh) = self.secondary.map_or((self.width, self.height), |s| (s.width as usize, s.height as usize));
+        if !self.ensure_cursor_image(scale, bitmap, color) { return false; }
+        let mut cur = sec_cur;
+        let (px, py) = (x.min(sw) as i32, y.min(sh) as i32);
+        if cur.show(&mut self.bar, px, py).is_err() { return false; }
+        if let Some(sec) = self.secondary.as_mut() { sec.cursor = Some(cur); }
+        true
+    }
+
     pub fn hide_cursor(&mut self) {
         if let Some(cur) = self.cursor.as_mut() { cur.hide(&mut self.bar); }
+    }
+
+    pub fn hide_secondary_cursor(&mut self) {
+        if let Some(sec) = self.secondary.as_mut() {
+            if let Some(cur) = sec.cursor.as_mut() { cur.hide(&mut self.bar); }
+        }
     }
 
     /// What firmware runs on the taken pipe, matched to the panel's EDID
@@ -432,7 +586,13 @@ impl Intel {
         let alts = running.map_or(0, |run| panel.timings[..panel.count].iter().filter(|t| t.same_raster(&run)).count());
         sex_pdx::serial_record!("[display.intel.refresh.boot] pipe={} measured_mhz={} edid_match={} same_raster_modes={} psr={}",
             (b'A' + p as u8) as char, measured, running.map_or(0, |t| t.refresh_mhz()), alts, r.psr as u8);
-        let running = running?;
+        // Firmware may run a mode the EDID parser found no entry for: then
+        // the running mode is the transcoder's own counts at the pixel clock
+        // the PLL and link M/N give.
+        let running = running.or_else(|| {
+            let khz = *panel.stream_khz.get(p as usize)?;
+            (khz != 0).then_some(Timing { clock_khz: khz, h: r.h, v: r.v, flags: r.flags })
+        })?;
         // Only trust the match when the measurement agrees within 3 %.
         if running.refresh_mhz().abs_diff(measured) * 100 > running.refresh_mhz() * 3 { return None; }
         let boot = refresh::Boot::read(&mut self.bar, p, running.clock_khz, r.plane.width.max(self.width as u32));
@@ -442,16 +602,6 @@ impl Intel {
     /// Refresh rates the panel offers without a modeset, millihertz.
     pub fn active_refresh_mhz(&self) -> u32 {
         self.refresh.map_or(60_000, |rf| rf.running.refresh_mhz())
-    }
-
-    pub fn refresh_rates(&self, out: &mut [u32]) -> usize {
-        let Some(rf) = self.refresh else { return 0 };
-        let panel = unsafe { &*core::ptr::addr_of!(PANEL) };
-        let mut n = 0;
-        for t in panel.timings[..panel.count].iter().filter(|t| t.same_raster(&rf.running)) {
-            if n < out.len() { out[n] = t.refresh_mhz(); n += 1; }
-        }
-        n
     }
 
     /// Switch the panel to the same-raster mode nearest `mhz` (0 = fastest).
@@ -467,6 +617,9 @@ impl Intel {
         let target = if mhz == 0 { same.max_by_key(|t| t.refresh_mhz()) } else { same.min_by_key(|t| t.refresh_mhz().abs_diff(mhz)) };
         let Some(target) = target.copied() else { return Err("no_mode") };
         if target == rf.running || target.refresh_mhz() == rf.running.refresh_mhz() { return Ok(target.refresh_mhz()); }
+        // "Fastest" never slows the panel: firmware may already run a mode
+        // faster than any the EDID parser listed.
+        if mhz == 0 && target.refresh_mhz() < rf.running.refresh_mhz() { return Ok(rf.running.refresh_mhz()); }
         // PSR1 may have the main link off while the panel self-refreshes; a
         // stream-rate change belongs with PSR's own exit, which stage 3 owns.
         if rf.psr { return self.refuse(&rf.running, &target, "psr_active"); }
@@ -645,9 +798,121 @@ impl Intel {
 
     /// Give the panel back to the firmware framebuffer.
     pub fn release(&mut self, reason: &str) {
+        if let Some(mut sec) = self.secondary.take() {
+            if let Some(cur) = sec.cursor.as_mut() { cur.hide(&mut self.bar); }
+            let _ = modeset::disable(&mut self.bar, sec.pipe, sec.port, Some(sec.pll), false, TAKE_READS);
+        }
         self.chain.release(&mut self.bar);
         sex_pdx::serial_record!("[display.intel.fallback] reason={} flips={} firmware_surf={:#x}", reason, self.chain.flips, self.chain.saved.surf);
     }
+
+    /// Bring up a secondary pipe for a newly plugged Type-C / Thunderbolt / DP display.
+    fn attach_secondary(&mut self, port: u32, edid_bytes: &[u8], is_tbt: bool) -> bool {
+        if self.secondary.is_some() { return false; }
+        let mut timings = [Timing { clock_khz: 0, h: [0; 4], v: [0; 4], flags: 0 }; 8];
+        let count = timing::edid_timings(edid_bytes, &mut timings);
+        let Some(target) = timings[..count].first().copied() else { return false };
+        let Some(pipe) = (0..regs::PIPES).find(|&p| p != self.chain.pipe && !readout::read_pipe(&mut self.bar, p).enabled) else { return false };
+        let used_pll = readout::read_pipe(&mut self.bar, self.chain.pipe).port.and_then(|p| dpll::port_pll(&mut self.bar, p));
+        let Some(pll) = (0..=1u32).find(|&id| Some(id) != used_pll) else { return false };
+        let mut caps = [0u8; 4];
+        if aux::dpcd_read(&mut self.bar, port, 0, &mut caps).is_err() { return false; }
+        let (max_rate, max_lanes) = (caps[1] as u32 * 27_000, (caps[2] & 0x1f).clamp(1, 4));
+        let (tps3, tps4) = (caps[2] & 0x40 != 0, caps[3] & 0x80 != 0);
+        let mut rates = [0u32; 4];
+        let mut n = 0;
+        for &rt in &[162_000u32, 270_000, 540_000, 810_000] { if rt <= max_rate { rates[n] = rt; n += 1; } }
+        let Some(link) = modeset::choose_link(target.clock_khz, modeset::BPP_8BPC, &rates[..n], max_lanes, 1) else { return false };
+        let plan = modeset::Plan { pipe, port, pll, timing: target, link, edp: false, tps3, tps4, rate_index: None };
+        if modeset::enable(&mut self.bar, &plan, TAKE_READS, delay_us).is_err() { return false; }
+        let view_w = (target.h[0] as u32).clamp(1, 5120);
+        let stride_bytes = ((view_w * 4 + 63) / 64 * 64).min(0x7ff * 64);
+        let max_h = (self.layout.span / stride_bytes as u64).max(1) as u32;
+        let view_h = (target.v[0] as u32).clamp(1, max_h.min(4096));
+        let s = sex_gpu_intel::plane::Surface {
+            ggtt: self.layout.ggtt(1) as u32,
+            stride_bytes,
+            width: view_w,
+            height: view_h,
+        };
+        if sex_gpu_intel::plane::set_primary_viewport(&mut self.bar, pipe, &s, 0, 0, 0, 0, view_w, view_h).is_err() {
+            let _ = modeset::disable(&mut self.bar, pipe, port, Some(pll), false, TAKE_READS);
+            return false;
+        }
+        let sec_cursor = Cursor::new(pipe, 64, self.layout.ggtt(2) as u32);
+        self.secondary = Some(SecondaryPipe {
+            port,
+            pipe,
+            pll,
+            is_tbt,
+            width: view_w,
+            height: view_h,
+            stride_bytes,
+            mirror: false,
+            cursor: sec_cursor,
+        });
+        sex_pdx::serial_record!("[display.intel.secondary] port={} pipe={} pll={} width={} height={} stride={} refresh_mhz={} tbt={} extended=1 ok=1",
+            regs::port_name(port), (b'A' + pipe as u8) as char, pll, view_w, view_h, stride_bytes, target.refresh_mhz(), is_tbt as u8);
+        true
+    }
+
+    fn detach_secondary(&mut self, port: u32) {
+        let Some(mut sec) = self.secondary else { return };
+        if sec.port != port { return; }
+        if let Some(cur) = sec.cursor.as_mut() { cur.hide(&mut self.bar); }
+        self.secondary = None;
+        let _ = modeset::disable(&mut self.bar, sec.pipe, sec.port, Some(sec.pll), false, TAKE_READS);
+        sex_pdx::serial_record!("[display.intel.secondary.off] port={} pipe={} tbt={}",
+            regs::port_name(port), (b'A' + sec.pipe as u8) as char, sec.is_tbt as u8);
+    }
+}
+
+/// Polls Intel South Display + North DE Type-C/Thunderbolt HPD bits for external monitors.
+pub fn poll_hotplug() -> [Option<HotplugEvent>; 4] {
+    let mut events = [None; 4];
+    let Ok(id) = sex_pdx::device_identity(df::INTEL_SLOT) else { return events };
+    if !sex_gpu_intel::supported(id.vendor, id.product) { return events; }
+    let Ok(view) = sex_pdx::memory_region_full_view(df::INTEL_SLOT, m::QUERY_VIEW | m::READ | m::WRITE) else { return events };
+    let mut bar = Bar { va: view.virtual_address, len: view.length };
+    let new_mask = hotplug::scan(&mut bar);
+    let north = bar.read(regs::DE_HPD_ISR);
+    let old_mask = unsafe { PORT_MASK };
+    let (arrived, left) = hotplug::diff(old_mask, new_mask);
+    if arrived | left == 0 { return events; }
+    unsafe { PORT_MASK = new_mask; }
+    let mut idx = 0usize;
+    for (i, &port) in PORTS.iter().enumerate() {
+        if port == 0 || ((arrived | left) & (1 << i)) == 0 { continue; }
+        let plugged = arrived & (1 << i) != 0;
+        let is_tc = regs::is_type_c(port) && (north & regs::tc_hotplug_bit(port)) != 0;
+        let is_tbt = regs::is_type_c(port) && (north & regs::tbt_hotplug_bit(port)) != 0;
+        let (mut width, mut height, mut refresh_mhz) = (1920u32, 1080u32, 60_000u32);
+        if plugged {
+            let mut edid = [0u8; 256];
+            if let Ok(len) = aux::read_edid(&mut bar, port, &mut edid) {
+                let mut timings = [Timing { clock_khz: 0, h: [0; 4], v: [0; 4], flags: 0 }; 4];
+                if timing::edid_timings(&edid[..len], &mut timings) > 0 && timings[0].h[0] > 0 && timings[0].v[0] > 0 {
+                    width = timings[0].h[0] as u32;
+                    height = timings[0].v[0] as u32;
+                    refresh_mhz = timings[0].refresh_mhz().max(60_000);
+                }
+                if TAKEOVER {
+                    if let Some(intel) = unsafe { (*core::ptr::addr_of_mut!(crate::INTEL)).as_mut() } {
+                        let _ = intel.attach_secondary(port, &edid[..len], is_tbt);
+                    }
+                }
+            }
+        } else if let Some(intel) = unsafe { (*core::ptr::addr_of_mut!(crate::INTEL)).as_mut() } {
+            intel.detach_secondary(port);
+        }
+        sex_pdx::serial_record!("[display.intel.hotplug] port={} tc={} tbt={} plugged={} width={} height={} refresh_mhz={}",
+            regs::port_name(port), is_tc as u8, is_tbt as u8, plugged as u8, width, height, refresh_mhz);
+        if idx < events.len() {
+            events[idx] = Some(HotplugEvent { port, plugged, width, height, refresh_mhz, is_tbt });
+            idx += 1;
+        }
+    }
+    events
 }
 
 /// Backlight as it was before the machine slept.

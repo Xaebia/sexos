@@ -1,0 +1,2 @@
+change = 71
+reason = "Privileged line delta (+71 over 40,377 ceiling) comes from crates/sex-gpu-amd/src/asic.rs (+7 DCN35 IDs) plus merged Lane 0 prerequisite branches (#1547 hw-breadth sex-hwdb, #1544 power-scoreboard sex-kernel-rules/self_wait.rs, #1528 power-suspend sex-pcipm/pm.rs and kernel/src); dcn35::scanout is ring-3 only."

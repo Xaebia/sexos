@@ -17,6 +17,7 @@ sex-gpu-intel = { path = "../../crates/sex-gpu-intel", default-features = false 
 # Hardware trace lines of the boot readout: harness::trace only, no_std.
 harness = { path = "../../crates/harness" }
 sex-gpu-amd = { path = "../../crates/sex-gpu-amd", default-features = false }
+sex-gpu-amd-accel = { path = "../../crates/sex-gpu-amd-accel" }
 
 [features]
 default = ["no_std"]

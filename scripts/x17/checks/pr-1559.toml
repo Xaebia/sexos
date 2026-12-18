@@ -1,0 +1,29 @@
+# PR 1559: ASUS TUF A14 bringup & Lane 0 merges — x17 Intel+RTX regression check.
+# Proves x17 ALC289 remains survey-only (applied=no), Intel display/Wi-Fi connect cleanly,
+# and no AMD/A14 display, ACP, MT76, or sexacpi.amd paths activate on Intel+RTX hardware.
+name = "pr-1559"
+about = "Rule 1 regression gate for PR #1559: x17 Intel+RTX boots cleanly with applied=no on ALC289, Intel display/Wi-Fi intact, and zero AMD interference"
+proof = "P3"
+
+[[step]]
+send = "hw bell.realtek"
+wait = 6
+expect = ['\[bell\.realtek\].*applied=no']
+forbid = ['applied=yes', 'bell\.acp\.ready', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw display.intel"
+wait = 6
+expect = ['\[display\.intel\]']
+forbid = ['\[display\.amd', '\[sexacpi\.amd', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "wifi"
+wait = 8
+expect = ['(?i)connected']
+forbid = ['wifi\.mt76', 'wifi\.a14\.probe', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
