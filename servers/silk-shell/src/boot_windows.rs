@@ -18,12 +18,36 @@ static mut OOBE_CHECK_PENDING: bool = false;
 static mut OOBE_ACTIVE: bool = false;
 /// True once `tatami` was launched for first-boot OOBE.
 static mut OOBE_LAUNCHED: bool = false;
+/// True while an async `program_start_own("tatami")` read is in flight.
+static mut OOBE_LAUNCHING_TATAMI: bool = false;
 /// Tick when `tatami` was launched for OOBE.
 static mut OOBE_LAUNCHED_AT: u64 = 0;
 /// Prevents re-launching OOBE in the same boot if Tatami was closed or unavailable.
 static mut OOBE_DISMISSED: bool = false;
 /// Give up waiting to launch OOBE after this long so the desktop is never stranded.
 const OOBE_GIVE_UP_TICKS: u64 = 15_000;
+
+/// Called immediately when `program_start_own` is refused by `sexfiles` (e.g. `tatami` is
+/// absent from the program store on minimal test images like `boot_windows_gate`), avoiding
+/// any 5s/15s stall before launching `spindle`.
+pub(crate) unsafe fn on_own_launch_refused() -> bool {
+    if OOBE_ACTIVE && OOBE_LAUNCHING_TATAMI {
+        OOBE_LAUNCHING_TATAMI = false;
+        OOBE_ACTIVE = false;
+        OOBE_DISMISSED = true;
+        sex_pdx::serial_record!("[shell.boot.oobe] launch=tatami ok=0 reason=absent");
+        return true;
+    }
+    false
+}
+
+/// Called when `tatami` finishes loading from the store for OOBE.
+pub(crate) unsafe fn on_own_launch_loaded() {
+    if OOBE_LAUNCHING_TATAMI {
+        OOBE_LAUNCHING_TATAMI = false;
+        OOBE_LAUNCHED_AT = sex_pdx::get_ticks().max(1);
+    }
+}
 
 /// The first window still owed: Spindle, the everyday terminal program.
 static mut SPINDLE_PENDING: bool = false;
@@ -131,6 +155,7 @@ pub(super) unsafe fn poll() {
             if started {
                 crate::PROGRAM_NETWORK = true;
                 OOBE_LAUNCHED = true;
+                OOBE_LAUNCHING_TATAMI = true;
                 OOBE_LAUNCHED_AT = now.max(1);
                 sex_pdx::serial_record!("[shell.boot.oobe] launch=tatami ok=1");
                 return;
@@ -141,7 +166,7 @@ pub(super) unsafe fn poll() {
             } else {
                 return;
             }
-        } else if tatami_running() || PROGRAM_READING || now.wrapping_sub(OOBE_LAUNCHED_AT) < 5_000 {
+        } else if tatami_running() || PROGRAM_READING || PROGRAM_REBIRTH.is_some() || now.wrapping_sub(OOBE_LAUNCHED_AT) < 1_500 {
             return;
         } else {
             OOBE_ACTIVE = false;

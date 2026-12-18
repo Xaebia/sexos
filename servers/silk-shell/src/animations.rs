@@ -13,12 +13,23 @@ pub enum Look { Full, Still, Plain }
 
 static mut LOOK: Look = Look::Full;
 static mut FRAME_METER: bool = false;
+static mut REFRESH_CHOICE: u8 = 0;
 
 pub fn look() -> Look { unsafe { LOOK } }
 /// True while windows animate.
 pub fn motion() -> bool { look() == Look::Full }
-/// `OP_MOTION` arg2: bit 0 = plain look, bit 1 = frame-time meter HUD.
-pub fn motion_arg2() -> u64 { ((look() == Look::Plain) as u64) | ((unsafe { FRAME_METER } as u64) << 1) }
+/// Sets the configured `display.refresh_rate` choice (`0=auto`, `1=60`..`5=240`) sent via `OP_MOTION`.
+pub fn set_refresh_choice(choice: i32) {
+    unsafe { REFRESH_CHOICE = choice.clamp(0, 5) as u8; }
+}
+/// `OP_MOTION` arg2: bit 0 = plain look, bit 1 = frame-time meter HUD,
+/// bit 2 = refresh choice present, bits 8..15 = `display.refresh_rate` index.
+pub fn motion_arg2() -> u64 {
+    ((look() == Look::Plain) as u64)
+        | ((unsafe { FRAME_METER } as u64) << 1)
+        | (1u64 << 2)
+        | ((unsafe { REFRESH_CHOICE } as u64) << 8)
+}
 
 /// Toggles the compositor frame-time meter HUD; returns the new state and notice.
 pub fn toggle_frame_meter() -> (bool, &'static [u8]) {

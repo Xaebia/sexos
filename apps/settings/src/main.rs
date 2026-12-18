@@ -766,6 +766,22 @@ fn show_setup(window: &mut Window, gui: &mut GuiState, s: &setup::Setup, status:
     window.show_pixels(w, h);
 }
 
+fn apply_gpu_mode_live(choice: i32) {
+    use sex_pdx::power as p;
+    let dgpu_mode = match choice {
+        1 => p::DGPU_ON,
+        2 => p::DGPU_OFF,
+        _ => p::DGPU_AUTO,
+    };
+    let r = p::control(p::CTL_DGPU, dgpu_mode);
+    sex_pdx::serial_record!(
+        "[settings.gpu.mode] choice={} dgpu_mode={} status={}",
+        choice,
+        dgpu_mode,
+        match r { Ok(()) => 0, Err(e) => e }
+    );
+}
+
 fn persist_setting(
     m: &mut Model,
     live_arena: &model::LiveConfigPublisher,
@@ -773,6 +789,9 @@ fn persist_setting(
     value: i32,
     generation: &mut u64,
 ) -> bool {
+    if key_id == id::GPU_MODE {
+        apply_gpu_mode_live(value);
+    }
     if key_id == id::STARTUP && m.values.value(id::STARTUP_CUSTOMIZED) == 0 {
         let pairs = [(id::STARTUP_CUSTOMIZED, 1), (id::STARTUP, value)];
         return persist_setting_batch(m, live_arena, &pairs, generation);
@@ -829,6 +848,9 @@ fn persist_setting_batch(
     let mut last_err: Option<sex_app::settings::Error> = None;
 
     for &(key_id, value) in pairs {
+        if key_id == id::GPU_MODE {
+            apply_gpu_mode_live(value);
+        }
         if key_id == id::STARTUP
             && m.values.value(id::STARTUP_CUSTOMIZED) == 0
             && !committed.iter().any(|&(k, _)| k == id::STARTUP_CUSTOMIZED)
@@ -1213,6 +1235,9 @@ fn setup_add_phone(gui: &mut GuiState, s: &mut setup::Setup) -> &'static [u8] {
 }
 
 fn commit_oobe_live(live_arena: Option<&model::LiveConfigPublisher>, key_id: u16, value: i32) {
+    if key_id == id::GPU_MODE {
+        apply_gpu_mode_live(value);
+    }
     let r = settings::set(key_id, value);
     sex_pdx::serial_record!("[settings.setup.live] key={} value={} status={}", key_id, value, r.err().unwrap_or(0));
     if r.is_ok() || r == Err(sex_pdx::config::NOT_SAVED) {
@@ -1235,6 +1260,9 @@ fn setup_out(
             let mut committed: Vec<(u16, i32)> = Vec::new();
             let mut ok = true;
             for &(k, v) in values.iter().filter(|(k, _)| *k != 0) {
+                if k == id::GPU_MODE {
+                    apply_gpu_mode_live(v);
+                }
                 match settings::set(k, v) {
                     Ok(()) => committed.push((k, v)),
                     Err(e) if e == sex_pdx::config::NOT_SAVED => committed.push((k, v)),
@@ -1616,8 +1644,11 @@ fn first_start(window: &mut Window, live_arena: Option<&model::LiveConfigPublish
             _ => continue,
         };
         if matches!(out, setup::Out::Stay) { continue; }
+        let pending_account = matches!(out, setup::Out::Account { encrypt_home: true, .. });
         let (mut ok, custom_msg) = setup_out(window, out, live_arena, gui);
-        if s.step == setup::Step::Account {
+        if pending_account {
+            s.resolve_account_commit(ok, gui.account.home_state);
+        } else if s.step == setup::Step::Account {
             s.home_state = gui.account.home_state;
             s.has_encrypted_home = gui.account.home_state != 0;
         }

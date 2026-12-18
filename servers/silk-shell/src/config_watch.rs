@@ -52,6 +52,8 @@ struct Watch {
     pointer_owed: bool,
     /// When the pointer settings were last sent (retries wait `POLL_TICKS`).
     pointer_at: u64,
+    /// Discrete GPU power policy (`display.gpu_mode`) still has to reach `sexacpi`.
+    gpu_owed: bool,
     /// A whole walk has finished: `copy` holds the person's settings, not defaults.
     walked: bool,
     /// Rows just bound to a run, to ask Files which program it is (`c::PROGRAM`).
@@ -67,7 +69,7 @@ static mut WATCH: Watch = Watch {
     copy: Config::new(), seen: None, target: 0, asked: Asked::Nothing, asked_at: 0, last_poll: 0,
     queue: [(0, 0); QUEUE], queued: 0, look_owed: false, motion_owed: false, scale_target: None, scale_prev: 0,
     zone_owed: false, volume_owed: false, mute_owed: false, time_owed: false, pointer_owed: false, pointer_at: 0,
-    walked: false, rows: [0; ROWS], row_count: 0, present_owed: 0, absent: 0,
+    gpu_owed: false, walked: false, rows: [0; ROWS], row_count: 0, present_owed: 0, absent: 0,
 };
 
 fn watch() -> &'static mut Watch { unsafe { &mut *core::ptr::addr_of_mut!(WATCH) } }
@@ -129,6 +131,7 @@ pub fn poll() {
     if w.volume_owed { give_volume(w); }
     if w.mute_owed { give_mute(w); }
     if w.time_owed { give_network_time(w); }
+    if w.gpu_owed { give_gpu_mode(w); }
     // A refused send waits a poll interval (Input may still be starting).
     if w.pointer_owed && now.saturating_sub(w.pointer_at) >= POLL_TICKS { give_pointer(w); }
     // Files restarted or lost the request: ask again after a while.
@@ -188,6 +191,11 @@ pub fn receive(msg: &sex_pdx::PdxMessage) -> bool {
                     // editions' memory report (scripts/ram_sizes_gate.py).
                     sex_pdx::serial_record!("[shell.desktop.memory] free_pages={}", sex_pdx::system_stats::overview().map_or(0, |o| o.free_pages));
                     if w.copy.value(id::ANIMATIONS) == 0 { w.motion_owed = true; }
+                    if w.copy.value(id::REFRESH_RATE) != 0 {
+                        crate::animations::set_refresh_choice(w.copy.value(id::REFRESH_RATE));
+                        w.motion_owed = true;
+                    }
+                    if w.copy.value(id::GPU_MODE) != 0 { give_gpu_mode(w); }
                     if w.copy.value(id::MUTE) != 0 { w.mute_owed = true; }
                     if w.copy.value(id::SCALE) != 0 { request_scale(w); }
                     if w.copy.value(id::SILKBAR_AUTOHIDE) != 0 {
@@ -241,6 +249,8 @@ fn take(w: &mut Watch, key: u16, value: i32) {
         // The theme, and Reduce transparency, ride with the look (`theme_glue`).
         id::WALLPAPER | id::NIGHT_LIGHT | id::THEME | id::ACCENT | id::REDUCE_TRANSPARENCY => show_look(w),
         id::ANIMATIONS => give_animations(w),
+        id::REFRESH_RATE => give_refresh_rate(w),
+        id::GPU_MODE => give_gpu_mode(w),
         id::SCALE => request_scale(w),
         id::ZONE => show_zone(w),
         id::VOLUME => give_volume(w),
@@ -332,6 +342,32 @@ fn give_animations(w: &mut Watch) {
     sex_pdx::serial_record!("[shell.animations.config] on={} ok={}", on as u8, !w.motion_owed as u8);
 }
 
+fn give_refresh_rate(w: &mut Watch) {
+    let choice = w.copy.value(id::REFRESH_RATE);
+    crate::animations::set_refresh_choice(choice);
+    let on = w.copy.value(id::ANIMATIONS) != 0;
+    w.motion_owed = !unsafe { crate::apply_animations_setting(on) };
+    sex_pdx::serial_record!("[shell.display.refresh] choice={} ok={}", choice, !w.motion_owed as u8);
+}
+
+fn give_gpu_mode(w: &mut Watch) {
+    use sex_pdx::power as p;
+    let choice = w.copy.value(id::GPU_MODE);
+    let dgpu_mode = match choice {
+        1 => p::DGPU_ON,
+        2 => p::DGPU_OFF,
+        _ => p::DGPU_AUTO,
+    };
+    let r = p::control(p::CTL_DGPU, dgpu_mode);
+    w.gpu_owed = r.is_err();
+    sex_pdx::serial_record!(
+        "[shell.gpu.mode] choice={} dgpu_mode={} ok={}",
+        choice,
+        dgpu_mode,
+        r.is_ok() as u8
+    );
+}
+
 fn request_scale(w: &mut Watch) {
     let width = unsafe { crate::desktop_width().max(0) as u32 };
     let raw = sex_pdx::config::schema::resolve_display_scale(w.copy.value(id::SCALE), width);
@@ -360,6 +396,7 @@ fn give_scale(w: &mut Watch) {
 pub fn display_restarted() {
     let w = watch();
     w.look_owed = true;
+    crate::animations::set_refresh_choice(w.copy.value(id::REFRESH_RATE));
     w.motion_owed = true;
     if w.copy.value(id::SCALE) != 0 { request_scale(w); }
     w.zone_owed = w.copy.value(id::ZONE) != 0;

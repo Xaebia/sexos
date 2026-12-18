@@ -238,6 +238,8 @@ static mut FOCUSED_SURFACE_ID: u64 = 0;
 static mut MOTION: sex_pdx::window_motion::Motion<32> = sex_pdx::window_motion::Motion::new();
 /// Animation frames at 60 Hz (pacing.rs).
 static mut PACER: pacing::Pacer = pacing::Pacer::new();
+/// Detected panel refresh rate in millihertz (for `display.refresh_rate = auto`).
+static mut HARDWARE_REFRESH_MHZ: u32 = 60_000;
 /// Frame times for the Super+Shift+F HUD and the periodic serial summary.
 static mut FRAME_METER: pacing::FrameMeter = pacing::FrameMeter::new();
 /// Draws moving windows at their tweened geometry in this frame's scene.
@@ -5027,6 +5029,7 @@ pub extern "C" fn _start() -> ! {
         match intel::take_over(geometry.width,geometry.height,address,geometry.pitch/4){
             Ok(gpu)=>unsafe{
                 let hz_mhz = gpu.active_refresh_mhz();
+                HARDWARE_REFRESH_MHZ = hz_mhz;
                 (*core::ptr::addr_of_mut!(PACER)).set_refresh_mhz(hz_mhz);
                 (*core::ptr::addr_of_mut!(FRAME_METER)).set_refresh_mhz(hz_mhz);
                 FB_PTR=gpu.front_address();FB_PITCH=gpu.pitch() as u32;INTEL=Some(gpu);
@@ -5039,6 +5042,7 @@ pub extern "C" fn _start() -> ! {
         match amd::take_over(geometry.width,geometry.height,address,geometry.pitch/4){
             Ok(gpu)=>unsafe{
                 let hz_mhz = gpu.active_refresh_mhz();
+                HARDWARE_REFRESH_MHZ = hz_mhz;
                 (*core::ptr::addr_of_mut!(PACER)).set_refresh_mhz(hz_mhz);
                 (*core::ptr::addr_of_mut!(FRAME_METER)).set_refresh_mhz(hz_mhz);
                 FB_PTR=gpu.front_address();FB_PITCH=gpu.pitch() as u32;AMD=Some(gpu);
@@ -5802,6 +5806,16 @@ pub extern "C" fn _start() -> ! {
                         if meter.set_hud(msg.arg2 & 2 != 0) {
                             needs_full_redraw = true;
                             sex_pdx::serial_record!("[display.frame.meter.hud] on={} frames={} p95={} p99={} slow={}", meter.hud_enabled() as u8, meter.total_frames(), meter.percentile(95), meter.percentile(99), meter.slow_frames());
+                        }
+                        if msg.arg2 & (1 << 2) != 0 {
+                            let choice = ((msg.arg2 >> 8) & 0xFF) as usize;
+                            let target_mhz = pacing::mhz_for_refresh_choice(choice, unsafe { HARDWARE_REFRESH_MHZ });
+                            let pacer = unsafe { &mut *core::ptr::addr_of_mut!(PACER) };
+                            if pacer.refresh_hz() != (target_mhz + 500) / 1000 {
+                                pacer.set_refresh_mhz(target_mhz);
+                                meter.set_refresh_mhz(target_mhz);
+                                sex_pdx::serial_record!("[display.refresh] choice={} hz={}", choice, pacer.refresh_hz());
+                            }
                         }
                         let dir = msg.arg1 as u8 as i8;
                         if dir != 0 { motion.workspace(dir, unsafe { FB_W } as u32 / 8, sex_pdx::get_ticks()); }

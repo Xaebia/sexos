@@ -5041,6 +5041,7 @@ pub fn render_setup_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui
                 (setup::Needs::PasswordTooShort, _) => (b"Encrypted /home requires at least 8 characters.", bad),
                 (setup::Needs::Mismatch, _) => (b"The passwords don't match. Type it again in Confirm.", bad),
                 (setup::Needs::Confirm, _) => (b"Type the same password again in Confirm.", bad),
+                (setup::Needs::HomeEncryptFailed, _) => (b"Could not encrypt /home; check free space or turn off encryption to continue.", bad),
                 (_, setup::Needs::Confirm) => (b"Now type it again in Confirm.", pal.accent),
                 _ if s.password_len == 0 => (b"Leave both empty to use SexOS without a password (no /home encryption).", pal.text_dim),
                 _ => (b"Passwords match.", pal.mint),

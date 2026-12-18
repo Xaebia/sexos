@@ -155,6 +155,7 @@ pub enum Needs {
     PasswordTooShort,
     Confirm,
     Mismatch,
+    HomeEncryptFailed,
 }
 
 pub struct Setup {
@@ -855,20 +856,32 @@ impl Setup {
                 ])
             }
             Step::Account => {
-                self.step = Step::Display;
                 let (password, password_len) = (self.password, self.password_len);
-                wipe(&mut self.password, &mut self.password_len);
-                wipe(&mut self.confirm, &mut self.confirm_len);
-                self.field = Field::Name;
                 let mut name_len = self.name_len;
                 while name_len > 0 && self.name[name_len - 1] == b' ' {
                     name_len -= 1;
                 }
+                let encrypt_home = self.encrypt_home && self.home_state == 0 && password_len >= HOME_PASSWORD_MIN;
+                if encrypt_home {
+                    // Hold `Step::Account` (and keep `password` for retries) until
+                    // `home_lock::SETUP` succeeds and `resolve_account_commit` advances.
+                    return Out::Account {
+                        name: self.name,
+                        name_len,
+                        password,
+                        password_len,
+                        encrypt_home: true,
+                        home_mib: self.home_mib,
+                    };
+                }
+                self.step = Step::Display;
+                wipe(&mut self.password, &mut self.password_len);
+                wipe(&mut self.confirm, &mut self.confirm_len);
+                self.field = Field::Name;
                 if password_len > 0 {
                     self.has_password = true;
                 }
-                let encrypt_home = self.encrypt_home && self.home_state == 0 && password_len >= HOME_PASSWORD_MIN;
-                if name_len == 0 && password_len == 0 && !encrypt_home {
+                if name_len == 0 && password_len == 0 {
                     Out::Nothing
                 } else {
                     Out::Account {
@@ -876,7 +889,7 @@ impl Setup {
                         name_len,
                         password,
                         password_len,
-                        encrypt_home,
+                        encrypt_home: false,
                         home_mib: self.home_mib,
                     }
                 }
@@ -910,6 +923,30 @@ impl Setup {
 
 /// Continuing from "Set Up Later" turns the banner off once the last step is done.
 pub const FINISHED: (u16, i32) = (id::SETUP_LATER, 0);
+
+impl Setup {
+    /// Resolves a pending `Step::Account` commit after `home_lock::SETUP` runs.
+    ///
+    /// When `ok` is false, the wizard stays on `Step::Account`, refreshes `home_state`,
+    /// and highlights `Needs::HomeEncryptFailed` so the user can retry or disable `/home` encryption.
+    pub fn resolve_account_commit(&mut self, ok: bool, home_state: u32) {
+        self.home_state = home_state;
+        self.has_encrypted_home = home_state != 0;
+        if ok {
+            self.has_password = true;
+            wipe(&mut self.password, &mut self.password_len);
+            wipe(&mut self.confirm, &mut self.confirm_len);
+            self.field = Field::Name;
+            self.problem = Needs::Nothing;
+            self.done[5] = true;
+            self.step = Step::Display;
+        } else {
+            self.done[5] = false;
+            self.problem = Needs::HomeEncryptFailed;
+            self.step = Step::Account;
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1019,6 +1056,18 @@ mod tests {
             }
             _ => panic!("expected Out::Account"),
         }
+        // Pending home_setup keeps Step::Account until resolved; failure blocks advance.
+        assert_eq!(s.step, Step::Account);
+        s.resolve_account_commit(false, 0);
+        assert_eq!(s.step, Step::Account);
+        assert_eq!(s.problem, Needs::HomeEncryptFailed);
+        assert!(!s.done[5]);
+        assert_eq!(s.password_len, 8);
+        // Retrying and succeeding refreshes home_state synchronously, wipes password, and advances.
+        s.resolve_account_commit(true, 2);
+        assert_eq!(s.home_state, 2);
+        assert!(s.has_encrypted_home);
+        assert!(s.done[5]);
         assert_eq!((s.password_len, s.confirm_len), (0, 0));
         assert_eq!(s.step, Step::Display);
 
