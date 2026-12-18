@@ -2374,6 +2374,19 @@ fn render_privacy(
     draw_segmented(buf, w, h, g, gui, pal, x + 150, y + 74, cw - 164, &[b"Ask", b"Deny", b"Allow"], mic_v, |i| UiAction::SetSettingValue(id::FIRST_RUN_MICROPHONE, i as i32));
     y += 130;
 
+    // Opt-in Crash Telemetry Card (strictly OFF by default).
+    let telemetry_on = m.values.value(id::TELEMETRY_OPT_IN) != 0;
+    draw_noir_card(buf, w, h, x, y, cw, 48, 10, pal);
+    draw_toggle_row(
+        buf, w, h, g, gui, pal, x, y, cw,
+        b"Opt-in anonymized crash reports",
+        b"Off by default. Consent only: nothing is sent yet.",
+        telemetry_on,
+        UiAction::ToggleBoolSetting(id::TELEMETRY_OPT_IN),
+        false,
+    );
+    y += 60;
+
     // Per-App Permissions List (`grants::Row`).
     let rows_h = if gui.grant_count == 0 { 64 } else { 36 + gui.grant_count as i32 * 40 };
     draw_noir_card(buf, w, h, x, y, cw, rows_h, 10, pal);
