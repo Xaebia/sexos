@@ -163,7 +163,8 @@ fn half_bits_to_f32(h: u16) -> f32 {
         (0, 0) => sign,
         (0, m) => { let v = (m as f32) * f32::from_bits(0x3380_0000); return if sign != 0 { -v } else { v }; }
         (31, 0) => sign | 0x7f80_0000,
-        (31, m) => sign | 0x7f80_0000 | (m << 13),
+        // HADD2.F32 turns any NaN into NVIDIA's canonical 0x7fffffff (x17 v510).
+        (31, _) => 0x7fff_ffff,
         (e, m) => sign | ((e + 112) << 23) | (m << 13),
     };
     f32::from_bits(bits)

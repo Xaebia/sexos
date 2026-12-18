@@ -2126,7 +2126,11 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 let (to16, x) = (l.is_f16(arg(0)?), l.get(arg(2)?)?);
                 let v = match (to16, x) {
                     (true, Val::K(k)) => Val::K(crate::tensor::f32_to_f16(f32::from_bits(k)) as u32),
-                    (false, Val::K(k)) => Val::K(crate::tensor::f16_to_f32(k as u16).to_bits()),
+                    (false, Val::K(k)) => Val::K(match crate::tensor::f16_to_f32(k as u16) {
+                        // As HADD2.F32 does at run time: NVIDIA's canonical NaN.
+                        v if v.is_nan() => 0x7fff_ffff,
+                        v => v.to_bits(),
+                    }),
                     (true, x) => {
                         let s = l.reg(x)?;
                         let d = (l.val(1), 0);
