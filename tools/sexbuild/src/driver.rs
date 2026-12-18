@@ -555,7 +555,7 @@ fn run_trace_inner(
                     ],
                     root,
                     &envs,
-                    &["SEXOS_SEXNET_PROOF_PROFILE", "__CARGO_TESTS_ONLY_SRC_ROOT"],
+                    &["__CARGO_TESTS_ONLY_SRC_ROOT"],
                 )
                 .map_err(|e| format!("[FAIL] cargo build {pkg}: {e}"))?;
                 if rc != 0 {
@@ -637,7 +637,7 @@ fn run_trace_inner(
                 )?;
                 let mut envs0: Vec<(&str, &str)> = extra_base_env.to_vec();
                 envs0.push(("RUSTFLAGS", rf0.as_str()));
-                let mut unsets0 = vec!["SEXOS_SEXNET_PROOF_PROFILE"];
+                let mut unsets0: Vec<&str> = Vec::new();
                 if let Some(ref sroot) = std_src_val {
                     envs0.push(("__CARGO_TESTS_ONLY_SRC_ROOT", sroot.as_str()));
                 } else {

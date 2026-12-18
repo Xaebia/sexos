@@ -22,6 +22,7 @@
   Ctrl+Page Down shows the second sheet.
 
 No kernel panic, page fault or std abort anywhere in the record."""
+CHROME_TOP=68  # sex_office::chrome::TOP: menu bar + toolbar above Spreadeagle's grid
 import argparse,os,re,shutil,time
 from pathlib import Path
 from install_program import install
@@ -129,8 +130,10 @@ def main():
   rw,rh=map(int,a.resolution.split('x'));tile=current_tile(t(),SURFACE[int(o[1])])
   def at(x,y):q.cmd('input-send-event',{'events':[{'type':'abs','data':{'axis':'x','value':round((tile[0]+8+x)*32767/(rw-1))}},{'type':'abs','data':{'axis':'y','value':round((tile[1]+36+y)*32767/(rh-1))}}]});time.sleep(.12)
   def btn(down):q.cmd('input-send-event',{'events':[{'type':'btn','data':{'down':down,'button':'left'}}]});time.sleep(.12)
-  s=len(t());at(48+wa-1,41);btn(True)
-  for dx in range(10,70,10):at(48+wa-1+dx,41)
+  # The column header row sits under the menu bar and toolbar (sex_office::chrome::TOP).
+  head=CHROME_TOP+41
+  s=len(t());at(48+wa-1,head);btn(True)
+  for dx in range(10,70,10):at(48+wa-1+dx,head)
   btn(False)
   wd=g['wait'](r'\[spreadeagle\.width\] col=A width=(\d+)\n',s,60)
   assert int(wd[1])>wa+30,(wa,wd[0])

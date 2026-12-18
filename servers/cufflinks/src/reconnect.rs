@@ -393,6 +393,16 @@ impl ReconnectManager {
         })
     }
 
+    /// Earliest `next_retry_at` tick among paired devices currently in [`ReconnectState::Waiting`].
+    pub fn next_retry_at(&self) -> Option<u64> {
+        self.entries
+            .iter()
+            .flatten()
+            .filter(|e| e.state == ReconnectState::Waiting)
+            .map(|e| e.next_retry_at)
+            .min()
+    }
+
     /// Update per-device battery telemetry (`left_pct`, `right_pct`, `case_pct`).
     /// Returns `Some(is_low)` when the device exists (true if any reported cell is `<= 15%`).
     pub fn update_battery(

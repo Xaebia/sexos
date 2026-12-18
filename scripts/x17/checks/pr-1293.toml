@@ -1,0 +1,24 @@
+# PR 1293: retire dead SEXNET_PROOF_PROFILE_ENABLED block from servers/sexnet/src/main.rs.
+# Verifies DHCP lease & interface status, DNS resolution + HTTPS fetch, and that
+# the tether stays up through a screenshot upload with no sexnet faults.
+name = "pr-1293"
+about = "retire sexnet proof profile: DHCP up, DNS + HTTPS fetch, tether stays up"
+proof = "P3"
+
+[[step]]
+send = "net"
+wait = 6
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "fetch https://example.com/ pr1293.html"
+wait = 30
+expect = ['Saved \d+ bytes']
+
+[[step]]
+shot = "pr-1293-tether.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexnet']

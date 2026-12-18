@@ -4,6 +4,8 @@
 extern crate alloc;
 
 pub mod html_text;
+// regex.rs wraps sex-js's linear-time PikeVM (#1295).
+use sex_js::regexp_engine;
 pub mod regex;
 pub mod script;
 pub mod browser_session;

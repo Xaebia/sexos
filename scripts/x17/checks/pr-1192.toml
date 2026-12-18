@@ -1,0 +1,70 @@
+# PR 1192: Codex app ports on master (Spreadeagle menus/dialogs, Loom tabs/split, Quil symbols,
+# close-dialog fix). Screens are read by hand; the close dialog (Don't Save / Cancel / Esc) is a
+# manual check because it needs a window close with unsaved work.
+name = "pr-1192"
+about = "Loom tabs + split, Quil symbol list, Spreadeagle menu bar open on the x17 without crashes"
+proof = "P3"
+
+[[step]]
+send = "run files"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+grep = '\[files\.app\.ready\]'
+within = 10
+
+[[step]]
+keys = "ctrl+t"
+
+[[step]]
+keys = "f3"
+
+[[step]]
+sleep = 1
+
+[[step]]
+shot = "pr-1192-loom-tab-split.png"
+
+[[step]]
+send = "run quil"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+grep = '\[quil\.code\.ready\]'
+within = 10
+
+[[step]]
+keys = "ctrl+alt+m"
+
+[[step]]
+sleep = 1
+
+[[step]]
+shot = "pr-1192-quil-symbols.png"
+
+[[step]]
+keys = "esc"
+
+[[step]]
+send = "run spreadeagle"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+keys = "f10"
+
+[[step]]
+sleep = 1
+
+[[step]]
+shot = "pr-1192-spreadeagle-menu.png"
+
+[[step]]
+keys = "esc"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'files', 'quil', 'spreadeagle']
