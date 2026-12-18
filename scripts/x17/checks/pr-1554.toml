@@ -1,0 +1,42 @@
+# PR 1554: Satin V4/V5 Vulkan compute ICD, multi-slab VRAM heap, and sysroot SDK.
+# Checks the live PD53 GPU service (`gpu nvidia status`), NVK v3 loan/pin (`nvkpin`),
+# and Satin push-buffer compute execution (`bobbinrun`) on the RTX 3070 without faults.
+name = "pr-1554"
+about = "Satin V4/V5 + PD53 RTX 3070 health: GPU ready, NVK v3 pin/exec clean, zero crashes"
+proof = "P3"
+
+[[step]]
+send = "gpu nvidia status"
+wait = 8
+expect = ['driver_held|rm\.ready']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run nvkpin"
+wait = 12
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw nvkpin"
+wait = 6
+expect = ['\[nvkpin\] complete']
+forbid = ['\[nvkpin\] stopped', 'nvkpin\.fatal', 'lost=[1-9]', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run bobbinrun"
+wait = 20
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw bobbinrun"
+wait = 6
+expect = [
+  '\[bobbinrun\] pass=satin fence=0xb0bb1002 expected=0xb0bb1002 ok=1000 untouched=24 wrong=0',
+  '\[bobbinrun\] complete kernel=vector_add n=1000 passes=cpu,satin',
+]
+forbid = ['bobbinrun\.fatal', '\[bobbinrun\] stopped', 'lost=[1-9]', '(?i)panic']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexgpu-nv']

@@ -16,8 +16,13 @@ forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 [[step]]
 send = "run nvkpin"
 wait = 12
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw nvkpin"
+wait = 6
 expect = ['\[nvkpin\] complete']
-forbid = ['\[nvkpin\] stopped', '(?i)panic', 'KERNEL PAGE FAULT']
+forbid = ['\[nvkpin\] stopped', 'nvkpin\.fatal', 'lost=[1-9]', '(?i)panic', 'KERNEL PAGE FAULT']
 
 [[step]]
 send = "run nvk_device"
