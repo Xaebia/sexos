@@ -1238,3 +1238,62 @@ fn tile_mma_f16_runs() {
         }
     }
 }
+
+/// The simulated GA104 as a Satin [`device::Queue`]: CPU writes go straight into its
+/// memory, `execute` runs the push words the device wrote there.
+struct SimQueue(Gpu);
+
+impl sex_satin::device::Queue for SimQueue {
+    fn write(&mut self, va: u64, words: &[u32]) {
+        for (i, w) in words.iter().enumerate() {
+            self.0.w32(va + 4 * i as u64, *w);
+        }
+    }
+    fn read(&mut self, va: u64, out: &mut [u32]) {
+        for (i, w) in out.iter_mut().enumerate() {
+            *w = self.0.r32(va + 4 * i as u64);
+        }
+    }
+    fn execute(&mut self, va: u64, words: u32) -> Result<(), &'static str> {
+        let seg: Vec<u32> = (0..words as u64).map(|i| self.0.r32(va + 4 * i)).collect();
+        self.0.run_push(&seg);
+        Ok(())
+    }
+}
+
+#[test]
+fn the_compute_api_runs_dependent_dispatches_and_frees_its_memory() {
+    use sex_satin::device::Device;
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = Device::new(SimQueue(Gpu::new()), VA, 4 << 20, setup).unwrap();
+    let add = dev.create_pipeline(&samples::vector_add()).unwrap();
+    let saxpy = dev.create_pipeline(&samples::saxpy()).unwrap();
+    let n = 1000usize;
+    let a: Vec<f32> = (0..n).map(|i| i as f32 * 0.25).collect();
+    let b: Vec<f32> = (0..n).map(|i| 7.0 - i as f32).collect();
+    let bytes = (n * 4) as u64;
+    let (ba, bb, bc, bd) = (dev.create_buffer(bytes).unwrap(), dev.create_buffer(bytes).unwrap(), dev.create_buffer(bytes).unwrap(), dev.create_buffer(bytes).unwrap());
+    dev.write(&ba, 0, &a.iter().map(|x| x.to_bits()).collect::<Vec<_>>()).unwrap();
+    dev.write(&bb, 0, &b.iter().map(|x| x.to_bits()).collect::<Vec<_>>()).unwrap();
+    dev.write(&bd, 0, &vec![1.5f32.to_bits(); n]).unwrap();
+    let before = dev.used();
+    for round in 0..3 {
+        let mut c = dev.commands();
+        // c = a + b, then d = alpha * c + d: the second reads what the first wrote.
+        c.dispatch(&mut dev, &add, &[&ba, &bb, &bc], &[n as u32], [(n as u32).div_ceil(add.kernel.local_size[0]), 1, 1]).unwrap();
+        c.dispatch(&mut dev, &saxpy, &[&bc, &bd], &[n as u32, 2.0f32.to_bits()], [(n as u32).div_ceil(saxpy.kernel.local_size[0]), 1, 1]).unwrap();
+        dev.submit(c).unwrap();
+        assert_eq!(dev.used(), before, "round {round}: transient memory freed");
+    }
+    let mut d = vec![0u32; n];
+    dev.read(&bd, 0, &mut d).unwrap();
+    for i in 0..n {
+        let c = a[i] + b[i];
+        let mut want = 1.5f32;
+        for _ in 0..3 {
+            want = 2.0f32.mul_add(c, want);
+        }
+        assert_eq!(f32::from_bits(d[i]), want, "d[{i}]");
+    }
+    assert_eq!(dev.queue.0.launches, 6);
+}
