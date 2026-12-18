@@ -22,3 +22,19 @@ that came back on every boot:
   Programs the person ran keep the window with their output to read, now titled
   "Ended (N)" / "Finished" (with the program's name when it fits) instead of "-",
   following resizes and scrolling while it waits.
+
+## Second pass (x17 v514)
+
+v514 showed the first pass did nothing for the nvk_* programs: they are prebuilt
+(`vendor/mesa-checks`, Mesa CI) with an older sex-std, so they never report their exit
+before their window is closed. The session must not depend on the program, so:
+
+- A restored run is saved again only if the person used it since it was restored: Shell
+  sends Spindle `session_restore::USED` (once per restored run) on the first key or
+  mouse button in its window (`[spindle.session.used]`). Runs the person started are
+  kept as before. A restored window left untouched until shutdown does not come back.
+- Restore opens each program-and-arguments line once (`[spindle.session.restore.skipped]
+  ... why=again`): the x17 session file held 12 lines, nvk_device three times.
+
+On the first boot with this, the old session's checks open once more (each once);
+from the next boot on they are gone.
