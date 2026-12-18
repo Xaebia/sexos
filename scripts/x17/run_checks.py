@@ -36,6 +36,10 @@ A check file:
   [[step]]
   sleep = 2
 
+Run it right after the train's restart: it waits up to --wait-tether seconds (default 240)
+for the x17 to reconnect by itself. A train whose tether does not come back on its own
+fails (results.md says so) and the exit is 2.
+
 Exit 0 when every check that ran passed, 1 when one failed, 2 when the tether is down.
 """
 import argparse, json, os, re, subprocess, sys, time
@@ -218,6 +222,8 @@ def main(argv=None):
     p.add_argument('--tether-host', type=Path, default=default_host())
     p.add_argument('--tether-dir', type=Path, default=default_dir())
     p.add_argument('--dry-run', action='store_true', help='print the steps, touch nothing')
+    p.add_argument('--wait-tether', type=int, default=240, metavar='S',
+                   help='seconds to wait for the x17 to reconnect on its own (default 240)')
     a = p.parse_args(argv)
     t = Tether(a.tether_host, a.tether_dir, a.dry_run)
     if a.train:
@@ -228,8 +234,17 @@ def main(argv=None):
         title = 'x17 checks'
     out = a.out or Path('x17-checks') / (a.train or 'adhoc').replace('/', '-')
     out.mkdir(parents=True, exist_ok=True)
+    deadline = time.time() + max(a.wait_tether, 0)
+    while not t.connected() and time.time() < deadline:
+        time.sleep(5)
     if not t.connected():
-        print('x17 checks: the tether is down (serve on the Mac, `tether` in Spindle)', file=sys.stderr)
+        res = {'name': 'tether', 'about': '', 'proof': 'P3', 'result': 'fail', 'steps': 0, 'seconds': a.wait_tether,
+               'detail': f'the x17 did not reconnect on its own within {a.wait_tether} s; every boot must bring the tether up'}
+        md = table(title, [res])
+        (out / 'results.md').write_text(md)
+        (out / 'results.json').write_text(json.dumps([res], indent=1) + '\n')
+        print(md)
+        print('x17 checks: the tether is down (serve on the Mac; it must come up without a hand on the x17)', file=sys.stderr)
         return 2
     results = []
     for name, text in todo:

@@ -1,0 +1,42 @@
+# PR 1315: Kaleidoscope slice 4 — replace script.rs with sex-js::reader_script (-6,543 fmt lines).
+# Opens a document.write page plus 3 real pages so x17 can compare load times before/after.
+name = "pr-1315"
+about = "Kaleidoscope slice 4 (script.rs -> sex-js): time document.write + 3 real pages, no crashes"
+proof = "P3"
+
+[[step]]
+send = "run kaleidoscope data:text/html,%3Ch1%3EScript%3C/h1%3E%3Cscript%3Edocument.write(6*7)%3C/script%3E"
+wait = 10
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']
+
+[[step]]
+shot = "pr-1315-docwrite.png"
+
+[[step]]
+send = "run kaleidoscope https://example.com/"
+wait = 15
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']
+
+[[step]]
+shot = "pr-1315-example.png"
+
+[[step]]
+send = "run kaleidoscope https://en.wikipedia.org/wiki/Main_Page"
+wait = 20
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']
+
+[[step]]
+shot = "pr-1315-wikipedia.png"
+
+[[step]]
+send = "run kaleidoscope https://info.cern.ch/"
+wait = 15
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']
+
+[[step]]
+shot = "pr-1315-cern.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']

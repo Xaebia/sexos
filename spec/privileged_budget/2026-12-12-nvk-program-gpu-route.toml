@@ -1,0 +1,2 @@
+change = 11
+reason = "Program rows get the GPU service route (SWEEP_SLOT 265) beside their Net/VM/Bell routes when sexgpu-nv runs, so Mesa NVK programs can reach PD53. Measured with scripts/kernel_size.py: 39,007 -> 39,018 on claude/rtx-programs-run."

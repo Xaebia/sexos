@@ -64,6 +64,7 @@ mod keychain_store;
 mod bt_bonds;
 mod wink_adverts;
 mod gate_ping;
+mod gpu_firmware;
 
 use crate::trampoline::trampoline_main;
 

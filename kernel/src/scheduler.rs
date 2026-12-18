@@ -920,86 +920,6 @@ pub fn observe_user_entry() {
 // images contain no queue-retention or synthetic wake behavior. Only BSP is an
 // active scheduling lane today. Queued tokens retained here remain exclusively
 // held by this proof until restored, with their ownership phase unchanged.
-#[cfg(scheduler_wake_proof)]
-static PROOF_STAGE: AtomicU32 = AtomicU32::new(0);
-#[cfg(scheduler_wake_proof)]
-static PROOF_TASK: AtomicPtr<Task> = AtomicPtr::new(ptr::null_mut());
-#[cfg(scheduler_wake_proof)]
-static PROOF_HELD_COUNT: AtomicU32 = AtomicU32::new(0);
-#[cfg(scheduler_wake_proof)]
-static PROOF_HELD: [AtomicPtr<Task>; QUEUE_SIZE] =
-    [const { AtomicPtr::new(ptr::null_mut()) }; QUEUE_SIZE];
-
-#[cfg(scheduler_wake_proof)]
-fn begin_last_runnable_proof(sched: &Scheduler, current: *mut Task) {
-    if sched.core_id != 0 || PROOF_STAGE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
-        return;
-    }
-    PROOF_TASK.store(current, Ordering::Release);
-    let mut count = 0;
-    for source in &SCHEDULERS {
-        loop {
-            let token = source.urgent.steal();
-            let token = if token.is_null() { source.runqueue.steal() } else { token };
-            if token.is_null() { break; }
-            assert!(count < QUEUE_SIZE, "PROOF_QUEUE_CUSTODY_OVERFLOW");
-            assert_eq!(unsafe { (*token).state.snapshot().phase }, task_ownership::Phase::Queued);
-            PROOF_HELD[count].store(token, Ordering::Release);
-            count += 1;
-        }
-    }
-    PROOF_HELD_COUNT.store(count as u32, Ordering::Release);
-    serial_println!("[scheduler.proof.last_runnable.begin] task={} held={} lane=bsp", unsafe { (*current).id }, count);
-}
-
-#[cfg(not(scheduler_wake_proof))]
-fn begin_last_runnable_proof(_sched: &Scheduler, _current: *mut Task) {}
-
-/// Called only for a kernel timer frame. This supplies the real asynchronous
-/// wake while the last runnable task sleeps on its retained kernel stack.
-#[cfg(scheduler_wake_proof)]
-pub fn proof_kernel_timer_wake() {
-    if PROOF_STAGE.load(Ordering::Acquire) != 1 { return; }
-    let task = PROOF_TASK.load(Ordering::Acquire);
-    let core = crate::core_local::CoreLocal::get().core_id;
-    assert_eq!(core, 0, "PROOF_REQUIRES_BSP_LANE");
-    assert_eq!(SCHEDULERS[0].current_task.load(Ordering::Acquire), task);
-    let before = unsafe { (*task).state.snapshot() };
-    assert_eq!(before.phase, task_ownership::Phase::Attached);
-    assert!(before.blocked && !before.fault_blocked);
-    unpark_thread(task);
-    assert_eq!(unsafe { (*task).state.snapshot().phase }, task_ownership::Phase::Attached);
-    PROOF_STAGE.store(2, Ordering::Release);
-    serial_println!("[scheduler.proof.last_runnable.timer_wake] task={}", unsafe { (*task).id });
-}
-
-#[cfg(not(scheduler_wake_proof))]
-pub fn proof_kernel_timer_wake() {}
-
-#[cfg(scheduler_wake_proof)]
-fn finish_last_runnable_proof(current: *mut Task) {
-    if PROOF_STAGE.load(Ordering::Acquire) != 2 { return; }
-    assert_eq!(PROOF_TASK.load(Ordering::Acquire), current);
-    assert_eq!(SCHEDULERS[0].current_task.load(Ordering::Acquire), current);
-    assert!(SCHEDULERS[0].pending_outgoing.load(Ordering::Acquire).is_null());
-    let state = unsafe { (*current).state.snapshot() };
-    assert_eq!(state.phase, task_ownership::Phase::Attached);
-    assert!(!state.blocked && !state.pending);
-    let count = PROOF_HELD_COUNT.load(Ordering::Acquire) as usize;
-    for slot in &PROOF_HELD[..count] {
-        let token = slot.swap(ptr::null_mut(), Ordering::AcqRel);
-        assert!(!token.is_null());
-        // Return the already-owned token; a second admission would be a bug.
-        let restored = SCHEDULERS.iter().any(|sched| sched.runqueue.try_push(token).is_ok());
-        assert!(restored, "PROOF_TOKEN_RESTORE_FAILED");
-    }
-    PROOF_STAGE.store(3, Ordering::Release);
-    serial_println!("[scheduler.proof.last_runnable.pass] task={} restored={} ownership=preserved", unsafe { (*current).id }, count);
-}
-
-#[cfg(not(scheduler_wake_proof))]
-fn finish_last_runnable_proof(_current: *mut Task) {}
-
 static LAST_DOMAIN: [AtomicU64; task_ownership::MAX_CORES as usize] = [const { AtomicU64::new(0) }; task_ownership::MAX_CORES as usize];
 /// Whether a domain runs code the system does not vouch for: a program row, a
 /// program record or the browser (web content, JIT).
@@ -1100,7 +1020,6 @@ pub unsafe fn wait_for_local_resume_or_switch(sched: &Scheduler) -> *const TaskC
             crate::ipc::recv::deliver(current);
             crate::cpu_account::switch(sched.core_id, Some((*current).context.pd_id as u32));
             sched.budget.switched(crate::interrupts::TICKS.load(Ordering::Relaxed), core::arch::x86_64::_rdtsc(), (*current).deadline_us.load(Ordering::Relaxed) != 0);
-            finish_last_runnable_proof(current);
             return &(*current).context;
         }
         // The first look for a task waiting on its partner skips housekeeping, as a
@@ -1183,7 +1102,6 @@ fn preempt_for_partner(core: u32) {
 /// Wakes another core for new work, unless it is polling for it anyway.
 fn kick(core: u32) {
     core::sync::atomic::fence(Ordering::SeqCst);
-    if crate::jitter::hit(crate::jitter::Site::Kick) { return; } // a late IPI: the next tick looks
     if !POLLING[core as usize].load(Ordering::SeqCst) { crate::apic::send_to_core(core, crate::smp::WAKE_VECTOR); }
 }
 
@@ -1203,7 +1121,6 @@ pub unsafe fn wait_for_message(regs_ptr: *const crate::interrupts::SyscallRegs) 
             (*current).resume_observation_pending.store(true, Ordering::Release);
             log_wake_event("park", current);
             if (*current).deliver.load(Ordering::Relaxed) { sched.lean_next.store(true, Ordering::Relaxed); }
-            begin_last_runnable_proof(sched, current);
             yield_and_switch(regs_ptr);
         }
         ParkResult::Exited => yield_and_switch(regs_ptr),
@@ -1220,7 +1137,7 @@ pub unsafe fn park_current_unless(regs_ptr: *const crate::interrupts::SyscallReg
     if current.is_null() || ready() { return; }
     match (*current).state.park(core.core_id) {
         ParkResult::WakeConsumed => {}
-        ParkResult::Blocked => { (*current).resume_observation_pending.store(true, Ordering::Release); sched.lean_next.store(true, Ordering::Relaxed); begin_last_runnable_proof(sched, current); yield_and_switch(regs_ptr); }
+        ParkResult::Blocked => { (*current).resume_observation_pending.store(true, Ordering::Release); sched.lean_next.store(true, Ordering::Relaxed); yield_and_switch(regs_ptr); }
         ParkResult::Exited => yield_and_switch(regs_ptr),
         ParkResult::NotOwner => panic!("WAIT_WITHOUT_ATTACHED_OWNER"),
     }
@@ -1317,7 +1234,6 @@ pub fn unpark_thread(task_ptr: *mut Task) {
 }
 
 fn wake_owned_thread(task_ptr:*mut Task){
-    crate::jitter::delay(crate::jitter::Site::Wake);
     let woke = unsafe { (*task_ptr).state.wake() };
     if woke == WakeResult::Recorded {
         // A task parked on its own core stays attached there, and that core may be

@@ -20,6 +20,7 @@
 //! | Word | Meaning |
 //! |---|---|
 //! | `r OFF VAL` / `w OFF VAL` | register read (what the device answered) / write |
+//! | `R OFF VAL N` | the same read answered the same `N` times in a row (a poll loop) |
 //! | `c OFF VAL` / `C OFF VAL` | PCI config space read / write |
 //! | `i BITS` | interrupt bits the driver took (only non-zero takes) |
 //! | `t MS` | the driver's clock said `MS` |
@@ -44,6 +45,8 @@ use crate::error::Error;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event<'a> {
     Read { off: u32, val: u32 },
+    /// `n` reads in a row of `off`, each answered `val` (a poll loop, sent as one event).
+    ReadRun { off: u32, val: u32, n: u32 },
     Write { off: u32, val: u32 },
     CfgRead { off: u32, val: u32 },
     CfgWrite { off: u32, val: u32 },
@@ -70,6 +73,7 @@ fn clean_text(c: char) -> char { if c == ';' || c == '"' || c.is_control() { '_'
 pub fn write_event<W: Write>(w: &mut W, e: &Event) -> core::fmt::Result {
     match *e {
         Event::Read { off, val } => write!(w, "r {off:x} {val:x}"),
+        Event::ReadRun { off, val, n } => write!(w, "R {off:x} {val:x} {n:x}"),
         Event::Write { off, val } => write!(w, "w {off:x} {val:x}"),
         Event::CfgRead { off, val } => write!(w, "c {off:x} {val:x}"),
         Event::CfgWrite { off, val } => write!(w, "C {off:x} {val:x}"),
@@ -140,6 +144,8 @@ pub struct LineBatcher<'t, S: Sink> {
     dropped: u32,
     budget: u32,
     done: bool,
+    /// A read not sent yet, and how many times in a row it came the same.
+    run: Option<(u32, u32, u32)>,
 }
 
 impl<'t, S: Sink> LineBatcher<'t, S> {
@@ -147,10 +153,18 @@ impl<'t, S: Sink> LineBatcher<'t, S> {
     pub fn new(sink: S, tag: &'t str, budget: u32) -> Self {
         // [tag] s=4294967295 e="..."
         let room = MAX_LINE.saturating_sub(tag.len() + 2 + 1 + 2 + 10 + 3 + 2);
-        LineBatcher { sink, tag, buf: Buf { b: [0; MAX_LINE], n: 0 }, room: room.min(MAX_LINE), seq: 0, sent: 0, dropped: 0, budget, done: false }
+        LineBatcher { sink, tag, buf: Buf { b: [0; MAX_LINE], n: 0 }, room: room.min(MAX_LINE), seq: 0, sent: 0, dropped: 0, budget, done: false, run: None }
     }
     pub fn sent(&self) -> u32 { self.sent }
     pub fn dropped(&self) -> u32 { self.dropped }
+    /// Sends a held read (as `r`, or `R` for a run).
+    fn end_run(&mut self) {
+        let Some((off, val, n)) = self.run.take() else { return };
+        let e = if n == 1 { Event::Read { off, val } } else { Event::ReadRun { off, val, n } };
+        self.send(&e);
+    }
+    /// Sends the batch in hand (and a held read).
+    pub fn flush_all(&mut self) { self.end_run(); self.flush(); }
     /// Sends the batch in hand.
     pub fn flush(&mut self) {
         if self.buf.n == 0 { return; }
@@ -162,6 +176,7 @@ impl<'t, S: Sink> LineBatcher<'t, S> {
     /// Sends the batch in hand and the closing line. Later events are dropped.
     pub fn finish(&mut self) {
         if self.done { return; }
+        self.end_run();
         self.flush();
         Record::new(self.tag).flag("end", true).num("events", self.sent as u64).num("dropped", self.dropped as u64).emit(&mut self.sink);
         self.done = true;
@@ -181,7 +196,23 @@ impl<'t, S: Sink> LineBatcher<'t, S> {
 
 impl<S: Sink> TraceSink for LineBatcher<'_, S> {
     fn event(&mut self, e: &Event) {
-        if self.done || self.sent >= self.budget { self.dropped = self.dropped.saturating_add(1); return; }
+        if self.done { self.dropped = self.dropped.saturating_add(1); return; }
+        // Poll loops: the same register answering the same value again and
+        // again is one `R` event, however long the loop.
+        if let Event::Read { off, val } = *e {
+            match &mut self.run {
+                Some((o, v, n)) if *o == off && *v == val && *n < u32::MAX => { *n += 1; return; }
+                _ => { self.end_run(); self.run = Some((off, val, 1)); return; }
+            }
+        }
+        self.end_run();
+        self.send(e);
+    }
+}
+
+impl<S: Sink> LineBatcher<'_, S> {
+    fn send(&mut self, e: &Event) {
+        if self.sent >= self.budget { self.dropped = self.dropped.saturating_add(1); return; }
         match *e {
             // DMA replies and long marks are cut to fit a line; the cut pieces
             // are `d+` so the reader joins them again.

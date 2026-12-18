@@ -115,6 +115,12 @@ pub enum Event {
     Drop { kind: u8, x: i16, y: i16 },
     /// A drag this window started is over: `target` is the row that took it, 0 if none.
     DragEnded { target: u32 },
+    /// The person can no longer see the window (minimised, another workspace, another
+    /// tab, under a full-screen window, or locked): a good moment to pause network,
+    /// playback and drawing ([`sex_pdx::app_visibility`]).
+    Hidden(sex_pdx::app_visibility::Why),
+    /// The window can be seen again after [`Event::Hidden`].
+    Shown,
     /// What became of a context menu shown with [`menu::show`]: a row chosen, or
     /// the menu closed (or was refused) with nothing chosen.
     Menu(sex_pdx::ruffle::Event),
@@ -492,6 +498,11 @@ impl Window {
         if m.type_id == 0x202 {
             if let Some(p) = sex_pdx::app_pointer::Pointer::decode(m.arg0, m.arg1, m.arg2) { return Some(Event::Pointer(p)); }
         }
+        if m.type_id == 0x202 {
+            if let Some(hidden) = sex_pdx::app_visibility::decode(m.arg0, m.arg1, m.arg2) {
+                return Some(match hidden { Some(why) => Event::Hidden(why), None => Event::Shown });
+            }
+        }
         if m.type_id == sex_pdx::dnd::OP_DROP { return dnd::receive(m); }
         // A context menu's answer (Ruffle).
         if m.type_id == sex_pdx::ruffle::OP_RUFFLE_EVENT { return sex_pdx::ruffle::Event::decode([m.arg0, m.arg1, m.arg2]).map(Event::Menu); }
@@ -500,7 +511,10 @@ impl Window {
         // Voyeur's questions wait for `search::asked` and `search::activated`.
         if sex_pdx::search::shell_opcode(m.type_id) { search::receive(m); return None; }
         if let Some(on) = sex_pdx::a11y::decode_state(m.type_id, m.arg0, m.arg1) { a11y::told(on); return None; }
-        if lifecycle::close_requested(m.type_id, m.caller_pd, [m.arg0, m.arg1, m.arg2], self.target, self.task) { return Some(Event::Close); }
+        if let Some(kind) = lifecycle::close_request(m.type_id, m.caller_pd, [m.arg0, m.arg1, m.arg2], self.target, self.task) {
+            doc::note_close(kind);
+            return Some(Event::Close);
+        }
         if m.type_id == 0x202 { if let Some(k) = Key::decode_release(m.arg0, m.arg1, m.arg2) { return Some(Event::KeyUp(k)); } }
         if m.type_id == 0x202 { return Key::decode(m.arg0, m.arg1, m.arg2).map(Event::Key); }
         None
@@ -1199,11 +1213,29 @@ pub mod files {
     struct Turn;
     impl Turn {
         fn take() -> Turn {
+            TURN_WAITERS.fetch_add(1, Ordering::Relaxed);
             while BUSY.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { sex_pdx::sys_yield(); }
+            TURN_WAITERS.fetch_sub(1, Ordering::Relaxed);
             Turn
         }
     }
-    impl Drop for Turn { fn drop(&mut self) { BUSY.store(false, Ordering::Release); } }
+    impl Drop for Turn { fn drop(&mut self) { BUSY.store(false, Ordering::Release); FLIGHT_STAGE.store(0, Ordering::Relaxed); } }
+    /// The request in flight, for a program that reports what its tasks wait for: its
+    /// stage (0 none, 1 sent and waiting in the kernel, 2 looking for the answer), its
+    /// kind and number, and when it was sent.
+    static FLIGHT_STAGE: AtomicU32 = AtomicU32::new(0);
+    static FLIGHT_KIND_SEQ: AtomicU32 = AtomicU32::new(0);
+    static FLIGHT_SINCE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    static TURN_WAITERS: AtomicU32 = AtomicU32::new(0);
+    /// What `direct` requests are doing now.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Flight { pub stage: u32, pub kind: u8, pub seq: u32, pub since: u64, pub turn_waiters: u32 }
+    /// The request in flight and how many tasks wait for their turn behind it.
+    pub fn flight() -> Flight {
+        let word = FLIGHT_KIND_SEQ.load(Ordering::Relaxed);
+        Flight { stage: FLIGHT_STAGE.load(Ordering::Relaxed), kind: (word >> 24) as u8, seq: word & 0xFF_FFFF,
+                 since: FLIGHT_SINCE.load(Ordering::Relaxed), turn_waiters: TURN_WAITERS.load(Ordering::Relaxed) }
+    }
     static SEQ: AtomicU32 = AtomicU32::new(0);
     /// The value Files sent with the last refusal (a package report's length).
     static REFUSED_VALUE: AtomicU32 = AtomicU32::new(0);
@@ -1280,6 +1312,9 @@ pub mod files {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1) & 0xFF_FFFF;
         let r = w::Request { seq, kind, path_len: path_len as u16, offset, length };
         let a = r.args();
+        FLIGHT_KIND_SEQ.store((kind as u32) << 24 | seq, Ordering::Relaxed);
+        FLIGHT_SINCE.store(sex_pdx::get_ticks(), Ordering::Relaxed);
+        FLIGHT_STAGE.store(1, Ordering::Relaxed);
         // Waits for the answer in the same kernel entry, which usually brings it back in
         // registers; Files runs next.
         let mut first = loop {
@@ -1293,6 +1328,7 @@ pub mod files {
         // mailbox); a worker cannot sleep that way, so it looks, and lets others run.
         let worker = crate::thread::is_worker();
         let mut idle = 0u32;
+        FLIGHT_STAGE.store(2, Ordering::Relaxed);
         loop {
             let m = match first.take().or_else(|| mailbox::take(|m| mine(m, seq) || sex_pdx::ipc_recv::is_peer_restarted(m, FILES))) {
                 Some(m) => m,
@@ -2468,8 +2504,15 @@ pub mod net {
                 Some(m) => m,
                 None => match sex_pdx::pdx_try_listen_raw(0) {
                     Some(m) => { idle = 0; m }
-                    None if worker => { idle += 1; crate::thread::pause(idle); continue; }
-                    None => { sex_pdx::sys_yield(); continue; }
+                    // Sleep until sexnet replies (wakes immediately on PDX delivery) or
+                    // briefly recheck the mailbox if a worker thread stashed our reply.
+                    None if !worker => {
+                        if sex_pdx::sys_wait_self_ticks(super::MAILBOX_LOOK_TICKS).is_err() {
+                            sex_pdx::sys_yield();
+                        }
+                        continue;
+                    }
+                    None => { idle += 1; crate::thread::pause(idle); continue; }
                 },
             };
             if mine(&m, seq) {

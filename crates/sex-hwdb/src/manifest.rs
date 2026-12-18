@@ -220,7 +220,7 @@ pub const DISPLAY: Manifest = Manifest {
 /// Display so it takes the GPU when the boot entry starts the service; without it
 /// [`claim_present`] passes the GPU on to Display as identity only.
 pub const GPU: Manifest = Manifest {
-    service: Service::Gpu, max_devices: 1, vectors: 0,
+    service: Service::Gpu, max_devices: 1, vectors: 1,
     matches: &[Match::vendor_class(0x10de, 0x03_00_00, BASE, Lease::NvidiaGpu, 16)],
 };
 

@@ -119,6 +119,15 @@ impl Desk {
         if self.region.is_some_and(|r| r.shell_open() || (icon && r.shell_attached())) { self.wake(u::EVENT_CHANGED); }
     }
 
+    /// Earliest armed UI timer deadline (ticks), if any.
+    pub fn next_deadline(&self, now: u64) -> Option<u64> {
+        let mut due: Option<u64> = None;
+        let mut arm = |t: u64| { due = Some(due.map_or(t, |cur| cur.min(t))); };
+        if self.scan_until > now { arm(self.scan_until); }
+        if self.dirty { arm(self.published.saturating_add(PUBLISH_TICKS)); }
+        due
+    }
+
     pub fn command(&self) -> Option<Command> { self.region.and_then(|r| r.take_command()) }
 
     /// The person turned Bluetooth off (the Shell's level in the region).
