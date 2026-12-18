@@ -18,6 +18,7 @@
 //! own `malloc` or `printf`.
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(target_os = "hermit", feature(thread_local))]
+#![cfg_attr(any(target_os = "none", target_os = "hermit"), feature(linkage))]
 #![feature(c_variadic)]
 #![allow(clippy::missing_safety_doc)]
 #![allow(non_camel_case_types)]

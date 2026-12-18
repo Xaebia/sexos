@@ -75,7 +75,18 @@ fn thrd(r: c_int) -> c_int {
 }
 type ThrdStart = unsafe extern "C" fn(*mut c_void) -> c_int;
 
-export! {
+// Weak so ports that compile Mesa/C11 `threads_posix.c` (`libmesa_util_c11.a`)
+// override cleanly without duplicate-symbol errors regardless of CGU layout.
+macro_rules! export_weak {
+    ($($item:item)*) => {
+        $(
+            #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle, linkage = "weak")]
+            $item
+        )*
+    };
+}
+
+export_weak! {
     pub unsafe extern "C" fn thrd_create(out: *mut p::pthread_t, f: ThrdStart, arg: *mut c_void) -> c_int {
         // The C11 start returns int: carried through the pointer-sized result.
         let start: unsafe extern "C" fn(*mut c_void) -> *mut c_void = unsafe { core::mem::transmute(f) };
