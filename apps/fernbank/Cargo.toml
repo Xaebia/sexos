@@ -1,0 +1,40 @@
+# Fernbank Island, the Foreplay engine's showcase level, as a SexOS program
+# (megawave 6 lane P13). Its own workspace: the engine (wgpu, naga, the island)
+# stays out of the SexOS workspace's lock file and CI until it joins the image.
+[package]
+name = "fernbank"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "fernbank"
+path = "src/main.rs"
+
+[features]
+# Link Mesa NVK (static archive `libvulkan_nouveau.a`, no loader) for the RTX
+# 3070, from SEXOS_NVK_LIB_DIR. Without it the program opens its window and says
+# that this build has no Vulkan driver.
+nvk = []
+
+[dependencies]
+sex-std = { path = "../../crates/sex-std" }
+sex-libc = { path = "../../crates/sex-libc" }
+foreplay-showcase = { git = "https://github.com/xirtus/Foreplay", rev = "c57b4a6" }
+
+[workspace]
+
+# wgpu with the Vulkan backend on SexOS: Mesa NVK linked in, entry through
+# `vk_icdGetInstanceProcAddr` (vendor/wgpu-sexos/README.md).
+[patch.crates-io]
+wgpu = { path = "../../vendor/wgpu-sexos/wgpu-30.0.2" }
+wgpu-core = { path = "../../vendor/wgpu-sexos/wgpu-core-30.0.2" }
+wgpu-hal = { path = "../../vendor/wgpu-sexos/wgpu-hal-30.0.2" }
+
+[profile.release]
+opt-level = 3
+debug = false
+panic = "abort"
+codegen-units = 16
