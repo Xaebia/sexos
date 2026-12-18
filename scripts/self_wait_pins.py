@@ -19,6 +19,9 @@ PINS = (
     ('timed', 'servers/sexusb/src/main.rs', 'f33c306f6777f957612e2a0ec11f5972640fa112316560a02de46909f5dcce1d'),  # x17-392 tree: sexusb interrupt-driven xHCI idle wait (#1321), 2026-12-07
     ('timed', 'servers/sexnet/src/main.rs', 'a013964cfb1ed358e13cd00e49154b06740040d72de94411c120cf25bf640982'),  # x17-392 tree: sexnet Wi-Fi MSI-X/MSI + 64-tick idle sleep (#1324), 2026-12-07
     ('timed', 'apps/spindle/src/main.rs', '764688aa4d8f1ab3431ee1d8575831b34fd694b49ac0b37e47110638f4a42a29'),  # Pass cached loop tick to TETHER.receive; bounded sys_wait_self_ticks(1..=64) wait loop unchanged, 2026-12-07
+    ('timed', 'servers/sexusb/src/main.rs', 'a66dc3cca082bd78a1273de1dd1d8f2f90261204997a367c3a74caf7ae8af7a3'),  # PR 1586: media_poll() runs each loop; a card reader present selects the existing 64-tick slow poll (removable-medium polling once a second), wait calls unchanged, 2026-12-18
+
+    ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of master (RTX fold 1501) with the program pool lifecycle grants: both reviewed, grants only at BOOT, 2026-12-18
 
     ('timed', 'apps/spindle/src/main.rs', 'f005173b49f0e553d51d9b11cbf61ce979ca1d76925058c6ff53c622df1560d7'),  # Main loop sleeps via bounded sys_wait_self_ticks(1..=64) computed from earliest subsystem timer and wakes immediately on any incoming PDX message, 2026-12-07
 
