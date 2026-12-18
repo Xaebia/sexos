@@ -1,7 +1,7 @@
 # Foreplay (`fp-engine`) → SexOS Target Integration Patch Specification
 
 > **Status 2026-12-18 (Claude, lane P13):** sections 2A-2C below are now done another way.
-> - The engine side landed in Foreplay PR 11 (xirtus/Foreplay `c57b4a6`): winit, gilrs and cpal are desktop-only, the island builds for `x86_64-sex-std`, and `foreplay_showcase::play::host::HostSession` runs the game inside a host program (RGBA frames out, keys/mouse in, f32 sound out).
+> - The engine side landed in Foreplay PR 11 (xirtus/Foreplay `f1087c1`): winit, gilrs and cpal are desktop-only, the island builds for `x86_64-sex-std`, and `foreplay_showcase::play::host::HostSession` runs the game inside a host program (RGBA frames out, keys/mouse in, f32 sound out).
 > - The SexOS program is `apps/fernbank` (bin `fernbank`, matching `FERNBANK_PROGRAM` and the bundle manifest). It uses `sex_std::window()` and `sex_app::sound::Sound` directly, not SDL. It has its own workspace, so the engine stays out of the SexOS lock file and CI.
 > - Vulkan: `vendor/wgpu-sexos` patches wgpu 30.0.2 to build its Vulkan backend on hermit, taking the entry from a linked Mesa NVK (`vk_icdGetInstanceProcAddr`). There is no loader and no `libvulkan_sexos`. `--features nvk` links `libvulkan_nouveau.a` from `SEXOS_NVK_LIB_DIR`; that archive is the one missing piece (the link lists exactly that one undefined symbol).
 > - The bundle's `Game.fpproject` now lists the real catalog plugin ids (fpkit's sandbox template), so the plugin gate keeps every activity on.

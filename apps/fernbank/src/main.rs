@@ -30,7 +30,7 @@ fn game_key(code: u8) -> Option<Key> {
     Some(match code {
         0x11 => Key::W, 0x1E => Key::A, 0x1F => Key::S, 0x20 => Key::D,
         0x48 => Key::Up, 0x50 => Key::Down, 0x4B => Key::Left, 0x4D => Key::Right,
-        0x39 => Key::Space, 0x2A | 0x36 => Key::Shift, 0x1D => Key::Ctrl,
+        0x39 => Key::Space, 0x2A => Key::Shift, 0x36 => Key::ShiftRight, 0x1D => Key::Ctrl,
         0x2E => Key::C, 0x12 => Key::E, 0x21 => Key::F, 0x22 => Key::G, 0x30 => Key::B,
         0x25 => Key::K, 0x24 => Key::J, 0x2D => Key::X, 0x2F => Key::V, 0x10 => Key::Q,
         0x13 => Key::R, 0x0F => Key::Tab,

@@ -22,7 +22,7 @@ nvk = []
 [dependencies]
 sex-std = { path = "../../crates/sex-std" }
 sex-libc = { path = "../../crates/sex-libc" }
-foreplay-showcase = { git = "https://github.com/xirtus/Foreplay", rev = "c57b4a6" }
+foreplay-showcase = { git = "https://github.com/xirtus/Foreplay", rev = "f1087c1" }
 
 [workspace]
 
