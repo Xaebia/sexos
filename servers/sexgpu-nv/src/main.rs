@@ -1451,7 +1451,7 @@ fn serve_until_release(
                 let asleep = m.arg0 == 1;
                 #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
                 if let Some(rt) = nvk_rt.as_deref_mut() {
-                    rt.service.set_irq_masked(bar0, asleep);
+                    rt.set_irq_masked(bar0, asleep);
                 }
                 if !asleep && !reset::check_bar0_health(bar0) {
                     let outcome = reset::handle_device_fault(reset::FaultKind::Bar0Lost, bar0);
@@ -1464,8 +1464,8 @@ fn serve_until_release(
             #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
             if m.type_id == n::v3::OP {
                 if let Some(rt) = nvk_rt.as_deref_mut() {
-                    let value = rt.service.handle(session, bar0, &mut rt.clock, m);
-                    let count = rt.service.active_client_count().min(31) as u8;
+                    let value = rt.handle(session, bar0, m);
+                    let count = rt.active_client_count().min(31) as u8;
                     if count != last_clients {
                         last_clients = count;
                         reset::report_client_holds(count);
@@ -1486,8 +1486,8 @@ fn serve_until_release(
                 && m.arg1 <= u64::from(u32::MAX)
             {
                 if let Some(rt) = nvk_rt.as_deref_mut() {
-                    rt.service.owner_exit(session, bar0, &mut rt.clock, m.arg0 as u32, m.arg1 as u32);
-                    let count = rt.service.active_client_count().min(31) as u8;
+                    rt.owner_exit(session, bar0, m.arg0 as u32, m.arg1 as u32);
+                    let count = rt.active_client_count().min(31) as u8;
                     if count != last_clients {
                         last_clients = count;
                         reset::report_client_holds(count);
@@ -1498,7 +1498,7 @@ fn serve_until_release(
             if m.type_id != n::RELEASE_OP { reply_or_reject(m); continue; }
             let held = c::lease(n::SLOT);
             #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
-            let holds = nvk_rt.as_ref().map_or(0, |rt| rt.service.active_client_count());
+            let holds = nvk_rt.as_ref().map_or(0, |rt| rt.active_client_count());
             #[cfg(not(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels"))))]
             let holds = 0usize;
             let valid = m.arg0 == n::RELEASE_VERSION && m.arg2 == 0

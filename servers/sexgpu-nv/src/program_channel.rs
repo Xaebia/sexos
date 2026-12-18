@@ -734,35 +734,97 @@ fn irq_proof(a: &mut Program<'_, '_, '_>, session: &mut Session<'_, '_>, bar0: &
     park()
 }
 
-/// Live production NVK v3 runtime initialized inside `release_when_asked` /
-/// `serve_until_release` when `nvk-program-service` is active.
+/// One NVK v3 lane: a whole program slot (RM client tree, VAS, C56F channel with the
+/// NVK queue objects, page-table and VRAM pools) serving one Vulkan program.
 #[cfg(feature = "nvk-program-service")]
-pub(super) struct LiveNvkV3<'a> {
+pub(super) struct Lane<'a> {
     pub service: alloc::boxed::Box<super::nvk_v3_fixture::Service<'a>>,
-    pub clock: GuardClock,
     client: u32,
     channel: u32,
     object: u32,
     vas_attached: bool,
 }
 
+/// Lanes app programs may open: the last lane is kept for PD53's own clients
+/// (the RTX desktop compositor), so app Opens never land on it.
+#[cfg(feature = "nvk-program-service")]
+pub(super) const APP_LANES: usize = 3;
+/// Program slots opened as lanes (slot 1 + k is lane k).
+#[cfg(feature = "nvk-program-service")]
+const LANES: usize = super::nvk_v3_fixture::MAX_LANES;
+
+/// Live production NVK v3 runtime initialized inside `release_when_asked` /
+/// `serve_until_release` when `nvk-program-service` is active: one lane per
+/// Vulkan program, so programs never share a GPU address space.
+#[cfg(feature = "nvk-program-service")]
+pub(super) struct LiveNvkV3<'a> {
+    pub lanes: alloc::vec::Vec<Lane<'a>>,
+    pub clock: GuardClock,
+}
+
 #[cfg(feature = "nvk-program-service")]
 impl<'a> LiveNvkV3<'a> {
-    /// Quiesce MSI, stop the live program channel, and free its RM tree before `clean_release`.
+    /// The lane for a v3 call: the caller's own; an Open takes the first app lane
+    /// with no client (None = all busy); anything else goes to lane 0.
+    fn lane_for(&self, m: &sex_pdx::PdxMessage) -> Option<usize> {
+        if let Some(i) = self.lanes.iter().position(|l| l.service.client_idx(m.caller_pd).is_some()) {
+            return Some(i);
+        }
+        let call = sex_pdx::nvidia_gpu::v3::Call::decode(sex_pdx::nvidia_gpu::v3::Wire { opcode: m.type_id, args: [m.arg0, m.arg1, m.arg2] });
+        if matches!(call, Ok(sex_pdx::nvidia_gpu::v3::Call::Open)) {
+            return (0..self.lanes.len().min(APP_LANES)).find(|&i| self.lanes[i].service.active_client_count() == 0);
+        }
+        Some(0)
+    }
+
+    pub(super) fn handle(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, m: sex_pdx::PdxMessage) -> u64 {
+        match self.lane_for(&m) {
+            Some(i) => self.lanes[i].service.handle(session, bar0, &mut self.clock, m),
+            None => {
+                log!("{} phase=lanes_full caller={}", LABEL, m.caller_pd);
+                sex_pdx::nvidia_gpu::v3::BUSY
+            }
+        }
+    }
+
+    pub(super) fn owner_exit(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, pd: u32, task: u32) {
+        let i = self.lanes.iter().position(|l| l.service.client_idx(pd).is_some()).unwrap_or(0);
+        self.lanes[i].service.owner_exit(session, bar0, &mut self.clock, pd, task);
+    }
+
+    pub(super) fn active_client_count(&self) -> usize {
+        self.lanes.iter().map(|l| l.service.active_client_count()).sum()
+    }
+
+    /// Lane 0 owns the non-stall MSI.
+    pub(super) fn set_irq_masked(&mut self, bar0: &mut Bar0, masked: bool) {
+        self.lanes[0].service.set_irq_masked(bar0, masked);
+    }
+
+    /// PD53's own lane (the last one), when it was opened.
+    #[allow(dead_code)]
+    pub(super) fn internal_lane(&mut self) -> Option<&mut super::nvk_v3_fixture::Service<'a>> {
+        self.lanes.get_mut(APP_LANES).map(|l| &mut *l.service)
+    }
+
+    /// Quiesce MSI, stop every lane's program channel, and free their RM trees before `clean_release`.
     #[inline(never)]
     pub(super) fn close_for_release(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0) {
-        self.service.set_irq_masked(bar0, true);
-        let _ = stop_fresh_gr_channel(session, bar0, &mut self.clock, self.client, self.channel);
-        let _ = session.free_receipt(bar0, &mut self.clock, self.client, self.object);
-        for handle in rm::QUEUE_PEER_HANDLES.iter().rev().copied().filter(|&h| h != 0) {
-            let _ = session.free_receipt(bar0, &mut self.clock, self.client, handle);
+        self.set_irq_masked(bar0, true);
+        for lane in self.lanes.iter().rev() {
+            let (client, channel, object) = (lane.client, lane.channel, lane.object);
+            let _ = stop_fresh_gr_channel(session, bar0, &mut self.clock, client, channel);
+            let _ = session.free_receipt(bar0, &mut self.clock, client, object);
+            for handle in rm::QUEUE_PEER_HANDLES.iter().rev().copied().filter(|&h| h != 0) {
+                let _ = session.free_receipt(bar0, &mut self.clock, client, handle);
+            }
+            let _ = session.free_receipt(bar0, &mut self.clock, client, channel);
+            if lane.vas_attached {
+                let _ = session.free_receipt(bar0, &mut self.clock, client, r535_vas::VAS_HANDLE);
+            }
+            let _ = session.free_receipt(bar0, &mut self.clock, client, client);
+            let _ = wait_child_quiet(session, bar0, &mut self.clock);
         }
-        let _ = session.free_receipt(bar0, &mut self.clock, self.client, self.channel);
-        if self.vas_attached {
-            let _ = session.free_receipt(bar0, &mut self.clock, self.client, r535_vas::VAS_HANDLE);
-        }
-        let _ = session.free_receipt(bar0, &mut self.clock, self.client, self.client);
-        let _ = wait_child_quiet(session, bar0, &mut self.clock);
     }
 }
 
@@ -785,12 +847,7 @@ pub(super) fn try_open_v3_service(
     runtime_dma: Dma<'static>,
 ) -> Result<alloc::boxed::Box<LiveNvkV3<'static>>, Error> {
     use alloc::boxed::Box;
-    use sex_gpu_nv::{
-        display_vram::DisplayVram,
-        gr_golden::GoldenContext,
-        program_vram::{ProgramVram, CHUNK},
-        vas_map::PageTablePool,
-    };
+    use sex_gpu_nv::display_vram::DisplayVram;
     use sex_pdx::{device, nvidia_gpu as n};
 
     let baseline = vtd_guard::establish_baseline(session, bar0, LABEL)?;
@@ -850,23 +907,92 @@ pub(super) fn try_open_v3_service(
     let _ = Box::leak(vas_g);
     let _ = Box::leak(image_g);
 
-    let slot_b = ProgramSlot::new(1).ok_or(Error::Gsp("program slot 1 missing"))?;
-    check_events(session, bar0, &mut clock)?;
+    let golden_ref: &'static sex_gpu_nv::gr_golden::GoldenContext<'static> = Box::leak(golden);
+    // One lane per Vulkan program (slots 1..=LANES). Lane 0 must open; a later lane
+    // that cannot (DMA, VRAM, RM) just leaves fewer lanes.
+    let mut lanes = alloc::vec::Vec::new();
+    let mut dma = runtime_dma;
+    for index in 0..LANES {
+        let chunks = if index == 0 { [32768, 4096] } else { [8192, 2048] };
+        let this = core::mem::replace(&mut dma, Dma::new(&mut [], 0));
+        match open_lane(index, session, bar0, &mut clock, chip, info_static, golden_ref, &mut channels, this, chunks) {
+            Ok((lane, rest)) => {
+                lanes.push(lane);
+                dma = rest;
+            }
+            Err(error) if index > 0 => {
+                log!("{} phase=lane_skipped lane={} reason={:?}", LABEL, index, error);
+                break;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let _ = Box::leak(channels);
+
+    // Lane 0's completions wake this service by MSI (Graphics non-stall vector);
+    // the other lanes wait with the timer.
+    let nonstall_irq = (|| -> Option<super::nvk_v3_fixture::NonstallIrq> {
+        let lease = device::at_slot(n::SLOT)?;
+        if lease.vectors == 0 {
+            return None;
+        }
+        let table = session.interrupt_table(bar0, &mut clock, info_static).ok()?;
+        let route = table.graphics_nonstall().ok()?;
+        let _stale = route.prepare(bar0).ok()?;
+        let _ = device::irq_take();
+        route.arm(bar0);
+        if device::irq_unmask(n::SLOT, 0).is_err() {
+            route.quiesce(bar0);
+            return None;
+        }
+        Some(super::nvk_v3_fixture::NonstallIrq {
+            route,
+            bits: lease.bits(),
+        })
+    })();
+    let msi = nonstall_irq.is_some();
+    lanes[0].service.attach_irq(nonstall_irq);
+    log!("{} phase=lanes count={} app_lanes={} internal_lane={} msi={}", LABEL, lanes.len(),
+        lanes.len().min(APP_LANES), (lanes.len() > APP_LANES) as u8, msi as u8);
+    Ok(Box::new(LiveNvkV3 { lanes, clock }))
+}
+
+/// Opens program slot `1 + index` as NVK v3 lane `index`: its own RM client tree,
+/// VAS, C56F channel with the NVK queue objects, page-table pool and VRAM pool
+/// (`vram_chunks` = wanted, fallback). Returns the DMA left for the next lane.
+#[cfg(feature = "nvk-program-service")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn open_lane(
+    index: usize,
+    session: &mut Session<'_, '_>,
+    bar0: &mut Bar0,
+    clock: &mut GuardClock,
+    chip: Chip,
+    info_static: &'static StaticInfo,
+    golden_ref: &'static sex_gpu_nv::gr_golden::GoldenContext<'static>,
+    channels: &mut HostCopyChannels,
+    runtime_dma: Dma<'static>,
+    vram_chunks: [u64; 2],
+) -> Result<(Lane<'static>, Dma<'static>), Error> {
+    use alloc::boxed::Box;
+    use sex_gpu_nv::{program_vram::{ProgramVram, CHUNK}, vas_map::PageTablePool};
+    let slot_b = ProgramSlot::new(1 + index as u8).ok_or(Error::Gsp("program slot missing"))?;
+    check_events(session, bar0, clock)?;
     let mut tree_b = Box::new(RmTree::claim_program(slot_b)?);
-    tree_b.open(session, bar0, &mut clock)?;
+    tree_b.open(session, bar0, clock)?;
     let tree_b_ref: &'static RmTree = Box::leak(tree_b);
-    let golden_ref: &'static mut GoldenContext<'static> = Box::leak(golden);
     let tables_b_ref: &'static GrVramReservation = Box::leak(Box::new(
         golden_ref.reserve_child_buffer(IMAGE_BYTES as u64, PAGE as u64)?,
     ));
 
     let chid = slot_b.chid();
     let (route, reservation) =
-        reserve_route_for(session, bar0, &mut clock, chip, info_static, &mut channels, chid)?;
+        reserve_route_for(session, bar0, clock, chip, info_static, channels, chid)?;
     let geometry = route.ga104_geometry(bar0, chip)?;
     let chram = geometry.channel_ram + u32::from(chid) * 4;
-    let method_bytes = session.copy_fault_method_buffer_size(bar0, &mut clock, info_static)?;
-    let (dma, _rest) = ChildDma::reserve(runtime_dma, method_bytes)?;
+    let method_bytes = session.copy_fault_method_buffer_size(bar0, clock, info_static)?;
+    let (dma, rest) = ChildDma::reserve(runtime_dma, method_bytes)?;
     let commands = command_spans(&dma.command)?;
 
     let mut owner_ctx = Box::new(ChannelContextOwner::reserve(
@@ -891,12 +1017,12 @@ pub(super) fn try_open_v3_service(
     stage_pages(bar0, &image_b)?;
     let mut vas_b = Box::new(R535Vas::from_local_image(tree_b_ref, tables_b_ref, &image_b)?);
     unsafe {
-        vas_b.stage_with_pre_control(session, bar0, &mut clock, |bar0| {
+        vas_b.stage_with_pre_control(session, bar0, clock, |bar0| {
             image_b.verify_before_control(|address, page| read(bar0, &image_b, address, page))
         })?;
     }
     image_b.capture_after_control(|address, page| read(bar0, &image_b, address, page))?;
-    check_events(session, bar0, &mut clock)?;
+    check_events(session, bar0, clock)?;
     let vas_b_ref: &'static mut R535Vas<'static> = Box::leak(vas_b);
 
     unsafe { owner_ctx.accept_fresh_vas(tree_b_ref, vas_b_ref, dma.command, dma.channel, &commands)? };
@@ -905,25 +1031,25 @@ pub(super) fn try_open_v3_service(
     }
     let mut reply = None;
     unsafe {
-        owner_ctx.allocate_channel_fresh(session, bar0, &mut clock, &reservation, &route, &mut reply)?;
+        owner_ctx.allocate_channel_fresh(session, bar0, clock, &reservation, &route, &mut reply)?;
     }
     log_allocation_reply(LABEL, reply);
-    wait_child_quiet(session, bar0, &mut clock)?;
-    let bound = unsafe { owner_ctx.bind_channel_fresh(session, bar0, &mut clock)? };
-    wait_child_quiet(session, bar0, &mut clock)?;
-    let scheduled = unsafe { session.schedule_gr_channel(bar0, &mut clock, bound)? };
-    wait_child_quiet(session, bar0, &mut clock)?;
-    unsafe { owner_ctx.promote(session, bar0, &mut clock, rm_tree::FRESH_SUBDEVICE, scheduled)? };
-    wait_child_quiet(session, bar0, &mut clock)?;
+    wait_child_quiet(session, bar0, clock)?;
+    let bound = unsafe { owner_ctx.bind_channel_fresh(session, bar0, clock)? };
+    wait_child_quiet(session, bar0, clock)?;
+    let scheduled = unsafe { session.schedule_gr_channel(bar0, clock, bound)? };
+    wait_child_quiet(session, bar0, clock)?;
+    unsafe { owner_ctx.promote(session, bar0, clock, rm_tree::FRESH_SUBDEVICE, scheduled)? };
+    wait_child_quiet(session, bar0, clock)?;
     let promoted = owner_ctx
         .promoted_identity()
         .ok_or(Error::Gsp("program promotion missing"))?;
     let (_classes, _graphics) =
-        unsafe { session.alloc_queue_objects_with_3d(bar0, &mut clock, scheduled, promoted)? };
+        unsafe { session.alloc_queue_objects_with_3d(bar0, clock, scheduled, promoted)? };
     let object = unsafe {
-        session.alloc_compute_object(bar0, &mut clock, scheduled, promoted, COMPUTE_OBJECT)?
+        session.alloc_compute_object(bar0, clock, scheduled, promoted, COMPUTE_OBJECT)?
     };
-    wait_child_quiet(session, bar0, &mut clock)?;
+    wait_child_quiet(session, bar0, clock)?;
 
     let (get, put) = owner_ctx.observe_fresh_compute_userd(&reservation, &route, object)?;
     let before = bar0.read(chram);
@@ -935,42 +1061,23 @@ pub(super) fn try_open_v3_service(
     }
     let candidate = (route.runlist << 16) | u32::from(chid);
     let mut trace = rm::WorkSubmitTokenTrace::new(object.client(), object.channel());
-    let token = session.channel_work_submit_token_observed(bar0, &mut clock, &mut trace)?;
+    let token = session.channel_work_submit_token_observed(bar0, clock, &mut trace)?;
     if token != 0 && token != candidate {
         return Err(Error::Gsp("RM token differs from runlist/CHID"));
     }
-    wait_child_quiet(session, bar0, &mut clock)?;
+    wait_child_quiet(session, bar0, clock)?;
 
     let pt_pool_res = Box::leak(Box::new(golden_ref.reserve_child_buffer(128 * CHUNK, CHUNK)?));
     let pt_ext = pt_pool_res.extent();
     let pt_pool = PageTablePool::boxed(pt_ext.addr..pt_ext.end(), slot_b)?;
 
-    let prog_vram_res = match golden_ref.reserve_child_buffer(32768 * CHUNK, CHUNK) {
+    let prog_vram_res = match golden_ref.reserve_child_buffer(vram_chunks[0] * CHUNK, CHUNK) {
         Ok(r) => Box::leak(Box::new(r)),
-        Err(_) => Box::leak(Box::new(golden_ref.reserve_child_buffer(4096 * CHUNK, CHUNK)?)),
+        Err(_) => Box::leak(Box::new(golden_ref.reserve_child_buffer(vram_chunks[1] * CHUNK, CHUNK)?)),
     };
     let prog_vram_ext = prog_vram_res.extent();
     let prog_vram = ProgramVram::boxed(prog_vram_ext.addr..prog_vram_ext.end())?;
 
-    let nonstall_irq = (|| -> Option<super::nvk_v3_fixture::NonstallIrq> {
-        let lease = device::at_slot(n::SLOT)?;
-        if lease.vectors == 0 {
-            return None;
-        }
-        let table = session.interrupt_table(bar0, &mut clock, info_static).ok()?;
-        let route = table.graphics_nonstall().ok()?;
-        let _stale = route.prepare(bar0).ok()?;
-        let _ = device::irq_take();
-        route.arm(bar0);
-        if device::irq_unmask(n::SLOT, 0).is_err() {
-            route.quiesce(bar0);
-            return None;
-        }
-        Some(super::nvk_v3_fixture::NonstallIrq {
-            route,
-            bits: lease.bits(),
-        })
-    })();
 
     let owner_ctx_ref = Box::leak(owner_ctx);
     let res_ref = Box::leak(Box::new(reservation));
@@ -989,33 +1096,35 @@ pub(super) fn try_open_v3_service(
         tables,
         PROGRAM_ENGINES,
         Some(pt_pool),
-        nonstall_irq,
+        None,
     );
     service.attach_vram_pool(prog_vram, slot_b);
-    let _ = Box::leak(channels);
+    service.set_lane(index);
     let _ = Box::leak(Box::new(image_b));
 
     log!(
-        "{} phase=service_ready slot={} chid={} epoch={} engines={:#x} pt_vram={:#x}+{:#x} msi={}",
+        "{} phase=service_ready lane={} slot={} chid={} epoch={} engines={:#x} pt_vram={:#x}+{:#x} vram={:#x}+{:#x}",
         LABEL,
+        index,
         slot_b.index(),
         chid,
         epoch,
         PROGRAM_ENGINES,
         pt_ext.addr,
         pt_ext.size,
-        nonstall_irq.is_some() as u8
+        prog_vram_ext.addr,
+        prog_vram_ext.size
     );
 
     let client = object.client();
     let ch = object.channel();
     let obj = object.object();
-    Ok(Box::new(LiveNvkV3 {
+    let lane = Lane {
         service,
-        clock,
         client,
         channel: ch,
         object: obj,
         vas_attached: vas_b_ref.attached_identity() == Some((client, r535_vas::VAS_HANDLE)),
-    }))
+    };
+    Ok((lane, rest))
 }

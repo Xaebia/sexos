@@ -64,7 +64,9 @@ pub const BIND_PAGES: u64 = (LEGACY_BIND_END - LEGACY_BIND_START) / PAGE;
 /// Base of the pages grown from this service's arena (only arena pages can
 /// be lent to a program): 2 pages (ring + status) per context × MAX_CONTEXTS.
 static PAGES: AtomicU64 = AtomicU64::new(0);
-const ARENA_PAGES: u64 = 2 * MAX_CONTEXTS as u64;
+/// Service lanes (one program channel + VAS each) sharing this arena.
+pub(super) const MAX_LANES: usize = 4;
+const ARENA_PAGES: u64 = 2 * (MAX_CONTEXTS * MAX_LANES) as u64;
 
 fn arena_pages() -> Result<u64, u64> {
     let base = PAGES.load(Ordering::Relaxed);
@@ -153,6 +155,8 @@ pub(super) struct Service<'a> {
     ce2_clear: Option<Ce2ClearWindow>,
     /// Reference count of active client sessions holding GSP P0 perf boost.
     boost_clients: u32,
+    /// First arena context page of this lane (lane * MAX_CONTEXTS).
+    page_base: usize,
     /// Hotpath counters for rate-limiting serial logs.
     kick_count: u64,
     wait_done_count: u64,
@@ -160,6 +164,7 @@ pub(super) struct Service<'a> {
 
 struct ServiceRings<'s> {
     contexts: &'s [Option<Context>; MAX_CONTEXTS],
+    page_base: usize,
 }
 
 impl ServiceRings<'_> {
@@ -172,14 +177,14 @@ impl Rings for ServiceRings<'_> {
     fn tail(&self, slot: usize) -> u32 {
         let Some(k) = self.index_for_slot(slot) else { return 0 };
         // SAFETY: the page is this service's; the program writes it through its loan.
-        unsafe { addr_of!((*ring_page(k)).tail).read_volatile() }
+        unsafe { addr_of!((*ring_page(self.page_base + k)).tail).read_volatile() }
     }
 
     fn copy(&self, slot: usize, index: u32) -> Option<Op> {
         let k = self.index_for_slot(slot)?;
         let at = index as usize % ring::RECORDS;
         // SAFETY: one volatile copy; the record is checked only after it.
-        let record = unsafe { addr_of!((*ring_page(k)).records[at]).read_volatile() };
+        let record = unsafe { addr_of!((*ring_page(self.page_base + k)).records[at]).read_volatile() };
         Some(match record.request()? {
             ring::Request::Exec { va, bytes, no_prefetch } => Op::Exec { va, bytes, no_prefetch },
             ring::Request::Bind { va, object, offset, bytes, kind } => {
@@ -425,9 +430,23 @@ impl<'a> Service<'a> {
             vram: None,
             ce2_clear: None,
             boost_clients: 0,
+            page_base: 0,
             kick_count: 0,
             wait_done_count: 0,
         })
+    }
+
+    /// Gives this service the non-stall MSI (lane 0, armed after every lane opened).
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn attach_irq(&mut self, irq: Option<NonstallIrq>) {
+        self.irq = irq;
+    }
+
+    /// Put this service on arena lane `lane` (its own ring/status pages).
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn set_lane(&mut self, lane: usize) {
+        assert!(lane < MAX_LANES);
+        self.page_base = lane * MAX_CONTEXTS;
     }
 
     #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
@@ -497,7 +516,7 @@ impl<'a> Service<'a> {
     fn publish_status(&self) {
         for k in 0..MAX_CONTEXTS {
             let Some(c) = &self.contexts[k] else { continue };
-            let s = status_page(k);
+            let s = status_page(self.page_base + k);
             // SAFETY: the status page is written only here; the program's alias is read-only.
             unsafe {
                 addr_of_mut!((*s).head).write_volatile(self.queues.head(c.slot).unwrap_or(0));
@@ -508,7 +527,7 @@ impl<'a> Service<'a> {
         }
     }
 
-    fn client_idx(&self, caller: u32) -> Option<usize> {
+    pub(super) fn client_idx(&self, caller: u32) -> Option<usize> {
         self.clients.iter().position(|c| c.is_some_and(|c| c.pd == caller))
     }
 
@@ -747,10 +766,11 @@ impl<'a> Service<'a> {
         } else {
             self.channel.release_va_for(k).unwrap_or(0)
         };
-        let s = status_page(k);
+        let page = self.page_base + k;
+        let s = status_page(page);
         // SAFETY: two arena pages of this service; neither is lent to `caller` yet.
         unsafe {
-            (ring_page(k) as *mut u8).write_bytes(0, ring::PAGE);
+            (ring_page(page) as *mut u8).write_bytes(0, ring::PAGE);
             (s as *mut u8).write_bytes(0, ring::PAGE);
             addr_of_mut!((*s).magic).write_volatile(ring::MAGIC);
             addr_of_mut!((*s).version).write_volatile(ring::VERSION);
@@ -760,9 +780,9 @@ impl<'a> Service<'a> {
         }
         use sex_pdx::app_lifecycle as life;
         let lent = self.ensure_watch(caller).map_err(|e| ("watch", e)).and_then(|task| {
-            let ring_va = life::lend(caller, ring_page(k) as u64, true).map_err(|e| ("lend_ring", e))?;
+            let ring_va = life::lend(caller, ring_page(page) as u64, true).map_err(|e| ("lend_ring", e))?;
             let status_va =
-                life::lend(caller, status_page(k) as u64, false).map_err(|e| ("lend_status", e))?;
+                life::lend(caller, status_page(page) as u64, false).map_err(|e| ("lend_status", e))?;
             Ok((task, ring_va, status_va))
         });
         match lent {
@@ -1090,7 +1110,7 @@ impl<'a> Service<'a> {
             sealed,
             published: [false; MAX_CONTEXTS],
         };
-        let drained = self.queues.drain(slot, &ServiceRings { contexts: &self.contexts }, &mut gpu);
+        let drained = self.queues.drain(slot, &ServiceRings { contexts: &self.contexts, page_base: self.page_base }, &mut gpu);
         let mut any_published = false;
         for k in 0..MAX_CONTEXTS {
             if gpu.published[k] {
@@ -1104,7 +1124,7 @@ impl<'a> Service<'a> {
         for k in 0..MAX_CONTEXTS {
             let Some(c) = self.contexts[k] else { continue };
             if c.is_bind && c.slot != slot && c.owner_pd == caller_pd {
-                let _ = self.queues.drain(c.slot, &ServiceRings { contexts: &self.contexts }, &mut gpu);
+                let _ = self.queues.drain(c.slot, &ServiceRings { contexts: &self.contexts, page_base: self.page_base }, &mut gpu);
             }
         }
         self.kick_count = self.kick_count.wrapping_add(1);
