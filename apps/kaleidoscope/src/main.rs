@@ -144,114 +144,6 @@ struct Browser {
     ui_dirty:bool,
     ui_failed:bool,
     ui_retries:u8,
-    portal:alloc::boxed::Box<FilePortal>,
-}
-
-struct FilePortal {
-    seq: u32,
-    pending: bool,
-    pending_mode: Option<sex_pdx::file_chooser::ChooserMode>,
-    assembler: sex_pdx::file_chooser::PathChunkAssembler,
-    granted: Option<sex_pdx::file_chooser::CollarGrantToken>,
-}
-
-impl FilePortal {
-    fn new() -> Self {
-        Self {
-            seq: 0,
-            pending: false,
-            pending_mode: None,
-            assembler: sex_pdx::file_chooser::PathChunkAssembler::EMPTY,
-            granted: None,
-        }
-    }
-
-    fn request(&mut self, mode: sex_pdx::file_chooser::ChooserMode, caller_pd: u32, suggested: &[u8]) -> bool {
-        use sex_pdx::file_chooser::{pack_data_chunk, ChooserRequest, OP_FILE_CHOOSER, OP_FILE_CHOOSER_DATA};
-        if self.pending {
-            return false;
-        }
-        let next = self.seq.wrapping_add(1).max(1);
-        let Some(mut req) = ChooserRequest::new(next, caller_pd, mode) else {
-            return false;
-        };
-        if !suggested.is_empty() {
-            if let Some(updated) = req.with_suggested_name(suggested) {
-                req = updated;
-            }
-        }
-        if !suggested.is_empty() {
-            let total = req.suggested_name().len();
-            for (idx, chunk) in req.suggested_name().chunks(16).enumerate() {
-                let words = pack_data_chunk(next, idx as u8, total as u16, chunk);
-                if sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, OP_FILE_CHOOSER_DATA, words[0], words[1], words[2]).is_err() {
-                    return false;
-                }
-            }
-        }
-        let words = req.wire_open();
-        if sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, OP_FILE_CHOOSER, words[0], words[1], words[2]).is_ok() {
-            self.seq = next;
-            self.pending = true;
-            self.pending_mode = Some(mode);
-            self.assembler.reset(next, 0);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn cancel(&mut self, caller_pd: u32) {
-        if self.pending {
-            let _ = sex_pdx::pdx_call_checked(
-                sex_pdx::SLOT_SHELL,
-                sex_pdx::file_chooser::OP_FILE_CHOOSER_CANCEL,
-                self.seq as u64,
-                caller_pd as u64,
-                0,
-            );
-            self.pending = false;
-            self.pending_mode = None;
-        }
-    }
-
-    fn receive(&mut self, req: &sex_pdx::PdxMessage, caller_pd: u32) -> Option<(sex_pdx::file_chooser::ChooserMode, sex_pdx::file_chooser::CollarGrantToken)> {
-        use sex_pdx::file_chooser::{
-            validate_grant_access, ChooserReply, ChooserStatus, CollarGrantToken,
-            OP_FILE_CHOOSER_DATA, OP_FILE_CHOOSER_REPLY,
-        };
-        if req.caller_pd != 3 {
-            return None;
-        }
-        if req.type_id == OP_FILE_CHOOSER_DATA {
-            let _ = self.assembler.push([req.arg0, req.arg1, req.arg2]);
-            return None;
-        }
-        if req.type_id != OP_FILE_CHOOSER_REPLY {
-            return None;
-        }
-        let (seq, mode, status, _count, target_pd, _epoch) =
-            ChooserReply::decode_summary([req.arg0, req.arg1, req.arg2])?;
-        if !self.pending || seq != self.seq || target_pd != caller_pd {
-            return None;
-        }
-        self.pending = false;
-        let expected_mode = self.pending_mode.take();
-        if status != ChooserStatus::Granted || expected_mode != Some(mode) {
-            return None;
-        }
-        let len = self.assembler.total_len as usize;
-        if len == 0 || len > self.assembler.buf.len() {
-            return None;
-        }
-        let path = &self.assembler.buf[..len];
-        let grant = CollarGrantToken::new(path, seq as u64, mode.is_save(), false)?;
-        if !validate_grant_access(&grant, grant.path_bytes(), mode.is_save()) {
-            return None;
-        }
-        self.granted = Some(grant);
-        Some((mode, grant))
-    }
 }
 
 /// The Browser state is built once on the BOOT main task's 64 KiB stack and
@@ -370,16 +262,6 @@ impl Browser {
         self.sync_selection();
         if key.code==0x01&&unsafe{CLIPBOARD.pending()}{unsafe{CLIPBOARD.cancel(sex_pdx::get_ticks());}return}
         if key.control {
-            if key.code==0x18 {
-                let ok = self.portal.request(sex_pdx::file_chooser::ChooserMode::OpenFile, self.identity.target_pd, b"page.html");
-                sex_pdx::serial_record!("[browser.portal.open.intent] accepted={}", ok as u8);
-                return;
-            }
-            if key.code==0x1F {
-                let ok = self.portal.request(sex_pdx::file_chooser::ChooserMode::SaveFile, self.identity.target_pd, b"web-note.txt");
-                sex_pdx::serial_record!("[browser.portal.save.intent] accepted={}", ok as u8);
-                return;
-            }
             if self.visible_reader()&&key.code==0x1e {if let Some(s)=self.selection.snapshot(){let _=self.selection.select_all(s.source());}}
             // Clipboard chords arrive as Shell-issued interactions. Unknown
             // Ctrl chords are consumed instead of invoking plain-C Cancel.
@@ -817,7 +699,7 @@ impl Browser {
             importer:document_import::Client::new(),import_source:None,import_editor:import_view::Editor::new(),import_status:import_view::Status::NoDocument,import_panel:false,import_ticket:0,import_viewport:(0,0),workspace:sex_pdx::document_view::WorkspaceRefresh::new(identity.target_pd,identity.task_id),files_pending:false,
             live_text,live_len,probe:network_probe::Probe::new(),probe_view:network_probe::View::Pending,
             dns:dns_probe::Client::new(),dns_view:dns_probe::View::Idle,seed:entropy_probe::Client::new(),seed_view:entropy_probe::View::Idle,clock:clock_probe::Client::new(),clock_view:clock_probe::View::Idle,clock_panel:false,trust:trust_probe::Client::new(),trust_view:trust_probe::View::Idle,tls:tls_probe::Probe::new(),tls_view:tls_probe::View::Idle,tls_panel:false,exchange:{let mut e=tls_exchange::Client::new();e.set_page_text(page_text);e},peer_view:tls_exchange::View::Idle,peer_panel:false,peer_generation:0,peer_sequence:0,peer_ticket_logged:0,http:http_probe::Client::new(),http_view:http_probe::View::Idle,
-            intent:None,app_turn:0,resources_last:None,navigation:http_navigation::Navigation::new(),preview,ui:unsafe{let ui=&mut *core::ptr::addr_of_mut!(BROWSER_UI);ui.bind_atomic(surface);if let Ok(region)=sex_pdx::text_region_client(){ui.use_region(region);}ui},ui_last:unsafe{&mut *core::ptr::addr_of_mut!(BROWSER_UI_LAST)},ui_last_len:0,ui_metadata:None,ui_dirty:true,ui_failed:false,ui_retries:0,portal:alloc::boxed::Box::new(FilePortal::new()) }
+            intent:None,app_turn:0,resources_last:None,navigation:http_navigation::Navigation::new(),preview,ui:unsafe{let ui=&mut *core::ptr::addr_of_mut!(BROWSER_UI);ui.bind_atomic(surface);if let Ok(region)=sex_pdx::text_region_client(){ui.use_region(region);}ui},ui_last:unsafe{&mut *core::ptr::addr_of_mut!(BROWSER_UI_LAST)},ui_last_len:0,ui_metadata:None,ui_dirty:true,ui_failed:false,ui_retries:0 }
 
     }
 
@@ -828,7 +710,7 @@ impl Browser {
         self.web.step(sex_pdx::get_ticks(),|html,out|html_text::convert(html,out));
         if was_busy&&!self.web.busy(){self.reader.clear();}
         if core::mem::take(&mut self.web.dirty){self.ui_dirty=true;}
-        let pending=self.web.busy()||self.clipboard_progress()||self.image.pending()||self.bitmap.pending()||self.importer.busy()||self.workspace.pending()||self.files_pending||self.portal.pending||self.viewport_ready||self.probe.busy()||self.dns.busy()||self.http.busy()||self.seed.busy()||self.clock.busy()||self.trust.busy()||self.tls.polling()||self.exchange.busy()||self.ui.pending()||(self.ui_dirty&&!self.ui_failed)||self.intent.is_some();
+        let pending=self.web.busy()||self.clipboard_progress()||self.image.pending()||self.bitmap.pending()||self.importer.busy()||self.workspace.pending()||self.files_pending||self.viewport_ready||self.probe.busy()||self.dns.busy()||self.http.busy()||self.seed.busy()||self.clock.busy()||self.trust.busy()||self.tls.polling()||self.exchange.busy()||self.ui.pending()||(self.ui_dirty&&!self.ui_failed)||self.intent.is_some();
         let message=if pending{sex_pdx::pdx_try_listen_raw(0)}else{Some(sex_pdx::pdx_listen_raw(0))};
         if let Some(req)=message{
             if req.caller_pd==3&&req.caller_task==3&&(sex_pdx::app_lifecycle::close_requested(req.type_id,req.caller_pd,[req.arg0,req.arg1,req.arg2],self.identity.target_pd,self.identity.task_id)
@@ -856,7 +738,7 @@ impl Browser {
                 sex_pdx::serial_record!("[browser.asset.closed] pending={} terminal=1 owned_storage=erased",asset_pending as u8);
                 unsafe{CLIPBOARD.close();}self.selection.clear();self.selection_body=None;self.ui_last_selection=(0,0);
                 sex_pdx::serial_record!("[browser.clipboard.closed] target={} task={} owned_scratch=erased terminal=1",self.identity.target_pd,self.identity.task_id);
-                self.navigation.cancel();self.http.cancel();self.portal.cancel(self.identity.target_pd);self.reader.clear();self.reading=false;self.ui.cancel();self.ui_last.fill(0);self.ui_metadata=None;self.intent=None;self.resources("close",true);sex_pdx::task_finish(0);
+                self.navigation.cancel();self.http.cancel();self.reader.clear();self.reading=false;self.ui.cancel();self.ui_last.fill(0);self.ui_metadata=None;self.intent=None;self.resources("close",true);sex_pdx::task_finish(0);
             }
             if req.type_id==sex_pdx::document_view::OP{
                 if let Some(n)=sex_pdx::document_view::Notice::decode(req.caller_pd,self.identity.target_pd,self.identity.task_id,[req.arg0,req.arg1,req.arg2],self.viewport_sequence){
@@ -918,44 +800,6 @@ impl Browser {
                         sex_pdx::serial_record!("[browser.tls.applied] target={} task={} surface={} viewport={} bytes={} hash={} cols={} rows={} state_code={} complete={} sequence={} positive_ack=1 pixels=unconfirmed",self.identity.target_pd,self.identity.task_id,self.identity.surface_id,r.metadata.first,r.bytes,r.metadata.count,(r.metadata.selected>>30)&63,r.metadata.rows,(r.metadata.selected>>26)&7,(r.metadata.selected>>29)&1,a.sequence);
                     }
                     sex_pdx::serial_record!("[browser.view.applied] bytes={} http={} body_bytes={} pixels=unconfirmed",r.bytes,r.metadata.selected,if r.metadata.selected&((1<<24)|(1<<20)|1024|browser_view::TLS_TAG)!=0{0}else{r.metadata.count});
-                }
-            }
-            if let Some((mode, grant)) = self.portal.receive(&req, self.identity.target_pd) {
-                let path = core::str::from_utf8(grant.as_bytes()).unwrap_or("@/");
-                sex_pdx::serial_record!("[browser.portal.granted] mode={:?} path={} writable={}", mode, path, grant.writable as u8);
-                if mode == sex_pdx::file_chooser::ChooserMode::SaveFile {
-                    if let Some(base) = grant.path_bytes().rsplit(|&b| b == b'/').next() {
-                        if !base.is_empty() && !self.importer.busy() {
-                            if self.import_source.is_none() {
-                                if let Some(body) = self.exchange.take_document_for_import() {
-                                    self.import_ticket = self.exchange.ticket();
-                                    self.import_source = Some(body);
-                                }
-                            }
-                            if let Some(body) = self.import_source.take() {
-                                if sex_pdx::text_encoding::valid_text(body.as_bytes()) {
-                                    let mut name = [0u8; 16];
-                                    let n = base.len().min(16);
-                                    name[..n].copy_from_slice(&base[..n]);
-                                    self.show_import_panel();
-                                    let accepted = match self.importer.start(body, name, sex_pdx::get_ticks()) {
-                                        Ok(()) => true,
-                                        Err(body) => { self.import_source = Some(body); false }
-                                    };
-                                    self.import_status = if accepted { import_view::Status::Saving } else { import_view::Status::Unavailable };
-                                } else {
-                                    self.import_source = Some(body);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let bytes = grant.as_bytes();
-                    let n = bytes.len().min(self.live_text.len());
-                    self.live_text.fill(0);
-                    self.live_text[..n].copy_from_slice(&bytes[..n]);
-                    self.live_len = n;
-                    self.ui_dirty = true;
                 }
             }
             if sex_pdx::clipboard::response_opcode(req.type_id){unsafe{CLIPBOARD.receive(sex_pdx::clipboard::Subject{pd:req.caller_pd,task:req.caller_task},req.type_id,[req.arg0,req.arg1,req.arg2],sex_pdx::get_ticks());}}
