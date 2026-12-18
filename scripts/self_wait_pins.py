@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:4d14fb9c83a811b26ec54b9bf8dbc17bb95fa45d2fb2df446283b65037c5de80'),  # program_pool module line and a compile-time check that its call number equals app_lifecycle::SYS_INFO; no wait added or changed, 2026-12-18
+
     ('observer', 'crates/sex-pdx/src/app_catalog.rs', '3079d8432443bcd46212ae535e4fe5a83a13e06e435e6b170faceff6d58b3fcd'),  # program rows 17-32 (no observer change), 2026-12-08
     ('timed', 'servers/sexnet/src/main.rs', 'de269b5bf9c9d256bc0151f41bb288f7a4a0b9086ba1af9a373e518b7e525101'),  # L13 merge: master's x9_dma_fast mod plus our mod hw_trace; no wait changed, 2026-12-12
 

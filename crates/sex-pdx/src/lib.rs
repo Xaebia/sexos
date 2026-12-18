@@ -42,6 +42,8 @@ pub mod spindle_view;
 pub mod spindle_status;
 pub mod history_recovery;
 pub mod program_image;
+pub mod program_pool;
+const _: () = assert!(program_pool::SYS == app_lifecycle::SYS_INFO);
 pub mod wav;
 pub use memory_region::MemoryRegionInfo;
 
