@@ -87,6 +87,9 @@ struct Domain {
 
 impl Domain {
     fn full(&self) -> bool { self.loans.len() >= if self.large.is_some() { abi::LARGE_LOANS } else { abi::MAX_LOANS } }
+    fn take(&mut self, large: bool, pages: u64) -> Option<u64> {
+        if large { self.large.as_mut()?.take(pages) } else { self.window.take(pages) }
+    }
     fn give(&mut self, address: u64, pages: u64) {
         match &mut self.large { Some(w) if w.contains(address) => w.give(address, pages), _ => self.window.give(address, pages) };
     }
@@ -824,6 +827,9 @@ pub fn call(pd: &crate::capability::ProtectionDomain, op: u64, a: u64, b: u64, c
 fn lend(s: &mut State, i: usize, pd: &crate::capability::ProtectionDomain, slot: u64, offset: u64, length: u64, access: u64) -> [u64; 5] {
     use sex_pdx::memory_region as m;
     let deny = [abi::DENIED, 0, 0, 0, 0];
+    // DEVICE_LARGE: a large-window service puts the loan in that window (its own choice).
+    let large = access & abi::DEVICE_LARGE != 0;
+    let access = access & !abi::DEVICE_LARGE;
     if access == 0 || access & !(abi::DEVICE_READ | abi::DEVICE_WRITE) != 0 { return deny; }
     if offset % PAGE != 0 || length % PAGE != 0 || length == 0 || length > abi::WINDOW_BYTES { return deny; }
     let Some(slot) = crate::capability_slot::decode_capability_slot(slot) else { return deny };
@@ -843,12 +849,12 @@ fn lend(s: &mut State, i: usize, pd: &crate::capability::ProtectionDomain, slot:
         frames.push(pte & 0x000f_ffff_ffff_f000);
     }
     let dom = &mut s.domains[i];
-    let Some(address) = dom.window.take(pages) else { return [abi::EXHAUSTED, 0, 0, 0, 0] };
+    let Some(address) = dom.take(large, pages) else { return [abi::EXHAUSTED, 0, 0, 0, 0] };
     let r = (if access & abi::DEVICE_READ != 0 { READ } else { 0 }) | (if access & abi::DEVICE_WRITE != 0 { WRITE } else { 0 });
     for (n, frame) in frames.iter().enumerate() {
         if dom.table.map(&mut s.frames, address + n as u64 * PAGE, *frame, r, false).is_err() {
             for undo in 0..n as u64 { dom.table.unmap(&mut s.frames, address + undo * PAGE); }
-            dom.window.give(address, pages);
+            dom.give(address, pages);
             return deny;
         }
     }

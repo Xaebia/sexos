@@ -63,6 +63,11 @@ pub const VTD_DRAIN_AND_CHECK: u64 = 1;
 
 /// The device may read the memory (the service sends it data).
 pub const DEVICE_READ: u64 = 1;
+/// OP_LEND only, with DEVICE_READ and/or DEVICE_WRITE: the loan goes into the caller's
+/// large window (`LARGE_PDS` only, else `DENIED`). For loans that stay out while the
+/// service works, such as the GPU service's view of Display's frames; the ordinary
+/// window then stays empty for `OP_VTD_FAULT_COUNTS`. Returned with OP_RETURN as usual.
+pub const DEVICE_LARGE: u64 = 4;
 /// The device may write the memory (the service receives data). Needs the
 /// region's WRITE right.
 pub const DEVICE_WRITE: u64 = 2;

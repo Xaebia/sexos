@@ -34,6 +34,7 @@ members = [
     "apps/nvkpin",
     "crates/organza",
     "apps/organza-check",
+    "apps/bobbinrun",
     "apps/jot",
     "apps/term",
     "apps/files",

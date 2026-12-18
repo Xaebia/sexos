@@ -41,7 +41,7 @@ impl Platform for Kernel {
     }
     fn catalog(&mut self, target: u32) -> Option<Subject> {
         let row = catalog::by_target(target).filter(|row| row.app == catalog::App::Program)?;
-        let c = life::catalog(row.lifecycle_slot).ok()?;
+        let c = life::catalog(sex_pdx::program_rows::holder_slot(sex_pdx::program_pool::Holder::Bell, row)).ok()?;
         c.is_subject(row.target, row.surface, 3).then_some(Subject {
             pd: c.target_pd,
             task: c.task_id,

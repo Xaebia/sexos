@@ -25,6 +25,7 @@ pub const SLOT_BELL:u64=12;
 pub fn pdx_call(_:u64,_:u64,_:u64,_:u64,_:u64)->(u64,u64){unreachable!("display never posts")}
 #[path="../servers/sexdisplay/src/glyphs.rs"]mod glyphs;
 #[path="../crates/sex-pdx/src/pixel_region.rs"]pub mod pixel_region;
+#[path="../crates/sex-pdx/src/program_pool.rs"] #[allow(dead_code)] pub mod program_pool;
 #[path="../crates/sex-pdx/src/spindle_view.rs"]pub mod spindle_view;
 #[path="../crates/sex-pdx/src/app_catalog.rs"] #[allow(dead_code)] mod app_catalog;
 #[path="../servers/sexdisplay/src/surface_lifecycle.rs"] mod surface_lifecycle;
