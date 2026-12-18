@@ -107,8 +107,8 @@ index f7a4b50..ccd7ba6 100644
 +
 +  # Not built by default. The link check proves the archive links into a
 +  # SexOS program with no GPU service; device is Stage N1, compute is Stage N2,
-+  # draw is Stage N3 (3D C797 triangle), and window is Stage N4 (live Silk Shell).
-+  foreach check : ['link', 'device', 'compute', 'draw', 'window']
++  # draw is Stage N3 (3D C797 triangle), window is Stage N4 (live Silk Shell), scene is a heavier 3D run.
++  foreach check : ['link', 'device', 'compute', 'draw', 'window', 'scene']
 +    executable(
 +      'nvk_sexos_' + check + '_check',
 +      ['nvkmd/sexos/sexos_nvk_' + check + '_check.c'],
