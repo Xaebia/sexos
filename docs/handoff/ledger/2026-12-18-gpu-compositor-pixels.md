@@ -33,3 +33,12 @@ Display offers again.
 Added the same day: Display's route to the GPU service for the compositor's calls,
 `display_frames::GPU_ROUTE_SLOT` (91), as one row of `boot_routes::LATE` (optional, never
 replaces a capability). No kernel code; the GPU service checks the sender.
+
+## Added 2026-12-18 18:55Z: OP_LEND flag DEVICE_LARGE (ABI addition, named)
+
+x17 v512 showed that the GPU service's loan of Display's frame spans (GPU_SLOT, 16.6 MB at
+1080p) landed in its ordinary 128 MiB window, and `OP_VTD_FAULT_COUNTS` answers
+`VTD_ACTIVE_LOANS` while that window has pages out, so every NVK kick failed afterwards.
+`dma_lend::DEVICE_LARGE = 4` in OP_LEND's access word puts the loan in the caller's large
+window (only a `LARGE_PDS` domain has one; others get `EXHAUSTED`). Rights, checks, the
+loan record and OP_RETURN are unchanged. Not booted yet with the flag in use.
