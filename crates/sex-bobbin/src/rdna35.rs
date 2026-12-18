@@ -21,7 +21,8 @@ use crate::gfx1151::{
 };
 use crate::spirv::{
     builtin, deco, op, storage, Error, Module, EXEC_MODEL_GL_COMPUTE, EXEC_MODE_LOCAL_SIZE,
-    GLSL_COS, GLSL_EXP, GLSL_FMA, GLSL_FMAX, GLSL_INVERSE_SQRT, GLSL_SIN, GLSL_UNPACK_HALF_2X16,
+    GLSL_COS, GLSL_EXP, GLSL_FMA, GLSL_FMAX, GLSL_FMIN, GLSL_INVERSE_SQRT, GLSL_SIN,
+    GLSL_UNPACK_HALF_2X16,
 };
 
 const ALL: u32 = u32::MAX;
@@ -67,6 +68,7 @@ enum Val {
     S(VS),
     K(u32),
     Cond(VS),
+    BoolConst(bool),
     BufPtr { binding: u32, index: Opnd, stride: u32, offset: u32 },
     PushPtr { offset: u32 },
     BuiltinPtr { kind: u32 },
@@ -144,6 +146,8 @@ enum CtrlFrame {
 struct Lower {
     tys: BTreeMap<u32, Ty>,
     consts: BTreeMap<u32, u32>,
+    bool_consts: BTreeMap<u32, bool>,
+    const_composites: BTreeMap<u32, Vec<u32>>,
     decos: BTreeMap<u32, Decos>,
     member_offsets: BTreeMap<(u32, u32), u32>,
     vars: BTreeMap<u32, (u32, u32)>,
@@ -210,7 +214,29 @@ impl Lower {
         if let Some(&k) = self.consts.get(&id) {
             return Ok(Val::K(k));
         }
+        if let Some(&b) = self.bool_consts.get(&id) {
+            return Ok(Val::BoolConst(b));
+        }
+        if let Some(elems) = self.const_composites.get(&id) {
+            if elems.len() <= 4 {
+                return Err(Error::Shape("constant composite needs materialization"));
+            }
+        }
         self.vals.get(&id).copied().ok_or(Error::BadId(id))
+    }
+
+    fn get_or_materialize(&mut self, id: u32) -> Result<Val, Error> {
+        if let Some(elems) = self.const_composites.get(&id).cloned() {
+            if elems.len() <= 4 {
+                let mut r = [VV(0); 4];
+                for (k, &eid) in elems.iter().enumerate() {
+                    let ev = self.get(eid)?;
+                    r[k] = self.to_v(ev)?;
+                }
+                return Ok(Val::Vec { n: elems.len() as u8, r });
+            }
+        }
+        self.get(id)
     }
 
     fn scalar32(&self, ty: u32) -> Result<(), Error> {
@@ -237,6 +263,22 @@ impl Lower {
                 self.emit(VInstr::Vop1 { op: Vop1Op::Mov, d, s0: VSrc::Imm(k) });
                 Ok(d)
             }
+            Val::BoolConst(b) => {
+                let d = self.new_vv(1);
+                self.emit(VInstr::Vop1 { op: Vop1Op::Mov, d, s0: VSrc::Imm(b as u32) });
+                Ok(d)
+            }
+            Val::Cond(s) => {
+                let d = self.new_vv(1);
+                self.emit(VInstr::Vop2 {
+                    op: Vop2Op::CndMaskB32,
+                    d,
+                    s0: VSrc::Imm(0),
+                    s1: VSrc::Imm(1),
+                    s2: Some(VSrc::S(s)),
+                });
+                Ok(d)
+            }
             _ => Err(Error::Shape("value is not a 32-bit scalar")),
         }
     }
@@ -246,6 +288,7 @@ impl Lower {
             Val::V(vv) => Ok(VSrc::V(vv)),
             Val::S(s) => Ok(VSrc::S(s)),
             Val::K(k) => Ok(VSrc::Imm(k)),
+            Val::BoolConst(b) => Ok(VSrc::Imm(b as u32)),
             _ => Err(Error::Shape("value is not a 32-bit scalar")),
         }
     }
@@ -253,6 +296,30 @@ impl Lower {
     fn to_cond(&mut self, v: Val) -> Result<VS, Error> {
         match v {
             Val::Cond(s) => Ok(s),
+            Val::BoolConst(b) => {
+                let d = self.new_vs();
+                self.emit(VInstr::Sop1 {
+                    op: Sop1Op::MovB32,
+                    d,
+                    s0: VSrc::Imm(if b { u32::MAX } else { 0 }),
+                });
+                Ok(d)
+            }
+            Val::K(k) => {
+                let d = self.new_vs();
+                self.emit(VInstr::Sop1 {
+                    op: Sop1Op::MovB32,
+                    d,
+                    s0: VSrc::Imm(if k != 0 { u32::MAX } else { 0 }),
+                });
+                Ok(d)
+            }
+            Val::V(_) | Val::S(_) => {
+                let d = self.new_vs();
+                let s0 = self.to_vsrc(v)?;
+                self.emit(VInstr::VCmp { cmp: Cmp::Ne, signed: false, float: false, d, s0, s1: VSrc::Imm(0) });
+                Ok(d)
+            }
             _ => Err(Error::Shape("expected boolean condition")),
         }
     }
@@ -732,7 +799,11 @@ fn compare(l: &mut Lower, opc: u16, x: Val, y: Val) -> Result<Val, Error> {
         op::U_GREATER_THAN_EQUAL => (Cmp::Ge, false, false),
         op::S_GREATER_THAN_EQUAL => (Cmp::Ge, true, false),
         op::F_ORD_LESS_THAN => (Cmp::Lt, false, true),
+        op::F_ORD_EQUAL => (Cmp::Eq, false, true),
+        op::F_ORD_LESS_THAN_EQUAL => (Cmp::Le, false, true),
         op::F_ORD_GREATER_THAN => (Cmp::Gt, false, true),
+        op::F_ORD_NOT_EQUAL => (Cmp::Ne, false, true),
+        op::F_ORD_GREATER_THAN_EQUAL => (Cmp::Ge, false, true),
         _ => return Err(Error::Unsupported(opc)),
     };
     let d = l.new_vs();
@@ -854,10 +925,40 @@ fn block_is_only_return(body: &[(u16, Vec<u32>)], label: u32) -> bool {
     matches!(body.get(pos + 1), Some((op::RETURN, _)))
 }
 
+fn emit_phi_copies_rdna(
+    l: &mut Lower,
+    copies: &[(u32, u32, u32)],
+    phi_slots: &BTreeMap<u32, Val>,
+) -> Result<(), Error> {
+    let mut vals = Vec::with_capacity(copies.len());
+    for &(phi_id, val_id, _) in copies {
+        let Some(&dst) = phi_slots.get(&phi_id) else { continue };
+        let src = l.get_or_materialize(val_id)?;
+        vals.push((dst, src));
+    }
+    for (dst, src) in vals {
+        match (dst, src) {
+            (Val::V(d), other) => {
+                let s0 = l.to_vsrc(other)?;
+                l.emit(VInstr::Vop1 { op: Vop1Op::Mov, d, s0 });
+            }
+            (Val::Vec { n, r: dr }, Val::Vec { r: sr, .. }) => {
+                for k in 0..n as usize {
+                    l.emit(VInstr::Vop1 { op: Vop1Op::Mov, d: dr[k], s0: VSrc::V(sr[k]) });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool) -> Result<Option<Val>, Error> {
     let order: Vec<u32> = body.iter().filter(|(o, _)| *o == op::LABEL).filter_map(|(_, a)| a.first().copied()).collect();
     let mut headers: BTreeMap<u32, u32> = BTreeMap::new();
     let mut cur_label = 0u32;
+    let mut phi_in: BTreeMap<(u32, u32), Vec<(u32, u32, u32)>> = BTreeMap::new();
+    let mut phi_slots: BTreeMap<u32, Val> = BTreeMap::new();
     for (o, a) in body {
         match *o {
             op::LABEL => cur_label = a.first().copied().unwrap_or(0),
@@ -865,6 +966,23 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 let merge = a.first().copied().ok_or(Error::Truncated)?;
                 headers.insert(cur_label, merge);
                 l.loop_headers.insert(cur_label, merge);
+            }
+            op::PHI if a.len() >= 2 => {
+                let (ty, id) = (a[0], a[1]);
+                let slot = if let Some(Ty::Vector { n }) = l.tys.get(&ty).cloned() {
+                    let mut r = [VV(0); 4];
+                    for k in 0..(n as usize).min(4) {
+                        r[k] = l.new_vv(1);
+                    }
+                    Val::Vec { n: n as u8, r }
+                } else {
+                    Val::V(l.new_vv(1))
+                };
+                phi_slots.insert(id, slot);
+                l.vals.insert(id, slot);
+                for pair in a[2..].chunks_exact(2) {
+                    phi_in.entry((pair[1], cur_label)).or_default().push((id, pair[0], ty));
+                }
             }
             _ => {}
         }
@@ -893,6 +1011,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
     }
 
     let mut block = 0usize;
+    let mut cur_blk_lbl = 0u32;
     let mut first_label = true;
     for &(at, unrolled) in &seq {
         let (opc, a) = &body[at];
@@ -902,6 +1021,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
         if unrolled {
             match opc {
                 op::LABEL => {
+                    cur_blk_lbl = a.first().copied().unwrap_or(0);
                     block = label_no[at];
                     continue;
                 }
@@ -912,6 +1032,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
         match opc {
             op::LABEL => {
                 let id = arg(0)?;
+                cur_blk_lbl = id;
                 block = label_no[at];
                 if first_label {
                     first_label = false;
@@ -985,11 +1106,21 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
             op::SELECTION_MERGE => {
                 l.pending_merge = Some(arg(0)?);
             }
+            op::PHI => {}
             op::BRANCH_CONDITIONAL => {
                 let cond_v = l.get(arg(0)?)?;
                 let cond = l.to_cond(cond_v)?;
                 let (t, f) = (arg(1)?, arg(2)?);
                 if let Some(merge) = l.pending_merge.take() {
+                    if t == merge {
+                        if let Some(copies) = phi_in.get(&(cur_blk_lbl, merge)) {
+                            emit_phi_copies_rdna(l, copies, &phi_slots)?;
+                        }
+                    } else if f == merge {
+                        if let Some(copies) = phi_in.get(&(cur_blk_lbl, merge)) {
+                            emit_phi_copies_rdna(l, copies, &phi_slots)?;
+                        }
+                    }
                     if t != merge && f == merge && l.ctrl.is_empty() && block_is_only_return(body, t) {
                         // Top-level `if (cond) return;` -> mask returning lanes out of EXEC.
                         l.emit(VInstr::Sop2 {
@@ -1089,6 +1220,9 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
             }
             op::BRANCH => {
                 let target = arg(0)?;
+                if let Some(copies) = phi_in.get(&(cur_blk_lbl, target)) {
+                    emit_phi_copies_rdna(l, copies, &phi_slots)?;
+                }
                 // Selection arm ends with `OpBranch merge`; fall through into else/merge.
                 let is_sel_end = matches!(l.ctrl.last(), Some(CtrlFrame::Selection { merge, .. }) if *merge == target);
                 if !is_sel_end && Some(target) != next {
@@ -1135,6 +1269,39 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
             op::CONTROL_BARRIER => {
                 l.emit(VInstr::Barrier);
                 l.barriers = 1;
+            }
+            op::GROUP_NON_UNIFORM_ELECT => {
+                let d = l.new_vs();
+                let lane = l.new_vv(1);
+                l.emit(VInstr::VMbcntLo { d: lane });
+                l.emit(VInstr::VCmp { cmp: Cmp::Eq, signed: false, float: false, d, s0: VSrc::V(lane), s1: VSrc::Imm(0) });
+                l.vals.insert(arg(1)?, Val::Cond(d));
+            }
+            op::GROUP_NON_UNIFORM_ALL | op::GROUP_NON_UNIFORM_ANY => {
+                let cv = l.get(arg(3)?)?;
+                let cond = l.to_cond(cv)?;
+                let masked = l.new_vs();
+                l.emit(VInstr::Sop2 {
+                    op: Sop2Op::AndB32,
+                    d: masked,
+                    s0: VSrc::S(cond),
+                    s1: VSrc::S(VS::Phys(SReg::EXEC_LO)),
+                });
+                let res = l.new_vs();
+                if opc == op::GROUP_NON_UNIFORM_ALL {
+                    // All active lanes true iff (cond & exec) == exec -> check via xor == 0
+                    let diff = l.new_vs();
+                    l.emit(VInstr::Sop2 {
+                        op: Sop2Op::XorB32,
+                        d: diff,
+                        s0: VSrc::S(masked),
+                        s1: VSrc::S(VS::Phys(SReg::EXEC_LO)),
+                    });
+                    l.emit(VInstr::VCmp { cmp: Cmp::Eq, signed: false, float: false, d: res, s0: VSrc::S(diff), s1: VSrc::Imm(0) });
+                } else {
+                    l.emit(VInstr::VCmp { cmp: Cmp::Ne, signed: false, float: false, d: res, s0: VSrc::S(masked), s1: VSrc::Imm(0) });
+                }
+                l.vals.insert(arg(1)?, Val::Cond(res));
             }
             op::GROUP_NON_UNIFORM_F_ADD => {
                 let (scope, group) = (l.consts.get(&arg(2)?).copied(), arg(3)?);
@@ -1291,12 +1458,130 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
             }
             op::COMPOSITE_EXTRACT => {
                 let (id, comp, k) = (arg(1)?, arg(2)?, arg(3)?);
-                let v = match l.get(comp)? {
+                let v = match l.get_or_materialize(comp)? {
                     Val::BuiltinVec { kind } => l.builtin_comp(kind, k)?,
                     Val::Vec { n, r } if k < n as u32 => Val::V(r[k as usize]),
                     _ => return Err(Error::Shape("composite extract")),
                 };
                 l.vals.insert(id, v);
+            }
+            op::COMPOSITE_CONSTRUCT => {
+                let id = arg(1)?;
+                let comps = &a[2..];
+                let mut r = [VV(0); 4];
+                for (k, &cid) in comps.iter().take(4).enumerate() {
+                    let cv = l.get_or_materialize(cid)?;
+                    r[k] = l.to_v(cv)?;
+                }
+                l.vals.insert(id, Val::Vec { n: comps.len().min(4) as u8, r });
+            }
+            op::VECTOR_SHUFFLE => {
+                let (id, v1_id, v2_id) = (arg(1)?, arg(2)?, arg(3)?);
+                let (n1, r1) = match l.get_or_materialize(v1_id)? {
+                    Val::Vec { n, r } => (n, r),
+                    _ => return Err(Error::Shape("VectorShuffle operand")),
+                };
+                let (_, r2) = match l.get_or_materialize(v2_id)? {
+                    Val::Vec { n, r } => (n, r),
+                    _ => return Err(Error::Shape("VectorShuffle operand")),
+                };
+                let mut out = [VV(0); 4];
+                let comps = &a[4..];
+                for (k, &idx) in comps.iter().take(4).enumerate() {
+                    out[k] = if idx == u32::MAX {
+                        l.new_vv(1)
+                    } else if (idx as u8) < n1 {
+                        r1[idx as usize]
+                    } else {
+                        r2[idx as usize - n1 as usize]
+                    };
+                }
+                l.vals.insert(id, Val::Vec { n: comps.len().min(4) as u8, r: out });
+            }
+            op::VECTOR_EXTRACT_DYNAMIC => {
+                let (id, vec_id, idx_id) = (arg(1)?, arg(2)?, arg(3)?);
+                let (n, r) = match l.get_or_materialize(vec_id)? {
+                    Val::Vec { n, r } => (n, r),
+                    _ => return Err(Error::Shape("VectorExtractDynamic")),
+                };
+                let idx = l.to_vsrc(l.get(idx_id)?)?;
+                let mut cur = r[0];
+                for k in 1..n as usize {
+                    let p = l.new_vs();
+                    l.emit(VInstr::VCmp { cmp: Cmp::Eq, signed: false, float: false, d: p, s0: idx, s1: VSrc::Imm(k as u32) });
+                    let nxt = l.new_vv(1);
+                    l.emit(VInstr::Vop2 {
+                        op: Vop2Op::CndMaskB32,
+                        d: nxt,
+                        s0: VSrc::V(cur),
+                        s1: VSrc::V(r[k]),
+                        s2: Some(VSrc::S(p)),
+                    });
+                    cur = nxt;
+                }
+                l.vals.insert(id, Val::V(cur));
+            }
+            op::VECTOR_INSERT_DYNAMIC => {
+                let (id, vec_id, ins_id, idx_id) = (arg(1)?, arg(2)?, arg(3)?, arg(4)?);
+                let (n, r) = match l.get_or_materialize(vec_id)? {
+                    Val::Vec { n, r } => (n, r),
+                    _ => return Err(Error::Shape("VectorInsertDynamic")),
+                };
+                let ins = l.to_vsrc(l.get(ins_id)?)?;
+                let idx = l.to_vsrc(l.get(idx_id)?)?;
+                let mut out = [VV(0); 4];
+                for k in 0..n as usize {
+                    let p = l.new_vs();
+                    l.emit(VInstr::VCmp { cmp: Cmp::Eq, signed: false, float: false, d: p, s0: idx, s1: VSrc::Imm(k as u32) });
+                    let d = l.new_vv(1);
+                    l.emit(VInstr::Vop2 {
+                        op: Vop2Op::CndMaskB32,
+                        d,
+                        s0: VSrc::V(r[k]),
+                        s1: ins,
+                        s2: Some(VSrc::S(p)),
+                    });
+                    out[k] = d;
+                }
+                l.vals.insert(id, Val::Vec { n, r: out });
+            }
+            op::SELECT => {
+                let (id, cond_id, t_id, f_id) = (arg(1)?, arg(2)?, arg(3)?, arg(4)?);
+                let cv = l.get(cond_id)?;
+                let p = l.to_cond(cv)?;
+                let tv = l.get_or_materialize(t_id)?;
+                let fv = l.get_or_materialize(f_id)?;
+                let res = match (tv, fv) {
+                    (Val::Vec { n, r: tr }, Val::Vec { r: fr, .. }) => {
+                        let mut out = [VV(0); 4];
+                        for k in 0..n as usize {
+                            let d = l.new_vv(1);
+                            l.emit(VInstr::Vop2 {
+                                op: Vop2Op::CndMaskB32,
+                                d,
+                                s0: VSrc::V(fr[k]),
+                                s1: VSrc::V(tr[k]),
+                                s2: Some(VSrc::S(p)),
+                            });
+                            out[k] = d;
+                        }
+                        Val::Vec { n, r: out }
+                    }
+                    (tv, fv) => {
+                        let ts = l.to_vsrc(tv)?;
+                        let fs = l.to_vsrc(fv)?;
+                        let d = l.new_vv(1);
+                        l.emit(VInstr::Vop2 {
+                            op: Vop2Op::CndMaskB32,
+                            d,
+                            s0: fs,
+                            s1: ts,
+                            s2: Some(VSrc::S(p)),
+                        });
+                        Val::V(d)
+                    }
+                };
+                l.vals.insert(id, res);
             }
             op::BITCAST => {
                 let v = l.get(arg(2)?)?;
@@ -1306,6 +1591,39 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 let (x, y) = (l.get(arg(2)?)?, l.get(arg(3)?)?);
                 let v = udiv(l, x, y, opc == op::U_MOD)?;
                 l.vals.insert(arg(1)?, v);
+            }
+            op::S_NEGATE => {
+                let x = l.get(arg(2)?)?;
+                let v = binop_int(l, op::I_SUB, Val::K(0), x)?;
+                l.vals.insert(arg(1)?, v);
+            }
+            op::NOT => {
+                let sx = l.to_vsrc(l.get(arg(2)?)?)?;
+                let d = l.new_vv(1);
+                l.emit(VInstr::Vop1 { op: Vop1Op::NotB32, d, s0: sx });
+                l.vals.insert(arg(1)?, Val::V(d));
+            }
+            op::F_NEGATE => {
+                let xv = l.get(arg(2)?)?;
+                let sx = l.to_vsrc(xv)?;
+                let d = l.new_vv(1);
+                l.emit(VInstr::Vop2 { op: Vop2Op::SubF32, d, s0: VSrc::Imm(0), s1: sx, s2: None });
+                l.vals.insert(arg(1)?, Val::V(d));
+            }
+            op::LOGICAL_NOT => {
+                let cv = l.get(arg(2)?)?;
+                let s = l.to_cond(cv)?;
+                let d = l.new_vs();
+                l.emit(VInstr::Sop1 { op: Sop1Op::NotB32, d, s0: VSrc::S(s) });
+                l.vals.insert(arg(1)?, Val::Cond(d));
+            }
+            op::LOGICAL_AND | op::LOGICAL_OR => {
+                let (cv1, cv2) = (l.get(arg(2)?)?, l.get(arg(3)?)?);
+                let (s1, s2) = (l.to_cond(cv1)?, l.to_cond(cv2)?);
+                let d = l.new_vs();
+                let op = if opc == op::LOGICAL_AND { Sop2Op::AndB32 } else { Sop2Op::OrB32 };
+                l.emit(VInstr::Sop2 { op, d, s0: VSrc::S(s1), s1: VSrc::S(s2) });
+                l.vals.insert(arg(1)?, Val::Cond(d));
             }
             op::I_ADD | op::I_SUB | op::I_MUL | op::BITWISE_AND | op::BITWISE_OR | op::BITWISE_XOR
             | op::SHIFT_LEFT_LOGICAL | op::SHIFT_RIGHT_LOGICAL | op::SHIFT_RIGHT_ARITHMETIC => {
@@ -1341,11 +1659,12 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 }
                 l.vals.insert(arg(1)?, Val::V(d));
             }
-            op::EXT_INST if l.glsl == Some(arg(2)?) && arg(3)? == GLSL_FMAX => {
+            op::EXT_INST if l.glsl == Some(arg(2)?) && matches!(arg(3)?, GLSL_FMAX | GLSL_FMIN) => {
                 let (x, y) = (l.get(arg(4)?)?, l.get(arg(5)?)?);
                 let (sx, sy) = (l.to_vsrc(x)?, l.to_vsrc(y)?);
                 let d = l.new_vv(1);
-                l.emit(VInstr::Vop2 { op: Vop2Op::MaxF32, d, s0: sx, s1: sy, s2: None });
+                let op2 = if arg(3)? == GLSL_FMAX { Vop2Op::MaxF32 } else { Vop2Op::MinF32 };
+                l.emit(VInstr::Vop2 { op: op2, d, s0: sx, s1: sy, s2: None });
                 l.vals.insert(arg(1)?, Val::V(d));
             }
             op::F_ADD | op::F_SUB | op::F_MUL => {
@@ -1358,7 +1677,8 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
             }
             op::I_EQUAL | op::I_NOT_EQUAL | op::U_LESS_THAN | op::S_LESS_THAN | op::U_LESS_THAN_EQUAL
             | op::S_LESS_THAN_EQUAL | op::U_GREATER_THAN | op::S_GREATER_THAN | op::U_GREATER_THAN_EQUAL
-            | op::S_GREATER_THAN_EQUAL | op::F_ORD_LESS_THAN | op::F_ORD_GREATER_THAN => {
+            | op::S_GREATER_THAN_EQUAL | op::F_ORD_LESS_THAN | op::F_ORD_EQUAL | op::F_ORD_LESS_THAN_EQUAL
+            | op::F_ORD_GREATER_THAN | op::F_ORD_NOT_EQUAL | op::F_ORD_GREATER_THAN_EQUAL => {
                 let (x, y) = (l.get(arg(2)?)?, l.get(arg(3)?)?);
                 let v = compare(l, opc, x, y)?;
                 l.vals.insert(arg(1)?, v);
@@ -1433,18 +1753,31 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     l.vals.insert(id, v);
                 }
             }
-            op::CONVERT_U_TO_F => {
+            op::CONVERT_U_TO_F | op::CONVERT_S_TO_F | op::CONVERT_F_TO_U | op::CONVERT_F_TO_S => {
                 let v = l.get(arg(2)?)?;
-                let r = match v {
-                    Val::K(k) => Val::K((k as f32).to_bits()),
+                let r = match (opc, v) {
+                    (op::CONVERT_U_TO_F, Val::K(k)) => Val::K((k as f32).to_bits()),
+                    (op::CONVERT_S_TO_F, Val::K(k)) => Val::K(((k as i32) as f32).to_bits()),
+                    (op::CONVERT_F_TO_U, Val::K(k)) => Val::K(f32::from_bits(k) as u32),
+                    (op::CONVERT_F_TO_S, Val::K(k)) => Val::K((f32::from_bits(k) as i32) as u32),
                     _ => {
                         let s0 = l.to_vsrc(v)?;
                         let d = l.new_vv(1);
-                        l.emit(VInstr::Vop1 { op: Vop1Op::CvtF32U32, d, s0 });
+                        let op1 = match opc {
+                            op::CONVERT_U_TO_F => Vop1Op::CvtF32U32,
+                            op::CONVERT_S_TO_F => Vop1Op::CvtF32I32,
+                            op::CONVERT_F_TO_U => Vop1Op::CvtU32F32,
+                            _ => Vop1Op::CvtI32F32,
+                        };
+                        l.emit(VInstr::Vop1 { op: op1, d, s0 });
                         Val::V(d)
                     }
                 };
                 l.vals.insert(arg(1)?, r);
+            }
+            op::U_CONVERT | op::S_CONVERT | op::F_CONVERT => {
+                let v = l.get(arg(2)?)?;
+                l.vals.insert(arg(1)?, v);
             }
             op::SOURCE | op::SOURCE_EXTENSION | op::NAME | op::MEMBER_NAME | op::LINE | op::NO_LINE => {}
             other => return Err(Error::Unsupported(other)),
@@ -1634,6 +1967,8 @@ pub fn compile_gfx1151(words: &[u32]) -> Result<RadeonKernel, Error> {
     let mut l = Lower {
         tys: BTreeMap::new(),
         consts: BTreeMap::new(),
+        bool_consts: BTreeMap::new(),
+        const_composites: BTreeMap::new(),
         decos: BTreeMap::new(),
         member_offsets: BTreeMap::new(),
         vars: BTreeMap::new(),
@@ -1761,7 +2096,24 @@ pub fn compile_gfx1151(words: &[u32]) -> Result<RadeonKernel, Error> {
             op::CONSTANT => {
                 l.consts.insert(arg(1)?, arg(2)?);
             }
-            op::CONSTANT_TRUE | op::CONSTANT_FALSE => return Err(Error::Unsupported(i.op)),
+            op::CONSTANT_TRUE => {
+                l.bool_consts.insert(arg(1)?, true);
+            }
+            op::CONSTANT_FALSE => {
+                l.bool_consts.insert(arg(1)?, false);
+            }
+            op::CONSTANT_NULL => {
+                let (ty, id) = (arg(0)?, arg(1)?);
+                if matches!(l.tys.get(&ty), Some(Ty::Bool)) {
+                    l.bool_consts.insert(id, false);
+                } else {
+                    l.consts.insert(id, 0);
+                }
+            }
+            op::CONSTANT_COMPOSITE => {
+                let id = arg(1)?;
+                l.const_composites.insert(id, a[2..].to_vec());
+            }
             op::VARIABLE => {
                 let (ty, id, class) = (arg(0)?, arg(1)?, arg(2)?);
                 let pointee = match l.tys.get(&ty) {

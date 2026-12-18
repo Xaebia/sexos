@@ -76,9 +76,13 @@ impl Mufu {
     }
 }
 
-/// Memory access width for LDG/STG.
+/// Memory access width for LDG/STG/LDL/STL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mem {
+    U8 = 0,
+    S8 = 1,
+    U16 = 2,
+    S16 = 3,
     B32 = 4,
     B64 = 5,
     B128 = 6,
@@ -87,9 +91,128 @@ pub enum Mem {
 impl Mem {
     pub fn words(self) -> u8 {
         match self {
-            Mem::B32 => 1,
+            Mem::U8 | Mem::S8 | Mem::U16 | Mem::S16 | Mem::B32 => 1,
             Mem::B64 => 2,
             Mem::B128 => 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomicOp {
+    Add = 0,
+    Min = 1,
+    Max = 2,
+    Inc = 3,
+    Dec = 4,
+    And = 5,
+    Or = 6,
+    Xor = 7,
+    Exch = 8,
+    Cas = 9,
+}
+
+impl AtomicOp {
+    fn name(self) -> &'static str {
+        match self {
+            AtomicOp::Add => "ADD",
+            AtomicOp::Min => "MIN",
+            AtomicOp::Max => "MAX",
+            AtomicOp::Inc => "INC",
+            AtomicOp::Dec => "DEC",
+            AtomicOp::And => "AND",
+            AtomicOp::Or => "OR",
+            AtomicOp::Xor => "XOR",
+            AtomicOp::Exch => "EXCH",
+            AtomicOp::Cas => "CAS",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomicTy {
+    U32 = 0,
+    S32 = 1,
+    U64 = 2,
+    F32 = 3,
+    F16x2 = 4,
+    S64 = 5,
+}
+
+impl AtomicTy {
+    pub fn words(self) -> u8 {
+        match self {
+            AtomicTy::U64 | AtomicTy::S64 => 2,
+            _ => 1,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            AtomicTy::U32 => "",
+            AtomicTy::S32 => ".S32",
+            AtomicTy::U64 => ".U64",
+            AtomicTy::F32 => ".F32",
+            AtomicTy::F16x2 => ".F16x2",
+            AtomicTy::S64 => ".S64",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoteMode {
+    All = 0,
+    Any = 1,
+    Eq = 2,
+}
+
+impl VoteMode {
+    fn name(self) -> &'static str {
+        match self {
+            VoteMode::All => "ALL",
+            VoteMode::Any => "ANY",
+            VoteMode::Eq => "EQ",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReduxOp {
+    Sum = 0,
+    Min = 1,
+    Max = 2,
+    And = 3,
+    Or = 4,
+    Xor = 5,
+}
+
+impl ReduxOp {
+    fn name(self) -> &'static str {
+        match self {
+            ReduxOp::Sum => "SUM",
+            ReduxOp::Min => "MIN",
+            ReduxOp::Max => "MAX",
+            ReduxOp::And => "AND",
+            ReduxOp::Or => "OR",
+            ReduxOp::Xor => "XOR",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShflMode {
+    Idx = 0,
+    Up = 1,
+    Down = 2,
+    Bfly = 3,
+}
+
+impl ShflMode {
+    fn name(self) -> &'static str {
+        match self {
+            ShflMode::Idx => "IDX",
+            ShflMode::Up => "UP",
+            ShflMode::Down => "DOWN",
+            ShflMode::Bfly => "BFLY",
         }
     }
 }
@@ -100,6 +223,8 @@ pub type Src = SrcR<u8>;
 pub enum OpR<R> {
     Mov { d: R, s: SrcR<R> },
     S2r { d: R, sr: u8 },
+    /// `d = p ? a : b` (or `!p ? a : b` when `p_not`).
+    Sel { d: R, a: R, b: SrcR<R>, p: u8, p_not: bool },
     /// `d = a * b + c` (low 32 bits).
     Imad { d: R, a: R, b: SrcR<R>, c: R, signed: bool },
     /// `d:d+1 = a * b + c:c+1` (64-bit result).
@@ -109,12 +234,22 @@ pub enum OpR<R> {
     ImadWideCb { d: R, a: R, b: R, off: u16, signed: bool },
     /// `d = a + b + c`; `neg_b` subtracts b.
     Iadd3 { d: R, a: R, b: SrcR<R>, c: R, neg_b: bool },
+    /// `d = a + b + c`, writing carry-out to `p_out`.
+    Iadd3C { d: R, p_out: u8, a: R, b: SrcR<R>, c: R, neg_b: bool },
+    /// `d = a + b + c + p_in` (extended precision carry-in).
+    Iadd3X { d: R, a: R, b: SrcR<R>, c: R, neg_b: bool, p_in: u8, p_in_not: bool },
+    /// 4x8-bit integer dot product + accumulate: `IDP.4A`.
+    Idp4a { d: R, a: R, b: SrcR<R>, c: R, signed_a: bool, signed_b: bool, sat: bool },
     Lop3 { d: R, a: R, b: SrcR<R>, c: R, lut: u8 },
     /// Left: `d = a << s`. Right: `d = a >> s` (logical or arithmetic).
     Shf { d: R, a: R, s: SrcR<R>, right: bool, signed: bool },
     Fadd { d: R, a: R, b: SrcR<R>, neg_b: bool },
     Fmul { d: R, a: R, b: SrcR<R> },
     Ffma { d: R, a: R, b: SrcR<R>, c: R },
+    /// Packed f16x2 add: `HADD2 d, a, b`.
+    Hadd2 { d: R, a: R, b: SrcR<R>, neg_b: bool },
+    /// Packed f16x2 FMA: `HFMA2 d, a, b, c`.
+    Hfma2 { d: R, a: R, b: SrcR<R>, c: R },
     /// `p = (a cmp b) && acc`.
     Isetp { p: u8, a: R, b: SrcR<R>, cmp: Cmp, signed: bool, acc: u8 },
     Fsetp { p: u8, a: R, b: SrcR<R>, cmp: Cmp },
@@ -141,9 +276,32 @@ pub enum OpR<R> {
     Fmnmx { d: R, a: R, b: SrcR<R>, max: bool },
     /// Butterfly shuffle across the warp: `d = a` from lane `laneid ^ lane`.
     ShflBfly { d: R, a: R, lane: u8 },
+    /// General warp shuffle: IDX/UP/DOWN/BFLY with register or immediate lane offset.
+    Shfl { d: R, a: R, lane: SrcR<R>, clamp: u8, mode: ShflMode },
+    /// Warp vote: ballot into `d` and predicate result into `p_dst`.
+    Vote { d: R, p_dst: u8, p_src: u8, p_not: bool, mode: VoteMode },
+    /// Warp reduction across active lanes (`REDUX`).
+    Redux { d: R, s: R, op: ReduxOp, signed: bool },
+    /// Warp match across active lanes (`MATCH`).
+    Match { d: R, p_dst: u8, s: R, all: bool },
     /// Shared memory, 32-bit, byte address `addr + off`.
     Lds { d: R, addr: R, off: i32 },
     Sts { addr: R, data: R, off: i32 },
+    /// Local memory (spills / per-thread stack), byte address `addr + off`.
+    Ldl { d: R, addr: R, off: i32, mem: Mem },
+    Stl { addr: R, data: R, off: i32, mem: Mem },
+    /// Global & shared atomics.
+    Atomg { d: R, addr: R, data: R, cmp: R, off: i32, op: AtomicOp, ty: AtomicTy },
+    Atoms { d: R, addr: R, data: R, cmp: R, off: i32, op: AtomicOp, ty: AtomicTy },
+    /// Image/sampler operations (`TEX`/`TLD`/`SULD`/`SUST`).
+    Tex { d: R, coord: R, lod: R, slot: u16, fetch: bool, has_lod: bool },
+    Suld { d: R, coord: R, slot: u16 },
+    Sust { coord: R, data: R, slot: u16 },
+    /// Graphics stage attribute load/store/interpolate and fragment kill.
+    Ald { d: R, attr: u16 },
+    Ast { attr: u16, s: R },
+    Ipa { d: R, attr: u16, w: R, flat: bool },
+    Kil,
     /// `barrier()`: every thread of the workgroup, barrier 0.
     BarSync,
     /// Convergence barrier: threads that split after it reconverge at `rel` (BSYNC).
@@ -169,10 +327,24 @@ impl<R: Copy> OpR<R> {
                 | OpR::I2fRp { .. }
                 | OpR::F2iU32 { .. }
                 | OpR::ShflBfly { .. }
+                | OpR::Shfl { .. }
+                | OpR::Vote { .. }
+                | OpR::Redux { .. }
+                | OpR::Match { .. }
                 | OpR::Lds { .. }
                 | OpR::Sts { .. }
+                | OpR::Ldl { .. }
+                | OpR::Stl { .. }
                 | OpR::Ldg { .. }
                 | OpR::Stg { .. }
+                | OpR::Atomg { .. }
+                | OpR::Atoms { .. }
+                | OpR::Tex { .. }
+                | OpR::Suld { .. }
+                | OpR::Sust { .. }
+                | OpR::Ald { .. }
+                | OpR::Ast { .. }
+                | OpR::Ipa { .. }
                 | OpR::Hmma16816 { .. }
         )
     }
@@ -181,6 +353,10 @@ impl<R: Copy> OpR<R> {
             self,
             OpR::Stg { .. }
                 | OpR::Sts { .. }
+                | OpR::Stl { .. }
+                | OpR::Sust { .. }
+                | OpR::Ast { .. }
+                | OpR::Kil
                 | OpR::BarSync
                 | OpR::Bssy { .. }
                 | OpR::Bsync { .. }
@@ -204,8 +380,20 @@ impl<R: Copy> OpR<R> {
                 b(s, f);
                 f(*d, true, 1)
             }
-            OpR::S2r { d, .. } => f(*d, true, 1),
-            OpR::Imad { d, a, b: x, c, .. } | OpR::Iadd3 { d, a, b: x, c, .. } | OpR::Lop3 { d, a, b: x, c, .. } | OpR::Ffma { d, a, b: x, c } => {
+            OpR::S2r { d, .. } | OpR::Ald { d, .. } => f(*d, true, 1),
+            OpR::Sel { d, a, b: x, .. } => {
+                f(*a, false, 1);
+                b(x, f);
+                f(*d, true, 1)
+            }
+            OpR::Imad { d, a, b: x, c, .. }
+            | OpR::Iadd3 { d, a, b: x, c, .. }
+            | OpR::Iadd3C { d, a, b: x, c, .. }
+            | OpR::Iadd3X { d, a, b: x, c, .. }
+            | OpR::Idp4a { d, a, b: x, c, .. }
+            | OpR::Lop3 { d, a, b: x, c, .. }
+            | OpR::Ffma { d, a, b: x, c }
+            | OpR::Hfma2 { d, a, b: x, c } => {
                 f(*a, false, 1);
                 b(x, f);
                 f(*c, false, 1);
@@ -227,7 +415,7 @@ impl<R: Copy> OpR<R> {
                 b(s, f);
                 f(*d, true, 1)
             }
-            OpR::Fadd { d, a, b: x, .. } | OpR::Fmul { d, a, b: x } => {
+            OpR::Fadd { d, a, b: x, .. } | OpR::Fmul { d, a, b: x } | OpR::Hadd2 { d, a, b: x, .. } => {
                 f(*a, false, 1);
                 b(x, f);
                 f(*d, true, 1)
@@ -242,10 +430,16 @@ impl<R: Copy> OpR<R> {
                 f(*c, false, 2);
                 f(*d, true, 1)
             }
-            OpR::I2fp { d, s, .. } | OpR::I2fRp { d, s } | OpR::F2iU32 { d, s } | OpR::Hadd2F32 { d, s, .. } => {
+            OpR::I2fp { d, s, .. }
+            | OpR::I2fRp { d, s }
+            | OpR::F2iU32 { d, s }
+            | OpR::Hadd2F32 { d, s, .. }
+            | OpR::Redux { d, s, .. }
+            | OpR::Match { d, s, .. } => {
                 f(*s, false, 1);
                 f(*d, true, 1)
             }
+            OpR::Vote { d, .. } => f(*d, true, 1),
             OpR::F2fpF16 { d, lo, hi } => {
                 f(*lo, false, 1);
                 f(*hi, false, 1);
@@ -261,6 +455,11 @@ impl<R: Copy> OpR<R> {
                 f(*s, false, 1);
                 f(*d, true, 1)
             }
+            OpR::Shfl { d, a, lane, .. } => {
+                f(*a, false, 1);
+                b(lane, f);
+                f(*d, true, 1)
+            }
             OpR::Fmnmx { d, a, b: x, .. } => {
                 f(*a, false, 1);
                 b(x, f);
@@ -270,7 +469,53 @@ impl<R: Copy> OpR<R> {
                 f(*addr, false, 1);
                 f(*data, false, 1)
             }
-            OpR::BarSync | OpR::Bssy { .. } | OpR::Bsync { .. } => {}
+            OpR::Ldl { d, addr, mem, .. } => {
+                f(*addr, false, 1);
+                f(*d, true, mem.words())
+            }
+            OpR::Stl { addr, data, mem, .. } => {
+                f(*addr, false, 1);
+                f(*data, false, mem.words())
+            }
+            OpR::Atomg { d, addr, data, cmp, op, ty, .. } => {
+                let w = ty.words();
+                f(*addr, false, 2);
+                f(*data, false, w);
+                if *op == AtomicOp::Cas {
+                    f(*cmp, false, w);
+                }
+                f(*d, true, w);
+            }
+            OpR::Atoms { d, addr, data, cmp, op, ty, .. } => {
+                let w = ty.words();
+                f(*addr, false, 1);
+                f(*data, false, w);
+                if *op == AtomicOp::Cas {
+                    f(*cmp, false, w);
+                }
+                f(*d, true, w);
+            }
+            OpR::Tex { d, coord, lod, has_lod, .. } => {
+                f(*coord, false, 2);
+                if *has_lod {
+                    f(*lod, false, 1);
+                }
+                f(*d, true, 4);
+            }
+            OpR::Suld { d, coord, .. } => {
+                f(*coord, false, 2);
+                f(*d, true, 4);
+            }
+            OpR::Sust { coord, data, .. } => {
+                f(*coord, false, 2);
+                f(*data, false, 4);
+            }
+            OpR::Ast { s, .. } => f(*s, false, 1),
+            OpR::Ipa { d, w, .. } => {
+                f(*w, false, 1);
+                f(*d, true, 1);
+            }
+            OpR::BarSync | OpR::Bssy { .. } | OpR::Bsync { .. } | OpR::Kil => {}
             OpR::Ldg { d, addr, mem, .. } => {
                 f(*addr, false, 2);
                 f(*d, true, mem.words())
@@ -293,15 +538,21 @@ impl<R: Copy> OpR<R> {
         match self {
             OpR::Mov { d, s } => OpR::Mov { s: m(s, &mut f), d: f(d) },
             OpR::S2r { d, sr } => OpR::S2r { d: f(d), sr },
+            OpR::Sel { d, a, b, p, p_not } => OpR::Sel { d: f(d), a: f(a), b: m(b, &mut f), p, p_not },
             OpR::Imad { d, a, b, c, signed } => OpR::Imad { a: f(a), b: m(b, &mut f), c: f(c), d: f(d), signed },
             OpR::ImadWide { d, a, b, c, signed } => OpR::ImadWide { a: f(a), b: m(b, &mut f), c: f(c), d: f(d), signed },
             OpR::ImadWideCb { d, a, b, off, signed } => OpR::ImadWideCb { a: f(a), b: f(b), d: f(d), off, signed },
             OpR::Iadd3 { d, a, b, c, neg_b } => OpR::Iadd3 { a: f(a), b: m(b, &mut f), c: f(c), d: f(d), neg_b },
+            OpR::Iadd3C { d, p_out, a, b, c, neg_b } => OpR::Iadd3C { d: f(d), p_out, a: f(a), b: m(b, &mut f), c: f(c), neg_b },
+            OpR::Iadd3X { d, a, b, c, neg_b, p_in, p_in_not } => OpR::Iadd3X { d: f(d), a: f(a), b: m(b, &mut f), c: f(c), neg_b, p_in, p_in_not },
+            OpR::Idp4a { d, a, b, c, signed_a, signed_b, sat } => OpR::Idp4a { d: f(d), a: f(a), b: m(b, &mut f), c: f(c), signed_a, signed_b, sat },
             OpR::Lop3 { d, a, b, c, lut } => OpR::Lop3 { a: f(a), b: m(b, &mut f), c: f(c), d: f(d), lut },
             OpR::Shf { d, a, s, right, signed } => OpR::Shf { a: f(a), s: m(s, &mut f), d: f(d), right, signed },
             OpR::Fadd { d, a, b, neg_b } => OpR::Fadd { a: f(a), b: m(b, &mut f), d: f(d), neg_b },
             OpR::Fmul { d, a, b } => OpR::Fmul { a: f(a), b: m(b, &mut f), d: f(d) },
             OpR::Ffma { d, a, b, c } => OpR::Ffma { a: f(a), b: m(b, &mut f), c: f(c), d: f(d) },
+            OpR::Hadd2 { d, a, b, neg_b } => OpR::Hadd2 { d: f(d), a: f(a), b: m(b, &mut f), neg_b },
+            OpR::Hfma2 { d, a, b, c } => OpR::Hfma2 { d: f(d), a: f(a), b: m(b, &mut f), c: f(c) },
             OpR::Isetp { p, a, b, cmp, signed, acc } => OpR::Isetp { p, a: f(a), b: m(b, &mut f), cmp, signed, acc },
             OpR::Mufu { d, s, f: func } => OpR::Mufu { s: f(s), d: f(d), f: func },
             OpR::ImadHi { d, a, b, c } => OpR::ImadHi { a: f(a), b: m(b, &mut f), c: f(c), d: f(d) },
@@ -313,8 +564,23 @@ impl<R: Copy> OpR<R> {
             OpR::F2iU32 { d, s } => OpR::F2iU32 { s: f(s), d: f(d) },
             OpR::Fmnmx { d, a, b, max } => OpR::Fmnmx { a: f(a), b: m(b, &mut f), d: f(d), max },
             OpR::ShflBfly { d, a, lane } => OpR::ShflBfly { a: f(a), d: f(d), lane },
+            OpR::Shfl { d, a, lane, clamp, mode } => OpR::Shfl { d: f(d), a: f(a), lane: m(lane, &mut f), clamp, mode },
+            OpR::Vote { d, p_dst, p_src, p_not, mode } => OpR::Vote { d: f(d), p_dst, p_src, p_not, mode },
+            OpR::Redux { d, s, op, signed } => OpR::Redux { d: f(d), s: f(s), op, signed },
+            OpR::Match { d, p_dst, s, all } => OpR::Match { d: f(d), p_dst, s: f(s), all },
             OpR::Lds { d, addr, off } => OpR::Lds { addr: f(addr), d: f(d), off },
             OpR::Sts { addr, data, off } => OpR::Sts { addr: f(addr), data: f(data), off },
+            OpR::Ldl { d, addr, off, mem } => OpR::Ldl { d: f(d), addr: f(addr), off, mem },
+            OpR::Stl { addr, data, off, mem } => OpR::Stl { addr: f(addr), data: f(data), off, mem },
+            OpR::Atomg { d, addr, data, cmp, off, op, ty } => OpR::Atomg { d: f(d), addr: f(addr), data: f(data), cmp: f(cmp), off, op, ty },
+            OpR::Atoms { d, addr, data, cmp, off, op, ty } => OpR::Atoms { d: f(d), addr: f(addr), data: f(data), cmp: f(cmp), off, op, ty },
+            OpR::Tex { d, coord, lod, slot, fetch, has_lod } => OpR::Tex { d: f(d), coord: f(coord), lod: f(lod), slot, fetch, has_lod },
+            OpR::Suld { d, coord, slot } => OpR::Suld { d: f(d), coord: f(coord), slot },
+            OpR::Sust { coord, data, slot } => OpR::Sust { coord: f(coord), data: f(data), slot },
+            OpR::Ald { d, attr } => OpR::Ald { d: f(d), attr },
+            OpR::Ast { attr, s } => OpR::Ast { attr, s: f(s) },
+            OpR::Ipa { d, attr, w, flat } => OpR::Ipa { d: f(d), attr, w: f(w), flat },
+            OpR::Kil => OpR::Kil,
             OpR::BarSync => OpR::BarSync,
             OpR::Bssy { b, rel } => OpR::Bssy { b, rel },
             OpR::Bsync { b } => OpR::Bsync { b },
@@ -419,6 +685,14 @@ pub fn encode(i: &Instr) -> u128 {
             form = src_b(&mut w, s);
             w.set(72, 4, 0xf);
         }
+        Op::Sel { d, a, b, p, p_not } => {
+            base = 0x007;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, a as u64);
+            form = src_b(&mut w, b);
+            w.set(87, 3, p as u64);
+            w.bit(90, p_not);
+        }
         Op::S2r { d, sr } => {
             base = 0x119;
             form = 4;
@@ -464,6 +738,50 @@ pub fn encode(i: &Instr) -> u128 {
             pt_dst(&mut w);
             w.set(84, 3, PT as u64);
             not_pt_src(&mut w, 87);
+        }
+        Op::Iadd3C { d, p_out, a, b, c, neg_b } => {
+            base = 0x010;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, a as u64);
+            form = src_b(&mut w, b);
+            if !matches!(b, SrcR::Imm(_)) {
+                w.bit(63, neg_b);
+            } else {
+                debug_assert!(!neg_b, "negate immediates before encoding");
+            }
+            w.set(64, 8, c as u64);
+            not_pt_src(&mut w, 77);
+            w.set(81, 3, p_out as u64);
+            w.set(84, 3, PT as u64);
+            not_pt_src(&mut w, 87);
+        }
+        Op::Iadd3X { d, a, b, c, neg_b, p_in, p_in_not } => {
+            base = 0x010;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, a as u64);
+            form = src_b(&mut w, b);
+            if !matches!(b, SrcR::Imm(_)) {
+                w.bit(63, neg_b);
+            } else {
+                debug_assert!(!neg_b, "negate immediates before encoding");
+            }
+            w.set(64, 8, c as u64);
+            w.bit(74, true);
+            w.set(77, 3, p_in as u64);
+            w.bit(80, p_in_not);
+            pt_dst(&mut w);
+            w.set(84, 3, PT as u64);
+            not_pt_src(&mut w, 87);
+        }
+        Op::Idp4a { d, a, b, c, signed_a, signed_b, sat } => {
+            base = 0x026;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, a as u64);
+            form = src_b(&mut w, b);
+            w.set(64, 8, c as u64);
+            w.bit(73, signed_a);
+            w.bit(74, signed_b);
+            w.bit(77, sat);
         }
         Op::Lop3 { d, a, b, c, lut } => {
             base = 0x012;
@@ -521,6 +839,24 @@ pub fn encode(i: &Instr) -> u128 {
         }
         Op::Ffma { d, a, b, c } => {
             base = 0x023;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, a as u64);
+            form = src_b(&mut w, b);
+            w.set(64, 8, c as u64);
+        }
+        Op::Hadd2 { d, a, b, neg_b } => {
+            base = 0x030;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, a as u64);
+            form = src_b(&mut w, b);
+            if !matches!(b, SrcR::Imm(_)) {
+                w.bit(63, neg_b);
+            } else {
+                debug_assert!(!neg_b, "negate immediates before encoding");
+            }
+        }
+        Op::Hfma2 { d, a, b, c } => {
+            base = 0x031;
             w.set(16, 8, d as u64);
             w.set(24, 8, a as u64);
             form = src_b(&mut w, b);
@@ -647,6 +983,51 @@ pub fn encode(i: &Instr) -> u128 {
             w.set(58, 2, 3);
             w.set(81, 3, PT as u64);
         }
+        Op::Shfl { d, a, lane, clamp, mode } => {
+            base = 0x189;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, a as u64);
+            w.set(58, 2, mode as u64);
+            w.set(81, 3, PT as u64);
+            match lane {
+                SrcR::Imm(k) => {
+                    form = 7;
+                    w.set(40, 13, clamp as u64);
+                    w.set(53, 5, (k & 0x1f) as u64);
+                }
+                SrcR::Reg(r) => {
+                    form = 1;
+                    w.set(32, 8, r as u64);
+                    w.set(40, 13, clamp as u64);
+                }
+                SrcR::Cbuf { .. } => unreachable!("SHFL lane cannot be cbuf"),
+            }
+        }
+        Op::Vote { d, p_dst, p_src, p_not, mode } => {
+            base = 0x10c;
+            form = 4;
+            w.set(16, 8, d as u64);
+            w.set(72, 2, mode as u64);
+            w.set(81, 3, p_dst as u64);
+            w.set(87, 3, p_src as u64);
+            w.bit(90, p_not);
+        }
+        Op::Redux { d, s, op, signed } => {
+            base = 0x127;
+            form = 4;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, s as u64);
+            w.set(72, 3, op as u64);
+            w.bit(75, signed);
+        }
+        Op::Match { d, p_dst, s, all } => {
+            base = 0x126;
+            form = 4;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, s as u64);
+            w.bit(72, all);
+            w.set(81, 3, p_dst as u64);
+        }
         Op::Lds { d, addr, off } => {
             base = 0x184;
             form = 4;
@@ -662,6 +1043,96 @@ pub fn encode(i: &Instr) -> u128 {
             w.set(32, 8, data as u64);
             w.set(40, 24, (off as u32 & 0xff_ffff) as u64);
             w.set(73, 3, Mem::B32 as u64);
+        }
+        Op::Ldl { d, addr, off, mem } => {
+            base = 0x183;
+            form = 4;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, addr as u64);
+            w.set(40, 24, (off as u32 & 0xff_ffff) as u64);
+            w.set(73, 3, mem as u64);
+        }
+        Op::Stl { addr, data, off, mem } => {
+            base = 0x187;
+            form = 1;
+            w.set(24, 8, addr as u64);
+            w.set(32, 8, data as u64);
+            w.set(40, 24, (off as u32 & 0xff_ffff) as u64);
+            w.set(73, 3, mem as u64);
+        }
+        Op::Atomg { d, addr, data, cmp, off, op, ty } => {
+            base = 0x1a8;
+            form = 1;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, addr as u64);
+            w.set(32, 8, data as u64);
+            w.set(40, 24, (off as u32 & 0xff_ffff) as u64);
+            w.set(64, 8, cmp as u64);
+            w.bit(72, true);
+            w.set(73, 3, ty as u64);
+            w.bit(76, true);
+            w.set(81, 3, PT as u64);
+            w.bit(84, true);
+            w.set(87, 4, op as u64);
+        }
+        Op::Atoms { d, addr, data, cmp, off, op, ty } => {
+            base = 0x18b;
+            form = 1;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, addr as u64);
+            w.set(32, 8, data as u64);
+            w.set(40, 24, (off as u32 & 0xff_ffff) as u64);
+            w.set(64, 8, cmp as u64);
+            w.set(73, 3, ty as u64);
+            w.set(87, 4, op as u64);
+        }
+        Op::Tex { d, coord, lod, slot, fetch, has_lod } => {
+            base = if fetch { 0x163 } else { 0x161 };
+            form = 4;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, coord as u64);
+            w.set(32, 8, lod as u64);
+            w.set(40, 14, slot as u64);
+            w.bit(72, has_lod);
+        }
+        Op::Suld { d, coord, slot } => {
+            base = 0x194;
+            form = 4;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, coord as u64);
+            w.set(40, 14, slot as u64);
+        }
+        Op::Sust { coord, data, slot } => {
+            base = 0x196;
+            form = 1;
+            w.set(24, 8, coord as u64);
+            w.set(32, 8, data as u64);
+            w.set(40, 14, slot as u64);
+        }
+        Op::Ald { d, attr } => {
+            base = 0x121;
+            form = 4;
+            w.set(16, 8, d as u64);
+            w.set(40, 12, attr as u64);
+        }
+        Op::Ast { attr, s } => {
+            base = 0x122;
+            form = 1;
+            w.set(32, 8, s as u64);
+            w.set(40, 12, attr as u64);
+        }
+        Op::Ipa { d, attr, w: inv_w, flat } => {
+            base = 0x123;
+            form = 4;
+            w.set(16, 8, d as u64);
+            w.set(40, 12, attr as u64);
+            w.bit(54, !flat);
+            w.set(64, 8, inv_w as u64);
+        }
+        Op::Kil => {
+            base = 0x14b;
+            form = 4;
+            w.set(87, 3, PT as u64);
         }
         Op::BarSync => {
             base = 0x11d;
@@ -796,6 +1267,10 @@ fn pred(p: u8) -> String {
 
 fn mem_suffix(m: Mem) -> &'static str {
     match m {
+        Mem::U8 => ".U8",
+        Mem::S8 => ".S8",
+        Mem::U16 => ".U16",
+        Mem::S16 => ".S16",
         Mem::B32 => "",
         Mem::B64 => ".64",
         Mem::B128 => ".128",
@@ -841,6 +1316,14 @@ pub fn text(i: &Instr, pc: u64) -> String {
     }
     let body = match i.op {
         Op::Mov { d, s } => alloc::format!("MOV {}, {}", reg(d), src(s)),
+        Op::Sel { d, a, b, p, p_not } => alloc::format!(
+            "SEL {}, {}, {}, {}{}",
+            reg(d),
+            reg(a),
+            src(b),
+            if p_not { "!" } else { "" },
+            pred(p)
+        ),
         Op::S2r { d, sr } => {
             let name = match sr {
                 0x00 => "SR_LANEID",
@@ -876,6 +1359,33 @@ pub fn text(i: &Instr, pc: u64) -> String {
         Op::Iadd3 { d, a, b, c, neg_b } => {
             alloc::format!("IADD3 {}, {}, {}{}, {}", reg(d), reg(a), if neg_b { "-" } else { "" }, ssrc(b), reg(c))
         }
+        Op::Iadd3C { d, p_out, a, b, c, neg_b } => {
+            alloc::format!("IADD3 {}, {}, {}, {}{}, {}", reg(d), pred(p_out), reg(a), if neg_b { "-" } else { "" }, ssrc(b), reg(c))
+        }
+        Op::Iadd3X { d, a, b, c, neg_b, p_in, p_in_not } => {
+            alloc::format!(
+                "IADD3.X {}, {}, {}{}, {}, {}{}, !PT",
+                reg(d),
+                reg(a),
+                if neg_b { "-" } else { "" },
+                ssrc(b),
+                reg(c),
+                if p_in_not { "!" } else { "" },
+                pred(p_in)
+            )
+        }
+        Op::Idp4a { d, a, b, c, signed_a, signed_b, sat } => {
+            alloc::format!(
+                "IDP.4A.{}.{}{}, {}, {}, {}, {}",
+                if signed_a { "S8" } else { "U8" },
+                if signed_b { "S8" } else { "U8" },
+                if sat { ".SAT" } else { "" },
+                reg(d),
+                reg(a),
+                src(b),
+                reg(c)
+            )
+        }
         Op::Lop3 { d, a, b, c, lut } => {
             alloc::format!("LOP3.LUT {}, {}, {}, {}, {lut:#x}, !PT", reg(d), reg(a), src(b), reg(c))
         }
@@ -892,6 +1402,10 @@ pub fn text(i: &Instr, pc: u64) -> String {
         }
         Op::Fmul { d, a, b } => alloc::format!("FMUL {}, {}, {}", reg(d), reg(a), fsrc(b)),
         Op::Ffma { d, a, b, c } => alloc::format!("FFMA {}, {}, {}, {}", reg(d), reg(a), fsrc(b), reg(c)),
+        Op::Hadd2 { d, a, b, neg_b } => {
+            alloc::format!("HADD2 {}, {}, {}{}", reg(d), reg(a), if neg_b { "-" } else { "" }, src(b))
+        }
+        Op::Hfma2 { d, a, b, c } => alloc::format!("HFMA2 {}, {}, {}, {}", reg(d), reg(a), src(b), reg(c)),
         Op::Isetp { p, a, b, cmp, signed, acc } => alloc::format!(
             "ISETP.{}{}.AND {}, PT, {}, {}, {}",
             cmp.name(),
@@ -916,8 +1430,57 @@ pub fn text(i: &Instr, pc: u64) -> String {
             alloc::format!("FMNMX {}, {}, {}, {}PT", reg(d), reg(a), fsrc(b), if max { "!" } else { "" })
         }
         Op::ShflBfly { d, a, lane } => alloc::format!("SHFL.BFLY PT, {}, {}, {lane:#x}, 0x1f", reg(d), reg(a)),
+        Op::Shfl { d, a, lane, clamp, mode } => {
+            alloc::format!("SHFL.{} PT, {}, {}, {}, {clamp:#x}", mode.name(), reg(d), reg(a), src(lane))
+        }
+        Op::Vote { d, p_dst, p_src, p_not, mode } => {
+            alloc::format!("VOTE.{} {}, {}, {}{}", mode.name(), reg(d), pred(p_dst), if p_not { "!" } else { "" }, pred(p_src))
+        }
+        Op::Redux { d, s, op, signed } => {
+            alloc::format!("REDUX.{}.{} {}, {}", op.name(), if signed { "S32" } else { "U32" }, reg(d), reg(s))
+        }
+        Op::Match { d, p_dst, s, all } => {
+            alloc::format!("MATCH.{}.U32 {}, {}, {}", if all { "ALL" } else { "ANY" }, reg(d), pred(p_dst), reg(s))
+        }
         Op::Lds { d, addr: a, off } => alloc::format!("LDS {}, {}", reg(d), saddr(a, off)),
         Op::Sts { addr: a, data, off } => alloc::format!("STS {}, {}", saddr(a, off), reg(data)),
+        Op::Ldl { d, addr: a, off, mem } => alloc::format!("LDL{} {}, {}", mem_suffix(mem), reg(d), saddr(a, off)),
+        Op::Stl { addr: a, data, off, mem } => alloc::format!("STL{} {}, {}", mem_suffix(mem), saddr(a, off), reg(data)),
+        Op::Atomg { d, addr: a, data, cmp, off, op, ty } => {
+            if op == AtomicOp::Cas {
+                alloc::format!("ATOMG.E.{}{} {}, {}, {}, {}", op.name(), ty.name(), reg(d), addr(a, off), reg(data), reg(cmp))
+            } else {
+                alloc::format!("ATOMG.E.{}{} {}, {}, {}", op.name(), ty.name(), reg(d), addr(a, off), reg(data))
+            }
+        }
+        Op::Atoms { d, addr: a, data, cmp, off, op, ty } => {
+            if op == AtomicOp::Cas {
+                alloc::format!("ATOMS.{}{} {}, {}, {}, {}", op.name(), ty.name(), reg(d), saddr(a, off), reg(data), reg(cmp))
+            } else {
+                alloc::format!("ATOMS.{}{} {}, {}, {}", op.name(), ty.name(), reg(d), saddr(a, off), reg(data))
+            }
+        }
+        Op::Tex { d, coord, lod, slot, fetch, has_lod } => {
+            if fetch {
+                alloc::format!("TLD.B.LZ {}, {}, {slot:#x}", reg(d), reg(coord))
+            } else if has_lod {
+                alloc::format!("TEX.B.LL {}, {}, {}, {slot:#x}", reg(d), reg(coord), reg(lod))
+            } else {
+                alloc::format!("TEX.B {}, {}, {slot:#x}", reg(d), reg(coord))
+            }
+        }
+        Op::Suld { d, coord, slot } => alloc::format!("SULD.P {}, {}, {slot:#x}", reg(d), reg(coord)),
+        Op::Sust { coord, data, slot } => alloc::format!("SUST.P {}, {}, {slot:#x}", reg(coord), reg(data)),
+        Op::Ald { d, attr } => alloc::format!("ALD {}, a[{attr:#x}]", reg(d)),
+        Op::Ast { attr, s } => alloc::format!("AST a[{attr:#x}], {}", reg(s)),
+        Op::Ipa { d, attr, w, flat } => {
+            if flat {
+                alloc::format!("IPA.PASS {}, a[{attr:#x}], {}", reg(d), reg(w))
+            } else {
+                alloc::format!("IPA.MUL {}, a[{attr:#x}], {}", reg(d), reg(w))
+            }
+        }
+        Op::Kil => "KIL".into(),
         Op::BarSync => "BAR.SYNC.DEFER_BLOCKING 0x0".into(),
         Op::Bssy { b, rel } => alloc::format!("BSSY B{b}, {:#x}", (pc as i64 + 16 + rel) as u64),
         Op::Bsync { b } => alloc::format!("BSYNC B{b}"),

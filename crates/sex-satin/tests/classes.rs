@@ -153,3 +153,51 @@ fn copy_packet_matches_nvidia() {
     }
     assert_eq!(words[12], launch);
 }
+
+#[test]
+fn graphics_3d_methods_match_ampere_clear_state() {
+    use sex_satin::graphics::{self, method, ColorTarget, DepthTarget, Viewport};
+    use sex_satin::push::{Push, AMPERE_A, SUBC_3D};
+
+    assert_eq!(AMPERE_A, 0xc797);
+    assert_eq!(method::SET_COLOR_TARGET_A, 0x0800);
+    assert_eq!(method::SET_COLOR_TARGET_B, 0x0804);
+    assert_eq!(method::SET_COLOR_TARGET_FORMAT, 0x0810);
+    assert_eq!(method::SET_SURFACE_CLIP_HORIZONTAL, 0x0ff4);
+    assert_eq!(method::SET_CLEAR_RECT_HORIZONTAL, 0x0d6c);
+    assert_eq!(method::SET_COLOR_CLEAR_VALUE, 0x0d80);
+    assert_eq!(method::CLEAR_SURFACE, 0x19d0);
+    assert_eq!(method::SET_REPORT_SEMAPHORE_A, 0x0158);
+    assert_eq!(method::SET_REPORT_SEMAPHORE_D_LAUNCH, 0x0168);
+
+    let mut buf = [0u32; 256];
+    let mut p = Push::new(&mut buf);
+    graphics::init(&mut p).unwrap();
+    graphics::set_render_targets(
+        &mut p,
+        Some(&ColorTarget {
+            va: 0x2000_0000,
+            width: 640,
+            height: 480,
+            pitch: 640 * 4,
+            format: graphics::RGBA8_UNORM,
+        }),
+        Some(&DepthTarget {
+            va: 0x2040_0000,
+            width: 640,
+            height: 480,
+            format: graphics::Z32_FLOAT,
+        }),
+    )
+    .unwrap();
+    graphics::clear_surface(&mut p, 640, 480, Some([0.1, 0.2, 0.3, 1.0]), Some(1.0)).unwrap();
+    graphics::set_viewport_and_scissor(
+        &mut p,
+        &Viewport { x: 0.0, y: 0.0, width: 640.0, height: 480.0, min_depth: 0.0, max_depth: 1.0 },
+    )
+    .unwrap();
+    graphics::release_fence(&mut p, 0x2080_0000, 0x42).unwrap();
+    let words = p.words();
+    assert_eq!(words[0], sex_satin::push::header(1, SUBC_3D, method::SET_OBJECT, 1));
+    assert_eq!(words[1], AMPERE_A);
+}
