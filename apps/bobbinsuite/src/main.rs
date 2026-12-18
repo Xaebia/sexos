@@ -35,6 +35,15 @@ const DATA_END: u64 = 0xc000;
 const FENCE_BASE: u32 = 0xb0b5_0000;
 /// Local-memory window base. Bobbin kernels never spill (no local memory), so the
 /// per-TPC size is 0 and the GPU never reads it; it is still mapped loan memory.
+/// NVK's local-memory (spill) area: its own 4 MiB loan, bound in the lane's dynamic
+/// range (the lanes service binds anywhere in 0x1_2000_0000..2^38). Enough for
+/// `qmd::local_per_tpc(bytes) * LOCAL_TPCS` up to 64 bytes per lane.
+const LOCAL_AREA_VA: u64 = 0x1_2000_0000;
+const LOCAL_AREA_PAGES: u64 = 1024;
+const LOCAL_AREA_BYTES: u64 = LOCAL_AREA_PAGES * 4096;
+/// TPCs the area is sized for: the RTX 3070 Laptop has 20 (device facts); 24 leaves margin
+/// for floorswept parts that number TPCs past the enabled count.
+const LOCAL_TPCS: u64 = 24;
 const LOCAL_AT: u64 = 0xc000;
 const LOCAL_BYTES: u64 = 0x4000;
 /// RTX 3070 Laptop: 20 TPCs x 2 SMs (x17 device facts tpcs=20).
@@ -446,6 +455,21 @@ pub extern "C" fn _start() -> ! {
     let exec = |at: u64, n: usize| ring::Record { op: ring::OP_EXEC, flags: 0, w: [gpu(at), (n * 4) as u64, 0, 0, 0, 0, 0] };
     let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [BIND_VA, object, 0, BYTES, 0, 0, 0] };
     if let Err(e) = run(1, &[bind, seal(1)], 1) { stop("bind", e); }
+    // The local-memory area: a second loan, pinned and bound at LOCAL_AREA_VA. If any
+    // step is refused the suite still runs, and local-memory kernels are skipped.
+    let local_area = (|| -> Result<(), &'static str> {
+        let m = sex_pdx::program_memory::grow(LOCAL_AREA_PAGES).map_err(|_| "grow")?;
+        if m.pages < LOCAL_AREA_PAGES { return Err("grow_short"); }
+        let at = m.end() - LOCAL_AREA_BYTES;
+        sex_pdx::dma_lend::offer_to(GPU_PD, at, LOCAL_AREA_BYTES, access).map_err(|_| "offer")?;
+        let obj = call(v3::Call::MemPin { epoch, address: at, pages: LOCAL_AREA_PAGES })?;
+        let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [LOCAL_AREA_VA, obj, 0, LOCAL_AREA_BYTES, 0, 0, 0] };
+        run(1, &[bind, seal(2)], 2).map(|_| ())
+    })();
+    match local_area {
+        Ok(()) => sex_pdx::serial_record!("[bobbinsuite] local_area va={:#x} bytes={} tpcs={}", LOCAL_AREA_VA, LOCAL_AREA_BYTES, LOCAL_TPCS),
+        Err(why) => sex_pdx::serial_record!("[bobbinsuite] local_area refused step={}", why),
+    }
     let setup = push::ComputeSetup {
         local_memory: gpu(LOCAL_AT), local_memory_bytes: LOCAL_BYTES, local_per_tpc: 0, max_sm_count: MAX_SM_COUNT,
     };
@@ -466,11 +490,20 @@ pub extern "C" fn _start() -> ! {
         // This loan has no room for NVK's local-memory area (per TPC, times 20 TPCs), so a
         // kernel that uses local memory (spills, function-local arrays) would fault. Skip it
         // and leave it out of the count: it needs Satin Device memory, not this loan.
-        if k.local_bytes > 0 {
+        // A kernel with local memory (spills, function-local arrays) needs NVK's area for
+        // every TPC; without the area loan, or past its size, it is skipped and left out
+        // of the count.
+        let per_tpc = qmd::local_per_tpc(k.local_bytes);
+        if k.local_bytes > 0 && (local_area.is_err() || per_tpc * LOCAL_TPCS > LOCAL_AREA_BYTES) {
             sex_pdx::serial_record!("[bobbinsuite] case={} result=skip reason=local_memory local_bytes={}", case.name, k.local_bytes);
             skipped += 1;
             continue;
         }
+        let setup = if k.local_bytes > 0 {
+            push::ComputeSetup { local_memory: LOCAL_AREA_VA, local_memory_bytes: LOCAL_AREA_BYTES, local_per_tpc: per_tpc, max_sm_count: MAX_SM_COUNT }
+        } else {
+            push::ComputeSetup { local_memory: setup.local_memory, local_memory_bytes: setup.local_memory_bytes, local_per_tpc: 0, max_sm_count: MAX_SM_COUNT }
+        };
         if k.bytes.len() as u64 > ROOT1_AT - PROGRAM1_AT {
             sex_pdx::serial_record!("[bobbinsuite] case={} result=fail reason=code_too_big bytes={}", case.name, k.bytes.len());
             continue;
@@ -492,7 +525,7 @@ pub extern "C" fn _start() -> ! {
             continue;
         }
         root.set_groups(case.groups);
-        let qmd1 = match qmd::build(&qmd::Launch {
+        let mut qmd1 = match qmd::build(&qmd::Launch {
             program: gpu(PROGRAM1_AT), regs: k.regs, local_size: k.local_size, groups: case.groups,
             shared_bytes: k.shared_bytes, barriers: k.barriers,
             root: gpu(ROOT1_AT), root_bytes: sex_bobbin::abi::ROOT_SIZE, release: None,
@@ -500,6 +533,10 @@ pub extern "C" fn _start() -> ! {
             Ok(q) => q,
             Err(_) => { sex_pdx::serial_record!("[bobbinsuite] case={} result=fail reason=qmd", case.name); continue; }
         };
+        if qmd::set_local_bytes(&mut qmd1, k.local_bytes).is_err() {
+            sex_pdx::serial_record!("[bobbinsuite] case={} result=fail reason=qmd_local", case.name);
+            continue;
+        }
         point += 1;
         let fence_word = FENCE_BASE + point as u32;
         let mut pw = [0u32; 64];
