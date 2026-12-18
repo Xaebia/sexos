@@ -9,8 +9,8 @@
 //! interpreter. Keys: Up/Down/Space/PgUp/PgDn/Home/End scroll, Right/Left pick a link
 //! or button, Enter opens it, Backspace goes back, `/` types an address, F11 closes.
 //! A page's own key handlers see each key first and may keep it.
-#![no_std]
-#![no_main]
+#![cfg_attr(not(target_os = "hermit"), no_std)]
+#![cfg_attr(not(target_os = "hermit"), no_main)]
 
 extern crate alloc;
 
@@ -54,6 +54,8 @@ mod watch_network;
 mod watch_ui;
 mod site_settings;
 mod gpu_info;
+mod webkit_policy;
+mod webkit_backend;
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -61,6 +63,7 @@ use sex_app::{files, nav, net, Event, Nav, Window};
 use sex_web::sex_html::{self, layout::Page, Host};
 use sex_js::{Document, Script};
 use sex_web::{Fonts, BAR};
+use webkit_backend::{EngineMode, JscSession, SexosInputEvent, WebKitSession};
 
 /// Narrowest half of a split view.
 const SPLIT_MIN: i32 = 320;
@@ -166,6 +169,7 @@ impl Pace {
     }
 }
 
+#[cfg(not(target_os = "hermit"))]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     web_record!("[web.fatal] {}", info);
@@ -387,6 +391,63 @@ struct LayoutPacing {
     owed: bool,
 }
 
+#[cfg(target_os = "hermit")]
+type InnerWindow = &'static mut Window;
+#[cfg(not(target_os = "hermit"))]
+type InnerWindow = Window;
+
+struct BrowserWindow(InnerWindow);
+
+impl BrowserWindow {
+    fn open() -> Self {
+        #[cfg(target_os = "hermit")]
+        {
+            Self(sex_std::window())
+        }
+        #[cfg(not(target_os = "hermit"))]
+        {
+            Self(Window::open())
+        }
+    }
+    fn close(self) -> ! {
+        #[cfg(target_os = "hermit")]
+        {
+            sex_app::launch::exit(0)
+        }
+        #[cfg(not(target_os = "hermit"))]
+        {
+            self.0.close()
+        }
+    }
+}
+
+impl core::ops::Deref for BrowserWindow {
+    type Target = Window;
+    fn deref(&self) -> &Self::Target {
+        #[cfg(target_os = "hermit")]
+        {
+            self.0
+        }
+        #[cfg(not(target_os = "hermit"))]
+        {
+            &self.0
+        }
+    }
+}
+
+impl core::ops::DerefMut for BrowserWindow {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        #[cfg(target_os = "hermit")]
+        {
+            self.0
+        }
+        #[cfg(not(target_os = "hermit"))]
+        {
+            &mut self.0
+        }
+    }
+}
+
 struct Browser {
     fullscreen_video: Option<fullscreen::Video>,
     fullscreen_pending: Option<fullscreen::Request>,
@@ -399,7 +460,7 @@ struct Browser {
     /// Compiled scripts and modules, shared by every page and frame this session
     /// (sex_js::CodeCache): a site's libraries are parsed once, not on each page.
     code_cache: alloc::rc::Rc<core::cell::RefCell<sex_js::CodeCache>>,
-    window: Window,
+    window: BrowserWindow,
     /// Physical pixels within this window's held grant; never swapped into an iframe.
     surface: viewport::Surface,
     reported_size: (usize, usize),
@@ -583,6 +644,13 @@ struct Browser {
     show_bookmarks_bar: bool,
     /// Persistent 3D / SPIR-V / NVK diagnostics state for `about:gpu`.
     gpu_diag: gpu_info::GpuDiagnostics,
+    /// Active page rendering engine (`WebKit` when linked & enabled, else `RustFallback`).
+    engine: EngineMode,
+    webkit: Option<WebKitSession>,
+    jsc: Option<JscSession>,
+    /// True only when the currently shown top-level page owns a WebKit view (false on
+    /// RustFallback pages like `about:*`, iframes, or POST navigations).
+    page_uses_webkit: bool,
 }
 
 /// Most iframes a page loads; more show as empty boxes.
@@ -832,6 +900,11 @@ impl Browser {
         self.press_link = None;
         self.focus = None;
         self.relayout();
+        if self.using_webkit() {
+            if let Some(wk) = self.webkit.as_mut() {
+                wk.resize(self.view.0.max(1) as u32, self.view.1.max(1) as u32);
+            }
+        }
         if let Some(script) = self.doc.script() { let _ = script.dispatch("resize"); }
         self.after_script(false);
         self.timers_changed();
@@ -1014,10 +1087,102 @@ impl Browser {
         self.frames.iter().filter_map(|f| f.timer).chain(self.timer).chain(self.waiting_half().and_then(|o| self.tabs[o].timer())).chain(self.profile.due).chain(self.code_store.due).chain(self.ws_due()).chain(self.backgrounds_due()).min()
     }
 
+    fn using_webkit(&self) -> bool {
+        webkit_backend::should_blit_webkit(self.engine, self.page_uses_webkit, self.in_frame.is_some())
+            && self.webkit.is_some()
+    }
+
+    fn eval_with_jsc(&mut self, source: &str, url: &str) -> Result<String, String> {
+        if self.jsc.is_none() {
+            self.jsc = JscSession::new();
+        }
+        let Self { window, jsc, .. } = self;
+        match jsc.as_mut() {
+            Some(vm) => {
+                let res = vm.eval_script(window, source, url);
+                vm.gc();
+                res
+            }
+            None => Err(String::from("JavaScriptCore not linked")),
+        }
+    }
+
+    fn engine_page(&mut self) -> String {
+        let jsc_probe = if JscSession::is_linked() {
+            match self.eval_with_jsc("1 + 2", "about:engine") {
+                Ok(v) => alloc::format!("eval(\"1 + 2\") = {v}"),
+                Err(e) => alloc::format!("error: {e}"),
+            }
+        } else {
+            String::from("not linked")
+        };
+        alloc::format!(
+            "<!doctype html><meta charset=utf-8><title>Engine — Kaleidoscope</title>\
+            <style>body{{font-family:sans-serif;max-width:44em;margin:2em auto;padding:0 1em;color:#222}}\
+            code{{background:#f2eff7;padding:2px 6px;border-radius:4px}}</style>\
+            <h1>Kaleidoscope Rendering Engine</h1>\
+            <p>Active mode: <code>{}</code> | WebKit linked: <code>{}</code> | Full WPE WebKit: <code>{}</code> | JavaScriptCore (JSCOnly) linked: <code>{}</code> ({}) | Current tab uses WebKit: <code>{}</code></p>\
+            <p>Override via CLI (<code>--engine=webkit</code> / <code>--engine=rust</code>) or config (<code>KALEIDOSCOPE_WEBKIT=1|0</code>).</p>",
+            self.engine.as_str(),
+            WebKitSession::is_linked(),
+            WebKitSession::is_full_engine(),
+            JscSession::is_linked(),
+            jsc_probe,
+            self.page_uses_webkit
+        )
+    }
+
+    fn fallback_to_rust(&mut self, reason: &str) {
+        if self.engine == EngineMode::RustFallback && !self.page_uses_webkit && self.webkit.is_none() { return; }
+        sex_pdx::serial_record!("[web.engine.fallback] reason={} url={}", reason, self.url);
+        self.engine = EngineMode::RustFallback;
+        self.page_uses_webkit = false;
+        self.webkit = None;
+        for t in &mut self.tabs {
+            t.clear_webkit();
+        }
+        let cur = self.url.clone();
+        if !cur.is_empty() {
+            self.open(&cur, false);
+        }
+    }
+
+    fn key_to_webkit_event(key: sex_pdx::app_key::Key, kind: u32) -> SexosInputEvent {
+        let mut ev = SexosInputEvent {
+            kind,
+            code: key.code as u32,
+            modifiers: (key.shift as u32) | ((key.control as u32) << 1) | ((key.alt as u32) << 2),
+            ..Default::default()
+        };
+        if let Some(ch) = sex_app::text(key) {
+            let mut tmp = [0u8; 4];
+            let s = ch.encode_utf8(&mut tmp);
+            let n = s.len().min(ev.utf8.len());
+            ev.utf8[..n].copy_from_slice(&s.as_bytes()[..n]);
+            ev.utf8_len = n as u32;
+        }
+        ev
+    }
+
     /// Runs the timers that are due, on every page.
     fn tick_all(&mut self) {
         self.ws_poll();
         let now = sex_pdx::get_ticks();
+        if self.using_webkit() {
+            let faulted = {
+                let Self { window, webkit, .. } = self;
+                if let Some(wk) = webkit.as_mut() {
+                    wk.tick(window, now);
+                    wk.webprocess_faulted()
+                } else {
+                    false
+                }
+            };
+            if faulted {
+                self.fallback_to_rust("webprocess_fault");
+                return;
+            }
+        }
         if self.profile.due.is_some_and(|d| d <= now) { self.profile.save(&mut self.window, wall(), false); }
         self.code_store.later(&self.code_cache.borrow());
         if self.code_store.due.is_some_and(|d| d <= now) { self.code_store.save(&mut self.window, &mut self.code_cache.borrow_mut()); }
@@ -1137,6 +1302,20 @@ impl Browser {
     }
 
     fn go_back(&mut self) {
+        if self.using_webkit() {
+            let went = {
+                let Self { window, webkit, .. } = self;
+                webkit.as_mut().is_some_and(|wk| wk.go_back(window))
+            };
+            if went {
+                if let Some(prev) = self.history.pop() {
+                    self.forward.push(self.url.clone());
+                    self.url = prev;
+                }
+                self.draw();
+                return;
+            }
+        }
         if let Some(prev) = self.history.pop() {
             let here = self.url.clone();
             self.open(&prev, false);
@@ -1145,6 +1324,20 @@ impl Browser {
     }
 
     fn go_forward(&mut self) {
+        if self.using_webkit() {
+            let went = {
+                let Self { window, webkit, .. } = self;
+                webkit.as_mut().is_some_and(|wk| wk.go_forward(window))
+            };
+            if went {
+                if let Some(next) = self.forward.pop() {
+                    self.history.push(self.url.clone());
+                    self.url = next;
+                }
+                self.draw();
+                return;
+            }
+        }
         if let Some(next) = self.forward.pop() {
             let here = self.url.clone();
             self.open(&next, false);
@@ -1153,6 +1346,24 @@ impl Browser {
     }
 
     fn reload_page(&mut self) {
+        if self.using_webkit() {
+            let (reloaded, faulted) = {
+                let Self { window, webkit, .. } = self;
+                if let Some(wk) = webkit.as_mut() {
+                    (wk.reload(window), wk.webprocess_faulted())
+                } else {
+                    (false, false)
+                }
+            };
+            if reloaded {
+                if faulted {
+                    self.fallback_to_rust("webprocess_fault");
+                } else {
+                    self.draw();
+                }
+                return;
+            }
+        }
         let u = self.url.clone();
         self.open(&u, false);
     }
@@ -1348,9 +1559,16 @@ impl Browser {
         if self.visiting {
             let (x, w) = self.pane();
             let bar_h = self.bar_h();
-            let pixels = &mut self.window.pixels()[..self.surface.pixels];
-            if let Some(mut t) = sex_web::column_below(pixels, self.surface.w, self.surface.h, self.scroll, x, w, bar_h) { sex_web::paint(&self.page, &mut self.fonts, &mut t, None); }
-            { FRAMES_SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed); } self.window.show_pixels(self.surface.w as usize, self.surface.h as usize);
+            let show_webkit = self.using_webkit();
+            let (sw, sh, sp) = (self.surface.w, self.surface.h, self.surface.pixels);
+            let pixels = &mut self.window.pixels()[..sp];
+            if let Some(mut t) = sex_web::column_below(pixels, sw, sh, self.scroll, x, w, bar_h) { sex_web::paint(&self.page, &mut self.fonts, &mut t, None); }
+            if show_webkit {
+                if let Some(wk) = self.webkit.as_mut() {
+                    let _ = wk.blit_to_pixels(pixels, sw as usize, sh as usize, x.max(0) as usize, w.max(0) as usize, bar_h.max(0) as usize);
+                }
+            }
+            { FRAMES_SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed); } self.window.show_pixels(sw as usize, sh as usize);
             return;
         }
         let start = sex_pdx::get_ticks();
@@ -1406,12 +1624,21 @@ impl Browser {
             permission: prompt.as_ref(),
             capturing: capturing,
         };
+        let pane_x = if pane.1 > 0 { pane.0.max(0) as usize } else { self.side().max(0) as usize };
+        let pane_w = if pane.1 > 0 { pane.1.max(0) as usize } else { (self.surface.w as usize).saturating_sub(pane_x) };
+        let bar_h = self.bar_h().max(0) as usize;
+        let show_webkit = self.using_webkit();
         let pixels = if pane.1 > 0 {
             &mut self.window.pixels()[..self.surface.pixels]
         } else {
             self.window.frame(self.surface.w as usize, self.surface.h as usize)
         };
         sex_web::frame_with(&self.page, &mut self.fonts, pixels, self.surface.w, self.surface.h, self.scroll, self.focus, &chrome);
+        if show_webkit {
+            if let Some(wk) = self.webkit.as_mut() {
+                let _ = wk.blit_to_pixels(pixels, self.surface.w as usize, self.surface.h as usize, pane_x, pane_w, bar_h);
+            }
+        }
         self.paint_frames();
         self.paint_agent_frame();
         { FRAMES_SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed); } self.window.show_pixels(self.surface.w as usize, self.surface.h as usize);
@@ -1866,6 +2093,54 @@ impl Browser {
         self.cancel_fetches();
         self.clear_media();
         for mut l in core::mem::take(&mut self.media_loads) { l.ex.cancel(&mut self.window); }
+        if self.engine == EngineMode::WebKit
+            && !webkit_backend::url_uses_rust_fallback(url, self.in_frame.is_some(), post.is_some())
+        {
+            if self.webkit.is_none() {
+                self.webkit = WebKitSession::new(self.view.0.max(1) as u32, self.view.1.max(1) as u32);
+            }
+            if self.webkit.is_none() {
+                self.fallback_to_rust("init_failed");
+                return;
+            }
+            self.page_uses_webkit = true;
+            self.draw();
+            let builtin_html = built_in(url);
+            let (faulted, new_title) = {
+                let Self { window, webkit, .. } = self;
+                if let Some(wk) = webkit.as_mut() {
+                    if let Some(html) = builtin_html {
+                        let _ = wk.load_html(window, html, url);
+                    } else {
+                        let _ = wk.navigate(window, url);
+                    }
+                    let faulted = wk.webprocess_faulted();
+                    let title = if !faulted {
+                        let st = wk.status();
+                        let title_len = st.title.iter().position(|&b| b == 0).unwrap_or(st.title.len());
+                        core::str::from_utf8(&st.title[..title_len]).ok().filter(|t| !t.is_empty()).map(String::from)
+                    } else {
+                        None
+                    };
+                    (faulted, title)
+                } else {
+                    (true, None)
+                }
+            };
+            if faulted {
+                self.fallback_to_rust("webprocess_fault");
+                return;
+            }
+            if let Some(t) = new_title {
+                self.page.title = t;
+            }
+            self.status = None;
+            self.draw();
+            return;
+        }
+        if self.in_frame.is_none() {
+            self.page_uses_webkit = false;
+        }
         self.draw();
         let begun = sex_pdx::get_ticks();
         let referrer = from.as_deref().zip(sex_fetch::Url::parse(url).ok()).and_then(|(f, t)| sex_fetch::referrer(f, &t)).unwrap_or_default();
@@ -1905,6 +2180,8 @@ impl Browser {
             (self.extensions_page(url), String::from("about:extensions"))
         } else if url == "about:gpu" || url.starts_with("about:gpu?") {
             (self.gpu_page(url), String::from("about:gpu"))
+        } else if url == "about:engine" {
+            (self.engine_page(), String::from(url))
         } else if let Some(page) = built_in(if url.is_empty() { "about:welcome" } else { url }) {
             (String::from(page), String::from(if url.is_empty() { "about:welcome" } else { url }))
         } else if let Some(file) = url.strip_prefix('@') {
@@ -3927,6 +4204,30 @@ impl Browser {
         }
 
         let (x, y) = (wx - px0, wy - bar_h);
+        if self.using_webkit() && y >= 0 {
+            let ev = match p.kind {
+                Kind::Move => SexosInputEvent { kind: webkit_backend::INPUT_POINTER_MOVE, x, y, ..Default::default() },
+                Kind::Down { button } => SexosInputEvent { kind: webkit_backend::INPUT_POINTER_DOWN, button: button as u32, x, y, ..Default::default() },
+                Kind::Up { button } => SexosInputEvent { kind: webkit_backend::INPUT_POINTER_UP, button: button as u32, x, y, ..Default::default() },
+                Kind::Wheel { steps } => SexosInputEvent { kind: webkit_backend::INPUT_SCROLL, x, y, scroll_dx: 0, scroll_dy: -(steps as i32) * 40, ..Default::default() },
+                Kind::Leave => return,
+            };
+            let faulted = {
+                let Self { window, webkit, .. } = self;
+                if let Some(wk) = webkit.as_mut() {
+                    wk.send_input(window, &ev);
+                    wk.webprocess_faulted()
+                } else {
+                    false
+                }
+            };
+            if faulted {
+                self.fallback_to_rust("webprocess_fault");
+            } else {
+                self.draw();
+            }
+            return;
+        }
         let (px, py) = (x, y + self.scroll);
         // Over a frame: the frame's page has the pointer, in its own coordinates.
         if y >= 0 && self.in_frame.is_none() {
@@ -4073,6 +4374,34 @@ impl Browser {
         if key.control && self.in_frame.is_none() && self.shortcut(key) { return; }
         if self.finding { return self.find_key(key); }
         if self.naming.is_some() { return self.name_key(key); }
+        if self.using_webkit() && self.editing.is_none() {
+            let ev = if key.code == 0x51 {
+                SexosInputEvent { kind: webkit_backend::INPUT_SCROLL, scroll_dy: (view - 40).max(40), ..Default::default() }
+            } else if key.code == 0x49 {
+                SexosInputEvent { kind: webkit_backend::INPUT_SCROLL, scroll_dy: -(view - 40).max(40), ..Default::default() }
+            } else {
+                match nav(key) {
+                    Some(Nav::Down) => SexosInputEvent { kind: webkit_backend::INPUT_SCROLL, scroll_dy: 40, ..Default::default() },
+                    Some(Nav::Up) => SexosInputEvent { kind: webkit_backend::INPUT_SCROLL, scroll_dy: -40, ..Default::default() },
+                    _ => Self::key_to_webkit_event(key, webkit_backend::INPUT_KEY_DOWN),
+                }
+            };
+            let faulted = {
+                let Self { window, webkit, .. } = self;
+                if let Some(wk) = webkit.as_mut() {
+                    wk.send_input(window, &ev);
+                    wk.webprocess_faulted()
+                } else {
+                    false
+                }
+            };
+            if faulted {
+                self.fallback_to_rust("webprocess_fault");
+            } else {
+                self.draw();
+            }
+            return;
+        }
         if self.editing.is_none() && self.page_key(key, "keydown") { return; }
         if fresh_f && self.editing.is_none() {
             let doc = self.doc.get_ref();
@@ -4191,9 +4520,21 @@ fn dev_prelude(window: &mut Window) {
 
 // The stack size is linked in (build.rs): layout recurses per nesting level, and
 // scripts call back into it.
+#[cfg(target_os = "hermit")]
+fn main() {
+    std::panic::set_hook(alloc::boxed::Box::new(|info| {
+        web_record!("[web.fatal] {}", info);
+    }));
+    run_browser(BrowserWindow::open());
+}
+
+#[cfg(not(target_os = "hermit"))]
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    let mut window = Window::open();
+    run_browser(BrowserWindow::open());
+}
+
+fn run_browser(mut window: BrowserWindow) -> ! {
     WINDOW_IS[0].store(window.target, core::sync::atomic::Ordering::Relaxed);
     WINDOW_IS[1].store(window.task, core::sync::atomic::Ordering::Relaxed);
     window.title(b"Kaleidoscope");
@@ -4201,6 +4542,21 @@ pub extern "C" fn _start() -> ! {
     dev_prelude(&mut window);
     let mut args = [0u8; sex_pdx::fs::ARGS_MAX];
     let given = String::from(core::str::from_utf8(files::args(&mut window, &mut args)).unwrap_or("").trim());
+    let config_webkit = webkit_backend::read_config_webkit(&mut window);
+    let selection = webkit_backend::select_engine(
+        &given,
+        config_webkit,
+        WebKitSession::is_linked(),
+        WebKitSession::is_full_engine(),
+    );
+    sex_pdx::serial_record!(
+        "[web.engine] mode={} requested_webkit={} linked={} full_engine={} jsc_linked={}",
+        selection.mode.as_str(),
+        selection.requested_webkit as u8,
+        selection.linked as u8,
+        selection.full_engine as u8,
+        JscSession::is_linked() as u8
+    );
     let Some(fonts) = Fonts::new() else { window.show(b"Kaleidoscope: the fonts could not be loaded."); loop { if let Event::Close = window.next() { window.close() } } };
     let (width, height) = window.size();
     let surface = viewport::Surface::checked(width, height, window.pixels().len())
@@ -4212,7 +4568,7 @@ pub extern "C" fn _start() -> ! {
         fullscreen_clicks: Default::default(), fullscreen_f_down: false, #[cfg(feature = "baseline-jit")] jit_enabled: !given.split_ascii_whitespace().any(|a| a == "--no-jit"), code_cache: alloc::rc::Rc::new(core::cell::RefCell::new(sex_js::CodeCache::new(CODE_CACHE_BYTES))), window, surface, reported_size: (width, height), fonts, page, doc, sheets: Vec::new(), timer: None, timeline: Default::default(), animating: false, canvases: sex_web::canvas::PageCanvases::new(), media: Vec::new(), media_asked: false, watch_runtime: None, media_loads: Vec::new(), fetch_waiting: Vec::new(), fetch_going: Vec::new(), pictures: Default::default(), url: String::new(), history: Vec::new(), scroll: 0, focus: None, editing: None, status: None, buf: Vec::new(), full_redraw: true, jar: Default::default(), storage: Default::default(), jarbox: Default::default(), press_link: None, script_scroll: 0, hover_css: false, post: None, import_map: Vec::new(), view, parent: None, frames: Vec::new(), in_frame: None, frame_dirty: false, referrer_next: None, reader_pending: None, nav_from: None, frames_check: false,
         tabs: Vec::new(), active: 0, forward: Vec::new(), profile: Default::default(), code_store: Default::default(), http_cache: Default::default(), prefetched: Vec::new(), prefetch_going: Vec::new(), suggestions: Vec::new(), chosen: None,
         find: None, find_at: 0, marks: Vec::new(), finding: false, laid_zoom: 100, layout_pacing: Default::default(), stop: false, stop_looked: 0, backlog: Vec::new(), in_tick: false, sockets: Vec::new(), downloads: Vec::new(), download_resumes: Vec::new(), download_failures: Vec::new(), download_events: Vec::new(), download_status: None, web_fonts: Vec::new(),
-        shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new() };
+        shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new(), engine: selection.mode, webkit: None, jsc: None, page_uses_webkit: false };
     b.profile = profile::Profile::load(&mut b.window, wall());
     b.vertical = profile::vertical_tabs(&mut b.window);
     b.view = b.page_view();
@@ -4249,7 +4605,7 @@ pub extern "C" fn _start() -> ! {
         }
     } else {
         // Started without an address, Kaleidoscope opens the tabs it had last time.
-        let address = given.split_ascii_whitespace().find(|a| !a.starts_with("--"));
+        let address = given.split_ascii_whitespace().find(|a| !a.starts_with("--") && !a.starts_with("KALEIDOSCOPE_WEBKIT="));
         if address.is_some() || !b.keep_session || b.jarbox == profile::Jarbox::Private || !b.restore_session() {
             let first = address.unwrap_or(first_page()).to_string();
             b.open(&first, false);
@@ -4324,7 +4680,23 @@ pub extern "C" fn _start() -> ! {
             }
             Event::KeyUp(key) => {
                 if key.code == 0x21 { b.fullscreen_f_down = false; }
-                if b.editing.is_none() && !b.finding && b.naming.is_none() { b.page_key(key, "keyup"); }
+                if b.using_webkit() && b.editing.is_none() && !b.finding && b.naming.is_none() {
+                    let ev = Browser::key_to_webkit_event(key, webkit_backend::INPUT_KEY_UP);
+                    let faulted = {
+                        let Browser { window, webkit, .. } = &mut b;
+                        if let Some(wk) = webkit.as_mut() {
+                            wk.send_input(window, &ev);
+                            wk.webprocess_faulted()
+                        } else {
+                            false
+                        }
+                    };
+                    if faulted {
+                        b.fallback_to_rust("webprocess_fault");
+                    }
+                } else if b.editing.is_none() && !b.finding && b.naming.is_none() {
+                    b.page_key(key, "keyup");
+                }
             }
             Event::Menu(m) => b.menu_answer(m),
             Event::Drop { .. } | Event::DragEnded { .. } | Event::Hidden(_) | Event::Shown => {}
