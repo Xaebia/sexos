@@ -834,6 +834,7 @@ dependencies = [
 name = "brootlite"
 version = "0.1.0"
 dependencies = [
+ "qupid-player",
  "sex-app",
  "sex-fetch",
  "sex-font",
@@ -7974,6 +7975,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "73072a9470554c8e794778acece2312661218aaabb635600957d952cf01c716e"
 
 [[package]]
+name = "parlor"
+version = "0.1.0"
+dependencies = [
+ "parlor-core",
+ "sex-std",
+]
+
+[[package]]
+name = "parlor-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "sex-http",
+ "sxp-cap",
+ "sxp-ns",
+ "sxp-wire",
+]
+
+[[package]]
 name = "parse-zoneinfo"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8352,6 +8372,7 @@ dependencies = [
 name = "play"
 version = "0.1.0"
 dependencies = [
+ "qupid-player",
  "sex-app",
  "sex-episodes",
  "sex-fetch",
@@ -8706,6 +8727,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
+]
+
+[[package]]
+name = "qupid-player"
+version = "0.1.0"
+dependencies = [
+ "sex-app",
+ "sex-episodes",
+ "sex-fetch",
+ "sex-font",
+ "sex-media",
+ "sex-pdx",
+ "sex-theme",
 ]
 
 [[package]]

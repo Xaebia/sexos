@@ -1277,3 +1277,170 @@ impl Drop for Player {
         }
     }
 }
+/// How a decoded video frame is mapped into a target viewport rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScaleMode {
+    /// Preserve aspect ratio, fitting entirely inside the viewport (letterbox/pillarbox).
+    Fit,
+    /// Preserve aspect ratio, filling the entire viewport (center-cropped).
+    Fill,
+}
+
+/// Target rectangle inside a destination pixel buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewportRect {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+/// Zero-allocation strided blit from a decoded XRGB/BGRA frame (`src_w`×`src_h`) directly
+/// into `dst` (`dst_stride`×`dst_h`) within `rect`. Uses fast `copy_from_slice` on 1:1
+/// matches and 16.16 fixed-point scaling otherwise, filling letterbox margins with `bg`.
+pub fn blit_frame(
+    src: &[u32],
+    src_w: usize,
+    src_h: usize,
+    dst: &mut [u32],
+    dst_stride: usize,
+    dst_h: usize,
+    rect: ViewportRect,
+    mode: ScaleMode,
+    bg: u32,
+) {
+    let rx0 = rect.x.min(dst_stride);
+    let ry0 = rect.y.min(dst_h);
+    let rx1 = rect.x.saturating_add(rect.w).min(dst_stride);
+    let ry1 = rect.y.saturating_add(rect.h).min(dst_h);
+    let rw = rx1.saturating_sub(rx0);
+    let rh = ry1.saturating_sub(ry0);
+    if rw == 0 || rh == 0 {
+        return;
+    }
+    if src.is_empty() || src_w == 0 || src_h == 0 || src.len() < src_w.saturating_mul(src_h) {
+        for y in ry0..ry1 {
+            let row = y * dst_stride;
+            if row + rx1 <= dst.len() {
+                dst[row + rx0..row + rx1].fill(bg);
+            }
+        }
+        return;
+    }
+
+    // Compute destination draw box and source crop box in fixed-point-safe integer math.
+    let (draw_x, draw_y, draw_w, draw_h, crop_x, crop_y, crop_w, crop_h) = match mode {
+        ScaleMode::Fit => {
+            // Compare src_w / src_h vs rw / rh via cross-multiplication.
+            let (dw, dh) = if (src_w as u64) * (rh as u64) >= (rw as u64) * (src_h as u64) {
+                let dw = rw;
+                let dh = (((rw as u64) * (src_h as u64)) / (src_w as u64)).max(1) as usize;
+                (dw, dh.min(rh))
+            } else {
+                let dh = rh;
+                let dw = (((rh as u64) * (src_w as u64)) / (src_h as u64)).max(1) as usize;
+                (dw.min(rw), dh)
+            };
+            let dx = rx0 + (rw - dw) / 2;
+            let dy = ry0 + (rh - dh) / 2;
+            (dx, dy, dw, dh, 0usize, 0usize, src_w, src_h)
+        }
+        ScaleMode::Fill => {
+            let (cw, ch) = if (src_w as u64) * (rh as u64) >= (rw as u64) * (src_h as u64) {
+                // Source is wider than viewport: crop left/right.
+                let cw = (((src_h as u64) * (rw as u64)) / (rh as u64)).clamp(1, src_w as u64) as usize;
+                (cw, src_h)
+            } else {
+                // Source is taller than viewport: crop top/bottom.
+                let ch = (((src_w as u64) * (rh as u64)) / (rw as u64)).clamp(1, src_h as u64) as usize;
+                (src_w, ch)
+            };
+            let cx = (src_w - cw) / 2;
+            let cy = (src_h - ch) / 2;
+            (rx0, ry0, rw, rh, cx, cy, cw, ch)
+        }
+    };
+
+    // Fill letterbox top/bottom bands.
+    for y in ry0..draw_y {
+        let row = y * dst_stride;
+        if row + rx1 <= dst.len() {
+            dst[row + rx0..row + rx1].fill(bg);
+        }
+    }
+    for y in (draw_y + draw_h)..ry1 {
+        let row = y * dst_stride;
+        if row + rx1 <= dst.len() {
+            dst[row + rx0..row + rx1].fill(bg);
+        }
+    }
+
+    let exact_1to1 = crop_w == draw_w && crop_h == draw_h;
+    let step_x: u64 = if exact_1to1 {
+        1 << 16
+    } else {
+        ((crop_w as u64) << 16) / (draw_w.max(1) as u64)
+    };
+    let step_y: u64 = if exact_1to1 {
+        1 << 16
+    } else {
+        ((crop_h as u64) << 16) / (draw_h.max(1) as u64)
+    };
+
+    let mut sy_fp: u64 = 0;
+    for dy_rel in 0..draw_h {
+        let y = draw_y + dy_rel;
+        let dst_row_start = y * dst_stride;
+        if dst_row_start + rx1 > dst.len() {
+            break;
+        }
+        // Left & right pillarbox bars.
+        if draw_x > rx0 {
+            dst[dst_row_start + rx0..dst_row_start + draw_x].fill(bg);
+        }
+        if draw_x + draw_w < rx1 {
+            dst[dst_row_start + draw_x + draw_w..dst_row_start + rx1].fill(bg);
+        }
+
+        let sy = (crop_y + (sy_fp >> 16) as usize).min(src_h - 1);
+        let src_row = &src[sy * src_w..(sy + 1) * src_w];
+        let dst_slice = &mut dst[dst_row_start + draw_x..dst_row_start + draw_x + draw_w];
+
+        if exact_1to1 {
+            dst_slice.copy_from_slice(&src_row[crop_x..crop_x + draw_w]);
+        } else {
+            let mut sx_fp: u64 = 0;
+            for out_px in dst_slice.iter_mut() {
+                let sx = (crop_x + (sx_fp >> 16) as usize).min(src_w - 1);
+                *out_px = src_row[sx];
+                sx_fp += step_x;
+            }
+        }
+        sy_fp += step_y;
+    }
+}
+
+impl Player {
+    /// Blit the current decoded frame directly into `dst` within `rect` without allocating.
+    pub fn blit_into(
+        &self,
+        dst: &mut [u32],
+        dst_stride: usize,
+        dst_h: usize,
+        rect: ViewportRect,
+        mode: ScaleMode,
+        bg: u32,
+    ) {
+        blit_frame(
+            &self.current,
+            self.w,
+            self.h,
+            dst,
+            dst_stride,
+            dst_h,
+            rect,
+            mode,
+            bg,
+        );
+    }
+}

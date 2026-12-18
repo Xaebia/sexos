@@ -12,7 +12,7 @@ fn texts(line: &str) -> Vec<String> {
 
 #[test]
 fn commands_and_subcommands() {
-    assert_eq!(texts("so"), ["sort-by"]);
+    assert_eq!(texts("so"), ["sort", "sort-by"]);
     assert_eq!(texts("ls | wh"), ["where"]);
     assert_eq!(texts("gr"), ["greet", "group-by"]);
     assert_eq!(texts("math "), ["avg", "max", "min", "sum"]);
