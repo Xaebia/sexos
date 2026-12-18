@@ -166,6 +166,28 @@ struct Inner<P: Platform> {
     st: St,
     /// A sequence holds the KV cache.
     busy: bool,
+    /// Positions run and milliseconds spent since the last rate line.
+    rate: (usize, u64),
+}
+
+/// Positions between `[zebra.gpu] rate` lines.
+const RATE_EVERY: usize = 64;
+
+impl<P: Platform> Inner<P> {
+    fn count(&mut self, positions: usize, ms: u64) {
+        self.rate.0 += positions;
+        self.rate.1 += ms;
+        if self.rate.0 >= RATE_EVERY {
+            self.flush_rate();
+        }
+    }
+    fn flush_rate(&mut self) {
+        let (n, ms) = core::mem::take(&mut self.rate);
+        if n > 0 {
+            let per_s = n as u64 * 1000 / ms.max(1);
+            self.dev.queue.log(&format!("[zebra.gpu] rate positions={n} ms={ms} per_s={per_s}"));
+        }
+    }
 }
 
 // SAFETY: the raw pointers inside (ring and status pages of this program's own GPU
@@ -578,7 +600,7 @@ impl<P: Platform> SatinModel<P> {
         );
         dev.queue.log(&line);
         let st = St { pipes, staging, layers, out_norm, output, freqs, acts, shape };
-        let inner = Inner { dev, st, busy: false };
+        let inner = Inner { dev, st, busy: false, rate: (0, 0) };
         Ok(Arc::new(SatinModel { weight_bytes, inner: Arc::new(Mutex::new(inner)), ctx }))
     }
 }
@@ -589,6 +611,9 @@ impl<P: Platform> GpuBackend for SatinModel<P> {
     }
     fn weight_bytes(&self) -> usize {
         self.weight_bytes
+    }
+    fn max_ctx(&self) -> usize {
+        self.ctx
     }
     fn seq(&self, ctx: usize) -> Result<Box<dyn Accel>, String> {
         if ctx > self.ctx {
@@ -613,6 +638,7 @@ pub struct SatinSeq<P: Platform> {
 impl<P: Platform> Drop for SatinSeq<P> {
     fn drop(&mut self) {
         if let Ok(mut g) = self.inner.lock() {
+            g.flush_rate();
             g.busy = false;
         }
     }
@@ -626,6 +652,7 @@ fn fatal<P: Platform>(g: &Inner<P>, what: &str, why: String) -> ! {
 impl<P: Platform> Accel for SatinSeq<P> {
     fn run(&mut self, pos: usize, x: &[f32], mut all: Option<&mut [f32]>, mut last: Option<&mut [f32]>) {
         let mut g = self.inner.lock().unwrap();
+        let began = g.dev.queue.now_ms();
         let (dim, vocab) = (g.st.shape.dim, g.st.shape.vocab);
         let n = x.len() / dim;
         for i in 0..n {
@@ -654,6 +681,8 @@ impl<P: Platform> Accel for SatinSeq<P> {
         if let (Some(a), Some(l)) = (all, last) {
             l.copy_from_slice(&a[(n - 1) * vocab..n * vocab]);
         }
+        let ms = g.dev.queue.now_ms().saturating_sub(began);
+        g.count(n, ms);
     }
 
     fn batch(&self) -> usize {
