@@ -1,0 +1,20 @@
+# PR 1578 (Megawave 6 Lane P19): docs, GitHub Pages (#1349), config 0087
+# (TELEMETRY_OPT_IN default 0), and pure no_std crash telemetry scrubbing helpers.
+# Host/CI gates cover site generation, link checks, config round-trip, and scrubbing.
+# This x17 check confirms the baseline diagnostic commands documented in USER.md and
+# TROUBLESHOOTING.md remain healthy with zero crashes or panics.
+name = "pr-1578"
+about = "P19 docs/site/telemetry baseline: Spindle crashes and hw commands healthy, zero panics"
+proof = "P19"
+
+[[step]]
+send = "crashes"
+wait = 6
+expect = ['\[spindle\.crashes\] count=|Nothing has crashed|records']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw"
+wait = 8
+expect = ['\[hw\.device\]|\[hw\.census\]']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
