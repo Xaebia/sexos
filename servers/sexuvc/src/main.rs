@@ -29,7 +29,7 @@ use sex_uvc::virtual_cam::{
 };
 use sex_uvc::SyntheticUvcDevice;
 
-const HEAP_BYTES: usize = 2 * 1024 * 1024;
+const HEAP_BYTES: usize = 4 * 1024 * 1024;
 #[repr(align(4096))]
 #[allow(dead_code)]
 struct HeapBytes([u8; HEAP_BYTES]);
@@ -184,18 +184,16 @@ impl UvcDriverServer {
         grant_table.grant(1, 1920, 1080, 60);
         grant_table.grant(2, 1280, 720, 60);
 
-        let virtual_cam = VirtualCamRing::with_max_frame(
+        let virtual_cam = VirtualCamRing::new(
             VirtualCamSource::Program,
-            640,
-            480,
-            VirtualCamFormat::Yuy2,
+            sex_pdx::usb_uvc::FRAME_SLOT_BYTES,
         )
         .expect("virtual cam ring");
 
         Self {
             grant_table,
-            assembler: UvcStreamAssembler::new(4 * 1024 * 1024),
-            assembler_15: UvcFrameAssembler::new(UvcPixelFormat::Yuy2, 4 * 1024 * 1024),
+            assembler: UvcStreamAssembler::new(2 * 1024 * 1024),
+            assembler_15: UvcFrameAssembler::new(UvcPixelFormat::Yuy2, 2 * 1024 * 1024),
             isp: Isp3aController::new(Isp3aConfig::default()),
             focus_pos: 512,
             auto_focus: true,
@@ -776,14 +774,15 @@ pub extern "C" fn _start() -> ! {
     let mut pump = UsbFramePump::new();
     let mut chunk_buf = [0u8; sex_pdx::usb_uvc::MAX_CHUNK];
 
-    // If no physical USB camera is present at boot (e.g. QEMU), keep the deterministic
-    // SyntheticUvcDevice fallback intact and exercise UVC 1.5 + 3A + VirtualCamRing.
+    // If no physical USB camera is present at boot (e.g. QEMU), keep a compact deterministic
+    // SyntheticUvcDevice self-test so descriptors + UVC 1.5 reassembly are exercised without
+    // churning multi-MiB frames on the fixed server heap, then drop boot-probe buffers.
     if shared.and_then(|s| s.camera()).is_none() {
-        let mut synthetic = SyntheticUvcDevice::new(640, 480, 30);
+        let mut synthetic = SyntheticUvcDevice::new(160, 120, 30);
         let descriptors = synthetic.binary_descriptors();
 
         if let Some(desc) = server.enumerate_device(&descriptors, 0x1d6b, 0x0002, "SexOS UVC Webcam") {
-            if server.negotiate_probe_commit(0, &desc, 640, 480, 30) {
+            if server.negotiate_probe_commit(0, &desc, 160, 120, 30) {
                 for _ in 0..3 {
                     let packets = synthetic.next_frame_packets();
                     for pkt in &packets {
@@ -792,6 +791,8 @@ pub extern "C" fn _start() -> ! {
                 }
             }
         }
+        server.assembler = UvcStreamAssembler::new(2 * 1024 * 1024);
+        server.assembler_15 = UvcFrameAssembler::new(UvcPixelFormat::Yuy2, 2 * 1024 * 1024);
     }
 
     loop {
