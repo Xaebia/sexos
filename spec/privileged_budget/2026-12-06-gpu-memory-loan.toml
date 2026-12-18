@@ -1,0 +1,2 @@
+change = 200
+reason = "Raised. GPU memory loan (lend to the caller's own IOMMU domain, the 4 GiB second window for the GPU service, the consent table in sex-iommu): 112 lines in kernel/src and about 80 in sex-iommu. It maps IOMMU tables and checks loans against program memory, which only the kernel can do."

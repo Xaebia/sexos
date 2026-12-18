@@ -1,0 +1,2 @@
+change = 5
+reason = "Raised. Master moved after PR 1501 (RTX driver fold) was measured and used 5 more lines of the shared room, so the merged tree is 28,645 against 28,644. No new kernel code: this file only settles the crossing (4 lines left as room). If PR 1504 lands later, its own crossing file replaces this count."
