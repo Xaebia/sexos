@@ -43,6 +43,11 @@ fn verify_browser_source_grants(holder:&crate::capability::ProtectionDomain,plan
     ti
 }
 
+fn grant_fresh(pd: &crate::capability::ProtectionDomain, slot: u64, data: crate::capability::CapabilityData, msg: &str) {
+    assert!(pd.find_capability(slot as u32).is_none(), "{}", msg);
+    pd.grant_capability(slot, data);
+}
+
 /// BOOT-only service edge for a fresh reserved Browser, with exact registered
 /// holder/service context checks and actual table readback before any admission.
 fn grant_browser_successor_route(pd:&crate::capability::ProtectionDomain,slot:u64,service:u32){
@@ -80,105 +85,52 @@ pub fn init() {
     let modules = modules_res.unwrap();
     serial_println!("init: Found {} Limine modules", modules.modules().len());
 
-    let mut sexdisp_id = 0;
-    let mut sexdrive_id = 0;
-    let mut silkshell_id = 0;
-    let mut sexinput_id = 0;
-    let mut sexusb_id = 0;
-    let mut silkbar_id = 0;
-    let mut linen_id = 0;
-    let mut sexstore_id = 0;
-    let mut quil_id = 0;
-    let mut sexbell_id = 0;
-    let mut sexfiles_id = 0;
-    let mut spindle_id = 0;
+    let mut ids = [0u32; 16];
     let mut sexnet_id = 0;
-    let mut kaleido_id = 0;
-    let mut sext_id = 0;
 
     // Fixed Spawn Order (Deterministic IDs)
     let module_paths = ["sexdisplay", "sexdrive", "silk-shell", "sexinput", "sexusb", "silkbar", "linen", "sexstore", "quil", "sexbell", "sexfiles", "spindle", "sexnet", "sext", "kaleidoscope"];
     crate::app_resources::plan_boot_apps(&sex_pdx::app_catalog::TARGETS);
     for (i, target) in module_paths.iter().enumerate() {
         let domain_id = (i + 1) as u8;
-        for module in modules.modules() {
-            let path = module.path();
-            if path.contains(target) {
-                serial_println!("[bootgraph.pd.spawn.begin] pd={}", target);
-                let key=sex_pdx::organs::service_key(domain_id);
-                let cost=crate::boot_cost::now();
-                let spawned=if key!=domain_id {
-                    crate::pd::create::create_boot_domain(path,None,domain_id,key)
-                }else{pdx_spawn(path, domain_id)};
-                crate::boot_cost::add(crate::boot_cost::Bucket::Spawn,cost,1);
-                match spawned {
-                    Ok(id) => {
-                        serial_println!("✓ Spawned PD {}: {} (Domain {})", id, path, domain_id);
-                        serial_println!(
-                            "[bootgraph.pd.spawn.ok] pd={} id={} pkey={}",
-                            target, id, domain_id
-                        );
-                        if domain_id == 1 { 
-                            sexdisp_id = id; 
-                            unsafe { SEXDISPLAY_PD_ID = id; }
-                            
-                            use crate::graphics::gpu_lease::claim_primary_for_pd1;
-                            let lease = claim_primary_for_pd1();
-                            
-                            use crate::ipc::DOMAIN_REGISTRY;
-                            let pd_ptr = DOMAIN_REGISTRY.get(id).expect("PD1 not in registry");
-                            let main_task_ptr = (*pd_ptr).main_task.load(core::sync::atomic::Ordering::Acquire);
-                            if !main_task_ptr.is_null() {
-                                let main_task = unsafe { &mut *main_task_ptr };
-                                main_task.ext_init = Some(crate::scheduler::InitArg { display_lease: lease });
-                            }
-                        } else if domain_id == 2 {
-                            sexdrive_id = id;
-                        } else if domain_id == 3 {
-                            silkshell_id = id;
-                        } else if domain_id == 4 {
-                            sexinput_id = id;
-                        } else if domain_id == 5 {
-                            sexusb_id = id;
-                        } else if domain_id == 6 {
-                            silkbar_id = id;
-                        } else if domain_id == 7 {
-                            linen_id = id;
-                        } else if domain_id == 8 {
-                            sexstore_id = id;
-                            serial_println!("[kernel.sexstore.spawn] id={}", id);
-                        } else if domain_id == 9 {
-                            quil_id = id;
-                            serial_println!("[kernel.spawn.quil] id={} path={}", id, path);
-                        } else if domain_id == 10 {
-                            sexbell_id = id;
-                            serial_println!("[kernel.spawn.sexbell] id={} path={}", id, path);
-                        } else if domain_id == 11 {
-                            sexfiles_id = id;
-                            serial_println!("[kernel.spawn.sexfiles] id={} path={}", id, path);
-                        } else if domain_id == 12 {
-                            spindle_id = id;
-                            serial_println!("[kernel.spawn.spindle] id={} path={}", id, path);
-                        } else if domain_id == 13 {
-                            sexnet_id = id;
-                            serial_println!("[kernel.spawn.sexnet] id={} path={}", id, path);
-                        } else if domain_id == 14 {
-                            sext_id = id;
-                            serial_println!("[kernel.spawn.sext] id={} domain_id={}", id, domain_id);
-                        } else if domain_id == 15 {
-                            kaleido_id = id;
-                            serial_println!("[kernel.spawn.kaleidoscope] id={} domain_id={}", id, domain_id);
-                        }
+        let Some(module) = modules.modules().iter().find(|m| m.path().contains(target)) else { continue };
+        let path = module.path();
+        serial_println!("[bootgraph.pd.spawn.begin] pd={}", target);
+        let key = sex_pdx::organs::service_key(domain_id);
+        let cost = crate::boot_cost::now();
+        let spawned = if key != domain_id {
+            crate::pd::create::create_boot_domain(path, None, domain_id, key)
+        } else { pdx_spawn(path, domain_id) };
+        crate::boot_cost::add(crate::boot_cost::Bucket::Spawn, cost, 1);
+        match spawned {
+            Ok(id) => {
+                serial_println!("✓ Spawned PD {}: {} (Domain {})", id, path, domain_id);
+                serial_println!("[bootgraph.pd.spawn.ok] pd={} id={} pkey={}", target, id, domain_id);
+                ids[domain_id as usize] = id;
+                if domain_id == 1 {
+                    unsafe { SEXDISPLAY_PD_ID = id; }
+                    let lease = crate::graphics::gpu_lease::claim_primary_for_pd1();
+                    let pd_ptr = crate::ipc::DOMAIN_REGISTRY.get(id).expect("PD1 not in registry");
+                    let main_task_ptr = (*pd_ptr).main_task.load(core::sync::atomic::Ordering::Acquire);
+                    if !main_task_ptr.is_null() {
+                        unsafe { (*main_task_ptr).ext_init = Some(crate::scheduler::InitArg { display_lease: lease }); }
                     }
-                    Err(e) => {
-                        serial_println!("!! Spawn Error {}: {}", path, e);
-                        serial_println!("[bootgraph.pd.spawn.err] pd={} reason=spawn_failed", target);
-                    }
+                } else if domain_id == 8 {
+                    serial_println!("[kernel.sexstore.spawn] id={}", id);
+                } else if (9..=13).contains(&domain_id) {
+                    serial_println!("[kernel.spawn.{}] id={} path={}", target, id, path);
+                    if domain_id == 13 { sexnet_id = id; }
+                } else if domain_id >= 14 {
+                    serial_println!("[kernel.spawn.{}] id={} domain_id={}", target, id, domain_id);
                 }
-                break;
+            }
+            Err(e) => {
+                serial_println!("!! Spawn Error {}: {}", path, e);
+                serial_println!("[bootgraph.pd.spawn.err] pd={} reason=spawn_failed", target);
             }
         }
     }
+    let [_, sexdisp_id, sexdrive_id, silkshell_id, sexinput_id, sexusb_id, silkbar_id, linen_id, _sexstore_id, quil_id, sexbell_id, sexfiles_id, spindle_id, _, sext_id, kaleido_id] = ids;
 
     // Every BOOT-reserved successor incarnation in the app catalog, each with
     // its own layout; the boot incarnation's hardware key is reused only after
@@ -194,28 +146,20 @@ pub fn init() {
         assert_eq!(created,incarnation.target,"BOOT_SUCCESSOR_IDENTITY");
     }
 
-    // The ACPI service: firmware AML in ring 3, in the Senses organ (lid, battery,
-    // thermal). Optional: without it the kernel still shuts down, restarts and hears
-    // the power button from the tables alone.
-    let mut sexacpi_id=0;
-    if let Some(module)=modules.modules().iter().find(|m|m.path().contains("sexacpi")) {
-        let id=sex_pdx::power::ACPI_SERVICE_PD;
-        match crate::pd::create::create_boot_domain(module.path(),Some(id),id as u8,sex_pdx::power::ACPI_SERVICE_KEY) {
-            Ok(created)=>{assert_eq!(created,id,"BOOT_ACPI_IDENTITY");sexacpi_id=created;
-                serial_println!("[kernel.spawn.sexacpi] id={} key={} organ=senses",created,sex_pdx::power::ACPI_SERVICE_KEY);}
-            Err(e)=>{serial_println!("[kernel.spawn.sexacpi] failed={}",e);}
-        }
-    }
-
-    // Denim, compressed memory: a program's cold heap pages packed in Denim's own
-    // memory. Optional: without it no page ever goes out.
+    // Optional services & drivers (ACPI, Denim, Cufflinks, SexUVC, Saddle, GPU).
     let spawn_opt = |suffix: &str, id: u32, key: u8, name: &str, organ: &str| -> u32 {
-        let Some(m) = modules.modules().iter().find(|m| m.path().ends_with(suffix)) else { return 0 };
+        let Some(m) = modules.modules().iter().find(|m| if suffix.starts_with('/') { m.path().ends_with(suffix) } else { m.path().contains(suffix) }) else { return 0 };
         match crate::pd::create::create_boot_domain(m.path(), Some(id), id as u8, key) {
             Ok(c) => { assert_eq!(c, id, "BOOT_OPT_IDENTITY"); serial_println!("[kernel.spawn.{}] id={} key={} organ={}", name, c, key, organ); c }
             Err(e) => { serial_println!("[kernel.spawn.{}] failed={}", name, e); 0 }
         }
     };
+    // The ACPI service: firmware AML in ring 3, in the Senses organ (lid, battery,
+    // thermal). Optional: without it the kernel still shuts down, restarts and hears
+    // the power button from the tables alone.
+    let sexacpi_id = spawn_opt("sexacpi", sex_pdx::power::ACPI_SERVICE_PD, sex_pdx::power::ACPI_SERVICE_KEY, "sexacpi", "senses");
+    // Denim, compressed memory: a program's cold heap pages packed in Denim's own
+    // memory. Optional: without it no page ever goes out.
     let denim_id = spawn_opt("/denim", sex_pdx::denim::DENIM_PD, sex_pdx::denim::DENIM_KEY, "denim", "memory");
     let cufflinks_id = spawn_opt("/cufflinks", sex_pdx::bt_hci::CUFFLINKS_PD, sex_pdx::bt_hci::CUFFLINKS_KEY, "cufflinks", "senses");
     let sexuvc_id = spawn_opt("/sexuvc", sex_pdx::usb_uvc::SEXUVC_PD, sex_pdx::usb_uvc::SEXUVC_KEY, "sexuvc", "senses");
@@ -232,7 +176,7 @@ pub fn init() {
         assert_eq!(sexinput_id, sex_pdx::shell_ready::INPUT_PD_ID, "SHELL_READY_INPUT_ID_MISMATCH");
     }
     let service_ids: sex_pdx::boot_routes::Ids = [0, sexdisp_id, sexdrive_id, silkshell_id, sexinput_id, sexusb_id,
-        silkbar_id, linen_id, sexstore_id, quil_id, sexbell_id, sexfiles_id, spindle_id, sexnet_id, sext_id, kaleido_id, sexgpu_id];
+        silkbar_id, linen_id, _sexstore_id, quil_id, sexbell_id, sexfiles_id, spindle_id, sexnet_id, sext_id, kaleido_id, sexgpu_id];
     grant_routes(&sex_pdx::boot_routes::EARLY, &service_ids);
 
     // Discrete GPUs no driver owns yet are powered off before leases are made.
@@ -344,29 +288,24 @@ pub fn init() {
     crate::boot_memory::init_boot_facts(sexfiles_id);
     crate::boot_memory::init_web_regions(sexnet_id);
     crate::program_tenancy::claim_regions();
-    // The network service parses the internet, so it is the one most likely to fall over.
-    crate::service_restart::capture(sexnet_id, 13);
-    // Files holds the disk, but its filesystem commits atomically, so a fresh run remounts it.
-    crate::service_restart::capture(sexfiles_id, 11);
-    // Input keeps nothing but what is in flight; a new run picks up the next key.
-    crate::service_restart::capture(sexinput_id, 4);
-    // Bell's sound state is rebuilt by its own start; its paging check runs once.
-    crate::service_restart::capture(sexbell_id, 10);
-    // Display: the screen comes back from BOOT's handoff; Shell shows its windows again.
-    crate::service_restart::capture(sexdisp_id, 1);
-    // Shell: a new run rebuilds its windows from the app catalog.
-    crate::service_restart::capture(silkshell_id, 3);
-    // Denim: a new run ends the runs whose pages the old one held (`denim::RESET`).
-    crate::service_restart::capture(denim_id, sex_pdx::denim::DENIM_PD as u8);
-    // Saddle: an outside driver that faults starts again on a reset device.
-    crate::service_restart::capture(saddle_id, sex_pdx::pci_command::SADDLE_PD as u8);
     const _: () = assert!(crate::service_restart::SADDLE_PD == sex_pdx::pci_command::SADDLE_PD);
+    // The network service parses the internet, so it is the one most likely to fall over.
+    // Files holds the disk, but its filesystem commits atomically, so a fresh run remounts it.
+    // Input keeps nothing but what is in flight; a new run picks up the next key.
+    // Bell's sound state is rebuilt by its own start; its paging check runs once.
+    // Display: the screen comes back from BOOT's handoff; Shell shows its windows again.
+    // Shell: a new run rebuilds its windows from the app catalog.
+    // Denim: a new run ends the runs whose pages the old one held (`denim::RESET`).
+    // Saddle: an outside driver that faults starts again on a reset device.
     // Drive: a new run resets its controller and serves the same disk; Files sends a
     // call the old run took again (sex_pdx::crash_log::PEER_RESTARTED).
-    crate::service_restart::capture(sexdrive_id, 2);
     // USB: a new run resets the host controller and finds the same devices again.
-    crate::service_restart::capture(sexusb_id, 5);
-    for (id, dom) in [(sexacpi_id, 50), (cufflinks_id, 52), (sexgpu_id, 53)] { crate::service_restart::capture(id, dom); }
+    for (id, dom) in [
+        (sexnet_id, 13), (sexfiles_id, 11), (sexinput_id, 4), (sexbell_id, 10),
+        (sexdisp_id, 1), (silkshell_id, 3), (denim_id, sex_pdx::denim::DENIM_PD as u8),
+        (saddle_id, sex_pdx::pci_command::SADDLE_PD as u8), (sexdrive_id, 2), (sexusb_id, 5),
+        (sexacpi_id, 50), (cufflinks_id, 52), (sexgpu_id, 53),
+    ] { crate::service_restart::capture(id, dom); }
     crate::program_records::init(silkshell_id);
     assert!(sext_id != 0 && kaleido_id != 0 && sexbell_id != 0, "BOOT_PAGING_DOMAINS_MISSING");
     // The Shell's program route, the pager's clients and the Browser's fixed service edges.
@@ -449,25 +388,23 @@ pub fn init() {
         serial_println!("[boot.power.grant] holder={} role={} slot={} rights={:#x} runtime_mint=0",holder,role,sex_pdx::power::SLOT,rights);
     }
     // ACPI finds the touchpad (firmware alone knows its bus and address) and tells Input.
-    if let (true,Some(pd))=(sexinput_id!=0,(sexacpi_id!=0).then(||crate::ipc::DOMAIN_REGISTRY.get(sexacpi_id)).flatten()) {
-        assert!(pd.find_capability(sex_pdx::touchpad::ROUTE_SLOT as u32).is_none(),"BOOT_TOUCHPAD_ROUTE_COLLISION");
-        pd.grant_capability(sex_pdx::touchpad::ROUTE_SLOT,crate::capability::CapabilityData::Domain(sexinput_id));
-        serial_println!("[boot.touchpad.route] from={} to={} slot={}",sexacpi_id,sexinput_id,sex_pdx::touchpad::ROUTE_SLOT);
-    }
     // The power broker wakes the NVIDIA GPU's driver once the GPU is powered (hybrid graphics).
-    if let (true,Some(pd))=(sexgpu_id!=0,(sexacpi_id!=0).then(||crate::ipc::DOMAIN_REGISTRY.get(sexacpi_id)).flatten()) {
-        assert!(pd.find_capability(sex_pdx::nvidia_gpu::ACPI_SLOT as u32).is_none(),"BOOT_GPU_WAKE_ROUTE_COLLISION");
-        pd.grant_capability(sex_pdx::nvidia_gpu::ACPI_SLOT,crate::capability::CapabilityData::Domain(sexgpu_id));
-        serial_println!("[boot.gpu.wake.route] from={} to={} slot={}",sexacpi_id,sexgpu_id,sex_pdx::nvidia_gpu::ACPI_SLOT);
+    for (target, slot, tag, col) in [
+        (sexinput_id, sex_pdx::touchpad::ROUTE_SLOT, "touchpad", "BOOT_TOUCHPAD_ROUTE_COLLISION"),
+        (sexgpu_id, sex_pdx::nvidia_gpu::ACPI_SLOT, "gpu.wake", "BOOT_GPU_WAKE_ROUTE_COLLISION"),
+    ] {
+        if let (true, Some(pd)) = (target != 0, (sexacpi_id != 0).then(|| crate::ipc::DOMAIN_REGISTRY.get(sexacpi_id)).flatten()) {
+            grant_fresh(pd, slot, crate::capability::CapabilityData::Domain(target), col);
+            serial_println!("[boot.{}.route] from={} to={} slot={}", tag, sexacpi_id, target, slot);
+        }
     }
     let bar_holder=crate::ipc::DOMAIN_REGISTRY.get(silkbar_id).expect("BOOT_BAR_CLOCK_HOLDER");
     let bar_task=bar_holder.main_task.load(core::sync::atomic::Ordering::Acquire);
     assert!(!bar_task.is_null(),"BOOT_BAR_CLOCK_TASK");
     let bar_identity=sex_pdx::clock_source::Identity{pd:silkbar_id,task:unsafe{(*bar_task).id}};
     assert_eq!(bar_identity,sex_pdx::clock_source::STATUS_BAR,"BOOT_BAR_CLOCK_ROLE");
-    assert!(bar_holder.find_capability(sex_pdx::clock_source::SLOT as u32).is_none(),"BOOT_BAR_CLOCK_SLOT_COLLISION");
-    bar_holder.grant_capability(sex_pdx::clock_source::SLOT,crate::capability::CapabilityData::ClockSource(
-        sex_pdx::clock_source::Grant{holder:bar_identity,consumer:bar_identity,source:sex_pdx::clock_source::CMOS_UTC}));
+    grant_fresh(bar_holder,sex_pdx::clock_source::SLOT,crate::capability::CapabilityData::ClockSource(
+        sex_pdx::clock_source::Grant{holder:bar_identity,consumer:bar_identity,source:sex_pdx::clock_source::CMOS_UTC}),"BOOT_BAR_CLOCK_SLOT_COLLISION");
     serial_println!("[boot.silkbar.clock.source] holder={} task={} slot={} consumer={} consumer_task={} source=q35_cmos_utc attempts=4 precision=1 runtime_mint=0",bar_identity.pd,bar_identity.task,sex_pdx::clock_source::SLOT,bar_identity.pd,bar_identity.task);
     for plan in sex_pdx::browser_sources::PLANS.iter().copied(){
         let(_,_,trust_grant)=browser_source_grants(seed_holder,plan);
@@ -479,35 +416,30 @@ pub fn init() {
     // Two finite Spindle incarnations share only the fixed peer service edge.
     // This is BOOT genesis; neither app receives NIC metadata or config rights.
     assert!(sexnet_id!=0,"BOOT_SPINDLE_NETWORK_SERVICE");
-    for target in sex_pdx::app_catalog::INCARNATIONS.iter().filter(|i|i.app==sex_pdx::app_catalog::App::Spindle).map(|i|i.target) {
-        let pd=crate::ipc::DOMAIN_REGISTRY.get(target).expect("BOOT_SPINDLE_NETWORK_SUBJECT");
-        assert!(pd.find_capability(sex_pdx::SLOT_NET as u32).is_none()&&pd.find_capability(sex_pdx::power::SLOT as u32).is_none(),"BOOT_SPINDLE_SLOT_COLLISION");
-        pd.grant_capability(sex_pdx::SLOT_NET,crate::capability::CapabilityData::Domain(sexnet_id)); pd.grant_capability(sex_pdx::power::SLOT,crate::capability::CapabilityData::Power(sex_pdx::power::Grant{holder_pd:target,rights:sex_pdx::power::SENSE|sex_pdx::power::PROFILE|sex_pdx::power::RESTART_ONLY}));
-        let task=pd.main_task.load(core::sync::atomic::Ordering::Acquire);
-        serial_println!("[boot.spindle.net.route] target={} task={} slot=18 service={} fixed_peer=1 nic_metadata=0 runtime_mint=0",target,unsafe{(*task).id},sexnet_id);
-    }
-    // Program rows hold the same fixed peer edge; the network service serves only the runs
-    // Shell binds, and Shell holds a route there for that alone.
-    for row in sex_pdx::app_catalog::INCARNATIONS.iter().filter(|i|i.app==sex_pdx::app_catalog::App::Program) {
-        let pd=crate::ipc::DOMAIN_REGISTRY.get(row.target).expect("BOOT_PROGRAM_NETWORK_SUBJECT");
-        assert!(pd.find_capability(sex_pdx::SLOT_NET as u32).is_none(),"BOOT_PROGRAM_NETWORK_COLLISION");
-        pd.grant_capability(sex_pdx::SLOT_NET,crate::capability::CapabilityData::Domain(sexnet_id));
-        // Drag: a program run may make VMs from its own heap pages (sex_pdx::vm, syscall 110).
-        assert!(pd.find_capability(sex_pdx::vm::SLOT as u32).is_none(),"BOOT_PROGRAM_VM_COLLISION");
-        pd.grant_capability(sex_pdx::vm::SLOT,crate::capability::CapabilityData::Machine(sex_pdx::vm::Grant{holder_pd:row.target}));
-        // Bell plays a program's sound from that program's own ring; the edge carries
-        // only "my ring has sound" and Bell's own tone and notice calls.
-        if sexbell_id!=0 {
-            assert!(pd.find_capability(sex_pdx::SLOT_BELL as u32).is_none(),"BOOT_PROGRAM_BELL_COLLISION");
-            pd.grant_capability(sex_pdx::SLOT_BELL,crate::capability::CapabilityData::Domain(sexbell_id));
+    for row in sex_pdx::app_catalog::INCARNATIONS.iter() {
+        let pd=crate::ipc::DOMAIN_REGISTRY.get(row.target).expect("BOOT_APP_ROUTE_SUBJECT");
+        match row.app {
+            App::Spindle => {
+                grant_fresh(pd,sex_pdx::SLOT_NET,crate::capability::CapabilityData::Domain(sexnet_id),"BOOT_SPINDLE_SLOT_COLLISION");
+                grant_fresh(pd,sex_pdx::power::SLOT,crate::capability::CapabilityData::Power(sex_pdx::power::Grant{holder_pd:row.target,rights:sex_pdx::power::SENSE|sex_pdx::power::PROFILE|sex_pdx::power::RESTART_ONLY}),"BOOT_SPINDLE_SLOT_COLLISION");
+                let task=pd.main_task.load(core::sync::atomic::Ordering::Acquire);
+                serial_println!("[boot.spindle.net.route] target={} task={} slot=18 service={} fixed_peer=1 nic_metadata=0 runtime_mint=0",row.target,unsafe{(*task).id},sexnet_id);
+            }
+            // Program rows hold the same fixed peer edge; the network service serves only the runs
+            // Shell binds, and Shell holds a route there for that alone.
+            App::Program => {
+                grant_fresh(pd,sex_pdx::SLOT_NET,crate::capability::CapabilityData::Domain(sexnet_id),"BOOT_PROGRAM_NETWORK_COLLISION");
+                // Drag: a program run may make VMs from its own heap pages (sex_pdx::vm, syscall 110).
+                grant_fresh(pd,sex_pdx::vm::SLOT,crate::capability::CapabilityData::Machine(sex_pdx::vm::Grant{holder_pd:row.target}),"BOOT_PROGRAM_VM_COLLISION");
+                // Bell plays a program's sound from that program's own ring; the edge carries
+                // only "my ring has sound" and Bell's own tone and notice calls.
+                if sexbell_id!=0 { grant_fresh(pd,sex_pdx::SLOT_BELL,crate::capability::CapabilityData::Domain(sexbell_id),"BOOT_PROGRAM_BELL_COLLISION"); }
+            }
+            _ => {}
         }
-    }
-    // NVK: program rows and Spindle call the GPU service, which checks the sender per op.
-    if sexgpu_id!=0 {
-        for row in sex_pdx::app_catalog::INCARNATIONS.iter().filter(|i|matches!(i.app,sex_pdx::app_catalog::App::Program|sex_pdx::app_catalog::App::Spindle)) {
-            let pd=crate::ipc::DOMAIN_REGISTRY.get(row.target).expect("BOOT_GPU_ROUTE_SUBJECT");
-            assert!(pd.find_capability(sex_pdx::nvidia_gpu::SWEEP_SLOT as u32).is_none(),"BOOT_PROGRAM_GPU_COLLISION");
-            pd.grant_capability(sex_pdx::nvidia_gpu::SWEEP_SLOT,crate::capability::CapabilityData::Domain(sexgpu_id));
+        // NVK: program rows and Spindle call the GPU service, which checks the sender per op.
+        if sexgpu_id!=0 && matches!(row.app,App::Program|App::Spindle) {
+            grant_fresh(pd,sex_pdx::nvidia_gpu::SWEEP_SLOT,crate::capability::CapabilityData::Domain(sexgpu_id),"BOOT_PROGRAM_GPU_COLLISION");
         }
     }
     // Shell's route to the network service for program runs, and Files' routes to the
