@@ -425,3 +425,32 @@ fn runtime_d3hot_configures_pme_and_restores_d0() {
     assert_eq!((up.from, up.to, up.restored), (3, 0, true));
     assert_eq!(s.read(SSD, PM_AT + 4) & (1 << 8), 0);
 }
+
+#[test]
+fn s3_restore_after_reset_recovers_no_soft_reset_device_at_d0() {
+    let mut s = laptop();
+    programmed_ssd(&mut s);
+    // Device advertises No_Soft_Reset (bit 3) and wakes from S3 already reading D0,
+    // yet S3 D3cold wiped BARs, COMMAND, MSI, and LNKCTL.
+    s.space.get_mut(&SSD).unwrap()[((PM_AT + 4) / 4) as usize] |= (1 << 3) | (1 << 8) | (1 << 15);
+    let before_hdr = s.space[&SSD][..16].to_vec();
+    let before_lnk = s.lnkctl(SSD);
+    let saved = pm::save(&mut s, SSD);
+    // Simulate S3 D3cold power-loss wipe (config space cleared, PMCSR left at D0 + sticky PME).
+    {
+        let w = s.space.get_mut(&SSD).unwrap();
+        for (idx, reg_w) in w[1..16].iter_mut().enumerate() {
+            if idx + 1 != 13 { *reg_w &= 0x00FF_0000; } // CAP_PTR (0x34) is read-only
+        }
+        w[(MSI_AT / 4) as usize] &= 0xFFFF;
+        w[(MSI_AT / 4 + 1) as usize] = 0;
+        w[(MSI_AT / 4 + 3) as usize] = 0;
+        w[((EXP_AT + reg::EXP_LNKCTL) / 4) as usize] = 0;
+    }
+    let t = pm::restore_after_reset(&mut s, SSD, &saved).unwrap();
+    assert!(t.restored && t.no_soft_reset && t.from == pm::D0 && t.to == pm::D0);
+    assert_eq!(&s.space[&SSD][..16], &before_hdr[..]);
+    assert_eq!(s.lnkctl(SSD), before_lnk);
+    // PME_EN cleared on wake.
+    assert_eq!(s.read(SSD, PM_AT + 4) & (1 << 8), 0);
+}

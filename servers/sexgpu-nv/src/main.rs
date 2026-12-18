@@ -351,7 +351,13 @@ fn nvk_info_epochs() -> Option<nvk_device_info::Epochs> {
 static NVK_IDENTITY: AtomicU64 = AtomicU64::new(0);
 
 fn reply_or_reject(message: sex_pdx::PdxMessage) {
-    if message.type_id == sex_pdx::power::OP_DEVICE_SLEEP && message.caller_pd == 0 {
+    if message.type_id == sex_pdx::power::OP_DEVICE_SLEEP && sex_pdx::power::device_sleep_caller_allowed(message.caller_pd) {
+        let asleep = message.arg0 == 1;
+        let _ = sex_pdx::device::set_power(sex_pdx::nvidia_gpu::SLOT, if asleep { 3 } else { 0 });
+        if !asleep {
+            let _ = sex_pdx::device_command(sex_pdx::nvidia_gpu::SLOT, sex_pdx::pci_command::NIC_BITS as u64, 0);
+        }
+        let _ = sex_pdx::device::sleep_ack(asleep, 0);
         return;
     }
     // Hybrid graphics: a run that cannot unload GSP cleanly holds the GPU.
@@ -1447,16 +1453,29 @@ fn serve_until_release(
     let mut last_clients = 0u8;
     loop {
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
-            if m.type_id == sex_pdx::power::OP_DEVICE_SLEEP && m.caller_pd == 0 {
+            if m.type_id == sex_pdx::power::OP_DEVICE_SLEEP && sex_pdx::power::device_sleep_caller_allowed(m.caller_pd) {
                 let asleep = m.arg0 == 1;
-                #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
-                if let Some(rt) = nvk_rt.as_deref_mut() {
-                    rt.service.set_irq_masked(bar0, asleep);
-                }
-                if !asleep && !reset::check_bar0_health(bar0) {
-                    let outcome = reset::handle_device_fault(reset::FaultKind::Bar0Lost, bar0);
-                    log!("[nvidia.sleep] wake_fault=bar0_lost recovery={:?}", outcome);
-                    park()
+                if asleep {
+                    #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+                    if let Some(rt) = nvk_rt.as_deref_mut() {
+                        rt.service.set_irq_masked(bar0, true);
+                    }
+                    let _ = sex_pdx::device::set_power(sex_pdx::nvidia_gpu::SLOT, 3);
+                    let _ = sex_pdx::device::sleep_ack(true, 0);
+                } else {
+                    let _ = sex_pdx::device::set_power(sex_pdx::nvidia_gpu::SLOT, 0);
+                    let _ = sex_pdx::device_command(sex_pdx::nvidia_gpu::SLOT, sex_pdx::pci_command::NIC_BITS as u64, 0);
+                    if !reset::check_bar0_health(bar0) {
+                        let outcome = reset::handle_device_fault(reset::FaultKind::Bar0Lost, bar0);
+                        log!("[nvidia.sleep] wake_fault=bar0_lost recovery={:?}", outcome);
+                        let _ = sex_pdx::device::sleep_ack(false, 1);
+                        park()
+                    }
+                    #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+                    if let Some(rt) = nvk_rt.as_deref_mut() {
+                        rt.service.set_irq_masked(bar0, false);
+                    }
+                    let _ = sex_pdx::device::sleep_ack(false, 0);
                 }
                 log!("[nvidia.sleep] asleep={}", asleep as u8);
                 continue;

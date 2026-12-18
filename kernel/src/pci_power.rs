@@ -9,7 +9,7 @@
 //! L1 substates and LTR capabilities above 0x100), else the legacy ports.
 use crate::hal::pci::{pci_config_read, pci_config_write, PciDevice};
 use crate::serial_println;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use sex_pcipm::{aspm, pm, Bdf, Config};
 
 const MAX_PAGES: usize = 128;
@@ -18,9 +18,14 @@ const MAX_SAVED: usize = 16;
 const MSIX_KEPT: usize = 16;
 
 static PAGES: spin::Mutex<[(u32, u64); MAX_PAGES]> = spin::Mutex::new([(0, 0); MAX_PAGES]);
-static SAVED: spin::Mutex<[Option<(Bdf, pm::Saved, [u32; MSIX_KEPT * 4])>; MAX_SAVED]> = spin::Mutex::new([None; MAX_SAVED]);
+static SAVED: spin::Mutex<[Option<(Bdf, pm::Saved, [u32; MSIX_KEPT * 4], u64)>; MAX_SAVED]> = spin::Mutex::new([None; MAX_SAVED]);
+static S3_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// The FADT says the OS must not enable ASPM (`IAPC_BOOT_ARCH` bit 4).
 pub static ASPM_FORBIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// Increments the S3 power-loss epoch so the next D0 transition on any saved
+/// device unconditionally restores PCI config + MSI-X even if No_Soft_Reset=1.
+pub fn on_s3_resume() { S3_EPOCH.fetch_add(1, Ordering::AcqRel); }
 
 fn key(f: Bdf) -> u32 { 1 << 16 | (f.bus as u32) << 8 | (f.dev as u32) << 3 | f.func as u32 }
 
@@ -102,10 +107,12 @@ pub fn set_power(lease: &sex_pdx::device::Lease, table: u64, to_arg: u64) -> u64
     let mut hw = Hw;
     // The record must still name the function there (VMD devices sit in another domain).
     if hw.read(f, 0) != lease.vendor as u32 | (lease.device as u32) << 16 { return d::ERR_POWER; }
+    let s3_epoch = S3_EPOCH.load(Ordering::Acquire);
     let mut saved_table = SAVED.lock();
     let slot = saved_table.iter().position(|s| s.is_some_and(|s| s.0 == f));
     let mut saved = slot.and_then(|i| saved_table[i].map(|s| s.1));
     let mut msix = slot.and_then(|i| saved_table[i].map(|s| s.2)).unwrap_or([0; MSIX_KEPT * 4]);
+    let entry_epoch = slot.and_then(|i| saved_table[i].map(|s| s.3)).unwrap_or(s3_epoch);
     let kept = if lease.mode == d::Mode::MsiX { (lease.vectors as usize).min(MSIX_KEPT) } else { 0 };
     // Only a device still in D0 has a readable table; a repeated D3hot request keeps
     // the snapshot taken on the way down.
@@ -121,7 +128,10 @@ pub fn set_power(lease: &sex_pdx::device::Lease, table: u64, to_arg: u64) -> u64
         sex_pcipm::nhi::drop_force_power(&mut hw, f);
         serial_println!("[pci.power.nhi] force_power=0 {}", f);
     }
-    let result = if pme_wake && (to == pm::D3HOT as u64 || to == pm::D0 as u64) {
+    let result = if to == pm::D0 as u64 && entry_epoch != s3_epoch {
+        if let Some(s) = saved.as_ref() { pm::restore_after_reset(&mut hw, f, s) }
+        else { pm::set_state(&mut hw, f, pm::D0, &mut saved) }
+    } else if pme_wake && (to == pm::D3HOT as u64 || to == pm::D0 as u64) {
         pm::runtime_d3hot(&mut hw, f, to == pm::D3HOT as u64, true, &mut saved)
     } else {
         pm::set_state(&mut hw, f, to as u8, &mut saved)
@@ -133,7 +143,7 @@ pub fn set_power(lease: &sex_pdx::device::Lease, table: u64, to_arg: u64) -> u64
             }
             if let Some(s) = saved {
                 let at = slot.or_else(|| saved_table.iter().position(|s| s.is_none()));
-                if let Some(at) = at { saved_table[at] = Some((f, s, msix)); }
+                if let Some(at) = at { saved_table[at] = Some((f, s, msix, s3_epoch)); }
             }
             serial_println!("[pci.power] {} id={:04x}:{:04x} from=d{} to=d{} no_soft_reset={} restored={} msix_kept={}",
                 f, lease.vendor, lease.device, t.from, t.to, t.no_soft_reset as u8, t.restored as u8, kept);

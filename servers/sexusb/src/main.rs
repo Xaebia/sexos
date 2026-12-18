@@ -421,7 +421,7 @@ pub extern "C" fn _start() -> ! {
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
             if m.type_id <= 1 { continue; }
             busy = true;
-            if m.type_id == sex_pdx::power::OP_DEVICE_SLEEP && m.caller_pd == 0 {
+            if m.type_id == sex_pdx::power::OP_DEVICE_SLEEP && sex_pdx::power::device_sleep_caller_allowed(m.caller_pd) {
                 if let Some(b) = bolt.as_mut() { b.sleep(m.arg0 == 1); }
                 let ports = usb.device_sleep(m.arg0 == 1);
                 let _ = sex_pdx::device::sleep_ack(m.arg0 == 1, 0);
@@ -514,7 +514,8 @@ fn start_controllers(slots: &[u64]) -> &'static mut usb::Usb {
         };
         let Some(own) = share.or_else(|| pool.take()) else { continue };
         match xhci::Xhci::start(cap, limit, own) {
-            Ok(x) => {
+            Ok(mut x) => {
+                x.set_lease_slot(slot);
                 if count > 1 { serial_println!("[sexusb.controller] slot={} ports={} ok=1", slot, x.ports); }
                 started[n] = Some(x);
             }

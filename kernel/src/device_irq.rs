@@ -528,6 +528,16 @@ fn fire(index: usize) {
     let rte = LINE_RTE[index].load(Ordering::Acquire);
     if rte >> 62 == 3 { set_line_mask(rte, true); }
     let route = ROUTE[index].load(Ordering::Acquire);
+    if route >> 40 & 1 != 0 {
+        let pd = route as u32;
+        let wake_bit = if matches!(pd, 4 | 5) {
+            crate::hal::acpi::note_input_activity();
+            sex_pdx::power::WAKE_HID as u8
+        } else {
+            sex_pdx::power::WAKE_PME as u8
+        };
+        crate::hal::acpi::note_wake(wake_bit);
+    }
     let bound = BOUND[index].load(Ordering::Acquire);
     if bound >> 63 != 0 {
         FIRED[index].fetch_add(1, Ordering::Relaxed);
@@ -540,13 +550,6 @@ fn fire(index: usize) {
     }
     if route >> 40 & 1 != 0 {
         let (pd, bit) = (route as u32, (route >> 32) as u8 & 63);
-        let wake_bit = if matches!(pd, 4 | 5 | 53) {
-            crate::hal::acpi::note_input_activity();
-            sex_pdx::power::WAKE_HID as u8
-        } else {
-            sex_pdx::power::WAKE_PME as u8
-        };
-        crate::hal::acpi::note_wake(wake_bit);
         PENDING[pd as usize].fetch_or(1 << bit, Ordering::AcqRel);
         let n = FIRED[index].fetch_add(1, Ordering::Relaxed) + 1;
         if n == 1 { crate::serial_println!("[device.irq.first] vector={:#x} pd={} bit={}", FIRST_VECTOR as usize + index, pd, bit); }

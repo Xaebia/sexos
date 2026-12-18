@@ -59,9 +59,13 @@ pub(crate) unsafe fn laptop_poll() {
         sex_pdx::serial_record!("[shell.power.button.claim] ok={}", r.is_ok() as u8);
     }
     let Ok(s) = sex_pdx::power::sensors() else { return };
+    if LAPTOP_SLEEPING && !s.sleeping {
+        LAPTOP_SLEEPING = false;
+        sex_pdx::serial_record!("[shell.sleep] enter=0 by=wake ok=1");
+    }
     if s.lid_open != LAPTOP_LID {
         if let (Some(was), Some(open)) = (LAPTOP_LID, s.lid_open) {
-            if was != open { lid_changed(open); }
+            if was != open { lid_changed(open, s.docked_display); }
         }
         LAPTOP_LID = s.lid_open;
     }
@@ -97,12 +101,27 @@ unsafe fn sleep_exit(by: &str) {
     LAPTOP_SLEEPING = false;
     sex_pdx::serial_record!("[shell.sleep] enter=0 by={} ok={}", by, r.is_ok() as u8);
 }
-/// The lid closed or opened. A lock screen (when there is one) locks here; until then the
-/// launcher closes so nothing typed blind runs, and the change is logged.
-unsafe fn lid_changed(open: bool) {
-    let closed_launcher = !open && COMMAND_PALETTE_OPEN && toggle_command_palette();
-    sex_pdx::serial_record!("[shell.lid] open={} launcher_closed={}", open as u8, closed_launcher as u8);
-    if open { sleep_exit("lid"); } else { sleep_enter("lid"); }
+/// The lid closed or opened. Respects `SLEEP_ON_LID_CLOSE` and docked clamshell
+/// external-display override (`docked_display && SLEEP_DOCKED_LID_OVERRIDE`), and closes
+/// the launcher so nothing typed blind runs on an undocked suspend.
+unsafe fn lid_changed(open: bool, docked_display: bool) {
+    if open {
+        sex_pdx::serial_record!("[shell.lid] open=1 docked_display={} launcher_closed=0", docked_display as u8);
+        sleep_exit("lid");
+        return;
+    }
+    let sleep_on_lid = crate::config_watch::value(sex_config::id::SLEEP_ON_LID_CLOSE) != 0;
+    let docked_override = crate::config_watch::value(sex_config::id::SLEEP_DOCKED_LID_OVERRIDE) != 0;
+    if !sleep_on_lid || (docked_display && docked_override) {
+        sex_pdx::serial_record!(
+            "[shell.lid] open=0 docked_display={} sleep_on_lid={} docked_override={} suspend_suppressed=1",
+            docked_display as u8, sleep_on_lid as u8, docked_override as u8
+        );
+        return;
+    }
+    let closed_launcher = COMMAND_PALETTE_OPEN && toggle_command_palette();
+    sex_pdx::serial_record!("[shell.lid] open=0 docked_display=0 launcher_closed={}", closed_launcher as u8);
+    sleep_enter("lid");
 }
 /// The power dialog: the launcher opens with Shut Down selected (Restart is the next row);
 /// Enter shuts down, Esc closes it.

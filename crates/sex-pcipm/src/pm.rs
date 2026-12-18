@@ -185,3 +185,29 @@ pub fn runtime_d3hot<C: Config + ?Sized>(
         Ok(t)
     }
 }
+
+/// Unconditionally transitions `f` to D0, clears `PME_EN` and any sticky
+/// `PME_Status` (W1C), and restores all saved PCI config/PCIe/MSI/MSI-X/L1SS/LTR
+/// state. Required after ACPI S3 / D3cold where hardware loses BARs and control
+/// registers even when `PMCSR` reads `D0` or `No_Soft_Reset` is set (Linux
+/// `pci_pm_resume_noirq` / `pci_restore_state`).
+pub fn restore_after_reset<C: Config + ?Sized>(
+    c: &mut C,
+    f: Bdf,
+    saved: &Saved,
+) -> Result<Transition, Error> {
+    if c.read(f, 0) & 0xFFFF == 0xFFFF { return Err(Error::Absent); }
+    let at = find_cap(c, f, reg::CAP_PM).ok_or(Error::NoPm)?;
+    let csr = c.read(f, at + PMCSR);
+    let from = (csr & PMCSR_STATE) as u8;
+    let no_soft_reset = csr & PMCSR_NO_SOFT_RESET != 0;
+    // Force D0, clear PME_EN, and W1C any sticky PME_Status before touching BARs/config.
+    c.write(f, at + PMCSR, (csr & !(PMCSR_STATE | PMCSR_PME_EN)) | PMCSR_PME_STATUS);
+    if from != D0 {
+        c.delay_us(D3HOT_DELAY_US);
+    }
+    let now = (c.read(f, at + PMCSR) & PMCSR_STATE) as u8;
+    if now != D0 { return Err(Error::Stuck(now)); }
+    restore(c, f, saved);
+    Ok(Transition { from, to: D0, no_soft_reset, restored: true })
+}

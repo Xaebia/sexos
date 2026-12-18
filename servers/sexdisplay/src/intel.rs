@@ -684,12 +684,31 @@ pub fn backlight_set_percent(pct: u32) -> Option<u32> {
 
 static mut BEFORE_SLEEP: Option<backlight::Backlight> = None;
 
+const PCI_NIC_BITS: u64 = (1 << 0) | (1 << 1) | (1 << 2);
+
+/// Returns `true` when an Intel external display (non-eDP port) is currently connected.
+pub fn has_external_display() -> bool {
+    let Ok(id) = sex_pdx::device_identity(df::INTEL_SLOT) else { return false };
+    if !sex_gpu_intel::supported(id.vendor, id.product) { return false; }
+    let Ok(view) = sex_pdx::memory_region_full_view(df::INTEL_SLOT, m::QUERY_VIEW | m::READ | m::WRITE) else { return false };
+    let mut bar = Bar { va: view.virtual_address, len: view.length };
+    if (0..regs::PIPES).map(|p| readout::read_pipe(&mut bar, p)).any(|r| r.enabled && matches!(r.port, Some(p) if p != 0)) {
+        return true;
+    }
+    let live = hotplug::scan(&mut bar);
+    PORTS.iter().enumerate().any(|(i, &p)| p != 0 && (live & (1 << i)) != 0)
+}
+
 /// The machine is going to sleep (true) or woke: the eDP panel's backlight goes off
-/// and the panel to DPCD D3 (eDP 1.4 SET_POWER, 0x600), and back. False when no
-/// Intel display engine was leased.
+/// and the panel to DPCD D3 (eDP 1.4 SET_POWER, 0x600), and back, plus D3hot/D0
+/// + PCI COMMAND restore across S3 reset. False when no Intel display engine was leased.
 pub fn device_sleep(asleep: bool) -> bool {
     let Ok(id) = sex_pdx::device_identity(df::INTEL_SLOT) else { return false };
     if !sex_gpu_intel::supported(id.vendor, id.product) { return false; }
+    if !asleep {
+        let _ = sex_pdx::device::set_power(df::INTEL_SLOT, 0);
+        let _ = sex_pdx::device_command(df::INTEL_SLOT, PCI_NIC_BITS, 0);
+    }
     let Ok(view) = sex_pdx::memory_region_full_view(df::INTEL_SLOT, m::QUERY_VIEW | m::READ | m::WRITE) else { return false };
     let mut bar = Bar { va: view.virtual_address, len: view.length };
     let edp = (0..regs::PIPES).map(|p| readout::read_pipe(&mut bar, p))
@@ -699,7 +718,9 @@ pub fn device_sleep(asleep: bool) -> bool {
     let panel = if asleep {
         *saved = backlight::sleep(&mut bar);
         lit = saved.is_some();
-        edp && aux::dpcd_write(&mut bar, 0, 0x600, &[2]).is_ok()
+        let off_ok = edp && aux::dpcd_write(&mut bar, 0, 0x600, &[2]).is_ok();
+        let _ = sex_pdx::device::set_power(df::INTEL_SLOT, 3);
+        off_ok
     } else {
         // The sink needs up to 1 ms to wake; the AUX layer retries a deferring sink.
         let ok = edp && aux::dpcd_write(&mut bar, 0, 0x600, &[1]).is_ok();

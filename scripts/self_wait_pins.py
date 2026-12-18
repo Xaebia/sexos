@@ -21,6 +21,14 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('acpi', '299ec19677e722893fdc130590de6d189399b137eb502eb652ef527cbf74e843', '72cb18b35c99ab29e7c7e317195892a37cb8f67932269a1370e020694aab7b61'),  # s2idle/S3 soak wake sources and docked override preserve non-blocking ACPI service loop, 2026-12-18
+
+    ('timed', 'servers/sexusb/src/main.rs', 'd0e06a3ba8152132b1a5d8fe9d62cfd5c3f817ce878ec2cd9f743847b50e81f2'),  # set_lease_slot and OP_DEVICE_SLEEP auth leave bounded xHCI wait loop unchanged, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', 'f222aa5ac77f4d83f0bc52c1d46de3ae67fd55d2fb31e172178b8079165496eb'),  # OP_DEVICE_SLEEP auth check is non-blocking and leaves event-driven wait unchanged, 2026-12-18
+
+    ('timed', 'apps/spindle/src/main.rs', '93589c1938ee63b330f5add2ea385a04dadb1632e440af974692ec88b7231627'),  # non-blocking SleepSoakRunner and wake_count re-arm fit inside bounded 1..64 tick wait loop, 2026-12-18
+
     ('acpi', '49c7a0910553c46f9c54838dbb964d2e48cd7a448afe82e085b1f03e35cadef2', 'a809a59abf7832c5e7be9c387a540d385cb18daca765af36f0f3db08b527936f'),  # MW3 Lane 5: restricted power::RAPL against PLATYPUS (PROFILE full, FIRMWARE idle-only, SENSE/REQUEST denied), 2026-12-18
 
     ('timed', 'servers/sexnet/src/main.rs', 'ac4387325cca2d482fa910350afb0f1b2f8b13f15acdb0fabcb4f413a46ccb93'),  # MW3 Lane 5 + #1514 program pool merge: timed wait invariant unchanged (OP_DEVICE_SLEEP D3HOT|PME_WAKE + program pool routes), 2026-12-18

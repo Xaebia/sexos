@@ -252,3 +252,279 @@ fn gpu_telemetry() -> Option<sex_pdx::nvidia_gpu::v3::Telemetry> {
         }
     }
 }
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[derive(Clone, Copy, Default)]
+struct FaultCounts([u32; sex_suspend::SOAK_DEVICE_COUNT]);
+
+fn scan_hardware_present_and_faults() -> (sex_suspend::DeviceHealthMask, FaultCounts) {
+    use sex_suspend::SoakDevice as D;
+    let mut present = sex_suspend::DeviceHealthMask::new();
+    let mut faults = FaultCounts::default();
+    let _ = crate::hw_command::walk(|line| {
+        if contains_bytes(line, b"[sexdrive.nvme.drive]") || contains_bytes(line, b"[kernel.pci.nvme.found]") {
+            present.set(D::Nvme, true, true);
+        }
+        if contains_bytes(line, b"[wifi.chip]") || contains_bytes(line, b"[wifi.ready]") || contains_bytes(line, b"[sexnet.wifi.") {
+            present.set(D::Wifi, true, true);
+        }
+        if contains_bytes(line, b"[bell.hda.ready]") || contains_bytes(line, b"[bell.hda.codec]") {
+            present.set(D::Hda, true, true);
+        }
+        if contains_bytes(line, b"[display.intel") || contains_bytes(line, b"[display.amd") {
+            present.set(D::Igpu, true, true);
+        }
+        if contains_bytes(line, b"[nvidia.gpu]") || contains_bytes(line, b"[nvidia.rm.ready]") {
+            present.set(D::Rtx, true, true);
+        }
+        if contains_bytes(line, b"[sexusb.xhci.") || contains_bytes(line, b"[usb.host.controller.found]") || contains_bytes(line, b"[sexusb.controllers]") {
+            present.set(D::Usb, true, true);
+        }
+        if contains_bytes(line, b"[sexdrive.nvme.reprovision.err]")
+            || (contains_bytes(line, b"[sexdrive.sleep]") && contains_bytes(line, b"ok=0"))
+            || (contains_bytes(line, b"[service.restarted]") && contains_bytes(line, b"pd=2 "))
+        {
+            faults.0[D::Nvme.index()] = faults.0[D::Nvme.index()].saturating_add(1);
+        }
+        if (contains_bytes(line, b"[sexnet.sleep]") && contains_bytes(line, b"ok=0"))
+            || contains_bytes(line, b"[wifi.failed]")
+            || (contains_bytes(line, b"[service.restarted]") && contains_bytes(line, b"pd=13 "))
+        {
+            faults.0[D::Wifi.index()] = faults.0[D::Wifi.index()].saturating_add(1);
+        }
+        if (contains_bytes(line, b"[bell.hda.sleep]") && contains_bytes(line, b"ok=0"))
+            || (contains_bytes(line, b"[service.restarted]") && contains_bytes(line, b"pd=10 "))
+        {
+            faults.0[D::Hda.index()] = faults.0[D::Hda.index()].saturating_add(1);
+        }
+        if (contains_bytes(line, b"[display.intel.sleep]") && contains_bytes(line, b"ok=0"))
+            || (contains_bytes(line, b"[display.amd.backlight.sleep]") && contains_bytes(line, b"ok=0"))
+            || (contains_bytes(line, b"[service.restarted]") && contains_bytes(line, b"pd=1 "))
+        {
+            faults.0[D::Igpu.index()] = faults.0[D::Igpu.index()].saturating_add(1);
+        }
+        if contains_bytes(line, b"[nvidia.sleep] wake_fault=")
+            || (contains_bytes(line, b"[service.restarted]") && contains_bytes(line, b"pd=53 "))
+        {
+            faults.0[D::Rtx.index()] = faults.0[D::Rtx.index()].saturating_add(1);
+        }
+        if (contains_bytes(line, b"[sexusb.xhci.crs]") && contains_bytes(line, b"running=0"))
+            || (contains_bytes(line, b"[sexusb.sleep]") && contains_bytes(line, b"running=0"))
+            || (contains_bytes(line, b"[service.restarted]") && contains_bytes(line, b"pd=5 "))
+        {
+            faults.0[D::Usb.index()] = faults.0[D::Usb.index()].saturating_add(1);
+        }
+    }, crate::hw_command::Pick::All);
+    (present, faults)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SoakPhase {
+    Idle,
+    WaitingWake,
+    Cooldown,
+}
+
+/// Non-blocking 100-cycle `s2idle` / `S3` suspend soak runner.
+pub struct SleepSoakRunner {
+    phase: SoakPhase,
+    target_s3: bool,
+    wake_secs: u8,
+    tracker: sex_suspend::SleepSoakTracker,
+    baseline: sex_suspend::DeviceHealthMask,
+    prev_faults: FaultCounts,
+    cycle_started_at: u64,
+    next_action_at: u64,
+    wake_seq_before: u8,
+}
+
+impl SleepSoakRunner {
+    pub const fn new() -> Self {
+        Self {
+            phase: SoakPhase::Idle,
+            target_s3: false,
+            wake_secs: 1,
+            tracker: sex_suspend::SleepSoakTracker::new(0, 0),
+            baseline: sex_suspend::DeviceHealthMask::new(),
+            prev_faults: FaultCounts([0; sex_suspend::SOAK_DEVICE_COUNT]),
+            cycle_started_at: 0,
+            next_action_at: 0,
+            wake_seq_before: 0,
+        }
+    }
+
+    pub fn busy(&self) -> bool { self.phase != SoakPhase::Idle }
+
+    pub fn next_wait_ms(&self, now: u64) -> Option<u64> {
+        if self.phase == SoakPhase::Idle { return None; }
+        Some(self.next_action_at.saturating_sub(now).clamp(1, 50))
+    }
+
+    fn trigger_cycle(&mut self, now: u64, sb: &mut Scrollback) -> bool {
+        let Ok(s) = p::sensors() else {
+            say!(sb, "sleep soak: sensors unavailable.");
+            self.finish(true, sb);
+            return false;
+        };
+        let (_, faults) = scan_hardware_present_and_faults();
+        self.prev_faults = faults;
+        self.wake_seq_before = s.wake_count;
+        self.cycle_started_at = now;
+        self.next_action_at = now + (self.wake_secs as u64).saturating_mul(1000) + 10_000;
+        let arg = (self.wake_secs.clamp(1, 30)) | ((self.target_s3 as u8) << 7);
+        match p::control(p::CTL_SLEEP_SOAK, arg) {
+            Ok(()) => {
+                self.phase = SoakPhase::WaitingWake;
+                true
+            }
+            Err(e) => {
+                say!(sb, "sleep soak: CTL_SLEEP_SOAK failed (status={:#x})", e);
+                self.finish(true, sb);
+                false
+            }
+        }
+    }
+
+    fn finish(&mut self, aborted: bool, sb: &mut Scrollback) {
+        self.phase = SoakPhase::Idle;
+        say!(
+            sb,
+            "[sleep.soak.summary] completed={} target_cycles={} aborted={} failures={} max_wake_ms={} lost={}",
+            self.tracker.completed,
+            self.tracker.target_cycles,
+            aborted as u8,
+            self.tracker.failed_cycles,
+            self.tracker.max_elapsed_ms,
+            self.tracker.cumulative_lost,
+        );
+    }
+
+    pub fn step(&mut self, now: u64, sb: &mut Scrollback) -> bool {
+        match self.phase {
+            SoakPhase::Idle => false,
+            SoakPhase::WaitingWake => {
+                let Ok(s) = p::sensors() else { return false };
+                let woke = !s.sleeping && s.wake_count != self.wake_seq_before;
+                let timed_out = now >= self.next_action_at;
+                if !woke && !timed_out { return false; }
+
+                let elapsed = now.saturating_sub(self.cycle_started_at);
+                let (_, faults_now) = scan_hardware_present_and_faults();
+                let mut health = sex_suspend::DeviceHealthMask::new();
+                for d in sex_suspend::SoakDevice::ALL {
+                    let present = self.baseline.is_present(d);
+                    let faulted = timed_out || faults_now.0[d.index()] > self.prev_faults.0[d.index()];
+                    health.set(d, present, present && !faulted);
+                }
+                let tgt_enum = if self.target_s3 { sex_suspend::SleepTarget::S3 } else { sex_suspend::SleepTarget::S0ix };
+                let report = self.tracker.record_cycle(
+                    tgt_enum,
+                    Some(sex_suspend::WakeSource::Rtc),
+                    elapsed,
+                    health,
+                    !timed_out,
+                );
+                let tgt = if self.target_s3 { "s3" } else { "s0ix" };
+                let b = |d: sex_suspend::SoakDevice| -> u8 {
+                    if !self.baseline.is_present(d) { 1 } else { report.health.is_alive(d) as u8 }
+                };
+                say!(
+                    sb,
+                    "[sleep.soak] cycle={} target={} wake={} elapsed_ms={} nvme={} wifi={} hda={} igpu={} rtx={} usb={} lost={}",
+                    report.cycle, tgt, (!timed_out) as u8, report.elapsed_ms,
+                    b(sex_suspend::SoakDevice::Nvme),
+                    b(sex_suspend::SoakDevice::Wifi),
+                    b(sex_suspend::SoakDevice::Hda),
+                    b(sex_suspend::SoakDevice::Igpu),
+                    b(sex_suspend::SoakDevice::Rtx),
+                    b(sex_suspend::SoakDevice::Usb),
+                    report.lost_this_cycle,
+                );
+                if self.tracker.completed >= self.tracker.target_cycles || timed_out {
+                    self.finish(timed_out, sb);
+                } else {
+                    self.phase = SoakPhase::Cooldown;
+                    self.next_action_at = now + 250;
+                }
+                true
+            }
+            SoakPhase::Cooldown => {
+                if now < self.next_action_at { return false; }
+                let _ = self.trigger_cycle(now, sb);
+                true
+            }
+        }
+    }
+}
+
+pub static mut SLEEP_SOAK: SleepSoakRunner = SleepSoakRunner::new();
+
+/// `sleep [status | soak [cycles] [s0ix|s3] | soak stop]`: inspect sleep state or run
+/// an automated RTC-armed `cycles` suspend/resume soak across NVMe, Wi-Fi, HDA, iGPU, RTX, and USB.
+pub fn sleep_command(args: &[u8], sb: &mut Scrollback) {
+    let mut words = args.split(|b| *b == b' ').filter(|w| !w.is_empty());
+    match words.next() {
+        None | Some(b"status") => {
+            match p::sensors() {
+                Ok(s) => {
+                    let lid = match s.lid_open { Some(true) => "open", Some(false) => "closed", None => "n/a" };
+                    say!(
+                        sb,
+                        "sleep: sleeping={} lid={} docked_display={} wakes={}",
+                        s.sleeping as u8, lid, s.docked_display as u8, s.wake_count
+                    );
+                }
+                Err(e) => say!(sb, "sleep: sensors unavailable (status={:#x})", e),
+            }
+            crate::hw_command::newest(b"[sexacpi.suspend.cycle]", sb);
+        }
+        Some(b"soak") => {
+            let runner = unsafe { &mut *core::ptr::addr_of_mut!(SLEEP_SOAK) };
+            let next = words.next();
+            if next == Some(b"stop") {
+                if runner.busy() {
+                    runner.finish(true, sb);
+                } else {
+                    sb.push(b"sleep soak: not running.");
+                }
+                return;
+            }
+            if runner.busy() {
+                sb.push(b"sleep soak: already running (`sleep soak stop` cancels).");
+                return;
+            }
+            let mut cycles: u32 = 100;
+            let mut target_s3 = false;
+            for tok in next.into_iter().chain(words) {
+                if tok.eq_ignore_ascii_case(b"s3") {
+                    target_s3 = true;
+                } else if tok.eq_ignore_ascii_case(b"s0ix") || tok.eq_ignore_ascii_case(b"s2idle") {
+                    target_s3 = false;
+                } else if let Some(n) = core::str::from_utf8(tok).ok().and_then(|s| s.parse::<u32>().ok()) {
+                    cycles = n.clamp(1, 1000);
+                } else {
+                    sb.push(b"Usage: sleep [status | soak [cycles] [s0ix|s3] | soak stop]");
+                    return;
+                }
+            }
+            let (baseline, faults) = scan_hardware_present_and_faults();
+            runner.baseline = baseline;
+            runner.prev_faults = faults;
+            runner.target_s3 = target_s3;
+            runner.wake_secs = 1;
+            runner.tracker = sex_suspend::SleepSoakTracker::new(cycles, baseline.present);
+            say!(
+                sb,
+                "sleep soak: starting cycles={} target={} baseline={:#x} (Tether remains unblocked)",
+                cycles, if target_s3 { "s3" } else { "s0ix" }, baseline.present
+            );
+            let _ = runner.trigger_cycle(sex_pdx::get_ticks(), sb);
+        }
+        _ => {
+            sb.push(b"Usage: sleep [status | soak [cycles] [s0ix|s3] | soak stop]");
+        }
+    }
+}

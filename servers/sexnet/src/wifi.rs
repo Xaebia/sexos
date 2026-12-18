@@ -643,6 +643,42 @@ impl Wifi {
         }
     }
 
+    /// Quiesces the Intel Wi-Fi chip for system sleep (preserving `enabled` and `saved`
+    /// network credentials) and restarts + rejoins cleanly on wake.
+    pub fn device_sleep(&mut self, asleep: bool, now_ticks: u64) -> bool {
+        if asleep {
+            let had_saved = self.saved.is_some();
+            let _ = csr::stop(&mut self.mmio);
+            self.init = None;
+            self.last_init = None;
+            self.scan = None;
+            self.join = None;
+            self.assoc = None;
+            self.rsna = None;
+            self.link = None;
+            self.rx = RxQueue::EMPTY;
+            self.joined_bss = None;
+            self.dhcp_ip = None;
+            self.restart_at = None;
+            self.finished = true;
+            self.want_join = had_saved;
+            let d3 = sex_pdx::device::set_power(c::SLOT_WIFI, sex_pdx::device::D3HOT).is_ok();
+            sex_pdx::serial_record!("[wifi.sleep] asleep=1 d3hot={} saved={} enabled={}", d3 as u8, had_saved as u8, self.enabled as u8);
+            true
+        } else {
+            let d0 = sex_pdx::device::set_power(c::SLOT_WIFI, sex_pdx::device::D0).is_ok();
+            let _ = sex_pdx::device_command(c::SLOT_WIFI, c::NIC_BITS as u64, 0);
+            self.attempts = 0;
+            self.why = Why::NONE;
+            if self.enabled {
+                self.want_join = self.saved.is_some();
+                self.restart(now_ticks);
+            }
+            sex_pdx::serial_record!("[wifi.sleep] asleep=0 d0={} enabled={} rejoin={}", d0 as u8, self.enabled as u8, self.want_join as u8);
+            d0
+        }
+    }
+
     /// Stage W5a: onto the chosen network's channel (contexts, station, queue).
     fn advance_join(&mut self, now_ticks: u64) {
         let (Some(j), Some(i)) = (self.join.as_mut(), self.init.as_mut()) else { return };

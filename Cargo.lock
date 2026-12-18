@@ -11492,6 +11492,7 @@ version = "0.1.0"
 dependencies = [
  "sex-graphics",
  "sex-pdx",
+ "sex-suspend",
  "sex-time",
  "tether-proto",
 ]

@@ -909,6 +909,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
         b"play"=>{unsafe{play_command::PLAY.command(args,sb);}true},
         b"sweep"=>{sweep_command::command(args,sb);true},
         b"power"=>{power_command::power_command(sb);true},
+        b"sleep"=>{power_command::sleep_command(args,sb);true},
         b"score"=>{score_command::command(args,sb);true},
         // Restarts the machine (Files flushes first): after `update`, to try the new slot.
         b"restart"=>{match sex_pdx::power::request(sex_pdx::power::RESTART){Ok(())=>{sex_pdx::serial_record!("[spindle.restart] ok=1");sb.push(b"Restarting...");}Err(e)=>{sex_pdx::serial_record!("[spindle.restart] ok=0 status={:#x}",e);sb.push(b"restart: not allowed or busy");}}true},
@@ -964,6 +965,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             sb.push(b"  tether HOST[:PORT]|find|off|sweep  stream Spindle to tether_host.py (find: search the LAN) or run Wi-Fi sweep");
             sb.push(b"  sweep sched|ipc|nvme|all  real-hardware syscall, IPC v2, and NVMe read benchmarks");
             sb.push(b"  power | profile [NAME] | fan  ACPI sensors, AWCC fan RPMs, and thermal profiles");
+            sb.push(b"  sleep [status|soak [N] [s0ix|s3]|soak stop]  sleep state or N-cycle device health soak");
             sb.push(b"  score [boot|mem|idle|power|launch NAME TAG]  numbers for the x17 vs Linux scoreboard");
             sb.push(b"  about        Spindle version + identity");
             sb.push(b"  route        input/surface route info");
@@ -2960,6 +2962,22 @@ pub extern "C" fn _start() -> ! {
         {
             // The tether and `hw record` poll on their own clocks: draw only when they said something.
             let before=sb.total_lines;
+            unsafe {
+                static mut LAST_WAKE_COUNT: Option<u8> = None;
+                static mut NEXT_WAKE_POLL: u64 = 0;
+                if now >= NEXT_WAKE_POLL {
+                    NEXT_WAKE_POLL = now + 200;
+                    if let Ok(s) = sex_pdx::power::sensors() {
+                        if let Some(prev) = LAST_WAKE_COUNT {
+                            if prev != s.wake_count && !s.sleeping {
+                                (*core::ptr::addr_of_mut!(tether_command::TETHER)).on_system_wake(now, sb);
+                            }
+                        }
+                        LAST_WAKE_COUNT = Some(s.wake_count);
+                    }
+                }
+                let _ = (*core::ptr::addr_of_mut!(power_command::SLEEP_SOAK)).step(now, sb);
+            }
             unsafe{(*core::ptr::addr_of_mut!(tether_command::TETHER)).step(sb,fetch_command::FETCH.region_in_use(),now);}
             unsafe{(*core::ptr::addr_of_mut!(wifi_command::WIFI)).step(sb,now);}
             let files_free=unsafe{!session_command::SESSION.io_busy()&&!autoconf::AUTOCONF.io_busy()&&!play_command::PLAY.busy()&&!capture_command::CAPTURE.busy()&&!fetch_command::FETCH.busy()&&!update_command::UPDATE.busy()&&!pkg_command::PKG.busy()&&!record_command::RECORD.sending()&&HELD_LEN==0};
@@ -2986,6 +3004,7 @@ pub extern "C" fn _start() -> ! {
         need_wait(unsafe { fs_commands::FS.next_wait_ms(now) });
         need_wait(unsafe { fetch_command::FETCH.next_wait_ms(now) });
         need_wait(hw_command::next_wait_ms(now));
+        need_wait(unsafe { (*core::ptr::addr_of!(power_command::SLEEP_SOAK)).next_wait_ms(now) });
         if registration_pending || presentation_pending || storage_owner != 0
             || unsafe { DISPLAY_IO.pending() || HISTORY_STATUS.pending() || NETWORK_PROBE.busy() }
             || unsafe { play_command::PLAY.busy() || update_command::UPDATE.busy() || pkg_command::PKG.busy() }

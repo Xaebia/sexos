@@ -368,6 +368,7 @@ fn tsc_wait(hz: u64, ms: u64) -> bool {
 pub const TICK_US: u32 = 1000;
 static TSC_DEADLINE_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static TSC_BOOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static TSC_EPOCH_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static TSC_PER_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 static NEXT_DEADLINE_TSC: [core::sync::atomic::AtomicU64; 64] = [const { core::sync::atomic::AtomicU64::new(0) }; 64];
 
@@ -377,9 +378,20 @@ pub fn is_tsc_deadline() -> bool { TSC_DEADLINE_MODE.load(core::sync::atomic::Or
 pub fn sync_ticks() -> u64 {
     if !is_tsc_deadline() { return crate::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed); }
     let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
-    let ticks = now_tsc.saturating_sub(TSC_BOOT.load(core::sync::atomic::Ordering::Relaxed))
-        / TSC_PER_MS.load(core::sync::atomic::Ordering::Relaxed).max(1);
+    let ticks = TSC_EPOCH_TICKS.load(core::sync::atomic::Ordering::Acquire).saturating_add(
+        now_tsc.saturating_sub(TSC_BOOT.load(core::sync::atomic::Ordering::Relaxed))
+            / TSC_PER_MS.load(core::sync::atomic::Ordering::Relaxed).max(1)
+    );
     crate::interrupts::TICKS.fetch_max(ticks, core::sync::atomic::Ordering::AcqRel).max(ticks)
+}
+
+/// Re-anchors the TSC epoch after ACPI S3 resume (hardware resets RDTSC to 0 on S3).
+pub fn rebase_tsc_after_s3(saved_ticks: u64) {
+    if !is_tsc_deadline() { return; }
+    let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    TSC_EPOCH_TICKS.store(saved_ticks.saturating_add(1), core::sync::atomic::Ordering::Release);
+    TSC_BOOT.store(now_tsc, core::sync::atomic::Ordering::Release);
+    crate::interrupts::TICKS.fetch_max(saved_ticks.saturating_add(1), core::sync::atomic::Ordering::AcqRel);
 }
 
 /// Arms this core's one-shot IA32_TSC_DEADLINE (MSR 0x6E0) for `ms` milliseconds from now.

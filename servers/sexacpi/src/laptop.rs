@@ -234,10 +234,18 @@ impl Backlight {
     }
 }
 
-/// Drains brightness requests the desktop queued through the kernel.
+/// Firmware sleep or docked-display control drained from the kernel.
+#[derive(Clone, Copy)]
+pub enum ControlEvent {
+    Sleep(bool),
+    Soak { wake_secs: u8, s3: bool },
+    DockedDisplay(bool),
+}
+
+/// Drains brightness, thermal, dGPU, and sleep requests queued through the kernel.
 pub fn controls(aml: &Aml, light: &mut Backlight, awcc: &mut Option<crate::wmi::Awcc>, charge: &mut Option<crate::wmi::Charging>,
                 asus: &mut Option<crate::wmi::Asus>, gpus: &mut [crate::Parked], amd: &mut Option<crate::amd::Amd>,
-                on_sleep: &mut impl FnMut(bool)) -> bool {
+                on_event: &mut impl FnMut(ControlEvent)) -> bool {
     let mut any = false;
     for _ in 0..8 {
         let r = w::call4(w::FW_CONTROL, 0, 0, 0);
@@ -246,7 +254,9 @@ pub fn controls(aml: &Aml, light: &mut Backlight, awcc: &mut Option<crate::wmi::
         match r[1] & 0xFF {
             w::CTL_BRIGHTNESS_STEP => light.step(aml, value == 1, "desktop"),
             w::CTL_BRIGHTNESS_SET => light.to_percent(aml, value),
-            w::CTL_SLEEP => on_sleep(value == 1),
+            w::CTL_SLEEP => on_event(ControlEvent::Sleep(value == 1)),
+            w::CTL_SLEEP_SOAK => on_event(ControlEvent::Soak { wake_secs: (value & 0x7F).clamp(1, 30), s3: (value & 0x80) != 0 }),
+            w::CTL_DOCKED_DISPLAY => on_event(ControlEvent::DockedDisplay(value != 0)),
             // The kernel already set the CPU's preference; the fans follow here.
             w::CTL_CHARGE => match (charge.as_mut(), asus.as_mut()) {
                 (Some(c), _) => c.set(aml, value),

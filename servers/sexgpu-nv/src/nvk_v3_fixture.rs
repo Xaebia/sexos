@@ -1438,8 +1438,23 @@ pub(super) fn serve(
                 queue.answer(m);
                 continue;
             }
-            if m.type_id == sex_pdx::power::OP_DEVICE_SLEEP && m.caller_pd == 0 {
-                service.set_irq_masked(bar0, m.arg0 == 1);
+            if m.type_id == sex_pdx::power::OP_DEVICE_SLEEP && sex_pdx::power::device_sleep_caller_allowed(m.caller_pd) {
+                let asleep = m.arg0 == 1;
+                if asleep {
+                    service.set_irq_masked(bar0, true);
+                    let _ = sex_pdx::device::set_power(sex_pdx::nvidia_gpu::SLOT, 3);
+                    let _ = sex_pdx::device::sleep_ack(true, 0);
+                } else {
+                    let _ = sex_pdx::device::set_power(sex_pdx::nvidia_gpu::SLOT, 0);
+                    let _ = sex_pdx::device_command(sex_pdx::nvidia_gpu::SLOT, sex_pdx::pci_command::NIC_BITS as u64, 0);
+                    if !super::reset::check_bar0_health(bar0) {
+                        let _ = super::reset::handle_device_fault(super::reset::FaultKind::Bar0Lost, bar0);
+                        let _ = sex_pdx::device::sleep_ack(false, 1);
+                        super::park();
+                    }
+                    service.set_irq_masked(bar0, false);
+                    let _ = sex_pdx::device::sleep_ack(false, 0);
+                }
                 continue;
             }
             if m.type_id == v3::OP {

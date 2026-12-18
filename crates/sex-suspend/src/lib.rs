@@ -1105,6 +1105,214 @@ impl Default for SuspendOrchestrator {
     }
 }
 
+/// Number of hardware device classes tracked during a sleep soak run.
+pub const SOAK_DEVICE_COUNT: usize = 6;
+
+/// Hardware devices monitored for zero-loss recovery across sleep soak cycles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SoakDevice {
+    Nvme = 0,
+    Wifi = 1,
+    Hda = 2,
+    Igpu = 3,
+    Rtx = 4,
+    Usb = 5,
+}
+
+impl SoakDevice {
+    pub const ALL: [SoakDevice; SOAK_DEVICE_COUNT] = [
+        Self::Nvme,
+        Self::Wifi,
+        Self::Hda,
+        Self::Igpu,
+        Self::Rtx,
+        Self::Usb,
+    ];
+
+    #[inline]
+    pub const fn bit(self) -> u8 {
+        1u8 << (self as u8)
+    }
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Nvme => "nvme",
+            Self::Wifi => "wifi",
+            Self::Hda => "hda",
+            Self::Igpu => "igpu",
+            Self::Rtx => "rtx",
+            Self::Usb => "usb",
+        }
+    }
+}
+
+/// Per-cycle bitmask of devices present before sleep and alive after wake.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceHealthMask {
+    pub present: u8,
+    pub alive: u8,
+}
+
+impl DeviceHealthMask {
+    pub const fn new() -> Self {
+        Self { present: 0, alive: 0 }
+    }
+
+    pub fn set(&mut self, dev: SoakDevice, present: bool, alive: bool) {
+        let b = dev.bit();
+        if present {
+            self.present |= b;
+        } else {
+            self.present &= !b;
+        }
+        if present && alive {
+            self.alive |= b;
+        } else {
+            self.alive &= !b;
+        }
+    }
+
+    #[inline]
+    pub const fn is_present(&self, dev: SoakDevice) -> bool {
+        (self.present & dev.bit()) != 0
+    }
+
+    #[inline]
+    pub const fn is_alive(&self, dev: SoakDevice) -> bool {
+        (self.alive & dev.bit()) != 0
+    }
+
+    /// Mask of devices that were present at baseline / before sleep but failed to recover.
+    #[inline]
+    pub const fn lost_mask(&self) -> u8 {
+        self.present & !self.alive
+    }
+
+    #[inline]
+    pub const fn lost_count(&self) -> u32 {
+        self.lost_mask().count_ones()
+    }
+}
+
+/// Per-cycle summary emitted during a `sleep soak <cycles>` run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoakCycleReport {
+    pub cycle: u32,
+    pub target: SleepTarget,
+    pub wake_source: Option<WakeSource>,
+    pub elapsed_ms: u64,
+    pub health: DeviceHealthMask,
+    pub lost_this_cycle: u32,
+    pub cumulative_lost: u64,
+    pub clean: bool,
+}
+
+/// Zero-alloc soak progress tracker across `(nvme, wifi, hda, igpu, rtx, usb)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SleepSoakTracker {
+    pub target_cycles: u32,
+    pub completed: u32,
+    pub clean_cycles: u32,
+    pub failed_cycles: u32,
+    pub baseline_present: u8,
+    pub cumulative_lost: u64,
+    pub device_losses: [u32; SOAK_DEVICE_COUNT],
+    pub max_elapsed_ms: u64,
+    pub last_wake: Option<WakeSource>,
+}
+
+impl SleepSoakTracker {
+    pub const fn new(target_cycles: u32, baseline_present: u8) -> Self {
+        Self {
+            target_cycles,
+            completed: 0,
+            clean_cycles: 0,
+            failed_cycles: 0,
+            baseline_present,
+            cumulative_lost: 0,
+            device_losses: [0; SOAK_DEVICE_COUNT],
+            max_elapsed_ms: 0,
+            last_wake: None,
+        }
+    }
+
+    pub fn record_cycle(
+        &mut self,
+        target: SleepTarget,
+        wake_source: Option<WakeSource>,
+        elapsed_ms: u64,
+        mut health: DeviceHealthMask,
+        sleep_ok: bool,
+    ) -> SoakCycleReport {
+        // Any device present in baseline must remain present & alive after every wake.
+        health.present |= self.baseline_present;
+        let lost_mask = health.lost_mask();
+        let lost_this_cycle = lost_mask.count_ones();
+        self.completed = self.completed.saturating_add(1);
+        for dev in SoakDevice::ALL {
+            if (lost_mask & dev.bit()) != 0 {
+                self.device_losses[dev.index()] = self.device_losses[dev.index()].saturating_add(1);
+            }
+        }
+        self.cumulative_lost = self.cumulative_lost.saturating_add(lost_this_cycle as u64);
+        if elapsed_ms > self.max_elapsed_ms {
+            self.max_elapsed_ms = elapsed_ms;
+        }
+        if let Some(w) = wake_source {
+            self.last_wake = Some(w);
+        }
+        let clean = sleep_ok && lost_this_cycle == 0;
+        if clean {
+            self.clean_cycles = self.clean_cycles.saturating_add(1);
+        } else {
+            self.failed_cycles = self.failed_cycles.saturating_add(1);
+        }
+        SoakCycleReport {
+            cycle: self.completed,
+            target,
+            wake_source,
+            elapsed_ms,
+            health,
+            lost_this_cycle,
+            cumulative_lost: self.cumulative_lost,
+            clean,
+        }
+    }
+
+    #[inline]
+    pub const fn passed(&self) -> bool {
+        self.completed == self.target_cycles
+            && self.failed_cycles == 0
+            && self.cumulative_lost == 0
+    }
+}
+
+/// Pure clamshell lid-close sleep policy:
+/// - Triggers only on an open->closed edge (`prev != Some(false) && lid_open == Some(false)`).
+/// - Respects user preference (`lid_sleep_enabled`).
+/// - Suppresses lid suspend when docked with an external display (`docked_external_display && docked_lid_override`).
+#[inline]
+pub const fn should_suspend_on_lid_edge(
+    prev_lid_open: Option<bool>,
+    lid_open: Option<bool>,
+    lid_sleep_enabled: bool,
+    docked_external_display: bool,
+    docked_lid_override: bool,
+) -> bool {
+    let closed_edge = !matches!(prev_lid_open, Some(false)) && matches!(lid_open, Some(false));
+    if !closed_edge || !lid_sleep_enabled {
+        return false;
+    }
+    !(docked_external_display && docked_lid_override)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1626,5 +1834,51 @@ mod tests {
             assert_eq!(d.errors, 0);
             assert!(!d.is_suspect());
         }
+    }
+
+    #[test]
+    fn soak_tracker_100_cycles_tracks_all_six_devices_and_detects_loss() {
+        let mut baseline = DeviceHealthMask::new();
+        for dev in SoakDevice::ALL {
+            baseline.set(dev, true, true);
+        }
+        let mut tracker = SleepSoakTracker::new(100, baseline.present);
+        for c in 0..100u32 {
+            let tgt = if c % 2 == 0 { SleepTarget::S0ix } else { SleepTarget::S3 };
+            let rep = tracker.record_cycle(tgt, Some(WakeSource::Rtc), 120, baseline, true);
+            assert!(rep.clean);
+            assert_eq!(rep.lost_this_cycle, 0);
+            assert_eq!(rep.cumulative_lost, 0);
+        }
+        assert!(tracker.passed());
+        assert_eq!(tracker.clean_cycles, 100);
+        assert_eq!(tracker.failed_cycles, 0);
+
+        // Fault check: if HDA or Wi-Fi fails to recover after wake, lost_count > 0.
+        let mut fault = SleepSoakTracker::new(2, baseline.present);
+        fault.record_cycle(SleepTarget::S3, Some(WakeSource::Lid), 80, baseline, true);
+        let mut degraded = baseline;
+        degraded.set(SoakDevice::Hda, true, false);
+        degraded.set(SoakDevice::Wifi, false, false);
+        let r2 = fault.record_cycle(SleepTarget::S3, Some(WakeSource::Lid), 90, degraded, true);
+        assert!(!r2.clean);
+        assert_eq!(r2.lost_this_cycle, 2);
+        assert_eq!(fault.device_losses[SoakDevice::Hda.index()], 1);
+        assert_eq!(fault.device_losses[SoakDevice::Wifi.index()], 1);
+        assert!(!fault.passed());
+    }
+
+    #[test]
+    fn clamshell_lid_policy_respects_docked_external_display_override() {
+        // Normal laptop: open -> closed suspends.
+        assert!(should_suspend_on_lid_edge(Some(true), Some(false), true, false, true));
+        // Already closed: no edge re-trigger.
+        assert!(!should_suspend_on_lid_edge(Some(false), Some(false), true, false, true));
+        // Docked with external display + override enabled: stays awake.
+        assert!(!should_suspend_on_lid_edge(Some(true), Some(false), true, true, true));
+        // Docked with override disabled: still suspends.
+        assert!(should_suspend_on_lid_edge(Some(true), Some(false), true, true, false));
+        // User disabled lid sleep: stays awake.
+        assert!(!should_suspend_on_lid_edge(Some(true), Some(false), false, false, true));
     }
 }

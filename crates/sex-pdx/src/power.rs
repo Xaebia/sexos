@@ -126,6 +126,20 @@ pub const DEFAULT_SLEEP_TIERS: u64 = pack_sleep_tiers(&[3, 6, 7, 9, 12, 14, 15],
 pub const FW_S3_TYP: u64 = 27;
 pub const SLEEP_TARGET_S0IX: u64 = 0;
 pub const SLEEP_TARGET_S3: u64 = 3;
+pub const SLEEP_ARG_GPE_VALID: u64 = 1 << 16;
+pub const fn pack_sleep_commit_arg(target: u64, lid_ec_gpe: Option<u8>, rtc_wake_secs: u8) -> u64 {
+    let gpe = match lid_ec_gpe {
+        Some(g) => SLEEP_ARG_GPE_VALID | ((g as u64) << 8),
+        None => 0,
+    };
+    (target & 0xFF) | gpe | ((rtc_wake_secs as u64) << 24)
+}
+pub const fn unpack_sleep_commit_arg(arg: u64) -> (u64, Option<u8>, u8) {
+    let target = arg & 0xFF;
+    let gpe = if (arg & SLEEP_ARG_GPE_VALID) != 0 { Some(((arg >> 8) & 0xFF) as u8) } else { None };
+    let rtc_secs = ((arg >> 24) & 0xFF) as u8;
+    (target, gpe, rtc_secs)
+}
 pub const WAKE_LID: u64 = 1 << 0;
 pub const WAKE_PWRBTN: u64 = 1 << 1;
 pub const WAKE_HID: u64 = 1 << 2;
@@ -169,6 +183,15 @@ pub const fn rapl_access(rights: u8) -> RaplAccess {
     else if rights & FIRMWARE != 0 { RaplAccess::IdleOnly }
     else { RaplAccess::Denied }
 }
+pub const fn can_sleep_control(rights: u8) -> bool { rights & REQUEST != 0 }
+pub const fn can_soak_sleep(rights: u8) -> bool {
+    (rights & REQUEST != 0) || ((rights & (PROFILE | RESTART_ONLY)) == (PROFILE | RESTART_ONLY))
+}
+pub const DISPLAY_PD: u32 = 1;
+pub const fn can_report_docked_display(pd: u32, rights: u8) -> bool {
+    (rights & REQUEST != 0) || (pd == DISPLAY_PD && (rights & SENSE != 0))
+}
+pub const fn device_sleep_caller_allowed(caller_pd: u32) -> bool { caller_pd == 0 }
 
 /// The message the kernel sends Files (as an IPC call from pd 0) before power changes.
 /// arg0 is the op (`OFF` or `RESTART`). The ACPI service gets it too, and runs `\_PTS`.
@@ -274,6 +297,10 @@ pub struct Sensors {
     pub sleeping: bool,
     /// Wrapping edge counter of hardware/WMI microphone-mute key presses (`dell_wmi::Key::MicMute`).
     pub mic_mute_events: u8,
+    /// True when an external monitor is connected (clamshell docked-display override).
+    pub docked_display: bool,
+    /// Wrapping count of completed system sleep->wake cycles since boot.
+    pub wake_count: u8,
 }
 impl Sensors {
     pub fn encode(&self) -> [u64; 5] {
@@ -291,7 +318,7 @@ impl Sensors {
         let hot = self.hottest_decikelvin.map_or(0, |v| v as u64 | 1 << 32)
             | self.critical_decikelvin.map_or(0, |c| (c as u64) << 33 | 1 << 49)
             | (self.thermal_critical as u64) << 50;
-        [OK, battery, ac | lid << 2 | light | profile | (self.button_pressed as u64) << 24 | (self.sleeping as u64) << 25 | (self.mic_mute_events as u64) << 26, hot, 0]
+        [OK, battery, ac | lid << 2 | light | profile | (self.button_pressed as u64) << 24 | (self.sleeping as u64) << 25 | (self.mic_mute_events as u64) << 26 | (self.docked_display as u64) << 34 | (self.wake_count as u64) << 35, hot, 0]
     }
     pub fn decode(raw: [u64; 5]) -> Result<Self, u64> {
         if raw[0] != OK { return Err(raw[0]); }
@@ -313,6 +340,8 @@ impl Sensors {
             button_pressed: m & 1 << 24 != 0,
             sleeping: m & 1 << 25 != 0,
             mic_mute_events: (m >> 26) as u8,
+            docked_display: m & 1 << 34 != 0,
+            wake_count: (m >> 35) as u8,
         })
     }
 }
@@ -376,6 +405,10 @@ pub const DGPU_AML: u8 = 3;
 /// to run on the GPU, such as Sexport games) | count << 3
 /// (`sex_laptop::dgpu_policy::use_value`). `PROFILE` right is enough.
 pub const CTL_DGPU_USE: u64 = 9;
+/// Docked external display state (0 = internal only, 1 = external display attached).
+pub const CTL_DOCKED_DISPLAY: u64 = 10;
+/// Single timed RTC-wake sleep soak cycle: `value = (secs & 0x7F) | (s3 << 7)`.
+pub const CTL_SLEEP_SOAK: u64 = 11;
 pub const BUTTON_FALLBACK_TICKS: u64 = 10_000;
 pub const fn control_word(command: u64, value: u8) -> u64 { command | (value as u64) << 8 }
 
@@ -566,5 +599,26 @@ mod tests {
         assert_eq!(rapl_access(FLUSH), RaplAccess::Denied);
         assert_eq!(rapl_access(RESTART_ONLY), RaplAccess::Denied);
         assert_eq!(rapl_access(0), RaplAccess::Denied);
+    }
+    #[test]
+    fn sleep_and_soak_caller_auth_rejects_unprivileged() {
+        assert!(can_sleep_control(REQUEST));
+        assert!(!can_sleep_control(SENSE | PROFILE | RESTART_ONLY | FLUSH | FIRMWARE));
+        assert!(can_soak_sleep(REQUEST));
+        assert!(can_soak_sleep(SENSE | PROFILE | RESTART_ONLY));
+        assert!(!can_soak_sleep(SENSE | PROFILE));
+        assert!(!can_soak_sleep(RESTART_ONLY));
+        assert!(!can_soak_sleep(FLUSH));
+        assert!(!can_soak_sleep(FIRMWARE));
+        assert!(!can_soak_sleep(0));
+        assert!(can_report_docked_display(DISPLAY_PD, SENSE));
+        assert!(can_report_docked_display(99, REQUEST));
+        assert!(!can_report_docked_display(12, SENSE | PROFILE));
+        assert!(device_sleep_caller_allowed(0));
+        assert!(!device_sleep_caller_allowed(1));
+        assert!(!device_sleep_caller_allowed(12));
+        let packed = pack_sleep_commit_arg(SLEEP_TARGET_S3, Some(0x17), 2);
+        assert_eq!(unpack_sleep_commit_arg(packed), (SLEEP_TARGET_S3, Some(0x17), 2));
+        assert_eq!(unpack_sleep_commit_arg(SLEEP_TARGET_S0IX), (SLEEP_TARGET_S0IX, None, 0));
     }
 }

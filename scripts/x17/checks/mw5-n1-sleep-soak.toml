@@ -1,0 +1,61 @@
+# Megawave 5 Lane N1: s2idle & S3 suspend/resume soak across NVMe, Wi-Fi, HDA, iGPU, RTX, USB.
+# Run on Alienware x17 R1 / ASUS TUF A14 via `sexwork/x17-auto` over live Tether.
+name = "mw5-n1-sleep-soak"
+about = "Sleep soak (s0ix and S3) wakes reliably via RTC/lid/HID without losing any device or blocking Tether"
+proof = "P3"
+
+[[step]]
+send = "power"
+wait = 5
+expect = ['power: cpu=']
+
+[[step]]
+send = "sleep"
+wait = 5
+expect = ['sleep: sleeping=0']
+
+[[step]]
+send = "sleep soak 5 s0ix"
+wait = 25
+expect = [
+  '\[sleep\.soak\.summary\] completed=5 target_cycles=5 aborted=0 failures=0 max_wake_ms=[0-9]+ lost=0',
+]
+forbid = [
+  '(?i)panic',
+  'KERNEL PAGE FAULT',
+  'lost=[1-9]',
+  'wake=0',
+  'failures=[1-9]',
+  '\[sexdrive\.nvme\.reprovision\.err\]',
+  '\[nvidia\.sleep\] wake_fault=',
+  '\[bell\.hda\.sleep\] .* ok=0',
+  '\[sexusb\.xhci\.crs\] .* running=0',
+]
+
+[[step]]
+send = "sleep soak 5 s3"
+wait = 30
+expect = [
+  '\[sleep\.soak\.summary\] completed=5 target_cycles=5 aborted=0 failures=0 max_wake_ms=[0-9]+ lost=0',
+]
+forbid = [
+  '(?i)panic',
+  'KERNEL PAGE FAULT',
+  'lost=[1-9]',
+  'wake=0',
+  'failures=[1-9]',
+  '\[sexdrive\.nvme\.reprovision\.err\]',
+  '\[nvidia\.sleep\] wake_fault=',
+  '\[bell\.hda\.sleep\] .* ok=0',
+  '\[sexusb\.xhci\.crs\] .* running=0',
+]
+
+[[step]]
+send = "sleep"
+wait = 5
+expect = ['sleep: sleeping=0']
+
+[[step]]
+send = "crashes"
+wait = 5
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

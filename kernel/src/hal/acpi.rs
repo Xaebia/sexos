@@ -187,6 +187,10 @@ static S3_TYP: AtomicU32 = AtomicU32::new(u32::MAX);
 static FACS_PHYS: AtomicU64 = AtomicU64::new(0);
 static S3_WAKE_PHYS: AtomicU64 = AtomicU64::new(0);
 static WAKE_MASK: AtomicU8 = AtomicU8::new(w::WAKE_ALL as u8);
+static DOCKED_DISPLAY: AtomicBool = AtomicBool::new(false);
+static WAKE_COUNT: AtomicU8 = AtomicU8::new(0);
+static ARMED_SLEEP_GPE: AtomicU8 = AtomicU8::new(0xFF);
+static RTC_MAPPED: AtomicBool = AtomicBool::new(false);
 #[repr(align(64))]
 struct WakeLine(AtomicU64);
 static WAKE_LINE: WakeLine = WakeLine(AtomicU64::new(0));
@@ -216,9 +220,102 @@ pub fn note_wake(bit: u8) {
 static INFO: spin::Mutex<w::Info> = spin::Mutex::new(w::Info { flags: 0, idle_state: 1, idle_latency_us: 1, batteries: 0, lids: 0, thermal_zones: 0, i2c_hid: 0 });
 
 const PM1_PWRBTN: u64 = 1 << 8;
+const PM1_RTC: u64 = 1 << 10;
+const PM1_PCIEXP_WAKE: u64 = 1 << 14;
 const PM1_WAK: u64 = 1 << 15;
 const PM1_SCI_EN: u64 = 1;
 const PM1_SLP_EN: u64 = 1 << 13;
+
+fn gpe0_en_mask(f: &Fixed, bit: u8, enable: bool) {
+    let (Some(g), len) = (f.gpe[0].0, f.gpe[0].1) else { return };
+    let half = (len / 2) as u64;
+    let byte = (bit / 8) as u64;
+    if g.address_space != AddressSpace::SystemIo || byte >= half { return; }
+    let sts = gas_part(&g, byte, 1);
+    gas_write(&sts, 1 << (bit & 7));
+    let en = gas_part(&g, half + byte, 1);
+    let old = gas_read(&en).unwrap_or(0);
+    let next = if enable { old | (1 << (bit & 7)) } else { old & !(1 << (bit & 7)) };
+    gas_write(&en, next);
+}
+
+fn arm_sleep_wake_sources(f: &Fixed, mask: u8, lid_gpe: Option<u8>) {
+    pm1_status_clear(f, PM1_PWRBTN | PM1_RTC | PM1_PCIEXP_WAKE | PM1_WAK);
+    for (block, len) in f.gpe.iter() {
+        let (Some(g), half) = (block, *len / 2) else { continue };
+        if g.address_space == AddressSpace::SystemIo {
+            for i in 0..half as u64 { gas_write(&gas_part(g, i, 1), 0xFF); }
+        }
+    }
+    for g in [f.pm1a_evt, f.pm1b_evt].iter().flatten() {
+        let en = gas_part(g, f.pm1_half as u64, f.pm1_half);
+        let mut v = gas_read(&en).unwrap_or(0) & !(PM1_PWRBTN | PM1_RTC | PM1_PCIEXP_WAKE);
+        if (mask & w::WAKE_PWRBTN as u8) != 0 && f.power_button_fixed { v |= PM1_PWRBTN; }
+        if (mask & w::WAKE_RTC as u8) != 0 { v |= PM1_RTC; }
+        if (mask & w::WAKE_PME as u8) == 0 { v |= PM1_PCIEXP_WAKE; }
+        gas_write(&en, v);
+    }
+    let armed = lid_gpe.filter(|_| (mask & w::WAKE_LID as u8) != 0).unwrap_or(0xFF);
+    ARMED_SLEEP_GPE.store(armed, Ordering::Release);
+    if armed != 0xFF { gpe0_en_mask(f, armed, true); }
+}
+
+fn disarm_sleep_wake_sources(f: &Fixed) {
+    let armed = ARMED_SLEEP_GPE.swap(0xFF, Ordering::AcqRel);
+    if armed != 0xFF { gpe0_en_mask(f, armed, false); }
+    for g in [f.pm1a_evt, f.pm1b_evt].iter().flatten() {
+        let en = gas_part(g, f.pm1_half as u64, f.pm1_half);
+        let v = (gas_read(&en).unwrap_or(0) & !PM1_RTC) | if f.power_button_fixed { PM1_PWRBTN } else { 0 };
+        gas_write(&en, v);
+    }
+}
+
+fn rtc_rd(reg: u8) -> u8 { unsafe { Port::<u8>::new(0x70).write(reg); Port::<u8>::new(0x71).read() } }
+fn rtc_wr(reg: u8, val: u8) { unsafe { Port::<u8>::new(0x70).write(reg); Port::<u8>::new(0x71).write(val); } }
+fn from_bcd(v: u8, bin: bool) -> u8 { if bin { v } else { (v >> 4) * 10 + (v & 0xF) } }
+fn to_bcd(v: u8, bin: bool) -> u8 { if bin { v } else { ((v / 10) << 4) | (v % 10) } }
+
+fn cmos_rtc_arm(secs: u8) {
+    if !RTC_MAPPED.swap(true, Ordering::AcqRel) {
+        unsafe { crate::apic::map_irq(8, 0x28, 0, x86_64::VirtAddr::new(HHDM.load(Ordering::Relaxed))); }
+    }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        for _ in 0..10_000 { if rtc_rd(0x0A) & 0x80 == 0 { break; } stall_us(10); }
+        let reg_b = rtc_rd(0x0B);
+        let bin = (reg_b & 0x04) != 0;
+        let h24 = (reg_b & 0x02) != 0;
+        let s = from_bcd(rtc_rd(0x00), bin);
+        let m = from_bcd(rtc_rd(0x02), bin);
+        let raw_h = rtc_rd(0x04);
+        let h = if h24 { from_bcd(raw_h, bin) } else {
+            let pm = (raw_h & 0x80) != 0;
+            let base = from_bcd(raw_h & 0x7F, bin) % 12;
+            if pm { base + 12 } else { base }
+        };
+        let total = (h as u32) * 3600 + (m as u32) * 60 + (s as u32) + (secs.clamp(1, 30) as u32);
+        let nh = ((total / 3600) % 24) as u8;
+        let nm = ((total / 60) % 60) as u8;
+        let ns = (total % 60) as u8;
+        rtc_wr(0x01, to_bcd(ns, bin));
+        rtc_wr(0x03, to_bcd(nm, bin));
+        let ah = if h24 { to_bcd(nh, bin) } else {
+            let pm = nh >= 12;
+            let h12 = match nh % 12 { 0 => 12, x => x };
+            to_bcd(h12, bin) | if pm { 0x80 } else { 0 }
+        };
+        rtc_wr(0x05, ah);
+        let _ = rtc_rd(0x0C);
+        rtc_wr(0x0B, reg_b | 0x20);
+    });
+}
+
+fn cmos_rtc_disarm() {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let reg_b = rtc_rd(0x0B);
+        rtc_wr(0x0B, reg_b & !0x20);
+        let _ = rtc_rd(0x0C);
+    });
+}
 
 fn pm1_status_read(f: &Fixed) -> u64 {
     let mut v = 0;
@@ -932,7 +1029,7 @@ pub fn poll() {
     if KIND.load(Ordering::Acquire) == w::RESTART { restart() } else { power_off() }
 }
 
-/// The power button (SCI). Runs in the interrupt handler, before EOI.
+/// The power button, RTC, PCIe PME, and armed lid/EC GPE (SCI). Runs in the interrupt handler, before EOI.
 pub fn sci() {
     let Some(f) = FIXED.get() else { return };
     let status = pm1_status_read(f);
@@ -947,11 +1044,35 @@ pub fn sci() {
         serial_println!("[acpi.power_button] pressed=1 to_desktop={}", to_desktop as u8);
         if to_desktop { wake_desktop(); } else { begin(w::OFF, "power_button"); }
     }
+    if status & PM1_RTC != 0 {
+        pm1_status_clear(f, PM1_RTC);
+        note_wake(w::WAKE_RTC as u8);
+    }
+    if status & PM1_PCIEXP_WAKE != 0 {
+        pm1_status_clear(f, PM1_PCIEXP_WAKE);
+        note_wake(w::WAKE_PME as u8);
+    }
     if status & PM1_WAK != 0 {
         pm1_status_clear(f, PM1_WAK);
         note_wake(w::WAKE_LID as u8);
     }
-    if SLEEPING.load(Ordering::Acquire) { note_wake(w::WAKE_LID as u8); }
+    let armed = ARMED_SLEEP_GPE.load(Ordering::Acquire);
+    if let (Some(g), len) = (f.gpe[0].0, f.gpe[0].1) {
+        let half = (len / 2) as u64;
+        if g.address_space == AddressSpace::SystemIo {
+            for i in 0..half {
+                let sts = gas_read(&gas_part(&g, i, 1)).unwrap_or(0) as u8;
+                let en = gas_read(&gas_part(&g, half + i, 1)).unwrap_or(0) as u8;
+                let fired = sts & en;
+                if fired != 0 {
+                    gas_write(&gas_part(&g, i, 1), fired as u64);
+                    if armed != 0xFF && (armed / 8) as u64 == i && (fired & (1 << (armed & 7))) != 0 {
+                        note_wake(w::WAKE_LID as u8);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn stop_everything() {
@@ -1017,7 +1138,11 @@ fn read_sensors(take_button: bool) -> [u64; 5] {
         Some(words) => [w::OK, words[0], words[1], words[2], 0],
         None => w::Sensors::default().encode(),
     };
-    r[2] = r[2] & !(7 << 20 | 3 << 24) | (PROFILE.load(Ordering::Relaxed) as u64 + 1) << 20 | (SLEEPING.load(Ordering::Relaxed) as u64) << 25;
+    r[2] = (r[2] & !(7 << 20 | 3 << 24 | 1 << 34 | (0xFF << 35)))
+        | ((PROFILE.load(Ordering::Relaxed) as u64 + 1) << 20)
+        | ((SLEEPING.load(Ordering::Relaxed) as u64) << 25)
+        | ((DOCKED_DISPLAY.load(Ordering::Acquire) as u64) << 34)
+        | ((WAKE_COUNT.load(Ordering::Acquire) as u64) << 35);
     let pressed = if take_button { BUTTON_PRESSED.swap(false, Ordering::AcqRel) } else { BUTTON_PRESSED.load(Ordering::Acquire) };
     if pressed { r[2] |= 1 << 24; }
     r
@@ -1078,6 +1203,25 @@ fn control(caller: u32, word: u64) -> [u64; 5] {
                 let _ = crate::pci_power::tell_drivers(false, w::DEFAULT_SLEEP_TIERS);
             }
             [w::OK, 0, 0, 0, 0]
+        }
+        w::CTL_DOCKED_DISPLAY if value > 1 => [w::INVALID, 0, 0, 0, 0],
+        w::CTL_DOCKED_DISPLAY => {
+            if DOCKED_DISPLAY.swap(value != 0, Ordering::AcqRel) != (value != 0) {
+                let _ = queue_control(word);
+                wake_desktop();
+            }
+            [w::OK, 0, 0, 0, 0]
+        }
+        w::CTL_SLEEP_SOAK => {
+            let secs = (value & 0x7F).clamp(1, 30);
+            let tgt = if (value & 0x80) != 0 { w::SLEEP_TARGET_S3 } else { w::SLEEP_TARGET_S0IX };
+            let prev_wakes = WAKE_COUNT.load(Ordering::Acquire) as u64;
+            if queue_control(word)[0] == w::OK {
+                [w::OK, prev_wakes, 0, 0, 0]
+            } else {
+                let r = sleep_commit(w::pack_sleep_commit_arg(tgt, None, secs), w::WAKE_ALL, w::DEFAULT_SLEEP_TIERS);
+                if r[0] == w::OK { [w::OK, prev_wakes, r[1], r[2], 0] } else { r }
+            }
         }
         w::CTL_CHARGE if !w::charge_value_ok(value) => [w::INVALID, 0, 0, 0, 0],
         w::CTL_THERMAL_PROFILE if value > w::THERMAL_GMODE => [w::INVALID, 0, 0, 0, 0],
@@ -1140,7 +1284,17 @@ pub fn invoke(pd: &crate::capability::ProtectionDomain, slot: u64, op: u64, arg:
         }
         w::SENSORS if has(w::SENSE) || has(w::REQUEST) => read_sensors(has(w::REQUEST)),
         w::RAPL => match w::rapl_access(grant.rights) { w::RaplAccess::Full => rapl_read(false), w::RaplAccess::IdleOnly => rapl_idle_only(), w::RaplAccess::Denied => denied },
-        w::CONTROL if has(w::REQUEST) || (has(w::PROFILE) && matches!(arg & 0xFF, w::CTL_PROFILE | w::CTL_THERMAL_PROFILE..=w::CTL_DGPU_USE)) => control(pd.id, arg),
+        w::CONTROL => {
+            let cmd = arg & 0xFF;
+            let allowed = match cmd {
+                w::CTL_SLEEP => w::can_sleep_control(grant.rights),
+                w::CTL_SLEEP_SOAK => w::can_soak_sleep(grant.rights),
+                w::CTL_DOCKED_DISPLAY => w::can_report_docked_display(pd.id, grant.rights),
+                w::CTL_PROFILE | w::CTL_THERMAL_PROFILE..=w::CTL_DGPU_USE => has(w::REQUEST) || has(w::PROFILE),
+                _ => has(w::REQUEST),
+            };
+            if allowed { control(pd.id, arg) } else { denied }
+        }
         w::FW_SLEEP_COMMIT if has(w::FIRMWARE) => sleep_commit(arg, arg2, arg3),
         w::FW_S3_TYP if has(w::FIRMWARE) => {
             if arg != u64::MAX { S3_TYP.store((arg & 7) as u32 | (((arg >> 8) & 7) as u32) << 8, Ordering::Release); }
@@ -1168,7 +1322,8 @@ pub fn invoke(pd: &crate::capability::ProtectionDomain, slot: u64, op: u64, arg:
 }
 
 /// Quiescent s2idle MWAIT loop and ACPI S3 waking vector entry/resume.
-fn sleep_commit(target: u64, wake_mask: u64, tier_order: u64) -> [u64; 5] {
+fn sleep_commit(arg: u64, wake_mask: u64, tier_order: u64) -> [u64; 5] {
+    let (target, lid_gpe, rtc_secs) = w::unpack_sleep_commit_arg(arg);
     if !SLEEPING.swap(true, Ordering::AcqRel) {
         PROFILE_EPOCH.fetch_add(1, Ordering::AcqRel);
         profile_apply_local();
@@ -1187,8 +1342,11 @@ fn sleep_commit(target: u64, wake_mask: u64, tier_order: u64) -> [u64; 5] {
         return [w::BUSY, veto_pd as u64, 0, 0, 0];
     }
     let start = crate::apic::sync_ticks();
-    WAKE_MASK.store((wake_mask as u8) & (w::WAKE_ALL as u8), Ordering::Release);
+    let eff_mask = (wake_mask as u8) & (w::WAKE_ALL as u8);
+    WAKE_MASK.store(eff_mask, Ordering::Release);
     WAKE_LINE.0.store(0, Ordering::Release);
+    if let Some(f) = FIXED.get() { arm_sleep_wake_sources(f, eff_mask, lid_gpe); }
+    if rtc_secs > 0 { cmos_rtc_arm(rtc_secs); }
     let _parked = crate::smp::park_aps();
     crate::apic::stop_local_timer();
     let s3_ok = target == w::SLEEP_TARGET_S3
@@ -1197,16 +1355,37 @@ fn sleep_commit(target: u64, wake_mask: u64, tier_order: u64) -> [u64; 5] {
         && S3_WAKE_PHYS.load(Ordering::Acquire) != 0;
     let resumed_via_s3 = s3_ok && s3_enter_and_resume();
     let wake_src = if resumed_via_s3 {
+        crate::apic::rebase_tsc_after_s3(start);
+        crate::pci_power::on_s3_resume();
         let wp = S3_WAKE_PHYS.load(Ordering::Acquire);
         crate::smp::s3_reset_aps(wp, HHDM.load(Ordering::Relaxed) + wp);
-        w::WAKE_PWRBTN
+        let mut src = 0u64;
+        if let Some(f) = FIXED.get() {
+            let st = pm1_status_read(f);
+            if st & PM1_PWRBTN != 0 { src |= w::WAKE_PWRBTN; }
+            if st & PM1_RTC != 0 { src |= w::WAKE_RTC; }
+            if st & PM1_PCIEXP_WAKE != 0 { src |= w::WAKE_PME; }
+            if let (Some(g), len) = (f.gpe[0].0, f.gpe[0].1) {
+                let armed = ARMED_SLEEP_GPE.load(Ordering::Acquire);
+                if armed != 0xFF && g.address_space == AddressSpace::SystemIo && ((armed / 8) as u8) < len / 2 {
+                    let gs = gas_read(&gas_part(&g, (armed / 8) as u64, 1)).unwrap_or(0) as u8;
+                    if (gs & (1 << (armed & 7))) != 0 { src |= w::WAKE_LID; }
+                }
+            }
+            pm1_status_clear(f, PM1_PWRBTN | PM1_RTC | PM1_PCIEXP_WAKE | PM1_WAK);
+        }
+        if src == 0 { w::WAKE_PWRBTN } else { src }
     } else {
         s2idle_mwait_loop()
     };
+    if rtc_secs > 0 { cmos_rtc_disarm(); }
+    if let Some(f) = FIXED.get() { disarm_sleep_wake_sources(f); }
     cpu_init_local();
     crate::apic::resume_local_timer();
     if !resumed_via_s3 { crate::smp::unpark_aps(); }
+    crate::keyboard::resume();
     SLEEPING.store(false, Ordering::Release);
+    WAKE_COUNT.fetch_add(1, Ordering::AcqRel);
     PROFILE_EPOCH.fetch_add(1, Ordering::AcqRel);
     profile_apply_local();
     let _ = crate::pci_power::tell_drivers(false, tier_order);
@@ -1329,6 +1508,8 @@ fn s3_enter_and_resume() -> bool {
         core::arch::asm!("mov cr3, {}", in(reg) saved_cr3, options(nostack, preserves_flags));
         crate::gdt::reload_bsp();
         crate::interrupts::init_idt();
+        Port::<u8>::new(0x21).write(0xFF);
+        Port::<u8>::new(0xA1).write(0xFF);
         Msr::new(0x1B).write(apic_base);
         crate::apic::enable_local();
         crate::apic::ioapic_snapshot(hhdm, false, &mut ioapic_buf);

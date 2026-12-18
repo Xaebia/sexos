@@ -1966,6 +1966,39 @@ impl Tether {
         }
     }
 
+    /// Rule 2: never block Tether before/during/after sleep, and immediately re-arm
+    /// retries or stalled connects when the system wakes so DHCP/Wi-Fi recovery does
+    /// not sit in exponential sleep backoff.
+    pub fn on_system_wake(&mut self, now: u64, sb: &mut Scrollback) -> bool {
+        if self.phase == Phase::Idle { return false; }
+        self.sent = false;
+        self.next_at = now;
+        self.deadline = now + CONNECT_MS;
+        let phase_name = match self.phase {
+            Phase::RetryWait | Phase::RetryClose => {
+                self.connect_attempt = 0;
+                if self.should_search() {
+                    self.start_search(now);
+                } else {
+                    self.told_v4 = false;
+                    self.phase = Phase::Up;
+                }
+                "retry_rearm"
+            }
+            Phase::Close | Phase::CloseListener => {
+                self.closing_at = now;
+                "closing"
+            }
+            Phase::Live => "live",
+            _ => "connecting",
+        };
+        sex_pdx::serial_record!("[spindle.tether.wake] phase={} listening={}", phase_name, self.listening as u8);
+        if matches!(phase_name, "retry_rearm") {
+            sb.push(b"tether: wake re-armed reconnect.");
+        }
+        true
+    }
+
     /// The next command that arrived, to run as if typed.
     pub fn next_command(&mut self, out: &mut [u8; CMD_MAX]) -> Option<usize> {
         if self.queue_count == 0 { return None; }

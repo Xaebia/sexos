@@ -709,7 +709,7 @@ pub extern "C" fn _start() -> ! {
             pop_startup_message().or_else(|| pdx_try_listen_raw(0))
         }else{None}) {
             'input_message: {
-            if req.type_id == sex_pdx::power::OP_DEVICE_SLEEP && req.caller_pd == 0 {
+            if req.type_id == sex_pdx::power::OP_DEVICE_SLEEP && sex_pdx::power::device_sleep_caller_allowed(req.caller_pd) {
                 sex_pdx::serial_record!("[sexinput.sleep] asleep={}", req.arg0);
                 touchpad::device_sleep(req.arg0 == 1, sex_pdx::get_ticks());
                 let _ = sex_pdx::device::sleep_ack(req.arg0 == 1, 0);

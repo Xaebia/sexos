@@ -52,7 +52,7 @@ fn block_shutdown()->u64{EFFECTS.lock().unwrap().device.push((BLOCK_SHUTDOWN,0,0
 // sleep context is captured, so a wake without one acks failure.
 use std::sync::atomic::Ordering;
 #[path="../apps/sexdrive/src/controller_ready.rs"]mod controller_ready;
-mod apst{pub const FID_APST:u32=0x0C;}
+mod apst{pub const FID_APST:u32=0x0C;pub const FID_NUM_QUEUES:u32=0x07;}
 mod ahci{pub fn is_sleeping()->bool{false}pub fn sleep(_:bool)->bool{true}}
 pub mod device{pub const D0:u64=0;pub const D3HOT:u64=3;
  pub fn sleep_ack(_:bool,_:u64)->Result<(),u64>{Ok(())}pub fn set_power(_:u64,_:u64)->Result<u64,u64>{Ok(0)}

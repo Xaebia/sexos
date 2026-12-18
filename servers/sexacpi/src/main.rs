@@ -1240,9 +1240,25 @@ pub extern "C" fn _start() -> ! {
     // AMD: LPS0 _DSMs and the S0i3 hint around sleep, and the PMF power slider.
     let mut amd = bounded(|| amd::Amd::find(aml, &acpi_devices(aml)));
 
+    // Extract Lid/EC wake GPE from `_PRW` (first integer element in Package) for S3/s2idle lid wake.
+    let lid_gpe: Option<u8> = bounded(|| {
+        for dev in devices.lids.iter().chain(ec.iter()) {
+            if let Some(o) = eval(aml, dev, "_PRW", Vec::new()) {
+                if let Object::Package(items) = &*o {
+                    if let Some(g) = items.first().and_then(int_of).filter(|&v| v < 128) {
+                        serial_println!("[sexacpi.lid.prw] dev={} gpe={:#x}", dev, g);
+                        return Some(g as u8);
+                    }
+                }
+            }
+        }
+        None
+    });
+
     let mut next_read = 0u64;
     let mut last_gov_tick = 0u64;
     let mut last = w::Sensors::default();
+    let mut docked_display = false;
     let mut mic_mute_events = 0u8;
     let mut gpe_seen = [0u32; 256];
     let mut governor = power_governor::AcpiPowerGovernor::new();
@@ -1261,6 +1277,7 @@ pub extern "C" fn _start() -> ! {
 
     let run_sleep_cycle = |enter: bool,
                            target: sleep_state::SleepTarget,
+                           rtc_wake_secs: u8,
                            aml: &Aml,
                            light: &mut laptop::Backlight,
                            asus: &mut Option<wmi::Asus>,
@@ -1279,6 +1296,8 @@ pub extern "C" fn _start() -> ! {
             asus: &'a mut Option<wmi::Asus>,
             amd: &'a mut Option<amd::Amd>,
             s3_ready: bool,
+            lid_gpe: Option<u8>,
+            rtc_wake_secs: u8,
             aborted: bool,
         }
         impl sex_suspend::PlatformOps for Ops<'_> {
@@ -1312,7 +1331,8 @@ pub extern "C" fn _start() -> ! {
             }
             fn enter_sleep(&mut self, tgt: sex_suspend::SleepTarget) -> sex_suspend::WakeEvent {
                 let k_tgt = if tgt == sex_suspend::SleepTarget::S3 && self.s3_ready { w::SLEEP_TARGET_S3 } else { w::SLEEP_TARGET_S0IX };
-                let r = w::call4(w::FW_SLEEP_COMMIT, k_tgt, w::WAKE_ALL, w::DEFAULT_SLEEP_TIERS);
+                let arg = w::pack_sleep_commit_arg(k_tgt, self.lid_gpe, self.rtc_wake_secs);
+                let r = w::call4(w::FW_SLEEP_COMMIT, arg, w::WAKE_ALL, w::DEFAULT_SLEEP_TIERS);
                 if r[0] != w::OK {
                     self.aborted = true;
                     serial_println!("[sexacpi.sleep.abort] status={:#x} pd={}", r[0], r[1]);
@@ -1332,8 +1352,10 @@ pub extern "C" fn _start() -> ! {
         } else {
             sex_suspend::SleepTarget::S0ix
         };
-        let _ = governor.request_sleep(target, now_ms, |_, _| Ok(()), |_, _| Ok(()));
-        let mut ops = Ops { aml, light, asus, amd, s3_ready, aborted: false };
+        if governor.power_state() == sleep_state::PowerState::Working {
+            let _ = governor.request_sleep(target, now_ms, |_, _| Ok(()), |_, _| Ok(()));
+        }
+        let mut ops = Ops { aml, light, asus, amd, s3_ready, lid_gpe, rtc_wake_secs, aborted: false };
         let report = orchestrator.run_cycle(&mut ops, susp_tgt);
         let wake_src = match report.wake_event.map(|w| w.source) {
             Some(sex_suspend::WakeSource::Lid) => sleep_state::WakeSource::LidOpen,
@@ -1361,13 +1383,23 @@ pub extern "C" fn _start() -> ! {
         if !touchpads.is_empty() { touchpad::send(&mut touchpads); }
         // Firmware events: EC queries run `_Qxx`, which notify devices.
         if let Some(dev) = &ec { laptop::ec_events(aml, dev); }
-        let mut sleep_req: Option<bool> = None;
-        let mut refresh = laptop::controls(aml, &mut light, &mut awcc, &mut charge, &mut asus, &mut parked_gpus, &mut amd, &mut |enter| {
-            sleep_req = Some(enter);
+        let mut sleep_req: Option<(bool, Option<sleep_state::SleepTarget>, u8)> = None;
+        let mut refresh = laptop::controls(aml, &mut light, &mut awcc, &mut charge, &mut asus, &mut parked_gpus, &mut amd, &mut |ev| {
+            match ev {
+                laptop::ControlEvent::Sleep(enter) => sleep_req = Some((enter, None, 0)),
+                laptop::ControlEvent::Soak { wake_secs, s3 } => {
+                    let tgt = if s3 && s3_ready { sleep_state::SleepTarget::S3 } else { sleep_state::SleepTarget::S0ix };
+                    sleep_req = Some((true, Some(tgt), wake_secs));
+                }
+                laptop::ControlEvent::DockedDisplay(docked) => {
+                    docked_display = docked;
+                    serial_println!("[sexacpi.docked] external_display={}", docked as u8);
+                }
+            }
         });
-        if let Some(enter) = sleep_req {
-            let tgt = if s3_ready { sleep_state::SleepTarget::S3 } else { sleep_state::SleepTarget::S0ix };
-            run_sleep_cycle(enter, tgt, aml, &mut light, &mut asus, &mut amd, &mut governor, &mut orchestrator);
+        if let Some((enter, explicit_tgt, rtc_secs)) = sleep_req {
+            let tgt = explicit_tgt.unwrap_or_else(|| if s3_ready { sleep_state::SleepTarget::S3 } else { sleep_state::SleepTarget::S0ix });
+            run_sleep_cycle(enter, tgt, rtc_secs, aml, &mut light, &mut asus, &mut amd, &mut governor, &mut orchestrator);
             refresh = true;
         }
         drive_all(aml, &mut parked_gpus);
@@ -1437,6 +1469,7 @@ pub extern "C" fn _start() -> ! {
                     remaining_mwh: bat_tel.remaining_mwh,
                     full_mwh: bat_tel.full_mwh,
                     idle_secs,
+                    external_display_connected: docked_display,
                 },
                 |_, _| Ok(()),
                 |_, _| Ok(()),
@@ -1483,7 +1516,7 @@ pub extern "C" fn _start() -> ! {
             }
             if let power_governor::GovernorAction::EnteredSleep { target, reason, .. } = tick.action {
                 serial_println!("[sexacpi.governor.sleep] target={:?} reason={:?}", target, reason);
-                run_sleep_cycle(true, target, aml, &mut light, &mut asus, &mut amd, &mut governor, &mut orchestrator);
+                run_sleep_cycle(true, target, 0, aml, &mut light, &mut asus, &mut amd, &mut governor, &mut orchestrator);
             }
             // Notifications raised while reading (firmware often notifies from _BST) wait
             // for the next pass.
