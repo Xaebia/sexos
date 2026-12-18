@@ -11,6 +11,10 @@
 //! root table. Plan: `docs/SATIN_VULKAN_COMPUTE_PLAN_2026_11_29.md`.
 #![no_std]
 
+extern crate alloc;
+
+pub mod device;
+
 pub mod dispatch;
 pub mod heap;
 pub mod push;

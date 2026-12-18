@@ -5,7 +5,7 @@
 //! each SPIR-V here on the x17; each kernel is one launch through the NVK v3 service
 //! (bobbinrun's loan and bind path). Two more cases run Bobbin's hand-written
 //! tensor-core kernels (IMMA int8, HMMA f16). Receipts: `[bobbinsuite] ...`, one `case=` line
-//! per kernel, then `complete passed=N/N`.
+//! per kernel, a `case=satin_api` line for Satin's compute API, then `complete passed=N/N`.
 #![no_std]
 #![no_main]
 
@@ -264,6 +264,83 @@ fn cases() -> Vec<Case> {
     v
 }
 
+type RunFn<'a> = dyn Fn(usize, &[ring::Record], u64) -> Result<u64, &'static str> + 'a;
+
+/// Satin's [`sex_satin::device::Queue`] over this run's loan and its v3 compute context.
+struct V3Queue<'a> {
+    base: u64,
+    run: &'a RunFn<'a>,
+    point: u64,
+}
+
+impl sex_satin::device::Queue for V3Queue<'_> {
+    fn write(&mut self, va: u64, words: &[u32]) {
+        let at = (self.base + (va - BIND_VA)) as *mut u32;
+        // SAFETY: the device's range lies inside this run's pinned loan.
+        for (i, w) in words.iter().enumerate() { unsafe { at.add(i).write_volatile(*w); } }
+    }
+    fn read(&mut self, va: u64, out: &mut [u32]) {
+        let at = (self.base + (va - BIND_VA)) as *const u32;
+        // SAFETY: as above.
+        for (i, w) in out.iter_mut().enumerate() { *w = unsafe { at.add(i).read_volatile() }; }
+    }
+    fn execute(&mut self, va: u64, words: u32) -> Result<(), &'static str> {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let p = self.point;
+        self.point += 1;
+        let exec = ring::Record { op: ring::OP_EXEC, flags: 0, w: [va, words as u64 * 4, 0, 0, 0, 0, 0] };
+        let seal = ring::Record { op: ring::OP_SEAL, flags: 0, w: [p, 0, 0, 0, 0, 0, 0] };
+        (self.run)(0, &[exec, seal], p).map(|_| ())
+    }
+}
+
+/// Returns how many output values were wrong.
+fn satin_api(q: &mut V3Queue, setup: push::ComputeSetup) -> Result<usize, &'static str> {
+    use sex_satin::device::Device;
+    let mut dev = Device::new(q, BIND_VA, LOCAL_AT, setup).map_err(|_| "device")?;
+    let add = dev.create_pipeline(&sex_bobbin::samples::vector_add()).map_err(|_| "pipeline_add")?;
+    let saxpy = dev.create_pipeline(&sex_bobbin::samples::saxpy()).map_err(|_| "pipeline_saxpy")?;
+    let n = 1000usize;
+    let a: Vec<f32> = (0..n).map(|i| i as f32 * 0.25).collect();
+    let b: Vec<f32> = (0..n).map(|i| 7.0 - i as f32).collect();
+    let bytes = (n * 4) as u64;
+    let mut bufs = [sex_satin::device::Buffer { va: 0, bytes: 0 }; 4];
+    for x in bufs.iter_mut() { *x = dev.create_buffer(bytes).map_err(|_| "buffer")?; }
+    let [ba, bb, bc, bd] = bufs;
+    dev.write(&ba, 0, &a.iter().map(|x| x.to_bits()).collect::<Vec<_>>()).map_err(|_| "write")?;
+    dev.write(&bb, 0, &b.iter().map(|x| x.to_bits()).collect::<Vec<_>>()).map_err(|_| "write")?;
+    dev.write(&bd, 0, &vec![1.5f32.to_bits(); n]).map_err(|_| "write")?;
+    let before = dev.used();
+    for _ in 0..3 {
+        let mut c = dev.commands();
+        c.dispatch(&mut dev, &add, &[&ba, &bb, &bc], &[n as u32], [(n as u32).div_ceil(add.kernel.local_size[0]), 1, 1]).map_err(|_| "record_add")?;
+        c.dispatch(&mut dev, &saxpy, &[&bc, &bd], &[n as u32, 2.0f32.to_bits()], [(n as u32).div_ceil(saxpy.kernel.local_size[0]), 1, 1]).map_err(|_| "record_saxpy")?;
+        match dev.submit(c) {
+            Ok(()) => {}
+            Err(sex_satin::device::Error::Queue(e)) => return Err(e),
+            Err(sex_satin::device::Error::Fence { got, .. }) => {
+                sex_pdx::serial_record!("[bobbinsuite] case=satin_api fence_got={:#x}", got);
+                return Err("fence");
+            }
+            Err(_) => return Err("submit"),
+        }
+        if dev.used() != before { return Err("leak"); }
+    }
+    let mut d = vec![0u32; n];
+    dev.read(&bd, 0, &mut d).map_err(|_| "read")?;
+    let mut wrong = 0;
+    for i in 0..n {
+        let c = a[i] + b[i];
+        let mut want = 1.5f32;
+        for _ in 0..3 { want = 2.0 * c + want; } // 2c is exact, so FFMA rounds the same
+        if d[i] != want.to_bits() {
+            if wrong == 0 { sex_pdx::serial_record!("[bobbinsuite] case=satin_api first_wrong i={} got={:#010x} want={:#010x}", i, d[i], want.to_bits()); }
+            wrong += 1;
+        }
+    }
+    Ok(wrong)
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let started = sex_pdx::get_ticks();
@@ -425,6 +502,27 @@ pub extern "C" fn _start() -> ! {
         }
         if good { passed += 1; }
     }
-    sex_pdx::serial_record!("[bobbinsuite] complete passed={}/{} ms={}", passed, cases.len(), sex_pdx::get_ticks().saturating_sub(started));
-    sex_pdx::task_finish(if passed == cases.len() { 0 } else { 3 });
+    // Satin's compute API (sex_satin::device) on the same queue: a device over the
+    // loan's first 48 KiB, two pipelines, a command buffer with two dependent
+    // dispatches (c = a + b, then d = 2c + d), submitted three times.
+    let api_ok = {
+        let t0 = sex_pdx::get_ticks();
+        let mut q = V3Queue { base, run: &run, point: point + 1 };
+        // SAFETY: the cases are done; nothing on the GPU reads the loan any more.
+        unsafe { core::ptr::write_bytes(base as *mut u8, 0, DATA_END as usize); }
+        let r = satin_api(&mut q, setup);
+        point = q.point;
+        let _ = point;
+        let (ok, wrong, why) = match r {
+            Ok(wrong) => (wrong == 0, wrong, "none"),
+            Err(why) => (false, 0, why),
+        };
+        sex_pdx::serial_record!("[bobbinsuite] case=satin_api result={} wrong={} error={} ms={}",
+            if ok { "pass" } else { "fail" }, wrong, why, sex_pdx::get_ticks().saturating_sub(t0));
+        ok
+    };
+    if api_ok { passed += 1; }
+    let total = cases.len() + 1;
+    sex_pdx::serial_record!("[bobbinsuite] complete passed={}/{} ms={}", passed, total, sex_pdx::get_ticks().saturating_sub(started));
+    sex_pdx::task_finish(if passed == total { 0 } else { 3 });
 }
