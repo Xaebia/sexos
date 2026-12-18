@@ -1,0 +1,2 @@
+change = 16
+reason = "Raised. PR 1324: device_irq turns PCI memory decode on while it writes a device's MSI-X table (and restores the command word), and repairs the entry data on arm/rearm for non-VMD devices. Programming the interrupt table of a leased device is the kernel's job (servers cannot touch config space); without it the x17 Intel Wi-Fi MSI-X never fired. Matching privileged file: spec/privileged_budget/2026-12-12-wifi-msix-table-decode.toml."
