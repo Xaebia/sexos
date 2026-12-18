@@ -1,0 +1,2 @@
+change = 55
+reason = "PR 1414: dma_lend OP_VTD_FAULT_COUNTS lets the GPU driver prove no VT-d faults before it releases the card (page-zero reads counted per domain, overflow epoch per unit). Measured with scripts/kernel_size.py: 38,374 on master 4616f300f, 38,429 with this PR. Fault records are read in the IOMMU interrupt path, so the counting has to live in the kernel."

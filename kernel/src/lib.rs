@@ -78,6 +78,9 @@ pub(crate) mod lease_handover;
 pub mod device_irq;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use sex_kernel_rules::boot_frame_reservations;
+pub(crate) mod boot_fb_inventory {
+    pub(crate) type Inventory = sex_kernel_rules::boot_fb_inventory::Inventory<{ sex_pdx::nvidia_gpu::MAX_BOOT_FRAMEBUFFERS }>;
+}
 #[cfg(target_arch = "x86_64")]
 pub mod ipc;
 #[cfg(target_arch = "x86_64")]
@@ -248,6 +251,7 @@ pub fn kernel_init() {
     });
     let pstore = crash_log::pstore_usable(mmap);
     memory::manager::init(mmap, hhdm.offset);
+    boot_display::capture_framebuffers(hhdm.offset, mmap);
     crash_log::init(hhdm.offset, pstore);
     // What stopped the last start stays on screen for a moment before this one goes on.
     if crash_log::show_earlier_on_boot_screen() { console::pause_seconds(4); }
