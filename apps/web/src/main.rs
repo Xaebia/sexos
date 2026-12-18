@@ -54,6 +54,7 @@ mod watch_network;
 mod watch_ui;
 mod site_settings;
 mod gpu_info;
+mod webkit_policy;
 mod webkit_backend;
 
 use alloc::string::{String, ToString};
@@ -588,6 +589,9 @@ struct Browser {
     /// Active page rendering engine (`WebKit` when linked & enabled, else `RustFallback`).
     engine: EngineMode,
     webkit: Option<WebKitSession>,
+    /// True only when the currently shown top-level page owns a WebKit view (false on
+    /// RustFallback pages like `about:*`, iframes, or POST navigations).
+    page_uses_webkit: bool,
 }
 
 /// Most iframes a page loads; more show as empty boxes.
@@ -837,7 +841,7 @@ impl Browser {
         self.press_link = None;
         self.focus = None;
         self.relayout();
-        if self.engine == EngineMode::WebKit {
+        if self.using_webkit() {
             if let Some(wk) = self.webkit.as_mut() {
                 wk.resize(self.view.0.max(1) as u32, self.view.1.max(1) as u32);
             }
@@ -1024,11 +1028,35 @@ impl Browser {
         self.frames.iter().filter_map(|f| f.timer).chain(self.timer).chain(self.waiting_half().and_then(|o| self.tabs[o].timer())).chain(self.profile.due).chain(self.code_store.due).chain(self.ws_due()).chain(self.backgrounds_due()).min()
     }
 
+    fn using_webkit(&self) -> bool {
+        webkit_backend::should_blit_webkit(self.engine, self.page_uses_webkit, self.in_frame.is_some())
+            && self.webkit.is_some()
+    }
+
+    fn engine_page(&self) -> String {
+        alloc::format!(
+            "<!doctype html><meta charset=utf-8><title>Engine — Kaleidoscope</title>\
+            <style>body{{font-family:sans-serif;max-width:44em;margin:2em auto;padding:0 1em;color:#222}}\
+            code{{background:#f2eff7;padding:2px 6px;border-radius:4px}}</style>\
+            <h1>Kaleidoscope Rendering Engine</h1>\
+            <p>Active mode: <code>{}</code> | Linked: <code>{}</code> | Full WPE WebKit: <code>{}</code> | Current tab uses WebKit: <code>{}</code></p>\
+            <p>Override via CLI (<code>--engine=webkit</code> / <code>--engine=rust</code>) or config (<code>KALEIDOSCOPE_WEBKIT=1|0</code>).</p>",
+            self.engine.as_str(),
+            WebKitSession::is_linked(),
+            WebKitSession::is_full_engine(),
+            self.page_uses_webkit
+        )
+    }
+
     fn fallback_to_rust(&mut self, reason: &str) {
-        if self.engine == EngineMode::RustFallback { return; }
+        if self.engine == EngineMode::RustFallback && !self.page_uses_webkit && self.webkit.is_none() { return; }
         sex_pdx::serial_record!("[web.engine.fallback] reason={} url={}", reason, self.url);
         self.engine = EngineMode::RustFallback;
+        self.page_uses_webkit = false;
         self.webkit = None;
+        for t in &mut self.tabs {
+            t.clear_webkit();
+        }
         let cur = self.url.clone();
         if !cur.is_empty() {
             self.open(&cur, false);
@@ -1056,13 +1084,19 @@ impl Browser {
     fn tick_all(&mut self) {
         self.ws_poll();
         let now = sex_pdx::get_ticks();
-        if self.engine == EngineMode::WebKit {
-            if let Some(wk) = self.webkit.as_mut() {
-                wk.tick(now);
-                if wk.webprocess_faulted() {
-                    self.fallback_to_rust("webprocess_fault");
-                    return;
+        if self.using_webkit() {
+            let faulted = {
+                let Self { window, webkit, .. } = self;
+                if let Some(wk) = webkit.as_mut() {
+                    wk.tick(window, now);
+                    wk.webprocess_faulted()
+                } else {
+                    false
                 }
+            };
+            if faulted {
+                self.fallback_to_rust("webprocess_fault");
+                return;
             }
         }
         if self.profile.due.is_some_and(|d| d <= now) { self.profile.save(&mut self.window, wall(), false); }
@@ -1184,16 +1218,18 @@ impl Browser {
     }
 
     fn go_back(&mut self) {
-        if self.engine == EngineMode::WebKit {
-            if let Some(wk) = self.webkit.as_mut() {
-                if wk.go_back() {
-                    if let Some(prev) = self.history.pop() {
-                        self.forward.push(self.url.clone());
-                        self.url = prev;
-                    }
-                    self.draw();
-                    return;
+        if self.using_webkit() {
+            let went = {
+                let Self { window, webkit, .. } = self;
+                webkit.as_mut().is_some_and(|wk| wk.go_back(window))
+            };
+            if went {
+                if let Some(prev) = self.history.pop() {
+                    self.forward.push(self.url.clone());
+                    self.url = prev;
                 }
+                self.draw();
+                return;
             }
         }
         if let Some(prev) = self.history.pop() {
@@ -1204,16 +1240,18 @@ impl Browser {
     }
 
     fn go_forward(&mut self) {
-        if self.engine == EngineMode::WebKit {
-            if let Some(wk) = self.webkit.as_mut() {
-                if wk.go_forward() {
-                    if let Some(next) = self.forward.pop() {
-                        self.history.push(self.url.clone());
-                        self.url = next;
-                    }
-                    self.draw();
-                    return;
+        if self.using_webkit() {
+            let went = {
+                let Self { window, webkit, .. } = self;
+                webkit.as_mut().is_some_and(|wk| wk.go_forward(window))
+            };
+            if went {
+                if let Some(next) = self.forward.pop() {
+                    self.history.push(self.url.clone());
+                    self.url = next;
                 }
+                self.draw();
+                return;
             }
         }
         if let Some(next) = self.forward.pop() {
@@ -1224,16 +1262,22 @@ impl Browser {
     }
 
     fn reload_page(&mut self) {
-        if self.engine == EngineMode::WebKit {
-            if let Some(wk) = self.webkit.as_mut() {
-                if wk.reload() {
-                    if wk.webprocess_faulted() {
-                        self.fallback_to_rust("webprocess_fault");
-                    } else {
-                        self.draw();
-                    }
-                    return;
+        if self.using_webkit() {
+            let (reloaded, faulted) = {
+                let Self { window, webkit, .. } = self;
+                if let Some(wk) = webkit.as_mut() {
+                    (wk.reload(window), wk.webprocess_faulted())
+                } else {
+                    (false, false)
                 }
+            };
+            if reloaded {
+                if faulted {
+                    self.fallback_to_rust("webprocess_fault");
+                } else {
+                    self.draw();
+                }
+                return;
             }
         }
         let u = self.url.clone();
@@ -1490,16 +1534,18 @@ impl Browser {
             capturing: capturing,
         };
         let pane_x = if pane.1 > 0 { pane.0.max(0) as usize } else { self.side().max(0) as usize };
+        let pane_w = if pane.1 > 0 { pane.1.max(0) as usize } else { (self.surface.w as usize).saturating_sub(pane_x) };
         let bar_h = self.bar_h().max(0) as usize;
+        let show_webkit = self.using_webkit();
         let pixels = if pane.1 > 0 {
             &mut self.window.pixels()[..self.surface.pixels]
         } else {
             self.window.frame(self.surface.w as usize, self.surface.h as usize)
         };
         sex_web::frame_with(&self.page, &mut self.fonts, pixels, self.surface.w, self.surface.h, self.scroll, self.focus, &chrome);
-        if self.engine == EngineMode::WebKit {
+        if show_webkit {
             if let Some(wk) = self.webkit.as_mut() {
-                let _ = wk.blit_to_pixels(pixels, self.surface.w as usize, self.surface.h as usize, pane_x, bar_h);
+                let _ = wk.blit_to_pixels(pixels, self.surface.w as usize, self.surface.h as usize, pane_x, pane_w, bar_h);
             }
         }
         self.paint_frames();
@@ -1957,41 +2003,52 @@ impl Browser {
         self.clear_media();
         for mut l in core::mem::take(&mut self.media_loads) { l.ex.cancel(&mut self.window); }
         if self.engine == EngineMode::WebKit
-            && self.in_frame.is_none()
-            && post.is_none()
-            && !url.starts_with("about:selftest")
-            && url != "about:downloads"
+            && !webkit_backend::url_uses_rust_fallback(url, self.in_frame.is_some(), post.is_some())
         {
             if self.webkit.is_none() {
-                let win_ptr = &mut self.window as *mut Window;
-                self.webkit = WebKitSession::new(win_ptr, self.view.0.max(1) as u32, self.view.1.max(1) as u32);
+                self.webkit = WebKitSession::new(self.view.0.max(1) as u32, self.view.1.max(1) as u32);
             }
             if self.webkit.is_none() {
                 self.fallback_to_rust("init_failed");
                 return;
             }
+            self.page_uses_webkit = true;
             self.draw();
-            if let Some(wk) = self.webkit.as_mut() {
-                if let Some(builtin_html) = built_in(url) {
-                    let _ = wk.load_html(builtin_html, url);
-                } else {
-                    let _ = wk.navigate(url);
-                }
-                if wk.webprocess_faulted() {
-                    self.fallback_to_rust("webprocess_fault");
-                    return;
-                }
-                let st = wk.status();
-                let title_len = st.title.iter().position(|&b| b == 0).unwrap_or(st.title.len());
-                if let Ok(t) = core::str::from_utf8(&st.title[..title_len]) {
-                    if !t.is_empty() {
-                        self.page.title = String::from(t);
+            let builtin_html = built_in(url);
+            let (faulted, new_title) = {
+                let Self { window, webkit, .. } = self;
+                if let Some(wk) = webkit.as_mut() {
+                    if let Some(html) = builtin_html {
+                        let _ = wk.load_html(window, html, url);
+                    } else {
+                        let _ = wk.navigate(window, url);
                     }
+                    let faulted = wk.webprocess_faulted();
+                    let title = if !faulted {
+                        let st = wk.status();
+                        let title_len = st.title.iter().position(|&b| b == 0).unwrap_or(st.title.len());
+                        core::str::from_utf8(&st.title[..title_len]).ok().filter(|t| !t.is_empty()).map(String::from)
+                    } else {
+                        None
+                    };
+                    (faulted, title)
+                } else {
+                    (true, None)
                 }
-                self.status = None;
-                self.draw();
+            };
+            if faulted {
+                self.fallback_to_rust("webprocess_fault");
                 return;
             }
+            if let Some(t) = new_title {
+                self.page.title = t;
+            }
+            self.status = None;
+            self.draw();
+            return;
+        }
+        if self.in_frame.is_none() {
+            self.page_uses_webkit = false;
         }
         self.draw();
         let begun = sex_pdx::get_ticks();
@@ -2032,6 +2089,8 @@ impl Browser {
             (self.extensions_page(url), String::from("about:extensions"))
         } else if url == "about:gpu" || url.starts_with("about:gpu?") {
             (self.gpu_page(url), String::from("about:gpu"))
+        } else if url == "about:engine" {
+            (self.engine_page(), String::from(url))
         } else if let Some(page) = built_in(if url.is_empty() { "about:welcome" } else { url }) {
             (String::from(page), String::from(if url.is_empty() { "about:welcome" } else { url }))
         } else if let Some(file) = url.strip_prefix('@') {
@@ -4054,23 +4113,29 @@ impl Browser {
         }
 
         let (x, y) = (wx - px0, wy - bar_h);
-        if self.engine == EngineMode::WebKit && self.in_frame.is_none() && y >= 0 {
-            if let Some(wk) = self.webkit.as_mut() {
-                let ev = match p.kind {
-                    Kind::Move => SexosInputEvent { kind: webkit_backend::INPUT_POINTER_MOVE, x, y, ..Default::default() },
-                    Kind::Down { button } => SexosInputEvent { kind: webkit_backend::INPUT_POINTER_DOWN, button: button as u32, x, y, ..Default::default() },
-                    Kind::Up { button } => SexosInputEvent { kind: webkit_backend::INPUT_POINTER_UP, button: button as u32, x, y, ..Default::default() },
-                    Kind::Wheel { steps } => SexosInputEvent { kind: webkit_backend::INPUT_SCROLL, x, y, scroll_dx: 0, scroll_dy: -(steps as i32) * 40, ..Default::default() },
-                    Kind::Leave => return,
-                };
-                wk.send_input(&ev);
-                if wk.webprocess_faulted() {
-                    self.fallback_to_rust("webprocess_fault");
+        if self.using_webkit() && y >= 0 {
+            let ev = match p.kind {
+                Kind::Move => SexosInputEvent { kind: webkit_backend::INPUT_POINTER_MOVE, x, y, ..Default::default() },
+                Kind::Down { button } => SexosInputEvent { kind: webkit_backend::INPUT_POINTER_DOWN, button: button as u32, x, y, ..Default::default() },
+                Kind::Up { button } => SexosInputEvent { kind: webkit_backend::INPUT_POINTER_UP, button: button as u32, x, y, ..Default::default() },
+                Kind::Wheel { steps } => SexosInputEvent { kind: webkit_backend::INPUT_SCROLL, x, y, scroll_dx: 0, scroll_dy: -(steps as i32) * 40, ..Default::default() },
+                Kind::Leave => return,
+            };
+            let faulted = {
+                let Self { window, webkit, .. } = self;
+                if let Some(wk) = webkit.as_mut() {
+                    wk.send_input(window, &ev);
+                    wk.webprocess_faulted()
                 } else {
-                    self.draw();
+                    false
                 }
-                return;
+            };
+            if faulted {
+                self.fallback_to_rust("webprocess_fault");
+            } else {
+                self.draw();
             }
+            return;
         }
         let (px, py) = (x, y + self.scroll);
         // Over a frame: the frame's page has the pointer, in its own coordinates.
@@ -4218,27 +4283,33 @@ impl Browser {
         if key.control && self.in_frame.is_none() && self.shortcut(key) { return; }
         if self.finding { return self.find_key(key); }
         if self.naming.is_some() { return self.name_key(key); }
-        if self.engine == EngineMode::WebKit && self.editing.is_none() {
-            if let Some(wk) = self.webkit.as_mut() {
-                let ev = if key.code == 0x51 {
-                    SexosInputEvent { kind: webkit_backend::INPUT_SCROLL, scroll_dy: (view - 40).max(40), ..Default::default() }
-                } else if key.code == 0x49 {
-                    SexosInputEvent { kind: webkit_backend::INPUT_SCROLL, scroll_dy: -(view - 40).max(40), ..Default::default() }
-                } else {
-                    match nav(key) {
-                        Some(Nav::Down) => SexosInputEvent { kind: webkit_backend::INPUT_SCROLL, scroll_dy: 40, ..Default::default() },
-                        Some(Nav::Up) => SexosInputEvent { kind: webkit_backend::INPUT_SCROLL, scroll_dy: -40, ..Default::default() },
-                        _ => Self::key_to_webkit_event(key, webkit_backend::INPUT_KEY_DOWN),
-                    }
-                };
-                wk.send_input(&ev);
-                if wk.webprocess_faulted() {
-                    self.fallback_to_rust("webprocess_fault");
-                } else {
-                    self.draw();
+        if self.using_webkit() && self.editing.is_none() {
+            let ev = if key.code == 0x51 {
+                SexosInputEvent { kind: webkit_backend::INPUT_SCROLL, scroll_dy: (view - 40).max(40), ..Default::default() }
+            } else if key.code == 0x49 {
+                SexosInputEvent { kind: webkit_backend::INPUT_SCROLL, scroll_dy: -(view - 40).max(40), ..Default::default() }
+            } else {
+                match nav(key) {
+                    Some(Nav::Down) => SexosInputEvent { kind: webkit_backend::INPUT_SCROLL, scroll_dy: 40, ..Default::default() },
+                    Some(Nav::Up) => SexosInputEvent { kind: webkit_backend::INPUT_SCROLL, scroll_dy: -40, ..Default::default() },
+                    _ => Self::key_to_webkit_event(key, webkit_backend::INPUT_KEY_DOWN),
                 }
-                return;
+            };
+            let faulted = {
+                let Self { window, webkit, .. } = self;
+                if let Some(wk) = webkit.as_mut() {
+                    wk.send_input(window, &ev);
+                    wk.webprocess_faulted()
+                } else {
+                    false
+                }
+            };
+            if faulted {
+                self.fallback_to_rust("webprocess_fault");
+            } else {
+                self.draw();
             }
+            return;
         }
         if self.editing.is_none() && self.page_key(key, "keydown") { return; }
         if fresh_f && self.editing.is_none() {
@@ -4369,13 +4440,18 @@ pub extern "C" fn _start() -> ! {
     let mut args = [0u8; sex_pdx::fs::ARGS_MAX];
     let given = String::from(core::str::from_utf8(files::args(&mut window, &mut args)).unwrap_or("").trim());
     let config_webkit = webkit_backend::read_config_webkit(&mut window);
-    let selection = webkit_backend::select_engine(&given, config_webkit, WebKitSession::is_linked());
+    let selection = webkit_backend::select_engine(
+        &given,
+        config_webkit,
+        WebKitSession::is_linked(),
+        WebKitSession::is_full_engine(),
+    );
     sex_pdx::serial_record!(
         "[web.engine] mode={} requested_webkit={} linked={} full_engine={}",
         selection.mode.as_str(),
         selection.requested_webkit as u8,
         selection.linked as u8,
-        WebKitSession::is_full_engine() as u8
+        selection.full_engine as u8
     );
     let Some(fonts) = Fonts::new() else { window.show(b"Kaleidoscope: the fonts could not be loaded."); loop { if let Event::Close = window.next() { window.close() } } };
     let (width, height) = window.size();
@@ -4388,7 +4464,7 @@ pub extern "C" fn _start() -> ! {
         fullscreen_clicks: Default::default(), fullscreen_f_down: false, #[cfg(feature = "baseline-jit")] jit_enabled: !given.split_ascii_whitespace().any(|a| a == "--no-jit"), code_cache: alloc::rc::Rc::new(core::cell::RefCell::new(sex_js::CodeCache::new(CODE_CACHE_BYTES))), window, surface, reported_size: (width, height), fonts, page, doc, sheets: Vec::new(), timer: None, timeline: Default::default(), animating: false, canvases: sex_web::canvas::PageCanvases::new(), media: Vec::new(), media_asked: false, watch_runtime: None, media_loads: Vec::new(), fetch_waiting: Vec::new(), fetch_going: Vec::new(), pictures: Default::default(), url: String::new(), history: Vec::new(), scroll: 0, focus: None, editing: None, status: None, buf: Vec::new(), full_redraw: true, jar: Default::default(), storage: Default::default(), jarbox: Default::default(), press_link: None, script_scroll: 0, hover_css: false, post: None, import_map: Vec::new(), view, parent: None, frames: Vec::new(), in_frame: None, frame_dirty: false, referrer_next: None, reader_pending: None, nav_from: None, frames_check: false,
         tabs: Vec::new(), active: 0, forward: Vec::new(), profile: Default::default(), code_store: Default::default(), http_cache: Default::default(), prefetched: Vec::new(), prefetch_going: Vec::new(), suggestions: Vec::new(), chosen: None,
         find: None, find_at: 0, marks: Vec::new(), finding: false, laid_zoom: 100, layout_pacing: Default::default(), stop: false, stop_looked: 0, backlog: Vec::new(), in_tick: false, sockets: Vec::new(), downloads: Vec::new(), download_resumes: Vec::new(), download_failures: Vec::new(), download_events: Vec::new(), download_status: None, web_fonts: Vec::new(),
-        shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new(), engine: selection.mode, webkit: None };
+        shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new(), engine: selection.mode, webkit: None, page_uses_webkit: false };
     b.profile = profile::Profile::load(&mut b.window, wall());
     b.vertical = profile::vertical_tabs(&mut b.window);
     b.view = b.page_view();
@@ -4500,10 +4576,19 @@ pub extern "C" fn _start() -> ! {
             }
             Event::KeyUp(key) => {
                 if key.code == 0x21 { b.fullscreen_f_down = false; }
-                if b.engine == EngineMode::WebKit && b.editing.is_none() && !b.finding && b.naming.is_none() {
-                    if let Some(wk) = b.webkit.as_mut() {
-                        let ev = Browser::key_to_webkit_event(key, webkit_backend::INPUT_KEY_UP);
-                        wk.send_input(&ev);
+                if b.using_webkit() && b.editing.is_none() && !b.finding && b.naming.is_none() {
+                    let ev = Browser::key_to_webkit_event(key, webkit_backend::INPUT_KEY_UP);
+                    let faulted = {
+                        let Browser { window, webkit, .. } = &mut b;
+                        if let Some(wk) = webkit.as_mut() {
+                            wk.send_input(window, &ev);
+                            wk.webprocess_faulted()
+                        } else {
+                            false
+                        }
+                    };
+                    if faulted {
+                        b.fallback_to_rust("webprocess_fault");
                     }
                 } else if b.editing.is_none() && !b.finding && b.naming.is_none() {
                     b.page_key(key, "keyup");

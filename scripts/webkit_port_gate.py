@@ -184,22 +184,38 @@ int sexos_webkit_abi_probe(const SexosWebFrame *f, const SexosInputEvent *ev) {
         elf_o = Path(tmp) / "elf_abi.o"
         cc = os.environ.get("HOST_CC", "clang")
         subprocess.run([
-            cc, "--target=x86_64-unknown-none-elf", "-std=gnu11", "-O2",
+            cc, "--target=x86_64-unknown-none-elf", "-ffreestanding", "-std=gnu11", "-O2",
             "-mno-red-zone", "-fPIC", f"-I{webkit_dir}", "-c", str(elf_c), "-o", str(elf_o)
         ], cwd=ROOT, check=True)
         if subprocess.run(["which", "llvm-readelf"], capture_output=True).returncode == 0:
             subprocess.run(["python3", str(ROOT / "scripts/key_bytes.py"), str(elf_o)], cwd=ROOT, check=True)
 
+        # Compile and run Rust unit tests for engine selection, draw isolation, and multi-tab state.
+        policy_bin = Path(tmp) / "webkit_policy_test"
+        subprocess.run([
+            "rustc", "--edition", "2021", "--test",
+            str(ROOT / "apps/web/src/webkit_policy.rs"),
+            "-o", str(policy_bin),
+        ], cwd=ROOT, check=True)
+        subprocess.run([str(policy_bin)], check=True)
+
 
 def check_kaleidoscope_wiring(skip_cargo: bool):
+    policy = (ROOT / "apps/web/src/webkit_policy.rs").read_text()
     wb = (ROOT / "apps/web/src/webkit_backend.rs").read_text()
     main_rs = (ROOT / "apps/web/src/main.rs").read_text()
-    for sym in ("enum EngineMode", "WebKit", "RustFallback", "KALEIDOSCOPE_WEBKIT", "select_engine"):
+    tabs_rs = (ROOT / "apps/web/src/tabs.rs").read_text()
+    for sym in ("enum EngineMode", "WebKit", "RustFallback", "KALEIDOSCOPE_WEBKIT", "select_engine", "url_uses_rust_fallback", "should_blit_webkit"):
+        if sym not in policy:
+            raise AssertionError(f"apps/web/src/webkit_policy.rs missing {sym}")
+    for sym in ("ScopedNetWindow", "AtomicPtr"):
         if sym not in wb:
             raise AssertionError(f"apps/web/src/webkit_backend.rs missing {sym}")
-    for sym in ("mod webkit_backend;", "EngineMode::WebKit", "fallback_to_rust", "KALEIDOSCOPE_WEBKIT"):
+    for sym in ("mod webkit_backend;", "EngineMode::WebKit", "fallback_to_rust", "page_uses_webkit", "using_webkit"):
         if sym not in main_rs:
             raise AssertionError(f"apps/web/src/main.rs missing {sym}")
+    if "page_uses_webkit" not in tabs_rs:
+        raise AssertionError("apps/web/src/tabs.rs missing per-tab page_uses_webkit")
     if not skip_cargo:
         env = os.environ.copy()
         env.setdefault("CARGO_TARGET_DIR", "/tmp/sexos-mw4-webkit")

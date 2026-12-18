@@ -1,95 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! WebKit (WPE SexOS port) engine bridge for Kaleidoscope (`apps/web`).
 //!
-//! When `libwebkit_sexos.a` is linked (`cfg(sexos_webkit)`), Kaleidoscope boots in
-//! [`EngineMode::WebKit`] by default unless overridden with `--engine=rust` or
-//! `KALEIDOSCOPE_WEBKIT=0`. If `WebProcess` faults or WebKit is disabled/unlinked,
-//! Kaleidoscope cleanly falls back to [`EngineMode::RustFallback`] (`sex-html` + `sex-js`).
+//! When `libwebkit_sexos.a` is linked (`cfg(sexos_webkit)`) **and** carries the
+//! full WPE WebKit engine (`WebKitSession::is_full_engine()`), Kaleidoscope boots
+//! in [`EngineMode::WebKit`] by default unless overridden with `--engine=rust` or
+//! `KALEIDOSCOPE_WEBKIT=0`. When only the non-full shim is linked, Kaleidoscope
+//! defaults cleanly to [`EngineMode::RustFallback`] (`sex-html` + `sex-js`)
+//! unless explicitly opted in.
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::marker::PhantomData;
+use core::sync::atomic::{AtomicPtr, Ordering};
 use sex_app::{files, net, Window};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EngineMode {
-    WebKit,
-    RustFallback,
-}
-
-impl EngineMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::WebKit => "webkit",
-            Self::RustFallback => "rust",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EngineSelection {
-    pub mode: EngineMode,
-    pub requested_webkit: bool,
-    pub linked: bool,
-}
-
-pub fn parse_bool_flag(raw: &str) -> Option<bool> {
-    let v = raw.trim();
-    if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("on") {
-        Some(true)
-    } else if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") || v.eq_ignore_ascii_case("off") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-pub fn parse_config_webkit(text: &str) -> Option<bool> {
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            if k.trim() == "KALEIDOSCOPE_WEBKIT" {
-                let v = v.trim().trim_matches('"').trim_matches('\'');
-                if let Some(b) = parse_bool_flag(v) {
-                    return Some(b);
-                }
-            }
-        }
-    }
-    None
-}
-
-pub fn select_engine(args: &str, config_webkit: Option<bool>, linked: bool) -> EngineSelection {
-    let mut cli_override: Option<EngineMode> = None;
-    for tok in args.split_ascii_whitespace() {
-        if tok == "--engine=webkit" {
-            cli_override = Some(EngineMode::WebKit);
-        } else if tok == "--engine=rust" {
-            cli_override = Some(EngineMode::RustFallback);
-        } else if let Some(val) = tok.strip_prefix("KALEIDOSCOPE_WEBKIT=") {
-            if let Some(b) = parse_bool_flag(val) {
-                cli_override = Some(if b { EngineMode::WebKit } else { EngineMode::RustFallback });
-            }
-        }
-    }
-    let want_webkit = match cli_override {
-        Some(EngineMode::WebKit) => true,
-        Some(EngineMode::RustFallback) => false,
-        None => config_webkit.unwrap_or(linked),
-    };
-    let mode = if want_webkit && linked {
-        EngineMode::WebKit
-    } else {
-        EngineMode::RustFallback
-    };
-    EngineSelection {
-        mode,
-        requested_webkit: want_webkit,
-        linked,
-    }
-}
+pub use crate::webkit_policy::{
+    parse_config_webkit, select_engine, should_blit_webkit, url_uses_rust_fallback, EngineMode,
+};
 
 pub fn read_config_webkit(window: &mut Window) -> Option<bool> {
     for path in [&b"Kaleidoscope/config.toml"[..], b"/bin/kaleidoscope.conf"] {
@@ -303,8 +230,34 @@ mod ffi {
 /// Host-side network context passed to `NetworkSessionSexos` callbacks so WebKit
 /// always fetches through `sex_app::net` / `sex-fetch` / `sex-tls` with SexOS `+net`
 /// and PKU permissions enforced.
+///
+/// Never retains a long-lived `*mut Window`: each `WebKitSession` call that may
+/// trigger a network callback binds `&mut Window` exclusively via [`ScopedNetWindow`]
+/// for the duration of the FFI call and atomically takes/restores the pointer in
+/// [`NetHostContext::fetch_cb`], preventing Stacked-Borrows aliasing UB.
 pub struct NetHostContext {
-    window: *mut Window,
+    window: AtomicPtr<Window>,
+}
+
+struct ScopedNetWindow<'a> {
+    ctx: &'a NetHostContext,
+    _window: PhantomData<&'a mut Window>,
+}
+
+impl<'a> ScopedNetWindow<'a> {
+    fn new(ctx: &'a NetHostContext, window: &'a mut Window) -> Self {
+        ctx.window.store(window as *mut Window, Ordering::Release);
+        Self {
+            ctx,
+            _window: PhantomData,
+        }
+    }
+}
+
+impl Drop for ScopedNetWindow<'_> {
+    fn drop(&mut self) {
+        self.ctx.window.store(core::ptr::null_mut(), Ordering::Release);
+    }
 }
 
 impl NetHostContext {
@@ -320,8 +273,25 @@ impl NetHostContext {
         if userdata.is_null() || url.is_null() || out_resp.is_null() {
             return -22;
         }
-        let ctx = unsafe { &mut *(userdata as *mut NetHostContext) };
-        let window = unsafe { &mut *ctx.window };
+        let ctx = unsafe { &*(userdata as *const NetHostContext) };
+        let win_ptr = ctx.window.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if win_ptr.is_null() {
+            return -13;
+        }
+        let window = unsafe { &mut *win_ptr };
+        let rc = Self::fetch_with_window(window, method, url, body, body_len, out_resp);
+        ctx.window.store(win_ptr, Ordering::Release);
+        rc
+    }
+
+    fn fetch_with_window(
+        window: &mut Window,
+        method: *const core::ffi::c_char,
+        url: *const core::ffi::c_char,
+        body: *const u8,
+        body_len: usize,
+        out_resp: *mut SexosNetResponse,
+    ) -> i32 {
         let url_str = unsafe { cstr_to_str(url) };
         let method_str = if method.is_null() { "GET" } else { unsafe { cstr_to_str(method) } };
 
@@ -431,13 +401,14 @@ impl WebKitSession {
         cfg!(sexos_webkit)
     }
 
-    pub fn new(window: *mut Window, width: u32, height: u32) -> Option<Self> {
-        #[allow(unused_mut)]
-        let mut net_ctx = alloc::boxed::Box::new(NetHostContext { window });
+    pub fn new(width: u32, height: u32) -> Option<Self> {
+        let net_ctx = alloc::boxed::Box::new(NetHostContext {
+            window: AtomicPtr::new(core::ptr::null_mut()),
+        });
         #[cfg(sexos_webkit)]
         {
             let net_cb = SexosNetCallbacks {
-                userdata: (&mut *net_ctx as *mut NetHostContext).cast(),
+                userdata: (&*net_ctx as *const NetHostContext).cast_mut().cast(),
                 fetch: Some(NetHostContext::fetch_cb),
                 free_response: Some(NetHostContext::free_cb),
             };
@@ -455,12 +426,14 @@ impl WebKitSession {
         #[cfg(not(sexos_webkit))]
         {
             let _ = (width, height, NetHostContext::fetch_cb as unsafe extern "C" fn(_, _, _, _, _, _, _) -> i32, NetHostContext::free_cb as unsafe extern "C" fn(_, _));
-            let _ = net_ctx.window;
+            let _ = &net_ctx.window;
+            let _ = ScopedNetWindow::new;
             None
         }
     }
 
-    pub fn navigate(&mut self, url: &str) -> i32 {
+    pub fn navigate(&mut self, window: &mut Window, url: &str) -> i32 {
+        let _guard = ScopedNetWindow::new(&self._net_ctx, window);
         #[cfg(sexos_webkit)]
         {
             let mut buf = Vec::with_capacity(url.len() + 1);
@@ -475,7 +448,8 @@ impl WebKitSession {
         }
     }
 
-    pub fn load_html(&mut self, html: &str, base_url: &str) -> i32 {
+    pub fn load_html(&mut self, window: &mut Window, html: &str, base_url: &str) -> i32 {
+        let _guard = ScopedNetWindow::new(&self._net_ctx, window);
         #[cfg(sexos_webkit)]
         {
             let mut hbuf = Vec::with_capacity(html.len() + 1);
@@ -493,21 +467,24 @@ impl WebKitSession {
         }
     }
 
-    pub fn go_back(&mut self) -> bool {
+    pub fn go_back(&mut self, window: &mut Window) -> bool {
+        let _guard = ScopedNetWindow::new(&self._net_ctx, window);
         #[cfg(sexos_webkit)]
         { unsafe { ffi::sexos_webkit_go_back(self.view) == 0 } }
         #[cfg(not(sexos_webkit))]
         { false }
     }
 
-    pub fn go_forward(&mut self) -> bool {
+    pub fn go_forward(&mut self, window: &mut Window) -> bool {
+        let _guard = ScopedNetWindow::new(&self._net_ctx, window);
         #[cfg(sexos_webkit)]
         { unsafe { ffi::sexos_webkit_go_forward(self.view) == 0 } }
         #[cfg(not(sexos_webkit))]
         { false }
     }
 
-    pub fn reload(&mut self) -> bool {
+    pub fn reload(&mut self, window: &mut Window) -> bool {
+        let _guard = ScopedNetWindow::new(&self._net_ctx, window);
         #[cfg(sexos_webkit)]
         { unsafe { ffi::sexos_webkit_reload(self.view) == 0 } }
         #[cfg(not(sexos_webkit))]
@@ -527,14 +504,16 @@ impl WebKitSession {
         let _ = (width, height);
     }
 
-    pub fn send_input(&mut self, ev: &SexosInputEvent) {
+    pub fn send_input(&mut self, window: &mut Window, ev: &SexosInputEvent) {
+        let _guard = ScopedNetWindow::new(&self._net_ctx, window);
         #[cfg(sexos_webkit)]
         unsafe { ffi::sexos_webkit_send_input(self.view, ev) }
         #[cfg(not(sexos_webkit))]
         let _ = ev;
     }
 
-    pub fn tick(&mut self, now_ms: u64) {
+    pub fn tick(&mut self, window: &mut Window, now_ms: u64) {
+        let _guard = ScopedNetWindow::new(&self._net_ctx, window);
         #[cfg(sexos_webkit)]
         unsafe { ffi::sexos_webkit_tick(self.view, now_ms) }
         #[cfg(not(sexos_webkit))]
@@ -572,6 +551,7 @@ impl WebKitSession {
         win_w: usize,
         win_h: usize,
         pane_x: usize,
+        pane_w: usize,
         top_y: usize,
     ) -> bool {
         #[cfg(sexos_webkit)]
@@ -580,22 +560,24 @@ impl WebKitSession {
             if unsafe { ffi::sexos_webkit_acquire_frame(self.view, &mut frame) } != 0 || frame.pixels.is_null() {
                 return false;
             }
-            let copy_w = (frame.width as usize).min(win_w.saturating_sub(pane_x));
-            let copy_h = (frame.height as usize).min(win_h.saturating_sub(top_y));
             let stride = frame.stride_pixels as usize;
             let src = unsafe { core::slice::from_raw_parts(frame.pixels, stride.saturating_mul(frame.height as usize)) };
-            for row in 0..copy_h {
-                let s_off = row * stride;
-                let d_off = (top_y + row) * win_w + pane_x;
-                if d_off + copy_w <= dst.len() && s_off + copy_w <= src.len() {
-                    dst[d_off..d_off + copy_w].copy_from_slice(&src[s_off..s_off + copy_w]);
-                }
-            }
-            true
+            crate::webkit_policy::blit_frame_pixels(
+                dst,
+                win_w,
+                win_h,
+                pane_x,
+                pane_w,
+                top_y,
+                src,
+                frame.width as usize,
+                frame.height as usize,
+                stride,
+            )
         }
         #[cfg(not(sexos_webkit))]
         {
-            let _ = (dst, win_w, win_h, pane_x, top_y);
+            let _ = (dst, win_w, win_h, pane_x, pane_w, top_y);
             false
         }
     }
@@ -608,34 +590,5 @@ impl Drop for WebKitSession {
             unsafe { ffi::sexos_webkit_destroy(self.view) };
             self.view = core::ptr::null_mut();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn engine_selection_respects_link_cli_and_config() {
-        // Linked default -> WebKit
-        let s = select_engine("https://example.org", None, true);
-        assert_eq!(s.mode, EngineMode::WebKit);
-
-        // Linked + --engine=rust -> RustFallback
-        let s = select_engine("--engine=rust https://example.org", None, true);
-        assert_eq!(s.mode, EngineMode::RustFallback);
-
-        // Linked + KALEIDOSCOPE_WEBKIT=0 in config -> RustFallback
-        let cfg = parse_config_webkit("# comment\nKALEIDOSCOPE_WEBKIT = 0\n");
-        assert_eq!(cfg, Some(false));
-        assert_eq!(select_engine("", cfg, true).mode, EngineMode::RustFallback);
-
-        // Linked + KALEIDOSCOPE_WEBKIT=false config overridden by --engine=webkit
-        assert_eq!(select_engine("--engine=webkit", Some(false), true).mode, EngineMode::WebKit);
-
-        // Unlinked -> always RustFallback cleanly
-        let s = select_engine("--engine=webkit", Some(true), false);
-        assert_eq!(s.mode, EngineMode::RustFallback);
-        assert!(s.requested_webkit);
     }
 }

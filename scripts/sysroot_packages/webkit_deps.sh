@@ -105,17 +105,35 @@ fetch_and_extract() {
     fi
     curl -fsSL --retry 4 "$url" -o "$archive"
   fi
-  if [[ -n "$sha" ]]; then
-    local got
-    got=$({ sha256sum "$archive" 2>/dev/null || shasum -a 256 "$archive"; } | awk '{print $1}')
-    if [[ "$got" != "$sha" ]]; then
-      echo "SHA256 mismatch for $name ($url): got $got expected $sha" >&2
-      rm -f "$archive"
-      exit 1
-    fi
+  if [[ -z "$sha" ]]; then
+    echo "Missing SHA256 for $name ($url)" >&2
+    exit 1
+  fi
+  local got
+  got=$({ sha256sum "$archive" 2>/dev/null || shasum -a 256 "$archive"; } | awk '{print $1}')
+  if [[ "$got" != "$sha" ]]; then
+    echo "SHA256 mismatch for $name ($url): got $got expected $sha" >&2
+    rm -f "$archive"
+    exit 1
   fi
   mkdir -p "$srcdir"
-  tar -xf "$archive" --strip-components=1 -C "$srcdir"
+  if [[ "$url" == *.zip ]]; then
+    python3 -c '
+import pathlib, shutil, sys, zipfile
+archive, dest = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+tmp = dest.parent / (".unzip-" + dest.name)
+shutil.rmtree(tmp, ignore_errors=True)
+with zipfile.ZipFile(archive) as zf:
+    zf.extractall(tmp)
+roots = [p for p in tmp.iterdir() if p.is_dir()]
+src = roots[0] if len(roots) == 1 else tmp
+for item in src.iterdir():
+    shutil.move(str(item), str(dest / item.name))
+shutil.rmtree(tmp, ignore_errors=True)
+' "$archive" "$srcdir"
+  else
+    tar -xf "$archive" --strip-components=1 -C "$srcdir"
+  fi
 }
 
 rewrite_pc_prefixes() {
@@ -270,7 +288,7 @@ build_sqlite() {
   if [[ "$(cat "$idir/.stamp" 2>/dev/null)" != "$STAMP" ]]; then
     fetch_and_extract "sqlite-$SQLITE_VER" \
       "https://www.sqlite.org/${SQLITE_YEAR}/sqlite-amalgamation-${SQLITE_NUM}.zip" \
-      ""
+      "77823cb110929c2bcb0f5d48e4833b5c59a8a6e40cdea3936b99e199dbbe5784"
     mkdir -p "$WORK/build/sqlite" "$idir/include" "$idir/lib/pkgconfig"
     "$CC" -O2 -fPIC -mno-red-zone -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION=1 \
       -c "$WORK/src/sqlite-$SQLITE_VER/sqlite3.c" -o "$WORK/build/sqlite/sqlite3.o"

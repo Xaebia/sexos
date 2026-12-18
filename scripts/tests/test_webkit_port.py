@@ -42,6 +42,22 @@ class WebKitPortTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("[webkit.port.gate] PASS", r.stdout)
 
+    def test_kaleidoscope_policy_rust_unit_tests(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_path = Path(tmp) / "webkit_policy_test"
+            subprocess.run(
+                [
+                    "rustc", "--edition", "2021", "--test",
+                    str(ROOT / "apps/web/src/webkit_policy.rs"),
+                    "-o", str(bin_path),
+                ],
+                cwd=ROOT,
+                check=True,
+            )
+            r = subprocess.run([str(bin_path)], capture_output=True, text=True, check=True)
+            self.assertIn("3 passed; 0 failed", r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
