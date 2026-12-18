@@ -1,0 +1,43 @@
+# NVK 3D draw, swapchain, and window presentation checks on the physical RTX 3070 Laptop.
+# Uses Mesa NVK's staged `/programs/` binaries (`nvk_draw`, `nvk_window`, and post-#1541
+# `nvk_scene` / `nvk_swapchain` when staged from `ports/mesa/build_nvk.sh`); future DXVK
+# 3D game workloads build on these stages once `libvulkan_sexos.a` from Mesa NVK is linked.
+name = "nvk_3d"
+about = "NVK 3D draw (nvk_draw), window presentation (nvk_window), and post-#1541 scene/swapchain readiness on RTX 3070"
+proof = "P3"
+
+[[step]]
+send = "gpu nvidia status"
+wait = 8
+expect = ['driver_held|rm\.ready']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run nvk_draw"
+wait = 15
+expect = ['\[nvk\.draw\] complete']
+forbid = ['\[nvk\.draw\] stopped', 'no GPU offered', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run nvk_window"
+wait = 15
+expect = ['\[nvk\.window\] complete']
+forbid = ['\[nvk\.window\] stopped', '(?i)panic', 'KERNEL PAGE FAULT']
+
+# Post-#1541 stages (`nvk_scene`, `nvk_swapchain`): enable once staged into `/programs/`.
+# [[step]]
+# send = "run nvk_scene"
+# wait = 15
+# expect = ['\[nvk\.scene\] complete']
+# forbid = ['\[nvk\.scene\] stopped', '(?i)panic', 'KERNEL PAGE FAULT']
+#
+# [[step]]
+# send = "run nvk_swapchain"
+# wait = 15
+# expect = ['\[nvk\.swapchain\] complete']
+# forbid = ['\[nvk\.swapchain\] stopped', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexgpu-nv']

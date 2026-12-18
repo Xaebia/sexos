@@ -10,3 +10,10 @@ path = "src/lib.rs"
 
 [dependencies]
 sex-bobbin = { path = "../sex-bobbin" }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+sex-pdx = { path = "../sex-pdx", optional = true }
+
+[features]
+default = ["pdx"]
+pdx = ["dep:sex-pdx"]

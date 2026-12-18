@@ -38,3 +38,27 @@ table, and `end_client` (iommu.rs:1027) pointing a dead program's device address
 
 A model of offer, lend, exit and give-back orderings for `fuzz/models` once the shape is
 accepted, and the Mesa-side allocator that makes only page-aligned, grow-backed objects.
+
+## Status & Resolution (2026-12-18)
+
+1. **Core `OP_LEND_SELF` mechanism landed (`spec/kernel_budget/2026-12-06-gpu-memory-loan.toml`):**
+   - `crates/sex-pdx/src/dma_lend.rs` and `kernel/src/iommu.rs` now implement `OP_LEND_SELF`
+     for `LARGE_PDS = [GPU_PD]` (`PD 53`), with:
+     - `LARGE_WINDOW_BYTES = 4 GiB`
+     - `LARGE_LOANS = 1024`
+     - `SELF_STEP = 16 MiB` (`PIN_MAX_PAGES = 4096` per `v3::MemPin`)
+     - `CLIENT_BYTES = 2 GiB` per-program loan ceiling
+     - `end_client` redirecting dead runs' device addresses to the BOOT-allocated sink page.
+   - `crates/sex-satin/src/heap.rs` (`MultiSlabAllocator`) sub-allocates inside `16 MiB`
+     `v3::MemPin` sysmem slabs and `v3::VramAlloc` VRAM slabs, staying cleanly within the
+     `16 MiB` `SELF_STEP` and `2 GiB` `CLIENT_BYTES` limits.
+
+2. **Remaining GiB-scale / 2 MiB huge-page ask (depends on `#1514` / `#1525`):**
+   - `kernel/src` is currently at its exact budget (`28,553 / 28,553` lines; `scripts/kernel_size.py`),
+     and `crates/sex-iommu/src/table.rs` only maps 4 KiB leaf PTEs (`512` PTE allocations per
+     2 MiB). Additionally, `crates/sex-gpu-nv/src/vas_map.rs` caps `MAX_PINS = 64` (`1 GiB`
+     total across `16 MiB` pins).
+   - Supporting **2 MiB IOMMU superpage GPU DMA loans** (`Table::map_huge_2m` in
+     `crates/sex-iommu/src/table.rs` + `kernel/src/iommu.rs` contiguous-2MiB fast path), raising
+     `CLIENT_BYTES` beyond `2 GiB`, and scaling `vas_map::MAX_PINS` past `64` remain tracked on
+     **#1514 / #1525** (coordinated with a kernel budget slot).

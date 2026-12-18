@@ -1,0 +1,37 @@
+# Mesa NVK & PDX v3 pin/compute checks on the physical RTX 3070 Laptop.
+# `nvkpin` is packaged in `sexos_build_spec.toml` (`iso_root/programs/nvkpin`);
+# `nvk_device` and `nvk_compute` come from Mesa's `ports/mesa/build_nvk.sh`
+# staged into `/programs/` (`nvk_sexos_device_check` -> `nvk_device`,
+# `nvk_sexos_compute_check` -> `nvk_compute`).
+name = "nvk_checks"
+about = "NVK v3 loan/pin (nvkpin), device admission (nvk_device), and compute execution (nvk_compute) on RTX 3070"
+proof = "P3"
+
+[[step]]
+send = "gpu nvidia status"
+wait = 8
+expect = ['driver_held|rm\.ready']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run nvkpin"
+wait = 12
+expect = ['\[nvkpin\] complete']
+forbid = ['\[nvkpin\] stopped', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run nvk_device"
+wait = 12
+expect = ['\[nvk\.check\] complete']
+forbid = ['\[nvk\.check\] stopped', 'no GPU offered', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run nvk_compute"
+wait = 15
+expect = ['\[nvk\.compute\] complete']
+forbid = ['\[nvk\.compute\] stopped', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexgpu-nv']
