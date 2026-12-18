@@ -71,12 +71,59 @@ pub fn has_release_key() -> bool { release_key().is_some() }
 /// Files has started in the system slot `booted` names.
 pub fn on_start() { step(State::on_start, "start"); }
 
-/// The desktop works: once per run.
+/// Says, inside every image that carries this Files, the newest disk format it reads.
+/// An update scans the new image for it and refuses one that cannot read this disk
+/// (an image without it reads format 1 at most). Keep the digit equal to
+/// `sexfs::READS_UP_TO`.
+#[used]
+static READS_MARK: [u8; 20] = *b"sexos.sexfs.reads=2\n";
+const _: () = assert!(sexfs::READS_UP_TO == 2 && READS_MARK[18] == b'0' + 2);
+const READS_NEEDLE: &[u8] = b"sexos.sexfs.reads=";
+
+/// The newest disk format the image `id` (`size` bytes) reads, from its `READS_MARK`.
+fn image_reads(fs: &mut Fs<'static, crate::fs_service::Disk>, id: u64, size: u64) -> Result<u32, sexfs::Error> {
+    const CHUNK: usize = 64 * 1024;
+    let keep = READS_NEEDLE.len();
+    let mut buf = alloc::vec![0u8; CHUNK + keep + 1];
+    let (mut best, mut off, mut carry) = (1u32, 0u64, 0usize);
+    while off < size {
+        let n = fs.read(id, off, &mut buf[carry..carry + CHUNK])?;
+        if n == 0 { break; }
+        let end = carry + n;
+        let mut i = 0;
+        while i + keep < end {
+            if &buf[i..i + keep] == READS_NEEDLE && buf[i + keep].is_ascii_digit() {
+                best = best.max((buf[i + keep] - b'0') as u32);
+            }
+            i += 1;
+        }
+        let tail = end.min(keep);
+        buf.copy_within(end - tail..end, 0);
+        carry = tail;
+        off += n as u64;
+    }
+    Ok(best)
+}
+
+/// Whether the data disk mounted: 0 not tried yet, 1 readable, 2 not readable.
+static DISK: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// Files tried the data disk (`fs_service::bring_up`).
+pub fn disk_readable(ok: bool) { core::hint::black_box(&READS_MARK); DISK.store(if ok { 1 } else { 2 }, core::sync::atomic::Ordering::Relaxed); }
+
+/// The desktop works: once per run. A trial passes only once the data disk is known to
+/// mount; a system that cannot read it fails its trial, so the next start goes back.
 pub fn on_healthy() {
     static mut DONE: bool = false;
     if unsafe { DONE } { return; }
-    unsafe { DONE = true; }
-    step(State::on_healthy, "healthy");
+    match DISK.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => {}
+        1 => { unsafe { DONE = true; } step(State::on_healthy, "healthy"); }
+        _ => {
+            unsafe { DONE = true; }
+            sex_pdx::serial_record!("[files.update.unreadable] disk=unreadable trial=fails");
+            step(State::on_unreadable, "unreadable");
+        }
+    }
 }
 
 fn read_file(fs: &mut Fs<'static, crate::fs_service::Disk>, path: &[u8], max: usize) -> Result<alloc::vec::Vec<u8>, sexfs::Error> {
@@ -253,6 +300,15 @@ pub fn run(fs: &mut Fs<'static, crate::fs_service::Disk>, paths: &[u8], out: &mu
     if image.size < index.bytes {
         sex_pdx::serial_record!("[files.update.truncated] got={} want={} version={}", image.size, index.bytes, index.version);
         text.push_str(&format!("Not updated. The image download is incomplete: {} of {} bytes arrived. Run update again; nothing was written.\n", image.size, index.bytes));
+        return finish(w::DENIED, text, out);
+    }
+    // An image that cannot read this disk's format would start with none of the person's
+    // files or settings (and could not even change the boot menu back): refuse it.
+    let disk_format = fs.version();
+    let reads = image_reads(fs, image.id, index.bytes)?;
+    if reads < disk_format {
+        sex_pdx::serial_record!("[files.update.incompatible] disk_format={} image_reads={} version={}", disk_format, reads, index.version);
+        text.push_str(&format!("Not updated. Version {} cannot read this disk (its files are format {}, that system reads up to format {}), so it would start without your files and settings. Nothing was written.\n", index.version, disk_format, reads));
         return finish(w::DENIED, text, out);
     }
     sex_pdx::serial_record!("[files.update.plan] running={:?} target={:?} version={} from={} bytes={}", slot, slot.other(), index.version, st.version, index.bytes);

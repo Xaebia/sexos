@@ -225,8 +225,11 @@ pub fn reserve_arena(pkey: u8) -> (u64, usize) {
     let mut pages = PAGES.load(Ordering::Acquire);
     if pages == 0 {
         let free = crate::memory::allocator::debug_global_free_frames() * 4096;
-        // Four times the memory, whole GiB: Denim lets a heap outgrow RAM.
-        let bytes = (free.max(1) * 4).div_ceil(1 << 30).saturating_mul(1 << 30).min(sex_pdx::program_store::WINDOW_BYTES as u64);
+        // Four times the memory, whole GiB: Denim lets a heap outgrow RAM. Every program
+        // row's arena together takes at most half the shared address range.
+        use crate::memory::va_allocator::{SHARED_VA_END, SHARED_VA_START};
+        let share = (SHARED_VA_END - SHARED_VA_START) / 2 / sex_pdx::app_catalog::count(sex_pdx::app_catalog::App::Program) as u64 & !((1 << 30) - 1);
+        let bytes = (free.max(1) * 4).div_ceil(1 << 30).saturating_mul(1 << 30).min(sex_pdx::program_store::WINDOW_BYTES as u64).min(share);
         pages = (bytes / 4096) as usize;
         PAGES.store(pages, Ordering::Release);
     }

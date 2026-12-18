@@ -130,6 +130,8 @@ jobs:
       run: rustup component add rustfmt
     - name: Host proof regressions
       run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests -p 'test_*.py'
+    - name: Verify v1.0 syscall and sex-pdx ABI additive-only freeze
+      run: python3 scripts/check_abi_freeze.py
     - name: Other systems' filesystems (FAT, exFAT, ext4, NTFS) on the host
       run: bash scripts/volumes_host_gate.sh
     - name: Program record pool size rule on the host
@@ -395,6 +397,7 @@ jobs:
         rustc --edition=2021 -O -C overflow-checks=on --test tests/web_viewport.rs -o "$RUNNER_TEMP/web-viewport"
         "$RUNNER_TEMP/web-viewport"
         cargo test --locked -p sex-web --test viewport
+        cargo test --locked --offline -p kaleidoscope --no-default-features --release --test browser_script --test browser_html_text
     - name: Intel Wi-Fi driver core (crypto vectors, handshakes, firmware files, power-up)
       run: bash scripts/wifi_host_gate.sh
     - name: Realtek RTL8852CE Wi-Fi driver core (firmware files, PCIe power-on on a simulated chip)
@@ -422,7 +425,7 @@ jobs:
     - name: PCIe power management (ASPM, L1 substates, LTR, D-states on a simulated config space)
       run: cargo test --locked -p sex-pcipm
     - name: CPU idle states (which MWAIT C-state an idle core enters)
-      run: cargo test --locked -p sex-idle
+      run: cargo test --locked -p sex-idle -p sex-suspend
     - name: Save the host test builds for the next runs
       if: github.ref == 'refs/heads/master'
       uses: ./.github/actions/save-target
