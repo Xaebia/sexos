@@ -1,7 +1,6 @@
 #![no_std]
 extern crate alloc;
 
-pub mod a11y_filter;
 pub mod capture;
 pub mod color_temp;
 pub mod cursor_plane;

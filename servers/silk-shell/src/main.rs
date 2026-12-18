@@ -384,8 +384,8 @@ pub extern "C" fn _start() -> ! {
     // Dynamic non-overlapping tiled demo layout for boot:
     // Quil = left/main tile, Linen = right/secondary tile.
     let gutter: u32 = 16;
-    let min_w = chrome_metrics().px(P.min_width) as u32;
-    let min_h = chrome_metrics().px(P.min_height) as u32;
+    let min_w = chrome_metrics().px_pct(P.min_width) as u32;
+    let min_h = chrome_metrics().px_pct(P.min_height) as u32;
     let tile_h: u32 = content_h.max(min_h);
     let main_w_target = content_w.saturating_mul(72) / 100;
     let side_w_target = content_w.saturating_sub(main_w_target).saturating_sub(gutter);

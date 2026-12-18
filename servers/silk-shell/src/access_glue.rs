@@ -58,6 +58,32 @@ pub unsafe fn setting(key: u16, value: i32) {
     let wanted = match key {
         id::MAGNIFIER_ZOOM => access::Change::View { zoom: value.clamp(0, 255) as u8, filter: access.filter },
         id::COLOUR_FILTER => access::Change::View { zoom: access.zoom, filter: value.clamp(0, 255) as u8 },
+        id::CURSOR_SCALE_PCT => access::Change::CursorScale(value.clamp(100, 400) as u16),
+        id::FONT_SCALE_PCT => {
+            access.font_scale_pct = value.clamp(75, 200) as u16;
+            return;
+        }
+        id::HIGH_CONTRAST => {
+            access.high_contrast = on;
+            return;
+        }
+        id::READER_VERBOSITY => {
+            access.reader_verbosity = value.clamp(0, 3) as u8;
+            crate::reader_glue::set_verbosity(access.reader_verbosity);
+            return;
+        }
+        id::STICKY_TIMEOUT_MS => {
+            access.sticky_timeout_ms = value.clamp(0, 10_000) as u64;
+            return;
+        }
+        id::SLOW_DELAY_MS => {
+            access.slow_ms = value.clamp(0, 2_000) as u64;
+            return;
+        }
+        id::BOUNCE_MS => {
+            access.bounce_ms = value.clamp(0, 2_000) as u64;
+            return;
+        }
         id::STICKY_KEYS => access::Change::StickyKeys(on),
         id::SLOW_KEYS => access::Change::SlowKeys(on),
         id::BOUNCE_KEYS => access::Change::BounceKeys(on),
@@ -66,7 +92,7 @@ pub unsafe fn setting(key: u16, value: i32) {
     };
     let Some(change) = access.restore(wanted) else { return };
     let status = carry_out(change);
-    VIEW_OWED = matches!(change, access::Change::View { .. }) && status != 0;
+    VIEW_OWED = matches!(change, access::Change::View { .. } | access::Change::CursorScale(_)) && status != 0;
     sex_pdx::serial_record!("[shell.access.setting] key={} value={} change={:?} status={:#x}", key, value, change, status);
 }
 
@@ -78,6 +104,7 @@ fn persist(change: access::Change) {
             crate::config_watch::changed_here(id::MAGNIFIER_ZOOM, zoom as i32);
             crate::config_watch::changed_here(id::COLOUR_FILTER, filter as i32);
         }
+        access::Change::CursorScale(pct) => crate::config_watch::changed_here(id::CURSOR_SCALE_PCT, pct as i32),
         access::Change::StickyKeys(on) => crate::config_watch::changed_here(id::STICKY_KEYS, on as i32),
         access::Change::SlowKeys(on) => crate::config_watch::changed_here(id::SLOW_KEYS, on as i32),
         access::Change::BounceKeys(on) => crate::config_watch::changed_here(id::BOUNCE_KEYS, on as i32),
@@ -86,9 +113,12 @@ fn persist(change: access::Change) {
 }
 
 unsafe fn carry_out(change: access::Change) -> u64 {
+    let access = &*core::ptr::addr_of!(ACCESS);
     match change {
         access::Change::View { zoom, filter } =>
-            crate::pdx_call(sex_pdx::SLOT_DISPLAY, sex_pdx::access_view::OP_ACCESS_VIEW, zoom as u64, filter as u64, 0).0,
+            crate::pdx_call(sex_pdx::SLOT_DISPLAY, sex_pdx::access_view::OP_ACCESS_VIEW, zoom as u64, filter as u64, access.cursor_scale_pct as u64).0,
+        access::Change::CursorScale(pct) =>
+            crate::pdx_call(sex_pdx::SLOT_DISPLAY, sex_pdx::access_view::OP_ACCESS_VIEW, access.zoom as u64, access.filter as u64, pct as u64).0,
         access::Change::Reader(on) => { crate::reader_glue::set(on); 0 }
         _ => 0,
     }

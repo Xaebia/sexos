@@ -500,49 +500,23 @@ impl Amd {
         Ok(())
     }
 
-    /// Extended-mode secondary output target `(va, width, height, pitch_px, is_mirror)`.
-    pub fn secondary_target(&self) -> Option<(*mut u32, usize, usize, usize, bool)> {
-        let ext = self.external.filter(|e| e.shown)?;
-        Some((self.buffer(1) as *mut u32, ext.width as usize, ext.height as usize, ext.stride_px as usize, ext.is_mirror))
-    }
-
-    /// Flush and flip the external pipe's independent extended scanout buffer.
-    pub fn present_secondary(&mut self) {
-        let Some(ext) = self.external.filter(|e| e.shown && !e.is_mirror) else { return };
-        flush(self.buffer(1), ext.stride_px as u64 * 4 * ext.height as u64);
-        let _ = ext.mirror.flip(&mut self.bar, &self.asic, self.place.display_at(1));
-    }
-
-    /// Switch external pipe between extended desktop and primary mirror.
-    pub fn set_secondary_mirror(&mut self, is_mirror: bool) {
-        let Some(mut ext) = self.external else { return };
-        if ext.is_mirror == is_mirror { return; }
-        ext.is_mirror = is_mirror;
-        self.external = Some(ext);
-        if ext.shown {
-            let tpl = Template::read(&mut self.bar, self.chain.pipes[0].unwrap_or(0));
-            let sync = modeset::read_global_sync(&mut self.bar, ext.lit.head.otg);
-            let s = if is_mirror {
-                self.scanout()
-            } else {
-                Scanout { address: self.place.display_at(1), pitch_px: ext.stride_px, width: ext.width, height: ext.height }
-            };
-            let _ = wire::front_end(&mut self.bar, &self.asic, SEG3, &ext.lit.head, &ext.lit.timing, &sync, &s, &tpl, false);
-        }
-    }
-
     fn ensure_cursor_image(&mut self, scale: usize, bitmap: &[u8; 16], color: u32) -> bool {
-        if scale == 0 || scale * 16 > 64 { return false; }
-        if scale != self.cursor_scale {
+        let pct = if scale <= 4 { scale * 100 } else { scale };
+        if pct < 50 || pct > 400 { return false; }
+        let cw = ((8 * pct + 50) / 100).min(64);
+        let ch = ((16 * pct + 50) / 100).min(64);
+        if pct != self.cursor_scale {
             let image = (self.va + self.place.cursor) as *mut u32;
             for row in 0..64 {
                 for col in 0..64 {
-                    let on = row < 16 * scale && col < 8 * scale && bitmap[row / scale] & (0x80 >> (col / scale)) != 0;
+                    let on = row < ch
+                        && col < cw
+                        && bitmap[(row * 100 / pct).min(15)] & (0x80 >> ((col * 100 / pct).min(7))) != 0;
                     unsafe { image.add(row * 64 + col).write_volatile(if on { 0xff00_0000 | color } else { 0 }); }
                 }
             }
             flush(self.va + self.place.cursor, 64 * 64 * 4);
-            self.cursor_scale = scale;
+            self.cursor_scale = pct;
         }
         true
     }
@@ -554,10 +528,11 @@ impl Amd {
         let Some(_) = self.cursor else { return false };
         if !self.ensure_cursor_image(scale, bitmap, color) { return false; }
         let (x, y) = (x.min(self.width) as i32, y.min(self.height) as i32);
+        let pct = self.cursor_scale;
         let cur = self.cursor.as_mut().unwrap();
         let first = !cur.shown;
         cur.show(&mut self.bar, &self.asic, x, y);
-        if first { sex_pdx::serial_record!("[display.amd.cursor] pipe={} size=64 scale={} x={} y={}", cur.pipe, scale, x, y); }
+        if first { sex_pdx::serial_record!("[display.amd.cursor] pipe={} size=64 pct={} x={} y={}", cur.pipe, pct, x, y); }
         true
     }
 

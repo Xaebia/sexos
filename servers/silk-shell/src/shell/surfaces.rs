@@ -195,9 +195,9 @@ static mut SNAPSHOT: [WindowDescriptor; 16] = [
 ];
 
 pub(crate) fn clamp_surface_size(x: i32, y: i32, w: u32, h: u32) -> (u32, u32) {
-    let max_w = (desktop_width() - x).max(chrome_metrics().px(P.min_width) as i32) as u32;
-    let max_h = (desktop_height() - y).max(chrome_metrics().px(P.min_height) as i32) as u32;
-    (w.min(max_w).max(chrome_metrics().px(P.min_width)), h.min(max_h).max(chrome_metrics().px(P.min_height)))
+    let max_w = (desktop_width() - x).max(chrome_metrics().px_pct(P.min_width) as i32) as u32;
+    let max_h = (desktop_height() - y).max(chrome_metrics().px_pct(P.min_height) as i32) as u32;
+    (w.min(max_w).max(chrome_metrics().px_pct(P.min_width)), h.min(max_h).max(chrome_metrics().px_pct(P.min_height)))
 }
 
 pub(crate) fn emit_snapshot() {
