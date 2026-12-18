@@ -1906,6 +1906,653 @@ pub fn build_winevulkan_dll() -> Vec<u8> {
     build_trampoline_dll(0x0000_0001_8000_0000, "winevulkan.dll", cell::VK_CALL, &exports)
 }
 
+/// Live SexOS PDX transport for [`SexosLiveVulkanBackend`] (`sexgpu-nv` v3 + `sexdisplay` WSI).
+pub trait PdxVulkanTransport {
+    fn gpu_identity(&mut self) -> Option<u64>;
+    fn gpu_v3_call(&mut self, wire: sex_pdx::nvidia_gpu::v3::Wire) -> Result<u64, u64>;
+    fn gpu_offer(&mut self, va: u64, bytes: u64) -> Result<(), u64>;
+    fn display_call(&mut self, opcode: u64, a0: u64, a1: u64, a2: u64) -> Result<u64, u64>;
+    fn display_offer(&mut self, va: u64, bytes: u64) -> Result<(), u64>;
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "hermit")))]
+fn dma_offer_to_pd(lender: u32, va: u64, bytes: u64, access: u64) -> Result<(), u64> {
+    let status: u64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") sex_pdx::dma_lend::SYS_DMA => status,
+            in("rdi") sex_pdx::dma_lend::OP_OFFER,
+            inlateout("rsi") va => _,
+            inlateout("rdx") bytes => _,
+            inlateout("r10") u64::from(lender) => _,
+            inlateout("r8") access => _,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    if status != 0 { Err(status) } else { Ok(()) }
+}
+
+/// Kernel PDX implementation talking directly to `sexgpu-nv` (PD53) and `sexdisplay` (`SLOT_DISPLAY`).
+#[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "hermit")))]
+#[derive(Default)]
+pub struct SexosKernelPdx;
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "hermit")))]
+impl PdxVulkanTransport for SexosKernelPdx {
+    fn gpu_identity(&mut self) -> Option<u64> {
+        use sex_pdx::nvidia_gpu;
+        sex_pdx::pdx_call_checked(nvidia_gpu::SWEEP_SLOT, nvidia_gpu::NVK_IDENTITY_OP, 1, 0, 0).ok()
+    }
+
+    fn gpu_v3_call(&mut self, wire: sex_pdx::nvidia_gpu::v3::Wire) -> Result<u64, u64> {
+        let reply = sex_pdx::pdx_call_checked(
+            sex_pdx::nvidia_gpu::SWEEP_SLOT,
+            wire.opcode,
+            wire.args[0],
+            wire.args[1],
+            wire.args[2],
+        )?;
+        if sex_pdx::nvidia_gpu::v3::is_error(reply) {
+            Err(reply)
+        } else {
+            Ok(reply)
+        }
+    }
+
+    fn gpu_offer(&mut self, va: u64, bytes: u64) -> Result<(), u64> {
+        let access = sex_pdx::dma_lend::DEVICE_READ | sex_pdx::dma_lend::DEVICE_WRITE;
+        dma_offer_to_pd(sex_pdx::nvidia_gpu::GPU_PD, va, bytes, access)
+    }
+
+    fn display_call(&mut self, opcode: u64, a0: u64, a1: u64, a2: u64) -> Result<u64, u64> {
+        sex_pdx::pdx_call_checked(sex_pdx::SLOT_DISPLAY, opcode, a0, a1, a2)
+    }
+
+    fn display_offer(&mut self, va: u64, bytes: u64) -> Result<(), u64> {
+        let access = sex_pdx::dma_lend::DEVICE_READ | sex_pdx::dma_lend::DEVICE_WRITE;
+        dma_offer_to_pd(sex_pdx::SLOT_DISPLAY as u32, va, bytes, access)
+    }
+}
+
+struct LiveSwapchain {
+    surface: u64,
+    surface_id: u32,
+    width: u32,
+    height: u32,
+    present_mode: sex_pdx::gpu_direct::PresentMode,
+    images: Vec<u64>,
+    backings: Vec<Vec<u8>>,
+    next_idx: u32,
+}
+
+struct LiveDevice {
+    context: u64,
+    ring_va: u64,
+    status_va: u64,
+    ring_tail: u32,
+    next_point: u64,
+}
+
+struct PinnedMemory {
+    backing: Vec<u8>,
+    obj_handle: u64,
+    gpu_va: u64,
+}
+
+/// Live SexOS Vulkan backend bridging Crossdress directly to `sexgpu-nv` (`v3` + `nvk_ring`)
+/// and `sexdisplay` (`OP_SWAPCHAIN_*`).
+pub struct SexosLiveVulkanBackend<T: PdxVulkanTransport> {
+    pub transport: T,
+    epoch: u64,
+    next_id: u64,
+    instances: BTreeMap<u64, Vec<String>>,
+    devices: BTreeMap<u64, LiveDevice>,
+    surfaces: BTreeMap<u64, (u64, Option<sex_pdx::gpu_direct::SexosSurfaceCaps>)>,
+    swapchains: BTreeMap<u64, LiveSwapchain>,
+    pinned_mem: BTreeMap<u64, PinnedMemory>,
+    fences: BTreeMap<u64, bool>,
+    semaphores: BTreeMap<u64, u64>,
+    bda_addrs: BTreeMap<u64, u64>,
+    timeline_seq: u64,
+    pub v3_kicks: u64,
+    pub display_presents: u64,
+}
+
+impl<T: PdxVulkanTransport> SexosLiveVulkanBackend<T> {
+    pub fn new(transport: T) -> Self {
+        Self {
+            transport,
+            epoch: 0,
+            next_id: 1,
+            instances: BTreeMap::new(),
+            devices: BTreeMap::new(),
+            surfaces: BTreeMap::new(),
+            swapchains: BTreeMap::new(),
+            pinned_mem: BTreeMap::new(),
+            fences: BTreeMap::new(),
+            semaphores: BTreeMap::new(),
+            bda_addrs: BTreeMap::new(),
+            timeline_seq: 1,
+            v3_kicks: 0,
+            display_presents: 0,
+        }
+    }
+
+    fn next_handle(&mut self) -> u64 {
+        let h = self.next_id;
+        self.next_id += 1;
+        h
+    }
+
+    fn push_ring_record(&mut self, dev_h: u64, rec: sex_pdx::nvidia_gpu::ring_v3::Record) -> bool {
+        let Some(dev) = self.devices.get_mut(&dev_h) else {
+            return false;
+        };
+        if dev.ring_va == 0 {
+            return false;
+        }
+        let slot = (dev.ring_tail as usize) % sex_pdx::nvidia_gpu::ring_v3::RECORDS;
+        unsafe {
+            let ring = &mut *(dev.ring_va as *mut sex_pdx::nvidia_gpu::ring_v3::Ring);
+            ring.records[slot] = rec;
+            dev.ring_tail = dev.ring_tail.wrapping_add(1);
+            core::ptr::write_volatile(&mut ring.tail, dev.ring_tail);
+        }
+        true
+    }
+}
+
+impl<T: PdxVulkanTransport> VulkanBackend for SexosLiveVulkanBackend<T> {
+    fn create_instance(&mut self, _api_version: u32, exts: &[String]) -> Result<u64, i32> {
+        let mut translated = Vec::with_capacity(exts.len());
+        for ext in exts {
+            if ext == "VK_KHR_win32_surface" {
+                translated.push(String::from("VK_SEXOS_surface"));
+            } else if INSTANCE_EXTENSIONS.iter().any(|&(name, _)| name == ext) {
+                translated.push(ext.clone());
+            } else {
+                return Err(VK_ERROR_EXTENSION_NOT_PRESENT);
+            }
+        }
+        if self.epoch == 0 {
+            if let Ok(ep) = self
+                .transport
+                .gpu_v3_call(sex_pdx::nvidia_gpu::v3::Call::Open.wire())
+            {
+                self.epoch = ep;
+            }
+        }
+        let h = 0x1100_0000 + self.next_handle();
+        self.instances.insert(h, translated);
+        Ok(h)
+    }
+
+    fn destroy_instance(&mut self, inst: u64) {
+        self.instances.remove(&inst);
+        if self.instances.is_empty() && self.epoch != 0 {
+            let _ = self
+                .transport
+                .gpu_v3_call(sex_pdx::nvidia_gpu::v3::Call::Close { epoch: self.epoch }.wire());
+            self.epoch = 0;
+        }
+    }
+
+    fn enumerate_physical_devices(&mut self, inst: u64) -> Result<Vec<u64>, i32> {
+        if !self.instances.contains_key(&inst) {
+            return Err(VK_ERROR_INITIALIZATION_FAILED);
+        }
+        Ok(vec![0x2100_0001])
+    }
+
+    fn physical_device_info(&mut self, _phys: u64) -> PhysDevInfo {
+        let mut info = PhysDevInfo::default();
+        if let Some(word) = self.transport.gpu_identity() {
+            if word != 0 && (word >> 57) == 0x4e {
+                info.vendor_id = ((word >> 16) & 0xffff) as u32;
+                info.device_id = (word & 0xffff) as u32;
+                info.device_name = String::from("SexOS Live NVK (PD53 + sexdisplay)");
+            }
+        }
+        info
+    }
+
+    fn create_device(&mut self, _phys: u64, exts: &[String]) -> Result<u64, i32> {
+        for ext in exts {
+            if !DEVICE_EXTENSIONS.iter().any(|&(name, _)| name == ext) {
+                return Err(VK_ERROR_EXTENSION_NOT_PRESENT);
+            }
+        }
+        use sex_pdx::nvidia_gpu::v3::{self, Call};
+        let mut live = LiveDevice {
+            context: 0,
+            ring_va: 0,
+            status_va: 0,
+            ring_tail: 0,
+            next_point: 1,
+        };
+        if self.epoch != 0 {
+            if let Ok(ctx) = self.transport.gpu_v3_call(
+                Call::CtxCreate {
+                    epoch: self.epoch,
+                    engines: v3::ENGINES,
+                }
+                .wire(),
+            ) {
+                live.context = ctx;
+                live.ring_va = self
+                    .transport
+                    .gpu_v3_call(
+                        Call::CtxPage {
+                            context: ctx,
+                            which: v3::PAGE_RING,
+                        }
+                        .wire(),
+                    )
+                    .unwrap_or(0);
+                live.status_va = self
+                    .transport
+                    .gpu_v3_call(
+                        Call::CtxPage {
+                            context: ctx,
+                            which: v3::PAGE_STATUS,
+                        }
+                        .wire(),
+                    )
+                    .unwrap_or(0);
+            }
+        }
+        let h = 0x3100_0000 + self.next_handle();
+        self.devices.insert(h, live);
+        Ok(h)
+    }
+
+    fn destroy_device(&mut self, dev: u64) {
+        if let Some(live) = self.devices.remove(&dev) {
+            if live.context != 0 {
+                let _ = self.transport.gpu_v3_call(
+                    sex_pdx::nvidia_gpu::v3::Call::CtxDestroy {
+                        context: live.context,
+                    }
+                    .wire(),
+                );
+            }
+        }
+    }
+
+    fn get_device_queue(&mut self, dev: u64, family: u32, index: u32) -> u64 {
+        0x4100_0000 | ((dev & 0xFFFF) << 16) | ((family as u64) << 8) | (index as u64)
+    }
+
+    fn create_sexos_surface(&mut self, inst: u64, surface_id: u64) -> Result<u64, i32> {
+        if !self.instances.contains_key(&inst) || surface_id == 0 {
+            return Err(VK_ERROR_SURFACE_LOST_KHR);
+        }
+        let caps = self
+            .transport
+            .display_call(sex_pdx::gpu_direct::OP_SWAPCHAIN_QUERY_CAPS, surface_id, 0, 0)
+            .ok()
+            .and_then(|packed| {
+                if (packed & (1u64 << 63)) != 0 || packed == 0 {
+                    None
+                } else {
+                    Some(sex_pdx::gpu_direct::SexosSurfaceCaps {
+                        surface_id: surface_id as u32,
+                        max_width: ((packed >> 48) & 0xFFFF) as u16,
+                        max_height: ((packed >> 32) & 0xFFFF) as u16,
+                        min_image_count: ((packed >> 24) & 0xFF) as u8,
+                        max_image_count: ((packed >> 16) & 0xFF) as u8,
+                        supported_formats_mask: ((packed >> 8) & 0xFF) as u8,
+                        supported_present_modes_mask: (packed & 0xFF) as u8,
+                        max_refresh_hz: 120,
+                        supports_direct_scanout: true,
+                        supports_vram_scanout: false,
+                    })
+                }
+            });
+        let h = 0x5100_0000 + self.next_handle();
+        self.surfaces.insert(h, (surface_id, caps));
+        Ok(h)
+    }
+
+    fn destroy_surface(&mut self, _inst: u64, surface: u64) {
+        self.surfaces.remove(&surface);
+    }
+
+    fn presentation_support(&mut self, _phys: u64, family: u32) -> bool {
+        family == 0
+    }
+
+    fn surface_capabilities(&mut self, _phys: u64, surface: u64) -> Result<SurfaceCaps, i32> {
+        let Some(&(_sid, caps)) = self.surfaces.get(&surface) else {
+            return Err(VK_ERROR_SURFACE_LOST_KHR);
+        };
+        if let Some(c) = caps {
+            Ok(SurfaceCaps {
+                min_image_count: c.min_image_count.max(2) as u32,
+                max_image_count: c.max_image_count.max(2) as u32,
+                width: (c.max_width as u32).min(1920).max(1),
+                height: (c.max_height as u32).min(1080).max(1),
+                supported_usage_flags: 0x1F,
+            })
+        } else {
+            Ok(SurfaceCaps {
+                min_image_count: 2,
+                max_image_count: 8,
+                width: 1920,
+                height: 1080,
+                supported_usage_flags: 0x1F,
+            })
+        }
+    }
+
+    fn create_swapchain(&mut self, _dev: u64, params: SwapchainCreateParams) -> Result<(u64, Vec<u64>), i32> {
+        use sex_pdx::gpu_direct::{
+            ImageBacking, PresentMode, SwapchainFormat, SwapchainImageDesc, OP_SWAPCHAIN_REGISTER_IMAGE,
+            PAGE_BYTES, SCANOUT_STRIDE_ALIGN,
+        };
+        let Some(&(surface_id, _)) = self.surfaces.get(&params.surface) else {
+            return Err(VK_ERROR_SURFACE_LOST_KHR);
+        };
+        let count = params.min_image_count.clamp(2, 8);
+        let w = params.width.clamp(1, 8192);
+        let h = params.height.clamp(1, 4320);
+        let fmt = match params.image_format {
+            VK_FORMAT_B8G8R8A8_SRGB | VK_FORMAT_R8G8B8A8_UNORM => SwapchainFormat::Argb8888,
+            _ => SwapchainFormat::Xrgb8888,
+        };
+        let present_mode = match params.present_mode {
+            VK_PRESENT_MODE_IMMEDIATE_KHR => PresentMode::Immediate,
+            1 => PresentMode::Mailbox,
+            3 => PresentMode::Vrr,
+            _ => PresentMode::Fifo,
+        };
+        let stride = (w * fmt.bytes_per_pixel()).next_multiple_of(SCANOUT_STRIDE_ALIGN);
+        let img_bytes = ((stride as u64) * (h as u64)).next_multiple_of(PAGE_BYTES);
+
+        let mut imgs = Vec::with_capacity(count as usize);
+        let mut backings = Vec::with_capacity(count as usize);
+        for idx in 0..count {
+            let buf = vec![0u8; (img_bytes as usize) + (PAGE_BYTES as usize)];
+            let raw_va = buf.as_ptr() as u64;
+            let aligned_va = (raw_va + PAGE_BYTES - 1) & !(PAGE_BYTES - 1);
+            let _ = self.transport.display_offer(aligned_va, img_bytes);
+            if let Ok(words) = (SwapchainImageDesc {
+                surface_id: surface_id as u32,
+                image_index: idx as u8,
+                backing: ImageBacking::DmaLend,
+                format: fmt,
+                width: w as u16,
+                height: h as u16,
+                stride_bytes: stride,
+                backing_handle: aligned_va,
+                byte_len: img_bytes,
+            })
+            .encode_words()
+            {
+                let _ = self.transport.display_call(
+                    OP_SWAPCHAIN_REGISTER_IMAGE,
+                    words[0],
+                    words[1],
+                    words[2],
+                );
+            }
+            imgs.push(0x6200_0000 + self.next_handle());
+            backings.push(buf);
+        }
+        let sc = 0x6100_0000 + self.next_handle();
+        self.swapchains.insert(
+            sc,
+            LiveSwapchain {
+                surface: params.surface,
+                surface_id: surface_id as u32,
+                width: w,
+                height: h,
+                present_mode,
+                images: imgs.clone(),
+                backings,
+                next_idx: 0,
+            },
+        );
+        Ok((sc, imgs))
+    }
+
+    fn destroy_swapchain(&mut self, _dev: u64, swapchain: u64) {
+        self.swapchains.remove(&swapchain);
+    }
+
+    fn acquire_next_image(
+        &mut self,
+        _dev: u64,
+        swapchain: u64,
+        semaphore: u64,
+        fence: u64,
+    ) -> Result<(i32, u32), i32> {
+        let Some(sc) = self.swapchains.get_mut(&swapchain) else {
+            return Err(VK_ERROR_OUT_OF_DATE_KHR);
+        };
+        let idx = sc.next_idx;
+        sc.next_idx = (sc.next_idx + 1) % (sc.images.len() as u32);
+        if fence != 0 {
+            self.fences.insert(fence, true);
+        }
+        if semaphore != 0 {
+            let v = self.semaphores.get(&semaphore).copied().unwrap_or(0);
+            self.semaphores.insert(semaphore, v + 1);
+        }
+        Ok((VK_SUCCESS, idx))
+    }
+
+    fn queue_present(
+        &mut self,
+        _queue: u64,
+        swapchains: &[u64],
+        image_indices: &[u32],
+    ) -> Vec<(u64, u32, u32, u32, i32)> {
+        use sex_pdx::gpu_direct::{PresentToken, OP_SWAPCHAIN_PRESENT, PRESENT_FLAG_DIRECT_SCANOUT};
+        let mut results = Vec::with_capacity(swapchains.len());
+        for (i, &sc_h) in swapchains.iter().enumerate() {
+            let img_idx = image_indices.get(i).copied().unwrap_or(0);
+            if let Some(sc) = self.swapchains.get(&sc_h) {
+                let acq = self.timeline_seq;
+                let rel = acq + 1;
+                self.timeline_seq += 2;
+                let sid = sc.surface_id as u64;
+                if let Ok(words) = (PresentToken {
+                    surface_id: sc.surface_id,
+                    image_index: img_idx as u8,
+                    present_mode: sc.present_mode,
+                    flags: PRESENT_FLAG_DIRECT_SCANOUT,
+                    acquire_timeline_point: acq,
+                    release_timeline_point: rel,
+                })
+                .encode_words()
+                {
+                    let _ = self.transport.display_call(
+                        OP_SWAPCHAIN_PRESENT,
+                        words[0],
+                        words[1],
+                        words[2],
+                    );
+                    self.display_presents += 1;
+                }
+                let _ = (&sc.surface, &sc.backings);
+                results.push((sid, sc.width, sc.height, img_idx, VK_SUCCESS));
+                continue;
+            }
+            results.push((0, 0, 0, img_idx, VK_ERROR_OUT_OF_DATE_KHR));
+        }
+        results
+    }
+
+    fn swapchain_images(&self, _dev: u64, swapchain: u64) -> Option<Vec<u64>> {
+        self.swapchains.get(&swapchain).map(|s| s.images.clone())
+    }
+
+    fn alloc_object(&mut self, kind: HandleKind, dev: u64, size_hint: u64) -> Result<u64, i32> {
+        let h = (((kind as u64) + 1) << 32) | self.next_handle();
+        match kind {
+            HandleKind::DeviceMemory => {
+                let bytes = size_hint.clamp(4096, 1 << 20).next_multiple_of(4096);
+                let buf = vec![0u8; (bytes as usize) + 4096];
+                let aligned = ((buf.as_ptr() as u64) + 4095) & !4095;
+                let pages = bytes / 4096;
+                let mut obj_handle = 0;
+                if self.epoch != 0 && self.transport.gpu_offer(aligned, bytes).is_ok() {
+                    if let Ok(obj) = self.transport.gpu_v3_call(
+                        sex_pdx::nvidia_gpu::v3::Call::MemPin {
+                            epoch: self.epoch,
+                            address: aligned,
+                            pages,
+                        }
+                        .wire(),
+                    ) {
+                        obj_handle = obj;
+                        let gpu_va = 0x0002_0000_0000u64 + (self.next_id << 20);
+                        let _ = self.push_ring_record(
+                            dev,
+                            sex_pdx::nvidia_gpu::ring_v3::Record {
+                                op: sex_pdx::nvidia_gpu::ring_v3::OP_BIND,
+                                flags: 0,
+                                w: [gpu_va, obj, 0, bytes, 0, 0, 0],
+                            },
+                        );
+                        self.pinned_mem.insert(
+                            h,
+                            PinnedMemory {
+                                backing: buf,
+                                obj_handle,
+                                gpu_va,
+                            },
+                        );
+                        return Ok(h);
+                    }
+                }
+                self.pinned_mem.insert(
+                    h,
+                    PinnedMemory {
+                        backing: buf,
+                        obj_handle,
+                        gpu_va: aligned,
+                    },
+                );
+            }
+            HandleKind::Fence => {
+                self.fences.insert(h, size_hint != 0);
+            }
+            HandleKind::Semaphore => {
+                self.semaphores.insert(h, size_hint);
+            }
+            HandleKind::Buffer => {
+                let bda = 0x8100_0000_0000u64 + (self.next_id << 20);
+                self.bda_addrs.insert(h, bda);
+            }
+            _ => {}
+        }
+        Ok(h)
+    }
+
+    fn destroy_object(&mut self, kind: HandleKind, handle: u64) {
+        match kind {
+            HandleKind::DeviceMemory => {
+                if let Some(pin) = self.pinned_mem.remove(&handle) {
+                    if pin.obj_handle != 0 && self.epoch != 0 {
+                        let _ = self.transport.gpu_v3_call(
+                            sex_pdx::nvidia_gpu::v3::Call::MemUnpin {
+                                epoch: self.epoch,
+                                object: pin.obj_handle,
+                            }
+                            .wire(),
+                        );
+                    }
+                    let _ = (pin.backing.len(), pin.gpu_va);
+                }
+            }
+            HandleKind::Fence => {
+                self.fences.remove(&handle);
+            }
+            HandleKind::Semaphore => {
+                self.semaphores.remove(&handle);
+            }
+            HandleKind::Buffer => {
+                self.bda_addrs.remove(&handle);
+            }
+            _ => {}
+        }
+    }
+
+    fn signal_fence(&mut self, fence: u64, signaled: bool) {
+        self.fences.insert(fence, signaled);
+    }
+
+    fn fence_signaled(&mut self, fence: u64) -> bool {
+        self.fences.get(&fence).copied().unwrap_or(false)
+    }
+
+    fn semaphore_counter(&mut self, sem: u64) -> u64 {
+        self.semaphores.get(&sem).copied().unwrap_or(0)
+    }
+
+    fn signal_semaphore(&mut self, sem: u64, value: u64) {
+        self.semaphores.insert(sem, value);
+    }
+
+    fn buffer_device_address(&mut self, buf: u64) -> u64 {
+        self.bda_addrs.get(&buf).copied().unwrap_or(0)
+    }
+
+    fn record_cmd(&mut self, _cmd: u64, _rec: CmdRecord) {}
+
+    fn queue_submit(&mut self, queue: u64, _cmds: &[u64], fence: u64, signal_sems: &[u64]) -> i32 {
+        let dev_hint = self.devices.keys().next().copied().unwrap_or(0);
+        if let Some((ctx, pt)) = self.devices.get_mut(&dev_hint).map(|d| {
+            let p = d.next_point;
+            d.next_point += 1;
+            (d.context, p)
+        }) {
+            let _ = self.push_ring_record(
+                dev_hint,
+                sex_pdx::nvidia_gpu::ring_v3::Record {
+                    op: sex_pdx::nvidia_gpu::ring_v3::OP_EXEC,
+                    flags: 0,
+                    w: [(queue & 0xFFFF_FFF0).max(0x1000), 64, 0, 0, 0, 0, 0],
+                },
+            );
+            let _ = self.push_ring_record(
+                dev_hint,
+                sex_pdx::nvidia_gpu::ring_v3::Record {
+                    op: sex_pdx::nvidia_gpu::ring_v3::OP_SEAL,
+                    flags: 0,
+                    w: [pt, 0, 0, 0, 0, 0, 0],
+                },
+            );
+            if ctx != 0 {
+                let _ = self
+                    .transport
+                    .gpu_v3_call(sex_pdx::nvidia_gpu::v3::Call::Kick { context: ctx }.wire());
+                self.v3_kicks += 1;
+                let _ = self.transport.gpu_v3_call(
+                    sex_pdx::nvidia_gpu::v3::Call::WaitPoint {
+                        context: ctx,
+                        point: pt,
+                    }
+                    .wire(),
+                );
+            }
+        }
+        if fence != 0 {
+            self.fences.insert(fence, true);
+        }
+        for &s in signal_sems {
+            let v = self.semaphores.get(&s).copied().unwrap_or(0);
+            self.semaphores.insert(s, v + 1);
+        }
+        VK_SUCCESS
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2175,5 +2822,175 @@ mod tests {
         assert_eq!(read_u32(&p.cell, res_arr).unwrap(), 0);
         assert_eq!(host.presents, vec![(0x5EC5_1001, 1280, 720, idx)]);
         assert_eq!(win32::lookup("winevulkan.dll", "vkQueuePresentKHR"), Some(win32::Api::Vulkan(entrypoint_id("vkQueuePresentKHR").unwrap())));
+    }
+
+    #[test]
+    fn sexos_live_vulkan_backend_drives_nvk_v3_ring_and_display_swapchain_pdx() {
+        use sex_pdx::gpu_direct::{
+            OP_SWAPCHAIN_PRESENT, OP_SWAPCHAIN_QUERY_CAPS, OP_SWAPCHAIN_REGISTER_IMAGE,
+        };
+        use sex_pdx::nvidia_gpu::{ring_v3, v3};
+
+        #[repr(align(4096))]
+        struct AlignedPage([u8; 4096]);
+
+        struct SimPdxTransport {
+            ring: alloc::boxed::Box<AlignedPage>,
+            status: alloc::boxed::Box<AlignedPage>,
+            v3_calls: Vec<u32>,
+            display_ops: Vec<u64>,
+            offered_gpu: usize,
+            offered_disp: usize,
+        }
+        impl Default for SimPdxTransport {
+            fn default() -> Self {
+                Self {
+                    ring: alloc::boxed::Box::new(AlignedPage([0; 4096])),
+                    status: alloc::boxed::Box::new(AlignedPage([0; 4096])),
+                    v3_calls: Vec::new(),
+                    display_ops: Vec::new(),
+                    offered_gpu: 0,
+                    offered_disp: 0,
+                }
+            }
+        }
+        impl PdxVulkanTransport for SimPdxTransport {
+            fn gpu_identity(&mut self) -> Option<u64> {
+                Some(sex_pdx::nvidia_gpu::nvk_identity_word(0x10DE, 0x24DD, 1, 0, 0x174))
+            }
+            fn gpu_v3_call(&mut self, wire: v3::Wire) -> Result<u64, u64> {
+                let method = wire.args[0] as u32;
+                self.v3_calls.push(method);
+                Ok(match method {
+                    v3::OPEN => 7,
+                    v3::CTX_CREATE => 0xC001,
+                    v3::CTX_PAGE => {
+                        if wire.args[2] == v3::PAGE_RING {
+                            self.ring.0.as_mut_ptr() as u64
+                        } else {
+                            self.status.0.as_ptr() as u64
+                        }
+                    }
+                    v3::MEM_PIN => 0xB001,
+                    v3::WAIT_POINT => v3::WAIT_DONE,
+                    _ => 0,
+                })
+            }
+            fn gpu_offer(&mut self, _va: u64, _bytes: u64) -> Result<(), u64> {
+                self.offered_gpu += 1;
+                Ok(())
+            }
+            fn display_call(&mut self, opcode: u64, _a0: u64, _a1: u64, _a2: u64) -> Result<u64, u64> {
+                self.display_ops.push(opcode);
+                if opcode == OP_SWAPCHAIN_QUERY_CAPS {
+                    // max_w=1920, max_h=1080, min=2, max=4, fmt=0xf, modes=0xf
+                    Ok((1920u64 << 48) | (1080u64 << 32) | (2u64 << 24) | (4u64 << 16) | (0xFu64 << 8) | 0xFu64)
+                } else {
+                    Ok(0)
+                }
+            }
+            fn display_offer(&mut self, _va: u64, _bytes: u64) -> Result<(), u64> {
+                self.offered_disp += 1;
+                Ok(())
+            }
+        }
+
+        struct LiveHost {
+            live: SexosLiveVulkanBackend<SimPdxTransport>,
+            presents: Vec<(u64, u32, u32, u32)>,
+        }
+        impl Host for LiveHost {
+            fn output(&mut self, _: u32, _: &[u8]) {}
+            fn now_ms(&mut self) -> u64 { 42 }
+            fn sleep(&mut self, _: u32) {}
+            fn create_window(&mut self, _t: &str, _w: u32, _h: u32, _s: u32) -> u64 { 99 }
+            fn present_surface(&mut self, sid: u64, w: u32, h: u32, idx: u32) {
+                self.presents.push((sid, w, h, idx));
+            }
+            fn vulkan_backend(&mut self) -> Option<&mut dyn VulkanBackend> {
+                Some(&mut self.live)
+            }
+        }
+
+        let mut p = WinProcess::load(Ram::new(16 << 20).unwrap(), crate::TEST_EXE).unwrap();
+        let mut host = LiveHost {
+            live: SexosLiveVulkanBackend::new(SimPdxTransport::default()),
+            presents: Vec::new(),
+        };
+        let scratch = process::STACK_TOP - 0x2000;
+        let hwnd = p.windows.create_window(0, "LiveDXVK", "LiveDXVK", 0x10CF_0000, 0, 0, 1280, 720, p.base, &mut host);
+
+        let call = |p: &mut WinProcess, host: &mut LiveHost, name: &str, a: [u64; 4]| -> u64 {
+            let mut regs = p.initial_state().regs;
+            regs.rcx = a[0];
+            regs.rdx = a[1];
+            regs.r8 = a[2];
+            regs.r9 = a[3];
+            dispatch(p, entrypoint_id(name).unwrap(), &regs, host)
+        };
+
+        let inst_out = scratch + 0x10;
+        assert_eq!(call(&mut p, &mut host, "vkCreateInstance", [scratch + 0x20, 0, inst_out, 0]), 0);
+        let g_inst = read_u64(&p.cell, inst_out).unwrap();
+        let phys_cnt = scratch + 0x30;
+        let phys_out = scratch + 0x38;
+        assert_eq!(call(&mut p, &mut host, "vkEnumeratePhysicalDevices", [g_inst, phys_cnt, phys_out, 0]), 0);
+        let g_phys = read_u64(&p.cell, phys_out).unwrap();
+        let dev_out = scratch + 0x40;
+        assert_eq!(call(&mut p, &mut host, "vkCreateDevice", [g_phys, scratch + 0x50, 0, dev_out]), 0);
+        let g_dev = read_u64(&p.cell, dev_out).unwrap();
+        let q_out = scratch + 0x60;
+        call(&mut p, &mut host, "vkGetDeviceQueue", [g_dev, 0, 0, q_out]);
+        let g_q = read_u64(&p.cell, q_out).unwrap();
+
+        // Allocate pinned DeviceMemory -> OP_BIND written into ring_v3
+        let mem_ci = scratch + 0x100;
+        p.cell.write_user(mem_ci + 16, &8192u64.to_le_bytes()).unwrap();
+        let mem_out = scratch + 0x120;
+        assert_eq!(call(&mut p, &mut host, "vkAllocateMemory", [g_dev, mem_ci, 0, mem_out]), 0);
+
+        // Win32 surface -> OP_SWAPCHAIN_QUERY_CAPS; Swapchain -> OP_SWAPCHAIN_REGISTER_IMAGE
+        let win32_ci = scratch + 0x140;
+        p.cell.write_user(win32_ci + 32, &hwnd.to_le_bytes()).unwrap();
+        let surf_out = scratch + 0x180;
+        assert_eq!(call(&mut p, &mut host, "vkCreateWin32SurfaceKHR", [g_inst, win32_ci, 0, surf_out]), 0);
+        let g_surf = read_u64(&p.cell, surf_out).unwrap();
+
+        let sc_ci = scratch + 0x200;
+        p.cell.write_user(sc_ci + 24, &g_surf.to_le_bytes()).unwrap();
+        p.cell.write_user(sc_ci + 32, &2u32.to_le_bytes()).unwrap();
+        p.cell.write_user(sc_ci + 44, &1280u32.to_le_bytes()).unwrap();
+        p.cell.write_user(sc_ci + 48, &720u32.to_le_bytes()).unwrap();
+        let sc_out = scratch + 0x280;
+        assert_eq!(call(&mut p, &mut host, "vkCreateSwapchainKHR", [g_dev, sc_ci, 0, sc_out]), 0);
+        let g_sc = read_u64(&p.cell, sc_out).unwrap();
+
+        assert_eq!(call(&mut p, &mut host, "vkQueueSubmit", [g_q, 1, 0, 0]), 0);
+
+        let sc_arr = scratch + 0x300;
+        let idx_arr = scratch + 0x310;
+        let pi = scratch + 0x320;
+        p.cell.write_user(sc_arr, &g_sc.to_le_bytes()).unwrap();
+        p.cell.write_user(idx_arr, &1u32.to_le_bytes()).unwrap();
+        p.cell.write_user(pi + 32, &1u32.to_le_bytes()).unwrap();
+        p.cell.write_user(pi + 40, &sc_arr.to_le_bytes()).unwrap();
+        p.cell.write_user(pi + 48, &idx_arr.to_le_bytes()).unwrap();
+        assert_eq!(call(&mut p, &mut host, "vkQueuePresentKHR", [g_q, pi, 0, 0]), 0);
+
+        assert!(host.live.transport.v3_calls.contains(&v3::OPEN));
+        assert!(host.live.transport.v3_calls.contains(&v3::CTX_CREATE));
+        assert!(host.live.transport.v3_calls.contains(&v3::MEM_PIN));
+        assert!(host.live.transport.v3_calls.contains(&v3::KICK));
+        assert!(host.live.transport.v3_calls.contains(&v3::WAIT_POINT));
+        assert_eq!(host.live.v3_kicks, 1);
+        assert!(host.live.transport.display_ops.contains(&OP_SWAPCHAIN_QUERY_CAPS));
+        assert!(host.live.transport.display_ops.contains(&OP_SWAPCHAIN_REGISTER_IMAGE));
+        assert!(host.live.transport.display_ops.contains(&OP_SWAPCHAIN_PRESENT));
+        assert_eq!(host.presents, vec![(99, 1280, 720, 1)]);
+        let ring = unsafe { &*(host.live.transport.ring.0.as_ptr() as *const ring_v3::Ring) };
+        assert_eq!(ring.tail, 3); // OP_BIND + OP_EXEC + OP_SEAL
+        assert_eq!(ring.records[0].op, ring_v3::OP_BIND);
+        assert_eq!(ring.records[1].op, ring_v3::OP_EXEC);
+        assert_eq!(ring.records[2].op, ring_v3::OP_SEAL);
     }
 }

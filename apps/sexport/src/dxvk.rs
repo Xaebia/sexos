@@ -209,7 +209,7 @@ pub fn prepare_launch(
         profile_manifest.as_bytes(),
     )?;
 
-    let (target_binary, args_line) = build_launch_command(profile, g, binary_path, &cache_dir);
+    let (target_binary, args_line) = build_launch_command(profile, g, binary_path, &cache_dir, &env);
     Ok(LaunchSpec {
         profile,
         target_binary,
@@ -228,11 +228,20 @@ fn vec_env(icd: &str) -> Vec<(String, String)> {
     ]
 }
 
+fn quote_arg_if_needed(s: &str) -> String {
+    if s.contains(' ') {
+        format!("\"{s}\"")
+    } else {
+        String::from(s)
+    }
+}
+
 fn build_launch_command(
     profile: LaunchProfile,
     g: &Game,
     binary_path: &str,
     cache_dir: &str,
+    env: &[(String, String)],
 ) -> (String, String) {
     let user_args = g.prefs.args.trim();
     match profile {
@@ -257,11 +266,15 @@ fn build_launch_command(
             let mut args = format!(
                 "--profile={dxvk_mode} --vk-icd={ICD_JSON_PATH} --dxvk-conf={DXVK_CONF_PATH} --cache-dir={cache_dir}"
             );
+            for (k, v) in env {
+                args.push_str(" --env=");
+                args.push_str(&quote_arg_if_needed(&format!("{k}={v}")));
+            }
             if g.prefs.fullscreen {
                 args.push_str(" --fullscreen");
             }
             args.push(' ');
-            args.push_str(binary_path);
+            args.push_str(&quote_arg_if_needed(binary_path));
             if !user_args.is_empty() {
                 args.push(' ');
                 args.push_str(user_args);
@@ -316,6 +329,9 @@ mod tests {
         assert_eq!(spec.profile, LaunchProfile::CrossdressDxvk);
         assert_eq!(spec.target_binary, "crossdress");
         assert!(spec.args_line.contains("--profile=dxvk"));
+        assert!(spec.args_line.contains("--env=WINEDLLOVERRIDES="));
+        assert!(spec.args_line.contains("--env=VK_ICD_FILENAMES="));
+        assert!(spec.args_line.contains("--env=DXVK_STATE_CACHE_PATH="));
         assert!(spec.args_line.contains("--fullscreen"));
         assert!(spec.args_line.contains("-novid"));
         assert!(spec.staged_dlls.iter().any(|n| n == "d3d11.dll"));

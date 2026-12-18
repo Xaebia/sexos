@@ -58,6 +58,8 @@ pub enum Api {
     Sleep, QueryPerformanceCounter, QueryPerformanceFrequency,
     GetProcessHeap, HeapAlloc, HeapFree,
     LoadLibraryA, LoadLibraryW, GetModuleHandleA, GetModuleHandleW, GetProcAddress, FreeLibrary,
+    GetEnvironmentVariableA, GetEnvironmentVariableW, GetCommandLineA, GetCommandLineW,
+    GetEnvironmentStringsW, FreeEnvironmentStringsW,
     Window,
     Vulkan(u32),
 }
@@ -111,6 +113,12 @@ pub fn lookup(dll: &str, name: &str) -> Option<Api> {
         "GetModuleHandleW" => Api::GetModuleHandleW,
         "GetProcAddress" => Api::GetProcAddress,
         "FreeLibrary" => Api::FreeLibrary,
+        "GetEnvironmentVariableA" => Api::GetEnvironmentVariableA,
+        "GetEnvironmentVariableW" => Api::GetEnvironmentVariableW,
+        "GetCommandLineA" => Api::GetCommandLineA,
+        "GetCommandLineW" => Api::GetCommandLineW,
+        "GetEnvironmentStringsW" => Api::GetEnvironmentStringsW,
+        "FreeEnvironmentStringsW" => Api::FreeEnvironmentStringsW,
         _ => return None,
     })
 }
@@ -182,6 +190,28 @@ pub fn call(p: &mut WinProcess, index: usize, regs: &mut Regs, host: &mut impl H
             }
         }
         Api::FreeLibrary => 1,
+        Api::GetCommandLineA => p.cmdline_a_va,
+        Api::GetCommandLineW => p.cmdline_w_va,
+        Api::GetEnvironmentStringsW => p.env_block_va,
+        Api::FreeEnvironmentStringsW => 1,
+        Api::GetEnvironmentVariableA => {
+            let Some(key) = crate::window::read_cstr(&p.cell, a1, 256) else { return Outcome::Return(0); };
+            if let Some((_, val)) = p.env.iter().find(|(k, _)| k.eq_ignore_ascii_case(&key)) {
+                crate::window::write_cstr(&mut p.cell, a2, a3 as usize, val).unwrap_or(0) as u64
+            } else {
+                set_last_error(p, 203); // ERROR_ENVVAR_NOT_FOUND
+                0
+            }
+        }
+        Api::GetEnvironmentVariableW => {
+            let Some(key) = crate::window::read_utf16z(&p.cell, a1, 256) else { return Outcome::Return(0); };
+            if let Some((_, val)) = p.env.iter().find(|(k, _)| k.eq_ignore_ascii_case(&key)) {
+                crate::window::write_utf16z(&mut p.cell, a2, a3 as usize, val).unwrap_or(0) as u64
+            } else {
+                set_last_error(p, 203);
+                0
+            }
+        }
         Api::Window => crate::window::call_window_api(p, &dll, &name, regs, host).unwrap_or(0),
         Api::Vulkan(id) => crate::winevulkan::dispatch(p, id, regs, host),
     })

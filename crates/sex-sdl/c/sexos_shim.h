@@ -73,6 +73,11 @@ int32_t sex_sdl_pad_rumble(int32_t instance_id, uint16_t low, uint16_t high);
 int32_t sex_sdl_pad_set_led(int32_t instance_id, uint8_t r, uint8_t g, uint8_t b);
 int32_t sex_sdl_pad_poll_event(struct sex_sdl_pad_event *out);
 uint32_t sex_sdl_pad_hid_changes(void);
+int32_t sex_sdl_pad_pump_hid(void);
+int32_t sex_sdl_hid_read(int32_t instance_id, uint8_t *data, size_t len, int32_t timeout_ms);
+int32_t sex_sdl_hid_write(int32_t instance_id, const uint8_t *data, size_t len);
+int32_t sex_sdl_hid_send_feature(int32_t instance_id, const uint8_t *data, size_t len);
+int32_t sex_sdl_hid_get_feature(int32_t instance_id, uint8_t *data, size_t len);
 
 /* Sound: stereo i16 frames at `rate` into the program's sound ring. */
 int32_t sex_sdl_audio_open(uint32_t rate);

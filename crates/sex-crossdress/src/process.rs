@@ -159,6 +159,13 @@ pub struct WinProcess {
     pub windows: crate::window::WindowManager,
     /// WineVulkan (`winevulkan.dll` / `vulkan-1.dll`) thunk state & handles.
     pub vk: crate::winevulkan::VulkanState,
+    /// Guest environment variables (`--env=K=V` / Sexport DXVK overrides).
+    pub env: Vec<(String, String)>,
+    /// Guest Win32 command line and mapped UTF-16/ANSI blocks.
+    pub cmdline: String,
+    pub env_block_va: u64,
+    pub cmdline_a_va: u64,
+    pub cmdline_w_va: u64,
     /// The process heap: next free byte and end of what is mapped.
     pub heap_next: u64,
     pub heap_end: u64,
@@ -282,7 +289,9 @@ impl WinProcess {
         let mut initial = cell.user_state(entry, rsp, TEB_VA);
         initial.regs.rcx = PEB_VA;
         Ok(WinProcess {
-            cell, image, base, entry, imports, exports, syscall_names, nt: crate::nt::NtState::default(), windows: crate::window::WindowManager::default(), vk: crate::winevulkan::VulkanState::default(), heap_next: HEAP_VA, heap_end: HEAP_VA, handlers: Vec::new(), next_alloc: ALLOC_BASE,
+            cell, image, base, entry, imports, exports, syscall_names, nt: crate::nt::NtState::default(), windows: crate::window::WindowManager::default(), vk: crate::winevulkan::VulkanState::default(),
+            env: Vec::new(), cmdline: String::new(), env_block_va: 0, cmdline_a_va: 0, cmdline_w_va: 0,
+            heap_next: HEAP_VA, heap_end: HEAP_VA, handlers: Vec::new(), next_alloc: ALLOC_BASE,
             counters: Counters::default(), last_fault: None, dispatch: Vec::new(), initial,
         })
     }
@@ -371,6 +380,67 @@ impl WinProcess {
 
     /// The state to load into a fresh vCPU before the first run.
     pub fn initial_state(&self) -> State { self.initial }
+
+    /// Applies launch options (`--env=K=V`, DXVK overrides, guest command line) into
+    /// host `WinProcess` lookup state and the guest PEB `ProcessParameters` block.
+    pub fn configure_launch(&mut self, opts: &crate::launch_args::LaunchOptions) -> Result<(), LoadError> {
+        const ENV_LAUNCH_VA: u64 = 0x0000_7FF7_FFC4_0000;
+        const ENV_LAUNCH_PAGES: u64 = 8;
+
+        self.env = opts.env.clone();
+        self.cmdline = crate::launch_args::build_guest_cmdline(opts);
+
+        if self.env_block_va == 0 {
+            self.cell.map(ENV_LAUNCH_VA, ENV_LAUNCH_PAGES, Access::USER_RW)?;
+        }
+
+        let env_bytes = crate::launch_args::encode_win32_env_block(&self.env);
+        let env_va = ENV_LAUNCH_VA;
+        let max_env = 4 * PAGE as usize;
+        let copy_env = env_bytes.len().min(max_env);
+        self.cell.write(env_va, &env_bytes[..copy_env]).ok_or(LoadError::Cell(cell::Error::OutOfMemory))?;
+
+        let mut cmd_a = self.cmdline.as_bytes().to_vec();
+        cmd_a.push(0);
+        let cmd_a_va = ENV_LAUNCH_VA + 4 * PAGE;
+        self.cell.write(cmd_a_va, &cmd_a[..cmd_a.len().min(PAGE as usize)]).ok_or(LoadError::Cell(cell::Error::OutOfMemory))?;
+
+        let mut cmd_w = Vec::with_capacity((self.cmdline.len() + 1) * 2);
+        for u in self.cmdline.encode_utf16() {
+            cmd_w.extend_from_slice(&u.to_le_bytes());
+        }
+        cmd_w.extend_from_slice(&0u16.to_le_bytes());
+        let cmd_w_va = ENV_LAUNCH_VA + 5 * PAGE;
+        self.cell.write(cmd_w_va, &cmd_w[..cmd_w.len().min(PAGE as usize)]).ok_or(LoadError::Cell(cell::Error::OutOfMemory))?;
+
+        self.env_block_va = env_va;
+        self.cmdline_a_va = cmd_a_va;
+        self.cmdline_w_va = cmd_w_va;
+
+        // Wire into PEB -> ProcessParameters (+0x20), mapping minimal RTL_USER_PROCESS_PARAMETERS if absent.
+        let mut cur_params = [0u8; 8];
+        let mut params_va = if self.cell.read_user(PEB_VA + 0x20, &mut cur_params).is_some() {
+            u64::from_le_bytes(cur_params)
+        } else {
+            0
+        };
+        if params_va == 0 {
+            params_va = ENV_LAUNCH_VA + 6 * PAGE;
+            let mut prm = [0u8; 0x410];
+            prm[0x00..0x04].copy_from_slice(&0x410u32.to_le_bytes());
+            prm[0x04..0x08].copy_from_slice(&0x410u32.to_le_bytes());
+            prm[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes());
+            self.cell.write(params_va, &prm).ok_or(LoadError::Cell(cell::Error::OutOfMemory))?;
+            self.cell.write_u64(PEB_VA + 0x20, params_va).ok_or(LoadError::Cell(cell::Error::OutOfMemory))?;
+        }
+        let cmd_len = (cmd_w.len().saturating_sub(2)) as u16;
+        let _ = self.cell.write_user(params_va + 0x70, &cmd_len.to_le_bytes());
+        let _ = self.cell.write_user(params_va + 0x72, &(cmd_len + 2).to_le_bytes());
+        let _ = self.cell.write_u64(params_va + 0x78, cmd_w_va);
+        let _ = self.cell.write_u64(params_va + 0x80, env_va);
+        let _ = self.cell.write_u64(params_va + 0x3F0, copy_env as u64);
+        Ok(())
+    }
 
     /// Runs the process until it stops. The caller has loaded `initial_state`.
     pub fn run(&mut self, cpu: &mut impl Vcpu, host: &mut impl Host) -> Stop {

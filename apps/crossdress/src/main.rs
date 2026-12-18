@@ -20,7 +20,9 @@ use noir::{
 };
 use sex_app::{files, Event, Window};
 use sex_crossdress::clap::{self, ClapPlugin, ParamChange};
+use sex_crossdress::launch_args::{parse_launch_line, LaunchOptions};
 use sex_crossdress::process::{Host, Stop, WinProcess};
+use sex_crossdress::winevulkan::{SexosKernelPdx, SexosLiveVulkanBackend, VulkanBackend};
 use sex_pdx::app_pointer::Kind as PointerKind;
 use sex_pdx::vm::{self, Exit, State};
 use sex_theme::candy_ui::{fill_rounded_rect, ButtonState, ButtonStyle};
@@ -169,6 +171,8 @@ struct Program<'a> {
     mouse: (i32, i32),
     mouse_down: bool,
     hovered: Option<usize>,
+    launch_opts: LaunchOptions,
+    vk_backend: SexosLiveVulkanBackend<SexosKernelPdx>,
 }
 
 impl Program<'_> {
@@ -445,6 +449,9 @@ impl Host for Program<'_> {
         let (w, h) = window_dims(self.window);
         (w as u32, h as u32, 60)
     }
+    fn vulkan_backend(&mut self) -> Option<&mut dyn VulkanBackend> {
+        Some(&mut self.vk_backend)
+    }
 }
 
 fn read_file(path: &[u8], limit: u64) -> Result<Vec<u8>, &'static str> {
@@ -489,6 +496,7 @@ fn windows(p: &mut Program, exe: &[u8]) -> Result<Stop, (&'static str, u64)> {
     let cell_mib = p.cell_mib;
     let ram = Ram::new(cell_mib << 20).ok_or(("cell_ram", cell_mib as u64))?;
     let mut proc = WinProcess::load(ram, exe).map_err(|_| ("load", 0))?;
+    proc.configure_launch(&p.launch_opts).map_err(|_| ("launch_env", 0))?;
     p.telemetry.mode = "Win64 PE32+".into();
     p.telemetry.base = proc.base;
     p.telemetry.entry = proc.entry;
@@ -686,7 +694,16 @@ pub extern "C" fn _start() -> ! {
     let mut buf = [0u8; sex_pdx::fs::ARGS_MAX];
     let line = files::args(&mut window, &mut buf).to_vec();
     sex_pdx::serial_record!("[crossdress.start] target={} task={} args_len={}", window.target, window.task, line.len());
-    let path: Vec<u8> = line.split(|&c| c == b' ').find(|w| !w.is_empty()).map(|w| w.to_vec()).unwrap_or_default();
+    let line_str = String::from_utf8_lossy(&line).into_owned();
+    let launch_opts = parse_launch_line(&line_str);
+    let path: Vec<u8> = launch_opts.exe_path.as_bytes().to_vec();
+    sex_pdx::serial_record!(
+        "[crossdress.launch] exe={} profile={:?} env_count={} args_count={}",
+        launch_opts.exe_path,
+        launch_opts.profile,
+        launch_opts.env.len(),
+        launch_opts.exe_args.len()
+    );
 
     let initial_idx = if path == b"plugin" || path.ends_with(b".clap") {
         1
@@ -715,6 +732,8 @@ pub extern "C" fn _start() -> ! {
         mouse: (-1, -1),
         mouse_down: false,
         hovered: None,
+        launch_opts,
+        vk_backend: SexosLiveVulkanBackend::new(SexosKernelPdx),
     };
 
     run_target(&mut p, &path);

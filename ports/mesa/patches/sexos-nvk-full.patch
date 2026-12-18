@@ -35,11 +35,17 @@ index f7a4b50..ccd7ba6 100644
 +  nvk_files += files(
 +    'nvkmd/sexos/nvkmd_sexos.c',
 +    'nvkmd/sexos/nvkmd_sexos.h',
++    'nvkmd/sexos/sexos_nvk_cache.c',
++    'nvkmd/sexos/sexos_nvk_cache.h',
 +    'nvkmd/sexos/sexos_nvk_ctx.c',
 +    'nvkmd/sexos/sexos_nvk_mem.c',
 +    'nvkmd/sexos/sexos_nvk_pdx.c',
 +    'nvkmd/sexos/device_info_v2.c',
++    'nvkmd/sexos/sexos_nvk_swapchain.c',
++    'nvkmd/sexos/sexos_nvk_swapchain.h',
 +    'nvkmd/sexos/sexos_nvk_sync.c',
++    'nvkmd/sexos/sexos_nvk_wsi.c',
++    'nvkmd/sexos/sexos_nvk_wsi.h',
 +  )
 +else
 +  nvk_files += files(
@@ -102,9 +108,9 @@ index f7a4b50..ccd7ba6 100644
 +  )
 +
 +  # Not built by default. The link check proves the archive links into a
-+  # SexOS program with no GPU service; the device check is Stage N1 and
-+  # the compute check is Stage N2 (SPIR-V -> NAK SM86 -> vkCmdDispatch).
-+  foreach check : ['link', 'device', 'compute']
++  # SexOS program with no GPU service; device is Stage N1, compute is Stage N2,
++  # draw is Stage N3 (3D C797 triangle), and window is Stage N4 (live Silk Shell).
++  foreach check : ['link', 'device', 'compute', 'draw', 'window']
 +    executable(
 +      'nvk_sexos_' + check + '_check',
 +      ['nvkmd/sexos/sexos_nvk_' + check + '_check.c'],
@@ -394,7 +400,7 @@ diff --git a/src/nouveau/vulkan/nvk_wsi.c b/src/nouveau/vulkan/nvk_wsi.c
 index 1111111..2222222 100644
 --- a/src/nouveau/vulkan/nvk_wsi.c
 +++ b/src/nouveau/vulkan/nvk_wsi.c
-@@ -20,6 +20,38 @@ nvk_wsi_init(struct nvk_physical_device *pdev)
+@@ -20,6 +20,165 @@ nvk_wsi_init(struct nvk_physical_device *pdev)
        return result;
  
     pdev->wsi_device.supports_modifiers = false;
@@ -406,6 +412,48 @@ index 1111111..2222222 100644
  }
 +
 +#ifdef NVK_SEXOS_FULL
++#include "nvkmd/sexos/sexos_nvk_wsi.h"
++#include "nvkmd/sexos/sexos_nvk_platform.h"
++#include "vk_alloc.h"
++#include "vk_object.h"
++#include <stdlib.h>
++#include <string.h>
++
++struct nvk_sexos_surface {
++   struct vk_object_base base;
++   uint64_t caller_surface_id;
++   struct sexos_wsi_surface wsi;
++};
++
++struct nvk_sexos_swapchain {
++   struct vk_object_base base;
++   struct nvk_sexos_surface *surface;
++   struct sexos_wsi_swapchain wsi_sc;
++   VkImage images[SEXOS_SWAPCHAIN_MAX_IMAGES];
++};
++
++static bool
++sexos_caller_surface_open(void *user,
++                          const char *title,
++                          uint32_t *out_surface_id,
++                          uint32_t *out_w,
++                          uint32_t *out_h,
++                          uint32_t **out_pixels,
++                          uint64_t *out_bytes)
++{
++   struct nvk_sexos_surface *surf = (struct nvk_sexos_surface *)user;
++   if (surf && surf->caller_surface_id != 0) {
++      *out_surface_id = (uint32_t)surf->caller_surface_id;
++      if (*out_w == 0) *out_w = 1920;
++      if (*out_h == 0) *out_h = 1080;
++      *out_pixels = NULL;
++      *out_bytes = (uint64_t)(*out_w) * (uint64_t)(*out_h) * 4u;
++      return true;
++   }
++   (void)title;
++   return false;
++}
++
 +/* VK_SEXOS_surface bridge called by sexos_vulkan_api.c trampolines. */
 +VkResult
 +sexos_wsi_create_surface(VkInstance _instance,
@@ -413,12 +461,134 @@ index 1111111..2222222 100644
 +                         const VkAllocationCallbacks *pAllocator,
 +                         VkSurfaceKHR *pSurface)
 +{
-+   VkHeadlessSurfaceCreateInfoEXT headless = {
-+      .sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT,
-+      .pNext = pCreateInfo,
-+      .flags = 0,
++   VK_FROM_HANDLE(vk_instance, instance, _instance);
++   const struct {
++      VkStructureType sType;
++      const void *pNext;
++      uint32_t flags;
++      uint64_t surface_id;
++   } *ci = pCreateInfo;
++
++   struct nvk_sexos_surface *surf = vk_zalloc2(
++      &instance->alloc, pAllocator, sizeof(*surf), 8,
++      VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
++   if (!surf)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   vk_object_base_init(NULL, &surf->base, VK_OBJECT_TYPE_SURFACE_KHR);
++   surf->caller_surface_id = ci ? ci->surface_id : 0;
++   struct sexos_nvk_wsi_ops ops = {
++      .open_window = (surf->caller_surface_id != 0) ? sexos_caller_surface_open : NULL,
++      .user = surf,
 +   };
-+   return vk_common_CreateHeadlessSurfaceEXT(_instance, &headless, pAllocator, pSurface);
++   if (sexos_nvk_wsi_open_surface("SexOS Vulkan", &ops, &surf->wsi) != SEXOS_SWAPCHAIN_OK) {
++      vk_free2(&instance->alloc, pAllocator, surf);
++      return VK_ERROR_SURFACE_LOST_KHR;
++   }
++   *pSurface = (VkSurfaceKHR)(uintptr_t)surf;
++   return VK_SUCCESS;
++}
++
++void
++sexos_wsi_destroy_surface(VkInstance _instance,
++                          VkSurfaceKHR _surface,
++                          const VkAllocationCallbacks *pAllocator)
++{
++   VK_FROM_HANDLE(vk_instance, instance, _instance);
++   struct nvk_sexos_surface *surf = (struct nvk_sexos_surface *)(uintptr_t)_surface;
++   if (!surf)
++      return;
++   sexos_nvk_wsi_close_surface(&surf->wsi);
++   vk_object_base_finish(&surf->base);
++   vk_free2(&instance->alloc, pAllocator, surf);
++}
++
++VkResult
++sexos_wsi_create_swapchain(VkDevice _device,
++                           const VkSwapchainCreateInfoKHR *pCreateInfo,
++                           const VkAllocationCallbacks *pAllocator,
++                           VkSwapchainKHR *pSwapchain)
++{
++   VK_FROM_HANDLE(vk_device, device, _device);
++   struct nvk_sexos_surface *surf = (struct nvk_sexos_surface *)(uintptr_t)pCreateInfo->surface;
++   if (!surf)
++      return VK_ERROR_SURFACE_LOST_KHR;
++   struct nvk_sexos_swapchain *sc = vk_zalloc2(
++      &device->alloc, pAllocator, sizeof(*sc), 8,
++      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   if (!sc)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   vk_object_base_init(device, &sc->base, VK_OBJECT_TYPE_SWAPCHAIN_KHR);
++   sc->surface = surf;
++   enum sexos_present_mode mode = SEXOS_PRESENT_FIFO;
++   if (pCreateInfo->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR)
++      mode = SEXOS_PRESENT_IMMEDIATE;
++   else if (pCreateInfo->presentMode == VK_PRESENT_MODE_MAILBOX_KHR)
++      mode = SEXOS_PRESENT_MAILBOX;
++   enum sexos_swapchain_format fmt = SEXOS_SWAPCHAIN_FORMAT_B8G8R8A8_UNORM;
++   if (pCreateInfo->imageFormat == VK_FORMAT_B8G8R8A8_SRGB ||
++       pCreateInfo->imageFormat == VK_FORMAT_R8G8B8A8_SRGB)
++      fmt = SEXOS_SWAPCHAIN_FORMAT_B8G8R8A8_SRGB;
++   uint8_t img_count = (uint8_t)(pCreateInfo->minImageCount < 2 ? 2 :
++      (pCreateInfo->minImageCount > SEXOS_SWAPCHAIN_MAX_IMAGES ? SEXOS_SWAPCHAIN_MAX_IMAGES : pCreateInfo->minImageCount));
++   if (sexos_nvk_wsi_create_swapchain(&surf->wsi, mode, fmt, img_count, &sc->wsi_sc) != SEXOS_SWAPCHAIN_OK) {
++      vk_object_base_finish(&sc->base);
++      vk_free2(&device->alloc, pAllocator, sc);
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++   *pSwapchain = (VkSwapchainKHR)(uintptr_t)sc;
++   return VK_SUCCESS;
++}
++
++VkResult
++sexos_wsi_acquire_next_image(VkDevice _device,
++                             const VkAcquireNextImageInfoKHR *pAcquireInfo,
++                             uint32_t *pImageIndex)
++{
++   (void)_device;
++   struct nvk_sexos_swapchain *sc = (struct nvk_sexos_swapchain *)(uintptr_t)pAcquireInfo->swapchain;
++   uint8_t idx = 0;
++   uint32_t *px = NULL;
++   uint32_t stride = 0;
++   if (!sc || sexos_nvk_wsi_acquire(&sc->wsi_sc, &idx, &px, &stride) != SEXOS_SWAPCHAIN_OK)
++      return VK_ERROR_OUT_OF_DATE_KHR;
++   *pImageIndex = idx;
++   return VK_SUCCESS;
++}
++
++VkResult
++sexos_wsi_queue_present(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
++{
++   (void)_queue;
++   for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
++      struct nvk_sexos_swapchain *sc =
++         (struct nvk_sexos_swapchain *)(uintptr_t)pPresentInfo->pSwapchains[i];
++      struct sexos_present_token tok = {0};
++      enum sexos_swapchain_status st = sc
++         ? sexos_nvk_wsi_present(&sc->wsi_sc, (uint8_t)pPresentInfo->pImageIndices[i],
++                                 SEXOS_PRESENT_FLAG_DIRECT_SCANOUT, &tok)
++         : SEXOS_SWAPCHAIN_ERR_TRANSPORT;
++      VkResult r = (st == SEXOS_SWAPCHAIN_OK) ? VK_SUCCESS : VK_ERROR_OUT_OF_DATE_KHR;
++      if (pPresentInfo->pResults)
++         pPresentInfo->pResults[i] = r;
++      if (r != VK_SUCCESS)
++         return r;
++   }
++   return VK_SUCCESS;
++}
++
++void
++sexos_wsi_destroy_swapchain(VkDevice _device,
++                            VkSwapchainKHR _swapchain,
++                            const VkAllocationCallbacks *pAllocator)
++{
++   VK_FROM_HANDLE(vk_device, device, _device);
++   struct nvk_sexos_swapchain *sc = (struct nvk_sexos_swapchain *)(uintptr_t)_swapchain;
++   if (!sc)
++      return;
++   sexos_nvk_wsi_destroy_swapchain(&sc->wsi_sc);
++   vk_object_base_finish(&sc->base);
++   vk_free2(&device->alloc, pAllocator, sc);
 +}
 +
 +VkBool32
@@ -426,8 +596,7 @@ index 1111111..2222222 100644
 +                                   uint32_t queueFamilyIndex)
 +{
 +   (void)physicalDevice;
-+   (void)queueFamilyIndex;
-+   return VK_TRUE;
++   return (queueFamilyIndex == 0) ? VK_TRUE : VK_FALSE;
 +}
 +#endif
 +

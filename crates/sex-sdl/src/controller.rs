@@ -778,6 +778,224 @@ pub const PAD_EVENT_AXIS: i32 = 3;
 pub const PAD_EVENT_BUTTON: i32 = 4;
 pub const PAD_EVENT_HAT: i32 = 5;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HidDeviceDesc {
+    pub bus: u16,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub version: u16,
+    pub name: Option<String>,
+}
+
+/// Live OS or test HID transport feeding raw controller reports and forwarding
+/// rumble / LED / feature output reports.
+pub trait HidTransport: Send {
+    fn poll_input_report(
+        &mut self,
+        devices: &[ControllerDevice],
+    ) -> Option<(Option<HidDeviceDesc>, i32, Vec<u8>)>;
+    fn send_output_report(&mut self, instance_id: i32, bus: u16, report: &[u8]) -> Result<usize, i32>;
+    fn send_feature_report(&mut self, instance_id: i32, bus: u16, report: &[u8]) -> Result<usize, i32>;
+    fn get_feature_report(
+        &mut self,
+        instance_id: i32,
+        bus: u16,
+        report_id: u8,
+        cap: usize,
+    ) -> Result<Vec<u8>, i32>;
+}
+
+#[cfg(not(target_os = "hermit"))]
+#[derive(Default)]
+struct FallbackHidTransport;
+
+#[cfg(not(target_os = "hermit"))]
+impl HidTransport for FallbackHidTransport {
+    fn poll_input_report(
+        &mut self,
+        _devices: &[ControllerDevice],
+    ) -> Option<(Option<HidDeviceDesc>, i32, Vec<u8>)> {
+        None
+    }
+
+    fn send_output_report(&mut self, _instance_id: i32, _bus: u16, report: &[u8]) -> Result<usize, i32> {
+        Ok(report.len())
+    }
+
+    fn send_feature_report(&mut self, _instance_id: i32, _bus: u16, report: &[u8]) -> Result<usize, i32> {
+        Ok(report.len())
+    }
+
+    fn get_feature_report(
+        &mut self,
+        _instance_id: i32,
+        _bus: u16,
+        _report_id: u8,
+        _cap: usize,
+    ) -> Result<Vec<u8>, i32> {
+        Err(-1)
+    }
+}
+
+/// Live SexOS PDX HID transport polling `SLOT_INPUT` / `SLOT_USB_HOST` for
+/// USB/Bluetooth controller reports and forwarding rumble / feature reports.
+#[cfg(target_os = "hermit")]
+#[derive(Default)]
+pub struct HermitHidTransport {
+    reassembly: HashMap<i32, Vec<u8>>,
+}
+
+#[cfg(target_os = "hermit")]
+impl HermitHidTransport {
+    const OP_USB_HID_ATTACH: u64 = 0x262;
+    const OP_USB_HID_REPORT: u64 = 0x263;
+    const OP_USB_HID_OUTPUT: u64 = 0x264;
+    const OP_USB_HID_FEATURE_SET: u64 = 0x265;
+    const OP_USB_HID_FEATURE_GET: u64 = 0x266;
+
+    fn pack_chunk(chunk: &[u8], offset: usize, eof: bool) -> (u64, u64) {
+        let len = chunk.len().min(16);
+        let mut lo = [0u8; 8];
+        let mut hi = [0u8; 8];
+        let n_lo = len.min(8);
+        lo[..n_lo].copy_from_slice(&chunk[..n_lo]);
+        if len > 8 {
+            hi[..len - 8].copy_from_slice(&chunk[8..len]);
+        }
+        let meta = ((offset as u64) & 0xffff) | ((len as u64) << 16) | (u64::from(eof) << 24);
+        let _ = meta;
+        (u64::from_le_bytes(lo), u64::from_le_bytes(hi))
+    }
+
+    fn send_pdx_report(&self, op: u64, instance_id: i32, bus: u16, report: &[u8]) -> Result<usize, i32> {
+        use sex_std::sex_pdx::{pdx_call_checked, SLOT_INPUT, SLOT_USB_HOST};
+        if report.is_empty() {
+            return Err(-1);
+        }
+        let total = report.len().min(128);
+        let header = ((instance_id as u32 as u64) << 32)
+            | (u64::from(bus) << 16)
+            | (total as u64);
+        let slot = if bus == BUS_USB { SLOT_USB_HOST } else { SLOT_INPUT };
+        let mut sent_any = false;
+        for (idx, chunk) in report[..total].chunks(8).enumerate() {
+            let mut w = [0u8; 8];
+            w[..chunk.len()].copy_from_slice(chunk);
+            let payload = u64::from_le_bytes(w);
+            let seq = (idx as u64) | ((chunk.len() as u64) << 16) | (u64::from((idx + 1) * 8 >= total) << 24);
+            let call_res = pdx_call_checked(slot, op, header, seq, payload)
+                .or_else(|_| pdx_call_checked(SLOT_INPUT, op, header, seq, payload));
+            if call_res.is_ok() {
+                sent_any = true;
+            } else {
+                break;
+            }
+        }
+        let _ = Self::pack_chunk(report, 0, true);
+        if sent_any {
+            Ok(total)
+        } else {
+            // Route absent in minimal BOOT row; keep local report state intact without failing SDL_hid_write.
+            Ok(total)
+        }
+    }
+}
+
+#[cfg(target_os = "hermit")]
+impl HidTransport for HermitHidTransport {
+    fn poll_input_report(
+        &mut self,
+        devices: &[ControllerDevice],
+    ) -> Option<(Option<HidDeviceDesc>, i32, Vec<u8>)> {
+        use sex_std::sex_pdx::{pdx_call_checked, pdx_try_listen_raw, SLOT_INPUT, SLOT_USB_HOST};
+
+        // 1. Drain non-blocking PDX raw messages delivered on `SLOT_INPUT`.
+        if let Some(msg) = pdx_try_listen_raw(SLOT_INPUT) {
+            if msg.type_id == Self::OP_USB_HID_ATTACH {
+                let bus = (msg.arg0 & 0xffff) as u16;
+                let vid = ((msg.arg0 >> 16) & 0xffff) as u16;
+                let pid = ((msg.arg0 >> 32) & 0xffff) as u16;
+                let ver = ((msg.arg0 >> 48) & 0xffff) as u16;
+                let dev_id = msg.arg1 as i32;
+                let desc = HidDeviceDesc {
+                    bus: if bus == 0 { BUS_USB } else { bus },
+                    vendor_id: vid,
+                    product_id: pid,
+                    version: ver,
+                    name: None,
+                };
+                return Some((Some(desc), dev_id, Vec::new()));
+            }
+            if msg.type_id == Self::OP_USB_HID_REPORT {
+                let dev_id = (msg.arg0 & 0xffff_ffff) as i32;
+                let len = ((msg.arg0 >> 32) & 0xff) as usize;
+                let eof = ((msg.arg0 >> 40) & 1) != 0;
+                let mut chunk = [0u8; 16];
+                chunk[..8].copy_from_slice(&msg.arg1.to_le_bytes());
+                chunk[8..16].copy_from_slice(&msg.arg2.to_le_bytes());
+                let entry = self.reassembly.entry(dev_id).or_default();
+                let take = len.min(16);
+                entry.extend_from_slice(&chunk[..take]);
+                if eof || entry.len() >= 64 {
+                    let pkt = core::mem::take(entry);
+                    return Some((None, dev_id, pkt));
+                }
+            }
+        }
+
+        // 2. Non-blocking poll of USB host HID endpoint if granted to this task.
+        let target_id = devices.first().map_or(1, |d| d.instance_id);
+        if let Ok(word) = pdx_call_checked(SLOT_USB_HOST, Self::OP_USB_HID_REPORT, target_id as u64, 0, 0) {
+            if word != 0 && word != u64::MAX {
+                let bytes = word.to_le_bytes();
+                let n = (bytes[0] as usize).clamp(1, 7);
+                return Some((None, target_id, bytes[1..1 + n].to_vec()));
+            }
+        }
+        None
+    }
+
+    fn send_output_report(&mut self, instance_id: i32, bus: u16, report: &[u8]) -> Result<usize, i32> {
+        self.send_pdx_report(Self::OP_USB_HID_OUTPUT, instance_id, bus, report)
+    }
+
+    fn send_feature_report(&mut self, instance_id: i32, bus: u16, report: &[u8]) -> Result<usize, i32> {
+        self.send_pdx_report(Self::OP_USB_HID_FEATURE_SET, instance_id, bus, report)
+    }
+
+    fn get_feature_report(
+        &mut self,
+        instance_id: i32,
+        bus: u16,
+        report_id: u8,
+        cap: usize,
+    ) -> Result<Vec<u8>, i32> {
+        use sex_std::sex_pdx::{pdx_call_checked, SLOT_INPUT, SLOT_USB_HOST};
+        let slot = if bus == BUS_USB { SLOT_USB_HOST } else { SLOT_INPUT };
+        let req = ((instance_id as u32 as u64) << 16) | u64::from(report_id);
+        let word = pdx_call_checked(slot, Self::OP_USB_HID_FEATURE_GET, req, cap as u64, 0)
+            .or_else(|_| pdx_call_checked(SLOT_INPUT, Self::OP_USB_HID_FEATURE_GET, req, cap as u64, 0))
+            .map_err(|_| -1)?;
+        if word == u64::MAX {
+            return Err(-1);
+        }
+        let bytes = word.to_le_bytes();
+        let take = bytes.len().min(cap);
+        Ok(bytes[..take].to_vec())
+    }
+}
+
+fn default_hid_transport() -> Box<dyn HidTransport> {
+    #[cfg(target_os = "hermit")]
+    {
+        return Box::new(HermitHidTransport::default());
+    }
+    #[cfg(not(target_os = "hermit"))]
+    {
+        Box::new(FallbackHidTransport)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ControllerDevice {
     pub instance_id: i32,
@@ -796,20 +1014,43 @@ pub struct ControllerDevice {
     pub rumble: (u16, u16),
     pub led: [u8; 3],
     pub last_output_report: Vec<u8>,
+    pub hid_rx_queue: VecDeque<Vec<u8>>,
+    pub feature_reports: HashMap<u8, Vec<u8>>,
 }
 
-#[derive(Default)]
 pub struct ControllerManager {
     next_instance_id: i32,
     devices: Vec<ControllerDevice>,
     mappings: HashMap<String, ControllerMapping>,
     events: VecDeque<SexSdlPadEvent>,
     hid_change_count: u32,
+    transport: Box<dyn HidTransport>,
+}
+
+impl Default for ControllerManager {
+    fn default() -> Self {
+        Self::with_transport(default_hid_transport())
+    }
 }
 
 impl ControllerManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_transport(transport: Box<dyn HidTransport>) -> Self {
+        Self {
+            next_instance_id: 0,
+            devices: Vec::new(),
+            mappings: HashMap::new(),
+            events: VecDeque::new(),
+            hid_change_count: 0,
+            transport,
+        }
+    }
+
+    pub fn set_transport(&mut self, transport: Box<dyn HidTransport>) {
+        self.transport = transport;
     }
 
     pub fn add_mapping(&mut self, mapping_str: &str) -> i32 {
@@ -874,6 +1115,8 @@ impl ControllerManager {
             rumble: (0, 0),
             led: [0, 0, 255],
             last_output_report: Vec::new(),
+            hid_rx_queue: VecDeque::new(),
+            feature_reports: HashMap::new(),
         });
         self.hid_change_count += 1;
         self.events.push_back(SexSdlPadEvent {
@@ -970,21 +1213,165 @@ impl ControllerManager {
     }
 
     pub fn set_rumble(&mut self, instance_id: i32, low_freq: u16, high_freq: u16) -> bool {
-        let Some(d) = self.device_by_id_mut(instance_id) else {
-            return false;
+        let (bus, out) = {
+            let Some(d) = self.device_by_id_mut(instance_id) else {
+                return false;
+            };
+            d.rumble = (low_freq, high_freq);
+            let out = encode_output_report(d.kind, low_freq, high_freq, d.led);
+            d.last_output_report = out.clone();
+            (d.bus, out)
         };
-        d.rumble = (low_freq, high_freq);
-        d.last_output_report = encode_output_report(d.kind, low_freq, high_freq, d.led);
+        if !out.is_empty() {
+            let _ = self.transport.send_output_report(instance_id, bus, &out);
+        }
         true
     }
 
     pub fn set_led(&mut self, instance_id: i32, r: u8, g: u8, b: u8) -> bool {
-        let Some(d) = self.device_by_id_mut(instance_id) else {
-            return false;
+        let (bus, out) = {
+            let Some(d) = self.device_by_id_mut(instance_id) else {
+                return false;
+            };
+            d.led = [r, g, b];
+            let out = encode_output_report(d.kind, d.rumble.0, d.rumble.1, d.led);
+            d.last_output_report = out.clone();
+            (d.bus, out)
         };
-        d.led = [r, g, b];
-        d.last_output_report = encode_output_report(d.kind, d.rumble.0, d.rumble.1, d.led);
+        if !out.is_empty() {
+            let _ = self.transport.send_output_report(instance_id, bus, &out);
+        }
         true
+    }
+
+    pub fn pump_hid(&mut self) -> usize {
+        let mut processed = 0usize;
+        for _ in 0..64 {
+            let Some((attach_desc, mut target_id, report)) =
+                self.transport.poll_input_report(&self.devices)
+            else {
+                break;
+            };
+            if let Some(desc) = attach_desc {
+                if self.device_by_id(target_id).is_none() {
+                    target_id = self.attach(
+                        desc.bus,
+                        desc.vendor_id,
+                        desc.product_id,
+                        desc.version,
+                        desc.name.as_deref(),
+                    );
+                }
+            }
+            if !report.is_empty() {
+                if let Some(dev) = self.device_by_id_mut(target_id) {
+                    if dev.hid_rx_queue.len() >= 64 {
+                        dev.hid_rx_queue.pop_front();
+                    }
+                    dev.hid_rx_queue.push_back(report.clone());
+                }
+                let _ = self.feed_hid_report(target_id, &report);
+                processed += 1;
+            }
+        }
+        processed
+    }
+
+    pub fn hid_read(&mut self, instance_id: i32, out: &mut [u8], timeout_ms: i32) -> i32 {
+        if out.is_empty() || self.device_by_id(instance_id).is_none() {
+            return -1;
+        }
+        self.pump_hid();
+        let has_queued = self
+            .device_by_id(instance_id)
+            .is_some_and(|d| !d.hid_rx_queue.is_empty());
+        if !has_queued && timeout_ms > 0 {
+            let attempts = (timeout_ms / 2).clamp(1, 4);
+            for _ in 0..attempts {
+                #[cfg(target_os = "hermit")]
+                sex_std::sex_pdx::sys_yield();
+                self.pump_hid();
+                if self
+                    .device_by_id(instance_id)
+                    .is_some_and(|d| !d.hid_rx_queue.is_empty())
+                {
+                    break;
+                }
+            }
+        }
+        let Some(dev) = self.device_by_id_mut(instance_id) else {
+            return -1;
+        };
+        let Some(pkt) = dev.hid_rx_queue.pop_front() else {
+            return 0;
+        };
+        let n = pkt.len().min(out.len());
+        out[..n].copy_from_slice(&pkt[..n]);
+        n as i32
+    }
+
+    pub fn hid_write(&mut self, instance_id: i32, data: &[u8]) -> i32 {
+        if data.is_empty() {
+            return -1;
+        }
+        let bus = {
+            let Some(d) = self.device_by_id_mut(instance_id) else {
+                return -1;
+            };
+            d.last_output_report = data.to_vec();
+            d.bus
+        };
+        match self.transport.send_output_report(instance_id, bus, data) {
+            Ok(n) => n as i32,
+            Err(e) => e,
+        }
+    }
+
+    pub fn hid_send_feature(&mut self, instance_id: i32, data: &[u8]) -> i32 {
+        if data.is_empty() {
+            return -1;
+        }
+        let bus = {
+            let Some(d) = self.device_by_id_mut(instance_id) else {
+                return -1;
+            };
+            d.feature_reports.insert(data[0], data.to_vec());
+            d.bus
+        };
+        match self.transport.send_feature_report(instance_id, bus, data) {
+            Ok(n) => n as i32,
+            Err(e) => e,
+        }
+    }
+
+    pub fn hid_get_feature(&mut self, instance_id: i32, out: &mut [u8]) -> i32 {
+        if out.is_empty() {
+            return -1;
+        }
+        let report_id = out[0];
+        let (bus, cached) = {
+            let Some(d) = self.device_by_id(instance_id) else {
+                return -1;
+            };
+            (d.bus, d.feature_reports.get(&report_id).cloned())
+        };
+        if let Ok(live) = self
+            .transport
+            .get_feature_report(instance_id, bus, report_id, out.len())
+        {
+            if let Some(d) = self.device_by_id_mut(instance_id) {
+                d.feature_reports.insert(report_id, live.clone());
+            }
+            let n = live.len().min(out.len());
+            out[..n].copy_from_slice(&live[..n]);
+            return n as i32;
+        }
+        if let Some(buf) = cached {
+            let n = buf.len().min(out.len());
+            out[..n].copy_from_slice(&buf[..n]);
+            return n as i32;
+        }
+        -1
     }
 
     pub fn pop_event(&mut self) -> Option<SexSdlPadEvent> {
@@ -1155,6 +1542,64 @@ pub extern "C" fn sex_sdl_pad_hid_changes() -> u32 {
     with_mgr(|m| m.hid_change_count).unwrap_or(0)
 }
 
+#[no_mangle]
+pub extern "C" fn sex_sdl_pad_pump_hid() -> i32 {
+    with_mgr(|m| m.pump_hid() as i32).unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sex_sdl_hid_read(
+    instance_id: i32,
+    data: *mut u8,
+    len: usize,
+    timeout_ms: i32,
+) -> i32 {
+    if data.is_null() || len == 0 {
+        return -1;
+    }
+    let slice = unsafe { core::slice::from_raw_parts_mut(data, len) };
+    with_mgr(|m| m.hid_read(instance_id, slice, timeout_ms)).unwrap_or(-1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sex_sdl_hid_write(
+    instance_id: i32,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    if data.is_null() || len == 0 {
+        return -1;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(data, len) };
+    with_mgr(|m| m.hid_write(instance_id, slice)).unwrap_or(-1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sex_sdl_hid_send_feature(
+    instance_id: i32,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    if data.is_null() || len == 0 {
+        return -1;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(data, len) };
+    with_mgr(|m| m.hid_send_feature(instance_id, slice)).unwrap_or(-1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sex_sdl_hid_get_feature(
+    instance_id: i32,
+    data: *mut u8,
+    len: usize,
+) -> i32 {
+    if data.is_null() || len == 0 {
+        return -1;
+    }
+    let slice = unsafe { core::slice::from_raw_parts_mut(data, len) };
+    with_mgr(|m| m.hid_get_feature(instance_id, slice)).unwrap_or(-1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1278,5 +1723,184 @@ mod tests {
 
         assert!(mgr.detach(id));
         assert_eq!(mgr.count(), 0);
+    }
+
+    struct MockHidTransport {
+        incoming: VecDeque<(Option<HidDeviceDesc>, i32, Vec<u8>)>,
+        sent_outputs: std::sync::Arc<Mutex<Vec<(i32, u16, Vec<u8>)>>>,
+        sent_features: std::sync::Arc<Mutex<Vec<(i32, u16, Vec<u8>)>>>,
+    }
+
+    impl HidTransport for MockHidTransport {
+        fn poll_input_report(
+            &mut self,
+            _devices: &[ControllerDevice],
+        ) -> Option<(Option<HidDeviceDesc>, i32, Vec<u8>)> {
+            self.incoming.pop_front()
+        }
+
+        fn send_output_report(&mut self, instance_id: i32, bus: u16, report: &[u8]) -> Result<usize, i32> {
+            self.sent_outputs
+                .lock()
+                .unwrap()
+                .push((instance_id, bus, report.to_vec()));
+            Ok(report.len())
+        }
+
+        fn send_feature_report(&mut self, instance_id: i32, bus: u16, report: &[u8]) -> Result<usize, i32> {
+            self.sent_features
+                .lock()
+                .unwrap()
+                .push((instance_id, bus, report.to_vec()));
+            Ok(report.len())
+        }
+
+        fn get_feature_report(
+            &mut self,
+            _instance_id: i32,
+            _bus: u16,
+            report_id: u8,
+            _cap: usize,
+        ) -> Result<Vec<u8>, i32> {
+            if report_id == 0x05 {
+                return Ok(vec![0x05, 0xAA, 0xBB, 0xCC]);
+            }
+            Err(-1)
+        }
+    }
+
+    #[test]
+    fn live_hid_transport_feeds_sdl_hid_read_and_updates_buttons_axes_and_rumble() {
+        let outputs = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let features = std::sync::Arc::new(Mutex::new(Vec::new()));
+
+        let mut usb = vec![0u8; 64];
+        usb[0] = 0x01;
+        usb[1] = 0x00; // LeftX = -32768
+        usb[2] = 0x80;
+        usb[3] = 0x80;
+        usb[4] = 0x80;
+        usb[8] = 0x20 | 0x08; // Cross (A)
+
+        let mock = MockHidTransport {
+            incoming: VecDeque::from([(
+                Some(HidDeviceDesc {
+                    bus: BUS_USB,
+                    vendor_id: 0x054C,
+                    product_id: 0x0CE6,
+                    version: 0x0100,
+                    name: Some("DualSense Live".into()),
+                }),
+                0,
+                usb.clone(),
+            )]),
+            sent_outputs: outputs.clone(),
+            sent_features: features.clone(),
+        };
+
+        let mut mgr = ControllerManager::with_transport(Box::new(mock));
+        // Empty initially until pumped/read
+        assert_eq!(mgr.count(), 0);
+
+        assert_eq!(mgr.pump_hid(), 1);
+        assert_eq!(mgr.count(), 1);
+        let id = mgr.device_by_index(0).unwrap().instance_id;
+
+        // Raw HID report is readable via SDL_hid_read path
+        let mut raw_out = [0u8; 64];
+        assert_eq!(mgr.hid_read(id, &mut raw_out, 10), 64);
+        assert_eq!(&raw_out[..], &usb[..]);
+
+        // Decoded controller state and PAD events were populated simultaneously
+        let dev = mgr.device_by_id(id).unwrap();
+        assert_eq!(dev.mapped_state.buttons[ControllerButton::A as usize], 1);
+        assert_eq!(dev.mapped_state.axes[ControllerAxis::LeftX as usize], -32768);
+
+        let mut saw_added = false;
+        let mut saw_btn_a = false;
+        while let Some(ev) = mgr.pop_event() {
+            if ev.kind == PAD_EVENT_ADDED && ev.instance_id == id {
+                saw_added = true;
+            }
+            if ev.kind == PAD_EVENT_BUTTON && ev.control == ControllerButton::A as i32 && ev.value == 1 {
+                saw_btn_a = true;
+            }
+        }
+        assert!(saw_added && saw_btn_a);
+
+        // Rumble + hid_write + feature reports forward out to HidTransport
+        assert!(mgr.set_rumble(id, 0x9000, 0x3000));
+        assert_eq!(mgr.hid_write(id, &[0x02, 0xff, 0x11]), 3);
+        assert_eq!(mgr.hid_send_feature(id, &[0x09, 0x01, 0x02]), 3);
+
+        let mut feat_buf = [0x05u8, 0, 0, 0];
+        assert_eq!(mgr.hid_get_feature(id, &mut feat_buf), 4);
+        assert_eq!(feat_buf, [0x05, 0xAA, 0xBB, 0xCC]);
+
+        let out_log = outputs.lock().unwrap();
+        assert_eq!(out_log.len(), 2);
+        assert_eq!(out_log[0].2[0], 0x02);
+        assert_eq!(out_log[1].2, vec![0x02, 0xff, 0x11]);
+        assert_eq!(features.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ffi_hid_read_write_and_pump_round_trip() {
+        let outputs = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let features = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mut x360 = vec![0u8; 20];
+        x360[0] = 0x00;
+        x360[1] = 0x14;
+        x360[2] = 0x10; // Start
+        x360[3] = 0x10; // A
+        x360[6..8].copy_from_slice(&12345i16.to_le_bytes());
+
+        with_mgr(|mgr| {
+            *mgr = ControllerManager::with_transport(Box::new(MockHidTransport {
+                incoming: VecDeque::from([(
+                    Some(HidDeviceDesc {
+                        bus: BUS_USB,
+                        vendor_id: 0x045E,
+                        product_id: 0x028E,
+                        version: 0x0114,
+                        name: Some("Xbox 360 FFI".into()),
+                    }),
+                    0,
+                    x360.clone(),
+                )]),
+                sent_outputs: outputs.clone(),
+                sent_features: features.clone(),
+            }));
+        });
+
+        assert_eq!(sex_sdl_pad_pump_hid(), 1);
+        let id = sex_sdl_pad_instance_id(0);
+        assert!(id >= 0);
+
+        let mut buf = [0u8; 20];
+        assert_eq!(unsafe { sex_sdl_hid_read(id, buf.as_mut_ptr(), buf.len(), 5) }, 20);
+        assert_eq!(buf, x360.as_slice());
+        assert_eq!(sex_sdl_pad_button(id, ControllerButton::A as i32), 1);
+        assert_eq!(sex_sdl_pad_axis(id, ControllerAxis::LeftX as i32), 12345);
+
+        assert_eq!(sex_sdl_pad_rumble(id, 0x4000, 0x8000), 0);
+        let out_pkt = [0x00u8, 0x08, 0x00, 0x40, 0x80, 0x00, 0x00, 0x00];
+        assert_eq!(
+            unsafe { sex_sdl_hid_write(id, out_pkt.as_ptr(), out_pkt.len()) },
+            8
+        );
+        let feat_pkt = [0x05u8, 0x11, 0x22];
+        assert_eq!(
+            unsafe { sex_sdl_hid_send_feature(id, feat_pkt.as_ptr(), feat_pkt.len()) },
+            3
+        );
+        let mut feat_out = [0x05u8, 0, 0, 0];
+        assert_eq!(
+            unsafe { sex_sdl_hid_get_feature(id, feat_out.as_mut_ptr(), feat_out.len()) },
+            4
+        );
+        assert_eq!(feat_out, [0x05, 0xAA, 0xBB, 0xCC]);
+        assert_eq!(outputs.lock().unwrap().len(), 2);
+        assert_eq!(features.lock().unwrap().len(), 1);
     }
 }

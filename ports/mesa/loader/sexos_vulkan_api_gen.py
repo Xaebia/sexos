@@ -693,6 +693,12 @@ struct vk_object_base { struct vk_device *device; };
             hits = check_forbidden_opcodes(o_file.read_bytes())
             assert not hits, f'forbidden WRPKRU/XRSTOR opcode found in compiled dispatcher: {hits}'
 
+    patch_path = Path(__file__).resolve().parent.parent / 'patches' / 'sexos-nvk-full.patch'
+    patch_text = patch_path.read_text(encoding='utf-8')
+    assert 'vk_common_CreateHeadlessSurfaceEXT' not in patch_text, 'headless surface stub must not remain in nvk_wsi.c'
+    assert 'sexos_nvk_wsi_open_surface' in patch_text, 'nvk_wsi.c must wire sexos_nvk_wsi_open_surface'
+    assert 'sexos_nvk_wsi_present' in patch_text, 'nvk_wsi.c must wire sexos_nvk_wsi_present'
+
     print(
         f'sexos_vulkan_api_gen.py self-test PASS: '
         f'{len(DXVK_REQUIRED_INSTANCE_EXTENSIONS)} instance exts, '

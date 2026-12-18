@@ -372,6 +372,7 @@ int SDL_JoystickEventState(int state)
 void SDL_JoystickUpdate(void)
 {
     struct sex_sdl_pad_event pe;
+    sex_sdl_pad_pump_hid();
     while (sex_sdl_pad_poll_event(&pe)) {
         SDL_Event ev;
         if (g_joy_event_state != SDL_ENABLE) {
@@ -721,12 +722,17 @@ SDL_hid_device *SDL_hid_open_path(const char *path, int bExclusive)
 
 int SDL_hid_write(SDL_hid_device *dev, const unsigned char *data, size_t length)
 {
-    return (dev && data) ? (int)length : -1;
+    if (!dev || !data || length == 0) {
+        return -1;
+    }
+    return sex_sdl_hid_write(dev->instance_id, data, length);
 }
 int SDL_hid_read_timeout(SDL_hid_device *dev, unsigned char *data, size_t length, int milliseconds)
 {
-    (void)milliseconds;
-    return (dev && data && length > 0) ? 0 : -1;
+    if (!dev || !data || length == 0) {
+        return -1;
+    }
+    return sex_sdl_hid_read(dev->instance_id, data, length, dev->nonblocking ? 0 : milliseconds);
 }
 int SDL_hid_read(SDL_hid_device *dev, unsigned char *data, size_t length)
 {
@@ -740,12 +746,17 @@ int SDL_hid_set_nonblocking(SDL_hid_device *dev, int nonblock)
 }
 int SDL_hid_send_feature_report(SDL_hid_device *dev, const unsigned char *data, size_t length)
 {
-    return (dev && data) ? (int)length : -1;
+    if (!dev || !data || length == 0) {
+        return -1;
+    }
+    return sex_sdl_hid_send_feature(dev->instance_id, data, length);
 }
 int SDL_hid_get_feature_report(SDL_hid_device *dev, unsigned char *data, size_t length)
 {
-    (void)dev; (void)data; (void)length;
-    return -1;
+    if (!dev || !data || length == 0) {
+        return -1;
+    }
+    return sex_sdl_hid_get_feature(dev->instance_id, data, length);
 }
 void SDL_hid_close(SDL_hid_device *dev) { SDL_free(dev); }
 int SDL_hid_get_manufacturer_string(SDL_hid_device *dev, wchar_t *string, size_t maxlen)
