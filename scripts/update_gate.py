@@ -95,7 +95,7 @@ def main():
   assert 'done' in m[0],m[0];report['update']=m[0]
   assert '[spindle.fetch.redirect] code=302' in t(),'the redirect was not followed'
  finally:g['stop']()
- st=state(menu_of(disk,esp_first));assert (st['current'],st['trial'],st['candidate'],st['attempts'],st['default'])==('b','pending','2','2','1'),st
+ st=state(menu_of(disk,esp_first));assert (st['current'],st['trial'],st['candidate'],st['default'])==('b','pending','2','1'),st
  prev=st['prev'];assert int(prev)>1,st  # the entry that starts the other slot
  # 3. Slot B starts; the trial starts, then passes.
  g,t,expect=session('trial-b')

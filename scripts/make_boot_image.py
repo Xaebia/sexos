@@ -31,11 +31,9 @@ NV_ISO_PACK='boot:///firmware/NVGSP.PAK'
 NV_ESP_PACK='boot:///EFI/SEXOS/NVGSP.PAK'
 def installed_cfg(text,wifi,sof=True,fonts=True):
  """The ISO's limine.cfg as an installed system boots it: no install image, no Wi-Fi or SOF
- line without its pack, no stale slot-state header, and the NVIDIA entry's firmware read from the ESP."""
+ line without its pack, and the NVIDIA entry's firmware read from the ESP."""
  out=[]
  for l in text.splitlines(True):
-  s=l.lstrip()
-  if s.startswith('# sexos-state ') or s.startswith('DEFAULT_ENTRY='):continue
   if 'boot:///boot.img' in l or (not wifi and 'boot:///firmware/wifi.pack' in l) or (not sof and 'boot:///firmware/sof.pack' in l) or (not fonts and 'boot:///firmware/fonts.pack' in l):continue
   out.append(l.replace(NV_ISO_PACK,NV_ESP_PACK))
  return ''.join(out)

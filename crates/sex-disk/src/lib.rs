@@ -38,11 +38,6 @@ pub enum Error {
     Pending,
     /// An update no newer than the system that is running.
     Older,
-    /// Delta update base slot hash differs from the delta plan's expected source hash;
-    /// caller should fall back to a full image.
-    DeltaBaseMismatch,
-    /// The staged boot image or ESP firmware / `/programs` manifest is inconsistent.
-    BundleInconsistent,
 }
 
 /// A run of 512-byte sectors. `read`/`write` take whole sectors (`buf.len()` a multiple of 512).
