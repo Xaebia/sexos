@@ -10,11 +10,12 @@ use core::mem::{align_of, size_of};
 
 use sex_scene_gpu::compositor_spv::blend_over;
 use sex_scene_gpu::{
-    emit_compositor_spv_bytes, emit_compositor_spv_words, reference_render_frame,
-    reference_render_tile, validate_spirv_module, AppSceneBuffer, AppSceneHeader, GpuCapHandle,
-    PixelFormat, RectI32, Rgba8, SceneError, SceneOp, SceneOpKind, SpirvError, TileBinner,
-    WindowLayer, MAX_SCENE_BUFFER_BYTES, MIN_SCENE_BUFFER_BYTES, REFRESH_RATE_360HZ,
-    SCENE_OP_SIZE, SPIRV_MAGIC, SPIRV_VERSION_1_5,
+    compositor_spv_bytes, compositor_spv_words, emit_compositor_spv_bytes,
+    emit_compositor_spv_bytes_into, emit_compositor_spv_into, emit_compositor_spv_words,
+    reference_render_frame, reference_render_tile, validate_spirv_module, AppSceneBuffer,
+    AppSceneHeader, GpuCapHandle, PixelFormat, RectI32, Rgba8, SceneError, SceneOp, SceneOpKind,
+    SpirvError, TileBinner, TileBinnerScratch, WindowLayer, MAX_SCENE_BUFFER_BYTES,
+    MIN_SCENE_BUFFER_BYTES, REFRESH_RATE_360HZ, SCENE_OP_SIZE, SPIRV_MAGIC, SPIRV_VERSION_1_5,
 };
 
 #[test]
@@ -426,6 +427,33 @@ fn spirv_1_5_compositor_shader_valid_module() {
         Err(SpirvError::BadMagic(0xDEAD_BEEF))
     );
     assert_eq!(validate_spirv_module(&[SPIRV_MAGIC]), Err(SpirvError::TooShort));
+
+    // Cached static accessors must return the exact same backing slice (zero rebuild / zero alloc).
+    let cached_words_a = compositor_spv_words();
+    let cached_words_b = compositor_spv_words();
+    assert_eq!(cached_words_a.as_ptr(), cached_words_b.as_ptr());
+    assert_eq!(cached_words_a, words.as_slice());
+
+    let cached_bytes_a = compositor_spv_bytes();
+    let cached_bytes_b = compositor_spv_bytes();
+    assert_eq!(cached_bytes_a.as_ptr(), cached_bytes_b.as_ptr());
+    assert_eq!(cached_bytes_a, bytes.as_slice());
+
+    // Reusable buffer emitters must not reallocate after warmup.
+    let mut words_buf = Vec::new();
+    let mut bytes_buf = Vec::new();
+    emit_compositor_spv_into(&mut words_buf);
+    emit_compositor_spv_bytes_into(&mut bytes_buf);
+    let words_ptr_cap = (words_buf.as_ptr() as usize, words_buf.capacity());
+    let bytes_ptr_cap = (bytes_buf.as_ptr() as usize, bytes_buf.capacity());
+    for _ in 0..4 {
+        emit_compositor_spv_into(&mut words_buf);
+        emit_compositor_spv_bytes_into(&mut bytes_buf);
+        assert_eq!(words_buf.as_slice(), cached_words_a);
+        assert_eq!(bytes_buf.as_slice(), cached_bytes_a);
+        assert_eq!((words_buf.as_ptr() as usize, words_buf.capacity()), words_ptr_cap);
+        assert_eq!((bytes_buf.as_ptr() as usize, bytes_buf.capacity()), bytes_ptr_cap);
+    }
 }
 
 #[test]
@@ -638,4 +666,164 @@ fn reference_render_gradient_shadow_blur_and_zero_copy_ssbo_packing() {
     assert_eq!(t0_cnt, 1);
     assert_eq!(t1_off, 5);
     assert_eq!(t1_cnt, 2);
+}
+
+#[test]
+fn gate_4k_zero_alloc_steady_state_binning() {
+    let binner = TileBinner::new(3840, 2160);
+    assert_eq!((binner.tiles_x(), binner.tiles_y()), (240, 135));
+    assert_eq!(binner.tile_count(), 32_400);
+
+    // Build a realistic multi-window 4K desktop scene:
+    // - Window 0 (z=0): full-screen wallpaper + taskbar
+    // - Window 1..4 (z=1..4): tiled app windows with cards, rounded corners, and clips
+    // - Window 5 (z=10): small floating notification/dialog overlay (320x240)
+    let mut scenes = Vec::with_capacity(6);
+
+    let mut wallpaper = AppSceneBuffer::with_default_capacity(
+        1,
+        1,
+        GpuCapHandle::from_parts(0x1000, 1),
+        RectI32::new(0, 0, 3840, 2160),
+    );
+    wallpaper
+        .push_op(SceneOp::solid_rect(0, 0, 3840, 2160, Rgba8::rgb(18, 20, 26)))
+        .unwrap();
+    wallpaper
+        .push_op(SceneOp::solid_rect(0, 2112, 3840, 48, Rgba8::new(30, 34, 44, 220)))
+        .unwrap();
+    scenes.push(wallpaper);
+
+    let app_rects = [
+        RectI32::new(40, 40, 1840, 1000),
+        RectI32::new(1920, 40, 1840, 1000),
+        RectI32::new(40, 1080, 1840, 1000),
+        RectI32::new(1920, 1080, 1840, 1000),
+    ];
+    for (i, &rect) in app_rects.iter().enumerate() {
+        let mut app = AppSceneBuffer::with_default_capacity(
+            (i + 2) as u32,
+            (i + 10) as u32,
+            GpuCapHandle::from_parts(0x2000 + i as u64, 1),
+            rect,
+        );
+        app.push_op(SceneOp::solid_rect(
+            0,
+            0,
+            rect.w as u16,
+            rect.h as u16,
+            Rgba8::rgb(32 + (i as u8) * 6, 36, 48),
+        ))
+        .unwrap();
+        app.push_op(SceneOp::clip_push(16, 48, (rect.w - 32) as u16, (rect.h - 64) as u16, 0.0))
+            .unwrap();
+        for c in 0..8i16 {
+            app.push_op(SceneOp::rounded_rect(
+                24 + (c % 4) * 420,
+                64 + (c / 4) * 420,
+                380,
+                360,
+                Rgba8::new(56, 62, 78, 240),
+                12.0,
+            ))
+            .unwrap();
+        }
+        app.push_op(SceneOp::clip_pop()).unwrap();
+        scenes.push(app);
+    }
+
+    let damage_rect = RectI32::new(3488, 64, 320, 240); // 20x15 = 300 tiles (<1% of 32,400)
+    let mut overlay = AppSceneBuffer::with_default_capacity(
+        6,
+        60,
+        GpuCapHandle::from_parts(0x3000, 1),
+        damage_rect,
+    );
+    overlay
+        .push_op(SceneOp::rounded_rect(0, 0, 320, 240, Rgba8::new(24, 28, 38, 230), 10.0))
+        .unwrap();
+    overlay
+        .push_op(SceneOp::solid_rect(16, 16, 288, 32, Rgba8::rgb(80, 140, 240)))
+        .unwrap();
+    scenes.push(overlay);
+
+    let layers: Vec<WindowLayer<'_>> = scenes
+        .iter()
+        .enumerate()
+        .map(|(i, s)| WindowLayer::new(100 + i as u32, i as i32, s))
+        .collect();
+
+    let mut scratch = TileBinnerScratch::for_binner(&binner);
+    let mut ops_ssbo = Vec::new();
+    let mut tiles_ssbo = Vec::new();
+
+    // 1. Warmup frame at 4K (3840x2160).
+    binner.bin_windows_into(&layers, &mut scratch);
+    scratch.pack_into(&mut ops_ssbo, &mut tiles_ssbo);
+
+    let baseline_scratch = scratch.buffer_snapshot();
+    let baseline_ops_ssbo = (ops_ssbo.as_ptr() as usize, ops_ssbo.capacity());
+    let baseline_tiles_ssbo = (tiles_ssbo.as_ptr() as usize, tiles_ssbo.capacity());
+    let baseline_stats = scratch.stats();
+    let full_tile_sample_ops = scratch.tile_ops(220, 5).unwrap().to_vec();
+    assert!(!full_tile_sample_ops.is_empty());
+
+    // 2. Steady-state multi-frame full 4K binning: zero capacity growth & zero reallocations.
+    for frame in 0..6 {
+        binner.bin_windows_into(&layers, &mut scratch);
+        scratch.pack_into(&mut ops_ssbo, &mut tiles_ssbo);
+
+        assert_eq!(scratch.stats(), baseline_stats, "frame {frame} stats drifted");
+        assert_eq!(
+            scratch.buffer_snapshot(),
+            baseline_scratch,
+            "frame {frame} triggered CSR/chunk reallocation at 4K"
+        );
+        assert_eq!(
+            (ops_ssbo.as_ptr() as usize, ops_ssbo.capacity()),
+            baseline_ops_ssbo,
+            "frame {frame} triggered ops SSBO reallocation"
+        );
+        assert_eq!(
+            (tiles_ssbo.as_ptr() as usize, tiles_ssbo.capacity()),
+            baseline_tiles_ssbo,
+            "frame {frame} triggered tiles SSBO reallocation"
+        );
+    }
+
+    // 3. Single-window damage dirty-tile culling: zero reallocations & >95% tiles skipped.
+    binner.bin_windows_dirty_into(&layers, &[damage_rect], &mut scratch);
+    scratch.pack_into(&mut ops_ssbo, &mut tiles_ssbo);
+
+    assert_eq!(
+        scratch.buffer_snapshot(),
+        baseline_scratch,
+        "dirty-rect 4K pass must not reallocate any CSR/chunk buffer"
+    );
+    assert_eq!(
+        (ops_ssbo.as_ptr() as usize, ops_ssbo.capacity()),
+        baseline_ops_ssbo,
+        "dirty-rect 4K pass must not reallocate ops SSBO"
+    );
+    assert_eq!(
+        (tiles_ssbo.as_ptr() as usize, tiles_ssbo.capacity()),
+        baseline_tiles_ssbo,
+        "dirty-rect 4K pass must not reallocate tiles SSBO"
+    );
+
+    let total_tiles = binner.tile_count();
+    let dirty_tiles = scratch.dirty_tile_count();
+    let skipped_tiles = total_tiles - dirty_tiles;
+    let skipped_pct = (skipped_tiles as f64) * 100.0 / (total_tiles as f64);
+    assert_eq!(dirty_tiles, (320 / 16) * (240 / 16)); // 20 * 15 = 300 tiles
+    assert!(
+        skipped_pct > 95.0,
+        "single-window 4K damage must skip >95% of tiles, skipped {skipped_pct:.2}% ({skipped_tiles}/{total_tiles})"
+    );
+    assert_eq!(scratch.stats().active_tiles, dirty_tiles);
+
+    // Dirty tile inside damage_rect must match full-frame binned ops; clean tile (0, 0) must be empty.
+    assert_eq!(scratch.tile_ops(220, 5).unwrap(), full_tile_sample_ops.as_slice());
+    assert!(scratch.tile_ops(0, 0).unwrap().is_empty());
+    assert!(!scratch.tile_is_dirty(0));
 }

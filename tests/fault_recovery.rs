@@ -212,9 +212,12 @@ mod ipc {
 
 mod boot_memory {
     pub fn existing_leaf_address(_: u64) -> Option<u64> { None }
+    pub fn for_each_leaf(_: u64, _: u64, _: impl FnMut(u64)) {}
     pub fn arena_leaf(_: u64, _: u8) -> Option<u64> { None }
     pub fn backing(_: u64) -> u64 { 0 }
     pub fn copy_frame(_: u64, _: u64) {}
+    pub fn zero_frame(_: u64) {}
+    pub fn frame_is_zero(_: u64) -> bool { true }
     pub fn write_frames(_: u64, _: &[u8]) {}
 }
 mod app_resources { pub fn end_loans_of(_: u32) -> Option<()> { Some(()) } }

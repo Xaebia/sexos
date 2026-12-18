@@ -3,7 +3,20 @@ name = "sex-crypt"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-only"
-description = "XTS-AES-256 for disk blocks and Argon2id-wrapped keys, for SexOS's encrypted home"
+description = "XTS-AES-256 volume encryption, Argon2id key wrapping, and hybrid CNSA 2.0 post-quantum cryptography (Ed25519+ML-DSA-87, X25519+ML-KEM-1024, SLH-DSA, SHA-384/BLAKE3)"
+
+[features]
+default = []
+hybrid = [
+    "dep:ed25519-dalek",
+    "dep:x25519-dalek",
+    "dep:ml-dsa",
+    "dep:ml-kem",
+    "dep:slh-dsa",
+    "dep:blake3",
+    "dep:hkdf",
+    "dep:zeroize",
+]
 
 [dependencies]
 # RustCrypto, MIT/Apache-2.0, no_std. Built with the software AES (no AES-NI or SSE state
@@ -11,3 +24,13 @@ description = "XTS-AES-256 for disk blocks and Argon2id-wrapped keys, for SexOS'
 aes = { version = "=0.8.4", default-features = false }
 argon2 = { version = "=0.5.3", default-features = false, features = ["alloc"] }
 sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
+
+# Hybrid CNSA 2.0 + post-quantum primitives (all no_std, MIT/Apache-2.0/BSD).
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["fast", "zeroize"], optional = true }
+x25519-dalek = { version = "=2.0.1", default-features = false, features = ["static_secrets", "zeroize"], optional = true }
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["zeroize"], optional = true }
+ml-kem = { version = "=0.3.4", default-features = false, features = ["zeroize"], optional = true }
+slh-dsa = { version = "=0.2.0", features = ["zeroize"], optional = true }
+blake3 = { version = "=1.8.7", default-features = false, features = ["pure"], optional = true }
+hkdf = { version = "=0.12.4", default-features = false, optional = true }
+zeroize = { version = "=1.9.1", default-features = false, features = ["alloc", "zeroize_derive"], optional = true }

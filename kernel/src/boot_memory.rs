@@ -225,8 +225,11 @@ pub fn reserve_arena(pkey: u8) -> (u64, usize) {
     let mut pages = PAGES.load(Ordering::Acquire);
     if pages == 0 {
         let free = crate::memory::allocator::debug_global_free_frames() * 4096;
-        // Four times the memory, whole GiB: Denim lets a heap outgrow RAM.
-        let bytes = (free.max(1) * 4).div_ceil(1 << 30).saturating_mul(1 << 30).min(sex_pdx::program_store::WINDOW_BYTES as u64);
+        // Four times the memory, whole GiB: Denim lets a heap outgrow RAM. Every program
+        // row's arena together takes at most half the shared address range.
+        use crate::memory::va_allocator::{SHARED_VA_END, SHARED_VA_START};
+        let share = (SHARED_VA_END - SHARED_VA_START) / 2 / sex_pdx::app_catalog::count(sex_pdx::app_catalog::App::Program) as u64 & !((1 << 30) - 1);
+        let bytes = (free.max(1) * 4).div_ceil(1 << 30).saturating_mul(1 << 30).min(sex_pdx::program_store::WINDOW_BYTES as u64).min(share);
         pages = (bytes / 4096) as usize;
         PAGES.store(pages, Ordering::Release);
     }
@@ -286,6 +289,31 @@ pub(crate) fn copy_frame(from: u64, to: u64) {
 pub(crate) fn zero_frame(frame: u64) {
     let hhdm = crate::HHDM_REQUEST.response().expect("FRAME_ZERO_NO_HHDM").offset;
     unsafe { core::ptr::write_bytes((frame + hhdm) as *mut u8, 0, 4096); }
+}
+/// Word-wide zero check for a physical page through the kernel's direct map.
+pub(crate) fn frame_is_zero(frame: u64) -> bool {
+    let hhdm = crate::HHDM_REQUEST.response().expect("FRAME_ZERO_CHECK_NO_HHDM").offset;
+    unsafe { core::slice::from_raw_parts((frame + hhdm) as *const u64, 512) }.iter().all(|&w| w == 0)
+}
+/// Visit every present 4 KiB leaf PTE in `[start, end)`, walking PML4→PDPT→PD once per 2 MiB PT.
+pub(crate) fn for_each_leaf(start: u64, end: u64, mut f: impl FnMut(u64)) {
+    let Some(hhdm) = crate::HHDM_REQUEST.response().map(|r| r.offset) else { return };
+    let root = crate::views::root_table();
+    let mut va = start & !0xfff;
+    while va < end {
+        let next_pt = (va & !0x1f_ffff) + 0x20_0000;
+        let (mut table, mut ok) = (root, true);
+        for shift in [39, 30, 21] {
+            let e = unsafe { core::ptr::read_volatile((hhdm + table + ((va >> shift) & 511) * 8) as *const u64) };
+            if e & 1 == 0 || e & (1 << 7) != 0 { ok = false; break; }
+            table = e & LEAF_FRAME;
+        }
+        if ok {
+            let hi = end.min(next_pt);
+            for idx in ((va >> 12) & 511)..(((hi - 1) >> 12) & 511) + 1 { f(hhdm + table + idx * 8); }
+        }
+        va = next_pt;
+    }
 }
 
 /// Address space for a region of `pd`. A row that takes turns on the shared key gets

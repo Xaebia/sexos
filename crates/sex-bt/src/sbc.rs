@@ -210,6 +210,10 @@ pub struct Encoder {
 impl Encoder {
     pub fn new(config: Config) -> Option<Encoder> { config.valid().then_some(Encoder { config, x: [[0; 80]; 2] }) }
 
+    /// Clear the analysis filter history (e.g. after a stream suspend or HFP handoff)
+    /// so resuming audio does not blend stale samples into the first frame.
+    pub fn reset(&mut self) { self.x = [[0; 80]; 2]; }
+
     /// One block of one channel: `input` holds `subbands` new samples, oldest first.
     /// Returns the subband samples in Q8.
     fn analyse(&mut self, ch: usize, input: &[i32]) -> [i32; 8] {

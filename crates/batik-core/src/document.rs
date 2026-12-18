@@ -16,6 +16,7 @@ use crate::geom::Rect;
 use crate::layer::{AdjustmentLayer, Layer, LayerKind, RasterLayer};
 use crate::selection::SelectionMask;
 use crate::text::TextLayer;
+use crate::tile_arena::CanvasTileArena;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackgroundMode {
@@ -603,6 +604,39 @@ impl Document {
         let mut out = alloc::vec![0u32; self.width * self.height];
         self.render_region(Rect::new(0, 0, self.width, self.height), &mut out, self.width);
         out
+    }
+
+    /// Creates a [`CanvasTileArena`] sized to this document and composites all tiles once.
+    pub fn to_tile_arena(&self) -> Result<CanvasTileArena, BatikError> {
+        let mut arena = CanvasTileArena::new(self.width, self.height, 0)?;
+        arena.mark_all_dirty();
+        let _ = self.sync_tile_arena(&mut arena)?;
+        arena.reset_save_baseline();
+        Ok(arena)
+    }
+
+    /// Composites ONLY the dirty tiles in `arena` from this document, leaving clean tiles
+    /// shared via CoW with `0` copies and `0` re-renders.
+    pub fn sync_tile_arena(&self, arena: &mut CanvasTileArena) -> Result<usize, BatikError> {
+        if arena.width() != self.width || arena.height() != self.height {
+            return Err(BatikError::InvalidDimensions);
+        }
+        Ok(arena.sync_dirty_tiles_with(|tile_rect, tile_pixels, stride| {
+            self.render_region(tile_rect, tile_pixels, stride);
+        }))
+    }
+
+    /// Marks `dirty` in `arena` and re-composites ONLY the intersecting tiles.
+    pub fn sync_tile_arena_rect(
+        &self,
+        arena: &mut CanvasTileArena,
+        dirty: Rect,
+    ) -> Result<usize, BatikError> {
+        if arena.width() != self.width || arena.height() != self.height {
+            return Err(BatikError::InvalidDimensions);
+        }
+        arena.mark_rect_dirty(dirty);
+        self.sync_tile_arena(arena)
     }
 
     fn composite_layer_slice(

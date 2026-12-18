@@ -71,6 +71,8 @@ fn superblocks<D: Device>(dev: &mut D, report: &mut Report) -> Result<Vec<Super>
         if get_u64(&b, 0) != MAGIC_SB { continue; }
         magic = true;
         let version = get_u64(&b, 8);
+        // A sound superblock of a newer format: this sexfs must not rebuild that disk.
+        if checksum(&b[..56]) == get_u64(&b, 56) && version > VERSION as u64 { return Err(Error::TooNew); }
         if checksum(&b[..56]) != get_u64(&b, 56) || (version != VERSION as u64 && version != VERSION_1 as u64) { report.bad_superblocks += 1; continue; }
         let flags = if version == VERSION as u64 { get_u64(&b, SB_FLAGS) } else { 0 };
         out.push(Super { generation: get_u64(&b, 16), root: get_u64(&b, 24), next: get_u64(&b, 32), version: version as u32, flags });

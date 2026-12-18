@@ -53,7 +53,8 @@ def wiring(s):
     assert 'SceneLease'not in batch and batch.count('restore_cursor_under(')==1 and batch.index('restore_cursor_under(')<batch.index('letbody=matchplan.content')<batch.index('plan.strip&&!raster_strip('),'one restore then body/strip from same scene'
     for name in ['draw_atlas_cards_pass','draw_atlas_frame_previews_pass','draw_launcher_panel','draw_cursor_z_top']:assert batch.count(name+'(')==1,name+' at most once per batch'
     assert batch.index('draw_launcher_panel(')<batch.index('draw_cursor_z_top('),'cursor last over launcher'
-    assert 'for(index,pixel)inrow[first..end].iter().enumerate(){unsafe{core::ptr::write_volatile(out.add(first+index),*pixel);}}'in compact(function(s,'publish_frame'))
+    # Plain frames (no night light, normal screen) go out as one row copy of exactly the changed span.
+    assert 'elseifnight==0{unsafe{core::ptr::copy_nonoverlapping(row.as_ptr().add(first),out.add(first),end-first);}}'in compact(function(s,'publish_frame'))
     for name in ['raster_full','raster_strip','raster_area','raster_damage']:
         body=compact(function(s,name))
         assert 'scene:&scene::SceneSnapshot' in body and not any(x in body for x in('SceneLease','draw_cursor_z_top(','draw_launcher_panel(','draw_atlas_cards_pass(','draw_atlas_frame_previews_pass(','restore_cursor_under(','civil_clock_drawn(','report_app_presented(','record_cursor_presented(','render_prepared(')),name+' primitive may only paint borrowed target/scene'
@@ -83,8 +84,11 @@ parent+=['use silkbar_model::{SilkBar,DEFAULT_THEME};','use surface_lifecycle::{
 for name in ['chrome_metrics','frame_height','frame_rim','surface_text_scale_for','lerp_color_xrgb','vertical_gradient_xrgb','bg','scene_bar_blur_rows','fill_bar_bg_buffer','blur_bar_bg_buffer_radius1','surface_text_scale','recompute_text_lines','apply_pending_text','text_surface_damage']:parent.append(function(source,name))
 parent_path=out/'parent.rs';parent_path.write_text('\n'.join(parent))
 lease=[]
-for name in ['RECORDING_CAPTURE','RENDER_SCENE','SURFACES','FRAME_GROUPS','BITMAP_STORES','DISPLAY_TOKENS','FOCUSED_SURFACE_ID','RENDER_FRAME_COUNTER','TEXT_STAGES','TOKEN_BUF_CALL1_RECEIVED','TOKEN_BUF_OWNER','TOKEN_BUF_ARG0','TOKEN_BUF_ARG1','TOKEN_BUF_ARG2','CURSOR_UNDER_VALID','APP_PRESENT_BITS','CLOCK_CANON_SS','FRAME_OUTPUT','PREPARED_CURSOR']:lease.append(item(source,name))
+for name in ['RECORDING_CAPTURE','RENDER_SCENE','SURFACES','FRAME_GROUPS','BITMAP_STORES','DISPLAY_TOKENS','FOCUSED_SURFACE_ID','RENDER_FRAME_COUNTER','TEXT_STAGES','TOKEN_BUF_CALL1_RECEIVED','TOKEN_BUF_OWNER','TOKEN_BUF_ARG0','TOKEN_BUF_ARG1','TOKEN_BUF_ARG2','CURSOR_UNDER_VALID','APP_PRESENT_BITS','CLOCK_CANON_SS','FRAME_OUTPUT','PREPARED_CURSOR','FULLSCREEN_SURFACE']:lease.append(item(source,name))
 lease +=[block(source,'struct PublishedFrame{'),'#[derive(Clone,Copy)]\n'+block(source,'struct PreparedCursor{'),block(source,'struct SceneLease {'),block(source,'impl SceneLease {'),block(source,'impl Drop for SceneLease {'),function(source,'prepare_app_cleanup'),function(source,'typed_completion_needs_publication'),function(source,'text_projection_requirement'),function(source,'changed_text_rows'),function(source,'commit_published_text'),function(source,'finish_display_transactions')]
+# Vulkan swapchains (vk_swapchain.rs) are released on app cleanup; this proof
+# needs only that call to exist, so the registry is a host double here.
+lease.append('struct VkSwapchainsDouble;impl VkSwapchainsDouble{fn release_owner(&mut self,_pd:u32)->usize{0}}static mut VK_SWAPCHAINS:VkSwapchainsDouble=VkSwapchainsDouble;')
 lease_source='\n'.join(lease);lease_path=out/'lease.rs';lease_path.write_text(lease_source)
 # Re-resolve ordinary module paths from the canonical repository tests folder,
 # even when a temporary proposed fixture is supplied before promotion.

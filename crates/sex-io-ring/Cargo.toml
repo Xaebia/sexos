@@ -1,0 +1,11 @@
+[package]
+name = "sex-io-ring"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Zero-syscall lock-free AtomicRing async I/O and networking SQE/CQE ring protocol for SexOS PKU shared memory"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]

@@ -1,0 +1,9 @@
+[package]
+name = "sex-suspend"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "Suspend/resume orchestrator: subsystem order, timeouts, vetoes, wake attribution"
+
+[lib]
+path = "src/lib.rs"
