@@ -19,7 +19,8 @@
 import argparse, atexit, functools, http.server, json, os, re, shutil, subprocess, sys, tarfile, tempfile, threading, time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+# SEXOS_ROOT: the x17 helper runs a copy of this file kept outside the checkout.
+ROOT = Path(os.environ.get('SEXOS_ROOT') or Path(__file__).resolve().parents[1])
 WORK = Path.home() / 'Projects/Sex/sexwork'
 TETHER = WORK / 'tether'
 BRIDGE = WORK / 'bridge/tether-bridge'

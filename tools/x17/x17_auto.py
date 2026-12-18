@@ -203,7 +203,7 @@ def handle(req: Path):
             rc = w.returncode
         else:
             out.write(f'[auto] {" ".join(cmd)}\n'); out.flush()
-            rc = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, cwd=str(SEX)).returncode
+            rc = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, cwd=str(SEX), env={**os.environ, 'SEXOS_ROOT': str(SEX)}).returncode
             if rc != 0 and 'programs not written' in (DONE / f'{name}.log').read_text(errors='replace'):
                 # Large programs need the Tether app's bridge: wait for it (Tether autostarts
                 # on the x17 since PR 1173), then write the programs again without an update.
@@ -213,7 +213,7 @@ def handle(req: Path):
                     ensure_bridge(); time.sleep(10)
                 again = [c for c in cmd if c not in ('--nvidia', '--skip-update')] + ['--skip-update'] + (['--nvidia'] if nvidia else [])
                 out.write(f'[auto] {" ".join(again)}\n'); out.flush()
-                rc = subprocess.run(again, stdout=out, stderr=subprocess.STDOUT, cwd=str(SEX)).returncode
+                rc = subprocess.run(again, stdout=out, stderr=subprocess.STDOUT, cwd=str(SEX), env={**os.environ, 'SEXOS_ROOT': str(SEX)}).returncode
         out.write(f'[auto] exit {rc}\n')
     req.rename(DONE / req.name)
     write_status(state='idle', last=name, last_rc=rc)
