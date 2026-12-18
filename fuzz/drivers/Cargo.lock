@@ -465,6 +465,7 @@ name = "sex-satin"
 version = "0.1.0"
 dependencies = [
  "sex-bobbin",
+ "sex-pdx",
 ]
 
 [[package]]

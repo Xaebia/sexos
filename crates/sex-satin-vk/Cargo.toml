@@ -1,0 +1,13 @@
+[package]
+name = "sex-satin-vk"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Static C-ABI Vulkan 1.3 ICD archive wrapping sex-satin for the SexOS sysroot"
+
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+sex-satin = { path = "../sex-satin" }

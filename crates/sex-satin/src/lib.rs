@@ -10,12 +10,18 @@
 //! descriptors, push-buffer encoding, the GPFIFO ring and fences, memory heaps and the
 //! root table. Plan: `docs/SATIN_VULKAN_COMPUTE_PLAN_2026_11_29.md`.
 #![no_std]
+extern crate alloc;
 
 pub mod dispatch;
 pub mod heap;
+pub mod icd;
 pub mod push;
 pub mod qmd;
 pub mod radeon;
 pub mod ring;
 pub mod root;
+pub mod sim_gpu;
 pub mod submission;
+pub mod v3_adapter;
+pub mod vk_api;
+pub mod vk_types;
