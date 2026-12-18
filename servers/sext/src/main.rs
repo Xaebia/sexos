@@ -47,8 +47,8 @@ pub extern "C" fn _start() -> ! {
     }
     let mut pending: [Option<Work>; 2] = [None; 2];
     let mut cleanup_pending: [Option<ExitNotice>; 2] = [None; 2];
-    let mut app_pending:[Option<sex_pdx::app_lifecycle::ExitNotice>;sex_pdx::app_lifecycle::SLOTS.len()]=[None;sex_pdx::app_lifecycle::SLOTS.len()];
-    let mut workspaces:[Option<workspace::Workspace>;sex_pdx::app_lifecycle::SLOTS.len()]=[None;sex_pdx::app_lifecycle::SLOTS.len()];
+    let mut app_pending:[Option<sex_pdx::app_lifecycle::ExitNotice>;sex_pdx::program_rows::PAGER_SLOTS.len()]=[None;sex_pdx::program_rows::PAGER_SLOTS.len()];
+    let mut workspaces:[Option<workspace::Workspace>;sex_pdx::program_rows::PAGER_SLOTS.len()]=[None;sex_pdx::program_rows::PAGER_SLOTS.len()];
     let mut turn = 0usize;
     let mut retired: [Option<(u64, u32, u64)>; FRAME_COUNT] = [None; FRAME_COUNT];
     loop {
@@ -67,7 +67,7 @@ pub extern "C" fn _start() -> ! {
             let caller = message.caller_pd as u64;
             if message.type_id==sex_pdx::app_lifecycle::OP_APP_EXIT {
                 if let Ok(n)=sex_pdx::app_lifecycle::ExitNotice::decode(message.type_id,caller,args) {
-                    for (i,slot) in sex_pdx::app_lifecycle::SLOTS.into_iter().enumerate() {
+                    for (i,slot) in sex_pdx::program_rows::PAGER_SLOTS.into_iter().enumerate() {
                         if let Ok(c)=sex_pdx::app_lifecycle::catalog(slot) {
                             if c.target_pd==n.target_pd && c.task_id==n.task_id && workspaces[i].is_none() {
                                 app_pending[i]=Some(n);
@@ -227,9 +227,9 @@ pub extern "C" fn _start() -> ! {
         }
         // Generic private retirement follows demand-range cleanup and all five
         // independent service ACKs. Kernel retries hints; no idle status spin.
-        for i in 0..sex_pdx::app_lifecycle::SLOTS.len() {
+        for i in 0..sex_pdx::program_rows::PAGER_SLOTS.len() {
             let Some(n)=app_pending[i] else{continue};
-            match sex_pdx::app_lifecycle::retire(sex_pdx::app_lifecycle::SLOTS[i]) {
+            match sex_pdx::app_lifecycle::retire(sex_pdx::program_rows::PAGER_SLOTS[i]) {
                 // A reusable row keeps its frames for its next run.
                 Ok(pool) if pool.length==0 => { assert_eq!(pool.task_id,n.task_id,"APP_POOL_TASK"); app_pending[i]=None; },
                 Ok(pool)=>{
