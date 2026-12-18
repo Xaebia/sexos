@@ -336,7 +336,7 @@ mod link {
     }
 
     /// Messages that arrived while Display waited for PD53: the main loop takes them first.
-    static mut STASH: [Option<sex_pdx::PdxMessage>; 16] = [None; 16];
+    static mut STASH: [Option<sex_pdx::PdxMessage>; 64] = [None; 64];
 
     pub fn stashed() -> Option<sex_pdx::PdxMessage> {
         unsafe { (*core::ptr::addr_of_mut!(STASH)).iter_mut().find_map(|m| m.take()) }
