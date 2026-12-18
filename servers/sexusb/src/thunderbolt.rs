@@ -108,7 +108,7 @@ impl Thunderbolt {
         })
     }
 
-    /// Approve or deny a pending Thunderbolt PCIe device tunnel from silk-shell (`OP 0x304`).
+    /// Approve or deny a pending Thunderbolt PCIe device tunnel from silk-shell (`OP_TBT_APPROVAL (0x34B)`).
     pub fn handle_approval(&mut self, route: u64, approve: bool) -> bool {
         if !approve {
             log!("[tb.approve.request] route={:#x} approve=0 denied=1", route);

@@ -226,13 +226,18 @@ impl Usb {
         let Some(fp) = self.fp.as_mut() else { return false };
         if dci == fp.bulk_out_dci {
             let _ = fp.out_ring.index_of(e.pointer());
+            if e.code() != CC_SUCCESS && e.code() != CC_SHORT_PACKET {
+                log!("[sexusb.fingerprint.out_err] slot={} dci={} code={}", slot, dci, e.code());
+                self.x.recover(slot, dci, &mut fp.out_ring);
+            }
             return true;
         }
         let is_intr = dci == fp.intr_in_dci && fp.intr_in_dci != 0;
         let ring = if is_intr { &mut fp.intr_ring } else { &mut fp.in_ring };
         let _ = ring.index_of(e.pointer());
         if e.code() != CC_SUCCESS && e.code() != CC_SHORT_PACKET {
-            log!("[sexusb.fingerprint.xfer_err] slot={} code={}", slot, e.code());
+            log!("[sexusb.fingerprint.xfer_err] slot={} dci={} code={}", slot, dci, e.code());
+            self.x.recover(slot, dci, ring);
             if matches!(fp.driver.state(), DriverState::WaitingFinger | DriverState::Capturing) {
                 fp.driver.reset_to_ready();
                 if let Ok(xfers) = fp.driver.begin_wait_finger() {

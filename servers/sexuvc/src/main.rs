@@ -22,7 +22,7 @@ use sex_uvc::uvc15_pipeline::{
     nv12_to_rgba8, yuy2_to_rgba8, ColorMatrix, UvcFrameAssembler, UvcPacketHeader, UvcPixelFormat,
 };
 use sex_uvc::virtual_cam::{
-    rgba_to_argb, rgba_to_nv12, rgba_to_yuy2, VirtualCamFormat, VirtualCamRing,
+    fit_yuy2_slot, rgba_to_argb, rgba_to_nv12, rgba_to_yuy2, VirtualCamFormat, VirtualCamRing,
     VirtualCamSource, VIRTUAL_CAM_NAME,
 };
 use sex_uvc::SyntheticUvcDevice;
@@ -199,8 +199,8 @@ impl UvcDriverServer {
             auto_focus: true,
             virtual_cam,
             virtual_cam_active: false,
-            virtual_w: 640,
-            virtual_h: 480,
+            virtual_w: 320,
+            virtual_h: 240,
             virtual_fps: 30,
             virtual_seq: 0,
             active_cam_slot: 0,
@@ -309,20 +309,17 @@ impl UvcDriverServer {
         h: usize,
         raw: &mut Vec<u8>,
         shared: Option<sex_pdx::usb_uvc::Shared>,
-    ) -> Option<u8> {
+    ) -> Option<(u8, u16, u16)> {
         let shutter = self.isp.effective_shutter_mode();
         if format == sex_pdx::usb_uvc::FMT_MJPEG {
             // If privacy shutter is engaged on an MJPEG stream, emit zero-leakage YUY2-blanked bytes
-            // and tag the published FrameBank frame as FMT_YUY2 (never FMT_MJPEG).
+            // scaled to fit within FrameBank::FRAME_SLOT_BYTES and tag as FMT_YUY2 (never FMT_MJPEG).
             if shutter != PrivacyShutterMode::Live {
-                let rgba_len = w.checked_mul(h).and_then(|p| p.checked_mul(4))?;
-                let yuy2_len = w.checked_mul(h).and_then(|p| p.checked_mul(2))?;
-                if rgba_len == 0 || rgba_len > 4 * 1024 * 1024 || yuy2_len > sex_pdx::usb_uvc::FRAME_SLOT_BYTES {
-                    raw.clear();
-                    return None;
-                }
+                let (pw, ph) = fit_yuy2_slot(w, h, sex_pdx::usb_uvc::FRAME_SLOT_BYTES);
+                let rgba_len = pw * ph * 4;
+                let yuy2_len = pw * ph * 2;
                 self.rgba_buf.resize(rgba_len, 0);
-                if let Ok(rep) = self.isp.process_rgba8(&mut self.rgba_buf, w, h) {
+                if let Ok(rep) = self.isp.process_rgba8(&mut self.rgba_buf, pw, ph) {
                     if let Some(s) = shared {
                         let wb_packed = (rep.white_balance.r_gain_q8 as u32) | ((rep.white_balance.b_gain_q8 as u32) << 16);
                         let priv_tag = match rep.effective_mode {
@@ -334,21 +331,21 @@ impl UvcDriverServer {
                     }
                 }
                 raw.resize(yuy2_len, 0);
-                if rgba_to_yuy2(&self.rgba_buf, w, h, raw).is_err() {
+                if rgba_to_yuy2(&self.rgba_buf, pw, ph, raw).is_err() {
                     raw.clear();
                     return None;
                 }
-                return Some(sex_pdx::usb_uvc::FMT_YUY2);
+                return Some((sex_pdx::usb_uvc::FMT_YUY2, pw as u16, ph as u16));
             }
             if let Some(s) = shared {
                 s.set_3a_controls(10_000, 0x0100_0100, self.focus_pos as u32, 0);
             }
-            return Some(sex_pdx::usb_uvc::FMT_MJPEG);
+            return Some((sex_pdx::usb_uvc::FMT_MJPEG, w as u16, h as u16));
         }
 
         let rgba_len = w.saturating_mul(h).saturating_mul(4);
         if rgba_len == 0 || rgba_len > 4 * 1024 * 1024 {
-            return Some(format);
+            return Some((format, w as u16, h as u16));
         }
         self.rgba_buf.resize(rgba_len, 0);
         let ok = match format {
@@ -357,7 +354,7 @@ impl UvcDriverServer {
             _ => false,
         };
         if !ok {
-            return Some(format);
+            return Some((format, w as u16, h as u16));
         }
         if let Ok(rep) = self.isp.process_rgba8(&mut self.rgba_buf, w, h) {
             if let Some(s) = shared {
@@ -379,7 +376,7 @@ impl UvcDriverServer {
                 _ => {}
             }
         }
-        Some(format)
+        Some((format, w as u16, h as u16))
     }
 
     /// Publish a virtual camera frame into `VirtualCamRing` and flush it into `FrameBank`.
@@ -390,8 +387,7 @@ impl UvcDriverServer {
         fps: u16,
         frame_bank: Option<sex_pdx::usb_uvc::FrameBank>,
     ) -> bool {
-        let w_us = (w as usize).max(16) & !1;
-        let h_us = (h as usize).max(16) & !1;
+        let (w_us, h_us) = fit_yuy2_slot(w as usize, h as usize, sex_pdx::usb_uvc::FRAME_SLOT_BYTES);
         let rgba_len = w_us * h_us * 4;
         if rgba_len > 640 * 480 * 4 {
             return false;
@@ -536,7 +532,7 @@ impl UsbFramePump {
                 let total_dropped = self.frames_dropped + shared.frames_dropped() as u64;
                 let mut published = false;
                 if !self.overflow && !self.frame_buf.is_empty() {
-                    if let Some(pub_format) = server.apply_isp_3a(
+                    if let Some((pub_format, pub_w, pub_h)) = server.apply_isp_3a(
                         self.format,
                         self.width as usize,
                         self.height as usize,
@@ -546,8 +542,8 @@ impl UsbFramePump {
                         if let Some(bank) = frame_bank {
                             published = bank
                                 .publish(
-                                    self.width,
-                                    self.height,
+                                    pub_w,
+                                    pub_h,
                                     pub_format,
                                     self.fps,
                                     self.vendor,
@@ -703,8 +699,11 @@ fn handle_msg(
                 u64::MAX
             } else {
                 server.virtual_cam_active = m.arg0 != 0;
-                let w = ((m.arg1 & 0xFFFF) as u16).clamp(320, 640);
-                let h = (((m.arg1 >> 16) & 0xFFFF) as u16).clamp(240, 480);
+                let req_w = ((m.arg1 & 0xFFFF) as usize).clamp(160, 640);
+                let req_h = (((m.arg1 >> 16) & 0xFFFF) as usize).clamp(120, 480);
+                let (fw, fh) = fit_yuy2_slot(req_w, req_h, sex_pdx::usb_uvc::FRAME_SLOT_BYTES);
+                let w = fw as u16;
+                let h = fh as u16;
                 let fps = ((m.arg2 & 0xFFFF) as u16).clamp(1, 60);
                 server.virtual_w = w;
                 server.virtual_h = h;

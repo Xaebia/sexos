@@ -3787,15 +3787,16 @@ fn draw_cursor_z_top(fb: *mut u32, w: usize, h: usize, total_pixels: usize, save
     unsafe {
         for surf in scene.surfaces.iter() {
             if !surf.active || surf.surface_id != CURSOR_SURFACE_ID { continue; }
-            let ox = surf.x.max(0) as usize; // origin x (not clamped — arrow clips naturally)
-            let oy = surf.y.max(0) as usize; // origin y
+            let (raw_x, raw_y) = (surf.x, surf.y);
+            let ox = raw_x.max(0) as usize; // primary-pipe clamped origin for software draw
+            let oy = raw_y.max(0) as usize;
             // Save-under capture: full 8x16 rect, same clip rules as the
             // arrow write loop below, read-only against the framebuffer.
             // HiDPI: each arrow bit covers cs x cs pixels.
             let cs = scene.metrics.scale() as usize;
             sex_pdx::access_view::set_pointer(ox, oy);
-            // Intel cursor plane: the pointer moves by register writes, no pixels.
-            if hw_cursor(ox, oy, cs) {
+            // Hardware cursor plane: route signed global coords to primary or secondary pipe.
+            if hw_cursor(raw_x, raw_y, cs) {
                 // No drawn arrow this frame: an old save-under is stale now.
                 CURSOR_UNDER_VALID = false;
                 PREPARED_CURSOR=Some(PreparedCursor{x:ox,y:oy,seq:INPUT_TRACE_LAST_SEQ,shell_tick:INPUT_TRACE_LAST_SHELL_TICK});
@@ -3848,21 +3849,23 @@ fn draw_cursor_z_top(fb: *mut u32, w: usize, h: usize, total_pixels: usize, save
             break;
         }
         // No pointer, or drawn in software this frame: no cursor plane either.
-        hw_cursor(usize::MAX, 0, 0);
+        hw_cursor(i32::MIN, 0, 0);
     }
 }
 
 /// Show the pointer on the active monitor's hardware cursor plane; false when it
 /// must be drawn in software (no plane, magnifier zooming it, screen off shading it).
-fn hw_cursor(x: usize, y: usize, scale: usize) -> bool {
+fn hw_cursor(x: i32, y: i32, scale: usize) -> bool {
     unsafe { HW_CURSOR_SCALE = 0; }
-    let (mon_id, px, py) = if x == usize::MAX {
+    let hidden = (x == i32::MIN && scale == 0)
+        || sex_pdx::access_view::active()
+        || sex_pdx::screen_state::mode() == sex_pdx::screen_state::OFF;
+    let (mon_id, px, py) = if hidden {
         (0u32, usize::MAX, 0)
     } else {
-        let (_, _, id, mx, my) = unsafe { topology_pointer_coords(x as i32, y as i32) };
+        let (_, _, id, mx, my) = unsafe { topology_pointer_coords(x, y) };
         (id, mx, my)
     };
-    let hidden = x == usize::MAX || sex_pdx::access_view::active() || sex_pdx::screen_state::mode() == sex_pdx::screen_state::OFF;
     let is_mirror = unsafe { topology_secondary_mirror() };
     if let Some(gpu) = unsafe { (*core::ptr::addr_of_mut!(AMD)).as_mut() } {
         if hidden {
@@ -6570,7 +6573,7 @@ pub extern "C" fn _start() -> ! {
                                     slot.y = cy;
                                     run_stats_move(sex_pdx::get_ticks());
                                     if HW_CURSOR_SCALE != 0 && fb_live {
-                                        hw_cursor(cx.max(0) as usize, cy.max(0) as usize, HW_CURSOR_SCALE);
+                                        hw_cursor(cx, cy, HW_CURSOR_SCALE);
                                     }
                                 } else {
                                     found = slot.x != new_x || slot.y != new_y;
