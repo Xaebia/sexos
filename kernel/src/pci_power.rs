@@ -94,8 +94,10 @@ pub fn boot(devices: &[PciDevice]) {
 /// A driver's D0 / D3hot request for a device BOOT leased it (syscall 86 `OP_POWER`).
 /// `table`/`vectors`: its MSI-X table, kept across a reset. Returns the state it was
 /// in, or an error from `sex_pdx::device`.
-pub fn set_power(lease: &sex_pdx::device::Lease, table: u64, to: u64) -> u64 {
+pub fn set_power(lease: &sex_pdx::device::Lease, table: u64, to_arg: u64) -> u64 {
     use sex_pdx::device as d;
+    let pme_wake = (to_arg & d::PME_WAKE) != 0;
+    let to = to_arg & 0xFF;
     let f = Bdf::new(lease.bus, lease.dev, lease.func);
     let mut hw = Hw;
     // The record must still name the function there (VMD devices sit in another domain).
@@ -119,11 +121,15 @@ pub fn set_power(lease: &sex_pdx::device::Lease, table: u64, to: u64) -> u64 {
         sex_pcipm::nhi::drop_force_power(&mut hw, f);
         serial_println!("[pci.power.nhi] force_power=0 {}", f);
     }
-    let result = pm::set_state(&mut hw, f, to as u8, &mut saved);
+    let result = if pme_wake && (to == pm::D3HOT as u64 || to == pm::D0 as u64) {
+        pm::runtime_d3hot(&mut hw, f, to == pm::D3HOT as u64, true, &mut saved)
+    } else {
+        pm::set_state(&mut hw, f, to as u8, &mut saved)
+    };
     match result {
         Ok(t) => {
             if t.restored && table != 0 {
-                for (i, w) in msix.iter().enumerate().take(kept * 4) { unsafe { ((table + i as u64 * 4) as *mut u32).write_volatile(*w) } }
+                for (i, w) in msix.iter_mut().enumerate().take(kept * 4) { unsafe { ((table + i as u64 * 4) as *mut u32).write_volatile(*w) } }
             }
             if let Some(s) = saved {
                 let at = slot.or_else(|| saved_table.iter().position(|s| s.is_none()));
@@ -142,35 +148,6 @@ pub fn set_power(lease: &sex_pdx::device::Lease, table: u64, to: u64) -> u64 {
             serial_println!("[pci.power.error] {} to=d{} error={:?}", f, to, e);
             d::ERR_POWER
         }
-    }
-}
-
-/// Runtime PCI D3hot helper for idle devices: configures PME# when requested/supported
-/// and transitions the PCI function between D0 and D3hot, preserving config across soft reset.
-pub fn runtime_d3hot(bus: u8, dev: u8, func: u8, enter: bool, pme_wake: bool) -> Result<pm::Transition, pm::Error> {
-    let f = Bdf::new(bus, dev, func);
-    let mut hw = Hw;
-    let mut saved_table = SAVED.lock();
-    let slot = saved_table.iter().position(|s| s.is_some_and(|s| s.0 == f));
-    let mut saved = slot.and_then(|i| saved_table[i].map(|s| s.1));
-    let msix = slot.and_then(|i| saved_table[i].map(|s| s.2)).unwrap_or([0; MSIX_KEPT * 4]);
-    let t = pm::runtime_d3hot(&mut hw, f, enter, pme_wake, &mut saved)?;
-    if let Some(s) = saved {
-        if let Some(at) = slot.or_else(|| saved_table.iter().position(|s| s.is_none())) {
-            saved_table[at] = Some((f, s, msix));
-        }
-    }
-    Ok(t)
-}
-
-/// Topological sleep order: Apps (0) -> NetUsb (1) -> Storage (2) -> Display (3) -> Platform (4).
-fn driver_rank(pd: u32) -> u8 {
-    match pd {
-        3 | 6 | 7 | 9 | 12 | 14 | 15 => 0,
-        4 | 5 | 10 | 13 | 52 | 54 | 55 => 1,
-        2 | 11 => 2,
-        1 | 53 => 3,
-        _ => 4,
     }
 }
 
@@ -210,15 +187,15 @@ pub fn rollback_quiesced() -> usize {
     resumed
 }
 
-/// Suspend began (`asleep = true`: Apps -> NetUsb -> Storage -> Display -> Platform)
-/// or ended (`false`: reverse order). Tracks per-driver ACK/veto and rolls back on veto.
-pub fn tell_drivers(asleep: bool) -> Result<usize, u32> {
+/// Suspend began (`asleep = true`, in ring-3 `tier_order`) or ended (`false`: reverse).
+/// Tracks per-driver ACK/veto and rolls back on veto.
+pub fn tell_drivers(asleep: bool, tier_order: u64) -> Result<usize, u32> {
     if !asleep {
         let resumed = rollback_quiesced();
         if resumed > 0 { return Ok(resumed); }
         let mut holders = crate::device_irq::holders();
         let n = holders.iter().take_while(|&&p| p != 0).count();
-        holders[..n].sort_by_key(|&p| core::cmp::Reverse(driver_rank(p)));
+        holders[..n].sort_by_key(|&p| core::cmp::Reverse(sex_pdx::power::sleep_tier_of(tier_order, p)));
         let mut told = 0;
         for &pd in &holders[..n] {
             SLEEP_ACK_STATE[pd as usize].store(0, Ordering::Release);
@@ -233,14 +210,14 @@ pub fn tell_drivers(asleep: bool) -> Result<usize, u32> {
     SLEEP_VETO_PD.store(0, Ordering::Release);
     let mut holders = crate::device_irq::holders();
     let n = holders.iter().take_while(|&&p| p != 0).count();
-    holders[..n].sort_by_key(|&p| driver_rank(p));
+    holders[..n].sort_by_key(|&p| sex_pdx::power::sleep_tier_of(tier_order, p));
     SLEEP_QUIESCED.lock().1 = 0;
     let mut told = 0;
-    for rank in 0..=4u8 {
+    for rank in 0..=3u8 {
         let mut tier = [0u32; 16];
         let mut tn = 0;
         for &pd in &holders[..n] {
-            if driver_rank(pd) != rank { continue; }
+            if sex_pdx::power::sleep_tier_of(tier_order, pd) != rank { continue; }
             SLEEP_ACK_STATE[pd as usize].store(0, Ordering::Release);
             if let Some(domain) = crate::ipc::DOMAIN_REGISTRY.get(pd) {
                 if crate::ipc::notify(domain, sex_pdx::power::OP_DEVICE_SLEEP, [1, 0, 0]) {
@@ -252,7 +229,6 @@ pub fn tell_drivers(asleep: bool) -> Result<usize, u32> {
                 }
             }
         }
-        // On SMP give drivers in this tier a brief window to ACK/veto before moving deeper.
         if tn > 0 && crate::smp::ONLINE.load(Ordering::Acquire) > 1 {
             for _ in 0..50 {
                 if check_sleep_veto().is_some() { break; }

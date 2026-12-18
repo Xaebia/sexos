@@ -868,7 +868,7 @@ pub extern "C" fn _start() -> ! {
                 pending_packet=None;
                 let mut d3_ok=false;
                 if !wired_asleep && matches!(ethernet,Some(link::Link::Pci(_))) {
-                    d3_ok=sex_pdx::device::set_power(sex_pdx::SLOT_NIC,sex_pdx::device::D3HOT).is_ok();
+                    d3_ok=sex_pdx::device::set_power(sex_pdx::SLOT_NIC,sex_pdx::device::D3HOT|sex_pdx::device::PME_WAKE).is_ok();
                     if d3_ok { wired_asleep=true; }
                 }
                 let _=sex_pdx::device::sleep_ack(true,0);
@@ -877,7 +877,7 @@ pub extern "C" fn _start() -> ! {
                 system_asleep=false;
                 let mut d0_ok=false;
                 if !wifi_transport && wired_asleep {
-                    d0_ok=sex_pdx::device::set_power(sex_pdx::SLOT_NIC,sex_pdx::device::D0).is_ok();
+                    d0_ok=sex_pdx::device::set_power(sex_pdx::SLOT_NIC,sex_pdx::device::D0|sex_pdx::device::PME_WAKE).is_ok();
                     if d0_ok { wired_asleep=false; }
                 }
                 net_irq.reset();

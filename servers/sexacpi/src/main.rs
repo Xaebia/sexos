@@ -1312,7 +1312,7 @@ pub extern "C" fn _start() -> ! {
             }
             fn enter_sleep(&mut self, tgt: sex_suspend::SleepTarget) -> sex_suspend::WakeEvent {
                 let k_tgt = if tgt == sex_suspend::SleepTarget::S3 && self.s3_ready { w::SLEEP_TARGET_S3 } else { w::SLEEP_TARGET_S0IX };
-                let r = w::call4(w::FW_SLEEP_COMMIT, k_tgt, w::WAKE_ALL, 0);
+                let r = w::call4(w::FW_SLEEP_COMMIT, k_tgt, w::WAKE_ALL, w::DEFAULT_SLEEP_TIERS);
                 if r[0] != w::OK {
                     self.aborted = true;
                     serial_println!("[sexacpi.sleep.abort] status={:#x} pd={}", r[0], r[1]);

@@ -54,6 +54,9 @@ pub const MAX_LINES: usize = 2;
 pub const OP_POWER: u64 = 6;
 pub const D0: u64 = 0;
 pub const D3HOT: u64 = 3;
+/// Optional flag OR'd into `set_power` target state to configure PME# wake in D3hot
+/// and clear PME# on return to D0 via `sex_pcipm::pm::runtime_d3hot`.
+pub const PME_WAKE: u64 = 1 << 8;
 /// rdi=slot, rsi=vector index | core << 16 → 0. Aims that vector at one core, so a
 /// queue's completions land where its worker runs. `OP_UNMASK` already aims the vector
 /// at the unmasking task's core; this is for a worker that unmasks on another's behalf.

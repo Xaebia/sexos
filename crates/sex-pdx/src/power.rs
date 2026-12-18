@@ -89,9 +89,37 @@ pub const FW_CONTROL: u64 = 24;
 pub const FW_HOTPLUG: u64 = 25;
 /// `FW_SLEEP_COMMIT`: `sexacpi` commits hardware sleep after `PowerStateMachine` &
 /// `lps0`/`_PTS` preparation. `arg` = `SLEEP_TARGET_*` (`0` = S0ix, `3` = S3),
-/// `arg2` = `WAKE_*` bitmask. Returns `[OK, wake_source, elapsed_ms, 0, 0]` or
+/// `arg2` = `WAKE_*` bitmask, `arg3` = packed 2-bit per-PD sleep tier map from ring-3
+/// (`0` = default uniform tier; else `SLEEP_TIER_ORDER`). Returns `[OK, wake_source, elapsed_ms, 0, 0]` or
 /// `[BUSY, vetoed_pd, 0, 0, 0]`.
 pub const FW_SLEEP_COMMIT: u64 = 26;
+const fn tier_shift(pd: u32) -> u32 {
+    if pd <= 15 { pd * 2 } else if pd >= 50 && pd <= 57 { 32 + (pd - 50) * 2 } else { 64 }
+}
+/// Packs ring-3 topological sleep order (0=Apps, 1=NetUsb, 2=Storage, 3=Display/Platform)
+/// for PDs 1..=15 (`bits 2*pd..`) and 50..=57 (`bits 32+2*(pd-50)..`).
+pub const fn pack_sleep_tiers(apps: &[u32], net_usb: &[u32], storage: &[u32]) -> u64 {
+    let mut map = u64::MAX; // default tier 3 (Display/Platform)
+    let groups: [(&[u32], u64); 3] = [(apps, 0), (net_usb, 1), (storage, 2)];
+    let mut g = 0;
+    while g < 3 {
+        let (pds, rank) = groups[g];
+        let mut i = 0;
+        while i < pds.len() {
+            let s = tier_shift(pds[i]);
+            if s < 64 { map = (map & !(3u64 << s)) | (rank << s); }
+            i += 1;
+        }
+        g += 1;
+    }
+    map
+}
+pub const fn sleep_tier_of(map: u64, pd: u32) -> u8 {
+    if map == 0 { return 0; }
+    let s = tier_shift(pd);
+    if s >= 64 { 3 } else { ((map >> s) & 3) as u8 }
+}
+pub const DEFAULT_SLEEP_TIERS: u64 = pack_sleep_tiers(&[3, 6, 7, 9, 12, 14, 15], &[4, 5, 10, 13, 52, 54, 55], &[2, 11]);
 /// `FW_S3_TYP`: records `\_S3` sleep type (`typ_a | (typ_b << 8)`) from AML.
 pub const FW_S3_TYP: u64 = 27;
 pub const SLEEP_TARGET_S0IX: u64 = 0;
