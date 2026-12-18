@@ -435,6 +435,36 @@ mod guest {
         let mut recording: Option<Vec<Frame>> = None;
         let mut lost = 0u64;
         let mut block = [[0i16; 2]; 1024];
+        let caller_pd = app.window.target;
+        let studio_pd = if sex_pdx::sound_ring::index_of(app.window.target).is_some() {
+            app.window.target
+        } else {
+            0
+        };
+        // Per sex_pdx::app_visibility, a newly opened window starts shown.
+        let mut window_shown = true;
+        let mut ll_cfg = moan::low_latency::authorize_low_latency_session(
+            caller_pd,
+            studio_pd,
+            window_shown,
+            moan::low_latency::BUFFER_FRAMES_64,
+            RATE,
+        )
+        .unwrap_or(moan::low_latency::LowLatencyConfig::STANDARD_512);
+        let mut ll_engine = moan::low_latency::LowLatencyEngine::new(ll_cfg, 0).ok();
+        let mut ll_block_frames = if ll_cfg.is_low_latency_64() {
+            moan::low_latency::BUFFER_FRAMES_64
+        } else {
+            block.len()
+        };
+        let mut ll_in64 = [[0i16; 2]; moan::low_latency::BUFFER_FRAMES_64];
+        let mut ll_out64 = [[0i16; 2]; moan::low_latency::BUFFER_FRAMES_64];
+        sex_pdx::serial_record!(
+            "[moan.low_latency] mode={} frames={} budget_ms={}",
+            if ll_cfg.is_low_latency_64() { "64f" } else { "standard" },
+            ll_block_frames,
+            ll_cfg.budget_ticks
+        );
         let mut meters: [serenade_core::LevelMeter; moan::MAX_TRACKS] =
             core::array::from_fn(|_| serenade_core::LevelMeter::new(2, RATE, 800, 18.0));
         let mut master_meter = serenade_core::LevelMeter::new(2, RATE, 800, 18.0);
@@ -510,6 +540,28 @@ mod guest {
                 app.present();
                 app.ui.tick(weft::sexos::now());
                 let mut out = Vec::new();
+                let mut apply_visibility = |shown: bool| {
+                    if window_shown == shown {
+                        return;
+                    }
+                    window_shown = shown;
+                    ll_cfg = moan::low_latency::authorize_low_latency_session(
+                        caller_pd,
+                        studio_pd,
+                        window_shown,
+                        moan::low_latency::BUFFER_FRAMES_64,
+                        RATE,
+                    )
+                    .unwrap_or(moan::low_latency::LowLatencyConfig::STANDARD_512);
+                    ll_block_frames = if ll_cfg.is_low_latency_64() {
+                        moan::low_latency::BUFFER_FRAMES_64
+                    } else {
+                        block.len()
+                    };
+                    if let Some(eng) = ll_engine.as_mut() {
+                        eng.set_enabled_64(ll_cfg.is_low_latency_64());
+                    }
+                };
                 if let Some(e) =
                     app.window
                         .next_within(if (plugin.busy() || voice_job.is_some()) && !playing && recording.is_none() {
@@ -518,11 +570,19 @@ mod guest {
                             4
                         })
                 {
-                    if let Some(ev) = weft::sexos::event(e) { out.extend(studio.handle_event(&mut app.ui, ev)); }
+                    match e {
+                        sex_app::Event::Hidden(_) => apply_visibility(false),
+                        sex_app::Event::Shown => apply_visibility(true),
+                        other => if let Some(ev) = weft::sexos::event(other) { out.extend(studio.handle_event(&mut app.ui, ev)); },
+                    }
                 }
                 for _ in 0..64 {
                     let Some(e) = app.window.poll() else { break };
-                    if let Some(ev) = weft::sexos::event(e) { out.extend(studio.handle_event(&mut app.ui, ev)); }
+                    match e {
+                        sex_app::Event::Hidden(_) => apply_visibility(false),
+                        sex_app::Event::Shown => apply_visibility(true),
+                        other => if let Some(ev) = weft::sexos::event(other) { out.extend(studio.handle_event(&mut app.ui, ev)); },
+                    }
                 }
                 out
             } else {
@@ -1002,13 +1062,15 @@ mod guest {
                             lost_meter_frames
                         );
                     }
+                    let mut room_left = s.room();
                     let mut budget = moan::meter_history::fill_budget(
-                        s.room(),
+                        room_left,
                         end.saturating_sub(at),
-                        block.len(),
+                        ll_block_frames,
                     );
                     while budget > 0 {
-                        let n = block.len().min(budget);
+                        let t_start = weft::sexos::now();
+                        let n = ll_block_frames.min(budget);
                         let start = at;
                         let mut track_offsets = [0usize; moan::MAX_TRACKS];
                         studio.session.render_processed_observed(
@@ -1019,11 +1081,48 @@ mod guest {
                                 track_offsets[track] += 1;
                             },
                         );
-                        for (index, frame) in block[..n].iter().enumerate() {
-                            history.write(moan::MAX_TRACKS, start + index, *frame);
-                        }
-                        let written = s.write(&block[..n]);
+                        let ring_underrun = !prefill && s.pending() == 0;
+                        let written = if ll_cfg.is_low_latency_64()
+                            && n == moan::low_latency::BUFFER_FRAMES_64
+                        {
+                            if let Some(eng) = ll_engine.as_mut() {
+                                ll_in64.copy_from_slice(&block[..n]);
+                                let render_ticks = weft::sexos::now().saturating_sub(t_start);
+                                if ring_underrun {
+                                    eng.record_underrun(1);
+                                }
+                                let processed = eng
+                                    .process_64(&ll_in64, &mut ll_out64, room_left, render_ticks)
+                                    .is_ok();
+                                let src = if processed { &ll_out64[..] } else { &block[..n] };
+                                for (index, frame) in src.iter().enumerate() {
+                                    history.write(moan::MAX_TRACKS, start + index, *frame);
+                                }
+                                s.write(src)
+                            } else {
+                                for (index, frame) in block[..n].iter().enumerate() {
+                                    history.write(moan::MAX_TRACKS, start + index, *frame);
+                                }
+                                s.write(&block[..n])
+                            }
+                        } else {
+                            for (index, frame) in block[..n].iter().enumerate() {
+                                history.write(moan::MAX_TRACKS, start + index, *frame);
+                            }
+                            let wrote = s.write(&block[..n]);
+                            let render_ticks = weft::sexos::now().saturating_sub(t_start);
+                            if let Some(eng) = ll_engine.as_mut() {
+                                eng.observe_live_block(
+                                    &block[..wrote],
+                                    room_left,
+                                    ring_underrun,
+                                    render_ticks,
+                                );
+                            }
+                            wrote
+                        };
                         assert_eq!(written, n);
+                        room_left = room_left.saturating_sub(written);
                         at += written;
                         budget -= written;
                     }
@@ -1053,6 +1152,21 @@ mod guest {
                         s.close();
                         studio.transport_cursor(&mut app.ui, None);
                         studio.message(&mut app.ui, "Finished playing");
+                        if let Some(eng) = ll_engine.as_mut() {
+                            let m = eng.metrics();
+                            sex_pdx::serial_record!(
+                                "[moan.low_latency] mode={} blocks={} frames={} underruns={} overruns={} glitches={} deadline_misses={} max_ticks={}",
+                                if eng.config().is_low_latency_64() { "64f" } else { "standard" },
+                                m.blocks_processed,
+                                m.frames_processed,
+                                m.underruns,
+                                m.overruns,
+                                m.glitches,
+                                m.deadline_misses,
+                                m.max_render_ticks
+                            );
+                            eng.reset_metrics();
+                        }
                         sex_pdx::serial_record!("[moan.finished] frames={}", at - playback_start);
                     }
                 }
