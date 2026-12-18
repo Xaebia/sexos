@@ -217,6 +217,8 @@ impl Ui {
     pub fn root(&self) -> Id { self.layers[0].root }
     pub fn theme(&self) -> &Theme { &self.theme }
     pub fn strings(&self) -> &Strings { &self.strings }
+    /// `true` when the active UI language flows right-to-left (`ar`, `he`, ...).
+    pub fn is_rtl(&self) -> bool { self.strings.direction() == sex_l10n::Direction::Rtl }
     /// A translated string (see [`Strings::format`]).
     pub fn tr(&self, id: &str) -> String { self.strings.get(id) }
 
@@ -245,6 +247,7 @@ impl Ui {
         self.builtin_commands();
         for c in keep { self.commands.add(c); }
         self.relayout();
+        self.full_damage = true;
     }
     /// The window's pixel area changed.
     pub fn resize(&mut self, width: u32, height: u32) { self.size = (width.max(1), height.max(1)); self.relayout(); self.full_damage = true; }
@@ -524,10 +527,28 @@ impl Ui {
         let mut content_bottom: f32 = 0.0;
         if let Kind::Scroll { y, .. } = node.kind { child_origin.y -= y; }
         let kids = node.children.clone();
-        for c in kids {
-            self.place(c, child_origin, !shown);
-            let cr = self.node(c).rect;
+        for c in &kids {
+            self.place(*c, child_origin, !shown);
+            let cr = self.node(*c).rect;
             content_bottom = content_bottom.max(cr.bottom() - child_origin.y);
+        }
+        // Mirror horizontal rows when the active UI language is right-to-left (Arabic, Hebrew).
+        let is_row = shown
+            && self.is_rtl()
+            && kids.len() > 1
+            && self.tree.style(t).is_ok_and(|s| s.flex_direction == FlexDirection::Row);
+        if is_row {
+            let left = rect.x + l.padding.left;
+            let right = rect.x + rect.w - l.padding.right;
+            for c in &kids {
+                let cr = self.node(*c).rect;
+                if cr.is_empty() { continue; }
+                let mirrored_x = right - (cr.x - left) - cr.w;
+                let dx = mirrored_x - cr.x;
+                if dx != 0.0 {
+                    self.shift_x(*c, dx);
+                }
+            }
         }
         if let Kind::Scroll { y, content } = &mut self.node_mut(id).kind {
             let pad = l.padding.bottom;
@@ -657,8 +678,44 @@ impl Ui {
         match &mut self.node_mut(id).kind { Kind::Field(f) => Some(f), _ => None }
     }
 
+    fn shift_x(&mut self, id: Id, dx: f32) {
+        let kids = {
+            let n = self.node_mut(id);
+            n.rect.x += dx;
+            n.children.clone()
+        };
+        for c in kids {
+            self.shift_x(c, dx);
+        }
+    }
+
     pub(crate) fn new_field(text: &str, placeholder: &str) -> Kind {
-        Kind::Field(Box::new(FieldState { edit: LineEdit::new(text), placeholder: placeholder.into(), password: false, scroll: 0.0, multiline: false, vscroll: 0.0 }))
+        Kind::Field(Box::new(FieldState { edit: LineEdit::new(text), placeholder: placeholder.into(), password: false, scroll: 0.0, multiline: false, vscroll: 0.0, ime: FieldIme::default() }))
+    }
+
+    /// Updates IME composition preedit underline and candidate popup on a field.
+    pub fn set_field_ime(&mut self, id: Id, preedit: &str, underline: (usize, usize), candidates: &[&str], selected: usize) {
+        if let Some(f) = self.field_mut(id) {
+            f.edit.set_ime_preedit(preedit, underline);
+            f.ime = FieldIme {
+                preedit: preedit.into(),
+                underline,
+                candidates: candidates.iter().map(|s| String::from(*s)).collect(),
+                selected,
+            };
+            self.damage_node(id);
+            self.full_damage = true;
+        }
+    }
+
+    /// Clears any active IME composition preedit/candidates on a field.
+    pub fn clear_field_ime(&mut self, id: Id) {
+        if let Some(f) = self.field_mut(id) {
+            f.edit.clear_ime_preedit();
+            f.ime = FieldIme::default();
+            self.damage_node(id);
+            self.full_damage = true;
+        }
     }
 
     /// Keeps the tab commands enabled only when a document tab strip exists.

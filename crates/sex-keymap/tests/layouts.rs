@@ -183,6 +183,8 @@ fn the_languages_sexos_speaks_have_their_letters() {
         ("gr", 0x1E, 'α', 'Α'), ("gr", 0x11, 'ς', 'Σ'),
         ("il", 0x1E, 'ש', 'A'), ("il", 0x12, 'ק', 'E'),
         ("ge", 0x10, 'ქ', 'Q'), ("ge", 0x11, 'წ', 'ჭ'), ("ge", 0x1F, 'ს', 'შ'),
+        ("ara", 0x1E, 'ش', '\u{0650}'), ("ara", 0x23, 'ا', 'أ'), ("ara", 0x22, 'ل', 'أ'),
+        ("jp", 0x1E, 'a', 'A'),
     ] {
         let mut k = kb(name);
         assert_eq!(ch(&mut k, key), Some(plain), "{name} {key:#x}");

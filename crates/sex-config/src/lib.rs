@@ -80,22 +80,22 @@ pub const WALLPAPERS: &[&str] = &["sexos", "dusk", "forest", "ocean", "slate", "
 /// Keyboard layouts, by `sex_keymap` name (stored by name, so append only).
 pub const LAYOUTS: &[&str] = &[
     "us", "us-intl", "gb", "de", "fr", "es", "it", "pt", "se", "fi", "no", "dk", "us-dvorak", "us-colemak", "zh-pinyin", "ru",
-    "ua", "pl", "tr", "gr", "il", "ge", "ko-2set", "vi-telex",
+    "ua", "pl", "tr", "gr", "il", "ge", "ko-2set", "vi-telex", "ara", "jp",
 ];
 /// Languages SexOS speaks, as BCP 47 tags: the same list, in the same order, as
 /// `sex_l10n::TAGS` (its tests check). Append only.
 pub const LANGUAGES: &[&str] = &[
-    "en", "es", "pt-BR", "fr", "de", "it", "sh-Latn", "sh-Cyrl", "ru", "ka", "el", "he", "pl", "tr", "ja", "vi", "zh-Hans-CN", "zh-Hant-TW", "ko", "uk",
+    "en", "es", "pt-BR", "fr", "de", "it", "sh-Latn", "sh-Cyrl", "ru", "ka", "el", "he", "pl", "tr", "ja", "vi", "zh-Hans-CN", "zh-Hant-TW", "ko", "uk", "ar",
 ];
 /// The keyboard each language types with, in [`LANGUAGES`] order: the first of the
 /// language's keyboards (`sex_l10n::Language::keyboards`) that [`LAYOUTS`] has. The Shell
 /// puts it in the Super+Ctrl+Space cycle right after the person's own layout.
 pub const LANGUAGE_KEYBOARDS: &[&str] = &[
-    "us", "es", "pt", "fr", "de", "it", "us", "us", "ru", "ge", "gr", "il", "pl", "tr", "us", "vi-telex", "zh-pinyin", "us", "ko-2set", "ua",
+    "us", "es", "pt", "fr", "de", "it", "us", "us", "ru", "ge", "gr", "il", "pl", "tr", "jp", "vi-telex", "zh-pinyin", "us", "ko-2set", "ua", "ara",
 ];
 /// `locale.formats`: "same" (follow the language) then every language. Append only.
 pub const FORMATS: &[&str] = &[
-    "same", "en", "es", "pt-BR", "fr", "de", "it", "sh-Latn", "sh-Cyrl", "ru", "ka", "el", "he", "pl", "tr", "ja", "vi", "zh-Hans-CN", "zh-Hant-TW", "ko", "uk",
+    "same", "en", "es", "pt-BR", "fr", "de", "it", "sh-Latn", "sh-Cyrl", "ru", "ka", "el", "he", "pl", "tr", "ja", "vi", "zh-Hans-CN", "zh-Hant-TW", "ko", "uk", "ar",
 ];
 /// Time zones by IANA name. Append-only; `sex-time` holds their rules.
 pub const ZONES: &[&str] = &[
@@ -944,5 +944,32 @@ mod tests {
         assert_eq!(legacy.value(id::STICKY_TIMEOUT_MS), 3_000);
         assert_eq!(legacy.value(id::SLOW_DELAY_MS), 300);
         assert_eq!(legacy.value(id::BOUNCE_MS), 250);
+    }
+
+    #[test]
+    fn upgraded_machine_without_locale_preserves_english_and_setup_flags() {
+        // Rule 1: an existing machine's settings.toml from before localization has no [locale]
+        // section and already has setup.done = true. Loading it must keep English ("en"),
+        // "same" formats, and never trigger the setup assistant or overwrite existing keys.
+        let mut cfg = Config::new();
+        let report = cfg.read(
+            b"[appearance]\ntheme = \"dark\"\n[desktop]\nwallpaper = \"ocean\"\n[setup]\ndone = true\nlater = false\n[keyboard]\nlayout = \"de\"\n",
+        );
+        assert_eq!(report, Report { taken: 5, unknown: 0, invalid: 0 });
+        assert_eq!(cfg.language(), "en");
+        assert_eq!(cfg.formats_language(), "en");
+        assert_eq!(cfg.value(id::LANGUAGE), 0);
+        assert_eq!(cfg.value(id::FORMATS), 0);
+        assert!(cfg.flag(id::SETUP_DONE));
+        assert!(!cfg.flag(id::SETUP_LATER));
+        assert_eq!(cfg.choice(id::LAYOUT), Some("de"));
+
+        // Arabic round-trips cleanly by tag name and formats_language.
+        let mut ar_cfg = Config::new();
+        let ar_report = ar_cfg.read(b"[locale]\nlanguage = \"ar\"\nformats = \"same\"\n[keyboard]\nlayout = \"ara\"\n");
+        assert_eq!(ar_report, Report { taken: 3, unknown: 0, invalid: 0 });
+        assert_eq!(ar_cfg.language(), "ar");
+        assert_eq!(ar_cfg.formats_language(), "ar");
+        assert_eq!(ar_cfg.choice(id::LAYOUT), Some("ara"));
     }
 }

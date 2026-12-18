@@ -23,6 +23,10 @@ fn hangul() -> &'static mut sex_ime::hangul::Hangul { unsafe { &mut *core::ptr::
 static mut TELEX: sex_ime::telex::Telex = sex_ime::telex::Telex::new();
 #[allow(static_mut_refs)]
 fn telex() -> &'static mut sex_ime::telex::Telex { unsafe { &mut *core::ptr::addr_of_mut!(TELEX) } }
+/// Japanese Romaji -> Kana/Kanji IME, used while the `jp` layout is active.
+static mut JAPANESE: sex_ime::Japanese = sex_ime::Japanese::new();
+#[allow(static_mut_refs)]
+fn japanese() -> &'static mut sex_ime::Japanese { unsafe { &mut *core::ptr::addr_of_mut!(JAPANESE) } }
 
 /// Gives a committed text to the program, one character at a time.
 fn commit_text(text: &str, push: &mut impl FnMut(Key)) {
@@ -123,7 +127,7 @@ pub fn typed_char(raw: u8) -> Option<char> {
     }
 }
 
-/// While the Pinyin layout is active, offers the press to the input method.
+/// While the Pinyin or Japanese layout is active, offers the press to the input method.
 /// `None`: not the method's, deliver the key as usual. `Some(changed)`: the
 /// method took it; each committed character went to `push` as a
 /// [`sex_pdx::app_key::KEY_TEXT`] key, and `changed` says the pre-edit or its
@@ -133,7 +137,7 @@ pub fn compose(key: Key, raw: u8, mut push: impl FnMut(Key)) -> Option<bool> {
     let name = keyboard().layout().name;
     if key.control { return None; }
     if name == "ko-2set" || name == "vi-telex" { return compose_syllables(name, key, raw, &mut push); }
-    if name != "zh-pinyin" { return None; }
+    if name != "zh-pinyin" && name != "jp" { return None; }
     let input = match raw {
         0x01 => Input::Escape, 0x0E => Input::Backspace, 0x1C => Input::Enter, 0x39 => Input::Space,
         0x0C => Input::PrevPage, 0x0D => Input::NextPage,
@@ -143,14 +147,20 @@ pub fn compose(key: Key, raw: u8, mut push: impl FnMut(Key)) -> Option<bool> {
             _ => Input::Other,
         },
     };
-    let ime = pinyin();
-    match ime.key(input) {
+    let (outcome, committed) = if name == "jp" {
+        let ime = japanese();
+        let o = ime.key(input);
+        (o, ime.committed())
+    } else {
+        let ime = pinyin();
+        let o = ime.key(input);
+        (o, ime.committed())
+    };
+    match outcome {
         Outcome::Pass => None,
         Outcome::Changed => Some(true),
         Outcome::Commit => {
-            for c in ime.committed().chars() {
-                push(Key { code: sex_pdx::app_key::KEY_TEXT, shift: false, control: false, alt: false, keypad: false, text: sex_pdx::app_key::Text::Char(c) });
-            }
+            commit_text(committed, &mut push);
             Some(true)
         }
     }
@@ -158,11 +168,22 @@ pub fn compose(key: Key, raw: u8, mut push: impl FnMut(Key)) -> Option<bool> {
 
 /// What the panel shows while composing: `nihao  1 你好 2 ...`, or empty.
 pub fn preedit_line(out: &mut [u8]) -> usize {
-    let ime = pinyin();
     let mut n = 0;
     let mut put = |s: &str, n: &mut usize| { let b = s.as_bytes(); if *n + b.len() <= out.len() { out[*n..*n + b.len()].copy_from_slice(b); *n += b.len(); } };
     if hangul().active() { put(hangul().preedit(), &mut n); return n; }
     if telex().active() { put(telex().preedit(), &mut n); return n; }
+    if japanese().active() {
+        let jp = japanese();
+        put(jp.preedit(), &mut n);
+        let popup = jp.candidate_popup();
+        for (i, word) in popup.iter().enumerate() {
+            let digit = [b' ', b' ', b'1' + i as u8, b' '];
+            put(core::str::from_utf8(&digit).unwrap_or(" "), &mut n);
+            put(word, &mut n);
+        }
+        return n;
+    }
+    let ime = pinyin();
     if !ime.active() { return 0; }
     put(ime.preedit(), &mut n);
     for (i, word) in ime.candidates().enumerate() {
@@ -176,6 +197,7 @@ pub fn preedit_line(out: &mut [u8]) -> usize {
 /// Steps to the next chosen layout; returns its panel label and title.
 pub fn next() -> (&'static str, &'static str) {
     pinyin().key(sex_ime::Input::Escape);
+    japanese().key(sex_ime::Input::Escape);
     *hangul() = sex_ime::hangul::Hangul::new();
     *telex() = sex_ime::telex::Telex::new();
     let def = keyboard().next_layout();
@@ -189,6 +211,7 @@ pub fn active_label() -> &'static str { keyboard().layout().label }
 pub fn reset() {
     unsafe { *core::ptr::addr_of_mut!(KEYBOARD) = sex_keymap::Keyboard::new(); CHOSEN = -1; }
     *pinyin() = sex_ime::Pinyin::new();
+    *japanese() = sex_ime::Japanese::new();
     *hangul() = sex_ime::hangul::Hangul::new();
     *telex() = sex_ime::telex::Telex::new();
 }
