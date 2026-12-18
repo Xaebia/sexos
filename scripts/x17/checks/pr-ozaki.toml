@@ -19,7 +19,7 @@ wait = 6
 expect = [
   '\[ozakirun\] compiled kernel=residue_gemm bytes=\d+ regs=\d+',
   '\[ozakirun\] schedule slices=\d+ bits=\d+',
-  '\[ozakirun\] slices=\d+ m=32 n=32 k=32 wrong=0 untouched_bad=0 identical=1024/1024',
+  '\[ozakirun\] slices=\d+ m=32 n=32 k=32 wrong=0 untouched_bad=0 identical=1024/1024 agree_bits=\d+ imma_wrong=0',
   '\[ozakirun\] complete fp64_gemm=32x32x32',
 ]
 forbid = ['ozakirun\.fatal', '\[ozakirun\] stopped', '(?i)panic']

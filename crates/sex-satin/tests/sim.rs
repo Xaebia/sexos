@@ -188,6 +188,52 @@ impl Gpu {
                 }
                 moved = true;
             }
+            // IMMA.16832.S8.S8, warp by warp: the PTX ISA's m16n8k32 fragments
+            // (group g = lane / 4, t = lane % 4): A a0/a2 row g, a1/a3 row g + 8,
+            // k = 4t + byte (+16 for a2/a3); B b0/b1 col g, k = 4t + byte (+16 for b1);
+            // C/D c0/c1 row g, c2/c3 row g + 8, col 2t + (i & 1).
+            for w in 0..ths.len().div_ceil(32) {
+                let n = ths.len();
+                let warp = &mut ths[w * 32..((w + 1) * 32).min(n)];
+                let Some(Ev::Imma { pc, .. }) = warp.first().and_then(|t| t.at) else { continue };
+                if warp.len() != 32 || !warp.iter().all(|t| !t.done && matches!(t.at, Some(Ev::Imma { pc: q, .. }) if q == pc)) {
+                    continue;
+                }
+                let (mut am, mut bm, mut cm) = ([[0i32; 32]; 16], [[0i32; 8]; 32], [[0i32; 8]; 16]);
+                let sb = |w: u32, j: usize| (w >> (8 * j)) as u8 as i8 as i32;
+                for (l, t) in warp.iter().enumerate() {
+                    let Some(Ev::Imma { a, b, c, .. }) = t.at else { unreachable!() };
+                    let (g, q) = (l / 4, l % 4);
+                    for j in 0..4 {
+                        am[g][4 * q + j] = sb(a[0], j);
+                        am[g + 8][4 * q + j] = sb(a[1], j);
+                        am[g][4 * q + j + 16] = sb(a[2], j);
+                        am[g + 8][4 * q + j + 16] = sb(a[3], j);
+                        bm[4 * q + j][g] = sb(b[0], j);
+                        bm[4 * q + j + 16][g] = sb(b[1], j);
+                    }
+                    cm[g][2 * q] = c[0] as i32;
+                    cm[g][2 * q + 1] = c[1] as i32;
+                    cm[g + 8][2 * q] = c[2] as i32;
+                    cm[g + 8][2 * q + 1] = c[3] as i32;
+                }
+                for i in 0..16 {
+                    for jn in 0..8 {
+                        let dot: i32 = (0..32).map(|k| am[i][k] * bm[k][jn]).fold(0i32, |x, y| x.wrapping_add(y));
+                        cm[i][jn] = cm[i][jn].wrapping_add(dot);
+                    }
+                }
+                for (l, t) in warp.iter_mut().enumerate() {
+                    let Some(Ev::Imma { d, .. }) = t.at else { unreachable!() };
+                    let (g, q) = (l / 4, l % 4);
+                    let v = [cm[g][2 * q], cm[g][2 * q + 1], cm[g + 8][2 * q], cm[g + 8][2 * q + 1]];
+                    for (k, x) in v.iter().enumerate() {
+                        t.r[d as usize + k] = *x as u32;
+                    }
+                    t.at = None;
+                }
+                moved = true;
+            }
             // The workgroup barrier.
             let live: Vec<usize> = (0..ths.len()).filter(|&i| !ths[i].done).collect();
             if !moved && live.iter().all(|&i| matches!(ths[i].at, Some(Ev::Bar))) {
@@ -260,6 +306,24 @@ impl Gpu {
             let fl = f32::from_bits;
             match (base, opc) {
                 (_, 0x94d) => out!(Ev::Exit),
+                (_, 0x237) => {
+                    // IMMA.16832.S8.S8 (only the ptxas form: modifier bytes 0x5c, 0x40).
+                    assert_eq!((f(72, 8), f(80, 8)), (0x5c, 0x40), "IMMA modifiers");
+                    let (an, bn, cn) = (f(24, 8), f(32, 8), f(64, 8));
+                    let a4 = [reg(&r, an), reg(&r, an + 1), reg(&r, an + 2), reg(&r, an + 3)];
+                    let b2 = [reg(&r, bn), reg(&r, bn + 1)];
+                    let c4 = [reg(&r, cn), reg(&r, cn + 1), reg(&r, cn + 2), reg(&r, cn + 3)];
+                    assert!(d + 3 < regs as u64, "IMMA D beyond REGISTER_COUNT_V");
+                    out!(Ev::Imma { pc: pc - 16, d, a: a4, b: b2, c: c4 })
+                }
+                (_, 0x226) => {
+                    // IDP.4A.S8.S8: c + the dot product of a and b as four signed bytes.
+                    assert_eq!(f(72, 8), 0x06, "IDP modifiers");
+                    let bv = reg(&r, f(32, 8));
+                    let sb = |w: u32, j: u32| (w >> (8 * j)) as u8 as i8 as i32;
+                    let dot = (0..4).map(|j| sb(a, j) * sb(bv, j)).sum::<i32>();
+                    set(&mut r, d, c.wrapping_add(dot as u32));
+                }
                 (_, 0x918) => {}
                 (_, 0x947) => {
                     let rel = ((f(34, 48) as i64) << 16 >> 16) * 4;
@@ -517,6 +581,8 @@ enum Ev {
     Bar,
     /// At a shuffle: its address, destination register, this lane's value, the lane xor.
     Shfl { pc: u64, d: u64, val: u32, lane: u32 },
+    /// At an IMMA.16832.S8.S8: its address, D, and this lane's A (4), B (2), C (4).
+    Imma { pc: u64, d: u64, a: [u32; 4], b: [u32; 2], c: [u32; 4] },
 }
 
 struct Th {
@@ -1000,6 +1066,37 @@ fn unrolled_loops_fused_math_and_halves_compute_what_the_shader_says() {
         let want = [s, t, u, half_bits_to_f32(halves[g % 8]), half_bits_to_f32(halves[(g + 3) % 8]), p, 4.0];
         for (n, w) in want.iter().enumerate() {
             assert_eq!(got[g * 7 + n], w.to_bits(), "invocation {g} output {n}: {} vs {w}", f32::from_bits(got[g * 7 + n]));
+        }
+    }
+}
+
+/// Ozaki-II residue slice on the tensor cores (`imma::residue_gemm_imma`): 32 x 64
+/// times 64 x 24 signed residues of modulus 251, IMMA.16832.S8.S8 per 32 of K, against
+/// the plain integer product. The simulator plays the PTX ISA's m16n8k32 fragments.
+#[test]
+fn residue_gemm_imma_runs() {
+    let (m, n, kd) = (32usize, 24usize, 64usize);
+    let k = sex_bobbin::imma::residue_gemm_imma((kd / 32) as u32).unwrap();
+    sex_bobbin::sched::verify(&k.code).unwrap();
+    let r = |s: usize| (((s.wrapping_mul(2654435761) >> 7) % 251) as i32 - 125) as i8;
+    let a: Vec<i8> = (0..m * kd).map(r).collect(); // row-major
+    let bt: Vec<i8> = (0..n * kd).map(|i| r(i + 5000)).collect(); // column-major: bt[col * k + t]
+    let pack = |v: &[i8]| -> Vec<u32> { v.chunks(4).map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8])).collect() };
+    let mut cx = Ctx::new();
+    let va = cx.buffer_u32(&pack(&a));
+    let vb = cx.buffer_u32(&pack(&bt));
+    let vc = cx.buffer_u32(&vec![0xdead_beef; m * n]);
+    let mut root = Root::default();
+    root.set_buffer(0, va, (m * kd) as u32).unwrap();
+    root.set_buffer(1, vb, (n * kd) as u32).unwrap();
+    root.set_buffer(2, vc, (m * n * 4) as u32).unwrap();
+    root.set_push(0, &[kd as u32, n as u32]).unwrap();
+    cx.run(&k, &mut root, [(n / 8) as u32, (m / 16) as u32, 1]);
+    let c = cx.read(vc, m * n);
+    for i in 0..m {
+        for j in 0..n {
+            let want: i32 = (0..kd).map(|t| a[i * kd + t] as i32 * bt[j * kd + t] as i32).sum();
+            assert_eq!(c[i * n + j] as i32, want, "c[{i},{j}]");
         }
     }
 }
