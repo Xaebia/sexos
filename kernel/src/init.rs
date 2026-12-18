@@ -322,12 +322,7 @@ pub fn init() {
         let pd=crate::ipc::DOMAIN_REGISTRY.get(incarnation.target).unwrap();
         let spindle=incarnation.app==sex_pdx::app_catalog::App::Spindle;
         for (slot,service) in [(sex_pdx::SLOT_DISPLAY,sexdisp_id),(sex_pdx::SLOT_STORAGE,sexfiles_id),(sex_pdx::SLOT_SHELL,silkshell_id),(sex_pdx::SLOT_LINEN,linen_id),(sex_pdx::SLOT_BELL,sexbell_id)].into_iter().take(if spindle{5}else{3}){
-            // Every route slot must still be empty; nothing may collide.
-            match pd.find_capability(slot as u32).map(|c|c.data) {
-                None=>{},
-                _=>panic!("BOOT_SUCCESSOR_ROUTE_COLLISION"),
-            }
-            pd.grant_capability(slot,crate::capability::CapabilityData::Domain(service));
+            grant_fresh(pd,slot,crate::capability::CapabilityData::Domain(service),"BOOT_SUCCESSOR_ROUTE_COLLISION");
         }
         if incarnation.app==sex_pdx::app_catalog::App::Browser {
             // Normal Browser startup and typed source protocols use Net. Bell
@@ -337,8 +332,7 @@ pub fn init() {
             grant_browser_successor_route(pd,sex_pdx::SLOT_BELL,sexbell_id);
         }
         for slot in [incarnation.close_slot,incarnation.route_slot]{
-            assert!(shell.find_capability(slot as u32).is_none(),"BOOT_SUCCESSOR_SHELL_COLLISION");
-            shell.grant_capability(slot,crate::capability::CapabilityData::Domain(incarnation.target));
+            grant_fresh(shell,slot,crate::capability::CapabilityData::Domain(incarnation.target),"BOOT_SUCCESSOR_SHELL_COLLISION");
         }
     }
     for id in sex_pdx::app_catalog::TARGETS{
@@ -371,6 +365,10 @@ pub fn init() {
         verify_browser_source_grants(seed_holder,plan);
         serial_println!("[boot.entropy.source] holder={} task={} slot={} consumer={} consumer_task={} source=rdseed attempts={} runtime_mint=0",sexnet_id,seed_grant.holder.task,plan.entropy_slot(),plan.target(),seed_grant.consumer.task,sex_pdx::entropy_source::ATTEMPTS);
         serial_println!("[boot.clock.source] holder={} task={} slot={} consumer={} consumer_task={} source=q35_cmos_utc attempts=4 precision=1 runtime_mint=0",sexnet_id,clock_grant.holder.task,plan.clock_slot(),plan.target(),clock_grant.consumer.task);
+        serial_println!("[boot.trust.policy] holder={} task={} slot={} consumer={} consumer_task={} profile={} root_bytes={} runtime_mint=0",sexnet_id,trust_grant.holder.task,plan.trust_slot(),plan.target(),trust_grant.consumer.task,trust_grant.profile,sex_pdx::trust_config::ROOT_DER.len());
+        assert_eq!(sex_pdx::network_config::HOST_NAME,sex_pdx::trust_config::EXPECTED_NAME.as_bytes(),"BOOT_TLS_EXPECTED_NAME");
+        assert!(sex_pdx::network_config::Config::CONTROLLED.tls_endpoint().is_some(),"BOOT_TLS_ENDPOINT_PROFILE");
+        serial_println!("[boot.network.tls] holder={} task={} consumer={} consumer_task={} profile=1 peer_port=46080 origin=immutable_boot_profile runtime_mint=0",sexnet_id,trust_grant.holder.task,plan.target(),trust_grant.consumer.task);
     }
     // Independent, exact BOOT source for the status-bar publisher. Its bounded
     // read mechanism supplies explicit snapshots; neither timer cadence nor
@@ -406,13 +404,6 @@ pub fn init() {
     grant_fresh(bar_holder,sex_pdx::clock_source::SLOT,crate::capability::CapabilityData::ClockSource(
         sex_pdx::clock_source::Grant{holder:bar_identity,consumer:bar_identity,source:sex_pdx::clock_source::CMOS_UTC}),"BOOT_BAR_CLOCK_SLOT_COLLISION");
     serial_println!("[boot.silkbar.clock.source] holder={} task={} slot={} consumer={} consumer_task={} source=q35_cmos_utc attempts=4 precision=1 runtime_mint=0",bar_identity.pd,bar_identity.task,sex_pdx::clock_source::SLOT,bar_identity.pd,bar_identity.task);
-    for plan in sex_pdx::browser_sources::PLANS.iter().copied(){
-        let(_,_,trust_grant)=browser_source_grants(seed_holder,plan);
-        serial_println!("[boot.trust.policy] holder={} task={} slot={} consumer={} consumer_task={} profile={} root_bytes={} runtime_mint=0",sexnet_id,trust_grant.holder.task,plan.trust_slot(),plan.target(),trust_grant.consumer.task,trust_grant.profile,sex_pdx::trust_config::ROOT_DER.len());
-        assert_eq!(sex_pdx::network_config::HOST_NAME,sex_pdx::trust_config::EXPECTED_NAME.as_bytes(),"BOOT_TLS_EXPECTED_NAME");
-        assert!(sex_pdx::network_config::Config::CONTROLLED.tls_endpoint().is_some(),"BOOT_TLS_ENDPOINT_PROFILE");
-        serial_println!("[boot.network.tls] holder={} task={} consumer={} consumer_task={} profile=1 peer_port=46080 origin=immutable_boot_profile runtime_mint=0",sexnet_id,trust_grant.holder.task,plan.target(),trust_grant.consumer.task);
-    }
     // Two finite Spindle incarnations share only the fixed peer service edge.
     // This is BOOT genesis; neither app receives NIC metadata or config rights.
     assert!(sexnet_id!=0,"BOOT_SPINDLE_NETWORK_SERVICE");

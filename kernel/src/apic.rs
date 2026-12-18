@@ -330,7 +330,7 @@ unsafe fn lapic_counts_over(lapic_ptr: *mut u32, wait: impl FnOnce() -> bool) ->
 }
 
 /// `ms` milliseconds by PIT channel 2 (one-shot); false if its output never went high.
-fn pit_wait(ms: u64) -> bool {
+pub(crate) fn pit_wait(ms: u64) -> bool {
     use x86_64::instructions::port::Port;
     const PIT_FREQ: u64 = 1_193_182;
     let count = ((PIT_FREQ * ms) / 1000).min(65535) as u16;

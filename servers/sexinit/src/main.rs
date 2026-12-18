@@ -22,7 +22,7 @@ extern crate alloc;
 use core::panic::PanicInfo;
 use sex_init::{
     default_sexos_table, plan_boot_waves, Doctor, ServiceState, ServiceTable, Supervisor,
-    SupervisorAction,
+    SupervisorAction, TantalizeScheduler,
 };
 use sex_pdx::{
     display_boot, get_ticks, pdx_reply, pdx_try_listen_raw, serial_println, sys_set_state,
@@ -68,6 +68,10 @@ const OP_REPORT_EXIT: u64 = 0x5004;
 const OP_RESTART: u64 = 0x5005;
 /// Clear crash-loop quarantine (`arg1 = pd_id`): returns 1 if cleared, 0 otherwise.
 const OP_UNQUARANTINE: u64 = 0x5006;
+/// Notify `sexinit` that `[boot.desktop.shown]` has painted; unlocks deferred `PostDesktop` work.
+const OP_DESKTOP_SHOWN: u64 = 0x5007;
+/// Query `TantalizeScheduler` stage counts: `(prewarm << 32) | (essential << 16) | post_desktop`.
+const OP_TANTALIZE_STATS: u64 = 0x5008;
 
 /// Map well-known SexOS Protection Domain IDs (`kernel/src/init.rs`) to service names.
 fn pd_to_name(pd_id: u32) -> Option<&'static str> {
@@ -115,6 +119,7 @@ fn pack_summary(table: &ServiceTable, sup: &Supervisor) -> u64 {
 fn handle_message(
     table: &mut ServiceTable,
     sup: &mut Supervisor,
+    tantalize: &mut Option<TantalizeScheduler>,
     quiet_desktop: bool,
     now_ms: u64,
     op: u64,
@@ -189,6 +194,31 @@ fn handle_message(
                 0
             }
         }
+        OP_DESKTOP_SHOWN => {
+            if let Some(sched) = tantalize.as_mut() {
+                if sched.on_desktop_shown(now_ms) {
+                    serial_println!("[sexinit.tantalize.desktop_shown] ms={}", now_ms);
+                    for item in sched.poll_ready(now_ms) {
+                        serial_println!(
+                            "[sexinit.tantalize.launch] service={} stage={} prio={}",
+                            item.name,
+                            item.stage.as_str(),
+                            item.priority
+                        );
+                    }
+                    return 1;
+                }
+            }
+            0
+        }
+        OP_TANTALIZE_STATS => {
+            if let Some(sched) = tantalize.as_ref() {
+                let (pre, ess, post) = sched.counts_by_stage();
+                ((pre as u64) << 32) | ((ess as u64) << 16) | (post as u64)
+            } else {
+                0
+            }
+        }
         _ => u64::MAX,
     }
 }
@@ -229,6 +259,24 @@ pub extern "C" fn _start() -> ! {
 
     // Seed initial running state for core Stage-0 domains already active at handoff.
     let boot_now = get_ticks();
+    let mut tantalize = TantalizeScheduler::from_table(&table, boot_now).ok();
+    if let Some(sched) = tantalize.as_mut() {
+        let (pre, ess, post) = sched.counts_by_stage();
+        serial_println!(
+            "[sexinit.tantalize.plan] prewarm={} essential={} post_desktop={}",
+            pre,
+            ess,
+            post
+        );
+        for item in sched.poll_ready(boot_now) {
+            serial_println!(
+                "[sexinit.tantalize.launch] service={} stage={} prio={}",
+                item.name,
+                item.stage.as_str(),
+                item.priority
+            );
+        }
+    }
     for (pd_id, name) in [
         (1u32, "sexdisplay"),
         (2, "sexdrive"),
@@ -241,6 +289,9 @@ pub extern "C" fn _start() -> ! {
         (13, "sexnet"),
     ] {
         sup.mark_running(name, pd_id, boot_now);
+        if let Some(sched) = tantalize.as_mut() {
+            sched.mark_ready(name, boot_now);
+        }
     }
 
     unsafe {
@@ -256,6 +307,7 @@ pub extern "C" fn _start() -> ! {
             let reply = handle_message(
                 &mut table,
                 &mut sup,
+                &mut tantalize,
                 quiet,
                 now_ms,
                 msg.arg0,
@@ -264,6 +316,19 @@ pub extern "C" fn _start() -> ! {
             );
             if msg.caller_pd != 0 {
                 let _ = pdx_reply(msg.caller_pd, reply);
+            }
+        }
+
+        // Release any newly-unblocked concurrent boot wave items (or PostDesktop
+        // background services once desktop_shown or fallback deadline is reached).
+        if let Some(sched) = tantalize.as_mut() {
+            for item in sched.poll_ready(now_ms) {
+                serial_println!(
+                    "[sexinit.tantalize.launch] service={} stage={} prio={}",
+                    item.name,
+                    item.stage.as_str(),
+                    item.priority
+                );
             }
         }
 

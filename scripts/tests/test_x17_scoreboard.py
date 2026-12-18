@@ -25,6 +25,10 @@ sweep disk: /data/zebra/model.gguf (2048 MiB, whole file, read-only):
   whole    2097152 KiB in 8400ms ->  249661 KiB/s (243.8 MiB/s) p50=125000us p99=140000us
 remote> run zebra info @/data/zebra/model2.gguf
 [std.err] [zebra] read @/data/zebra/model2.gguf: 1925 MiB in 3.7 s
+remote> sweep copy /data/bench-copy.bin
+  copy     65536 KiB in    128ms ->  512000 KiB/s (500.0 MiB/s)
+remote> score compile
+[sexbuild.compile] compile_ms=420 merkle_ms=12 merkle_files=14 dag_seq_ms=1200 dag_parallel_ms=320 cached_restore_ms=1 speedup_x100=375 parallel_jobs=10
 remote> sweep save /data
 sweep save: 16 rounds in /data (microseconds, median / slowest):
   refused        20 /       40
@@ -66,6 +70,8 @@ LINUX = """[facts] kernel=6.17.0-5-generic distro=Ubuntu_25.10
 [micro] name=ipc_pipe p50_cyc=9000 p50_ns=3900 p99_cyc=18000 p99_ns=7800
 [micro] name=ipc_futex p50_cyc=5000 p50_ns=2170 p99_cyc=9000 p99_ns=3900
 [micro] name=disk_read bytes=2147483648 ms=1100 mib_s_x10=18618
+[micro] name=file_copy bytes=67108864 ms=160 mib_s_x10=4000
+[compile] ms=950
 [micro] name=small_save p50_us=600 max_us=1400
 [wifi] bytes=268435456 ms=8000
 [launch] name=editor median_ms_x10=4100 runs=5
@@ -90,6 +96,8 @@ class X17Scoreboard(unittest.TestCase):
         self.assertEqual(m['ipc_roundtrip_ns'], 1996)
         self.assertEqual(m['disk_read_shared_mib_s'], 243.8)
         self.assertEqual(m['disk_read_mib_s'], 520.3)
+        self.assertEqual(m['file_copy_mib_s'], 500.0)
+        self.assertEqual(m['compile_ms'], 420)
         self.assertEqual(m['small_save_us'], 900)
         self.assertEqual(m['wifi_mib_s'], 12.8)
         self.assertEqual(m['frame_p50_ms'], 3)
@@ -111,6 +119,8 @@ class X17Scoreboard(unittest.TestCase):
         self.assertEqual(m['launch_editor_ms'], 410)
         self.assertEqual(m['ipc_roundtrip_ns'], 3900)
         self.assertEqual(m['disk_read_mib_s'], 1861.8)
+        self.assertEqual(m['file_copy_mib_s'], 400.0)
+        self.assertEqual(m['compile_ms'], 950)
         self.assertEqual(m['wifi_mib_s'], 32.0)
         self.assertEqual(m['mem_used_mib'], 2100)
         self.assertEqual(m['idle_power_mw'], 11000)
@@ -140,6 +150,8 @@ class X17Scoreboard(unittest.TestCase):
             self.assertIn('| Memory in use at the desktop (MiB) | 1,744 | 2,100 |', text)
             self.assertIn('Big file read by a program, cold (MiB/s) | 520.3 | 1,861.8 | 3.58× behind', text)
             self.assertIn('Files shared-region path (64 KiB pieces) (MiB/s) | 243.8 | — | — |', text)
+            self.assertIn('| File copy throughput (Loom / sexfs batch) (MiB/s) | 500 | 400 | **1.25× ahead** |', text)
+            self.assertIn('| Workspace compile time (sexbuild) (ms) | 420 | 950 | **2.26× ahead** |', text)
             self.assertIn('| Video playback power on battery (mW) | 14,500 | 18,000 | **1.24× ahead** |', text)
             self.assertIn('| RAPL pkg watts (idle) (W) | 3.20 | 4.50 | **1.41× ahead** |', text)
             self.assertIn('| RAPL pkg watts (video) (W) | 7.80 | 10.5 | **1.35× ahead** |', text)

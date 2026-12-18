@@ -80,20 +80,20 @@ impl acpi::Handler for Hw {
         }
     }
     fn unmap_physical_region<T>(_region: &PhysicalMapping<Self, T>) {}
-    fn read_u8(&self, a: usize) -> u8 { unsafe { phys::<u8>(a).read_volatile() } }
-    fn read_u16(&self, a: usize) -> u16 { unsafe { phys::<u16>(a).read_volatile() } }
-    fn read_u32(&self, a: usize) -> u32 { unsafe { phys::<u32>(a).read_volatile() } }
-    fn read_u64(&self, a: usize) -> u64 { unsafe { phys::<u64>(a).read_volatile() } }
-    fn write_u8(&self, a: usize, v: u8) { unsafe { phys::<u8>(a).write_volatile(v) } }
-    fn write_u16(&self, a: usize, v: u16) { unsafe { phys::<u16>(a).write_volatile(v) } }
-    fn write_u32(&self, a: usize, v: u32) { unsafe { phys::<u32>(a).write_volatile(v) } }
-    fn write_u64(&self, a: usize, v: u64) { unsafe { phys::<u64>(a).write_volatile(v) } }
-    fn read_io_u8(&self, p: u16) -> u8 { unsafe { Port::new(p).read() } }
-    fn read_io_u16(&self, p: u16) -> u16 { unsafe { Port::new(p).read() } }
-    fn read_io_u32(&self, p: u16) -> u32 { unsafe { Port::new(p).read() } }
-    fn write_io_u8(&self, p: u16, v: u8) { unsafe { Port::new(p).write(v) } }
-    fn write_io_u16(&self, p: u16, v: u16) { unsafe { Port::new(p).write(v) } }
-    fn write_io_u32(&self, p: u16, v: u32) { unsafe { Port::new(p).write(v) } }
+    fn read_u8(&self, a: usize) -> u8 { unsafe { mmio_read(a, 1) as u8 } }
+    fn read_u16(&self, a: usize) -> u16 { unsafe { mmio_read(a, 2) as u16 } }
+    fn read_u32(&self, a: usize) -> u32 { unsafe { mmio_read(a, 4) as u32 } }
+    fn read_u64(&self, a: usize) -> u64 { unsafe { mmio_read(a, 8) } }
+    fn write_u8(&self, a: usize, v: u8) { unsafe { mmio_write(a, 1, v as u64) } }
+    fn write_u16(&self, a: usize, v: u16) { unsafe { mmio_write(a, 2, v as u64) } }
+    fn write_u32(&self, a: usize, v: u32) { unsafe { mmio_write(a, 4, v as u64) } }
+    fn write_u64(&self, a: usize, v: u64) { unsafe { mmio_write(a, 8, v) } }
+    fn read_io_u8(&self, p: u16) -> u8 { unsafe { io_read(p, 1) as u8 } }
+    fn read_io_u16(&self, p: u16) -> u16 { unsafe { io_read(p, 2) as u16 } }
+    fn read_io_u32(&self, p: u16) -> u32 { unsafe { io_read(p, 4) as u32 } }
+    fn write_io_u8(&self, p: u16, v: u8) { unsafe { io_write(p, 1, v as u64) } }
+    fn write_io_u16(&self, p: u16, v: u16) { unsafe { io_write(p, 2, v as u64) } }
+    fn write_io_u32(&self, p: u16, v: u32) { unsafe { io_write(p, 4, v as u64) } }
     fn read_pci_u8(&self, a: PciAddress, o: u16) -> u8 { pci_read(a, o, 1) as u8 }
     fn read_pci_u16(&self, a: PciAddress, o: u16) -> u16 { pci_read(a, o, 2) as u16 }
     fn read_pci_u32(&self, a: PciAddress, o: u16) -> u32 { pci_read(a, o, 4) }
@@ -649,14 +649,16 @@ static PREV_CORE_C7: spin::Mutex<Option<[u64; 64]>> = spin::Mutex::new(None);
 static LAST_RESIDENCY_TICK: AtomicU64 = AtomicU64::new(0);
 static PREV_RAPL: spin::Mutex<Option<(u64, u64, u64, u64, u64)>> = spin::Mutex::new(None);
 static LAST_RAPL_SAMPLE: spin::Mutex<[u64; 5]> = spin::Mutex::new([w::OK, 0, 0, 0, 0]);
-fn is_intel_cpu() -> bool {
+fn cpu_vendor(v: &[u8; 12]) -> bool {
     let l0 = cpuid(0, 0);
-    l0.ebx == u32::from_le_bytes(*b"Genu") && l0.edx == u32::from_le_bytes(*b"ineI") && l0.ecx == u32::from_le_bytes(*b"ntel")
+    [l0.ebx, l0.edx, l0.ecx] == [
+        u32::from_le_bytes([v[0], v[1], v[2], v[3]]),
+        u32::from_le_bytes([v[4], v[5], v[6], v[7]]),
+        u32::from_le_bytes([v[8], v[9], v[10], v[11]]),
+    ]
 }
-fn is_amd_cpu() -> bool {
-    let l0 = cpuid(0, 0);
-    l0.ebx == u32::from_le_bytes(*b"Auth") && l0.edx == u32::from_le_bytes(*b"enti") && l0.ecx == u32::from_le_bytes(*b"cAMD")
-}
+fn is_intel_cpu() -> bool { cpu_vendor(b"GenuineIntel") }
+fn is_amd_cpu() -> bool { cpu_vendor(b"AuthenticAMD") }
 
 fn rapl_idle_only() -> [u64; 5] {
     let idle_secs = crate::apic::sync_ticks().saturating_sub(LAST_INPUT_TICK.load(Ordering::Relaxed)) / 1000;

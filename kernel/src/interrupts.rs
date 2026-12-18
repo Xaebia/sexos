@@ -679,15 +679,7 @@ unsafe fn save_user_frame(old_ctx: &mut crate::scheduler::TaskContext, stack_fra
             };
         }
 
-/// Kernel-mode halt loop. Redirect faulted user tasks here so IRETQ
-/// never returns to the faulting RIP (which causes immediate re-fault).
-#[no_mangle]
-pub extern "C" fn faulted_task_halt() -> ! {
-    loop {
-        x86_64::instructions::hlt();
-    }
-}
-
+/// Kernel-mode halt loop is not needed because user faults terminate via `end_user_fault`.
 #[no_mangle]
 pub extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrame, error_code: u64) {
     use x86_64::registers::control::Cr2;
@@ -750,61 +742,26 @@ pub extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrame, erro
         let current_ctx_ptr = if current_ptr.is_null() { core::ptr::null_mut() }
             else { &mut (*current_ptr).context as *mut crate::scheduler::TaskContext };
         if !current_ctx_ptr.is_null() {
-            let old_ctx = &mut *current_ctx_ptr;
-            let base = stack_frame as *const _ as *const u64;
-            old_ctx.rip = stack_frame.instruction_pointer.as_u64();
-            old_ctx.cs = stack_frame.code_segment.0 as u64;
-            old_ctx.rflags = stack_frame.cpu_flags.bits();
-            old_ctx.rsp = stack_frame.stack_pointer.as_u64();
-            old_ctx.ss = stack_frame.stack_segment.0 as u64;
-            old_ctx.r15 = *base.offset(-2);
-            old_ctx.r14 = *base.offset(-3);
-            old_ctx.r13 = *base.offset(-4);
-            old_ctx.r12 = *base.offset(-5);
-            old_ctx.r11 = *base.offset(-6);
-            old_ctx.r10 = *base.offset(-7);
-            old_ctx.r9  = *base.offset(-8);
-            old_ctx.r8  = *base.offset(-9);
-            old_ctx.rdi = *base.offset(-10);
-            old_ctx.rsi = *base.offset(-11);
-            old_ctx.rbp = *base.offset(-12);
-            old_ctx.rdx = *base.offset(-13);
-            old_ctx.rcx = *base.offset(-14);
-            old_ctx.rbx = *base.offset(-15);
-            old_ctx.rax = *base.offset(-16);
-            old_ctx.kstack_top = (base as u64) - 128;
-            old_ctx.pkru = if old_ctx.pd_ptr.is_null() {
-                0xFFFF_FFFFu64  // deny-all PKRU (all keys disabled) for broken task
-            } else {
-                (*old_ctx.pd_ptr).current_pkru_mask.load(core::sync::atomic::Ordering::Relaxed) as u64
+            save_user_frame(&mut *current_ctx_ptr, stack_frame);
+            let kill = |reason: &'static str| -> &'static str {
+                (*current_ptr).state.exit();
+                crate::scheduler::purge_handoff_for_task(current_ptr);
+                crate::ipc_v2::syscall::teardown_task(current_ptr, sex_pdx::endpoint::E_RESTARTED);
+                crate::crash_log::fault(cur_pd, 14, fault_rip, fault_addr, error_code, "page fault");
+                reason
             };
-        }
-
-        if !current_ptr.is_null() {
             // This complete frame belongs exclusively to the current owner.
             // Publish nothing until every saved GPR and IRET field is final.
             if recoverable {
                 let parked = (*current_ptr).state.park_fault(core_id);
                 if parked != crate::scheduler::task_ownership::ParkResult::Blocked {
-                    (*current_ptr).state.exit();
-                    crate::scheduler::purge_handoff_for_task(current_ptr);
-                    crate::ipc_v2::syscall::teardown_task(current_ptr, sex_pdx::endpoint::E_RESTARTED);
-                    serial_println!("fault.kill [paging.fault.terminal] pd={} reason=owner_not_parkable", cur_pd);
-                    crate::crash_log::fault(cur_pd, 14, fault_rip, fault_addr, error_code, "page fault");
+                    serial_println!("fault.kill [paging.fault.terminal] pd={} reason={}", cur_pd, kill("owner_not_parkable"));
                 } else if let Err(error) = crate::ipc::pagefault::forward_page_fault(fault_addr, error_code, cur_pd as u64) {
-                    (*current_ptr).state.exit();
-                    crate::scheduler::purge_handoff_for_task(current_ptr);
-                    crate::ipc_v2::syscall::teardown_task(current_ptr, sex_pdx::endpoint::E_RESTARTED);
-                    serial_println!("fault.kill [paging.fault.terminal] pd={} reason=dispatch_failed status={}", cur_pd, error);
-                    crate::crash_log::fault(cur_pd, 14, fault_rip, fault_addr, error_code, "page fault");
+                    serial_println!("fault.kill [paging.fault.terminal] pd={} reason={} status={}", cur_pd, kill("dispatch_failed"), error);
                 }
             } else {
-                (*current_ptr).state.exit();
-                crate::scheduler::purge_handoff_for_task(current_ptr);
-                crate::ipc_v2::syscall::teardown_task(current_ptr, sex_pdx::endpoint::E_RESTARTED);
                 crate::program_workers::faulted(current_ptr);
-                serial_println!("fault.kill [paging.fault.terminal] pd={} reason=ineligible error={:#x}", cur_pd, error_code);
-                crate::crash_log::fault(cur_pd, 14, fault_rip, fault_addr, error_code, "page fault");
+                serial_println!("fault.kill [paging.fault.terminal] pd={} reason={} error={:#x}", cur_pd, kill("ineligible"), error_code);
             }
         } else {
             panic!("USER_PAGE_FAULT_WITHOUT_TASK");

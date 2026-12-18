@@ -21,6 +21,14 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'kernel/src/interrupts.rs', 'fn-v1:294b66f8495909f9c74b063d4ec7dd91d7454f3320782aeb34b665022fbbadb5'),  # Kernel Slice 2: deduplicate page_fault_handler save_user_frame + kill teardown and drop unused faulted_task_halt; timer/wait unchanged., 2026-12-18
+
+    ('observer', 'kernel/src/crash_log.rs', 'fa5f899acb2eaa7b913047c5401711ff55ce0a589148be7fdfd6c8d90fdb6016'),  # Merge #1544 + #1545 (ring-3 formatting fields in Record); observer semantics unchanged., 2026-12-18
+
+    ('timed', 'kernel/src/smp.rs', '6c89301da1819329c9fcf0ec55aac5060e5b9be7e1def04a22caf0c2fd064beb'),  # Merge #1544 + #1545 (AP park/S3 resume + flush_pages_local removal); wait invariants unchanged., 2026-12-18
+
+    ('timed', 'apps/spindle/src/main.rs', '45873c704c6f28301824c8e70b8071256cd7566bf8c84e4b2b2c0615e77a2bc2'),  # Merge #1544 + #1545 (who/since + ring-3 fault/restart formatting); wait/sleep bounds unchanged., 2026-12-18
+
     ('acpi', '49c7a0910553c46f9c54838dbb964d2e48cd7a448afe82e085b1f03e35cadef2', 'a5a0416946e7362580065f1e70ab78c15c5d87d11dac9bbbb5cfca54f0e680fe'),  # PR #1544+#1528 merge: unified RAPL=8 with raw_32|esu<<32 reply and PLATYPUS PROFILE check; wait invariants unchanged, 2026-12-18
 
     ('timed', 'apps/spindle/src/main.rs', '9f6cce9388dbf227a6ded573d3888fcce1f9d71bbf3ddd954d89643f62999891'),  # PR #1544+#1530 merge: unified crashes parser; sleep_command wait invariant unchanged, 2026-12-18

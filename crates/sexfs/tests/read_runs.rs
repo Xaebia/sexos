@@ -657,3 +657,88 @@ fn format1_upgrade_to_format2_bitmap_instant_mount_and_fallback() {
         healed_counts.tree_reads.get()
     );
 }
+
+#[test]
+fn vectored_write_read_and_batched_copy_equivalence_and_corruption_safety() {
+    use sexfs::{Error, IoMutSpan, IoSpan};
+
+    let counts_vec = Rc::new(Counts::default());
+    let disk_vec = Disk { blocks: vec![[0; BLOCK]; 4096], counts: counts_vec.clone(), keep: false, held: None };
+    let (mut c1, mut s1) = (vec![[0; BLOCK]; 256], vec![Slot::EMPTY; 256]);
+    let (mut u1, mut p1, mut sc1) = (vec![0u64; 128], vec![0u64; 128], [0; BLOCK]);
+    let mut fs_vec = Fs::format(disk_vec, Memory { cache: &mut c1, slots: &mut s1, used: &mut u1, pending: &mut p1, scratch: &mut sc1 }).unwrap();
+
+    let counts_ref = Rc::new(Counts::default());
+    let disk_ref = Disk { blocks: vec![[0; BLOCK]; 4096], counts: counts_ref.clone(), keep: false, held: None };
+    let (mut c2, mut s2) = (vec![[0; BLOCK]; 256], vec![Slot::EMPTY; 256]);
+    let (mut u2, mut p2, mut sc2) = (vec![0u64; 128], vec![0u64; 128], [0; BLOCK]);
+    let mut fs_ref = Fs::format(disk_ref, Memory { cache: &mut c2, slots: &mut s2, used: &mut u2, pending: &mut p2, scratch: &mut sc2 }).unwrap();
+
+    let id_vec = fs_vec.create(b"/batch", 10).unwrap();
+    let id_ref = fs_ref.create(b"/batch", 10).unwrap();
+
+    // Mixed aligned, unaligned, multi-block, and sparse-gap spans.
+    let p0: Vec<u8> = (0..(3 * BLOCK + 123)).map(|i| (i * 13 + 5) as u8).collect();
+    let p1_data: Vec<u8> = (0..(5 * BLOCK)).map(|i| (i * 29 + 1) as u8).collect();
+    let p2_data: Vec<u8> = (0..777).map(|i| (i ^ 0xA5) as u8).collect();
+
+    let spans = [
+        IoSpan { offset: 0, data: &p0 },
+        IoSpan { offset: (8 * BLOCK) as u64, data: &p1_data },
+        IoSpan { offset: (14 * BLOCK + 513) as u64, data: &p2_data },
+    ];
+    let total_expected: usize = spans.iter().map(|s| s.data.len()).sum();
+    assert_eq!(fs_vec.write_vectored(id_vec, &spans, 10).unwrap(), total_expected);
+    for s in &spans {
+        assert_eq!(fs_ref.write(id_ref, s.offset, s.data, 10).unwrap(), s.data.len());
+    }
+    fs_vec.commit().unwrap();
+    fs_ref.commit().unwrap();
+
+    let st_vec = fs_vec.stat(id_vec).unwrap();
+    let st_ref = fs_ref.stat(id_ref).unwrap();
+    assert_eq!(st_vec.size, st_ref.size);
+
+    // Read back with read_vectored across sparse hole + aligned + unaligned spans.
+    let mut r0 = vec![0u8; p0.len()];
+    let mut r_hole = vec![0xFFu8; 2 * BLOCK];
+    let mut r1 = vec![0u8; p1_data.len()];
+    let mut r2 = vec![0u8; p2_data.len()];
+    let mut r_spans = [
+        IoMutSpan { offset: 0, data: &mut r0 },
+        IoMutSpan { offset: (5 * BLOCK) as u64, data: &mut r_hole },
+        IoMutSpan { offset: (8 * BLOCK) as u64, data: &mut r1 },
+        IoMutSpan { offset: (14 * BLOCK + 513) as u64, data: &mut r2 },
+    ];
+    let read_total = fs_vec.read_vectored(id_vec, &mut r_spans).unwrap();
+    assert_eq!(read_total, p0.len() + 2 * BLOCK + p1_data.len() + p2_data.len());
+    assert_eq!(r0, p0);
+    assert!(r_hole.iter().all(|&b| b == 0), "sparse hole must read back as zero");
+    assert_eq!(r1, p1_data);
+    assert_eq!(r2, p2_data);
+
+    // Whole-file copy_file_batched equivalence against scalar reference read.
+    let dst_id = fs_vec.create(b"/batch_copy", 11).unwrap();
+    let mut copy_scratch = vec![0u8; 16 * BLOCK];
+    let copied = fs_vec.copy_file_batched(id_vec, dst_id, &mut copy_scratch, 11).unwrap();
+    assert_eq!(copied, st_vec.size);
+    fs_vec.commit().unwrap();
+
+    let mut full_ref = vec![0u8; st_ref.size as usize];
+    let mut full_copy = vec![0u8; st_vec.size as usize];
+    assert_eq!(fs_ref.read(id_ref, 0, &mut full_ref).unwrap(), full_ref.len());
+    assert_eq!(fs_vec.read(dst_id, 0, &mut full_copy).unwrap(), full_copy.len());
+    assert_eq!(full_copy, full_ref);
+
+    // Corruption safety: corrupting a data block on disk must fail checksum in read_vectored!
+    let mut map = [(0u64, 0u64); 1];
+    assert_eq!(fs_vec.block_map(dst_id, 8, &mut map).unwrap(), 1);
+    let blk = map[0].0 as usize;
+    let (mut corrupted_disk, mem) = fs_vec.into_parts();
+    corrupted_disk.blocks[blk][17] ^= 0x80;
+    let mut fs_bad = Fs::mount(corrupted_disk, mem).unwrap();
+    let bad_st = fs_bad.open(b"/batch_copy").unwrap();
+    let mut bad_out = vec![0u8; 4 * BLOCK];
+    let mut bad_spans = [IoMutSpan { offset: (8 * BLOCK) as u64, data: &mut bad_out }];
+    assert_eq!(fs_bad.read_vectored(bad_st.id, &mut bad_spans).unwrap_err(), Error::Corrupt);
+}

@@ -63,11 +63,48 @@ impl Cursor {
             self.within = 0;
         }
     }
+    /// Coalescing variant of [`Cursor::next`]: merges adjacent runs whose device byte
+    /// ranges abut (`device + len == next_device`) into a single NVMe command up to `cmd`
+    /// bytes, reducing SQE submissions and doorbells when runs sit side-by-side.
+    pub fn next_coalesced(&mut self, runs: usize, run: impl Fn(usize) -> (u64, u64), cmd: u64) -> Option<(u64, u64, u64)> {
+        let (dev_start, mem_at, mut total_len) = self.next(runs, &run, cmd)?;
+        while total_len < cmd && self.run < runs {
+            let (next_dev, next_bytes) = run(self.run);
+            if self.within >= next_bytes {
+                self.run += 1;
+                self.within = 0;
+                continue;
+            }
+            if dev_start.checked_add(total_len) != Some(next_dev + self.within) {
+                break;
+            }
+            let room = cmd - total_len;
+            let take = (next_bytes - self.within).min(room);
+            total_len += take;
+            self.within += take;
+            self.at += take;
+            if self.within >= next_bytes {
+                self.run += 1;
+                self.within = 0;
+            }
+        }
+        Some((dev_start, mem_at, total_len))
+    }
 }
 /// Commands of at most `cmd` bytes the runs take, a piece never crossing a run.
 pub fn run_pieces(runs: usize, run: impl Fn(usize) -> (u64, u64), cmd: u64) -> u32 {
     if cmd == 0 { return 0; }
     (0..runs).map(|i| run(i).1.div_ceil(cmd) as u32).sum()
+}
+/// Coalesced command count matching [`Cursor::next_coalesced`].
+pub fn run_pieces_coalesced(runs: usize, run: impl Fn(usize) -> (u64, u64), cmd: u64) -> u32 {
+    if cmd == 0 { return 0; }
+    let mut c = Cursor::new();
+    let mut n = 0u32;
+    while c.next_coalesced(runs, &run, cmd).is_some() {
+        n += 1;
+    }
+    n
 }
 
 /// One SQ/CQ pair's indices. The SQ is full when one more entry would make

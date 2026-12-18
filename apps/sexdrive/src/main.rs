@@ -719,7 +719,7 @@ fn readahead_invalidate_all() {
     ra.invalidate_all();
 }
 
-/// Serves sequential reads up to 64 KiB from the bounded read-ahead cache, issuing a
+/// Serves sequential reads up to 256 KiB from the adaptive read-ahead cache, issuing a
 /// single batched multi-sector NVMe read when a sequential LBA stream is detected.
 fn readahead_try_read(offset: u64, size: u64, dst_va: u64) -> Option<u64> {
     if unsafe { RAW }
@@ -728,7 +728,7 @@ fn readahead_try_read(offset: u64, size: u64, dst_va: u64) -> Option<u64> {
         || (raid::serving() && !raid::raw())
         || !unsafe { NVME_IO_STATE.ready }
         || size == 0
-        || size > readahead::READAHEAD_BYTES as u64
+        || size > readahead::ADAPTIVE_MAX_BYTES as u64
         || offset % NVME_LBA_BYTES != 0
         || size % NVME_LBA_BYTES != 0
         || dst_va == 0
@@ -745,14 +745,14 @@ fn readahead_try_read(offset: u64, size: u64, dst_va: u64) -> Option<u64> {
         return Some(0);
     }
     let max_cmd_sectors = (cmd_run() / NVME_LBA_BYTES).max(1);
-    match ra.plan_miss(lba, sectors, device_sectors(), max_cmd_sectors) {
+    match ra.plan_miss_adaptive(lba, sectors, device_sectors(), max_cmd_sectors) {
         readahead::FetchPlan::Direct => None,
         readahead::FetchPlan::Prefetch {
             start_lba,
             fetch_sectors,
             serve_sectors,
         } => {
-            let buf_va = ra.buffer_mut().as_mut_ptr() as u64;
+            let buf_va = ra.adaptive_buffer_mut().as_mut_ptr() as u64;
             let status = nvme_read_into_mapped_va(
                 start_lba * NVME_LBA_BYTES,
                 fetch_sectors * NVME_LBA_BYTES,
@@ -1061,7 +1061,7 @@ fn nvme_batch_runs(write: bool, runs: usize, place: impl Fn(usize) -> (u64, u64)
     if limit == 0 || (loan != 0 && !zero_copy) { return BLOCK_ERR_NO_DEVICE; }
     let began = unsafe { core::arch::x86_64::_rdtsc() };
     let mut waits = 0u64;
-    let mut batch = ioq::Batch::new(ioq::Ring::idle(depth, sq_tail, cq_head, cq_phase), ioq::run_pieces(runs, &place, run), limit);
+    let mut batch = ioq::Batch::new(ioq::Ring::idle(depth, sq_tail, cq_head, cq_phase), ioq::run_pieces_coalesced(runs, &place, run), limit);
     let mut cursor = ioq::Cursor::new();
     let mut transfers: [Option<DmaTransfer<'static>>; ioq::MAX_IN_FLIGHT] = [const { None }; ioq::MAX_IN_FLIGHT];
     let mut status = 0u64;
@@ -1072,7 +1072,7 @@ fn nvme_batch_runs(write: bool, runs: usize, place: impl Fn(usize) -> (u64, u64)
         let mut count = 0usize;
         while let Some((piece, slot)) = batch.next_submit() {
             let _ = piece;
-            let Some((device, at, len)) = cursor.next(runs, &place, run).filter(|p| p.1 + p.2 <= size) else {
+            let Some((device, at, len)) = cursor.next_coalesced(runs, &place, run).filter(|p| p.1 + p.2 <= size) else {
                 status = BLOCK_ERR_BAD_LEN; batch.stop(); break;
             };
             let cid = unsafe { let c = NVME_IO_STATE.next_cid; NVME_IO_STATE.next_cid = c.wrapping_add(1); c };

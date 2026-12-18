@@ -37,8 +37,12 @@ METRICS = [
      '`run zebra info @/data/zebra/model2.gguf` (std::fs::read, direct reads) vs buffered read of a same-size file after drop_caches'),
     ('disk_read_shared_mib_s', 'Big file read, Files shared-region path (64 KiB pieces)', 'MiB/s', 'higher', .10,
      'Disk read speed', '`sweep disk FILE` (old path, no direct reads); no Linux counterpart'),
+    ('file_copy_mib_s', 'File copy throughput (Loom / sexfs batch)', 'MiB/s', 'higher', .10,
+     'Disk read speed', 'Loom / `sweep copy` 64 MiB batched copy vs `cp` + `fsync`'),
     ('small_save_us', 'Small save (create, 4 KiB, rename, sync)', 'µs', 'lower', .20, 'Disk small saves',
      '`sweep save` median vs the same steps with fsync, median of 16'),
+    ('compile_ms', 'Workspace compile time (sexbuild)', 'ms', 'lower', .15, 'Compile speed',
+     '`sexbuild bench-compile` vs Linux `cargo build` / `make`'),
     ('wifi_mib_s', 'Wi-Fi download (same file, same AP)', 'MiB/s', 'higher', .20, 'Wi-Fi download speed',
      'Spindle `fetch` vs `curl`, both from the Mac on the LAN, written to disk'),
     ('frame_p50_ms', 'Desktop frame time p50', 'ms', 'lower', .20, 'Full-screen frame cost',
@@ -96,6 +100,19 @@ def parse_sexos(text):
         mib, sec = int(z[-1][0]), float(z[-1][1])
         if sec > 0:
             out['disk_read_mib_s'] = round(mib / sec, 1)
+    cp_kib = num(r'^\s*copy\s+\d+ KiB in\s+\d+ms ->\s+(\d+) KiB/s', text)
+    if cp_kib is not None:
+        out['file_copy_mib_s'] = round(cp_kib / 1024, 1)
+    else:
+        cp_b = re.findall(r'\[files\.copy\] bytes=(\d+) ms=(\d+)', text)
+        if cp_b and int(cp_b[-1][1]) > 0:
+            b, ms = map(int, cp_b[-1])
+            out['file_copy_mib_s'] = round(b / (1 << 20) / (ms / 1000), 1)
+    comp = num(r'\[sexbuild\.compile\] compile_ms=(\d+)', text)
+    if comp is None:
+        comp = num(r'score compile ms=(\d+)', text)
+    if comp is not None:
+        out['compile_ms'] = int(comp)
     v = num(r'^\s*save\s+(\d+) /\s+\d+', text)
     if v is not None:
         out['small_save_us'] = v
@@ -161,6 +178,12 @@ def parse_linux(text):
     v = num(r'\[micro\] name=disk_read bytes=\d+ ms=\d+ mib_s_x10=(\d+)', text)
     if v is not None:
         out['disk_read_mib_s'] = v / 10
+    v = num(r'\[micro\] name=file_copy bytes=\d+ ms=\d+ mib_s_x10=(\d+)', text)
+    if v is not None:
+        out['file_copy_mib_s'] = v / 10
+    v = num(r'\[compile\] ms=(\d+)', text)
+    if v is not None:
+        out['compile_ms'] = int(v)
     v = num(r'\[micro\] name=small_save p50_us=(\d+)', text)
     if v is not None:
         out['small_save_us'] = v

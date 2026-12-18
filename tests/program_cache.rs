@@ -176,3 +176,30 @@ fn bounded_budget_and_oversized_images_never_evict_hot_entries() {
     assert!(!cache.put_path(&long_path, &img));
     assert_eq!(cache.get_path(&long_path, &mut out), None);
 }
+
+#[test]
+fn elf_warm_meta_parses_pie_program_headers_and_lube_hash() {
+    let mut elf = vec![0u8; 256];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2; // ELF64
+    elf[5] = 1; // little-endian
+    elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN (PIE)
+    elf[24..32].copy_from_slice(&0x4000u64.to_le_bytes()); // e_entry
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+    // PT_LOAD segment at offset 64: p_type=1, p_vaddr=0x1000, p_memsz=0x5000
+    elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+    elf[64 + 16..64 + 24].copy_from_slice(&0x1000u64.to_le_bytes());
+    elf[64 + 40..64 + 48].copy_from_slice(&0x5000u64.to_le_bytes());
+
+    let mut cache = ProgramCache::new(64 * 1024);
+    assert!(cache.put_path(b"/bin/jot", &elf));
+    let meta = cache.warm_meta_path(b"/bin/jot").expect("warm ELF meta");
+    assert!(meta.valid_elf);
+    assert!(meta.is_pie);
+    assert_eq!(meta.phnum, 1);
+    assert_eq!(meta.entry, 0x4000);
+    assert_eq!(meta.total_mem_bytes, 0x6000);
+    assert_ne!(meta.lube_hash, 0);
+}

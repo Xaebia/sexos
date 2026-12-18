@@ -9,6 +9,32 @@ pub use sex_pdx::config::schema::{self, id, Key, Kind, KEYS};
 pub type Error = u8;
 pub const UNAVAILABLE: Error = 0xFF;
 
+/// Process-local cache of `(generation, theme, accent, language)` so repeated lookups
+/// during app launch and `follow_settings()` avoid redundant PDX round-trips unless
+/// the settings generation changes.
+struct AppearanceCache {
+    valid: bool,
+    generation: u64,
+    theme: i32,
+    accent: i32,
+    language: Option<i32>,
+}
+
+static mut APPEARANCE_CACHE: AppearanceCache = AppearanceCache {
+    valid: false,
+    generation: 0,
+    theme: 0,
+    accent: 0,
+    language: None,
+};
+
+fn invalidate_appearance_cache() {
+    unsafe {
+        (*core::ptr::addr_of_mut!(APPEARANCE_CACHE)).valid = false;
+        (*core::ptr::addr_of_mut!(APPEARANCE_CACHE)).language = None;
+    }
+}
+
 fn mine(m: &sex_pdx::PdxMessage) -> bool {
     m.type_id == 1 && m.caller_pd == FILES && c::Reply::decode(m.arg0).is_some()
 }
@@ -43,15 +69,54 @@ fn call(verb: u8, key: u16, arg1: u64) -> Result<c::Reply, Error> {
 fn ok(r: c::Reply) -> Result<c::Reply, Error> { if r.status == c::OK { Ok(r) } else { Err(r.status) } }
 
 /// The setting's current value.
-pub fn get(key: u16) -> Result<i32, Error> { ok(call(c::GET, key, 0)?).map(|r| r.value) }
+pub fn get(key: u16) -> Result<i32, Error> {
+    if key == id::LANGUAGE {
+        let cached = unsafe { &*core::ptr::addr_of!(APPEARANCE_CACHE) };
+        if cached.valid {
+            if let Some(lang) = cached.language {
+                return Ok(lang);
+            }
+        }
+    }
+    let val = ok(call(c::GET, key, 0)?).map(|r| r.value)?;
+    if key == id::LANGUAGE {
+        unsafe {
+            let c = &mut *core::ptr::addr_of_mut!(APPEARANCE_CACHE);
+            if c.valid {
+                c.language = Some(val);
+            }
+        }
+    }
+    Ok(val)
+}
 /// Changes a setting; Files checks the key, the range and that this program may.
 /// `NOT_SAVED` means it holds until restart but could not be written.
-pub fn set(key: u16, value: i32) -> Result<(), Error> { ok(call(c::SET, key, value as u32 as u64)?).map(|_| ()) }
+pub fn set(key: u16, value: i32) -> Result<(), Error> {
+    invalidate_appearance_cache();
+    ok(call(c::SET, key, value as u32 as u64)?).map(|_| ())
+}
 /// The settings generation: it grows with every change anyone makes.
 pub fn generation() -> Result<u64, Error> { ok(call(c::GENERATION, 0, 0)?).map(|r| r.value as u32 as u64) }
 /// The appearance settings every program's colours follow:
-/// (`appearance.theme`, `appearance.accent`).
-pub fn appearance() -> Result<(i32, i32), Error> { Ok((get(id::THEME)?, get(id::ACCENT)?)) }
+/// (`appearance.theme`, `appearance.accent`), cached by generation for zero-IPC fast path.
+pub fn appearance() -> Result<(i32, i32), Error> {
+    let gen = generation()?;
+    let cached = unsafe { &*core::ptr::addr_of!(APPEARANCE_CACHE) };
+    if cached.valid && cached.generation == gen {
+        return Ok((cached.theme, cached.accent));
+    }
+    let theme = ok(call(c::GET, id::THEME, 0)?).map(|r| r.value)?;
+    let accent = ok(call(c::GET, id::ACCENT, 0)?).map(|r| r.value)?;
+    unsafe {
+        let c = &mut *core::ptr::addr_of_mut!(APPEARANCE_CACHE);
+        c.valid = true;
+        c.generation = gen;
+        c.theme = theme;
+        c.accent = accent;
+        c.language = None;
+    }
+    Ok((theme, accent))
+}
 
 /// The theme tokens Settings describes (`sex_theme`), or the defaults when Files
 /// cannot be asked. Programs that draw their own pixels take their colours from here,

@@ -217,3 +217,31 @@ fn an_explicit_stop_drains_without_new_commands() {
     batch.complete(1, cqe(0, 1, 0)).unwrap();
     assert!(batch.finished() && !batch.succeeded());
 }
+
+#[test]
+fn cursor_coalesces_adjacent_runs_without_crossing_gaps_or_exceeding_cmd() {
+    // Runs 0, 1, 2 are contiguous on disk (each 32 KiB -> 96 KiB total);
+    // Run 3 has a gap; Run 4 is contiguous with Run 3 and overflows cmd (128 KiB).
+    let runs = [
+        (4096u64, 32 * 1024),
+        (4096 + 32 * 1024, 32 * 1024),
+        (4096 + 64 * 1024, 32 * 1024),
+        (1024 * 1024, 96 * 1024),
+        (1024 * 1024 + 96 * 1024, 64 * 1024),
+    ];
+    let place = |i: usize| runs[i];
+    let cmd = 128 * 1024;
+    // Uncoalesced takes 5 commands; coalesced merges runs 0..3 into 1 and runs 3..5 into 2 = 3 commands.
+    assert_eq!(run_pieces(runs.len(), place, cmd), 5);
+    assert_eq!(run_pieces_coalesced(runs.len(), place, cmd), 3);
+
+    let mut cur = Cursor::new();
+    let p0 = cur.next_coalesced(runs.len(), place, cmd).unwrap();
+    let p1 = cur.next_coalesced(runs.len(), place, cmd).unwrap();
+    let p2 = cur.next_coalesced(runs.len(), place, cmd).unwrap();
+    assert!(cur.next_coalesced(runs.len(), place, cmd).is_none());
+
+    assert_eq!(p0, (4096, 0, 96 * 1024));
+    assert_eq!(p1, (1024 * 1024, 96 * 1024, 128 * 1024));
+    assert_eq!(p2, (1024 * 1024 + 128 * 1024, 224 * 1024, 32 * 1024));
+}

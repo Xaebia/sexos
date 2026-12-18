@@ -403,3 +403,14 @@ fn test_chart_rendering_all_modes_and_bounds() {
     let distinct_linux: alloc::collections::BTreeSet<u32> = p_linux.iter().copied().collect();
     assert!(distinct_linux.len() > 15, "colours: {}", distinct_linux.len());
 }
+
+#[test]
+fn test_launch_fastpath_benchmark_determinism_and_reduction() {
+    let a = climax_core::bench_launch_fastpath(256);
+    let b = climax_core::bench_launch_fastpath(256);
+    assert_eq!(a, b);
+    assert_eq!(a.iterations, 256);
+    assert!(a.bytes_touched_fast * 100 <= a.bytes_hashed_cold);
+    assert_ne!(a.cold_ops_checksum, 0);
+    assert_ne!(a.fast_ops_checksum, 0);
+}

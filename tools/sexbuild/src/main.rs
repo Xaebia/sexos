@@ -15,14 +15,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use sexbuild::checks::{check_architectural_truth, check_nonunix_target, check_tls_platform};
-use sexbuild::driver::{run_entrypoint, run_trace};
+use sexbuild::driver::{run_entrypoint, run_fast_build, run_trace, FastCompilePolicy};
 use sexbuild::elf_keys::{run_key_bytes_cli, strip_recording_boot};
 use sexbuild::fat::make_boot_image;
 use sexbuild::firmware::{make_nvidia_firmware_pack, make_wifi_firmware_pack};
 use sexbuild::iso9660::build_iso;
 use sexbuild::limine_bios::{bios_install, patch_limine_paths, BiosInstallOptions};
 use sexbuild::orchestrator::{
-    hash_directory_parallel, run_bench_dag, run_cache_stats, run_plan, run_scan,
+    hash_directory_parallel, run_bench_compile, run_bench_dag, run_cache_stats, run_plan,
+    run_scan,
 };
 use sexbuild::parity::verify_parity;
 use sexbuild::pipeline_guard::run_pipeline_guard;
@@ -94,7 +95,13 @@ usage: sexbuild [command] [options]
       Display Merkle CoW build cache hit-rate, eviction, and saved-CPU telemetry.
 
   bench-dag [--p-cores N] [--e-cores N]
-      Benchmark Critical-Path + .rmeta pipelining vs. FIFO on an 80-crate SexOS graph."
+      Benchmark Critical-Path + .rmeta pipelining vs. FIFO on an 80-crate SexOS graph.
+
+  bench-compile [--root DIR] [--p-cores N] [--e-cores N]
+      Benchmark parallel Merkle hashing, cached build lookup, and DAG makespan.
+
+  fast-build [<spec.toml>] [--root DIR]
+      Run parallel cargo_manifest stages with BuildCache reuse, codegen-units, and ld.wild."
     );
 }
 
@@ -628,6 +635,57 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             }
             let report = run_bench_dag(p_cores, e_cores)?;
             print!("{}", report.format_table());
+            Ok(ExitCode::SUCCESS)
+        }
+        "bench-compile" => {
+            let mut root = cwd_or_err()?;
+            let mut p_cores = 6usize;
+            let mut e_cores = 4usize;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--root" => {
+                        i += 1;
+                        root = PathBuf::from(args.get(i).ok_or("--root requires path")?);
+                    }
+                    "--p-cores" => {
+                        i += 1;
+                        p_cores = args.get(i).ok_or("--p-cores requires N")?.parse().map_err(|_| "invalid --p-cores")?;
+                    }
+                    "--e-cores" => {
+                        i += 1;
+                        e_cores = args.get(i).ok_or("--e-cores requires N")?.parse().map_err(|_| "invalid --e-cores")?;
+                    }
+                    other => return Err(format!("unexpected bench-compile arg: {other}")),
+                }
+                i += 1;
+            }
+            let report = run_bench_compile(&root, p_cores, e_cores)?;
+            print!("{}", report.format_line());
+            Ok(ExitCode::SUCCESS)
+        }
+        "fast-build" => {
+            let mut root = cwd_or_err()?;
+            let mut spec: Option<PathBuf> = None;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--root" => {
+                        i += 1;
+                        root = PathBuf::from(args.get(i).ok_or("--root requires path")?);
+                    }
+                    other if spec.is_none() => spec = Some(PathBuf::from(other)),
+                    other => return Err(format!("unexpected fast-build arg: {other}")),
+                }
+                i += 1;
+            }
+            let spec_path = spec.unwrap_or_else(|| root.join("sexos_build_spec.toml"));
+            let policy = FastCompilePolicy::host_default(&root);
+            let rep = run_fast_build(&root, &spec_path, &policy)?;
+            println!(
+                "[sexbuild.fast] stages={} cache_hits={} compiled={} waves={} ms={}",
+                rep.stages_total, rep.cache_hits, rep.compiled, rep.parallel_waves, rep.elapsed_ms
+            );
             Ok(ExitCode::SUCCESS)
         }
         other => Err(format!(

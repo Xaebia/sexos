@@ -16,11 +16,17 @@
 /// Logical sector size in bytes (standard 512-byte NVMe LBA format).
 pub const SECTOR_BYTES: usize = 512;
 
-/// Fixed read-ahead window size in bytes (64 KiB).
+/// Fixed read-ahead window size in bytes (64 KiB) for legacy `plan_miss`.
 pub const READAHEAD_BYTES: usize = 64 * 1024;
+
+/// Maximum adaptive read-ahead window in bytes (256 KiB = 512 sectors).
+pub const ADAPTIVE_MAX_BYTES: usize = 256 * 1024;
 
 /// Fixed read-ahead window size in 512-byte sectors (128 sectors = 64 KiB).
 pub const READAHEAD_SECTORS: u64 = (READAHEAD_BYTES / SECTOR_BYTES) as u64;
+
+/// Maximum adaptive read-ahead window in 512-byte sectors (512 sectors = 256 KiB).
+pub const ADAPTIVE_MAX_SECTORS: u64 = (ADAPTIVE_MAX_BYTES / SECTOR_BYTES) as u64;
 
 /// Consecutive contiguous reads required before triggering a 64 KiB batched prefetch.
 ///
@@ -73,9 +79,9 @@ impl ReadAheadStats {
     }
 }
 
-/// Bounded, fixed-memory 64 KiB sequential NVMe read-ahead cache.
+/// Bounded, fixed-memory sequential NVMe read-ahead cache (up to 256 KiB adaptive).
 pub struct ReadAheadCache {
-    buf: [u8; READAHEAD_BYTES],
+    buf: [u8; ADAPTIVE_MAX_BYTES],
     valid: bool,
     start_lba: u64,
     sectors: u64,
@@ -89,7 +95,7 @@ impl ReadAheadCache {
     /// Creates an empty, invalid read-ahead cache suitable for `static` storage.
     pub const fn new() -> Self {
         Self {
-            buf: [0u8; READAHEAD_BYTES],
+            buf: [0u8; ADAPTIVE_MAX_BYTES],
             valid: false,
             start_lba: 0,
             sectors: 0,
@@ -108,12 +114,12 @@ impl ReadAheadCache {
     }
 
     /// Attempts to satisfy a read of `sectors` starting at `lba` directly from the
-    /// 64 KiB buffer into `dst`.
+    /// bounded read-ahead buffer into `dst`.
     ///
     /// Returns `true` on a full cache hit (zero NVMe round-trips), or `false` on a miss
     /// (leaving `dst` untouched).
     pub fn try_serve(&mut self, lba: u64, sectors: u64, dst: &mut [u8]) -> bool {
-        if !self.valid || sectors == 0 || sectors > READAHEAD_SECTORS {
+        if !self.valid || sectors == 0 || sectors > ADAPTIVE_MAX_SECTORS {
             return false;
         }
         let Some(byte_len) = (sectors as usize).checked_mul(SECTOR_BYTES) else {
@@ -202,9 +208,71 @@ impl ReadAheadCache {
         }
     }
 
-    /// Mutable access to the bounded 64 KiB backing buffer for filling by an NVMe read.
+    /// Adaptive sequential read-ahead planner: ramps the prefetch window dynamically
+    /// (`64 KiB -> 128 KiB -> 256 KiB`) as `seq_streak` grows, clamped to `disk_sectors`
+    /// and `max_cmd_sectors`.
+    pub fn plan_miss_adaptive(
+        &mut self,
+        lba: u64,
+        sectors: u64,
+        disk_sectors: u64,
+        max_cmd_sectors: u64,
+    ) -> FetchPlan {
+        self.stats.misses = self.stats.misses.saturating_add(1);
+
+        if self.has_last && lba == self.last_end_lba {
+            self.seq_streak = self.seq_streak.saturating_add(1);
+        } else {
+            self.seq_streak = 1;
+        }
+        self.has_last = true;
+        self.last_end_lba = lba.saturating_add(sectors);
+
+        let target_sectors = if self.seq_streak >= 8 {
+            ADAPTIVE_MAX_SECTORS // 256 KiB
+        } else if self.seq_streak >= 4 {
+            READAHEAD_SECTORS * 2 // 128 KiB
+        } else {
+            READAHEAD_SECTORS // 64 KiB
+        };
+
+        if sectors == 0
+            || sectors >= target_sectors
+            || max_cmd_sectors < sectors
+            || lba >= disk_sectors
+        {
+            return FetchPlan::Direct;
+        }
+
+        let avail = disk_sectors.saturating_sub(lba);
+        if avail < sectors || self.seq_streak < SEQ_STREAK_THRESHOLD {
+            return FetchPlan::Direct;
+        }
+
+        let fetch_sectors = target_sectors.min(max_cmd_sectors).min(avail);
+        if fetch_sectors <= sectors {
+            return FetchPlan::Direct;
+        }
+
+        self.valid = false;
+        self.sectors = 0;
+
+        FetchPlan::Prefetch {
+            start_lba: lba,
+            fetch_sectors,
+            serve_sectors: sectors,
+        }
+    }
+
+    /// Mutable access to the 64 KiB backing slice for legacy callers.
     #[inline]
     pub fn buffer_mut(&mut self) -> &mut [u8; READAHEAD_BYTES] {
+        (&mut self.buf[..READAHEAD_BYTES]).try_into().unwrap()
+    }
+
+    /// Mutable access to the full 256 KiB adaptive backing buffer.
+    #[inline]
+    pub fn adaptive_buffer_mut(&mut self) -> &mut [u8; ADAPTIVE_MAX_BYTES] {
         &mut self.buf
     }
 
@@ -220,7 +288,7 @@ impl ReadAheadCache {
         dst: &mut [u8],
     ) -> bool {
         if fetch_sectors == 0
-            || fetch_sectors > READAHEAD_SECTORS
+            || fetch_sectors > ADAPTIVE_MAX_SECTORS
             || serve_sectors == 0
             || serve_sectors > fetch_sectors
             || start_lba.checked_add(fetch_sectors).is_none()

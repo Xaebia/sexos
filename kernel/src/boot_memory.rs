@@ -8,6 +8,8 @@ use crate::ipc::{BootPhase, DOMAIN_REGISTRY};
 use sex_pdx::memory_region::{RegionGrant, QUERY_VIEW, READ, WRITE, DMA_ADDRESS};
 use x86_64::{VirtAddr, structures::paging::PageTableFlags};
 
+fn hhdm(msg: &str) -> u64 { crate::HHDM_REQUEST.response().expect(msg).offset }
+
 fn require_boot() {
     assert_eq!(crate::ipc::BOOT_PHASE.load(core::sync::atomic::Ordering::Acquire),
         BootPhase::RegistryBuild as u8, "BOOT_MEMORY_AFTER_GENESIS");
@@ -23,7 +25,7 @@ pub(crate) fn try_backing(length: u64) -> Option<u64> {
     crate::memory::manager::GLOBAL_VAS.lock().as_mut().expect("BOOT_REGION_NO_VAS")
         .frame_allocator.reserve_boot_region(physical, pages * 4096)
         .expect("BOOT_REGION_FRAME_OWNERSHIP_COLLISION");
-    let hhdm = crate::HHDM_REQUEST.response().expect("BOOT_REGION_NO_HHDM").offset;
+    let hhdm = hhdm("BOOT_REGION_NO_HHDM");
     // Zero the entire reservation, including buddy rounding, before publication.
     let t = crate::boot_cost::now();
     unsafe { core::ptr::write_bytes((physical + hhdm) as *mut u8, 0, (pages * 4096) as usize); }
@@ -36,8 +38,7 @@ pub fn retain_image_source(bytes:&[u8])->crate::app_resource_state::ImageSource{
     require_boot();
     assert!(!bytes.is_empty() && bytes.len()<=sex_pdx::program_store::IMAGE_BYTES,"BOOT_IMAGE_SOURCE_SIZE");
     let physical=backing(bytes.len().next_multiple_of(4096) as u64);
-    let hhdm=crate::HHDM_REQUEST.response().expect("BOOT_IMAGE_SOURCE_HHDM").offset;
-    let address=(physical+hhdm) as usize;
+    let address=(physical+hhdm("BOOT_IMAGE_SOURCE_HHDM")) as usize;
     unsafe{core::ptr::copy_nonoverlapping(bytes.as_ptr(),address as *mut u8,bytes.len());
         crate::app_resource_state::ImageSource::boot_private(address,bytes.len())}
 }
@@ -105,7 +106,7 @@ pub fn program_image_commit(pd: u32, va: u64) -> Option<bool> {
 }
 fn module_bytes(name: &str) -> Option<(u64, u64, u64)> {
     let module = crate::MODULE_REQUEST.response()?.modules().iter().find(|m| m.path().ends_with(name))?;
-    let hhdm = crate::HHDM_REQUEST.response().expect("BOOT_MODULE_NO_HHDM").offset;
+    let hhdm = hhdm("BOOT_MODULE_NO_HHDM");
     let data = module.data();
     let (virt, len) = (data.as_ptr() as u64, data.len() as u64);
     let aligned = len.next_multiple_of(4096);
@@ -164,7 +165,7 @@ pub fn init_boot_facts(files: u32) {
     require_boot();
     if files == 0 { return; }
     let physical = backing(4096);
-    let hhdm = crate::HHDM_REQUEST.response().expect("BOOT_FACTS_NO_HHDM").offset;
+    let hhdm = hhdm("BOOT_FACTS_NO_HHDM");
     if let Some(file) = crate::KERNEL_FILE_REQUEST.response().map(|r| r.executable_file()) {
         let u = file.gpt_part_uuid;
         let mut guid = [0u8; 16];
@@ -344,23 +345,20 @@ pub fn arena_leaf(va: u64, pkey: u8) -> Option<u64> {
     existing_leaf_address(va)
 }
 pub(crate) fn write_frames(physical: u64, bytes: &[u8]) {
-    let hhdm = crate::HHDM_REQUEST.response().expect("FRAME_WRITE_NO_HHDM").offset;
-    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), (physical + hhdm) as *mut u8, bytes.len()); }
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), (physical + hhdm("FRAME_WRITE_NO_HHDM")) as *mut u8, bytes.len()); }
 }
 
 /// One physical page to another, through the kernel's direct map.
 pub(crate) fn copy_frame(from: u64, to: u64) {
-    let hhdm = crate::HHDM_REQUEST.response().expect("FRAME_COPY_NO_HHDM").offset;
+    let hhdm = hhdm("FRAME_COPY_NO_HHDM");
     unsafe { core::ptr::copy_nonoverlapping((from + hhdm) as *const u8, (to + hhdm) as *mut u8, 4096); }
 }
 pub(crate) fn zero_frame(frame: u64) {
-    let hhdm = crate::HHDM_REQUEST.response().expect("FRAME_ZERO_NO_HHDM").offset;
-    unsafe { core::ptr::write_bytes((frame + hhdm) as *mut u8, 0, 4096); }
+    unsafe { core::ptr::write_bytes((frame + hhdm("FRAME_ZERO_NO_HHDM")) as *mut u8, 0, 4096); }
 }
 /// Word-wide zero check for a physical page through the kernel's direct map.
 pub(crate) fn frame_is_zero(frame: u64) -> bool {
-    let hhdm = crate::HHDM_REQUEST.response().expect("FRAME_ZERO_CHECK_NO_HHDM").offset;
-    unsafe { core::slice::from_raw_parts((frame + hhdm) as *const u64, 512) }.iter().all(|&w| w == 0)
+    unsafe { core::slice::from_raw_parts((frame + hhdm("FRAME_ZERO_CHECK_NO_HHDM")) as *const u64, 512) }.iter().all(|&w| w == 0)
 }
 /// Visit every present 4 KiB leaf PTE in `[start, end)`, walking PML4→PDPT→PD once per 2 MiB PT.
 pub(crate) fn for_each_leaf(start: u64, end: u64, mut f: impl FnMut(u64)) {
@@ -964,8 +962,7 @@ pub fn amd_vbios(pd:&ProtectionDomain,dev:&crate::hal::pci::PciDevice){
     let Ok(r)=sex_gpu_amd::vbios::vfct_image(t,dev.bus as u32,u32::MAX,u32::MAX,dev.vendor_id,dev.device_id) else{return skip("no_image")};
     let length=(r.len() as u64).next_multiple_of(4096);
     let Some(physical)=try_backing(length) else{return skip("no_memory")};
-    let hhdm=crate::HHDM_REQUEST.response().expect("BOOT_REGION_NO_HHDM").offset;
-    unsafe{core::ptr::copy_nonoverlapping(t[r.clone()].as_ptr(),(physical+hhdm) as *mut u8,r.len());}
+    unsafe{core::ptr::copy_nonoverlapping(t[r.clone()].as_ptr(),(physical+hhdm("BOOT_REGION_NO_HHDM")) as *mut u8,r.len());}
     let virtual_base=alias(pd,physical,length,false,false);
     grant(pd,AMD_VBIOS_SLOT,RegionGrant::view(AMD_VBIOS_REGION_ID, virtual_base, length, QUERY_VIEW|READ));
     crate::serial_println!("[boot.display.amd_vbios] pd={} granted=1 slot={} region={:#x} image_bytes={} runtime_mint=0",pd.id,AMD_VBIOS_SLOT,AMD_VBIOS_REGION_ID,r.len());
@@ -1085,16 +1082,22 @@ fn program_bank(writer_id: u32, writer_slot: u64, client_slot: u64, notify_slot:
 pub fn init_bluetooth(usb: u32, cufflinks: u32, files: u32, bell: u32, shell: u32) {
     use sex_pdx::{bt_audio as a, bt_hci as b, bt_ui as u};
     require_boot();
-    let Some(pd) = (cufflinks != 0).then(|| DOMAIN_REGISTRY.get(cufflinks)).flatten() else { return };
+    if cufflinks == 0 || DOMAIN_REGISTRY.get(cufflinks).is_none() { return; }
     init_pairs(&[
         (usb, cufflinks, b::SLOT, b::SLOT, b::REGION_ID, b::BYTES, true),
         (bell, cufflinks, a::SLOT, a::SLOT, a::REGION_ID, a::BYTES, true),
         // The desktop's Bluetooth panel: a shared region and Cufflinks's wake route to the Shell.
         (shell, cufflinks, u::SLOT, u::SLOT, u::REGION_ID, u::BYTES, true),
     ]);
-    if let Some(up) = (usb != 0).then(|| DOMAIN_REGISTRY.get(usb)).flatten() { up.grant_capability(b::NOTIFY_SLOT, CapabilityData::Domain(cufflinks)); }
-    if files != 0 { pd.grant_capability(sex_pdx::SLOT_STORAGE, CapabilityData::Domain(files)); }
-    if shell != 0 { pd.grant_capability(u::NOTIFY_SLOT, CapabilityData::Domain(shell)); }
+    for (holder, slot, target) in [
+        (usb, b::NOTIFY_SLOT, cufflinks),
+        (cufflinks, sex_pdx::SLOT_STORAGE, files),
+        (cufflinks, u::NOTIFY_SLOT, shell),
+    ] {
+        if let (true, Some(pd)) = (holder != 0 && target != 0, DOMAIN_REGISTRY.get(holder)) {
+            pd.grant_capability(slot, CapabilityData::Domain(target));
+        }
+    }
     firmware_pack(cufflinks, b::FIRMWARE_SLOT, b::FIRMWARE_REGION_ID);
     crate::serial_println!("[boot.bt.hci] usb={} cufflinks={} files={} slot={} bytes={} runtime_mint=0", usb, cufflinks, files, b::SLOT, b::BYTES);
     crate::serial_println!("[boot.bt.audio] bell={} cufflinks={} slot={} bytes={} runtime_mint=0", bell, cufflinks, a::SLOT, a::BYTES);

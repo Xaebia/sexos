@@ -35,9 +35,26 @@ pub(super) unsafe fn initialize() {
     }
 }
 
-/// While boot still owes Spindle, the Shell's idle wait wakes every 100 ms to try
-/// again: a free program row or the settings can come without any message to the Shell.
-pub(super) unsafe fn next_wake() -> Option<u64> { SPINDLE_PENDING.then_some(100) }
+/// While boot still owes Spindle, the Shell's idle wait wakes quickly during the first
+/// second (10 ms) so Spindle launches immediately when settings land, then backs off to
+/// 25 ms and 100 ms so waiting never busy-spins.
+pub(super) unsafe fn next_wake() -> Option<u64> {
+    if !SPINDLE_PENDING {
+        return None;
+    }
+    let waited = if WAIT_SINCE == 0 {
+        0
+    } else {
+        sex_pdx::get_ticks().wrapping_sub(WAIT_SINCE)
+    };
+    Some(if waited < 1_000 {
+        10
+    } else if waited < 5_000 {
+        25
+    } else {
+        100
+    })
+}
 /// True while boot_windows is still deciding or starting Spindle (so `startup::poll`
 /// lets Spindle open first without another startup window stealing initial focus).
 pub(super) unsafe fn spindle_pending() -> bool { SPINDLE_PENDING }
