@@ -110,6 +110,24 @@ enum Want {
     /// f32 within 1e-5 of |want| floored at the given value (1e-3 = relative,
     /// 1.0 = absolute): reductions and MUFU.
     Close(Vec<u32>, f32),
+    /// Stage V4 shader-language cases: several bindings, a tolerance per word
+    /// (`sex_bobbin::samples::lang::close`).
+    Lang(Vec<(usize, Vec<u32>, Vec<f32>)>),
+}
+
+/// The float library the shader-language references use (libm, as on the host).
+struct LibmMath;
+impl sex_bobbin::samples::lang::FloatMath for LibmMath {
+    fn floor(&self, x: f32) -> f32 { libm::floorf(x) }
+    fn ceil(&self, x: f32) -> f32 { libm::ceilf(x) }
+    fn trunc(&self, x: f32) -> f32 { libm::truncf(x) }
+    fn fma(&self, a: f32, b: f32, c: f32) -> f32 { libm::fmaf(a, b, c) }
+    fn powf(&self, x: f32, y: f32) -> f32 { libm::powf(x, y) }
+    fn ln(&self, x: f32) -> f32 { libm::logf(x) }
+    fn exp2(&self, x: f32) -> f32 { libm::exp2f(x) }
+    fn log2(&self, x: f32) -> f32 { libm::log2f(x) }
+    fn sqrt(&self, x: f32) -> f32 { libm::sqrtf(x) }
+    fn tanh(&self, x: f32) -> f32 { libm::tanhf(x) }
 }
 
 struct Case {
@@ -261,6 +279,12 @@ fn cases() -> Vec<Case> {
     v.push(Case { name: "hmma_tile", spirv: Vec::new(), built: sex_bobbin::imma::tile_mma(sex_bobbin::imma::Mma::F16, 3),
         buffers: vec![pack16(&ah), pack16(&bh), vec![0xdead_beef; m * n]], push: vec![(kd * 2) as u32, n as u32],
         groups: [(n / 8) as u32, (m / 16) as u32, 1], out: (2, 0), want: Want::Exact(want) });
+    // Stage V4: the shader language (select, phi, logic, signed math, conversions,
+    // GLSL.std.450, nested control flow, vectors, atomics). One workgroup of 64.
+    for c in sex_bobbin::samples::lang::cases(&LibmMath) {
+        v.push(Case { name: c.name, built: None, spirv: c.spirv, buffers: c.buffers, push: vec![], groups: [1, 1, 1],
+            out: (0, 0), want: Want::Lang(c.checks) });
+    }
     v
 }
 
@@ -479,23 +503,31 @@ pub extern "C" fn _start() -> ! {
         }
         let gpu_ms = sex_pdx::get_ticks().saturating_sub(t1);
         let fence = unsafe { word(FENCE1_AT).read_volatile() };
-        let (buf, first) = case.out;
-        let out = addrs[buf];
-        let (want, close, floor) = match &case.want { Want::Exact(w) => (w, false, 0.0), Want::Close(w, fl) => (w, true, *fl) };
-        let (mut wrong, mut first_bad, mut worst) = (0usize, None, 0f32);
-        for (i, &w) in want.iter().enumerate() {
-            let g = unsafe { word(out).add(first + i).read_volatile() };
-            let ok = if close {
-                let err = fabs(f(g) - f(w)) / { let a = fabs(f(w)); if a > floor { a } else { floor } };
-                if err > worst && err == err { worst = err; }
-                err <= 1e-5
-            } else { g == w };
-            if !ok { wrong += 1; if first_bad.is_none() { first_bad = Some((i, g, w)); } }
+        // Every check as (binding, first word, want, tolerance per word); EXACT = bits.
+        use sex_bobbin::samples::lang::{close, EXACT};
+        let checks: Vec<(usize, usize, &[u32], Vec<f32>)> = match &case.want {
+            Want::Exact(w) => vec![(case.out.0, case.out.1, &w[..], vec![EXACT; w.len()])],
+            Want::Close(w, fl) => vec![(case.out.0, case.out.1, &w[..], vec![*fl; w.len()])],
+            Want::Lang(c) => c.iter().map(|(b, w, t)| (*b, 0, &w[..], t.clone())).collect(),
+        };
+        let (mut wrong, mut first_bad, mut worst, mut values) = (0usize, None, 0f32, 0usize);
+        for (buf, first, want, tols) in &checks {
+            let out = addrs[*buf];
+            values += want.len();
+            for (i, (&w, &tol)) in want.iter().zip(tols).enumerate() {
+                let g = unsafe { word(out).add(first + i).read_volatile() };
+                if tol > 0.0 {
+                    let a = fabs(f(w));
+                    let err = fabs(f(g) - f(w)) / if a > tol { a } else { tol };
+                    if err > worst && err == err { worst = err; }
+                }
+                if !close(g, w, tol) { wrong += 1; if first_bad.is_none() { first_bad = Some((*buf * 100_000 + i, g, w)); } }
+            }
         }
         let good = wrong == 0 && fence == fence_word;
         // Worst relative error in units of 1e-9 (no float printing needed).
         sex_pdx::serial_record!("[bobbinsuite] case={} result={} values={} wrong={} worst_e9={} bytes={} regs={} shared={} compile_ms={} gpu_ms={} fence_ok={}",
-            case.name, if good { "pass" } else { "fail" }, want.len(), wrong, (worst * 1e9) as u64, k.bytes.len(), k.regs,
+            case.name, if good { "pass" } else { "fail" }, values, wrong, (worst * 1e9) as u64, k.bytes.len(), k.regs,
             k.shared_bytes, compile_ms, gpu_ms, (fence == fence_word) as u8);
         if let Some((i, g, w)) = first_bad {
             sex_pdx::serial_record!("[bobbinsuite] case={} first_wrong i={} got={:#010x} want={:#010x}", case.name, i, g, w);
