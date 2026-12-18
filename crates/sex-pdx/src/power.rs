@@ -34,6 +34,13 @@ pub const READY: u64 = 4;
 pub const SENSORS: u64 = 5;
 /// `CONTROL`: arg = `control_word(CTL_*, value)`. `REQUEST` right.
 pub const CONTROL: u64 = 6;
+/// `CUT`: a power cut on purpose, for the x17 power-cut loop (megawave 6 P5). No flush,
+/// no `\_PTS`, devices not stopped: the platform is reset cold at once (CF9 full reset,
+/// the PCH drops its sleep rails for seconds, so the disk loses power and its write
+/// cache). `RESTART_ONLY` or `REQUEST` right, and arg must be `CUT_CONFIRM`. Never
+/// returns on success.
+pub const CUT: u64 = 9;
+pub const CUT_CONFIRM: u64 = 0x5EC5_C07_C07;
 /// Firmware window, `FIRMWARE` right only. rdx = arg, r10/r8 = arg2/arg3.
 /// `FW_TABLE`: arg = table index (0 FADT, 1 DSDT, 2.. SSDTs), arg2 = byte offset.
 /// Reply: [OK, length | signature << 32, 24 bytes of the table from offset].
@@ -388,6 +395,8 @@ pub fn request(op: u64) -> Result<(), u64> {
 }
 /// Files: everything is on the disk (`flushed`), or it could not be (the kernel goes ahead).
 pub fn ready(flushed: bool) -> u64 { call(READY, flushed as u64)[0] }
+/// Cuts the power now (`CUT`); returns only when refused.
+pub fn cut() -> u64 { call(CUT, CUT_CONFIRM)[0] }
 
 /// Decodes a compressed EISA id (an integer `_HID`) as its seven-letter name, e.g. PNP0C0A.
 pub fn eisa_id(id: u32) -> [u8; 7] {
