@@ -64,7 +64,7 @@ fn on_deep_stack(f: &mut dyn FnMut()) {
     // callee-saved and brings the old stack pointer back across the call.
     unsafe {
         core::arch::asm!("mov r12, rsp", "mov rsp, {top}", "call {enter}", "mov rsp, r12",
-            top = in(reg) top, enter = sym enter, in("rdi") &mut f as *mut &mut dyn FnMut(),
+            top = in(reg) top, enter = in(reg) enter as extern "C" fn(*mut &mut dyn FnMut()) as usize, in("rdi") &mut f as *mut &mut dyn FnMut(),
             out("r12") _, clobber_abi("C"));
     }
 }

@@ -3,19 +3,11 @@ mod helper_pin;
 fn main() {
     release_key();
     helper_pin::generate();
-    println!("cargo:rerun-if-env-changed=SEXFILES_RAMFS_PROOF");
-    println!("cargo:rerun-if-env-changed=SEXOS_DISKFS_OBJECT_TABLE_PROOF");
-    println!("cargo:rerun-if-env-changed=SEXOS_SEXFILES_JOURNAL_PROOF");
-    println!("cargo:rerun-if-env-changed=SEXOS_SEXFILES_REPLAY_PROOF");
     println!("cargo:rerun-if-env-changed=SEXOS_SEXFILES_CAP_RECORD_PROOF");
-    println!("cargo:rerun-if-env-changed=SEXOS_LINEN_SEXFILES_METADATA_PROOF");
-    println!("cargo:rerun-if-env-changed=SEXOS_SEXFILES_FAULT_INJECTION_PROOF");
     println!("cargo:rerun-if-env-changed=SEXOS_SEXFILES_REAL_BLOCK_PROOF");
     println!("cargo:rerun-if-env-changed=SEXOS_SEXFILES_REBOOT_PROOF");
     println!("cargo:rerun-if-env-changed=SEXOS_SEXFILES_EXTENT_PROOF");
-    println!("cargo:rerun-if-env-changed=SEXOS_SEXFILES_CHECKPOINT_PROOF");
     println!("cargo:rerun-if-env-changed=SEXOS_SEXOBJECT_VIEW_PROOF");
-    println!("cargo:rerun-if-env-changed=SEXOS_LINEN_DISK_OBJECT_PROOF");
     println!("cargo:rerun-if-env-changed=SEXFS_V0_SUPERBLOCK_FORMAT_MOUNT_PROOF");
     println!("cargo:rerun-if-env-changed=SEXOBJECT_TABLE_PERSIST_PROOF");
     println!("cargo:rerun-if-env-changed=SEXOBJECT_TABLE_EXTENT_ALLOC_PROOF");
@@ -101,4 +93,32 @@ fn release_key() {
         panic!("release key must be 64 hex digits (an Ed25519 public key), got {key:?}");
     }
     println!("cargo:rustc-env=SEXOS_RELEASE_KEY_HEX={key}");
+    // Optional hybrid CNSA 2.0 (Ed25519 + ML-DSA-87) release public key (5248 hex digits).
+    println!("cargo:rerun-if-env-changed=SEXOS_HYBRID_RELEASE_KEY");
+    let hfile = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../keys/release-hybrid.pub");
+    println!("cargo:rerun-if-changed={}", hfile.display());
+    let hkey = std::env::var("SEXOS_HYBRID_RELEASE_KEY").ok().or_else(|| std::fs::read_to_string(&hfile).ok()).unwrap_or_default();
+    let hkey: String = hkey.lines().filter(|l| !l.trim_start().starts_with('#')).collect::<String>().trim().to_string();
+    if !hkey.is_empty() && (hkey.len() != 5248 || !hkey.bytes().all(|b| b.is_ascii_hexdigit())) {
+        panic!("hybrid release key must be 5248 hex digits (Ed25519+ML-DSA-87), got len {}", hkey.len());
+    }
+    println!("cargo:rustc-env=SEXOS_HYBRID_RELEASE_KEY_HEX={hkey}");
+    // Optional offline root public key (Ed25519 + SLH-DSA-SHAKE-256f, 192 hex digits = 96 bytes).
+    // When pinned, sexfiles verifies that this root key signed the release key before verifying
+    // the update manifest signature, enabling release key rotation without rebuilding machines.
+    println!("cargo:rerun-if-env-changed=SEXOS_OTA_ROOT_KEY");
+    let rfile = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../keys/root.pub");
+    println!("cargo:rerun-if-changed={}", rfile.display());
+    let rkey = std::env::var("SEXOS_OTA_ROOT_KEY").ok().or_else(|| std::fs::read_to_string(&rfile).ok()).unwrap_or_default();
+    let rkey: String = rkey.lines().filter(|l| !l.trim_start().starts_with('#')).collect::<String>().trim().to_string();
+    if !rkey.is_empty() && (rkey.len() != 192 || !rkey.bytes().all(|b| b.is_ascii_hexdigit())) {
+        panic!("OTA root key must be 192 hex digits (Ed25519+SLH-DSA-SHAKE-256f), got len {}", rkey.len());
+    }
+    println!("cargo:rustc-env=SEXOS_OTA_ROOT_KEY_HEX={rkey}");
+    // Unsigned updates are NEVER accepted unless explicitly opted in at build time for test images.
+    println!("cargo:rerun-if-env-changed=SEXOS_ALLOW_UNSIGNED_UPDATES");
+    println!("cargo:rustc-check-cfg=cfg(sexos_allow_unsigned_updates)");
+    if std::env::var("SEXOS_ALLOW_UNSIGNED_UPDATES").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=sexos_allow_unsigned_updates");
+    }
 }

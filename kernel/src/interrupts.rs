@@ -258,7 +258,7 @@ pub extern "C" fn syscall_handler(regs: &mut SyscallRegs) -> u64 {
     // syscall_entry already opened every key; a second write only costs time.
     crate::scheduler::observe_user_entry();
     if crate::gate::inside(regs) { return sex_pdx::gate::IN_GATE; }
-    crate::jitter::delay(crate::jitter::Site::Entry);
+    // Kernel entry point.
     crate::syscalls::dispatch(regs)
 }
 
@@ -595,7 +595,6 @@ fn reschedule(stack_frame: &mut InterruptStackFrame) {
     // the same stack and will corrupt the saved frame before this task is rescheduled.
     // Skip the context switch; the task finishes its syscall and yields cooperatively.
     if stack_frame.code_segment.0 as u64 & 3 == 0 {
-        crate::scheduler::proof_kernel_timer_wake();
         unsafe { send_eoi(); }
         return;
     }
@@ -740,6 +739,8 @@ pub extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrame, erro
         }
         // A program's pixel page, or Display's view of one, is made on first touch.
         if crate::pixel_pages::commit(cur_pd as u32, fault_addr) == Some(true) { return; }
+        // Files's program image region is backed on first touch.
+        if crate::boot_memory::program_image_commit(cur_pd as u32, fault_addr) == Some(true) { return; }
     }
     // A fault inside a gate call is the callee's: the caller gets PEER_DIED.
     if unsafe { crate::gate::unwind(stack_frame, 14, error_code, fault_addr) } { return; }
@@ -939,8 +940,9 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStac
         serial_println!("[ps2.irq1.entry] n={}", irq_n);
     }
 
-    let scancode = match crate::keyboard::read_scancode() {
-        Some(sc) => sc,
+    #[allow(unused_variables)] // scancode is logged only in payload-proof builds
+    let (scancode, queued) = match crate::keyboard::read_scancode(|sc| INPUT_RING.enqueue(sc).is_ok()) {
+        Some(read) => read,
         None => {
             // Keyboard not initialized (i8042 absent on this machine).
             // Drop the spurious interrupt, but MUST drain port 0x60 AND EOI:
@@ -963,8 +965,8 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStac
         serial_println!("[ps2.port60.read] n={} payload=redacted", read_n);
     }
 
-    // Push into lock-free global queue; discard if full (to prevent blocking Ring-0)
-    if INPUT_RING.enqueue(scancode).is_ok() {
+    // Queued under the port lock (keyboard.rs); discarded if the ring is full.
+    if queued {
         wake_input_listener();
         let enq_n = PS2_ENQUEUE_LOG_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
         if enq_n <= 16 {

@@ -49,9 +49,7 @@ const PHASES: i32 = 4;
 
 pub struct Fonts {
     /// The eight Geist faces, by [`Face::id`].
-    geist: [Font<'static>; 8],
-    #[cfg(feature = "fallback-fonts")]
-    fallback: Option<alloc::boxed::Box<sex_font::fallback::Fallback<'static>>>,
+    geist: [Option<Font<'static>>; 8],
     cache: BTreeMap<Key, Glyph>,
     cached_bytes: usize,
     acc: Vec<i32>,
@@ -79,10 +77,8 @@ impl Fonts {
         Fonts {
             geist: core::array::from_fn(|i| {
                 let style = Style { bold: i & 1 != 0, italic: i & 2 != 0 };
-                Font::new(sex_font::geist(i >= 4, style)).expect("Geist parses")
+                sex_font::resolve_geist_style(i >= 4, style).and_then(Font::new)
             }),
-            #[cfg(feature = "fallback-fonts")]
-            fallback: sex_font::fallback::Fallback::embedded().map(alloc::boxed::Box::new),
             cache: BTreeMap::new(),
             cached_bytes: 0,
             acc: Vec::new(),
@@ -127,15 +123,12 @@ impl Fonts {
         { let _ = (c, side); None }
     }
 
-    fn primary(&self, face: Face) -> &Font<'static> { &self.geist[face.id() as usize] }
+    fn primary(&self, face: Face) -> Option<&Font<'static>> { self.geist[face.id() as usize].as_ref() }
 
     fn font(&self, id: u8) -> Option<&Font<'static>> {
         match id {
-            0..=7 => Some(&self.geist[id as usize]),
+            0..=7 => self.geist[id as usize].as_ref(),
             STACK.. => sex_font::stack::picked(id - STACK),
-            #[cfg(feature = "fallback-fonts")]
-            n => self.fallback.as_ref().and_then(|f| f.font(n - 10)),
-            #[cfg(not(feature = "fallback-fonts"))]
             _ => None,
         }
     }
@@ -144,13 +137,9 @@ impl Fonts {
     /// style; the fallbacks are regular and get a synthetic one (see [`Self::synth`]).
     fn resolve(&self, face: Face, c: char) -> Option<(u8, GlyphId)> {
         let first = face.id();
-        if let Some(g) = self.primary(face).glyph(c as u32) { return Some((first, g)); }
+        if let Some(g) = self.primary(face).and_then(|f| f.glyph(c as u32)) { return Some((first, g)); }
         let other = Face { mono: !face.mono, style: face.style }.id();
         if let Some(g) = self.font(other).and_then(|f| f.glyph(c as u32)) { return Some((other, g)); }
-        #[cfg(feature = "fallback-fonts")]
-        if let Some(fb) = &self.fallback {
-            if let Some((id, f)) = fb.outline(c as u32) { return f.glyph(c as u32).map(|g| (10 + id, g)); }
-        }
         // Colour emoji come before the stack's symbol face (as in sex_font::fallback),
         // so a heart is the emoji, not Symbols 2's outline.
         #[cfg(feature = "color-emoji")]
@@ -158,10 +147,15 @@ impl Fonts {
         // The program's shared stack (font pack): Georgian, Greek, Hebrew, Han and
         // Hangul in the reader's shapes.
         let bold = face.style.bold;
-        let primary = self.primary(face);
-        match sex_font::stack::pick(primary, c, bold) {
-            Some((_, g, n)) if n > 0 => Some((STACK + n, g)),
-            _ => None,
+        if let Some(primary) = self.primary(face) {
+            match sex_font::stack::pick(primary, c, bold) {
+                Some((_, g, n)) if n > 0 => Some((STACK + n, g)),
+                _ => None,
+            }
+        } else {
+            let n = sex_font::stack::pick_face(c, bold)?;
+            let f = sex_font::stack::picked(n)?;
+            f.glyph(c as u32).map(|g| (STACK + n, g))
         }
     }
 
@@ -173,7 +167,7 @@ impl Fonts {
 
     /// Ascent and descent (positive, below the baseline) in pixels.
     pub fn metrics(&self, face: Face, px: f32) -> (f32, f32) {
-        let f = self.primary(face);
+        let Some(f) = self.primary(face) else { return (px * 0.8, px * 0.2); };
         let s = Self::units(px);
         (f.ascender(s) as f32 / 256.0, -(f.descender(s) as f32) / 256.0)
     }

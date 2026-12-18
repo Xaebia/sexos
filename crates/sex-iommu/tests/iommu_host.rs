@@ -370,3 +370,106 @@ fn window_take_give_place() {
     assert_eq!(place(&[], 1 << 30, 1 << 30, 1 << 30, 1 << 31), Some(1 << 30));
     assert_eq!(place(&[], 1 << 30, 1 << 30, 1 << 30, (1 << 31) - 1), None);
 }
+
+/// A program's consent: who may lend its memory to devices, how much and with what
+/// access. The file service's offer is one-shot; a named lender eats its offer from the
+/// front in steps and can never take more, elsewhere, or with more access than offered.
+#[test]
+fn offers_name_their_lender_and_shrink_from_the_front() {
+    use sex_iommu::offer::{Offer, Offers};
+    const R: u64 = 1; const W: u64 = 2;
+    let mut t: Offers<3> = Offers::new();
+    let gpu = |va, bytes, access| Offer { client: 41, va, bytes, lender: 53, access, by: 0 };
+    assert!(t.put(gpu(0x10000, 64 * PAGE, R | W), 1 << 32, R | W));
+    assert!(t.put(Offer { client: 41, va: 0x90000, bytes: 4 * PAGE, lender: 0, access: W, by: 0 }, 128 << 20, R | W));
+    // Only the named lender, only from the front, only what was offered.
+    assert_eq!(t.find(41, 7, 0x10000, PAGE, R), None);
+    assert_eq!(t.find(42, 53, 0x10000, PAGE, R), None);
+    assert_eq!(t.find(41, 53, 0x11000, PAGE, R), None);
+    assert_eq!(t.find(41, 53, 0x10000, 65 * PAGE, R), None);
+    assert_eq!(t.find(41, 53, 0x10000, 0, R), None);
+    let at = t.find(41, 53, 0x10000, 16 * PAGE, R | W).unwrap();
+    t.take(at, 16 * PAGE);
+    assert_eq!(t.find(41, 53, 0x10000, PAGE, R), None);
+    let at = t.find(41, 53, 0x10000 + 16 * PAGE, 48 * PAGE, R).unwrap();
+    t.take(at, 48 * PAGE);
+    assert_eq!(t.find(41, 53, 0x10000 + 64 * PAGE, PAGE, R), None);
+    // The file service's offer is used up by one loan, however small.
+    let at = t.find(41, 0, 0x90000, PAGE, W).unwrap();
+    t.take(at, PAGE);
+    assert_eq!(t.find(41, 0, 0x90000 + PAGE, PAGE, W), None);
+    // A read-only offer gives no write; a new offer replaces the old; 0 bytes withdraws.
+    assert!(t.put(gpu(0x20000, 8 * PAGE, R), 1 << 32, R | W));
+    assert_eq!(t.find(41, 53, 0x20000, PAGE, R | W), None);
+    assert!(t.put(gpu(0x30000, 8 * PAGE, R | W), 1 << 32, R | W));
+    assert_eq!(t.find(41, 53, 0x20000, PAGE, R), None);
+    assert!(t.put(gpu(0, 0, 0), 1 << 32, R | W));
+    assert_eq!(t.find(41, 53, 0x30000, PAGE, R), None);
+    // Refused: unaligned, too large, no access, access the lender may not have, table full.
+    assert!(!t.put(gpu(0x20001, PAGE, R), 1 << 32, R | W));
+    assert!(!t.put(gpu(0x20000, PAGE + 1, R), 1 << 32, R | W));
+    assert!(!t.put(gpu(0x20000, 2 * PAGE, R), PAGE, R | W));
+    assert!(!t.put(gpu(0x20000, PAGE, 0), 1 << 32, R | W));
+    assert!(!t.put(gpu(0x20000, PAGE, R), 1 << 32, 0));
+    for client in 1..=3 { assert!(t.put(Offer { client, va: 0x1000, bytes: PAGE, lender: 53, access: R, by: 0 }, 1 << 32, R | W)); }
+    assert!(!t.put(Offer { client: 9, va: 0x1000, bytes: PAGE, lender: 53, access: R, by: 0 }, 1 << 32, R | W));
+    // A run that ends takes its offers with it and frees the row.
+    t.end(2);
+    assert_eq!(t.find(2, 53, 0x1000, PAGE, R), None);
+    assert!(t.put(Offer { client: 9, va: 0x1000, bytes: PAGE, lender: 53, access: R, by: 0 }, 1 << 32, R | W));
+}
+
+#[test]
+fn only_a_blocked_read_of_address_zero_is_a_page_zero_read() {
+    let f = |address, reason, write| sex_iommu::Fault { source: sex_iommu::Bdf::new(1, 0, 0), address, reason, write };
+    assert!(vtd::is_page_zero_read(f(0, 0x06, false)));
+    assert!(!vtd::is_page_zero_read(f(0, 0x05, true)), "write");
+    assert!(!vtd::is_page_zero_read(f(0x1000, 0x06, false)), "other page");
+    assert!(!vtd::is_page_zero_read(f(0, 0x02, false)), "other reason");
+}
+
+/// The service that shows a program's pixels offers pages of its own view for the
+/// device to read. The offer is the program's (it ends with its run), stands beside
+/// the program's own offer to the same lender, and never reaches past the view.
+#[test]
+fn a_shown_offer_stays_inside_the_view_and_beside_the_programs_own() {
+    use sex_iommu::offer::{Offer, Offers};
+    const R: u64 = 1;
+    const W: u64 = 2;
+    let view = (0x7000_0000u64, 8 * PAGE, Some(41u32));
+    let shown = |at, bytes| Offer::shown(20, view, at, bytes, 53, R);
+    assert_eq!(shown(2 * PAGE, 4 * PAGE), Some(Offer { client: 41, va: 0x7000_2000, bytes: 4 * PAGE, lender: 53, access: R, by: 20 }));
+    assert_eq!(shown(0, 8 * PAGE).map(|o| o.bytes), Some(8 * PAGE));
+    assert_eq!(shown(0, 9 * PAGE), None);
+    assert_eq!(shown(8 * PAGE, PAGE), None);
+    assert_eq!(shown(u64::MAX, PAGE), None);
+    // A view BOOT paired with nobody names no program.
+    assert_eq!(Offer::shown(20, (0x7000_0000, 8 * PAGE, None), 0, PAGE, 53, R), None);
+
+    let mut t = Offers::<8>::new();
+    let own = Offer::own(41, 0x9000_0000, 4 * PAGE, 53, R | W);
+    assert_eq!(own.by, 0);
+    assert!(t.put(own, 1 << 32, R | W));
+    assert!(t.put(shown(0, 4 * PAGE).unwrap(), 1 << 32, R | W));
+    // Both stand; each loan finds its own offer and says who made it.
+    assert_eq!(t.by(41, 53, 0x9000_0000, PAGE, R | W), 0);
+    assert_eq!(t.by(41, 53, 0x7000_0000, PAGE, R), 20);
+    // The shown offer gives the device no write, and nobody but the named lender anything.
+    assert_eq!(t.find(41, 53, 0x7000_0000, PAGE, W), None);
+    assert_eq!(t.find(41, 52, 0x7000_0000, PAGE, R), None);
+    assert_eq!(t.by(41, 53, 0x7000_0000, PAGE, W), 0);
+    // A new shown offer (a resized window) replaces the old one and leaves the program's own.
+    assert!(t.put(shown(4 * PAGE, 2 * PAGE).unwrap(), 1 << 32, R | W));
+    assert_eq!(t.find(41, 53, 0x7000_0000, PAGE, R), None);
+    assert!(t.find(41, 53, 0x7000_4000, 2 * PAGE, R).is_some());
+    assert!(t.find(41, 53, 0x9000_0000, PAGE, R).is_some());
+    // Withdrawing it (0 bytes) leaves the program's own offer too.
+    assert!(t.put(shown(0, 0).unwrap(), 1 << 32, R | W));
+    assert_eq!(t.find(41, 53, 0x7000_4000, PAGE, R), None);
+    assert!(t.find(41, 53, 0x9000_0000, PAGE, R).is_some());
+    // The run's end takes both.
+    assert!(t.put(shown(0, PAGE).unwrap(), 1 << 32, R | W));
+    t.end(41);
+    assert_eq!(t.find(41, 53, 0x7000_0000, PAGE, R), None);
+    assert_eq!(t.find(41, 53, 0x9000_0000, PAGE, R), None);
+}

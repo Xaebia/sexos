@@ -21,6 +21,7 @@ use sex_iommu::vtd::{self, Cap, Ecap};
 use sex_iommu::Fault;
 use sex_iommu::window::{self, Window};
 use sex_iommu::{Bdf, PAGE};
+use sex_pdx::memory_region::RegionGrant;
 use sex_pdx::dma_lend as abi;
 use spin::Mutex;
 
@@ -34,6 +35,7 @@ static FAULTS_LOGGED: AtomicU32 = AtomicU32::new(0);
 const FAULT_LOG_LIMIT: u32 = 64;
 /// 32768 pages: the 128 MiB lending window of each domain.
 const WINDOW_WORDS: usize = (abi::WINDOW_BYTES / PAGE / 64) as usize;
+const LARGE_WORDS: usize = (abi::LARGE_WINDOW_BYTES / PAGE / 64) as usize;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Vendor { Intel, Amd }
@@ -48,6 +50,8 @@ struct Unit {
     va: u64,
     hhdm: u64,
     enabled: bool,
+    /// VT-d primary fault overflows seen on this unit (records were lost).
+    vtd_fault_overflows: u64,
     hw: Hw,
 }
 
@@ -59,7 +63,8 @@ enum Hw {
     /// completion-wait semaphore page.
     Amd { features: u64, devices: u64, blocked: u64, commands: u64, tail: u64, events: u64 },
 }
-/// `client` != 0: a program's heap pages, lent by `lender` (Files) for one read.
+/// `client` != 0: a program's heap pages, lent by `lender`: Files for one read, or a
+/// large-window service to its own devices (OP_LEND_SELF).
 struct Loan { address: u64, pages: u64, lender: u32, client: u32, frames: Vec<u64> }
 
 struct Domain {
@@ -67,8 +72,12 @@ struct Domain {
     did: u16,
     table: Table,
     window: Window<WINDOW_WORDS>,
+    /// The window for OP_LEND_SELF (`abi::LARGE_PDS`).
+    large: Option<alloc::boxed::Box<Window<LARGE_WORDS>>>,
     loans: Vec<Loan>,
     faults: u64,
+    /// Of `faults`: VT-d blocked reads of device address 0 (`vtd::is_page_zero_read`).
+    page_zero_reads: u64,
     /// Every unit translating this service's devices is on. Only then do
     /// device addresses from loans mean anything; otherwise LEND is refused.
     active: bool,
@@ -76,6 +85,12 @@ struct Domain {
     stuck: u64,
 }
 
+impl Domain {
+    fn full(&self) -> bool { self.loans.len() >= if self.large.is_some() { abi::LARGE_LOANS } else { abi::MAX_LOANS } }
+    fn give(&mut self, address: u64, pages: u64) {
+        match &mut self.large { Some(w) if w.contains(address) => w.give(address, pages), _ => self.window.give(address, pages) };
+    }
+}
 struct Device { bdf: Bdf, pd: u32, unit: usize }
 
 struct State {
@@ -89,8 +104,8 @@ struct State {
     next_did: u16,
     /// The page a client loan points at once its program ended (`end_client`).
     sink: u64,
-    /// (program, address, bytes) a program offered for one direct read (OP_OFFER).
-    offers: Vec<(u32, u64, u64)>,
+    /// What programs offered and no lender has taken yet (OP_OFFER).
+    offers: sex_iommu::offer::Offers<256>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -312,7 +327,10 @@ impl Unit {
                     // F is write-one-to-clear, in the record's top dword.
                     self.w32(at + 12, 1 << 31);
                 }
-                if status & vtd::FSTS_PFO != 0 { self.w32(vtd::FSTS, vtd::FSTS_PFO); }
+                if status & vtd::FSTS_PFO != 0 {
+                    self.w32(vtd::FSTS, vtd::FSTS_PFO);
+                    self.vtd_fault_overflows = self.vtd_fault_overflows.saturating_add(1);
+                }
             }
             Hw::Amd { events, .. } => {
                 let tail = self.r64(amdvi::EVENT_TAIL) & 0x7fff0;
@@ -469,7 +487,7 @@ fn find_units(firmware: &Firmware, hhdm: u64) -> Option<(Vec<Unit>, u8, u32, boo
             for d in dmar.units() {
                 if d.segment != 0 { serial_println!("[iommu.unit.skip] base={:#x} segment={} reason=segment", d.register_base, d.segment); continue; }
                 let va = map_registers(d.register_base, d.register_bytes.max(PAGE));
-                let mut u = Unit { phys: d.register_base, va, hhdm, enabled: false,
+                let mut u = Unit { phys: d.register_base, va, hhdm, enabled: false, vtd_fault_overflows: 0,
                     hw: Hw::Vtd { cap: Cap(0), ecap: Ecap(0), root: 0, contexts: [0; 256] } };
                 let (cap, ecap) = (Cap(u.r64(vtd::CAP)), Ecap(u.r64(vtd::ECAP)));
                 u.hw = Hw::Vtd { cap, ecap, root: 0, contexts: [0; 256] };
@@ -493,7 +511,7 @@ fn find_units(firmware: &Firmware, hhdm: u64) -> Option<(Vec<Unit>, u8, u32, boo
             for d in ivrs.units() {
                 if d.segment != 0 { serial_println!("[iommu.unit.skip] base={:#x} segment={} reason=segment", d.register_base, d.segment); continue; }
                 let va = map_registers(d.register_base, 0x4000);
-                let mut u = Unit { phys: d.register_base, va, hhdm, enabled: false,
+                let mut u = Unit { phys: d.register_base, va, hhdm, enabled: false, vtd_fault_overflows: 0,
                     hw: Hw::Amd { features: 0, devices: 0, blocked: 0, commands: 0, tail: 0, events: 0 } };
                 let features = u.r64(amdvi::EXTENDED_FEATURES);
                 if let Hw::Amd { features: f, .. } = &mut u.hw { *f = features; }
@@ -553,8 +571,9 @@ pub fn init_boot() {
     let mut service_pds: Vec<u32> = leased.iter().map(|l| l.1).collect();
     service_pds.sort(); service_pds.dedup();
     let window_frames = range_tables(0, abi::WINDOW_BYTES) + 3;
-    let mut need: u64 = 64 + units.len() as u64 + (leased.len() as u64) * 2;
+    let mut need: u64 = 65 + units.len() as u64 + (leased.len() as u64) * 2;
     for &pd in &service_pds {
+        if abi::LARGE_PDS.contains(&pd) { need += range_tables(0, abi::LARGE_WINDOW_BYTES) + 3; }
         need += 1 + window_frames + pools.iter().filter(|p| p.0 == pd).map(|&(_, b, l)| range_tables(b, l)).sum::<u64>()
             + reserved.iter().filter(|r| leased.iter().any(|&(lb, lp)| lp == pd && covers(r, lb))).map(|r| range_tables(r.start, r.end.saturating_sub(r.start))).sum::<u64>();
     }
@@ -585,7 +604,10 @@ pub fn init_boot() {
             if let Hw::Vtd { root, .. } = &mut u.hw { *root = table; }
         }
     }
-    let mut state = State { vendor, units, domains: Vec::new(), devices: Vec::new(), levels, frames, next_did: 1, sink: 0, offers: Vec::new() };
+    // The spare page ended runs' loans point at: table frames exist only at BOOT.
+    let sink = frames.alloc().expect("IOMMU_SINK");
+    unsafe { core::ptr::write_bytes((hhdm + sink) as *mut u8, 0, PAGE as usize); }
+    let mut state = State { vendor, units, domains: Vec::new(), devices: Vec::new(), levels, frames, next_did: 1, sink, offers: sex_iommu::offer::Offers::new() };
 
     // One domain per service with at least one translated device.
     for &(bdf, pd) in &leased {
@@ -620,8 +642,21 @@ pub fn init_boot() {
                 .expect("IOMMU_WINDOW_PLACE");
             table.prepare(&mut state.frames, base, abi::WINDOW_BYTES).expect("IOMMU_WINDOW_TABLES");
             serial_println!("[iommu.domain] pd={} did={} levels={} lend_window={:#x} lend_bytes={}", pd, did, levels, base, abi::WINDOW_BYTES);
+            let large = abi::LARGE_PDS.contains(&pd).then(|| {
+                busy.push((base, base + abi::WINDOW_BYTES));
+                let at = window::place(&busy, abi::LARGE_WINDOW_BYTES, 1 << 30, 1 << 32, limit).expect("IOMMU_LARGE_WINDOW_PLACE");
+                table.prepare(&mut state.frames, at, abi::LARGE_WINDOW_BYTES).expect("IOMMU_LARGE_WINDOW_TABLES");
+                serial_println!("[iommu.domain.large] pd={} did={} lend_window={:#x} lend_bytes={}", pd, did, at, abi::LARGE_WINDOW_BYTES);
+                // Zeroed where it will live: the map is too big for a stack.
+                unsafe {
+                    let w = alloc::alloc::alloc_zeroed(core::alloc::Layout::new::<Window<LARGE_WORDS>>()) as *mut Window<LARGE_WORDS>;
+                    assert!(!w.is_null(), "IOMMU_LARGE_WINDOW_MAP");
+                    (*w).base = at;
+                    alloc::boxed::Box::from_raw(w)
+                }
+            });
             state.next_did += 1;
-            state.domains.push(Domain { pd, did, table, window: Window::new(base), loans: Vec::new(), faults: 0, active: false, stuck: 0 });
+            state.domains.push(Domain { pd, did, table, window: Window::new(base), large, loans: Vec::new(), faults: 0, page_zero_reads: 0, active: false, stuck: 0 });
         }
         let Some(dom) = state.domains.iter().find(|x| x.pd == pd) else { continue };
         let (root, did) = (dom.table.root, dom.did);
@@ -703,7 +738,10 @@ fn drain_faults(state: &mut State) -> usize {
     for u in state.units.iter_mut().filter(|u| u.enabled) { u.take_faults(&mut faults); }
     for f in &faults {
         let owner = state.devices.iter().find(|d| d.bdf == f.source).map(|d| d.pd).unwrap_or(0);
-        if let Some(dom) = state.domains.iter_mut().find(|d| d.pd == owner && owner != 0) { dom.faults += 1; }
+        if let Some(dom) = state.domains.iter_mut().find(|d| d.pd == owner && owner != 0) {
+            dom.faults += 1;
+            if state.vendor == Vendor::Intel && vtd::is_page_zero_read(*f) { dom.page_zero_reads += 1; }
+        }
         if FAULTS_LOGGED.fetch_add(1, Ordering::Relaxed) < FAULT_LOG_LIMIT {
             let (b, d, fu) = fmt(f.source);
             serial_println!("[iommu.fault] device={:02x}:{:02x}.{} owner_pd={} address={:#x} access={} reason={:#x} {} blocked=1",
@@ -716,18 +754,49 @@ fn drain_faults(state: &mut State) -> usize {
 /// Syscall 90: lend memory a service holds to its own devices, or end a loan.
 pub fn call(pd: &crate::capability::ProtectionDomain, op: u64, a: u64, b: u64, c: u64, d: u64) -> [u64; 5] {
     let deny = [abi::DENIED, 0, 0, 0, 0];
-    if op == abi::OP_OFFER { return offer(pd, a, b, c | d); }
-    if op == abi::OP_LEND_CLIENT { return lend_client(pd, a, b as u32, c, d); }
+    use sex_iommu::offer::Offer;
+    if op == abi::OP_OFFER { return offer(Offer::own(pd.id, a, b, c as u32, d)); }
+    if op == abi::OP_OFFER_SHOWN {
+        // The caller's read-only view of a program's pixels, for the driver's devices to read.
+        let view = region(pd, a).map(|v| (v.virtual_base, v.length, v.peer_pd));
+        let made = view.and_then(|v| Offer::shown(pd.id, v, b, c, d as u32, abi::DEVICE_READ));
+        return made.map_or(deny, offer);
+    }
+    if op == abi::OP_LEND_SELF { return lend_client(pd, None, a as u32, b, c, d); }
+    if op == abi::OP_LEND_CLIENT { return lend_client(pd, Some(a), b as u32, c, d, 0); }
     let mut guard = STATE.lock();
     let state = guard.as_mut();
     let domain = state.as_ref().and_then(|s| s.domains.iter().position(|x| x.pd == pd.id));
     match op {
+        abi::OP_VTD_FAULT_COUNTS => {
+            if a > abi::VTD_DRAIN_AND_CHECK || b | c | d != 0 { return deny; }
+            let (Some(s), Some(i)) = (state, domain) else { return [abi::NO_IOMMU, 0, 0, 0, 0] };
+            if s.vendor != Vendor::Intel || !s.domains[i].active { return [abi::NO_IOMMU, 0, 0, 0, 0]; }
+            let drained = a == abi::VTD_DRAIN_AND_CHECK;
+            if drained {
+                if s.domains[i].window.pages_used() != 0 { return [abi::VTD_ACTIVE_LOANS, 0, 0, 0, 0]; }
+                drain_faults(s);
+            }
+            // Overflow belongs to a unit, not a requester: each unit translating the
+            // caller's devices counts once, a still-pending overflow included.
+            let (mut epoch, mut has_unit) = (1u64, false);
+            for (index, unit) in s.units.iter().enumerate() {
+                if !s.devices.iter().any(|x| x.pd == pd.id && x.unit == index) { continue; }
+                has_unit = true;
+                if drained && !unit.enabled { return [abi::NO_IOMMU, 0, 0, 0, 0]; }
+                let status = unit.r32(vtd::FSTS);
+                if drained && status & vtd::FSTS_PPF != 0 { return [abi::VTD_PENDING, 0, 0, 0, 0]; }
+                epoch = epoch.saturating_add(unit.vtd_fault_overflows).saturating_add(u64::from(status & vtd::FSTS_PFO != 0));
+            }
+            let x = &s.domains[i];
+            [0, x.did as u64, x.faults, x.page_zero_reads, if has_unit { epoch } else { 0 }]
+        }
         abi::OP_INFO => {
             if a | b | c | d != 0 { return deny; }
             match (state, domain) {
                 (Some(s), Some(i)) if s.domains[i].active => {
                     let x = &s.domains[i];
-                    [0, 1, x.did as u64, x.faults, x.window.pages_used()]
+                    [0, 1, x.did as u64, x.faults, x.window.pages_used() + x.large.as_ref().map_or(0, |w| w.pages_used())]
                 }
                 _ => [0, 0, 0, 0, 0],
             }
@@ -762,7 +831,7 @@ fn lend(s: &mut State, i: usize, pd: &crate::capability::ProtectionDomain, slot:
     // The device gets no more than the service: reading needs READ, writing WRITE.
     let rights = m::QUERY_VIEW | m::READ | if access & abi::DEVICE_WRITE != 0 { m::WRITE } else { 0 };
     let Ok(view) = m::resolve_view(Some(&grant), m::ViewRequest { offset, length, rights }) else { return deny };
-    if s.domains[i].loans.len() >= abi::MAX_LOANS { return [abi::EXHAUSTED, 0, 0, 0, 0]; }
+    if s.domains[i].full() { return [abi::EXHAUSTED, 0, 0, 0, 0]; }
     let pages = length / PAGE;
     // Every page must be mapped for this service now; collect the frames first.
     let mut frames = Vec::with_capacity(pages as usize);
@@ -807,65 +876,83 @@ fn end_loan(s: &mut State, i: usize, address: u64) -> Option<Result<u64, u64>> {
             s.domains[i].pd, did, loan.address, loan.pages);
         return Some(Err(loan.pages));
     }
-    s.domains[i].window.give(loan.address, loan.pages);
+    s.domains[i].give(loan.address, loan.pages);
     Some(Ok(loan.pages))
 }
 
-/// OP_OFFER: any program, for its own memory: `bytes` at `va` the next direct read may
-/// fill (replacing an earlier offer; 0 bytes withdraws it). Files can lend a program's
-/// pages to a driver only within such an offer, once.
-fn offer(pd: &crate::capability::ProtectionDomain, va: u64, bytes: u64, rest: u64) -> [u64; 5] {
+/// OP_OFFER: any program, for its own memory: `bytes` at `va` that `lender`'s devices
+/// may use with `access` (replacing its earlier offer to that lender; 0 bytes withdraws
+/// it). `lender` 0 is Files, for the next direct read: device-write, used up by one loan.
+/// A named lender takes its offer from the front, a step at a time.
+fn offer(offer: sex_iommu::offer::Offer) -> [u64; 5] {
+    let (lender, access) = (offer.lender, offer.access);
     let mut guard = STATE.lock();
     let Some(s) = guard.as_mut() else { return [abi::NO_IOMMU, 0, 0, 0, 0] };
-    s.offers.retain(|o| o.0 != pd.id);
-    if va % PAGE != 0 || bytes % PAGE != 0 || bytes > abi::WINDOW_BYTES || rest != 0 || s.offers.len() >= 256 {
-        return [abi::DENIED, 0, 0, 0, 0];
-    }
-    if bytes != 0 { s.offers.push((pd.id, va, bytes)); }
-    [0, 0, 0, 0, 0]
+    let (most, access) = if lender == 0 { (abi::WINDOW_BYTES, if access == 0 { abi::DEVICE_WRITE } else { 0 }) } else { (abi::LARGE_WINDOW_BYTES, access) };
+    let allowed = if lender == 0 || abi::LARGE_PDS.contains(&lender) { abi::DEVICE_READ | abi::DEVICE_WRITE } else { 0 };
+    let offer = sex_iommu::offer::Offer { access, ..offer };
+    let done = s.offers.put(offer, most, allowed);
+    [if done { 0 } else { abi::DENIED }, offer.va, offer.client as u64, 0, 0]
 }
 
 /// The driver behind region `slot` of the caller (Files' block buffer: SexDrive).
-fn driver_of(pd: &crate::capability::ProtectionDomain, slot: u64) -> Option<u32> {
+fn driver_of(pd: &crate::capability::ProtectionDomain, slot: u64) -> Option<u32> { region(pd, slot)?.peer_pd }
+/// Region `slot` of the caller.
+fn region(pd: &crate::capability::ProtectionDomain, slot: u64) -> Option<RegionGrant> {
     let slot = crate::capability_slot::decode_capability_slot(slot)?;
-    match pd.find_capability(slot)?.data { CapabilityData::Region(grant) => grant.peer_pd, _ => None }
+    match pd.find_capability(slot)?.data { CapabilityData::Region(grant) => Some(grant), _ => None }
 }
 
-/// OP_LEND_CLIENT: the caller (Files) lends `bytes` of `client`'s heap at `va` to the
-/// devices of the driver it shares region `slot` with, so a read lands straight in the
-/// program's memory. Only memory the client offered for it (OP_OFFER, used up here),
-/// only pages `grow` gave the client, device-write only.
-fn lend_client(pd: &crate::capability::ProtectionDomain, slot: u64, client: u32, va: u64, bytes: u64) -> [u64; 5] {
+/// OP_LEND_CLIENT (`slot`): the caller (Files) lends `bytes` of `client`'s heap at `va`
+/// to the devices of the driver it shares region `slot` with, so a read lands straight
+/// in the program's memory: device-write, and the client's offer is used up.
+/// OP_LEND_SELF (no slot): a large-window service lends them to its own devices with
+/// `access`, from the front of the client's offer to it, for a run it watches.
+/// Either way only memory the client offered for it, and only pages `grow` gave it.
+fn lend_client(pd: &crate::capability::ProtectionDomain, slot: Option<u64>, client: u32, va: u64, bytes: u64, access: u64) -> [u64; 5] {
     let deny = [abi::DENIED, 0, 0, 0, 0];
-    if va % PAGE != 0 || bytes % PAGE != 0 || bytes == 0 || bytes > abi::WINDOW_BYTES || client == pd.id { return deny; }
-    let Some(driver) = driver_of(pd, slot) else { return deny };
-    {
-        let mut guard = STATE.lock();
-        let Some(s) = guard.as_mut() else { return [abi::NO_IOMMU, 0, 0, 0, 0] };
-        let Some(at) = s.offers.iter().position(|o| o.0 == client && o.1 == va && bytes <= o.2) else { return deny };
-        s.offers.swap_remove(at);
-    }
+    let most = if slot.is_some() { abi::WINDOW_BYTES } else { abi::SELF_STEP };
+    if va % PAGE != 0 || bytes % PAGE != 0 || bytes == 0 || bytes > most || client == pd.id { return deny; }
+    let (driver, lender, access) = match slot {
+        Some(slot) => { let Some(driver) = driver_of(pd, slot) else { return deny }; (driver, 0, abi::DEVICE_WRITE) }
+        None => {
+            if access == 0 || access & !(abi::DEVICE_READ | abi::DEVICE_WRITE) != 0 { return deny; }
+            (pd.id, pd.id, access)
+        }
+    };
+    // An offer the service showing the client's pixels made names that service's view
+    // and ends with the run; the client's own offer needs the lender's watch on the run.
+    let by = STATE.lock().as_ref().map_or(0, |s| s.offers.by(client, lender, va, bytes, access));
+    if slot.is_none() && by == 0 && !crate::app_resources::watches(pd.id, client) { return deny; }
     let Some(owner) = crate::ipc::DOMAIN_REGISTRY.get(client) else { return deny };
     let pages = bytes / PAGE;
     let mut frames = Vec::new();
     if frames.try_reserve(pages as usize).is_err() { return [abi::EXHAUSTED, 0, 0, 0, 0]; }
     // The program table stays held until the loan is recorded (`client_lent`, `end_client`).
-    let lent = crate::app_resources::heap_frames(owner, va, pages as usize, true, &mut frames, |frames| {
+    let lent = crate::app_resources::heap_frames(owner, by, va, pages as usize, access & abi::DEVICE_WRITE != 0, &mut frames, |frames| {
         let mut guard = STATE.lock();
         let s = guard.as_mut().ok_or(abi::NO_IOMMU)?;
         let i = s.domains.iter().position(|x| x.pd == driver && x.active).ok_or(abi::NO_IOMMU)?;
-        if s.domains[i].loans.len() >= abi::MAX_LOANS { return Err(abi::EXHAUSTED); }
+        let offer = s.offers.find(client, lender, va, bytes, access).ok_or(abi::DENIED)?;
+        if s.offers.by(client, lender, va, bytes, access) != by { return Err(abi::DENIED); }
         let dom = &mut s.domains[i];
-        let address = dom.window.take(pages).ok_or(abi::EXHAUSTED)?;
+        if dom.full() { return Err(abi::EXHAUSTED); }
+        let address = if slot.is_some() { dom.window.take(pages) } else {
+            let held: u64 = dom.loans.iter().filter(|l| l.client == client).map(|l| l.pages).sum();
+            if (held + pages) * PAGE > abi::CLIENT_BYTES { return Err(abi::EXHAUSTED); }
+            dom.large.as_mut().ok_or(abi::DENIED)?.take(pages)
+        }.ok_or(abi::EXHAUSTED)?;
+        let r = (if access & abi::DEVICE_READ != 0 { READ } else { 0 }) | (if access & abi::DEVICE_WRITE != 0 { WRITE } else { 0 });
         for (n, frame) in frames.iter().enumerate() {
-            if dom.table.map(&mut s.frames, address + n as u64 * PAGE, *frame, WRITE, false).is_err() {
+            if dom.table.map(&mut s.frames, address + n as u64 * PAGE, *frame, r, false).is_err() {
                 for undo in 0..n as u64 { dom.table.unmap(&mut s.frames, address + undo * PAGE); }
-                dom.window.give(address, pages);
+                dom.give(address, pages);
                 return Err(abi::DENIED);
             }
         }
         dom.loans.push(Loan { address, pages, lender: pd.id, client, frames: frames.to_vec() });
-        let did = dom.did;
+        s.offers.take(offer, bytes);
+        let did = s.domains[i].did;
         for u in s.units.iter_mut().filter(|u| u.enabled && u.flush_after_map()) { u.invalidate_domain(did); }
         Ok(address)
     });
@@ -888,7 +975,7 @@ pub fn client_lent(pd: u32, frame: u64) -> bool {
 pub fn end_client(pd: u32) {
     let mut guard = STATE.lock();
     let Some(s) = guard.as_mut() else { return };
-    s.offers.retain(|o| o.0 != pd);
+    s.offers.end(pd);
     for i in 0..s.domains.len() {
         while let Some(address) = s.domains[i].loans.iter().find(|l| l.lender == pd && pd != 0).map(|l| l.address) {
             let _ = end_loan(s, i, address);
@@ -896,7 +983,6 @@ pub fn end_client(pd: u32) {
         let mut moved = false;
         for n in 0..s.domains[i].loans.len() {
             if s.domains[i].loans[n].client != pd || pd == 0 { continue; }
-            if s.sink == 0 { let Some(f) = s.frames.alloc() else { continue }; s.sink = f; }
             let (address, pages, sink) = (s.domains[i].loans[n].address, s.domains[i].loans[n].pages, s.sink);
             let dom = &mut s.domains[i];
             for k in 0..pages {

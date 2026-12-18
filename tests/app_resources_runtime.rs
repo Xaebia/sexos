@@ -100,7 +100,7 @@ mod service_memory{pub fn present(_:u32)->u64{0}
  /// Services' own pages in this double: (service, its address) to frame.
  pub static PAGES:crate::Mutex<Vec<(u32,u64,u64)>>=crate::Mutex::new(Vec::new());
  pub fn frame(pd:u32,va:u64)->Option<u64>{PAGES.lock().iter().find(|p|p.0==pd&&p.1==va).map(|p|p.2)}}
-mod pixel_pages{pub fn release(_:u32){}}
+mod pixel_pages{pub fn release(_:u32){}pub fn frames(_:u32,_:u32,_:u64,_:usize,_:&mut Vec<u64>)->Option<()>{None}}
 pub static ALLOCATOR:HeapLock=HeapLock;pub struct HeapLock;impl HeapLock{pub fn lock(&self)->Heap{Heap}}pub struct Heap;impl Heap{pub fn used(&self)->usize{0}}
 mod boot_memory{
  pub type ImageCopy=Vec<u8>;
@@ -321,15 +321,15 @@ fn actual_boot_capture_joins_independent_registered_predecessor_tasks(){
   return;
  };
  use capability::{ProtectionDomain,CapabilityData};use app_resource_state::{LifecycleGrant,QUERY};
- assert_eq!(app_catalog::TARGETS,[9,12,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,56,57,58,59,60,61,62,63]);
- for pd in 1..=63{
+ assert_eq!(app_catalog::TARGETS,[9,12,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79]);
+ for pd in 1..=79{
   let key=app_catalog::by_target(pd).map_or(pd as u8,|r|if r.app==app_catalog::App::Program{organs::program_key(r.ordinal)}else{app_catalog::boot_incarnation(r.app).target as u8});
   let domain=ProtectionDomain::new_key(pd,key);
   // Deliberately distinct task namespace, with the actual context pointer
   // established by new_key. The production capturer reads these Task objects.
   unsafe{(*domain.main_task.load(Ordering::Acquire)).id=pd*10;}
  }
- assert_eq!(REGISTRY.iter().filter(|p|!p.load(Ordering::Acquire).is_null()).count(),63);
+ assert_eq!(REGISTRY.iter().filter(|p|!p.load(Ordering::Acquire).is_null()).count(),79);
  app_resources::plan_boot_apps(&app_catalog::TARGETS);
  let mut owned_leaves=Vec::new();
  for(index,row)in app_catalog::INCARNATIONS.iter().enumerate(){
@@ -374,7 +374,7 @@ fn actual_boot_capture_joins_independent_registered_predecessor_tasks(){
   };
   assert!(message.contains(expected),"case {case} failed for an unrelated reason: {message}");
  }
- assert_eq!(owned_leaves.len(),45);
+ assert_eq!(owned_leaves.len(),61);
 }
 
 #[test]

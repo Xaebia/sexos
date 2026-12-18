@@ -176,6 +176,13 @@ impl Stack {
         for (i, f) in self.faces.iter().enumerate() { if f.is_some() { m |= 1 << i; } }
         m
     }
+    /// Zero-copy face bytes from the mapped `SharedFontPool`, if loaded.
+    /// Tries an exact `(family, weight, italic)` match first, then nearest weight/slant.
+    pub fn pack_bytes(&self, family: u64, weight: u16, italic: bool) -> Option<&'static [u8]> {
+        let p = self.pack.as_ref()?;
+        p.get(family, weight, italic)
+            .or_else(|| p.find_best(family, weight, italic).map(|(_, b)| b))
+    }
     /// Bytes of `face`: the pack, else (host builds with `bundled-fonts`) the asset.
     fn bytes(&self, face: Face) -> Option<&'static [u8]> {
         if let Some(p) = &self.pack {
@@ -250,6 +257,12 @@ fn with_system<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R> {
 /// Sets the Han shapes of the program's stack (see [`Han::for_language`]).
 pub fn set_language(tag: &str) { let _ = with_system(|s| s.set_language(tag)); }
 
+/// Resolves `(family, weight, italic)` zero-copy from the program's system font pack
+/// (`SharedFontPool`), initializing the pack via [`set_source`] on first call.
+pub fn pack_face(family: u64, weight: u16, italic: bool) -> Option<&'static [u8]> {
+    with_system(|s| s.pack_bytes(family, weight, italic)).flatten()
+}
+
 /// The face and glyph that draw `ch` when the drawer's own face (`primary`) lacks it.
 /// The number is 0 for `primary`, else the stack face's number plus one: put it in
 /// glyph cache keys, and kern only between glyphs of the same number. Characters no
@@ -321,6 +334,36 @@ fn embedded(face: Face) -> Option<&'static [u8]> {
 
 #[cfg(not(all(feature = "bundled-fonts", any(target_os = "linux", target_os = "macos", target_os = "windows"))))]
 fn embedded(_: Face) -> Option<&'static [u8]> { None }
+
+#[cfg(test)]
+mod pack_tests {
+    use super::*;
+    use crate::shared_pool::{pack_pool, required_pool_size, FontSpec, FAMILY_GEIST_MONO, FAMILY_GEIST_SANS};
+
+    #[test]
+    fn pack_bytes_resolves_exact_and_nearest_without_bundled_fonts() {
+        extern crate std;
+        let sans_reg = b"FAKE-GEIST-SANS-400";
+        let sans_semi = b"FAKE-GEIST-SANS-600";
+        let mono_reg = b"FAKE-GEIST-MONO-400";
+        let specs = [
+            FontSpec::with_hash(FAMILY_GEIST_SANS, 400, false, sans_reg),
+            FontSpec::with_hash(FAMILY_GEIST_SANS, 600, false, sans_semi),
+            FontSpec::with_hash(FAMILY_GEIST_MONO, 400, false, mono_reg),
+        ];
+        let n = required_pool_size(&specs).unwrap();
+        let buf: &'static mut [u8] = std::boxed::Box::leak(std::vec![0u8; n].into_boxed_slice());
+        pack_pool(&specs, buf).unwrap();
+        let mut s = Stack::new();
+        assert!(s.pack_bytes(FAMILY_GEIST_SANS, 400, false).is_none());
+        assert!(s.set_pack(buf));
+        assert_eq!(s.pack_bytes(FAMILY_GEIST_SANS, 400, false), Some(sans_reg.as_slice()));
+        assert_eq!(s.pack_bytes(FAMILY_GEIST_SANS, 600, false), Some(sans_semi.as_slice()));
+        assert_eq!(s.pack_bytes(FAMILY_GEIST_MONO, 400, false), Some(mono_reg.as_slice()));
+        // Nearest-weight fallback when exact weight (700) is not packed.
+        assert_eq!(s.pack_bytes(FAMILY_GEIST_SANS, 700, false), Some(sans_semi.as_slice()));
+    }
+}
 
 #[cfg(all(test, feature = "bundled-fonts"))]
 mod tests {

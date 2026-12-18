@@ -53,6 +53,7 @@ mod watch_data;
 mod watch_network;
 mod watch_ui;
 mod site_settings;
+mod gpu_info;
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -126,6 +127,18 @@ const BAR_HOLD_MAX_MS: u64 = 1000;
 static FRAMES_SHOWN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// Why the page polls (see `Pace::report`), packed by `tick_inner`.
 static PACE_WHY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// What the downloads looked like at the last tick (queue sizes, bytes in, stage of each),
+/// and for how many ticks in a row that has not changed: see `poll_gap`.
+static POLL_SEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static POLL_SAME: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// How soon to look at downloads again. Every 2 ms while bytes are coming; once nothing
+/// has moved for a while the looks spread out (8, then 32 ms), so a stalled or refused
+/// request no longer keeps an idle page busy. Any movement brings back 2 ms.
+fn poll_gap(seen: u64) -> u64 {
+    use core::sync::atomic::Ordering::Relaxed;
+    if POLL_SEEN.swap(seen, Relaxed) != seen { POLL_SAME.store(0, Relaxed); return 2; }
+    match POLL_SAME.fetch_add(1, Relaxed) { 0..=24 => 2, 25..=60 => 8, _ => 32 }
+}
 
 /// How smoothly the window ran: once a second with any work in it, one `[web.pace]`
 /// line says how many frames were shown, how long the loop was busy, and the longest
@@ -146,8 +159,8 @@ impl Pace {
             // What kept the page's timer short at the last tick: media loads, script fetches
             // (going+waiting), late pictures (going+waiting), media waiting or asked.
             let why = PACE_WHY.load(core::sync::atomic::Ordering::Relaxed);
-            web_record!("[web.pace] ms={} frames={} busy_ms={} events={} worst_event_ms={} ticks={} worst_tick_ms={} poll=m{}/f{}+{}/p{}+{}/w{}", now - self.since, frames, self.busy, self.events, self.worst_event, self.ticks, self.worst_tick,
-                why >> 24 & 15, why >> 20 & 15, why >> 16 & 15, why >> 12 & 15, why >> 4 & 255, why & 15);
+            web_record!("[web.pace] ms={} frames={} busy_ms={} events={} worst_event_ms={} ticks={} worst_tick_ms={} poll=m{}/f{}+{}/p{}+{}/w{} quiet={}", now - self.since, frames, self.busy, self.events, self.worst_event, self.ticks, self.worst_tick,
+                why >> 24 & 15, why >> 20 & 15, why >> 16 & 15, why >> 12 & 15, why >> 4 & 255, why & 15, POLL_SAME.load(core::sync::atomic::Ordering::Relaxed));
         }
         *self = Pace { since: now, ..Default::default() };
     }
@@ -568,6 +581,8 @@ struct Browser {
     menu_target: (Option<String>, Option<String>),
     /// Whether the optional clickable bookmarks bar is shown beneath the Helium top bar.
     show_bookmarks_bar: bool,
+    /// Persistent 3D / SPIR-V / NVK diagnostics state for `about:gpu`.
+    gpu_diag: gpu_info::GpuDiagnostics,
 }
 
 /// Most iframes a page loads; more show as empty boxes.
@@ -1888,6 +1903,8 @@ impl Browser {
             (self.bookmarks_page(), String::from(url))
         } else if url == "about:extensions" || url.starts_with("about:extensions?") {
             (self.extensions_page(url), String::from("about:extensions"))
+        } else if url == "about:gpu" || url.starts_with("about:gpu?") {
+            (self.gpu_page(url), String::from("about:gpu"))
         } else if let Some(page) = built_in(if url.is_empty() { "about:welcome" } else { url }) {
             (String::from(page), String::from(if url.is_empty() { "about:welcome" } else { url }))
         } else if let Some(file) = url.strip_prefix('@') {
@@ -2571,7 +2588,15 @@ impl Browser {
             | (self.fetch_going.len().min(15) as u32) << 20 | (self.fetch_waiting.len().min(15) as u32) << 16
             | (self.pictures.going.len().min(15) as u32) << 12 | (self.pictures.waiting.len().min(255) as u32) << 4
             | (waiting as u32) | (asked as u32) << 1, core::sync::atomic::Ordering::Relaxed);
-        if let Some(ms) = if waiting || asked { Some(0) } else if loading { Some(media_next.map_or(2, |n| n.min(2))) } else { media_next } {
+        let gap = if loading {
+            let mark = |ex: &net::Exchange| (ex.received() as u64).wrapping_mul(31).wrapping_add(ex.phase().as_ptr() as u64);
+            let seen = self.fetch_going.iter().map(|(_, ex)| mark(ex))
+                .chain(self.pictures.going.iter().map(|g| mark(&g.3)))
+                .chain(self.media_loads.iter().map(|l| mark(&l.ex)))
+                .fold(PACE_WHY.load(core::sync::atomic::Ordering::Relaxed) as u64, |a, m| a.wrapping_mul(1_000_003).wrapping_add(m));
+            poll_gap(seen)
+        } else { 2 };
+        if let Some(ms) = if waiting || asked { Some(0) } else if loading { Some(media_next.map_or(gap, |n| n.min(gap))) } else { media_next } {
             let due = sex_pdx::get_ticks() + ms;
             self.timer = Some(self.timer.map_or(due, |t| t.min(due)));
         }
@@ -4187,7 +4212,7 @@ pub extern "C" fn _start() -> ! {
         fullscreen_clicks: Default::default(), fullscreen_f_down: false, #[cfg(feature = "baseline-jit")] jit_enabled: !given.split_ascii_whitespace().any(|a| a == "--no-jit"), code_cache: alloc::rc::Rc::new(core::cell::RefCell::new(sex_js::CodeCache::new(CODE_CACHE_BYTES))), window, surface, reported_size: (width, height), fonts, page, doc, sheets: Vec::new(), timer: None, timeline: Default::default(), animating: false, canvases: sex_web::canvas::PageCanvases::new(), media: Vec::new(), media_asked: false, watch_runtime: None, media_loads: Vec::new(), fetch_waiting: Vec::new(), fetch_going: Vec::new(), pictures: Default::default(), url: String::new(), history: Vec::new(), scroll: 0, focus: None, editing: None, status: None, buf: Vec::new(), full_redraw: true, jar: Default::default(), storage: Default::default(), jarbox: Default::default(), press_link: None, script_scroll: 0, hover_css: false, post: None, import_map: Vec::new(), view, parent: None, frames: Vec::new(), in_frame: None, frame_dirty: false, referrer_next: None, reader_pending: None, nav_from: None, frames_check: false,
         tabs: Vec::new(), active: 0, forward: Vec::new(), profile: Default::default(), code_store: Default::default(), http_cache: Default::default(), prefetched: Vec::new(), prefetch_going: Vec::new(), suggestions: Vec::new(), chosen: None,
         find: None, find_at: 0, marks: Vec::new(), finding: false, laid_zoom: 100, layout_pacing: Default::default(), stop: false, stop_looked: 0, backlog: Vec::new(), in_tick: false, sockets: Vec::new(), downloads: Vec::new(), download_resumes: Vec::new(), download_failures: Vec::new(), download_events: Vec::new(), download_status: None, web_fonts: Vec::new(),
-        shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default() };
+        shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new() };
     b.profile = profile::Profile::load(&mut b.window, wall());
     b.vertical = profile::vertical_tabs(&mut b.window);
     b.view = b.page_view();
@@ -4302,7 +4327,7 @@ pub extern "C" fn _start() -> ! {
                 if b.editing.is_none() && !b.finding && b.naming.is_none() { b.page_key(key, "keyup"); }
             }
             Event::Menu(m) => b.menu_answer(m),
-            Event::Drop { .. } | Event::DragEnded { .. } => {}
+            Event::Drop { .. } | Event::DragEnded { .. } | Event::Hidden(_) | Event::Shown => {}
         }
         pace.event(began);
         let now = sex_pdx::get_ticks();

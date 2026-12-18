@@ -109,7 +109,7 @@ struct Glyph { left: i32, top: i32, w: usize, h: usize, advance: i32, cover: Vec
 
 /// Where text goes: which font, at which pixel size, with drawn glyphs kept.
 pub struct Pen {
-    font: Font<'static>,
+    font: Option<Font<'static>>,
     /// Pixel size of the em.
     pub size: u32,
     ascent: i32,
@@ -119,15 +119,22 @@ pub struct Pen {
 
 impl Pen {
     /// Geist Sans at `size` pixels per em.
-    pub fn sans(size: u32) -> Self { Self::new(sex_font::GEIST_SANS, size) }
+    pub fn sans(size: u32) -> Self { Self::from_opt(sex_font::resolve_geist(false, sex_font::Weight::Regular, false), size) }
     /// Geist Mono at `size` pixels per em.
-    pub fn mono(size: u32) -> Self { Self::new(sex_font::GEIST_MONO, size) }
+    pub fn mono(size: u32) -> Self { Self::from_opt(sex_font::resolve_geist(true, sex_font::Weight::Regular, false), size) }
     /// Geist Sans, or Geist Mono when `mono`, in bold, italic or both
     /// (`sex_font::Style`), at `size` pixels per em.
-    pub fn styled(mono: bool, style: sex_font::Style, size: u32) -> Self { Self::new(sex_font::geist(mono, style), size) }
+    pub fn styled(mono: bool, style: sex_font::Style, size: u32) -> Self { Self::from_opt(sex_font::resolve_geist_style(mono, style), size) }
+    /// Geist Sans, or Geist Mono when `mono`, in [`sex_font::Weight`] and `italic`.
+    pub fn weighted(mono: bool, weight: sex_font::Weight, italic: bool, size: u32) -> Self {
+        Self::from_opt(sex_font::resolve_geist(mono, weight, italic), size)
+    }
     pub fn new(data: &'static [u8], size: u32) -> Self {
-        let font = Font::new(data).expect("bundled font parses");
-        let ascent = (font.ascender(size * 64) + 255) / 256;
+        Self::from_opt(Some(data), size)
+    }
+    fn from_opt(data: Option<&'static [u8]>, size: u32) -> Self {
+        let font = data.and_then(Font::new);
+        let ascent = font.as_ref().map_or((size as i32 * 4) / 5, |f| (f.ascender(size * 64) + 255) / 256);
         Pen { font, size, ascent, glyphs: BTreeMap::new(), acc: Vec::new() }
     }
     /// The height of a line of text, in pixels.
@@ -137,7 +144,7 @@ impl Pen {
         if !self.glyphs.contains_key(&c) {
             let size = self.size * 64;
             // Characters the face lacks come from the shared stack (`sex_font::stack`).
-            let picked = sex_font::stack::pick(&self.font, c, false);
+            let picked = self.font.as_ref().and_then(|f| sex_font::stack::pick(f, c, false));
             let id = picked.map(|p| p.1);
             let advance = picked.map_or(0, |(f, g, _)| f.advance(g, size));
             // A box from one em above the baseline to half an em below, with a margin.
@@ -147,8 +154,9 @@ impl Pen {
             let mut cover = vec![0u8; w * h];
             if let Some(g) = id.filter(|_| !c.is_whitespace()) {
                 self.acc.resize(sex_font::raster::scratch_len(w, h), 0);
-                let f = picked.map_or(&self.font, |p| p.0);
-                f.draw(g, size, -left * 256, -top * 256, w, h, &mut self.acc, &mut cover);
+                if let Some(f) = picked.map(|p| p.0).or(self.font.as_ref()) {
+                    f.draw(g, size, -left * 256, -top * 256, w, h, &mut self.acc, &mut cover);
+                }
             }
             self.glyphs.insert(c, Glyph { left, top, w, h, advance, cover });
         }

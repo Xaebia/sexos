@@ -36,6 +36,10 @@ const MAGIC_NODE: u32 = 0x314E_5853; // "SXN1"
 /// Format of a new volume. Format 1 (per-block maps, no saved free space) still mounts.
 const VERSION: u32 = 2;
 const VERSION_1: u32 = 1;
+/// The newest on-disk format this sexfs mounts. An update whose image reads less than the
+/// disk's format is refused (`sexfiles` updater), so no system ever starts on a disk it
+/// cannot read.
+pub const READS_UP_TO: u32 = VERSION;
 /// Superblock flags (format 2), at byte 48.
 const SB_FLAGS: usize = 48;
 /// The commit saved a free-space map that matches its tree exactly.
@@ -81,7 +85,10 @@ const KEY_BYTES: usize = 17;
 const REC_HEAD: usize = KEY_BYTES + 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error { Io, Corrupt, NoSpace, NotFound, Exists, NotDir, IsDir, NotEmpty, Name, TooBig, Poisoned, Unformatted, Stale }
+pub enum Error { Io, Corrupt, NoSpace, NotFound, Exists, NotDir, IsDir, NotEmpty, Name, TooBig, Poisoned, Unformatted, Stale,
+    /// The disk holds a sound superblock of a newer format than this sexfs reads: leave
+    /// it alone (never repair or format it); a newer system reads it.
+    TooNew }
 pub type Result<T> = core::result::Result<T, Error>;
 
 pub trait Device {
@@ -516,6 +523,7 @@ impl<'a, D: Device> Fs<'a, D> {
         for s in self.mem.slots.iter_mut() { *s = Slot::EMPTY; }
         let mut best: Option<(u64, u64, u64, u64, u64)> = None;
         let mut saw_magic = false;
+        let mut saw_newer = false;
         let sb_count = SB_SLOTS as usize;
         let sb_batched = self.dev.run_blocks() >= sb_count
             && self.mem.cache.len() >= sb_count
@@ -530,13 +538,15 @@ impl<'a, D: Device> Fs<'a, D> {
             if get_u64(b, 0) != MAGIC_SB { continue; }
             saw_magic = true;
             let version = get_u64(b, 8);
-            if checksum(&b[..56]) != get_u64(b, 56) || (version != VERSION as u64 && version != VERSION_1 as u64) { continue; }
+            if checksum(&b[..56]) != get_u64(b, 56) { continue; }
+            if version > VERSION as u64 { saw_newer = true; continue; }
+            if version != VERSION as u64 && version != VERSION_1 as u64 { continue; }
             let (generation, root, next) = (get_u64(b, 16), get_u64(b, 24), get_u64(b, 32));
             let flags = if version == VERSION as u64 { get_u64(b, SB_FLAGS) } else { 0 };
             if best.map_or(true, |(g, ..)| generation > g) { best = Some((generation, root, next, version, flags)); }
         }
         let Some((generation, root, next, version, flags)) = best else {
-            return Err(if saw_magic { Error::Corrupt } else { Error::Unformatted });
+            return Err(if saw_newer { Error::TooNew } else if saw_magic { Error::Corrupt } else { Error::Unformatted });
         };
         self.generation = generation;
         self.root = root;
