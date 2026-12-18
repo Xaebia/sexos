@@ -1,0 +1,32 @@
+# PR 1552: Wave 2 port (Parlor static/WS/X9 server, QupidPlayer, Vegavis GGUF streaming, Spindle TUIs).
+name = "pr-1552"
+about = "Parlor root confinement + BrooTLite + Spindle terminal launch with zero crashes"
+proof = "P3"
+
+[[step]]
+send = "status"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run parlor --root /"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run brootlite"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'brootlite\.fatal']
+
+[[step]]
+send = "run term"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+shot = "pr-1552-desktop.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'parlor', 'brootlite', 'vegavis', 'term', 'play']
