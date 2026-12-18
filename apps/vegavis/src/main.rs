@@ -9,6 +9,7 @@
 //! sample chat into a PNG (the same drawing the program does).
 mod app;
 pub(crate) mod context_budget;
+pub(crate) mod gguf_dma_stream;
 pub(crate) mod gguf_loader;
 mod hub;
 mod learn;
@@ -22,9 +23,91 @@ mod soma;
 pub(crate) mod store;
 pub(crate) mod tool_planner;
 
+fn open_gguf_planner(path: &str, slab_bytes: u64) -> (std::fs::File, gguf_dma_stream::GgufSlabPlanner) {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).expect("open gguf");
+    let file_len = file.metadata().expect("stat gguf").len();
+    let probe_len = (file_len as usize).min(8 * 1024 * 1024);
+    let mut header = vec![0u8; probe_len];
+    file.read_exact(&mut header).expect("read gguf header");
+    let planner = gguf_dma_stream::GgufSlabPlanner::from_gguf_header_bytes(
+        &header,
+        file_len,
+        slab_bytes,
+    )
+    .expect("parse gguf header");
+    (file, planner)
+}
+
+fn handle_gguf_cli(args: &[String]) -> bool {
+    match args.get(1).map(|s| s.as_str()) {
+        Some("--gguf-plan") => {
+            let Some(path) = args.get(2) else {
+                eprintln!("usage: vegavis --gguf-plan <model.gguf> [tensor_name]");
+                return true;
+            };
+            let (_file, planner) = open_gguf_planner(path, 1 << 20);
+            if let Some(tensor) = args.get(3) {
+                let plan = planner.plan_tensor(tensor, 0x1_0000_0000).expect("plan tensor");
+                println!(
+                    "tensor={tensor} slab_bytes={} total_bytes={} chunks={}",
+                    planner.slab_bytes(),
+                    plan.total_bytes,
+                    plan.chunks.len()
+                );
+            } else {
+                println!(
+                    "tensors={} slab_bytes={} file_bytes={}",
+                    planner.gguf().tensors.len(),
+                    planner.slab_bytes(),
+                    planner.total_file_len()
+                );
+            }
+            true
+        }
+        Some("--gguf-eval") => {
+            let (Some(path), Some(tensor)) = (args.get(2), args.get(3)) else {
+                eprintln!("usage: vegavis --gguf-eval <model.gguf> <tensor_name> [prompt]");
+                return true;
+            };
+            let (file, planner) = open_gguf_planner(path, 64 * 1024);
+            let info = planner.gguf().get_tensor(tensor).expect("tensor exists").clone();
+            let elems = info.element_count().expect("element count");
+            let cols = info.dimensions.first().copied().unwrap_or(1) as usize;
+            let rows = info.dimensions.get(1).copied().unwrap_or(1) as usize;
+            let x = vec![1.0f32; cols];
+            let mut engine = gguf_dma_stream::GgufDirectMatvecEngine::new();
+            let res = engine
+                .stream_matvec_file(&planner, tensor, &x, file, 64 * 1024)
+                .expect("stream matvec");
+            let (vocab, tok_count) = if let Some(prompt) = args.get(4) {
+                let tok = gguf_loader::BpeTokenizer::from_gguf(planner.gguf())
+                    .expect("tokenizer metadata");
+                let ids = tok.encode(prompt);
+                let _decoded = tok.decode_skip_special(&ids);
+                (tok.vocab_size(), ids.len())
+            } else {
+                (0, 0)
+            };
+            let sum: f32 = res.output.iter().sum();
+            println!(
+                "tensor={tensor} rows={rows} cols={cols} elems={elems} chunks={} cpu_bounce_bytes={} vocab={vocab} tokens={tok_count} sum={sum:.4}",
+                res.stats.stream.chunks_streamed,
+                res.stats.stream.cpu_bounce_bytes
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
 #[cfg(target_os = "hermit")]
 fn main() {
-    platform::log(&format!("[vegavis.start] args={:?}", std::env::args().skip(1).collect::<Vec<_>>()));
+    let args: Vec<String> = std::env::args().collect();
+    if handle_gguf_cli(&args) {
+        return;
+    }
+    platform::log(&format!("[vegavis.start] args={:?}", &args[1..]));
     let options = sex_egui::Options::new("Vegavis");
     // The window paints before anything else happens: reading the chats and starting
     // the network threads come on the next frame, so a busy computer (a model reading
@@ -60,6 +143,9 @@ fn main() {
 #[cfg(not(target_os = "hermit"))]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if handle_gguf_cli(&args) {
+        return;
+    }
     let out = args.get(1).cloned().unwrap_or_else(|| "vegavis.png".into());
     let which = args.get(2).cloned().unwrap_or_else(|| "chat".into());
     let (w, h) = (1280usize, 800usize);

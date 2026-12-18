@@ -90,6 +90,7 @@ crates = [
   "apps/zebra/Cargo.toml",
   "apps/ssh/Cargo.toml",
   "apps/sexgate/Cargo.toml",
+  "apps/parlor/Cargo.toml",
   "apps/swingers/Cargo.toml",
   "apps/needle/Cargo.toml",
   "apps/chello/Cargo.toml",
@@ -678,6 +679,16 @@ build_std = "std,panic_abort"
 manifest = "apps/sexgate/Cargo.toml"
 source_artifact = "target/x86_64-sex-std/release/sexgate"
 dest_artifact = "iso_root/programs/sexgate"
+
+# Parlor: native HTTP/1.1 static asset, WebSocket room hub, and X9 content server (crates/parlor-core).
+[[stage]]
+id = "build_parlor"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+manifest = "apps/parlor/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/release/parlor"
+dest_artifact = "iso_root/programs/parlor"
 
 # Swingers: the BitTorrent client (engine in crates/sex-torrent).
 [[stage]]
