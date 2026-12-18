@@ -19,9 +19,14 @@ const TYPED: usize = 4;
 struct Line { path: [u8; PATH_MAX], path_len: usize, args: [u8; ARGS_MAX], args_len: usize, network: bool, scene: u8,
     /// Its window was drawn: only such runs are saved, so a console command that was
     /// still running (or whose end was missed) never runs again at boot.
-    shown: bool }
+    shown: bool,
+    /// Session restore started it; it is saved again only once the person `used` it.
+    restored: bool,
+    used: bool }
 impl Line {
-    const EMPTY: Line = Line { path: [0; PATH_MAX], path_len: 0, args: [0; ARGS_MAX], args_len: 0, network: false, scene: 0, shown: false };
+    const EMPTY: Line = Line { path: [0; PATH_MAX], path_len: 0, args: [0; ARGS_MAX], args_len: 0, network: false, scene: 0, shown: false, restored: false, used: false };
+    /// Whether the next session opens it again (see `sex_pdx::session_restore`).
+    fn kept(&self) -> bool { self.shown && (!self.restored || self.used) }
     fn new(path: &[u8], args: &[u8], network: bool, scene: u8) -> Option<Line> {
         if path.len() > PATH_MAX || args.len() > ARGS_MAX || path.is_empty() { return None; }
         let mut l = Line { network, scene, path_len: path.len(), args_len: args.len(), ..Line::EMPTY };
@@ -122,7 +127,8 @@ impl Session {
     /// A `run` whose ticket Files is about to prepare.
     pub fn submitted(&mut self, path: &[u8], args: &[u8], flags: u64) {
         if !self.on { return; }
-        self.submitted = Line::new(path, args, flags & sex_pdx::program_store::RUN_NETWORK != 0, r::scene_of(flags).unwrap_or(0));
+        self.submitted = Line::new(path, args, flags & sex_pdx::program_store::RUN_NETWORK != 0, r::scene_of(flags).unwrap_or(0))
+            .map(|l| Line { restored: self.restoring, ..l });
         // The person's own run while the session is still to come: that program is open now.
         if !self.restoring && self.restore != Restore::Done {
             if let Some(at) = self.typed.iter().position(|t| t.is_none()) { self.typed[at] = self.submitted; }
@@ -159,6 +165,12 @@ impl Session {
                 if run.2.shown { return; }
                 run.2.shown = true;
                 sex_pdx::serial_record!("[spindle.session.shown] target={} task={}", target, task);
+            }
+            r::USED => {
+                let Some(run) = self.runs.iter_mut().flatten().find(|s| s.0 == target && s.1 == task) else { return };
+                if run.2.used { return; }
+                run.2.used = true;
+                sex_pdx::serial_record!("[spindle.session.used] target={} task={}", target, task);
             }
             r::ENDED => {
                 let Some(slot) = self.runs.iter_mut().find(|s| s.is_some_and(|s| s.0 == target && s.1 == task)) else { return };
@@ -214,7 +226,7 @@ impl Session {
             let data = &mut region[f::PATH_BYTES..f::PATH_BYTES + FILE_MAX];
             let mut n = 0;
             let mut programs = 0;
-            for (_, _, line) in self.runs.iter().flatten().filter(|r| r.2.shown) {
+            for (_, _, line) in self.runs.iter().flatten().filter(|r| r.2.kept()) {
                 if let Some(k) = line.entry().encode(&mut data[n..]) { n += k; programs += 1; }
             }
             self.len = n;
@@ -238,6 +250,11 @@ impl Session {
             let line = &self.text[self.next..end];
             self.next = end + 1;
             let Some(e) = r::Entry::decode(line) else { continue };
+            // The same program with the same words once only (older sessions kept copies).
+            if r::entries(&self.text[..start]).any(|o| o.path == e.path && o.args == e.args) {
+                sex_pdx::serial_record!("[spindle.session.restore.skipped] path={} why=again", core::str::from_utf8(e.path).unwrap_or("?"));
+                continue;
+            }
             // A run that needs the network waits for it (Wi-Fi joins after boot), for a while.
             if e.network && !network_ready() {
                 let since = *self.network_since.get_or_insert(now);
