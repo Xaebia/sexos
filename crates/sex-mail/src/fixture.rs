@@ -92,19 +92,30 @@ struct Imap { user: Option<String>, selected: Option<String>, seen_count: usize,
 struct Smtp { user: Option<String>, from: Option<String>, rcpt: Vec<String>, data: Option<Vec<u8>> }
 
 /// One client connection to the fixture.
-pub struct FixtureConn { store: Shared, proto: Proto, input: Vec<u8>, out: VecDeque<u8>, closed: bool }
+pub struct FixtureConn { store: Shared, proto: Proto, input: Vec<u8>, out: VecDeque<u8>, closed: bool, tls_active: bool, starttls_mode: bool }
 
 impl FixtureConn {
     pub fn imap(store: &Shared) -> Self {
-        let mut c = Self { store: store.clone(), proto: Proto::Imap(Imap::default()), input: Vec::new(), out: VecDeque::new(), closed: false };
+        let mut c = Self { store: store.clone(), proto: Proto::Imap(Imap::default()), input: Vec::new(), out: VecDeque::new(), closed: false, tls_active: true, starttls_mode: false };
         c.say("* OK [CAPABILITY IMAP4rev1 IDLE SASL-IR AUTH=PLAIN AUTH=XOAUTH2] fixture ready");
         c
     }
+    pub fn imap_starttls(store: &Shared) -> Self {
+        let mut c = Self { store: store.clone(), proto: Proto::Imap(Imap::default()), input: Vec::new(), out: VecDeque::new(), closed: false, tls_active: false, starttls_mode: true };
+        c.say("* OK [CAPABILITY IMAP4rev1 STARTTLS LOGINDISABLED] fixture ready");
+        c
+    }
     pub fn smtp(store: &Shared) -> Self {
-        let mut c = Self { store: store.clone(), proto: Proto::Smtp(Smtp::default()), input: Vec::new(), out: VecDeque::new(), closed: false };
+        let mut c = Self { store: store.clone(), proto: Proto::Smtp(Smtp::default()), input: Vec::new(), out: VecDeque::new(), closed: false, tls_active: true, starttls_mode: false };
         c.say("220 fixture.example ESMTP ready");
         c
     }
+    pub fn smtp_starttls(store: &Shared) -> Self {
+        let mut c = Self { store: store.clone(), proto: Proto::Smtp(Smtp::default()), input: Vec::new(), out: VecDeque::new(), closed: false, tls_active: false, starttls_mode: true };
+        c.say("220 fixture.example ESMTP ready");
+        c
+    }
+    pub fn is_tls(&self) -> bool { self.tls_active }
     fn say(&mut self, s: &str) { self.out.extend(s.as_bytes()); self.out.extend(b"\r\n"); }
     fn raw(&mut self, b: &[u8]) { self.out.extend(b); }
 
@@ -144,9 +155,24 @@ impl FixtureConn {
         let user = st.user.clone();
         let authed = |s: &mut Self| -> Option<String> { if user.is_none() { s.say(&format!("{tag} NO authenticate first")); } user.clone() };
         match cmd.as_str() {
-            "CAPABILITY" => { self.say("* CAPABILITY IMAP4rev1 IDLE SASL-IR UIDPLUS MOVE AUTH=PLAIN AUTH=XOAUTH2"); self.say(&format!("{tag} OK done")); }
+            "CAPABILITY" => {
+                if self.tls_active {
+                    self.say("* CAPABILITY IMAP4rev1 IDLE SASL-IR UIDPLUS MOVE AUTH=PLAIN AUTH=XOAUTH2");
+                } else {
+                    self.say("* CAPABILITY IMAP4rev1 STARTTLS LOGINDISABLED");
+                }
+                self.say(&format!("{tag} OK done"));
+            }
+            "STARTTLS" => {
+                if self.tls_active { self.say(&format!("{tag} BAD TLS already active")); }
+                else { self.say(&format!("{tag} OK Begin TLS negotiation now")); }
+            }
             "NOOP" => self.say(&format!("{tag} OK done")),
             "AUTHENTICATE" if words.len() == 2 => {
+                if !self.tls_active {
+                    self.say(&format!("{tag} NO [PRIVACYREQUIRED] STARTTLS required"));
+                    return;
+                }
                 let who = self.store.borrow().sasl(&words[0], &words[1]);
                 match who {
                     Some(u) => { if let Proto::Imap(st) = &mut self.proto { st.user = Some(u); } self.say(&format!("{tag} OK authenticated")); }
@@ -300,8 +326,22 @@ impl FixtureConn {
         let upper = line.to_ascii_uppercase();
         let authed = st.user.is_some();
         if upper.starts_with("EHLO ") || upper.starts_with("HELO ") {
-            self.say("250-fixture.example"); self.say("250-AUTH PLAIN XOAUTH2"); self.say("250-8BITMIME"); self.say("250 SMTPUTF8");
+            self.say("250-fixture.example");
+            if !self.tls_active && self.starttls_mode {
+                self.say("250-STARTTLS");
+            } else {
+                self.say("250-AUTH PLAIN XOAUTH2");
+            }
+            self.say("250-8BITMIME");
+            self.say("250 SMTPUTF8");
+        } else if upper == "STARTTLS" {
+            if self.tls_active { self.say("454 4.3.0 TLS already active"); }
+            else { self.say("220 2.0.0 Ready to start TLS"); }
         } else if let Some(rest) = upper.strip_prefix("AUTH ") {
+            if !self.tls_active {
+                self.say("530 5.7.0 Must issue a STARTTLS command first");
+                return;
+            }
             let mut p = rest.split(' ');
             let mech = p.next().unwrap_or("").to_string();
             let ir = line.splitn(3, ' ').nth(2).unwrap_or("").to_string();
@@ -342,6 +382,18 @@ impl Conn for FixtureConn {
         for b in buf.iter_mut().take(n) { *b = self.out.pop_front().unwrap(); }
         Ok(n)
     }
+    fn read_nonblocking(&mut self, buf: &mut [u8]) -> Result<Option<usize>> {
+        if self.out.is_empty() { self.poll(); }
+        if self.out.is_empty() { return if self.closed { Ok(Some(0)) } else { Ok(None) }; }
+        let n = buf.len().min(self.out.len());
+        for b in buf.iter_mut().take(n) { *b = self.out.pop_front().unwrap(); }
+        Ok(Some(n))
+    }
+    fn start_tls(&mut self) -> Result<()> {
+        if self.tls_active { return Err(Error::Protocol("TLS already active".into())); }
+        self.tls_active = true;
+        Ok(())
+    }
 }
 
 fn angle(line: &str) -> String {
@@ -378,4 +430,51 @@ fn in_set(set: &str, uid: u32) -> bool {
         }
         None => r.parse() == Ok(uid),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{imap, smtp, Auth};
+
+    #[test]
+    fn starttls_upgrades_imap_and_smtp() {
+        let store = Store::shared();
+        store.borrow_mut().add_user("ada@example.org", "secret");
+        store.borrow_mut().add_user("bob@example.org", "pw");
+
+        let conn = FixtureConn::imap_starttls(&store);
+        assert!(!conn.is_tls());
+        let c = imap::Client::connect_starttls(conn).unwrap();
+        assert!(c.into_conn().is_tls());
+
+        let conn = FixtureConn::imap_starttls(&store);
+        let mut c = imap::Client::connect_starttls(conn).unwrap();
+        assert!(c.has("IDLE"));
+        c.authenticate(&Auth::Plain { user: "ada@example.org", password: "secret" }).unwrap();
+
+        let sconn = FixtureConn::smtp_starttls(&store);
+        assert!(!sconn.is_tls());
+        let mut s = smtp::Client::connect_starttls(sconn, "valentine.sexos").unwrap();
+        assert!(s.has_extension("AUTH"));
+        s.authenticate(&Auth::Plain { user: "ada@example.org", password: "secret" }).unwrap();
+        s.send("ada@example.org", &["bob@example.org"], b"Subject: Hi\r\n\r\nHello\r\n").unwrap();
+        s.quit().unwrap();
+        assert_eq!(store.borrow().messages("bob@example.org", "INBOX").len(), 1);
+    }
+
+    #[test]
+    fn nonblocking_imap_idle_poll_receives_exists() {
+        let store = Store::shared();
+        store.borrow_mut().add_user("ada@example.org", "secret");
+        let mut c = imap::Client::connect(FixtureConn::imap(&store)).unwrap();
+        c.authenticate(&Auth::Plain { user: "ada@example.org", password: "secret" }).unwrap();
+        c.select("INBOX").unwrap();
+        let tag = c.idle_start().unwrap();
+        assert_eq!(c.idle_poll().unwrap(), None);
+
+        store.borrow_mut().deliver("ada@example.org", "INBOX", Vec::new(), b"Subject: Ping\r\n\r\nHi\r\n".to_vec());
+        assert_eq!(c.idle_poll().unwrap(), Some(imap::Event::Exists(1)));
+        c.idle_done(&tag).unwrap();
+    }
 }
