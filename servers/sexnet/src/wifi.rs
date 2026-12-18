@@ -193,6 +193,9 @@ pub static mut PACE: Pace = Pace { polls: 0, busy: 0, frames: 0, max_batch: 0, p
 pub fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
 /// SAFETY of the PACE accessors: sexnet runs one thread.
 pub fn note_turn(cycles: u64) { let p = unsafe { &mut *core::ptr::addr_of_mut!(PACE) }; p.turns += 1; p.turn_cycles += cycles; }
+/// Messages taken while Wi-Fi carries IP, by caller domain (diagnostics, `[wifi.link.now9]`).
+pub static mut MESSAGES: [u32; 64] = [0; 64];
+pub fn note_message(pd: u32) { let m = unsafe { &mut *core::ptr::addr_of_mut!(MESSAGES) }; m[(pd as usize).min(63)] = m[(pd as usize).min(63)].saturating_add(1); }
 pub fn note_sleep(ticks: u64) { let p = unsafe { &mut *core::ptr::addr_of_mut!(PACE) }; p.sleeps += 1; p.sleep_ticks += ticks; }
 
 /// An Ethernet frame's kind: 1 IPv4, 2 ARP, 3 DHCP (IPv4 UDP to or from port 67/68), 0 other.
@@ -942,6 +945,16 @@ impl Wifi {
             let per = |c: u64, n: u64| if n == 0 { 0 } else { c / n };
             sex_pdx::serial_record!("[wifi.link.now8] polls={} busy={} frames={} max_batch={} poll_cycles={} poll_cycles_per_frame={} turns={} turn_cycles={} turn_cycles_per_frame={} sleeps={} sleep_ticks={}",
                 p.polls, p.busy, p.frames, p.max_batch, per(p.poll_cycles, p.polls), per(p.poll_cycles, p.frames), p.turns, per(p.turn_cycles, p.turns), per(p.turn_cycles, p.frames), p.sleeps, p.sleep_ticks);
+        }
+        {
+            // The four domains that sent sexnet the most messages (pd:count), 63 = 63 and up.
+            let m = unsafe { &*core::ptr::addr_of!(MESSAGES) };
+            let mut top = [(0usize, 0u32); 4];
+            for (pd, &n) in m.iter().enumerate() {
+                if let Some(i) = top.iter().position(|&(_, c)| n > c) { top.copy_within(i..3, i + 1); top[i] = (pd, n); }
+            }
+            let total: u64 = m.iter().map(|&n| n as u64).sum();
+            sex_pdx::serial_record!("[wifi.link.now9] messages={} top={}:{} {}:{} {}:{} {}:{}", total, top[0].0, top[0].1, top[1].0, top[1].1, top[2].0, top[2].1, top[3].0, top[3].1);
         }
         let (status, reorder) = l.last_unicast.unwrap_or((0, 0));
         let mut any = false;

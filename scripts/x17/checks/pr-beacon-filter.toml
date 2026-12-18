@@ -10,7 +10,7 @@ proof = "P3"
 [[step]]
 send = "wifi"
 wait = 8
-expect = ['\[wifi\.link\.now\] up=1 ready=1', '\[wifi\.link\.now8\] polls=\d+']
+expect = ['\[wifi\.link\.now\] up=1 ready=1']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'BeaconLoss']
 
 [[step]]
@@ -21,5 +21,16 @@ expect = ['score syscalls domains=\d+']
 [[step]]
 send = "wifi"
 wait = 30
+forbid = ['BeaconLoss']
+
+# The pacing lines print with `wifi` but show only through `hw`.
+[[step]]
+send = "hw wifi.link.now8"
+wait = 5
 expect = ['\[wifi\.link\.now8\] polls=\d+']
 forbid = ['BeaconLoss']
+
+[[step]]
+send = "hw wifi.link.now9"
+wait = 5
+expect = ['\[wifi\.link\.now9\] messages=\d+ top=']
