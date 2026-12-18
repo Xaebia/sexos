@@ -47,6 +47,9 @@ sex-rtc = { path = "../../crates/sex-rtc" }
 sex-ice = { path = "../../crates/sex-ice" }
 serde_json = { version = "1.0.154", default-features = false, features = ["alloc"] }
 
+[target.'cfg(target_os = "hermit")'.dependencies]
+sex-std = { path = "../../crates/sex-std" }
+
 [features]
 gl-profile = ["sex-js/gl-profile"]
 jit-profile = ["baseline-jit", "sex-js/jit-profile"]

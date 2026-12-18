@@ -9,8 +9,8 @@
 //! interpreter. Keys: Up/Down/Space/PgUp/PgDn/Home/End scroll, Right/Left pick a link
 //! or button, Enter opens it, Backspace goes back, `/` types an address, F11 closes.
 //! A page's own key handlers see each key first and may keep it.
-#![no_std]
-#![no_main]
+#![cfg_attr(not(target_os = "hermit"), no_std)]
+#![cfg_attr(not(target_os = "hermit"), no_main)]
 
 extern crate alloc;
 
@@ -169,6 +169,7 @@ impl Pace {
     }
 }
 
+#[cfg(not(target_os = "hermit"))]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     web_record!("[web.fatal] {}", info);
@@ -390,6 +391,49 @@ struct LayoutPacing {
     owed: bool,
 }
 
+#[cfg(target_os = "hermit")]
+type InnerWindow = &'static mut Window;
+#[cfg(not(target_os = "hermit"))]
+type InnerWindow = Window;
+
+struct BrowserWindow(InnerWindow);
+
+impl BrowserWindow {
+    fn open() -> Self {
+        #[cfg(target_os = "hermit")]
+        {
+            Self(sex_std::window())
+        }
+        #[cfg(not(target_os = "hermit"))]
+        {
+            Self(Window::open())
+        }
+    }
+    fn close(self) -> ! {
+        #[cfg(target_os = "hermit")]
+        {
+            sex_app::launch::exit(0)
+        }
+        #[cfg(not(target_os = "hermit"))]
+        {
+            self.0.close()
+        }
+    }
+}
+
+impl core::ops::Deref for BrowserWindow {
+    type Target = Window;
+    fn deref(&self) -> &Self::Target {
+        &*self.0
+    }
+}
+
+impl core::ops::DerefMut for BrowserWindow {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut *self.0
+    }
+}
+
 struct Browser {
     fullscreen_video: Option<fullscreen::Video>,
     fullscreen_pending: Option<fullscreen::Request>,
@@ -402,7 +446,7 @@ struct Browser {
     /// Compiled scripts and modules, shared by every page and frame this session
     /// (sex_js::CodeCache): a site's libraries are parsed once, not on each page.
     code_cache: alloc::rc::Rc<core::cell::RefCell<sex_js::CodeCache>>,
-    window: Window,
+    window: BrowserWindow,
     /// Physical pixels within this window's held grant; never swapped into an iframe.
     surface: viewport::Surface,
     reported_size: (usize, usize),
@@ -4462,9 +4506,21 @@ fn dev_prelude(window: &mut Window) {
 
 // The stack size is linked in (build.rs): layout recurses per nesting level, and
 // scripts call back into it.
+#[cfg(target_os = "hermit")]
+fn main() {
+    std::panic::set_hook(alloc::boxed::Box::new(|info| {
+        web_record!("[web.fatal] {}", info);
+    }));
+    run_browser(BrowserWindow::open());
+}
+
+#[cfg(not(target_os = "hermit"))]
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    let mut window = Window::open();
+    run_browser(BrowserWindow::open());
+}
+
+fn run_browser(mut window: BrowserWindow) -> ! {
     WINDOW_IS[0].store(window.target, core::sync::atomic::Ordering::Relaxed);
     WINDOW_IS[1].store(window.task, core::sync::atomic::Ordering::Relaxed);
     window.title(b"Kaleidoscope");

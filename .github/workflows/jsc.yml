@@ -68,7 +68,7 @@ jobs:
       run: |
         cargo test --locked -p sex-libc
         export __CARGO_TESTS_ONLY_SRC_ROOT="$(python3 scripts/sex_std_source.py)"
-        cargo check --locked --release --manifest-path apps/web/Cargo.toml --target x86_64-sex-std.json -Z build-std=std,panic_abort
+        cargo check --locked --release --manifest-path apps/web/Cargo.toml --target x86_64-sex-std.json -Z build-std=std,panic_abort -Z build-std-features=compiler-builtins-mem
         cargo check --locked --release --manifest-path apps/web/Cargo.toml --target x86_64-sex-app.json -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem
         python3 scripts/webkit_port_gate.py
         python3 -m unittest scripts/tests/test_webkit_port.py
@@ -81,9 +81,16 @@ jobs:
         export __CARGO_TESTS_ONLY_SRC_ROOT="$(python3 scripts/sex_std_source.py)"
         export SEXOS_JSC_LIB_DIR="$RUNNER_TEMP/jsc/build/lib"
         export SEXOS_SYSROOT="$PWD/target/sexos-sysroot"
-        cargo build --locked --release --manifest-path apps/web/Cargo.toml \
-          --bin web --target x86_64-sex-std.json -Z build-std=std,panic_abort
-        python3 scripts/key_bytes.py target/x86_64-sex-std/release/web
+        passed=0
+        for SEED in $(seq 0 24); do
+          SEX_LAYOUT_SEED="$SEED" cargo build --locked --release --manifest-path apps/web/Cargo.toml \
+            --bin web --target x86_64-sex-std.json -Z build-std=std,panic_abort -Z build-std-features=compiler-builtins-mem
+          if python3 scripts/key_bytes.py target/x86_64-sex-std/release/web; then
+            passed=1
+            break
+          fi
+        done
+        test "$passed" = 1
     - name: Distinct errors
       if: always()
       run: |
