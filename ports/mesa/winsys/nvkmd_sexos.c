@@ -440,13 +440,39 @@ nvkmd_sexos_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
    assert(util_is_power_of_two_or_zero64(align_B));
    const uint64_t va_align_B = MAX2(mem_align_B, align_B);
 
-   simple_mtx_lock(&dev->mem_mutex);
-   sexos_nvk_heap_collect(&dev->mem_heap);
-   enum sexos_nvk_status s = sexos_nvk_mem_alloc(&dev->mem_heap, size_B, mem_align_B, &mem->mem);
-   simple_mtx_unlock(&dev->mem_mutex);
-   if (s != SEXOS_NVK_OK) {
-      FREE(mem);
-      return status_result(log_obj, s, "memory allocation");
+   const bool want_vram =
+      (flags & (NVKMD_MEM_LOCAL | NVKMD_MEM_VRAM)) != 0 &&
+      (flags & NVKMD_MEM_CAN_MAP) == 0 &&
+      dev->service->vram_alloc != NULL &&
+      dev->service->vram_free != NULL &&
+      size_B <= SEXOS_NVK_CHUNK_BYTES;
+
+   enum sexos_nvk_status s = SEXOS_NVK_INVALID;
+   if (want_vram) {
+      uint64_t vram_handle = 0;
+      s = dev->service->vram_alloc(dev->service->user, size_B, &vram_handle);
+      if (s == SEXOS_NVK_OK) {
+         mem->is_vram = true;
+         mem->vram_chunk.bytes = size_B;
+         mem->vram_chunk.handle = vram_handle;
+         mem->vram_chunks[0] = &mem->vram_chunk;
+         mem->mem.map = NULL;
+         mem->mem.size = size_B;
+         mem->mem.chunks = mem->vram_chunks;
+         mem->mem.count = 1;
+         mem->mem.offset = 0;
+      }
+   }
+
+   if (!mem->is_vram) {
+      simple_mtx_lock(&dev->mem_mutex);
+      sexos_nvk_heap_collect(&dev->mem_heap);
+      s = sexos_nvk_mem_alloc(&dev->mem_heap, size_B, mem_align_B, &mem->mem);
+      simple_mtx_unlock(&dev->mem_mutex);
+      if (s != SEXOS_NVK_OK) {
+         FREE(mem);
+         return status_result(log_obj, s, "memory allocation");
+      }
    }
 
    nvkmd_mem_init(&dev->base, &mem->base, &nvkmd_sexos_mem_ops, flags, size_B, mem_align_B);
@@ -459,9 +485,13 @@ nvkmd_sexos_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
          nvkmd_va_free(mem->base.va);
    }
    if (result != VK_SUCCESS) {
-      simple_mtx_lock(&dev->mem_mutex);
-      sexos_nvk_mem_free(&dev->mem_heap, &mem->mem);
-      simple_mtx_unlock(&dev->mem_mutex);
+      if (mem->is_vram) {
+         dev->service->vram_free(dev->service->user, mem->vram_chunk.handle);
+      } else {
+         simple_mtx_lock(&dev->mem_mutex);
+         sexos_nvk_mem_free(&dev->mem_heap, &mem->mem);
+         simple_mtx_unlock(&dev->mem_mutex);
+      }
       FREE(mem);
       return result;
    }
@@ -497,9 +527,13 @@ nvkmd_sexos_mem_free(struct nvkmd_mem *_mem)
    /* Unbinds first, so the service is free to let the pages go. */
    nvkmd_va_free(mem->base.va);
 
-   simple_mtx_lock(&dev->mem_mutex);
-   sexos_nvk_mem_free(&dev->mem_heap, &mem->mem);
-   simple_mtx_unlock(&dev->mem_mutex);
+   if (mem->is_vram) {
+      dev->service->vram_free(dev->service->user, mem->vram_chunk.handle);
+   } else {
+      simple_mtx_lock(&dev->mem_mutex);
+      sexos_nvk_mem_free(&dev->mem_heap, &mem->mem);
+      simple_mtx_unlock(&dev->mem_mutex);
+   }
    FREE(mem);
 }
 
@@ -510,6 +544,8 @@ nvkmd_sexos_mem_map(struct nvkmd_mem *_mem, struct vk_object_base *log_obj,
    /* The object is the program's own memory: its address is the mapping. */
    if (flags & NVKMD_MEM_MAP_FIXED)
       return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT, "Fixed-address maps");
+   if (nvkmd_sexos_mem(_mem)->is_vram)
+      return vk_errorf(log_obj, VK_ERROR_MEMORY_MAP_FAILED, "DEVICE_LOCAL VRAM is not CPU-mappable");
    *map_out = nvkmd_sexos_mem(_mem)->mem.map;
    return VK_SUCCESS;
 }
@@ -639,9 +675,10 @@ nvkmd_sexos_pdev_destroy(struct nvkmd_pdev *_pdev)
 }
 
 static uint64_t
-nvkmd_sexos_pdev_get_vram_used(struct nvkmd_pdev *pdev)
+nvkmd_sexos_pdev_get_vram_used(struct nvkmd_pdev *_pdev)
 {
-   return 0; /* kmd_info.has_get_vram_used is false */
+   struct nvkmd_sexos_pdev *pdev = nvkmd_sexos_pdev(_pdev);
+   return pdev->service->vram_used ? pdev->service->vram_used(pdev->service->user) : 0;
 }
 
 const struct nvkmd_pdev_ops nvkmd_sexos_pdev_ops = {
@@ -723,7 +760,7 @@ nvkmd_sexos_try_create_pdev(struct vk_object_base *log_obj, enum nvk_debug debug
 
    pdev->base.kmd_info = (struct nvkmd_info) {
       .has_dma_buf = false,
-      .has_get_vram_used = false,
+      .has_get_vram_used = service->vram_used != NULL,
       .has_alloc_tiled = false,
       .has_map_fixed = false,
       .has_overmap = false,
