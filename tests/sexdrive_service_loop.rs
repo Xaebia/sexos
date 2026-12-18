@@ -23,8 +23,21 @@ fn pdx_reply(caller:u32,value:u64){EFFECTS.lock().unwrap().replies.push((caller,
 // Reply-and-receive (syscall 103) double: the reply lands, nothing waits, so the next turn listens.
 type PdxMessage=Message;
 mod ipc_recv{pub(crate) fn pdx_reply_recv(caller:u32,value:u64)->Result<Option<super::Message>,()>{super::pdx_reply(caller,value);Ok(None)}}
+pub struct MemoryRegionInfo{pub peer_pd:Option<u32>}
+pub fn memory_region_info(slot:u64)->Result<MemoryRegionInfo,u64>{
+ if slot==SLOT_BLOCK_BUFFER{Ok(MemoryRegionInfo{peer_pd:Some(27)})}else{Err(1)}
+}
+static mut HOST_BLOCK_BUF:[u8;4096]=[0;4096];
 fn block_buffer_view(caller:u32,slot:u64,size:u64,_rights:u8)->Option<RegionView>{
- if caller==27&&slot==17&&size>0&&size<=BLOCK_MAX_RUN{Some(RegionView{virtual_address:0x400000})}else{None}
+ if caller==27&&slot==17&&size>0&&size<=BLOCK_MAX_RUN{Some(RegionView{virtual_address:core::ptr::addr_of_mut!(HOST_BLOCK_BUF) as u64})}else{None}
+}
+mod sdhci{
+ pub use super::sdhci_prod::{sd_block_caller_allowed,SdhciError};
+ pub fn status_word()->u64{super::EFFECTS.lock().unwrap().device.push((super::BLOCK_SD_STATUS,0,0));1}
+ pub fn read(offset:u64,buf:&mut [u8])->Result<(),SdhciError>{super::EFFECTS.lock().unwrap().device.push((super::BLOCK_SD_READ,offset,buf.len() as u64));Ok(())}
+ pub fn write(offset:u64,buf:&mut [u8])->Result<(),SdhciError>{super::EFFECTS.lock().unwrap().device.push((super::BLOCK_SD_WRITE,offset,buf.len() as u64));Ok(())}
+ pub fn sync()->Result<(),SdhciError>{super::EFFECTS.lock().unwrap().device.push((super::BLOCK_SD_SYNC,0,0));Ok(())}
+ pub fn eject()->Result<(),SdhciError>{super::EFFECTS.lock().unwrap().device.push((super::BLOCK_SD_EJECT,0,0));Ok(())}
 }
 fn typed_read_handoff(offset:u64,size:u64,_slot:u64,_view:Option<RegionView>)->u64{
  if !unsafe{NVME_IO_STATE.ready}{return BLOCK_ERR_NO_DEVICE}
@@ -106,4 +119,30 @@ fn msg(op:u64)->Message{Message{type_id:op,caller_pd:27,arg0:400*512,arg1:512,ar
  assert_eq!(EFFECTS.lock().unwrap().device,[(BLOCK_SYNC,0,0)]);assert!(EFFECTS.lock().unwrap().replies.is_empty());
  tx.send(Message{type_id:power::OP_DEVICE_SLEEP,caller_pd:0,arg0:0,arg1:0,arg2:0}).unwrap();service_next_request(&mut None);
  assert_eq!(EFFECTS.lock().unwrap().device.len(),1);assert!(EFFECTS.lock().unwrap().replies.is_empty());
+}
+#[test]fn sd_block_ops_enforce_sexfiles_peer_only_and_dispatch(){
+ let _guard=TEST_LOCK.lock().unwrap();let tx=setup();
+ for op in [BLOCK_SD_STATUS,BLOCK_SD_READ,BLOCK_SD_WRITE,BLOCK_SD_SYNC,BLOCK_SD_EJECT]{
+  tx.send(Message{caller_pd:9,..msg(op)}).unwrap();
+  service_next_request(&mut None);
+ }
+ {
+  let e=EFFECTS.lock().unwrap();
+  assert!(e.device.is_empty());
+  assert_eq!(e.replies,[(9,BLOCK_ERR_NO_DEVICE);5]);
+ }
+ *EFFECTS.lock().unwrap()=Effects::default();
+ for op in [BLOCK_SD_STATUS,BLOCK_SD_READ,BLOCK_SD_WRITE,BLOCK_SD_SYNC,BLOCK_SD_EJECT]{
+  tx.send(msg(op)).unwrap();
+  service_next_request(&mut None);
+ }
+ let e=EFFECTS.lock().unwrap();
+ assert_eq!(e.device,[
+  (BLOCK_SD_STATUS,0,0),
+  (BLOCK_SD_READ,400*512,512),
+  (BLOCK_SD_WRITE,400*512,512),
+  (BLOCK_SD_SYNC,0,0),
+  (BLOCK_SD_EJECT,0,0),
+ ]);
+ assert_eq!(e.replies,[(27,1),(27,BLOCK_OK),(27,BLOCK_OK),(27,BLOCK_OK),(27,BLOCK_OK)]);
 }
