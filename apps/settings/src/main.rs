@@ -286,6 +286,7 @@ fn save_dotfiles_config(window: &mut Window, gui: &mut GuiState, m: &mut Model) 
 /// Fetches `sexos-update.txt` + signatures, verifies them via `sexfiles`, and updates status.
 fn check_system_update(window: &mut Window, gui: &mut GuiState, m: &mut Model) {
     let _ = load_info(window, m, gui, "updates");
+    #[cfg(all(not(test), target_os = "none"))]
     updater::live::check_and_verify(window, gui, m, show, http_get_bounded);
 }
 
@@ -293,6 +294,7 @@ fn check_system_update(window: &mut Window, gui: &mut GuiState, m: &mut Model) {
 /// update into the inactive A/B slot via `sexfiles` `w::UPDATE`.
 fn install_system_update(window: &mut Window, gui: &mut GuiState, m: &mut Model) {
     let _ = load_info(window, m, gui, "updates");
+    #[cfg(all(not(test), target_os = "none"))]
     updater::live::install_direct(window, gui, m, show, http_get_bounded);
     let _ = load_info(window, m, gui, "updates");
 }
