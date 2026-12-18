@@ -87,6 +87,9 @@ struct Domain {
 
 impl Domain {
     fn full(&self) -> bool { self.loans.len() >= if self.large.is_some() { abi::LARGE_LOANS } else { abi::MAX_LOANS } }
+    fn take(&mut self, large: bool, pages: u64) -> Option<u64> {
+        if large { self.large.as_mut()?.take(pages) } else { self.window.take(pages) }
+    }
     fn give(&mut self, address: u64, pages: u64) {
         match &mut self.large { Some(w) if w.contains(address) => w.give(address, pages), _ => self.window.give(address, pages) };
     }
@@ -836,6 +839,9 @@ fn map_loan_pages(dom: &mut Domain, table_frames: &mut KernelFrames, address: u6
 fn lend(s: &mut State, i: usize, pd: &crate::capability::ProtectionDomain, slot: u64, offset: u64, length: u64, access: u64) -> [u64; 5] {
     use sex_pdx::memory_region as m;
     let deny = [abi::DENIED, 0, 0, 0, 0];
+    // DEVICE_LARGE: a large-window service puts the loan in that window (its own choice).
+    let large = access & abi::DEVICE_LARGE != 0;
+    let access = access & !abi::DEVICE_LARGE;
     if access == 0 || access & !(abi::DEVICE_READ | abi::DEVICE_WRITE) != 0 { return deny; }
     if offset % PAGE != 0 || length % PAGE != 0 || length == 0 || length > abi::WINDOW_BYTES { return deny; }
     let Some(slot) = crate::capability_slot::decode_capability_slot(slot) else { return deny };
@@ -855,7 +861,7 @@ fn lend(s: &mut State, i: usize, pd: &crate::capability::ProtectionDomain, slot:
         frames.push(pte & 0x000f_ffff_ffff_f000);
     }
     let dom = &mut s.domains[i];
-    let Some(address) = dom.window.take(pages) else { return [abi::EXHAUSTED, 0, 0, 0, 0] };
+    let Some(address) = dom.take(large, pages) else { return [abi::EXHAUSTED, 0, 0, 0, 0] };
     if !map_loan_pages(dom, &mut s.frames, address, &frames, access) { return deny; }
     dom.loans.push(Loan { address, pages, lender: 0, client: 0, frames: Vec::new() });
     // Units that cache not-present entries must forget them.
