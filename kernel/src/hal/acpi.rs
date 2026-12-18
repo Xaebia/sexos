@@ -669,25 +669,19 @@ pub fn rapl_read(log_line: bool) -> [u64; 5] {
     let mut flags = rapl_idle_only()[4];
     let (mut pkg_uj, mut pp0_uj, mut pp1_uj, mut dram_uj, mut pkg_raw_esu) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let hypervisor = cpuid(1, 0).ecx & (1 << 31) != 0;
-    if !hypervisor && is_intel_cpu() {
-        if let (Some(u), Some(pkg)) = (crate::interrupts::rdmsr_safe(0x606), crate::interrupts::rdmsr_safe(0x611)) {
+    let msrs = if !hypervisor && is_intel_cpu() { Some((0x606, 0x611, 0x639, 0x641, 0x619, w::RAPL_INTEL)) }
+        else if !hypervisor && is_amd_cpu() { Some((0xC001_0299, 0xC001_029B, 0xC001_029A, 0, 0, w::RAPL_AMD)) }
+        else { None };
+    if let Some((m_u, m_pkg, m_pp0, m_pp1, m_dram, vflag)) = msrs {
+        if let (Some(u), Some(pkg)) = (crate::interrupts::rdmsr_safe(m_u), crate::interrupts::rdmsr_safe(m_pkg)) {
             let esu = ((u >> 8) & 0x1F) as u32;
             let to_uj = |raw: u64| -> u64 { ((raw & 0xFFFF_FFFF) * 1_000_000) >> esu };
             pkg_uj = to_uj(pkg);
             pkg_raw_esu = (pkg & 0xFFFF_FFFF) | ((esu as u64) << 32);
-            flags |= w::RAPL_INTEL;
-            if let Some(v) = crate::interrupts::rdmsr_safe(0x639) { pp0_uj = to_uj(v); flags |= w::RAPL_PP0; }
-            if let Some(v) = crate::interrupts::rdmsr_safe(0x641) { pp1_uj = to_uj(v); flags |= w::RAPL_PP1; }
-            if let Some(v) = crate::interrupts::rdmsr_safe(0x619) { dram_uj = to_uj(v); flags |= w::RAPL_DRAM; }
-        }
-    } else if !hypervisor && is_amd_cpu() {
-        if let (Some(u), Some(pkg)) = (crate::interrupts::rdmsr_safe(0xC001_0299), crate::interrupts::rdmsr_safe(0xC001_029B)) {
-            let esu = ((u >> 8) & 0x1F) as u32;
-            let to_uj = |raw: u64| -> u64 { ((raw & 0xFFFF_FFFF) * 1_000_000) >> esu };
-            pkg_uj = to_uj(pkg);
-            pkg_raw_esu = (pkg & 0xFFFF_FFFF) | ((esu as u64) << 32);
-            flags |= w::RAPL_AMD;
-            if let Some(v) = crate::interrupts::rdmsr_safe(0xC001_029A) { pp0_uj = to_uj(v); flags |= w::RAPL_PP0; }
+            flags |= vflag;
+            if let Some(v) = crate::interrupts::rdmsr_safe(m_pp0) { pp0_uj = to_uj(v); flags |= w::RAPL_PP0; }
+            if m_pp1 != 0 { if let Some(v) = crate::interrupts::rdmsr_safe(m_pp1) { pp1_uj = to_uj(v); flags |= w::RAPL_PP1; } }
+            if m_dram != 0 { if let Some(v) = crate::interrupts::rdmsr_safe(m_dram) { dram_uj = to_uj(v); flags |= w::RAPL_DRAM; } }
         }
     }
     let mut prev = PREV_RAPL.lock();
