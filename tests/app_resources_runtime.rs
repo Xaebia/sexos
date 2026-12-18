@@ -19,8 +19,10 @@ static REGISTRY:[AtomicPtr<capability::ProtectionDomain>;ipc::MAX_DOMAINS]=[cons
 static WAKES:AtomicUsize=AtomicUsize::new(0);
 #[macro_export]macro_rules! serial_println{($($arg:tt)*)=>{{let _=format_args!($($arg)*);}};}
 #[path="../crates/sex-program-rules/src/app_resource_state.rs"]mod app_resource_state;
+#[path="../crates/sex-program-rules/src/program_pool.rs"]mod program_pool_state;
 #[path="../crates/sex-program-rules/src/app_catalog_state.rs"]mod app_catalog_state;
 #[path="../crates/sex-pdx/src/app_catalog.rs"]pub mod app_catalog;
+#[path="../crates/sex-pdx/src/program_pool.rs"]pub mod program_pool;
 #[path="../crates/sex-pdx/src/organs.rs"]pub mod organs;
 #[path="../kernel/src/capability_slot.rs"]mod capability_slot;
 #[path="../crates/sex-kernel-rules/src/task_ownership.rs"]pub mod ownership;
@@ -50,7 +52,7 @@ mod service_restart{pub static GONE:crate::AtomicU32=crate::AtomicU32::new(0);pu
  pub static RESTARTS:crate::AtomicU32=crate::AtomicU32::new(0);pub fn restarts_of(_:u32)->u32{RESTARTS.load(crate::Ordering::Acquire)}}
 mod capability{
  use crate::*;
- #[derive(Clone,Copy)]pub enum CapabilityData{AppLifecycle(app_resource_state::LifecycleGrant),AppActivation(app_resource_state::ActivationGrant),Domain(u32),Other}
+ #[derive(Clone,Copy)]pub enum CapabilityData{AppLifecycle(app_resource_state::LifecycleGrant),AppActivation(app_resource_state::ActivationGrant),Domain(u32),ProgramPool,Other}
  #[derive(Clone,Copy)]pub struct Capability{pub id:u32,pub data:CapabilityData}
  impl CapabilityData{pub const REPLY_TAG:u8=4;pub fn object_tag(&self)->Option<(u8,crate::capability_table::ObjectCap)>{None}pub fn from_object_tag(_:u8,_:crate::capability_table::ObjectCap)->Option<Self>{None}}
  pub struct ProtectionDomain{pub id:u32,pub pku_key:u8,pub main_task:AtomicPtr<scheduler::Task>,pub trampoline_task:AtomicPtr<scheduler::Task>,pub inbox:&'static inbox::Inbox,pub cap_table:*mut capability_table::CapabilityTable,caps:Mutex<Vec<(u32,CapabilityData)>>}
@@ -159,13 +161,24 @@ fn fixture_elf()->impl Iterator<Item=(u64,u64)>{[(0,4096)].into_iter()}
  let reserved=*next_leaves;assert_eq!(reserved,[0;17]);assert!(!app_resources::activation_permitted(16));assert!(!app_resources::accepts_ipc(16));
  FLUSHES.lock().clear();
  let shell=ipc::DOMAIN_REGISTRY.get(3).unwrap();
+ // The pool call is the Shell's alone. Row 1 (target 42) is the one reusable row here: it
+ // is free, and its first run waits for row 0's, so OPEN says to try again and marks nothing.
+ {use program_pool as p;let free=p::Entry{row:1,target:42,task:0,state:p::State::Free}.pack();
+ for (op,word) in [(p::OPEN,0),(p::CLOSE,1),(p::LIST,0)]{assert_eq!(app_resources::status(pager,p::POOL_SLOT as u64,op,word),[INVALID,0,0,0,0]);}
+ assert_eq!(app_resources::status(shell,p::POOL_SLOT as u64,p::LIST,0),[0,free,0,0,p::ROWS as u64]);
+ assert_eq!(app_resources::status(shell,p::POOL_SLOT as u64,p::OPEN,0),[RETRY,0,0,0,0]);
+ assert_eq!(app_resources::status(shell,p::POOL_SLOT as u64,p::OPEN,1),[INVALID,0,0,0,0]);
+ assert_eq!(app_resources::status(shell,p::POOL_SLOT as u64,p::CLOSE,1),[0;5]);
+ assert_eq!(app_resources::status(shell,p::POOL_SLOT as u64,p::CLOSE,0),[INVALID,0,0,0,0]);
+ assert_eq!(app_resources::status(shell,p::POOL_SLOT as u64,p::LIST,0),[0,free,0,0,p::ROWS as u64]);
+ assert_eq!(app_resources::status(shell,p::POOL_SLOT as u64,19,0),[INVALID,0,0,0,0]);}
  assert_eq!(app_resources::activation(shell,44,0,0),[0,16,16,301,0]);
  assert_eq!(app_resources::activation(shell,44,1,0),[RETRY,0,0,0,0]);
  assert_eq!(app_resources::activation(pager,44,1,0),[INVALID,0,0,0,0]);
  assert_eq!(app_resources::activation(shell,0x1_0000_002c,1,0),[INVALID,0,0,0,0]);
- assert_eq!(app_resources::status(shell,38,1),[0,15,15,300,3]);
- assert_eq!(app_resources::status(shell,38,0),[LIVE,0,0,0,0]);
- assert_eq!(app_resources::status(shell,0x1_0000_0026,1),[INVALID,0,0,0,0]);
+ assert_eq!(app_resources::status(shell,38,1,0),[0,15,15,300,3]);
+ assert_eq!(app_resources::status(shell,38,0,0),[LIVE,0,0,0,0]);
+ assert_eq!(app_resources::status(shell,0x1_0000_0026,1,0),[INVALID,0,0,0,0]);
  // Watchers: a service may watch only the program it is answering right now.
  let gpu=ProtectionDomain::new_key(53,9);let other=ProtectionDomain::new_key(54,9);let late=ProtectionDomain::new_key(55,9);
  assert_eq!(app_resources::watch(gpu,15),[DENIED,0],"no call from 15 is in flight");
@@ -180,7 +193,7 @@ fn fixture_elf()->impl Iterator<Item=(u64,u64)>{[(0,4096)].into_iter()}
  assert_eq!(app_resources::retire(shell,38),[DENIED,0,0,0]);
  let task=unsafe{&*target.main_task.load(Ordering::Acquire)};
  assert!(task.state.activate());assert_eq!(task.state.try_admit(||Ok::<(),()>(())),Admission::Published);assert!(task.state.begin_dispatch(0));assert!(task.state.attach(0));
- task.state.exit();assert_eq!(app_resources::status(shell,38,0),[RETRY,0,0,0,0]);app_resources::poll_exit_notifications();assert!(app_resources::accepts_ipc(15));
+ task.state.exit();assert_eq!(app_resources::status(shell,38,0,0),[RETRY,0,0,0,0]);app_resources::poll_exit_notifications();assert!(app_resources::accepts_ipc(15));
  assert!(task.state.begin_switch_out(0));unsafe{assert!(task.state.release_after_stack_switch(0));}assert_eq!(task.state.snapshot().phase,Phase::Dead);
  // Simulate a saturated consumer. Retry survives both full queue and accepted
  // notice discarded by a nested wait; ACK alone stops periodic notifications.
@@ -200,12 +213,12 @@ fn fixture_elf()->impl Iterator<Item=(u64,u64)>{[(0,4096)].into_iter()}
  assert_eq!(app_resources::ack(shell,38,0x1_0000_000f),DENIED);
  assert_eq!(app_resources::ack(shell,38,15),0);assert_eq!(app_resources::ack(shell,38,15),0);
  interrupts::TICKS.store(200,Ordering::Release);app_resources::poll_exit_notifications();assert!(shell.inbox.take().is_none());
- assert_eq!(app_resources::status(shell,38,0),[0,15,15,31,1]);assert_eq!(app_resources::retire(pager,38),[RETRY,0,0,0]);
+ assert_eq!(app_resources::status(shell,38,0,0),[0,15,15,31,1]);assert_eq!(app_resources::retire(pager,38),[RETRY,0,0,0]);
  // A holder the kernel has given up on holds nothing of the run: the row does not wait for its ack.
  service_restart::GONE.store(services[4],Ordering::Release);interrupts::TICKS.store(400,Ordering::Release);app_resources::poll_exit_notifications();
- service_restart::GONE.store(0,Ordering::Release);assert_eq!(app_resources::status(shell,38,0),[0,15,15,31,17]);
+ service_restart::GONE.store(0,Ordering::Release);assert_eq!(app_resources::status(shell,38,0,0),[0,15,15,31,17]);
  for id in &services[1..4]{assert_eq!(app_resources::ack(ipc::DOMAIN_REGISTRY.get(*id).unwrap(),38,15),0);}
- assert_eq!(app_resources::status(shell,38,0),[0,15,15,31,31]);assert_eq!(app_resources::retire(pager,38),[RETRY,0,0,0]);
+ assert_eq!(app_resources::status(shell,38,0,0),[0,15,15,31,31]);assert_eq!(app_resources::retire(pager,38),[RETRY,0,0,0]);
  paging::CLOSED.store(true,Ordering::Release);let before=*leaves;leaves[16]^=2;
  assert_eq!(app_resources::retire(pager,38),[DENIED,0,0,0]);assert_eq!(leaves[0],before[0]);assert!(FLUSHES.lock().is_empty());leaves[16]=before[16]|0x60;
  assert!(target.inbox.post([9,13,0,0,0,213],13,||true));assert!(target.inbox.answer([1,13,7,0,0,213]));

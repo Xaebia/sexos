@@ -65,6 +65,49 @@ pub(crate) fn program_no_row()->u32{
         &&app_catalog::INCARNATIONS.iter().filter(|r|r.app==app_catalog::App::Program&&r.ordinal!=0).all(in_use);
     if full{sex_pdx::program_store::NO_FREE_ROW}else{sex_pdx::program_store::IMAGE_BUSY}
 }
+/// Rows the Shell opened from the kernel's program pool and has not given back yet.
+static mut POOL_OPENED:u64=0;
+const _:()=assert!(sex_pdx::program_pool::ROWS<=64);
+pub(crate) enum PoolOpen{Row((&'static app_catalog::Incarnation,usize,u64)),Full,Wait,Unserved}
+/// Take a row from the kernel's program pool. A kernel that does not serve the pool yet
+/// (no pool slot) answers `Unserved`, and the Shell picks a catalog row as before.
+pub(crate) fn program_pool_open()->PoolOpen{
+    use sex_pdx::program_pool as p;
+    match p::open(){
+        Ok(opened)=>{
+            let Some(row)=app_catalog::INCARNATIONS.iter().find(|r|r.app==app_catalog::App::Program&&r.target==opened.target)else{let _=p::close(opened.row);return PoolOpen::Wait};
+            let Some(slot)=p::slot(p::Holder::Shell,p::Grant::Activation,opened.row)else{let _=p::close(opened.row);return PoolOpen::Wait};
+            let state=sex_pdx::app_lifecycle::activation(slot,false).map_or(sex_pdx::app_lifecycle::ACTIVATION_READY,|i|i.state);
+            unsafe{POOL_OPENED|=1<<opened.row;}
+            sex_pdx::serial_record!("[shell.pool.open] row={} target={} state={}",opened.row,opened.target,state);
+            PoolOpen::Row((row,slot,state))
+        },
+        Err(p::BUSY)=>PoolOpen::Full,
+        Err(p::RETRY)=>PoolOpen::Wait,
+        Err(_)=>PoolOpen::Unserved,
+    }
+}
+/// A row whose load failed goes straight back to the pool.
+pub(crate) fn program_pool_give_back(row:&app_catalog::Incarnation){
+    let Some(r)=sex_pdx::program_rows::pool_row(row)else{return};
+    unsafe{if POOL_OPENED&1<<r==0{return}}
+    if sex_pdx::program_pool::close(r).is_ok(){unsafe{POOL_OPENED&=!(1<<r);}}
+}
+/// Give back every opened row whose run has ended and been let go of by every holder:
+/// the kernel answers RETRY while a holder still owes, BUSY while the run lives.
+pub(crate) unsafe fn program_pool_close_poll(){
+    let mut open=POOL_OPENED;
+    while open!=0{
+        let r=open.trailing_zeros() as usize;open&=open-1;
+        let Some(slot)=sex_pdx::program_pool::slot(sex_pdx::program_pool::Holder::Shell,sex_pdx::program_pool::Grant::Activation,r)else{continue};
+        let ended=sex_pdx::app_lifecycle::activation(slot,false).is_ok_and(|i|matches!(i.state,sex_pdx::app_lifecycle::ACTIVATION_REUSABLE|sex_pdx::app_lifecycle::ACTIVATION_EXHAUSTED));
+        if !ended{continue}
+        match sex_pdx::program_pool::close(r){
+            Ok(())=>{POOL_OPENED&=!(1<<r);sex_pdx::serial_record!("[shell.pool.close] row={}",r);},
+            Err(_)=>{},
+        }
+    }
+}
 pub(crate) fn program_rows_record(){
     use sex_pdx::app_lifecycle as a;
     let mut states=[0u8;app_catalog::COUNT];let mut n=0;
@@ -414,12 +457,17 @@ pub(crate) unsafe fn shell_program_message(msg:&sex_pdx::PdxMessage)->bool{
             sex_pdx::serial_record!("[shell.program.perms] live_net_override={}", allow as u8);
         }
     }
-    let Some((row,slot,state))=program_free_row()else{program_rows_record();program_refused(program_no_row());return true};
+    let Some((row,slot,state))=(match program_pool_open(){
+        PoolOpen::Row(row)=>Some(row),
+        PoolOpen::Full=>None,
+        PoolOpen::Wait=>{sex_pdx::serial_record!("[shell.program.denied] reason=pool_retry");program_refused(store::IMAGE_BUSY);return true},
+        PoolOpen::Unserved=>program_free_row(),
+    })else{program_rows_record();program_refused(program_no_row());return true};
     launcher_focus_discard();
     let loaded=a::load_program(slot,len);
-    if let Err(status)=loaded{sex_pdx::serial_record!("[shell.program.denied] reason=rejected status={}",status);program_refused(store::NOT_A_PROGRAM);return true}
+    if let Err(status)=loaded{program_pool_give_back(row);sex_pdx::serial_record!("[shell.program.denied] reason=rejected status={}",status);program_refused(store::NOT_A_PROGRAM);return true}
     if state==a::ACTIVATION_READY{
-        let Ok(active)=a::activation(slot,true)else{sex_pdx::serial_record!("[shell.program.denied] reason=commit");if LAUNCH_ASKER.is_some(){program_refused(store::NOT_A_PROGRAM);}return true};
+        let Ok(active)=a::activation(slot,true)else{program_pool_give_back(row);sex_pdx::serial_record!("[shell.program.denied] reason=commit");if LAUNCH_ASKER.is_some(){program_refused(store::NOT_A_PROGRAM);}return true};
         sex_pdx::serial_record!("[shell.program.launch] target={} task={} surface={}",active.successor,active.task,active.surface);
         program_bind(active.successor,active.task);
         launcher_action_record(active.successor,row.frame(),launcher::LiveAction::Open,ACTIVE_SCENE_IDX,true,true);
