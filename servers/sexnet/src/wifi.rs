@@ -1146,7 +1146,7 @@ impl Wifi {
                 hcmd::LONG_GROUP, hcmd::MAC_PM_POWER_TABLE, 0, &c).is_ok()
             {
                 self.ps_cmd_pending = None;
-                sex_pdx::serial_record!("[wifi.power] ps={} ticks={} missed={}", enable_ps as u8, now_ticks, missed_beacons);
+                sex_pdx::serial_record!("[sexnet.wifi.ps] ps={} ticks={} missed={}", enable_ps as u8, now_ticks, missed_beacons);
             }
         } else if let Some(enable_ps) = self.ps_bf_pending {
             if t.dtim_period != 0 {

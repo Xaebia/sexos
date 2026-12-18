@@ -1046,7 +1046,7 @@ pub fn set_acp_disco(word: u64) {
         if let Some(a) = p.card.acp() { a.set_disco(disco); }
     }
     if let Some(a) = parked().and_then(|c| c.acp()) { a.set_disco(disco); }
-    sex_pdx::serial_record!("[bell.acp.disco] power_mode={} wake={} mode1={} simple={} max_hz={}",
+    sex_pdx::serial_record!("[bell.acp.disco] source=ipc power_mode={} wake={} mode1={} simple={} max_hz={}",
         disco.power_mode.mask(), disco.wake_en as u8, disco.clock_stop_mode1 as u8,
         disco.clock_stop_simple as u8, disco.max_clock_hz);
 }
@@ -1073,7 +1073,12 @@ fn open_acp() -> Option<AcpCard> {
     let regs = AcpRegs { base: view.virtual_address as usize, len: view.length as usize };
     let pool = AcpPool { va: dma.virtual_address as usize, pa, len: dma.length as usize };
     let lease = sex_pdx::device::at_slot(a::SLOT).filter(|l| l.vectors > 0);
-    let disco = unsafe { (*core::ptr::addr_of!(ACP_DISCO)).unwrap_or_default() };
+    let acp_disco_opt = unsafe { *core::ptr::addr_of!(ACP_DISCO) };
+    let disco = acp_disco_opt.unwrap_or_default();
+    sex_pdx::serial_record!("[bell.acp.disco] source={} power_mode={} wake={} mode1={} simple={} max_hz={}",
+        if acp_disco_opt.is_some() { "acpi" } else { "default" },
+        disco.power_mode.mask(), disco.wake_en as u8, disco.clock_stop_mode1 as u8,
+        disco.clock_stop_simple as u8, disco.max_clock_hz);
     match crate::acp::Card::open_with_irq(regs, pool, 0x70, lease.is_some(), disco) {
         Ok(mut card) => {
             let irq_on = match lease {

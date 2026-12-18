@@ -250,7 +250,7 @@ impl Wifi {
         let dev_lo = chip.device as u8;
         let me = [0x02, 0x0c, 0x43, dev_hi, dev_lo, 0x01];
         sex_pdx::serial_record!(
-            "[wifi.chip] vendor={:#06x} device={:#06x} name={} bar_bytes={} patch={} ram={} pool={} bus={:#x}",
+            "[sexnet.wifi.mt76] vendor={:#06x} device={:#06x} name={} bar_bytes={} patch={} ram={} pool={} bus={:#x}",
             id.vendor, id.product, chip.name, bar.length, patch.len(), ram.len(), dma.length, bus
         );
         Some(Wifi {

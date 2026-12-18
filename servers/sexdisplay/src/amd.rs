@@ -747,7 +747,7 @@ static mut ATIF_CAPS: Option<Caps> = None;
 /// Stores ATIF backlight caps sent by `sexacpi` and updates any active panel backlight.
 pub fn apply_atif_caps(words: [u64; 2]) {
     let Some(caps) = Caps::unpack_summary(words) else {
-        sex_pdx::serial_record!("[display.amd.backlight.atif] valid=0");
+        sex_pdx::serial_record!("[display.amd.atif] valid=0");
         return;
     };
     unsafe { *core::ptr::addr_of_mut!(ATIF_CAPS) = Some(caps); }
@@ -755,7 +755,7 @@ pub fn apply_atif_caps(words: [u64; 2]) {
         if let Some(b) = amd.backlight.as_mut() { b.update_caps(&caps); }
     }
     let (min, max) = caps.range();
-    sex_pdx::serial_record!("[display.amd.backlight.atif] ac={} dc={} range={}..{} points={}",
+    sex_pdx::serial_record!("[display.amd.atif] ac={} dc={} range={}..{} points={}",
         caps.ac_level, caps.dc_level, min, max, caps.data_points);
 }
 
