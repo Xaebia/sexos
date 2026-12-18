@@ -31,6 +31,12 @@ def main():
          "    else ()\n        message(FATAL_ERROR \"Unknown OS",
          "    elseif (SEXOS)\n        set(WTF_OS_UNIX 1)\n        set(UNIX TRUE)\n    else ()\n        message(FATAL_ERROR \"Unknown OS",
          "elseif (SEXOS)")
+    # The generic footprint asks memoryStatus(), which WebKit has for Linux, FreeBSD and
+    # iOS only. SexOS reports "not known" (0) until it reads its own program statistics.
+    edit(wk / "Source/WTF/wtf/generic/MemoryFootprintGeneric.cpp",
+         "    auto memoryUse = memoryStatus();\n    return memoryUse.memoryFootprint;\n",
+         "#if OS(SEXOS)\n    return 0;\n#else\n    auto memoryUse = memoryStatus();\n    return memoryUse.memoryFootprint;\n#endif\n",
+         "#if OS(SEXOS)\n    return 0;")
 
 
 if __name__ == "__main__":
