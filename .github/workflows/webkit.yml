@@ -1,0 +1,74 @@
+# WPE WebKit SexOS Port & Kaleidoscope Integration CI
+name: WebKit in Kaleidoscope
+
+on:
+  push:
+    paths:
+      - 'ports/webkit/**'
+      - 'scripts/sysroot_packages/webkit_deps.sh'
+      - 'scripts/webkit_port_gate.py'
+      - 'scripts/tests/test_webkit_port.py'
+      - 'apps/web/**'
+      - 'crates/sex-libc/**'
+      - 'crates/sex-std/src/sys.rs'
+      - '.github/workflows/webkit.yml'
+  pull_request:
+    paths:
+      - 'ports/webkit/**'
+      - 'scripts/sysroot_packages/webkit_deps.sh'
+      - 'scripts/webkit_port_gate.py'
+      - 'scripts/tests/test_webkit_port.py'
+      - 'apps/web/**'
+      - 'crates/sex-libc/**'
+      - 'crates/sex-std/src/sys.rs'
+      - '.github/workflows/webkit.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webkit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  webkit-port:
+    name: sex-libc, WebKit sysroot shims, WRPKRU scan & Kaleidoscope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Host tools
+        run: |
+          bash scripts/ci/apt_install.sh \
+            clang-20 lld-20 llvm-20 clang lld llvm musl-dev cmake ninja-build meson pkgconf curl
+          rustup show
+      - name: Rust std sources cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: webkit
+      - name: sex-libc unit tests (TLS errno, pipe2, eventfd, strptime, math ABI)
+        run: cargo test --locked -p sex-libc
+      - name: Build SexOS sysroot + GLib-minimal / SQLite / WebKit shim deps
+        run: |
+          SEXOS_SYSROOT_PACKAGES="glib-minimal" bash -c '
+            bash scripts/build_sysroot.sh
+            SEXOS_WEBKIT_DEPS="glib-minimal" bash scripts/sysroot_packages/webkit_deps.sh target/sexos-sysroot
+          '
+      - name: Cross-compile ports/webkit against SexOS sysroot + WRPKRU scan
+        run: |
+          bash ports/webkit/build_webkit.sh "$RUNNER_TEMP/webkit-build"
+          for obj in "$RUNNER_TEMP/webkit-build"/*.o "$RUNNER_TEMP/webkit-build"/CMakeFiles/webkit_sexos.dir/*.o; do
+            [ -f "$obj" ] || continue
+            python3 scripts/key_bytes.py "$obj"
+          done
+      - name: Verify Kaleidoscope compiles for x86_64-sex-std.json & x86_64-sex-app.json
+        run: |
+          cargo check --locked --release --manifest-path apps/web/Cargo.toml \
+            --target x86_64-sex-std.json -Z build-std=std,panic_abort
+          cargo check --locked --release --manifest-path apps/web/Cargo.toml \
+            --target x86_64-sex-app.json -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem
+      - name: WebKit port gate and unit tests
+        run: |
+          python3 scripts/webkit_port_gate.py
+          python3 -m unittest scripts/tests/test_webkit_port.py

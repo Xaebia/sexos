@@ -34,15 +34,60 @@ pub struct Thread {
     /// The worker's stack (lowest address, bytes); (0, 0) for the main task.
     stack: (usize, usize),
     detached: bool,
+    #[cfg(not(target_os = "hermit"))]
+    #[allow(dead_code)]
+    pub(crate) errno: c_int,
     values: [*mut c_void; KEYS],
 }
 pub type pthread_t = *mut Thread;
 type Start = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 
-static mut MAIN: Thread = Thread { id: 1, result: core::ptr::null_mut(), handle: None, stack: (0, 0), detached: false, values: [core::ptr::null_mut(); KEYS] };
+static mut MAIN: Thread = Thread { id: 1, result: core::ptr::null_mut(), handle: None, stack: (0, 0), detached: false, #[cfg(not(target_os = "hermit"))] errno: 0, values: [core::ptr::null_mut(); KEYS] };
 static NEXT_ID: AtomicU32 = AtomicU32::new(2);
+#[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "hermit")))]
+static MAIN_STACK_TOP: AtomicUsize = AtomicUsize::new(0);
 /// The control-block word holding the calling worker's `Thread`.
 const SELF_SLOT: usize = 1;
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "hermit")))]
+pub(crate) fn init_main_stack() {
+    let sp: usize;
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+    let top = (sp + 4095) & !4095;
+    MAIN_STACK_TOP.fetch_max(top, Ordering::AcqRel);
+}
+
+#[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "hermit"))))]
+#[allow(dead_code)]
+pub(crate) fn init_main_stack() {}
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "hermit")))]
+pub(crate) fn stack_bounds_of(th: pthread_t) -> Option<(usize, usize)> {
+    if th.is_null() { return None; }
+    let (low, bytes) = unsafe { (*th).stack };
+    if bytes != 0 { return Some((low, bytes)); }
+    if th != core::ptr::addr_of_mut!(MAIN) { return None; }
+    init_main_stack();
+    let top = MAIN_STACK_TOP.load(Ordering::Acquire);
+    let size = crate::cxx::main_stack_size();
+    Some((top.saturating_sub(size), size))
+}
+
+#[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "hermit"))))]
+pub(crate) fn stack_bounds_of(th: pthread_t) -> Option<(usize, usize)> {
+    if th.is_null() { return None; }
+    let (low, bytes) = unsafe { (*th).stack };
+    if bytes != 0 {
+        Some((low, bytes))
+    } else if th == core::ptr::addr_of_mut!(MAIN) {
+        let sp = &th as *const pthread_t as usize;
+        let top = (sp + 4095) & !4095;
+        let size = thread::STACK_BYTES;
+        Some((top.saturating_sub(size), size))
+    } else {
+        None
+    }
+}
 
 #[repr(C)] pub struct pthread_attr_t { pub(crate) words: [u64; 7] }
 #[repr(C)] pub struct pthread_mutex_t { pub(crate) words: [u32; 10] }
@@ -87,7 +132,7 @@ pub unsafe extern "C" fn pthread_create(out: *mut pthread_t, attr: *const pthrea
     reap();
     let (stack, detached) = if attr.is_null() { (0, false) } else { unsafe { ((*attr).words[0] as usize, (*attr).words[1] != 0) } };
     let stack = if stack == 0 { thread::STACK_BYTES } else { stack };
-    let th = Box::into_raw(Box::new(Thread { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), result: core::ptr::null_mut(), handle: None, stack: (0, 0), detached, values: [core::ptr::null_mut(); KEYS] }));
+    let th = Box::into_raw(Box::new(Thread { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), result: core::ptr::null_mut(), handle: None, stack: (0, 0), detached, #[cfg(not(target_os = "hermit"))] errno: 0, values: [core::ptr::null_mut(); KEYS] }));
     let job = Job(th, start, arg);
     let spawned = thread::spawn_with_stack(stack, move || {
         let job = job;
@@ -168,13 +213,11 @@ pub unsafe extern "C" fn pthread_timedjoin_np(th: pthread_t, result: *mut *mut c
 }
 
 /// GNU: the attributes of a running thread, including its stack (JavaScriptCore's
-/// garbage collector scans it). The main task's stack is not known to the library:
-/// the call fails with ENOSYS there, and callers fall back to their own bounds.
+/// garbage collector scans it). Works for both workers and the main task.
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub unsafe extern "C" fn pthread_getattr_np(th: pthread_t, a: *mut pthread_attr_t) -> c_int {
-    if th.is_null() { return crate::EINVAL; }
-    let (low, bytes) = unsafe { (*th).stack };
-    if bytes == 0 { return crate::ENOSYS; }
+    if th.is_null() || a.is_null() { return crate::EINVAL; }
+    let Some((low, bytes)) = stack_bounds_of(th) else { return crate::ENOSYS };
     unsafe {
         (*a).words = [0; 7];
         (*a).words[0] = bytes as u64;
