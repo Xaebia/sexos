@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('observer', 'kernel/src/app_resources.rs', 'fec3f8dd6c42115ef7c3f1d8c7847f511ed824e3d7f5f340fcb3fd7db71a98e7'),  # init grants each holder's lifecycle capability at the pool map's slot for program rows; same grant data, no observer path changed, 2026-12-18
+
     ('observer', 'crates/sex-pdx/src/web.rs', 'd78da4ae8ba5ffddb25707bf435c8213a59347386af8c07a5344c5ba24476c24'),  # provider_slot maps program rows to pool slots; pure arithmetic, no waits, 2026-12-18
 
     ('observer', 'crates/sex-pdx/src/app_catalog.rs', '96497d1aeae9f520758bbb14288c3b99316b7c34fb5b63de48e760f2e030fe19'),  # program rows use pool Shell slots 264+4r; data only, no waits, 2026-12-18

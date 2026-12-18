@@ -152,13 +152,18 @@ pub fn init(pager:u32,coordinator:u32,catalog:&[(u32,u64)],services:[u32;5]){
             }
         }
         app.pool=alias;
-        let slot=sex_pdx::app_lifecycle::SLOTS[slot_index] as u64;
+        let shell_slot=sex_pdx::app_lifecycle::SLOTS[slot_index] as u64;
+        // A program row has its own slot in each holder (the pool's map); other rows use one number.
+        use sex_pdx::program_pool::{self as pool,Holder as H};
+        let at=|holder|pool::row_of(target).and_then(|row|pool::slot(holder,pool::Grant::Lifecycle,row)).map_or(shell_slot,|slot|slot as u64);
         for (role,&holder) in services.iter().enumerate(){
             assert!(holder!=0 && holder!=target && !services[..role].contains(&holder),"APP_SERVICE_IDENTITY");
             let pd=crate::ipc::DOMAIN_REGISTRY.get(holder).expect("APP_SERVICE_MISSING");
+            let slot=at([H::Shell,H::Display,H::Files,H::Net,H::Bell][role]);
             assert!(pd.find_capability(slot as u32).is_none(),"APP_GRANT_SLOT_OCCUPIED");
             pd.grant_capability(slot,CapabilityData::AppLifecycle(LifecycleGrant{target_pd:target,task_id:app.task,holder_pd:holder,rights:QUERY|ACK,ack_bit:1<<role}));
         }
+        let slot=at(H::Pager);
         assert!(pager_pd.find_capability(slot as u32).is_none(),"APP_PAGER_SLOT_OCCUPIED");
         pager_pd.grant_capability(slot,CapabilityData::AppLifecycle(LifecycleGrant{target_pd:target,task_id:app.task,holder_pd:pager,rights:QUERY|RETIRE,ack_bit:0}));
         app.ready=true;

@@ -18,3 +18,8 @@ window limit"). No kernel code changes and nothing behaves differently yet.
 
 Next: the kernel serves the three operations and BOOT rows go through `OPEN`; the Shell
 and holder side is with the program window thread.
+
+Kernel grants (same PR, after the service side moved to the pool map):
+`app_resources::init` grants a program row's lifecycle capability at
+`program_pool::slot(holder, Lifecycle, row)` in each holder and the pager; other rows keep
+one number in every holder. Same grant data, only the slot differs. kernel/src +5 lines.
