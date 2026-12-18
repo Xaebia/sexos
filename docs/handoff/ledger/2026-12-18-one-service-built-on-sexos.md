@@ -30,3 +30,14 @@ SexOS is the native-rustc job.
 Known: core is 67 MB in each of the two sysroots (the stage is 251 MB, was 146 MB).
 The repository's own cargo settings add `-C target-cpu=generic` for this target,
 which Cranelift refuses; the staged settings do not carry it.
+
+## Packing the whole tree's packages
+
+`cargo vendor` cannot pack this tree: it puts every source into one folder and stops
+at "found duplicate version of package `craft-cfb v0.1.0`" (craft-libs is named at 15
+revisions). New `scripts/selfbuild/vendor_tree.py` gives crates.io one folder and each
+git source its own, with one `[source]` replacement each. Checked on the whole
+workspace: 1,002 crates.io packages and 129 git packages from 25 sources in 36 s,
+1.3 GB (0.45 GB of it packages for Windows that are never compiled); with an empty
+cargo home and `--offline` the tree resolves from those folders and two git packages
+with their dependencies compile. Not yet used by the stage script.
