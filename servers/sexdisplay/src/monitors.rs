@@ -39,6 +39,7 @@ pub enum ScalePct {
 
 impl ScalePct {
     /// All supported HiDPI scale presets in ascending order.
+    #[cfg(test)]
     pub const ALL: [ScalePct; 5] = [
         ScalePct::S100,
         ScalePct::S125,
@@ -66,6 +67,7 @@ impl ScalePct {
     }
 
     /// Exact conversion from percentage integer.
+    #[cfg(test)]
     #[inline]
     pub const fn from_pct(pct: u16) -> Option<Self> {
         match pct {
@@ -113,6 +115,7 @@ impl ScalePct {
 
     /// Converts a signed physical coordinate or delta to logical units using exact
     /// integer half-away-from-zero rounding (`round(physical * 4 / q)`).
+    #[cfg(test)]
     #[inline]
     pub const fn to_logical(self, physical: i32) -> i32 {
         let q = self.quarter_steps() as i64;
@@ -127,6 +130,7 @@ impl ScalePct {
     }
 
     /// Converts an unsigned logical dimension to physical pixels.
+    #[cfg(test)]
     #[inline]
     pub const fn to_physical_u32(self, logical: u32) -> u32 {
         let q = self.quarter_steps() as u64;
@@ -183,6 +187,7 @@ pub enum RefreshRate {
 
 impl RefreshRate {
     /// All supported refresh rate presets in ascending order.
+    #[cfg(test)]
     pub const ALL: [RefreshRate; 6] = [
         RefreshRate::Hz60,
         RefreshRate::Hz120,
@@ -199,18 +204,21 @@ impl RefreshRate {
     }
 
     /// Integer frame interval in microseconds (`1_000_000 / hz`).
+    #[cfg(test)]
     #[inline]
     pub const fn frame_interval_us(self) -> u32 {
         1_000_000 / (self as u32)
     }
 
     /// Integer frame interval in nanoseconds (`1_000_000_000 / hz`).
+    #[cfg(test)]
     #[inline]
     pub const fn frame_interval_ns(self) -> u64 {
         1_000_000_000 / (self as u64)
     }
 
     /// Exact conversion from Hertz value.
+    #[cfg(test)]
     #[inline]
     pub const fn from_hz(hz: u16) -> Option<Self> {
         match hz {
@@ -416,6 +424,7 @@ impl LogicalRect {
 }
 
 /// Axis-aligned rectangle in monitor-local physical framebuffer pixels.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct PhysicalRect {
     pub x: i32,
@@ -424,6 +433,7 @@ pub struct PhysicalRect {
     pub h: u32,
 }
 
+#[cfg(test)]
 impl PhysicalRect {
     #[inline]
     pub const fn new(x: i32, y: i32, w: u32, h: u32) -> Self {
@@ -486,6 +496,7 @@ impl Monitor {
 
     /// Converts a global logical desktop coordinate `(gx, gy)` to this monitor's
     /// local physical framebuffer pixel coordinate.
+    #[cfg(test)]
     #[inline]
     pub const fn to_physical_point(&self, gx: i32, gy: i32) -> (i32, i32) {
         let lx = gx.saturating_sub(self.logical_x);
@@ -495,6 +506,7 @@ impl Monitor {
 
     /// Converts a monitor-local physical framebuffer pixel coordinate `(px, py)` to
     /// global logical virtual desktop coordinates.
+    #[cfg(test)]
     #[inline]
     pub const fn to_logical_point(&self, px: i32, py: i32) -> (i32, i32) {
         let lx = self.scale.to_logical(px);
@@ -506,6 +518,7 @@ impl Monitor {
     }
 
     /// Converts a global logical rectangle into monitor-local physical pixel coordinates.
+    #[cfg(test)]
     #[inline]
     pub const fn to_physical_rect(&self, rect: LogicalRect) -> PhysicalRect {
         let (px, py) = self.to_physical_point(rect.x, rect.y);
@@ -515,6 +528,7 @@ impl Monitor {
     }
 
     /// Converts a monitor-local physical pixel rectangle into global logical coordinates.
+    #[cfg(test)]
     #[inline]
     pub const fn to_logical_rect(&self, rect: PhysicalRect) -> LogicalRect {
         let (lx, ly) = self.to_logical_point(rect.x, rect.y);
@@ -595,6 +609,7 @@ impl MonitorTopology {
     }
 
     /// Returns a reference to the primary monitor, if connected.
+    #[cfg(test)]
     pub fn primary(&self) -> Option<&Monitor> {
         let pid = self.primary_id?;
         self.get(pid)
@@ -640,6 +655,7 @@ impl MonitorTopology {
     }
 
     /// True if the internal lid is currently closed.
+    #[cfg(test)]
     pub const fn is_lid_closed(&self) -> bool {
         self.lid_closed
     }
@@ -842,6 +858,7 @@ impl MonitorTopology {
     }
 
     /// Updates a monitor's refresh rate.
+    #[cfg(test)]
     pub fn set_refresh(
         &mut self,
         id: MonitorId,
@@ -1377,18 +1394,21 @@ impl MonitorTopology {
     }
 
     /// Converts a global logical point `(gx, gy)` to monitor-local physical pixels on `id`.
+    #[cfg(test)]
     #[inline]
     pub fn to_physical(&self, id: MonitorId, gx: i32, gy: i32) -> Option<(i32, i32)> {
         self.get(id).map(|m| m.to_physical_point(gx, gy))
     }
 
     /// Converts a monitor-local physical pixel `(px, py)` on `id` to global logical coords.
+    #[cfg(test)]
     #[inline]
     pub fn to_logical(&self, id: MonitorId, px: i32, py: i32) -> Option<(i32, i32)> {
         self.get(id).map(|m| m.to_logical_point(px, py))
     }
 
     /// Highest refresh rate among currently connected monitors.
+    #[cfg(test)]
     pub fn max_refresh_rate(&self) -> Option<RefreshRate> {
         let mut best: Option<RefreshRate> = None;
         let mut i = 0;
@@ -1487,8 +1507,127 @@ impl MonitorTopology {
         self.normalize();
     }
 
+    /// Computes active monitors' physical-pixel bounding rects (`LogicalRect` storage for reuse)
+    /// anchored with the active primary monitor at physical `(0, 0)`.
+    fn active_physical_rects(&self) -> [Option<(MonitorId, bool, LogicalRect)>; MAX_MONITORS] {
+        let mut out: [Option<(MonitorId, bool, LogicalRect)>; MAX_MONITORS] = [None; MAX_MONITORS];
+        let Some(p_slot) = self
+            .primary_id
+            .and_then(|pid| self.slot_index(pid))
+            .filter(|&s| self.slots[s].is_some_and(|m| !m.parked))
+        else {
+            return out;
+        };
+        let pm = self.slots[p_slot].unwrap();
+        out[p_slot] = Some((pm.id, true, LogicalRect::new(0, 0, pm.physical_w, pm.physical_h)));
+
+        let mut pass = 0;
+        while pass < MAX_MONITORS {
+            let mut progress = false;
+            let mut i = 0;
+            while i < MAX_MONITORS {
+                if out[i].is_some() {
+                    i += 1;
+                    continue;
+                }
+                let Some(m) = self.slots[i] else {
+                    i += 1;
+                    continue;
+                };
+                if m.parked {
+                    i += 1;
+                    continue;
+                }
+                let rel = m.placement.unwrap_or_else(|| RelativePlacement::new(Arrangement::RightOf, pm.id));
+                let anchor_rect = self
+                    .slot_index(rel.anchor)
+                    .and_then(|aslot| out[aslot].map(|(_, _, r)| r))
+                    .unwrap_or_else(|| LogicalRect::new(0, 0, pm.physical_w, pm.physical_h));
+                let (px, py) = match rel.arrangement {
+                    Arrangement::RightOf => (anchor_rect.right(), anchor_rect.y.saturating_add(m.scale.to_physical(rel.align_offset))),
+                    Arrangement::LeftOf => (anchor_rect.x.saturating_sub(m.physical_w as i32), anchor_rect.y.saturating_add(m.scale.to_physical(rel.align_offset))),
+                    Arrangement::Below => (anchor_rect.x.saturating_add(m.scale.to_physical(rel.align_offset)), anchor_rect.bottom()),
+                    Arrangement::Above => (anchor_rect.x.saturating_add(m.scale.to_physical(rel.align_offset)), anchor_rect.y.saturating_sub(m.physical_h as i32)),
+                    Arrangement::Mirror => (anchor_rect.x, anchor_rect.y),
+                };
+                out[i] = Some((m.id, false, LogicalRect::new(px, py, m.physical_w, m.physical_h)));
+                progress = true;
+                i += 1;
+            }
+            if !progress {
+                break;
+            }
+            pass += 1;
+        }
+        out
+    }
+
+    /// Clamps a physical-pixel pointer coordinate `(px, py)` onto the union of active
+    /// monitors' physical framebuffers without shrinking HiDPI displays or trapping in dead seams.
+    pub fn clamp_physical_pointer(&self, px: i32, py: i32) -> (i32, i32) {
+        if self.active_count() == 0 {
+            return (px, py);
+        }
+        let rects = self.active_physical_rects();
+        let mut best_pt = (0, 0);
+        let mut best_d2 = u64::MAX;
+        let mut best_pri = false;
+        let mut best_id = u32::MAX;
+        let mut found = false;
+        let mut i = 0;
+        while i < MAX_MONITORS {
+            if let Some((id, pri, r)) = rects[i] {
+                if r.contains(px, py) {
+                    return (px, py);
+                }
+                let d2 = r.dist_sq_to_point(px, py);
+                let better = !found
+                    || d2 < best_d2
+                    || (d2 == best_d2 && pri && !best_pri)
+                    || (d2 == best_d2 && pri == best_pri && id < best_id);
+                if better {
+                    best_pt = r.clamp_point(px, py);
+                    best_d2 = d2;
+                    best_pri = pri;
+                    best_id = id;
+                    found = true;
+                }
+            }
+            i += 1;
+        }
+        if found { best_pt } else { (px, py) }
+    }
+
+    /// Resolves a physical-pixel cursor coordinate `(px, py)` to `(monitor_id, local_px, local_py)`
+    /// without re-applying DPI scaling.
+    pub fn local_physical_cursor(&self, px: i32, py: i32) -> (MonitorId, usize, usize) {
+        let (cx, cy) = self.clamp_physical_pointer(px, py);
+        let rects = self.active_physical_rects();
+        let mut best: Option<(MonitorId, bool, LogicalRect)> = None;
+        let mut i = 0;
+        while i < MAX_MONITORS {
+            if let Some((id, pri, r)) = rects[i] {
+                if r.contains(cx, cy) {
+                    let take = match best {
+                        None => true,
+                        Some((best_id, best_pri, _)) => (pri && !best_pri) || (pri == best_pri && id < best_id),
+                    };
+                    if take {
+                        best = Some((id, pri, r));
+                    }
+                }
+            }
+            i += 1;
+        }
+        match best {
+            Some((id, _, r)) => (id, (cx - r.x).max(0) as usize, (cy - r.y).max(0) as usize),
+            None => (0, cx.max(0) as usize, cy.max(0) as usize),
+        }
+    }
+
     /// Maps a global logical coordinate `(gx, gy)` to `(monitor_id, phys_x, phys_y)`
     /// on the owning active monitor.
+    #[cfg(test)]
     pub fn to_local_physical(&self, gx: i32, gy: i32) -> Option<(MonitorId, i32, i32)> {
         let id = self.monitor_at(gx, gy)?;
         let mon = self.get(id)?;
@@ -1499,6 +1638,7 @@ impl MonitorTopology {
     /// Advances a logical pointer `(cur_x, cur_y)` by `(dx, dy)` across active monitors
     /// of mixed DPI/sizes, smoothly clamping along monitor seams without jumping or
     /// getting trapped in concave dead corners.
+    #[cfg(test)]
     pub fn step_pointer_across_seams(&self, cur_x: i32, cur_y: i32, dx: i32, dy: i32) -> (i32, i32) {
         if self.active_count() == 0 {
             return (0, 0);
@@ -1512,6 +1652,7 @@ impl MonitorTopology {
     }
 
     /// Lowest refresh rate among currently connected monitors.
+    #[cfg(test)]
     pub fn min_refresh_rate(&self) -> Option<RefreshRate> {
         let mut best: Option<RefreshRate> = None;
         let mut i = 0;
@@ -1682,7 +1823,31 @@ mod tests {
             let _ = topo.set_lid_closed(false);
         }
         // Upgraded-machine Rule 1 check: back to exact single-monitor bounds.
+        assert!(!topo.is_lid_closed());
         assert_eq!(topo.virtual_bounds(), LogicalRect::new(0, 0, 1707, 960));
+    }
+
+    #[test]
+    fn hidpi_2560x1600_at_200_pct_cursor_never_quadrant_clamps_or_double_scales() {
+        let mut topo = MonitorTopology::new();
+        topo.connect(0, 2560, 1600, ScalePct::S200, RefreshRate::Hz165, None).unwrap();
+        // Logical size is 1280x800, physical panel is 2560x1600.
+        assert_eq!(topo.virtual_bounds(), LogicalRect::new(0, 0, 1280, 800));
+        // Physical cursor at (2400, 1500) must NOT clamp to 1280x800 and must NOT double-scale!
+        assert_eq!(topo.clamp_physical_pointer(2400, 1500), (2400, 1500));
+        assert_eq!(topo.local_physical_cursor(2400, 1500), (0, 2400, 1500));
+        assert_eq!(topo.clamp_physical_pointer(3000, 2000), (2559, 1599));
+
+        // Attach external 4K60 @ 200% RightOf primary: physical x in 2560..6400 maps to external local.
+        topo.connect(0x103, 3840, 2160, ScalePct::S200, RefreshRate::Hz60, None).unwrap();
+        assert_eq!(topo.clamp_physical_pointer(3000, 500), (3000, 500));
+        assert_eq!(topo.local_physical_cursor(3000, 500), (0x103, 440, 500));
+        // Dead corner below primary (1000, 1700) clamps cleanly to primary bottom (1000, 1599).
+        assert_eq!(topo.clamp_physical_pointer(1000, 1700), (1000, 1599));
+
+        // Docked mode: primary parked -> external becomes (0,0) in physical space.
+        assert!(topo.set_lid_closed(true));
+        assert_eq!(topo.local_physical_cursor(2400, 1500), (0x103, 2400, 1500));
     }
 
     #[test]

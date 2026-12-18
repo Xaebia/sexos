@@ -40,6 +40,7 @@ impl Pacer {
         self.running = false;
     }
     pub const fn refresh_hz(&self) -> u32 { self.refresh_hz }
+    #[cfg(test)]
     pub const fn step_us(&self) -> u64 { self.step_us }
     /// True when the next animation frame may be drawn at `now` (ms).
     pub fn due(&self, now: u64) -> bool { !self.running || now.saturating_mul(1_000) >= self.next_us }
@@ -204,6 +205,7 @@ impl MultiOutputPacer {
         false
     }
 
+    #[cfg(test)]
     pub fn active_count(&self) -> usize {
         self.slots.iter().filter(|s| s.active).count()
     }
@@ -227,6 +229,7 @@ impl MultiOutputPacer {
         slot.pacer.presented(now_ms)
     }
 
+    #[cfg(test)]
     pub fn stop(&mut self, monitor_id: u32) {
         if let Some(slot) = self.slots.iter_mut().find(|s| s.active && s.monitor_id == monitor_id) {
             slot.pacer.stop();

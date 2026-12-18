@@ -97,21 +97,27 @@ unsafe fn sleep_exit(by: &str) {
     LAPTOP_SLEEPING = false;
     sex_pdx::serial_record!("[shell.sleep] enter=0 by={} ok={}", by, r.is_ok() as u8);
 }
+#[path = "../lid_policy.rs"]
+mod lid_policy;
+
 /// The lid closed or opened. When an external monitor is active on lid close, SexDisplay
 /// parks the internal eDP without blanking the external output and Shell stays awake
 /// (lid-closed docked mode). Otherwise Shell enters/exits sleep as normal.
 unsafe fn lid_changed(open: bool) {
     let closed_launcher = !open && COMMAND_PALETTE_OPEN && toggle_command_palette();
     sex_pdx::serial_record!("[shell.lid] open={} launcher_closed={}", open as u8, closed_launcher as u8);
-    if open {
-        let _ = sex_pdx::display_monitors::notify_lid_state(true);
-        sleep_exit("lid");
-    } else {
-        if sex_pdx::display_monitors::notify_lid_state(false) == Some(true) {
+    let docked = sex_pdx::display_monitors::notify_lid_state(open);
+    match lid_policy::decide_lid_action(open, docked, LAPTOP_SLEEPING) {
+        lid_policy::LidAction::DockedStayAwake => {
             sex_pdx::serial_record!("[shell.lid.docked] open=0 eDP_parked=1 sleeping=0");
-            return;
         }
-        sleep_enter("lid");
+        lid_policy::LidAction::EnterSleep => {
+            sleep_enter("lid");
+        }
+        lid_policy::LidAction::WakeAndRestore => {
+            sleep_exit("lid");
+        }
+        lid_policy::LidAction::RestoreOnly => {}
     }
 }
 /// The power dialog: the launcher opens with Shut Down selected (Restart is the next row);

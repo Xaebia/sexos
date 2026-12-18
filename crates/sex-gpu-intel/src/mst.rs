@@ -84,11 +84,7 @@ pub enum ReqId {
     EnumPathResources = 0x10,
     AllocatePayload = 0x11,
     ClearPayloadIdTable = 0x14,
-    RemoteDpcdRead = 0x20,
-    RemoteDpcdWrite = 0x21,
     RemoteI2cRead = 0x22,
-    PowerUpPhy = 0x24,
-    PowerDownPhy = 0x25,
 }
 
 /// DP 1.4 Peer Device Type encoded in `LINK_ADDRESS` & `CONNECTION_STATUS_NOTIFY`.
@@ -171,18 +167,6 @@ impl MstRad {
     /// Number of RAD bytes encoded in the sideband header (`ceil(len / 2)`).
     pub const fn rad_bytes(self) -> usize {
         (self.len as usize).div_ceil(2)
-    }
-
-    /// Appends a child hop port number when traversing a daisy-chained branch.
-    pub fn push(self, port_number: u8) -> Option<Self> {
-        let idx = self.len as usize;
-        if idx >= MAX_RAD_HOPS {
-            return None;
-        }
-        let mut next = self;
-        next.hops[idx] = port_number & 0x0F;
-        next.len += 1;
-        Some(next)
     }
 }
 
@@ -338,19 +322,17 @@ pub fn encode_sideband_packet(
     Ok(total)
 }
 
-/// Decodes and CRC-checks a DP MST sideband reply packet, returning `(req_id_with_reply_bit, payload_slice_len)`.
-pub fn decode_sideband_packet<'a>(
-    pkt: &'a [u8],
+/// Decodes and CRC-checks one DP MST sideband packet chunk, returning
+/// `(sot, eot, payload_slice_len)`.
+pub fn decode_sideband_chunk(
+    pkt: &[u8],
     payload_out: &mut [u8; 48],
-) -> Result<(u8, usize), Error> {
+) -> Result<(bool, bool, usize), Error> {
     if pkt.len() < 5 {
         return Err(Error::Garbled);
     }
     let lct = (pkt[0] >> 4) & 0x0F;
-    let lcr = pkt[0] & 0x0F;
-    let rad_nibbles = lct.saturating_sub(1) as usize;
-    let rad_bytes = rad_nibbles.div_ceil(2);
-    let _ = lcr;
+    let rad_bytes = (lct.saturating_sub(1) as usize).div_ceil(2);
     let hdr_fixed = 3 + rad_bytes;
     if pkt.len() < hdr_fixed + 2 {
         return Err(Error::Garbled);
@@ -360,6 +342,8 @@ pub fn decode_sideband_packet<'a>(
     if (pkt[hdr_fixed - 1] & 0x0F) != expected_crc4 {
         return Err(Error::Garbled);
     }
+    let sot = (pkt[hdr_fixed - 1] & 0x80) != 0;
+    let eot = (pkt[hdr_fixed - 1] & 0x40) != 0;
     let body_len_with_crc = (pkt[1 + rad_bytes] & 0x3F) as usize;
     if body_len_with_crc < 2 || hdr_fixed + body_len_with_crc > pkt.len() {
         return Err(Error::Garbled);
@@ -374,7 +358,19 @@ pub fn decode_sideband_packet<'a>(
         return Err(Error::Garbled);
     }
     payload_out[..body_len].copy_from_slice(body);
-    Ok((body[0], body_len))
+    Ok((sot, eot, body_len))
+}
+
+/// Decodes a single-packet (SOT=1, EOT=1) DP MST sideband packet.
+pub fn decode_sideband_packet(
+    pkt: &[u8],
+    payload_out: &mut [u8; 48],
+) -> Result<(u8, usize), Error> {
+    let (sot, eot, len) = decode_sideband_chunk(pkt, payload_out)?;
+    if !sot || !eot || len == 0 {
+        return Err(Error::Garbled);
+    }
+    Ok((payload_out[0], len))
 }
 
 /// Reads `DPCD 0x0021` (`MSTM_CAP`) on `port`.
@@ -420,7 +416,8 @@ fn read_mailbox(m: &mut impl Mmio, port: u32, base: u32, buf: &mut [u8]) -> Resu
     Ok(())
 }
 
-/// Sends a sideband request via `DOWN_REQ (0x1000)` and awaits `DOWN_REP (0x1400)`.
+/// Sends a sideband request via `DOWN_REQ (0x1000)` and reassembles single- or multi-packet
+/// (`SOT`/`EOT`) `DOWN_REP (0x1400)` replies up to 256 bytes (fails closed if larger).
 pub fn send_sideband(
     m: &mut impl Mmio,
     port: u32,
@@ -429,61 +426,85 @@ pub fn send_sideband(
     path_msg: bool,
     seqno: u8,
     req_body: &[u8],
-    reply_out: &mut [u8; 48],
+    reply_out: &mut [u8; 256],
 ) -> Result<usize, Error> {
     let mut pkt = [0u8; 64];
     let n = encode_sideband_packet(rad, broadcast, path_msg, seqno, req_body, &mut pkt)?;
     write_mailbox(m, port, dpcd::DOWN_REQ, &pkt[..n])?;
 
-    let mut irq = [0u8; 1];
-    let mut ready = false;
-    for _ in 0..64 {
-        aux::dpcd_read(m, port, dpcd::DEVICE_SERVICE_IRQ_VECTOR, &mut irq)?;
-        if (irq[0] & dpcd::DOWN_REP_MSG_RDY) != 0 {
-            ready = true;
+    let mut assembled = 0usize;
+    for chunk_idx in 0..8usize {
+        let mut irq = [0u8; 1];
+        let mut ready = false;
+        for _ in 0..64 {
+            aux::dpcd_read(m, port, dpcd::DEVICE_SERVICE_IRQ_VECTOR, &mut irq)?;
+            if (irq[0] & dpcd::DOWN_REP_MSG_RDY) != 0 {
+                ready = true;
+                break;
+            }
+        }
+        if !ready {
+            return Err(Error::Timeout(dpcd::DEVICE_SERVICE_IRQ_VECTOR));
+        }
+
+        // Read header first (up to 16 bytes covers LCT + max 7 RAD bytes + len + seq/crc), then remainder.
+        let mut rep = [0u8; 64];
+        read_mailbox(m, port, dpcd::DOWN_REP, &mut rep[..16])?;
+        let lct = (rep[0] >> 4) & 0x0F;
+        let rad_bytes = (lct.saturating_sub(1) as usize).div_ceil(2);
+        let hdr_fixed = 3 + rad_bytes;
+        let body_len_with_crc = (rep[1 + rad_bytes] & 0x3F) as usize;
+        let total = hdr_fixed + body_len_with_crc;
+        if total > rep.len() || total < 5 {
+            let _ = aux::dpcd_write(m, port, dpcd::DEVICE_SERVICE_IRQ_VECTOR, &[dpcd::DOWN_REP_MSG_RDY]);
+            return Err(Error::Garbled);
+        }
+        if total > 16 {
+            read_mailbox(m, port, dpcd::DOWN_REP + 16, &mut rep[16..total])?;
+        }
+        let _ = aux::dpcd_write(m, port, dpcd::DEVICE_SERVICE_IRQ_VECTOR, &[dpcd::DOWN_REP_MSG_RDY]);
+
+        let mut chunk_body = [0u8; 48];
+        let (sot, eot, chunk_len) = decode_sideband_chunk(&rep[..total], &mut chunk_body)?;
+        if (chunk_idx == 0 && !sot) || (chunk_idx > 0 && sot) {
+            return Err(Error::Garbled);
+        }
+        if assembled + chunk_len > reply_out.len() {
+            return Err(Error::Garbled);
+        }
+        reply_out[assembled..assembled + chunk_len].copy_from_slice(&chunk_body[..chunk_len]);
+        assembled += chunk_len;
+        if eot {
             break;
         }
-    }
-    if !ready {
-        return Err(Error::Timeout(dpcd::DEVICE_SERVICE_IRQ_VECTOR));
+        if chunk_idx == 7 {
+            return Err(Error::Garbled);
+        }
     }
 
-    // Read header first (up to 16 bytes covers LCT + max 7 RAD bytes + len + seq/crc), then remainder.
-    let mut rep = [0u8; 64];
-    read_mailbox(m, port, dpcd::DOWN_REP, &mut rep[..16])?;
-    let lct = (rep[0] >> 4) & 0x0F;
-    let rad_bytes = (lct.saturating_sub(1) as usize).div_ceil(2);
-    let hdr_fixed = 3 + rad_bytes;
-    let body_len_with_crc = (rep[1 + rad_bytes] & 0x3F) as usize;
-    let total = hdr_fixed + body_len_with_crc;
-    if total > rep.len() || total < 5 {
-        let _ = aux::dpcd_write(m, port, dpcd::DEVICE_SERVICE_IRQ_VECTOR, &[dpcd::DOWN_REP_MSG_RDY]);
+    if assembled == 0 {
         return Err(Error::Garbled);
     }
-    if total > 16 {
-        read_mailbox(m, port, dpcd::DOWN_REP + 16, &mut rep[16..total])?;
-    }
-    let _ = aux::dpcd_write(m, port, dpcd::DEVICE_SERVICE_IRQ_VECTOR, &[dpcd::DOWN_REP_MSG_RDY]);
-
-    let (hdr_byte, rep_len) = decode_sideband_packet(&rep[..total], reply_out)?;
+    let hdr_byte = reply_out[0];
     if (hdr_byte & 0x80) != 0 {
-        // Sideband NAK: payload[0] bit 7 = 1, reason at payload[17].
         return Err(Error::Nak);
     }
     if (hdr_byte & 0x7F) != req_body[0] {
         return Err(Error::Garbled);
     }
-    Ok(rep_len)
+    Ok(assembled)
 }
 
 /// Issues `LINK_ADDRESS` (0x01) to an MST branch device at `rad`.
+/// Per DP 1.4 Table 2-151, output ports (`input_port == false`) include an inline
+/// 16-byte Peer GUID if and only if `peer_device_type != None && ddps == true`.
 pub fn link_address(
     m: &mut impl Mmio,
     port: u32,
     rad: MstRad,
     seqno: u8,
 ) -> Result<LinkAddressReply, Error> {
-    let mut rep = [0u8; 48];
+    let mut rep = [0u8; 256];
     let len = send_sideband(
         m,
         port,
@@ -525,7 +546,7 @@ pub fn link_address(
             off += 2;
         } else {
             if off + 4 > len {
-                break;
+                return Err(Error::Garbled);
             }
             let legacy_plug_status = (b1 & 0x20) != 0;
             let dpcd_rev = rep[off + 2];
@@ -540,13 +561,12 @@ pub fn link_address(
                 dpcd_rev,
                 num_sdp_streams,
             };
-            // Skip optional 16-byte peer GUID when peer_device_type != None and ddps is set if present.
             off += 4;
-            if peer_device_type != PeerDeviceType::None && off + 16 <= len && (b1 & 0x40) != 0 {
-                // Only advance over peer GUID if remaining bytes fit full port descriptors.
-                if off + 16 <= len {
-                    off += 16;
+            if peer_device_type != PeerDeviceType::None && ddps {
+                if off + 16 > len {
+                    return Err(Error::Garbled);
                 }
+                off += 16;
             }
         }
         parsed += 1;
@@ -566,7 +586,7 @@ pub fn enum_path_resources(
     port_number: u8,
     seqno: u8,
 ) -> Result<PathResources, Error> {
-    let mut rep = [0u8; 48];
+    let mut rep = [0u8; 256];
     let len = send_sideband(
         m,
         port,
@@ -606,7 +626,7 @@ pub fn allocate_payload(
         pbn_be[0],
         pbn_be[1],
     ];
-    let mut rep = [0u8; 48];
+    let mut rep = [0u8; 256];
     let len = send_sideband(m, port, rad, false, true, seqno, &req, &mut rep)?;
     if len < 2 {
         return Err(Error::Garbled);
@@ -616,7 +636,7 @@ pub fn allocate_payload(
 
 /// Broadcasts `CLEAR_PAYLOAD_ID_TABLE` (0x14) to reset all branch VC payload tables.
 pub fn clear_payload_id_table(m: &mut impl Mmio, port: u32, seqno: u8) -> Result<(), Error> {
-    let mut rep = [0u8; 48];
+    let mut rep = [0u8; 256];
     let _ = send_sideband(
         m,
         port,
@@ -652,7 +672,7 @@ pub fn remote_i2c_read_edid(
             0x50,                           // I2C read address
             chunk as u8,                    // bytes to read
         ];
-        let mut rep = [0u8; 48];
+        let mut rep = [0u8; 256];
         let len = send_sideband(m, port, rad, false, false, *seqno, &req, &mut rep)?;
         *seqno ^= 1;
         // Reply format: [req_id, port_number, num_bytes_read, data...]
@@ -840,10 +860,6 @@ impl VcpiTable {
         }
     }
 
-    pub const fn raw_slots(&self) -> &[u8; TOTAL_VC_SLOTS] {
-        &self.slots
-    }
-
     pub fn used_slots(&self) -> u8 {
         self.entries
             .iter()
@@ -958,16 +974,6 @@ pub enum PortMode {
     Mst,
 }
 
-/// Discovered MST sink ready for modesetting & compositor registration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DiscoveredSink {
-    pub port_number: u8,
-    pub rad: MstRad,
-    pub avail_pbn: u16,
-    pub edid_len: usize,
-    pub edid: [u8; 256],
-}
-
 /// Per-connector DP-MST hot-plug & VCPI state machine.
 /// Guarantees zero orphaned pipelines and zero leaked VCPI slots across 20+ plug/unplug cycles.
 pub struct MstPortStateMachine {
@@ -977,6 +983,7 @@ pub struct MstPortStateMachine {
     pub lanes: u8,
     pub vcpi: VcpiTable,
     pub allocated_pipes: [bool; regs::PIPES as usize],
+    master_trans: Option<u32>,
     seqno: u8,
     pub hotplug_cycles: u32,
 }
@@ -990,6 +997,7 @@ impl MstPortStateMachine {
             lanes: 4,
             vcpi: VcpiTable::new(),
             allocated_pipes: [false; regs::PIPES as usize],
+            master_trans: None,
             seqno: 0,
             hotplug_cycles: 0,
         }
@@ -1004,15 +1012,16 @@ impl MstPortStateMachine {
         }
     }
 
-    /// Probes a newly plugged port: checks `MSTM_CAP`, enables `MSTM_CTRL`, runs `LINK_ADDRESS`
-    /// and `ENUM_PATH_RESOURCES` + `REMOTE_I2C_READ` on active sinks, and allocates VCPI + payloads.
+    /// Probes a newly plugged port: checks `MSTM_CAP`, enables `MSTM_CTRL`, runs `LINK_ADDRESS`,
+    /// reads each sink's EDID (`REMOTE_I2C_READ`) to extract its actual dotclock, allocates VCPI +
+    /// `ALLOCATE_PAYLOAD`, and fires Tiger Lake `send_act()` on the master MST transcoder.
     pub fn on_plug(
         &mut self,
         m: &mut impl Mmio,
         link_rate_khz: u32,
         lanes: u8,
         avail_pipes: &[u32],
-        pixel_khz: u32,
+        fallback_pixel_khz: u32,
     ) -> Result<usize, Error> {
         // Ensure clean slate if a previous disconnect raced.
         if self.mode != PortMode::Disconnected {
@@ -1049,16 +1058,23 @@ impl MstPortStateMachine {
             }
             let rad = MstRad::from_hops(&[desc.port_number]).unwrap_or(MstRad::ROOT);
             let res = enum_path_resources(m, self.port, MstRad::ROOT, desc.port_number, self.next_seq())?;
-            let pbn = pbn_for_mode(pixel_khz, modeset::BPP_8BPC).min(res.avail_pbn.max(1));
+            let mut edid = [0u8; 256];
+            let mut seq = self.next_seq();
+            let sink_pixel_khz = match remote_i2c_read_edid(m, self.port, MstRad::ROOT, desc.port_number, &mut edid, &mut seq) {
+                Ok(len) => {
+                    let mut timings = [crate::timing::Timing::default(); 4];
+                    let tc = crate::timing::edid_timings(&edid[..len], &mut timings);
+                    if tc > 0 && timings[0].clock_khz > 0 { timings[0].clock_khz } else { fallback_pixel_khz }
+                }
+                Err(_) => fallback_pixel_khz,
+            };
+            let pbn = pbn_for_mode(sink_pixel_khz, modeset::BPP_8BPC).min(res.avail_pbn.max(1));
             let Some(slots) = required_vc_slots(pbn, link_rate_khz, lanes) else {
                 continue;
             };
             if slots > self.vcpi.free_slots() {
                 continue;
             }
-            let mut edid = [0u8; 256];
-            let mut seq = self.next_seq();
-            let _ = remote_i2c_read_edid(m, self.port, MstRad::ROOT, desc.port_number, &mut edid, &mut seq);
             let entry = self.vcpi.allocate(
                 m,
                 self.port,
@@ -1081,14 +1097,22 @@ impl MstPortStateMachine {
                 let _ = self.vcpi.deallocate(m, self.port, entry.vc_id);
                 return Err(e);
             }
+            if self.master_trans.is_none() {
+                self.master_trans = Some(pipe);
+            }
             self.allocated_pipes[pipe as usize] = true;
             lit += 1;
+        }
+        if lit > 0 {
+            if let Some(trans) = self.master_trans {
+                let _ = send_act(m, trans, 64);
+            }
         }
         Ok(lit)
     }
 
     /// Handles a downstream `CONNECTION_STATUS_NOTIFY` unplug for a single MST port without
-    /// tearing down sibling MST streams on the same hub.
+    /// tearing down sibling MST streams on the same hub, triggering ACT on the master transcoder.
     pub fn on_sink_unplug(&mut self, m: &mut impl Mmio, port_number: u8) -> Result<Option<u32>, Error> {
         let target = self
             .vcpi
@@ -1109,6 +1133,9 @@ impl MstPortStateMachine {
             self.next_seq(),
         );
         self.vcpi.deallocate(m, self.port, entry.vc_id)?;
+        if let Some(trans) = self.master_trans {
+            let _ = send_act(m, trans, 64);
+        }
         if let Some(p) = entry.pipe {
             if (p as usize) < self.allocated_pipes.len() {
                 self.allocated_pipes[p as usize] = false;
@@ -1118,7 +1145,7 @@ impl MstPortStateMachine {
     }
 
     /// Handles full root connector unplug: releases every VCPI allocation, sends
-    /// `CLEAR_PAYLOAD_ID_TABLE`, disables `MSTM_CTRL`, and frees every pipeline.
+    /// `CLEAR_PAYLOAD_ID_TABLE`, fires ACT if transcoder active, disables `MSTM_CTRL`, and frees every pipeline.
     pub fn on_unplug(&mut self, m: &mut impl Mmio) {
         if self.mode == PortMode::Mst {
             for idx in 0..MAX_MST_STREAMS {
@@ -1138,11 +1165,15 @@ impl MstPortStateMachine {
             }
             let _ = clear_payload_id_table(m, self.port, self.next_seq());
             let _ = self.vcpi.clear_all(m, self.port);
+            if let Some(trans) = self.master_trans {
+                let _ = send_act(m, trans, 64);
+            }
             let _ = set_mst_ctrl(m, self.port, false);
         } else {
             self.vcpi.slots = [0; TOTAL_VC_SLOTS];
             self.vcpi.entries = [VcpiEntry::EMPTY; MAX_MST_STREAMS];
         }
+        self.master_trans = None;
         self.allocated_pipes = [false; regs::PIPES as usize];
         self.mode = PortMode::Disconnected;
     }

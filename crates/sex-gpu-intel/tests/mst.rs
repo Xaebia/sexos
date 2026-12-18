@@ -2,20 +2,56 @@
 //! Host tests for Intel DisplayPort 1.4/2.1 MST Hub, Sideband Messaging,
 //! VCPI Slot Allocator, ACT trigger, and 25x Hot-Plug Soak (zero leaks).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use sex_gpu_intel::mst::{
     self, dpcd, clear_payload_id_table, decode_sideband_packet,
     dp_msg_data_crc8, dp_msg_header_crc4, encode_sideband_packet, enum_path_resources,
     link_address, pbn_for_mode, poll_connection_status_notify, read_mst_cap,
     remote_i2c_read_edid, required_vc_slots, send_act, set_mst_ctrl, MstPortStateMachine,
-    MstRad, PortMode, ReqId,
+    MstRad, PeerDeviceType, PortMode, ReqId,
 };
 use sex_gpu_intel::regs::*;
 use sex_gpu_intel::{aux, modeset, Error, Mmio};
 
+fn make_edid(pixel_khz: u32, h: u16, v: u16, ext_blocks: u8) -> [u8; 256] {
+    let mut e = [0u8; 256];
+    e[0..8].copy_from_slice(&[0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]);
+    let clk10 = (pixel_khz / 10) as u16;
+    e[54..56].copy_from_slice(&clk10.to_le_bytes());
+    let h_blank = 160u16;
+    let v_blank = 45u16;
+    e[56] = (h & 0xFF) as u8;
+    e[57] = (h_blank & 0xFF) as u8;
+    e[58] = (((h >> 8) & 0x0F) << 4 | ((h_blank >> 8) & 0x0F)) as u8;
+    e[59] = (v & 0xFF) as u8;
+    e[60] = (v_blank & 0xFF) as u8;
+    e[61] = (((v >> 8) & 0x0F) << 4 | ((v_blank >> 8) & 0x0F)) as u8;
+    e[126] = ext_blocks;
+    e[127] = 0u8.wrapping_sub(e[0..127].iter().fold(0u8, |a, &b| a.wrapping_add(b)));
+    if ext_blocks > 0 {
+        e[128] = 0x02;
+        e[255] = 0u8.wrapping_sub(e[128..255].iter().fold(0u8, |a, &b| a.wrapping_add(b)));
+    }
+    e
+}
+
+fn encode_chunk(sot: bool, eot: bool, body: &[u8]) -> Vec<u8> {
+    let mut pkt = vec![0u8; 4 + body.len()];
+    pkt[0] = 0x10; // LCT=1, LCR=0
+    pkt[1] = ((body.len() + 1) as u8) & 0x3F;
+    let seq = ((sot as u8) << 7) | ((eot as u8) << 6);
+    pkt[2] = seq;
+    let crc4 = dp_msg_header_crc4(&pkt[..3], 5);
+    pkt[2] = seq | (crc4 & 0x0F);
+    pkt[3..3 + body.len()].copy_from_slice(body);
+    pkt[3 + body.len()] = dp_msg_data_crc8(body);
+    pkt
+}
+
 struct MstHubSim {
     regs: HashMap<u32, u32>,
     dpcd: [u8; 0x2000],
+    output_ports: Vec<u8>,
     sink_edids: HashMap<u8, [u8; 256]>,
     sink_pbn: HashMap<u8, u16>,
     sink_present: HashMap<u8, bool>,
@@ -24,6 +60,7 @@ struct MstHubSim {
     act_triggers: u32,
     down_req_buf: [u8; 64],
     down_req_written: usize,
+    down_rep_queue: VecDeque<Vec<u8>>,
 }
 
 impl MstHubSim {
@@ -31,6 +68,7 @@ impl MstHubSim {
         let mut s = Self {
             regs: HashMap::new(),
             dpcd: [0u8; 0x2000],
+            output_ports: vec![1, 2],
             sink_edids: HashMap::new(),
             sink_pbn: HashMap::new(),
             sink_present: HashMap::new(),
@@ -39,6 +77,7 @@ impl MstHubSim {
             act_triggers: 0,
             down_req_buf: [0u8; 64],
             down_req_written: 0,
+            down_rep_queue: VecDeque::new(),
         };
         s.dpcd[dpcd::MSTM_CAP as usize] = if mst_capable { dpcd::MST_CAP_BIT } else { 0 };
         s
@@ -64,31 +103,45 @@ impl MstHubSim {
         self.dpcd[dpcd::DEVICE_SERVICE_IRQ_VECTOR as usize] |= dpcd::UP_REQ_MSG_RDY;
     }
 
+    fn stage_next_down_rep(&mut self) {
+        if let Some(pkt) = self.down_rep_queue.pop_front() {
+            self.dpcd[dpcd::DOWN_REP as usize..dpcd::DOWN_REP as usize + pkt.len()].copy_from_slice(&pkt);
+            self.dpcd[dpcd::DEVICE_SERVICE_IRQ_VECTOR as usize] |= dpcd::DOWN_REP_MSG_RDY;
+        }
+    }
+
     fn handle_down_req(&mut self) {
         let mut body = [0u8; 48];
         let pkt = &self.down_req_buf[..self.down_req_written];
         let Ok((req_id, len)) = decode_sideband_packet(pkt, &mut body) else {
             return;
         };
-        let mut reply = [0u8; 48];
+        let mut reply = [0u8; 256];
         let reply_len = match req_id {
             x if x == ReqId::LinkAddress as u8 => {
                 reply[0] = ReqId::LinkAddress as u8;
                 reply[1..17].copy_from_slice(&[0x11; 16]); // branch GUID
                 let mut off = 18usize;
-                // Port 0: input port
+                // Port 0: input port (2 bytes)
                 reply[off] = 0x80 | (1 << 4) | 0;
                 reply[off + 1] = 0xC0;
                 off += 2;
                 let mut count = 1u8;
-                for p in [1u8, 2u8] {
+                let ports = self.output_ports.clone();
+                for p in ports {
                     let present = *self.sink_present.get(&p).unwrap_or(&false);
                     let peer = if present { 3u8 } else { 0u8 };
                     reply[off] = (peer << 4) | (p & 0x0F);
                     reply[off + 1] = if present { 0x40 } else { 0x00 };
-                    reply[off + 2] = 0x14; // DPCD 1.4
-                    reply[off + 3] = 0x10; // 1 SDP stream
-                    off += 4;
+                    off += 2;
+                    if present {
+                        // DP 1.4 Table 2-151: inline 16B Peer GUID present when !input && peer!=0 && ddps==1.
+                        reply[off..off + 16].copy_from_slice(&[0xA0 + p; 16]);
+                        off += 16;
+                    }
+                    reply[off] = 0x14; // DPCD 1.4
+                    reply[off + 1] = 0x10; // 1 SDP stream
+                    off += 2;
                     count += 1;
                 }
                 reply[17] = count;
@@ -139,10 +192,12 @@ impl MstHubSim {
             }
         };
 
-        let mut rpkt = [0u8; 64];
-        let rn = encode_sideband_packet(MstRad::ROOT, false, false, 0, &reply[..reply_len], &mut rpkt).unwrap();
-        self.dpcd[dpcd::DOWN_REP as usize..dpcd::DOWN_REP as usize + rn].copy_from_slice(&rpkt[..rn]);
-        self.dpcd[dpcd::DEVICE_SERVICE_IRQ_VECTOR as usize] |= dpcd::DOWN_REP_MSG_RDY;
+        self.down_rep_queue.clear();
+        let chunks: Vec<&[u8]> = reply[..reply_len].chunks(48).collect();
+        for (i, ch) in chunks.iter().enumerate() {
+            self.down_rep_queue.push_back(encode_chunk(i == 0, i + 1 == chunks.len(), ch));
+        }
+        self.stage_next_down_rep();
         self.down_req_written = 0;
     }
 
@@ -162,6 +217,9 @@ impl MstHubSim {
                 let data = &msg[4..4 + len];
                 if addr == dpcd::DEVICE_SERVICE_IRQ_VECTOR as usize {
                     self.dpcd[addr] &= !data[0];
+                    if (data[0] & dpcd::DOWN_REP_MSG_RDY) != 0 {
+                        self.stage_next_down_rep();
+                    }
                 } else {
                     self.dpcd[addr..addr + len].copy_from_slice(data);
                     if addr == dpcd::PAYLOAD_ALLOCATE_SET as usize && len == 3 {
@@ -263,12 +321,13 @@ fn mst_probe_edid_vcpi_act_and_partial_unplug() {
     assert_eq!(sm.mode, PortMode::Mst);
     assert_eq!(sm.vcpi.active_count(), 2);
     assert_eq!(sm.orphaned_pipes(), 0);
+    assert_eq!(sim.act_triggers, 1, "on_plug must trigger runtime DP_TP_CTL ACT");
     let pbn = pbn_for_mode(148_500, 24);
     let expected_slots = required_vc_slots(pbn, 540_000, 4).unwrap();
     assert_eq!(sm.vcpi.used_slots(), expected_slots * 2);
 
     send_act(&mut sim, 1, 16).unwrap();
-    assert_eq!(sim.act_triggers, 1);
+    assert_eq!(sim.act_triggers, 2);
 
     // Partial downstream unplug on port 1 via CONNECTION_STATUS_NOTIFY
     sim.detach_sink(1);
@@ -277,17 +336,51 @@ fn mst_probe_edid_vcpi_act_and_partial_unplug() {
     assert!(!csn.ddps);
     let freed_pipe = sm.on_sink_unplug(&mut sim, csn.port_number).unwrap();
     assert_eq!(freed_pipe, Some(1));
+    assert_eq!(sim.act_triggers, 3, "on_sink_unplug must trigger runtime DP_TP_CTL ACT");
     assert_eq!(sm.vcpi.active_count(), 1);
     assert_eq!(sm.vcpi.used_slots(), expected_slots);
     assert_eq!(sm.orphaned_pipes(), 0);
 
     // Unplug root MST hub -> zero leaked allocations & zero orphaned pipelines
     sm.on_unplug(&mut sim);
+    assert_eq!(sim.act_triggers, 4, "on_unplug must trigger runtime DP_TP_CTL ACT");
     assert_eq!(sm.mode, PortMode::Disconnected);
     assert_eq!(sm.vcpi.active_count(), 0);
     assert_eq!(sm.vcpi.used_slots(), 0);
     assert_eq!(sm.orphaned_pipes(), 0);
     assert!(sim.allocated_payloads.is_empty());
+}
+
+#[test]
+fn four_port_hub_peer_guid_and_multipacket_edid_dotclock() {
+    let mut sim = MstHubSim::new(true);
+    sim.output_ports = vec![1, 2, 3, 4];
+    // Ports 1 and 3 connected with distinct EDID pixel clocks; ports 2 and 4 unconnected (ddps=0, no Peer GUID).
+    let edid_1440p = make_edid(241_500, 2560, 1440, 0);
+    let edid_1080p = make_edid(148_500, 1920, 1080, 0);
+    sim.attach_sink(1, 2500, edid_1440p);
+    sim.attach_sink(3, 2500, edid_1080p);
+
+    // LINK_ADDRESS is 18 + 2 + 20 + 4 + 20 + 4 = 68 bytes (>48B), requiring SOT/EOT multi-packet reassembly.
+    let la = link_address(&mut sim, 3, MstRad::ROOT, 0).unwrap();
+    assert_eq!(la.port_count, 5);
+    assert!(la.ports[0].input_port);
+    assert!(la.ports[1].ddps && la.ports[1].peer_device_type == PeerDeviceType::SstSink);
+    assert!(!la.ports[2].ddps && la.ports[2].peer_device_type == PeerDeviceType::None);
+    assert!(la.ports[3].ddps && la.ports[3].peer_device_type == PeerDeviceType::SstSink);
+    assert!(!la.ports[4].ddps && la.ports[4].peer_device_type == PeerDeviceType::None);
+
+    let mut sm = MstPortStateMachine::new(3);
+    // Fallback pixel_khz = 74_250 MUST NOT override real EDID pixel clocks (241_500 / 148_500).
+    let lit = sm.on_plug(&mut sim, 540_000, 4, &[1, 2, 3], 74_250).unwrap();
+    assert_eq!(lit, 2);
+    assert_eq!(sim.act_triggers, 1);
+    let slots_1440p = required_vc_slots(pbn_for_mode(241_500, 24), 540_000, 4).unwrap();
+    let slots_1080p = required_vc_slots(pbn_for_mode(148_500, 24), 540_000, 4).unwrap();
+    assert_eq!(sm.vcpi.used_slots(), slots_1440p + slots_1080p);
+    sm.on_unplug(&mut sim);
+    assert_eq!(sim.act_triggers, 2);
+    assert_eq!(sm.vcpi.used_slots(), 0);
 }
 
 #[test]

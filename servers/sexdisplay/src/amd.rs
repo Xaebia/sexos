@@ -229,6 +229,21 @@ fn read_sink_edid(bar: &mut Bar, p: &vbios::Path, edid: &mut [u8; EDID_BYTES]) -
     }
 }
 
+fn read_dp_link_caps(bar: &mut Bar, ch: u32) -> (u32, u8) {
+    let mut caps = [0u8; 4];
+    if aux::dpcd_read(bar, ch, 0, &mut caps).is_ok() {
+        let rate_khz = if caps[1] != 0 {
+            (caps[1] as u32 * 27_000).clamp(162_000, 810_000)
+        } else {
+            540_000
+        };
+        let lanes = (caps[2] & 0x1F).clamp(1, 4);
+        (rate_khz, lanes)
+    } else {
+        (540_000, 4)
+    }
+}
+
 /// Called about once a second: report connectors plugged or unplugged since (including DP-MST hubs).
 pub fn poll_hotplug() -> [Option<HotplugEvent>; 4] {
     let mut events = [None; 4];
@@ -280,8 +295,11 @@ pub fn poll_hotplug() -> [Option<HotplugEvent>; 4] {
                 if let Some(ch) = p.ddc.map(|d| d as u32) {
                     let dig = p.transmitter.unwrap_or(1) as u32;
                     let sm = mst_ch[i].get_or_insert_with(|| mst::MstChannelStateMachine::new(ch, dig));
-                    let mst_sinks = sm.on_plug(&mut bar, 540_000, 4, &[1, 2, 3], 148_500).unwrap_or(0);
+                    let (link_khz, link_lanes) = read_dp_link_caps(&mut bar, ch);
+                    let mst_sinks = sm.on_plug(&mut bar, link_khz, link_lanes, &[1, 2, 3], 148_500).unwrap_or(0);
                     if sm.mode == mst::PortMode::Mst && mst_sinks > 0 {
+                        // Note: VCPI topology tracks up to MAX_MST_STREAMS (4) MST sinks,
+                        // while MODESET currently attaches one External hardware scanout slot.
                         sex_pdx::serial_record!("[display.amd.mst] index={} aux={} mst=1 sinks={} used_slots={} orphaned={}",
                             i, ch, mst_sinks, sm.vcpi.used_slots(), sm.orphaned_pipes());
                         let mut entries = [mst::VcpiEntry::EMPTY; mst::MAX_MST_STREAMS];

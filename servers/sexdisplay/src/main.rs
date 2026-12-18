@@ -217,7 +217,7 @@ unsafe fn topology_ensure_primary() {
     if TOPOLOGY.get(0).is_some() { return; }
     let w = FB_W.max(1);
     let h = FB_H.max(1);
-    let scale = monitors::ScalePct::from_pct_nearest(chrome_metrics().scale().max(1) as u16 * 100);
+    let scale = monitors::ScalePct::from_pct_nearest(sex_pdx::desktop_style::ui_scale_pct());
     let hz_val = (*core::ptr::addr_of!(PACER)).refresh_hz().max(60) as u16;
     let hz = monitors::RefreshRate::from_hz_nearest(hz_val);
     let _ = TOPOLOGY.connect(0, w, h, scale, hz, None);
@@ -289,16 +289,13 @@ unsafe fn topology_apply_amd(ev: amd::HotplugEvent) -> bool {
 }
 
 unsafe fn topology_pointer_coords(x: i32, y: i32) -> (i32, i32, u32, usize, usize) {
-    let (cx, cy) = if TOPOLOGY.count() > 0 { TOPOLOGY.clamp_pointer(x, y) } else { (x, y) };
-    let (mon_id, px, py) = if TOPOLOGY.count() > 0 {
-        TOPOLOGY.monitor_at(cx, cy)
-            .and_then(|id| TOPOLOGY.get(id).map(|m| (id, m.to_physical_point(cx, cy))))
-            .map(|(id, (px, py))| (id, px, py))
-            .unwrap_or((0, cx, cy))
+    if TOPOLOGY.active_count() > 0 {
+        let (cx, cy) = TOPOLOGY.clamp_physical_pointer(x, y);
+        let (mon_id, lx, ly) = TOPOLOGY.local_physical_cursor(cx, cy);
+        (cx, cy, mon_id, lx, ly)
     } else {
-        (0, cx, cy)
-    };
-    (cx, cy, mon_id, px.max(0) as usize, py.max(0) as usize)
+        (x, y, 0, x.max(0) as usize, y.max(0) as usize)
+    }
 }
 
 unsafe fn topology_secondary_mirror() -> bool {
@@ -7162,10 +7159,12 @@ pub extern "C" fn _start() -> ! {
                     let _ = sex_pdx::pdx_reply(msg.caller_pd, outcome.status);
                 }
                 sex_pdx::display_monitors::OP_MONITOR_ARRANGE => {
-                    let allowed = msg.caller_pd == sex_pdx::uiir::SHELL_PD
-                        || app_catalog::is_spindle(msg.caller_pd)
-                        || app_catalog::by_target(msg.caller_pd)
-                            .is_some_and(|r| r.app == app_catalog::App::Program);
+                    let allowed = sex_pdx::display_monitors::monitor_arrange_caller_allowed(
+                        msg.caller_pd,
+                        app_catalog::is_spindle(msg.caller_pd),
+                        app_catalog::by_target(msg.caller_pd)
+                            .is_some_and(|r| r.app == app_catalog::App::Program),
+                    );
                     if !allowed {
                         let _ = sex_pdx::pdx_reply(msg.caller_pd, 1);
                         continue;
@@ -7177,6 +7176,9 @@ pub extern "C" fn _start() -> ! {
                     let scale_pct = ((msg.arg1 >> 40) & 0xffff) as u16;
                     let align_offset = msg.arg2 as i32;
                     let ok = unsafe {
+                        if raw_id == 0 && kind == 6 {
+                            topology_ensure_primary();
+                        }
                         let id = if raw_id == u32::MAX {
                             TOPOLOGY.iter().find(|m| m.id != 0).map_or(0, |m| m.id)
                         } else {
@@ -7195,13 +7197,30 @@ pub extern "C" fn _start() -> ! {
                         } else if kind == 5 {
                             TOPOLOGY.set_primary(id).is_ok()
                         } else if kind == 6 {
-                            TOPOLOGY.get(id).is_some()
+                            scale_pct >= 100 && TOPOLOGY.get(id).is_some()
                         } else {
                             false
                         };
                         let scale_ok = if scale_pct >= 100 {
-                            TOPOLOGY.set_scale(id, monitors::ScalePct::from_pct_nearest(scale_pct)).is_ok()
-                        } else { true };
+                            let target_pct = if id == 0 || TOPOLOGY.primary_id() == Some(id) {
+                                sex_pdx::desktop_style::chrome::fit_scale_pct(FB_W, scale_pct, silkbar_model::MIN_CHROME_WIDTH)
+                            } else {
+                                scale_pct
+                            };
+                            let applied = TOPOLOGY.set_scale(id, monitors::ScalePct::from_pct_nearest(target_pct)).is_ok();
+                            if applied && (id == 0 || TOPOLOGY.primary_id() == Some(id)) {
+                                sex_pdx::desktop_style::set_ui_scale_pct(target_pct);
+                                FRAME_GROUPS.set_scale_pct(target_pct);
+                                FRAME_GROUPS.fit_children(&mut SURFACES);
+                                reflow_bar(&mut bar, FB_W as usize);
+                                for slot in SURFACES.iter_mut().filter(|s| s.active) {
+                                    recompute_text_lines(slot);
+                                }
+                            }
+                            applied
+                        } else {
+                            kind != 6
+                        };
                         if res && scale_ok {
                             let is_mirror = topology_secondary_mirror();
                             if let Some(gpu) = (*core::ptr::addr_of_mut!(INTEL)).as_mut() {
@@ -7238,11 +7257,7 @@ pub extern "C" fn _start() -> ! {
                     let _ = sex_pdx::pdx_reply(msg.caller_pd, packed);
                 }
                 sex_pdx::display_monitors::OP_LID_STATE => {
-                    let allowed = msg.caller_pd == sex_pdx::uiir::SHELL_PD
-                        || app_catalog::is_spindle(msg.caller_pd)
-                        || app_catalog::by_target(msg.caller_pd)
-                            .is_some_and(|r| r.app == app_catalog::App::Program);
-                    if !allowed {
+                    if !sex_pdx::display_monitors::lid_state_caller_allowed(msg.caller_pd) {
                         let _ = sex_pdx::pdx_reply(msg.caller_pd, 0);
                         continue;
                     }

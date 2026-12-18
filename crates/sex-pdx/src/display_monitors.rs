@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 //! Multi-monitor layout query and arrangement PDX protocol (`SexDisplay` <-> `Settings`/`Spindle`/`Shell`).
 //!
-//! Uses collision-free opcodes `0x350..=0x351` (moved off `0x307` which collided with
+//! Uses collision-free opcodes `0x350..=0x352` (moved off `0x307` which collided with
 //! `app_permissions::OP` and `ruffle::OP_RUFFLE_EVENT`).
+
+/// BOOT PD IDs authorized for display topology / lid control.
+pub const SHELL_PD: u32 = 3;
+pub const ACPI_SERVICE_PD: u32 = 50;
 
 /// Client -> `SLOT_DISPLAY`: arrange or scale a monitor.
 /// - `arg0`: `monitor_id` (`0` = primary panel, `0x100+port` = Intel secondary, `0x200+idx` = AMD secondary)
@@ -74,6 +78,25 @@ pub const fn encode_arrange_arg1(kind: Arrangement, anchor: u32, scale_pct: u16)
     (kind as u64) | ((anchor as u64) << 8) | ((scale_pct as u64) << 40)
 }
 
+/// Pure caller authorization for `OP_LID_STATE` (`0x352`): ONLY `Shell` (`SHELL_PD = 3`)
+/// or `sexacpi` (`ACPI_SERVICE_PD = 50`) may park/unpark the internal panel. Arbitrary
+/// user apps and unprivileged services are strictly denied.
+#[inline]
+pub const fn lid_state_caller_allowed(caller_pd: u32) -> bool {
+    caller_pd == SHELL_PD || caller_pd == ACPI_SERVICE_PD
+}
+
+/// Pure caller authorization for `OP_MONITOR_ARRANGE` (`0x350`): `Shell`, `Spindle`,
+/// or `Settings` (`App::Program`) are permitted; arbitrary domains are denied.
+#[inline]
+pub const fn monitor_arrange_caller_allowed(
+    caller_pd: u32,
+    is_spindle: bool,
+    is_program_app: bool,
+) -> bool {
+    caller_pd == SHELL_PD || is_spindle || is_program_app
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 fn display_call_sync(opcode: u64, arg0: u64, arg1: u64, arg2: u64) -> Option<u64> {
     let deadline = crate::get_ticks().saturating_add(300);
@@ -135,5 +158,24 @@ mod tests {
         assert_eq!((arg1 & 0xFF) as u8, Arrangement::RightOf as u8);
         assert_eq!(((arg1 >> 8) & 0xFFFF_FFFF) as u32, 0);
         assert_eq!(((arg1 >> 40) & 0xFFFF) as u16, 125);
+        assert_eq!(Arrangement::from_u8(6), Some(Arrangement::SetScale));
+    }
+
+    #[test]
+    fn lid_state_and_monitor_arrange_caller_checks() {
+        // OP_LID_STATE: only SHELL_PD (3) and ACPI_SERVICE_PD (50) allowed.
+        assert!(lid_state_caller_allowed(SHELL_PD));
+        assert!(lid_state_caller_allowed(ACPI_SERVICE_PD));
+        assert!(!lid_state_caller_allowed(0));
+        assert!(!lid_state_caller_allowed(12)); // Spindle
+        assert!(!lid_state_caller_allowed(41)); // App::Program
+        assert!(!lid_state_caller_allowed(999));
+
+        // OP_MONITOR_ARRANGE: Shell, Spindle, or Settings (App::Program).
+        assert!(monitor_arrange_caller_allowed(SHELL_PD, false, false));
+        assert!(monitor_arrange_caller_allowed(12, true, false));
+        assert!(monitor_arrange_caller_allowed(41, false, true));
+        assert!(!monitor_arrange_caller_allowed(15, false, false));
+        assert!(!monitor_arrange_caller_allowed(0, false, false));
     }
 }
