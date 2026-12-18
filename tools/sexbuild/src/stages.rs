@@ -12,6 +12,11 @@
 //! On SexOS itself cargo is a stable-channel cargo: there is no `-Z` flag and no
 //! network. The staged sysroot carries the libraries `-Z build-std` would make, so the
 //! line is `cargo build --offline --target <name>`.
+//!
+//! `--sysroot DIR` rehearses that on a build machine: the SexOS line, with the staged
+//! sysroot named (`scripts/selfbuild/stage_program_tree.py` makes one). With a tree
+//! from `stage_whole_tree.py` as the root, it shows before any boot whether the stage
+//! holds everything the build reads.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -109,7 +114,7 @@ pub struct Report {
 }
 
 /// Runs the stages (all of them, or those named in `only`) and prints one line each.
-pub fn run(root: &Path, only: &[String], backend: Option<&str>) -> Result<Report, String> {
+pub fn run(root: &Path, only: &[String], backend: Option<&str>, sysroot: Option<&Path>) -> Result<Report, String> {
     let spec_path = root.join("sexos_build_spec.toml");
     let spec = parse_toml(
         &fs::read_to_string(&spec_path).map_err(|e| format!("[FAIL] read {}: {e}", spec_path.display()))?,
@@ -121,10 +126,21 @@ pub fn run(root: &Path, only: &[String], backend: Option<&str>) -> Result<Report
         .and_then(Value::as_str)
         .ok_or("[FAIL] missing target in spec")?;
     let stages = spec.get("stage").and_then(Value::as_array).ok_or("[FAIL] no stages declared in spec")?;
-    let native = cfg!(target_os = "hermit");
+    let on_sexos = cfg!(target_os = "hermit");
+    let native = on_sexos || sysroot.is_some();
 
     let mut target_folder: PathBuf = root.to_path_buf();
-    if !native && backend == Some("cranelift") {
+    if let Some(sysroot) = sysroot {
+        // The backend's assembler step runs the compiler again without the sysroot
+        // flag, so the staged target descriptions are also offered by folder.
+        target_folder = root.join("target/stages-targets");
+        fs::create_dir_all(&target_folder).map_err(|e| format!("[FAIL] {}: {e}", target_folder.display()))?;
+        for name in ["x86_64-sex", "x86_64-sex-app", "x86_64-sex-std"] {
+            let from = sysroot.join("lib/rustlib").join(name).join("target.json");
+            fs::copy(&from, target_folder.join(format!("{name}.json")))
+                .map_err(|e| format!("[FAIL] copy {}: {e}", from.display()))?;
+        }
+    } else if !native && backend == Some("cranelift") {
         target_folder = root.join("target/stages-targets");
         fs::create_dir_all(&target_folder).map_err(|e| format!("[FAIL] {}: {e}", target_folder.display()))?;
         for name in ["x86_64-sex.json", "x86_64-sex-app.json", "x86_64-sex-std.json"] {
@@ -148,7 +164,15 @@ pub fn run(root: &Path, only: &[String], backend: Option<&str>) -> Result<Report
     let mut report = Report { built: Vec::new(), failed: Vec::new(), seconds: 0.0 };
     let began = Instant::now();
     for line in &lines {
-        let mut envs: Vec<(&str, &str)> = vec![("RUSTFLAGS", line.rustflags.as_str())];
+        let rustflags = match sysroot {
+            Some(sysroot) => format!("--sysroot {} {}", sysroot.display(), line.rustflags),
+            None => line.rustflags.clone(),
+        };
+        let mut envs: Vec<(&str, &str)> = vec![("RUSTFLAGS", rustflags.as_str())];
+        let target_path = target_folder.display().to_string();
+        if sysroot.is_some() {
+            envs.push(("RUST_TARGET_PATH", target_path.as_str()));
+        }
         if backend == Some("cranelift") {
             // crates/sex-libc/build.rs: what it does by itself when the compiler runs on SexOS.
             envs.push(("SEX_LIBC_PLAIN_VA", "1"));

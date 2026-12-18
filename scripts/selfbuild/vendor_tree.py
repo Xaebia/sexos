@@ -35,6 +35,8 @@ from urllib.parse import parse_qs, urlsplit
 
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 INCLUDED = re.compile(r'include(?:_bytes|_str)?!\(\s*"([^"]+)"')
+# `include_str!(concat!("../../schemas/", $file))`: a folder whose files are named elsewhere.
+INCLUDED_FROM = re.compile(r'include(?:_bytes|_str)?!\(\s*concat!\(\s*"([^"]+/)"')
 # What cargo leaves beside an unpacked package and never vendors.
 LEFT_OUT = {".cargo-ok", ".cargo_vcs_info.json", ".gitattributes", ".gitignore", ".git"}
 
@@ -145,7 +147,13 @@ def vendor(manifest: Path, out: Path, work: Path, env: dict) -> tuple[str, dict]
             extra = False
             for code in sorted((target / entry).rglob("*.rs")) if checkout else []:
                 inner = code.relative_to(target / entry).parent
-                for included in INCLUDED.findall(code.read_text(errors="replace")):
+                text = code.read_text(errors="replace")
+                for folder in INCLUDED_FROM.findall(text):
+                    there = Path(os.path.normpath(checkout / inner / folder))
+                    here = Path(os.path.normpath(target / entry / inner / folder))
+                    if there.is_dir() and not there.is_relative_to(checkout) and here.is_relative_to(out):
+                        shutil.copytree(there, here, dirs_exist_ok=True)
+                for included in INCLUDED.findall(text):
                     there = Path(os.path.normpath(checkout / inner / included))
                     here = Path(os.path.normpath(target / entry / inner / included))
                     if there.is_file() and not there.is_relative_to(checkout) and here.is_relative_to(out):

@@ -38,7 +38,7 @@ usage: sexbuild [command] [options]
   (no args) | build [--root DIR]
       Run the complete sealed SexOS image build (replaces scripts/entrypoint_build.sh).
 
-  stages [--root DIR] [--backend cranelift] [stage-id...]
+  stages [--root DIR] [--backend cranelift] [--sysroot DIR] [stage-id...]
       Compile every Rust stage of the image spec (or those named), one cargo run each,
       going on after a failure; prints each stage's time and a count. On SexOS it
       builds offline against the staged sysroot.
@@ -334,12 +334,17 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let mut root = cwd_or_err()?;
             let mut backend: Option<String> = None;
             let mut only: Vec<String> = Vec::new();
+            let mut sysroot: Option<PathBuf> = None;
             let mut i = 1usize;
             while i < args.len() {
                 match args[i].as_str() {
                     "--root" => {
                         i += 1;
                         root = PathBuf::from(args.get(i).ok_or("--root requires a directory")?);
+                    }
+                    "--sysroot" => {
+                        i += 1;
+                        sysroot = Some(PathBuf::from(args.get(i).ok_or("--sysroot requires a directory")?));
                     }
                     "--backend" => {
                         i += 1;
@@ -349,7 +354,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 }
                 i += 1;
             }
-            let report = sexbuild::stages::run(&root, &only, backend.as_deref())?;
+            let report = sexbuild::stages::run(&root, &only, backend.as_deref(), sysroot.as_deref())?;
             Ok(if report.failed.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
         "unpack" => {

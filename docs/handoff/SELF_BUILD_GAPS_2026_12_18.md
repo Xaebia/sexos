@@ -102,3 +102,13 @@ git revisions); `scripts/selfbuild/vendor_tree.py` keeps each source in its own 
 1, 6 and 7 are this lane's and come first: with them the services and programs
 build on SexOS. 3 and 4 are small source changes in other lanes. 2 and 5 decide
 whether the kernel itself can be built before a native LLVM backend exists.
+
+## Whole-tree stage (15:45Z)
+
+`scripts/selfbuild/stage_whole_tree.py` packs the tree and all 1,131 outside packages
+(1.6 GB in 5 tar files). Rehearsed on a build machine with
+`sexbuild stages --sysroot` (the cargo line SexOS runs, no network, empty cargo
+home, Cranelift, wild): 116 of 124 Rust stages build from the stage alone. Left:
+kernel (interrupt handlers), Files (needs the scanned Moan plug-in first), git, pdf,
+spreadeagle, gestalt (`malloc`/`free`/`nearbyint` from the runtime), assuit and moan
+(C code). Ledger: 2026-12-18-whole-tree-stage.md.
