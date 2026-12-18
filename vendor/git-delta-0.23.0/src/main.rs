@@ -352,7 +352,9 @@ mod sexos_diff {
     use crate::subcommands::{SubCmdKind, SubCommand};
 
     pub fn two_files(subcmd: &SubCommand, config: &Config, writer: &mut dyn Write) -> Option<i32> {
-        if subcmd.kind != SubCmdKind::Diff || grep_cli::resolve_binary(std::path::PathBuf::from("diff")).is_ok() {
+        // grep_cli::resolve_binary is Ok for any name off Windows, so it cannot tell
+        // whether a diff program exists; SexOS has none, so always diff here.
+        if subcmd.kind != SubCmdKind::Diff {
             return None;
         }
         let (minus, plus) = (config.minus_file.as_ref()?, config.plus_file.as_ref()?);
