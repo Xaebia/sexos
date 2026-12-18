@@ -33,3 +33,4 @@ pub mod pmc;
 pub mod pmf;
 pub mod sim;
 pub mod smn;
+pub mod wake;

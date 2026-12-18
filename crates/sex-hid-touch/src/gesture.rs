@@ -50,6 +50,10 @@ pub struct Config {
     pub natural_scroll: bool,
     /// Three-finger swipes and pinch to zoom (Tatami: Gestures).
     pub gestures: bool,
+    /// Logical X extent of the surface (for edge palm zone calculation).
+    pub x_max: i32,
+    /// Outer left/right edge zone (in touchpad units) where resting palms are suppressed.
+    pub edge_palm_margin: i32,
 }
 
 /// What the person picked in Tatami (`pointer.*`), the pad's defaults scaled by it.
@@ -72,6 +76,11 @@ impl Tuning {
 impl Config {
     /// The pad's defaults ([`Config::for_extent`]) with the person's tuning.
     pub fn tuned(x_max: i32, t: Tuning) -> Self {
+        Self::tuned_with_extent(x_max, (x_max * 2 / 3).max(64), t)
+    }
+
+    /// The pad's defaults with full `(x_max, y_max)` extent and the person's tuning.
+    pub fn tuned_with_extent(x_max: i32, _y_max: i32, t: Tuning) -> Self {
         let mut c = Self::for_extent(x_max);
         let (speed, scroll) = (t.speed.clamp(1, 20) as i32, t.scroll.clamp(1, 20) as i32);
         c.pointer_q8 = (c.pointer_q8 * speed / 10).max(1);
@@ -88,7 +97,8 @@ impl Config {
     /// times as far.
     pub fn for_extent(x_max: i32) -> Self {
         let w = x_max.max(64);
-        Self { pointer_q8: (2800 * 256 / w).max(1), scroll_step: (w / 40).max(1), tap_ms: 180, tap_slop: (w / 60).max(1), swipe_distance: w / 5, pinch_percent: 25, accel_units: (w / 60).max(1), tap: true, natural_scroll: true, gestures: true }
+        let edge_palm_margin = if w >= 500 { w / 20 } else { 0 };
+        Self { pointer_q8: (2800 * 256 / w).max(1), scroll_step: (w / 40).max(1), tap_ms: 180, tap_slop: (w / 60).max(1), swipe_distance: w / 5, pinch_percent: 25, accel_units: (w / 60).max(1), tap: true, natural_scroll: true, gestures: true, x_max: w, edge_palm_margin }
     }
 }
 
@@ -118,6 +128,12 @@ pub struct Recognizer {
     /// Sub-pixel pointer remainder (q8).
     rem: (i32, i32),
     button: Option<u8>,
+    /// Contact IDs (`1 << (id & 31)`) sticky-rejected due to Confidence=0 or oversized palm.
+    palm_ids: u32,
+    /// Contact IDs (`1 << (id & 31)`) held as edge-zone resting palms until they move inward.
+    edge_palm_ids: u32,
+    /// Total contacts suppressed by palm rejection (for telemetry).
+    pub rejected_palms: u64,
 }
 
 const COORD_LIMIT: i32 = 1 << 20;
@@ -173,7 +189,59 @@ impl Recognizer {
             swipe_vel_q12: 0,
             rem: (0, 0),
             button: None,
+            palm_ids: 0,
+            edge_palm_ids: 0,
+            rejected_palms: 0,
         }
+    }
+
+    fn is_in_edge_zone(&self, x: i32) -> bool {
+        let m = self.config.edge_palm_margin;
+        m > 0 && (x < m || x > self.config.x_max - m)
+    }
+
+    fn filter_palms(&mut self, frame: &Frame, out: &mut [Contact; 5]) -> usize {
+        self.palm_ids |= frame.palm_mask;
+        let mut raw_down = [Contact::default(); 5];
+        let raw_n = down(frame, &mut raw_down);
+        if raw_n == 0 && !frame.any_palm() {
+            self.palm_ids = 0;
+            self.edge_palm_ids = 0;
+            return 0;
+        }
+        // Clear edge-palm hold for contacts that moved clearly inward out of the edge margin.
+        let inner_escape = self.config.edge_palm_margin + self.config.tap_slop;
+        for c in &raw_down[..raw_n] {
+            let bit = 1u32 << (c.id & 31);
+            if self.edge_palm_ids & bit != 0 && self.config.edge_palm_margin > 0
+                && c.x >= inner_escape && c.x <= self.config.x_max - inner_escape
+            {
+                self.edge_palm_ids &= !bit;
+            }
+        }
+        // A new contact landing in the outer edge zone while another contact is already active
+        // (or when `palm_ids` is active) is flagged as an edge resting palm.
+        let prev_active = self.last.as_ref().is_some_and(|l| l.fingers() > 0);
+        for c in &raw_down[..raw_n] {
+            let bit = 1u32 << (c.id & 31);
+            let was_seen = self.last.as_ref().is_some_and(|l| l.down().any(|p| p.id == c.id));
+            if !was_seen && self.is_in_edge_zone(c.x) && (prev_active || raw_n > 1 || self.palm_ids != 0) {
+                self.edge_palm_ids |= bit;
+            }
+        }
+        let mut n = 0;
+        for c in raw_down[..raw_n].iter().copied() {
+            let bit = 1u32 << (c.id & 31);
+            if (self.palm_ids | self.edge_palm_ids) & bit != 0 {
+                self.rejected_palms += 1;
+                continue;
+            }
+            if n < out.len() {
+                out[n] = c;
+                n += 1;
+            }
+        }
+        n
     }
 
     fn finish_swipe(&mut self, now_ms: u64, emit: &mut impl FnMut(Event)) {
@@ -192,12 +260,20 @@ impl Recognizer {
 
     pub fn feed(&mut self, frame: &Frame, now_ms: u64, mut emit: impl FnMut(Event)) {
         let mut cur = [Contact::default(); 5];
-        let n = down(frame, &mut cur);
+        let n = self.filter_palms(frame, &mut cur);
         let cur = &cur[..n];
 
-        // Clickpad button.
+        // Clickpad button: suppress accidental physical press when only palms are on the pad.
         match (frame.button, self.button) {
-            (true, None) => { let b = if n >= 2 { 2 } else { 1 }; self.button = Some(b); emit(Event::Button(b, true)); }
+            (true, None) => {
+                if n > 0 || !frame.any_palm() {
+                    let b = if n >= 2 { 2 } else { 1 };
+                    self.button = Some(b);
+                    emit(Event::Button(b, true));
+                } else {
+                    self.rejected_palms += 1;
+                }
+            }
             (false, Some(b)) => { self.button = None; emit(Event::Button(b, false)); }
             _ => {}
         }
@@ -223,7 +299,7 @@ impl Recognizer {
                 }
             }
             self.reset_touch();
-            self.last = Some(*frame);
+            self.last = None;
             return;
         }
         if self.started_ms.is_none() { self.started_ms = Some(now_ms); }
@@ -279,7 +355,9 @@ impl Recognizer {
                 }
             }
         }
-        self.last = Some(*frame);
+        let mut clean = Frame { button: frame.button, palm_mask: frame.palm_mask, count: n, ..Default::default() };
+        clean.contacts[..n].copy_from_slice(cur);
+        self.last = Some(clean);
     }
 
     fn pointer(&mut self, dx: i32, dy: i32, emit: &mut impl FnMut(Event)) {

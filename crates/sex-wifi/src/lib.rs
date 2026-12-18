@@ -43,3 +43,4 @@ pub mod ucode;
 pub mod wpa3_sae;
 pub mod rtw_agg;
 pub mod rtw_sta;
+pub mod pcie_ids;

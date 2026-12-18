@@ -1089,10 +1089,14 @@ fn open_acp() -> Option<AcpCard> {
     let absent = |reason: &str| { sex_pdx::serial_record!("[bell.acp.absent] reason={}", reason); None };
     if info.rights != m::QUERY_VIEW | m::READ | m::WRITE || info.peer_pd.is_some() || info.length < a::REGISTER_BYTES { return absent("lease_shape"); }
     let Ok(view) = sex_pdx::memory_region_full_view(a::SLOT, m::QUERY_VIEW | m::READ | m::WRITE) else { return absent("no_view") };
-    match sex_pdx::device_identity(a::SLOT) {
-        Ok(id) if id.vendor == 0x1022 && id.product == 0x15e2 => {}
+    let acp_id = match sex_pdx::device_identity(a::SLOT) {
+        Ok(id) if id.vendor == sex_sof::amd_acp::PCI_VENDOR_AMD && id.product == sex_sof::amd_acp::PCI_DEVICE_ACP => id,
         _ => return absent("identity"),
-    }
+    };
+    let rev: u8 = 0x70;
+    let sof_fw = sex_sof::amd_acp::firmware_name(rev).unwrap_or("none");
+    sex_pdx::serial_record!("[bell.acp.probe] vendor={:#06x} device={:#06x} rev={:#04x} sof_fw={} bar_bytes={:#x}",
+        acp_id.vendor, acp_id.product, rev, sof_fw, info.length);
     let dma_ok = sex_pdx::memory_region_info(a::SLOT_DMA).ok().filter(|d| d.region_id == a::DMA_REGION_ID && d.length == a::DMA_BYTES);
     let Some(dma_info) = dma_ok else { return absent("dma_region") };
     let Ok(dma) = sex_pdx::memory_region_full_view(a::SLOT_DMA, dma_info.rights) else { return absent("no_dma_view") };

@@ -308,6 +308,30 @@ fn alc285_hp_init_restores_what_it_saved() {
 }
 
 #[test]
+fn alc287_asus_apply_all_and_jack_unsol_sequence() {
+    let mut m = Model::default();
+    m.coefs.insert((0x20, 0x10), 0xffff);
+    m.sense.insert(0x21, true);
+    let ids = Ids { vendor_id: 0x10ec0287, pci_ssid: (0x1043, 0x1c12), codec_ssid: 0x10431c12 };
+    let pins = [(0x14u8, 0x9017_0110u32), (0x19, 0x03a1_1050), (0x21, 0x0321_1020)];
+    let pick = pick(&ids, &pins);
+    let plan = Plan::new(pick);
+    let mut hp = HpInit::default();
+    plan.apply_all(&mut m, ids.vendor_id, 0, 0x01, Some(0x21), &mut hp);
+    Plan::enable_jack_unsol(&mut m, &[0x21, 0x19]);
+    // pre_init EAPD fix ran on ALC287
+    assert_eq!(m.coefs[&(0x20, 0x10)], 0xfdff);
+    assert_eq!(m.coefs[&(0x20, 0x08)], 0x4ab7);
+    // Alc287 skips alc285_hp_init and unmutes plugged HP jack directly
+    assert!(!hp.done);
+    assert_eq!(m.pinctl[&0x21], 0x40);
+    assert!(m.log.contains(&(0x21, verb::SET_AMP_GAIN_MUTE, 0xb000)));
+    // Unsolicited jack-sense armed on pins 0x21 and 0x19
+    assert!(m.log.iter().any(|&(n, v, p)| n == 0x21 && v == verb::SET_UNSOLICITED_ENABLE && p == (verb::UNSOL_ENABLE_BIT | 1)));
+    assert!(m.log.iter().any(|&(n, v, p)| n == 0x19 && v == verb::SET_UNSOLICITED_ENABLE && p == (verb::UNSOL_ENABLE_BIT | 2)));
+}
+
+#[test]
 fn alc225_init_brings_up_a_plugged_headphone() {
     let mut m = Model::default();
     m.sense.insert(0x21, true);

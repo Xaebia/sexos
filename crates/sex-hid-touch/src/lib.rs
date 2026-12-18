@@ -13,6 +13,7 @@
 //! The bus driver (the DesignWare I2C controller) feeds bytes in; pointer events come out.
 #![cfg_attr(not(test), no_std)]
 
+pub mod acpi_hid;
 pub mod descriptor;
 pub mod gesture;
 pub mod i2c_hid;

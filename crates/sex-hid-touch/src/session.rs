@@ -10,7 +10,7 @@
 //! bytes are dropped.
 use crate::descriptor::{self, Layout};
 use crate::i2c_hid::{self as hid, HidDescriptor};
-use crate::touch::{self, Frame, MouseReport};
+use crate::touch::{self, Frame, FrameAssembler, MouseReport};
 
 /// The bus side: one device address on one controller. `write` first, a repeated start,
 /// then `read`; either may be empty. False when the transfer failed.
@@ -56,6 +56,7 @@ pub struct Touchpad {
     /// Whether the Input Mode feature was written (false: the pad has none and is
     /// already in touchpad mode, or only emulates a mouse).
     pub touch_mode: bool,
+    assembler: FrameAssembler,
     last: [u8; MAX_INPUT],
     last_len: usize,
     pub reports: u64,
@@ -120,7 +121,7 @@ impl Touchpad {
             }
         }
         let extent = touch::extent(&layout);
-        Ok(Self { hid: d, layout, extent, touch_mode, last: [0; MAX_INPUT], last_len: 0, reports: 0, repeats: 0, last_empty: false })
+        Ok(Self { hid: d, layout, extent, touch_mode, assembler: FrameAssembler::new(), last: [0; MAX_INPUT], last_len: 0, reports: 0, repeats: 0, last_empty: false })
     }
 
     /// Bytes one input read takes.
@@ -144,7 +145,7 @@ impl Touchpad {
         }
         self.last[..payload.len()].copy_from_slice(payload);
         self.last_len = payload.len();
-        let frame = touch::decode(&self.layout, payload);
+        let frame = self.assembler.push(&self.layout, payload);
         if frame.is_some() { self.reports += 1; }
         Ok(frame.map(Report::Touch))
     }

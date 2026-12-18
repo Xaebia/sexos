@@ -18,7 +18,7 @@ use acpi::aml::object::{Object, WrappedObject};
 use alloc::string::String;
 use alloc::vec::Vec;
 use sex_amd_pm::lps0::{self, Masks, Step};
-use sex_amd_pm::{mailbox, pmc, pmf, smn};
+use sex_amd_pm::{mailbox, pmc, pmf, smn, wake};
 use sex_laptop::profile::Profile;
 use sex_pdx::power as w;
 use sex_pdx::serial_println;
@@ -99,6 +99,33 @@ fn query(aml: &Aml, dev: &AmlName, uuid: &[u8; 16]) -> Option<Vec<u8>> {
     }
 }
 
+fn collect_wake_gpes(aml: &Aml, all: &[AmlName]) -> wake::WakePlan {
+    let mut plan = wake::WakePlan::empty();
+    for path in all {
+        let Some(pkg) = bounded(|| eval(aml, path, "_PRW", Vec::new())) else { continue };
+        let Object::Package(ref elems) = *pkg else { continue };
+        if elems.len() < 2 {
+            continue;
+        }
+        let gpe_bit = match &*elems[0] {
+            Object::Integer(v) => Some(*v),
+            Object::Package(inner) => inner.get(1).and_then(|o| match &**o {
+                Object::Integer(v) => Some(*v),
+                _ => None,
+            }),
+            _ => None,
+        };
+        let deepest = match &*elems[1] {
+            Object::Integer(v) => *v,
+            _ => continue,
+        };
+        if let Some(g) = wake::parse_prw(gpe_bit, deepest) {
+            plan.add(g);
+        }
+    }
+    plan
+}
+
 pub struct Amd {
     /// The PMC, when Linux's driver would run: a known root, a PMC ACPI device, the LPS0
     /// device attached, and the mailbox page reachable.
@@ -106,6 +133,7 @@ pub struct Amd {
     page: Option<Page>,
     /// The LPS0 device and its masks, chosen once at start as Linux's scan handler does.
     lps0: Option<(AmlName, Masks)>,
+    wake_plan: wake::WakePlan,
     /// PMF: device, mailbox, `APMF(0)` and the slider table.
     pmf_dev: Option<AmlName>,
     pmf_mailbox: Option<mailbox::Layout>,
@@ -157,6 +185,8 @@ impl Amd {
             if pmc.is_some() { "on" } else { "off" });
         let atif_caps = atif(aml, all);
         let sdw_disco = sdw_disco(aml, all);
+        let wake_plan = collect_wake_gpes(aml, all);
+        serial_println!("[sexacpi.amd.wake] prw_gpes={}", wake_plan.len());
         // For the log only (Linux asks when its sysfs files are read).
         if let (Some(p), Some(mut page)) = (pmc.as_mut(), page) {
             match p.get_version(&mut page) {
@@ -165,7 +195,7 @@ impl Amd {
             }
         }
 
-        let mut a = Self { pmc, page, lps0, pmf_dev: None, pmf_mailbox: None, apmf: pmf::Interface::default(), table: None,
+        let mut a = Self { pmc, page, lps0, wake_plan, pmf_dev: None, pmf_mailbox: None, apmf: pmf::Interface::default(), table: None,
             apts: None, atif_caps, sdw_disco, atif_sent: atif_caps.is_none(), sdw_sent: sdw_disco.is_none(),
             profile: Profile::Balanced, on_ac: None, tell_at_start: false, entry_fch: None };
         let pmf_dev = all.iter().find(|p| has_id(aml, p, &pmf::IDS)).cloned();
@@ -324,6 +354,8 @@ impl Amd {
             if self.source() == pmf::Source::Ac { "ac" } else { "battery" }, why, told.map_or(-1, |t| t as i8), smu);
     }
 
+    pub fn wake_plan(&self) -> &wake::WakePlan { &self.wake_plan }
+
     /// Suspend to idle, both directions: the LPS0 `_DSM`s and the PMC steps in Linux's
     /// order (`sex_amd_pm::lps0::plan`). Returns the device and what ran, for the sleep log.
     pub fn sleep(&mut self, aml: &Aml, enter: bool) -> (Option<AmlName>, String) {
@@ -343,6 +375,8 @@ impl Amd {
             }
         }
         if self.pmc.is_none() { ran.push_str("pmc=off "); }
+        serial_println!("[sexacpi.amd.s0i3] enter={} dev={} wake_gpes={} ran={}",
+            enter as u8, dev, self.wake_plan.len(), ran.trim_end());
         (Some(dev), ran)
     }
 

@@ -105,7 +105,7 @@ static mut TUNING: Tuning = Tuning::DEFAULT;
 pub fn tune(t: Tuning) {
     unsafe { *core::ptr::addr_of_mut!(TUNING) = t; }
     if let Some(p) = unsafe { (*core::ptr::addr_of_mut!(PAD)).as_mut() } {
-        p.rec.config = Config::tuned(p.tp.extent.0, t);
+        p.rec.config = Config::tuned_with_extent(p.tp.extent.0, p.tp.extent.1, t);
     }
     serial_println!("[sexinput.touchpad.tune] speed={} accel={} scroll={} tap={} natural={} gestures={}",
         t.speed, t.accel, t.scroll, t.tap as u8, t.natural_scroll as u8, t.gestures as u8);
@@ -209,11 +209,12 @@ fn scan_bus_readonly(ctrl: &mut Controller<Mmio>, preferred_reg: Option<u16>) ->
 
 fn finish_pad(ctrl: Controller<Mmio>, at: (u8, u8, u8), address: u16, hid_reg: u16, tp: Touchpad, irq: Option<Irq>, fch: Option<FchPin>) -> Pad {
     let mode_str = if tp.touch_mode { "ptp" } else if tp.layout.touch_report.is_some() { "touch" } else { "mouse" };
-    serial_println!("[sexinput.touchpad.ready] vendor={:#06x} product={:#06x} extent={}x{} fingers={} touch_mode={} report={:?} input_len={}",
-        tp.hid.vendor_id, tp.hid.product_id, tp.extent.0, tp.extent.1, tp.layout.fingers, tp.touch_mode as u8, tp.layout.touch_report, tp.input_len());
+    let cfg = Config::tuned_with_extent(tp.extent.0, tp.extent.1, unsafe { TUNING });
+    serial_println!("[sexinput.touchpad.ready] vendor={:#06x} product={:#06x} extent={}x{} palm_edge={} fingers={} touch_mode={} report={:?} input_len={}",
+        tp.hid.vendor_id, tp.hid.product_id, tp.extent.0, tp.extent.1, cfg.edge_palm_margin, tp.layout.fingers, tp.touch_mode as u8, tp.layout.touch_report, tp.input_len());
     serial_println!("[touchpad.ready] pci={:02x}:{:02x}.{} addr={:#x} reg={:#x} vid={:#06x} pid={:#06x} rdesc={} mode={} fingers={}",
         at.0, at.1, at.2, address, hid_reg, tp.hid.vendor_id, tp.hid.product_id, tp.hid.report_desc_length, mode_str, tp.layout.fingers);
-    let rec = Recognizer::new(Config::tuned(tp.extent.0, unsafe { TUNING }));
+    let rec = Recognizer::new(cfg);
     let mut pad = Pad {
         ctrl, fch, address, tp, rec, pace: Pace::polling(), line_bit: None, fired: false, again: false,
         next_poll: 0, failures: 0, last_error: None, asleep: false, mouse_buttons: 0, first_report_logged: false,

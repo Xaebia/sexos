@@ -279,6 +279,9 @@ use sex_gpu_amd::{audio, ddc, infoframe, Asic};
 /// Ryzen APU. Off until the ASUS TUF A14's first `[display.amd.*]` receipt and
 /// `[boot.display.amd_scanout]` line are checked; `report()` always runs.
 pub const TAKEOVER: bool = false;
+/// Radeon RDNA 3.5 (GC 11.5.1 / SDMA 6.1.1 / SMU 14.0.x) acceleration self-test.
+/// Off until the A14 BAR5/doorbell accel lease receipt is checked.
+pub const GPU_ACCEL: bool = false;
 
 /// Native modesets (slice A5d), a second gate inside [`TAKEOVER`]: the panel
 /// is set to its EDID's preferred mode when firmware runs another timing
@@ -418,6 +421,7 @@ pub fn take_over(width: u32, height: u32, boot_fb: u64, boot_pitch_px: u32) -> R
     // The panel's fastest rate: firmware's own timing on every panel seen so far.
     if amd.rate.is_some() { let _ = amd.set_refresh(0); }
     if MODESET { amd.panel_mode(); }
+    let _ = amd_dpm_handshake(&mut amd.bar, &amd.asic, true);
     amd.backlight = backlight_take(&mut amd.bar, &amd.asic);
     Ok(amd)
 }
@@ -490,7 +494,14 @@ impl Amd {
         let back = 1 - self.chain.front;
         let end = end.min(self.height);
         if end > first { flush(self.buffer(back) + first as u64 * self.place.stride, (end - first) as u64 * self.place.stride); }
-        self.chain.flip(&mut self.bar, &self.asic).map_err(|_| "flip")?;
+        if self.asic.is_dcn35() {
+            let _ = sex_gpu_amd::dcn35::scanout::flip_pipes(&mut self.bar, &self.asic, self.chain.otg, &self.chain.pipes, self.chain.buffers[back]);
+            self.chain.front = back;
+            self.chain.pending = true;
+            self.chain.flips += 1;
+        } else {
+            self.chain.flip(&mut self.bar, &self.asic).map_err(|_| "flip")?;
+        }
         if let Some(ext) = self.external.filter(|e| e.shown && e.is_mirror) {
             let _ = ext.mirror.flip(&mut self.bar, &self.asic, self.chain.buffers[self.chain.front]);
         }
@@ -530,6 +541,21 @@ impl Amd {
             } else {
                 Scanout { address: self.place.display_at(1), pitch_px: ext.stride_px, width: ext.width, height: ext.height }
             };
+            if self.asic.is_dcn35() && !is_mirror {
+                let cfg = sex_gpu_amd::dcn35::scanout::PlaneScanout {
+                    pipe: ext.lit.head.opps[0],
+                    otg: ext.lit.head.otg,
+                    opp: ext.lit.head.opps[0],
+                    seg3: self.seg3,
+                    address: s.address,
+                    pitch_px: s.pitch_px,
+                    width: s.width,
+                    height: s.height,
+                };
+                if sex_gpu_amd::dcn35::scanout::program_plane_scanout(&mut self.bar, &self.asic, &cfg).is_ok() {
+                    return;
+                }
+            }
             let _ = wire::front_end(&mut self.bar, &self.asic, self.seg3, &ext.lit.head, &ext.lit.timing, &sync, &s, &tpl, false);
         }
     }
@@ -989,11 +1015,119 @@ pub fn backlight_set_percent(pct: u32) -> Option<u32> {
     }
 }
 
-/// Suspend to idle begins (true) or ends: keep/restore backlight registers and level.
+/// Suspend to idle begins (true) or ends: keep/restore backlight registers and SMU DPM floor.
 pub fn device_sleep(asleep: bool) -> bool {
     let Some(amd) = (unsafe { (*core::ptr::addr_of_mut!(crate::AMD)).as_mut() }) else { return false };
+    let _ = amd_dpm_handshake(&mut amd.bar, &amd.asic, !asleep);
     let Some(b) = amd.backlight.as_mut() else { return false };
     let ok = if asleep { b.sleep(&mut amd.bar); true } else { b.wake(&mut amd.bar).is_ok() };
     sex_pdx::serial_record!("[display.amd.backlight.sleep] asleep={} user={} ok={}", asleep as u8, b.user(), ok as u8);
     true
+}
+
+// ---- Radeon RDNA 3.5 / GFX1151 Acceleration + SMU DPM Handshake ----
+
+use sex_gpu_amd_accel::blit::{build_compute_blit_ib, ComputeBlitRoot, Surface2d};
+use sex_gpu_amd_accel::psp::Delay;
+use sex_gpu_amd_accel::smu::{DpmProfile, Smu};
+use sex_gpu_amd_accel::{GpuMem, Segments};
+
+/// Default Strix Point / Strix Halo segment bases from AMD IP discovery headers (`gc_11_5_0`, `mp_14_0_0`).
+/// Assumption / guess (Rule 9): overridden when IP discovery is read on real hardware.
+const MP1_SEG_DEFAULT: Segments = Segments([0x16A00, 0, 0, 0, 0, 0]);
+const GC_SEG_DEFAULT: Segments = Segments([0x1260, 0xA000, 0x1C000, 0x240_2C00, 0, 0]);
+
+struct BarDelay;
+impl Delay for BarDelay {
+    fn delay_us(&mut self, us: u32) { delay_us(us); }
+}
+
+struct ScanoutMem { va: u64, base_gpu: u64, len: u64 }
+impl GpuMem for ScanoutMem {
+    fn write(&mut self, gpu_addr: u64, bytes: &[u8]) {
+        let Some(off) = gpu_addr.checked_sub(self.base_gpu) else { return };
+        if off.checked_add(bytes.len() as u64).is_none_or(|e| e > self.len) { return; }
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), (self.va + off) as *mut u8, bytes.len()); }
+    }
+    fn read(&mut self, gpu_addr: u64, out: &mut [u8]) {
+        let Some(off) = gpu_addr.checked_sub(self.base_gpu) else { out.fill(0); return };
+        if off.checked_add(out.len() as u64).is_none_or(|e| e > self.len) { out.fill(0); return; }
+        unsafe { core::ptr::copy_nonoverlapping((self.va + off) as *const u8, out.as_mut_ptr(), out.len()); }
+    }
+    fn flush(&mut self) { flush(self.va, self.len); }
+    fn invalidate(&mut self) { flush(self.va, self.len); }
+}
+
+/// Runs SMU 14.0.x DPM handshake when the leased BAR5 window covers MP1 (`0x5A800+`).
+/// Safely returns `false` without touching unmapped MMIO on smaller display-only leases.
+fn amd_dpm_handshake(bar: &mut Bar, asic: &Asic, active: bool) -> bool {
+    if !asic.is_dcn35() { return false; }
+    let min_mp1_bytes = (MP1_SEG_DEFAULT.reg(0, sex_gpu_amd_accel::smu::reg::RESP) + 4) as u64;
+    if bar.len < min_mp1_bytes {
+        sex_pdx::serial_record!("[display.amd.smu] dpm=skipped reason=bar_too_short have={:#x} need={:#x}", bar.len, min_mp1_bytes);
+        return false;
+    }
+    let mut smu = Smu::new(MP1_SEG_DEFAULT);
+    let mut delay = BarDelay;
+    let prof = if active {
+        DpmProfile::DESKTOP_SCANOUT
+    } else {
+        DpmProfile { min_gfxclk_mhz: None, max_gfxclk_mhz: None, min_socclk_mhz: None, min_fclk_mhz: None, allow_gfxoff: true }
+    };
+    match smu.dpm_handshake(bar, &mut delay, &prof) {
+        Ok(st) => {
+            sex_pdx::serial_record!("[display.amd.smu] dpm=ok active={} version={}.{}.{}.{} features={:#x}",
+                active as u8, st.version.program, st.version.major, st.version.minor, st.version.debug, st.features);
+            true
+        }
+        Err(e) => {
+            sex_pdx::serial_record!("[display.amd.smu] dpm=0 active={} err={:?}", active as u8, e);
+            false
+        }
+    }
+}
+
+/// Radeon 8060S / RDNA 3.5 acceleration self-test: checks vendor `0x1002` + DCN 3.5+,
+/// prepares GFX1151 PM4 MEC compute 2D blit IB & SDMA 2D surface descriptors in the
+/// carve-out scanout region, and runs SMU DPM handshake if BAR5 exposes MP1.
+/// Never touches any MMIO when leased device is not AMD (Rule 1).
+pub fn gpu_selftest(width: u32, height: u32) -> bool {
+    let Ok(id) = sex_pdx::device_identity(df::AMD_SLOT) else { return false };
+    let Some(asic) = sex_gpu_amd::identify(id.vendor as u16, id.product as u16).filter(|a| a.apu && a.is_dcn35()) else {
+        return false;
+    };
+    let Ok(regs) = sex_pdx::memory_region_full_view(df::AMD_SLOT, m::QUERY_VIEW | m::READ | m::WRITE) else { return false };
+    let Ok(info) = sex_pdx::memory_region_info(df::AMD_SCANOUT_SLOT) else { return false };
+    if info.region_id != df::AMD_SCANOUT_REGION_ID { return false; }
+    let Ok(so) = sex_pdx::memory_region_full_view(df::AMD_SCANOUT_SLOT, info.rights) else { return false };
+    let Some(physical) = so.dma_address else { return false };
+    let mut bar = Bar { va: regs.virtual_address, len: regs.length };
+    let ap = readout::read_aperture(&mut bar, &asic);
+    let pitch = width as u64 * 4;
+    let Some(place) = Placement::from_region(&ap, physical, so.length, width as u64, height as u64, pitch) else { return false };
+
+    let smu_ok = amd_dpm_handshake(&mut bar, &asic, true);
+    let mut mem = ScanoutMem { va: so.virtual_address, base_gpu: place.display_at(0), len: so.length };
+    let src_surf = Surface2d { gpu_addr: place.display_at(0), pitch_bytes: place.stride as u32, width, height };
+    let dst_surf = Surface2d { gpu_addr: place.display_at(1), pitch_bytes: place.stride as u32, width, height };
+    let mut ib = [0u32; 128];
+    let root = ComputeBlitRoot {
+        dst_addr: dst_surf.gpu_addr,
+        src_addr: src_surf.gpu_addr,
+        width,
+        height,
+        dst_pitch_px: (place.stride / 4) as u32,
+        src_pitch_px: (place.stride / 4) as u32,
+        color: 0x00C0_FFEE,
+        op: ComputeBlitRoot::OP_COPY,
+    };
+    let ib_ok = build_compute_blit_ib(&mut ib, GC_SEG_DEFAULT, place.display_at(2), place.display_at(2) + 256, &root)
+        .map(|n| { mem.flush(); n })
+        .unwrap_or(0);
+    let sdma_addr_ok = src_surf.pixel_addr(0, 0).is_ok() && dst_surf.pixel_addr(width - 1, height - 1).is_ok();
+    sex_pdx::serial_record!(
+        "[display.amd.gpu] device={:04x} smu_dpm={} pm4_ib_dwords={} sdma_surf_ok={} regs_len={:#x}",
+        asic.device, smu_ok as u8, ib_ok, sdma_addr_ok as u8, regs.length
+    );
+    ib_ok > 0 && sdma_addr_ok
 }

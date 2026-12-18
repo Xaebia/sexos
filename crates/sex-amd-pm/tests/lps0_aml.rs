@@ -122,3 +122,56 @@ fn picasso_hid_shifts_the_fixture_mask() {
     assert_eq!(lps0::plan(true, &m).1, 1);
     assert!(log(&aml).is_empty());
 }
+
+#[test]
+fn a14_s2idle_os_hint_and_prw_wake_gpe_roundtrip() {
+    use sex_amd_pm::{pmc, sim, wake};
+
+    let soc = pmc::identify(0x1507, 0x70).expect("Strix Halo / Point A14 PMC");
+    let mut pmc = pmc::Pmc::new(soc);
+    let mut smu = sim::Smu::new(soc.mailbox);
+    smu.answers.push((pmc::MSG_GET_VERSION, 0x045d_0100));
+    smu.answers.push((pmc::MSG_GET_CONSTRAINTS, 0x0000_000f));
+    let mut root = sim::RootComplex::new(0x03b1_0000, 0);
+    let mut mem = sim::Memory::default();
+
+    let mut plan = wake::WakePlan::empty();
+    plan.add(wake::parse_prw(Some(0x08), 3).unwrap());
+    plan.add(wake::parse_prw(Some(0x12), 4).unwrap());
+
+    let gpe_sts = std::cell::RefCell::new([0u8; 8]);
+    let gpe_en = std::cell::RefCell::new([0u8; 8]);
+    let prep = pmc.prepare(&mut smu, &mut root, &mut mem);
+    assert!(prep.hint.is_ok(), "prepare OS_HINT=1 failed: {:?}", prep.hint);
+    assert!(smu.messages.contains(&(pmc.info.os_hint, 1)));
+
+    let saved = wake::arm_wake_gpes(
+        8,
+        &plan,
+        |i| gpe_en.borrow()[i],
+        |i, v| gpe_en.borrow_mut()[i] = v,
+        |i, w1c| gpe_sts.borrow_mut()[i] &= !w1c,
+    );
+    assert_eq!(gpe_en.borrow()[1], 0x01); // GPE 0x08
+    assert_eq!(gpe_en.borrow()[2], 0x04); // GPE 0x12
+
+    // Wake via GPE 0x12
+    gpe_sts.borrow_mut()[2] = 0x04;
+    let check = pmc.check(&mut smu, &mut root);
+    assert!(check.idle_mask.is_ok());
+
+    let fired = wake::take_fired_wake_gpes(
+        8,
+        &plan,
+        |i| gpe_sts.borrow()[i],
+        |i, w1c| gpe_sts.borrow_mut()[i] &= !w1c,
+    );
+    assert!(fired.contains(0x12));
+    assert!(!fired.contains(0x08));
+    wake::restore_gpe_enable(&saved, |i, v| gpe_en.borrow_mut()[i] = v);
+    assert_eq!(*gpe_en.borrow(), [0u8; 8]);
+
+    let rest = pmc.restore(&mut smu, &mut root, &mut mem);
+    assert!(rest.hint.is_ok(), "restore OS_HINT=0 failed: {:?}", rest.hint);
+    assert!(smu.messages.contains(&(pmc.info.os_hint, 0)));
+}

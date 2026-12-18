@@ -8,6 +8,7 @@ license = "GPL-3.0-only"
 sex-pdx = { path = "../../crates/sex-pdx" }
 sex-laptop = { path = "../../crates/sex-laptop" }
 sex-i2c-dw = { path = "../../crates/sex-i2c-dw" }
+sex-hid-touch = { path = "../../crates/sex-hid-touch" }
 sex-hotplug = { path = "../../crates/sex-hotplug" }
 sex-hwdb = { path = "../../crates/sex-hwdb" }
 sex-amd-pm = { path = "../../crates/sex-amd-pm" }

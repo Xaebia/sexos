@@ -14,10 +14,15 @@ pub const USAGE_TOUCH_PAD: u16 = 0x05;
 pub const USAGE_FINGER: u16 = 0x22;
 pub const USAGE_TIP_SWITCH: u16 = 0x42;
 pub const USAGE_CONFIDENCE: u16 = 0x47;
+pub const USAGE_WIDTH: u16 = 0x48;
+pub const USAGE_HEIGHT: u16 = 0x49;
+pub const USAGE_PRESSURE: u16 = 0x30;
 pub const USAGE_CONTACT_ID: u16 = 0x51;
 pub const USAGE_CONTACT_COUNT: u16 = 0x54;
 pub const USAGE_SCAN_TIME: u16 = 0x56;
 pub const USAGE_INPUT_MODE: u16 = 0x52;
+pub const USAGE_SURFACE_SWITCH: u16 = 0x57;
+pub const USAGE_BUTTON_SWITCH: u16 = 0x58;
 
 pub const MAX_FIELDS: usize = 160;
 pub const MAX_FINGERS: usize = 5;

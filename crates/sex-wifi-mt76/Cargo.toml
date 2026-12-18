@@ -6,3 +6,6 @@ license = "GPL-2.0-or-later OR MIT"
 description = "MediaTek Wi-Fi 6/6E/7 PCIe driver core for SexOS: MT7921/MT7922 and MT7925 (mt76 connac2/connac3 chips)"
 
 [dependencies]
+
+[dev-dependencies]
+harness = { path = "../harness", features = ["replay"] }

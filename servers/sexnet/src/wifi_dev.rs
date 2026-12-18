@@ -15,6 +15,16 @@ impl Wifi {
     /// Intel first: its `open` is exactly what it was for an Intel lease,
     /// then Realtek (0x10ec), then MediaTek (0x14c3 / 0x0b48).
     pub fn open(now_ticks: u64) -> Option<Wifi> {
+        if let Ok(id) = sex_pdx::device_identity(sex_pdx::pci_command::SLOT_WIFI) {
+            if let Some(p) = sex_wifi::pcie_ids::probe(id.vendor, id.product) {
+                if sex_wifi::pcie_ids::is_amd_a14_wlan(id.vendor, id.product) {
+                    sex_pdx::serial_record!(
+                        "[wifi.a14.probe] backend={} vendor={:#06x} device={:#06x} name={} wifi7={} fw={}",
+                        p.backend.as_str(), p.vendor, p.device, p.name, p.wifi7 as u8, p.fw_hint
+                    );
+                }
+            }
+        }
         if let Some(w) = wifi::Wifi::open(now_ticks) { return Some(Wifi::Intel(w)); }
         if let Some(w) = wifi_rtw::Wifi::open(now_ticks) { return Some(Wifi::Realtek(w)); }
         wifi_mt76::Wifi::open(now_ticks).map(Wifi::MediaTek)

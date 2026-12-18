@@ -283,4 +283,53 @@ impl Smu {
     pub fn prepare_for_unload(&mut self, m: &mut impl Mmio, d: &mut impl Delay) -> Result<(), Error> {
         self.send(m, d, Msg::PrepareMp1ForUnload, 0).map(|_| ())
     }
+
+    /// SMU 14.0.x DPM handshake for active display scanout and GFX/compute ring submission.
+    ///
+    /// Assumption / guess (Rule 9): uses conservative display/APU minimum floors
+    /// (`min_gfxclk_mhz = 400`, `min_socclk_mhz = 400`, `min_fclk_mhz = 400`) and leaves
+    /// optional `0` fields untouched so PMFW keeps its platform default curve.
+    pub fn dpm_handshake(&mut self, m: &mut impl Mmio, d: &mut impl Delay, prof: &DpmProfile) -> Result<DpmStatus, Error> {
+        self.test(m, d)?;
+        let version = self.pmfw_version(m, d)?;
+        let features = self.enabled_features(m, d)?;
+        self.gfx_off(m, d, prof.allow_gfxoff)?;
+        self.gfx_clock_range(m, d, prof.min_gfxclk_mhz, prof.max_gfxclk_mhz)?;
+        if let Some(soc) = prof.min_socclk_mhz {
+            self.send(m, d, Msg::SetHardMinSocclkByFreq, soc)?;
+        }
+        if let Some(fclk) = prof.min_fclk_mhz {
+            self.send(m, d, Msg::SetHardMinFclkByFreq, fclk)?;
+        }
+        Ok(DpmStatus { version, features, gfxoff_allowed: prof.allow_gfxoff })
+    }
+}
+
+/// Desired SMU DPM operating floors for scanout and compute rings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DpmProfile {
+    pub min_gfxclk_mhz: Option<u32>,
+    pub max_gfxclk_mhz: Option<u32>,
+    pub min_socclk_mhz: Option<u32>,
+    pub min_fclk_mhz: Option<u32>,
+    pub allow_gfxoff: bool,
+}
+
+impl DpmProfile {
+    /// Conservative active-desktop profile for Radeon 8060S / Strix Point DCN 3.5+ scanout.
+    pub const DESKTOP_SCANOUT: Self = Self {
+        min_gfxclk_mhz: Some(400),
+        max_gfxclk_mhz: None,
+        min_socclk_mhz: Some(400),
+        min_fclk_mhz: Some(400),
+        allow_gfxoff: false,
+    };
+}
+
+/// Result returned by [`Smu::dpm_handshake`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DpmStatus {
+    pub version: Version,
+    pub features: u64,
+    pub gfxoff_allowed: bool,
 }

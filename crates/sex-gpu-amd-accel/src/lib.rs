@@ -21,6 +21,7 @@
 //!   buffers, fences), addressed by its GPU (MC) address.
 #![no_std]
 
+pub mod blit;
 pub mod clear_state;
 pub mod compute;
 pub mod firmware;

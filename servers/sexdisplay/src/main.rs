@@ -5205,7 +5205,11 @@ pub extern "C" fn _start() -> ! {
         }
     }
     // AMD display engine: the same receipt for Ryzen APUs and Radeon (slice A2).
-    if amd::report()&&amd::TAKEOVER&&unsafe{(*core::ptr::addr_of!(GPU)).is_none()&&(*core::ptr::addr_of!(INTEL)).is_none()}{
+    let amd_present = amd::report();
+    if amd_present && amd::GPU_ACCEL && unsafe { (*core::ptr::addr_of!(GPU)).is_none() && (*core::ptr::addr_of!(INTEL)).is_none() } {
+        let _ = amd::gpu_selftest(geometry.width, geometry.height);
+    }
+    if amd_present&&amd::TAKEOVER&&unsafe{(*core::ptr::addr_of!(GPU)).is_none()&&(*core::ptr::addr_of!(INTEL)).is_none()}{
         match amd::take_over(geometry.width,geometry.height,address,geometry.pitch/4){
             Ok(gpu)=>unsafe{
                 let hz_mhz = gpu.active_refresh_mhz();

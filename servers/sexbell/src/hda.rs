@@ -675,10 +675,10 @@ impl Hda {
     }
 
     /// Realtek ALC2xx laptop codecs: find the per-laptop fixup (sex-hda-realtek,
-    /// tables from Linux) and log the plan. Survey only: nothing is written but the
-    /// coefficient index, so no machine sounds different until the plan is proven
-    /// on hardware (x17 first). The PCI subsystem id is not in Bell's lease, so the
-    /// codec's own (verb F20) is used, which Linux falls back to as well.
+    /// tables from Linux) and log the plan. For ALC287 (`0x10ec0287`), applies
+    /// the plan (EAPD coef fix, pin overrides, fixup verbs, pinctls, GPIOs,
+    /// headphone de-pop, and unsolicited jack-sense enable) before route discovery.
+    /// Other variants (including x17's ALC289) stay survey-only until proven.
     fn realtek_survey(&mut self, afg: u32, vendor: u32) {
         use sex_hda_realtek as rt;
         if !rt::is_alc269_family(vendor) { return; }
@@ -700,10 +700,29 @@ impl Hda {
         let pick = rt::pick(&ids, &pins[..n]);
         let plan = rt::Plan::new(pick);
         let (fixup, laptop) = pick.map_or(("none", ""), |p| (p.fixup_name(), p.name));
-        sex_pdx::serial_record!("[bell.realtek] vendor={:#010x} variant={:?} init={:?} ssid={:#010x} coef0={:#06x} pins={} fixup={} how={:?} laptop=\"{}\" pin_overrides={} verbs={} pinctls={} gpio={:#04x} mute_led={:?} mic_led={:?} headset_mode={} limit_mic_boost={} amp={} applied=no",
+        let apply_alc287 = variant == Some(rt::chip::Variant::Alc287);
+        if apply_alc287 {
+            let hp_pin = pins[..n].iter().find(|&&(_, cfg)| (cfg >> 20 & 0xf) == 2).map(|&(nid, _)| nid);
+            let mut sense_pins = [0u8; 8];
+            let mut ns = 0;
+            for &(nid, cfg) in &pins[..n] {
+                let dev = (cfg >> 20) & 0xf;
+                let no_pres = (cfg >> 8) & 1 != 0;
+                if matches!(dev, 0 | 2 | 0xa) && !no_pres && ns < sense_pins.len() {
+                    sense_pins[ns] = nid;
+                    ns += 1;
+                }
+            }
+            let mut hp_init = rt::chip::HpInit::default();
+            let mut bus = RealtekBus(self);
+            plan.apply_all(&mut bus, vendor, coef0, afg as u8, hp_pin, &mut hp_init);
+            rt::Plan::enable_jack_unsol(&mut bus, &sense_pins[..ns]);
+        }
+        sex_pdx::serial_record!("[bell.realtek] vendor={:#010x} variant={:?} init={:?} ssid={:#010x} coef0={:#06x} pins={} fixup={} how={:?} laptop=\"{}\" pin_overrides={} verbs={} pinctls={} gpio={:#04x} mute_led={:?} mic_led={:?} headset_mode={} limit_mic_boost={} amp={} applied={}",
             vendor, variant, variant.map(|v| v.init()), ssid, coef0, n, fixup, pick.map(|p| p.how), laptop,
             plan.pins().len(), plan.verbs().len(), plan.pinctls().len(), plan.gpio_mask, plan.mute_led, plan.mic_led,
-            plan.headset_mode, plan.limit_int_mic_boost, plan.external_amp.unwrap_or("none"));
+            plan.headset_mode, plan.limit_int_mic_boost, plan.external_amp.unwrap_or("none"),
+            if apply_alc287 { "yes" } else { "no" });
         for f in plan.not_carried.iter().flatten() {
             sex_pdx::serial_record!("[bell.realtek.not_carried] fixup={} function={}", fixup, f.name());
         }

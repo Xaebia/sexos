@@ -182,6 +182,12 @@ impl Wifi {
     pub fn open(_now_ticks: u64) -> Option<Wifi> {
         let id = sex_pdx::device_identity(c::SLOT_WIFI).ok()?;
         let chip = devices::identify(id.vendor, id.product)?;
+        if let Some(p) = sex_wifi::pcie_ids::probe(id.vendor, id.product) {
+            sex_pdx::serial_record!(
+                "[wifi.mt76.probe] backend={} vendor={:#06x} device={:#06x} wifi7={} bar_min={:#x} fw={}",
+                p.backend.as_str(), p.vendor, p.device, p.wifi7 as u8, p.bar0_min_bytes, p.fw_hint
+            );
+        }
         let bar = match view(c::SLOT_WIFI, m::QUERY_VIEW | m::READ | m::WRITE) {
             Ok(v) if v.dma_address.is_none() && v.length >= lk::MT76_REGISTERS_END => v,
             other => {

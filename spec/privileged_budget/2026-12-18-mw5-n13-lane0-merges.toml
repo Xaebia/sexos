@@ -1,0 +1,2 @@
+change = 71
+reason = "crates/sex-gpu-amd is counted in spec/privileged/crates.toml (DCN 3.5+ HUBP/DPP/MPC/OPTC scanout & flip helpers for Radeon 8060S in dcn35::scanout) alongside Lane 0 prerequisite merges (#1531 + #1528 + #1547); kernel/src itself stays under budget."

@@ -49,6 +49,13 @@ impl Layout {
     }
 }
 
+impl Asic {
+    /// True when this ASIC uses the DCN 3.5+ register layout (Strix Point, Strix Halo, Krackan).
+    pub const fn is_dcn35(&self) -> bool {
+        matches!(self.layout, Layout::Dcn35)
+    }
+}
+
 const fn a(device: u16, name: &'static str, dcn: (u8, u8, u8), otgs: u32, pipes: u32, auxes: u32, apu: bool, confirmed: bool) -> Asic {
     let layout = match Layout::for_dcn(dcn) { Some(l) => l, None => Layout::Dcn20 };
     Asic { device, name, dcn, layout, otgs, pipes, auxes, apu, confirmed }
@@ -76,6 +83,8 @@ pub const TABLE: &[Asic] = &[
     a(0x150E, "Strix Point", (3, 5, 0), 4, 4, 5, true, false),
     // Strix Halo (Ryzen AI Max 300/392/388, Radeon 8060S/8050S), DCN 3.5.1, GC 11.5.1.
     a(0x1586, "Strix Halo", (3, 5, 1), 4, 4, 5, true, false),
+    // Krackan Point (Ryzen AI 300, Radeon 840M/860M), DCN 3.5.0, GC 11.5.2.
+    a(0x1114, "Krackan Point", (3, 5, 0), 4, 4, 5, true, false),
     // RDNA1 dGPUs, DCN 2.0: Navi 10 (RX 5700), Navi 14 (RX 5500), Navi 12.
     a(0x731F, "Navi 10", (2, 0, 0), 6, 6, 6, false, true),
     a(0x7340, "Navi 14", (2, 0, 0), 5, 5, 6, false, true),

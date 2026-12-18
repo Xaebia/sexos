@@ -319,7 +319,7 @@ fn inventory(aml: &Aml) -> Devices {
                 if has("PNP0C0A") { d.batteries.push(path); }
                 else if has("ACPI0003") { d.ac.push(path); }
                 else if has("PNP0C0D") { d.lids.push(path); }
-                else if has("PNP0C50") || has("ACPI0C50") {
+                else if sex_hid_touch::acpi_hid::matches_i2c_hid(ids.iter().map(|s| s.as_str())) {
                     serial_println!("[sexacpi.i2c_hid] path={} ids={:?}", path, ids);
                     d.i2c_hid.push(path);
                 }
@@ -1312,7 +1312,35 @@ pub extern "C" fn _start() -> ! {
             }
             fn enter_sleep(&mut self, tgt: sex_suspend::SleepTarget) -> sex_suspend::WakeEvent {
                 let k_tgt = if tgt == sex_suspend::SleepTarget::S3 && self.s3_ready { w::SLEEP_TARGET_S3 } else { w::SLEEP_TARGET_S0IX };
+                let gpe = GPE0.load(Ordering::Relaxed);
+                let (gpe_port, gpe_half) = ((gpe & 0xffff) as u16, (((gpe >> 16) & 0xff) / 2) as usize);
+                let saved_gpe = self.amd.as_ref().and_then(|a| {
+                    if gpe_port == 0 || gpe_half == 0 || a.wake_plan().is_empty() {
+                        return None;
+                    }
+                    let plan = *a.wake_plan();
+                    let saved = sex_amd_pm::wake::arm_wake_gpes(
+                        gpe_half,
+                        &plan,
+                        |i| io(gpe_port + (gpe_half + i) as u16, 1, None) as u8,
+                        |i, val| { let _ = io(gpe_port + (gpe_half + i) as u16, 1, Some(val as u64)); },
+                        |i, w1c| { let _ = io(gpe_port + i as u16, 1, Some(w1c as u64)); },
+                    );
+                    Some((plan, saved))
+                });
                 let r = w::call4(w::FW_SLEEP_COMMIT, k_tgt, w::WAKE_ALL, w::DEFAULT_SLEEP_TIERS);
+                if let Some((plan, saved)) = saved_gpe {
+                    let fired = sex_amd_pm::wake::take_fired_wake_gpes(
+                        gpe_half,
+                        &plan,
+                        |i| io(gpe_port + i as u16, 1, None) as u8,
+                        |i, w1c| { let _ = io(gpe_port + i as u16, 1, Some(w1c as u64)); },
+                    );
+                    fired.for_each(|g| gpe_run(self.aml, g as usize));
+                    sex_amd_pm::wake::restore_gpe_enable(&saved, |i, val| {
+                        let _ = io(gpe_port + (gpe_half + i) as u16, 1, Some(val as u64));
+                    });
+                }
                 if r[0] != w::OK {
                     self.aborted = true;
                     serial_println!("[sexacpi.sleep.abort] status={:#x} pd={}", r[0], r[1]);

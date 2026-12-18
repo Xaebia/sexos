@@ -2558,3 +2558,30 @@ fn adaptive_power_settles_enters_ps_and_reverts_on_burst_or_missed_beacon() {
     assert!(!ap.ps_active);
     assert_eq!(ap.poll(15_000, true, AdaptivePower::BURST_FRAMES, 1), None);
 }
+
+#[test]
+fn pcie_ids_probes_a14_cards_without_claiming_x17_intel() {
+    use sex_wifi::pcie_ids::{is_amd_a14_wlan, probe, DriverBackend};
+
+    let mt7925 = probe(0x14c3, 0x7925).expect("MT7925");
+    assert_eq!(mt7925.backend, DriverBackend::MediatekMt76);
+    assert!(mt7925.wifi7);
+    assert_eq!(mt7925.bar0_min_bytes, 2 * 1024 * 1024);
+    assert!(is_amd_a14_wlan(0x14c3, 0x7925));
+
+    let rz717 = probe(0x14c3, 0x0717).expect("RZ717");
+    assert_eq!(rz717.backend, DriverBackend::MediatekMt76);
+    assert!(rz717.wifi7);
+
+    let rtw = probe(0x10ec, 0xc852).expect("RTL8852CE");
+    assert_eq!(rtw.backend, DriverBackend::RealtekRtw89);
+    assert!(!rtw.wifi7);
+    assert_eq!(rtw.bar0_min_bytes, 1024 * 1024);
+    assert!(is_amd_a14_wlan(0x10ec, 0xc852));
+
+    // Rule 1: Intel Killer 1675x on Alienware x17 R2 stays IntelIwl and is never claimed as A14 WLAN
+    let x17 = probe(0x8086, 0x2725).expect("x17 Killer 1675x");
+    assert_eq!(x17.backend, DriverBackend::IntelIwl);
+    assert!(!is_amd_a14_wlan(0x8086, 0x2725));
+    assert!(probe(0x10de, 0x249d).is_none());
+}

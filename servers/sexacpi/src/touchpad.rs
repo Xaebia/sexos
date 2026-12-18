@@ -39,12 +39,7 @@ fn read32(address: u64) -> Option<u32> {
 }
 
 fn hid_of(aml: &Aml, dev: &AmlName) -> Option<alloc::string::String> {
-    let o = eval(aml, dev, "_HID", Vec::new())?;
-    match &*o {
-        Object::Integer(v) => Some(alloc::string::String::from_utf8_lossy(&w::eisa_id(*v as u32)).into_owned()),
-        Object::String(s) => Some(s.clone()),
-        _ => None,
-    }
+    crate::ids_of(aml, dev).into_iter().next()
 }
 
 /// The I/O APIC input behind a `GpioInt` pin, or why there is none.
@@ -109,9 +104,12 @@ fn crs_memory_irq(aml: &Aml, dev: &AmlName) -> Result<((u32, u32), Option<Irq>),
 
 /// An AMD FCH I2C controller (no `_ADR`): its register address, input clock in MHz,
 /// and whether the bus is shared with the AMD PSP (`AMDI0019` with `_SEM != 0`).
+/// Checks both `_HID` and `_CID` so compatible IDs (`AMDI0010`/`AMDI0019`) resolve.
 fn fch_controller(aml: &Aml, controller: &AmlName) -> Result<(u32, u8, bool), &'static str> {
-    let hid = hid_of(aml, controller).ok_or("controller_no_adr")?;
-    let mhz = sex_i2c_dw::timing::amd_clock(&hid).ok_or("controller_no_adr")? / 1_000_000;
+    let ids = crate::ids_of(aml, controller);
+    let (hid, mhz) = ids.iter().find_map(|id| {
+        sex_i2c_dw::timing::amd_clock(id).map(|hz| (id.clone(), hz / 1_000_000))
+    }).ok_or("controller_no_adr")?;
     let sem = eval_int(aml, controller, "_SEM");
     let psp_shared = hid == "AMDI0019" && sem != Some(0);
     let ((base, _), _) = crs_memory_irq(aml, controller).map_err(|_| "controller_no_crs")?;
@@ -154,27 +152,36 @@ fn path_from(bytes: &[u8], scope: &AmlName) -> Option<AmlName> {
 }
 
 fn hid_register(aml: &Aml, dev: &AmlName) -> Option<u16> {
+    use sex_hid_touch::acpi_hid::{decode_hid_descriptor_register, dsm_supports_hid_descriptor, DSM_FN_HID_DESCRIPTOR_ADDR, DSM_FN_SUPPORTED, UUID_I2C_HID};
     for rev in [1u64, 0u64] {
-        let args = alloc::vec![
-            WrappedObject::new(Object::Buffer(dsm_uuid().to_vec())),
+        // Check _DSM function 0 (supported functions bitmask) if present; fall back cleanly if omitted.
+        let q0_args = alloc::vec![
+            WrappedObject::new(Object::Buffer(UUID_I2C_HID.to_vec())),
             WrappedObject::new(Object::Integer(rev)),
-            WrappedObject::new(Object::Integer(1)),
+            WrappedObject::new(Object::Integer(DSM_FN_SUPPORTED)),
+            WrappedObject::new(Object::Package(Vec::new())),
+        ];
+        if let Some(q0) = eval(aml, dev, "_DSM", q0_args) {
+            if let Object::Buffer(mask) = &*q0 {
+                if !mask.is_empty() && !dsm_supports_hid_descriptor(mask) {
+                    continue;
+                }
+            }
+        }
+        let args = alloc::vec![
+            WrappedObject::new(Object::Buffer(UUID_I2C_HID.to_vec())),
+            WrappedObject::new(Object::Integer(rev)),
+            WrappedObject::new(Object::Integer(DSM_FN_HID_DESCRIPTOR_ADDR)),
             WrappedObject::new(Object::Package(Vec::new())),
         ];
         let Some(o) = eval(aml, dev, "_DSM", args) else { continue };
         match &*o {
             Object::Integer(v) => return Some(*v as u16),
-            Object::Buffer(b) if b.len() >= 2 => return Some(u16::from_le_bytes([b[0], b[1]])),
-            Object::Buffer(b) if b.len() == 1 => return Some(b[0] as u16),
+            Object::Buffer(b) => if let Some(reg) = decode_hid_descriptor_register(b) { return Some(reg); },
             _ => {}
         }
     }
     None
-}
-
-/// `3cdff6f7-4267-4555-ad05-b30a3d8938de` in ACPI's byte order (HID over I2C 1.0 §5.1).
-fn dsm_uuid() -> [u8; 16] {
-    [0xF7, 0xF6, 0xDF, 0x3C, 0x67, 0x42, 0x55, 0x45, 0xAD, 0x05, 0xB3, 0x0A, 0x3D, 0x89, 0x38, 0xDE]
 }
 
 fn power_on(aml: &Aml, dev: &AmlName) {
@@ -280,7 +287,7 @@ pub fn describe(aml: &Aml, dev: &AmlName) -> Result<Found, &'static str> {
         (Some(i), _) => Ok(i),
         (None, Some((pin, edge, active_low, source))) => {
             let path = path_from(source, dev);
-            let amd = path.as_ref().and_then(|p| hid_of(aml, p)).is_some_and(|h| amd_gpio::is_controller(&h));
+            let amd = path.as_ref().is_some_and(|p| crate::ids_of(aml, p).iter().any(|h| amd_gpio::is_controller(h)));
             match (amd, path) {
                 (true, Some(path)) => amd_line(aml, &path, *pin, *edge, *active_low).map(|(irq, p)| { amd_pin = Some(p); irq }),
                 _ => gpio_line(aml, dev, *pin, *edge, *active_low, source),

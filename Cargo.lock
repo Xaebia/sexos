@@ -10046,6 +10046,7 @@ dependencies = [
 name = "sex-gpu-amd"
 version = "0.1.0"
 dependencies = [
+ "harness",
  "sex-kms",
 ]
 
@@ -10781,6 +10782,9 @@ dependencies = [
 [[package]]
 name = "sex-wifi-mt76"
 version = "0.1.0"
+dependencies = [
+ "harness",
+]
 
 [[package]]
 name = "sex-wifi-rtw"
@@ -10818,6 +10822,7 @@ dependencies = [
  "sex-acp",
  "sex-amd-pm",
  "sex-gpu-amd",
+ "sex-hid-touch",
  "sex-hotplug",
  "sex-hwdb",
  "sex-i2c-dw",
@@ -10869,6 +10874,7 @@ dependencies = [
  "harness",
  "sex-font",
  "sex-gpu-amd",
+ "sex-gpu-amd-accel",
  "sex-gpu-intel",
  "sex-graphics",
  "sex-icons",
