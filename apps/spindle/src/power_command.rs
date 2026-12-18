@@ -171,14 +171,16 @@ pub fn fan_command(sb: &mut Scrollback) {
     }
 }
 
-/// `gpu nvidia auto|on|off|status|aml`: hybrid graphics for the RTX 3070 the kernel
+/// `gpu nvidia auto|on|off|status|aml|reset`: hybrid graphics for the RTX 3070 the kernel
 /// parked in D3cold at boot. `auto` (the default) powers it while something uses it and
 /// parks it 10 s after the last use; `on` keeps it powered; `off` keeps it parked
 /// (integrated graphics only). sexacpi runs the firmware's `_ON`/`_OFF`; the kernel
-/// restores the saved PCI headers. `aml` logs the firmware's power methods. Logs
-/// `[sexacpi.gpu]`.
+/// restores the saved PCI headers. `aml` logs the firmware's power methods. `reset` is
+/// the forced-reset test: the GPU service ends as if it died holding the card, then the
+/// broker cuts the power and wakes it at the next generation (only for a GPU booted
+/// dormant, the broker's). Logs `[sexacpi.gpu]` and `[nvidia.reset]`.
 pub fn gpu_command(args: &[u8], sb: &mut Scrollback) {
-    let usage = b"Usage: gpu nvidia auto|on|off|status|aml [page]";
+    let usage = b"Usage: gpu nvidia auto|on|off|status|aml [page]|reset";
     let mut words = args.split(|b| *b == b' ').filter(|w| !w.is_empty());
     let (Some(b"nvidia"), what) = (words.next(), words.next()) else { sb.push(usage); return; };
     // `aml N`: page N of the firmware dump (in the index bits).
@@ -188,6 +190,7 @@ pub fn gpu_command(args: &[u8], sb: &mut Scrollback) {
         Some(b"on") => (p::DGPU_ON, "Asked the firmware to keep the NVIDIA GPU on."),
         Some(b"off") => (p::DGPU_OFF, "Asked the firmware to keep the NVIDIA GPU off (Intel graphics only)."),
         Some(b"aml") => (p::DGPU_AML | page << 2, "Logged one page of the firmware's GPU power methods: `hw sexacpi.gpu.aml` (the last line says how many pages)."),
+        Some(b"reset") => { gpu_reset(sb); return; }
         Some(b"status") | None => {
             crate::hw_command::newest(b"[sexacpi.gpu.policy]", sb);
             crate::hw_command::newest(b"[sexacpi.gpu.on]", sb);
@@ -216,6 +219,35 @@ pub fn gpu_command(args: &[u8], sb: &mut Scrollback) {
         Ok(()) => say!(sb, "{} `gpu nvidia status` shows the result.", said),
         Err(e) => say!(sb, "gpu: not changed (status={:#x})", e),
     }
+}
+
+/// `gpu nvidia reset`: ask the GPU service to end holding the card, give the kernel a
+/// moment to restart it (it waits dormant: its lease is dirty), then power-cycle it
+/// through the broker: off (the restarted service answers that it holds nothing), on
+/// (WAKE at the next generation: it claims and boots fresh), then back to auto.
+fn gpu_reset(sb: &mut Scrollback) {
+    use sex_pdx::nvidia_gpu::{v3, GPU_PD, SWEEP_SLOT};
+    let began = sex_pdx::get_ticks();
+    let w = v3::Call::Reset { magic: v3::RESET_FORCED }.wire();
+    let deadline = began.saturating_add(1000);
+    let mut answer = None;
+    let mut cur = sex_pdx::ipc_recv::pdx_call_recv(SWEEP_SLOT, w.opcode, w.args[0], w.args[1], w.args[2]).ok().flatten();
+    while sex_pdx::get_ticks() <= deadline {
+        if let Some(m) = cur.filter(|m| m.type_id == 1 && m.caller_pd == GPU_PD) { answer = Some(m.arg0); break; }
+        cur = sex_pdx::pdx_try_listen_raw(0);
+        if cur.is_none() { sex_pdx::sys_yield(); }
+    }
+    match answer {
+        Some(0) => say!(sb, "gpu reset: the GPU service ended holding the card ({} ms).", sex_pdx::get_ticks().saturating_sub(began)),
+        Some(v) => { say!(sb, "gpu reset: refused ({:#x}); nothing changed.", v); return; }
+        None => { sb.push(b"gpu reset: the GPU service did not answer; nothing changed."); return; }
+    }
+    // The kernel restarts it; it reaches its dormant wait in well under a second.
+    while sex_pdx::get_ticks().saturating_sub(began) < 2000 { let _ = sex_pdx::sys_wait_self_ticks(100); }
+    for (mode, step) in [(p::DGPU_OFF, "off"), (p::DGPU_ON, "on"), (p::DGPU_AUTO, "auto")] {
+        if let Err(e) = p::control(p::CTL_DGPU, mode) { say!(sb, "gpu reset: power {} not changed (status={:#x})", step, e); return; }
+    }
+    say!(sb, "gpu reset: power cycled ({} ms). `hw nvidia.reset` and `gpu nvidia status` show the recovery.", sex_pdx::get_ticks().saturating_sub(began));
 }
 
 /// (Kept here, not in sex_pdx::nvidia_gpu: that file is host-included by kernel gates.)
