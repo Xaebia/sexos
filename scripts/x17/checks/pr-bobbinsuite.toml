@@ -1,0 +1,25 @@
+# Every simulator-proven Bobbin kernel on the RTX 3070: needs the NVIDIA entry
+# (`boot once nvidia`) and the GPU service up ([nvidia.rm.ready]) before `run bobbinsuite`.
+name = "pr-bobbinsuite"
+about = "13 Bobbin kernels (samples, Zebra's five AI kernels, regressions) match their simulator references on the RTX"
+proof = "P3"
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['driver_held|rm\.ready']
+
+[[step]]
+send = "run bobbinsuite"
+wait = 40
+
+[[step]]
+send = "hw bobbinsuite"
+wait = 6
+expect = ['\[bobbinsuite\] complete passed=13/13']
+forbid = ['bobbinsuite\.fatal', '\[bobbinsuite\] stopped', 'result=fail', '(?i)panic']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
