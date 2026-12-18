@@ -232,7 +232,7 @@ pub fn init() {
         assert_eq!(sexinput_id, sex_pdx::shell_ready::INPUT_PD_ID, "SHELL_READY_INPUT_ID_MISMATCH");
     }
     let service_ids: sex_pdx::boot_routes::Ids = [0, sexdisp_id, sexdrive_id, silkshell_id, sexinput_id, sexusb_id,
-        silkbar_id, linen_id, sexstore_id, quil_id, sexbell_id, sexfiles_id, spindle_id, sexnet_id, sext_id, kaleido_id, sexacpi_id];
+        silkbar_id, linen_id, sexstore_id, quil_id, sexbell_id, sexfiles_id, spindle_id, sexnet_id, sext_id, kaleido_id, sexgpu_id, sexacpi_id];
     grant_routes(&sex_pdx::boot_routes::EARLY, &service_ids);
 
     // Discrete GPUs no driver owns yet are powered off before leases are made.
@@ -338,6 +338,8 @@ pub fn init() {
     crate::boot_memory::init_fs_regions(sexfiles_id);
     // Denim's store grows with what it holds.
     crate::service_memory::reserve(denim_id);
+    // The GPU service lends pages it grows here to the programs it serves (NVK rings).
+    crate::service_memory::reserve(sexgpu_id);
     crate::boot_memory::init_boot_image(sexfiles_id);
     crate::boot_memory::init_boot_facts(sexfiles_id);
     crate::boot_memory::init_web_regions(sexnet_id);
@@ -498,6 +500,14 @@ pub fn init() {
         if sexbell_id!=0 {
             assert!(pd.find_capability(sex_pdx::SLOT_BELL as u32).is_none(),"BOOT_PROGRAM_BELL_COLLISION");
             pd.grant_capability(sex_pdx::SLOT_BELL,crate::capability::CapabilityData::Domain(sexbell_id));
+        }
+    }
+    // NVK: program rows and Spindle call the GPU service, which checks the sender per op.
+    if sexgpu_id!=0 {
+        for row in sex_pdx::app_catalog::INCARNATIONS.iter().filter(|i|matches!(i.app,sex_pdx::app_catalog::App::Program|sex_pdx::app_catalog::App::Spindle)) {
+            let pd=crate::ipc::DOMAIN_REGISTRY.get(row.target).expect("BOOT_GPU_ROUTE_SUBJECT");
+            assert!(pd.find_capability(sex_pdx::nvidia_gpu::SWEEP_SLOT as u32).is_none(),"BOOT_PROGRAM_GPU_COLLISION");
+            pd.grant_capability(sex_pdx::nvidia_gpu::SWEEP_SLOT,crate::capability::CapabilityData::Domain(sexgpu_id));
         }
     }
     // Shell's route to the network service for program runs, and Files' routes to the

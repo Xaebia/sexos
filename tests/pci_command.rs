@@ -22,6 +22,7 @@ mod device_lease{#[derive(PartialEq)]pub struct Kind;#[allow(non_upper_case_glob
 #[path="../crates/sex-pdx/src/usb_net.rs"]pub mod usb_net;
 /// The display lease constants pci_command reads; `display_constants_match_sex_pdx` pins them to the real file.
 pub mod display_frames{pub const INTEL_SLOT:u64=27;pub const INTEL_REGISTERS:u64=0x140000;pub const AMD_SLOT:u64=29;pub const AMD_REGISTERS:u64=0x40000;}
+mod boot_display{pub fn nvidia_console(_:u64,_:u64)->Option<[u64;4]>{None}pub fn nvidia_framebuffers_disjoint(_:[u64;3])->Option<bool>{None}}
 mod virtio_boot{pub fn supported(vendor:u16,device:u16)->bool{vendor==crate::virtio::VENDOR&&device==crate::virtio::SOUND}}
 /// A lease that changes hands answers only while held; `PARKED` parks every lease here.
 mod lease_handover{pub static PARKED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);

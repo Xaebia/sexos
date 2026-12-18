@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'kernel/src/init.rs', 'fn-v1:bcf0d618772214eec447280e90e08cd5bb085c56ea0746e14ebdf94c604bc9a5'),  # Merge of Gemini mw3 a14-hw (sexacpi_id in boot route Ids, sealed Acpi->Display/Bell routes) with master's sexgpu_id; Acpi moved to Svc 17. No wait or timer code changed., 2026-12-18
+
     ('timed', 'servers/sexnet/src/main.rs', '8736223a7623d33ecc9efae2e4aa4971b817f2fa6845b40940abf37ad77f57e1'),  # Use armed_bits(lease.bits()) on net_irq and mod wifi_mt76 dispatch; wait shape safe, 2026-12-18
 
     ('acpi', '9fa4f06e62ff3ccda1c3e804a3120584016993acd5434de939e52d331776164a', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # Call send_platform_caps on boot in servers/sexacpi/src/main.rs to forward ATIF caps and SoundWire DisCo props; wait loop unchanged, 2026-12-18
@@ -33,6 +35,12 @@ PINS = (
 
     ('timed', 'apps/spindle/src/main.rs', '3c08ea7cf684d33c2ac0e76135e13070cfb75e5fb6ec4cae0ce3d6a476cf5bdf'),  # PR 1196: 5 GHz selection + hidden 5 GHz rescan wiring; sys_wait_self_ticks main loop wait unchanged, 2026-12-18
 
+    ('observer', 'kernel/src/app_resources.rs', '619838006bec92261fcea4daf28b116b62f1fbe4bf182e5a8712f939895fca31'),  # Merge of the boot image capture change (PR 1504: capture_boot_image takes segment spans from the shared image parse) with the GPU memory loan (PR 1501: watches, end_loans). Both were pinned separately; no observer path changed by the merge., 2026-12-18
+
+    ('timed', 'kernel/src/init.rs', 'fn-v1:63adcb843c3345307e10f18b1b940278a7bbef2f896805cf0c09412da7b1f346'),  # Merge of the boot route tables (PR 1504: PAGING, CLOSE, SEALED rows through grant_routes) with the GPU service additions (PR 1501: sexgpu_id in service_ids, service_memory::reserve, SWEEP_SLOT 265 grant loop). No wait or timer code changed., 2026-12-18
+
+    ('observer', 'kernel/src/app_resources.rs', 'b3a941875178f967d8ab638117394d9208ce453246106a49b9f21db8446f9850'),  # watches(holder, client): a read of the watch table under the program table lock (no observer change; GPU memory loan), 2026-12-06, 2026-12-06
+    ('timed', 'kernel/src/init.rs', 'fn-v1:d84f13ac54760bebbe8a0cc21f7d8242e0cc4b1b9fc71738903fff9fdb51a9c6'),  # GPU service joins boot routes (Files firmware read) and gets a service arena; no wait change, 2026-12-10
     ('observer', 'servers/silk-shell/src/main.rs', 'wait-v2:d51a2850b21e23655598c70aac239b3a6db6868c6e21fa73a9f71c6307d9ad1e'),  # x17 rollup: #1306 proof switch removal deletes yield spins from proof-only code; live observer path unchanged, 2026-12-17
 
     ('timed', 'servers/sexnet/src/main.rs', 'f86928ea80829d09493729fad56d317ee4fd2dd94f2c81a46ec2ed73ede16a23'),  # x17 rollup: #1293 proof-profile removal; live wait loop unchanged, 2026-12-17

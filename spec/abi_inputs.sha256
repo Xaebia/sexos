@@ -48,7 +48,7 @@ f5c2c525a209b029c33f51624abcd4237e215885809d5b8565237f5a6a12e978  crates/sex-pdx
 
 164249ea4f01c7ffed97bec436f261a03c4a9a12834862eecc52a464dd4ca8ee  crates/sex-pdx/src/display_ready.rs
 
-0335b0976b79354697e41a2112a1ee195b23a5b6d6d389179a3d495861916286  crates/sex-pdx/src/dma_lend.rs
+6d658986cf496618bfdcd64c4e9aa3b153824fc273003da0b6056b0636087fc1  crates/sex-pdx/src/dma_lend.rs
 
 b16768a8983ba57d17b51949bede4bdb4b6dcfd3981d47d64420680edd45f655  crates/sex-pdx/src/document.rs
 
@@ -62,7 +62,7 @@ e1a8e5b73c48cfd4cc079510a2c51eacd7f371f00dffabb5968962ca9f462e30  crates/sex-pdx
 
 3f377a4a91b79e25d50737cd939c37ec76f0a9d6ee7d2cd282901a014c7c05f4  crates/sex-pdx/src/entropy_source.rs
 
-b5cb396246800f4408ddbfaa808ae7e8ffe0e7671e3d76b9425404b4110e80de  crates/sex-pdx/src/fs.rs
+e2fae4b4a29bf552f773f2620a3762f82dc8b5f85e77cbae7c328eee5494cf0d  crates/sex-pdx/src/fs.rs
 
 a0f555cd3af59954d4dce9ae913d16ac90089c8fa1dd61ecfda1a25a85de899d  crates/sex-pdx/src/history_recovery.rs
 
@@ -142,11 +142,11 @@ f9bf5f1c92e000b7ed9072fe3e6343e3738ca61ce544f649ec02829e35b1142a  crates/sex-pro
 
 bb26c87962fd27b2fadfa620f3b5292aa6e1eb0cc569cb81e44cea9c3146fdea  crates/silkbar-model/src/lib.rs
 
-04ce1d15d9d2932849776c818da8edefe94dc54e4d39b03b72bd1e38ad9970d5  kernel/src/app_resources.rs
+619838006bec92261fcea4daf28b116b62f1fbe4bf182e5a8712f939895fca31  kernel/src/app_resources.rs
 
 f6246b2ba9d3c3aa8354736e5a1f51f9b55972b078efa2008a9e3d0e259125b3  kernel/src/boot_display_state.rs
 
-2eafb5712282b41be43a904b0c7967b7514887430ebd120c8a3472975fc6ee0c  kernel/src/boot_memory.rs
+55ee409070f0cfa5b40911206fa075e5415d50641dfd6c77122f1a1d4787ae56  kernel/src/boot_memory.rs
 
 2fd25f89091106c70503869c40f52cfeb6662fab8ddfcd2c6202d2e04550fe69  kernel/src/boot_network.rs
 
@@ -174,7 +174,7 @@ f25562e67603fc36890b49da80e63df399abc735214e9c6486594cd49f06b536  kernel/src/ipc
 
 cae67c2ff9adc1e53c84114f80246865f1b7dd70b6a2718098d45738ed846fda  kernel/src/ipc/sender.rs
 
-29a10683810d948ab8d909fc928ea0ce652542e0a256e3caea121fd416e85d66  kernel/src/pci_command.rs
+6a01604ff6fdcb0b528db25b78931551ca700a97ca0f6ce0188e9aa772645615  kernel/src/pci_command.rs
 
 1012a6dd88daadf52f48a92c2f087d6ba0f974612fa6300395fa9948a7d0d69b  kernel/src/service_restart.rs
 
