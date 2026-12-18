@@ -309,6 +309,7 @@ members = [
     "servers/patchwork",
     "crates/sex-build",
     "tools/sexbuild",
+    "tools/docroundtrip",
     "crates/sex-media-srv",
     "servers/sex-media-srv",
     "crates/sex-vault",

@@ -2492,6 +2492,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "docroundtrip"
+version = "0.1.0"
+dependencies = [
+ "burlesque-core",
+ "gridcraft-engine",
+ "roxmltree 0.21.2",
+ "serde_json",
+ "wordcraft-engine",
+ "zip 3.0.0",
+]
+
+[[package]]
 name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
