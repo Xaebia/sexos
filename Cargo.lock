@@ -6170,6 +6170,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ozakirun"
+version = "0.1.0"
+dependencies = [
+ "sex-bobbin",
+ "sex-ozaki",
+ "sex-pdx",
+ "sex-satin",
+ "talc",
+]
+
+[[package]]
 name = "p256"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8471,6 +8482,10 @@ dependencies = [
 
 [[package]]
 name = "sex-organize"
+version = "0.1.0"
+
+[[package]]
+name = "sex-ozaki"
 version = "0.1.0"
 
 [[package]]
