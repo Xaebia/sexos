@@ -417,7 +417,7 @@ pub fn refused(line: &[u8]) -> bool {
     let mut words = line.split(|b| b.is_ascii_whitespace()).filter(|w| !w.is_empty());
     match words.next() {
         // Files runs the graft when `go` is any of its words (`install` is its old name).
-        Some(b"graft") | Some(b"install") => words.any(|w| w == b"go"),
+        Some(b"graft") | Some(b"install") | Some(b"repair") => words.any(|w| w == b"go"),
         Some(b"format") | Some(b"mkfs") => true,
         _ => false,
     }

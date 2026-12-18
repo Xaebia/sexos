@@ -9,6 +9,7 @@ use sex_pdx::{
     SLOT_DMA_REGION, SLOT_FRAME_REGION, SLOT_BLOCK_BUFFER,
     BLOCK_READ, BLOCK_WRITE, BLOCK_SYNC, BLOCK_CAPACITY, BLOCK_SHUTDOWN,
     BLOCK_RAW_READ, BLOCK_RAW_WRITE, BLOCK_LAYOUT, BLOCK_READ_DEVICE,
+    BLOCK_SD_STATUS, BLOCK_SD_READ, BLOCK_SD_WRITE, BLOCK_SD_SYNC, BLOCK_SD_EJECT,
     BLOCK_ERR_BAD_CMD, BLOCK_ERR_BAD_LEN, BLOCK_ERR_NO_DEVICE,
     BLOCK_SECTOR_SIZE, BLOCK_MAX_XFER, BLOCK_MAX_RUN, BLOCK_CMD_RUN,
 };
@@ -22,6 +23,7 @@ const DEVICE_RUN: u64 = sex_pdx::fs::DEVICE_RUN;
 mod completion_wait;
 mod raid;
 mod ahci;
+mod sdhci;
 mod virtio_blk;
 mod controller_ready;
 mod apst;
@@ -1315,6 +1317,25 @@ fn probe_layout() {
     unsafe { LENS = lens; }
     let (kind, base, sectors) = layout_parts(lens);
     sex_pdx::serial_record!("[sexdrive.disk.layout] kind={} base={} sectors={} disk={}", kind, base, sectors, disk_sectors());
+    if matches!(lens, Lens::Store { .. }) && !raid::writes_refused() {
+        early_boot_update_tick();
+    }
+}
+
+fn early_boot_update_tick() {
+    let Ok(view) = sex_pdx::memory_region_view(sex_pdx::fs::BOOT_FACTS_SLOT, 0, 4096, QUERY_VIEW | READ) else { return };
+    let facts = unsafe { core::slice::from_raw_parts(view.virtual_address as *const u8, 96) };
+    if let Ok(Some(next)) = sex_disk::update::tick_early_boot_from_facts(&mut RawDisk, facts) {
+        let flushed = nvme_flush() == 0;
+        sex_pdx::serial_record!(
+            "[sexdrive.update.early_boot] slot={:?} trial={:?} attempts={} default_entry={} flushed={}",
+            next.current,
+            next.trial,
+            next.attempts,
+            next.default_entry(),
+            flushed as u8
+        );
+    }
 }
 
 fn layout_parts(lens: Lens) -> (&'static str, u64, u64) {
@@ -1330,17 +1351,32 @@ fn layout_parts(lens: Lens) -> (&'static str, u64, u64) {
     }
 }
 
-/// Reads whole sectors for the probe through the ordinary read path.
+/// Reads and writes whole sectors for layout probe and pre-Files early-boot update ticks.
 struct RawDisk;
 impl sex_disk::BlockDev for RawDisk {
     fn sectors(&self) -> u64 { disk_sectors() }
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), sex_disk::Error> {
-        unsafe { RAW = true; }
-        let status = nvme_read_into_mapped_va(lba * NVME_LBA_BYTES, buf.len() as u64, buf.as_mut_ptr() as u64, 0);
-        unsafe { RAW = false; }
-        if status == 0 { Ok(()) } else { Err(sex_disk::Error::Io) }
+        const STEP: usize = 4096;
+        for (i, chunk) in buf.chunks_mut(STEP).enumerate() {
+            let byte_off = lba.checked_mul(NVME_LBA_BYTES).and_then(|b| b.checked_add((i * STEP) as u64)).ok_or(sex_disk::Error::Invalid)?;
+            unsafe { RAW = true; }
+            let status = nvme_read_into_mapped_va(byte_off, chunk.len() as u64, chunk.as_mut_ptr() as u64, 0);
+            unsafe { RAW = false; }
+            if status != 0 { return Err(sex_disk::Error::Io); }
+        }
+        Ok(())
     }
-    fn write(&mut self, _: u64, _: &[u8]) -> Result<(), sex_disk::Error> { Err(sex_disk::Error::Io) }
+    fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), sex_disk::Error> {
+        const STEP: usize = 4096;
+        for (i, chunk) in buf.chunks(STEP).enumerate() {
+            let byte_off = lba.checked_mul(NVME_LBA_BYTES).and_then(|b| b.checked_add((i * STEP) as u64)).ok_or(sex_disk::Error::Invalid)?;
+            unsafe { RAW = true; }
+            let status = nvme_write_one_block(byte_off, chunk.len() as u64, chunk.as_ptr() as u64);
+            unsafe { RAW = false; }
+            if status != 0 { return Err(sex_disk::Error::Io); }
+        }
+        Ok(())
+    }
 }
 
 /// BLOCK_LAYOUT's reply: kind in the low byte, the whole disk's sectors above it.
@@ -3918,13 +3954,30 @@ fn service_next_request(next: &mut Option<sex_pdx::PdxMessage>){
 
     // The numeric selector is local to this domain. Its paired peer
     // must match authenticated provenance before any shared byte access.
-    let io = matches!(cmd, BLOCK_READ | BLOCK_WRITE | BLOCK_RAW_READ | BLOCK_RAW_WRITE);
+    let io = matches!(
+        cmd,
+        BLOCK_READ | BLOCK_WRITE | BLOCK_RAW_READ | BLOCK_RAW_WRITE | BLOCK_SD_READ | BLOCK_SD_WRITE
+    );
     let block_view = if io {
         block_buffer_view(msg.caller_pd, _buf_cap, size,
-            if cmd == BLOCK_READ || cmd == BLOCK_RAW_READ { WRITE } else { READ })
+            if matches!(cmd, BLOCK_READ | BLOCK_RAW_READ | BLOCK_SD_READ) { WRITE } else { READ })
     } else { None };
+    // Enforce pure caller authorization across ALL 5 BLOCK_SD_* opcodes (`sexfiles` peer only).
+    let sd_cmd = matches!(
+        cmd,
+        BLOCK_SD_STATUS | BLOCK_SD_READ | BLOCK_SD_WRITE | BLOCK_SD_SYNC | BLOCK_SD_EJECT
+    );
+    let sd_caller_ok = if sd_cmd {
+        let peer = sex_pdx::memory_region_info(SLOT_BLOCK_BUFFER).ok().and_then(|i| i.peer_pd);
+        sdhci::sd_block_caller_allowed(msg.caller_pd, peer)
+    } else {
+        true
+    };
     // [sexblock.abi.request.decode] — dispatch on typed command
-    let reply_val: u64 = if io
+    let reply_val: u64 = if !sd_caller_ok {
+        serial_println!("[sexdrive.sd.refused] caller={} cmd={}", msg.caller_pd, cmd);
+        BLOCK_ERR_NO_DEVICE
+    } else if io
         && (size == 0 || size > BLOCK_MAX_RUN || offset % BLOCK_SECTOR_SIZE != 0) {
         BLOCK_ERR_BAD_LEN
     } else if powered_down() && cmd != BLOCK_CAPACITY {
@@ -4019,6 +4072,41 @@ fn service_next_request(next: &mut Option<sex_pdx::PdxMessage>){
             }
             status
         }
+        BLOCK_SD_STATUS => sdhci::status_word(),
+        BLOCK_SD_READ => {
+            let va = block_view.map(|v| v.virtual_address).unwrap_or(0);
+            if va == 0 || va == u64::MAX {
+                BLOCK_ERR_NO_DEVICE
+            } else {
+                let buf = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, size as usize) };
+                match sdhci::read(offset, buf) {
+                    Ok(()) => sex_pdx::BLOCK_OK,
+                    Err(sdhci::SdhciError::BadLength) => BLOCK_ERR_BAD_LEN,
+                    Err(_) => BLOCK_ERR_NO_DEVICE,
+                }
+            }
+        }
+        BLOCK_SD_WRITE => {
+            let va = block_view.map(|v| v.virtual_address).unwrap_or(0);
+            if va == 0 || va == u64::MAX {
+                BLOCK_ERR_NO_DEVICE
+            } else {
+                let buf = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, size as usize) };
+                match sdhci::write(offset, buf) {
+                    Ok(()) => sex_pdx::BLOCK_OK,
+                    Err(sdhci::SdhciError::BadLength) => BLOCK_ERR_BAD_LEN,
+                    Err(_) => BLOCK_ERR_NO_DEVICE,
+                }
+            }
+        }
+        BLOCK_SD_SYNC => match sdhci::sync() {
+            Ok(()) => sex_pdx::BLOCK_OK,
+            Err(_) => BLOCK_ERR_NO_DEVICE,
+        },
+        BLOCK_SD_EJECT => match sdhci::eject() {
+            Ok(()) => sex_pdx::BLOCK_OK,
+            Err(_) => BLOCK_ERR_NO_DEVICE,
+        },
         _ => {
             serial_println!(
                 "[sexdrive.block.typed] cmd={} ERR_BAD_CMD unknown",
@@ -4093,11 +4181,13 @@ pub extern "C" fn _start() -> ! {
         // when no NVMe controller came up. A machine with both serves NVMe.
         if !unsafe { NVME_IO_STATE.ready } && ahci_probe() { storage_selftests(); }
         if !unsafe { NVME_IO_STATE.ready } && !ahci::ready() && virtio_blk_probe() { storage_selftests(); }
+        let sd_ready = sdhci::probe();
         reserve_spare_bounce();
+        let _ = sd_ready;
     }
     else { serial_println!("[sexdrive.dma.region.err] ready=0"); }
     // Boot timing (#309, scripts/boot_time_gate.py): disk up and self-tested.
-    sex_pdx::serial_record!("[sexdrive.boot.storage] nvme={} ahci={} virtio={}", unsafe { NVME_IO_STATE.ready } as u8, ahci::ready() as u8, virtio_blk::ready() as u8);
+    sex_pdx::serial_record!("[sexdrive.boot.storage] nvme={} ahci={} virtio={} sd={}", unsafe { NVME_IO_STATE.ready } as u8, ahci::ready() as u8, virtio_blk::ready() as u8, sdhci::status_word() & 4 != 0);
     xhci_probe_mmio();
     // No spin "for the shell" here (#309): the bind below is a call, so it already
     // waits for the shell, and Files waits on this service.

@@ -20,6 +20,7 @@ mod model;
 mod os_migrator;
 mod profile_sync;
 mod setup;
+mod updater;
 mod updates;
 mod wink;
 
@@ -141,6 +142,14 @@ fn load_info(window: &mut Window, m: &mut Model, gui: &mut GuiState, page: &str)
         gui.updates.local_version = updates::parse_local_version(data);
         if !gui.updates.config_loaded {
             load_dotfiles_config(window, gui);
+        }
+        if gui.updates.system_status_len == 0 {
+            let ufacts = updater::UpdateFacts::parse(data);
+            if ufacts.installed {
+                let mut sbuf = [0u8; 96];
+                let sn = ufacts.format_status_banner(&mut sbuf);
+                gui.updates.set_system_status(&sbuf[..sn]);
+            }
         }
     }
     let mut text = [0u8; model::INFO_MAX];
@@ -274,87 +283,20 @@ fn save_dotfiles_config(window: &mut Window, gui: &mut GuiState, m: &mut Model) 
     false
 }
 
-/// Fetches `sexos-update.txt` from the configured release feed URL and compares against local version.
+/// Fetches `sexos-update.txt` + signatures, verifies them via `sexfiles`, and updates status.
 fn check_system_update(window: &mut Window, gui: &mut GuiState, m: &mut Model) {
     let _ = load_info(window, m, gui, "updates");
-    let mut url_buf = [0u8; 256];
-    let Some(url_len) = updates::build_update_index_url(gui.updates.config.feed_url_str(), &mut url_buf) else {
-        gui.updates.update_result = updates::UpdateCheckResult::Error;
-        gui.updates.set_system_status(b"Invalid release feed URL (must start with https:// or http://).");
-        m.say("Invalid release feed URL.");
-        return;
-    };
-    let url = core::str::from_utf8(&url_buf[..url_len]).unwrap_or("");
-    gui.updates.set_system_status(b"Checking for SexOS updates...");
-    m.say("Checking for SexOS updates...");
-    show(window, m, gui);
-
-    match http_get_bounded(window, url, None, updates::UPDATE_INDEX_MAX_BYTES) {
-        Ok((200, body)) => {
-            if let Some(index) = updates::parse_update_index(&body) {
-                let local = gui.updates.local_version.unwrap_or(0);
-                let result = updates::compare_update(local, index);
-                gui.updates.update_result = result;
-                gui.updates.system_checked = true;
-                let mut banner = [0u8; 96];
-                let blen = updates::format_update_banner(result, &mut banner);
-                gui.updates.set_system_status(&banner[..blen]);
-                sex_pdx::serial_record!(
-                    "[settings.updates.check] local={} remote={} bytes={}",
-                    local,
-                    index.version,
-                    index.bytes
-                );
-                m.say(core::str::from_utf8(&banner[..blen]).unwrap_or("Update check complete."));
-            } else {
-                gui.updates.update_result = updates::UpdateCheckResult::Error;
-                gui.updates.set_system_status(b"Update check failed: invalid sexos-update.txt format.");
-                m.say("Invalid sexos-update.txt response.");
-            }
-        }
-        Ok((status, _)) => {
-            gui.updates.update_result = updates::UpdateCheckResult::Error;
-            let msg = format!("Update check failed: HTTP {}", status);
-            gui.updates.set_system_status(msg.as_bytes());
-            sex_pdx::serial_record!("[settings.updates.check] http_status={}", status);
-            m.say("Update check failed.");
-        }
-        Err(why) => {
-            gui.updates.update_result = updates::UpdateCheckResult::Error;
-            let msg = format!("Update check failed: {}", why);
-            gui.updates.set_system_status(msg.as_bytes());
-            sex_pdx::serial_record!("[settings.updates.check] error={}", why);
-            m.say("Update check failed.");
-        }
-    }
+    #[cfg(all(not(test), target_os = "none"))]
+    updater::live::check_and_verify(window, gui, m, show, http_get_bounded);
 }
 
-/// Launches Spindle (with network) to run the signed A/B system update, or guides the user cleanly.
-fn install_system_update(gui: &mut GuiState, m: &mut Model) {
-    let custom_feed = gui.updates.config.feed_url_len > 0
-        && gui.updates.config.feed_url_str() != updates::DEFAULT_FEED_URL;
-    match sex_app::launch::run(b"spindle", b"", true, 1) {
-        Ok(()) => {
-            if custom_feed {
-                let msg = format!("Spindle launched - run: update {}", gui.updates.config.feed_url_str());
-                gui.updates.set_system_status(msg.as_bytes());
-            } else {
-                gui.updates.set_system_status(b"Spindle launched! Run 'update' to graft the new SexOS release.");
-            }
-            sex_pdx::serial_record!("[settings.updates.install] launched=spindle");
-            m.say("Spindle launched for SexOS update.");
-        }
-        Err(_) => {
-            if custom_feed {
-                let msg = format!("Open Spindle (Super+Enter) & run: update {}", gui.updates.config.feed_url_str());
-                gui.updates.set_system_status(msg.as_bytes());
-            } else {
-                gui.updates.set_system_status(b"Open Spindle (Super+Enter) and run: update");
-            }
-            sex_pdx::serial_record!("[settings.updates.install] launched=guide");
-            m.say("Open Spindle (Super+Enter) and run 'update'.");
-        }
-    }
+/// Directly verifies, downloads (Patchwork delta with full-image fallback), and stages the OTA
+/// update into the inactive A/B slot via `sexfiles` `w::UPDATE`.
+fn install_system_update(window: &mut Window, gui: &mut GuiState, m: &mut Model) {
+    let _ = load_info(window, m, gui, "updates");
+    #[cfg(all(not(test), target_os = "none"))]
+    updater::live::install_direct(window, gui, m, show, http_get_bounded);
+    let _ = load_info(window, m, gui, "updates");
 }
 
 /// Syncs known dotfiles from `https://raw.githubusercontent.com/<owner>/<repo>/<branch>/<path>`.
@@ -514,6 +456,34 @@ fn run_install_action(window: &mut Window, gui: &mut GuiState, m: &mut Model, go
 }
 
 /// Bounded-timeout `sexnet` Wi-Fi status RPC (`sex_pdx::wifi_status`).
+fn refresh_monitors_live(gui: &mut GuiState) {
+    if let Some(s) = sex_pdx::display_monitors::query_monitors() {
+        gui.monitor_count = s.count;
+        gui.monitor_vw = s.virtual_w;
+        gui.monitor_vh = s.virtual_h;
+        sex_pdx::serial_record!("[settings.monitors] count={} virtual={}x{}", s.count, s.virtual_w, s.virtual_h);
+    }
+}
+
+fn refresh_hw_auth_live(gui: &mut GuiState) {
+    if let Some(fp) = sex_pdx::usb_auth::query_fingerprint() {
+        gui.fp_ready = fp.ready;
+        gui.fp_enrolled = fp.enrolled_count;
+        gui.fp_matched = fp.last_matched_id;
+    } else {
+        gui.fp_ready = false;
+        gui.fp_enrolled = 0;
+        gui.fp_matched = 0;
+    }
+    if let Some(fido) = sex_pdx::usb_auth::query_fido() {
+        gui.fido_present = fido.present;
+        gui.fido_wink = fido.supports_wink;
+    } else {
+        gui.fido_present = false;
+        gui.fido_wink = false;
+    }
+}
+
 fn wifi_rpc(action: u64, a: u64, b: u64) -> Option<u64> {
     use sex_pdx::wifi_status as ws;
     sex_pdx::pdx_call_checked(sex_pdx::SLOT_NET, ws::OP, action, a, b).ok()?;
@@ -1457,6 +1427,10 @@ pub extern "C" fn _start() -> ! {
                                         load_wifi_conf(&mut window, gui);
                                     }
                                     refresh_wifi_live(gui);
+                                } else if v == SidebarView::Display {
+                                    refresh_monitors_live(gui);
+                                } else if v == SidebarView::Privacy {
+                                    refresh_hw_auth_live(gui);
                                 }
                             }
                             UiAction::FocusSearch => {
@@ -1720,11 +1694,14 @@ pub extern "C" fn _start() -> ! {
                                 check_system_update(&mut window, gui, &mut m);
                             }
                             UiAction::InstallSystemUpdate => {
-                                install_system_update(gui, &mut m);
+                                install_system_update(&mut window, gui, &mut m);
                             }
                             UiAction::RefreshUpdates => {
+                                gui.updates.system_status_len = 0;
                                 let _ = load_info(&mut window, &mut m, gui, "updates");
-                                gui.updates.set_system_status(b"A/B slot status refreshed from Files.");
+                                if gui.updates.system_status_len == 0 {
+                                    gui.updates.set_system_status(b"A/B slot status refreshed from Files.");
+                                }
                                 m.say("Update status refreshed.");
                             }
                             UiAction::SaveDotfilesConfig => {
@@ -1747,6 +1724,49 @@ pub extern "C" fn _start() -> ! {
                                 load_wifi_conf(&mut window, gui);
                                 refresh_wifi_live(gui);
                                 m.say("Wi-Fi status and /data/wifi.conf refreshed.");
+                            }
+                            UiAction::RefreshMonitors => {
+                                refresh_monitors_live(gui);
+                                m.say("Display topology refreshed.");
+                            }
+                            UiAction::ArrangeSecondary(kind) => {
+                                let arr = sex_pdx::display_monitors::Arrangement::from_u8(kind)
+                                    .unwrap_or(sex_pdx::display_monitors::Arrangement::RightOf);
+                                if sex_pdx::display_monitors::arrange_monitor(u32::MAX, arr, 0, 0, 0) {
+                                    gui.monitor_mirror = arr == sex_pdx::display_monitors::Arrangement::Mirror;
+                                    refresh_monitors_live(gui);
+                                    m.say("Monitor arrangement updated.");
+                                } else {
+                                    m.say("Connect an external display first to arrange it.");
+                                }
+                            }
+                            UiAction::RefreshHardwareAuth => {
+                                refresh_hw_auth_live(gui);
+                                m.say("Fingerprint and security key status refreshed.");
+                            }
+                            UiAction::EnrollFingerprint => {
+                                if sex_pdx::usb_auth::enroll_fingerprint(1) {
+                                    // Record biometric enrollment handle sealed inside Leeloo keychain (never plaintext on disk).
+                                    let _ = sex_app::keychain::add(
+                                        "biometric.fp.1",
+                                        sex_pdx::usb_auth::BIOMETRIC_KEYCHAIN_KIND,
+                                        "",
+                                        "settings,silk-shell",
+                                        "Enrolled USB fingerprint slot 1 (MOC preferred)",
+                                        "enrolled:slot=1",
+                                    );
+                                    refresh_hw_auth_live(gui);
+                                    m.say("Fingerprint enrollment started — touch the sensor 3 times.");
+                                } else {
+                                    m.say("No USB fingerprint sensor detected.");
+                                }
+                            }
+                            UiAction::WinkFidoKey => {
+                                if sex_pdx::usb_auth::fido_request(sex_pdx::usb_auth::FIDO_WINK, 0, 0).is_some() {
+                                    m.say("Sent wink signal to FIDO2 security key.");
+                                } else {
+                                    m.say("No FIDO2 security key with wink support attached.");
+                                }
                             }
                             UiAction::WifiConnectKnown(idx) => {
                                 if idx < gui.wifi.known_count {

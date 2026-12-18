@@ -3159,6 +3159,7 @@ version = "0.1.0"
 dependencies = [
  "loom-core",
  "loom-remote",
+ "miniz_oxide 0.9.1",
  "sex-app",
  "sex-archive",
  "sex-config",
@@ -3166,11 +3167,13 @@ dependencies = [
  "sex-font",
  "sex-icons",
  "sex-image",
+ "sex-office",
  "sex-pdx",
  "sex-ssh",
  "sex-theme",
  "sex-volumes",
  "sha2 0.10.9",
+ "voyeur",
 ]
 
 [[package]]
@@ -7971,6 +7974,7 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 name = "patchwork"
 version = "0.1.0"
 dependencies = [
+ "ed25519-compact",
  "sex-crypt",
  "sha2 0.10.9",
 ]
@@ -9913,6 +9917,7 @@ dependencies = [
  "blake3",
  "crc32fast",
  "ed25519-compact",
+ "patchwork",
  "sex-crypt",
  "sha2 0.10.9",
 ]
@@ -10011,6 +10016,10 @@ dependencies = [
  "psl",
  "zune-inflate",
 ]
+
+[[package]]
+name = "sex-fingerprint"
+version = "0.1.0"
 
 [[package]]
 name = "sex-font"
@@ -10400,6 +10409,7 @@ version = "0.1.0"
 name = "sex-office"
 version = "0.1.0"
 dependencies = [
+ "sex-archive",
  "sex-font",
  "sex-icons",
  "sex-pdx",
@@ -10883,6 +10893,7 @@ dependencies = [
 name = "sexfiles"
 version = "0.1.0"
 dependencies = [
+ "patchwork",
  "sex-config",
  "sex-crypt",
  "sex-disk",
@@ -10901,6 +10912,10 @@ dependencies = [
 [[package]]
 name = "sexfs"
 version = "0.1.0"
+dependencies = [
+ "loom-core",
+ "voyeur",
+]
 
 [[package]]
 name = "sexgate"
@@ -11045,6 +11060,8 @@ dependencies = [
 name = "sexusb"
 version = "0.1.0"
 dependencies = [
+ "sex-fingerprint",
+ "sex-hwdb",
  "sex-pdx",
  "sex-rt",
  "sex-thunderbolt",

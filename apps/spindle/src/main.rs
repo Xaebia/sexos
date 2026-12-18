@@ -801,6 +801,11 @@ impl core::fmt::Write for Cursor<'_> {
         Ok(())
     }
 }
+fn fmt_line(buf: &mut [u8], args: core::fmt::Arguments) -> usize {
+    let mut w = Cursor { buf, len: 0 };
+    let _ = core::fmt::Write::write_fmt(&mut w, args);
+    w.len
+}
 
 /// A command typed while the session was being saved; it runs when the save ends.
 /// A line the tether brought: shown as `remote> LINE`, then run as if typed, unless it
@@ -904,8 +909,9 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             sb.push(b"  graft [go] [GIB] [IMG]   put SexOS beside the other systems on this disk; without go, only plans");
             sb.push(b"  graft parts              list GPT partitions (type, size, replaceable status)");
             sb.push(b"  graft replace N [go]     safely replace ONLY partition #N with SexOS A/B + Store");
-            sb.push(b"  update [URL]           get the newest signed release into the other system slot, tried once");
-            sb.push(b"  boot once ENTRY|nvidia start a boot menu entry on the next start only, then restart");
+            sb.push(b"  graft repair [go] [IMG]  scan & repair GPT/ESP/broken slot without touching /store (alias: repair)");
+            sb.push(b"  update [URL|rollback]    install newest signed release, or roll back to previous slot");
+            sb.push(b"  boot once ENTRY|nvidia | boot rollback   one-time boot entry or safe rollback");
             sb.push(b"  firmware nvidia [PATH] put the NVIDIA GPU firmware (fetched to /NVGSP.PAK) on the EFI partition");
             sb.push(b"  gpu nvidia on|off|status power the NVIDIA GPU on or back off (D3cold) without a reboot");
             sb.push(b"  spawn N C    start C background copies of program N");
@@ -1536,7 +1542,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
         b"firmware" => {unsafe{update_command::firmware(args,sb);}true},
         b"pkg" => {unsafe{pkg_command::PKG.command(args,sb);}true},
         b"silk" => {unsafe{(*core::ptr::addr_of_mut!(silk_command::SILK)).command(args,sb);}true},
-        b"cd"|b"pwd"|b"mkdir"|b"rm"|b"mv"|b"cat"|b"sum"|b"write"|b"append"|b"touch"|b"df"|b"graft"|b"install"|b"mount"|b"unmount"|b"organize" => unsafe{fs_commands::FS.submit_line(cmd,args,sb)},
+        b"cd"|b"pwd"|b"mkdir"|b"rm"|b"mv"|b"cat"|b"sum"|b"write"|b"append"|b"touch"|b"df"|b"graft"|b"install"|b"repair"|b"mount"|b"unmount"|b"organize" => unsafe{fs_commands::FS.submit_line(cmd,args,sb)},
         // Dreamroot (formerly Date, program `date`): the calendar window. `run +net dreamroot`
         // adds the network for CalDAV.
         b"dreamroot" => {
@@ -1617,6 +1623,101 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
         b"service-state" => { service_state_command(args, sb); true }
         b"crashes" => { crashes_command(sb); true }
         b"hw" => { hw_command::command(args, sb); true }
+        b"monitors" => {
+            use sex_pdx::display_monitors::{arrange_monitor, query_monitors, Arrangement};
+            let mut words = args.split(|&b| b == b' ').filter(|w| !w.is_empty());
+            match words.next() {
+                None | Some(b"query") => {
+                    if let Some(s) = query_monitors() {
+                        let mut line = [0u8; 96];
+                        let n = fmt_line(&mut line, format_args!("monitors: count={} virtual={}x{}", s.count, s.virtual_w, s.virtual_h));
+                        sb.push(&line[..n]);
+                        serial_println!("[spindle.monitors.query] count={} virtual={}x{}", s.count, s.virtual_w, s.virtual_h);
+                    } else {
+                        sb.push(b"monitors: display query timed out");
+                    }
+                }
+                Some(b"arrange") => {
+                    let id = words.next().and_then(|w| core::str::from_utf8(w).ok()?.parse::<u32>().ok());
+                    let kind = words.next().and_then(|w| match w {
+                        b"left" => Some(Arrangement::LeftOf),
+                        b"right" => Some(Arrangement::RightOf),
+                        b"above" => Some(Arrangement::Above),
+                        b"below" => Some(Arrangement::Below),
+                        b"mirror" => Some(Arrangement::Mirror),
+                        b"primary" => Some(Arrangement::SetPrimary),
+                        _ => None,
+                    });
+                    let anchor = words.next().and_then(|w| core::str::from_utf8(w).ok()?.parse::<u32>().ok()).unwrap_or(0);
+                    let scale = words.next().and_then(|w| core::str::from_utf8(w).ok()?.parse::<u16>().ok()).unwrap_or(0);
+                    if let (Some(id), Some(kind)) = (id, kind) {
+                        let ok = arrange_monitor(id, kind, anchor, scale, 0);
+                        sb.push(if ok { b"monitors: arranged" } else { b"monitors: arrangement refused" });
+                        serial_println!("[spindle.monitors.arrange] id={} kind={:?} anchor={} scale={} ok={}", id, kind, anchor, scale, ok as u8);
+                    } else {
+                        sb.push(b"Use: monitors [query | arrange <id> <left|right|above|below|mirror|primary> [anchor] [scale]]");
+                    }
+                }
+                _ => sb.push(b"Use: monitors [query | arrange <id> <left|right|above|below|mirror|primary> [anchor] [scale]]"),
+            }
+            true
+        }
+        b"fido" => {
+            use sex_pdx::usb_auth::{fido_request, query_fido, FIDO_CLIENT_PIN_RETRIES, FIDO_WINK};
+            let mut words = args.split(|&b| b == b' ').filter(|w| !w.is_empty());
+            match words.next() {
+                None | Some(b"status") => {
+                    if let Some(st) = query_fido() {
+                        let mut line = [0u8; 96];
+                        let n = fmt_line(&mut line, format_args!(
+                            "fido: present={} ready={} cbor={} wink={} up={}",
+                            st.present as u8, st.ready as u8, st.supports_cbor as u8, st.supports_wink as u8, st.waiting_up as u8
+                        ));
+                        sb.push(&line[..n]);
+                        serial_println!("[spindle.fido.status] present={} cbor={} wink={}", st.present as u8, st.supports_cbor as u8, st.supports_wink as u8);
+                    } else {
+                        sb.push(b"fido: no CTAP2 security key attached");
+                    }
+                }
+                Some(b"wink") => {
+                    let ok = fido_request(FIDO_WINK, 0, 0).is_some();
+                    sb.push(if ok { b"fido: wink sent" } else { b"fido: wink unavailable" });
+                }
+                Some(b"pin") => {
+                    let ok = fido_request(FIDO_CLIENT_PIN_RETRIES, 0, 0).is_some();
+                    sb.push(if ok { b"fido: pin retries queried" } else { b"fido: pin query unavailable" });
+                }
+                _ => sb.push(b"Use: fido [status | wink | pin]"),
+            }
+            true
+        }
+        b"fp" => {
+            use sex_pdx::usb_auth::{enroll_fingerprint, query_fingerprint};
+            let mut words = args.split(|&b| b == b' ').filter(|w| !w.is_empty());
+            match words.next() {
+                None | Some(b"status") => {
+                    if let Some(st) = query_fingerprint() {
+                        let mut line = [0u8; 96];
+                        let n = fmt_line(&mut line, format_args!(
+                            "fp: ready={} enrolled={} matched_id={}",
+                            st.ready as u8, st.enrolled_count, st.last_matched_id
+                        ));
+                        sb.push(&line[..n]);
+                        serial_println!("[spindle.fp.status] ready={} enrolled={} matched={}", st.ready as u8, st.enrolled_count, st.last_matched_id);
+                    } else {
+                        sb.push(b"fp: no USB fingerprint sensor attached");
+                    }
+                }
+                Some(b"enroll") => {
+                    let id = words.next().and_then(|w| core::str::from_utf8(w).ok()?.parse::<u32>().ok()).unwrap_or(1);
+                    let ok = enroll_fingerprint(id);
+                    sb.push(if ok { b"fp: enrollment started (touch sensor 3x)" } else { b"fp: enrollment unavailable" });
+                    serial_println!("[spindle.fp.enroll] id={} ok={}", id, ok as u8);
+                }
+                _ => sb.push(b"Use: fp [status | enroll [id]]"),
+            }
+            true
+        }
         b"crash" if option_env!("SEXOS_CRASH_PROBE").is_some() => {
             // Test builds only: stop a service, or the kernel, as a fault would. `busy`
             // waits until the service is in the middle of a request; `hang` leaves it

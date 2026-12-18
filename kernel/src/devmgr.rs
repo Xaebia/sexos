@@ -2,6 +2,7 @@ use crate::hal::{HAL, HardwareAbstractionLayer};
 use crate::serial_println;
 use crate::ipc::DOMAIN_REGISTRY;
 use crate::capability::{CapabilityData, PciCapData, InterruptCapData, ProtectionDomain};
+use crate::device_lease::Kind;
 use sex_hwdb::manifest::Lease;
 
 // Which device goes to which service is data: the driver manifests in
@@ -86,14 +87,15 @@ pub fn init(sexdrive_pd_id: u32, sexdisplay_pd_id: u32, sexusb_pd_id: u32, sexne
                 serial_println!("[kernel.cap.class.skip] kind=Hda reason=display_audio vendor={:04x} device={:04x}", dev.vendor_id, dev.device_id);
                 false
             }
-            Lease::Hda => class_lease(&dev, crate::device_lease::Kind::Hda, pd, slot, first),
-            Lease::Ahci => class_lease(&dev, crate::device_lease::Kind::Ahci, pd, slot, first),
-            Lease::Wifi => class_lease(&dev, crate::device_lease::Kind::Wifi, pd, slot, first),
-            Lease::SerialIo => class_lease(&dev, crate::device_lease::Kind::SerialIo, pd, slot, first),
-            Lease::Thunderbolt => class_lease(&dev, crate::device_lease::Kind::Thunderbolt, pd, slot, first),
-            Lease::NvidiaGpu => class_lease(&dev, crate::device_lease::Kind::NvidiaGpu, pd, slot, first),
-            Lease::Generic => class_lease(&dev, crate::device_lease::Kind::Generic, pd, slot, first),
-            Lease::Acp => class_lease(&dev, crate::device_lease::Kind::Acp, pd, slot, first),
+            Lease::Hda => class_lease(&dev, Kind::Hda, pd, slot, first),
+            Lease::Ahci => class_lease(&dev, Kind::Ahci, pd, slot, first),
+            Lease::Sdhci => class_lease(&dev, Kind::Sdhci, pd, slot, first),
+            Lease::Wifi => class_lease(&dev, Kind::Wifi, pd, slot, first),
+            Lease::SerialIo => class_lease(&dev, Kind::SerialIo, pd, slot, first),
+            Lease::Thunderbolt => class_lease(&dev, Kind::Thunderbolt, pd, slot, first),
+            Lease::NvidiaGpu => class_lease(&dev, Kind::NvidiaGpu, pd, slot, first),
+            Lease::Generic => class_lease(&dev, Kind::Generic, pd, slot, first),
+            Lease::Acp => class_lease(&dev, Kind::Acp, pd, slot, first),
             Lease::Virtio => virtio(&dev, pd, slot, first),
             Lease::Display => display_lease(&dev, pd),
             Lease::IntelDisplay => display_registers_lease(&dev, pd, slot, 0, sex_pdx::display_frames::INTEL_REGISTERS),
