@@ -4857,7 +4857,7 @@ fn browser_text_binding_live(lifecycle: &surface_lifecycle::Lifecycle, owner: u3
     binding.admits(owner, task, sid) && bitmap_binding_live(lifecycle, binding)
 }
 
-static MEDIA_CAPTURE_OWNER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static mut MEDIA_CAPTURE_TRACKER: silkbar_model::MediaCaptureTracker = silkbar_model::MediaCaptureTracker::new();
 
 fn prepare_app_cleanup(lifecycle: &mut surface_lifecycle::Lifecycle, bar: &mut SilkBar) -> bool {
     // A retained scene cannot be retired or release cleanup custody.
@@ -4888,10 +4888,7 @@ fn prepare_app_cleanup(lifecycle: &mut surface_lifecycle::Lifecycle, bar: &mut S
                 }
                 FOCUSED_SURFACE_ID = refs.focused_sid;
                 bar.phase1.active_app_sid = refs.active_app_sid;
-                if MEDIA_CAPTURE_OWNER.load(core::sync::atomic::Ordering::Relaxed) == info.target_pd {
-                    MEDIA_CAPTURE_OWNER.store(0, core::sync::atomic::Ordering::Relaxed);
-                    bar.bell_state.media_capture_mask = 0;
-                }
+                let _ = MEDIA_CAPTURE_TRACKER.retire_owner(bar, info.target_pd);
                 TOKEN_BUF_OWNER = refs.token_owner;
                 TOKEN_BUF_CALL1_RECEIVED = refs.token_pending;
                 if !refs.token_pending { TOKEN_BUF_ARG0 = 0; TOKEN_BUF_ARG1 = 0; TOKEN_BUF_ARG2 = 0; }
@@ -5993,6 +5990,13 @@ pub extern "C" fn _start() -> ! {
                         }
                         continue;
                     }
+                    if msg.arg0 as u32 == UpdateKind::SetMediaCapture as u32 {
+                        if unsafe { MEDIA_CAPTURE_TRACKER.apply(&mut bar, msg.caller_pd, msg.arg0, msg.arg1, msg.arg2) } == Ok(true) {
+                            pending_paint.request_full();
+                            needs_top_strip_redraw = true;
+                        }
+                        continue;
+                    }
                     if bar.civil_enabled && msg.arg0 as u32==UpdateKind::SetClock as u32{continue;}
                     // For SetClock: capture old bar values and decode incoming
                     // BEFORE apply_update mutates bar. This gives accurate
@@ -6011,11 +6015,6 @@ pub extern "C" fn _start() -> ! {
 
                     let (applied, kind) = handle_silkbar_update(&mut bar, msg.arg0, msg.arg1, msg.arg2);
                     let mut should_redraw_top_strip = kind != UpdateKind::SetClock as u32;
-                    if applied && kind == UpdateKind::SetMediaCapture as u32 {
-                        MEDIA_CAPTURE_OWNER.store(if bar.bell_state.media_capture_mask != 0 { msg.caller_pd } else { 0 }, core::sync::atomic::Ordering::Relaxed);
-                        pending_paint.request_full();
-                        should_redraw_top_strip = true;
-                    }
                     if applied {
                         desk_theme::set_tint_idx(bar.phase1.accent_tint_idx);
                         if kind == UpdateKind::SetClock as u32 {
