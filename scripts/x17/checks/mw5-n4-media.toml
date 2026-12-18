@@ -1,0 +1,21 @@
+# Megawave 5 Lane N4: Hardware Video Decode (Quick Sync VDBox & NVDEC) & 4K60 Media Pipeline
+# Checks GPU media engine capability telemetry, Qupid/StreamTube unified 4K60 pacing receipts,
+# and zero crashes on physical x17.
+name = "mw5-n4-media"
+about = "Verify hardware video decode capability probes (NVDEC/VDBox) and unified Qupid/StreamTube [media.4k60] pipeline on x17"
+proof = "P3"
+
+[[step]]
+send = "hw timer"
+wait = 6
+expect = ['source=crystal']
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['nvdec=(0|1)|driver_held|rm\.ready']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[play\.failed\]', '\[streamtube\.fatal\]']

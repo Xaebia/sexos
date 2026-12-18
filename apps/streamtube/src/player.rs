@@ -795,11 +795,16 @@ impl Playback {
 
     #[allow(dead_code)]
     pub fn telemetry(&self) -> PlaybackTelemetry {
-        self.pacer.telemetry
+        self.player.as_ref().map_or(self.pacer.telemetry, |p| {
+            let mut t = p.telemetry();
+            t.frames_dropped_busy = self.pacer.telemetry.frames_dropped_busy;
+            t.rebuffer_count = self.pacer.telemetry.rebuffer_count;
+            t
+        })
     }
 
     fn log_perf(&self, tag: &str) {
-        let t = &self.pacer.telemetry;
+        let t = self.telemetry();
         sex_pdx::serial_record!(
             "[streamtube.perf.{}] fps_x100={} shown={} drop_late={} drop_busy={} dec_avg_us={} dec_max_us={} jitter_avg_us={} jitter_max_us={} ring={}/{} rebuffers={}",
             tag,
@@ -815,6 +820,10 @@ impl Playback {
             t.ring_cap,
             t.rebuffer_count
         );
+        if let Some(player) = self.player.as_ref() {
+            let (w, h) = player.size();
+            sex_pdx::serial_record!("{}", t.format_media_4k60_line("streamtube", w, h));
+        }
     }
 
     pub fn step(&mut self, window: &mut Window) -> Update {
@@ -946,6 +955,7 @@ impl Playback {
                 self.shown = true;
                 let wall_us = sex_media::monotonic_us() as i64;
                 self.pacer.record_present(wall_us, player.last_late_us());
+                let _ = player.evaluate_present(true);
                 if n < 3 || n % 150 == 0 {
                     sex_pdx::serial_record!(
                         "[streamtube.player.frame] n={} ms={} pcm_played={} worst_late_ms={}",

@@ -467,3 +467,29 @@ fn yuv420p_and_blit_4k60_throughput_benchmark() {
         );
     }
 }
+
+#[test]
+fn upgraded_machine_streamtube_config_loads_untouched() {
+    // Rule 1: existing 5-byte Stream Tube `settings` fixtures from prior SexOS builds
+    // must parse identically without migration.
+    let s1 = pipeline::StreamTubeSettings::parse_legacy(b"11061");
+    assert!(s1.sponsorblock);
+    assert!(s1.dearrow);
+    assert!(!s1.audio_only);
+    assert_eq!(s1.quality, 2160);
+    assert!(s1.high_resolution);
+
+    let s2 = pipeline::StreamTubeSettings::parse_legacy(b"0014");
+    assert!(!s2.sponsorblock);
+    assert!(!s2.dearrow);
+    assert!(s2.audio_only);
+    assert_eq!(s2.quality, 1080);
+    assert!(!s2.high_resolution);
+
+    let empty = pipeline::StreamTubeSettings::parse_legacy(b"");
+    assert!(!empty.sponsorblock);
+    assert!(!empty.dearrow);
+    assert!(!empty.audio_only);
+    assert_eq!(empty.quality, 1080);
+    assert!(!empty.high_resolution);
+}

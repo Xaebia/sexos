@@ -9,7 +9,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use sex_html::dom::{Dom, NodeId};
-use sex_media::{Decoder, Player, Step};
+use sex_media::{Decoder, Player, PresentAction, Step};
 use sex_web::{media_source::source, sex_html};
 use sex_web::{Fonts, Image};
 
@@ -277,9 +277,13 @@ impl Media {
                         self.first_picture_tick = sex_pdx::get_ticks();
                         sex_pdx::serial_record!("[web.media.first_frame] node={} at_ms={} w={} h={} mse={}",
                             self.node, at_ms, self.size.0, self.size.1, self.mse.is_some() as u8);
+                        let _ = p.evaluate_present(true);
+                        drew = true;
+                        self.frames += 1;
+                    } else if matches!(p.evaluate_present(true), PresentAction::Present) {
+                        drew = true;
+                        self.frames += 1;
                     }
-                    drew = true;
-                    self.frames += 1;
                     if self.relay.is_some() && (self.frames == 1 || self.frames == 30 || self.frames == 60 || self.frames % 300 == 0) {
                         let picture = p.picture();
                         let hash = picture.iter().step_by((picture.len() / 512).max(1))
@@ -305,6 +309,7 @@ impl Media {
                     if self.want_play {
                         self.want_play = false;
                         self.events.extend_from_slice(&["timeupdate", "pause", "ended"]);
+                        p.emit_4k60_telemetry("kaleidoscope");
                         web_record!("[web.media.ended] node={} frames={} sound_frames={} played={} err={}", self.node, self.frames, p.heard, p.played(), p.error().map_or(0, |e| e.0));
                     }
                     break;

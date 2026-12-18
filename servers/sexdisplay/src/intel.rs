@@ -797,6 +797,10 @@ pub fn gpu_selftest(width: u32, height: u32) -> bool {
     flush(so.virtual_address, pitch * h);
     let cpu_cycles = crate::decor::cycles_now().wrapping_sub(c1);
     let st = b.status(&mut bar, &mut mem);
+    if let Ok(id) = sex_pdx::device_identity(df::INTEL_SLOT) {
+        let vdbox = sex_gpu_intel::vdbox::HwDecodeProbe::probe(&mut bar, id.vendor, id.product);
+        sex_pdx::serial_record!("[display.intel.vdbox] available={}", vdbox.is_available() as u8);
+    }
     sex_pdx::serial_record!("[display.intel.gpu] step=selftest ok={} engine=bcs0 fill_ok={} copy_ok={} bytes={} start_cycles={} fill_cycles={} gpu_copy_cycles={} cpu_copy_cycles={} execlist={:#x} csb_write={} esr={:#x} fault={:#x}",
         (fill_ok && copy_ok) as u8, fill_ok as u8, copy_ok as u8, pitch * h, start_cycles, fill_cycles, copy_cycles, cpu_cycles, st.execlist, st.csb_write, st.esr, st.fault);
     if !(fill_ok && copy_ok) { gpu_failed(&b, &mut bar, &mut mem, "verify"); return false; }

@@ -87,3 +87,33 @@ fn a_dark_gpu_replays_faithfully() {
     let rep = player.report();
     assert!(rep.exact(), "{rep}");
 }
+
+#[test]
+fn vdbox_probe_dark_gpu_replays_faithfully() {
+    use std::cell::RefCell;
+    use harness::trace::{Recorder, Tap};
+    use sex_gpu_intel::vdbox::{HwDecodeProbe, ProbeUnavailableReason, VdboxProbeResult};
+    struct Dark;
+    impl Regs for Dark { fn read32(&mut self, _: u32) -> u32 { u32::MAX } fn write32(&mut self, _: u32, _: u32) {} }
+    struct R<'a>(Recorder<'a, Dark, Trace>);
+    impl Mmio for R<'_> {
+        fn read(&mut self, o: u32) -> u32 { self.0.read32(o) }
+        fn write(&mut self, o: u32, v: u32) { self.0.write32(o, v) }
+    }
+    let cell = RefCell::new(Trace::default());
+    {
+        let mut bar = R(Recorder::new(Dark, Tap::new(&cell)));
+        assert_eq!(
+            HwDecodeProbe::probe(&mut bar, 0x8086, 0x9a49),
+            VdboxProbeResult::Unavailable(ProbeUnavailableReason::UnclaimedMmio)
+        );
+    }
+    let trace = cell.into_inner();
+    let player = Player::new(&trace, Mode::Strict);
+    assert_eq!(
+        HwDecodeProbe::probe(&mut Bar(player.regs()), 0x8086, 0x9a49),
+        VdboxProbeResult::Unavailable(ProbeUnavailableReason::UnclaimedMmio)
+    );
+    let rep = player.report();
+    assert!(rep.exact(), "{rep}");
+}
