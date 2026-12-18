@@ -8,6 +8,7 @@ on:
     branches-ignore: [master]
     paths:
     - 'ports/jsc/**'
+    - 'scripts/jsc_gate.py'
     - 'crates/sex-libc/**'
     - 'scripts/build_sysroot.sh'
     - '.github/workflows/jsc.yml'
@@ -15,6 +16,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: jsc-${{ github.ref }}
@@ -68,8 +70,51 @@ jobs:
       if: always()
       with:
         name: jsc-build
+        retention-days: 7
         path: |
           ${{ runner.temp }}/jsc-build.log
           ${{ runner.temp }}/jsc-errors.txt
           ${{ runner.temp }}/jsc/build/bin/jsc
+        if-no-files-found: ignore
+
+  run:
+    # First runs of jsc on SexOS, under QEMU, on the newest image master's CI packed
+    # (jsc is one static program: it needs no rebuild of the system).
+    name: jsc runs on SexOS (QEMU)
+    runs-on: ubuntu-26.04
+    needs: jsc
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+    - uses: actions/checkout@v4
+    - uses: ./.github/actions/setup
+      with:
+        media: "false"
+        target-cache: none
+        limine: "false"
+    - uses: actions/download-artifact@v4
+      with:
+        name: jsc-build
+        path: ${{ runner.temp }}/jsc-build
+    - name: The newest packed image of master
+      run: |
+        for id in $(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch master --limit 30 --json databaseId --jq '.[].databaseId'); do
+          if gh run download "$id" --repo "$GITHUB_REPOSITORY" -n sexos-image -D "$RUNNER_TEMP/sexos-image" 2>/dev/null; then
+            echo "[jsc.run] image from CI run $id"; break
+          fi
+        done
+        [ -f "$RUNNER_TEMP/sexos-image/image.tar.zst" ] || { echo "no sexos-image artifact found on master's recent CI runs (they are kept 2 days)"; exit 1; }
+        tar -I zstd -xf "$RUNNER_TEMP/sexos-image/image.tar.zst"
+        rm -rf "$RUNNER_TEMP/sexos-image"
+    - name: jsc runs
+      run: |
+        truncate -s 1G "$RUNNER_TEMP/blank-jsc.img"
+        python3 scripts/jsc_gate.py --iso sexos-v1.0.0.iso --jsc "$(find "$RUNNER_TEMP/jsc-build" -name jsc -type f | head -1)" \
+          --source-disk "$RUNNER_TEMP/blank-jsc.img" --out "$RUNNER_TEMP/jsc-run"
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: jsc-run
+        path: ${{ runner.temp }}/jsc-run/*.log
         if-no-files-found: ignore
