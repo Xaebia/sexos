@@ -844,3 +844,361 @@ fn failed_update_leaves_existing_esp_nvgsp_untouched_while_success_commits() {
         assert_eq!(f.read_file(&mut esp, "/EFI/SEXOS/NVGSP.PAK").unwrap(), new_nv);
     }
 }
+
+#[test]
+fn legacy_slot_metadata_without_epoch_or_attempts_stays_healthy_untouched() {
+    use crate::fat::{self, Fat};
+    use crate::gpt::TYPE_SEXOS_DATA;
+
+    // 1. Unit checks across all legacy Trial states predating `epoch=` and `attempts=`.
+    for legacy_trial in ["none", "pending", "started", "failed"] {
+        let menu = format!(
+            "{MENU_MARK}\n# sexos-state version=7 candidate=8 current=b trial={legacy_trial} prev=3\nDEFAULT_ENTRY=1\n:SexOS\n    PROTOCOL=limine\n"
+        );
+        let (st, is_legacy) = State::parse_with_legacy(menu.as_bytes()).unwrap();
+        assert!(is_legacy, "expected legacy flag for trial={legacy_trial}");
+        assert_eq!(st.trial, Trial::None, "legacy trial={legacy_trial} must normalize to Trial::None");
+        assert_eq!(st.attempts, 0);
+        assert_eq!(st.default_entry(), 1);
+        assert_eq!(st.on_early_boot(Slot::B), None);
+        assert_eq!(st.on_start(Slot::B), None);
+        assert_eq!(st.on_healthy(Slot::B), None);
+    }
+
+    // State written by THIS state machine with Trial::Started / Trial::Failed includes `attempts=0`
+    // so it is NOT misclassified as pre-state-machine legacy metadata.
+    let active_started = State {
+        version: 7,
+        candidate: 8,
+        current: Slot::B,
+        trial: Trial::Started,
+        prev: 3,
+        once: 0,
+        attempts: 0,
+        epoch: 7,
+    };
+    let line = format!("{MENU_MARK}\n{}DEFAULT_ENTRY=3\n", active_started.line());
+    let (parsed_started, is_legacy) = State::parse_with_legacy(line.as_bytes()).unwrap();
+    assert!(!is_legacy);
+    assert_eq!(parsed_started, active_started);
+
+    // 2. Realistic GPT disk (ESP + Slot A + Slot B + /store) with legacy `trial=pending` (no epoch, no attempts).
+    let make_img = |tag: &[u8]| -> Vec<u8> {
+        let mut img = MemDev(vec![0u8; 40 << 20]);
+        fat::format_fat32(&mut img, b"SEXOS      ").unwrap();
+        let f = Fat::open(&mut img).unwrap();
+        f.mkdir_p(&mut img, "/EFI/BOOT").unwrap();
+        f.write_file(&mut img, "/LIMINE.CFG", b"TIMEOUT=1\n:SexOS\n    PROTOCOL=limine\n    KERNEL_PATH=boot:///KERNEL\n").unwrap();
+        f.write_file(&mut img, "/EFI/BOOT/BOOTX64.EFI", &[0x5Au8; 4096]).unwrap();
+        f.write_file(&mut img, "/KERNEL", tag).unwrap();
+        img.0
+    };
+    let v1 = make_img(b"legacy-v1");
+    let mut d = MemDev(vec![0u8; 2 << 30]);
+    let mut p = install::plan(&mut d, Mode::WholeDisk, &seeds(111)).unwrap();
+    install::apply(&mut d, &mut p, &mut MemDev(v1), &mut |_| {}).unwrap();
+    let sys = System::find(&mut d).unwrap();
+    assert!(Gpt::read(&mut d).unwrap().find_type(TYPE_SEXOS_DATA).next().is_some());
+
+    // Overwrite LIMINE.CFG in place with legacy pre-state-machine metadata (no epoch, no attempts).
+    let legacy_menu = install::pad_to(
+        format!(
+            "{MENU_MARK}\n# sexos-state version=7 candidate=8 current=b trial=pending prev=2\nDEFAULT_ENTRY=1\n:SexOS\n    PROTOCOL=limine\n    KERNEL_PATH=guid://{}/KERNEL\n:SexOS previous system\n    PROTOCOL=limine\n    KERNEL_PATH=guid://{}/KERNEL\n",
+            core::str::from_utf8(&p.slot_b_guid.text()).unwrap(),
+            core::str::from_utf8(&p.slot_a_guid.text()).unwrap(),
+        ).into_bytes(),
+        MENU_BYTES,
+    ).unwrap();
+    sys.write_menu_in_place(&mut d, &legacy_menu).unwrap();
+
+    let disk_before = d.0.clone();
+    let mut facts = [0u8; 96];
+    facts[16..32].copy_from_slice(&p.slot_b_guid.0);
+    let report = tick_early_boot_on_system(&mut d, &sys, &facts);
+    assert_eq!(report.status, EarlyBootStatus::Unchanged);
+    assert!(report.legacy_metadata);
+    assert!(!report.changed);
+    let st = report.state.unwrap();
+    assert_eq!(st.trial, Trial::None);
+    assert_eq!(st.default_entry(), 1);
+    assert_eq!(d.0, disk_before, "legacy upgraded disk must remain byte-for-byte untouched");
+}
+
+#[test]
+fn tether_missing_never_consumes_attempts_or_leaves_neither_slot_bootable() {
+    // 1. Non-trial boot without Tether: 10 boots consume 0 attempts, default stays 1.
+    let healthy = State { version: 5, candidate: 5, current: Slot::A, trial: Trial::None, prev: 2, once: 0, attempts: 0, epoch: 5 };
+    for _ in 0..10 {
+        assert_eq!(healthy.on_early_boot(Slot::A), None);
+        assert_eq!(healthy.on_start(Slot::A), None);
+        assert_eq!(healthy.default_entry(), 1);
+    }
+
+    // 2. Single-slot layout (prev == 0): missing Tether must NEVER burn attempts or fail sole slot.
+    let no_prev = State { version: 1, candidate: 2, current: Slot::A, trial: Trial::Pending, prev: 0, once: 0, attempts: 2, epoch: 1 };
+    assert_eq!(no_prev.on_early_boot(Slot::A), None);
+    assert_eq!(no_prev.on_unreadable(Slot::A), None);
+    assert_eq!(no_prev.default_entry(), 1);
+
+    // 3. A/B trial where sexfiles starts (`Trial::Started`) and Tether never starts:
+    //    Next reboot boots `prev` (Slot A), marks `Trial::Failed`, and subsequent boots
+    //    without Tether NEVER consume attempts and keep Slot A healthy & bootable.
+    let staged = State { version: 5, candidate: 6, current: Slot::B, trial: Trial::Pending, prev: 2, once: 0, attempts: DEFAULT_EARLY_ATTEMPTS, epoch: 5 };
+    let e1 = staged.on_early_boot(Slot::B).unwrap();
+    assert_eq!((e1.attempts, e1.default_entry()), (1, 1));
+    let started = e1.on_start(Slot::B).unwrap();
+    assert_eq!((started.trial, started.attempts, started.default_entry()), (Trial::Started, 0, 2));
+
+    // Reboot without Tether -> lands on Slot A (prev=2):
+    let failed = started.on_start(Slot::A).unwrap();
+    assert_eq!((failed.trial, failed.attempts, failed.default_entry()), (Trial::Failed, 0, 2));
+    for _ in 0..10 {
+        assert_eq!(failed.on_early_boot(Slot::A), None);
+        assert_eq!(failed.on_start(Slot::A), None);
+        assert_eq!(failed.default_entry(), 2);
+    }
+    #[cfg(feature = "hybrid-ota")]
+    {
+        use patchwork::ota_delta_server::{BootSlot, SlotState};
+        let health = failed.to_slot_health([0u8; 32]);
+        assert_eq!(health.active_slot(), BootSlot::SlotA);
+        assert_eq!(health.slot_meta(BootSlot::SlotA).state, SlotState::Healthy);
+        assert_eq!(health.slot_meta(BootSlot::SlotB).state, SlotState::Unbootable);
+    }
+
+    // 4. Explicit Tether confirm (`confirm_boot_healthy`) promotes an active trial cleanly.
+    let confirmed = started.confirm_boot_healthy(Slot::B, 9).unwrap();
+    assert_eq!((confirmed.trial, confirmed.version, confirmed.epoch, confirmed.default_entry()), (Trial::None, 6, 9, 1));
+    assert_eq!(confirmed.confirm_boot_healthy(Slot::B, 9), None);
+}
+
+#[test]
+fn early_boot_never_mutates_store_or_esp_payloads_on_x17_layout() {
+    use crate::fat::{self, Fat};
+    use crate::gpt::TYPE_SEXOS_DATA;
+
+    struct GuardedDev<'a> {
+        inner: &'a mut MemDev<Vec<u8>>,
+        menu_first: u64,
+        menu_sectors: u64,
+        store_first: u64,
+        store_sectors: u64,
+        writes: Vec<(u64, usize)>,
+    }
+    impl BlockDev for GuardedDev<'_> {
+        fn sectors(&self) -> u64 { self.inner.sectors() }
+        fn read(&mut self, lba: u64, out: &mut [u8]) -> Result<(), Error> { self.inner.read(lba, out) }
+        fn write(&mut self, lba: u64, data: &[u8]) -> Result<(), Error> {
+            let secs = (data.len() / SECTOR) as u64;
+            assert!(data.len() % SECTOR == 0 && secs > 0);
+            assert!(lba >= self.menu_first && lba + secs <= self.menu_first + self.menu_sectors,
+                "early-boot write escaped LIMINE.CFG extent: lba={lba} secs={secs} allowed={}..{}",
+                self.menu_first, self.menu_first + self.menu_sectors);
+            assert!(lba + secs <= self.store_first || lba >= self.store_first + self.store_sectors,
+                "early-boot write overlapped /store!");
+            self.writes.push((lba, data.len()));
+            self.inner.write(lba, data)
+        }
+    }
+
+    let make_img = |tag: &[u8]| -> Vec<u8> {
+        let mut img = MemDev(vec![0u8; 40 << 20]);
+        fat::format_fat32(&mut img, b"SEXOS      ").unwrap();
+        let f = Fat::open(&mut img).unwrap();
+        f.mkdir_p(&mut img, "/EFI/BOOT").unwrap();
+        f.write_file(&mut img, "/LIMINE.CFG", b"TIMEOUT=1\n:SexOS\n    PROTOCOL=limine\n    KERNEL_PATH=boot:///KERNEL\n    MODULE_PATH=boot:///EFI/SEXOS/NVGSP.PAK\n").unwrap();
+        f.write_file(&mut img, "/EFI/BOOT/BOOTX64.EFI", &[0x5Au8; 4096]).unwrap();
+        f.write_file(&mut img, "/KERNEL", tag).unwrap();
+        img.0
+    };
+    let v1 = make_img(b"x17-v1");
+    let v2 = make_img(b"x17-v2");
+
+    let mut d = MemDev(vec![0u8; 2 << 30]);
+    let mut p = install::plan(&mut d, Mode::WholeDisk, &seeds(123)).unwrap();
+    install::apply(&mut d, &mut p, &mut MemDev(v1), &mut |_| {}).unwrap();
+    let sys = System::find(&mut d).unwrap();
+    let gpt = Gpt::read(&mut d).unwrap();
+    let store_part = gpt.find_type(TYPE_SEXOS_DATA).next().unwrap();
+    let (store_first, store_sectors) = (store_part.first(), store_part.sectors());
+
+    // Populate /EFI/SEXOS/NVGSP.PAK and /store sentinel bytes.
+    let nv_payload = b"SEXNVFW\x00X17_FIRMWARE_PAYLOAD".to_vec();
+    {
+        let mut esp = Window::new(&mut d, sys.esp.first, sys.esp.sectors).unwrap();
+        let f = Fat::open(&mut esp).unwrap();
+        f.mkdir_p(&mut esp, "/EFI/SEXOS").unwrap();
+        f.write_file(&mut esp, "/EFI/SEXOS/NVGSP.PAK", &nv_payload).unwrap();
+    }
+    let store_sentinel = vec![0xD5u8; 8192];
+    d.write(store_first + 64, &store_sentinel).unwrap();
+
+    // Stage v2 into Slot B.
+    let idx = index_for(&v2, 2);
+    let index = verify_index(&idx, &sign(&idx), &key().pk).unwrap();
+    assert_eq!(apply(&mut d, &sys, p.slot_a_guid, &index, &mut MemDev(v2), &mut |_| {}).unwrap(), Slot::B);
+
+    let esp_before = d.0[sys.esp.first as usize * SECTOR..(sys.esp.first + sys.esp.sectors) as usize * SECTOR].to_vec();
+    let slot_a_before = d.0[sys.a.0.first as usize * SECTOR..(sys.a.0.first + sys.a.0.sectors) as usize * SECTOR].to_vec();
+    let slot_b_before = d.0[sys.b.0.first as usize * SECTOR..(sys.b.0.first + sys.b.0.sectors) as usize * SECTOR].to_vec();
+    let store_before = d.0[store_first as usize * SECTOR..(store_first + 128) as usize * SECTOR].to_vec();
+
+    let mut facts = [0u8; 96];
+    facts[16..32].copy_from_slice(&p.slot_b_guid.0);
+
+    {
+        let mut guarded = GuardedDev {
+            inner: &mut d,
+            menu_first: sys.menu.first_lba,
+            menu_sectors: sys.menu.sectors,
+            store_first,
+            store_sectors,
+            writes: Vec::new(),
+        };
+        let r1 = tick_early_boot_on_system(&mut guarded, &sys, &facts);
+        assert_eq!(r1.status, EarlyBootStatus::Updated);
+        assert_eq!(r1.state.unwrap().attempts, 1);
+        assert_eq!(r1.state.unwrap().default_entry(), 1);
+        let r2 = tick_early_boot_on_system(&mut guarded, &sys, &facts);
+        assert_eq!(r2.status, EarlyBootStatus::Updated);
+        assert_eq!(r2.state.unwrap().attempts, 0);
+        assert_eq!(r2.state.unwrap().default_entry(), 2);
+        assert_eq!(guarded.writes.len(), 2);
+    }
+
+    // Verify ESP payloads, slots A/B, and /store are completely untouched; only LIMINE.CFG extent changed.
+    assert_eq!(&d.0[slot_a_before.len() * 0 + sys.a.0.first as usize * SECTOR..(sys.a.0.first + sys.a.0.sectors) as usize * SECTOR], &slot_a_before[..]);
+    assert_eq!(&d.0[sys.b.0.first as usize * SECTOR..(sys.b.0.first + sys.b.0.sectors) as usize * SECTOR], &slot_b_before[..]);
+    assert_eq!(&d.0[store_first as usize * SECTOR..(store_first + 128) as usize * SECTOR], &store_before[..]);
+    let mut esp = Window::new(&mut d, sys.esp.first, sys.esp.sectors).unwrap();
+    let f = Fat::open(&mut esp).unwrap();
+    assert_eq!(f.read_file(&mut esp, "/EFI/SEXOS/NVGSP.PAK").unwrap(), nv_payload);
+    assert_eq!(f.read_file(&mut esp, "/EFI/BOOT/BOOTX64.EFI").unwrap(), vec![0x5Au8; 4096]);
+    let _ = esp_before;
+}
+
+/// Round 0 of megawave 6 (#1557): twenty updates in a row on one disk, each ending in a
+/// different way (healthy, two crashes before Files, data disk unreadable, Tether never
+/// confirms). After every cycle the machine must start a slot that holds a whole, known
+/// image, the recorded version must be the last healthy one, and nothing outside the
+/// standby slot and the boot menu may change.
+#[test]
+fn twenty_updates_and_rollbacks_never_strand_the_machine() {
+    if !tool("sgdisk") || !tool("mformat") { return; }
+    let dir = scratch("update-20x");
+    let base = image(&dir);
+    let (path, _, _) = windows_disk(&dir);
+    let mut d = MemDev(std::fs::read(&path).unwrap());
+    let mut p = install::plan(&mut d, Mode::FreeSpace(None), &seeds(20)).unwrap();
+    install::apply(&mut d, &mut p, &mut MemDev(base.clone()), &mut |_| {}).unwrap();
+    let sys = System::find(&mut d).unwrap();
+    let guid = |s: Slot| if s == Slot::A { p.slot_a_guid } else { p.slot_b_guid };
+    let ext = |s: Slot| if s == Slot::A { sys.a.0 } else { sys.b.0 };
+    let span = |first: u64, sectors: u64| (first as usize * SECTOR)..((first + sectors) as usize * SECTOR);
+    let at = base.windows(12).position(|w| w == b"kernel bytes").unwrap();
+    let tagged = |n: u64| { let mut i = base.clone(); i[at..at + 12].copy_from_slice(format!("kernel {n:05}").as_bytes()); i };
+    // Bytes that must never change: everything but the two slots and the boot menu file.
+    // Compared range by range against one snapshot, so a 2 GiB disk is never copied twice.
+    let mut holes = vec![span(sys.a.0.first, sys.a.0.sectors), span(sys.b.0.first, sys.b.0.sectors), span(sys.menu.first_lba, sys.menu.sectors)];
+    holes.sort_by_key(|r| r.start);
+    let same_outside = |now: &[u8], snap: &[u8]| -> bool {
+        let mut from = 0usize;
+        for h in &holes {
+            if now[from..h.start] != snap[from..h.start] { return false; }
+            from = h.end;
+        }
+        now[from..] == snap[from..]
+    };
+    let state = |d: &mut MemDev<Vec<u8>>| State::parse(&sys.read_menu(d).unwrap()).unwrap();
+    let put = |d: &mut MemDev<Vec<u8>>, st: &State| {
+        let m = sys.read_menu(d).unwrap();
+        sys.write_menu(d, &restate(&m, st).unwrap()).unwrap();
+    };
+    // Which slot Limine starts: entry 1 is the current system, entry 2 the previous one.
+    let boots = |st: &State| if st.default_entry() == 1 { st.current } else { st.current.other() };
+    // The early-boot tick, run the way sexdrive runs it, may only rewrite the menu.
+    let early = |d: &mut MemDev<Vec<u8>>, snap: &[u8], slot: Slot| {
+        let head = |d: &MemDev<Vec<u8>>, s: Slot| d.0[span(ext(s).first, 2048)].to_vec();
+        let (sa, sb) = (head(d, Slot::A), head(d, Slot::B));
+        let mut facts = [0u8; 96];
+        facts[16..32].copy_from_slice(&guid(slot).0);
+        let r = tick_early_boot_on_system(d, &sys, &facts);
+        assert!(!matches!(r.status, EarlyBootStatus::MenuError | EarlyBootStatus::NotInstalledSlot), "{:?}", r.status);
+        assert!(same_outside(&d.0, snap) && head(d, Slot::A) == sa && head(d, Slot::B) == sb, "early boot wrote outside the menu");
+    };
+
+    let mut running = Slot::A;
+    let mut healthy_version = 0u64;
+    let mut holds: [u64; 2] = [0, 0]; // image tag per slot, A then B
+    let idx_of = |s: Slot| if s == Slot::A { 0 } else { 1 };
+    let fixed = d.0.clone();
+    for cycle in 0..20u64 {
+        let version = 10 + cycle;
+        let img = tagged(version);
+        let idx = index_for(&img, version);
+        let index = verify_index(&idx, &sign(&idx), &key().pk).unwrap();
+        let target = apply(&mut d, &sys, guid(running), &index, &mut MemDev(img.clone()), &mut |_| {}).unwrap();
+        assert_eq!(target, running.other(), "cycle {cycle}");
+        holds[idx_of(target)] = version;
+        assert!(same_outside(&d.0, &fixed), "cycle {cycle}: update wrote outside its slot and the menu");
+
+        let first = boots(&state(&mut d));
+        assert_eq!(first, target, "cycle {cycle}: the new system gets its try");
+        let ok = match cycle % 4 {
+            0 => {
+                // Healthy: starts, reads the disk, Tether confirms.
+                early(&mut d, &fixed, first);
+                let s = state(&mut d).on_start(first).unwrap(); put(&mut d, &s);
+                let s = state(&mut d).confirm_boot_healthy(first, version).unwrap(); put(&mut d, &s);
+                true
+            }
+            1 => {
+                // Crashes before Files twice: the third start goes back on its own.
+                early(&mut d, &fixed, first);
+                assert_eq!(boots(&state(&mut d)), target, "cycle {cycle}: one attempt left");
+                early(&mut d, &fixed, target);
+                false
+            }
+            2 => {
+                // Starts but cannot read the data disk.
+                early(&mut d, &fixed, first);
+                let s = state(&mut d).on_start(first).unwrap(); put(&mut d, &s);
+                let s = state(&mut d).on_unreadable(first).unwrap(); put(&mut d, &s);
+                false
+            }
+            _ => {
+                // Starts, Tether never answers, the person (or the watchdog) Reboots.
+                early(&mut d, &fixed, first);
+                let s = state(&mut d).on_start(first).unwrap(); put(&mut d, &s);
+                false
+            }
+        };
+        // The next start, and five more after it with no Tether at all.
+        for again in 0..6 {
+            let st = state(&mut d);
+            let slot = boots(&st);
+            let want = if ok { target } else { running };
+            assert_eq!(slot, want, "cycle {cycle} start {again}: {st:?}");
+            assert_eq!(holds[idx_of(slot)], if ok { version } else { healthy_version.max(holds[idx_of(running)]) }, "cycle {cycle}: the started slot holds a whole image");
+            let b = ext(slot).first as usize * SECTOR;
+            let tag = if holds[idx_of(slot)] == 0 { *b"kernel bytes" } else { let mut t = [0u8; 12]; t.copy_from_slice(format!("kernel {:05}", holds[idx_of(slot)]).as_bytes()); t };
+            assert!(d.0[b + at..b + at + 12] == tag, "cycle {cycle}: slot bytes match");
+            early(&mut d, &fixed, slot);
+            if let Some(s) = state(&mut d).on_start(slot) { put(&mut d, &s); }
+        }
+        let st = state(&mut d);
+        if ok {
+            healthy_version = version;
+            running = target;
+            assert_eq!((st.version, st.trial), (version, Trial::None), "cycle {cycle}");
+        } else {
+            assert_eq!(st.trial, Trial::Failed, "cycle {cycle}");
+            assert_eq!(st.version, healthy_version, "cycle {cycle}: a failed try never counts as installed");
+        }
+        assert!(same_outside(&d.0, &fixed), "cycle {cycle}: a start wrote outside the menu");
+    }
+    assert_eq!(healthy_version, 26);
+    std::fs::write(dir.join("after-20.img"), &d.0).unwrap();
+    assert!(run(Command::new("sgdisk").arg("-v").arg(dir.join("after-20.img"))).contains("No problems found"));
+    std::fs::remove_dir_all(&dir).ok();
+}
