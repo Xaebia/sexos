@@ -63,6 +63,14 @@ fn call(op: u64, a: u64, b: u64) -> (u64, [u64; 4]) {
 #[cfg(not(target_arch = "x86_64"))]
 fn call(_op: u64, _a: u64, _b: u64) -> (u64, [u64; 4]) { (INVALID, [0; 4]) }
 
+/// Pure caller check for `OP_IDLE_WAKEUPS`: cross-core idle/IRQ/TSC counters are
+/// restricted to Shell, Spindle, or holders of `PROFILE`/`REQUEST`/`FIRMWARE` rights.
+pub const fn idle_wakeups_allowed(caller_pd: u32, power_rights: u8) -> bool {
+    caller_pd == crate::shell_ready::SHELL_PD_ID
+        || crate::app_catalog::is_spindle(caller_pd)
+        || (power_rights & (crate::power::PROFILE | crate::power::REQUEST | crate::power::FIRMWARE)) != 0
+}
+
 pub fn overview() -> Option<Overview> {
     let (s, r) = call(OP_OVERVIEW, 0, 0);
     (s == OK).then_some(Overview { tsc: r[0], cores: r[1], idle_cycles: r[2], free_pages: r[3] })
@@ -119,5 +127,21 @@ mod tests {
         assert_eq!(tenths_of_core(0, 500, 1000, 1500), 1000);
         assert_eq!(tenths_of_core(100, 150, 0, 1000), 50);
         assert_eq!(tenths_of_core(5, 1, 0, 0), 0);
+    }
+
+    #[test]
+    fn idle_wakeups_caller_authorization_check() {
+        use crate::power::{FIRMWARE, FLUSH, PROFILE, REQUEST, SENSE};
+        // Authorized: Shell, Spindle, and Power(PROFILE | REQUEST | FIRMWARE).
+        assert!(idle_wakeups_allowed(crate::shell_ready::SHELL_PD_ID, 0));
+        assert!(idle_wakeups_allowed(12, 0)); // Spindle ordinal 0
+        assert!(idle_wakeups_allowed(99, PROFILE));
+        assert!(idle_wakeups_allowed(99, REQUEST));
+        assert!(idle_wakeups_allowed(99, FIRMWARE));
+        // Denied: arbitrary apps, pd=0, and SENSE/FLUSH-only holders.
+        assert!(!idle_wakeups_allowed(0, 0));
+        assert!(!idle_wakeups_allowed(41, 0)); // App::Program ordinal 0
+        assert!(!idle_wakeups_allowed(99, SENSE));
+        assert!(!idle_wakeups_allowed(99, FLUSH));
     }
 }

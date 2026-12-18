@@ -7188,6 +7188,9 @@ pub extern "C" fn _start() -> ! {
             if published.is_none() {
                 if let Some(gpu) = unsafe { (*core::ptr::addr_of_mut!(INTEL)).as_mut() } {
                     gpu.tick_idle(post_now);
+                    if let Some(rem) = gpu.psr_pending_ms(post_now) {
+                        want_wake(rem.clamp(1, 64));
+                    }
                 }
             }
             match next_wake {

@@ -534,10 +534,8 @@ pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
             if rsi!=0||rdx!=0||r10!=0||r8!=0 { sex_pdx::ERR_CAP_INVALID }
             else {
                 regs.rax=0;
-                if unsafe {crate::scheduler::wait_for_message_ticks(regs as *const _,rdi)} {
-                    crate::apic::wake_timekeeper_within(rdi);
-                    0
-                } else {sex_pdx::ERR_CAP_INVALID}
+                if unsafe {crate::scheduler::wait_for_message_ticks(regs as *const _,rdi)} {0}
+                else {sex_pdx::ERR_CAP_INVALID}
             }
         },
 

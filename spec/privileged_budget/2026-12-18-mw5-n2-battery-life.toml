@@ -1,2 +1,2 @@
-change = 263
-reason = "Raised. Megawave 5 Lane N2 kernel-mode code additions across kernel/src (51 lines: GEN9_PG_ENABLE, APIC wake_timekeeper_within + TIMER_IRQS, OP_IDLE_WAKEUPS), crates/sex-pcipm (D3cold ColdTransition/enter_d3cold/exit_d3cold + ASPM L1.2 upgrade fix), crates/sex-idle (coalesce_sleep_ms + wakeups_per_s_x100 + host tests), and crates/sex-pdx/src/system_stats.rs (OP_IDLE_WAKEUPS)."
+change = 290
+reason = "Raised. Megawave 5 Lane N2 kernel-mode code additions across kernel/src (78 lines: GEN9_PG_ENABLE, SeqCst wake_timekeeper_within + Dekker closure + TIMER_IRQS, caller-gated OP_IDLE_WAKEUPS), crates/sex-pcipm (D3cold ColdTransition/enter_d3cold/exit_d3cold + ASPM L1.2 upgrade fix), crates/sex-idle (coalesce_sleep_ms + wakeups_per_s_x100 + host tests), and crates/sex-pdx/src/system_stats.rs (OP_IDLE_WAKEUPS + idle_wakeups_allowed + unit test)."

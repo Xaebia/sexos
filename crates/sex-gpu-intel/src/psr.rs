@@ -67,8 +67,9 @@ impl Controller {
         if caps[0] == 0 {
             return Self::unsupported();
         }
-        // DPCD 0x071 bit 0: link training NOT required on PSR exit (link standby).
-        let link_standby = true;
+        // DPCD 0x071 bit 0 (`DP_PSR_NO_TRAIN_ON_EXIT`, Linux `intel_psr.c`): keep link in
+        // standby only when sink supports fast exit without link retraining.
+        let link_standby = (caps[1] & dpcd::DP_PSR_NO_TRAIN_ON_EXIT) != 0;
         let ctl_on = (m.read(trans(pipe, PSR_CTL)) & PSR_ENABLE) != 0;
         Self {
             pipe,
@@ -87,6 +88,14 @@ impl Controller {
 
     pub fn is_active(&self) -> bool {
         self.state == State::Active
+    }
+
+    /// Remaining ms until PSR1 static entry if armed and idle (`None` once active or unsupported).
+    pub fn pending_enter_ms(&self, now_ms: u64) -> Option<u64> {
+        if self.state != State::Idle {
+            return None;
+        }
+        Some(STATIC_ENTER_MS.saturating_sub(now_ms.saturating_sub(self.last_activity_ms)).max(1))
     }
 
     /// Records frame/cursor activity; exits PSR1 if currently active.
@@ -140,7 +149,9 @@ pub fn enter_psr1(m: &mut impl Mmio, pipe: u32, port: u32, link_standby: bool) -
         cfg |= dpcd::DP_PSR_MAIN_LINK_ACTIVE;
     }
     aux::dpcd_write(m, port, dpcd::PSR_EN_CFG, &[cfg])?;
-    let mut ctl = PSR_ENABLE | (IDLE_FRAMES & PSR_IDLE_FRAMES_MASK);
+    // Linux `drivers/gpu/drm/i915/display/intel_psr.c::hsw_activate_psr1`:
+    // enable PSR1 with max sleep time (0x1f << 20), 6 idle frames, and optional link standby.
+    let mut ctl = PSR_ENABLE | PSR_MAX_SLEEP_TIME_MAX | (IDLE_FRAMES & PSR_IDLE_FRAMES_MASK);
     if link_standby {
         ctl |= PSR_LINK_STANDBY;
     }

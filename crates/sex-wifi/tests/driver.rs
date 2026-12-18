@@ -2455,7 +2455,10 @@ fn uapsd_power_save_command_and_dynamic_idle_hysteresis() {
     let u32_at = |o: usize| u32::from_le_bytes([pkt[o], pkt[o + 1], pkt[o + 2], pkt[o + 3]]);
     assert_eq!(u16_at(4), join::POWER_FLAGS_POWER_SAVE_ENA_MSK | join::POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK | join::POWER_FLAGS_ADVANCE_PM_ENA_MSK);
     assert!(u16_at(6) >= 25);
-    assert_eq!((u32_at(8), u32_at(12), pkt[16], pkt[17], pkt[22], pkt[23], u32_at(24), u32_at(28)), (100_000, 100_000, 0, 75, 0x0f, 0, 50_000, 50_000));
+    assert_eq!(
+        (u32_at(8), u32_at(12), u32_at(16), u32_at(20), pkt[24], pkt[25], pkt[32], pkt[33]),
+        (100_000, 100_000, 50_000, 50_000, 75, 0, 0x0f, 0)
+    );
 
     let mut link = link::Link::new(r.tx, target, i.mac, b.boot.chip.family, true);
     for _ in 0..3 { link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, 10_000, |_| {}); sim.serve(&mut m, &b.layout, &mut hw); }

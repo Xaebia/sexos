@@ -95,13 +95,21 @@ fn mem(sb: &mut Scrollback) {
 
 fn idle(sb: &mut Scrollback) {
     let Some(a) = system_stats::overview() else { say!(sb, "score idle unknown"); return };
+    let w0 = system_stats::idle_wakeups();
     let t0 = sex_pdx::get_ticks();
     while sex_pdx::get_ticks() < t0 + 2_000 { sex_pdx::sys_yield(); }
     let Some(b) = system_stats::overview() else { say!(sb, "score idle unknown"); return };
+    let w1 = system_stats::idle_wakeups();
+    let dt_ms = sex_pdx::get_ticks().saturating_sub(t0).max(1);
     let span = b.tsc.saturating_sub(a.tsc).saturating_mul(b.cores.max(1));
     let idle = b.idle_cycles.saturating_sub(a.idle_cycles);
     let pct_x10 = if span == 0 { 0 } else { idle.saturating_mul(1000) / span };
-    say!(sb, "score idle pct_x10={} cores={} over_ms=2000", pct_x10.min(1000), b.cores);
+    let mut wbuf = Text { buf: [0; 160], len: 0 };
+    let wps = fmt_opt(match (w0, w1) {
+        (Some(x), Some(y)) => Some(y.entries.saturating_sub(x.entries).saturating_mul(1000) / dt_ms),
+        _ => None,
+    }, &mut wbuf);
+    say!(sb, "score idle pct_x10={} cores={} over_ms={} wakeups_per_s={}", pct_x10.min(1000), b.cores, dt_ms, wps);
 }
 
 fn parse_power_args(args: &[u8]) -> (u64, bool) {

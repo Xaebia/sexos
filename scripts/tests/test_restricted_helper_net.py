@@ -64,8 +64,9 @@ impl Service {
         self.assertIn('req.caller_task==3&&!restricted::denied(req.arg0 as u32)', source)
         self.assertIn('let pending=restriction.pending()||preparing||polling||reply_pending||seed.busy();', source)
         self.assertIn('if restricted::denied(pd)||pdx_reply(pd,word)==0', source)
-        # Existing bounded wait is retained; this hook adds no wait implementation.
-        self.assertIn('sex_pdx::sys_wait_self_ticks(2).expect("BOOT_SELF_WAIT_AUTHORITY")', source)
+        # Existing bounded wait is retained (2 ticks active, 16 ticks idle Wi-Fi PS); this hook adds no wait implementation.
+        self.assertIn('let wait_ticks=if wifi_transport&&!preparing&&!reply_pending&&!seed.busy()&&wifi.as_ref().is_some_and(|w|w.idle_quiet(before)){16}else{2};', source)
+        self.assertIn('sex_pdx::sys_wait_self_ticks(wait_ticks).expect("BOOT_SELF_WAIT_AUTHORITY")', source)
         self.assertIn('if timed_waits<=32||timed_waits.is_power_of_two()', source)
 
 

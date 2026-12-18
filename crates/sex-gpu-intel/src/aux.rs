@@ -23,6 +23,8 @@ pub mod dpcd {
     pub const MAX_LANE_COUNT: u32 = 0x002;
     pub const PSR_SUPPORT: u32 = 0x070;
     pub const PSR_CAPS: u32 = 0x071;
+    /// DPCD `0x071` bit 0: main link stays off / no training required on PSR exit.
+    pub const DP_PSR_NO_TRAIN_ON_EXIT: u8 = 1 << 0;
     pub const PSR_EN_CFG: u32 = 0x170;
     pub const PSR_SINK_STATUS: u32 = 0x2008;
     pub const DP_PSR_ENABLE: u8 = 1 << 0;

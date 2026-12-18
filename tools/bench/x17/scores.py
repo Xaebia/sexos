@@ -111,6 +111,9 @@ def parse_sexos(text):
     v = num(r'score idle pct_x10=(\d+)', text)
     if v is not None:
         out['idle_pct'] = v / 10
+    v = num(r'score idle [^\n]* wakeups_per_s=(\d+)', text)
+    if v is not None:
+        out['wakeups_per_s'] = int(v)
     v = num(r'\[bench\.idle\][^\n]* wakeups_per_s_x100=(\d+)', text)
     if v is not None:
         out['wakeups_per_s'] = round(v / 100)

@@ -35,21 +35,21 @@ pub fn run(window: &mut Window) -> Result<(u64, u64, u64), &'static str> {
     let total_core_cycles = tsc_delta.saturating_mul(cores).max(1);
     // Idle percentage scaled by 10 (e.g. 985 = 98.5%), clamped to 0..=1000.
     let idle_pct_x10 = ((idle_delta as u128 * 1000) / total_core_cycles as u128).min(1000) as u64;
-    let (wakeups_x100, irqs_x100) = match (wake0, wake1) {
-        (Some(a), Some(b)) => (
-            (b.entries.saturating_sub(a.entries).saturating_mul(100_000)) / elapsed_ms,
-            (b.timer_irqs.saturating_sub(a.timer_irqs).saturating_mul(100_000)) / elapsed_ms,
-        ),
-        _ => (0, 0),
-    };
-
-    sex_pdx::serial_record!(
-        "[bench.idle] elapsed_ms={} cores={} idle_pct_x10={} wakeups_per_s_x100={} timer_irqs_per_s_x100={}",
-        elapsed_ms,
-        cores,
-        idle_pct_x10,
-        wakeups_x100,
-        irqs_x100
-    );
+    match (wake0, wake1) {
+        (Some(a), Some(b)) => {
+            let wakeups_x100 = (b.entries.saturating_sub(a.entries).saturating_mul(100_000)) / elapsed_ms;
+            let irqs_x100 = (b.timer_irqs.saturating_sub(a.timer_irqs).saturating_mul(100_000)) / elapsed_ms;
+            sex_pdx::serial_record!(
+                "[bench.idle] elapsed_ms={} cores={} idle_pct_x10={} wakeups_per_s_x100={} timer_irqs_per_s_x100={}",
+                elapsed_ms, cores, idle_pct_x10, wakeups_x100, irqs_x100
+            );
+        }
+        _ => {
+            sex_pdx::serial_record!(
+                "[bench.idle] elapsed_ms={} cores={} idle_pct_x10={} wakeups_per_s_x100=na",
+                elapsed_ms, cores, idle_pct_x10
+            );
+        }
+    }
     Ok((elapsed_ms, cores, idle_pct_x10))
 }

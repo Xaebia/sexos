@@ -7,13 +7,13 @@ proof = "P3"
 [[step]]
 send = "hw intel.rc6"
 wait = 6
-expect = ['\[intel\.rc6\.after\].*pg=0x7', '\[sexgpu\.rc6\]|\[intel\.rc6\.after\]']
+expect = ['\[intel\.rc6\.after\].*pg=0x7']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 
 [[step]]
-send = "hw sexdisplay.psr"
+send = "hw display.intel.psr"
 wait = 6
-expect = ['\[sexdisplay\.psr\]']
+expect = ['\[display\.intel\.psr\]']
 
 [[step]]
 send = "hw sexdrive.nvme.apst"

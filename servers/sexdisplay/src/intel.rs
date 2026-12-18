@@ -304,7 +304,9 @@ pub fn take_over(width: u32, height: u32, boot_fb: u64, boot_pitch_px: u32) -> R
         psr::Controller::unsupported()
     };
     if psr_ctrl.is_supported() {
-        sex_pdx::serial_record!("[display.intel.psr] supported=1 active={} pipe={}", psr_ctrl.is_active() as u8, (b'A' + chain.pipe as u8) as char);
+        sex_pdx::serial_record!("[display.intel.psr] supported=1 link_standby={} active={} pipe={}", psr_ctrl.link_standby as u8, psr_ctrl.is_active() as u8, (b'A' + chain.pipe as u8) as char);
+    } else {
+        sex_pdx::serial_record!("[display.intel.psr] supported=0 psr2={} mode={} pipe={}", pipe_ro.psr2 as u8, pipe_ro.mode_select, (b'A' + chain.pipe as u8) as char);
     }
     let rc6_prev = rc6::Residency::read(&mut bar);
     let mut intel = Intel { bar, chain, cursor, cursor_scale: 0, va: so.virtual_address, layout, width: w, height: h, behind: (0, 0), refresh: None, psr: psr_ctrl, rc6_prev, rc6_last_log: now_ms };
@@ -495,6 +497,10 @@ impl Intel {
         }
         if rf.psr { return self.refuse(&rf.running, &target, "psr_active"); }
         if target.same_raster(&rf.running) { self.seamless(rf, target) } else { self.retime(rf, target) }
+    }
+
+    pub fn psr_pending_ms(&self, now_ms: u64) -> Option<u64> {
+        self.psr.pending_enter_ms(now_ms)
     }
 
     /// Periodic idle hook: enters eDP PSR1 on static frames and samples always-on RC6 residency.

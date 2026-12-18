@@ -599,6 +599,16 @@ pub fn idle() {
         let slack = if earliest <= local_deferred { 0 } else { 4 };
         let sleep_ms = sex_idle::coalesce_sleep_ms(now, earliest, local_deferred, core == 0, slack);
         crate::apic::arm_oneshot_ms(sleep_ms);
+        // Dekker closure: re-read EARLIEST_SELF_WAIT after SeqCst store to NEXT_DEADLINE_TSC[0]
+        // so an AP arming a short self-wait never races between our load and arm_oneshot_ms.
+        if core == 0 {
+            let earliest2 = crate::scheduler::earliest_self_wait_deadline();
+            if earliest2 < earliest {
+                let slack2 = if earliest2 <= local_deferred { 0 } else { 4 };
+                let sleep_ms2 = sex_idle::coalesce_sleep_ms(now, earliest2, local_deferred, true, slack2);
+                if sleep_ms2 < sleep_ms { crate::apic::arm_oneshot_ms(sleep_ms2); }
+            }
+        }
     }
     let tsc0 = if tickless { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
     let before = crate::apic::until_tick_us();

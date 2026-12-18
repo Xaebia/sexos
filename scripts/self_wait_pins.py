@@ -21,6 +21,10 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('observer', 'kernel/src/cpu_account.rs', 'a8338707f62a73b99f026eb3d2260058e01645394d3af6da946f74d8f652685d'),  # idle_wakeups_authorized enforces wire::idle_wakeups_allowed before reading counters, 2026-12-18
+
+    ('observer', 'crates/sex-pdx/src/system_stats.rs', '33f25c947bc23ad806eb21d7a14af3799eb582e5e3394a362486546494686fe8'),  # idle_wakeups_allowed + OP_IDLE_WAKEUPS gated on Shell/Spindle/Power(PROFILE|REQUEST|FIRMWARE), 2026-12-18
+
     ('observer', 'kernel/src/cpu_account.rs', '47d1ba5bcefa74879b0b15cd28df49e762c5271944f1e7297953dee25b7e1fad'),  # read-only OP_IDLE_WAKEUPS dispatch returning numeric idle/timer counters, 2026-12-18
 
     ('observer', 'crates/sex-pdx/src/system_stats.rs', '5b47492349d66ffc551822118f194ce702adde5a85bacc892a2a09c564ba8ad3'),  # read-only OP_IDLE_WAKEUPS numeric counter query matching OP_OVERVIEW, 2026-12-18

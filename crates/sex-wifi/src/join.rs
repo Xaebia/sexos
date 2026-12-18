@@ -299,7 +299,23 @@ pub fn mac_power_awake(out: &mut [u8; MAC_POWER_BYTES], t: &Target) {
     out[6..8].copy_from_slice(&keep_alive_seconds(t).to_le_bytes());
 }
 
-/// MAC_PM_POWER_TABLE (`iwl_mac_power_cmd`) with 802.11 dynamic PS + U-APSD enabled.
+/// MAC_PM_POWER_TABLE (`struct iwl_mac_power_cmd`, 40 bytes) with 802.11 dynamic PS + U-APSD.
+/// Exact field layout from Linux `drivers/net/wireless/intel/iwlwifi/fw/api/power.h`:
+/// - `0..4`   `id_and_color` (`__le32`)
+/// - `4..6`   `flags` (`__le16`)
+/// - `6..8`   `keep_alive_seconds` (`__le16`)
+/// - `8..12`  `rx_data_timeout` (`__le32`, us)
+/// - `12..16` `tx_data_timeout` (`__le32`, us)
+/// - `16..20` `rx_data_timeout_uapsd` (`__le32`, us)
+/// - `20..24` `tx_data_timeout_uapsd` (`__le32`, us)
+/// - `24`     `lprx_rssi_threshold` (`u8`)
+/// - `25`     `skip_dtim_periods` (`u8`)
+/// - `26..28` `snooze_interval` (`__le16`)
+/// - `28..30` `snooze_window` (`__le16`)
+/// - `30`     `snooze_step` (`u8`)
+/// - `31`     `qndp_tid` (`u8`)
+/// - `32`     `uapsd_ac_flags` (`u8`)
+/// - `33`     `uapsd_max_sp` (`u8`)
 pub fn mac_power_save(out: &mut [u8; MAC_POWER_BYTES], t: &Target, cfg: &PowerSaveConfig) {
     out.fill(0);
     put32(out, 0, MAC_ID);
@@ -313,12 +329,12 @@ pub fn mac_power_save(out: &mut [u8; MAC_POWER_BYTES], t: &Target, cfg: &PowerSa
     out[6..8].copy_from_slice(&keep_alive_seconds(t).to_le_bytes());
     put32(out, 8, cfg.rx_data_timeout_us);
     put32(out, 12, cfg.tx_data_timeout_us);
-    out[16] = cfg.skip_dtim_periods;
-    out[17] = cfg.lprx_rssi_threshold;
-    out[22] = cfg.uapsd_ac_flags;
-    out[23] = cfg.uapsd_max_sp;
-    put32(out, 24, cfg.uapsd_rx_timeout_us);
-    put32(out, 28, cfg.uapsd_tx_timeout_us);
+    put32(out, 16, cfg.uapsd_rx_timeout_us);
+    put32(out, 20, cfg.uapsd_tx_timeout_us);
+    out[24] = cfg.lprx_rssi_threshold;
+    out[25] = cfg.skip_dtim_periods;
+    out[32] = cfg.uapsd_ac_flags;
+    out[33] = cfg.uapsd_max_sp;
 }
 
 /// BINDING_CONTEXT_CMD v2: our MAC context on PHY context 0, on the same LMAC.

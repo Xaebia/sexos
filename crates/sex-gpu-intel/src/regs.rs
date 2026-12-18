@@ -46,8 +46,11 @@ pub fn bpc(func: u32) -> u8 { match (func >> FUNC_BPC_SHIFT) & 7 { 0 => 8, 1 => 
 
 pub const PSR_ENABLE: u32 = 1 << 31;
 pub const PSR_LINK_STANDBY: u32 = 1 << 27;
+/// Linux `drivers/gpu/drm/i915/display/intel_psr_regs.h`: `EDP_PSR_MAX_SLEEP_TIME` bits 24:20.
+pub const PSR_MAX_SLEEP_TIME_MAX: u32 = 0x1f << 20;
 pub const PSR_MIN_LINK_ENTRY_8: u32 = 0 << 25;
-pub const PSR_CRC_ENABLE: u32 = 1 << 11;
+/// Linux `intel_psr_regs.h`: `EDP_PSR_CRC_ENABLE` is bit 10 (`REG_BIT(10)`).
+pub const PSR_CRC_ENABLE: u32 = 1 << 10;
 pub const PSR_IDLE_FRAMES_MASK: u32 = 0xF;
 pub const PSR_STATUS_STATE_MASK: u32 = 0x7 << 29;
 pub const PSR_STATUS_IDLE: u32 = 0;

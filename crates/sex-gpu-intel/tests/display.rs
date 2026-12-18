@@ -386,27 +386,34 @@ fn rc6_residency_reads_always_on_counters_without_forcewake() {
 #[test]
 fn edp_psr1_enters_on_static_frames_and_exits_on_activity() {
     use sex_gpu_intel::psr;
+    assert_eq!(PSR_CRC_ENABLE, 1 << 10);
     let mut f = Fake::default();
     let mut dpcd = vec![0u8; 0x300];
     dpcd[aux::dpcd::PSR_SUPPORT as usize] = 1; // PSR1 supported
+    dpcd[aux::dpcd::PSR_CAPS as usize] = aux::dpcd::DP_PSR_NO_TRAIN_ON_EXIT;
     f.sinks.insert(0, Sink { dpcd, edid: panel_edid(), i2c_off: 0, defers: 0 });
 
     let mut ctrl = psr::Controller::probe_after_takeover(&mut f, 0, 0, false, 1_000);
     assert!(ctrl.is_supported());
+    assert!(ctrl.link_standby);
     assert!(!ctrl.is_active());
+    assert_eq!(ctrl.pending_enter_ms(1_000), Some(psr::STATIC_ENTER_MS));
 
     // Inside static threshold: does not enter PSR yet.
     assert_eq!(ctrl.tick_idle(&mut f, 1_000 + psr::STATIC_ENTER_MS - 1), Ok(false));
     assert!(!ctrl.is_active());
+    assert_eq!(ctrl.pending_enter_ms(1_000 + psr::STATIC_ENTER_MS - 1), Some(1));
 
-    // Static threshold reached: DPCD 0x170 and EDP_PSR_CTL enabled with link standby.
+    // Static threshold reached: DPCD 0x170 and EDP_PSR_CTL enabled with link standby + max sleep time.
     assert_eq!(ctrl.tick_idle(&mut f, 1_000 + psr::STATIC_ENTER_MS), Ok(true));
     assert!(ctrl.is_active());
+    assert_eq!(ctrl.pending_enter_ms(2_000), None);
     assert_eq!(ctrl.entries, 1);
     assert_eq!(f.sinks[&0].dpcd[aux::dpcd::PSR_EN_CFG as usize], aux::dpcd::DP_PSR_ENABLE | aux::dpcd::DP_PSR_MAIN_LINK_ACTIVE);
     let ctl = f.get(trans(0, PSR_CTL));
     assert_ne!(ctl & PSR_ENABLE, 0);
     assert_ne!(ctl & PSR_LINK_STANDBY, 0);
+    assert_eq!(ctl & PSR_MAX_SLEEP_TIME_MAX, PSR_MAX_SLEEP_TIME_MAX);
 
     // Activity while PSR active: clears PSR_ENABLE, waits for PSR_STATUS == IDLE, clears DPCD 0x170.
     f.set(trans(0, PSR_STATUS), PSR_STATUS_IDLE);
@@ -415,6 +422,14 @@ fn edp_psr1_enters_on_static_frames_and_exits_on_activity() {
     assert_eq!(ctrl.exits, 1);
     assert_eq!(f.get(trans(0, PSR_CTL)) & PSR_ENABLE, 0);
     assert_eq!(f.sinks[&0].dpcd[aux::dpcd::PSR_EN_CFG as usize], 0);
+
+    // Sink without DP_PSR_NO_TRAIN_ON_EXIT enters PSR1 without link standby.
+    f.sinks.get_mut(&0).unwrap().dpcd[aux::dpcd::PSR_CAPS as usize] = 0;
+    let mut no_standby = psr::Controller::probe_after_takeover(&mut f, 0, 0, false, 3_000);
+    assert!(!no_standby.link_standby);
+    assert_eq!(no_standby.tick_idle(&mut f, 3_000 + psr::STATIC_ENTER_MS), Ok(true));
+    assert_eq!(f.get(trans(0, PSR_CTL)) & PSR_LINK_STANDBY, 0);
+    assert_eq!(f.sinks[&0].dpcd[aux::dpcd::PSR_EN_CFG as usize], aux::dpcd::DP_PSR_ENABLE);
 
     // PSR2 active blocks takeover PSR1 control.
     assert!(!psr::Controller::probe_after_takeover(&mut f, 0, 0, true, 2_000).is_supported());

@@ -384,7 +384,7 @@ pub fn wake_timekeeper_within(ticks: u64) {
     if core == 0 { return; }
     let per_ms = TSC_PER_MS.load(core::sync::atomic::Ordering::Relaxed).max(1);
     let want = unsafe { core::arch::x86_64::_rdtsc() }.saturating_add(ticks.max(1).saturating_mul(per_ms));
-    let dl = NEXT_DEADLINE_TSC[0].load(core::sync::atomic::Ordering::Relaxed);
+    let dl = NEXT_DEADLINE_TSC[0].load(core::sync::atomic::Ordering::SeqCst);
     if dl > want { send_to_core(0, crate::smp::WAKE_VECTOR); }
 }
 
@@ -407,7 +407,7 @@ pub fn arm_oneshot_ms(ms: u64) {
     let core = if crate::core_local::INITIALIZED.load(core::sync::atomic::Ordering::Acquire) {
         (crate::core_local::CoreLocal::get().core_id as usize).min(63)
     } else { 0 };
-    NEXT_DEADLINE_TSC[core].store(target, core::sync::atomic::Ordering::Relaxed);
+    NEXT_DEADLINE_TSC[core].store(target, core::sync::atomic::Ordering::SeqCst);
     unsafe { x86_64::registers::model_specific::Msr::new(0x6E0).write(target); }
 }
 
