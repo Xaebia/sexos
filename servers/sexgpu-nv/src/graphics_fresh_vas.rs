@@ -1272,7 +1272,7 @@ fn probe_compute_child(
                                                 local: image.local_extent(), root: image.levels()[0].physical,
                                             };
                                             let epoch = sex_pdx::crash_log::self_epoch().unwrap_or(1);
-                                            let service = super::nvk_v3_fixture::Service::new(
+                                            let mut service = super::nvk_v3_fixture::Service::boxed(
                                                 channel,
                                                 epoch,
                                                 tables,
@@ -1280,7 +1280,7 @@ fn probe_compute_child(
                                                 None,
                                                 None,
                                             );
-                                            super::nvk_v3_fixture::serve(service, &queue, session, bar0, &mut clock);
+                                            super::nvk_v3_fixture::serve(&mut service, &queue, session, bar0, &mut clock);
                                         }
                                         Err(error) => log!("[nvidia.nvk.v3] stopped phase=fixture reason={:?}", error),
                                     }

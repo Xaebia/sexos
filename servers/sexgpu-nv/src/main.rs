@@ -79,6 +79,8 @@ compile_error!("Mesa add-one and shader-free C7C0 controls require separate fres
 compile_error!("NVK execution preflight requires a standalone diagnostic without NVK services");
 
 extern crate alloc;
+mod reset;
+mod desktop_offload;
 mod hdmi_probe;
 mod firmware_files;
 #[cfg(feature = "diagnostic-hdmi-scdc-readback")]
@@ -173,7 +175,7 @@ use sex_pdx::pci_command as c;
 use sex_pdx::serial_record as log;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-const HEAP_BYTES: usize = 64 * 1024;
+const HEAP_BYTES: usize = 2 * 1024 * 1024;
 #[repr(align(4096))]
 #[allow(dead_code)]
 struct HeapBytes([u8; HEAP_BYTES]);
@@ -484,11 +486,18 @@ impl IdleDiagnostics {
     }
 }
 
+#[inline(never)]
 fn serve_rm_events(session: &mut Session<'_, '_>, bar0: &mut Bar0, hotplug: &mut [HdmiHotplug]) -> ! {
     let mut diagnostics = IdleDiagnostics::new(session);
+    let mut holds = sex_laptop::dgpu_policy::ClientHoldTracker::new();
     let mut fault_logged = false;
     loop {
         reject_unimplemented_requests();
+        if !reset::check_bar0_health(bar0) {
+            let outcome = reset::handle_device_fault(reset::FaultKind::Bar0Lost, &mut holds, bar0);
+            log!("[nvidia.rm.events] fault=bar0_lost recovery={:?}", outcome);
+            park()
+        }
         // Clear coalesced notifications before a timed wait; a leftover bit
         // otherwise wakes it immediately on every pass.
         let _ = sex_pdx::device::irq_take();
@@ -496,7 +505,9 @@ fn serve_rm_events(session: &mut Session<'_, '_>, bar0: &mut Bar0, hotplug: &mut
         let handled = match session.poll_events(bar0, &mut Tsc, BUDGET) {
             Ok(count) => count,
             Err(error) => {
-                log!("[nvidia.rm.events] stopped reason={:?}", error);
+                let kind = reset::classify_error(&error);
+                let outcome = reset::handle_device_fault(kind, &mut holds, bar0);
+                log!("[nvidia.rm.events] stopped reason={:?} recovery={:?}", error, outcome);
                 park()
             }
         };
@@ -823,7 +834,13 @@ pub extern "C" fn _start() -> ! {
         Some(v) => unsafe { core::slice::from_raw_parts(v.virtual_address as *const u8, v.length as usize) },
         None => match firmware_files::load() {
             Ok(b) => b,
-            Err(why) => { log!("[nvidia.gsp.failed] step=firmware reason=no_pack module={} files={}", n::FIRMWARE_MODULE, why); park() }
+            Err(why) => {
+                let mut holds = sex_laptop::dgpu_policy::ClientHoldTracker::new();
+                reset::clear_holds_and_notify(&mut holds, n::GPU_EVENT_RELEASED);
+                let _ = c::lease_release(n::SLOT);
+                log!("[nvidia.hybrid.profile] profile=dormant_d3cold reason=no_pack module={} files={}", n::FIRMWARE_MODULE, why);
+                park()
+            }
         },
     };
     let p = match Pack::parse(bytes) {
@@ -1365,27 +1382,71 @@ fn release_when_asked(
 /// Hybrid graphics: serve RM events until the broker asks this run to give
 /// the GPU back with the generation this run holds.
 #[cfg(feature = "gpu-clean-release")]
+#[inline(never)]
 fn serve_until_release(session: &mut Session<'_, '_>, bar0: &mut Bar0, hotplug: &mut [HdmiHotplug]) -> sex_pdx::PdxMessage {
     log!("[nvidia.release] ready holds=0");
-    // Same idle work as serve_rm_events (HDMI hot-plug reports included):
-    // this is the default build's serve loop now.
     let mut diagnostics = IdleDiagnostics::new(session);
+    let mut holds = sex_laptop::dgpu_policy::ClientHoldTracker::new();
+    let initial_hdmi = hotplug.iter().any(|h| h.last == Some(true));
+    let mut offload = desktop_offload::DesktopOffloadEngine::boxed(true, false, initial_hdmi);
+    #[cfg(target_os = "none")]
+    let _ = offload.ensure_consumer_open();
+    if offload.is_enabled() {
+        reset::notify_display_event(n::GPU_EVENT_READY, initial_hdmi as u64, 0);
+        if initial_hdmi {
+            holds.acquire(n::GPU_PD, sex_laptop::dgpu_policy::Use::Displays);
+            reset::report_dgpu_holds(&holds);
+        }
+        log!(
+            "[nvidia.offload.ready] shader_bytes={} rns_moduli={} hdmi={}",
+            offload.shader_len_bytes(),
+            offload.rns_moduli(),
+            initial_hdmi as u8
+        );
+    }
     loop {
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
+            if m.type_id == n::DISPLAY_OFFLOAD_OP {
+                let ack = offload.handle_offload_op(m.arg0, m.arg1, m.arg2, &mut holds, m.caller_pd);
+                let _ = sex_pdx::pdx_reply(m.caller_pd, ack);
+                continue;
+            }
+            if m.type_id == sex_pdx::app_lifecycle::OP_APP_EXIT
+                && m.caller_pd == 0
+                && m.arg0 != 0
+                && m.arg0 <= u64::from(u32::MAX)
+            {
+                if holds.release_all_for_pd(m.arg0 as u32) > 0 {
+                    reset::report_dgpu_holds(&holds);
+                }
+                continue;
+            }
             if m.type_id != n::RELEASE_OP { reply_or_reject(m); continue; }
             let held = c::lease(n::SLOT);
             let valid = m.arg0 == n::RELEASE_VERSION && m.arg2 == 0
                 && held.is_ok_and(|s| s.held && u64::from(s.generation) == m.arg1);
-            if valid { return m; }
-            log!("[nvidia.release] refused caller={} version={} generation={} lease={:?}", m.caller_pd, m.arg0, m.arg1, held);
+            if valid && offload.prepare_release(&mut holds) {
+                return m;
+            }
+            log!("[nvidia.release] refused caller={} version={} generation={} holds={} lease={:?}",
+                m.caller_pd, m.arg0, m.arg1, holds.total_holds(), held);
             let _ = sex_pdx::pdx_reply(m.caller_pd, n::RELEASE_BUSY);
+        }
+        if !reset::check_bar0_health(bar0) {
+            let outcome = reset::handle_device_fault(reset::FaultKind::Bar0Lost, &mut holds, bar0);
+            log!("[nvidia.release] fault=bar0_lost recovery={:?}", outcome);
+            park()
         }
         let _ = sex_pdx::device::irq_take();
         if let Err(error) = session.poll_events(bar0, &mut Tsc, 64) {
-            log!("[nvidia.release] stopped events={:?} holding=1", error);
+            let kind = reset::classify_error(&error);
+            let outcome = reset::handle_device_fault(kind, &mut holds, bar0);
+            log!("[nvidia.release] stopped events={:?} recovery={:?}", error, outcome);
             park()
         }
         diagnostics.tick(session, bar0, hotplug, true);
+        offload.on_hdmi_hotplug(hotplug.iter().any(|h| h.last == Some(true)), &mut holds);
+        let _ = offload.poll_consumer();
         if sex_pdx::sys_wait_self_ticks(sex_pdx::SELF_WAIT_MAX_TICKS).is_err() { park() }
     }
 }
@@ -1394,6 +1455,7 @@ fn serve_until_release(session: &mut Session<'_, '_>, bar0: &mut Bar0, hotplug: 
 /// lease back, answer RELEASED and end, so the kernel restarts this service
 /// dormant. Any failure keeps the lease (the GPU stays powered) and answers busy.
 #[cfg(feature = "gpu-clean-release")]
+#[inline(never)]
 fn clean_release(
     session: Session<'_, '_>, bar0: &mut Bar0, chip: Chip,
     baseline: Result<sex_pdx::dma_lend::VtdFaultCounts, sex_gpu_nv::Error>,

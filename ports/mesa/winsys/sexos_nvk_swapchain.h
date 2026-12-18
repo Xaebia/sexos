@@ -55,6 +55,7 @@ typedef struct VkSexosSurfaceCreateInfo {
 #define SEXOS_SWAPCHAIN_OP_QUERY_CAPS                  UINT64_C(0x53574331)
 #define SEXOS_SWAPCHAIN_OP_REGISTER_IMAGE              UINT64_C(0x53574332)
 #define SEXOS_SWAPCHAIN_OP_PRESENT                     UINT64_C(0x53574333)
+#define SEXOS_SWAPCHAIN_OP_QUERY_TIMELINE              UINT64_C(0x53574334)
 
 /* Surface capability flags */
 #define SEXOS_SURFACE_CAP_DIRECT_SCANOUT               (1u << 0)

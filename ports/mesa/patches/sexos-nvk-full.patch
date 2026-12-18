@@ -16,7 +16,7 @@ diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
 index f7a4b50..ccd7ba6 100644
 --- a/src/nouveau/vulkan/meson.build
 +++ b/src/nouveau/vulkan/meson.build
-@@ -65,16 +65,36 @@ nvk_files = files(
+@@ -65,16 +65,38 @@ nvk_files = files(
    'nvk_upload_queue.h',
    'nvk_wsi.c',
    'nvk_wsi.h',
@@ -44,6 +44,8 @@ index f7a4b50..ccd7ba6 100644
 +    'nvkmd/sexos/sexos_nvk_swapchain.c',
 +    'nvkmd/sexos/sexos_nvk_swapchain.h',
 +    'nvkmd/sexos/sexos_nvk_sync.c',
++    'nvkmd/sexos/sexos_nvk_wsi.c',
++    'nvkmd/sexos/sexos_nvk_wsi.h',
 +  )
 +else
 +  nvk_files += files(

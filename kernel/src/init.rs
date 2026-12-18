@@ -314,6 +314,7 @@ pub fn init() {
     crate::boot_memory::init_font_pack(sexdisp_id, silkshell_id);
     crate::boot_memory::init_screen_capture(sexdisp_id);
     crate::boot_memory::init_screen_share(sexdisp_id);
+    crate::boot_memory::init_nvidia_desktop_strip(sexdisp_id, sexgpu_id);
     // Recorder authority exists only in the explicit profile with a retained,
     // exact image source and a uniquely private reusable key.
     let recorder_source=if sex_pdx::desktop_recording::ENABLED{
@@ -440,7 +441,7 @@ pub fn init() {
     // panel (Display draws the battery) read sensors.
     for (holder,rights,role) in [(silkshell_id,sex_pdx::power::REQUEST|sex_pdx::power::SENSE,"shell"),
         (sexfiles_id,sex_pdx::power::FLUSH,"files"),(silkbar_id,sex_pdx::power::SENSE,"bar"),(sexdisp_id,sex_pdx::power::SENSE,"panel"),
-        (sexacpi_id,sex_pdx::power::FIRMWARE,"acpi")] {
+        (sexacpi_id,sex_pdx::power::FIRMWARE,"acpi"),(sexgpu_id,sex_pdx::power::PROFILE,"gpu")] {
         let Some(pd)=(holder!=0).then(||crate::ipc::DOMAIN_REGISTRY.get(holder)).flatten() else {continue};
         assert!(pd.find_capability(sex_pdx::power::SLOT as u32).is_none(),"BOOT_POWER_SLOT_COLLISION");
         pd.grant_capability(sex_pdx::power::SLOT,crate::capability::CapabilityData::Power(sex_pdx::power::Grant{holder_pd:holder,rights}));

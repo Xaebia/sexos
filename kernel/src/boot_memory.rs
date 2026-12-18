@@ -1137,6 +1137,19 @@ pub fn init_screen_share(display: u32) {
     crate::serial_println!("[boot.screen.share] display={} slot={} client_slot={} bytes={} runtime_mint=0", display, s::WRITER_SLOT, s::CLIENT_SLOT, s::BYTES);
 }
 
+/// Desktop RTX offload strip (`sex_pdx::nvidia_desktop_strip`): Display writes pixels, PD53 reads.
+pub fn init_nvidia_desktop_strip(display: u32, gpu: u32) {
+    use sex_pdx::nvidia_desktop_strip as s;
+    require_boot();
+    let (Some(disp), Some(gpu_pd)) = (DOMAIN_REGISTRY.get(display), (gpu != 0).then(|| DOMAIN_REGISTRY.get(gpu)).flatten()) else { return };
+    let (Some(phys_d), Some(phys_a)) = (try_backing(s::DATA_BYTES), try_backing(s::ACK_BYTES)) else { return };
+    let reg = |pd, slot, id, phys, len, write, peer| grant(pd, slot, RegionGrant { region_id: id, virtual_base: alias(pd, phys, len, write, false), length: len, rights: if write { QUERY_VIEW | READ | WRITE } else { QUERY_VIEW | READ }, dma_base: None, peer_pd: peer });
+    reg(disp, s::DISPLAY_DATA_SLOT, s::DATA_REGION_ID, phys_d, s::DATA_BYTES, true, None);
+    reg(gpu_pd, s::GPU_DATA_SLOT, s::DATA_REGION_ID, phys_d, s::DATA_BYTES, false, Some(display));
+    reg(gpu_pd, s::GPU_ACK_SLOT, s::ACK_REGION_ID, phys_a, s::ACK_BYTES, true, None);
+    reg(disp, s::DISPLAY_ACK_SLOT, s::ACK_REGION_ID, phys_a, s::ACK_BYTES, false, Some(gpu));
+}
+
 fn pci_view(pd:&ProtectionDomain,slot:u64,physical:u64,actual_length:u64,length:u64)->RegionGrant{
     require_boot();
     let virtual_base = alias(pd, physical, length, true, true);

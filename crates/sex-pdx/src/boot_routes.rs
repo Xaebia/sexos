@@ -181,13 +181,16 @@ pub static CLOSE: [Route; 3] = [close(0, Quil), close(1, Spindle), close(2, Brow
 /// Slot 6 of Files: a finished desktop recording is announced to the Shell.
 pub const SLOT_FILES_SHELL: u64 = 6;
 /// Made last, without boot-log lines: each slot must still be empty.
-pub static SEALED: [Route; 3] = [
+pub static SEALED: [Route; 5] = [
     // The network service serves only the program runs the Shell binds.
     route(Shell, crate::web::SHELL_SLOT, "", Net, QUIET | FRESH),
     route(Files, SLOT_FILES_SHELL, "", Shell, QUIET | FRESH),
     // Leeloo keychain grants (sex_config::keychain::NET_OP): values go to the network
     // service from Files, never through the app whose request they fill.
     route(Files, crate::config::schema::keychain::NET_SLOT, "", Net, QUIET | FRESH),
+    // Desktop RTX render-offload & HDMI coordination between Display and PD53.
+    route(Display, crate::nvidia_gpu::SWEEP_SLOT, "", Gpu, OPT | QUIET | FRESH),
+    route(Gpu, crate::SLOT_DISPLAY, "", Display, QUIET | FRESH),
 ];
 
 /// One boot-log line, built whole so it reaches the log in one piece.

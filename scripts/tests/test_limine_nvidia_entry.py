@@ -5,7 +5,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-EXTRA = ['MODULE_PATH=boot:///servers/sexgpu-nv', 'MODULE_PATH=boot:///firmware/NVGSP.PAK']
+NV_SERVICE = 'MODULE_PATH=boot:///servers/sexgpu-nv'
+NV_PACK = 'MODULE_PATH=boot:///firmware/NVGSP.PAK'
+EXTRA = [NV_SERVICE, NV_PACK]
 
 
 def entries(text):
@@ -22,16 +24,20 @@ class NvidiaEntry(unittest.TestCase):
     def setUp(self):
         self.e = entries((ROOT / 'limine.cfg').read_text())
 
-    def test_entry_is_the_main_entry_plus_the_gpu_service(self):
+    def test_entry_is_the_main_entry_plus_the_gpu_firmware_pack(self):
         nv = self.e['SexOS with NVIDIA GPU']
         for line in EXTRA:
             self.assertIn(line, nv)
-        self.assertEqual([l for l in nv if l not in EXTRA], self.e['SexOS'])
+        self.assertIn(NV_SERVICE, self.e['SexOS'])
+        self.assertNotIn(NV_PACK, self.e['SexOS'])
+        self.assertEqual([l for l in nv if l != NV_PACK], self.e['SexOS'])
 
-    def test_only_that_entry_starts_the_gpu_service(self):
+    def test_only_default_and_nvidia_entries_start_the_gpu_service(self):
         for name, lines in self.e.items():
-            if name != 'SexOS with NVIDIA GPU':
+            if name not in ('SexOS', 'SexOS with NVIDIA GPU'):
                 self.assertFalse(any('sexgpu-nv' in l or 'NVGSP.PAK' in l for l in lines), name)
+            if name != 'SexOS with NVIDIA GPU':
+                self.assertFalse(any('NVGSP.PAK' in l for l in lines), name)
         self.assertEqual(list(self.e)[0], 'SexOS')
 
     def test_kernel_and_pack_names_agree(self):

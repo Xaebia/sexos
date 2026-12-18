@@ -238,6 +238,172 @@ pub const fn use_value(what: Use, count: u8) -> u8 { (what as u8) | (if count > 
 /// None for a kind this version does not know.
 pub fn decode_use(value: u8) -> Option<(Use, u8)> { Use::from_u8(value & 7).map(|u| (u, value >> 3)) }
 
+/// Hybrid H3–H6 boot policy profile selected from firmware presence and power mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootProfile {
+    /// Default desktop boot: RTX compositor offload enabled when `NVGSP.PAK` is present.
+    DesktopOffloadDefault,
+    /// Dormant D3cold fallback: `NVGSP.PAK` missing, battery-saver, or `Mode::Off`.
+    DormantD3Cold,
+}
+
+/// Resolve the Hybrid H3–H6 boot profile for `sexgpu-nv` and `sexdisplay`.
+pub const fn resolve_boot_profile(
+    nvgsp_pak_present: bool,
+    battery_saver: bool,
+    mode: Mode,
+) -> BootProfile {
+    if nvgsp_pak_present && !battery_saver && !matches!(mode, Mode::Off) {
+        BootProfile::DesktopOffloadDefault
+    } else {
+        BootProfile::DormantD3Cold
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClientHold {
+    pd: u32,
+    kind: Use,
+    refs: u8,
+}
+
+/// Maximum distinct `(pd, kind)` active holds tracked simultaneously.
+pub const MAX_HELD_CLIENTS: usize = 32;
+
+/// Per-client `CTL_DGPU_USE` hold tracker for `sexgpu-nv` (Hybrid H3–H6).
+#[derive(Clone, Copy, Debug)]
+pub struct ClientHoldTracker {
+    entries: [Option<ClientHold>; MAX_HELD_CLIENTS],
+}
+
+impl Default for ClientHoldTracker {
+    fn default() -> Self { Self::new() }
+}
+
+impl ClientHoldTracker {
+    pub const fn new() -> Self {
+        Self { entries: [None; MAX_HELD_CLIENTS] }
+    }
+
+    pub fn acquire(&mut self, pd: u32, kind: Use) -> bool {
+        if pd == 0 { return false; }
+        let mut free_idx = None;
+        for (i, slot) in self.entries.iter_mut().enumerate() {
+            match slot {
+                Some(h) if h.pd == pd && h.kind == kind => {
+                    h.refs = h.refs.saturating_add(1);
+                    return true;
+                }
+                None if free_idx.is_none() => free_idx = Some(i),
+                _ => {}
+            }
+        }
+        if let Some(i) = free_idx {
+            self.entries[i] = Some(ClientHold { pd, kind, refs: 1 });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn release(&mut self, pd: u32, kind: Use) -> bool {
+        for slot in &mut self.entries {
+            if let Some(h) = slot {
+                if h.pd == pd && h.kind == kind {
+                    if h.refs <= 1 {
+                        *slot = None;
+                    } else {
+                        h.refs -= 1;
+                    }
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn release_all_for_pd(&mut self, pd: u32) -> usize {
+        let mut removed = 0usize;
+        for slot in &mut self.entries {
+            if slot.is_some_and(|h| h.pd == pd) {
+                *slot = None;
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    pub fn clear_all(&mut self) {
+        self.entries = [None; MAX_HELD_CLIENTS];
+    }
+
+    pub fn count(&self, kind: Use) -> u8 {
+        let mut total = 0u16;
+        for slot in self.entries.iter().flatten() {
+            if slot.kind == kind {
+                total = total.saturating_add(u16::from(slot.refs));
+            }
+        }
+        total.min(31) as u8
+    }
+
+    pub fn total_holds(&self) -> usize {
+        self.entries.iter().flatten().map(|h| usize::from(h.refs)).sum()
+    }
+
+    pub fn encoded_use(&self, kind: Use) -> u8 {
+        use_value(kind, self.count(kind))
+    }
+
+    pub fn should_enter_d3cold(&self, policy: &Policy) -> bool {
+        self.total_holds() == 0
+            && (matches!(policy.state, State::Parked | State::Free { .. } | State::Releasing { .. })
+                || !policy.wanted())
+    }
+}
+
+#[cfg(test)]
+mod h3_h6_tests {
+    use super::*;
+
+    #[test]
+    fn boot_profile_enables_offload_only_with_pack_and_non_saver() {
+        assert_eq!(
+            resolve_boot_profile(true, false, Mode::Auto),
+            BootProfile::DesktopOffloadDefault
+        );
+        assert_eq!(
+            resolve_boot_profile(false, false, Mode::Auto),
+            BootProfile::DormantD3Cold
+        );
+        assert_eq!(
+            resolve_boot_profile(true, true, Mode::Auto),
+            BootProfile::DormantD3Cold
+        );
+        assert_eq!(
+            resolve_boot_profile(true, false, Mode::Off),
+            BootProfile::DormantD3Cold
+        );
+    }
+
+    #[test]
+    fn per_client_hold_tracker_aggregates_and_tears_down() {
+        let mut tracker = ClientHoldTracker::new();
+        assert!(tracker.acquire(1, Use::Clients));
+        assert!(tracker.acquire(41, Use::Clients));
+        assert!(tracker.acquire(53, Use::Displays));
+        assert_eq!(tracker.count(Use::Clients), 2);
+        assert_eq!(tracker.count(Use::Displays), 1);
+        assert_eq!(decode_use(tracker.encoded_use(Use::Clients)), Some((Use::Clients, 2)));
+        assert_eq!(tracker.release_all_for_pd(41), 1);
+        assert_eq!(tracker.count(Use::Clients), 1);
+        tracker.clear_all();
+        assert_eq!(tracker.total_holds(), 0);
+        let policy = Policy::new();
+        assert!(tracker.should_enter_d3cold(&policy));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

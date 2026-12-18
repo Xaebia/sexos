@@ -109,7 +109,7 @@ def compose_cfg(cfg, ed, present):
             f = module_file(line)
             if f is None or f == 'boot.img' or f in present:
                 out.append(line)
-            elif ed['bootable'] and f.split('/', 1)[0] in ('servers', 'apps'):
+            elif ed['bootable'] and f.split('/', 1)[0] in ('servers', 'apps') and f != 'servers/sexgpu-nv':
                 raise EditionError(f'entry "{title}" starts {f}, which this bootable edition leaves out')
     if not kept:
         raise EditionError('every menu entry dropped')

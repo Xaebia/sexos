@@ -241,3 +241,96 @@ pub unsafe extern "C" fn sexos_nvk_window_close() {
     let slot = &mut *core::ptr::addr_of_mut!(WINDOW);
     *slot = None;
 }
+
+/// Call `sexdisplay` (PD 1) over `SLOT_DISPLAY` for `OP_SWAPCHAIN_*` WSI operations.
+///
+/// # Safety
+/// `reply` points to a writable `u64` (or null if reply value is ignored).
+#[no_mangle]
+pub unsafe extern "C" fn sexos_nvk_display_call(
+    opcode: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    timeout_ms: u64,
+    reply: *mut u64,
+) -> u32 {
+    let _guard = lock();
+    let deadline = sex_pdx::get_ticks().saturating_add(timeout_ms);
+    let mut cur = match sex_pdx::ipc_recv::pdx_call_recv(sex_pdx::SLOT_DISPLAY, opcode, a0, a1, a2) {
+        Ok(m) => m,
+        Err(_) => return NO_ROUTE,
+    };
+    loop {
+        if let Some(m) = cur {
+            if m.type_id == 1 && m.caller_pd == sex_pdx::nvidia_desktop_strip::DISPLAY_PD {
+                if !reply.is_null() {
+                    reply.write(m.arg0);
+                }
+                return OK;
+            }
+            keep(&m);
+        }
+        if sex_pdx::get_ticks() > deadline {
+            return TIMEOUT;
+        }
+        cur = sex_pdx::pdx_try_listen_raw(0);
+        if cur.is_none() {
+            sex_pdx::sys_yield();
+        }
+    }
+}
+
+/// Export the open `sex_app::Window`'s `surface_id`, dimensions, and mapped shared
+/// `pixel_region` buffer (`DmaLend` zero-copy swapchain backing).
+///
+/// # Safety
+/// Non-null output pointers must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn sexos_nvk_window_surface_info(
+    out_surface_id: *mut u32,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    out_pixels: *mut *mut u32,
+    out_bytes: *mut u64,
+) -> bool {
+    let slot = &*core::ptr::addr_of!(WINDOW);
+    let Some(win) = slot.as_ref() else {
+        return false;
+    };
+    let (w, h) = win.size();
+    let px = win.pixels();
+    if !out_surface_id.is_null() {
+        out_surface_id.write(win.surface() as u32);
+    }
+    if !out_w.is_null() {
+        out_w.write(w as u32);
+    }
+    if !out_h.is_null() {
+        out_h.write(h as u32);
+    }
+    if !out_pixels.is_null() {
+        out_pixels.write(px.as_mut_ptr());
+    }
+    if !out_bytes.is_null() {
+        out_bytes.write((px.len() * core::mem::size_of::<u32>()) as u64);
+    }
+    true
+}
+
+/// Poll pending `sex_app::Window` events; returns `false` if Close or Escape occurred.
+#[no_mangle]
+pub unsafe extern "C" fn sexos_nvk_window_poll() -> bool {
+    let slot = &mut *core::ptr::addr_of_mut!(WINDOW);
+    let Some(win) = slot.as_mut() else {
+        return false;
+    };
+    while let Some(ev) = win.poll() {
+        match ev {
+            sex_app::Event::Close => return false,
+            sex_app::Event::Key(k) if k.code == 0x1b => return false,
+            _ => {}
+        }
+    }
+    true
+}

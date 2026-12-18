@@ -10917,6 +10917,7 @@ version = "0.1.0"
 dependencies = [
  "linked_list_allocator",
  "sex-gpu-nv",
+ "sex-laptop",
  "sex-pdx",
  "sha2 0.10.9",
 ]

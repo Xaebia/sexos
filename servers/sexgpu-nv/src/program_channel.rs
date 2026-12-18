@@ -166,15 +166,14 @@ pub(super) fn proof(
             .reserve_child_buffer(128 * CHUNK, CHUNK)
             .unwrap_or_else(|error| stop(LABEL, "b_pt_pool", error));
         let pt_ext = pt_pool_res.extent();
-        let pt_vram = ProgramVram::new(pt_ext.addr..pt_ext.end())
+        let pt_pool = PageTablePool::boxed(pt_ext.addr..pt_ext.end(), slot_b)
             .unwrap_or_else(|error| stop(LABEL, "b_pt_vram", error));
-        let pt_pool = PageTablePool::new(pt_vram, slot_b);
         // Reserve a 2 GiB (32768 * 64 KiB) GDDR6 DEVICE_LOCAL VRAM pool for program allocations.
         let prog_vram_res = golden
             .reserve_child_buffer(32768 * CHUNK, CHUNK)
             .unwrap_or_else(|error| stop(LABEL, "b_prog_vram_pool", error));
         let prog_vram_ext = prog_vram_res.extent();
-        let prog_vram = ProgramVram::new(prog_vram_ext.addr..prog_vram_ext.end())
+        let prog_vram = ProgramVram::boxed(prog_vram_ext.addr..prog_vram_ext.end())
             .unwrap_or_else(|error| stop(LABEL, "b_prog_vram", error));
         // Arm the Graphics non-stall MSI vector (proved in irq-run1) for low-latency
         // WaitPoint wakes when the GPU lease provides an MSI vector.
@@ -219,17 +218,17 @@ pub(super) fn proof(
             pt_ext.size,
             nonstall_irq.is_some() as u8
         );
-        let service = super::nvk_v3_fixture::Service::new(
+        let mut service = super::nvk_v3_fixture::Service::boxed(
             channel,
             epoch,
             tables,
             PROGRAM_ENGINES,
             Some(pt_pool),
             nonstall_irq,
-        )
-        .with_vram_pool(prog_vram, slot_b);
+        );
+        service.attach_vram_pool(prog_vram, slot_b);
         core::hint::black_box((&tree_b, &tables_b, &pt_pool_res, &prog_vram_res));
-        super::nvk_v3_fixture::serve(service, session, bar0, &mut clock)
+        super::nvk_v3_fixture::serve(&mut service, session, bar0, &mut clock)
     }
     // The 3D engine on program 1's own channel (the queue's C797 object).
     control(&mut b, session, bar0, &mut clock, chip, Kind::Graphics);
@@ -522,7 +521,7 @@ fn vram_proof(a: &mut Program<'_, '_, '_>, b: &mut Program<'_, '_, '_>, golden: 
     let pool = golden.reserve_child_buffer(32 * CHUNK, CHUNK)
         .unwrap_or_else(|error| stop(VRAM, "pool", error));
     let extent = pool.extent();
-    let mut vram = ProgramVram::new(extent.addr..extent.end())
+    let mut vram = ProgramVram::boxed(extent.addr..extent.end())
         .unwrap_or_else(|error| stop(VRAM, "pool_shape", error));
     log!("{} phase=pool vram={:#x} bytes={:#x} chunks={}", VRAM, extent.addr, extent.size, vram.free_chunks());
 

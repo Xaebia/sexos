@@ -1,0 +1,2 @@
+change = 70
+reason = "Raised. Boot paired memory regions for sex_pdx::nvidia_desktop_strip (DISPLAY_DATA_SLOT=1016/DISPLAY_ACK_SLOT=1017 on PD 1 <-> GPU_DATA_SLOT=266/GPU_ACK_SLOT=267 on PD 53) and power::PROFILE on PD 53 for Hybrid H3-H6 CTL_DGPU_USE reporting. Boot memory region aliasing and capability genesis only exist in ring-0 kernel/src/boot_memory.rs + init.rs."

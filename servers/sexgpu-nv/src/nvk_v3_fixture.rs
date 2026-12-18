@@ -137,8 +137,8 @@ pub(super) struct Service<'a> {
     epoch: u64,
     clients: [Option<ClientSession>; MAX_CLIENTS],
     contexts: [Option<Context>; MAX_CONTEXTS],
-    pins: PinTable,
-    vas: DynamicVas,
+    pins: alloc::boxed::Box<PinTable>,
+    vas: alloc::boxed::Box<DynamicVas>,
     /// Engines the channel's objects serve (v3::ENGINE_* bits).
     hardware: u64,
     /// Last release payload staged on each context index `k`, across sessions.
@@ -148,7 +148,7 @@ pub(super) struct Service<'a> {
     /// Optional armed Graphics non-stall MSI for `WaitPoint`.
     irq: Option<NonstallIrq>,
     /// Optional local GDDR6 VRAM pool for `DEVICE_LOCAL` allocations.
-    vram: Option<(ProgramVram, ProgramSlot)>,
+    vram: Option<(alloc::boxed::Box<ProgramVram>, ProgramSlot)>,
     /// Optional direct-map VA window + dedicated fence slot for CE2 (`0xC7B5`) async VRAM zeroing.
     ce2_clear: Option<Ce2ClearWindow>,
     /// Reference count of active client sessions holding GSP P0 perf boost.
@@ -365,15 +365,16 @@ impl Gpu for ServiceGpu<'_, '_> {
 }
 
 impl<'a> Service<'a> {
-    pub(super) fn new(
+    pub(super) fn boxed(
         channel: V3FixtureChannel<'a>,
         epoch: u64,
         tables: Tables,
         hardware: u64,
-        pool: Option<PageTablePool>,
+        pool: Option<alloc::boxed::Box<PageTablePool>>,
         irq: Option<NonstallIrq>,
-    ) -> Self {
-        let vas = DynamicVas::new(tables.local.clone(), tables.root, pool);
+    ) -> alloc::boxed::Box<Self> {
+        let vas = DynamicVas::boxed(tables.local.clone(), tables.root, pool);
+        let pins = PinTable::boxed();
         let queues = if vas.has_dynamic_pool() {
             Queues::new(Ranges {
                 usable: (VA_USABLE_START, VA_USABLE_END),
@@ -410,13 +411,13 @@ impl<'a> Service<'a> {
             "{} phase=engines hardware={:#x} bind=1 max_contexts={} max_clients={}",
             LABEL, hardware, MAX_CONTEXTS, MAX_CLIENTS
         );
-        Self {
+        alloc::boxed::Box::new(Self {
             channel,
             queues,
             epoch,
             clients: [None; MAX_CLIENTS],
             contexts: [None; MAX_CONTEXTS],
-            pins: PinTable::new(),
+            pins,
             vas,
             hardware,
             released: [0; MAX_CONTEXTS],
@@ -427,11 +428,11 @@ impl<'a> Service<'a> {
             boost_clients: 0,
             kick_count: 0,
             wait_done_count: 0,
-        }
+        })
     }
 
     #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
-    pub(super) fn with_vram_pool(mut self, pool: ProgramVram, slot: ProgramSlot) -> Self {
+    pub(super) fn attach_vram_pool(&mut self, pool: alloc::boxed::Box<ProgramVram>, slot: ProgramSlot) {
         log!(
             "{} phase=vram_pool base={:#x} bytes={:#x}",
             LABEL,
@@ -439,14 +440,13 @@ impl<'a> Service<'a> {
             pool.total_bytes()
         );
         self.vram = Some((pool, slot));
-        self
     }
 
     /// Attach a direct-mapped GPU virtual window over the `ProgramVram` pool
     /// and a dedicated release-word fence slot for hardware CE2 (`0xC7B5`)
     /// async VRAM zeroing on allocations larger than `CE2_MIN_CLEAR_BYTES`.
     #[allow(dead_code)]
-    pub(super) fn with_ce2_clear_window(mut self, va_base: u64, fence_slot: usize) -> Self {
+    pub(super) fn attach_ce2_clear_window(&mut self, va_base: u64, fence_slot: usize) {
         if let Some((pool, _)) = self.vram.as_ref() {
             if self.channel.release_va_for(fence_slot).is_some()
                 && va_base % sex_gpu_nv::program_vram::CHUNK == 0
@@ -467,7 +467,6 @@ impl<'a> Service<'a> {
                 );
             }
         }
-        self
     }
 
     fn completed(&self, k: usize) -> u64 {
@@ -1403,21 +1402,42 @@ impl<'a> Service<'a> {
 }
 
 /// Serve v3 calls (and, on the fixture path, the old submit queue's).
+#[inline(never)]
 pub(super) fn serve(
-    mut service: Service<'_>,
+    service: &mut Service<'_>,
     #[cfg(feature = "nvk-submit-service")] queue: &super::nvk_submit::Queue,
     session: &mut Session<'_, '_>,
     bar0: &mut Bar0,
     clock: &mut GuardClock,
 ) -> ! {
     use sex_pdx::app_lifecycle as life;
+    let mut holds = sex_laptop::dgpu_policy::ClientHoldTracker::new();
+    let mut offload = super::desktop_offload::DesktopOffloadEngine::boxed(true, false, false);
+    #[cfg(target_os = "none")]
+    let _ = offload.ensure_consumer_open();
+    if offload.is_enabled() {
+        super::reset::notify_display_event(sex_pdx::nvidia_gpu::GPU_EVENT_READY, 0, 0);
+    }
     loop {
+        if !super::reset::check_bar0_health(bar0) {
+            let _ = super::reset::handle_device_fault(
+                super::reset::FaultKind::Bar0Lost,
+                &mut holds,
+                bar0,
+            );
+            super::park();
+        }
         #[cfg(feature = "nvk-submit-service")]
         queue.retry_ack();
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
             #[cfg(feature = "nvk-submit-service")]
             if m.type_id == sex_pdx::nvidia_gpu::submit::OP {
                 queue.answer(m);
+                continue;
+            }
+            if m.type_id == sex_pdx::nvidia_gpu::DISPLAY_OFFLOAD_OP {
+                let ack = offload.handle_offload_op(m.arg0, m.arg1, m.arg2, &mut holds, m.caller_pd);
+                let _ = sex_pdx::pdx_reply(m.caller_pd, ack);
                 continue;
             }
             if m.type_id == v3::OP {
@@ -1431,11 +1451,14 @@ pub(super) fn serve(
                 && m.arg1 != 0
                 && m.arg1 <= u64::from(u32::MAX)
             {
+                let _ = holds.release_all_for_pd(m.arg0 as u32);
+                super::reset::report_dgpu_holds(&holds);
                 service.owner_exit(session, bar0, clock, m.arg0 as u32, m.arg1 as u32);
             } else {
                 super::reply_or_reject(m);
             }
         }
+        let _ = offload.poll_consumer();
         #[cfg(feature = "nvk-submit-service")]
         queue.wait_for_activity();
         #[cfg(not(feature = "nvk-submit-service"))]

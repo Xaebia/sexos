@@ -34,4 +34,15 @@ bool sexos_nvk_window_open(const char *title, uint32_t *out_w, uint32_t *out_h);
 bool sexos_nvk_window_present_bgra(const uint32_t *bgra, uint32_t w, uint32_t h);
 void sexos_nvk_window_close(void);
 
+/* VK_SEXOS_surface display IPC + zero-copy shared backing helpers. */
+enum sexos_nvk_platform_result
+sexos_nvk_display_call(uint64_t opcode, uint64_t a0, uint64_t a1, uint64_t a2,
+                       uint64_t timeout_ms, uint64_t *reply);
+bool sexos_nvk_window_surface_info(uint32_t *out_surface_id,
+                                   uint32_t *out_w,
+                                   uint32_t *out_h,
+                                   uint32_t **out_pixels,
+                                   uint64_t *out_bytes);
+bool sexos_nvk_window_poll(void);
+
 #endif

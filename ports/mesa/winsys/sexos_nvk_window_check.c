@@ -9,6 +9,7 @@
 #include "sexos_nvk_cache.h"
 #include "sexos_nvk_pdx.h"
 #include "sexos_nvk_platform.h"
+#include "sexos_nvk_wsi.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -193,15 +194,30 @@ int main(void)
     VkQueue queue = VK_NULL_HANDLE;
     vkGetDeviceQueue(device, 0, 0, &queue);
 
-    uint32_t W = 320u, H = 240u;
-    if (!sexos_nvk_window_open("NVK Vulkan 3D", &W, &H)) {
-        printf("[nvk.window] stopped step=window_open\n");
+    struct sexos_wsi_surface wsi_surface;
+    if (sexos_nvk_wsi_open_surface("NVK Vulkan 3D", NULL, &wsi_surface) != SEXOS_SWAPCHAIN_OK) {
+        printf("[nvk.window] stopped step=wsi_open_surface\n");
         vkDestroyDevice(device, NULL);
         vkDestroyInstance(instance, NULL);
         return 4;
     }
-    if (W == 0 || W > 640u) W = 640u;
-    if (H == 0 || H > 400u) H = 400u;
+    if (wsi_surface.width > 640u) wsi_surface.width = 640u;
+    if (wsi_surface.height > 400u) wsi_surface.height = 400u;
+    uint32_t W = wsi_surface.width, H = wsi_surface.height;
+
+    struct sexos_wsi_swapchain wsi_sc;
+    if (sexos_nvk_wsi_create_swapchain(
+            &wsi_surface,
+            SEXOS_PRESENT_MODE_MAILBOX,
+            SEXOS_SWAPCHAIN_FORMAT_XRGB8888,
+            2u,
+            &wsi_sc) != SEXOS_SWAPCHAIN_OK) {
+        printf("[nvk.window] stopped step=wsi_create_swapchain\n");
+        sexos_nvk_wsi_close_surface(&wsi_surface);
+        vkDestroyDevice(device, NULL);
+        vkDestroyInstance(instance, NULL);
+        return 4;
+    }
 
     VkImageCreateInfo img_info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -523,8 +539,25 @@ int main(void)
 
         const uint32_t *px = (const uint32_t *)mapped;
         last_center = px[(H / 2u) * W + (W / 2u)];
+
+        uint8_t img_idx = 0u;
+        uint32_t *dst_px = NULL;
+        uint32_t dst_stride = 0u;
+        if (sexos_nvk_wsi_acquire(&wsi_sc, &img_idx, &dst_px, &dst_stride) == SEXOS_SWAPCHAIN_OK &&
+            dst_px != NULL) {
+            const uint32_t dst_pitch_px = dst_stride / 4u;
+            for (uint32_t y = 0u; y < H; y++) {
+                memcpy(dst_px + (size_t)y * dst_pitch_px, px + (size_t)y * W, (size_t)W * 4u);
+            }
+            struct sexos_present_token tok;
+            if (sexos_nvk_wsi_present(&wsi_sc, img_idx, SEXOS_PRESENT_FLAG_DIRECT_SCANOUT, &tok) !=
+                SEXOS_SWAPCHAIN_OK) {
+                printf("[nvk.window] stopped step=wsi_present f=%u\n", f);
+                break;
+            }
+        }
         rendered++;
-        if (!sexos_nvk_window_present_bgra(px, W, H))
+        if (!sexos_nvk_wsi_poll_events(&wsi_surface))
             break;
     }
     vkQueueWaitIdle(queue);
@@ -535,10 +568,12 @@ int main(void)
 
     const uint64_t elapsed_ms = sexos_nvk_platform_now_ms() - t0;
     const uint64_t fps = elapsed_ms ? ((uint64_t)rendered * 1000u) / elapsed_ms : 0u;
-    printf("[nvk.window] frames=%u size=%ux%u ms=%" PRIu64 " fps=%" PRIu64 " center=0x%08" PRIx32 "\n",
-           rendered, W, H, elapsed_ms, fps, last_center);
+    const uint64_t retired = sexos_nvk_wsi_query_timeline(&wsi_sc);
+    printf("[nvk.window] frames=%u size=%ux%u ms=%" PRIu64 " fps=%" PRIu64 " retired=%" PRIu64 " center=0x%08" PRIx32 "\n",
+           rendered, W, H, elapsed_ms, fps, retired, last_center);
 
-    sexos_nvk_window_close();
+    sexos_nvk_wsi_destroy_swapchain(&wsi_sc);
+    sexos_nvk_wsi_close_surface(&wsi_surface);
     vkDestroyFence(device, fences[1], NULL);
     vkDestroyFence(device, fences[0], NULL);
     vkUnmapMemory(device, buf_mem);

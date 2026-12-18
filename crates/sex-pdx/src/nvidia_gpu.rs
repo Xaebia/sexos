@@ -98,6 +98,23 @@ pub const RELEASE_OP: u64 = 0x4e56_524c;
 pub const RELEASE_VERSION: u64 = 1;
 pub const RELEASED: u64 = 0;
 pub const RELEASE_BUSY: u64 = u64::MAX - 3;
+/// `sexdisplay` -> PD53 over [`SWEEP_SLOT`]: configure/commit RTX desktop compositor offload.
+pub const DISPLAY_OFFLOAD_OP: u64 = 0x4e56_4f46;
+pub const OFFLOAD_VERSION: u64 = 1;
+pub const OFFLOAD_CMD_PROBE: u64 = 0;
+pub const OFFLOAD_CMD_ENABLE: u64 = 1;
+pub const OFFLOAD_CMD_COMMIT: u64 = 2;
+pub const OFFLOAD_CMD_DISABLE: u64 = 3;
+pub const OFFLOAD_ACK_READY: u64 = 0x4f46_4c00;
+pub const OFFLOAD_ACK_DORMANT: u64 = 0x4f46_4c01;
+pub const OFFLOAD_ACK_HDMI: u64 = 0x4f46_4c02;
+/// PD53 -> `sexdisplay` over [`crate::SLOT_DISPLAY`]: asynchronous GPU display state transitions.
+pub const DISPLAY_EVENT_OP: u64 = 0x4e56_4445;
+pub const GPU_EVENT_READY: u64 = 1;
+pub const GPU_EVENT_DEVICE_LOST: u64 = 2;
+pub const GPU_EVENT_HDMI_ATTACHED: u64 = 3;
+pub const GPU_EVENT_HDMI_DETACHED: u64 = 4;
+pub const GPU_EVENT_RELEASED: u64 = 5;
 /// A sequence occupies 47 bits of a status receipt, below the reply tag.
 pub const SWEEP_MAX_SEQUENCE: u64 = (1 << 47) - 1;
 const SWEEP_STATUS_TAG: u64 = 1 << 63;

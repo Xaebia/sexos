@@ -66,6 +66,8 @@ pub const OP_SWAPCHAIN_QUERY_CAPS: u64 = 0x5357_4331;
 pub const OP_SWAPCHAIN_REGISTER_IMAGE: u64 = 0x5357_4332;
 /// Present a swapchain image via [`PresentToken`] with explicit timeline points.
 pub const OP_SWAPCHAIN_PRESENT: u64 = 0x5357_4333;
+/// Query the latest retired `release_timeline_point` for `surface_id` (arg0).
+pub const OP_SWAPCHAIN_QUERY_TIMELINE: u64 = 0x5357_4334;
 
 // ── GPUDirect Storage Flags ─────────────────────────────────────────────────
 

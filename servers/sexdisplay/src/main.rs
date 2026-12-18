@@ -200,6 +200,39 @@ mod screen_share;
 static mut SCREEN_SHARE:screen_share::Server=screen_share::Server::new();
 mod vk_swapchain;
 static mut VK_SWAPCHAINS: vk_swapchain::SwapchainRegistry = vk_swapchain::SwapchainRegistry::new();
+mod rtx_offload;
+static mut RTX_OFFLOAD: rtx_offload::RtxOffload = rtx_offload::RtxOffload::new();
+
+fn swapchain_program_backing(owner_pd: u32, dma_handle: u64, needed_bytes: usize) -> Option<(*const u8, usize)> {
+    let k = sex_pdx::pixel_region::index_of(owner_pd)?;
+    let (base, total_u64) = unsafe { (PIXEL_REGIONS[k], PIXEL_BYTES[k]) };
+    let total = total_u64 as usize;
+    if base == 0 || needed_bytes > total {
+        return None;
+    }
+    let offset = if dma_handle >= 0x1000_0000 && dma_handle < 0x1000_0000u64.saturating_add(total_u64) {
+        (dma_handle - 0x1000_0000) as usize
+    } else if dma_handle <= total_u64 {
+        dma_handle as usize
+    } else {
+        return None;
+    };
+    if offset.saturating_add(needed_bytes) > total {
+        return None;
+    }
+    Some(((base as usize + offset) as *const u8, total - offset))
+}
+
+fn swapchain_surface_bounds(
+    surf: &Surface,
+    metrics: sex_pdx::desktop_style::chrome::Metrics,
+) -> (usize, usize, usize, usize) {
+    let top_bar_active = surf.chrome_flags & SURFACE_CHROME_TOP_BAR != 0;
+    let body = metrics.body_for_chrome(surf.w, surf.h, top_bar_active);
+    let bx = (surf.x.max(0) as usize).saturating_add(body.x as usize);
+    let by = (surf.y.max(0) as usize).saturating_add(body.y as usize);
+    (bx, by, body.w as usize, body.h as usize)
+}
 fn draw_screen_share(fb:*mut u32,w:usize,h:usize,total:usize,scene:&scene::SceneSnapshot){unsafe{(*core::ptr::addr_of!(SCREEN_SHARE)).draw(fb,w,h,total,scene);}}
 fn screen_share_published(w:usize,h:usize,front:&[u32],scene:&scene::SceneSnapshot){unsafe{(*core::ptr::addr_of_mut!(SCREEN_SHARE)).published(w,h,front,scene,sex_pdx::get_ticks());}}
 mod paint_batch;
@@ -731,6 +764,29 @@ fn fast_content_row(row:*mut u32,x0:usize,x1:usize,y:usize,w:usize,h:usize,sourc
 
 /// The ink and selection of `surface_text_fg_at` for one row run.
 fn text_run(row:*mut u32,x0:usize,x1:usize,y:usize,surf:&Surface,metrics:sex_pdx::desktop_style::chrome::Metrics){
+    let (bx, by, bw, bh) = swapchain_surface_bounds(surf, metrics);
+    let right = bx.saturating_add(bw).min(x1);
+    let bottom = by.saturating_add(bh);
+    let from = x0.max(bx);
+    if y >= by && y < bottom && from < right {
+        let out = unsafe { core::slice::from_raw_parts_mut(row.add(from), right - from) };
+        let lx0 = from - bx;
+        let lx1 = right - bx;
+        let ly = y - by;
+        if unsafe {
+            (*core::ptr::addr_of!(VK_SWAPCHAINS)).composite_surface_row(
+                surf.owner_pd,
+                surf.surface_id as u32,
+                lx0,
+                lx1,
+                ly,
+                out,
+                Some(swapchain_program_backing),
+            )
+        } {
+            return;
+        }
+    }
     if let Some((src,from,to))=program_pixel_row_for(y,x0,x1,surf,metrics){
         // Straight from the program's own region: one span copy per row.
         let out=unsafe{core::slice::from_raw_parts_mut(row.add(from),to-from)};
@@ -2507,8 +2563,24 @@ fn surface_text_fg_at(x: usize, y: usize, surf: &Surface) -> Option<u32>{
     surface_text_fg_at_scaled(x,y,surf,sex_pdx::desktop_style::ui_scale())
 }
 fn surface_text_fg_at_scaled(x: usize, y: usize, surf: &Surface, ui_scale:u32) -> Option<u32>{
+    let metrics = sex_pdx::desktop_style::chrome::Metrics::new(ui_scale);
+    let (bx, by, bw, bh) = swapchain_surface_bounds(surf, metrics);
+    if x >= bx && x < bx.saturating_add(bw) && y >= by && y < by.saturating_add(bh) {
+        if let Some(px) = unsafe {
+            (*core::ptr::addr_of!(VK_SWAPCHAINS)).sample_surface_pixel(
+                surf.owner_pd,
+                surf.surface_id as u32,
+                x - bx,
+                y - by,
+                surf.color,
+                Some(swapchain_program_backing),
+            )
+        } {
+            return Some(px);
+        }
+    }
     // A program showing pixels shows only them.
-    if let Some(pixel) = program_pixel_at_for(x,y,surf,sex_pdx::desktop_style::chrome::Metrics::new(ui_scale)) { return pixel; }
+    if let Some(pixel) = program_pixel_at_for(x,y,surf,metrics) { return pixel; }
     if surf.text_len == 0 || surf.line_count == 0 { return None; }
     const GLYPH_W: usize = sex_pdx::desktop_style::GLYPH_WIDTH as usize;
     const GLYPH_H: usize = sex_pdx::desktop_style::GLYPH_HEIGHT as usize;
@@ -5158,6 +5230,19 @@ pub extern "C" fn _start() -> ! {
     let mut ready_publisher = sex_pdx::display_ready::ReadyPublisher::new();
     unsafe{for index in 0..sex_pdx::app_catalog::COUNT{TEXT_REGIONS[index]=sex_pdx::text_region_display(index).unwrap_or(0);}}
     unsafe{for k in 0..PROGRAM_ROWS{let (base,bytes)=sex_pdx::pixel_region_display(k).unwrap_or((0,0));PIXEL_REGIONS[k]=base;PIXEL_BYTES[k]=bytes;}}
+    {
+        let offload = unsafe { &mut *core::ptr::addr_of_mut!(RTX_OFFLOAD) };
+        let tr = offload.probe_and_enable(unsafe { FB_W as u32 }, unsafe { FB_H as u32 });
+        match tr {
+            rtx_offload::OffloadTransition::Activated { hdmi_attached } => {
+                serial_println!("[sexdisplay.rtx_offload] active=1 hdmi={}", hdmi_attached as u8);
+            }
+            rtx_offload::OffloadTransition::FellBackToIntel { reason } => {
+                serial_println!("[sexdisplay.rtx_offload] active=0 fallback={}", reason.as_str());
+            }
+            _ => {}
+        }
+    }
     sex_pdx::serial_record!("[display.text.regions] count={} ok={}",sex_pdx::app_catalog::COUNT,unsafe{TEXT_REGIONS.iter().filter(|v|**v!=0).count()});
     let mut uiir = match sex_pdx::uiir_consumer(sex_pdx::uiir::SHELL_PD) {
         Ok(c) => {sex_pdx::serial_record!("[uiir.display.attached] peer={} ok=1",sex_pdx::uiir::SHELL_PD);Some(c)},
@@ -6881,6 +6966,36 @@ pub extern "C" fn _start() -> ! {
                     }
                     let _ = sex_pdx::pdx_reply(msg.caller_pd, outcome.status);
                 }
+                sex_pdx::gpu_direct::OP_SWAPCHAIN_QUERY_TIMELINE => {
+                    let point = unsafe {
+                        (*core::ptr::addr_of!(VK_SWAPCHAINS))
+                            .handle_query_timeline(msg.caller_pd, msg.arg0 as u32)
+                    };
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, point);
+                }
+                sex_pdx::nvidia_gpu::DISPLAY_EVENT_OP => {
+                    if msg.caller_pd == sex_pdx::nvidia_gpu::GPU_PD {
+                        let tr = unsafe {
+                            (*core::ptr::addr_of_mut!(RTX_OFFLOAD))
+                                .handle_gpu_event(msg.arg0, msg.arg1, msg.arg2)
+                        };
+                        match tr {
+                            rtx_offload::OffloadTransition::Activated { hdmi_attached }
+                            | rtx_offload::OffloadTransition::HdmiChanged { hdmi_attached } => {
+                                needs_surface_redraw = true;
+                                serial_println!("[sexdisplay.rtx_offload.event] active=1 hdmi={}", hdmi_attached as u8);
+                            }
+                            rtx_offload::OffloadTransition::FellBackToIntel { reason } => {
+                                needs_surface_redraw = true;
+                                serial_println!("[sexdisplay.rtx_offload.fallback] reason={}", reason.as_str());
+                            }
+                            rtx_offload::OffloadTransition::Unchanged => {}
+                        }
+                        let _ = sex_pdx::pdx_reply(msg.caller_pd, 0);
+                    } else {
+                        let _ = sex_pdx::pdx_reply(msg.caller_pd, u64::MAX);
+                    }
+                }
                 // The Shell's old window snapshot (OP_DISPLAY_SET_SNAPSHOT), still sent on every
                 // key and focus change: Display places windows from surface messages, so it is
                 // dropped without the unknown-opcode line that used to log once per key.
@@ -7069,7 +7184,23 @@ pub extern "C" fn _start() -> ! {
         let post_now = if published.is_some() { sex_pdx::get_ticks() } else { now };
         let render_ms = if published.is_some() { post_now.saturating_sub(paint_start_ms) } else { 0 };
         if published.is_some() {
-            unsafe { (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).acknowledge_presented(); }
+            unsafe {
+                let offload = &mut *core::ptr::addr_of_mut!(RTX_OFFLOAD);
+                if offload.is_active() {
+                    let _ = offload.publish_desktop_frame(
+                        FB_PTR as *const u32,
+                        FB_W as usize,
+                        FB_H as usize,
+                        FB_W as usize,
+                        post_now,
+                    );
+                }
+                let mut retired = [None; vk_swapchain::MAX_SWAPCHAINS];
+                let count = (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).retire_presented(&mut retired);
+                for slot in retired.iter().take(count).flatten() {
+                    let _ = slot.release_timeline_point;
+                }
+            }
             let meter = unsafe { &mut *core::ptr::addr_of_mut!(FRAME_METER) };
             meter.record(render_ms);
             if meter.total_frames() % 64 == 0 {

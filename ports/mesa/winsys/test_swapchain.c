@@ -251,12 +251,41 @@ test_immediate_tearing(void)
    assert(disp.present_calls == 10u && sc.committed_frames == 10u);
 }
 
+static void
+test_timeline_query_opcode_and_retirement(void)
+{
+   struct sexos_surface_caps caps = sample_caps();
+   struct mock_display disp = {0};
+   struct sexos_nvk_swapchain_transport tr = { mock_send, mock_timeline, &disp };
+   struct sexos_nvk_swapchain sc;
+
+   assert(SEXOS_SWAPCHAIN_OP_QUERY_TIMELINE == UINT64_C(0x53574334));
+   assert(sexos_nvk_swapchain_init(&sc, &caps, SEXOS_PRESENT_MODE_FIFO,
+                                   SEXOS_SWAPCHAIN_FORMAT_XRGB8888, 1920u, 1080u, 2u, &tr)
+          == SEXOS_SWAPCHAIN_OK);
+   for (uint8_t i = 0; i < 2u; i++) {
+      struct sexos_swapchain_image_desc desc = sample_image(i);
+      assert(sexos_nvk_swapchain_register_image(&sc, &desc) == SEXOS_SWAPCHAIN_OK);
+   }
+   uint8_t idx = 0;
+   struct sexos_present_token tok;
+   assert(sexos_nvk_swapchain_acquire(&sc, &idx) == SEXOS_SWAPCHAIN_OK);
+   assert(sexos_nvk_swapchain_present(&sc, idx, SEXOS_PRESENT_FLAG_DIRECT_SCANOUT, NULL)
+          == SEXOS_SWAPCHAIN_OK);
+   assert(sexos_nvk_swapchain_commit_next(&sc, &tok));
+   disp.timeline_done = tok.release_timeline_point;
+   assert(sexos_nvk_swapchain_acquire(&sc, &idx) == SEXOS_SWAPCHAIN_OK);
+   assert(sexos_nvk_swapchain_acquire(&sc, &idx) == SEXOS_SWAPCHAIN_OK);
+   assert(sc.slots[0].state == SEXOS_SLOT_ACQUIRED);
+}
+
 int main(void)
 {
    test_wire_codecs();
    test_mailbox_360fps();
    test_fifo_ordering();
    test_immediate_tearing();
+   test_timeline_query_opcode_and_retirement();
    puts("swapchain ok");
    return 0;
 }
