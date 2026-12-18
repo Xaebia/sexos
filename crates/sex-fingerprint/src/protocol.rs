@@ -509,4 +509,12 @@ impl FingerprintDriver {
         }
         Ok(None)
     }
+
+    /// Abort an in-progress capture or transient wait failure so the sensor can re-arm `WaitingFinger`.
+    pub fn reset_to_ready(&mut self) {
+        self.image_buf.clear();
+        if !matches!(self.state, DriverState::Initializing { .. } | DriverState::Error(_)) {
+            self.state = DriverState::Ready;
+        }
+    }
 }

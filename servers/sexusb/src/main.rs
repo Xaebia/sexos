@@ -431,17 +431,32 @@ pub extern "C" fn _start() -> ! {
                 serial_println!("[sexusb.sleep] asleep={} devices={} ports={}", m.arg0, usb.summary().slots, ports);
                 continue;
             }
-            if m.type_id == 0x305 {
+            if m.type_id == sex_pdx::usb_auth::OP_USB_FIDO {
+                if m.caller_pd != sex_pdx::shell_ready::SHELL_PD_ID {
+                    serial_println!("[sexusb.auth.refused] caller={} op=fido", m.caller_pd);
+                    let _ = sex_pdx::pdx_reply(m.caller_pd, u64::MAX);
+                    continue;
+                }
                 let res = usb.fido_request(m.arg0, m.arg1, m.arg2);
                 let _ = sex_pdx::pdx_reply(m.caller_pd, res);
                 continue;
             }
-            if m.type_id == 0x306 {
+            if m.type_id == sex_pdx::usb_auth::OP_USB_FINGERPRINT {
+                if m.caller_pd != sex_pdx::shell_ready::SHELL_PD_ID {
+                    serial_println!("[sexusb.auth.refused] caller={} op=fingerprint", m.caller_pd);
+                    let _ = sex_pdx::pdx_reply(m.caller_pd, u64::MAX);
+                    continue;
+                }
                 let res = usb.fingerprint_request(m.arg0, m.arg1);
                 let _ = sex_pdx::pdx_reply(m.caller_pd, res);
                 continue;
             }
-            if m.type_id == 0x304 && m.caller_pd == 3 {
+            if m.type_id == sex_pdx::usb_auth::OP_TBT_APPROVAL {
+                if m.caller_pd != sex_pdx::shell_ready::SHELL_PD_ID {
+                    serial_println!("[sexusb.auth.refused] caller={} op=tbt", m.caller_pd);
+                    let _ = sex_pdx::pdx_reply(m.caller_pd, 1);
+                    continue;
+                }
                 let ok = bolt.as_mut().is_some_and(|b| b.handle_approval(m.arg0, m.arg1 != 0));
                 let _ = sex_pdx::pdx_reply(m.caller_pd, if ok { 0 } else { 1 });
                 continue;

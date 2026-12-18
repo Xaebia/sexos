@@ -163,6 +163,9 @@ pub struct UvcDriverServer {
     auto_focus: bool,
     virtual_cam: VirtualCamRing,
     virtual_cam_active: bool,
+    virtual_w: u16,
+    virtual_h: u16,
+    virtual_fps: u16,
     virtual_seq: u64,
     active_cam_slot: usize,
     negotiated_ctrl: Option<VideoProbeCommitControl>,
@@ -196,6 +199,9 @@ impl UvcDriverServer {
             auto_focus: true,
             virtual_cam,
             virtual_cam_active: false,
+            virtual_w: 640,
+            virtual_h: 480,
+            virtual_fps: 30,
             virtual_seq: 0,
             active_cam_slot: 0,
             negotiated_ctrl: None,
@@ -294,6 +300,8 @@ impl UvcDriverServer {
     }
 
     /// Run Software ISP 3A (AE/AWB + Collar privacy shutter) on a raw frame before publishing.
+    /// Returns the actual pixel format in `raw` (`FMT_YUY2` when an MJPEG stream is replaced
+    /// by a privacy-shutter frame), or `None` if a privacy-shuttered frame cannot be blanked safely.
     fn apply_isp_3a(
         &mut self,
         format: u8,
@@ -301,26 +309,46 @@ impl UvcDriverServer {
         h: usize,
         raw: &mut Vec<u8>,
         shared: Option<sex_pdx::usb_uvc::Shared>,
-    ) {
+    ) -> Option<u8> {
         let shutter = self.isp.effective_shutter_mode();
         if format == sex_pdx::usb_uvc::FMT_MJPEG {
-            // If privacy shutter is engaged on an MJPEG stream, emit zero-leakage privacy YUY2-blanked bytes.
+            // If privacy shutter is engaged on an MJPEG stream, emit zero-leakage YUY2-blanked bytes
+            // and tag the published FrameBank frame as FMT_YUY2 (never FMT_MJPEG).
             if shutter != PrivacyShutterMode::Live {
-                let len = (w * h * 4).min(sex_pdx::usb_uvc::FRAME_SLOT_BYTES);
-                self.rgba_buf.resize(len, 0);
-                let _ = self.isp.process_rgba8(&mut self.rgba_buf, w, h);
-                let yuy2_len = w * h * 2;
-                if yuy2_len <= sex_pdx::usb_uvc::FRAME_SLOT_BYTES {
-                    raw.resize(yuy2_len, 0);
-                    let _ = rgba_to_yuy2(&self.rgba_buf, w, h, raw);
+                let rgba_len = w.checked_mul(h).and_then(|p| p.checked_mul(4))?;
+                let yuy2_len = w.checked_mul(h).and_then(|p| p.checked_mul(2))?;
+                if rgba_len == 0 || rgba_len > 4 * 1024 * 1024 || yuy2_len > sex_pdx::usb_uvc::FRAME_SLOT_BYTES {
+                    raw.clear();
+                    return None;
                 }
+                self.rgba_buf.resize(rgba_len, 0);
+                if let Ok(rep) = self.isp.process_rgba8(&mut self.rgba_buf, w, h) {
+                    if let Some(s) = shared {
+                        let wb_packed = (rep.white_balance.r_gain_q8 as u32) | ((rep.white_balance.b_gain_q8 as u32) << 16);
+                        let priv_tag = match rep.effective_mode {
+                            PrivacyShutterMode::Live => 0,
+                            PrivacyShutterMode::SolidColor(_) => 1,
+                            PrivacyShutterMode::BlurredMask { .. } => 2,
+                        };
+                        s.set_3a_controls(rep.exposure.exposure_time_us, wb_packed, self.focus_pos as u32, priv_tag);
+                    }
+                }
+                raw.resize(yuy2_len, 0);
+                if rgba_to_yuy2(&self.rgba_buf, w, h, raw).is_err() {
+                    raw.clear();
+                    return None;
+                }
+                return Some(sex_pdx::usb_uvc::FMT_YUY2);
             }
-            return;
+            if let Some(s) = shared {
+                s.set_3a_controls(10_000, 0x0100_0100, self.focus_pos as u32, 0);
+            }
+            return Some(sex_pdx::usb_uvc::FMT_MJPEG);
         }
 
         let rgba_len = w.saturating_mul(h).saturating_mul(4);
         if rgba_len == 0 || rgba_len > 4 * 1024 * 1024 {
-            return;
+            return Some(format);
         }
         self.rgba_buf.resize(rgba_len, 0);
         let ok = match format {
@@ -329,7 +357,7 @@ impl UvcDriverServer {
             _ => false,
         };
         if !ok {
-            return;
+            return Some(format);
         }
         if let Ok(rep) = self.isp.process_rgba8(&mut self.rgba_buf, w, h) {
             if let Some(s) = shared {
@@ -351,6 +379,7 @@ impl UvcDriverServer {
                 _ => {}
             }
         }
+        Some(format)
     }
 
     /// Publish a virtual camera frame into `VirtualCamRing` and flush it into `FrameBank`.
@@ -507,26 +536,27 @@ impl UsbFramePump {
                 let total_dropped = self.frames_dropped + shared.frames_dropped() as u64;
                 let mut published = false;
                 if !self.overflow && !self.frame_buf.is_empty() {
-                    server.apply_isp_3a(
+                    if let Some(pub_format) = server.apply_isp_3a(
                         self.format,
                         self.width as usize,
                         self.height as usize,
                         &mut self.frame_buf,
                         Some(shared),
-                    );
-                    if let Some(bank) = frame_bank {
-                        published = bank
-                            .publish(
-                                self.width,
-                                self.height,
-                                self.format,
-                                self.fps,
-                                self.vendor,
-                                self.product,
-                                total_dropped as u32,
-                                &self.frame_buf,
-                            )
-                            .is_some();
+                    ) {
+                        if let Some(bank) = frame_bank {
+                            published = bank
+                                .publish(
+                                    self.width,
+                                    self.height,
+                                    pub_format,
+                                    self.fps,
+                                    self.vendor,
+                                    self.product,
+                                    total_dropped as u32,
+                                    &self.frame_buf,
+                                )
+                                .is_some();
+                        }
                     }
                 }
                 if self.frames_received <= 8 || self.frames_received.is_power_of_two() {
@@ -565,6 +595,13 @@ fn pick_usb_format(cam: &sex_pdx::usb_uvc::CameraInfo) -> sex_pdx::usb_uvc::Form
         })
 }
 
+fn client_allowed(caller_pd: u32) -> bool {
+    caller_pd == sex_pdx::shell_ready::SHELL_PD_ID
+        || sex_pdx::app_catalog::is_spindle(caller_pd)
+        || sex_pdx::app_catalog::by_target(caller_pd)
+            .is_some_and(|r| r.app == sex_pdx::app_catalog::App::Program)
+}
+
 fn handle_msg(
     m: sex_pdx::PdxMessage,
     client_refs: &mut u32,
@@ -576,22 +613,30 @@ fn handle_msg(
         return;
     }
     let reply = match m.type_id {
-        sex_pdx::usb_uvc::OP_LINK => 0,
+        sex_pdx::usb_uvc::OP_LINK => {
+            if m.caller_pd == sex_pdx::usb_auth::USB_PD { 0 } else { u64::MAX }
+        }
         sex_pdx::usb_uvc::OP_CLIENT_START => {
-            *client_refs = client_refs.saturating_add(1);
-            log!("[sexuvc.client.start] refs={}", *client_refs);
-            0
+            if !client_allowed(m.caller_pd) { u64::MAX } else {
+                *client_refs = client_refs.saturating_add(1);
+                log!("[sexuvc.client.start] caller={} refs={}", m.caller_pd, *client_refs);
+                0
+            }
         }
         sex_pdx::usb_uvc::OP_CLIENT_STOP => {
-            *client_refs = client_refs.saturating_sub(1);
-            if *client_refs == 0 && m.caller_pd > 16 {
-                server.grant_table.revoke(m.caller_pd);
+            if !client_allowed(m.caller_pd) { u64::MAX } else {
+                *client_refs = client_refs.saturating_sub(1);
+                if *client_refs == 0 && m.caller_pd > 16 {
+                    server.grant_table.revoke(m.caller_pd);
+                }
+                log!("[sexuvc.client.stop] caller={} refs={}", m.caller_pd, *client_refs);
+                0
             }
-            log!("[sexuvc.client.stop] refs={}", *client_refs);
-            0
         }
         sex_pdx::usb_uvc::OP_CLIENT_SWITCH_CAM => {
-            if m.arg0 == u64::MAX {
+            if !client_allowed(m.caller_pd) {
+                u64::MAX
+            } else if m.arg0 == u64::MAX {
                 server.virtual_cam_active = true;
                 log!("[sexuvc.camera.switch] mode=virtual name=\"{}\"", VIRTUAL_CAM_NAME);
                 0
@@ -613,6 +658,9 @@ fn handle_msg(
             }
         }
         sex_pdx::usb_uvc::OP_CLIENT_3A_CONTROL => {
+            if !client_allowed(m.caller_pd) {
+                u64::MAX
+            } else {
             match m.arg0 {
                 0 => {
                     server.isp.set_collar_lease(m.arg1 != 0);
@@ -648,19 +696,32 @@ fn handle_msg(
                 }
                 _ => u64::MAX,
             }
+            }
         }
         sex_pdx::usb_uvc::OP_CLIENT_VIRTUAL_CAM => {
-            server.virtual_cam_active = m.arg0 != 0;
-            let w = ((m.arg1 & 0xFFFF) as u16).max(320);
-            let h = (((m.arg1 >> 16) & 0xFFFF) as u16).max(240);
-            let fps = ((m.arg2 & 0xFFFF) as u16).clamp(1, 60);
-            if server.virtual_cam_active {
-                let ok = server.push_virtual_frame(w, h, fps, frame_bank);
-                log!("[sexuvc.virtual_cam] active=1 {}x{}@{} ok={}", w, h, fps, ok as u8);
+            if !client_allowed(m.caller_pd) {
+                u64::MAX
             } else {
-                log!("[sexuvc.virtual_cam] active=0");
+                server.virtual_cam_active = m.arg0 != 0;
+                let w = ((m.arg1 & 0xFFFF) as u16).clamp(320, 640);
+                let h = (((m.arg1 >> 16) & 0xFFFF) as u16).clamp(240, 480);
+                let fps = ((m.arg2 & 0xFFFF) as u16).clamp(1, 60);
+                server.virtual_w = w;
+                server.virtual_h = h;
+                server.virtual_fps = fps;
+                if server.virtual_cam_active {
+                    let ok = server.push_virtual_frame(w, h, fps, frame_bank);
+                    log!("[sexuvc.virtual_cam] active=1 {}x{}@{} ok={}", w, h, fps, ok as u8);
+                } else {
+                    if shared.and_then(|s| s.camera()).is_none() {
+                        if let Some(bank) = frame_bank {
+                            bank.set_inactive();
+                        }
+                    }
+                    log!("[sexuvc.virtual_cam] active=0");
+                }
+                0
             }
-            0
         }
         _ => u64::MAX,
     };
@@ -735,8 +796,8 @@ pub extern "C" fn _start() -> ! {
     loop {
         drain_inbox(&mut client_refs, &mut server, shared, frame_bank);
         let mut streaming = false;
-        if server.virtual_cam_active && client_refs > 0 {
-            streaming = server.push_virtual_frame(640, 480, 30, frame_bank);
+        if server.virtual_cam_active {
+            streaming = server.push_virtual_frame(server.virtual_w, server.virtual_h, server.virtual_fps, frame_bank);
         } else if let Some(s) = shared {
             match s.camera() {
                 Some(cam) => {

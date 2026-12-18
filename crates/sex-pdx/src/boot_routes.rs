@@ -180,8 +180,46 @@ pub static CLOSE: [Route; 3] = [close(0, Quil), close(1, Spindle), close(2, Brow
 
 /// Slot 6 of Files: a finished desktop recording is announced to the Shell.
 pub const SLOT_FILES_SHELL: u64 = 6;
-/// Slot 44 of Shell: approval/denial calls for Thunderbolt security prompts go to SexUSB.
-pub const SLOT_SHELL_USB: u64 = 44;
+/// Slot 268 of Shell: Thunderbolt security approvals and USB FIDO2/fingerprint calls go to SexUSB.
+pub const SLOT_SHELL_USB: u64 = 268;
+const _: () = assert!({
+    let mut ok = SLOT_SHELL_USB != crate::SLOT_DISPLAY
+        && SLOT_SHELL_USB != crate::SLOT_SHELL
+        && SLOT_SHELL_USB != crate::SLOT_SILKBAR
+        && SLOT_SHELL_USB != crate::shell_ready::SLOT_SHELL_INPUT_READY
+        && SLOT_SHELL_USB != crate::SLOT_SEXSTORE
+        && SLOT_SHELL_USB != crate::SLOT_QUIL
+        && SLOT_SHELL_USB != crate::SLOT_BELL
+        && SLOT_SHELL_USB != crate::SLOT_LINEN
+        && SLOT_SHELL_USB != crate::SLOT_SPINDLE
+        && SLOT_SHELL_USB != crate::SLOT_NET
+        && SLOT_SHELL_USB != crate::app_lifecycle::SELF_CATALOG_SLOT as u64
+        && SLOT_SHELL_USB != crate::power::SLOT
+        && SLOT_SHELL_USB != crate::uiir::RING_SLOT
+        && SLOT_SHELL_USB != crate::uiir::CURSOR_SLOT
+        && SLOT_SHELL_USB != crate::program_store::SHELL_ROUTE_SLOT
+        && SLOT_SHELL_USB != crate::program_store::RECORD_SLOT_SHELL
+        && SLOT_SHELL_USB != crate::web::SHELL_SLOT
+        && SLOT_SHELL_USB != crate::bt_ui::SLOT
+        && SLOT_SHELL_USB != crate::fonts::SLOT;
+    let mut i = 0;
+    while i < crate::app_catalog::INCARNATIONS.len() {
+        let row = &crate::app_catalog::INCARNATIONS[i];
+        if SLOT_SHELL_USB == row.lifecycle_slot as u64
+            || SLOT_SHELL_USB == row.close_slot
+            || SLOT_SHELL_USB == row.route_slot
+        {
+            ok = false;
+        }
+        if let Some(act) = row.activation_slot {
+            if SLOT_SHELL_USB == act as u64 {
+                ok = false;
+            }
+        }
+        i += 1;
+    }
+    ok
+});
 /// Made last, without boot-log lines: each slot must still be empty.
 pub static SEALED: [Route; 5] = [
     // The network service serves only the program runs the Shell binds.

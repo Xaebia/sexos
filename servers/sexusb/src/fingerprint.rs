@@ -25,7 +25,8 @@ pub(super) struct FingerprintDevice {
     pub(super) in_buf: (u64, u64),
     pub(super) out_buf: (u64, u64),
     pub(super) intr_buf: (u64, u64),
-    pub(super) in_max: u32,
+    pub(super) in_req_len: u32,
+    pub(super) intr_req_len: u32,
     pub(super) enroll: Option<EnrollmentSession>,
     pub(super) enrolled: Vec<EnrolledPrint>,
     pub(super) last_matched_id: Option<u32>,
@@ -158,7 +159,8 @@ impl Usb {
             in_buf,
             out_buf,
             intr_buf,
-            in_max: FP_BUF_BYTES as u32,
+            in_req_len: 512,
+            intr_req_len: 8,
             enroll: None,
             enrolled: Vec::new(),
             last_matched_id: None,
@@ -192,6 +194,7 @@ impl Usb {
             }
             UsbTransfer::BulkIn { max_len, .. } => {
                 let n = (*max_len).min(FP_BUF_BYTES as usize) as u32;
+                fp.in_req_len = n;
                 let phys = fp.in_buf.0;
                 fp.in_ring.push(phys as u32, (phys >> 32) as u32, n, (trb::NORMAL << 10) | trb::IOC | trb::ISP);
                 x.doorbell(slot, fp.bulk_in_dci);
@@ -201,6 +204,7 @@ impl Usb {
                     return;
                 }
                 let n = (*max_len).min(FP_BUF_BYTES as usize) as u32;
+                fp.intr_req_len = n;
                 let phys = fp.intr_buf.0;
                 fp.intr_ring.push(phys as u32, (phys >> 32) as u32, n, (trb::NORMAL << 10) | trb::IOC | trb::ISP);
                 x.doorbell(slot, fp.intr_in_dci);
@@ -228,10 +232,17 @@ impl Usb {
         let ring = if is_intr { &mut fp.intr_ring } else { &mut fp.in_ring };
         let _ = ring.index_of(e.pointer());
         if e.code() != CC_SUCCESS && e.code() != CC_SHORT_PACKET {
+            log!("[sexusb.fingerprint.xfer_err] slot={} code={}", slot, e.code());
+            if matches!(fp.driver.state(), DriverState::WaitingFinger | DriverState::Capturing) {
+                fp.driver.reset_to_ready();
+                if let Ok(xfers) = fp.driver.begin_wait_finger() {
+                    for xf in &xfers { Self::issue_fp_xfer(&mut self.x, slot, fp, xf); }
+                }
+            }
             return true;
         }
-        let buf_va = if is_intr { fp.intr_buf.1 } else { fp.in_buf.1 };
-        let len = fp.in_max.saturating_sub(e.residual()) as usize;
+        let (buf_va, req_len) = if is_intr { (fp.intr_buf.1, fp.intr_req_len) } else { (fp.in_buf.1, fp.in_req_len) };
+        let len = req_len.saturating_sub(e.residual()) as usize;
         let slice = unsafe { core::slice::from_raw_parts(buf_va as *const u8, len.min(FP_BUF_BYTES as usize)) };
 
         match fp.driver.state() {
@@ -264,7 +275,12 @@ impl Usb {
                             for xf in &xfers { Self::issue_fp_xfer(&mut self.x, slot, fp, xf); }
                         }
                     }
-                    Err(_) => {}
+                    Err(err) => {
+                        log!("[sexusb.fingerprint.wait_err] slot={} err={:?}", slot, err);
+                        if let Ok(xfers) = fp.driver.begin_wait_finger() {
+                            for xf in &xfers { Self::issue_fp_xfer(&mut self.x, slot, fp, xf); }
+                        }
+                    }
                 }
             }
             DriverState::Capturing => {
@@ -296,7 +312,13 @@ impl Usb {
                     Ok(None) => {
                         Self::issue_fp_xfer(&mut self.x, slot, fp, &UsbTransfer::BulkIn { ep: fp.model.bulk_in_ep, max_len: FP_BUF_BYTES as usize });
                     }
-                    Err(err) => log!("[sexusb.fingerprint.capture_err] slot={} err={:?}", slot, err),
+                    Err(err) => {
+                        log!("[sexusb.fingerprint.capture_err] slot={} err={:?}", slot, err);
+                        fp.driver.reset_to_ready();
+                        if let Ok(xfers) = fp.driver.begin_wait_finger() {
+                            for xf in &xfers { Self::issue_fp_xfer(&mut self.x, slot, fp, xf); }
+                        }
+                    }
                 }
             }
             _ => {}

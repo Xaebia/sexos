@@ -199,7 +199,17 @@ const TAKE_READS: u32 = 400_000;
 
 /// Secondary external pipe lit on hotplug (Type-C / Thunderbolt / DP).
 #[derive(Clone, Copy)]
-struct SecondaryPipe { port: u32, pipe: u32, pll: u32, is_tbt: bool }
+struct SecondaryPipe {
+    port: u32,
+    pipe: u32,
+    pll: u32,
+    is_tbt: bool,
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+    mirror: bool,
+    cursor: Option<Cursor>,
+}
 
 /// Hotplug change observed on an external port (Type-C DP-alt, Thunderbolt, or combo DP/HDMI).
 #[derive(Clone, Copy)]
@@ -344,6 +354,26 @@ impl Intel {
     /// When `full_overwrite` is true, the caller is about to overwrite every
     /// scanout row, so catching up `self.behind` from front to back is skipped.
     pub fn back(&mut self, full_overwrite: bool) -> Result<u64, &'static str> {
+        // In extended dual-head mode (`secondary` present and not mirrored), primary renders into
+        // buffer 0 while buffer 1 holds the secondary monitor's independent framebuffer.
+        if self.secondary.is_some_and(|s| !s.mirror) {
+            if self.chain.front != 0 {
+                let mut back = Err("flip_never_latched");
+                for _ in 0..LATCH_TICKS {
+                    if let Ok(b) = self.chain.back(&mut self.bar, LATCH_READS) { back = Ok(b); break; }
+                    let _ = sex_pdx::sys_wait_self_ticks(1);
+                }
+                let _ = back?;
+                if !full_overwrite {
+                    let bytes = (self.layout.stride * self.height as u64) as usize;
+                    unsafe { core::ptr::copy_nonoverlapping(self.buffer(1) as *const u8, self.buffer(0) as *mut u8, bytes); }
+                    flush(self.buffer(0), bytes as u64);
+                }
+                self.chain.flip(&mut self.bar).map_err(|_| "flip")?;
+                self.behind = (0, 0);
+            }
+            return Ok(self.buffer(0));
+        }
         // Sleep a tick at a time instead of spinning while the engine scans.
         let mut back = Err("flip_never_latched");
         for _ in 0..LATCH_TICKS {
@@ -394,20 +424,30 @@ impl Intel {
     /// Rows `first..end` of the back buffer are drawn: make them visible to
     /// the engine and flip at the next vblank.
     pub fn present(&mut self, first: usize, end: usize) -> Result<(), &'static str> {
+        if self.secondary.is_some_and(|s| !s.mirror) {
+            let end = end.min(self.height);
+            if end > first {
+                flush(self.buffer(0) + first as u64 * self.layout.stride, (end - first) as u64 * self.layout.stride);
+            }
+            self.behind = (0, 0);
+            return Ok(());
+        }
         let back = 1 - self.chain.front;
         let end = end.min(self.height);
         if end > first {
             flush(self.buffer(back) + first as u64 * self.layout.stride, (end - first) as u64 * self.layout.stride);
         }
         self.chain.flip(&mut self.bar).map_err(|_| "flip")?;
-        if let Some(sec) = self.secondary {
+        if let Some(sec) = self.secondary.filter(|s| s.mirror) {
+            let view_w = sec.width.min(self.chain.width);
+            let view_h = sec.height.min(self.chain.height);
             let s = sex_gpu_intel::plane::Surface {
                 ggtt: self.chain.buffers[self.chain.front],
                 stride_bytes: self.chain.stride_bytes,
                 width: self.chain.width,
                 height: self.chain.height,
             };
-            let _ = sex_gpu_intel::plane::set_primary(&mut self.bar, sec.pipe, &s, 0, 0);
+            let _ = sex_gpu_intel::plane::set_primary_viewport(&mut self.bar, sec.pipe, &s, 0, 0, 0, 0, view_w, view_h);
         }
         self.behind = (first, end);
         let n = self.chain.flips;
@@ -418,10 +458,47 @@ impl Intel {
         Ok(())
     }
 
-    /// Hardware cursor: draw the arrow once per scale into the cursor image,
-    /// then every move is two register writes and no pixels.
-    pub fn cursor(&mut self, x: usize, y: usize, scale: usize, bitmap: &[u8; 16], color: u32) -> bool {
-        let Some(cur) = self.cursor.as_mut() else { return false };
+    /// Extended-mode secondary output target `(va, width, height, pitch_px, is_mirror)`.
+    pub fn secondary_target(&self) -> Option<(*mut u32, usize, usize, usize, bool)> {
+        let sec = self.secondary?;
+        Some((self.buffer(1) as *mut u32, sec.width as usize, sec.height as usize, (sec.stride_bytes / 4) as usize, sec.mirror))
+    }
+
+    /// Flush and program the secondary pipe's independent extended scanout buffer.
+    pub fn present_secondary(&mut self) {
+        let Some(sec) = self.secondary.filter(|s| !s.mirror) else { return };
+        flush(self.buffer(1), sec.stride_bytes as u64 * sec.height as u64);
+        let s = sex_gpu_intel::plane::Surface {
+            ggtt: self.layout.ggtt(1) as u32,
+            stride_bytes: sec.stride_bytes,
+            width: sec.width,
+            height: sec.height,
+        };
+        let _ = sex_gpu_intel::plane::set_primary_viewport(&mut self.bar, sec.pipe, &s, 0, 0, 0, 0, sec.width, sec.height);
+    }
+
+    /// Switch secondary pipe between extended desktop and primary mirror.
+    pub fn set_secondary_mirror(&mut self, mirror: bool) {
+        let Some(mut sec) = self.secondary else { return };
+        if sec.mirror == mirror { return; }
+        sec.mirror = mirror;
+        self.secondary = Some(sec);
+        if mirror {
+            let view_w = sec.width.min(self.chain.width);
+            let view_h = sec.height.min(self.chain.height);
+            let s = sex_gpu_intel::plane::Surface {
+                ggtt: self.chain.buffers[self.chain.front],
+                stride_bytes: self.chain.stride_bytes,
+                width: self.chain.width,
+                height: self.chain.height,
+            };
+            let _ = sex_gpu_intel::plane::set_primary_viewport(&mut self.bar, sec.pipe, &s, 0, 0, 0, 0, view_w, view_h);
+        } else {
+            self.present_secondary();
+        }
+    }
+
+    fn ensure_cursor_image(&mut self, scale: usize, bitmap: &[u8; 16], color: u32) -> bool {
         if scale == 0 || scale * 16 > 64 { return false; }
         if scale != self.cursor_scale {
             let image = (self.va + self.layout.cursor) as *mut u32;
@@ -434,15 +511,44 @@ impl Intel {
             flush(self.va + self.layout.cursor, 64 * 64 * 4);
             self.cursor_scale = scale;
         }
+        true
+    }
+
+    /// Hardware cursor: draw the arrow once per scale into the cursor image,
+    /// then every move is two register writes and no pixels.
+    pub fn cursor(&mut self, x: usize, y: usize, scale: usize, bitmap: &[u8; 16], color: u32) -> bool {
+        self.hide_secondary_cursor();
+        let Some(_) = self.cursor else { return false };
+        if !self.ensure_cursor_image(scale, bitmap, color) { return false; }
         let (x, y) = (x.min(self.width) as i32, y.min(self.height) as i32);
+        let cur = self.cursor.as_mut().unwrap();
         let first = !cur.shown;
         if cur.show(&mut self.bar, x, y).is_err() { return false; }
         if first { sex_pdx::serial_record!("[display.intel.cursor] plane=1 size=64 scale={} x={} y={}", scale, x, y); }
         true
     }
 
+    /// Show hardware cursor on the secondary pipe at output-local `(x, y)`.
+    pub fn secondary_cursor(&mut self, x: usize, y: usize, scale: usize, bitmap: &[u8; 16], color: u32) -> bool {
+        self.hide_cursor();
+        let Some(sec_cur) = self.secondary.and_then(|s| s.cursor) else { return false };
+        let (sw, sh) = self.secondary.map_or((self.width, self.height), |s| (s.width as usize, s.height as usize));
+        if !self.ensure_cursor_image(scale, bitmap, color) { return false; }
+        let mut cur = sec_cur;
+        let (px, py) = (x.min(sw) as i32, y.min(sh) as i32);
+        if cur.show(&mut self.bar, px, py).is_err() { return false; }
+        if let Some(sec) = self.secondary.as_mut() { sec.cursor = Some(cur); }
+        true
+    }
+
     pub fn hide_cursor(&mut self) {
         if let Some(cur) = self.cursor.as_mut() { cur.hide(&mut self.bar); }
+    }
+
+    pub fn hide_secondary_cursor(&mut self) {
+        if let Some(sec) = self.secondary.as_mut() {
+            if let Some(cur) = sec.cursor.as_mut() { cur.hide(&mut self.bar); }
+        }
     }
 
     /// What firmware runs on the taken pipe, matched to the panel's EDID
@@ -673,7 +779,8 @@ impl Intel {
 
     /// Give the panel back to the firmware framebuffer.
     pub fn release(&mut self, reason: &str) {
-        if let Some(sec) = self.secondary.take() {
+        if let Some(mut sec) = self.secondary.take() {
+            if let Some(cur) = sec.cursor.as_mut() { cur.hide(&mut self.bar); }
             let _ = modeset::disable(&mut self.bar, sec.pipe, sec.port, Some(sec.pll), false, TAKE_READS);
         }
         self.chain.release(&mut self.bar);
@@ -699,25 +806,41 @@ impl Intel {
         let Some(link) = modeset::choose_link(target.clock_khz, modeset::BPP_8BPC, &rates[..n], max_lanes, 1) else { return false };
         let plan = modeset::Plan { pipe, port, pll, timing: target, link, edp: false, tps3, tps4, rate_index: None };
         if modeset::enable(&mut self.bar, &plan, TAKE_READS, delay_us).is_err() { return false; }
+        let view_w = (target.h[0] as u32).clamp(1, 5120);
+        let stride_bytes = ((view_w * 4 + 63) / 64 * 64).min(0x7ff * 64);
+        let max_h = (self.layout.span / stride_bytes as u64).max(1) as u32;
+        let view_h = (target.v[0] as u32).clamp(1, max_h.min(4096));
         let s = sex_gpu_intel::plane::Surface {
-            ggtt: self.chain.buffers[self.chain.front],
-            stride_bytes: self.chain.stride_bytes,
-            width: self.chain.width,
-            height: self.chain.height,
+            ggtt: self.layout.ggtt(1) as u32,
+            stride_bytes,
+            width: view_w,
+            height: view_h,
         };
-        if sex_gpu_intel::plane::set_primary(&mut self.bar, pipe, &s, 0, 0).is_err() {
+        if sex_gpu_intel::plane::set_primary_viewport(&mut self.bar, pipe, &s, 0, 0, 0, 0, view_w, view_h).is_err() {
             let _ = modeset::disable(&mut self.bar, pipe, port, Some(pll), false, TAKE_READS);
             return false;
         }
-        self.secondary = Some(SecondaryPipe { port, pipe, pll, is_tbt });
-        sex_pdx::serial_record!("[display.intel.secondary] port={} pipe={} pll={} width={} height={} refresh_mhz={} tbt={} ok=1",
-            regs::port_name(port), (b'A' + pipe as u8) as char, pll, target.h[0], target.v[0], target.refresh_mhz(), is_tbt as u8);
+        let sec_cursor = Cursor::new(pipe, 64, self.layout.ggtt(2) as u32);
+        self.secondary = Some(SecondaryPipe {
+            port,
+            pipe,
+            pll,
+            is_tbt,
+            width: view_w,
+            height: view_h,
+            stride_bytes,
+            mirror: false,
+            cursor: sec_cursor,
+        });
+        sex_pdx::serial_record!("[display.intel.secondary] port={} pipe={} pll={} width={} height={} stride={} refresh_mhz={} tbt={} extended=1 ok=1",
+            regs::port_name(port), (b'A' + pipe as u8) as char, pll, view_w, view_h, stride_bytes, target.refresh_mhz(), is_tbt as u8);
         true
     }
 
     fn detach_secondary(&mut self, port: u32) {
-        let Some(sec) = self.secondary else { return };
+        let Some(mut sec) = self.secondary else { return };
         if sec.port != port { return; }
+        if let Some(cur) = sec.cursor.as_mut() { cur.hide(&mut self.bar); }
         self.secondary = None;
         let _ = modeset::disable(&mut self.bar, sec.pipe, sec.port, Some(sec.pll), false, TAKE_READS);
         sex_pdx::serial_record!("[display.intel.secondary.off] port={} pipe={} tbt={}",

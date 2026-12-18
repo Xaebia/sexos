@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 //! Bluetooth audio between Bell (the sound server) and Cufflinks (the Bluetooth host):
 //! - Playback ring (`Shared`): while an A2DP headset is connected, Bell puts its mix
-//!   here instead of on the speakers, and Cufflinks encodes (SBC/AAC) and sends it.
+//!   here instead of on the speakers, and Cufflinks encodes (SBC) and sends it.
 //! - Capture & HFP Voice ring (`CaptureRing`): while an HFP headset is connected,
 //!   Cufflinks pushes 8 kHz mono mic samples from `Host::mic()` (upsampled 6x to 48 kHz
 //!   stereo) into the mic ring for Bell, and reads far-end call audio from Bell's

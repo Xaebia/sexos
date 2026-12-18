@@ -9,6 +9,7 @@
 //! short packets, stalls, stray events, hot-unplug, and garbage register reads.
 #![cfg_attr(all(fuzzing, feature = "libfuzzer"), no_main)]
 #![allow(dead_code, static_mut_refs)]
+extern crate alloc;
 #[path = "../../../servers/sexusb/src/xhci.rs"] mod xhci;
 #[path = "../../../servers/sexusb/src/usb.rs"] mod usb;
 #[path = "../../../servers/sexusb/src/hid.rs"] mod hid;

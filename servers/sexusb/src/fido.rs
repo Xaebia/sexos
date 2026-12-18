@@ -4,7 +4,7 @@
 use sex_pdx::serial_record as log;
 use super::ctap2_hid::{
     self, ClientPinRequest, ClientPinSubCommand, Ctap2Command, Ctap2Status, CtapHidCmd,
-    CtapHidCodec, CtapHidEvent, CtapHidPacketIter, GetAssertionRequest, KeepaliveStatus,
+    CtapHidCodec, CtapHidEvent, GetAssertionRequest, KeepaliveStatus,
     MakeCredentialRequest, RelyingParty, UserEntity, COSE_ALG_EDDSA, COSE_ALG_ES256,
     COSE_ALG_RS256, DEFAULT_TIMEOUT_MS, INIT_NONCE_LEN, PACKET_SIZE,
 };
@@ -14,7 +14,6 @@ use super::{trb, xhci, page, Ring, Usb};
 pub(super) struct FidoKey {
     pub(super) dev: usize,
     pub(super) iface: u8,
-    pub(super) intr_idx: usize,
     pub(super) out_dci: u32,
     pub(super) out_ring: Ring,
     pub(super) out_buf: (u64, u64),
@@ -29,11 +28,10 @@ pub(super) struct FidoKey {
 }
 
 impl FidoKey {
-    pub(super) fn new(dev: usize, iface: u8, intr_idx: usize, out_dci: u32, out_ring: Ring, out_buf: (u64, u64)) -> Self {
+    pub(super) fn new(dev: usize, iface: u8, out_dci: u32, out_ring: Ring, out_buf: (u64, u64)) -> Self {
         Self {
             dev,
             iface,
-            intr_idx,
             out_dci,
             out_ring,
             out_buf,
@@ -55,7 +53,7 @@ fn now_ms() -> u64 {
 
 impl Usb {
     /// Start a detected FIDO2 CTAPHID security key and send `CTAPHID_INIT`.
-    pub(super) fn start_fido(&mut self, i: usize, k: usize, iface: u8, out_ep: Option<(u8, u16)>) {
+    pub(super) fn start_fido(&mut self, i: usize, _k: usize, iface: u8, out_ep: Option<(u8, u16)>) {
         if self.fido.is_some() {
             log!("[sexusb.ctap2.skip] slot={} reason=already_bound", self.dev[i].slot);
             return;
@@ -81,7 +79,7 @@ impl Usb {
             }
         }
 
-        let mut key = FidoKey::new(i, iface, k, out_dci, out_ring, out_buf);
+        let mut key = FidoKey::new(i, iface, out_dci, out_ring, out_buf);
         let t = now_ms();
         let mut nonce = [0u8; INIT_NONCE_LEN];
         nonce[0..4].copy_from_slice(&(self.dev[i].slot).to_le_bytes());
@@ -115,11 +113,9 @@ impl Usb {
         let _ = self.get(i, 0x21, 0x09, 0x0200, iface as u16, buf.0, PACKET_SIZE as u16);
     }
 
-    fn fido_send_iter(&mut self, i: usize, iface: u8, out_dci: u32, iter: CtapHidPacketIter<'_>) {
-        let count = iter.packet_count();
-        let _ = count;
-        for pkt in iter {
-            self.fido_send_packet(i, iface, out_dci, &pkt);
+    fn fido_send_packets(&mut self, i: usize, iface: u8, out_dci: u32, pkts: &[[u8; PACKET_SIZE]]) {
+        for pkt in pkts {
+            self.fido_send_packet(i, iface, out_dci, pkt);
         }
     }
 
@@ -166,9 +162,7 @@ impl Usb {
                             if let Ok(iter) = f.codec.fragment_cbor(info_cmd.as_slice()) {
                                 let (iface, out_dci) = (f.iface, f.out_dci);
                                 let packets: alloc::vec::Vec<[u8; PACKET_SIZE]> = iter.collect();
-                                for p in &packets {
-                                    self.fido_send_packet(i, iface, out_dci, p);
-                                }
+                                self.fido_send_packets(i, iface, out_dci, &packets);
                             }
                         }
                     }
@@ -237,7 +231,7 @@ impl Usb {
             1 if supports_wink => {
                 if let Ok(iter) = CtapHidCodec::fragment_message(cid, CtapHidCmd::Wink, &[]) {
                     let pkts: alloc::vec::Vec<[u8; PACKET_SIZE]> = iter.collect();
-                    for p in &pkts { self.fido_send_packet(i, iface, out_dci, p); }
+                    self.fido_send_packets(i, iface, out_dci, &pkts);
                 }
                 0
             }
@@ -259,7 +253,7 @@ impl Usb {
                     if let Some(f) = self.fido.as_mut() { f.last_cmd = Some(Ctap2Command::MakeCredential); }
                     if let Ok(iter) = self.fido.as_ref().unwrap().codec.fragment_cbor(buf.as_slice()) {
                         let pkts: alloc::vec::Vec<[u8; PACKET_SIZE]> = iter.collect();
-                        for p in &pkts { self.fido_send_packet(i, iface, out_dci, p); }
+                        self.fido_send_packets(i, iface, out_dci, &pkts);
                         return 0;
                     }
                 }
@@ -281,7 +275,7 @@ impl Usb {
                     if let Some(f) = self.fido.as_mut() { f.last_cmd = Some(Ctap2Command::GetAssertion); }
                     if let Ok(iter) = self.fido.as_ref().unwrap().codec.fragment_cbor(buf.as_slice()) {
                         let pkts: alloc::vec::Vec<[u8; PACKET_SIZE]> = iter.collect();
-                        for p in &pkts { self.fido_send_packet(i, iface, out_dci, p); }
+                        self.fido_send_packets(i, iface, out_dci, &pkts);
                         return 0;
                     }
                 }
@@ -300,7 +294,7 @@ impl Usb {
                     if let Some(f) = self.fido.as_mut() { f.last_cmd = Some(Ctap2Command::ClientPin); }
                     if let Ok(iter) = self.fido.as_ref().unwrap().codec.fragment_cbor(buf.as_slice()) {
                         let pkts: alloc::vec::Vec<[u8; PACKET_SIZE]> = iter.collect();
-                        for p in &pkts { self.fido_send_packet(i, iface, out_dci, p); }
+                        self.fido_send_packets(i, iface, out_dci, &pkts);
                         return 0;
                     }
                 }

@@ -196,7 +196,7 @@ impl Thunderbolt {
                     }
                 }
                 if !d.authorized && d.security.needs_approval() {
-                    let (status, _) = sex_pdx::pdx_call(sex_pdx::SLOT_SHELL, 0x303, d.route, d.link as u64, d.gbps() as u64);
+                    let (status, _) = sex_pdx::pdx_call(sex_pdx::SLOT_SHELL, sex_pdx::usb_auth::OP_TBT_PROMPT, d.route, d.link as u64, d.gbps() as u64);
                     log!("[tb.device.waiting] route={:#x} prompt_sent={} pcie=0 displayport=1 usb=1", d.route, (status == 0) as u8);
                 }
             }

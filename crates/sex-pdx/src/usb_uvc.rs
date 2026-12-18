@@ -31,11 +31,44 @@ pub const OP_CLIENT_START: u64 = 0x2CD;
 /// Program -> SexUVC: release webcam stream (turns physical camera LED OFF when last client exits).
 pub const OP_CLIENT_STOP: u64 = 0x2CE;
 /// Program/Shell -> SexUVC: switch active camera slot (`arg0 = slot`, `0..MAX_CAMERAS` or `u64::MAX` for virtual cam).
-pub const OP_CLIENT_SWITCH_CAM: u64 = 0x300;
+pub const OP_CLIENT_SWITCH_CAM: u64 = 0x340;
 /// Program/Shell -> SexUVC: adjust ISP 3A / focus / privacy shutter (`arg0 = kind`, `arg1 = value`).
-pub const OP_CLIENT_3A_CONTROL: u64 = 0x301;
+pub const OP_CLIENT_3A_CONTROL: u64 = 0x341;
 /// Cabaret/Program -> SexUVC: push or configure virtual camera feed.
-pub const OP_CLIENT_VIRTUAL_CAM: u64 = 0x302;
+pub const OP_CLIENT_VIRTUAL_CAM: u64 = 0x342;
+
+/// `OP_CLIENT_3A_CONTROL` kinds.
+pub const CTRL_COLLAR_LEASE: u64 = 0;
+pub const CTRL_PRIVACY_SHUTTER: u64 = 1;
+pub const CTRL_AE_TARGET_LUMA: u64 = 2;
+pub const CTRL_FOCUS: u64 = 3;
+
+/// Program row client helper: switch active SexUVC camera (`None` = Cabaret virtual cam, `Some(slot)` = physical UVC slot).
+#[cfg(target_os = "none")]
+pub fn switch_camera(slot: Option<usize>) -> bool {
+    let arg0 = slot.map_or(u64::MAX, |s| s as u64);
+    crate::pdx_call_checked(CLIENT_NOTIFY_SLOT, OP_CLIENT_SWITCH_CAM, arg0, 0, 0).is_ok()
+}
+
+/// Program row client helper: adjust SexUVC ISP 3A or Collar privacy shutter (`CTRL_*`).
+#[cfg(target_os = "none")]
+pub fn set_3a_control(kind: u64, value: u64) -> bool {
+    crate::pdx_call_checked(CLIENT_NOTIFY_SLOT, OP_CLIENT_3A_CONTROL, kind, value, 0).is_ok()
+}
+
+/// Program row client helper: configure/push Cabaret virtual camera stream on SexUVC.
+#[cfg(target_os = "none")]
+pub fn set_virtual_cam(active: bool, width: u16, height: u16, fps: u16) -> bool {
+    let dims = (width as u64) | ((height as u64) << 16);
+    crate::pdx_call_checked(
+        CLIENT_NOTIFY_SLOT,
+        OP_CLIENT_VIRTUAL_CAM,
+        active as u64,
+        dims,
+        fps as u64,
+    )
+    .is_ok()
+}
 
 /// Maximum advertised formats in the shared header.
 pub const MAX_FORMATS: usize = 6;
