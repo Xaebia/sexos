@@ -40,3 +40,9 @@ The 8 that do not build yet, and why:
 Not yet done: the gate does not fetch these archives into SexOS and time
 `sexbuild stages --root /tree` under KVM. That is the next step, and the number the
 x17 `-j8` run will be compared with.
+
+Later the same day: `sexbuild stages` copies each stage's program to the place the
+image keeps it (`source_artifact` to `dest_artifact`, as the image build does), so a
+later stage that reads the image's copy finds it. Files does: its build pins the Moan
+plug-in by content. With that and the runtime answers
+(2026-12-18-runtime-answers-malloc-nearbyint.md), 121 of 124 stages build.

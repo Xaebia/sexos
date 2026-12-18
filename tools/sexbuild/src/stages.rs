@@ -34,6 +34,9 @@ pub struct Line {
     pub rustflags: String,
     /// The stage builds a std program (the std source overlay applies on a build machine).
     pub std: bool,
+    /// Where the stage's program lands and where the image keeps it. A later stage
+    /// may read the image's copy (Files pins the Moan plug-in it was built with).
+    pub artifact: Option<(String, String)>,
 }
 
 fn text<'a>(stage: &'a Table, key: &str) -> Option<&'a str> {
@@ -91,7 +94,10 @@ pub fn line(
     if !extra.is_empty() {
         rustflags.push_str(&format!(" {extra}"));
     }
-    Some(Line { id, args, rustflags, std: target == "x86_64-sex-std.json" })
+    let artifact = text(stage, "source_artifact")
+        .zip(text(stage, "dest_artifact"))
+        .map(|(from, to)| (from.to_string(), to.to_string()));
+    Some(Line { id, args, rustflags, std: target == "x86_64-sex-std.json", artifact })
 }
 
 /// A bare target description as the Cranelift backend takes it: an object format in
@@ -191,6 +197,13 @@ pub fn run(root: &Path, only: &[String], backend: Option<&str>, sysroot: Option<
         let code = os::run_tool_streaming("cargo", &args, root, &envs, &unsets)
             .map_err(|e| format!("[FAIL] cargo for {}: {e}", line.id))?;
         let seconds = stage_began.elapsed().as_secs_f64();
+        if let (0, Some((from, to))) = (code, &line.artifact) {
+            let to = root.join(to);
+            if let Some(folder) = to.parent() {
+                fs::create_dir_all(folder).map_err(|e| format!("[FAIL] {}: {e}", folder.display()))?;
+            }
+            fs::copy(root.join(from), &to).map_err(|e| format!("[FAIL] copy {from} for {}: {e}", line.id))?;
+        }
         println!("[stages] {} {} {seconds:.1} s", line.id, if code == 0 { "built" } else { "FAILED" });
         if code == 0 { &mut report.built } else { &mut report.failed }.push((line.id.clone(), seconds));
     }
@@ -220,6 +233,18 @@ mod tests {
 
     const FILES: &str = "[[stage]]\nid = \"build_sexfiles\"\naction = \"cargo_manifest\"\n\
         manifest = \"servers/sexfiles/Cargo.toml\"\nrustflags = \"--cfg aes_force_soft\"\n";
+    #[test]
+    fn a_stage_names_where_the_image_keeps_its_program() {
+        let text = "[[stage]]\nid = \"build_moanplug\"\naction = \"cargo_manifest\"\nmanifest = \"apps/moanplug/Cargo.toml\"\n\
+            source_artifact = \"target/x86_64-sex-app/release/moanplug\"\ndest_artifact = \"iso_root/programs/moanplug\"\n";
+        let line = line(&stage(text), "x86_64-sex.json", true, None, Path::new("/")).unwrap();
+        assert_eq!(
+            line.artifact,
+            Some(("target/x86_64-sex-app/release/moanplug".to_string(), "iso_root/programs/moanplug".to_string()))
+        );
+        assert!(super::line(&stage(FILES), "x86_64-sex.json", true, None, Path::new("/")).unwrap().artifact.is_none());
+    }
+
     const HELLO: &str = "[[stage]]\nid = \"build_stdhello\"\naction = \"cargo_manifest\"\n\
         target = \"x86_64-sex-std.json\"\nbuild_std = \"std,panic_abort\"\nmanifest = \"apps/stdhello/Cargo.toml\"\n";
 

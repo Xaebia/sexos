@@ -116,3 +116,7 @@ spreadeagle, gestalt (`malloc`/`free`/`nearbyint` from the runtime), assuit and 
 Update 23:10Z: `libsexrt_answers.a` in the staged sysroot answers `malloc`, `free`,
 `nearbyint` and `nearbyintf`; git, pdf, spreadeagle and gestalt build. 120 of 124.
 Ledger: 2026-12-18-runtime-answers-malloc-nearbyint.md.
+
+Update 23:25Z: `sexbuild stages` now puts each built program where the image keeps
+it (`dest_artifact`), so Files finds the Moan plug-in it pins. 121 of 124. Left:
+kernel (interrupt handlers), assuit and moan (C code).
