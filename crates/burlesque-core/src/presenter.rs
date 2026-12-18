@@ -12,7 +12,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use sex_canvas::{Canvas, Color, Rect};
-use sex_font::{Font, GEIST_MONO, GEIST_SANS};
+use sex_font::Weight;
 use crate::deck::Deck;
 use crate::render::{draw_text_run, render_slide};
 use crate::Slide;
@@ -225,11 +225,11 @@ pub fn render_presenter_view(
 
     canvas.clear(bg_color);
 
-    let sans_font = match Font::new(GEIST_SANS) {
+    let sans_font = match sex_font::resolve_font(false, Weight::Regular, false) {
         Some(f) => f,
         None => return,
     };
-    let mono_font = match Font::new(GEIST_MONO) {
+    let mono_font = match sex_font::resolve_font(true, Weight::Regular, false) {
         Some(f) => f,
         None => return,
     };

@@ -1,0 +1,2 @@
+change = 38
+reason = "Raised. PRs 1504 (boot tables and loader) and 1501 (RTX driver fold) each used the same room master had; merged, kernel/src measures 28,553 against 28,515. No new kernel code: this file only settles the crossing (kernel thread's resolution, fold-1504-1501, re-measured on master 2026-12-18)."

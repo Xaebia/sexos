@@ -84,10 +84,14 @@ pub fn verify_parity(shell_dir: &Path, sexbuild_dir: &Path) -> Result<(), String
     let shell_keys: Vec<_> = shell_tree.keys().cloned().collect();
     let rust_keys: Vec<_> = rust_tree.keys().cloned().collect();
     if shell_keys != rust_keys {
+        let only_shell: Vec<_> = shell_keys.iter().filter(|k| !rust_tree.contains_key(*k)).cloned().collect();
+        let only_rust: Vec<_> = rust_keys.iter().filter(|k| !shell_tree.contains_key(*k)).cloned().collect();
         return Err(format!(
-            "iso_root entry list mismatch:\n  shell count={}\n  sexbuild count={}",
+            "iso_root entry list mismatch:\n  shell count={}\n  sexbuild count={}\n  only in shell: {:?}\n  only in sexbuild: {:?}",
             shell_keys.len(),
-            rust_keys.len()
+            rust_keys.len(),
+            only_shell,
+            only_rust
         ));
     }
 

@@ -6,8 +6,10 @@ license = "GPL-3.0-only"
 description = "Draws sex-html pages: Geist text through sex-font, boxes, list markers and sex-image pictures into a pixel buffer, integer-only"
 
 [dependencies]
+crc32fast = { version = "1.5.4", default-features = false }
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 sex-html = { path = "../sex-html" }
-sex-font = { path = "../sex-font" }
+sex-font = { path = "../sex-font", default-features = false }
 sex-image = { path = "../sex-image" }
 sex-canvas = { path = "../sex-canvas" }
 sex-js = { path = "../sex-js" }
@@ -22,4 +24,5 @@ profile = ["sex-js/jit-profile"]
 
 [dev-dependencies]
 serde_json = "1"
+sex-font = { path = "../sex-font", features = ["bundled-fonts"] }
 sex-gl = { path = "../sex-gl" }

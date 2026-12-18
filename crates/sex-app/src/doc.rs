@@ -94,9 +94,37 @@ pub fn open_target(window: &mut Window) -> Result<Vec<u8>, files::Error> {
 /// The last part of a path, for titles and the Save As suggestion.
 pub fn file_name(path: &[u8]) -> &[u8] { path.rsplit(|b| *b == b'/').next().unwrap_or(path) }
 
+/// The person's light or dark theme, for drawing the unsaved-changes card to match it.
+pub fn theme() -> sex_theme::Tokens { crate::settings::theme() }
+
+static CLOSE_CONFIRMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Remembers the kind of the newest close request (`app_lifecycle::CLOSE_ASK` or `CLOSE_CONFIRMED`).
+pub(crate) fn note_close(kind: u64) {
+    CLOSE_CONFIRMED.store(kind == sex_pdx::app_lifecycle::CLOSE_CONFIRMED, core::sync::atomic::Ordering::Relaxed);
+}
+/// Whether the newest [`crate::Event::Close`] is one to ignore: the program already asked
+/// about unsaved changes (`declined`) and Shell only repeated its first, asking close.
+/// Shell sends a close again until it hears the decline, so a repeat can arrive while the
+/// question is on screen; only a close the person confirmed (their second Close) is final.
+/// Treating the repeat as final quit the program under its own dialog (x17 image 381).
+///
+/// A confirmed close can be a repeat too: after the person pressed Cancel on an earlier
+/// question, Shell still sends the next close as confirmed, and its resends of that one
+/// may arrive just after the program declined it again. A close within
+/// [`REPEAT_WINDOW_MS`] of the decline is therefore always a repeat.
+pub fn close_repeat(declined: bool) -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    let just_declined = sex_pdx::get_ticks().saturating_sub(DECLINED_AT.load(Relaxed)) < REPEAT_WINDOW_MS;
+    declined && (!CLOSE_CONFIRMED.load(Relaxed) || just_declined)
+}
+/// How soon after a decline another close still counts as Shell's resend.
+pub const REPEAT_WINDOW_MS: u64 = 700;
+static DECLINED_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// Shell asked to close while there are unsaved changes: keep the window open this once
 /// (the person's next Close is final) so the program can ask.
 pub fn decline_close(window: &Window) {
+    DECLINED_AT.store(sex_pdx::get_ticks(), core::sync::atomic::Ordering::Relaxed);
     for _ in 0..200 {
         match sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, sex_pdx::app_lifecycle::OP_APP_CLOSE_DECLINED,
             window.target as u64, window.task as u64, sex_pdx::app_lifecycle::DECLINE_UNSAVED) {

@@ -1,0 +1,3 @@
+# Demand-page sexfiles program image region (PR #1367).
+change = 20
+reason = "Raised by 20. Demand-paging the sexfiles program image region (`kernel/src/boot_memory.rs`, `kernel/src/interrupts.rs`, `kernel/src/syscalls/mod.rs`) reclaims ~1,028 MiB of boot RAM by deferring physical frame allocation and page-table mapping to first-touch #PF instead of eager pre-allocation. Physical frame allocation, page-table writes, and page-fault handling are kernel-only and cannot move to a server. Kernel measures 28,755."

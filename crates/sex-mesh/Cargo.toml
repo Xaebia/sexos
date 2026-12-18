@@ -6,5 +6,8 @@ license = "GPL-3.0-only"
 description = "Mesh's pure parts: sample history, line graphs, text and layout in a pixel buffer"
 
 [dependencies]
-sex-font = { path = "../sex-font" }
+sex-font = { path = "../sex-font", default-features = false }
 sex-theme = { path = "../sex-theme" }
+
+[dev-dependencies]
+sex-font = { path = "../sex-font", features = ["bundled-fonts"] }

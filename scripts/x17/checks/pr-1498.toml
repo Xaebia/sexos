@@ -1,0 +1,19 @@
+# PR 1498: an idle Kaleidoscope page stops polling its downloads every 2 ms.
+# Before (image 381): [web.pace] frames=0 busy_ms=520..700 once the page had loaded.
+name = "pr-1498"
+about = "Kaleidoscope idle on Wikipedia: frames=0 with busy_ms under 200"
+proof = "P3"
+
+[[step]]
+send = "run +net kaleidoscope https://en.wikipedia.org/wiki/Rust_(programming_language)"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+sleep = 45
+
+[[step]]
+send = "hw web"
+wait = 8
+expect = ['\[web\.pace\] ms=\d+ frames=0 busy_ms=(\d{1,2}|1\d\d) .* quiet=\d+']
+forbid = ['(?i)panic']
