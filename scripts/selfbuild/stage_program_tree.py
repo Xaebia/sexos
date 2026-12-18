@@ -10,6 +10,10 @@ The archive unpacks (with `sexbuild unpack`) to:
               .cargo/config.toml that replaces crates.io with vendor/, offline
   sysroot/    lib/rustlib/x86_64-sex-std: target.json, std built here from the pinned
               source with the same overlay as every std program, and libsexrt.a
+              lib/rustlib/x86_64-sex: target.json, core, alloc and compiler_builtins
+              for the system's own parts (servers/sexinput is in the workspace): cargo
+              on SexOS is a stable-channel cargo, so the image build's `-Z build-std`
+              is done here, once, with the same flags
   tmp/ home/  the tools' scratch folder and cargo's home (home/.cargo/config.toml
               names the same sources by full path)
 
@@ -47,6 +51,12 @@ ROOT = Path(__file__).resolve().parents[2]
 TARGET = "x86_64-sex-std"
 APPS = {"apps/selfhello": "scripts/selfbuild/selfhello", "apps/selfstd": "scripts/selfbuild/selfstd",
         "apps/selfasm": "scripts/selfbuild/selfasm"}
+# Services are built for the bare target, with no std: the staged sysroot carries core
+# and alloc for it, since cargo on SexOS is a stable-channel cargo with no `-Z build-std`.
+BARE = "x86_64-sex"
+SERVICES = ["servers/sexinput"]
+# What the image build passes for every service (tools/sexbuild, group "servers").
+SERVICE_FLAGS = ["-C", "relocation-model=pic", "-C", "link-arg=-pie"]
 RUNTIME_CRATE = "crates/sex-std"
 RUNTIME = "libsexrt.a"
 INCLUDED = re.compile(r'include(?:_bytes|_str)?!\(\s*"([^"]+)"')
@@ -57,6 +67,14 @@ def native_target() -> dict:
     spec.update({"linker": "wild", "dynamic-linking": True, "tls-model": "global-dynamic"})
     spec["post-link-objects"] = {kind: [RUNTIME] for kind in
                                 ("dynamic-nopic-exe", "dynamic-pic-exe", "static-nopic-exe", "static-pic-exe")}
+    return spec
+
+
+def bare_target() -> dict:
+    """The service target as the compiler on SexOS needs it: Cranelift wants an object
+    format in the target name and a processor it knows."""
+    spec = json.loads((ROOT / f"{BARE}.json").read_text())
+    spec.update({"llvm-target": "x86_64-unknown-none-elf", "cpu": "x86-64", "linker": "wild"})
     return spec
 
 
@@ -103,7 +121,10 @@ def toolchain_env() -> dict:
 
 def make_workspace(tree: Path) -> None:
     # The crates selfstd names by path: sex-std and all it reaches in this checkout.
-    for crate in path_closure(ROOT / RUNTIME_CRATE):
+    crates = dict.fromkeys(path_closure(ROOT / RUNTIME_CRATE))
+    for service in SERVICES:
+        crates.update(dict.fromkeys(path_closure(ROOT / service)))
+    for crate in crates:
         for name in tracked(crate):
             target = tree / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -123,7 +144,7 @@ def make_workspace(tree: Path) -> None:
     licence = workspace["workspace"]["package"]["license"]
     (tree / "Cargo.toml").write_text(
         "# Written by scripts/selfbuild/stage_program_tree.py.\n"
-        f'[workspace]\nresolver = "2"\nmembers = [{", ".join(json.dumps(place) for place in APPS)}]\n\n'
+        f'[workspace]\nresolver = "2"\nmembers = [{", ".join(json.dumps(place) for place in [*APPS, *SERVICES])}]\n\n'
         f'[workspace.package]\nlicense = "{licence}"\n\n'
         '[profile.release]\npanic = "abort"\n'
     )
@@ -162,6 +183,8 @@ def make_workspace(tree: Path) -> None:
         "# Written by scripts/selfbuild/stage_program_tree.py: no network, every package from vendor/.\n"
         + sources.replace(str(tree / "vendor"), "vendor")
         + "\n[net]\noffline = true\n"
+        # The compiler takes a target it finds by name in its sysroot only with this flag.
+        + f"\n[target.{BARE}]\nrustflags = {json.dumps(['-Zunstable-options', *SERVICE_FLAGS])}\n"
     )
 
 
@@ -245,6 +268,38 @@ def make_sysroot(sysroot: Path, work: Path) -> None:
     print(f"{RUNTIME}: {len(parts)} libraries, {len(objects)} objects, {(libs / RUNTIME).stat().st_size} bytes")
 
 
+def make_bare_sysroot(sysroot: Path, work: Path) -> None:
+    """core, alloc and compiler_builtins for the service target, built the way the image
+    build builds them (same source, same flags)."""
+    specs = work / "bare-spec"
+    specs.mkdir()
+    (specs / f"{BARE}.json").write_text(json.dumps(bare_target(), indent=2) + "\n")
+    crate = work / "core-build"
+    (crate / "src").mkdir(parents=True)
+    (crate / "Cargo.toml").write_text(
+        '[package]\nname = "core-build"\nversion = "0.0.0"\nedition = "2021"\n\n[workspace]\n\n'
+        '[profile.release]\npanic = "abort"\n'
+    )
+    (crate / "src/lib.rs").write_text("#![no_std]\n")
+    env = toolchain_env()
+    env["RUST_TARGET_PATH"] = str(specs)
+    env["RUSTFLAGS"] = " ".join(["-Zunstable-options", *SERVICE_FLAGS])
+    run(["cargo", "build", "--release", "--target", BARE,
+         "-Z", "build-std=core,compiler_builtins,alloc", "-Z", "build-std-features=compiler-builtins-mem",
+         "--target-dir", str(work / "core-target"), "--manifest-path", str(crate / "Cargo.toml")], env=env)
+    built = sorted(path for path in (work / "core-target" / BARE / "release/deps").glob("*.rlib")
+                   if not path.name.startswith("libcore_build-"))
+    libs = sysroot / "lib/rustlib" / BARE / "lib"
+    libs.mkdir(parents=True)
+    for path in built:
+        shutil.copyfile(path, libs / path.name)
+    for wanted in ("core", "alloc", "compiler_builtins"):
+        if not list(libs.glob(f"lib{wanted}-*.rlib")):
+            raise SystemExit(f"the service sysroot has no {wanted}")
+    (libs.parent / "target.json").write_text(json.dumps(bare_target(), indent=2) + "\n")
+    print(f"{BARE}: {len(built)} libraries")
+
+
 def pack(stage: Path, out: Path) -> dict:
     files = folders = size = 0
 
@@ -280,6 +335,7 @@ def main() -> None:
     (stage / "home").mkdir()
     make_workspace(stage / "sexos")
     make_sysroot(stage / "sysroot", args.work)
+    make_bare_sysroot(stage / "sysroot", args.work)
     # cargo looks for .cargo/config.toml from the folder it runs in, which on SexOS is
     # `/`, not the workspace: its home (/home/.cargo) gets the same sources by full path.
     project = (stage / "sexos/.cargo/config.toml").read_text()
