@@ -139,7 +139,7 @@ impl LowLatencyMetrics {
     pub fn record_block(
         &mut self,
         pcm: &[Frame],
-        ring_room_after: usize,
+        overrun: bool,
         render_ticks: u64,
         budget_ticks: u64,
     ) {
@@ -151,7 +151,7 @@ impl LowLatencyMetrics {
         if render_ticks > budget_ticks {
             self.deadline_misses = self.deadline_misses.saturating_add(1);
         }
-        if ring_room_after < pcm.len() {
+        if overrun {
             self.overruns = self.overruns.saturating_add(1);
         }
         let mut prev = self.prev_tail;
@@ -304,27 +304,35 @@ impl LowLatencyEngine {
         for (dst, &sample) in out_pcm.iter_mut().zip(master.iter()) {
             *dst = stereo_to_pcm_frame(sample);
         }
-        if ring_room_before < BUFFER_FRAMES_64 {
-            self.metrics.record_overrun(1);
-        }
-        let room_after = ring_room_before.saturating_sub(BUFFER_FRAMES_64);
+        let overrun = ring_room_before < BUFFER_FRAMES_64;
         self.metrics
-            .record_block(out_pcm, room_after.max(BUFFER_FRAMES_64), render_ticks, self.config.budget_ticks);
+            .record_block(out_pcm, overrun, render_ticks, self.config.budget_ticks);
         Ok(self.metrics)
     }
 
+    /// Record an observed consumer underrun directly from the playback clock.
+    pub fn record_underrun(&mut self, count: u64) {
+        self.metrics.record_underrun(count);
+    }
+
     /// Record an observed block directly from Moan's live playback ring loop.
+    ///
+    /// Overrun (producer had insufficient ring room before writing) and underrun
+    /// (playback cursor caught up to the write cursor while streaming) are tracked
+    /// strictly separately so one condition is never double-counted as both.
     pub fn observe_live_block(
         &mut self,
         pcm: &[Frame],
         ring_room_before: usize,
+        ring_underrun: bool,
         render_ticks: u64,
     ) -> LowLatencyMetrics {
-        if ring_room_before < pcm.len() {
+        if ring_underrun {
             self.metrics.record_underrun(1);
         }
+        let overrun = ring_room_before < pcm.len();
         self.metrics
-            .record_block(pcm, ring_room_before, render_ticks, self.config.budget_ticks);
+            .record_block(pcm, overrun, render_ticks, self.config.budget_ticks);
         self.metrics
     }
 }
@@ -399,8 +407,28 @@ mod tests {
         spike[32] = [-30_000, 30_000];
         let m = engine.process_64(&spike, &mut out, 32, 3).unwrap();
         assert_eq!(m.overruns, 1);
+        assert_eq!(m.underruns, 0);
         assert_eq!(m.deadline_misses, 1);
         assert_eq!(m.glitches, 1);
         assert!(!m.is_glitch_free());
+    }
+
+    #[test]
+    fn observe_live_block_separates_overrun_and_underrun() {
+        let cfg = authorize_low_latency_session(7, 7, true, 64, 48_000).unwrap();
+        let mut engine = LowLatencyEngine::new(cfg, 0).unwrap();
+        let silent = [[0i16; 2]; BUFFER_FRAMES_64];
+
+        // Steady playback: neither overrun nor underrun.
+        let m = engine.observe_live_block(&silent, 64, false, 1);
+        assert_eq!((m.overruns, m.underruns), (0, 0));
+
+        // Insufficient room before write -> overrun ONLY (not double-counted as underrun).
+        let m = engine.observe_live_block(&silent, 32, false, 1);
+        assert_eq!((m.overruns, m.underruns), (1, 0));
+
+        // Consumer drained ring dry with ample write room -> underrun ONLY.
+        let m = engine.observe_live_block(&silent, 512, true, 1);
+        assert_eq!((m.overruns, m.underruns), (1, 1));
     }
 }

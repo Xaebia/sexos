@@ -15,7 +15,7 @@
 //!   whole path (SBC/AAC, AVDTP, the radio) works, even before any program plays sound.
 
 use alloc::vec::Vec;
-use sex_bt::a2dp::A2dpSoakRing;
+use sex_bt::a2dp::{A2dpSoakRing, SoakPacer};
 use sex_bt::aac;
 use sex_bt::avdtp::{MediaCodec, State};
 use sex_bt::host::Host;
@@ -175,7 +175,8 @@ impl Audio {
         );
     }
 
-    /// Drain Bell's shared ring into the local soak ring (bounded per pass).
+    /// Drain Bell's shared ring into the local soak ring only up to `target_watermark`,
+    /// and never while the startup chime is still draining.
     fn ingest_from_bell(&mut self) {
         let Some(r) = self.ring else { return };
         let q = r.queued();
@@ -184,9 +185,7 @@ impl Audio {
             r.consume(skip);
             self.dropped += skip as u64;
         }
-        let room = self.soak.capacity().saturating_sub(self.soak.queued());
-        if room == 0 { return; }
-        let want = room.min(CHUNK).min(r.queued() as usize);
+        let want = SoakPacer::ingest_budget(&self.soak, r.queued() as usize, self.chime.len(), CHUNK);
         if want == 0 { return; }
         let n = r.peek(&mut self.buf[..want]);
         if n > 0 {
@@ -205,7 +204,10 @@ impl Audio {
         }
         let ring_waiting = self.ring.map(|r| r.queued()).unwrap_or(0) as usize;
         let waiting = ring_waiting + self.soak.queued() + self.pending.len() + self.chime.len();
-        if waiting < quantum {
+        let flush_sub_quantum = state == Some(State::Streaming)
+            && self.pending.is_empty()
+            && SoakPacer::should_flush_short_tail(&self.soak, ring_waiting, self.chime.len());
+        if waiting < quantum && !flush_sub_quantum {
             if state == Some(State::Streaming) && now.saturating_sub(self.last_sound) > IDLE_SUSPEND {
                 log!("[cufflinks.audio.idle] handle={:#06x} suspend=1", handle);
                 self.soak.reset();
@@ -215,7 +217,9 @@ impl Audio {
             }
             return false;
         }
-        self.last_sound = now;
+        if SoakPacer::should_refresh_sound_clock(&self.soak, ring_waiting, self.chime.len(), self.pending.len(), quantum) {
+            self.last_sound = now;
+        }
         match state {
             Some(State::Streaming) => {}
             Some(State::Open) => {
@@ -254,7 +258,11 @@ impl Audio {
         }
         if self.pending.is_empty() && allowed > self.sent {
             let rem = ((allowed - self.sent) as usize).min(CHUNK);
-            let got = self.soak.pop_quantum(&mut self.buf[..rem], quantum);
+            let got = if SoakPacer::should_flush_short_tail(&self.soak, ring_waiting, self.chime.len()) {
+                self.soak.flush_tail(&mut self.buf[..rem], quantum)
+            } else {
+                self.soak.pop_quantum(&mut self.buf[..rem], quantum)
+            };
             if got > 0 {
                 let used = h.play(handle, &self.buf[..got]);
                 if used < got {
@@ -264,6 +272,14 @@ impl Audio {
                 self.total += used as u64;
                 moved = used > 0;
             }
+        }
+        if !moved && ring_waiting == 0 && self.pending.is_empty() && self.soak.queued() == 0
+            && now.saturating_sub(self.last_sound) > IDLE_SUSPEND
+        {
+            log!("[cufflinks.audio.idle] handle={:#06x} suspend=1", handle);
+            self.soak.reset();
+            h.suspend_audio(handle);
+            return true;
         }
         if now.saturating_sub(self.last_report) >= SOAK_REPORT_MS {
             let st = self.soak.stats();

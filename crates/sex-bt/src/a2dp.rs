@@ -257,6 +257,9 @@ impl A2dpSoakRing {
     }
 
     pub fn capacity(&self) -> usize { self.buf.len() }
+    pub fn target_watermark(&self) -> usize { self.target_watermark }
+    pub fn high_watermark(&self) -> usize { self.high_watermark }
+    pub fn prefill_frames(&self) -> usize { self.prefill_frames }
     pub fn queued(&self) -> usize { self.len }
     pub fn state(&self) -> SoakState { self.state }
     pub fn stats(&self) -> SoakStats { self.stats }
@@ -357,6 +360,9 @@ impl A2dpSoakRing {
                     return 0;
                 }
                 if self.len < frame_quantum {
+                    // Clear stale sub-quantum tail so it never prepends onto rebuffered audio.
+                    self.head = 0;
+                    self.len = 0;
                     // Starved mid-stream: record underrun and emit a click-free fade-out tail.
                     self.stats.underrun_events = self.stats.underrun_events.saturating_add(1);
                     self.fade_out_remaining = SOAK_FADE_FRAMES;
@@ -395,6 +401,42 @@ impl A2dpSoakRing {
         }
     }
 
+    /// Flush remaining buffered frames (zero-padded to a whole `frame_quantum`) when the
+    /// producer goes idle, preventing short `< prefill_frames` sounds from stalling in `Buffering`.
+    pub fn flush_tail(&mut self, out: &mut [[i16; 2]], frame_quantum: usize) -> usize {
+        if self.len == 0 || out.len() < frame_quantum || frame_quantum == 0 {
+            return 0;
+        }
+        let max_whole = (out.len() / frame_quantum) * frame_quantum;
+        let real = self.len.min(max_whole);
+        let padded = real.div_ceil(frame_quantum) * frame_quantum;
+        if padded > out.len() {
+            return 0;
+        }
+        let cap = self.buf.len();
+        let first = real.min(cap - self.head);
+        out[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
+        let rem = real - first;
+        if rem > 0 {
+            out[first..real].copy_from_slice(&self.buf[..rem]);
+        }
+        for s in &mut out[real..padded] {
+            *s = [0, 0];
+        }
+        self.advance_head(real);
+        if self.len == 0 {
+            self.head = 0;
+            self.state = SoakState::Buffering;
+            self.fade_in_remaining = 0;
+            self.fade_out_remaining = 0;
+            self.last_sample = [0, 0];
+        } else {
+            self.last_sample = out[real - 1];
+        }
+        self.stats.frames_popped = self.stats.frames_popped.saturating_add(real as u64);
+        padded
+    }
+
     fn fill_concealment(&mut self, dst: &mut [[i16; 2]]) {
         let total = SOAK_FADE_FRAMES as i32;
         for frame in dst.iter_mut() {
@@ -412,6 +454,59 @@ impl A2dpSoakRing {
         if self.fade_out_remaining == 0 {
             self.last_sample = [0, 0];
         }
+    }
+}
+
+/// Pacing policy shared between Cufflinks and host regression tests so Bell's shared
+/// ring is drained only as fast as the local soak ring consumes at real-time pace.
+pub struct SoakPacer;
+
+impl SoakPacer {
+    /// Frames Cufflinks should pull from Bell's shared ring on this pump tick.
+    ///
+    /// Returns `0` while a startup chime is still draining, and caps pulls by the
+    /// soak ring's `target_watermark` headroom so a 24,000-frame-ahead producer
+    /// never triggers `backlog_trims` or frame drops inside the soak ring.
+    pub fn ingest_budget(
+        soak: &A2dpSoakRing,
+        ring_queued: usize,
+        chime_len: usize,
+        max_chunk: usize,
+    ) -> usize {
+        if chime_len > 0 || ring_queued == 0 || max_chunk == 0 {
+            return 0;
+        }
+        let headroom = soak.target_watermark().saturating_sub(soak.queued());
+        ring_queued.min(headroom).min(max_chunk)
+    }
+
+    /// True when Bell has gone idle (`ring_waiting == 0`) with no startup chime active
+    /// and short `< prefill_frames` audio remains in `Buffering`, so it must be flushed
+    /// rather than deadlocking waiting for more frames.
+    pub fn should_flush_short_tail(
+        soak: &A2dpSoakRing,
+        ring_waiting: usize,
+        chime_len: usize,
+    ) -> bool {
+        chime_len == 0
+            && ring_waiting == 0
+            && soak.state() == SoakState::Buffering
+            && soak.queued() > 0
+    }
+
+    /// True when `last_sound` should be refreshed. Frames stuck in `SoakState::Buffering`
+    /// with `ring_waiting == 0` do NOT keep the idle-suspend clock alive.
+    pub fn should_refresh_sound_clock(
+        soak: &A2dpSoakRing,
+        ring_waiting: usize,
+        chime_len: usize,
+        pending_len: usize,
+        quantum: usize,
+    ) -> bool {
+        ring_waiting > 0
+            || chime_len > 0
+            || pending_len > 0
+            || (soak.state() == SoakState::Playing && soak.queued() >= quantum)
     }
 }
 
@@ -513,6 +608,25 @@ mod tests {
         assert_eq!(ring.queued(), 512);
         assert_eq!(ring.stats().backlog_trims, 1);
         assert!(ring.stats().trimmed_frames > 0);
+
+        // Stale sub-quantum tail (< 128) is cleared on underrun rather than leaking later.
+        ring.reset();
+        ring.push(&tone[..300]); // 300 frames -> Playing; 2x128 leaves 44 stale frames.
+        assert_eq!(ring.pop_quantum(&mut out, 128), 128);
+        assert_eq!(ring.pop_quantum(&mut out, 128), 128);
+        assert_eq!(ring.queued(), 44);
+        assert_eq!(ring.pop_quantum(&mut out, 128), 128); // triggers underrun + clears 44 tail
+        assert_eq!(ring.queued(), 0);
+        assert_eq!(ring.state(), SoakState::Buffering);
+
+        // Short sound below prefill_frames (200 < 256) flushes cleanly via flush_tail.
+        ring.push(&tone[..200]);
+        assert_eq!(ring.state(), SoakState::Buffering);
+        let mut flush_buf = [[0i16; 2]; 256];
+        assert_eq!(ring.flush_tail(&mut flush_buf, 128), 256);
+        assert_eq!(ring.queued(), 0);
+        assert_eq!(flush_buf[199], [10_000, -10_000]);
+        assert_eq!(flush_buf[200], [0, 0]);
     }
 
     #[test]
@@ -537,5 +651,73 @@ mod tests {
         pkt.request_config_resend();
         let (p2, _) = pkt.wrap_raw(&raw).unwrap();
         assert_eq!(parse_aac_rtp(&p2).unwrap().3.stream_config, Some((48_000, 2)));
+    }
+
+    #[test]
+    fn soak_pacer_handles_24k_ahead_producer_and_short_chime_idle_suspend() {
+        // 1. Producer sits 24,000 frames ahead in Bell's shared ring: paced pull never
+        // overflows or trims the soak ring, and never pulls while the startup chime runs.
+        for (label, quantum) in [("sbc_128", 128usize), ("aac_1024", 1024usize)] {
+            let mut soak = A2dpSoakRing::default_48k();
+            let mut bell_ring = vec![[1_234i16, -1_234i16]; 24_000];
+            let mut out = vec![[0i16; 2]; 2_048];
+
+            // Startup chime blocks ingestion completely.
+            assert_eq!(SoakPacer::ingest_budget(&soak, bell_ring.len(), 512, 2_048), 0);
+
+            // Once chime ends, pull strictly up to target_watermark while draining at quantum pace.
+            while !bell_ring.is_empty() || soak.queued() >= quantum {
+                let pull = SoakPacer::ingest_budget(&soak, bell_ring.len(), 0, 2_048);
+                if pull > 0 {
+                    soak.push(&bell_ring[..pull]);
+                    bell_ring.drain(..pull);
+                }
+                assert!(
+                    soak.queued() <= soak.target_watermark(),
+                    "{label}: exceeded target watermark ({} > {})",
+                    soak.queued(),
+                    soak.target_watermark()
+                );
+                if soak.state() == SoakState::Playing && soak.queued() >= quantum {
+                    let got = soak.pop_quantum(&mut out[..quantum], quantum);
+                    assert_eq!(got, quantum, "{label}: short pop during paced drain");
+                }
+            }
+            let st = soak.stats();
+            assert_eq!(st.backlog_trims, 0, "{label}: unexpected backlog trims {st:?}");
+            assert_eq!(st.dropped_frames, 0, "{label}: unexpected drops {st:?}");
+            assert_eq!(st.underrun_events, 0, "{label}: unexpected underruns {st:?}");
+        }
+
+        // 2. Short chime below prefill_frames (500 < 2400) does NOT refresh last_sound once
+        // Bell goes idle, flushes cleanly for both SBC (128) and AAC (1024), and lets
+        // IDLE_SUSPEND fire cleanly once drained.
+        for (label, quantum) in [("sbc_128", 128usize), ("aac_1024", 1024usize)] {
+            let mut soak = A2dpSoakRing::default_48k();
+            let short = [[7_000i16, -7_000i16]; 500];
+            soak.push(&short);
+            assert_eq!(soak.state(), SoakState::Buffering);
+            assert!(soak.queued() < soak.prefill_frames());
+            assert!(
+                !SoakPacer::should_refresh_sound_clock(&soak, 0, 0, 0, quantum),
+                "{label}: stuck Buffering frames must not refresh idle-suspend clock"
+            );
+            assert!(
+                SoakPacer::should_flush_short_tail(&soak, 0, 0),
+                "{label}: short idle tail must be flushed"
+            );
+            let mut out = vec![[0i16; 2]; 2_048];
+            let flushed = soak.flush_tail(&mut out, quantum);
+            let expected = 500usize.div_ceil(quantum) * quantum;
+            assert_eq!(flushed, expected, "{label}: padded tail length");
+            assert_eq!(out[499], [7_000, -7_000]);
+            assert_eq!(out[500], [0, 0]);
+            assert_eq!(soak.queued(), 0);
+            assert!(!SoakPacer::should_flush_short_tail(&soak, 0, 0));
+            let last_sound = 100u64;
+            let now = last_sound + 3_001;
+            let idle_suspend = soak.queued() == 0 && now.saturating_sub(last_sound) > 3_000;
+            assert!(idle_suspend, "{label}: IDLE_SUSPEND must trigger after short chime flush");
+        }
     }
 }

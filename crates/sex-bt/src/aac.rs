@@ -301,12 +301,17 @@ impl<'a> BitGet<'a> {
         Some(v)
     }
     fn get_bytes(&mut self, n: usize) -> Option<Vec<u8>> {
+        let need_bits = n.checked_mul(8)?;
+        let avail_bits = (self.src.len().checked_mul(8)?).checked_sub(self.bit_pos)?;
+        if avail_bits < need_bits {
+            return None;
+        }
         let mut out = Vec::with_capacity(n);
         if self.bit_pos % 8 == 0 {
             let start = self.bit_pos / 8;
             let end = start.checked_add(n)?;
             out.extend_from_slice(self.src.get(start..end)?);
-            self.bit_pos += n * 8;
+            self.bit_pos += need_bits;
         } else {
             for _ in 0..n {
                 out.push(self.get(8)? as u8);
@@ -395,9 +400,12 @@ pub fn parse_latm(latm: &[u8]) -> Option<ParsedLatm> {
             4 => 44_100,
             _ => return None,
         };
-        let _frame_len_flag = br.get(1)?;
-        let _depends = br.get(1)?;
-        let _ext = br.get(1)?;
+        let frame_len_flag = br.get(1)?;
+        let depends = br.get(1)?;
+        let ext = br.get(1)?;
+        if frame_len_flag != 0 || depends != 0 || ext != 0 {
+            return None;
+        }
         let frame_len_type = br.get(3)?;
         if frame_len_type != 0 {
             return None;
@@ -419,11 +427,11 @@ pub fn parse_latm(latm: &[u8]) -> Option<ParsedLatm> {
     loop {
         let tmp = br.get(8)? as usize;
         payload_len = payload_len.checked_add(tmp)?;
-        if tmp < 255 {
-            break;
-        }
         if payload_len > 8192 {
             return None;
+        }
+        if tmp < 255 {
+            break;
         }
     }
     if payload_len == 0 {
@@ -519,10 +527,19 @@ mod tests {
         assert_eq!(total, adts.len());
         assert_eq!(raw, payload.as_slice());
 
-        // Truncated/hostile LATM never panics.
+        // Truncated/hostile LATM never panics and rejects oversized lengths & non-zero flags.
         assert!(parse_latm(&[]).is_none());
         assert!(parse_latm(&[0x00]).is_none());
         // useSameStreamMux=1, length=0xFF (escape) + 0x00 -> claims 255 bytes but truncated.
         assert!(parse_latm(&[0xFF, 0x80, 0x00]).is_none());
+        // Payload length exceeding 8192 on the final escape byte is rejected before allocation.
+        let mut huge = alloc::vec![0xFFu8; 34];
+        huge[0] = 0xFF;
+        huge[33] = 0x01;
+        assert!(parse_latm(&huge).is_none());
+        // Non-zero GASpecificConfig frameLengthFlag rejected (bit 29 = byte 3 mask 0x04).
+        let mut bad_ga = latm_cfg.clone();
+        bad_ga[3] |= 0x04;
+        assert!(parse_latm(&bad_ga).is_none());
     }
 }

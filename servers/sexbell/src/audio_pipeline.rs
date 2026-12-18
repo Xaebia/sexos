@@ -106,6 +106,11 @@ pub enum LowLatencyError {
 ///
 /// Only a nonzero caller PD matching the explicitly authorized foreground studio PD
 /// (no wildcard access) may switch Bell's mixing cadence into 64-frame low-latency mode.
+///
+/// Live boundary: Bell's live `sound.rs` mixer currently runs at `PERIOD_FRAMES = 2048`
+/// and consumes [`XrunCounter`] directly; this authorization gate and
+/// [`SexBellPipeline::process_low_latency_64`] are exercised on the host by
+/// `scripts/sound_host_gate.sh` pending allocation of a dedicated PDX mixer opcode.
 pub const fn validate_low_latency_request(
     caller_pd: u32,
     frames: usize,
@@ -942,6 +947,9 @@ impl<const STREAMS: usize, const RING_FRAMES: usize, const IR_TAPS: usize, const
 
     /// Execute one deterministic 64-frame low-latency DSP pass (~1.33 ms at 48 kHz),
     /// returning per-block xrun and glitch discontinuity telemetry.
+    ///
+    /// Live boundary: not invoked by `sound.rs`'s 2048-frame live card loop yet; verified
+    /// on the host via `scripts/sound_host_gate.sh`.
     pub fn process_low_latency_64(
         &mut self,
         out: &mut [[i16; 2]; LOW_LATENCY_FRAMES],

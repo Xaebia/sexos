@@ -47,7 +47,11 @@ const ALLOC_CFG: Config = Config {
 };
 
 /// Compute the mSBC CRC-8 over header bytes 1..=2 (`0x00, 0x00`) and the 8 scale factors.
+/// Returns `0` when `frame` is shorter than 8 bytes (never panics).
 pub fn frame_crc(frame: &[u8]) -> u8 {
+    if frame.len() < 8 {
+        return 0;
+    }
     let mut buf = [0u8; 6];
     buf[0] = frame[1];
     buf[1] = frame[2];
@@ -421,8 +425,26 @@ impl H2StreamDecoder {
                 continue;
             }
             let idx = seq_idx.unwrap() as u8;
+            let mut out = [0i16; FRAME_SAMPLES];
+            if !self.decoder.decode_frame(&self.buf[2..2 + FRAME_BYTES], &mut out) {
+                // False syncword or corrupted header/CRC: advance by 1 byte without
+                // emitting premature PLC or shifting `expected_seq`. If a real packet
+                // was lost, the next valid frame's sequence `gap` emits exactly 1 PLC;
+                // if this was just false sync bytes mid-stream, 0 spurious PLCs fire.
+                self.h2_resyncs = self.h2_resyncs.saturating_add(1);
+                self.buf.copy_within(1..self.len, 0);
+                self.len -= 1;
+                continue;
+            }
             if let Some(exp) = self.expected_seq {
                 let gap = idx.wrapping_sub(exp) & 3;
+                if gap == 3 {
+                    // Duplicate of the immediately preceding sequence number: drop without
+                    // emitting 3 spurious PLC frames.
+                    self.buf.copy_within(PACKET_BYTES..self.len, 0);
+                    self.len -= PACKET_BYTES;
+                    continue;
+                }
                 for _ in 0..gap {
                     let mut plc = [0i16; FRAME_SAMPLES];
                     self.decoder.conceal_frame(&mut plc);
@@ -430,14 +452,7 @@ impl H2StreamDecoder {
                     emit(&plc);
                 }
             }
-            let mut out = [0i16; FRAME_SAMPLES];
-            if self.decoder.decode_frame(&self.buf[2..2 + FRAME_BYTES], &mut out) {
-                self.rx_frames = self.rx_frames.saturating_add(1);
-            } else {
-                self.decoder.conceal_frame(&mut out);
-                self.plc_concealed = self.plc_concealed.saturating_add(1);
-                self.h2_resyncs = self.h2_resyncs.saturating_add(1);
-            }
+            self.rx_frames = self.rx_frames.saturating_add(1);
             self.expected_seq = Some((idx + 1) & 3);
             self.buf.copy_within(PACKET_BYTES..self.len, 0);
             self.len -= PACKET_BYTES;
@@ -551,10 +566,35 @@ mod tests {
         assert_eq!(dec.rx_frames, 4);
         assert_eq!(dec.plc_concealed, 2);
         assert_eq!(emitted.len(), 6);
-        // Corrupted CRC-covered byte (scale factor byte 5) is rejected and concealed.
+        // Short slice passed to frame_crc never panics.
+        assert_eq!(frame_crc(&[]), 0);
+        assert_eq!(frame_crc(&[0xAD, 0x00, 0x00]), 0);
+
+        // Corrupted CRC-covered byte (scale factor byte 5) is rejected; when pkts[7]
+        // follows, the sequence gap emits exactly 1 PLC frame (not 0 and not 2).
         let mut bad = pkts[6];
         bad[5] ^= 0xFF;
         dec.push(&bad, false, |f| emitted.push(*f));
-        assert_eq!(dec.plc_concealed, 3);
+        // Duplicate of seq 5 (after expected seq 6): ignored with 0 spurious PLC frames.
+        let plc_before_dup = dec.plc_concealed;
+        dec.push(&pkts[5], false, |f| emitted.push(*f));
+        assert_eq!(dec.plc_concealed, plc_before_dup);
+        // Valid pkts[7] arrives after corrupted pkts[6] -> exactly 1 PLC frame emitted.
+        dec.push(&pkts[7], false, |f| emitted.push(*f));
+        assert_eq!(dec.plc_concealed, plc_before_dup + 1);
+        // Mid-stream false 3-byte sync prefix before valid pkts[0] emits 0 spurious PLCs.
+        let plc_before_false = dec.plc_concealed;
+        let rx_before_false = dec.rx_frames;
+        dec.push(&[0x01, 0x08, 0xAD], false, |f| emitted.push(*f));
+        dec.push(&pkts[0], false, |f| emitted.push(*f));
+        assert_eq!(dec.rx_frames, rx_before_false + 1);
+        assert_eq!(dec.plc_concealed, plc_before_false);
+        // Valid packet 0 after false 3-byte sync prefix at stream start recovers by 1 byte.
+        let mut dec2 = H2StreamDecoder::new();
+        let mut rec = Vec::new();
+        dec2.push(&[0x01, 0x08, 0xAD], false, |f| rec.push(*f));
+        dec2.push(&pkts[0], false, |f| rec.push(*f));
+        assert_eq!(dec2.rx_frames, 1, "must resync by 1 byte past false H2 prefix");
+        assert_eq!(dec2.plc_concealed, 0);
     }
 }

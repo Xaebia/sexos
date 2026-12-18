@@ -476,7 +476,7 @@ impl Host {
         let data = &p[4..];
         if v.codec == hfp::MSBC {
             let mic = &mut v.mic;
-            v.msbc_dec.push(data, status == 2, |frame| {
+            v.msbc_dec.push(data, status != 0, |frame| {
                 for &s in frame {
                     if mic.len() >= MSBC_MIC_BUFFER { mic.pop_front(); }
                     mic.push_back(s);
@@ -485,8 +485,8 @@ impl Host {
             return;
         }
         for b in data.chunks_exact(2) {
-            // Status 2: the controller received nothing for this packet.
-            let s = if status == 2 { 0 } else { i16::from_le_bytes([b[0], b[1]]) };
+            // Non-zero packet status (1=possibly invalid, 2=nothing received, 3=missing): silence.
+            let s = if status != 0 { 0 } else { i16::from_le_bytes([b[0], b[1]]) };
             if v.mic.len() >= MIC_BUFFER { v.mic.pop_front(); }
             v.mic.push_back(s);
         }
@@ -574,5 +574,52 @@ impl Host {
             self.send_command(hci::command(code::REJECT_SYNCHRONOUS_CONNECTION, &p));
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::msbc::MsbcEncoder;
+    use alloc::vec;
+
+    #[test]
+    fn on_sco_treats_nonzero_status_as_lost_for_msbc_and_silence_for_cvsd() {
+        let mut host = Host::new(Box::new(|_| {}));
+        let addr = Addr([0x10, 0x20, 0x30, 0x40, 0x50, 0x60]);
+        let handle = 0x0040u16;
+        let sco = 0x0050u16;
+        let mut conn = super::super::Conn::new(handle, addr, 0, false, true, false);
+        let mut v = Voice::new(false);
+        v.wanted = true;
+        v.sco = Some(sco);
+        v.codec = hfp::MSBC;
+        conn.voice = Some(Box::new(v));
+        host.conns.push(conn);
+
+        // Status=1 (possibly invalid) on mSBC triggers PLC rather than decoding garbage.
+        let mut enc = MsbcEncoder::new();
+        let pkt = enc.encode_packet(&[6_000i16; msbc::FRAME_SAMPLES]);
+        let mut sco_pkt = Vec::with_capacity(4 + pkt.len());
+        sco_pkt.push(0x03);
+        sco_pkt.extend_from_slice(&(sco | (1 << 12)).to_le_bytes());
+        sco_pkt.push(pkt.len() as u8);
+        sco_pkt.extend_from_slice(&pkt);
+        host.on_sco(&sco_pkt);
+        let v = host.conn(handle).unwrap().voice.as_ref().unwrap();
+        assert_eq!(v.msbc_dec.plc_concealed, 1);
+        assert_eq!(v.msbc_dec.rx_frames, 0);
+
+        // Status=1 on CVSD writes silence (0) rather than corrupted PCM.
+        let v = host.conn(handle).unwrap().voice.as_mut().unwrap();
+        v.codec = hfp::CVSD;
+        v.mic.clear();
+        let mut cvsd_pkt = vec![0x03u8];
+        cvsd_pkt.extend_from_slice(&(sco | (1 << 12)).to_le_bytes());
+        cvsd_pkt.push(4);
+        cvsd_pkt.extend_from_slice(&[0x7F, 0x7F, 0x80, 0x80]);
+        host.on_sco(&cvsd_pkt);
+        let v = host.conn(handle).unwrap().voice.as_ref().unwrap();
+        assert_eq!(v.mic.iter().copied().collect::<Vec<_>>(), vec![0, 0]);
     }
 }
