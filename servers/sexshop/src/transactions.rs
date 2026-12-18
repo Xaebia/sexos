@@ -5,8 +5,10 @@ use crate::cache::WorkspaceBuildCache;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use sex_pkg::catalogue::{CatalogueManifest, TrustPolicy};
-use sex_pkg::journal::{GcReport, InstalledMeta, StoreBackend, StoreEngine, StoreError, TxReceipt};
+use sex_pkg::catalogue::{CatalogueError, CatalogueManifest, TrustPolicy};
+use sex_pkg::journal::{
+    GcReport, InstalledMeta, RecoveryReport, StoreBackend, StoreEngine, StoreError, TxReceipt,
+};
 
 /// Aggregate operational counters for the Sexshop service.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,31 +80,45 @@ impl<B: StoreBackend> SexshopService<B> {
     }
 
     /// Verifies a catalogue + package payload (SHA-256 + BLAKE3 CAS + Ed25519/PQ)
-    /// and atomically grafts or upgrades `package_name`.
+    /// strictly against the store's own trusted keys (never trusting caller-supplied
+    /// Ed25519 trust roots) and atomically grafts or upgrades `package_name`.
     #[allow(clippy::too_many_arguments)]
     pub fn graft_from_catalogue(
         &mut self,
         catalogue_bytes: &[u8],
         catalogue_sig: &[u8],
-        policy: TrustPolicy,
+        mut policy: TrustPolicy,
         package_name: &str,
         pkg_bytes: &[u8],
         icon_bytes: Option<&[u8]>,
         allow_downgrade: bool,
         keep_previous: bool,
     ) -> Result<TxReceipt, StoreError> {
-        let trusted_ed = policy.trusted_ed25519.clone();
+        let store_trusted = self.engine.trusted_keys();
+        if store_trusted.is_empty() {
+            return Err(StoreError::Catalogue(CatalogueError::UntrustedKey));
+        }
+        // Override caller-supplied classical keys with the store's persisted trust root.
+        policy.trusted_ed25519 = store_trusted.clone();
+        // Hybrid keys supplied by the caller must also bind to a store-trusted Ed25519 key.
+        policy.trusted_hybrid.retain(|vk| {
+            vk.len() >= 32
+                && vk[..32]
+                    .try_into()
+                    .ok()
+                    .is_some_and(|ed_pk: [u8; 32]| store_trusted.contains(&ed_pk))
+        });
         let manifest = self.verify_catalogue(catalogue_bytes, catalogue_sig, policy)?;
         let entry = manifest
             .get(package_name)
-            .ok_or_else(|| StoreError::NotInstalled(String::from(package_name)))?;
+            .ok_or_else(|| StoreError::PackageNotFound(String::from(package_name)))?;
         let res = self.engine.install_from_catalogue(
             &manifest.repo,
             manifest.epoch,
             entry,
             pkg_bytes,
             icon_bytes,
-            &trusted_ed,
+            &store_trusted,
             allow_downgrade,
             keep_previous,
         );
@@ -134,10 +150,11 @@ impl<B: StoreBackend> SexshopService<B> {
     }
 
     /// Recovers/rolls back any incomplete WAL records left on crash.
-    pub fn recover_pending(&mut self) -> Result<usize, StoreError> {
-        let count = self.engine.recover_pending()?;
-        self.rollbacks_executed.fetch_add(count as u64, Ordering::Relaxed);
-        Ok(count)
+    pub fn recover_pending(&mut self) -> Result<RecoveryReport, StoreError> {
+        let report = self.engine.recover_pending()?;
+        self.rollbacks_executed
+            .fetch_add(report.recovered as u64, Ordering::Relaxed);
+        Ok(report)
     }
 
     pub fn gc_orphans(&mut self) -> Result<GcReport, StoreError> {

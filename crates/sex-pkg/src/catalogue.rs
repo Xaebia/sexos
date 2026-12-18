@@ -425,11 +425,22 @@ impl CatalogueManifest {
                     .split_once('=')
                     .ok_or(CatalogueError::Malformed("Catalogue header line has no '='."))?;
                 match k.trim() {
-                    "repo" if valid_name(v.trim()) => repo = Some(v.trim().to_string()),
+                    "repo" if valid_name(v.trim()) => {
+                        if repo.is_some() {
+                            return Err(CatalogueError::Malformed("Duplicate catalogue 'repo' header."));
+                        }
+                        repo = Some(v.trim().to_string());
+                    }
                     "epoch" => {
+                        if epoch.is_some() {
+                            return Err(CatalogueError::Malformed("Duplicate catalogue 'epoch' header."));
+                        }
                         epoch = v.trim().parse::<u64>().ok();
                     }
                     "publisher" => {
+                        if publisher.is_some() {
+                            return Err(CatalogueError::Malformed("Duplicate catalogue 'publisher' header."));
+                        }
                         publisher = unhex::<32>(v.trim().as_bytes());
                     }
                     _ => return Err(CatalogueError::Malformed("Catalogue has an unknown header field.")),
@@ -520,7 +531,7 @@ pub fn verify_catalogue(
         return Err(CatalogueError::TooLarge);
     }
     let sig_trimmed = sig_bytes.trim_ascii();
-    if sig_trimmed.is_empty() {
+    if sig_bytes.is_empty() || (sig_bytes.len() != 64 && sig_trimmed.is_empty()) {
         return Err(CatalogueError::Unsigned);
     }
 
@@ -538,15 +549,16 @@ pub fn verify_catalogue(
         return Err(CatalogueError::SignatureDowngrade);
     }
 
-    let raw_sig: [u8; 64] = if let Some(hex_body) = core::str::from_utf8(sig_trimmed)
+    let raw_sig: [u8; 64] = if sig_bytes.len() == 64 {
+        // Accept exact 64-byte raw binary Ed25519 signature without trimming binary bytes.
+        sig_bytes.try_into().unwrap()
+    } else if let Some(hex_body) = core::str::from_utf8(sig_trimmed)
         .ok()
         .and_then(|s| s.strip_prefix(SIG_PREFIX_ED25519))
     {
         unhex::<64>(hex_body.as_bytes()).ok_or(CatalogueError::InvalidSignature)?
-    } else if sig_bytes.len() == 64 {
-        sig_bytes.try_into().unwrap()
-    } else if let Some(s) = unhex::<64>(sig_trimmed) {
-        s
+    } else if sig_trimmed.len() == 128 {
+        unhex::<64>(sig_trimmed).ok_or(CatalogueError::InvalidSignature)?
     } else {
         return Err(CatalogueError::UnsupportedSignatureScheme);
     };
@@ -642,6 +654,14 @@ fn enforce_catalogue_policy(
             seen: manifest.epoch,
             min_required: policy.min_epoch,
         });
+    }
+    for entry in &manifest.entries {
+        if manifest.epoch < entry.min_epoch {
+            return Err(CatalogueError::EpochDowngrade {
+                seen: manifest.epoch,
+                min_required: entry.min_epoch,
+            });
+        }
     }
     Ok(manifest)
 }

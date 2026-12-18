@@ -330,6 +330,47 @@ mod tests {
         assert_eq!(downgrade.status, -1);
         assert_eq!(svc.stats().cas_blobs, 0);
 
+        // Caller trying to smuggle an untrusted key via policy.trusted_ed25519 is ignored/refused.
+        let rogue_seed = [0x99; 32];
+        let rogue_pk = public_key(rogue_seed);
+        let rogue_pkg = make_pkg("rogue", "1.0", b"\x7fELFrogue", shared, rogue_seed);
+        let rogue_entry = CatalogueEntry::from_package("rogue-1.0.sexpkg", &rogue_pkg, &[rogue_pk]).unwrap();
+        let rogue_cat = CatalogueManifest::new("rogue", 1, rogue_pk, vec![rogue_entry]);
+        let rogue_txt = rogue_cat.to_canonical_text();
+        let rogue_sig = sign_catalogue_ed25519(rogue_txt.as_bytes(), rogue_seed);
+        let smuggled = dispatch(
+            &mut svc,
+            CallerPrivilege::SystemSexshop,
+            SexshopRequest::Graft {
+                catalogue_bytes: rogue_txt.as_bytes(),
+                catalogue_sig: rogue_sig.as_bytes(),
+                policy: TrustPolicy::ed25519(rogue_pk, 1),
+                package_name: "rogue",
+                pkg_bytes: &rogue_pkg,
+                icon_bytes: None,
+                keep_previous: true,
+            },
+        );
+        assert_eq!(smuggled.status, -1);
+        assert!(smuggled.lines[0].contains("does not trust"), "unexpected: {:?}", smuggled.lines);
+
+        // Missing package in a trusted catalogue returns explicit "not found" error.
+        let missing = dispatch(
+            &mut svc,
+            CallerPrivilege::SystemSexshop,
+            SexshopRequest::Graft {
+                catalogue_bytes: cat1_txt.as_bytes(),
+                catalogue_sig: cat1_sig.as_bytes(),
+                policy: TrustPolicy::hybrid(ed_pk, hybrid_vk.clone(), 1).with_repo("thirdparty"),
+                package_name: "absent",
+                pkg_bytes: &v1_pkg,
+                icon_bytes: None,
+                keep_previous: true,
+            },
+        );
+        assert_eq!(missing.status, -1);
+        assert!(missing.lines[0].contains("not found"), "unexpected: {:?}", missing.lines);
+
         // Graft demo v1 and ally v1 with PQ hybrid verification.
         assert_eq!(
             dispatch(
@@ -387,8 +428,11 @@ mod tests {
             },
         );
         assert_eq!(failed.status, -1);
-        assert!(svc.stats().rollbacks_executed >= 1);
+        assert!(failed.lines[0].contains("rolled_back=false"), "persistent write failure preserves WAL: {:?}", failed.lines);
         svc.engine_mut().backend_mut().clear_write_failure();
+        let recovered = svc.recover_pending().unwrap();
+        assert_eq!(recovered.recovered, 1);
+        assert!(svc.stats().rollbacks_executed >= 1);
         assert_eq!(
             svc.execution_metadata("demo").unwrap().version.to_string(),
             "1.0"

@@ -1491,12 +1491,13 @@ impl View {
             draw_sans_sm(self.canvas.px, w, h, &mut self.canvas.glyphs, tx, y + 62, tw, &meta, pal.text_dim);
 
             // Verified Ed25519 / SHA-256 Pill Badge (wired via `sbom_store_ui` + `store_flow`).
-            let sbom_entry = listing_to_sbom(&l, SignatureStatus::Verified, 0);
+            // Legacy `sexos-store.txt` listings do not carry license/SBOM metadata.
+            let sbom_entry = listing_to_sbom(&l, SignatureStatus::Verified, 0, None, 0, None);
             let sha_lbl = format!(
-                "{}  •  {}  •  {}",
+                "{}  •  SHA-256 {}  •  License: {}",
                 sbom_entry.signature_status.label(),
-                sbom_entry.sbom.license_badge_text(),
-                sbom_entry.sbom.manifest_sha256_prefix
+                sbom_entry.sbom.manifest_sha256_prefix,
+                sbom_entry.sbom.spdx_license
             );
             let sbw = self.canvas.glyphs.measure(2, 11, &sha_lbl) + 30;
             draw_candy_badge(self.canvas.px, w, h, tx, y + 82, sbw, 20, mix_rgb(pal.well, NOIR_MINT, 38), &pal);
@@ -1779,6 +1780,18 @@ impl View {
             };
             self.say(done.lines);
             self.reload(window);
+        } else if matches!(done.status, w::DENIED | w::NOT_FOUND | w::INVALID) {
+            let reason = done
+                .lines
+                .last()
+                .map(|l| shown(l).to_string())
+                .unwrap_or_else(|| word(done.status).to_string());
+            snap.restore(&mut self.all);
+            self.op_state = OperationUiState::Refused {
+                package: name.clone(),
+                reason,
+            };
+            self.say(vec![self.op_state.banner().into_bytes()]);
         } else {
             let reason = done
                 .lines
@@ -1814,6 +1827,18 @@ impl View {
             };
             self.say(done.lines);
             self.reload(window);
+        } else if matches!(done.status, w::DENIED | w::NOT_FOUND | w::INVALID) {
+            let reason = done
+                .lines
+                .last()
+                .map(|l| shown(l).to_string())
+                .unwrap_or_else(|| word(done.status).to_string());
+            snap.restore(&mut self.all);
+            self.op_state = OperationUiState::Refused {
+                package: full.clone(),
+                reason,
+            };
+            self.say(vec![self.op_state.banner().into_bytes()]);
         } else {
             let reason = done
                 .lines

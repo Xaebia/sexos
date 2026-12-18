@@ -38,7 +38,10 @@ mod guest {
             ALLOCATOR.lock().init(heap_ptr, HEAP_BYTES);
         }
         let mut service = SexshopService::new(MemoryStore::new());
-        let recovered = service.recover_pending().unwrap_or(0);
+        let recovered = service
+            .recover_pending()
+            .map(|r| r.recovered)
+            .unwrap_or(0);
         // Fail closed until Spindle / system Sexshop domain IDs are explicitly handed over.
         let spindle_pd: u32 = 0;
         let sexshop_pd: u32 = 0;

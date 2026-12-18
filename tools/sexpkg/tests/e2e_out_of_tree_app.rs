@@ -319,13 +319,51 @@ fn out_of_tree_app_scaffold_sign_graft_upgrade_rollback_and_prune_zero_orphans()
     assert!(store.join("bin/sibling").exists());
     assert_eq!(fs::read(store.join("data/sibling/shared.lut")).unwrap(), shared_payload);
 
-    // 8. Prune sibling: zero CAS blobs, zero bytes, zero registry files, zero journal files!
+    // 8. Prune sibling: zero CAS blobs, zero bytes, zero registry files, zero pending WAL files!
     let prune_s = run_ok(&["prune", store.to_str().unwrap(), "sibling"]);
     assert!(prune_s.contains("remaining_blobs=0 remaining_bytes=0 orphan_bytes=0"));
     assert_eq!(dir_bytes(&store.join("cas")), (0, 0));
     assert_eq!(dir_bytes(&store.join("bin")), (0, 0));
     assert_eq!(dir_bytes(&store.join("registry")), (0, 0));
-    assert_eq!(dir_bytes(&store.join("journal")), (0, 0));
+    if store.join("journal").exists() {
+        for e in fs::read_dir(store.join("journal")).unwrap() {
+            let name = e.unwrap().file_name().to_string_lossy().to_string();
+            assert!(!name.ends_with(".wal"), "leftover WAL file: {name}");
+        }
+    }
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn scaffold_three_part_semver_is_valid_for_cargo() {
+    let root = make_temp_root("semver");
+    let app_dir = root.join("tri");
+    run_ok(&[
+        "scaffold",
+        app_dir.to_str().unwrap(),
+        "tri",
+        "--version",
+        "1.2.3",
+    ]);
+    let toml = fs::read_to_string(app_dir.join("Cargo.toml")).unwrap();
+    assert!(toml.contains("version = \"1.2.3\""), "bad Cargo.toml:\n{toml}");
+    assert!(!toml.contains("1.2.3.0"));
+    let meta = Command::new("cargo")
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+            app_dir.join("Cargo.toml").to_str().unwrap(),
+        ])
+        .output()
+        .expect("cargo metadata");
+    assert!(
+        meta.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&meta.stderr)
+    );
     let _ = fs::remove_dir_all(&root);
 }

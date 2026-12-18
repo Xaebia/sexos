@@ -41,8 +41,28 @@ pub fn hex_prefix(bytes: &[u8; 32], chars: usize) -> String {
 }
 
 /// Converts a verified `sex_pkg::index::Listing` into a `sbom_store_ui::PackageListing`.
-pub fn listing_to_sbom(listing: &Listing, sig_status: SignatureStatus, dedup_saved: u64) -> PackageListing {
+///
+/// Only verified metadata actually present in the listing/manifest is populated: when
+/// `license` is `None` (e.g. legacy `sexos-store.txt` entries without a license or SBOM
+/// document), the badge honestly reports `"Unknown"` / `0` components / `"Unattached"`
+/// instead of fabricating license or SPDX claims.
+pub fn listing_to_sbom(
+    listing: &Listing,
+    sig_status: SignatureStatus,
+    dedup_saved: u64,
+    license: Option<&str>,
+    component_count: u32,
+    sbom_format: Option<&str>,
+) -> PackageListing {
     let sha_short = hex_prefix(&listing.item.sha256, 12);
+    let lic = license
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Unknown");
+    let fmt_label = sbom_format
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Unattached");
     PackageListing {
         id: listing.full_name(),
         name: listing.item.name.clone(),
@@ -54,11 +74,11 @@ pub fn listing_to_sbom(listing: &Listing, sig_status: SignatureStatus, dedup_sav
         signer_key_id: sha_short.clone(),
         signature_status: sig_status,
         sbom: SbomBadge::new(
-            "GPL-3.0-only",
-            1,
+            lic,
+            component_count,
             0,
             AdvisorySeverity::None,
-            "SPDX-2.3",
+            fmt_label,
             sha_short,
         ),
         requested_capabilities: collar_caps_from_grants(listing.item.grants),
@@ -275,12 +295,26 @@ mod tests {
             &sample_listing("widget", "1.0", None, sex_pkg::GRANT_NETWORK),
             SignatureStatus::Verified,
             512,
+            None,
+            0,
+            None,
         );
+        // Legacy index listings with no license or SBOM must NOT fabricate SPDX/GPL claims.
+        assert_eq!(ok_item.sbom.spdx_license, "Unknown");
+        assert_eq!(ok_item.sbom.component_count, 0);
+        assert_eq!(ok_item.sbom.sbom_format, "Unattached");
+
         let bad_item = listing_to_sbom(
             &sample_listing("evil", "1.0", None, 0),
             SignatureStatus::Tampered,
             0,
+            Some("MIT"),
+            2,
+            Some("catalogue-v1"),
         );
+        assert_eq!(bad_item.sbom.spdx_license, "MIT");
+        assert_eq!(bad_item.sbom.component_count, 2);
+        assert_eq!(bad_item.sbom.sbom_format, "catalogue-v1");
         let mut ui = StoreSbomUi::new(vec![ok_item, bad_item]);
 
         // Tampered signature MUST be refused before any apply closure runs.

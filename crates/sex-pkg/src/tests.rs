@@ -314,6 +314,7 @@ mod catalogue_and_journal_tests {
     struct MemBackend {
         files: BTreeMap<String, Vec<u8>>,
         fail_write_prefix: Option<String>,
+        fail_once: bool,
     }
 
     impl StoreBackend for MemBackend {
@@ -323,6 +324,10 @@ mod catalogue_and_journal_tests {
         fn write_atomic(&mut self, path: &str, data: &[u8]) -> Result<(), BackendError> {
             if let Some(ref p) = self.fail_write_prefix {
                 if path.starts_with(p.as_str()) {
+                    if self.fail_once {
+                        self.fail_write_prefix = None;
+                        self.fail_once = false;
+                    }
                     return Err(BackendError::Io(format!("injected write failure on {path}")));
                 }
             }
@@ -374,6 +379,38 @@ mod catalogue_and_journal_tests {
         let policy = TrustPolicy::ed25519(pk, 5).with_repo("friends");
         let parsed = verify_catalogue(text.as_bytes(), sig.as_bytes(), &policy).unwrap();
         assert_eq!(parsed, cat);
+
+        // Also verify raw 64-byte binary Ed25519 signature (without trimming binary bytes).
+        let raw_sig_hex = sig.trim().strip_prefix(SIG_PREFIX_ED25519).unwrap();
+        let raw_sig_bytes = unhex::<64>(raw_sig_hex.as_bytes()).unwrap();
+        assert_eq!(verify_catalogue(text.as_bytes(), &raw_sig_bytes, &policy).unwrap(), cat);
+
+        // Duplicate headers are rejected.
+        let dup_hdr = format!("repo=friends\n{text}");
+        let dup_sig = sign_catalogue_ed25519(dup_hdr.as_bytes(), seed);
+        assert!(matches!(
+            verify_catalogue(dup_hdr.as_bytes(), dup_sig.as_bytes(), &policy).unwrap_err(),
+            CatalogueError::Malformed(_)
+        ));
+
+        // Entry min_epoch enforced both at catalogue verification and install_from_catalogue.
+        let mut floor_entry = entry.clone();
+        floor_entry.min_epoch = 10;
+        let floor_cat = CatalogueManifest::new("friends", 5, pk, vec![floor_entry.clone()]);
+        let floor_txt = floor_cat.to_canonical_text();
+        let floor_sig = sign_catalogue_ed25519(floor_txt.as_bytes(), seed);
+        assert!(matches!(
+            verify_catalogue(floor_txt.as_bytes(), floor_sig.as_bytes(), &TrustPolicy::ed25519(pk, 0)).unwrap_err(),
+            CatalogueError::EpochDowngrade { seen: 5, min_required: 10 }
+        ));
+        let mut floor_engine = StoreEngine::new(MemBackend::default());
+        assert!(matches!(
+            floor_engine
+                .install_from_catalogue("friends", 5, &floor_entry, &pkg, None, &[pk], false, true)
+                .unwrap_err(),
+            StoreError::Catalogue(CatalogueError::EpochDowngrade { seen: 5, min_required: 10 })
+        ));
+        assert_eq!(floor_engine.cas_usage(), (0, 0, 0));
 
         // Unsigned rejected.
         assert_eq!(
@@ -503,11 +540,11 @@ mod catalogue_and_journal_tests {
             StoreError::ReservedProgram(_)
         ));
 
-        // Failed extract during upgrade rolls back cleanly to v1.
+        // Transient extract failure during upgrade rolls back cleanly to v1.
         engine.backend_mut().fail_write_prefix = Some("data/widget/unique.dat".into());
+        engine.backend_mut().fail_once = true;
         let fail = engine.install_from_catalogue("friends", 2, &w2_entry, &w2_pkg, None, &[pk], false, true).unwrap_err();
         assert!(matches!(fail, StoreError::ExtractFailed { rolled_back: true, .. }));
-        engine.backend_mut().fail_write_prefix = None;
         assert_eq!(engine.execution_metadata("widget").unwrap().version, Version::parse("1.0").unwrap());
         assert_eq!(engine.backend().read("bin/widget").unwrap(), b"\x7fELFwidget-v1");
         assert_eq!(engine.backend().read("data/widget/unique.dat").unwrap(), b"w-v1-only");
@@ -528,7 +565,7 @@ mod catalogue_and_journal_tests {
         assert_eq!(engine.execution_metadata("widget").unwrap().version, Version::parse("1.0").unwrap());
         assert_eq!(engine.backend().read("bin/widget").unwrap(), b"\x7fELFwidget-v1");
 
-        // Crash-recovery test: leave an incomplete Prepared WAL for widget and recover.
+        // Crash-recovery test: corrupt WAL is reported/skipped while valid Prepared + Committed WALs recover!
         let stale_wal = JournalRecord {
             tx_id: 99,
             kind: TxKind::Install,
@@ -539,12 +576,48 @@ mod catalogue_and_journal_tests {
             backup_files: vec![],
             added_blobs: vec![blake3(b"orphan-bytes")],
         };
+        let committed_wal = JournalRecord {
+            tx_id: 100,
+            kind: TxKind::Install,
+            state: TxState::Committed,
+            program: "widget".into(),
+            name: "widget".into(),
+            touched_paths: vec!["bin/widget".into()],
+            backup_files: vec![],
+            added_blobs: vec![],
+        };
         engine.backend_mut().write_atomic("bin/ghost", b"partial").unwrap();
         engine.backend_mut().write_atomic(&format!("cas/{}", blake3(b"orphan-bytes").to_hex()), b"orphan-bytes").unwrap();
         engine.backend_mut().write_atomic("journal/99.wal", &stale_wal.encode()).unwrap();
-        assert_eq!(engine.recover_pending().unwrap(), 1);
+        engine.backend_mut().write_atomic("journal/100.wal", &committed_wal.encode()).unwrap();
+        engine.backend_mut().write_atomic("journal/55.wal", b"corrupt-no-checksum").unwrap();
+        let rec = engine.recover_pending().unwrap();
+        assert_eq!(rec.recovered, 1);
+        assert_eq!(rec.cleaned_committed, 1);
+        assert_eq!(rec.corrupt, vec![55]);
+        assert!(rec.failed_rollbacks.is_empty());
         assert!(!engine.backend().exists("bin/ghost"));
+        assert!(engine.execution_metadata("widget").is_some(), "committed WAL must never roll back");
         assert_eq!(engine.cas_usage().2, 0);
+        // Clean corrupt WAL before final store-empty checks.
+        engine.backend_mut().remove("journal/55.wal").unwrap();
+
+        // JournalRecord::decode rejects path traversal in touch= / backup=.
+        let bad_wal_body = "tx_id=1\nkind=install\nstate=prepared\nprogram=evil\nname=evil\ntouch=../escape\n";
+        let bad_wal = format!("{bad_wal_body}checksum={}\n", blake3(bad_wal_body.as_bytes()).to_hex());
+        assert!(matches!(
+            JournalRecord::decode(1, bad_wal.as_bytes()).unwrap_err(),
+            StoreError::CorruptJournal { tx_id: 1 }
+        ));
+
+        // InstalledMeta escapes newlines/equals and rejects malformed publisher/epoch/grants.
+        let mut tricky = engine.execution_metadata("widget").unwrap();
+        tricky.summary = "Line1\nepoch=999\nline=2".into();
+        let round = InstalledMeta::parse(&tricky.to_text()).unwrap();
+        assert_eq!(round.summary, "Line1\nepoch=999\nline=2");
+        assert_eq!(round.epoch, tricky.epoch);
+        assert!(InstalledMeta::parse(&tricky.to_text().replace("epoch=1", "epoch=bad")).is_err());
+        assert!(InstalledMeta::parse(&tricky.to_text().replace("grants=network", "grants=root")).is_err());
 
         // Prune widget: sibling app, shared blob, and user-notes.txt stay untouched; zero orphan bytes!
         engine.prune("widget").unwrap();
@@ -557,10 +630,99 @@ mod catalogue_and_journal_tests {
         assert!(engine.backend().exists(&format!("cas/{}", blake3(shared).to_hex())));
         assert_eq!(engine.cas_usage().2, 0);
 
-        // Prune sibling: zero CAS blobs, zero bytes, zero journal files left!
+        // Prune sibling: zero CAS blobs, zero bytes, zero registry files, zero pending WALs!
         engine.prune("sibling").unwrap();
         assert_eq!(engine.cas_usage(), (0, 0, 0));
         assert!(engine.list_installed().is_empty());
-        assert!(engine.backend().list_prefix("journal/").unwrap().is_empty());
+        assert!(
+            engine
+                .backend()
+                .list_prefix("journal/")
+                .unwrap()
+                .into_iter()
+                .all(|p| p == "journal/next_tx_id")
+        );
+    }
+
+    #[test]
+    fn mid_install_mid_rollback_mid_prune_failure_and_wal_preservation() {
+        let seed = [0x77; 32];
+        let pk = public_key(seed);
+        let mut engine = StoreEngine::new(MemBackend::default());
+        engine.trust_key(pk).unwrap();
+
+        let p1 = mk_pkg("alpha", "1.0", b"\x7fELFalpha-v1", b"sh", b"u1", seed);
+        let e1 = CatalogueEntry::from_package("alpha-1.0.sexpkg", &p1, &[pk]).unwrap();
+        let p2 = mk_pkg("alpha", "2.0", b"\x7fELFalpha-v2", b"sh", b"u2", seed);
+        let e2 = CatalogueEntry::from_package("alpha-2.0.sexpkg", &p2, &[pk]).unwrap();
+
+        // Mid-install failure removes partial bin/alpha and leaves zero CAS orphans.
+        engine.backend_mut().fail_write_prefix = Some("registry/alpha/meta.txt".into());
+        assert!(matches!(
+            engine.install_from_catalogue("friends", 1, &e1, &p1, None, &[pk], false, true).unwrap_err(),
+            StoreError::ExtractFailed { rolled_back: true, .. }
+        ));
+        engine.backend_mut().fail_write_prefix = None;
+        assert!(!engine.backend().exists("bin/alpha"));
+        assert_eq!(engine.cas_usage(), (0, 0, 0));
+
+        // Install v1, upgrade to v2, then inject failure during rollback -> v2 preserved intact!
+        engine.install_from_catalogue("friends", 1, &e1, &p1, None, &[pk], false, true).unwrap();
+        engine.install_from_catalogue("friends", 2, &e2, &p2, None, &[pk], false, true).unwrap();
+        engine.backend_mut().fail_write_prefix = Some("registry/alpha/meta.txt".into());
+        // Note: rollback_wal restores meta.txt from CAS, which would also hit fail_write_prefix,
+        // verifying that WAL is preserved when restore itself fails!
+        assert!(matches!(
+            engine.rollback("alpha").unwrap_err(),
+            StoreError::ExtractFailed { rolled_back: false, .. }
+        ));
+        assert!(
+            engine
+                .backend()
+                .list_prefix("journal/")
+                .unwrap()
+                .iter()
+                .any(|p| p.ends_with(".wal")),
+            "WAL must stay intact when rollback restore itself fails"
+        );
+        // Once disk recovers, recover_pending() rolls back cleanly to v2 with zero orphans!
+        engine.backend_mut().fail_write_prefix = None;
+        let rec = engine.recover_pending().unwrap();
+        assert_eq!(rec.recovered, 1);
+        assert_eq!(engine.execution_metadata("alpha").unwrap().version, Version::parse("2.0").unwrap());
+        assert_eq!(engine.backend().read("bin/alpha").unwrap(), b"\x7fELFalpha-v2");
+        assert_eq!(engine.cas_usage().2, 0);
+
+        // Simulated mid-prune crash (bin/alpha removed, WAL still Prepared): recover_pending restores alpha!
+        let meta = engine.execution_metadata("alpha").unwrap();
+        let meta_d = blake3(meta.to_text().as_bytes());
+        engine.backend_mut().write_atomic(&format!("cas/{}", meta_d.to_hex()), meta.to_text().as_bytes()).unwrap();
+        let prune_wal = JournalRecord {
+            tx_id: 200,
+            kind: TxKind::Prune,
+            state: TxState::Prepared,
+            program: "alpha".into(),
+            name: "alpha".into(),
+            touched_paths: vec!["bin/alpha".into(), "registry/alpha/meta.txt".into()],
+            backup_files: vec![
+                ("bin/alpha".into(), meta.bin_blake3),
+                ("registry/alpha/meta.txt".into(), meta_d),
+            ],
+            added_blobs: vec![meta_d],
+        };
+        engine.backend_mut().remove("bin/alpha").unwrap();
+        engine.backend_mut().write_atomic("journal/200.wal", &prune_wal.encode()).unwrap();
+        let rec2 = engine.recover_pending().unwrap();
+        assert_eq!(rec2.recovered, 1);
+        assert_eq!(engine.backend().read("bin/alpha").unwrap(), b"\x7fELFalpha-v2");
+        assert_eq!(engine.execution_metadata("alpha").unwrap().version, Version::parse("2.0").unwrap());
+        assert_eq!(engine.cas_usage().2, 0);
+
+        // Persisted next_tx_id must exceed 200 after reopening.
+        let b = engine.into_backend();
+        let mut reopened = StoreEngine::new(b);
+        let r = reopened.prune("alpha").unwrap();
+        assert!(r.tx_id > 200, "tx_id {} must exceed prior WAL 200", r.tx_id);
+        assert_eq!(reopened.cas_usage(), (0, 0, 0));
     }
 }

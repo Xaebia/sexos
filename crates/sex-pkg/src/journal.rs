@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Atomic transaction journal and refcounted BLAKE3 content-addressed store engine
-//! (`install -> upgrade -> rollback -> prune -> orphan GC`).
+//! (`install -> upgrade -> rollback -> prune -> recovery -> orphan GC`).
 //!
 //! Pure `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`. Backed by any
 //! [`StoreBackend`] implementation — real filesystem directories (`tools/sexpkg`),
@@ -13,6 +13,7 @@
 //! - `registry/<program>/meta.txt` — live installed package execution metadata
 //! - `registry/<program>/prev/meta.txt` — optional previous-version snapshot for rollback
 //! - `journal/<tx_id>.wal` — BLAKE3-checksummed write-ahead transaction journal
+//! - `journal/next_tx_id` — persisted monotonic transaction ID high-water mark
 //! - `epochs/<repo>` — monotonic anti-downgrade catalogue epoch floor per repository
 //! - `trust/keys` — trusted Ed25519 publisher public keys (64-hex, one per line)
 
@@ -31,6 +32,8 @@ use core::fmt::{self, Write};
 /// Programs reserved by SexOS; no third-party package may install over them.
 pub const RESERVED_PROGRAMS: [&str; 6] =
     ["tatami", "settings", "tether", "spindle", "sexshop", "wink"];
+
+const NEXT_TX_PATH: &str = "journal/next_tx_id";
 
 /// Storage error returned by a [`StoreBackend`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,7 +56,7 @@ impl fmt::Display for BackendError {
 /// Paths use forward slashes relative to the store root (e.g. `cas/<hex>`, `bin/widget`).
 pub trait StoreBackend {
     fn read(&self, path: &str) -> Result<Vec<u8>, BackendError>;
-    /// Writes `data` atomically (temp-write + rename on filesystem backends).
+    /// Writes `data` atomically (temp-write + sync + rename on filesystem backends).
     fn write_atomic(&mut self, path: &str, data: &[u8]) -> Result<(), BackendError>;
     /// Removes `path` if present. Removing a non-existent path returns `Ok(())`.
     fn remove(&mut self, path: &str) -> Result<(), BackendError>;
@@ -67,11 +70,13 @@ pub trait StoreBackend {
 pub enum StoreError {
     Catalogue(CatalogueError),
     ReservedProgram(String),
+    PackageNotFound(String),
     NotInstalled(String),
     NoPreviousVersion(String),
+    UntrustedKey,
     AlreadyClaimed { path: String },
     Backend(String),
-    /// Extraction/materialization failed mid-transaction and rollback was executed.
+    /// Extraction/materialization/removal failed mid-transaction.
     ExtractFailed {
         tx_id: u64,
         reason: String,
@@ -86,16 +91,31 @@ impl fmt::Display for StoreError {
         match self {
             Self::Catalogue(e) => write!(f, "{e}"),
             Self::ReservedProgram(p) => write!(f, "refused to overwrite reserved system program '{p}'"),
+            Self::PackageNotFound(p) => write!(f, "package '{p}' not found in catalogue"),
             Self::NotInstalled(p) => write!(f, "package '{p}' is not installed"),
             Self::NoPreviousVersion(p) => write!(f, "no previous version recorded for '{p}'"),
+            Self::UntrustedKey => f.write_str("signer key is not trusted by this store"),
             Self::AlreadyClaimed { path } => write!(f, "unmanaged file already exists at '{path}'"),
             Self::Backend(msg) => write!(f, "store backend error: {msg}"),
             Self::ExtractFailed { tx_id, reason, rolled_back } => {
-                write!(f, "tx {tx_id} extract failed ({reason}); rolled_back={rolled_back}")
+                write!(f, "tx {tx_id} failed ({reason}); rolled_back={rolled_back}")
             }
             Self::CorruptJournal { tx_id } => write!(f, "corrupt journal record for tx {tx_id}"),
         }
     }
+}
+
+/// Summary returned by [`StoreEngine::recover_pending`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryReport {
+    /// Incomplete `Prepared`/`Applied` WAL records successfully rolled back.
+    pub recovered: usize,
+    /// Already-`Committed` WAL records cleaned up without rollback.
+    pub cleaned_committed: usize,
+    /// Corrupt WAL transaction IDs skipped (left intact for operator inspection).
+    pub corrupt: Vec<u64>,
+    /// Incomplete WALs whose rollback encountered I/O errors (WAL preserved).
+    pub failed_rollbacks: Vec<(u64, String)>,
 }
 
 /// Recorded execution metadata for an installed package.
@@ -156,10 +176,10 @@ impl InstalledMeta {
         let _ = writeln!(s, "publisher={}", crate::hex(&self.publisher));
         let _ = writeln!(s, "grants={}", self.grant_words());
         if !self.license.is_empty() {
-            let _ = writeln!(s, "license={}", self.license);
+            let _ = writeln!(s, "license={}", crate::index::encode(&self.license));
         }
         if !self.summary.is_empty() {
-            let _ = writeln!(s, "summary={}", self.summary);
+            let _ = writeln!(s, "summary={}", crate::index::encode(&self.summary));
         }
         if let Some(icon) = &self.icon_uri {
             let _ = writeln!(s, "icon_uri={icon}");
@@ -181,13 +201,13 @@ impl InstalledMeta {
         let mut program = None;
         let mut version = None;
         let mut repo = None;
-        let mut publisher = [0u8; 32];
+        let mut publisher = None;
         let mut grants = 0u32;
         let mut license = String::new();
         let mut summary = String::new();
         let mut icon_uri = None;
         let mut depends = Vec::new();
-        let mut epoch = 0u64;
+        let mut epoch = None;
         let mut pkg_blake3 = None;
         let mut bin_blake3 = None;
         let mut data_files = BTreeMap::new();
@@ -197,42 +217,61 @@ impl InstalledMeta {
                 .split_once('=')
                 .ok_or_else(|| StoreError::Backend("malformed registry meta line".into()))?;
             match k {
-                "name" if valid_name(v) => name = Some(v.to_string()),
-                "program" if valid_name(v) => program = Some(v.to_string()),
-                "version" => version = Version::parse(v),
-                "repo" if valid_name(v) => repo = Some(v.to_string()),
-                "publisher" => {
-                    publisher = crate::unhex::<32>(v.as_bytes()).unwrap_or([0u8; 32]);
+                "name" if valid_name(v) && name.is_none() => name = Some(v.to_string()),
+                "program" if valid_name(v) && program.is_none() => program = Some(v.to_string()),
+                "version" if version.is_none() => {
+                    version = Some(
+                        Version::parse(v)
+                            .ok_or_else(|| StoreError::Backend("invalid version in registry".into()))?,
+                    );
+                }
+                "repo" if valid_name(v) && repo.is_none() => repo = Some(v.to_string()),
+                "publisher" if publisher.is_none() => {
+                    publisher = Some(
+                        crate::unhex::<32>(v.as_bytes())
+                            .ok_or_else(|| StoreError::Backend("invalid publisher hex in registry".into()))?,
+                    );
                 }
                 "grants" => {
                     for g in v.split(',').filter(|g| *g != "none" && !g.is_empty()) {
-                        if let Some((bit, _)) = GRANTS.iter().find(|x| x.1 == g) {
-                            grants |= *bit;
-                        }
+                        let bit = GRANTS
+                            .iter()
+                            .find(|x| x.1 == g)
+                            .ok_or_else(|| StoreError::Backend("unknown grant in registry".into()))?
+                            .0;
+                        grants |= bit;
                     }
                 }
-                "license" => license = v.to_string(),
-                "summary" => summary = v.to_string(),
-                "icon_uri" => {
+                "license" => license = crate::index::decode(v),
+                "summary" => summary = crate::index::decode(v),
+                "icon_uri" if icon_uri.is_none() => {
                     Blake3Digest::parse_uri(v)
                         .map_err(|_| StoreError::Backend("invalid icon_uri in registry".into()))?;
                     icon_uri = Some(v.to_string());
                 }
                 "depends" => {
-                    depends = v
-                        .split(',')
-                        .filter(|d| valid_name(d))
-                        .map(String::from)
-                        .collect();
+                    let mut parsed = Vec::new();
+                    for d in v.split(',').filter(|d| !d.is_empty()) {
+                        if !valid_name(d) {
+                            return Err(StoreError::Backend("invalid dependency in registry".into()));
+                        }
+                        parsed.push(String::from(d));
+                    }
+                    depends = parsed;
                 }
-                "epoch" => epoch = v.parse::<u64>().unwrap_or(0),
-                "pkg_blake3" => {
+                "epoch" if epoch.is_none() => {
+                    epoch = Some(
+                        v.parse::<u64>()
+                            .map_err(|_| StoreError::Backend("invalid epoch in registry".into()))?,
+                    );
+                }
+                "pkg_blake3" if pkg_blake3.is_none() => {
                     pkg_blake3 = Some(
                         Blake3Digest::parse_uri(v)
                             .map_err(|_| StoreError::Backend("invalid pkg_blake3 in registry".into()))?,
                     );
                 }
-                "bin_blake3" => {
+                "bin_blake3" if bin_blake3.is_none() => {
                     bin_blake3 = Some(
                         Blake3Digest::parse_uri(v)
                             .map_err(|_| StoreError::Backend("invalid bin_blake3 in registry".into()))?,
@@ -249,7 +288,11 @@ impl InstalledMeta {
                         .map_err(|_| StoreError::Backend("invalid data digest in registry".into()))?;
                     data_files.insert(rel.to_string(), d);
                 }
-                _ => {}
+                other => {
+                    return Err(StoreError::Backend(format!(
+                        "unexpected or duplicate registry key '{other}'"
+                    )));
+                }
             }
         }
         Ok(Self {
@@ -257,7 +300,7 @@ impl InstalledMeta {
             program: program.ok_or_else(|| StoreError::Backend("registry meta lacks program".into()))?,
             version: version.ok_or_else(|| StoreError::Backend("registry meta lacks version".into()))?,
             repo: repo.ok_or_else(|| StoreError::Backend("registry meta lacks repo".into()))?,
-            publisher,
+            publisher: publisher.ok_or_else(|| StoreError::Backend("registry meta lacks publisher".into()))?,
             grants,
             license,
             summary,
@@ -266,7 +309,7 @@ impl InstalledMeta {
             bin_blake3: bin_blake3.ok_or_else(|| StoreError::Backend("registry meta lacks bin_blake3".into()))?,
             data_files,
             depends,
-            epoch,
+            epoch: epoch.ok_or_else(|| StoreError::Backend("registry meta lacks epoch".into()))?,
         })
     }
 }
@@ -339,9 +382,9 @@ pub struct JournalRecord {
     pub state: TxState,
     pub program: String,
     pub name: String,
-    /// Relative paths created/overwritten by this transaction (removed on rollback if no backup).
+    /// Relative paths created/overwritten/removed by this transaction.
     pub touched_paths: Vec<String>,
-    /// Relative path -> backup CAS digest for files overwritten by this transaction.
+    /// Relative path -> backup CAS digest for files overwritten/removed by this transaction.
     pub backup_files: Vec<(String, Blake3Digest)>,
     /// CAS blobs newly created by this transaction (reclaimed on rollback if unreferenced).
     pub added_blobs: Vec<Blake3Digest>,
@@ -374,7 +417,8 @@ impl JournalRecord {
     }
 
     pub fn decode(tx_id_hint: u64, bytes: &[u8]) -> Result<Self, StoreError> {
-        let text = core::str::from_utf8(bytes).map_err(|_| StoreError::CorruptJournal { tx_id: tx_id_hint })?;
+        let text = core::str::from_utf8(bytes)
+            .map_err(|_| StoreError::CorruptJournal { tx_id: tx_id_hint })?;
         let Some((body, tail)) = text.rsplit_once("checksum=") else {
             return Err(StoreError::CorruptJournal { tx_id: tx_id_hint });
         };
@@ -392,21 +436,30 @@ impl JournalRecord {
         let mut backup_files = Vec::new();
         let mut added_blobs = Vec::new();
         for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let (k, v) = line.split_once('=').ok_or(StoreError::CorruptJournal { tx_id: tx_id_hint })?;
+            let (k, v) = line
+                .split_once('=')
+                .ok_or(StoreError::CorruptJournal { tx_id: tx_id_hint })?;
             match k {
-                "tx_id" => tx_id = v.parse::<u64>().ok(),
-                "kind" => kind = TxKind::parse(v),
-                "state" => state = TxState::parse(v),
-                "program" if valid_name(v) => program = Some(v.to_string()),
-                "name" if valid_name(v) => name = Some(v.to_string()),
-                "touch" => touched_paths.push(v.to_string()),
+                "tx_id" if tx_id.is_none() => tx_id = v.parse::<u64>().ok(),
+                "kind" if kind.is_none() => kind = TxKind::parse(v),
+                "state" if state.is_none() => state = TxState::parse(v),
+                "program" if valid_name(v) && program.is_none() => program = Some(v.to_string()),
+                "name" if valid_name(v) && name.is_none() => name = Some(v.to_string()),
+                "touch" if valid_rel(v) => touched_paths.push(v.to_string()),
                 "backup" => {
-                    let (p, h) = v.split_once('=').ok_or(StoreError::CorruptJournal { tx_id: tx_id_hint })?;
-                    let d = Blake3Digest::from_hex(h).ok_or(StoreError::CorruptJournal { tx_id: tx_id_hint })?;
+                    let (p, h) = v
+                        .split_once('=')
+                        .ok_or(StoreError::CorruptJournal { tx_id: tx_id_hint })?;
+                    if !valid_rel(p) {
+                        return Err(StoreError::CorruptJournal { tx_id: tx_id_hint });
+                    }
+                    let d = Blake3Digest::from_hex(h)
+                        .ok_or(StoreError::CorruptJournal { tx_id: tx_id_hint })?;
                     backup_files.push((p.to_string(), d));
                 }
                 "blob" => {
-                    let d = Blake3Digest::from_hex(v).ok_or(StoreError::CorruptJournal { tx_id: tx_id_hint })?;
+                    let d = Blake3Digest::from_hex(v)
+                        .ok_or(StoreError::CorruptJournal { tx_id: tx_id_hint })?;
                     added_blobs.push(d);
                 }
                 _ => return Err(StoreError::CorruptJournal { tx_id: tx_id_hint }),
@@ -434,7 +487,7 @@ pub struct GcReport {
     pub remaining_bytes: u64,
 }
 
-/// Summary of a completed install/upgrade/rollback transaction.
+/// Summary of a completed install/upgrade/rollback/prune transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TxReceipt {
     pub tx_id: u64,
@@ -456,7 +509,12 @@ pub struct StoreEngine<B: StoreBackend> {
 
 impl<B: StoreBackend> StoreEngine<B> {
     pub fn new(backend: B) -> Self {
-        let max_existing = backend
+        let persisted = backend
+            .read(NEXT_TX_PATH)
+            .ok()
+            .and_then(|b| core::str::from_utf8(&b).ok().and_then(|s| s.trim().parse::<u64>().ok()))
+            .unwrap_or(1);
+        let max_wal = backend
             .list_prefix("journal/")
             .unwrap_or_default()
             .into_iter()
@@ -469,7 +527,7 @@ impl<B: StoreBackend> StoreEngine<B> {
             .unwrap_or(0);
         Self {
             backend,
-            next_tx_id: max_existing.saturating_add(1),
+            next_tx_id: persisted.max(max_wal.saturating_add(1)).max(1),
         }
     }
 
@@ -485,10 +543,14 @@ impl<B: StoreBackend> StoreEngine<B> {
         self.backend
     }
 
-    fn alloc_tx_id(&mut self) -> u64 {
+    fn alloc_tx_id(&mut self) -> Result<u64, StoreError> {
         let id = self.next_tx_id;
-        self.next_tx_id = self.next_tx_id.saturating_add(1);
-        id
+        let next = id.saturating_add(1);
+        self.backend
+            .write_atomic(NEXT_TX_PATH, format!("{next}\n").as_bytes())
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        self.next_tx_id = next;
+        Ok(id)
     }
 
     fn cas_path(d: &Blake3Digest) -> String {
@@ -509,6 +571,43 @@ impl<B: StoreBackend> StoreEngine<B> {
 
     fn epoch_path(repo: &str) -> String {
         format!("epochs/{repo}")
+    }
+
+    fn stage_cas_if_absent(
+        backend: &mut B,
+        bytes: &[u8],
+        wal: &mut JournalRecord,
+        dedup_reused: &mut usize,
+        new_written: &mut usize,
+    ) -> Result<Blake3Digest, BackendError> {
+        let d = blake3(bytes);
+        let cp = Self::cas_path(&d);
+        if backend.exists(&cp) {
+            *dedup_reused += 1;
+            return Ok(d);
+        }
+        backend.write_atomic(&cp, bytes)?;
+        wal.added_blobs.push(d);
+        *new_written += 1;
+        Ok(d)
+    }
+
+    fn backup_existing(
+        backend: &mut B,
+        rel_path: &str,
+        wal: &mut JournalRecord,
+        dedup_reused: &mut usize,
+        new_written: &mut usize,
+    ) -> Result<bool, BackendError> {
+        match backend.read(rel_path) {
+            Ok(bytes) => {
+                let d = Self::stage_cas_if_absent(backend, &bytes, wal, dedup_reused, new_written)?;
+                wal.backup_files.push((rel_path.to_string(), d));
+                Ok(true)
+            }
+            Err(BackendError::NotFound) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Reads all trusted Ed25519 keys from `trust/keys`.
@@ -561,7 +660,6 @@ impl<B: StoreBackend> StoreEngine<B> {
         sig_bytes: &[u8],
         mut policy: TrustPolicy,
     ) -> Result<CatalogueManifest, StoreError> {
-        // Check persisted floor if expected_repo is known before accepting.
         if let Some(ref repo) = policy.expected_repo {
             policy.min_epoch = policy.min_epoch.max(self.repo_epoch(repo));
         }
@@ -679,9 +777,10 @@ impl<B: StoreBackend> StoreEngine<B> {
         (count, total, orphan)
     }
 
-    /// Verifies a package against its signed [`CatalogueEntry`], stages all blobs in CAS,
-    /// journals the transaction atomically, extracts `bin/` + `data/`, and rolls back
-    /// completely (preserving sibling apps and user files) if any write fails.
+    /// Verifies a package against its signed [`CatalogueEntry`] AND monotonic epoch floors
+    /// (`self.repo_epoch(repo)` and `entry.min_epoch`), stages all blobs in CAS, journals
+    /// the transaction atomically BEFORE mutating live paths, extracts `bin/` + `data/`,
+    /// and rolls back completely if any write fails.
     #[allow(clippy::too_many_arguments)]
     pub fn install_from_catalogue(
         &mut self,
@@ -694,18 +793,24 @@ impl<B: StoreBackend> StoreEngine<B> {
         allow_downgrade: bool,
         keep_previous: bool,
     ) -> Result<TxReceipt, StoreError> {
+        let stored_floor = self.repo_epoch(repo);
+        let min_required = stored_floor.max(entry.min_epoch);
+        if epoch < min_required {
+            return Err(StoreError::Catalogue(CatalogueError::EpochDowngrade {
+                seen: epoch,
+                min_required,
+            }));
+        }
         let (layout, pkg_digest, signer) = verify_package_for_entry(pkg_bytes, entry, trusted_keys)
             .map_err(StoreError::Catalogue)?;
         let icon_digest = match (&entry.icon, icon_bytes) {
-            (Some(asset), Some(bytes)) => {
-                Some((
-                    crate::catalogue::verify_asset_bytes(bytes, asset).map_err(StoreError::Catalogue)?,
-                    bytes,
-                ))
-            }
+            (Some(asset), Some(bytes)) => Some((
+                crate::catalogue::verify_asset_bytes(bytes, asset).map_err(StoreError::Catalogue)?,
+                bytes,
+            )),
             _ => None,
         };
-        self.install_verified_layout(
+        let receipt = self.install_verified_layout(
             repo,
             epoch,
             &layout.manifest,
@@ -717,11 +822,13 @@ impl<B: StoreBackend> StoreEngine<B> {
             &entry.depends,
             allow_downgrade,
             keep_previous,
-        )
+        )?;
+        self.set_repo_epoch(repo, epoch)?;
+        Ok(receipt)
     }
 
-    /// Installs or upgrades a verified `.sexpkg` directly (when already verified against
-    /// trusted keys). Rejects reserved programs, repo takeovers, and downgrades.
+    /// Installs or upgrades a verified `.sexpkg` directly. Rejects reserved programs,
+    /// repo takeovers, and downgrades.
     #[allow(clippy::too_many_arguments)]
     pub fn install_verified_layout(
         &mut self,
@@ -763,13 +870,18 @@ impl<B: StoreBackend> StoreEngine<B> {
             }
         };
 
-        // Extract entry payloads and compute BLAKE3 digests strictly in memory before any write.
+        // Extract entry payloads and compute BLAKE3 digests strictly in memory first.
         let mut bin_bytes: &[u8] = &[];
         let mut bin_digest = Blake3Digest::default();
         let mut data_payloads: Vec<(String, Blake3Digest, &[u8])> = Vec::new();
         for e in entries {
-            let start = e.offset as usize;
-            let end = start + e.size as usize;
+            let start = usize::try_from(e.offset)
+                .map_err(|_| StoreError::Catalogue(CatalogueError::Package(crate::Error::TooLarge)))?;
+            let size = usize::try_from(e.size)
+                .map_err(|_| StoreError::Catalogue(CatalogueError::Package(crate::Error::TooLarge)))?;
+            let end = start
+                .checked_add(size)
+                .ok_or_else(|| StoreError::Catalogue(CatalogueError::Package(crate::Error::Short)))?;
             let slice = pkg_bytes
                 .get(start..end)
                 .ok_or_else(|| StoreError::Catalogue(CatalogueError::Package(crate::Error::Short)))?;
@@ -783,104 +895,68 @@ impl<B: StoreBackend> StoreEngine<B> {
             }
         }
 
-        // Build complete transaction journal and stage blobs in CAS.
-        let tx_id = self.alloc_tx_id();
+        let tx_id = self.alloc_tx_id()?;
+        let bin_path = format!("bin/{program}");
+        let meta_path = Self::meta_path(program);
+        let prev_meta_path = Self::prev_meta_path(program);
+
+        // Pre-compute EVERY target path that will be touched before any live write.
+        let mut touched_paths = alloc::vec![bin_path.clone()];
+        for (rel, _, _) in &data_payloads {
+            touched_paths.push(format!("data/{program}/{rel}"));
+        }
+        let will_write_prev = existing
+            .as_ref()
+            .is_some_and(|old| keep_previous && old.version != manifest.version);
+        if will_write_prev {
+            touched_paths.push(prev_meta_path.clone());
+        }
+        touched_paths.push(meta_path.clone());
+
         let mut wal = JournalRecord {
             tx_id,
             kind,
             state: TxState::Prepared,
             program: program.to_string(),
             name: manifest.name.clone(),
-            touched_paths: Vec::new(),
+            touched_paths,
             backup_files: Vec::new(),
             added_blobs: Vec::new(),
         };
 
-        // Snapshot existing files into CAS as rollback backups (deduplicated against existing CAS!).
-        let bin_path = format!("bin/{program}");
+        // Snapshot ALL existing live + prev files into CAS before persisting WAL.
         let mut dedup_reused = 0usize;
         let mut new_written = 0usize;
-        if let Some(old_meta) = &existing {
-            if let Ok(old_bin) = self.backend.read(&bin_path) {
-                let d = blake3(&old_bin);
-                let cp = Self::cas_path(&d);
-                if !self.backend.exists(&cp) {
-                    self.backend
-                        .write_atomic(&cp, &old_bin)
-                        .map_err(|e| StoreError::Backend(e.to_string()))?;
-                    wal.added_blobs.push(d);
-                    new_written += 1;
+        let prep_res: Result<(), BackendError> = (|| {
+            if let Some(old_meta) = &existing {
+                Self::backup_existing(&mut self.backend, &bin_path, &mut wal, &mut dedup_reused, &mut new_written)?;
+                for rel in old_meta.data_files.keys() {
+                    let dp = format!("data/{program}/{rel}");
+                    Self::backup_existing(&mut self.backend, &dp, &mut wal, &mut dedup_reused, &mut new_written)?;
                 }
-                wal.backup_files.push((bin_path.clone(), d));
+                Self::backup_existing(&mut self.backend, &meta_path, &mut wal, &mut dedup_reused, &mut new_written)?;
+                Self::backup_existing(&mut self.backend, &prev_meta_path, &mut wal, &mut dedup_reused, &mut new_written)?;
             }
-            for rel in old_meta.data_files.keys() {
-                let dp = format!("data/{program}/{rel}");
-                if let Ok(old_data) = self.backend.read(&dp) {
-                    let d = blake3(&old_data);
-                    let cp = Self::cas_path(&d);
-                    if !self.backend.exists(&cp) {
-                        self.backend
-                            .write_atomic(&cp, &old_data)
-                            .map_err(|e| StoreError::Backend(e.to_string()))?;
-                        wal.added_blobs.push(d);
-                        new_written += 1;
-                    }
-                    wal.backup_files.push((dp, d));
-                }
+            Self::stage_cas_if_absent(&mut self.backend, pkg_bytes, &mut wal, &mut dedup_reused, &mut new_written)?;
+            Self::stage_cas_if_absent(&mut self.backend, bin_bytes, &mut wal, &mut dedup_reused, &mut new_written)?;
+            for (_, _, bytes) in &data_payloads {
+                Self::stage_cas_if_absent(&mut self.backend, bytes, &mut wal, &mut dedup_reused, &mut new_written)?;
             }
-            let mp = Self::meta_path(program);
-            if let Ok(old_reg) = self.backend.read(&mp) {
-                let d = blake3(&old_reg);
-                let cp = Self::cas_path(&d);
-                if !self.backend.exists(&cp) {
-                    self.backend
-                        .write_atomic(&cp, &old_reg)
-                        .map_err(|e| StoreError::Backend(e.to_string()))?;
-                    wal.added_blobs.push(d);
-                    new_written += 1;
-                }
-                wal.backup_files.push((mp, d));
-            }
-        }
-
-        // Persist Prepared WAL before touching live store paths.
-        self.write_wal(&wal)?;
-
-        // Stage package archive, bin, data, and optional icon blobs into CAS.
-        let mut stage_blob = |d: Blake3Digest, bytes: &[u8]| -> Result<(), StoreError> {
-            let cp = Self::cas_path(&d);
-            if self.backend.exists(&cp) {
-                dedup_reused += 1;
-                return Ok(());
-            }
-            if let Err(e) = self.backend.write_atomic(&cp, bytes) {
-                return Err(StoreError::Backend(e.to_string()));
-            }
-            wal.added_blobs.push(d);
-            new_written += 1;
-            Ok(())
-        };
-
-        let stage_res: Result<(), StoreError> = (|| {
-            stage_blob(pkg_digest, pkg_bytes)?;
-            stage_blob(bin_digest, bin_bytes)?;
-            for (_, d, bytes) in &data_payloads {
-                stage_blob(*d, bytes)?;
-            }
-            if let Some((icon_d, bytes)) = icon_blob {
-                stage_blob(icon_d, bytes)?;
+            if let Some((_, bytes)) = icon_blob {
+                Self::stage_cas_if_absent(&mut self.backend, bytes, &mut wal, &mut dedup_reused, &mut new_written)?;
             }
             Ok(())
         })();
-        if let Err(e) = stage_res {
-            self.rollback_wal(&wal);
+        if let Err(e) = prep_res {
+            let rolled_back = self.rollback_wal(&wal).is_ok();
             return Err(StoreError::ExtractFailed {
                 tx_id,
                 reason: e.to_string(),
-                rolled_back: true,
+                rolled_back,
             });
         }
-        // Record staged blobs in WAL before materializing bin/data/registry.
+
+        // Persist complete Prepared WAL (backups + added_blobs + touched_paths) BEFORE live writes!
         self.write_wal(&wal)?;
 
         // Build new metadata record.
@@ -905,40 +981,37 @@ impl<B: StoreBackend> StoreEngine<B> {
             epoch,
         };
 
-        // Materialize bin/ + data/ + registry/ atomically; on ANY error roll back completely.
+        // Materialize bin/ + data/ + prev/ + registry/ atomically; roll back on ANY error.
         let apply_res: Result<(), BackendError> = (|| {
-            wal.touched_paths.push(bin_path.clone());
             self.backend.write_atomic(&bin_path, bin_bytes)?;
             for (rel, _, bytes) in &data_payloads {
                 let dp = format!("data/{program}/{rel}");
-                wal.touched_paths.push(dp.clone());
                 self.backend.write_atomic(&dp, bytes)?;
             }
-            if let Some(old_meta) = &existing {
-                if keep_previous && old_meta.version != manifest.version {
-                    let prev_p = Self::prev_meta_path(program);
-                    wal.touched_paths.push(prev_p.clone());
+            if will_write_prev {
+                if let Some(old_meta) = &existing {
                     self.backend
-                        .write_atomic(&prev_p, old_meta.to_text().as_bytes())?;
+                        .write_atomic(&prev_meta_path, old_meta.to_text().as_bytes())?;
                 }
             }
-            let mp = Self::meta_path(program);
-            wal.touched_paths.push(mp.clone());
             self.backend
-                .write_atomic(&mp, new_meta.to_text().as_bytes())?;
+                .write_atomic(&meta_path, new_meta.to_text().as_bytes())?;
             Ok(())
         })();
-
         if let Err(err) = apply_res {
-            self.rollback_wal(&wal);
+            let rolled_back = self.rollback_wal(&wal).is_ok();
             return Err(StoreError::ExtractFailed {
                 tx_id,
                 reason: err.to_string(),
-                rolled_back: true,
+                rolled_back,
             });
         }
 
-        // Remove package-owned data files that were dropped in the new version (never user files).
+        // Commit point: mark WAL Committed BEFORE cleaning dropped files or deleting WAL so a
+        // post-commit crash or WAL-unlink error never rolls back a committed install.
+        wal.state = TxState::Committed;
+        let _ = self.write_wal(&wal);
+
         if let Some(old_meta) = &existing {
             for old_rel in old_meta.data_files.keys() {
                 if !new_meta.data_files.contains_key(old_rel) {
@@ -946,11 +1019,9 @@ impl<B: StoreBackend> StoreEngine<B> {
                 }
             }
             if !keep_previous {
-                let _ = self.backend.remove(&Self::prev_meta_path(program));
+                let _ = self.backend.remove(&prev_meta_path);
             }
         }
-
-        // Clean up active WAL and collect unreferenced CAS blobs (e.g. old version when keep_previous=false).
         let _ = self.backend.remove(&Self::wal_path(tx_id));
         let gc = self.gc_orphans()?;
         Ok(TxReceipt {
@@ -967,7 +1038,8 @@ impl<B: StoreBackend> StoreEngine<B> {
     }
 
     /// Rolls back `program` to its recorded `prev/meta.txt` snapshot (verifying every CAS blob
-    /// against its BLAKE3 digest before swapping).
+    /// against its BLAKE3 digest before swapping, and persisting full backups + touched paths
+    /// before touching any live path).
     pub fn rollback(&mut self, program: &str) -> Result<TxReceipt, StoreError> {
         let cur = self
             .execution_metadata(program)
@@ -983,46 +1055,79 @@ impl<B: StoreBackend> StoreEngine<B> {
             prev_data.push((rel.clone(), self.read_verified_cas(d)?));
         }
 
-        let tx_id = self.alloc_tx_id();
+        let tx_id = self.alloc_tx_id()?;
+        let bin_path = format!("bin/{program}");
+        let meta_path = Self::meta_path(program);
+        let prev_meta_path = Self::prev_meta_path(program);
+
+        let mut touched_paths = alloc::vec![bin_path.clone()];
+        for (rel, _) in &prev_data {
+            touched_paths.push(format!("data/{program}/{rel}"));
+        }
+        touched_paths.push(prev_meta_path.clone());
+        touched_paths.push(meta_path.clone());
+
         let mut wal = JournalRecord {
             tx_id,
             kind: TxKind::Rollback,
             state: TxState::Prepared,
             program: program.to_string(),
             name: prev.name.clone(),
-            touched_paths: Vec::new(),
+            touched_paths,
             backup_files: Vec::new(),
             added_blobs: Vec::new(),
         };
-        let bin_path = format!("bin/{program}");
-        wal.backup_files.push((bin_path.clone(), cur.bin_blake3));
-        for (rel, d) in &cur.data_files {
-            wal.backup_files.push((format!("data/{program}/{rel}"), *d));
+        let mut dedup_reused = 0usize;
+        let mut new_written = 0usize;
+        let prep_res: Result<(), BackendError> = (|| {
+            Self::backup_existing(&mut self.backend, &bin_path, &mut wal, &mut dedup_reused, &mut new_written)?;
+            for rel in cur.data_files.keys() {
+                Self::backup_existing(
+                    &mut self.backend,
+                    &format!("data/{program}/{rel}"),
+                    &mut wal,
+                    &mut dedup_reused,
+                    &mut new_written,
+                )?;
+            }
+            Self::backup_existing(&mut self.backend, &meta_path, &mut wal, &mut dedup_reused, &mut new_written)?;
+            Self::backup_existing(&mut self.backend, &prev_meta_path, &mut wal, &mut dedup_reused, &mut new_written)?;
+            Ok(())
+        })();
+        if let Err(e) = prep_res {
+            let rolled_back = self.rollback_wal(&wal).is_ok();
+            return Err(StoreError::ExtractFailed {
+                tx_id,
+                reason: e.to_string(),
+                rolled_back,
+            });
         }
         self.write_wal(&wal)?;
 
         let apply_res: Result<(), BackendError> = (|| {
-            wal.touched_paths.push(bin_path.clone());
             self.backend.write_atomic(&bin_path, &prev_bin)?;
             for (rel, bytes) in &prev_data {
                 let dp = format!("data/{program}/{rel}");
-                wal.touched_paths.push(dp.clone());
                 self.backend.write_atomic(&dp, bytes)?;
             }
             self.backend
-                .write_atomic(&Self::prev_meta_path(program), cur.to_text().as_bytes())?;
+                .write_atomic(&prev_meta_path, cur.to_text().as_bytes())?;
             self.backend
-                .write_atomic(&Self::meta_path(program), prev.to_text().as_bytes())?;
+                .write_atomic(&meta_path, prev.to_text().as_bytes())?;
             Ok(())
         })();
         if let Err(err) = apply_res {
-            self.rollback_wal(&wal);
+            let rolled_back = self.rollback_wal(&wal).is_ok();
             return Err(StoreError::ExtractFailed {
                 tx_id,
                 reason: err.to_string(),
-                rolled_back: true,
+                rolled_back,
             });
         }
+
+        wal.state = TxState::Committed;
+        let _ = self.write_wal(&wal);
+
         for old_rel in cur.data_files.keys() {
             if !prev.data_files.contains_key(old_rel) {
                 let _ = self.backend.remove(&format!("data/{program}/{old_rel}"));
@@ -1056,62 +1161,74 @@ impl<B: StoreBackend> StoreEngine<B> {
             })
             .ok_or_else(|| StoreError::NotInstalled(name_or_program.to_string()))?;
         let program = meta.program.clone();
-        let tx_id = self.alloc_tx_id();
-        let meta_bytes = meta.to_text().into_bytes();
-        let meta_digest = blake3(&meta_bytes);
-        let meta_cas = Self::cas_path(&meta_digest);
-        if !self.backend.exists(&meta_cas) {
-            self.backend
-                .write_atomic(&meta_cas, &meta_bytes)
-                .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let prev = self.previous_metadata(&program);
+        let bin_path = format!("bin/{program}");
+        let meta_path = Self::meta_path(&program);
+        let prev_meta_path = Self::prev_meta_path(&program);
+
+        let mut touched_paths = alloc::vec![bin_path.clone()];
+        for rel in meta.data_files.keys() {
+            touched_paths.push(format!("data/{program}/{rel}"));
         }
-        let mut backup_files = alloc::vec![
-            (format!("bin/{program}"), meta.bin_blake3),
-            (Self::meta_path(&program), meta_digest),
-        ];
-        for (rel, d) in &meta.data_files {
-            backup_files.push((format!("data/{program}/{rel}"), *d));
-        }
-        let mut added_blobs = alloc::vec![meta_digest];
-        if let Some(prev) = self.previous_metadata(&program) {
-            let prev_bytes = prev.to_text().into_bytes();
-            let prev_digest = blake3(&prev_bytes);
-            let prev_cas = Self::cas_path(&prev_digest);
-            if !self.backend.exists(&prev_cas) {
-                self.backend
-                    .write_atomic(&prev_cas, &prev_bytes)
-                    .map_err(|e| StoreError::Backend(e.to_string()))?;
+        if let Some(ref p) = prev {
+            for rel in p.data_files.keys() {
+                let dp = format!("data/{program}/{rel}");
+                if !touched_paths.contains(&dp) {
+                    touched_paths.push(dp);
+                }
             }
-            backup_files.push((Self::prev_meta_path(&program), prev_digest));
-            added_blobs.push(prev_digest);
+            touched_paths.push(prev_meta_path.clone());
         }
-        let wal = JournalRecord {
+        touched_paths.push(meta_path.clone());
+
+        let tx_id = self.alloc_tx_id()?;
+        let mut wal = JournalRecord {
             tx_id,
             kind: TxKind::Prune,
             state: TxState::Prepared,
             program: program.clone(),
             name: meta.name.clone(),
-            touched_paths: alloc::vec![format!("bin/{program}"), Self::meta_path(&program)],
-            backup_files,
-            added_blobs,
+            touched_paths: touched_paths.clone(),
+            backup_files: Vec::new(),
+            added_blobs: Vec::new(),
         };
+        let mut dedup_reused = 0usize;
+        let mut new_written = 0usize;
+        let prep_res: Result<(), BackendError> = (|| {
+            for p in &touched_paths {
+                Self::backup_existing(&mut self.backend, p, &mut wal, &mut dedup_reused, &mut new_written)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = prep_res {
+            let rolled_back = self.rollback_wal(&wal).is_ok();
+            return Err(StoreError::ExtractFailed {
+                tx_id,
+                reason: e.to_string(),
+                rolled_back,
+            });
+        }
         self.write_wal(&wal)?;
 
-        self.backend
-            .remove(&format!("bin/{program}"))
-            .map_err(|e| StoreError::Backend(e.to_string()))?;
-        for rel in meta.data_files.keys() {
-            let _ = self.backend.remove(&format!("data/{program}/{rel}"));
-        }
-        if let Some(prev) = self.previous_metadata(&program) {
-            for rel in prev.data_files.keys() {
-                let _ = self.backend.remove(&format!("data/{program}/{rel}"));
+        // Remove every package-owned path; roll back from CAS backups if ANY remove fails!
+        let remove_res: Result<(), BackendError> = (|| {
+            for p in &touched_paths {
+                self.backend.remove(p)?;
             }
-            let _ = self.backend.remove(&Self::prev_meta_path(&program));
+            Ok(())
+        })();
+        if let Err(err) = remove_res {
+            let rolled_back = self.rollback_wal(&wal).is_ok();
+            return Err(StoreError::ExtractFailed {
+                tx_id,
+                reason: err.to_string(),
+                rolled_back,
+            });
         }
-        let _ = self.backend.remove(&Self::meta_path(&program));
-        let _ = self.backend.remove(&Self::wal_path(tx_id));
 
+        wal.state = TxState::Committed;
+        let _ = self.write_wal(&wal);
+        let _ = self.backend.remove(&Self::wal_path(tx_id));
         let gc = self.gc_orphans()?;
         Ok(TxReceipt {
             tx_id,
@@ -1120,38 +1237,66 @@ impl<B: StoreBackend> StoreEngine<B> {
             name: meta.name,
             version: meta.version,
             previous_version: None,
-            dedup_blobs_reused: 0,
+            dedup_blobs_reused: dedup_reused,
             new_blobs_written: 0,
             gc,
         })
     }
 
-    /// Scans `journal/` and rolls back any incomplete `Prepared`/`Applied` WAL records.
-    pub fn recover_pending(&mut self) -> Result<usize, StoreError> {
+    /// Scans `journal/` and rolls back any incomplete `Prepared`/`Applied` WAL records,
+    /// cleans up already-`Committed` WAL files without rollback, and skips corrupt WALs
+    /// so remaining valid transactions still recover cleanly.
+    pub fn recover_pending(&mut self) -> Result<RecoveryReport, StoreError> {
         let paths = self
             .backend
             .list_prefix("journal/")
             .map_err(|e| StoreError::Backend(e.to_string()))?;
-        let mut recovered = 0usize;
+        let mut report = RecoveryReport::default();
         for p in paths {
             let Some(stem) = p.strip_prefix("journal/").and_then(|s| s.strip_suffix(".wal")) else {
                 continue;
             };
             let tx_id = stem.parse::<u64>().unwrap_or(0);
-            let bytes = self
-                .backend
-                .read(&p)
-                .map_err(|e| StoreError::Backend(e.to_string()))?;
-            let wal = JournalRecord::decode(tx_id, &bytes)?;
-            if matches!(wal.state, TxState::Prepared | TxState::Applied) {
-                self.rollback_wal(&wal);
-                recovered += 1;
-            } else {
-                let _ = self.backend.remove(&p);
+            let bytes = match self.backend.read(&p) {
+                Ok(b) => b,
+                Err(_) => {
+                    report.corrupt.push(tx_id);
+                    continue;
+                }
+            };
+            let wal = match JournalRecord::decode(tx_id, &bytes) {
+                Ok(w) => w,
+                Err(_) => {
+                    report.corrupt.push(tx_id);
+                    continue;
+                }
+            };
+            if wal.tx_id >= self.next_tx_id {
+                let next = wal.tx_id.saturating_add(1);
+                if self
+                    .backend
+                    .write_atomic(NEXT_TX_PATH, format!("{next}\n").as_bytes())
+                    .is_ok()
+                {
+                    self.next_tx_id = next;
+                }
+            }
+            match wal.state {
+                TxState::Prepared | TxState::Applied => match self.rollback_wal(&wal) {
+                    Ok(()) => report.recovered += 1,
+                    Err(e) => report.failed_rollbacks.push((wal.tx_id, e.to_string())),
+                },
+                TxState::Committed | TxState::RolledBack => {
+                    if self.backend.remove(&p).is_ok() {
+                        report.cleaned_committed += 1;
+                    }
+                }
             }
         }
-        let _ = self.gc_orphans()?;
-        Ok(recovered)
+        if report.failed_rollbacks.is_empty() {
+            let _ = self.gc_orphans()?;
+        }
+        Ok(report)
     }
 
     fn read_verified_cas(&self, digest: &Blake3Digest) -> Result<Vec<u8>, StoreError> {
@@ -1172,25 +1317,26 @@ impl<B: StoreBackend> StoreEngine<B> {
             .map_err(|e| StoreError::Backend(e.to_string()))
     }
 
-    fn rollback_wal(&mut self, wal: &JournalRecord) {
-        // Restore overwritten files from CAS backups first.
+    /// Restores all backed-up files from CAS (verifying BLAKE3 digests), removes
+    /// touched paths that had no backup, and deletes the WAL + runs orphan GC ONLY
+    /// when every restore and removal succeeded.
+    fn rollback_wal(&mut self, wal: &JournalRecord) -> Result<(), BackendError> {
         let mut restored = BTreeSet::new();
         for (path, digest) in &wal.backup_files {
-            if let Ok(bytes) = self.backend.read(&Self::cas_path(digest)) {
-                if blake3(&bytes) == *digest {
-                    let _ = self.backend.write_atomic(path, &bytes);
-                    restored.insert(path.as_str());
-                }
+            let bytes = self.backend.read(&Self::cas_path(digest))?;
+            if blake3(&bytes) != *digest {
+                return Err(BackendError::Io(format!("CAS backup digest mismatch for {path}")));
             }
+            self.backend.write_atomic(path, &bytes)?;
+            restored.insert(path.as_str());
         }
-        // Remove newly created files that had no backup.
         for path in &wal.touched_paths {
             if !restored.contains(path.as_str()) {
-                let _ = self.backend.remove(path);
+                self.backend.remove(path)?;
             }
         }
-        // Remove WAL and reclaim any newly staged CAS blobs not referenced by live records.
-        let _ = self.backend.remove(&Self::wal_path(wal.tx_id));
+        self.backend.remove(&Self::wal_path(wal.tx_id))?;
         let _ = self.gc_orphans();
+        Ok(())
     }
 }

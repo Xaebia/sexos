@@ -140,18 +140,37 @@ fn generate_icon_png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
     png
 }
 
+fn read_no_symlink(p: &Path) -> Vec<u8> {
+    let meta = fs::symlink_metadata(p).unwrap_or_else(|e| die(&format!("{}: {e}", p.display())));
+    if meta.file_type().is_symlink() {
+        die(&format!("{}: symlinks are refused", p.display()));
+    }
+    fs::read(p).unwrap_or_else(|e| die(&format!("{}: {e}", p.display())))
+}
+
+/// Validates and converts a package version string into a Cargo `X.Y.Z` SemVer string.
+fn cargo_semver(ver: &str) -> Result<String, &'static str> {
+    let parsed = sex_pkg::Version::parse(ver)
+        .ok_or("invalid --version (expected dotted numbers like 1.0 or 1.2.3)")?;
+    let parts = ver.split('.').count();
+    if parts > 3 {
+        return Err("Cargo scaffold version must have at most 3 components (X.Y.Z)");
+    }
+    Ok(format!("{}.{}.{}", parsed.0[0], parsed.0[1], parsed.0[2]))
+}
+
 /// The store page fields for one package, from `DIR/NAME.store` if there is one.
 fn page(dir: &Path, item: &mut index::Item) {
     let side = dir.join(format!("{}.store", item.name));
     let Ok(text) = fs::read_to_string(&side) else { return };
     let asset = |file: &str| {
-        let bytes = read(&dir.join(file).to_string_lossy());
         if !sex_pkg::valid_rel(file) || !index::is_picture(file) {
             die(&format!(
                 "{}: {file} is not a picture path inside the store folder",
                 side.display()
             ));
         }
+        let bytes = read_no_symlink(&dir.join(file));
         index::Asset { file: file.into(), sha256: Sha256::digest(&bytes).into() }
     };
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
@@ -196,7 +215,13 @@ fn enrich_catalogue_entry(dir: &Path, entry: &mut CatalogueEntry) {
                     .collect();
             }
             "icon" => {
-                let bytes = read(&dir.join(v).to_string_lossy());
+                if !sex_pkg::valid_rel(v) || !index::is_picture(v) {
+                    die(&format!(
+                        "{}: {v} is not a safe picture path inside the store folder",
+                        side.display()
+                    ));
+                }
+                let bytes = read_no_symlink(&dir.join(v));
                 entry.icon = Some(
                     CatalogueAsset::from_bytes(v, &bytes)
                         .unwrap_or_else(|e| die(e.why())),
@@ -220,15 +245,20 @@ fn collect_data_files(dir: &Path, base: &Path, out: &mut Vec<(String, Vec<u8>)>)
         .collect();
     entries.sort();
     for p in entries {
-        if p.is_dir() {
+        let meta = fs::symlink_metadata(&p)
+            .unwrap_or_else(|e| die(&format!("{}: {e}", p.display())));
+        if meta.file_type().is_symlink() {
+            die(&format!("{}: symlinks are refused in data/", p.display()));
+        }
+        if meta.is_dir() {
             collect_data_files(&p, base, out);
-        } else if p.is_file() {
+        } else if meta.is_file() {
             let rel = p
                 .strip_prefix(base)
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            out.push((format!("data/{rel}"), read(&p.to_string_lossy())));
+            out.push((format!("data/{rel}"), read_no_symlink(&p)));
         }
     }
 }
@@ -267,9 +297,7 @@ fn cmd_scaffold(args: &[&str]) {
             other => die(&format!("unknown scaffold flag: {other}")),
         }
     }
-    if sex_pkg::Version::parse(&version).is_none() {
-        die("invalid --version (expected dotted numbers like 1.0 or 1.2.3)");
-    }
+    let semver = cargo_semver(&version).unwrap_or_else(|e| die(e));
 
     fs::create_dir_all(dir.join("src")).unwrap_or_else(|e| die(&e.to_string()));
     fs::create_dir_all(dir.join("data")).unwrap_or_else(|e| die(&e.to_string()));
@@ -290,7 +318,7 @@ fn cmd_scaffold(args: &[&str]) {
         .unwrap_or_else(|e| die(&e.to_string()));
 
     let cargo_toml = format!(
-        "[package]\nname = \"{name}\"\nversion = \"{version}.0\"\nedition = \"2021\"\nlicense = \"GPL-3.0-only\"\n\n[workspace]\n"
+        "[package]\nname = \"{name}\"\nversion = \"{semver}\"\nedition = \"2021\"\nlicense = \"GPL-3.0-only\"\n\n[workspace]\n"
     );
     fs::write(dir.join("Cargo.toml"), cargo_toml).unwrap_or_else(|e| die(&e.to_string()));
 
@@ -480,11 +508,11 @@ fn cmd_graft(args: &[&str]) {
     let entry = manifest
         .get(name)
         .unwrap_or_else(|| die(&format!("package '{name}' not found in catalogue")));
-    let pkg_bytes = read(&cat_dir.join(&entry.file).to_string_lossy());
+    let pkg_bytes = read_no_symlink(&cat_dir.join(&entry.file));
     let icon_bytes = entry
         .icon
         .as_ref()
-        .map(|a| read(&cat_dir.join(&a.file).to_string_lossy()));
+        .map(|a| read_no_symlink(&cat_dir.join(&a.file)));
     let receipt = engine
         .install_from_catalogue(
             &manifest.repo,
@@ -641,8 +669,18 @@ fn main() {
         }
         ["recover", store] => {
             let mut engine = open_engine(store);
-            let n = engine.recover_pending().unwrap_or_else(|e| die(&e.to_string()));
-            println!("recovered={} orphan_bytes={}", n, engine.cas_usage().2);
+            let r = engine.recover_pending().unwrap_or_else(|e| die(&e.to_string()));
+            println!(
+                "recovered={} cleaned_committed={} corrupt={} failed={} orphan_bytes={}",
+                r.recovered,
+                r.cleaned_committed,
+                r.corrupt.len(),
+                r.failed_rollbacks.len(),
+                engine.cas_usage().2
+            );
+            if !r.corrupt.is_empty() || !r.failed_rollbacks.is_empty() {
+                exit(1);
+            }
         }
         ["gc", store] => {
             let mut engine = open_engine(store);
@@ -655,5 +693,19 @@ fn main() {
         _ => die(
             "usage: sexpkg (build|public|verify|index|scaffold|pack-dir|catalogue|catalogue-verify|trust-add|graft|status|rollback|prune|recover|gc) ...",
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cargo_semver;
+
+    #[test]
+    fn cargo_semver_handles_short_and_three_part_versions() {
+        assert_eq!(cargo_semver("1").unwrap(), "1.0.0");
+        assert_eq!(cargo_semver("1.2").unwrap(), "1.2.0");
+        assert_eq!(cargo_semver("1.2.3").unwrap(), "1.2.3");
+        assert!(cargo_semver("1.2.3.4").is_err());
+        assert!(cargo_semver("1.x").is_err());
     }
 }
