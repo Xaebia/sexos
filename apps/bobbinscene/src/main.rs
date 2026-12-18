@@ -237,9 +237,11 @@ pub extern "C" fn _start() -> ! {
         );
         write_bytes(loan_cpu, VB_AT, vbytes);
         write_u32s(loan_cpu, IB_AT, &scene.indices);
+        let vs_prog = shaders.vertex.program_bytes_with_sph();
+        let fs_prog = shaders.fragment.program_bytes_with_sph();
         write_bytes(loan_cpu, PROG_CULL_AT, &shaders.cull.bytes);
-        write_bytes(loan_cpu, PROG_VS_AT, &shaders.vertex.bytes);
-        write_bytes(loan_cpu, PROG_FS_AT, &shaders.fragment.bytes);
+        write_bytes(loan_cpu, PROG_VS_AT, &vs_prog);
+        write_bytes(loan_cpu, PROG_FS_AT, &fs_prog);
         write_bytes(loan_cpu, PROG_POST_AT, &shaders.post.bytes);
 
         let mut meta = vec![0u32; scene.draws.len() * 8];

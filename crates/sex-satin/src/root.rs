@@ -68,14 +68,39 @@ impl Root {
         self.0[abi::DRAW_ID as usize / 4] = draw_id;
     }
 
+    pub fn set_ext_table(&mut self, address: u64) -> Result<(), Error> {
+        if address % 16 != 0 {
+            return Err(Error::Align);
+        }
+        let o = abi::EXT_PTR as usize / 4;
+        self.0[o] = address as u32;
+        self.0[o + 1] = (address >> 32) as u32;
+        Ok(())
+    }
+}
+
+/// Secondary root extension table pointed to by `abi::EXT_PTR` (`0x0a0`) in `Root`,
+/// preserving Satin's fixed `0x280`-byte primary root CB0 while supplying multi-set
+/// descriptor pointers and sampled/storage image descriptors.
+pub const EXT_WORDS: usize = abi::ext::EXT_SIZE as usize / 4;
+
+pub struct ExtRoot(pub [u32; EXT_WORDS]);
+
+impl Default for ExtRoot {
+    fn default() -> Self {
+        ExtRoot([0; EXT_WORDS])
+    }
+}
+
+impl ExtRoot {
     pub fn set_descriptor_set(&mut self, set: u32, address: u64) -> Result<(), Error> {
-        if set == 0 || set > abi::MAX_SETS {
+        if set == 0 || set > abi::ext::MAX_SETS {
             return Err(Error::Binding);
         }
         if address % 16 != 0 {
             return Err(Error::Align);
         }
-        let o = (abi::SETS as usize + 8 * (set as usize - 1)) / 4;
+        let o = (abi::ext::SETS as usize + 8 * (set as usize - 1)) / 4;
         self.0[o] = address as u32;
         self.0[o + 1] = (address >> 32) as u32;
         Ok(())
@@ -90,13 +115,13 @@ impl Root {
         pitch: u32,
         format: u8,
     ) -> Result<(), Error> {
-        if slot >= abi::MAX_IMAGES {
+        if slot >= abi::ext::MAX_IMAGES {
             return Err(Error::Binding);
         }
         if address % 16 != 0 || pitch > 0x00ff_ffff {
             return Err(Error::Align);
         }
-        let o = (abi::IMAGES as usize + 16 * slot as usize) / 4;
+        let o = (abi::ext::IMAGES as usize + 16 * slot as usize) / 4;
         self.0[o] = address as u32;
         self.0[o + 1] = (address >> 32) as u32;
         self.0[o + 2] = (width as u32) | ((height as u32) << 16);

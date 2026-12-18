@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later OR MIT
-//! SPIR-V compute shaders to Ampere instructions.
+//! SPIR-V (Khronos SPIR-V v1.6) compute and graphics shaders to Ampere (`sm_86`)
+//! SASS machine code.
+//!
+//! Named sources:
+//! - Khronos SPIR-V v1.6 specification & GLSL.std.450 extended instruction set
+//! - Mesa 25.0.3 NAK (`src/nouveau/compiler/nak`, MIT License) for SM86 lowering patterns
+//! - NVIDIA `open-gpu-doc` commit `9fdf5c4062007929d9f4e6cbad9c9771fe61b880`
+//!   (`clc797sph.h`, MIT License) for the `0x50`/`0x80`-byte Ampere 3D SPH header
+//! - NVIDIA `nvidia-cuda-nvdisasm` oracle (`scripts/satin_host_gate.sh`).
 //!
 //! One entry point (calls inlined). `if` blocks run as predicated code (`if (...)
 //! return;` as an early `EXIT`); structured loops are real branches, each wrapped in a
@@ -18,6 +26,7 @@ use alloc::vec::Vec;
 use crate::abi;
 use crate::sched;
 use crate::sm86::{self, AtomicOp, AtomicTy, Cmp, Ctl, Instr, Mem, Mufu, OpR, ReduxOp, ShflMode, SrcR, VoteMode};
+use crate::sph::{Sph, SPH_BYTES};
 use crate::spirv::{
     builtin, deco, op, storage, Error, Module, EXEC_MODEL_FRAGMENT, EXEC_MODEL_GL_COMPUTE,
     EXEC_MODEL_VERTEX, EXEC_MODE_LOCAL_SIZE, GLSL_CEIL, GLSL_COS, GLSL_CROSS, GLSL_DISTANCE,
@@ -143,6 +152,24 @@ pub struct Kernel {
     /// Bitmasks of graphics `Location` inputs and outputs (`0..32`).
     pub input_locations: u32,
     pub output_locations: u32,
+    /// Ampere 128-byte (`0x80`) 3D Shader Program Header (`NVC797_SPHV4T1`/`T2`,
+    /// whose first `0x50` bytes hold the core SPH fields); zeroed for compute.
+    pub sph: Sph,
+}
+
+impl Kernel {
+    /// Returns graphics program upload bytes: 128-byte SPH (`0x50` core + `0x30`
+    /// V4 alignment/VMAP tail) followed immediately by SM86 SASS (`Compute` returns
+    /// raw SASS bytes unchanged).
+    pub fn program_bytes_with_sph(&self) -> Vec<u8> {
+        if self.stage == ShaderStage::Compute {
+            return self.bytes.clone();
+        }
+        let mut out = Vec::with_capacity(SPH_BYTES + self.bytes.len());
+        out.extend_from_slice(&self.sph.to_bytes());
+        out.extend_from_slice(&self.bytes);
+        out
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -203,8 +230,15 @@ struct Lower {
     local_bytes: u32,
     /// Graphics stage output variables (location, base_attr, components) -> VRegs.
     stage_outs: Vec<(u32, u32, Vec<VReg>)>,
+    /// Bitmasks and SPH metadata for graphics shaders.
     input_locations: u32,
     output_locations: u32,
+    uses_vertex_id: bool,
+    uses_instance_id: bool,
+    uses_frag_coord: bool,
+    writes_position: bool,
+    writes_depth: bool,
+    uses_kill: bool,
     depth: u32,
     /// Workgroup (shared) arrays: id -> byte offset; and the bytes used.
     shared: BTreeMap<u32, u32>,
@@ -665,16 +699,19 @@ impl Lower {
             }
             builtin::SUBGROUP_SIZE => return Ok(Val::K(32)),
             builtin::VERTEX_INDEX => {
+                self.uses_vertex_id = true;
                 let d = (self.val(1), 0);
                 self.emit(OpR::Ald { d, attr: 0x70 });
                 d
             }
             builtin::INSTANCE_INDEX => {
+                self.uses_instance_id = true;
                 let d = (self.val(1), 0);
                 self.emit(OpR::Ald { d, attr: 0x74 });
                 d
             }
             builtin::FRAG_COORD => {
+                self.uses_frag_coord = true;
                 let d = (self.val(1), 0);
                 self.emit(OpR::Ipa { d, attr: 0x70 + 4 * comp as u16, w: VRZ, flat: true });
                 d
@@ -710,10 +747,16 @@ impl Lower {
             return Err(Error::Shape("buffer member offset of 8 MiB or more"));
         }
         if set > 0 {
-            // Load set descriptor table base from c[0x0][abi::SETS + 8*(set-1)], then LDG.E.64 at binding*16.
-            let set_cb = abi::SETS + 8 * (set - 1) as u16;
+            // Load extended descriptor table pointer from c[0x0][abi::EXT_PTR], then set table + binding*16.
+            let ext_tbl = self.val(2);
+            self.emit(OpR::ImadWideCb { d: (ext_tbl, 0), a: VRZ, b: VRZ, off: abi::EXT_PTR, signed: false });
             let tbl = self.val(2);
-            self.emit(OpR::ImadWideCb { d: (tbl, 0), a: VRZ, b: VRZ, off: set_cb, signed: false });
+            self.emit(OpR::Ldg {
+                d: (tbl, 0),
+                addr: (ext_tbl, 0),
+                off: (abi::ext::SETS + 8 * (set - 1) as u16) as i32,
+                mem: Mem::B64,
+            });
             let base = self.val(2);
             self.emit(OpR::Ldg { d: (base, 0), addr: (tbl, 0), off: (binding * 16) as i32, mem: Mem::B64 });
             match index {
@@ -1416,6 +1459,12 @@ pub fn compile_stage(words: &[u32], want_stage: Option<ShaderStage>) -> Result<K
         stage_outs: Vec::new(),
         input_locations: 0,
         output_locations: 0,
+        uses_vertex_id: false,
+        uses_instance_id: false,
+        uses_frag_coord: false,
+        writes_position: false,
+        writes_depth: false,
+        uses_kill: false,
         depth: 0,
         known: BTreeMap::new(),
         signed_zeros: false,
@@ -1425,11 +1474,144 @@ pub fn compile_stage(words: &[u32], want_stage: Option<ShaderStage>) -> Result<K
         addr_cache: BTreeMap::new(),
         val_types: BTreeMap::new(),
     };
+    let funcs = parse_module_decls(&m, &mut l, entry)?;
+    let mut bindings = bind_module_vars(&mut l)?;
+
+    // Pass 2: the entry function's body, with calls inlined.
+    let (_, body) = funcs.get(&entry.unwrap_or(0)).ok_or(Error::NoComputeEntry)?;
+    run_body(&mut l, &funcs, body, false)?;
+    // Fragment outputs are pinned to R0..R3 (loc 0), R4..R7 (loc 1), etc. right before EXIT.
+    let mut frag_pins: Vec<(VReg, u8)> = Vec::new();
+    let mut frag_roots: Vec<VReg> = Vec::new();
+    if l.stage == ShaderStage::Fragment && !l.stage_outs.is_empty() {
+        let frag_exit_lbl = l.synth_label();
+        let has_early_exit = l.code.iter().any(|vi| matches!(vi.op, OpR::Exit));
+        if has_early_exit {
+            for vi in l.code.iter_mut() {
+                if matches!(vi.op, OpR::Exit) {
+                    vi.op = OpR::Bra { rel: 0 };
+                    vi.target = Some(frag_exit_lbl);
+                }
+            }
+        }
+        l.label_at.insert(frag_exit_lbl, l.code.len());
+        for (loc, attr, regs) in &l.stage_outs {
+            for (c, &r) in regs.iter().enumerate() {
+                let phys_r = if *attr == 0x7c { 16 } else { (*loc as u8).min(3) * 4 + c as u8 };
+                frag_pins.push((r, phys_r));
+                frag_roots.push(r);
+            }
+        }
+    }
+    l.code.push(VInstr { pred: None, op: OpR::Exit, target: None });
+
+    // Twice: copies propagated away show more work to be the same.
+    for _ in 0..2 {
+        common_subexpressions(&mut l.code, l.widths.len(), &l.label_at, &mut l.precise, &frag_roots);
+        copy_propagate(&mut l.code, l.widths.len(), &l.label_at, &l.loops, &frag_roots);
+    }
+    fuse(&mut l.code, l.widths.len(), &l.label_at, &l.precise);
+    copy_propagate(&mut l.code, l.widths.len(), &l.label_at, &l.loops, &frag_roots);
+    coalesce_moves(&mut l.code, l.widths.len(), &l.label_at);
+    dead_code(&mut l.code, l.widths.len(), &l.label_at, &frag_roots);
+    vector_loads(&mut l);
+
+    let threads: u32 = l.local.iter().product();
+    let mut tried = Vec::new();
+    for (predicated, arms) in [(true, true), (false, true), (true, false), (false, false)] {
+        let (mut code, mut label_at, mut loops) = (l.code.clone(), l.label_at.clone(), l.loops.clone());
+        let mut widths = l.widths.clone();
+        hoist_invariants(&mut code, widths.len(), &mut label_at, &mut loops, predicated);
+        common_subexpressions(&mut code, widths.len(), &label_at, &mut l.precise.clone(), &frag_roots);
+        dead_code(&mut code, widths.len(), &label_at, &frag_roots);
+        reorder_virtual(&mut code, &label_at, arms);
+        let (out, regs, spill_bytes) =
+            allocate_with_spill(&mut code, &mut widths, &mut label_at, &mut loops, l.local_bytes, &frag_pins)?;
+        tried.push((resident_warps(regs, threads, l.shared_bytes), code, label_at, out, regs, spill_bytes));
+    }
+    let enough = tried.iter().map(|t| t.0).max().unwrap_or(0).min(MIN_RESIDENT_WARPS);
+    let pick = tried.iter().position(|t| t.0 >= enough).unwrap_or(0);
+    let (_, vcode, label_at, mut code, regs, spill_bytes) = tried.swap_remove(pick);
+    l.code = vcode;
+    l.label_at = label_at;
+    let total_local_bytes = l.local_bytes + spill_bytes;
+    let keep: Vec<bool> = l
+        .code
+        .iter()
+        .zip(&code)
+        .map(|(vi, ins)| !matches!(vi.op, OpR::Nop) && !matches!(ins.op, OpR::Mov { d, s: SrcR::Reg(s) } if d == s))
+        .collect();
+    let mut new_at = Vec::with_capacity(keep.len() + 1);
+    let mut kept = 0usize;
+    for &k in &keep {
+        new_at.push(kept);
+        kept += k as usize;
+    }
+    new_at.push(kept);
+    for (i, vi) in l.code.iter().enumerate() {
+        if let Some(t) = vi.target {
+            let at = new_at[*l.label_at.get(&t).ok_or(Error::BadId(t))?];
+            let rel = (at as i64 - (new_at[i] as i64 + 1)) * 16;
+            code[i].op = match code[i].op {
+                OpR::Bra { .. } => OpR::Bra { rel },
+                OpR::Bssy { b, .. } => OpR::Bssy { b, rel },
+                other => other,
+            };
+        }
+    }
+    let code: Vec<Instr> = code.into_iter().zip(&keep).filter(|(_, &k)| k).map(|(c, _)| c).collect();
+    let does_global_store = l.code.iter().any(|vi| matches!(vi.op, OpR::Stg { .. } | OpR::Atomg { .. } | OpR::Sust { .. }));
+    let code = schedule(code);
+    let bytes = sm86::assemble(&code);
+    bindings.sort_unstable();
+    l.set_bindings.sort_unstable();
+    l.set_bindings.dedup();
+    let sph = match l.stage {
+        ShaderStage::Compute => Sph::default(),
+        ShaderStage::Vertex => Sph::vertex(
+            total_local_bytes,
+            l.input_locations.count_ones(),
+            l.output_locations.count_ones(),
+            l.uses_vertex_id,
+            l.uses_instance_id,
+            l.writes_position,
+            does_global_store,
+        ),
+        ShaderStage::Fragment => Sph::fragment(
+            total_local_bytes,
+            l.input_locations.count_ones(),
+            l.output_locations.count_ones(),
+            l.uses_frag_coord,
+            l.writes_depth,
+            l.uses_kill,
+            does_global_store,
+        ),
+    };
+    Ok(Kernel {
+        code,
+        bytes,
+        stage: l.stage,
+        regs,
+        local_size: l.local,
+        bindings,
+        set_bindings: l.set_bindings,
+        image_bindings: l.image_bindings,
+        push_bytes: l.push_bytes,
+        shared_bytes: l.shared_bytes,
+        local_bytes: total_local_bytes,
+        barriers: l.barriers,
+        input_locations: l.input_locations,
+        output_locations: l.output_locations,
+        sph,
+    })
+}
+
+#[inline(never)]
+fn parse_module_decls(m: &Module<'_>, l: &mut Lower, entry: Option<u32>) -> Result<Funcs, Error> {
     let mut in_fn = false;
     let mut funcs: Funcs = BTreeMap::new();
     let mut cur = 0u32;
 
-    // Pass 1: everything outside the function body.
     for i in m.insts() {
         let a = i.args;
         let arg = |n: usize| a.get(n).copied().ok_or(Error::Truncated);
@@ -1582,8 +1764,11 @@ pub fn compile_stage(words: &[u32], want_stage: Option<ShaderStage>) -> Result<K
             _ => {}
         }
     }
+    Ok(funcs)
+}
 
-    // Variables become pointer values; buffer base addresses load once up front.
+#[inline(never)]
+fn bind_module_vars(l: &mut Lower) -> Result<Vec<u32>, Error> {
     let mut bindings = Vec::new();
     let vars: Vec<(u32, (u32, u32))> = l.vars.iter().map(|(k, v)| (*k, *v)).collect();
     for (id, (pointee, class)) in vars {
@@ -1599,7 +1784,7 @@ pub fn compile_stage(words: &[u32], want_stage: Option<ShaderStage>) -> Result<K
                     l.bases.insert(binding, abi::BUFFERS + 8 * binding as u16);
                     bindings.push(binding);
                 } else {
-                    if set > abi::MAX_SETS {
+                    if set > abi::ext::MAX_SETS {
                         return Err(Error::Shape("descriptor set above 8"));
                     }
                     l.set_bindings.push((set, binding));
@@ -1619,7 +1804,7 @@ pub fn compile_stage(words: &[u32], want_stage: Option<ShaderStage>) -> Result<K
                             l.image_bindings.push((set, binding));
                             next
                         });
-                        if slot as u32 >= abi::MAX_IMAGES {
+                        if slot as u32 >= abi::ext::MAX_IMAGES {
                             return Err(Error::Shape("more than 16 image bindings"));
                         }
                         l.var_images.insert(id, (slot, pointee));
@@ -1653,9 +1838,15 @@ pub fn compile_stage(words: &[u32], want_stage: Option<ShaderStage>) -> Result<K
             storage::OUTPUT => {
                 let (attr, loc) = if let Some(kind) = d.and_then(|d| d.builtin) {
                     match kind {
-                        builtin::POSITION => (0x70, 0),
+                        builtin::POSITION => {
+                            l.writes_position = true;
+                            (0x70, 0)
+                        }
                         builtin::POINT_SIZE => (0x6c, 0),
-                        builtin::FRAG_DEPTH => (0x7c, 31),
+                        builtin::FRAG_DEPTH => {
+                            l.writes_depth = true;
+                            (0x7c, 31)
+                        }
                         _ => return Err(Error::Shape("unsupported output built-in")),
                     }
                 } else if let Some(loc) = d.and_then(|d| d.location) {
@@ -1694,116 +1885,13 @@ pub fn compile_stage(words: &[u32], want_stage: Option<ShaderStage>) -> Result<K
             _ => return Err(Error::Shape("unsupported variable storage class")),
         }
     }
-
-    // Pass 2: the entry function's body, with calls inlined.
-    let (_, body) = funcs.get(&entry.unwrap_or(0)).ok_or(Error::NoComputeEntry)?;
-    run_body(&mut l, &funcs, body, false)?;
-    // Fragment outputs are pinned to R0..R3 (loc 0), R4..R7 (loc 1), etc. right before EXIT.
-    let mut frag_pins: Vec<(VReg, u8)> = Vec::new();
-    let mut frag_roots: Vec<VReg> = Vec::new();
-    if l.stage == ShaderStage::Fragment && !l.stage_outs.is_empty() {
-        let frag_exit_lbl = l.synth_label();
-        let has_early_exit = l.code.iter().any(|vi| matches!(vi.op, OpR::Exit));
-        if has_early_exit {
-            for vi in l.code.iter_mut() {
-                if matches!(vi.op, OpR::Exit) {
-                    vi.op = OpR::Bra { rel: 0 };
-                    vi.target = Some(frag_exit_lbl);
-                }
-            }
-        }
-        l.label_at.insert(frag_exit_lbl, l.code.len());
-        for (loc, attr, regs) in &l.stage_outs {
-            for (c, &r) in regs.iter().enumerate() {
-                let phys_r = if *attr == 0x7c { 16 } else { (*loc as u8).min(3) * 4 + c as u8 };
-                frag_pins.push((r, phys_r));
-                frag_roots.push(r);
-            }
-        }
-    }
-    l.code.push(VInstr { pred: None, op: OpR::Exit, target: None });
-
-    // Twice: copies propagated away show more work to be the same.
-    for _ in 0..2 {
-        common_subexpressions(&mut l.code, l.widths.len(), &l.label_at, &mut l.precise, &frag_roots);
-        copy_propagate(&mut l.code, l.widths.len(), &l.label_at, &l.loops, &frag_roots);
-    }
-    fuse(&mut l.code, l.widths.len(), &l.label_at, &l.precise);
-    copy_propagate(&mut l.code, l.widths.len(), &l.label_at, &l.loops, &frag_roots);
-    coalesce_moves(&mut l.code, l.widths.len(), &l.label_at);
-    dead_code(&mut l.code, l.widths.len(), &l.label_at, &frag_roots);
-    vector_loads(&mut l);
-
-    let threads: u32 = l.local.iter().product();
-    let mut tried = Vec::new();
-    for (predicated, arms) in [(true, true), (false, true), (true, false), (false, false)] {
-        let (mut code, mut label_at, mut loops) = (l.code.clone(), l.label_at.clone(), l.loops.clone());
-        let mut widths = l.widths.clone();
-        hoist_invariants(&mut code, widths.len(), &mut label_at, &mut loops, predicated);
-        common_subexpressions(&mut code, widths.len(), &label_at, &mut l.precise.clone(), &frag_roots);
-        dead_code(&mut code, widths.len(), &label_at, &frag_roots);
-        reorder_virtual(&mut code, &label_at, arms);
-        let (out, regs, spill_bytes) =
-            allocate_with_spill(&mut code, &mut widths, &mut label_at, &mut loops, l.local_bytes, &frag_pins)?;
-        tried.push((resident_warps(regs, threads, l.shared_bytes), code, label_at, out, regs, spill_bytes));
-    }
-    let enough = tried.iter().map(|t| t.0).max().unwrap_or(0).min(MIN_RESIDENT_WARPS);
-    let pick = tried.iter().position(|t| t.0 >= enough).unwrap_or(0);
-    let (_, vcode, label_at, mut code, regs, spill_bytes) = tried.swap_remove(pick);
-    l.code = vcode;
-    l.label_at = label_at;
-    let total_local_bytes = l.local_bytes + spill_bytes;
-    let keep: Vec<bool> = l
-        .code
-        .iter()
-        .zip(&code)
-        .map(|(vi, ins)| !matches!(vi.op, OpR::Nop) && !matches!(ins.op, OpR::Mov { d, s: SrcR::Reg(s) } if d == s))
-        .collect();
-    let mut new_at = Vec::with_capacity(keep.len() + 1);
-    let mut kept = 0usize;
-    for &k in &keep {
-        new_at.push(kept);
-        kept += k as usize;
-    }
-    new_at.push(kept);
-    for (i, vi) in l.code.iter().enumerate() {
-        if let Some(t) = vi.target {
-            let at = new_at[*l.label_at.get(&t).ok_or(Error::BadId(t))?];
-            let rel = (at as i64 - (new_at[i] as i64 + 1)) * 16;
-            code[i].op = match code[i].op {
-                OpR::Bra { .. } => OpR::Bra { rel },
-                OpR::Bssy { b, .. } => OpR::Bssy { b, rel },
-                other => other,
-            };
-        }
-    }
-    let code: Vec<Instr> = code.into_iter().zip(&keep).filter(|(_, &k)| k).map(|(c, _)| c).collect();
-    let code = schedule(code);
-    let bytes = sm86::assemble(&code);
-    bindings.sort_unstable();
-    l.set_bindings.sort_unstable();
-    l.set_bindings.dedup();
-    Ok(Kernel {
-        code,
-        bytes,
-        stage: l.stage,
-        regs,
-        local_size: l.local,
-        bindings,
-        set_bindings: l.set_bindings,
-        image_bindings: l.image_bindings,
-        push_bytes: l.push_bytes,
-        shared_bytes: l.shared_bytes,
-        local_bytes: total_local_bytes,
-        barriers: l.barriers,
-        input_locations: l.input_locations,
-        output_locations: l.output_locations,
-    })
+    Ok(bindings)
 }
 
 /// Four 32-bit loads of neighbouring words, 16-byte aligned, from one address under
 /// one predicate in one block with no store between: one LDG.E.128 into four
 /// consecutive registers, whose readers then read those.
+#[inline(never)]
 fn vector_loads(l: &mut Lower) {
     let labels: BTreeSet<usize> = l.label_at.values().copied().collect();
     let (defs, _, wide) = def_counts(&l.code, l.widths.len());
@@ -2708,6 +2796,7 @@ fn emit_floor_f32(l: &mut Lower, x: VReg) -> VReg {
 }
 
 /// Lowers one function body. `callee` bodies are inlined at their call.
+#[inline(never)]
 fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool) -> Result<Option<Val>, Error> {
     let order: Vec<u32> = body.iter().filter(|(o, _)| *o == op::LABEL).filter_map(|(_, a)| a.first().copied()).collect();
     let mut headers: BTreeMap<u32, (u32, u32)> = BTreeMap::new(); // loop_hdr -> (merge, continue)
@@ -2774,49 +2863,139 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
         }
     }
 
-    #[derive(Clone, Copy)]
-    enum OpenBarrier {
-        Loop { merge: u32, b: u8, start: usize },
-        Sel { merge: u32, b: u8 },
-    }
-    let mut open: Vec<OpenBarrier> = Vec::new();
-    let mut pred_merges: Vec<u32> = Vec::new();
-    let mut pending_branched_merge: Option<u32> = None;
-    let mut block = 0usize;
-    let mut cur_blk_lbl = order.first().copied().unwrap_or(0);
-    let mut first_label = true;
+    let mut state = BodyState {
+        open: Vec::new(),
+        pred_merges: Vec::new(),
+        pending_branched_merge: None,
+        block: 0,
+        cur_blk_lbl: order.first().copied().unwrap_or(0),
+        first_label: true,
+    };
+    let ctx = BodyCtx {
+        order: &order,
+        headers: &headers,
+        loop_targets: &loop_targets,
+        phi_in: &phi_in,
+        phi_slots: &phi_slots,
+        label_no: &label_no,
+        callee,
+    };
 
     for &(at, unrolled) in &seq {
+        if let BodyStep::Return(val) = lower_body_op(l, funcs, body, &ctx, &mut state, at, unrolled)? {
+            return Ok(val);
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Clone, Copy)]
+enum OpenBarrier {
+    Loop { merge: u32, b: u8, start: usize },
+    Sel { merge: u32, b: u8 },
+}
+
+enum BodyStep {
+    Next,
+    Return(Option<Val>),
+}
+
+struct BodyCtx<'a> {
+    order: &'a [u32],
+    headers: &'a BTreeMap<u32, (u32, u32)>,
+    loop_targets: &'a BTreeSet<u32>,
+    phi_in: &'a BTreeMap<(u32, u32), Vec<(u32, u32, u32)>>,
+    phi_slots: &'a BTreeMap<u32, Val>,
+    label_no: &'a [usize],
+    callee: bool,
+}
+
+struct BodyState {
+    open: Vec<OpenBarrier>,
+    pred_merges: Vec<u32>,
+    pending_branched_merge: Option<u32>,
+    block: usize,
+    cur_blk_lbl: u32,
+    first_label: bool,
+}
+
+#[inline(never)]
+fn lower_body_op(
+    l: &mut Lower,
+    funcs: &Funcs,
+    body: &[(u16, Vec<u32>)],
+    ctx: &BodyCtx<'_>,
+    state: &mut BodyState,
+    at: usize,
+    unrolled: bool,
+) -> Result<BodyStep, Error> {
+    if let Some(step) = lower_cfg_sync_op(l, body, ctx, state, at, unrolled)? {
+        return Ok(step);
+    }
+    let (opc, a) = &body[at];
+    let opc = *opc;
+    if lower_subgroup_op(l, opc, a)? {
+        return Ok(BodyStep::Next);
+    }
+    if lower_mem_img_op(l, opc, a)? {
+        return Ok(BodyStep::Next);
+    }
+    if lower_vec_math_op(l, opc, a)? {
+        return Ok(BodyStep::Next);
+    }
+    lower_scalar_misc_op(l, funcs, opc, a)?;
+    Ok(BodyStep::Next)
+}
+
+#[inline(never)]
+fn lower_cfg_sync_op(
+    l: &mut Lower,
+    body: &[(u16, Vec<u32>)],
+    ctx: &BodyCtx<'_>,
+    state: &mut BodyState,
+    at: usize,
+    unrolled: bool,
+) -> Result<Option<BodyStep>, Error> {
+    let BodyCtx { order, headers, loop_targets, phi_in, phi_slots, label_no, callee } = *ctx;
+    let BodyState {
+        open,
+        pred_merges,
+        pending_branched_merge,
+        block,
+        cur_blk_lbl,
+        first_label,
+    } = state;
+    {
         let (opc, a) = &body[at];
         let opc = *opc;
         let arg = |n: usize| a.get(n).copied().ok_or(Error::Truncated);
-        let next = order.get(block).copied();
+        let next = order.get(*block).copied();
         if unrolled {
             match opc {
                 op::LABEL => {
                     if l.pred.is_some() {
                         return Err(Error::Shape("loop inside an if"));
                     }
-                    block = label_no[at];
-                    cur_blk_lbl = arg(0)?;
-                    continue;
+                    *block = label_no[at];
+                    *cur_blk_lbl = arg(0)?;
+                    return Ok(Some(BodyStep::Next));
                 }
-                op::LOOP_MERGE | op::BRANCH_CONDITIONAL | op::BRANCH => continue,
+                op::LOOP_MERGE | op::BRANCH_CONDITIONAL | op::BRANCH => return Ok(Some(BodyStep::Next)),
                 _ => {}
             }
         }
         match opc {
             op::LABEL => {
                 let id = arg(0)?;
-                cur_blk_lbl = id;
-                block = label_no[at];
-                if first_label {
-                    first_label = false;
+                *cur_blk_lbl = id;
+                *block = label_no[at];
+                if *first_label {
+                    *first_label = false;
                     if !callee {
                         l.pred = None;
                         l.join();
                     }
-                    continue;
+                    return Ok(Some(BodyStep::Next));
                 }
                 l.join();
                 if callee {
@@ -2869,7 +3048,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 if l.pred.is_none() && can_predicate_selection(body, at, merge, &loop_targets, in_loop) {
                     l.pending_merge = Some(merge);
                 } else {
-                    pending_branched_merge = Some(merge);
+                    *pending_branched_merge = Some(merge);
                 }
             }
             op::BRANCH_CONDITIONAL => {
@@ -2899,8 +3078,8 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                         open.push(OpenBarrier::Sel { merge, b });
                         l.code.push(VInstr { pred: None, op: OpR::Bssy { b, rel: 0 }, target: Some(merge) });
                     }
-                    let t_phis = phi_in.get(&(cur_blk_lbl, t)).cloned().unwrap_or_default();
-                    let f_phis = phi_in.get(&(cur_blk_lbl, f)).cloned().unwrap_or_default();
+                    let t_phis = phi_in.get(&(*cur_blk_lbl, t)).cloned().unwrap_or_default();
+                    let f_phis = phi_in.get(&(*cur_blk_lbl, f)).cloned().unwrap_or_default();
                     let mut trampolines: Vec<(u32, u32, Vec<(u32, u32, u32)>)> = Vec::new();
                     let t_dest = if !t_phis.is_empty() {
                         let tr = l.synth_label();
@@ -2950,7 +3129,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 let mut k = 2;
                 while k + 1 < a.len() {
                     let (lit, target) = (a[k], a[k + 1]);
-                    let copies = phi_in.get(&(cur_blk_lbl, target)).cloned().unwrap_or_default();
+                    let copies = phi_in.get(&(*cur_blk_lbl, target)).cloned().unwrap_or_default();
                     let dest = if !copies.is_empty() {
                         let tr = l.synth_label();
                         trampolines.push((tr, target, copies));
@@ -2962,7 +3141,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     l.code.push(VInstr { pred: Some((P_DIV, false)), op: OpR::Bra { rel: 0 }, target: Some(dest) });
                     k += 2;
                 }
-                let def_copies = phi_in.get(&(cur_blk_lbl, default_lbl)).cloned().unwrap_or_default();
+                let def_copies = phi_in.get(&(*cur_blk_lbl, default_lbl)).cloned().unwrap_or_default();
                 let def_dest = if !def_copies.is_empty() {
                     let tr = l.synth_label();
                     trampolines.push((tr, default_lbl, def_copies));
@@ -2987,7 +3166,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 if l.label_at.contains_key(&target) && !headers.contains_key(&target) {
                     return Err(Error::Shape("back edge without OpLoopMerge"));
                 }
-                if let Some(copies) = phi_in.get(&(cur_blk_lbl, target)) {
+                if let Some(copies) = phi_in.get(&(*cur_blk_lbl, target)) {
                     emit_phi_copies(l, copies, &phi_slots)?;
                 }
                 if l.pred.is_some() {
@@ -2998,12 +3177,12 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     l.code.push(VInstr { pred: None, op: OpR::Bra { rel: 0 }, target: Some(target) });
                 }
             }
-            op::RETURN if callee => return Ok(None),
+            op::RETURN if callee => return Ok(Some(BodyStep::Return(None))),
             op::RETURN_VALUE => {
                 if !callee {
                     return Err(Error::Shape("OpReturnValue in the entry point"));
                 }
-                return Ok(Some(l.get_or_materialize(arg(0)?)?));
+                return Ok(Some(BodyStep::Return(Some(l.get_or_materialize(arg(0)?)?))));
             }
             op::RETURN => {
                 match l.pred {
@@ -3014,8 +3193,19 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
             }
             op::UNREACHABLE => {}
             op::KILL | op::DEMOTE_TO_HELPER_INVOCATION | op::TERMINATE_INVOCATION => {
+                l.uses_kill = true;
                 l.emit(OpR::Kil);
             }
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(BodyStep::Next))
+}
+
+#[inline(never)]
+fn lower_subgroup_op(l: &mut Lower, opc: u16, a: &[u32]) -> Result<bool, Error> {
+    let arg = |n: usize| a.get(n).copied().ok_or(Error::Truncated);
+    match opc {
             op::CONTROL_BARRIER => {
                 l.emit_unpredicated(OpR::BarSync);
                 l.barriers = 1;
@@ -3236,6 +3426,15 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 l.emit(OpR::Isetp { p, a: d, b: SrcR::Imm(0), cmp: Cmp::Ne, signed: false, acc: VPT });
                 l.vals.insert(arg(1)?, Val::P(p));
             }
+            _ => return Ok(false),
+        }
+    Ok(true)
+}
+
+#[inline(never)]
+fn lower_mem_img_op(l: &mut Lower, opc: u16, a: &[u32]) -> Result<bool, Error> {
+    let arg = |n: usize| a.get(n).copied().ok_or(Error::Truncated);
+    match opc {
             op::ATOMIC_I_ADD
             | op::ATOMIC_I_SUB
             | op::ATOMIC_S_MIN
@@ -3524,8 +3723,15 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     Val::ImageVal { slot, .. } => slot,
                     _ => return Err(Error::Shape("image query target")),
                 };
+                let ext_tbl = l.val(2);
+                l.emit(OpR::ImadWideCb { d: (ext_tbl, 0), a: VRZ, b: VRZ, off: abi::EXT_PTR, signed: false });
                 let packed = (l.val(1), 0);
-                l.emit(OpR::Mov { d: packed, s: SrcR::Cbuf { idx: 0, off: abi::IMAGES + 16 * slot + 8 } });
+                l.emit(OpR::Ldg {
+                    d: packed,
+                    addr: (ext_tbl, 0),
+                    off: (abi::ext::IMAGES + 16 * slot + 8) as i32,
+                    mem: Mem::B32,
+                });
                 let w = (l.val(1), 0);
                 let h = (l.val(1), 0);
                 l.emit(OpR::Lop3 { d: w, a: packed, b: SrcR::Imm(0xffff), c: VRZ, lut: 0xc0 });
@@ -3537,6 +3743,15 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 };
                 l.vals.insert(id, out);
             }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+#[inline(never)]
+fn lower_vec_math_op(l: &mut Lower, opc: u16, a: &[u32]) -> Result<bool, Error> {
+    let arg = |n: usize| a.get(n).copied().ok_or(Error::Truncated);
+    match opc {
             op::COMPOSITE_CONSTRUCT => {
                 let (ty, id) = (arg(0)?, arg(1)?);
                 l.val_types.insert(id, ty);
@@ -4415,6 +4630,15 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 l.vals.insert(id, v);
             }
             op::EXT_INST => return Err(Error::Unsupported(opc)),
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+#[inline(never)]
+fn lower_scalar_misc_op(l: &mut Lower, funcs: &Funcs, opc: u16, a: &[u32]) -> Result<(), Error> {
+    let arg = |n: usize| a.get(n).copied().ok_or(Error::Truncated);
+    match opc {
             op::F_ADD | op::F_SUB | op::F_MUL => {
                 let (ty, id) = (arg(0)?, arg(1)?);
                 l.val_types.insert(id, ty);
@@ -4728,8 +4952,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
             | op::CAPABILITY | op::EXTENSION | op::MEMORY_MODEL => {}
             other => return Err(Error::Unsupported(other)),
         }
-    }
-    Ok(None)
+    Ok(())
 }
 
 
@@ -4863,6 +5086,7 @@ fn scan(ranges: &[Option<(usize, usize)>], widths: &dyn Fn(usize) -> usize, slot
 /// List scheduling before allocation, where only true dependences constrain the
 /// order (after allocation, reused registers add false ones). Blocks are the runs
 /// between branch targets and control flow, so positions of labels and loops stay.
+#[inline(never)]
 fn reorder_virtual(code: &mut [VInstr], label_at: &BTreeMap<u32, usize>, arms: bool) {
     // With `arms`, only branch targets split blocks: an `if`'s arms are predicated
     // straight-line code, so their loads can issue together (the dependences already
@@ -4938,6 +5162,7 @@ fn reorder_virtual(code: &mut [VInstr], label_at: &BTreeMap<u32, usize>, arms: b
 /// Work whose results nobody reads becomes `Nop`, until nothing more goes: pure ALU
 /// work, loads and conditions (stores, barriers, shuffles' partners and control flow
 /// stay). A register is dead when no instruction reads any word of it.
+#[inline(never)]
 fn dead_code(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>, frag_roots: &[VReg]) {
     let labels: BTreeSet<usize> = label_at.values().copied().collect();
     let removable = |op: &OpR<VReg>| {
@@ -5087,6 +5312,7 @@ fn read_under_own_pred(code: &[VInstr], i: usize, e: usize) -> bool {
     true
 }
 
+#[inline(never)]
 fn hoist_invariants(code: &mut Vec<VInstr>, nvals: usize, label_at: &mut BTreeMap<u32, usize>, loops: &mut Vec<(usize, usize)>, predicated: bool) {
     let pure = |op: &OpR<VReg>| {
         matches!(
@@ -5188,6 +5414,7 @@ fn hoist_invariants(code: &mut Vec<VInstr>, nvals: usize, label_at: &mut BTreeMa
 /// Two instructions become one when the first's result feeds only the second, in the
 /// same block: FMUL into FADD is FFMA (unless `precise`), and IADD3 into IADD3 uses
 /// the third operand.
+#[inline(never)]
 fn fuse(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>, precise: &BTreeSet<u32>) {
     let labels: BTreeSet<usize> = label_at.values().copied().collect();
     for j in 0..code.len() {
@@ -5286,6 +5513,7 @@ fn touches(vi: &VInstr, v: u32, want_def: bool) -> bool {
 
 /// Pure fixed-latency ALU work, the same op on the same inputs, computed twice in one
 /// block: the second becomes a copy of the first (copy propagation then removes it).
+#[inline(never)]
 fn common_subexpressions(
     code: &mut [VInstr],
     nvals: usize,
@@ -5387,6 +5615,7 @@ fn common_subexpressions(
 
 /// `t = f(...); MOV d, t` with `t` used only by the copy: `f` writes `d` directly
 /// (an accumulator updated in a loop, a variable assigned a fresh value).
+#[inline(never)]
 fn coalesce_moves(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>) {
     let labels: BTreeSet<usize> = label_at.values().copied().collect();
     let (defs, reads, wide) = def_counts(code, nvals);
@@ -5424,6 +5653,7 @@ fn coalesce_moves(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, us
 /// read of `d` reads `s` instead. Safe when `s` cannot change in between: `s` is written
 /// once, before the copy, or (written more than once) not again before the read, with
 /// no branch target in between. Dead copies become `Nop`.
+#[inline(never)]
 fn copy_propagate(
     code: &mut [VInstr],
     nvals: usize,
@@ -5514,6 +5744,7 @@ fn copy_propagate(
 /// Register and predicate allocation by linear scan over live ranges, with automatic
 /// local-memory spilling (`LDL`/`STL`) when live values exceed 244 physical registers,
 /// and fragment output register pinning (`R[4*loc + comp]`) right before `EXIT`.
+#[inline(never)]
 fn allocate_with_spill(
     code: &mut Vec<VInstr>,
     widths: &mut Vec<u8>,

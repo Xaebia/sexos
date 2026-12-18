@@ -4,8 +4,9 @@
 //! kernel descriptor builder for Wave32 compute shaders.
 //!
 //! Instruction encodings and field positions follow AMD's RDNA 3.5 ISA / LLVM
-//! AMDGPU backend (`--mcpu=gfx1151`), verified against `llvm-mc` in
-//! `tests/gfx1151.rs`.
+//! AMDGPU backend (`llvm-mc --arch=amdgcn --mcpu=gfx1151`, Apache-2.0 WITH
+//! LLVM-exception), `gc_11_5_0_sh_mask.h`, and Mesa AMDHSA descriptors, verified
+//! instruction-for-instruction against `llvm-mc` in `tests/gfx1151.rs`.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -556,6 +557,7 @@ fn vop3(
 }
 
 /// Encode a single instruction into 1..3 little-endian 32-bit words.
+#[inline(never)]
 pub fn encode(ins: &Instr) -> ([u32; 3], usize) {
     match *ins {
         Instr::Nop(imm) => ([sopp(0x00, imm), 0, 0], 1),

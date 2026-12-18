@@ -154,32 +154,171 @@ fn copy_packet_matches_nvidia() {
     assert_eq!(words[12], launch);
 }
 
+const GRAPHICS_H: &str = include_str!("../nvidia-classes/clc797.h");
+const SPH_H: &str = include_str!("../nvidia-classes/clc797sph.h");
+
 #[test]
-fn graphics_3d_methods_match_ampere_clear_state() {
+fn graphics_3d_and_sph_match_nvidia() {
+    use sex_bobbin::sph::{
+        Sph, SHADER_TYPE_PIXEL, SHADER_TYPE_VERTEX, SPH_BYTES, SPH_CORE_BYTES, SPH_TYPE_PS,
+        SPH_TYPE_VTG, SPH_VERSION_AMPERE,
+    };
     use sex_satin::graphics::{
         self, method, ColorTarget, CompareOp, CullMode, DepthTarget, FrontFace, IndexType,
         ShaderSlot, VertexAttr, Viewport,
     };
     use sex_satin::push::{header, Push, AMPERE_A, SUBC_3D};
 
-    assert_eq!(AMPERE_A, 0xc797);
-    assert_eq!(method::SET_COLOR_TARGET_A, 0x0800);
-    assert_eq!(method::SET_COLOR_TARGET_B, 0x0804);
-    assert_eq!(method::SET_COLOR_TARGET_FORMAT, 0x0810);
-    assert_eq!(method::SET_ZT_A, 0x0fe0);
-    assert_eq!(method::SET_ZT_SIZE_A, 0x1238);
-    assert_eq!(method::SET_ZT_SELECT, 0x1228);
-    assert_eq!(method::SET_SURFACE_CLIP_HORIZONTAL, 0x0ff4);
-    assert_eq!(method::SET_CLEAR_RECT_HORIZONTAL, 0x0d6c);
-    assert_eq!(method::SET_COLOR_CLEAR_VALUE, 0x0d80);
-    assert_eq!(method::CLEAR_SURFACE, 0x19d0);
-    assert_eq!(method::SET_REPORT_SEMAPHORE_PAYLOAD_LOWER, 0x0158);
-    assert_eq!(method::SET_REPORT_SEMAPHORE_PAYLOAD_UPPER, 0x015c);
-    assert_eq!(method::SET_REPORT_SEMAPHORE_ADDRESS_LOWER, 0x0160);
-    assert_eq!(method::SET_REPORT_SEMAPHORE_ADDRESS_UPPER, 0x0164);
-    assert_eq!(method::REPORT_SEMAPHORE_EXECUTE, 0x0168);
+    assert_eq!(num(define(GRAPHICS_H, "AMPERE_B").unwrap()), AMPERE_A as u64);
 
-    // Verify exact emitted method/payload words for release_fence matching graphics_clear_state/graphics_probe.
+    // Every method offset in `graphics::method` verified directly against `clc797.h`.
+    for (hdr_name, val) in [
+        ("SET_OBJECT", method::SET_OBJECT),
+        ("WAIT_FOR_IDLE", method::WAIT_FOR_IDLE),
+        ("SET_REPORT_SEMAPHORE_PAYLOAD_LOWER", method::SET_REPORT_SEMAPHORE_PAYLOAD_LOWER),
+        ("SET_REPORT_SEMAPHORE_PAYLOAD_UPPER", method::SET_REPORT_SEMAPHORE_PAYLOAD_UPPER),
+        ("SET_REPORT_SEMAPHORE_ADDRESS_LOWER", method::SET_REPORT_SEMAPHORE_ADDRESS_LOWER),
+        ("SET_REPORT_SEMAPHORE_ADDRESS_UPPER", method::SET_REPORT_SEMAPHORE_ADDRESS_UPPER),
+        ("REPORT_SEMAPHORE_EXECUTE", method::REPORT_SEMAPHORE_EXECUTE),
+        ("LINE_LENGTH_IN", method::LINE_LENGTH_IN),
+        ("LINE_COUNT", method::LINE_COUNT),
+        ("OFFSET_OUT_UPPER", method::OFFSET_OUT_UPPER),
+        ("OFFSET_OUT", method::OFFSET_OUT),
+        ("LAUNCH_DMA", method::LAUNCH_DMA),
+        ("LOAD_INLINE_DATA", method::LOAD_INLINE_DATA),
+        ("SET_INSTANCE_COUNT", method::SET_INSTANCE_COUNT),
+        ("SET_INDEX_BUFFER_SIZE_A", method::SET_INDEX_BUFFER_SIZE_A),
+        ("SET_INDEX_BUFFER_SIZE_B", method::SET_INDEX_BUFFER_SIZE_B),
+        ("SET_SURFACE_CLIP_HORIZONTAL", method::SET_SURFACE_CLIP_HORIZONTAL),
+        ("SET_SURFACE_CLIP_VERTICAL", method::SET_SURFACE_CLIP_VERTICAL),
+        ("SET_CLEAR_SURFACE_CONTROL", method::SET_CLEAR_SURFACE_CONTROL),
+        ("SET_CT_SELECT", method::SET_CT_SELECT),
+        ("SET_CLEAR_RECT_HORIZONTAL", method::SET_CLEAR_RECT_HORIZONTAL),
+        ("SET_CLEAR_RECT_VERTICAL", method::SET_CLEAR_RECT_VERTICAL),
+        ("SET_VERTEX_ARRAY_START", method::SET_VERTEX_ARRAY_START),
+        ("DRAW_VERTEX_ARRAY", method::DRAW_VERTEX_ARRAY),
+        ("SET_Z_CLEAR_VALUE", method::SET_Z_CLEAR_VALUE),
+        ("SET_ZT_A", method::SET_ZT_A),
+        ("SET_ZT_B", method::SET_ZT_B),
+        ("SET_ZT_FORMAT", method::SET_ZT_FORMAT),
+        ("SET_ZT_BLOCK_SIZE", method::SET_ZT_BLOCK_SIZE),
+        ("SET_ZT_ARRAY_PITCH", method::SET_ZT_ARRAY_PITCH),
+        ("SET_ZT_SIZE_A", method::SET_ZT_SIZE_A),
+        ("SET_ZT_SIZE_B", method::SET_ZT_SIZE_B),
+        ("SET_ZT_SIZE_C", method::SET_ZT_SIZE_C),
+        ("SET_ZT_SELECT", method::SET_ZT_SELECT),
+        ("SET_DEPTH_TEST", method::SET_DEPTH_TEST),
+        ("SET_DEPTH_WRITE", method::SET_DEPTH_WRITE),
+        ("SET_DEPTH_FUNC", method::SET_DEPTH_FUNC),
+        ("SET_BLEND_SEPARATE_FOR_ALPHA", method::SET_BLEND_SEPARATE_FOR_ALPHA),
+        ("SET_BLEND_COLOR_OP", method::SET_BLEND_COLOR_OP),
+        ("SET_BLEND_COLOR_SOURCE_COEFF", method::SET_BLEND_COLOR_SOURCE_COEFF),
+        ("SET_BLEND_COLOR_DEST_COEFF", method::SET_BLEND_COLOR_DEST_COEFF),
+        ("SET_BLEND_ALPHA_OP", method::SET_BLEND_ALPHA_OP),
+        ("SET_BLEND_ALPHA_SOURCE_COEFF", method::SET_BLEND_ALPHA_SOURCE_COEFF),
+        ("SET_BLEND_ALPHA_DEST_COEFF", method::SET_BLEND_ALPHA_DEST_COEFF),
+        ("SET_GLOBAL_BASE_VERTEX_INDEX", method::SET_GLOBAL_BASE_VERTEX_INDEX),
+        ("SET_GLOBAL_BASE_INSTANCE_INDEX", method::SET_GLOBAL_BASE_INSTANCE_INDEX),
+        ("SET_ANTI_ALIAS", method::SET_ANTI_ALIAS),
+        ("END", method::END),
+        ("BEGIN", method::BEGIN),
+        ("SET_INDEX_BUFFER_A", method::SET_INDEX_BUFFER_A),
+        ("SET_INDEX_BUFFER_B", method::SET_INDEX_BUFFER_B),
+        ("SET_INDEX_BUFFER_E", method::SET_INDEX_BUFFER_E),
+        ("SET_INDEX_BUFFER_F", method::SET_INDEX_BUFFER_F),
+        ("DRAW_INDEX_BUFFER", method::DRAW_INDEX_BUFFER),
+        ("OGL_SET_CULL", method::OGL_SET_CULL),
+        ("OGL_SET_FRONT_FACE", method::OGL_SET_FRONT_FACE),
+        ("OGL_SET_CULL_FACE", method::OGL_SET_CULL_FACE),
+        ("CLEAR_SURFACE", method::CLEAR_SURFACE),
+        ("SET_CONSTANT_BUFFER_SELECTOR_A", method::SET_CONSTANT_BUFFER_SELECTOR_A),
+        ("SET_CONSTANT_BUFFER_SELECTOR_B", method::SET_CONSTANT_BUFFER_SELECTOR_B),
+        ("SET_CONSTANT_BUFFER_SELECTOR_C", method::SET_CONSTANT_BUFFER_SELECTOR_C),
+    ] {
+        let d = define(GRAPHICS_H, &format!("NVC797_{hdr_name}"))
+            .unwrap_or_else(|| panic!("{hdr_name} not in clc797.h"));
+        assert_eq!(num(d), val as u64, "{hdr_name}");
+    }
+
+    // Indexed methods at base j=0 / i=0 verified against `(base+(j)*stride)` macros in `clc797.h`.
+    for (macro_name, val) in [
+        ("SET_COLOR_TARGET_A(j)", method::SET_COLOR_TARGET_A),
+        ("SET_COLOR_TARGET_FORMAT(j)", method::SET_COLOR_TARGET_FORMAT),
+        ("SET_COLOR_TARGET_MEMORY(j)", method::SET_COLOR_TARGET_MEMORY),
+        ("SET_VIEWPORT_SCALE_X(j)", method::SET_VIEWPORT_SCALE_X),
+        ("SET_VIEWPORT_OFFSET_X(j)", method::SET_VIEWPORT_OFFSET_X),
+        ("SET_VIEWPORT_CLIP_HORIZONTAL(j)", method::SET_VIEWPORT_CLIP_HORIZONTAL),
+        ("SET_SCISSOR_ENABLE(j)", method::SET_SCISSOR_ENABLE),
+        ("SET_VERTEX_STREAM_SIZE_A(j)", method::SET_VERTEX_STREAM_SIZE_A),
+        ("SET_VERTEX_STREAM_A_FORMAT(j)", method::SET_VERTEX_STREAM_A_FORMAT),
+        ("SET_VERTEX_STREAM_A_LOCATION_A(j)", method::SET_VERTEX_STREAM_A_LOCATION_A),
+        ("SET_VERTEX_STREAM_A_LOCATION_B(j)", method::SET_VERTEX_STREAM_A_LOCATION_B),
+        ("SET_VERTEX_STREAM_A_FREQUENCY(j)", method::SET_VERTEX_STREAM_A_FREQUENCY),
+        ("SET_VERTEX_STREAM_INSTANCE_A(i)", method::SET_VERTEX_STREAM_INSTANCE_A),
+        ("SET_VERTEX_ATTRIBUTE_A(i)", method::SET_VERTEX_ATTRIBUTE_A),
+        ("SET_BLEND(i)", method::SET_BLEND),
+        ("SET_PIPELINE_SHADER(j)", method::SET_PIPELINE_SHADER),
+        ("SET_PIPELINE_REGISTER_COUNT(j)", method::SET_PIPELINE_REGISTER_COUNT),
+        ("SET_PIPELINE_BINDING(j)", method::SET_PIPELINE_BINDING),
+        ("SET_PIPELINE_PROGRAM_ADDRESS_A(j)", method::SET_PIPELINE_PROGRAM_ADDRESS_A),
+        ("SET_PIPELINE_PROGRAM_ADDRESS_B(j)", method::SET_PIPELINE_PROGRAM_ADDRESS_B),
+        ("SET_PIPELINE_PROGRAM_PREFETCH(j)", method::SET_PIPELINE_PROGRAM_PREFETCH),
+        ("BIND_GROUP_CONSTANT_BUFFER(j)", method::BIND_GROUP_CONSTANT_BUFFER),
+        ("SET_COLOR_CLEAR_VALUE(i)", method::SET_COLOR_CLEAR_VALUE),
+        ("SET_COLOR_COMPRESSION(i)", method::SET_COLOR_COMPRESSION),
+    ] {
+        let d = define(GRAPHICS_H, &format!("NVC797_{macro_name}"))
+            .unwrap_or_else(|| panic!("{macro_name} not in clc797.h"));
+        let base_hex = d.trim().trim_start_matches('(').split('+').next().unwrap();
+        assert_eq!(num(base_hex), val as u64, "{macro_name}");
+    }
+
+    assert_eq!(num(define(GRAPHICS_H, "NVC797_SET_DEPTH_FUNC_V_OGL_LESS").unwrap()), CompareOp::Less as u64);
+    assert_eq!(num(define(GRAPHICS_H, "NVC797_SET_DEPTH_FUNC_V_OGL_LEQUAL").unwrap()), CompareOp::LessOrEqual as u64);
+    assert_eq!(num(define(GRAPHICS_H, "NVC797_SET_PIPELINE_SHADER_TYPE_VERTEX").unwrap()), ShaderSlot::Vertex as u64);
+    assert_eq!(num(define(GRAPHICS_H, "NVC797_SET_PIPELINE_SHADER_TYPE_PIXEL").unwrap()), ShaderSlot::Fragment as u64);
+    assert_eq!(num(define(GRAPHICS_H, "NVC797_SET_ZT_FORMAT_V_ZF32").unwrap()), graphics::Z32_FLOAT as u64);
+
+    // Verify SPH v4 (`0x50`-byte core + `0x80`-byte Ampere total) fields against `clc797sph.h`.
+    assert_eq!(SPH_CORE_BYTES, 0x50);
+    assert_eq!(SPH_BYTES, 0x80);
+    assert_eq!(num(define(SPH_H, "NVC797_SPHV4T1_SPH_TYPE_TYPE_01_VTG").unwrap()), SPH_TYPE_VTG as u64);
+    assert_eq!(num(define(SPH_H, "NVC797_SPHV4T1_SPH_TYPE_TYPE_02_PS").unwrap()), SPH_TYPE_PS as u64);
+    assert_eq!(num(define(SPH_H, "NVC797_SPHV4T1_SHADER_TYPE_VERTEX").unwrap()), SHADER_TYPE_VERTEX as u64);
+    assert_eq!(num(define(SPH_H, "NVC797_SPHV4T1_SHADER_TYPE_PIXEL").unwrap()), SHADER_TYPE_PIXEL as u64);
+    assert_eq!(mw(define(SPH_H, "NVC797_SPHV4T1_SPH_TYPE").unwrap()), (4, 0));
+    assert_eq!(mw(define(SPH_H, "NVC797_SPHV4T1_VERSION").unwrap()), (9, 5));
+    assert_eq!(mw(define(SPH_H, "NVC797_SPHV4T1_SHADER_TYPE").unwrap()), (13, 10));
+    assert_eq!(mw(define(SPH_H, "NVC797_SPHV4T2_MRT_ENABLE").unwrap()), (14, 14));
+    assert_eq!(mw(define(SPH_H, "NVC797_SPHV4T2_KILLS_PIXELS").unwrap()), (15, 15));
+    assert_eq!(mw(define(SPH_H, "NVC797_SPHV4T1_SASS_VERSION").unwrap()), (20, 17));
+    assert_eq!(mw(define(SPH_H, "NVC797_SPHV4T1_SHADER_LOCAL_MEMORY_LOW_SIZE").unwrap()), (55, 32));
+    assert_eq!(mw(define(SPH_H, "NVC797_SPHV4T1_IMAP_INSTANCE_ID").unwrap()), (350, 350));
+    assert_eq!(mw(define(SPH_H, "NVC797_SPHV4T1_IMAP_VERTEX_ID").unwrap()), (351, 351));
+    assert_eq!(mw(define(SPH_H, "NVC797_SPHV4T1_OMAP_POSITION_X").unwrap()), (428, 428));
+    assert_eq!(mw(define(SPH_H, "NVC797_SPHV4T1_OMAP_POSITION_W").unwrap()), (431, 431));
+    assert_eq!(mw(define(SPH_H, "NVC797_SPHV4T2_IMAP_POSITION_X").unwrap()), (188, 188));
+    assert_eq!(mw(define(SPH_H, "NVC797_SPHV4T2_OMAP_DEPTH").unwrap()), (609, 609));
+
+    let vs_sph = Sph::vertex(64, 2, 1, true, true, true, false);
+    assert_eq!(vs_sph.get_bits(4, 0), SPH_TYPE_VTG);
+    assert_eq!(vs_sph.get_bits(9, 5), SPH_VERSION_AMPERE);
+    assert_eq!(vs_sph.get_bits(13, 10), SHADER_TYPE_VERTEX);
+    assert_eq!(vs_sph.get_bits(55, 32), 64);
+    assert_eq!(vs_sph.get_bits(350, 350), 1);
+    assert_eq!(vs_sph.get_bits(351, 351), 1);
+    assert_eq!(vs_sph.get_bits(431, 428), 0xf);
+    assert_eq!(vs_sph.core_bytes().len(), 0x50);
+    assert_eq!(vs_sph.to_bytes().len(), 0x80);
+
+    let fs_sph = Sph::fragment(0, 1, 1, true, false, true, false);
+    assert_eq!(fs_sph.get_bits(4, 0), SPH_TYPE_PS);
+    assert_eq!(fs_sph.get_bits(14, 14), 1);
+    assert_eq!(fs_sph.get_bits(15, 15), 1);
+    assert_eq!(fs_sph.get_bits(191, 188), 0xf);
+    assert_eq!(fs_sph.get_bits(579, 576), 0xf);
+
+    // Verify exact emitted method/payload words for release_fence matching clc797.h.
     let mut fbuf = [0u32; 16];
     let mut fp = Push::new(&mut fbuf);
     let fence_va = 0x12_3456_7890u64;
@@ -234,13 +373,17 @@ fn graphics_3d_methods_match_ampere_clear_state() {
     let words = p.words();
     assert_eq!(words[0], header(1, SUBC_3D, method::SET_OBJECT, 1));
     assert_eq!(words[1], AMPERE_A);
-    assert!(words.contains(&header(1, SUBC_3D, method::SET_ZT_A, 4)));
+    assert!(words.contains(&header(1, SUBC_3D, method::SET_ZT_A, 5)));
     assert!(words.contains(&header(1, SUBC_3D, method::SET_ZT_SIZE_A, 3)));
     assert!(words.contains(&header(1, SUBC_3D, method::SET_ZT_SELECT, 1)));
-    assert!(words.contains(&header(1, SUBC_3D, method::SET_VERTEX_STREAM_ENABLE, 6)));
-    assert!(words.contains(&header(1, SUBC_3D, method::SET_VERTEX_ATTRIBUTE_FORMAT, 1)));
-    assert!(words.contains(&header(1, SUBC_3D, method::SET_INDEX_BUFFER_A, 5)));
-    assert!(words.contains(&header(1, SUBC_3D, method::SET_PIPELINE_ENABLE + 0x40, 4)));
+    assert!(words.contains(&header(1, SUBC_3D, method::SET_DEPTH_TEST, 1)));
+    assert!(words.contains(&header(1, SUBC_3D, method::SET_DEPTH_WRITE, 1)));
+    assert!(words.contains(&header(1, SUBC_3D, method::SET_DEPTH_FUNC, 1)));
+    assert!(words.contains(&header(1, SUBC_3D, method::SET_VERTEX_STREAM_A_FORMAT, 4)));
+    assert!(words.contains(&header(1, SUBC_3D, method::SET_VERTEX_ATTRIBUTE_A, 1)));
+    assert!(words.contains(&header(1, SUBC_3D, method::SET_INDEX_BUFFER_A, 2)));
+    assert!(words.contains(&header(1, SUBC_3D, method::SET_PIPELINE_SHADER + 0x40, 1)));
+    assert!(words.contains(&header(1, SUBC_3D, method::SET_PIPELINE_REGISTER_COUNT + 0x40, 5)));
     assert!(words.contains(&header(1, SUBC_3D, method::SET_CONSTANT_BUFFER_SELECTOR_A, 3)));
-    assert!(words.contains(&header(1, SUBC_3D, method::BIND_GROUP_CONSTANT_BUFFER + 0x20, 1)));
+    assert!(words.contains(&header(1, SUBC_3D, method::BIND_GROUP_CONSTANT_BUFFER, 1)));
 }

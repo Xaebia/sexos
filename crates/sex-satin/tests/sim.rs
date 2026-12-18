@@ -810,9 +810,11 @@ impl Gpu {
                     set(&mut r, d, old);
                 }
                 (_, 0x961) | (_, 0x963) | (_, 0x994) => {
-                    // TEX / TLD / SULD reading RGBA8 image descriptor at cb0[abi::IMAGES + 16*slot]
+                    // TEX / TLD / SULD reading RGBA8 image descriptor via cb0[abi::EXT_PTR] -> ExtRoot[abi::ext::IMAGES + 16*slot]
                     let slot = f(40, 14) as u64;
-                    let desc_va = cb0 + sex_bobbin::abi::IMAGES as u64 + 16 * slot;
+                    let ext_ptr = cb0 + sex_bobbin::abi::EXT_PTR as u64;
+                    let ext_va = self.r32(ext_ptr) as u64 | ((self.r32(ext_ptr + 4) as u64) << 32);
+                    let desc_va = ext_va + sex_bobbin::abi::ext::IMAGES as u64 + 16 * slot;
                     let img_va = self.r32(desc_va) as u64 | ((self.r32(desc_va + 4) as u64) << 32);
                     let wh = self.r32(desc_va + 8);
                     let w = (wh & 0xffff).max(1);
@@ -835,7 +837,9 @@ impl Gpu {
                 (_, 0x396) => {
                     // SUST writing RGBA8 image descriptor
                     let slot = f(40, 14) as u64;
-                    let desc_va = cb0 + sex_bobbin::abi::IMAGES as u64 + 16 * slot;
+                    let ext_ptr = cb0 + sex_bobbin::abi::EXT_PTR as u64;
+                    let ext_va = self.r32(ext_ptr) as u64 | ((self.r32(ext_ptr + 4) as u64) << 32);
+                    let desc_va = ext_va + sex_bobbin::abi::ext::IMAGES as u64 + 16 * slot;
                     let img_va = self.r32(desc_va) as u64 | ((self.r32(desc_va + 4) as u64) << 32);
                     let wh = self.r32(desc_va + 8);
                     let w = (wh & 0xffff).max(1);
@@ -1763,11 +1767,15 @@ fn multiset_bda_atomics_subgroups_and_images_execute_on_sim() {
     let src_img = cx.buffer_u32(&[0xff_80_40_20]); // 1x1 RGBA8 pixel
     let dst_img = cx.buffer_u32(&[0; 32]);
 
+    let mut ext = sex_satin::root::ExtRoot::default();
+    ext.set_descriptor_set(1, set1_table).unwrap();
+    ext.set_image(0, src_img, 1, 1, 4, 0xd5).unwrap();
+    ext.set_image(1, dst_img, 32, 1, 128, 0xd5).unwrap();
+    let ext_va = cx.buffer_u32(&ext.0);
+
     let mut root = Root::default();
-    root.set_descriptor_set(1, set1_table).unwrap();
+    root.set_ext_table(ext_va).unwrap();
     root.set_push(0, &[bda_out as u32, (bda_out >> 32) as u32]).unwrap();
-    root.set_image(0, src_img, 1, 1, 4, 0xd5).unwrap();
-    root.set_image(1, dst_img, 32, 1, 128, 0xd5).unwrap();
     cx.run(&k, &mut root, [1, 1, 1]);
 
     assert_eq!(cx.read(s1_buf, 1)[0], 32, "global atomic count across 32 threads");

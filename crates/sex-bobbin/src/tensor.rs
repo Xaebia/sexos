@@ -1028,6 +1028,7 @@ pub fn emit_hmma_tile_kernel(plan: &TileSchedule) -> Kernel {
         barriers: 1,
         input_locations: 0,
         output_locations: 0,
+        sph: crate::sph::Sph::default(),
     }
 }
 

@@ -1643,12 +1643,16 @@ fn rdna35_full_coverage_executes_on_radeon_sim() {
     let src_img = cx.buffer_u32(&[0xff_80_40_20]);
     let dst_img = cx.buffer_u32(&[0; 32]);
 
+    let mut ext = sex_satin::root::ExtRoot::default();
+    ext.set_descriptor_set(1, set1_tbl).unwrap();
+    ext.set_image(0, src_img, 1, 1, 4, 0xd5).unwrap();
+    ext.set_image(1, dst_img, 32, 1, 128, 0xd5).unwrap();
+    let ext_va = cx.buffer_u32(&ext.0);
+
     let mut root = Root::default();
     root.set_buffer(0, out_va, 64).unwrap();
-    root.set_descriptor_set(1, set1_tbl).unwrap();
+    root.set_ext_table(ext_va).unwrap();
     root.set_push(0, &[bda_va as u32, (bda_va >> 32) as u32]).unwrap();
-    root.set_image(0, src_img, 1, 1, 4, 0xd5).unwrap();
-    root.set_image(1, dst_img, 32, 1, 128, 0xd5).unwrap();
     cx.run(&k, &mut root, [1, 1, 1]);
 
     assert_eq!(cx.read_u32(s1_va, 1)[0], 32, "RDNA set 1 global atomic_i_add");

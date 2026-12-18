@@ -2,10 +2,11 @@
 //! Ampere (sm_86, GA10x) machine code: 128-bit instructions, scheduling control bits,
 //! and nvdisasm-style text for the same instructions.
 //!
-//! Field positions follow the Volta-and-later layout as Mesa's NAK documents it (MIT),
-//! cross-checked against CUDA-built kernels. Every instruction this module emits is
-//! disassembled by NVIDIA's own `nvdisasm` in the CI oracle gate
-//! (`scripts/satin_host_gate.sh`), so a wrong bit fails CI before it ever reaches a GPU.
+//! Field positions follow the Volta-and-later SM86 (GA10x) SASS encoding as
+//! documented in Mesa 25.0.3 NAK (`https://gitlab.freedesktop.org/mesa/mesa/-/tree/mesa-25.0.3/src/nouveau/compiler/nak`,
+//! MIT License), cross-checked against NVIDIA `nvidia-cuda-nvdisasm` in CI
+//! (`scripts/satin_host_gate.sh` and `scripts/satin_oracle.py`), so every emitted
+//! opcode and bitfield is verified directly by NVIDIA's own disassembler.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -672,6 +673,7 @@ fn not_pt_src(w: &mut W, at: u32) {
     w.bit(at + 3, true);
 }
 
+#[inline(never)]
 pub fn encode(i: &Instr) -> u128 {
     let mut w = W(0);
     w.set(12, 3, i.pred as u64);

@@ -690,3 +690,31 @@ fn remaining_spirv_ops_atomics_bits_fp_classify_copy_mem_and_matrices_sm86() {
     assert!(k.code.iter().any(|i| matches!(i.op, Op::Lop3 { .. })), "expected LOP3 bitwise ops");
     assert!(k.code.iter().any(|i| matches!(i.op, Op::Shf { .. })), "expected SHF shift ops");
 }
+
+#[test]
+fn graphics_sph_and_root_abi_match_ampere() {
+    use sex_bobbin::scene::compile_scene_shaders;
+    use sex_bobbin::sph::{
+        SHADER_TYPE_PIXEL, SHADER_TYPE_VERTEX, SPH_BYTES, SPH_CORE_BYTES, SPH_TYPE_PS,
+        SPH_TYPE_VTG, SPH_VERSION_AMPERE,
+    };
+
+    assert_eq!(sex_bobbin::abi::ROOT_SIZE, 0x280, "Satin CB0 ROOT_SIZE must remain 0x280");
+    let shaders = compile_scene_shaders().expect("compile_scene_shaders failed");
+
+    assert_eq!(shaders.vertex.sph.core_bytes().len(), SPH_CORE_BYTES);
+    assert_eq!(shaders.vertex.sph.to_bytes().len(), SPH_BYTES);
+    assert_eq!(shaders.vertex.program_bytes_with_sph().len(), SPH_BYTES + shaders.vertex.bytes.len());
+    assert_eq!(shaders.vertex.sph.get_bits(4, 0), SPH_TYPE_VTG);
+    assert_eq!(shaders.vertex.sph.get_bits(9, 5), SPH_VERSION_AMPERE);
+    assert_eq!(shaders.vertex.sph.get_bits(13, 10), SHADER_TYPE_VERTEX);
+    assert_eq!(shaders.vertex.sph.get_bits(431, 428), 0xf);
+
+    assert_eq!(shaders.fragment.sph.core_bytes().len(), SPH_CORE_BYTES);
+    assert_eq!(shaders.fragment.program_bytes_with_sph().len(), SPH_BYTES + shaders.fragment.bytes.len());
+    assert_eq!(shaders.fragment.sph.get_bits(4, 0), SPH_TYPE_PS);
+    assert_eq!(shaders.fragment.sph.get_bits(9, 5), SPH_VERSION_AMPERE);
+    assert_eq!(shaders.fragment.sph.get_bits(13, 10), SHADER_TYPE_PIXEL);
+    assert_eq!(shaders.fragment.sph.get_bits(579, 576), 0xf);
+    assert_eq!(shaders.fragment.sph.get_bits(15, 15), 1, "scene fragment shader uses OpKill");
+}

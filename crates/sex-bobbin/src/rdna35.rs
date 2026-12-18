@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later OR MIT
-//! SPIR-V compute shaders to RDNA 3.5 (`gfx1151`, Wave32) machine code.
+//! SPIR-V compute and graphics shaders to RDNA 3.5 (`gfx1151`, Wave32) machine code.
+//!
+//! Sources: Khronos SPIR-V Specification v1.6, GLSL.std.450, AMD RDNA 3.5 ISA,
+//! and LLVM AMDGPU (`llvm-mc --arch=amdgcn --mcpu=gfx1151`, Apache-2.0 WITH
+//! LLVM-exception).
 //!
 //! ABI with Satin (`crate::abi` and `sex-satin::radeon`):
 //! - `COMPUTE_USER_DATA_0..1` (`s[0:1]`): 64-bit GPU address of the Satin root table.
@@ -457,7 +461,7 @@ impl Lower {
         if let Some(&s) = self.set_sgprs.get(&set) {
             return Ok(s);
         }
-        if set == 0 || set > abi::MAX_SETS {
+        if set == 0 || set > abi::ext::MAX_SETS {
             return Err(Error::Shape("descriptor set out of range"));
         }
         let s = self.alloc_fixed_sgpr(2, 2)?;
@@ -478,7 +482,7 @@ impl Lower {
     }
 
     fn img_desc(&mut self, binding: u32) -> Result<SReg, Error> {
-        if binding >= abi::MAX_IMAGES {
+        if binding >= abi::ext::MAX_IMAGES {
             return Err(Error::Shape("image binding above 15"));
         }
         if let Some(&s) = self.img_sgprs.get(&binding) {
@@ -1416,33 +1420,107 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
         }
     }
 
-    let mut block = 0usize;
-    let mut cur_blk_lbl = 0u32;
-    let mut first_label = true;
+    let mut state = RdnaBodyState {
+        block: 0,
+        cur_blk_lbl: 0,
+        first_label: true,
+    };
+    let ctx = RdnaBodyCtx {
+        order: &order,
+        headers: &headers,
+        phi_in: &phi_in,
+        phi_slots: &phi_slots,
+        label_no: &label_no,
+        callee,
+    };
     for &(at, unrolled) in &seq {
+        if let RdnaStep::Return(val) = lower_rdna_op(l, funcs, body, &ctx, &mut state, at, unrolled)? {
+            return Ok(val);
+        }
+    }
+    Ok(None)
+}
+
+enum RdnaStep {
+    Next,
+    Return(Option<Val>),
+}
+
+struct RdnaBodyCtx<'a> {
+    order: &'a [u32],
+    headers: &'a BTreeMap<u32, u32>,
+    phi_in: &'a BTreeMap<(u32, u32), Vec<(u32, u32, u32)>>,
+    phi_slots: &'a BTreeMap<u32, Val>,
+    label_no: &'a [usize],
+    callee: bool,
+}
+
+struct RdnaBodyState {
+    block: usize,
+    cur_blk_lbl: u32,
+    first_label: bool,
+}
+
+#[inline(never)]
+fn lower_rdna_op(
+    l: &mut Lower,
+    funcs: &Funcs,
+    body: &[(u16, Vec<u32>)],
+    ctx: &RdnaBodyCtx<'_>,
+    state: &mut RdnaBodyState,
+    at: usize,
+    unrolled: bool,
+) -> Result<RdnaStep, Error> {
+    if let Some(step) = lower_rdna_cfg_op(l, body, ctx, state, at, unrolled)? {
+        return Ok(step);
+    }
+    let (opc, a) = &body[at];
+    let opc = *opc;
+    if lower_rdna_mem_op(l, opc, a)? {
+        return Ok(RdnaStep::Next);
+    }
+    if lower_rdna_img_atom_vec_op(l, opc, a)? {
+        return Ok(RdnaStep::Next);
+    }
+    lower_rdna_alu_op(l, funcs, opc, a)?;
+    Ok(RdnaStep::Next)
+}
+
+#[inline(never)]
+fn lower_rdna_cfg_op(
+    l: &mut Lower,
+    body: &[(u16, Vec<u32>)],
+    ctx: &RdnaBodyCtx<'_>,
+    state: &mut RdnaBodyState,
+    at: usize,
+    unrolled: bool,
+) -> Result<Option<RdnaStep>, Error> {
+    let RdnaBodyCtx { order, headers, phi_in, phi_slots, label_no, callee } = *ctx;
+    let RdnaBodyState { block, cur_blk_lbl, first_label } = state;
+    {
         let (opc, a) = &body[at];
         let opc = *opc;
         let arg = |n: usize| a.get(n).copied().ok_or(Error::Truncated);
-        let next = order.get(block).copied();
+        let next = order.get(*block).copied();
         if unrolled {
             match opc {
                 op::LABEL => {
-                    cur_blk_lbl = a.first().copied().unwrap_or(0);
-                    block = label_no[at];
-                    continue;
+                    *cur_blk_lbl = a.first().copied().unwrap_or(0);
+                    *block = label_no[at];
+                    return Ok(Some(RdnaStep::Next));
                 }
-                op::LOOP_MERGE | op::BRANCH_CONDITIONAL | op::BRANCH => continue,
+                op::LOOP_MERGE | op::BRANCH_CONDITIONAL | op::BRANCH => return Ok(Some(RdnaStep::Next)),
                 _ => {}
             }
         }
         match opc {
             op::LABEL => {
                 let id = arg(0)?;
-                cur_blk_lbl = id;
-                block = label_no[at];
-                if first_label {
-                    first_label = false;
-                    continue;
+                *cur_blk_lbl = id;
+                *block = label_no[at];
+                if *first_label {
+                    *first_label = false;
+                    return Ok(Some(RdnaStep::Next));
                 }
                 if callee {
                     return Err(Error::Shape("called function with branches"));
@@ -1598,7 +1676,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                                 s1: VSrc::S(case_cond),
                             });
                         }
-                        if let Some(next_lbl) = order.get(block).copied() {
+                        if let Some(next_lbl) = order.get(*block).copied() {
                             l.emit(VInstr::CBranchExecz(next_lbl));
                         }
                     }
@@ -1615,11 +1693,11 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 let (t, f) = (arg(1)?, arg(2)?);
                 if let Some(merge) = l.pending_merge.take() {
                     if t == merge {
-                        if let Some(copies) = phi_in.get(&(cur_blk_lbl, merge)) {
+                        if let Some(copies) = phi_in.get(&(*cur_blk_lbl, merge)) {
                             emit_phi_copies_rdna(l, copies, &phi_slots)?;
                         }
                     } else if f == merge {
-                        if let Some(copies) = phi_in.get(&(cur_blk_lbl, merge)) {
+                        if let Some(copies) = phi_in.get(&(*cur_blk_lbl, merge)) {
                             emit_phi_copies_rdna(l, copies, &phi_slots)?;
                         }
                     }
@@ -1722,7 +1800,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
             }
             op::BRANCH => {
                 let target = arg(0)?;
-                if let Some(copies) = phi_in.get(&(cur_blk_lbl, target)) {
+                if let Some(copies) = phi_in.get(&(*cur_blk_lbl, target)) {
                     emit_phi_copies_rdna(l, copies, &phi_slots)?;
                 }
                 // Selection arm ends with `OpBranch merge`; fall through into else/merge.
@@ -1779,12 +1857,12 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     l.emit(VInstr::Branch(l.exit_lbl));
                 }
             }
-            op::RETURN if callee => return Ok(None),
+            op::RETURN if callee => return Ok(Some(RdnaStep::Return(None))),
             op::RETURN_VALUE => {
                 if !callee {
                     return Err(Error::Shape("OpReturnValue in entry point"));
                 }
-                return Ok(Some(l.get(arg(0)?)?));
+                return Ok(Some(RdnaStep::Return(Some(l.get(arg(0)?)?))));
             }
             op::RETURN => {
                 if let Some(CtrlFrame::Selection { early_ret_only: true, merge, .. }) = l.ctrl.last().copied() {
@@ -1920,7 +1998,30 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 }
                 l.vals.insert(arg(1)?, Val::V(v));
             }
-            op::LOAD => {
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(RdnaStep::Next))
+}
+
+#[inline(never)]
+fn lower_rdna_mem_op(l: &mut Lower, opc: u16, a: &[u32]) -> Result<bool, Error> {
+    match opc {
+        op::LOAD => lower_rdna_load(l, a)?,
+        op::STORE => lower_rdna_store(l, a)?,
+        op::COPY_MEMORY => lower_rdna_copy_memory(l, a)?,
+        op::ACCESS_CHAIN | op::IN_BOUNDS_ACCESS_CHAIN | op::PTR_ACCESS_CHAIN | op::IN_BOUNDS_PTR_ACCESS_CHAIN => {
+            lower_rdna_access_chain(l, opc, a)?
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+#[inline(never)]
+fn lower_rdna_load(l: &mut Lower, a: &[u32]) -> Result<(), Error> {
+    let arg = |n: usize| a.get(n).copied().ok_or(Error::Truncated);
+    if true {
                 let (ty, id, ptr) = (arg(0)?, arg(1)?, arg(2)?);
                 l.val_types.insert(id, ty);
                 let v = match l.get(ptr)? {
@@ -2071,8 +2172,14 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     _ => return Err(Error::Shape("load")),
                 };
                 l.vals.insert(id, v);
-            }
-            op::STORE => {
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn lower_rdna_store(l: &mut Lower, a: &[u32]) -> Result<(), Error> {
+    let arg = |n: usize| a.get(n).copied().ok_or(Error::Truncated);
+    if true {
                 let (ptr, obj) = (arg(0)?, arg(1)?);
                 match l.get(ptr)? {
                     Val::BufPtr { set, binding, index, stride, offset } => {
@@ -2176,8 +2283,14 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     }
                     _ => return Err(Error::Shape("store target")),
                 }
-            }
-            op::COPY_MEMORY => {
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn lower_rdna_copy_memory(l: &mut Lower, a: &[u32]) -> Result<(), Error> {
+    let arg = |n: usize| a.get(n).copied().ok_or(Error::Truncated);
+    if true {
                 let (dst_id, src_id) = (arg(0)?, arg(1)?);
                 let src_v = match l.get(src_id)? {
                     Val::BufPtr { set, binding, index, stride, offset } => {
@@ -2238,8 +2351,14 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     Val::VarPtr { var, comp } => l.store_var(var, comp, src_v)?,
                     _ => return Err(Error::Shape("copy_memory target")),
                 }
-            }
-            op::ACCESS_CHAIN | op::IN_BOUNDS_ACCESS_CHAIN | op::PTR_ACCESS_CHAIN | op::IN_BOUNDS_PTR_ACCESS_CHAIN => {
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn lower_rdna_access_chain(l: &mut Lower, opc: u16, a: &[u32]) -> Result<(), Error> {
+    let arg = |n: usize| a.get(n).copied().ok_or(Error::Truncated);
+    if true {
                 let (ty, id, base) = (arg(0)?, arg(1)?, arg(2)?);
                 let is_ptr_ac = matches!(opc, op::PTR_ACCESS_CHAIN | op::IN_BOUNDS_PTR_ACCESS_CHAIN);
                 let idx = &a[3..];
@@ -2352,7 +2471,14 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 };
                 l.val_types.insert(id, ty);
                 l.vals.insert(id, v);
-            }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn lower_rdna_img_atom_vec_op(l: &mut Lower, opc: u16, a: &[u32]) -> Result<bool, Error> {
+    let arg = |n: usize| a.get(n).copied().ok_or(Error::Truncated);
+    match opc {
             op::COMPOSITE_EXTRACT => {
                 let (id, comp, k) = (arg(1)?, arg(2)?, arg(3)?);
                 let v = match l.get_or_materialize(comp)? {
@@ -2908,6 +3034,15 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 l.emit(VInstr::VBfeU32 { d: h, s0: VSrc::S(VS::Phys(SReg(desc.0 + 2))), offset: VSrc::Imm(16), width: VSrc::Imm(16) });
                 l.vals.insert(id, Val::Vec { n: 2, r: [w, h, VV(0), VV(0)] });
             }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+#[inline(never)]
+fn lower_rdna_alu_op(l: &mut Lower, funcs: &Funcs, opc: u16, a: &[u32]) -> Result<(), Error> {
+    let arg = |n: usize| a.get(n).copied().ok_or(Error::Truncated);
+    match opc {
             op::S_NEGATE => {
                 let x = l.get(arg(2)?)?;
                 let v = binop_int(l, op::I_SUB, Val::K(0), x)?;
@@ -3195,8 +3330,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
             | op::CAPABILITY | op::EXTENSION | op::MEMORY_MODEL => {}
             other => return Err(Error::Unsupported(other)),
         }
-    }
-    Ok(None)
+    Ok(())
 }
 
 /// Linear scan over virtual intervals `(first, last)` in `slots` physical registers.
@@ -3716,7 +3850,7 @@ pub fn compile_gfx1151_stage(words: &[u32], want_stage: Option<ShaderStage>) -> 
             storage::STORAGE_BUFFER | storage::UNIFORM => {
                 let binding = d.and_then(|d| d.binding).ok_or(Error::Shape("buffer without binding"))?;
                 let set = d.and_then(|d| d.set).unwrap_or(0);
-                if set > abi::MAX_SETS {
+                if set > abi::ext::MAX_SETS {
                     return Err(Error::Shape("descriptor set above MAX_SETS"));
                 }
                 if binding >= abi::MAX_BINDINGS {
@@ -3839,12 +3973,24 @@ pub fn compile_gfx1151_stage(words: &[u32], want_stage: Option<ShaderStage>) -> 
 
     // Build prologue: SMEM loads for root table fields + unpack v0 local_invocation_id / stage inputs.
     let mut prologue = Vec::new();
-    for (&set, &s) in &l.set_sgprs {
+    let ext_sreg = if !l.set_sgprs.is_empty() || !l.img_sgprs.is_empty() {
+        let s = l.alloc_fixed_sgpr(2, 2)?;
         prologue.push(VInstr::SLoad {
             width: MemWidth::B64,
             d: VS::Phys(s),
             sbase: VS::Phys(SReg(0)),
-            offset: (abi::SETS + 8 * (set - 1) as u16) as i32,
+            offset: abi::EXT_PTR as i32,
+        });
+        Some(s)
+    } else {
+        None
+    };
+    for (&set, &s) in &l.set_sgprs {
+        prologue.push(VInstr::SLoad {
+            width: MemWidth::B64,
+            d: VS::Phys(s),
+            sbase: VS::Phys(ext_sreg.unwrap()),
+            offset: (abi::ext::SETS + 8 * (set - 1) as u16) as i32,
         });
     }
     for (&(set, binding), &s) in &l.buf_sgprs {
@@ -3869,8 +4015,8 @@ pub fn compile_gfx1151_stage(words: &[u32], want_stage: Option<ShaderStage>) -> 
         prologue.push(VInstr::SLoad {
             width: MemWidth::B128,
             d: VS::Phys(s),
-            sbase: VS::Phys(SReg(0)),
-            offset: (abi::IMAGES + 16 * binding as u16) as i32,
+            sbase: VS::Phys(ext_sreg.unwrap()),
+            offset: (abi::ext::IMAGES + 16 * binding as u16) as i32,
         });
     }
     for (&off, &s) in &l.push_sgprs {

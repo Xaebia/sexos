@@ -33,6 +33,7 @@ struct StageState {
     enabled: bool,
     prog_va: u64,
     regs: u32,
+    bind_group: u32,
     cb0_va: u64,
     cb0_size: u32,
 }
@@ -85,6 +86,8 @@ struct Gpu3D {
     cb_sel_size: u32,
     vtx_first: u32,
     vtx_count: u32,
+    base_vtx: i32,
+    pending_indexed: bool,
     inst_count: u32,
     base_inst: u32,
     topo: u32,
@@ -120,7 +123,7 @@ impl Gpu3D {
             scissor_rect: [0, 0, 0, 0],
             depth_test: false,
             depth_write: false,
-            depth_func: 2,
+            depth_func: 0x0201, // CompareOp::Less
             cull_enable: false,
             cull_face: 0x0405,
             front_face: 0x0901,
@@ -133,6 +136,8 @@ impl Gpu3D {
             cb_sel_size: 0,
             vtx_first: 0,
             vtx_count: 0,
+            base_vtx: 0,
+            pending_indexed: false,
             inst_count: 1,
             base_inst: 0,
             topo: 0,
@@ -230,6 +235,21 @@ impl Gpu3D {
     fn method_3d(&mut self, m: u32, v: u32) {
         match m {
             m3d::SET_OBJECT => self.obj_3d = v,
+            m3d::LINE_LENGTH_IN => self.line_len = v,
+            m3d::LINE_COUNT => assert_eq!(v, 1),
+            m3d::OFFSET_OUT_UPPER => self.dst = ((v as u64) << 32) | (self.dst & 0xffff_ffff),
+            m3d::OFFSET_OUT => self.dst = (self.dst & !0xffff_ffff) | v as u64,
+            m3d::LAUNCH_DMA => {
+                self.inline_at = self.dst;
+                self.inline_left = self.line_len;
+            }
+            m3d::LOAD_INLINE_DATA => {
+                assert!(self.inline_left >= 4);
+                let at = self.inline_at;
+                self.w32(at, v);
+                self.inline_at += 4;
+                self.inline_left -= 4;
+            }
             m3d::SET_COLOR_TARGET_A => self.ct_va = ((v as u64) << 32) | (self.ct_va & 0xffff_ffff),
             m3d::SET_COLOR_TARGET_B => self.ct_va = (self.ct_va & !0xffff_ffff) | v as u64,
             m3d::SET_COLOR_TARGET_WIDTH => self.ct_pitch = v,
@@ -260,34 +280,45 @@ impl Gpu3D {
                 self.scissor_rect[1] = v & 0xffff;
                 self.scissor_rect[3] = v >> 16;
             }
-            m3d::SET_DEPTH_TEST_ENABLE => self.depth_test = v != 0,
+            m3d::SET_DEPTH_TEST => self.depth_test = (v & 1) != 0,
             m3d::SET_DEPTH_FUNC => self.depth_func = v,
-            m3d::SET_DEPTH_WRITE_ENABLE => self.depth_write = v != 0,
-            m3d::SET_CULL_FACE_ENABLE => self.cull_enable = v != 0,
-            m3d::SET_CULL_FACE => self.cull_face = v,
-            m3d::SET_FRONT_FACE => self.front_face = v,
+            m3d::SET_DEPTH_WRITE => self.depth_write = (v & 1) != 0,
+            m3d::OGL_SET_CULL => self.cull_enable = (v & 1) != 0,
+            m3d::OGL_SET_FRONT_FACE => self.front_face = v,
+            m3d::OGL_SET_CULL_FACE => self.cull_face = v,
             m3d::SET_INDEX_BUFFER_A => self.ib_va = ((v as u64) << 32) | (self.ib_va & 0xffff_ffff),
             m3d::SET_INDEX_BUFFER_B => self.ib_va = (self.ib_va & !0xffff_ffff) | v as u64,
-            m3d::SET_INDEX_BUFFER_FORMAT => self.ib_fmt = v,
-            m3d::SET_VERTEX_ARRAY_START => self.vtx_first = v,
-            m3d::SET_VERTEX_ARRAY_COUNT => self.vtx_count = v,
-            m3d::SET_VERTEX_INSTANCE_COUNT => self.inst_count = v.max(1),
-            m3d::SET_VERTEX_BASE_INSTANCE => self.base_inst = v,
-            m3d::SET_BEGIN => self.topo = v,
-            m3d::DRAW_INDEXED_FIRST => self.vtx_first = v,
-            m3d::DRAW_INDEXED_COUNT => self.vtx_count = v,
-            m3d::DRAW_INDEXED_VERTEX_OFFSET => {
-                self.exec_draw(true, v as i32);
+            m3d::SET_INDEX_BUFFER_E => self.ib_fmt = v & 3,
+            m3d::SET_VERTEX_ARRAY_START => {
+                self.vtx_first = v;
+                self.pending_indexed = false;
             }
-            m3d::SET_END => {
-                if self.vtx_count > 0 && self.ib_va == 0 {
-                    self.exec_draw(false, 0);
+            m3d::DRAW_VERTEX_ARRAY => {
+                self.vtx_count = v;
+                self.pending_indexed = false;
+            }
+            m3d::SET_INSTANCE_COUNT => self.inst_count = v.max(1),
+            m3d::SET_GLOBAL_BASE_VERTEX_INDEX => self.base_vtx = v as i32,
+            m3d::SET_GLOBAL_BASE_INSTANCE_INDEX => self.base_inst = v,
+            m3d::BEGIN => {
+                self.topo = v & 0xffff;
+                self.pending_indexed = false;
+            }
+            m3d::SET_INDEX_BUFFER_F => self.vtx_first = v,
+            m3d::DRAW_INDEX_BUFFER => {
+                self.vtx_count = v;
+                self.pending_indexed = true;
+            }
+            m3d::END => {
+                if self.vtx_count > 0 {
+                    self.exec_draw(self.pending_indexed, self.base_vtx);
                 }
                 self.vtx_count = 0;
+                self.pending_indexed = false;
             }
-            m3d::SET_CONSTANT_BUFFER_SELECTOR_A => self.cb_sel_va = ((v as u64) << 32) | (self.cb_sel_va & 0xffff_ffff),
-            m3d::SET_CONSTANT_BUFFER_SELECTOR_B => self.cb_sel_va = (self.cb_sel_va & !0xffff_ffff) | v as u64,
-            m3d::SET_CONSTANT_BUFFER_SELECTOR_SIZE => self.cb_sel_size = v,
+            m3d::SET_CONSTANT_BUFFER_SELECTOR_A => self.cb_sel_size = v,
+            m3d::SET_CONSTANT_BUFFER_SELECTOR_B => self.cb_sel_va = ((v as u64) << 32) | (self.cb_sel_va & 0xffff_ffff),
+            m3d::SET_CONSTANT_BUFFER_SELECTOR_C => self.cb_sel_va = (self.cb_sel_va & !0xffff_ffff) | v as u64,
             m3d::SET_REPORT_SEMAPHORE_PAYLOAD_LOWER => self.sem_3d[0] = v,
             m3d::SET_REPORT_SEMAPHORE_PAYLOAD_UPPER => self.sem_3d[1] = v,
             m3d::SET_REPORT_SEMAPHORE_ADDRESS_LOWER => self.sem_3d[2] = v,
@@ -297,47 +328,54 @@ impl Gpu3D {
                 let a = ((self.sem_3d[3] as u64) << 32) | self.sem_3d[2] as u64;
                 self.w32(a, self.sem_3d[0]);
             }
-            val if (m3d::SET_VERTEX_ATTRIBUTE_FORMAT..m3d::SET_VERTEX_ATTRIBUTE_FORMAT + 64).contains(&val) => {
-                let idx = ((val - m3d::SET_VERTEX_ATTRIBUTE_FORMAT) / 4) as usize;
+            val if (m3d::SET_VERTEX_ATTRIBUTE_A..m3d::SET_VERTEX_ATTRIBUTE_A + 64).contains(&val) => {
+                let idx = ((val - m3d::SET_VERTEX_ATTRIBUTE_A) / 4) as usize;
                 self.attrs[idx] = v;
             }
-            val if (m3d::SET_VERTEX_STREAM_ENABLE..m3d::SET_VERTEX_STREAM_ENABLE + 0x40).contains(&val) => {
-                let s = ((val - m3d::SET_VERTEX_STREAM_ENABLE) / 0x10) as usize;
-                let field = (val - m3d::SET_VERTEX_STREAM_ENABLE) % 0x10;
+            val if (m3d::SET_VERTEX_STREAM_A_FORMAT..m3d::SET_VERTEX_STREAM_A_FORMAT + 0x40).contains(&val) => {
+                let s = ((val - m3d::SET_VERTEX_STREAM_A_FORMAT) / 0x10) as usize;
+                let field = (val - m3d::SET_VERTEX_STREAM_A_FORMAT) % 0x10;
                 if s < self.streams.len() {
                     match field {
-                        0 => self.streams[s].enabled = v != 0,
-                        4 => self.streams[s].stride = v,
-                        8 => self.streams[s].va = ((v as u64) << 32) | (self.streams[s].va & 0xffff_ffff),
-                        12 => self.streams[s].va = (self.streams[s].va & !0xffff_ffff) | v as u64,
+                        0 => {
+                            self.streams[s].stride = v & 0xfff;
+                            self.streams[s].enabled = (v & (1 << 12)) != 0;
+                        }
+                        4 => self.streams[s].va = ((v as u64) << 32) | (self.streams[s].va & 0xffff_ffff),
+                        8 => self.streams[s].va = (self.streams[s].va & !0xffff_ffff) | v as u64,
                         _ => {}
                     }
                 }
             }
-            val if (m3d::SET_VERTEX_STREAM_INSTANCE..m3d::SET_VERTEX_STREAM_INSTANCE + 16).contains(&val) => {
-                let s = ((val - m3d::SET_VERTEX_STREAM_INSTANCE) / 4) as usize;
+            val if (m3d::SET_VERTEX_STREAM_INSTANCE_A..m3d::SET_VERTEX_STREAM_INSTANCE_A + 16).contains(&val) => {
+                let s = ((val - m3d::SET_VERTEX_STREAM_INSTANCE_A) / 4) as usize;
                 if s < self.streams.len() {
-                    self.streams[s].instanced = v != 0;
+                    self.streams[s].instanced = (v & 1) != 0;
                 }
             }
-            val if (m3d::SET_PIPELINE_ENABLE..m3d::SET_PIPELINE_ENABLE + 0x200).contains(&val) => {
-                let st = ((val - m3d::SET_PIPELINE_ENABLE) / 0x40) as usize;
-                let field = (val - m3d::SET_PIPELINE_ENABLE) % 0x40;
+            val if (m3d::SET_PIPELINE_SHADER..m3d::SET_PIPELINE_SHADER + 0x200).contains(&val) => {
+                let st = ((val - m3d::SET_PIPELINE_SHADER) / 0x40) as usize;
+                let field = (val - m3d::SET_PIPELINE_SHADER) % 0x40;
                 if st < self.stages.len() {
                     match field {
-                        0 => self.stages[st].enabled = v != 0,
-                        4 => self.stages[st].prog_va = ((v as u64) << 32) | (self.stages[st].prog_va & 0xffff_ffff),
-                        8 => self.stages[st].prog_va = (self.stages[st].prog_va & !0xffff_ffff) | v as u64,
-                        12 => self.stages[st].regs = v,
+                        0x00 => self.stages[st].enabled = (v & 1) != 0,
+                        0x0c => self.stages[st].regs = v,
+                        0x10 => self.stages[st].bind_group = v & 7,
+                        0x14 => self.stages[st].prog_va = ((v as u64) << 32) | (self.stages[st].prog_va & 0xffff_ffff),
+                        0x18 => self.stages[st].prog_va = (self.stages[st].prog_va & !0xffff_ffff) | v as u64,
                         _ => {}
                     }
                 }
             }
             val if (m3d::BIND_GROUP_CONSTANT_BUFFER..m3d::BIND_GROUP_CONSTANT_BUFFER + 0x100).contains(&val) => {
-                let st = ((val - m3d::BIND_GROUP_CONSTANT_BUFFER) / 0x20) as usize;
-                if st < self.stages.len() && (v & 1) != 0 {
-                    self.stages[st].cb0_va = self.cb_sel_va;
-                    self.stages[st].cb0_size = self.cb_sel_size;
+                let group = (val - m3d::BIND_GROUP_CONSTANT_BUFFER) / 0x20;
+                if (v & 1) != 0 {
+                    for st in &mut self.stages {
+                        if st.bind_group == group {
+                            st.cb0_va = self.cb_sel_va;
+                            st.cb0_size = self.cb_sel_size;
+                        }
+                    }
                 }
             }
             _ => {}
@@ -371,15 +409,23 @@ impl Gpu3D {
             return true;
         }
         match self.depth_func {
-            1 => false,
-            2 => z < cur,
-            3 => z == cur,
-            4 => z <= cur,
-            5 => z > cur,
-            6 => z != cur,
-            7 => z >= cur,
+            0x0200 => false,
+            0x0201 => z < cur,
+            0x0202 => z == cur,
+            0x0203 => z <= cur,
+            0x0204 => z > cur,
+            0x0205 => z != cur,
+            0x0206 => z >= cur,
             _ => true,
         }
+    }
+
+    fn read_sph(&self, prog_va: u64) -> sex_bobbin::Sph {
+        let mut words = [0u32; sex_bobbin::SPH_BYTES / 4];
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = self.r32(prog_va + i as u64 * 4);
+        }
+        sex_bobbin::Sph(words)
     }
 
     fn exec_draw(&mut self, indexed: bool, vtx_off: i32) {
@@ -387,6 +433,16 @@ impl Gpu3D {
         let vs = self.stages[ShaderSlot::Vertex as usize].clone();
         let fs = self.stages[ShaderSlot::Fragment as usize].clone();
         assert!(vs.enabled && fs.enabled, "VS and FS must be bound");
+        let vs_sph = self.read_sph(vs.prog_va);
+        assert_eq!(vs_sph.get_bits(4, 0), sex_bobbin::sph::SPH_TYPE_VTG);
+        assert_eq!(vs_sph.get_bits(9, 5), sex_bobbin::sph::SPH_VERSION_AMPERE);
+        assert_eq!(vs_sph.get_bits(13, 10), sex_bobbin::sph::SHADER_TYPE_VERTEX);
+        assert_eq!(vs_sph.get_bits(431, 428), 0xf, "VS SPH must map Position");
+        let fs_sph = self.read_sph(fs.prog_va);
+        assert_eq!(fs_sph.get_bits(4, 0), sex_bobbin::sph::SPH_TYPE_PS);
+        assert_eq!(fs_sph.get_bits(9, 5), sex_bobbin::sph::SPH_VERSION_AMPERE);
+        assert_eq!(fs_sph.get_bits(13, 10), sex_bobbin::sph::SHADER_TYPE_PIXEL);
+        assert_eq!(fs_sph.get_bits(579, 576), 0xf, "FS SPH must map RT0");
         self.draws_executed += 1;
 
         let clip_x0 = self.scissor_rect[0] as i32;
@@ -538,7 +594,7 @@ impl Gpu3D {
         let mut r = [0u32; 256];
         let mut p = [false; 8];
         p[7] = true;
-        let mut pc = st.prog_va;
+        let mut pc = st.prog_va + sex_bobbin::SPH_BYTES as u64;
         let mut out_attr = [0u32; 0x100];
 
         loop {
@@ -626,7 +682,7 @@ impl Gpu3D {
         let mut lanes = [Lane {
             r: [0; 256],
             p: [false, false, false, false, false, false, false, true],
-            pc: st.prog_va,
+            pc: st.prog_va + sex_bobbin::SPH_BYTES as u64,
             done: false,
             killed: false,
             shfl_d: 255,
@@ -1225,8 +1281,8 @@ fn heavy_3d_scene_cull_vertex_fragment_depth_and_post_checksum() {
     }
 
     // 2. 3D Graphics pass (`0xC797` AMPERE_A): bind RT, Z32, clear, draw all 4 meshes (102,162 verts!)
-    let vs_prog = cx.upload_bytes(&shaders.vertex.bytes, 256);
-    let fs_prog = cx.upload_bytes(&shaders.fragment.bytes, 256);
+    let vs_prog = cx.upload_bytes(&shaders.vertex.program_bytes_with_sph(), 256);
+    let fs_prog = cx.upload_bytes(&shaders.fragment.program_bytes_with_sph(), 256);
     let post_prog = cx.upload_bytes(&shaders.post.bytes, 256);
 
     let mut pb3d_words = vec![0u32; 32768];
@@ -1466,16 +1522,18 @@ fn graphics_depth_occlusion_and_fragment_kill_work_on_3d_sim() {
     let vbytes: &[u8] = unsafe { core::slice::from_raw_parts(vdata.as_ptr() as *const u8, vdata.len() * 4) };
     let mut cx = Sim3DCtx::new();
     let vb_va = cx.upload_bytes(vbytes, 256);
-    let vs_va = cx.upload_bytes(&vk.bytes, 256);
-    let fs_va = cx.upload_bytes(&fk.bytes, 256);
+    let vs_va = cx.vram.alloc((sex_bobbin::SPH_BYTES + vk.bytes.len()) as u64, 256).unwrap();
+    let fs_va = cx.vram.alloc((sex_bobbin::SPH_BYTES + fk.bytes.len()) as u64, 256).unwrap();
     let (w, h) = (16u32, 16u32);
     let color_va = cx.vram.alloc((w * h * 4) as u64, 256).unwrap();
     let depth_va = cx.vram.alloc((w * h * 4) as u64, 256).unwrap();
     let root_va = cx.upload_u32s(&Root::default().0, 256);
 
-    let mut words = vec![0u32; 1024];
+    let mut words = vec![0u32; 2048];
     let mut p = Push::new(&mut words);
     graphics::init(&mut p).unwrap();
+    graphics::upload_kernel(&mut p, vs_va, &vk).unwrap();
+    graphics::upload_kernel(&mut p, fs_va, &fk).unwrap();
     graphics::set_render_targets(
         &mut p,
         Some(&ColorTarget { va: color_va, width: w, height: h, pitch: w * 4, format: graphics::RGBA8_UNORM }),
