@@ -196,13 +196,10 @@ pub fn set<D: Device>(fs: &mut Fs<'static, D>, path: &[u8], name: &[u8], op: u64
             let temp = &temp[..n];
             match fs.remove_path(temp) { Ok(()) | Err(Error::NotFound) => {} Err(e) => return Err(e) }
             let id = fs.create(temp, now)?;
-            let mut buf = alloc::vec![0u8; 64 * 1024];
-            let mut off = 0u64;
-            while off < src.size {
-                let got = fs.read(src.id, off, &mut buf)?;
-                if got == 0 { return Err(Error::Corrupt); }
-                fs.write(id, off, &buf[..got], now)?;
-                off += got as u64;
+            let mut buf = alloc::vec![0u8; 256 * 1024];
+            let copied = fs.copy_file_batched(src.id, id, &mut buf, now)?;
+            if copied < src.size {
+                return Err(Error::Corrupt);
             }
             save(fs, temp, path, plan::RESTORED, now)
         }

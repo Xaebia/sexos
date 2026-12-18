@@ -75,6 +75,29 @@ fn newest(tag: &[u8], key: &[u8]) -> Option<u64> {
 
 pub fn ms(cycles: u64, khz: u64) -> u64 { if khz == 0 { 0 } else { cycles / khz } }
 
+fn query_tantalize_stats() -> Option<(u16, u16, u16, bool)> {
+    const OP_TANTALIZE_STATS: u64 = 0x5008;
+    const TANTALIZE_REPLY_TAG: u64 = 0x544E;
+    let first = sex_pdx::ipc_recv::pdx_call_recv(sex_pdx::SLOT_SHELL, OP_TANTALIZE_STATS, 0, 0, 0).ok()?;
+    let deadline = sex_pdx::get_ticks().saturating_add(40);
+    let mut cur = first;
+    loop {
+        if let Some(m) = cur {
+            if m.type_id == 1 && m.caller_pd == sex_pdx::shell_ready::SHELL_PD_ID && ((m.arg0 >> 49) & 0x7FFF) == TANTALIZE_REPLY_TAG {
+                let shown = ((m.arg0 >> 48) & 1) != 0;
+                let pre = ((m.arg0 >> 32) & 0xFFFF) as u16;
+                let ess = ((m.arg0 >> 16) & 0xFFFF) as u16;
+                let post = (m.arg0 & 0xFFFF) as u16;
+                return Some((pre, ess, post, shown));
+            }
+        }
+        if sex_pdx::get_ticks() > deadline { break; }
+        cur = sex_pdx::pdx_try_listen_raw(0);
+        if cur.is_none() { let _ = sex_pdx::sys_wait_self_ticks(2); }
+    }
+    None
+}
+
 fn boot(khz: u64, sb: &mut Scrollback) {
     let entry = newest(b"[boot.kernel_entry]", b"tsc=");
     let shown = newest(b"[boot.desktop.shown]", b"tsc=");
@@ -83,6 +106,9 @@ fn boot(khz: u64, sb: &mut Scrollback) {
             ms(e, khz), ms(s.saturating_sub(e), khz), ms(s, khz), khz / 1000),
         (Some(e), None) => say!(sb, "score boot firmware_ms={} desktop_ms=unknown tsc_mhz={}", ms(e, khz), khz / 1000),
         _ => say!(sb, "score boot unknown (no [boot.kernel_entry] in the log)"),
+    }
+    if let Some((pre, ess, post, desktop_shown)) = query_tantalize_stats() {
+        say!(sb, "score boot tantalize pre={} ess={} post={} desktop_shown={}", pre, ess, post, desktop_shown as u8);
     }
 }
 

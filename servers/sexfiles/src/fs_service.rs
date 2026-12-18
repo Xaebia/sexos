@@ -2641,7 +2641,8 @@ pub fn run_from<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, base: 
             }
             let own = unsafe { &mut *core::ptr::addr_of_mut!(OWN) };
             let want = (r.length as usize).min(data.len()).min(own.len());
-            let n = fs.read(st.id, r.offset, &mut own[..want])?;
+            let mut spans = [sexfs::IoMutSpan { offset: r.offset, data: &mut own[..want] }];
+            let n = fs.read_vectored(st.id, &mut spans)?;
             data[..n].copy_from_slice(&own[..n]);
             Ok(n as u32)
         }
@@ -2654,7 +2655,8 @@ pub fn run_from<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, base: 
             own[..total].copy_from_slice(&data[..total]);
             // sexfs ends the write short after progress, as Linux does, so the counted
             // prefix commits with the rest.
-            Ok(fs.write(st.id, r.offset, &own[..total], now)? as u32)
+            let spans = [sexfs::IoSpan { offset: r.offset, data: &own[..total] }];
+            Ok(fs.write_vectored(st.id, &spans, now)? as u32)
         }
         w::TRUNCATE => { if base == sexfs::ROOT { image_cache::invalidate_path(path); } let st = fs.open_in(base, path)?; fs.truncate(st.id, r.offset, now)?; settle(fs)?; Ok(0) }
         w::SET_TIME => { let st = fs.open_in(base, path)?; fs.set_mtime(st.id, r.offset)?; settle(fs)?; Ok(0) }

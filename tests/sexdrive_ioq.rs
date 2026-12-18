@@ -245,3 +245,47 @@ fn cursor_coalesces_adjacent_runs_without_crossing_gaps_or_exceeding_cmd() {
     assert_eq!(p1, (1024 * 1024, 96 * 1024, 128 * 1024));
     assert_eq!(p2, (1024 * 1024 + 128 * 1024, 224 * 1024, 32 * 1024));
 }
+
+#[test]
+fn non_zero_copy_coalesced_bounce_completion_uses_exact_ragged_spans() {
+    // Ragged multi-run disk layout: variable lengths (< cmd, gaps, > cmd),
+    // completed out-of-order via bounce buffers (no zero-copy).
+    let runs = [
+        (0x10_0000u64, 12 * 1024u64),
+        (0x10_0000 + 12 * 1024, 20 * 1024), // coalesces with run 0 -> (at=0, len=32 KiB)
+        (0x40_0000, 4 * 1024),              // gap -> separate piece (at=32 KiB, len=4 KiB)
+        (0x80_0000, 80 * 1024),             // overflows cmd=64 KiB -> (at=36 KiB, len=64 KiB) then (at=100 KiB, len=16 KiB)
+    ];
+    let cmd = 64 * 1024u64;
+    let total_size: u64 = runs.iter().map(|r| r.1).sum();
+    let place = |i: usize| runs[i];
+
+    // Simulated disk backing and destination RAM buffer.
+    let mut dst = vec![0xAAu8; total_size as usize];
+    let expected: Vec<u8> = (0..total_size as usize).map(|i| ((i * 7 + 13) & 0xFF) as u8).collect();
+    let mut bounce = vec![vec![0u8; cmd as usize]; 4];
+
+    let mut batch = Batch::new(Ring::idle(64, 0, 0, 1), run_pieces_coalesced(runs.len(), place, cmd), 4);
+    let mut cur = Cursor::new();
+    let mut cids = Vec::new();
+    let mut cid_counter = 10u16;
+    while let Some((_piece, slot)) = batch.next_submit() {
+        let (_dev, at, len) = cur.next_coalesced(runs.len(), place, cmd).unwrap();
+        assert!(at + len <= total_size);
+        bounce[slot][..len as usize].copy_from_slice(&expected[at as usize..(at + len) as usize]);
+        cid_counter += 1;
+        batch.submitted_span(slot, cid_counter, at, len).unwrap();
+        cids.push(cid_counter);
+    }
+    assert_eq!(cids.len(), 4);
+
+    // Complete in reverse (out-of-order) and verify bounce copies write exact (at, len) ranges.
+    for (idx, &cid) in cids.iter().rev().enumerate() {
+        let done = batch.complete(idx as u32 + 1, cqe(cid, 1, 0)).unwrap();
+        assert_eq!(done.status, 0);
+        dst[done.at as usize..(done.at + done.len) as usize]
+            .copy_from_slice(&bounce[done.slot][..done.len as usize]);
+    }
+    assert!(batch.succeeded());
+    assert_eq!(dst, expected);
+}

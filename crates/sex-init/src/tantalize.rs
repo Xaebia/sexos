@@ -27,6 +27,67 @@ use crate::dag::{plan_boot_waves, ValidationError};
 /// `[boot.desktop.shown]` notice arrives (e.g. headless/non-quiet boot).
 pub const POST_DESKTOP_FALLBACK_MS: u64 = 5_000;
 
+/// Control opcodes shared by `sexinit`, `silk-shell`, `sexdisplay`, and `spindle`.
+pub const OP_PING: u64 = 0x5000;
+pub const OP_STATUS_SUMMARY: u64 = 0x5001;
+pub const OP_DOCTOR: u64 = 0x5002;
+pub const OP_FIX: u64 = 0x5003;
+pub const OP_REPORT_EXIT: u64 = 0x5004;
+pub const OP_RESTART: u64 = 0x5005;
+pub const OP_UNQUARANTINE: u64 = 0x5006;
+pub const OP_DESKTOP_SHOWN: u64 = 0x5007;
+pub const OP_TANTALIZE_STATS: u64 = 0x5008;
+pub const ERR_DENIED: u64 = u64::MAX - 1;
+
+/// Fixed Protection Domain identities checked by [`authorize_control_op`].
+pub const PD_DISPLAY: u32 = 1;
+pub const PD_SHELL: u32 = 3;
+pub const PD_SPINDLE_VIEWS: [u32; 3] = [12, 28, 29];
+
+/// Pure caller authorization check for `sexinit` / `Tantalize` control opcodes (Rule 3):
+/// - `OP_DESKTOP_SHOWN` is accepted ONLY from `sexdisplay` (PD 1).
+/// - `OP_TANTALIZE_STATS` is accepted ONLY from `silk-shell` (PD 3) or `Spindle` (`[12, 28, 29]`).
+/// - Mutating supervisor operations (`OP_FIX`, `OP_REPORT_EXIT`, `OP_RESTART`, `OP_UNQUARANTINE`)
+///   are restricted to kernel (`0`), `silk-shell` (`3`), or `Spindle` (`[12, 28, 29]`).
+/// - Arbitrary apps / unknown domains are always denied.
+pub fn authorize_control_op(caller_pd: u32, op: u64) -> bool {
+    let is_shell_or_spindle = caller_pd == PD_SHELL || PD_SPINDLE_VIEWS.contains(&caller_pd);
+    match op {
+        OP_DESKTOP_SHOWN => caller_pd == PD_DISPLAY,
+        OP_TANTALIZE_STATS => is_shell_or_spindle,
+        OP_FIX | OP_REPORT_EXIT | OP_RESTART | OP_UNQUARANTINE => {
+            caller_pd == 0 || is_shell_or_spindle
+        }
+        OP_PING | OP_STATUS_SUMMARY | OP_DOCTOR => {
+            caller_pd <= 14 || PD_SPINDLE_VIEWS.contains(&caller_pd) || (50..=55).contains(&caller_pd)
+        }
+        _ => true,
+    }
+}
+
+const TANTALIZE_REPLY_TAG: u64 = 0x544E;
+
+/// Pack `(desktop_shown, prewarm, essential, post_desktop)` counts into one tagged `u64` reply word.
+pub fn pack_tantalize_stats(pre: usize, ess: usize, post: usize, shown: bool) -> u64 {
+    (TANTALIZE_REPLY_TAG << 49)
+        | ((shown as u64) << 48)
+        | (((pre.min(0xFFFF)) as u64) << 32)
+        | (((ess.min(0xFFFF)) as u64) << 16)
+        | ((post.min(0xFFFF)) as u64)
+}
+
+/// Unpack a tagged word returned by [`pack_tantalize_stats`] into `(pre, ess, post, shown)`.
+pub const fn unpack_tantalize_stats(word: u64) -> Option<(u16, u16, u16, bool)> {
+    if ((word >> 49) & 0x7FFF) != TANTALIZE_REPLY_TAG {
+        return None;
+    }
+    let shown = ((word >> 48) & 1) != 0;
+    let pre = ((word >> 32) & 0xFFFF) as u16;
+    let ess = ((word >> 16) & 0xFFFF) as u16;
+    let post = (word & 0xFFFF) as u16;
+    Some((pre, ess, post, shown))
+}
+
 /// Early-boot scheduling stage for one service or startup app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BootStage {

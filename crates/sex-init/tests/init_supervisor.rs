@@ -568,3 +568,58 @@ quil kind=app enabled=0 restart=never after=silk-shell,sexfiles max_restarts=0 b
     assert!(pos("sexnet") < pos("tether"));
     assert!(pos("silk-shell") < pos("my-editor"));
 }
+
+#[test]
+fn tantalize_caller_authorization_rejects_unprivileged_and_wrong_senders() {
+    use sex_init::{
+        authorize_control_op, pack_tantalize_stats, unpack_tantalize_stats, OP_DESKTOP_SHOWN,
+        OP_DOCTOR, OP_FIX, OP_PING, OP_REPORT_EXIT, OP_RESTART, OP_TANTALIZE_STATS,
+        OP_UNQUARANTINE, PD_DISPLAY, PD_SHELL, PD_SPINDLE_VIEWS,
+    };
+
+    // OP_DESKTOP_SHOWN: ONLY sexdisplay (PD 1). Shell, Spindle, kernel, and apps must be denied.
+    assert!(authorize_control_op(PD_DISPLAY, OP_DESKTOP_SHOWN));
+    for denied in [0, PD_SHELL, 11, PD_SPINDLE_VIEWS[0], 15, 32, 99] {
+        assert!(
+            !authorize_control_op(denied, OP_DESKTOP_SHOWN),
+            "caller {} must not authorize OP_DESKTOP_SHOWN",
+            denied
+        );
+    }
+
+    // OP_TANTALIZE_STATS: ONLY silk-shell (PD 3) and Spindle ([12, 28, 29]).
+    assert!(authorize_control_op(PD_SHELL, OP_TANTALIZE_STATS));
+    for sp in PD_SPINDLE_VIEWS {
+        assert!(authorize_control_op(sp, OP_TANTALIZE_STATS));
+    }
+    for denied in [0, PD_DISPLAY, 11, 15, 32, 50, 99] {
+        assert!(
+            !authorize_control_op(denied, OP_TANTALIZE_STATS),
+            "caller {} must not read OP_TANTALIZE_STATS",
+            denied
+        );
+    }
+
+    // Mutating supervisor operations: ONLY kernel (0), silk-shell (3), or Spindle ([12, 28, 29]).
+    for op in [OP_FIX, OP_REPORT_EXIT, OP_RESTART, OP_UNQUARANTINE] {
+        assert!(authorize_control_op(0, op));
+        assert!(authorize_control_op(PD_SHELL, op));
+        assert!(authorize_control_op(PD_SPINDLE_VIEWS[0], op));
+        assert!(!authorize_control_op(PD_DISPLAY, op));
+        assert!(!authorize_control_op(15, op));
+        assert!(!authorize_control_op(40, op));
+    }
+
+    // Read-only ping/doctor allowed for core system services, denied for arbitrary apps (e.g. 15, 35).
+    assert!(authorize_control_op(PD_SHELL, OP_PING));
+    assert!(authorize_control_op(PD_SPINDLE_VIEWS[0], OP_DOCTOR));
+    assert!(!authorize_control_op(15, OP_PING));
+    assert!(!authorize_control_op(35, OP_DOCTOR));
+
+    // Stats wire packing round-trips pre/ess/post/shown cleanly and rejects untagged words.
+    let packed = pack_tantalize_stats(3, 4, 9, true);
+    assert_eq!(unpack_tantalize_stats(packed), Some((3, 4, 9, true)));
+    let packed_unshown = pack_tantalize_stats(3, 4, 9, false);
+    assert_eq!(unpack_tantalize_stats(packed_unshown), Some((3, 4, 9, false)));
+    assert_eq!(unpack_tantalize_stats(0), None);
+}

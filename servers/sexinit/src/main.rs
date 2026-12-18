@@ -21,8 +21,10 @@ extern crate alloc;
 
 use core::panic::PanicInfo;
 use sex_init::{
-    default_sexos_table, plan_boot_waves, Doctor, ServiceState, ServiceTable, Supervisor,
-    SupervisorAction, TantalizeScheduler,
+    authorize_control_op, default_sexos_table, pack_tantalize_stats, plan_boot_waves, Doctor,
+    ServiceState, ServiceTable, Supervisor, SupervisorAction, TantalizeScheduler, ERR_DENIED,
+    OP_DESKTOP_SHOWN, OP_DOCTOR, OP_FIX, OP_PING, OP_REPORT_EXIT, OP_RESTART, OP_STATUS_SUMMARY,
+    OP_TANTALIZE_STATS, OP_UNQUARANTINE,
 };
 use sex_pdx::{
     display_boot, get_ticks, pdx_reply, pdx_try_listen_raw, serial_println, sys_set_state,
@@ -53,25 +55,6 @@ fn panic(info: &PanicInfo) -> ! {
 const LISTEN_SLOT: u64 = 0;
 /// Supervisor timer cadence: 50 ms (20 Hz), zero busy-spin.
 const TICK_INTERVAL_MS: u64 = 50;
-
-/// Ping: returns `(wave_count << 32) | entry_count`.
-const OP_PING: u64 = 0x5000;
-/// Status summary: returns packed `(total << 48) | (enabled << 32) | (running << 16) | quarantined`.
-const OP_STATUS_SUMMARY: u64 = 0x5001;
-/// Run `sv doctor` without mutating: returns number of diagnostics (0 = healthy).
-const OP_DOCTOR: u64 = 0x5002;
-/// Run `sv fix`: returns number of repairs applied.
-const OP_FIX: u64 = 0x5003;
-/// Report service exit (`arg1 = pd_id`, `arg2 = exit_code as u64`): returns 1 if quarantined, 0 otherwise.
-const OP_REPORT_EXIT: u64 = 0x5004;
-/// Request clean restart (`arg1 = pd_id`): returns 1 if scheduled, 0 if unknown PD.
-const OP_RESTART: u64 = 0x5005;
-/// Clear crash-loop quarantine (`arg1 = pd_id`): returns 1 if cleared, 0 otherwise.
-const OP_UNQUARANTINE: u64 = 0x5006;
-/// Notify `sexinit` that `[boot.desktop.shown]` has painted; unlocks deferred `PostDesktop` work.
-const OP_DESKTOP_SHOWN: u64 = 0x5007;
-/// Query `TantalizeScheduler` stage counts: `(prewarm << 32) | (essential << 16) | post_desktop`.
-const OP_TANTALIZE_STATS: u64 = 0x5008;
 
 /// Map well-known SexOS Protection Domain IDs (`kernel/src/init.rs`) to service names.
 fn pd_to_name(pd_id: u32) -> Option<&'static str> {
@@ -122,10 +105,15 @@ fn handle_message(
     tantalize: &mut Option<TantalizeScheduler>,
     quiet_desktop: bool,
     now_ms: u64,
+    caller_pd: u32,
     op: u64,
     arg1: u64,
     arg2: u64,
 ) -> u64 {
+    if !authorize_control_op(caller_pd, op) {
+        serial_println!("[sexinit.denied] caller_pd={} op={:#x}", caller_pd, op);
+        return ERR_DENIED;
+    }
     match op {
         OP_PING => {
             let waves = plan_boot_waves(table).map(|p| p.waves.len() as u64).unwrap_or(0);
@@ -214,7 +202,7 @@ fn handle_message(
         OP_TANTALIZE_STATS => {
             if let Some(sched) = tantalize.as_ref() {
                 let (pre, ess, post) = sched.counts_by_stage();
-                ((pre as u64) << 32) | ((ess as u64) << 16) | (post as u64)
+                pack_tantalize_stats(pre, ess, post, sched.desktop_shown())
             } else {
                 0
             }
@@ -310,6 +298,7 @@ pub extern "C" fn _start() -> ! {
                 &mut tantalize,
                 quiet,
                 now_ms,
+                msg.caller_pd,
                 msg.arg0,
                 msg.arg1,
                 msg.arg2,

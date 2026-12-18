@@ -943,6 +943,26 @@ pub extern "C" fn _start() -> ! {
         if msg.type_id == sex_pdx::program_memory::OP_PRESSURE && msg.caller_pd == 0 { unsafe { MEMORY_LAST_LOOK = 0; } continue; }
         // The kernel: Denim started again and a program's packed memory was lost.
         if unsafe { denim_notice::receive(&msg) } { continue; }
+        if msg.type_id == sex_init::OP_DESKTOP_SHOWN {
+            if sex_init::authorize_control_op(msg.caller_pd, sex_init::OP_DESKTOP_SHOWN) {
+                unsafe { boot_windows::mark_desktop_shown(msg.arg0.max(sex_pdx::get_ticks())); }
+            } else {
+                sex_pdx::serial_record!("[tantalize.denied] caller_pd={} op={:#x}", msg.caller_pd, msg.type_id);
+            }
+            continue;
+        }
+        if msg.type_id == sex_init::OP_TANTALIZE_STATS {
+            let reply = if sex_init::authorize_control_op(msg.caller_pd, sex_init::OP_TANTALIZE_STATS) {
+                unsafe { boot_windows::tantalize_stats_word() }
+            } else {
+                sex_pdx::serial_record!("[tantalize.denied] caller_pd={} op={:#x}", msg.caller_pd, msg.type_id);
+                sex_init::ERR_DENIED
+            };
+            if msg.caller_pd != 0 {
+                let _ = sex_pdx::pdx_reply(msg.caller_pd, reply);
+            }
+            continue;
+        }
         unsafe {
             if shell_lifecycle_hint(&msg) { continue; }
             if restricted_routes::receive(&msg){continue;}

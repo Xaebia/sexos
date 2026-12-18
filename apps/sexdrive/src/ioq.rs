@@ -153,13 +153,20 @@ impl Ring {
 pub struct InFlight {
     cids: [u16; MAX_IN_FLIGHT],
     pieces: [u32; MAX_IN_FLIGHT],
+    spans: [(u64, u64); MAX_IN_FLIGHT],
     used: u32,
     limit: usize,
 }
 
 impl InFlight {
     pub fn new(limit: usize) -> Self {
-        InFlight { cids: [0; MAX_IN_FLIGHT], pieces: [0; MAX_IN_FLIGHT], used: 0, limit: limit.min(MAX_IN_FLIGHT) }
+        InFlight {
+            cids: [0; MAX_IN_FLIGHT],
+            pieces: [0; MAX_IN_FLIGHT],
+            spans: [(0, 0); MAX_IN_FLIGHT],
+            used: 0,
+            limit: limit.min(MAX_IN_FLIGHT),
+        }
     }
     pub fn len(&self) -> usize { self.used.count_ones() as usize }
     pub fn is_empty(&self) -> bool { self.used == 0 }
@@ -188,17 +195,26 @@ impl InFlight {
     }
     /// Refuses a used slot, one past the limit, or a CID already in flight.
     pub fn insert(&mut self, slot: usize, cid: u16, piece: u32) -> bool {
+        self.insert_span(slot, cid, piece, 0, 0)
+    }
+    /// Same as `insert`, additionally recording the submitted buffer `(at, len)` span.
+    pub fn insert_span(&mut self, slot: usize, cid: u16, piece: u32, at: u64, len: u64) -> bool {
         if slot >= self.limit || self.used & (1 << slot) != 0 || self.find(cid).is_some() { return false; }
         self.cids[slot] = cid;
         self.pieces[slot] = piece;
+        self.spans[slot] = (at, len);
         self.used |= 1 << slot;
         true
     }
     /// The CID and piece of a used slot, which becomes free.
     pub fn take(&mut self, slot: usize) -> Option<(u16, u32)> {
+        self.take_span(slot).map(|(cid, piece, _)| (cid, piece))
+    }
+    /// The CID, piece, and submitted `(at, len)` span of a used slot, which becomes free.
+    pub fn take_span(&mut self, slot: usize) -> Option<(u16, u32, (u64, u64))> {
         if slot >= self.limit || self.used & (1 << slot) == 0 { return None; }
         self.used &= !(1 << slot);
-        Some((self.cids[slot], self.pieces[slot]))
+        Some((self.cids[slot], self.pieces[slot], self.spans[slot]))
     }
 }
 
@@ -208,6 +224,8 @@ pub struct Done {
     pub slot: usize,
     pub cid: u16,
     pub piece: u32,
+    pub at: u64,
+    pub len: u64,
     pub status: u32,
     /// The phase the CQE carried (the one expected before it was consumed).
     pub phase: u32,
@@ -246,12 +264,16 @@ impl Batch {
     }
     /// Record the SQE written for `next_submit`'s answer; returns its SQ index.
     pub fn submitted(&mut self, slot: usize, cid: u16) -> Option<u32> {
+        self.submitted_span(slot, cid, 0, 0)
+    }
+    /// Record the SQE written for `next_submit` along with exact submitted `(at, len)` span.
+    pub fn submitted_span(&mut self, slot: usize, cid: u16, at: u64, len: u64) -> Option<u32> {
         if self.stopped || self.next >= self.pieces || self.ring.sq_free() == 0 { return None; }
-        if !self.flight.insert(slot, cid, self.next) { return None; }
-        let at = self.ring.push()?;
+        if !self.flight.insert_span(slot, cid, self.next, at, len) { return None; }
+        let sq = self.ring.push()?;
         self.next += 1;
         self.most_in_flight = self.most_in_flight.max(self.flight.len());
-        Some(at)
+        Some(sq)
     }
     /// No more submissions; what is in flight is still reaped.
     pub fn stop(&mut self) { self.stopped = true; }
@@ -263,7 +285,7 @@ impl Batch {
         if !self.ring.fresh(dw3) { return Err(Refused::Stale); }
         let cid = cid(dw3);
         let slot = self.flight.find(cid).ok_or(Refused::Foreign(cid))?;
-        let (_, piece) = self.flight.take(slot).ok_or(Refused::Foreign(cid))?;
+        let (_, piece, (at, len)) = self.flight.take_span(slot).ok_or(Refused::Foreign(cid))?;
         let phase = self.ring.phase;
         self.ring.consume(dw2);
         // Nothing left in flight means the device read every SQE we wrote.
@@ -274,7 +296,7 @@ impl Batch {
             if self.first_error.is_none() { self.first_error = Some((cid, status)); }
             self.stopped = true;
         }
-        Ok(Done { slot, cid, piece, status, phase })
+        Ok(Done { slot, cid, piece, at, len, status, phase })
     }
     pub fn finished(&self) -> bool { self.flight.is_empty() && (self.stopped || self.next >= self.pieces) }
     /// Every piece went out and came back without an error.

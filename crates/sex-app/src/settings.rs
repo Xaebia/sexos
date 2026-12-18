@@ -9,30 +9,20 @@ pub use sex_pdx::config::schema::{self, id, Key, Kind, KEYS};
 pub type Error = u8;
 pub const UNAVAILABLE: Error = 0xFF;
 
-/// Process-local cache of `(generation, theme, accent, language)` so repeated lookups
-/// during app launch and `follow_settings()` avoid redundant PDX round-trips unless
-/// the settings generation changes.
-struct AppearanceCache {
-    valid: bool,
-    generation: u64,
-    theme: i32,
-    accent: i32,
-    language: Option<i32>,
+#[path = "settings_cache.rs"]
+mod settings_cache;
+use settings_cache::SettingsCache;
+
+static mut SETTINGS_CACHE: SettingsCache = SettingsCache::new();
+
+fn invalidate_cache() {
+    unsafe {
+        (*core::ptr::addr_of_mut!(SETTINGS_CACHE)).invalidate();
+    }
 }
 
-static mut APPEARANCE_CACHE: AppearanceCache = AppearanceCache {
-    valid: false,
-    generation: 0,
-    theme: 0,
-    accent: 0,
-    language: None,
-};
-
-fn invalidate_appearance_cache() {
-    unsafe {
-        (*core::ptr::addr_of_mut!(APPEARANCE_CACHE)).valid = false;
-        (*core::ptr::addr_of_mut!(APPEARANCE_CACHE)).language = None;
-    }
+fn cache_mut() -> &'static mut SettingsCache {
+    unsafe { &mut *core::ptr::addr_of_mut!(SETTINGS_CACHE) }
 }
 
 fn mine(m: &sex_pdx::PdxMessage) -> bool {
@@ -71,28 +61,20 @@ fn ok(r: c::Reply) -> Result<c::Reply, Error> { if r.status == c::OK { Ok(r) } e
 /// The setting's current value.
 pub fn get(key: u16) -> Result<i32, Error> {
     if key == id::LANGUAGE {
-        let cached = unsafe { &*core::ptr::addr_of!(APPEARANCE_CACHE) };
-        if cached.valid {
-            if let Some(lang) = cached.language {
-                return Ok(lang);
-            }
+        let gen = generation()?;
+        if let Some(lang) = cache_mut().get_language(gen) {
+            return Ok(lang);
         }
+        let val = ok(call(c::GET, key, 0)?).map(|r| r.value)?;
+        cache_mut().set_language(gen, val);
+        return Ok(val);
     }
-    let val = ok(call(c::GET, key, 0)?).map(|r| r.value)?;
-    if key == id::LANGUAGE {
-        unsafe {
-            let c = &mut *core::ptr::addr_of_mut!(APPEARANCE_CACHE);
-            if c.valid {
-                c.language = Some(val);
-            }
-        }
-    }
-    Ok(val)
+    ok(call(c::GET, key, 0)?).map(|r| r.value)
 }
 /// Changes a setting; Files checks the key, the range and that this program may.
 /// `NOT_SAVED` means it holds until restart but could not be written.
 pub fn set(key: u16, value: i32) -> Result<(), Error> {
-    invalidate_appearance_cache();
+    invalidate_cache();
     ok(call(c::SET, key, value as u32 as u64)?).map(|_| ())
 }
 /// The settings generation: it grows with every change anyone makes.
@@ -101,20 +83,12 @@ pub fn generation() -> Result<u64, Error> { ok(call(c::GENERATION, 0, 0)?).map(|
 /// (`appearance.theme`, `appearance.accent`), cached by generation for zero-IPC fast path.
 pub fn appearance() -> Result<(i32, i32), Error> {
     let gen = generation()?;
-    let cached = unsafe { &*core::ptr::addr_of!(APPEARANCE_CACHE) };
-    if cached.valid && cached.generation == gen {
-        return Ok((cached.theme, cached.accent));
+    if let Some(pair) = cache_mut().get_appearance(gen) {
+        return Ok(pair);
     }
     let theme = ok(call(c::GET, id::THEME, 0)?).map(|r| r.value)?;
     let accent = ok(call(c::GET, id::ACCENT, 0)?).map(|r| r.value)?;
-    unsafe {
-        let c = &mut *core::ptr::addr_of_mut!(APPEARANCE_CACHE);
-        c.valid = true;
-        c.generation = gen;
-        c.theme = theme;
-        c.accent = accent;
-        c.language = None;
-    }
+    cache_mut().set_appearance(gen, theme, accent);
     Ok((theme, accent))
 }
 

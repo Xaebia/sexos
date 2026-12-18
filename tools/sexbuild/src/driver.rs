@@ -324,6 +324,52 @@ pub struct FastBuildReport {
     pub elapsed_ms: u64,
 }
 
+/// Recursively digests all Rust/build inputs under `dir` in deterministic path order.
+fn hash_tree_inputs(dir: &Path, base: &Path, key_material: &mut Vec<u8>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if matches!(name, "target" | ".git" | "iso_root") {
+            continue;
+        }
+        if path.is_dir() {
+            hash_tree_inputs(&path, base, key_material);
+        } else if path.is_file() {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if matches!(ext, "rs" | "toml" | "s" | "S" | "json" | "ld") {
+                if let Ok(rel) = path.strip_prefix(base) {
+                    key_material.extend_from_slice(rel.to_string_lossy().as_bytes());
+                }
+                if let Ok(bytes) = fs::read(&path) {
+                    key_material.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                    key_material.extend_from_slice(&sex_build::cache::sha256(&bytes).0);
+                }
+            }
+        }
+    }
+}
+
+/// Computes a workspace-wide digest of shared crates, root `Cargo.toml`, and `Cargo.lock`.
+fn workspace_inputs_digest(root: &Path) -> [u8; 32] {
+    let mut buf = Vec::new();
+    for rel in ["Cargo.lock", "Cargo.toml", "sexos_build_spec.toml"] {
+        let p = root.join(rel);
+        if let Ok(bytes) = fs::read(&p) {
+            buf.extend_from_slice(rel.as_bytes());
+            buf.extend_from_slice(&sex_build::cache::sha256(&bytes).0);
+        }
+    }
+    let crates_dir = root.join("crates");
+    if crates_dir.is_dir() {
+        hash_tree_inputs(&crates_dir, root, &mut buf);
+    }
+    sex_build::cache::sha256(&buf).0
+}
+
 /// Executes independent `cargo_manifest` stages in parallel worker waves with a persistent
 /// content-addressed [`sex_build::cache::BuildCache`] (restoring cached artifacts via
 /// hardlink/copy without re-invoking `cargo` or `scan_file` when inputs match).
@@ -362,6 +408,7 @@ pub fn run_fast_build(root: &Path, spec_path: &Path, policy: &FastCompilePolicy)
         }
     }
 
+    let workspace_digest = workspace_inputs_digest(root);
     let mut cache_hits = 0usize;
     let mut compiled = 0usize;
     let mut parallel_waves = 0usize;
@@ -384,13 +431,17 @@ pub fn run_fast_build(root: &Path, spec_path: &Path, policy: &FastCompilePolicy)
                 _ => "servers",
             };
             let rf = policy.rustflags_for(root, group, &format!("-C relocation-model=pic -C link-arg=-pie {extra_rf}"));
-            let manifest_bytes = fs::read(root.join(manifest)).unwrap_or_default();
+            let manifest_path = root.join(manifest);
             let mut key_material = Vec::new();
+            key_material.extend_from_slice(&workspace_digest);
             key_material.extend_from_slice(manifest.as_bytes());
             key_material.extend_from_slice(target.as_bytes());
             key_material.extend_from_slice(profile.as_bytes());
+            key_material.extend_from_slice(std_arg.as_bytes());
             key_material.extend_from_slice(rf.as_bytes());
-            key_material.extend_from_slice(&manifest_bytes);
+            if let Some(pkg_dir) = manifest_path.parent() {
+                hash_tree_inputs(pkg_dir, root, &mut key_material);
+            }
             let key = ArtifactKey(sha256(&key_material));
             let blob = blobs_dir.join(format!("{}.bin", key.0.to_hex()));
 
@@ -1336,10 +1387,10 @@ consumed_inputs = ["iso_root/programs/moanplug"]
         let dir = std::env::temp_dir().join(format!("sexbuild-fast-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("bin")).unwrap();
-        fs::create_dir_all(dir.join("crates/a")).unwrap();
-        fs::create_dir_all(dir.join("crates/b")).unwrap();
-        fs::write(dir.join("crates/a/Cargo.toml"), b"[package]\nname=\"a\"\n").unwrap();
-        fs::write(dir.join("crates/b/Cargo.toml"), b"[package]\nname=\"b\"\n").unwrap();
+        fs::create_dir_all(dir.join("apps/a/src")).unwrap();
+        fs::create_dir_all(dir.join("apps/b/src")).unwrap();
+        fs::write(dir.join("apps/a/Cargo.toml"), b"[package]\nname=\"a\"\n").unwrap();
+        fs::write(dir.join("apps/b/Cargo.toml"), b"[package]\nname=\"b\"\n").unwrap();
         fs::write(dir.join("art_a"), b"elf-a").unwrap();
         fs::write(dir.join("art_b"), b"elf-b").unwrap();
 
@@ -1361,13 +1412,13 @@ target = "x86_64-sex.json"
 [[stage]]
 id = "a"
 action = "cargo_manifest"
-manifest = "crates/a/Cargo.toml"
+manifest = "apps/a/Cargo.toml"
 source_artifact = "art_a"
 dest_artifact = "out/a"
 [[stage]]
 id = "b"
 action = "cargo_manifest"
-manifest = "crates/b/Cargo.toml"
+manifest = "apps/b/Cargo.toml"
 source_artifact = "art_b"
 dest_artifact = "out/b"
 "#;
@@ -1389,7 +1440,7 @@ dest_artifact = "out/b"
         std::env::set_var("PATH", format!("{}:{orig_path}", dir.join("bin").display()));
         let r1 = run_fast_build(&dir, &spec_path, &policy).unwrap();
         let r2 = run_fast_build(&dir, &spec_path, &policy).unwrap();
-        std::env::set_var("PATH", orig_path);
+        std::env::set_var("PATH", orig_path.clone());
 
         assert_eq!(r1.stages_total, 2);
         assert_eq!(r1.compiled, 2);
@@ -1402,6 +1453,21 @@ dest_artifact = "out/b"
         assert_eq!(fs::read(dir.join("out/a")).unwrap(), b"elf-a");
         assert_eq!(fs::read(dir.join("out/b")).unwrap(), b"elf-b");
         assert_eq!(fs::read_to_string(&calls_log).unwrap().lines().count(), 2);
+
+        // Editing a `.rs` file inside `apps/a/src` MUST invalidate ONLY `a`'s ArtifactKey.
+        fs::write(dir.join("apps/a/src/lib.rs"), b"pub fn v() -> u32 { 1 }\n").unwrap();
+        std::env::set_var("PATH", format!("{}:{orig_path}", dir.join("bin").display()));
+        let r3 = run_fast_build(&dir, &spec_path, &policy).unwrap();
+        std::env::set_var("PATH", orig_path.clone());
+        assert_eq!(r3.compiled, 1, "modifying a/src/lib.rs must rebuild `a` cleanly");
+        assert_eq!(r3.cache_hits, 1, "unmodified `b` remains a cache hit");
+
+        // Editing `Cargo.lock` must invalidate all packages.
+        fs::write(dir.join("Cargo.lock"), b"# lock v2\n").unwrap();
+        std::env::set_var("PATH", format!("{}:{orig_path}", dir.join("bin").display()));
+        let r4 = run_fast_build(&dir, &spec_path, &policy).unwrap();
+        std::env::set_var("PATH", orig_path);
+        assert_eq!(r4.compiled, 2, "modifying Cargo.lock must invalidate both stages");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1080,7 +1080,7 @@ fn nvme_batch_runs(write: bool, runs: usize, place: impl Fn(usize) -> (u64, u64)
             let Some(transfer) = batch_command(write, slot, cid, device, len, va + at, piece_loan, io_sq_va, batch.ring.sq_tail) else {
                 status = BLOCK_ERR_NO_DEVICE; batch.stop(); break;
             };
-            if batch.submitted(slot, cid).is_none() { status = BLOCK_ERR_NO_DEVICE; batch.stop(); break; }
+            if batch.submitted_span(slot, cid, at, len).is_none() { status = BLOCK_ERR_NO_DEVICE; batch.stop(); break; }
             transfers[slot] = Some(transfer);
             fresh[count] = slot;
             count += 1;
@@ -1116,8 +1116,12 @@ fn nvme_batch_runs(write: bool, runs: usize, place: impl Fn(usize) -> (u64, u64)
                 serial_println!("[sexdrive.nvme.batch.err] reason=status_fail op={} cid={} sc={} sct={} dw3={:#x}",
                     if write { "WRITE" } else { "READ" }, done.cid, done.status & 0xFF, (done.status >> 8) & 0x7, cqe.1);
             } else if !write && !zero_copy {
-                // The CQE was observed (acquire), so this command's data is complete.
-                let (at, len) = ioq::piece(done.piece, size, run);
+                // The CQE was observed (acquire), so this command's exact submitted
+                // `(at, len)` span in its bounce buffer is complete.
+                let (at, len) = (done.at, done.len);
+                if len == 0 || at.checked_add(len).is_none_or(|end| end > size) {
+                    return BLOCK_ERR_BAD_LEN;
+                }
                 unsafe { core::ptr::copy_nonoverlapping(transfer.buffer.virtual_address as *const u8, (va + at) as *mut u8, len as usize); }
             }
             drop(transfer);

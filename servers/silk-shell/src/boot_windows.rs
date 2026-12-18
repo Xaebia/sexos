@@ -15,8 +15,17 @@ const SPINDLE_GIVE_UP_TICKS: u64 = 20_000;
 /// When boot first owed Spindle, and whether the wait was reported.
 static mut WAIT_SINCE: u64 = 0;
 static mut WAIT_TOLD: u8 = 0;
+static mut TANTALIZE_SCHED: Option<sex_init::TantalizeScheduler> = None;
 
 pub(super) unsafe fn initialize() {
+    TANTALIZE_SCHED = sex_init::TantalizeScheduler::from_table(&sex_init::default_sexos_table(), sex_pdx::get_ticks()).ok();
+    if let Some(sched) = (*core::ptr::addr_of_mut!(TANTALIZE_SCHED)).as_mut() {
+        let now = sex_pdx::get_ticks();
+        for ready in ["sexdisplay", "sexdrive", "sexinput", "sexfiles", "silk-shell"] {
+            sched.mark_ready(ready, now);
+        }
+        let _ = sched.poll_ready(now);
+    }
     sex_pdx::serial_record!("[shell.boot.quiet] desktop={} restarts={}",
         sex_pdx::display_boot::quiet_desktop() as u8, sex_pdx::crash_log::restarts());
     // On a quiet desktop Spindle (and with it the saved tether) starts on every boot:
@@ -58,6 +67,31 @@ pub(super) unsafe fn next_wake() -> Option<u64> {
 /// True while boot_windows is still deciding or starting Spindle (so `startup::poll`
 /// lets Spindle open first without another startup window stealing initial focus).
 pub(super) unsafe fn spindle_pending() -> bool { SPINDLE_PENDING }
+
+/// Records `[boot.desktop.shown]` from authenticated Display (PD 1) and unlocks
+/// deferred `PostDesktop` Tantalize services without disturbing Spindle priority.
+pub(super) unsafe fn mark_desktop_shown(now_ms: u64) {
+    if let Some(sched) = (*core::ptr::addr_of_mut!(TANTALIZE_SCHED)).as_mut() {
+        if sched.on_desktop_shown(now_ms) {
+            let launched = sched.poll_ready(now_ms);
+            sex_pdx::serial_record!(
+                "[tantalize.desktop_shown] ms={} released={}",
+                now_ms,
+                launched.len()
+            );
+        }
+    }
+}
+
+/// Packed `(pre, ess, post, desktop_shown)` statistics for authorized callers (`OP_TANTALIZE_STATS`).
+pub(super) unsafe fn tantalize_stats_word() -> u64 {
+    if let Some(sched) = (*core::ptr::addr_of!(TANTALIZE_SCHED)).as_ref() {
+        let (pre, ess, post) = sched.counts_by_stage();
+        sex_init::pack_tantalize_stats(pre, ess, post, sched.desktop_shown())
+    } else {
+        sex_init::pack_tantalize_stats(0, 0, 0, false)
+    }
+}
 
 /// A running Spindle program (the terminal, not Whorl), if any.
 unsafe fn spindle_running() -> bool {
