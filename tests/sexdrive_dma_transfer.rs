@@ -219,6 +219,11 @@ mod driver_read {
     fn ahci_read_into_mapped_va(_: u64, _: u64, _: u64) -> u64 { unreachable!() }
     fn ahci_write(_: u64, _: u64, _: u64) -> u64 { unreachable!() }
     fn ahci_flush() -> u64 { unreachable!() }
+    mod virtio_blk { pub fn stop_io() {} pub fn sectors() -> u64 { 0 } }
+    fn serving_virtio() -> bool { false }
+    fn virtio_read_into_mapped_va(_: u64, _: u64, _: u64) -> u64 { unreachable!() }
+    fn virtio_write(_: u64, _: u64, _: u64) -> u64 { unreachable!() }
+    fn virtio_flush() -> u64 { unreachable!() }
     include!(env!("SEXDRIVE_READ_PATH_SOURCE"));
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
