@@ -451,7 +451,24 @@ impl Host for Program<'_> {
     }
     fn display_metrics(&mut self) -> (u32, u32, u32) {
         let (w, h) = window_dims(self.window);
-        (w as u32, h as u32, 60)
+        let refresh_hz = sex_pdx::pdx_call_checked(
+            sex_pdx::SLOT_DISPLAY,
+            sex_pdx::gpu_direct::OP_SWAPCHAIN_QUERY_CAPS,
+            self.window.surface(),
+            0,
+            0,
+        )
+        .ok()
+        .and_then(|packed| {
+            if (packed & (1u64 << 63)) != 0 {
+                None
+            } else {
+                let hz = ((packed >> 48) & 0xFFFF) as u32;
+                (hz > 0).then_some(hz.min(360))
+            }
+        })
+        .unwrap_or(60);
+        (w as u32, h as u32, refresh_hz)
     }
     fn vulkan_backend(&mut self) -> Option<&mut dyn VulkanBackend> {
         Some(&mut self.vk_backend)

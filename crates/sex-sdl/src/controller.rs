@@ -1063,8 +1063,23 @@ pub fn encode_output_report(
     encode_output_report_for_bus(kind, BUS_USB, low_freq, high_freq, led)
 }
 
+/// IEEE 802.3 CRC-32 (`0xEDB88320`, adopted from PR #1076 `sex-gamepad/src/crc.rs`)
+/// required on Sony DualSense (`0x31`) and DualShock 4 (`0x11`) Bluetooth output reports
+/// seeded with `[0xA2]`.
+fn sony_bt_crc32(report_prefix: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &b in [0xA2u8].iter().chain(report_prefix.iter()) {
+        c ^= u32::from(b);
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+    }
+    !c
+}
+
 /// Build a hardware HID output report for rumble + RGB LED color for USB or Bluetooth.
-/// Follows Linux `hid-playstation.c`, `xpad.c`, and `hid-nintendo.c` packet layouts.
+/// Follows Linux `hid-playstation.c`, `xpad.c`, and `hid-nintendo.c` packet layouts,
+/// including Sony Bluetooth CRC-32 trailing checksum (`0xA2` seed) from `#1076`.
 pub fn encode_output_report_for_bus(
     kind: ControllerType,
     bus: u16,
@@ -1077,17 +1092,21 @@ pub fn encode_output_report_for_bus(
     match kind {
         ControllerType::Ps5 => {
             if bus == BUS_BLUETOOTH {
-                // DualSense Bluetooth output report 0x31 (78 bytes; tag 0x02 at byte 1).
+                // DualSense Bluetooth output report 0x31 (78 bytes: header 0x31/seq/0x10,
+                // 47-byte common payload at 3..50, IEEE CRC-32 at 74..78).
                 let mut buf = vec![0u8; 78];
                 buf[0] = 0x31;
-                buf[1] = 0x02;
-                buf[2] = 0x03; // rumble + trigger haptics bits
-                buf[3] = 0x04; // LED color bit
-                buf[4] = weak;
-                buf[5] = strong;
-                buf[46] = led[0];
-                buf[47] = led[1];
-                buf[48] = led[2];
+                buf[1] = 0x00;
+                buf[2] = 0x10;
+                buf[3] = 0x03; // rumble + trigger haptics bits
+                buf[4] = 0x04; // LED color bit
+                buf[5] = weak;
+                buf[6] = strong;
+                buf[47] = led[0];
+                buf[48] = led[1];
+                buf[49] = led[2];
+                let crc = sony_bt_crc32(&buf[..74]);
+                buf[74..78].copy_from_slice(&crc.to_le_bytes());
                 buf
             } else {
                 let mut buf = vec![0u8; 48];
@@ -1104,7 +1123,7 @@ pub fn encode_output_report_for_bus(
         }
         ControllerType::Ps4 => {
             if bus == BUS_BLUETOOTH {
-                // DualShock 4 Bluetooth output report 0x11 (78 bytes; hid-playstation.c).
+                // DualShock 4 Bluetooth output report 0x11 (78 bytes + CRC-32; hid-playstation.c).
                 let mut buf = vec![0u8; 78];
                 buf[0] = 0x11;
                 buf[1] = 0xC0;
@@ -1114,6 +1133,8 @@ pub fn encode_output_report_for_bus(
                 buf[8] = led[0];
                 buf[9] = led[1];
                 buf[10] = led[2];
+                let crc = sony_bt_crc32(&buf[..74]);
+                buf[74..78].copy_from_slice(&crc.to_le_bytes());
                 buf
             } else {
                 let mut buf = vec![0u8; 32];
@@ -1129,10 +1150,11 @@ pub fn encode_output_report_for_bus(
         }
         ControllerType::XboxOne => {
             if bus == BUS_BLUETOOTH {
-                // Xbox Wireless BT rumble report 0x03.
-                vec![0x03, 0x0F, 0x00, 0x00, strong, weak, 0xFF, 0x00, 0x01]
+                // Xbox Wireless BT rumble report 0x03 (0..=100 motor scale per xpad/hid-microsoft).
+                vec![0x03, 0x0F, 0x00, 0x00, (low_freq >> 9) as u8, (high_freq >> 9) as u8, 0xFF, 0x00, 0x01]
             } else {
-                vec![0x09, 0x00, 0x00, 0x09, 0x00, 0x0F, 0x00, 0x00, strong, weak, 0xFF, 0x00, 0x00]
+                // Xbox One GIP rumble (0x09): strong/weak scaled 0..=100 per Linux `xpad.c`.
+                vec![0x09, 0x00, 0x00, 0x09, 0x00, 0x0F, 0x00, 0x00, (low_freq >> 9) as u8, (high_freq >> 9) as u8, 0xFF, 0x00, 0x00]
             }
         }
         ControllerType::Xbox360 => vec![0x00, 0x08, 0x00, strong, weak, 0x00, 0x00, 0x00],
@@ -2621,12 +2643,16 @@ mod tests {
         assert!(sw[3] > 0 && sw[7] > 0);
         let ds_bt = encode_output_report_for_bus(ControllerType::Ps5, BUS_BLUETOOTH, 0x8000, 0x4000, [10, 20, 30]);
         assert_eq!(ds_bt[0], 0x31);
+        assert_eq!(ds_bt[2], 0x10);
         assert_eq!(ds_bt.len(), 78);
-        assert_eq!((ds_bt[4], ds_bt[5]), (0x40, 0x80));
+        assert_eq!((ds_bt[5], ds_bt[6]), (0x40, 0x80));
+        assert_eq!(&ds_bt[74..78], &sony_bt_crc32(&ds_bt[..74]).to_le_bytes());
         let ds4_bt = encode_output_report_for_bus(ControllerType::Ps4, BUS_BLUETOOTH, 0x8000, 0x4000, [1, 2, 3]);
         assert_eq!(ds4_bt[0], 0x11);
+        assert_eq!(&ds4_bt[74..78], &sony_bt_crc32(&ds4_bt[..74]).to_le_bytes());
         let xb_bt = encode_output_report_for_bus(ControllerType::XboxOne, BUS_BLUETOOTH, 0x8000, 0x4000, [0; 3]);
         assert_eq!(xb_bt[0], 0x03);
+        assert_eq!((xb_bt[4], xb_bt[5]), (0x40, 0x20));
     }
 
     #[test]

@@ -106,6 +106,12 @@ impl FramePacer {
         self.present_mode = mode;
     }
 
+    pub fn set_refresh_hz(&mut self, hz: u32) {
+        if hz > 0 {
+            self.target_frame_us = (1_000_000 / hz.clamp(1, 360)) as u64;
+        }
+    }
+
     pub fn reset(&mut self) {
         let mode = self.present_mode;
         *self = Self::new(mode);
@@ -380,6 +386,13 @@ pub fn record_window_present(now_us: u64) -> u64 {
 pub extern "C" fn sex_sdl_vulkan_set_present_mode(mode: i32) {
     if let Ok(mut st) = VULKAN_STATE.lock() {
         st.pacer.set_present_mode(PresentMode::from_vk(mode));
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sex_sdl_vulkan_set_refresh_hz(hz: u32) {
+    if let Ok(mut st) = VULKAN_STATE.lock() {
+        st.pacer.set_refresh_hz(hz);
     }
 }
 

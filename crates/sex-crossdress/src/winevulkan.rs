@@ -78,17 +78,42 @@ pub struct DxvkFrameTelemetry {
     pub max_frame_us: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct DxvkPacer {
     pub telemetry: DxvkFrameTelemetry,
+    pub target_frame_us: u64,
     last_present_us: u64,
     next_deadline_us: u64,
     total_frame_us: u64,
     last_mode: u32,
 }
 
+impl Default for DxvkPacer {
+    fn default() -> Self {
+        Self {
+            telemetry: DxvkFrameTelemetry::default(),
+            target_frame_us: TARGET_FRAME_US,
+            last_present_us: 0,
+            next_deadline_us: 0,
+            total_frame_us: 0,
+            last_mode: 0,
+        }
+    }
+}
+
 impl DxvkPacer {
+    pub fn set_refresh_hz(&mut self, hz: u32) {
+        if hz > 0 {
+            self.target_frame_us = (1_000_000 / hz.clamp(1, 360)) as u64;
+        }
+    }
+
     pub fn record_present(&mut self, present_mode: u32, now_us: u64, superseded: bool) -> u64 {
+        let budget_us = if self.target_frame_us == 0 {
+            TARGET_FRAME_US
+        } else {
+            self.target_frame_us
+        };
         self.last_mode = present_mode;
         let mut wait_us = 0u64;
         if self.telemetry.frames_presented > 0 {
@@ -107,14 +132,14 @@ impl DxvkPacer {
             if delta > self.telemetry.max_frame_us {
                 self.telemetry.max_frame_us = delta;
             }
-            if delta <= TARGET_FRAME_US {
+            if delta <= budget_us {
                 self.telemetry.on_budget_frames += 1;
             }
             self.last_present_us = effective_now;
-            self.next_deadline_us = effective_now.saturating_add(TARGET_FRAME_US);
+            self.next_deadline_us = effective_now.saturating_add(budget_us);
         } else {
             self.last_present_us = now_us;
-            self.next_deadline_us = now_us.saturating_add(TARGET_FRAME_US);
+            self.next_deadline_us = now_us.saturating_add(budget_us);
         }
         self.telemetry.frames_presented += 1;
         if present_mode == VK_PRESENT_MODE_MAILBOX_KHR {
@@ -2368,15 +2393,19 @@ impl<T: PdxVulkanTransport> VulkanBackend for SexosLiveVulkanBackend<T> {
                 if (packed & (1u64 << 63)) != 0 || packed == 0 {
                     None
                 } else {
+                    let max_refresh_hz = ((packed >> 48) & 0xFFFF) as u16;
+                    if max_refresh_hz > 0 {
+                        self.pacer.set_refresh_hz(max_refresh_hz as u32);
+                    }
                     Some(sex_pdx::gpu_direct::SexosSurfaceCaps {
                         surface_id: surface_id as u32,
-                        max_width: ((packed >> 48) & 0xFFFF) as u16,
-                        max_height: ((packed >> 32) & 0xFFFF) as u16,
-                        min_image_count: ((packed >> 24) & 0xFF) as u8,
-                        max_image_count: ((packed >> 16) & 0xFF) as u8,
-                        supported_formats_mask: ((packed >> 8) & 0xFF) as u8,
-                        supported_present_modes_mask: (packed & 0xFF) as u8,
-                        max_refresh_hz: 120,
+                        max_width: 3840,
+                        max_height: 2160,
+                        min_image_count: ((packed >> 40) & 0xFF) as u8,
+                        max_image_count: ((packed >> 32) & 0xFF) as u8,
+                        supported_formats_mask: ((packed >> 24) & 0xFF) as u8,
+                        supported_present_modes_mask: ((packed >> 16) & 0xFF) as u8,
+                        max_refresh_hz: if max_refresh_hz > 0 { max_refresh_hz } else { 60 },
                         supports_direct_scanout: true,
                         supports_vram_scanout: false,
                     })
