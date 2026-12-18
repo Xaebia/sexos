@@ -293,7 +293,48 @@ mod tests {
         let cat1_sig = sign_catalogue_hybrid(cat1_txt.as_bytes(), ed_seed, mldsa_seed).unwrap();
 
         let mut svc = SexshopService::new(MemoryStore::new());
-        svc.engine_mut().trust_key(ed_pk).unwrap();
+        svc.engine_mut().trust_hybrid_key(&hybrid_vk).unwrap();
+
+        // A caller cannot downgrade the suite: an Ed25519-only signature by the trusted
+        // publisher is refused even when the caller's policy says `require_pq: false`.
+        let ed_only_sig = sign_catalogue_ed25519(cat1_txt.as_bytes(), ed_seed);
+        let classical_policy = dispatch(
+            &mut svc,
+            CallerPrivilege::SystemSexshop,
+            SexshopRequest::Graft {
+                catalogue_bytes: cat1_txt.as_bytes(),
+                catalogue_sig: ed_only_sig.as_bytes(),
+                policy: TrustPolicy::ed25519(ed_pk, 0),
+                package_name: "demo",
+                pkg_bytes: &v1_pkg,
+                icon_bytes: None,
+                keep_previous: true,
+            },
+        );
+        assert_eq!(classical_policy.status, -1);
+        assert_eq!(svc.stats().cas_blobs, 0);
+
+        // A caller cannot pair the trusted Ed25519 key with an ML-DSA-87 key of its own.
+        let rogue_mldsa = [0x77; 32];
+        let rogue_hybrid_vk = sex_crypt::hybrid::HybridSignKey::from_seeds(ed_seed, rogue_mldsa)
+            .verifying_key()
+            .to_bytes();
+        let rogue_hybrid_sig = sign_catalogue_hybrid(cat1_txt.as_bytes(), ed_seed, rogue_mldsa).unwrap();
+        let rogue_pq = dispatch(
+            &mut svc,
+            CallerPrivilege::SystemSexshop,
+            SexshopRequest::Graft {
+                catalogue_bytes: cat1_txt.as_bytes(),
+                catalogue_sig: rogue_hybrid_sig.as_bytes(),
+                policy: TrustPolicy::hybrid(ed_pk, rogue_hybrid_vk, 1),
+                package_name: "demo",
+                pkg_bytes: &v1_pkg,
+                icon_bytes: None,
+                keep_previous: true,
+            },
+        );
+        assert_eq!(rogue_pq.status, -1);
+        assert_eq!(svc.stats().cas_blobs, 0);
 
         // Unprivileged caller refused before any write.
         let denied = dispatch(
@@ -337,14 +378,17 @@ mod tests {
         let rogue_entry = CatalogueEntry::from_package("rogue-1.0.sexpkg", &rogue_pkg, &[rogue_pk]).unwrap();
         let rogue_cat = CatalogueManifest::new("rogue", 1, rogue_pk, vec![rogue_entry]);
         let rogue_txt = rogue_cat.to_canonical_text();
-        let rogue_sig = sign_catalogue_ed25519(rogue_txt.as_bytes(), rogue_seed);
+        let rogue_sig = sign_catalogue_hybrid(rogue_txt.as_bytes(), rogue_seed, [0x98; 32]).unwrap();
+        let rogue_vk = sex_crypt::hybrid::HybridSignKey::from_seeds(rogue_seed, [0x98; 32])
+            .verifying_key()
+            .to_bytes();
         let smuggled = dispatch(
             &mut svc,
             CallerPrivilege::SystemSexshop,
             SexshopRequest::Graft {
                 catalogue_bytes: rogue_txt.as_bytes(),
                 catalogue_sig: rogue_sig.as_bytes(),
-                policy: TrustPolicy::ed25519(rogue_pk, 1),
+                policy: TrustPolicy::hybrid(rogue_pk, rogue_vk, 1),
                 package_name: "rogue",
                 pkg_bytes: &rogue_pkg,
                 icon_bytes: None,

@@ -633,6 +633,46 @@ impl<B: StoreBackend> StoreEngine<B> {
             .map_err(|e| StoreError::Backend(e.to_string()))
     }
 
+    /// Reads all persisted PQ hybrid (`Ed25519 || ML-DSA-87`) publisher verify keys
+    /// from `trust/hybrid_keys` (one hex key per line). Malformed lines are skipped.
+    #[cfg(feature = "pq")]
+    pub fn trusted_hybrid_keys(&self) -> Vec<Vec<u8>> {
+        let Ok(raw) = self.backend.read("trust/hybrid_keys") else {
+            return Vec::new();
+        };
+        raw.split(|b| *b == b'\n')
+            .map(|l| l.split(|b| *b == b'#').next().unwrap_or(l).trim_ascii())
+            .filter(|l| !l.is_empty() && l.len() % 2 == 0)
+            .filter_map(|l| {
+                l.chunks(2)
+                    .map(|p| crate::unhex::<1>(p).map(|b| b[0]))
+                    .collect::<Option<Vec<u8>>>()
+            })
+            .filter(|vk| sex_crypt::hybrid::HybridVerifyKey::from_bytes(vk).is_ok())
+            .collect()
+    }
+
+    /// Adds a trusted PQ hybrid publisher verify key idempotently. Its Ed25519 half is
+    /// also added to the classical trust root so package signatures from it verify.
+    #[cfg(feature = "pq")]
+    pub fn trust_hybrid_key(&mut self, vk: &[u8]) -> Result<(), StoreError> {
+        sex_crypt::hybrid::HybridVerifyKey::from_bytes(vk)
+            .map_err(|_| StoreError::Catalogue(CatalogueError::UntrustedKey))?;
+        let mut keys = self.trusted_hybrid_keys();
+        if !keys.iter().any(|k| k.as_slice() == vk) {
+            keys.push(vk.to_vec());
+        }
+        let mut out = String::from("# SexOS trusted Ed25519+ML-DSA-87 publisher keys\n");
+        for k in &keys {
+            let _ = writeln!(out, "{}", crate::hex(k));
+        }
+        self.backend
+            .write_atomic("trust/hybrid_keys", out.as_bytes())
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let ed: [u8; 32] = vk[..32].try_into().expect("hybrid vk starts with Ed25519 key");
+        self.trust_key(ed)
+    }
+
     /// Reads the monotonic minimum epoch recorded for `repo` (0 if unseen).
     pub fn repo_epoch(&self, repo: &str) -> u64 {
         self.backend

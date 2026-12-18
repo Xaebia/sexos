@@ -98,16 +98,14 @@ impl<B: StoreBackend> SexshopService<B> {
         if store_trusted.is_empty() {
             return Err(StoreError::Catalogue(CatalogueError::UntrustedKey));
         }
-        // Override caller-supplied classical keys with the store's persisted trust root.
+        // Trust roots and the signature suite are the store's, never the caller's: replace
+        // caller-supplied classical AND hybrid keys with the persisted ones, and always
+        // require the CNSA 2.0 `Ed25519 + ML-DSA-87` hybrid catalogue signature (a caller
+        // must not be able to downgrade to classical-only by sending `require_pq: false`,
+        // nor pair a trusted Ed25519 key with an ML-DSA key of its own choosing).
         policy.trusted_ed25519 = store_trusted.clone();
-        // Hybrid keys supplied by the caller must also bind to a store-trusted Ed25519 key.
-        policy.trusted_hybrid.retain(|vk| {
-            vk.len() >= 32
-                && vk[..32]
-                    .try_into()
-                    .ok()
-                    .is_some_and(|ed_pk: [u8; 32]| store_trusted.contains(&ed_pk))
-        });
+        policy.trusted_hybrid = self.engine.trusted_hybrid_keys();
+        policy.require_pq = true;
         let manifest = self.verify_catalogue(catalogue_bytes, catalogue_sig, policy)?;
         let entry = manifest
             .get(package_name)
