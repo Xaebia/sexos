@@ -703,6 +703,14 @@ impl<'a> Service<'a> {
                 }
                 self.vram.as_ref().map_or(0, |(pool, _)| pool.used_bytes())
             }
+            v3::Call::Reset { .. } => {
+                // The forced-reset test: end as a service that died holding the GPU
+                // (the kernel parks the lease dirty and restarts this service, which
+                // waits for the broker's power cycle). Answer first, so Spindle knows.
+                log!("[nvidia.reset] phase=forced by={} lanes_open={}", m.caller_pd, (self.epoch != 0) as u8);
+                let _ = sex_pdx::pdx_reply(m.caller_pd, 0);
+                sex_pdx::task_finish(9)
+            }
             v3::Call::Telemetry { epoch } => {
                 if epoch != 0 && epoch != self.epoch {
                     return v3::STALE;
