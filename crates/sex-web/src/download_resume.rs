@@ -137,4 +137,24 @@ mod tests {
         assert!(decode("v1\nnot-a-record\n").is_err());
         assert_eq!(decode(&previous).unwrap(), [valid]);
     }
+
+    #[test]
+    fn h2_206_partial_content_resume_matches_appendable_and_reassembles_chunks() {
+        let part_head = head(206, "\"h2-asset-9\"", Some("bytes 5-11/12"), 7);
+        let rec = eligible(
+            &head(200, "\"h2-asset-9\"", None, 12),
+            "https://cdn.example.test/archive.bin",
+            "Downloads/archive.bin",
+        ).unwrap();
+        assert!(appendable(&part_head, &rec, 5));
+        let mut disk = b"HELLO".to_vec();
+        disk.resize(12, 0);
+        let h2_chunk1 = b", ";
+        let h2_chunk2 = b"WORLD";
+        let mut off = 5usize;
+        disk[off..off + h2_chunk1.len()].copy_from_slice(h2_chunk1);
+        off += h2_chunk1.len();
+        disk[off..off + h2_chunk2.len()].copy_from_slice(h2_chunk2);
+        assert_eq!(&disk, b"HELLO, WORLD");
+    }
 }

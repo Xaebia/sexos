@@ -7,15 +7,81 @@
 use super::{clock, profile::Jarbox, Browser, Doc, Frame};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use sex_html::layout::Page;
+use sex_web::memory_compactor::{CompactorConfig, TabLifecycle, TabMemoryCompactor, TabMemoryProfile};
+use sex_web::oopif_isolation::{Origin, OriginTuple, SiteIsolationManager};
+use sex_web::pku_tab_sandbox::{PkuTabSandbox, SandboxConfig};
+use sex_web::tab_suspend::{TabRecord, TabState, TabSuspender};
 use sex_web::Slot;
 use sex_js::Document;
 use sex_web::sex_html::{self, Host};
+
+static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Coordinates hardware PKU tab sandboxing, OOPIF site isolation, idle tab suspension,
+/// and memory pressure compaction across all open tabs.
+pub struct TabIsolation {
+    pub site_isolation: SiteIsolationManager,
+    pub pku: PkuTabSandbox,
+    pub suspender: TabSuspender,
+    pub compactor: TabMemoryCompactor,
+    last_sweep: u64,
+}
+
+impl TabIsolation {
+    pub fn new() -> Self {
+        Self {
+            site_isolation: SiteIsolationManager::new(),
+            pku: PkuTabSandbox::new(SandboxConfig::default()),
+            suspender: TabSuspender::new(120_000, 512 * 1024 * 1024),
+            compactor: TabMemoryCompactor::new(CompactorConfig::default()),
+            last_sweep: 0,
+        }
+    }
+
+    pub fn note_tab_origin(&mut self, tab_id: u64, url: &str, est_mem_bytes: u64, active: bool) {
+        if let Ok(u) = sex_fetch::Url::parse(url) {
+            let scheme = if u.secure { "https" } else { "http" };
+            let _ = self.site_isolation.acquire_site_instance(Origin::Tuple(OriginTuple::new(scheme, &u.host, u.port)));
+            let _ = self.pku.assign_tab_url(tab_id, url, est_mem_bytes);
+        } else {
+            let _ = self.pku.assign_tab_url(tab_id, "about:blank", est_mem_bytes);
+        }
+        let now = sex_pdx::get_ticks();
+        self.suspender.upsert_tab(TabRecord {
+            id: tab_id,
+            last_active_ms: now,
+            mem_bytes: est_mem_bytes,
+            playing_audio: false,
+            pinned: false,
+            has_unsaved_form: false,
+            state: if active { TabState::Active } else { TabState::Background },
+        });
+        self.compactor.upsert_tab(TabMemoryProfile {
+            tab_id,
+            last_active_ms: now,
+            lifecycle: if active { TabLifecycle::Active } else { TabLifecycle::Background },
+            pinned: false,
+            playing_audio: false,
+            playing_media: false,
+            has_unsaved_form: false,
+            offscreen_image_bytes: est_mem_bytes / 4,
+            font_glyph_cache_bytes: 0,
+            js_cache_bytes: est_mem_bytes / 4,
+            css_cache_bytes: 0,
+            bfcache_bytes: 0,
+            dom_and_heap_bytes: est_mem_bytes / 2,
+            stub_bytes: 4096,
+        });
+    }
+}
 
 /// Most tabs one window holds.
 pub const MAX_TABS: usize = 24;
 
 pub struct Tab {
+    pub id: u64,
     page: Page,
     doc: Doc,
     sheets: Vec<String>,
@@ -27,7 +93,7 @@ pub struct Tab {
     watch_runtime: Option<super::watch_network::WatchRuntime>,
     media_loads: Vec<super::MediaLoad>,
     fetch_waiting: Vec<super::Pending>,
-    fetch_going: Vec<(super::Pending, sex_app::net::Exchange)>,
+    fetch_going: Vec<(super::Pending, super::http_mux::MuxExchange)>,
     pictures: super::Pictures,
     layout_pacing: super::LayoutPacing,
     pub url: String,
@@ -63,6 +129,8 @@ pub struct Tab {
     /// Per-tab WebKit session and active-page flag so tabs never leak framebuffers.
     webkit: Option<super::WebKitSession>,
     page_uses_webkit: bool,
+    /// Per-tab isolation fault banner if this tab crashed/trapped/OOM'd.
+    pub fault: Option<String>,
 }
 
 impl Tab {
@@ -78,6 +146,7 @@ impl Tab {
     pub fn blank(b: &Browser) -> Tab {
         let view = b.view;
         Tab {
+            id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             page: sex_html::render("", view.0, view.1, &b.fonts as &dyn Host),
             doc: Doc::Plain(Document::new(sex_html::dom::Dom::new(), "", view, clock)),
             sheets: Vec::new(), timer: None, timeline: Default::default(), animating: false,
@@ -87,7 +156,7 @@ impl Tab {
             import_map: Vec::new(), script_scroll: 0, view, frames: Vec::new(), images: Vec::new(), svgs: Vec::new(),
             moving: Vec::new(), frames_shown: 0, find: None, find_at: 0, marks: Vec::new(), title: String::new(), laid_zoom: sex_html::style::zoom(), blocked: 0,
             jar: Default::default(), storage: Default::default(), jarbox: Jarbox::Own, group: None, restore: None, agent: false,
-            webkit: None, page_uses_webkit: false,
+            webkit: None, page_uses_webkit: false, fault: None,
         }
     }
 }
@@ -153,6 +222,11 @@ impl Browser {
         self.tabs[from].title = title;
         self.swap_tab(i);
         self.active = i;
+        let active_tab_id = self.tabs[i].id;
+        let active_url = self.url.clone();
+        self.tab_isolation.note_tab_origin(active_tab_id, &active_url, 8 * 1024 * 1024, true);
+        let _ = self.tab_isolation.pku.switch_to_tab(active_tab_id);
+        let _ = self.tab_isolation.suspender.activate_tab(active_tab_id, sex_pdx::get_ticks());
         // Its scripts compile under its own site again.
         self.code_site();
         self.editing = None;
@@ -217,11 +291,15 @@ impl Browser {
         if self.panel_shown() { return self.close_panel(); }
         if self.strip_len() <= 1 { self.quit(); }
         let going = self.active;
+        let going_id = self.tabs[going].id;
         let next = if going + 1 < self.strip_len() { going + 1 } else { going - 1 };
         self.split = None;
         self.drop_shown_page();
         self.show_tab(next);
         self.tabs.remove(going);
+        self.tab_isolation.pku.remove_tab(going_id);
+        self.tab_isolation.suspender.remove_tab(going_id);
+        self.tab_isolation.compactor.remove_tab(going_id);
         if self.active > going { self.active -= 1; }
         self.prune_groups();
         self.repair_panel();
@@ -237,8 +315,12 @@ impl Browser {
         if self.in_frame.is_some() || index >= self.strip_len() { return; }
         if index == self.active { return self.close_tab(); }
         if self.split.is_some_and(|(l, r)| l == index || r == index) { self.split = None; }
+        let going_id = self.tabs[index].id;
         self.visit(index, |b| b.drop_shown_page());
         self.tabs.remove(index);
+        self.tab_isolation.pku.remove_tab(going_id);
+        self.tab_isolation.suspender.remove_tab(going_id);
+        self.tab_isolation.compactor.remove_tab(going_id);
         if self.active > index { self.active -= 1; }
         self.prune_groups();
         self.repair_panel();
@@ -272,6 +354,65 @@ impl Browser {
         self.swap_tab(back);
         self.active = back;
         out
+    }
+
+    /// Isolates a single-tab error/panic/OOM: clears that tab's faulty script/media state,
+    /// renders an isolated recovery page with a Reload button, and leaves all other tabs intact.
+    pub(super) fn isolate_tab_fault(&mut self, reason: &str) {
+        if self.in_frame.is_some() {
+            self.doc = Doc::Plain(Document::new(sex_html::dom::Dom::new(), "", self.view, clock));
+            return;
+        }
+        let idx = self.active;
+        let tab_id = self.tabs[idx].id;
+        let saved_url = self.url.clone();
+        self.drop_shown_page();
+        self.tabs[idx].fault = Some(String::from(reason));
+        self.timer = None;
+        self.animating = false;
+        let recovery_url = if saved_url.is_empty() { String::from("about:blank") } else { saved_url };
+        let html = super::message_page(
+            "This tab ran into a problem",
+            &alloc::format!("{} — Other tabs stay isolated and running.", reason),
+            &recovery_url,
+        );
+        let dom = sex_html::parse::parse(&html);
+        self.sheets.clear();
+        self.doc = Doc::Plain(Document::new(dom, &recovery_url, self.view, clock));
+        self.relayout();
+        let _ = self.tab_isolation.suspender.set_mem_bytes(tab_id, 0);
+        sex_pdx::serial_record!("[web.tab.isolated_fault] tab={} reason={}", tab_id, reason);
+    }
+
+    /// Evaluates background tab suspension + memory compaction every few seconds.
+    pub(super) fn sweep_tab_resources(&mut self) {
+        let now = sex_pdx::get_ticks();
+        if now.saturating_sub(self.tab_isolation.last_sweep) < 5_000 { return; }
+        self.tab_isolation.last_sweep = now;
+        let active_id = self.tabs.get(self.active).map(|t| t.id);
+        for (i, t) in self.tabs.iter().enumerate() {
+            if i == self.active || self.split.is_some_and(|(l, r)| i == l || i == r) {
+                continue;
+            }
+            let est = ((t.images.len() * 64 * 1024) + (t.sheets.len() * 16 * 1024) + 256 * 1024) as u64;
+            let _ = self.tab_isolation.pku.update_tab_memory(t.id, est);
+            let _ = self.tab_isolation.suspender.set_mem_bytes(t.id, est);
+            let _ = self.tab_isolation.suspender.set_playing_audio(t.id, t.media.iter().any(|m| m.want_play));
+        }
+        let decisions = self.tab_isolation.pku.coordinate_with_suspender(&mut self.tab_isolation.suspender, now);
+        for d in decisions.suspended_decisions {
+            if Some(d.tab_id) == active_id { continue; }
+            if let Some(slot) = self.tabs.iter_mut().find(|t| t.id == d.tab_id) {
+                if !slot.url.is_empty() && slot.restore.is_none() {
+                    slot.restore = Some(slot.url.clone());
+                    slot.timer = None;
+                    slot.images.clear();
+                    slot.doc = Doc::Plain(Document::new(sex_html::dom::Dom::new(), &slot.url, slot.view, clock));
+                    sex_pdx::serial_record!("[web.tab.suspended] tab={} reason={:?}", d.tab_id, d.reason);
+                }
+            }
+        }
+        let _report = self.tab_isolation.compactor.enforce_watermark(now);
     }
 
     /// Takes the shown page's frames, sockets, sound and downloads down, as it goes.
