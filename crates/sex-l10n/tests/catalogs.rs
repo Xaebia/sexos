@@ -82,6 +82,12 @@ fn formatted_messages_in_several_languages() {
     assert_eq!(fmt("uk", 3), "3 мови");
     assert_eq!(fmt("uk", 20), "20 мов");
     assert_eq!(fmt("he", 2), "שתי שפות");
+    assert_eq!(fmt("ar", 0), "لا لغات");
+    assert_eq!(fmt("ar", 1), "لغة واحدة");
+    assert_eq!(fmt("ar", 2), "لغتان");
+    assert_eq!(fmt("ar", 5), "5 لغات");
+    assert_eq!(fmt("ar", 15), "15 لغة");
+    assert_eq!(fmt("ar", 100), "100 لغة");
     assert_eq!(fmt("ja", 19), "19 言語");
     assert_eq!(fmt("sh-Latn", 3), "3 jezika");
     assert_eq!(Strings::system("de").get("setup-welcome"), "Willkommen bei SexOS");
@@ -114,9 +120,12 @@ fn chinese_variants_do_not_mix() {
 }
 
 #[test]
-fn hebrew_runs_right_to_left() {
+fn hebrew_and_arabic_run_right_to_left() {
     assert_eq!(Strings::system("he").direction(), sex_l10n::Direction::Rtl);
+    assert_eq!(Strings::system("ar").direction(), sex_l10n::Direction::Rtl);
     assert_eq!(Strings::system("ka").direction(), sex_l10n::Direction::Ltr);
+    assert!(LANGUAGES.len() >= 20);
+    assert!(TAGS.contains(&"ar"));
 }
 
 #[test]

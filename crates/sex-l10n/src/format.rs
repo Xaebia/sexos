@@ -29,6 +29,19 @@ pub fn number(c: &Conventions, value: f64, decimals: u8) -> String {
     own_digits(c, out)
 }
 
+/// Eastern Arabic-Indic digits (`0..=9`).
+pub const ARABIC_INDIC_DIGITS: &str = "٠١٢٣٤٥٦٧٨٩";
+
+/// `text` with 0-9 replaced by Eastern Arabic-Indic digits (`٠١٢٣٤٥٦٧٨٩`).
+pub fn arabic_indic(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch.to_digit(10) {
+            Some(d) if ch.is_ascii_digit() => ARABIC_INDIC_DIGITS.chars().nth(d as usize).unwrap_or(ch),
+            _ => ch,
+        })
+        .collect()
+}
+
 /// `text` with 0-9 replaced by the culture's own digits, when it has them.
 pub fn own_digits(c: &Conventions, text: String) -> String {
     if c.digits.is_empty() { return text; }

@@ -80,22 +80,22 @@ pub const WALLPAPERS: &[&str] = &["sexos", "dusk", "forest", "ocean", "slate", "
 /// Keyboard layouts, by `sex_keymap` name (stored by name, so append only).
 pub const LAYOUTS: &[&str] = &[
     "us", "us-intl", "gb", "de", "fr", "es", "it", "pt", "se", "fi", "no", "dk", "us-dvorak", "us-colemak", "zh-pinyin", "ru",
-    "ua", "pl", "tr", "gr", "il", "ge", "ko-2set", "vi-telex",
+    "ua", "pl", "tr", "gr", "il", "ge", "ko-2set", "vi-telex", "ara", "jp",
 ];
 /// Languages SexOS speaks, as BCP 47 tags: the same list, in the same order, as
 /// `sex_l10n::TAGS` (its tests check). Append only.
 pub const LANGUAGES: &[&str] = &[
-    "en", "es", "pt-BR", "fr", "de", "it", "sh-Latn", "sh-Cyrl", "ru", "ka", "el", "he", "pl", "tr", "ja", "vi", "zh-Hans-CN", "zh-Hant-TW", "ko", "uk",
+    "en", "es", "pt-BR", "fr", "de", "it", "sh-Latn", "sh-Cyrl", "ru", "ka", "el", "he", "pl", "tr", "ja", "vi", "zh-Hans-CN", "zh-Hant-TW", "ko", "uk", "ar",
 ];
 /// The keyboard each language types with, in [`LANGUAGES`] order: the first of the
 /// language's keyboards (`sex_l10n::Language::keyboards`) that [`LAYOUTS`] has. The Shell
 /// puts it in the Super+Ctrl+Space cycle right after the person's own layout.
 pub const LANGUAGE_KEYBOARDS: &[&str] = &[
-    "us", "es", "pt", "fr", "de", "it", "us", "us", "ru", "ge", "gr", "il", "pl", "tr", "us", "vi-telex", "zh-pinyin", "us", "ko-2set", "ua",
+    "us", "es", "pt", "fr", "de", "it", "us", "us", "ru", "ge", "gr", "il", "pl", "tr", "jp", "vi-telex", "zh-pinyin", "us", "ko-2set", "ua", "ara",
 ];
 /// `locale.formats`: "same" (follow the language) then every language. Append only.
 pub const FORMATS: &[&str] = &[
-    "same", "en", "es", "pt-BR", "fr", "de", "it", "sh-Latn", "sh-Cyrl", "ru", "ka", "el", "he", "pl", "tr", "ja", "vi", "zh-Hans-CN", "zh-Hant-TW", "ko", "uk",
+    "same", "en", "es", "pt-BR", "fr", "de", "it", "sh-Latn", "sh-Cyrl", "ru", "ka", "el", "he", "pl", "tr", "ja", "vi", "zh-Hans-CN", "zh-Hant-TW", "ko", "uk", "ar",
 ];
 /// Time zones by IANA name. Append-only; `sex-time` holds their rules.
 pub const ZONES: &[&str] = &[
@@ -198,6 +198,24 @@ pub mod id {
     pub const STARTUP_CUSTOMIZED: u16 = 67;
     /// Auto-hide SilkBar (0 = always visible, 1 = collapse & reveal on top-edge hover for 2.5s).
     pub const SILKBAR_AUTOHIDE: u16 = 68;
+    /// Display refresh rate target (`REFRESH_RATES`: auto, 60, 120, 144, 165, 240).
+    pub const REFRESH_RATE: u16 = 69;
+    /// Graphics / GPU mode (`GPU_MODES`: hybrid, nvidia, power_saver).
+    pub const GPU_MODE: u16 = 70;
+    /// UI font scale percentage (`75..=200`, default `100`).
+    pub const FONT_SCALE_PCT: u16 = 71;
+    /// Pointer cursor scale percentage (`100..=400`, default `100`).
+    pub const CURSOR_SCALE_PCT: u16 = 72;
+    /// True semantic high-contrast mode across desktop & apps (`0` = off, `1` = on).
+    pub const HIGH_CONTRAST: u16 = 73;
+    /// Screen reader verbosity (`0` = off, `1` = terse, `2` = normal, `3` = verbose).
+    pub const READER_VERBOSITY: u16 = 74;
+    /// Sticky keys latch timeout in milliseconds (`0..=10_000`, `0` = hold until next key).
+    pub const STICKY_TIMEOUT_MS: u16 = 75;
+    /// Slow keys acceptance hold delay in milliseconds (`0..=2_000`).
+    pub const SLOW_DELAY_MS: u16 = 76;
+    /// Bounce keys debounce window in milliseconds (`0..=2_000`).
+    pub const BOUNCE_MS: u16 = 77;
 }
 
 /// Programs (program store names) the Shell may start at login and whose
@@ -232,6 +250,12 @@ pub const CORNER_ACTIONS: &[&str] = &["none", "overview", "launcher", "notificat
 /// Themes, in `sex_theme::Mode` setting order. Append-only.
 pub const THEMES: &[&str] = &["Light", "Dark", "High contrast"];
 
+/// Display refresh rate choices (`display.refresh_rate`). Append-only.
+pub const REFRESH_RATES: &[&str] = &["auto", "60", "120", "144", "165", "240"];
+
+/// Graphics / GPU mode choices (`display.gpu_mode`). Append-only.
+pub const GPU_MODES: &[&str] = &["hybrid", "nvidia", "power_saver"];
+
 /// The answer a program's first-run question gets without asking (`sex_pdx::package`
 /// grants): ask the person, no, or yes. Files applies it to a run; nothing is recorded,
 /// so going back to "ask" asks again. Append-only.
@@ -239,6 +263,9 @@ pub const FIRST_RUN: &[&str] = &["ask", "no", "yes"];
 
 /// Colour filters, in `sex_pdx::access_view` order. Append-only.
 pub const COLOUR_FILTERS: &[&str] = &["Off", "High contrast", "Inverted", "Grayscale", "Red-green aid", "Blue-yellow aid"];
+
+/// Screen reader verbosity levels, matching `ScreenReaderVerbosity` (`0..=3`). Append-only.
+pub const READER_VERBOSITIES: &[&str] = &["off", "terse", "normal", "verbose"];
 
 /// Programs that open each kind of file, the default first. Append-only.
 pub const PDF_PROGRAMS: &[&str] = &["vellum", "kaleidoscope"];
@@ -265,13 +292,28 @@ pub fn kind_of(name: &[u8]) -> Option<u16> {
         else { return None })
 }
 
-/// Resolves `display.scale` (`0` = Automatic, `1`..=`3` = explicit 100%/200%/300%)
-/// to an effective integer UI scale factor (`1`..=`3`) for a screen of `width` pixels.
+/// Resolves `display.scale` (`0` = Automatic, `1`..=`3` = explicit 100%/200%/300%,
+/// `4`..=`6` = fractional 125%/150%/175%) to an effective scale percentage (`100..=300`).
+pub const fn resolve_display_scale_pct(setting: i32, width: u32) -> u16 {
+    match setting {
+        1 => 100,
+        2 => 200,
+        3 => 300,
+        4 => 125,
+        5 => 150,
+        6 => 175,
+        _ => if width >= 3200 { 200 } else { 100 },
+    }
+}
+
+/// Resolves `display.scale` (`0` = Automatic, `1`..=`3` = explicit 100%/200%/300%,
+/// `4`..=`6` = fractional 125%/150%/175%) to an effective integer UI scale factor (`1`..=`3`)
+/// for a screen of `width` pixels.
 /// Automatic resolves to `1` on 1080p/1440p (`width < 3200`) and `2` on 4K (`width >= 3200`).
 pub const fn resolve_display_scale(setting: i32, width: u32) -> u32 {
     match setting {
-        1 => 1,
-        2 => 2,
+        1 | 4 => 1,
+        2 | 5 | 6 => 2,
         3 => 3,
         _ => if width >= 3200 { 2 } else { 1 },
     }
@@ -330,7 +372,9 @@ pub const KEYS: &[Key] = &[
     Key { id: id::WINDOW_TITLE_BARS, name: "desktop.window_title_bars", label: "Window title bars (Classic or Compact)", kind: Kind::Bool, default: 1 },
     Key { id: id::WINDOWS_FLOAT_FREELY, name: "desktop.windows_float_freely", label: "Float windows freely (off for auto-tiling)", kind: Kind::Bool, default: 0 },
     Key { id: id::SILKBAR_AUTOHIDE, name: "desktop.silkbar_autohide", label: "Auto-hide SilkBar", kind: Kind::Bool, default: 0 },
-    Key { id: id::SCALE, name: "display.scale", label: "Scale (0 automatic)", kind: int(0, 3), default: 0 },
+    Key { id: id::SCALE, name: "display.scale", label: "Scale (0 automatic)", kind: int(0, 6), default: 0 },
+    Key { id: id::REFRESH_RATE, name: "display.refresh_rate", label: "Refresh rate", kind: Kind::Choice(REFRESH_RATES), default: 0 },
+    Key { id: id::GPU_MODE, name: "display.gpu_mode", label: "GPU mode", kind: Kind::Choice(GPU_MODES), default: 0 },
     Key { id: id::LAYOUT, name: "keyboard.layout", label: "Keyboard layout", kind: Kind::Choice(LAYOUTS), default: 0 },
     Key { id: id::REPEAT_DELAY, name: "keyboard.repeat_delay_ms", label: "Repeat delay (ms)", kind: int(150, 1000), default: 400 },
     Key { id: id::REPEAT_RATE, name: "keyboard.repeat_rate", label: "Repeat rate (per second)", kind: int(2, 60), default: 25 },
@@ -363,6 +407,13 @@ pub const KEYS: &[Key] = &[
     Key { id: id::SLOW_KEYS, name: "accessibility.slow_keys", label: "Slow keys", kind: Kind::Bool, default: 0 },
     Key { id: id::BOUNCE_KEYS, name: "accessibility.bounce_keys", label: "Bounce keys", kind: Kind::Bool, default: 0 },
     Key { id: id::SCREEN_READER, name: "accessibility.screen_reader", label: "Screen reader (Whisper)", kind: Kind::Bool, default: 0 },
+    Key { id: id::READER_VERBOSITY, name: "accessibility.reader_verbosity", label: "Screen reader verbosity", kind: Kind::Choice(READER_VERBOSITIES), default: 0 },
+    Key { id: id::FONT_SCALE_PCT, name: "accessibility.font_scale_pct", label: "UI font scale (%)", kind: int(75, 200), default: 100 },
+    Key { id: id::CURSOR_SCALE_PCT, name: "accessibility.cursor_scale_pct", label: "Cursor size (%)", kind: int(100, 400), default: 100 },
+    Key { id: id::HIGH_CONTRAST, name: "accessibility.high_contrast", label: "High contrast", kind: Kind::Bool, default: 0 },
+    Key { id: id::STICKY_TIMEOUT_MS, name: "accessibility.sticky_timeout_ms", label: "Sticky keys latch timeout (ms)", kind: int(0, 10_000), default: 3_000 },
+    Key { id: id::SLOW_DELAY_MS, name: "accessibility.slow_delay_ms", label: "Slow keys delay (ms)", kind: int(0, 2_000), default: 300 },
+    Key { id: id::BOUNCE_MS, name: "accessibility.bounce_ms", label: "Bounce keys debounce (ms)", kind: int(0, 2_000), default: 250 },
     Key { id: id::REDUCE_TRANSPARENCY, name: "accessibility.reduce_transparency", label: "Reduce transparency (opaque menus and panels)", kind: Kind::Bool, default: 0 },
     Key { id: id::SETUP_DONE, name: "setup.done", label: "First-start setup finished", kind: Kind::Bool, default: 0 },
     Key { id: id::SETUP_LATER, name: "setup.later", label: "Setup left to finish later", kind: Kind::Bool, default: 0 },
@@ -833,6 +884,24 @@ mod tests {
     }
 
     #[test]
+    fn display_refresh_and_gpu_mode_round_trip() {
+        let mut c = Config::new();
+        assert_eq!(c.choice(id::REFRESH_RATE), Some("auto"));
+        assert_eq!(c.choice(id::GPU_MODE), Some("hybrid"));
+        c.set(id::REFRESH_RATE, 2).unwrap();
+        c.set(id::GPU_MODE, 1).unwrap();
+        let mut buf = [0u8; TEXT_MAX];
+        let n = c.write(&mut buf).unwrap();
+        let text = core::str::from_utf8(&buf[..n]).unwrap();
+        assert!(text.contains("refresh_rate = \"120\"\n"), "{text}");
+        assert!(text.contains("gpu_mode = \"nvidia\"\n"), "{text}");
+        let mut d = Config::new();
+        assert_eq!(d.read(text.as_bytes()).invalid, 0);
+        assert_eq!(d.value(id::REFRESH_RATE), 2);
+        assert_eq!(d.value(id::GPU_MODE), 1);
+    }
+
+    #[test]
     fn ints_parse_strictly() {
         assert_eq!(parse_int(b"-5"), Some(-5));
         assert_eq!(parse_int(b"2147483647"), Some(i32::MAX));
@@ -841,5 +910,96 @@ mod tests {
         assert_eq!(parse_int(b"99999999999999999999"), None);
         assert_eq!(parse_int(b""), None);
         assert_eq!(parse_int(b"1x"), None);
+    }
+
+    #[test]
+    fn accessibility_and_fractional_scale_round_trip() {
+        assert_eq!(resolve_display_scale_pct(0, 1920), 100);
+        assert_eq!(resolve_display_scale_pct(0, 3840), 200);
+        assert_eq!(resolve_display_scale_pct(4, 1920), 125);
+        assert_eq!(resolve_display_scale_pct(5, 1920), 150);
+        assert_eq!(resolve_display_scale_pct(6, 1920), 175);
+
+        let mut c = Config::new();
+        assert_eq!(c.set(id::FONT_SCALE_PCT, 74), Err(SetError::OutOfRange));
+        assert_eq!(c.set(id::FONT_SCALE_PCT, 201), Err(SetError::OutOfRange));
+        assert_eq!(c.set(id::CURSOR_SCALE_PCT, 99), Err(SetError::OutOfRange));
+        assert_eq!(c.set(id::CURSOR_SCALE_PCT, 401), Err(SetError::OutOfRange));
+        c.set(id::FONT_SCALE_PCT, 150).unwrap();
+        c.set(id::CURSOR_SCALE_PCT, 250).unwrap();
+        c.set(id::HIGH_CONTRAST, 1).unwrap();
+        c.set(id::READER_VERBOSITY, 3).unwrap();
+        c.set(id::STICKY_TIMEOUT_MS, 5_000).unwrap();
+        c.set(id::SLOW_DELAY_MS, 450).unwrap();
+        c.set(id::BOUNCE_MS, 180).unwrap();
+        let mut buf = [0u8; TEXT_MAX];
+        let n = c.write(&mut buf).unwrap();
+        let text = core::str::from_utf8(&buf[..n]).unwrap();
+        assert!(text.contains("font_scale_pct = 150\n"), "{text}");
+        assert!(text.contains("cursor_scale_pct = 250\n"), "{text}");
+        assert!(text.contains("high_contrast = true\n"), "{text}");
+        assert!(text.contains("reader_verbosity = \"verbose\"\n"), "{text}");
+        assert!(text.contains("sticky_timeout_ms = 5000\n"), "{text}");
+        assert!(text.contains("slow_delay_ms = 450\n"), "{text}");
+        assert!(text.contains("bounce_ms = 180\n"), "{text}");
+        let mut d = Config::new();
+        assert_eq!(d.read(text.as_bytes()).invalid, 0);
+        for k in [
+            id::FONT_SCALE_PCT,
+            id::CURSOR_SCALE_PCT,
+            id::HIGH_CONTRAST,
+            id::READER_VERBOSITY,
+            id::STICKY_TIMEOUT_MS,
+            id::SLOW_DELAY_MS,
+            id::BOUNCE_MS,
+        ] {
+            assert_eq!(d.get(k), c.get(k));
+        }
+    }
+
+    #[test]
+    fn legacy_config_without_a11y_keys_preserves_exact_defaults() {
+        let mut legacy = Config::new();
+        let report = legacy.read(b"[appearance]\ntheme = \"dark\"\n[keyboard]\nrepeat_delay_ms = 400\n");
+        assert_eq!(report, Report { taken: 2, unknown: 0, invalid: 0 });
+        assert_eq!(legacy.value(id::SCALE), 0);
+        assert_eq!(resolve_display_scale_pct(legacy.value(id::SCALE), 1920), 100);
+        assert_eq!(legacy.value(id::HIGH_CONTRAST), 0);
+        assert_eq!(legacy.value(id::COLOUR_FILTER), 0);
+        assert_eq!(legacy.value(id::REDUCE_TRANSPARENCY), 0);
+        assert_eq!(legacy.value(id::FONT_SCALE_PCT), 100);
+        assert_eq!(legacy.value(id::CURSOR_SCALE_PCT), 100);
+        assert_eq!(legacy.value(id::SCREEN_READER), 0);
+        assert_eq!(legacy.value(id::READER_VERBOSITY), 0);
+        assert_eq!(legacy.value(id::STICKY_TIMEOUT_MS), 3_000);
+        assert_eq!(legacy.value(id::SLOW_DELAY_MS), 300);
+        assert_eq!(legacy.value(id::BOUNCE_MS), 250);
+    }
+
+    #[test]
+    fn upgraded_machine_without_locale_preserves_english_and_setup_flags() {
+        // Rule 1: an existing machine's settings.toml from before localization has no [locale]
+        // section and already has setup.done = true. Loading it must keep English ("en"),
+        // "same" formats, and never trigger the setup assistant or overwrite existing keys.
+        let mut cfg = Config::new();
+        let report = cfg.read(
+            b"[appearance]\ntheme = \"dark\"\n[desktop]\nwallpaper = \"ocean\"\n[setup]\ndone = true\nlater = false\n[keyboard]\nlayout = \"de\"\n",
+        );
+        assert_eq!(report, Report { taken: 5, unknown: 0, invalid: 0 });
+        assert_eq!(cfg.language(), "en");
+        assert_eq!(cfg.formats_language(), "en");
+        assert_eq!(cfg.value(id::LANGUAGE), 0);
+        assert_eq!(cfg.value(id::FORMATS), 0);
+        assert!(cfg.flag(id::SETUP_DONE));
+        assert!(!cfg.flag(id::SETUP_LATER));
+        assert_eq!(cfg.choice(id::LAYOUT), Some("de"));
+
+        // Arabic round-trips cleanly by tag name and formats_language.
+        let mut ar_cfg = Config::new();
+        let ar_report = ar_cfg.read(b"[locale]\nlanguage = \"ar\"\nformats = \"same\"\n[keyboard]\nlayout = \"ara\"\n");
+        assert_eq!(ar_report, Report { taken: 3, unknown: 0, invalid: 0 });
+        assert_eq!(ar_cfg.language(), "ar");
+        assert_eq!(ar_cfg.formats_language(), "ar");
+        assert_eq!(ar_cfg.choice(id::LAYOUT), Some("ara"));
     }
 }

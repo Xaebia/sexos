@@ -184,6 +184,9 @@ pub const fn classify_char(ch: char) -> BidiClass {
         | 0x10800..=0x109FF
         | 0x10A00..=0x10BFF => BidiClass::R,
 
+        // Arabic punctuation that is Other Neutral (ON) per UAX #9
+        0x061B | 0x061F => BidiClass::ON,
+
         // Arabic and Arabic presentation forms (AL)
         0x0600..=0x065F
         | 0x066D..=0x06EF
@@ -591,6 +594,148 @@ pub fn visual_reorder_text(text: &str, base_dir: BaseDirection) -> String {
     out
 }
 
+/// Shapes Arabic letters contextually (Presentation Forms-B/A + Lam-Alef ligatures)
+/// and applies UAX #9 visual reordering in a single convenience pass.
+pub fn shape_and_reorder_bidi(text: &str, base_dir: BaseDirection) -> String {
+    let shaped = crate::arabic_shaping::shape_arabic(text);
+    visual_reorder_text(&shaped, base_dir)
+}
+
+/// Returns the logical UTF-8 byte range in `text` for each visually-ordered character
+/// left to right across the resolved [`BidiRun`]s.
+pub fn visual_byte_ranges(text: &str, base_dir: BaseDirection) -> Vec<Range<usize>> {
+    let runs = resolve_bidi_runs(text, base_dir);
+    let mut out = Vec::new();
+    for run in &runs {
+        let s = run.slice(text);
+        let base = run.byte_range.start;
+        if run.is_rtl() {
+            for (off, ch) in s.char_indices().rev() {
+                out.push((base + off)..(base + off + ch.len_utf8()));
+            }
+        } else {
+            for (off, ch) in s.char_indices() {
+                out.push((base + off)..(base + off + ch.len_utf8()));
+            }
+        }
+    }
+    out
+}
+
+/// Maps a logical UTF-8 byte offset (`0..=text.len()`) to a visual caret slot (`0..=char_count`)
+/// in left-to-right visual order.
+pub fn logical_to_visual_cursor(text: &str, base_dir: BaseDirection, logical_byte: usize) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut byte = logical_byte.min(text.len());
+    while byte > 0 && !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    let runs = resolve_bidi_runs(text, base_dir);
+    if runs.is_empty() {
+        return 0;
+    }
+    let base_rtl = (resolve_base_level(text, base_dir) & 1) == 1;
+    let total_chars: usize = runs.iter().map(|r| r.slice(text).chars().count()).sum();
+    if byte == text.len() {
+        return if base_rtl { 0 } else { total_chars };
+    }
+
+    let mut vis_offset = 0usize;
+    for run in &runs {
+        let run_chars = run.slice(text).chars().count();
+        if byte >= run.byte_range.start && byte < run.byte_range.end {
+            let rel = byte - run.byte_range.start;
+            let char_idx = run.slice(text)[..rel.min(run.slice(text).len())]
+                .chars()
+                .count();
+            return if run.is_rtl() {
+                vis_offset + run_chars.saturating_sub(char_idx)
+            } else {
+                vis_offset + char_idx
+            };
+        }
+        vis_offset += run_chars;
+    }
+    if base_rtl { 0 } else { total_chars }
+}
+
+/// Maps a visual caret slot (`0..=char_count` from the left edge) back to a logical
+/// UTF-8 byte offset in `text`.
+pub fn visual_to_logical_cursor(text: &str, base_dir: BaseDirection, visual_char_pos: usize) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let runs = resolve_bidi_runs(text, base_dir);
+    if runs.is_empty() {
+        return 0;
+    }
+    let base_rtl = (resolve_base_level(text, base_dir) & 1) == 1;
+    let total_chars: usize = runs.iter().map(|r| r.slice(text).chars().count()).sum();
+    let vpos = visual_char_pos.min(total_chars);
+
+    let mut vis_offset = 0usize;
+    for (idx, run) in runs.iter().enumerate() {
+        let slice = run.slice(text);
+        let run_chars = slice.chars().count();
+        let is_last = idx + 1 == runs.len();
+        if vpos < vis_offset + run_chars || (is_last && vpos == vis_offset + run_chars) {
+            let local_vis = vpos - vis_offset;
+            let logical_char = if run.is_rtl() {
+                run_chars.saturating_sub(local_vis)
+            } else {
+                local_vis
+            };
+            if logical_char >= run_chars {
+                return run.byte_range.end;
+            }
+            let rel = slice
+                .char_indices()
+                .nth(logical_char)
+                .map_or(slice.len(), |(o, _)| o);
+            return run.byte_range.start + rel;
+        }
+        vis_offset += run_chars;
+    }
+    if base_rtl { 0 } else { text.len() }
+}
+
+/// Shapes Arabic contextual forms + Lam-Alef ligatures on `text`, applies UAX #9 visual
+/// reordering, and maps `logical_byte` in the unshaped `text` to the exact visual char
+/// caret slot (`0..=visual.chars().count()`) in the returned visual string.
+pub fn logical_to_visual_shaped_cursor(
+    text: &str,
+    base_dir: BaseDirection,
+    logical_byte: usize,
+) -> (String, usize) {
+    if text.is_empty() {
+        return (String::new(), 0);
+    }
+    let mut byte = logical_byte.min(text.len());
+    while byte > 0 && !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    let (shaped, offsets) = crate::arabic_shaping::shape_arabic_with_offsets(text);
+    let shaped_byte = if byte >= text.len() {
+        shaped.len()
+    } else {
+        let mut sbyte = shaped.len();
+        let mut cur = 0usize;
+        for (ch, &off) in shaped.chars().zip(offsets.iter()) {
+            if off >= byte {
+                sbyte = cur;
+                break;
+            }
+            cur += ch.len_utf8();
+        }
+        sbyte
+    };
+    let visual = visual_reorder_text(&shaped, base_dir);
+    let vpos = logical_to_visual_cursor(&shaped, base_dir, shaped_byte);
+    (visual, vpos)
+}
+
 /// UAX #9 W2–W7: Weak type resolution on an isolating run sequence.
 fn resolve_weak_types(items: &mut [CharInfo], seq: &[usize], sos: BidiClass) {
     // W2: Search backward from each EN until the first strong type (L, R, AL, or sos).
@@ -960,5 +1105,58 @@ mod tests {
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].level, 0);
         assert_eq!(runs[0].slice("SexOS 2026!"), "SexOS 2026!");
+    }
+
+    #[test]
+    fn logical_and_visual_cursor_mapping_for_rtl_and_mixed() {
+        // Pure RTL: "أبج" (3 chars, 6 bytes)
+        let rtl = "أبج";
+        assert_eq!(logical_to_visual_cursor(rtl, BaseDirection::Rtl, 0), 3);
+        assert_eq!(logical_to_visual_cursor(rtl, BaseDirection::Rtl, 2), 2);
+        assert_eq!(logical_to_visual_cursor(rtl, BaseDirection::Rtl, 4), 1);
+        assert_eq!(logical_to_visual_cursor(rtl, BaseDirection::Rtl, 6), 0);
+
+        assert_eq!(visual_to_logical_cursor(rtl, BaseDirection::Rtl, 3), 0);
+        assert_eq!(visual_to_logical_cursor(rtl, BaseDirection::Rtl, 2), 2);
+        assert_eq!(visual_to_logical_cursor(rtl, BaseDirection::Rtl, 1), 4);
+        assert_eq!(visual_to_logical_cursor(rtl, BaseDirection::Rtl, 0), 6);
+
+        // Mixed RTL with embedded LTR number: "سعر 125 ريال"
+        let mixed = "سعر 125 ريال";
+        let ranges = visual_byte_ranges(mixed, BaseDirection::Rtl);
+        assert_eq!(ranges.len(), mixed.chars().count());
+        let vis_str: String = ranges.iter().map(|r| mixed[r.clone()].chars().next().unwrap()).collect();
+        // Digits "125" stay in LTR order inside the RTL visual string.
+        assert!(vis_str.contains("125"), "vis={vis_str}");
+
+        // Pure LTR round-trip
+        let ltr = "Hello";
+        for i in 0..=ltr.len() {
+            assert_eq!(logical_to_visual_cursor(ltr, BaseDirection::Ltr, i), i);
+            assert_eq!(visual_to_logical_cursor(ltr, BaseDirection::Ltr, i), i);
+        }
+    }
+
+    #[test]
+    fn shapes_and_reorders_arabic_with_lam_alef() {
+        // "سلام 2026" -> shaped Arabic + LTR digits reordered cleanly
+        let out = shape_and_reorder_bidi("سلام 2026", BaseDirection::Auto);
+        assert!(out.contains("2026"), "{out}");
+        // Lam-Alef ligature U+FEFC is present in visual output
+        assert!(out.contains('\u{FEFC}'), "{out:?}");
+
+        // Lam-Alef cursor mapping: "سلام" (8 bytes, 4 logical chars -> 3 shaped glyphs).
+        let salam = "سلام";
+        let (vis0, c0) = logical_to_visual_shaped_cursor(salam, BaseDirection::Rtl, 0);
+        let (_, c2) = logical_to_visual_shaped_cursor(salam, BaseDirection::Rtl, 2);
+        let (_, c4) = logical_to_visual_shaped_cursor(salam, BaseDirection::Rtl, 4);
+        let (_, c6) = logical_to_visual_shaped_cursor(salam, BaseDirection::Rtl, 6);
+        let (_, c8) = logical_to_visual_shaped_cursor(salam, BaseDirection::Rtl, 8);
+        assert_eq!(vis0.chars().count(), 3);
+        assert_eq!(c0, 3); // before س (rightmost)
+        assert_eq!(c2, 2); // before لا
+        assert_eq!(c4, 1); // inside لا ligature (maps to same glyph boundary as after لا)
+        assert_eq!(c6, 1); // before م
+        assert_eq!(c8, 0); // end of string (leftmost)
     }
 }

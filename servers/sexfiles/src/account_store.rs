@@ -43,3 +43,9 @@ pub fn first_handle(out: &mut [u8; 32]) -> Option<usize> {
     out[..h.len()].copy_from_slice(h);
     Some(h.len())
 }
+
+/// Whether any user account (or phone passkey record) exists on disk.
+pub fn has_account() -> bool {
+    Accounts::first(&mut Own).is_some()
+        || crate::fs_service::read_own(sex_config::account::ORDER.as_bytes(), &mut [0u8; 32]).is_some_and(|n| n > 0)
+}

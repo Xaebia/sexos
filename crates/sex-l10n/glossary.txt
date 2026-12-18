@@ -24,6 +24,7 @@ zh-Hans-CN 密码
 zh-Hant-TW 密碼
 ko 암호
 uk парол
+ar كلمة السر|كلمة سر
 
 [time-zone] setup-step-zone setup-done-zone setup-needs-zone setup-zone-title setup-banner-sub
 de zeitzone
@@ -44,6 +45,7 @@ zh-Hans-CN 时区
 zh-Hant-TW 時區
 ko 시간대
 uk часов
+ar المنطق|منطقتك
 
 [account] setup-step-account setup-account-title setup-banner-sub
 de konto
@@ -64,6 +66,7 @@ zh-Hans-CN 账户
 zh-Hant-TW 帳號
 ko 계정
 uk обліков
+ar حساب|الحساب
 
 [lock-screen] setup-name-placeholder setup-account-sub setup-phone-added
 de sperrbildschirm
@@ -84,6 +87,7 @@ zh-Hans-CN 锁屏界面
 zh-Hant-TW 鎖定畫面
 ko 잠금 화면
 uk екрані блокування
+ar شاشة القفل
 
 [keyboard] setup-step-keyboard setup-keyboard-title setup-keyboard-sub language-keyboard-missing
 de tastatur
@@ -104,6 +108,7 @@ zh-Hans-CN 键盘
 zh-Hant-TW 鍵盤
 ko 키보드
 uk клавіатур|розкладк
+ar لوحة مفاتيح|لوحة المفاتيح|لوحات المفاتيح
 
 [language] language-title setup-pick-language setup-needs-language graft-language language-search
 de sprache
@@ -124,6 +129,7 @@ zh-Hans-CN 语言
 zh-Hant-TW 語言
 ko 언어
 uk мов
+ar لغ|اللغ
 
 [reboot] common-reboot language-applies-now
 de neu starten|neustart
@@ -144,6 +150,7 @@ zh-Hans-CN 重启
 zh-Hant-TW 重新開機
 ko 다시 시작
 uk перезаванта
+ar إعادة التشغيل
 
 [graft] graft-language
 de aufgepfropf
@@ -164,6 +171,7 @@ zh-Hans-CN 嫁接
 zh-Hant-TW 嫁接
 ko 접목
 uk прищеплен
+ar المطعَّم
 
 [phone] setup-phone-title setup-phone-add setup-phone-added
 de smartphone
@@ -184,3 +192,4 @@ zh-Hans-CN 手机
 zh-Hant-TW 手機
 ko 휴대폰
 uk телефон
+ar هاتف|بهاتفك

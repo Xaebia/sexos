@@ -106,7 +106,11 @@ pub const SOUND: &[Group] = &[
 
 pub const DISPLAY: &[Group] = &[
     Group { title: "Display", note: "", rows: &[
-        row(id::SCALE, "Scale", "Size of text and windows", Ctl::Seg(&["Automatic", "100%", "200%", "300%"])),
+        row(id::SCALE, "Scale", "Size of text and windows", Ctl::Seg(&["Auto", "100%", "200%", "300%", "125%", "150%", "175%"])),
+        row(id::REFRESH_RATE, "Refresh rate", "Panel refresh target in Hz", Ctl::Menu),
+    ] },
+    Group { title: "Graphics & GPU Mode", note: "NVIDIA RTX 3070 mode requires NVGSP.PAK on the EFI system partition (/EFI/SEXOS/NVGSP.PAK).", rows: &[
+        row(id::GPU_MODE, "GPU mode", "Hybrid Auto, NVIDIA RTX 3070 Default, or Power Saver (Intel/AMD)", Ctl::Seg(&["Hybrid Auto", "NVIDIA RTX 3070", "Power Saver"])),
     ] },
     Group { title: "Night Light", note: "", rows: &[
         row(id::NIGHT_LIGHT, "Warmth", "Warmer colours are easier on the eyes at night", Ctl::Slider("Off", "Warm", Fmt::Level)),
@@ -195,15 +199,22 @@ pub const DATE_TIME: &[Group] = &[
 
 pub const ACCESSIBILITY: &[Group] = &[
     Group { title: "Vision", note: "", rows: &[
+        row(id::FONT_SCALE_PCT, "Text size", "Scale UI text across apps (75% to 200%)", Ctl::Slider("75%", "200%", Fmt::Percent)),
+        row(id::CURSOR_SCALE_PCT, "Pointer size", "Scale cursor size (100% to 400%)", Ctl::Slider("100%", "400%", Fmt::Percent)),
+        row(id::HIGH_CONTRAST, "High contrast", "Maximum-contrast borders, text and focus rings", Ctl::Toggle),
         row(id::MAGNIFIER_ZOOM, "Zoom", "", Ctl::Slider("Off", "8x", Fmt::Zoom)),
         row(id::COLOUR_FILTER, "Colour filter", "", Ctl::Menu),
         row(id::REDUCE_TRANSPARENCY, "Reduce transparency", "", Ctl::Toggle),
         row(id::SCREEN_READER, "Screen reader", "Whisper reads what is under focus", Ctl::Toggle),
+        row(id::READER_VERBOSITY, "Reader verbosity", "How much detail Whisper speaks", Ctl::Seg(&["Off", "Terse", "Normal", "Verbose"])),
     ] },
     Group { title: "Keyboard", note: "", rows: &[
         row(id::STICKY_KEYS, "Sticky keys", "Press modifier keys one at a time", Ctl::Toggle),
+        row(id::STICKY_TIMEOUT_MS, "Sticky latch timeout", "0 ms keeps modifier latched until next key", Ctl::Slider("0 ms", "10 s", Fmt::Ms)),
         row(id::SLOW_KEYS, "Slow keys", "Hold a key a moment before it counts", Ctl::Toggle),
+        row(id::SLOW_DELAY_MS, "Slow keys delay", "Hold duration before a press counts", Ctl::Slider("0 ms", "2 s", Fmt::Ms)),
         row(id::BOUNCE_KEYS, "Bounce keys", "Ignore quick repeated presses", Ctl::Toggle),
+        row(id::BOUNCE_MS, "Bounce keys window", "Debounce window ignoring rapid repeats", Ctl::Slider("0 ms", "2 s", Fmt::Ms)),
     ] },
 ];
 
@@ -300,7 +311,8 @@ pub fn format_value(fmt: Fmt, v: i32, out: &mut [u8; 24]) -> usize {
 pub fn slider_value(t: &Track, px: i32) -> i32 {
     let knob = 18;
     let usable = (t.w - knob).max(1) as i64;
-    let at = (px - t.x - knob / 2).clamp(0, usable as i32) as i64;
+    let raw = if t.rtl { t.x + t.w - knob / 2 - px } else { px - t.x - knob / 2 };
+    let at = raw.clamp(0, usable as i32) as i64;
     let span = (t.max - t.min) as i64;
     (t.min as i64 + (at * span + usable / 2) / usable) as i32
 }
@@ -384,15 +396,15 @@ fn render_row(
             let act = UiAction::Slider(r.key);
             let hov = gui.hovered == Some(act) || matches!(gui.drag, Some(d) if d.key == r.key);
             draw_noir_slider(buf, w, h, sx0, sy, sx1 - sx0, v, min, max, hov, pal);
-            gui.push_track(Track { key: r.key, x: sx0, w: sx1 - sx0, min, max });
+            gui.push_track(Track { key: r.key, x: sx0, w: sx1 - sx0, min, max, rtl: false });
             gui.push_hit(sx0 - 8, y + 4, sx1 - sx0 + 16, rh - 8, act);
         }
         Ctl::Seg(labels) => {
             let max_lbl = labels.iter().map(|l| g.measure(0, 12, l.as_bytes())).max().unwrap_or(60);
             let need = (max_lbl + 22) * labels.len() as i32 + 8;
-            let sw = need.max(80 * labels.len() as i32 + 8).min(cw / 2 + 64).max(160);
-            let mut bytes: [&[u8]; 6] = [b""; 6];
-            let n = labels.len().min(6);
+            let sw = need.max(54 * labels.len() as i32 + 8).min(cw / 2 + 120).max(160);
+            let mut bytes: [&[u8]; 8] = [b""; 8];
+            let n = labels.len().min(8);
             for (b, l) in bytes.iter_mut().zip(labels) { *b = l.as_bytes(); }
             draw_segmented(buf, w, h, g, gui, pal, right - sw, y + (rh - 28) / 2, sw, &bytes[..n], v.max(0) as usize, |i| UiAction::SetSettingValue(r.key, i as i32));
         }
@@ -436,6 +448,21 @@ pub fn choice_label(key: u16, name: &str) -> PrettyName {
             None => name,
         },
         id::LAYOUT => sex_keymap::layouts::by_name(name).map_or(name, |i| sex_keymap::layouts::ALL[i].title),
+        id::REFRESH_RATE => match name {
+            "auto" => "Automatic",
+            "60" => "60 Hz",
+            "120" => "120 Hz",
+            "144" => "144 Hz",
+            "165" => "165 Hz",
+            "240" => "240 Hz",
+            other => other,
+        },
+        id::GPU_MODE => match name {
+            "hybrid" => "Hybrid Auto",
+            "nvidia" => "NVIDIA RTX 3070",
+            "power_saver" => "Power Saver",
+            other => other,
+        },
         _ => return pretty(name),
     };
     let mut p = PrettyName { buf: [0; 48], len: 0 };
@@ -502,6 +529,7 @@ pub fn render_menu(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mu
     fill_rounded_rect(buf, w, h, mx - 2, my + 2, mw + 4, mh + 4, 12, mix_rgb(pal.bg, 0, 160));
     fill_rounded_rect(buf, w, h, mx, my, mw, mh, 10, pal.specular);
     fill_rounded_rect(buf, w, h, mx + 1, my + 1, mw - 2, mh - 2, 9, pal.panel);
+    let check = if g.mirroring() { draw_check_flipped } else { draw_check };
     let cur = m.values.value(menu.key).max(0) as usize;
     for vi in 0..visible {
         let i = vi + gui.menu_scroll;
@@ -509,7 +537,7 @@ pub fn render_menu(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mu
         let act = UiAction::SetSettingValue(menu.key, i as i32);
         if gui.hovered == Some(act) { fill_rounded_rect(buf, w, h, mx + 4, iy, mw - 8, item_h, 6, pal.accent); }
         let ink = if gui.hovered == Some(act) { pal.text_on_accent } else { pal.text };
-        if i == cur { draw_check(buf, w, h, mx + 12, iy + 9, ink); }
+        if i == cur { check(buf, w, h, mx + 12, iy + 9, ink); }
         draw_sans(buf, w, h, g, mx + 30, iy + 6, mw - 40, choice_label(menu.key, names[i]).as_bytes(), ink);
         gui.push_hit(mx + 4, iy, mw - 8, item_h, act);
     }
@@ -561,6 +589,10 @@ mod tests {
         assert_eq!(pane_of(id::SILKBAR_AUTOHIDE), Some(SidebarView::Desktop));
         assert_eq!(SidebarView::from_section("pointer", 4), SidebarView::Trackpad);
         assert_eq!(SidebarView::from_section("time", 6), SidebarView::DateTime);
+        assert_eq!(pane_of(id::REFRESH_RATE), Some(SidebarView::Display));
+        assert_eq!(pane_of(id::GPU_MODE), Some(SidebarView::Display));
+        assert_eq!(choice_label(id::REFRESH_RATE, "120").as_bytes(), b"120 Hz");
+        assert_eq!(choice_label(id::GPU_MODE, "nvidia").as_bytes(), b"NVIDIA RTX 3070");
     }
 
     #[test]
@@ -655,6 +687,23 @@ mod tests {
         frame(&mut gui, &m, SidebarView::DateTime);
         let last = sex_config::ZONES.len() as i32 - 1;
         assert!(gui.hits[..gui.hit_count].iter().flatten().any(|h| h.action == UiAction::SetSettingValue(id::ZONE, last)));
+
+        // RTL mirroring flips track bounds, menu bounds, and slider drag direction together.
+        frame(&mut gui, &m, SidebarView::Trackpad);
+        let ltr_t = gui.track(id::TRACKPAD_SPEED).expect("ltr slider");
+        let rtl_menu_x = 120;
+        gui.menu_rect = Some(HitRect { x: rtl_menu_x, y: 80, w: 180, h: 120, action: UiAction::CloseMenu });
+        let wi = 960;
+        gui.mirror_rtl(wi);
+        let rtl_t = gui.track(id::TRACKPAD_SPEED).expect("rtl slider");
+        assert!(rtl_t.rtl);
+        assert_eq!(rtl_t.x, wi - ltr_t.x - ltr_t.w);
+        assert_eq!(slider_value(&rtl_t, rtl_t.x + rtl_t.w + 50), 1);
+        assert_eq!(slider_value(&rtl_t, rtl_t.x - 50), 20);
+        let rtl_mid = slider_value(&rtl_t, rtl_t.x + rtl_t.w / 2);
+        assert!((9..=12).contains(&rtl_mid), "{rtl_mid}");
+        let rtl_r = gui.menu_rect.expect("mirrored menu_rect");
+        assert_eq!(rtl_r.x, wi - rtl_menu_x - 180);
     }
 
     #[test]

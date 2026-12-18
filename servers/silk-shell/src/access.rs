@@ -54,10 +54,12 @@ pub fn zoom_step(zoom: u8, up: bool) -> u8 {
     if up { zoom.saturating_add(step).min(ZOOM_MAX) } else { zoom.saturating_sub(step).max(ZOOM_ONE) }
 }
 
-/// Slow keys: a press counts once the key has been held this long.
+/// Slow keys default: a press counts once the key has been held this long.
 pub const SLOW_MS: u64 = 300;
-/// Bounce keys: a second press of the same key this soon after its release is ignored.
+/// Bounce keys default: a second press of the same key this soon after its release is ignored.
 pub const BOUNCE_MS: u64 = 300;
+/// Sticky keys default latch timeout in ms (`0` = hold until next key).
+pub const STICKY_TIMEOUT_MS: u64 = 3000;
 /// Shift presses in a row that toggle sticky keys.
 pub const SHIFT_TAPS: u8 = 5;
 
@@ -65,6 +67,8 @@ pub const SHIFT_TAPS: u8 = 5;
 pub enum Change {
     /// The magnifier or filter changed: send (zoom, filter) to Display.
     View { zoom: u8, filter: u8 },
+    /// Cursor scale percentage (`100..=400`) changed: send to Display.
+    CursorScale(u16),
     StickyKeys(bool),
     SlowKeys(bool),
     BounceKeys(bool),
@@ -113,11 +117,19 @@ pub struct Access {
     pub slow: bool,
     pub bounce: bool,
     pub reader: bool,
+    pub cursor_scale_pct: u16,
+    pub font_scale_pct: u16,
+    pub high_contrast: bool,
+    pub reader_verbosity: u8,
+    pub sticky_timeout_ms: u64,
+    pub slow_ms: u64,
+    pub bounce_ms: u64,
     super_down: u8,
     alt_down: u8,
     /// Sticky keys: each latchable modifier's state, and whether the
     /// physical key is down now, and whether another key came while it was.
     latch: [Latch; 6],
+    latch_at: [u64; 6],
     down: [bool; 6],
     chorded: [bool; 6],
     /// Keys the latched modifiers were applied to, released with them.
@@ -138,8 +150,10 @@ impl Access {
         Self {
             zoom: ZOOM_ONE, last_zoom: 8, filter: 0, last_filter: 1,
             sticky: false, slow: false, bounce: false, reader: false,
+            cursor_scale_pct: 100, font_scale_pct: 100, high_contrast: false, reader_verbosity: 0,
+            sticky_timeout_ms: STICKY_TIMEOUT_MS, slow_ms: SLOW_MS, bounce_ms: BOUNCE_MS,
             super_down: 0, alt_down: 0,
-            latch: [Latch::Off; 6], down: [false; 6], chorded: [false; 6], applied: None, shift_taps: 0,
+            latch: [Latch::Off; 6], latch_at: [0; 6], down: [false; 6], chorded: [false; 6], applied: None, shift_taps: 0,
             pending: None, accepted: None, released: None, bounced: None,
         }
     }
@@ -174,7 +188,7 @@ impl Access {
         if self.slow {
             match value {
                 1 | 2 => {
-                    if self.accepted == Some(c) { if value == 2 { return self.sticky_or_pass(c, value, out); } return Verdict::Replace; }
+                    if self.accepted == Some(c) { if value == 2 { return self.sticky_or_pass(c, value, now, out); } return Verdict::Replace; }
                     if !matches!(self.pending, Some((p, _)) if p == c) { self.pending = Some((c, now)); }
                     return Verdict::Replace;
                 }
@@ -184,16 +198,23 @@ impl Access {
                 }
             }
         }
-        self.sticky_or_pass(c, value, out)
+        self.sticky_or_pass(c, value, now, out)
     }
 
-    /// Slow keys: the held key once its time has come. Call often.
+    /// Slow keys and sticky-latch timeout: call often.
     pub fn poll(&mut self, now: u64, out: &mut Events) -> bool {
+        if self.sticky && self.sticky_timeout_ms > 0 {
+            for i in 0..STICKY.len() {
+                if self.latch[i] == Latch::Once && now.saturating_sub(self.latch_at[i]) >= self.sticky_timeout_ms {
+                    self.latch[i] = Latch::Off;
+                }
+            }
+        }
         let Some((c, since)) = self.pending else { return false };
-        if now.saturating_sub(since) < SLOW_MS { return false; }
+        if now.saturating_sub(since) < self.slow_ms { return false };
         self.pending = None;
         self.accepted = Some(c);
-        if self.sticky_or_pass(c, 1, out) == Verdict::Pass { out.push(c, 1); }
+        if self.sticky_or_pass(c, 1, now, out) == Verdict::Pass { out.push(c, 1); }
         true
     }
 
@@ -201,7 +222,7 @@ impl Access {
         match value {
             1 => {
                 if let Some((r, at)) = self.released {
-                    if r == c && now.saturating_sub(at) < BOUNCE_MS { self.bounced = Some(c); return false; }
+                    if r == c && now.saturating_sub(at) < self.bounce_ms { self.bounced = Some(c); return false; }
                 }
                 true
             }
@@ -214,7 +235,7 @@ impl Access {
         }
     }
 
-    fn sticky_or_pass(&mut self, c: u8, value: u64, out: &mut Events) -> Verdict {
+    fn sticky_or_pass(&mut self, c: u8, value: u64, now: u64, out: &mut Events) -> Verdict {
         if !self.sticky { return Verdict::Pass; }
         if let Some(i) = sticky_index(c) {
             match value {
@@ -226,6 +247,7 @@ impl Access {
                     if tapped {
                         // A modifier tapped alone: latch, lock, then off.
                         self.latch[i] = match self.latch[i] { Latch::Off => Latch::Once, Latch::Once => Latch::Locked, Latch::Locked => Latch::Off };
+                        self.latch_at[i] = now;
                         // The modifier itself is held logically while latched.
                         if self.latch[i] != Latch::Off { return Verdict::Replace; }
                     }
@@ -293,6 +315,7 @@ impl Access {
     pub fn restore(&mut self, c: Change) -> Option<Change> {
         let same = match c {
             Change::View { zoom, filter } => zoom.clamp(ZOOM_ONE, ZOOM_MAX) == self.zoom && (if filter < FILTER_COUNT { filter } else { 0 }) == self.filter,
+            Change::CursorScale(pct) => pct.clamp(100, 400) == self.cursor_scale_pct,
             Change::StickyKeys(on) => on == self.sticky,
             Change::SlowKeys(on) => on == self.slow,
             Change::BounceKeys(on) => on == self.bounce,
@@ -306,6 +329,10 @@ impl Access {
                 self.filter = if filter < FILTER_COUNT { filter } else { 0 };
                 if self.filter != 0 { self.last_filter = self.filter; }
                 Change::View { zoom: self.zoom, filter: self.filter }
+            }
+            Change::CursorScale(pct) => {
+                self.cursor_scale_pct = pct.clamp(100, 400);
+                Change::CursorScale(self.cursor_scale_pct)
             }
             Change::StickyKeys(on) => self.set_sticky(on),
             Change::SlowKeys(on) => { self.slow = on; self.pending = None; self.accepted = None; Change::SlowKeys(on) }
@@ -328,6 +355,7 @@ impl Access {
                 put(b"  Colours: ");
                 put(FILTER_NAMES[(filter % FILTER_COUNT) as usize].as_bytes());
             }
+            Change::CursorScale(_) => put(b"Cursor size updated"),
             Change::StickyKeys(on) => { put(b"Sticky keys "); put(if on { b"on" } else { b"off" }); }
             Change::SlowKeys(on) => { put(b"Slow keys "); put(if on { b"on" } else { b"off" }); }
             Change::BounceKeys(on) => { put(b"Bounce keys "); put(if on { b"on" } else { b"off" }); }
