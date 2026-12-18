@@ -69,6 +69,10 @@ struct MockPrinter {
 
 impl MockPrinter {
     fn start(supports_pdf: bool, create_job_only: bool) -> Self {
+        Self::start_with_fixture("ipp_gpa_response.bin", supports_pdf, create_job_only)
+    }
+
+    fn start_with_fixture(fixture_name: &str, supports_pdf: bool, create_job_only: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -81,9 +85,10 @@ impl MockPrinter {
         let stop = Arc::new(AtomicBool::new(false));
         let st = state.clone();
         let sp = stop.clone();
+        let gpa_bytes = fixture(fixture_name);
 
         let handle = thread::spawn(move || {
-            let gpa_template = Message::decode(&fixture("ipp_gpa_response.bin")).unwrap();
+            let gpa_template = Message::decode(&gpa_bytes).unwrap();
             while !sp.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
@@ -510,9 +515,15 @@ fn end_to_end_discover_print_verify_pwg_and_scan_verify_png_jpeg() {
     let mut cache = DiscoveryCache::new();
     let mut buf = [0u8; 4096];
     for _ in 0..4 {
-        if let Ok((n, _)) = sock.recv_from(&mut buf) {
+        if let Ok((n, peer)) = sock.recv_from(&mut buf) {
             if let Ok(pkt) = Packet::parse(&buf[..n]) {
-                cache.ingest_packet(&pkt, 10_000);
+                // LAN multicast policy rejects loopback/public IPs; explicit loopback peer test allows 127.0.0.1.
+                if pkt.is_response() {
+                    let mut lan_only = DiscoveryCache::new();
+                    lan_only.ingest_packet(&pkt, 10_000);
+                    assert!(lan_only.services(10_000).is_empty(), "LAN multicast mode must reject loopback 127.0.0.1");
+                }
+                cache.ingest_packet_from_peer(&pkt, 10_000, peer.ip().is_loopback());
             }
         }
         if !cache.printers(10_000).is_empty() && !cache.scanners(10_000).is_empty() {
@@ -701,4 +712,55 @@ fn end_to_end_create_job_send_document_and_adf_duplex_jpeg_scan() {
     assert_eq!((p1.status, p2.status, p3.status), (200, 200, 404));
     assert!(escl::is_valid_image_or_pdf("image/jpeg", &p1.body));
     assert!(escl::is_valid_image_or_pdf("image/jpeg", &p2.body));
+}
+
+#[test]
+fn e2e_hardware_replay_brother_mfc_ipp_everywhere() {
+    // Replays an RFC 8011 / PWG 5100.14-faithful synthetic Brother MFC-L2750DW IPP/2.0
+    // Get-Printer-Attributes trace (incl. nested `media-col-default` collection) over loopback TCP.
+    let printer = MockPrinter::start_with_fixture("hw_replay_brother_mfc_gpa_response.bin", true, false);
+    let printer_url = Url::parse(&printer.uri()).unwrap();
+    let mut client = Client::new(&printer.uri(), "needle");
+
+    let gpa = ipp_call(&printer_url, &client.get_printer_attributes(REQUESTED));
+    assert!(gpa.is_success());
+    let caps = PrinterCaps::from_response(&gpa);
+    assert_eq!(caps.name, "Brother MFC-L2750DW series");
+    assert_eq!(caps.make_and_model, "Brother MFC-L2750DW series");
+    assert_eq!(caps.media_default, "na_letter_8.5x11in");
+    assert_eq!(caps.raster_sheet_back, "rotated");
+    assert!(!caps.color);
+    assert!(caps.duplex());
+    assert!(caps.supports_create_job());
+
+    // Submit both a PDF and a negotiated 300-DPI monochrome duplex PWG Raster job.
+    let pdf_doc = pdf::text_to_pdf("Hardware replay PDF job", "na_letter_8.5x11in");
+    let pdf_req = PrintRequest::new("hw-replay.pdf");
+    let pdf_plan = job::negotiate_and_build(&caps, DocumentInput::Pdf(&pdf_doc), &pdf_req).unwrap();
+    assert_eq!(pdf_plan.format, "application/pdf");
+    let r1 = ipp_call(&printer_url, &client.print_job(&pdf_plan.job_options, pdf_plan.document));
+    assert!(r1.is_success());
+
+    let mut page = Page::for_media("na_letter_8.5x11in", 300, Color::Rgb8).unwrap();
+    for x in 100..220 {
+        page.pixels[(100 * page.width as usize + x) * 3] = 0;
+    }
+    let mut r_req = PrintRequest::new("hw-replay.pwg");
+    r_req.duplex = DuplexMode::TwoSidedLongEdge;
+    r_req.target_dpi = Some(300);
+    let r_plan = job::negotiate_and_build(&caps, DocumentInput::RasterPages(vec![page]), &r_req).unwrap();
+    assert_eq!(r_plan.format, "image/pwg-raster");
+    assert_eq!(r_plan.color_mode.as_deref(), Some("monochrome"));
+    let cj = ipp_call(&printer_url, &client.create_job(&r_plan.job_options));
+    assert!(cj.is_success());
+    let jid = ipp::jobs(&cj)[0].id;
+    let sd = ipp_call(&printer_url, &client.send_document(jid, &r_plan.format, true, r_plan.document));
+    assert!(sd.is_success());
+    assert_eq!(ipp::jobs(&sd)[0].state, 9);
+
+    let st = printer.state.lock().unwrap();
+    assert_eq!(st.jobs.len(), 2);
+    assert_eq!(st.jobs[0].format, "application/pdf");
+    assert_eq!(st.jobs[1].format, "image/pwg-raster");
+    assert_eq!(&st.jobs[1].data[..4], b"RaS2");
 }

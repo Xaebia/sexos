@@ -2240,5 +2240,21 @@ mod tests {
             .target;
         let unbound = Identity { pd: prog_target, task: 1 };
         assert_eq!(w::decode_reply(svc.handle(unbound, w::request(4, w::RESOLVE), len2, Some(&mut engine))), Some((4, w::DENIED, 0)));
+
+        // Public/cloud IP mDNS advertisements are rejected by sexnet's cache and never resolved.
+        let cloud_pkt = dnssd::Packet::parse(&dnssd::advertise_service(
+            0x4e65,
+            dnssd::IPP,
+            "Cloud Spoof",
+            "cloud.local",
+            631,
+            120,
+            Some([8, 8, 8, 8]),
+            None,
+            &[("rp", "ipp/print")],
+        )).unwrap();
+        svc.mdns_cache.ingest_packet(&cloud_pkt, now);
+        assert_eq!(svc.mdns_cache.printers(now).len(), 0);
+        assert!(svc.mdns_cache.resolve_local_host("cloud.local", now).is_none());
     }
 }

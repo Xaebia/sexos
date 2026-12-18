@@ -371,6 +371,48 @@ fn parse_txt_bool(val: &str) -> bool {
     matches!(val.trim().to_ascii_lowercase().as_str(), "t" | "true" | "1" | "yes")
 }
 
+/// True when `ip` is RFC 1918 private (`10/8`, `172.16/12`, `192.168/16`) or IPv4 link-local (`169.254/16`).
+pub fn is_local_mdns_ipv4(ip: [u8; 4]) -> bool {
+    ip[0] == 10
+        || (ip[0] == 172 && (16..=31).contains(&ip[1]))
+        || (ip[0] == 192 && ip[1] == 168)
+        || (ip[0] == 169 && ip[1] == 254)
+}
+
+/// True when `ip` is IPv6 link-local (`fe80::/10`) or Unique Local Address (`fc00::/7`).
+pub fn is_local_mdns_ipv6(ip: [u8; 16]) -> bool {
+    (ip[0] == 0xfe && (ip[1] & 0xc0) == 0x80) || ((ip[0] & 0xfe) == 0xfc)
+}
+
+/// True when `host` is a `.local` mDNS hostname (never an external/cloud FQDN).
+pub fn is_local_mdns_host(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.');
+    !h.is_empty()
+        && !h.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'@'))
+        && h.len() > 6
+        && h[h.len() - 6..].eq_ignore_ascii_case(".local")
+}
+
+fn parse_ipv4_literal(s: &str) -> Option<[u8; 4]> {
+    let mut parts = s.split('.');
+    let ip = [
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ];
+    if parts.next().is_some() { return None; }
+    Some(ip)
+}
+
+fn allowed_mdns_v4(ip: [u8; 4], allow_loopback: bool) -> bool {
+    is_local_mdns_ipv4(ip) || (allow_loopback && ip[0] == 127)
+}
+
+fn allowed_mdns_v6(ip: [u8; 16], allow_loopback: bool) -> bool {
+    is_local_mdns_ipv6(ip) || (allow_loopback && ip == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+}
+
 impl Service {
     /// The person-facing name: the instance label, unescaped.
     pub fn name(&self) -> String { labels(&self.instance).into_iter().next().unwrap_or_default() }
@@ -449,12 +491,23 @@ impl Service {
     }
 
     /// `ipp://addr:port/rp` for printers, `http://addr:port/rs` for scanners.
-    /// Rejects CRLF/control/whitespace/SSRF host/path characters in untrusted TXT records.
+    /// Rejects CRLF/control/whitespace/SSRF host/path characters in untrusted TXT records
+    /// and refuses non-local/public IP addresses or non-`.local` hostnames.
     pub fn uri(&self) -> String {
         let s = self.service.to_ascii_lowercase();
         let (scheme, key, default) = if s.starts_with("_ipps") { ("ipps", "rp", "ipp/print") } else if s.starts_with("_ipp") { ("ipp", "rp", "ipp/print") }
             else if s.starts_with("_uscans") { ("https", "rs", "eSCL") } else { ("http", "rs", "eSCL") };
         let path = self.txt(key).unwrap_or(default).trim_start_matches('/');
+        if let Some(a) = self.v4.first() {
+            if !allowed_mdns_v4(*a, true) { return String::new(); }
+        } else if let Some(a) = self.v6.first() {
+            if !allowed_mdns_v6(*a, true) { return String::new(); }
+        } else if !is_local_mdns_host(&self.host)
+            && !parse_ipv4_literal(&self.host).is_some_and(|ip| allowed_mdns_v4(ip, true))
+            && self.host != "::1"
+        {
+            return String::new();
+        }
         let addr = self.address();
         if addr.is_empty() || path.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
             return String::new();
@@ -469,7 +522,13 @@ impl Service {
 
 /// Every service of the browsed types the packet describes. Instances whose SRV
 /// wasn't included come back with port 0 (ask again for `instance` SRV/TXT).
+/// Enforces local-network-only addresses (RFC 1918, `169.254/16`, `fe80::/10`, `fc00::/7`)
+/// and `.local` SRV hosts.
 pub fn services(p: &Packet) -> Vec<Service> {
+    services_with_policy(p, false)
+}
+
+fn services_with_policy(p: &Packet, allow_loopback: bool) -> Vec<Service> {
     let wanted = [IPP, IPPS, USCAN, USCANS];
     let mut out: Vec<Service> = Vec::new();
     for r in &p.records {
@@ -487,12 +546,24 @@ pub fn services(p: &Packet) -> Vec<Service> {
             }
         }
     }
-    for s in out.iter_mut() { fill(s, p); }
+    for s in out.iter_mut() { fill_with_policy(s, p, allow_loopback); }
+    out.retain(|s| {
+        let had_bad_srv = s.host.is_empty()
+            && p.records.iter().any(|r| {
+                r.name.eq_ignore_ascii_case(&s.instance)
+                    && matches!(&r.data, RData::Srv { target, .. } if !is_local_mdns_host(target))
+            });
+        !had_bad_srv
+    });
     out
 }
 
-/// Fills SRV, TXT and addresses for `s` from `p` (also for a follow-up answer).
+/// Fills SRV, TXT and local-network addresses for `s` from `p` (also for a follow-up answer).
 pub fn fill(s: &mut Service, p: &Packet) {
+    fill_with_policy(s, p, false);
+}
+
+fn fill_with_policy(s: &mut Service, p: &Packet, allow_loopback: bool) {
     let mut min_ttl = if s.ttl > 0 { Some(s.ttl) } else { None };
     let mut saw_zero = false;
     let mut note_ttl = |ttl: u32| {
@@ -506,9 +577,11 @@ pub fn fill(s: &mut Service, p: &Packet) {
         if !r.name.eq_ignore_ascii_case(&s.instance) { continue; }
         match &r.data {
             RData::Srv { port, target, .. } => {
-                s.port = *port;
-                s.host = target.clone();
-                note_ttl(r.ttl);
+                if is_local_mdns_host(target) {
+                    s.port = *port;
+                    s.host = target.clone();
+                    note_ttl(r.ttl);
+                }
             }
             RData::Txt(items) => {
                 s.txt = items.iter().filter(|i| !i.is_empty()).map(|i| {
@@ -523,11 +596,11 @@ pub fn fill(s: &mut Service, p: &Packet) {
     for r in &p.records {
         if s.host.is_empty() || !r.name.eq_ignore_ascii_case(&s.host) { continue; }
         match r.data {
-            RData::A(a) => {
+            RData::A(a) if allowed_mdns_v4(a, allow_loopback) => {
                 if !s.v4.contains(&a) { s.v4.push(a); }
                 note_ttl(r.ttl);
             }
-            RData::Aaaa(a) => {
+            RData::Aaaa(a) if allowed_mdns_v6(a, allow_loopback) => {
                 if !s.v6.contains(&a) { s.v6.push(a); }
                 note_ttl(r.ttl);
             }
@@ -599,28 +672,40 @@ impl DiscoveryCache {
         before - (self.services.len() + self.hosts.len())
     }
 
-    /// Ingest a parsed DNS-SD response packet at `now_ms`.
+    /// Ingest a parsed LAN multicast DNS-SD response packet at `now_ms`.
     ///
-    /// Handles PTR+SRV+TXT+A/AAAA discovery, follow-up updates for incomplete entries,
-    /// and RFC 6762 goodbye (`ttl == 0`) eviction.
+    /// Enforces local-network-only addresses (`10/8`, `172.16/12`, `192.168/16`,
+    /// `169.254/16`, `fe80::/10`, `fc00::/7`) and `.local` hosts; rejects public/cloud
+    /// and loopback IPs, handles TTL updates, and processes RFC 6762 goodbye (`ttl == 0`).
     pub fn ingest_packet(&mut self, packet: &Packet, now_ms: u64) -> usize {
+        self.ingest_packet_with_policy(packet, now_ms, false)
+    }
+
+    /// Variant of [`DiscoveryCache::ingest_packet`] allowing loopback (`127.0.0.0/8`, `::1`)
+    /// ONLY when `peer_is_loopback` is true (an explicit unicast query to `127.0.0.1`).
+    /// Public/cloud IPs and external SRV targets are always rejected.
+    pub fn ingest_packet_from_peer(&mut self, packet: &Packet, now_ms: u64, peer_is_loopback: bool) -> usize {
+        self.ingest_packet_with_policy(packet, now_ms, peer_is_loopback)
+    }
+
+    fn ingest_packet_with_policy(&mut self, packet: &Packet, now_ms: u64, allow_loopback: bool) -> usize {
         if !packet.is_response() {
             return 0;
         }
         self.prune(now_ms);
         let mut touched = 0usize;
 
-        // 1. Ingest standalone A/AAAA records for `.local` host resolution.
+        // 1. Ingest standalone A/AAAA records for `.local` host resolution (local ranges only).
         for r in &packet.records {
             let norm = norm_host(&r.name);
-            if norm.is_empty() {
+            if !is_local_mdns_host(&norm) {
                 continue;
             }
             match r.data {
-                RData::A(ip4) => {
+                RData::A(ip4) if allowed_mdns_v4(ip4, allow_loopback) => {
                     touched += self.upsert_host(&norm, Some(ip4), None, r.ttl, now_ms);
                 }
-                RData::Aaaa(ip6) => {
+                RData::Aaaa(ip6) if allowed_mdns_v6(ip6, allow_loopback) => {
                     touched += self.upsert_host(&norm, None, Some(ip6), r.ttl, now_ms);
                 }
                 _ => {}
@@ -645,7 +730,7 @@ impl DiscoveryCache {
         // 3. Fill any already-cached services from follow-up SRV/TXT/A/AAAA records.
         for entry in &mut self.services {
             let before = entry.service.clone();
-            fill(&mut entry.service, packet);
+            fill_with_policy(&mut entry.service, packet, allow_loopback);
             if entry.service != before && entry.service.ttl > 0 {
                 let ttl = entry.service.ttl.clamp(1, MAX_TTL_SECS);
                 entry.observed_ms = now_ms;
@@ -655,9 +740,24 @@ impl DiscoveryCache {
         }
 
         // 4. Insert/update services announced in this packet.
-        for mut svc in services(packet) {
+        for mut svc in services_with_policy(packet, allow_loopback) {
             if svc.ttl == 0 {
                 self.services.retain(|e| !e.service.instance.eq_ignore_ascii_case(&svc.instance));
+                continue;
+            }
+            if !svc.host.is_empty() && !is_local_mdns_host(&svc.host) {
+                continue;
+            }
+            // If this packet carried explicit A/AAAA records for `svc.host` and ALL were
+            // rejected as public/cloud/disallowed, refuse to cache the poisoned service.
+            let had_rejected_addr = !svc.host.is_empty()
+                && svc.v4.is_empty()
+                && svc.v6.is_empty()
+                && packet.records.iter().any(|r| {
+                    r.name.eq_ignore_ascii_case(&svc.host)
+                        && matches!(r.data, RData::A(_) | RData::Aaaa(_))
+                });
+            if had_rejected_addr {
                 continue;
             }
             // Enrich from already-cached `.local` host addresses if A/AAAA came earlier.
@@ -922,5 +1022,119 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(evil.uri(), "");
+    }
+
+    #[test]
+    fn mdns_enforces_local_network_only_ranges_and_rejects_public_or_cloud_ips() {
+        // Range checks: RFC 1918 + 169.254/16 + fe80::/10 + fc00::/7 accepted.
+        assert!(is_local_mdns_ipv4([10, 0, 0, 1]));
+        assert!(is_local_mdns_ipv4([172, 16, 0, 1]));
+        assert!(is_local_mdns_ipv4([172, 31, 255, 254]));
+        assert!(is_local_mdns_ipv4([192, 168, 1, 50]));
+        assert!(is_local_mdns_ipv4([169, 254, 42, 7]));
+        assert!(is_local_mdns_ipv6([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
+        assert!(is_local_mdns_ipv6([0xfd, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
+
+        // Public, cloud, multicast, unspecified, and LAN-spoofed loopback rejected.
+        assert!(!is_local_mdns_ipv4([8, 8, 8, 8]));
+        assert!(!is_local_mdns_ipv4([172, 32, 0, 1]));
+        assert!(!is_local_mdns_ipv4([93, 184, 216, 34]));
+        assert!(!is_local_mdns_ipv4([127, 0, 0, 1]));
+        assert!(!is_local_mdns_ipv4([224, 0, 0, 251]));
+        assert!(!is_local_mdns_ipv6([0x26, 0x06, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
+        assert!(!is_local_mdns_ipv6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
+        assert!(is_local_mdns_host("printer.local"));
+        assert!(!is_local_mdns_host("printer.attacker-cloud.example"));
+
+        // Multicast ingest rejects public IPv4/IPv6, LAN-spoofed 127.0.0.1, and external SRV targets.
+        let mut cache = DiscoveryCache::new();
+        for bad_ip in [[8, 8, 8, 8], [93, 184, 216, 34], [127, 0, 0, 1]] {
+            let pkt = Packet::parse(&advertise_service(
+                10,
+                IPP,
+                "Cloud Spoof",
+                "cloud.local",
+                631,
+                120,
+                Some(bad_ip),
+                None,
+                &[("rp", "ipp/print")],
+            )).unwrap();
+            cache.ingest_packet(&pkt, 1_000);
+            assert!(cache.printers(1_000).is_empty(), "multicast must reject {bad_ip:?}");
+            assert!(cache.resolve_local_host("cloud.local", 1_000).is_none());
+        }
+
+        // Public IPv6 in multicast packet is rejected.
+        let pub_v6 = Packet::parse(&advertise_service(
+            11,
+            IPP,
+            "Cloud V6",
+            "cloud6.local",
+            631,
+            120,
+            None,
+            Some([0x20, 0x01, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88]),
+            &[("rp", "ipp/print")],
+        )).unwrap();
+        cache.ingest_packet(&pub_v6, 1_000);
+        assert!(cache.printers(1_000).is_empty());
+
+        // Non-.local SRV host is rejected even with a private IP.
+        let ext_srv = Packet::parse(&advertise_service(
+            12,
+            IPP,
+            "External SRV",
+            "evil.cloud.example",
+            631,
+            120,
+            Some([192, 168, 1, 99]),
+            None,
+            &[("rp", "ipp/print")],
+        )).unwrap();
+        cache.ingest_packet(&ext_srv, 1_000);
+        assert!(cache.printers(1_000).is_empty());
+
+        // Link-local 169.254.0.0/16 and fe80::/10 succeed on multicast.
+        let ll_pkt = Packet::parse(&advertise_service(
+            13,
+            IPP,
+            "LinkLocal Printer",
+            "ll.local",
+            631,
+            120,
+            Some([169, 254, 12, 34]),
+            Some([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x42]),
+            &[("rp", "ipp/print")],
+        )).unwrap();
+        cache.ingest_packet(&ll_pkt, 2_000);
+        assert_eq!(cache.printers(2_000).len(), 1);
+        assert_eq!(cache.printers(2_000)[0].service.uri(), "ipp://169.254.12.34:631/ipp/print");
+
+        // Even with peer_is_loopback = true, public IPs remain rejected while 127.0.0.1 is allowed.
+        let pub_from_lb = Packet::parse(&advertise_service(
+            14,
+            IPP,
+            "Public From Loopback",
+            "publb.local",
+            631,
+            120,
+            Some([1, 1, 1, 1]),
+            None,
+            &[("rp", "ipp/print")],
+        )).unwrap();
+        cache.ingest_packet_from_peer(&pub_from_lb, 2_000, true);
+        assert_eq!(cache.printers(2_000).len(), 1);
+        assert!(cache.resolve_local_host("publb.local", 2_000).is_none());
+
+        // Manually crafted public-IP Service also refuses to construct a URI.
+        let manual_pub = Service {
+            service: IPP.to_string(),
+            host: "printer.local".to_string(),
+            port: 631,
+            v4: alloc::vec![[8, 8, 8, 8]],
+            ..Default::default()
+        };
+        assert_eq!(manual_pub.uri(), "");
     }
 }
