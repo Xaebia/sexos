@@ -54,6 +54,9 @@ pub const MAX_LINES: usize = 2;
 pub const OP_POWER: u64 = 6;
 pub const D0: u64 = 0;
 pub const D3HOT: u64 = 3;
+/// Optional flag OR'd into `set_power` target state to configure PME# wake in D3hot
+/// and clear PME# on return to D0 via `sex_pcipm::pm::runtime_d3hot`.
+pub const PME_WAKE: u64 = 1 << 8;
 /// rdi=slot, rsi=vector index | core << 16 → 0. Aims that vector at one core, so a
 /// queue's completions land where its worker runs. `OP_UNMASK` already aims the vector
 /// at the unmasking task's core; this is for a worker that unmasks on another's behalf.
@@ -67,6 +70,9 @@ pub const STEER_HERE: u32 = 0xffff;
 /// notification. Notification slot `u32::MAX` unbinds. If the notification is
 /// destroyed, the vector falls back to the pending word.
 pub const OP_BIND: u64 = 8;
+/// rdi=asleep (1 entering sleep, 0 resumed), rsi=status (0 = OK, non-zero = veto/error) → 0.
+/// Driver acknowledgement or veto for `sex_pdx::power::OP_DEVICE_SLEEP`.
+pub const OP_SLEEP_ACK: u64 = 9;
 
 pub const EXTRA_SLOT_BASE: u64 = 160;
 pub const EXTRA_SLOTS: u64 = 32;
@@ -202,4 +208,11 @@ pub fn irq_take() -> u64 { call(OP_TAKE, 0, 0)[0] }
 pub fn set_power(slot: u64, state: u64) -> Result<u64, u64> {
     let r = call(OP_POWER, slot, state)[0];
     if r <= 3 { Ok(r) } else { Err(r) }
+}
+
+/// Acknowledges or vetoes `OP_DEVICE_SLEEP` (`status == 0` = ACK, non-zero = VETO/ERR).
+#[cfg(target_arch = "x86_64")]
+pub fn sleep_ack(asleep: bool, status: u64) -> Result<(), u64> {
+    let r = call(OP_SLEEP_ACK, asleep as u64, status)[0];
+    if r == 0 { Ok(()) } else { Err(r) }
 }

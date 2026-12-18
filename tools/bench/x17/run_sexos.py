@@ -73,6 +73,10 @@ def main(argv=None):
     p.add_argument('--no-wifi', action='store_true')
     p.add_argument('--mac-ip', help='address the x17 reaches this Mac on (default: the route to the tether peer)')
     p.add_argument('--launches', type=int, default=5)
+    p.add_argument('--power-seconds', type=int, default=30,
+                   help='synchronized window in seconds for idle and video power sampling (default 30)')
+    p.add_argument('--video-file', default=None,
+                   help='optional video path on SexOS for Qupid --benchmark-loop (default: deterministic synthetic loop)')
     p.add_argument('--host', type=Path, default=None)
     p.add_argument('--dir', type=Path, default=None)
     p.add_argument('--dry-run', action='store_true')
@@ -127,7 +131,14 @@ def main(argv=None):
     send('hw display.frame.meter', 8)
     send('score idle', 10)
     send('score mem')
-    send('score power')
+    send(f'score power {a.power_seconds}', a.power_seconds + 15)
+    qupid_cmd = f'run qupid --benchmark-loop {a.power_seconds + 10}'
+    if a.video_file:
+        qupid_cmd += f' @{a.video_file.lstrip("@")}'
+    send(qupid_cmd, 6)
+    if not a.dry_run:
+        time.sleep(2)
+    send(f'score power video {a.power_seconds}', a.power_seconds + 15)
     log.close()
     j = subprocess.run([sys.executable, str(HERE / 'scores.py'), 'sexos', str(out / 'sexos-replies.log'),
                         '--when', when, '--image', a.image], capture_output=True, text=True, check=True).stdout
