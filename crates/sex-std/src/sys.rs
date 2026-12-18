@@ -21,10 +21,63 @@ extern "C" {
     fn runtime_entry(argc: i32, argv: *const *const c_char, env: *const *const c_char) -> !;
 }
 
-/// Where the program starts: its thread-local block first (std keeps its state there),
-/// then the words it was started with, then std.
+/// The stack pointer the program was entered with: the top page of the main task's
+/// stack (`main_stack`).
+static mut START_RSP: usize = 0;
+
+/// Where the program starts: notes the entry stack pointer, then `start`.
+#[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn _start() -> ! {
+    core::arch::naked_asm!("mov [rip + {rsp}], rsp", "jmp {start}", rsp = sym START_RSP, start = sym start);
+}
+
+/// The main task's stack as (lowest address, bytes): the top is the page above the
+/// entry stack pointer, the size the program's own PT_GNU_STACK request as the loader
+/// grants it (0 means 1 MiB, at most 256 MiB, whole pages; kernel app_resources.rs).
+/// Only the top pages exist at first; the rest appear on first touch. None before start.
+pub fn main_stack() -> Option<(usize, usize)> {
+    const STACK_DEFAULT: u64 = 1 << 20;
+    const STACK_MAX: u64 = 256 << 20;
+    const PT_GNU_STACK: u32 = 0x6474_e551;
+    let rsp = unsafe { core::ptr::addr_of!(START_RSP).read() };
+    if rsp == 0 { return None; }
+    let top = (rsp + 4095) & !4095;
+    extern "C" {
+        static __ehdr_start: u8;
+    }
+    let mut asked = 0u64;
+    unsafe {
+        let ehdr = core::ptr::addr_of!(__ehdr_start);
+        if core::slice::from_raw_parts(ehdr, 4) == b"\x7fELF" {
+            let phoff = (ehdr.add(32) as *const u64).read_unaligned() as usize;
+            let phentsize = (ehdr.add(54) as *const u16).read_unaligned() as usize;
+            let phnum = (ehdr.add(56) as *const u16).read_unaligned() as usize;
+            for i in 0..phnum.min(64) {
+                let ph = ehdr.add(phoff + i * phentsize);
+                if (ph as *const u32).read_unaligned() == PT_GNU_STACK {
+                    asked = (ph.add(40) as *const u64).read_unaligned();
+                }
+            }
+        }
+    }
+    let size = (if asked == 0 { STACK_DEFAULT } else { asked.min(STACK_MAX) }).div_ceil(4096) * 4096;
+    Some((top - size as usize, size as usize))
+}
+
+/// C's view of `main_stack` (sex-libc's `pthread_getattr_np` on the main task): 0, or
+/// -ENOSYS before start.
+#[no_mangle]
+pub unsafe extern "C" fn sys_sexos_main_stack(low: *mut usize, bytes: *mut usize) -> i32 {
+    match main_stack() {
+        Some((l, b)) => { unsafe { *low = l; *bytes = b; } 0 }
+        None => -(errno::ENOSYS),
+    }
+}
+
+/// The program proper: its thread-local block first (std keeps its state there), then
+/// the words it was started with, then std.
+unsafe extern "C" fn start() -> ! {
     if !sex_app::tls::init() { sex_pdx::task_finish(3); }
     let mut line = [0u8; w::ARGS_MAX];
     let n = files::args(&mut line);
@@ -464,7 +517,7 @@ struct Pipe {
 }
 /// What a pipe holds before its writer waits for the reader.
 const PIPE_BYTES: usize = 64 * 1024;
-struct PipeEnd { pipe: Arc<Pipe>, write: bool }
+struct PipeEnd { pipe: Arc<Pipe>, write: bool, nonblocking: core::sync::atomic::AtomicBool }
 impl Drop for PipeEnd {
     fn drop(&mut self) {
         let count = if self.write { &self.pipe.writers } else { &self.pipe.readers };
@@ -474,6 +527,8 @@ impl Drop for PipeEnd {
     }
 }
 impl PipeEnd {
+    fn nonblocking(&self) -> bool { self.nonblocking.load(core::sync::atomic::Ordering::Relaxed) }
+    fn set_nonblocking(&self, on: bool) { self.nonblocking.store(on, core::sync::atomic::Ordering::Relaxed); }
     /// Bytes waiting: None when there are none yet, `Some(0)` once every writer closed.
     fn take(&self, out: &mut [u8]) -> Option<usize> {
         let mut bytes = self.pipe.bytes.lock().unwrap_or_else(|e| e.into_inner());
@@ -489,6 +544,7 @@ impl PipeEnd {
         let mut round = 0;
         loop {
             if let Some(n) = self.take(out) { return n as isize; }
+            if self.nonblocking() { return -errno::EAGAIN as isize; }
             round += 1;
             sex_app::thread::pause(round);
         }
@@ -504,7 +560,10 @@ impl PipeEnd {
             drop(bytes);
             if n > 0 { crate::net_ready::BELL.ring(); }
             done += n;
-            if n == 0 { round += 1; sex_app::thread::pause(round); } else { round = 0; }
+            if n == 0 {
+                if self.nonblocking() { return if done > 0 { done as isize } else { -errno::EAGAIN as isize }; }
+                round += 1; sex_app::thread::pause(round);
+            } else { round = 0; }
         }
         done as isize
     }
@@ -521,8 +580,8 @@ impl PipeEnd {
 pub unsafe extern "C" fn sys_sexos_pipe(fds: *mut i32) -> i32 {
     if fds.is_null() { return -errno::EFAULT; }
     let pipe = Arc::new(Pipe { bytes: Mutex::new(Default::default()), readers: 1.into(), writers: 1.into() });
-    let r = insert(Open::Pipe(Arc::new(PipeEnd { pipe: pipe.clone(), write: false })));
-    let w = insert(Open::Pipe(Arc::new(PipeEnd { pipe, write: true })));
+    let r = insert(Open::Pipe(Arc::new(PipeEnd { pipe: pipe.clone(), write: false, nonblocking: false.into() })));
+    let w = insert(Open::Pipe(Arc::new(PipeEnd { pipe, write: true, nonblocking: false.into() })));
     unsafe { *fds = r; *fds.add(1) = w; }
     0
 }
@@ -823,6 +882,15 @@ pub unsafe extern "C" fn sys_stat(name: *const c_char, out: *mut stat) -> i32 {
     if p.is_empty() { fill_stat(&files::Stat { dir: true, ..Default::default() }, out); return 0; }
     match files::stat(&p) { Ok(st) => { fill_stat(&st, out); 0 } Err(e) => errno_of(e) }
 }
+/// (total, free) bytes of the disk holding `name` (sex-libc's `statvfs`).
+#[no_mangle]
+pub unsafe extern "C" fn sys_sexos_statfs(name: *const c_char, total: *mut u64, free: *mut u64) -> i32 {
+    let p = match unsafe { resolve(name) } { Ok(p) => p, Err(e) => return e };
+    match files::space(&p) {
+        Ok((t, f)) => { unsafe { *total = t; *free = f; } 0 }
+        Err(e) => errno_of(e),
+    }
+}
 #[no_mangle]
 pub unsafe extern "C" fn sys_lstat(name: *const c_char, out: *mut stat) -> i32 { unsafe { sys_stat(name, out) } }
 
@@ -1116,6 +1184,13 @@ pub extern "C" fn sys_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 {
         return match cmd {
             abi::F_GETFL => if e.nonblocking() { abi::O_NONBLOCK } else { 0 },
             abi::F_SETFL => { e.set_nonblocking(arg & abi::O_NONBLOCK != 0); 0 }
+            _ => 0,
+        };
+    }
+    if let Some(Some(Open::Pipe(p))) = table().get(fd as usize) {
+        return match cmd {
+            abi::F_GETFL => if p.nonblocking() { abi::O_NONBLOCK } else { 0 },
+            abi::F_SETFL => { p.set_nonblocking(arg & abi::O_NONBLOCK != 0); 0 }
             _ => 0,
         };
     }

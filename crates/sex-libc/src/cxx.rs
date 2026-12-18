@@ -128,6 +128,29 @@ pub unsafe extern "C" fn dl_iterate_phdr(
     unsafe { f(&mut info, core::mem::size_of::<dl_phdr_info>(), data) }
 }
 
+/// Returns the ELF's requested main stack size from `PT_GNU_STACK`, defaulting to 1 MiB.
+#[cfg(any(target_os = "none", target_os = "hermit"))]
+pub(crate) fn main_stack_size() -> usize {
+    const PT_GNU_STACK: u32 = 0x6474_e551;
+    const STACK_DEFAULT: usize = 1024 * 1024;
+    const STACK_MAX: usize = 8 * 1024 * 1024;
+    unsafe {
+        let ehdr = core::ptr::addr_of!(__ehdr_start) as usize;
+        let phoff = core::ptr::read_unaligned((ehdr + 32) as *const u64) as usize;
+        let phnum = core::ptr::read_unaligned((ehdr + 56) as *const u16) as usize;
+        let phdr = ehdr + phoff;
+        for i in 0..phnum {
+            let h = phdr + i * 56;
+            let kind = core::ptr::read_unaligned(h as *const u32);
+            if kind == PT_GNU_STACK {
+                let memsz = core::ptr::read_unaligned((h + 40) as *const u64) as usize;
+                return if memsz == 0 { STACK_DEFAULT } else { memsz.min(STACK_MAX) };
+            }
+        }
+    }
+    STACK_DEFAULT
+}
+
 /// No symbol table is loaded at run time, so no address has a name: always 0 (not
 /// found). libunwind asks only to name frames in its own diagnostics.
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
