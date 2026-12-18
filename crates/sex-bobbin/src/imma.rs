@@ -23,8 +23,26 @@ use crate::sm86::{self, Instr, Mem, Op, Src, RZ};
 /// Unrolled K steps the kernel accepts (K up to 32 * this).
 pub const MAX_K_STEPS: u32 = 16;
 
+/// The tensor-core op a tile kernel runs per 32 bytes of K.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mma {
+    /// `IMMA.16832.S8.S8`: 32 signed bytes of K, i32 accumulators.
+    S8,
+    /// `HMMA.16816.F32`: 16 halves of K, f32 accumulators.
+    F16,
+}
+
 /// The kernel for K = 32 * `k_steps` (1 ..= [`MAX_K_STEPS`]).
 pub fn residue_gemm_imma(k_steps: u32) -> Option<Kernel> {
+    tile_mma(Mma::S8, k_steps)
+}
+
+/// `C = A * B` on the tensor cores, one warp per 16 x 8 tile of C. A row-major, B
+/// column-major, both with `k` bytes per row/column (push constant 0; 32 * `k_steps`
+/// bytes are read), C row-major 32-bit (i32 for [`Mma::S8`], f32 for [`Mma::F16`]) with
+/// `n` columns (push constant 1). The PTX fragments of m16n8k32.s8 and m16n8k16.f16
+/// put the same bytes in the same registers: row g / g + 8, bytes 4t..4t+3 and +16.
+pub fn tile_mma(kind: Mma, k_steps: u32) -> Option<Kernel> {
     if k_steps == 0 || k_steps > MAX_K_STEPS {
         return None;
     }
@@ -65,7 +83,10 @@ pub fn residue_gemm_imma(k_steps: u32) -> Option<Kernel> {
         push(Op::Ldg { d: a + 3, addr: 14, off: base + 16, mem: Mem::B32 });
         push(Op::Ldg { d: b, addr: 16, off: base, mem: Mem::B32 });
         push(Op::Ldg { d: b + 1, addr: 16, off: base + 16, mem: Mem::B32 });
-        push(Op::Imma16832 { d: 20, a, b, c: 20 });
+        push(match kind {
+            Mma::S8 => Op::Imma16832 { d: 20, a, b, c: 20 },
+            Mma::F16 => Op::Hmma16816 { d: 20, a, b, c: 20 },
+        });
     }
     // C rows g and g + 8, columns 8 * tn + 2t and + 1.
     push(Op::Shf { d: 36, a: 4, s: Src::Imm(1), right: false, signed: false }); // 2t
