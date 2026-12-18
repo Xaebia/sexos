@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 extern crate self as sex_pdx;
 #[path="../crates/sex-pdx/src/desktop_recording.rs"]pub mod desktop_recording;
+pub mod app_permissions { pub const CONFIG_PATH: &[u8] = b"/system/app-permissions.cfg"; }
 include!(env!("RECORDING_FILES_PATH_SOURCE"));
 fn confined(binding:&Binding,path:&[u8])->Option<Vec<u8>>{
  let mut out=[0;w::PATH_BYTES];confine(binding,path,&mut out).map(|n|out[..n].to_vec())
@@ -58,4 +59,32 @@ fn confine_allows_policy_paths_only_for_system_tatami(){
  other.len=10;
  assert!(confined(&other,b"@/system/choke/rules").is_none());
  assert!(confined(&other,b"@/system/app-permissions.cfg").is_none());
+}
+#[test]
+fn may_mutate_security_path_enforces_collar_choke_perms_and_saving(){
+ // /system/collar/* is never directly writable/modifiable by user programs (only PDX ops / Files internal `@/`).
+ for collar in [b"/system/collar/grants".as_slice(),b"/system/collar/rules",b"/system/collar/diary"]{
+  assert!(!may_mutate_security_path(true,false,collar));
+  assert!(!may_mutate_security_path(true,true,collar));
+  assert!(may_mutate_security_path(false,false,collar));
+ }
+ // /system/choke/rules, /system/app-permissions.cfg, and their atomic `.saving` siblings require Settings or `@/`.
+ for sec in [
+  b"/system/choke/rules".as_slice(),
+  b"/system/choke/.rules.saving",
+  b"/system/app-permissions.cfg",
+  b"/system/.app-permissions.cfg.saving",
+ ]{
+  assert!(!may_mutate_security_path(true,false,sec));
+  assert!(may_mutate_security_path(true,true,sec));
+  assert!(may_mutate_security_path(false,false,sec));
+ }
+ // Rename guard: both source AND destination are checked independently.
+ let rename_both=|src:&[u8],dst:&[u8],is_prog:bool,is_settings:bool|->bool{
+  may_mutate_security_path(is_prog,is_settings,src)&&may_mutate_security_path(is_prog,is_settings,dst)
+ };
+ assert!(!rename_both(b"/system/choke/rules",b"/tmp/moved",true,false));
+ assert!(!rename_both(b"/tmp/moved",b"/system/choke/rules",true,false));
+ assert!(rename_both(b"/system/choke/.rules.saving",b"/system/choke/rules",true,true));
+ assert!(rename_both(b"/data/quil/a.txt",b"/data/quil/b.txt",true,false));
 }

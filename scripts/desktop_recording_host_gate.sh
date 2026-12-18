@@ -20,8 +20,8 @@ while depth:depth+=(wire[i]=='{')-(wire[i]=='}');i+=1
 parts=['mod w { '+'\n'.join(next(line for line in wire.splitlines()if line.startswith('pub const '+name+':'))for name in ['PATH_BYTES','ARGS_MAX'])+'\n'+wire[a:i]+' }']
 for prefix in ['const ROOT_MAX:', 'const PICKED_MAX:', 'struct Binding {']:
  parts.append(next(line for line in text.splitlines()if line.startswith(prefix)))
-for name in ['recording_binding','confine']:
- a=text.index('fn '+name+'(');i=text.index('{',a)+1;depth=1
+for name in ['recording_binding','confine','is_collar_policy_path','is_choke_or_perm_path','may_mutate_security_path']:
+ a=text.index('fn '+name+'(');a=text.rfind('\n',0,a)+1;i=text.index('{',a)+1;depth=1
  while depth:depth+=(text[i]=='{')-(text[i]=='}');i+=1
  part=text[a:i]
  if name=='recording_binding': assert 'LOADED' not in part and 'PREPARED' not in part

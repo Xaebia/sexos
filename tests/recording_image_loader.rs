@@ -20,6 +20,17 @@ mod restricted_image {
 macro_rules! serial_record{($($arg:tt)*)=>{{let _=format_args!($($arg)*);}};}
 pub const BLOCK_MAX_XFER: u64 = 512;
 pub const SLOT_BUF_LEND: u64 = 7;
+pub const ERR_SERVICE_NOT_READY: u64 = 3;
+pub fn pdx_call(_: u64, _: u64, _: u64, _: u64, _: u64) -> (u64, u64) { (0, 0) }
+pub fn sys_yield() {}
+pub mod config {
+    pub mod schema {
+        pub mod keychain {
+            pub const NET_SLOT: u64 = 18;
+            pub const NET_OP: u64 = 0x2C2;
+        }
+    }
+}
 pub mod memory_region {
     pub const QUERY_VIEW: u32 = 1;
     pub const READ: u32 = 2;
@@ -91,6 +102,7 @@ mod console_relay {
 }
 mod fs_service {
     pub fn replace_own(_path: &[u8], _data: &[u8]) -> bool { false }
+    pub fn push_all_bound_net_policies() {}
     pub mod image_cache {
         pub fn get_path(_path: &[u8], _out: &mut [u8]) -> Option<Result<usize, ()>> { None }
         pub fn put_path(_path: &[u8], _data: &[u8]) {}

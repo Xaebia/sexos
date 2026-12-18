@@ -8,13 +8,13 @@
 extern crate alloc;
 
 use collar::{
-    encode_reply, is_tatami_or_shell_caller, AgentActionKind, AiAgentGuard, CollarEnforcer,
-    CollarService, ConsentDecision, ConsentRequestId, ConsentStatus, DenyReason, GuardDecision,
-    MemoryDiary, ReplyStatus, TaintLevel, OP_COLLAR_AGENT_CHECK, OP_COLLAR_AGENT_CONSENT,
-    OP_COLLAR_AGENT_ROLLBACK, OP_COLLAR_AGENT_TAINT, OP_COLLAR_CHECK, OP_COLLAR_CONSENT_DECIDE,
-    OP_COLLAR_CONSENT_POLL, OP_COLLAR_DIARY_COUNT, OP_COLLAR_EXTEND, OP_COLLAR_KEYHOLDER_GRANT,
-    OP_COLLAR_REGISTER_TATAMI, OP_COLLAR_RELOAD_RULES, OP_COLLAR_REQUEST, OP_COLLAR_REVOKE,
-    OP_COLLAR_SESSION_LOCK, OP_COLLAR_SESSION_UNLOCK, SILK_SHELL_PD,
+    encode_reply, AgentActionKind, AiAgentGuard, CollarEnforcer, CollarService, ConsentDecision,
+    ConsentRequestId, ConsentStatus, DenyReason, GuardDecision, MemoryDiary, ReplyStatus,
+    TaintLevel, OP_COLLAR_AGENT_CHECK, OP_COLLAR_AGENT_CONSENT, OP_COLLAR_AGENT_ROLLBACK,
+    OP_COLLAR_AGENT_TAINT, OP_COLLAR_CHECK, OP_COLLAR_CONSENT_DECIDE, OP_COLLAR_CONSENT_POLL,
+    OP_COLLAR_DIARY_COUNT, OP_COLLAR_EXTEND, OP_COLLAR_KEYHOLDER_GRANT, OP_COLLAR_RELOAD_RULES,
+    OP_COLLAR_REQUEST, OP_COLLAR_REVOKE, OP_COLLAR_SESSION_LOCK, OP_COLLAR_SESSION_UNLOCK,
+    SILK_SHELL_PD,
 };
 use sex_collar::Right;
 use sex_pdx::{pdx_listen_raw, pdx_reply, serial_record, sys_yield};
@@ -57,7 +57,6 @@ pub extern "C" fn _start() -> ! {
         posture.audit_chain_intact,
         agent_posture.active_sessions
     );
-    let mut trusted_tatami_pd: Option<u32> = None;
 
     loop {
         let msg = pdx_listen_raw(0);
@@ -68,9 +67,6 @@ pub extern "C" fn _start() -> ! {
             if let Ok(notice) =
                 sex_pdx::app_lifecycle::ExitNotice::decode(msg.type_id, msg.caller_pd as u64, args)
             {
-                if trusted_tatami_pd == Some(notice.target_pd) {
-                    trusted_tatami_pd = None;
-                }
                 let revoked = service.revoke_pd(notice.target_pd, now);
                 let _ = enforcer.prune_profile(notice.target_pd, now);
                 let pruned_sessions = agent_guard.prune_pd_sessions(notice.target_pd);
@@ -171,11 +167,11 @@ pub extern "C" fn _start() -> ! {
                 let removed = if msg.arg0 != 0 {
                     service.revoke_run(msg.caller_pd, msg.arg0, now)
                 } else if msg.arg1 != 0 {
-                    // Only the grant's holder, Silk Shell, or authenticated Tatami may revoke a single grant.
+                    // Only the grant's holder or Silk Shell may revoke a single grant directly;
+                    // Tatami Keyholder requests route through `sexfiles::handle_collar_pdx`.
                     let owner = service.grant_owner(msg.arg1);
-                    let tatami_ok = trusted_tatami_pd == Some(msg.caller_pd);
                     if owner == Some(msg.caller_pd)
-                        || (owner.is_some() && (msg.caller_pd == SILK_SHELL_PD || tatami_ok))
+                        || (owner.is_some() && msg.caller_pd == SILK_SHELL_PD)
                     {
                         service.revoke_grant(msg.arg1, now) as usize
                     } else {
@@ -233,25 +229,9 @@ pub extern "C" fn _start() -> ! {
             OP_COLLAR_DIARY_COUNT => encode_reply(ReplyStatus::Ok {
                 count: service.diary_count(),
             }),
-            // arg0: Tatami PD bound by Silk Shell (0 clears)
-            OP_COLLAR_REGISTER_TATAMI => {
-                if msg.caller_pd != SILK_SHELL_PD {
-                    encode_reply(ReplyStatus::Denied {
-                        reason: DenyReason::UnauthorizedApprover,
-                    })
-                } else {
-                    trusted_tatami_pd = (msg.arg0 != 0).then_some(msg.arg0 as u32);
-                    encode_reply(ReplyStatus::Ok {
-                        count: trusted_tatami_pd.unwrap_or(0) as u64,
-                    })
-                }
-            }
-            // arg0: grant_id, arg1: extra_ttl_secs
+            // arg0: grant_id, arg1: extra_ttl_secs (Silk Shell direct route; Tatami routes via sexfiles)
             OP_COLLAR_EXTEND => {
-                let tatami_ok =
-                    is_tatami_or_shell_caller(msg.caller_pd, SILK_SHELL_PD, trusted_tatami_pd)
-                        && msg.caller_pd != SILK_SHELL_PD;
-                match service.extend_grant(msg.caller_pd, tatami_ok, msg.arg0, msg.arg1, now) {
+                match service.extend_grant(msg.caller_pd, false, msg.arg0, msg.arg1, now) {
                     Ok(g) => encode_reply(ReplyStatus::Granted {
                         expires_at: g.expires_at,
                     }),
@@ -266,9 +246,6 @@ pub extern "C" fn _start() -> ! {
                 let run = (msg.arg1 >> 32).max(1);
                 let mut buf = [0u8; 8];
                 let target = unpack_target(msg.arg2, &mut buf);
-                let tatami_ok =
-                    is_tatami_or_shell_caller(msg.caller_pd, SILK_SHELL_PD, trusted_tatami_pd)
-                        && msg.caller_pd != SILK_SHELL_PD;
                 match Right::from_u8(right_code) {
                     None => encode_reply(ReplyStatus::Denied {
                         reason: DenyReason::InvalidRight,
@@ -277,7 +254,7 @@ pub extern "C" fn _start() -> ! {
                         let actor = alloc::format!("keyholder:{}", msg.caller_pd);
                         match service.grant_keyholder_elevation(
                             msg.caller_pd,
-                            tatami_ok,
+                            false,
                             target_pd,
                             &actor,
                             right,

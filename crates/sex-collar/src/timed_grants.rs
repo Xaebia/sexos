@@ -468,6 +468,17 @@ mod tests {
         assert!(parsed.check(&rules, Right::Update, "tether", 2_400).0);
         let d_rev = parsed.revoke_elevation(true, true, g3.id, 2_450).unwrap();
         assert_eq!(d_rev.effect, Effect::Deny);
+
+        // Pure PDX caller authorization & target/reply wire codecs (Rule 3).
+        assert!(collar_pdx_caller_allowed(3, false));
+        assert!(collar_pdx_caller_allowed(40, true));
+        assert!(!collar_pdx_caller_allowed(0, true));
+        assert!(!collar_pdx_caller_allowed(40, false));
+        let w = pack_target_word("cabaret");
+        let mut tbuf = [0u8; 8];
+        assert_eq!(unpack_target_word(w, &mut tbuf), "cabaret");
+        assert_eq!(decode_pdx_ok(encode_pdx_ok(1234)), Some(1234));
+        assert_eq!(decode_pdx_ok(encode_pdx_err(TimedGrantError::PermissionDenied)), None);
         assert!(!parsed.check(&rules, Right::Update, "tether", 2_450).0);
 
         // Static deny rule overrides an active timed grant.

@@ -16,7 +16,6 @@ pub const OP_COLLAR_SESSION_LOCK: u64 = 0xC7;
 pub const OP_COLLAR_SESSION_UNLOCK: u64 = 0xC8;
 pub const OP_COLLAR_EXTEND: u64 = 0xCD;
 pub const OP_COLLAR_KEYHOLDER_GRANT: u64 = 0xCE;
-pub const OP_COLLAR_REGISTER_TATAMI: u64 = 0xCF;
 
 /// Monotonic identifier for a pending Silk Shell consent prompt (0 is reserved).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
