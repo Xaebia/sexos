@@ -17,6 +17,7 @@
 //! tests call the same functions as ordinary Rust, so they never replace the host's
 //! own `malloc` or `printf`.
 #![cfg_attr(not(test), no_std)]
+#![cfg_attr(target_os = "hermit", feature(thread_local))]
 #![feature(c_variadic)]
 #![allow(clippy::missing_safety_doc)]
 #![allow(non_camel_case_types)]
@@ -56,24 +57,48 @@ pub mod posix_ext;
 
 pub use core::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 
-/// `errno`: one per program; SexOS programs that use this library are single-threaded.
+/// Per-thread `errno`: ELF TLS on `x86_64-sex-std` (`hermit`), `pthread` record on
+/// `x86_64-sex-app` (`none`), and `std::thread_local!` in host unit tests.
+#[cfg(all(not(test), target_os = "hermit"))]
+#[thread_local]
 static mut ERRNO: c_int = 0;
 
-#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+#[cfg(all(not(test), target_os = "hermit"))]
+#[no_mangle]
 pub unsafe extern "C" fn __errno_location() -> *mut c_int {
     core::ptr::addr_of_mut!(ERRNO)
+}
+
+#[cfg(all(not(test), not(target_os = "hermit")))]
+#[cfg_attr(target_os = "none", no_mangle)]
+pub unsafe extern "C" fn __errno_location() -> *mut c_int {
+    unsafe { core::ptr::addr_of_mut!((*crate::pthread::pthread_self()).errno) }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_ERRNO: core::cell::Cell<c_int> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub unsafe extern "C" fn __errno_location() -> *mut c_int {
+    TEST_ERRNO.with(|cell| cell.as_ptr())
 }
 
 pub(crate) fn set_errno(value: c_int) {
     unsafe { *__errno_location() = value };
 }
 
-pub const EINVAL: c_int = 22;
-pub const ENOENT: c_int = 2;
+pub const EBADF: c_int = 9;
+pub const EAGAIN: c_int = 11;
 pub const ENOMEM: c_int = 12;
+pub const EFAULT: c_int = 14;
+pub const EINVAL: c_int = 22;
+pub const EPIPE: c_int = 32;
 pub const ERANGE: c_int = 34;
 pub const ENOSYS: c_int = 38;
-pub const EBADF: c_int = 9;
+pub const ENOENT: c_int = 2;
+pub const ENOTSUP: c_int = 95;
 
 /// Where the program sends C diagnostics (`fprintf(stderr, ...)`, FFmpeg's log).
 /// A program sets it once at start, usually to its serial record.

@@ -178,6 +178,20 @@ pub unsafe extern "C" fn pthread_attr_getstack(a: *const pthread_attr_t, addr: *
     }
 }
 
+/// For JavaScriptCore (`WTF::StackBounds`): the calling thread's stack, as the address
+/// it grows down from (`origin`) and its lowest address (`end`). ENOSYS where the main
+/// task's stack is not known (`pthread::stack_of`).
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+pub unsafe extern "C" fn sexos_jsc_stack_bounds(origin: *mut *mut c_void, end: *mut *mut c_void) -> c_int {
+    if origin.is_null() || end.is_null() { return EINVAL; }
+    let Some((low, bytes)) = crate::pthread::stack_of(crate::pthread::pthread_self()) else { return crate::ENOSYS };
+    unsafe {
+        *end = low as *mut c_void;
+        *origin = (low + bytes) as *mut c_void;
+    }
+    0
+}
+
 static DEFAULT_ATTR: AtomicU32 = AtomicU32::new(0);
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub unsafe extern "C" fn pthread_getattr_default_np(a: *mut pthread_attr_t) -> c_int {
