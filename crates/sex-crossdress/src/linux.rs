@@ -372,14 +372,8 @@ impl LinuxProcess {
                         return LinuxStop::Fault(0xFF);
                     };
 
-                    let args = [
-                        exit.regs.rdi,
-                        exit.regs.rsi,
-                        exit.regs.rdx,
-                        exit.regs.r10,
-                        exit.regs.r8,
-                        exit.regs.r9,
-                    ];
+                    let g = &exit.regs;
+                    let args = [g.rdi, g.rsi, g.rdx, g.r10, g.r8, g.r9];
                     let ret = self.handle_syscall(nr, args, host);
                     exit.regs.rax = ret as u64;
                     exit.regs.rip += exit.instruction_len as u64;
@@ -2478,20 +2472,20 @@ mod tests {
     }
 
     fn inline_sys(r: &Regs, nr: u64, args: [u64; 6]) -> Exit {
-        let mut regs = *r;
-        regs.rax = (LINUX_SYSCALL_INLINE | (nr as u32 & 0xFFFF)) as u64;
-        regs.rdi = args[0];
-        regs.rsi = args[1];
-        regs.rdx = args[2];
-        regs.r10 = args[3];
-        regs.r8 = args[4];
-        regs.r9 = args[5];
+        let mut g = *r;
+        g.rax = (LINUX_SYSCALL_INLINE | (nr as u32 & 0xFFFF)) as u64;
+        g.rdi = args[0];
+        g.rsi = args[1];
+        g.rdx = args[2];
+        g.r10 = args[3];
+        g.r8 = args[4];
+        g.r9 = args[5];
         Exit {
             reason: exit::IO,
             instruction_len: 2,
             port: cell::HYPERCALL_PORT as u16,
             io_size: 4,
-            regs,
+            regs: g,
             ..Exit::default()
         }
     }

@@ -161,20 +161,20 @@ impl Vcpu for ScriptedVcpu {
 }
 
 fn sys(r: &Regs, nr: u64, a: [u64; 6]) -> Exit {
-    let mut regs = *r;
-    regs.rax = (LINUX_SYSCALL_INLINE | (nr as u32 & 0xFFFF)) as u64;
-    regs.rdi = a[0];
-    regs.rsi = a[1];
-    regs.rdx = a[2];
-    regs.r10 = a[3];
-    regs.r8 = a[4];
-    regs.r9 = a[5];
+    let mut g = *r;
+    g.rax = (LINUX_SYSCALL_INLINE | (nr as u32 & 0xFFFF)) as u64;
+    g.rdi = a[0];
+    g.rsi = a[1];
+    g.rdx = a[2];
+    g.r10 = a[3];
+    g.r8 = a[4];
+    g.r9 = a[5];
     Exit {
         reason: exit::IO,
         instruction_len: 2,
         port: HYPERCALL_PORT,
         io_size: 4,
-        regs,
+        regs: g,
         ..Exit::default()
     }
 }
