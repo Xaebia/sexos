@@ -22,7 +22,7 @@ use crate::stdio::{c_str, Va};
 use crate::{c_char, c_int, c_long, c_void, set_errno};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::ffi::VaList;
+use crate::va::VaList;
 use core::ptr::null_mut;
 
 #[repr(C)]
@@ -109,11 +109,11 @@ pub fn run(main: unsafe extern "C" fn(c_int, *mut *mut c_char) -> c_int, argv: &
 
 // ---- descriptors --------------------------------------------------------------------------
 
-#[no_mangle]
-pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mut ap: ...) -> c_int {
+variadic! { 2; all();
+pub unsafe extern "C" fn open(path: *const c_char, flags: c_int; mut ap) -> c_int {
     let mode = if flags & 0o100 != 0 { unsafe { ap.next_arg::<c_int>() } } else { 0 };
     ret(unsafe { sys_open(path, flags, mode) } as i64) as c_int
-}
+} }
 #[no_mangle]
 pub unsafe extern "C" fn creat(path: *const c_char, mode: c_int) -> c_int {
     ret(unsafe { sys_open(path, 0o1 | 0o100 | 0o1000, mode) } as i64) as c_int
@@ -131,11 +131,11 @@ pub unsafe extern "C" fn close(fd: c_int) -> c_int {
 
 const O_DIRECTORY: c_int = 0o200000;
 
-#[no_mangle]
-pub unsafe extern "C" fn openat(dirfd: c_int, path: *const c_char, flags: c_int, mut ap: ...) -> c_int {
+variadic! { 3; all();
+pub unsafe extern "C" fn openat(dirfd: c_int, path: *const c_char, flags: c_int; mut ap) -> c_int {
     let mode = if flags & 0o100 != 0 { unsafe { ap.next_arg::<c_int>() } } else { 0 };
     ret(unsafe { sys_openat(dirfd, path, flags, mode) } as i64) as c_int
-}
+} }
 #[no_mangle]
 pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
     ret(unsafe { sys_unlinkat(dirfd, path, flags) } as i64) as c_int
@@ -210,17 +210,17 @@ pub unsafe extern "C" fn cfgetispeed(t: *const Termios) -> u32 { unsafe { t.as_r
 pub unsafe extern "C" fn cfsetospeed(t: *mut Termios, speed: u32) -> c_int { if let Some(t) = unsafe { t.as_mut() } { t.c_ospeed = speed; } 0 }
 #[no_mangle]
 pub unsafe extern "C" fn cfsetispeed(t: *mut Termios, speed: u32) -> c_int { if let Some(t) = unsafe { t.as_mut() } { t.c_ispeed = speed; } 0 }
+variadic! { 2; all();
 /// `ioctl` for what a terminal program asks: TIOCGWINSZ (the console's size in cells),
 /// TCGETS and TCSETS* (termios), FIONBIO (sockets). Anything else is ENOTTY or EINVAL.
-#[no_mangle]
-pub unsafe extern "C" fn ioctl(fd: c_int, request: core::ffi::c_ulong, mut ap: ...) -> c_int {
+pub unsafe extern "C" fn ioctl(fd: c_int, request: core::ffi::c_ulong; mut ap) -> c_int {
     let arg = unsafe { ap.next_arg::<*mut c_void>() };
     match request as u32 {
         0x5401 => unsafe { tcgetattr(fd, arg.cast()) },
         0x5402..=0x5404 => unsafe { tcsetattr(fd, 0, arg.cast()) },
         r => ret(unsafe { sys_ioctl(fd, r as i32, arg) } as i64) as c_int,
     }
-}
+} }
 #[no_mangle]
 pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int { ret(unsafe { sys_unlink(path) } as i64) as c_int }
 #[no_mangle]
@@ -858,20 +858,20 @@ pub unsafe extern "C" fn vfprintf(f: *mut FILE, fmt: *const c_char, mut ap: VaLi
     let n = format::format(unsafe { c_str(fmt) }, &mut Va(&mut ap), &mut out);
     if out.1 { n as c_int } else { -1 }
 }
-#[no_mangle]
-pub unsafe extern "C" fn fprintf(f: *mut FILE, fmt: *const c_char, ap: ...) -> c_int { unsafe { vfprintf(f, fmt, ap) } }
+variadic! { 2; all();
+pub unsafe extern "C" fn fprintf(f: *mut FILE, fmt: *const c_char; ap) -> c_int { unsafe { vfprintf(f, fmt, ap) } } }
 #[no_mangle]
 pub unsafe extern "C" fn vprintf(fmt: *const c_char, ap: VaList) -> c_int { unsafe { vfprintf(stdout, fmt, ap) } }
-#[no_mangle]
-pub unsafe extern "C" fn printf(fmt: *const c_char, ap: ...) -> c_int { unsafe { vfprintf(stdout, fmt, ap) } }
+variadic! { 1; all();
+pub unsafe extern "C" fn printf(fmt: *const c_char; ap) -> c_int { unsafe { vfprintf(stdout, fmt, ap) } } }
 #[no_mangle]
 pub unsafe extern "C" fn vdprintf(fd: c_int, fmt: *const c_char, mut ap: VaList) -> c_int {
     struct Fd(c_int);
     impl Sink for Fd { fn put(&mut self, b: &[u8]) { unsafe { sys_write(self.0, b.as_ptr(), b.len()) }; } }
     format::format(unsafe { c_str(fmt) }, &mut Va(&mut ap), &mut Fd(fd)) as c_int
 }
-#[no_mangle]
-pub unsafe extern "C" fn dprintf(fd: c_int, fmt: *const c_char, ap: ...) -> c_int { unsafe { vdprintf(fd, fmt, ap) } }
+variadic! { 2; all();
+pub unsafe extern "C" fn dprintf(fd: c_int, fmt: *const c_char; ap) -> c_int { unsafe { vdprintf(fd, fmt, ap) } } }
 
 // ---- positioned reads and writes, duplicates ----------------------------------------------
 

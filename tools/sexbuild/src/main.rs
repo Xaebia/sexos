@@ -38,6 +38,11 @@ usage: sexbuild [command] [options]
   (no args) | build [--root DIR]
       Run the complete sealed SexOS image build (replaces scripts/entrypoint_build.sh).
 
+  stages [--root DIR] [--backend cranelift] [stage-id...]
+      Compile every Rust stage of the image spec (or those named), one cargo run each,
+      going on after a failure; prints each stage's time and a count. On SexOS it
+      builds offline against the staged sysroot.
+
   trace <spec.toml> [--root DIR]
       Run the sealed linear stage trace (requires SEXOS_TRACE_ACTIVE=1).
 
@@ -324,6 +329,28 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let lib = prepare_sex_std_source(&root, custom_out.as_deref())?;
             println!("{}", lib.display());
             Ok(ExitCode::SUCCESS)
+        }
+        "stages" => {
+            let mut root = cwd_or_err()?;
+            let mut backend: Option<String> = None;
+            let mut only: Vec<String> = Vec::new();
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--root" => {
+                        i += 1;
+                        root = PathBuf::from(args.get(i).ok_or("--root requires a directory")?);
+                    }
+                    "--backend" => {
+                        i += 1;
+                        backend = Some(args.get(i).ok_or("--backend requires a name")?.clone());
+                    }
+                    id => only.push(id.to_string()),
+                }
+                i += 1;
+            }
+            let report = sexbuild::stages::run(&root, &only, backend.as_deref())?;
+            Ok(if report.failed.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
         "unpack" => {
             let archive = args.get(1).ok_or("unpack requires an archive")?;
