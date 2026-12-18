@@ -227,6 +227,60 @@ impl Manifest {
     pub fn can_query_tab(&self, url: &str) -> bool {
         self.has_permission("tabs") || self.allows_host(url)
     }
+
+    /// True if the extension has `"scripting"` permission to register/update content scripts.
+    pub fn can_register_content_scripts(&self) -> bool {
+        self.has_permission("scripting")
+    }
+
+    /// True if the extension has `"declarativeNetRequest"` or `"declarativeNetRequestWithHostAccess"`.
+    pub fn can_use_dnr(&self) -> bool {
+        self.has_permission("declarativeNetRequest")
+            || self.has_permission("declarativeNetRequestWithHostAccess")
+    }
+
+    /// Pure target check for extension `tabs.create` / `sidePanel.open` / `openOptionsPage`:
+    /// allows `http(s)://`, the caller extension's own `kaleidoscope-extension://<id>/...`,
+    /// or `about:sidepanel?url=<own kaleidoscope-extension://<id>/...>`.
+    pub fn allows_extension_open(ext_id: &str, url: &str) -> bool {
+        if ext_id.is_empty() {
+            return false;
+        }
+        if url.starts_with("https://") || url.starts_with("http://") {
+            return true;
+        }
+        let own_prefix = alloc::format!("kaleidoscope-extension://{ext_id}/");
+        if url.starts_with(&own_prefix) {
+            return true;
+        }
+        if let Some(raw_panel) = url.strip_prefix("about:sidepanel?url=") {
+            let decoded = percent_decode(raw_panel);
+            return decoded.starts_with(&own_prefix);
+        }
+        false
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                if let Ok(v) = u8::from_str_radix(core::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16) {
+                    out.push(v);
+                    i += 2;
+                } else {
+                    out.push(b'%');
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// A Chrome match pattern.

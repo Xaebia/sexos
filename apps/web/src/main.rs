@@ -724,6 +724,10 @@ struct Browser {
     watch_ui_force: bool,
     /// Login form autofill backed by Chastity, Leeloo Keychain, and `sex_web::autofill_passkey`.
     autofill: autofill::AutofillManager,
+    /// URL currently showing the HTTPS-only interstitial (`about:http?url=` is only accepted from this page).
+    http_interstitial_url: Option<String>,
+    /// Pending navigation requested by a trusted extension message (`open` / `reload-tab`).
+    ext_navigate: Option<String>,
 }
 
 struct AuthPrompt {
@@ -1308,7 +1312,10 @@ impl Browser {
         self.sync_fullscreen();
         self.ws_asks();
         self.profile.touched();
-        if self.in_frame.is_none() { self.ext_pump(); }
+        if self.in_frame.is_none() {
+            self.ext_pump();
+            if let Some(ext_url) = self.ext_navigate.take() { self.open(&ext_url, true); }
+        }
         if core::mem::take(&mut self.frames_check) { self.sync_frames(); }
         if !self.frames.is_empty() { self.deliver(); }
         if core::mem::take(&mut self.frame_dirty) { self.draw(); }
@@ -2257,8 +2264,25 @@ impl Browser {
         if self.in_frame.is_none() { self.status = Some(text); }
     }
 
+    /// Navigate from untrusted web content (`doc.navigate` or link activation),
+    /// blocking privileged `about:*`, `@`, and `kaleidoscope-extension://` targets.
+    fn open_from_web(&mut self, url: &str, remember: bool) {
+        if !webkit_policy::allow_web_navigation(
+            &self.url,
+            self.in_frame.is_some(),
+            url,
+            self.http_interstitial_url.as_deref(),
+        ) {
+            web_record!("[web.nav.blocked] from={} target={}", self.url, url);
+            return;
+        }
+        self.open(url, remember);
+    }
+
     fn open(&mut self, url: &str, remember: bool) {
-        if self.in_frame.is_none() && self.url == "about:downloads" {
+        let prev_interstitial = self.http_interstitial_url.take();
+        let prev_url = self.url.clone();
+        if self.in_frame.is_none() && prev_url == "about:downloads" {
             if let Some(index) = url.strip_prefix("about:downloads?forget=").and_then(|s| s.parse::<usize>().ok()) {
                 return self.forget_download(index);
             }
@@ -2269,16 +2293,20 @@ impl Browser {
                 return self.retry_download(id);
             }
         }
-        // "Continue to the site" on the HTTPS-only page: this host may use plain HTTP
-        // for the rest of the run.
+        // "Continue to the site" on the HTTPS-only page: only valid directly from the
+        // active HTTPS-only interstitial in a top-level tab.
         if let Some(target) = url.strip_prefix("about:http?url=") {
+            if self.in_frame.is_some() || prev_interstitial.as_deref() != Some(prev_url.as_str()) {
+                web_record!("[web.https.blocked] from={} url={}", prev_url, url);
+                return;
+            }
             let target = extensions::decode(target);
             if let Ok(u) = sex_fetch::Url::parse(&target) { if !self.http_ok.contains(&u.host) { self.http_ok.push(u.host.clone()); } }
             web_record!("[web.https.allowed] url={}", target);
             return self.open(&target, false);
         }
         // The side panel's address opens it (or changes what it shows) instead.
-        if let Some(what) = url.strip_prefix("about:sidepanel").filter(|_| !self.visiting) {
+        if let Some(what) = url.strip_prefix("about:sidepanel").filter(|_| !self.visiting && self.in_frame.is_none()) {
             let what = what.strip_prefix("?url=").map(extensions::decode).unwrap_or_else(|| String::from(panel::BOOKMARKS));
             return self.panel_show(&what);
         }
@@ -2410,13 +2438,27 @@ impl Browser {
             self.last_selftest_failed = Some(summary.failed);
             (html, String::from(url))
         } else if url.starts_with("about:site?") {
-            (self.site_settings_page(url), String::from("about:site"))
+            if self.in_frame.is_some() || !prev_url.starts_with("about:site") {
+                (String::from("<!doctype html><html><body></body></html>"), String::from("about:blank"))
+            } else {
+                (self.site_settings_page(url), String::from("about:site"))
+            }
         } else if url == "about:shields" || url == "about:shields?update" {
-            (self.shields_page(url), String::from("about:shields"))
+            let safe_url = if url == "about:shields?update" && (self.in_frame.is_some() || prev_url != "about:shields") {
+                "about:shields"
+            } else {
+                url
+            };
+            (self.shields_page(safe_url), String::from("about:shields"))
         } else if url == panel::BOOKMARKS {
             (self.bookmarks_page(), String::from(url))
         } else if url == "about:extensions" || url.starts_with("about:extensions?") {
-            (self.extensions_page(url), String::from("about:extensions"))
+            let safe_url = if url.starts_with("about:extensions?") && (self.in_frame.is_some() || prev_url != "about:extensions") {
+                "about:extensions"
+            } else {
+                url
+            };
+            (self.extensions_page(safe_url), String::from("about:extensions"))
         } else if url == "about:gpu" || url.starts_with("about:gpu?") {
             (self.gpu_page(url), String::from("about:gpu"))
         } else if url == "about:engine" {
@@ -2473,6 +2515,7 @@ impl Browser {
                         Err(why) if why == shields::BLOCKED => Err(why),
                         Err(_) => {
                             web_record!("[web.https.unavailable] url={}", url);
+                            self.http_interstitial_url = Some(String::from(url));
                             self.buf = https_only_page(url).into_bytes();
                             Ok((String::from(url), 0..self.buf.len()))
                         }
@@ -3007,6 +3050,10 @@ impl Browser {
                 }
             }
         }
+        if let Some(ext_url) = self.ext_navigate.take() {
+            self.open(&ext_url, true);
+            return true;
+        }
         if let Some(url) = doc.navigate.take() {
             let is_post = doc.navigate_post.is_some();
             self.post = doc.navigate_post.take().map(|b| (b, core::mem::take(&mut doc.navigate_type)));
@@ -3020,7 +3067,7 @@ impl Browser {
                 }
             }
             self.referrer_next = Some(self.url.clone());
-            self.open(&url, true);
+            self.open_from_web(&url, true);
             return true;
         }
         // Fetches are served on the next tick, once this script has returned.
@@ -4966,14 +5013,21 @@ impl Browser {
             if kept || navigated || href.is_empty() { return; }
         }
         if href.is_empty() || href.starts_with("javascript:") { return; }
-        let target = if built_in(&href).is_some() { Some(href) } else if self.url.starts_with('@') || self.url.starts_with("about:") {
+        let on_about_or_at = self.url.starts_with('@') || self.url.starts_with("about:");
+        let target = if on_about_or_at && (built_in(&href).is_some() || href.starts_with("about:")) {
+            Some(href)
+        } else if href.starts_with("about:http?url=") && self.http_interstitial_url.as_deref() == Some(self.url.as_str()) {
+            Some(href)
+        } else if on_about_or_at {
             if href.starts_with("http") || href.starts_with('#') { Some(href) } else { None }
-        } else { sex_html::url::resolve(&self.url, &href) };
+        } else {
+            sex_html::url::resolve(&self.url, &href)
+        };
         match target {
             Some(t) if t.starts_with('#') => { let frag = t[1..].to_string(); self.scroll_to(Some(&frag)); }
             // A link in the bookmarks panel opens in the page beside it.
             Some(t) if self.panel_shown() && self.url == panel::BOOKMARKS => self.panel_follow(&t),
-            Some(t) => { self.referrer_next = Some(self.url.clone()); self.open(&t, true) }
+            Some(t) => { self.referrer_next = Some(self.url.clone()); self.open_from_web(&t, true) }
             None => {}
         }
     }
@@ -5205,7 +5259,7 @@ fn run_browser(mut window: BrowserWindow) -> ! {
         tabs: Vec::new(), active: 0, forward: Vec::new(), profile: Default::default(), code_store: Default::default(), http_cache: Default::default(), prefetched: Vec::new(), prefetch_going: Vec::new(), suggestions: Vec::new(), chosen: None,
         find: None, find_at: 0, marks: Vec::new(), finding: false, laid_zoom: 100, layout_pacing: Default::default(), stop: false, stop_looked: 0, backlog: Vec::new(), in_tick: false, sockets: Vec::new(), downloads: Vec::new(), download_resumes: Vec::new(), download_failures: Vec::new(), download_events: Vec::new(), download_queue: sex_web::downloads::DownloadManager::new(), download_status: None, web_fonts: Vec::new(),
         shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), media_tally: 0, rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new(), engine: selection.mode, webkit: None, jsc: None, page_uses_webkit: false,
-        http_mux: http_mux::HttpMux::new(), pwa_auth: alloc::rc::Rc::new(core::cell::RefCell::new(pwa_auth::PwaAuthHub::new())), tab_isolation: tabs::TabIsolation::new(), streamed_dom: None, auth_prompt: None, watch_ui_force: given.split_ascii_whitespace().any(|a| a == "--watch-ui"), autofill: autofill::AutofillManager::new() };
+        http_mux: http_mux::HttpMux::new(), pwa_auth: alloc::rc::Rc::new(core::cell::RefCell::new(pwa_auth::PwaAuthHub::new())), tab_isolation: tabs::TabIsolation::new(), streamed_dom: None, auth_prompt: None, watch_ui_force: given.split_ascii_whitespace().any(|a| a == "--watch-ui"), autofill: autofill::AutofillManager::new(), http_interstitial_url: None, ext_navigate: None };
     b.profile = profile::Profile::load(&mut b.window, wall());
     b.vertical = profile::vertical_tabs(&mut b.window);
     b.view = b.page_view();

@@ -764,6 +764,11 @@ impl Browser {
                 self.ext_answer(&from, n, Value::Null);
             }
             "register" => {
+                if !self.extensions.list[ei].manifest.can_register_content_scripts() {
+                    web_record!("[web.extension.permission_denied] id={} op=register", id);
+                    self.ext_answer(&from, n, Value::Null);
+                    return;
+                }
                 let e = &mut self.extensions.list[ei];
                 for s in m["scripts"].as_array().into_iter().flatten() {
                     let sid = s["id"].clone();
@@ -778,6 +783,11 @@ impl Browser {
                 self.ext_answer(&from, n, Value::Null);
             }
             "unregister" => {
+                if !self.extensions.list[ei].manifest.can_register_content_scripts() {
+                    web_record!("[web.extension.permission_denied] id={} op=unregister", id);
+                    self.ext_answer(&from, n, Value::Null);
+                    return;
+                }
                 let e = &mut self.extensions.list[ei];
                 match m["ids"].as_array() { Some(ids) => e.registered.retain(|r| !ids.contains(&r["id"])), None => e.registered.clear() }
                 e.save_state(&mut self.window);
@@ -789,6 +799,11 @@ impl Browser {
                 self.ext_answer(&from, n, Value::Array(list));
             }
             "rulesets" => {
+                if !self.extensions.list[ei].manifest.can_use_dnr() {
+                    web_record!("[web.extension.permission_denied] id={} op=rulesets", id);
+                    self.ext_answer(&from, n, json!([]));
+                    return;
+                }
                 let e = &mut self.extensions.list[ei];
                 if m.get("enable").is_some() || m.get("disable").is_some() {
                     let mut on = e.rulesets_enabled();
@@ -803,6 +818,11 @@ impl Browser {
                 self.ext_answer(&from, n, json!(on));
             }
             "rules" => {
+                if !self.extensions.list[ei].manifest.can_use_dnr() {
+                    web_record!("[web.extension.permission_denied] id={} op=rules", id);
+                    self.ext_answer(&from, n, Value::Array(Vec::new()));
+                    return;
+                }
                 let e = &mut self.extensions.list[ei];
                 let dynamic = m["which"].as_str() != Some("session");
                 if m.get("add").is_some() || m.get("remove").is_some() {
@@ -820,14 +840,10 @@ impl Browser {
             }
             "open" | "reload-tab" => {
                 let url = if t == "open" { String::from(m["url"].as_str().unwrap_or("")) } else { self.url.clone() };
-                let own_ext_prefix = alloc::format!("{}{}/", SCHEME, id);
-                let own_sidepanel_prefix = alloc::format!("about:sidepanel?url={}://", SCHEME.trim_end_matches("://"));
-                let allowed_target = url.starts_with("https://")
-                    || url.starts_with("http://")
-                    || url.starts_with(&own_ext_prefix)
-                    || url.starts_with(&own_sidepanel_prefix);
-                if !url.is_empty() && (t == "reload-tab" || allowed_target) {
-                    self.doc.get().navigate = Some(url);
+                if !url.is_empty() && (t == "reload-tab" || Manifest::allows_extension_open(&id, &url)) {
+                    self.ext_navigate = Some(url);
+                } else if !url.is_empty() {
+                    web_record!("[web.extension.open_blocked] id={} url={}", id, url);
                 }
             }
             "reload" => { self.extensions.backgrounds.retain(|b| b.id != id); self.start_background(&id); }

@@ -390,6 +390,15 @@ fn content_disposition_and_range_headers_parsed_safely() {
     assert_eq!(head.content_disposition_filename().as_deref(), Some("report final.pdf"));
     assert_eq!(head.if_range_validator(), Some("\"abc-123\""));
 
+    let encoded_trav = Head {
+        status: 200,
+        reason: String::from("OK"),
+        headers: vec![
+            (String::from("content-disposition"), String::from("attachment; filename=\"%2e%2e%2fetc%2fpasswd\"")),
+        ],
+    };
+    assert_eq!(encoded_trav.content_disposition_filename().as_deref(), Some("%2e%2e%2fetc%2fpasswd"));
+
     let weak = Head {
         status: 200,
         reason: String::from("OK"),

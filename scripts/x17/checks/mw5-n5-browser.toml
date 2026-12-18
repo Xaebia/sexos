@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 # MW5 Lane N5: Kaleidoscope + WebKit JSC/PAL, downloads, session restore, autofill & extensions.
 name = "mw5-n5-browser"
 about = "Kaleidoscope daily-use smoke on x17: JSC/engine probe, page loads, downloads, session & crashes"

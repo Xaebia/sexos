@@ -32,9 +32,31 @@ pub struct KeychainItemMeta {
 pub struct VolatileSecret(Vec<u8>);
 
 impl VolatileSecret {
-    pub fn from_str(s: &str) -> Self {
-        Self(s.as_bytes().to_vec())
+    /// Moves an owned `String` directly into `VolatileSecret` without copying plaintext.
+    pub fn from_owned_string(s: String) -> Self {
+        Self(s.into_bytes())
     }
+
+    /// Volatile-zeroes a `String`'s buffer in place before truncating/dropping it.
+    pub fn scrub_string(s: &mut String) {
+        // SAFETY: zeroing all bytes leaves valid UTF-8 (all NULs) before clear.
+        unsafe {
+            let bytes = s.as_mut_vec();
+            for b in bytes.iter_mut() {
+                core::ptr::write_volatile(b, 0);
+            }
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            bytes.clear();
+        }
+    }
+
+    pub fn wipe_now(&mut self) {
+        for b in &mut self.0 {
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.0).unwrap_or("")
     }
@@ -42,10 +64,7 @@ impl VolatileSecret {
 
 impl Drop for VolatileSecret {
     fn drop(&mut self) {
-        for b in &mut self.0 {
-            unsafe { core::ptr::write_volatile(b, 0) };
-        }
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        self.wipe_now();
     }
 }
 
@@ -803,15 +822,18 @@ fn extract_submitted_login(
         if classify_input(dom, node) != Some(FormFieldKind::Password) {
             continue;
         }
-        let pw = dom.control_value(node);
+        let mut pw = dom.control_value(node);
         if pw.is_empty() || pw.chars().any(char::is_control) {
+            VolatileSecret::scrub_string(&mut pw);
             continue;
         }
         let Some(form) = detect_login_form(dom, node, frame_url) else {
+            VolatileSecret::scrub_string(&mut pw);
             continue;
         };
         if let Some(ref action_origin) = form.target_field.form_action_origin {
             if action_origin != top_origin {
+                VolatileSecret::scrub_string(&mut pw);
                 return None;
             }
         }
@@ -819,7 +841,7 @@ fn extract_submitted_login(
             .username_node
             .map(|u| dom.control_value(u))
             .unwrap_or_default();
-        return Some((username, VolatileSecret::from_str(&pw)));
+        return Some((username, VolatileSecret::from_owned_string(pw)));
     }
     None
 }
@@ -1048,13 +1070,30 @@ mod tests {
 
         // Confirming returns SaveConfirmed once and clears pending state.
         match mgr.answered(Some(0)) {
-            PromptDecision::SaveConfirmed { origin, username, password } => {
+            PromptDecision::SaveConfirmed { origin, username, mut password } => {
                 assert_eq!(origin, "https://example.com");
                 assert_eq!(username, "bob@example.com");
                 assert_eq!(password.as_str(), "hunter2!");
+                password.wipe_now();
+                assert!(password.0.iter().all(|&b| b == 0));
             }
             other => panic!("unexpected decision: {other:?}"),
         }
         assert!(mgr.prompt().is_none());
+
+        // Clicking "Not now" (Some(1)) or pressing Escape (None) dismisses and wipes pending save.
+        assert!(mgr.on_form_submitted(2, "https://example.com/login", "https://example.com/login", &dom, false));
+        assert!(mgr.prompt().is_some());
+        assert_eq!(mgr.answered(Some(1)), PromptDecision::Dismissed);
+        assert!(mgr.prompt().is_none());
+
+        assert!(mgr.on_form_submitted(3, "https://example.com/login", "https://example.com/login", &dom, false));
+        assert_eq!(mgr.answered(None), PromptDecision::Dismissed);
+        assert!(mgr.prompt().is_none());
+
+        // Temporary String scrubbing zeroes every byte.
+        let mut temp = String::from("top-secret");
+        VolatileSecret::scrub_string(&mut temp);
+        assert!(temp.is_empty());
     }
 }

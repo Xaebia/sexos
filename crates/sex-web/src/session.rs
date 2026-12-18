@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! Session restore's file, as Chrome's "Continue where you left off": a window's tabs,
 //! their groups, navigation stack, scroll offset, pinned state, isolated per-tab origins,
 //! and the shown one. Private/incognito tabs are strictly excluded.

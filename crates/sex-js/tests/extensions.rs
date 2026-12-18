@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! `chrome.*` for extensions (extensions.js): two realms, a page with a content script
 //! and an extension's background, with the browser's routing played here.
 use sex_js::{storage::WebStorage, Document, Limits, Script};

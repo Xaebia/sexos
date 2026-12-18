@@ -60,7 +60,7 @@ class WebKitPortTests(unittest.TestCase):
                 check=True,
             )
             r = subprocess.run([str(bin_path)], capture_output=True, text=True, check=True)
-            self.assertIn("4 passed; 0 failed", r.stdout)
+            self.assertIn("5 passed; 0 failed", r.stdout)
 
 
 if __name__ == "__main__":

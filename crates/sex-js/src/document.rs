@@ -837,11 +837,22 @@ impl Page for Document {
                 Some(attrs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join("\n"))
             }
             op::VIEWPORT => Some(format!("{},{}", self.viewport.0, self.viewport.1)),
-            op::NAVIGATE => { self.navigate = Some(String::from(*a.first()?)); self.navigate_post = a.get(1).filter(|m| m.eq_ignore_ascii_case("post")).map(|_| String::from(a.get(2).copied().unwrap_or("")));
+            op::NAVIGATE => {
+                let target = a.first().copied()?.trim();
+                let lower = target.to_ascii_lowercase();
+                let is_privileged = (lower.starts_with("about:") && lower != "about:blank")
+                    || target.starts_with('@')
+                    || lower.starts_with("kaleidoscope-extension://");
+                if is_privileged && !self.url.starts_with("about:") {
+                    return None;
+                }
+                self.navigate = Some(String::from(target));
+                self.navigate_post = a.get(1).filter(|m| m.eq_ignore_ascii_case("post")).map(|_| String::from(a.get(2).copied().unwrap_or("")));
                 // Only the form encodings a page may choose.
                 let ty = a.get(3).copied().unwrap_or("");
                 self.navigate_type = if ty.starts_with("multipart/form-data; boundary=") || ty == "text/plain" { String::from(ty) } else { String::new() };
-                None }
+                None
+            }
             op::CLICKABLE => {
                 let n = self.element(a.first())?;
                 if self.dom.clickable.insert(n) { self.dirty = true; }
@@ -1045,3 +1056,26 @@ pub fn import_map(base: &str, json: &str) -> Vec<(String, String)> {
 }
 
 pub(crate) fn strip_fragment(url: &str) -> &str { url.split('#').next().unwrap_or("") }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_page_cannot_navigate_to_action_about_urls() {
+        let mut doc = Document::new(sex_html::dom::Dom::new(), "https://evil.example/", (800, 600), || 0);
+        assert_eq!(doc.call(op::NAVIGATE, &["about:extensions?remove=adblock"]), None);
+        assert_eq!(doc.navigate, None);
+        assert_eq!(doc.call(op::NAVIGATE, &["ABOUT:HTTP?url=http://evil.example/"]), None);
+        assert_eq!(doc.navigate, None);
+        assert_eq!(doc.call(op::NAVIGATE, &["@Kaleidoscope/bookmarks.tsv"]), None);
+        assert_eq!(doc.navigate, None);
+        assert_eq!(doc.call(op::NAVIGATE, &["about:blank"]), None);
+        assert_eq!(doc.navigate.as_deref(), Some("about:blank"));
+
+        // Internal about:extensions page may submit its own action query.
+        let mut ext_doc = Document::new(sex_html::dom::Dom::new(), "about:extensions", (800, 600), || 0);
+        let _ = ext_doc.call(op::NAVIGATE, &["about:extensions?toggle=demo"]);
+        assert_eq!(ext_doc.navigate.as_deref(), Some("about:extensions?toggle=demo"));
+    }
+}

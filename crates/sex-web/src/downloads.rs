@@ -119,13 +119,50 @@ impl Sha256Hasher {
     }
 }
 
+/// Percent-decodes `%XX` escapes (up to 3 passes) so `%2e%2e`, `%2f`, `%5c`, `%00`
+/// cannot smuggle traversal sequences past path sanitization.
+fn decode_percent_passes(raw: &str) -> String {
+    let mut cur = String::from(raw);
+    for _ in 0..3 {
+        let bytes = cur.as_bytes();
+        let mut next = Vec::with_capacity(bytes.len());
+        let mut changed = false;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                let hex = |b: u8| match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                };
+                if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    let byte = (hi << 4) | lo;
+                    next.push(if byte == 0 { b'_' } else { byte });
+                    changed = true;
+                    i += 3;
+                    continue;
+                }
+            }
+            next.push(bytes[i]);
+            i += 1;
+        }
+        if !changed {
+            break;
+        }
+        cur = String::from_utf8(next).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    }
+    cur
+}
+
 /// Sanitizes a suggested download filename to prevent path traversal, control-character
 /// injection, hidden dotfiles, and OS-reserved filenames.
 pub fn sanitize_filename(raw: &str) -> String {
+    let decoded = decode_percent_passes(raw);
     // Strip URL query/fragment if a URL or query string (`?k=v`) was supplied.
-    let without_frag = raw.split('#').next().unwrap_or("");
+    let without_frag = decoded.split('#').next().unwrap_or("");
     let without_query = if let Some((head, query)) = without_frag.split_once('?') {
-        if raw.contains("://") || query.contains('=') {
+        if decoded.contains("://") || query.contains('=') {
             head
         } else {
             without_frag
@@ -594,6 +631,11 @@ mod tests {
     fn sanitizes_traversal_control_chars_and_reserved_names() {
         assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
         assert_eq!(sanitize_filename("..\\..\\windows\\system32\\cmd.exe"), "cmd.exe");
+        assert_eq!(sanitize_filename("%2e%2e%2fetc%2fpasswd"), "passwd");
+        assert_eq!(sanitize_filename("%2E%2E%5Csecret.txt"), "secret.txt");
+        assert_eq!(sanitize_filename("%2e%2e"), "download");
+        assert_eq!(sanitize_filename("%252e%252e%252fshadow"), "shadow");
+        assert_eq!(sanitize_filename("bad%00name.pdf"), "bad_name.pdf");
         assert_eq!(sanitize_filename("archive.tar.gz?token=secret#frag"), "archive.tar.gz");
         assert_eq!(sanitize_filename("..."), "download");
         assert_eq!(sanitize_filename("   \r\n\t  "), "download");

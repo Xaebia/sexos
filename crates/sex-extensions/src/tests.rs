@@ -236,5 +236,26 @@ fn permission_enforcement_and_host_origin_boundaries() {
     .unwrap();
     assert!(!minimal.can_use_storage());
     assert!(!minimal.can_execute_script("https://allowed.example/"));
+    assert!(!minimal.can_register_content_scripts());
+    assert!(!minimal.can_use_dnr());
     assert!(minimal.can_query_tab("https://allowed.example/"));
+
+    // DNR + scripting permission predicates and sidepanel/open boundary checks.
+    let full = Manifest::parse(
+        r#"{"manifest_version":3,"name":"Full","version":"1","permissions":["scripting","declarativeNetRequest"]}"#,
+    )
+    .unwrap();
+    assert!(full.can_register_content_scripts());
+    assert!(full.can_use_dnr());
+
+    assert!(Manifest::allows_extension_open("ext-a", "https://example.com/"));
+    assert!(Manifest::allows_extension_open("ext-a", "kaleidoscope-extension://ext-a/options.html"));
+    assert!(Manifest::allows_extension_open("ext-a", "about:sidepanel?url=kaleidoscope-extension://ext-a/side.html"));
+    assert!(Manifest::allows_extension_open("ext-a", "about:sidepanel?url=kaleidoscope-extension%3A%2F%2Fext-a%2Fside.html"));
+    // Cross-extension or privileged about:* open targets must be denied.
+    assert!(!Manifest::allows_extension_open("ext-a", "kaleidoscope-extension://ext-b/options.html"));
+    assert!(!Manifest::allows_extension_open("ext-a", "about:sidepanel?url=kaleidoscope-extension://ext-b/side.html"));
+    assert!(!Manifest::allows_extension_open("ext-a", "about:sidepanel?url=kaleidoscope-extension%3A%2F%2Fext-b%2Fside.html"));
+    assert!(!Manifest::allows_extension_open("ext-a", "about:extensions?remove=ext-b"));
+    assert!(!Manifest::allows_extension_open("ext-a", "javascript:alert(1)"));
 }

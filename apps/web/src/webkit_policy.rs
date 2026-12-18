@@ -125,6 +125,50 @@ pub fn should_blit_webkit(engine: EngineMode, page_uses_webkit: bool, in_frame: 
     engine == EngineMode::WebKit && page_uses_webkit && !in_frame
 }
 
+/// Pure caller/origin gate for web-content navigations (`doc.navigate`, link clicks,
+/// and form submissions). Prevents untrusted `http(s)://` / `data:` / `@` pages or
+/// iframes from navigating to privileged `about:*` action URLs or local `@` files.
+pub fn allow_web_navigation(
+    caller_url: &str,
+    in_frame: bool,
+    target_url: &str,
+    http_interstitial_url: Option<&str>,
+) -> bool {
+    let target = target_url.trim();
+    let lower = target.to_ascii_lowercase();
+    if lower == "about:blank" {
+        return true;
+    }
+    if lower.starts_with("about:") || target.starts_with('@') {
+        if in_frame {
+            return false;
+        }
+        if lower.starts_with("about:http?url=") {
+            return http_interstitial_url.is_some_and(|u| u == caller_url);
+        }
+        if lower.starts_with("about:extensions?") {
+            return caller_url == "about:extensions" || caller_url.starts_with("about:extensions?");
+        }
+        if lower.starts_with("about:downloads?") {
+            return caller_url == "about:downloads";
+        }
+        if lower.starts_with("about:shields?") {
+            return caller_url == "about:shields" || caller_url.starts_with("about:shields?");
+        }
+        if lower.starts_with("about:site?") {
+            return caller_url.starts_with("about:site");
+        }
+        if lower.starts_with("about:gpu?") {
+            return caller_url == "about:gpu" || caller_url.starts_with("about:gpu?");
+        }
+        if lower.starts_with("about:sidepanel") {
+            return caller_url == "about:extensions" || caller_url.starts_with("about:extensions?");
+        }
+        return caller_url.starts_with("about:");
+    }
+    true
+}
+
 /// Copies a WebKit framebuffer into the destination pixel buffer, strictly
 /// bounded to `[pane_x .. pane_x + pane_w, top_y .. win_h]`.
 #[cfg_attr(not(sexos_webkit), allow(dead_code))]
@@ -291,5 +335,53 @@ mod tests {
 
         // Side panel (`about:bookmarks`) has page_uses_webkit=false -> must NOT blit when active or visited.
         assert!(!should_blit_webkit(EngineMode::WebKit, false, false));
+    }
+
+    #[test]
+    fn untrusted_web_pages_cannot_navigate_to_action_about_urls() {
+        for target in [
+            "about:extensions?remove=adblock",
+            "about:extensions?install=https://evil.example/x.crx",
+            "about:http?url=http://evil.example/",
+            "about:sidepanel?url=about:extensions",
+            "about:shields?update",
+            "about:downloads?forget=0",
+            "about:site?url=https://bank.example/",
+            "about:selftest",
+            "@Kaleidoscope/bookmarks.tsv",
+        ] {
+            assert!(
+                !allow_web_navigation("https://evil.example/", false, target, None),
+                "expected {target} from https page to be blocked"
+            );
+            assert!(
+                !allow_web_navigation("about:extensions", true, target, None),
+                "expected {target} from iframe to be blocked"
+            );
+        }
+
+        // Safe about:blank and ordinary https navigation remain allowed.
+        assert!(allow_web_navigation("https://evil.example/", false, "about:blank", None));
+        assert!(allow_web_navigation("https://evil.example/", true, "about:blank", None));
+        assert!(allow_web_navigation("https://evil.example/", false, "https://other.example/", None));
+
+        // Same-page browser UI actions are permitted for their own about:* origin.
+        assert!(allow_web_navigation("about:extensions", false, "about:extensions?toggle=demo", None));
+        assert!(allow_web_navigation("about:downloads", false, "about:downloads?cancel=1", None));
+        assert!(allow_web_navigation("about:shields", false, "about:shields?update", None));
+
+        // HTTPS-only interstitial allows its own about:http?url= link, and nothing else.
+        assert!(allow_web_navigation(
+            "http://legacy.example/",
+            false,
+            "about:http?url=http://legacy.example/",
+            Some("http://legacy.example/")
+        ));
+        assert!(!allow_web_navigation(
+            "https://evil.example/",
+            false,
+            "about:http?url=http://legacy.example/",
+            Some("http://legacy.example/")
+        ));
     }
 }
