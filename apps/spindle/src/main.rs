@@ -909,8 +909,9 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             sb.push(b"  graft [go] [GIB] [IMG]   put SexOS beside the other systems on this disk; without go, only plans");
             sb.push(b"  graft parts              list GPT partitions (type, size, replaceable status)");
             sb.push(b"  graft replace N [go]     safely replace ONLY partition #N with SexOS A/B + Store");
-            sb.push(b"  update [URL]           get the newest signed release into the other system slot, tried once");
-            sb.push(b"  boot once ENTRY|nvidia start a boot menu entry on the next start only, then restart");
+            sb.push(b"  graft repair [go] [IMG]  scan & repair GPT/ESP/broken slot without touching /store (alias: repair)");
+            sb.push(b"  update [URL|rollback]    install newest signed release, or roll back to previous slot");
+            sb.push(b"  boot once ENTRY|nvidia | boot rollback   one-time boot entry or safe rollback");
             sb.push(b"  firmware nvidia [PATH] put the NVIDIA GPU firmware (fetched to /NVGSP.PAK) on the EFI partition");
             sb.push(b"  gpu nvidia on|off|status power the NVIDIA GPU on or back off (D3cold) without a reboot");
             sb.push(b"  spawn N C    start C background copies of program N");
@@ -1541,7 +1542,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
         b"firmware" => {unsafe{update_command::firmware(args,sb);}true},
         b"pkg" => {unsafe{pkg_command::PKG.command(args,sb);}true},
         b"silk" => {unsafe{(*core::ptr::addr_of_mut!(silk_command::SILK)).command(args,sb);}true},
-        b"cd"|b"pwd"|b"mkdir"|b"rm"|b"mv"|b"cat"|b"sum"|b"write"|b"append"|b"touch"|b"df"|b"graft"|b"install"|b"mount"|b"unmount"|b"organize" => unsafe{fs_commands::FS.submit_line(cmd,args,sb)},
+        b"cd"|b"pwd"|b"mkdir"|b"rm"|b"mv"|b"cat"|b"sum"|b"write"|b"append"|b"touch"|b"df"|b"graft"|b"install"|b"repair"|b"mount"|b"unmount"|b"organize" => unsafe{fs_commands::FS.submit_line(cmd,args,sb)},
         // Dreamroot (formerly Date, program `date`): the calendar window. `run +net dreamroot`
         // adds the network for CalDAV.
         b"dreamroot" => {

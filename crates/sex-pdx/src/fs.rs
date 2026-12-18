@@ -133,6 +133,8 @@ pub const ARGS_MAX: usize = 256;
 /// - Default (`flags` = 0 or `INSTALL_GO`): `offset` is store size in MiB (0 = all free space).
 /// - `INSTALL_LIST`: lists GPT partitions read-only (human table, or machine format with `INSTALL_LIST_RAW`).
 /// - `INSTALL_REPLACE`: `offset` is 1-based GPT partition number (`1..=1024`); without `INSTALL_GO`, plans only.
+/// - `INSTALL_REPAIR`: scans GPT, ESP, Slot A, Slot B, and `/store`; with `INSTALL_GO`, repairs
+///   GPT/ESP/broken slots from live media or a healthy sibling slot while leaving `/store` untouched.
 /// Either way the reply's value is the length of a report, lines of text in the data area.
 /// Spindle and Tatami Settings only: it changes how the machine starts.
 pub const INSTALL: u8 = 14;
@@ -140,6 +142,7 @@ pub const INSTALL_GO: u64 = 1;
 pub const INSTALL_LIST: u64 = 1 << 1;
 pub const INSTALL_REPLACE: u64 = 1 << 2;
 pub const INSTALL_LIST_RAW: u64 = 1 << 3;
+pub const INSTALL_REPAIR: u64 = 1 << 4;
 /// No-clobber move of a file, only if its current object ID equals `offset`.
 /// The path region contains `source\0destination`, like RENAME. The caller's
 /// existing file scope is applied to both paths independently.

@@ -120,11 +120,11 @@ pub fn init_boot_image(files: u32) {
     grant(pd, w::BOOT_IMAGE_SLOT, RegionGrant::view(w::BOOT_IMAGE_REGION_ID, virtual_base, length, QUERY_VIEW | READ));
     crate::serial_println!("[boot.image.region] files={} bytes={}", files, data.len());
 }
-/// Where Limine loaded the kernel from, read-only in Files (see `sex_pdx::fs::BOOT_FACTS_SLOT`).
-pub fn init_boot_facts(files: u32) {
+/// Where Limine loaded the kernel from, read-only in Files and Drive (see `sex_pdx::fs::BOOT_FACTS_SLOT`).
+pub fn init_boot_facts(files: u32, drive: u32) {
     use sex_pdx::fs as w;
     require_boot();
-    if files == 0 { return; }
+    if files == 0 && drive == 0 { return; }
     let physical = backing(4096);
     let hhdm = crate::HHDM_REQUEST.response().expect("BOOT_FACTS_NO_HHDM").offset;
     if let Some(file) = crate::KERNEL_FILE_REQUEST.response().map(|r| r.executable_file()) {
@@ -140,9 +140,13 @@ pub fn init_boot_facts(files: u32) {
         unsafe { core::ptr::copy_nonoverlapping((file as *const limine::file::File as *const u8).add(40), (physical + hhdm + 16) as *mut u8, 80); }
         crate::serial_println!("[boot.facts] partition={:08x}-{:04x}-{:04x}-{:02x}{:02x} part_index={}", u.a, u.b, u.c, u.d[0], u.d[1], file.partition_index);
     }
-    let pd = DOMAIN_REGISTRY.get(files).expect("BOOT_FACTS_FILES");
-    let virtual_base = alias(pd, physical, 4096, false, false);
-    grant(pd, w::BOOT_FACTS_SLOT, RegionGrant::view(w::BOOT_FACTS_REGION_ID, virtual_base, 4096, QUERY_VIEW | READ));
+    for target in [files, drive] {
+        if target != 0 {
+            let pd = DOMAIN_REGISTRY.get(target).expect("BOOT_FACTS_TARGET");
+            let virtual_base = alias(pd, physical, 4096, false, false);
+            grant(pd, w::BOOT_FACTS_SLOT, RegionGrant::view(w::BOOT_FACTS_REGION_ID, virtual_base, 4096, QUERY_VIEW | READ));
+        }
+    }
 }
 /// One region per possible Spindle for the open-internet stream, shared with the
 /// network service alone.

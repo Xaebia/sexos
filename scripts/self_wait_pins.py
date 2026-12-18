@@ -54,6 +54,7 @@ PINS = (
 
     ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:4d14fb9c83a811b26ec54b9bf8dbc17bb95fa45d2fb2df446283b65037c5de80'),  # program_pool module line and a compile-time check that its call number equals app_lifecycle::SYS_INFO; no wait added or changed, 2026-12-18
     ('timed', 'servers/sexusb/src/main.rs', '3740ff84f1d1ac50147d2b7af9919582cd319beac835e9667315804256825fe5'),  # wire FIDO pump and FIDO/fingerprint/TB PDX handlers; quiet/wait unchanged, 2026-12-18
+    ('timed', 'apps/spindle/src/main.rs', 'd41620e8b5c697019b3dfc7a43f0045d5ade19a4cdec719f3782522547646ebb'),  # only added repair/rollback help lines and dispatch arm; wait loops untouched, 2026-12-18
 
     ('observer', 'kernel/src/app_resources.rs', '619838006bec92261fcea4daf28b116b62f1fbe4bf182e5a8712f939895fca31'),  # Merge of the boot image capture change (PR 1504: capture_boot_image takes segment spans from the shared image parse) with the GPU memory loan (PR 1501: watches, end_loans). Both were pinned separately; no observer path changed by the merge., 2026-12-18
 
