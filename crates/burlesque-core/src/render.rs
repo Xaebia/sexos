@@ -4,7 +4,7 @@
 use alloc::vec;
 use sex_canvas::{Canvas, Color, Rect};
 use sex_font::raster::scratch_len;
-use sex_font::{Font, GEIST_MONO, GEIST_SANS};
+use sex_font::{Font, Weight};
 use crate::animation::BuildEffect;
 use crate::deck::AspectRatio;
 use crate::elements::{
@@ -493,11 +493,11 @@ pub(crate) fn render_text_box(
     target_h: u32,
     para_filter: Option<&dyn Fn(usize) -> bool>,
 ) {
-    let sans_font = match Font::new(GEIST_SANS) {
+    let sans_font = match sex_font::resolve_font(false, Weight::Regular, false) {
         Some(f) => f,
         None => return,
     };
-    let mono_font = match Font::new(GEIST_MONO) {
+    let mono_font = match sex_font::resolve_font(true, Weight::Regular, false) {
         Some(f) => f,
         None => return,
     };
@@ -749,7 +749,7 @@ fn render_table(
     let col_w = bounds.w / t.cols as f32;
     let row_h = bounds.h / t.rows as f32;
 
-    let font = match Font::new(GEIST_SANS) {
+    let font = match sex_font::resolve_font(false, Weight::Regular, false) {
         Some(f) => f,
         None => return,
     };
@@ -813,7 +813,7 @@ fn render_code_block(
 ) {
     fill_solid_rect(pixels, target_w, target_h, bounds, c.background);
 
-    let font = match Font::new(GEIST_MONO) {
+    let font = match sex_font::resolve_font(true, Weight::Regular, false) {
         Some(f) => f,
         None => return,
     };
@@ -921,7 +921,7 @@ pub(crate) fn render_master_chrome(
     canvas.fill_rect(Rect::new(p_w, 0.0, w - p_w, ribbon_h), theme.palette.secondary_accent);
 
     // Slide number at bottom-right
-    if let Some(font) = Font::new(GEIST_SANS) {
+    if let Some(font) = sex_font::resolve_font(false, Weight::Regular, false) {
         let num_str = alloc::format!("{:02}", slide_id);
         let font_sz = (14.0 * sy).max(9.0);
         let num_w = font_sz * 1.5;

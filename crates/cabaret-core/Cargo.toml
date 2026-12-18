@@ -10,4 +10,4 @@ libm = "0.2"
 sex-color = { path = "../sex-color" }
 sex-image = { path = "../sex-image" }
 sex-canvas = { path = "../sex-canvas" }
-sex-font = { path = "../sex-font" }
+sex-font = { path = "../sex-font", default-features = false }

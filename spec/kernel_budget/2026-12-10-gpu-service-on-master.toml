@@ -1,0 +1,2 @@
+change = 10
+reason = "Raised. GPU service on master: the GPU service's file region for its firmware read (boot_memory SERVICE_CLIENTS loop), service_ids 17 wide, and a service arena for PD 53 (service_memory::reserve) so it can lend NVK ring pages. Boot grants only the kernel can make; proven on the x17 (fw-on-wake-run1, nvk-loan-run1..3)."

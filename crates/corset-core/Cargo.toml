@@ -6,6 +6,7 @@ license.workspace = true
 description = "Corset — Disks and partitions: the UI/engine of BDSM"
 
 [dependencies]
+crc32fast = { version = "1.5.4", default-features = false }
 sex-disk = { path = "../sex-disk" }
 sex-volumes = { path = "../sex-volumes" }
 sex-crypt = { path = "../sex-crypt" }

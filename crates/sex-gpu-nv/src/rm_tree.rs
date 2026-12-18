@@ -5,8 +5,8 @@
 //! `r535_mmu_promote_vmm` gives each VMM its own client/device tree. Allocation
 //! uncertainty consumes this one-shot owner; dropping it performs no RM FREE.
 
-use core::sync::atomic::{AtomicBool, Ordering};
-use crate::{rd32, rm::{self, Session}, wr32, Clock, Error, Mmio};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use crate::{program_slot::ProgramSlot, rd32, rm::{self, FreeReply, Session}, wr32, Clock, Error, Mmio};
 
 /// The boot tree uses `0xc1d00001`. RM scopes the device/subdevice handles
 /// below each client, as in Nouveau's `r535_gsp_client_device_ctor`.
@@ -17,6 +17,8 @@ pub const FRESH_SUBDEVICE: u32 = rm::SUBDEVICE;
 
 static CLAIMED: AtomicBool = AtomicBool::new(false);
 static CHILD_CLAIMED: AtomicBool = AtomicBool::new(false);
+/// One bit per program slot. A bit clears only on a verified root FREE.
+static PROGRAM_CLAIMS: AtomicU8 = AtomicU8::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -44,6 +46,32 @@ impl RmTree {
     pub fn claim_child() -> Result<Self, Error> {
         Self::claim_client(CHILD_CLIENT, &CHILD_CLAIMED)
     }
+
+    /// Claims one program's client. Unlike the golden and fixture clients the
+    /// claim returns to the pool, but only through `release_program` with the
+    /// correlated root FREE reply; an uncertain tree keeps its slot forever.
+    pub fn claim_program(slot: ProgramSlot) -> Result<Self, Error> {
+        let bit = 1u8 << slot.index();
+        if PROGRAM_CLAIMS.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
+            return Err(Error::Gsp("program RM client already claimed"));
+        }
+        Ok(Self { client: slot.client(), phase: Phase::New })
+    }
+
+    /// Return a program slot after RM freed its root (and with it the device,
+    /// subdevice, VAS and every channel below it).
+    pub fn release_program(self, freed: FreeReply) -> Result<ProgramSlot, (Self, Error)> {
+        let Some(slot) = ProgramSlot::from_client(self.client) else {
+            return Err((self, Error::Gsp("not a program RM client")));
+        };
+        if freed != (FreeReply::Object { client: self.client, object: self.client }) {
+            return Err((self, Error::Gsp("program root FREE reply did not identify the root")));
+        }
+        PROGRAM_CLAIMS.fetch_and(!(1u8 << slot.index()), Ordering::AcqRel);
+        Ok(slot)
+    }
+
+    pub fn client(&self) -> u32 { self.client }
 
     fn claim_client(client: u32, claim: &AtomicBool) -> Result<Self, Error> {
         claim.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -227,6 +255,24 @@ mod tests {
         assert!(acknowledge(&child[..used], &golden[..used]).is_err());
         drop(tree);
         assert!(RmTree::claim_child().is_err());
+    }
+
+    #[test]
+    fn program_slot_returns_only_with_its_root_free() {
+        let slot = ProgramSlot::new(7).unwrap();
+        let tree = RmTree::claim_program(slot).unwrap();
+        assert_eq!(tree.client(), slot.client());
+        assert!(RmTree::claim_program(slot).is_err());
+        let other = RmTree::claim_program(ProgramSlot::new(6).unwrap()).unwrap();
+        let (tree, _) = tree.release_program(FreeReply::HeaderOnly).unwrap_err();
+        let (tree, _) = tree.release_program(FreeReply::Object {
+            client: slot.client(), object: 0x90f1_0000 }).unwrap_err();
+        assert!(RmTree::claim_program(slot).is_err());
+        assert_eq!(tree.release_program(FreeReply::Object {
+            client: slot.client(), object: slot.client() }).ok(), Some(slot));
+        let again = RmTree::claim_program(slot).unwrap();
+        assert!(RmTree::claim_program(ProgramSlot::new(6).unwrap()).is_err());
+        drop((again, other));
     }
 
     #[test]

@@ -73,6 +73,70 @@ fn main() {
             if img.len() as u64 != idx.bytes || <[u8; 32]>::from(Sha256::digest(&img)) != idx.sha256 { die("sexos-boot.img is not the image the index names"); }
             println!("good: version {} ({} bytes)", idx.version, idx.bytes);
         }
-        _ => { eprintln!("usage: sexos-release keygen DIR | sign KEY VERSION IMAGE OUT_DIR | public KEY | verify PUB DIR"); exit(2) }
+        ["hybrid-keygen", dir] => {
+            use sex_crypt::hybrid::{HybridSignKey, RootSignKey};
+            let dir = PathBuf::from(dir);
+            let (root_k, root_p) = (dir.join("root.key"), dir.join("root.pub"));
+            let (rel_k, rel_p, del_f) = (dir.join("release.hkey"), dir.join("release.hpub"), dir.join("release.delegation"));
+            if root_k.exists() || rel_k.exists() { die("hybrid key already exists; refusing to overwrite"); }
+            let gen32 = || -> [u8; 32] { *ed25519_compact::Seed::generate() };
+            let (r_ed, r_s1, r_s2, r_s3) = (gen32(), gen32(), gen32(), gen32());
+            let (k_ed, k_ml) = (gen32(), gen32());
+            let root = RootSignKey::from_seeds(r_ed, r_s1, r_s2, r_s3);
+            let rel = HybridSignKey::from_seeds(k_ed, k_ml);
+            let rel_vk = rel.verifying_key().to_bytes();
+            let del_sig = root.sign(b"sexos.ota.root_delegation.v2", &rel_vk).unwrap_or_else(|e| die(&format!("root sign: {e:?}")));
+            write(&root_k, format!("# Offline SexOS OTA root key (Ed25519+SLH-DSA-SHAKE-256f). Store in Leeloo keychain as SEXOS_OTA_ROOT_KEY.\n{}{}{}{}\n", hex(&r_ed), hex(&r_s1), hex(&r_s2), hex(&r_s3)).as_bytes());
+            write(&rel_k, format!("# SexOS hybrid release signing key (Ed25519+ML-DSA-87). Store in Leeloo keychain as SEXOS_OTA_RELEASE_KEY.\n{}{}\n", hex(&k_ed), hex(&k_ml)).as_bytes());
+            #[cfg(unix)] {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&root_k, std::fs::Permissions::from_mode(0o600));
+                let _ = std::fs::set_permissions(&rel_k, std::fs::Permissions::from_mode(0o600));
+            }
+            write(&root_p, format!("# SexOS OTA root public key (Ed25519+SLH-DSA-SHAKE-256f)\n{}\n", hex(&root.verifying_key().to_bytes())).as_bytes());
+            write(&rel_p, format!("# SexOS hybrid release public key (Ed25519+ML-DSA-87)\n{}\n", hex(&rel_vk)).as_bytes());
+            write(&del_f, format!("{}\n", hex(&del_sig.to_bytes())).as_bytes());
+            println!("{}\n{}\n{}", root_p.display(), rel_p.display(), del_f.display());
+        }
+        ["hybrid-sign", key, version, image, out] => {
+            use sex_crypt::hybrid::{blake3_hash, sha384, HybridSignKey};
+            let raw = match *key {
+                "-" => std::env::var("SEXOS_OTA_RELEASE_KEY").unwrap_or_else(|_| die("SEXOS_OTA_RELEASE_KEY is not set (inject via Leeloo keychain)")),
+                path => String::from_utf8(read(Path::new(path))).unwrap_or_else(|_| die("hybrid key file is not text")),
+            };
+            let seed64 = read_hex::<64>(&raw, "hybrid release key");
+            let sk = HybridSignKey::from_seeds(seed64[..32].try_into().unwrap(), seed64[32..].try_into().unwrap());
+            let version: u64 = version.parse().unwrap_or_else(|_| die("VERSION must be a number"));
+            let img = read(Path::new(image));
+            if img.is_empty() || img.len() % 512 != 0 { die("the image must be whole 512-byte sectors"); }
+            let index = format!(
+                "# SexOS release\nversion={version}\nimage=sexos-boot.img\nsha256={}\nsha384={}\nblake3={}\nbytes={}\n",
+                hex(&Sha256::digest(&img)), hex(&sha384(&img)), hex(&blake3_hash(&img)), img.len()
+            );
+            let hsig = sk.sign(sex_disk::update::HYBRID_INDEX_DOMAIN, index.as_bytes()).unwrap_or_else(|e| die(&format!("sign: {e:?}")));
+            let out = PathBuf::from(out);
+            write(&out.join("sexos-update.txt"), index.as_bytes());
+            write(&out.join("sexos-update.hsig"), format!("{}\n", hex(&hsig.to_bytes())).as_bytes());
+            print!("{index}");
+        }
+        ["hybrid-verify", public, dir] => {
+            use sex_crypt::hybrid::{blake3_hash, sha384};
+            let raw = String::from_utf8(read(Path::new(public))).unwrap_or_default();
+            let line: String = raw.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
+            let pk = sex_disk::update::unhex_vec(line.trim().as_bytes()).unwrap_or_else(|| die("invalid hybrid public key hex"));
+            let dir = PathBuf::from(dir);
+            let (index, hsig) = (read(&dir.join("sexos-update.txt")), read(&dir.join("sexos-update.hsig")));
+            let idx = sex_disk::update::verify_hybrid_index(&index, &hsig, &pk).unwrap_or_else(|e| die(&format!("hybrid index: {e:?}")));
+            let img = read(&dir.join("sexos-boot.img"));
+            if img.len() as u64 != idx.bytes
+                || <[u8; 32]>::from(Sha256::digest(&img)) != idx.sha256
+                || idx.sha384.is_some_and(|h| sha384(&img) != h)
+                || idx.blake3.is_some_and(|h| blake3_hash(&img) != h)
+            {
+                die("sexos-boot.img digest mismatch");
+            }
+            println!("good (hybrid Ed25519+ML-DSA-87): version {} ({} bytes)", idx.version, idx.bytes);
+        }
+        _ => { eprintln!("usage: sexos-release keygen|sign|public|verify | hybrid-keygen|hybrid-sign|hybrid-verify ..."); exit(2) }
     }
 }

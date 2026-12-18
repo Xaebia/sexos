@@ -1,0 +1,14 @@
+[package]
+name = "sex-acquire-server"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Swingers runnable daemon for SexOS Engine 3 (WebUI, qBittorrent WebAPI v2, *Arr/Seerr/Bazarr/Prowlarr REST APIs, and strict VPN kill-switch guard)"
+
+[[bin]]
+name = "sex-acquire"
+path = "src/main.rs"
+
+[dependencies]
+sex-acquire = { path = "../../crates/sex-acquire" }
+sex-torrent = { path = "../../crates/sex-torrent" }

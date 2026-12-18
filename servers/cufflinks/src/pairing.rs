@@ -57,6 +57,8 @@ impl Pending {
     /// The user's answer, if it is for this comparison (a stale ticket is ignored).
     pub fn answers(&self, ticket: u32) -> bool { ticket == self.ticket }
     pub fn expired(&self, now: u64) -> bool { now.saturating_sub(self.since) >= ANSWER_TICKS }
+    /// Tick at which this comparison times out.
+    pub fn deadline(&self) -> u64 { self.since.saturating_add(ANSWER_TICKS) }
 }
 
 /// Devices the user asked to pair from the panel, until they pair, fail or time out.
@@ -84,5 +86,9 @@ impl Requests {
     pub fn expired(&mut self, now: u64) -> Option<[u8; 6]> {
         let r = self.list.iter_mut().find(|r| r.is_some_and(|r| now.saturating_sub(r.1) >= CONNECT_TICKS))?;
         r.take().map(|r| r.0)
+    }
+    /// Earliest timeout tick among pending pair requests, if any.
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.list.iter().flatten().map(|r| r.1.saturating_add(CONNECT_TICKS)).min()
     }
 }

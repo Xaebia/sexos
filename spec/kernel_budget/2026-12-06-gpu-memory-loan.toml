@@ -1,0 +1,3 @@
+# A driver lends a program's offered heap pages to its own devices (OP_LEND_SELF).
+change = 100
+reason = "Raised by 100. A GPU service maps a program's own memory into its IOMMU domain so the GPU reads and writes Vulkan memory with no copy (dma_lend OP_LEND_SELF: second large device-address window per flagged service, offers that name their lender and access, per-program quota). This is the IOMMU's own mechanism (page tables, flushes, what happens when a run ends), so it cannot be a server; the consent rules moved out to crates/sex-iommu (offer.rs, host-tested). Also fixes the spare page ended runs' loans point at: it is now taken at BOOT (it could never be taken later). Kernel 30,919 to 31,019."

@@ -22,5 +22,5 @@ sha2 = { version = "0.10.9", default-features = false, features = ["force-soft-c
 sex-std = { path = "../../crates/sex-std" }
 sex-office = { path = "../../crates/sex-office" }
 sex-theme = { path = "../../crates/sex-theme" }
-sex-font = { path = "../../crates/sex-font" }
+sex-font = { path = "../../crates/sex-font", default-features = false }
 sex-icons = { path = "../../crates/sex-icons" }
