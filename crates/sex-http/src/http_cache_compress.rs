@@ -193,14 +193,7 @@ fn le_u64(b: &[u8], pos: usize) -> Result<u64, DecodeError> {
 
 /// Compute IEEE 802.3 CRC-32 (`0xEDB88320`, RFC 1952 GZIP).
 pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
-        }
-    }
-    !crc
+    crc32fast::hash(data)
 }
 
 /// Compute Adler-32 checksum (RFC 1950 zlib).

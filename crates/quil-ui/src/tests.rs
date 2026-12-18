@@ -358,3 +358,82 @@ fn without_versions_saving_writes_as_before_and_nothing_autosaves() {
     a.key(KeyIn::ctrl('s'), &mut h);
     assert_eq!(h.files[&b"notes.txt".to_vec()], b"xone\n");
 }
+
+#[test]
+fn symbols_definition_and_word_completion_from_the_open_file() {
+    let src = "fn alpha() {}\nstruct Beta;\nfn main() {\n    alpha();\n    let total = 1;\n    tot";
+    let (mut a, mut h, mut px) = app_with(&[("main.rs", src)]);
+    a.open(b"main.rs", &mut h);
+    a.draw(&mut px, W, H);
+    a.run(Command::GotoSymbol, &mut h);
+    let Overlay::List { items, .. } = &a.overlay else { panic!("symbol list") };
+    let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, ["fn alpha", "struct Beta", "fn main"]);
+    a.draw(&mut px, W, H);
+    typed(&mut a, &mut h, "beta\n");
+    assert_eq!(a.tabs.list[a.tabs.active].ed.cursor(), src.find("Beta").unwrap());
+    // F12 on the call jumps to the declaration.
+    a.tabs.list[a.tabs.active].ed.set_cursor(src.find("alpha();").unwrap() + 1);
+    a.run(Command::GotoDefinition, &mut h);
+    assert_eq!(a.tabs.list[a.tabs.active].ed.cursor(), src.find("alpha").unwrap());
+    // Ctrl+Space completes a word already in the document.
+    a.tabs.list[a.tabs.active].ed.set_cursor(src.len());
+    a.key(KeyIn::ctrl(' '), &mut h);
+    assert!(matches!(a.overlay, Overlay::List { .. }));
+    a.draw(&mut px, W, H);
+    a.key(KeyIn::named(Named::Enter), &mut h);
+    assert!(text(&a).ends_with("    total"), "{}", text(&a));
+    a.key(KeyIn::ctrl('z'), &mut h);
+    assert!(text(&a).ends_with("    tot"));
+}
+
+#[test]
+fn changed_files_compare_the_folder_with_the_git_index() {
+    let index: &[u8] = include_bytes!("../../../tests/fixtures/quil-git-index");
+    let tracked = quil_core::git::parse_index(index).unwrap();
+    assert!(tracked.len() >= 2);
+    let (mut a, mut h, mut px) = app_with(&[("readme.txt", "x")]);
+    h.files.insert(b".git/index".to_vec(), index.to_vec());
+    h.files.insert(b".git/HEAD".to_vec(), b"ref: refs/heads/main\n".to_vec());
+    h.files.insert(tracked[0].path.clone(), b"changed since the index".to_vec());
+    a.run(Command::GitChanges, &mut h);
+    let Overlay::List { items, .. } = &a.overlay else { panic!("changed files: {}", a.status) };
+    let first = lossy(&tracked[0].path);
+    assert!(items.iter().any(|i| i.label == first && i.detail == "Modified"));
+    assert!(items.iter().any(|i| i.detail == "Deleted"));
+    a.draw(&mut px, W, H);
+}
+
+#[test]
+fn ctrl_shift_u_unicode_hex_entry_commits_edits_and_rejects_invalid() {
+    let (mut a, mut h, _px) = app_with(&[]);
+    let csu = KeyIn { k: K::Char('u'), ctrl: true, shift: true, alt: false, sup: false };
+
+    // Ctrl+Shift+U 00e9 Enter -> "é"
+    a.key(csu, &mut h);
+    assert!(a.unicode.active());
+    assert!(a.status.starts_with("Unicode U+"));
+    typed(&mut a, &mut h, "00e9");
+    assert_eq!(a.status, "Unicode U+00E9_ | Enter / Esc");
+    a.key(KeyIn::named(Named::Enter), &mut h);
+    assert!(!a.unicode.active());
+    assert_eq!(a.tab().ed.text(), "é".as_bytes());
+
+    // Backspace edits a hex digit; Space commits a supplementary-plane emoji (U+1F600)
+    a.key(csu, &mut h);
+    typed(&mut a, &mut h, "1f609");
+    a.key(KeyIn::named(Named::Backspace), &mut h);
+    typed(&mut a, &mut h, "0");
+    a.key(KeyIn::ch(' '), &mut h);
+    assert_eq!(a.tab().ed.text(), "é😀".as_bytes());
+
+    // Surrogate U+D800 is refused; Esc cancels without changing the buffer
+    a.key(csu, &mut h);
+    typed(&mut a, &mut h, "d800");
+    a.key(KeyIn::named(Named::Enter), &mut h);
+    assert!(a.unicode.active());
+    assert!(a.status.contains("invalid"));
+    a.key(KeyIn::named(Named::Esc), &mut h);
+    assert!(!a.unicode.active());
+    assert_eq!(a.tab().ed.text(), "é😀".as_bytes());
+}

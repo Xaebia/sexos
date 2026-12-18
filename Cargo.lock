@@ -548,6 +548,7 @@ dependencies = [
 name = "batik-core"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "libm",
  "miniz_oxide 0.9.1",
  "sex-archive",
@@ -926,6 +927,7 @@ name = "cabaret-plugins"
 version = "0.1.0"
 dependencies = [
  "cabaret-core",
+ "crc32fast",
  "libm",
  "sex-color",
  "sex-wasm",
@@ -935,6 +937,7 @@ dependencies = [
 name = "cabaret-proto"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "libm",
  "sha2 0.10.9",
 ]
@@ -948,6 +951,7 @@ dependencies = [
  "sex-dav",
  "sex-fetch",
  "sex-font",
+ "sex-office",
  "sex-pdx",
  "sex-theme",
 ]
@@ -1420,6 +1424,7 @@ dependencies = [
 name = "corset-core"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "sex-crypt",
  "sex-disk",
  "sex-volumes",
@@ -4979,6 +4984,7 @@ dependencies = [
 name = "leeloo-keychain"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "chacha20poly1305",
  "hmac 0.12.1",
  "sha2 0.10.9",
@@ -5179,6 +5185,7 @@ dependencies = [
 name = "loom-remote"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "hmac 0.12.1",
  "sex-http",
  "sex-ssh",
@@ -6236,6 +6243,7 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 name = "patchwork"
 version = "0.1.0"
 dependencies = [
+ "sex-crypt",
  "sha2 0.10.9",
 ]
 
@@ -6265,7 +6273,9 @@ dependencies = [
  "sex-image",
  "sex-office",
  "sex-std",
+ "sex-theme",
  "sha2 0.10.9",
+ "unicode-segmentation",
  "vellum-edit",
 ]
 
@@ -6572,9 +6582,12 @@ dependencies = [
 name = "polyamour"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "crc32fast",
  "png 0.18.1",
  "polyamour-wasm",
  "sex-3d",
+ "sex-font",
  "sex-icons",
  "sex-office",
  "sex-pdx",
@@ -6796,6 +6809,8 @@ name = "quil-core"
 version = "0.1.0"
 dependencies = [
  "memchr",
+ "miniz_oxide 0.9.1",
+ "sha1 0.10.7",
 ]
 
 [[package]]
@@ -7722,6 +7737,21 @@ name = "sex-acp"
 version = "0.1.0"
 
 [[package]]
+name = "sex-acquire"
+version = "0.1.0"
+dependencies = [
+ "sex-torrent",
+]
+
+[[package]]
+name = "sex-acquire-server"
+version = "0.1.0"
+dependencies = [
+ "sex-acquire",
+ "sex-torrent",
+]
+
+[[package]]
 name = "sex-agent"
 version = "0.1.0"
 
@@ -7778,6 +7808,7 @@ name = "sex-bt"
 version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
+ "crc32fast",
  "p256",
 ]
 
@@ -7805,6 +7836,8 @@ dependencies = [
 name = "sex-cobrowse"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "crc32fast",
  "miniz_oxide 0.9.1",
  "serde_json",
  "sex-html",
@@ -7905,6 +7938,9 @@ dependencies = [
 [[package]]
 name = "sex-dav"
 version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+]
 
 [[package]]
 name = "sex-debrid"
@@ -7925,7 +7961,10 @@ dependencies = [
 name = "sex-disk"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "crc32fast",
  "ed25519-compact",
+ "sex-crypt",
  "sha2 0.10.9",
 ]
 
@@ -8019,6 +8058,7 @@ dependencies = [
 name = "sex-fetch"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "psl",
  "zune-inflate",
 ]
@@ -8083,6 +8123,7 @@ dependencies = [
 name = "sex-graphics"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "sex-pdx",
  "sex-theme",
 ]
@@ -8107,6 +8148,7 @@ version = "0.1.0"
 name = "sex-hotswap"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "sha2 0.10.9",
 ]
 
@@ -8118,6 +8160,7 @@ version = "0.1.0"
 name = "sex-http"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "psl",
  "sex-net-config",
  "sha2 0.10.9",
@@ -8189,6 +8232,7 @@ version = "0.1.0"
 name = "sex-js"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "serde_json",
  "sex-app",
  "sex-fetch",
@@ -8306,6 +8350,7 @@ dependencies = [
 name = "sex-mail"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "leeloo-keychain",
 ]
 
@@ -8409,6 +8454,7 @@ dependencies = [
  "sex-font",
  "sex-icons",
  "sex-pdx",
+ "sex-theme",
 ]
 
 [[package]]
@@ -8576,6 +8622,7 @@ name = "sex-ssh"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "base64 0.23.1",
  "ed25519-compact",
  "ml-kem",
  "p256",
@@ -8653,7 +8700,9 @@ dependencies = [
 name = "sex-torrent"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "crypto-bigint",
+ "sex-disk",
  "sex-episodes",
  "sha1 0.10.7",
  "sha2 0.10.9",
@@ -8709,6 +8758,8 @@ version = "0.1.0"
 name = "sex-vt"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "crc32fast",
  "miniz_oxide 0.8.9",
  "regex-automata",
  "rustybuzz",
@@ -8731,6 +8782,8 @@ dependencies = [
 name = "sex-web"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "crc32fast",
  "libm",
  "serde_json",
  "sex-canvas",
@@ -9022,6 +9075,7 @@ dependencies = [
  "libsys",
  "linked_list_allocator",
  "serde",
+ "sex-disk",
  "sex-pdx",
  "sex-rt",
  "spin",
@@ -9469,6 +9523,7 @@ dependencies = [
  "sex-graphics",
  "sex-pdx",
  "sex-time",
+ "tether-proto",
 ]
 
 [[package]]
@@ -9534,7 +9589,9 @@ dependencies = [
 name = "splicy"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "sex-app",
+ "sex-font",
  "sex-media",
  "sex-office",
  "sex-pdx",
@@ -9568,8 +9625,10 @@ dependencies = [
  "gridcraft-engine",
  "quick-xml 0.41.0",
  "serde_json",
+ "sex-font",
  "sex-office",
  "sex-std",
+ "sex-theme",
  "zip 3.0.0",
 ]
 
@@ -10359,6 +10418,7 @@ dependencies = [
 name = "tether-bridge"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "tether-proto",
 ]
 
@@ -11486,6 +11546,7 @@ dependencies = [
  "egui",
  "png 0.18.1",
  "sex-egui",
+ "sex-font",
  "sex-std",
  "soma-core",
  "spindle-shell",
@@ -11566,6 +11627,8 @@ dependencies = [
  "hayro",
  "lopdf",
  "miniz_oxide 0.9.1",
+ "p256",
+ "sha2 0.10.9",
 ]
 
 [[package]]

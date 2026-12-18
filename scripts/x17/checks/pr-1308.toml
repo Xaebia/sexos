@@ -1,0 +1,34 @@
+# PR 1308: Kaleidoscope slice 3 — unify html_text entities & cp1252 onto sex-html::entities.
+# Opens real pages in Kaleidoscope and verifies clean render and zero crashes.
+name = "pr-1308"
+about = "Kaleidoscope slice 3 (html_text entities -> sex-html): open real pages, no crashes"
+proof = "P3"
+
+[[step]]
+send = "run kaleidoscope https://example.com/"
+wait = 15
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']
+
+[[step]]
+shot = "pr-1308-example.png"
+
+[[step]]
+send = "run kaleidoscope https://en.wikipedia.org/wiki/Main_Page"
+wait = 20
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']
+
+[[step]]
+shot = "pr-1308-wikipedia.png"
+
+[[step]]
+send = "run kaleidoscope https://info.cern.ch/"
+wait = 15
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']
+
+[[step]]
+shot = "pr-1308-cern.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']
