@@ -9,7 +9,7 @@
 //! register logic is `sex-gpu-intel`, host-tested against simulated registers.
 
 use sex_gpu_intel::regs::{self, PORTS};
-use sex_gpu_intel::{aux, backlight, dpll, hotplug, modeset, readout, refresh, timing, watermarks, Mmio};
+use sex_gpu_intel::{aux, backlight, dpll, hotplug, modeset, mst, readout, refresh, timing, watermarks, Mmio};
 use sex_gpu_intel::timing::Timing;
 use sex_pdx::{display_frames as df, memory_region as m};
 
@@ -211,10 +211,11 @@ struct SecondaryPipe {
     cursor: Option<Cursor>,
 }
 
-/// Hotplug change observed on an external port (Type-C DP-alt, Thunderbolt, or combo DP/HDMI).
+/// Hotplug change observed on an external port (Type-C DP-alt, Thunderbolt, DP-MST, or combo DP/HDMI).
 #[derive(Clone, Copy)]
 pub struct HotplugEvent {
     pub port: u32,
+    pub mst_sink_port: Option<u8>,
     pub plugged: bool,
     pub width: u32,
     pub height: u32,
@@ -223,6 +224,7 @@ pub struct HotplugEvent {
 }
 
 static mut PORT_MASK: u32 = 0;
+static mut MST_MACHINES: [Option<mst::MstPortStateMachine>; 8] = [None, None, None, None, None, None, None, None];
 
 pub struct Intel {
     bar: Bar,
@@ -854,7 +856,7 @@ impl Intel {
     }
 }
 
-/// Polls Intel South Display + North DE Type-C/Thunderbolt HPD bits for external monitors.
+/// Polls Intel South Display + North DE Type-C/Thunderbolt HPD bits & DP-MST CSN for external monitors.
 pub fn poll_hotplug() -> [Option<HotplugEvent>; 4] {
     let mut events = [None; 4];
     let Ok(id) = sex_pdx::device_identity(df::INTEL_SLOT) else { return events };
@@ -865,9 +867,37 @@ pub fn poll_hotplug() -> [Option<HotplugEvent>; 4] {
     let north = bar.read(regs::DE_HPD_ISR);
     let old_mask = unsafe { PORT_MASK };
     let (arrived, left) = hotplug::diff(old_mask, new_mask);
+    let mut idx = 0usize;
+
+    // Poll downstream MST CONNECTION_STATUS_NOTIFY on already-active MST hubs.
+    let machines = unsafe { &mut *core::ptr::addr_of_mut!(MST_MACHINES) };
+    for (i, &port) in PORTS.iter().enumerate() {
+        if port == 0 || (new_mask & (1 << i)) == 0 || (arrived & (1 << i)) != 0 { continue; }
+        let Some(sm) = machines[i].as_mut() else { continue };
+        if sm.mode != mst::PortMode::Mst { continue; }
+        if let Ok(Some(csn)) = mst::poll_connection_status_notify(&mut bar, port) {
+            if !csn.ddps {
+                let _ = sm.on_sink_unplug(&mut bar, csn.port_number);
+                sex_pdx::serial_record!("[display.intel.mst.csn] port={} sink_port={} plugged=0 active_streams={} used_slots={}",
+                    regs::port_name(port), csn.port_number, sm.vcpi.active_count(), sm.vcpi.used_slots());
+                if idx < events.len() {
+                    events[idx] = Some(HotplugEvent {
+                        port,
+                        mst_sink_port: Some(csn.port_number),
+                        plugged: false,
+                        width: 0,
+                        height: 0,
+                        refresh_mhz: 60_000,
+                        is_tbt: regs::is_type_c(port) && (north & regs::tbt_hotplug_bit(port)) != 0,
+                    });
+                    idx += 1;
+                }
+            }
+        }
+    }
+
     if arrived | left == 0 { return events; }
     unsafe { PORT_MASK = new_mask; }
-    let mut idx = 0usize;
     for (i, &port) in PORTS.iter().enumerate() {
         if port == 0 || ((arrived | left) & (1 << i)) == 0 { continue; }
         let plugged = arrived & (1 << i) != 0;
@@ -875,6 +905,48 @@ pub fn poll_hotplug() -> [Option<HotplugEvent>; 4] {
         let is_tbt = regs::is_type_c(port) && (north & regs::tbt_hotplug_bit(port)) != 0;
         let (mut width, mut height, mut refresh_mhz) = (1920u32, 1080u32, 60_000u32);
         if plugged {
+            let sm = machines[i].get_or_insert_with(|| mst::MstPortStateMachine::new(port));
+            let mst_sinks = sm.on_plug(&mut bar, 540_000, 4, &[1, 2, 3], 148_500).unwrap_or(0);
+            if sm.mode == mst::PortMode::Mst && mst_sinks > 0 {
+                sex_pdx::serial_record!("[display.intel.mst] port={} mst=1 sinks={} used_slots={} orphaned={}",
+                    regs::port_name(port), mst_sinks, sm.vcpi.used_slots(), sm.orphaned_pipes());
+                let mut entries = [mst::VcpiEntry::EMPTY; mst::MAX_MST_STREAMS];
+                let mut ec = 0usize;
+                for e in sm.vcpi.entries() {
+                    if ec < entries.len() { entries[ec] = *e; ec += 1; }
+                }
+                for entry in entries[..ec].iter() {
+                    let mut edid = [0u8; 256];
+                    let mut seq = 0u8;
+                    let (mut sw, mut sh, mut srefresh) = (1920u32, 1080u32, 60_000u32);
+                    if let Ok(len) = mst::remote_i2c_read_edid(&mut bar, port, entry.rad, entry.port_number, &mut edid, &mut seq) {
+                        let mut timings = [Timing { clock_khz: 0, h: [0; 4], v: [0; 4], flags: 0 }; 4];
+                        if timing::edid_timings(&edid[..len], &mut timings) > 0 && timings[0].h[0] > 0 && timings[0].v[0] > 0 {
+                            sw = timings[0].h[0] as u32;
+                            sh = timings[0].v[0] as u32;
+                            srefresh = timings[0].refresh_mhz().max(60_000);
+                        }
+                        if TAKEOVER {
+                            if let Some(intel) = unsafe { (*core::ptr::addr_of_mut!(crate::INTEL)).as_mut() } {
+                                let _ = intel.attach_secondary(port, &edid[..len], is_tbt);
+                            }
+                        }
+                    }
+                    if idx < events.len() {
+                        events[idx] = Some(HotplugEvent {
+                            port,
+                            mst_sink_port: Some(entry.port_number),
+                            plugged: true,
+                            width: sw,
+                            height: sh,
+                            refresh_mhz: srefresh,
+                            is_tbt,
+                        });
+                        idx += 1;
+                    }
+                }
+                continue;
+            }
             let mut edid = [0u8; 256];
             if let Ok(len) = aux::read_edid(&mut bar, port, &mut edid) {
                 let mut timings = [Timing { clock_khz: 0, h: [0; 4], v: [0; 4], flags: 0 }; 4];
@@ -889,14 +961,50 @@ pub fn poll_hotplug() -> [Option<HotplugEvent>; 4] {
                     }
                 }
             }
-        } else if let Some(intel) = unsafe { (*core::ptr::addr_of_mut!(crate::INTEL)).as_mut() } {
-            intel.detach_secondary(port);
-        }
-        sex_pdx::serial_record!("[display.intel.hotplug] port={} tc={} tbt={} plugged={} width={} height={} refresh_mhz={}",
-            regs::port_name(port), is_tc as u8, is_tbt as u8, plugged as u8, width, height, refresh_mhz);
-        if idx < events.len() {
-            events[idx] = Some(HotplugEvent { port, plugged, width, height, refresh_mhz, is_tbt });
-            idx += 1;
+            sex_pdx::serial_record!("[display.intel.hotplug] port={} tc={} tbt={} plugged=1 width={} height={} refresh_mhz={}",
+                regs::port_name(port), is_tc as u8, is_tbt as u8, width, height, refresh_mhz);
+            if idx < events.len() {
+                events[idx] = Some(HotplugEvent { port, mst_sink_port: None, plugged: true, width, height, refresh_mhz, is_tbt });
+                idx += 1;
+            }
+        } else {
+            if let Some(sm) = machines[i].as_mut() {
+                if sm.mode == mst::PortMode::Mst {
+                    let mut entries = [mst::VcpiEntry::EMPTY; mst::MAX_MST_STREAMS];
+                    let mut ec = 0usize;
+                    for e in sm.vcpi.entries() {
+                        if ec < entries.len() { entries[ec] = *e; ec += 1; }
+                    }
+                    sm.on_unplug(&mut bar);
+                    sex_pdx::serial_record!("[display.intel.mst.off] port={} freed_streams={} used_slots={} orphaned={}",
+                        regs::port_name(port), ec, sm.vcpi.used_slots(), sm.orphaned_pipes());
+                    for entry in entries[..ec].iter() {
+                        if idx < events.len() {
+                            events[idx] = Some(HotplugEvent {
+                                port,
+                                mst_sink_port: Some(entry.port_number),
+                                plugged: false,
+                                width: 0,
+                                height: 0,
+                                refresh_mhz: 60_000,
+                                is_tbt,
+                            });
+                            idx += 1;
+                        }
+                    }
+                } else {
+                    sm.on_unplug(&mut bar);
+                }
+            }
+            if let Some(intel) = unsafe { (*core::ptr::addr_of_mut!(crate::INTEL)).as_mut() } {
+                intel.detach_secondary(port);
+            }
+            sex_pdx::serial_record!("[display.intel.hotplug] port={} tc={} tbt={} plugged=0 width=0 height=0 refresh_mhz=60000",
+                regs::port_name(port), is_tc as u8, is_tbt as u8);
+            if idx < events.len() {
+                events[idx] = Some(HotplugEvent { port, mst_sink_port: None, plugged: false, width, height, refresh_mhz, is_tbt });
+                idx += 1;
+            }
         }
     }
     events
@@ -935,6 +1043,34 @@ pub fn backlight_set_percent(pct: u32) -> Option<u32> {
 }
 
 static mut BEFORE_SLEEP: Option<backlight::Backlight> = None;
+static mut BEFORE_PARK: Option<backlight::Backlight> = None;
+static mut EDP_PARKED: bool = false;
+
+/// Lid-closed docked mode: cleanly park eDP (backlight off + DPCD D3) without touching
+/// any active external display pipe, or immediately restore eDP on lid open / external unplug.
+pub fn park_edp(park: bool) -> bool {
+    let was_parked = unsafe { EDP_PARKED };
+    if park == was_parked { return true; }
+    let Ok(id) = sex_pdx::device_identity(df::INTEL_SLOT) else { return false };
+    if !sex_gpu_intel::supported(id.vendor, id.product) { return false; }
+    let Ok(view) = sex_pdx::memory_region_full_view(df::INTEL_SLOT, m::QUERY_VIEW | m::READ | m::WRITE) else { return false };
+    let mut bar = Bar { va: view.virtual_address, len: view.length };
+    let edp = (0..regs::PIPES).map(|p| readout::read_pipe(&mut bar, p))
+        .any(|r| r.enabled && r.port == Some(0) && r.mode_select == regs::FUNC_MODE_DP_SST);
+    let saved = unsafe { &mut *core::ptr::addr_of_mut!(BEFORE_PARK) };
+    let panel = if park {
+        *saved = backlight::sleep(&mut bar);
+        edp && aux::dpcd_write(&mut bar, 0, aux::dpcd::SET_POWER, &[2]).is_ok()
+    } else {
+        let ok = edp && aux::dpcd_write(&mut bar, 0, aux::dpcd::SET_POWER, &[1]).is_ok();
+        if let Some(b) = saved.take() { backlight::wake(&mut bar, b); }
+        ok
+    };
+    unsafe { EDP_PARKED = park; }
+    sex_pdx::serial_record!("[display.intel.dock] parked={} edp={} panel_power={} external_preserved=1",
+        park as u8, edp as u8, panel as u8);
+    true
+}
 
 /// The machine is going to sleep (true) or woke: the eDP panel's backlight goes off
 /// and the panel to DPCD D3 (eDP 1.4 SET_POWER, 0x600), and back. False when no

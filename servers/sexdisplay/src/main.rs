@@ -213,20 +213,43 @@ unsafe fn topology_rescue_windows() {
     }
 }
 
+unsafe fn topology_ensure_primary() {
+    if TOPOLOGY.get(0).is_some() { return; }
+    let w = FB_W.max(1);
+    let h = FB_H.max(1);
+    let scale = monitors::ScalePct::from_pct_nearest(chrome_metrics().scale().max(1) as u16 * 100);
+    let hz_val = (*core::ptr::addr_of!(PACER)).refresh_hz().max(60) as u16;
+    let hz = monitors::RefreshRate::from_hz_nearest(hz_val);
+    let _ = TOPOLOGY.connect(0, w, h, scale, hz, None);
+    (*core::ptr::addr_of_mut!(MULTI_PACER)).configure(0, hz_val as u32 * 1000);
+}
+
 unsafe fn topology_apply_intel(ev: intel::HotplugEvent) -> bool {
-    let id = 0x100u32 + ev.port;
+    let id = if let Some(sink) = ev.mst_sink_port {
+        0x100u32 + (sink as u32) * 16 + ev.port
+    } else {
+        0x100u32 + ev.port
+    };
     if ev.plugged {
+        topology_ensure_primary();
         let hz = monitors::RefreshRate::from_hz_nearest((ev.refresh_mhz / 1000) as u16);
         let ok = TOPOLOGY.connect(id, ev.width, ev.height, monitors::ScalePct::S100, hz, None).is_ok();
+        if ok {
+            (*core::ptr::addr_of_mut!(MULTI_PACER)).configure(id, ev.refresh_mhz);
+        }
         let vb = TOPOLOGY.virtual_bounds();
-        sex_pdx::serial_record!("[display.monitors.connect] src=intel id={:#x} tbt={} count={} virtual={}x{} ok={}",
-            id, ev.is_tbt as u8, TOPOLOGY.count(), vb.w, vb.h, ok as u8);
+        sex_pdx::serial_record!("[display.monitors.connect] src=intel id={:#x} mst={} tbt={} count={} virtual={}x{} refresh_mhz={} ok={}",
+            id, ev.mst_sink_port.is_some() as u8, ev.is_tbt as u8, TOPOLOGY.active_count(), vb.w, vb.h, ev.refresh_mhz, ok as u8);
         ok
     } else if TOPOLOGY.disconnect(id).is_ok() {
+        (*core::ptr::addr_of_mut!(MULTI_PACER)).remove(id);
+        if !TOPOLOGY.is_internal_parked() {
+            let _ = intel::park_edp(false);
+        }
         topology_rescue_windows();
         let vb = TOPOLOGY.virtual_bounds();
-        sex_pdx::serial_record!("[display.monitors.disconnect] src=intel id={:#x} tbt={} count={} virtual={}x{}",
-            id, ev.is_tbt as u8, TOPOLOGY.count(), vb.w, vb.h);
+        sex_pdx::serial_record!("[display.monitors.disconnect] src=intel id={:#x} mst={} tbt={} count={} virtual={}x{}",
+            id, ev.mst_sink_port.is_some() as u8, ev.is_tbt as u8, TOPOLOGY.active_count(), vb.w, vb.h);
         true
     } else {
         false
@@ -234,19 +257,31 @@ unsafe fn topology_apply_intel(ev: intel::HotplugEvent) -> bool {
 }
 
 unsafe fn topology_apply_amd(ev: amd::HotplugEvent) -> bool {
-    let id = 0x200u32 + ev.index as u32;
+    let id = if let Some(sink) = ev.mst_sink_port {
+        0x200u32 + (sink as u32) * 16 + ev.index as u32
+    } else {
+        0x200u32 + ev.index as u32
+    };
     if ev.plugged {
+        topology_ensure_primary();
         let hz = monitors::RefreshRate::from_hz_nearest((ev.refresh_mhz / 1000) as u16);
         let ok = TOPOLOGY.connect(id, ev.width, ev.height, monitors::ScalePct::S100, hz, None).is_ok();
+        if ok {
+            (*core::ptr::addr_of_mut!(MULTI_PACER)).configure(id, ev.refresh_mhz);
+        }
         let vb = TOPOLOGY.virtual_bounds();
-        sex_pdx::serial_record!("[display.monitors.connect] src=amd id={:#x} usb_c={} count={} virtual={}x{} ok={}",
-            id, ev.usb_c as u8, TOPOLOGY.count(), vb.w, vb.h, ok as u8);
+        sex_pdx::serial_record!("[display.monitors.connect] src=amd id={:#x} mst={} usb_c={} count={} virtual={}x{} refresh_mhz={} ok={}",
+            id, ev.mst_sink_port.is_some() as u8, ev.usb_c as u8, TOPOLOGY.active_count(), vb.w, vb.h, ev.refresh_mhz, ok as u8);
         ok
     } else if TOPOLOGY.disconnect(id).is_ok() {
+        (*core::ptr::addr_of_mut!(MULTI_PACER)).remove(id);
+        if !TOPOLOGY.is_internal_parked() {
+            let _ = amd::park_edp(false);
+        }
         topology_rescue_windows();
         let vb = TOPOLOGY.virtual_bounds();
-        sex_pdx::serial_record!("[display.monitors.disconnect] src=amd id={:#x} count={} virtual={}x{}",
-            id, TOPOLOGY.count(), vb.w, vb.h);
+        sex_pdx::serial_record!("[display.monitors.disconnect] src=amd id={:#x} mst={} count={} virtual={}x{}",
+            id, ev.mst_sink_port.is_some() as u8, TOPOLOGY.active_count(), vb.w, vb.h);
         true
     } else {
         false
@@ -267,14 +302,14 @@ unsafe fn topology_pointer_coords(x: i32, y: i32) -> (i32, i32, u32, usize, usiz
 }
 
 unsafe fn topology_secondary_mirror() -> bool {
-    TOPOLOGY.iter().any(|m| m.id != 0 && m.placement.is_some_and(|p| p.arrangement == monitors::Arrangement::Mirror))
+    TOPOLOGY.active_iter().any(|m| m.id != 0 && m.placement.is_some_and(|p| p.arrangement == monitors::Arrangement::Mirror))
 }
 
-unsafe fn topology_secondary_origin() -> (i32, i32) {
-    TOPOLOGY.iter()
+unsafe fn topology_secondary_target_info() -> (u32, i32, i32) {
+    TOPOLOGY.active_iter()
         .find(|m| m.id != 0)
-        .map(|m| { let r = m.logical_rect(); (r.x, r.y) })
-        .unwrap_or((FB_W as i32, 0))
+        .map(|m| { let r = m.logical_rect(); (m.id, r.x, r.y) })
+        .unwrap_or((0x100, FB_W as i32, 0))
 }
 mod screen_capture;
 mod recording_capture;
@@ -329,6 +364,8 @@ static mut FOCUSED_SURFACE_ID: u64 = 0;
 static mut MOTION: sex_pdx::window_motion::Motion<32> = sex_pdx::window_motion::Motion::new();
 /// Animation frames at 60 Hz (pacing.rs).
 static mut PACER: pacing::Pacer = pacing::Pacer::new();
+/// Independent per-output vblank pacer for mixed-refresh external displays.
+static mut MULTI_PACER: pacing::MultiOutputPacer = pacing::MultiOutputPacer::new();
 /// Frame times for the Super+Shift+F HUD and the periodic serial summary.
 static mut FRAME_METER: pacing::FrameMeter = pacing::FrameMeter::new();
 /// Draws moving windows at their tweened geometry in this frame's scene.
@@ -3911,7 +3948,8 @@ fn hw_cursor(x: usize, y: usize, scale: usize) -> bool {
 }
 
 /// Render and flip the extended-mode secondary output buffer when a hardware secondary pipe is active.
-unsafe fn render_secondary_output(bar: &SilkBar) {
+/// Respects each external monitor's independent vblank pacing interval in `MULTI_PACER`.
+unsafe fn render_secondary_output(bar: &SilkBar, now: u64) {
     let target = if let Some(gpu) = (*core::ptr::addr_of!(AMD)).as_ref() {
         gpu.secondary_target().filter(|t| !t.4)
     } else if let Some(gpu) = (*core::ptr::addr_of!(INTEL)).as_ref() {
@@ -3923,7 +3961,11 @@ unsafe fn render_secondary_output(bar: &SilkBar) {
     if sec_fb.is_null() || sec_w == 0 || sec_h == 0 || sec_w > MAX_FB_W || sec_h > MAX_FB_H || sec_pitch < sec_w {
         return;
     }
-    let (ox, oy) = topology_secondary_origin();
+    let (sec_id, ox, oy) = topology_secondary_target_info();
+    let mp = &mut *core::ptr::addr_of_mut!(MULTI_PACER);
+    if mp.refresh_hz(sec_id).is_some() && !mp.due(sec_id, now) {
+        return;
+    }
     let Some(lease) = SceneLease::capture_at(sec_w, sec_h, bar, ox, oy) else { return };
     let scene = lease.view();
     static mut SEC_STAGE: [u32; MAX_FB_W] = [0; MAX_FB_W];
@@ -3967,6 +4009,7 @@ unsafe fn render_secondary_output(bar: &SilkBar) {
     } else if let Some(gpu) = (*core::ptr::addr_of_mut!(INTEL)).as_mut() {
         gpu.present_secondary();
     }
+    let _ = (*core::ptr::addr_of_mut!(MULTI_PACER)).presented(sec_id, now);
 }
 /// The cursor plane's scale while the last frame showed the pointer on it, else 0.
 /// A pointer move then goes straight to the plane as it arrives, so the cursor
@@ -7151,13 +7194,15 @@ pub extern "C" fn _start() -> ! {
                             TOPOLOGY.set_arrangement(id, a, anchor, align_offset).is_ok()
                         } else if kind == 5 {
                             TOPOLOGY.set_primary(id).is_ok()
+                        } else if kind == 6 {
+                            TOPOLOGY.get(id).is_some()
                         } else {
                             false
                         };
                         let scale_ok = if scale_pct >= 100 {
                             TOPOLOGY.set_scale(id, monitors::ScalePct::from_pct_nearest(scale_pct)).is_ok()
                         } else { true };
-                        if res || scale_ok {
+                        if res && scale_ok {
                             let is_mirror = topology_secondary_mirror();
                             if let Some(gpu) = (*core::ptr::addr_of_mut!(INTEL)).as_mut() {
                                 gpu.set_secondary_mirror(is_mirror);
@@ -7178,19 +7223,46 @@ pub extern "C" fn _start() -> ! {
                     // OP_MONITOR_QUERY: returns packed (count<<48)|(virtual_w<<16)|virtual_h.
                     let packed = unsafe {
                         let vb = TOPOLOGY.virtual_bounds();
-                        for m in TOPOLOGY.iter() {
+                        for m in TOPOLOGY.active_iter() {
                             let r = m.logical_rect();
-                            sex_pdx::serial_record!("[display.monitors.item] id={:#x} primary={} pos={},{} size={}x{} scale={}",
-                                m.id, m.primary as u8, r.x, r.y, r.w, r.h, m.scale.as_pct());
+                            sex_pdx::serial_record!("[display.monitors.item] id={:#x} primary={} pos={},{} size={}x{} scale={} refresh_hz={}",
+                                m.id, m.primary as u8, r.x, r.y, r.w, r.h, m.scale.as_pct(), m.refresh.hz());
                         }
                         sex_pdx::display_monitors::MonitorSummary {
-                            count: TOPOLOGY.count() as u16,
+                            count: TOPOLOGY.active_count() as u16,
                             virtual_w: vb.w as u16,
                             virtual_h: vb.h as u16,
                         }
                         .pack()
                     };
                     let _ = sex_pdx::pdx_reply(msg.caller_pd, packed);
+                }
+                sex_pdx::display_monitors::OP_LID_STATE => {
+                    let allowed = msg.caller_pd == sex_pdx::uiir::SHELL_PD
+                        || app_catalog::is_spindle(msg.caller_pd)
+                        || app_catalog::by_target(msg.caller_pd)
+                            .is_some_and(|r| r.app == app_catalog::App::Program);
+                    if !allowed {
+                        let _ = sex_pdx::pdx_reply(msg.caller_pd, 0);
+                        continue;
+                    }
+                    let lid_open = msg.arg0 != 0;
+                    let docked = unsafe {
+                        if !lid_open && TOPOLOGY.has_external() {
+                            topology_ensure_primary();
+                        }
+                        let docked = TOPOLOGY.set_lid_closed(!lid_open);
+                        let _ = intel::park_edp(docked);
+                        let _ = amd::park_edp(docked);
+                        topology_rescue_windows();
+                        CURSOR_UNDER_VALID = false;
+                        needs_surface_redraw = true;
+                        needs_full_redraw = true;
+                        sex_pdx::serial_record!("[display.dock.lid] lid_open={} docked={} active_monitors={}",
+                            lid_open as u8, docked as u8, TOPOLOGY.active_count());
+                        docked
+                    };
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, if docked { 1 } else { 0 });
                 }
                 // The Shell's old window snapshot (OP_DISPLAY_SET_SNAPSHOT), still sent on every
                 // key and focus change: Display places windows from surface messages, so it is
@@ -7369,7 +7441,7 @@ pub extern "C" fn _start() -> ! {
         // The service performs no intake during prepare/publish/receipt handling.
         pending_paint.complete(published.is_some());
         if published.is_some() {
-            unsafe { render_secondary_output(&bar); }
+            unsafe { render_secondary_output(&bar, now); }
         }
         if published.is_some() && first_paint_wait.take().is_some() {
             let (mode, _) = sex_pdx::desktop_look::theme();
@@ -7467,6 +7539,11 @@ pub extern "C" fn _start() -> ! {
             };
             if animating {
                 want_wake(pacer.wait(post_now).clamp(1, 8));
+                if let Some(ext_wait) = unsafe { (*core::ptr::addr_of!(MULTI_PACER)).next_wake_ms(post_now) } {
+                    if ext_wait > 0 {
+                        want_wake(ext_wait.clamp(1, 16));
+                    }
+                }
             }
             if unsafe { (*core::ptr::addr_of!(SILKBAR_ANIM)).is_lingering() } {
                 want_wake(8);

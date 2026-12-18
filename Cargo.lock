@@ -10080,6 +10080,7 @@ dependencies = [
 name = "sex-gpu-amd"
 version = "0.1.0"
 dependencies = [
+ "harness",
  "sex-kms",
 ]
 

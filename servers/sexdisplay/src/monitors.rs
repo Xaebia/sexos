@@ -171,6 +171,8 @@ pub enum RefreshRate {
     Hz60 = 60,
     /// 120 Hz (~8.33 ms/frame).
     Hz120 = 120,
+    /// 144 Hz (~6.94 ms/frame).
+    Hz144 = 144,
     /// 165 Hz (~6.06 ms/frame).
     Hz165 = 165,
     /// 240 Hz (~4.17 ms/frame).
@@ -181,9 +183,10 @@ pub enum RefreshRate {
 
 impl RefreshRate {
     /// All supported refresh rate presets in ascending order.
-    pub const ALL: [RefreshRate; 5] = [
+    pub const ALL: [RefreshRate; 6] = [
         RefreshRate::Hz60,
         RefreshRate::Hz120,
+        RefreshRate::Hz144,
         RefreshRate::Hz165,
         RefreshRate::Hz240,
         RefreshRate::Hz360,
@@ -213,6 +216,7 @@ impl RefreshRate {
         match hz {
             60 => Some(Self::Hz60),
             120 => Some(Self::Hz120),
+            144 => Some(Self::Hz144),
             165 => Some(Self::Hz165),
             240 => Some(Self::Hz240),
             360 => Some(Self::Hz360),
@@ -225,8 +229,10 @@ impl RefreshRate {
     pub const fn from_hz_nearest(hz: u16) -> Self {
         if hz < 90 {
             Self::Hz60
-        } else if hz < 143 {
+        } else if hz < 132 {
             Self::Hz120
+        } else if hz < 155 {
+            Self::Hz144
         } else if hz < 203 {
             Self::Hz165
         } else if hz < 300 {
@@ -436,6 +442,7 @@ pub struct Monitor {
     pub logical_x: i32,
     pub logical_y: i32,
     pub primary: bool,
+    pub parked: bool,
     pub placement: Option<RelativePlacement>,
 }
 
@@ -546,6 +553,8 @@ pub struct MonitorTopology {
     slots: [Option<Monitor>; MAX_MONITORS],
     count: usize,
     primary_id: Option<MonitorId>,
+    lid_closed: bool,
+    saved_internal_primary: bool,
 }
 
 impl Default for MonitorTopology {
@@ -562,6 +571,8 @@ impl MonitorTopology {
             slots: [None; MAX_MONITORS],
             count: 0,
             primary_id: None,
+            lid_closed: false,
+            saved_internal_primary: false,
         }
     }
 
@@ -606,6 +617,31 @@ impl MonitorTopology {
     /// Iterates over all connected monitors in slot order.
     pub fn iter(&self) -> impl Iterator<Item = &Monitor> {
         self.slots.iter().filter_map(|s| s.as_ref())
+    }
+
+    /// Iterates over all active (non-parked) connected monitors in slot order.
+    pub fn active_iter(&self) -> impl Iterator<Item = &Monitor> {
+        self.slots.iter().filter_map(|s| s.as_ref()).filter(|m| !m.parked)
+    }
+
+    /// Number of currently active (non-parked) monitors.
+    pub fn active_count(&self) -> usize {
+        self.active_iter().count()
+    }
+
+    /// True if at least one external monitor (`id != 0`) is connected.
+    pub fn has_external(&self) -> bool {
+        self.iter().any(|m| m.id != 0)
+    }
+
+    /// True if internal eDP (`id == 0`) is currently parked in lid-closed docked mode.
+    pub fn is_internal_parked(&self) -> bool {
+        self.get(0).is_some_and(|m| m.parked)
+    }
+
+    /// True if the internal lid is currently closed.
+    pub const fn is_lid_closed(&self) -> bool {
+        self.lid_closed
     }
 
     fn slot_index(&self, id: MonitorId) -> Option<usize> {
@@ -682,6 +718,7 @@ impl MonitorTopology {
             logical_x: 0,
             logical_y: 0,
             primary: is_first,
+            parked: false,
             placement: resolved_placement,
         });
         self.count += 1;
@@ -689,7 +726,12 @@ impl MonitorTopology {
             self.primary_id = Some(id);
         }
 
-        self.normalize();
+        // If lid was already closed and an external monitor just connected, enter docked mode.
+        if self.lid_closed && id != 0 && self.get(0).is_some_and(|m| !m.parked) {
+            self.apply_docked_park(true);
+        } else {
+            self.normalize();
+        }
         Ok(())
     }
 
@@ -746,7 +788,12 @@ impl MonitorTopology {
             i += 1;
         }
 
-        self.normalize();
+        // If the last external monitor unplugged while eDP was parked, restore eDP immediately.
+        if id != 0 && !self.has_external() && self.is_internal_parked() {
+            self.apply_docked_park(false);
+        } else {
+            self.normalize();
+        }
         Ok(DisconnectEvent {
             removed_id: id,
             primary_changed,
@@ -844,8 +891,12 @@ impl MonitorTopology {
             return;
         }
 
-        // Ensure a valid primary monitor exists.
-        let primary_slot = match self.primary_id.and_then(|pid| self.slot_index(pid)) {
+        // Ensure a valid active (non-parked) primary monitor exists.
+        let primary_slot = match self
+            .primary_id
+            .and_then(|pid| self.slot_index(pid))
+            .filter(|&s| self.slots[s].is_some_and(|m| !m.parked))
+        {
             Some(s) => s,
             None => {
                 let mut best_slot = 0usize;
@@ -854,7 +905,7 @@ impl MonitorTopology {
                 let mut i = 0;
                 while i < MAX_MONITORS {
                     if let Some(m) = self.slots[i] {
-                        if !found || m.id < best_id {
+                        if !m.parked && (!found || m.id < best_id) {
                             best_id = m.id;
                             best_slot = i;
                             found = true;
@@ -875,6 +926,13 @@ impl MonitorTopology {
         };
 
         let mut placed = [false; MAX_MONITORS];
+        let mut i = 0;
+        while i < MAX_MONITORS {
+            if self.slots[i].is_some_and(|m| m.parked) {
+                placed[i] = true;
+            }
+            i += 1;
+        }
 
         // Step 1: Place primary at provisional (0, 0).
         if let Some(ref mut pm) = self.slots[primary_slot] {
@@ -999,27 +1057,31 @@ impl MonitorTopology {
             placed[slot] = true;
         }
 
-        // Step 4: Shift all monitors so global min_x == 0 and min_y == 0.
+        // Step 4: Shift all active monitors so global min_x == 0 and min_y == 0.
         let mut min_x = i32::MAX;
         let mut min_y = i32::MAX;
         let mut i = 0;
         while i < MAX_MONITORS {
             if let Some(m) = self.slots[i] {
-                if m.logical_x < min_x {
-                    min_x = m.logical_x;
-                }
-                if m.logical_y < min_y {
-                    min_y = m.logical_y;
+                if !m.parked {
+                    if m.logical_x < min_x {
+                        min_x = m.logical_x;
+                    }
+                    if m.logical_y < min_y {
+                        min_y = m.logical_y;
+                    }
                 }
             }
             i += 1;
         }
-        if min_x != 0 || min_y != 0 {
+        if min_x != i32::MAX && (min_x != 0 || min_y != 0) {
             let mut i = 0;
             while i < MAX_MONITORS {
                 if let Some(ref mut m) = self.slots[i] {
-                    m.logical_x = m.logical_x.saturating_sub(min_x);
-                    m.logical_y = m.logical_y.saturating_sub(min_y);
+                    if !m.parked {
+                        m.logical_x = m.logical_x.saturating_sub(min_x);
+                        m.logical_y = m.logical_y.saturating_sub(min_y);
+                    }
                 }
                 i += 1;
             }
@@ -1107,7 +1169,7 @@ impl MonitorTopology {
         (x, y)
     }
 
-    /// Bounding rectangle covering the union of all connected monitors in logical units.
+    /// Bounding rectangle covering the union of all active (non-parked) monitors in logical units.
     pub fn virtual_bounds(&self) -> LogicalRect {
         if self.count == 0 {
             return LogicalRect::default();
@@ -1119,21 +1181,26 @@ impl MonitorTopology {
         let mut i = 0;
         while i < MAX_MONITORS {
             if let Some(m) = self.slots[i] {
-                let r = m.logical_rect();
-                if r.x < min_x {
-                    min_x = r.x;
-                }
-                if r.y < min_y {
-                    min_y = r.y;
-                }
-                if r.right() > max_x {
-                    max_x = r.right();
-                }
-                if r.bottom() > max_y {
-                    max_y = r.bottom();
+                if !m.parked {
+                    let r = m.logical_rect();
+                    if r.x < min_x {
+                        min_x = r.x;
+                    }
+                    if r.y < min_y {
+                        min_y = r.y;
+                    }
+                    if r.right() > max_x {
+                        max_x = r.right();
+                    }
+                    if r.bottom() > max_y {
+                        max_y = r.bottom();
+                    }
                 }
             }
             i += 1;
+        }
+        if min_x == i32::MAX {
+            return LogicalRect::default();
         }
         LogicalRect::new(
             min_x,
@@ -1152,7 +1219,7 @@ impl MonitorTopology {
         let mut i = 0;
         while i < MAX_MONITORS {
             if let Some(m) = self.slots[i] {
-                if m.logical_rect().contains(x, y) {
+                if !m.parked && m.logical_rect().contains(x, y) {
                     let take = match best {
                         None => true,
                         Some((best_id, best_pri)) => {
@@ -1195,6 +1262,10 @@ impl MonitorTopology {
         let mut i = 0;
         while i < MAX_MONITORS {
             if let Some(m) = self.slots[i] {
+                if m.parked {
+                    i += 1;
+                    continue;
+                }
                 let r = m.logical_rect();
                 let d2 = r.dist_sq_to_point(x, y);
                 let better = !found
@@ -1229,12 +1300,16 @@ impl MonitorTopology {
             return rect;
         }
 
-        // First check if any monitor overlaps the window; pick max overlap area.
+        // First check if any active monitor overlaps the window; pick max overlap area.
         let mut target: Option<Monitor> = None;
         let mut best_area = 0u64;
         let mut i = 0;
         while i < MAX_MONITORS {
             if let Some(m) = self.slots[i] {
+                if m.parked {
+                    i += 1;
+                    continue;
+                }
                 let area = rect.intersection_area(&m.logical_rect());
                 if area > 0 {
                     let take = match target {
@@ -1264,6 +1339,10 @@ impl MonitorTopology {
                 let mut j = 0;
                 while j < MAX_MONITORS {
                     if let Some(m) = self.slots[j] {
+                        if m.parked {
+                            j += 1;
+                            continue;
+                        }
                         let d2 = m.logical_rect().dist_sq_to_point(cx, cy);
                         let take = match best_m {
                             None => true,
@@ -1323,6 +1402,113 @@ impl MonitorTopology {
             i += 1;
         }
         best
+    }
+
+    /// Updates lid open/closed state for Lid-Closed Docked Mode.
+    ///
+    /// - When `closed == true` AND at least one external monitor (`id != 0`) is connected,
+    ///   internal eDP (`id == 0`) is cleanly parked, an active external monitor becomes primary,
+    ///   and returns `true` (docked mode active — stay awake, do NOT sleep).
+    /// - When `closed == false`, internal eDP is immediately restored and returns `false`.
+    /// - When `closed == true` with NO external monitor, eDP is NOT parked and returns `false`
+    ///   so the caller may enter normal lid-close sleep.
+    pub fn set_lid_closed(&mut self, closed: bool) -> bool {
+        self.lid_closed = closed;
+        if closed && self.has_external() {
+            self.apply_docked_park(true);
+            true
+        } else {
+            self.apply_docked_park(false);
+            false
+        }
+    }
+
+    fn apply_docked_park(&mut self, park: bool) {
+        let Some(int_idx) = self.slot_index(0) else {
+            self.normalize();
+            return;
+        };
+        if park {
+            if !self.has_external() {
+                return;
+            }
+            if let Some(ref mut m) = self.slots[int_idx] {
+                if !m.parked {
+                    self.saved_internal_primary = m.primary;
+                }
+                m.parked = true;
+                m.primary = false;
+            }
+            // Promote lowest-ID active external monitor to primary while docked.
+            let mut ext_slot: Option<usize> = None;
+            let mut best_id = u32::MAX;
+            let mut i = 0;
+            while i < MAX_MONITORS {
+                if let Some(m) = self.slots[i] {
+                    if !m.parked && m.id != 0 && (ext_slot.is_none() || m.id < best_id) {
+                        best_id = m.id;
+                        ext_slot = Some(i);
+                    }
+                }
+                i += 1;
+            }
+            if let Some(es) = ext_slot {
+                if let Some(ref mut em) = self.slots[es] {
+                    em.primary = true;
+                    em.placement = None;
+                }
+                self.primary_id = Some(best_id);
+            }
+        } else {
+            let mut restore_primary = false;
+            if let Some(ref mut m) = self.slots[int_idx] {
+                if m.parked {
+                    m.parked = false;
+                    restore_primary = self.saved_internal_primary || !self.has_external();
+                }
+            }
+            if restore_primary {
+                let mut i = 0;
+                while i < MAX_MONITORS {
+                    if let Some(ref mut m) = self.slots[i] {
+                        if m.id == 0 {
+                            m.primary = true;
+                            m.placement = None;
+                        } else if m.primary {
+                            m.primary = false;
+                            m.placement = Some(RelativePlacement::new(Arrangement::RightOf, 0));
+                        }
+                    }
+                    i += 1;
+                }
+                self.primary_id = Some(0);
+            }
+        }
+        self.normalize();
+    }
+
+    /// Maps a global logical coordinate `(gx, gy)` to `(monitor_id, phys_x, phys_y)`
+    /// on the owning active monitor.
+    pub fn to_local_physical(&self, gx: i32, gy: i32) -> Option<(MonitorId, i32, i32)> {
+        let id = self.monitor_at(gx, gy)?;
+        let mon = self.get(id)?;
+        let (px, py) = mon.to_physical_point(gx, gy);
+        Some((id, px, py))
+    }
+
+    /// Advances a logical pointer `(cur_x, cur_y)` by `(dx, dy)` across active monitors
+    /// of mixed DPI/sizes, smoothly clamping along monitor seams without jumping or
+    /// getting trapped in concave dead corners.
+    pub fn step_pointer_across_seams(&self, cur_x: i32, cur_y: i32, dx: i32, dy: i32) -> (i32, i32) {
+        if self.active_count() == 0 {
+            return (0, 0);
+        }
+        let target_x = cur_x.saturating_add(dx);
+        let target_y = cur_y.saturating_add(dy);
+        if self.monitor_at(target_x, target_y).is_some() {
+            return (target_x, target_y);
+        }
+        self.clamp_pointer(target_x, target_y)
     }
 
     /// Lowest refresh rate among currently connected monitors.
@@ -1401,8 +1587,102 @@ mod tests {
             assert!(r.frame_interval_ns() >= r.frame_interval_us() as u64 * 1000);
         }
         assert_eq!(RefreshRate::from_hz(75), None);
-        assert_eq!(RefreshRate::from_hz_nearest(144), RefreshRate::Hz165);
+        assert_eq!(RefreshRate::from_hz(144), Some(RefreshRate::Hz144));
+        assert_eq!(RefreshRate::from_hz_nearest(144), RefreshRate::Hz144);
         assert_eq!(RefreshRate::from_hz_nearest(300), RefreshRate::Hz360);
+    }
+
+    #[test]
+    fn mixed_refresh_360_edp_with_4k60_and_1440p144_scaling_and_seams() {
+        // Case A: eDP 2560x1440 @ 360 Hz @ 150% + external 4K (3840x2160) @ 60 Hz @ 200%.
+        let mut topo = MonitorTopology::new();
+        topo.connect(0, 2560, 1440, ScalePct::S150, RefreshRate::Hz360, None).unwrap();
+        topo.connect(0x103, 3840, 2160, ScalePct::S200, RefreshRate::Hz60, None).unwrap();
+
+        let edp = topo.get(0).unwrap();
+        let ext = topo.get(0x103).unwrap();
+        // 2560/1.5 = 1707x960 logical; 3840/2.0 = 1920x1080 logical.
+        assert_eq!(edp.logical_rect(), LogicalRect::new(0, 0, 1707, 960));
+        assert_eq!(ext.logical_rect(), LogicalRect::new(1707, 0, 1920, 1080));
+        assert_eq!(edp.refresh, RefreshRate::Hz360);
+        assert_eq!(ext.refresh, RefreshRate::Hz60);
+
+        // Local physical mapping converts seamlessly across the DPI seam at x = 1707.
+        assert_eq!(topo.to_local_physical(1706, 500), Some((0, 2559, 750)));
+        assert_eq!(topo.to_local_physical(1707, 500), Some((0x103, 0, 1000)));
+        // Dragging from bottom-right of shorter eDP (1706, 959) rightwards crosses cleanly onto 4K60.
+        assert_eq!(topo.step_pointer_across_seams(1706, 959, 2, 0), (1708, 959));
+        // Dragging down into L-shaped dead corner below eDP (500, 970) slides cleanly along eDP bottom.
+        assert_eq!(topo.step_pointer_across_seams(500, 959, 0, 20), (500, 959));
+
+        // Case B: eDP 360 Hz @ 150% + external 1440p144 @ 100%.
+        topo.disconnect(0x103).unwrap();
+        topo.connect(0x104, 2560, 1440, ScalePct::S100, RefreshRate::Hz144, None).unwrap();
+        let ext2 = topo.get(0x104).unwrap();
+        assert_eq!(ext2.logical_rect(), LogicalRect::new(1707, 0, 2560, 1440));
+        assert_eq!(ext2.refresh, RefreshRate::Hz144);
+        assert_eq!(topo.to_local_physical(1707 + 100, 100), Some((0x104, 100, 100)));
+    }
+
+    #[test]
+    fn lid_closed_docked_mode_parks_and_restores_edp() {
+        let mut topo = MonitorTopology::new();
+        topo.connect(0, 1920, 1080, ScalePct::S100, RefreshRate::Hz360, None).unwrap();
+        // Rule 1: single monitor -> closing lid does NOT park eDP (machine should sleep).
+        assert!(!topo.set_lid_closed(true));
+        assert!(!topo.is_internal_parked());
+        assert_eq!(topo.active_count(), 1);
+        topo.set_lid_closed(false);
+
+        // Attach external 4K60 @ 200%, place window on eDP, then close lid -> docked mode.
+        topo.connect(0x103, 3840, 2160, ScalePct::S200, RefreshRate::Hz60, None).unwrap();
+        assert!(topo.set_lid_closed(true));
+        assert!(topo.is_internal_parked());
+        assert_eq!(topo.active_count(), 1);
+        assert_eq!(topo.primary_id(), Some(0x103));
+        assert_eq!(topo.virtual_bounds(), LogicalRect::new(0, 0, 1920, 1080));
+        let rescued = topo.rescue_window_rect(LogicalRect::new(100, 100, 400, 300));
+        assert!(topo.get(0x103).unwrap().logical_rect().contains(rescued.x, rescued.y));
+
+        // Open lid -> eDP restores immediately and reclaims primary.
+        assert!(!topo.set_lid_closed(false));
+        assert!(!topo.is_internal_parked());
+        assert_eq!(topo.active_count(), 2);
+        assert_eq!(topo.primary_id(), Some(0));
+
+        // Close lid again -> docked; then unplug external -> eDP restores immediately!
+        assert!(topo.set_lid_closed(true));
+        assert!(topo.is_internal_parked());
+        topo.disconnect(0x103).unwrap();
+        assert!(!topo.is_internal_parked());
+        assert_eq!(topo.active_count(), 1);
+        assert_eq!(topo.primary_id(), Some(0));
+    }
+
+    #[test]
+    fn soak_25_monitor_topology_hotplug_cycles() {
+        let mut topo = MonitorTopology::new();
+        topo.connect(0, 2560, 1440, ScalePct::S150, RefreshRate::Hz360, None).unwrap();
+        for i in 0..25u32 {
+            let ext_id = 0x100 + (i % 3) + 1;
+            let scale = ScalePct::ALL[(i as usize) % ScalePct::ALL.len()];
+            let refresh = RefreshRate::ALL[(i as usize) % RefreshRate::ALL.len()];
+            topo.connect(ext_id, 3840, 2160, scale, refresh, None).unwrap();
+            assert_eq!(topo.count(), 2);
+            if i % 4 == 0 {
+                assert!(topo.set_lid_closed(true));
+                assert!(topo.is_internal_parked());
+            }
+            let _ = topo.rescue_window_rect(LogicalRect::new(3000, 200, 800, 600));
+            let _ = topo.clamp_pointer(5000, 5000);
+            topo.disconnect(ext_id).unwrap();
+            assert!(!topo.is_internal_parked());
+            assert_eq!(topo.count(), 1);
+            assert_eq!(topo.primary_id(), Some(0));
+            let _ = topo.set_lid_closed(false);
+        }
+        // Upgraded-machine Rule 1 check: back to exact single-monitor bounds.
+        assert_eq!(topo.virtual_bounds(), LogicalRect::new(0, 0, 1707, 960));
     }
 
     #[test]

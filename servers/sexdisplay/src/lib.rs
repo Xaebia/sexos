@@ -13,6 +13,7 @@ pub mod hdr_gamut;
 pub mod liquid_glass;
 pub mod live_compositor;
 pub mod monitors;
+pub mod pacing;
 pub mod scene_graph;
 pub mod simd_blit;
 pub mod spring;

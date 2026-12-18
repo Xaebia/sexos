@@ -14,6 +14,12 @@ pub const OP_MONITOR_ARRANGE: u64 = 0x350;
 /// Reply word: `(count << 48) | ((virtual_w & 0xffff) << 16) | (virtual_h & 0xffff)`.
 pub const OP_MONITOR_QUERY: u64 = 0x351;
 
+/// `Shell` -> `SLOT_DISPLAY`: notify display server of internal laptop lid open/closed state.
+/// - `arg0`: `1` = lid open, `0` = lid closed
+/// - Reply word: `1` if lid-closed docked mode is active (external display active, eDP parked,
+///   system must NOT sleep); `0` otherwise.
+pub const OP_LID_STATE: u64 = 0x352;
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arrangement {
@@ -23,6 +29,7 @@ pub enum Arrangement {
     Below = 3,
     Mirror = 4,
     SetPrimary = 5,
+    SetScale = 6,
 }
 
 impl Arrangement {
@@ -34,6 +41,7 @@ impl Arrangement {
             3 => Some(Self::Below),
             4 => Some(Self::Mirror),
             5 => Some(Self::SetPrimary),
+            6 => Some(Self::SetScale),
             _ => None,
         }
     }
@@ -107,6 +115,12 @@ pub fn arrange_monitor(
 ) -> bool {
     let arg1 = encode_arrange_arg1(kind, anchor, scale_pct);
     display_call_sync(OP_MONITOR_ARRANGE, monitor_id as u64, arg1, align_offset as i64 as u64) == Some(0)
+}
+
+/// Notify `SexDisplay` of internal lid state (`true` = open, `false` = closed).
+/// Returns `Some(true)` when lid-closed docked mode is active (external active, eDP parked).
+pub fn notify_lid_state(lid_open: bool) -> Option<bool> {
+    display_call_sync(OP_LID_STATE, lid_open as u64, 0, 0).map(|v| v != 0)
 }
 
 #[cfg(test)]

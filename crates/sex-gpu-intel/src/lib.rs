@@ -23,6 +23,7 @@ pub mod dpll;
 pub mod gmbus;
 pub mod hotplug;
 pub mod modeset;
+pub mod mst;
 pub mod pcode;
 pub mod phy;
 pub mod plane;

@@ -1645,6 +1645,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
                         b"below" => Some(Arrangement::Below),
                         b"mirror" => Some(Arrangement::Mirror),
                         b"primary" => Some(Arrangement::SetPrimary),
+                        b"scale" => Some(Arrangement::SetScale),
                         _ => None,
                     });
                     let anchor = words.next().and_then(|w| core::str::from_utf8(w).ok()?.parse::<u32>().ok()).unwrap_or(0);
@@ -1654,10 +1655,10 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
                         sb.push(if ok { b"monitors: arranged" } else { b"monitors: arrangement refused" });
                         serial_println!("[spindle.monitors.arrange] id={} kind={:?} anchor={} scale={} ok={}", id, kind, anchor, scale, ok as u8);
                     } else {
-                        sb.push(b"Use: monitors [query | arrange <id> <left|right|above|below|mirror|primary> [anchor] [scale]]");
+                        sb.push(b"Use: monitors [query | arrange <id> <left|right|above|below|mirror|primary|scale> [anchor] [scale]]");
                     }
                 }
-                _ => sb.push(b"Use: monitors [query | arrange <id> <left|right|above|below|mirror|primary> [anchor] [scale]]"),
+                _ => sb.push(b"Use: monitors [query | arrange <id> <left|right|above|below|mirror|primary|scale> [anchor] [scale]]"),
             }
             true
         }
