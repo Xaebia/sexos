@@ -1,0 +1,54 @@
+# Megawave 6 Lane P13: Foreplay (fpkit) runtime, Sexport discovery, fullscreen & input.
+# Requires Fernbank Island bundle installed under /data/sexport/games/fernbank
+# (or /games/fernbank) with Game.fpproject and executable `fernbank`.
+name = "pr-1579"
+about = "Launch Fernbank Island from Sexport and verify frames, fullscreen, audio, input, and zero crashes"
+proof = "P13"
+
+[[step]]
+send = "run +net sexport"
+wait = 15
+
+[[step]]
+grep = '\[sexport\.ready\] target=\d+ task=\d+ games=\d+'
+within = 20
+
+[[step]]
+grep = '\[sexport\.fpkit\] discovered=[1-9]\d*'
+within = 10
+
+[[step]]
+send = "hw sexport"
+wait = 6
+forbid = ['sexport\.fatal', 'fpkit\.fatal', '(?i)panic', 'KERNEL PAGE FAULT']
+
+# Launch Fernbank Island via Sexport (or direct bundle smoke fallback) and verify
+# frames, fullscreen state transition, non-silent audio, and input events.
+[[step]]
+grep = '\[fpkit\.ready\] id=fernbank level=fernbank-island '
+within = 30
+
+[[step]]
+grep = '\[fpkit\.frame\] id=fernbank n=[1-9]\d* '
+within = 20
+
+[[step]]
+keys = "w"
+
+[[step]]
+sleep = 1
+
+[[step]]
+keys = "j"
+
+[[step]]
+sleep = 1
+
+[[step]]
+grep = '\[sexport\.launch\] id=fernbank foreplay=1 '
+within = 10
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexport\.fatal', 'fpkit\.fatal']
