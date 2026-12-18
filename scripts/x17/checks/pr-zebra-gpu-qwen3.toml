@@ -1,7 +1,7 @@
 # Zebra (our LLM engine) on the RTX 3070 through Satin + Bobbin: the same greedy reply
 # on the CPU (float reference: --f32-acts) and on the GPU. Needs the NVIDIA entry
-# (`boot once nvidia`), the GPU service up, and a Q4_K_M Llama-family GGUF at MODEL
-# (Llama-3.2-1B-Instruct-Q4_K_M: `zebra pull http://MAC:PORT/... /models/qwen3-1.7b-fnords.gguf`).
+# (`boot once nvidia`), the GPU service up, and the model in /models/ (SOMA's, made by
+# `zebra import`; the x17 helper's models request copies the Mac's Sex/models/*.gguf).
 # SOMA's Qwen3-1.7B-4bit-fnords (zebra import: 197 Affine 4-bit/64 BF16, q/k norms, NeoX).
 # Mac CPU --f32-acts reference (issue #1550): ids 12095 11 323 279 6722 315 279 3639 4180 374 6515 11 ...
 # text " Paris, and the capital of the United States is Washington, D.C. Which of the following is true about the capital"
