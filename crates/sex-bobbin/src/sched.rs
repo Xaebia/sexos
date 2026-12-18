@@ -83,18 +83,11 @@ fn uses(i: &Instr) -> Uses {
     if i.pred != PT {
         u.pred_reads.push(i.pred);
     }
-    match i.op {
-        OpR::Isetp { p, acc, .. } => {
-            if acc != PT {
-                u.pred_reads.push(acc);
-            }
-            if p != PT {
-                u.pred_writes.push(p);
-            }
+    i.op.preds(&mut |p, def| {
+        if p != PT {
+            if def { u.pred_writes.push(p) } else { u.pred_reads.push(p) }
         }
-        OpR::Fsetp { p, .. } if p != PT => u.pred_writes.push(p),
-        _ => {}
-    }
+    });
     u
 }
 
@@ -416,7 +409,9 @@ pub fn verify(code: &[Instr]) -> Result<(), String> {
 /// scoreboards [`schedule`] sets are what make the code correct).
 fn expected_latency<R: Copy>(op: &OpR<R>) -> u32 {
     match op {
-        OpR::Ldg { .. } => 300,
+        OpR::Ldg { .. } | OpR::Atomg { .. } | OpR::AtomgCas { .. } => 300,
+        OpR::Ldl { .. } => 100,
+        OpR::Atoms { .. } | OpR::AtomsCas { .. } => 30,
         OpR::Lds { .. } | OpR::ShflBfly { .. } => 30,
         OpR::Hmma16816 { .. } | OpR::Imma16832 { .. } => 24,
         o if o.variable_latency() => 20,
@@ -448,6 +443,10 @@ fn memory<R>(op: &OpR<R>) -> Option<(u8, bool)> {
         OpR::Stg { .. } => Some((0, true)),
         OpR::Lds { .. } => Some((1, false)),
         OpR::Sts { .. } => Some((1, true)),
+        OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Red { .. } => Some((0, true)),
+        OpR::Atoms { .. } | OpR::AtomsCas { .. } => Some((1, true)),
+        OpR::Ldl { .. } => Some((2, false)),
+        OpR::Stl { .. } => Some((2, true)),
         _ => None,
     }
 }

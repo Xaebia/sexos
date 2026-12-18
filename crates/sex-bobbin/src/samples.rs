@@ -316,3 +316,696 @@ pub fn residue_gemm() -> Vec<u32> {
     c.b.code(op::STORE, &[po, acc]);
     end(c)
 }
+
+// ---- Stage V4: the rest of the shader language, one kernel per area ----
+
+/// 64 threads, one workgroup: buffers 0 (`a`), 1 (`b`) and 2 (`o`, `per` words per
+/// thread), each float or uint as asked. Returns the ids and `i`.
+struct V4 {
+    c: Common,
+    a: u32,
+    b: u32,
+    o: u32,
+    fo: bool,
+    i: u32,
+    x: u32,
+    y: u32,
+}
+
+fn v4(fa: bool, fb: bool, fo: bool, per: u32) -> V4 {
+    let mut c = common(64);
+    let a = buffer(&mut c, 0, fa);
+    let b = buffer(&mut c, 1, fb);
+    let o = buffer(&mut c, 2, fo);
+    let _ = per;
+    V4 { c, a, b, o, fo, i: 0, x: 0, y: 0 }
+}
+
+impl V4 {
+    fn k(&mut self, v: u32) -> u32 {
+        let uint = self.c.uint;
+        self.c.b.constant(uint, v)
+    }
+    fn kf(&mut self, v: f32) -> u32 {
+        let float = self.c.float;
+        self.c.b.constant(float, v.to_bits())
+    }
+    /// Starts `main`: `i = gl_GlobalInvocationID.x; x = a[i]; y = b[i];` (after the
+    /// constants the body needs are made).
+    fn begin(&mut self, fa: bool, fb: bool) {
+        begin(&mut self.c);
+        self.i = gid_x(&mut self.c);
+        let (a, b, i) = (self.a, self.b, self.i);
+        let (ta, tb) = (if fa { self.c.float } else { self.c.uint }, if fb { self.c.float } else { self.c.uint });
+        let pa = elem(&mut self.c, a, i, fa);
+        self.x = self.c.b.val(op::LOAD, ta, &[pa]);
+        let pb = elem(&mut self.c, b, i, fb);
+        self.y = self.c.b.val(op::LOAD, tb, &[pb]);
+    }
+    /// `o[i * per + j] = v` (`kper`, `kj` made before `begin`).
+    fn out(&mut self, kper: u32, kj: u32, v: u32) {
+        let uint = self.c.uint;
+        let i = self.i;
+        let base = self.c.b.val(op::I_MUL, uint, &[i, kper]);
+        let at = self.c.b.val(op::I_ADD, uint, &[base, kj]);
+        let (o, fo) = (self.o, self.fo);
+        let p = elem(&mut self.c, o, at, fo);
+        self.c.b.code(op::STORE, &[p, v]);
+    }
+    fn v(&mut self, opc: u16, ty: u32, args: &[u32]) -> u32 {
+        self.c.b.val(opc, ty, args)
+    }
+    fn ext(&mut self, ty: u32, f: u32, args: &[u32]) -> u32 {
+        let mut a = vec![self.c.glsl, f];
+        a.extend_from_slice(args);
+        self.c.b.val(op::EXT_INST, ty, &a)
+    }
+}
+
+/// Conditions and selects (`int x = a[i], y = b[i]`):
+/// ```glsl
+/// bool c1 = x < y, c2 = uint(x) > 5u, c3 = c1 && c2, c4 = c1 || !c2, c5 = c3 != c4, c6 = c1 == c2;
+/// o[8i] = c5 ? x : y;  o[8i+1] = c3 ? 7 : x;  o[8i+2] = c6 ? 9 : 11;  o[8i+3] = -x;
+/// o[8i+4] = ~y;  o[8i+5] = c4 ? x : y;  o[8i+6] = (c1 ? c2 : c6) ? 1 : 0;
+/// o[8i+7] = (x == y || x <= y) ? 100 : 200;
+/// ```
+pub fn logic_select() -> Vec<u32> {
+    let mut s = v4(false, false, false, 8);
+    let (uint, boolean) = (s.c.uint, s.c.boolean);
+    let kper = s.k(8);
+    let kj: Vec<u32> = (0..8).map(|j| s.k(j)).collect();
+    let (k5, k7, k9, k11, k1, k100, k200) = (s.k(5), s.k(7), s.k(9), s.k(11), s.k(1), s.k(100), s.k(200));
+    let k0 = s.c.c0;
+    s.begin(false, false);
+    let (x, y) = (s.x, s.y);
+    let c1 = s.v(op::S_LESS_THAN, boolean, &[x, y]);
+    let c2 = s.v(op::U_GREATER_THAN, boolean, &[x, k5]);
+    let c3 = s.v(op::LOGICAL_AND, boolean, &[c1, c2]);
+    let nc2 = s.v(op::LOGICAL_NOT, boolean, &[c2]);
+    let c4 = s.v(op::LOGICAL_OR, boolean, &[c1, nc2]);
+    let c5 = s.v(op::LOGICAL_NOT_EQUAL, boolean, &[c3, c4]);
+    let c6 = s.v(op::LOGICAL_EQUAL, boolean, &[c1, c2]);
+    let o0 = s.v(op::SELECT, uint, &[c5, x, y]);
+    let o1 = s.v(op::SELECT, uint, &[c3, k7, x]);
+    let o2 = s.v(op::SELECT, uint, &[c6, k9, k11]);
+    let o3 = s.v(op::S_NEGATE, uint, &[x]);
+    let o4 = s.v(op::NOT, uint, &[y]);
+    let o5 = s.v(op::SELECT, uint, &[c4, x, y]);
+    let cb = s.v(op::SELECT, boolean, &[c1, c2, c6]);
+    let o6 = s.v(op::SELECT, uint, &[cb, k1, k0]);
+    let e = s.v(op::I_EQUAL, boolean, &[x, y]);
+    let le = s.v(op::S_LESS_THAN_EQUAL, boolean, &[x, y]);
+    let or = s.v(op::LOGICAL_OR, boolean, &[e, le]);
+    let o7 = s.v(op::SELECT, uint, &[or, k100, k200]);
+    for (j, v) in [o0, o1, o2, o3, o4, o5, o6, o7].into_iter().enumerate() {
+        s.out(kper, kj[j], v);
+    }
+    end(s.c)
+}
+
+/// Signed integer math and conversions (`int x = a[i], y = b[i]`, y != 0):
+/// `x / y, x % y, mod(x, y)` (GLSL's on ints is SMod), `abs(x)`, `min(x, y)`,
+/// `max(uint x, uint y)`, `clamp(x, -50, 50)`, `clamp(uint x, 10u, 1000u)`,
+/// `min(uint x, uint y)`, `max(x, y)`, `int(float(x) * 0.5)`, `uint(abs(float(x)))`.
+pub fn int_math() -> Vec<u32> {
+    let mut s = v4(false, false, false, 12);
+    let (uint, float) = (s.c.uint, s.c.float);
+    let kper = s.k(12);
+    let kj: Vec<u32> = (0..12).map(|j| s.k(j)).collect();
+    let (km50, k50, k10, k1000) = (s.k((-50i32) as u32), s.k(50), s.k(10), s.k(1000));
+    let half = s.kf(0.5);
+    s.begin(false, false);
+    let (x, y) = (s.x, s.y);
+    use crate::spirv::glsl;
+    let mut o = Vec::new();
+    o.push(s.v(op::S_DIV, uint, &[x, y]));
+    o.push(s.v(op::S_REM, uint, &[x, y]));
+    o.push(s.v(op::S_MOD, uint, &[x, y]));
+    o.push(s.ext(uint, glsl::S_ABS, &[x]));
+    o.push(s.ext(uint, glsl::S_MIN, &[x, y]));
+    o.push(s.ext(uint, glsl::U_MAX, &[x, y]));
+    o.push(s.ext(uint, glsl::S_CLAMP, &[x, km50, k50]));
+    o.push(s.ext(uint, glsl::U_CLAMP, &[x, k10, k1000]));
+    o.push(s.ext(uint, glsl::U_MIN, &[x, y]));
+    o.push(s.ext(uint, glsl::S_MAX, &[x, y]));
+    let fx = s.v(op::CONVERT_S_TO_F, float, &[x]);
+    let h = s.v(op::F_MUL, float, &[fx, half]);
+    o.push(s.v(op::CONVERT_F_TO_S, uint, &[h]));
+    let ax = s.ext(float, glsl::F_ABS, &[fx]);
+    o.push(s.v(op::CONVERT_F_TO_U, uint, &[ax]));
+    for (j, v) in o.into_iter().enumerate() {
+        s.out(kper, kj[j], v);
+    }
+    end(s.c)
+}
+
+/// Float math, GLSL.std.450 and every float comparison (`float x = a[i], y = b[i]`):
+/// `abs floor ceil trunc fract min clamp(x,-1,2) mix(x,y,0.25) pow(|x|+1,1.5)
+/// log(|x|+1) exp2(y*0.1) log2(|y|+2) sqrt(|x|) tanh(x) -x`, then a bit mask of
+/// `x == y` (ordered, unordered), `!=`, `<`, `<=`, `>`, `>=` (each both ways),
+/// `isnan(x)`, `isinf(y)`.
+pub fn float_math() -> Vec<u32> {
+    let mut s = v4(true, true, false, 16);
+    let (uint, float, boolean) = (s.c.uint, s.c.float, s.c.boolean);
+    let kper = s.k(16);
+    let kj: Vec<u32> = (0..16).map(|j| s.k(j)).collect();
+    let bits: Vec<u32> = (0..14).map(|j| s.k(1 << j)).collect();
+    let (m1, two, q, one, p15, tenth, ftwo) = (s.kf(-1.0), s.kf(2.0), s.kf(0.25), s.kf(1.0), s.kf(1.5), s.kf(0.1), s.kf(2.0));
+    let k0 = s.c.c0;
+    s.begin(true, true);
+    let (x, y) = (s.x, s.y);
+    use crate::spirv::glsl;
+    let mut o = Vec::new();
+    let ax = s.ext(float, glsl::F_ABS, &[x]);
+    o.push(ax);
+    o.push(s.ext(float, glsl::FLOOR, &[x]));
+    o.push(s.ext(float, glsl::CEIL, &[x]));
+    o.push(s.ext(float, glsl::TRUNC, &[x]));
+    o.push(s.ext(float, glsl::FRACT, &[x]));
+    o.push(s.ext(float, glsl::F_MIN, &[x, y]));
+    o.push(s.ext(float, glsl::F_CLAMP, &[x, m1, two]));
+    o.push(s.ext(float, glsl::F_MIX, &[x, y, q]));
+    let ax1 = s.v(op::F_ADD, float, &[ax, one]);
+    o.push(s.ext(float, glsl::POW, &[ax1, p15]));
+    o.push(s.ext(float, glsl::LOG, &[ax1]));
+    let yt = s.v(op::F_MUL, float, &[y, tenth]);
+    o.push(s.ext(float, glsl::EXP2, &[yt]));
+    let ay = s.ext(float, glsl::F_ABS, &[y]);
+    let ay2 = s.v(op::F_ADD, float, &[ay, ftwo]);
+    o.push(s.ext(float, glsl::LOG2, &[ay2]));
+    o.push(s.ext(float, glsl::SQRT, &[ax]));
+    o.push(s.ext(float, glsl::TANH, &[x]));
+    o.push(s.v(op::F_NEGATE, float, &[x]));
+    let mut mask = k0;
+    let cmps = [
+        op::F_ORD_EQUAL,
+        op::F_UNORD_EQUAL,
+        op::F_ORD_NOT_EQUAL,
+        op::F_UNORD_NOT_EQUAL,
+        op::F_ORD_LESS_THAN,
+        op::F_UNORD_LESS_THAN,
+        op::F_ORD_LESS_THAN_EQUAL,
+        op::F_UNORD_LESS_THAN_EQUAL,
+        op::F_ORD_GREATER_THAN,
+        op::F_UNORD_GREATER_THAN,
+        op::F_ORD_GREATER_THAN_EQUAL,
+        op::F_UNORD_GREATER_THAN_EQUAL,
+    ];
+    for (j, &c) in cmps.iter().enumerate() {
+        let p = s.v(c, boolean, &[x, y]);
+        let b = s.v(op::SELECT, uint, &[p, bits[j], k0]);
+        mask = s.v(op::BITWISE_OR, uint, &[mask, b]);
+    }
+    let n = s.v(op::IS_NAN, boolean, &[x]);
+    let b = s.v(op::SELECT, uint, &[n, bits[12], k0]);
+    mask = s.v(op::BITWISE_OR, uint, &[mask, b]);
+    let inf = s.v(op::IS_INF, boolean, &[y]);
+    let b = s.v(op::SELECT, uint, &[inf, bits[13], k0]);
+    mask = s.v(op::BITWISE_OR, uint, &[mask, b]);
+    let outs = o.len();
+    for (j, v) in o.into_iter().enumerate() {
+        let fb = s.v(op::BITCAST, uint, &[v]);
+        s.out(kper, kj[j], fb);
+    }
+    s.out(kper, kj[outs], mask);
+    end(s.c)
+}
+
+/// Optimised-SPIR-V control flow: phis instead of variables, `continue`, `break`,
+/// and `if`s nested two deep (`uint n = a[i], lim = b[i]`):
+/// ```glsl
+/// uint sum = 0u, k = 0u;
+/// for (; k < n; ++k) {
+///     if (k % 3u == 1u) continue;
+///     if ((k & 1u) == 0u) { if (k > 4u) sum += 2u * k; } else { sum += 1u; }
+///     if (sum > lim) break;
+/// }
+/// o[2i] = sum; o[2i+1] = k;
+/// ```
+pub fn control_flow() -> Vec<u32> {
+    let mut s = v4(false, false, false, 2);
+    let (uint, boolean) = (s.c.uint, s.c.boolean);
+    let kper = s.k(2);
+    let (kj0, kj1) = (s.c.c0, s.k(1));
+    let (k1, k2, k3, k4) = (s.k(1), s.k(2), s.k(3), s.k(4));
+    let k0 = s.c.c0;
+    s.begin(false, false);
+    let (n, lim) = (s.x, s.y);
+    let b = &mut s.c.b;
+    let entry = 6; // `begin`'s label (the id after main's function type)
+    let _ = entry;
+    let [h, body, t1, s1, t2, t3, s3, e2, s2, t4, s4, cont, merge] = core::array::from_fn(|_| b.id());
+    // The entry block's label: find it (the last label in the body so far).
+    let entry = {
+        let mut i = 0;
+        let mut last = 0;
+        while i < b.body.len() {
+            let w = b.body[i];
+            if (w & 0xffff) as u16 == op::LABEL {
+                last = b.body[i + 1];
+            }
+            i += (w >> 16) as usize;
+        }
+        last
+    };
+    let (sum0, kk, sum1, k_next, s3v, s3a, sev, s2v, res, kres) =
+        (b.id(), b.id(), b.id(), b.id(), b.id(), b.id(), b.id(), b.id(), b.id(), b.id());
+    b.code(op::BRANCH, &[h]);
+    // H: sum0 = phi(0, sum1), k = phi(0, k + 1); while (k < n)
+    b.code(op::LABEL, &[h]);
+    b.code(op::PHI, &[uint, sum0, k0, entry, sum1, cont]);
+    b.code(op::PHI, &[uint, kk, k0, entry, k_next, cont]);
+    b.code(op::LOOP_MERGE, &[merge, cont, 0]);
+    let more = b.val(op::U_LESS_THAN, boolean, &[kk, n]);
+    b.code(op::BRANCH_CONDITIONAL, &[more, body, merge]);
+    // body: if (k % 3 == 1) continue;
+    b.code(op::LABEL, &[body]);
+    let m3 = b.val(op::U_MOD, uint, &[kk, k3]);
+    let c1 = b.val(op::I_EQUAL, boolean, &[m3, k1]);
+    b.code(op::SELECTION_MERGE, &[s1, 0]);
+    b.code(op::BRANCH_CONDITIONAL, &[c1, t1, s1]);
+    b.code(op::LABEL, &[t1]);
+    b.code(op::BRANCH, &[cont]);
+    // s1: if ((k & 1) == 0) { if (k > 4) sum += 2k; } else sum += 1;
+    b.code(op::LABEL, &[s1]);
+    let a1 = b.val(op::BITWISE_AND, uint, &[kk, k1]);
+    let c2 = b.val(op::I_EQUAL, boolean, &[a1, k0]);
+    b.code(op::SELECTION_MERGE, &[s2, 0]);
+    b.code(op::BRANCH_CONDITIONAL, &[c2, t2, e2]);
+    b.code(op::LABEL, &[t2]);
+    let c3 = b.val(op::U_GREATER_THAN, boolean, &[kk, k4]);
+    b.code(op::SELECTION_MERGE, &[s3, 0]);
+    b.code(op::BRANCH_CONDITIONAL, &[c3, t3, s3]);
+    b.code(op::LABEL, &[t3]);
+    let k2x = b.val(op::I_MUL, uint, &[kk, k2]);
+    b.code(op::I_ADD, &[uint, s3a, sum0, k2x]);
+    b.code(op::BRANCH, &[s3]);
+    b.code(op::LABEL, &[s3]);
+    b.code(op::PHI, &[uint, s3v, s3a, t3, sum0, t2]);
+    b.code(op::BRANCH, &[s2]);
+    b.code(op::LABEL, &[e2]);
+    b.code(op::I_ADD, &[uint, sev, sum0, k1]);
+    b.code(op::BRANCH, &[s2]);
+    // s2: if (sum > lim) break;
+    b.code(op::LABEL, &[s2]);
+    b.code(op::PHI, &[uint, s2v, s3v, s3, sev, e2]);
+    let c4 = b.val(op::U_GREATER_THAN, boolean, &[s2v, lim]);
+    b.code(op::SELECTION_MERGE, &[s4, 0]);
+    b.code(op::BRANCH_CONDITIONAL, &[c4, t4, s4]);
+    b.code(op::LABEL, &[t4]);
+    b.code(op::BRANCH, &[merge]);
+    b.code(op::LABEL, &[s4]);
+    b.code(op::BRANCH, &[cont]);
+    // continue: sum1 = phi(sum0 from t1, s2 from s4); ++k
+    b.code(op::LABEL, &[cont]);
+    b.code(op::PHI, &[uint, sum1, sum0, t1, s2v, s4]);
+    b.code(op::I_ADD, &[uint, k_next, kk, k1]);
+    b.code(op::BRANCH, &[h]);
+    // merge
+    b.code(op::LABEL, &[merge]);
+    b.code(op::PHI, &[uint, res, sum0, h, s2v, t4]);
+    b.code(op::PHI, &[uint, kres, kk, h, kk, t4]);
+    s.out(kper, kj0, res);
+    s.out(kper, kj1, kres);
+    end(s.c)
+}
+
+/// Vectors: construct, swizzle, insert, extract, vector-times-scalar, dot, GLSL on a
+/// vector, and a constant vector (`float x = a[i], y = b[i]`):
+/// ```glsl
+/// vec4 v = vec4(x, y, x + y, 1.0), w = v.wzyx, u = v + w * 2.0; u.y = 5.0;
+/// vec2 h = vec2(u.x, w.w); const vec4 c = vec4(1, 2, 3, 4);
+/// o[8i..8i+3] = u; o[8i+4] = dot(u, w); o[8i+5] = h.x + h.y;
+/// o[8i+6] = floor(v * 0.5).z; o[8i+7] = c.y * x;
+/// ```
+pub fn vectors() -> Vec<u32> {
+    let mut s = v4(true, true, true, 8);
+    let float = s.c.float;
+    let v4t = s.c.b.ty(op::TYPE_VECTOR, &[float, 4]);
+    let v2t = s.c.b.ty(op::TYPE_VECTOR, &[float, 2]);
+    let kper = s.k(8);
+    let kj: Vec<u32> = (0..8).map(|j| s.k(j)).collect();
+    let (one, two, five, half) = (s.kf(1.0), s.kf(2.0), s.kf(5.0), s.kf(0.5));
+    let (c1, c2, c3, c4) = (s.kf(1.0), s.kf(2.0), s.kf(3.0), s.kf(4.0));
+    let cvec = s.c.b.id();
+    s.c.b.global(op::CONSTANT_COMPOSITE, &[v4t, cvec, c1, c2, c3, c4]);
+    s.begin(true, true);
+    let (x, y) = (s.x, s.y);
+    use crate::spirv::glsl;
+    let xy = s.v(op::F_ADD, float, &[x, y]);
+    let v = s.v(op::COMPOSITE_CONSTRUCT, v4t, &[x, y, xy, one]);
+    let w = s.v(op::VECTOR_SHUFFLE, v4t, &[v, v, 3, 2, 1, 0]);
+    let w2 = s.v(op::VECTOR_TIMES_SCALAR, v4t, &[w, two]);
+    let u0 = s.v(op::F_ADD, v4t, &[v, w2]);
+    let u = s.v(op::COMPOSITE_INSERT, v4t, &[five, u0, 1]);
+    let h = s.v(op::VECTOR_SHUFFLE, v2t, &[u, w, 0, 7]);
+    for k in 0..4 {
+        let e = s.v(op::COMPOSITE_EXTRACT, float, &[u, k]);
+        s.out(kper, kj[k as usize], e);
+    }
+    let d = s.v(op::DOT, float, &[u, w]);
+    s.out(kper, kj[4], d);
+    let (h0, h1) = (s.v(op::COMPOSITE_EXTRACT, float, &[h, 0]), s.v(op::COMPOSITE_EXTRACT, float, &[h, 1]));
+    let hs = s.v(op::F_ADD, float, &[h0, h1]);
+    s.out(kper, kj[5], hs);
+    let vh = s.v(op::VECTOR_TIMES_SCALAR, v4t, &[v, half]);
+    let fv = s.ext(v4t, glsl::FLOOR, &[vh]);
+    let fz = s.v(op::COMPOSITE_EXTRACT, float, &[fv, 2]);
+    s.out(kper, kj[6], fz);
+    let cy = s.v(op::COMPOSITE_EXTRACT, float, &[cvec, 1]);
+    let cx = s.v(op::F_MUL, float, &[cy, x]);
+    s.out(kper, kj[7], cx);
+    end(s.c)
+}
+
+/// Atomics on storage buffers and shared memory (64 threads; `a` = counters,
+/// `b` = slots, `o` = per-thread results):
+/// ```glsl
+/// shared uint sh[4];
+/// if (i < 4u) sh[i] = 0u; barrier();
+/// atomicAdd(a[i % 4u], 1u); atomicMax(a[4], (i * 7u) % 61u); atomicMin(int a[5], int(i) - 20);
+/// atomicMax(int a[6], int(i) - 20); atomicMin(a[7], i + 10u); atomicAdd(a[8], -i);
+/// o[2i] = atomicExchange(b[i], i * 3u);
+/// o[2i+1] = atomicCompSwap(b[64 + i], i, 1000u + i);
+/// atomicAdd(sh[i % 4u], i); barrier();
+/// if (i < 4u) a[9 + i] = atomicMax(sh[i], 0u) + atomicOr(...)? -> a[9 + i] = sh[i];
+/// ```
+pub fn atomics() -> Vec<u32> {
+    let mut s = v4(false, false, false, 2);
+    let (uint, boolean) = (s.c.uint, s.c.boolean);
+    let kper = s.k(2);
+    let (kj0, kj1) = (s.c.c0, s.k(1));
+    let (k1, k3, k4, k5, k6, k7, k8, k9, k10, k20, k61, k64, k1000) =
+        (s.k(1), s.k(3), s.k(4), s.k(5), s.k(6), s.k(7), s.k(8), s.k(9), s.k(10), s.k(20), s.k(61), s.k(64), s.k(1000));
+    let (scope_dev, scope_wg, sem0, sem_bar) = (s.k(1), s.k(2), s.k(0), s.k(0x108));
+    let k0 = s.c.c0;
+    let arr = s.c.b.ty(op::TYPE_ARRAY, &[uint, k4]);
+    let ptr_arr = s.c.b.ty(op::TYPE_POINTER, &[storage::WORKGROUP, arr]);
+    let ptr_wg = s.c.b.ty(op::TYPE_POINTER, &[storage::WORKGROUP, uint]);
+    let sh = s.c.b.id();
+    s.c.b.global(op::VARIABLE, &[ptr_arr, sh, storage::WORKGROUP]);
+    begin(&mut s.c);
+    s.i = gid_x(&mut s.c);
+    let i = s.i;
+    let (a, b) = (s.a, s.b);
+    let c = &mut s.c;
+    // if (i < 4) sh[i] = 0;
+    let lt4 = c.b.val(op::U_LESS_THAN, boolean, &[i, k4]);
+    let (t, m) = (c.b.id(), c.b.id());
+    c.b.code(op::SELECTION_MERGE, &[m, 0]);
+    c.b.code(op::BRANCH_CONDITIONAL, &[lt4, t, m]);
+    c.b.code(op::LABEL, &[t]);
+    let p = c.b.val(op::ACCESS_CHAIN, ptr_wg, &[sh, i]);
+    c.b.code(op::STORE, &[p, k0]);
+    c.b.code(op::BRANCH, &[m]);
+    c.b.code(op::LABEL, &[m]);
+    c.b.code(op::CONTROL_BARRIER, &[scope_wg, scope_wg, sem_bar]);
+    let at = |c: &mut Common, opc: u16, ptr: u32, scope: u32, v: u32| c.b.val(opc, uint, &[ptr, scope, sem0, v]);
+    let i4 = c.b.val(op::U_MOD, uint, &[i, k4]);
+    let p = elem(c, a, i4, false);
+    at(c, op::ATOMIC_I_ADD, p, scope_dev, k1);
+    let i7 = c.b.val(op::I_MUL, uint, &[i, k7]);
+    let v = c.b.val(op::U_MOD, uint, &[i7, k61]);
+    let p = elem(c, a, k4, false);
+    at(c, op::ATOMIC_U_MAX, p, scope_dev, v);
+    let im = c.b.val(op::I_SUB, uint, &[i, k20]);
+    let p = elem(c, a, k5, false);
+    at(c, op::ATOMIC_S_MIN, p, scope_dev, im);
+    let p = elem(c, a, k6, false);
+    at(c, op::ATOMIC_S_MAX, p, scope_dev, im);
+    let i10 = c.b.val(op::I_ADD, uint, &[i, k10]);
+    let p = elem(c, a, k7, false);
+    at(c, op::ATOMIC_U_MIN, p, scope_dev, i10);
+    let p = elem(c, a, k8, false);
+    at(c, op::ATOMIC_I_SUB, p, scope_dev, i);
+    let i3 = c.b.val(op::I_MUL, uint, &[i, k3]);
+    let p = elem(c, b, i, false);
+    let old = at(c, op::ATOMIC_EXCHANGE, p, scope_dev, i3);
+    let j = c.b.val(op::I_ADD, uint, &[i, k64]);
+    let p = elem(c, b, j, false);
+    let nv = c.b.val(op::I_ADD, uint, &[i, k1000]);
+    let cas = c.b.val(op::ATOMIC_COMPARE_EXCHANGE, uint, &[p, scope_dev, sem0, sem0, nv, i]);
+    let p = c.b.val(op::ACCESS_CHAIN, ptr_wg, &[sh, i4]);
+    at(c, op::ATOMIC_I_ADD, p, scope_wg, i);
+    c.b.code(op::CONTROL_BARRIER, &[scope_wg, scope_wg, sem_bar]);
+    let (t, m) = (c.b.id(), c.b.id());
+    let lt4 = c.b.val(op::U_LESS_THAN, boolean, &[i, k4]);
+    c.b.code(op::SELECTION_MERGE, &[m, 0]);
+    c.b.code(op::BRANCH_CONDITIONAL, &[lt4, t, m]);
+    c.b.code(op::LABEL, &[t]);
+    let p = c.b.val(op::ACCESS_CHAIN, ptr_wg, &[sh, i]);
+    let v = c.b.val(op::LOAD, uint, &[p]);
+    let ai = c.b.val(op::I_ADD, uint, &[i, k9]);
+    let p = elem(c, a, ai, false);
+    c.b.code(op::STORE, &[p, v]);
+    c.b.code(op::BRANCH, &[m]);
+    c.b.code(op::LABEL, &[m]);
+    s.out(kper, kj0, old);
+    s.out(kper, kj1, cas);
+    end(s.c)
+}
+
+/// The stage V4 kernels with their inputs and expected outputs, shared by Satin's
+/// simulator tests and `run bobbinsuite` on the RTX 3070. Float references need
+/// rounding and transcendental functions, which `core` lacks: the caller passes them.
+pub mod lang {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    pub trait FloatMath {
+        fn floor(&self, x: f32) -> f32;
+        fn ceil(&self, x: f32) -> f32;
+        fn trunc(&self, x: f32) -> f32;
+        fn fma(&self, a: f32, b: f32, c: f32) -> f32;
+        fn powf(&self, x: f32, y: f32) -> f32;
+        fn ln(&self, x: f32) -> f32;
+        fn exp2(&self, x: f32) -> f32;
+        fn log2(&self, x: f32) -> f32;
+        fn sqrt(&self, x: f32) -> f32;
+        fn tanh(&self, x: f32) -> f32;
+    }
+
+    /// How a word is compared: bit for bit, as floats (NaN equals NaN), or as floats
+    /// within 1e-5 relative to max(|want|, floor) (MUFU-based math).
+    pub const EXACT: f32 = -1.0;
+    pub const FLOAT: f32 = 0.0;
+
+    pub struct Case {
+        pub name: &'static str,
+        pub spirv: Vec<u32>,
+        /// Initial contents of bindings 0, 1, 2. One workgroup of 64 threads.
+        pub buffers: Vec<Vec<u32>>,
+        /// (binding, want, tolerance per word).
+        pub checks: Vec<(usize, Vec<u32>, Vec<f32>)>,
+    }
+
+    /// Whether `got` passes against `want` under tolerance `tol`.
+    pub fn close(got: u32, want: u32, tol: f32) -> bool {
+        let (g, w) = (f32::from_bits(got), f32::from_bits(want));
+        if got == want || (tol >= 0.0 && g.is_nan() && w.is_nan()) {
+            return true;
+        }
+        if tol <= 0.0 {
+            return tol == 0.0 && g == w;
+        }
+        if g.is_infinite() || w.is_infinite() || g.is_nan() || w.is_nan() {
+            return false;
+        }
+        (g - w).abs() <= 1e-5 * w.abs().max(tol)
+    }
+
+    fn ints(f: impl Fn(u32) -> i32) -> Vec<u32> {
+        (0..64).map(|i| f(i) as u32).collect()
+    }
+
+    pub fn cases(m: &dyn FloatMath) -> Vec<Case> {
+        let mut out = Vec::new();
+
+        // Conditions and selects.
+        let x = ints(|i| (i * 37 % 23) as i32 - 11);
+        let y = ints(|i| (i * 11 % 17) as i32 - 8);
+        let mut want = Vec::new();
+        for i in 0..64 {
+            let (xs, ys) = (x[i] as i32, y[i] as i32);
+            let c1 = xs < ys;
+            let c2 = x[i] > 5;
+            let (c3, c4) = (c1 && c2, c1 || !c2);
+            let (c5, c6) = (c3 != c4, c1 == c2);
+            let cb = if c1 { c2 } else { c6 };
+            want.extend([
+                if c5 { x[i] } else { y[i] },
+                if c3 { 7 } else { x[i] },
+                if c6 { 9 } else { 11 },
+                xs.wrapping_neg() as u32,
+                !y[i],
+                if c4 { x[i] } else { y[i] },
+                cb as u32,
+                if xs == ys || xs <= ys { 100 } else { 200 },
+            ]);
+        }
+        out.push(Case { name: "lang_logic_select", spirv: super::logic_select(), buffers: vec![x, y, vec![0; 512]], checks: vec![(2, want, vec![EXACT; 512])] });
+
+        // Signed integer math and conversions.
+        let xs = [0, 1, -1, 7, -7, 100, -100, i32::MAX, i32::MIN, 12345, -54321, 3];
+        let ys = [1, -1, 3, -3, 7, -7, 2, -2, 1000, -1000, i32::MAX, i32::MIN];
+        let x = ints(|i| xs[(i % 12) as usize]);
+        let y = ints(|i| ys[(i / 12 % 12) as usize ^ (i as usize % 3)].max(i32::MIN));
+        let mut want = Vec::new();
+        for i in 0..64 {
+            let (a, b) = (x[i] as i32, y[i] as i32);
+            let r = a.wrapping_rem(b);
+            let md = if r != 0 && (r < 0) != (b < 0) { r.wrapping_add(b) } else { r };
+            let fx = a as f32;
+            want.extend([
+                a.wrapping_div(b) as u32,
+                r as u32,
+                md as u32,
+                a.wrapping_abs() as u32,
+                a.min(b) as u32,
+                x[i].max(y[i]),
+                a.clamp(-50, 50) as u32,
+                x[i].clamp(10, 1000),
+                x[i].min(y[i]),
+                a.max(b) as u32,
+                (fx * 0.5) as i32 as u32,
+                fx.abs() as u32,
+            ]);
+        }
+        out.push(Case { name: "lang_int_math", spirv: super::int_math(), buffers: vec![x, y, vec![0; 768]], checks: vec![(2, want, vec![EXACT; 768])] });
+
+        // Float math and comparisons.
+        let specials = [0.0f32, -0.0, 1.5, -1.5, 2.75, -3.25, 0.1, -0.7, 100.25, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e-3, -2.0, 7.0, 0.5];
+        let x: Vec<u32> = (0..64).map(|i| specials[i % 16].to_bits()).collect();
+        let y: Vec<u32> = (0..64).map(|i| specials[(i * 5 + i / 16) % 16].to_bits()).collect();
+        let (mut want, mut tol) = (Vec::new(), Vec::new());
+        for i in 0..64 {
+            let (a, b) = (f32::from_bits(x[i]), f32::from_bits(y[i]));
+            let ax1 = a.abs() + 1.0;
+            let row = [
+                (a.abs(), EXACT),
+                (m.floor(a), FLOAT),
+                (m.ceil(a), FLOAT),
+                (m.trunc(a), FLOAT),
+                (a - m.floor(a), FLOAT),
+                (a.min(b), FLOAT),
+                (a.max(-1.0).min(2.0), FLOAT),
+                (m.fma(0.25, b - a, a), FLOAT),
+                (m.powf(ax1, 1.5), 1.0),
+                (m.ln(ax1), 1.0),
+                (m.exp2(b * 0.1), 1.0),
+                (m.log2(b.abs() + 2.0), 1.0),
+                (m.sqrt(a.abs()), 1.0),
+                (m.tanh(a), 1.0),
+                (-a, EXACT),
+            ];
+            for (v, t) in row {
+                want.push(v.to_bits());
+                tol.push(t);
+            }
+            let o = a.partial_cmp(&b);
+            use core::cmp::Ordering::*;
+            let u = o.is_none();
+            let bits = [
+                o == Some(Equal),
+                u || o == Some(Equal),
+                o.is_some() && o != Some(Equal),
+                u || o != Some(Equal),
+                o == Some(Less),
+                u || o == Some(Less),
+                o.is_some() && o != Some(Greater),
+                u || o != Some(Greater),
+                o == Some(Greater),
+                u || o == Some(Greater),
+                o.is_some() && o != Some(Less),
+                u || o != Some(Less),
+                a.is_nan(),
+                b.is_infinite(),
+            ];
+            want.push(bits.iter().enumerate().map(|(k, &on)| (on as u32) << k).sum());
+            tol.push(EXACT);
+        }
+        out.push(Case { name: "lang_float_math", spirv: super::float_math(), buffers: vec![x, y, vec![0; 1024]], checks: vec![(2, want, tol)] });
+
+        // Control flow with phis, continue, break and nested ifs.
+        let n: Vec<u32> = (0..64).map(|i| i % 21).collect();
+        let lim: Vec<u32> = (0..64).map(|i| (i * 13) % 40 + 1).collect();
+        let mut want = Vec::new();
+        for i in 0..64 {
+            let (mut sum, mut k) = (0u32, 0u32);
+            while k < n[i] {
+                if k % 3 == 1 {
+                    k += 1;
+                    continue;
+                }
+                if k & 1 == 0 {
+                    if k > 4 {
+                        sum += 2 * k;
+                    }
+                } else {
+                    sum += 1;
+                }
+                if sum > lim[i] {
+                    break;
+                }
+                k += 1;
+            }
+            want.extend([sum, k]);
+        }
+        out.push(Case { name: "lang_control_flow", spirv: super::control_flow(), buffers: vec![n, lim, vec![0; 128]], checks: vec![(2, want, vec![EXACT; 128])] });
+
+        // Vectors.
+        let x: Vec<u32> = (0..64).map(|i| (i as f32 * 0.75 - 20.0).to_bits()).collect();
+        let y: Vec<u32> = (0..64).map(|i| (3.5 - i as f32 * 0.125).to_bits()).collect();
+        let mut want = Vec::new();
+        for i in 0..64 {
+            let (a, b) = (f32::from_bits(x[i]), f32::from_bits(y[i]));
+            let v = [a, b, a + b, 1.0];
+            let w = [v[3], v[2], v[1], v[0]];
+            let mut u = [0f32; 4];
+            for k in 0..4 {
+                u[k] = m.fma(w[k], 2.0, v[k]);
+            }
+            u[1] = 5.0;
+            let mut d = u[0] * w[0];
+            for k in 1..4 {
+                d = m.fma(u[k], w[k], d);
+            }
+            want.extend(u.iter().map(|t| t.to_bits()));
+            want.extend([d.to_bits(), (u[0] + w[3]).to_bits(), m.floor(v[2] * 0.5).to_bits(), (2.0 * a).to_bits()]);
+        }
+        out.push(Case { name: "lang_vectors", spirv: super::vectors(), buffers: vec![x, y, vec![0; 512]], checks: vec![(2, want, vec![FLOAT; 512])] });
+
+        // Atomics.
+        let mut a = vec![0u32; 16];
+        a[5] = 100;
+        a[6] = (-100i32) as u32;
+        a[7] = u32::MAX;
+        a[8] = 1000;
+        let mut b = vec![0u32; 128];
+        for i in 0..64u32 {
+            b[i as usize] = 5000 + i;
+            b[64 + i as usize] = if i % 2 == 0 { i } else { 0 };
+        }
+        let mut wa = a.clone();
+        for i in 0..64u32 {
+            wa[(i % 4) as usize] += 1;
+            wa[4] = wa[4].max(i * 7 % 61);
+            wa[5] = (wa[5] as i32).min(i as i32 - 20) as u32;
+            wa[6] = (wa[6] as i32).max(i as i32 - 20) as u32;
+            wa[7] = wa[7].min(i + 10);
+            wa[8] = wa[8].wrapping_sub(i);
+            wa[9 + (i % 4) as usize] += i;
+        }
+        let mut wo = Vec::new();
+        for i in 0..64u32 {
+            wo.extend([5000 + i, if i % 2 == 0 { i } else { 0 }]);
+        }
+        out.push(Case {
+            name: "lang_atomics",
+            spirv: super::atomics(),
+            buffers: vec![a, b, vec![0; 128]],
+            checks: vec![(0, wa, vec![EXACT; 16]), (2, wo, vec![EXACT; 128])],
+        });
+        out
+    }
+}
