@@ -106,7 +106,7 @@ pub const SOUND: &[Group] = &[
 
 pub const DISPLAY: &[Group] = &[
     Group { title: "Display", note: "", rows: &[
-        row(id::SCALE, "Scale", "Size of text and windows", Ctl::Seg(&["Automatic", "100%", "200%", "300%"])),
+        row(id::SCALE, "Scale", "Size of text and windows", Ctl::Seg(&["Auto", "100%", "200%", "300%", "125%", "150%", "175%"])),
         row(id::REFRESH_RATE, "Refresh rate", "Panel refresh target in Hz", Ctl::Menu),
     ] },
     Group { title: "Graphics & GPU Mode", note: "NVIDIA RTX 3070 mode requires NVGSP.PAK on the EFI system partition (/EFI/SEXOS/NVGSP.PAK).", rows: &[
@@ -199,15 +199,22 @@ pub const DATE_TIME: &[Group] = &[
 
 pub const ACCESSIBILITY: &[Group] = &[
     Group { title: "Vision", note: "", rows: &[
+        row(id::FONT_SCALE_PCT, "Text size", "Scale UI text across apps (75% to 200%)", Ctl::Slider("75%", "200%", Fmt::Percent)),
+        row(id::CURSOR_SCALE_PCT, "Pointer size", "Scale cursor size (100% to 400%)", Ctl::Slider("100%", "400%", Fmt::Percent)),
+        row(id::HIGH_CONTRAST, "High contrast", "Maximum-contrast borders, text and focus rings", Ctl::Toggle),
         row(id::MAGNIFIER_ZOOM, "Zoom", "", Ctl::Slider("Off", "8x", Fmt::Zoom)),
         row(id::COLOUR_FILTER, "Colour filter", "", Ctl::Menu),
         row(id::REDUCE_TRANSPARENCY, "Reduce transparency", "", Ctl::Toggle),
         row(id::SCREEN_READER, "Screen reader", "Whisper reads what is under focus", Ctl::Toggle),
+        row(id::READER_VERBOSITY, "Reader verbosity", "How much detail Whisper speaks", Ctl::Seg(&["Off", "Terse", "Normal", "Verbose"])),
     ] },
     Group { title: "Keyboard", note: "", rows: &[
         row(id::STICKY_KEYS, "Sticky keys", "Press modifier keys one at a time", Ctl::Toggle),
+        row(id::STICKY_TIMEOUT_MS, "Sticky latch timeout", "0 ms keeps modifier latched until next key", Ctl::Slider("0 ms", "10 s", Fmt::Ms)),
         row(id::SLOW_KEYS, "Slow keys", "Hold a key a moment before it counts", Ctl::Toggle),
+        row(id::SLOW_DELAY_MS, "Slow keys delay", "Hold duration before a press counts", Ctl::Slider("0 ms", "2 s", Fmt::Ms)),
         row(id::BOUNCE_KEYS, "Bounce keys", "Ignore quick repeated presses", Ctl::Toggle),
+        row(id::BOUNCE_MS, "Bounce keys window", "Debounce window ignoring rapid repeats", Ctl::Slider("0 ms", "2 s", Fmt::Ms)),
     ] },
 ];
 
@@ -394,9 +401,9 @@ fn render_row(
         Ctl::Seg(labels) => {
             let max_lbl = labels.iter().map(|l| g.measure(0, 12, l.as_bytes())).max().unwrap_or(60);
             let need = (max_lbl + 22) * labels.len() as i32 + 8;
-            let sw = need.max(80 * labels.len() as i32 + 8).min(cw / 2 + 64).max(160);
-            let mut bytes: [&[u8]; 6] = [b""; 6];
-            let n = labels.len().min(6);
+            let sw = need.max(54 * labels.len() as i32 + 8).min(cw / 2 + 120).max(160);
+            let mut bytes: [&[u8]; 8] = [b""; 8];
+            let n = labels.len().min(8);
             for (b, l) in bytes.iter_mut().zip(labels) { *b = l.as_bytes(); }
             draw_segmented(buf, w, h, g, gui, pal, right - sw, y + (rh - 28) / 2, sw, &bytes[..n], v.max(0) as usize, |i| UiAction::SetSettingValue(r.key, i as i32));
         }

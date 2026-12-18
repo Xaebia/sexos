@@ -352,6 +352,26 @@ fn the_shell_reads_the_tree_weft_sends() {
 }
 
 #[test]
+fn set_theme_high_contrast_and_font_scale_relayout_and_recolor() {
+    let mut ui = ui();
+    let root = ui.root();
+    let row = ui.row(root);
+    let btn = ui.button(row, "Accessibility Sample");
+    ui.layout();
+    let base_rect = ui.rect(btn);
+    assert!(base_rect.w > 0.0 && base_rect.h > 0.0);
+
+    let hc_scaled = ui.theme().clone().with_a11y(true, 175);
+    ui.set_theme(hc_scaled);
+    ui.layout();
+    let scaled_rect = ui.rect(btn);
+    assert_eq!(ui.theme().mode, weft::theme::Mode::HighContrast);
+    assert_eq!(ui.theme().palette, Theme::high_contrast().palette);
+    assert!(scaled_rect.w > base_rect.w, "expected button width {} > {}", scaled_rect.w, base_rect.w);
+    assert!(scaled_rect.h > base_rect.h, "expected button height {} > {}", scaled_rect.h, base_rect.h);
+}
+
+#[test]
 fn layout_hides_invisible_widgets_and_scroll_views_scroll() {
     let mut ui = ui();
     let root = ui.root();

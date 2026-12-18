@@ -28,6 +28,9 @@ use sex_theme::candy_ui::{
 };
 use sex_theme::Mode;
 
+use crate::a11y_settings::{
+    A11yConfig, A11yValidationError, ColorFilterMode, ScreenReaderVerbosity,
+};
 use crate::about::Facts as KernelFacts;
 use crate::facts;
 use crate::grants;
@@ -1307,6 +1310,12 @@ pub enum UiAction {
     ResetCloseOverrides,
     /// Clear one remembered per-app close override bit (`0..=30`).
     ResetCloseOverride(u8),
+    /// Step UI font scale percentage (`FONT_SCALE_PCT`) via `A11yConfig::step_font_scale`.
+    StepA11yFontScale(i16),
+    /// Apply `A11yConfig::high_contrast_preset()` atomically.
+    ApplyA11yHighContrastPreset,
+    /// Reset accessibility settings to `A11yConfig::standard()`.
+    ResetA11yDefaults,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1799,13 +1808,124 @@ impl GuiState {
     }
 
     pub fn palette(&self, values: &Config) -> CandyPalette {
-        let mode = Mode::from_setting(values.value(id::THEME));
+        let mode = if values.value(id::HIGH_CONTRAST) != 0 {
+            Mode::HighContrast
+        } else {
+            Mode::from_setting(values.value(id::THEME))
+        };
         noir_palette(mode, values.value(id::ACCENT))
     }
 
     pub fn scroll_by(&mut self, delta: i32) {
         self.scroll_y = (self.scroll_y + delta).clamp(0, 2400);
     }
+}
+
+const A11Y_CONFIG_IDS: crate::a11y_settings::A11yConfigIds = crate::a11y_settings::A11yConfigIds {
+    font_scale_pct: id::FONT_SCALE_PCT,
+    cursor_scale_pct: id::CURSOR_SCALE_PCT,
+    high_contrast: id::HIGH_CONTRAST,
+    reduce_transparency: id::REDUCE_TRANSPARENCY,
+    animations: id::ANIMATIONS,
+    colour_filter: id::COLOUR_FILTER,
+    screen_reader: id::SCREEN_READER,
+    reader_verbosity: id::READER_VERBOSITY,
+    sticky_keys: id::STICKY_KEYS,
+    sticky_timeout_ms: id::STICKY_TIMEOUT_MS,
+    slow_keys: id::SLOW_KEYS,
+    slow_delay_ms: id::SLOW_DELAY_MS,
+    bounce_keys: id::BOUNCE_KEYS,
+    bounce_ms: id::BOUNCE_MS,
+};
+
+/// Maps `sex_config` values into a validated [`A11yConfig`].
+pub fn a11y_config_from(values: &Config) -> A11yConfig {
+    let cfg = A11yConfig::from_config_ids(A11Y_CONFIG_IDS, |key| values.value(key));
+    let mut round_trip = A11yConfig::standard();
+    for (k, v) in cfg.to_kv_pairs() {
+        let _ = round_trip.apply_kv(k, &v);
+    }
+    round_trip.clamped()
+}
+
+/// Converts an [`A11yConfig`] into `(key_id, value)` pairs for batch persistence.
+pub fn a11y_config_pairs(cfg: &A11yConfig) -> [(u16, i32); 14] {
+    cfg.to_config_pairs(A11Y_CONFIG_IDS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_a11y_card(
+    buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut GuiState, m: &Model, pal: &CandyPalette,
+    x: i32, mut y: i32, cw: i32, top: i32, bot: i32,
+) -> i32 {
+    let start = y;
+    let cfg = a11y_config_from(&m.values);
+    draw_sans_bold(buf, w, h, g, x + 4, y, cw, 13, b"Accessibility Presets & Live Preview", pal.text);
+    y += 24;
+    let card_h = 112;
+    if y + card_h >= top - 40 && y <= bot + 40 {
+        draw_noir_card(buf, w, h, x, y, cw, card_h, 12, pal);
+        let body_px = cfg.scaled_px(14);
+        let valid_tag = match cfg.validate() {
+            Ok(()) => alloc::string::String::from("Validated"),
+            Err(errs) => match errs.first() {
+                Some(A11yValidationError::FontScaleOutOfRange(_)) => alloc::string::String::from("Font out of range"),
+                Some(A11yValidationError::CursorScaleOutOfRange(_)) => alloc::string::String::from("Cursor out of range"),
+                Some(A11yValidationError::StickyTimeoutOutOfRange(_)) => alloc::string::String::from("Sticky timeout out of range"),
+                Some(A11yValidationError::SlowKeysDelayOutOfRange(_)) => alloc::string::String::from("Slow delay out of range"),
+                Some(A11yValidationError::BounceKeysDebounceOutOfRange(_)) => alloc::string::String::from("Bounce window out of range"),
+                None => alloc::string::String::from("Clamped"),
+            },
+        };
+        let summary = alloc::format!(
+            "Body 14px -> {}px ({}%)  |  Cursor {}%  |  Whisper: {}  |  {}",
+            body_px,
+            cfg.font_scale_pct,
+            cfg.cursor_scale_pct,
+            cfg.screen_reader.label(),
+            valid_tag
+        );
+        draw_sans(buf, w, h, g, x + 16, y + 14, cw - 32, summary.as_bytes(), pal.text);
+
+        let filter_note = alloc::format!(
+            "Colour filter: {} ({})  |  High contrast: {}",
+            cfg.color_filter.label(),
+            if cfg.color_filter.is_active() { "active" } else { "off" },
+            if cfg.high_contrast { "ON" } else { "off" }
+        );
+        draw_sans_sm(buf, w, h, g, x + 16, y + 36, cw - 120, filter_note.as_bytes(), pal.text_dim);
+
+        // Live color filter preview swatches (R, G, B transformed via ColorFilterMode::apply_rgb).
+        for (idx, (sr, sg, sb)) in [(225u8, 29u8, 72u8), (16, 185, 129), (56, 189, 248)].iter().enumerate() {
+            let (r, gr, b) = cfg.color_filter.apply_rgb(*sr, *sg, *sb);
+            let rgb = ((r as u32) << 16) | ((gr as u32) << 8) | (b as u32);
+            fill_rounded_rect(buf, w, h, x + cw - 82 + idx as i32 * 22, y + 33, 16, 16, 4, rgb);
+        }
+
+        let by = y + 66;
+        let dec_act = UiAction::StepA11yFontScale(-10);
+        draw_candy_button(buf, w, h, x + 16, by, 44, 28, 7, ButtonStyle::Normal, gui.btn_state(dec_act), pal);
+        draw_sans_bold(buf, w, h, g, x + 28, by + 7, 28, 12, b"A-", pal.text);
+        gui.push_hit(x + 16, by, 44, 28, dec_act);
+
+        let inc_act = UiAction::StepA11yFontScale(10);
+        draw_candy_button(buf, w, h, x + 68, by, 44, 28, 7, ButtonStyle::Normal, gui.btn_state(inc_act), pal);
+        draw_sans_bold(buf, w, h, g, x + 78, by + 7, 28, 12, b"A+", pal.text);
+        gui.push_hit(x + 68, by, 44, 28, inc_act);
+
+        let hc_act = UiAction::ApplyA11yHighContrastPreset;
+        let hc_style = if cfg.high_contrast { ButtonStyle::Primary } else { ButtonStyle::Normal };
+        draw_candy_button(buf, w, h, x + 124, by, 164, 28, 7, hc_style, gui.btn_state(hc_act), pal);
+        draw_sans(buf, w, h, g, x + 136, by + 6, 140, b"High Contrast Preset", button_text_color(hc_style, pal));
+        gui.push_hit(x + 124, by, 164, 28, hc_act);
+
+        let std_act = UiAction::ResetA11yDefaults;
+        draw_candy_button(buf, w, h, x + 298, by, 136, 28, 7, ButtonStyle::Normal, gui.btn_state(std_act), pal);
+        draw_sans(buf, w, h, g, x + 310, by + 6, 112, b"Standard Defaults", pal.text);
+        gui.push_hit(x + 298, by, 136, 28, std_act);
+    }
+    y += card_h + 24;
+    y - start
 }
 
 /// Renders the remembered per-app Close-to-Tray / Quit overrides card under Apps & Notifications.
@@ -2136,6 +2256,8 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
             used += render_close_overrides_card(buf, w, h, g, gui, m, &pal, cx, content_y + used, cw, body_top, body_bottom);
         } else if gui.view == SidebarView::Display {
             used += render_display_gpu_card(buf, w, h, g, gui, m, &pal, cx, content_y + used, cw, body_top, body_bottom);
+        } else if gui.view == SidebarView::Accessibility {
+            used += render_a11y_card(buf, w, h, g, gui, m, &pal, cx, content_y + used, cw, body_top, body_bottom);
         }
         used
     } else {
