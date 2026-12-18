@@ -159,7 +159,7 @@ pub(crate) unsafe fn app_input_poll(){
             let(status,_)=pdx_call(item.destination.route,OP_HID_EVENT,key.wire(),1,EV_KEY);
             if status==sex_pdx::ERR_SERVICE_NOT_READY{return}
             APP_INPUT.pop();
-            if status==0{clip_touched(item.destination.subject);session_used(item.destination.subject.pd,item.destination.subject.task);}
+            if status==0{clip_touched(item.destination.subject);}
             if browser_input_participant(item.destination)&&status==0{
                 sex_pdx::serial_input_record!(("[shell.browser.input] down=1 slot={} accepted=1 payload=redacted",item.destination.route); ("[shell.browser.input] code={} down=1 slot={} accepted=1",key.code,item.destination.route));
             }
