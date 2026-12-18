@@ -405,3 +405,29 @@ fn a_new_screen_sends_everything_again() {
     let ic = r.shown.icons[0];
     assert!(matches!(t.press(&big, ic.x as usize + 1, ic.y as usize + 1, 0), Press::MenuOpened { .. }));
 }
+
+#[test]
+fn ruffle_takes_the_menu_and_its_answer_reaches_the_program() {
+    let s = screen();
+    let mut t = Tray::new();
+    let mut r = Receiver::new();
+    add(&mut t, PD, TASK, 0, b"=", &[b"Show answer", b"Clear", b"Scientific", b"Ask me a sum"]);
+    display(&mut t, &s, &mut r);
+    let icon = r.shown.icons()[0];
+    let (x, y) = (icon.x as usize + 5, 5);
+    assert!(t.menu_icon_at(&s, x, y), "a right press finds the item's menu");
+    assert!(!t.menu_icon_at(&s, 5, 5), "nothing at the far left");
+    assert!(matches!(t.press(&s, x, y, 0), Press::MenuOpened { rows: 4, .. }));
+    let (item, place) = t.take_menu(&s).expect("Ruffle gets the open menu");
+    assert_eq!((item.pd, item.id, item.rows), (PD, 0, 4));
+    assert_eq!(item.text[3].as_bytes(), b"Ask me a sum");
+    assert_eq!((place.0, place.1), (icon.x as usize, icon.y as usize), "the menu hangs below the icon");
+    assert!(!t.menu_open(), "the panel's own menu closes");
+    display(&mut t, &s, &mut r);
+    assert!(r.shown.menu.is_none());
+    assert!(!t.choose(PD, TASK + 1, 0, 3), "another run of the program is not told");
+    assert!(!t.choose(PD, TASK, 0, 4), "no such row");
+    assert!(t.choose(PD, TASK, 0, 3));
+    let out = t.next_out().expect("the program is told");
+    assert_eq!(out, Out::Event { pd: PD, task: TASK, event: Event::Menu { item: 0, row: 3 } });
+}

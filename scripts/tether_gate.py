@@ -164,7 +164,9 @@ def main():
 
         s2 = len(t())
         line('tether off')
-        g['wait'](r'\[spindle\.tether\.closed\] bytes=\d+ commands=[45]', s2, 60)
+        # One more command than before #1462: `tether_host.py serve` teaches the Mac's id
+        # (`tether id ID`) as soon as SexOS connects.
+        g['wait'](r'\[spindle\.tether\.closed\] bytes=\d+ commands=[56]', s2, 60)
         serve.wait(60)
         assert re.search(r'disconnected after \d+ bytes', (a.out / 'tether-host.log').read_text())
 

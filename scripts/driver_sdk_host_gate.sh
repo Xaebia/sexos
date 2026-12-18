@@ -12,6 +12,7 @@ cargo test --locked -p harness-template
 # Hardware replay first users (docs/sdk/HARDWARE_REPLAY.md); the Wi-Fi one runs in
 # wifi_host_gate.sh, where the firmware is fetched.
 cargo test --locked -p sex-gpu-intel --test hw_replay
+cargo test --locked --manifest-path fuzz/drivers/Cargo.toml --test hw_replay_hda
 python3 -m unittest scripts/tests/test_replay_extract.py
 cargo build --locked -p harness -p harness-template --target x86_64-unknown-none
 cargo build --locked -p harness --features sexos

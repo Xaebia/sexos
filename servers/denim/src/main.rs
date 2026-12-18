@@ -305,6 +305,23 @@ impl Denim {
         if next as usize >= grown { None } else { Some(next) }
     }
 
+    /// The first block from `first` (a multiple of 64) whose 64 pages are not all out.
+    /// A page out has no accessed bit to read and stays out until it faults back, so the
+    /// hand passes such blocks without a SCAN call. With most of a big heap out, the hand
+    /// otherwise spent its round reading them, came back to pages just touched only every
+    /// few dozen rounds, and they piled up as resident until the Shell ended the program
+    /// (12 GiB proof: a 31 GiB heap, `[shell.oom.end]` while reading it back).
+    fn skip_out(&self, target: u32, first: u64, most: usize) -> u64 {
+        let Some(state) = self.runs.iter().find(|r| r.target == target) else { return first };
+        let mut at = first as usize;
+        for _ in 0..most {
+            let Some(block) = state.held.get(at..at + 64) else { break };
+            if block.iter().any(|e| e.kind == Kind::None) { break; }
+            at += 64;
+        }
+        at as u64
+    }
+
     fn page_out(&mut self, target: u32, base: u64, i: usize) -> bool {
         let va = base + (i * PAGE) as u64;
         if d::call(d::OUT, target, va, self.store.window, 0)[0] != d::OK { return false; }
@@ -433,6 +450,8 @@ pub extern "C" fn _start() -> ! {
             let mut calls = 0;
             while calls < scan / 64 + targets.len() {
                 calls += 1;
+                // Blocks that are all out cost no call; at most 16 scans' worth per call.
+                hand_first = denim.skip_out(targets[hand], hand_first, 16 * scan / 64);
                 match denim.scan(targets[hand], hand_first, &mut take, cold) {
                     Some(first) => hand_first = first,
                     None => { hand = (hand + 1) % targets.len(); hand_first = 0; }

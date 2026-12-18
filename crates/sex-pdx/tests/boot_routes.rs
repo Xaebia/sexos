@@ -112,8 +112,30 @@ fn a_missing_service_leaves_its_routes_out_and_says_so() {
 
 #[test]
 fn no_route_repeats_a_holder_and_slot() {
-    let all: Vec<&Route> = EARLY.iter().chain(LATE.iter()).collect();
+    let all: Vec<&Route> = EARLY.iter().chain(LATE.iter()).chain(PAGING.iter()).chain(CLOSE.iter()).chain(SEALED.iter()).collect();
     for (at, route) in all.iter().enumerate() {
         assert!(!all[..at].iter().any(|other| other.to == route.to && other.slot == route.slot), "{:?} slot {}", route.to, route.slot);
     }
+}
+
+/// The pager, Browser and close routes log what the kernel's hand-written grants logged
+/// (master cf8651c1), line for line; the Shell's program route never had a line.
+#[test]
+fn paging_and_close_routes_log_what_they_always_did() {
+    assert_eq!(log(&PAGING, &FULL), [
+        "[bootgraph.cap.grant from=kernel to=15 slot=SLOT_SEXT target=14 ok=1]",
+        "[bootgraph.cap.grant from=kernel to=10 slot=SLOT_SEXT target=14 ok=1]",
+        "[bootgraph.cap.grant from=kernel to=15 slot=SLOT_BELL target=10 ok=1]",
+        "[boot.app.route] target=15 slot=5 service=1 runtime_mint=0",
+        "[boot.app.route] target=15 slot=6 service=3 runtime_mint=0",
+        "[boot.app.route] target=15 slot=1 service=11 runtime_mint=0",
+    ]);
+    assert_eq!(log(&CLOSE, &FULL), [
+        "[boot.app.close.route] holder=3 target=9 slot=41 runtime_mint=0",
+        "[boot.app.close.route] holder=3 target=12 slot=42 runtime_mint=0",
+        "[boot.app.close.route] holder=3 target=15 slot=43 runtime_mint=0",
+    ]);
+    assert!(log(&SEALED, &FULL).is_empty() && SEALED.iter().all(|route| route.flags & FRESH != 0 && route.ends(&FULL).is_some()));
+    assert_eq!(PAGING[0].slot, sex_pdx::program_store::SHELL_ROUTE_SLOT);
+    assert!(PAGING[0].flags & FRESH != 0 && CLOSE.iter().all(|route| route.flags & FRESH != 0));
 }

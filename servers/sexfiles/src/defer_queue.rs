@@ -8,7 +8,10 @@ pub struct Stamped {
     pub caller_task: u32,
 }
 const EMPTY: Stamped = Stamped { message: (0, 0, 0, 0, 0), caller_task: 0 };
-const REQUESTS: usize = 8;
+// A program has one ordinary request in flight, so one place per program that can run
+// is enough: with eight, a parallel build's ninth request during one disk wait was
+// dropped and its program waited for the answer for ever.
+const REQUESTS: usize = 64;
 const DOCUMENT_CLIENTS: usize = sex_pdx::app_catalog::DOCUMENT_TARGETS.len();
 const TOTAL_REQUESTS: usize = REQUESTS + DOCUMENT_CLIENTS * (sex_pdx::document::WINDOW + 1);
 const EXITS: usize = sex_pdx::app_lifecycle::SLOTS.len();

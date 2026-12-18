@@ -772,15 +772,7 @@ fn read_len_str(bytes: &[u8], cur: &mut usize) -> Result<String, LinkError> {
     Ok(String::from(s))
 }
 
-/// Deterministic pure-Rust IEEE 802.3 CRC-32 checksum.
+/// Deterministic IEEE 802.3 CRC-32 checksum.
 pub fn ieee_crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFF_u32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
+    crc32fast::hash(data)
 }

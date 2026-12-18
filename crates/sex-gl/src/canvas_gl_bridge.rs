@@ -20,9 +20,15 @@
 //! - **Context-loss & recovery state machine** (`webglcontextlost` /
 //!   `webglcontextrestored`) + per-frame & cumulative [`Canvas3dStats`] telemetry.
 
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
+
+use crate::nvk_bridge::{
+    GpuBackend, GpuComputeShader, GpuDeviceInfo, GpuDispatchPacket, GpuDriverBridge,
+    GpuShaderPair, GpuSubmitOutcome,
+};
 
 use crate::threejs_materials::{
     mat4_identity, mat4_mul_vec4, normalize3, shade_surface, RenderOutputConfig, SceneLights,
@@ -164,6 +170,10 @@ pub enum Canvas3dError {
     XrSessionInactive,
     /// WebXR frame contained zero renderable views.
     XrNoViews,
+    /// SPIR-V compilation via `naga` failed for the supplied GLSL/WGSL shader.
+    SpirvCompilationFailed,
+    /// Referenced SPIR-V pipeline key was not found in the NVK pipeline cache or submission failed.
+    GpuPipelineError,
 }
 
 impl From<WebGpuError> for Canvas3dError {
@@ -465,6 +475,10 @@ pub struct Canvas3dStats {
     pub total_draw_calls: u64,
     /// Cumulative triangles across all frames.
     pub total_triangles: u64,
+    /// Cumulative SPIR-V shader stages compiled via `naga` for the NVK GPU bridge.
+    pub spirv_compiled_shaders: u64,
+    /// Cumulative O(1) SPIR-V pipeline cache hits avoiding redundant `naga` compilation.
+    pub spirv_cache_hits: u64,
 }
 
 impl Canvas3dStats {
@@ -689,6 +703,7 @@ pub struct Canvas3dContext {
     loss_generation: u64,
     pending_events: Vec<CanvasLifecycleEvent>,
     stats: Canvas3dStats,
+    gpu_backend: GpuBackend,
 }
 
 impl Canvas3dContext {
@@ -709,6 +724,7 @@ impl Canvas3dContext {
             loss_generation: 0,
             pending_events: Vec::new(),
             stats: Canvas3dStats::default(),
+            gpu_backend: GpuBackend::software_fallback(),
         })
     }
 
@@ -751,6 +767,111 @@ impl Canvas3dContext {
     #[inline]
     pub const fn stats(&self) -> &Canvas3dStats {
         &self.stats
+    }
+
+    #[inline]
+    pub const fn gpu_backend(&self) -> &GpuBackend {
+        &self.gpu_backend
+    }
+
+    #[inline]
+    pub fn gpu_backend_mut(&mut self) -> &mut GpuBackend {
+        &mut self.gpu_backend
+    }
+
+    /// Enables Mesa 25.0.3 NVK hardware GPU dispatch on this canvas context.
+    pub fn enable_mesa_nvk(&mut self, device_info: GpuDeviceInfo) {
+        self.gpu_backend.enable_mesa_nvk(device_info);
+    }
+
+    /// Switches back to transparent CPU software-rasterizer fallback mode.
+    pub fn fallback_to_software_gpu(&mut self) {
+        self.gpu_backend.fallback_to_software();
+    }
+
+    /// Compiles or fetches a cached GLSL vertex+fragment SPIR-V pair in O(1),
+    /// updating `stats.spirv_compiled_shaders` and `stats.spirv_cache_hits`.
+    pub fn cache_glsl_shader_pair(
+        &mut self,
+        vs_src: &str,
+        fs_src: &str,
+    ) -> Result<Arc<GpuShaderPair>, Canvas3dError> {
+        if self.is_context_lost() {
+            return Err(Canvas3dError::ContextLost);
+        }
+        let (pair, _hit) = self
+            .gpu_backend
+            .cache_mut()
+            .get_or_compile_glsl_pair(vs_src, fs_src)
+            .map_err(|_| Canvas3dError::SpirvCompilationFailed)?;
+        self.sync_spirv_stats();
+        Ok(pair)
+    }
+
+    /// Compiles or fetches a cached WGSL vertex+fragment SPIR-V pair in O(1),
+    /// updating `stats.spirv_compiled_shaders` and `stats.spirv_cache_hits`.
+    pub fn cache_wgsl_shader_pair(
+        &mut self,
+        vs_src: &str,
+        vs_entry: &str,
+        fs_src: &str,
+        fs_entry: &str,
+    ) -> Result<Arc<GpuShaderPair>, Canvas3dError> {
+        if self.is_context_lost() {
+            return Err(Canvas3dError::ContextLost);
+        }
+        let (pair, _hit) = self
+            .gpu_backend
+            .cache_mut()
+            .get_or_compile_wgsl_pair(vs_src, vs_entry, fs_src, fs_entry)
+            .map_err(|_| Canvas3dError::SpirvCompilationFailed)?;
+        self.sync_spirv_stats();
+        Ok(pair)
+    }
+
+    /// Compiles or fetches a cached WGSL compute SPIR-V shader in O(1),
+    /// updating `stats.spirv_compiled_shaders` and `stats.spirv_cache_hits`.
+    pub fn cache_wgsl_compute_shader(
+        &mut self,
+        cs_src: &str,
+        cs_entry: &str,
+    ) -> Result<Arc<GpuComputeShader>, Canvas3dError> {
+        if self.is_context_lost() {
+            return Err(Canvas3dError::ContextLost);
+        }
+        let (shader, _hit) = self
+            .gpu_backend
+            .cache_mut()
+            .get_or_compile_wgsl_compute(cs_src, cs_entry)
+            .map_err(|_| Canvas3dError::SpirvCompilationFailed)?;
+        self.sync_spirv_stats();
+        Ok(shader)
+    }
+
+    /// Submits a [`GpuDispatchPacket`] to the Mesa NVK bridge, or transparently
+    /// falls back to the CPU software rasterizer when no hardware GPU is offered.
+    pub fn submit_gpu_packet(
+        &mut self,
+        packet: GpuDispatchPacket,
+        driver: Option<&mut dyn GpuDriverBridge>,
+    ) -> Result<GpuSubmitOutcome, Canvas3dError> {
+        if self.is_context_lost() {
+            return Err(Canvas3dError::ContextLost);
+        }
+        let outcome = self
+            .gpu_backend
+            .submit_packet(packet, driver)
+            .map_err(|_| Canvas3dError::GpuPipelineError)?;
+        if matches!(outcome, GpuSubmitOutcome::ExecutedOnGpu { .. }) {
+            self.swapchain.mark_dirty();
+        }
+        Ok(outcome)
+    }
+
+    #[inline]
+    fn sync_spirv_stats(&mut self) {
+        self.stats.spirv_compiled_shaders = self.gpu_backend.cache().compiled_shaders();
+        self.stats.spirv_cache_hits = self.gpu_backend.cache().cache_hits();
     }
 
     #[inline]
@@ -2147,5 +2268,68 @@ mod tests {
         // Near red panel must win over far blue panel under Reverse-Z in both eyes.
         assert_eq!(ctx.swapchain().front_pixel(10, 10), Some([255, 0, 0, 255]));
         assert_eq!(ctx.swapchain().front_pixel(30, 10), Some([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn canvas3d_spirv_cache_telemetry_and_gpu_fallback() {
+        let mut ctx = Canvas3dContext::new(
+            CanvasContextKind::WebGl2,
+            64,
+            64,
+            1.0,
+            Canvas3dAttributes::default(),
+        )
+        .unwrap();
+
+        let vs = "#version 450\nvoid main() { gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }\n";
+        let fs = "#version 450\nlayout(location = 0) out vec4 o;\nvoid main() { o = vec4(0.1, 0.9, 0.4, 1.0); }\n";
+        let cs = r#"
+            @group(0) @binding(0) var<storage, read_write> buf: array<u32>;
+            @compute @workgroup_size(32)
+            fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+                buf[gid.x] = buf[gid.x] + 1u;
+            }
+        "#;
+
+        assert_eq!(ctx.stats().spirv_compiled_shaders, 0);
+        assert_eq!(ctx.stats().spirv_cache_hits, 0);
+
+        // First compile populates cache (2 shader stages: VS + FS).
+        let pair1 = ctx.cache_glsl_shader_pair(vs, fs).unwrap();
+        assert!(pair1.is_valid_spirv());
+        assert_eq!(ctx.stats().spirv_compiled_shaders, 2);
+        assert_eq!(ctx.stats().spirv_cache_hits, 0);
+
+        // Second lookup hits O(1) cache without recompiling.
+        let pair2 = ctx.cache_glsl_shader_pair(vs, fs).unwrap();
+        assert!(Arc::ptr_eq(&pair1, &pair2));
+        assert_eq!(ctx.stats().spirv_compiled_shaders, 2);
+        assert_eq!(ctx.stats().spirv_cache_hits, 1);
+
+        // Compute shader compile + cache hit.
+        let cs1 = ctx.cache_wgsl_compute_shader(cs, "main").unwrap();
+        assert!(cs1.is_valid_spirv());
+        assert_eq!(ctx.stats().spirv_compiled_shaders, 3);
+        assert_eq!(ctx.stats().spirv_cache_hits, 1);
+        let cs2 = ctx.cache_wgsl_compute_shader(cs, "main").unwrap();
+        assert!(Arc::ptr_eq(&cs1, &cs2));
+        assert_eq!(ctx.stats().spirv_compiled_shaders, 3);
+        assert_eq!(ctx.stats().spirv_cache_hits, 2);
+
+        // Submitting a packet without hardware GPU falls back transparently to CPU.
+        let pkt = GpuDispatchPacket::draw(pair1.cache_key, 3, 1, [0, 0, 64, 64]);
+        let outcome = ctx.submit_gpu_packet(pkt.clone(), None).unwrap();
+        assert!(matches!(outcome, GpuSubmitOutcome::FallbackToCpu { .. }));
+
+        // Context loss rejects SPIR-V cache & GPU packet submission.
+        assert!(ctx.lose_context(ContextLossReason::GpuReset));
+        assert_eq!(
+            ctx.cache_glsl_shader_pair(vs, fs),
+            Err(Canvas3dError::ContextLost)
+        );
+        assert_eq!(
+            ctx.submit_gpu_packet(pkt, None),
+            Err(Canvas3dError::ContextLost)
+        );
     }
 }

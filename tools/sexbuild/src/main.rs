@@ -362,6 +362,10 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             // Children share this program's folder, grants and current folder
             // (crates/sex-std process glue); other systems ignore the variable.
             command.env("SEXOS_SHARE_FOLDER", "1");
+            // Each tool says on the serial line what its threads wait for when all of
+            // them have slept for minutes (crates/sex-std `watch`): a build that
+            // stops without a word is otherwise impossible to read.
+            command.env("SEXOS_STD_WATCH", "1");
             let status = command.status().map_err(|e| format!("cannot start {program}: {e}"))?;
             Ok(ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8))
         }

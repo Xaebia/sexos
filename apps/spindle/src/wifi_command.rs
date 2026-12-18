@@ -106,7 +106,7 @@ pub static mut WIFI: Wifi = Wifi {
     auto_pass_len: 0,
 };
 
-const USAGE: &[u8] = b"Use: wifi [scan | join N [PASSPHRASE] | saved | save [SSID [PASS]] | forget [SSID] | leave | ba on|off | replay on|off]";
+const USAGE: &[u8] = b"Use: wifi [scan | join N [PASSPHRASE] | saved | save [SSID [PASS]] | forget [SSID] | leave | ba on|off | replay on|off | trace on|off]";
 
 fn send(action: u64, a: u64, b: u64) -> bool {
     let (status, _) = sex_pdx::pdx_call(sex_pdx::SLOT_NET, ws::OP, action, a, b);
@@ -251,6 +251,16 @@ impl Wifi {
     pub fn auto_joining(&self) -> bool { self.auto_active }
     /// Spindle's loop polls while a reply is due (it may never come; see `RESEND_TICKS`).
     pub fn busy(&self) -> bool { self.waiting != Waiting::Nothing || self.auto_active }
+    /// Ticks until Wi-Fi next needs a turn, or `None` when idle.
+    pub fn next_wait_ms(&self, now: u64) -> Option<u64> {
+        if self.waiting != Waiting::Nothing {
+            return Some(self.asked_at.saturating_add(RESEND_TICKS).saturating_sub(now).clamp(1, 64));
+        }
+        if self.auto_active {
+            return Some(self.auto_next_at.saturating_sub(now).clamp(1, 64));
+        }
+        None
+    }
 
     fn stop_auto(&mut self) {
         self.auto_active = false;
@@ -373,8 +383,7 @@ impl Wifi {
 
     /// Asks again for an answer that never came. Only queries and passphrase parts are
     /// repeated: a repeated scan, join or leave would act twice, so those just end.
-    pub fn step(&mut self, sb: &mut crate::Scrollback) {
-        let now = sex_pdx::get_ticks();
+    pub fn step(&mut self, sb: &mut crate::Scrollback, now: u64) {
         if self.waiting == Waiting::Nothing {
             if self.auto_active && now >= self.auto_next_at {
                 if self.auto_polls >= AUTO_MAX_POLLS {
@@ -384,6 +393,7 @@ impl Wifi {
                 }
                 self.auto_polls += 1;
                 if self.ask(ws::STATE, 0, 0) {
+                    self.asked_at = now;
                     self.waiting = Waiting::AutoState;
                 } else {
                     self.stop_auto();
@@ -490,8 +500,8 @@ impl Wifi {
                 else { sb.push(b"Wi-Fi: the network service is unreachable."); }
                 return;
             }
-            (Some(k @ (b"ba" | b"replay")), Some(v @ (b"on" | b"off")), None) => {
-                let knob = if k == b"ba" { ws::TUNE_BA } else { ws::TUNE_REPLAY };
+            (Some(k @ (b"ba" | b"replay" | b"trace")), Some(v @ (b"on" | b"off")), None) => {
+                let knob = match k { b"ba" => ws::TUNE_BA, b"replay" => ws::TUNE_REPLAY, _ => ws::TUNE_TRACE };
                 if self.ask(ws::TUNE, knob, (v == b"on") as u64) { self.waiting = Waiting::State { scan: false, join: false, leave: false }; }
                 else { sb.push(b"Wi-Fi: the network service is unreachable."); }
                 return;

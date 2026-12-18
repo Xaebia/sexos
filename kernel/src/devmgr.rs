@@ -285,8 +285,12 @@ fn class_lease(dev: &crate::hal::pci::PciDevice, kind: crate::device_lease::Kind
         serial_println!("[kernel.pci.hda.snoop] {:02x}:{:02x}.{} no_snoop=off", dev.bus, dev.dev, dev.func);
     }
     if kind == crate::device_lease::Kind::Thunderbolt {
-        let ready = crate::device_lease::force_power(dev);
-        serial_println!("[kernel.pci.tb.force_power] {:02x}:{:02x}.{} fw_ready={}", dev.bus, dev.dev, dev.func, ready >> 31);
+        if first {
+            let ready = crate::device_lease::force_power(dev);
+            serial_println!("[kernel.pci.tb.force_power] {:02x}:{:02x}.{} fw_ready={}", dev.bus, dev.dev, dev.func, ready >> 31);
+        } else {
+            serial_println!("[devmgr.nhi.secondary] skipped_force_power=1 {:02x}:{:02x}.{}", dev.bus, dev.dev, dev.func);
+        }
     }
     let command = crate::boot_memory::lease_command(pd, dev, slot, view, view.length >= kind.registers_end() && view.length <= kind.view_max(),
         kind.command_bits(), "class", kind.dma().0);

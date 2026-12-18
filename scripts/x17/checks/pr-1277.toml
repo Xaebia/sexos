@@ -1,0 +1,15 @@
+# PR 1277: live hybrid Ed25519+ML-DSA-87 signed updates in Spindle + Files + sexos-release.
+name = "pr-1277"
+about = "sexfiles and Spindle boot cleanly with hybrid OTA verification wired into update path"
+proof = "P3"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexfiles', 'spindle']
+
+[[step]]
+send = "score mem"
+wait = 8
+expect = ['score mem free_mib=']
+forbid = ['(?i)panic', 'fault']
