@@ -3,7 +3,7 @@
   "subsystem": "architecture",
   "constitution": {
     "path": "ARCHITECTURE.md",
-    "sha256": "8d000b4222377e248ebcb266817a3b9f80bafc839c9ea698cb4398e4c1308ef9"
+    "sha256": "8e6e4b7a27ab979d396de77c27c4e48265cb6c25cab7d0c098c24aa825bcdd14"
   },
   "state_model": {
     "equation": "S[n+1] = T(S[n], I[n], C)",
