@@ -2319,7 +2319,7 @@ fn render_privacy(
     draw_toggle_row(
         buf, w, h, g, gui, pal, x, y, cw,
         b"Opt-in anonymized crash reports",
-        b"Off by default. Scrubs paths, tokens, keys, IPs and emails.",
+        b"Off by default. Consent only: nothing is sent yet.",
         telemetry_on,
         UiAction::ToggleBoolSetting(id::TELEMETRY_OPT_IN),
         false,

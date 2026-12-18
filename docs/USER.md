@@ -155,9 +155,9 @@ SexOS ships with crash telemetry **strictly turned off**:
   - Home/media paths (`/home/<user>`, `/Users/<user>`, `C:\Users\<user>`, `/media/<vol>`)
   - Tokens, API keys, passwords, passphrases, passkeys, cookies, `Authorization: Bearer ...`, URL userinfo, PEM private keys
   - Email addresses, IPv4 addresses, MAC addresses, serial/UUID/machine IDs
-- Diagnostic fields stay intact: panic message, `rip`, `addr`, `vector`, `error`, `pd`, `seq`, `uptime_ms`, OS version, and crate versions.
+- Diagnostic fields stay intact (the scrubber is pattern-based: it catches the listed shapes, not every possible personal detail in free text): panic message, `rip`, `addr`, `vector`, `error`, `pd`, `seq`, `uptime_ms`, OS version, and crate versions.
 
-Nothing is uploaded automatically unless you explicitly opt in.
+**SexOS 1.0 beta sends no crash reports, whatever this setting says.** No program uploads or sends a crash bundle anywhere; there is no reporter or server yet. The setting records your consent ahead of time, and today it only decides whether the bundle formatter above produces anything. Turning it on sends nothing.
 
 ---
 

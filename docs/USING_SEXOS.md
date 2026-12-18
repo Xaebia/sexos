@@ -79,7 +79,7 @@ A program can reach only its own folder (`/data/NAME`) plus any file you pass wi
 - **Jot** — notepad (`edit FILE`, Ctrl+S to save).
 - **Quil** — code editor / workstation.
 - **Loom** — visual file manager.
-- **Tatami** — Settings (`/system/settings.toml`), including `Privacy & Security → Opt-in anonymized crash reports` (`privacy.telemetry_opt_in`, default `false`).
+- **Tatami** — Settings (`/system/settings.toml`), including `Privacy & Security → Opt-in anonymized crash reports` (`privacy.telemetry_opt_in`, default `false`; a consent switch only, nothing is sent in 1.0 beta).
 - **View / Gaze** — image viewers (`run view @photo.png`).
 - **Vellum** — PDF document viewer (`run vellum @doc.pdf`).
 - **Qupid** — audio and video player.
@@ -92,4 +92,4 @@ To write your own native SexOS app, start with `crates/sex-app` and `apps/jot`.
 
 If a service such as `sexfiles` or `sexnet` faults, the kernel restarts it automatically in place (only the in-flight request is lost). Use `crashes` and `hw` in Spindle to inspect what happened; see [Troubleshooting](TROUBLESHOOTING.md) for safe start, Tether, dual-boot, Wi-Fi, and GPU switching steps.
 
-Crash reporting/upload is **strictly OFF by default** (`privacy.telemetry_opt_in = false`, config ID `0087`). See [User Guide — Privacy & Crash Telemetry](USER.md#privacy--crash-telemetry-strictly-off-by-default).
+SexOS sends no crash reports: there is no upload. The consent setting `privacy.telemetry_opt_in` (config ID `0087`) is **OFF by default**, and turning it on sends nothing in 1.0 beta. See [User Guide — Privacy & Crash Telemetry](USER.md#privacy--crash-telemetry-strictly-off-by-default).

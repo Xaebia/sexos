@@ -79,7 +79,7 @@ Every remote command prints visibly on the SexOS screen as `remote> ...`.
 When SexOS booted with **"report to the Mac (no typing)"** and has network connectivity:
 
 ```sh
-python3 tether_host.py connect --scan
+python3 scripts/tether_host.py connect --scan
 ```
 
 ### Expected Tether guardrails & fixes
@@ -191,6 +191,6 @@ Capture `[nvidia.*]` and `gpu nvidia status` lines if the driver does not come u
 ## Filing a Privacy-Safe Bug Report
 
 1. Inspect local crashes with `crashes` and hardware lines with `hw`.
-2. **Before pasting logs publicly**, remove Wi-Fi passphrases, tokens, passkeys, email addresses, home paths, local IPs, and MAC addresses (or run them through `sex_pdx::crash_log::scrub_crash_bundle()`).
-3. Remember: opt-in crash telemetry (`privacy.telemetry_opt_in`, config ID `0087`) is **strictly OFF by default**.
+2. **Before pasting logs publicly**, remove Wi-Fi passphrases, tokens, passkeys, email addresses, home paths, local IPs, and MAC addresses by hand (the `sex_pdx::crash_log::scrub_crash_bundle()` scrubber is a library function, not a command you can run on a log yet).
+3. Remember: SexOS sends no crash reports itself (the `privacy.telemetry_opt_in` consent setting, config ID `0087`, is OFF by default and sends nothing even when on), so a bug report is the only way we see your crash.
 4. Open an issue at <https://github.com/Xaebia/sexos/issues> with the model name, BIOS mode (Hybrid/RAID/AHCI), Limine entry used, and the redacted log snippet.

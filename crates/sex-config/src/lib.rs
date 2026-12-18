@@ -198,8 +198,8 @@ pub mod id {
     pub const STARTUP_CUSTOMIZED: u16 = 67;
     /// Auto-hide SilkBar (0 = always visible, 1 = collapse & reveal on top-edge hover for 2.5s).
     pub const SILKBAR_AUTOHIDE: u16 = 68;
-    /// Opt-in anonymized crash telemetry export/upload (0 = strictly OFF, 1 = allowed).
-    /// Config IDs 69..=86 are reserved by parallel Megawave 5/6 lanes.
+    /// Consent to export anonymized crash bundles (0 = OFF, the default; 1 = allowed).
+    /// Gates `sex_pdx::crash_log::format_telemetry_bundle`; nothing sends a bundle yet.
     pub const TELEMETRY_OPT_IN: u16 = 87;
 }
 
