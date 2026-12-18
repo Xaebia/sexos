@@ -72,6 +72,9 @@ PINS = (
     ('observer', 'crates/sex-pdx/src/crash_log.rs', '6e709ca65ecda495a9ec2d57f869022b7b50906fcff39da98dbb2fd2ab7a326e'),  # Gemini mw3: optional BOOT services 50..=55 get names and service_pd lookup; no wait change., 2026-12-18
 
     ('timed', 'apps/spindle/src/main.rs', '42047298aa9b356a77cb5e932ce11d4d63ea13b096b8685e9572c223a6a743a6'),  # Gemini mw3: crashes command gains clear/all, names the crashed domain; no wait or timer code changed., 2026-12-18
+    ('timed', 'servers/sexusb/src/main.rs', 'c4476541640d90aba7cc9de5f17d8219f94c7d10eff2e8def5f7581366dadf4a'),  # Switched FIDO/fingerprint/TBT dispatch to 0x348..0x34B with fido_caller_allowed; wait loop unchanged, 2026-12-18
+
+    ('timed', 'apps/spindle/src/main.rs', 'be27123cc81e91f243bb183c217704fa23b3db889aab3cf411520ea7f3d27799'),  # Added fido, fp, and monitors shell commands; timer-wait loop unchanged, 2026-12-18
 
     ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of master (RTX fold 1501) with the program pool lifecycle grants: both reviewed, grants only at BOOT, 2026-12-18
 
@@ -105,6 +108,7 @@ PINS = (
     ('timed', 'apps/spindle/src/main.rs', '2a579bb8e90ff13f48fe90ed1864523ab4ce32ec2959e367293b4cf6e3caeea2'),  # crashes_command gains since <seq> cursor dump; main wait loop unchanged, 2026-12-18
 
     ('acpi', '830b1f7b748d7422beb32928c35b2177cd08c07da66c79cbbb07c0e8bdaa5c6b', '79d6d9b48bee5d84e868366b3e3454b3fab1436eed2bdb584712455d5dacc78c'),  # power.rs adds RAPL op 7 and rapl_delta_uj helper; sexacpi main loop self-wait unchanged, 2026-12-18
+    ('timed', 'servers/sexusb/src/main.rs', '3740ff84f1d1ac50147d2b7af9919582cd319beac835e9667315804256825fe5'),  # wire FIDO pump and FIDO/fingerprint/TB PDX handlers; quiet/wait unchanged, 2026-12-18
 
     ('observer', 'kernel/src/app_resources.rs', '619838006bec92261fcea4daf28b116b62f1fbe4bf182e5a8712f939895fca31'),  # Merge of the boot image capture change (PR 1504: capture_boot_image takes segment spans from the shared image parse) with the GPU memory loan (PR 1501: watches, end_loans). Both were pinned separately; no observer path changed by the merge., 2026-12-18
 

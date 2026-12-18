@@ -320,6 +320,7 @@ members = [
     "servers/sex-comms",
     "crates/sex-debrid",
     "servers/sex-debrid",
+    "crates/sex-fingerprint",
 ]
 [workspace.package]
 license = "GPL-3.0-only"

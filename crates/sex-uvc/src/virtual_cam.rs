@@ -397,6 +397,34 @@ impl RingSlot {
     }
 }
 
+/// Fit `(w, h)` within a YUY2 `FrameBank` slot byte budget (`max_slot_bytes`), preserving
+/// aspect ratio cleanly with even width/height >= 16 (when `max_slot_bytes >= 512`).
+pub fn fit_yuy2_slot(w: usize, h: usize, max_slot_bytes: usize) -> (usize, usize) {
+    let w = (w.max(16) & !1).min(4096);
+    let h = (h.max(16) & !1).min(4096);
+    if w.saturating_mul(h).saturating_mul(2) <= max_slot_bytes {
+        return (w, h);
+    }
+    let max_pixels = max_slot_bytes / 2;
+    let (mut pw, mut ph) = if w >= h {
+        let pw = 320usize;
+        let ph = ((pw * h) / w).clamp(16, 240) & !1;
+        (pw, ph)
+    } else {
+        let ph = 240usize;
+        let pw = ((ph * w) / h).clamp(16, 320) & !1;
+        (pw, ph)
+    };
+    while pw.saturating_mul(ph) > max_pixels && (pw > 16 || ph > 16) {
+        if pw >= ph && pw > 16 {
+            pw = (pw - 2).max(16);
+        } else if ph > 16 {
+            ph = (ph - 2).max(16);
+        }
+    }
+    (pw, ph)
+}
+
 /// Bounded double-buffered virtual camera ring connecting `Cabaret` to `sexuvc`,
 /// `Flirt`, and `Kaleidoscope` without kernel-level `v4l2loopback`.
 #[derive(Clone, Debug)]
@@ -768,5 +796,31 @@ mod tests {
             ring.publish_rgba(16, 16, 30, VirtualCamFormat::Rgba32, false, &big),
             Err(VirtualCamError::FrameTooLarge)
         );
+    }
+
+    #[test]
+    fn fit_yuy2_slot_keeps_privacy_and_virtual_frames_within_frame_bank_cap() {
+        const FRAME_SLOT_BYTES: usize = 254 * 1024;
+        for (w, h) in [(0, 0), (320, 240), (640, 480), (1280, 720), (1920, 1080), (480, 640)] {
+            let (pw, ph) = fit_yuy2_slot(w, h, FRAME_SLOT_BYTES);
+            assert!(pw >= 16 && ph >= 16 && pw % 2 == 0 && ph % 2 == 0);
+            let yuy2_len = pw * ph * 2;
+            assert!(yuy2_len <= FRAME_SLOT_BYTES, "{w}x{h} -> {pw}x{ph} = {yuy2_len}");
+            let rgba = make_solid_rgba(pw, ph, 0x14, 0x16, 0x1C, 0xFF);
+            let mut yuy2 = vec![0u8; yuy2_len];
+            rgba_to_yuy2(&rgba, pw, ph, &mut yuy2).unwrap();
+            let mut ring = VirtualCamRing::with_max_frame(
+                VirtualCamSource::Program,
+                640,
+                480,
+                VirtualCamFormat::Yuy2,
+            )
+            .unwrap();
+            let hdr = ring.publish(pw as u32, ph as u32, 30, VirtualCamFormat::Yuy2, true, &yuy2).unwrap();
+            let (latest_hdr, payload) = ring.latest().unwrap();
+            assert_eq!(*latest_hdr, hdr);
+            assert_eq!(payload.len(), yuy2_len);
+            assert!(payload.len() <= FRAME_SLOT_BYTES);
+        }
     }
 }
