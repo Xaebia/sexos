@@ -64,6 +64,9 @@ pub mod browser_sources;
 #[path = "{CRATES}/sex-pdx/src/memory_region.rs"]
 pub mod memory_region;
 #[allow(dead_code)]
+#[path = "{CRATES}/sex-pdx/src/program_pool.rs"]
+pub mod program_pool;
+#[allow(dead_code)]
 #[path = "{CRATES}/sex-pdx/src/web.rs"]
 pub mod web;
 #[allow(dead_code)]
@@ -91,7 +94,13 @@ pub fn get_ticks() -> u64 {{ TICKS.with(|t| t.get()) }}
 pub fn set_ticks(t: u64) {{ TICKS.with(|c| c.set(t)); }}
 
 pub fn memory_region_view(slot: u64, _offset: u64, _length: u64, _rights: u8) -> Result<memory_region::RegionView, u64> {{
-    let idx = slot.checked_sub(web::PROVIDER_SLOT_BASE).ok_or(1u64)? as usize;
+    let idx = if slot >= web::PROVIDER_SLOT_BASE && slot < web::PROVIDER_SLOT_BASE + web::PROGRAM_INDEX_BASE as u64 {{
+        (slot - web::PROVIDER_SLOT_BASE) as usize
+    }} else if let Some((row, program_pool::Grant::Provider)) = program_pool::of_slot(program_pool::Holder::Net, slot as usize) {{
+        web::PROGRAM_INDEX_BASE + row
+    }} else {{
+        return Err(1);
+    }};
     if idx >= 64 {{ return Err(1); }}
     let ptr = REGIONS.with(|r| {{
         let mut guard = r.borrow_mut();

@@ -1601,7 +1601,7 @@ mod tests {
             .or_else(|| program_index(who.pd).map(|k| w::PROGRAM_INDEX_BASE + k))
             .unwrap();
         let v = sex_pdx::memory_region_view(
-            w::PROVIDER_SLOT_BASE + idx as u64,
+            w::provider_slot(idx),
             0,
             w::REGION_BYTES as u64,
             QUERY_VIEW | READ | WRITE,
