@@ -21,27 +21,16 @@ extern "C" {
     fn runtime_entry(argc: i32, argv: *const *const c_char, env: *const *const c_char) -> !;
 }
 
-/// The stack pointer the program was entered with: the top page of the main task's
-/// stack (`main_stack`).
-static mut START_RSP: usize = 0;
-
-/// Where the program starts: notes the entry stack pointer, then `start`.
-#[unsafe(naked)]
-#[no_mangle]
-pub unsafe extern "C" fn _start() -> ! {
-    core::arch::naked_asm!("mov [rip + {rsp}], rsp", "jmp {start}", rsp = sym START_RSP, start = sym start);
-}
-
 /// The main task's stack as (lowest address, bytes): the top is the page above the
-/// entry stack pointer, the size the program's own PT_GNU_STACK request as the loader
-/// grants it (0 means 1 MiB, at most 256 MiB, whole pages; kernel app_resources.rs).
-/// Only the top pages exist at first; the rest appear on first touch. None before start.
+/// current main-thread stack marker, the size the program's own PT_GNU_STACK request
+/// as the loader grants it (0 means 1 MiB, at most 256 MiB, whole pages; kernel app_resources.rs).
+/// Only the top pages exist at first; the rest appear on first touch.
 pub fn main_stack() -> Option<(usize, usize)> {
     const STACK_DEFAULT: u64 = 1 << 20;
     const STACK_MAX: u64 = 256 << 20;
     const PT_GNU_STACK: u32 = 0x6474_e551;
-    let rsp = unsafe { core::ptr::addr_of!(START_RSP).read() };
-    if rsp == 0 { return None; }
+    let marker: u8 = 0;
+    let rsp = (&raw const marker) as usize;
     let top = (rsp + 4095) & !4095;
     extern "C" {
         static __ehdr_start: u8;
@@ -75,9 +64,10 @@ pub unsafe extern "C" fn sys_sexos_main_stack(low: *mut usize, bytes: *mut usize
     }
 }
 
-/// The program proper: its thread-local block first (std keeps its state there), then
-/// the words it was started with, then std.
-unsafe extern "C" fn start() -> ! {
+/// Where the program starts: its thread-local block first (std keeps its state there),
+/// then the words it was started with, then std.
+#[no_mangle]
+pub unsafe extern "C" fn _start() -> ! {
     if !sex_app::tls::init() { sex_pdx::task_finish(3); }
     let mut line = [0u8; w::ARGS_MAX];
     let n = files::args(&mut line);

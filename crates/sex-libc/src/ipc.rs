@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Intra-process `pipe`/`pipe2` ring buffer and `eventfd` counter state machine.
 //!
-//! On `target_os = "hermit"` (`x86_64-sex-std.json`), `posix.rs` forwards `pipe`,
-//! `pipe2`, `eventfd`, `eventfd_read`, and `eventfd_write` to `sex-std`'s unified
-//! descriptor table (`sys_sexos_pipe` / `sys_eventfd`) so `poll()` and `select()`
-//! share the same descriptors. On host unit tests (and `no_std` targets without
-//! `sex-std`), this module provides the self-contained ring and counter logic.
+//! On `target_os = "hermit"` (`x86_64-sex-std.json`):
+//! - `posix.rs` calls `validate_pipe2_flags`, `O_*`, `EFD_*` and forwards `pipe`/`pipe2`/`eventfd`
+//!   to `sex-std`'s unified descriptor table (`sys_sexos_pipe`, `sys_eventfd`).
+//! - `posix_net.rs` and `locale.rs` (`syscall`) call `AF_UNIX`, `SOCK_*`, `SHUT_*`, `EPOLL_*`,
+//!   and `epoll_event` and forward `socketpair`/`epoll_*` to `sex-std` (`sys_sexos_socketpair`,
+//!   `sys_sexos_epoll_create1`, `sys_sexos_epoll_ctl`, `sys_sexos_epoll_wait`).
+//! - The in-crate `#[cfg(test)]` `SocketPairEnd` / `EpollInstance` / `local` models run ONLY
+//!   in host unit tests and are not compiled on SexOS.
 use crate::{c_int, c_uint, set_errno, EAGAIN, EBADF, EINVAL, EPIPE};
-#[cfg(any(test, target_os = "none"))]
+#[cfg(test)]
 use crate::EFAULT;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+#[cfg(test)]
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -85,14 +89,17 @@ impl PipeRing {
         unsafe { (*self.ring.get()).len() }
     }
 
+    #[cfg(test)]
     pub fn readers(&self) -> usize {
         self.readers.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub fn writers(&self) -> usize {
         self.writers.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub fn has_space(&self) -> bool {
         let _held = self.buf.lock();
         unsafe { (*self.ring.get()).len() < self.cap }
@@ -297,7 +304,8 @@ pub struct epoll_event {
     pub data: u64,
 }
 
-/// Bidirectional intra-process `socketpair` endpoint (`AF_UNIX`, `SOCK_STREAM` or `SOCK_DGRAM`).
+/// Bidirectional intra-process `socketpair` endpoint (`AF_UNIX`, `SOCK_STREAM` or `SOCK_DGRAM`; host test model).
+#[cfg(test)]
 pub struct SocketPairEnd {
     pub rx: Arc<PipeRing>,
     pub tx: Arc<PipeRing>,
@@ -307,6 +315,7 @@ pub struct SocketPairEnd {
     wr_shut: AtomicBool,
 }
 
+#[cfg(test)]
 impl SocketPairEnd {
     pub fn pair(dgram: bool, nonblocking: bool) -> (Arc<Self>, Arc<Self>) {
         let a_to_b = PipeRing::new(PIPE_RING_CAP);
@@ -500,6 +509,7 @@ impl SocketPairEnd {
     }
 }
 
+#[cfg(test)]
 impl Drop for SocketPairEnd {
     fn drop(&mut self) {
         if !self.rd_shut.swap(true, Ordering::AcqRel) {
@@ -511,7 +521,8 @@ impl Drop for SocketPairEnd {
     }
 }
 
-/// One registered descriptor inside an [`EpollInstance`].
+/// One registered descriptor inside an [`EpollInstance`] (host test model).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EpollEntry {
     pub fd: c_int,
@@ -521,15 +532,18 @@ pub struct EpollEntry {
     pub armed: bool,
 }
 
-/// Linux-compatible `epoll` interest set + edge/one-shot readiness state machine.
+/// Linux-compatible `epoll` interest set + edge/one-shot readiness state machine (host test model).
+#[cfg(test)]
 pub struct EpollInstance {
     lock: crate::pthread::spin_lock::Lock,
     entries: core::cell::UnsafeCell<Vec<EpollEntry>>,
     pub cloexec: bool,
 }
 
+#[cfg(test)]
 unsafe impl Sync for EpollInstance {}
 
+#[cfg(test)]
 impl EpollInstance {
     pub fn new(cloexec: bool) -> Self {
         Self {
@@ -615,9 +629,8 @@ impl EpollInstance {
     }
 }
 
-/// Self-contained local descriptor table for host unit tests (and `no_std` targets
-/// that lack `sex-std`'s table).
-#[cfg(any(test, target_os = "none"))]
+/// Self-contained local descriptor table for host unit tests only (SexOS uses `sex-std`).
+#[cfg(test)]
 pub mod local {
     use super::*;
     use alloc::vec::Vec;

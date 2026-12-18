@@ -38,6 +38,8 @@ pub enum InputEvent {
     PointerButton { button: u32, pressed: bool },
     Scroll { delta_y: i32 },
     Configure { width: u32, height: u32 },
+    /// Explicit user-initiated paste gesture (e.g., Ctrl+V inside the focused cell).
+    UserPaste,
 }
 
 /// Committed `0x00RRGGBB` pixel surface owned by a Crossdress Linux GUI window.
@@ -152,6 +154,7 @@ pub struct DisplayBridge {
     pub x11_tx: VecDeque<u8>,
     pub total_commits: u64,
     pub total_inputs: u64,
+    user_paste_grants: u32,
 }
 
 impl Default for DisplayBridge {
@@ -177,6 +180,7 @@ impl Default for DisplayBridge {
             x11_tx: VecDeque::new(),
             total_commits: 0,
             total_inputs: 0,
+            user_paste_grants: 0,
         }
     }
 }
@@ -498,7 +502,12 @@ impl DisplayBridge {
                 }
             }
             (ObjKind::DataDevice, 101) => {
+                if self.user_paste_grants == 0 {
+                    return;
+                }
                 if let Some((mime, _)) = read_wl_str(payload, 0) {
+                    self.user_paste_grants -= 1;
+                    clipboard.arm_user_paste();
                     if let Ok((clean_mime, bytes)) = clipboard.pull_to_guest(&mime, host_clip) {
                         let offer_id = self.next_server_obj;
                         self.next_server_obj += 1;
@@ -742,6 +751,9 @@ impl DisplayBridge {
                 if let Some(xid) = xs {
                     push_wl_event(&mut self.tx_events, xid, 0, &serial.to_le_bytes());
                 }
+            }
+            InputEvent::UserPaste => {
+                self.user_paste_grants = self.user_paste_grants.saturating_add(1);
             }
         }
     }

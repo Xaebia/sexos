@@ -729,7 +729,12 @@ impl LinuxHost for SingleWindowLinuxHost<'_> {
         while let Some(ev) = self.window.poll() {
             match ev {
                 Event::Close => *self.closed = true,
-                Event::Key(k) => out.push(InputEvent::Key { scancode: k.code as u32, pressed: true }),
+                Event::Key(k) => {
+                    if k.control && matches!(k.char(), Some('v') | Some('V')) {
+                        out.push(InputEvent::UserPaste);
+                    }
+                    out.push(InputEvent::Key { scancode: k.code as u32, pressed: true });
+                }
                 Event::KeyUp(k) => out.push(InputEvent::Key { scancode: k.code as u32, pressed: false }),
                 Event::Resize { width, height } => out.push(InputEvent::Configure {
                     width: width as u32,
