@@ -18,7 +18,8 @@ SRC=$WORK/WebKit
 if [[ ! -d "$SRC/.git" ]]; then
   git clone --depth 1 --filter=blob:none --sparse -b "$BRANCH" https://github.com/WebKit/WebKit.git "$SRC"
   git -C "$SRC" sparse-checkout set Source/WTF Source/bmalloc Source/JavaScriptCore Source/cmake \
-    Source/ThirdParty/simdutf Source/ThirdParty/unifdef Source/ThirdParty/capstone Tools/Scripts Tools/CMake
+    Source/ThirdParty/simdutf Source/ThirdParty/unifdef Source/ThirdParty/capstone Source/ThirdParty/gtest Source/ThirdParty/gmock Source/WebGPU \
+    Tools/Scripts Tools/CMake Tools/TestWebKitAPI Tools/TestRunnerShared
 fi
 echo "[jsc.build] WebKit $BRANCH at $(git -C "$SRC" rev-parse --short HEAD)"
 python3 "$ROOT/ports/jsc/sexos.py" "$SRC"
