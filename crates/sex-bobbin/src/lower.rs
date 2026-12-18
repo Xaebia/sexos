@@ -111,13 +111,14 @@ pub struct Kernel {
 /// Compiler limits, for tests that want spills without a 254-register kernel.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
-    /// Registers a thread may use (R0..R(max-1)); at most 253.
+    /// The kernel's register count, as ptxas -maxrregcount: R0..R(max-3) hold values (the
+    /// count names two past the last one used); 16 to 255.
     pub max_regs: u32,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { max_regs: 253 }
+        Options { max_regs: 255 }
     }
 }
 
@@ -964,7 +965,8 @@ pub fn compile(words: &[u32]) -> Result<Kernel, Error> {
 
 /// [`compile`] under explicit limits.
 pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
-    let limit = opts.max_regs.clamp(16, 253) as usize;
+    // The count names two registers past the last one used (see `allocate`).
+    let limit = opts.max_regs.clamp(16, 255) as usize - 2;
     let m = Module::parse(words)?;
     let mut l = Lower {
         tys: BTreeMap::new(),
@@ -3262,8 +3264,11 @@ fn allocate(code: &[VInstr], widths: &[u8], loops: &[(usize, usize)], limit: usi
         }
         out.push(ins);
     }
-    // Ampere allocates registers per thread in steps of 8; R0..R(high-1) are used.
-    let regs = ((high as u32).max(1) + 7) & !7;
+    // R0..R(high-1) are used. Like ptxas (its "Used N registers" is the highest Rn + 3 on
+    // sm_70+: -maxrregcount 48 gives R45 at most), the count names two registers past the
+    // last one used: a kernel whose count covered only its own registers (R47 at 48) hung
+    // the RTX (zebra_matvec_q4k, x17 v497). Ampere allocates in steps of 8; 255 at most.
+    let regs = (((high as u32).max(1) + 2 + 7) & !7).min(255);
     Ok((out, regs.max(16)))
 }
 
