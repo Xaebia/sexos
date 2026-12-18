@@ -732,8 +732,9 @@ impl Gpu {
                 }
                 (_, 0x381) | (_, 0x386) => {
                     assert!(bit(72), "64-bit address");
+                    let half = f(73, 3) == 2;
                     let words = match f(73, 3) {
-                        4 => 1,
+                        2 | 4 => 1,
                         6 if opc == 0x381 => 4,
                         m => panic!("memory size {m}"),
                     };
@@ -741,7 +742,18 @@ impl Gpu {
                     let addr = reg(&r, an) as u64 | (reg(&r, an + 1) as u64) << 32;
                     let off = ((f(40, 24) as i64) << 40 >> 40) as i64;
                     let va = (addr as i64 + off) as u64;
-                    if opc == 0x381 {
+                    if half {
+                        // LDG/STG.U16: two bytes, zero-extended on load.
+                        assert!(va % 2 == 0, "16-bit access at {va:#x} not aligned");
+                        let i = self.at(va);
+                        if opc == 0x381 {
+                            let v = u16::from_le_bytes([self.mem[i], self.mem[i + 1]]) as u32;
+                            set(&mut r, d, v);
+                        } else {
+                            let v = (reg(&r, f(32, 8)) as u16).to_le_bytes();
+                            self.mem[i..i + 2].copy_from_slice(&v);
+                        }
+                    } else if opc == 0x381 {
                         assert!(va % (4 * words) == 0, "LDG at {va:#x} not aligned to its size");
                         for k in 0..words {
                             let v = self.r32(va + 4 * k);
@@ -1463,5 +1475,45 @@ fn shader_language_kernels_run() {
                 assert!(lang::close(g, w, t), "{} binding {binding} word {i}: got {g:#010x} ({}) want {w:#010x} ({})", case.name, f32::from_bits(g), f32::from_bits(w));
             }
         }
+    }
+}
+
+#[test]
+fn half_floats_load_compute_convert_and_store() {
+    let k = compile(&samples::half_math()).unwrap();
+    assert!(k.code.iter().any(|i| matches!(i.op, sex_bobbin::sm86::Op::Hop2 { op: sex_bobbin::sm86::H2::Fma, .. })));
+    let n = 200usize;
+    let h = |v: f32| sex_bobbin::tensor::f32_to_f16(v);
+    let x: Vec<u16> = (0..256).map(|i| h((i as f32 - 100.0) * 0.125)).collect();
+    let y: Vec<u16> = (0..256).map(|i| h(1.5 - (i % 17) as f32 * 0.25)).collect();
+    let pack = |v: &[u16]| -> Vec<u32> { v.chunks(2).map(|c| c[0] as u32 | (c[1] as u32) << 16).collect() };
+    let mut cx = Ctx::new();
+    let (va, vb) = (cx.buffer_u32(&pack(&x)), cx.buffer_u32(&pack(&y)));
+    let vo = cx.buffer_u32(&vec![0xdead_beef; 128]);
+    let vf = cx.buffer_u32(&vec![0xdead_beef; 256]);
+    let mut root = Root::default();
+    root.set_buffer(0, va, 512).unwrap();
+    root.set_buffer(1, vb, 512).unwrap();
+    root.set_buffer(2, vo, 512).unwrap();
+    root.set_buffer(3, vf, 1024).unwrap();
+    root.set_push(0, &[n as u32]).unwrap();
+    cx.run(&k, &mut root, [(n as u32).div_ceil(64), 1, 1]);
+    let (o, fo) = (cx.read(vo, 128), cx.read(vf, 256));
+    let r16 = |v: f64| f64_to_half_bits(v);
+    let f = |b: u16| half_bits_to_f32(b) as f64;
+    for i in 0..256 {
+        let got_o = (o[i / 2] >> (16 * (i % 2))) as u16;
+        if i >= n {
+            assert_eq!(got_o, if i % 2 == 0 { 0xbeef } else { 0xdead }, "o[{i}] untouched");
+            assert_eq!(fo[i], 0xdead_beef, "f[{i}] untouched");
+            continue;
+        }
+        let s = r16(f(x[i]) + f(y[i]));
+        let p = r16(f(s) * f(x[i]));
+        let q = r16(f(p) * f(y[i]) + f(s));
+        assert_eq!(got_o, q ^ 0x8000, "o[{i}]");
+        let d = r16(f(x[i]) - f(y[i]));
+        let want = (f(q) as f32) + (f(d) as f32) * 0.5;
+        assert_eq!(f32::from_bits(fo[i]), want, "f[{i}]");
     }
 }

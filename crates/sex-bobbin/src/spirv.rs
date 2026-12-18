@@ -97,6 +97,7 @@ pub mod op {
     pub const CONVERT_S_TO_F: u16 = 111;
     pub const S_NEGATE: u16 = 126;
     pub const F_NEGATE: u16 = 127;
+    pub const F_CONVERT: u16 = 115;
     pub const S_DIV: u16 = 135;
     pub const S_REM: u16 = 138;
     pub const S_MOD: u16 = 139;

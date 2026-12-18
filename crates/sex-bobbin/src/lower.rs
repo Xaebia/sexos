@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 
 use crate::abi;
 use crate::sched;
-use crate::sm86::{self, AtomOp, Cmp, Ctl, Instr, Mem, Mufu, OpR, Round, SrcR};
+use crate::sm86::{self, H2, AtomOp, Cmp, Ctl, Instr, Mem, Mufu, OpR, Round, SrcR};
 use crate::spirv::{builtin, deco, glsl, op, storage, Error, Module, EXEC_MODEL_GL_COMPUTE, EXEC_MODE_LOCAL_SIZE, GLSL_COS, GLSL_EXP, GLSL_FMA, GLSL_FMAX, GLSL_INVERSE_SQRT, GLSL_SIN, GLSL_UNPACK_HALF_2X16};
 
 /// A virtual register: a value and which 32-bit word of it.
@@ -239,6 +239,38 @@ impl Lower {
     }
     fn is_float(&self, ty: u32) -> bool {
         matches!(self.tys.get(&ty), Some(Ty::Float { .. }))
+    }
+    fn is_f16(&self, ty: u32) -> bool {
+        matches!(self.tys.get(&ty), Some(Ty::Float { width: 16 }))
+    }
+    /// A 32-bit scalar, or a 16-bit float (kept in a register's low half; buffers of
+    /// them are read and written with LDG/STG.U16).
+    fn scalar32_or_f16(&self, ty: u32) -> Result<(), Error> {
+        if self.is_f16(ty) {
+            return Ok(());
+        }
+        self.scalar32(ty)
+    }
+    /// `d = op(a, b(, c))` on halves in the low 16 bits (HADD2/HMUL2/HFMA2 with every
+    /// source's low half broadcast, as ptxas does for scalar `.f16`).
+    fn half_op(&mut self, op: H2, a: Val, b: Val, c: Option<Val>) -> Result<Val, Error> {
+        let (a, b) = (self.reg(a)?, self.reg(b)?);
+        let c = match c {
+            Some(c) => self.reg(c)?,
+            None => a,
+        };
+        let d = (self.val(1), 0);
+        self.emit(OpR::Hop2 { d, a, b, c, op, sw: [sm86::H0_H0; 3] });
+        Ok(Val::R(d))
+    }
+    fn half_neg(&mut self, x: Val) -> Result<Val, Error> {
+        if let Val::K(k) = x {
+            return Ok(Val::K(k ^ 0x8000));
+        }
+        let r = self.reg(x)?;
+        let d = (self.val(1), 0);
+        self.emit(OpR::Lop3 { d, a: r, b: SrcR::Imm(0x8000), c: VRZ, lut: 0x3c });
+        Ok(Val::R(d))
     }
     fn is_signed(&self, ty: u32) -> bool {
         matches!(self.tys.get(&ty), Some(Ty::Int { signed: true, .. }))
@@ -1625,10 +1657,11 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 let (ty, id, ptr) = (arg(0)?, arg(1)?, arg(2)?);
                 let v = match l.get(ptr)? {
                     Val::BufPtr { binding, index, stride, offset } => {
-                        l.scalar32(ty)?;
+                        l.scalar32_or_f16(ty)?;
+                        let mem = if l.is_f16(ty) { Mem::U16 } else { Mem::B32 };
                         let (addr, off) = l.address(binding, index, stride, offset)?;
                         let d = (l.val(1), 0);
-                        l.emit(OpR::Ldg { d, addr, off, mem: Mem::B32 });
+                        l.emit(OpR::Ldg { d, addr, off, mem });
                         Val::R(d)
                     }
                     Val::PushPtr { offset } => {
@@ -1662,7 +1695,9 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                         let v = l.get(obj)?;
                         let data = l.reg(v)?;
                         let (addr, off) = l.address(binding, index, stride, offset)?;
-                        l.emit(OpR::Stg { addr, data, off, mem: Mem::B32 });
+                        // Only 16-bit elements have a 2-byte stride.
+                        let mem = if stride == 2 { Mem::U16 } else { Mem::B32 };
+                        l.emit(OpR::Stg { addr, data, off, mem });
                     }
                     Val::VarPtr { var, comp } => {
                         let v = l.get(obj)?;
@@ -1693,7 +1728,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                             (_, 1) => Val::BufPtr { binding, index: Opnd::K(0), stride: 0, offset },
                             (Some(Ty::Array { elem }), 2) => {
                                 let stride = l.decos.get(&mty).and_then(|d| d.stride).ok_or(Error::Shape("ArrayStride"))?;
-                                l.scalar32(elem)?;
+                                l.scalar32_or_f16(elem)?;
                                 let mut offset = offset;
                                 let index = match l.get(idx[1])? {
                                     Val::K(k) => Opnd::K(k),
@@ -1806,6 +1841,43 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 let d = (l.val(1), 0);
                 l.emit(OpR::Fmnmx { d, a, b, max: true });
                 l.vals.insert(arg(1)?, Val::R(d));
+            }
+            op::F_ADD | op::F_SUB | op::F_MUL if l.is_f16(arg(0)?) => {
+                let (x, y) = (l.get(arg(2)?)?, l.get(arg(3)?)?);
+                let v = match opc {
+                    op::F_ADD => l.half_op(H2::Add, x, y, None)?,
+                    op::F_MUL => l.half_op(H2::Mul, x, y, None)?,
+                    _ => {
+                        let ny = l.half_neg(y)?;
+                        l.half_op(H2::Add, x, ny, None)?
+                    }
+                };
+                l.vals.insert(arg(1)?, v);
+            }
+            op::F_NEGATE if l.is_f16(arg(0)?) => {
+                let x = l.get(arg(2)?)?;
+                let v = l.half_neg(x)?;
+                l.vals.insert(arg(1)?, v);
+            }
+            op::F_CONVERT => {
+                let (to16, x) = (l.is_f16(arg(0)?), l.get(arg(2)?)?);
+                let v = match (to16, x) {
+                    (true, Val::K(k)) => Val::K(crate::tensor::f32_to_f16(f32::from_bits(k)) as u32),
+                    (false, Val::K(k)) => Val::K(crate::tensor::f16_to_f32(k as u16).to_bits()),
+                    (true, x) => {
+                        let s = l.reg(x)?;
+                        let d = (l.val(1), 0);
+                        l.emit(OpR::F2fpF16 { d, lo: s, hi: VRZ });
+                        Val::R(d)
+                    }
+                    (false, x) => {
+                        let s = l.reg(x)?;
+                        let d = (l.val(1), 0);
+                        l.emit(OpR::Hadd2F32 { d, s, high: false });
+                        Val::R(d)
+                    }
+                };
+                l.vals.insert(arg(1)?, v);
             }
             op::F_ADD | op::F_SUB | op::F_MUL => {
                 if !l.is_float(arg(0)?) && !matches!(l.tys.get(&arg(0)?), Some(Ty::Vector { .. })) {
@@ -2056,11 +2128,16 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     return Err(Error::Unsupported(opc));
                 }
                 let (x, y, z) = (l.get(arg(4)?)?, l.get(arg(5)?)?, l.get(arg(6)?)?);
-                let (a, b) = l.ab(x, y)?;
-                let c = l.reg(z)?;
-                let d = (l.val(1), 0);
-                l.emit(OpR::Ffma { d, a, b, c });
-                l.vals.insert(arg(1)?, Val::R(d));
+                if l.is_f16(arg(0)?) {
+                    let v = l.half_op(H2::Fma, x, y, Some(z))?;
+                    l.vals.insert(arg(1)?, v);
+                } else {
+                    let (a, b) = l.ab(x, y)?;
+                    let c = l.reg(z)?;
+                    let d = (l.val(1), 0);
+                    l.emit(OpR::Ffma { d, a, b, c });
+                    l.vals.insert(arg(1)?, Val::R(d));
+                }
             }
             op::VARIABLE => {
                 let (ty, id) = (arg(0)?, arg(1)?);
