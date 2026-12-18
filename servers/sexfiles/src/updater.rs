@@ -185,6 +185,10 @@ pub const ONCE: &[u8] = b"once\0";
 /// `firmware nvidia [PATH]`). Only known packs, by their header: today the NVIDIA GSP pack.
 pub const ESP_FIRMWARE: &[u8] = b"espfw\0";
 
+/// `UPDATE` with this exact path: safely roll back the default boot entry to the previous
+/// system slot (`prev`) after verifying the sibling slot and its `sexfs` compatibility.
+pub const ROLLBACK: &[u8] = b"rollback";
+
 fn esp_has(disk: &mut RawDisk, sys: &System, path: &str) -> bool {
     let Ok(mut win) = sex_disk::Window::new(disk, sys.esp.first, sys.esp.sectors) else { return false };
     let Ok(f) = sex_disk::fat::Fat::open(&mut win) else { return false };
@@ -254,17 +258,50 @@ fn boot_once(title: &[u8]) -> (u8, String) {
     (w::OK, format!("The next start runs \"{}\" (entry {}) once; the one after is the usual one. Restart to use it.\n", title.trim(), entry))
 }
 
+fn rollback_cmd(disk_version: Option<u32>) -> (u8, String) {
+    let Some((mut disk, sys, _slot, st)) = installed_for_update() else {
+        return (w::DENIED, String::from("Not rolled back: no grafted SexOS system was found on this disk.\n"));
+    };
+    let result = update::rollback(&mut disk, &sys, disk_version);
+    let synced = result.is_ok() && DiskFs::diskfs_block_sync() == 0;
+    match result {
+        Ok(target) if synced => {
+            sex_pdx::serial_record!("[files.update.rollback] target={:?} from_trial={:?} version={} prev={} ok=1", target, st.trial, st.version, st.prev);
+            (w::OK, format!("Rolled back default boot to system slot {:?} (entry {}). Restart to boot the previous system.\n", target, st.prev))
+        }
+        Ok(_) => {
+            sex_pdx::serial_record!("[files.update.rollback] sync_failed=1");
+            (w::DENIED, String::from("Not rolled back: the disk did not confirm the write.\n"))
+        }
+        Err(e) => {
+            sex_pdx::serial_record!("[files.update.rollback] refused={:?}", e);
+            let msg = match e {
+                Error::NotFound => "Not rolled back: no valid previous system slot or menu entry was found.\n",
+                Error::Corrupt => "Not rolled back: the previous system slot is damaged or unreadable.\n",
+                Error::Unsupported => "Not rolled back: the previous system slot cannot read this disk's sexfs format.\n",
+                _ => update_why(e),
+            };
+            (w::DENIED, if msg.ends_with('\n') { String::from(msg) } else { format!("Not rolled back: {msg}\n") })
+        }
+    }
+}
+
 /// Checks an update, and with an image writes it. `paths` holds the index, signature and
 /// image file paths, separated by NUL; without the image it only says whether the index
 /// is good and newer. Writes a report into `out`; returns the reply status (OK: go on,
 /// EXISTS: nothing newer, DENIED: refused) and the report's length.
-pub fn run(fs: &mut Fs<'static, crate::fs_service::Disk>, paths: &[u8], out: &mut [u8]) -> Result<(u8, u32), sexfs::Error> {
+pub fn run(fs: Option<&mut Fs<'static, crate::fs_service::Disk>>, paths: &[u8], out: &mut [u8]) -> Result<(u8, u32), sexfs::Error> {
     let mut text = String::new();
     let finish = |status: u8, text: String, out: &mut [u8]| { let n = text.len().min(out.len()); out[..n].copy_from_slice(&text.as_bytes()[..n]); Ok((status, n as u32)) };
+    if paths == ROLLBACK || paths.starts_with(b"rollback\0") {
+        let (status, report) = rollback_cmd(fs.as_ref().map(|f| f.version()));
+        return finish(status, report, out);
+    }
     if let Some(title) = paths.strip_prefix(ONCE) {
         let (status, report) = boot_once(title);
         return finish(status, report, out);
     }
+    let Some(fs) = fs else { return Err(sexfs::Error::Io); };
     if let Some(path) = paths.strip_prefix(ESP_FIRMWARE) {
         let (status, report) = esp_firmware(fs, path);
         return finish(status, report, out);

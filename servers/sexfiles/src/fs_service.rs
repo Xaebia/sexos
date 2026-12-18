@@ -1882,12 +1882,21 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         return match result { Ok(n) => w::reply(r.seq, w::OK, n), Err(e) => w::reply(r.seq, status(e), 0) };
     }
     if r.kind == w::UPDATE {
-        let State::Ready(fs) = state else { return w::reply(r.seq, w::UNAVAILABLE, 0) };
         let path_len = (r.path_len as usize).min(w::PATH_BYTES);
         let mut path = [0u8; w::PATH_BYTES];
         path[..path_len].copy_from_slice(&region[..path_len]);
-        if writes_pending() { commit_writes(fs); }
-        let result = crate::updater::run(fs, &path[..path_len], &mut region[w::PATH_BYTES..]);
+        let req = &path[..path_len];
+        let is_rollback = req == crate::updater::ROLLBACK || req.starts_with(b"rollback\0");
+        let is_once = req.starts_with(crate::updater::ONCE);
+        let fs = match state {
+            State::Ready(fs) => {
+                if writes_pending() { commit_writes(fs); }
+                Some(fs)
+            }
+            _ if is_rollback || is_once => None,
+            _ => return w::reply(r.seq, w::UNAVAILABLE, 0),
+        };
+        let result = crate::updater::run(fs, req, &mut region[w::PATH_BYTES..]);
         return match result { Ok((st, n)) => w::reply(r.seq, st, n), Err(e) => w::reply(r.seq, status(e), 0) };
     }
     if r.kind == sex_pdx::package::KIND {

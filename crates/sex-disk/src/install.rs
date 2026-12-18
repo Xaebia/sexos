@@ -716,5 +716,727 @@ pub fn describe(plan: &Plan) -> Vec<String> {
     out
 }
 
+const STORE_BASE_LBA: u64 = 131072;
+const SEXFS_BLOCK_SECTORS: u64 = 8;
+const SEXFS_MAGIC_SB: u64 = 0x3142_5346_5845_53; // "SEXFSB1"
+const SEXFS_VERSION: u32 = 2;
+
+fn sexfs_checksum(data: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ data.len() as u64;
+    let mut chunks = data.chunks_exact(8);
+    for c in &mut chunks {
+        h = (h ^ u64::from_le_bytes(c.try_into().unwrap()))
+            .wrapping_mul(0x0000_0100_0000_01B3)
+            .rotate_left(29);
+    }
+    for b in chunks.remainder() {
+        h = (h ^ *b as u64).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h ^ (h >> 31)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotHealth {
+    Healthy,
+    Empty,
+    Corrupt(&'static str),
+}
+
+impl SlotHealth {
+    pub const fn is_healthy(self) -> bool {
+        matches!(self, Self::Healthy)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreHealth {
+    Healthy { version: u32, generation: u64 },
+    TooNew { version: u32 },
+    Corrupt,
+    Unformatted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GptHealth {
+    Ok,
+    PrimaryCorrupt,
+    BackupCorrupt,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EspHealth {
+    pub fat_corrupt: bool,
+    pub loader_ok: bool,
+    pub fallback_needs_write: bool,
+    pub menu_ok: bool,
+    pub menu_state: Option<crate::update::State>,
+    pub others: Vec<Other>,
+}
+
+impl EspHealth {
+    pub const fn needs_repair(&self) -> bool {
+        self.fat_corrupt || !self.loader_ok || self.fallback_needs_write || !self.menu_ok
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RepairPlan {
+    pub gpt: Gpt,
+    pub gpt_health: GptHealth,
+    pub esp: Extent,
+    pub esp_health: EspHealth,
+    pub slot_a: (Extent, Guid),
+    pub slot_b: (Extent, Guid),
+    pub slot_a_health: SlotHealth,
+    pub slot_b_health: SlotHealth,
+    pub store: Extent,
+    pub store_health: StoreHealth,
+    pub repair_slot_a: bool,
+    pub repair_slot_b: bool,
+    pub target_active: crate::update::Slot,
+}
+
+impl RepairPlan {
+    pub fn needs_repair(&self) -> bool {
+        self.gpt_health != GptHealth::Ok
+            || self.esp_health.needs_repair()
+            || self.repair_slot_a
+            || self.repair_slot_b
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RepairDone {
+    pub repaired_gpt: bool,
+    pub repaired_esp: bool,
+    pub repaired_slot_a: bool,
+    pub repaired_slot_b: bool,
+}
+
+pub(crate) fn parse_kernel_path(cfg: &str) -> Option<String> {
+    for line in cfg.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("KERNEL_PATH=") {
+            let val = rest.split('#').next().unwrap_or(rest).trim();
+            if let Some(rel) = val.strip_prefix("boot:///") {
+                return Some(format!("/{rel}"));
+            }
+            if val.starts_with('/') {
+                return Some(String::from(val));
+            }
+        }
+    }
+    None
+}
+
+fn fat_file_readable<D: BlockDev + ?Sized>(f: &Fat, dev: &mut D, path: &str, min_bytes: u64) -> Result<bool, Error> {
+    let of = match f.open_file(dev, path) {
+        Ok(o) => o,
+        Err(Error::Io) => return Err(Error::Io),
+        Err(_) => return Ok(false),
+    };
+    if of.size < min_bytes || of.size == 0 {
+        return Ok(false);
+    }
+    let mut head = [0u8; 4096];
+    let take = (of.size as usize).min(head.len());
+    let got = match f.read_at(dev, &of, 0, &mut head[..take]) {
+        Ok(n) => n,
+        Err(Error::Io) => return Err(Error::Io),
+        Err(_) => return Ok(false),
+    };
+    if got == 0 {
+        return Ok(false);
+    }
+    let blank = head[..got].iter().all(|&b| b == 0) || head[..got].iter().all(|&b| b == 0xFF);
+    Ok(!blank)
+}
+
+/// Inspects a system slot (`Slot A` or `Slot B`) read-only to verify its FAT32 volume,
+/// `/limine.cfg`, `/EFI/BOOT/BOOTX64.EFI`, and referenced kernel file are readable.
+pub fn probe_slot<D: BlockDev + ?Sized>(dev: &mut D, slot: Extent) -> Result<SlotHealth, Error> {
+    if slot.sectors == 0 {
+        return Ok(SlotHealth::Corrupt("zero-length slot"));
+    }
+    let mut s0 = [0u8; SECTOR];
+    dev.read(slot.first, &mut s0)?;
+    if s0.iter().all(|&b| b == 0) {
+        return Ok(SlotHealth::Empty);
+    }
+    let mut win = Window::new(dev, slot.first, slot.sectors)?;
+    let f = match Fat::open(&mut win) {
+        Ok(f) => f,
+        Err(Error::Io) => return Err(Error::Io),
+        Err(_) => return Ok(SlotHealth::Corrupt("no FAT32 filesystem")),
+    };
+    let cfg_bytes = match f.read_file(&mut win, "/limine.cfg") {
+        Ok(b) => b,
+        Err(Error::Io) => return Err(Error::Io),
+        Err(_) => return Ok(SlotHealth::Corrupt("missing /limine.cfg")),
+    };
+    let Ok(cfg) = core::str::from_utf8(&cfg_bytes) else {
+        return Ok(SlotHealth::Corrupt("invalid /limine.cfg UTF-8"));
+    };
+    let has_entry = cfg.lines().any(|l| {
+        let t = l.trim_start();
+        t.starts_with(':') && !t.starts_with("::")
+    });
+    let Some(kernel_path) = parse_kernel_path(cfg) else {
+        return Ok(SlotHealth::Corrupt("/limine.cfg lacks KERNEL_PATH"));
+    };
+    if !has_entry {
+        return Ok(SlotHealth::Corrupt("/limine.cfg lacks menu entry"));
+    }
+    if !fat_file_readable(&f, &mut win, FALLBACK_PATH, 1)? {
+        return Ok(SlotHealth::Corrupt("missing or corrupt /EFI/BOOT/BOOTX64.EFI"));
+    }
+    if !fat_file_readable(&f, &mut win, &kernel_path, 1)? {
+        return Ok(SlotHealth::Corrupt("missing or corrupt kernel image"));
+    }
+    Ok(SlotHealth::Healthy)
+}
+
+/// Read-only inspection of the `sexfs` superblocks inside `store` (`TYPE_SEXOS_DATA`).
+pub fn probe_store_sexfs<D: BlockDev + ?Sized>(dev: &mut D, store: Extent) -> Result<StoreHealth, Error> {
+    if store.sectors < STORE_BASE_LBA + 2 * SEXFS_BLOCK_SECTORS {
+        return Ok(StoreHealth::Unformatted);
+    }
+    let mut sb = [0u8; SECTOR];
+    let mut saw_magic = false;
+    let mut saw_newer: Option<u32> = None;
+    let mut best: Option<(u32, u64)> = None;
+    for slot in 0..2u64 {
+        dev.read(store.first + STORE_BASE_LBA + slot * SEXFS_BLOCK_SECTORS, &mut sb)?;
+        let magic = u64::from_le_bytes(sb[0..8].try_into().unwrap());
+        if magic != SEXFS_MAGIC_SB {
+            continue;
+        }
+        saw_magic = true;
+        let sum = u64::from_le_bytes(sb[56..64].try_into().unwrap());
+        if sexfs_checksum(&sb[..56]) != sum {
+            continue;
+        }
+        let version = u64::from_le_bytes(sb[8..16].try_into().unwrap()) as u32;
+        let generation = u64::from_le_bytes(sb[16..24].try_into().unwrap());
+        if version > SEXFS_VERSION {
+            saw_newer = Some(saw_newer.map_or(version, |v| v.max(version)));
+            continue;
+        }
+        if version == 1 || version == SEXFS_VERSION {
+            if best.is_none_or(|(_, g)| generation > g) {
+                best = Some((version, generation));
+            }
+        }
+    }
+    Ok(if let Some((version, generation)) = best {
+        StoreHealth::Healthy { version, generation }
+    } else if let Some(version) = saw_newer {
+        StoreHealth::TooNew { version }
+    } else if saw_magic {
+        StoreHealth::Corrupt
+    } else {
+        StoreHealth::Unformatted
+    })
+}
+
+fn menu_is_valid(menu: &[u8], slot_a: Guid, slot_b: Guid) -> Option<crate::update::State> {
+    if menu.len() != MENU_BYTES && menu.len() != LEGACY_MENU_BYTES {
+        return None;
+    }
+    let st = crate::update::State::parse(menu).ok()?;
+    let text = core::str::from_utf8(menu).ok()?;
+    let entries: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            let t = l.trim_start();
+            t.starts_with(':') && !t.starts_with("::")
+        })
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    let default_entry = text.lines().find_map(|l| l.strip_prefix("DEFAULT_ENTRY="))?.trim().parse::<u32>().ok()?;
+    if default_entry == 0 || default_entry > entries.len() as u32 {
+        return None;
+    }
+    let active_guid = match st.current {
+        crate::update::Slot::A => slot_a,
+        crate::update::Slot::B => slot_b,
+    };
+    let active_mark = format!("guid://{}/", core::str::from_utf8(&active_guid.text()).unwrap());
+    if !text.contains(&active_mark) {
+        return None;
+    }
+    if st.prev != 0 {
+        if st.prev > entries.len() as u32 {
+            return None;
+        }
+        let sib_guid = match st.current.other() {
+            crate::update::Slot::A => slot_a,
+            crate::update::Slot::B => slot_b,
+        };
+        let sib_mark = format!("guid://{}/", core::str::from_utf8(&sib_guid.text()).unwrap());
+        if !text.contains(&sib_mark) {
+            return None;
+        }
+    }
+    Some(st)
+}
+
+fn probe_esp<D: BlockDev + ?Sized>(dev: &mut D, esp: Extent, slot_a: Guid, slot_b: Guid) -> Result<EspHealth, Error> {
+    let mut win = Window::new(dev, esp.first, esp.sectors)?;
+    let f = match Fat::open(&mut win) {
+        Ok(f) => f,
+        Err(Error::Io) => return Err(Error::Io),
+        Err(_) => {
+            return Ok(EspHealth {
+                fat_corrupt: true,
+                loader_ok: false,
+                fallback_needs_write: true,
+                menu_ok: false,
+                menu_state: None,
+                others: Vec::new(),
+            })
+        }
+    };
+    let others = find_others(&f, &mut win)?;
+    let loader_ok = fat_file_readable(&f, &mut win, LOADER_PATH, 512)?;
+    let fallback_ok = fat_file_readable(&f, &mut win, FALLBACK_PATH, 512)?;
+    let fallback_missing = match f.find(&mut win, FALLBACK_PATH) {
+        Ok(_) => false,
+        Err(Error::Io) => return Err(Error::Io),
+        Err(_) => true,
+    };
+    let fallback_needs_write = !fallback_ok && (fallback_missing || others.is_empty());
+    let menu_bytes = match f.read_file(&mut win, MENU_PATH) {
+        Ok(b) => Some(b),
+        Err(Error::Io) => return Err(Error::Io),
+        Err(_) => None,
+    };
+    let parsed = menu_bytes.as_deref().and_then(|m| menu_is_valid(m, slot_a, slot_b));
+    let menu_state = menu_bytes.as_deref().and_then(|m| crate::update::State::parse(m).ok());
+    Ok(EspHealth {
+        fat_corrupt: false,
+        loader_ok,
+        fallback_needs_write,
+        menu_ok: parsed.is_some(),
+        menu_state,
+        others,
+    })
+}
+
+/// Scans GPT (primary + backup), ESP (`BOOTX64.EFI`, `LIMINE.CFG`), Slot A, Slot B, and
+/// `/store` (`sexfs`) without modifying any sector.
+pub fn repair_plan<D: BlockDev + ?Sized>(dev: &mut D) -> Result<RepairPlan, Error> {
+    let gpt = Gpt::read(dev)?;
+    gpt.check()?;
+    let gpt_health = if gpt.from_backup {
+        GptHealth::PrimaryCorrupt
+    } else if !gpt.verify_backup(dev)? {
+        GptHealth::BackupCorrupt
+    } else {
+        GptHealth::Ok
+    };
+
+    let mut slots: Vec<(Extent, Guid)> = gpt
+        .find_type(TYPE_SEXOS_BOOT)
+        .map(|e| (Extent { first: e.first(), sectors: e.sectors() }, e.part_guid()))
+        .collect();
+    if slots.len() != 2 {
+        return Err(Error::NotFound);
+    }
+    slots.sort_by_key(|s| s.0.first);
+    let slot_a = slots[0];
+    let slot_b = slots[1];
+
+    let mut stores: Vec<Extent> = gpt
+        .find_type(TYPE_SEXOS_DATA)
+        .map(|e| Extent { first: e.first(), sectors: e.sectors() })
+        .collect();
+    if stores.len() != 1 {
+        return Err(Error::NotFound);
+    }
+    let store = stores.remove(0);
+
+    let esps: Vec<Extent> = gpt
+        .find_type(TYPE_ESP)
+        .map(|e| Extent { first: e.first(), sectors: e.sectors() })
+        .collect();
+    if esps.is_empty() {
+        return Err(Error::NotFound);
+    }
+    // Prefer the ESP already holding SexOS boot files, else the first ESP.
+    let mut chosen_esp = esps[0];
+    let mut chosen_health: Option<EspHealth> = None;
+    for &cand in &esps {
+        let h = probe_esp(dev, cand, slot_a.1, slot_b.1)?;
+        if h.menu_state.is_some() || h.loader_ok {
+            chosen_esp = cand;
+            chosen_health = Some(h);
+            break;
+        }
+        if chosen_health.is_none() {
+            chosen_health = Some(h);
+        }
+    }
+    let esp_health = chosen_health.unwrap();
+
+    let slot_a_health = probe_slot(dev, slot_a.0)?;
+    let slot_b_health = probe_slot(dev, slot_b.0)?;
+    let store_health = probe_store_sexfs(dev, store)?;
+
+    let menu_wants_b = esp_health
+        .menu_state
+        .is_some_and(|st| st.current == crate::update::Slot::B || st.prev != 0);
+    let repair_slot_a = !slot_a_health.is_healthy();
+    let repair_slot_b = match slot_b_health {
+        SlotHealth::Healthy => false,
+        SlotHealth::Corrupt(_) => true,
+        SlotHealth::Empty => menu_wants_b,
+    };
+    let target_active = match esp_health.menu_state {
+        Some(st) if !repair_slot_a || !repair_slot_b => st.current,
+        _ => crate::update::Slot::A,
+    };
+
+    Ok(RepairPlan {
+        gpt,
+        gpt_health,
+        esp: chosen_esp,
+        esp_health,
+        slot_a,
+        slot_b,
+        slot_a_health,
+        slot_b_health,
+        store,
+        store_health,
+        repair_slot_a,
+        repair_slot_b,
+        target_active,
+    })
+}
+
+fn slot_volume_sectors<D: BlockDev + ?Sized>(dev: &mut D, slot: Extent) -> Result<u64, Error> {
+    let mut bs = [0u8; SECTOR];
+    dev.read(slot.first, &mut bs)?;
+    let tot16 = u16::from_le_bytes([bs[19], bs[20]]) as u64;
+    let tot32 = u32::from_le_bytes([bs[32], bs[33], bs[34], bs[35]]) as u64;
+    let tot = if tot16 != 0 { tot16 } else { tot32 };
+    if tot >= 64 && tot <= slot.sectors {
+        Ok(tot)
+    } else {
+        Ok(slot.sectors)
+    }
+}
+
+fn copy_within<D: BlockDev + ?Sized>(dev: &mut D, src_lba: u64, dst_lba: u64, sectors: u64) -> Result<(), Error> {
+    let mut buf = vec![0u8; CHUNK * SECTOR];
+    let mut done = 0u64;
+    while done < sectors {
+        let n = (sectors - done).min(CHUNK as u64) as usize;
+        dev.read(src_lba + done, &mut buf[..n * SECTOR])?;
+        dev.write(dst_lba + done, &buf[..n * SECTOR])?;
+        done += n as u64;
+    }
+    Ok(())
+}
+
+fn overlaps(a: Extent, b: Extent) -> bool {
+    let a_end = a.first.saturating_add(a.sectors);
+    let b_end = b.first.saturating_add(b.sectors);
+    a.first < b_end && b.first < a_end
+}
+
+fn first_entry_as_previous(cfg: &str, guid: Guid) -> Option<String> {
+    let target = format!("guid://{}/", core::str::from_utf8(&guid.text()).unwrap());
+    let mut block = String::new();
+    let mut in_first = false;
+    for line in cfg.lines() {
+        let t = line.trim_start();
+        if t.starts_with(':') && !t.starts_with("::") {
+            if in_first {
+                break;
+            }
+            in_first = true;
+            block.push_str(crate::update::PREVIOUS_TITLE);
+            block.push('\n');
+            continue;
+        }
+        if !in_first || t.contains("boot.img") {
+            continue;
+        }
+        if line.contains(ESP_PATH_PREFIX) {
+            block.push_str(line);
+        } else {
+            block.push_str(&line.replace("boot:///", &target));
+        }
+        block.push('\n');
+    }
+    in_first.then_some(block)
+}
+
+fn read_slot_cfg_and_loader<D: BlockDev + ?Sized>(dev: &mut D, slot: Extent) -> Result<(String, Vec<u8>), Error> {
+    let mut win = Window::new(dev, slot.first, slot.sectors)?;
+    let f = Fat::open(&mut win)?;
+    let cfg_bytes = f.read_file(&mut win, "/limine.cfg")?;
+    let cfg = String::from_utf8(cfg_bytes).map_err(|_| Error::Corrupt)?;
+    let loader = f.read_file(&mut win, FALLBACK_PATH)?;
+    Ok((cfg, loader))
+}
+
+/// Repairs GPT, ESP (`BOOTX64.EFI`, `LIMINE.CFG`), and broken system slots from `source_image`
+/// (or a healthy sibling slot when `source_image` is `None`), strictly leaving `/store` untouched.
+pub fn repair_apply<D: BlockDev + ?Sized, I: BlockDev + ?Sized>(
+    dev: &mut D,
+    plan: &mut RepairPlan,
+    mut source_image: Option<&mut I>,
+    progress: &mut dyn FnMut(&str),
+) -> Result<RepairDone, Error> {
+    if !plan.needs_repair() {
+        return Ok(RepairDone {
+            repaired_gpt: false,
+            repaired_esp: false,
+            repaired_slot_a: false,
+            repaired_slot_b: false,
+        });
+    }
+
+    let need_slot_or_esp = plan.repair_slot_a || plan.repair_slot_b || plan.esp_health.needs_repair();
+    let healthy_sibling = if plan.slot_a_health.is_healthy() {
+        Some(crate::update::Slot::A)
+    } else if plan.slot_b_health.is_healthy() {
+        Some(crate::update::Slot::B)
+    } else {
+        None
+    };
+
+    // Validate repair source before writing a single sector.
+    let (src_cfg, src_loader, src_sectors) = if let Some(ref mut img) = source_image {
+        let s = img.sectors();
+        if (plan.repair_slot_a && s > plan.slot_a.0.sectors)
+            || (plan.repair_slot_b && s > plan.slot_b.0.sectors)
+        {
+            return Err(Error::NoSpace);
+        }
+        let img_health = probe_slot(*img, Extent { first: 0, sectors: s })?;
+        if !img_health.is_healthy() {
+            return Err(Error::Corrupt);
+        }
+        let f = Fat::open(*img)?;
+        let cfg = String::from_utf8(f.read_file(*img, "/limine.cfg")?).map_err(|_| Error::Corrupt)?;
+        let loader = f.read_file(*img, FALLBACK_PATH)?;
+        (Some(cfg), Some(loader), Some(s))
+    } else if need_slot_or_esp {
+        let Some(sib) = healthy_sibling else {
+            return Err(Error::NotFound);
+        };
+        let sib_ext = match sib {
+            crate::update::Slot::A => plan.slot_a.0,
+            crate::update::Slot::B => plan.slot_b.0,
+        };
+        let (cfg, loader) = read_slot_cfg_and_loader(dev, sib_ext)?;
+        let s = slot_volume_sectors(dev, sib_ext)?;
+        (Some(cfg), Some(loader), Some(s))
+    } else {
+        (None, None, None)
+    };
+
+    let mut repaired_slot_a = false;
+    let mut repaired_slot_b = false;
+
+    if plan.repair_slot_a {
+        if overlaps(plan.slot_a.0, plan.store) {
+            return Err(Error::Corrupt);
+        }
+        progress("repairing system slot A");
+        let sectors = src_sectors.ok_or(Error::NotFound)?;
+        if sectors > plan.slot_a.0.sectors {
+            return Err(Error::NoSpace);
+        }
+        if let Some(ref mut img) = source_image {
+            copy(*img, dev, plan.slot_a.0.first, sectors)?;
+        } else {
+            copy_within(dev, plan.slot_b.0.first, plan.slot_a.0.first, sectors)?;
+        }
+        repaired_slot_a = true;
+    }
+
+    if plan.repair_slot_b {
+        if overlaps(plan.slot_b.0, plan.store) {
+            return Err(Error::Corrupt);
+        }
+        progress("repairing system slot B");
+        let sectors = src_sectors.ok_or(Error::NotFound)?;
+        if sectors > plan.slot_b.0.sectors {
+            return Err(Error::NoSpace);
+        }
+        if let Some(ref mut img) = source_image {
+            copy(*img, dev, plan.slot_b.0.first, sectors)?;
+        } else {
+            copy_within(dev, plan.slot_a.0.first, plan.slot_b.0.first, sectors)?;
+        }
+        repaired_slot_b = true;
+    }
+
+    let a_ok_after = plan.slot_a_health.is_healthy() || repaired_slot_a;
+    let b_ok_after = plan.slot_b_health.is_healthy() || repaired_slot_b;
+
+    let mut repaired_esp = false;
+    if plan.esp_health.needs_repair() {
+        if overlaps(plan.esp, plan.store) {
+            return Err(Error::Corrupt);
+        }
+        let loader = src_loader.as_deref().ok_or(Error::NotFound)?;
+        let default_cfg = src_cfg.as_deref().ok_or(Error::NotFound)?;
+
+        let mut esp = Window::new(dev, plan.esp.first, plan.esp.sectors)?;
+        if plan.esp_health.fat_corrupt {
+            progress("formatting the EFI system partition");
+            fat::format_fat32(&mut esp, b"EFI SYSTEM ")?;
+        }
+        let f = Fat::open(&mut esp)?;
+        f.mkdir_p(&mut esp, ESP_FIRMWARE_DIR)?;
+        f.mkdir_p(&mut esp, "/EFI/BOOT")?;
+
+        if !plan.esp_health.loader_ok || plan.esp_health.fat_corrupt || !plan.esp_health.menu_ok {
+            progress("repairing Limine on the EFI system partition");
+            f.write_file(&mut esp, LOADER_PATH, loader)?;
+        }
+        if plan.esp_health.fallback_needs_write || plan.esp_health.fat_corrupt {
+            f.write_file(&mut esp, FALLBACK_PATH, loader)?;
+        }
+
+        if !plan.esp_health.menu_ok || plan.esp_health.fat_corrupt {
+            progress("reconstructing the boot menu");
+            let active = match plan.target_active {
+                crate::update::Slot::A if a_ok_after => crate::update::Slot::A,
+                crate::update::Slot::B if b_ok_after => crate::update::Slot::B,
+                _ if a_ok_after => crate::update::Slot::A,
+                _ => crate::update::Slot::B,
+            };
+            let active_ext = if active == crate::update::Slot::A { plan.slot_a } else { plan.slot_b };
+            let sibling_ext = if active == crate::update::Slot::A { plan.slot_b } else { plan.slot_a };
+            let sibling_ok = if active == crate::update::Slot::A { b_ok_after } else { a_ok_after };
+
+            drop(esp);
+            let active_cfg = match read_slot_cfg_and_loader(dev, active_ext.0) {
+                Ok((c, _)) => c,
+                Err(_) => String::from(default_cfg),
+            };
+            let mut extra = Vec::new();
+            let mut prev = 0u32;
+            if sibling_ok {
+                if let Ok((sib_cfg, _)) = read_slot_cfg_and_loader(dev, sibling_ext.0) {
+                    if let Some(prev_block) = first_entry_as_previous(&sib_cfg, sibling_ext.1) {
+                        let entries = active_cfg
+                            .lines()
+                            .filter(|l| {
+                                let t = l.trim_start();
+                                t.starts_with(':') && !t.starts_with("::")
+                            })
+                            .count() as u32;
+                        prev = entries + 1;
+                        extra.push(prev_block);
+                    }
+                }
+            }
+            for o in &plan.esp_health.others {
+                let name: String = o.name.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').collect();
+                extra.push(format!(":{name}\n    PROTOCOL=efi_chainload\n    IMAGE_PATH=boot://{}\n\n", o.loader));
+            }
+            let version = plan.esp_health.menu_state.map_or(0, |s| s.version);
+            let state = crate::update::State {
+                version,
+                candidate: version,
+                current: active,
+                trial: crate::update::Trial::None,
+                prev,
+                once: 0,
+            };
+            let menu = compose(&active_cfg, active_ext.1, &extra, &state)?;
+            let mut esp = Window::new(dev, plan.esp.first, plan.esp.sectors)?;
+            let f = Fat::open(&mut esp)?;
+            f.write_file(&mut esp, MENU_PATH, &menu)?;
+        }
+        repaired_esp = true;
+    } else if let Some(st) = plan.esp_health.menu_state {
+        let repaired_active = (st.current == crate::update::Slot::A && repaired_slot_a)
+            || (st.current == crate::update::Slot::B && repaired_slot_b);
+        if repaired_active && (st.trial != crate::update::Trial::None || st.once != 0) {
+            let mut esp = Window::new(dev, plan.esp.first, plan.esp.sectors)?;
+            let f = Fat::open(&mut esp)?;
+            let menu = f.read_file(&mut esp, MENU_PATH)?;
+            let next = crate::update::State { trial: crate::update::Trial::None, once: 0, ..st };
+            let updated = crate::update::restate(&menu, &next)?;
+            f.write_file(&mut esp, MENU_PATH, &updated)?;
+            repaired_esp = true;
+        }
+    }
+
+    let mut repaired_gpt = false;
+    if plan.gpt_health != GptHealth::Ok {
+        progress("repairing the partition table");
+        plan.gpt.write(dev)?;
+        plan.gpt_health = GptHealth::Ok;
+        repaired_gpt = true;
+    }
+
+    Ok(RepairDone {
+        repaired_gpt,
+        repaired_esp,
+        repaired_slot_a,
+        repaired_slot_b,
+    })
+}
+
+/// Human-readable diagnostic report for `graft repair` / `repair`.
+pub fn describe_repair(plan: &RepairPlan) -> Vec<String> {
+    let mut out = Vec::new();
+    out.push(match plan.gpt_health {
+        GptHealth::Ok => String::from("GPT: OK (primary and backup match)"),
+        GptHealth::PrimaryCorrupt => String::from("GPT: NEEDS REPAIR (primary damaged; recovered from backup)"),
+        GptHealth::BackupCorrupt => String::from("GPT: NEEDS REPAIR (backup header or entries invalid/out of sync)"),
+    });
+    if plan.esp_health.fat_corrupt {
+        out.push(String::from("ESP: NEEDS REPAIR (FAT32 filesystem corrupt; will reformat and restore Limine)"));
+    } else {
+        if plan.esp_health.loader_ok {
+            out.push(String::from("ESP loader (/EFI/SEXOS/BOOTX64.EFI): OK"));
+        } else {
+            out.push(String::from("ESP loader (/EFI/SEXOS/BOOTX64.EFI): NEEDS REPAIR (missing or corrupt)"));
+        }
+        if plan.esp_health.menu_ok {
+            out.push(String::from("ESP menu (/EFI/BOOT/LIMINE.CFG): OK"));
+        } else {
+            out.push(String::from("ESP menu (/EFI/BOOT/LIMINE.CFG): NEEDS REPAIR (missing, unparseable, or invalid state)"));
+        }
+        if plan.esp_health.fallback_needs_write {
+            out.push(String::from("ESP fallback (/EFI/BOOT/BOOTX64.EFI): NEEDS REPAIR (missing or corrupt)"));
+        }
+    }
+    let fmt_slot = |name: &str, h: SlotHealth, repair: bool| match h {
+        SlotHealth::Healthy => format!("{name}: OK"),
+        SlotHealth::Empty if repair => format!("{name}: NEEDS REPAIR (empty, expected by boot menu)"),
+        SlotHealth::Empty => format!("{name}: empty (unused)"),
+        SlotHealth::Corrupt(why) => format!("{name}: NEEDS REPAIR ({why})"),
+    };
+    out.push(fmt_slot("Slot A", plan.slot_a_health, plan.repair_slot_a));
+    out.push(fmt_slot("Slot B", plan.slot_b_health, plan.repair_slot_b));
+    out.push(match plan.store_health {
+        StoreHealth::Healthy { version, generation } => {
+            format!("Store (/store): sexfs v{version} (generation {generation}) — preserved untouched")
+        }
+        StoreHealth::TooNew { version } => {
+            format!("Store (/store): sexfs v{version} (newer format) — preserved untouched")
+        }
+        StoreHealth::Corrupt => String::from("Store (/store): sexfs superblock damaged — preserved untouched"),
+        StoreHealth::Unformatted => String::from("Store (/store): unformatted — preserved untouched"),
+    });
+    if !plan.needs_repair() {
+        out.push(String::from("Everything looks healthy. Nothing to repair."));
+    }
+    out
+}
+
 #[cfg(test)]
 pub(crate) mod tests;

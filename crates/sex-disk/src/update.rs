@@ -128,6 +128,13 @@ impl State {
         if !matches!(self.trial, Trial::Started | Trial::Pending) || booted != self.current { return None; }
         Some(State { version: self.version.max(self.candidate), trial: Trial::None, ..*self })
     }
+    /// Manually reverts even a confirmed (`Trial::None`) update back to the previous slot
+    /// (`prev`) by setting `trial = Trial::Failed` and clearing `once`, flipping
+    /// `DEFAULT_ENTRY` to `prev`.
+    pub fn rollback(&self) -> Option<State> {
+        if self.prev == 0 { return None; }
+        Some(State { trial: Trial::Failed, once: 0, ..*self })
+    }
 }
 
 /// The number Limine gives the menu entry titled `title` (top-level entries from 1, as
@@ -467,6 +474,165 @@ pub fn apply<D: BlockDev + ?Sized, I: BlockDev + ?Sized>(dev: &mut D, sys: &Syst
     if !hash_all(dev, extent.first, index.bytes)?.matches(index) { return Err(Error::Io); }
     progress("pointing the boot menu at it");
     sys.write_menu(dev, &menu)?;
+    Ok(target)
+}
+
+pub const READS_NEEDLE: &[u8] = b"sexos.sexfs.reads=";
+
+fn entry_block(menu: &[u8], entry: u32) -> Option<String> {
+    if entry == 0 { return None; }
+    let text = core::str::from_utf8(menu).ok()?;
+    let mut n = 0u32;
+    let mut out = String::new();
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with(':') && !t.starts_with("::") {
+            n += 1;
+            if n > entry { break; }
+        }
+        if n == entry {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn scan_file_reads<D: BlockDev + ?Sized>(f: &Fat, dev: &mut D, path: &str, best: &mut u32) -> Result<(), Error> {
+    let of = match f.open_file(dev, path) {
+        Ok(o) => o,
+        Err(Error::Io) => return Err(Error::Io),
+        Err(_) => return Ok(()),
+    };
+    const SCAN_CHUNK: usize = 64 * 1024;
+    let keep = READS_NEEDLE.len();
+    let mut buf = vec![0u8; SCAN_CHUNK + keep + 16];
+    let (mut off, mut carry) = (0u64, 0usize);
+    while off < of.size {
+        let n = f.read_at(dev, &of, off, &mut buf[carry..carry + SCAN_CHUNK])?;
+        if n == 0 { break; }
+        let end = carry + n;
+        let mut i = 0usize;
+        while i + keep < end {
+            if &buf[i..i + keep] == READS_NEEDLE && buf[i + keep].is_ascii_digit() {
+                let mut val = 0u32;
+                let mut j = i + keep;
+                while j < end && buf[j].is_ascii_digit() {
+                    val = val.saturating_mul(10).saturating_add((buf[j] - b'0') as u32);
+                    j += 1;
+                }
+                if val > 0 { *best = (*best).max(val); }
+            }
+            i += 1;
+        }
+        let tail = end.min(keep + 15);
+        buf.copy_within(end - tail..end, 0);
+        carry = tail;
+        off += n as u64;
+    }
+    Ok(())
+}
+
+/// Scans the boot slot's kernel and service modules for `sexos.sexfs.reads=N`.
+/// Returns `1` when no mark is present (matching `sexfiles::updater`).
+pub fn slot_sexfs_reads<D: BlockDev + ?Sized>(dev: &mut D, slot: Extent) -> Result<u32, Error> {
+    let mut win = Window::new(dev, slot.first, slot.sectors)?;
+    let f = Fat::open(&mut win)?;
+    let cfg_bytes = f.read_file(&mut win, "/limine.cfg")?;
+    let cfg = core::str::from_utf8(&cfg_bytes).map_err(|_| Error::Corrupt)?;
+    let mut paths: Vec<String> = Vec::new();
+    for line in cfg.lines() {
+        let t = line.trim();
+        for prefix in ["KERNEL_PATH=", "MODULE_PATH="] {
+            if let Some(rest) = t.strip_prefix(prefix) {
+                let val = rest.split('#').next().unwrap_or(rest).trim();
+                if val.contains("boot.img") || val.starts_with(crate::install::ESP_PATH_PREFIX) {
+                    continue;
+                }
+                if let Some(rel) = val.strip_prefix("boot:///") {
+                    let p = format!("/{rel}");
+                    if !paths.contains(&p) { paths.push(p); }
+                }
+            }
+        }
+    }
+    let default_files = String::from("/servers/sexfiles");
+    if !paths.contains(&default_files) {
+        paths.push(default_files);
+    }
+    let mut best = 1u32;
+    for p in &paths {
+        scan_file_reads(&f, &mut win, p, &mut best)?;
+    }
+    Ok(best)
+}
+
+/// Safely rolls back to the previous system slot (`st.prev` / `st.current.other()`),
+/// even when the running update was already confirmed (`Trial::None`).
+///
+/// Verifies:
+/// 1. `LIMINE.CFG` has a valid `prev` entry pointing to the sibling slot's GUID,
+/// 2. any ESP files required by that entry exist on the ESP,
+/// 3. the sibling slot holds a readable, valid SexOS boot image, and
+/// 4. the sibling slot's `sexos.sexfs.reads=N` mark supports `/store`'s `sexfs` version,
+/// before rewriting `LIMINE.CFG` (`DEFAULT_ENTRY = prev`, `trial = failed`).
+pub fn rollback<D: BlockDev + ?Sized>(dev: &mut D, sys: &System, disk_sexfs_version: Option<u32>) -> Result<Slot, Error> {
+    let menu = sys.read_menu(dev)?;
+    let st = State::parse(&menu)?;
+    if st.prev == 0 {
+        return Err(Error::NotFound);
+    }
+    let target = st.current.other();
+    let (target_ext, target_guid) = sys.slot(target);
+    let mark = format!("guid://{}/", core::str::from_utf8(&target_guid.text()).unwrap());
+    let Some(block) = entry_block(&menu, st.prev) else {
+        return Err(Error::NotFound);
+    };
+    if !block.contains(&mark) {
+        return Err(Error::NotFound);
+    }
+    {
+        let mut esp = Window::new(dev, sys.esp.first, sys.esp.sectors)?;
+        let f = Fat::open(&mut esp)?;
+        for path in esp_files(&menu, st.prev) {
+            match f.find(&mut esp, &path) {
+                Ok(e) if !e.is_dir => {}
+                Err(Error::Io) => return Err(Error::Io),
+                _ => return Err(Error::NotFound),
+            }
+        }
+    }
+    match crate::install::probe_slot(dev, target_ext)? {
+        crate::install::SlotHealth::Healthy => {}
+        crate::install::SlotHealth::Empty => return Err(Error::NotFound),
+        crate::install::SlotHealth::Corrupt(_) => return Err(Error::Corrupt),
+    }
+    let required_format = match disk_sexfs_version {
+        Some(v) => v,
+        None => {
+            let store = Gpt::read(dev)?
+                .find_type(crate::gpt::TYPE_SEXOS_DATA)
+                .next()
+                .map(|e| Extent { first: e.first(), sectors: e.sectors() });
+            if let Some(store) = store {
+                match crate::install::probe_store_sexfs(dev, store)? {
+                    crate::install::StoreHealth::Healthy { version, .. } => version,
+                    crate::install::StoreHealth::TooNew { version } => version,
+                    crate::install::StoreHealth::Corrupt => return Err(Error::Corrupt),
+                    crate::install::StoreHealth::Unformatted => 1,
+                }
+            } else {
+                1
+            }
+        }
+    };
+    let reads = slot_sexfs_reads(dev, target_ext)?;
+    if reads < required_format {
+        return Err(Error::Unsupported);
+    }
+    let next = st.rollback().ok_or(Error::NotFound)?;
+    let new_menu = restate(&menu, &next)?;
+    sys.write_menu(dev, &new_menu)?;
     Ok(target)
 }
 
