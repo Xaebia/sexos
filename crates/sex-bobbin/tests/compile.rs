@@ -326,6 +326,7 @@ fn shader_language_kernels_compile() {
         ("lang_narrow_ints", s::narrow_ints()),
         ("lang_subgroups", s::subgroups()),
         ("lang_local_arrays", s::local_arrays()),
+        ("lang_switches", s::switches()),
     ];
     for (name, spv) in &all {
         let k = compile(spv).unwrap_or_else(|e| panic!("{name}: {e:?}"));
