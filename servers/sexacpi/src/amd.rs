@@ -111,6 +111,9 @@ pub struct Amd {
     pmf_mailbox: Option<mailbox::Layout>,
     apmf: pmf::Interface,
     table: Option<pmf::Table>,
+    apts: Option<pmf::AptsTable>,
+    atif_caps: Option<sex_gpu_amd::backlight::Caps>,
+    sdw_disco: sex_acp::sdw::DiscoProps,
     profile: Profile,
     /// `None` until the first sensor read; that read writes the start row (Linux writes
     /// "balanced" when the driver loads).
@@ -150,7 +153,8 @@ impl Amd {
             lps0.as_ref().map_or(String::from("none"), |(d, _)| alloc::format!("{d}")),
             lps0.as_ref().and_then(|(_, m)| m.amd).unwrap_or(-1), lps0.as_ref().and_then(|(_, m)| m.microsoft).unwrap_or(-1),
             if pmc.is_some() { "on" } else { "off" });
-        atif(aml, all);
+        let atif_caps = atif(aml, all);
+        let sdw_disco = sdw_disco(aml, all);
         // For the log only (Linux asks when its sysfs files are read).
         if let (Some(p), Some(mut page)) = (pmc.as_mut(), page) {
             match p.get_version(&mut page) {
@@ -160,23 +164,46 @@ impl Amd {
         }
 
         let mut a = Self { pmc, page, lps0, pmf_dev: None, pmf_mailbox: None, apmf: pmf::Interface::default(), table: None,
-            profile: Profile::Balanced, on_ac: None, tell_at_start: false, entry_fch: None };
+            apts: None, atif_caps, sdw_disco, profile: Profile::Balanced, on_ac: None, tell_at_start: false, entry_fch: None };
         let pmf_dev = all.iter().find(|p| has_id(aml, p, &pmf::IDS)).cloned();
         match (pmf_dev, pmf_mailbox) {
             (Some(dev), Some(l)) => {
                 a.apmf = apmf(aml, &dev, pmf::FN_VERIFY_INTERFACE, None).and_then(|b| pmf::Interface::parse(&b)).unwrap_or_default();
-                if a.apmf.has(pmf::FN_STATIC_SLIDER_GRANULAR) && a.apmf.version != pmf::IF_V2 {
-                    a.table = apmf(aml, &dev, pmf::FN_STATIC_SLIDER_GRANULAR, None).and_then(|b| pmf::Table::parse(&b));
+                if a.apmf.has(pmf::FN_STATIC_SLIDER_GRANULAR) {
+                    if a.apmf.version == pmf::IF_V2 {
+                        if let Some(map) = apmf(aml, &dev, pmf::FN_STATIC_SLIDER_GRANULAR, None).and_then(|b| pmf::SliderV2Map::parse(&b)) {
+                            let mut states = [None; pmf::APTS_MAX_STATES];
+                            for idx in 0..pmf::APTS_MAX_STATES {
+                                if map.states.iter().flatten().any(|&s| s as usize == idx) {
+                                    states[idx] = apts(aml, &dev, idx as u8).and_then(|b| pmf::AptsOutput::parse(&b));
+                                }
+                            }
+                            a.apts = Some(pmf::AptsTable { map, states });
+                        }
+                    } else {
+                        a.table = apmf(aml, &dev, pmf::FN_STATIC_SLIDER_GRANULAR, None).and_then(|b| pmf::Table::parse(&b));
+                    }
                 }
-                serial_println!("[sexacpi.amd.pmf] path={} version={} functions={:#x} notifications={:#x} table={} plausible={}{}", dev, a.apmf.version,
-                    a.apmf.functions, a.apmf.notifications, a.table.is_some() as u8, a.table.map_or(0, |t| t.plausible() as u8),
-                    if a.apmf.version == pmf::IF_V2 { " slider=apts_not_done" } else { "" });
+                let has_table = a.table.is_some() || a.apts.is_some();
+                let plausible = a.table.is_some_and(|t| t.plausible()) || a.apts.as_ref().is_some_and(|t| t.plausible());
+                serial_println!("[sexacpi.amd.pmf] path={} version={} functions={:#x} notifications={:#x} table={} plausible={}", dev, a.apmf.version,
+                    a.apmf.functions, a.apmf.notifications, has_table as u8, plausible as u8);
                 if let Some(t) = &a.table {
                     for (s, sn) in [(pmf::Source::Ac, "ac"), (pmf::Source::Battery, "battery")] {
                         for m in [pmf::Slider::Performance, pmf::Slider::Balanced, pmf::Slider::PowerSaver] {
                             let l = t.get(s, m);
                             serial_println!("[sexacpi.amd.pmf.row] source={} slider={} spl_mw={} sppt_mw={} fppt_mw={} apu_only_mw={} stt_min_mw={} skin_c={}/{} fan={}",
                                 sn, m.name(), l.spl, l.sppt, l.fppt, l.sppt_apu_only, l.stt_min, l.skin_apu, l.skin_hs2, l.fan_id);
+                        }
+                    }
+                } else if let Some(t) = &a.apts {
+                    for (s, sn) in [(pmf::Source::Ac, "ac"), (pmf::Source::Battery, "battery")] {
+                        for m in [pmf::Slider::Performance, pmf::Slider::Balanced, pmf::Slider::PowerSaver] {
+                            if let Some(row) = t.get(s, m) {
+                                let l = &row.limits;
+                                serial_println!("[sexacpi.amd.pmf.row] source={} slider={} spl_mw={} sppt_mw={} fppt_mw={} apu_only_mw={} stt_min_mw={} skin_c={}/{} fan={} apts_ver={}",
+                                    sn, m.name(), l.spl, l.sppt, l.fppt, l.sppt_apu_only, l.stt_min, l.skin_apu, l.skin_hs2, row.fan_table_idx, row.table_version);
+                            }
                         }
                     }
                 }
@@ -186,6 +213,7 @@ impl Amd {
             (Some(dev), None) => serial_println!("[sexacpi.amd.pmf] path={} root={:#06x} loaded=0", dev, root_device),
             (None, _) => {}
         }
+        let _ = (a.atif_caps.map(|c| c.pack_summary()), a.sdw_disco.encode());
         Some(a)
     }
 
@@ -201,6 +229,7 @@ impl Amd {
         // Before the first sensor read the power source is not known yet.
         if self.on_ac.is_none() { self.tell_at_start = true; return; }
         let told = self.tell(aml);
+        self.tell_fan(aml);
         let smu = self.write_row();
         self.log("profile", told, smu);
     }
@@ -213,6 +242,7 @@ impl Amd {
         let first = self.on_ac.is_none();
         self.on_ac = Some(on_ac);
         let smu = self.write_row();
+        self.tell_fan(aml);
         let told = if first && !self.tell_at_start { None } else { self.tell(aml) };
         self.log(if first { "start" } else { "power_source" }, told, smu);
     }
@@ -230,10 +260,27 @@ impl Amd {
         Some(bounded(|| apmf(aml, dev, pmf::FN_OS_POWER_SLIDER_UPDATE, Some(arg))).is_some())
     }
 
+    /// `APMF(7)` (`FN_SET_FAN_IDX`) when `PMF_IF_V2` firmware exports it.
+    fn tell_fan(&self, aml: &Aml) {
+        if self.apmf.version != pmf::IF_V2 || !self.apmf.has(pmf::FN_SET_FAN_IDX) { return; }
+        let (Some(dev), Some(row)) = (self.pmf_dev.as_ref(), self.apts.as_ref().and_then(|t| t.get(self.source(), self.slider()))) else { return };
+        let arg = pmf::fan_idx_arg(row.fan_table_idx).to_vec();
+        let _ = bounded(|| apmf(aml, dev, pmf::FN_SET_FAN_IDX, Some(arg)));
+    }
+
     /// The static slider row for the current source and slider.
     fn write_row(&self) -> &'static str {
         if !self.apmf.has(pmf::FN_STATIC_SLIDER_GRANULAR) { return "no_function"; }
-        if self.apmf.version == pmf::IF_V2 { return "apts_not_done"; }
+        if self.apmf.version == pmf::IF_V2 {
+            return match (self.apts.as_ref(), self.pmf_mailbox, self.page) {
+                (None, _, _) => "no_table",
+                (Some(t), _, _) if !t.plausible() => "implausible",
+                (Some(t), Some(l), Some(mut page)) => t.get(self.source(), self.slider()).map_or("no_state", |row| {
+                    match pmf::apply_v2(&mut page, &l, row) { Ok(()) => "ok", Err(e) => e.name() }
+                }),
+                _ => "no_mailbox",
+            };
+        }
         match (self.table, self.pmf_mailbox, self.page) {
             (None, _, _) => "no_table",
             (Some(t), _, _) if !t.plausible() => "implausible",
@@ -331,28 +378,83 @@ fn atif_call(aml: &Aml, dev: &AmlName, function: u64, arg: Option<Vec<u8>>) -> O
     }
 }
 
+/// `APTS(state_index)` under the PMF device (`PMF_IF_V2`).
+fn apts(aml: &Aml, dev: &AmlName, state_index: u8) -> Option<Vec<u8>> {
+    let args = alloc::vec![WrappedObject::new(Object::Integer(state_index as u64))];
+    match bounded(|| eval(aml, dev, "APTS", args)).as_deref() {
+        Some(Object::Buffer(b)) => Some(b.clone()),
+        _ => None,
+    }
+}
+
+/// Parses ACPI `_DSD` (`DISCO_UUID`) for AMD SoundWire power/wakeup properties.
+fn sdw_disco(aml: &Aml, all: &[AmlName]) -> sex_acp::sdw::DiscoProps {
+    use sex_acp::sdw::{DiscoProps, DISCO_UUID};
+    let mut out = DiscoProps::default();
+    for dev in all {
+        let Some(dsd) = bounded(|| eval(aml, dev, "_DSD", Vec::new())) else { continue };
+        let Object::Package(pairs) = &*dsd else { continue };
+        let mut matched = false;
+        let mut i = 0;
+        while i + 1 < pairs.len() {
+            let Object::Buffer(uuid) = &*pairs[i] else { i += 2; continue };
+            let Object::Package(props) = &*pairs[i + 1] else { i += 2; continue };
+            if uuid.as_slice() == DISCO_UUID {
+                for entry in props {
+                    let Object::Package(kv) = &**entry else { continue };
+                    if kv.len() < 2 { continue };
+                    let Object::String(key) = &*kv[0] else { continue };
+                    let val = match &*kv[1] {
+                        Object::Integer(v) => Some(*v),
+                        Object::Package(vs) => vs.first().and_then(|x| match &**x {
+                            Object::Integer(v) => Some(*v),
+                            _ => None,
+                        }),
+                        _ => None,
+                    };
+                    if let Some(v) = val {
+                        if out.apply(key, v) { matched = true; }
+                    }
+                }
+            }
+            i += 2;
+        }
+        if matched {
+            serial_println!("[sexacpi.amd.sdw] path={} power_mode={} wake={} mode1={} simple={} max_hz={} encoded={:#x}",
+                dev, out.power_mode.mask(), out.wake_en as u8, out.clock_stop_mode1 as u8,
+                out.clock_stop_simple as u8, out.max_clock_hz, out.encode());
+        }
+    }
+    out
+}
+
 /// The eDP backlight's transfer characteristics, as `amdgpu_acpi_detect` asks for them
 /// (slice A6): the first device with an `ATIF` that verifies, then function 0x10 for LCD1.
-/// Logged only; Display uses amdgpu's defaults until these can reach it.
-fn atif(aml: &Aml, all: &[AmlName]) {
+/// Cached on `Amd`; Display receives ATIF summaries when the L3 IPC route lands.
+fn atif(aml: &Aml, all: &[AmlName]) -> Option<sex_gpu_amd::backlight::Caps> {
     use sex_gpu_amd::backlight::{atif as a, Caps};
     for dev in all {
         let Some(answer) = atif_call(aml, dev, a::FN_VERIFY_INTERFACE, None) else { continue };
         let Some((version, notifications, functions)) = a::verify(&answer) else { continue };
         let qbtc = functions & a::QUERY_BACKLIGHT_TRANSFER_CHARACTERISTICS_SUPPORTED != 0;
         serial_println!("[sexacpi.amd.atif] path={} version={} notifications={:#x} functions={:#x} qbtc={}", dev, version, notifications, functions, qbtc as u8);
-        if !qbtc { return; }
+        if !qbtc { return None; }
         let caps = atif_call(aml, dev, a::FN_QUERY_BRIGHTNESS_TRANSFER_CHARACTERISTICS, Some(a::QBTC_ARGS.to_vec()))
             .and_then(|b| Caps::from_atif(&b));
         match caps {
             Some(c) => {
                 let mut curve = String::new();
                 for (l, s) in &c.luminance_data[..c.data_points as usize] { curve.push_str(&alloc::format!("{l}:{s},")); }
-                serial_println!("[sexacpi.amd.atif.backlight] ac={} dc={} min={} max={} points={} valid={} curve={}",
-                    c.ac_level, c.dc_level, c.min_input_signal, c.max_input_signal, c.data_points, c.valid() as u8, curve.trim_end_matches(','));
+                let [w0, w1] = c.pack_summary();
+                serial_println!("[sexacpi.amd.atif.backlight] ac={} dc={} min={} max={} points={} valid={} curve={} summary={:#x}:{:#x}",
+                    c.ac_level, c.dc_level, c.min_input_signal, c.max_input_signal, c.data_points, c.valid() as u8, curve.trim_end_matches(','), w0, w1);
+                return Some(c);
             }
-            None => serial_println!("[sexacpi.amd.atif.backlight] answer=bad"),
+            None => {
+                serial_println!("[sexacpi.amd.atif.backlight] answer=bad");
+                return None;
+            }
         }
-        return;
     }
+    None
 }

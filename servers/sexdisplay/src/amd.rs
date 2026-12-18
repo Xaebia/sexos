@@ -186,20 +186,20 @@ fn sink(bar: &mut Bar, index: usize, p: &vbios::Path) {
         }
         return;
     }
-    if p.connector != vbios::Connector::DisplayPort {
-        sex_pdx::serial_record!("[display.amd.sink] index={} kind={} edid=not_read", index, p.connector.name());
+    if matches!(p.connector, vbios::Connector::DisplayPort | vbios::Connector::UsbC) {
+        match aux::caps(bar, ch) {
+            Ok(c) => sex_pdx::serial_record!("[display.amd.sink] index={} aux={} rev={:#x} max_link_khz={} lanes={}", index, ch, c.rev, c.max_link_khz, c.max_lanes),
+            Err(e) => sex_pdx::serial_record!("[display.amd.sink] index={} aux={} error={:?}", index, ch, e),
+        }
+        let mut edid = [0u8; 256];
+        if let Ok(len) = aux::read_edid(bar, ch, &mut edid) {
+            let id = u16::from_be_bytes([edid[8], edid[9]]);
+            let l = |s: u16| (b'A' - 1 + (s & 0x1f) as u8) as char;
+            sex_pdx::serial_record!("[display.amd.sink.edid] index={} bytes={} vendor={}{}{} product={:#06x}", index, len, l(id >> 10), l(id >> 5), l(id), u16::from_le_bytes([edid[10], edid[11]]));
+        }
         return;
     }
-    match aux::caps(bar, ch) {
-        Ok(c) => sex_pdx::serial_record!("[display.amd.sink] index={} aux={} rev={:#x} max_link_khz={} lanes={}", index, ch, c.rev, c.max_link_khz, c.max_lanes),
-        Err(e) => sex_pdx::serial_record!("[display.amd.sink] index={} aux={} error={:?}", index, ch, e),
-    }
-    let mut edid = [0u8; 256];
-    if let Ok(len) = aux::read_edid(bar, ch, &mut edid) {
-        let id = u16::from_be_bytes([edid[8], edid[9]]);
-        let l = |s: u16| (b'A' - 1 + (s & 0x1f) as u8) as char;
-        sex_pdx::serial_record!("[display.amd.sink.edid] index={} bytes={} vendor={}{}{} product={:#06x}", index, len, l(id >> 10), l(id >> 5), l(id), u16::from_le_bytes([edid[10], edid[11]]));
-    }
+    sex_pdx::serial_record!("[display.amd.sink] index={} kind={} edid=not_read", index, p.connector.name());
 }
 
 /// Called about once a second: report connectors plugged or unplugged since.
@@ -244,8 +244,6 @@ pub const TAKEOVER: bool = false;
 /// takeover receipt is checked; every guess it rests on is in
 /// docs/handoff/ledger/2026-12-06-amd-display-a5d-wire.md.
 pub const MODESET: bool = false;
-/// MPC's segment base (IP discovery is not leased to Display; ledger G2).
-const SEG3: u32 = sex_gpu_amd::dcn35::SEG3_GUESS;
 /// The VBIOS crystal, only used if firmware left the I2C timebase divider at 0 (ledger G5).
 const CRYSTAL_KHZ: u32 = 48_000;
 /// EDID bytes read over DDC: the base block and up to three extensions.
@@ -258,7 +256,7 @@ fn audio_note(a: Option<&audio::Stream>) -> &'static str {
 
 /// A head lit in clone mode.
 #[derive(Clone, Copy)]
-struct External { index: usize, lit: Lit, mirror: Mirror, shown: bool, audio: Option<audio::Stream> }
+struct External { index: usize, ddc_line: u32, lit: Lit, mirror: Mirror, shown: bool, audio: Option<audio::Stream> }
 
 /// Register reads a single wait may spend before sleeping a tick.
 const LATCH_READS: u32 = 64;
@@ -283,8 +281,10 @@ pub struct Amd {
     rate: Option<Rate>,
     /// The clone head, when MODESET lit one.
     external: Option<External>,
-    /// The eDP panel's PWM backlight (slice A6), when its path is PWM.
-    backlight: Option<Backlight>,
+    /// The eDP panel's backlight (slice A6): PWM or AUX (OLED DPCD `0x720..`).
+    backlight: Option<PanelBacklight>,
+    /// DCN segment 3 base (MPC), resolved from IP discovery or safe `SEG3_GUESS`.
+    seg3: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -314,6 +314,8 @@ pub fn take_over(width: u32, height: u32, boot_fb: u64, boot_pitch_px: u32) -> R
     let so = sex_pdx::memory_region_full_view(df::AMD_SCANOUT_SLOT, info.rights).map_err(|_| "no_scanout_view")?;
     let physical = so.dma_address.ok_or("scanout_address")?;
     let mut bar = Bar { va: regs.virtual_address, len: regs.length };
+    let (seg3, seg3_from_discovery) = sex_gpu_amd::dcn35::resolve_seg3(None, regs.length);
+    if !sex_gpu_amd::dcn35::registers_ready(regs.length, seg3) { return Err("registers_too_short"); }
     let ap = readout::read_aperture(&mut bar, &asic);
     let pitch = boot_pitch_px as u64 * 4;
     let place = Placement::from_region(&ap, physical, so.length, width as u64, height as u64, pitch).ok_or("placement")?;
@@ -337,9 +339,9 @@ pub fn take_over(width: u32, height: u32, boot_fb: u64, boot_pitch_px: u32) -> R
     let buffers = [place.display_at(0), place.display_at(1)];
     let chain = Chain::take(&mut bar, &asic, width, height, buffers, place.stride as u32, TAKE_READS).map_err(|r| r.name())?;
     let cursor = Cursor::new(&mut bar, &asic, &chain, 64, place.display_at(2));
-    sex_pdx::serial_record!("[display.amd.takeover] takeover=1 otg={} pipes={} width={} height={} stride={} buffers={:#x},{:#x} firmware_surface={:#x} cursor_plane={} source=boot_copy modeset=0",
-        chain.otg, chain.pipes.iter().flatten().count(), width, height, place.stride, buffers[0], buffers[1], chain.firmware, cursor.is_some() as u8);
-    let mut amd = Amd { bar, asic, chain, cursor, cursor_scale: 0, va: so.virtual_address, place, height: h, width: w, behind: (0, 0), rate: None, external: None, backlight: None };
+    sex_pdx::serial_record!("[display.amd.takeover] takeover=1 otg={} pipes={} width={} height={} stride={} buffers={:#x},{:#x} firmware_surface={:#x} cursor_plane={} seg3={:#x} seg3_discovery={} source=boot_copy modeset=0",
+        chain.otg, chain.pipes.iter().flatten().count(), width, height, place.stride, buffers[0], buffers[1], chain.firmware, cursor.is_some() as u8, seg3, seg3_from_discovery as u8);
+    let mut amd = Amd { bar, asic, chain, cursor, cursor_scale: 0, va: so.virtual_address, place, height: h, width: w, behind: (0, 0), rate: None, external: None, backlight: None, seg3 };
     let o = readout::read_otg(&mut amd.bar, &asic, amd.chain.otg);
     let (htotal, vtotal) = (o.h.total_minus_1 + 1, o.v.total_minus_1 + 1);
     let saved = refresh::save(&mut amd.bar, &asic, amd.chain.otg);
@@ -542,9 +544,10 @@ impl Amd {
         let sync = wire::borrowed_sync(&modeset::read_global_sync(&mut self.bar, otg), &t);
         let req = Request { head, timing: t, sync, clocks: Clocks { dprefclk_khz: dpref } };
         let lit = Lit { head, timing: fw, link: None };
+        let seg3 = self.seg3;
         let r = self.with_ctx(0, |ctx, asic| {
             let sink = modeset::read_sink(ctx, true)?;
-            wire::light(ctx, asic, SEG3, Some(&lit), &req, Some(&sink), None, &s, &tpl)
+            wire::light(ctx, asic, seg3, Some(&lit), &req, Some(&sink), None, &s, &tpl)
         });
         match r {
             Some(Ok(_)) => sex_pdx::serial_record!("[display.amd.modeset] head=panel seamless=0 width={} height={} refresh_mhz={} modeset=1", t.h_active, t.v_active, t.refresh_mhz()),
@@ -553,21 +556,31 @@ impl Amd {
         }
     }
 
-    /// Light a plugged external sink as a clone of the panel.
+    /// Light a plugged external sink (HDMI, DisplayPort, or USB-C DP alt-mode) as a clone of the panel.
     fn clone_to(&mut self, index: usize, p: &vbios::Path) {
         if let Some(ext) = self.external {
             if ext.index != index { sex_pdx::serial_record!("[display.amd.clone] index={} refused=second_external", index); return; }
         }
-        if p.connector != vbios::Connector::Hdmi {
-            // DP clone: the same flow with link training; not lit until a DP sink is on the bench.
-            sex_pdx::serial_record!("[display.amd.clone] index={} kind={} refused=dp_clone_untested", index, p.connector.name());
+        let is_hdmi = p.connector == vbios::Connector::Hdmi;
+        let is_dp = matches!(p.connector, vbios::Connector::DisplayPort | vbios::Connector::UsbC);
+        if !is_hdmi && !is_dp {
+            sex_pdx::serial_record!("[display.amd.clone] index={} kind={} refused=unsupported_connector", index, p.connector.name());
             return;
         }
-        let Some(line) = p.ddc.map(|d| ddc::Line { line: d as u32, crystal_khz: CRYSTAL_KHZ }) else { return };
+        let Some(ch) = p.ddc.map(|d| d as u32) else { return };
         let mut edid = [0u8; EDID_BYTES];
-        let Ok(len) = ddc::read_edid(&mut self.bar, line, &mut edid) else {
-            sex_pdx::serial_record!("[display.amd.clone] index={} refused=edid", index);
-            return;
+        let len = if is_hdmi {
+            let line = ddc::Line { line: ch, crystal_khz: CRYSTAL_KHZ };
+            match ddc::read_edid(&mut self.bar, line, &mut edid) {
+                Ok(n) => n,
+                Err(_) => { sex_pdx::serial_record!("[display.amd.clone] index={} refused=edid", index); return; }
+            }
+        } else {
+            let mut dp_edid = [0u8; 256];
+            match aux::read_edid(&mut self.bar, ch, &mut dp_edid) {
+                Ok(n) => { edid[..n].copy_from_slice(&dp_edid[..n]); n }
+                Err(_) => { sex_pdx::serial_record!("[display.amd.clone] index={} refused=edid", index); return; }
+            }
         };
         let s = self.scanout();
         let Some(mode) = wire::choose(&edid[..len], Some(&s)) else {
@@ -575,27 +588,26 @@ impl Amd {
             return;
         };
         let t = mode.timing;
-        if let Some(ext) = self.external.as_mut() {
-            // HDMI teardown is not written: the head kept running; resume only at the same timing.
-            if ext.lit.timing != t {
-                sex_pdx::serial_record!("[display.amd.clone] index={} refused=hdmi_teardown_not_written", index);
+        if let Some(ext) = self.external {
+            if ext.lit.timing == t {
+                let tpl = Template::read(&mut self.bar, self.chain.pipes[0].unwrap_or(0));
+                let sync = modeset::read_global_sync(&mut self.bar, ext.lit.head.otg);
+                let r = wire::front_end(&mut self.bar, &self.asic, self.seg3, &ext.lit.head, &t, &sync, &s, &tpl, false);
+                let shown = r.is_ok();
+                let dpref = modeset::firmware_dprefclk_khz(&mut self.bar, self.chain.otg).unwrap_or(0);
+                let audio = audio::AudioInfo::from_edid(&edid[..len])
+                    .and_then(|i| audio::Stream::new(i, ext.lit.head.signal, ext.lit.head.dig, ext.lit.head.otg, &t, dpref));
+                if let Some(a) = audio {
+                    audio::program(&mut self.bar, &a);
+                    if is_hdmi { audio::hdmi_audio_infoframe(&mut self.bar, a.dig); }
+                    audio::enable_audio_stream(&mut self.bar, &a);
+                }
+                if let Some(e) = self.external.as_mut() { e.shown = shown; e.audio = audio; }
+                sex_pdx::serial_record!("[display.amd.clone] index={} resumed={} audio={}", index, shown as u8, audio_note(audio.as_ref()));
                 return;
             }
-            let tpl = Template::read(&mut self.bar, self.chain.pipes[0].unwrap_or(0));
-            let sync = modeset::read_global_sync(&mut self.bar, ext.lit.head.otg);
-            let r = wire::front_end(&mut self.bar, &self.asic, SEG3, &ext.lit.head, &t, &sync, &s, &tpl, false);
-            ext.shown = r.is_ok();
-            // The sink may be another one at the same timing: its audio from its own EDID.
-            let dpref = modeset::firmware_dprefclk_khz(&mut self.bar, self.chain.otg).unwrap_or(0);
-            ext.audio = audio::AudioInfo::from_edid(&edid[..len])
-                .and_then(|i| audio::Stream::new(i, ext.lit.head.signal, ext.lit.head.dig, ext.lit.head.otg, &t, dpref));
-            if let Some(a) = ext.audio {
-                audio::program(&mut self.bar, &a);
-                audio::hdmi_audio_infoframe(&mut self.bar, a.dig);
-                audio::enable_audio_stream(&mut self.bar, &a);
-            }
-            sex_pdx::serial_record!("[display.amd.clone] index={} resumed={} audio={}", index, ext.shown as u8, audio_note(ext.audio.as_ref()));
-            return;
+            // Timing changed: cleanly tear down the old OTG/stream and re-light below.
+            self.teardown_external(ext);
         }
         let Some(pipe) = wire::free_pipe(&mut self.bar, &self.asic) else {
             sex_pdx::serial_record!("[display.amd.clone] index={} refused=no_free_pipe", index);
@@ -608,38 +620,45 @@ impl Amd {
         let Some(head) = wire::head_for(p, pipe, [pipe, 0], 1) else { return };
         let caps = infoframe::parse_cta(&edid[..len]);
         let vic = infoframe::vic(&t, &caps);
-        let hdmi = Hdmi { ddc: Some(line), sink: caps, avi: infoframe::avi(&t, vic, infoframe::limited_range(&caps, vic), caps.qs) };
+        let line = ddc::Line { line: ch, crystal_khz: CRYSTAL_KHZ };
+        let hdmi = is_hdmi.then(|| Hdmi { ddc: Some(line), sink: caps, avi: infoframe::avi(&t, vic, infoframe::limited_range(&caps, vic), caps.qs) });
         let tpl = Template::read(&mut self.bar, self.chain.pipes[0].unwrap_or(0));
         let sync = wire::borrowed_sync(&modeset::read_global_sync(&mut self.bar, self.chain.otg), &t);
         let dpref = modeset::firmware_dprefclk_khz(&mut self.bar, self.chain.otg).unwrap_or(0);
         let req = Request { head, timing: t, sync, clocks: Clocks { dprefclk_khz: dpref } };
-        // The sink's audio endpoint (slice A14): only when its EDID lists audio.
         let sound = audio::AudioInfo::from_edid(&edid[..len]).and_then(|i| audio::Stream::new(i, head.signal, head.dig, head.otg, &t, dpref));
-        let r = self.with_ctx(line.line, |ctx, asic| wire::light_with_audio(ctx, asic, SEG3, None, &req, None, Some(&hdmi), sound.as_ref(), &s, &tpl));
+        let seg3 = self.seg3;
+        let r = self.with_ctx(ch, |ctx, asic| {
+            let dp_sink = if is_dp { Some(modeset::read_sink(ctx, false)?) } else { None };
+            wire::light_with_audio(ctx, asic, seg3, None, &req, dp_sink.as_ref(), hdmi.as_ref(), sound.as_ref(), &s, &tpl)
+        });
         match r {
             Some(Ok(lit)) => {
                 let mirror = Mirror::new(&head, &t);
-                self.external = Some(External { index, lit, mirror, shown: true, audio: sound });
-                sex_pdx::serial_record!("[display.amd.clone] index={} pipe={} otg={} dig={} width={} height={} pixel_khz={} vic={} scdc={} limited={} audio={} modeset=1",
-                    index, pipe, head.otg, head.dig, t.h_active, t.v_active, t.pixel_khz, vic, caps.scdc_present as u8, infoframe::limited_range(&caps, vic) as u8,
+                self.external = Some(External { index, ddc_line: ch, lit, mirror, shown: true, audio: sound });
+                sex_pdx::serial_record!("[display.amd.clone] index={} kind={} pipe={} otg={} dig={} width={} height={} pixel_khz={} vic={} scdc={} limited={} audio={} modeset=1",
+                    index, p.connector.name(), pipe, head.otg, head.dig, t.h_active, t.v_active, t.pixel_khz, vic, caps.scdc_present as u8, infoframe::limited_range(&caps, vic) as u8,
                     audio_note(sound.as_ref()));
             }
-            Some(Err(e)) => sex_pdx::serial_record!("[display.amd.clone] index={} modeset=0 step={} why={:?}", index, e.step, e.why),
-            None => sex_pdx::serial_record!("[display.amd.clone] index={} modeset=0 step=vbios", index),
+            Some(Err(e)) => sex_pdx::serial_record!("[display.amd.clone] index={} kind={} modeset=0 step={} why={:?}", index, p.connector.name(), e.step, e.why),
+            None => sex_pdx::serial_record!("[display.amd.clone] index={} kind={} modeset=0 step=vbios", index, p.connector.name()),
         }
     }
 
-    /// The clone sink left: stop fetching for it (its OTG keeps running; HDMI teardown is not written).
+    fn teardown_external(&mut self, mut ext: External) {
+        if ext.shown { ext.mirror.blank(&mut self.bar); }
+        if let Some(a) = ext.audio.take() { audio::disable_audio_stream(&mut self.bar, &a); }
+        let _ = self.with_ctx(ext.ddc_line, |ctx, _| modeset::teardown(ctx, &ext.lit));
+        self.external = None;
+    }
+
+    /// The clone sink left: blank front end, disable audio, and cleanly tear down its OTG/stream.
     fn unplugged(&mut self, index: usize) {
-        let Some(ext) = self.external.as_mut() else { return };
-        if ext.index != index || !ext.shown { return; }
-        let mirror = ext.mirror;
-        ext.shown = false;
-        let sound = ext.audio.take();
-        mirror.blank(&mut self.bar);
-        // The codec sees the sink gone: the audio stream and endpoint off.
-        if let Some(a) = sound { audio::disable_audio_stream(&mut self.bar, &a); }
-        sex_pdx::serial_record!("[display.amd.clone] index={} blanked=1 audio_off={}", index, sound.is_some() as u8);
+        let Some(ext) = self.external else { return };
+        if ext.index != index { return; }
+        let had_audio = ext.audio.is_some();
+        self.teardown_external(ext);
+        sex_pdx::serial_record!("[display.amd.clone] index={} blanked=1 teardown=1 audio_off={}", index, had_audio as u8);
     }
 
     /// Give the panel back to firmware's surface.
@@ -652,7 +671,47 @@ impl Amd {
 
 // ---- eDP backlight (slice A6) ------------------------------------------------
 
-use sex_gpu_amd::backlight::{self as bl, Backlight, Caps};
+use sex_gpu_amd::backlight::{self as bl, Applied, AuxBacklight, AuxChannel, Backlight, Caps};
+
+enum PanelBacklight {
+    Pwm(Backlight),
+    Aux(AuxBacklight),
+}
+
+struct BarAux<'a>(&'a mut Bar, u32);
+impl AuxChannel for BarAux<'_> {
+    fn dpcd_read(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), sex_gpu_amd::Error> {
+        aux::dpcd_read(self.0, self.1, addr, buf)
+    }
+    fn dpcd_write(&mut self, addr: u32, data: &[u8]) -> Result<(), sex_gpu_amd::Error> {
+        aux::dpcd_write(self.0, self.1, addr, data)
+    }
+}
+
+impl PanelBacklight {
+    fn user(&self) -> u32 { match self { PanelBacklight::Pwm(b) => b.user, PanelBacklight::Aux(b) => b.user } }
+    fn step(&mut self, bar: &mut Bar, up: bool) -> Result<(u32, u32, Applied), sex_gpu_amd::Error> {
+        match self {
+            PanelBacklight::Pwm(b) => b.step(bar, up, bl::PENDING_TRIES),
+            PanelBacklight::Aux(b) => b.step(&mut BarAux(bar, 0), up),
+        }
+    }
+    fn set_percent(&mut self, bar: &mut Bar, pct: u32) -> Result<Applied, sex_gpu_amd::Error> {
+        match self {
+            PanelBacklight::Pwm(b) => b.set_percent(bar, pct, bl::PENDING_TRIES),
+            PanelBacklight::Aux(b) => b.set_percent(&mut BarAux(bar, 0), pct),
+        }
+    }
+    fn sleep(&mut self, bar: &mut Bar) {
+        if let PanelBacklight::Pwm(b) = self { b.sleep(bar); }
+    }
+    fn wake(&mut self, bar: &mut Bar) -> Result<Applied, sex_gpu_amd::Error> {
+        match self {
+            PanelBacklight::Pwm(b) => b.wake(bar, bl::PENDING_TRIES),
+            PanelBacklight::Aux(b) => b.wake(&mut BarAux(bar, 0)),
+        }
+    }
+}
 
 /// The panel's power sequencer: DC's panel_cntl for the first eDP.
 const PWRSEQ: u32 = 0;
@@ -677,22 +736,33 @@ fn backlight_receipt(bar: &mut Bar, asic: &Asic) {
         match ext { Some(e) if bl::aux_support(e) => "aux", Some(_) => "pwm", None => "unknown" });
 }
 
-/// At takeover (amdgpu's `init_hw` time): the panel's PWM backlight when the
-/// eDP sink is not an AUX (OLED) one. Caps are amdgpu_dm's defaults: ATIF is
-/// read by sexacpi, which has no channel to Display yet (ledger).
-fn backlight_take(bar: &mut Bar, asic: &Asic) -> Option<Backlight> {
+/// At takeover (amdgpu's `init_hw` time): PWM backlight or eDP DPCD AUX backlight
+/// (OLED panels with `DP_SOURCE_SINK_CAP` bit 4).
+fn backlight_take(bar: &mut Bar, asic: &Asic) -> Option<PanelBacklight> {
     if !has_pwrseq(asic) || wired_path(|p| p.is_panel()).is_none() { return None; }
-    let ext = sink_ext_caps(bar);
-    if ext.map_or(true, bl::aux_support) {
-        sex_pdx::serial_record!("[display.amd.backlight.init] pwrseq={} refused={}", PWRSEQ, if ext.is_some() { "aux_backlight_not_done" } else { "sink_caps_unread" });
+    let Some(ext) = sink_ext_caps(bar) else {
+        sex_pdx::serial_record!("[display.amd.backlight.init] pwrseq={} refused=sink_caps_unread", PWRSEQ);
         return None;
-    }
+    };
     let caps = Caps::resolve(None);
+    if bl::aux_support(ext) {
+        return match AuxBacklight::init(&mut BarAux(bar, 0), caps) {
+            Ok(b) => {
+                sex_pdx::serial_record!("[display.amd.backlight.init] pwrseq={} mode=aux bits={} two_byte={} user={} percent={}",
+                    PWRSEQ, b.bits, b.two_byte as u8, b.user, b.percent());
+                Some(PanelBacklight::Aux(b))
+            }
+            Err(e) => {
+                sex_pdx::serial_record!("[display.amd.backlight.init] pwrseq={} mode=aux error={:?}", PWRSEQ, e);
+                None
+            }
+        };
+    }
     let b = Backlight::init(bar, PWRSEQ, caps);
     let (min, max) = caps.range();
-    sex_pdx::serial_record!("[display.amd.backlight.init] pwrseq={} user={} percent={} caps={} range={}..{} lut={},{},{}",
+    sex_pdx::serial_record!("[display.amd.backlight.init] pwrseq={} mode=pwm user={} percent={} caps={} range={}..{} lut={},{},{}",
         PWRSEQ, b.user, b.percent(), if caps.from_firmware { "atif" } else { "default" }, min, max, b.lut.pwm[0], b.lut.pwm[50], b.lut.pwm[100]);
-    Some(b)
+    Some(PanelBacklight::Pwm(b))
 }
 
 /// A brightness key from Shell (`OP_DISPLAY_BACKLIGHT`): the new percent, or
@@ -700,7 +770,7 @@ fn backlight_take(bar: &mut Bar, asic: &Asic) -> Option<Backlight> {
 pub fn backlight_step(up: bool) -> Option<u32> {
     let amd = unsafe { (*core::ptr::addr_of_mut!(crate::AMD)).as_mut() }?;
     let b = amd.backlight.as_mut()?;
-    match b.step(&mut amd.bar, up, bl::PENDING_TRIES) {
+    match b.step(&mut amd.bar, up) {
         Ok((from, to, a)) => {
             sex_pdx::serial_record!("[display.amd.backlight.step] up={} from={} to={} user={} millipercent={} pwm={} duty={} ok=1",
                 up as u8, from, to, a.user, a.millipercent, a.pwm, a.duty);
@@ -713,12 +783,12 @@ pub fn backlight_step(up: bool) -> Option<u32> {
     }
 }
 
-/// Sets the AMD panel backlight PWM to an explicit percent (`5..=100`).
+/// Sets the AMD panel backlight (PWM or AUX) to an explicit percent (`5..=100`).
 pub fn backlight_set_percent(pct: u32) -> Option<u32> {
     let amd = unsafe { (*core::ptr::addr_of_mut!(crate::AMD)).as_mut() }?;
     let b = amd.backlight.as_mut()?;
     let target = pct.clamp(5, 100);
-    match b.set_percent(&mut amd.bar, target, bl::PENDING_TRIES) {
+    match b.set_percent(&mut amd.bar, target) {
         Ok(a) => {
             sex_pdx::serial_record!("[display.amd.backlight.set] to={} user={} millipercent={} pwm={} duty={} ok=1",
                 target, a.user, a.millipercent, a.pwm, a.duty);
@@ -731,12 +801,11 @@ pub fn backlight_set_percent(pct: u32) -> Option<u32> {
     }
 }
 
-/// Suspend to idle begins (true) or ends: keep the PWM registers, and on wake
-/// restore them if they came back reset, then the level. False without an AMD panel backlight.
+/// Suspend to idle begins (true) or ends: keep/restore backlight registers and level.
 pub fn device_sleep(asleep: bool) -> bool {
     let Some(amd) = (unsafe { (*core::ptr::addr_of_mut!(crate::AMD)).as_mut() }) else { return false };
     let Some(b) = amd.backlight.as_mut() else { return false };
-    let ok = if asleep { b.sleep(&mut amd.bar); true } else { b.wake(&mut amd.bar, bl::PENDING_TRIES).is_ok() };
-    sex_pdx::serial_record!("[display.amd.backlight.sleep] asleep={} user={} ok={}", asleep as u8, b.user, ok as u8);
+    let ok = if asleep { b.sleep(&mut amd.bar); true } else { b.wake(&mut amd.bar).is_ok() };
+    sex_pdx::serial_record!("[display.amd.backlight.sleep] asleep={} user={} ok={}", asleep as u8, b.user(), ok as u8);
     true
 }

@@ -271,11 +271,38 @@ impl Card {
             }
         }
     }
-    /// True when the card interrupts at each period end (an HD Audio controller with
-    /// an MSI/MSI-X vector), so Bell may sleep until then instead of every tick.
-    fn irq(&self) -> bool { matches!(self, Card::Hda(h) if h.interrupts()) }
-    fn arm(&mut self, on: bool) { if let Card::Hda(h) = self { h.arm(on) } }
-    fn ack(&mut self) -> u32 { match self { Card::Hda(h) => h.ack(), _ => 0 } }
+    /// True when the card interrupts at each period end (HD Audio or ACP 7.0 with
+    /// an unmasked vector), so Bell may sleep until then instead of every tick.
+    fn irq(&self) -> bool {
+        match self {
+            Card::Hda(h) => h.interrupts(),
+            Card::Acp(a) => a.interrupts(),
+            Card::Pair(p) => match p.side {
+                crate::pair::Side::Laptop => p.laptop.interrupts(),
+                crate::pair::Side::Monitor(_) => p.monitors.interrupts(),
+            },
+            _ => false,
+        }
+    }
+    fn arm(&mut self, on: bool) {
+        match self {
+            Card::Hda(h) => h.arm(on),
+            Card::Acp(a) => a.arm(on),
+            Card::Pair(p) => match p.side {
+                crate::pair::Side::Laptop => p.laptop.arm(on),
+                crate::pair::Side::Monitor(_) => p.monitors.arm(on),
+            },
+            _ => {}
+        }
+    }
+    fn ack(&mut self) -> u32 {
+        match self {
+            Card::Hda(h) => h.ack(),
+            Card::Acp(a) => a.ack(),
+            Card::Pair(p) => p.laptop.ack() | p.monitors.ack(),
+            _ => 0,
+        }
+    }
     /// Whether a period can go to the chip now, checked before mixing one.
     fn room(&mut self) -> bool {
         match self {
@@ -1030,13 +1057,30 @@ fn open_acp() -> Option<AcpCard> {
     }
     let regs = AcpRegs { base: view.virtual_address as usize, len: view.length as usize };
     let pool = AcpPool { va: dma.virtual_address as usize, pa, len: dma.length as usize };
-    let lease = sex_pdx::device::at_slot(a::SLOT);
-    match crate::acp::Card::open(regs, pool, 0x70) {
-        Ok(card) => {
-            sex_pdx::serial_record!("[bell.acp.ready] link={} device={} part={:#06x} class={} variant={} playing={:?} irq={} polling=1",
+    let lease = sex_pdx::device::at_slot(a::SLOT).filter(|l| l.vectors > 0);
+    match crate::acp::Card::open_with_irq(regs, pool, 0x70, lease.is_some(), sex_acp::sdw::DiscoProps::default()) {
+        Ok(mut card) => {
+            let irq_on = match lease {
+                Some(l) => match sex_pdx::device::irq_unmask(a::SLOT, 0) {
+                    Ok(()) => {
+                        sex_pdx::serial_record!("[bell.acp.irq] mode={} vectors={} bit={} polling=0", l.mode.name(), l.vectors, l.first_bit);
+                        true
+                    }
+                    Err(e) => {
+                        card.poll_instead();
+                        sex_pdx::serial_record!("[bell.acp.irq] mode={} unmask_error={:#x} polling=1", l.mode.name(), e);
+                        false
+                    }
+                },
+                None => {
+                    sex_pdx::serial_record!("[bell.acp.irq] mode=none polling=1");
+                    false
+                }
+            };
+            sex_pdx::serial_record!("[bell.acp.ready] link={} device={} part={:#06x} class={} variant={} playing={:?} irq={} polling={}",
                 crate::acp::LINK, card.device, card.id.part, card.id.class,
                 match card.codec.wf_id { Some(sex_rt721::WF_S) => "s", Some(_) => "u", None => "unknown" },
-                card.playing(), lease.map_or("none", |l| l.mode.name()));
+                card.playing(), lease.map_or("none", |l| l.mode.name()), (!irq_on) as u8);
             Some(card)
         }
         Err(e) => {
@@ -1046,11 +1090,14 @@ fn open_acp() -> Option<AcpCard> {
     }
 }
 
-/// The jack and the codec's alerts, looked at every 100 ms (each look is one ping).
+/// The jack and the codec's alerts: runs immediately on an ACP interrupt alert,
+/// or on a 1000 ms slow fallback when interrupt-driven (100 ms when polling).
 fn acp_poll(a: &mut AcpCard) {
     static mut LAST: u64 = 0;
     let now = sex_pdx::get_ticks();
-    if now.wrapping_sub(unsafe { LAST }) < 100 { return; }
+    let alert = a.take_alert();
+    let interval = if a.interrupts() { 1000 } else { 100 };
+    if !alert && now.wrapping_sub(unsafe { LAST }) < interval { return; }
     unsafe { LAST = now };
     match a.poll(now) {
         Ok(Some(crate::acp::Event::Jack { state, playing })) =>

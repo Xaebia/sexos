@@ -163,14 +163,6 @@ struct Path {
     queued: [bool; PERIODS],
 }
 
-/// What firmware asks of the link across a sleep (DisCo `amd-sdw-power-mode`): not
-/// read from the A14's tables yet. Power-off is the guess: Linux's full path (clock
-/// stop, manager off, start over and number the codec again) holds whether or not
-/// the block keeps power, where clock stop needs the codec to keep its state.
-pub const POWER_MODE: sdw::PowerMode = sdw::PowerMode::PowerOff;
-/// DisCo `amd-sdw-wakeup-enable` (a jack waking the machine): not read yet; off.
-pub const WAKE_EN: bool = false;
-
 /// What sleeping put away.
 struct Asleep {
     acp: sex_acp::Sleep,
@@ -212,20 +204,31 @@ pub struct Card<M: Mmio + Clone, D: Dma> {
     /// UCM's priority), and the UCM capture device whose EnableSequence ran last.
     want_headset_mic: bool,
     ucm_capture: Option<rt::Capture>,
+    /// Interrupt-driven mode when BOOT leased an MSI/INTx vector and unmasked it.
+    irq: bool,
+    armed: bool,
+    sdw_alert: bool,
+    pub completions: u64,
+    /// DisCo properties (`amd-sdw-power-mode`, `amd-sdw-wakeup-enable`, clock-stop flags).
+    disco: sdw::DiscoProps,
 }
 
 impl<M: Mmio + Clone, D: Dma> Card<M, D> {
     /// Brings the ACP, SoundWire link 1 and the RT721 up and starts playback on the
     /// speakers. `revision` is the PCI revision BOOT leased (0x70).
     pub fn open(mmio: M, dma: D, revision: u8) -> Result<Self, Fail> {
+        Self::open_with_irq(mmio, dma, revision, false, sdw::DiscoProps::default())
+    }
+
+    pub fn open_with_irq(mmio: M, dma: D, revision: u8, irq: bool, disco: sdw::DiscoProps) -> Result<Self, Fail> {
         if dma.len() < POOL_BYTES || dma.bus() % dma::PAGE != 0 { return Err(Fail::Pool); }
         let mut acp = Acp::new(mmio, revision)?;
         // `acp70_init`, then the platform devices' check of `PIN_CONFIG` (`acp70_get_config`).
         let pins = acp.init()?;
         if !pins.soundwire { return Err(Fail::NoSoundWire(pins.config)); }
-        // The firmware's DisCo values for the link are not read here: AMD's usual
-        // 12 MHz, 48 kHz frames of 50 rows (a guess until the A14's tables are read).
-        let link = Link::amd_default(LINK);
+        // Use DisCo max clock if present, else AMD's 12 MHz / 48 kHz 50-row default.
+        let mut link = Link::amd_default(LINK);
+        if disco.max_clock_hz != 0 { link.max_clock_hz = disco.max_clock_hz; }
         let mut mgr = Manager::new(acp.generation, LINK)?;
         mgr.start(&mut acp.mmio, &link)?;
         let (p, streams) = Self::find_codec(&mut acp, &mut mgr, &link)?;
@@ -235,10 +238,27 @@ impl<M: Mmio + Clone, D: Dma> Card<M, D> {
         codec.attach()?;
         let mut card = Card { acp, mgr, link, streams, codec, device: p.number, id: p.id, dma, out: None, mic: None,
             jack: 0, auto: true, jack_due: None, button_due: None, want_headset_mic: true, ucm_capture: None, pressed: 0,
-            asleep: None };
+            asleep: None, irq, armed: irq, sdw_alert: false, completions: 0, disco };
         card.play(rt::Path::Speakers)?;
         Ok(card)
     }
+
+    pub fn interrupts(&self) -> bool { self.irq }
+    pub fn poll_instead(&mut self) { self.irq = false; self.armed = false; self.acp.arm_interrupts(false); }
+    pub fn arm(&mut self, on: bool) {
+        if !self.irq || self.armed == on { return; }
+        self.acp.arm_interrupts(on);
+        self.armed = on;
+    }
+    pub fn ack(&mut self) -> u32 {
+        let (stat, stat1) = self.acp.take_interrupts();
+        let any = stat | stat1;
+        if any != 0 { self.completions = self.completions.saturating_add(1); }
+        if stat1 & sex_acp::regs::INTR1_SDW1 != 0 { self.sdw_alert = true; }
+        any
+    }
+    pub fn take_alert(&mut self) -> bool { core::mem::take(&mut self.sdw_alert) }
+    pub fn disco(&self) -> sdw::DiscoProps { self.disco }
 
     /// Waits for the codec to attach as device 0 on a running bus, numbers it, checks
     /// it is the RT721, and gives it the bus core's setup (`sdw_initialize_slave`).
@@ -366,11 +386,15 @@ impl<M: Mmio + Clone, D: Dma> Card<M, D> {
 
     // ── Sleep ──
 
-    /// The RT721 for the bus's clock-stop sequence: its driver says it can wake
-    /// the bus; whether it has clock-stop mode 1 or the simplified state machine is
-    /// a DisCo property not read yet (neither assumed).
+    /// The RT721 for the bus's clock-stop sequence, honoring DisCo properties
+    /// (`mipi-sdw-clock-stop-mode1-supported`, `mipi-sdw-simplified-clockstopprepare-sm-supported`).
     fn peers(&self) -> [sdw::ClockStopPeer; 1] {
-        [sdw::ClockStopPeer { device: self.device, mode1: false, simple: false, wake: true }]
+        [sdw::ClockStopPeer {
+            device: self.device,
+            mode1: self.disco.clock_stop_mode1,
+            simple: self.disco.clock_stop_simple,
+            wake: true,
+        }]
     }
 
     pub fn asleep(&self) -> bool { self.asleep.is_some() }
@@ -390,7 +414,7 @@ impl<M: Mmio + Clone, D: Dma> Card<M, D> {
         self.button_due = None;
         self.codec.suspend()?;
         let peers = self.peers();
-        self.mgr.suspend(&mut self.acp.mmio, POWER_MODE, WAKE_EN, &peers)?;
+        self.mgr.suspend(&mut self.acp.mmio, self.disco.power_mode, self.disco.wake_en, &peers)?;
         let acp = self.acp.suspend()?;
         self.asleep = Some(Asleep { acp, out, mic });
         Ok(())
@@ -405,7 +429,7 @@ impl<M: Mmio + Clone, D: Dma> Card<M, D> {
         let Some(z) = self.asleep.take() else { return Ok(()) };
         self.acp.resume(&z.acp)?;
         let peers = self.peers();
-        let reset = self.mgr.resume(&mut self.acp.mmio, POWER_MODE, WAKE_EN, &self.link, &peers)?;
+        let reset = self.mgr.resume(&mut self.acp.mmio, self.disco.power_mode, self.disco.wake_en, &self.link, &peers)?;
         if reset {
             self.codec.bus_reset();
             let (p, streams) = Self::find_codec(&mut self.acp, &mut self.mgr, &self.link)?;

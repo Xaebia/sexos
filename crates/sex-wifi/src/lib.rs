@@ -41,3 +41,5 @@ pub mod scan;
 pub mod tlc;
 pub mod ucode;
 pub mod wpa3_sae;
+pub mod rtw_agg;
+pub mod rtw_sta;

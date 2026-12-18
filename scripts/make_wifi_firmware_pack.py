@@ -3,7 +3,11 @@
 service (format: crates/sex-wifi/src/pack.rs, SEXWIFW2: large files raw DEFLATE so the
 pack fits the installed disk's boot partition). Files come from
 scripts/fetch_wifi_firmware.sh (target/wifi-firmware); without them the pack is
-empty and the chip reports "firmware missing" instead of the boot failing."""
+empty and the chip reports "firmware missing" instead of the boot failing.
+
+Realtek's RTL8852C firmware (scripts/fetch_rtw_firmware.sh, target/rtw-firmware) goes in
+too: only the one file Linux would load (the first of rtw8852c_fw-2.bin, -1, plain that is
+present, `sex_wifi_rtw::devices`), stored, not compressed, so sexnet runs it in place."""
 import argparse, hashlib, struct, sys, zlib
 from pathlib import Path
 
@@ -13,6 +17,9 @@ ENTRY = 88
 NAME = 44
 # Wi-Fi files at least this big are stored compressed (the .ucode files, about 2.6 to 1).
 COMPRESS_FROM = 64 * 1024
+# rtw89's firmware names for the RTL8852C, newest format first: Linux loads the first
+# present (rtw89_load_firmware_req, fw_format_max 2).
+RTW8852C_FIRMWARE = ("rtw8852c_fw-2.bin", "rtw8852c_fw-1.bin", "rtw8852c_fw.bin")
 PAGE = 4096
 MAX_FILES = 64
 
@@ -43,8 +50,14 @@ def build(files):
     return bytes(header + data)
 
 
-def collect_files(wifi_dir: Path, bt_dir: Path):
+def collect_files(wifi_dir: Path, bt_dir: Path, rtw_dir: Path = None):
     by_name = {}
+    if rtw_dir is not None and rtw_dir.is_dir():
+        for name in RTW8852C_FIRMWARE:
+            f = rtw_dir / name
+            if f.is_file():
+                by_name[f.name] = f
+                break
     if wifi_dir.is_dir():
         for pattern in ("iwlwifi-*", "ibt-*"):
             for f in sorted(wifi_dir.glob(pattern)):
@@ -61,15 +74,17 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--firmware", type=Path, default=ROOT / "target/wifi-firmware")
     p.add_argument("--bt-firmware", type=Path, default=ROOT / "target/bt-firmware")
+    p.add_argument("--rtw-firmware", type=Path, default=ROOT / "target/rtw-firmware")
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args()
-    files = collect_files(a.firmware, a.bt_firmware)
+    files = collect_files(a.firmware, a.bt_firmware, a.rtw_firmware)
     blob = build(files)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_bytes(blob)
     wifi_count = sum(1 for f in files if f.name.startswith("iwlwifi-"))
     bt_count = sum(1 for f in files if f.name.startswith("ibt-"))
-    print(f"[wifi.firmware.pack] files={len(files)} wifi={wifi_count} bt={bt_count} bytes={len(blob)} out={a.out}")
+    rtw_count = sum(1 for f in files if f.name.startswith("rtw"))
+    print(f"[wifi.firmware.pack] files={len(files)} wifi={wifi_count} bt={bt_count} rtw={rtw_count} bytes={len(blob)} out={a.out}")
 
 
 if __name__ == "__main__":

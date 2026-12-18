@@ -21,6 +21,10 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'servers/sexnet/src/main.rs', '643322e604d6eadb9fec451b5224ef09d4a7e5e7a6897c077d4c8ad1e9626020'),  # PR 1324 + PR 1412 + PR 1463: Wi-Fi MSI-X irq_wait 64 ms idle sleep (when armed) and RTL8852CE dispatch; receive loop two-tick wait unchanged, 2026-12-18
+
+    ('timed', 'apps/spindle/src/main.rs', '3c08ea7cf684d33c2ac0e76135e13070cfb75e5fb6ec4cae0ce3d6a476cf5bdf'),  # PR 1196: 5 GHz selection + hidden 5 GHz rescan wiring; sys_wait_self_ticks main loop wait unchanged, 2026-12-18
+
     ('observer', 'servers/silk-shell/src/main.rs', 'wait-v2:d51a2850b21e23655598c70aac239b3a6db6868c6e21fa73a9f71c6307d9ad1e'),  # x17 rollup: #1306 proof switch removal deletes yield spins from proof-only code; live observer path unchanged, 2026-12-17
 
     ('timed', 'servers/sexnet/src/main.rs', 'f86928ea80829d09493729fad56d317ee4fd2dd94f2c81a46ec2ed73ede16a23'),  # x17 rollup: #1293 proof-profile removal; live wait loop unchanged, 2026-12-17

@@ -4,10 +4,11 @@
 use sex_pdx::lease_kind::{Kind, CLASS_AHCI, CLASS_HDA, GENERIC};
 use sex_pdx::pci_command as c;
 
-const ALL: [(Kind, u32); 8] = [
+const ALL: [(Kind, u32); 9] = [
     (Kind::Hda, 0x04_03_00),
     (Kind::Ahci, 0x01_06_01),
     (Kind::Wifi, 0x02_80_00),
+    (Kind::WifiRtw, 0x02_80_00),
     (Kind::SerialIo, 0x0c_80_00),
     (Kind::Thunderbolt, 0x0c_03_40),
     (Kind::NvidiaGpu, 0x03_00_00),
@@ -18,8 +19,12 @@ const ALL: [(Kind, u32); 8] = [
 #[test]
 fn a_lease_names_its_own_kind() {
     for (kind, code) in ALL {
-        assert_eq!(Kind::of_class(kind.class(code)), Some(kind), "{kind:?}");
+        let vendor = if kind == Kind::WifiRtw { 0x10ec } else { 0x8086 };
+        assert_eq!(Kind::of_device(kind.class(code), vendor), Some(kind), "{kind:?}");
     }
+    // The class word alone names Wi-Fi; the vendor picks Realtek's shape.
+    assert_eq!(Kind::of_class(Kind::WifiRtw.class(0x02_80_00)), Some(Kind::Wifi));
+    assert_eq!((Kind::wifi(0x8086), Kind::wifi(0x10ec)), (Kind::Wifi, Kind::WifiRtw));
     // The programming interface survives where the driver reads it, and only there.
     assert_eq!(Kind::Hda.class(0x04_03_80), CLASS_HDA | 0x80);
     assert_eq!(Kind::Ahci.class(0x01_06_01), CLASS_AHCI);
@@ -35,7 +40,7 @@ fn every_kind_fits_its_view_and_names_its_pool() {
     for (kind, _) in ALL {
         assert!(kind.registers_end() <= kind.view_max(), "{kind:?}");
         assert!(kind.registers_end() >= 0x100, "{kind:?}");
-        assert_eq!(kind.bar(), if kind == Kind::Ahci { 5 } else { 0 });
+        assert_eq!(kind.bar(), match kind { Kind::Ahci => 5, Kind::WifiRtw => 2, _ => 0 });
         let (region, bytes) = kind.dma();
         // Only Serial IO has no DMA, and so only it may not set bus mastering.
         assert_eq!(bytes == 0, kind == Kind::SerialIo, "{kind:?}");
@@ -44,6 +49,12 @@ fn every_kind_fits_its_view_and_names_its_pool() {
     }
     // Pools that share a service with another driver sit in their own slots.
     assert_eq!(Kind::Wifi.dma_slot(), c::SLOT_WIFI_DMA);
+    assert_eq!(Kind::WifiRtw.dma_slot(), c::SLOT_WIFI_DMA);
+    // Intel's lease is unchanged (x17); Realtek's is BAR2's AX register map and 8 MiB.
+    assert_eq!((Kind::Wifi.bar(), Kind::Wifi.registers_end(), Kind::Wifi.view_max(), Kind::Wifi.dma()),
+        (0, 0x2000, 64 * 1024, (0x4400, 4 * 1024 * 1024)));
+    assert_eq!((Kind::WifiRtw.registers_end(), Kind::WifiRtw.view_max(), Kind::WifiRtw.dma()),
+        (0x40020, 0x80000, (0x4400, 8 * 1024 * 1024)));
     assert_eq!(Kind::Thunderbolt.dma_slot(), c::SLOT_THUNDERBOLT_DMA);
     assert_eq!(Kind::Hda.dma_slot(), sex_pdx::SLOT_DMA_REGION);
     assert_eq!(Kind::Acp.dma_slot(), sex_pdx::amd_acp::SLOT_DMA);
@@ -53,5 +64,5 @@ fn every_kind_fits_its_view_and_names_its_pool() {
     assert_eq!(sex_pdx::amd_acp::SLOT, 1021);
     // Parts firmware may leave asleep; AHCI and Thunderbolt are woken by other means.
     let woken: Vec<_> = ALL.iter().filter(|(k, _)| k.wakes()).map(|(k, _)| *k).collect();
-    assert_eq!(woken, [Kind::Hda, Kind::Wifi, Kind::SerialIo, Kind::NvidiaGpu, Kind::Acp]);
+    assert_eq!(woken, [Kind::Hda, Kind::Wifi, Kind::WifiRtw, Kind::SerialIo, Kind::NvidiaGpu, Kind::Acp]);
 }

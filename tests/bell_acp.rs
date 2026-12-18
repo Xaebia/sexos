@@ -212,6 +212,12 @@ impl Mmio for Regs {
     }
     fn write(&mut self, o: u32, v: u32) {
         let mut h = self.0.borrow_mut();
+        if o == regs::EXTERNAL_INTR_STAT || o == regs::EXTERNAL_INTR_STAT1 {
+            h.log.push(Ev::Acp(o, v));
+            let old = h.get(o);
+            h.regs.insert(o, old & !v);
+            return;
+        }
         let rel = o.wrapping_sub(mgr());
         match rel {
             sdw::IMM_CMD_STS if v & sdw::IMM_RES_VALID != 0 => h.pending = false,
@@ -868,4 +874,50 @@ fn a_picked_output_holds_until_auto() {
     // AUTO: the ACP follows its (empty) jack, and the plugged monitor plays.
     assert_eq!(p.select(0, true), (true, true));
     assert_eq!((p.side, p.auto, p.laptop.auto, p.laptop.on()), (pair::Side::Monitor(0), true, true, 1));
+}
+
+#[test]
+fn irq_and_disco_props_govern_card_lifecycle() {
+    let hw = machine(Some(Codec::new(RT721_ID, 0x10)));
+    let mut disco = sdw::DiscoProps::default();
+    assert!(disco.apply("amd-sdw-power-mode", 1));
+    assert!(disco.apply("amd-sdw-wakeup-enable", 1));
+    assert!(disco.apply("mipi-sdw-clock-stop-mode1-supported", 1));
+    let mut card = acp::Card::open_with_irq(
+        Regs(hw.clone()),
+        Pool { hw: hw.clone(), len: acp::POOL_BYTES, bus: POOL_BUS },
+        0x70,
+        true,
+        disco,
+    )
+    .unwrap();
+    assert!(card.interrupts());
+    assert_eq!(card.disco(), disco);
+
+    // Mask and re-arm host IRQ gate.
+    card.arm(false);
+    assert_eq!(hw.borrow().get(regs::EXTERNAL_INTR_ENB), 0);
+    card.arm(true);
+    assert_eq!(hw.borrow().get(regs::EXTERNAL_INTR_ENB), 1);
+
+    // Raising SoundWire manager 1 interrupt sets `take_alert()` and clears W1C status.
+    hw.borrow_mut().regs.insert(regs::EXTERNAL_INTR_STAT1, regs::INTR1_SDW1);
+    let pending = card.ack();
+    assert_ne!(pending & regs::INTR1_SDW1, 0);
+    assert!(card.take_alert());
+    assert!(!card.take_alert());
+    assert_eq!(hw.borrow().get(regs::EXTERNAL_INTR_STAT1), 0);
+
+    // Suspend/resume honors DisCo ClockStop + wake enable.
+    card.suspend().unwrap();
+    assert_eq!(hw.borrow().get(sdw::wake_en_reg(acp::LINK)), 1);
+    assert_eq!(hw.borrow().get(sdw::DEVICE_STATE) >> (acp::LINK * 2) & 3, sdw::DEVICE_STATE_D3);
+    card.resume().unwrap();
+    assert_eq!(hw.borrow().get(sdw::DEVICE_STATE) >> (acp::LINK * 2) & 3, sdw::DEVICE_STATE_D0);
+    assert_eq!(hw.borrow().get(mgr() + sdw::CLK_RESUME_CTRL), 0);
+
+    // Falling back to poll mode masks host interrupts cleanly.
+    card.poll_instead();
+    assert!(!card.interrupts());
+    assert_eq!(hw.borrow().get(regs::EXTERNAL_INTR_ENB), 0);
 }

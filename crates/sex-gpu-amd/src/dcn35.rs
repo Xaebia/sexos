@@ -298,6 +298,30 @@ pub mod dccg {
 pub const SEG3_GUESS: u32 = 0x9000;
 pub const fn s3(seg3: u32, reg: u32) -> u32 { (seg3 + reg) * 4 }
 
+/// Highest dword offset touched in MPC (segment 3): instance 3's MCM 3DLUT mode.
+pub const MPC_MAX_DWORD: u32 = mpc::MCM_3DLUT_MODE + 3 * mpc::MCM_STRIDE;
+
+/// True when `reg_bytes` (e.g. `AMD_REGISTERS`) covers segment 2 DCN registers
+/// up through PWRSEQ and segment 3 MPC registers at `seg3`.
+pub const fn registers_ready(reg_bytes: u64, seg3: u32) -> bool {
+    let min_seg2 = crate::backlight::pwrseq(1, crate::backlight::BL_PWM_GRP1_REG_LOCK) as u64 + 4;
+    let max_seg3 = (seg3 as u64 + MPC_MAX_DWORD as u64 + 1) * 4;
+    reg_bytes >= min_seg2 && max_seg3 <= reg_bytes
+}
+
+/// Resolves DCN segment 3 (MPC base in dwords) from IP discovery when present
+/// and fitting inside `reg_bytes`, otherwise safely falling back to [`SEG3_GUESS`].
+pub fn resolve_seg3(discovery: Option<&crate::discovery::Discovery<'_>>, reg_bytes: u64) -> (u32, bool) {
+    if let Some(d) = discovery {
+        if let Some(seg3) = d.find(crate::discovery::hw::DMU, 0).and_then(|ip| ip.base(3)) {
+            if seg3 != 0 && registers_ready(reg_bytes, seg3) {
+                return (seg3, true);
+            }
+        }
+    }
+    (SEG3_GUESS, false)
+}
+
 /// HUBP / HUBPREQ / HUBPRET (one stride for all three), segment 2.
 pub mod hubp {
     pub const STRIDE: u32 = 0xDC;

@@ -19,11 +19,11 @@ fn held_device(pd:&ProtectionDomain,slot:u64,set:u64,clear:u64)->Option<(u32,w::
     let expected=pd.id.checked_mul(1024).and_then(|n|n.checked_add(0x10000)).and_then(|n|n.checked_add(slot));
     if expected!=Some(view.region_id) || m::resolve_info(Some(&view)).is_err()
         || view.rights!=m::QUERY_VIEW|m::READ|m::WRITE || view.dma_base.is_some() || view.peer_pd.is_some()
-        || view.length>crate::device_lease::Kind::of_class(device.class).map_or(65536,|k|k.view_max()) {return None;}
+        || view.length>crate::device_lease::Kind::of_device(device.class,device.vendor_id).map_or(65536,|k|k.view_max()) {return None;}
     // A virtio lease is sized by its register layout, a NIC's by its fixed registers.
     let complete=match device.virtio {
         Some(layout)=>crate::virtio_boot::supported(device.vendor_id,device.device_id)&&layout.valid(view.length),
-        None=>match crate::device_lease::Kind::of_class(device.class) {
+        None=>match crate::device_lease::Kind::of_device(device.class,device.vendor_id) {
             Some(kind)=>view.length>=kind.registers_end(),
             None=>view.length>=crate::nic_boot::registers_end(device.vendor_id,device.device_id),
         },
@@ -78,11 +78,11 @@ pub fn invoke(pd:&ProtectionDomain,slot:u64,set:u64,clear:u64,reserved0:u64,rese
     if reserved0!=0 || reserved1!=0 { return fail; }
     let Some((slot,update,device))=held_device(pd,slot,set,clear)else{return fail;};
     let (region_id,bytes)=if device.virtio.is_some() && device.device_id != sex_pdx::virtio::NET {(sex_pdx::virtio::DMA_REGION_ID,sex_pdx::virtio::DMA_BYTES)}
-        else if let Some(kind)=crate::device_lease::Kind::of_class(device.class){kind.dma()}
+        else if let Some(kind)=crate::device_lease::Kind::of_device(device.class,device.vendor_id){kind.dma()}
         else{(w::DMA_REGION_ID,w::DMA_BYTES)};
     // Only bus-master enable needs DMA authority; querying or disabling a
     // controller remains possible when DMA metadata is absent or invalid.
-    let dma_slot=crate::device_lease::Kind::of_class(device.class).map_or(sex_pdx::SLOT_DMA_REGION,|k|k.dma_slot());
+    let dma_slot=crate::device_lease::Kind::of_device(device.class,device.vendor_id).map_or(sex_pdx::SLOT_DMA_REGION,|k|k.dma_slot());
     if update.needs_dma() {
         let dma=match pd.find_capability(dma_slot as u32).map(|c|c.data) {
             Some(CapabilityData::Region(g))=>g,_=>return fail,
@@ -133,7 +133,7 @@ fn window(pd:&ProtectionDomain,slot:u64)->[u64;5]{
 /// told them at boot (`GSP_SET_SYSTEM_INFO`). Read-only facts, no mapping.
 fn nvidia_bars(pd:&ProtectionDomain,slot:u64)->[u64;5]{
     let Some((_,_,device))=held_device(pd,slot,0,0)else{return [w::DENIED,0,0,0,0];};
-    if crate::device_lease::Kind::of_class(device.class)!=Some(crate::device_lease::Kind::NvidiaGpu)||device.vendor_id!=0x10de{return [w::DENIED,0,0,0,0];}
+    if crate::device_lease::Kind::of_device(device.class,device.vendor_id)!=Some(crate::device_lease::Kind::NvidiaGpu)||device.vendor_id!=0x10de{return [w::DENIED,0,0,0,0];}
     let bar=|n:u8|->u64{
         let at=0x10+4*n;
         let lo=unsafe{crate::hal::pci::pci_config_read(device.bus,device.dev,device.func,at)};

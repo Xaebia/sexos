@@ -10752,9 +10752,14 @@ dependencies = [
  "hmac 0.12.1",
  "miniz_oxide 0.8.9",
  "p256",
+ "sex-wifi-rtw",
  "sha1 0.10.7",
  "sha2 0.10.9",
 ]
+
+[[package]]
+name = "sex-wifi-mt76"
+version = "0.1.0"
 
 [[package]]
 name = "sex-wifi-rtw"
@@ -10785,6 +10790,7 @@ version = "0.1.0"
 dependencies = [
  "acpi",
  "linked_list_allocator",
+ "sex-acp",
  "sex-amd-pm",
  "sex-gpu-amd",
  "sex-hotplug",
@@ -10952,6 +10958,7 @@ dependencies = [
  "sex-rt",
  "sex-tls",
  "sex-wifi",
+ "sex-wifi-rtw",
  "spin",
 ]
 

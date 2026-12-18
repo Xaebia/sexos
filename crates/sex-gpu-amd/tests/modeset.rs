@@ -295,12 +295,26 @@ fn hdmi_1920x1080_60() {
 }
 
 #[test]
-fn hdmi_teardown_is_refused_not_guessed() {
-    let lit = Lit { head: hdmi_head(), timing: fhd60(), link: None };
-    let req = Request { head: hdmi_head(), timing: fhd60(), sync: Default::default(), clocks: Clocks { dprefclk_khz: DPREF_KHZ } };
-    let r = run(Dcn::new(), Sink::edp(Behaviour::Cooperative), Panel::DARK, Some(lit), req);
-    assert_eq!(r.result.unwrap_err(), Failed { step: "link_set_dpms_off", why: Why::Unsupported });
-    assert!(r.dcn.log.is_empty());
+fn hdmi_enable_and_teardown_resets_encoder_phy_and_crtc() {
+    let sync = modeset::GlobalSync { vready_offset: 0x18, vstartup_start: 40, vupdate_offset: 0x30, vupdate_width: 0x8 };
+    let req = Request { head: hdmi_head(), timing: fhd60(), sync, clocks: Clocks { dprefclk_khz: DPREF_KHZ } };
+    let mut r = run(Dcn::new(), Sink::edp(Behaviour::Cooperative), Panel::DARK, None, req);
+    let lit = r.result.unwrap();
+    let img = dcn35_rom(7);
+    let (mut scratch, mut work) = ([0u32; 64], [0u32; 256]);
+    let mut bios = Bios::new(interpreter(&img), &mut scratch, &mut work, 10_000);
+    {
+        let mut ctx = Ctx::new(&mut r.dcn, &mut bios, &mut r.sink, r.panel);
+        modeset::teardown(&mut ctx, &lit).unwrap();
+    }
+    let d = &r.dcn;
+    let f = |reg| d.get(dig::at(1, reg));
+    assert_eq!(f(dig::HDMI_GC) & dig::HDMI_GC_AVMUTE, dig::HDMI_GC_AVMUTE);
+    assert_eq!(f(dig::HDMI_VBI_PACKET_CONTROL) & (dig::HDMI_GC_CONT | dig::HDMI_GC_SEND | dig::HDMI_NULL_SEND), 0);
+    assert_eq!(f(dig::HDMI_CONTROL) & dig::HDMI_DATA_SCRAMBLE_EN, 0);
+    assert_eq!(d.get(otg::at(1, otg::CONTROL)) & otg::MASTER_EN, 0);
+    assert_eq!(d.get(vtg::control(1)) & vtg::ENABLE, 0);
+    assert_eq!(d.get(odm::at(1, odm::DATA_SOURCE_SELECT)) & (odm::NUM_OF_INPUT_SEGMENT | odm::SEG0_SRC_SEL), 1 << 16);
 }
 
 #[test]
