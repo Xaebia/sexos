@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/statvfs.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
 #include <threads.h>
@@ -174,4 +175,8 @@ void sysroot_more_checks(check_fn check) {
   ms_ok = ms_ok && fm && fgetc(fm) == 'a' && fgetc(fm) == 'b';
   if (fm) fclose(fm);
   check("open_memstream and fmemopen", ms_ok);
+
+  // WebKit's FileSystemPOSIX asks how much room the volume has.
+  struct statvfs vfs;
+  check("statvfs", statvfs(".", &vfs) == 0 && vfs.f_frsize == 4096 && vfs.f_blocks > 0 && vfs.f_bavail <= vfs.f_blocks);
 }
