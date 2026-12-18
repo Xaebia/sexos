@@ -16,7 +16,8 @@ accepts (see 1). Nothing here was run on SexOS yet unless it says so.
 | --- | --- |
 | `sex-kernel` | one fatal error (2), three intrinsics that would trap (3) |
 | sexdisplay, silk-shell, sexnet, sexusb, sexgpu-nv, sexinput, sexbell, sexinit | build and link |
-| sexfiles | one error (4) |
+| sexfiles | one error (4), fixed in the same change as this list; then builds and links |
+| `sex-libc` | cannot be built (4, 11) |
 
 ## Gaps
 
@@ -35,13 +36,16 @@ accepts (see 1). Nothing here was run on SexOS yet unless it says so.
    them to a trap with only a warning. `_rdtsc` and `__cpuid` are fine. Fix: `asm!`
    for those three (8, 3 and 3 uses in the tree; `_mm_lfence` once).
 4. **`sym` operands in `asm!`.** "asm! and global_asm! sym operands are not yet
-   supported": `servers/sexfiles/src/home.rs:132`, `password_store.rs:67`, and by
-   reading also `crates/sex-libc` (`setjmp.rs`, `wide.rs`, `locale.rs`) and
-   `kernel/src/scheduler.rs`, `interrupts.rs` (those in naked functions may pass).
-   Fix: hand the function's address in a register.
-5. **Kernel without SSE.** The kernel target is soft-float with SSE off. Cranelift
-   does not know that rule; whether it ever emits SSE instructions for kernel code
-   is not checked yet. Needs a disassembly scan of a Cranelift-built kernel.
+   supported": `servers/sexfiles/src/home.rs:132` and `password_store.rs:67` (now
+   changed to hand the function's address in a register), seven places in
+   `crates/sex-libc` (`setjmp.rs`, `wide.rs`, `locale.rs`), and by reading
+   `kernel/src/scheduler.rs`, `interrupts.rs` (not reached yet because of 2).
+5. **No SSE in the kernel and the services.** Both are built for a target with SSE
+   off (services keep no SSE state), and Cranelift does not know that rule. Measured
+   on Files with its real flags: no SSE instruction in the Cranelift build's code
+   (one `movhps` decoded from data), so integer code is safe; code that computes
+   with floats would use SSE. The gate that builds a service on SexOS must scan for
+   `%xmm` and fail on any. The kernel is unchecked until 2 is solved.
 6. **`-Z build-std`.** The image build compiles `core` and `alloc` (kernel,
    services) and `std` (programs) from source with `-Z` flags. Native cargo is a
    stable-channel build and refuses `-Z`. Plan: the staged sysroot carries `core`
@@ -54,12 +58,17 @@ accepts (see 1). Nothing here was run on SexOS yet unless it says so.
 8. **C and C++ parts.** FFmpeg, Mesa, WebKit and the C library tests need native
    `clang` as a compiler plus `lld` and the C/C++ sysroot on SexOS. The tools exist
    (job `llvm-sexos`); nothing drives them natively yet.
-9. **Not the release image.** Cranelift code is larger and slower than LLVM code,
-   so a natively built image will miss the size budgets (kernel code, editions) and
+9. **Not the release image.** Cranelift code is larger and slower than LLVM code
+   (Files: 6.7 MB of code against 1.9 MB), so a natively built image will miss the size budgets (kernel code, editions) and
    is a development image until a native LLVM backend exists.
 10. **Smaller things owed.** `std::env::current_exe` on SexOS; a jobserver across
     processes (cargo patch 0004 turns it off); Files should answer "busy, ask
     again" when its waiting queue is full instead of dropping.
+
+11. **The C library cannot be built by this compiler.** `crates/sex-libc` defines
+    variadic functions (`printf` and family): "Defining variadic functions is not
+    yet supported by Cranelift". It stays a prebuilt part of the staged sysroot
+    until a native LLVM backend exists.
 
 ## Order proposed
 
