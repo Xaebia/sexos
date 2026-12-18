@@ -1943,6 +1943,11 @@ pub mod files {
             if let Some(st) = super::cached(path) { return Ok(st); }
             exchange(None, w::STAT, path, 0, 0, |_| {}, |_, d| Stat::decode(d))
         }
+        /// (total, free) bytes of the disk holding `path`, for a run without a window.
+        pub fn space(path: &[u8]) -> Result<(u64, u64), Error> {
+            let word = |d: &[u8], i: usize| u64::from_le_bytes(d[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+            exchange(None, w::STATFS, path, 0, 0, |_| {}, |_, d| (word(d, 0) * 4096, word(d, 1) * 4096))
+        }
         /// Makes an empty file; `EXISTS` if there is one.
         pub fn create(path: &[u8]) -> Result<(), Error> { simple(w::CREATE, path, 0) }
         /// Cuts or extends the file to `size` bytes.

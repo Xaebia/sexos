@@ -13,3 +13,9 @@ Asked by the WebKit port (JavaScriptCore's garbage collector scans the main stac
   task now answers with those bounds instead of ENOSYS (workers unchanged; programs
   without sex-std still get ENOSYS).
 - apps/cxxhello checks the main stack holds a local (same check count, 46).
+
+Same PR, also for WebKit (WTF FileSystemPOSIX volume free space): `statvfs` and
+`fstatvfs` in sex-libc (posix_ext.rs, musl layout, 4 KiB blocks) over a new
+`sys_sexos_statfs` in sex-std and a windowless `sex_app::files::direct::space`
+(Files' STATFS). `fstatvfs` answers for the program's folder's disk (one volume).
+The LLVM host crate's fake statvfs copies are removed. cxxhello checks it (47).

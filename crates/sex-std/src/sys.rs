@@ -876,6 +876,15 @@ pub unsafe extern "C" fn sys_stat(name: *const c_char, out: *mut stat) -> i32 {
     if p.is_empty() { fill_stat(&files::Stat { dir: true, ..Default::default() }, out); return 0; }
     match files::stat(&p) { Ok(st) => { fill_stat(&st, out); 0 } Err(e) => errno_of(e) }
 }
+/// (total, free) bytes of the disk holding `name` (sex-libc's `statvfs`).
+#[no_mangle]
+pub unsafe extern "C" fn sys_sexos_statfs(name: *const c_char, total: *mut u64, free: *mut u64) -> i32 {
+    let p = match unsafe { resolve(name) } { Ok(p) => p, Err(e) => return e };
+    match files::space(&p) {
+        Ok((t, f)) => { unsafe { *total = t; *free = f; } 0 }
+        Err(e) => errno_of(e),
+    }
+}
 #[no_mangle]
 pub unsafe extern "C" fn sys_lstat(name: *const c_char, out: *mut stat) -> i32 { unsafe { sys_stat(name, out) } }
 
