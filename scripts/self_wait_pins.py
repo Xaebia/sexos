@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'servers/sexusb/src/main.rs', 'a66dc3cca082bd78a1273de1dd1d8f2f90261204997a367c3a74caf7ae8af7a3'),  # PR 1586: media_poll() runs each loop; a card reader present selects the existing 64-tick slow poll (removable-medium polling once a second), wait calls unchanged, 2026-12-18
+
     ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of master (RTX fold 1501) with the program pool lifecycle grants: both reviewed, grants only at BOOT, 2026-12-18
 
     ('observer', 'kernel/src/app_resources.rs', '02e686f6638e9ecc21b7d7c62405974c6d63882bfa03b3df91490555ce27f390'),  # master merged (rollup 1504 loader change) with the pool's per-holder lifecycle slot lookup in init; grant data unchanged, 2026-12-18
