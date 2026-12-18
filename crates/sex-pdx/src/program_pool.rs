@@ -89,18 +89,6 @@ pub const fn row_of(target: u32) -> Option<usize> {
 }
 pub const fn target_of(row: usize) -> Option<u32> { if row < ROWS { Some(TARGETS[row]) } else { None } }
 
-/// Shared-memory region id of a row's provider link.
-pub const FILES_REGION_BASE: u32 = 0x5000 + 9;
-pub const NET_REGION_BASE: u32 = 0x5100 + 12;
-pub const fn region(holder: Holder, row: usize) -> Option<u32> {
-    if row >= ROWS { return None; }
-    match holder {
-        Holder::Files => Some(FILES_REGION_BASE + row as u32),
-        Holder::Net => Some(NET_REGION_BASE + row as u32),
-        _ => None,
-    }
-}
-
 const _: () = {
     assert!(Holder::Shell.end() <= PROVIDER_BASE && Holder::Files.end() <= TABLE_SLOTS);
     assert!(POOL_SLOT < BASE);

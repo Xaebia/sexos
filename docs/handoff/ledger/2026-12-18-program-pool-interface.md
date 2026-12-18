@@ -5,7 +5,7 @@ window limit"). No kernel code changes and nothing behaves differently yet.
 
 - `sex_pdx::program_pool`: 33 rows (the catalog's Program rows, same domains), the slot
   map every holder uses (Shell `264+4r`, Display `264+3r`, Bell `264+2r`, pager `264+r`,
-  Files and Net `400+2r`), the Shell's pool slot 239, provider region ids, and the call:
+  Files and Net `400+2r`), the Shell's pool slot 239, and the call:
   `OPEN` 16, `CLOSE` 17, `LIST` 18 on the existing lifecycle query (system call 63) made
   on the pool slot. ABI: three new operation words on call 63; no new call number.
 - `sex_program_rules::program_pool`: the row table the kernel will ask. `OPEN` makes an empty
