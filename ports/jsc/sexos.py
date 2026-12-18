@@ -40,8 +40,8 @@ def main():
 
     # Disable signal-based thread suspension and WRPKRU on SexOS.
     use_h = wk / "Source/WTF/wtf/PlatformUse.h"
-    edit(use_h, "/* USE(PTHREAD_SIGNALS_FOR_SUSPENSION) */",
-         "#if OS(SEXOS)\n#define USE_PTHREAD_SIGNALS_FOR_SUSPENSION 0\n#endif\n\n/* USE(PTHREAD_SIGNALS_FOR_SUSPENSION) */",
+    edit(use_h, "#if OS(UNIX)\n#define USE_PTHREADS 1\n#endif\n",
+         "#if OS(UNIX)\n#define USE_PTHREADS 1\n#endif\n\n#if OS(SEXOS)\n#define USE_PTHREAD_SIGNALS_FOR_SUSPENSION 0\n#endif\n",
          "USE_PTHREAD_SIGNALS_FOR_SUSPENSION 0")
 
     # CMake resets UNIX for a "Generic" system, so name SexOS in the OS switch and include PlatformSexOS.cmake.

@@ -41,19 +41,30 @@ fn main() {
             && d.join("libbmalloc.a").is_file()
     }) {
         println!("cargo:rustc-cfg=sexos_jsc");
-        println!("cargo:rustc-link-search=native={}", dir.display());
-        println!("cargo:rustc-link-lib=static=sexos_jsc_bridge");
-        println!("cargo:rustc-link-lib=static=JavaScriptCore");
-        println!("cargo:rustc-link-lib=static=WTF");
-        println!("cargo:rustc-link-lib=static=bmalloc");
+        // x86_64-sex-std.json invokes `rust-lld` directly (gnu-lld flavor, no `-Wl,`).
+        // Wrap JSC/WTF/bmalloc/ICU/libc++ in `--start-group ... --end-group` so
+        // mutual static-archive dependencies resolve cleanly across passes.
+        println!("cargo:rustc-link-arg-bins=--start-group");
+        println!("cargo:rustc-link-arg-bins=-L{}", dir.display());
+        for core_lib in ["sexos_jsc_bridge", "JavaScriptCore", "WTF", "bmalloc"] {
+            println!("cargo:rustc-link-arg-bins=-l{core_lib}");
+        }
+        let mut seen_roots = Vec::new();
+        let mut added_deps = Vec::new();
         for lib_root in [Some(dir), sysroot_lib.clone()].into_iter().flatten() {
-            println!("cargo:rustc-link-search=native={}", lib_root.display());
+            if seen_roots.iter().any(|r| r == &lib_root) {
+                continue;
+            }
+            println!("cargo:rustc-link-arg-bins=-L{}", lib_root.display());
             for dep in ["icui18n", "icuuc", "icudata", "c++", "c++abi"] {
-                if lib_root.join(format!("lib{dep}.a")).is_file() {
-                    println!("cargo:rustc-link-lib=static={dep}");
+                if !added_deps.contains(&dep) && lib_root.join(format!("lib{dep}.a")).is_file() {
+                    println!("cargo:rustc-link-arg-bins=-l{dep}");
+                    added_deps.push(dep);
                 }
             }
+            seen_roots.push(lib_root);
         }
+        println!("cargo:rustc-link-arg-bins=--end-group");
     }
 
     // Only link WPE WebKit when the genuine upstream WPE WebKit archive is present (no stand-in).
