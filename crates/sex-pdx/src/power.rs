@@ -34,8 +34,9 @@ pub const READY: u64 = 4;
 pub const SENSORS: u64 = 5;
 /// `CONTROL`: arg = `control_word(CTL_*, value)`. `REQUEST` right.
 pub const CONTROL: u64 = 6;
-/// `RAPL`: reads Intel/AMD package/domain RAPL energy & power telemetry + idle secs.
-/// Restricted against PLATYPUS (CVE-2020-8694): full telemetry requires `PROFILE`;
+/// `RAPL`: reads Intel (e.g. Tiger Lake on x17: `0x606`/`0x611`/`0x639`/`0x641`/`0x619`) and
+/// AMD (`0xC001_0299..029B`) package/domain RAPL energy & power telemetry + idle secs.
+/// Restricted against PLATYPUS (CVE-2020-8694): energy/power telemetry requires `PROFILE`;
 /// `FIRMWARE` receives `idle_secs` and `RAPL_PL1_CLAMPED` only; `SENSE`/`REQUEST` are denied.
 /// Reply: `[OK, pkg_mw | (pp0_mw << 32), pp1_mw | (dram_mw << 32), raw_32 | (esu << 32), flags | (idle_secs << 16)]`.
 pub const RAPL: u64 = 8;

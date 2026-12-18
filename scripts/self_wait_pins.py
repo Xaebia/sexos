@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('acpi', '49c7a0910553c46f9c54838dbb964d2e48cd7a448afe82e085b1f03e35cadef2', '3ccb2b30a3c9f5815e994207faaa767a8d41bd8692d0bb2a698950878852a536'),  # R0 #1544 closure: Intel Tiger Lake + AMD doc comment on power::RAPL; code and wait invariants unchanged, 2026-12-18
+
     ('acpi', '49c7a0910553c46f9c54838dbb964d2e48cd7a448afe82e085b1f03e35cadef2', 'a5a0416946e7362580065f1e70ab78c15c5d87d11dac9bbbb5cfca54f0e680fe'),  # PR #1544+#1528 merge: unified RAPL=8 with raw_32|esu<<32 reply and PLATYPUS PROFILE check; wait invariants unchanged, 2026-12-18
 
     ('timed', 'apps/spindle/src/main.rs', '9f6cce9388dbf227a6ded573d3888fcce1f9d71bbf3ddd954d89643f62999891'),  # PR #1544+#1530 merge: unified crashes parser; sleep_command wait invariant unchanged, 2026-12-18
