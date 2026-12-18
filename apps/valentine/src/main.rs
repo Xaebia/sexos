@@ -677,6 +677,8 @@ mod program {
                         self.save();
                         self.oauth = None;
                         self.drop_imap(&a.id);
+                        let oauth_ids: Vec<String> = self.oauth_tokens.tokens.iter().map(|t| t.account_id.clone()).collect();
+                        self.v.set_oauth_accounts(&mut self.app.ui, oauth_ids);
                         self.v.finish_oauth_prompt(&mut self.app.ui, true, "OAuth2 signed in (token sealed in Valentine vault)");
                     } else {
                         self.v.finish_oauth_prompt(&mut self.app.ui, false, "Could not seal OAuth2 token in Valentine folder.");
@@ -774,7 +776,9 @@ mod program {
         v.contacts = contacts;
         v.now = civil();
         let oauth_tokens = load_oauth_tokens();
+        let oauth_ids: Vec<String> = oauth_tokens.tokens.iter().map(|t| t.account_id.clone()).collect();
         let mut p = Program { app, v, imap: Vec::new(), idle: None, oauth: None, oauth_tokens, sent_counter: 0, next_check: 0 };
+        p.v.set_oauth_accounts(&mut p.app.ui, oauth_ids);
         p.v.refresh(&mut p.app.ui);
         p.load_keychain();
         p.app.present();

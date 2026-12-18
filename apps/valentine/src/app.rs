@@ -110,6 +110,8 @@ pub struct Valentine {
     setup: Setup,
     /// Keychain entries Valentine may use (names only).
     pub keychain: Vec<String>,
+    /// Account IDs that have an OAuth2 token sealed in Valentine's vault.
+    pub oauth_accounts: Vec<String>,
     /// Learned sender & recipient contacts for composer autocomplete.
     pub contacts: ContactCache,
     status: Id,
@@ -317,7 +319,7 @@ impl Valentine {
         contacts.ingest_store(&store);
         let mut v = Valentine {
             store, outbox, now: 0, offset_min: 0, view: View::Reader, at: None, in_outbox: false, side, side_rows: Vec::new(), list, list_rows: Vec::new(), search, query: Query::default(),
-            reader, shown: None, message: None, composer, draft: Mail::default(), draft_account: None, setup, keychain: Vec::new(), contacts, status, tool_buttons, note: String::new(),
+            reader, shown: None, message: None, composer, draft: Mail::default(), draft_account: None, setup, keychain: Vec::new(), oauth_accounts: Vec::new(), contacts, status, tool_buttons, note: String::new(),
             asking_discard: None, asking_remove: None,
         };
         // The first account's Inbox, or the account form when there is none.
@@ -449,6 +451,7 @@ impl Valentine {
         Some(match name {
             "side" => self.side, "to" => c.to, "cc" => c.cc, "bcc" => c.bcc, "subject" => c.subject, "body" => c.body, "send" => c.send, "problems" => c.problems,
             "name" => s.name, "email" => s.email, "imap" => s.imap, "smtp" => s.smtp, "add" => s.add, "keychain" => s.key_button, "key-state" => s.key_state,
+            "oauth-button" => s.oauth_button, "oauth-code" => s.oauth_code, "oauth-finish" => s.oauth_finish,
             "setup-problems" => s.problems, "reader-subject" => r.subject, "note" => r.note,
             _ => return None,
         })
@@ -740,23 +743,32 @@ impl Valentine {
         for (i, l) in self.setup.labels.iter().enumerate() { ui.set_color(*l, missing.iter().any(|(k, _)| *k == i).then_some(MISSING)); }
         let a = self.setup_account(ui);
         let has_key = self.keychain.iter().any(|k| *k == a.entry);
+        let has_oauth_token = self.oauth_accounts.iter().any(|id| *id == a.id);
+        let ready = has_key || has_oauth_token;
         let key_text = if !compose::valid_address(&a.email) { "Password: type your address first".to_string() }
+            else if has_oauth_token { format!("OAuth2: signed in ({} sealed ✓)", a.id) }
             else if has_key { format!("Password: in the keychain as {} ✓", a.entry) }
             else { format!("Password: not in the keychain yet (it goes in as {})", a.entry) };
         ui.set_text(self.setup.key_state, &key_text);
-        ui.set_color(self.setup.key_state, (!has_key && missing.is_empty()).then_some(MISSING));
+        ui.set_color(self.setup.key_state, (!ready && missing.is_empty()).then_some(MISSING));
         ui.set_enabled(self.setup.key_button, missing.is_empty());
         let has_oauth = oauth::provider_for_email(&a.email).is_some() || a.sign_in == SignIn::OAuth;
         ui.set_enabled(self.setup.oauth_button, missing.is_empty() && has_oauth);
         let mut words: Vec<&str> = missing.iter().map(|(_, w)| *w).collect();
-        if missing.is_empty() && !has_key { words.push("Add the password in the keychain, then Check Again"); }
+        if missing.is_empty() && !ready { words.push("Add the password in the keychain, then Check Again"); }
         ui.set_text(self.setup.problems, &words.join(" • "));
-        ui.set_enabled(self.setup.add, missing.is_empty() && has_key);
+        ui.set_enabled(self.setup.add, missing.is_empty() && ready);
     }
 
     /// The keychain entries Valentine may use (from the program).
     pub fn set_keychain(&mut self, ui: &mut Ui, names: Vec<String>) {
         self.keychain = names;
+        if self.view == View::Setup { self.setup_changed(ui, false); }
+    }
+
+    /// Account IDs that currently have sealed OAuth2 tokens (from `oauth.sealed`).
+    pub fn set_oauth_accounts(&mut self, ui: &mut Ui, ids: Vec<String>) {
+        self.oauth_accounts = ids;
         if self.view == View::Setup { self.setup_changed(ui, false); }
     }
 
@@ -895,7 +907,10 @@ impl Valentine {
         if id == s.cancel { self.set_view(ui, View::Reader); return Vec::new(); }
         if id == s.add {
             if !self.setup_missing(ui).is_empty() { self.setup_changed(ui, false); return Vec::new(); }
-            let a = self.setup_account(ui);
+            let mut a = self.setup_account(ui);
+            if self.oauth_accounts.iter().any(|oid| *oid == a.id) {
+                a.sign_in = SignIn::OAuth;
+            }
             let id = a.id.clone();
             self.store.put_account(a);
             self.at = Some((id, "INBOX".into()));
