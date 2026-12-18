@@ -221,6 +221,16 @@ fn exact(vendor: u16, device: u16) -> Option<Device> {
         (0x10ec, 0x8139) => known("RTL8139 Fast Ethernet", Net, Unsupported),
         (0x10ec, 0x525a) => known("RTS525A PCIe card reader", Drive, Planned),
         (0x10ec, 0x522a) => known("RTS522A PCIe card reader", Drive, Planned),
+        // ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U).
+        (0x8086, 0x46d4) | (0x8086, 0x46d1) => known("UHD Graphics (Alder Lake-N / Twin Lake N150)", Display, Firmware),
+        (0x8086, 0x46a6) | (0x8086, 0x46a8) | (0x8086, 0x46b3) => known("Iris Xe / UHD Graphics (Alder Lake-U)", Display, Firmware),
+        (0x8086, 0x54c4) => known("Alder Lake-N / Twin Lake SDHCI eMMC 5.1", Drive, InProgress),
+        (0x8086, 0x463e) | (0x8086, 0x466d) => known("Alder Lake-U Thunderbolt 4 NHI", Usb, InProgress),
+        (0x1b21, 0x1166) => known("ASM1166 6-port SATA AHCI", Drive, Driven),
+        (0x1b21, 0x0612) => known("ASM1061/1062 SATA AHCI", Drive, Driven),
+        (0x1b21, 0x2824) => known("ASM2824 PCIe 3.0 Switch", Kernel, Platform),
+        (0x1d6a, 0x04c0) | (0x1d6a, 0x94c0) => known("AQC113 10GbE", Net, Planned),
+        (0x1d6a, 0x07b1) | (0x1d6a, 0x87b1) => known("AQC107 10GbE", Net, Planned),
         // NVIDIA Ampere laptop GPUs (the x17 R1 sold the 3060, 3070 and 3080).
         (0x10de, 0x249c) | (0x10de, 0x24dc) => known("GeForce RTX 3080 Laptop (GA104)", Display, Firmware),
         (0x10de, 0x249d) | (0x10de, 0x24dd) => known("GeForce RTX 3070 Laptop (GA104)", Display, Firmware),
@@ -240,8 +250,8 @@ fn exact(vendor: u16, device: u16) -> Option<Device> {
         // virtio.
         (0x1af4, 0x1059) => known("sound device", Bell, Driven),
         (0x1af4, 0x1041) => known("network device", Net, Driven),
-        (0x1af4, 0x1000) => known("network device (legacy)", Net, Planned),
-        (0x1af4, 0x1042) | (0x1af4, 0x1001) => known("block device", Drive, Planned),
+        (0x1af4, 0x1000) => known("network device (transitional)", Net, Driven),
+        (0x1af4, 0x1042) | (0x1af4, 0x1001) => known("block device", Drive, Driven),
         (0x1af4, 0x1052) => known("input device", Input, Planned),
         (0x1af4, 0x1050) => known("GPU", Display, Driven),
         _ => return None,

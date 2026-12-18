@@ -573,7 +573,7 @@ pub extern "C" fn _start() -> ! {
     }
 
     serial_println!("[sexbell.ready]");
-    let mut app_custody=sex_pdx::app_lifecycle::ServiceCustody::new();
+    let mut app_custody=sex_pdx::app_lifecycle::ServiceCustody::at(sex_pdx::program_rows::BELL_SLOTS);
     let mut next_msg: Option<sex_pdx::PdxMessage> = None;
     #[cfg(paging_exit_cleanup_proof)]
     let mut exit_probe_pending = false;
