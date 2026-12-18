@@ -32,6 +32,7 @@ BRIDGE = WORK / 'bridge/tether-bridge'
 BRIDGE_PORT = '7278'  # the port in the x17's /data/tether/tether.cfg since 12-14 ([tether.boot] port=7278)
 BRIDGE_PIN = '482910'  # the pairing PIN the x17's Tether app already knows (Andreas: run the bridge yourself)
 STATUS = AUTO / 'status.json'
+RELEASE = AUTO / 'x17_release.py'  # merged master's copy, see update_from_master
 KIT_ARTIFACT = 'x17-selfbuild-kit'
 # artifact file (inside its work folders) -> path on the x17 (Self-build thread, 12-18)
 KIT_FILES = {
@@ -75,6 +76,14 @@ def update_from_master():
     me = Path(__file__).resolve()
     if subprocess.run(['git', '-C', str(SEX), 'fetch', '-q', 'origin', 'master'], capture_output=True, timeout=120).returncode != 0:
         return
+    # The release script runs from the helper's own copy of merged master's file, so fixes
+    # to it reach the Mac without touching Andreas's checkout.
+    rel = subprocess.run(['git', '-C', str(SEX), 'show', 'origin/master:tools/x17_release.py'], capture_output=True, timeout=30)
+    if rel.returncode == 0 and rel.stdout and (not RELEASE.exists() or rel.stdout != RELEASE.read_bytes()):
+        compile(rel.stdout, 'tools/x17_release.py', 'exec')
+        RELEASE.with_suffix('.new').write_bytes(rel.stdout)
+        RELEASE.with_suffix('.new').replace(RELEASE)
+        log('x17_release.py updated from master')
     new = subprocess.run(['git', '-C', str(SEX), 'show', f'origin/master:{UPSTREAM}'], capture_output=True, timeout=30)
     if new.returncode != 0 or not new.stdout or new.stdout == me.read_bytes():
         return
@@ -182,7 +191,7 @@ def handle(req: Path):
         (DONE / f'{name}.log').write_text(f'bad request: {e}\n')
         req.rename(DONE / req.name)
         return
-    cmd = [sys.executable, str(SEX / 'tools/x17_release.py'), '--run', str(run), '--version', str(version),
+    cmd = [sys.executable, str(RELEASE if RELEASE.exists() else SEX / 'tools/x17_release.py'), '--run', str(run), '--version', str(version),
            '--host', mac_ip()] + (['--nvidia'] if nvidia else []) + (['--no-programs'] if no_programs else []) + (['--skip-update'] if skip_update else [])
     write_status(state='installing', request=name, run=run, version=version)
     log(f'{name}: waiting for run {run}')
