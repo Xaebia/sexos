@@ -150,6 +150,8 @@ impl Organza {
         o.selftest(session, bar0, clock);
         o.frames = o.attach_frames(session, bar0, clock);
         if o.frames.is_some() { o.read_check(session, bar0, clock); }
+        // Display's calls are answered from here on (it asks again if it came too early).
+        log!("{} serving=1 frames={} tick={}", LABEL, o.frames.is_some() as u8, sex_pdx::get_ticks());
         Some(o)
     }
 
