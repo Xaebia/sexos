@@ -190,10 +190,6 @@ pub mod tlb {
     pub fn flush_pages(count: usize, pages: impl Iterator<Item = u64>) {
         if count > BATCH { request(EVERYTHING); } else { for va in pages { request(va & !0xFFF); } }
     }
-    /// Only this core's translations, for pages only this core can have used.
-    pub fn flush_pages_local(count: usize, pages: impl Iterator<Item = u64>) {
-        if count > BATCH { invalidate(EVERYTHING); } else { for va in pages { invalidate(va & !0xFFF); } }
-    }
 
     fn request(va: u64) {
         invalidate(va);

@@ -1,0 +1,2 @@
+change = -534
+reason = "Lowered. Kernel half-size Slice 1: port PR #1225 (hal/dgpu.rs via sex_pcipm::pm), remove dead/duplicate files and helpers (arch/x86_64/serial.rs, drivers/pci.rs, loader/elf.rs -> elf.rs, console::restart -> hal::acpi::restart, dead NET_DIAG_HTTP/syscall_stub/debug_dump helpers), move crash fault/restart human formatting to ring-3 spindle, and data-tablify boot_memory.rs and init.rs (28,553 -> 28,019)."
