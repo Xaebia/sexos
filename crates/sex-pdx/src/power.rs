@@ -34,6 +34,9 @@ pub const READY: u64 = 4;
 pub const SENSORS: u64 = 5;
 /// `CONTROL`: arg = `control_word(CTL_*, value)`. `REQUEST` right.
 pub const CONTROL: u64 = 6;
+/// `RAPL`: Intel package energy counter -> `[OK, pkg_uj, energy_unit_shift, raw_32, 0]`,
+/// or `[UNAVAILABLE, ...]` when Intel RAPL is absent/virtualized. `SENSE | REQUEST | PROFILE`.
+pub const RAPL: u64 = 7;
 /// Firmware window, `FIRMWARE` right only. rdx = arg, r10/r8 = arg2/arg3.
 /// `FW_TABLE`: arg = table index (0 FADT, 1 DSDT, 2.. SSDTs), arg2 = byte offset.
 /// Reply: [OK, length | signature << 32, 24 bytes of the table from offset].
@@ -377,6 +380,16 @@ pub const fn pci_address(segment: u16, bus: u8, device: u8, function: u8, offset
 
 pub fn info() -> Result<Info, u64> { Info::decode(call(INFO, 0)) }
 pub fn sensors() -> Result<Sensors, u64> { Sensors::decode(call(SENSORS, 0)) }
+/// Intel RAPL package energy: `(pkg_uj, energy_status_unit_shift, raw_32)`.
+pub fn rapl() -> Result<(u64, u32, u32), u64> {
+    let r = call(RAPL, 0);
+    if r[0] == OK { Ok((r[1], r[2] as u32, r[3] as u32)) } else { Err(r[0]) }
+}
+/// Computes wrap-safe microjoule delta between two 32-bit `raw_32` RAPL samples.
+pub fn rapl_delta_uj(raw_before: u32, raw_after: u32, esu: u32) -> u64 {
+    let ticks = raw_after.wrapping_sub(raw_before);
+    ((ticks as u128 * 1_000_000) >> (esu & 0x1F)) as u64
+}
 /// Sends a `CONTROL` word (`control_word(CTL_*, value)`).
 pub fn control(command: u64, value: u8) -> Result<(), u64> {
     match call(CONTROL, control_word(command, value))[0] { OK => Ok(()), e => Err(e) }
@@ -486,5 +499,7 @@ mod tests {
         assert_eq!(Sensors::decode(Sensors::default().encode()), Ok(Sensors::default()));
         let i = Info { flags: CAN_OFF | CAN_RESTART, idle_state: 3, idle_latency_us: 80, batteries: 1, lids: 1, thermal_zones: 2, i2c_hid: 1 };
         assert_eq!(Info::decode(i.encode()), Ok(i));
+        assert_eq!(rapl_delta_uj(100, 164, 14), (64u64 * 1_000_000) >> 14);
+        assert_eq!(rapl_delta_uj(u32::MAX - 9, 6, 14), (16u64 * 1_000_000) >> 14);
     }
 }

@@ -54,6 +54,9 @@ Latest SexOS run: **2026-12-06 10:37 UTC** on image `test/x17-379`. Linux baseli
 | Desktop frame time p50 (ms) | 7 | — | — | ↓ lower | Display `[display.frame.meter]` p50; Linux: no like-for-like counter yet |
 | Cores idle at the desktop (%) | 86.5 | — | — | ↑ higher | `SYS_STATS` idle cycles over 2 s vs /proc/stat over 2 s |
 | Idle power on battery (mW) | — | — | — | ↓ lower | ACPI `_BST` rate vs `power_now`, mean of the newest minute, same brightness |
+| Video playback power on battery (mW) | — | — | — | ↓ lower | Qupid `--benchmark-loop` vs `mpv --hwdec=no` / `ffplay` on battery (`_BST` vs `power_now`) |
+| RAPL pkg watts (idle) (W) | — | — | — | ↓ lower | Intel `MSR_PKG_ENERGY_STATUS` (`0x611`) vs `intel-rapl:0/energy_uj` over idle window |
+| RAPL pkg watts (video) (W) | — | — | — | ↓ lower | Intel `MSR_PKG_ENERGY_STATUS` (`0x611`) vs `intel-rapl:0/energy_uj` over video playback |
 | Memory in use at the desktop (MiB) | — | — | — | ↓ lower | installed RAM minus free frames vs MemTotal minus MemAvailable |
 
 SexOS ahead on 0 of 0 metrics measured on both. A dash means not measured yet.

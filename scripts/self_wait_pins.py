@@ -48,6 +48,12 @@ PINS = (
     ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:5d67341567a6cc391eb8b204f050c703b6984d4fb7eb78c3271bb669b76e0ba3'),  # program pool: program_pool is now re-exported from app_catalog (pub use); no wait, yield or listen changed, 2026-12-18
 
     ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:4d14fb9c83a811b26ec54b9bf8dbc17bb95fa45d2fb2df446283b65037c5de80'),  # program_pool module line and a compile-time check that its call number equals app_lifecycle::SYS_INFO; no wait added or changed, 2026-12-18
+    ('timed', 'apps/spindle/src/main.rs', '90f4bc2451fa8474ccdf0a15e087b4ca144aa13c8e430faebcc6fd90e71717de'),  # sleep_command waits bounded sys_wait_self_ticks(1..=500) around silk_ctl Sleep; main wait loop unchanged, 2026-12-18
+
+    ('timed', 'apps/spindle/src/main.rs', '2a579bb8e90ff13f48fe90ed1864523ab4ce32ec2959e367293b4cf6e3caeea2'),  # crashes_command gains since <seq> cursor dump; main wait loop unchanged, 2026-12-18
+
+    ('acpi', '830b1f7b748d7422beb32928c35b2177cd08c07da66c79cbbb07c0e8bdaa5c6b', '79d6d9b48bee5d84e868366b3e3454b3fab1436eed2bdb584712455d5dacc78c'),  # power.rs adds RAPL op 7 and rapl_delta_uj helper; sexacpi main loop self-wait unchanged, 2026-12-18
+
     ('observer', 'kernel/src/app_resources.rs', '619838006bec92261fcea4daf28b116b62f1fbe4bf182e5a8712f939895fca31'),  # Merge of the boot image capture change (PR 1504: capture_boot_image takes segment spans from the shared image parse) with the GPU memory loan (PR 1501: watches, end_loans). Both were pinned separately; no observer path changed by the merge., 2026-12-18
 
     ('timed', 'kernel/src/init.rs', 'fn-v1:63adcb843c3345307e10f18b1b940278a7bbef2f896805cf0c09412da7b1f346'),  # Merge of the boot route tables (PR 1504: PAGING, CLOSE, SEALED rows through grant_routes) with the GPU service additions (PR 1501: sexgpu_id in service_ids, service_memory::reserve, SWEEP_SLOT 265 grant loop). No wait or timer code changed., 2026-12-18

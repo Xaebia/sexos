@@ -8,8 +8,9 @@
 //!   counterpart is `systemd-analyze` firmware + loader + kernel + userspace.
 //! - mem: physical memory still free (kernel frames), kernel heap, program pool in use.
 //! - idle: share of all cores idle over two seconds (`SYS_STATS OP_OVERVIEW`).
-//! - power: battery draw from ACPI `_BST` (`[sexacpi.battery.rate]`, logged every ~10 s on
-//!   battery): the mean of the newest readings. On AC it says so; the number needs battery.
+//! - power: synchronized window (`score power [seconds] [video]`) sampling ACPI
+//!   `_BST` (`[sexacpi.battery.rate]`), Intel RAPL pkg energy (`power::rapl`),
+//!   brightness %, dGPU state, Wi-Fi PS state, and CPU EPP profile.
 //! - launch NAME TAG: asks the Shell to run NAME and times, by the TSC, until a log line
 //!   holding TAG appears (Jot's `[jot.ready]` = its first window is up).
 //!
@@ -103,23 +104,211 @@ fn idle(sb: &mut Scrollback) {
     say!(sb, "score idle pct_x10={} cores={} over_ms=2000", pct_x10.min(1000), b.cores);
 }
 
-fn power(sb: &mut Scrollback) {
-    // The newest six readings (about a minute on battery).
-    let mut mw = [0u64; 6];
-    let (mut n, mut state, mut mwh) = (0usize, 0u64, 0u64);
-    let _ = crate::hw_command::walk(|line| {
-        if let Some(v) = field(line, b"mw=") {
-            mw[n % mw.len()] = v;
-            n += 1;
-            state = field(line, b"state=").unwrap_or(0);
-            mwh = field(line, b"mwh=").unwrap_or(0);
+fn parse_power_args(args: &[u8]) -> (u64, bool) {
+    let mut secs: Option<u64> = None;
+    let mut video = false;
+    for w in args.split(|b| *b == b' ').filter(|w| !w.is_empty()) {
+        if w.eq_ignore_ascii_case(b"video") {
+            video = true;
+        } else if w.eq_ignore_ascii_case(b"idle") {
+            video = false;
+        } else if let Some(n) = core::str::from_utf8(w).ok().and_then(|s| s.parse::<u64>().ok()) {
+            secs = Some(n.min(600));
         }
-    }, crate::hw_command::Pick::Matching(b"[sexacpi.battery.rate]"));
-    if n == 0 { say!(sb, "score power unknown (no battery readings; unplug AC for a minute)"); return; }
+    }
+    let default_secs = if video { 10 } else { 5 };
+    (secs.unwrap_or(default_secs), video)
+}
+
+fn epp_name(profile: Option<u8>) -> &'static str {
+    match profile {
+        Some(sex_pdx::power::PROFILE_PERFORMANCE) => "performance",
+        Some(sex_pdx::power::PROFILE_BALANCED) => "balanced",
+        Some(sex_pdx::power::PROFILE_SAVER) => "saver",
+        _ => "unknown",
+    }
+}
+
+fn detect_dgpu_state() -> &'static str {
+    let mut state: Option<&'static str> = None;
+    let _ = crate::hw_command::walk(|line| {
+        if line.windows(10).any(|w| w == b"action=off") { state = Some("off"); }
+        else if line.windows(9).any(|w| w == b"action=on") || line.windows(11).any(|w| w == b"action=keep") {
+            state = Some("on");
+        }
+    }, crate::hw_command::Pick::Matching(b"[sexacpi.gpu]"));
+    if let Some(s) = state { return s; }
+    let mut d3 = false;
+    let _ = crate::hw_command::walk(|_| { d3 = true; }, crate::hw_command::Pick::Matching(b"[gpu.d3cold]"));
+    if d3 { "off" } else { "unknown" }
+}
+
+fn detect_wifi_ps_state() -> &'static str {
+    use sex_pdx::wifi_status as ws;
+    // Prefer an explicit driver PS log line if emitted (e.g. `[wifi.ps] mode=powersave|cam`).
+    let mut logged_ps: Option<&'static str> = None;
+    let _ = crate::hw_command::walk(|line| {
+        if line.windows(14).any(|w| w == b"mode=powersave") || line.windows(8).any(|w| w == b"ps=sleep") {
+            logged_ps = Some("powersave");
+        } else if line.windows(8).any(|w| w == b"mode=cam") || line.windows(6).any(|w| w == b"ps=cam") {
+            logged_ps = Some("cam");
+        } else if line.windows(8).any(|w| w == b"mode=off") {
+            logged_ps = Some("off");
+        }
+    }, crate::hw_command::Pick::Matching(b"[wifi.ps]"));
+    if let Some(ps) = logged_ps { return ps; }
+
+    if let Ok(first) = sex_pdx::ipc_recv::pdx_call_recv(sex_pdx::SLOT_NET, ws::OP, ws::STATE, 0, 0) {
+        let deadline = sex_pdx::get_ticks().saturating_add(150);
+        let mut cur = first;
+        loop {
+            if let Some(m) = cur {
+                if m.type_id == 1 && m.caller_pd == crate::wifi_command::NET_PD && ws::is_reply(m.arg0) {
+                    let st = ws::State::of(m.arg0);
+                    return match st.phase {
+                        ws::OFF => "off",
+                        ws::NONE => "none",
+                        ws::CONNECTED | ws::ASSOCIATED => "unknown(link-only)",
+                        _ => "unknown(idle)",
+                    };
+                }
+            }
+            if sex_pdx::get_ticks() > deadline { break; }
+            cur = sex_pdx::pdx_try_listen_raw(0);
+            if cur.is_none() { let _ = sex_pdx::sys_wait_self_ticks(5); }
+        }
+    }
+    let mut radio_off = false;
+    let _ = crate::hw_command::walk(|line| {
+        if line.windows(9).any(|w| w == b"enabled=0") { radio_off = true; }
+        else if line.windows(9).any(|w| w == b"enabled=1") { radio_off = false; }
+    }, crate::hw_command::Pick::Matching(b"[wifi.radio]"));
+    if radio_off { return "off"; }
+    let mut up = false;
+    let _ = crate::hw_command::walk(|_| { up = true; }, crate::hw_command::Pick::Matching(b"[wifi.link.up]"));
+    if up { "unknown(link-only)" } else { "unknown" }
+}
+
+/// Scans new bytes from `at` in `OP_LOG_TAIL`, invoking `on_line` for each complete line.
+fn drain_log_lines(mut at: usize, carry: &mut [u8; 256], carry_len: &mut usize, on_line: &mut impl FnMut(&[u8])) -> usize {
+    let mut chunk = [0u8; log::LOG_CHUNK];
+    loop {
+        let Some((n, written)) = log::log_at(at, &mut chunk) else { return at };
+        if n == 0 {
+            let oldest = written.saturating_sub(log::LOG_TAIL_BYTES);
+            if written != 0 && at < oldest {
+                *carry_len = 0;
+                at = oldest;
+                continue;
+            }
+            return at;
+        }
+        for &b in &chunk[..n] {
+            if b == b'\n' {
+                on_line(&carry[..*carry_len]);
+                *carry_len = 0;
+            } else if b != b'\r' && *carry_len < carry.len() {
+                carry[*carry_len] = b;
+                *carry_len += 1;
+            }
+        }
+        at += n;
+    }
+}
+
+fn power_window(window_s: u64, is_video: bool, sb: &mut Scrollback) {
+    let t0 = sex_pdx::get_ticks();
+    let rapl0 = sex_pdx::power::rapl().ok();
+    let mut log_at = log_end();
+    let (mut carry, mut carry_len) = ([0u8; 256], 0usize);
+    let mut mw = [0u64; 64];
+    let (mut n, mut state, mut mwh) = (0usize, 0u64, 0u64);
+    let mut collect = |line: &[u8]| {
+        if line.windows(21).any(|w| w == b"[sexacpi.battery.rate]") {
+            if let Some(v) = field(line, b"mw=") {
+                mw[n % mw.len()] = v;
+                n += 1;
+                state = field(line, b"state=").unwrap_or(0);
+                mwh = field(line, b"mwh=").unwrap_or(0);
+            }
+        }
+    };
+    if window_s > 0 {
+        let deadline = t0.saturating_add(window_s * 1000);
+        loop {
+            log_at = drain_log_lines(log_at, &mut carry, &mut carry_len, &mut collect);
+            let now = sex_pdx::get_ticks();
+            if now >= deadline { break; }
+            let rem = deadline.saturating_sub(now).clamp(1, 500);
+            let _ = sex_pdx::sys_wait_self_ticks(rem);
+        }
+        let _ = drain_log_lines(log_at, &mut carry, &mut carry_len, &mut collect);
+    }
+    let t1 = sex_pdx::get_ticks();
+    let rapl1 = sex_pdx::power::rapl().ok();
+    let dt_ms = t1.saturating_sub(t0).max(1);
+    let rapl_mw = match (rapl0, rapl1) {
+        (Some((_, esu, raw0)), Some((_, _, raw1))) if window_s > 0 => {
+            Some(sex_pdx::power::rapl_delta_uj(raw0, raw1, esu) / dt_ms)
+        }
+        _ => None,
+    };
+
+    let sensors = sex_pdx::power::sensors().ok();
+    let on_ac = sensors.as_ref().and_then(|s| s.on_ac);
+    if n == 0 && (window_s == 0 || (on_ac != Some(true) && window_s <= 6)) {
+        let _ = crate::hw_command::walk(|line| {
+            if let Some(v) = field(line, b"mw=") {
+                mw[n % mw.len()] = v;
+                n += 1;
+                state = field(line, b"state=").unwrap_or(0);
+                mwh = field(line, b"mwh=").unwrap_or(0);
+            }
+        }, crate::hw_command::Pick::Matching(b"[sexacpi.battery.rate]"));
+    }
+
     let used = n.min(mw.len());
-    let mean = mw[..used].iter().sum::<u64>() / used as u64;
-    // _BST state bit 0 = discharging: only then is the rate what the machine draws.
-    say!(sb, "score power mw={} samples={} remaining_mwh={} on_battery={}", mean, used, mwh, (state & 1) as u8);
+    let mean = if used > 0 { mw[..used].iter().sum::<u64>() / used as u64 } else { 0 };
+    let on_bat = if used > 0 { (state & 1) as u8 } else { 0 };
+    let bright = sensors.as_ref().and_then(|s| s.brightness).or_else(|| newest(b"[sexacpi.backlight.set]", b"bqc=").map(|v| v as u8));
+    let dgpu = detect_dgpu_state();
+    let wifi_ps = detect_wifi_ps_state();
+    let epp = epp_name(sensors.as_ref().and_then(|s| s.profile));
+
+    let mut rapl_buf = Text { buf: [0; 160], len: 0 };
+    match rapl_mw {
+        Some(v) => { let _ = core::fmt::Write::write_fmt(&mut rapl_buf, format_args!("{}", v)); }
+        None => { let _ = core::fmt::Write::write_str(&mut rapl_buf, "na"); }
+    }
+    let rapl_s = core::str::from_utf8(&rapl_buf.buf[..rapl_buf.len]).unwrap_or("na");
+
+    let mut bright_buf = Text { buf: [0; 160], len: 0 };
+    match bright {
+        Some(b) => { let _ = core::fmt::Write::write_fmt(&mut bright_buf, format_args!("{}", b)); }
+        None => { let _ = core::fmt::Write::write_str(&mut bright_buf, "na"); }
+    }
+    let bright_s = core::str::from_utf8(&bright_buf.buf[..bright_buf.len]).unwrap_or("na");
+
+    if is_video {
+        say!(sb, "score power.video mw={} samples={} remaining_mwh={} on_battery={}", mean, used, mwh, on_bat);
+        say!(sb, "[score.power.video] video_mw={} rapl_mw={} samples={} bright={} dgpu={} epp={}",
+            mean, rapl_s, used, bright_s, dgpu, epp);
+        say!(sb, "[score.power.wifi] wifi_ps={}", wifi_ps);
+    } else {
+        if used == 0 && rapl_mw.is_none() {
+            say!(sb, "score power unknown (no battery readings; unplug AC for a minute)");
+        } else {
+            say!(sb, "score power mw={} samples={} remaining_mwh={} on_battery={}", mean, used, mwh, on_bat);
+        }
+        say!(sb, "[score.power] idle_mw={} rapl_mw={} samples={} bright={} dgpu={} epp={}",
+            mean, rapl_s, used, bright_s, dgpu, epp);
+        say!(sb, "[score.power.wifi] wifi_ps={}", wifi_ps);
+    }
+}
+
+fn power(args: &[u8], sb: &mut Scrollback) {
+    let (secs, is_video) = parse_power_args(args);
+    power_window(secs, is_video, sb);
 }
 
 fn frame(sb: &mut Scrollback) {
@@ -297,7 +486,7 @@ pub fn command(args: &[u8], sb: &mut Scrollback) {
         b"boot" => boot(crate::sweep_command::calibrate_khz(), sb),
         b"mem" => mem(sb),
         b"idle" => idle(sb),
-        b"power" => power(sb),
+        b"power" => power(rest, sb),
         b"frame" => frame(sb),
         b"syscalls" => syscalls(sb),
         b"launch" => launch(rest, crate::sweep_command::calibrate_khz(), sb),
@@ -306,12 +495,12 @@ pub fn command(args: &[u8], sb: &mut Scrollback) {
             boot(khz, sb);
             mem(sb);
             idle(sb);
-            power(sb);
+            power_window(0, false, sb);
             frame(sb);
             syscalls(sb);
         }
         _ => {
-            sb.push(b"Usage: score [all|boot|mem|idle|power|frame|syscalls|launch NAME TAG]");
+            sb.push(b"Usage: score [all|boot|mem|idle|power [SECS] [video]|frame|syscalls|launch NAME TAG]");
             sb.push(b"  the x17 scoreboard's numbers (tools/bench/x17), one 'score ...' line each");
         }
     }
@@ -340,5 +529,15 @@ mod tests {
         let (top, n) = top_five_rates(&prev, &cur, 10_000);
         assert_eq!(n, 5);
         assert_eq!(top, [(3, 5000), (5, 3000), (1, 1000), (2, 200), (4, 100)]);
+    }
+
+    #[test]
+    fn parse_power_args_parses_seconds_and_mode() {
+        assert_eq!(parse_power_args(b""), (5, false));
+        assert_eq!(parse_power_args(b"30"), (30, false));
+        assert_eq!(parse_power_args(b"video"), (10, true));
+        assert_eq!(parse_power_args(b"video 45"), (45, true));
+        assert_eq!(parse_power_args(b"60 video"), (60, true));
+        assert_eq!(parse_power_args(b"9999"), (600, false));
     }
 }

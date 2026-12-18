@@ -835,6 +835,15 @@ pub fn restart() -> ! {
 
 // ── Sensors ────────────────────────────────────────────────────────────────
 
+fn read_rapl() -> [u64; 5] {
+    if !is_intel_tigerlake() || cpuid(1, 0).ecx & (1 << 31) != 0 { return [w::UNAVAILABLE, 0, 0, 0, 0]; }
+    use x86_64::registers::model_specific::Msr;
+    let esu = (unsafe { Msr::new(0x606).read() } >> 8) & 0x1F;
+    let raw = unsafe { Msr::new(0x611).read() } & 0xFFFF_FFFF;
+    let uj = ((raw as u128 * 1_000_000) >> esu) as u64;
+    [w::OK, uj, esu, raw, 0]
+}
+
 fn read_sensors(take_button: bool) -> [u64; 5] {
     let mut r = match *SENSOR_WORDS.lock() {
         Some(words) => [w::OK, words[0], words[1], words[2], 0],
@@ -952,6 +961,7 @@ pub fn invoke(pd: &crate::capability::ProtectionDomain, slot: u64, op: u64, arg:
             [w::OK, 0, 0, 0, 0]
         }
         w::SENSORS if has(w::SENSE) || has(w::REQUEST) => read_sensors(has(w::REQUEST)),
+        w::RAPL if has(w::SENSE) || has(w::REQUEST) || has(w::PROFILE) => read_rapl(),
         w::CONTROL if has(w::REQUEST) || (has(w::PROFILE) && matches!(arg & 0xFF, w::CTL_PROFILE | w::CTL_THERMAL_PROFILE..=w::CTL_DGPU_USE)) => control(pd.id, arg),
         w::FW_CONTROL if has(w::FIRMWARE) => fw_control(),
         w::FW_TABLE if has(w::FIRMWARE) => fw_table(arg, arg2),
@@ -968,7 +978,7 @@ pub fn invoke(pd: &crate::capability::ProtectionDomain, slot: u64, op: u64, arg:
             sensors_reported([arg, arg2, arg3]);
             [w::OK, 0, 0, 0, 0]
         }
-        w::OFF | w::RESTART | w::READY | w::SENSORS | w::CONTROL => denied,
+        w::OFF | w::RESTART | w::READY | w::SENSORS | w::CONTROL | w::RAPL => denied,
         w::FW_TABLE | w::FW_IO | w::FW_MEM | w::FW_PCI | w::FW_INVENTORY | w::FW_IDLE | w::FW_SENSORS | w::FW_DGPU | w::FW_CONTROL | w::FW_HOTPLUG => denied,
         _ => [w::INVALID, 0, 0, 0, 0],
     }

@@ -771,9 +771,130 @@ fn service_state_command(args: &[u8], sb: &mut Scrollback) {
     }
 }
 
-fn crashes_command(sb: &mut Scrollback) {
+fn parse_crashes_since(args: &[u8]) -> Option<Option<u32>> {
+    let mut trimmed = args;
+    while let [b' ' | b'\t', rest @ ..] = trimmed { trimmed = rest; }
+    while let [rest @ .., b' ' | b'\t'] = trimmed { trimmed = rest; }
+    if trimmed.is_empty() {
+        return Some(None);
+    }
+    let rest = trimmed.strip_prefix(b"since")?;
+    let mut num = rest;
+    while let [b' ' | b'\t', r @ ..] = num { num = r; }
+    if num.is_empty() {
+        return None;
+    }
+    core::str::from_utf8(num).ok()?.parse::<u32>().ok().map(Some)
+}
+
+fn sleep_command(args: &[u8], sb: &mut Scrollback) {
+    use sex_pdx::silk_ctl::{self as silk, Request};
+    let mut trimmed = args;
+    while let [b' ' | b'\t', rest @ ..] = trimmed { trimmed = rest; }
+    while let [rest @ .., b' ' | b'\t'] = trimmed { trimmed = rest; }
+    let secs: Option<u64> = if trimmed.is_empty() {
+        Some(3)
+    } else if trimmed.eq_ignore_ascii_case(b"off") || trimmed.eq_ignore_ascii_case(b"wake") {
+        let w = Request::Sleep { enter: false }.wire(0);
+        if sex_pdx::pdx_call_checked(SLOT_SHELL, silk::OP_SILK_CTL, w[0], w[1], w[2]).is_err() {
+            sb.push(b"sleep: err could not reach shell");
+            return;
+        }
+        let _ = sex_pdx::sys_wait_self_ticks(150);
+        let awake = sex_pdx::power::sensors().map_or(false, |s| !s.sleeping);
+        sex_pdx::serial_record!("[spindle.sleep] action=wake awake={}", awake as u8);
+        sb.push(if awake { b"sleep: ok (awake)" } else { b"sleep: wake queued" });
+        return;
+    } else if let Some(n) = core::str::from_utf8(trimmed).ok().and_then(|s| s.parse::<u64>().ok()) {
+        Some(n.clamp(1, 60))
+    } else {
+        sb.push(b"Usage: sleep [SECS] | sleep wake");
+        return;
+    };
+    let secs = secs.unwrap_or(3);
+    let enter_w = Request::Sleep { enter: true }.wire(0);
+    if sex_pdx::pdx_call_checked(SLOT_SHELL, silk::OP_SILK_CTL, enter_w[0], enter_w[1], enter_w[2]).is_err() {
+        sb.push(b"sleep: err could not reach shell");
+        return;
+    }
+    let _ = sex_pdx::sys_wait_self_ticks(200);
+    let entered = sex_pdx::power::sensors().map_or(false, |s| s.sleeping);
+    if !entered {
+        sex_pdx::serial_record!("[spindle.sleep] seconds={} entered=0", secs);
+        sb.push(b"sleep: err shell did not enter suspend-to-idle");
+        return;
+    }
+    let end = sex_pdx::get_ticks().saturating_add(secs * 1000);
+    loop {
+        let now = sex_pdx::get_ticks();
+        if now >= end { break; }
+        let _ = sex_pdx::sys_wait_self_ticks(end.saturating_sub(now).clamp(1, 500));
+    }
+    let exit_w = Request::Sleep { enter: false }.wire(0);
+    if sex_pdx::pdx_call_checked(SLOT_SHELL, silk::OP_SILK_CTL, exit_w[0], exit_w[1], exit_w[2]).is_err() {
+        sb.push(b"sleep: err wake request failed");
+        return;
+    }
+    let _ = sex_pdx::sys_wait_self_ticks(200);
+    let awake = sex_pdx::power::sensors().map_or(false, |s| !s.sleeping);
+    sex_pdx::serial_record!("[spindle.sleep] seconds={} entered=1 awake={}", secs, awake as u8);
+    let mut line = [0u8; MAX_LINE_BYTES];
+    let mut w = Cursor { buf: &mut line, len: 0 };
+    let _ = core::fmt::Write::write_fmt(&mut w, format_args!("sleep: ok ({} s, awake={})", secs, awake as u8));
+    let n = w.len;
+    sb.push(&line[..n]);
+}
+
+fn crashes_command(args: &[u8], sb: &mut Scrollback) {
     use sex_pdx::crash_log as crash;
+    let Some(since) = parse_crashes_since(args) else {
+        sb.push(b"Usage: crashes [since SEQ]");
+        return;
+    };
     let Some((count, boot)) = crash::status() else { sb.push(b"Crash records are not available here."); return };
+    if let Some(cursor) = since {
+        let mut matched = 0usize;
+        let mut last_seq = 0u32;
+        for index in 0..count {
+            let Some(r) = crash::read(index) else { continue };
+            if r.boot == boot {
+                last_seq = last_seq.max(r.seq);
+            }
+            if (r.boot == boot && r.seq > cursor) || (cursor == 0 && r.boot != boot) {
+                matched += 1;
+            }
+        }
+        let mut hdr = [0u8; MAX_LINE_BYTES];
+        let mut hw = Cursor { buf: &mut hdr, len: 0 };
+        let _ = core::fmt::Write::write_fmt(
+            &mut hw,
+            format_args!("crashes.since cursor={} count={} boot={:#x} matched={} last_seq={}", cursor, count, boot, matched, last_seq),
+        );
+        let hn = hw.len;
+        sb.push(&hdr[..hn]);
+        serial_println!("[spindle.crashes.since] cursor={} count={} boot={:#x} matched={} last_seq={}", cursor, count, boot, matched, last_seq);
+        for index in 0..count {
+            let Some(r) = crash::read(index) else { continue };
+            let earlier = (r.boot != boot) as u8;
+            if !((r.boot == boot && r.seq > cursor) || (cursor == 0 && earlier == 1)) {
+                continue;
+            }
+            let mut line = [0u8; MAX_LINE_BYTES];
+            let mut w = Cursor { buf: &mut line, len: 0 };
+            let _ = core::fmt::Write::write_fmt(
+                &mut w,
+                format_args!("crash seq={} kind={} pd={} uptime_s={} earlier={} msg=", r.seq, r.kind as u8, r.pd, r.uptime_ms / 1000, earlier),
+            );
+            let head = w.len;
+            let msg = r.message();
+            let first = msg.split(|&b| b == b'\n').next().unwrap_or(msg);
+            let take = first.len().min(line.len().saturating_sub(head));
+            line[head..head + take].copy_from_slice(&first[..take]);
+            sb.push(&line[..head + take]);
+            serial_println!("[spindle.crashes.row] seq={} kind={} pd={} earlier={}", r.seq, r.kind as u8, r.pd, earlier);
+        }
+        return;
+    }
     serial_println!("[spindle.crashes] count={}", count);
     if count == 0 { sb.push(b"Nothing has crashed. No records from this start or earlier ones."); return; }
     let mut shown = 0;
@@ -869,6 +990,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
         b"play"=>{unsafe{play_command::PLAY.command(args,sb);}true},
         b"sweep"=>{sweep_command::command(args,sb);true},
         b"power"=>{power_command::power_command(sb);true},
+        b"sleep"=>{sleep_command(args,sb);true},
         b"score"=>{score_command::command(args,sb);true},
         // Restarts the machine (Files flushes first): after `update`, to try the new slot.
         b"restart"=>{match sex_pdx::power::request(sex_pdx::power::RESTART){Ok(())=>{sex_pdx::serial_record!("[spindle.restart] ok=1");sb.push(b"Restarting...");}Err(e)=>{sex_pdx::serial_record!("[spindle.restart] ok=0 status={:#x}",e);sb.push(b"restart: not allowed or busy");}}true},
@@ -918,13 +1040,14 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             sb.push(b"  volume [N|+N|-N|mute|list]  sound volume (ROW N for one program)");
             sb.push(b"  silk windows|focus|move|layout|float|close|events  script the desktop (silk alone: usage)");
             sb.push(b"  Tab          complete a command name");
-            sb.push(b"  crashes      what stopped, this start and earlier ones");
+            sb.push(b"  crashes [since SEQ]  what stopped, this start and earlier ones");
             sb.push(b"  hw [all|TEXT|save [PATH]]  hardware report from the boot log; save writes it to a file");
             sb.push(b"  hw record [PATH|off]  rewrite the hardware report every 30 s (two files in turn)");
             sb.push(b"  tether HOST[:PORT]|find|off|sweep  stream Spindle to tether_host.py (find: search the LAN) or run Wi-Fi sweep");
             sb.push(b"  sweep sched|ipc|nvme|all  real-hardware syscall, IPC v2, and NVMe read benchmarks");
             sb.push(b"  power | profile [NAME] | fan  ACPI sensors, AWCC fan RPMs, and thermal profiles");
-            sb.push(b"  score [boot|mem|idle|power|launch NAME TAG]  numbers for the x17 vs Linux scoreboard");
+            sb.push(b"  sleep [SECS] | sleep wake  suspend desktop to idle for SECS (default 3) then wake");
+            sb.push(b"  score [all|boot|mem|idle|power [SECS] [video]|frame|syscalls|launch NAME TAG]");
             sb.push(b"  about        Spindle version + identity");
             sb.push(b"  route        input/surface route info");
             sb.push(b"  close        session lifecycle status");
@@ -1615,7 +1738,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             true
         }
         b"service-state" => { service_state_command(args, sb); true }
-        b"crashes" => { crashes_command(sb); true }
+        b"crashes" => { crashes_command(args, sb); true }
         b"hw" => { hw_command::command(args, sb); true }
         b"crash" if option_env!("SEXOS_CRASH_PROBE").is_some() => {
             // Test builds only: stop a service, or the kernel, as a fault would. `busy`
