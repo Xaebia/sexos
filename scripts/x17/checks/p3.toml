@@ -2,7 +2,7 @@
 # Full #1557 proof still requires 2 h Bluetooth A2DP music (0 dropouts), BT HFP
 # mic call, and Moan at 64-frame buffers.
 name = "p3-audio-bluetooth"
-about = "Audio and Bluetooth: HDA trace intact, sexbell healthy, no audio faults"
+about = "Audio and Bluetooth: HDA trace intact, BT HCI/audio routes mapped, A2DP sink discovered"
 proof = "P4"
 
 [[step]]
@@ -12,11 +12,25 @@ expect = ['\[trace\.hda\] end=1 events=\d+ dropped=0']
 forbid = ['(?i)panic', 'fault']
 
 [[step]]
-send = "status"
+send = "hw sexusb.bt.route"
 wait = 6
-forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexbell']
+expect = ['\[sexusb\.bt\.route\] region=1']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw bell.bt.route"
+wait = 6
+expect = ['\[bell\.bt\.route\] region=1']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw cufflinks.audio.sink"
+wait = 6
+expect = ['\[cufflinks\.audio\.sink\] handle=0x[0-9a-f]+ .*a2dp=0x[0-9a-f]+']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 
 [[step]]
 send = "crashes"
 wait = 6
-forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexbell']
+expect = ['Nothing has crashed\.']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexbell', 'cufflinks']

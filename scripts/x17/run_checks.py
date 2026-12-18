@@ -131,11 +131,14 @@ def run_step(t, step, out, log_at):
         code, reply = t.run('send', step['send'], '--wait', step.get('wait', 6), timeout=step.get('wait', 6) + 60)
         if code:
             return False, reply.strip()[-200:] or f'send exited {code}'
+        body = '\n'.join(ln for ln in reply.splitlines() if not ln.startswith('remote> '))
+        if re.search(r'remote:\s*unknown command', body):
+            return False, 'remote: unknown command.'
         for rx in step.get('expect', []):
-            if not re.search(rx, reply):
+            if not re.search(rx, body):
                 return False, f'reply lacks /{rx}/'
         for rx in step.get('forbid', []):
-            if m := re.search(rx, reply):
+            if m := re.search(rx, body):
                 return False, f'reply has /{rx}/: {m.group(0)[:80]}'
         return True, ''
     if 'grep' in step:
@@ -285,6 +288,52 @@ def _resolve_repo_file(rel_path, repo_root):
     return p if p.is_absolute() else repo_root / p
 
 
+def _validate_str_list(val, field, where, allow_empty=True):
+    if not isinstance(val, list):
+        raise ValueError(f'{where}: {field} must be a list of strings, got {type(val).__name__}')
+    seen = set()
+    out = []
+    for item in val:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f'{where}: {field} has invalid entry {item!r}')
+        if item in seen:
+            raise ValueError(f'{where}: {field} has duplicate entry {item!r}')
+        seen.add(item)
+        out.append(item)
+    if not allow_empty and not out:
+        raise ValueError(f'{where}: {field} must not be empty')
+    return out
+
+
+def _validate_check_steps(check_data, where, require_send_expect=True):
+    steps = check_data.get('step')
+    if not isinstance(steps, list) or not steps:
+        raise ValueError(f'{where}: check file has no [[step]] entries')
+    for i, step in enumerate(steps, 1):
+        step_where = f'{where} step {i}'
+        if not isinstance(step, dict):
+            raise ValueError(f'{step_where}: step must be a table')
+        if 'send' in step:
+            if not isinstance(step['send'], str) or not step['send'].strip():
+                raise ValueError(f'{step_where}: send must be a non-empty string')
+            expect = _validate_str_list(step.get('expect', []), 'expect', step_where, allow_empty=not require_send_expect)
+            forbid = _validate_str_list(step.get('forbid', []), 'forbid', step_where, allow_empty=True)
+            for field, patterns in (('expect', expect), ('forbid', forbid)):
+                for rx in patterns:
+                    try:
+                        re.compile(rx)
+                    except re.error as exc:
+                        raise ValueError(f'{step_where}: invalid {field} regex {rx!r}: {exc}') from exc
+        if 'grep' in step:
+            rx = step['grep']
+            if not isinstance(rx, str) or not rx.strip():
+                raise ValueError(f'{step_where}: grep must be a non-empty regex string')
+            try:
+                re.compile(rx)
+            except re.error as exc:
+                raise ValueError(f'{step_where}: invalid grep regex {rx!r}: {exc}') from exc
+
+
 def load_suite(suite_path, repo_root=ROOT):
     suite_path = Path(suite_path)
     data = tomllib.loads(suite_path.read_text())
@@ -294,7 +343,7 @@ def load_suite(suite_path, repo_root=ROOT):
     if not name:
         raise ValueError(f'{suite_path}: missing suite name')
     raw_lanes = data.get('lane', [])
-    if not raw_lanes:
+    if not isinstance(raw_lanes, list) or not raw_lanes:
         raise ValueError(f'{suite_path}: suite declares no [[lane]] entries')
     seen_ids = set()
     lanes = []
@@ -303,32 +352,31 @@ def load_suite(suite_path, repo_root=ROOT):
         if not lid or lid in seen_ids:
             raise ValueError(f'{suite_path}: missing or duplicate lane id {lid!r}')
         seen_ids.add(lid)
+        where = f'{suite_path}: lane {lid}'
         cat = raw.get('category')
         if cat not in VALID_CATEGORIES:
-            raise ValueError(f'{suite_path}: lane {lid} has invalid category {cat!r}')
+            raise ValueError(f'{where} has invalid category {cat!r}')
         tier = raw.get('tier')
         if tier not in VALID_TIERS:
-            raise ValueError(f'{suite_path}: lane {lid} has invalid tier {tier!r}')
-        hw = list(raw.get('hardware', []))
-        if any(not isinstance(h, str) or not h.strip() for h in hw):
-            raise ValueError(f'{suite_path}: lane {lid} has invalid hardware tag in {hw!r}')
+            raise ValueError(f'{where} has invalid tier {tier!r}')
+        hw = _validate_str_list(raw.get('hardware', []), 'hardware', where, allow_empty=True)
         if tier == 'required' and hw:
-            raise ValueError(f'{suite_path}: required lane {lid} must not declare optional hardware {hw!r}')
+            raise ValueError(f'{where}: required lane {lid} must not declare optional hardware {hw!r}')
+        depends_on = _validate_str_list(raw.get('depends_on', []), 'depends_on', where, allow_empty=True)
         check_rel = str(raw.get('check', '')).strip()
         check_path = _resolve_repo_file(check_rel, repo_root)
         if not check_rel or not check_path.is_file():
-            raise ValueError(f'{suite_path}: lane {lid} check file not found: {check_rel}')
+            raise ValueError(f'{where} check file not found: {check_rel}')
         check_text = check_path.read_text()
         check_data = tomllib.loads(check_text)
-        if not check_data.get('step'):
-            raise ValueError(f'{check_path}: lane {lid} check file has no [[step]] entries')
-        assertions = list(raw.get('assertions', []))
-        if not assertions or any(a not in VALID_ASSERTIONS for a in assertions):
-            raise ValueError(f'{suite_path}: lane {lid} has invalid assertions {assertions!r}')
+        _validate_check_steps(check_data, f'{check_path} (lane {lid})', require_send_expect=True)
+        assertions = _validate_str_list(raw.get('assertions', []), 'assertions', where, allow_empty=False)
+        if any(a not in VALID_ASSERTIONS for a in assertions):
+            raise ValueError(f'{where} has invalid assertions {assertions!r}')
         actual = infer_assertions(check_data)
         missing_asserts = sorted(set(assertions) - actual)
         if missing_asserts:
-            raise ValueError(f'{suite_path}: lane {lid} declares assertions {missing_asserts} not exercised by {check_rel}')
+            raise ValueError(f'{where} declares assertions {missing_asserts} not exercised by {check_rel}')
         lanes.append({
             'id': lid,
             'name': str(raw.get('name', lid)).strip(),
@@ -336,7 +384,7 @@ def load_suite(suite_path, repo_root=ROOT):
             'category': cat,
             'tier': tier,
             'check': check_rel,
-            'depends_on': list(raw.get('depends_on', [])),
+            'depends_on': depends_on,
             'hardware': hw,
             'assertions': assertions,
             'proof_goal': str(raw.get('proof_goal', '')).strip(),
@@ -362,8 +410,7 @@ def load_suite(suite_path, repo_root=ROOT):
         if not pp.is_file():
             raise ValueError(f'{suite_path}: preflight check not found: {preflight_rel}')
         preflight_text = pp.read_text()
-        if not tomllib.loads(preflight_text).get('step'):
-            raise ValueError(f'{pp}: preflight check has no [[step]] entries')
+        _validate_check_steps(tomllib.loads(preflight_text), f'{pp} (preflight)', require_send_expect=True)
     return {
         'schema': SUITE_SCHEMA,
         'name': name,
@@ -632,6 +679,7 @@ def run_suite(t, suite, a, out):
         print(f'{ln["id"]} ({ln["name"]}): {rec["status"]} {rec["detail"]}', flush=True)
 
     counts = suite_counts(lane_records)
+    preflight_ran = report.get('preflight') is not None and report['preflight']['status'] == 'PASS'
     all_required_passed = preflight_ok and counts['required_failed'] == 0 and counts['required_skipped'] == 0
     all_checks_passed = preflight_ok and counts['failed'] == 0 and counts['skipped'] == 0
     exit_code = 0 if (all_required_passed and not (a.strict_optional and counts['optional_failed'] > 0)) else 1
@@ -645,7 +693,7 @@ def run_suite(t, suite, a, out):
     report['counts'] = counts
     report['all_required_passed'] = all_required_passed
     report['all_checks_passed'] = all_checks_passed
-    report['release_ready'] = bool(full_suite and not a.dry_run and all_checks_passed)
+    report['release_ready'] = bool(full_suite and not a.dry_run and preflight_ran and all_checks_passed)
     report['exit_code'] = exit_code
     _write_suite_outputs(out, report)
     return exit_code

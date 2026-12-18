@@ -8,6 +8,11 @@ proof = "P4"
 [[step]]
 send = "run sexport"
 wait = 15
+expect = ['Asked for the program\.']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+sleep = 5
 
 [[step]]
 send = "hw sexport"
@@ -21,4 +26,5 @@ shot = "p13-foreplay-sexport.png"
 [[step]]
 send = "crashes"
 wait = 6
+expect = ['Nothing has crashed\.']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexport']

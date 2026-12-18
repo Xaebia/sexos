@@ -2,28 +2,38 @@
 # Full #1557 proof still requires a 7-day soak log (no leaks, driver restarts)
 # and a 100x pulled-power sexfs recovery log with 0 lost files.
 name = "p5-reliability-soak"
-about = "Reliability soak baseline: memory, idle, syscall rate telemetry and zero crashes"
+about = "Reliability soak baseline: memory, idle, spaced syscall delta telemetry, and zero crashes"
 proof = "P3"
 
 [[step]]
 send = "score mem"
 wait = 6
-expect = ['score mem free_mib=\d+']
+expect = ['score mem free_mib=\d+ kernel_heap_kib=\d+ programs_mib=\d+']
 forbid = ['(?i)panic', 'fault']
 
 [[step]]
 send = "score idle"
 wait = 8
-expect = ['score idle pct_x10=\d+ cores=\d+']
+expect = ['score idle pct_x10=\d+ cores=\d+ over_ms=2000']
 forbid = ['(?i)panic', 'fault']
 
 [[step]]
 send = "score syscalls"
-wait = 8
-expect = ['score syscalls domains=\d+ syscalls_per_s=\d+ total_syscalls=\d+']
+wait = 6
+expect = ['score syscalls domains=\d+ dt_ms=\d+ syscalls_per_s=\d+ total_syscalls=\d+ top5=']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+sleep = 10
+
+[[step]]
+send = "score syscalls"
+wait = 6
+expect = ['dt_ms=(9\d{3}|1\d{4})', 'syscalls_per_s=\d+', 'top5=(pd\d+:\d+|none)']
 forbid = ['(?i)panic', 'fault']
 
 [[step]]
 send = "crashes"
 wait = 6
+expect = ['Nothing has crashed\.']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'spindle', 'sexfiles', 'sexstore']

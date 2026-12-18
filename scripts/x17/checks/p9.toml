@@ -8,14 +8,17 @@ proof = "P3"
 [[step]]
 send = "run quil"
 wait = 6
+expect = ['Asked for the program\.']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 
 [[step]]
-grep = '\[quil\.code\.ready\]'
-within = 10
+sleep = 3
 
 [[step]]
-sleep = 1
+send = "hw quil.code.ready"
+wait = 6
+expect = ['\[quil\.code\.ready\] target=\d+ task=\d+ keymap=']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 
 [[step]]
 shot = "p9-quil.png"
@@ -23,4 +26,5 @@ shot = "p9-quil.png"
 [[step]]
 send = "crashes"
 wait = 6
+expect = ['Nothing has crashed\.']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'quil']

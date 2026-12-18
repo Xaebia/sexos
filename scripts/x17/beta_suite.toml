@@ -58,7 +58,7 @@ depends_on = ["P2"]
 hardware = ["bt_headset"]
 assertions = ["tether", "serial"]
 proof_goal = "2 h of Bluetooth music with 0 dropouts, a call with the BT mic, Moan at 64-frame buffers"
-status_note = "Requires paired external Bluetooth headset; automated smoke checks HDA trace and sexbell health."
+status_note = "Requires paired external Bluetooth headset; checks HDA trace, BT HCI/audio routes, and cufflinks A2DP sink."
 
 [[lane]]
 id = "P4"
@@ -69,9 +69,9 @@ tier = "hardware_optional"
 check = "scripts/x17/checks/p4.toml"
 depends_on = []
 hardware = ["wpa3_ap", "wireguard_peer", "smb_share"]
-assertions = ["tether", "serial", "log"]
+assertions = ["tether", "serial"]
 proof_goal = "Join WPA3 Wi-Fi, bring up WireGuard, open a file from an SMB share"
-status_note = "Requires external WPA3 AP, WireGuard peer, and SMB share; smoke checks Wi-Fi BA, net, and HTTPS fetch."
+status_note = "Requires external WPA3 AP, WireGuard peer, and SMB share; checks Wi-Fi BA, net-status, network service, and HTTPS fetch."
 
 [[lane]]
 id = "P5"
@@ -136,9 +136,9 @@ tier = "required"
 check = "scripts/x17/checks/p9.toml"
 depends_on = ["P5"]
 hardware = []
-assertions = ["tether", "serial", "log", "screenshot"]
+assertions = ["tether", "serial", "screenshot"]
 proof_goal = "Andreas edits, builds and pushes a SexOS PR from the x17"
-status_note = "Smoke-checks Quil launch and screenshot; full git/cargo/clang/LSP PR workflow requires interactive proof."
+status_note = "Smoke-checks Quil launch via hw quil.code.ready and screenshot; full git/cargo/clang/LSP PR workflow requires interactive proof."
 
 [[lane]]
 id = "P10"
@@ -149,9 +149,9 @@ tier = "required"
 check = "scripts/x17/checks/p10.toml"
 depends_on = ["P5"]
 hardware = []
-assertions = ["tether", "serial", "log", "screenshot"]
+assertions = ["tether", "serial", "screenshot"]
 proof_goal = "Round-trip a set of 20 real documents with a diff report"
-status_note = "Smoke-checks Loom Files and Spreadeagle; 20-document round-trip diff report runs offline on corpus."
+status_note = "Checks Loom Files and Spreadeagle via hw log tags and screenshot; 20-document round-trip diff report runs offline on corpus."
 
 [[lane]]
 id = "P11"
@@ -244,9 +244,9 @@ tier = "required"
 check = "scripts/x17/checks/p17.toml"
 depends_on = ["P1", "P9", "P10"]
 hardware = []
-assertions = ["tether", "serial", "log", "screenshot"]
+assertions = ["tether", "serial", "screenshot"]
 proof_goal = "A 1-hour usability script run by Andreas with no dead ends"
-status_note = "Checks [display.frame.meter] pacing and screenshot; full 1-hour usability script is manual (P4)."
+status_note = "Checks hw display.frame.meter pacing, display service, and screenshot; full 1-hour usability script is manual (P4)."
 
 [[lane]]
 id = "P18"
@@ -259,7 +259,7 @@ depends_on = ["P2"]
 hardware = []
 assertions = ["tether", "serial"]
 proof_goal = "Scoreboard rows all at or better than Linux"
-status_note = "Collects live boot/mem/idle/launch/frame/syscalls/power scoreboard rows; compare vs Linux baseline."
+status_note = "Collects live boot/mem/idle/launch/frame/spaced-syscalls/power scoreboard rows; score power requires battery _BST samples (unplug AC)."
 
 [[lane]]
 id = "P19"

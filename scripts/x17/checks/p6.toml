@@ -8,6 +8,7 @@ proof = "P3"
 [[step]]
 send = "run +net kaleidoscope https://en.wikipedia.org/wiki/Main_Page"
 wait = 6
+expect = ['Asked for the program\.']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 
 [[step]]
@@ -25,4 +26,5 @@ shot = "p6-kaleidoscope.png"
 [[step]]
 send = "crashes"
 wait = 6
+expect = ['Nothing has crashed\.']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']

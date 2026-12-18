@@ -2,25 +2,38 @@
 # Full #1557 proof still requires round-tripping 20 real docx/xlsx/pptx/PDF
 # documents with a layout diff report.
 name = "p10-documents"
-about = "Documents: Loom files app and Spreadeagle open cleanly with [files.app.ready] and screenshot"
+about = "Documents: Loom files and Spreadeagle report ready/open log markers and screenshot"
 proof = "P3"
 
 [[step]]
 send = "run files"
 wait = 6
+expect = ['Asked for the program\.']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 
 [[step]]
-grep = '\[files\.app\.ready\]'
-within = 10
+sleep = 3
+
+[[step]]
+send = "hw files.app.ready"
+wait = 6
+expect = ['\[files\.app\.ready\] target=\d+ task=\d+ root=']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 
 [[step]]
 send = "run spreadeagle"
 wait = 6
+expect = ['Asked for the program\.']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 
 [[step]]
-sleep = 1
+sleep = 3
+
+[[step]]
+send = "hw spreadeagle.open"
+wait = 6
+expect = ['\[spreadeagle\.open\] target=\d+ task=\d+ name=.*sheets=']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 
 [[step]]
 shot = "p10-documents.png"
@@ -28,4 +41,5 @@ shot = "p10-documents.png"
 [[step]]
 send = "crashes"
 wait = 6
+expect = ['Nothing has crashed\.']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'files', 'spreadeagle']

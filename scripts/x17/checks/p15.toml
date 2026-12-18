@@ -2,15 +2,29 @@
 # Full #1557 proof still requires Secure Boot enabled with custom SexOS keys,
 # wrong key refused, and encrypted sexfs unreadable from another OS.
 name = "p15-secure-boot-encryption"
-about = "Secure Boot and encryption baseline: booted system healthy, zero storage/boot crashes"
+about = "Secure Boot and encryption baseline: files service live, sexstore & sexfiles ready, zero crashes"
 proof = "P4"
 
 [[step]]
-send = "status"
+send = "service-state files"
 wait = 6
-forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexfiles', 'spindle']
+expect = ['files: Live, generation \d+']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw sexstore.ready"
+wait = 6
+expect = ['\[sexstore\.ready\]']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw sexfiles.ready"
+wait = 6
+expect = ['\[sexfiles\.ready\]']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 
 [[step]]
 send = "crashes"
 wait = 6
+expect = ['Nothing has crashed\.']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexstore', 'sexfiles']
