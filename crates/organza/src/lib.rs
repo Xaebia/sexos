@@ -24,6 +24,7 @@ pub mod cpu;
 pub mod push;
 pub mod scene;
 pub mod twod;
+pub mod wire;
 
 pub use push::Push;
 pub use scene::{Item, Layer};
