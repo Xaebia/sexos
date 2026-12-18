@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SexOS — Pure-Rust Single-Address-Space OS</title>
+  <meta name="description" content="SexOS downloads, user guide, hardware compatibility list, build-from-source guide, and troubleshooting for x86-64 UEFI PCs.">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 38'%3E%3Cpath fill='%23FF0066' d='M4 19c8-12 18-16 28-8 10-8 20-4 28 8-8 12-18 16-28 16S12 31 4 19z'/%3E%3Cpath fill='%2302020A' d='M12 19c12 4 28 4 40 0-12 2-28 2-40 0z'/%3E%3C/svg%3E">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #02020A; color: #EEEEF8; line-height: 1.6;
+      font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+    }
+    main { max-width: 900px; margin: 0 auto; padding: 56px 24px 80px; }
+    .eyebrow { color: #00F5E4; font-size: 13px; letter-spacing: 0.08em; text-transform: uppercase; font-weight: 700; }
+    h1 { font-size: clamp(32px, 5vw, 52px); line-height: 1.1; margin: 12px 0 16px; }
+    p.lead { color: #A6A6C6; max-width: 660px; font-size: 17px; margin-bottom: 28px; }
+    .cta { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 44px; }
+    a.btn {
+      display: inline-block; padding: 12px 18px; border-radius: 8px; text-decoration: none;
+      font-weight: 700; font-size: 14px; border: 1px solid rgba(255,255,255,0.16); color: #EEEEF8;
+    }
+    a.btn.primary { background: #00F5E4; color: #02020A; border-color: #00F5E4; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+    .card {
+      display: block; text-decoration: none; color: inherit;
+      padding: 18px; border-radius: 10px; background: rgba(255,255,255,0.035);
+      border: 1px solid rgba(255,255,255,0.10);
+    }
+    .card:hover { border-color: #00F5E4; }
+    .card h2 { font-size: 16px; color: #00F5E4; margin-bottom: 6px; }
+    .card p { font-size: 14px; color: #A6A6C6; }
+    .note { margin-top: 32px; font-size: 13px; color: #8888AA; border-top: 1px solid rgba(255,255,255,0.08); padding-top: 16px; }
+    .note a { color: #00F5E4; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="eyebrow">Pure Rust · Single Address Space · PKU Protection Domains</div>
+    <h1>SexOS</h1>
+    <p class="lead">A pure-Rust microkernel operating system built for x86-64 UEFI hardware. Crash telemetry is strictly <strong>off by default</strong>.</p>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/Xaebia/sexos/releases/download/v1.0.0-bedrock/sexos-1.0.0-bedrock-x86_64.iso">Download v1.0.0 Bedrock ISO</a>
+      <a class="btn" href="https://github.com/Xaebia/sexos/releases/tag/v1.0.0-bedrock">Release Notes &amp; SHA256SUMS</a>
+      <a class="btn" href="https://github.com/Xaebia/sexos">GitHub Repository</a>
+    </div>
+    <section class="grid" aria-label="Documentation">
+      <a class="card" href="USER.md"><h2>User Guide</h2><p>5-step quick start, USB writing, BIOS settings, desktop controls, and privacy defaults.</p></a>
+      <a class="card" href="USING_SEXOS.md"><h2>Using SexOS</h2><p>Command and keyboard reference for Silk, Spindle, Wi-Fi, GPU switching, and apps.</p></a>
+      <a class="card" href="BUILD_FROM_SOURCE.md"><h2>Build from Source</h2><p>Sealed build entrypoint (<code>make full</code>), QEMU testing, and host gates.</p></a>
+      <a class="card" href="TROUBLESHOOTING.md"><h2>Troubleshooting</h2><p>Recovery, safe start, Tether diagnostics, dual-boot, Wi-Fi, and NVIDIA switching.</p></a>
+      <a class="card" href="HARDWARE.md"><h2>Hardware List</h2><p>Generated PCI device compatibility table from <code>crates/sex-hwdb</code>.</p></a>
+      <a class="card" href="RELEASE_CHECKLIST_1_0_BETA.md"><h2>1.0 Beta Checklist</h2><p>Release gate requirements for the Alienware x17 R1 <code>v1.0-beta</code> cut.</p></a>
+      <a class="card" href="handoff_html/index.html"><h2>Technical Manual</h2><p>Architecture deep-dives, server references, and phase documentation.</p></a>
+      <a class="card" href="https://github.com/Xaebia/sexos/releases"><h2>All Releases</h2><p>Download Bedrock or check upcoming <code>v1.0-beta</code> images and installer scripts.</p></a>
+    </section>
+    <p class="note">Fallback index for legacy GitHub Pages (<code>master:/docs</code>). Once Pages source is switched to GitHub Actions, <code>.github/workflows/pages.yml</code> deploys the full interactive <code>website/</code> bundle and rendered HTML guides. See <a href="https://github.com/Xaebia/sexos/issues/1349">Issue #1349</a>.</p>
+  </main>
+</body>
+</html>

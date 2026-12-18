@@ -1,86 +1,95 @@
 # Using SexOS
 
-What you can do on SexOS today, and how. This is an alpha: rough edges are expected, and
-the [feature ledger](handoff/SEXOS_FEATURE_LEDGER_2026_11_02.md) says what each part can't do yet.
+Quick command and keyboard reference for day-to-day use. New to SexOS? Start with the [User Guide](USER.md). For recovery, Wi-Fi, dual-boot, and GPU issues, see [Troubleshooting](TROUBLESHOOTING.md).
 
 ## Starting it
 
-- **From the ISO.** Boot `sexos-v1.0.0.iso` from a USB stick or in QEMU. The desktop opens
-  with Quil (editor), Linen, the Browser and Spindle (terminal).
-- **Grafting onto the disk.** In Spindle, type `graft` (`install` still works as its old name). It writes the system you booted to
-  the disk's boot slot and makes the disk bootable under UEFI. Take the stick out and the
-  machine starts from the disk, with your files. `graft FILE` writes a boot image you
-  fetched instead. Grafting replaces the disk's partition table.
+- **From the Live USB / ISO:** Download `sexos-1.0.0-bedrock-x86_64.iso` (or the latest release on [GitHub Releases](https://github.com/Xaebia/sexos/releases)), verify `SHA256SUMS`, write it to a USB stick or boot it in QEMU (`./dev.sh run`). The **Silk** desktop starts automatically.
+- **Grafting onto disk:** Open **Spindle** (`Super+Enter` or `Scroll Lock`) and run `graft` (a non-destructive dry run). It inspects GPT tables, spots existing OSes, and prints the proposed plan. Run `graft go` only after checking the plan and backing up important data (`install` still works as an alias for `graft`). `graft go 64 /custom.img` writes a specific image to a dedicated 64 GiB slot.
 
 ## The desktop
 
 | Key | Does |
 |---|---|
-| backtick | Command palette: open apps and programs |
-| Alt+Tab | Next window |
-| Alt+= / Alt+- | Larger / smaller text in the focused window |
-| Alt+0 | Text back to its usual size |
-| F11 | Close the focused window. A program that doesn't close within five seconds is ended |
-| Scroll Lock | Show or hide Spindle |
+| `Super+D` or `` ` `` (backtick) | **Voyeur** launcher / command palette |
+| `Super+Enter` or `Scroll Lock` | Show or hide **Spindle** (terminal) |
+| `Super+W` | **Atlas** workspace overview |
+| `Super+N` | **Bell** notification history |
+| `Super+H/J/K/L` or `Super+Arrows` | Move focus between tiled windows |
+| `Alt+Tab` | Next window |
+| `Alt+=` / `Alt+-` / `Alt+0` | Larger / smaller / default text size in the focused window |
+| `Super+Esc` | Lock the screen immediately |
+| `Super+Q` or `F11` | Close the focused window (ended after 5 s if unresponsive) |
+| `Print` | Interactive screenshot tool |
 
-Windows tile themselves. Drag a title bar to move a window, or an edge or corner to resize it; either way the tiling then leaves it where you put it, until you zoom it. Up to eight programs can be open at once, beside the built-in apps.
+Windows tile by default. Drag a title bar to move a window, or an edge/corner to resize it; tiling leaves it where you placed it until you zoom it or toggle floating mode in Settings (**Tatami**).
 
 ## Spindle, the terminal
 
-Type `help` for the full list.
+Type `help` in Spindle for the complete command list.
+
+### Files & programs
 
 | Command | Does |
 |---|---|
-| `ls`, `cd`, `pwd`, `mkdir`, `rm`, `mv` | Folders and files |
-| `cat FILE` | Show a file |
-| `write FILE TEXT`, `append FILE TEXT`, `touch FILE` | Make or change a file |
-| `df` | Disk space |
+| `ls`, `cd`, `pwd`, `mkdir`, `rm`, `mv` | Browse and manage folders and files |
+| `cat FILE`, `sum FILE` | Show or checksum a file |
+| `write FILE TEXT`, `append FILE TEXT`, `touch FILE` | Create or edit a file |
+| `df` | Show disk space |
+| `mount`, `unmount NAME` | Manage external volumes under `/media` |
 | `fetch URL FILE` | Download over HTTP or HTTPS into a file |
-| `edit FILE` | Open a file in Jot |
+| `edit FILE` | Open a file in **Jot** |
 | `run NAME [ARGS]` | Start a program from `/bin`, or `run PATH` for any program file |
-| `run +net NAME ...` | The same, and let that run use the network |
-| `run NAME @FILE` | Give the program that one file of yours |
-| `spawn NAME COUNT`, `records`, `stopall [force]` | Background programs, thousands at once |
-| `graft [FILE]` | Make this disk start SexOS |
-| `beep [HZ] [MS] [VOL]` | Play a note on the sound card (virtio sound in QEMU) |
+| `run +net NAME ...` | Launch with explicit network authority |
+| `run NAME @FILE` | Grant access to one specific file |
+| `spawn NAME COUNT`, `records`, `stopall [force]` | Background program management |
+| `graft`, `graft go [GIB] [IMG]` | Plan or install SexOS onto disk |
+| `update [URL]` | Stage an atomic A/B update |
+| `boot once ENTRY\|nvidia` | One-shot Limine boot entry selection |
 
-## Programs
+### Hardware, network, audio & diagnostics
 
-A program is a file. Graft one by downloading it into `/bin`, then run it by name:
+| Command | Does |
+|---|---|
+| `wifi`, `wifi scan` | Show Wi-Fi status / scan nearby networks |
+| `wifi join N [PASSPHRASE]` | Join network `N` (open or WPA2/WPA3) |
+| `wifi saved`, `wifi save [SSID [PASS]]`, `wifi forget [SSID]`, `wifi leave` | Manage saved Wi-Fi networks or disconnect |
+| `gpu nvidia status\|auto\|on\|off\|aml [page]` | Inspect or switch discrete NVIDIA GPU power policy |
+| `firmware nvidia [PATH]` | Copy `/NVGSP.PAK` onto the ESP for the NVIDIA boot entry |
+| `power` | Show CPU profile, AC/battery, lid, temps, and fan telemetry |
+| `volume`, `beep [HZ] [MS] [VOL]` | Control output volume or play a test tone |
+| `hw [FILTER]`, `hw save`, `hw record`, `hw record off` | Read or save boot/hardware diagnostics |
+| `crashes` | Inspect local kernel/service/program crash records |
+| `tether <MAC-IP>`, `tether off` | Start or stop remote diagnostics session |
 
-```
+## Programs & capability isolation
+
+A program is a file. Fetch one into `/bin` and run it by name:
+
+```text
 fetch https://example.org/jot /bin/jot
 run jot
 ```
 
-A program can only reach its own folder, `/data/NAME`, plus any file you hand it with
-`@FILE`. It reaches the network only when you start it with `+net`. These are the person's
-choices at launch, not settings inside the program.
+A program can reach only its own folder (`/data/NAME`) plus any file you pass with `@FILE`. It receives network access only when launched with `+net`.
 
-- **Jot** is a notepad: arrows move, Ctrl+S saves, `edit FILE` opens a file in it.
-- **Peek** shows a web page's text: `run +net peek https://example.com/`.
-- **Wasm** runs WebAssembly programs, including Rust or C built for `wasm32-wasip1`:
-  `run wasm @/hello.wasm`. They print to the window and read typed lines. `run wasm`
-  alone shows a small built-in one.
-- **View** shows a picture: `run view @photo.png`. PNG up to 800x600 for now.
-- **Shapes** shows anti-aliased drawing (rounded windows, soft shadows): `run shapes`.
-- **Web** is the graphical browser: pages with their CSS, pictures and links, drawn in Geist.
-  `run web` shows its welcome page; `run +net web https://example.com` opens a site (fetch it to
-  `/bin/web` first for runs with arguments); `run web @page.html` opens a file. Up/Down/Space
-  scroll, Right/Left pick a link or button, Enter opens it, Backspace goes back, `/` types an
-  address. Page JavaScript runs (QuickJS in a Wasm sandbox): scripts can change the page,
-  answer clicks and keys, animate with timers, and draw on a `<canvas>` (Canvas 2D).
-  The arrow keys move the front window, Home puts it back.
+- **Kaleidoscope** — full graphical web browser (`run +net kaleidoscope https://example.com`) with HTML/CSS layout, images, tabs, reader mode, and JavaScript. See [`docs/user/apps/kaleidoscope.md`](user/apps/kaleidoscope.md).
+- **Web** — compact graphical browser (`run +net web https://example.com` or `run web @page.html`) with CSS, images, Geist typography, and sandboxed QuickJS + Canvas 2D.
+- **Peek** — lightweight text viewer for web pages (`run +net peek https://example.com/`).
+- **Jot** — notepad (`edit FILE`, Ctrl+S to save).
+- **Quil** — code editor / workstation.
+- **Loom** — visual file manager.
+- **Tatami** — Settings (`/system/settings.toml`), including `privacy.telemetry_opt_in` (default `false`).
+- **View / Gaze** — image viewers (`run view @photo.png`).
+- **Vellum** — PDF document viewer (`run vellum @doc.pdf`).
+- **Qupid** — audio and video player.
+- **Wasm** — runs WebAssembly (`wasm32-wasip1`) programs (`run wasm @/hello.wasm`).
+- **Shapes** — anti-aliased rendering demo (`run shapes`).
 
-Writing your own: see `crates/sex-app` (a window, keys, files, the network, pixels) and `apps/jot`.
-
-## The Browser
-
-Ctrl+L opens the address bar. Type an address and Enter; a bare name means HTTPS. Type a
-link's number and Enter to follow it, Backspace goes back, Esc closes. Pages show as text:
-there's no layout, CSS, images, forms or JavaScript yet.
+To write your own native SexOS app, start with `crates/sex-app` and `apps/jot`.
 
 ## When something breaks
 
-If the network service or Files crashes, the kernel starts it again: a page or file request
-in flight is lost, the rest carries on. A program that hangs is ended when you close it.
+If a service such as `sexfiles` or `sexnet` faults, the kernel restarts it automatically in place (only the in-flight request is lost). Use `crashes` and `hw` in Spindle to inspect what happened; see [Troubleshooting](TROUBLESHOOTING.md) for safe start, Tether, dual-boot, Wi-Fi, and GPU switching steps.
+
+Crash reporting/upload is **strictly OFF by default** (`privacy.telemetry_opt_in = false`, config ID `0087`). See [User Guide — Privacy & Crash Telemetry](USER.md#privacy--crash-telemetry-strictly-off-by-default).

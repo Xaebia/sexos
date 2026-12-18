@@ -1,0 +1,80 @@
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "website/**"
+      - "docs/index.html"
+      - "docs/.nojekyll"
+      - "docs/USER.md"
+      - "docs/USING_SEXOS.md"
+      - "docs/BUILD_FROM_SOURCE.md"
+      - "docs/TROUBLESHOOTING.md"
+      - "docs/HARDWARE.md"
+      - "docs/RELEASE_CHECKLIST_1_0_BETA.md"
+      - "docs/EDITIONS.md"
+      - "docs/user/**"
+      - "docs/handoff/X17_R1_DEVICE_CHECKLIST_2026_11_19.md"
+      - "docs/handoff/X17_BARE_METAL_RUNBOOK_2026_11_18.md"
+      - "docs/handoff_html/**"
+      - "scripts/build_pages_site.py"
+      - ".github/workflows/pages.yml"
+  pull_request:
+    paths:
+      - "website/**"
+      - "docs/index.html"
+      - "docs/.nojekyll"
+      - "docs/USER.md"
+      - "docs/USING_SEXOS.md"
+      - "docs/BUILD_FROM_SOURCE.md"
+      - "docs/TROUBLESHOOTING.md"
+      - "docs/HARDWARE.md"
+      - "docs/RELEASE_CHECKLIST_1_0_BETA.md"
+      - "docs/EDITIONS.md"
+      - "docs/user/**"
+      - "docs/handoff/X17_R1_DEVICE_CHECKLIST_2026_11_19.md"
+      - "docs/handoff/X17_BARE_METAL_RUNBOOK_2026_11_18.md"
+      - "docs/handoff_html/**"
+      - "scripts/build_pages_site.py"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and verify static Pages bundle
+        run: |
+          python3 scripts/build_pages_site.py --out _site --check
+          python3 scripts/tests/test_pages_site.py
+      - name: Configure Pages
+        if: github.event_name != 'pull_request'
+        uses: actions/configure-pages@v5
+      - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -491,3 +491,651 @@ mod pushfile_tests {
         assert!(parse_pushfile_header("SEXOS-PUSHFILE /a\x01b 10 abcd").is_none());
     }
 }
+
+/// Wire/text format identifier for opt-in privacy-bounded crash bundles.
+pub const TELEMETRY_FORMAT: &str = "sexos.crash_bundle/v1";
+/// Strict upper bound on any scrubbed crash bundle payload (bytes).
+pub const TELEMETRY_MAX_BYTES: usize = 4096;
+/// Maximum number of crash records included in one exported bundle.
+pub const TELEMETRY_MAX_RECORDS: usize = 8;
+/// Default setting value for `sex_config::id::TELEMETRY_OPT_IN` (strictly OFF).
+pub const TELEMETRY_CONSENT_OFF: i32 = 0;
+
+/// Fail-closed consent check matching `sex_config::id::TELEMETRY_OPT_IN` (`1` = opted in).
+pub const fn telemetry_allowed(opt_in_setting: i32) -> bool { opt_in_setting == 1 }
+
+/// Errors returned by [`format_telemetry_bundle`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TelemetryBundleError {
+    /// Telemetry consent is off (or not explicitly `1`). Zero bytes are written.
+    ConsentDenied,
+    /// Output buffer is too small to hold a bundle header.
+    BufferTooSmall,
+}
+
+/// Build/runtime metadata included in an opt-in crash bundle (no device or boot ID).
+pub struct TelemetryContext<'a> {
+    pub os_version: &'a str,
+    pub target_arch: &'a str,
+    pub crate_versions: &'a [(&'a str, &'a str)],
+}
+
+const REDACTED: &str = "<redacted>";
+const REDACTED_EMAIL: &str = "<redacted-email>";
+const REDACTED_IP: &str = "<redacted-ip>";
+const REDACTED_MAC: &str = "<redacted-mac>";
+const REDACTED_KEY: &str = "<redacted-private-key>";
+
+const SECRET_KEYS: &[&str] = &[
+    "access_token", "refresh_token", "auth_token", "id_token", "api_key", "apikey",
+    "client_secret", "private_key", "set-cookie", "authorization", "passphrase",
+    "passkey", "password", "passwd", "credentials", "credential", "machine_id",
+    "session_id", "sessionid", "cookie", "secret", "token", "psk", "ssid",
+    "serial", "uuid",
+];
+
+const TOKEN_PREFIXES: &[(&str, usize)] = &[
+    ("github_pat_", 12),
+    ("ghp_", 12),
+    ("gho_", 12),
+    ("ghu_", 12),
+    ("ghs_", 12),
+    ("ghr_", 12),
+    ("xoxb-", 12),
+    ("xoxp-", 12),
+    ("AIza", 12),
+    ("AKIA", 12),
+    ("sk-", 16),
+];
+
+struct ScrubOut<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+    cap: usize,
+}
+
+impl<'a> ScrubOut<'a> {
+    fn new(buf: &'a mut [u8]) -> Self {
+        let cap = buf.len().min(TELEMETRY_MAX_BYTES);
+        Self { buf, len: 0, cap }
+    }
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        let take = bytes.len().min(self.cap.saturating_sub(self.len));
+        self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+        self.len += take;
+    }
+    fn push_str(&mut self, s: &str) {
+        let rem = self.cap.saturating_sub(self.len);
+        if s.len() <= rem {
+            self.push_bytes(s.as_bytes());
+            return;
+        }
+        let mut end = rem;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.push_bytes(&s.as_bytes()[..end]);
+    }
+}
+
+fn is_ident_char(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' }
+fn is_token_char(b: u8) -> bool { b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=') }
+fn is_email_local_char(b: u8) -> bool { b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-') }
+fn is_path_boundary_left(prev: Option<u8>) -> bool {
+    match prev {
+        None => true,
+        Some(b) => matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b'(' | b'[' | b'{' | b':' | b'=' | b',' | b';' | b'<'),
+    }
+}
+fn starts_with_ci(hay: &[u8], needle: &[u8]) -> bool {
+    hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle)
+}
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() { return None; }
+    (0..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
+}
+fn is_value_delim(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b',' | b';' | b'&' | b'}' | b')' | b']' | b'"' | b'\'')
+}
+
+fn match_home_path(bytes: &[u8], i: usize) -> Option<(&'static str, usize)> {
+    let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
+    if !is_path_boundary_left(prev) { return None; }
+    let rest = &bytes[i..];
+    let (prefix, prefix_len, sep) = if rest.starts_with(b"/home/") {
+        ("/home/", 6, b'/')
+    } else if rest.starts_with(b"/Users/") {
+        ("/Users/", 7, b'/')
+    } else if rest.starts_with(b"/media/") {
+        ("/media/", 7, b'/')
+    } else if starts_with_ci(rest, b"C:\\Users\\") {
+        ("C:\\Users\\", 9, b'\\')
+    } else if starts_with_ci(rest, b"C:/Users/") {
+        ("C:/Users/", 9, b'/')
+    } else {
+        return None;
+    };
+    let after = &rest[prefix_len..];
+    if after.is_empty() { return None; }
+    let mut end = 0;
+    while end < after.len()
+        && after[end] != sep
+        && after[end] != b'/'
+        && after[end] != b'\\'
+        && !after[end].is_ascii_whitespace()
+        && !matches!(after[end], b'"' | b'\'' | b')' | b']' | b',' | b';' | b':')
+    {
+        end += 1;
+    }
+    if end == 0 { return None; }
+    Some((prefix, i + prefix_len + end))
+}
+
+fn match_pem_block(bytes: &[u8], i: usize) -> Option<usize> {
+    let rest = &bytes[i..];
+    if !rest.starts_with(b"-----BEGIN ") { return None; }
+    let line_end = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+    let header = &rest[..line_end];
+    if find_subslice(header, b"PRIVATE KEY-----").is_none() { return None; }
+    if let Some(end_off) = find_subslice(rest, b"-----END ") {
+        let tail = &rest[end_off..];
+        let tail_end = tail.iter().position(|&b| b == b'\n').map_or(tail.len(), |p| p);
+        if find_subslice(&tail[..tail_end], b"PRIVATE KEY-----").is_some() {
+            return Some(i + end_off + tail_end);
+        }
+    }
+    Some(bytes.len())
+}
+
+fn match_url_userinfo(bytes: &[u8], i: usize) -> Option<usize> {
+    let rest = &bytes[i..];
+    if !rest.starts_with(b"://") { return None; }
+    let body = &rest[3..];
+    let limit = body
+        .iter()
+        .position(|&b| b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'"' | b'\''))
+        .unwrap_or(body.len());
+    let at = body[..limit].iter().position(|&b| b == b'@')?;
+    if at == 0 { return None; }
+    Some(i + 3 + at)
+}
+
+fn match_secret_kv(bytes: &[u8], i: usize) -> Option<usize> {
+    let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
+    if prev.is_some_and(is_ident_char) { return None; }
+    let rest = &bytes[i..];
+    for &key in SECRET_KEYS {
+        if !starts_with_ci(rest, key.as_bytes()) { continue; }
+        let mut p = key.len();
+        // Allow JSON-quoted key `"token": "value"`.
+        if prev == Some(b'"') && p < rest.len() && rest[p] == b'"' { p += 1; }
+        else if prev == Some(b'\'') && p < rest.len() && rest[p] == b'\'' { p += 1; }
+        while p < rest.len() && matches!(rest[p], b' ' | b'\t') { p += 1; }
+        if p >= rest.len() || !matches!(rest[p], b'=' | b':') { continue; }
+        p += 1;
+        while p < rest.len() && matches!(rest[p], b' ' | b'\t') { p += 1; }
+        return Some(i + p);
+    }
+    None
+}
+
+fn skip_secret_value(bytes: &[u8], start: usize) -> (usize, usize) {
+    // Returns (keep_prefix_end, redact_end).
+    let rest = &bytes[start..];
+    if rest.is_empty() { return (start, start); }
+    if rest[0] == b'"' || rest[0] == b'\'' {
+        let q = rest[0];
+        // Preserve `Bearer ` / `Basic ` scheme inside quotes when present.
+        let mut inner = 1;
+        if starts_with_ci(&rest[1..], b"bearer ") { inner = 8; }
+        else if starts_with_ci(&rest[1..], b"basic ") { inner = 7; }
+        let mut p = inner;
+        while p < rest.len() {
+            if rest[p] == b'\\' && p + 1 < rest.len() { p += 2; continue; }
+            if rest[p] == q { break; }
+            if rest[p] == b'\n' { break; }
+            p += 1;
+        }
+        return (start + inner, start + p);
+    }
+    let mut val_start = 0;
+    if starts_with_ci(rest, b"bearer ") { val_start = 7; }
+    else if starts_with_ci(rest, b"basic ") { val_start = 6; }
+    let mut p = val_start;
+    while p < rest.len() && !is_value_delim(rest[p]) { p += 1; }
+    (start + val_start, start + p)
+}
+
+fn match_bearer_token(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
+    if prev.is_some_and(is_ident_char) { return None; }
+    let rest = &bytes[i..];
+    if !starts_with_ci(rest, b"bearer ") { return None; }
+    let mut p = 7;
+    while p < rest.len() && !is_value_delim(rest[p]) { p += 1; }
+    if p - 7 < 4 { return None; }
+    Some((i + 7, i + p))
+}
+
+fn match_token_prefix(bytes: &[u8], i: usize) -> Option<usize> {
+    let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
+    if prev.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_') { return None; }
+    let rest = &bytes[i..];
+    for &(prefix, min_tail) in TOKEN_PREFIXES {
+        if rest.starts_with(prefix.as_bytes()) {
+            let mut p = prefix.len();
+            while p < rest.len() && is_token_char(rest[p]) { p += 1; }
+            if p - prefix.len() >= min_tail {
+                return Some(i + p);
+            }
+        }
+    }
+    None
+}
+
+fn match_mac(bytes: &[u8], i: usize) -> Option<usize> {
+    let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
+    if prev.is_some_and(|b| b.is_ascii_hexdigit()) { return None; }
+    let rest = &bytes[i..];
+    if rest.len() < 17 { return None; }
+    let sep = rest[2];
+    if sep != b':' && sep != b'-' { return None; }
+    for g in 0..6 {
+        let off = g * 3;
+        if !rest[off].is_ascii_hexdigit() || !rest[off + 1].is_ascii_hexdigit() { return None; }
+        if g < 5 && rest[off + 2] != sep { return None; }
+    }
+    let end = i + 17;
+    if end < bytes.len() && bytes[end].is_ascii_hexdigit() { return None; }
+    Some(end)
+}
+
+fn parse_octet(s: &[u8]) -> Option<usize> {
+    let mut n = 0usize;
+    let mut val = 0u32;
+    while n < s.len() && s[n].is_ascii_digit() {
+        val = val * 10 + (s[n] - b'0') as u32;
+        if val > 255 { return None; }
+        n += 1;
+        if n > 3 { return None; }
+    }
+    if n == 0 { None } else { Some(n) }
+}
+
+fn match_ipv4(bytes: &[u8], i: usize) -> Option<usize> {
+    let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
+    if prev.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') { return None; }
+    let mut p = i;
+    for o in 0..4 {
+        let len = parse_octet(&bytes[p..])?;
+        p += len;
+        if o < 3 {
+            if p >= bytes.len() || bytes[p] != b'.' { return None; }
+            p += 1;
+        }
+    }
+    if p < bytes.len() && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'.' || bytes[p] == b'-') {
+        return None;
+    }
+    Some(p)
+}
+
+fn match_email(bytes: &[u8], i: usize) -> Option<usize> {
+    let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
+    if prev.is_some_and(|b| is_email_local_char(b) || b == b'@') { return None; }
+    let mut p = i;
+    while p < bytes.len() && is_email_local_char(bytes[p]) { p += 1; }
+    if p == i || p >= bytes.len() || bytes[p] != b'@' { return None; }
+    p += 1;
+    let domain_start = p;
+    let mut last_dot = None;
+    while p < bytes.len() && (bytes[p].is_ascii_alphanumeric() || matches!(bytes[p], b'.' | b'-')) {
+        if bytes[p] == b'.' { last_dot = Some(p); }
+        p += 1;
+    }
+    let dot = last_dot?;
+    // Require a non-empty host label and an alphabetic TLD (keeps `crate@0.1.0` intact).
+    if dot == domain_start { return None; }
+    let tld = &bytes[dot + 1..p];
+    if tld.len() < 2 || tld.len() > 24 || !tld.iter().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some(p)
+}
+
+/// Scrubs home paths, media volume names, credentials, tokens, passkeys, PEM keys,
+/// emails, URL userinfo, IPv4 addresses, and MAC addresses while keeping panic text,
+/// register/PC hex values, vectors, error codes, and crate versions intact.
+///
+/// Output is strictly capped at `out.len().min(TELEMETRY_MAX_BYTES)` on a valid UTF-8
+/// boundary, and running the scrubber twice produces identical output.
+pub fn scrub_crash_bundle(input: &str, out: &mut [u8]) -> usize {
+    let bytes = input.as_bytes();
+    let mut dst = ScrubOut::new(out);
+    let mut i = 0;
+    while i < bytes.len() && dst.len < dst.cap {
+        if let Some(end) = match_pem_block(bytes, i) {
+            dst.push_str(REDACTED_KEY);
+            i = end;
+            continue;
+        }
+        if let Some((prefix, end)) = match_home_path(bytes, i) {
+            dst.push_str(prefix);
+            dst.push_str(REDACTED);
+            i = end;
+            continue;
+        }
+        if let Some(user_end) = match_url_userinfo(bytes, i) {
+            dst.push_str("://");
+            dst.push_str(REDACTED);
+            i = user_end;
+            continue;
+        }
+        if let Some(val_start) = match_secret_kv(bytes, i) {
+            let (keep_end, redact_end) = skip_secret_value(bytes, val_start);
+            dst.push_str(&input[i..keep_end]);
+            dst.push_str(REDACTED);
+            i = redact_end;
+            continue;
+        }
+        if let Some((tok_start, tok_end)) = match_bearer_token(bytes, i) {
+            dst.push_str(&input[i..tok_start]);
+            dst.push_str(REDACTED);
+            i = tok_end;
+            continue;
+        }
+        if let Some(end) = match_token_prefix(bytes, i) {
+            dst.push_str(REDACTED);
+            i = end;
+            continue;
+        }
+        if let Some(end) = match_email(bytes, i) {
+            dst.push_str(REDACTED_EMAIL);
+            i = end;
+            continue;
+        }
+        if let Some(end) = match_mac(bytes, i) {
+            dst.push_str(REDACTED_MAC);
+            i = end;
+            continue;
+        }
+        if let Some(end) = match_ipv4(bytes, i) {
+            dst.push_str(REDACTED_IP);
+            i = end;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        let next = i + ch.len_utf8();
+        dst.push_str(&input[i..next]);
+        i = next;
+    }
+    dst.len
+}
+
+const RAW_BUNDLE_BYTES: usize = TELEMETRY_MAX_BYTES + 2048;
+
+struct RawBuf {
+    buf: [u8; RAW_BUNDLE_BYTES],
+    len: usize,
+}
+
+impl RawBuf {
+    fn new() -> Self { Self { buf: [0u8; RAW_BUNDLE_BYTES], len: 0 } }
+    fn as_str(&self) -> &str { core::str::from_utf8(&self.buf[..self.len]).unwrap_or("") }
+    fn push_sanitized(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.len >= self.buf.len() { return; }
+            let ch = match b {
+                b'\n' | b'\r' | b'\t' => b' ',
+                0x20..=0x7e => b,
+                _ => b'?',
+            };
+            self.buf[self.len] = ch;
+            self.len += 1;
+        }
+    }
+}
+
+impl core::fmt::Write for RawBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let take = s.len().min(self.buf.len().saturating_sub(self.len));
+        self.buf[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+        self.len += take;
+        if take == s.len() { Ok(()) } else { Err(core::fmt::Error) }
+    }
+}
+
+/// Formats and scrubs a privacy-bounded crash bundle when `opt_in_setting == 1`.
+///
+/// Strictly fails closed when consent is off (`0` or any value other than `1`) without
+/// modifying `out`. Deliberately omits `boot` ID and `store_index` so bundles carry no
+/// persistent cross-boot tracking identifier.
+pub fn format_telemetry_bundle(
+    opt_in_setting: i32,
+    ctx: &TelemetryContext<'_>,
+    records: &[Record],
+    out: &mut [u8],
+) -> Result<usize, TelemetryBundleError> {
+    if !telemetry_allowed(opt_in_setting) {
+        return Err(TelemetryBundleError::ConsentDenied);
+    }
+    if out.len() < 64 {
+        return Err(TelemetryBundleError::BufferTooSmall);
+    }
+    let included = records.len().min(TELEMETRY_MAX_RECORDS);
+    let mut raw = RawBuf::new();
+    let _ = core::fmt::Write::write_fmt(
+        &mut raw,
+        format_args!(
+            "format={}\nos={}\narch={}\ncrates=",
+            TELEMETRY_FORMAT, ctx.os_version, ctx.target_arch
+        ),
+    );
+    for (idx, (name, ver)) in ctx.crate_versions.iter().enumerate() {
+        if idx > 0 { let _ = core::fmt::Write::write_str(&mut raw, ","); }
+        let _ = core::fmt::Write::write_fmt(&mut raw, format_args!("{}@{}", name, ver));
+    }
+    let _ = core::fmt::Write::write_fmt(
+        &mut raw,
+        format_args!("\nrecords={}/{}\n", included, records.len()),
+    );
+    for r in &records[..included] {
+        let checkpoint = raw.len;
+        let ok = core::fmt::Write::write_fmt(
+            &mut raw,
+            format_args!(
+                "record seq={} kind={} pd={} vector={} rip={:#x} addr={:#x} error={:#x} uptime_ms={} name=",
+                r.seq,
+                r.kind.label(),
+                r.pd,
+                r.vector,
+                r.rip,
+                r.addr,
+                r.error,
+                r.uptime_ms
+            ),
+        )
+        .is_ok();
+        if !ok {
+            raw.len = checkpoint;
+            break;
+        }
+        raw.push_sanitized(r.name());
+        if core::fmt::Write::write_str(&mut raw, " message=").is_err() {
+            raw.len = checkpoint;
+            break;
+        }
+        raw.push_sanitized(r.message());
+        if core::fmt::Write::write_str(&mut raw, "\n").is_err() {
+            raw.len = checkpoint;
+            break;
+        }
+    }
+    Ok(scrub_crash_bundle(raw.as_str(), out))
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+
+    fn assert_scrubbed_eq(input: &str, cap: usize, check: impl FnOnce(&str)) {
+        let mut buf = [0u8; TELEMETRY_MAX_BYTES + 1024];
+        let limit = cap.min(buf.len());
+        let n = scrub_crash_bundle(input, &mut buf[..limit]);
+        let s = core::str::from_utf8(&buf[..n]).unwrap();
+        check(s);
+    }
+
+    #[test]
+    fn consent_check_is_strictly_fail_closed() {
+        assert!(!telemetry_allowed(TELEMETRY_CONSENT_OFF));
+        assert!(!telemetry_allowed(-1));
+        assert!(!telemetry_allowed(2));
+        assert!(!telemetry_allowed(i32::MAX));
+        assert!(telemetry_allowed(1));
+
+        let ctx = TelemetryContext {
+            os_version: "1.0.0-beta",
+            target_arch: "x86_64",
+            crate_versions: &[("sex-pdx", "0.1.0")],
+        };
+        let mut out = [0xAAu8; 512];
+        assert_eq!(
+            format_telemetry_bundle(0, &ctx, &[], &mut out),
+            Err(TelemetryBundleError::ConsentDenied)
+        );
+        assert_eq!(
+            format_telemetry_bundle(2, &ctx, &[], &mut out),
+            Err(TelemetryBundleError::ConsentDenied)
+        );
+        assert!(out.iter().all(|&b| b == 0xAA));
+    }
+
+    #[test]
+    fn scrubs_paths_secrets_passkeys_and_identifiers_preserving_crash_fields() {
+        let raw = "\
+panic in crates/sex-pdx/src/crash_log.rs:42 rip=0xffffffff80123456 addr=0xdeadbeef vector=14 error=0x2\n\
+crates=sex-pdx@0.1.0,sex-config@0.1.0 os=1.0.0-beta\n\
+file=/home/andreas/secrets/notes.txt mac_path=/Users/andreas/.ssh/id_ed25519 win=C:\\Users\\Alice\\vault.kdbx media=/media/Ventoy/dump.txt\n\
+token=abc123SECRET api_key=\"sk-proj1234567890abcdef\" passkey=pk-998877 passphrase='correct horse battery'\n\
+authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig ghp_1234567890abcdef\n\
+url=https://alice:hunter2@example.org/upload email=andreas@example.com ip=192.168.1.42 mac=aa:bb:cc:dd:ee:ff\n\
+-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----\n";
+
+        let mut buf1 = [0u8; TELEMETRY_MAX_BYTES];
+        let n1 = scrub_crash_bundle(raw, &mut buf1);
+        let scrubbed = core::str::from_utf8(&buf1[..n1]).unwrap();
+        // Sensitive items removed
+        for secret in [
+            "andreas", "Alice", "Ventoy", "abc123SECRET", "sk-proj1234567890abcdef",
+            "pk-998877", "correct horse battery", "eyJhbGciOiJIUzI1NiJ9",
+            "ghp_1234567890abcdef", "hunter2", "192.168.1.42", "aa:bb:cc:dd:ee:ff",
+            "AAAAb3BlbnNzaC1rZXktdjE=", "andreas@example.com",
+        ] {
+            assert!(!scrubbed.contains(secret), "leaked {secret:?} in:\n{scrubbed}");
+        }
+        // Technical diagnostics intact
+        for keep in [
+            "panic in crates/sex-pdx/src/crash_log.rs:42",
+            "rip=0xffffffff80123456",
+            "addr=0xdeadbeef",
+            "vector=14",
+            "error=0x2",
+            "sex-pdx@0.1.0",
+            "sex-config@0.1.0",
+            "os=1.0.0-beta",
+            "/home/<redacted>/secrets/notes.txt",
+            "/Users/<redacted>/.ssh/id_ed25519",
+            "C:\\Users\\<redacted>\\vault.kdbx",
+            "/media/<redacted>/dump.txt",
+            "token=<redacted>",
+            "api_key=\"<redacted>\"",
+            "passkey=<redacted>",
+            "passphrase='<redacted>'",
+            "authorization: Bearer <redacted>",
+            "https://<redacted>@example.org/upload",
+            "<redacted-email>",
+            "<redacted-ip>",
+            "<redacted-mac>",
+            "<redacted-private-key>",
+        ] {
+            assert!(scrubbed.contains(keep), "missing {keep:?} in:\n{scrubbed}");
+        }
+        assert_scrubbed_eq("email=foo@bar.com", 64, |s| assert!(!s.contains("foo@bar.com")));
+        // Also cover JSON-quoted secret keys.
+        let json_kv = "{\"authorization\": \"Bearer secret.jwt.token\", \"token\": \"xyz999\"}";
+        assert_scrubbed_eq(json_kv, 256, |scrubbed_json| {
+            assert!(scrubbed_json.contains("\"authorization\": \"Bearer <redacted>\""), "{scrubbed_json}");
+            assert!(scrubbed_json.contains("\"token\": \"<redacted>\""), "{scrubbed_json}");
+            assert!(!scrubbed_json.contains("secret.jwt.token"));
+            assert!(!scrubbed_json.contains("xyz999"));
+            assert_scrubbed_eq(scrubbed_json, 256, |again| assert_eq!(again, scrubbed_json));
+        });
+        // Idempotent across repeated scrubbing
+        assert_scrubbed_eq(scrubbed, TELEMETRY_MAX_BYTES, |twice| assert_eq!(twice, scrubbed));
+    }
+
+    #[test]
+    fn payload_is_strictly_bounded_on_utf8_boundaries() {
+        let mut long_buf = [0u8; 10_000];
+        for chunk in long_buf.chunks_exact_mut(2) {
+            chunk.copy_from_slice("é".as_bytes());
+        }
+        let long_msg = core::str::from_utf8(&long_buf).unwrap();
+        let mut out = [0u8; TELEMETRY_MAX_BYTES + 1024];
+        let n = scrub_crash_bundle(long_msg, &mut out);
+        assert!(n <= TELEMETRY_MAX_BYTES);
+        assert!(n % 2 == 0, "multi-byte UTF-8 char must not be split");
+        let s = core::str::from_utf8(&out[..n]).unwrap();
+        assert!(s.chars().all(|c| c == 'é'));
+
+        let mut tiny = [0u8; 32];
+        let ctx = TelemetryContext {
+            os_version: "1.0.0-beta",
+            target_arch: "x86_64",
+            crate_versions: &[],
+        };
+        assert_eq!(
+            format_telemetry_bundle(1, &ctx, &[], &mut tiny),
+            Err(TelemetryBundleError::BufferTooSmall)
+        );
+    }
+
+    #[test]
+    fn format_bundle_omits_boot_id_and_caps_records() {
+        let mut recs = [Record::empty(Kind::ServiceFault); 10];
+        for (idx, r) in recs.iter_mut().enumerate() {
+            r.boot = 0xCAFE_BABE_DEAD_BEEF;
+            r.store_index = 9999;
+            r.seq = idx as u32 + 1;
+            r.pd = 13;
+            r.vector = 14;
+            r.rip = 0xffff_ffff_8000_1234;
+            r.addr = 0x40;
+            r.error = 2;
+            r.uptime_ms = 42_000;
+            r.set_name("Network");
+            r.push_message(b"panic at /home/alice/wifi.conf token=supersecret123");
+        }
+        let ctx = TelemetryContext {
+            os_version: "1.0.0-beta",
+            target_arch: "x86_64",
+            crate_versions: &[("sex-pdx", "0.1.0"), ("sexnet", "0.1.0")],
+        };
+        let mut out = [0u8; TELEMETRY_MAX_BYTES];
+        let n = format_telemetry_bundle(1, &ctx, &recs, &mut out).unwrap();
+        let text = core::str::from_utf8(&out[..n]).unwrap();
+        assert!(text.starts_with("format=sexos.crash_bundle/v1\n"));
+        assert!(text.contains("records=8/10\n"));
+        assert!(text.contains("sex-pdx@0.1.0,sexnet@0.1.0"));
+        assert!(text.contains("rip=0xffffffff80001234"));
+        assert!(text.contains("/home/<redacted>/wifi.conf"));
+        assert!(text.contains("token=<redacted>"));
+        assert!(!text.contains("alice"));
+        assert!(!text.contains("supersecret123"));
+        assert!(!text.contains("cafebabe"));
+        assert!(!text.contains("9999"));
+        assert!(!text.contains("record seq=9 "));
+        assert!(n <= TELEMETRY_MAX_BYTES);
+    }
+}
