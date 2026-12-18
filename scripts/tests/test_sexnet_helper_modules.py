@@ -34,7 +34,7 @@ class SexnetHelperModules(unittest.TestCase):
         target_dir = Path(os.environ.get('CARGO_TARGET_DIR', '/tmp/sexos-mw3-sys'))
         env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir))
         subprocess.run(
-            ['cargo', 'build', '-p', 'sex-net', '-p', 'sex-tls', '--features', 'sex-tls/open-web',
+            ['cargo', 'build', '-p', 'sex-net', '-p', 'sex-print', '-p', 'sex-tls', '--features', 'sex-tls/open-web',
              '-p', 'leeloo-keychain', '-p', 'sex-ntp', '-p', 'sex-config', '-p', 'sex-net-config'],
             cwd=ROOT, env=env, check=True, capture_output=True, text=True)
 
@@ -144,6 +144,7 @@ macro_rules! serial_record {{ ($($t:tt)*) => {{ let _ = core::format_args!($($t)
                 ['rustc', '--edition=2021', '--test', '-C', 'overflow-checks=on',
                  '--extern', f'sex_pdx={pdx_rlib}',
                  '--extern', f'sex_net={debug_dir / "libsex_net.rlib"}',
+                 '--extern', f'sex_print={debug_dir / "libsex_print.rlib"}',
                  '--extern', f'sex_tls={debug_dir / "libsex_tls.rlib"}',
                  '--extern', f'leeloo_keychain={debug_dir / "libleeloo_keychain.rlib"}',
                  '--extern', f'sex_ntp={debug_dir / "libsex_ntp.rlib"}',
@@ -161,6 +162,7 @@ macro_rules! serial_record {{ ($($t:tt)*) => {{ let _ = core::format_args!($($t)
                 'tests::quarantine_and_retire_cleanup_slots_sockets_and_resolves',
                 'tests::dns_cache_ttl_and_negative_cache_hits',
                 'tests::upstream_selection_failover_circuit_breaker_and_doh_doq_wire',
+                'tests::mdns_discovery_cache_ttl_and_local_resolve',
             ):
                 self.assertIn(f'{test_name} ... ok', run.stdout)
 

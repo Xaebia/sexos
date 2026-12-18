@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 //! `ipp://`, `ipps://`, `http://` and `https://` addresses.
 use alloc::format;
 use alloc::string::{String, ToString};

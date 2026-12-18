@@ -1,21 +1,33 @@
-// SPDX-License-Identifier: GPL-3.0-only
-//! DNS-SD over mDNS (RFC 6762, RFC 6763): the query that browses for printers and
-//! scanners, and reading the answers into services with their address, port and
-//! TXT keys (`rp`, `pdl`, `URF`, `Color`, `Duplex`, `UUID`, `rs`, `ty`, ...).
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+//! DNS-SD over mDNS (RFC 6762, RFC 6763): browsing, advertising, TXT parsing
+//! (`rp`, `pdl`, `URF`, `Color`, `Duplex`, `rs`, `cs`, `ty`, `UUID`), and a
+//! TTL-expiring discovery cache for `_ipp._tcp.local`, `_ipps._tcp.local`,
+//! `_uscan._tcp.local`, and `_uscans._tcp.local`.
 //!
 //! The same packets work as a legacy unicast query sent straight to one host's port
 //! 5353 (RFC 6762 6.7), which is how Needle discovers when multicast is unavailable.
+use crate::ipp_everywhere::PrinterCapabilities;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 pub const MDNS_PORT: u16 = 5353;
 pub const MDNS_V4: [u8; 4] = [224, 0, 0, 251];
+pub const MDNS_V6: [u8; 16] = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfb];
 
 pub const IPP: &str = "_ipp._tcp.local";
 pub const IPPS: &str = "_ipps._tcp.local";
 pub const USCAN: &str = "_uscan._tcp.local";
 pub const USCANS: &str = "_uscans._tcp.local";
+
+/// Default TTL (seconds) for advertised/cached records when none is provided.
+pub const DEFAULT_TTL_SECS: u32 = 120;
+/// Maximum TTL (seconds) retained in [`DiscoveryCache`] (2 hours, RFC 6762 §10).
+pub const MAX_TTL_SECS: u32 = 7200;
+/// Maximum cached endpoints in [`DiscoveryCache`].
+pub const MAX_CACHED_SERVICES: usize = 64;
+/// Maximum cached `.local` host address records in [`DiscoveryCache`].
+pub const MAX_CACHED_HOSTS: usize = 64;
 
 pub mod rtype {
     pub const A: u16 = 1;
@@ -181,6 +193,142 @@ impl Packet {
     }
 
     pub fn is_response(&self) -> bool { self.flags & 0x8000 != 0 }
+
+    /// Encode this packet into RFC 1035 / RFC 6762 DNS-SD wire format.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.id.to_be_bytes());
+        out.extend_from_slice(&self.flags.to_be_bytes());
+        out.extend_from_slice(&(self.questions.len() as u16).to_be_bytes());
+        out.extend_from_slice(&(self.records.len() as u16).to_be_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        for (name, rtype) in &self.questions {
+            put_name(&mut out, name);
+            out.extend_from_slice(&rtype.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+        }
+        for r in &self.records {
+            put_name(&mut out, &r.name);
+            out.extend_from_slice(&r.rtype.to_be_bytes());
+            out.extend_from_slice(&r.class.to_be_bytes());
+            out.extend_from_slice(&r.ttl.to_be_bytes());
+            let mut rdata = Vec::new();
+            match &r.data {
+                RData::Ptr(target) => put_name(&mut rdata, target),
+                RData::Srv { priority, weight, port, target } => {
+                    rdata.extend_from_slice(&priority.to_be_bytes());
+                    rdata.extend_from_slice(&weight.to_be_bytes());
+                    rdata.extend_from_slice(&port.to_be_bytes());
+                    put_name(&mut rdata, target);
+                }
+                RData::Txt(items) => {
+                    if items.is_empty() {
+                        rdata.push(0);
+                    } else {
+                        for item in items {
+                            let n = item.len().min(255);
+                            rdata.push(n as u8);
+                            rdata.extend_from_slice(&item[..n]);
+                        }
+                    }
+                }
+                RData::A(a) => rdata.extend_from_slice(a),
+                RData::Aaaa(a) => rdata.extend_from_slice(a),
+                RData::Other(raw) => rdata.extend_from_slice(raw),
+            }
+            out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            out.extend_from_slice(&rdata);
+        }
+        out
+    }
+}
+
+/// Encode `key=value` TXT entries into RFC 6763 length-prefixed items.
+pub fn encode_txt(entries: &[(&str, &str)]) -> Vec<Vec<u8>> {
+    entries
+        .iter()
+        .map(|(k, v)| {
+            let s = if v.is_empty() { k.to_string() } else { format!("{k}={v}") };
+            s.into_bytes()
+        })
+        .collect()
+}
+
+/// Build an unsolicited or query-response DNS-SD advertisement packet (`PTR`, `SRV`,
+/// `TXT`, and optional `A` / `AAAA`). Setting `ttl = 0` emits an RFC 6762 goodbye packet.
+#[allow(clippy::too_many_arguments)]
+pub fn advertise_service(
+    id: u16,
+    service_type: &str,
+    instance_label: &str,
+    host: &str,
+    port: u16,
+    ttl: u32,
+    v4: Option<[u8; 4]>,
+    v6: Option<[u8; 16]>,
+    txt: &[(&str, &str)],
+) -> Vec<u8> {
+    let escaped_label: String = instance_label
+        .chars()
+        .flat_map(|c| match c {
+            '.' | '\\' => alloc::vec!['\\', c],
+            _ => alloc::vec![c],
+        })
+        .collect();
+    let instance = format!("{escaped_label}.{service_type}");
+    let mut records = Vec::new();
+    records.push(Record {
+        name: service_type.to_string(),
+        rtype: rtype::PTR,
+        class: 1,
+        ttl,
+        data: RData::Ptr(instance.clone()),
+    });
+    records.push(Record {
+        name: instance.clone(),
+        rtype: rtype::SRV,
+        class: 1 | 0x8000,
+        ttl,
+        data: RData::Srv { priority: 0, weight: 0, port, target: host.to_string() },
+    });
+    records.push(Record {
+        name: instance,
+        rtype: rtype::TXT,
+        class: 1 | 0x8000,
+        ttl,
+        data: RData::Txt(encode_txt(txt)),
+    });
+    if let Some(ip4) = v4 {
+        records.push(Record {
+            name: host.to_string(),
+            rtype: rtype::A,
+            class: 1 | 0x8000,
+            ttl,
+            data: RData::A(ip4),
+        });
+    }
+    if let Some(ip6) = v6 {
+        records.push(Record {
+            name: host.to_string(),
+            rtype: rtype::AAAA,
+            class: 1 | 0x8000,
+            ttl,
+            data: RData::Aaaa(ip6),
+        });
+    }
+    Packet { id, flags: 0x8400, questions: Vec::new(), records }.encode()
+}
+
+/// Typed TXT capabilities extracted from an eSCL (`_uscan._tcp.local` / `_uscans._tcp.local`) announcement.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScannerTxtCaps {
+    pub resource_path: String,
+    pub color_spaces: Vec<String>,
+    pub pdl_formats: Vec<String>,
+    pub model: Option<String>,
+    pub uuid: Option<String>,
+    pub duplex: bool,
+    pub is_tls: bool,
 }
 
 /// One advertised printer or scanner.
@@ -195,6 +343,12 @@ pub struct Service {
     pub txt: Vec<(String, String)>,
     pub v4: Vec<[u8; 4]>,
     pub v6: Vec<[u8; 16]>,
+    /// Minimum TTL (seconds) observed across this service's records (`0` on goodbye).
+    pub ttl: u32,
+}
+
+fn parse_txt_bool(val: &str) -> bool {
+    matches!(val.trim().to_ascii_lowercase().as_str(), "t" | "true" | "1" | "yes")
 }
 
 impl Service {
@@ -204,6 +358,65 @@ impl Service {
     pub fn txt(&self, key: &str) -> Option<&str> { self.txt.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str()) }
     pub fn is_printer(&self) -> bool { self.service.eq_ignore_ascii_case(IPP) || self.service.eq_ignore_ascii_case(IPPS) }
     pub fn is_scanner(&self) -> bool { self.service.eq_ignore_ascii_case(USCAN) || self.service.eq_ignore_ascii_case(USCANS) }
+    pub fn is_tls(&self) -> bool { self.service.eq_ignore_ascii_case(IPPS) || self.service.eq_ignore_ascii_case(USCANS) }
+
+    /// Printer resource path (`rp`, e.g. `ipp/print`).
+    pub fn rp(&self) -> Option<&str> { self.txt("rp").filter(|s| !s.is_empty()) }
+    /// Comma-separated document formats from `pdl`.
+    pub fn pdl(&self) -> Vec<&str> {
+        self.txt("pdl")
+            .map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default()
+    }
+    /// Comma-separated URF tokens from `URF`.
+    pub fn urf(&self) -> Vec<&str> {
+        self.txt("URF")
+            .map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default()
+    }
+    /// Color support advertised in TXT `Color` (`T`/`F`), if present.
+    pub fn color_supported(&self) -> Option<bool> { self.txt("Color").map(parse_txt_bool) }
+    /// Duplex support advertised in TXT `Duplex` (`T`/`F`), if present.
+    pub fn duplex_supported(&self) -> Option<bool> { self.txt("Duplex").map(parse_txt_bool) }
+    /// eSCL resource path (`rs`, e.g. `eSCL`).
+    pub fn rs(&self) -> Option<&str> { self.txt("rs").filter(|s| !s.is_empty()) }
+    /// eSCL color spaces from `cs` (`color,grayscale,binary`).
+    pub fn cs(&self) -> Vec<&str> {
+        self.txt("cs")
+            .map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default()
+    }
+    /// Device model/product display string from `ty` or `product`.
+    pub fn ty(&self) -> Option<&str> {
+        self.txt("ty")
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.txt("product").map(|p| p.trim_start_matches('(').trim_end_matches(')')).filter(|s| !s.is_empty()))
+    }
+
+    /// Parse IPP TXT records (`rp`, `pdl`, `URF`, `Color`, `Duplex`, `ty`, `UUID`) into [`PrinterCapabilities`].
+    pub fn printer_capabilities(&self) -> Option<PrinterCapabilities> {
+        if !self.is_printer() {
+            return None;
+        }
+        let entries: Vec<String> = self.txt.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        Some(PrinterCapabilities::from_mdns_txt_records(&entries))
+    }
+
+    /// Parse eSCL TXT records (`rs`, `cs`, `pdl`, `ty`, `UUID`, `duplex`) into [`ScannerTxtCaps`].
+    pub fn scanner_txt_caps(&self) -> Option<ScannerTxtCaps> {
+        if !self.is_scanner() {
+            return None;
+        }
+        Some(ScannerTxtCaps {
+            resource_path: self.rs().unwrap_or("eSCL").trim_start_matches('/').to_string(),
+            color_spaces: self.cs().into_iter().map(String::from).collect(),
+            pdl_formats: self.pdl().into_iter().map(String::from).collect(),
+            model: self.ty().map(String::from),
+            uuid: self.txt("uuid").map(String::from),
+            duplex: self.duplex_supported().unwrap_or(false),
+            is_tls: self.is_tls(),
+        })
+    }
 
     /// The address to use: the first IPv4 address, else IPv6, else the host name.
     pub fn address(&self) -> String {
@@ -233,7 +446,7 @@ pub fn services(p: &Packet) -> Vec<Service> {
     for r in &p.records {
         if let RData::Ptr(instance) = &r.data {
             if wanted.iter().any(|w| w.eq_ignore_ascii_case(&r.name)) && !out.iter().any(|s| s.instance.eq_ignore_ascii_case(instance)) {
-                out.push(Service { instance: instance.clone(), service: r.name.clone(), ..Default::default() });
+                out.push(Service { instance: instance.clone(), service: r.name.clone(), ttl: r.ttl, ..Default::default() });
             }
         }
     }
@@ -241,7 +454,7 @@ pub fn services(p: &Packet) -> Vec<Service> {
     for r in &p.records {
         if matches!(r.data, RData::Srv { .. }) && !out.iter().any(|s| s.instance.eq_ignore_ascii_case(&r.name)) {
             if let Some(w) = wanted.iter().find(|w| r.name.to_ascii_lowercase().ends_with(&format!(".{}", w.to_ascii_lowercase()))) {
-                out.push(Service { instance: r.name.clone(), service: w.to_string(), ..Default::default() });
+                out.push(Service { instance: r.name.clone(), service: w.to_string(), ttl: r.ttl, ..Default::default() });
             }
         }
     }
@@ -251,15 +464,29 @@ pub fn services(p: &Packet) -> Vec<Service> {
 
 /// Fills SRV, TXT and addresses for `s` from `p` (also for a follow-up answer).
 pub fn fill(s: &mut Service, p: &Packet) {
+    let mut min_ttl = if s.ttl > 0 { Some(s.ttl) } else { None };
+    let mut saw_zero = false;
+    let mut note_ttl = |ttl: u32| {
+        if ttl == 0 {
+            saw_zero = true;
+        } else {
+            min_ttl = Some(match min_ttl { Some(cur) => cur.min(ttl), None => ttl });
+        }
+    };
     for r in &p.records {
         if !r.name.eq_ignore_ascii_case(&s.instance) { continue; }
         match &r.data {
-            RData::Srv { port, target, .. } => { s.port = *port; s.host = target.clone(); }
+            RData::Srv { port, target, .. } => {
+                s.port = *port;
+                s.host = target.clone();
+                note_ttl(r.ttl);
+            }
             RData::Txt(items) => {
                 s.txt = items.iter().filter(|i| !i.is_empty()).map(|i| {
                     let t = String::from_utf8_lossy(i);
                     match t.split_once('=') { Some((k, v)) => (k.to_string(), v.to_string()), None => (t.to_string(), String::new()) }
                 }).collect();
+                note_ttl(r.ttl);
             }
             _ => {}
         }
@@ -267,9 +494,353 @@ pub fn fill(s: &mut Service, p: &Packet) {
     for r in &p.records {
         if s.host.is_empty() || !r.name.eq_ignore_ascii_case(&s.host) { continue; }
         match r.data {
-            RData::A(a) if !s.v4.contains(&a) => s.v4.push(a),
-            RData::Aaaa(a) if !s.v6.contains(&a) => s.v6.push(a),
+            RData::A(a) => {
+                if !s.v4.contains(&a) { s.v4.push(a); }
+                note_ttl(r.ttl);
+            }
+            RData::Aaaa(a) => {
+                if !s.v6.contains(&a) { s.v6.push(a); }
+                note_ttl(r.ttl);
+            }
             _ => {}
         }
+    }
+    if saw_zero && min_ttl.is_none() {
+        s.ttl = 0;
+    } else if let Some(t) = min_ttl {
+        s.ttl = t;
+    }
+}
+
+/// One discovered service cached with explicit expiry timestamp (`now_ms` clock).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedService {
+    pub service: Service,
+    pub observed_ms: u64,
+    pub expires_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedHost {
+    host: String,
+    v4: Option<[u8; 4]>,
+    v6: Option<[u8; 16]>,
+    observed_ms: u64,
+    expires_ms: u64,
+}
+
+fn norm_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Bounded TTL-expiring cache for mDNS/DNS-SD printer & scanner endpoints and `.local` hosts.
+///
+/// Pure state machine using explicit `now_ms: u64` timestamps (`#![no_std]` + `alloc`).
+/// Clock rollback (`now_ms < last_clock_ms`) flushes all entries so stale endpoints never resurrect.
+#[derive(Clone, Debug, Default)]
+pub struct DiscoveryCache {
+    services: Vec<CachedService>,
+    hosts: Vec<CachedHost>,
+    last_clock_ms: u64,
+}
+
+impl DiscoveryCache {
+    pub const fn new() -> Self {
+        Self { services: Vec::new(), hosts: Vec::new(), last_clock_ms: 0 }
+    }
+
+    pub fn clear(&mut self) {
+        self.services.clear();
+        self.hosts.clear();
+    }
+
+    fn check_clock(&mut self, now_ms: u64) {
+        if now_ms < self.last_clock_ms {
+            self.clear();
+        }
+        self.last_clock_ms = now_ms;
+    }
+
+    /// Prune expired services and `.local` host records at `now_ms`. Returns removed count.
+    pub fn prune(&mut self, now_ms: u64) -> usize {
+        self.check_clock(now_ms);
+        let before = self.services.len() + self.hosts.len();
+        self.services.retain(|e| now_ms >= e.observed_ms && now_ms < e.expires_ms);
+        self.hosts.retain(|h| now_ms >= h.observed_ms && now_ms < h.expires_ms);
+        before - (self.services.len() + self.hosts.len())
+    }
+
+    /// Ingest a parsed DNS-SD response packet at `now_ms`.
+    ///
+    /// Handles PTR+SRV+TXT+A/AAAA discovery, follow-up updates for incomplete entries,
+    /// and RFC 6762 goodbye (`ttl == 0`) eviction.
+    pub fn ingest_packet(&mut self, packet: &Packet, now_ms: u64) -> usize {
+        if !packet.is_response() {
+            return 0;
+        }
+        self.prune(now_ms);
+        let mut touched = 0usize;
+
+        // 1. Ingest standalone A/AAAA records for `.local` host resolution.
+        for r in &packet.records {
+            let norm = norm_host(&r.name);
+            if norm.is_empty() {
+                continue;
+            }
+            match r.data {
+                RData::A(ip4) => {
+                    touched += self.upsert_host(&norm, Some(ip4), None, r.ttl, now_ms);
+                }
+                RData::Aaaa(ip6) => {
+                    touched += self.upsert_host(&norm, None, Some(ip6), r.ttl, now_ms);
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Evict PTR instances advertised with TTL = 0 (goodbye).
+        for r in &packet.records {
+            if r.ttl == 0 {
+                if let RData::Ptr(instance) = &r.data {
+                    let before = self.services.len();
+                    self.services.retain(|e| !e.service.instance.eq_ignore_ascii_case(instance));
+                    touched += before - self.services.len();
+                } else if matches!(r.data, RData::Srv { .. }) {
+                    let before = self.services.len();
+                    self.services.retain(|e| !e.service.instance.eq_ignore_ascii_case(&r.name));
+                    touched += before - self.services.len();
+                }
+            }
+        }
+
+        // 3. Fill any already-cached services from follow-up SRV/TXT/A/AAAA records.
+        for entry in &mut self.services {
+            let before = entry.service.clone();
+            fill(&mut entry.service, packet);
+            if entry.service != before && entry.service.ttl > 0 {
+                let ttl = entry.service.ttl.clamp(1, MAX_TTL_SECS);
+                entry.observed_ms = now_ms;
+                entry.expires_ms = now_ms.saturating_add(u64::from(ttl) * 1000);
+                touched += 1;
+            }
+        }
+
+        // 4. Insert/update services announced in this packet.
+        for mut svc in services(packet) {
+            if svc.ttl == 0 {
+                self.services.retain(|e| !e.service.instance.eq_ignore_ascii_case(&svc.instance));
+                continue;
+            }
+            // Enrich from already-cached `.local` host addresses if A/AAAA came earlier.
+            if !svc.host.is_empty() {
+                let hnorm = norm_host(&svc.host);
+                if let Some(h) = self.hosts.iter().find(|h| h.host == hnorm) {
+                    if let Some(v4) = h.v4 {
+                        if !svc.v4.contains(&v4) { svc.v4.push(v4); }
+                    }
+                    if let Some(v6) = h.v6 {
+                        if !svc.v6.contains(&v6) { svc.v6.push(v6); }
+                    }
+                }
+            }
+            let ttl_secs = svc.ttl.clamp(1, MAX_TTL_SECS);
+            let expires_ms = now_ms.saturating_add(u64::from(ttl_secs) * 1000);
+            if let Some(existing) = self.services.iter_mut().find(|e| e.service.instance.eq_ignore_ascii_case(&svc.instance)) {
+                if svc.port == 0 { svc.port = existing.service.port; }
+                if svc.host.is_empty() { svc.host = existing.service.host.clone(); }
+                if svc.txt.is_empty() { svc.txt = existing.service.txt.clone(); }
+                if svc.v4.is_empty() { svc.v4 = existing.service.v4.clone(); }
+                if svc.v6.is_empty() { svc.v6 = existing.service.v6.clone(); }
+                existing.service = svc;
+                existing.observed_ms = now_ms;
+                existing.expires_ms = expires_ms;
+            } else {
+                if self.services.len() >= MAX_CACHED_SERVICES {
+                    if let Some(oldest) = self.services.iter().enumerate().min_by_key(|(_, e)| e.expires_ms).map(|(i, _)| i) {
+                        self.services.swap_remove(oldest);
+                    }
+                }
+                self.services.push(CachedService { service: svc, observed_ms: now_ms, expires_ms });
+            }
+            touched += 1;
+        }
+        touched
+    }
+
+    fn upsert_host(&mut self, host: &str, v4: Option<[u8; 4]>, v6: Option<[u8; 16]>, ttl: u32, now_ms: u64) -> usize {
+        if ttl == 0 {
+            let before = self.hosts.len();
+            self.hosts.retain(|h| h.host != host);
+            return before - self.hosts.len();
+        }
+        let ttl_secs = ttl.clamp(1, MAX_TTL_SECS);
+        let expires_ms = now_ms.saturating_add(u64::from(ttl_secs) * 1000);
+        if let Some(existing) = self.hosts.iter_mut().find(|h| h.host == host) {
+            if let Some(a4) = v4 { existing.v4 = Some(a4); }
+            if let Some(a6) = v6 { existing.v6 = Some(a6); }
+            existing.observed_ms = now_ms;
+            existing.expires_ms = expires_ms;
+        } else {
+            if self.hosts.len() >= MAX_CACHED_HOSTS {
+                if let Some(oldest) = self.hosts.iter().enumerate().min_by_key(|(_, h)| h.expires_ms).map(|(i, _)| i) {
+                    self.hosts.swap_remove(oldest);
+                }
+            }
+            self.hosts.push(CachedHost {
+                host: host.to_string(),
+                v4,
+                v6,
+                observed_ms: now_ms,
+                expires_ms,
+            });
+        }
+        1
+    }
+
+    /// All non-expired discovered services at `now_ms`.
+    pub fn services(&mut self, now_ms: u64) -> Vec<&CachedService> {
+        self.prune(now_ms);
+        self.services.iter().collect()
+    }
+
+    /// All non-expired IPP / IPPS printers at `now_ms`.
+    pub fn printers(&mut self, now_ms: u64) -> Vec<&CachedService> {
+        self.prune(now_ms);
+        self.services.iter().filter(|e| e.service.is_printer()).collect()
+    }
+
+    /// All non-expired eSCL scanners (`_uscan` / `_uscans`) at `now_ms`.
+    pub fn scanners(&mut self, now_ms: u64) -> Vec<&CachedService> {
+        self.prune(now_ms);
+        self.services.iter().filter(|e| e.service.is_scanner()).collect()
+    }
+
+    /// Resolve a cached `.local` hostname at `now_ms`.
+    pub fn resolve_local_host(&mut self, host: &str, now_ms: u64) -> Option<(Option<[u8; 4]>, Option<[u8; 16]>)> {
+        self.prune(now_ms);
+        let norm = norm_host(host);
+        self.hosts
+            .iter()
+            .find(|h| h.host == norm)
+            .map(|h| (h.v4, h.v6))
+            .or_else(|| {
+                self.services
+                    .iter()
+                    .find(|e| norm_host(&e.service.host) == norm)
+                    .map(|e| (e.service.v4.first().copied(), e.service.v6.first().copied()))
+                    .filter(|(v4, v6)| v4.is_some() || v6.is_some())
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advertise_parse_and_txt_helpers() {
+        let pkt_bytes = advertise_service(
+            0x4e64,
+            USCAN,
+            "Canon LiDE 400",
+            "canon-scan.local",
+            8080,
+            120,
+            Some([192, 168, 1, 77]),
+            None,
+            &[
+                ("txtvers", "1"),
+                ("rs", "eSCL"),
+                ("cs", "color,grayscale,binary"),
+                ("pdl", "image/png,image/jpeg,application/pdf"),
+                ("ty", "Canon CanoScan LiDE 400"),
+                ("Duplex", "F"),
+                ("UUID", "11112222-3333-4444-5555-666677778888"),
+            ],
+        );
+        let pkt = Packet::parse(&pkt_bytes).unwrap();
+        assert!(pkt.is_response());
+        let svcs = services(&pkt);
+        assert_eq!(svcs.len(), 1);
+        let s = &svcs[0];
+        assert!(s.is_scanner());
+        assert!(!s.is_tls());
+        assert_eq!(s.ttl, 120);
+        assert_eq!(s.rs(), Some("eSCL"));
+        assert_eq!(s.cs(), ["color", "grayscale", "binary"]);
+        assert_eq!(s.pdl(), ["image/png", "image/jpeg", "application/pdf"]);
+        assert_eq!(s.ty(), Some("Canon CanoScan LiDE 400"));
+        assert_eq!(s.duplex_supported(), Some(false));
+        let sc = s.scanner_txt_caps().unwrap();
+        assert_eq!(sc.resource_path, "eSCL");
+        assert_eq!(sc.model.as_deref(), Some("Canon CanoScan LiDE 400"));
+        assert_eq!(s.uri(), "http://192.168.1.77:8080/eSCL");
+    }
+
+    #[test]
+    fn discovery_cache_ttl_expiry_goodbye_and_rollback() {
+        let mut cache = DiscoveryCache::new();
+        let ipp_bytes = advertise_service(
+            1,
+            IPP,
+            "Office Laser",
+            "laser.local",
+            631,
+            10,
+            Some([10, 0, 0, 20]),
+            None,
+            &[
+                ("rp", "ipp/print"),
+                ("pdl", "application/pdf,image/pwg-raster"),
+                ("Color", "T"),
+                ("Duplex", "T"),
+                ("URF", "V1.4,RS300,DM1"),
+                ("ty", "Brother HL-L2350DW"),
+            ],
+        );
+        let pkt = Packet::parse(&ipp_bytes).unwrap();
+        assert!(cache.ingest_packet(&pkt, 1_000) > 0);
+        assert_eq!(cache.printers(1_000).len(), 1);
+        assert_eq!(cache.resolve_local_host("laser.local.", 5_000), Some((Some([10, 0, 0, 20]), None)));
+
+        // Still valid at 10_999 ms, expired at 11_000 ms (10s TTL).
+        assert_eq!(cache.printers(10_999).len(), 1);
+        assert_eq!(cache.printers(11_000).len(), 0);
+        assert_eq!(cache.resolve_local_host("laser.local", 11_000), None);
+
+        // Re-add then evict with RFC 6762 goodbye (ttl=0).
+        let pkt2 = Packet::parse(&advertise_service(
+            2,
+            IPPS,
+            "Secure Laser",
+            "sec.local",
+            631,
+            60,
+            Some([10, 0, 0, 21]),
+            None,
+            &[("rp", "ipp/print"), ("ty", "Secure Printer")],
+        )).unwrap();
+        cache.ingest_packet(&pkt2, 20_000);
+        assert_eq!(cache.printers(20_500).len(), 1);
+        assert!(cache.printers(20_500)[0].service.is_tls());
+
+        let bye = Packet::parse(&advertise_service(
+            3,
+            IPPS,
+            "Secure Laser",
+            "sec.local",
+            631,
+            0,
+            Some([10, 0, 0, 21]),
+            None,
+            &[("rp", "ipp/print")],
+        )).unwrap();
+        cache.ingest_packet(&bye, 21_000);
+        assert_eq!(cache.printers(21_000).len(), 0);
+
+        // Clock rollback flushes cache cleanly.
+        cache.ingest_packet(&pkt2, 30_000);
+        assert_eq!(cache.printers(30_000).len(), 1);
+        assert_eq!(cache.printers(29_999).len(), 0);
     }
 }

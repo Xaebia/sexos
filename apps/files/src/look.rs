@@ -93,7 +93,7 @@ pub enum Cmd {
     Compress, Extract, Tags, Rate(u8), Restore, EmptyTrash, Eject, ShowHidden, SelectAll,
     Disks, Network, BatchRename, Duplicates, Usage, Compare, Reload, Undo, LockHome, Find,
     ViewAs(View), Allow, Deny, PickHere, PickCancel, Ok, Cancel, Confirm, Keep, Stop,
-    NewTab, CloseTab, ReopenTab, Split, CompressAs, OpenInTab,
+    NewTab, CloseTab, ReopenTab, Split, CompressAs, OpenInTab, Print, Scan,
 }
 
 pub struct Row<'a> {

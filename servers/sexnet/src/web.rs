@@ -11,6 +11,7 @@ pub mod clock_sync;
 
 use crate::jobs::Identity;
 use sex_net::{dns_secure, dns_wire, Address, Answers, Engine, OpenBuffers, OpenState};
+use sex_print::dnssd;
 use sex_pdx::memory_region::{QUERY_VIEW, READ, WRITE};
 use sex_pdx::web as w;
 use sex_tls::open::{ClientCache, Session, Stage};
@@ -72,6 +73,25 @@ const MAX_SECURE_RX_BYTES: usize = 16 * 1024;
 const SECURE_DNS_OWNER: Identity = Identity { pd: u32::MAX, task: 0xD15 };
 /// Internal identity owning a UDP socket used for SNTP time synchronization.
 const TIME_SOCKET_OWNER: Identity = Identity { pd: u32::MAX, task: u32::MAX };
+/// Internal identity owning a UDP socket used for `.local` mDNS queries.
+const MDNS_SOCKET_OWNER: Identity = Identity { pd: u32::MAX, task: 0x5353 };
+const MDNS_QUERY_TIMEOUT_MS: u64 = 1_500;
+const MAX_MDNS_RESOLVES: usize = 8;
+
+struct MdnsResolve {
+    waiter: Identity,
+    host: [u8; 253],
+    host_len: usize,
+    six: bool,
+    started_at: u64,
+    socket: Option<usize>,
+    done: Option<Option<Answers>>,
+}
+
+fn is_mdns_local_name(name: &[u8]) -> bool {
+    let trimmed = if name.last() == Some(&b'.') { &name[..name.len() - 1] } else { name };
+    trimmed.len() > 6 && trimmed[trimmed.len() - 6..].eq_ignore_ascii_case(b".local")
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SecurePhase { Connecting, Handshake, Exchange, Done }
@@ -391,6 +411,9 @@ pub struct Service {
     udp_got: u32,
     plain_resolves: Vec<PlainResolveSlot>,
     secure_resolves: Vec<SecureResolve>,
+    mdns_resolves: Vec<MdnsResolve>,
+    mdns_seq: u16,
+    mdns_cache: dnssd::DiscoveryCache,
     secure_dns_seq: u16,
     dns_cache: dns_cache::DnsCache,
     upstream: Option<doh_doq::UpstreamResolverState>,
@@ -460,6 +483,9 @@ impl Service {
             sockets: Vec::new(),
             plain_resolves: Vec::new(),
             secure_resolves: Vec::new(),
+            mdns_resolves: Vec::new(),
+            mdns_seq: 1,
+            mdns_cache: dnssd::DiscoveryCache::new(),
             secure_dns_seq: 1,
             dns_cache: dns_cache::DnsCache::new(),
             upstream: None,
@@ -809,6 +835,7 @@ impl Service {
     pub fn pump(&mut self, engine: &mut Engine<'static>) {
         for (i, slot) in self.slots.iter_mut().enumerate() { slot.pump(i, engine); }
         self.pump_secure_resolve(engine);
+        self.pump_mdns_resolves(engine);
         if self.attached {
             let sockets = &mut self.sockets;
             let mut take = |e: &mut Engine<'static>| -> Option<usize> {
@@ -825,6 +852,71 @@ impl Service {
             if matches!(self.time.idle(), true) { for s in self.sockets.iter_mut() { if s.is_some_and(|(o, _)| o == TIME_SOCKET_OWNER) { *s = None; } } }
         }
     }
+    fn alloc_internal_udp(&mut self, engine: &mut Engine<'static>, owner: Identity) -> Option<usize> {
+        let k = match self.sockets.iter().position(|s| s.is_none()) {
+            Some(k) => k,
+            None => {
+                if self.sockets.len() >= MAX_SOCKETS || self.sockets.try_reserve(1).is_err() {
+                    return None;
+                }
+                let k = engine.open_add_udp().ok()?;
+                self.sockets.push(None);
+                k
+            }
+        };
+        self.sockets[k] = Some((owner, 0));
+        Some(k)
+    }
+
+    fn release_mdns_socket(&mut self, engine: Option<&mut Engine<'static>>, sock_idx: Option<usize>) {
+        if let Some(k) = sock_idx {
+            if let Some(slot) = self.sockets.get_mut(k) {
+                if slot.is_some_and(|(o, _)| o == MDNS_SOCKET_OWNER) {
+                    *slot = None;
+                }
+            }
+            if let Some(e) = engine {
+                e.open_udp_close(k);
+            }
+        }
+    }
+
+    fn pump_mdns_resolves(&mut self, engine: &mut Engine<'static>) {
+        let now = sex_pdx::get_ticks();
+        let mut buf = [0u8; 2048];
+        for idx in 0..self.mdns_resolves.len() {
+            if self.mdns_resolves[idx].done.is_some() {
+                continue;
+            }
+            let Some(k) = self.mdns_resolves[idx].socket else {
+                self.mdns_resolves[idx].done = Some(None);
+                continue;
+            };
+            while let Ok(Some((_, port, n))) = engine.open_udp_receive(k, &mut buf) {
+                if port == dnssd::MDNS_PORT {
+                    if let Ok(pkt) = dnssd::Packet::parse(&buf[..n]) {
+                        self.mdns_cache.ingest_packet(&pkt, now);
+                    }
+                }
+            }
+            let host_str = core::str::from_utf8(&self.mdns_resolves[idx].host[..self.mdns_resolves[idx].host_len]).unwrap_or("");
+            let six = self.mdns_resolves[idx].six;
+            if let Some((v4, v6)) = self.mdns_cache.resolve_local_host(host_str, now) {
+                if v4.is_some() || (six && v6.is_some()) {
+                    self.mdns_resolves[idx].done = Some(Some(Answers { v4, v6: if six { v6 } else { None } }));
+                    let sock = self.mdns_resolves[idx].socket.take();
+                    self.release_mdns_socket(Some(engine), sock);
+                    continue;
+                }
+            }
+            if now.saturating_sub(self.mdns_resolves[idx].started_at) >= MDNS_QUERY_TIMEOUT_MS {
+                self.mdns_resolves[idx].done = Some(None);
+                let sock = self.mdns_resolves[idx].socket.take();
+                self.release_mdns_socket(Some(engine), sock);
+            }
+        }
+    }
+
     fn seed_and_time() -> Option<([u8; 32], u32)> {
         let plan = sex_pdx::browser_sources::PLANS[0];
         let mut seed = [0u8; 32];
@@ -856,6 +948,13 @@ impl Service {
             for qid in release_ids { self.release_plain_query_if_unused(e, qid); }
         }
         for sr in &mut self.secure_resolves { sr.waiters.retain(|w| w.pd != target); }
+        let mut drop_mdns_socks = Vec::new();
+        self.mdns_resolves.retain(|mr| {
+            let drop_it = mr.waiter.pd == target;
+            if drop_it { drop_mdns_socks.push(mr.socket); }
+            !drop_it
+        });
+        for s in drop_mdns_socks { self.release_mdns_socket(engine.as_deref_mut(), s); }
         let slots = &mut self.slots;
         self.secure_resolves.retain(|sr| {
             if sr.waiters.is_empty() && sr.phase != SecurePhase::Done {
@@ -883,6 +982,13 @@ impl Service {
             for qid in release_ids { self.release_plain_query_if_unused(e, qid); }
         }
         for sr in &mut self.secure_resolves { sr.waiters.retain(|w| *w != who); }
+        let mut drop_mdns_socks = Vec::new();
+        self.mdns_resolves.retain(|mr| {
+            let drop_it = mr.waiter == who;
+            if drop_it { drop_mdns_socks.push(mr.socket); }
+            !drop_it
+        });
+        for s in drop_mdns_socks { self.release_mdns_socket(engine.as_deref_mut(), s); }
         let slots = &mut self.slots;
         self.secure_resolves.retain(|sr| {
             if sr.waiters.is_empty() && sr.phase != SecurePhase::Done {
@@ -991,6 +1097,15 @@ impl Service {
                 let room = (value as usize).min(w::REGION_BYTES - w::ENDPOINT_BYTES);
                 let (head, body) = region.split_at_mut(w::ENDPOINT_BYTES);
                 let got = engine.open_udp_receive(k, &mut body[..room]);
+                if let Ok(Some((_, port, n))) = &got {
+                    if *port == dnssd::MDNS_PORT {
+                        if let Ok(pkt) = dnssd::Packet::parse(&body[..*n]) {
+                            if pkt.is_response() {
+                                self.mdns_cache.ingest_packet(&pkt, sex_pdx::get_ticks());
+                            }
+                        }
+                    }
+                }
                 if !matches!(got, Ok(None)) {
                     self.udp_got = self.udp_got.saturating_add(1);
                     if self.udp_got <= 24 || self.udp_got.is_power_of_two() { sex_pdx::serial_record!("[sexnet.udp.receive] n={} socket={} result={:?}", self.udp_got, k, got.map(|g| g.map(|(a, p, n)| (a, p, n)))); }
@@ -1082,6 +1197,58 @@ impl Service {
                     // Test builds only: a name that makes the service fall over, to show it comes back.
                     if option_env!("SEXOS_NET_CRASH_PROBE").is_some() && &name[..len] == b"crash.invalid" { sex_pdx::serial_record!("[sexnet.crash.probe]"); unsafe { core::ptr::write_volatile(8 as *mut u8, 1) }; }
                     let six = kind == w::RESOLVE_ALL && engine.open_global6().is_some();
+                    // `.local` hostnames resolve via the mDNS cache / multicast responder.
+                    if is_mdns_local_name(&name[..len]) {
+                        let Ok(host_str) = core::str::from_utf8(&name[..len]) else { return w::reply(seq, w::INVALID, 0) };
+                        if let Some((v4, v6)) = self.mdns_cache.resolve_local_host(host_str, now) {
+                            let found = Answers { v4, v6: if six { v6 } else { None } };
+                            if kind == w::RESOLVE_ALL {
+                                let mut n = 0;
+                                for a in engine.open_answer_order(found) { put(&mut region[n * w::ADDRESS_BYTES..], a); n += 1; }
+                                if n > 0 { return w::reply(seq, w::OK, n as u32); }
+                            } else if let Some(a) = found.v4 {
+                                region[..4].copy_from_slice(&a);
+                                return w::reply(seq, w::OK, 0);
+                            }
+                        }
+                        if !engine.open_ready() {
+                            return w::reply(seq, w::NO_NAME, 0);
+                        }
+                        if let Some(pos) = self.mdns_resolves.iter().position(|mr| mr.waiter == who) {
+                            let sock = self.mdns_resolves.swap_remove(pos).socket;
+                            self.release_mdns_socket(Some(engine), sock);
+                        }
+                        if self.mdns_resolves.len() >= MAX_MDNS_RESOLVES {
+                            return w::reply(seq, w::BUSY, 0);
+                        }
+                        let Some(k) = self.alloc_internal_udp(engine, MDNS_SOCKET_OWNER) else {
+                            return w::reply(seq, w::BUSY, 0);
+                        };
+                        if engine.open_udp_bind(k, 0).is_err() {
+                            self.release_mdns_socket(Some(engine), Some(k));
+                            return w::reply(seq, w::FAILED, 0);
+                        }
+                        self.mdns_seq = self.mdns_seq.wrapping_add(1).max(1);
+                        let pkt = if six {
+                            dnssd::query(self.mdns_seq, &[(host_str, dnssd::rtype::A), (host_str, dnssd::rtype::AAAA)], true)
+                        } else {
+                            dnssd::query(self.mdns_seq, &[(host_str, dnssd::rtype::A)], true)
+                        };
+                        if !matches!(engine.open_udp_send(k, Address::V4(dnssd::MDNS_V4), dnssd::MDNS_PORT, &pkt), Ok(true)) {
+                            self.release_mdns_socket(Some(engine), Some(k));
+                            return w::reply(seq, w::NO_NAME, 0);
+                        }
+                        self.mdns_resolves.push(MdnsResolve {
+                            waiter: who,
+                            host: name,
+                            host_len: len,
+                            six,
+                            started_at: now,
+                            socket: Some(k),
+                            done: None,
+                        });
+                        return w::reply(seq, w::WAIT, 0);
+                    }
                     // Check fast L1 cache and shared engine cache first.
                     if let Some(l1) = self.dns_cache.lookup(&name[..len], six, now)
                         .filter(|a| six || a.v4.is_some() || a.v6.is_none())
@@ -1114,6 +1281,13 @@ impl Service {
                         self.release_plain_query_if_unused(engine, qid);
                     }
                     for sr in &mut self.secure_resolves { sr.waiters.retain(|w| *w != who); }
+                    let mut drop_mdns_socks = Vec::new();
+                    self.mdns_resolves.retain(|mr| {
+                        let drop_it = mr.waiter == who;
+                        if drop_it { drop_mdns_socks.push(mr.socket); }
+                        !drop_it
+                    });
+                    for s in drop_mdns_socks { self.release_mdns_socket(Some(engine), s); }
                     let slots = &mut self.slots;
                     self.secure_resolves.retain(|sr| {
                         if sr.waiters.is_empty() && sr.phase != SecurePhase::Done {
@@ -1168,6 +1342,28 @@ impl Service {
                 }
 
                 // Poll completion (value == 0).
+                if let Some(pos) = self.mdns_resolves.iter().position(|mr| mr.waiter == who) {
+                    self.pump_mdns_resolves(engine);
+                    let Some(done) = self.mdns_resolves[pos].done else {
+                        return w::reply(seq, w::WAIT, 0);
+                    };
+                    self.mdns_resolves.swap_remove(pos);
+                    return match done {
+                        Some(found) => {
+                            if kind == w::RESOLVE_ALL {
+                                let mut n = 0;
+                                for a in engine.open_answer_order(found) { put(&mut region[n * w::ADDRESS_BYTES..], a); n += 1; }
+                                if n > 0 { w::reply(seq, w::OK, n as u32) } else { w::reply(seq, w::NO_NAME, 0) }
+                            } else {
+                                match found.v4 {
+                                    Some(a) => { region[..4].copy_from_slice(&a); w::reply(seq, w::OK, 0) }
+                                    None => w::reply(seq, w::NO_NAME, 0),
+                                }
+                            }
+                        }
+                        None => w::reply(seq, w::NO_NAME, 0),
+                    };
+                }
                 if let Some(idx) = self.secure_resolves.iter().position(|sr| sr.waiters.contains(&who)) {
                     if self.secure_resolves[idx].phase != SecurePhase::Done {
                         return w::reply(seq, w::WAIT, 0);
@@ -1986,5 +2182,52 @@ mod tests {
         assert!(st.failover_order(until).contains(&0));
         st.record_success(0, 5_000);
         assert_eq!(st.select_upstream(until + 1), Some(0));
+    }
+
+    #[test]
+    fn mdns_discovery_cache_ttl_and_local_resolve() {
+        let (mut svc, mut engine, mut now) = new_engine_with_lease();
+        sex_pdx::set_ticks(now);
+        let c1 = Identity { pd: 12, task: 1 };
+
+        // Ingest an IPP printer advertisement via mDNS cache and resolve its `.local` name.
+        let pkt_bytes = dnssd::advertise_service(
+            0x4e64,
+            dnssd::IPP,
+            "Hallway Printer",
+            "hallway.local",
+            631,
+            5,
+            Some([192, 168, 1, 55]),
+            None,
+            &[("rp", "ipp/print"), ("pdl", "application/pdf,image/pwg-raster"), ("Color", "T"), ("Duplex", "T")],
+        );
+        let pkt = dnssd::Packet::parse(&pkt_bytes).unwrap();
+        svc.mdns_cache.ingest_packet(&pkt, now);
+        assert_eq!(svc.mdns_cache.printers(now).len(), 1);
+
+        let r1 = w::provider_slot(0);
+        let write_host = |slot: u64, host: &[u8]| -> u64 {
+            let v = sex_pdx::memory_region_view(slot, 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE).unwrap();
+            let buf = unsafe { core::slice::from_raw_parts_mut(v.virtual_address as *mut u8, w::REGION_BYTES) };
+            buf[..host.len()].copy_from_slice(host);
+            host.len() as u64
+        };
+        let len = write_host(r1, b"hallway.local");
+        assert_eq!(w::decode_reply(svc.handle(c1, w::request(1, w::RESOLVE), len, Some(&mut engine))), Some((1, w::OK, 0)));
+        let v = sex_pdx::memory_region_view(r1, 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE).unwrap();
+        let buf = unsafe { core::slice::from_raw_parts(v.virtual_address as *const u8, w::REGION_BYTES) };
+        assert_eq!(&buf[..4], &[192, 168, 1, 55]);
+
+        // After 5s TTL expires, cached entry and `.local` resolution expire cleanly.
+        now += 5_000;
+        sex_pdx::set_ticks(now);
+        assert_eq!(svc.mdns_cache.printers(now).len(), 0);
+        let len2 = write_host(r1, b"hallway.local");
+        // Starts an async multicast mDNS lookup (WAIT) since cache expired.
+        assert_eq!(w::decode_reply(svc.handle(c1, w::request(2, w::RESOLVE), len2, Some(&mut engine))), Some((2, w::WAIT, 0)));
+        assert_eq!(svc.mdns_resolves.len(), 1);
+        svc.retire(c1, Some(&mut engine));
+        assert_eq!(svc.mdns_resolves.len(), 0);
     }
 }

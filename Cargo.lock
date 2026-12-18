@@ -3167,6 +3167,7 @@ dependencies = [
  "sex-icons",
  "sex-image",
  "sex-pdx",
+ "sex-print",
  "sex-ssh",
  "sex-theme",
  "sex-volumes",
@@ -6807,6 +6808,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 name = "loom-core"
 version = "0.1.0"
 dependencies = [
+ "sex-print",
  "sha2 0.10.9",
 ]
 
@@ -8006,6 +8008,7 @@ dependencies = [
  "sex-font",
  "sex-image",
  "sex-office",
+ "sex-print",
  "sex-std",
  "sex-theme",
  "sha2 0.10.9",
@@ -10970,6 +10973,7 @@ dependencies = [
  "sex-net",
  "sex-ntp",
  "sex-pdx",
+ "sex-print",
  "sex-rt",
  "sex-tls",
  "sex-wifi",

@@ -5,26 +5,30 @@
 //! ```text
 //! run +net needle discover [HOST[:PORT]]        DNS-SD browse (unicast to HOST, else mDNS multicast)
 //! run +net needle printers [URI...]             what each printer can do (saved list if none given)
-//! run +net needle print URI FILE|--test-page [--format MIME] [--copies N] [--sides KW] [--color] [--media NAME]
+//! run +net needle print URI FILE|--test-page [--format MIME] [--copies N] [--sides KW] [--color] [--media NAME] [--dpi N] [--pages SPEC] [--create-job]
 //! run +net needle jobs URI                      the printer's jobs
 //! run +net needle cancel URI JOB-ID
-//! run +net needle scan ESCL-URL OUT.png|.jpg|.pdf|.pgm [--color] [--dpi N]
+//! run +net needle scan ESCL-URL [OUT.png|.jpg|.pdf|.pgm] [--source platen|adf|auto] [--duplex] [--color] [--dpi N] [--format png|jpeg|pdf]
 //! ```
 //! Lines starting `[needle.` go to the serial record too, for gates.
 use sex_print::caps::{self, PrinterCaps};
-use sex_print::dnssd::{self, Packet, Service};
-use sex_print::escl::{self, Capabilities, ScanSettings};
+use sex_print::dnssd::{self, DiscoveryCache, Packet, Service};
+use sex_print::escl::{self, Capabilities, InputSourcePref, ScanSettings};
 use sex_print::ipp::{self, Client, JobOptions, Message};
-use sex_print::raster::{self, Color, Page, PwgOptions};
+use sex_print::job::{self, DocumentInput, PrintRequest};
+use sex_print::raster::{Color, Page};
+use sex_print::spool_queue::{parse_page_ranges, ColorMode, DuplexMode, PageRange};
 use sex_print::{http, pdf, url::Url};
 use std::io::{Read, Write};
 use std::net::{TcpStream, UdpSocket};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "hermit")]
 use sex_std as _;
 
 const SAVED: &str = "printers";
+const SAVED_SCANNERS: &str = "scanners";
 
 fn rec(line: &str) {
     println!("{line}");
@@ -36,8 +40,10 @@ fn fail(what: &str) -> ! {
     std::process::exit(1)
 }
 fn usage() -> ! {
-    println!("usage: needle discover [HOST[:PORT]] | printers [URI...] | print URI FILE|--test-page [--format MIME] [--copies N] [--sides KW] [--color] [--media NAME]");
-    println!("       needle jobs URI | cancel URI JOB-ID | scan ESCL-URL OUT.png|.jpg|.pdf|.pgm [--color] [--dpi N]");
+    println!("usage: needle discover [HOST[:PORT]] | printers [URI...]");
+    println!("       needle print URI FILE|--test-page [--format MIME] [--copies N] [--sides KW] [--color] [--media NAME] [--dpi N] [--pages SPEC] [--create-job]");
+    println!("       needle jobs URI | cancel URI JOB-ID");
+    println!("       needle scan ESCL-URL [OUT.png|.jpg|.pdf|.pgm] [--source platen|adf|auto] [--duplex] [--color] [--dpi N] [--format png|jpeg|pdf]");
     std::process::exit(2)
 }
 
@@ -89,7 +95,8 @@ fn discover(target: Option<&str>) {
         Some(t) => format!("{t}:{}", dnssd::MDNS_PORT),
         None => format!("{}.{}.{}.{}:{}", 224, 0, 0, 251, dnssd::MDNS_PORT),
     };
-    let mut found: Vec<Service> = Vec::new();
+    let start = Instant::now();
+    let mut cache = DiscoveryCache::new();
     let mut buf = vec![0u8; 9000];
     let mut sent_ok = false;
     // A few sends: the first datagram may be lost while the route is learned.
@@ -100,15 +107,16 @@ fn discover(target: Option<&str>) {
             let Ok((n, _)) = sock.recv_from(&mut buf) else { continue };
             let Ok(p) = Packet::parse(&buf[..n]) else { continue };
             if !p.is_response() { continue; }
-            for s in dnssd::services(&p) {
-                if !found.iter().any(|f| f.instance.eq_ignore_ascii_case(&s.instance)) { found.push(s); }
-            }
+            cache.ingest_packet(&p, start.elapsed().as_millis() as u64);
         }
-        if !found.is_empty() { break; }
+        let now_ms = start.elapsed().as_millis() as u64;
+        if !cache.services(now_ms).is_empty() { break; }
     }
     if !sent_ok {
         fail(if target.is_none() { "mDNS multicast is not available here; give the host to ask: needle discover HOST" } else { "could not send the query" });
     }
+    let now_ms = start.elapsed().as_millis() as u64;
+    let mut found: Vec<Service> = cache.services(now_ms).into_iter().map(|c| c.service.clone()).collect();
     // Instances whose SRV/TXT weren't in the answer: ask for them.
     for s in found.iter_mut().filter(|s| s.port == 0) {
         let q = dnssd::query(1, &[(s.instance.as_str(), dnssd::rtype::SRV), (s.instance.as_str(), dnssd::rtype::TXT)], true);
@@ -121,6 +129,7 @@ fn discover(target: Option<&str>) {
         }
     }
     let mut saved = String::new();
+    let mut saved_scanners = String::new();
     for s in &found {
         // Without an address record the host name is used; .local names need mDNS, so
         // fall back to the host that answered.
@@ -134,11 +143,17 @@ fn discover(target: Option<&str>) {
             line.push_str(&format!(" formats={} color={} duplex={}", s.txt("pdl").unwrap_or("?"), s.txt("Color").unwrap_or("?"), s.txt("Duplex").unwrap_or("?")));
             if let Some(u) = s.txt("URF") { line.push_str(&format!(" urf={u}")); }
             if !s.uri().starts_with("ipps") { saved.push_str(&format!("{}\n", s.uri())); }
+        } else if s.is_scanner() {
+            if let Some(rs) = s.rs() { line.push_str(&format!(" rs={rs}")); }
+            if let Some(cs) = s.txt("cs") { line.push_str(&format!(" cs={cs}")); }
+            if let Some(ty) = s.ty() { line.push_str(&format!(" ty={}", ty.replace(' ', "_"))); }
+            if !s.uri().starts_with("https") { saved_scanners.push_str(&format!("{}\n", s.uri())); }
         }
         if let Some(u) = s.txt("UUID").or(s.txt("uuid")) { line.push_str(&format!(" uuid={u}")); }
         rec(&line);
     }
     if !saved.is_empty() { let _ = std::fs::write(SAVED, &saved); }
+    if !saved_scanners.is_empty() { let _ = std::fs::write(SAVED_SCANNERS, &saved_scanners); }
     rec(&format!("[needle.discover] found={}", found.len()));
 }
 
@@ -209,30 +224,6 @@ fn text_pages(text: &str, media: &str, dpi: u32) -> Vec<Page> {
     pages
 }
 
-/// A picture fitted (aspect kept, centred) inside half-inch margins.
-fn image_page(width: usize, height: usize, argb: &dyn Fn(usize, usize) -> u32, media: &str, dpi: u32, color: Color) -> Page {
-    let mut p = Page::for_media(media, dpi, color).unwrap_or_else(|| Page::for_media("iso_a4_210x297mm", dpi, color).unwrap());
-    let margin = (dpi / 2) as usize;
-    let (aw, ah) = ((p.width as usize).saturating_sub(2 * margin).max(1), (p.height as usize).saturating_sub(2 * margin).max(1));
-    // Scale = min(aw/width, ah/height), as a fraction num/den.
-    let (num, den) = if aw * height <= ah * width { (aw, width) } else { (ah, height) };
-    let (w, h) = ((width * num / den).max(1), (height * num / den).max(1));
-    let (x0, y0) = (margin + (aw - w.min(aw)) / 2, margin + (ah - h.min(ah)) / 2);
-    let bpp = color.bytes_per_pixel();
-    for y in 0..h.min(ah) {
-        for x in 0..w.min(aw) {
-            let v = argb(x * den / num, y * den / num);
-            let (r, g, b) = ((v >> 16) as u8, (v >> 8) as u8, v as u8);
-            let at = ((y0 + y) * p.width as usize + x0 + x) * bpp;
-            match color {
-                Color::Gray8 => p.pixels[at] = ((r as u32 * 77 + g as u32 * 150 + b as u32 * 29) >> 8) as u8,
-                Color::Rgb8 => p.pixels[at..at + 3].copy_from_slice(&[r, g, b]),
-            }
-        }
-    }
-    p
-}
-
 /// A binary PGM (P5) or PPM (P6), 8-bit, as width, height, ARGB.
 fn read_pnm(b: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
     let kind = b.get(..2)?;
@@ -255,90 +246,157 @@ fn read_pnm(b: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
 
 const TEST_PAGE: &str = "Needle test page\n\nPrinted from SexOS without a driver: IPP Everywhere, PWG raster.\n\nThe quick brown fox jumps over the lazy dog. 0123456789\n";
 
-fn print(args: &[String]) {
-    let (mut uri, mut file, mut format, mut copies, mut sides, mut color, mut media) = (None, None, None, None, None, false, None);
+#[derive(Debug, Default)]
+struct PrintCliArgs {
+    uri: String,
+    file: String,
+    format: Option<String>,
+    copies: u16,
+    sides: Option<String>,
+    color: bool,
+    media: Option<String>,
+    dpi: Option<u32>,
+    pages: Option<Vec<PageRange>>,
+    create_job: bool,
+}
+
+fn parse_print_args(args: &[String]) -> Result<PrintCliArgs, String> {
+    let mut uri: Option<String> = None;
+    let mut file: Option<String> = None;
+    let mut format: Option<String> = None;
+    let mut copies: u16 = 1;
+    let mut sides: Option<String> = None;
+    let mut color = false;
+    let mut media: Option<String> = None;
+    let mut dpi: Option<u32> = None;
+    let mut pages: Option<Vec<PageRange>> = None;
+    let mut create_job = false;
+
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--format" => format = it.next().cloned(),
-            "--copies" => copies = it.next().and_then(|n| n.parse::<i32>().ok()),
-            "--sides" => sides = it.next().cloned(),
-            "--media" => media = it.next().cloned(),
+            "--format" => format = Some(it.next().cloned().ok_or("missing --format value")?),
+            "--copies" => {
+                let raw = it.next().ok_or("missing --copies value")?;
+                let c = raw.parse::<u16>().map_err(|_| format!("invalid --copies: {raw}"))?;
+                if c == 0 { return Err("copies must be at least 1".into()); }
+                copies = c;
+            }
+            "--sides" => sides = Some(it.next().cloned().ok_or("missing --sides value")?),
+            "--media" => media = Some(it.next().cloned().ok_or("missing --media value")?),
+            "--dpi" => {
+                let raw = it.next().ok_or("missing --dpi value")?;
+                dpi = Some(raw.parse::<u32>().map_err(|_| format!("invalid --dpi: {raw}"))?);
+            }
+            "--pages" => {
+                let raw = it.next().ok_or("missing --pages value")?;
+                pages = Some(parse_page_ranges(raw).map_err(|_| format!("invalid --pages: {raw}"))?);
+            }
             "--color" => color = true,
+            "--create-job" => create_job = true,
             _ if uri.is_none() => uri = Some(a.clone()),
             _ if file.is_none() => file = Some(a.clone()),
-            _ => usage(),
+            _ => return Err(format!("unexpected argument: {a}")),
         }
     }
-    let (Some(uri), Some(file)) = (uri, file) else { usage() };
-    let url = printer_url(&uri);
-    let mut client = Client::new(&uri, "needle");
+    let (Some(uri), Some(file)) = (uri, file) else {
+        return Err("missing URI or FILE".into());
+    };
+    Ok(PrintCliArgs { uri, file, format, copies, sides, color, media, dpi, pages, create_job })
+}
+
+fn duplex_from_keyword(kw: Option<&str>) -> DuplexMode {
+    match kw {
+        Some("two-sided-long-edge") => DuplexMode::TwoSidedLongEdge,
+        Some("two-sided-short-edge") => DuplexMode::TwoSidedShortEdge,
+        _ => DuplexMode::OneSided,
+    }
+}
+
+fn print(args: &[String]) {
+    let parsed = parse_print_args(args).unwrap_or_else(|e| {
+        eprintln!("needle print: {e}");
+        usage()
+    });
+    let url = printer_url(&parsed.uri);
+    let mut client = Client::new(&parsed.uri, "needle");
     let c = get_caps(&url, &mut client);
-    let media = media.unwrap_or_else(|| c.media_choice().to_string());
-    let (name, bytes) = if file == "--test-page" {
+    let media = parsed.media.clone().unwrap_or_else(|| c.media_choice().to_string());
+    let (name, bytes) = if parsed.file == "--test-page" {
         ("Needle test page".to_string(), TEST_PAGE.as_bytes().to_vec())
     } else {
-        (file.rsplit('/').next().unwrap_or(&file).to_string(), std::fs::read(&file).unwrap_or_else(|e| fail(&format!("can't read {file}: {e}"))))
+        (parsed.file.rsplit('/').next().unwrap_or(&parsed.file).to_string(), std::fs::read(&parsed.file).unwrap_or_else(|e| fail(&format!("can't read {}: {e}", parsed.file))))
     };
-    let duplex = sides.as_deref().is_some_and(|s| s.starts_with("two-sided"));
-    let raster_color = color && c.raster_color();
-    let pcolor = if raster_color { Color::Rgb8 } else { Color::Gray8 };
-    let encode_raster = |pages: Vec<Page>, fmt: &str| -> Vec<u8> {
-        if fmt == "image/urf" { raster::urf_document(&pages, duplex, 0) } else {
-            raster::pwg_document(&pages, &PwgOptions { media: media.clone(), duplex, tumble: sides.as_deref() == Some("two-sided-short-edge"), quality: 0 })
-        }
-    };
-    let dpi = c.raster_dpi();
-    let (fmt, doc, pages): (String, Vec<u8>, usize) = if let Some(f) = format {
-        (f, bytes, 0)
+
+    let dpi = c.raster_dpi_for(parsed.dpi);
+    let mut req = PrintRequest::new(name);
+    req.copies = parsed.copies;
+    req.duplex = duplex_from_keyword(parsed.sides.as_deref());
+    req.color = if parsed.color { ColorMode::Color } else { ColorMode::Monochrome };
+    req.media = Some(media.clone());
+    req.target_dpi = Some(dpi);
+    req.page_ranges = parsed.pages.clone();
+    req.prefer_create_job = parsed.create_job;
+
+    let plan = if let Some(ref f) = parsed.format {
+        job::negotiate_and_build(&c, DocumentInput::Raw { mime: f, bytes: &bytes }, &req)
     } else if pdf::is_pdf(&bytes) {
-        let f = ["application/pdf", "application/octet-stream"].into_iter().find(|f| c.supports(f))
-            .unwrap_or_else(|| fail("this printer takes no PDF; rendering PDF to raster needs Vellum's renderer (follow-up)"));
-        (f.into(), bytes, 0)
+        job::negotiate_and_build(&c, DocumentInput::Pdf(&bytes), &req)
     } else if let Some(kind) = sex_image::sniff(&bytes) {
         if kind == sex_image::Format::Jpeg && c.supports("image/jpeg") {
-            ("image/jpeg".into(), bytes, 1)
+            job::negotiate_and_build(&c, DocumentInput::Jpeg(&bytes), &req)
         } else {
-            let rf = c.raster_format().unwrap_or_else(|| fail("this printer takes no raster pages for pictures"));
             let img = sex_image::decode(&bytes, &sex_image::Limits::PHOTO).unwrap_or_else(|e| fail(&format!("picture: {e:?}")));
-            let page = image_page(img.width, img.height, &|x, y| img.pixels[y * img.width + x], &media, dpi, pcolor);
-            (rf.into(), encode_raster(vec![page], rf), 1)
+            job::negotiate_and_build(&c, DocumentInput::ArgbImage { width: img.width as u32, height: img.height as u32, pixels: &img.pixels }, &req)
         }
     } else if let Some((w, h, px)) = read_pnm(&bytes) {
-        let rf = c.raster_format().unwrap_or_else(|| fail("this printer takes no raster pages for pictures"));
-        let page = image_page(w, h, &|x, y| px[y * w + x], &media, dpi, pcolor);
-        (rf.into(), encode_raster(vec![page], rf), 1)
+        job::negotiate_and_build(&c, DocumentInput::ArgbImage { width: w as u32, height: h as u32, pixels: &px }, &req)
     } else {
         let text = String::from_utf8_lossy(&bytes);
-        if let Some(rf) = c.raster_format() {
+        if c.raster_format().is_some() {
             let pages = text_pages(&text, &media, dpi);
-            let n = pages.len();
-            (rf.into(), encode_raster(pages, rf), n)
-        } else if c.supports("application/pdf") {
-            ("application/pdf".into(), pdf::text_to_pdf(&text, &media), 0)
-        } else if c.supports("text/plain") {
-            ("text/plain".into(), bytes, 0)
+            job::negotiate_and_build(&c, DocumentInput::RasterPages(pages), &req)
         } else {
-            ("application/octet-stream".into(), bytes, 0)
+            job::negotiate_and_build(&c, DocumentInput::PlainText(&text), &req)
         }
-    };
-    let o = JobOptions {
-        job_name: name, format: fmt.clone(), copies, sides,
-        color_mode: if color { Some("color".into()) } else if c.color_modes.iter().any(|m| m == "monochrome") { Some("monochrome".into()) } else { None },
-        media: Some(media.clone()), resolution: None,
-    };
-    if c.operations.is_empty() || c.operations.contains(&(ipp::op::VALIDATE_JOB as i32)) {
+    }
+    .unwrap_or_else(|e| fail(&format!("{e}")));
+
+    let mut o: JobOptions = plan.job_options.clone();
+    if parsed.format.is_some() {
+        o.format = parsed.format.unwrap();
+    }
+    // Preserve literal explicit --sides when printer didn't advertise sides list.
+    if parsed.sides.is_some() && c.sides.is_empty() {
+        o.sides = parsed.sides;
+    }
+
+    if c.supports_validate_job() {
         match ipp_call(&url, &client.validate_job(&o)) {
             Ok(m) if !m.is_success() => fail(&format!("printer refused the job: {} {}", ipp::status::name(m.code), ipp::status_message(&m).unwrap_or(""))),
             Err(e) => fail(&e),
             Ok(_) => {}
         }
     }
-    let size = doc.len();
-    let m = ipp_call(&url, &client.print_job(&o, doc)).unwrap_or_else(|e| fail(&e));
-    if !m.is_success() { fail(&format!("Print-Job: {} {}", ipp::status::name(m.code), ipp::status_message(&m).unwrap_or(""))); }
+
+    let fmt = o.format.clone();
+    let size = plan.document.len();
+    let pages = plan.page_count;
+    let m = if plan.use_create_job {
+        let cj = ipp_call(&url, &client.create_job(&o)).unwrap_or_else(|e| fail(&e));
+        if !cj.is_success() { fail(&format!("Create-Job: {} {}", ipp::status::name(cj.code), ipp::status_message(&cj).unwrap_or(""))); }
+        let created = ipp::jobs(&cj).into_iter().next().unwrap_or_else(|| fail("Create-Job gave no job id"));
+        let sd = ipp_call(&url, &client.send_document(created.id, &fmt, true, plan.document)).unwrap_or_else(|e| fail(&e));
+        if !sd.is_success() { fail(&format!("Send-Document: {} {}", ipp::status::name(sd.code), ipp::status_message(&sd).unwrap_or(""))); }
+        sd
+    } else {
+        let pj = ipp_call(&url, &client.print_job(&o, plan.document)).unwrap_or_else(|e| fail(&e));
+        if !pj.is_success() { fail(&format!("Print-Job: {} {}", ipp::status::name(pj.code), ipp::status_message(&pj).unwrap_or(""))); }
+        pj
+    };
+
     let mut job = ipp::jobs(&m).into_iter().next().unwrap_or_else(|| fail("the printer gave no job id"));
-    rec(&format!("[needle.sent] id={} format={fmt} bytes={size} pages={pages} media={media} dpi={dpi}", job.id));
+    rec(&format!("[needle.sent] id={} format={fmt} bytes={size} pages={pages} media={} dpi={}", job.id, plan.media, plan.dpi));
     let until = Instant::now() + Duration::from_secs(120);
     while !job.finished() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(500));
@@ -371,27 +429,99 @@ fn cancel(uri: &str, id: &str) {
 
 // --- scan -------------------------------------------------------------------------
 
-fn scan(args: &[String]) {
-    let (mut root, mut out, mut color, mut dpi) = (None, None, false, 150u32);
+#[derive(Debug, Default)]
+struct ScanCliArgs {
+    root: String,
+    out: Option<String>,
+    source: InputSourcePref,
+    duplex: bool,
+    color: bool,
+    dpi: u32,
+    format: Option<String>,
+}
+
+fn parse_scan_args(args: &[String]) -> Result<ScanCliArgs, String> {
+    let mut root: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut source = InputSourcePref::Auto;
+    let mut duplex = false;
+    let mut color = false;
+    let mut dpi = 150u32;
+    let mut format: Option<String> = None;
+
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--color" => color = true,
-            "--dpi" => dpi = it.next().and_then(|n| n.parse().ok()).unwrap_or_else(|| usage()),
+            "--duplex" => duplex = true,
+            "--dpi" => {
+                let raw = it.next().ok_or("missing --dpi value")?;
+                dpi = raw.parse::<u32>().map_err(|_| format!("invalid --dpi: {raw}"))?;
+            }
+            "--source" => {
+                let raw = it.next().ok_or("missing --source value")?;
+                source = match raw.to_ascii_lowercase().as_str() {
+                    "platen" | "flatbed" => InputSourcePref::Platen,
+                    "adf" | "feeder" => InputSourcePref::Feeder,
+                    "auto" => InputSourcePref::Auto,
+                    _ => return Err(format!("invalid --source: {raw}")),
+                };
+            }
+            "--format" => {
+                let raw = it.next().ok_or("missing --format value")?;
+                format = Some(raw.to_ascii_lowercase());
+            }
             _ if root.is_none() => root = Some(a.clone()),
             _ if out.is_none() => out = Some(a.clone()),
-            _ => usage(),
+            _ => return Err(format!("unexpected argument: {a}")),
         }
     }
-    let (Some(root), Some(out)) = (root, out) else { usage() };
-    let base = Url::parse(&root).unwrap_or_else(|| fail(&format!("not a scanner address: {root}")));
+    let Some(root) = root else { return Err("missing scanner URL".into()); };
+    Ok(ScanCliArgs { root, out, source, duplex, color, dpi, format })
+}
+
+fn default_scan_out_path(ext: &str) -> String {
+    let base_dir = if Path::new("/pictures").is_dir() {
+        "/pictures/Scans"
+    } else {
+        "Pictures/Scans"
+    };
+    for idx in 1..=9999 {
+        let candidate = format!("{base_dir}/scan-{idx:03}.{ext}");
+        if !Path::new(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("{base_dir}/scan.{ext}")
+}
+
+fn scan(args: &[String]) {
+    let parsed = parse_scan_args(args).unwrap_or_else(|e| {
+        eprintln!("needle scan: {e}");
+        usage()
+    });
+    let base = Url::parse(&parsed.root).unwrap_or_else(|| fail(&format!("not a scanner address: {}", parsed.root)));
+    let out = parsed.out.unwrap_or_else(|| {
+        let ext = match parsed.format.as_deref() {
+            Some("jpg" | "jpeg" | "image/jpeg") => "jpg",
+            Some("pdf" | "application/pdf") => "pdf",
+            _ => "png",
+        };
+        default_scan_out_path(ext)
+    });
     let ext = out.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    let want = match ext.as_str() { "jpg" | "jpeg" => "image/jpeg", "pdf" => "application/pdf", _ => "image/png" };
+    let want = match parsed.format.as_deref() {
+        Some("jpg" | "jpeg" | "image/jpeg") => "image/jpeg",
+        Some("pdf" | "application/pdf") => "application/pdf",
+        Some("png" | "image/png") => "image/png",
+        _ => match ext.as_str() { "jpg" | "jpeg" => "image/jpeg", "pdf" => "application/pdf", _ => "image/png" },
+    };
     let at = |path: String| Url { path, ..base.clone() };
     let r = fetch(&at(escl::capabilities_path(&base.path)), "GET", None, b"").unwrap_or_else(|e| fail(&e));
     if r.status != 200 { fail(&format!("ScannerCapabilities: HTTP {}", r.status)); }
     let caps = Capabilities::parse(&String::from_utf8_lossy(&r.body)).unwrap_or_else(|_| fail("ScannerCapabilities is not readable XML"));
-    let s = ScanSettings::choose(&caps, want, !color, dpi).unwrap_or_else(|| fail("the scanner offers no input"));
+    let s = ScanSettings::choose_with(&caps, parsed.source, parsed.duplex, want, !parsed.color, parsed.dpi)
+        .unwrap_or_else(|e| fail(&format!("the scanner offers no matching input ({e:?})")));
     println!("Scanning on {} ({}, {} dpi, {})", caps.make_and_model, s.input_source, s.resolution, s.format);
     let r = fetch(&at(escl::jobs_path(&base.path)), "POST", Some("text/xml"), s.to_xml().as_bytes()).unwrap_or_else(|e| fail(&e));
     if r.status != 201 && r.status != 200 { fail(&format!("ScanJobs: HTTP {}", r.status)); }
@@ -401,15 +531,25 @@ fn scan(args: &[String]) {
     loop {
         let r = fetch(&Url { path: escl::next_document_path(&job.path), ..job.clone() }, "GET", None, b"").unwrap_or_else(|e| fail(&e));
         match r.status {
-            200 => pages.push((r.header("content-type").unwrap_or(&s.format).to_string(), r.body)),
+            200 => {
+                let ctype = r.header("content-type").unwrap_or(&s.format).to_string();
+                if !escl::is_valid_image_or_pdf(&ctype, &r.body) {
+                    let _ = fetch(&Url { path: escl::delete_job_path(&job.path), ..job.clone() }, "DELETE", None, b"");
+                    fail(&format!("scanned document failed {ctype} payload validation"));
+                }
+                pages.push((ctype, r.body));
+            }
             404 | 410 => break,
             503 if busy < 60 => { busy += 1; std::thread::sleep(Duration::from_millis(500)); continue; }
             other => fail(&format!("NextDocument: HTTP {other}")),
         }
         if s.input_source == "Platen" || pages.len() >= 500 { break; }
     }
-    let _ = fetch(&job, "DELETE", None, b"");
+    let _ = fetch(&Url { path: escl::delete_job_path(&job.path), ..job.clone() }, "DELETE", None, b"");
     if pages.is_empty() { fail("the scanner returned no pages"); }
+    if let Some(parent) = Path::new(&out).parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let mut total = 0;
     for (i, (_ctype, data)) in pages.iter().enumerate() {
         let name = if i == 0 { out.clone() } else { match out.rsplit_once('.') { Some((b, e)) => format!("{b}-{}.{e}", i + 1), None => format!("{out}-{}", i + 1) } };
@@ -442,4 +582,45 @@ fn main() {
         _ => usage(),
     }
     let _ = std::io::stdout().flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_print_and_scan_argument_parsing() {
+        let args: Vec<String> = [
+            "ipp://10.0.2.2:631/ipp/print",
+            "report.pdf",
+            "--copies", "3",
+            "--sides", "two-sided-long-edge",
+            "--color",
+            "--dpi", "300",
+            "--pages", "1-2,5",
+            "--create-job",
+        ].iter().map(|s| s.to_string()).collect();
+        let p = parse_print_args(&args).unwrap();
+        assert_eq!(p.copies, 3);
+        assert!(p.color);
+        assert!(p.create_job);
+        assert_eq!(p.dpi, Some(300));
+        assert_eq!(p.pages.as_ref().unwrap().len(), 2);
+
+        let sargs: Vec<String> = [
+            "http://10.0.2.2:8080/eSCL",
+            "--source", "adf",
+            "--duplex",
+            "--color",
+            "--dpi", "600",
+            "--format", "jpeg",
+        ].iter().map(|s| s.to_string()).collect();
+        let s = parse_scan_args(&sargs).unwrap();
+        assert_eq!(s.source, InputSourcePref::Feeder);
+        assert!(s.duplex);
+        assert!(s.color);
+        assert_eq!(s.dpi, 600);
+        assert_eq!(s.format.as_deref(), Some("jpeg"));
+        assert!(s.out.is_none());
+    }
 }
