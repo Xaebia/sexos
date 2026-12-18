@@ -1204,4 +1204,20 @@ mod tests {
         }
         assert_eq!(arena.epoch(), 200);
     }
+
+    #[test]
+    fn live_language_switch_leaves_keyboard_layout_untouched() {
+        let mut m = Model::new(Config::new());
+        let initial_layout = m.values.value(id::LAYOUT);
+        go(&mut m, "language");
+        assert_eq!(m.selected().unwrap().id, id::LANGUAGE);
+        for _ in 0..5 {
+            assert!(matches!(m.step(true, false), Change::Set(id::LANGUAGE, _)));
+            assert_eq!(
+                m.values.value(id::LAYOUT),
+                initial_layout,
+                "stepping locale.language must never mutate keyboard.layout"
+            );
+        }
+    }
 }

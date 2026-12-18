@@ -18,6 +18,10 @@ alloc = []
 inspect = []
 
 [[test]]
+name = "bidi_conformance"
+required-features = ["alloc"]
+
+[[test]]
 name = "fallback"
 required-features = ["bundled-fonts"]
 

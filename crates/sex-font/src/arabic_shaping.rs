@@ -325,4 +325,108 @@ mod tests {
             vec!['\u{FE91}', '\u{0650}', '\u{FEB4}', '\u{0652}', '\u{FEE2}', '\u{0650}']
         );
     }
+
+    #[test]
+    fn unicode_arabic_shaping_joining_classes_r_d_u_c_t() {
+        // U (Non-joining): Hamza U+0621 stays isolated and never joins neighbours.
+        assert_eq!(
+            shape_arabic("بءب").chars().collect::<Vec<_>>(),
+            vec!['\u{FE8F}', '\u{FE80}', '\u{FE8F}']
+        );
+        // R (Right-joining): Alef U+0627, Dal U+062F, Reh U+0631, Waw U+0648, Teh Marbuta U+0629
+        // join backward only, never forward.
+        for r_ch in ['\u{0622}', '\u{0623}', '\u{0624}', '\u{0625}', '\u{0627}', '\u{0629}', '\u{062F}', '\u{0630}', '\u{0631}', '\u{0632}', '\u{0648}'] {
+            let mut s = String::from("ب");
+            s.push(r_ch);
+            s.push('ب');
+            let shaped: Vec<char> = shape_arabic(&s).chars().collect();
+            assert_eq!(shaped[0], '\u{FE91}', "Beh before {r_ch:?} takes initial");
+            assert_ne!(shaped[1], r_ch, "{r_ch:?} takes final Presentation Form");
+            assert_eq!(shaped[2], '\u{FE8F}', "Beh after right-joining {r_ch:?} stays isolated");
+        }
+        // D (Dual-joining): Beh U+0628, Seen U+0633, Ain U+0639, Kaf U+0643, Lam U+0644, Meem U+0645, Yeh U+064A
+        assert_eq!(
+            shape_arabic("سعك").chars().collect::<Vec<_>>(),
+            vec!['\u{FEB3}', '\u{FECC}', '\u{FEDA}']
+        );
+        // C (Join-causing): Tatweel U+0640 joins both ways without being replaced by a letterform.
+        assert_eq!(
+            shape_arabic("ب\u{0640}ب").chars().collect::<Vec<_>>(),
+            vec!['\u{FE91}', '\u{0640}', '\u{FE90}']
+        );
+        // T (Transparent): harakat/marks in ArabicShaping.txt never break joining or Lam-Alef.
+        for mark in ['\u{0610}', '\u{064B}', '\u{0651}', '\u{0652}', '\u{0670}', '\u{06D6}'] {
+            assert!(is_transparent(mark as u32));
+            let s = alloc::format!("ل{mark}ا");
+            let shaped: Vec<char> = shape_arabic(&s).chars().collect();
+            assert_eq!(shaped, vec!['\u{FEFB}', mark], "Lam-Alef across T mark {mark:?}");
+        }
+    }
+
+    #[test]
+    fn zwj_and_zwnj_contextual_joining_and_lam_alef_interaction() {
+        // ZWJ (U+200D, Joining_Type=C) forces initial, medial, and final contextual forms.
+        assert_eq!(shape_arabic("ب\u{200D}"), "\u{FE91}\u{200D}");
+        assert_eq!(shape_arabic("\u{200D}ب\u{200D}"), "\u{200D}\u{FE92}\u{200D}");
+        assert_eq!(shape_arabic("\u{200D}ب"), "\u{200D}\u{FE90}");
+        // ZWJ between Lam and Alef prevents mandatory ligature (matches HarfBuzz: Lam-ini + ZWJ + Alef-fin).
+        assert_eq!(
+            shape_arabic("ل\u{200D}ا").chars().collect::<Vec<_>>(),
+            vec!['\u{FEDF}', '\u{200D}', '\u{FE8E}']
+        );
+
+        // ZWNJ (U+200C, Joining_Type=U) breaks joining on both sides and suppresses Lam-Alef.
+        assert_eq!(
+            shape_arabic("ب\u{200C}ا").chars().collect::<Vec<_>>(),
+            vec!['\u{FE8F}', '\u{200C}', '\u{FE8D}']
+        );
+        assert_eq!(
+            shape_arabic("ب\u{200C}ي").chars().collect::<Vec<_>>(),
+            vec!['\u{FE8F}', '\u{200C}', '\u{FEF1}']
+        );
+        assert_eq!(
+            shape_arabic("ل\u{200C}ا").chars().collect::<Vec<_>>(),
+            vec!['\u{FEDD}', '\u{200C}', '\u{FE8D}']
+        );
+    }
+
+    #[test]
+    fn all_four_lam_alef_forms_and_harfbuzz_reference_strings() {
+        // All 4 Lam-Alef pairs in both isolated and final (post-joining) positions:
+        // Verified against `hb-shape --no-positions --no-clusters NotoSansArabic-Regular.ttf`.
+        let cases: &[(&str, &[char])] = &[
+            ("لا", &['\u{FEFB}']),
+            ("بلا", &['\u{FE91}', '\u{FEFC}']),
+            ("لأ", &['\u{FEF7}']),
+            ("بلأ", &['\u{FE91}', '\u{FEF8}']),
+            ("لإ", &['\u{FEF9}']),
+            ("بلإ", &['\u{FE91}', '\u{FEFA}']),
+            ("لآ", &['\u{FEF5}']),
+            ("بلآ", &['\u{FE91}', '\u{FEF6}']),
+            // Full HarfBuzz reference words:
+            (
+                "العربية",
+                &['\u{FE8D}', '\u{FEDF}', '\u{FECC}', '\u{FEAE}', '\u{FE91}', '\u{FEF4}', '\u{FE94}'],
+            ),
+            (
+                "الإعدادات",
+                &['\u{FE8D}', '\u{FEF9}', '\u{FECB}', '\u{FEAA}', '\u{FE8D}', '\u{FEA9}', '\u{FE8D}', '\u{FE95}'],
+            ),
+        ];
+        for (input, expected_logical) in cases {
+            let shaped: Vec<char> = shape_arabic(input).chars().collect();
+            assert_eq!(shaped.as_slice(), *expected_logical, "logical shaping for {input}");
+
+            // Visual RTL order matches HarfBuzz left-to-right glyph sequence.
+            let visual: Vec<char> = crate::bidi_layout::shape_and_reorder_bidi(
+                input,
+                crate::bidi_layout::BaseDirection::Rtl,
+            )
+            .chars()
+            .collect();
+            let mut expected_visual = expected_logical.to_vec();
+            expected_visual.reverse();
+            assert_eq!(visual, expected_visual, "HarfBuzz visual order for {input}");
+        }
+    }
 }
