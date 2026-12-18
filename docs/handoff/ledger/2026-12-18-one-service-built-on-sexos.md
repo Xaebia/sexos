@@ -41,3 +41,14 @@ workspace: 1,002 crates.io packages and 129 git packages from 25 sources in 36 s
 1.3 GB (0.45 GB of it packages for Windows that are never compiled); with an empty
 cargo home and `--offline` the tree resolves from those folders and two git packages
 with their dependencies compile. Not yet used by the stage script.
+
+## `sexbuild stages`
+
+New command (tools/sexbuild/src/stages.rs): compiles every Rust stage of
+`sexos_build_spec.toml`, one cargo run each, goes on after a failure and prints each
+stage's time and a count. On a build machine it uses the image build's own cargo line
+(`--backend cranelift` adds the backend the compiler on SexOS has, with target copies
+it accepts); on SexOS it builds offline against the staged sysroot, by target name,
+with no `-Z` cargo flag. The staged sysroot therefore also carries core and alloc for
+`x86_64-sex-app` (the stage archive is 329 MB). Checked on Linux: unit tests for the
+cargo lines, and four stages run with `--backend cranelift`.
