@@ -1,0 +1,2 @@
+change = 10
+reason = "Raised. Spindle incarnations get the GPU service route (nvidia_gpu::SWEEP_SLOT 265) alongside program rows when sexgpu-nv runs, so `gpu nvidia status` can issue read-only NVK v3 TELEMETRY (epoch=0) queries. Capability genesis happens only at BOOT in kernel/src/init.rs (cannot be a server); the service checks sender/op per call."
