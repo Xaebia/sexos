@@ -479,6 +479,25 @@ impl SwapchainRegistry {
         }
     }
 
+    /// Release a single swapchain surface owned by `caller_pd` (`OP_SWAPCHAIN_DESTROY`).
+    pub fn handle_destroy(&mut self, caller_pd: u32, surface_id: u32) -> u64 {
+        if caller_pd == 0 || surface_id == 0 {
+            return STATUS_ERR_INVALID_ARGS;
+        }
+        let Some(surface) = self
+            .surfaces
+            .iter_mut()
+            .find(|s| s.active && s.surface_id == surface_id)
+        else {
+            return STATUS_ERR_SURFACE_NOT_FOUND;
+        };
+        if surface.owner_pd != caller_pd {
+            return STATUS_ERR_INVALID_OWNER;
+        }
+        surface.reset();
+        STATUS_OK
+    }
+
     /// Release all swapchain surfaces and image slots owned by `caller_pd` on client disconnect.
     ///
     /// Returns the number of swapchain surfaces released.

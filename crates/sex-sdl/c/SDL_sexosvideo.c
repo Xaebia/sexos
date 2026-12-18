@@ -85,6 +85,7 @@ static void SEXOS_DestroyWindow(_THIS, SDL_Window *window)
     if (window == shown_window) {
         shown_window = NULL;
     }
+    sex_sdl_vulkan_reset_telemetry();
 }
 
 static void SEXOS_DestroyWindowFramebuffer(_THIS, SDL_Window *window)

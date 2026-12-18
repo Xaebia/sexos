@@ -744,10 +744,26 @@ pub extern "C" fn _start() -> ! {
             }
             MOUSE_REPORTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             if mouse_verbose() { serial_println!("[sexinput.usb_mouse.recv] type={:#x}", req.type_id); }
-            if (req.type_id == OP_USB_MOUSE_REPORT || req.type_id == OP_USB_KEYBOARD_REPORT)
-                && !usb_report_sender(&req) {
+            if matches!(
+                req.type_id,
+                OP_USB_MOUSE_REPORT
+                    | OP_USB_KEYBOARD_REPORT
+                    | sex_pdx::gamepad::OP_GAMEPAD_ATTACH
+                    | sex_pdx::gamepad::OP_GAMEPAD_REPORT
+                    | sex_pdx::gamepad::OP_GAMEPAD_DETACH
+            ) && !usb_report_sender(&req)
+            {
                 sex_pdx::serial_record!("[sexinput.usb.reject] caller={} task={} reason=sender",
                     req.caller_pd, req.caller_task);
+                break 'input_message;
+            }
+            if matches!(
+                req.type_id,
+                sex_pdx::gamepad::OP_GAMEPAD_ATTACH
+                    | sex_pdx::gamepad::OP_GAMEPAD_REPORT
+                    | sex_pdx::gamepad::OP_GAMEPAD_DETACH
+            ) {
+                let _ = pdx_call_checked(SLOT_SHELL, req.type_id, req.arg0, req.arg1, req.arg2);
                 break 'input_message;
             }
             if req.type_id == OP_USB_MOUSE_REPORT && pointer_outbox.available() == 0 {

@@ -7084,6 +7084,13 @@ pub extern "C" fn _start() -> ! {
                     }
                     let _ = sex_pdx::pdx_reply(msg.caller_pd, outcome.status);
                 }
+                sex_pdx::gpu_direct::OP_SWAPCHAIN_DESTROY => {
+                    let sid = vk_swapchain::decode_query_surface_id(msg.arg0);
+                    let status = unsafe {
+                        (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).handle_destroy(msg.caller_pd, sid)
+                    };
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, status);
+                }
                 sex_pdx::display_monitors::OP_MONITOR_ARRANGE => {
                     let allowed = msg.caller_pd == sex_pdx::uiir::SHELL_PD
                         || app_catalog::is_spindle(msg.caller_pd)

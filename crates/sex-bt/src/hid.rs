@@ -18,6 +18,8 @@ pub enum Input {
     Keys { modifiers: u8, keys: [u8; 6] },
     /// Buttons (bit 0 left, 1 right, 2 middle), relative motion and wheel.
     Pointer { buttons: u8, dx: i16, dy: i16, wheel: i8 },
+    /// Raw Bluetooth HID gamepad report (with leading report ID byte when present).
+    Gamepad { len: u8, data: [u8; 64] },
 }
 
 impl Input {
@@ -76,14 +78,27 @@ pub struct Layout {
     pub x: Field,
     pub y: Field,
     pub wheel: Field,
+    /// True when this report ID belongs to a Joystick (0x04) or Gamepad (0x05) collection.
+    pub gamepad: bool,
 }
 
 impl Layout {
-    pub fn keyboard(&self) -> bool { self.keys.present() || self.modifiers.present() }
-    pub fn pointer(&self) -> bool { self.x.present() && self.y.present() }
+    pub fn keyboard(&self) -> bool { !self.gamepad && (self.keys.present() || self.modifiers.present()) }
+    pub fn pointer(&self) -> bool { !self.gamepad && self.x.present() && self.y.present() }
 
     /// Decode one report body (without its id byte).
     pub fn decode(&self, r: &[u8]) -> Option<Input> {
+        if self.gamepad {
+            let mut data = [0u8; 64];
+            let mut at = 0usize;
+            if self.id != 0 {
+                data[0] = self.id;
+                at = 1;
+            }
+            let take = r.len().min(64 - at);
+            data[at..at + take].copy_from_slice(&r[..take]);
+            return Some(Input::Gamepad { len: (at + take) as u8, data });
+        }
         if self.keyboard() {
             let modifiers = self.modifiers.read(r).unwrap_or(0) as u8;
             let mut keys = [0u8; 6];
@@ -125,6 +140,7 @@ impl ReportMap {
         let (mut umin, mut umax) = (None::<u32>, None::<u32>);
         let mut offsets = [0u16; 256];
         let mut out: Vec<Layout> = Vec::new();
+        let mut in_gamepad = false;
         let mut i = 0;
         while i < desc.len() {
             let prefix = desc[i];
@@ -148,6 +164,11 @@ impl ReportMap {
                 (2, 0) => usages.push(usage(raw)),
                 (2, 1) => umin = Some(usage(raw)),
                 (2, 2) => umax = Some(usage(raw)),
+                (0, 10) => {
+                    if raw == 0x01 {
+                        in_gamepad = usages.iter().any(|&u| u == 0x0001_0004 || u == 0x0001_0005);
+                    }
+                }
                 (0, 8) => { // Input
                     let (constant, variable, relative) = (raw & 1 != 0, raw & 2 != 0, raw & 4 != 0);
                     let base = offsets[g.id as usize];
@@ -156,6 +177,9 @@ impl ReportMap {
                         None => { out.push(Layout { id: g.id, ..Layout::default() }); out.len() - 1 }
                     };
                     let l = &mut out[at];
+                    if in_gamepad && !constant {
+                        l.gamepad = true;
+                    }
                     let field = |n: u32| Field { bit: base.saturating_add((n * g.size).min(u16::MAX as u32) as u16), size: g.size as u8, signed: g.min < 0 };
                     let usage_of = |n: u32| match (umin, umax) {
                         (Some(a), Some(b)) => a.checked_add(n).filter(|u| *u <= b),
@@ -188,7 +212,7 @@ impl ReportMap {
             }
             if prefix >> 2 & 3 == 0 { usages.clear(); umin = None; umax = None; }
         }
-        out.retain(|l| l.keyboard() || l.pointer());
+        out.retain(|l| l.keyboard() || l.pointer() || l.gamepad);
         ReportMap { layouts: out }
     }
 

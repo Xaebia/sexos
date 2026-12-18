@@ -195,6 +195,7 @@ pub unsafe fn panel_rect() -> (i16, i16, u16, u16) {
 pub unsafe fn open() {
     // A graft or prune since the last look changes which tiles can start.
     crate::config_watch::ask_present();
+    crate::sexport_titles::refresh();
     // Dismiss any open SilkBar dropdown or tray popup before showing Spotlight.
     crate::silkbar_menus_glue::close("spotlight");
     crate::bg_apps_glue::close("spotlight");

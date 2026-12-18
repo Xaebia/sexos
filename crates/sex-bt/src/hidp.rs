@@ -34,10 +34,22 @@ pub fn input(msg: &[u8]) -> Option<Input> {
     if header != DATA_INPUT { return None; }
     let (&id, report) = rest.split_first()?;
     match id {
+        // DualSense BT (0x31), DS4 BT (0x11), Switch Pro (0x30), Xbox BT (0x01, len >= 16)
+        0x31 | 0x11 | 0x30 => pack_gamepad(rest),
+        0x01 if report.len() >= 15 => pack_gamepad(rest),
         BOOT_KEYBOARD => hid::boot_keyboard(report),
         BOOT_MOUSE => hid::boot_mouse(report),
+        _ if report.len() >= 6 => pack_gamepad(rest),
         _ => None,
     }
+}
+
+fn pack_gamepad(rest: &[u8]) -> Option<Input> {
+    if rest.is_empty() { return None; }
+    let mut data = [0u8; 64];
+    let n = rest.len().min(64);
+    data[..n].copy_from_slice(&rest[..n]);
+    Some(Input::Gamepad { len: n as u8, data })
 }
 
 /// The keyboard LEDs (num, caps, scroll lock), sent on the interrupt channel.

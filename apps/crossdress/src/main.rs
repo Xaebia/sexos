@@ -432,7 +432,11 @@ impl Host for Program<'_> {
         self.show(b"Crossdress: Windows program running.");
     }
     fn now_ms(&mut self) -> u64 { sex_pdx::get_ticks().saturating_sub(self.t0) }
-    fn sleep(&mut self, ms: u32) { let _ = sex_pdx::sys_wait_self_ticks((ms as u64).clamp(1, 64)); }
+    fn sleep(&mut self, ms: u32) {
+        let _ = self.closing();
+        let _ = sex_pdx::sys_wait_self_ticks((ms as u64).clamp(1, 64));
+        let _ = self.closing();
+    }
     fn keep_going(&mut self) -> bool {
         self.polls = self.polls.wrapping_add(1);
         if self.polls % 64 != 0 { return true; }
@@ -519,6 +523,19 @@ fn windows(p: &mut Program, exe: &[u8]) -> Result<Stop, (&'static str, u64)> {
         Ok(proc.run(&mut vcpu, p))
     })();
     vm::destroy(machine).map_err(|s| ("destroy", s))?;
+    let vk_tel = p.vk_backend.telemetry();
+    p.vk_backend.teardown();
+    if vk_tel.frames_presented > 0 {
+        sex_pdx::serial_record!(
+            "[crossdress.dxvk.telemetry] presents={} on_budget={} avg_us={} max_us={} starved={} supersedes={} teardown=ok",
+            vk_tel.frames_presented,
+            vk_tel.on_budget_frames,
+            vk_tel.avg_frame_us,
+            vk_tel.max_frame_us,
+            vk_tel.starved_acquires,
+            vk_tel.mailbox_supersedes
+        );
+    }
     let stop = result?;
     if !p.line.is_empty() { p.finish_line(); }
     let (why, code) = stop_line(&stop);

@@ -52,11 +52,14 @@ void sex_sdl_window_drawable_size(int32_t *w, int32_t *h);
 /* 1 and the event, or 0 when nothing is waiting. */
 int32_t sex_sdl_poll(struct sex_sdl_event *out);
 
-/* Vulkan WSI bridge (VK_SEXOS_surface). */
+/* Vulkan WSI bridge (VK_SEXOS_surface) & 60fps swapchain telemetry. */
 int32_t sex_sdl_vulkan_load(const char *path, void *proc_addr);
 void sex_sdl_vulkan_unload(void);
 void *sex_sdl_vulkan_get_proc_addr(void);
 int32_t sex_sdl_vulkan_create_surface(void *instance, uint64_t surface_id, uint64_t *out_surface);
+void sex_sdl_vulkan_set_present_mode(int32_t mode);
+uint64_t sex_sdl_vulkan_pace_present(uint64_t now_us);
+void sex_sdl_vulkan_reset_telemetry(void);
 
 /* USB/BT game controllers & HIDAPI mapping. */
 int32_t sex_sdl_pad_count(void);
@@ -69,7 +72,10 @@ uint8_t sex_sdl_pad_button(int32_t instance_id, int32_t button);
 uint8_t sex_sdl_pad_hat(int32_t instance_id);
 int32_t sex_sdl_pad_add_mapping(const char *mapping);
 int32_t sex_sdl_pad_num_mappings(void);
+int32_t sex_sdl_pad_mapping_for_guid(const uint8_t *guid_bytes, char *out, size_t cap);
+void sex_sdl_pad_set_deadzone(int16_t stick, int16_t trigger, int32_t rescale);
 int32_t sex_sdl_pad_rumble(int32_t instance_id, uint16_t low, uint16_t high);
+int32_t sex_sdl_pad_rumble_triggers(int32_t instance_id, uint16_t left, uint16_t right);
 int32_t sex_sdl_pad_set_led(int32_t instance_id, uint8_t r, uint8_t g, uint8_t b);
 int32_t sex_sdl_pad_poll_event(struct sex_sdl_pad_event *out);
 uint32_t sex_sdl_pad_hid_changes(void);

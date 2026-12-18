@@ -40,6 +40,7 @@ pub const DEFAULT_DXVK_CONF: &str = concat!(
     "dxgi.enableHDR = Auto\n",
     "dxgi.tearFree = Auto\n",
     "dxgi.syncInterval = -1\n",
+    "dxvk.presentMode = Mailbox\n",
     "dxvk.enableAsync = True\n",
     "dxvk.numCompilerThreads = 0\n",
     "d3d9.shaderModel = 3\n",
@@ -264,7 +265,7 @@ fn build_launch_command(
                 "dxvk"
             };
             let mut args = format!(
-                "--profile={dxvk_mode} --vk-icd={ICD_JSON_PATH} --dxvk-conf={DXVK_CONF_PATH} --cache-dir={cache_dir}"
+                "--profile={dxvk_mode} --present-mode=mailbox --vk-icd={ICD_JSON_PATH} --dxvk-conf={DXVK_CONF_PATH} --cache-dir={cache_dir}"
             );
             for (k, v) in env {
                 args.push_str(" --env=");
@@ -341,7 +342,10 @@ mod tests {
         let icd = disk::read_all(&mut d, ICD_JSON_PATH, 4096).unwrap();
         assert!(core::str::from_utf8(&icd).unwrap().contains("libvulkan_sexos.so"));
         let conf = disk::read_all(&mut d, DXVK_CONF_PATH, 4096).unwrap();
-        assert!(core::str::from_utf8(&conf).unwrap().contains("dxvk.enableAsync = True"));
+        let conf_str = core::str::from_utf8(&conf).unwrap();
+        assert!(conf_str.contains("dxvk.enableAsync = True"));
+        assert!(conf_str.contains("dxvk.presentMode = Mailbox"));
+        assert!(spec.args_line.contains("--present-mode=mailbox"));
         assert!(d
             .size("/data/sexport/games/elden-dx11/prefix/drive_c/windows/system32/d3d11.dll")
             .is_some());

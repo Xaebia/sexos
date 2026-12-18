@@ -211,11 +211,18 @@ pub fn identify_controller(vendor: u16, product: u16) -> (ControllerType, &'stat
             (ControllerType::Ps4, "PS4 Wireless Controller")
         }
         (0x054C, 0x0268) => (ControllerType::Ps3, "PS3 Controller"),
-        (0x045E, 0x028E | 0x028F | 0x0719) => (ControllerType::Xbox360, "Xbox 360 Controller"),
-        (0x045E, 0x02D1 | 0x02DD | 0x02E0 | 0x02EA | 0x0B00 | 0x0B12 | 0x0B13) => {
-            (ControllerType::XboxOne, "Xbox Wireless Controller")
-        }
+        (0x045E, 0x028E | 0x028F | 0x0291 | 0x0719) => (ControllerType::Xbox360, "Xbox 360 Controller"),
+        (
+            0x045E,
+            0x02D1 | 0x02DD | 0x02E0 | 0x02E3 | 0x02EA | 0x02FD | 0x0B00 | 0x0B0A | 0x0B12
+            | 0x0B13 | 0x0B20 | 0x0B22,
+        ) => (ControllerType::XboxOne, "Xbox Wireless Controller"),
         (0x057E, 0x2009) => (ControllerType::SwitchPro, "Nintendo Switch Pro Controller"),
+        (0x057E, 0x2006 | 0x2007 | 0x200E | 0x2017 | 0x2019) => {
+            (ControllerType::SwitchPro, "Nintendo Switch Controller")
+        }
+        (0x046D, 0xC21D | 0xC21E | 0xC21F) => (ControllerType::Xbox360, "Logitech Gamepad F310/F710"),
+        (0x2DC8, _) => (ControllerType::XboxOne, "8BitDo Wireless Controller"),
         _ => (ControllerType::Unknown, "HID Gamepad"),
     }
 }
@@ -679,9 +686,388 @@ pub fn decode_hid_report(
     }
 }
 
-/// Build a hardware HID output report for rumble + RGB LED color.
+/// Generic HID bit-field inside a gamepad input report (after optional report ID).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HidBitField {
+    pub bit: u16,
+    pub size: u8,
+    pub signed: bool,
+    pub min: i32,
+    pub max: i32,
+}
+
+impl HidBitField {
+    pub fn present(&self) -> bool {
+        self.size > 0 && self.size <= 32
+    }
+
+    pub fn read_raw(&self, body: &[u8]) -> Option<i32> {
+        if !self.present() {
+            return None;
+        }
+        let end = self.bit as usize + self.size as usize;
+        if end > body.len() * 8 {
+            return None;
+        }
+        let mut value: u64 = 0;
+        for i in 0..self.size as usize {
+            let at = self.bit as usize + i;
+            if (body[at / 8] >> (at % 8)) & 1 != 0 {
+                value |= 1 << i;
+            }
+        }
+        Some(if self.signed && (value & (1 << (self.size - 1))) != 0 {
+            (value | (!0u64 << self.size)) as i64 as i32
+        } else {
+            value as i64 as i32
+        })
+    }
+
+    pub fn read_axis_i16(&self, body: &[u8], invert: bool) -> Option<i16> {
+        let raw = self.read_raw(body)?;
+        let (min, max) = (self.min as i64, self.max as i64);
+        let scaled = if max > min {
+            let clamped = (raw as i64).clamp(min, max);
+            (((clamped - min) * 65535) / (max - min)) - 32768
+        } else {
+            raw as i64
+        };
+        let v = scaled.clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+        Some(if invert { v.saturating_neg() } else { v })
+    }
+
+    pub fn read_trigger_i16(&self, body: &[u8]) -> Option<i16> {
+        let raw = self.read_raw(body)?;
+        let (min, max) = (self.min as i64, self.max as i64);
+        if max <= min {
+            return Some(0);
+        }
+        let clamped = (raw as i64).clamp(min, max);
+        Some((((clamped - min) * 32767) / (max - min)).clamp(0, 32767) as i16)
+    }
+}
+
+/// Decoded layout of a generic USB/BT HID Usage Page `0x01` Usage `0x04` (Joystick)
+/// or `0x05` (Gamepad) report descriptor.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GenericGamepadLayout {
+    pub report_id: u8,
+    pub axes: [HidBitField; NUM_STANDARD_AXES],
+    pub hat: HidBitField,
+    pub buttons: [HidBitField; NUM_STANDARD_BUTTONS],
+}
+
+/// Parse a HID 1.11 report descriptor for Usage Page `0x01` Usage `0x04`/`0x05`.
+pub fn parse_generic_gamepad_descriptor(desc: &[u8]) -> Option<GenericGamepadLayout> {
+    let (mut page, mut lmin, mut lmax, mut size, mut count, mut id) =
+        (0u32, 0i32, 0i32, 0u32, 0u32, 0u8);
+    let mut usages = [0u32; 32];
+    let mut nusages = 0usize;
+    let (mut umin, mut umax, mut range) = (0u32, 0u32, false);
+    let mut offsets = [0u16; 256];
+    let mut stack = [(0u32, 0i32, 0i32, 0u32, 0u32, 0u8); 4];
+    let mut depth = 0usize;
+    let mut in_gamepad = false;
+    let mut layout = GenericGamepadLayout::default();
+    let mut has_any = false;
+    let mut i = 0usize;
+
+    while i < desc.len() {
+        let prefix = desc[i];
+        if prefix == 0xFE {
+            let len = *desc.get(i + 1)? as usize;
+            i += 3 + len;
+            continue;
+        }
+        let len = match prefix & 3 {
+            3 => 4,
+            n => n as usize,
+        };
+        if i + 1 + len > desc.len() {
+            break;
+        }
+        let raw = desc[i + 1..i + 1 + len]
+            .iter()
+            .rev()
+            .fold(0u32, |a, b| (a << 8) | (*b as u32));
+        let signed = match len {
+            1 => raw as u8 as i8 as i32,
+            2 => raw as u16 as i16 as i32,
+            _ => raw as i32,
+        };
+        let kind = (prefix >> 2) & 3;
+        let tag = prefix >> 4;
+        i += 1 + len;
+
+        match (kind, tag) {
+            (1, 0) => page = raw,
+            (1, 1) => lmin = signed,
+            (1, 2) => lmax = if lmin >= 0 && len < 4 { raw as i32 } else { signed },
+            (1, 7) => size = raw,
+            (1, 8) => id = raw as u8,
+            (1, 9) => count = raw,
+            (1, 10) => {
+                if depth < stack.len() {
+                    stack[depth] = (page, lmin, lmax, size, count, id);
+                    depth += 1;
+                }
+            }
+            (1, 11) => {
+                if depth > 0 {
+                    depth -= 1;
+                    (page, lmin, lmax, size, count, id) = stack[depth];
+                }
+            }
+            (2, 0) => {
+                let u = if len == 4 { raw } else { (page << 16) | raw };
+                if nusages < usages.len() {
+                    usages[nusages] = u;
+                    nusages += 1;
+                }
+            }
+            (2, 1) => {
+                umin = if len == 4 { raw } else { (page << 16) | raw };
+                range = true;
+            }
+            (2, 2) => {
+                umax = if len == 4 { raw } else { (page << 16) | raw };
+                range = true;
+            }
+            (0, 10) => {
+                // Collection
+                if raw == 0x01
+                    && usages[..nusages]
+                        .iter()
+                        .any(|&u| u == 0x0001_0004 || u == 0x0001_0005)
+                {
+                    in_gamepad = true;
+                }
+            }
+            (0, 8) if in_gamepad => {
+                // Input
+                let constant = (raw & 1) != 0;
+                let variable = (raw & 2) != 0;
+                let base = offsets[id as usize];
+                let walk = count.min(u16::MAX as u32 / size.max(1));
+                if !constant && variable {
+                    for n in 0..walk {
+                        let usage = if range {
+                            let u = umin.saturating_add(n);
+                            if u > umax {
+                                break;
+                            }
+                            u
+                        } else if nusages == 0 {
+                            0
+                        } else {
+                            usages[(n as usize).min(nusages - 1)]
+                        };
+                        let field = HidBitField {
+                            bit: base.saturating_add((n * size) as u16),
+                            size: size.min(255) as u8,
+                            signed: lmin < 0,
+                            min: lmin,
+                            max: lmax,
+                        };
+                        match usage {
+                            0x0001_0030 => {
+                                layout.axes[ControllerAxis::LeftX as usize] = field;
+                                layout.report_id = id;
+                                has_any = true;
+                            }
+                            0x0001_0031 => {
+                                layout.axes[ControllerAxis::LeftY as usize] = field;
+                                layout.report_id = id;
+                                has_any = true;
+                            }
+                            0x0001_0032 => {
+                                // Z: RightX if RightX empty, else TriggerLeft
+                                if !layout.axes[ControllerAxis::RightX as usize].present() {
+                                    layout.axes[ControllerAxis::RightX as usize] = field;
+                                } else {
+                                    layout.axes[ControllerAxis::TriggerLeft as usize] = field;
+                                }
+                                layout.report_id = id;
+                                has_any = true;
+                            }
+                            0x0001_0033 => {
+                                layout.axes[ControllerAxis::RightX as usize] = field;
+                                layout.report_id = id;
+                                has_any = true;
+                            }
+                            0x0001_0034 => {
+                                layout.axes[ControllerAxis::RightY as usize] = field;
+                                layout.report_id = id;
+                                has_any = true;
+                            }
+                            0x0001_0035 => {
+                                if !layout.axes[ControllerAxis::RightY as usize].present() {
+                                    layout.axes[ControllerAxis::RightY as usize] = field;
+                                } else {
+                                    layout.axes[ControllerAxis::TriggerRight as usize] = field;
+                                }
+                                layout.report_id = id;
+                                has_any = true;
+                            }
+                            0x0002_00C5 | 0x0001_0036 => {
+                                layout.axes[ControllerAxis::TriggerLeft as usize] = field;
+                                layout.report_id = id;
+                                has_any = true;
+                            }
+                            0x0002_00C4 | 0x0001_0037 => {
+                                layout.axes[ControllerAxis::TriggerRight as usize] = field;
+                                layout.report_id = id;
+                                has_any = true;
+                            }
+                            0x0001_0039 => {
+                                layout.hat = field;
+                                layout.report_id = id;
+                                has_any = true;
+                            }
+                            0x0009_0001..=0x0009_0015 => {
+                                let bidx = (usage - 0x0009_0001) as usize;
+                                if bidx < NUM_STANDARD_BUTTONS {
+                                    layout.buttons[bidx] = field;
+                                    layout.report_id = id;
+                                    has_any = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                offsets[id as usize] =
+                    base.saturating_add(size.saturating_mul(count).min(u16::MAX as u32) as u16);
+            }
+            (0, 8) => {
+                let base = offsets[id as usize];
+                offsets[id as usize] =
+                    base.saturating_add(size.saturating_mul(count).min(u16::MAX as u32) as u16);
+            }
+            _ => {}
+        }
+        if kind == 0 {
+            nusages = 0;
+            range = false;
+            umin = 0;
+            umax = 0;
+        }
+    }
+    if in_gamepad && has_any {
+        Some(layout)
+    } else {
+        None
+    }
+}
+
+impl GenericGamepadLayout {
+    pub fn decode(&self, report: &[u8]) -> Option<DecodedGamepadState> {
+        let body = if self.report_id != 0 {
+            if report.first() != Some(&self.report_id) {
+                return None;
+            }
+            &report[1..]
+        } else {
+            report
+        };
+        let mut s = DecodedGamepadState::default();
+        for ax in 0..4 {
+            if let Some(v) = self.axes[ax].read_axis_i16(body, false) {
+                s.axes[ax] = v;
+            }
+        }
+        for ax in 4..6 {
+            if let Some(v) = self.axes[ax].read_trigger_i16(body) {
+                s.axes[ax] = v;
+            }
+        }
+        if let Some(hraw) = self.hat.read_raw(body) {
+            let norm = (hraw - self.hat.min).clamp(0, 15) as u8;
+            let (hat, [up, down, left, right]) = hat_from_nibble(norm);
+            s.hat = hat;
+            s.buttons[ControllerButton::DPadUp as usize] = up as u8;
+            s.buttons[ControllerButton::DPadDown as usize] = down as u8;
+            s.buttons[ControllerButton::DPadLeft as usize] = left as u8;
+            s.buttons[ControllerButton::DPadRight as usize] = right as u8;
+        }
+        for (idx, field) in self.buttons.iter().enumerate() {
+            if let Some(v) = field.read_raw(body) {
+                s.buttons[idx] = (v != 0) as u8;
+            }
+        }
+        Some(s)
+    }
+}
+
+/// Configurable analog stick & trigger deadzones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeadzoneConfig {
+    /// Stick deadzone magnitude (0..=32767; default 4096 ~12.5% filters drift without clamping mid-range).
+    pub stick_deadzone: i16,
+    /// Trigger deadzone (0..=32767; default 1536 ~4.7%).
+    pub trigger_deadzone: i16,
+    /// When true, rescales values outside the deadzone smoothly from 0..=32767.
+    pub rescale: bool,
+}
+
+impl Default for DeadzoneConfig {
+    fn default() -> Self {
+        Self {
+            stick_deadzone: 4096,
+            trigger_deadzone: 1536,
+            rescale: false,
+        }
+    }
+}
+
+#[inline]
+pub fn apply_radial_deadzone(x: i16, y: i16, dz: i16, rescale: bool) -> (i16, i16) {
+    if dz <= 0 {
+        return (x, y);
+    }
+    let fx = x as f32;
+    let fy = y as f32;
+    let mag = (fx * fx + fy * fy).sqrt();
+    let fdz = dz as f32;
+    if mag < fdz {
+        return (0, 0);
+    }
+    if !rescale || mag <= 1.0 {
+        return (x, y);
+    }
+    let scale = ((mag - fdz) / (32767.0 - fdz)).clamp(0.0, 1.0) * (32767.0 / mag);
+    (
+        (fx * scale).round().clamp(-32768.0, 32767.0) as i16,
+        (fy * scale).round().clamp(-32768.0, 32767.0) as i16,
+    )
+}
+
+#[inline]
+pub fn apply_trigger_deadzone(v: i16, dz: i16, rescale: bool) -> i16 {
+    if v < dz {
+        return 0;
+    }
+    if !rescale || dz >= 32767 || dz <= 0 {
+        return v;
+    }
+    (((v as i32 - dz as i32) * 32767) / (32767 - dz as i32)).clamp(0, 32767) as i16
+}
+
+/// Build a hardware HID output report for rumble + RGB LED color (USB layout).
 pub fn encode_output_report(
     kind: ControllerType,
+    low_freq: u16,
+    high_freq: u16,
+    led: [u8; 3],
+) -> Vec<u8> {
+    encode_output_report_for_bus(kind, BUS_USB, low_freq, high_freq, led)
+}
+
+/// Build a hardware HID output report for rumble + RGB LED color for USB or Bluetooth.
+/// Follows Linux `hid-playstation.c`, `xpad.c`, and `hid-nintendo.c` packet layouts.
+pub fn encode_output_report_for_bus(
+    kind: ControllerType,
+    bus: u16,
     low_freq: u16,
     high_freq: u16,
     led: [u8; 3],
@@ -690,37 +1076,96 @@ pub fn encode_output_report(
     let strong = (low_freq >> 8) as u8;
     match kind {
         ControllerType::Ps5 => {
-            let mut buf = vec![0u8; 48];
-            buf[0] = 0x02;
-            buf[1] = 0x03; // rumble + trigger haptics bits
-            buf[2] = 0x04; // LED color bit
-            buf[3] = weak;
-            buf[4] = strong;
-            buf[45] = led[0];
-            buf[46] = led[1];
-            buf[47] = led[2];
-            buf
+            if bus == BUS_BLUETOOTH {
+                // DualSense Bluetooth output report 0x31 (78 bytes; tag 0x02 at byte 1).
+                let mut buf = vec![0u8; 78];
+                buf[0] = 0x31;
+                buf[1] = 0x02;
+                buf[2] = 0x03; // rumble + trigger haptics bits
+                buf[3] = 0x04; // LED color bit
+                buf[4] = weak;
+                buf[5] = strong;
+                buf[46] = led[0];
+                buf[47] = led[1];
+                buf[48] = led[2];
+                buf
+            } else {
+                let mut buf = vec![0u8; 48];
+                buf[0] = 0x02;
+                buf[1] = 0x03; // rumble + trigger haptics bits
+                buf[2] = 0x04; // LED color bit
+                buf[3] = weak;
+                buf[4] = strong;
+                buf[45] = led[0];
+                buf[46] = led[1];
+                buf[47] = led[2];
+                buf
+            }
         }
         ControllerType::Ps4 => {
-            let mut buf = vec![0u8; 32];
-            buf[0] = 0x05;
-            buf[1] = 0x07;
-            buf[4] = weak;
-            buf[5] = strong;
-            buf[6] = led[0];
-            buf[7] = led[1];
-            buf[8] = led[2];
-            buf
+            if bus == BUS_BLUETOOTH {
+                // DualShock 4 Bluetooth output report 0x11 (78 bytes; hid-playstation.c).
+                let mut buf = vec![0u8; 78];
+                buf[0] = 0x11;
+                buf[1] = 0xC0;
+                buf[3] = 0x07;
+                buf[6] = weak;
+                buf[7] = strong;
+                buf[8] = led[0];
+                buf[9] = led[1];
+                buf[10] = led[2];
+                buf
+            } else {
+                let mut buf = vec![0u8; 32];
+                buf[0] = 0x05;
+                buf[1] = 0x07;
+                buf[4] = weak;
+                buf[5] = strong;
+                buf[6] = led[0];
+                buf[7] = led[1];
+                buf[8] = led[2];
+                buf
+            }
         }
         ControllerType::XboxOne => {
-            vec![0x09, 0x00, 0x00, 0x09, 0x00, 0x0F, 0x00, 0x00, strong, weak, 0xFF, 0x00, 0x00]
+            if bus == BUS_BLUETOOTH {
+                // Xbox Wireless BT rumble report 0x03.
+                vec![0x03, 0x0F, 0x00, 0x00, strong, weak, 0xFF, 0x00, 0x01]
+            } else {
+                vec![0x09, 0x00, 0x00, 0x09, 0x00, 0x0F, 0x00, 0x00, strong, weak, 0xFF, 0x00, 0x00]
+            }
         }
         ControllerType::Xbox360 => vec![0x00, 0x08, 0x00, strong, weak, 0x00, 0x00, 0x00],
+        ControllerType::SwitchPro => {
+            // Switch Pro HID rumble output report 0x10 (hid-nintendo.c).
+            let mut buf = vec![0u8; 49];
+            buf[0] = 0x10;
+            buf[1] = 0x00; // packet counter
+            let l_amp = if strong > 0 { (strong >> 1).max(0x02) } else { 0x00 };
+            let r_amp = if weak > 0 { (weak >> 1).max(0x02) } else { 0x00 };
+            buf[2] = 0x80;
+            buf[3] = l_amp;
+            buf[4] = 0x40;
+            buf[5] = 0x01;
+            buf[6] = 0x80;
+            buf[7] = r_amp;
+            buf[8] = 0x40;
+            buf[9] = 0x01;
+            buf
+        }
         _ => vec![0x00, strong, weak, led[0], led[1], led[2]],
     }
 }
 
 pub fn apply_mapping(raw: &DecodedGamepadState, map: &ControllerMapping) -> DecodedGamepadState {
+    apply_mapping_with_deadzone(raw, map, DeadzoneConfig::default())
+}
+
+pub fn apply_mapping_with_deadzone(
+    raw: &DecodedGamepadState,
+    map: &ControllerMapping,
+    dz: DeadzoneConfig,
+) -> DecodedGamepadState {
     let mut out = DecodedGamepadState {
         hat: raw.hat,
         ..Default::default()
@@ -760,6 +1205,32 @@ pub fn apply_mapping(raw: &DecodedGamepadState, map: &ControllerMapping) -> Deco
             }
         };
     }
+    let (lx, ly) = apply_radial_deadzone(
+        out.axes[ControllerAxis::LeftX as usize],
+        out.axes[ControllerAxis::LeftY as usize],
+        dz.stick_deadzone,
+        dz.rescale,
+    );
+    out.axes[ControllerAxis::LeftX as usize] = lx;
+    out.axes[ControllerAxis::LeftY as usize] = ly;
+    let (rx, ry) = apply_radial_deadzone(
+        out.axes[ControllerAxis::RightX as usize],
+        out.axes[ControllerAxis::RightY as usize],
+        dz.stick_deadzone,
+        dz.rescale,
+    );
+    out.axes[ControllerAxis::RightX as usize] = rx;
+    out.axes[ControllerAxis::RightY as usize] = ry;
+    out.axes[ControllerAxis::TriggerLeft as usize] = apply_trigger_deadzone(
+        out.axes[ControllerAxis::TriggerLeft as usize],
+        dz.trigger_deadzone,
+        dz.rescale,
+    );
+    out.axes[ControllerAxis::TriggerRight as usize] = apply_trigger_deadzone(
+        out.axes[ControllerAxis::TriggerRight as usize],
+        dz.trigger_deadzone,
+        dz.rescale,
+    );
     out
 }
 
@@ -837,8 +1308,52 @@ impl HidTransport for FallbackHidTransport {
     }
 }
 
-/// Live SexOS PDX HID transport polling `SLOT_INPUT` / `SLOT_USB_HOST` for
-/// USB/Bluetooth controller reports and forwarding rumble / feature reports.
+/// Live gamepad event queue pushed by `sex_sdl_poll` when `SilkShell` forwards
+/// `OP_GAMEPAD_ATTACH` / `OP_GAMEPAD_REPORT` / `OP_GAMEPAD_DETACH` over `SLOT_SHELL`.
+static LIVE_PAD_QUEUE: Mutex<VecDeque<(Option<HidDeviceDesc>, i32, Vec<u8>)>> =
+    Mutex::new(VecDeque::new());
+static LIVE_DETACH_QUEUE: Mutex<VecDeque<i32>> = Mutex::new(VecDeque::new());
+
+pub fn detach_live_device(dev_id: i32) {
+    if let Ok(mut q) = LIVE_DETACH_QUEUE.lock() {
+        q.push_back(dev_id);
+    }
+}
+
+pub fn push_live_attach(dev_id: i32, bus: u16, vendor_id: u16, product_id: u16, version: u16) {
+    if let Ok(mut q) = LIVE_PAD_QUEUE.lock() {
+        if q.len() >= 128 {
+            q.pop_front();
+        }
+        q.push_back((
+            Some(HidDeviceDesc {
+                bus,
+                vendor_id,
+                product_id,
+                version,
+                name: None,
+            }),
+            dev_id,
+            Vec::new(),
+        ));
+    }
+}
+
+pub fn push_live_report(dev_id: i32, report: Vec<u8>) {
+    if report.is_empty() {
+        return;
+    }
+    if let Ok(mut q) = LIVE_PAD_QUEUE.lock() {
+        if q.len() >= 128 {
+            q.pop_front();
+        }
+        q.push_back((None, dev_id, report));
+    }
+}
+
+/// Live SexOS PDX HID transport draining `sex_app`/`SLOT_SHELL` live events and
+/// polling `SLOT_INPUT` / `SLOT_USB_HOST`, while forwarding rumble / feature reports
+/// via `SLOT_SHELL` (which SilkShell mediates to `SexUSB` over `SLOT_SHELL_USB`).
 #[cfg(target_os = "hermit")]
 #[derive(Default)]
 pub struct HermitHidTransport {
@@ -868,7 +1383,7 @@ impl HermitHidTransport {
     }
 
     fn send_pdx_report(&self, op: u64, instance_id: i32, bus: u16, report: &[u8]) -> Result<usize, i32> {
-        use sex_std::sex_pdx::{pdx_call_checked, SLOT_INPUT, SLOT_USB_HOST};
+        use sex_std::sex_pdx::{pdx_call_checked, SLOT_INPUT, SLOT_SHELL, SLOT_USB_HOST};
         if report.is_empty() {
             return Err(-1);
         }
@@ -883,7 +1398,8 @@ impl HermitHidTransport {
             w[..chunk.len()].copy_from_slice(chunk);
             let payload = u64::from_le_bytes(w);
             let seq = (idx as u64) | ((chunk.len() as u64) << 16) | (u64::from((idx + 1) * 8 >= total) << 24);
-            let call_res = pdx_call_checked(slot, op, header, seq, payload)
+            let call_res = pdx_call_checked(SLOT_SHELL, op, header, seq, payload)
+                .or_else(|_| pdx_call_checked(slot, op, header, seq, payload))
                 .or_else(|_| pdx_call_checked(SLOT_INPUT, op, header, seq, payload));
             if call_res.is_ok() {
                 sent_any = true;
@@ -908,6 +1424,13 @@ impl HidTransport for HermitHidTransport {
         devices: &[ControllerDevice],
     ) -> Option<(Option<HidDeviceDesc>, i32, Vec<u8>)> {
         use sex_std::sex_pdx::{pdx_call_checked, pdx_try_listen_raw, SLOT_INPUT, SLOT_USB_HOST};
+
+        // 0. Drain live gamepad attach/report events forwarded from SilkShell -> sex_app.
+        if let Ok(mut q) = LIVE_PAD_QUEUE.lock() {
+            if let Some(ev) = q.pop_front() {
+                return Some(ev);
+            }
+        }
 
         // 1. Drain non-blocking PDX raw messages delivered on `SLOT_INPUT`.
         if let Some(msg) = pdx_try_listen_raw(SLOT_INPUT) {
@@ -970,10 +1493,11 @@ impl HidTransport for HermitHidTransport {
         report_id: u8,
         cap: usize,
     ) -> Result<Vec<u8>, i32> {
-        use sex_std::sex_pdx::{pdx_call_checked, SLOT_INPUT, SLOT_USB_HOST};
+        use sex_std::sex_pdx::{pdx_call_checked, SLOT_INPUT, SLOT_SHELL, SLOT_USB_HOST};
         let slot = if bus == BUS_USB { SLOT_USB_HOST } else { SLOT_INPUT };
         let req = ((instance_id as u32 as u64) << 16) | u64::from(report_id);
-        let word = pdx_call_checked(slot, Self::OP_USB_HID_FEATURE_GET, req, cap as u64, 0)
+        let word = pdx_call_checked(SLOT_SHELL, Self::OP_USB_HID_FEATURE_GET, req, cap as u64, 0)
+            .or_else(|_| pdx_call_checked(slot, Self::OP_USB_HID_FEATURE_GET, req, cap as u64, 0))
             .or_else(|_| pdx_call_checked(SLOT_INPUT, Self::OP_USB_HID_FEATURE_GET, req, cap as u64, 0))
             .map_err(|_| -1)?;
         if word == u64::MAX {
@@ -1016,6 +1540,7 @@ pub struct ControllerDevice {
     pub last_output_report: Vec<u8>,
     pub hid_rx_queue: VecDeque<Vec<u8>>,
     pub feature_reports: HashMap<u8, Vec<u8>>,
+    pub generic_layout: Option<GenericGamepadLayout>,
 }
 
 pub struct ControllerManager {
@@ -1024,6 +1549,7 @@ pub struct ControllerManager {
     mappings: HashMap<String, ControllerMapping>,
     events: VecDeque<SexSdlPadEvent>,
     hid_change_count: u32,
+    deadzone: DeadzoneConfig,
     transport: Box<dyn HidTransport>,
 }
 
@@ -1045,8 +1571,13 @@ impl ControllerManager {
             mappings: HashMap::new(),
             events: VecDeque::new(),
             hid_change_count: 0,
+            deadzone: DeadzoneConfig::default(),
             transport,
         }
+    }
+
+    pub fn set_deadzone(&mut self, cfg: DeadzoneConfig) {
+        self.deadzone = cfg;
     }
 
     pub fn set_transport(&mut self, transport: Box<dyn HidTransport>) {
@@ -1117,6 +1648,7 @@ impl ControllerManager {
             last_output_report: Vec::new(),
             hid_rx_queue: VecDeque::new(),
             feature_reports: HashMap::new(),
+            generic_layout: None,
         });
         self.hid_change_count += 1;
         self.events.push_back(SexSdlPadEvent {
@@ -1161,21 +1693,37 @@ impl ControllerManager {
             .find(|d| d.instance_id == instance_id)
     }
 
+    pub fn set_generic_descriptor(&mut self, instance_id: i32, desc: &[u8]) -> bool {
+        let Some(layout) = parse_generic_gamepad_descriptor(desc) else {
+            return false;
+        };
+        let Some(dev) = self.device_by_id_mut(instance_id) else {
+            return false;
+        };
+        dev.generic_layout = Some(layout);
+        true
+    }
+
     pub fn feed_hid_report(&mut self, instance_id: i32, report: &[u8]) -> bool {
         let Some(idx) = self.devices.iter().position(|d| d.instance_id == instance_id) else {
             return false;
         };
-        let (kind, bus, hex) = {
+        let (kind, bus, hex, layout) = {
             let d = &self.devices[idx];
-            (d.kind, d.bus, d.guid.to_hex())
+            (d.kind, d.bus, d.guid.to_hex(), d.generic_layout.clone())
         };
-        let Some(raw) = decode_hid_report(kind, bus, report) else {
+        let raw = if let Some(ref l) = layout {
+            l.decode(report).or_else(|| decode_hid_report(kind, bus, report))
+        } else {
+            decode_hid_report(kind, bus, report)
+        };
+        let Some(raw) = raw else {
             return false;
         };
         let map = self.mappings.get(&hex).cloned();
         let next_mapped = match map {
-            Some(ref m) => apply_mapping(&raw, m),
-            None => raw,
+            Some(ref m) => apply_mapping_with_deadzone(&raw, m, self.deadzone),
+            None => apply_mapping_with_deadzone(&raw, &ControllerMapping::identity(&hex, ""), self.deadzone),
         };
         let prev = self.devices[idx].mapped_state;
         self.devices[idx].raw_state = raw;
@@ -1218,7 +1766,7 @@ impl ControllerManager {
                 return false;
             };
             d.rumble = (low_freq, high_freq);
-            let out = encode_output_report(d.kind, low_freq, high_freq, d.led);
+            let out = encode_output_report_for_bus(d.kind, d.bus, low_freq, high_freq, d.led);
             d.last_output_report = out.clone();
             (d.bus, out)
         };
@@ -1234,7 +1782,7 @@ impl ControllerManager {
                 return false;
             };
             d.led = [r, g, b];
-            let out = encode_output_report(d.kind, d.rumble.0, d.rumble.1, d.led);
+            let out = encode_output_report_for_bus(d.kind, d.bus, d.rumble.0, d.rumble.1, d.led);
             d.last_output_report = out.clone();
             (d.bus, out)
         };
@@ -1245,6 +1793,11 @@ impl ControllerManager {
     }
 
     pub fn pump_hid(&mut self) -> usize {
+        if let Ok(mut dq) = LIVE_DETACH_QUEUE.lock() {
+            while let Some(id) = dq.pop_front() {
+                let _ = self.detach(id);
+            }
+        }
         let mut processed = 0usize;
         for _ in 0..64 {
             let Some((attach_desc, mut target_id, report)) =
@@ -1505,6 +2058,40 @@ pub extern "C" fn sex_sdl_pad_num_mappings() -> i32 {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn sex_sdl_pad_mapping_for_guid(
+    guid_bytes: *const u8,
+    out: *mut c_char,
+    cap: usize,
+) -> i32 {
+    if guid_bytes.is_null() || out.is_null() || cap == 0 {
+        return -1;
+    }
+    let mut raw = [0u8; 16];
+    core::ptr::copy_nonoverlapping(guid_bytes, raw.as_mut_ptr(), 16);
+    let guid = ControllerGuid(raw);
+    with_mgr(|m| {
+        let Some(s) = m.mapping_for_guid(&guid) else {
+            return -1;
+        };
+        let bytes = s.as_bytes();
+        let n = bytes.len().min(cap - 1);
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.cast(), n);
+        *out.add(n) = 0;
+        n as i32
+    })
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn sex_sdl_pad_rumble_triggers(instance_id: i32, left: u16, right: u16) -> i32 {
+    if with_mgr(|m| m.set_rumble(instance_id, left, right)).unwrap_or(false) {
+        0
+    } else {
+        -1
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn sex_sdl_pad_rumble(instance_id: i32, low: u16, high: u16) -> i32 {
     if with_mgr(|m| m.set_rumble(instance_id, low, high)).unwrap_or(false) {
         0
@@ -1540,6 +2127,17 @@ pub unsafe extern "C" fn sex_sdl_pad_poll_event(out: *mut SexSdlPadEvent) -> i32
 #[no_mangle]
 pub extern "C" fn sex_sdl_pad_hid_changes() -> u32 {
     with_mgr(|m| m.hid_change_count).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn sex_sdl_pad_set_deadzone(stick: i16, trigger: i16, rescale: i32) {
+    with_mgr(|m| {
+        m.set_deadzone(DeadzoneConfig {
+            stick_deadzone: stick.max(0),
+            trigger_deadzone: trigger.max(0),
+            rescale: rescale != 0,
+        });
+    });
 }
 
 #[no_mangle]
@@ -1902,5 +2500,85 @@ mod tests {
         assert_eq!(feat_out, [0x05, 0xAA, 0xBB, 0xCC]);
         assert_eq!(outputs.lock().unwrap().len(), 2);
         assert_eq!(features.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn generic_hid_usage_page_01_gamepad_descriptor_and_deadzones() {
+        // HID descriptor: Usage Page 0x01, Usage 0x05 (Game Pad), Collection App,
+        // 8 buttons (Usage Page 0x09, 1..8), padding, Hat Switch (0x39, lmin 0..7, 4-bit),
+        // X, Y, Z, Rz (0..255, 8-bit each).
+        let desc: &[u8] = &[
+            0x05, 0x01,       // Usage Page (Generic Desktop)
+            0x09, 0x05,       // Usage (Game Pad)
+            0xA1, 0x01,       // Collection (Application)
+            0x05, 0x09,       //   Usage Page (Button)
+            0x19, 0x01,       //   Usage Min (1)
+            0x29, 0x08,       //   Usage Max (8)
+            0x15, 0x00,       //   Logical Min (0)
+            0x25, 0x01,       //   Logical Max (1)
+            0x75, 0x01,       //   Report Size (1)
+            0x95, 0x08,       //   Report Count (8)
+            0x81, 0x02,       //   Input (Data,Var,Abs)
+            0x05, 0x01,       //   Usage Page (Generic Desktop)
+            0x09, 0x39,       //   Usage (Hat switch)
+            0x15, 0x00,       //   Logical Min (0)
+            0x25, 0x07,       //   Logical Max (7)
+            0x75, 0x04,       //   Report Size (4)
+            0x95, 0x01,       //   Report Count (1)
+            0x81, 0x42,       //   Input (Data,Var,Abs,Null)
+            0x75, 0x04,       //   Report Size (4) (padding)
+            0x95, 0x01,       //   Report Count (1)
+            0x81, 0x03,       //   Input (Const,Var,Abs)
+            0x09, 0x30,       //   Usage (X)
+            0x09, 0x31,       //   Usage (Y)
+            0x09, 0x32,       //   Usage (Z)
+            0x09, 0x35,       //   Usage (Rz)
+            0x15, 0x00,       //   Logical Min (0)
+            0x26, 0xFF, 0x00, //   Logical Max (255)
+            0x75, 0x08,       //   Report Size (8)
+            0x95, 0x04,       //   Report Count (4)
+            0x81, 0x02,       //   Input (Data,Var,Abs)
+            0xC0,             // End Collection
+        ];
+        let mut mgr = ControllerManager::new();
+        let id = mgr.attach(BUS_USB, 0x1234, 0x5678, 0x0100, Some("Generic Pad"));
+        assert!(mgr.set_generic_descriptor(id, desc));
+
+        // Report: btn 0 + btn 2 pressed (0x05), hat East (2), X=255 (+32767), Y=128 (~0), Z=0 (-32768), Rz=255 (+32767)
+        let pkt = [0x05u8, 0x02, 255, 128, 0, 255];
+        assert!(mgr.feed_hid_report(id, &pkt));
+        let dev = mgr.device_by_id(id).unwrap();
+        assert_eq!(dev.mapped_state.buttons[0], 1);
+        assert_eq!(dev.mapped_state.buttons[1], 0);
+        assert_eq!(dev.mapped_state.buttons[2], 1);
+        assert_eq!(dev.mapped_state.hat, 0x02);
+        assert_eq!(dev.mapped_state.buttons[ControllerButton::DPadRight as usize], 1);
+        assert!(dev.mapped_state.axes[ControllerAxis::LeftX as usize] > 32000);
+        // Full East stick (32767, 128) stays outside radial deadzone; centering both snaps to (0, 0).
+        assert!(dev.mapped_state.axes[ControllerAxis::LeftY as usize].abs() < 256);
+        assert!(mgr.feed_hid_report(id, &[0x00u8, 0x08, 128, 128, 128, 128]));
+        let dev = mgr.device_by_id(id).unwrap();
+        assert_eq!(dev.mapped_state.axes[ControllerAxis::LeftX as usize], 0);
+        assert_eq!(dev.mapped_state.axes[ControllerAxis::LeftY as usize], 0);
+
+        // Rescaled deadzone test
+        let (rx, ry) = apply_radial_deadzone(16384, 0, 7849, true);
+        assert!(rx > 10000 && rx < 16384 && ry == 0);
+        assert_eq!(apply_radial_deadzone(2000, -2000, 7849, true), (0, 0));
+        assert_eq!(apply_trigger_deadzone(1000, 3840, true), 0);
+
+        // Switch Pro & Bluetooth DualSense / DS4 / Xbox output reports
+        let sw = encode_output_report_for_bus(ControllerType::SwitchPro, BUS_USB, 0x8000, 0x4000, [0; 3]);
+        assert_eq!(sw[0], 0x10);
+        assert_eq!(sw.len(), 49);
+        assert!(sw[3] > 0 && sw[7] > 0);
+        let ds_bt = encode_output_report_for_bus(ControllerType::Ps5, BUS_BLUETOOTH, 0x8000, 0x4000, [10, 20, 30]);
+        assert_eq!(ds_bt[0], 0x31);
+        assert_eq!(ds_bt.len(), 78);
+        assert_eq!((ds_bt[4], ds_bt[5]), (0x40, 0x80));
+        let ds4_bt = encode_output_report_for_bus(ControllerType::Ps4, BUS_BLUETOOTH, 0x8000, 0x4000, [1, 2, 3]);
+        assert_eq!(ds4_bt[0], 0x11);
+        let xb_bt = encode_output_report_for_bus(ControllerType::XboxOne, BUS_BLUETOOTH, 0x8000, 0x4000, [0; 3]);
+        assert_eq!(xb_bt[0], 0x03);
     }
 }
