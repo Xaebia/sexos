@@ -1,0 +1,30 @@
+# Bobbin's first kernel on the RTX 3070: needs the NVIDIA entry (`boot once nvidia`)
+# and the GPU service up ([nvidia.rm.ready]) before `run bobbinrun`.
+name = "pr-1512"
+about = "Bobbin-compiled vector_add runs on the RTX via NVK v3 (pass cpu and pass satin, 1000/1000 each)"
+proof = "P3"
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['driver_held|rm\.ready']
+
+[[step]]
+send = "run bobbinrun"
+wait = 20
+
+[[step]]
+send = "hw bobbinrun"
+wait = 6
+expect = [
+  '\[bobbinrun\] compiled kernel=vector_add bytes=\d+ regs=\d+',
+  '\[bobbinrun\] pass=cpu fence=0xb0bb1001 expected=0xb0bb1001 ok=1000 untouched=24 wrong=0',
+  '\[bobbinrun\] pass=satin fence=0xb0bb1002 expected=0xb0bb1002 ok=1000 untouched=24 wrong=0',
+  '\[bobbinrun\] complete kernel=vector_add n=1000 passes=cpu,satin',
+]
+forbid = ['bobbinrun\.fatal', '\[bobbinrun\] stopped', 'lost=[1-9]', '(?i)panic']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '0 s in: .*faulted']
