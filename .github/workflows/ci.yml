@@ -136,10 +136,10 @@ jobs:
       run: bash scripts/volumes_host_gate.sh
     - name: Program record pool size rule on the host
       run: bash scripts/record_pool_host_gate.sh
-    - name: Boot framebuffer inventory rules on the host
-      run: bash scripts/boot_fb_inventory_host_gate.sh
     - name: Program row pool rules on the host
       run: bash scripts/program_pool_host_gate.sh
+    - name: Boot framebuffer inventory rules on the host
+      run: bash scripts/boot_fb_inventory_host_gate.sh
     - name: IOMMU tables, page tables and lending window on the host
       run: bash scripts/iommu_host_gate.sh
     - name: Per-core I/O lanes (shared rings, adaptive polling, NVMe queues, RSS) on the host
@@ -234,6 +234,8 @@ jobs:
       run: cargo test --locked -p sex-extensions
     - name: Kaleidoscope agent control (MCP over HTTP, page snapshots, screenshots)
       run: cargo test --locked -p sex-cobrowse
+    - name: X9 compute offload scheduler and RRNS sharded matrix offload
+      run: cargo test --locked -p sex-x9-offload
     - name: Settings schema, file format, protocol and the Settings program's pages
       run: bash scripts/settings_host_gate.sh
     - name: egui backend (input mapping, CPU rasterizer, whole frames of the egui demo)
@@ -632,6 +634,21 @@ jobs:
         bash scripts/selfbuild/build_sexbuild.sh "$RUNNER_TEMP/b6-tools/sexbuild" 2>&1 | tail -n 5
         python3 scripts/selfbuild/stage_program_tree.py \
           --work "$RUNNER_TEMP/b6-stage" --out "$RUNNER_TEMP/b6-tools/stage.tar" 2>&1 | tail -n 5
+    - name: Keep the tools for a build on the x17 (manual runs only)
+      if: github.event_name == 'workflow_dispatch'
+      uses: actions/upload-artifact@v4
+      with:
+        name: x17-selfbuild-kit
+        retention-days: 7
+        compression-level: 1
+        if-no-files-found: error
+        path: |
+          ${{ runner.temp }}/b3-kept/rustc
+          ${{ runner.temp }}/b3-rustc/cargo
+          ${{ runner.temp }}/b7-clang/clang
+          ${{ runner.temp }}/b6-tools/wild
+          ${{ runner.temp }}/b6-tools/sexbuild
+          ${{ runner.temp }}/b6-tools/stage.tar
     - name: SexOS builds and runs a std program (native cargo, rustc and wild)
       run: |
         # About 40 crates: minutes with KVM, far longer under emulation.
@@ -1425,6 +1442,14 @@ jobs:
       run: python3 scripts/rg_fd_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/rg-fd"
     - name: bat
       run: python3 scripts/bat_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/bat"
+    - name: Rust command-line ports (jaq, eza, dust, tokei, hyperfine) graft from Patchwork and run
+      run: |
+        truncate -s 1G "$RUNNER_TEMP/blank-cli-ports.img"
+        python3 scripts/cli_ports_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-cli-ports.img" --out "$RUNNER_TEMP/sexos-runtime/cli-ports"
+    - name: git on gitoxide grafts, clones and fetches over smart HTTP, and commits
+      run: |
+        truncate -s 1G "$RUNNER_TEMP/blank-git.img"
+        python3 scripts/git_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-git.img" --out "$RUNNER_TEMP/sexos-runtime/git"
     - name: Python 3.13 interpreter (CPython)
       run: python3 scripts/python_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/python"
     - name: Store program and the +pkg run grant

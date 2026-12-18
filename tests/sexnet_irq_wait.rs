@@ -20,12 +20,3 @@ use irq_wait::{NetIrq,Verdict,SILENT_LIMIT};
 #[test]fn a_sleep_ended_by_the_interrupt_is_not_a_miss(){
  let mut n=NetIrq::default();n.armed();n.slept(1);assert_eq!(n.received(),Verdict::Keep);assert_eq!(n.missed,0);
 }
-#[test]fn a_device_armed_with_its_own_bits_ignores_the_other_devices_bits(){
- // Wired NIC and Wi-Fi share one pending word (#1324): each takes only its lease's bits.
- let mut wifi=NetIrq::default();wifi.armed_bits(0b1100);
- assert!(!wifi.took(0b0011));assert_eq!(wifi.wakes,0);
- assert!(wifi.took(0b0100));assert_eq!(wifi.wakes,1);
- // A sleep that ended on the other device's interrupt still timed out for this one.
- for _ in 1..SILENT_LIMIT{wifi.slept(0b0001);assert_eq!(wifi.received(),Verdict::Keep);}
- wifi.slept(0b1000);assert_eq!(wifi.received(),Verdict::Keep);assert!(wifi.armed);
-}

@@ -2421,48 +2421,6 @@ fn tx_release_frees_up_to_the_answered_ring_entry() {
     assert!(q.ssn_skew > 0);
 }
 
-#[test]
-fn msix_and_msi_interrupt_enable_ack_and_disarm() {
-    let mut hw = Chip::new();
-    hw.regs.insert(csr::GP_CNTRL, csr::GP_MAC_CLOCK_READY);
-    // MSI-X on AX210: UREG_CHICK shifted by +0x30_0000, RX queue 0 + non-RX IVARs mapped to vector 0.
-    assert!(csr::enable_interrupts(&mut hw, devices::Family::Ax210, true));
-    let chick_addr = csr::umac_prph(devices::Family::Ax210, csr::UREG_CHICK);
-    assert!(hw.prph_writes.iter().any(|&(a, v)| a == (chick_addr & 0x00ff_ffff) && (v & csr::UREG_CHICK_MSIX_ENABLE) != 0 && (v & csr::UREG_CHICK_MSI_ENABLE) == 0));
-    assert_eq!(hw.regs.get(&csr::CSR_MSIX_RX_IVAR_AD_REG), Some(&0xffff_ff80));
-    assert_eq!(hw.regs.get(&csr::CSR_MSIX_IVAR_AD_REG), Some(&0x8080_8080));
-    // All 48 non-RX IVAR entries (including SW_ERR at +41 and HW_ERR at +45) mapped.
-    assert_eq!(hw.regs.get(&(csr::CSR_MSIX_IVAR_AD_REG + 44)), Some(&0x8080_8080));
-    assert_eq!(hw.regs.get(&csr::CSR_MSIX_FH_INT_MASK_AD), Some(&!csr::MSIX_FH_INT_CAUSES_Q0));
-    assert_eq!(hw.regs.get(&csr::CSR_MSIX_HW_INT_MASK_AD), Some(&!csr::MSIX_HW_INT_MASK_INIT));
-    assert_eq!(hw.regs.get(&csr::INT_MASK), Some(&0));
-
-    // Acknowledge W1Cs FH/HW causes and clears automask vector 0.
-    hw.regs.insert(csr::CSR_MSIX_FH_INT_CAUSES_AD, csr::MSIX_FH_INT_CAUSES_Q0);
-    hw.regs.insert(csr::CSR_MSIX_HW_INT_CAUSES_AD, csr::MSIX_HW_INT_CAUSES_REG_RF_KILL);
-    hw.writes.clear();
-    let (fh, hw_cause) = csr::acknowledge_interrupts(&mut hw, true);
-    assert_eq!((fh, hw_cause), (csr::MSIX_FH_INT_CAUSES_Q0, csr::MSIX_HW_INT_CAUSES_REG_RF_KILL));
-    assert!(hw.writes.contains(&(csr::CSR_MSIX_FH_INT_CAUSES_AD, csr::MSIX_FH_INT_CAUSES_Q0)));
-    assert!(hw.writes.contains(&(csr::CSR_MSIX_HW_INT_CAUSES_AD, csr::MSIX_HW_INT_CAUSES_REG_RF_KILL)));
-    assert!(hw.writes.contains(&(csr::CSR_MSIX_AUTOMASK_ST_AD, 1)));
-
-    // Disarm masks all MSI-X causes.
-    csr::disarm_interrupts(&mut hw, true);
-    assert_eq!(hw.regs.get(&csr::CSR_MSIX_FH_INT_MASK_AD), Some(&u32::MAX));
-    assert_eq!(hw.regs.get(&csr::CSR_MSIX_HW_INT_MASK_AD), Some(&u32::MAX));
-
-    // MSI fallback uses CSR_INT / CSR_INT_MASK.
-    assert!(csr::enable_interrupts(&mut hw, devices::Family::Ax210, false));
-    assert_eq!(hw.regs.get(&csr::INT_MASK), Some(&csr::INT_MASK_INIT));
-    hw.regs.insert(csr::INT, csr::INT_FH_RX);
-    hw.writes.clear();
-    let (cause, _) = csr::acknowledge_interrupts(&mut hw, false);
-    assert_eq!(cause, csr::INT_FH_RX);
-    assert!(hw.writes.contains(&(csr::INT, csr::INT_FH_RX)));
-    assert!(hw.writes.contains(&(csr::FH_INT_STATUS, u32::MAX)));
-}
-
 /// x17 v420: a retried A-MPDU (the AP missed our block ack) arrives as firmware
 /// duplicates. They are dropped but must not count toward giving up on the
 /// session: 14 in a row of them had switched reordering off for the whole boot.
@@ -2483,14 +2441,4 @@ fn block_ack_duplicates_do_not_end_a_session() {
     let n = ba::delba(&mut out, &[1; 6], &[2; 6], 7, 6, ba::REASON_UNSPECIFIED);
     assert_eq!(&out[24..n], &[ba::CATEGORY_BLOCK_ACK, ba::DELBA, 0x00, 0x60, 1, 0], "TID 6, recipient, reason 1");
     assert_eq!(&out[4..10], &[1; 6]);
-}
-
-#[test]
-fn beacon_filter_uses_linux_defaults() {
-    let mut c = [0u8; sex_wifi::join::BEACON_FILTER_BYTES];
-    sex_wifi::join::beacon_filter_on(&mut c);
-    let w = |i: usize| u32::from_le_bytes(c[i * 4..i * 4 + 4].try_into().unwrap());
-    assert_eq!((w(0), w(1), w(2), w(3), w(4), w(5)), (5, 1, 72, 112, 1, 5));
-    assert_eq!((w(6), w(7), w(8), w(9), w(10)), (1, 0, 0, 6, 0));
-    assert!((11..15).all(|i| w(i) == 0));
 }

@@ -20,6 +20,8 @@ struct App {
     reusable:bool,boot_task:u32,generation:u32,rebirthing:bool,pristine:u64,entry:u64,stack_top:u64,
     /// Shell took this run's pages because it ignored Close; retire need not find them.
     forced:bool,
+    /// `OPEN` took this row for the Shell and no program has been loaded since (`pool`).
+    open:bool,
     /// The BOOT image's manifest, and the arena a disk program and every run's heap use:
     /// a span of address space only this row maps, with page tables made at BOOT and
     /// frames lent per run.
@@ -51,7 +53,7 @@ struct Watch{holder:u32,task:u32,last:u64,tries:u8,sent:bool}
 impl Watch{const NONE:Self=Self{holder:0,task:0,last:0,tries:0,sent:false};}
 impl App {const fn new()->Self{Self{target:0,task:0,main:0,trampoline:0,pkey:0,surface:0,
     pages:alloc::vec::Vec::new(),count:0,captured:false,ready:false,pool:0,
-    coordinator:0,pager:0,services:[0;5],acked:0,identity:Incarnation::EMPTY,predecessor:0,activated:false,retired:false,reusable:false,boot_task:0,generation:0,rebirthing:false,pristine:0,entry:0,forced:false,stack_top:0,boot_pages:[PrivatePage::EMPTY;64],boot_count:0,arena:0,arena_pages:0,image_pages:0,grown:0,stack_pages:0,out:0,stack:alloc::vec::Vec::new(),last_hint:[0;6],hinted:0,kicked:false,waits:0,tries:[0;6],watch:[Watch::NONE;2],loans:[Lent::NONE;LOANS]}}}
+    coordinator:0,pager:0,services:[0;5],acked:0,identity:Incarnation::EMPTY,predecessor:0,activated:false,retired:false,reusable:false,boot_task:0,generation:0,rebirthing:false,pristine:0,entry:0,forced:false,open:false,stack_top:0,boot_pages:[PrivatePage::EMPTY;64],boot_count:0,arena:0,arena_pages:0,image_pages:0,grown:0,stack_pages:0,out:0,stack:alloc::vec::Vec::new(),last_hint:[0;6],hinted:0,kicked:false,waits:0,tries:[0;6],watch:[Watch::NONE;2],loans:[Lent::NONE;LOANS]}}}
 impl App {
     /// Sets manifest entry `i`, growing the manifest by one when `i` is its end.
     fn put(&mut self,i:usize,page:PrivatePage){
@@ -157,6 +159,10 @@ pub fn init(pager:u32,coordinator:u32,catalog:&[(u32,u64)],services:[u32;5]){
         app.ready=true;
         crate::serial_println!("[boot.app.resources] target={} task={} surface={} slot={} private_pages={} private_bytes={} required={} pager={} coordinator={} metadata=retained",target,app.task,surface,slot,app.count,bytes,REQUIRED,pager,coordinator);
     }
+    let shell=crate::ipc::DOMAIN_REGISTRY.get(coordinator).expect("APP_COORDINATOR_MISSING");
+    let slot=sex_pdx::program_pool::POOL_SLOT;
+    assert!(shell.find_capability(slot as u32).is_none(),"APP_POOL_SLOT_OCCUPIED");
+    shell.grant_capability(slot as u64,CapabilityData::ProgramPool);
     // Every captured physical frame belongs to exactly one private app pool.
     for i in 0..MAX_APPS{for j in 0..i{for page in &apps[i].pages[..apps[i].count]{assert!(!apps[j].pages[..apps[j].count].iter().any(|p|p.expected&PHYSICAL_MASK==page.expected&PHYSICAL_MASK),"APP_CROSS_IMAGE_ALIAS");}}}
 }
@@ -290,7 +296,39 @@ fn dead(app:&App)->Result<(),u64>{
 pub fn accepts_ipc(target:u32)->bool{
     !TARGETS.iter().enumerate().any(|(i,t)|t.load(Ordering::Acquire)==target && (TERMINAL[i].load(Ordering::Acquire)||DORMANT[i].load(Ordering::Acquire)))
 }
-pub fn status(pd:&ProtectionDomain,slot:u64,kind:u64)->[u64;5]{
+/// Puts a run's reserved image pages back in its leaves and gives them to its view.
+fn map_image(app:&App)->Result<usize,u64>{
+    let (id,pages)=(app.target,&app.pages[..app.count]);
+    let count=restore_reserved_pages(pages,
+        |leaf|unsafe{core::ptr::read_volatile(leaf as *const u64)},
+        |leaf,value|unsafe{core::ptr::write_volatile(leaf as *mut u64,crate::program_tenancy::restored(id,leaf,value))},
+        |_|{})?;
+    crate::smp::tlb::flush_pages(count,pages.iter().map(|p|p.va));
+    crate::program_tenancy::adopt(id,pages);
+    Ok(count)
+}
+/// A row's first run may start once the row before it has started (a program row) or
+/// has fully ended (any other row).
+fn follows(old:&App)->bool{if old.reusable{old.activated}else{old.retired&&old.acked==REQUIRED&&dead(old).is_ok()}}
+/// The Shell's pool call (`sex_pdx::program_pool`): take a free row, give one back, read
+/// the rows. The rows are read from their records here; `serve` holds the rules.
+fn pool(pd:&ProtectionDomain,slot:u64,op:u64,word:u64)->Result<[u64;5],u64>{
+    use crate::program_pool_state::{serve,Facts,Seen};
+    let slot=crate::capability_slot::decode_capability_slot(slot).ok_or(INVALID)?;
+    if !matches!(pd.find_capability(slot).map(|c|c.data),Some(CapabilityData::ProgramPool)){return Err(INVALID)}
+    let mut apps=apps_lock!().ok_or(RETRY)?;
+    let at=|apps:&[App;MAX_APPS],row:usize|apps.iter().position(|a|a.ready&&a.reusable&&Some(a.target)==sex_pdx::program_pool::target_of(row));
+    let rows:[Option<Seen>;sex_pdx::program_pool::ROWS]=core::array::from_fn(|row|{
+        let a=&apps[at(&apps,row)?];
+        let facts=Facts{open:a.open,started:a.activated,preparing:a.rebirthing,released:a.retired,alive:dead(a)==Err(LIVE)};
+        Some(Seen{facts,follows:apps.iter().find(|b|b.ready&&b.target==a.predecessor).is_some_and(follows),target:a.target,task:a.task})
+    });
+    let (reply,change)=serve(op,word,&rows)?;
+    if let Some((row,open))=change{let i=at(&apps,row).ok_or(INVALID)?;apps[i].open=open;}
+    Ok(reply)
+}
+pub fn status(pd:&ProtectionDomain,slot:u64,kind:u64,word:u64)->[u64;5]{
+    if kind>=sex_pdx::program_pool::OPEN{return pool(pd,slot,kind,word).unwrap_or_else(|e|[e,0,0,0,0])}
     let result=(||{let g=grant(pd,slot)?;let apps=apps_lock!().ok_or(RETRY)?;
         let app=apps.iter().find(|a|a.ready&&a.target==g.target_pd).ok_or(DENIED)?;
         g.authorize(pd.id,app.target,app.boot_task,QUERY)?;
@@ -319,7 +357,7 @@ pub fn activation(pd:&ProtectionDomain,slot:u64,kind:u64,len:u64)->[u64;5]{
             if new.rebirthing{return Err(RETRY)}
             let len=usize::try_from(len).map_err(|_|INVALID)?;
             if !new.activated{
-                let ready=if old.reusable{old.activated}else{old.retired&&old.acked==REQUIRED&&dead(old).is_ok()};
+                let ready=follows(old);
                 if !ready{return Err(RETRY)}
                 let task=apps[ni].boot_task;
                 let copy=checked_program_image(len,g.image_source)?;
@@ -336,7 +374,7 @@ pub fn activation(pd:&ProtectionDomain,slot:u64,kind:u64,len:u64)->[u64;5]{
         // Once consumed, replay never revalidates or restores retired leaves.
         if new.activated{return Ok(reply_of(new,if TERMINAL[ni].load(Ordering::Acquire){3}else{2}))}
         // A program row can start once the row before it has started; it need not have ended.
-        let ready=if old.reusable{old.activated}else{old.retired && old.acked==REQUIRED && dead(old).is_ok()};
+        let ready=follows(old);
         let reply=reply_of(new,if ready{1}else{0});
         if kind==0{return Ok(reply)}
         if kind==2{return Err(DENIED)}
@@ -355,16 +393,10 @@ pub fn activation(pd:&ProtectionDomain,slot:u64,kind:u64,len:u64)->[u64;5]{
             || state.phase!=Phase::Constructed || state.owner_core.is_some() || state.exited{return Err(DENIED)}
         if !tramp.is_null(){let s=unsafe{(*tramp).state.snapshot()};
             if s.phase!=Phase::Constructed || s.owner_core.is_some() || s.exited{return Err(DENIED)}}
-        let id=new.target;
-        let count=restore_reserved_pages(&new.pages[..new.count],
-            |leaf|unsafe{core::ptr::read_volatile(leaf as *const u64)},
-            |leaf,value|unsafe{core::ptr::write_volatile(leaf as *mut u64,crate::program_tenancy::restored(id,leaf,value))},
-            |_|{})?;
-        crate::smp::tlb::flush_pages(count,new.pages[..new.count].iter().map(|p|p.va));
-        crate::program_tenancy::adopt(id,&new.pages[..new.count]);
+        let count=map_image(new)?;
         // All fallible validation is above. IF is masked by the syscall
         // entry. Publish authority and receipt before scheduler publication.
-        let new=&mut apps[ni];new.activated=true;
+        let new=&mut apps[ni];new.activated=true;new.open=false;
         DORMANT[ni].store(false,Ordering::Release);
         assert!(crate::scheduler::SCHEDULERS[0].activate_task(main),"SUCCESSOR_EXCLUSIVE_COMMIT");
         crate::serial_println!("[app.activation.committed] logical={} incarnation={} predecessor={} successor={} task={} surface={} pages={} runtime_alloc=0 runtime_mint=0 bsp=1",g.logical_app,g.incarnation,g.predecessor,g.successor,g.successor_task,new.surface,count);
@@ -526,11 +558,13 @@ fn live(app:&App,pd:&ProtectionDomain)->Result<u32,u64>{
 /// `then` runs with the program table still held, so no page can go out to Denim or
 /// end with its run before the loan is recorded: `denim_out` and `retire` take the table
 /// first too, and then the VM lock (`vmx::lent`, `vmx::revoke`). Lock order: table, VMs.
-pub fn heap_frames<R>(pd:&ProtectionDomain,va:u64,pages:usize,writable:bool,out:&mut alloc::vec::Vec<u64>,then:impl FnOnce(&[u64])->Result<R,u64>)->Result<R,u64>{
+pub fn heap_frames<R>(pd:&ProtectionDomain,shown:u32,va:u64,pages:usize,writable:bool,out:&mut alloc::vec::Vec<u64>,then:impl FnOnce(&[u64])->Result<R,u64>)->Result<R,u64>{
     use sex_pdx::vm as v;
     let apps=apps_lock!().ok_or(v::BUSY)?;
     let app=apps.iter().find(|a|a.ready&&a.target==pd.id).ok_or(v::DENIED)?;
     live(app,pd).map_err(|_|v::DENIED)?;
+    // Or pages of the run's pixels, as the service that shows them (`shown`) maps them.
+    if shown!=0{crate::pixel_pages::frames(pd.id,shown,va,pages,out).ok_or(v::DENIED)?;return then(out)}
     let heap=app.arena+(app.image_pages*4096) as u64;
     let first=(va.checked_sub(heap).ok_or(v::DENIED)?/4096) as usize;
     if va&0xFFF!=0||first.checked_add(pages).map_or(true,|end|end>app.grown){return Err(v::DENIED)}
@@ -665,7 +699,7 @@ fn rebirth(apps:&mut [App;MAX_APPS],index:usize,image:Option<usize>,source:Optio
             let main=target.main_task.load(Ordering::Acquire);
             unsafe{(*main).rearm(task,app.entry,app.stack_top,target);}
         }
-        app.task=task;app.acked=0;app.hinted=0;app.kicked=false;app.waits=0;app.retired=false;app.rebirthing=true;app.forced=false;
+        app.task=task;app.acked=0;app.hinted=0;app.kicked=false;app.waits=0;app.retired=false;app.rebirthing=true;app.forced=false;app.open=false;
         DORMANT[index].store(true,Ordering::Release);
         TERMINAL[index].store(false,Ordering::Release);
         crate::serial_println!("[app.rebirth.begin] target={} task={} generation={}",app.target,task,app.generation);
@@ -676,13 +710,7 @@ fn rebirth(apps:&mut [App;MAX_APPS],index:usize,image:Option<usize>,source:Optio
     if app.acked!=REQUIRED {return Ok(5)}
     let target=crate::ipc::DOMAIN_REGISTRY.get(app.target).ok_or(DENIED)?;
     let main=target.main_task.load(Ordering::Acquire);
-    let id=app.target;
-    let count=restore_reserved_pages(&app.pages[..app.count],
-        |leaf|unsafe{core::ptr::read_volatile(leaf as *const u64)},
-        |leaf,value|unsafe{core::ptr::write_volatile(leaf as *mut u64,crate::program_tenancy::restored(id,leaf,value))},
-        |_|{})?;
-    crate::smp::tlb::flush_pages(count,app.pages[..app.count].iter().map(|p|p.va));
-    crate::program_tenancy::adopt(id,&app.pages[..app.count]);
+    let count=map_image(app)?;
     app.rebirthing=false;app.acked=0;
     DORMANT[index].store(false,Ordering::Release);
     assert!(crate::scheduler::SCHEDULERS[0].activate_task(main),"REBIRTH_EXCLUSIVE_COMMIT");
@@ -936,6 +964,14 @@ fn gone(app:&mut App,recipient:usize){
     crate::serial_println!("[app.service.ack] target={} task={} holder={} role={} acked={} required={} gone=1",app.target,app.task,app.services[recipient],1u8<<recipient,app.acked,REQUIRED);
 }
 /// Returns whether any row still has lifecycle work in flight (or the table was busy).
+/// Is `recipient` due a hint now? Counts the attempt when it is: the first, or the next
+/// after its gap.
+fn due(app:&mut App,recipient:usize,now:u64)->bool{
+    let bit=1u8<<recipient;
+    if app.hinted&bit!=0 && now.wrapping_sub(app.last_hint[recipient])<gap(app.tries[recipient]){return false}
+    app.tries[recipient]=if app.hinted&bit!=0{app.tries[recipient].saturating_add(1)}else{0};app.hinted|=bit;app.last_hint[recipient]=now;
+    true
+}
 pub fn poll_exit_notifications()->bool{
     let Some(mut apps)=APPS.try_lock()else{return true};
     let mut busy=false;
@@ -953,9 +989,9 @@ pub fn poll_exit_notifications()->bool{
             for recipient in 0..5 {
                 let bit=1u8<<recipient;
                 if app.acked&bit==0{gone(app,recipient);}
-                if app.acked&bit!=0 || (app.hinted&bit!=0 && now.wrapping_sub(app.last_hint[recipient])<gap(app.tries[recipient])){continue}
+                if app.acked&bit!=0{continue}
                 let Some(pd)=crate::ipc::DOMAIN_REGISTRY.get(app.services[recipient])else{continue};
-                app.tries[recipient]=if app.hinted&bit!=0{app.tries[recipient].saturating_add(1)}else{0};app.hinted|=bit;app.last_hint[recipient]=now;
+                if !due(app,recipient,now){continue}
                 crate::ipc::notify(pd,sex_pdx::app_lifecycle::OP_APP_REBORN,[app.target as u64,app.task as u64,0]);
             }
             continue;
@@ -973,12 +1009,10 @@ pub fn poll_exit_notifications()->bool{
         for recipient in 0..6{
             if recipient<5 && app.acked&(1<<recipient)==0{gone(app,recipient);}
             if recipient<5 && app.acked&(1<<recipient)!=0{continue}
-            let bit=1u8<<recipient;
-            if app.hinted&bit!=0 && now.wrapping_sub(app.last_hint[recipient])<gap(app.tries[recipient]){continue}
             let holder=if recipient==5{app.pager}else{app.services[recipient]};
             let Some(pd)=crate::ipc::DOMAIN_REGISTRY.get(holder)else{continue};
             // Back off full queues too; every unsuccessful attempt remains pending.
-            app.tries[recipient]=if app.hinted&bit!=0{app.tries[recipient].saturating_add(1)}else{0};app.hinted|=bit;app.last_hint[recipient]=now;
+            if !due(app,recipient,now){continue}
             let sent=crate::ipc::notify(pd,sex_pdx::app_lifecycle::OP_APP_EXIT,[app.target as u64,app.task as u64,0]);
             // The first sends, then each doubling: a row that stays in use says which holder
             // it waits for (and whether that holder's inbox is full) without filling the log.

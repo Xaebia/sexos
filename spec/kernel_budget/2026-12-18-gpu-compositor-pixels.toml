@@ -1,0 +1,2 @@
+change = 35
+reason = "Display offers a program's pixel pages to the GPU service's device, read only (dma_lend OP_OFFER_SHOWN), so the RTX can draw windows without a copy: the offer is recorded against the program and ends with its run like its own; the driver takes it with the existing OP_LEND_SELF. Kernel side: the dispatch arm, reading the frames behind Display's view (pixel_pages::frames) under the program table lock, and the offerer check in lend_client. The range and offerer rules are in sex-iommu (offer.rs)."

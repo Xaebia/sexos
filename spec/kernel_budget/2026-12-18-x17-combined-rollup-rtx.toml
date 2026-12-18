@@ -1,2 +1,0 @@
-change = 60
-reason = "x17 image tree only: the rollup (boot tables, boot loader) and the RTX fold (GPU loan, sweep grants, boot framebuffer queries) each used master's free budget lines; together they need 54 more. Not a new kernel function."

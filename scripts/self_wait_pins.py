@@ -21,48 +21,18 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
-    ('timed', 'servers/sexnet/src/main.rs', '1a55fe9afe52ea28e0c214f4c6595c9e765d326eed6328520c442b2860bb0c93'),  # x17 tree: network_owner walks Net's own lifecycle slot list; no wait added or changed, 2026-12-18
+    ('observer', 'kernel/src/app_resources.rs', '3dea4f7796f17efc5ca6769ded21a6d8fb6976399c544945331daa25f394853b'),  # x17 combined tree: program pool calls, GPU compositor pixel loans and the kernel half-size slice 1 together; no wait added, 2026-12-18
 
-    ('timed', 'servers/sexnet/src/main.rs', '66c900c3691c90adea6ec73bf2a6bb9f4e7a3d05cabb33b0734f356326484549'),  # x17 tree: exit custody built with Net's own lifecycle slot list; no wait added or changed, 2026-12-18
+    ('observer', 'kernel/src/app_resources.rs', '41955e0ec69141e71fdb7c2ba01931da563be09ccaa6b20ba9550986d3403685'),  # heap_frames reads pixel frames under the program table lock: same lock order as retire (table, then pixel rows), no wait, 2026-12-18
 
-    ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of the program pool lifecycle slot lookup into the x17 tree; grant data unchanged, 2026-12-18
+    ('observer', 'kernel/src/app_resources.rs', '5711f24202a663ca3424491089d61a139651f790bb41a59899cd3382e6173f82'),  # program pool calls: pool() only try-locks the records and never waits; map_image and due are folds of code already pinned, 2026-12-18
 
-    ('timed', 'servers/sexnet/src/main.rs', 'e57e4e76e29d4abdb6259ca6eada5ab66f7eecb1f6f5fa253611e16a7e3d7b0e'),  # merge of the program pool slot map into the x17 tree; no wait added or changed, 2026-12-18
+    ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of master (RTX fold 1501) with the program pool lifecycle grants: both reviewed, grants only at BOOT, 2026-12-18
 
-    ('timed', 'apps/spindle/src/main.rs', '2811ae055a042842c4609d02ea5a4a8e160961fb7bb649f54ed01d02e404952a'),  # merge only: the x17 tree's idle loop (tether wake_in, PR 1511) kept; the rollup's next_wait_ms loop not taken; no wait added, 2026-12-18
+    ('observer', 'kernel/src/app_resources.rs', '02e686f6638e9ecc21b7d7c62405974c6d63882bfa03b3df91490555ce27f390'),  # master merged (rollup 1504 loader change) with the pool's per-holder lifecycle slot lookup in init; grant data unchanged, 2026-12-18
 
-    ('timed', 'servers/sexnet/src/main.rs', '004d3c3ee86c81a1e292d7f8a642368f773ac737d7efd6e9edfcaf72226816d2'),  # merge only: the x17 tree's loop kept as is, plus the rollup's 10 s [net.engine] report line; no wait added or changed, 2026-12-18
+    ('timed', 'servers/sexnet/src/main.rs', '9353b830202ae8d41d5562f93f20f18efdf429366aed168cbe13f595b2bb3b4c'),  # master merged (rollup 1504): network_owner and exit custody use Net's own lifecycle slot list; no wait added or changed, 2026-12-18
 
-    ('observer', 'kernel/src/app_resources.rs', '619838006bec92261fcea4daf28b116b62f1fbe4bf182e5a8712f939895fca31'),  # merge of rollup 1504 with the RTX fold: both sides' reviewed changes, no new observer path, 2026-12-18
-
-    ('timed', 'kernel/src/init.rs', 'fn-v1:63adcb843c3345307e10f18b1b940278a7bbef2f896805cf0c09412da7b1f346'),  # merge of rollup 1504 with the RTX fold: SEALED route table replaces three hand grants, GPU sweep grant loop kept; no wait added, 2026-12-18
-
-    ('observer', 'kernel/src/app_resources.rs', 'b3a941875178f967d8ab638117394d9208ce453246106a49b9f21db8446f9850'),  # watches(holder, client): a read of the watch table under the program table lock (no observer change; GPU memory loan), 2026-12-06, 2026-12-06
-    ('timed', 'kernel/src/init.rs', 'fn-v1:d84f13ac54760bebbe8a0cc21f7d8242e0cc4b1b9fc71738903fff9fdb51a9c6'),  # GPU service joins boot routes (Files firmware read) and gets a service arena; no wait change, 2026-12-10
-    ('timed', 'servers/sexnet/src/main.rs', '626c1480ad91e9de018dd8d9f80692b009da8f031b0bedbc753d10451f1e3b68'),  # Wi-Fi turn reads the clock once (nothing in the turn blocks); message counter only; waits unchanged, 2026-12-18, 2026-12-18
-
-    ('timed', 'servers/sexnet/src/main.rs', '84f049a68599698cb5d13cc0f31b7f004913a9ddeaab22fc86b2284c34a532ff'),  # PR 1324: wired path back to master (fresh ticks per call, wired irq takes any bit); Wi-Fi sleeps unchanged, 2026-12-18
-
-    ('timed', 'servers/sexnet/src/main.rs', '0766e2014875d87c50acb6c871f87d5ab6e8322db750f345f4f143cad9bdb12b'),  # PR 1324: requests use fresh ticks after the listen and sexnet yields after each message again; waits unchanged, 2026-12-17
-
-    ('timed', 'servers/sexnet/src/main.rs', '607f3fb3ea58a819c5a9cec2f50185429b71b4b3aa64776d34f69d236d6ed349'),  # Wi-Fi idle waits 64 ticks on its own task (#1324); wired path unchanged, 2026-12-17
-
-    ('timed', 'servers/sexnet/src/main.rs', 'd5903b1da5dec900b12382eb7b452fe2e79d198de38f63ea20ab238e9b4c22bb'),  # Wi-Fi idle waits 64 ticks on its own task (#1324); wired path unchanged; network jobs no longer throttled, 2026-12-17
-
-    ('timed', 'servers/sexnet/src/main.rs', 'e9dd918a188e07b8630851af03f80b815611dbdad76b5b786125a23709afadae'),  # #1324: Wi-Fi MSI/MSI-X armed, idle sexnet sleeps 64 ms; wifi_transport keeps polling, 2026-12-17
-
-    ('timed', 'servers/sexnet/src/main.rs', '8ebbfe9214e71a9a5b6fe4bc58474caafbf1ac15380b5a417c9a1d0f133a557b'),  # PR 1324 after merge: source receipts read fresh ticks again; Wi-Fi transport joins the timed receive loop via polling; no new wait, 2026-12-12, 2026-12-12
-
-    ('timed', 'servers/sexnet/src/main.rs', '92e893950d90ef8c04163b737898a8ebed52c1718dc5608d08cf964c45abc956'),  # merge of master (wired D3hot when Wi-Fi carries IP) into Wi-Fi MSI idle #1324; irq take skips a sleeping wired card, no new wait, 2026-12-12, 2026-12-12
-
-    ('timed', 'servers/sexnet/src/main.rs', '28489b45c466eb552704e842c8231609a4902cc2c9782b305edbb9707383969d'),  # O(1) lifecycle owner lookup, cached region VA, and shared tick timestamp (two-tick fallback envelope unchanged), 2026-12-07
-
-    ('timed', 'servers/sexnet/src/main.rs', 'fb66778aeb3572287571b4639a30f57eb7ce0c168ae9f00472e5dcef7ca531df'),  # Wi-Fi MSI-X/MSI interrupt arming and 64-tick idle sleep (two-tick fallback envelope unchanged), 2026-12-07
-    ('observer', 'servers/silk-shell/src/main.rs', 'wait-v2:d51a2850b21e23655598c70aac239b3a6db6868c6e21fa73a9f71c6307d9ad1e'),  # x17 rollup: #1306 proof switch removal deletes yield spins from proof-only code; live observer path unchanged, 2026-12-17
-
-    ('timed', 'servers/sexnet/src/main.rs', 'f86928ea80829d09493729fad56d317ee4fd2dd94f2c81a46ec2ed73ede16a23'),  # x17 rollup: #1293 proof-profile removal; live wait loop unchanged, 2026-12-17
-
-    ('timed', 'apps/spindle/src/main.rs', '6e3f8d1cf5bfcff65c0e64540d809cb33b18c950a8b96cef63e6997a8e35896f'),  # x17 rollup: #1460 timed wait (sys_wait_self_ticks on the earliest deadline, wakes on any message) combined with #1301 switch removal, 2026-12-17
     ('timed', 'servers/sexnet/src/main.rs', '1a13f39b140a9a08ec29e4d3ab7c844de71df26e77b8e4dfc877a3956b9dba37'),  # network_owner looks program rows up at Net's pool slots; same queries, no new waits, 2026-12-18
 
     ('timed', 'servers/sexnet/src/main.rs', '6d860e8e5571aa7d2df946a69701e0d1c1213b56cfbce339ac0c9d835ae4b567'),  # exit custody built with Net's own lifecycle slot list; no wait added or changed, 2026-12-18
@@ -84,6 +54,31 @@ PINS = (
     ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:5d67341567a6cc391eb8b204f050c703b6984d4fb7eb78c3271bb669b76e0ba3'),  # program pool: program_pool is now re-exported from app_catalog (pub use); no wait, yield or listen changed, 2026-12-18
 
     ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:4d14fb9c83a811b26ec54b9bf8dbc17bb95fa45d2fb2df446283b65037c5de80'),  # program_pool module line and a compile-time check that its call number equals app_lifecycle::SYS_INFO; no wait added or changed, 2026-12-18
+    ('timed', 'kernel/src/pd/create.rs', 'fn-v1:30667fb84b62ef27332c39ac8ec960d26d7d9e2e6654b8069c2c7f5f43655f02'),  # Call unified crate::elf::load_elf instead of duplicate loader/elf; no wait change, 2026-12-18
+
+    ('observer', 'kernel/src/crash_log.rs', 'e1ce4515abd8b3fedf30daceb1b627e550f1dcc34cf7126e1a43c531661ba564'),  # Store raw fault reason and restart count in Record instead of ring-0 human formatting; no wait change, 2026-12-18
+
+    ('observer', 'kernel/src/core_local.rs', '48dd596e8d66ef3b9885376eb30e4255aa8f1ae803bf577b4d2771ddd5f3d097'),  # Remove unused get_pd and validate_core_state dead helpers; no wait change, 2026-12-18
+
+    ('timed', 'kernel/src/smp.rs', 'c86fee46b4530b3df8aba5fec6b34fe8787b1a4ebd9c5195cc0d9ea256219059'),  # Remove unused flush_pages_local dead helper; no wait change, 2026-12-18
+
+    ('timed', 'kernel/src/pd/create.rs', 'fn-v1:f3fa5fa334cf860544b2f9982c76c52db99283f0837caa6032b17493334ec486'),  # Call unified crate::elf::load_boot_domain_elf instead of duplicate loader/elf; no wait change, 2026-12-18
+
+    ('timed', 'kernel/src/init.rs', 'fn-v1:c1ea073b1cd9ae1aef15ed0eb9fc99c2a4a254f53fba493b5c68ec68cf498676'),  # Data-table consolidation of service spawn, optional spawn, restart capture, and route grants; no wait change, 2026-12-18
+
+    ('timed', 'apps/spindle/src/main.rs', '3971372a6b39fa536778a537047d7625bb46d9fe34a810f310402a7239e05012'),  # Format crash fault/restart sentences in ring 3 crashes command; no wait change, 2026-12-18
+
+    ('observer', 'kernel/src/app_resources.rs', '619838006bec92261fcea4daf28b116b62f1fbe4bf182e5a8712f939895fca31'),  # Merge of the boot image capture change (PR 1504: capture_boot_image takes segment spans from the shared image parse) with the GPU memory loan (PR 1501: watches, end_loans). Both were pinned separately; no observer path changed by the merge., 2026-12-18
+
+    ('timed', 'kernel/src/init.rs', 'fn-v1:63adcb843c3345307e10f18b1b940278a7bbef2f896805cf0c09412da7b1f346'),  # Merge of the boot route tables (PR 1504: PAGING, CLOSE, SEALED rows through grant_routes) with the GPU service additions (PR 1501: sexgpu_id in service_ids, service_memory::reserve, SWEEP_SLOT 265 grant loop). No wait or timer code changed., 2026-12-18
+
+    ('observer', 'kernel/src/app_resources.rs', 'b3a941875178f967d8ab638117394d9208ce453246106a49b9f21db8446f9850'),  # watches(holder, client): a read of the watch table under the program table lock (no observer change; GPU memory loan), 2026-12-06, 2026-12-06
+    ('timed', 'kernel/src/init.rs', 'fn-v1:d84f13ac54760bebbe8a0cc21f7d8242e0cc4b1b9fc71738903fff9fdb51a9c6'),  # GPU service joins boot routes (Files firmware read) and gets a service arena; no wait change, 2026-12-10
+    ('observer', 'servers/silk-shell/src/main.rs', 'wait-v2:d51a2850b21e23655598c70aac239b3a6db6868c6e21fa73a9f71c6307d9ad1e'),  # x17 rollup: #1306 proof switch removal deletes yield spins from proof-only code; live observer path unchanged, 2026-12-17
+
+    ('timed', 'servers/sexnet/src/main.rs', 'f86928ea80829d09493729fad56d317ee4fd2dd94f2c81a46ec2ed73ede16a23'),  # x17 rollup: #1293 proof-profile removal; live wait loop unchanged, 2026-12-17
+
+    ('timed', 'apps/spindle/src/main.rs', '6e3f8d1cf5bfcff65c0e64540d809cb33b18c950a8b96cef63e6997a8e35896f'),  # x17 rollup: #1460 timed wait (sys_wait_self_ticks on the earliest deadline, wakes on any message) combined with #1301 switch removal, 2026-12-17
 
     ('observer', 'crates/sex-pdx/src/app_catalog.rs', '3079d8432443bcd46212ae535e4fe5a83a13e06e435e6b170faceff6d58b3fcd'),  # program rows 17-32 (no observer change), 2026-12-08
     ('timed', 'servers/sexnet/src/main.rs', 'de269b5bf9c9d256bc0151f41bb288f7a4a0b9086ba1af9a373e518b7e525101'),  # L13 merge: master's x9_dma_fast mod plus our mod hw_trace; no wait changed, 2026-12-12

@@ -783,12 +783,29 @@ fn crashes_command(sb: &mut Scrollback) {
         let mut w = Cursor { buf: &mut line, len: 0 };
         let when = if r.boot == boot { "this start" } else { "earlier start" };
         let _ = core::fmt::Write::write_fmt(&mut w, format_args!("{}, {} s in: {}: ", when, r.uptime_ms / 1000, r.kind.label()));
-        let head = w.len;
         let msg = r.message();
         let first = msg.split(|&b| b == b'\n').next().unwrap_or(msg);
-        let take = first.len().min(line.len() - head);
-        line[head..head + take].copy_from_slice(&first[..take]);
-        sb.push(&line[..head + take]);
+        if matches!(r.kind, crash::Kind::ServiceFault | crash::Kind::ProgramFault) && !first.is_empty() && !first.windows(8).any(|w| w == b"faulted:") {
+            let reason = core::str::from_utf8(first).unwrap_or("fault");
+            let _ = core::fmt::Write::write_fmt(&mut w, format_args!("{} faulted: {} at {:#x}", crash::domain_name(r.pd), reason, r.rip));
+            if r.vector == 14 { let _ = core::fmt::Write::write_fmt(&mut w, format_args!(" touching {:#x}", r.addr)); }
+            let n = w.len;
+            sb.push(&line[..n]);
+        } else if matches!(r.kind, crash::Kind::ServiceRestart | crash::Kind::ServiceGaveUp) && first.is_empty() {
+            let name = crash::domain_name(r.pd);
+            if r.kind == crash::Kind::ServiceGaveUp {
+                let _ = core::fmt::Write::write_fmt(&mut w, format_args!("{} kept ending ({} restarts) and was left down", name, r.error));
+            } else {
+                let _ = core::fmt::Write::write_fmt(&mut w, format_args!("{} started again (restart {})", name, r.error));
+            }
+            let n = w.len;
+            sb.push(&line[..n]);
+        } else {
+            let head = w.len;
+            let take = first.len().min(line.len() - head);
+            line[head..head + take].copy_from_slice(&first[..take]);
+            sb.push(&line[..head + take]);
+        }
         serial_println!("[spindle.crashes.row] seq={} kind={} pd={} earlier={}", r.seq, r.kind as u8, r.pd, (r.boot != boot) as u8);
         shown += 1;
         if shown == 12 { break; }
@@ -2933,18 +2950,39 @@ pub extern "C" fn _start() -> ! {
             }
             if sb.total_lines!=before{unsafe{content_render(&line,sb);}}
         }
-        let msg=if registration_pending || presentation_pending || storage_owner!=0 || unsafe{DISPLAY_IO.pending() || HISTORY_STATUS.pending() || NETWORK_PROBE.busy()} || unsafe{fs_commands::FS.busy()||play_command::PLAY.busy()||fetch_command::FETCH.busy()||update_command::UPDATE.busy()||pkg_command::PKG.busy()} || unsafe{capture_command::CAPTURE.busy()||record_command::RECORD.sending()||session_command::SESSION.wants_turn()||autoconf::AUTOCONF.busy()||HELD_LEN!=0} || unsafe{hw_command::recording()||(*core::ptr::addr_of!(wifi_command::WIFI)).busy()||(*core::ptr::addr_of!(desk::DESK)).busy()}{
-            match sex_pdx::pdx_try_listen_raw(0){Some(msg)=>msg,None=>{sex_pdx::sys_yield();continue}}
-        }else if unsafe{tether_command::TETHER.active()}{
-            // Only the tether is working: sleep until its next step is due or a
-            // message comes, rather than yield in a loop (5M calls/s on an idle x17
-            // while `tether listen` waited for the Mac).
-            match sex_pdx::pdx_try_listen_raw(0){Some(msg)=>msg,None=>{
-                let wait=unsafe{tether_command::TETHER.wake_in(sex_pdx::get_ticks())};
-                if wait==0{sex_pdx::sys_yield();}else{let _=sex_pdx::sys_wait_self_ticks(wait.min(sex_pdx::SELF_WAIT_MAX_TICKS));}
-                continue
-            }}
-        }else{sex_pdx::pdx_listen_raw(0)};
+        let mut wait_ticks: Option<u64> = None;
+        let mut need_wait = |t: Option<u64>| {
+            if let Some(t) = t {
+                let t = t.clamp(1, 64);
+                wait_ticks = Some(wait_ticks.map_or(t, |cur| cur.min(t)));
+            }
+        };
+        need_wait(unsafe { tether_command::TETHER.next_wait_ms(now) });
+        need_wait(unsafe { (*core::ptr::addr_of!(wifi_command::WIFI)).next_wait_ms(now) });
+        need_wait(unsafe { autoconf::AUTOCONF.next_wait_ms(now) });
+        need_wait(unsafe { session_command::SESSION.next_wait_ms(now) });
+        need_wait(unsafe { (*core::ptr::addr_of!(desk::DESK)).next_wait_ms(now) });
+        need_wait(unsafe { fs_commands::FS.next_wait_ms(now) });
+        need_wait(unsafe { fetch_command::FETCH.next_wait_ms(now) });
+        need_wait(hw_command::next_wait_ms(now));
+        if registration_pending || presentation_pending || storage_owner != 0
+            || unsafe { DISPLAY_IO.pending() || HISTORY_STATUS.pending() || NETWORK_PROBE.busy() }
+            || unsafe { play_command::PLAY.busy() || update_command::UPDATE.busy() || pkg_command::PKG.busy() }
+            || unsafe { capture_command::CAPTURE.busy() || record_command::RECORD.sending() || HELD_LEN != 0 }
+        {
+            need_wait(Some(2));
+        }
+        let msg = if let Some(wait) = wait_ticks {
+            // Sleep until the earliest subsystem timer or any incoming IPC message.
+            // `sys_wait_self_ticks` wakes immediately on any incoming PDX message, so
+            // interactive typing, remote tether commands, and bulk transfers stay instant.
+            match sex_pdx::pdx_try_listen_raw(0) {
+                Some(msg) => msg,
+                None => { let _ = sex_pdx::sys_wait_self_ticks(wait); continue }
+            }
+        } else {
+            sex_pdx::pdx_listen_raw(0)
+        };
         let capture_lines=sb.total_lines;
         if msg.type_id==1&&unsafe{record_command::RECORD.receive(msg.caller_pd,msg.arg0,sb)}{unsafe{content_render(&line,sb);}continue;}
         if msg.type_id==1&&unsafe{capture_command::CAPTURE.receive(msg.caller_pd,msg.arg0,sb)}{if sb.total_lines!=capture_lines{unsafe{content_render(&line,sb);}}continue;}
