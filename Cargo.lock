@@ -788,6 +788,7 @@ dependencies = [
 name = "bobbinsuite"
 version = "0.1.0"
 dependencies = [
+ "libm",
  "sex-bobbin",
  "sex-pdx",
  "sex-satin",
