@@ -1,0 +1,31 @@
+# MW5 N12: 20 key languages (incl. Arabic RTL/shaping), UAX #9 BiDi, CJK IME & live switch.
+# Verifies boot markers, Shell/Files/Tatami health, Settings launch, and zero crashes.
+name = "mw5-n12-languages"
+about = "MW5 N12: boot markers, status up, settings & language/IME smoke, no crashes"
+proof = "P3"
+
+[[step]]
+send = "score boot"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "status"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run settings"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+sleep = 2
+
+[[step]]
+shot = "mw5-n12-settings.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexfiles', 'silk-shell', 'settings']

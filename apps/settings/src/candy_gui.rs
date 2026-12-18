@@ -1493,6 +1493,7 @@ pub struct Track {
     pub w: i32,
     pub min: i32,
     pub max: i32,
+    pub rtl: bool,
 }
 
 /// Where an open pop-up menu hangs.
@@ -1696,6 +1697,21 @@ impl GuiState {
         self.hovered = None;
         self.pressed = None;
         self.clear_hits();
+    }
+
+    /// Mirrors hit rectangles, slider tracks, and open menu bounds horizontally
+    /// across `0..wi` to match [`Glyphs::end_mirror`].
+    pub fn mirror_rtl(&mut self, wi: i32) {
+        for hit in self.hits[..self.hit_count].iter_mut().flatten() {
+            hit.x = wi - hit.x - hit.w;
+        }
+        for track in self.tracks[..self.track_count].iter_mut().flatten() {
+            track.x = wi - track.x - track.w;
+            track.rtl = true;
+        }
+        if let Some(ref mut rect) = self.menu_rect {
+            rect.x = wi - rect.x - rect.w;
+        }
     }
 
     /// The slider track drawn for `key` in the last frame.
@@ -2169,9 +2185,7 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
     panes::render_menu(buf, w, h, g, gui, m, &pal);
     if rtl {
         g.end_mirror(buf, w, h, 0, wi);
-        for hit in gui.hits[..gui.hit_count].iter_mut().flatten() {
-            hit.x = wi - hit.x - hit.w;
-        }
+        gui.mirror_rtl(wi);
     }
     if let Some(ref entry) = m.entry {
         render_password_modal(buf, w, h, g, gui, entry, m, &pal);

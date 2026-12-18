@@ -85,3 +85,17 @@ fn japanese_dictionary_is_strictly_byte_sorted() {
         prev = Some(key);
     }
 }
+
+#[test]
+fn long_hiragana_enter_snaps_commit_to_utf8_char_boundary() {
+    let mut ime = Japanese::new();
+    // 25 'a' -> 25 hiragana 'あ' (75 bytes > COMMIT_MAX = 64).
+    type_letters(&mut ime, &"a".repeat(25));
+    assert_eq!(ime.hiragana().chars().count(), 25);
+    assert_eq!(ime.key(Input::Enter), Outcome::Commit);
+    let committed = ime.committed();
+    assert!(!committed.is_empty(), "committed must never collapse to empty");
+    assert_eq!(committed.chars().count(), 21);
+    assert_eq!(committed.len(), 63);
+    assert!(committed.chars().all(|c| c == 'あ'));
+}
