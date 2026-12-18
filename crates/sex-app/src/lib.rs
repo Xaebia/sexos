@@ -2334,15 +2334,30 @@ pub mod files {
         request(window, w::ANSWER, path.unwrap_or(b""), q.row as u64, q.ticket as u64).map(|_| ())
     }
 
+    static PORTAL_SEQ_NEXT: AtomicU32 = AtomicU32::new(1);
     static mut PORTAL_CHOOSER: Option<sex_pdx::file_chooser::ChooserRequest> = None;
-    static mut PORTAL_ASM: sex_pdx::file_chooser::PathChunkAssembler = sex_pdx::file_chooser::PathChunkAssembler::EMPTY;
-    static mut PORTAL_REPLY: Option<(u32, sex_pdx::file_chooser::ChooserStatus, alloc::vec::Vec<u8>)> = None;
+    static mut LOOM_SUGGEST_ASM: sex_pdx::file_chooser::PathChunkAssembler =
+        sex_pdx::file_chooser::PathChunkAssembler::EMPTY;
+    static mut CALLER_GRANT_ASM: sex_pdx::file_chooser::MultiPathAssembler =
+        sex_pdx::file_chooser::MultiPathAssembler::EMPTY;
+    static mut PORTAL_OUTGOING_SEQ: u32 = 0;
+    static mut PORTAL_REPLY: Option<(
+        u32,
+        sex_pdx::file_chooser::ChooserMode,
+        sex_pdx::file_chooser::ChooserStatus,
+        alloc::vec::Vec<sex_pdx::file_chooser::CollarGrantToken>,
+    )> = None;
 
     pub(super) fn portal_receive(m: &sex_pdx::PdxMessage) {
         use sex_pdx::file_chooser::{
-            ChooserReply, ChooserRequest, ChooserStatus, OP_FILE_CHOOSER, OP_FILE_CHOOSER_CANCEL,
+            validate_grant_access, ChooserMode, ChooserReply, ChooserRequest, ChooserStatus,
+            CollarGrantToken, MAX_REPLY_GRANTS, OP_FILE_CHOOSER, OP_FILE_CHOOSER_CANCEL,
             OP_FILE_CHOOSER_DATA, OP_FILE_CHOOSER_REPLY,
         };
+        // Only Shell (`caller_pd == 3`) is trusted to deliver portal requests and replies.
+        if m.caller_pd != super::SHELL {
+            return;
+        }
         unsafe {
             match m.type_id {
                 OP_FILE_CHOOSER => {
@@ -2352,18 +2367,28 @@ pub mod files {
                         if let Some(mut req) = ChooserRequest::new(seq, caller_pd, mode)
                             .and_then(|r| r.with_read_only(ro))
                         {
-                            if slen > 0 && PORTAL_ASM.sequence == seq && PORTAL_ASM.total_len > 0 {
-                                let n = (PORTAL_ASM.total_len as usize).min(PORTAL_ASM.buf.len());
-                                if let Some(updated) = req.with_suggested_name(&PORTAL_ASM.buf[..n]) {
-                                    req = updated;
+                            let sugg_asm = &mut *core::ptr::addr_of_mut!(LOOM_SUGGEST_ASM);
+                            if slen > 0 && sugg_asm.sequence == seq {
+                                if let Some(sugg) = sugg_asm.as_complete_bytes() {
+                                    if let Some(updated) = req.with_suggested_name(sugg) {
+                                        req = updated;
+                                    }
                                 }
                             }
+                            sugg_asm.reset(0, 0);
                             PORTAL_CHOOSER = Some(req);
                         }
                     }
                 }
                 OP_FILE_CHOOSER_DATA => {
-                    let _ = PORTAL_ASM.push([m.arg0, m.arg1, m.arg2]);
+                    let raw = [m.arg0, m.arg1, m.arg2];
+                    if let Some((seq, _, _, _, _)) = sex_pdx::file_chooser::decode_multi_data_chunk(raw) {
+                        if PORTAL_OUTGOING_SEQ != 0 && seq == PORTAL_OUTGOING_SEQ {
+                            let _ = (*core::ptr::addr_of_mut!(CALLER_GRANT_ASM)).push(raw);
+                        } else {
+                            let _ = (*core::ptr::addr_of_mut!(LOOM_SUGGEST_ASM)).push(raw);
+                        }
+                    }
                 }
                 OP_FILE_CHOOSER_CANCEL => {
                     let seq = m.arg0 as u32;
@@ -2372,22 +2397,94 @@ pub mod files {
                     }
                 }
                 OP_FILE_CHOOSER_REPLY => {
-                    if let Some((seq, _mode, status, _cnt, _pd, _epoch)) =
+                    if let Some((seq, mode, status, count, _pd, _epoch)) =
                         ChooserReply::decode_summary([m.arg0, m.arg1, m.arg2])
                     {
-                        let path = if status == ChooserStatus::Granted
-                            && PORTAL_ASM.sequence == seq
-                            && PORTAL_ASM.total_len > 0
-                        {
-                            let n = (PORTAL_ASM.total_len as usize).min(PORTAL_ASM.buf.len());
-                            PORTAL_ASM.buf[..n].to_vec()
+                        let mut tokens = alloc::vec::Vec::new();
+                        if status == ChooserStatus::Granted {
+                            let grant_asm = &mut *core::ptr::addr_of_mut!(CALLER_GRANT_ASM);
+                            if grant_asm.sequence == seq {
+                                let n = (count as usize).min(MAX_REPLY_GRANTS);
+                                let writable = mode.is_save();
+                                let is_dir = mode == ChooserMode::PickFolder;
+                                for idx in 0..n {
+                                    if let Some(bytes) = grant_asm.slot_bytes(seq, idx) {
+                                        if let Some(tok) = CollarGrantToken::new(bytes, seq as u64, writable, is_dir) {
+                                            if validate_grant_access(&tok, tok.path_bytes(), writable) {
+                                                tokens.push(tok);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            grant_asm.reset(0);
+                        }
+                        if PORTAL_OUTGOING_SEQ == seq {
+                            PORTAL_OUTGOING_SEQ = 0;
+                        }
+                        let final_status = if status == ChooserStatus::Granted && tokens.is_empty() {
+                            ChooserStatus::Denied
                         } else {
-                            alloc::vec::Vec::new()
+                            status
                         };
-                        PORTAL_REPLY = Some((seq, status, path));
+                        PORTAL_REPLY = Some((seq, mode, final_status, tokens));
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Starts a Collar FileChooser portal request with Shell (`OP_FILE_CHOOSER`).
+    pub fn start_chooser(
+        window: &Window,
+        mode: sex_pdx::file_chooser::ChooserMode,
+        suggested_name: &[u8],
+    ) -> Option<u32> {
+        use sex_pdx::file_chooser::{
+            pack_multi_data_chunk, ChooserRequest, OP_FILE_CHOOSER, OP_FILE_CHOOSER_DATA,
+        };
+        let next = PORTAL_SEQ_NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let seq = next.max(1);
+        let mut req = ChooserRequest::new(seq, window.target, mode)?;
+        if !suggested_name.is_empty() {
+            if let Some(updated) = req.with_suggested_name(suggested_name) {
+                req = updated;
+            }
+        }
+        unsafe {
+            PORTAL_OUTGOING_SEQ = seq;
+            (*core::ptr::addr_of_mut!(CALLER_GRANT_ASM)).reset(seq);
+        }
+        let sugg = req.suggested_name();
+        if !sugg.is_empty() {
+            let total = sugg.len() as u16;
+            for (idx, chunk) in sugg.chunks(16).enumerate() {
+                let d = pack_multi_data_chunk(seq, 0, idx as u8, total, chunk);
+                let _ = sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, OP_FILE_CHOOSER_DATA, d[0], d[1], d[2]);
+            }
+        }
+        let w = req.wire_open();
+        if sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, OP_FILE_CHOOSER, w[0], w[1], w[2]).is_ok() {
+            Some(seq)
+        } else {
+            unsafe { PORTAL_OUTGOING_SEQ = 0; }
+            None
+        }
+    }
+
+    /// Cancels an active Collar FileChooser portal request (`OP_FILE_CHOOSER_CANCEL`).
+    pub fn cancel_chooser(window: &Window, seq: u32) {
+        let _ = sex_pdx::pdx_call_checked(
+            sex_pdx::SLOT_SHELL,
+            sex_pdx::file_chooser::OP_FILE_CHOOSER_CANCEL,
+            seq as u64,
+            window.target as u64,
+            0,
+        );
+        unsafe {
+            if PORTAL_OUTGOING_SEQ == seq {
+                PORTAL_OUTGOING_SEQ = 0;
             }
         }
     }
@@ -2398,31 +2495,40 @@ pub mod files {
     }
 
     /// Takes a completed Collar FileChooser reply (`OP_FILE_CHOOSER_REPLY`) for client windows.
-    pub fn take_chooser_reply() -> Option<(u32, sex_pdx::file_chooser::ChooserStatus, alloc::vec::Vec<u8>)> {
+    pub fn take_chooser_reply() -> Option<(
+        u32,
+        sex_pdx::file_chooser::ChooserMode,
+        sex_pdx::file_chooser::ChooserStatus,
+        alloc::vec::Vec<sex_pdx::file_chooser::CollarGrantToken>,
+    )> {
         unsafe { PORTAL_REPLY.take() }
     }
 
-    /// Sends Loom's decision for a [`ChooserRequest`] back to Shell.
+    /// Sends Loom's decision (one or more `@/` paths, or empty to cancel) back to Shell.
     pub fn reply_chooser(
         req: &sex_pdx::file_chooser::ChooserRequest,
-        granted_path: Option<&[u8]>,
+        granted_paths: &[&[u8]],
     ) -> bool {
         use sex_pdx::file_chooser::{
-            pack_data_chunk, ChooserMode, ChooserReply, ChooserStatus, CollarGrantToken,
-            OP_FILE_CHOOSER_DATA, OP_FILE_CHOOSER_REPLY,
+            pack_multi_data_chunk, ChooserMode, ChooserReply, ChooserStatus, CollarGrantToken,
+            MAX_REPLY_GRANTS, OP_FILE_CHOOSER_DATA, OP_FILE_CHOOSER_REPLY,
         };
-        let reply = if let Some(path) = granted_path {
+        let reply = if !granted_paths.is_empty() {
             let is_dir = matches!(req.mode, ChooserMode::PickFolder);
-            let Some(grant) = CollarGrantToken::new(path, req.sequence as u64, !req.read_only_grant, is_dir) else {
-                return false;
-            };
-            let tok = grant.as_bytes();
-            let total = tok.len() as u16;
-            for (idx, chunk) in tok.chunks(16).enumerate() {
-                let d = pack_data_chunk(req.sequence, idx as u8, total, chunk);
-                let _ = sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, OP_FILE_CHOOSER_DATA, d[0], d[1], d[2]);
+            let mut grants = alloc::vec::Vec::new();
+            for (grant_idx, path) in granted_paths.iter().take(MAX_REPLY_GRANTS).enumerate() {
+                let Some(grant) = CollarGrantToken::new(path, req.sequence as u64, !req.read_only_grant, is_dir) else {
+                    return false;
+                };
+                let tok = grant.as_bytes();
+                let total = tok.len() as u16;
+                for (chunk_idx, chunk) in tok.chunks(16).enumerate() {
+                    let d = pack_multi_data_chunk(req.sequence, grant_idx as u8, chunk_idx as u8, total, chunk);
+                    let _ = sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, OP_FILE_CHOOSER_DATA, d[0], d[1], d[2]);
+                }
+                grants.push(grant);
             }
-            let Some(r) = ChooserReply::granted(req, 1, &[grant]) else {
+            let Some(r) = ChooserReply::granted(req, 1, &grants) else {
                 return false;
             };
             r

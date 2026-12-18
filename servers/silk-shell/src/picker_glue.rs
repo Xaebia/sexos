@@ -4,14 +4,16 @@
 //! Handles:
 //! 1) `OP_PICKER_SHOW` / `OP_PICKER_DONE` for `sex_app::files::pick` programs.
 //! 2) `OP_FILE_CHOOSER` / `OP_FILE_CHOOSER_DATA` / `OP_FILE_CHOOSER_REPLY` /
-//!    `OP_FILE_CHOOSER_CANCEL` for confined PD programs (e.g. `Kaleidoscope`) via
-//!    [`PortalBroker`], bringing up Loom and minting scoped `@/canonical/path` grants.
+//!    `OP_FILE_CHOOSER_CANCEL` for confined PD programs via [`PortalBroker`],
+//!    bringing up Loom, committing `@/canonical/path` grants to `sexfiles` via
+//!    `OP_FILE_CHOOSER_GRANT`, and returning scoped `ChooserReply` grants to caller.
 
 use super::*;
 use sex_pdx::file_chooser::{
-    pack_data_chunk, ChooserMode, ChooserReply, ChooserRequest, ChooserStatus, PathChunkAssembler,
-    PortalBroker, OP_FILE_CHOOSER, OP_FILE_CHOOSER_CANCEL, OP_FILE_CHOOSER_DATA,
-    OP_FILE_CHOOSER_REPLY, OP_PICKER_DONE, OP_PICKER_SHOW,
+    pack_multi_data_chunk, ChooserMode, ChooserReply, ChooserRequest, ChooserStatus,
+    MultiPathAssembler, PathChunkAssembler, PortalBroker, MAX_REPLY_GRANTS, OP_FILE_CHOOSER,
+    OP_FILE_CHOOSER_CANCEL, OP_FILE_CHOOSER_DATA, OP_FILE_CHOOSER_GRANT, OP_FILE_CHOOSER_REPLY,
+    OP_PICKER_DONE, OP_PICKER_SHOW,
 };
 
 /// The asking run (target, task) and its window.
@@ -29,8 +31,9 @@ static mut FLOATED: Option<(u32, bool)> = None;
 static mut PORTAL: PortalBroker = PortalBroker::new();
 static mut SHELL_EPOCH: u64 = 1;
 static mut PENDING_TO_LOOM: Option<ChooserRequest> = None;
+static mut SUGGEST_CALLER: u32 = 0;
 static mut SUGGEST_ASM: PathChunkAssembler = PathChunkAssembler::EMPTY;
-static mut REPLY_ASM: PathChunkAssembler = PathChunkAssembler::EMPTY;
+static mut REPLY_ASM: MultiPathAssembler = MultiPathAssembler::EMPTY;
 
 unsafe fn loom_target() -> Option<u32> {
     APP_CUSTODY
@@ -47,16 +50,44 @@ unsafe fn route_of(pd: u32) -> Option<u64> {
 unsafe fn send_chooser_to_loom(req: &ChooserRequest) -> bool {
     let Some(loom_pd) = loom_target() else { return false };
     let Some(slot) = route_of(loom_pd) else { return false };
-    let args = req.wire_open();
-    if sex_pdx::pdx_call_checked(slot, OP_FILE_CHOOSER, args[0], args[1], args[2]).is_err() {
-        return false;
-    }
     let sugg = req.suggested_name();
     if !sugg.is_empty() {
         let total = sugg.len() as u16;
         for (idx, chunk) in sugg.chunks(16).enumerate() {
-            let d = pack_data_chunk(req.sequence, idx as u8, total, chunk);
+            let d = pack_multi_data_chunk(req.sequence, 0, idx as u8, total, chunk);
             let _ = sex_pdx::pdx_call_checked(slot, OP_FILE_CHOOSER_DATA, d[0], d[1], d[2]);
+        }
+    }
+    let args = req.wire_open();
+    sex_pdx::pdx_call_checked(slot, OP_FILE_CHOOSER, args[0], args[1], args[2]).is_ok()
+}
+
+unsafe fn register_grants_with_sexfiles(reply: &ChooserReply) -> bool {
+    if reply.status != ChooserStatus::Granted {
+        return true;
+    }
+    let files_slot = sex_pdx::program_store::SHELL_ROUTE_SLOT;
+    for (grant_idx, g) in reply.grants().iter().enumerate() {
+        let tok = g.as_bytes();
+        let total = tok.len() as u16;
+        for (chunk_idx, chunk) in tok.chunks(16).enumerate() {
+            let d = pack_multi_data_chunk(
+                reply.sequence,
+                grant_idx as u8,
+                chunk_idx as u8,
+                total,
+                chunk,
+            );
+            if sex_pdx::pdx_call_checked(files_slot, OP_FILE_CHOOSER_DATA, d[0], d[1], d[2])
+                .is_err()
+            {
+                return false;
+            }
+        }
+        let meta = (reply.mode as u64) | ((grant_idx as u64) << 8) | ((tok.len() as u64) << 16);
+        match sex_pdx::pdx_call(files_slot, OP_FILE_CHOOSER_GRANT, reply.target_pd as u64, meta, reply.sequence as u64) {
+            (0, word) if word == sex_pdx::fs::OK as u64 => {}
+            _ => return false,
         }
     }
     true
@@ -65,11 +96,17 @@ unsafe fn send_chooser_to_loom(req: &ChooserRequest) -> bool {
 unsafe fn send_reply_to_caller(reply: &ChooserReply) {
     let Some(slot) = route_of(reply.target_pd) else { return };
     if reply.status == ChooserStatus::Granted {
-        for g in reply.grants() {
+        for (grant_idx, g) in reply.grants().iter().enumerate() {
             let tok = g.as_bytes();
             let total = tok.len() as u16;
-            for (idx, chunk) in tok.chunks(16).enumerate() {
-                let d = pack_data_chunk(reply.sequence, idx as u8, total, chunk);
+            for (chunk_idx, chunk) in tok.chunks(16).enumerate() {
+                let d = pack_multi_data_chunk(
+                    reply.sequence,
+                    grant_idx as u8,
+                    chunk_idx as u8,
+                    total,
+                    chunk,
+                );
                 let _ = sex_pdx::pdx_call_checked(slot, OP_FILE_CHOOSER_DATA, d[0], d[1], d[2]);
             }
         }
@@ -123,12 +160,17 @@ pub(crate) unsafe fn receive(msg: &sex_pdx::PdxMessage) -> bool {
         let Some(mut req) = ChooserRequest::new(seq, caller_pd, mode).and_then(|r| r.with_read_only(read_only)) else {
             return true;
         };
-        if SUGGEST_ASM.sequence == seq && SUGGEST_ASM.total_len > 0 {
-            let n = (SUGGEST_ASM.total_len as usize).min(SUGGEST_ASM.buf.len());
-            if let Some(r) = req.with_suggested_name(&SUGGEST_ASM.buf[..n]) {
-                req = r;
+        if SUGGEST_CALLER == msg.caller_pd
+            && SUGGEST_ASM.sequence == seq
+            && SUGGEST_ASM.is_complete()
+        {
+            if let Some(sugg) = SUGGEST_ASM.as_complete_bytes() {
+                if let Some(r) = req.with_suggested_name(sugg) {
+                    req = r;
+                }
             }
             SUGGEST_ASM.reset(0, 0);
+            SUGGEST_CALLER = 0;
         }
         let broker = &mut *core::ptr::addr_of_mut!(PORTAL);
         if let Err(st) = broker.open(msg.caller_pd, req) {
@@ -163,9 +205,14 @@ pub(crate) unsafe fn receive(msg: &sex_pdx::PdxMessage) -> bool {
 
     if msg.type_id == OP_FILE_CHOOSER_DATA {
         if loom_target() == Some(msg.caller_pd) {
-            let _ = REPLY_ASM.push([msg.arg0, msg.arg1, msg.arg2]);
-        } else {
-            let _ = SUGGEST_ASM.push([msg.arg0, msg.arg1, msg.arg2]);
+            let _ = (*core::ptr::addr_of_mut!(REPLY_ASM)).push([msg.arg0, msg.arg1, msg.arg2]);
+        } else if APP_CUSTODY.iter().flatten().any(|e| e.target == msg.caller_pd && !e.dead) {
+            // Track suggestion data only per live non-Loom caller so idle apps cannot overwrite active Loom data.
+            if SUGGEST_CALLER != msg.caller_pd {
+                SUGGEST_CALLER = msg.caller_pd;
+                SUGGEST_ASM.reset(0, 0);
+            }
+            let _ = (*core::ptr::addr_of_mut!(SUGGEST_ASM)).push([msg.arg0, msg.arg1, msg.arg2]);
         }
         return true;
     }
@@ -193,7 +240,7 @@ pub(crate) unsafe fn receive(msg: &sex_pdx::PdxMessage) -> bool {
             sex_pdx::serial_record!("[shell.chooser.reply.denied] caller={}", msg.caller_pd);
             return true;
         }
-        let Some((seq, mode, status, _count, target_pd, _)) =
+        let Some((seq, mode, status, grant_count, target_pd, _)) =
             ChooserReply::decode_summary([msg.arg0, msg.arg1, msg.arg2])
         else {
             return true;
@@ -202,18 +249,33 @@ pub(crate) unsafe fn receive(msg: &sex_pdx::PdxMessage) -> bool {
         SHELL_EPOCH = SHELL_EPOCH.wrapping_add(1).max(1);
         let broker = &mut *core::ptr::addr_of_mut!(PORTAL);
         let reply = if status == ChooserStatus::Granted {
-            if REPLY_ASM.sequence != seq || REPLY_ASM.total_len == 0 {
-                ChooserReply::non_grant(seq, target_pd, mode, ChooserStatus::Denied, epoch)
-            } else {
-                let n = (REPLY_ASM.total_len as usize).min(REPLY_ASM.buf.len());
-                let tok = &REPLY_ASM.buf[..n];
-                let is_dir = mode == ChooserMode::PickFolder;
-                let res = broker.complete(target_pd, seq, epoch, &[tok], &[is_dir]);
-                REPLY_ASM.reset(0, 0);
-                match res {
-                    Ok(r) => Some(r),
-                    Err(st) => ChooserReply::non_grant(seq, target_pd, mode, st, epoch),
+            let reply_asm = &mut *core::ptr::addr_of_mut!(REPLY_ASM);
+            let n_grants = (grant_count as usize).min(MAX_REPLY_GRANTS);
+            let mut slices: [&[u8]; MAX_REPLY_GRANTS] = [&[][..]; MAX_REPLY_GRANTS];
+            let mut is_dirs = [false; MAX_REPLY_GRANTS];
+            let mut valid_all = n_grants > 0 && reply_asm.sequence == seq;
+            if valid_all {
+                for idx in 0..n_grants {
+                    if let Some(tok) = reply_asm.slot_bytes(seq, idx) {
+                        slices[idx] = tok;
+                        is_dirs[idx] = mode == ChooserMode::PickFolder;
+                    } else {
+                        valid_all = false;
+                        break;
+                    }
                 }
+            }
+            let res = if valid_all {
+                broker.complete(target_pd, seq, epoch, &slices[..n_grants], &is_dirs[..n_grants])
+            } else {
+                let _ = broker.cancel(target_pd, seq, epoch);
+                Err(ChooserStatus::Denied)
+            };
+            reply_asm.reset(0);
+            match res {
+                Ok(r) if register_grants_with_sexfiles(&r) => Some(r),
+                Ok(_) => ChooserReply::non_grant(seq, target_pd, mode, ChooserStatus::Denied, epoch),
+                Err(st) => ChooserReply::non_grant(seq, target_pd, mode, st, epoch),
             }
         } else {
             let _ = broker.cancel(target_pd, seq, epoch);
@@ -225,10 +287,11 @@ pub(crate) unsafe fn receive(msg: &sex_pdx::PdxMessage) -> bool {
             }
             send_reply_to_caller(&r);
             sex_pdx::serial_record!(
-                "[shell.chooser.reply] target={} seq={} status={:?}",
+                "[shell.chooser.reply] target={} seq={} status={:?} grants={}",
                 target_pd,
                 seq,
-                r.status
+                r.status,
+                r.grant_count
             );
         }
         return true;

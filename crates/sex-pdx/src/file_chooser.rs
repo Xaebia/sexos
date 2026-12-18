@@ -15,6 +15,8 @@ pub const OP_FILE_CHOOSER_REPLY: u64 = 0x2F4;
 pub const OP_FILE_CHOOSER_CANCEL: u64 = 0x2F5;
 /// Register-only 16-byte path/suggestion chunk accompanying `OP_FILE_CHOOSER` or `OP_FILE_CHOOSER_REPLY`.
 pub const OP_FILE_CHOOSER_DATA: u64 = 0x2F6;
+/// Shell -> SexFiles: register a Shell-minted `@/canonical/path` grant on `target_pd`'s Files binding.
+pub const OP_FILE_CHOOSER_GRANT: u64 = 0x2F7;
 
 /// App -> Shell: this run just asked Files for a file (`sex_pdx::fs::PICK`). Shell brings
 /// Loom up as the Save/Open dialog: it focuses the running Loom or starts one.
@@ -716,32 +718,56 @@ impl ChooserReply {
     }
 }
 
-/// Packs up to 16 bytes of a suggested name or `@/canonical/path` into `OP_FILE_CHOOSER_DATA`.
+/// Packs up to 16 bytes of a suggested name or `@/canonical/path` into `OP_FILE_CHOOSER_DATA`
+/// tagged with `(sequence, grant_idx, chunk_idx, total_len)`.
 pub fn pack_data_chunk(sequence: u32, chunk_idx: u8, total_len: u16, slice: &[u8]) -> [u64; 3] {
+    pack_multi_data_chunk(sequence, 0, chunk_idx, total_len, slice)
+}
+
+/// Multi-grant variant packing `(grant_idx: 0..15, chunk_idx: 0..15)` into `arg0`.
+pub fn pack_multi_data_chunk(
+    sequence: u32,
+    grant_idx: u8,
+    chunk_idx: u8,
+    total_len: u16,
+    slice: &[u8],
+) -> [u64; 3] {
     let mut raw = [0u8; 16];
     let n = slice.len().min(16);
     raw[..n].copy_from_slice(&slice[..n]);
-    let arg0 = (sequence as u64) | ((chunk_idx as u64) << 32) | ((total_len as u64) << 40);
+    let idx_byte = ((grant_idx & 0x0F) << 4) | (chunk_idx & 0x0F);
+    let arg0 = (sequence as u64) | ((idx_byte as u64) << 32) | ((total_len as u64) << 40);
     let arg1 = u64::from_le_bytes(raw[0..8].try_into().unwrap());
     let arg2 = u64::from_le_bytes(raw[8..16].try_into().unwrap());
     [arg0, arg1, arg2]
 }
 
-/// Decodes an `OP_FILE_CHOOSER_DATA` packet: `(sequence, chunk_idx, total_len, 16_bytes)`.
-pub fn decode_data_chunk(args: [u64; 3]) -> Option<(u32, u8, u16, [u8; 16])> {
+/// Decodes an `OP_FILE_CHOOSER_DATA` packet: `(sequence, grant_idx, chunk_idx, total_len, 16_bytes)`.
+pub fn decode_multi_data_chunk(args: [u64; 3]) -> Option<(u32, u8, u8, u16, [u8; 16])> {
     if (args[0] >> 56) != 0 {
         return None;
     }
     let sequence = (args[0] & 0xffff_ffff) as u32;
-    let chunk_idx = ((args[0] >> 32) & 0xff) as u8;
+    let idx_byte = ((args[0] >> 32) & 0xff) as u8;
+    let grant_idx = idx_byte >> 4;
+    let chunk_idx = idx_byte & 0x0F;
     let total_len = ((args[0] >> 40) & 0xffff) as u16;
-    if sequence == 0 || total_len as usize > MAX_GRANT_TOKEN_BYTES {
+    if sequence == 0
+        || total_len as usize > MAX_GRANT_TOKEN_BYTES
+        || grant_idx as usize >= MAX_REPLY_GRANTS
+    {
         return None;
     }
     let mut raw = [0u8; 16];
     raw[0..8].copy_from_slice(&args[1].to_le_bytes());
     raw[8..16].copy_from_slice(&args[2].to_le_bytes());
-    Some((sequence, chunk_idx, total_len, raw))
+    Some((sequence, grant_idx, chunk_idx, total_len, raw))
+}
+
+/// Decodes single-grant `OP_FILE_CHOOSER_DATA` (`(sequence, chunk_idx, total_len, 16_bytes)`).
+pub fn decode_data_chunk(args: [u64; 3]) -> Option<(u32, u8, u16, [u8; 16])> {
+    let (seq, _grant_idx, chunk_idx, total, raw) = decode_multi_data_chunk(args)?;
+    Some((seq, chunk_idx, total, raw))
 }
 
 /// Fixed-buffer reassembler for `OP_FILE_CHOOSER_DATA` chunks.
@@ -768,9 +794,7 @@ impl PathChunkAssembler {
         self.buf.fill(0);
     }
 
-    /// Accepts one chunk. Returns `Some(bytes)` once every chunk up to `total_len` has arrived.
-    pub fn push(&mut self, args: [u64; 3]) -> Option<&[u8]> {
-        let (seq, idx, total, raw) = decode_data_chunk(args)?;
+    pub fn push_slot_chunk(&mut self, seq: u32, idx: u8, total: u16, raw: &[u8; 16]) -> Option<&[u8]> {
         if total == 0 {
             return None;
         }
@@ -785,13 +809,82 @@ impl PathChunkAssembler {
         let end = (start + 16).min(total as usize);
         self.buf[start..end].copy_from_slice(&raw[..(end - start)]);
         self.received_mask |= 1u16 << idx;
+        if self.is_complete() {
+            Some(&self.buf[..total as usize])
+        } else {
+            None
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        if self.sequence == 0 || self.total_len == 0 {
+            return false;
+        }
+        let chunks_needed = (self.total_len as usize).div_ceil(16);
+        if chunks_needed == 0 || chunks_needed > 16 {
+            return false;
+        }
         let expected_mask = if chunks_needed == 16 {
             u16::MAX
         } else {
             (1u16 << chunks_needed) - 1
         };
-        if self.received_mask == expected_mask {
-            Some(&self.buf[..total as usize])
+        self.received_mask == expected_mask
+    }
+
+    pub fn as_complete_bytes(&self) -> Option<&[u8]> {
+        if self.is_complete() {
+            Some(&self.buf[..self.total_len as usize])
+        } else {
+            None
+        }
+    }
+
+    /// Accepts one chunk. Returns `Some(bytes)` once every chunk up to `total_len` has arrived.
+    pub fn push(&mut self, args: [u64; 3]) -> Option<&[u8]> {
+        let (seq, _grant_idx, idx, total, raw) = decode_multi_data_chunk(args)?;
+        self.push_slot_chunk(seq, idx, total, &raw)
+    }
+}
+
+/// Multi-grant fixed-buffer reassembler supporting up to [`MAX_REPLY_GRANTS`] concurrent paths
+/// (`ChooserMode::OpenMultiple`) without overwriting slot 0.
+#[derive(Clone, Copy, Debug)]
+pub struct MultiPathAssembler {
+    pub sequence: u32,
+    pub slots: [PathChunkAssembler; MAX_REPLY_GRANTS],
+}
+
+impl MultiPathAssembler {
+    pub const EMPTY: Self = Self {
+        sequence: 0,
+        slots: [PathChunkAssembler::EMPTY; MAX_REPLY_GRANTS],
+    };
+
+    pub fn reset(&mut self, sequence: u32) {
+        self.sequence = sequence;
+        for slot in &mut self.slots {
+            slot.reset(sequence, 0);
+        }
+    }
+
+    pub fn push(&mut self, args: [u64; 3]) -> Option<(u8, &[u8])> {
+        let (seq, grant_idx, chunk_idx, total, raw) = decode_multi_data_chunk(args)?;
+        if self.sequence != seq {
+            self.reset(seq);
+        }
+        let slot = self.slots.get_mut(grant_idx as usize)?;
+        slot.push_slot_chunk(seq, chunk_idx, total, &raw)
+            .map(|bytes| (grant_idx, bytes))
+    }
+
+    pub fn slot_bytes(&self, seq: u32, grant_idx: usize) -> Option<&[u8]> {
+        if self.sequence != seq {
+            return None;
+        }
+        let slot = self.slots.get(grant_idx)?;
+        if slot.sequence == seq {
+            slot.as_complete_bytes()
         } else {
             None
         }
@@ -1020,5 +1113,34 @@ mod tests {
             done = asm.push(pkt);
         }
         assert_eq!(done, Some(&token[..]));
+    }
+
+    #[test]
+    fn multi_path_assembler_preserves_multiple_grants_without_overwrite() {
+        let paths: [&[u8]; 3] = [
+            b"@/documents/alpha_specification_v1.pdf",
+            b"@/pictures/shot_0001_wide_gamut.png",
+            b"@/notes/summary.md",
+        ];
+        let mut asm = MultiPathAssembler::EMPTY;
+        for (grant_idx, token) in paths.iter().enumerate() {
+            let chunks = token.len().div_ceil(16);
+            for c in 0..chunks {
+                let start = c * 16;
+                let end = (start + 16).min(token.len());
+                let pkt = pack_multi_data_chunk(
+                    77,
+                    grant_idx as u8,
+                    c as u8,
+                    token.len() as u16,
+                    &token[start..end],
+                );
+                let _ = asm.push(pkt);
+            }
+        }
+        for (grant_idx, expected) in paths.iter().enumerate() {
+            assert_eq!(asm.slot_bytes(77, grant_idx), Some(*expected));
+        }
+        assert_eq!(asm.slot_bytes(77, 3), None);
     }
 }

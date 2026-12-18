@@ -893,21 +893,37 @@ impl App {
         }
         let _ = files::sync(window);
     }
-    /// Answers the waiting question (files::Question or Collar FileChooser portal) with one path, or no.
+    /// Answers the waiting question (files::Question or Collar FileChooser portal) with one or more paths, or cancels.
     fn answer(&mut self, window: &mut Window, path: Option<Vec<u8>>) {
         if let Some(req) = self.chooser.take() {
-            let token = path.as_ref().map(|p| at(p));
-            let ok = files::reply_chooser(&req, token.as_deref());
+            let mut owned_tokens: Vec<Vec<u8>> = Vec::new();
+            if let Some(p) = &path {
+                if req.mode == sex_pdx::file_chooser::ChooserMode::OpenMultiple && !self.gui.sel.is_empty() {
+                    for name in &self.gui.sel {
+                        if owned_tokens.len() >= sex_pdx::file_chooser::MAX_REPLY_GRANTS { break; }
+                        let full = join(&self.cwd, name);
+                        owned_tokens.push(at(&full));
+                    }
+                } else {
+                    owned_tokens.push(at(p));
+                }
+            }
+            let refs: Vec<&[u8]> = owned_tokens.iter().map(|t| t.as_slice()).collect();
+            let ok = files::reply_chooser(&req, &refs);
             sex_pdx::serial_record!(
-                "[files.app.chooser.answered] seq={} caller={} path={} ok={}",
+                "[files.app.chooser.answered] seq={} caller={} grants={} path={} ok={}",
                 req.sequence,
                 req.caller_pd,
+                refs.len(),
                 path.as_deref().map(shown).unwrap_or("-"),
                 ok as u8
             );
-            self.status = match &path {
-                Some(p) => format!("Granted {} via portal.", shown(p)),
-                None => "Portal cancelled.".into(),
+            self.status = if refs.is_empty() {
+                "Portal cancelled.".into()
+            } else if refs.len() == 1 {
+                format!("Granted {} via portal.", shown(path.as_deref().unwrap_or(b"")))
+            } else {
+                format!("Granted {} files via portal.", refs.len())
             };
             return;
         }
@@ -1033,6 +1049,7 @@ impl App {
                         if c.is_ascii() {
                             self.filter.push(c as u8);
                             self.apply_live_filter();
+                            self.status = format!("/{} ({})", shown(self.filter.query()), self.entries.len());
                         }
                     }
                 }
@@ -1103,20 +1120,26 @@ impl App {
             }
             return;
         }
-        match (key.code, sex_app::nav(key)) {
-            (_, Some(Nav::Up)) => self.cursor = self.cursor.saturating_sub(1),
-            (_, Some(Nav::Down)) => self.cursor = (self.cursor + 1).min(self.entries.len().saturating_sub(1)),
-            (_, Some(Nav::Home)) => self.cursor = 0,
-            (_, Some(Nav::End)) => self.cursor = self.entries.len().saturating_sub(1),
-            (_, Some(Nav::Delete)) if key.shift => self.delete_forever(window),
-            (_, Some(Nav::Delete)) => self.trash(window),
-            (KEY_SPACE, _) => {
+        match (key.code, sex_app::nav(key), search::decode_nav_key(key.code, key.control, key.shift, false)) {
+            (_, _, Some(search::NavAction::Next)) => self.cursor = (self.cursor + 1).min(self.entries.len().saturating_sub(1)),
+            (_, _, Some(search::NavAction::Prev)) => self.cursor = self.cursor.saturating_sub(1),
+            (_, _, Some(search::NavAction::StartFilter)) => {
+                self.filter.start();
+                self.status = "/".into();
+            }
+            (_, _, Some(search::NavAction::ToggleQuickLook)) => {
                 self.gui.preview = !self.gui.preview;
                 self.quicklook.open = self.gui.preview;
                 self.quicklook.invalidate();
                 self.gui.save_look(window);
             }
-            (ENTER, _) => {
+            (_, Some(Nav::Up), _) => self.cursor = self.cursor.saturating_sub(1),
+            (_, Some(Nav::Down), _) => self.cursor = (self.cursor + 1).min(self.entries.len().saturating_sub(1)),
+            (_, Some(Nav::Home), _) => self.cursor = 0,
+            (_, Some(Nav::End), _) => self.cursor = self.entries.len().saturating_sub(1),
+            (_, Some(Nav::Delete), _) if key.shift => self.delete_forever(window),
+            (_, Some(Nav::Delete), _) => self.trash(window),
+            (ENTER, _, _) => {
                 let Some(e) = self.entries.get(self.cursor) else { return };
                 let path = join(&self.cwd, &e.name);
                 if self.found.is_some() && !e.dir {
@@ -1135,7 +1158,7 @@ impl App {
                 }
                 else { let name = e.name.clone(); self.open_file(&name, &path); }
             }
-            (BACKSPACE, _) => {
+            (BACKSPACE, _, _) => {
                 // Never above what this run was given.
                 if self.cwd != self.root && self.cwd.len() > 1 {
                     let here = base(&self.cwd).to_vec();
@@ -1144,9 +1167,9 @@ impl App {
                     self.select(&here);
                 }
             }
-            (ESC, _) => if self.found.is_some() { self.load(window); } else if (self.question.is_some() || self.chooser.is_some()) && !confirming { self.answer(window, None); },
-            (F2, _) => if let Some(p) = self.selected() { let name = base(&p).to_vec(); self.input = Some((Input::Rename(p), name)); },
-            (F5, _) => self.load(window),
+            (ESC, _, _) => if self.found.is_some() { self.load(window); } else if (self.question.is_some() || self.chooser.is_some()) && !confirming { self.answer(window, None); },
+            (F2, _, _) => if let Some(p) = self.selected() { let name = base(&p).to_vec(); self.input = Some((Input::Rename(p), name)); },
+            (F5, _, _) => self.load(window),
             _ => {}
         }
     }

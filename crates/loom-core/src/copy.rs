@@ -317,6 +317,30 @@ mod tests {
     }
 
     #[test]
+    fn one_gib_streamed_buffered_copy_fast_integrity_test() {
+        const ONE_GIB: u64 = 1024 * 1024 * 1024;
+        // Fast CI-safe multi-chunk integrity check (< 1s): 4 MiB constant buffer streaming 1 GiB.
+        let mut engine = CopyStreamEngine::with_mode(4 * 1024 * 1024, VerifyMode::FastFold64).unwrap();
+        let mut src = SyntheticDiskSource::new(ONE_GIB);
+        let mut dst = VerifyingRingDiskSink::new(4 * 1024 * 1024, src.tile.clone());
+
+        let mut last_done = 0u64;
+        let stats = engine
+            .copy_stream(&mut src, &mut dst, |done, total| {
+                assert!(done > last_done && done <= total);
+                last_done = done;
+                true
+            })
+            .unwrap();
+
+        assert_eq!(stats.bytes_copied, ONE_GIB);
+        assert_eq!(stats.chunks, ONE_GIB / (4 * 1024 * 1024));
+        assert!(dst.committed && !dst.aborted);
+        assert_ne!(stats.fold64, 0);
+    }
+
+    #[test]
+    #[ignore = "10 GiB full-SHA256 stress benchmark; run explicitly with cargo test --release -p loom-core -- --ignored"]
     fn ten_gib_streamed_buffered_copy_stress_and_checksum_benchmark() {
         const TEN_GIB: u64 = 10 * 1024 * 1024 * 1024;
         // 4 MiB chunk buffer: 2560 chunks for 10 GiB with constant 4 MiB RAM.

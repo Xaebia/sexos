@@ -2,6 +2,15 @@
 //! Standard SD Host Controller (SDHCI, PCI class `0x08_05_xx`) driver for PCIe/PCH
 //! SD card readers & eMMC slots (`#![no_std]`, zero-heap).
 //!
+//! Reference Linux driver citations & named register assumptions:
+//! - Linux `drivers/mmc/host/sdhci.c` & `drivers/mmc/host/sdhci-pci-core.c`:
+//!   - `REG_SOFTWARE_RESET (0x2F)`: write `RESET_ALL (0x01)` and wait until self-cleared.
+//!   - `REG_PRESENT_STATE (0x24)`: bit 16 (`PRES_CARD_INSERTED`), active-low bit 19
+//!     (`PRES_WRITE_PROTECT`: 1 = writable, 0 = locked per SDHCI Spec v3.00 Sec 2.2.9).
+//!   - `REG_POWER_CONTROL (0x29)`: `0x0F` = 3.3V bus power on (`SD_BUS_POWER | 3.3V`), `0x00` = power off.
+//!   - `REG_BUFFER_DATA_PORT (0x20)`: 32-bit PIO FIFO port gated by `INT_BUF_READ_READY` / `INT_BUF_WRITE_READY`.
+//!   - `csd_sectors`: SDHCI stores R2 bits `[127:8]` right-shifted by 8 in `RESPONSE_0..3` (`0x10..0x1F`).
+//!
 //! Uses `SLOT_SDHCI_HOST` (slot 27 in `sex_hwdb::manifest::DRIVE`) for BAR0 registers
 //! and services `BLOCK_SD_STATUS`, `BLOCK_SD_READ`, `BLOCK_SD_WRITE`, `BLOCK_SD_SYNC`,
 //! and `BLOCK_SD_EJECT` over `SLOT_BLOCK`.
@@ -13,6 +22,16 @@ use sex_pdx::pci_command::NIC_BITS;
 
 pub const SLOT_SDHCI_HOST: u64 = 27;
 pub const SECTOR_BYTES: usize = 512;
+
+/// Pure caller authorization gate for all `BLOCK_SD_*` operations:
+/// only the authenticated `SLOT_BLOCK_BUFFER` peer domain (`sexfiles`) is allowed;
+/// arbitrary application or unknown PDs are always refused.
+pub const fn sd_block_caller_allowed(caller_pd: u32, files_peer_pd: Option<u32>) -> bool {
+    match files_peer_pd {
+        Some(pd) if pd != 0 => caller_pd == pd,
+        _ => false,
+    }
+}
 
 // Standard SDHCI register offsets (SD Host Controller Simplified Spec v3.00).
 const REG_BLOCK_SIZE: usize = 0x04;
@@ -734,5 +753,57 @@ mod tests {
         let st2 = ctrl.poll_card();
         assert!(st2.card_present && st2.write_protected);
         assert_eq!(ctrl.transfer(true, 0, &mut tx), Err(SdhciError::WriteProtected));
+    }
+
+    #[test]
+    fn sd_block_caller_gate_enforces_sexfiles_peer_only() {
+        assert!(!sd_block_caller_allowed(11, None));
+        assert!(!sd_block_caller_allowed(0, Some(0)));
+        assert!(!sd_block_caller_allowed(16, Some(11)));
+        assert!(!sd_block_caller_allowed(3, Some(11)));
+        assert!(sd_block_caller_allowed(11, Some(11)));
+    }
+
+    #[test]
+    fn sdhci_hw_replay_trace_init_sequence_matches_pci_sdhci_spec() {
+        // Hardware replay trace check (`docs/sdk/HARDWARE_REPLAY.md`):
+        // capture writes made during init_controller() + poll_card() and verify exact sequence
+        // matching Linux `sdhci.c` bring-up (`RESET_ALL`, enables, timeout, 3.3V power, clock).
+        struct TraceBus {
+            inner: MockSdhci,
+            writes: RefCell<Vec<(usize, u32)>>,
+        }
+        impl SdhciBus for TraceBus {
+            fn read8(&self, off: usize) -> u8 { self.inner.read8(off) }
+            fn write8(&mut self, off: usize, val: u8) {
+                self.writes.borrow_mut().push((off, val as u32));
+                self.inner.write8(off, val);
+            }
+            fn read16(&self, off: usize) -> u16 { self.inner.read16(off) }
+            fn write16(&mut self, off: usize, val: u16) {
+                self.writes.borrow_mut().push((off, val as u32));
+                self.inner.write16(off, val);
+            }
+            fn read32(&self, off: usize) -> u32 { self.inner.read32(off) }
+            fn write32(&mut self, off: usize, val: u32) {
+                self.writes.borrow_mut().push((off, val));
+                self.inner.write32(off, val);
+            }
+            fn spin_delay(&mut self) {}
+        }
+
+        let bus = TraceBus {
+            inner: MockSdhci::new(2048, false),
+            writes: RefCell::new(Vec::new()),
+        };
+        let mut ctrl = SdhciController::new(bus);
+        ctrl.init_controller().unwrap();
+        let writes = ctrl.bus.writes.borrow();
+        assert_eq!(writes[0], (REG_SOFTWARE_RESET, RESET_ALL as u32));
+        assert_eq!(writes[1], (REG_NORMAL_INT_ENABLE, 0x01FF));
+        assert_eq!(writes[2], (REG_ERROR_INT_ENABLE, 0x01FF));
+        assert_eq!(writes[3], (REG_TIMEOUT_CONTROL, 0x0E));
+        assert_eq!(writes[4], (REG_POWER_CONTROL, 0x0F));
+        assert!(writes.iter().any(|(off, val)| *off == REG_COMMAND && ((*val >> 8) as u8) == 9));
     }
 }

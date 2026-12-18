@@ -463,13 +463,6 @@ pub fn detect_magic_honest(b: &[u8]) -> (&'static str, bool) {
     ("Unknown / Unsupported Binary Format", false)
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn detect_magic(b: &[u8]) -> &'static str {
-    let (label, known) = detect_magic_honest(b);
-    if known { label } else { "Binary Data" }
-}
-
 /// Extracts ATX headings (`#` .. `######`) from Markdown text, skipping fenced code blocks.
 pub fn extract_markdown_outline(text: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
