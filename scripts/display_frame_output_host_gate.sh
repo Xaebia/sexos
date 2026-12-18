@@ -92,7 +92,7 @@ parts+=[fn(main,n)for n in ['valid_scanout','raster_batch','render_prepared','re
 parts+=[fn(main,'publish_frame').replace('fn publish_frame(', 'fn actual_publish_frame(',1)]
 parts+=[fn(main,'write_access_view')]
 # Host doubles for the virtio-gpu presentation step (no device on the host).
-parts+=['fn gpu_scanout_active()->bool{false}','fn gpu_present(_first:usize,_end:usize)->bool{true}','fn gpu_back_buffer(fb:*mut u32)->*mut u32{fb}']
+parts+=['fn gpu_scanout_active()->bool{false}','fn gpu_present(_first:usize,_end:usize)->bool{true}','fn gpu_back_buffer(fb:*mut u32,_full:bool)->*mut u32{fb}']
 # Exact Main plan/render/completion statements; only the host function boundary
 # supplies the same local variables. No copied pending-work policy in the test.
 start=main.index('let plan=pending_paint.plan(w,h);');end=main.index('pending_paint.complete(published.is_some());',start)+len('pending_paint.complete(published.is_some());')
@@ -147,7 +147,7 @@ for trait in ['Copy','Clone','Send','Sync']:
 controls=[
  ('early-presentation','if !prepared{drop(preparation);backup.restore();return None;}','report_app_presented();\n    if !prepared{drop(preparation);backup.restore();return None;}','actual_combined_batches_publish_once_with_one_immutable_scene'),
  ('stale-unchanged-rows','let Some(first)=(0..w).find(|&x|row[x]!=old[x])else{continue};','let Some(first)=(0..w).find(|&x|row[x]!=old[x])else{continue};let first=first.max(1);','actual_combined_batches_publish_once_with_one_immutable_scene'),
- ('skip-cpu-copy','for(index,pixel)in row[first..end].iter().enumerate(){unsafe{core::ptr::write_volatile(out.add(first+index),*pixel);}}','/* omitted CPU copy */','actual_combined_batches_publish_once_with_one_immutable_scene'),
+ ('skip-cpu-copy','unsafe{core::ptr::copy_nonoverlapping(row.as_ptr().add(first),out.add(first),end-first);}','/* omitted CPU copy */','actual_combined_batches_publish_once_with_one_immutable_scene'),
  ('omit-raster-rollback','if !prepared{drop(preparation);backup.restore();return None;}','if !prepared{drop(preparation);return None;}','every_body_failure_restores_bookkeeping_and_retains_front'),
  ('recapture','let scene=lease.view();','drop(lease);let lease=SceneLease::capture(w,h,bar).unwrap();let scene=lease.view();','actual_combined_batches_publish_once_with_one_immutable_scene'),
  ('drop-strip-pass','if !body||plan.strip&&!raster_strip(target,scene){return false;}','if !body{return false;}','actual_combined_batches_publish_once_with_one_immutable_scene'),

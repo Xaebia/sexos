@@ -10,7 +10,7 @@ fn main() {
 }
 
 /// What this library gives a shared object it loads (src/dl.rs): every `#[no_mangle]`
-/// function here, by name. Written as `HOST`, a table of names and addresses.
+/// function here, by name. Written as `HOST_NAMES` and a table of their addresses.
 fn host_symbols() {
     println!("cargo:rerun-if-changed=src");
     let mut names: Vec<String> = Vec::new();
@@ -27,10 +27,16 @@ fn host_symbols() {
             if name != "_start" && !names.iter().any(|n| n == name) { names.push(name.to_string()); }
         }
     }
-    let mut out = String::from("mod host_symbols {\n    extern \"C\" {\n");
-    for (i, name) in names.iter().enumerate() { out += &format!("        #[link_name = \"{name}\"] pub fn s{i}();\n"); }
-    out += "    }\n}\n/// Names and addresses of what this library exports to shared objects.\nstatic HOST: &[(&[u8], unsafe extern \"C\" fn())] = &[\n";
-    for (i, name) in names.iter().enumerate() { out += &format!("    (b\"{name}\", host_symbols::s{i}),\n"); }
+    // The addresses come from an assembly table, not from `extern` declarations: a
+    // second declaration of a function this crate defines, with another signature, is
+    // an error for the Cranelift backend (the compiler on SexOS), and assembly names a
+    // symbol without giving it one.
+    let mut out = String::from("core::arch::global_asm!(\n    \".pushsection .data.rel.ro.sex_std_host,\\\"aw\\\",@progbits\",\n    \".balign 8\",\n    \".hidden __sex_std_host\",\n    \".globl __sex_std_host\",\n    \"__sex_std_host:\",\n");
+    for name in &names { out += &format!("    \".quad {name}\",\n"); }
+    out += "    \".popsection\",\n);\n";
+    out += &format!("extern \"C\" {{\n    /// Addresses of what this library exports to shared objects, in `HOST_NAMES` order.\n    static __sex_std_host: [usize; {}];\n}}\n", names.len());
+    out += &format!("/// Names of what this library exports to shared objects.\nstatic HOST_NAMES: [&[u8]; {}] = [\n", names.len());
+    for name in &names { out += &format!("    b\"{name}\",\n"); }
     out += "];\n";
     std::fs::write(std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("dl_host.rs"), out).unwrap();
 }

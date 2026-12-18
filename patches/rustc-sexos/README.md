@@ -75,3 +75,9 @@ compiler's private filesystem.
 a source tarball)" note, so the SexOS compiler's version text equals the pinned
 toolchain's and it accepts a std sysroot that toolchain built (the first native
 `cargo build` of a std program stopped at E0514 without it).
+
+`0019-clang-assembles-for-cranelift-on-sexos.patch` gives the Cranelift backend an
+assembler on SexOS. For `asm!` and `global_asm!` it otherwise starts the compiler
+again with the LLVM backend, which this compiler does not carry; on SexOS it writes
+the text beside the object and runs the native `clang` (integrated assembler) by
+name. Any crate with inline assembly (sex-pdx, x86_64) needs `/bin/clang` present.

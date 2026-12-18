@@ -11,6 +11,8 @@ extern crate self as sex_pdx;
 pub mod window_motion;
 #[path = "../crates/sex-graphics/src/window_shape.rs"]
 pub mod window_shape;
+#[path = "../servers/sexdisplay/src/decor_lut.rs"]
+pub mod decor_lut;
 
 pub const MAX_FB_W: usize = 1920;
 
@@ -45,8 +47,6 @@ mod scene {
     }
     pub struct SceneSnapshot { pub surfaces: [Surface; MAX_SURFACES], pub groups: Groups, pub metrics: Metrics, pub focus: u64, pub bar_visible_h: u32 }
 }
-#[path = "../servers/sexdisplay/src/decor_lut.rs"]
-mod decor_lut;
 #[path = "../servers/sexdisplay/src/decor.rs"]
 mod decor;
 

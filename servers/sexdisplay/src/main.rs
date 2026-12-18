@@ -185,6 +185,7 @@ mod frame_output;
 mod fullscreen;
 mod virtio_gpu;
 mod intel;
+mod hw_trace;
 mod amd;
 /// The virtio-gpu that took the screen over from firmware, if BOOT leased one.
 static mut GPU: Option<virtio_gpu::Gpu> = None;
@@ -199,6 +200,8 @@ static mut RECORDING_CAPTURE:recording_capture::Server=recording_capture::Server
 static mut SCREEN_CAPTURE:screen_capture::Server=screen_capture::Server::new();
 mod screen_share;
 static mut SCREEN_SHARE:screen_share::Server=screen_share::Server::new();
+mod vk_swapchain;
+static mut VK_SWAPCHAINS: vk_swapchain::SwapchainRegistry = vk_swapchain::SwapchainRegistry::new();
 fn draw_screen_share(fb:*mut u32,w:usize,h:usize,total:usize,scene:&scene::SceneSnapshot){unsafe{(*core::ptr::addr_of!(SCREEN_SHARE)).draw(fb,w,h,total,scene);}}
 fn screen_share_published(w:usize,h:usize,front:&[u32],scene:&scene::SceneSnapshot){unsafe{(*core::ptr::addr_of_mut!(SCREEN_SHARE)).published(w,h,front,scene,sex_pdx::get_ticks());}}
 mod paint_batch;
@@ -1256,60 +1259,53 @@ fn noir_bar_accent(bar: &SilkBar, scene: &scene::SceneSnapshot) -> u32 {
     }
 }
 
-/// Smooth macOS Noir Obsidian / Light Pearl SilkBar background with frosted rounded pills around
-/// the launcher, active window badge, workspace strip, status cluster, and clock.
-fn bar_pill_bg(x: usize, y: usize, bar: &SilkBar, scene: &scene::SceneSnapshot) -> u32 {
-    let body = bar_body(x, y, scene);
+#[derive(Clone, Copy)]
+struct BarPillCache {
+    valid: bool,
+    accent_rgb: u32,
+    app_pill: (usize, usize, usize, usize, bool),
+    active_menu_pill: (usize, usize, usize, usize),
+    ws_pill: (usize, usize, usize, usize),
+    status_pill: (usize, usize, usize, usize),
+}
+
+static mut BAR_PILL_CACHE: BarPillCache = BarPillCache {
+    valid: false,
+    accent_rgb: 0,
+    app_pill: (0, 0, 0, 0, false),
+    active_menu_pill: (0, 0, 0, 0),
+    ws_pill: (0, 0, 0, 0),
+    status_pill: (0, 0, 0, 0),
+};
+
+fn compute_bar_pill_cache(bar: &SilkBar, scene: &scene::SceneSnapshot) -> BarPillCache {
     let scale = scene.metrics.scale().max(1) as usize;
-    let mode_id = scene.tokens.mode_id;
     let accent_rgb = noir_bar_accent(bar, scene);
-
-    // 1. Launcher pill.
-    let launch = &bar.layout[ModuleSlot::Launcher as usize];
-    if launch.w > 0 && in_rect(x, y, launch.x, launch.y, launch.w, launch.h) {
-        return chrome_candy::candy_pill_pixel_tinted(
-            x, y, launch.x, launch.y, launch.w, launch.h, scale, mode_id, false, accent_rgb, body,
-        );
-    }
-
-    // 2. Active window badge pill (focused window title or panel notice + app dot)
-    //    followed by macOS/KDE-style top-bar menu triggers (File, Edit, View, Window).
+    let mut app_pill = (0, 0, 0, 0, false);
+    let mut active_menu_pill = (0, 0, 0, 0);
     let ws0 = &bar.layout[ModuleSlot::Workspace0 as usize];
     if bar.layout[ModuleSlot::Workspace1 as usize].w > 0 && ws0.w > 0 {
-        let notice = unsafe { &*core::ptr::addr_of!(PANEL_NOTICE) };
-        let title_opt = if notice.len > 0 {
-            Some((notice.as_bytes(), true))
-        } else {
-            surface_title(scene.focus).map(|t| (t, false))
-        };
+        let title_opt = panel_title_text(scene);
         let mut app_pill_right = 110 * scale;
-        if let Some((text, is_notice)) = title_opt {
-            let max_end = ws0.x.saturating_sub(10 * scale).min(128 * scale);
+        if let Some((_, is_notice)) = title_opt {
             let bx = 34 * scale;
-            let text_w = glyphs::ui_width(text, scale as u32).unwrap_or(text.len() * 7 * scale);
-            let right = (52 * scale + text_w + 8 * scale).min(max_end);
+            let right = app_pill_right_for(bar, scene);
             app_pill_right = right;
-            if right > bx + 8 * scale && in_rect(x, y, bx, ws0.y, right - bx, ws0.h) {
-                return chrome_candy::candy_pill_pixel_tinted(
-                    x, y, bx, ws0.y, right - bx, ws0.h, scale, mode_id, is_notice, accent_rgb, body,
-                );
+            if right > bx + 8 * scale {
+                app_pill = (bx, ws0.y, right - bx, ws0.h, is_notice);
             }
         }
-        let open_kind = silkbar_menus::active_kind();
-        let bar_h = scene.metrics.bar() as usize;
-        for (trig, r) in sex_pdx::silkbar_menus::top_bar_menu_rects(bar_h, scale as u32, app_pill_right, ws0.x) {
-            if r.2 > 0 && in_rect(x, y, r.0, r.1, r.2, r.3) {
-                let active = open_kind == Some(trig.menu_kind());
-                if active {
-                    return chrome_candy::candy_pill_pixel_tinted(
-                        x, y, r.0, r.1, r.2, r.3, scale, mode_id, true, accent_rgb, body,
-                    );
+        if let Some(open_kind) = silkbar_menus::active_kind() {
+            let bar_h = scene.metrics.bar() as usize;
+            for (trig, r) in sex_pdx::silkbar_menus::top_bar_menu_rects(bar_h, scale as u32, app_pill_right, ws0.x) {
+                if r.2 > 0 && open_kind == trig.menu_kind() {
+                    active_menu_pill = r;
+                    break;
                 }
             }
         }
     }
-
-    // 3. Workspace cluster pill (unified frosted obsidian capsule behind workspace dots).
+    let mut ws_pill = (0, 0, 0, 0);
     if ws0.w > 0 {
         let ws_last = if bar.layout[ModuleSlot::Workspace1 as usize].w > 0 {
             &bar.layout[ModuleSlot::Workspace8 as usize]
@@ -1319,14 +1315,11 @@ fn bar_pill_bg(x: usize, y: usize, bar: &SilkBar, scene: &scene::SceneSnapshot) 
         let pad = 4 * scale;
         let bx = ws0.x.saturating_sub(pad);
         let bw = (ws_last.x + ws_last.w + pad).saturating_sub(bx);
-        if bw > 0 && in_rect(x, y, bx, ws0.y, bw, ws0.h) {
-            return chrome_candy::candy_pill_pixel_tinted(
-                x, y, bx, ws0.y, bw, ws0.h, scale, mode_id, false, accent_rgb, body,
-            );
+        if bw > 0 {
+            ws_pill = (bx, ws0.y, bw, ws0.h);
         }
     }
-
-    // 4. Right-side status cluster pill (battery text + Wi-Fi/Net, Volume, Battery, Bell).
+    let mut status_pill = (0, 0, 0, 0);
     let chip0 = &bar.layout[ModuleSlot::Chip0 as usize];
     let bell = &bar.layout[ModuleSlot::Bell as usize];
     let clock = &bar.layout[ModuleSlot::Clock as usize];
@@ -1344,14 +1337,71 @@ fn bar_pill_bg(x: usize, y: usize, bar: &SilkBar, scene: &scene::SceneSnapshot) 
         } else {
             raw_right
         };
-        if right > bx && in_rect(x, y, bx, chip0.y, right - bx, chip0.h) {
-            return chrome_candy::candy_pill_pixel_tinted(
-                x, y, bx, chip0.y, right - bx, chip0.h, scale, mode_id, false, accent_rgb, body,
-            );
+        if right > bx {
+            status_pill = (bx, chip0.y, right - bx, chip0.h);
         }
+    }
+    BarPillCache { valid: true, accent_rgb, app_pill, active_menu_pill, ws_pill, status_pill }
+}
+
+fn begin_bar_pill_cache(bar: &SilkBar, scene: &scene::SceneSnapshot) {
+    unsafe { BAR_PILL_CACHE = compute_bar_pill_cache(bar, scene); }
+}
+
+fn end_bar_pill_cache() {
+    unsafe { BAR_PILL_CACHE.valid = false; }
+}
+
+/// Smooth macOS Noir Obsidian / Light Pearl SilkBar background with frosted rounded pills around
+/// the launcher, active window badge, workspace strip, status cluster, and clock.
+fn bar_pill_bg(x: usize, y: usize, bar: &SilkBar, scene: &scene::SceneSnapshot) -> u32 {
+    let body = bar_body(x, y, scene);
+    let scale = scene.metrics.scale().max(1) as usize;
+    let mode_id = scene.tokens.mode_id;
+    let cache = unsafe { *core::ptr::addr_of!(BAR_PILL_CACHE) };
+    let cache = if cache.valid { cache } else { compute_bar_pill_cache(bar, scene) };
+    let accent_rgb = cache.accent_rgb;
+
+    // 1. Launcher pill.
+    let launch = &bar.layout[ModuleSlot::Launcher as usize];
+    if launch.w > 0 && in_rect(x, y, launch.x, launch.y, launch.w, launch.h) {
+        return chrome_candy::candy_pill_pixel_tinted(
+            x, y, launch.x, launch.y, launch.w, launch.h, scale, mode_id, false, accent_rgb, body,
+        );
+    }
+
+    // 2. Active window badge pill + active top-bar menu trigger pill.
+    let (ax, ay, aw, ah, is_notice) = cache.app_pill;
+    if aw > 0 && in_rect(x, y, ax, ay, aw, ah) {
+        return chrome_candy::candy_pill_pixel_tinted(
+            x, y, ax, ay, aw, ah, scale, mode_id, is_notice, accent_rgb, body,
+        );
+    }
+    let (mx, my, mw, mh) = cache.active_menu_pill;
+    if mw > 0 && in_rect(x, y, mx, my, mw, mh) {
+        return chrome_candy::candy_pill_pixel_tinted(
+            x, y, mx, my, mw, mh, scale, mode_id, true, accent_rgb, body,
+        );
+    }
+
+    // 3. Workspace cluster pill (unified frosted obsidian capsule behind workspace dots).
+    let (wx, wy, ww, wh) = cache.ws_pill;
+    if ww > 0 && in_rect(x, y, wx, wy, ww, wh) {
+        return chrome_candy::candy_pill_pixel_tinted(
+            x, y, wx, wy, ww, wh, scale, mode_id, false, accent_rgb, body,
+        );
+    }
+
+    // 4. Right-side status cluster pill (battery text + Wi-Fi/Net, Volume, Battery, Bell).
+    let (sx, sy, sw, sh) = cache.status_pill;
+    if sw > 0 && in_rect(x, y, sx, sy, sw, sh) {
+        return chrome_candy::candy_pill_pixel_tinted(
+            x, y, sx, sy, sw, sh, scale, mode_id, false, accent_rgb, body,
+        );
     }
 
     // 5. Clock pill (soft accent-kissed frosted Noir pill).
+    let clock = &bar.layout[ModuleSlot::Clock as usize];
     if clock.w > 0 && in_rect(x, y, clock.x, clock.y, clock.w, clock.h) {
         return chrome_candy::candy_pill_pixel_tinted(
             x, y, clock.x, clock.y, clock.w, clock.h, scale, mode_id, true, accent_rgb, body,
@@ -1495,12 +1545,69 @@ const PANEL_TITLE_END: usize = silkbar_model::WS_X0 - 16;
 fn panel_title_fg_at(x:usize,y:usize,bar:&SilkBar,scene: &scene::SceneSnapshot,background:u32)->Option<u32>{
     let scale=scene.metrics.scale()as usize;
     if bar.layout[ModuleSlot::Workspace1 as usize].w==0{return None;}
-    let left=52*scale;let end=bar.layout[ModuleSlot::Workspace0 as usize].x.saturating_sub(12*scale);
+    let left=52*scale;
+    // The title stays inside its pill: past it are the File/Edit/View/Window menus.
+    let end=app_pill_right_for(bar,scene).saturating_sub(8*scale);
     let line_h=glyphs::UI_H*scale;let top=(scene.metrics.bar()as usize).saturating_sub(line_h)/2;
     if x<left||x>=end||y<top||y>=top+line_h{return None;}
+    let (text,_)=panel_title_text(scene)?;
+    let (keep,cut)=panel_title_fit(text,end-left,scene.metrics.scale());
+    if cut{
+        let ell_w=glyphs::ui_width(PANEL_ELLIPSIS,scene.metrics.scale()).unwrap_or(0);
+        let ell_x=end.saturating_sub(ell_w);
+        if x>=ell_x{return ui_label_at_scaled(PANEL_ELLIPSIS,x-ell_x,y-top,background,scene.metrics.scale());}
+    }
+    ui_label_at_scaled(&text[..keep],x-left,y-top,background,scene.metrics.scale())
+}
+
+const PANEL_ELLIPSIS:&[u8]="\u{2026}".as_bytes();
+
+/// What the panel pill shows: a new notification's first line, else the focused
+/// window's title; true when it is a notification.
+fn panel_title_text(scene:&scene::SceneSnapshot)->Option<(&'static [u8],bool)>{
     let notice=unsafe{&*core::ptr::addr_of!(PANEL_NOTICE)};
-    let text=if notice.len>0{notice.as_bytes()}else{surface_title(scene.focus)?};
-    ui_label_at_scaled(text,x-left,y-top,background,scene.metrics.scale())
+    if notice.len>0{return Some((notice.summary(),true));}
+    surface_title(scene.focus).map(|t|(t,false))
+}
+
+/// Right edge of the panel title pill, shared by its glass, its text and the menu
+/// pills that follow it, so a long title can never run under File/Edit/View.
+fn app_pill_right_for(bar:&SilkBar,scene:&scene::SceneSnapshot)->usize{
+    let scale=scene.metrics.scale()as usize;
+    let ws0=&bar.layout[ModuleSlot::Workspace0 as usize];
+    match panel_title_text(scene){
+        Some((text,_))=>{
+            let max_end=ws0.x.saturating_sub(10*scale).min(128*scale);
+            let text_w=glyphs::ui_width(text,scale as u32).unwrap_or(text.len()*7*scale);
+            (52*scale+text_w+8*scale).min(max_end)
+        }
+        None=>110*scale,
+    }
+}
+
+/// How many bytes of `text` fit in `avail` pixels, and whether it had to be cut
+/// (then room is left for an ellipsis). Cut at a character boundary, remembered
+/// for the last title since the panel is drawn a pixel at a time.
+fn panel_title_fit(text:&[u8],avail:usize,scale:u32)->(usize,bool){
+    static mut LAST:([u8;64],usize,usize,u32,usize,bool)=([0;64],usize::MAX,0,0,0,false);
+    let last=unsafe{&mut *core::ptr::addr_of_mut!(LAST)};
+    let n=text.len().min(64);
+    if last.1==text.len()&&last.2==avail&&last.3==scale&&last.0[..n]==text[..n]{return(last.4,last.5);}
+    let fits=|t:&[u8]|glyphs::ui_width(t,scale).map_or(t.len()*7*scale as usize,|w|w)<=avail;
+    let r=if fits(text){(text.len(),false)}else{
+        let ell_w=glyphs::ui_width(PANEL_ELLIPSIS,scale).unwrap_or(0);
+        let room=avail.saturating_sub(ell_w+scale as usize);
+        let mut keep=0;
+        for i in 1..=text.len(){
+            if i<text.len()&&(text[i]&0xC0)==0x80{continue;}
+            if glyphs::ui_width(&text[..i],scale).map_or(i*7*scale as usize,|w|w)>room{break;}
+            keep=i;
+        }
+        while keep>0&&text[keep-1]==b' '{keep-=1;}
+        (keep,true)
+    };
+    last.0[..n].copy_from_slice(&text[..n]);last.1=text.len();last.2=avail;last.3=scale;last.4=r.0;last.5=r.1;
+    r
 }
 
 /// Battery in the panel, left of the status chips: "87%  2:05 left", "64%  charging",
@@ -1555,19 +1662,7 @@ fn top_bar_menu_fg_at(x: usize, y: usize, bar: &SilkBar, scene: &scene::SceneSna
     if bar.layout[ModuleSlot::Workspace1 as usize].w == 0 || ws0.w == 0 {
         return None;
     }
-    let notice = unsafe { &*core::ptr::addr_of!(PANEL_NOTICE) };
-    let title_opt = if notice.len > 0 {
-        Some(notice.as_bytes())
-    } else {
-        surface_title(scene.focus)
-    };
-    let app_pill_right = if let Some(text) = title_opt {
-        let max_end = ws0.x.saturating_sub(10 * scale).min(128 * scale);
-        let text_w = glyphs::ui_width(text, scale as u32).unwrap_or(text.len() * 7 * scale);
-        (52 * scale + text_w + 8 * scale).min(max_end)
-    } else {
-        110 * scale
-    };
+    let app_pill_right = app_pill_right_for(bar, scene);
     let bar_h = scene.metrics.bar() as usize;
     let line_h = glyphs::UI_H * scale;
     for (trig, r) in sex_pdx::silkbar_menus::top_bar_menu_rects(bar_h, scale as u32, app_pill_right, ws0.x) {
@@ -1578,7 +1673,10 @@ fn top_bar_menu_fg_at(x: usize, y: usize, bar: &SilkBar, scene: &scene::SceneSna
         let tw = glyphs::ui_width(lbl, scale as u32).unwrap_or(lbl.len() * 6 * scale);
         let lx = r.0 + r.2.saturating_sub(tw) / 2;
         let ly = r.1 + r.3.saturating_sub(line_h) / 2;
-        if x >= lx && x < lx + tw && y >= ly && y < ly + line_h {
+        // Bound by the last glyph's ink, not its advance, so a final "w" that
+        // overhangs its advance keeps its edge; the pill rect still clips.
+        let ink_w = glyphs::ui_ink_end(lbl, scale as u32).map_or(tw, |e| tw.max(e.max(0) as usize));
+        if x >= lx && x < lx + ink_w && y >= ly && y < ly + line_h {
             return ui_label_at_scaled(lbl, x - lx, y - ly, background, scene.metrics.scale());
         }
     }
@@ -2652,13 +2750,7 @@ fn valid_scanout(fb:*mut u32,w:usize,h:usize)->bool{
 // spans that differ from the frame the output already shows are written, each
 // row at the scanout's own pitch (real GPUs pad rows).
 fn publish_frame(fb:*mut u32,w:usize,h:usize,frame:frame_output::Publication<'_>)->bool{
-    let fb=gpu_back_buffer(fb);
     let pixels=frame.pixels;
-    if !valid_scanout(fb,w,h)||w.checked_mul(h)!=Some(pixels.len()){return false;}
-    if frame.previous.is_some_and(|old|old.len()!=pixels.len())||frame.rows.end>h{return false;}
-    let pitch=unsafe{FB_PITCH} as usize;
-    let mut written=0usize;
-    let(mut touched_first,mut touched_end)=(usize::MAX,0usize);
     // A new night light level repaints every pixel: what the output shows was
     // warmed by the old level, so comparing with the old frame is not enough.
     let night=sex_pdx::desktop_look::night_level();
@@ -2669,6 +2761,13 @@ fn publish_frame(fb:*mut u32,w:usize,h:usize,frame:frame_output::Publication<'_>
     // output pixel, so it is written whole; a filter alone keeps the spans.
     let previous=if sex_pdx::access_view::take_change(){None}else{previous};
     let access=sex_pdx::access_view::active();
+    let full_overwrite=previous.is_none()&&frame.rows.first==0&&frame.rows.end==h&&!access;
+    let fb=gpu_back_buffer(fb,full_overwrite);
+    if !valid_scanout(fb,w,h)||w.checked_mul(h)!=Some(pixels.len()){return false;}
+    if frame.previous.is_some_and(|old|old.len()!=pixels.len())||frame.rows.end>h{return false;}
+    let pitch=unsafe{FB_PITCH} as usize;
+    let mut written=0usize;
+    let(mut touched_first,mut touched_end)=(usize::MAX,0usize);
     if access{(written,touched_first,touched_end)=write_access_view(fb,w,h,pitch,pixels,night,mode,previous,frame.rows.first..frame.rows.end);}
     for y in frame.rows.first..frame.rows.end{
         if access{break;}
@@ -2682,7 +2781,7 @@ fn publish_frame(fb:*mut u32,w:usize,h:usize,frame:frame_output::Publication<'_>
         if mode!=sex_pdx::screen_state::NORMAL{
             for(index,pixel)in row[first..end].iter().enumerate(){unsafe{core::ptr::write_volatile(out.add(first+index),sex_pdx::screen_state::shade(sex_pdx::desktop_look::night(*pixel,night),mode));}}
         }else if night==0{
-        for(index,pixel)in row[first..end].iter().enumerate(){unsafe{core::ptr::write_volatile(out.add(first+index),*pixel);}}
+            unsafe{core::ptr::copy_nonoverlapping(row.as_ptr().add(first),out.add(first),end-first);}
         }else{
             // Night light warms the finished frame on its way out.
             for(index,pixel)in row[first..end].iter().enumerate(){unsafe{core::ptr::write_volatile(out.add(first+index),sex_pdx::desktop_look::night(*pixel,night));}}
@@ -2750,7 +2849,7 @@ fn gpu_scanout_active()->bool{unsafe{(*core::ptr::addr_of!(GPU)).is_some()||(*co
 /// Where this publication writes. Intel: the back buffer, once the last flip
 /// latched (so at most one frame per refresh, never into the shown buffer).
 /// If the engine stops answering, the panel goes back to the firmware plane.
-fn gpu_back_buffer(fb:*mut u32)->*mut u32{
+fn gpu_back_buffer(fb:*mut u32,full_overwrite:bool)->*mut u32{
     if let Some(gpu)=unsafe{(*core::ptr::addr_of_mut!(AMD)).as_mut()}{
         return match gpu.back(){
             Ok(address)=>{unsafe{FB_PTR=address;}address as *mut u32}
@@ -2758,7 +2857,7 @@ fn gpu_back_buffer(fb:*mut u32)->*mut u32{
         };
     }
     let Some(gpu)=(unsafe{(*core::ptr::addr_of_mut!(INTEL)).as_mut()})else{return fb};
-    match gpu.back(){
+    match gpu.back(full_overwrite){
         Ok(address)=>{unsafe{FB_PTR=address;}address as *mut u32}
         Err(reason)=>{intel_fallback(reason);(unsafe{FB_PTR}) as *mut u32}
     }
@@ -3031,6 +3130,8 @@ fn render_prepared(fb:*mut u32,w:usize,h:usize,bar:&SilkBar,requested:Plan)->Opt
         let rows=[arrow_before,arrow_after].into_iter().flatten().fold(frame_output::Rows::NONE,|r,y|
             if r.is_empty(){frame_output::Rows{first:y,end:y+span}}else{frame_output::Rows{first:r.first.min(y),end:r.end.max(y+span)}});
         preparation.limit_rows(rows);
+    }else if matches!(plan.content,Content::None)&&plan.strip&&scene.recording.is_none()&&!sex_pdx::access_view::active()&&!sex_pdx::screen_state::lock().locked{
+        preparation.limit_rows(frame_output::Rows{first:0,end:(scene.metrics.bar()as usize).min(h)});
     }
     if !preparation.commit(|frame|publish_frame(fb,w,h,frame)){backup.restore();return None;}
     if let Some(front)=store.front_pixels(){unsafe{
@@ -3143,7 +3244,7 @@ fn raster_full(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot) 
             } else {
                 scene.tokens.bar.panel_glow // low-contrast bar edge
             };
-            unsafe { core::ptr::write_volatile(fb.add(y * w + x), c); }
+            unsafe { *fb.add(y * w + x) = c; }
         }
     }
     raster_rows(fb, vis_bar_h, h, 0, w, w, h, scene);
@@ -3337,6 +3438,7 @@ fn raster_strip(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot)
     }
     let y_shift = full_bar_h.saturating_sub(vis_bar_h);
     let clock_lines = civil_clock_caption(&bar.civil_clock);
+    begin_bar_pill_cache(bar, scene);
     for y in 0..vis_bar_h {
         let src_y = y + y_shift;
         for x in 0..w {
@@ -3347,10 +3449,11 @@ fn raster_strip(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot)
             };
             let idx = y * w + x;
             if idx < total_pixels {
-                unsafe { core::ptr::write_volatile(fb.add(idx), c); }
+                unsafe { *fb.add(idx) = c; }
             }
         }
     }
+    end_bar_pill_cache();
     // Redraw top-layer overlays that may extend into the bar area (rows 0..50).
     // Without these, a clock-tick-triggered top-strip redraw would erase cursor
     // pixels, launcher panel, atlas cards, and frame preview content that the
@@ -4935,6 +5038,7 @@ fn prepare_app_cleanup(lifecycle: &mut surface_lifecycle::Lifecycle, bar: &mut S
                     FULLSCREEN_SURFACE = 0;
                 }
                 BITMAP_STORES.retire(info.target_pd,info.task_id);
+                (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).release_owner(info.target_pd);
                 for (index,stage) in TEXT_STAGES.iter_mut().enumerate() {
                     stage.retire(info.target_pd,info.task_id);
                     if !SURFACES[index].active { stage.reset(); }
@@ -5077,7 +5181,11 @@ pub extern "C" fn _start() -> ! {
     // Intel display engine: receipt of what firmware lit, then take the
     // panel over with our own flipped buffers (slice L3). Any refusal keeps
     // the firmware framebuffer exactly as it was.
-    if intel::report()&&intel::TAKEOVER&&unsafe{(*core::ptr::addr_of!(GPU)).is_none()}{
+    let intel_present=intel::report();
+    // Copy engine self-test (GPU acceleration stage G1): only the scanout
+    // frames are touched, before the takeover fills them with the boot picture.
+    if intel_present&&intel::GPU_ACCEL{let _=intel::gpu_selftest(geometry.width,geometry.height);}
+    if intel_present&&intel::TAKEOVER&&unsafe{(*core::ptr::addr_of!(GPU)).is_none()}{
         match intel::take_over(geometry.width,geometry.height,address,geometry.pitch/4){
             Ok(gpu)=>unsafe{
                 let hz_mhz = gpu.active_refresh_mhz();
@@ -6916,6 +7024,46 @@ pub extern "C" fn _start() -> ! {
                         }
                     }
                 }
+                sex_pdx::gpu_direct::OP_SWAPCHAIN_QUERY_CAPS => {
+                    let (fw, fh) = unsafe { (FB_W as u16, FB_H as u16) };
+                    let sid = vk_swapchain::decode_query_surface_id(msg.arg0);
+                    let reply = unsafe {
+                        (*core::ptr::addr_of!(VK_SWAPCHAINS)).handle_query_caps_for_bounds(
+                            sid,
+                            fw,
+                            fh,
+                            vk_swapchain::DEFAULT_MAX_REFRESH_HZ,
+                        )
+                    };
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, reply);
+                }
+                sex_pdx::gpu_direct::OP_SWAPCHAIN_REGISTER_IMAGE => {
+                    let (fw, fh) = unsafe { (FB_W as u16, FB_H as u16) };
+                    let status = unsafe {
+                        (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).handle_register_image(
+                            msg.caller_pd,
+                            [msg.arg0, msg.arg1, msg.arg2],
+                            fw,
+                            fh,
+                        )
+                    };
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, status);
+                }
+                sex_pdx::gpu_direct::OP_SWAPCHAIN_PRESENT => {
+                    let (fw, fh) = unsafe { (FB_W as u16, FB_H as u16) };
+                    let outcome = unsafe {
+                        (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).handle_present(
+                            msg.caller_pd,
+                            [msg.arg0, msg.arg1, msg.arg2],
+                            fw,
+                            fh,
+                        )
+                    };
+                    if outcome.needs_repaint {
+                        needs_surface_redraw = true;
+                    }
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, outcome.status);
+                }
                 // The Shell's old window snapshot (OP_DISPLAY_SET_SNAPSHOT), still sent on every
                 // key and focus change: Display places windows from surface messages, so it is
                 // dropped without the unknown-opcode line that used to log once per key.
@@ -7104,6 +7252,7 @@ pub extern "C" fn _start() -> ! {
         let post_now = if published.is_some() { sex_pdx::get_ticks() } else { now };
         let render_ms = if published.is_some() { post_now.saturating_sub(paint_start_ms) } else { 0 };
         if published.is_some() {
+            unsafe { (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).acknowledge_presented(); }
             let meter = unsafe { &mut *core::ptr::addr_of_mut!(FRAME_METER) };
             meter.record(render_ms);
             if meter.total_frames() % 64 == 0 {

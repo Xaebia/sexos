@@ -136,6 +136,7 @@ members = [
     "crates/sex-i2c-dw",
     "crates/sex-pcipm",
     "crates/sex-idle",
+    "crates/sex-suspend",
     "crates/sex-net",
     "crates/sex-net-config",
     "crates/sex-tls",
