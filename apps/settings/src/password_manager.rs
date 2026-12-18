@@ -19,6 +19,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hmac::{Hmac, Mac};
 use leeloo_accounts::totp;
+use leeloo_keychain::kdbx4::{self, KdbxEntry, KdbxError};
 use sha2::{Digest, Sha256};
 
 const UPPER: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -26,9 +27,9 @@ const LOWER: &[u8] = b"abcdefghijkmnopqrstuvwxyz";
 const DIGITS: &[u8] = b"23456789";
 const SYMBOLS: &[u8] = b"!@#$%^&*-_=+?";
 
-pub const KDBX_SIG1: u32 = 0x9AA2_D903;
-pub const KDBX_SIG2: u32 = 0xB54B_FB67;
-pub const KDBX_VER4: u32 = 0x0004_0000;
+pub const KDBX_SIG1: u32 = kdbx4::KDBX_SIG1;
+pub const KDBX_SIG2: u32 = kdbx4::KDBX_SIG2;
+pub const SEALED_PLACEHOLDER: &str = "[sealed-in-leeloo-keychain]";
 const DEFAULT_KDF_ITERS: u32 = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +79,12 @@ pub struct VaultEntry {
     /// Base32-encoded TOTP secret (empty if none).
     pub totp_secret: String,
     pub note: String,
+}
+
+impl VaultEntry {
+    pub fn is_sealed_placeholder(&self) -> bool {
+        self.password == SEALED_PLACEHOLDER
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -378,49 +385,88 @@ pub fn import_encrypted_json(data: &[u8], passphrase: &str) -> Result<Vec<VaultE
     entries_from_json(&plain)
 }
 
-/// Exports vault entries as a KDBX 4.0 encrypted binary container carrying KeePass 2.x XML.
-/// Header layout: `[SIG1(4), SIG2(4), VER4(4), salt(16), nonce(24), iterations(4), ct_len(4), header_hmac(32), ciphertext...]`
+fn map_kdbx_err(e: KdbxError) -> VaultError {
+    match e {
+        KdbxError::EmptyPassphrase => VaultError::EmptyPassphrase,
+        KdbxError::InvalidFormat => VaultError::InvalidFormat,
+        KdbxError::UnsupportedVersion => VaultError::UnsupportedVersion,
+        KdbxError::WrongPassphraseOrCorrupt => VaultError::WrongPassphraseOrCorrupt,
+    }
+}
+
+fn to_kdbx_entries(entries: &[VaultEntry]) -> Vec<KdbxEntry> {
+    entries
+        .iter()
+        .map(|e| {
+            let otp = if e.totp_secret.is_empty() {
+                String::new()
+            } else if let Some(sec) = parse_totp_secret(&e.totp_secret) {
+                totp::otpauth_uri(
+                    &sec,
+                    "Leeloo",
+                    if e.username.is_empty() { &e.name } else { &e.username },
+                )
+            } else {
+                e.totp_secret.clone()
+            };
+            KdbxEntry {
+                title: e.name.clone(),
+                username: e.username.clone(),
+                password: e.password.clone(),
+                url: e.sites.clone(),
+                notes: e.note.clone(),
+                otp,
+                kind: e.kind.clone(),
+                apps: e.apps.clone(),
+            }
+        })
+        .collect()
+}
+
+fn from_kdbx_entries(entries: Vec<KdbxEntry>) -> Vec<VaultEntry> {
+    entries
+        .into_iter()
+        .filter_map(|k| {
+            if k.title.is_empty() || k.password.is_empty() {
+                return None;
+            }
+            let sites = {
+                let norm = normalize_url_to_host(&k.url);
+                if norm.is_empty() { k.title.clone() } else { norm }
+            };
+            let totp_secret = if k.otp.is_empty() {
+                String::new()
+            } else {
+                parse_totp_secret(&k.otp)
+                    .map(|raw| totp::base32(&raw))
+                    .unwrap_or_default()
+            };
+            Some(VaultEntry {
+                name: k.title,
+                kind: if k.kind.is_empty() { String::from("password") } else { k.kind },
+                sites,
+                apps: k.apps,
+                username: k.username,
+                password: k.password,
+                totp_secret,
+                note: k.notes,
+            })
+        })
+        .collect()
+}
+
+/// Exports vault entries as a standard KeePass KDBX 4.1 binary container
+/// (AES-256-CBC + GZip + Argon2id + HMAC block stream + ChaCha20 protected inner stream).
 pub fn export_kdbx(
     entries: &[VaultEntry],
     passphrase: &str,
     entropy40: [u8; 40],
 ) -> Result<Vec<u8>, VaultError> {
-    if passphrase.is_empty() {
-        return Err(VaultError::EmptyPassphrase);
-    }
-    let salt = &entropy40[..16];
-    let nonce_bytes = &entropy40[16..40];
-    let xml = export_kdbx_xml(entries);
-    let key = pbkdf2_hmac_sha256(passphrase.as_bytes(), salt, DEFAULT_KDF_ITERS);
-    let cipher = XChaCha20Poly1305::new((&key).into());
-    let nonce = XNonce::from_slice(nonce_bytes);
-
-    let mut hdr = Vec::with_capacity(60);
-    hdr.extend_from_slice(&KDBX_SIG1.to_le_bytes());
-    hdr.extend_from_slice(&KDBX_SIG2.to_le_bytes());
-    hdr.extend_from_slice(&KDBX_VER4.to_le_bytes());
-    hdr.extend_from_slice(salt);
-    hdr.extend_from_slice(nonce_bytes);
-    hdr.extend_from_slice(&DEFAULT_KDF_ITERS.to_le_bytes());
-
-    let ct = cipher
-        .encrypt(nonce, Payload { msg: xml.as_bytes(), aad: &hdr })
-        .map_err(|_| VaultError::InvalidFormat)?;
-    hdr.extend_from_slice(&(ct.len() as u32).to_le_bytes());
-
-    type HmacSha256 = Hmac<Sha256>;
-    let mut hm = <HmacSha256 as Mac>::new_from_slice(&key).expect("hmac");
-    hm.update(&hdr);
-    let tag = hm.finalize().into_bytes();
-
-    let mut out = Vec::with_capacity(hdr.len() + 32 + ct.len());
-    out.extend_from_slice(&hdr);
-    out.extend_from_slice(&tag);
-    out.extend_from_slice(&ct);
-    Ok(out)
+    let kentries = to_kdbx_entries(entries);
+    kdbx4::encode_kdbx4(&kentries, passphrase, entropy40).map_err(map_kdbx_err)
 }
 
-/// Imports either KDBX4 binary container, KeePass 2.x XML, or Encrypted Vault JSON.
+/// Imports either standard KDBX 4.x binary container, KeePass 2.x XML, or Encrypted Vault JSON.
 pub fn import_vault_auto(data: &[u8], passphrase: &str) -> Result<Vec<VaultEntry>, VaultError> {
     if data.len() >= 12 {
         let s1 = u32::from_le_bytes(data[0..4].try_into().unwrap());
@@ -437,128 +483,16 @@ pub fn import_vault_auto(data: &[u8], passphrase: &str) -> Result<Vec<VaultEntry
 }
 
 pub fn import_kdbx(data: &[u8], passphrase: &str) -> Result<Vec<VaultEntry>, VaultError> {
-    if passphrase.is_empty() {
-        return Err(VaultError::EmptyPassphrase);
-    }
-    if data.len() < 92 {
-        return Err(VaultError::InvalidFormat);
-    }
-    let s1 = u32::from_le_bytes(data[0..4].try_into().unwrap());
-    let s2 = u32::from_le_bytes(data[4..8].try_into().unwrap());
-    let ver = u32::from_le_bytes(data[8..12].try_into().unwrap());
-    if s1 != KDBX_SIG1 || s2 != KDBX_SIG2 {
-        return Err(VaultError::InvalidFormat);
-    }
-    if ver != KDBX_VER4 {
-        return Err(VaultError::UnsupportedVersion);
-    }
-    let salt = &data[12..28];
-    let nonce_bytes = &data[28..52];
-    let iters = u32::from_le_bytes(data[52..56].try_into().unwrap()).clamp(1, 200_000);
-    let ct_len = u32::from_le_bytes(data[56..60].try_into().unwrap()) as usize;
-    let header_hmac = &data[60..92];
-    if 92 + ct_len > data.len() {
-        return Err(VaultError::InvalidFormat);
-    }
-    let key = pbkdf2_hmac_sha256(passphrase.as_bytes(), salt, iters);
-
-    type HmacSha256 = Hmac<Sha256>;
-    let mut hm = <HmacSha256 as Mac>::new_from_slice(&key).expect("hmac");
-    hm.update(&data[..60]);
-    if hm.verify_slice(header_hmac).is_err() {
-        return Err(VaultError::WrongPassphraseOrCorrupt);
-    }
-
-    let cipher = XChaCha20Poly1305::new((&key).into());
-    let nonce = XNonce::from_slice(nonce_bytes);
-    let plain = cipher
-        .decrypt(nonce, Payload { msg: &data[92..92 + ct_len], aad: &data[..56] })
-        .map_err(|_| VaultError::WrongPassphraseOrCorrupt)?;
-    let xml = core::str::from_utf8(&plain).map_err(|_| VaultError::InvalidFormat)?;
-    import_kdbx_xml(xml)
-}
-
-/// Formats entries in standard KeePass 2.x `<KeePassFile>` XML.
-pub fn export_kdbx_xml(entries: &[VaultEntry]) -> String {
-    let mut out = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<KeePassFile><Root><Group><Name>Leeloo Keychain</Name>\n");
-    for e in entries {
-        out.push_str("<Entry>\n");
-        push_kv_xml(&mut out, "Title", &e.name);
-        push_kv_xml(&mut out, "UserName", &e.username);
-        push_kv_xml(&mut out, "Password", &e.password);
-        push_kv_xml(&mut out, "URL", &e.sites);
-        push_kv_xml(&mut out, "LeelooKind", &e.kind);
-        push_kv_xml(&mut out, "LeelooApps", &e.apps);
-        if !e.totp_secret.is_empty() {
-            let otp = if let Some(sec) = parse_totp_secret(&e.totp_secret) {
-                totp::otpauth_uri(&sec, "Leeloo", if e.username.is_empty() { &e.name } else { &e.username })
-            } else {
-                e.totp_secret.clone()
-            };
-            push_kv_xml(&mut out, "otp", &otp);
-        }
-        push_kv_xml(&mut out, "Notes", &e.note);
-        out.push_str("</Entry>\n");
-    }
-    out.push_str("</Group></Root></KeePassFile>\n");
-    out
+    kdbx4::decode_kdbx4(data, passphrase)
+        .map(from_kdbx_entries)
+        .map_err(map_kdbx_err)
 }
 
 /// Parses KeePass 2.x XML `<Entry>` blocks cleanly.
 pub fn import_kdbx_xml(xml: &str) -> Result<Vec<VaultEntry>, VaultError> {
-    if !xml.contains("<KeePassFile") && !xml.contains("<Entry>") {
-        return Err(VaultError::InvalidFormat);
-    }
-    let mut entries = Vec::new();
-    let mut rest = xml;
-    while let Some(start) = rest.find("<Entry>") {
-        let after = &rest[start + "<Entry>".len()..];
-        let Some(end) = after.find("</Entry>") else { break };
-        let block = &after[..end];
-        rest = &after[end + "</Entry>".len()..];
-
-        let mut e = VaultEntry {
-            name: String::new(),
-            kind: String::from("password"),
-            sites: String::new(),
-            apps: String::new(),
-            username: String::new(),
-            password: String::new(),
-            totp_secret: String::new(),
-            note: String::new(),
-        };
-        let mut s_rest = block;
-        while let Some(ks) = s_rest.find("<String>") {
-            let sa = &s_rest[ks + "<String>".len()..];
-            let Some(ke) = sa.find("</String>") else { break };
-            let pair = &sa[..ke];
-            s_rest = &sa[ke + "</String>".len()..];
-            let k = xml_tag_text(pair, "Key").unwrap_or_default();
-            let v = xml_tag_text(pair, "Value").unwrap_or_default();
-            match k.as_str() {
-                "Title" => e.name = v,
-                "UserName" => e.username = v,
-                "Password" => e.password = v,
-                "URL" => e.sites = normalize_url_to_host(&v),
-                "LeelooKind" if !v.is_empty() => e.kind = v,
-                "LeelooApps" => e.apps = v,
-                "otp" | "TOTP" | "TOTP Secret" => {
-                    if let Some(raw) = parse_totp_secret(&v) {
-                        e.totp_secret = totp::base32(&raw);
-                    }
-                }
-                "Notes" => e.note = v,
-                _ => {}
-            }
-        }
-        if !e.name.is_empty() && !e.password.is_empty() {
-            if e.sites.is_empty() {
-                e.sites = e.name.clone();
-            }
-            entries.push(e);
-        }
-    }
-    Ok(entries)
+    kdbx4::decode_xml(xml)
+        .map(from_kdbx_entries)
+        .map_err(map_kdbx_err)
 }
 
 pub fn entries_to_json(entries: &[VaultEntry]) -> String {
@@ -609,53 +543,6 @@ fn normalize_url_to_host(raw: &str) -> String {
     let without_scheme = t.strip_prefix("https://").or_else(|| t.strip_prefix("http://")).unwrap_or(t);
     let host_port = without_scheme.split('/').next().unwrap_or(without_scheme);
     host_port.split(':').next().unwrap_or(host_port).to_ascii_lowercase()
-}
-
-fn push_kv_xml(out: &mut String, k: &str, v: &str) {
-    out.push_str("<String><Key>");
-    out.push_str(&xml_escape(k));
-    out.push_str("</Key><Value>");
-    out.push_str(&xml_escape(v));
-    out.push_str("</Value></String>\n");
-}
-
-fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-fn xml_unescape(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
-}
-
-fn xml_tag_text(block: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let open_attr = format!("<{tag} ");
-    let close = format!("</{tag}>");
-    let start = if let Some(i) = block.find(&open) {
-        i + open.len()
-    } else if let Some(i) = block.find(&open_attr) {
-        let gt = block[i..].find('>')?;
-        i + gt + 1
-    } else {
-        return None;
-    };
-    let end = block[start..].find(&close)?;
-    Some(xml_unescape(&block[start..start + end]))
 }
 
 fn json_str(s: &str) -> String {

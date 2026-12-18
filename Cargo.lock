@@ -1163,6 +1163,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hmac 0.13.0",
  "keepass",
+ "leeloo-keychain",
  "rust-argon2",
  "sha1 0.11.0",
  "sha2 0.11.1",
@@ -6595,9 +6596,15 @@ dependencies = [
 name = "leeloo-keychain"
 version = "0.1.0"
 dependencies = [
+ "aes 0.9.4",
+ "argon2",
  "base64 0.23.1",
+ "cbc",
+ "chacha20 0.10.2",
  "chacha20poly1305",
  "hmac 0.12.1",
+ "miniz_oxide 0.8.9",
+ "salsa20",
  "sha2 0.10.9",
 ]
 

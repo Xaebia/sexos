@@ -13,7 +13,7 @@ sex-pdx = { path = "../../crates/sex-pdx" }
 sex-app = { path = "../../crates/sex-app", default-features = false }
 sex-config = { path = "../../crates/sex-config" }
 leeloo-trousseau = { path = "../../crates/leeloo-trousseau" }
-leeloo-keychain = { path = "../../crates/leeloo-keychain" }
+leeloo-keychain = { path = "../../crates/leeloo-keychain", features = ["kdbx"] }
 leeloo-accounts = { path = "../../crates/leeloo-accounts", default-features = false }
 leeloo-wink = { path = "../../crates/leeloo-wink" }
 chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }

@@ -71,6 +71,177 @@ pub struct TokenResponse {
     pub token_type: String,
 }
 
+/// Persisted OAuth2 token bundle for a single account (sealed inside Valentine's vault).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredOAuthToken {
+    pub account_id: String,
+    pub token_url: String,
+    pub client_id: String,
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OAuthTokenStore {
+    pub tokens: Vec<StoredOAuthToken>,
+}
+
+impl OAuthTokenStore {
+    pub fn get(&self, account_id: &str) -> Option<&StoredOAuthToken> {
+        self.tokens.iter().find(|t| t.account_id == account_id)
+    }
+
+    pub fn upsert(&mut self, mut tok: StoredOAuthToken) {
+        if let Some(existing) = self.tokens.iter_mut().find(|t| t.account_id == tok.account_id) {
+            if tok.refresh_token.is_none() {
+                tok.refresh_token = existing.refresh_token.clone();
+            }
+            *existing = tok;
+        } else {
+            self.tokens.push(tok);
+        }
+    }
+
+    /// True if the account has a refreshable token expiring within `60` seconds.
+    pub fn needs_refresh(&self, account_id: &str, now_ms: u64) -> bool {
+        let Some(tok) = self.get(account_id) else { return false };
+        tok.refresh_token.is_some()
+            && tok.expires_at_ms > 0
+            && now_ms.saturating_add(60_000) >= tok.expires_at_ms
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        for t in &self.tokens {
+            out.push_str(&pct_encode(&t.account_id));
+            out.push('\t');
+            out.push_str(&pct_encode(&t.token_url));
+            out.push('\t');
+            out.push_str(&pct_encode(&t.client_id));
+            out.push('\t');
+            out.push_str(&pct_encode(&t.access_token));
+            out.push('\t');
+            out.push_str(&pct_encode(t.refresh_token.as_deref().unwrap_or("")));
+            out.push('\t');
+            out.push_str(&format!("{}", t.expires_at_ms));
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn parse(text: &str) -> Self {
+        let mut tokens = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 6 {
+                continue;
+            }
+            let access_token = pct_decode(cols[3]);
+            if access_token.is_empty() {
+                continue;
+            }
+            let rt = pct_decode(cols[4]);
+            tokens.push(StoredOAuthToken {
+                account_id: pct_decode(cols[0]),
+                token_url: pct_decode(cols[1]),
+                client_id: pct_decode(cols[2]),
+                access_token,
+                refresh_token: if rt.is_empty() { None } else { Some(rt) },
+                expires_at_ms: cols[5].parse::<u64>().unwrap_or(0),
+            });
+        }
+        Self { tokens }
+    }
+}
+
+/// Parses an HTTP/1.x response into its decoded body bytes (supporting `Transfer-Encoding: chunked`
+/// and `Content-Length`). Preserves JSON OAuth error payloads for [`parse_token_response`].
+pub fn parse_http_response(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| String::from("Malformed HTTP response (missing header separator)"))?;
+    let head = core::str::from_utf8(&raw[..split])
+        .map_err(|_| String::from("Invalid UTF-8 in HTTP headers"))?;
+    let body = &raw[split + 4..];
+
+    let mut lines = head.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| String::from("Empty HTTP status line"))?;
+    let status_code = status_line
+        .split_ascii_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+
+    let mut is_chunked = false;
+    let mut content_len: Option<usize> = None;
+    for h in lines {
+        let Some((name, val)) = h.split_once(':') else { continue };
+        let key = name.trim();
+        let val = val.trim();
+        if key.eq_ignore_ascii_case("transfer-encoding") {
+            if val
+                .split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
+            {
+                is_chunked = true;
+            }
+        } else if key.eq_ignore_ascii_case("content-length") {
+            content_len = val.parse::<usize>().ok();
+        }
+    }
+
+    let decoded = if is_chunked {
+        decode_chunked(body)?
+    } else if let Some(len) = content_len {
+        body[..body.len().min(len)].to_vec()
+    } else {
+        body.to_vec()
+    };
+
+    if !(200..300).contains(&status_code) {
+        let looks_json = core::str::from_utf8(&decoded)
+            .is_ok_and(|s| s.trim_start().starts_with('{'));
+        if !looks_json {
+            return Err(format!("HTTP {status_code}"));
+        }
+    }
+    Ok(decoded)
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body (RFC 9112 §7.1).
+pub fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let crlf = body
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| String::from("Truncated HTTP chunk header"))?;
+        let line = core::str::from_utf8(&body[..crlf])
+            .map_err(|_| String::from("Invalid chunk size line"))?;
+        let size_hex = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("Invalid chunk hex size: {size_hex}"))?;
+        body = &body[crlf + 2..];
+        if size == 0 {
+            break;
+        }
+        if body.len() < size + 2 || &body[size..size + 2] != b"\r\n" {
+            return Err(String::from("Truncated or invalid HTTP chunk payload"));
+        }
+        out.extend_from_slice(&body[..size]);
+        body = &body[size + 2..];
+    }
+    Ok(out)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OAuthError {
     MissingCode,
@@ -419,5 +590,55 @@ mod tests {
         assert_eq!(tok.access_token, "ya29.abc");
         assert_eq!(tok.refresh_token.as_deref(), Some("1//ref"));
         assert_eq!(tok.expires_in, Some(3600));
+    }
+
+    #[test]
+    fn http_chunked_response_and_oauth_token_store_round_trip() {
+        let p1 = b"{\"access_token\":\"";
+        let p2 = b"tok_123\",\"refresh_token\":\"ref_1\",";
+        let p3 = b"\"expires_in\":3600}";
+        let mut chunked = Vec::new();
+        chunked.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n");
+        chunked.extend_from_slice(format!("{:x};ext=1\r\n", p1.len()).as_bytes());
+        chunked.extend_from_slice(p1);
+        chunked.extend_from_slice(b"\r\n");
+        chunked.extend_from_slice(format!("{:x}\r\n", p2.len()).as_bytes());
+        chunked.extend_from_slice(p2);
+        chunked.extend_from_slice(b"\r\n");
+        chunked.extend_from_slice(format!("{:x}\r\n", p3.len()).as_bytes());
+        chunked.extend_from_slice(p3);
+        chunked.extend_from_slice(b"\r\n0\r\nX-Trailer: ok\r\n\r\n");
+        let body = parse_http_response(&chunked).unwrap();
+        let tok = parse_token_response(&body).unwrap();
+        assert_eq!(tok.access_token, "tok_123");
+        assert_eq!(tok.refresh_token.as_deref(), Some("ref_1"));
+
+        let mut store = OAuthTokenStore::default();
+        store.upsert(StoredOAuthToken {
+            account_id: "work@gmail.com".into(),
+            token_url: GOOGLE_OAUTH.token_url.into(),
+            client_id: GOOGLE_OAUTH.default_client_id.into(),
+            access_token: tok.access_token,
+            refresh_token: tok.refresh_token,
+            expires_at_ms: 100_000,
+        });
+        assert!(!store.needs_refresh("work@gmail.com", 10_000));
+        assert!(store.needs_refresh("work@gmail.com", 45_000));
+
+        // Upserting a refresh reply without a new refresh_token preserves the existing one.
+        store.upsert(StoredOAuthToken {
+            account_id: "work@gmail.com".into(),
+            token_url: GOOGLE_OAUTH.token_url.into(),
+            client_id: GOOGLE_OAUTH.default_client_id.into(),
+            access_token: "tok_456".into(),
+            refresh_token: None,
+            expires_at_ms: 200_000,
+        });
+        let encoded = store.to_text();
+        let parsed = OAuthTokenStore::parse(&encoded);
+        let got = parsed.get("work@gmail.com").unwrap();
+        assert_eq!(got.access_token, "tok_456");
+        assert_eq!(got.refresh_token.as_deref(), Some("ref_1"));
+        assert_eq!(got.expires_at_ms, 200_000);
     }
 }

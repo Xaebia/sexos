@@ -1143,6 +1143,7 @@ fn keychain_copy_totp(window: &mut Window, gui: &mut GuiState, row: usize) {
 
 fn collect_vault_entries_for_export(gui: &GuiState) -> Vec<password_manager::VaultEntry> {
     let totp_list = load_totp_entries();
+    let edited_secret = core::str::from_utf8(gui.keychain.value.bytes()).unwrap_or("").trim();
     let mut out = Vec::new();
     for i in 0..gui.keychain.count {
         let r = &gui.keychain.rows[i];
@@ -1151,14 +1152,20 @@ fn collect_vault_entries_for_export(gui: &GuiState) -> Vec<password_manager::Vau
         let sites = core::str::from_utf8(r.sites.bytes()).unwrap_or("").to_string();
         let apps = core::str::from_utf8(r.apps.bytes()).unwrap_or("").to_string();
         let totp_secret = totp_list.iter().find(|(n, _)| *n == name).map(|(_, s)| s.clone()).unwrap_or_default();
-        // Raw keychain secret values never leave Files/Multipass; export carries metadata + TOTP secrets + placeholder.
+        // Raw keychain secret values never leave Files/Multipass unless explicitly revealed/entered
+        // in the editor buffer for the selected row; otherwise export metadata + TOTP + placeholder.
+        let password = if gui.keychain.editing_row == Some(i) && !edited_secret.is_empty() {
+            edited_secret.to_string()
+        } else {
+            String::from(password_manager::SEALED_PLACEHOLDER)
+        };
         out.push(password_manager::VaultEntry {
             name,
             kind,
             sites,
             apps,
             username: String::new(),
-            password: String::from("[sealed-in-leeloo-keychain]"),
+            password,
             totp_secret,
             note: String::from("Exported from Leeloo Keychain"),
         });
@@ -1193,7 +1200,11 @@ fn keychain_export_vault(window: &mut Window, gui: &mut GuiState, kdbx: bool) {
     match sex_app::files::write(window, &path, &bytes) {
         Ok(()) => {
             gui.keychain.vault_pass.wipe();
-            gui.keychain.note = if kdbx { b"Exported encrypted KDBX vault." } else { b"Exported encrypted JSON vault." };
+            gui.keychain.note = if kdbx {
+                b"Exported standard KDBX 4.1 vault (2FA + metadata; sealed keys stay in Keychain)."
+            } else {
+                b"Exported encrypted JSON vault."
+            };
             gui.keychain.note_bad = false;
         }
         Err(_) => {
@@ -1224,7 +1235,17 @@ fn keychain_import_vault(window: &mut Window, gui: &mut GuiState) {
     match password_manager::import_vault_auto(&buf, &pass) {
         Ok(entries) => {
             let mut imported = 0usize;
+            let mut sealed_skipped = 0usize;
+            let mut totp_updated = 0usize;
             for e in entries {
+                if e.is_sealed_placeholder() {
+                    sealed_skipped += 1;
+                    if !e.totp_secret.is_empty() && leeloo_keychain::valid_name(e.name.as_bytes()) {
+                        set_totp_for(&e.name, &e.totp_secret);
+                        totp_updated += 1;
+                    }
+                    continue;
+                }
                 if !leeloo_keychain::valid_name(e.name.as_bytes()) || !leeloo_keychain::valid_value(e.password.as_bytes()) {
                     continue;
                 }
@@ -1239,8 +1260,20 @@ fn keychain_import_vault(window: &mut Window, gui: &mut GuiState) {
                 }
             }
             gui.keychain.vault_pass.wipe();
-            gui.keychain.note = if imported > 0 { b"Imported vault entries into Leeloo Keychain." } else { b"No compatible entries found in vault." };
-            gui.keychain.note_bad = imported == 0;
+            if imported > 0 {
+                gui.keychain.note = b"Imported vault entries into Leeloo Keychain.";
+                gui.keychain.note_bad = false;
+            } else if sealed_skipped > 0 {
+                gui.keychain.note = if totp_updated > 0 {
+                    b"Sealed placeholder entries kept unchanged; 2FA secrets restored."
+                } else {
+                    b"Skipped sealed placeholder entries (use Edit to set or re-enter secrets)."
+                };
+                gui.keychain.note_bad = false;
+            } else {
+                gui.keychain.note = b"No compatible entries found in vault.";
+                gui.keychain.note_bad = true;
+            }
             load_keychain(gui);
         }
         Err(password_manager::VaultError::EmptyPassphrase) => {
