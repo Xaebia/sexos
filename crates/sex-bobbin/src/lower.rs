@@ -59,6 +59,9 @@ enum Val {
     SharedPtr { base: u32, index: Opnd },
     /// A vector of up to four 32-bit values.
     Vec { n: u8, r: [VReg; 4] },
+    /// A place in a function-local array in local memory: its type, a byte offset, and
+    /// a dynamic byte offset (VRZ for none). Every element takes 4 bytes per component.
+    LocalPtr { ty: u32, off: u32, dynamic: VReg },
 }
 
 const ALL: u32 = u32::MAX;
@@ -160,6 +163,8 @@ struct Lower {
     /// Workgroup (shared) arrays: id -> byte offset; and the bytes used.
     shared: BTreeMap<u32, u32>,
     shared_bytes: u32,
+    /// Local memory per thread taken by function-local arrays (spills go above).
+    local_arr_bytes: u32,
     barriers: u32,
     array_len: BTreeMap<u32, u32>,
     /// Code position of each label, and the loops as (first, last) code positions.
@@ -274,6 +279,31 @@ impl Lower {
     /// An 8- or 16-bit integer type: (bits, signed). Such values live in a 32-bit
     /// register zero-extended (unsigned) or sign-extended (signed), as SPIR-V spells
     /// their constants.
+    /// Bytes a value of this type takes in local memory: 4 per scalar component.
+    fn local_size_of(&self, ty: u32) -> Result<u32, Error> {
+        match self.tys.get(&ty) {
+            Some(Ty::Int { .. } | Ty::Float { .. } | Ty::Bool) => Ok(4),
+            Some(Ty::Vector { n }) => Ok(4 * n),
+            Some(Ty::Array { elem }) => {
+                let len = *self.array_len.get(&ty).ok_or(Error::Shape("local array length"))?;
+                len.checked_mul(self.local_size_of(*elem)?).ok_or(Error::Shape("local array size"))
+            }
+            _ => Err(Error::Shape("local variable of this type")),
+        }
+    }
+    /// A constant composite's scalar words, nested composites flattened.
+    fn flatten_const(&self, comps: &[u32], out: &mut Vec<u32>) -> Result<(), Error> {
+        for c in comps {
+            if let Some(k) = self.consts.get(c) {
+                out.push(*k);
+            } else if let Some(inner) = self.cconsts.get(c) {
+                self.flatten_const(inner, out)?;
+            } else {
+                return Err(Error::Shape("constant initializer"));
+            }
+        }
+        Ok(())
+    }
     fn type_of(&self, id: u32) -> Result<u32, Error> {
         self.id_ty.get(&id).copied().ok_or(Error::Shape("operand type"))
     }
@@ -954,6 +984,7 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
         pending_merge: None,
         shared: BTreeMap::new(),
         shared_bytes: 0,
+        local_arr_bytes: 0,
         barriers: 0,
         array_len: BTreeMap::new(),
         label_at: BTreeMap::new(),
@@ -1198,6 +1229,8 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
         let mut demoted = 0;
         // Too many values live at once: the cheapest long-lived one waits in local memory.
         let (mut slots, mut temps, mut spills) = (0u32, BTreeSet::new(), 0u32);
+        // Spill slots go above the local arrays.
+        let arr_words = l.local_arr_bytes.div_ceil(4);
         let (out, regs) = loop {
             match allocate(&code, &widths, &loops, limit) {
                 Err(Error::Shape(TOO_MANY_PREDS)) if demoted < 128 => {
@@ -1206,7 +1239,7 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
                 }
                 Err(Error::Shape(OUT_OF_REGS)) if slots < MAX_SPILLS && spills < 4 * MAX_SPILLS => {
                     spills += 1;
-                    slots += spill_reg(&mut code, &mut widths, &mut label_at, &mut loops, &mut temps, slots)?;
+                    slots += spill_reg(&mut code, &mut widths, &mut label_at, &mut loops, &mut temps, arr_words + slots)?;
                 }
                 r => break r?,
             }
@@ -1260,7 +1293,7 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
         push_bytes: l.push_bytes,
         shared_bytes: l.shared_bytes,
         barriers: l.barriers,
-        local_bytes,
+        local_bytes: if local_bytes > 0 || l.local_arr_bytes > 0 { l.local_arr_bytes.div_ceil(4) * 4 + local_bytes } else { 0 },
     })
 }
 
@@ -1796,6 +1829,18 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     }
                     Val::BuiltinCompPtr { kind, comp } => l.builtin_comp(kind, comp)?,
                     Val::VarPtr { var, comp } => l.load_var(var, comp)?,
+                    Val::LocalPtr { ty, off, dynamic } => {
+                        let n = l.local_size_of(ty)? / 4;
+                        if !(1..=4).contains(&n) || matches!(l.tys.get(&ty), Some(Ty::Array { .. })) {
+                            return Err(Error::Shape("load of a whole local array"));
+                        }
+                        let mut r = [VRZ; 4];
+                        for (k, x) in r.iter_mut().enumerate().take(n as usize) {
+                            *x = (l.val(1), 0);
+                            l.emit(OpR::Ldl { d: *x, addr: dynamic, off: (off + 4 * k as u32) as i32 });
+                        }
+                        if n == 1 { Val::R(r[0]) } else { Val::Vec { n: n as u8, r } }
+                    }
                     _ => return Err(Error::Shape("load")),
                 };
                 l.vals.insert(id, v);
@@ -1818,6 +1863,28 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     Val::VarPtr { var, comp } => {
                         let v = l.get(obj)?;
                         l.store_var(var, comp, v)?;
+                    }
+                    Val::LocalPtr { ty, off, dynamic } => {
+                        // A whole array from a constant composite (an initializer), or one element.
+                        let mut words = Vec::new();
+                        if let Some(c) = l.cconsts.get(&obj).cloned() {
+                            l.flatten_const(&c, &mut words)?;
+                            if words.len() as u32 * 4 != l.local_size_of(ty)? {
+                                return Err(Error::Shape("local array initializer size"));
+                            }
+                            for (k, w) in words.into_iter().enumerate() {
+                                let data = l.reg(Val::K(w))?;
+                                l.emit(OpR::Stl { addr: dynamic, data, off: (off + 4 * k as u32) as i32 });
+                            }
+                        } else {
+                            let regs = match l.get(obj)? {
+                                Val::Vec { n, r } => r[..n as usize].to_vec(),
+                                v => alloc::vec![l.reg(v)?],
+                            };
+                            for (k, data) in regs.into_iter().enumerate() {
+                                l.emit(OpR::Stl { addr: dynamic, data, off: (off + 4 * k as u32) as i32 });
+                            }
+                        }
                     }
                     Val::SharedPtr { base, index } => {
                         let v = l.get(obj)?;
@@ -1889,6 +1956,27 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     Val::VarPtr { var, comp: ALL } if idx.len() == 1 => {
                         let comp = *l.consts.get(&idx[0]).ok_or(Error::Shape("dynamic index into a local vector"))?;
                         Val::VarPtr { var, comp }
+                    }
+                    Val::LocalPtr { mut ty, mut off, mut dynamic } => {
+                        for &i in idx {
+                            let elem = match l.tys.get(&ty) {
+                                Some(Ty::Array { elem }) => *elem,
+                                Some(Ty::Vector { .. }) => *l.elem_ty.get(&ty).ok_or(Error::Shape("vector type"))?,
+                                _ => return Err(Error::Shape("access chain into a local of this type")),
+                            };
+                            let stride = l.local_size_of(elem)?;
+                            match l.get(i)? {
+                                Val::K(k) => off = off.checked_add(k.checked_mul(stride).ok_or(Error::Shape("local index"))?).ok_or(Error::Shape("local index"))?,
+                                v => {
+                                    let r = l.reg(v)?;
+                                    let d = (l.val(1), 0);
+                                    l.emit(OpR::Imad { d, a: r, b: SrcR::Imm(stride), c: dynamic, signed: false });
+                                    dynamic = d;
+                                }
+                            }
+                            ty = elem;
+                        }
+                        Val::LocalPtr { ty, off, dynamic }
                     }
                     _ => return Err(Error::Shape("access chain base")),
                 };
@@ -2264,6 +2352,14 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     Some(Ty::Ptr { pointee }) => *pointee,
                     _ => return Err(Error::Shape("variable type")),
                 };
+                if let Some(Ty::Array { .. }) = l.tys.get(&pointee) {
+                    // Arrays live in local memory (LDL/STL), where an index may be dynamic.
+                    let bytes = l.local_size_of(pointee)?;
+                    let off = l.local_arr_bytes;
+                    l.local_arr_bytes = off.checked_add(bytes).filter(|&b| b <= 1 << 20).ok_or(Error::Shape("local arrays over 1 MiB"))?;
+                    l.vals.insert(id, Val::LocalPtr { ty: pointee, off, dynamic: VRZ });
+                    continue;
+                }
                 let n = match l.tys.get(&pointee) {
                     Some(Ty::Vector { n }) => *n,
                     Some(Ty::Int { width: 8 | 16 | 32, .. }) | Some(Ty::Float { width: 16 | 32 }) => 1,
