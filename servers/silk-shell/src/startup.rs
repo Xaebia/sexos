@@ -80,6 +80,12 @@ pub const fn effective_boot_mask_with_oobe(
     }
 }
 
+/// Remaining startup mask once OOBE finishes: clears any apps already launched
+/// during OOBE so `tether` is never started twice while releasing deferred extras.
+pub const fn remaining_after_oobe(full_mask: i32, launched_mask: i32) -> i32 {
+    full_mask & !launched_mask
+}
+
 /// Next program in [`PROGRAMS`] at or after `from` that `startup::poll` should launch.
 /// When `quiet_desktop` is true, `"spindle"` is owned by `boot_windows::poll` (which
 /// handles the Whorl fallback) so it is skipped here to avoid launching Spindle twice.
@@ -104,6 +110,10 @@ static mut PLAN: Option<Vec<String>> = None;
 static mut NEXT: usize = 0;
 #[cfg(not(test))]
 static mut DONE: bool = false;
+#[cfg(not(test))]
+static mut DEFERRED_FOR_OOBE: bool = false;
+#[cfg(not(test))]
+static mut LAUNCHED_MASK: i32 = 0;
 
 #[cfg(not(test))]
 unsafe fn build_plan(mask: i32) -> Vec<String> {
@@ -183,8 +193,18 @@ pub unsafe fn poll() {
         oobe_blocking,
     );
     let plan_slot = &mut *core::ptr::addr_of_mut!(PLAN);
-    let plan = plan_slot.get_or_insert_with(|| build_plan(mask));
+    if DEFERRED_FOR_OOBE && !oobe_blocking {
+        DEFERRED_FOR_OOBE = false;
+        *plan_slot = None;
+        NEXT = 0;
+    }
+    let effective = remaining_after_oobe(mask, LAUNCHED_MASK);
+    let plan = plan_slot.get_or_insert_with(|| build_plan(effective));
     let Some(name) = plan.get(NEXT) else {
+        if oobe_blocking {
+            DEFERRED_FOR_OOBE = true;
+            return;
+        }
         DONE = true;
         sex_pdx::serial_record!("[shell.startup.done] chosen={}", mask.count_ones());
         return;
@@ -196,6 +216,9 @@ pub unsafe fn poll() {
     // Another start is under way (a person's, or the last of these): try again later.
     if !crate::program_start_own(packed) {
         return;
+    }
+    if let Some(idx) = sex_config::program_index(name.as_bytes()).filter(|&i| i < 31) {
+        LAUNCHED_MASK |= 1i32 << idx;
     }
     // Grant default `+net` for network startup apps (e.g. `tether`), matching Spotlight.
     // `program_start_own` sets `PROGRAM_OWN_LAUNCH`, so per-app overrides in
@@ -324,6 +347,13 @@ mod tests {
             effective_boot_mask_with_oobe(cfg.value(id::STARTUP) | mesh_bit, true, true, false),
             DEFAULT_STARTUP_MASK | mesh_bit
         );
+        // After OOBE finishes, already-launched `tether` is masked out so only deferred extras run.
+        let tether_bit = 1 << sex_config::program_index(b"tether").unwrap();
+        let remaining = remaining_after_oobe(
+            effective_boot_mask_with_oobe(cfg.value(id::STARTUP) | mesh_bit, true, true, false),
+            tether_bit,
+        );
+        assert_eq!(collect(remaining, true), vec!["mesh"]);
 
         // Crash-restarted shell or non-quiet proof VM never auto-launches/blocks OOBE.
         assert!(!should_suppress_for_oobe(0, 0, true, 1));

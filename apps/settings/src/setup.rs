@@ -968,9 +968,6 @@ impl Setup {
     }
 }
 
-/// Continuing from "Set Up Later" turns the banner off once the last step is done.
-pub const FINISHED: (u16, i32) = (id::SETUP_LATER, 0);
-
 impl Setup {
     /// Resolves a pending `Step::Account` commit after `home_lock::SETUP` runs.
     ///

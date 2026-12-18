@@ -1672,15 +1672,6 @@ fn first_start(window: &mut Window, live_arena: Option<&model::LiveConfigPublish
         if s.step != step {
             on_oobe_step_entered(window, gui, &mut s);
         }
-        if s.step == setup::Step::Done && step == setup::Step::Install {
-            let done_ok = settings::set(setup::FINISHED.0, setup::FINISHED.1).is_ok();
-            if done_ok {
-                if let Some(arena) = live_arena {
-                    let _ = arena.commit_setting(setup::FINISHED.0, setup::FINISHED.1);
-                }
-            }
-            ok &= done_ok;
-        }
         sex_pdx::serial_record!("[settings.setup] step={:?} ok={}", step, ok as u8);
         if !custom_msg.is_empty() {
             status = custom_msg;

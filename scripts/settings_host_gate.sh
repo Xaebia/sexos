@@ -35,6 +35,8 @@ rustc --edition 2021 --test servers/silk-shell/src/idle_media.rs -o "$out/idle-m
 rustc --edition 2021 --test --extern sex_config="$out/libsex_config.rlib" servers/silk-shell/src/startup.rs -o "$out/shell-startup" && "$out/shell-startup" -q
 # First-boot OOBE vs upgraded-system deferral & immediate Spindle/Tether launch.
 rustc --edition 2021 --test --extern sex_config="$out/libsex_config.rlib" servers/silk-shell/src/boot_windows.rs -o "$out/shell-boot-windows" && "$out/shell-boot-windows" -q
+# sexfiles config_store authorization: /bin/spindle may only write SETUP_LATER, never other keys.
+rustc --edition 2021 --test --extern sex_config="$out/libsex_config.rlib" servers/sexfiles/src/config_store.rs -o "$out/files-config-store" && "$out/files-config-store" -q
 # Dynamic Spotlight & Settings per-app permissions (/system/app-permissions.cfg).
 rustc --edition 2021 --test tests/app_permissions.rs -o "$out/app-permissions" && "$out/app-permissions" -q
 # Hyprland UX (focus-follows-mouse, compact tile drag/resize) & dormant Quil/Linen exclusion.
