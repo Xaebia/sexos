@@ -15,6 +15,8 @@
 #![cfg_attr(feature = "sexos", no_std)]
 #![cfg_attr(feature = "sexos", no_main)]
 
+mod dxvk;
+
 #[cfg(feature = "sexos")]
 mod program {
     extern crate alloc;
@@ -210,12 +212,39 @@ mod program {
         fn launch(&mut self, g: &Game, path: &str) -> Result<(), String> {
             self.st.cookie = self.st.cookie.wrapping_add(1).max(1);
             let cookie = self.st.cookie;
+            let spec = crate::dxvk::prepare_launch(&mut self.files, g, path)?;
+            sex_pdx::serial_record!(
+                "[sexport.launch.profile] id={} profile={} target={} dlls={}",
+                g.id,
+                spec.profile.as_str(),
+                spec.target_binary,
+                spec.staged_dlls.len()
+            );
             // Games ask Shell for their whole screen, no title bar, themselves (SDL's
             // full screen); Sexport starts them as ordinary programs.
-            let r = if g.is_system() {
-                launch::run(path.as_bytes(), b"", false, cookie)
-            } else {
-                direct::prepare(&granted(path), b"").map_err(launch::Error::Files).and_then(|t| launch::start_ticket(t, false, false, cookie))
+            let r = match spec.profile {
+                crate::dxvk::LaunchProfile::CrossdressDxvk
+                | crate::dxvk::LaunchProfile::CrossdressVkd3d => launch::run(
+                    spec.target_binary.as_bytes(),
+                    spec.args_line.as_bytes(),
+                    false,
+                    cookie,
+                ),
+                crate::dxvk::LaunchProfile::NativeSexOs
+                | crate::dxvk::LaunchProfile::NativeVulkan => {
+                    if g.is_system() {
+                        launch::run(
+                            spec.target_binary.as_bytes(),
+                            spec.args_line.as_bytes(),
+                            false,
+                            cookie,
+                        )
+                    } else {
+                        direct::prepare(&granted(path), spec.args_line.as_bytes())
+                            .map_err(launch::Error::Files)
+                            .and_then(|t| launch::start_ticket(t, false, false, cookie))
+                    }
+                }
             };
             match r { Ok(()) => { self.st.playing = Some(cookie); Ok(()) } Err(e) => Err(alloc::format!("{e:?}")) }
         }
@@ -306,14 +335,54 @@ mod program {
 /// GitHub's JSON), for checking a port's file names.
 #[cfg(not(feature = "sexos"))]
 fn main() {
-    for path in std::env::args().skip(1) {
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--dxvk-profile" {
+            let bin = args.next().unwrap_or_else(|| String::from("game.exe"));
+            let mut mem = sexport_ui::disk::MemDisk::new();
+            let g = sexport_ui::library::Game {
+                id: String::from("probe"),
+                title: String::from("probe"),
+                repo: String::new(),
+                system: String::new(),
+                version: String::from("1.0"),
+                asset: String::new(),
+                runs: if bin.ends_with(".exe") {
+                    sexport_ui::library::Runs::Crossdress
+                } else {
+                    sexport_ui::library::Runs::Here
+                },
+                program: bin.clone(),
+                saves: String::new(),
+                sha256: String::new(),
+                checked: sexport_ui::library::Checked::Unchecked,
+                size: 0,
+                added_ms: 0,
+                played_ms: 0,
+                last_played_ms: 0,
+                favourite: false,
+                prefs: sexport_ui::library::Prefs::default(),
+            };
+            if let Ok(spec) = dxvk::prepare_launch(&mut mem, &g, &bin) {
+                println!(
+                    "profile={} target={} icd={} cache={} args={} env={:?}",
+                    spec.profile.as_str(),
+                    spec.target_binary,
+                    spec.icd_path,
+                    spec.cache_dir,
+                    spec.args_line,
+                    spec.env
+                );
+            }
+            continue;
+        }
+        let text = std::fs::read_to_string(&arg).unwrap_or_default();
         match sexport_ui::release::parse_release(&text) {
             Ok(r) => match sexport_ui::release::pick(&r) {
-                Some((i, c)) => println!("{path}: {} {} -> {} ({:?}, {:?}, digest {})", r.tag, r.assets.len(), r.assets[i].name, c.build, c.packing, r.assets[i].digest.is_some()),
-                None => println!("{path}: {} has no file for this machine", r.tag),
+                Some((i, c)) => println!("{arg}: {} {} -> {} ({:?}, {:?}, digest {})", r.tag, r.assets.len(), r.assets[i].name, c.build, c.packing, r.assets[i].digest.is_some()),
+                None => println!("{arg}: {} has no file for this machine", r.tag),
             },
-            Err(e) => println!("{path}: {e}"),
+            Err(e) => println!("{arg}: {e}"),
         }
     }
 }
