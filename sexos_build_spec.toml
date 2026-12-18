@@ -1382,3 +1382,9 @@ id = "stage_nvk_scene_check"
 action = "copy_file"
 src = "vendor/mesa-checks/nvk_sexos_scene_check"
 dst = "iso_root/programs/nvk_scene"
+
+[[stage]]
+id = "stage_nvk_swapchain_check"
+action = "copy_file"
+src = "vendor/mesa-checks/nvk_sexos_swapchain_check"
+dst = "iso_root/programs/nvk_swapchain"
