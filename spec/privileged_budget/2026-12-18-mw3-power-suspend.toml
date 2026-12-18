@@ -1,0 +1,2 @@
+change = 901
+reason = "Raised. Megawave 3 Lane 5 kernel-mode additions: K4 tickless TSC-deadline timer + sex_kernel_rules::self_wait::tickless_sleep_ms, Intel Gen12 GT RC6 (intel_rc6.rs), AP park/unpark + s2idle MWAIT wake loop + ACPI S3 waking trampoline/restore, ordered OP_DEVICE_SLEEP ACK/veto/rollback + runtime PCI D3hot helper, Intel/AMD RAPL MSRs, and HWP/PL1/PL2 clamping."

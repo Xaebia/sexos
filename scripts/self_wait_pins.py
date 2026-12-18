@@ -21,6 +21,18 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('acpi', 'bb371ad9324a0326f55692d5b342bac2055b73f268762d7053251a6d4e1d9ff2', '6a0c2b9a8a40ee4cfaceb7c869523b68aac056fc55f23003cfa8379a558e795e'),  # mw3 power-suspend: live AcpiPowerGovernor, SuspendOrchestrator, FW_SLEEP_COMMIT, FW_S3_TYP, RAPL; 64-tick wait unchanged, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', '2b92412b707fece29bce164c98b95ec8b0800ab6f41f5b2bf58c41af200a3a65'),  # mw3 power-suspend: real OP_DEVICE_SLEEP IRQ disarm/D3hot/ack and resume D0; receive loop and two-tick envelope unchanged, 2026-12-18
+
+    ('timed', 'kernel/src/smp.rs', '521239cf09cdcb6a4438ad0f59cd4aca6d092ec8be1c8264d179bd5e2c4a3d64'),  # mw3 power-suspend: AP park/unpark loop and S3 AP reset; tlb shootdown and wait invariants unchanged, 2026-12-18
+
+    ('timed', 'kernel/src/program_workers.rs', 'fn-v1:65c77b49409936266386269339e4892ad21aeeaca0afd172075dd41bc5b86172'),  # mw3 power-suspend: K4 earliest-deadline atomic and sync_ticks on arm; wait/unpark invariants unchanged, 2026-12-18
+
+    ('timed', 'kernel/src/program_records.rs', 'fn-v1:309a8c34cf038d3676cc3c0e804266d79f30ebede2ba7ff7fc0af7e2917f3b71'),  # mw3 power-suspend: K4 earliest-deadline atomic for tickless sleep bound; wheel and wake invariants unchanged, 2026-12-18
+
+    ('timed', 'kernel/src/interrupts.rs', 'fn-v1:be0b9eaabd622b5e58121df3c6cfa822b72520d2c87d5d12e53444f385728288'),  # mw3 power-suspend: K4 TSC-deadline catchup, park/rtc wake handlers, safe rdmsr/wrmsr; wait invariants unchanged, 2026-12-18
+
     ('observer', 'servers/silk-shell/src/main.rs', 'wait-v2:d51a2850b21e23655598c70aac239b3a6db6868c6e21fa73a9f71c6307d9ad1e'),  # x17 rollup: #1306 proof switch removal deletes yield spins from proof-only code; live observer path unchanged, 2026-12-17
 
     ('timed', 'servers/sexnet/src/main.rs', 'f86928ea80829d09493729fad56d317ee4fd2dd94f2c81a46ec2ed73ede16a23'),  # x17 rollup: #1293 proof-profile removal; live wait loop unchanged, 2026-12-17

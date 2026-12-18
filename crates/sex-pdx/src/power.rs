@@ -34,6 +34,15 @@ pub const READY: u64 = 4;
 pub const SENSORS: u64 = 5;
 /// `CONTROL`: arg = `control_word(CTL_*, value)`. `REQUEST` right.
 pub const CONTROL: u64 = 6;
+/// `RAPL`: reads Intel/AMD package/domain RAPL energy & power telemetry + idle secs.
+/// Reply: `[OK, pkg_mw | (pp0_mw << 32), pp1_mw | (dram_mw << 32), pkg_uj, flags | (idle_secs << 16)]`.
+pub const RAPL: u64 = 8;
+pub const RAPL_INTEL: u64 = 1 << 0;
+pub const RAPL_AMD: u64 = 1 << 1;
+pub const RAPL_PP0: u64 = 1 << 2;
+pub const RAPL_PP1: u64 = 1 << 3;
+pub const RAPL_DRAM: u64 = 1 << 4;
+pub const RAPL_PL1_CLAMPED: u64 = 1 << 5;
 /// Firmware window, `FIRMWARE` right only. rdx = arg, r10/r8 = arg2/arg3.
 /// `FW_TABLE`: arg = table index (0 FADT, 1 DSDT, 2.. SSDTs), arg2 = byte offset.
 /// Reply: [OK, length | signature << 32, 24 bytes of the table from offset].
@@ -78,6 +87,21 @@ pub const FW_CONTROL: u64 = 24;
 /// `FW_PCI` lets the ACPI service write BARs, bridge buses and windows only on buses
 /// below one of these ports, which is how it numbers and places what arrives there.
 pub const FW_HOTPLUG: u64 = 25;
+/// `FW_SLEEP_COMMIT`: `sexacpi` commits hardware sleep after `PowerStateMachine` &
+/// `lps0`/`_PTS` preparation. `arg` = `SLEEP_TARGET_*` (`0` = S0ix, `3` = S3),
+/// `arg2` = `WAKE_*` bitmask. Returns `[OK, wake_source, elapsed_ms, 0, 0]` or
+/// `[BUSY, vetoed_pd, 0, 0, 0]`.
+pub const FW_SLEEP_COMMIT: u64 = 26;
+/// `FW_S3_TYP`: records `\_S3` sleep type (`typ_a | (typ_b << 8)`) from AML.
+pub const FW_S3_TYP: u64 = 27;
+pub const SLEEP_TARGET_S0IX: u64 = 0;
+pub const SLEEP_TARGET_S3: u64 = 3;
+pub const WAKE_LID: u64 = 1 << 0;
+pub const WAKE_PWRBTN: u64 = 1 << 1;
+pub const WAKE_HID: u64 = 1 << 2;
+pub const WAKE_RTC: u64 = 1 << 3;
+pub const WAKE_PME: u64 = 1 << 4;
+pub const WAKE_ALL: u64 = WAKE_LID | WAKE_PWRBTN | WAKE_HID | WAKE_RTC | WAKE_PME;
 /// PCI bus/device/function as 16 bits.
 pub const fn bdf(bus: u8, dev: u8, func: u8) -> u16 { (bus as u16) << 8 | ((dev as u16) & 31) << 3 | (func as u16 & 7) }
 /// A GPU's marketing name, for logs.
@@ -403,10 +427,15 @@ pub fn eisa_id(id: u32) -> [u8; 7] {
 
 /// Reads the two sleep-type values of a `\_S5_` package straight from DSDT bytes, for when
 /// AML cannot run. Bounds-checked; returns None for anything it does not understand.
-pub fn s5_from_dsdt(aml: &[u8]) -> Option<(u8, u8)> {
+pub fn s5_from_dsdt(aml: &[u8]) -> Option<(u8, u8)> { sleep_typ_from_dsdt(aml, b"_S5_") }
+
+/// Reads the two sleep-type values of a `\_S3_` package straight from DSDT bytes.
+pub fn s3_from_dsdt(aml: &[u8]) -> Option<(u8, u8)> { sleep_typ_from_dsdt(aml, b"_S3_") }
+
+pub fn sleep_typ_from_dsdt(aml: &[u8], tag: &[u8; 4]) -> Option<(u8, u8)> {
     let mut i = 0;
     while i + 4 <= aml.len() {
-        if &aml[i..i + 4] == b"_S5_" {
+        if &aml[i..i + 4] == tag {
             // Expect NameOp (0x08) before the name, optionally with a root prefix.
             let named = (i >= 1 && aml[i - 1] == 0x08) || (i >= 2 && aml[i - 1] == b'\\' && aml[i - 2] == 0x08);
             let mut p = i + 4;

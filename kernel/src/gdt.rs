@@ -149,3 +149,11 @@ pub fn init() {
         load_tss(selectors.tss);
     }
 }
+
+/// Reloads the BSP GDT and TSS after ACPI S3 resume (clearing the TSS busy bit first).
+pub unsafe fn reload_bsp() {
+    let gdt_ptr = &*GDT;
+    let ptr = gdt_ptr.entries().as_ptr() as *mut u64;
+    *ptr.add(6) &= !(1u64 << 41);
+    init();
+}

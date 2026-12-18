@@ -21,6 +21,11 @@ pub fn guest_core() -> u32 { GUEST.load(Ordering::Acquire) }
 pub const WAKE_VECTOR: u8 = 0xF1;
 /// Asks a core to let a just-woken interactive task run now (scheduler latency classes).
 pub const PREEMPT_VECTOR: u8 = 0xF2;
+/// Parks APs before system suspend (s2idle / S3) until BSP wakes them.
+pub const PARK_VECTOR: u8 = 0xF3;
+
+static AP_PARK_REQUEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static AP_PARKED_CORES: AtomicU32 = AtomicU32::new(0);
 /// Services that run away from core 0, as domain ids. Shell and Display stay: the
 /// kernel's lifecycle paths and the desktop's hot path still assume core 0. Network,
 /// Files, Storage and the disk driver moved first; the hardware drivers that probe at
@@ -213,4 +218,82 @@ pub mod tlb {
         });
     }
     pub fn sent() -> u64 { SENT.load(Ordering::Relaxed) }
+}
+
+/// Parks all online APs into a quiescent halted loop with their local timers stopped.
+pub fn park_aps() -> u32 {
+    let others = ONLINE.load(Ordering::Acquire).saturating_sub(1);
+    if others == 0 { return 0; }
+    AP_PARKED_CORES.store(0, Ordering::Release);
+    AP_PARK_REQUEST.store(true, Ordering::Release);
+    crate::apic::send_to_others(PARK_VECTOR);
+    let deadline = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_add(500_000_000);
+    while AP_PARKED_CORES.load(Ordering::Acquire) < others {
+        if unsafe { core::arch::x86_64::_rdtsc() } >= deadline { break; }
+        core::hint::spin_loop();
+    }
+    AP_PARKED_CORES.load(Ordering::Acquire)
+}
+
+/// Wakes parked APs after s2idle and waits for them to resume their local timers.
+pub fn unpark_aps() {
+    if !AP_PARK_REQUEST.swap(false, Ordering::AcqRel) { return; }
+    if ONLINE.load(Ordering::Acquire) <= 1 { return; }
+    crate::apic::send_to_others(WAKE_VECTOR);
+    let deadline = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_add(500_000_000);
+    while AP_PARKED_CORES.load(Ordering::Acquire) > 0 {
+        if unsafe { core::arch::x86_64::_rdtsc() } >= deadline { break; }
+        core::hint::spin_loop();
+    }
+}
+
+/// Called from `PARK_VECTOR` interrupt handler on APs.
+pub fn ap_park_loop() {
+    if !AP_PARK_REQUEST.load(Ordering::Acquire) { return; }
+    crate::apic::stop_local_timer();
+    AP_PARKED_CORES.fetch_add(1, Ordering::AcqRel);
+    while AP_PARK_REQUEST.load(Ordering::Acquire) {
+        x86_64::instructions::interrupts::enable_and_hlt();
+        x86_64::instructions::interrupts::disable();
+    }
+    crate::hal::acpi::cpu_init_local();
+    crate::apic::resume_local_timer();
+    AP_PARKED_CORES.fetch_sub(1, Ordering::AcqRel);
+}
+
+/// Restores saved control registers on BSP/AP after S3 resume.
+pub fn saved_cr_regs() -> (u64, u64, u64, u64, u64) {
+    (
+        CR0.load(Ordering::Acquire),
+        CR3.load(Ordering::Acquire),
+        CR4.load(Ordering::Acquire),
+        EFER.load(Ordering::Acquire),
+        XCR0.load(Ordering::Acquire),
+    )
+}
+
+/// Resets park bookkeeping after S3 (APs lost state during S3 power-off) and re-INITs APs.
+pub fn s3_reset_aps(wake_phys: u64) {
+    AP_PARK_REQUEST.store(false, Ordering::Release);
+    AP_PARKED_CORES.store(0, Ordering::Release);
+    let online = ONLINE.load(Ordering::Acquire);
+    if online <= 1 || wake_phys == 0 || (wake_phys & 0xFFF) != 0 { return; }
+    let lapic = crate::apic::LAPIC_ADDR.load(Ordering::Acquire) as *mut u32;
+    if lapic.is_null() { return; }
+    let sipi_vec = (wake_phys >> 12) as u32;
+    for core in 1..online {
+        let Some(apic_id) = local_apic_of(core) else { continue };
+        unsafe {
+            while lapic.offset(0x300 / 4).read_volatile() & (1 << 12) != 0 { core::hint::spin_loop(); }
+            lapic.offset(0x310 / 4).write_volatile(apic_id << 24);
+            lapic.offset(0x300 / 4).write_volatile(0x0000_4500); // INIT assert
+            crate::hal::acpi::stall_us(10_000);
+            for _ in 0..2 {
+                while lapic.offset(0x300 / 4).read_volatile() & (1 << 12) != 0 { core::hint::spin_loop(); }
+                lapic.offset(0x310 / 4).write_volatile(apic_id << 24);
+                lapic.offset(0x300 / 4).write_volatile(0x0000_4600 | sipi_vec); // SIPI
+                crate::hal::acpi::stall_us(200);
+            }
+        }
+    }
 }

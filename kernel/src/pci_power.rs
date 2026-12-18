@@ -9,7 +9,7 @@
 //! L1 substates and LTR capabilities above 0x100), else the legacy ports.
 use crate::hal::pci::{pci_config_read, pci_config_write, PciDevice};
 use crate::serial_println;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use sex_pcipm::{aspm, pm, Bdf, Config};
 
 const MAX_PAGES: usize = 128;
@@ -145,13 +145,127 @@ pub fn set_power(lease: &sex_pdx::device::Lease, table: u64, to: u64) -> u64 {
     }
 }
 
-/// Suspend to idle began (true) or ended: every service holding a device lease hears
-/// `sex_pdx::power::OP_DEVICE_SLEEP` (arg0 = 1 asleep, 0 awake) from the kernel.
-pub fn tell_drivers(asleep: bool) {
-    let mut told = 0;
-    for pd in crate::device_irq::holders().into_iter().filter(|p| *p != 0) {
-        let Some(domain) = crate::ipc::DOMAIN_REGISTRY.get(pd) else { continue };
-        if crate::ipc::notify(domain, sex_pdx::power::OP_DEVICE_SLEEP, [asleep as u64, 0, 0]) { told += 1; }
+/// Runtime PCI D3hot helper for idle devices: configures PME# when requested/supported
+/// and transitions the PCI function between D0 and D3hot, preserving config across soft reset.
+pub fn runtime_d3hot(bus: u8, dev: u8, func: u8, enter: bool, pme_wake: bool) -> Result<pm::Transition, pm::Error> {
+    let f = Bdf::new(bus, dev, func);
+    let mut hw = Hw;
+    let mut saved_table = SAVED.lock();
+    let slot = saved_table.iter().position(|s| s.is_some_and(|s| s.0 == f));
+    let mut saved = slot.and_then(|i| saved_table[i].map(|s| s.1));
+    let msix = slot.and_then(|i| saved_table[i].map(|s| s.2)).unwrap_or([0; MSIX_KEPT * 4]);
+    let t = pm::runtime_d3hot(&mut hw, f, enter, pme_wake, &mut saved)?;
+    if let Some(s) = saved {
+        if let Some(at) = slot.or_else(|| saved_table.iter().position(|s| s.is_none())) {
+            saved_table[at] = Some((f, s, msix));
+        }
     }
-    serial_println!("[pci.power.sleep] asleep={} drivers_told={}", asleep as u8, told);
+    Ok(t)
+}
+
+/// Topological sleep order: Apps (0) -> NetUsb (1) -> Storage (2) -> Display (3) -> Platform (4).
+fn driver_rank(pd: u32) -> u8 {
+    match pd {
+        3 | 6 | 7 | 9 | 12 | 14 | 15 => 0,
+        4 | 5 | 10 | 13 | 52 | 54 | 55 => 1,
+        2 | 11 => 2,
+        1 | 53 => 3,
+        _ => 4,
+    }
+}
+
+static SLEEP_ACK_STATE: [AtomicU8; crate::ipc::MAX_DOMAINS] = [const { AtomicU8::new(0) }; crate::ipc::MAX_DOMAINS];
+static SLEEP_VETO_PD: AtomicU32 = AtomicU32::new(0);
+static SLEEP_QUIESCED: spin::Mutex<([u32; 16], usize)> = spin::Mutex::new(([0; 16], 0));
+
+/// Records a driver's ACK (`status == 0`) or veto (`status != 0`) for `OP_DEVICE_SLEEP`.
+pub fn sleep_ack(pd: u32, asleep: bool, status: u64) -> u64 {
+    if (pd as usize) >= SLEEP_ACK_STATE.len() { return sex_pdx::ERR_CAP_INVALID; }
+    let code = if status != 0 {
+        let _ = SLEEP_VETO_PD.compare_exchange(0, pd, Ordering::AcqRel, Ordering::Relaxed);
+        2
+    } else if asleep { 1 } else { 3 };
+    SLEEP_ACK_STATE[pd as usize].store(code, Ordering::Release);
+    0
+}
+
+pub fn check_sleep_veto() -> Option<u32> {
+    let pd = SLEEP_VETO_PD.load(Ordering::Acquire);
+    (pd != 0).then_some(pd)
+}
+
+/// Rolls back only already-quiesced drivers in exact reverse topological order.
+pub fn rollback_quiesced() -> usize {
+    let mut q = SLEEP_QUIESCED.lock();
+    let count = q.1;
+    let mut resumed = 0;
+    for i in (0..count).rev() {
+        let pd = q.0[i];
+        if let Some(domain) = crate::ipc::DOMAIN_REGISTRY.get(pd) {
+            if crate::ipc::notify(domain, sex_pdx::power::OP_DEVICE_SLEEP, [0, 0, 0]) { resumed += 1; }
+        }
+    }
+    q.1 = 0;
+    serial_println!("[pci.power.sleep.rollback] resumed={}", resumed);
+    resumed
+}
+
+/// Suspend began (`asleep = true`: Apps -> NetUsb -> Storage -> Display -> Platform)
+/// or ended (`false`: reverse order). Tracks per-driver ACK/veto and rolls back on veto.
+pub fn tell_drivers(asleep: bool) -> Result<usize, u32> {
+    if !asleep {
+        let resumed = rollback_quiesced();
+        if resumed > 0 { return Ok(resumed); }
+        let mut holders = crate::device_irq::holders();
+        let n = holders.iter().take_while(|&&p| p != 0).count();
+        holders[..n].sort_by_key(|&p| core::cmp::Reverse(driver_rank(p)));
+        let mut told = 0;
+        for &pd in &holders[..n] {
+            SLEEP_ACK_STATE[pd as usize].store(0, Ordering::Release);
+            if let Some(domain) = crate::ipc::DOMAIN_REGISTRY.get(pd) {
+                if crate::ipc::notify(domain, sex_pdx::power::OP_DEVICE_SLEEP, [0, 0, 0]) { told += 1; }
+            }
+        }
+        serial_println!("[pci.power.sleep] asleep=0 drivers_told={}", told);
+        return Ok(told);
+    }
+
+    SLEEP_VETO_PD.store(0, Ordering::Release);
+    let mut holders = crate::device_irq::holders();
+    let n = holders.iter().take_while(|&&p| p != 0).count();
+    holders[..n].sort_by_key(|&p| driver_rank(p));
+    SLEEP_QUIESCED.lock().1 = 0;
+    let mut told = 0;
+    for rank in 0..=4u8 {
+        let mut tier = [0u32; 16];
+        let mut tn = 0;
+        for &pd in &holders[..n] {
+            if driver_rank(pd) != rank { continue; }
+            SLEEP_ACK_STATE[pd as usize].store(0, Ordering::Release);
+            if let Some(domain) = crate::ipc::DOMAIN_REGISTRY.get(pd) {
+                if crate::ipc::notify(domain, sex_pdx::power::OP_DEVICE_SLEEP, [1, 0, 0]) {
+                    let mut q = SLEEP_QUIESCED.lock();
+                    if q.1 < q.0.len() { let idx = q.1; q.0[idx] = pd; q.1 += 1; }
+                    tier[tn] = pd;
+                    tn += 1;
+                    told += 1;
+                }
+            }
+        }
+        // On SMP give drivers in this tier a brief window to ACK/veto before moving deeper.
+        if tn > 0 && crate::smp::ONLINE.load(Ordering::Acquire) > 1 {
+            for _ in 0..50 {
+                if check_sleep_veto().is_some() { break; }
+                if tier[..tn].iter().all(|&pd| SLEEP_ACK_STATE[pd as usize].load(Ordering::Acquire) != 0) { break; }
+                crate::hal::acpi::stall_us(200);
+            }
+        }
+        if let Some(veto_pd) = check_sleep_veto() {
+            let rolled = rollback_quiesced();
+            serial_println!("[pci.power.sleep.veto] pd={} rank={} rolled_back={}", veto_pd, rank, rolled);
+            return Err(veto_pd);
+        }
+    }
+    serial_println!("[pci.power.sleep] asleep=1 drivers_told={}", told);
+    Ok(told)
 }

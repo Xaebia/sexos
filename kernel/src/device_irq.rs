@@ -26,7 +26,7 @@
 //! Without interrupt remapping (D4) a driver that can DMA can also forge an MSI
 //! write; that is the same trust a DMA-capable driver already has before the IOMMU.
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use sex_pdx::device::{Lease, Mode, MAX_LEASES, MAX_LINES, MAX_VECTORS_PER_SERVICE, ERR_NONE, OP_BIND, OP_LINE_BIND, OP_LINE_MASK, OP_LIST, OP_MASK, OP_POWER, OP_STEER, OP_TAKE, OP_UNMASK, STEER_HERE, LINE_ACTIVE_LOW, LINE_EDGE};
+use sex_pdx::device::{Lease, Mode, MAX_LEASES, MAX_LINES, MAX_VECTORS_PER_SERVICE, ERR_NONE, OP_BIND, OP_LINE_BIND, OP_LINE_MASK, OP_LIST, OP_MASK, OP_POWER, OP_SLEEP_ACK, OP_STEER, OP_TAKE, OP_UNMASK, STEER_HERE, LINE_ACTIVE_LOW, LINE_EDGE};
 use x86_64::structures::idt::InterruptStackFrame;
 
 pub const FIRST_VECTOR: u8 = 0x50;
@@ -500,6 +500,7 @@ pub fn syscall(regs: &mut crate::interrupts::SyscallRegs) -> u64 {
             Some(r) => crate::pci_power::set_power(&r.lease, r.table, b),
             None => sex_pdx::ERR_CAP_INVALID,
         },
+        OP_SLEEP_ACK => crate::pci_power::sleep_ack(pd, a != 0, b),
         _ => sex_pdx::ERR_CAP_INVALID,
     }
 }
@@ -539,6 +540,13 @@ fn fire(index: usize) {
     }
     if route >> 40 & 1 != 0 {
         let (pd, bit) = (route as u32, (route >> 32) as u8 & 63);
+        let wake_bit = if matches!(pd, 4 | 5 | 53) {
+            crate::hal::acpi::note_input_activity();
+            sex_pdx::power::WAKE_HID as u8
+        } else {
+            sex_pdx::power::WAKE_PME as u8
+        };
+        crate::hal::acpi::note_wake(wake_bit);
         PENDING[pd as usize].fetch_or(1 << bit, Ordering::AcqRel);
         let n = FIRED[index].fetch_add(1, Ordering::Relaxed) + 1;
         if n == 1 { crate::serial_println!("[device.irq.first] vector={:#x} pd={} bit={}", FIRST_VECTOR as usize + index, pd, bit); }

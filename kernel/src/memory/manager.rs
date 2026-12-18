@@ -143,6 +143,11 @@ pub fn init(memmap: &'static limine::request::MemmapResponse, hhdm_offset: u64) 
     if let Some(r) = pstore {
         frame_allocator.reserve_boot_region(r.start, r.end - r.start).expect("BOOT_PSTORE_RESERVE");
     }
+    let s3_wake = crate::hal::acpi::s3_wake_usable(memmap).map(|p| crate::boot_frame_reservations::Range {
+        start: p, end: p + 4096 });
+    if let Some(r) = s3_wake {
+        frame_allocator.reserve_boot_region(r.start, 4096).expect("BOOT_S3_WAKE_RESERVE");
+    }
 
     // Initialize the Rust heap (linked_list_allocator). Must happen before any Box/Vec.
     // frame_allocator.next advances past the heap pages, so GLOBAL_VAS gets a valid cursor.
@@ -150,6 +155,17 @@ pub fn init(memmap: &'static limine::request::MemmapResponse, hhdm_offset: u64) 
         .unwrap_or_else(|_| {
             loop { core::hint::spin_loop(); }
         });
+    if let Some(r) = s3_wake {
+        use x86_64::structures::paging::{Mapper, Page, PageTableFlags as F, PhysFrame, Size4KiB};
+        let _ = unsafe {
+            mapper.map_to(
+                Page::<Size4KiB>::containing_address(VirtAddr::new(r.start)),
+                PhysFrame::<Size4KiB>::containing_address(x86_64::PhysAddr::new(r.start)),
+                F::PRESENT | F::WRITABLE,
+                &mut frame_allocator,
+            )
+        }.map(|f| f.flush());
+    }
 
     let entries = memmap.entries();
     crate::serial_println!("allocator.memory_regions.count={}", entries.len());
@@ -197,11 +213,12 @@ pub fn init(memmap: &'static limine::request::MemmapResponse, hhdm_offset: u64) 
     let mut pending_regions = alloc::vec::Vec::new();
     for entry in entries.iter().filter(|e| e.type_ == 0) {
         let whole = crate::boot_frame_reservations::Range { start: entry.base, end: entry.base + entry.length };
-        // The kept-stop pages split their region: neither the buddy nor the metadata
-        // may land on them, though the boot allocator counted them as it walked.
-        let pieces = match pstore {
-            Some(p) if p.overlaps(whole) => [(whole.start, p.start - whole.start, false), (p.start, p.end - p.start, true), (p.end, whole.end - p.end, false)],
-            _ => [(whole.start, whole.end - whole.start, false), (0, 0, false), (0, 0, false)],
+        // The kept-stop and S3 waking pages split their regions: neither the buddy nor the
+        // metadata may land on them, though the boot allocator counted them as it walked.
+        let hit = [pstore, s3_wake].into_iter().flatten().find(|r| r.overlaps(whole));
+        let pieces = match hit {
+            Some(p) => [(whole.start, p.start - whole.start, false), (p.start, p.end - p.start, true), (p.end, whole.end - p.end, false)],
+            None => [(whole.start, whole.end - whole.start, false), (0, 0, false), (0, 0, false)],
         };
         for (base, length, kept) in pieces {
             if length == 0 { continue; }
