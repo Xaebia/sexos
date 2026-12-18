@@ -783,12 +783,29 @@ fn crashes_command(sb: &mut Scrollback) {
         let mut w = Cursor { buf: &mut line, len: 0 };
         let when = if r.boot == boot { "this start" } else { "earlier start" };
         let _ = core::fmt::Write::write_fmt(&mut w, format_args!("{}, {} s in: {}: ", when, r.uptime_ms / 1000, r.kind.label()));
-        let head = w.len;
         let msg = r.message();
         let first = msg.split(|&b| b == b'\n').next().unwrap_or(msg);
-        let take = first.len().min(line.len() - head);
-        line[head..head + take].copy_from_slice(&first[..take]);
-        sb.push(&line[..head + take]);
+        if matches!(r.kind, crash::Kind::ServiceFault | crash::Kind::ProgramFault) && !first.is_empty() && !first.windows(8).any(|w| w == b"faulted:") {
+            let reason = core::str::from_utf8(first).unwrap_or("fault");
+            let _ = core::fmt::Write::write_fmt(&mut w, format_args!("{} faulted: {} at {:#x}", crash::domain_name(r.pd), reason, r.rip));
+            if r.vector == 14 { let _ = core::fmt::Write::write_fmt(&mut w, format_args!(" touching {:#x}", r.addr)); }
+            let n = w.len;
+            sb.push(&line[..n]);
+        } else if matches!(r.kind, crash::Kind::ServiceRestart | crash::Kind::ServiceGaveUp) && first.is_empty() {
+            let name = crash::domain_name(r.pd);
+            if r.kind == crash::Kind::ServiceGaveUp {
+                let _ = core::fmt::Write::write_fmt(&mut w, format_args!("{} kept ending ({} restarts) and was left down", name, r.error));
+            } else {
+                let _ = core::fmt::Write::write_fmt(&mut w, format_args!("{} started again (restart {})", name, r.error));
+            }
+            let n = w.len;
+            sb.push(&line[..n]);
+        } else {
+            let head = w.len;
+            let take = first.len().min(line.len() - head);
+            line[head..head + take].copy_from_slice(&first[..take]);
+            sb.push(&line[..head + take]);
+        }
         serial_println!("[spindle.crashes.row] seq={} kind={} pd={} earlier={}", r.seq, r.kind as u8, r.pd, (r.boot != boot) as u8);
         shown += 1;
         if shown == 12 { break; }
