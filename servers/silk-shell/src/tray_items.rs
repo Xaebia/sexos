@@ -420,6 +420,32 @@ impl Tray {
         }
     }
 
+    /// The item whose menu just opened, handed to Ruffle: the Shell's one context
+    /// menu draws it, so the panel's own menu closes at once. Returns the item and
+    /// its icon's place.
+    pub fn take_menu(&mut self, s: &Screen) -> Option<(Item, Rect)> {
+        let (pd, id, _) = self.menu.take()?;
+        self.mark(Section::Menu);
+        let item = self.items[self.find(pd, id)?]?;
+        let (placed, n) = self.placed(s);
+        let (_, r) = placed[..n].iter().copied().find(|(i, _)| self.items[*i].is_some_and(|i| i.pd == pd && i.id == id))?;
+        Some((item, r))
+    }
+
+    /// Row `row` of item `id` was chosen in its Ruffle menu: the program is told.
+    /// False when the item went meanwhile.
+    pub fn choose(&mut self, pd: u32, task: u32, id: u8, row: u8) -> bool {
+        let Some(item) = self.find(pd, id).and_then(|i| self.items[i]) else { return false };
+        if item.task != task || row >= item.rows { return false; }
+        self.tell(pd, task, Event::Menu { item: id, row });
+        true
+    }
+
+    /// Whether (x, y) is on an item that has a menu (a right press opens it too).
+    pub fn menu_icon_at(&self, s: &Screen, x: usize, y: usize) -> bool {
+        self.icon_at(s, x, y).and_then(|(i, _)| self.items[i]).is_some_and(|i| i.rows > 0)
+    }
+
     /// Sends the typed reply; the card goes. None when there is nothing to send.
     fn submit(&mut self, now: u64) -> Option<(u32, u32, usize)> {
         let c = self.cards[0]?;

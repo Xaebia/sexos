@@ -6,37 +6,11 @@ use crate::error::BatikError;
 
 const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
-const fn make_crc_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            if c & 1 != 0 {
-                c = 0xEDB8_8320 ^ (c >> 1);
-            } else {
-                c >>= 1;
-            }
-            j += 1;
-        }
-        table[i] = c;
-        i += 1;
-    }
-    table
-}
-
-const CRC_TABLE: [u32; 256] = make_crc_table();
-
 fn crc32(type_bytes: &[u8; 4], data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in type_bytes {
-        crc = CRC_TABLE[((crc ^ (b as u32)) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    for &b in data {
-        crc = CRC_TABLE[((crc ^ (b as u32)) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    !crc
+    let mut h = crc32fast::Hasher::new();
+    h.update(type_bytes);
+    h.update(data);
+    h.finalize()
 }
 
 fn write_chunk(out: &mut Vec<u8>, type_name: &[u8; 4], data: &[u8]) {

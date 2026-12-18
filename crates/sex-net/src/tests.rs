@@ -942,3 +942,23 @@ fn site_local_source_prefers_routed_ipv4_for_global_destinations() {
     let only6 = Answers { v4: None, ..both };
     assert_eq!(only6.ordered(Some(local), true).into_iter().flatten().next(), Some(Address::V6(global)));
 }
+// Tether discovery: the Mac's beacon comes to 255.255.255.255 (and the subnet's own
+// broadcast address) on a program's bound UDP port, and the x17's "where are you" goes
+// out to the Ethernet broadcast address.
+#[test]fn bound_udp_port_takes_broadcast_beacons_and_sends_broadcast_queries(){
+ let(mut e,mut now,_)=resolving();
+ let s=e.open_add_udp().unwrap();assert_eq!(e.open_udp_bind(s,7176),Ok(7176));
+ let local=e.network.local;let prefix=e.network.prefix;
+ let mask=if prefix==0{0}else{u32::MAX<<(32-prefix as u32)};
+ let subnet=(u32::from_be_bytes(local)|!mask).to_be_bytes();
+ let mut out=[0u8;64];
+ for dst in [[255,255,255,255],subnet]{
+  let mut f=udp(PEER_IP,dst,7176,7176,b"SEXOS-TETHER-HERE 1");f[..6].fill(255);
+  e.submit_frame(&f).unwrap();
+  let mut got=None;for _ in 0..8{now+=1;e.advance(now);while e.take_frame().is_some(){}if let Ok(Some(r))=e.open_udp_receive(s,&mut out){got=Some(r);break;}}
+  assert_eq!(got,Some((Address::V4(PEER_IP),7176,19)),"beacon to {dst:?}");assert_eq!(&out[..19],b"SEXOS-TETHER-HERE 1");
+ }
+ assert_eq!(e.open_udp_send(s,Address::V4([255,255,255,255]),7176,b"SEXOS-TETHER-FIND 1"),Ok(true));
+ let mut seen=false;for _ in 0..8{if let Some(f)=tick(&mut e,&mut now){if let Some((7176,7176,body))=parse_udp(&f){assert_eq!(&f.bytes[..6],&[255;6]);assert_eq!(&body[..],b"SEXOS-TETHER-FIND 1");seen=true;break;}}}
+ assert!(seen,"broadcast query never left");
+}

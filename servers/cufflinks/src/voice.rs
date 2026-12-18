@@ -40,6 +40,12 @@ pub struct Voice {
 impl Voice {
     pub fn new() -> Voice { Voice { ready: Vec::new(), open: None, samples: 0, peak: 0, since: 0, buf: [0; 240], receipt: None, receipted: false } }
 
+    /// True while an HFP synchronous audio link is open (needs 1 ms sample draining).
+    pub fn is_open(&self) -> bool { self.open.is_some() }
+
+    /// Deadline (ticks) when the boot-receipt mic capture ends, if armed.
+    pub fn next_deadline(&self) -> Option<u64> { self.receipt.map(|r| r.1) }
+
     /// A Service Level Connection is up. True: open the microphone now for the receipt.
     pub fn ready(&mut self, handle: u16, now: u64) -> bool {
         if !self.ready.contains(&handle) { self.ready.push(handle); }

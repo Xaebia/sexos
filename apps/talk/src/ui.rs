@@ -155,9 +155,9 @@ struct Fonts {
 impl Fonts {
     fn new() -> Self {
         Self {
-            sans: Font::new(sex_font::GEIST_SANS),
-            bold: Font::new(sex_font::GEIST_SANS_BOLD).or_else(|| Font::new(sex_font::GEIST_SANS)),
-            mono: Font::new(sex_font::GEIST_MONO).or_else(|| Font::new(sex_font::GEIST_SANS)),
+            sans: sex_font::resolve_font(false, sex_font::Weight::Regular, false),
+            bold: sex_font::resolve_font(false, sex_font::Weight::Bold, false).or_else(|| sex_font::resolve_font(false, sex_font::Weight::Regular, false)),
+            mono: sex_font::resolve_font(true, sex_font::Weight::Regular, false).or_else(|| sex_font::resolve_font(false, sex_font::Weight::Regular, false)),
             acc: Vec::new(),
             glyph: Vec::new(),
         }

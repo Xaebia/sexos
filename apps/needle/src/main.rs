@@ -168,7 +168,7 @@ fn printers(uris: &[String]) {
 
 /// Text on raster pages: Geist Mono, 10 pt type on 12 pt lines, half-inch margins.
 fn text_pages(text: &str, media: &str, dpi: u32) -> Vec<Page> {
-    let font = sex_font::Font::new(sex_font::GEIST_MONO).unwrap_or_else(|| fail("font"));
+    let font = sex_font::resolve_font(true, sex_font::Weight::Regular, false).unwrap_or_else(|| fail("font"));
     let blank = Page::for_media(media, dpi, Color::Gray8).unwrap_or_else(|| Page::for_media("iso_a4_210x297mm", dpi, Color::Gray8).unwrap());
     let (cw, ch) = ((dpi / 12).max(4) as usize, (dpi / 6).max(6) as usize); // 6 pt (0.6 em of 10 pt) by 12 pt
     let margin = (dpi / 2) as usize;

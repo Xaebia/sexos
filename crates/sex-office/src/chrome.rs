@@ -117,8 +117,8 @@ impl Chrome {
         Chrome {
             open: None, hover: None, panel: panel_title.is_some(), width: 0, titles: Vec::new(), menu_w: vec![MENU_MIN_W; menus.len()], menus, tools, panel_title, buttons: Vec::new(),
             styles_top: 0, style_rows: 0, bottom: 0, icons: BTreeMap::new(),
-            bold: Pen::new(sex_font::GEIST_SANS_BOLD, 15),
-            italic: Pen::new(sex_font::GEIST_SANS_ITALIC, 15),
+            bold: Pen::styled(false, sex_font::Style::BOLD, 15),
+            italic: Pen::styled(false, sex_font::Style::ITALIC, 15),
         }
     }
 
