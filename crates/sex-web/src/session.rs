@@ -315,6 +315,15 @@ impl Session {
         }
         s
     }
+
+    /// Startup load plan for restored tabs: at most `MAX_TABS` entries, with ONLY
+    /// the single active (`shown`) tab loaded eagerly (`true`) and all others
+    /// kept lazy/deferred (`false`) until the user switches to them.
+    pub fn restore_plan(&self) -> Vec<bool> {
+        let len = self.tabs.len().min(MAX_TABS);
+        let active = if len == 0 { 0 } else { self.shown.min(len - 1) };
+        (0..len).map(|i| i == active).collect()
+    }
 }
 
 #[cfg(test)]
@@ -471,5 +480,53 @@ mod tests {
         let decoded = Session::from_json(&encoded).unwrap();
         assert_eq!(decoded.tabs.len(), 1);
         assert_eq!(decoded.tabs[0].url, "https://normal.example/");
+    }
+
+    #[test]
+    fn huge_session_is_capped_and_restored_lazily() {
+        let mut big = Session {
+            shown: 150,
+            ..Default::default()
+        };
+        for i in 0..200 {
+            big.tabs.push(Kept {
+                url: alloc::format!("https://tab{i}.example/page"),
+                title: alloc::format!("Tab {i}"),
+                ..Default::default()
+            });
+        }
+        // Build an oversized raw JSON array with 200 tabs (exceeding MAX_TABS=24).
+        let raw_tabs: Vec<Value> = big
+            .tabs
+            .iter()
+            .map(|t| {
+                json!({
+                    "container": 0,
+                    "url": t.url,
+                    "title": t.title,
+                    "scroll": 0,
+                    "pinned": false,
+                    "origin": canonical_origin(&t.url),
+                    "history": [],
+                    "forward": [],
+                })
+            })
+            .collect();
+        let raw = json!({
+            "v": 1,
+            "shown": 5,
+            "groups": [],
+            "tabs": raw_tabs,
+        })
+        .to_string();
+
+        let restored = Session::from_json(&raw).expect("valid huge session");
+        assert_eq!(restored.tabs.len(), MAX_TABS);
+        assert_eq!(restored.shown, 5);
+        let plan = restored.restore_plan();
+        assert_eq!(plan.len(), MAX_TABS);
+        assert_eq!(plan.iter().filter(|&&eager| eager).count(), 1);
+        assert!(plan[5]);
+        assert!(!plan[0] && !plan[23]);
     }
 }

@@ -9,9 +9,6 @@
 #include <string>
 #include <vector>
 
-/* Global non-signal JSC safepoint & Wasm trap state (declared in sexos_jsc_platform.h). */
-SexosJscSafepointControl g_sexos_jsc_safepoint{};
-
 namespace {
 SexosWasmTrapHandler g_wasm_trap_handler = nullptr;
 void *g_wasm_trap_userdata = nullptr;
@@ -154,11 +151,6 @@ int32_t sexos_jsc_eval_script(
 ) {
     if (!vm || !vm->ctx || !source)
         return -22;
-    struct MutatorGuard {
-        MutatorGuard() { sexos_jsc_mutator_enter(); }
-        ~MutatorGuard() { sexos_jsc_mutator_leave(); }
-    } guard;
-    sexos_jsc_safepoint_poll();
     JSStringRef script = JSStringCreateWithUTF8CString(source);
     JSStringRef url = source_url ? JSStringCreateWithUTF8CString(source_url) : nullptr;
     JSValueRef exception = nullptr;

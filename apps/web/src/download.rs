@@ -550,7 +550,21 @@ impl Browser {
                 }
                 self.download_failures.retain(|f| f.url != url);
                 let private = self.jarbox == super::profile::Jarbox::Private;
-                self.downloads.push(Record { path, bytes: wrote, url: String::from(url), private });
+                let mut magic = [0u8; 16];
+                let magic_len = files::read_at(&mut self.window, path.as_bytes(), 0, &mut magic).unwrap_or(0);
+                let from_internet = sex_web::downloads::is_executable_or_script(&path, Some(&magic[..magic_len]));
+                if from_internet {
+                    web_record!("[web.download.quarantined] path={} attr=\"{}\"", path, sex_web::downloads::INTERNET_QUARANTINE_ATTR);
+                    if !private {
+                        let _ = files::mkdir(&mut self.window, b"Kaleidoscope");
+                        let _ = files::mkdir(&mut self.window, b"Kaleidoscope/quarantine");
+                        let stem = path.strip_prefix("Downloads/").unwrap_or(&path);
+                        let meta_path = alloc::format!("Kaleidoscope/quarantine/{stem}.meta");
+                        let meta = alloc::format!("{}\nurl={url}\n", sex_web::downloads::INTERNET_QUARANTINE_ATTR);
+                        let _ = files::write(&mut self.window, meta_path.as_bytes(), meta.as_bytes());
+                    }
+                }
+                self.downloads.push(Record { path, bytes: wrote, url: String::from(url), private, from_internet });
                 if self.downloads.len() > download_history::MAX_RECORDS { self.downloads.remove(0); }
                 if !private { self.keep_downloads(); }
                 Ok(())
@@ -609,16 +623,51 @@ impl Browser {
         h
     }
 
-    /// `Downloads/name`, or `name (2)` and on when taken.
+    /// `Downloads/name`, or `name (1)`, `name (2)` and on when taken.
     fn free_name(&mut self, name: &str) -> String {
-        let (stem, ext) = match name.rfind('.') { Some(i) if i > 0 => (&name[..i], &name[i..]), _ => (name, "") };
-        for n in 1..1000 {
-            let p = if n == 1 { alloc::format!("{DIR}/{name}") } else { alloc::format!("{DIR}/{stem} ({n}){ext}") };
-            if files::size(&mut self.window, p.as_bytes()).is_err()
-                && files::size(&mut self.window, part_name(&p).as_bytes()).is_err()
-                && files::size(&mut self.window, legacy_part_name(&p).as_bytes()).is_err() { return p; }
+        sex_web::downloads::resolve_collision_path(DIR, name, sex_pdx::get_ticks(), |p| {
+            files::size(&mut self.window, p.as_bytes()).is_ok()
+                || files::size(&mut self.window, part_name(p).as_bytes()).is_ok()
+                || files::size(&mut self.window, legacy_part_name(p).as_bytes()).is_ok()
+        })
+    }
+
+    pub(super) fn check_quarantined_open(&mut self, file: &str) -> Option<String> {
+        let mut magic = [0u8; 16];
+        let magic_len = files::read_at(&mut self.window, file.as_bytes(), 0, &mut magic).unwrap_or(0);
+        let rec_from_internet = self.downloads.iter().find(|d| d.path == file).is_some_and(|d| d.from_internet);
+        let confirmed = self.confirmed_downloads.iter().any(|p| p == file);
+        if !sex_web::downloads::requires_internet_confirmation(
+            file,
+            rec_from_internet,
+            Some(&magic[..magic_len]),
+            confirmed,
+        ) {
+            return None;
         }
-        alloc::format!("{DIR}/{stem}-{}{ext}", sex_pdx::get_ticks())
+        self.pending_download_confirm = Some(String::from(file));
+        web_record!("[web.download.quarantine.prompt] path={} attr=\"{}\"", file, sex_web::downloads::INTERNET_QUARANTINE_ATTR);
+        let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+        Some(alloc::format!(
+            "<!doctype html><meta charset=utf-8><title>Downloads</title><body style='margin:24px;font-family:sans-serif'>\
+            <h2>Downloaded program or script</h2>\
+            <p><code>{}</code> is marked <b>{}</b>. Opening or running programs downloaded from the internet can harm your system.</p>\
+            <p><a href=\"about:downloads?confirm_open=1\">Open anyway</a> &nbsp; <a href=\"about:downloads\">Cancel</a></p></body>",
+            esc(file),
+            sex_web::downloads::INTERNET_QUARANTINE_ATTR
+        ))
+    }
+
+    pub(super) fn confirm_open_download(&mut self) {
+        if let Some(path) = self.pending_download_confirm.take() {
+            if !self.confirmed_downloads.iter().any(|p| p == &path) {
+                self.confirmed_downloads.push(path.clone());
+            }
+            web_record!("[web.download.quarantine.confirmed] path={}", path);
+            let target = alloc::format!("@{path}");
+            return self.open(&target, false);
+        }
+        self.open("about:downloads", false);
     }
 
     pub(super) fn cancel_download(&mut self, id: u64) {
@@ -692,12 +741,17 @@ impl Browser {
             } else {
                 alloc::format!(" <a href=\"about:downloads?forget={}\">Remove from history</a>", index)
             };
+            let badge = if d.from_internet {
+                alloc::format!(" <span style='color:#9c2b2e'>[{}]</span>", sex_web::downloads::INTERNET_QUARANTINE_ATTR)
+            } else {
+                String::new()
+            };
             // Files' Organizer may have placed it in the person's folders (Documents,
             // Pictures...), outside this program's own: say so rather than link nowhere.
             if there {
-                html.push_str(&alloc::format!("<li><a href=\"@{}\">{}</a> — {} KB <span style='color:#5f6368'>from {}</span>{}</li>", esc(&d.path), name, d.bytes >> 10, esc(&d.url), forget));
+                html.push_str(&alloc::format!("<li><a href=\"@{}\">{}</a> — {} KB <span style='color:#5f6368'>from {}</span>{}{}</li>", esc(&d.path), name, d.bytes >> 10, esc(&d.url), badge, forget));
             } else {
-                html.push_str(&alloc::format!("<li>{} — {} KB <span style='color:#5f6368'>from {}; moved out of Downloads (Files' organize log says where)</span>{}</li>", name, d.bytes >> 10, esc(&d.url), forget));
+                html.push_str(&alloc::format!("<li>{} — {} KB <span style='color:#5f6368'>from {}; moved out of Downloads (Files' organize log says where)</span>{}{}</li>", name, d.bytes >> 10, esc(&d.url), badge, forget));
             }
         }
         html.push_str("</ul>");

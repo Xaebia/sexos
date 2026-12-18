@@ -609,7 +609,7 @@ mod jsc_ffi {
     pub type SexosPalNowMsFn = Option<unsafe extern "C" fn(userdata: *mut core::ffi::c_void) -> u64>;
     #[repr(C)]
     #[derive(Clone, Copy)]
-    pub struct SexosWebCorePalHooks {
+    pub struct SexosHostPlatformHooks {
         pub userdata: *mut core::ffi::c_void,
         pub network_fetch: Option<
             unsafe extern "C" fn(
@@ -651,8 +651,8 @@ mod jsc_ffi {
         pub fn sexos_jsc_gc(vm: *mut SexosJscVm) -> i32;
         pub fn sexos_jsc_is_available() -> i32;
         pub fn sexos_jsc_runtime_version() -> *const core::ffi::c_char;
-        pub fn sexos_webcore_pal_init(hooks: *const SexosWebCorePalHooks) -> i32;
-        pub fn sexos_webcore_pal_status(
+        pub fn sexos_host_platform_init(hooks: *const SexosHostPlatformHooks) -> i32;
+        pub fn sexos_host_platform_status(
             out_buf: *mut core::ffi::c_char,
             out_cap: usize,
             out_len: *mut usize,
@@ -688,17 +688,17 @@ impl JscSession {
         { "not linked" }
     }
 
-    pub fn pal_status() -> String {
+    pub fn host_platform_status() -> String {
         #[cfg(sexos_jsc)]
         {
             let mut out = alloc::vec![0u8; 256];
             let mut out_len = 0usize;
-            let rc = unsafe { jsc_ffi::sexos_webcore_pal_status(out.as_mut_ptr().cast(), out.len(), &mut out_len) };
+            let rc = unsafe { jsc_ffi::sexos_host_platform_status(out.as_mut_ptr().cast(), out.len(), &mut out_len) };
             if rc == 0 {
                 let used = out.iter().position(|&b| b == 0).unwrap_or(out_len.min(out.len()));
                 return String::from_utf8_lossy(&out[..used]).into_owned();
             }
-            String::from("pal_error")
+            String::from("host_platform_error")
         }
         #[cfg(not(sexos_jsc))]
         { String::from("not linked") }
@@ -779,14 +779,14 @@ impl JscSession {
         });
         #[cfg(sexos_jsc)]
         {
-            let hooks = jsc_ffi::SexosWebCorePalHooks {
+            let hooks = jsc_ffi::SexosHostPlatformHooks {
                 userdata: core::ptr::null_mut(),
                 network_fetch: None,
                 present_frame: None,
                 now_ms: Some(Self::pal_now_ms),
             };
             unsafe {
-                let _ = jsc_ffi::sexos_webcore_pal_init(&hooks);
+                let _ = jsc_ffi::sexos_host_platform_init(&hooks);
             }
             let vm = unsafe {
                 jsc_ffi::sexos_jsc_create(

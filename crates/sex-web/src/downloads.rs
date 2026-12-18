@@ -262,6 +262,102 @@ pub fn sanitize_filename(raw: &str) -> String {
     name
 }
 
+/// Quarantine origin marker attached to downloaded programs and scripts.
+pub const INTERNET_QUARANTINE_ATTR: &str = "from the internet";
+
+/// Picks a free file path inside `dir` for `name`: `{dir}/{name}` if unused,
+/// otherwise `{dir}/{stem} (1){ext}`, `{dir}/{stem} (2){ext}`, etc., never
+/// overwriting an existing file or active `.part`.
+pub fn resolve_collision_path<F>(dir: &str, name: &str, fallback_tag: u64, mut exists: F) -> String
+where
+    F: FnMut(&str) -> bool,
+{
+    let first = format!("{dir}/{name}");
+    if !exists(&first) {
+        return first;
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    for n in 1..1000u32 {
+        let candidate = format!("{dir}/{stem} ({n}){ext}");
+        if !exists(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{dir}/{stem}-{fallback_tag}{ext}")
+}
+
+/// Returns `true` when `filename` or leading content `head_bytes` indicates an
+/// executable program or script that should be quarantined as `"from the internet"`.
+pub fn is_executable_or_script(filename: &str, head_bytes: Option<&[u8]>) -> bool {
+    let tail = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    if let Some((_, ext)) = tail.rsplit_once('.') {
+        let lower = ext.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "elf"
+                | "exe"
+                | "msi"
+                | "bat"
+                | "cmd"
+                | "com"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "py"
+                | "js"
+                | "mjs"
+                | "cjs"
+                | "wasm"
+                | "so"
+                | "dylib"
+                | "dll"
+                | "bin"
+                | "run"
+                | "app"
+                | "pkg"
+                | "deb"
+                | "rpm"
+                | "dmg"
+                | "ps1"
+                | "vbs"
+                | "scr"
+                | "jar"
+        ) {
+            return true;
+        }
+    }
+    if let Some(b) = head_bytes {
+        if b.starts_with(b"\x7fELF")
+            || b.starts_with(b"#!")
+            || b.starts_with(b"\0asm")
+            || b.starts_with(b"MZ")
+            || b.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+            || b.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
+            || b.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when opening/running `path` requires explicit user confirmation
+/// because it is a downloaded program or script marked `"from the internet"`.
+pub fn requires_internet_confirmation(
+    path: &str,
+    record_from_internet: bool,
+    head_bytes: Option<&[u8]>,
+    confirmed: bool,
+) -> bool {
+    if confirmed {
+        return false;
+    }
+    record_from_internet || (path.starts_with("Downloads/") && is_executable_or_script(path, head_bytes))
+}
+
 /// State and telemetry for a single tracked download.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadItem {
@@ -792,5 +888,38 @@ mod tests {
         mgr.on_chunk(id, &[7u8; 30], 1500).unwrap();
         assert!(mgr.fail(id, DownloadError::Network(String::from("reset"))));
         assert_eq!(mgr.retry(id, 2000).unwrap().as_deref(), Some("Range: bytes=30-"));
+    }
+
+    #[test]
+    fn collision_resolution_uses_numbered_suffixes_starting_at_one() {
+        let mut taken: Vec<String> = Vec::new();
+        let p0 = resolve_collision_path("Downloads", "report.pdf", 99, |p| taken.iter().any(|x| x == p));
+        assert_eq!(p0, "Downloads/report.pdf");
+        taken.push(p0);
+
+        let p1 = resolve_collision_path("Downloads", "report.pdf", 99, |p| taken.iter().any(|x| x == p));
+        assert_eq!(p1, "Downloads/report (1).pdf");
+        taken.push(p1);
+
+        let p2 = resolve_collision_path("Downloads", "report.pdf", 99, |p| taken.iter().any(|x| x == p));
+        assert_eq!(p2, "Downloads/report (2).pdf");
+
+        let no_ext = resolve_collision_path("Downloads", "README", 99, |p| p == "Downloads/README");
+        assert_eq!(no_ext, "Downloads/README (1)");
+    }
+
+    #[test]
+    fn executable_and_script_downloads_require_internet_confirmation() {
+        assert_eq!(INTERNET_QUARANTINE_ATTR, "from the internet");
+        assert!(is_executable_or_script("Downloads/installer.sh", None));
+        assert!(is_executable_or_script("Downloads/app.elf", None));
+        assert!(is_executable_or_script("Downloads/tool", Some(b"\x7fELF\x02\x01")));
+        assert!(is_executable_or_script("Downloads/runme", Some(b"#!/bin/sh\necho hi")));
+        assert!(!is_executable_or_script("Downloads/notes.txt", Some(b"hello world")));
+
+        assert!(requires_internet_confirmation("Downloads/installer.sh", true, None, false));
+        assert!(requires_internet_confirmation("Downloads/unknown_bin", false, Some(b"\x7fELF"), false));
+        assert!(!requires_internet_confirmation("Downloads/installer.sh", true, None, true));
+        assert!(!requires_internet_confirmation("Downloads/notes.txt", false, Some(b"plain text"), false));
     }
 }

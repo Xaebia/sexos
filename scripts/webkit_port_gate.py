@@ -99,8 +99,9 @@ def check_ports_jsc():
         "sexos_jsc_platform.h",
         "sexos_jsc_bridge.h",
         "sexos_jsc_bridge.cpp",
-        "sexos_webcore_pal.h",
-        "sexos_webcore_pal.cpp",
+        "sexos_host_platform.h",
+        "sexos_host_platform.cpp",
+        "smoke_eval.c",
     ]
     for name in required:
         if not (jsc_dir / name).is_file():
@@ -186,8 +187,10 @@ void JSGarbageCollect(JSContextRef);
             hdr_inc = str(tdir / "hdr")
 
         cxx = os.environ.get("HOST_CXX", "clang++")
+        cc = os.environ.get("HOST_CC", "clang")
         bridge_o = tdir / "sexos_jsc_bridge.o"
-        pal_o = tdir / "sexos_webcore_pal.o"
+        host_o = tdir / "sexos_host_platform.o"
+        smoke_eval_o = tdir / "smoke_eval.o"
         subprocess.run([
             cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
             f"-I{jsc_dir}", f"-I{hdr_inc}",
@@ -197,18 +200,20 @@ void JSGarbageCollect(JSContextRef);
         subprocess.run([
             cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
             f"-I{jsc_dir}",
-            "-c", str(jsc_dir / "sexos_webcore_pal.cpp"),
-            "-o", str(pal_o),
+            "-c", str(jsc_dir / "sexos_host_platform.cpp"),
+            "-o", str(host_o),
+        ], cwd=ROOT, check=True)
+        subprocess.run([
+            cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+            f"-I{jsc_dir}",
+            "-c", str(jsc_dir / "smoke_eval.c"),
+            "-o", str(smoke_eval_o),
         ], cwd=ROOT, check=True)
 
-        smoke_cpp = tdir / "smoke.cpp"
-        smoke_cpp.write_text(r'''
-#include "sexos_jsc_bridge.h"
-#include "sexos_jsc_platform.h"
-#include "sexos_webcore_pal.h"
+        jsc_mock_cpp = tdir / "jsc_mock.cpp"
+        jsc_mock_cpp.write_text(r'''
 #include <JavaScriptCore/JavaScript.h>
 #include <algorithm>
-#include <cassert>
 #include <cstring>
 #include <string>
 
@@ -243,7 +248,9 @@ size_t JSStringGetUTF8CString(JSStringRef s, char *buf, size_t max) {
     return n + 1;
 }
 JSValueRef JSEvaluateScript(JSContextRef, JSStringRef src, JSObjectRef, JSStringRef, int, JSValueRef *) {
-    return new OpaqueJSValue{nullptr, src->s == "1 + 2" ? "3" : "ok"};
+    if (src->s == "1 + 2") return new OpaqueJSValue{nullptr, "3"};
+    if (src->s == "6 * 7") return new OpaqueJSValue{nullptr, "42"};
+    return new OpaqueJSValue{nullptr, "ok"};
 }
 JSValueRef JSValueMakeString(JSContextRef, JSStringRef s) { return new OpaqueJSValue{nullptr, s->s}; }
 JSValueRef JSValueMakeUndefined(JSContextRef) { return new OpaqueJSValue{nullptr, "undefined"}; }
@@ -254,6 +261,27 @@ JSStringRef JSValueToStringCopy(JSContextRef, JSValueRef v, JSValueRef *) {
 }
 void JSGarbageCollect(JSContextRef) {}
 }
+''')
+        mock_o = tdir / "jsc_mock.o"
+        subprocess.run([
+            cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+            f"-I{hdr_inc}", "-c", str(jsc_mock_cpp), "-o", str(mock_o),
+        ], cwd=ROOT, check=True)
+
+        smoke_eval_bin = tdir / "smoke_eval"
+        subprocess.run([
+            cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+            str(smoke_eval_o), str(bridge_o), str(host_o), str(mock_o), "-o", str(smoke_eval_bin),
+        ], cwd=ROOT, check=True)
+        subprocess.run([str(smoke_eval_bin)], check=True)
+
+        smoke_cpp = tdir / "smoke.cpp"
+        smoke_cpp.write_text(r'''
+#include "sexos_jsc_bridge.h"
+#include "sexos_jsc_platform.h"
+#include "sexos_host_platform.h"
+#include <cassert>
+#include <cstring>
 
 static int g_trap_called = 0;
 static void on_trap(SexosWasmTrapCode code, uintptr_t, void *) {
@@ -261,22 +289,22 @@ static void on_trap(SexosWasmTrapCode code, uintptr_t, void *) {
         g_trap_called += 1;
 }
 
-static int g_pal_fetch_called = 0;
-static int g_pal_present_called = 0;
-static int32_t on_pal_fetch(void *, const char *, const char *, const char *, char *out, size_t cap, size_t *out_len) {
-    g_pal_fetch_called += 1;
-    const char *msg = "pal-ok";
+static int g_host_fetch_called = 0;
+static int g_host_present_called = 0;
+static int32_t on_host_fetch(void *, const char *, const char *, const char *, char *out, size_t cap, size_t *out_len) {
+    g_host_fetch_called += 1;
+    const char *msg = "host-ok";
     size_t n = std::strlen(msg);
     if (out_len) *out_len = n;
     if (out && cap > n) std::memcpy(out, msg, n + 1);
     return 0;
 }
-static int32_t on_pal_present(void *, const uint32_t *, uint32_t w, uint32_t h, uint32_t stride) {
+static int32_t on_host_present(void *, const uint32_t *, uint32_t w, uint32_t h, uint32_t stride) {
     if (w > 0 && h > 0 && stride >= w)
-        g_pal_present_called += 1;
+        g_host_present_called += 1;
     return 0;
 }
-static uint64_t on_pal_now_ms(void *) { return 4242; }
+static uint64_t on_host_now_ms(void *) { return 4242; }
 
 int main() {
     assert(sexos_jsc_is_available() == 1);
@@ -287,20 +315,14 @@ int main() {
     assert(sexos_jsc_wasm_bounds_check(4092, 8, 4096) == 0);
     assert(g_trap_called == 1);
 
-    uint64_t e0 = sexos_jsc_safepoint_epoch();
-    sexos_jsc_request_safepoint();
-    assert(sexos_jsc_safepoint_epoch() == e0 + 1);
-    sexos_jsc_release_safepoint();
-    sexos_jsc_safepoint_poll();
-
     SexosJscVm *vm = sexos_jsc_create(nullptr, nullptr);
     assert(vm != nullptr);
     char out[128]{};
     size_t out_len = 0;
     assert(sexos_jsc_eval_script(vm, "1 + 2", "about:engine", 1, out, sizeof(out), &out_len) == 0);
     assert(std::strcmp(out, "3") == 0);
-    assert(sexos_jsc_eval(vm, "1 + 2", "about:engine", out, sizeof(out), &out_len) == 0);
-    assert(std::strcmp(out, "3") == 0);
+    assert(sexos_jsc_eval(vm, "6 * 7", "about:engine", out, sizeof(out), &out_len) == 0);
+    assert(std::strcmp(out, "42") == 0);
     assert(sexos_jsc_gc(vm) == 0);
     sexos_jsc_destroy(vm);
 
@@ -315,17 +337,17 @@ int main() {
     assert(sexos_wtf_thread_stack_bounds(&s_orig, &s_end) == 0);
     assert(s_orig != nullptr && sexos_wtf_current_thread_id() != 0);
 
-    SexosWebCorePalHooks hooks{nullptr, on_pal_fetch, on_pal_present, on_pal_now_ms};
-    assert(sexos_webcore_pal_init(&hooks) == 0);
-    assert(sexos_webcore_pal_now_ms() == 4242);
-    assert(sexos_webcore_pal_fetch("GET", "https://example.com/", "", out, sizeof(out), &out_len) == 0);
-    assert(std::strcmp(out, "pal-ok") == 0 && g_pal_fetch_called == 1);
+    SexosHostPlatformHooks hooks{nullptr, on_host_fetch, on_host_present, on_host_now_ms};
+    assert(sexos_host_platform_init(&hooks) == 0);
+    assert(sexos_host_platform_now_ms() == 4242);
+    assert(sexos_host_platform_fetch("GET", "https://example.com/", "", out, sizeof(out), &out_len) == 0);
+    assert(std::strcmp(out, "host-ok") == 0 && g_host_fetch_called == 1);
     SexosPlatformDisplay *disp = sexos_platform_display_create(1280, 720, 100);
     assert(disp != nullptr);
     uint32_t px[4]{1, 2, 3, 4};
-    assert(sexos_platform_display_present(disp, px, 2, 2, 2) == 0 && g_pal_present_called == 1);
+    assert(sexos_platform_display_present(disp, px, 2, 2, 2) == 0 && g_host_present_called == 1);
     sexos_platform_display_destroy(disp);
-    assert(sexos_webcore_pal_status(out, sizeof(out), &out_len) == 0);
+    assert(sexos_host_platform_status(out, sizeof(out), &out_len) == 0);
     assert(std::strstr(out, "full_engine=0") != nullptr);
     return 0;
 }
@@ -333,7 +355,7 @@ int main() {
         smoke_bin = tdir / "smoke"
         subprocess.run([
             cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
-            f"-I{jsc_dir}", f"-I{hdr_inc}", str(smoke_cpp), str(bridge_o), str(pal_o), "-o", str(smoke_bin),
+            f"-I{jsc_dir}", f"-I{hdr_inc}", str(smoke_cpp), str(bridge_o), str(host_o), str(mock_o), "-o", str(smoke_bin),
         ], cwd=ROOT, check=True)
         subprocess.run([str(smoke_bin)], check=True)
 
@@ -343,7 +365,7 @@ int main() {
 #include "sexos_jsc_bridge.h"
 #include "sexos_jsc_platform.h"
 int sexos_jsc_abi_probe(void) {
-    return (int)SEXOS_WASM_TRAP_OOB_MEMORY + (int)sizeof(SexosJscSafepointControl);
+    return (int)SEXOS_WASM_TRAP_OOB_MEMORY + sexos_jsc_jit_write_protect(0);
 }
 ''')
         elf_o = tdir / "elf_abi.o"
@@ -380,7 +402,7 @@ def check_kaleidoscope_wiring(skip_cargo: bool):
     for sym in ("enum EngineMode", "WebKit", "RustFallback", "KALEIDOSCOPE_WEBKIT", "select_engine", "url_uses_rust_fallback", "should_blit_webkit"):
         if sym not in policy:
             raise AssertionError(f"apps/web/src/webkit_policy.rs missing {sym}")
-    for sym in ("ScopedNetWindow", "AtomicPtr", "struct JscSession", "sexos_jsc_eval_script", "sexos_webcore_pal_status", "sexos_webcore_is_full_engine"):
+    for sym in ("ScopedNetWindow", "AtomicPtr", "struct JscSession", "sexos_jsc_eval_script", "sexos_host_platform_status", "sexos_webcore_is_full_engine"):
         if sym not in wb:
             raise AssertionError(f"apps/web/src/webkit_backend.rs missing {sym}")
     for sym in ("mod webkit_backend;", "EngineMode::WebKit", "fallback_to_rust", "page_uses_webkit", "using_webkit", "JscSession", "jsc_smoke"):

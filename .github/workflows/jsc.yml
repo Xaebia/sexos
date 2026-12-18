@@ -107,4 +107,5 @@ jobs:
           ${{ runner.temp }}/jsc-build.log
           ${{ runner.temp }}/jsc-errors.txt
           ${{ runner.temp }}/jsc/build/bin/jsc
+          ${{ runner.temp }}/jsc/build/bin/jsc_smoke_eval
         if-no-files-found: ignore
