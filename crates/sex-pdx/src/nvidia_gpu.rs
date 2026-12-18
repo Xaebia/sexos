@@ -73,7 +73,8 @@ pub const HDA_PCM_SILENT: u64 = 0;
 pub const HDA_PCM_TONE: u64 = 1;
 pub const HDA_PCM_QUALIFIED: u64 = 0x5043_4d00_0000_0000;
 /// Bell holds this read-only domain route solely to observe PD53's lifecycle.
-pub const BELL_GPU_STATE_SLOT: u64 = 280;
+/// (899: 264-329 in Bell is the program pool's.)
+pub const BELL_GPU_STATE_SLOT: u64 = 899;
 /// PD53 -> Bell after RM audio enable: activate the persistent display sink.
 pub const HDA_ROUTE_OPEN_OP: u64 = 0x4e56_4852;
 pub const HDA_ROUTE_CLOSE_OP: u64 = 0x4e56_4843;

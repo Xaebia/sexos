@@ -1420,6 +1420,10 @@ fn release_when_asked(
                 #[cfg(feature = "organza-service")]
                 organza.as_mut(),
             );
+            #[cfg(feature = "organza-service")]
+            if let (Some(o), Some(rt)) = (organza.as_mut(), nvk_rt.as_deref_mut()) {
+                o.close(&mut session, bar0, &mut rt.clock);
+            }
             #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
             if let Some(mut rt) = nvk_rt {
                 rt.close_for_release(&mut session, bar0);

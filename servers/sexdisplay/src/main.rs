@@ -4813,7 +4813,7 @@ fn handle_silkbar_update(bar: &mut SilkBar, arg0: u64, arg1: u64, arg2: u64) -> 
 
 fn load_lifecycle_catalog() -> surface_lifecycle::Lifecycle {
     let mut lifecycle = surface_lifecycle::Lifecycle::new();
-    for slot in sex_pdx::app_lifecycle::SLOTS {
+    for slot in sex_pdx::program_rows::DISPLAY_SLOTS {
         if let Ok(c) = sex_pdx::app_lifecycle::catalog(slot) {
             assert!(lifecycle.register(surface_lifecycle::Catalog {
                 slot, target_pd: c.target_pd, task_id: c.task_id,
@@ -5594,7 +5594,7 @@ pub extern "C" fn _start() -> ! {
             if msg.type_id == sex_pdx::app_lifecycle::OP_APP_REBORN {
                 if msg.caller_pd==0 {
                     let (target,task)=(msg.arg0 as u32,msg.arg1 as u32);
-                    let slot=sex_pdx::app_catalog::by_target(target).map(|row|row.lifecycle_slot);
+                    let slot=sex_pdx::app_catalog::by_target(target).map(|row|sex_pdx::program_rows::holder_slot(sex_pdx::program_pool::Holder::Display, row));
                     if let Some(slot)=slot.filter(|slot|sex_pdx::app_lifecycle::catalog(*slot).is_ok_and(|c|c.target_pd==target&&c.task_id==task)) {
                         if lifecycle.reborn(target,task)==Some(slot) {
                             let acked=sex_pdx::app_lifecycle::ack(slot,task).is_ok();
@@ -7203,10 +7203,20 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     loop { core::hint::spin_loop(); }
 }
 
-// Display holds its pixel views (600+k), its text views and every lifecycle slot in one table.
-const _: () = assert!({
-    let (n, t) = (sex_pdx::app_catalog::INCARNATIONS.len() as u64, sex_pdx::text_region::DISPLAY_FIRST_SLOT);
-    let mut i = 0; let mut clear = sex_pdx::pixel_region::DISPLAY_FIRST_SLOT + n <= t || t + n <= sex_pdx::pixel_region::DISPLAY_FIRST_SLOT;
-    while i < n as usize { let l = sex_pdx::app_catalog::INCARNATIONS[i].lifecycle_slot as u64; if l >= sex_pdx::pixel_region::DISPLAY_FIRST_SLOT && l < sex_pdx::pixel_region::DISPLAY_FIRST_SLOT + n { clear = false; } i += 1; }
-    clear
-});
+// Display holds its pixel views, its text views and every lifecycle slot in one table:
+// no two of them may share a slot.
+const _: () = {
+    use sex_pdx::{app_catalog as c, program_pool as p};
+    const N: usize = 2 * c::COUNT + p::ROWS;
+    let mut slots = [0u64; N];
+    let mut i = 0;
+    while i < c::COUNT {
+        slots[i] = sex_pdx::program_rows::holder_slot(p::Holder::Display, &c::INCARNATIONS[i]) as u64;
+        slots[c::COUNT + i] = sex_pdx::text_region::display_slot(i);
+        i += 1;
+    }
+    let mut k = 0;
+    while k < p::ROWS { slots[2 * c::COUNT + k] = sex_pdx::pixel_region::display_slot(k); k += 1; }
+    let mut a = 0;
+    while a < N { let mut b = 0; while b < a { assert!(slots[a] != slots[b]); b += 1; } a += 1; }
+};

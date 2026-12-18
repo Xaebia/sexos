@@ -38,9 +38,9 @@ impl Server {
     }
     fn task_live(target:u32,task:u32)->bool {
         let Some(row)=sex_pdx::app_catalog::by_target(target) else{return false;};
-        let matches=||sex_pdx::app_lifecycle::catalog(row.lifecycle_slot).is_ok_and(|c|
+        let matches=||sex_pdx::app_lifecycle::catalog(sex_pdx::program_rows::holder_slot(sex_pdx::program_pool::Holder::Display, row)).is_ok_and(|c|
             c.target_pd==target&&c.task_id==task&&c.coordinator_pd==r::SHELL);
-        matches()&&sex_pdx::app_lifecycle::info(row.lifecycle_slot)==Err(sex_pdx::app_lifecycle::LIVE)&&matches()
+        matches()&&sex_pdx::app_lifecycle::info(sex_pdx::program_rows::holder_slot(sex_pdx::program_pool::Holder::Display, row))==Err(sex_pdx::app_lifecycle::LIVE)&&matches()
     }
     fn live(&self,scope:c::Scope)->bool {
         scope.valid()&&scope.display_epoch==self.epoch&&Self::shell_live(scope)
