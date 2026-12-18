@@ -50,9 +50,10 @@ const LABEL: &str = "[nvidia.nvk.program]";
 /// Program slots served besides program 1 (slots 2..): one Vulkan program per slot.
 #[cfg(feature = "nvk-program-service")]
 const EXTRA_LANES: usize = 3;
-/// VRAM each lane's programs may allocate (DEVICE_LOCAL heaps), in 64 KiB chunks.
+/// VRAM each lane's programs may allocate (DEVICE_LOCAL heaps), in 64 KiB chunks:
+/// 2 GiB on the first lane (a model's weights: Zebra on the RTX), 512 MiB on the rest.
 #[cfg(feature = "nvk-program-service")]
-const LANE_VRAM_CHUNKS: u64 = 8192;
+const LANE_VRAM_CHUNKS: [u64; 2] = [32768, 8192];
 /// Every engine the NVK queue objects on a program channel serve.
 #[cfg(feature = "nvk-program-service")]
 const PROGRAM_ENGINES: u64 = {
@@ -720,7 +721,8 @@ struct LaneBacking {
 }
 
 /// Program `p`'s channel as an NVK v3 service lane: its own VAS page-table pool
-/// (8 MiB) and DEVICE_LOCAL pool (512 MiB), on its own C56F channel.
+/// (16 MiB on lane 0, else 8) and DEVICE_LOCAL pool (2 GiB on lane 0, else 512 MiB),
+/// on its own C56F channel.
 #[cfg(feature = "nvk-program-service")]
 fn lane<'p>(
     p: &'p mut Program<'_, '_, '_>, index: usize, bar0: &mut Bar0, chip: Chip, golden: &GoldenContext<'_>,
@@ -732,13 +734,13 @@ fn lane<'p>(
         local: p.image.local_extent(),
         root: p.image.levels()[0].physical,
     };
-    let pt_res = golden.reserve_child_buffer(128 * CHUNK, CHUNK)
+    let pt_res = golden.reserve_child_buffer(if index == 0 { 256 } else { 128 } * CHUNK, CHUNK)
         .unwrap_or_else(|error| stop(LABEL, "lane_pt_pool", error));
     let pt_ext = pt_res.extent();
     let pt_pool = PageTablePool::new(
         ProgramVram::new(pt_ext.addr..pt_ext.end()).unwrap_or_else(|error| stop(LABEL, "lane_pt_vram", error)),
         slot);
-    let vram_res = golden.reserve_child_buffer(LANE_VRAM_CHUNKS * CHUNK, CHUNK)
+    let vram_res = golden.reserve_child_buffer(LANE_VRAM_CHUNKS[(index > 0) as usize] * CHUNK, CHUNK)
         .unwrap_or_else(|error| stop(LABEL, "lane_vram_pool", error));
     let vram_ext = vram_res.extent();
     let vram = ProgramVram::new(vram_ext.addr..vram_ext.end())
