@@ -233,3 +233,27 @@ fn unreadable_or_invalid_gp_get_never_reuses_a_ring_slot() {
     ring.submit(&mut channel, &[0]).unwrap();
     assert_eq!((ring.put(), channel.writes, channel.doorbells), (0, 2, 2));
 }
+
+#[test]
+fn qmd_local_memory_and_root_v2_descriptors() {
+    use sex_bobbin::abi;
+    use sex_satin::root::Root;
+
+    let q = qmd::build_with_local(&launch(), 100).unwrap();
+    assert_eq!(q.get(qmd::SHADER_LOCAL_MEMORY_LOW_SIZE), 112);
+    assert_eq!(q.get(qmd::SHADER_LOCAL_MEMORY_HIGH_SIZE), 112);
+
+    let mut r = Root::default();
+    r.set_viewport(1280.0, 720.0, 0.0, 1.0);
+    r.set_draw_params(3, 1, 7);
+    r.set_descriptor_set(1, 0x3_0000_1000).unwrap();
+    r.set_image(2, 0x3_0000_2000, 256, 256, 1024, 0xd5).unwrap();
+    assert_eq!(r.0[abi::BASE_VERTEX as usize / 4], 3);
+    assert_eq!(r.0[abi::BASE_INSTANCE as usize / 4], 1);
+    assert_eq!(r.0[abi::DRAW_ID as usize / 4], 7);
+    assert_eq!(f32::from_bits(r.0[abi::VIEWPORT as usize / 4]), 1280.0);
+    assert_eq!(r.0[abi::SETS as usize / 4], 0x0000_1000);
+    assert_eq!(r.0[abi::SETS as usize / 4 + 1], 3);
+    assert_eq!(r.0[(abi::IMAGES as usize + 32) / 4], 0x0000_2000);
+    assert_eq!(r.0[(abi::IMAGES as usize + 32) / 4 + 2], (256u32 << 16) | 256);
+}

@@ -6,13 +6,15 @@
 //! `clc7c0.h` (AMPERE_COMPUTE_B) and `clc361.h` (VOLTA_USERMODE_A), MIT, committed in
 //! `nvidia-classes/`; `tests/classes.rs` checks the constants here against them.
 
-/// RM classes for compute on GA10x.
+/// RM classes for compute & 3D graphics on GA10x.
+pub const AMPERE_A: u32 = 0xc797;
 pub const AMPERE_CHANNEL_GPFIFO_A: u32 = 0xc56f;
 pub const AMPERE_COMPUTE_B: u32 = 0xc7c0;
 pub const AMPERE_DMA_COPY_B: u32 = 0xc7b5;
 pub const VOLTA_USERMODE_A: u32 = 0xc361;
 
-/// The subchannel Satin binds the compute class to (NVK uses the same).
+/// Subchannels Satin binds to (NVK uses the same).
+pub const SUBC_3D: u32 = 0;
 pub const SUBC_COMPUTE: u32 = 1;
 pub const SUBC_COPY: u32 = 4;
 

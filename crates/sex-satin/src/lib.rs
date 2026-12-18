@@ -12,6 +12,7 @@
 #![no_std]
 
 pub mod dispatch;
+pub mod graphics;
 pub mod heap;
 pub mod push;
 pub mod qmd;
