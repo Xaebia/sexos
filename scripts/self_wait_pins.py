@@ -21,6 +21,30 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('acpi', '49c7a0910553c46f9c54838dbb964d2e48cd7a448afe82e085b1f03e35cadef2', '786315ee065a94018a753b2ba1564f192b0f4271a9baad6363444af1bd5ca061'),  # MW3 Lane 5: added DEFAULT_SLEEP_TIERS const in crates/sex-pdx/src/power.rs; power state contract preserved, 2026-12-18
+
+    ('acpi', '15f0ea9dd894be2cfcbd9627643713848c9604a22015a67aa74218345334299c', '0d7d49b6a0b9acf39a55d00f3c682c59a1fc87fd4298719334795137438ced5f'),  # MW3 Lane 5: const tier_shift for sleep_tier_of/pack_sleep_tiers in crates/sex-pdx/src/power.rs; power state contract preserved, 2026-12-18
+
+    ('acpi', '15f0ea9dd894be2cfcbd9627643713848c9604a22015a67aa74218345334299c', 'c0e171035ea544a73b39325ff2c4a9612c5ac403631af5026bc495cb82c9d3d6'),  # MW3 Lane 5: added sleep_tier_of/pack_sleep_tiers in crates/sex-pdx/src/power.rs; power state contract preserved, 2026-12-18
+
+    ('timed', 'servers/sexusb/src/main.rs', 'b97839e5b77b8ae6ce07dc4669a38e1ed689fd97d6f90aff6e7f1a177936307f'),  # MW3 Lane 5: wired OP_SLEEP_ACK in OP_DEVICE_SLEEP handler; USB event loop unchanged, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', '79203b890b7a1ddafe5e60e0149121729bc36bd3f89bb196210dcfd8745c54f3'),  # MW3 Lane 5: wired PME_WAKE D3hot/D0 in OP_DEVICE_SLEEP handler; event wait unchanged, 2026-12-18
+
+    ('timed', 'kernel/src/smp.rs', '4c974bf30ab193e755bb303518e522e7140831b63629ce44db719e6998379177'),  # MW3 Lane 5: added per-AP S3 resume context/entry with ap_park_or_resume and sequential INIT-SIPI-SIPI rejoin; existing boot timeout unchanged, 2026-12-18
+
+    ('acpi', 'bb371ad9324a0326f55692d5b342bac2055b73f268762d7053251a6d4e1d9ff2', '6a0c2b9a8a40ee4cfaceb7c869523b68aac056fc55f23003cfa8379a558e795e'),  # mw3 power-suspend: live AcpiPowerGovernor, SuspendOrchestrator, FW_SLEEP_COMMIT, FW_S3_TYP, RAPL; 64-tick wait unchanged, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', '2b92412b707fece29bce164c98b95ec8b0800ab6f41f5b2bf58c41af200a3a65'),  # mw3 power-suspend: real OP_DEVICE_SLEEP IRQ disarm/D3hot/ack and resume D0; receive loop and two-tick envelope unchanged, 2026-12-18
+
+    ('timed', 'kernel/src/smp.rs', '521239cf09cdcb6a4438ad0f59cd4aca6d092ec8be1c8264d179bd5e2c4a3d64'),  # mw3 power-suspend: AP park/unpark loop and S3 AP reset; tlb shootdown and wait invariants unchanged, 2026-12-18
+
+    ('timed', 'kernel/src/program_workers.rs', 'fn-v1:65c77b49409936266386269339e4892ad21aeeaca0afd172075dd41bc5b86172'),  # mw3 power-suspend: K4 earliest-deadline atomic and sync_ticks on arm; wait/unpark invariants unchanged, 2026-12-18
+
+    ('timed', 'kernel/src/program_records.rs', 'fn-v1:309a8c34cf038d3676cc3c0e804266d79f30ebede2ba7ff7fc0af7e2917f3b71'),  # mw3 power-suspend: K4 earliest-deadline atomic for tickless sleep bound; wheel and wake invariants unchanged, 2026-12-18
+
+    ('timed', 'kernel/src/interrupts.rs', 'fn-v1:be0b9eaabd622b5e58121df3c6cfa822b72520d2c87d5d12e53444f385728288'),  # mw3 power-suspend: K4 TSC-deadline catchup, park/rtc wake handlers, safe rdmsr/wrmsr; wait invariants unchanged, 2026-12-18
+
     ('observer', 'kernel/src/app_resources.rs', '619838006bec92261fcea4daf28b116b62f1fbe4bf182e5a8712f939895fca31'),  # Merge of the boot image capture change (PR 1504: capture_boot_image takes segment spans from the shared image parse) with the GPU memory loan (PR 1501: watches, end_loans). Both were pinned separately; no observer path changed by the merge., 2026-12-18
 
     ('timed', 'kernel/src/init.rs', 'fn-v1:63adcb843c3345307e10f18b1b940278a7bbef2f896805cf0c09412da7b1f346'),  # Merge of the boot route tables (PR 1504: PAGING, CLOSE, SEALED rows through grant_routes) with the GPU service additions (PR 1501: sexgpu_id in service_ids, service_memory::reserve, SWEEP_SLOT 265 grant loop). No wait or timer code changed., 2026-12-18

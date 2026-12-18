@@ -17,6 +17,11 @@ use std::sync::{
 macro_rules! serial_println {
     ($($arg:tt)*) => {};
 }
+pub mod apic {
+    pub fn sync_ticks() -> u64 {
+        crate::interrupts::TICKS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
 pub struct Task {
     state: TaskOwnership,
     wait_deadline: self_wait::Deadline,

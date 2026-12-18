@@ -67,7 +67,9 @@ mod workers {
             let mut table = TABLE.try_lock().unwrap();
             table.waiters.clear();
             for ((target, at, delay), task) in entries.iter().zip(&mut tasks) {
-                task.wait_deadline.arm(0, *delay);
+                if let Some(d) = task.wait_deadline.arm(0, *delay) {
+                    EARLIEST_DEADLINE.fetch_min(d, Ordering::AcqRel);
+                }
                 table.waiters.push(Waiter { target: *target, at: *at, task: &mut **task });
             }
             poll(now); // A busy table must leave everything for a later tick.
@@ -109,6 +111,7 @@ mod records {
         [const { [const { AtomicU64::new(0) }; WORDS] }; WHEEL_SLOTS];
     static LIVE: AtomicUsize = AtomicUsize::new(0);
     static LAST_POLLED: AtomicU64 = AtomicU64::new(0);
+    static EARLIEST_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
     static TENANT: AtomicUsize = AtomicUsize::new(0);
     static BUSY: AtomicBool = AtomicBool::new(false);
 
