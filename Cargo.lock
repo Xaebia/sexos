@@ -7961,6 +7961,7 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 name = "patchwork"
 version = "0.1.0"
 dependencies = [
+ "ed25519-compact",
  "sex-crypt",
  "sha2 0.10.9",
 ]
@@ -9903,6 +9904,7 @@ dependencies = [
  "blake3",
  "crc32fast",
  "ed25519-compact",
+ "patchwork",
  "sex-crypt",
  "sha2 0.10.9",
 ]
@@ -10877,6 +10879,7 @@ dependencies = [
 name = "sexfiles"
 version = "0.1.0"
 dependencies = [
+ "patchwork",
  "sex-config",
  "sex-crypt",
  "sex-disk",
