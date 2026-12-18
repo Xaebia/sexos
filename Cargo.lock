@@ -10928,6 +10928,7 @@ name = "sexgpu-nv"
 version = "0.1.0"
 dependencies = [
  "linked_list_allocator",
+ "organza",
  "sex-gpu-nv",
  "sex-pdx",
  "sha2 0.10.9",
