@@ -300,24 +300,17 @@ pub fn poll_hotplug() -> [Option<HotplugEvent>; 4] {
                     if sm.mode == mst::PortMode::Mst && mst_sinks > 0 {
                         // Note: VCPI topology tracks up to MAX_MST_STREAMS (4) MST sinks,
                         // while MODESET currently attaches one External hardware scanout slot.
-                        sex_pdx::serial_record!("[display.amd.mst] index={} aux={} mst=1 sinks={} used_slots={} orphaned={}",
-                            i, ch, mst_sinks, sm.vcpi.used_slots(), sm.orphaned_pipes());
+                        sex_pdx::serial_record!("[display.amd.mst] index={} aux={} mst=1 sinks={} used_slots={} fallback={} refused={} orphaned={}",
+                            i, ch, mst_sinks, sm.vcpi.used_slots(), sm.fallback_events, sm.refused_events, sm.orphaned_pipes());
                         let mut entries = [mst::VcpiEntry::EMPTY; mst::MAX_MST_STREAMS];
                         let mut ec = 0usize;
                         for e in sm.vcpi.entries() {
                             if ec < entries.len() { entries[ec] = *e; ec += 1; }
                         }
                         for entry in entries[..ec].iter() {
-                            let mut edid = [0u8; 256];
-                            let mut seq = 0u8;
-                            let (mut sw, mut sh, mut srefresh) = (1920u32, 1080u32, 60_000u32);
-                            if let Ok(len) = mst::remote_i2c_read_edid(&mut bar, ch, entry.rad, entry.port_number, &mut edid, &mut seq) {
-                                if let Some(mode) = wire::choose(&edid[..len], None) {
-                                    sw = mode.timing.h_active;
-                                    sh = mode.timing.v_active;
-                                    srefresh = mode.timing.refresh_mhz().max(60_000);
-                                }
-                            }
+                            let sw = if entry.mode.width > 0 { entry.mode.width as u32 } else { 1920 };
+                            let sh = if entry.mode.height > 0 { entry.mode.height as u32 } else { 1080 };
+                            let srefresh = entry.mode.refresh_mhz.max(60_000);
                             if out < events.len() {
                                 events[out] = Some(HotplugEvent {
                                     index: i,

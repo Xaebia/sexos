@@ -5,10 +5,10 @@
 use std::collections::{HashMap, VecDeque};
 use sex_gpu_amd::dcn35;
 use sex_gpu_amd::mst::{
-    dcn_sat, dpcd, clear_payload_id_table, decode_sideband_packet, dp_msg_data_crc8,
+    check_mode_bandwidth, dcn_sat, dpcd, clear_payload_id_table, decode_sideband_packet, dp_msg_data_crc8,
     dp_msg_header_crc4, encode_sideband_packet, link_address, pbn_for_mode,
     poll_connection_status_notify, program_dcn_sat, read_mst_cap, remote_i2c_read_edid,
-    required_vc_slots, set_mst_ctrl, MstChannelStateMachine, MstRad, PeerDeviceType, PortMode,
+    required_vc_slots, set_mst_ctrl, MstChannelStateMachine, MstError, MstRad, PeerDeviceType, PortMode,
     ReqId,
 };
 use sex_gpu_amd::regs::*;
@@ -376,6 +376,32 @@ fn amd_four_port_hub_peer_guid_and_multipacket_edid_dotclock() {
     let slots_1440p = required_vc_slots(pbn_for_mode(241_500, 24), 540_000, 4).unwrap();
     let slots_1080p = required_vc_slots(pbn_for_mode(148_500, 24), 540_000, 4).unwrap();
     assert_eq!(sm.vcpi.used_slots(), slots_1440p + slots_1080p);
+    sm.on_unplug(&mut sim);
+    assert_eq!(sm.vcpi.used_slots(), 0);
+}
+
+#[test]
+fn amd_two_4k60_monitors_on_hbr2_x4_refuses_oversub_and_falls_back() {
+    let mut sim = AmdMstSim::new(true);
+    let edid_4k60 = make_edid(533_250, 3840, 2160, 0);
+    sim.attach_sink(1, 2560, edid_4k60);
+    sim.attach_sink(2, 2560, edid_4k60);
+
+    assert_eq!(
+        check_mode_bandwidth(533_250, 24, 2560, 16, 540_000, 4),
+        Err(MstError::BandwidthExceeded)
+    );
+
+    let mut sm = MstChannelStateMachine::new(1, 1);
+    let lit = sm.on_plug(&mut sim, 540_000, 4, &[1, 2, 3], 148_500).unwrap();
+    assert_eq!(lit, 2);
+    assert_eq!(sm.fallback_events, 1);
+    let entries: Vec<_> = sm.vcpi.entries().copied().collect();
+    assert_eq!((entries[0].mode.width, entries[0].mode.height), (3840, 2160));
+    assert_eq!(entries[0].slot_count, 47);
+    assert_eq!((entries[1].mode.width, entries[1].mode.height), (1920, 1080));
+    assert_eq!(entries[1].slot_count, 14);
+    assert_eq!(sm.vcpi.used_slots(), 61);
     sm.on_unplug(&mut sim);
     assert_eq!(sm.vcpi.used_slots(), 0);
 }

@@ -797,10 +797,31 @@ impl Intel {
 
     /// Bring up a secondary pipe for a newly plugged Type-C / Thunderbolt / DP display.
     fn attach_secondary(&mut self, port: u32, edid_bytes: &[u8], is_tbt: bool) -> bool {
+        self.attach_secondary_with_mode(port, edid_bytes, is_tbt, None)
+    }
+
+    fn attach_secondary_with_mode(
+        &mut self,
+        port: u32,
+        edid_bytes: &[u8],
+        is_tbt: bool,
+        mst_mode: Option<mst::MstMode>,
+    ) -> bool {
         if self.secondary.is_some() { return false; }
         let mut timings = [Timing { clock_khz: 0, h: [0; 4], v: [0; 4], flags: 0 }; 8];
         let count = timing::edid_timings(edid_bytes, &mut timings);
-        let Some(target) = timings[..count].first().copied() else { return false };
+        let target = if let Some(cap_mode) = mst_mode {
+            if let Some(t) = timings[..count].iter().copied().find(|t| t.clock_khz > 0 && t.clock_khz <= cap_mode.pixel_khz) {
+                t
+            } else if cap_mode.pixel_khz <= 74_250 {
+                Timing { clock_khz: 74_250, h: [1280, 1390, 1430, 1650], v: [720, 725, 730, 750], flags: 3 }
+            } else {
+                Timing { clock_khz: 148_500, h: [1920, 2008, 2052, 2200], v: [1080, 1084, 1089, 1125], flags: 3 }
+            }
+        } else {
+            let Some(t) = timings[..count].first().copied() else { return false };
+            t
+        };
         let Some(pipe) = (0..regs::PIPES).find(|&p| p != self.chain.pipe && !readout::read_pipe(&mut self.bar, p).enabled) else { return false };
         let used_pll = readout::read_pipe(&mut self.bar, self.chain.pipe).port.and_then(|p| dpll::port_pll(&mut self.bar, p));
         let Some(pll) = (0..=1u32).find(|&id| Some(id) != used_pll) else { return false };
@@ -926,27 +947,23 @@ pub fn poll_hotplug() -> [Option<HotplugEvent>; 4] {
             if sm.mode == mst::PortMode::Mst && mst_sinks > 0 {
                 // Note: VCPI topology tracks up to MAX_MST_STREAMS (4) MST sinks and issues DP_TP_CTL ACT,
                 // while TAKEOVER currently attaches a single SecondaryPipe hardware scanout surface.
-                sex_pdx::serial_record!("[display.intel.mst] port={} mst=1 sinks={} used_slots={} orphaned={}",
-                    regs::port_name(port), mst_sinks, sm.vcpi.used_slots(), sm.orphaned_pipes());
+                sex_pdx::serial_record!("[display.intel.mst] port={} mst=1 sinks={} used_slots={} fallback={} refused={} orphaned={}",
+                    regs::port_name(port), mst_sinks, sm.vcpi.used_slots(), sm.fallback_events, sm.refused_events, sm.orphaned_pipes());
                 let mut entries = [mst::VcpiEntry::EMPTY; mst::MAX_MST_STREAMS];
                 let mut ec = 0usize;
                 for e in sm.vcpi.entries() {
                     if ec < entries.len() { entries[ec] = *e; ec += 1; }
                 }
                 for entry in entries[..ec].iter() {
-                    let mut edid = [0u8; 256];
-                    let mut seq = 0u8;
-                    let (mut sw, mut sh, mut srefresh) = (1920u32, 1080u32, 60_000u32);
-                    if let Ok(len) = mst::remote_i2c_read_edid(&mut bar, port, entry.rad, entry.port_number, &mut edid, &mut seq) {
-                        let mut timings = [Timing { clock_khz: 0, h: [0; 4], v: [0; 4], flags: 0 }; 4];
-                        if timing::edid_timings(&edid[..len], &mut timings) > 0 && timings[0].h[0] > 0 && timings[0].v[0] > 0 {
-                            sw = timings[0].h[0] as u32;
-                            sh = timings[0].v[0] as u32;
-                            srefresh = timings[0].refresh_mhz().max(60_000);
-                        }
-                        if TAKEOVER {
+                    let sw = if entry.mode.width > 0 { entry.mode.width as u32 } else { 1920 };
+                    let sh = if entry.mode.height > 0 { entry.mode.height as u32 } else { 1080 };
+                    let srefresh = entry.mode.refresh_mhz.max(60_000);
+                    if TAKEOVER {
+                        let mut edid = [0u8; 256];
+                        let mut seq = 0u8;
+                        if let Ok(len) = mst::remote_i2c_read_edid(&mut bar, port, entry.rad, entry.port_number, &mut edid, &mut seq) {
                             if let Some(intel) = unsafe { (*core::ptr::addr_of_mut!(crate::INTEL)).as_mut() } {
-                                let _ = intel.attach_secondary(port, &edid[..len], is_tbt);
+                                let _ = intel.attach_secondary_with_mode(port, &edid[..len], is_tbt, Some(entry.mode));
                             }
                         }
                     }

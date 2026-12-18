@@ -9961,6 +9961,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-display-mst"
+version = "0.1.0"
+
+[[package]]
 name = "sex-dtls"
 version = "0.1.0"
 dependencies = [
@@ -10081,6 +10085,7 @@ name = "sex-gpu-amd"
 version = "0.1.0"
 dependencies = [
  "harness",
+ "sex-display-mst",
  "sex-kms",
 ]
 
@@ -10096,6 +10101,7 @@ name = "sex-gpu-intel"
 version = "0.1.0"
 dependencies = [
  "harness",
+ "sex-display-mst",
  "sex-kms",
 ]
 

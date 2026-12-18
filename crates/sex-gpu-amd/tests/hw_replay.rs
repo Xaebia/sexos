@@ -100,8 +100,30 @@ impl Regs for AmdAuxMock {
     }
 }
 
+/// Replays any physical AMD DP-MST dock traces once filed under
+/// `hw-reports/traces/<machine>/amd-mst-*.trace`.
 #[test]
-fn amd_dp_mst_capability_and_vcpi_replay() {
+fn recorded_amd_mst_traces_replay() {
+    let root = harness::replay::traces_root(env!("CARGO_MANIFEST_DIR"));
+    for machine in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+        for path in harness::replay::traces_in(machine.path(), "amd-mst-") {
+            let trace = Trace::load(&path).unwrap();
+            let player = Player::new(&trace, Mode::Loose);
+            let mut bar = Bar(player.regs());
+            let ch = trace.meta_hex("aux").unwrap_or(1) as u32;
+            let _ = mst::read_mst_cap(&mut bar, ch);
+            let rep = player.report();
+            println!("[hw_replay.amd_mst] trace={} status={}", path.display(), rep.line("amd-mst"));
+            assert!(rep.faithful(), "{}: {rep}", path.display());
+        }
+    }
+}
+
+/// SYNTHETIC host-recorded AMD DCN DP-MST AUX mock replay (`trace_id = synthetic:in-memory-AmdAuxMock`).
+/// This exercises `read_mst_cap`, `set_mst_ctrl`, and `VcpiTable` against an in-memory DPCD double;
+/// it is NOT a physical AMD dock capture (no `hw-reports/traces/*/amd-mst-*.trace` filed yet).
+#[test]
+fn synthetic_amd_mst_mock_capability_and_vcpi_replay() {
     struct R<'a>(Recorder<'a, AmdAuxMock, Trace>);
     impl Mmio for R<'_> {
         fn read(&mut self, o: u32) -> u32 { self.0.read32(o) }
@@ -129,5 +151,6 @@ fn amd_dp_mst_capability_and_vcpi_replay() {
     vcpi.clear_all(&mut bar, 1).unwrap();
     mst::set_mst_ctrl(&mut bar, 1, false).unwrap();
     let rep = player.report();
+    println!("{} trace=synthetic:in-memory-AmdAuxMock (not physical dock capture)", rep.line("synthetic:in-memory-AmdAuxMock"));
     assert!(rep.exact(), "{rep}");
 }

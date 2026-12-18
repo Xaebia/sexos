@@ -4,10 +4,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use sex_gpu_intel::mst::{
-    self, dpcd, clear_payload_id_table, decode_sideband_packet,
+    self, check_mode_bandwidth, dpcd, clear_payload_id_table, decode_sideband_packet,
     dp_msg_data_crc8, dp_msg_header_crc4, encode_sideband_packet, enum_path_resources,
     link_address, pbn_for_mode, poll_connection_status_notify, read_mst_cap,
-    remote_i2c_read_edid, required_vc_slots, send_act, set_mst_ctrl, MstPortStateMachine,
+    remote_i2c_read_edid, required_vc_slots, send_act, set_mst_ctrl, MstError, MstPortStateMachine,
     MstRad, PeerDeviceType, PortMode, ReqId,
 };
 use sex_gpu_intel::regs::*;
@@ -427,4 +427,39 @@ fn soak_25_hotplug_cycles_zero_leaks_and_sst_fallback() {
     // Direct VCPI oversubscription test: link at RBR 1-lane cannot carry two 4K60 streams.
     assert!(required_vc_slots(pbn_for_mode(533_250, 24), 162_000, 1).is_none());
     let _ = clear_payload_id_table(&mut sim, 3, 0);
+}
+
+#[test]
+fn two_4k60_monitors_on_hbr2_x4_refuses_oversub_and_falls_back() {
+    let mut sim = MstHubSim::new(true);
+    // Two 4K60 (3840x2160@60, 533_250 kHz CVT-RB) sinks plugged into an HBR2 x4 (540_000 x 4) hub.
+    // Sink 1 consumes 47 / 63 slots (1908 PBN), leaving 16 free slots.
+    // Sink 2's 4K60 (47 slots) is refused cleanly by bandwidth check and falls back to 1920x1080@60 (14 slots).
+    let edid_4k60 = make_edid(533_250, 3840, 2160, 0);
+    sim.attach_sink(1, 2560, edid_4k60);
+    sim.attach_sink(2, 2560, edid_4k60);
+
+    // Direct bandwidth refusal check: 4K60 cannot fit in 16 remaining slots (no silent clamping).
+    assert_eq!(
+        check_mode_bandwidth(533_250, 24, 2560, 16, 540_000, 4),
+        Err(MstError::BandwidthExceeded)
+    );
+
+    let mut sm = MstPortStateMachine::new(3);
+    let lit = sm.on_plug(&mut sim, 540_000, 4, &[1, 2, 3], 148_500).unwrap();
+    assert_eq!(lit, 2, "both monitors must light (no black screen on second 4K60)");
+    assert_eq!(sm.fallback_events, 1);
+    assert_eq!(sm.refused_events, 0);
+
+    let entries: Vec<_> = sm.vcpi.entries().copied().collect();
+    assert_eq!(entries.len(), 2);
+    assert_eq!((entries[0].mode.width, entries[0].mode.height), (3840, 2160));
+    assert_eq!(entries[0].slot_count, 47);
+    assert_eq!((entries[1].mode.width, entries[1].mode.height), (1920, 1080));
+    assert_eq!(entries[1].slot_count, 14);
+    assert_eq!(sm.vcpi.used_slots(), 61);
+    assert!(sm.vcpi.used_slots() <= 63);
+
+    sm.on_unplug(&mut sim);
+    assert_eq!(sm.vcpi.used_slots(), 0);
 }

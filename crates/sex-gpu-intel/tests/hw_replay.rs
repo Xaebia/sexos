@@ -85,11 +85,34 @@ fn a_dark_gpu_replays_faithfully() {
     let player = Player::new(&trace, Mode::Strict);
     assert_eq!(boot_readout(&mut Bar(player.regs()), None), (0, 0));
     let rep = player.report();
+    println!("{} trace=synthetic:in-memory-DarkGpu (synthetic dark GPU, not physical trace)", rep.line("synthetic:in-memory-DarkGpu"));
     assert!(rep.exact(), "{rep}");
 }
 
+/// Replays any physical x17 USB-C/DP-MST dock traces once filed under
+/// `hw-reports/traces/<machine>/intel-mst-*.trace`.
 #[test]
-fn dp_mst_capability_and_vcpi_clear_replays_faithfully() {
+fn recorded_mst_traces_replay() {
+    let root = traces_root(env!("CARGO_MANIFEST_DIR"));
+    for machine in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+        for path in traces_in(machine.path(), "intel-mst-") {
+            let trace = Trace::load(&path).unwrap();
+            let player = Player::new(&trace, Mode::Loose);
+            let mut bar = Bar(player.regs());
+            let port = trace.meta_hex("port").unwrap_or(3) as u32;
+            let _ = sex_gpu_intel::mst::read_mst_cap(&mut bar, port);
+            let rep = player.report();
+            println!("[hw_replay.mst] trace={} status={}", path.display(), rep.line("intel-mst"));
+            assert!(rep.faithful(), "{}: {rep}", path.display());
+        }
+    }
+}
+
+/// SYNTHETIC host-recorded DP-MST AUX mock replay (`trace_id = synthetic:in-memory-MstMock`).
+/// This exercises `read_mst_cap`, `set_mst_ctrl`, and `VcpiTable` against an in-memory DPCD double;
+/// it is NOT a physical x17 USB-C dock capture (no `hw-reports/traces/*/intel-mst-*.trace` filed yet).
+#[test]
+fn synthetic_mst_mock_capability_and_vcpi_clear_replays_faithfully() {
     use std::cell::RefCell;
     use harness::trace::{Recorder, Tap};
     use sex_gpu_intel::mst;
@@ -186,5 +209,6 @@ fn dp_mst_capability_and_vcpi_clear_replays_faithfully() {
     vcpi.clear_all(&mut bar, 3).unwrap();
     mst::set_mst_ctrl(&mut bar, 3, false).unwrap();
     let rep = player.report();
+    println!("{} trace=synthetic:in-memory-MstMock (not physical x17 dock capture)", rep.line("synthetic:in-memory-MstMock"));
     assert!(rep.exact(), "{rep}");
 }

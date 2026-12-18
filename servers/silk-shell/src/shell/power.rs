@@ -107,7 +107,9 @@ unsafe fn lid_changed(open: bool) {
     let closed_launcher = !open && COMMAND_PALETTE_OPEN && toggle_command_palette();
     sex_pdx::serial_record!("[shell.lid] open={} launcher_closed={}", open as u8, closed_launcher as u8);
     let docked = sex_pdx::display_monitors::notify_lid_state(open);
-    match lid_policy::decide_lid_action(open, docked, LAPTOP_SLEEPING) {
+    let mut sleeping = LAPTOP_SLEEPING;
+    let (action, _sleep_ctl) = lid_policy::apply_lid_transition(open, docked, &mut sleeping);
+    match action {
         lid_policy::LidAction::DockedStayAwake => {
             sex_pdx::serial_record!("[shell.lid.docked] open=0 eDP_parked=1 sleeping=0");
         }
