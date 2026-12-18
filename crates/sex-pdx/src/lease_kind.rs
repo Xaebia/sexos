@@ -10,10 +10,17 @@ pub const GENERIC_REGISTERS_END: u64 = 0x100;
 pub const CLASS_HDA: u32 = 0x04_03_00;
 /// AHCI 1.0 SATA controller.
 pub const CLASS_AHCI: u32 = 0x01_06_01;
-/// "Other" network controller: Wi-Fi. The manifest claims Intel's and Realtek's RTL8852CE.
+/// "Other" network controller: Wi-Fi. The manifest claims Intel's, Realtek's
+/// RTL8852CE (`Kind::WifiRtw`), and MediaTek MT7921/MT7922/MT7925 (`Kind::WifiMt76`).
 pub const CLASS_WIFI: u32 = 0x02_80_00;
 /// Realtek's PCI vendor id: its Wi-Fi lease is [`Kind::WifiRtw`].
 pub const REALTEK: u16 = 0x10ec;
+/// MediaTek and ITTIM PCI vendor ids: their Wi-Fi lease is [`Kind::WifiMt76`].
+pub const MEDIATEK: u16 = 0x14c3;
+pub const ITTIM: u16 = 0x0b48;
+/// MT7921/MT7925 BAR0 minimum/maximum register windows (1 MiB / 2 MiB).
+pub const MT76_REGISTERS_END: u64 = 0x10_0000;
+pub const MT76_VIEW_MAX: u64 = 0x20_0000;
 /// rtw89's indirect window (`R_AX_INDIR_ACCESS_ENTRY`); the driver writes a 32-byte
 /// CMAC table entry there, the last register it touches.
 pub const RTW_INDIR_ACCESS_ENTRY: u64 = 0x40000;
@@ -29,7 +36,7 @@ pub const GENERIC: u32 = 1 << 24;
 pub const CLASS_USB4_NHI: u32 = 0x0c_03_40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind { Hda, Ahci, Wifi, WifiRtw, SerialIo, Thunderbolt, NvidiaGpu, Generic, Acp }
+pub enum Kind { Hda, Ahci, Wifi, WifiRtw, WifiMt76, SerialIo, Thunderbolt, NvidiaGpu, Generic, Acp }
 impl Kind {
     /// HD Audio ignores the programming interface; AHCI must say AHCI, not IDE or RAID.
     pub fn of_class(class: u32) -> Option<Kind> {
@@ -48,8 +55,14 @@ impl Kind {
             _ => None,
         }
     }
-    /// The Wi-Fi kind of a vendor's chip: Realtek rtw89 or Intel.
-    pub fn wifi(vendor: u16) -> Kind { if vendor == REALTEK { Kind::WifiRtw } else { Kind::Wifi } }
+    /// The Wi-Fi kind of a vendor's chip: Realtek rtw89, MediaTek mt76, or Intel.
+    pub fn wifi(vendor: u16) -> Kind {
+        match vendor {
+            REALTEK => Kind::WifiRtw,
+            MEDIATEK | ITTIM => Kind::WifiMt76,
+            _ => Kind::Wifi,
+        }
+    }
     /// The kind of a held lease from its class word and the device's vendor: the
     /// class word alone does not tell Intel's Wi-Fi from Realtek's.
     pub fn of_device(class: u32, vendor: u16) -> Option<Kind> {
@@ -60,7 +73,7 @@ impl Kind {
         match self {
             Kind::Hda => CLASS_HDA | code & 0xff,
             Kind::Ahci => CLASS_AHCI,
-            Kind::Wifi | Kind::WifiRtw => CLASS_WIFI | code & 0xff,
+            Kind::Wifi | Kind::WifiRtw | Kind::WifiMt76 => CLASS_WIFI | code & 0xff,
             Kind::SerialIo => CLASS_SERIAL_IO | code & 0xff,
             Kind::Thunderbolt => CLASS_USB4_NHI,
             Kind::NvidiaGpu => code & 0xff_ffff,
@@ -70,7 +83,7 @@ impl Kind {
     }
     /// HDA and Intel Wi-Fi keep their registers in BAR0; AHCI's ABAR is BAR5; rtw89
     /// maps BAR2 (`rtw89_pci_setup_mapping`: `bar_id = 2`; BAR0 is an I/O BAR).
-    pub fn bar(self) -> u8 { match self { Kind::Hda | Kind::Wifi | Kind::SerialIo | Kind::Thunderbolt | Kind::NvidiaGpu | Kind::Generic | Kind::Acp => 0, Kind::Ahci => 5, Kind::WifiRtw => 2 } }
+    pub fn bar(self) -> u8 { match self { Kind::Hda | Kind::Wifi | Kind::WifiMt76 | Kind::SerialIo | Kind::Thunderbolt | Kind::NvidiaGpu | Kind::Generic | Kind::Acp => 0, Kind::Ahci => 5, Kind::WifiRtw => 2 } }
     /// Global registers plus every stream (HDA: up to 30 descriptors) or port
     /// (AHCI: 32 ports at 0x100 + n*0x80) a driver may touch.
     /// Intel Wi-Fi: the CSRs up to the RX free-ring index at 0x1c80 (8 KiB BAR minimum).
@@ -81,13 +94,13 @@ impl Kind {
     /// Realtek Wi-Fi: through the CMAC table entry in the indirect window (MAC, then the
     /// BB/RF window at 0x10000-0x1ffff below it).
     pub fn registers_end(self) -> u64 {
-        match self { Kind::Hda => 0x180, Kind::Ahci => 0x180, Kind::Wifi => 0x2000, Kind::WifiRtw => RTW_INDIR_ACCESS_ENTRY + 0x20, Kind::SerialIo => 0x300, Kind::Thunderbolt => 0x3a000,
+        match self { Kind::Hda => 0x180, Kind::Ahci => 0x180, Kind::Wifi => 0x2000, Kind::WifiRtw => RTW_INDIR_ACCESS_ENTRY + 0x20, Kind::WifiMt76 => MT76_REGISTERS_END, Kind::SerialIo => 0x300, Kind::Thunderbolt => 0x3a000,
             Kind::NvidiaGpu => crate::nvidia_gpu::REGISTER_BYTES, Kind::Generic => GENERIC_REGISTERS_END, Kind::Acp => crate::amd_acp::REGISTER_BYTES }
     }
     /// The longest register view of this kind: 64 KiB, the NHI's whole 256 KiB, the GPU's
-    /// whole BAR0, exactly the ACP's registers, or rtw89's whole AX register map (512 KiB).
+    /// whole BAR0, exactly the ACP's registers, rtw89's whole AX map (512 KiB), or MT76 BAR0 (2 MiB).
     pub fn view_max(self) -> u64 {
-        match self { Kind::WifiRtw => RTW_INDIR_ACCESS_ENTRY + RTW_MEM_PAGE, Kind::NvidiaGpu => crate::nvidia_gpu::REGISTER_BYTES, Kind::Thunderbolt => 256 * 1024, Kind::Acp => crate::amd_acp::REGISTER_BYTES, _ => 64 * 1024 }
+        match self { Kind::WifiRtw => RTW_INDIR_ACCESS_ENTRY + RTW_MEM_PAGE, Kind::WifiMt76 => MT76_VIEW_MAX, Kind::NvidiaGpu => crate::nvidia_gpu::REGISTER_BYTES, Kind::Thunderbolt => 256 * 1024, Kind::Acp => crate::amd_acp::REGISTER_BYTES, _ => 64 * 1024 }
     }
     /// The DMA pool region a driver of this kind holds at SLOT_DMA_REGION.
     pub fn dma(self) -> (u32, u64) {
@@ -95,7 +108,7 @@ impl Kind {
             Kind::Hda => (crate::pci_command::HDA_DMA_REGION_ID, crate::pci_command::HDA_DMA_BYTES),
             Kind::Ahci => (crate::pci_command::AHCI_DMA_REGION_ID, crate::pci_command::AHCI_DMA_BYTES),
             Kind::Wifi => (crate::pci_command::WIFI_DMA_REGION_ID, crate::pci_command::WIFI_DMA_BYTES),
-            Kind::WifiRtw => (crate::pci_command::WIFI_DMA_REGION_ID, crate::pci_command::RTW_DMA_BYTES),
+            Kind::WifiRtw | Kind::WifiMt76 => (crate::pci_command::WIFI_DMA_REGION_ID, crate::pci_command::RTW_DMA_BYTES),
             Kind::Thunderbolt => (crate::pci_command::THUNDERBOLT_DMA_REGION_ID, crate::pci_command::THUNDERBOLT_DMA_BYTES),
             Kind::SerialIo => (0, 0),
             Kind::NvidiaGpu => (crate::nvidia_gpu::DMA_REGION_ID, crate::nvidia_gpu::DMA_BYTES),
@@ -106,7 +119,7 @@ impl Kind {
     /// Where that pool sits. Wi-Fi shares the network service with the wired NIC,
     /// whose pool already holds SLOT_DMA_REGION; the ACP shares Bell with HD Audio.
     pub fn dma_slot(self) -> u64 {
-        match self { Kind::Wifi | Kind::WifiRtw => crate::pci_command::SLOT_WIFI_DMA, Kind::Thunderbolt => crate::pci_command::SLOT_THUNDERBOLT_DMA,
+        match self { Kind::Wifi | Kind::WifiRtw | Kind::WifiMt76 => crate::pci_command::SLOT_WIFI_DMA, Kind::Thunderbolt => crate::pci_command::SLOT_THUNDERBOLT_DMA,
             Kind::Acp => crate::amd_acp::SLOT_DMA, _ => crate::SLOT_DMA_REGION }
     }
     /// The command bits a driver of this kind may set: Serial IO has no DMA of its own.
@@ -116,6 +129,6 @@ impl Kind {
     /// Kinds firmware may leave in D3hot; BOOT puts them in D0 before reading a BAR
     /// (the ACP as Linux's `pci_enable_device` does).
     pub fn wakes(self) -> bool {
-        matches!(self, Kind::SerialIo | Kind::Wifi | Kind::WifiRtw | Kind::NvidiaGpu | Kind::Hda | Kind::Acp)
+        matches!(self, Kind::SerialIo | Kind::Wifi | Kind::WifiRtw | Kind::WifiMt76 | Kind::NvidiaGpu | Kind::Hda | Kind::Acp)
     }
 }

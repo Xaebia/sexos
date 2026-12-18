@@ -113,7 +113,9 @@ pub struct Amd {
     table: Option<pmf::Table>,
     apts: Option<pmf::AptsTable>,
     atif_caps: Option<sex_gpu_amd::backlight::Caps>,
-    sdw_disco: sex_acp::sdw::DiscoProps,
+    sdw_disco: Option<sex_acp::sdw::DiscoProps>,
+    atif_sent: bool,
+    sdw_sent: bool,
     profile: Profile,
     /// `None` until the first sensor read; that read writes the start row (Linux writes
     /// "balanced" when the driver loads).
@@ -164,7 +166,8 @@ impl Amd {
         }
 
         let mut a = Self { pmc, page, lps0, pmf_dev: None, pmf_mailbox: None, apmf: pmf::Interface::default(), table: None,
-            apts: None, atif_caps, sdw_disco, profile: Profile::Balanced, on_ac: None, tell_at_start: false, entry_fch: None };
+            apts: None, atif_caps, sdw_disco, atif_sent: atif_caps.is_none(), sdw_sent: sdw_disco.is_none(),
+            profile: Profile::Balanced, on_ac: None, tell_at_start: false, entry_fch: None };
         let pmf_dev = all.iter().find(|p| has_id(aml, p, &pmf::IDS)).cloned();
         match (pmf_dev, pmf_mailbox) {
             (Some(dev), Some(l)) => {
@@ -213,13 +216,40 @@ impl Amd {
             (Some(dev), None) => serial_println!("[sexacpi.amd.pmf] path={} root={:#06x} loaded=0", dev, root_device),
             (None, _) => {}
         }
-        let _ = (a.atif_caps.map(|c| c.pack_summary()), a.sdw_disco.encode());
         Some(a)
     }
 
     /// Linux's PMF sets up the slider only when firmware has one of these.
     fn sps(&self) -> bool {
         self.pmf_dev.is_some() && (self.apmf.has(pmf::FN_STATIC_SLIDER_GRANULAR) || self.apmf.has(pmf::FN_OS_POWER_SLIDER_UPDATE))
+    }
+
+    /// Delivers ATIF backlight caps to Display and SoundWire DisCo props to Bell once
+    /// those services are accepting PDX messages (`status != ERR_SERVICE_NOT_READY`).
+    pub fn send_platform_caps(&mut self) {
+        if !self.atif_sent {
+            if let Some(c) = self.atif_caps {
+                let [w0, w1] = c.pack_summary();
+                let (status, _) = sex_pdx::pdx_call(sex_pdx::SLOT_DISPLAY, sex_pdx::amd_acp::OP_ATIF_CAPS, w0, w1, 0);
+                if status != sex_pdx::ERR_SERVICE_NOT_READY {
+                    self.atif_sent = true;
+                    serial_println!("[sexacpi.amd.atif.sent] status={:#x}", status);
+                }
+            } else {
+                self.atif_sent = true;
+            }
+        }
+        if !self.sdw_sent {
+            if let Some(d) = self.sdw_disco {
+                let (status, _) = sex_pdx::pdx_call(sex_pdx::amd_acp::ACPI_ROUTE_SLOT, sex_pdx::amd_acp::OP_SDW_DISCO, d.encode(), 0, 0);
+                if status != sex_pdx::ERR_SERVICE_NOT_READY {
+                    self.sdw_sent = true;
+                    serial_println!("[sexacpi.amd.sdw.sent] status={:#x}", status);
+                }
+            } else {
+                self.sdw_sent = true;
+            }
+        }
     }
 
     /// The desktop's profile (`amd_pmf_profile_set`): firmware first, then the row.
@@ -387,13 +417,26 @@ fn apts(aml: &Aml, dev: &AmlName, state_index: u8) -> Option<Vec<u8>> {
     }
 }
 
-/// Parses ACPI `_DSD` (`DISCO_UUID`) for AMD SoundWire power/wakeup properties.
-fn sdw_disco(aml: &Aml, all: &[AmlName]) -> sex_acp::sdw::DiscoProps {
-    use sex_acp::sdw::{DiscoProps, DISCO_UUID};
-    let mut out = DiscoProps::default();
+/// Parses ACPI `_DSD` (`DISCO_UUID`) for AMD SoundWire power/wakeup properties across
+/// controller devices without overwriting an earlier controller's properties with defaults
+/// from unrelated devices. Link 1 (`_ADR == 1` or `SW1`/`SDW1`, which Bell drives) takes
+/// precedence for any property it declares.
+fn sdw_disco(aml: &Aml, all: &[AmlName]) -> Option<sex_acp::sdw::DiscoProps> {
+    use sex_acp::sdw::{DiscoProps, PowerMode, DISCO_UUID};
+    #[derive(Default)]
+    struct Acc {
+        power_mode: Option<PowerMode>,
+        wake_en: Option<bool>,
+        clock_stop_mode1: Option<bool>,
+        clock_stop_simple: Option<bool>,
+        max_clock_hz: Option<u32>,
+    }
+    let mut best = Acc::default();
+    let mut any = false;
     for dev in all {
         let Some(dsd) = bounded(|| eval(aml, dev, "_DSD", Vec::new())) else { continue };
         let Object::Package(pairs) = &*dsd else { continue };
+        let mut dev_acc = Acc::default();
         let mut matched = false;
         let mut i = 0;
         while i + 1 < pairs.len() {
@@ -413,19 +456,53 @@ fn sdw_disco(aml: &Aml, all: &[AmlName]) -> sex_acp::sdw::DiscoProps {
                         _ => None,
                     };
                     if let Some(v) = val {
-                        if out.apply(key, v) { matched = true; }
+                        match key.as_str() {
+                            "amd-sdw-power-mode" => { dev_acc.power_mode = Some(PowerMode::from_mask(v as u32)); matched = true; }
+                            "amd-sdw-wakeup-enable" => { dev_acc.wake_en = Some(v != 0); matched = true; }
+                            "mipi-sdw-clock-stop-mode1-supported" => { dev_acc.clock_stop_mode1 = Some(v != 0); matched = true; }
+                            "mipi-sdw-simplified-clockstopprepare-sm-supported" => { dev_acc.clock_stop_simple = Some(v != 0); matched = true; }
+                            "mipi-sdw-max-clock-frequency" => { dev_acc.max_clock_hz = Some(v as u32); matched = true; }
+                            _ => {}
+                        }
                     }
                 }
             }
             i += 2;
         }
         if matched {
-            serial_println!("[sexacpi.amd.sdw] path={} power_mode={} wake={} mode1={} simple={} max_hz={} encoded={:#x}",
-                dev, out.power_mode.mask(), out.wake_en as u8, out.clock_stop_mode1 as u8,
-                out.clock_stop_simple as u8, out.max_clock_hz, out.encode());
+            any = true;
+            let adr = bounded(|| eval(aml, dev, "_ADR", Vec::new())).and_then(|o| match &*o {
+                Object::Integer(v) => Some(*v),
+                _ => None,
+            });
+            let leaf = dev.as_string();
+            let prefer_link1 = adr == Some(1) || leaf.ends_with("SW1") || leaf.ends_with("SDW1");
+            if prefer_link1 {
+                if dev_acc.power_mode.is_some() { best.power_mode = dev_acc.power_mode; }
+                if dev_acc.wake_en.is_some() { best.wake_en = dev_acc.wake_en; }
+                if dev_acc.clock_stop_mode1.is_some() { best.clock_stop_mode1 = dev_acc.clock_stop_mode1; }
+                if dev_acc.clock_stop_simple.is_some() { best.clock_stop_simple = dev_acc.clock_stop_simple; }
+                if dev_acc.max_clock_hz.is_some() { best.max_clock_hz = dev_acc.max_clock_hz; }
+            } else {
+                best.power_mode = best.power_mode.or(dev_acc.power_mode);
+                best.wake_en = best.wake_en.or(dev_acc.wake_en);
+                best.clock_stop_mode1 = best.clock_stop_mode1.or(dev_acc.clock_stop_mode1);
+                best.clock_stop_simple = best.clock_stop_simple.or(dev_acc.clock_stop_simple);
+                best.max_clock_hz = best.max_clock_hz.or(dev_acc.max_clock_hz);
+            }
+            serial_println!("[sexacpi.amd.sdw] path={} link1={} power_mode={:?} wake={:?} mode1={:?} simple={:?} max_hz={:?}",
+                dev, prefer_link1 as u8, dev_acc.power_mode.map(|m| m.mask()), dev_acc.wake_en,
+                dev_acc.clock_stop_mode1, dev_acc.clock_stop_simple, dev_acc.max_clock_hz);
         }
     }
-    out
+    if !any { return None; }
+    let mut out = DiscoProps::default();
+    if let Some(m) = best.power_mode { out.power_mode = m; }
+    if let Some(w) = best.wake_en { out.wake_en = w; }
+    if let Some(m1) = best.clock_stop_mode1 { out.clock_stop_mode1 = m1; }
+    if let Some(s) = best.clock_stop_simple { out.clock_stop_simple = s; }
+    if let Some(hz) = best.max_clock_hz { out.max_clock_hz = hz; }
+    Some(out)
 }
 
 /// The eDP backlight's transfer characteristics, as `amdgpu_acpi_detect` asks for them

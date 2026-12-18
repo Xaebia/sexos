@@ -146,7 +146,7 @@ bb26c87962fd27b2fadfa620f3b5292aa6e1eb0cc569cb81e44cea9c3146fdea  crates/silkbar
 
 f6246b2ba9d3c3aa8354736e5a1f51f9b55972b078efa2008a9e3d0e259125b3  kernel/src/boot_display_state.rs
 
-abfb7838c643b388110db901a3b844bd7c22c3212625c59a4e2f06b8d807627a  kernel/src/boot_memory.rs
+2eafb5712282b41be43a904b0c7967b7514887430ebd120c8a3472975fc6ee0c  kernel/src/boot_memory.rs
 
 2fd25f89091106c70503869c40f52cfeb6662fab8ddfcd2c6202d2e04550fe69  kernel/src/boot_network.rs
 

@@ -235,37 +235,43 @@ pub const MAC_POWER_BYTES: usize = 40;
 /// No flags: neither POWER_SAVE_ENA (bit 0) nor POWER_MANAGEMENT_ENA (bit 1, 802.11
 /// power save with the rest of the command's timeouts) - the firmware stays awake (CAM).
 const POWER_FLAGS_AWAKE: u16 = 0;
+/// `POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK` (bit 1) with Linux's `IWL_MVM_DEFAULT_PS_*`
+/// 100 ms RX/TX data timeouts so firmware never dozes mid-frame or mid-TCP-ACK.
+const POWER_FLAGS_PM_ENA: u16 = 1 << 1;
+pub const DEFAULT_PS_DATA_TIMEOUT_US: u32 = 100_000;
 /// Linux's minimum keep-alive (`POWER_KEEP_ALIVE_PERIOD_SEC`).
 const KEEP_ALIVE_SECONDS: u32 = 25;
 
-/// MAC_PM_POWER_TABLE for our station in constantly-awake mode, as Linux sends it
-/// with power save disabled (`iwl_mvm_power_build_cmd` returns before setting any
-/// flag): only the keep-alive. Bit 1 (POWER_MANAGEMENT_ENA) turns 802.11 power save
-/// ON with this command's zero timeouts: the x17 then dozed after every frame, the
-/// AP buffered all unicast for it (ARP replies, TCP ACKs) while broadcasts still
-/// came, and every tether died 30 s in until a reboot.
-pub fn mac_power_awake(out: &mut [u8; MAC_POWER_BYTES], t: &Target) {
+fn mac_power_common(out: &mut [u8; MAC_POWER_BYTES], t: &Target, flags: u16, data_timeout_us: u32) {
     out.fill(0);
     put32(out, 0, MAC_ID);
-    out[4..6].copy_from_slice(&POWER_FLAGS_AWAKE.to_le_bytes());
+    out[4..6].copy_from_slice(&flags.to_le_bytes());
     // Three DTIM intervals in TU (1.024 ms), at least 25 s, in whole seconds.
     let dtim_ms = t.beacon_interval as u32 * t.dtim_period.max(1) as u32 * 1024 / 1000;
     let keep = (3 * dtim_ms).max(1000 * KEEP_ALIVE_SECONDS).div_ceil(1000);
     out[6..8].copy_from_slice(&(keep as u16).to_le_bytes());
+    if data_timeout_us != 0 {
+        put32(out, 16, data_timeout_us); // rx_data_timeout
+        put32(out, 20, data_timeout_us); // tx_data_timeout
+    }
+}
+
+/// MAC_PM_POWER_TABLE for initial association and active bursts (CAM, no dozing).
+pub fn mac_power_awake(out: &mut [u8; MAC_POWER_BYTES], t: &Target) {
+    mac_power_common(out, t, POWER_FLAGS_AWAKE, 0);
+}
+
+/// MAC_PM_POWER_TABLE for idle 802.11 Power Save with 100 ms RX/TX inactivity timeouts.
+pub fn mac_power_ps(out: &mut [u8; MAC_POWER_BYTES], t: &Target) {
+    mac_power_common(out, t, POWER_FLAGS_PM_ENA, DEFAULT_PS_DATA_TIMEOUT_US);
 }
 
 /// REPLY_BEACON_FILTERING_CMD (`iwl_beacon_filter_cmd`, API v4) bytes.
 pub const BEACON_FILTER_BYTES: usize = 15 * 4;
 
-/// Beacon filtering on, with Linux's defaults (`iwl_mvm_enable_beacon_filter`,
-/// `IWL_BF_CMD_CONFIG_DEFAULTS`): the firmware keeps watching the AP's beacons
-/// (missed-beacon notices still come) but passes one up only when its signal moves
-/// by 5 dB or more, or the TIM/DTIM content changes, instead of ~10 a second. Each
-/// passed beacon is an interrupt and a service turn on an idle link.
-/// `ba_enable_beacon_abort` stays 0: it only matters with power save, which we keep
-/// off (`mac_power_awake`). Linux sends this only for a station whose DTIM period
-/// is known; the caller checks that.
-pub fn beacon_filter_on(out: &mut [u8; BEACON_FILTER_BYTES]) {
+/// Beacon filtering on with Linux's defaults (`IWL_BF_CMD_CONFIG_DEFAULTS`) and
+/// selectable `ba_enable_beacon_abort` (`word 10`) for 802.11 PS vs CAM.
+pub fn beacon_filter_with(out: &mut [u8; BEACON_FILTER_BYTES], beacon_abort: bool) {
     out.fill(0);
     put32(out, 0, 5); // bf_energy_delta
     put32(out, 4, 1); // bf_roaming_energy_delta
@@ -277,7 +283,83 @@ pub fn beacon_filter_on(out: &mut [u8; BEACON_FILTER_BYTES]) {
     put32(out, 28, 0); // bf_debug_flag
     put32(out, 32, 0); // bf_escape_timer
     put32(out, 36, 6); // ba_escape_timer (IWL_BA_ESCAPE_TIMER_DEFAULT)
-    // ba_enable_beacon_abort = 0; absolute thresholds 0 (unused by Linux defaults).
+    put32(out, 40, beacon_abort as u32); // ba_enable_beacon_abort
+}
+
+/// Beacon filtering on (`ba_enable_beacon_abort = 0` for initial CAM association).
+pub fn beacon_filter_on(out: &mut [u8; BEACON_FILTER_BYTES]) {
+    beacon_filter_with(out, false);
+}
+
+/// Adaptive 802.11 Power Save policy:
+/// - Stays in CAM during association and DHCP/tether settle (`SETTLE_HOLD_MS`).
+/// - Enters PS (`MAC_PM_POWER_TABLE` PS + `ba_enable_beacon_abort = 1`) after `IDLE_WINDOW_MS`
+///   of quiet once DHCP/IP has settled.
+/// - Reverts immediately to CAM on any TX/RX burst (`>= BURST_FRAMES`) or missed beacon,
+///   holding off PS (`BURST_HOLD_MS` / `MISS_HOLD_MS`) so active traffic or tethers never stall.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdaptivePower {
+    pub ps_active: bool,
+    hold_until_ms: u64,
+    last_activity_ms: u64,
+    last_frames: u64,
+    last_missed: u32,
+}
+
+impl AdaptivePower {
+    pub const SETTLE_HOLD_MS: u64 = 3_000;
+    pub const IDLE_WINDOW_MS: u64 = 1_500;
+    pub const BURST_HOLD_MS: u64 = 4_000;
+    pub const MISS_HOLD_MS: u64 = 15_000;
+    pub const BURST_FRAMES: u64 = 4;
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn on_link_up(&mut self, now_ms: u64) {
+        *self = Self {
+            ps_active: false,
+            hold_until_ms: now_ms.saturating_add(Self::SETTLE_HOLD_MS),
+            last_activity_ms: now_ms,
+            last_frames: 0,
+            last_missed: 0,
+        };
+    }
+
+    pub fn poll(&mut self, now_ms: u64, dhcp_ready: bool, total_frames: u64, missed_beacons: u32) -> Option<bool> {
+        let delta = total_frames.saturating_sub(self.last_frames);
+        self.last_frames = total_frames;
+        if delta > 0 {
+            self.last_activity_ms = now_ms;
+        }
+        if missed_beacons > self.last_missed {
+            self.last_missed = missed_beacons;
+            self.hold_until_ms = self.hold_until_ms.max(now_ms.saturating_add(Self::MISS_HOLD_MS));
+            if self.ps_active {
+                self.ps_active = false;
+                return Some(false);
+            }
+        }
+        if delta >= Self::BURST_FRAMES {
+            self.hold_until_ms = self.hold_until_ms.max(now_ms.saturating_add(Self::BURST_HOLD_MS));
+            if self.ps_active {
+                self.ps_active = false;
+                return Some(false);
+            }
+        }
+        if !dhcp_ready {
+            return None;
+        }
+        if !self.ps_active
+            && now_ms >= self.hold_until_ms
+            && now_ms.saturating_sub(self.last_activity_ms) >= Self::IDLE_WINDOW_MS
+        {
+            self.ps_active = true;
+            return Some(true);
+        }
+        None
+    }
 }
 
 /// BINDING_CONTEXT_CMD v2: our MAC context on PHY context 0, on the same LMAC.

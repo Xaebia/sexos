@@ -470,16 +470,6 @@ impl Intel {
         self.refresh.map_or(60_000, |rf| rf.running.refresh_mhz())
     }
 
-    pub fn refresh_rates(&self, out: &mut [u32]) -> usize {
-        let Some(rf) = self.refresh else { return 0 };
-        let panel = unsafe { &*core::ptr::addr_of!(PANEL) };
-        let mut n = 0;
-        for t in panel.timings[..panel.count].iter().filter(|t| t.same_raster(&rf.running)) {
-            if n < out.len() { out[n] = t.refresh_mhz(); n += 1; }
-        }
-        n
-    }
-
     /// Switch the panel to the same-raster mode nearest `mhz` (0 = fastest).
     /// The pipe, link and picture stay up; on any sign of trouble the boot
     /// M/N and watermarks come back. Returns the refresh now running.

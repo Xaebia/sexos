@@ -187,6 +187,28 @@ impl Ring {
         self.queued + 1 < self.spec.ndesc - 1 && self.queued < pool
     }
 
+    /// Whether a `Kind::TxBare` ring has room for another descriptor.
+    pub fn can_push_bare(&self) -> bool {
+        matches!(self.spec.kind, Kind::TxBare) && self.queued + 1 < self.spec.ndesc - 1
+    }
+
+    /// Queues one frame made of `parts` into a caller-supplied DMA offset `buf_off`
+    /// on a `Kind::TxBare` ring; call `kick` after.
+    pub fn push_at(&mut self, dma: &mut impl Dma, buf_off: u64, parts: &[&[u8]]) -> Result<u16, Error> {
+        if !matches!(self.spec.kind, Kind::TxBare) { return Err(Error::Full); }
+        let len: usize = parts.iter().map(|p| p.len()).sum();
+        if len > RX_BUF_BYTES as usize { return Err(Error::TooLong(len)); }
+        if !self.can_push_bare() { return Err(Error::Full); }
+        let idx = self.head;
+        let mut at = buf_off;
+        for p in parts { dma.write(at, p); at += p.len() as u64; }
+        let ctrl = (len as u32) << r::DMA_CTL_SD_LEN0_SHIFT & r::DMA_CTL_SD_LEN0 | r::DMA_CTL_LAST_SEC0;
+        dma.write(self.desc_at(idx), &desc_words(ctrl, self.bus(buf_off), 0, 0));
+        self.head = (self.head + 1) % self.spec.ndesc;
+        self.queued += 1;
+        Ok(idx)
+    }
+
     /// Queues one frame made of `parts` (copied into the next pool buffer)
     /// as a single-segment descriptor; call `kick` after.
     pub fn push(&mut self, dma: &mut impl Dma, parts: &[&[u8]]) -> Result<u16, Error> {

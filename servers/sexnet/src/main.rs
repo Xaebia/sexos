@@ -31,6 +31,7 @@ mod source_denial;
 mod web;
 mod wifi;
 mod wifi_dev;
+mod wifi_mt76;
 mod wifi_rtw;
 mod hw_trace;
 mod irq_wait;
@@ -688,7 +689,7 @@ pub extern "C" fn _start() -> ! {
                             net_irq.gave_up=true;
                             sex_pdx::serial_record!("[sexnet.irq] armed=0 mode={} model={:?} reason=registers polling=1",lease.mode.name(),d.model());
                         }else{match sex_pdx::device::irq_unmask(sex_pdx::SLOT_NIC,0){
-                            Ok(())=>{net_irq.armed();sex_pdx::serial_record!("[sexnet.irq] armed=1 mode={} model={:?} quiet_ticks={} polling=0",lease.mode.name(),d.model(),irq_wait::QUIET_TICKS);},
+                            Ok(())=>{net_irq.armed_bits(lease.bits());sex_pdx::serial_record!("[sexnet.irq] armed=1 mode={} model={:?} quiet_ticks={} polling=0",lease.mode.name(),d.model(),irq_wait::QUIET_TICKS);},
                             Err(e)=>{d.disarm_interrupts();net_irq.gave_up=true;sex_pdx::serial_record!("[sexnet.irq] armed=0 mode={} unmask_error={:#x} polling=1",lease.mode.name(),e);},
                         }}
                     },

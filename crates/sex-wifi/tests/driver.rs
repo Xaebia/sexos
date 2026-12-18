@@ -2510,8 +2510,51 @@ fn block_ack_duplicates_do_not_end_a_session() {
 fn beacon_filter_uses_linux_defaults() {
     let mut c = [0u8; sex_wifi::join::BEACON_FILTER_BYTES];
     sex_wifi::join::beacon_filter_on(&mut c);
-    let w = |i: usize| u32::from_le_bytes(c[i * 4..i * 4 + 4].try_into().unwrap());
-    assert_eq!((w(0), w(1), w(2), w(3), w(4), w(5)), (5, 1, 72, 112, 1, 5));
-    assert_eq!((w(6), w(7), w(8), w(9), w(10)), (1, 0, 0, 6, 0));
-    assert!((11..15).all(|i| w(i) == 0));
+    let w = |buf: &[u8], i: usize| u32::from_le_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap());
+    assert_eq!((w(&c, 0), w(&c, 1), w(&c, 2), w(&c, 3), w(&c, 4), w(&c, 5)), (5, 1, 72, 112, 1, 5));
+    assert_eq!((w(&c, 6), w(&c, 7), w(&c, 8), w(&c, 9), w(&c, 10)), (1, 0, 0, 6, 0));
+    assert!((11..15).all(|i| w(&c, i) == 0));
+
+    sex_wifi::join::beacon_filter_with(&mut c, true);
+    assert_eq!(w(&c, 10), 1);
+}
+
+#[test]
+fn adaptive_power_settles_enters_ps_and_reverts_on_burst_or_missed_beacon() {
+    use sex_wifi::join::{mac_power_awake, mac_power_ps, AdaptivePower, DEFAULT_PS_DATA_TIMEOUT_US, MAC_POWER_BYTES};
+
+    let target = sex_wifi::join::Target {
+        bssid: [1; 6], channel: 36, beacon_interval: 100, dtim_period: 2,
+        basic_cck: 0, basic_ofdm: 0, rates: 0,
+        short_slot: false, short_preamble: false,
+        peer: sex_wifi::ax::Peer::default(), ours: sex_wifi::ax::Ours::default(),
+    };
+    let (mut awake, mut ps_cmd) = ([0u8; MAC_POWER_BYTES], [0u8; MAC_POWER_BYTES]);
+    mac_power_awake(&mut awake, &target);
+    mac_power_ps(&mut ps_cmd, &target);
+    assert_eq!(u16::from_le_bytes([awake[4], awake[5]]), 0);
+    assert_eq!(u16::from_le_bytes([ps_cmd[4], ps_cmd[5]]), 1 << 1);
+    assert_eq!(u32::from_le_bytes(ps_cmd[16..20].try_into().unwrap()), DEFAULT_PS_DATA_TIMEOUT_US);
+    assert_eq!(u32::from_le_bytes(ps_cmd[20..24].try_into().unwrap()), DEFAULT_PS_DATA_TIMEOUT_US);
+
+    let mut ap = AdaptivePower::default();
+    ap.on_link_up(1_000);
+    // Do not enter PS before DHCP is settled or before settle hold-off expires.
+    assert_eq!(ap.poll(5_000, false, 0, 0), None);
+    assert!(!ap.ps_active);
+    assert_eq!(ap.poll(3_500, true, 0, 0), None);
+    // Once settled and idle, enters PS.
+    assert_eq!(ap.poll(4_000, true, 0, 0), Some(true));
+    assert!(ap.ps_active);
+    // Traffic burst immediately reverts to CAM and holds off re-entry.
+    assert_eq!(ap.poll(4_100, true, AdaptivePower::BURST_FRAMES, 0), Some(false));
+    assert!(!ap.ps_active);
+    assert_eq!(ap.poll(6_000, true, AdaptivePower::BURST_FRAMES, 0), None);
+    // After burst hold + idle window, re-enters PS.
+    assert_eq!(ap.poll(8_500, true, AdaptivePower::BURST_FRAMES, 0), Some(true));
+    assert!(ap.ps_active);
+    // Missed beacon immediately reverts to CAM with longer hold-off.
+    assert_eq!(ap.poll(8_600, true, AdaptivePower::BURST_FRAMES, 1), Some(false));
+    assert!(!ap.ps_active);
+    assert_eq!(ap.poll(15_000, true, AdaptivePower::BURST_FRAMES, 1), None);
 }

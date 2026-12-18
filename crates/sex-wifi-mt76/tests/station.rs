@@ -131,3 +131,45 @@ fn data_txd_rxd_and_station_seam_lifecycle() {
     assert!(!seam.can_tx_data());
     assert_eq!(seam.phase, StationPhase::Idle);
 }
+
+#[test]
+fn tx_bare_ring_push_at_writes_descriptor_and_bounce_buffer() {
+    use sex_wifi_mt76::dma::{self, Dma, Rings};
+    use sex_wifi_mt76::Mmio;
+    struct Mem { buf: Vec<u8>, last_kick: u32 }
+    impl Dma for Mem {
+        fn write(&mut self, offset: u64, bytes: &[u8]) {
+            let off = offset as usize;
+            self.buf[off..off + bytes.len()].copy_from_slice(bytes);
+        }
+        fn read(&mut self, offset: u64, out: &mut [u8]) {
+            let off = offset as usize;
+            out.copy_from_slice(&self.buf[off..off + out.len()]);
+        }
+    }
+    impl Mmio for Mem {
+        fn read32(&mut self, _offset: u32) -> u32 { 0 }
+        fn write32(&mut self, offset: u32, value: u32) {
+            if offset % 16 == 8 { self.last_kick = value; }
+        }
+    }
+
+    let need = dma::region_bytes(Family::Mt7925);
+    let mut mem = Mem { buf: vec![0u8; need as usize + 4096], last_kick: 0 };
+    let bus_base = 0x1000_0000u64;
+    let mut rings = Rings::place(Family::Mt7925, bus_base, need + 4096).unwrap();
+    let tx = rings.get(dma::TX_DATA);
+    assert!(tx.can_push_bare());
+    let idx = tx.push_at(&mut mem, need, &[&[1u8; 32], &[0xaa; 64]]).unwrap();
+    assert_eq!(idx, 0);
+    assert_eq!(tx.queued, 1);
+    tx.kick(&mut mem);
+    assert_eq!(mem.last_kick, 1);
+    let d = &mem.buf[tx.desc as usize..tx.desc as usize + 16];
+    let buf0 = u32::from_le_bytes(d[0..4].try_into().unwrap());
+    let ctrl = u32::from_le_bytes(d[4..8].try_into().unwrap());
+    assert_eq!(buf0, (bus_base + need) as u32);
+    assert_eq!((ctrl >> 16) & 0x3fff, 96);
+    assert_eq!(&mem.buf[need as usize..need as usize + 32], &[1u8; 32]);
+    assert_eq!(&mem.buf[need as usize + 32..need as usize + 96], &[0xaa; 64]);
+}

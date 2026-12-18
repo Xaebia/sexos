@@ -705,6 +705,12 @@ impl PanelBacklight {
     fn sleep(&mut self, bar: &mut Bar) {
         if let PanelBacklight::Pwm(b) = self { b.sleep(bar); }
     }
+    fn update_caps(&mut self, caps: &Caps) {
+        match self {
+            PanelBacklight::Pwm(b) => { b.caps = *caps; b.lut = bl::Lut::new(caps); }
+            PanelBacklight::Aux(b) => { b.caps = *caps; b.lut = bl::Lut::new(caps); }
+        }
+    }
     fn wake(&mut self, bar: &mut Bar) -> Result<Applied, sex_gpu_amd::Error> {
         match self {
             PanelBacklight::Pwm(b) => b.wake(bar, bl::PENDING_TRIES),
@@ -736,6 +742,23 @@ fn backlight_receipt(bar: &mut Bar, asic: &Asic) {
         match ext { Some(e) if bl::aux_support(e) => "aux", Some(_) => "pwm", None => "unknown" });
 }
 
+static mut ATIF_CAPS: Option<Caps> = None;
+
+/// Stores ATIF backlight caps sent by `sexacpi` and updates any active panel backlight.
+pub fn apply_atif_caps(words: [u64; 2]) {
+    let Some(caps) = Caps::unpack_summary(words) else {
+        sex_pdx::serial_record!("[display.amd.backlight.atif] valid=0");
+        return;
+    };
+    unsafe { *core::ptr::addr_of_mut!(ATIF_CAPS) = Some(caps); }
+    if let Some(amd) = unsafe { (*core::ptr::addr_of_mut!(crate::AMD)).as_mut() } {
+        if let Some(b) = amd.backlight.as_mut() { b.update_caps(&caps); }
+    }
+    let (min, max) = caps.range();
+    sex_pdx::serial_record!("[display.amd.backlight.atif] ac={} dc={} range={}..{} points={}",
+        caps.ac_level, caps.dc_level, min, max, caps.data_points);
+}
+
 /// At takeover (amdgpu's `init_hw` time): PWM backlight or eDP DPCD AUX backlight
 /// (OLED panels with `DP_SOURCE_SINK_CAP` bit 4).
 fn backlight_take(bar: &mut Bar, asic: &Asic) -> Option<PanelBacklight> {
@@ -744,7 +767,7 @@ fn backlight_take(bar: &mut Bar, asic: &Asic) -> Option<PanelBacklight> {
         sex_pdx::serial_record!("[display.amd.backlight.init] pwrseq={} refused=sink_caps_unread", PWRSEQ);
         return None;
     };
-    let caps = Caps::resolve(None);
+    let caps = Caps::resolve(unsafe { *core::ptr::addr_of!(ATIF_CAPS) });
     if bl::aux_support(ext) {
         return match AuxBacklight::init(&mut BarAux(bar, 0), caps) {
             Ok(b) => {

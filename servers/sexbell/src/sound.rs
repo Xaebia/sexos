@@ -1036,6 +1036,21 @@ fn pair_turn(p: &mut PairCard) -> bool {
 /// The ACP lease, when BOOT gave one (`sex_hwdb::manifest::BELL`, revision 0x70 only).
 /// None, and nothing logged, without it; a lease that does not come up is logged
 /// with the step it stopped at and Bell carries on with any other card.
+static mut ACP_DISCO: Option<sex_acp::sdw::DiscoProps> = None;
+
+/// Stores ACPI SoundWire DisCo properties (`sexacpi -> sexbell`) and applies them to any live ACP card.
+pub fn set_acp_disco(word: u64) {
+    let disco = sex_acp::sdw::DiscoProps::decode(word);
+    unsafe { *core::ptr::addr_of_mut!(ACP_DISCO) = Some(disco); }
+    if let Some(p) = player() {
+        if let Some(a) = p.card.acp() { a.set_disco(disco); }
+    }
+    if let Some(a) = parked().and_then(|c| c.acp()) { a.set_disco(disco); }
+    sex_pdx::serial_record!("[bell.acp.disco] power_mode={} wake={} mode1={} simple={} max_hz={}",
+        disco.power_mode.mask(), disco.wake_en as u8, disco.clock_stop_mode1 as u8,
+        disco.clock_stop_simple as u8, disco.max_clock_hz);
+}
+
 fn open_acp() -> Option<AcpCard> {
     use sex_pdx::amd_acp as a;
     let info = sex_pdx::memory_region_info(a::SLOT).ok()?;
@@ -1058,7 +1073,8 @@ fn open_acp() -> Option<AcpCard> {
     let regs = AcpRegs { base: view.virtual_address as usize, len: view.length as usize };
     let pool = AcpPool { va: dma.virtual_address as usize, pa, len: dma.length as usize };
     let lease = sex_pdx::device::at_slot(a::SLOT).filter(|l| l.vectors > 0);
-    match crate::acp::Card::open_with_irq(regs, pool, 0x70, lease.is_some(), sex_acp::sdw::DiscoProps::default()) {
+    let disco = unsafe { (*core::ptr::addr_of!(ACP_DISCO)).unwrap_or_default() };
+    match crate::acp::Card::open_with_irq(regs, pool, 0x70, lease.is_some(), disco) {
         Ok(mut card) => {
             let irq_on = match lease {
                 Some(l) => match sex_pdx::device::irq_unmask(a::SLOT, 0) {

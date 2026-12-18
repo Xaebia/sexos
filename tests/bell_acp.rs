@@ -916,6 +916,14 @@ fn irq_and_disco_props_govern_card_lifecycle() {
     assert_eq!(hw.borrow().get(sdw::DEVICE_STATE) >> (acp::LINK * 2) & 3, sdw::DEVICE_STATE_D0);
     assert_eq!(hw.borrow().get(mgr() + sdw::CLK_RESUME_CTRL), 0);
 
+    // Updating DisCo properties (e.g. received later from sexacpi) updates Card state.
+    let mut updated_disco = sdw::DiscoProps::default();
+    assert!(updated_disco.apply("amd-sdw-power-mode", 2));
+    assert!(updated_disco.apply("amd-sdw-wakeup-enable", 0));
+    assert!(updated_disco.apply("mipi-sdw-max-clock-frequency", 12_000_000));
+    card.set_disco(updated_disco);
+    assert_eq!(card.disco(), updated_disco);
+
     // Falling back to poll mode masks host interrupts cleanly.
     card.poll_instead();
     assert!(!card.interrupts());

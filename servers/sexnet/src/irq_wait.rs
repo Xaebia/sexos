@@ -36,8 +36,6 @@ pub enum Verdict { Keep, Silent }
 
 impl NetIrq {
     pub fn may_arm(&self) -> bool { !self.armed && !self.gave_up }
-    #[allow(dead_code)]
-    pub fn armed(&mut self) { self.armed_bits(u64::MAX); }
     pub fn armed_bits(&mut self, bits: u64) { self.armed = true; self.bits = bits; self.timed_out = false; }
     /// The service's interrupt bits were taken; true when the card's causes must be
     /// acknowledged before the ring is drained.

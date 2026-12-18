@@ -11,9 +11,10 @@ fn mediatek_wifi_cards_are_named_and_advised() {
                           (0x0b48, 0x7922, "MediaTek MT7922 Wi-Fi 6E"), (0x14c3, 0x7925, "MediaTek MT7925 Wi-Fi 7")] {
         let dev = describe(wifi(v, d));
         assert_eq!((dev.model, dev.service, dev.support), (model, Service::Net, Support::InProgress));
-        assert!(advice(wifi(v, d)).unwrap().contains("MediaTek Wi-Fi driver"));
+        assert!(advice(wifi(v, d)).unwrap().contains("MediaTek Wi-Fi driver is new"));
     }
     assert_eq!(describe(wifi(0x14c3, 0x7927)).support, Support::Planned);
+    assert!(advice(wifi(0x14c3, 0x7927)).unwrap().contains("planned, not written"));
     // The Realtek in the TUF A14 keeps its own advice.
     assert!(advice(wifi(0x10ec, 0xc852)).unwrap().contains("RTL8852CE"));
 }

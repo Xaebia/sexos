@@ -135,6 +135,11 @@ pub struct Wifi {
     why: Why,
     /// True when MSI-X interrupt registers (`0x2800..`) are armed rather than legacy/MSI `CSR_INT`.
     irq_msix: bool,
+    /// Target association parameters kept for adaptive power-save updates.
+    joined_target: Option<join::Target>,
+    ps: join::AdaptivePower,
+    ps_cmd_pending: Option<bool>,
+    ps_bf_pending: Option<bool>,
 }
 
 /// The newest failure's text, cut at `ws::WHY_BYTES`.
@@ -370,7 +375,8 @@ impl Wifi {
         sex_pdx::serial_record!("[wifi.prepared] pool={} used={} rx_pages={} bus={:#x}",
             dma.length, bringup.layout.end, context::RX_BUFFERS, bus);
         Some(Wifi { mmio, trace_next: false, device: identity.product, sub_device, pool, bringup, last: csr::Step::Ready, file, pnvm, hw_rev, rf_id, init: None, last_init: None, scan: None, scans: 0, enabled: true, join: None, joined_ssid: [0; 32], joined_ssid_len: 0, joined_bss: None, joined_rssi: 0, joined_channel: 0, joined_security: 0, dhcp_ip: None, assoc: None, rsna: None, password: [0; ws::PASSWORD_MAX], password_len: 0, link: None, rx: RxQueue::EMPTY, finished: false,
-            saved: None, restart_at: None, want_join: false, attempts: 0, restarts: 0, settle_until: 0, why: Why::NONE, irq_msix: false })
+            saved: None, restart_at: None, want_join: false, attempts: 0, restarts: 0, settle_until: 0, why: Why::NONE, irq_msix: false,
+            joined_target: None, ps: join::AdaptivePower::default(), ps_cmd_pending: None, ps_bf_pending: None })
     }
 
     /// True while the chip is busy (starting, scanning, joining) or recovering.
@@ -527,6 +533,7 @@ impl Wifi {
         let stopped = csr::stop(&mut self.mmio);
         self.init = None; self.last_init = None; self.scan = None; self.join = None; self.assoc = None; self.rsna = None;
         self.link = None; self.rx = RxQueue::EMPTY; self.joined_bss = None; self.dhcp_ip = None;
+        self.joined_target = None; self.ps.reset(); self.ps_cmd_pending = None; self.ps_bf_pending = None;
         self.password = [0; ws::PASSWORD_MAX];
         self.password_len = 0;
         self.restarts = self.restarts.wrapping_add(1);
@@ -594,6 +601,10 @@ impl Wifi {
         }
         self.link = None;
         self.dhcp_ip = None;
+        self.joined_target = None;
+        self.ps.reset();
+        self.ps_cmd_pending = None;
+        self.ps_bf_pending = None;
         self.attempts = 0;
         self.retry(now_ticks);
     }
@@ -635,6 +646,7 @@ impl Wifi {
             self.init = None; self.last_init = None; self.scan = None;
             self.join = None; self.assoc = None; self.rsna = None;
             self.link = None; self.rx = RxQueue::EMPTY; self.joined_bss = None;
+            self.joined_target = None; self.ps.reset(); self.ps_cmd_pending = None; self.ps_bf_pending = None;
             self.joined_ssid = [0; 32]; self.joined_ssid_len = 0;
             self.joined_rssi = 0; self.joined_channel = 0; self.joined_security = 0;
             self.dhcp_ip = None;
@@ -668,6 +680,7 @@ impl Wifi {
             sex_pdx::serial_record!("[wifi.joined] ssid=\"{}\" bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} channel={} phy={} rlc={} queue={} ticks={}",
                 ssid, t.bssid[0], t.bssid[1], t.bssid[2], t.bssid[3], t.bssid[4], t.bssid[5], t.channel,
                 j.versions.phy, j.versions.rlc, j.versions.scd_queue, now_ticks);
+            self.joined_target = Some(t);
             if let Some(bss) = self.joined_bss {
                 let (mac, family) = (i.mac, self.bringup.boot.chip.family);
                 let (versions, rx_antennas) = (j.versions, i.valid_rx_antennas());
@@ -802,6 +815,7 @@ impl Wifi {
             let (version, command) = (self.tlc_version(), self.block_ack_command());
             self.link = self.rsna.take().map(|r| r.into_link().with_rate_control(version).with_block_ack(command));
             self.attempts = 0;
+            self.ps.on_link_up(now_ticks);
             sex_pdx::serial_record!("[wifi.link.up] security=WPA2 rate={:#x}", wlink::DATA_RATE);
         } else {
             use csr::Registers;
@@ -1074,6 +1088,7 @@ impl Wifi {
             *q = RxQueue::EMPTY;
             return false;
         }
+        let (sent_total, recv_total, missed_beacons) = (l.sent, l.received, l.missed_beacons);
         if (l.tx_ok, l.tx_failed) != answered {
             let n = l.tx_ok + l.tx_failed;
             if n <= 16 || n.is_power_of_two() || l.tx_failed != answered.1 && l.tx_failed <= 16 {
@@ -1102,6 +1117,7 @@ impl Wifi {
         if l.received != before.0 && (l.received <= 16 || l.received.is_power_of_two()) {
             sex_pdx::serial_record!("[wifi.link.rx] frames={} dropped={} last_drop={:?} overflow={}", l.received, l.dropped, l.last_drop, q.overflow);
         }
+        let _ = (sent_total, recv_total, missed_beacons);
         let mut took = false;
         while q.count > 0 {
             let at = q.head;
@@ -1112,7 +1128,35 @@ impl Wifi {
             q.count -= 1;
             took = true;
         }
+        self.maybe_update_ps(now_ticks, sent_total + recv_total, missed_beacons);
         took
+    }
+
+    fn maybe_update_ps(&mut self, now_ticks: u64, total_frames: u64, missed_beacons: u32) {
+        if let Some(enable_ps) = self.ps.poll(now_ticks, self.dhcp_ip.is_some(), total_frames, missed_beacons) {
+            self.ps_cmd_pending = Some(enable_ps);
+            self.ps_bf_pending = Some(enable_ps);
+        }
+        let (Some(i), Some(t)) = (self.init.as_mut(), self.joined_target) else { return };
+        if i.cmdq.pending.is_some() { return; }
+        if let Some(enable_ps) = self.ps_cmd_pending {
+            let mut c = [0u8; join::MAC_POWER_BYTES];
+            if enable_ps { join::mac_power_ps(&mut c, &t); } else { join::mac_power_awake(&mut c, &t); }
+            if i.cmdq.send(&mut self.pool, &mut self.mmio, &self.bringup.layout, self.bringup.base,
+                hcmd::LONG_GROUP, hcmd::MAC_PM_POWER_TABLE, 0, &c).is_ok()
+            {
+                self.ps_cmd_pending = None;
+                sex_pdx::serial_record!("[wifi.power] ps={} ticks={} missed={}", enable_ps as u8, now_ticks, missed_beacons);
+            }
+        } else if let Some(enable_ps) = self.ps_bf_pending {
+            if t.dtim_period != 0 {
+                let mut c = [0u8; join::BEACON_FILTER_BYTES];
+                join::beacon_filter_with(&mut c, enable_ps);
+                let _ = i.cmdq.send(&mut self.pool, &mut self.mmio, &self.bringup.layout, self.bringup.base,
+                    hcmd::LEGACY_GROUP, hcmd::REPLY_BEACON_FILTERING_CMD, 0, &c);
+            }
+            self.ps_bf_pending = None;
+        }
     }
 
     /// Whether network `index` of the last scan is secured and no passphrase was given.

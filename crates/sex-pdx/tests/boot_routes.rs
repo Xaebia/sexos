@@ -4,7 +4,7 @@
 use sex_pdx::boot_routes::*;
 use sex_pdx::boot_routes::Svc::*;
 
-const FULL: Ids = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+const FULL: Ids = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 50];
 
 fn log(routes: &[Route], ids: &Ids) -> Vec<String> {
     let mut lines = Vec::new();

@@ -32,3 +32,9 @@ pub const DMA_REGION_ID: u32 = 0x4304;
 /// largest SoundWire buffer, `SDW_PLAYBACK_MAX_NUM_PERIODS * SDW_PLAYBACK_MAX_PERIOD_SIZE`),
 /// rounded up to 256 KiB.
 pub const DMA_BYTES: u64 = 256 * 1024;
+/// Slot in `sexacpi` holding the domain capability to Bell for SoundWire DisCo props.
+pub const ACPI_ROUTE_SLOT: u64 = 205;
+/// `sexacpi -> sexbell`: encoded [`sex_acp::sdw::DiscoProps`] word in `arg0`.
+pub const OP_SDW_DISCO: u64 = 0x50F5;
+/// `sexacpi -> sexdisplay`: packed ATIF backlight summary `[arg0, arg1]` (`Caps::pack_summary`).
+pub const OP_ATIF_CAPS: u64 = 0x50F7;

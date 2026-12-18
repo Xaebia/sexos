@@ -258,6 +258,10 @@ impl<M: Mmio + Clone, D: Dma> Card<M, D> {
         any
     }
     pub fn take_alert(&mut self) -> bool { core::mem::take(&mut self.sdw_alert) }
+    pub fn set_disco(&mut self, disco: sdw::DiscoProps) {
+        self.disco = disco;
+        if disco.max_clock_hz != 0 { self.link.max_clock_hz = disco.max_clock_hz; }
+    }
     pub fn disco(&self) -> sdw::DiscoProps { self.disco }
 
     /// Waits for the codec to attach as device 0 on a running bus, numbers it, checks

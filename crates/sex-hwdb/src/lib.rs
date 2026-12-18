@@ -319,7 +319,11 @@ pub fn advice(id: Id) -> Option<&'static str> {
         (0x03, _) if id.vendor == 0x10de => Some("NVIDIA GPU has no native driver yet: the picture comes from the firmware framebuffer. On a laptop, Hybrid mode lets the Intel GPU drive the panel"),
         (0x02, 0x80) if id.vendor == 0x8086 => Some("Intel Wi-Fi driver is new and untried on this machine: join with Spindle `wifi join N PASSWORD`; if it fails, use Ethernet and save `hw` output"),
         (0x02, 0x80) if id.vendor == 0x10ec && id.device == 0xc852 => Some("Realtek RTL8852CE Wi-Fi driver is new and untried on this machine: join with Spindle `wifi join N PASSWORD`; if it fails, use Ethernet and save `hw` output"),
-        (0x02, 0x80) if id.vendor == 0x14c3 || (id.vendor == 0x0b48 && id.device == 0x7922) => Some("MediaTek Wi-Fi driver brings the card up to running firmware but cannot join networks yet: use a USB Ethernet adapter or USB tether"),
+        (0x02, 0x80) if matches!((id.vendor, id.device),
+            (0x14c3, 0x7961 | 0x0608 | 0x7922 | 0x0616 | 0x7920 | 0x7925 | 0x0717) | (0x0b48, 0x7922)) =>
+            Some("MediaTek Wi-Fi driver is new and untried on this machine: join with Spindle `wifi join N PASSWORD`; if it fails, use Ethernet and save `hw` output"),
+        (0x02, 0x80) if id.vendor == 0x14c3 =>
+            Some("MediaTek Wi-Fi driver for this chip is planned, not written: use a USB Ethernet adapter or USB tether"),
         (0x02, 0x80) => Some("no Wi-Fi driver for this maker yet: use Ethernet"),
         _ => None,
     }

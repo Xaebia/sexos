@@ -5552,6 +5552,10 @@ pub extern "C" fn _start() -> ! {
                 let _ = amd::device_sleep(msg.arg0 == 1);
                 continue;
             }
+            if msg.type_id == sex_pdx::amd_acp::OP_ATIF_CAPS && msg.caller_pd == sex_pdx::power::ACPI_SERVICE_PD {
+                amd::apply_atif_caps([msg.arg0, msg.arg1]);
+                continue;
+            }
             unsafe {
                 DISPLAY_LAST_OP=msg.type_id;DISPLAY_LAST_CALLER=msg.caller_pd;
                 REPAINT_DRAINED=drained;

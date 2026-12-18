@@ -21,6 +21,14 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'servers/sexnet/src/main.rs', '8736223a7623d33ecc9efae2e4aa4971b817f2fa6845b40940abf37ad77f57e1'),  # Use armed_bits(lease.bits()) on net_irq and mod wifi_mt76 dispatch; wait shape safe, 2026-12-18
+
+    ('acpi', '9fa4f06e62ff3ccda1c3e804a3120584016993acd5434de939e52d331776164a', '45f445f56463a17f7698f94984c84164b2c6a1de47e1020ba473955908b2c377'),  # Call send_platform_caps on boot in servers/sexacpi/src/main.rs to forward ATIF caps and SoundWire DisCo props; wait loop unchanged, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', 'd194ef896d1af9f86743a30ee9bb358d5dd3822f7df8d4ff961f0e9d26da4f3e'),  # Add mod wifi_mt76 dispatch alongside wifi_rtw and wire irq_wait idle sleep; wait shape safe, 2026-12-18
+
+    ('timed', 'kernel/src/init.rs', 'fn-v1:f4d2c7e125f1956723a70465aa6d8fba0649508f54ae51dcc7243272d924495b'),  # Add sexacpi_id to boot_routes::EARLY Ids array for sealed Acpi->Display/Bell routes; wait shape unchanged, 2026-12-18
+
     ('timed', 'servers/sexnet/src/main.rs', '643322e604d6eadb9fec451b5224ef09d4a7e5e7a6897c077d4c8ad1e9626020'),  # PR 1324 + PR 1412 + PR 1463: Wi-Fi MSI-X irq_wait 64 ms idle sleep (when armed) and RTL8852CE dispatch; receive loop two-tick wait unchanged, 2026-12-18
 
     ('timed', 'apps/spindle/src/main.rs', '3c08ea7cf684d33c2ac0e76135e13070cfb75e5fb6ec4cae0ce3d6a476cf5bdf'),  # PR 1196: 5 GHz selection + hidden 5 GHz rescan wiring; sys_wait_self_ticks main loop wait unchanged, 2026-12-18
