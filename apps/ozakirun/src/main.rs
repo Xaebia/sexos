@@ -28,8 +28,10 @@ const PAGES: u64 = 16;
 const BYTES: u64 = PAGES * 4096;
 // Layout of the 64 KiB loan, as offsets from BIND_VA.
 const PUSH1_AT: u64 = 0x0000; // pass 1 push (small)
-const PROGRAM1_AT: u64 = 0x2000; // code, written by the CPU (up to 12 KiB)
-const ROOT1_AT: u64 = 0x5000;
+const PROGRAM1_AT: u64 = 0x2000; // code, written by the CPU (up to 4 KiB)
+// Root tables are sex_bobbin::abi::ROOT_SIZE (0x280) bytes: 0x400 apart. (At 0x100
+// apart, pass 2's root overwrote pass 1's: an MMU fault on x17 v510.)
+const ROOT1_AT: u64 = 0x4000;
 const QMD1_AT: u64 = 0x5400;
 const FENCE1_AT: u64 = 0x5800;
 const A_AT: u64 = 0x6000;
@@ -37,7 +39,7 @@ const B_AT: u64 = 0x7000;
 const C_AT: u64 = 0x8000; // 1024 words + 1024 untouched
 // The tensor-core pass: its code, root, QMD, and the slice as packed bytes.
 const PROGRAM2_AT: u64 = 0x3000;
-const ROOT2_AT: u64 = 0x5100;
+const ROOT2_AT: u64 = 0x4400;
 const QMD2_AT: u64 = 0x5500;
 const A2_AT: u64 = 0xa000; // 32 x 32 bytes, row-major
 const B2_AT: u64 = 0xa400; // 32 x 32 bytes, column-major
@@ -46,6 +48,9 @@ const C2_AT: u64 = 0xa800; // 32 x 32 i32
 /// per-TPC size is 0 and the GPU never reads it; it is still mapped loan memory.
 const LOCAL_AT: u64 = 0xc000;
 const LOCAL_BYTES: u64 = 0x4000;
+const _: () = assert!(ROOT1_AT + sex_bobbin::abi::ROOT_SIZE as u64 <= ROOT2_AT);
+const _: () = assert!(ROOT2_AT + sex_bobbin::abi::ROOT_SIZE as u64 <= QMD1_AT);
+const _: () = assert!(QMD1_AT + 256 <= QMD2_AT && QMD2_AT + 256 <= FENCE1_AT);
 /// Matrix sizes: one 32 x 32 residue slice is 1024 words = one 4 KiB buffer.
 const M: usize = 32;
 const K: usize = 32;

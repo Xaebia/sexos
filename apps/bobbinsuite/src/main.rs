@@ -35,11 +35,11 @@ const DATA_END: u64 = 0xc000;
 const FENCE_BASE: u32 = 0xb0b5_0000;
 /// Local-memory window base. Bobbin kernels never spill (no local memory), so the
 /// per-TPC size is 0 and the GPU never reads it; it is still mapped loan memory.
-/// NVK's local-memory (spill) area: its own 4 MiB loan, bound in the lane's dynamic
+/// NVK's local-memory (spill) area: its own 16 MiB loan (one MemPin), bound in the lane's dynamic
 /// range (the lanes service binds anywhere in 0x1_2000_0000..2^38). Enough for
-/// `qmd::local_per_tpc(bytes) * LOCAL_TPCS` up to 64 bytes per lane.
+/// `qmd::local_per_tpc(bytes) * LOCAL_TPCS` up to 224 bytes per lane.
 const LOCAL_AREA_VA: u64 = 0x1_2000_0000;
-const LOCAL_AREA_PAGES: u64 = 1024;
+const LOCAL_AREA_PAGES: u64 = 4096;
 const LOCAL_AREA_BYTES: u64 = LOCAL_AREA_PAGES * 4096;
 /// TPCs the area is sized for: the RTX 3070 Laptop has 20 (device facts); 24 leaves margin
 /// for floorswept parts that number TPCs past the enabled count.
