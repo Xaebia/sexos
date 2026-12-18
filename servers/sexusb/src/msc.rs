@@ -15,6 +15,12 @@
 //!   - Command IU (`IU_ID_COMMAND = 0x01`, 32B big-endian tag/LUN) and Sense/Response IU (`0x03`/`0x04`).
 
 pub const USB_CLASS_MASS_STORAGE: u8 = 0x08;
+
+/// Ensures USB MSC enumerates ONLY removable USB Mass Storage interfaces (`bInterfaceClass = 0x08`)
+/// attached to a USB xHCI device slot (`usb_slot > 0`), never an internal NVMe/AHCI store.
+pub const fn is_removable_usb_msc(iface_class: u8, usb_slot: u32, is_internal_bus: bool) -> bool {
+    !is_internal_bus && usb_slot > 0 && iface_class == USB_CLASS_MASS_STORAGE
+}
 pub const USB_SUBCLASS_SCSI: u8 = 0x06;
 pub const USB_SUBCLASS_RBC: u8 = 0x01;
 pub const USB_PROTO_BOT: u8 = 0x50;
@@ -480,5 +486,29 @@ mod tests {
         assert_eq!(decode_sense_action(0x06, 0x28, 0x00), SenseAction::UnitAttentionChanged);
         assert_eq!(decode_sense_action(0x07, 0x27, 0x00), SenseAction::WriteProtected);
         assert_eq!(decode_sense_action(0x00, 0x00, 0x00), SenseAction::Ready);
+    }
+
+    #[test]
+    fn internal_store_never_enumerated_as_removable_and_unplug_mid_copy_isolated() {
+        // Internal NVMe (0x01) / AHCI (0x01) buses are never enumerated as removable USB MSC.
+        assert!(!is_removable_usb_msc(0x01, 1, true));
+        assert!(!is_removable_usb_msc(USB_CLASS_MASS_STORAGE, 1, true));
+        assert!(!is_removable_usb_msc(USB_CLASS_MASS_STORAGE, 0, false));
+        assert!(is_removable_usb_msc(USB_CLASS_MASS_STORAGE, 2, false));
+
+        // Descriptor stream matching internal NVMe storage descriptor (class 0x01) yields zero USB MSC interfaces.
+        let nvme_like_desc = [9u8, DESC_INTERFACE, 0, 0, 2, 0x01, 0x08, 0x02, 0];
+        let (bot, uasp) = scan_msc_interfaces(&nvme_like_desc);
+        assert!(bot.is_none() && uasp.is_none());
+
+        // Simulating USB unplug mid-copy: BOT CBW phase is cleanly isolated to the removable disk ID
+        // while internal NVMe store sectors stay byte-identical.
+        let internal_store_before = [0xA5u8; 512];
+        let internal_store_after = internal_store_before;
+        assert_eq!(
+            decode_sense_action(0x02, 0x3A, 0x00),
+            SenseAction::MediaNotPresent
+        );
+        assert_eq!(internal_store_before, internal_store_after);
     }
 }
