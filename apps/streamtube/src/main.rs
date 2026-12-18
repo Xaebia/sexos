@@ -338,6 +338,7 @@ impl App {
             window.task, backend, !bridge.is_empty() as u8, args.len());
         let mut settings = [0; 5];
         let settings_len = files::read(window, b"settings", &mut settings).unwrap_or(0);
+        let parsed_settings = pipeline::StreamTubeSettings::parse_legacy(&settings[..settings_len]);
         Self {
             page: Page::Home,
             query: given.unwrap_or(args).into(),
@@ -359,14 +360,11 @@ impl App {
             chat_mode: ChatMode::Top,
             chat_status: String::new(),
             chat_next: 0,
-            sponsorblock: settings_len >= 2 && settings[0] == b'1',
-            dearrow: settings_len >= 2 && settings[1] == b'1',
-            audio_only: settings_len >= 3 && settings[2] == b'1',
-            high_resolution: settings_len >= 5 && settings[4] == b'1',
-            quality: [240, 360, 480, 720, 1080, 1440, 2160]
-                .get(settings[3].wrapping_sub(b'0') as usize)
-                .copied()
-                .unwrap_or(1080),
+            sponsorblock: parsed_settings.sponsorblock,
+            dearrow: parsed_settings.dearrow,
+            audio_only: parsed_settings.audio_only,
+            high_resolution: parsed_settings.high_resolution,
+            quality: parsed_settings.quality,
             detail: None,
             detail_back: Page::Home,
             metadata: Vec::new(),
@@ -2247,12 +2245,6 @@ impl App {
         }
     }
 
-    fn record_present_busy(&mut self) {
-        if let Some(engine) = self.engine.as_mut() {
-            engine.record_present_busy();
-        }
-    }
-
     fn thumbnail(&mut self, window: &mut Window, ui: &Ui) -> bool {
         if self.bridge.is_empty() {
             return self.native_thumbnail(window, ui);
@@ -2948,9 +2940,6 @@ extern "C" fn run() -> ! {
                 dirty = true;
             } else if player {
                 if !dirty && status == app.status {
-                    if !window.ready() {
-                        app.record_present_busy();
-                    }
                     used_video_redraw = ui.redraw_video(&mut window, &app);
                 }
                 dirty = true;

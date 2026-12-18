@@ -42,7 +42,7 @@ use sex_app::{files, Event, Window};
 use sex_episodes::segments::{from_chapters, skip_at, Chapter, Segment, UpNext, UpNextCard};
 use qupid_player::hud::draw_text as draw_noir_text_u16;
 use sex_media::audio_dsp::{AudioDspConfig, EqPreset};
-use sex_media::{Decoder, Player, Source, Step};
+use sex_media::{Decoder, Player, PresentAction, Source, Step};
 use sex_pdx::pixel_region::{MAX_H, MAX_W};
 
 /// The file, read through Files a piece at a time, so its size is not limited by
@@ -741,20 +741,19 @@ fn keys(window: &mut Window, player: &mut Player, ui: &mut Ui) -> Option<Outcome
 }
 
 /// Pictures per second as shown, and how many were dropped, logged every few seconds
-/// while playing (`[qupid.fps]`) and once at the end (`[qupid.fps.total]`). `late` were
-/// skipped to catch up with the clock, `busy` while Display still read the last one.
-struct Rate { since: u64, drawn_at: u64, shown: u32, late: u32, busy: u32, work_ms: u64, work_max: u64, total: (u32, u32, u32) }
+/// while playing (`[qupid.fps]` + `[media.4k60]`) and once at the end (`[qupid.fps.total]`).
+/// Present pacing & late/busy accounting are driven by `sex_media` / `sex_scanout_pacing`.
+struct Rate { since: u64, shown: u32, late: u32, busy: u32, work_ms: u64, work_max: u64, total: (u32, u32, u32) }
 
 const RATE_EVERY_MS: u64 = 5000;
-const SKIP_AT_MOST_MS: u64 = 100;
 
 impl Rate {
-    fn new() -> Rate { Rate { since: sex_pdx::get_ticks(), drawn_at: 0, shown: 0, late: 0, busy: 0, work_ms: 0, work_max: 0, total: (0, 0, 0) } }
+    fn new() -> Rate { Rate { since: sex_pdx::get_ticks(), shown: 0, late: 0, busy: 0, work_ms: 0, work_max: 0, total: (0, 0, 0) } }
     fn work(&mut self, ms: u64) { self.work_ms += ms; self.work_max = self.work_max.max(ms); }
     /// Starts a new period (after a report or a pause), keeping the totals.
     fn restart(&mut self) {
         let total = (self.total.0 + self.shown, self.total.1 + self.late, self.total.2 + self.busy);
-        *self = Rate { total, drawn_at: self.drawn_at, ..Rate::new() };
+        *self = Rate { total, ..Rate::new() };
     }
     fn tick(&mut self, player: &mut Player, num: u32, den: u32) {
         if sex_pdx::get_ticks() - self.since >= RATE_EVERY_MS && !player.paused() {
@@ -772,6 +771,7 @@ impl Rate {
                 self.shown as u64 * 100_000 / ms, num as u64 * 100 / den.max(1) as u64, self.shown, self.late, self.busy, ms,
                 self.work_ms, self.work_max, late_ms, at_ms
             );
+            player.emit_4k60_telemetry("qupid");
         }
         if last {
             sex_pdx::serial_record!("[qupid.fps.total] shown={} dropped_late={} dropped_busy={}",
@@ -809,6 +809,7 @@ fn play(window: &mut Window, src: Box<dyn Source>, ui: &mut Ui, start_ms: u64, p
     }
     let mut player = Player::new(dec, w, h, true, false);
     player.set_drop_late(true);
+    player.set_panel_refresh_hz(window.panel_refresh_hz());
     if ui.muted { player.set_muted(true); }
     player.set_sound_effects(ui.effects);
     if info.sample_rate > 0 && !player.has_sound() {
@@ -867,18 +868,16 @@ fn play(window: &mut Window, src: Box<dyn Source>, ui: &mut Ui, start_ms: u64, p
         rate.work(sex_pdx::get_ticks() - before_step);
         match step {
             Step::Picture { n, at_ms } => {
-                // A newer picture is already due: this one is late, so skip drawing it
-                // and catch up rather than show a burst of stale pictures (a player
-                // that never catches up still draws one in every SKIP_AT_MOST_MS).
-                // Display still reads the other page: drop this picture rather than
-                // hold up decoding and sound until it is done.
-                let now = sex_pdx::get_ticks();
-                if player.behind() && now - rate.drawn_at < SKIP_AT_MOST_MS { rate.late += 1; }
-                else if window.ready() {
-                    present(window, &mut player, ui, at_ms);
-                    rate.shown += 1;
-                    rate.drawn_at = now;
-                } else { rate.busy += 1; }
+                // Unified sex-media / sex-scanout-pacing present gate (shared with
+                // qupid-player, Stream Tube, and Kaleidoscope).
+                match player.evaluate_present(window.ready()) {
+                    PresentAction::Present => {
+                        present(window, &mut player, ui, at_ms);
+                        rate.shown += 1;
+                    }
+                    PresentAction::SkipLate => rate.late += 1,
+                    PresentAction::DropBusy => rate.busy += 1,
+                }
                 // A picture that turns bright in the middle is logged with the tick it
                 // was shown at: the A/V sync gate lines these up with its beeps.
                 let mid = player.picture().get((h / 2) * w + w / 2).copied().unwrap_or(0);
