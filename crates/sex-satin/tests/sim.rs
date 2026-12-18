@@ -609,6 +609,12 @@ impl Gpu {
                     let v = (a as u64 * b).wrapping_add(cc);
                     set(&mut r, d, (v >> 32) as u32);
                 }
+                (_, 0x23e) => {
+                    // F2FP.F16.F32.PACK_AB d, hi, lo: two f32 to halves, nearest even.
+                    let h = |x: u32| f64_to_half_bits(f32::from_bits(x) as f64) as u32;
+                    let (hi, lo) = (reg(&r, f(24, 8)), reg(&r, f(32, 8)));
+                    set(&mut r, d, h(lo) | h(hi) << 16);
+                }
                 (_, 0x230 | 0x231 | 0x232) if !bit(78) => {
                     // HADD2 / HFMA2 / HMUL2 on two halves, each source swizzled (0 = both
                     // halves, 2 = low half twice, 3 = high half twice), round to nearest.
@@ -1599,5 +1605,110 @@ fn half_floats_load_compute_convert_and_store() {
         let d = r16(f(x[i]) - f(y[i]));
         let want = (f(q) as f32) + (f(d) as f32) * 0.5;
         assert_eq!(f32::from_bits(fo[i]), want, "f[{i}]");
+    }
+}
+
+/// Zebra's decoder-layer kernels (xirtus/zebra kernels/vulkan, fixtures from Zebra's
+/// CPU code in tests/kernel_fixtures.rs).
+fn halves16(b: &[u8]) -> Vec<u32> {
+    // Two halves a word, as the cache buffers hold them.
+    words(b)
+}
+
+#[test]
+fn zebra_matvec_q6k_matches_the_cpu_reference() {
+    let k = zebra(include_bytes!("zebra/matvec_q6k.spv"));
+    let w = words(include_bytes!("zebra/matvec_q6k.w.in.bin"));
+    let x = words(include_bytes!("zebra/matvec_q6k.x.in.bin"));
+    let want = words(include_bytes!("zebra/matvec_q6k.out.bin"));
+    let mut cx = Ctx::new();
+    let (vw, vx, vo) = (cx.buffer_u32(&w), cx.buffer_u32(&x), cx.buffer_u32(&[0; 8]));
+    let mut root = Root::default();
+    root.set_buffer(0, vw, (w.len() * 4) as u32).unwrap();
+    root.set_buffer(1, vx, (x.len() * 4) as u32).unwrap();
+    root.set_buffer(2, vo, 24).unwrap();
+    root.set_push(0, &[512, 6]).unwrap();
+    cx.run(&k, &mut root, [2, 1, 1]);
+    let got = cx.read(vo, 8);
+    assert_close("matvec_q6k", &got[..6], &want);
+    assert_eq!(&got[6..], &[0, 0], "rows past 6 untouched");
+}
+
+#[test]
+fn zebra_kv_store_rounds_like_the_cpu() {
+    let k = zebra(include_bytes!("zebra/kv_store.spv"));
+    let kin = words(include_bytes!("zebra/kv_store.k.in.bin"));
+    let vin = words(include_bytes!("zebra/kv_store.v.in.bin"));
+    let mut cx = Ctx::new();
+    let (vk, vv) = (cx.buffer_u32(&kin), cx.buffer_u32(&vin));
+    let (kc, vc) = (cx.buffer_u32(&[0; 256]), cx.buffer_u32(&[0; 256]));
+    let mut root = Root::default();
+    root.set_buffer(0, vk, 512).unwrap();
+    root.set_buffer(1, vv, 512).unwrap();
+    root.set_buffer(2, kc, 1024).unwrap();
+    root.set_buffer(3, vc, 1024).unwrap();
+    root.set_push(0, &[128, 256]).unwrap();
+    cx.run(&k, &mut root, [2, 1, 1]);
+    assert_eq!(cx.read(kc, 256), halves16(include_bytes!("zebra/kv_store.kc.exact.bin")), "keys");
+    assert_eq!(cx.read(vc, 256), halves16(include_bytes!("zebra/kv_store.vc.exact.bin")), "values");
+}
+
+#[test]
+fn zebra_attention_matches_the_cpu_reference() {
+    let k = zebra(include_bytes!("zebra/attention.spv"));
+    let q = words(include_bytes!("zebra/attention.q.in.bin"));
+    let kc = halves16(include_bytes!("zebra/attention.kc.in.bin"));
+    let vc = halves16(include_bytes!("zebra/attention.vc.in.bin"));
+    let want = words(include_bytes!("zebra/attention.out.bin"));
+    let mut cx = Ctx::new();
+    let (vq, vk, vv) = (cx.buffer_u32(&q), cx.buffer_u32(&kc), cx.buffer_u32(&vc));
+    let (vs, vo) = (cx.buffer_u32(&vec![0; 4 * 320]), cx.buffer_u32(&vec![0; 256]));
+    let mut root = Root::default();
+    root.set_buffer(0, vq, 1024).unwrap();
+    root.set_buffer(1, vk, (kc.len() * 4) as u32).unwrap();
+    root.set_buffer(2, vv, (vc.len() * 4) as u32).unwrap();
+    root.set_buffer(3, vs, 4 * 320 * 4).unwrap();
+    root.set_buffer(4, vo, 1024).unwrap();
+    // head_dim, group, kv_dim, n, stride, scale, off
+    root.set_push(0, &[64, 2, 128, 300, 320, 0.125f32.to_bits(), 64]).unwrap();
+    cx.run(&k, &mut root, [4, 1, 1]);
+    // exp() is MUFU.EX2: allow 1e-4 relative (the outputs are averages near 1e-3).
+    let got = cx.read(vo, 256);
+    for i in 0..256 {
+        let (g, w) = (f32::from_bits(got[i]), f32::from_bits(want[i]));
+        assert!((g - w).abs() <= 1e-4 * w.abs().max(1e-3), "attention[{i}]: {g} vs {w}");
+    }
+}
+
+#[test]
+fn zebra_silu_mul_matches_the_cpu_reference() {
+    let k = zebra(include_bytes!("zebra/silu_mul.spv"));
+    let g = words(include_bytes!("zebra/silu_mul.g.in.bin"));
+    let u = words(include_bytes!("zebra/silu_mul.u.in.bin"));
+    let mut cx = Ctx::new();
+    let (vg, vu) = (cx.buffer_u32(&g), cx.buffer_u32(&u));
+    let mut root = Root::default();
+    root.set_buffer(0, vg, 4000).unwrap();
+    root.set_buffer(1, vu, 4000).unwrap();
+    root.set_push(0, &[1000]).unwrap();
+    cx.run(&k, &mut root, [4, 1, 1]);
+    assert_close("silu_mul", &cx.read(vg, 1000), &words(include_bytes!("zebra/silu_mul.out.bin")));
+}
+
+#[test]
+fn zebra_add_adds_in_place() {
+    let k = zebra(include_bytes!("zebra/add.spv"));
+    let y: Vec<u32> = (0..300).map(|i| (i as f32 * 0.5).to_bits()).collect();
+    let x: Vec<u32> = (0..300).map(|i| (1.0 - i as f32).to_bits()).collect();
+    let mut cx = Ctx::new();
+    let (vy, vx) = (cx.buffer_u32(&y), cx.buffer_u32(&x));
+    let mut root = Root::default();
+    root.set_buffer(0, vy, 1200).unwrap();
+    root.set_buffer(1, vx, 1200).unwrap();
+    root.set_push(0, &[300]).unwrap();
+    cx.run(&k, &mut root, [2, 1, 1]);
+    let got = cx.read(vy, 300);
+    for i in 0..300 {
+        assert_eq!(f32::from_bits(got[i]), i as f32 * 0.5 + (1.0 - i as f32), "y[{i}]");
     }
 }

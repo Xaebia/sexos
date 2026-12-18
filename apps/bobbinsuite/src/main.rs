@@ -241,6 +241,26 @@ fn cases() -> Vec<Case> {
         buffers: vec![words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_q4k.w.in.bin")),
                       words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_q4k.x.in.bin")), vec![0; 8]],
         push: vec![512, 6], groups: [2, 1, 1], out: (2, 0), want: Want::Close(want, 1e-3) });
+    // The rest of Zebra's decoder layer (xirtus/zebra c56ae5b).
+    let mut want = words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_q6k.out.bin"));
+    want.extend([0, 0]);
+    v.push(Case { name: "zebra_matvec_q6k", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_q6k.spv")),
+        buffers: vec![words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_q6k.w.in.bin")),
+                      words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_q6k.x.in.bin")), vec![0; 8]],
+        push: vec![512, 6], groups: [2, 1, 1], out: (2, 0), want: Want::Close(want, 1e-3) });
+    v.push(Case { name: "zebra_kv_store", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/kv_store.spv")),
+        buffers: vec![words(include_bytes!("../../../crates/sex-satin/tests/zebra/kv_store.k.in.bin")), words(include_bytes!("../../../crates/sex-satin/tests/zebra/kv_store.v.in.bin")), vec![0; 256], vec![0; 256]],
+        push: vec![128, 256], groups: [2, 1, 1], out: (2, 0), want: Want::Exact(words(include_bytes!("../../../crates/sex-satin/tests/zebra/kv_store.kc.exact.bin"))) });
+    let kc = words(include_bytes!("../../../crates/sex-satin/tests/zebra/attention.kc.in.bin"));
+    let vc = words(include_bytes!("../../../crates/sex-satin/tests/zebra/attention.vc.in.bin"));
+    v.push(Case { name: "zebra_attention", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/attention.spv")),
+        buffers: vec![words(include_bytes!("../../../crates/sex-satin/tests/zebra/attention.q.in.bin")), kc, vc, vec![0; 4 * 320], vec![0; 256]],
+        // head_dim, group, kv_dim, n, stride, scale, off
+        push: vec![64, 2, 128, 300, 320, 0.125f32.to_bits(), 64], groups: [4, 1, 1], out: (4, 0),
+        want: Want::Close(words(include_bytes!("../../../crates/sex-satin/tests/zebra/attention.out.bin")), 0.1) });
+    v.push(Case { name: "zebra_silu_mul", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/silu_mul.spv")),
+        buffers: vec![words(include_bytes!("../../../crates/sex-satin/tests/zebra/silu_mul.g.in.bin")), words(include_bytes!("../../../crates/sex-satin/tests/zebra/silu_mul.u.in.bin"))],
+        push: vec![1000], groups: [4, 1, 1], out: (0, 0), want: Want::Close(words(include_bytes!("../../../crates/sex-satin/tests/zebra/silu_mul.out.bin")), 1e-3) });
     // Regressions: a predicated copy in a loop; unrolling, folding, fusing and halves.
     let mut want = vec![0u32; 128];
     for g in 0..32u32 { want[g as usize] = 10 + g; for i in 0..3u32 { want[(32 + g * 3 + i) as usize] = i + 10 + g; } }
@@ -457,17 +477,17 @@ pub extern "C" fn _start() -> ! {
     if let Err(e) = run(1, &[bind, seal(1)], 1) { stop("bind", e); }
     // The local-memory area: a second loan, pinned and bound at LOCAL_AREA_VA. If any
     // step is refused the suite still runs, and local-memory kernels are skipped.
-    let local_area = (|| -> Result<(), &'static str> {
+    let local_area = (|| -> Result<u64, &'static str> {
         let m = sex_pdx::program_memory::grow(LOCAL_AREA_PAGES).map_err(|_| "grow")?;
         if m.pages < LOCAL_AREA_PAGES { return Err("grow_short"); }
         let at = m.end() - LOCAL_AREA_BYTES;
         sex_pdx::dma_lend::offer_to(GPU_PD, at, LOCAL_AREA_BYTES, access).map_err(|_| "offer")?;
         let obj = call(v3::Call::MemPin { epoch, address: at, pages: LOCAL_AREA_PAGES })?;
         let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [LOCAL_AREA_VA, obj, 0, LOCAL_AREA_BYTES, 0, 0, 0] };
-        run(1, &[bind, seal(2)], 2).map(|_| ())
+        run(1, &[bind, seal(2)], 2).map(|_| at)
     })();
     match local_area {
-        Ok(()) => sex_pdx::serial_record!("[bobbinsuite] local_area va={:#x} bytes={} tpcs={}", LOCAL_AREA_VA, LOCAL_AREA_BYTES, LOCAL_TPCS),
+        Ok(_) => sex_pdx::serial_record!("[bobbinsuite] local_area va={:#x} bytes={} tpcs={}", LOCAL_AREA_VA, LOCAL_AREA_BYTES, LOCAL_TPCS),
         Err(why) => sex_pdx::serial_record!("[bobbinsuite] local_area refused step={}", why),
     }
     let setup = push::ComputeSetup {
@@ -508,16 +528,22 @@ pub extern "C" fn _start() -> ! {
             sex_pdx::serial_record!("[bobbinsuite] case={} result=fail reason=code_too_big bytes={}", case.name, k.bytes.len());
             continue;
         }
-        // Lay the buffers out from DATA_AT, 256-byte aligned.
-        let mut at = DATA_AT;
+        // Lay the buffers out from DATA_AT, 256-byte aligned; cases too big for that
+        // (attention over a KV cache) and with no local memory use the local-area loan.
+        let need: u64 = case.buffers.iter().map(|b| ((b.len() * 4) as u64 + 255) & !255).sum();
+        let (cpu0, gpu0, end) = match local_area {
+            Ok(la) if need > DATA_END - DATA_AT && k.local_bytes == 0 => (la, LOCAL_AREA_VA, LOCAL_AREA_BYTES),
+            _ => (base + DATA_AT, gpu(DATA_AT), DATA_END - DATA_AT),
+        };
+        let mut at = 0u64;
         let mut root = Root::default();
         let mut addrs = Vec::new();
         let mut fits = true;
         for (i, buf) in case.buffers.iter().enumerate() {
             let bytes = (buf.len() * 4) as u64;
-            if at + bytes > DATA_END { fits = false; break; }
-            if root.set_buffer(i as u32, gpu(at), bytes as u32).is_err() { fits = false; break; }
-            addrs.push(at);
+            if at + bytes > end { fits = false; break; }
+            if root.set_buffer(i as u32, gpu0 + at, bytes as u32).is_err() { fits = false; break; }
+            addrs.push(cpu0 + at);
             at = (at + bytes + 255) & !255;
         }
         if !fits || root.set_push(0, &case.push).is_err() {
@@ -555,8 +581,8 @@ pub extern "C" fn _start() -> ! {
             }
             for (i, w) in root.0.iter().enumerate() { word(ROOT1_AT).add(i).write_volatile(*w); }
             for (i, w) in qmd1.0.iter().enumerate() { word(QMD1_AT).add(i).write_volatile(*w); }
-            for (buf, &off) in case.buffers.iter().zip(&addrs) {
-                for (i, w) in buf.iter().enumerate() { word(off).add(i).write_volatile(*w); }
+            for (buf, &cpu) in case.buffers.iter().zip(&addrs) {
+                for (i, w) in buf.iter().enumerate() { (cpu as *mut u32).add(i).write_volatile(*w); }
             }
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -579,7 +605,7 @@ pub extern "C" fn _start() -> ! {
             let out = addrs[*buf];
             values += want.len();
             for (i, (&w, &tol)) in want.iter().zip(tols).enumerate() {
-                let g = unsafe { word(out).add(first + i).read_volatile() };
+                let g = unsafe { (out as *const u32).add(first + i).read_volatile() };
                 if tol > 0.0 {
                     let a = fabs(f(w));
                     let err = fabs(f(g) - f(w)) / if a > tol { a } else { tol };
