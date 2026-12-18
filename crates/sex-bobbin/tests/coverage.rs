@@ -570,3 +570,123 @@ fn vertex_and_fragment_shaders_compile_and_verify() {
 fn b_vec4(b: &mut Builder, elem: u32) -> u32 {
     b.ty(op::TYPE_VECTOR, &[elem, 4])
 }
+
+#[test]
+fn remaining_spirv_ops_atomics_bits_fp_classify_copy_mem_and_matrices_sm86() {
+    let mut b = Builder::new();
+    b.head(op::CAPABILITY, &[1]);
+    b.head(op::EXTENSION, &[0x4b56_5053]);
+    b.head(op::MEMORY_MODEL, &[0, 1]);
+    let entry = b.id();
+    let void = b.ty(op::TYPE_VOID, &[]);
+    let fn_ty = b.ty(op::TYPE_FUNCTION, &[void]);
+    let bool_ty = b.ty(op::TYPE_BOOL, &[]);
+    let u32_ty = b.ty(op::TYPE_INT, &[32, 0]);
+    let f32_ty = b.ty(op::TYPE_FLOAT, &[32]);
+    let fvec2 = b.ty(op::TYPE_VECTOR, &[f32_ty, 2]);
+    let mat2 = b.ty(op::TYPE_MATRIX, &[fvec2, 2]);
+    let uvec3 = b.ty(op::TYPE_VECTOR, &[u32_ty, 3]);
+    let ptr_gid = b.ty(op::TYPE_POINTER, &[storage::INPUT, uvec3]);
+    let gid = b.var(ptr_gid, storage::INPUT);
+    b.deco(op::DECORATE, &[gid, deco::BUILT_IN, builtin::GLOBAL_INVOCATION_ID]);
+
+    let (buf, ptr_u32) = make_storage_buf(&mut b, u32_ty, 4, 0, 0);
+    let ptr_wg = b.ty(op::TYPE_POINTER, &[storage::WORKGROUP, u32_ty]);
+    let wg0 = b.var(ptr_wg, storage::WORKGROUP);
+    let wg1 = b.var(ptr_wg, storage::WORKGROUP);
+
+    b.entry_point(EXEC_MODEL_GL_COMPUTE, entry, "main", &[gid, buf, wg0, wg1]);
+    b.execution_mode(entry, EXEC_MODE_LOCAL_SIZE, &[1, 1, 1]);
+
+    let c0 = b.constant(u32_ty, 0);
+    let c1 = b.constant(u32_ty, 1);
+    let c2 = b.constant(u32_ty, 2);
+    let c3 = b.constant(u32_ty, 3);
+    let c4 = b.constant(u32_ty, 4);
+    let c5 = b.constant(u32_ty, 5);
+    let c6 = b.constant(u32_ty, 6);
+    let c7 = b.constant(u32_ty, 7);
+    let c8 = b.constant(u32_ty, 8);
+    let c9 = b.constant(u32_ty, 9);
+    let c10 = b.constant(u32_ty, 10);
+    let c_bits = b.constant(u32_ty, 0x5555_aa0f);
+    let c_rev = b.constant(u32_ty, 0x1234_5678);
+    let c_base = b.constant(u32_ty, 0x1111_1111);
+    let c_ins = b.constant(u32_ty, 0x0000_00ab);
+    let c_dead = b.constant(u32_ty, 0xdead_beef);
+    let f1 = b.constant(f32_ty, 1.0f32.to_bits());
+    let f2 = b.constant(f32_ty, 2.0f32.to_bits());
+    let f3 = b.constant(f32_ty, 3.0f32.to_bits());
+    let f4 = b.constant(f32_ty, 4.0f32.to_bits());
+    let f5_5 = b.constant(f32_ty, (-5.5f32).to_bits());
+    let f_nan = b.constant(f32_ty, f32::NAN.to_bits());
+    let f_inf = b.constant(f32_ty, f32::NEG_INFINITY.to_bits());
+
+    b.code(op::FUNCTION, &[void, entry, 0, fn_ty]);
+    let lbl = b.id();
+    b.code(op::LABEL, &[lbl]);
+
+    let p0 = b.val(op::ACCESS_CHAIN, ptr_u32, &[buf, c0, c0]);
+    b.code(op::ATOMIC_STORE, &[p0, c1, c0, c_dead]);
+    let aload = b.val(op::ATOMIC_LOAD, u32_ty, &[p0, c1, c0]);
+
+    b.code(op::ATOMIC_STORE, &[wg0, c2, c0, c_rev]);
+    b.code(op::COPY_MEMORY, &[wg1, wg0]);
+    let wg_loaded = b.val(op::ATOMIC_LOAD, u32_ty, &[wg1, c2, c0]);
+
+    let bcnt = b.val(op::BIT_COUNT, u32_ty, &[c_bits]);
+    let brev = b.val(op::BIT_REVERSE, u32_ty, &[c_rev]);
+    let bins = b.val(op::BIT_FIELD_INSERT, u32_ty, &[c_base, c_ins, c8, c8]);
+
+    let fm = b.val(op::F_MOD, f32_ty, &[f5_5, f2]);
+    let fm_u = b.val(op::BITCAST, u32_ty, &[fm]);
+    let is_nan = b.val(op::IS_NAN, bool_ty, &[f_nan]);
+    let not_nan = b.val(op::IS_NAN, bool_ty, &[f1]);
+    let is_inf = b.val(op::IS_INF, bool_ty, &[f_inf]);
+    let not_inf = b.val(op::IS_INF, bool_ty, &[f_nan]);
+    let n1 = b.val(op::SELECT, u32_ty, &[is_nan, c1, c0]);
+    let n0 = b.val(op::SELECT, u32_ty, &[not_nan, c2, c0]);
+    let i1 = b.val(op::SELECT, u32_ty, &[is_inf, c4, c0]);
+    let i0 = b.val(op::SELECT, u32_ty, &[not_inf, c8, c0]);
+    let flt_mask = b.val(op::BITWISE_OR, u32_ty, &[n1, n0]);
+    let flt_mask = b.val(op::BITWISE_OR, u32_ty, &[flt_mask, i1]);
+    let flt_mask = b.val(op::BITWISE_OR, u32_ty, &[flt_mask, i0]);
+
+    let col0 = b.val(op::COMPOSITE_CONSTRUCT, fvec2, &[f1, f2]);
+    let col1 = b.val(op::COMPOSITE_CONSTRUCT, fvec2, &[f3, f4]);
+    let m = b.val(op::COMPOSITE_CONSTRUCT, mat2, &[col0, col1]);
+    let m2 = b.val(op::MATRIX_TIMES_SCALAR, mat2, &[m, f2]);
+    let mt = b.val(op::TRANSPOSE, mat2, &[m2]);
+    let mt0 = b.val(op::COMPOSITE_EXTRACT, fvec2, &[mt, 0]);
+    let mt1 = b.val(op::COMPOSITE_EXTRACT, fvec2, &[mt, 1]);
+    let mt00 = b.val(op::COMPOSITE_EXTRACT, f32_ty, &[mt0, 0]);
+    let mt01 = b.val(op::COMPOSITE_EXTRACT, f32_ty, &[mt0, 1]);
+    let mt10 = b.val(op::COMPOSITE_EXTRACT, f32_ty, &[mt1, 0]);
+    let mt11 = b.val(op::COMPOSITE_EXTRACT, f32_ty, &[mt1, 1]);
+
+    for (idx, val) in [
+        (c0, aload),
+        (c1, wg_loaded),
+        (c2, bcnt),
+        (c3, brev),
+        (c4, bins),
+        (c5, fm_u),
+        (c6, flt_mask),
+    ] {
+        let p = b.val(op::ACCESS_CHAIN, ptr_u32, &[buf, c0, idx]);
+        b.code(op::STORE, &[p, val]);
+    }
+    for (idx, fval) in [(c7, mt00), (c8, mt01), (c9, mt10), (c10, mt11)] {
+        let u = b.val(op::BITCAST, u32_ty, &[fval]);
+        let p = b.val(op::ACCESS_CHAIN, ptr_u32, &[buf, c0, idx]);
+        b.code(op::STORE, &[p, u]);
+    }
+    b.code(op::RETURN, &[]);
+    b.code(op::FUNCTION_END, &[]);
+
+    let words = b.finish();
+    let k = compile(&words).expect("SM86 remaining ops compile failed");
+    sched::verify(&k.code).expect("SM86 remaining ops schedule verify failed");
+    assert!(k.code.iter().any(|i| matches!(i.op, Op::Lop3 { .. })), "expected LOP3 bitwise ops");
+    assert!(k.code.iter().any(|i| matches!(i.op, Op::Shf { .. })), "expected SHF shift ops");
+}

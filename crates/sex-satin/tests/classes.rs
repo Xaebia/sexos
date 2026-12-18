@@ -156,20 +156,48 @@ fn copy_packet_matches_nvidia() {
 
 #[test]
 fn graphics_3d_methods_match_ampere_clear_state() {
-    use sex_satin::graphics::{self, method, ColorTarget, DepthTarget, Viewport};
-    use sex_satin::push::{Push, AMPERE_A, SUBC_3D};
+    use sex_satin::graphics::{
+        self, method, ColorTarget, CompareOp, CullMode, DepthTarget, FrontFace, IndexType,
+        ShaderSlot, VertexAttr, Viewport,
+    };
+    use sex_satin::push::{header, Push, AMPERE_A, SUBC_3D};
 
     assert_eq!(AMPERE_A, 0xc797);
     assert_eq!(method::SET_COLOR_TARGET_A, 0x0800);
     assert_eq!(method::SET_COLOR_TARGET_B, 0x0804);
     assert_eq!(method::SET_COLOR_TARGET_FORMAT, 0x0810);
+    assert_eq!(method::SET_ZT_A, 0x0fe0);
+    assert_eq!(method::SET_ZT_SIZE_A, 0x1238);
+    assert_eq!(method::SET_ZT_SELECT, 0x1228);
     assert_eq!(method::SET_SURFACE_CLIP_HORIZONTAL, 0x0ff4);
     assert_eq!(method::SET_CLEAR_RECT_HORIZONTAL, 0x0d6c);
     assert_eq!(method::SET_COLOR_CLEAR_VALUE, 0x0d80);
     assert_eq!(method::CLEAR_SURFACE, 0x19d0);
-    assert_eq!(method::SET_REPORT_SEMAPHORE_A, 0x0158);
-    assert_eq!(method::SET_REPORT_SEMAPHORE_D_LAUNCH, 0x0168);
+    assert_eq!(method::SET_REPORT_SEMAPHORE_PAYLOAD_LOWER, 0x0158);
+    assert_eq!(method::SET_REPORT_SEMAPHORE_PAYLOAD_UPPER, 0x015c);
+    assert_eq!(method::SET_REPORT_SEMAPHORE_ADDRESS_LOWER, 0x0160);
+    assert_eq!(method::SET_REPORT_SEMAPHORE_ADDRESS_UPPER, 0x0164);
+    assert_eq!(method::REPORT_SEMAPHORE_EXECUTE, 0x0168);
 
+    // Verify exact emitted method/payload words for release_fence matching graphics_clear_state/graphics_probe.
+    let mut fbuf = [0u32; 16];
+    let mut fp = Push::new(&mut fbuf);
+    let fence_va = 0x12_3456_7890u64;
+    graphics::release_fence(&mut fp, fence_va, 0x42).unwrap();
+    assert_eq!(
+        fp.words(),
+        &[
+            header(4, SUBC_3D, method::WAIT_FOR_IDLE, 0),
+            header(1, SUBC_3D, method::SET_REPORT_SEMAPHORE_PAYLOAD_LOWER, 5),
+            0x42,
+            0,
+            fence_va as u32,
+            (fence_va >> 32) as u32,
+            1 << 13,
+        ]
+    );
+
+    // Verify emitted method headers for render targets + depth, raster/depth, vertex streams/attrs, index, pipeline, root CB.
     let mut buf = [0u32; 256];
     let mut p = Push::new(&mut buf);
     graphics::init(&mut p).unwrap();
@@ -196,8 +224,23 @@ fn graphics_3d_methods_match_ampere_clear_state() {
         &Viewport { x: 0.0, y: 0.0, width: 640.0, height: 480.0, min_depth: 0.0, max_depth: 1.0 },
     )
     .unwrap();
-    graphics::release_fence(&mut p, 0x2080_0000, 0x42).unwrap();
+    graphics::set_raster_depth_blend(&mut p, true, true, CompareOp::Less, CullMode::Back, FrontFace::CounterClockwise, false).unwrap();
+    graphics::set_vertex_stream(&mut p, 0, 0x3000_0000, 4096, 24, false).unwrap();
+    graphics::set_vertex_attributes(&mut p, &[VertexAttr { location: 0, stream: 0, offset: 0, components: 3 }]).unwrap();
+    graphics::set_index_buffer(&mut p, 0x3001_0000, 2048, IndexType::U32).unwrap();
+    graphics::bind_shader(&mut p, ShaderSlot::Vertex, 0x3002_0000, 32).unwrap();
+    graphics::bind_root_cb(&mut p, ShaderSlot::Vertex, 0x3003_0000, 1024).unwrap();
+
     let words = p.words();
-    assert_eq!(words[0], sex_satin::push::header(1, SUBC_3D, method::SET_OBJECT, 1));
+    assert_eq!(words[0], header(1, SUBC_3D, method::SET_OBJECT, 1));
     assert_eq!(words[1], AMPERE_A);
+    assert!(words.contains(&header(1, SUBC_3D, method::SET_ZT_A, 4)));
+    assert!(words.contains(&header(1, SUBC_3D, method::SET_ZT_SIZE_A, 3)));
+    assert!(words.contains(&header(1, SUBC_3D, method::SET_ZT_SELECT, 1)));
+    assert!(words.contains(&header(1, SUBC_3D, method::SET_VERTEX_STREAM_ENABLE, 6)));
+    assert!(words.contains(&header(1, SUBC_3D, method::SET_VERTEX_ATTRIBUTE_FORMAT, 1)));
+    assert!(words.contains(&header(1, SUBC_3D, method::SET_INDEX_BUFFER_A, 5)));
+    assert!(words.contains(&header(1, SUBC_3D, method::SET_PIPELINE_ENABLE + 0x40, 4)));
+    assert!(words.contains(&header(1, SUBC_3D, method::SET_CONSTANT_BUFFER_SELECTOR_A, 3)));
+    assert!(words.contains(&header(1, SUBC_3D, method::BIND_GROUP_CONSTANT_BUFFER + 0x20, 1)));
 }

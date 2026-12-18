@@ -21,7 +21,7 @@ pub mod tensor;
 
 pub use gfx1151::RadeonKernel;
 pub use lower::{compile, compile_stage, Kernel, ShaderStage};
-pub use rdna35::compile_gfx1151;
+pub use rdna35::{compile_gfx1151, compile_gfx1151_stage};
 
 /// Satin's root constant buffer (bound as c[0x0]) as compiled shaders read it.
 /// The driver fills it per dispatch; `sex-satin::root` writes the same layout.
