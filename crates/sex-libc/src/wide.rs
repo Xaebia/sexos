@@ -128,11 +128,9 @@ wide_number!(wcstof, strtof, f32);
 #[cfg(any(target_os = "none", target_os = "hermit"))]
 core::arch::global_asm!(
     ".globl strtold", ".type strtold,@function", "strtold:",
-    "sub rsp, 8", "call {strtod}", "movsd qword ptr [rsp], xmm0", "fld qword ptr [rsp]", "add rsp, 8", "ret",
+    "sub rsp, 8", "call strtod", "movsd qword ptr [rsp], xmm0", "fld qword ptr [rsp]", "add rsp, 8", "ret",
     ".size strtold, . - strtold",
     ".globl wcstold", ".type wcstold,@function", "wcstold:",
-    "sub rsp, 8", "call {wcstod}", "movsd qword ptr [rsp], xmm0", "fld qword ptr [rsp]", "add rsp, 8", "ret",
+    "sub rsp, 8", "call wcstod", "movsd qword ptr [rsp], xmm0", "fld qword ptr [rsp]", "add rsp, 8", "ret",
     ".size wcstold, . - wcstold",
-    strtod = sym crate::stdlib::strtod,
-    wcstod = sym crate::locale::wcstod,
 );

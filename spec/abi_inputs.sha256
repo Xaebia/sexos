@@ -160,7 +160,7 @@ df66047e0c1003533553fe4e898692d023d3f0908ce7ee70aa989d71e6c47cc1  kernel/src/cap
 
 ddda6ecb6219bb1cdad31c61a5401719eaecee79c8e3e218b44034ca45a2cc8f  kernel/src/clock_source.rs
 
-fa5f899acb2eaa7b913047c5401711ff55ce0a589148be7fdfd6c8d90fdb6016  kernel/src/crash_log.rs
+3fae6ee24fcf94ed076a2cee73a3c283d0a4f6438098c3970b195b925b853a06  kernel/src/crash_log.rs
 
 3d4409ab3f2238999dbad3988e56cb19e66cd3fae1d78de035617ca4d0cfafe0  kernel/src/entropy_source.rs
 

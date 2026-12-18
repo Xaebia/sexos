@@ -21,10 +21,52 @@ extern "C" {
     fn runtime_entry(argc: i32, argv: *const *const c_char, env: *const *const c_char) -> !;
 }
 
-/// Where the program starts: its thread-local block first (std keeps its state there),
-/// then the words it was started with, then std.
+/// Where the program starts. The stack pointer it starts with is kept, since it says
+/// where the main task's stack ends (`sys_sexos_main_stack`); the rest is `start`.
+#[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn _start() -> ! {
+    core::arch::naked_asm!("mov rdi, rsp", "jmp __sex_std_start");
+}
+
+/// The top of the main task's stack: the stack pointer at the start, up to the next
+/// 4 KiB (the program manager starts a task at most 16 bytes below the top).
+static MAIN_STACK_TOP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The main task's stack, for a garbage collector or a deep recursion check: its lowest
+/// address and its size. The size is the program manager's own rule
+/// (kernel/src/app_resources.rs): what the linker's `-z stack-size=N` left in the
+/// program's PT_GNU_STACK header, 1 MiB when that is 0, at most 256 MiB, in whole pages.
+#[no_mangle]
+pub unsafe extern "C" fn sys_sexos_main_stack(low: *mut usize, bytes: *mut usize) -> i32 {
+    const PT_GNU_STACK: u32 = 0x6474_e551;
+    const STACK_DEFAULT: usize = 1 << 20;
+    const STACK_MAX: usize = 256 << 20;
+    extern "C" { static __ehdr_start: u8; }
+    let top = MAIN_STACK_TOP.load(core::sync::atomic::Ordering::Relaxed);
+    if top == 0 || low.is_null() || bytes.is_null() { return -errno::EINVAL; }
+    let mut asked = 0usize;
+    unsafe {
+        let ehdr = core::ptr::addr_of!(__ehdr_start) as usize;
+        let phoff = core::ptr::read_unaligned((ehdr + 32) as *const u64) as usize;
+        let phnum = core::ptr::read_unaligned((ehdr + 56) as *const u16) as usize;
+        for i in 0..phnum {
+            let header = ehdr + phoff + i * 56;
+            if core::ptr::read_unaligned(header as *const u32) == PT_GNU_STACK {
+                asked = core::ptr::read_unaligned((header + 40) as *const u64) as usize;
+            }
+        }
+    }
+    let size = (if asked == 0 { STACK_DEFAULT } else { asked.min(STACK_MAX) }).div_ceil(4096) * 4096;
+    unsafe { *low = top - size; *bytes = size; }
+    0
+}
+
+/// The program's start after `_start`: its thread-local block first (std keeps its state
+/// there), then the words it was started with, then std.
+#[export_name = "__sex_std_start"]
+unsafe extern "C" fn start(stack_pointer: usize) -> ! {
+    MAIN_STACK_TOP.store((stack_pointer + 4095) & !4095, core::sync::atomic::Ordering::Relaxed);
     if !sex_app::tls::init() { sex_pdx::task_finish(3); }
     let mut line = [0u8; w::ARGS_MAX];
     let n = files::args(&mut line);
@@ -464,7 +506,13 @@ struct Pipe {
 }
 /// What a pipe holds before its writer waits for the reader.
 const PIPE_BYTES: usize = 64 * 1024;
-struct PipeEnd { pipe: Arc<Pipe>, write: bool }
+struct PipeEnd {
+    pipe: Arc<Pipe>,
+    write: bool,
+    /// `O_NONBLOCK` (`pipe2`, `fcntl`): a read with nothing waiting, or a write with no
+    /// room, is `EAGAIN` rather than a wait.
+    nonblocking: core::sync::atomic::AtomicBool,
+}
 impl Drop for PipeEnd {
     fn drop(&mut self) {
         let count = if self.write { &self.pipe.writers } else { &self.pipe.readers };
@@ -489,6 +537,7 @@ impl PipeEnd {
         let mut round = 0;
         loop {
             if let Some(n) = self.take(out) { return n as isize; }
+            if self.nonblocking.load(core::sync::atomic::Ordering::Relaxed) { return -errno::EAGAIN as isize; }
             round += 1;
             sex_app::thread::pause(round);
         }
@@ -504,6 +553,7 @@ impl PipeEnd {
             drop(bytes);
             if n > 0 { crate::net_ready::BELL.ring(); }
             done += n;
+            if n == 0 && self.nonblocking.load(core::sync::atomic::Ordering::Relaxed) { return if done > 0 { done as isize } else { -errno::EAGAIN as isize }; }
             if n == 0 { round += 1; sex_app::thread::pause(round); } else { round = 0; }
         }
         done as isize
@@ -521,8 +571,8 @@ impl PipeEnd {
 pub unsafe extern "C" fn sys_sexos_pipe(fds: *mut i32) -> i32 {
     if fds.is_null() { return -errno::EFAULT; }
     let pipe = Arc::new(Pipe { bytes: Mutex::new(Default::default()), readers: 1.into(), writers: 1.into() });
-    let r = insert(Open::Pipe(Arc::new(PipeEnd { pipe: pipe.clone(), write: false })));
-    let w = insert(Open::Pipe(Arc::new(PipeEnd { pipe, write: true })));
+    let r = insert(Open::Pipe(Arc::new(PipeEnd { pipe: pipe.clone(), write: false, nonblocking: false.into() })));
+    let w = insert(Open::Pipe(Arc::new(PipeEnd { pipe, write: true, nonblocking: false.into() })));
     unsafe { *fds = r; *fds.add(1) = w; }
     0
 }
@@ -1116,6 +1166,13 @@ pub extern "C" fn sys_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 {
         return match cmd {
             abi::F_GETFL => if e.nonblocking() { abi::O_NONBLOCK } else { 0 },
             abi::F_SETFL => { e.set_nonblocking(arg & abi::O_NONBLOCK != 0); 0 }
+            _ => 0,
+        };
+    }
+    if let Some(Some(Open::Pipe(p))) = table().get(fd as usize) {
+        return match cmd {
+            abi::F_GETFL => (if p.nonblocking.load(core::sync::atomic::Ordering::Relaxed) { abi::O_NONBLOCK } else { 0 }) | if p.write { 1 } else { 0 },
+            abi::F_SETFL => { p.nonblocking.store(arg & abi::O_NONBLOCK != 0, core::sync::atomic::Ordering::Relaxed); 0 }
             _ => 0,
         };
     }

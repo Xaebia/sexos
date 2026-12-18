@@ -22,7 +22,7 @@ use crate::stdio::{c_str, Va};
 use crate::{c_char, c_int, c_long, c_void, set_errno};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::ffi::VaList;
+use crate::va::VaList;
 use core::ptr::null_mut;
 
 #[repr(C)]
@@ -72,6 +72,9 @@ extern "C" {
     fn sys_sexos_canonical(name: *const c_char, out: *mut u8, len: usize) -> isize;
     fn sys_yield();
     fn sys_read_entropy(buf: *mut u8, len: usize, flags: u32) -> isize;
+    fn sys_sexos_pipe(fds: *mut i32) -> i32;
+    fn sys_eventfd(initial: u64, flags: i16) -> i32;
+    fn sys_fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
 }
 
 /// A negative error number becomes `errno` and -1.
@@ -109,11 +112,11 @@ pub fn run(main: unsafe extern "C" fn(c_int, *mut *mut c_char) -> c_int, argv: &
 
 // ---- descriptors --------------------------------------------------------------------------
 
-#[no_mangle]
-pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mut ap: ...) -> c_int {
+variadic! { 2; all();
+pub unsafe extern "C" fn open(path: *const c_char, flags: c_int; mut ap) -> c_int {
     let mode = if flags & 0o100 != 0 { unsafe { ap.next_arg::<c_int>() } } else { 0 };
     ret(unsafe { sys_open(path, flags, mode) } as i64) as c_int
-}
+} }
 #[no_mangle]
 pub unsafe extern "C" fn creat(path: *const c_char, mode: c_int) -> c_int {
     ret(unsafe { sys_open(path, 0o1 | 0o100 | 0o1000, mode) } as i64) as c_int
@@ -131,11 +134,11 @@ pub unsafe extern "C" fn close(fd: c_int) -> c_int {
 
 const O_DIRECTORY: c_int = 0o200000;
 
-#[no_mangle]
-pub unsafe extern "C" fn openat(dirfd: c_int, path: *const c_char, flags: c_int, mut ap: ...) -> c_int {
+variadic! { 3; all();
+pub unsafe extern "C" fn openat(dirfd: c_int, path: *const c_char, flags: c_int; mut ap) -> c_int {
     let mode = if flags & 0o100 != 0 { unsafe { ap.next_arg::<c_int>() } } else { 0 };
     ret(unsafe { sys_openat(dirfd, path, flags, mode) } as i64) as c_int
-}
+} }
 #[no_mangle]
 pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
     ret(unsafe { sys_unlinkat(dirfd, path, flags) } as i64) as c_int
@@ -210,17 +213,17 @@ pub unsafe extern "C" fn cfgetispeed(t: *const Termios) -> u32 { unsafe { t.as_r
 pub unsafe extern "C" fn cfsetospeed(t: *mut Termios, speed: u32) -> c_int { if let Some(t) = unsafe { t.as_mut() } { t.c_ospeed = speed; } 0 }
 #[no_mangle]
 pub unsafe extern "C" fn cfsetispeed(t: *mut Termios, speed: u32) -> c_int { if let Some(t) = unsafe { t.as_mut() } { t.c_ispeed = speed; } 0 }
+variadic! { 2; all();
 /// `ioctl` for what a terminal program asks: TIOCGWINSZ (the console's size in cells),
 /// TCGETS and TCSETS* (termios), FIONBIO (sockets). Anything else is ENOTTY or EINVAL.
-#[no_mangle]
-pub unsafe extern "C" fn ioctl(fd: c_int, request: core::ffi::c_ulong, mut ap: ...) -> c_int {
+pub unsafe extern "C" fn ioctl(fd: c_int, request: core::ffi::c_ulong; mut ap) -> c_int {
     let arg = unsafe { ap.next_arg::<*mut c_void>() };
     match request as u32 {
         0x5401 => unsafe { tcgetattr(fd, arg.cast()) },
         0x5402..=0x5404 => unsafe { tcsetattr(fd, 0, arg.cast()) },
         r => ret(unsafe { sys_ioctl(fd, r as i32, arg) } as i64) as c_int,
     }
-}
+} }
 #[no_mangle]
 pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int { ret(unsafe { sys_unlink(path) } as i64) as c_int }
 #[no_mangle]
@@ -254,14 +257,90 @@ pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
     let p = unsafe { c_str(path) };
     ret(unsafe { sys_sexos_chdir(p.as_ptr(), p.len()) } as i64) as c_int
 }
+/// `pipe2`: `O_NONBLOCK` (a read with nothing waiting, or a write with no room, is
+/// EAGAIN) and `O_CLOEXEC` (which changes nothing: a started program gets only the
+/// descriptors it is handed). Any other flag is EINVAL.
+#[no_mangle]
+pub unsafe extern "C" fn pipe2(fds: *mut c_int, flags: c_int) -> c_int {
+    const O_NONBLOCK: c_int = 0o4000;
+    const O_CLOEXEC: c_int = 0o2000000;
+    const F_SETFL: c_int = 4;
+    if fds.is_null() { set_errno(crate::EFAULT); return -1; }
+    if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 { set_errno(crate::EINVAL); return -1; }
+    let r = unsafe { sys_sexos_pipe(fds) };
+    if r < 0 { return ret(r as i64) as c_int; }
+    if flags & O_NONBLOCK != 0 {
+        unsafe {
+            sys_fcntl(*fds, F_SETFL, O_NONBLOCK);
+            sys_fcntl(*fds.add(1), F_SETFL, O_NONBLOCK);
+        }
+    }
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn pipe(fds: *mut c_int) -> c_int { unsafe { pipe2(fds, 0) } }
+
+/// `eventfd`: a 64-bit count behind a descriptor (`EFD_SEMAPHORE` 1, `EFD_NONBLOCK`,
+/// `EFD_CLOEXEC`), in the same table as files and sockets, so `poll` sees it.
+#[no_mangle]
+pub extern "C" fn eventfd(initval: crate::c_uint, flags: c_int) -> c_int {
+    const EFD_SEMAPHORE: c_int = 1;
+    const EFD_NONBLOCK: c_int = 0o4000;
+    const EFD_CLOEXEC: c_int = 0o2000000;
+    if flags & !(EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC) != 0 {
+        set_errno(crate::EINVAL);
+        return -1;
+    }
+    ret(unsafe { sys_eventfd(initval as u64, (flags & (EFD_SEMAPHORE | EFD_NONBLOCK)) as i16) } as i64) as c_int
+}
+#[no_mangle]
+pub unsafe extern "C" fn eventfd_read(fd: c_int, value: *mut u64) -> c_int {
+    if value.is_null() { set_errno(crate::EFAULT); return -1; }
+    if unsafe { read(fd, value.cast(), 8) } == 8 { 0 } else { -1 }
+}
+#[no_mangle]
+pub unsafe extern "C" fn eventfd_write(fd: c_int, value: u64) -> c_int {
+    if unsafe { write(fd, (&value as *const u64).cast(), 8) } == 8 { 0 } else { -1 }
+}
 #[no_mangle]
 pub unsafe extern "C" fn sleep(seconds: u32) -> u32 { unsafe { sys_usleep(seconds as u64 * 1_000_000) }; 0 }
 #[no_mangle]
 pub unsafe extern "C" fn usleep(us: u32) -> c_int { unsafe { sys_usleep(us as u64) }; 0 }
 #[no_mangle]
-pub unsafe extern "C" fn nanosleep(req: *const [i64; 2], _rem: *mut [i64; 2]) -> c_int {
+pub unsafe extern "C" fn nanosleep(req: *const [i64; 2], rem: *mut [i64; 2]) -> c_int {
+    if req.is_null() { set_errno(crate::EFAULT); return -1; }
     let t = unsafe { *req };
-    unsafe { sys_usleep((t[0] as u64) * 1_000_000 + t[1] as u64 / 1000) };
+    if t[0] < 0 || !(0..1_000_000_000).contains(&t[1]) {
+        set_errno(crate::EINVAL);
+        return -1;
+    }
+    let us = (t[0] as u64).saturating_mul(1_000_000).saturating_add((t[1] as u64).div_ceil(1000));
+    unsafe { sys_usleep(us) };
+    if !rem.is_null() { unsafe { *rem = [0, 0] }; }
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn clock_nanosleep(clock_id: c_int, flags: c_int, req: *const [i64; 2], rem: *mut [i64; 2]) -> c_int {
+    const TIMER_ABSTIME: c_int = 1;
+    if req.is_null() { return crate::EFAULT; }
+    if flags != 0 && flags != TIMER_ABSTIME { return crate::EINVAL; }
+    if !matches!(clock_id, 0 | 1 | 5 | 6 | 7) { return crate::ENOTSUP; }
+    let t = unsafe { *req };
+    if t[0] < 0 || !(0..1_000_000_000).contains(&t[1]) { return crate::EINVAL; }
+    if flags == TIMER_ABSTIME {
+        let mut now = crate::time::timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe { crate::time::clock_gettime(clock_id, &mut now) };
+        let delta_ns = (t[0] as i128 * 1_000_000_000 + t[1] as i128)
+            - (now.tv_sec as i128 * 1_000_000_000 + now.tv_nsec as i128);
+        if delta_ns > 0 {
+            let us = (delta_ns as u128).div_ceil(1000).min(u64::MAX as u128) as u64;
+            unsafe { sys_usleep(us) };
+        }
+        return 0;
+    }
+    let us = (t[0] as u64).saturating_mul(1_000_000).saturating_add((t[1] as u64).div_ceil(1000));
+    unsafe { sys_usleep(us) };
+    if !rem.is_null() { unsafe { *rem = [0, 0] }; }
     0
 }
 
@@ -858,20 +937,20 @@ pub unsafe extern "C" fn vfprintf(f: *mut FILE, fmt: *const c_char, mut ap: VaLi
     let n = format::format(unsafe { c_str(fmt) }, &mut Va(&mut ap), &mut out);
     if out.1 { n as c_int } else { -1 }
 }
-#[no_mangle]
-pub unsafe extern "C" fn fprintf(f: *mut FILE, fmt: *const c_char, ap: ...) -> c_int { unsafe { vfprintf(f, fmt, ap) } }
+variadic! { 2; all();
+pub unsafe extern "C" fn fprintf(f: *mut FILE, fmt: *const c_char; ap) -> c_int { unsafe { vfprintf(f, fmt, ap) } } }
 #[no_mangle]
 pub unsafe extern "C" fn vprintf(fmt: *const c_char, ap: VaList) -> c_int { unsafe { vfprintf(stdout, fmt, ap) } }
-#[no_mangle]
-pub unsafe extern "C" fn printf(fmt: *const c_char, ap: ...) -> c_int { unsafe { vfprintf(stdout, fmt, ap) } }
+variadic! { 1; all();
+pub unsafe extern "C" fn printf(fmt: *const c_char; ap) -> c_int { unsafe { vfprintf(stdout, fmt, ap) } } }
 #[no_mangle]
 pub unsafe extern "C" fn vdprintf(fd: c_int, fmt: *const c_char, mut ap: VaList) -> c_int {
     struct Fd(c_int);
     impl Sink for Fd { fn put(&mut self, b: &[u8]) { unsafe { sys_write(self.0, b.as_ptr(), b.len()) }; } }
     format::format(unsafe { c_str(fmt) }, &mut Va(&mut ap), &mut Fd(fd)) as c_int
 }
-#[no_mangle]
-pub unsafe extern "C" fn dprintf(fd: c_int, fmt: *const c_char, ap: ...) -> c_int { unsafe { vdprintf(fd, fmt, ap) } }
+variadic! { 2; all();
+pub unsafe extern "C" fn dprintf(fd: c_int, fmt: *const c_char; ap) -> c_int { unsafe { vdprintf(fd, fmt, ap) } } }
 
 // ---- positioned reads and writes, duplicates ----------------------------------------------
 
@@ -984,19 +1063,28 @@ extern "C" {
 /// The C functions a shared object most often asks its host for, given to the loader
 /// before the first library opens. A program gives more with `sys_sexos_dl_provide`.
 mod dl_exports {
-    extern "C" {
-        #[link_name = "malloc"] pub fn f0(); #[link_name = "calloc"] pub fn f1(); #[link_name = "realloc"] pub fn f2(); #[link_name = "free"] pub fn f3();
-        #[link_name = "strcmp"] pub fn f4(); #[link_name = "strncmp"] pub fn f5(); #[link_name = "strcpy"] pub fn f6(); #[link_name = "strncpy"] pub fn f7();
-        #[link_name = "strchr"] pub fn f8(); #[link_name = "strrchr"] pub fn f9(); #[link_name = "strstr"] pub fn f10(); #[link_name = "strdup"] pub fn f11();
-        #[link_name = "memchr"] pub fn f12(); #[link_name = "printf"] pub fn f13(); #[link_name = "fprintf"] pub fn f14(); #[link_name = "snprintf"] pub fn f15();
-        #[link_name = "puts"] pub fn f16(); #[link_name = "fwrite"] pub fn f17(); #[link_name = "abort"] pub fn f18(); #[link_name = "exit"] pub fn f19();
-        #[link_name = "getenv"] pub fn f20(); #[link_name = "qsort"] pub fn f21(); #[link_name = "strtol"] pub fn f22(); #[link_name = "__errno_location"] pub fn f23();
-    }
-    pub static TABLE: &[(&str, unsafe extern "C" fn())] = &[
-        ("malloc", f0), ("calloc", f1), ("realloc", f2), ("free", f3), ("strcmp", f4), ("strncmp", f5), ("strcpy", f6), ("strncpy", f7),
-        ("strchr", f8), ("strrchr", f9), ("strstr", f10), ("strdup", f11), ("memchr", f12), ("printf", f13), ("fprintf", f14), ("snprintf", f15),
-        ("puts", f16), ("fwrite", f17), ("abort", f18), ("exit", f19), ("getenv", f20), ("qsort", f21), ("strtol", f22), ("__errno_location", f23),
-    ];
+    // The addresses come from an assembly table, not from `extern` declarations: a
+    // second declaration of a function this crate defines, with another signature, is
+    // an error for the Cranelift backend (the compiler on SexOS), and assembly names a
+    // symbol without giving it one.
+    macro_rules! table { ($($name:ident)*) => {
+        core::arch::global_asm!(
+            ".pushsection .data.rel.ro.sex_libc_dl,\"aw\",@progbits",
+            ".balign 8",
+            ".hidden __sex_libc_dl",
+            ".globl __sex_libc_dl",
+            "__sex_libc_dl:",
+            $(concat!(".quad ", stringify!($name)),)*
+            ".popsection",
+        );
+        pub const NAMES: &[&str] = &[$(stringify!($name)),*];
+        extern "C" {
+            /// Addresses of what this library gives to shared objects, in `NAMES` order.
+            static __sex_libc_dl: [usize; NAMES.len()];
+        }
+        pub fn address(i: usize) -> usize { unsafe { __sex_libc_dl[i] } }
+    } }
+    table!(malloc calloc realloc free strcmp strncmp strcpy strncpy strchr strrchr strstr strdup memchr printf fprintf snprintf puts fwrite abort exit getenv qsort strtol __errno_location);
 }
 /// Loads the shared object at `path` into this program (`flags` change nothing: every
 /// symbol is bound at once, and a library's symbols serve those loaded after it). NULL
@@ -1005,7 +1093,7 @@ mod dl_exports {
 pub unsafe extern "C" fn dlopen(path: *const c_char, _flags: c_int) -> *mut c_void {
     static GIVEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     if !GIVEN.swap(true, core::sync::atomic::Ordering::AcqRel) {
-        for (name, f) in dl_exports::TABLE { unsafe { sys_sexos_dl_provide(name.as_ptr(), name.len(), *f as *const () as usize) }; }
+        for (i, name) in dl_exports::NAMES.iter().enumerate() { unsafe { sys_sexos_dl_provide(name.as_ptr(), name.len(), dl_exports::address(i)) }; }
     }
     unsafe { sys_sexos_dlopen(path) }
 }
@@ -1037,6 +1125,10 @@ pub unsafe extern "C" fn realpath(path: *const c_char, resolved: *mut c_char) ->
     if out.is_null() { set_errno(12); return null_mut(); }
     unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), out as *mut u8, n as usize + 1) };
     out
+}
+#[no_mangle]
+pub unsafe extern "C" fn canonicalize_file_name(path: *const c_char) -> *mut c_char {
+    unsafe { realpath(path, null_mut()) }
 }
 /// No signal ever arrives, so waiting for one would never end.
 #[no_mangle]
