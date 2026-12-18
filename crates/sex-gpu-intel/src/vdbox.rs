@@ -252,6 +252,12 @@ pub struct HwDecodeProbe;
 impl HwDecodeProbe {
     /// Probe the GPU MMIO BAR for enabled VDBox (`VCS0`) and VeBox (`VECS0`) slices.
     ///
+    /// # Precondition (GT Forcewake)
+    /// The caller must hold GT forcewake (via [`crate::blit::forcewake`] or an already-awake
+    /// BAR0 GT domain) before calling `probe`; if RC6/GT power gating is active on `0x9140`,
+    /// an unclaimed read returns `0xFFFF_FFFF`. Use [`Self::probe_with_forcewake`] if forcewake
+    /// is not already held.
+    ///
     /// Never fakes hardware availability: returns [`VdboxProbeResult::Unavailable`] on
     /// non-Gen12 PCI IDs, unclaimed MMIO (`0xFFFF_FFFF`), or fused-off media engines.
     pub fn probe(m: &mut impl Mmio, vendor: u16, device: u16) -> VdboxProbeResult {
@@ -281,6 +287,25 @@ impl HwDecodeProbe {
             // Tiger Lake (Gen12) is the first Intel generation with hardware AV1 AVP decode.
             av1_avp: true,
         }
+    }
+
+    /// Acquire GT forcewake briefly, probe media fuse registers via [`Self::probe`], and
+    /// release GT forcewake before returning.
+    pub fn probe_with_forcewake(
+        m: &mut impl Mmio,
+        vendor: u16,
+        device: u16,
+        budget: u32,
+    ) -> VdboxProbeResult {
+        if !crate::supported(vendor, device) {
+            return VdboxProbeResult::Unavailable(ProbeUnavailableReason::UnsupportedPciDevice);
+        }
+        if forcewake(m, true, budget).is_err() {
+            return VdboxProbeResult::Unavailable(ProbeUnavailableReason::UnclaimedMmio);
+        }
+        let res = Self::probe(m, vendor, device);
+        let _ = forcewake(m, false, budget);
+        res
     }
 }
 
@@ -868,20 +893,26 @@ impl VdboxEngine {
         self.emit(&[cmd::SFC_LOCK_DW0, 1])?;
 
         // VEB_SURFACE_STATE (9 dwords): bind NV12/P010 input surface.
+        // Gen12 `mhw_vebox_hwcmd_g12_X.h` (`VEB_SURFACE_STATE_CMD::DW1`):
+        // Height-1 in `[31:18]`, Width-1 in `[17:4]` (matches `MFX_SURFACE_STATE` DW2).
         let mut veb_surf = [0u32; 9];
         veb_surf[0] = cmd::VEB_SURFACE_STATE_DW0;
-        veb_surf[1] = (job.src.width.saturating_sub(1) << 18) | (job.src.height.saturating_sub(1) << 4);
+        veb_surf[1] = ((job.src.height.saturating_sub(1) & 0x3fff) << 18)
+            | ((job.src.width.saturating_sub(1) & 0x3fff) << 4);
         veb_surf[2] = (job.src.format.mfx_surface_format() << 28) | job.src.stride.saturating_sub(1);
         veb_surf[3] = job.src.gpu_va as u32;
         veb_surf[4] = (job.src.gpu_va >> 32) as u32;
         veb_surf[5] = job.src.uv_offset / job.src.stride;
         self.emit(&veb_surf)?;
 
-        // SFC_STATE (16 dwords): output RGBA8888 + BT.709 CSC enable (`bit 0` DW1 = VeBox pipe,
-        // DW3 output format A8R8G8B8=1, DW14..15 output surface GPU VA).
+        // SFC_STATE (16 dwords): output RGBA8888 + BT.709 CSC enable.
+        // Gen12 `mhw_sfc_hwcmd_g12_X.h` (`SFC_STATE_CMD::DW1`):
+        // `SfcPipeMode[3:0]`: `0` = VEBOX pipe (`SFC_PIPE_MODE_VEBOX`),
+        // `1` = VDBox/VD pipe (`SFC_PIPE_MODE_VD`). Bit 8 enables BT.709 CSC coefficients.
+        const SFC_PIPE_MODE_VEBOX: u32 = 0;
         let mut sfc = [0u32; 16];
         sfc[0] = cmd::SFC_STATE_DW0;
-        sfc[1] = (1 << 0) | (u32::from(job.bt709) << 8); // InputFromVebox | CSC BT.709
+        sfc[1] = SFC_PIPE_MODE_VEBOX | (u32::from(job.bt709) << 8);
         sfc[2] = ((job.dst.height.saturating_sub(1) & 0x3fff) << 16)
             | (job.dst.width.saturating_sub(1) & 0x3fff);
         sfc[3] = (1 << 0) | (1 << 4); // OutputFormat A8R8G8B8 | CSCEnable

@@ -2245,12 +2245,6 @@ impl App {
         }
     }
 
-    fn record_present_busy(&mut self) {
-        if let Some(engine) = self.engine.as_mut() {
-            engine.record_present_busy();
-        }
-    }
-
     fn thumbnail(&mut self, window: &mut Window, ui: &Ui) -> bool {
         if self.bridge.is_empty() {
             return self.native_thumbnail(window, ui);
@@ -2946,9 +2940,6 @@ extern "C" fn run() -> ! {
                 dirty = true;
             } else if player {
                 if !dirty && status == app.status {
-                    if !window.ready() {
-                        app.record_present_busy();
-                    }
                     used_video_redraw = ui.redraw_video(&mut window, &app);
                 }
                 dirty = true;

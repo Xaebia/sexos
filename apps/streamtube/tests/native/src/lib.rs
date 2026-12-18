@@ -4,8 +4,10 @@ extern crate alloc;
 mod fullscreen_ui;
 #[path = "../../../src/launch.rs"]
 mod launch;
+#[allow(dead_code)]
 #[path = "../../../src/native.rs"]
 mod native;
+#[allow(dead_code)]
 #[path = "../../../src/pipeline.rs"]
 mod pipeline;
 
@@ -254,7 +256,7 @@ fn select_4k60_and_prefer_60fps_over_30fps() {
 
 #[test]
 fn frame_pacer_sub_ms_60fps_zero_drop_and_late_frame_policy() {
-    use pipeline::{FramePacer, PaceDecision};
+    use sex_scanout_pacing::{FramePacer, PaceDecision};
 
     let mut pacer = FramePacer::new(60, 1);
     assert_eq!(pacer.frame_period_us(), 16_666);
@@ -311,7 +313,7 @@ fn frame_pacer_sub_ms_60fps_zero_drop_and_late_frame_policy() {
 
 #[test]
 fn frame_ring_zero_alloc_backpressure_and_av_sync() {
-    use pipeline::FrameRing;
+    use sex_scanout_pacing::FrameRing;
 
     let mut ring = FrameRing::new(320, 180, 4).expect("preallocate 4 slots");
     assert_eq!(ring.capacity(), 4);
@@ -378,9 +380,10 @@ fn chunk_cache_sorted_binary_search_and_pipelined_prefetch() {
 
 #[test]
 fn yuv420p_and_blit_4k60_throughput_benchmark() {
-    use pipeline::{
-        blit_contained_fast, downscale_2x2_bgr0, yuv420p_downscale_2x2_to_bgr0,
-        yuv420p_to_bgr0_fast, FramePacer, FrameRing, PaceDecision,
+    use pipeline::blit_contained_fast;
+    use sex_scanout_pacing::{
+        downscale_2x2_bgr0, yuv420p_downscale_2x2_to_bgr0, yuv420p_to_bgr0_fast, FramePacer,
+        FrameRing, PaceDecision,
     };
     use std::time::Instant;
 
@@ -492,4 +495,29 @@ fn upgraded_machine_streamtube_config_loads_untouched() {
     assert!(!empty.audio_only);
     assert_eq!(empty.quality, 1080);
     assert!(!empty.high_resolution);
+}
+
+#[test]
+fn shared_present_gate_skips_redraw_on_skip_late_and_drop_busy() {
+    use sex_scanout_pacing::{HwDecodeBackend, PresentAction, SharedPresentGate};
+
+    let mut gate = SharedPresentGate::new(60, 1, HwDecodeBackend::SoftwareFallback);
+    let mut redraws = 0u64;
+    let mut step_draw = |wall_us: i64, late_us: i64, behind: bool, ready: bool| -> PresentAction {
+        let action = gate.evaluate_present(wall_us, late_us, behind, ready);
+        if matches!(action, PresentAction::Present) {
+            redraws += 1;
+        }
+        action
+    };
+
+    assert_eq!(step_draw(16_667, 0, false, true), PresentAction::Present);
+    assert_eq!(step_draw(33_334, 20_000, true, true), PresentAction::SkipLate);
+    assert_eq!(step_draw(50_000, 0, false, false), PresentAction::DropBusy);
+    assert_eq!(step_draw(125_000, 1_000, true, true), PresentAction::Present);
+
+    assert_eq!(redraws, 2);
+    assert_eq!(gate.pacer.telemetry.frames_presented, 2);
+    assert_eq!(gate.pacer.telemetry.frames_dropped_late, 1);
+    assert_eq!(gate.pacer.telemetry.frames_dropped_busy, 1);
 }

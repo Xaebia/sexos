@@ -277,12 +277,13 @@ impl Media {
                         self.first_picture_tick = sex_pdx::get_ticks();
                         sex_pdx::serial_record!("[web.media.first_frame] node={} at_ms={} w={} h={} mse={}",
                             self.node, at_ms, self.size.0, self.size.1, self.mse.is_some() as u8);
-                        let _ = p.evaluate_present(true);
-                        drew = true;
-                        self.frames += 1;
-                    } else if matches!(p.evaluate_present(true), PresentAction::Present) {
-                        drew = true;
-                        self.frames += 1;
+                    }
+                    match p.evaluate_present(true) {
+                        PresentAction::Present => {
+                            drew = true;
+                            self.frames += 1;
+                        }
+                        PresentAction::SkipLate | PresentAction::DropBusy => {}
                     }
                     if self.relay.is_some() && (self.frames == 1 || self.frames == 30 || self.frames == 60 || self.frames % 300 == 0) {
                         let picture = p.picture();

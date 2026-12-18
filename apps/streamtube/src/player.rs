@@ -10,12 +10,11 @@ use alloc::{
     vec::Vec,
 };
 use crate::pipeline::{
-    ChunkCache as Cache, FramePacer, PlaybackTelemetry, STREAM_CACHE_BYTES, STREAM_PIECE,
-    STREAM_PREFETCH_BYTES,
+    ChunkCache as Cache, STREAM_CACHE_BYTES, STREAM_PIECE, STREAM_PREFETCH_BYTES,
 };
 use core::cell::RefCell;
 use sex_app::{Window, files, net};
-use sex_media::{Decoder, Player, Source, Step};
+use sex_media::{Decoder, PlaybackTelemetry, Player, PresentAction, Source, Step};
 
 const PIECE: u64 = STREAM_PIECE;
 const CACHE: usize = STREAM_CACHE_BYTES;
@@ -667,7 +666,6 @@ pub struct Playback {
     /// to rebuffer (the person's own pause is `pause`).
     stall_since: Option<u64>,
     rebuffering: Option<u64>,
-    pacer: FramePacer,
     last_perf_log: u64,
 }
 
@@ -689,7 +687,6 @@ impl Playback {
             high_resolution: false,
             stall_since: None,
             rebuffering: None,
-            pacer: FramePacer::new(60, 1),
             last_perf_log: sex_pdx::get_ticks(),
         }
     }
@@ -759,7 +756,11 @@ impl Playback {
     }
 
     pub fn cancel(&mut self, window: &mut Window) {
-        if self.pacer.telemetry.frames_presented > 0 {
+        if self
+            .player
+            .as_ref()
+            .is_some_and(|p| p.telemetry().frames_presented > 0)
+        {
             self.log_perf("total");
         }
         for track in core::iter::once(&mut self.primary).chain(self.audio.iter_mut()) {
@@ -789,18 +790,10 @@ impl Playback {
         }
     }
 
-    pub fn record_present_busy(&mut self) {
-        self.pacer.record_drop_busy();
-    }
-
-    #[allow(dead_code)]
     pub fn telemetry(&self) -> PlaybackTelemetry {
-        self.player.as_ref().map_or(self.pacer.telemetry, |p| {
-            let mut t = p.telemetry();
-            t.frames_dropped_busy = self.pacer.telemetry.frames_dropped_busy;
-            t.rebuffer_count = self.pacer.telemetry.rebuffer_count;
-            t
-        })
+        self.player
+            .as_ref()
+            .map_or_else(PlaybackTelemetry::default, |p| p.telemetry())
     }
 
     fn log_perf(&self, tag: &str) {
@@ -848,7 +841,6 @@ impl Playback {
             let info = &decoder.info;
             let (width, height) = if info.width > 0 && info.height > 0 {
                 let (numerator, denominator) = info.fps;
-                self.pacer = FramePacer::new(numerator, denominator);
                 let fps = numerator
                     .saturating_add(denominator / 2)
                     .checked_div(denominator)
@@ -926,51 +918,46 @@ impl Playback {
                     self.audio.as_ref().map_or(0, |a| a.ahead().min(u32::MAX as u64))
                 );
                 player.pause();
-                self.pacer.telemetry.rebuffer_count += 1;
+                player.record_rebuffer();
                 self.rebuffering = Some(now);
                 return Update::Buffering;
             }
         } else {
             self.stall_since = None;
         }
-        let prev_dropped = player.dropped_late();
         let step = player.step();
-        let new_dropped = player.dropped_late();
-        for _ in prev_dropped..new_dropped {
-            self.pacer.record_drop_late();
-        }
-        self.pacer.telemetry.ring_depth = player.queue_len().min(u16::MAX as usize) as u16;
-        self.pacer.telemetry.ring_cap = player.queue_cap().min(u16::MAX as usize) as u16;
-        let dec_us = player.last_decode_us();
-        if dec_us > 0 {
-            self.pacer.record_decode_us(dec_us);
-        }
         self.position = player.time_ms().max(0) as u64;
         if let Some(error) = player.error() {
             let mut text = [0; 128];
             return Update::Failed(format!("Playback failed ({})", error.text(&mut text)));
         }
         match step {
-            Step::Picture { n, at_ms } => {
-                self.shown = true;
-                let wall_us = sex_media::monotonic_us() as i64;
-                self.pacer.record_present(wall_us, player.last_late_us());
-                let _ = player.evaluate_present(true);
-                if n < 3 || n % 150 == 0 {
-                    sex_pdx::serial_record!(
-                        "[streamtube.player.frame] n={} ms={} pcm_played={} worst_late_ms={}",
-                        n,
-                        at_ms,
-                        player.played(),
-                        player.late_ms
-                    );
+            Step::Picture { n, at_ms } => match player.evaluate_present(window.ready()) {
+                PresentAction::Present => {
+                    self.shown = true;
+                    if n < 3 || n % 150 == 0 {
+                        sex_pdx::serial_record!(
+                            "[streamtube.player.frame] n={} ms={} pcm_played={} worst_late_ms={}",
+                            n,
+                            at_ms,
+                            player.played(),
+                            player.late_ms
+                        );
+                    }
+                    if now.saturating_sub(self.last_perf_log) >= PERF_LOG_MS {
+                        self.last_perf_log = now;
+                        self.log_perf("live");
+                    }
+                    Update::Frame
                 }
-                if now.saturating_sub(self.last_perf_log) >= PERF_LOG_MS {
-                    self.last_perf_log = now;
-                    self.log_perf("live");
+                PresentAction::SkipLate | PresentAction::DropBusy => {
+                    if now.saturating_sub(self.last_perf_log) >= PERF_LOG_MS {
+                        self.last_perf_log = now;
+                        self.log_perf("live");
+                    }
+                    Update::Waiting
                 }
-                Update::Frame
-            }
+            },
             Step::Wait { .. } => Update::Waiting,
             Step::Paused => Update::Paused,
             Step::Ended => {

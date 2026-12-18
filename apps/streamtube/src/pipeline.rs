@@ -6,16 +6,8 @@
 //! `blit_contained_fast`) so Stream Tube, `qupid-player`, Qupid, and Kaleidoscope
 //! share a single decode -> frame queue -> scanout pacing -> present path.
 
-#![allow(dead_code)]
-
 use alloc::vec::Vec;
-pub use sex_scanout_pacing::{
-    blit_contained_fast, downscale_2x2_bgr0, nv12_downscale_2x2_to_pixel, nv12_to_bgr0_fast,
-    nv12_to_pixel_reference, nv12_to_rgba_fast, yuv420p_downscale_2x2_to_bgr0,
-    yuv420p_to_bgr0_fast, FramePacer, FrameRing, FrameSlot, HwDecodeBackend, HwDecodeProbe,
-    PaceDecision, PlaybackTelemetry, PresentAction, SharedPresentGate, DEFAULT_FRAME_PERIOD_US,
-    MAX_SKIP_GAP_US,
-};
+pub use sex_scanout_pacing::blit_contained_fast;
 
 /// 512 KiB HTTP Range pieces: halves round-trip overhead vs 256 KiB for 4K60 streams.
 pub const STREAM_PIECE: u64 = 512 * 1024;
@@ -113,14 +105,6 @@ impl ChunkCache {
             live,
             short: false,
         }
-    }
-
-    pub fn cached_bytes(&self) -> usize {
-        self.bytes
-    }
-
-    pub fn piece_size(&self) -> u64 {
-        self.piece_size
     }
 
     /// Binary-search lookup for the chunk containing `at` in `O(log N)`.

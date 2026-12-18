@@ -1094,6 +1094,41 @@ mod tests {
     }
 
     #[test]
+    fn nv12_to_rgba_non_multiple_of_8_tail_matches_scalar_reference() {
+        // Widths 34 (8*4 + 2 -> exercises rem_len >= 2 pair loop) and 35 (odd trailing pixel).
+        for w in [34usize, 35usize] {
+            let h = 4usize;
+            let (y_stride, uv_stride, dst_stride) = (40usize, 44usize, 40usize);
+            let mut y_plane = vec![0u8; y_stride * h];
+            let mut uv_plane = vec![0u8; uv_stride * (h / 2)];
+            for row in 0..h {
+                for col in 0..w {
+                    y_plane[row * y_stride + col] = ((row * 31 + col * 13 + 17) % 240 + 8) as u8;
+                }
+            }
+            for row in 0..(h / 2) {
+                for col in 0..w.div_ceil(2) {
+                    uv_plane[row * uv_stride + col * 2] = ((row * 43 + col * 29 + 11) % 256) as u8;
+                    uv_plane[row * uv_stride + col * 2 + 1] =
+                        ((row * 53 + col * 17 + 97) % 256) as u8;
+                }
+            }
+
+            let mut fast_bgr0 = vec![0x5555_5555u32; dst_stride * h];
+            let mut ref_bgr0 = vec![0x5555_5555u32; dst_stride * h];
+            nv12_to_bgr0_fast(&y_plane, y_stride, &uv_plane, uv_stride, w, h, &mut fast_bgr0, dst_stride);
+            nv12_to_pixel_reference(&y_plane, y_stride, &uv_plane, uv_stride, w, h, &mut ref_bgr0, dst_stride, 0);
+            assert_eq!(fast_bgr0, ref_bgr0, "bgr0 mismatch for width {w}");
+
+            let mut fast_rgba = vec![0x5555_5555u32; dst_stride * h];
+            let mut ref_rgba = vec![0x5555_5555u32; dst_stride * h];
+            nv12_to_rgba_fast(&y_plane, y_stride, &uv_plane, uv_stride, w, h, &mut fast_rgba, dst_stride);
+            nv12_to_pixel_reference(&y_plane, y_stride, &uv_plane, uv_stride, w, h, &mut ref_rgba, dst_stride, 0xFF00_0000);
+            assert_eq!(fast_rgba, ref_rgba, "rgba mismatch for width {w}");
+        }
+    }
+
+    #[test]
     fn shared_present_gate_enforces_skip_busy_and_telemetry() {
         let mut gate = SharedPresentGate::new(60, 1, HwDecodeBackend::SoftwareFallback);
         assert_eq!(gate.evaluate_present(16_667, 100, false, true), PresentAction::Present);

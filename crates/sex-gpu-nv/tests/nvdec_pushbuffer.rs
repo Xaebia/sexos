@@ -64,6 +64,10 @@ fn c7b0_ampere_av1_and_c4b0_h264_golden_pushbuffers() {
     assert_eq!(w[exec_pos + 4], fence_va as u32);
     assert_eq!(w[exec_pos + 5], 0xdead_0001);
     assert_eq!(w[exec_pos + 6], SEMAPHORE_D_RELEASE_32BIT);
+    assert_eq!(
+        SEMAPHORE_D_RELEASE_32BIT,
+        sex_satin::push::REPORT_SEMAPHORE_D_ONE_WORD
+    );
 
     // Also verify Turing 0xC4B0 H.264 class allocation & pushbuffer.
     let mut c4_words = [0u32; NvdecPushbufferBuilder::MAX_WORDS];

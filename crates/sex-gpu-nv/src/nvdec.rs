@@ -424,8 +424,19 @@ pub enum NvdecCodecAppId {
 pub const EXECUTE_NOTIFY: u32 = 1 << 0;
 pub const EXECUTE_AWAKEN: u32 = 1 << 8;
 
-/// `NVC7B0_SEMAPHORE_D` flags (release + 32-bit payload).
-pub const SEMAPHORE_D_RELEASE_32BIT: u32 = 1 << 0;
+/// Rule 9 assumption (`clc7b0.h` is not yet vendored in `crates/sex-satin/nvidia-classes/`):
+/// Engine-level `NVC7B0_SEMAPHORE_D` (`0x024c`) follows the NVIDIA engine semaphore layout
+/// verified in `crates/sex-satin/nvidia-classes/clc7c0.h` (`NVC7C0_SET_REPORT_SEMAPHORE_D`):
+/// `OPERATION_RELEASE = 0` (`[1:0] = 0`) and `STRUCTURE_SIZE_ONE_WORD = 1 << 28` (`[28:28] = 1`,
+/// matching `sex_satin::push::REPORT_SEMAPHORE_D_ONE_WORD`).
+/// Note that host-channel `clc56f.h` uses different encodings (`NVC56F_SEMAPHORED_OPERATION_RELEASE = 2`
+/// vs `1 = ACQUIRE`, and `NVC56F_SEM_EXECUTE_OPERATION_RELEASE = 1 | (1 << 20)` in `nvk_queue.rs`);
+/// verify `NVC7B0_SEMAPHORE_D` against a physical GA104 (`x17`) trace or vendored `clc7b0.h`
+/// before live NVDEC submission.
+pub const SEMAPHORE_D_OPERATION_RELEASE: u32 = 0;
+pub const SEMAPHORE_D_STRUCTURE_SIZE_ONE_WORD: u32 = sex_satin::push::REPORT_SEMAPHORE_D_ONE_WORD;
+pub const SEMAPHORE_D_RELEASE_32BIT: u32 =
+    SEMAPHORE_D_OPERATION_RELEASE | SEMAPHORE_D_STRUCTURE_SIZE_ONE_WORD;
 
 /// Maximum DPB surface slots addressable by `SET_PICTURE_LUMA/CHROMA_OFFSET(0..15)`.
 pub const MAX_DPB_SLOTS: usize = 16;

@@ -39,6 +39,7 @@ struct MediaGpu {
     expected_ccid: u32,
     head: u64,
     media_cmds: Vec<u32>,
+    media_packets: Vec<Vec<u32>>,
     pending: Option<(u32, u32)>,
 }
 
@@ -50,6 +51,7 @@ impl MediaGpu {
             expected_ccid,
             head: 0,
             media_cmds: Vec::new(),
+            media_packets: Vec::new(),
             pending: None,
         }
     }
@@ -104,7 +106,9 @@ impl MediaGpu {
                 3 => {
                     // GFXPIPE media command: DW0[11:0] = dwords - 2
                     let dwords = ((w & 0xfff) + 2) as u64;
+                    let pkt = (0..dwords).map(|i| at(self.head + i * 4)).collect::<Vec<_>>();
                     self.media_cmds.push(w);
+                    self.media_packets.push(pkt);
                     dwords
                 }
                 c => panic!("unexpected client {c}"),
@@ -146,7 +150,7 @@ fn hw_decode_probe_honest_capability_and_fallback() {
     // Tiger Lake 0x9a49 with VCS0 (bit 0 = 0) and VECS0 (bit 16 = 0) active.
     g.regs.insert(GEN11_GT_VEBOX_VDBOX_DISABLE, 0);
     assert_eq!(
-        HwDecodeProbe::probe(&mut g, 0x8086, 0x9a49),
+        HwDecodeProbe::probe_with_forcewake(&mut g, 0x8086, 0x9a49, 10),
         VdboxProbeResult::Available {
             vcs_mask: 0b101,
             vecs_mask: 1,
@@ -228,9 +232,22 @@ fn vcs0_golden_mfx_hcp_avp_ring_submission_and_fence() {
             cmd::MFD_AVC_BSD_OBJECT_DW0,
         ]
     );
+    // Assert exact MFX_SURFACE_STATE (pkt 1) and MFX_AVC_IMG_STATE (pkt 4) payload dwords.
+    let mfx_surf = &g.media_packets[1];
+    assert_eq!(mfx_surf[1], 0); // Surface ID 0
+    assert_eq!(mfx_surf[2], ((1080 - 1) << 18) | ((1920 - 1) << 4));
+    assert_eq!(mfx_surf[3], (4 << 28) | (1 << 27) | (1920 - 1)); // Planar 4:2:0 8-bit | interleave | pitch-1
+    assert_eq!(mfx_surf[4], 1080); // U(Cb) Y offset
+    let avc_img = &g.media_packets[4];
+    let mb_w = 1920u32.div_ceil(16);
+    let mb_h = 1080u32.div_ceil(16);
+    assert_eq!(avc_img[1], mb_w * mb_h - 1);
+    assert_eq!(avc_img[2], ((mb_h - 1) << 16) | (mb_w - 1));
+    assert_eq!(avc_img[4], (1 << 13) | (1 << 10) | (1 << 7));
 
     // Now test HEVC HCP & AV1 AVP packet sequences on the same VCS0 ring.
     g.media_cmds.clear();
+    g.media_packets.clear();
     let hevc_slice = VdboxBitstreamSlice {
         codec: VdboxCodec::Hevc,
         ..avc_slice
@@ -261,6 +278,11 @@ fn vcs0_golden_mfx_hcp_avp_ring_submission_and_fence() {
             cmd::AVP_BSD_OBJECT_DW0,
         ]
     );
+    // Assert HCP_PIC_STATE (pkt 3) and AVP_PIC_STATE (pkt 9) dimensions.
+    let min_cb_w = 1920u32.div_ceil(8) - 1;
+    let min_cb_h = 1080u32.div_ceil(8) - 1;
+    assert_eq!(g.media_packets[3][1], (min_cb_h << 16) | min_cb_w);
+    assert_eq!(g.media_packets[9][1], ((1080 - 1) << 16) | (1920 - 1));
 }
 
 #[test]
@@ -306,6 +328,22 @@ fn vecs0_sfc_nv12_to_rgba_golden_pushbuffer() {
             cmd::SFC_FRAME_START_DW0,
         ]
     );
+    // Assert exact VEB_SURFACE_STATE DW1 (Height-1[31:18], Width-1[17:4]) & SFC_STATE payload dwords.
+    let veb_surf = &g.media_packets[1];
+    assert_eq!(veb_surf[1], ((1080 - 1) << 18) | ((1920 - 1) << 4));
+    assert_eq!(veb_surf[2], (4 << 28) | (1920 - 1));
+    assert_eq!(veb_surf[3], GPU as u32);
+    assert_eq!(veb_surf[5], 1080);
+
+    let sfc = &g.media_packets[2];
+    // Gen12 mhw_sfc_hwcmd_g12_X.h: SfcPipeMode[3:0] = 0 (VEBOX), BT.709 bit 8 = 1.
+    assert_eq!(sfc[1], 1 << 8);
+    assert_eq!(sfc[2], ((1080 - 1) << 16) | (1920 - 1));
+    assert_eq!(sfc[3], (1 << 0) | (1 << 4));
+    assert_eq!(sfc[4], (STRIDE as u32) - 1);
+    assert_eq!(sfc[14], (GPU + SPAN) as u32);
+    assert_eq!(sfc[15], ((GPU + SPAN) >> 32) as u32);
+
     // Reject wrong engine / invalid surface pairings cleanly.
     assert_eq!(VeboxSfcJob::new(dst, src, true), Err(Error::BadArgument));
 }
