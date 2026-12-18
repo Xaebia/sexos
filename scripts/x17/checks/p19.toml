@@ -1,0 +1,16 @@
+# P19 (Category D, required): Docs and the public face.
+# Full #1557 proof still requires a stranger installing SexOS from the fixed
+# docs site (#1349) onto an x17 following the guide.
+name = "p19-docs-public-face"
+about = "Docs and release baseline: system status clean and zero crash records on the target image"
+proof = "P3"
+
+[[step]]
+send = "status"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'spindle']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

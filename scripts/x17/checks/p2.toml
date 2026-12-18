@@ -1,0 +1,29 @@
+# P2 (Category A, required): x17 R1 hardware checklist and replay traces.
+# Full #1557 proof still requires every device in docs/HARDWARE.md green with
+# a hardware-replay trace (UVC, DMIC, HDMI audio, AlienFX, AWCC fans, TB/USB-C, SD, VRR).
+name = "p2-x17-hardware"
+about = "x17 hardware: Intel display & HDA replay traces complete with dropped=0, ACPI tables loaded"
+proof = "P3"
+
+[[step]]
+send = "hw trace.intel_display"
+wait = 8
+expect = ['\[trace\.intel_display\] end=1 events=\d+ dropped=0']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "hw trace.hda"
+wait = 8
+expect = ['\[trace\.hda\] end=1 events=\d+ dropped=0']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "hw sexacpi.tables"
+wait = 6
+expect = ['\[sexacpi\.tables\] loaded=\d+ of=\d+ oems=\[']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexdisplay', 'sexbell', 'sexacpi']

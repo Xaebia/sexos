@@ -1,0 +1,32 @@
+# P4 (Category A, hardware_optional: wpa3_ap, wireguard_peer, smb_share): Networking.
+# Full #1557 proof still requires joining WPA3 Wi-Fi, bringing up WireGuard,
+# and opening a file from an SMB share in Loom.
+name = "p4-networking"
+about = "Networking: Wi-Fi block-ack session active, link status up, HTTPS fetch works"
+proof = "P4"
+
+[[step]]
+send = "wifi"
+wait = 8
+expect = ['\[wifi\.link\.now4\] ba tid=\d+ ']
+forbid = ['tests: ba=off', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+grep = '\[wifi\.ba\] sessions=\d+ declined=\d+ flushes=\d+ open=\d+ tids=0x[0-9a-f]*[13579bdf]\b'
+within = 5
+
+[[step]]
+send = "net"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexnet']
+
+[[step]]
+send = "fetch https://example.com/ p4.html"
+wait = 20
+expect = ['Saved \d+ bytes']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexnet']

@@ -1,0 +1,32 @@
+# P11 (Category B, required): Zebra on the RTX (Bobbin/Satin compute smoke gate).
+# Full #1557 proof still requires Vegavis answering a question on the RTX from
+# SOMA's model at a measured tokens per second, logged (no llama.cpp).
+name = "p11-zebra-rtx"
+about = "Zebra on RTX foundation: Bobbin vector_add passes cpu and satin (1000/1000 each) without crashes"
+proof = "P3"
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['driver_held|rm\.ready']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run bobbinrun"
+wait = 20
+
+[[step]]
+send = "hw bobbinrun"
+wait = 6
+expect = [
+  '\[bobbinrun\] compiled kernel=vector_add bytes=\d+ regs=\d+',
+  '\[bobbinrun\] pass=cpu fence=0xb0bb1001 expected=0xb0bb1001 ok=1000 untouched=24 wrong=0',
+  '\[bobbinrun\] pass=satin fence=0xb0bb1002 expected=0xb0bb1002 ok=1000 untouched=24 wrong=0',
+  '\[bobbinrun\] complete kernel=vector_add n=1000 passes=cpu,satin',
+]
+forbid = ['bobbinrun\.fatal', '\[bobbinrun\] stopped', 'lost=[1-9]', '(?i)panic']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexgpu-nv']

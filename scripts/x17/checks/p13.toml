@@ -1,0 +1,24 @@
+# P13 (Category C, hardware_optional: gamepad): Foreplay games as SexOS programs.
+# Full #1557 proof still requires Fernbank Island launching from Sexport on the
+# x17 with gamepads and full screen.
+name = "p13-foreplay-games"
+about = "Foreplay games: Sexport launcher ready with games list, screenshot, zero crashes"
+proof = "P4"
+
+[[step]]
+send = "run sexport"
+wait = 15
+
+[[step]]
+send = "hw sexport"
+wait = 6
+expect = ['\[sexport\.ready\] target=\d+ task=\d+ games=\d+']
+forbid = ['sexport\.fatal', '(?i)panic']
+
+[[step]]
+shot = "p13-foreplay-sexport.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexport']

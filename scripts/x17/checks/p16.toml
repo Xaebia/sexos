@@ -1,0 +1,16 @@
+# P16 (Category D, required): Sexshop and the app SDK.
+# Full #1557 proof still requires an app built outside the tree to graft,
+# update, and prune cleanly from a signed catalogue.
+name = "p16-sexshop-sdk"
+about = "Sexshop and SDK: pkg list responds cleanly without crashing sexfiles or spindle"
+proof = "P3"
+
+[[step]]
+send = "pkg list"
+wait = 8
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexfiles', 'spindle']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexfiles', 'spindle']

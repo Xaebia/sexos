@@ -4,6 +4,7 @@
 
   run_checks.py --train test/x17-N [--only NAME ...] [--out DIR]
   run_checks.py --check scripts/x17/checks/foo.toml          one file, no train needed
+  run_checks.py --suite v1.0-beta [--skip-unattached] [--hardware TAG ...] [--out DIR]
 
 Run it on the Mac after the train is installed and the x17 is tethered (tether_host.py
 serve running, Spindle connected). For every series the train carries, it runs the
@@ -42,7 +43,7 @@ fails (results.md says so) and the exit is 2.
 
 Exit 0 when every check that ran passed, 1 when one failed, 2 when the tether is down.
 """
-import argparse, json, os, re, subprocess, sys, time
+import argparse, datetime, json, os, re, subprocess, sys, time
 from pathlib import Path
 
 try:
@@ -53,6 +54,13 @@ except ModuleNotFoundError:
 ROOT = Path(__file__).resolve().parents[2]
 WORK = Path.home() / 'Projects/Sex/sexwork/tether'
 RECORD = '.x17-train.json'
+SUITES = {'v1.0-beta': Path(__file__).resolve().parent / 'beta_suite.toml'}
+SUITE_SCHEMA = 'sexos.beta_suite/1'
+REPORT_SCHEMA = 'sexos.beta_gate_report/1'
+VALID_CATEGORIES = ('A', 'B', 'C', 'D')
+VALID_TIERS = ('required', 'hardware_optional')
+VALID_ASSERTIONS = ('tether', 'serial', 'log', 'screenshot')
+EXPECTED_BETA_LANES = tuple(f'P{i}' for i in range(1, 20))
 
 
 def default_host():
@@ -212,20 +220,472 @@ def table(title, results):
     return '\n'.join(lines) + '\n'
 
 
+def parse_csv_flags(values):
+    items = []
+    for v in values or ():
+        for part in str(v).split(','):
+            part = part.strip()
+            if part and part not in items:
+                items.append(part)
+    return items
+
+
+def resolve_suite_path(suite_arg):
+    if suite_arg in SUITES:
+        return SUITES[suite_arg]
+    p = Path(suite_arg)
+    if p.is_file():
+        return p
+    raise ValueError(f'unknown suite {suite_arg!r} (known: {", ".join(sorted(SUITES))}, or pass a TOML file path)')
+
+
+def infer_assertions(check_data):
+    found = set()
+    for step in check_data.get('step', []):
+        if 'send' in step:
+            found.add('tether')
+            if step.get('expect') or step.get('forbid'):
+                found.add('serial')
+        if 'grep' in step:
+            found.add('log')
+        if any(k in step for k in ('keys', 'type', 'click', 'point', 'scroll')):
+            found.add('tether')
+        if 'shot' in step:
+            found.add('screenshot')
+    return found
+
+
+def toposort_lanes(lanes):
+    by_id = {ln['id']: ln for ln in lanes}
+    order_idx = {ln['id']: i for i, ln in enumerate(lanes)}
+    indeg = {ln['id']: 0 for ln in lanes}
+    children = {ln['id']: [] for ln in lanes}
+    for ln in lanes:
+        for dep in ln['depends_on']:
+            children[dep].append(ln['id'])
+            indeg[ln['id']] += 1
+    ready = sorted((lid for lid, d in indeg.items() if d == 0), key=order_idx.__getitem__)
+    out = []
+    while ready:
+        cur = ready.pop(0)
+        out.append(by_id[cur])
+        for nxt in children[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                ready.append(nxt)
+                ready.sort(key=order_idx.__getitem__)
+    if len(out) != len(lanes):
+        cyclic = sorted(lid for lid, d in indeg.items() if d > 0)
+        raise ValueError(f'dependency cycle involving lanes: {", ".join(cyclic)}')
+    return out
+
+
+def _resolve_repo_file(rel_path, repo_root):
+    p = Path(rel_path)
+    return p if p.is_absolute() else repo_root / p
+
+
+def load_suite(suite_path, repo_root=ROOT):
+    suite_path = Path(suite_path)
+    data = tomllib.loads(suite_path.read_text())
+    if data.get('schema') != SUITE_SCHEMA:
+        raise ValueError(f'{suite_path}: expected schema = {SUITE_SCHEMA!r}, got {data.get("schema")!r}')
+    name = data.get('name', '').strip()
+    if not name:
+        raise ValueError(f'{suite_path}: missing suite name')
+    raw_lanes = data.get('lane', [])
+    if not raw_lanes:
+        raise ValueError(f'{suite_path}: suite declares no [[lane]] entries')
+    seen_ids = set()
+    lanes = []
+    for raw in raw_lanes:
+        lid = str(raw.get('id', '')).strip()
+        if not lid or lid in seen_ids:
+            raise ValueError(f'{suite_path}: missing or duplicate lane id {lid!r}')
+        seen_ids.add(lid)
+        cat = raw.get('category')
+        if cat not in VALID_CATEGORIES:
+            raise ValueError(f'{suite_path}: lane {lid} has invalid category {cat!r}')
+        tier = raw.get('tier')
+        if tier not in VALID_TIERS:
+            raise ValueError(f'{suite_path}: lane {lid} has invalid tier {tier!r}')
+        hw = list(raw.get('hardware', []))
+        if any(not isinstance(h, str) or not h.strip() for h in hw):
+            raise ValueError(f'{suite_path}: lane {lid} has invalid hardware tag in {hw!r}')
+        if tier == 'required' and hw:
+            raise ValueError(f'{suite_path}: required lane {lid} must not declare optional hardware {hw!r}')
+        check_rel = str(raw.get('check', '')).strip()
+        check_path = _resolve_repo_file(check_rel, repo_root)
+        if not check_rel or not check_path.is_file():
+            raise ValueError(f'{suite_path}: lane {lid} check file not found: {check_rel}')
+        check_text = check_path.read_text()
+        check_data = tomllib.loads(check_text)
+        if not check_data.get('step'):
+            raise ValueError(f'{check_path}: lane {lid} check file has no [[step]] entries')
+        assertions = list(raw.get('assertions', []))
+        if not assertions or any(a not in VALID_ASSERTIONS for a in assertions):
+            raise ValueError(f'{suite_path}: lane {lid} has invalid assertions {assertions!r}')
+        actual = infer_assertions(check_data)
+        missing_asserts = sorted(set(assertions) - actual)
+        if missing_asserts:
+            raise ValueError(f'{suite_path}: lane {lid} declares assertions {missing_asserts} not exercised by {check_rel}')
+        lanes.append({
+            'id': lid,
+            'name': str(raw.get('name', lid)).strip(),
+            'title': str(raw.get('title', lid)).strip(),
+            'category': cat,
+            'tier': tier,
+            'check': check_rel,
+            'depends_on': list(raw.get('depends_on', [])),
+            'hardware': hw,
+            'assertions': assertions,
+            'proof_goal': str(raw.get('proof_goal', '')).strip(),
+            'status_note': str(raw.get('status_note', '')).strip(),
+            '_check_text': check_text,
+        })
+    if name == 'v1.0-beta':
+        missing = [lid for lid in EXPECTED_BETA_LANES if lid not in seen_ids]
+        if missing:
+            raise ValueError(f'{suite_path}: v1.0-beta suite missing lanes: {", ".join(missing)}')
+    by_id = {ln['id']: ln for ln in lanes}
+    for ln in lanes:
+        for dep in ln['depends_on']:
+            if dep == ln['id'] or dep not in by_id:
+                raise ValueError(f'{suite_path}: lane {ln["id"]} has invalid depends_on entry {dep!r}')
+            if ln['tier'] == 'required' and by_id[dep]['tier'] == 'hardware_optional':
+                raise ValueError(f'{suite_path}: required lane {ln["id"]} cannot depend on hardware_optional lane {dep}')
+    ordered = toposort_lanes(lanes)
+    preflight_rel = str(data.get('preflight', '')).strip()
+    preflight_text = None
+    if preflight_rel:
+        pp = _resolve_repo_file(preflight_rel, repo_root)
+        if not pp.is_file():
+            raise ValueError(f'{suite_path}: preflight check not found: {preflight_rel}')
+        preflight_text = pp.read_text()
+        if not tomllib.loads(preflight_text).get('step'):
+            raise ValueError(f'{pp}: preflight check has no [[step]] entries')
+    return {
+        'schema': SUITE_SCHEMA,
+        'name': name,
+        'title': str(data.get('title', name)).strip(),
+        'issue': data.get('issue'),
+        'tag': str(data.get('tag', '')).strip(),
+        'preflight': preflight_rel or None,
+        '_preflight_text': preflight_text,
+        'lanes': ordered,
+    }
+
+
+def suite_counts(lanes):
+    req = [ln for ln in lanes if ln['tier'] == 'required']
+    opt = [ln for ln in lanes if ln['tier'] == 'hardware_optional']
+    return {
+        'total': len(lanes),
+        'passed': sum(ln['status'] == 'PASS' for ln in lanes),
+        'failed': sum(ln['status'] == 'FAIL' for ln in lanes),
+        'skipped': sum(ln['status'] == 'SKIPPED' for ln in lanes),
+        'required_total': len(req),
+        'required_passed': sum(ln['status'] == 'PASS' for ln in req),
+        'required_failed': sum(ln['status'] == 'FAIL' for ln in req),
+        'required_skipped': sum(ln['status'] == 'SKIPPED' for ln in req),
+        'optional_total': len(opt),
+        'optional_passed': sum(ln['status'] == 'PASS' for ln in opt),
+        'optional_failed': sum(ln['status'] == 'FAIL' for ln in opt),
+        'optional_skipped': sum(ln['status'] == 'SKIPPED' for ln in opt),
+    }
+
+
+def suite_table(report):
+    lines = [
+        f'## {report["title"]} ({report["suite"]})',
+        '',
+        '| Lane | Cat | Tier | Status | Steps | Time | Assertions | Detail |',
+        '|---|---|---|---|---|---|---|---|',
+    ]
+    if report.get('preflight'):
+        pf = report['preflight']
+        lines.append(
+            f'| preflight | - | required | {pf["status"]} | {pf["steps"]} | {pf["seconds"]} s | '
+            f'tether,serial | {pf["detail"] or pf["about"]} |'
+        )
+    for ln in report['lanes']:
+        label = f'{ln["id"]} {ln["name"]}'
+        detail = ln['detail'] or ln['status_note'] or ln['proof_goal']
+        lines.append(
+            f'| {label} | {ln["category"]} | {ln["tier"]} | {ln["status"]} | '
+            f'{ln["steps"]} | {ln["seconds"]} s | {",".join(ln["assertions"])} | {detail} |'
+        )
+    c = report['counts']
+    lines.append('')
+    cat_parts = []
+    for cat in VALID_CATEGORIES:
+        cl = [ln for ln in report['lanes'] if ln['category'] == cat]
+        if cl:
+            cat_parts.append(
+                f'{cat}: {sum(x["status"] == "PASS" for x in cl)}P/'
+                f'{sum(x["status"] == "FAIL" for x in cl)}F/'
+                f'{sum(x["status"] == "SKIPPED" for x in cl)}S'
+            )
+    if cat_parts:
+        lines.append('Categories: ' + ' | '.join(cat_parts))
+    lines.append(
+        f'Required: {c["required_passed"]}/{c["required_total"]} PASS '
+        f'({c["required_failed"]} FAIL, {c["required_skipped"]} SKIPPED); '
+        f'Optional: {c["optional_passed"]}/{c["optional_total"]} PASS '
+        f'({c["optional_failed"]} FAIL, {c["optional_skipped"]} SKIPPED).'
+    )
+    lines.append(
+        f'all_required_passed={str(report["all_required_passed"]).lower()} '
+        f'all_checks_passed={str(report["all_checks_passed"]).lower()} '
+        f'release_ready={str(report["release_ready"]).lower()} '
+        f'exit_code={report["exit_code"]}'
+    )
+    return '\n'.join(lines) + '\n'
+
+
+def _dry_run_check(name, text):
+    data = tomllib.loads(text)
+    return {
+        'name': data.get('name', name),
+        'about': data.get('about', ''),
+        'proof': data.get('proof', ''),
+        'result': 'pass',
+        'steps': len(data.get('step', [])),
+        'detail': '(dry run)',
+        'seconds': 0.0,
+    }
+
+
+def _lane_record(ln, status, result, steps=0, seconds=0.0, detail='', missing_hw=(), blocked_by=()):
+    return {
+        'id': ln['id'],
+        'name': ln['name'],
+        'title': ln['title'],
+        'category': ln['category'],
+        'tier': ln['tier'],
+        'check': ln['check'],
+        'depends_on': list(ln['depends_on']),
+        'hardware': list(ln['hardware']),
+        'missing_hardware': list(missing_hw),
+        'blocked_by': list(blocked_by),
+        'assertions': list(ln['assertions']),
+        'proof_goal': ln['proof_goal'],
+        'status_note': ln['status_note'],
+        'status': status,
+        'result': result,
+        'steps': steps,
+        'seconds': seconds,
+        'detail': detail,
+    }
+
+
+def _write_suite_outputs(out, report):
+    md = suite_table(report)
+    (out / 'results.md').write_text(md)
+    (out / 'beta_gate_report.json').write_text(json.dumps(report, indent=2) + '\n')
+    flat = []
+    if report.get('preflight'):
+        pf = report['preflight']
+        flat.append({
+            'name': 'preflight', 'about': pf['about'], 'proof': 'P3',
+            'result': pf['result'], 'steps': pf['steps'], 'detail': pf['detail'], 'seconds': pf['seconds'],
+        })
+    for ln in report['lanes']:
+        flat.append({
+            'name': f'{ln["id"]}-{ln["name"]}', 'about': ln['title'], 'proof': ln['category'],
+            'result': ln['result'], 'steps': ln['steps'], 'detail': ln['detail'], 'seconds': ln['seconds'],
+        })
+    (out / 'results.json').write_text(json.dumps(flat, indent=1) + '\n')
+    print(md)
+
+
+def _base_report(suite, a, attached_hw, full_suite, boot_ok):
+    return {
+        'schema': REPORT_SCHEMA,
+        'suite': suite['name'],
+        'title': suite['title'],
+        'tag': suite['tag'],
+        'issue': suite['issue'],
+        'generated_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'dry_run': bool(a.dry_run),
+        'full_suite': bool(full_suite),
+        'skip_unattached': bool(a.skip_unattached),
+        'strict_optional': bool(a.strict_optional),
+        'attached_hardware': sorted(attached_hw),
+        'boot_cmd': a.boot_cmd,
+        'boot_ok': boot_ok,
+        'tether_connected': False,
+        'preflight': None,
+        'counts': {},
+        'all_required_passed': False,
+        'all_checks_passed': False,
+        'release_ready': False,
+        'exit_code': 2,
+        'lanes': [],
+    }
+
+
+def _wait_for_tether(t, wait_seconds):
+    deadline = time.time() + max(wait_seconds, 0)
+    while not t.connected() and time.time() < deadline:
+        time.sleep(5)
+    return t.connected()
+
+
+def run_suite(t, suite, a, out):
+    attached_hw = set(parse_csv_flags([os.environ.get('SEXOS_ATTACHED_HW', ''), *(a.hardware or ())]))
+    selectors = [s.lower() for s in parse_csv_flags(a.only)]
+    selected = []
+    if selectors:
+        matched = set()
+        for ln in suite['lanes']:
+            if ln['id'].lower() in selectors or ln['name'].lower() in selectors:
+                selected.append(ln)
+                matched.add(ln['id'].lower())
+                matched.add(ln['name'].lower())
+        unknown = [s for s in selectors if s not in matched]
+        if unknown:
+            print(f'x17 suite: unknown lane(s) in --only: {", ".join(unknown)}', file=sys.stderr)
+            return 1
+    else:
+        selected = list(suite['lanes'])
+    selected_ids = {ln['id'] for ln in selected}
+    full_suite = len(selected_ids) == len(suite['lanes'])
+    if not full_suite:
+        for ln in selected:
+            outside = [d for d in ln['depends_on'] if d not in selected_ids]
+            if outside:
+                print(f'note: {ln["id"]} depends on {", ".join(outside)} (not selected in --only)', file=sys.stderr)
+
+    boot_ok = None
+    if a.boot_cmd:
+        if a.dry_run:
+            boot_ok = True
+        else:
+            try:
+                br = subprocess.run(a.boot_cmd, shell=True, timeout=a.boot_timeout)
+                boot_ok = br.returncode == 0
+                boot_detail = f'boot command exited {br.returncode}' if not boot_ok else ''
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                boot_ok = False
+                boot_detail = f'boot command failed: {exc}'
+            if not boot_ok:
+                report = _base_report(suite, a, attached_hw, full_suite, False)
+                report['lanes'] = [_lane_record(ln, 'SKIPPED', 'skipped', detail=boot_detail) for ln in selected]
+                report['counts'] = suite_counts(report['lanes'])
+                _write_suite_outputs(out, report)
+                print(f'x17 suite: {boot_detail}', file=sys.stderr)
+                return 2
+
+    if not _wait_for_tether(t, a.wait_tether):
+        report = _base_report(suite, a, attached_hw, full_suite, boot_ok)
+        detail = f'the x17 did not reconnect on its own within {a.wait_tether} s'
+        report['preflight'] = {
+            'name': 'tether', 'about': 'tether auto-reconnect', 'status': 'FAIL',
+            'result': 'no tether', 'steps': 0, 'seconds': a.wait_tether, 'detail': detail,
+        }
+        report['lanes'] = [_lane_record(ln, 'SKIPPED', 'skipped', detail='tether is down') for ln in selected]
+        report['counts'] = suite_counts(report['lanes'])
+        _write_suite_outputs(out, report)
+        print('x17 checks: the tether is down (serve on the Mac; it must come up without a hand on the x17)', file=sys.stderr)
+        return 2
+
+    report = _base_report(suite, a, attached_hw, full_suite, boot_ok)
+    report['tether_connected'] = True
+
+    preflight_ok = True
+    if suite.get('_preflight_text') and full_suite and not a.no_preflight:
+        pf = _dry_run_check('preflight', suite['_preflight_text']) if a.dry_run else run_check(t, 'preflight', suite['_preflight_text'], out)
+        pf_status = 'PASS' if pf['result'] == 'pass' else 'FAIL'
+        report['preflight'] = {**pf, 'status': pf_status}
+        preflight_ok = pf_status == 'PASS'
+        print(f'preflight: {pf_status} {pf["detail"]}', flush=True)
+
+    lane_records = []
+    lane_status = {}
+    for ln in selected:
+        missing_hw = [h for h in ln['hardware'] if h not in attached_hw]
+        blocked_by = [d for d in ln['depends_on'] if d in lane_status and lane_status[d] != 'PASS']
+        if not preflight_ok:
+            rec = _lane_record(ln, 'SKIPPED', 'skipped', detail='preflight failed', missing_hw=missing_hw)
+        elif ln['tier'] == 'hardware_optional' and missing_hw and a.skip_unattached:
+            rec = _lane_record(
+                ln, 'SKIPPED', 'skipped',
+                detail=f'missing optional hardware: {", ".join(missing_hw)}',
+                missing_hw=missing_hw,
+            )
+        elif blocked_by:
+            rec = _lane_record(
+                ln, 'SKIPPED', 'skipped',
+                detail=f'blocked by dependency: {", ".join(blocked_by)}',
+                missing_hw=missing_hw, blocked_by=blocked_by,
+            )
+        else:
+            r = _dry_run_check(ln['name'], ln['_check_text']) if a.dry_run else run_check(t, ln['name'], ln['_check_text'], out)
+            st = 'PASS' if r['result'] == 'pass' else 'FAIL'
+            rec = _lane_record(
+                ln, st, r['result'], steps=r['steps'], seconds=r['seconds'],
+                detail=r['detail'], missing_hw=missing_hw,
+            )
+        lane_records.append(rec)
+        lane_status[ln['id']] = rec['status']
+        print(f'{ln["id"]} ({ln["name"]}): {rec["status"]} {rec["detail"]}', flush=True)
+
+    counts = suite_counts(lane_records)
+    all_required_passed = preflight_ok and counts['required_failed'] == 0 and counts['required_skipped'] == 0
+    all_checks_passed = preflight_ok and counts['failed'] == 0 and counts['skipped'] == 0
+    exit_code = 0 if (all_required_passed and not (a.strict_optional and counts['optional_failed'] > 0)) else 1
+    if counts['optional_failed'] > 0 and not a.strict_optional:
+        print(
+            f'WARNING: {counts["optional_failed"]} hardware_optional lane(s) FAILED; '
+            'pass --strict-optional to make optional failures fail the exit code',
+            file=sys.stderr,
+        )
+    report['lanes'] = lane_records
+    report['counts'] = counts
+    report['all_required_passed'] = all_required_passed
+    report['all_checks_passed'] = all_checks_passed
+    report['release_ready'] = bool(full_suite and not a.dry_run and all_checks_passed)
+    report['exit_code'] = exit_code
+    _write_suite_outputs(out, report)
+    return exit_code
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument('--train', help='test/x17-N branch whose series to check')
     g.add_argument('--check', type=Path, action='append', help='run this check file (repeatable)')
-    p.add_argument('--only', action='append', help='only these series names')
-    p.add_argument('--out', type=Path, help='results folder (default x17-checks/<train>)')
+    g.add_argument('--suite', help='run a release suite (e.g. v1.0-beta) or path to a suite TOML')
+    p.add_argument('--only', action='append', help='only these series names (or lane IDs/names for --suite, comma-separated)')
+    p.add_argument('--out', type=Path, help='results folder (default x17-checks/<train|suite>)')
     p.add_argument('--tether-host', type=Path, default=default_host())
     p.add_argument('--tether-dir', type=Path, default=default_dir())
     p.add_argument('--dry-run', action='store_true', help='print the steps, touch nothing')
     p.add_argument('--wait-tether', type=int, default=240, metavar='S',
                    help='seconds to wait for the x17 to reconnect on its own (default 240)')
+    p.add_argument('--hardware', action='append',
+                   help='attached external hardware tags for --suite (repeatable/comma-separated; or SEXOS_ATTACHED_HW)')
+    p.add_argument('--skip-unattached', action='store_true',
+                   help='skip hardware_optional --suite lanes whose required hardware tag is not attached')
+    p.add_argument('--strict-optional', action='store_true',
+                   help='fail exit code if any executed hardware_optional --suite lane fails')
+    p.add_argument('--boot-cmd', help='optional shell command to boot/reboot the target image before --suite waits for tether')
+    p.add_argument('--boot-timeout', type=int, default=600, metavar='S',
+                   help='timeout in seconds for --boot-cmd (default 600)')
+    p.add_argument('--no-preflight', action='store_true', help='skip suite preflight check')
     a = p.parse_args(argv)
     t = Tether(a.tether_host, a.tether_dir, a.dry_run)
+    if a.suite:
+        try:
+            suite_path = resolve_suite_path(a.suite)
+            suite = load_suite(suite_path, repo_root=ROOT)
+        except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+            print(f'x17 suite: {exc}', file=sys.stderr)
+            return 1
+        out = a.out or Path('x17-checks') / suite['name'].replace('/', '-')
+        out.mkdir(parents=True, exist_ok=True)
+        return run_suite(t, suite, a, out)
     if a.train:
         rec, todo = train_checks(a.train, a.only)
         title = f'x17 checks for {a.train} (base {rec["base"]})'
@@ -234,10 +694,7 @@ def main(argv=None):
         title = 'x17 checks'
     out = a.out or Path('x17-checks') / (a.train or 'adhoc').replace('/', '-')
     out.mkdir(parents=True, exist_ok=True)
-    deadline = time.time() + max(a.wait_tether, 0)
-    while not t.connected() and time.time() < deadline:
-        time.sleep(5)
-    if not t.connected():
+    if not _wait_for_tether(t, a.wait_tether):
         res = {'name': 'tether', 'about': '', 'proof': 'P3', 'result': 'fail', 'steps': 0, 'seconds': a.wait_tether,
                'detail': f'the x17 did not reconnect on its own within {a.wait_tether} s; every boot must bring the tether up'}
         md = table(title, [res])

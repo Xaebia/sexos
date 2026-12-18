@@ -1,0 +1,275 @@
+# SexOS 1.0 Beta Unified Release Gate manifest (Megawave 6 Lane P20, #1557).
+# Run with: python3 scripts/x17/run_checks.py --suite v1.0-beta [--skip-unattached] [--hardware TAG ...]
+#
+# Tiers:
+#   - "required":          MUST pass on the combined image. Failure blocks exit code 0.
+#   - "hardware_optional": Requires external hardware/peers/media not built into the bare x17.
+#                          Skipped cleanly ONLY when --skip-unattached is passed and at least
+#                          one tag in `hardware` is absent from --hardware / SEXOS_ATTACHED_HW.
+#
+# Categories match #1557:
+#   A = The machine works every day (x17)
+#   B = Andreas can do his work
+#   C = Play
+#   D = The release
+schema = "sexos.beta_suite/1"
+name = "v1.0-beta"
+title = "SexOS 1.0 Beta Unified Release Gate (x17 R1)"
+issue = 1557
+tag = "v1.0-beta"
+preflight = "scripts/x17/checks/train.toml"
+
+# --- Category A: The machine works every day (x17) ---
+
+[[lane]]
+id = "P1"
+name = "rtx-daily-use"
+title = "RTX daily use"
+category = "A"
+tier = "required"
+check = "scripts/x17/checks/p1.toml"
+depends_on = []
+hardware = []
+assertions = ["tether", "serial", "screenshot"]
+proof_goal = "8 h desktop on the RTX, 50 live switches, 0 hangs, one forced GPU reset recovered"
+status_note = "On-device smoke gate; full 8 h soak, 50 live switches, and forced reset require x17 soak receipt."
+
+[[lane]]
+id = "P2"
+name = "x17-hardware"
+title = "x17 hardware left over"
+category = "A"
+tier = "required"
+check = "scripts/x17/checks/p2.toml"
+depends_on = []
+hardware = []
+assertions = ["tether", "serial"]
+proof_goal = "Every device in docs/HARDWARE.md green, each with a hardware-replay trace"
+status_note = "Checks intel_display/hda replay traces and ACPI tables; remaining peripherals tracked in docs/HARDWARE.md."
+
+[[lane]]
+id = "P3"
+name = "audio-bluetooth"
+title = "Audio and Bluetooth to Linux level"
+category = "A"
+tier = "hardware_optional"
+check = "scripts/x17/checks/p3.toml"
+depends_on = ["P2"]
+hardware = ["bt_headset"]
+assertions = ["tether", "serial"]
+proof_goal = "2 h of Bluetooth music with 0 dropouts, a call with the BT mic, Moan at 64-frame buffers"
+status_note = "Requires paired external Bluetooth headset; automated smoke checks HDA trace and sexbell health."
+
+[[lane]]
+id = "P4"
+name = "networking"
+title = "Networking a laptop needs"
+category = "A"
+tier = "hardware_optional"
+check = "scripts/x17/checks/p4.toml"
+depends_on = []
+hardware = ["wpa3_ap", "wireguard_peer", "smb_share"]
+assertions = ["tether", "serial", "log"]
+proof_goal = "Join WPA3 Wi-Fi, bring up WireGuard, open a file from an SMB share"
+status_note = "Requires external WPA3 AP, WireGuard peer, and SMB share; smoke checks Wi-Fi BA, net, and HTTPS fetch."
+
+[[lane]]
+id = "P5"
+name = "reliability-soak"
+title = "Reliability soak"
+category = "A"
+tier = "required"
+check = "scripts/x17/checks/p5.toml"
+depends_on = ["P2"]
+hardware = []
+assertions = ["tether", "serial"]
+proof_goal = "7-day soak log and 100x power-cut log with 0 lost files"
+status_note = "On-device telemetry baseline; full 7-day soak and 100x power-cut logs require external soak receipts."
+
+# --- Category B: Andreas can do his work ---
+
+[[lane]]
+id = "P6"
+name = "webkit-browser"
+title = "Real WebKit"
+category = "B"
+tier = "required"
+check = "scripts/x17/checks/p6.toml"
+depends_on = ["P1"]
+hardware = []
+assertions = ["tether", "serial", "screenshot"]
+proof_goal = "Top-50 sites render; Gmail, GitHub, YouTube and Google Docs usable"
+status_note = "Checks Kaleidoscope load, [web.pace], and screenshot; full top-50 WebKit matrix awaits #1546/#1553/#1570."
+
+[[lane]]
+id = "P7"
+name = "calls-screen-share"
+title = "Calls and screen sharing"
+category = "B"
+tier = "hardware_optional"
+check = "scripts/x17/checks/p7.toml"
+depends_on = ["P3", "P6"]
+hardware = ["rtc_peer", "usb_webcam"]
+assertions = ["tether", "serial", "screenshot"]
+proof_goal = "30-minute call with screen sharing, A/V in sync"
+status_note = "Requires remote WebRTC call peer and camera/mic audio check; full call proof awaits #1551."
+
+[[lane]]
+id = "P8"
+name = "self-hosting"
+title = "Self-hosting"
+category = "B"
+tier = "required"
+check = "scripts/x17/checks/p8.toml"
+depends_on = ["P5"]
+hardware = []
+assertions = ["tether", "serial"]
+proof_goal = "x17 builds master, grafts the result as a hotswap, reboots into it"
+status_note = "Baseline health and memory check; full native self-build + hotswap + reboot receipt runs separately."
+
+[[lane]]
+id = "P9"
+name = "developer-desk"
+title = "Developer desk"
+category = "B"
+tier = "required"
+check = "scripts/x17/checks/p9.toml"
+depends_on = ["P5"]
+hardware = []
+assertions = ["tether", "serial", "log", "screenshot"]
+proof_goal = "Andreas edits, builds and pushes a SexOS PR from the x17"
+status_note = "Smoke-checks Quil launch and screenshot; full git/cargo/clang/LSP PR workflow requires interactive proof."
+
+[[lane]]
+id = "P10"
+name = "documents"
+title = "Documents that open everything"
+category = "B"
+tier = "required"
+check = "scripts/x17/checks/p10.toml"
+depends_on = ["P5"]
+hardware = []
+assertions = ["tether", "serial", "log", "screenshot"]
+proof_goal = "Round-trip a set of 20 real documents with a diff report"
+status_note = "Smoke-checks Loom Files and Spreadeagle; 20-document round-trip diff report runs offline on corpus."
+
+[[lane]]
+id = "P11"
+name = "zebra-rtx"
+title = "Zebra on the RTX"
+category = "B"
+tier = "required"
+check = "scripts/x17/checks/p11.toml"
+depends_on = ["P1"]
+hardware = []
+assertions = ["tether", "serial"]
+proof_goal = "Vegavis answers a question at a measured tokens per second, logged"
+status_note = "Runs Bobbin vector_add RTX check (pr-1512); full Vegavis tokens/s proof awaits #1550/#1574."
+
+# --- Category C: Play ---
+
+[[lane]]
+id = "P12"
+name = "windows-games-nvk"
+title = "Windows games on NVK"
+category = "C"
+tier = "required"
+check = "scripts/x17/checks/p12.toml"
+depends_on = ["P1"]
+hardware = []
+assertions = ["tether", "serial", "screenshot"]
+proof_goal = "Three Windows games at 60 fps, frame times logged"
+status_note = "Checks RTX status and Sexport launcher; 3-game 60 fps NVK/DXVK frame-time logs await #1538/#1541/#1571."
+
+[[lane]]
+id = "P13"
+name = "foreplay-games"
+title = "Foreplay games as SexOS programs"
+category = "C"
+tier = "hardware_optional"
+check = "scripts/x17/checks/p13.toml"
+depends_on = ["P1"]
+hardware = ["gamepad"]
+assertions = ["tether", "serial", "screenshot"]
+proof_goal = "Fernbank Island runs on the x17 from the launcher"
+status_note = "Requires external HID/BT gamepad for full input proof; smoke-checks Sexport launcher readiness."
+
+# --- Category D: The release ---
+
+[[lane]]
+id = "P14"
+name = "installer-updates"
+title = "Installer and updates"
+category = "D"
+tier = "hardware_optional"
+check = "scripts/x17/checks/p14.toml"
+depends_on = ["P5"]
+hardware = ["usb_installer"]
+assertions = ["tether", "serial"]
+proof_goal = "Fresh install from USB on the x17, then 10 updates and 1 rollback"
+status_note = "Requires blank USB installer and target disk; #1527 self-update stays isolated until 20x loop passes."
+
+[[lane]]
+id = "P15"
+name = "secure-boot-encryption"
+title = "Secure boot and disk encryption"
+category = "D"
+tier = "hardware_optional"
+check = "scripts/x17/checks/p15.toml"
+depends_on = ["P5"]
+hardware = ["secure_boot_keys", "tpm2"]
+assertions = ["tether", "serial"]
+proof_goal = "Secure Boot on, wrong key refused, disk unreadable from another OS"
+status_note = "Requires enrolled custom UEFI Secure Boot keys and TPM2 measured boot verification."
+
+[[lane]]
+id = "P16"
+name = "sexshop-sdk"
+title = "Sexshop and the app SDK"
+category = "D"
+tier = "required"
+check = "scripts/x17/checks/p16.toml"
+depends_on = ["P5"]
+hardware = []
+assertions = ["tether", "serial"]
+proof_goal = "An app built outside the tree grafts, updates and prunes"
+status_note = "Checks pkg list responds cleanly; full external-app graft/update/prune cycle needs signed catalogue."
+
+[[lane]]
+id = "P17"
+name = "desktop-finish"
+title = "Desktop finish"
+category = "D"
+tier = "required"
+check = "scripts/x17/checks/p17.toml"
+depends_on = ["P1", "P9", "P10"]
+hardware = []
+assertions = ["tether", "serial", "log", "screenshot"]
+proof_goal = "A 1-hour usability script run by Andreas with no dead ends"
+status_note = "Checks [display.frame.meter] pacing and screenshot; full 1-hour usability script is manual (P4)."
+
+[[lane]]
+id = "P18"
+name = "speed-and-size"
+title = "Speed and size"
+category = "D"
+tier = "required"
+check = "scripts/x17/checks/p18.toml"
+depends_on = ["P2"]
+hardware = []
+assertions = ["tether", "serial"]
+proof_goal = "Scoreboard rows all at or better than Linux"
+status_note = "Collects live boot/mem/idle/launch/frame/syscalls/power scoreboard rows; compare vs Linux baseline."
+
+[[lane]]
+id = "P19"
+name = "docs-public-face"
+title = "Docs and the public face"
+category = "D"
+tier = "required"
+check = "scripts/x17/checks/p19.toml"
+depends_on = []
+hardware = []
+assertions = ["tether", "serial"]
+proof_goal = "A stranger installs SexOS from the site on an x17 by following the guide"
+status_note = "Checks target image status/crashes; external docs site (#1349) and stranger install require manual audit."

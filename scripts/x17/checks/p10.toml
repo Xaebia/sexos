@@ -1,0 +1,31 @@
+# P10 (Category B, required): Documents (Loom/Files, Spreadeagle, Assuit, Vellum).
+# Full #1557 proof still requires round-tripping 20 real docx/xlsx/pptx/PDF
+# documents with a layout diff report.
+name = "p10-documents"
+about = "Documents: Loom files app and Spreadeagle open cleanly with [files.app.ready] and screenshot"
+proof = "P3"
+
+[[step]]
+send = "run files"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+grep = '\[files\.app\.ready\]'
+within = 10
+
+[[step]]
+send = "run spreadeagle"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+sleep = 1
+
+[[step]]
+shot = "p10-documents.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'files', 'spreadeagle']

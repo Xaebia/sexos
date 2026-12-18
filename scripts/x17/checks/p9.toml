@@ -1,0 +1,26 @@
+# P9 (Category B, required): Developer desk (Quil + CLI toolchain).
+# Full #1557 proof still requires Andreas editing, building, and pushing a SexOS
+# PR from the x17 using gitoxide, Quil+LSP, cargo/clang, Python 3, Node, and ssh.
+name = "p9-developer-desk"
+about = "Developer desk: Quil launches cleanly with [quil.code.ready], screenshot, zero crashes"
+proof = "P3"
+
+[[step]]
+send = "run quil"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+grep = '\[quil\.code\.ready\]'
+within = 10
+
+[[step]]
+sleep = 1
+
+[[step]]
+shot = "p9-quil.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'quil']

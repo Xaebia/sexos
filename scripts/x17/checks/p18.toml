@@ -1,0 +1,49 @@
+# P18 (Category D, required): Speed and size scoreboard.
+# Full #1557 proof requires kernel at half size, boot < 3 s, app launch < 100 ms,
+# and scoreboard rows at or better than Linux.
+name = "p18-speed-and-size"
+about = "Speed and size scoreboard: boot, mem, idle, launch, frame, syscalls, and power all report"
+proof = "P3"
+
+[[step]]
+send = "score boot"
+wait = 6
+expect = ['score boot firmware_ms=\d+ kernel_to_desktop_ms=\d+ desktop_ms=\d+']
+
+[[step]]
+send = "score mem"
+wait = 6
+expect = ['score mem free_mib=\d+']
+
+[[step]]
+send = "score idle"
+wait = 8
+expect = ['score idle pct_x10=\d+ cores=\d+']
+
+[[step]]
+send = "score launch jot [jot.ready]"
+wait = 20
+expect = ['score launch name=jot us=\d+']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "score frame"
+wait = 8
+expect = ['score frame ']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "score syscalls"
+wait = 8
+expect = ['score syscalls domains=\d+ syscalls_per_s=\d+ total_syscalls=\d+']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "score power"
+wait = 6
+expect = ['score power ']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'spindle']

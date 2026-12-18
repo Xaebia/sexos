@@ -1,0 +1,19 @@
+# P7 (Category B, hardware_optional: rtc_peer, usb_webcam): Calls and screen sharing.
+# Full #1557 proof still requires a 30-minute Meet/Zoom/Jitsi call with
+# getDisplayMedia screen sharing and A/V sync verified.
+name = "p7-calls-screen-share"
+about = "Calls and screen sharing baseline: Kaleidoscope opens cleanly with network, screenshot, no crashes"
+proof = "P4"
+
+[[step]]
+send = "run +net kaleidoscope https://example.com/"
+wait = 15
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']
+
+[[step]]
+shot = "p7-rtc-browser.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope', 'sexbell']

@@ -1,0 +1,29 @@
+# P5 (Category A, required): Reliability soak baseline gate.
+# Full #1557 proof still requires a 7-day soak log (no leaks, driver restarts)
+# and a 100x pulled-power sexfs recovery log with 0 lost files.
+name = "p5-reliability-soak"
+about = "Reliability soak baseline: memory, idle, syscall rate telemetry and zero crashes"
+proof = "P3"
+
+[[step]]
+send = "score mem"
+wait = 6
+expect = ['score mem free_mib=\d+']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "score idle"
+wait = 8
+expect = ['score idle pct_x10=\d+ cores=\d+']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "score syscalls"
+wait = 8
+expect = ['score syscalls domains=\d+ syscalls_per_s=\d+ total_syscalls=\d+']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'spindle', 'sexfiles', 'sexstore']
