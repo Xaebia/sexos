@@ -308,10 +308,22 @@ struct FetchStream {
     bytes: usize,
 }
 
+#[derive(Clone)]
+enum SwFetchTarget {
+    Script { scope: String, script_url: String },
+    WorkerNet {
+        scope: String,
+        ask_id: u32,
+        page_req: Option<(u32, String, String, u64, u64)>,
+    },
+    Revalidate,
+}
+
 struct Pending {
     allow_stream: bool,
     stream: Option<FetchStream>,
     classic: Option<sex_js::ClassicScript>,
+    sw_purpose: Option<SwFetchTarget>,
     secure_only: bool,
     id: u32, asked: String, since: u64, begun: u64, hops: usize,
     method: String, url: String, headers: Vec<(String, String)>, body: Vec<u8>, max: usize, script: Option<String>,
@@ -332,7 +344,7 @@ impl Pending {
 
     fn new(id: u32, method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max: usize, script: Option<&str>) -> Pending {
         Pending {
-            allow_stream: false, stream: None, classic: None, id, asked: String::from(url), since: sex_pdx::get_ticks(), begun: 0, hops: 0, secure_only: false,
+            allow_stream: false, stream: None, classic: None, sw_purpose: None, id, asked: String::from(url), since: sex_pdx::get_ticks(), begun: 0, hops: 0, secure_only: false,
             method: String::from(if method.is_empty() { "GET" } else { method }), url: String::from(sex_html::url::fragment(url).0),
             headers: headers.iter().map(|(k, v)| (String::from(*k), String::from(*v))).collect(), body: Vec::from(body), max, script: script.map(String::from),
             kind: None, credentials: false, preflight: false, preflight_done: false,
@@ -2778,6 +2790,7 @@ impl Browser {
 
     fn tick_inner(&mut self) {
         self.ws_asks();
+        self.serve_sw();
         self.serve_imports();
         self.serve_fetches();
         self.serve_pictures();
@@ -3367,11 +3380,96 @@ impl Browser {
     }
 
     fn answer_pending(&mut self, p: &Pending, result: Loaded) -> bool {
+        if let Some(target) = &p.sw_purpose {
+            match target {
+                SwFetchTarget::Script { scope, script_url } => {
+                    if result.status == 200 {
+                        let source = String::from_utf8_lossy(&result.body);
+                        let asks = self.pwa_auth.borrow_mut().sw_install_script(scope, script_url, &source);
+                        self.enqueue_sw_asks(scope, asks);
+                    }
+                }
+                SwFetchTarget::WorkerNet { scope, ask_id, page_req } => {
+                    let reply = self.pwa_auth.borrow_mut().sw_finish_js_subfetch(
+                        scope,
+                        *ask_id,
+                        page_req.as_ref().map(|x| x.3),
+                        result.status,
+                        &result.url,
+                        &result.headers,
+                        result.body,
+                    );
+                    if let Some((pid, method, asked, _, since)) = page_req {
+                        let out = match reply {
+                            Some(r) => Loaded {
+                                url: result.url,
+                                status: r.status,
+                                headers: r.header_lines(),
+                                body: r.body,
+                            },
+                            None => failed(asked),
+                        };
+                        return self.answer(pid, method, asked, *since, out);
+                    }
+                }
+                SwFetchTarget::Revalidate => {}
+            }
+            return true;
+        }
         if let Some(ask) = &p.classic {
             self.finish_classic(ask, Some(result));
             return true;
         }
         self.answer(&p.id, &p.method, &p.asked, p.since, result)
+    }
+
+    fn enqueue_sw_asks(&mut self, scope: &str, asks: Vec<sex_js::FetchAsk>) {
+        for ask in asks {
+            let abs = sex_html::url::resolve(scope, &ask.url).unwrap_or_else(|| ask.url.clone());
+            if !abs.starts_with("http") {
+                let _ = self.pwa_auth.borrow_mut().sw_finish_js_subfetch(
+                    scope, ask.id, None, 0, &abs, "", Vec::new(),
+                );
+                continue;
+            }
+            let mut p = Pending::new(0, &ask.method, &abs, &ask.header_pairs(), &ask.body, FETCH_MAX, None);
+            p.sw_purpose = Some(SwFetchTarget::WorkerNet {
+                scope: String::from(scope),
+                ask_id: ask.id,
+                page_req: None,
+            });
+            self.fetch_waiting.push(p);
+        }
+    }
+
+    fn serve_sw(&mut self) {
+        let pending = self.pwa_auth.borrow_mut().sw_take_pending_loads();
+        for (scope, script_url) in pending {
+            let inline = if script_url.starts_with(extensions::SCHEME) {
+                self.extension_file(&script_url).map(|b| String::from_utf8_lossy(&b).into_owned())
+            } else if script_url.starts_with("about:") {
+                built_in(&script_url).map(String::from)
+            } else if let Some(path) = local_path(&scope, &script_url) {
+                files::size(&mut self.window, path.as_bytes()).ok().and_then(|n| {
+                    if n as usize > FETCH_MAX { return None; }
+                    let mut body = alloc::vec![0u8; n as usize];
+                    files::read(&mut self.window, path.as_bytes(), &mut body).ok().map(|got| {
+                        body.truncate(got);
+                        String::from_utf8_lossy(&body).into_owned()
+                    })
+                })
+            } else {
+                None
+            };
+            if let Some(src) = inline {
+                let asks = self.pwa_auth.borrow_mut().sw_install_script(&scope, &script_url, &src);
+                self.enqueue_sw_asks(&scope, asks);
+            } else if script_url.starts_with("http") {
+                let mut p = Pending::new(0, "GET", &script_url, &[], &[], FETCH_MAX, None);
+                p.sw_purpose = Some(SwFetchTarget::Script { scope, script_url });
+                self.fetch_waiting.push(p);
+            }
+        }
     }
 
     /// Publish a final, readable response (chunked, length-delimited, or H2/H3 stream)
@@ -3472,6 +3570,7 @@ impl Browser {
     /// MSE `updateend` never starve while network fetches are in flight.
     #[inline(never)]
     fn serve_fetches(&mut self) {
+        self.serve_sw();
         let budget = sex_pdx::get_ticks() + FETCH_BUDGET_MS;
         loop {
             let (asked, aborts) = match &mut self.doc {
@@ -3482,11 +3581,11 @@ impl Browser {
                 _ => { self.cancel_fetches(); return; }
             };
             for id in &aborts {
-                if let Some(i) = self.fetch_waiting.iter().position(|p| p.classic.is_none() && p.id == *id) {
+                if let Some(i) = self.fetch_waiting.iter().position(|p| p.classic.is_none() && p.sw_purpose.is_none() && p.id == *id) {
                     let p = self.fetch_waiting.remove(i);
                     sex_pdx::serial_record!("[web.fetch.abort] id={} phase=queued ticks={}", p.id, sex_pdx::get_ticks() - p.since);
                 }
-                if let Some(i) = self.fetch_going.iter().position(|(p, _)| p.classic.is_none() && p.id == *id) {
+                if let Some(i) = self.fetch_going.iter().position(|(p, _)| p.classic.is_none() && p.sw_purpose.is_none() && p.id == *id) {
                     let (p, mut exchange) = self.fetch_going.remove(i);
                     sex_pdx::serial_record!("[web.fetch.abort] id={} phase={} received={} queue_ms={} active_ms={}",
                         p.id, exchange.phase(), exchange.received(), p.begun.saturating_sub(p.since), sex_pdx::get_ticks() - p.begun);
@@ -3511,7 +3610,20 @@ impl Browser {
                     Err(BUSY) => { self.fetch_waiting.insert(0, p); break; }
                     Err(why) => {
                         p.log_fetch_error("start", why, p.preflight, 0);
-                        if !self.answer_pending(&p, failed(&p.url)) { self.cancel_fetches(); return; }
+                        let fallback = if p.sw_purpose.is_none() && p.method.eq_ignore_ascii_case("GET") {
+                            self.pwa_auth.borrow_mut().sw_fallback_cached(&p.url).map(|c| Loaded {
+                                url: p.url.clone(),
+                                status: c.status,
+                                headers: alloc::format!("content-type: {}\r\n", c.content_type),
+                                body: c.body,
+                            })
+                        } else {
+                            None
+                        };
+                        if !self.answer_pending(&p, fallback.unwrap_or_else(|| failed(&p.url))) {
+                            self.cancel_fetches();
+                            return;
+                        }
                     }
                 }
             }
@@ -3553,6 +3665,16 @@ impl Browser {
                     Some(r) => {
                         let r = r.unwrap_or_else(|(phase, why)| {
                             p.log_fetch_error(phase, why, preflight, received);
+                            if p.sw_purpose.is_none() && p.method.eq_ignore_ascii_case("GET") {
+                                if let Some(c) = self.pwa_auth.borrow_mut().sw_fallback_cached(&p.url) {
+                                    return Loaded {
+                                        url: p.url.clone(),
+                                        status: c.status,
+                                        headers: alloc::format!("content-type: {}\r\n", c.content_type),
+                                        body: c.body,
+                                    };
+                                }
+                            }
                             failed(&p.url)
                         });
                         if !self.answer_pending(&p, r) { self.cancel_fetches(); return; }
@@ -3917,16 +4039,6 @@ impl Browser {
         let url = ask.url.as_str();
         let base = String::from(sex_html::url::fragment(&self.url).0);
         let done = |status: u16, body: Vec<u8>| Loaded { url: String::from(url), status, headers: String::new(), body };
-        if (ask.method.is_empty() || ask.method.eq_ignore_ascii_case("GET")) && url.starts_with("http") {
-            if let Some(cached) = self.pwa_auth.borrow_mut().sw_match_cached(url) {
-                return Ok(Loaded {
-                    url: String::from(url),
-                    status: cached.status,
-                    headers: alloc::format!("content-type: {}\r\n", cached.content_type),
-                    body: cached.body,
-                });
-            }
-        }
         if url.starts_with(extensions::SCHEME) {
             return Ok(match self.extension_file(url) { Some(body) => done(200, body), None => done(404, Vec::new()) });
         }
@@ -3947,6 +4059,44 @@ impl Browser {
         let Some(abs) = sex_html::url::resolve(&base, url) else { return Ok(done(0, Vec::new())) };
         if !abs.starts_with("http") { return Ok(done(0, Vec::new())); }
         let origin = sex_fetch::Url::parse(&base).map(|u| u.origin()).unwrap_or_else(|_| String::from("null"));
+        if !ask.stream {
+            match self.pwa_auth.borrow_mut().sw_dispatch_js_fetch(&ask.method, &abs, &ask.header_pairs()) {
+                pwa_auth::SwFetchAction::Immediate(resp) => {
+                    return Ok(Loaded {
+                        url: abs,
+                        status: resp.status,
+                        headers: resp.header_lines(),
+                        body: resp.body,
+                    });
+                }
+                pwa_auth::SwFetchAction::SubFetch { scope, req_id, ask: sub_ask } => {
+                    let sub_abs = sex_html::url::resolve(&abs, &sub_ask.url).unwrap_or_else(|| sub_ask.url.clone());
+                    let mut p = Pending::new(0, &sub_ask.method, &sub_abs, &sub_ask.header_pairs(), &sub_ask.body, FETCH_MAX, None);
+                    p.sw_purpose = Some(SwFetchTarget::WorkerNet {
+                        scope,
+                        ask_id: sub_ask.id,
+                        page_req: Some((ask.id, ask.method.clone(), ask.url.clone(), req_id, sex_pdx::get_ticks())),
+                    });
+                    return Err(p);
+                }
+                pwa_auth::SwFetchAction::Pass => {}
+            }
+        }
+        if (ask.method.is_empty() || ask.method.eq_ignore_ascii_case("GET")) && !ask.stream {
+            if let Some((cached, revalidate)) = self.pwa_auth.borrow_mut().sw_route_cache_hit(&abs) {
+                if revalidate {
+                    let mut bg = Pending::new(0, "GET", &abs, &[], &[], FETCH_MAX, None);
+                    bg.sw_purpose = Some(SwFetchTarget::Revalidate);
+                    self.fetch_waiting.push(bg);
+                }
+                return Ok(Loaded {
+                    url: abs,
+                    status: cached.status,
+                    headers: alloc::format!("content-type: {}\r\n", cached.content_type),
+                    body: cached.body,
+                });
+            }
+        }
         let mut p = Pending::new(ask.id, &ask.method, &abs, &ask.header_pairs(), &ask.body, FETCH_MAX, Some(&origin));
         p.asked = ask.url.clone();
         p.credentials = ask.credentials;

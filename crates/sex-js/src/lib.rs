@@ -33,6 +33,7 @@ pub mod regexp_engine;
 pub mod shape_ic;
 pub mod storage;
 pub mod string_intern;
+pub mod sw_runtime;
 pub mod tier2_ssa_jit;
 pub mod typed_array_fast;
 pub mod wasm_js_bridge;

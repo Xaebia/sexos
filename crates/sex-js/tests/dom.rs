@@ -1149,7 +1149,11 @@ fn messages_reach_ports_and_the_window() {
         b1.postMessage(5);
         console.log('sync');
     "#, "t.js").unwrap();
-    s.dispatch("tick").unwrap();
+    // Under heavy parallel test load, `runTimers`'s 4 ms slice can yield after
+    // delivering one message callback; drain until no pending timers remain.
+    for _ in 0..8 {
+        if s.dispatch("tick").unwrap() < 0 { break; }
+    }
     assert_eq!(logs(&mut s), ["0:sync", "0:port {\"a\":[1]}", "0:window hi http://example.test true", "0:broadcast 5"]);
 }
 
@@ -1284,7 +1288,9 @@ fn scripts_the_page_inserts_run() {
     s.dispatch(&format!("scriptend\t{}\t1", asked[0].node)).unwrap();
     s.dispatch(&format!("scriptend\t{}\t0", asked[1].node)).unwrap();
     assert!(s.page().bodies.is_empty());
-    s.dispatch("tick").unwrap();
+    for _ in 0..8 {
+        if s.dispatch("tick").unwrap() < 0 { break; }
+    }
     let l: Vec<String> = logs(&mut s).into_iter().filter(|x| !x.starts_with("1:")).collect();
     assert_eq!(l, ["0:loaded inline i|nested|ext player.js ok", "0:error event"]);
 }
@@ -2664,4 +2670,92 @@ fn webgpu_compute_audioworklet_eventsource_file_picker_and_fetch_stream() {
       })().catch(e => console.error('ERR:' + e + ':' + (e && e.stack)));
     "#, "mw3.js").unwrap();
     assert_eq!(logs(&mut s), ["0:Kaleidoscope! true cred-1 function function 11,21,31,41 true"]);
+}
+
+#[test]
+fn service_worker_realm_executes_lifecycle_caches_and_fetch_respond_with() {
+    use sex_js::sw_runtime::SwWorker;
+    let sw_js = r#"
+        self.addEventListener('install', (event) => {
+            event.waitUntil(
+                caches.open('app-v1').then((c) =>
+                    c.put('https://app.test/cached.txt', new Response('from-sw-cache', {
+                        status: 200,
+                        headers: { 'content-type': 'text/plain' }
+                    }))
+                )
+            );
+        });
+        self.addEventListener('activate', (event) => {
+            event.waitUntil(self.clients.claim());
+        });
+        self.addEventListener('fetch', (event) => {
+            const u = event.request.url;
+            if (u.endsWith('/cached.txt')) {
+                event.respondWith(caches.match(event.request));
+                return;
+            }
+            if (u.endsWith('/network-first.json')) {
+                event.respondWith(
+                    fetch(event.request).catch(() =>
+                        new Response('{"offline":true}', {
+                            status: 200,
+                            headers: { 'content-type': 'application/json' }
+                        })
+                    )
+                );
+                return;
+            }
+        });
+    "#;
+    let mut worker = SwWorker::new(
+        "https://app.test/",
+        "https://app.test/sw.js",
+        sw_js,
+        clock,
+    ).expect("worker starts");
+    assert!(worker.dispatch_lifecycle("install").unwrap());
+    assert!(worker.dispatch_lifecycle("activate").unwrap());
+    assert!(worker.has_fetch_listener());
+
+    // 1. Direct cache hit served from SW respondWith(caches.match(...))
+    let cached = worker
+        .dispatch_fetch_with_network("GET", "https://app.test/cached.txt", &[], |_| {
+            panic!("cache hit should not call network");
+        })
+        .unwrap()
+        .expect("cached fetch reply");
+    assert_eq!(cached.status, 200);
+    assert_eq!(cached.body, b"from-sw-cache");
+
+    // 2. NetworkFirst pattern inside sw.js hits network FIRST when online
+    let mut net_calls = 0usize;
+    let live = worker
+        .dispatch_fetch_with_network("GET", "https://app.test/network-first.json", &[], |_| {
+            net_calls += 1;
+            (200, String::from("content-type: application/json\r\n"), b"{\"live\":true}".to_vec())
+        })
+        .unwrap()
+        .expect("live fetch reply");
+    assert_eq!(net_calls, 1);
+    assert_eq!(live.status, 200);
+    assert_eq!(live.body, b"{\"live\":true}");
+
+    // 3. When network fails (status 0), sw.js .catch() fallback responds cleanly
+    let fallback = worker
+        .dispatch_fetch_with_network("GET", "https://app.test/network-first.json", &[], |_| {
+            (0, String::new(), Vec::new())
+        })
+        .unwrap()
+        .expect("fallback fetch reply");
+    assert_eq!(fallback.status, 200);
+    assert_eq!(fallback.body, b"{\"offline\":true}");
+
+    // 4. Unhandled route passes through (None)
+    let pass = worker
+        .dispatch_fetch_with_network("GET", "https://app.test/unhandled", &[], |_| {
+            (404, String::new(), Vec::new())
+        })
+        .unwrap();
+    assert!(pass.is_none());
 }

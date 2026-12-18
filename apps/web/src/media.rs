@@ -78,10 +78,6 @@ pub struct Media {
     pub blank: bool,
     /// True when audio routes through `WebAudio`'s software mixer instead of directly holding the ring.
     pub mix_mode: bool,
-    mix_source_blob: Option<Rc<[u8]>>,
-    mix_source_growing: Option<Rc<core::cell::RefCell<sex_media::Growing>>>,
-    mix_dec: Option<Decoder>,
-    mix_pts_ms: i64,
 }
 
 impl Media {
@@ -95,7 +91,7 @@ impl Media {
             want_play: dom.attr(node, "autoplay").is_some(), looped: dom.attr(node, "loop").is_some(),
             controls: dom.attr(node, "controls").is_some(), muted: dom.attr(node, "muted").is_some(), volume: 100,
             events: Vec::new(), last_report: 0, size: (0, 0), frames: 0, first_picture_tick: 0,
-            mix_mode: false, mix_source_blob: None, mix_source_growing: None, mix_dec: None, mix_pts_ms: 0,
+            mix_mode: false,
         }
     }
 
@@ -106,9 +102,6 @@ impl Media {
     /// Opens a loaded body. True when the picture size became known (lay out again).
     pub fn open(&mut self, body: Vec<u8>) -> bool {
         let bytes: Rc<[u8]> = Rc::from(body);
-        self.mix_source_blob = Some(bytes.clone());
-        self.mix_source_growing = None;
-        self.mix_dec = None;
         self.open_source(Box::new(bytes), true)
     }
 
@@ -117,9 +110,6 @@ impl Media {
     /// loading and is tried again once the whole body is here (an MP4 whose index sits
     /// at its end opens only then).
     pub fn open_growing(&mut self, body: Rc<core::cell::RefCell<sex_media::Growing>>, last: bool) -> bool {
-        self.mix_source_growing = Some(body.clone());
-        self.mix_source_blob = None;
-        self.mix_dec = None;
         self.open_source(Box::new(body), last)
     }
 
@@ -151,6 +141,9 @@ impl Media {
         let info = player.info().clone();
         player.set_volume(self.volume);
         player.set_muted(self.muted);
+        if self.mix_mode {
+            player.set_mix_output(true);
+        }
         web_record!("[web.media.opened] node={} format={} video={} audio={} w={} h={} ms={} sound={}",
             self.node, info.format, info.video_codec, info.audio_codec, w, h, info.duration_ms, player.has_sound() as u8);
         self.size = player.size();
@@ -161,54 +154,21 @@ impl Media {
         self.size.0 > 0
     }
 
-    /// Switches this element to software-mixed audio via `WebAudio` without pausing playback.
+    /// Switches this element (Blob, Growing, MSE, or Relay) to software-mixed audio
+    /// via `WebAudio` without pausing playback or losing audio.
     pub fn enter_mix_mode(&mut self) {
         self.mix_mode = true;
         if let Some(p) = self.player.as_mut() {
-            let at = p.time_ms().max(0) as u64;
-            if p.has_sound() { p.release_sound(); }
-            if self.mix_dec.is_none() {
-                let opened = if let Some(b) = &self.mix_source_blob {
-                    Decoder::open(Box::new(b.clone())).ok()
-                } else if let Some(g) = &self.mix_source_growing {
-                    Decoder::open(Box::new(g.clone())).ok()
-                } else {
-                    None
-                };
-                if let Some(mut d) = opened {
-                    if at > 0 { let _ = d.seek(at); }
-                    self.mix_pts_ms = at as i64;
-                    self.mix_dec = Some(d);
-                }
-            }
+            p.set_mix_output(true);
         }
     }
 
-    /// Pulls 48kHz stereo PCM frames up to the player's current clock when in mix mode.
+    /// Pulls 48kHz stereo PCM frames directly from `Player` when in mix mode.
     pub fn drain_mix_pcm(&mut self, out: &mut Vec<[i16; 2]>) {
         if !self.mix_mode || !self.want_play { return; }
         let Some(p) = self.player.as_mut() else { return };
         if p.paused() || p.ended() { return; }
-        let target_ms = p.time_ms().max(0);
-        if self.mix_dec.is_none() { self.enter_mix_mode(); }
-        let Some(dec) = self.mix_dec.as_mut() else { return };
-        if dec.info.sample_rate == 0 { return; }
-        let mut pix = [0u32; 1];
-        let mut pcm = alloc::vec![[0i16; 2]; 2048];
-        let mut guard = 0;
-        while self.mix_pts_ms <= target_ms + 80 && guard < 16 {
-            guard += 1;
-            match dec.next(&mut pix, 1, 1, &mut pcm) {
-                Ok(sex_media::Next::Sound { frames, at_ms }) => {
-                    self.mix_pts_ms = at_ms;
-                    out.extend_from_slice(&pcm[..frames.min(pcm.len())]);
-                }
-                Ok(sex_media::Next::Picture { at_ms }) => {
-                    self.mix_pts_ms = self.mix_pts_ms.max(at_ms);
-                }
-                _ => break,
-            }
-        }
+        p.take_pcm(out, 4800);
     }
 
     /// Carries out a script's request. True if the element must be loaded (again).
@@ -261,7 +221,6 @@ impl Media {
                 } else if let Some(p) = self.player.as_mut() {
                     let ms = (s.max(0.0) * 1000.0) as u64;
                     p.seek(ms);
-                    if let Some(d) = self.mix_dec.as_mut() { let _ = d.seek(ms); self.mix_pts_ms = ms as i64; }
                     self.seeked_at = Some(s.max(0.0));
                     self.events.extend_from_slice(&["seeking", "seeked", "timeupdate"]);
                 }

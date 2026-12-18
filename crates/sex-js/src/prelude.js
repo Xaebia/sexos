@@ -6642,6 +6642,13 @@
       return Promise.resolve(url ? [new ServiceWorkerRegistration(location.origin + '/', url)] : []);
     },
   });
+  // Service-worker realms call this once during bootstrap before any user sw.js runs,
+  // and the host only authorizes callers whose Document::service_worker answers '1' to 'realm_check'.
+  globalThis.__initServiceWorkerRealm = function() {
+    delete globalThis.__initServiceWorkerRealm;
+    if (H(OP.SERVICE_WORKER, 'realm_check') !== '1') return undefined;
+    return (verb, a, b, c) => H(OP.SERVICE_WORKER, verb, a == null ? '' : String(a), b == null ? '' : String(b), c == null ? '' : String(c));
+  };
 
   const credentials = {
     create(opts) {

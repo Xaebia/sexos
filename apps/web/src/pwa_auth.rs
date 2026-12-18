@@ -9,6 +9,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use serde_json::json;
 use sex_fetch::Url;
+use sex_js::sw_runtime::{SwCacheEntry, SwResponse, SwWorker};
 use sex_web::autofill_passkey::{
     AutofillCandidate, AutofillController, FormFieldDescriptor, FormFieldKind, PasswordCredential,
 };
@@ -39,7 +40,19 @@ pub struct PwaAuthHub {
     /// `(origin_or_host, realm) -> "Basic <b64>"` cached for HTTP 401/407 retries.
     pub http_auth_headers: BTreeMap<(String, String), String>,
     pub active_sw_scripts: BTreeMap<String, String>,
+    pub sw_pending_loads: Vec<(String, String)>,
+    pub sw_workers: BTreeMap<String, SwWorker>,
     next_id: u64,
+}
+
+pub enum SwFetchAction {
+    Immediate(SwResponse),
+    SubFetch {
+        scope: String,
+        req_id: u64,
+        ask: sex_js::FetchAsk,
+    },
+    Pass,
 }
 
 impl PwaAuthHub {
@@ -54,6 +67,8 @@ impl PwaAuthHub {
             creds: CredentialVault::new(),
             http_auth_headers: BTreeMap::new(),
             active_sw_scripts: BTreeMap::new(),
+            sw_pending_loads: Vec::new(),
+            sw_workers: BTreeMap::new(),
             next_id: 1,
         }
     }
@@ -78,6 +93,9 @@ impl PwaAuthHub {
                 if res.is_ok() {
                     self.active_sw_scripts
                         .insert(resolved_scope.clone(), script_url.clone());
+                    self.sw_pending_loads.retain(|(s, _)| s != &resolved_scope);
+                    self.sw_pending_loads
+                        .push((resolved_scope.clone(), script_url.clone()));
                     sex_pdx::serial_record!(
                         "[web.sw.register] scope={} script={}",
                         resolved_scope,
@@ -90,6 +108,8 @@ impl PwaAuthHub {
             }
             "unregister" => {
                 self.active_sw_scripts.remove(&resolved_scope);
+                self.sw_workers.remove(&resolved_scope);
+                self.sw_pending_loads.retain(|(s, _)| s != &resolved_scope);
                 let _ = self.sw.registry.unregister(&resolved_scope);
                 Some(String::from("1"))
             }
@@ -115,21 +135,249 @@ impl PwaAuthHub {
         }
     }
 
-    pub fn sw_match_cached(&mut self, url: &str) -> Option<CachedResponse> {
-        self.sw.caches.match_request(url).cloned()
+    pub fn sw_take_pending_loads(&mut self) -> Vec<(String, String)> {
+        core::mem::take(&mut self.sw_pending_loads)
+    }
+
+    /// Instantiates a background [`SwWorker`] realm for `scope`, runs `install` & `activate`,
+    /// synchronizes cache entries, and returns any outbound `fetch()` requests queued during lifecycle.
+    pub fn sw_install_script(
+        &mut self,
+        scope: &str,
+        script_url: &str,
+        source: &str,
+    ) -> Vec<sex_js::FetchAsk> {
+        let mut worker = match SwWorker::new(scope, script_url, source, sex_pdx::get_ticks) {
+            Ok(w) => w,
+            Err(why) => {
+                sex_pdx::serial_record!("[web.sw.error] scope={} init={:?}", scope, why);
+                return Vec::new();
+            }
+        };
+        if let Some(reg) = self.sw.registry.match_scope(scope) {
+            let bucket_name = reg.cache_name.clone();
+            if let Some(bucket) = self.sw.caches.get(&bucket_name) {
+                for key in bucket.keys() {
+                    if let Some(entry) = bucket.match_request(key) {
+                        worker.seed_cache(
+                            &bucket_name,
+                            SwCacheEntry {
+                                url: entry.url.clone(),
+                                status: entry.status,
+                                content_type: entry.content_type.clone(),
+                                body: entry.body.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        let installed = worker.dispatch_lifecycle("install").unwrap_or(false);
+        let activated = if installed {
+            worker.dispatch_lifecycle("activate").unwrap_or(false)
+        } else {
+            false
+        };
+        self.sw_sync_dirty_puts(&mut worker);
+        let asks = worker.take_fetches();
+        sex_pdx::serial_record!(
+            "[web.sw.ready] scope={} installed={} activated={} has_fetch={} fetches={}",
+            scope,
+            installed as u8,
+            activated as u8,
+            worker.has_fetch_listener() as u8,
+            asks.len()
+        );
+        self.sw_workers.insert(String::from(scope), worker);
+        asks
+    }
+
+    fn sw_sync_dirty_puts(&mut self, worker: &mut SwWorker) {
+        let now = sex_pdx::get_ticks();
+        for (bucket, entry) in worker.drain_cache_puts() {
+            self.sw.caches.put(
+                &bucket,
+                &entry.url,
+                CachedResponse::new(
+                    &entry.url,
+                    entry.status,
+                    &entry.content_type,
+                    entry.body,
+                    now,
+                ),
+            );
+        }
+    }
+
+    /// Dispatches a `FetchEvent` inside the controlling `sw.js` realm when it registered a
+    /// `'fetch'` handler. Returns `Immediate` when `respondWith(...)` finished synchronously,
+    /// `SubFetch` when `sw.js` issued an outbound `fetch(...)`, or `Pass` otherwise.
+    pub fn sw_dispatch_js_fetch(
+        &mut self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> SwFetchAction {
+        let Some((scope, bucket_name)) = self
+            .sw
+            .registry
+            .match_scope(url)
+            .map(|r| (r.scope.clone(), r.cache_name.clone()))
+        else {
+            return SwFetchAction::Pass;
+        };
+        let has_listener = self
+            .sw_workers
+            .get(&scope)
+            .is_some_and(SwWorker::has_fetch_listener);
+        if !has_listener {
+            return SwFetchAction::Pass;
+        }
+        let cached_snapshot: Vec<SwCacheEntry> = self
+            .sw
+            .caches
+            .get(&bucket_name)
+            .map(|b| {
+                b.keys()
+                    .into_iter()
+                    .filter_map(|k| b.match_request(k))
+                    .map(|e| SwCacheEntry {
+                        url: e.url.clone(),
+                        status: e.status,
+                        content_type: e.content_type.clone(),
+                        body: e.body.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut worker = match self.sw_workers.remove(&scope) {
+            Some(w) => w,
+            None => return SwFetchAction::Pass,
+        };
+        for entry in cached_snapshot {
+            worker.seed_cache(&bucket_name, entry);
+        }
+        let hdr_pairs: Vec<(String, String)> = headers
+            .iter()
+            .map(|(k, v)| (String::from(*k), String::from(*v)))
+            .collect();
+        let action = match worker.begin_fetch(method, url, &hdr_pairs) {
+            Ok(Some(req_id)) => {
+                if let Some(Ok(resp)) = worker.take_fetch_reply(req_id) {
+                    SwFetchAction::Immediate(resp)
+                } else if let Some(ask) = worker.take_fetches().into_iter().next() {
+                    SwFetchAction::SubFetch { scope: scope.clone(), req_id, ask }
+                } else {
+                    SwFetchAction::Pass
+                }
+            }
+            _ => SwFetchAction::Pass,
+        };
+        self.sw_sync_dirty_puts(&mut worker);
+        self.sw_workers.insert(scope, worker);
+        action
+    }
+
+    /// Feeds the completion/failure of an outbound `fetch()` from `sw.js` back into `SwWorker`
+    /// and collects any `FetchEvent.respondWith(...)` outcome for the waiting page request.
+    pub fn sw_finish_js_subfetch(
+        &mut self,
+        scope: &str,
+        ask_id: u32,
+        req_id: Option<u64>,
+        status: u16,
+        final_url: &str,
+        headers: &str,
+        body: Vec<u8>,
+    ) -> Option<SwResponse> {
+        let mut worker = self.sw_workers.remove(scope)?;
+        let _ = worker.supply_fetch(ask_id, status, final_url, headers, body);
+        let out = req_id.and_then(|id| match worker.take_fetch_reply(id) {
+            Some(Ok(resp)) => Some(resp),
+            _ => None,
+        });
+        self.sw_sync_dirty_puts(&mut worker);
+        self.sw_workers.insert(String::from(scope), worker);
+        out
+    }
+
+    /// Applies the registration's [`FetchStrategy`] BEFORE hitting the network:
+    /// - `NetworkFirst`: returns `None` while online so the network ALWAYS runs first!
+    /// - `CacheFirst` / `StaleWhileRevalidate`: returns cached hit immediately (and sets
+    ///   `needs_revalidate = true` for `StaleWhileRevalidate`).
+    pub fn sw_route_cache_hit(&mut self, url: &str) -> Option<(CachedResponse, bool)> {
+        let (strategy, bucket) = {
+            let reg = self.sw.registry.match_scope(url)?;
+            let (s, b) = reg.resolve_route(url);
+            (s, String::from(b))
+        };
+        match strategy {
+            FetchStrategy::CacheFirst => {
+                let hit = self.sw.caches.match_in(&bucket, url).cloned()?;
+                self.sw.stats.cache_hits += 1;
+                Some((hit, false))
+            }
+            FetchStrategy::StaleWhileRevalidate => {
+                let hit = self.sw.caches.match_in(&bucket, url).cloned()?;
+                self.sw.stats.stale_serves += 1;
+                Some((hit, true))
+            }
+            FetchStrategy::NetworkFirst => {
+                if self.sw.offline {
+                    let hit = self.sw.caches.match_in(&bucket, url).cloned()?;
+                    self.sw.stats.cache_hits += 1;
+                    Some((hit, false))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Fallback cache lookup executed ONLY after a `NetworkFirst` network fetch failed.
+    pub fn sw_fallback_cached(&mut self, url: &str) -> Option<CachedResponse> {
+        let (strategy, bucket) = {
+            let reg = self.sw.registry.match_scope(url)?;
+            let (s, b) = reg.resolve_route(url);
+            (s, String::from(b))
+        };
+        if strategy != FetchStrategy::NetworkFirst {
+            return None;
+        }
+        let hit = self.sw.caches.match_in(&bucket, url).cloned()?;
+        self.sw.stats.cache_hits += 1;
+        Some(hit)
     }
 
     pub fn sw_cache_response(&mut self, url: &str, status: u16, content_type: &str, body: &[u8]) {
-        if self.sw.registry.match_scope(url).is_none() || status != 200 {
+        if status != 200 {
             return;
         }
-        let origin = Url::parse(url).map(|u| u.origin()).unwrap_or_default();
-        let bucket = format!("sw-cache-{origin}");
+        let Some(bucket) = self
+            .sw
+            .registry
+            .match_scope(url)
+            .map(|r| String::from(r.resolve_route(url).1))
+        else {
+            return;
+        };
+        let now = sex_pdx::get_ticks();
         self.sw.caches.put(
             &bucket,
             url,
-            CachedResponse::new(url, status, content_type, body.to_vec(), sex_pdx::get_ticks()),
+            CachedResponse::new(url, status, content_type, body.to_vec(), now),
         );
+        if let Some(worker) = self.sw_workers.values_mut().find(|w| url.starts_with(&w.scope) || self.sw.registry.match_scope(url).is_some_and(|r| r.scope == w.scope)) {
+            worker.seed_cache(
+                &bucket,
+                SwCacheEntry {
+                    url: String::from(url),
+                    status,
+                    content_type: String::from(content_type),
+                    body: body.to_vec(),
+                },
+            );
+        }
     }
 
     pub fn register_manifest(

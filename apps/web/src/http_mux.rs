@@ -20,24 +20,19 @@ use core::cell::RefCell;
 use sex_app::{net, Window};
 use sex_fetch::{Framing, Head, Url};
 use sex_http::h2::{Client as H2Client, Error as H2Error, Event as H2Event, Header as H2Header};
-use sex_http::h2_h3_mux::{
-    ConnectionId, H2Mux, H3Session, NetworkInterface,
-};
-use sex_http::h3::quic::{LongPacketType, PacketHeader, QuicFrame, QUIC_VERSION_1};
-use sex_http::h3::{parse_alt_svc, AltSvcHint, H3Client, H3Event};
+use sex_http::h2_h3_mux::H2Mux;
+use sex_http::h3::{parse_alt_svc, AltSvcHint};
 use sex_http::sse_webtransport::{SseEvent, SseParser, WebTransportSession};
 use sex_tls::open::{ClientCache, Session as TlsSession, Stage as TlsStage};
 
-/// How long an HTTP/2 or HTTP/3 handshake may take before falling back to HTTP/1.1.
+/// How long an HTTP/2 handshake may take before falling back to HTTP/1.1.
 const MUX_CONNECT_TIMEOUT_MS: u64 = 4_000;
-const H3_HANDSHAKE_TIMEOUT_MS: u64 = 1_500;
 const MAX_H2_STREAMS_PER_CONN: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OriginProto {
     Auto,
     H2,
-    H3,
     Http1Only,
 }
 
@@ -425,165 +420,6 @@ impl H2Conn {
     }
 }
 
-pub struct H3Conn {
-    pub id: u64,
-    pub origin_key: (String, u16),
-    socket: net::UdpSocket,
-    peer: (net::IpAddr, u16),
-    h3: H3Client,
-    session: H3Session,
-    replies: BTreeMap<u64, StreamReply>,
-    started_at: u64,
-    pkt_num: u64,
-    dcid: Vec<u8>,
-    scid: Vec<u8>,
-    failed: Option<net::Error>,
-    idle_polls: u32,
-}
-
-impl H3Conn {
-    fn step(&mut self, window: &mut Window) -> bool {
-        let now = sex_pdx::get_ticks();
-        if self.failed.is_some() {
-            return false;
-        }
-        let mut progressed = false;
-
-        // Flush pending QUIC frames from H3Client over UDP datagrams.
-        while let Some(frame) = self.h3.poll_send() {
-            progressed = true;
-            let mut payload = Vec::new();
-            if frame.encode(&mut payload).is_ok() {
-                let mut pkt = Vec::new();
-                let hdr = PacketHeader::Long {
-                    packet_type: if self.session.is_handshake_complete() {
-                        LongPacketType::ZeroRtt
-                    } else {
-                        LongPacketType::Initial
-                    },
-                    version: QUIC_VERSION_1,
-                    dcid: self.dcid.clone(),
-                    scid: self.scid.clone(),
-                    token: Vec::new(),
-                    payload_len: payload.len() as u64,
-                };
-                let _ = hdr.encode(&mut pkt);
-                pkt.extend_from_slice(&payload);
-                if pkt.len() <= 1350 {
-                    let pn = self.pkt_num;
-                    self.pkt_num += 1;
-                    if let QuicFrame::Stream {
-                        offset,
-                        fin,
-                        data,
-                        ..
-                    } = frame
-                    {
-                        let _ = self.session.send_stream_data(pn, &data, fin, offset);
-                    }
-                    let _ = self.socket.send_to(window, &pkt, &self.peer.0, self.peer.1);
-                }
-            }
-        }
-
-        // Poll incoming UDP datagrams and feed QUIC/H3 frames.
-        let mut dgram = [0u8; 1500];
-        while let Ok(Some((n, _, _))) = self.socket.recv_from(window, &mut dgram) {
-            progressed = true;
-            self.session.complete_handshake();
-            if let Ok((_, hlen)) = PacketHeader::decode(&dgram[..n], self.scid.len()) {
-                let mut at = hlen;
-                while at < n {
-                    match QuicFrame::decode(&dgram[at..n]) {
-                        Ok((frame, used)) if used > 0 => {
-                            at += used;
-                            if let QuicFrame::Stream {
-                                stream_id,
-                                offset,
-                                fin,
-                                ref data,
-                            } = frame
-                            {
-                                let _ = self.session
-                                    .recv_stream_frame(stream_id, offset, data, fin);
-                                let _ = self.h3.receive_quic_frame(&frame);
-                            } else {
-                                let _ = self.h3.receive_quic_frame(&frame);
-                            }
-                        }
-                        _ => break,
-                    }
-                }
-            }
-        }
-
-        while let Some(ev) = self.h3.next_event() {
-            progressed = true;
-            match ev {
-                H3Event::Headers {
-                    stream,
-                    status,
-                    headers,
-                    trailers,
-                } => {
-                    if !trailers {
-                        if let Some(rep) = self.replies.get_mut(&stream) {
-                            rep.head = Some(h2_headers_to_head(status, &headers));
-                            rep.head_lines_ready = true;
-                        }
-                    }
-                }
-                H3Event::Data { stream, bytes } => {
-                    if let Some(rep) = self.replies.get_mut(&stream) {
-                        if rep.total_received.saturating_add(bytes.len()) > rep.max_body {
-                            rep.error = Some(net::Error::TooLarge);
-                            rep.ended = true;
-                        } else {
-                            rep.total_received += bytes.len();
-                            rep.body.extend(bytes);
-                        }
-                    }
-                }
-                H3Event::End { stream } => {
-                    if let Some(rep) = self.replies.get_mut(&stream) {
-                        rep.ended = true;
-                    }
-                }
-                H3Event::GoAway { stream_id } => {
-                    for (&sid, rep) in self.replies.iter_mut() {
-                        if sid > stream_id && !rep.ended {
-                            rep.error = Some(net::Error::Connect);
-                            rep.ended = true;
-                        }
-                    }
-                }
-                H3Event::Settings(_) => {
-                    self.session.complete_handshake();
-                }
-            }
-        }
-
-        if !self.session.is_handshake_complete()
-            && now.saturating_sub(self.started_at) > H3_HANDSHAKE_TIMEOUT_MS
-        {
-            self.failed = Some(net::Error::TooSlow);
-            for rep in self.replies.values_mut() {
-                if !rep.ended {
-                    rep.error = Some(net::Error::TooSlow);
-                    rep.ended = true;
-                }
-            }
-            return true;
-        }
-        if progressed {
-            self.idle_polls = 0;
-        } else {
-            self.idle_polls = self.idle_polls.saturating_add(1);
-        }
-        progressed
-    }
-}
-
 fn step_tls_wire(
     stream: &mut net::TcpStream,
     tls: &mut TlsSession,
@@ -636,24 +472,12 @@ fn h2_headers_to_head(status: u16, headers: &[H2Header]) -> Head {
     }
 }
 
-/// A single in-flight HTTP request backed by HTTP/3, HTTP/2 multiplexed stream, or HTTP/1.1 `net::Exchange`.
+/// A single in-flight HTTP request backed by HTTP/2 multiplexed stream or HTTP/1.1 `net::Exchange`.
 pub enum MuxExchange {
     Http1(net::Exchange),
     H2 {
         conn_id: u64,
         stream_id: u32,
-        method: String,
-        url: String,
-        headers: Vec<(String, String)>,
-        body: Vec<u8>,
-        cookie: Option<String>,
-        max_body: usize,
-        received: usize,
-        fallback_ex: Option<net::Exchange>,
-    },
-    H3 {
-        conn_id: u64,
-        stream_id: u64,
         method: String,
         url: String,
         headers: Vec<(String, String)>,
@@ -686,6 +510,7 @@ impl MuxExchange {
                 }
                 mux.step_h2(*conn_id, window);
                 let mut fallback_info: Option<(String, u16, Option<net::Error>, bool)> = None;
+                let mut h2_confirmed: Option<(String, u16)> = None;
                 let mut is_ended = false;
                 if let Some(conn) = mux.h2_conns.iter().find(|c| c.id == *conn_id) {
                     if let Some(rep) = conn.replies.get(stream_id) {
@@ -693,63 +518,21 @@ impl MuxExchange {
                         if let Some(err) = rep.error {
                             fallback_info = Some((conn.origin_key.1.clone(), conn.origin_key.2, Some(err), rep.head.is_none()));
                         } else {
+                            if rep.head.is_some() {
+                                h2_confirmed = Some((conn.origin_key.1.clone(), conn.origin_key.2));
+                            }
                             is_ended = rep.ended;
                         }
                     } else if let TcpOrTls::Failed(err) = conn.transport {
                         fallback_info = Some((conn.origin_key.1.clone(), conn.origin_key.2, Some(err), true));
                     }
                 }
+                if let Some((host, port)) = h2_confirmed {
+                    mux.mark_proto(&host, port, OriginProto::H2);
+                }
                 if let Some((host, port, Some(err), no_head)) = fallback_info {
                     if no_head {
                         mux.mark_proto(&host, port, OriginProto::Http1Only);
-                        let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-                        let req = sex_fetch::Request {
-                            method,
-                            url,
-                            headers: &hdr_refs,
-                            body,
-                            trusted_origin: true,
-                            referrer: None,
-                        };
-                        let ex = net::Exchange::start(window, &req, cookie.as_deref(), *max_body)?;
-                        *fallback_ex = Some(ex);
-                        return fallback_ex.as_mut().unwrap().poll(window);
-                    }
-                    return Err(err);
-                }
-                Ok(is_ended)
-            }
-            MuxExchange::H3 {
-                conn_id,
-                stream_id,
-                method,
-                url,
-                headers,
-                body,
-                cookie,
-                max_body,
-                received,
-                fallback_ex,
-            } => {
-                if let Some(ex) = fallback_ex.as_mut() {
-                    return ex.poll(window);
-                }
-                mux.step_h3(*conn_id, window);
-                let mut h3_fallback: Option<(String, u16, net::Error, bool)> = None;
-                let mut is_ended = false;
-                if let Some(conn) = mux.h3_conns.iter().find(|c| c.id == *conn_id) {
-                    if let Some(rep) = conn.replies.get(stream_id) {
-                        *received = rep.total_received;
-                        if let Some(err) = rep.error {
-                            h3_fallback = Some((conn.origin_key.0.clone(), conn.origin_key.1, err, rep.head.is_none()));
-                        } else {
-                            is_ended = rep.ended;
-                        }
-                    }
-                }
-                if let Some((host, port, err, no_head)) = h3_fallback {
-                    if no_head {
-                        mux.mark_proto(&host, port, OriginProto::H2);
                         let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                         let req = sex_fetch::Request {
                             method,
@@ -788,28 +571,13 @@ impl MuxExchange {
                     .and_then(|c| c.replies.get(stream_id))
                     .and_then(|r| r.head.clone())
             }
-            MuxExchange::H3 {
-                conn_id,
-                stream_id,
-                fallback_ex,
-                ..
-            } => {
-                if let Some(ex) = fallback_ex {
-                    return ex.head();
-                }
-                mux.h3_conns
-                    .iter()
-                    .find(|c| c.id == *conn_id)
-                    .and_then(|c| c.replies.get(stream_id))
-                    .and_then(|r| r.head.clone())
-            }
         }
     }
 
     pub fn chunked_body(&self) -> Option<&[u8]> {
         match self {
             MuxExchange::Http1(ex) => ex.chunked_body(),
-            MuxExchange::H2 { fallback_ex, .. } | MuxExchange::H3 { fallback_ex, .. } => {
+            MuxExchange::H2 { fallback_ex, .. } => {
                 fallback_ex.as_ref().and_then(|ex| ex.chunked_body())
             }
         }
@@ -825,7 +593,7 @@ impl MuxExchange {
                             && h.framing("GET").is_ok_and(|f| !matches!(f, Framing::Empty))
                     })
             }
-            MuxExchange::H2 { fallback_ex, .. } | MuxExchange::H3 { fallback_ex, .. } => {
+            MuxExchange::H2 { fallback_ex, .. } => {
                 if let Some(ex) = fallback_ex {
                     return ex.chunked_body().is_some() || ex.head().is_some();
                 }
@@ -849,26 +617,9 @@ impl MuxExchange {
                 let conn = mux.h2_conns.iter_mut().find(|c| c.id == *conn_id)?;
                 let rep = conn.replies.get_mut(stream_id)?;
                 let head = rep.head.as_ref()?;
-                let total = head
-                    .get("content-length")
-                    .and_then(|v| v.trim().parse::<u64>().ok());
-                if !rep.body.is_empty() {
-                    into.extend(rep.body.drain(..));
+                if head.get("content-encoding").is_some_and(|e| !e.trim().is_empty() && !e.trim().eq_ignore_ascii_case("identity")) {
+                    return None;
                 }
-                Some(total)
-            }
-            MuxExchange::H3 {
-                conn_id,
-                stream_id,
-                fallback_ex,
-                ..
-            } => {
-                if let Some(ex) = fallback_ex.as_mut() {
-                    return ex.stream(into);
-                }
-                let conn = mux.h3_conns.iter_mut().find(|c| c.id == *conn_id)?;
-                let rep = conn.replies.get_mut(stream_id)?;
-                let head = rep.head.as_ref()?;
                 let total = head
                     .get("content-length")
                     .and_then(|v| v.trim().parse::<u64>().ok());
@@ -909,32 +660,6 @@ impl MuxExchange {
                     .map_err(|_| net::Error::Failed)?;
                 Ok(net::Response { head, body })
             }
-            MuxExchange::H3 {
-                conn_id,
-                stream_id,
-                method,
-                max_body,
-                fallback_ex,
-                ..
-            } => {
-                if let Some(ex) = fallback_ex {
-                    return ex.finish();
-                }
-                let conn = mux
-                    .h3_conns
-                    .iter_mut()
-                    .find(|c| c.id == conn_id)
-                    .ok_or(net::Error::Failed)?;
-                let rep = conn.replies.remove(&stream_id).ok_or(net::Error::Failed)?;
-                if let Some(err) = rep.error {
-                    return Err(err);
-                }
-                let head = rep.head.ok_or(net::Error::Failed)?;
-                let raw: Vec<u8> = rep.body.into_iter().collect();
-                let body = sex_fetch::decode(&head, &method, &raw, max_body)
-                    .map_err(|_| net::Error::Failed)?;
-                Ok(net::Response { head, body })
-            }
         }
     }
 
@@ -953,20 +678,6 @@ impl MuxExchange {
                 }
                 if let Some(conn) = mux.h2_conns.iter_mut().find(|c| c.id == *conn_id) {
                     conn.h2.cancel(*stream_id);
-                    conn.replies.remove(stream_id);
-                }
-            }
-            MuxExchange::H3 {
-                conn_id,
-                stream_id,
-                fallback_ex,
-                ..
-            } => {
-                if let Some(ex) = fallback_ex.as_mut() {
-                    ex.cancel(window);
-                    return;
-                }
-                if let Some(conn) = mux.h3_conns.iter_mut().find(|c| c.id == *conn_id) {
                     conn.replies.remove(stream_id);
                 }
             }
@@ -989,19 +700,6 @@ impl MuxExchange {
                 },
                 |ex| ex.idle(),
             ),
-            MuxExchange::H3 {
-                conn_id,
-                fallback_ex,
-                ..
-            } => fallback_ex.as_ref().map_or_else(
-                || {
-                    mux.h3_conns
-                        .iter()
-                        .find(|c| c.id == *conn_id)
-                        .map_or(1, |c| c.idle_polls)
-                },
-                |ex| ex.idle(),
-            ),
         }
     }
 
@@ -1009,11 +707,6 @@ impl MuxExchange {
         match self {
             MuxExchange::Http1(ex) => ex.received(),
             MuxExchange::H2 {
-                received,
-                fallback_ex,
-                ..
-            }
-            | MuxExchange::H3 {
                 received,
                 fallback_ex,
                 ..
@@ -1027,8 +720,16 @@ impl MuxExchange {
             MuxExchange::H2 { fallback_ex, .. } => {
                 fallback_ex.as_ref().map_or("h2", |ex| ex.phase())
             }
-            MuxExchange::H3 { fallback_ex, .. } => {
-                fallback_ex.as_ref().map_or("h3", |ex| ex.phase())
+        }
+    }
+
+    pub fn resume_after_pause(&mut self) {
+        match self {
+            MuxExchange::Http1(ex) => ex.resume_after_pause(),
+            MuxExchange::H2 { fallback_ex, .. } => {
+                if let Some(ex) = fallback_ex {
+                    ex.resume_after_pause();
+                }
             }
         }
     }
@@ -1037,11 +738,6 @@ impl MuxExchange {
         match self {
             MuxExchange::Http1(ex) => ex.limit_body(max),
             MuxExchange::H2 {
-                max_body,
-                fallback_ex,
-                ..
-            }
-            | MuxExchange::H3 {
                 max_body,
                 fallback_ex,
                 ..
@@ -1057,9 +753,7 @@ impl MuxExchange {
     pub fn into_http1_exchange(self) -> Option<net::Exchange> {
         match self {
             MuxExchange::Http1(ex) => Some(ex),
-            MuxExchange::H2 { fallback_ex, .. } | MuxExchange::H3 { fallback_ex, .. } => {
-                fallback_ex
-            }
+            MuxExchange::H2 { fallback_ex, .. } => fallback_ex,
         }
     }
 }
@@ -1148,7 +842,6 @@ pub struct HttpMux {
     pub alt_svc: BTreeMap<(String, u16), AltSvcEntry>,
     pub proto_caps: BTreeMap<(String, u16), OriginProto>,
     pub h2_conns: Vec<H2Conn>,
-    pub h3_conns: Vec<H3Conn>,
     pub wt: Rc<RefCell<WtHub>>,
     pub sse_streams: BTreeMap<u32, SseParser>,
 }
@@ -1167,10 +860,20 @@ impl HttpMux {
             alt_svc: BTreeMap::new(),
             proto_caps: BTreeMap::new(),
             h2_conns: Vec::new(),
-            h3_conns: Vec::new(),
             wt: Rc::new(RefCell::new(WtHub::new())),
             sse_streams: BTreeMap::new(),
         }
+    }
+
+    /// True only when genuine QUIC v1 Initial CRYPTO + TLS 1.3 packet encryption is active.
+    pub const fn quic_crypto_enabled() -> bool {
+        false
+    }
+
+    pub fn has_valid_alt_svc(&self, host: &str, port: u16, now_ms: u64) -> bool {
+        self.alt_svc.get(&(String::from(host), port)).is_some_and(|e| {
+            !e.hint.max_age.is_some_and(|ma| now_ms.saturating_sub(e.observed_at) > (ma as u64).saturating_mul(1000))
+        })
     }
 
     pub fn observe_alt_svc(&mut self, origin_url: &str, header_val: &str) {
@@ -1223,21 +926,14 @@ impl HttpMux {
             )?));
         }
 
-        // 1. Try HTTP/3 QUIC if Alt-Svc advertised `h3` and has not expired.
-        if (proto == OriginProto::H3 || proto == OriginProto::Auto) && url.secure {
-            if let Some(entry) = self.alt_svc.get(&key).cloned() {
-                let expired = entry.hint.max_age.is_some_and(|ma| {
-                    sex_pdx::get_ticks().saturating_sub(entry.observed_at) > (ma as u64).saturating_mul(1000)
-                });
-                if !expired {
-                    if let Ok(ex) = self.start_h3(window, req, &url, &entry.hint, cookie, max_body) {
-                        return Ok(ex);
-                    }
-                }
-            }
+        // Record Alt-Svc: h3 readiness, but never send unencrypted UDP frames pretending to be QUIC:
+        // until full QUIC TLS 1.3 packet encryption is enabled (`quic_crypto_enabled()`),
+        // immediately use real ALPN `h2` / `http/1.1` with zero 1.5s stall.
+        if Self::quic_crypto_enabled() && url.secure && self.has_valid_alt_svc(&url.host, url.port, sex_pdx::get_ticks()) {
+            // Reserved for full encrypted QUIC v1 transport when enabled.
         }
 
-        // 2. Try multiplexed HTTP/2 over HTTPS (ALPN `h2` + TLS 1.2 fallback).
+        // Try multiplexed HTTP/2 over HTTPS (ALPN `h2` + TLS 1.2 compatibility fallback).
         if url.secure {
             if let Ok(ex) = self.start_h2(window, req, &url, cookie, max_body) {
                 return Ok(ex);
@@ -1374,123 +1070,9 @@ impl HttpMux {
         })
     }
 
-    fn start_h3(
-        &mut self,
-        window: &mut Window,
-        req: &sex_fetch::Request,
-        url: &Url,
-        hint: &AltSvcHint,
-        cookie: Option<&str>,
-        max_body: usize,
-    ) -> Result<MuxExchange, net::Error> {
-        let host_bytes = hint.host.as_deref().unwrap_or(url.host.as_bytes());
-        let ips = net::resolve(window, host_bytes)?;
-        let ip = ips.first().copied().ok_or(net::Error::NoName)?;
-        let authority = if hint.port == 443 {
-            url.host.clone()
-        } else {
-            format!("{}:{}", url.host, hint.port)
-        };
-        let hdrs = Self::build_request_headers(req, url, cookie);
-        let lower_hdrs: Vec<(Vec<u8>, Vec<u8>)> = hdrs
-            .iter()
-            .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
-            .collect();
-        let hdr_refs: Vec<(&[u8], &[u8])> = lower_hdrs
-            .iter()
-            .map(|(k, v)| (k.as_slice(), v.as_slice()))
-            .collect();
-
-        let origin_key = (url.host.clone(), hint.port);
-        if let Some(conn) = self
-            .h3_conns
-            .iter_mut()
-            .find(|c| c.origin_key == origin_key && c.failed.is_none())
-        {
-            let stream_id = conn
-                .h3
-                .request(
-                    req.method.as_bytes(),
-                    b"https",
-                    authority.as_bytes(),
-                    url.target.as_bytes(),
-                    &hdr_refs,
-                    (!req.body.is_empty()).then_some(req.body),
-                )
-                .map_err(|_| net::Error::Failed)?;
-            let _ = conn.session.open_bidi_stream();
-            conn.replies.insert(stream_id, StreamReply::new(max_body));
-            return Ok(MuxExchange::H3 {
-                conn_id: conn.id,
-                stream_id,
-                method: String::from(req.method),
-                url: String::from(req.url),
-                headers: hdrs,
-                body: req.body.to_vec(),
-                cookie: cookie.map(String::from),
-                max_body,
-                received: 0,
-                fallback_ex: None,
-            });
-        }
-
-        let socket = net::UdpSocket::bind(window, 0)?;
-        let conn_id = self.next_id;
-        self.next_id += 1;
-        let dcid_bytes = (conn_id | 0xA000_0000).to_be_bytes().to_vec();
-        let cid = ConnectionId::new(&dcid_bytes, 0, [0u8; 16]).map_err(|_| net::Error::Failed)?;
-        let mut h3 = H3Client::new();
-        let session = H3Session::new(cid, NetworkInterface::Ethernet);
-        let stream_id = h3
-            .request(
-                req.method.as_bytes(),
-                b"https",
-                authority.as_bytes(),
-                url.target.as_bytes(),
-                &hdr_refs,
-                (!req.body.is_empty()).then_some(req.body),
-            )
-            .map_err(|_| net::Error::Failed)?;
-        let mut replies = BTreeMap::new();
-        replies.insert(stream_id, StreamReply::new(max_body));
-        self.h3_conns.push(H3Conn {
-            id: conn_id,
-            origin_key,
-            socket,
-            peer: (ip, hint.port),
-            h3,
-            session,
-            replies,
-            started_at: sex_pdx::get_ticks(),
-            pkt_num: 1,
-            dcid: dcid_bytes,
-            scid: alloc::vec![0x53, 0x45, 0x58, 0x33],
-            failed: None,
-            idle_polls: 0,
-        });
-        Ok(MuxExchange::H3 {
-            conn_id,
-            stream_id,
-            method: String::from(req.method),
-            url: String::from(req.url),
-            headers: hdrs,
-            body: req.body.to_vec(),
-            cookie: cookie.map(String::from),
-            max_body,
-            received: 0,
-            fallback_ex: None,
-        })
-    }
-
     fn step_h2(&mut self, conn_id: u64, window: &mut Window) {
         if let Some(conn) = self.h2_conns.iter_mut().find(|c| c.id == conn_id) {
             conn.step(window, &self.tls_cache, &mut self.seed);
-        }
-    }
-
-    fn step_h3(&mut self, conn_id: u64, window: &mut Window) {
-        if let Some(conn) = self.h3_conns.iter_mut().find(|c| c.id == conn_id) {
-            conn.step(window);
         }
     }
 
@@ -1506,5 +1088,20 @@ impl HttpMux {
             .remove(&fetch_id)
             .map(|mut p| p.finish())
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alt_svc_h3_does_not_probe_unencrypted_udp_and_tracks_expiry() {
+        let mut mux = HttpMux::new();
+        assert!(!HttpMux::quic_crypto_enabled());
+        mux.observe_alt_svc("https://example.com/", "h3=\":443\"; ma=60");
+        let now = sex_pdx::get_ticks();
+        assert!(mux.has_valid_alt_svc("example.com", 443, now));
+        assert!(!mux.has_valid_alt_svc("example.com", 443, now + 120_000));
     }
 }
