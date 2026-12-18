@@ -7468,6 +7468,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nvkpin"
+version = "0.1.0"
+dependencies = [
+ "sex-pdx",
+]
+
+[[package]]
 name = "objc-sys"
 version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10758,6 +10765,10 @@ dependencies = [
 
 [[package]]
 name = "sex-wifi-rtw"
+version = "0.1.0"
+
+[[package]]
+name = "sex-x9-offload"
 version = "0.1.0"
 
 [[package]]

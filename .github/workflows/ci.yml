@@ -136,6 +136,8 @@ jobs:
       run: bash scripts/volumes_host_gate.sh
     - name: Program record pool size rule on the host
       run: bash scripts/record_pool_host_gate.sh
+    - name: Boot framebuffer inventory rules on the host
+      run: bash scripts/boot_fb_inventory_host_gate.sh
     - name: IOMMU tables, page tables and lending window on the host
       run: bash scripts/iommu_host_gate.sh
     - name: Per-core I/O lanes (shared rings, adaptive polling, NVMe queues, RSS) on the host
@@ -170,6 +172,8 @@ jobs:
       run: cargo test --locked -p sex-pdx --test audio_dsp
     - name: Ruffle, the shared context menu (wire, layout, keyboard and pointer navigation) on the host
       run: cargo test --locked -p sex-pdx --test ruffle
+    - name: GPU service sender rule (Spindle reaches only telemetry) on the host
+      run: cargo test --locked -p sex-pdx --test nvk_sender
     - name: Driver SDK (Harness), its edu template driver, fuzz hooks and the hardware list on the host
       run: bash scripts/driver_sdk_host_gate.sh
     - name: USB isochronous endpoints and UVC camera detection on the host
@@ -228,6 +232,8 @@ jobs:
       run: cargo test --locked -p sex-extensions
     - name: Kaleidoscope agent control (MCP over HTTP, page snapshots, screenshots)
       run: cargo test --locked -p sex-cobrowse
+    - name: X9 compute offload scheduler and RRNS sharded matrix offload
+      run: cargo test --locked -p sex-x9-offload
     - name: Settings schema, file format, protocol and the Settings program's pages
       run: bash scripts/settings_host_gate.sh
     - name: egui backend (input mapping, CPU rasterizer, whole frames of the egui demo)

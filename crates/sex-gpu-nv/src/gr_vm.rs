@@ -21,9 +21,10 @@ pub const MAX_EXECUTION_RESOURCES: usize = 8;
 const MAX_EXECUTION_SPANS: usize = MAX_BASE_SPANS + MAX_EXECUTION_RESOURCES;
 pub const MAX_WINDOWS: usize = 128;
 pub const TABLE_PAGES: usize = MAX_WINDOWS + 4;
-const PD1_INDEX: usize = MAX_WINDOWS + 1;
-const PD2_INDEX: usize = MAX_WINDOWS + 2;
-const ROOT_INDEX: usize = MAX_WINDOWS + 3;
+pub const PD0_INDEX: usize = MAX_WINDOWS;
+pub const PD1_INDEX: usize = MAX_WINDOWS + 1;
+pub const PD2_INDEX: usize = MAX_WINDOWS + 2;
+pub const ROOT_INDEX: usize = MAX_WINDOWS + 3;
 
 const R535_RESERVED_VA: u64 = 1 << 32;
 // The 512 MiB entry lives in PD1 (shift 29), which covers one 256 GiB
@@ -841,5 +842,34 @@ mod tests {
             pte::gr_context_leaf(span.backing.clone(), 0x0210_0000, Access::ReadWrite).unwrap());
         assert!(stage_local_image(&mut bytes,
             0x0210_0000..0x0210_0000 + TABLE_PAGES as u64 * PAGE, &[span]).is_err());
+    }
+
+    #[test]
+    fn vram_execution_resource_slices_2gib_and_4gib_child_reservations() {
+        const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
+        const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
+        let base = 0x1000_0000u64;
+
+        let res2 = GrVramReservation::modeled(base, TWO_GIB);
+        let tail2 = ExecutionResource::vram(
+            &res2, TWO_GIB - PAGE..TWO_GIB, 0x00e0_0000, Access::ReadWrite,
+        ).unwrap();
+        assert_eq!(tail2.backing(), base + TWO_GIB - PAGE..base + TWO_GIB);
+        assert!(ExecutionResource::vram(
+            &res2, TWO_GIB..TWO_GIB + PAGE, 0x00e0_0000, Access::ReadWrite,
+        ).is_err());
+
+        let res4 = GrVramReservation::modeled(base, FOUR_GIB);
+        let head4 = ExecutionResource::vram(
+            &res4, 0..PAGE, 0x00e0_0000, Access::ReadOnly,
+        ).unwrap();
+        let tail4 = ExecutionResource::vram(
+            &res4, FOUR_GIB - PAGE..FOUR_GIB, 0x00e0_1000, Access::ReadWrite,
+        ).unwrap();
+        assert_eq!(head4.backing(), base..base + PAGE);
+        assert_eq!(tail4.backing(), base + FOUR_GIB - PAGE..base + FOUR_GIB);
+        assert!(ExecutionResource::vram(
+            &res4, FOUR_GIB - PAGE..FOUR_GIB + PAGE, 0x00e0_2000, Access::ReadWrite,
+        ).is_err());
     }
 }
