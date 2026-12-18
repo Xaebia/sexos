@@ -198,6 +198,9 @@ pub mod id {
     pub const STARTUP_CUSTOMIZED: u16 = 67;
     /// Auto-hide SilkBar (0 = always visible, 1 = collapse & reveal on top-edge hover for 2.5s).
     pub const SILKBAR_AUTOHIDE: u16 = 68;
+    /// Night light on a schedule (0 = whenever its level is on, 1 = evenings only: warms
+    /// up over 19:00-20:00 local time, full until 06:00, cools down by 07:00).
+    pub const NIGHT_SCHEDULE: u16 = 69;
 }
 
 /// Programs (program store names) the Shell may start at login and whose
@@ -330,6 +333,7 @@ pub const KEYS: &[Key] = &[
     Key { id: id::WINDOW_TITLE_BARS, name: "desktop.window_title_bars", label: "Window title bars (Classic or Compact)", kind: Kind::Bool, default: 1 },
     Key { id: id::WINDOWS_FLOAT_FREELY, name: "desktop.windows_float_freely", label: "Float windows freely (off for auto-tiling)", kind: Kind::Bool, default: 0 },
     Key { id: id::SILKBAR_AUTOHIDE, name: "desktop.silkbar_autohide", label: "Auto-hide SilkBar", kind: Kind::Bool, default: 0 },
+    Key { id: id::NIGHT_SCHEDULE, name: "desktop.night_schedule", label: "Night light only in the evening (7 PM to 7 AM)", kind: Kind::Bool, default: 0 },
     Key { id: id::SCALE, name: "display.scale", label: "Scale (0 automatic)", kind: int(0, 3), default: 0 },
     Key { id: id::LAYOUT, name: "keyboard.layout", label: "Keyboard layout", kind: Kind::Choice(LAYOUTS), default: 0 },
     Key { id: id::REPEAT_DELAY, name: "keyboard.repeat_delay_ms", label: "Repeat delay (ms)", kind: int(150, 1000), default: 400 },

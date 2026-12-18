@@ -239,7 +239,7 @@ fn take(w: &mut Watch, key: u16, value: i32) {
     if before == value { return; }
     match key {
         // The theme, and Reduce transparency, ride with the look (`theme_glue`).
-        id::WALLPAPER | id::NIGHT_LIGHT | id::THEME | id::ACCENT | id::REDUCE_TRANSPARENCY => show_look(w),
+        id::WALLPAPER | id::NIGHT_LIGHT | id::NIGHT_SCHEDULE | id::THEME | id::ACCENT | id::REDUCE_TRANSPARENCY => show_look(w),
         id::ANIMATIONS => give_animations(w),
         id::SCALE => request_scale(w),
         id::ZONE => show_zone(w),
