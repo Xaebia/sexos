@@ -180,10 +180,14 @@ pub static CLOSE: [Route; 3] = [close(0, Quil), close(1, Spindle), close(2, Brow
 
 /// Slot 6 of Files: a finished desktop recording is announced to the Shell.
 pub const SLOT_FILES_SHELL: u64 = 6;
-/// Slot 268 of Shell: Thunderbolt security approvals and USB FIDO2/fingerprint calls go to SexUSB.
-pub const SLOT_SHELL_USB: u64 = 268;
+/// Slot 999 of Shell: Thunderbolt security approvals and USB FIDO2/fingerprint calls go to SexUSB.
+pub const SLOT_SHELL_USB: u64 = 999;
 const _: () = assert!({
-    let mut ok = SLOT_SHELL_USB != crate::SLOT_DISPLAY
+    let mut ok = SLOT_SHELL_USB < crate::program_pool::TABLE_SLOTS as u64
+        && SLOT_SHELL_USB != crate::program_pool::POOL_SLOT as u64
+        && !(SLOT_SHELL_USB >= crate::program_pool::BASE as u64
+            && SLOT_SHELL_USB < crate::program_pool::Holder::Shell.end() as u64)
+        && SLOT_SHELL_USB != crate::SLOT_DISPLAY
         && SLOT_SHELL_USB != crate::SLOT_SHELL
         && SLOT_SHELL_USB != crate::SLOT_SILKBAR
         && SLOT_SHELL_USB != crate::shell_ready::SLOT_SHELL_INPUT_READY
