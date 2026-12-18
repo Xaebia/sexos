@@ -1316,3 +1316,15 @@ id = "stage_nvk_compute_check"
 action = "copy_file"
 src = "vendor/mesa-checks/nvk_sexos_compute_check"
 dst = "iso_root/programs/nvk_compute"
+
+[[stage]]
+id = "stage_nvk_draw_check"
+action = "copy_file"
+src = "vendor/mesa-checks/nvk_sexos_draw_check"
+dst = "iso_root/programs/nvk_draw"
+
+[[stage]]
+id = "stage_nvk_window_check"
+action = "copy_file"
+src = "vendor/mesa-checks/nvk_sexos_window_check"
+dst = "iso_root/programs/nvk_window"
