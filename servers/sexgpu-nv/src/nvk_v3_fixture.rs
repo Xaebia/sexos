@@ -1420,7 +1420,7 @@ impl<'a> Service<'a> {
 /// Which lane takes a v3 call: the caller's own lane; an Open goes to the
 /// first lane with no client (None = all busy); anything else to lane 0.
 #[cfg(not(feature = "nvk-submit-service"))]
-fn lane_for(lanes: &[Option<Service<'_>>], m: &PdxMessage) -> Option<usize> {
+fn lane_for(lanes: &[Option<alloc::boxed::Box<Service<'_>>>], m: &PdxMessage) -> Option<usize> {
     let live = |i: usize| lanes[i].as_ref();
     if let Some(i) = (0..lanes.len()).find(|&i| live(i).is_some_and(|s| s.client_idx(m.caller_pd).is_some())) {
         return Some(i);
@@ -1436,7 +1436,7 @@ fn lane_for(lanes: &[Option<Service<'_>>], m: &PdxMessage) -> Option<usize> {
 /// own lane (channel + VAS), so programs are isolated from each other.
 #[cfg(not(feature = "nvk-submit-service"))]
 pub(super) fn serve_lanes(
-    lanes: &mut [Option<Service<'_>>],
+    lanes: &mut [Option<alloc::boxed::Box<Service<'_>>>],
     session: &mut Session<'_, '_>,
     bar0: &mut Bar0,
     clock: &mut GuardClock,
