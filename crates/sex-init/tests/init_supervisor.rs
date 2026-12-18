@@ -623,3 +623,63 @@ fn tantalize_caller_authorization_rejects_unprivileged_and_wrong_senders() {
     assert_eq!(unpack_tantalize_stats(packed_unshown), Some((3, 4, 9, false)));
     assert_eq!(unpack_tantalize_stats(0), None);
 }
+
+#[test]
+fn spindle_and_tether_still_start_when_optional_services_fail_or_hang() {
+    use sex_init::{default_sexos_table, Supervisor, SupervisorAction, TantalizeScheduler};
+
+    let mut table = default_sexos_table();
+    table.set_enabled("tether", true);
+    let mut sched = TantalizeScheduler::from_table(&table, 0).expect("valid schedule");
+    let mut sup = Supervisor::from_table(&table);
+
+    // Launch Prewarm Wave 0 (sexdisplay, sexdrive, sexinput) and bring up core critical path.
+    let w0 = sched.poll_ready(10);
+    assert!(w0.iter().any(|l| l.name == "sexdisplay"));
+    sched.mark_ready("sexdisplay", 20);
+    sched.mark_ready("sexdrive", 25);
+    sched.mark_ready("sexinput", 30);
+
+    // Essential sexfiles unlocks and finishes.
+    let w1 = sched.poll_ready(35);
+    assert_eq!(w1.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), vec!["sexfiles"]);
+    sched.mark_ready("sexfiles", 45);
+
+    // Essential silk-shell unlocks and finishes -> Spindle MUST launch even though
+    // optional services (sexacpi, denim, saddle, sexusb, sexbell, cufflinks) have NOT started or failed!
+    let w2 = sched.poll_ready(50);
+    assert_eq!(w2.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), vec!["silk-shell"]);
+    sched.mark_ready("silk-shell", 60);
+
+    let w3: Vec<String> = sched.poll_ready(65).into_iter().map(|l| l.name).collect();
+    assert!(w3.contains(&"spindle".to_string()), "Spindle must launch without optional services");
+    assert_eq!(w3[0], "spindle", "Spindle keeps top Essential priority");
+    sched.mark_ready("silkbar", 70);
+    sched.mark_ready("spindle", 72);
+
+    // Optional services fail / crash-loop into quarantine or hang forever without calling mark_ready.
+    for opt in ["sexacpi", "denim", "saddle"] {
+        let entry = table.get(opt).unwrap().clone();
+        for attempt in 0..=entry.max_restarts {
+            let act = sup.report_exit(&entry, -1, 75 + attempt as u64);
+            if attempt == entry.max_restarts {
+                assert!(matches!(act, Some(SupervisorAction::Quarantined { .. })));
+            }
+        }
+    }
+    // `sexusb` stays hung forever (never mark_ready), blocking only `sexbell` and `cufflinks`.
+
+    // Desktop painted -> PostDesktop unlocks; Tether depends ONLY on `silk-shell` + `sexnet`.
+    assert!(sched.on_desktop_shown(80));
+    let post0: Vec<String> = sched.poll_ready(80).into_iter().map(|l| l.name).collect();
+    assert!(post0.contains(&"sexnet".to_string()));
+    sched.mark_ready("sexnet", 95);
+
+    // Even with sexacpi/denim/saddle quarantined and sexusb hung, Tether MUST launch once sexnet is ready!
+    let post1: Vec<String> = sched.poll_ready(100).into_iter().map(|l| l.name).collect();
+    assert!(
+        post1.contains(&"tether".to_string()),
+        "Tether must still start when optional services fail or hang: got {:?}",
+        post1
+    );
+}

@@ -742,3 +742,131 @@ fn vectored_write_read_and_batched_copy_equivalence_and_corruption_safety() {
     let mut bad_spans = [IoMutSpan { offset: (8 * BLOCK) as u64, data: &mut bad_out }];
     assert_eq!(fs_bad.read_vectored(bad_st.id, &mut bad_spans).unwrap_err(), Error::Corrupt);
 }
+
+#[test]
+fn batched_read_on_fragmented_file_matches_sequential_byte_for_byte_with_zero_writes() {
+    use sexfs::IoMutSpan;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    // Disk wrapper that counts writes and panics if any write occurs during read-only proof.
+    #[derive(Default)]
+    struct RoProofState {
+        reads: Cell<u64>,
+        runs: Cell<u64>,
+        writes: Cell<u64>,
+        read_only: Cell<bool>,
+    }
+    struct RoProofDisk {
+        blocks: Vec<[u8; BLOCK]>,
+        state: Rc<RoProofState>,
+    }
+    impl Device for RoProofDisk {
+        fn blocks(&self) -> u64 { self.blocks.len() as u64 }
+        fn read(&mut self, b: u64, out: &mut [u8; BLOCK]) -> Result<(), ()> {
+            self.state.reads.set(self.state.reads.get() + 1);
+            *out = self.blocks[b as usize];
+            Ok(())
+        }
+        fn read_data_run(&mut self, first: u64, out: &mut [u8]) -> Result<(), ()> {
+            self.state.runs.set(self.state.runs.get() + 1);
+            for (i, chunk) in out.chunks_mut(BLOCK).enumerate() {
+                self.state.reads.set(self.state.reads.get() + 1);
+                chunk.copy_from_slice(&self.blocks[first as usize + i]);
+            }
+            Ok(())
+        }
+        fn read_data_gather(&mut self, first: u64, at: &[u16], out: &mut [u8]) -> Result<(), ()> {
+            self.state.runs.set(self.state.runs.get() + 1);
+            for (k, &a) in at.iter().enumerate() {
+                self.state.reads.set(self.state.reads.get() + 1);
+                out[k * BLOCK..(k + 1) * BLOCK].copy_from_slice(&self.blocks[first as usize + a as usize]);
+            }
+            Ok(())
+        }
+        fn run_blocks(&self) -> usize { 256 }
+        fn write(&mut self, b: u64, d: &[u8; BLOCK]) -> Result<(), ()> {
+            assert!(!self.state.read_only.get(), "daily disk read path must NEVER write block {b}");
+            self.state.writes.set(self.state.writes.get() + 1);
+            self.blocks[b as usize] = *d;
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), ()> {
+            assert!(!self.state.read_only.get(), "daily disk read path must NEVER flush writes");
+            Ok(())
+        }
+    }
+
+    let state = Rc::new(RoProofState::default());
+    let disk = RoProofDisk { blocks: vec![[0; BLOCK]; 4096], state: state.clone() };
+    let (mut c, mut s) = (vec![[0; BLOCK]; 256], vec![Slot::EMPTY; 256]);
+    let (mut u, mut p, mut sc) = (vec![0u64; 128], vec![0u64; 128], [0; BLOCK]);
+    let mut fs = Fs::format(disk, Memory { cache: &mut c, slots: &mut s, used: &mut u, pending: &mut p, scratch: &mut sc }).unwrap();
+
+    // Construct a genuinely fragmented file (~41 KiB): write sequentially, commit, then
+    // CoW-overwrite interior blocks 2, 5, and 8 so CoW relocation creates physical gaps.
+    let frag_id = fs.create(b"/fragmented", 1).unwrap();
+    let total_len = 10 * BLOCK + 777;
+    let expected: Vec<u8> = (0..total_len).map(|i| ((i * 37 + 11) ^ (i >> 8)) as u8).collect();
+    assert_eq!(fs.write(frag_id, 0, &expected, 1).unwrap(), total_len);
+    fs.commit().unwrap();
+    for blk in [2usize, 5, 8] {
+        let off = blk * BLOCK;
+        assert_eq!(fs.write(frag_id, off as u64, &expected[off..off + BLOCK], 1).unwrap(), BLOCK);
+    }
+    fs.commit().unwrap();
+
+    // Verify physical blocks are actually fragmented across the disk (more than 1 extent).
+    let mut blk_map = [(0u64, 0u64); 16];
+    let nblocks = fs.block_map(frag_id, 0, &mut blk_map).unwrap();
+    assert!(nblocks >= 10);
+    let discontinuities = blk_map[..nblocks].windows(2).filter(|w| w[1].0 != w[0].0 + 1).count();
+    assert!(discontinuities >= 2, "expected fragmented file extents, got discontinuities={discontinuities}");
+
+    // Unmount and remount in strict read-only daily-disk mode (any write/flush panics).
+    let (disk_ro, mem_ro) = fs.into_parts();
+    state.writes.set(0);
+    state.reads.set(0);
+    state.runs.set(0);
+    state.read_only.set(true);
+
+    let mut fs_ro = Fs::mount(disk_ro, mem_ro).unwrap();
+    let st = fs_ro.open(b"/fragmented").unwrap();
+    assert_eq!(st.size as usize, expected.len());
+
+    // Path A: batched read_vectored across unaligned + multi-block split spans.
+    let split1 = 3 * BLOCK + 111;
+    let split2 = 7 * BLOCK + 333;
+    let mut seg0 = vec![0u8; split1];
+    let mut seg1 = vec![0u8; split2 - split1];
+    let mut seg2 = vec![0u8; expected.len() - split2];
+    let mut rspans = [
+        IoMutSpan { offset: 0, data: &mut seg0 },
+        IoMutSpan { offset: split1 as u64, data: &mut seg1 },
+        IoMutSpan { offset: split2 as u64, data: &mut seg2 },
+    ];
+    assert_eq!(fs_ro.read_vectored(st.id, &mut rspans).unwrap(), expected.len());
+    let mut vectored_all = Vec::with_capacity(expected.len());
+    vectored_all.extend_from_slice(&seg0);
+    vectored_all.extend_from_slice(&seg1);
+    vectored_all.extend_from_slice(&seg2);
+    assert_eq!(vectored_all, expected, "read_vectored must match fragmented payload byte-for-byte");
+
+    // Path B: sequential scalar block-by-block reference read (4 KiB at a time) + full batched Fs::read.
+    let mut scalar_all = Vec::with_capacity(expected.len());
+    let mut block_buf = [0u8; BLOCK];
+    let mut off = 0usize;
+    while off < expected.len() {
+        let want = (expected.len() - off).min(512);
+        let got = fs_ro.read(st.id, off as u64, &mut block_buf[..want]).unwrap();
+        assert!(got > 0);
+        scalar_all.extend_from_slice(&block_buf[..got]);
+        off += got;
+    }
+    let mut batched_full = vec![0u8; expected.len()];
+    assert_eq!(fs_ro.read(st.id, 0, &mut batched_full).unwrap(), expected.len());
+
+    assert_eq!(vectored_all, scalar_all, "batched read_vectored must be byte-identical to sequential scalar read");
+    assert_eq!(batched_full, scalar_all, "batched read must be byte-identical to sequential scalar read");
+    assert_eq!(state.writes.get(), 0, "daily disk read path performed unexpected writes");
+}

@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'kernel/src/interrupts.rs', 'fn-v1:63e0e06fdf812f3ac08897c60e6cf87fa1d2f4a29e9230769c7825477847e968'),  # Kernel Slice 2: document current_ctx_ptr inline Task::context invariant in page_fault_handler; timer/wait unchanged., 2026-12-18
+
     ('timed', 'kernel/src/interrupts.rs', 'fn-v1:294b66f8495909f9c74b063d4ec7dd91d7454f3320782aeb34b665022fbbadb5'),  # Kernel Slice 2: deduplicate page_fault_handler save_user_frame + kill teardown and drop unused faulted_task_halt; timer/wait unchanged., 2026-12-18
 
     ('observer', 'kernel/src/crash_log.rs', 'fa5f899acb2eaa7b913047c5401711ff55ce0a589148be7fdfd6c8d90fdb6016'),  # Merge #1544 + #1545 (ring-3 formatting fields in Record); observer semantics unchanged., 2026-12-18

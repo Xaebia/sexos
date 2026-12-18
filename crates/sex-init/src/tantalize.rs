@@ -15,6 +15,18 @@
 //!
 //! Any dependency of an `Essential`/`Prewarm` service is automatically promoted out of
 //! `PostDesktop` so custom `/system/sv.cfg` dependency graphs never deadlock.
+//!
+//! ## Default Service & App Dependency Table (`default_sexos_table()`)
+//! | Name | Stage | Depends on (`after=`) |
+//! |---|---|---|
+//! | `sexdisplay`, `sexdrive`, `sexinput` | `Prewarm` (Wave 0) | `-` |
+//! | `sexfiles` | `Essential` (Wave 1) | `sexdrive` |
+//! | `silk-shell` | `Essential` (Wave 2) | `sexdisplay`, `sexfiles`, `sexinput` |
+//! | `silkbar` | `Essential` (Wave 3) | `sexdisplay`, `silk-shell` |
+//! | `spindle` | `Essential` (Wave 3) | `silk-shell` |
+//! | `sexacpi`, `denim`, `saddle`, `sexusb`, `sexnet` | `PostDesktop` (Wave 0) | `-` |
+//! | `sexbell`, `cufflinks` | `PostDesktop` (Wave 1) | `sexusb` |
+//! | `tether` | `PostDesktop` (App) | `silk-shell`, `sexnet` |
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};

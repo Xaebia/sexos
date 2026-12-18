@@ -741,6 +741,8 @@ pub extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrame, erro
     unsafe {
         let current_ctx_ptr = if current_ptr.is_null() { core::ptr::null_mut() }
             else { &mut (*current_ptr).context as *mut crate::scheduler::TaskContext };
+        // Invariant: `context` is an inline field of `Task`, so `current_ctx_ptr` is null
+        // iff `current_ptr` is null; park-or-kill always runs whenever a task exists.
         if !current_ctx_ptr.is_null() {
             save_user_frame(&mut *current_ctx_ptr, stack_frame);
             let kill = |reason: &'static str| -> &'static str {
