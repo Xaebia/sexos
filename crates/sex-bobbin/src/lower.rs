@@ -1716,6 +1716,22 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 l.emit_unpredicated(OpR::BarSync);
                 l.barriers = 1;
             }
+            o if o != op::GROUP_NON_UNIFORM_F_ADD && (op::GROUP_NON_UNIFORM_ELECT..=op::GROUP_NON_UNIFORM_LOGICAL_XOR).contains(&o)
+                || (o == op::GROUP_NON_UNIFORM_F_ADD && a.get(3) != Some(&0)) =>
+            {
+                let v = subgroup(l, o, a)?;
+                l.vals.insert(arg(1)?, v);
+            }
+            op::BIT_COUNT | op::BIT_REVERSE => {
+                let x = l.get(arg(2)?)?;
+                let v = l.lanes(x, Val::K(0), |l, x, _| {
+                    let s = l.reg(x)?;
+                    let d = (l.val(1), 0);
+                    l.emit(if opc == op::BIT_COUNT { OpR::Popc { d, s } } else { OpR::Brev { d, s } });
+                    Ok(Val::R(d))
+                })?;
+                l.vals.insert(arg(1)?, v);
+            }
             op::GROUP_NON_UNIFORM_F_ADD => {
                 let (scope, group) = (l.consts.get(&arg(2)?).copied(), arg(3)?);
                 if scope != Some(3) || group != 0 {
@@ -3491,6 +3507,7 @@ fn demote_pred(code: &mut Vec<VInstr>, widths: &mut Vec<u8>, label_at: &mut BTre
             vi.op = match vi.op {
                 OpR::Isetp { p, a, b, cmp, signed, acc } if acc == victim => OpR::Isetp { p, a, b, cmp, signed, acc: q },
                 OpR::Sel { d, a, b, p, not } if p == victim => OpR::Sel { d, a, b, p: q, not },
+                OpR::Vote { d, p, src, mode } if src.0 == victim => OpR::Vote { d, p, src: (q, src.1), mode },
                 OpR::Plop3 { p, a, b, c, lut } => {
                     let m = |x: (u8, bool)| if x.0 == victim { (q, x.1) } else { x };
                     OpR::Plop3 { p, a: m(a), b: m(b), c: m(c), lut }
@@ -3644,4 +3661,247 @@ fn spill_reg(
     }
     *code = out;
     Ok(if remat.is_some() { 0 } else { w as u32 })
+}
+
+// ---- Subgroups: votes, ballots, shuffles, reductions and scans on 32-lane warps ----
+
+/// One subgroup operation (SPIR-V 1.3 GroupNonUniform*). Like subgroupAdd, every lane of
+/// the warp must take part: whole warps, not inside an `if`.
+fn subgroup(l: &mut Lower, o: u16, a: &[u32]) -> Result<Val, Error> {
+    let arg = |n: usize| a.get(n).copied().ok_or(Error::Truncated);
+    if l.consts.get(&arg(2)?).copied() != Some(3) {
+        return Err(Error::Shape("subgroup operation at a scope other than the subgroup"));
+    }
+    if l.local.iter().product::<u32>() % 32 != 0 {
+        return Err(Error::Shape("subgroup operation needs a workgroup of whole 32-lane warps"));
+    }
+    if l.pred.is_some() {
+        return Err(Error::Shape("subgroup operation where some lanes are inactive"));
+    }
+    let ty = arg(0)?;
+    let float = l.is_float(ty);
+    let signed = l.is_signed(ty);
+    use op::*;
+    match o {
+        GROUP_NON_UNIFORM_ALL | GROUP_NON_UNIFORM_ANY => {
+            let c = l.cond(arg(3)?)?;
+            Ok(vote_pred(l, c, o == GROUP_NON_UNIFORM_ANY)?)
+        }
+        GROUP_NON_UNIFORM_BALLOT => {
+            let c = l.cond(arg(3)?)?;
+            let b = ballot(l, c)?;
+            Ok(Val::Vec { n: 4, r: [b, VRZ, VRZ, VRZ] })
+        }
+        GROUP_NON_UNIFORM_ELECT => {
+            // The lowest active lane: all lanes are active here, so lane 0.
+            let lane = l.builtin_comp(crate::spirv::builtin::SUBGROUP_LOCAL_INVOCATION_ID, 0)?;
+            let lane = l.reg(lane)?;
+            let p = l.new_pred()?;
+            l.emit(OpR::Isetp { p, a: lane, b: SrcR::Imm(0), cmp: Cmp::Eq, signed: false, acc: VPT });
+            Ok(Val::P(p, false))
+        }
+        GROUP_NON_UNIFORM_BALLOT_BIT_COUNT | GROUP_NON_UNIFORM_BALLOT_FIND_LSB | GROUP_NON_UNIFORM_BALLOT_FIND_MSB | GROUP_NON_UNIFORM_INVERSE_BALLOT => {
+            let at = if o == GROUP_NON_UNIFORM_BALLOT_BIT_COUNT { 4 } else { 3 };
+            let x = match l.get(arg(at)?)? {
+                Val::Vec { r, .. } => Val::R(r[0]),
+                v => v,
+            };
+            let s = l.reg(x)?;
+            let d = (l.val(1), 0);
+            match o {
+                GROUP_NON_UNIFORM_BALLOT_BIT_COUNT => {
+                    if arg(3)? != 0 {
+                        return Err(Error::Shape("ballot bit count other than reduce"));
+                    }
+                    l.emit(OpR::Popc { d, s });
+                }
+                GROUP_NON_UNIFORM_BALLOT_FIND_MSB => l.emit(OpR::Flo { d, s, sh: false }),
+                GROUP_NON_UNIFORM_BALLOT_FIND_LSB => {
+                    let r = (l.val(1), 0);
+                    l.emit(OpR::Brev { d: r, s });
+                    l.emit(OpR::Flo { d, s: r, sh: true });
+                }
+                _ => {
+                    // This lane's bit of the mask.
+                    let lane = l.builtin_comp(crate::spirv::builtin::SUBGROUP_LOCAL_INVOCATION_ID, 0)?;
+                    let lane = l.reg(lane)?;
+                    l.emit(OpR::Shf { d, a: s, s: SrcR::Reg(lane), right: true, signed: false });
+                    return bit0(l, d);
+                }
+            }
+            Ok(Val::R(d))
+        }
+        GROUP_NON_UNIFORM_BALLOT_BIT_EXTRACT => {
+            let x = match l.get(arg(3)?)? {
+                Val::Vec { r, .. } => Val::R(r[0]),
+                v => v,
+            };
+            let s = l.reg(x)?;
+            let i = l.get(arg(4)?)?;
+            let i = match i {
+                Val::K(k) => SrcR::Imm(k & 31),
+                v => SrcR::Reg(l.reg(v)?),
+            };
+            let d = (l.val(1), 0);
+            l.emit(OpR::Shf { d, a: s, s: i, right: true, signed: false });
+            bit0(l, d)
+        }
+        GROUP_NON_UNIFORM_BROADCAST | GROUP_NON_UNIFORM_SHUFFLE | GROUP_NON_UNIFORM_SHUFFLE_XOR | GROUP_NON_UNIFORM_SHUFFLE_UP | GROUP_NON_UNIFORM_SHUFFLE_DOWN => {
+            let (mode, clamp) = match o {
+                GROUP_NON_UNIFORM_SHUFFLE_XOR => (3, 0x1f),
+                GROUP_NON_UNIFORM_SHUFFLE_UP => (1, 0),
+                GROUP_NON_UNIFORM_SHUFFLE_DOWN => (2, 0x1f),
+                _ => (0, 0x1f),
+            };
+            let x = l.get(arg(3)?)?;
+            let lane = match l.get(arg(4)?)? {
+                Val::K(k) => SrcR::Imm(k & 31),
+                v => SrcR::Reg(l.reg(v)?),
+            };
+            l.lanes(x, Val::K(0), |l, x, _| {
+                let a = l.reg(x)?;
+                let d = (l.val(1), 0);
+                l.emit(OpR::Shfl { d, a, lane, mode, clamp });
+                Ok(Val::R(d))
+            })
+        }
+        GROUP_NON_UNIFORM_BROADCAST_FIRST => {
+            // Every lane is active here: lane 0.
+            let x = l.get(arg(3)?)?;
+            l.lanes(x, Val::K(0), |l, x, _| {
+                let a = l.reg(x)?;
+                let d = (l.val(1), 0);
+                l.emit(OpR::Shfl { d, a, lane: SrcR::Imm(0), mode: 0, clamp: 0x1f });
+                Ok(Val::R(d))
+            })
+        }
+        GROUP_NON_UNIFORM_LOGICAL_AND | GROUP_NON_UNIFORM_LOGICAL_OR | GROUP_NON_UNIFORM_LOGICAL_XOR => {
+            if arg(3)? != 0 {
+                return Err(Error::Shape("boolean subgroup scan"));
+            }
+            let c = l.cond(arg(4)?)?;
+            match o {
+                GROUP_NON_UNIFORM_LOGICAL_AND => vote_pred(l, c, false),
+                GROUP_NON_UNIFORM_LOGICAL_OR => vote_pred(l, c, true),
+                _ => {
+                    let b = ballot(l, c)?;
+                    let d = (l.val(1), 0);
+                    l.emit(OpR::Popc { d, s: b });
+                    bit0(l, d)
+                }
+            }
+        }
+        _ => {
+            // Arithmetic: reduce (0), inclusive scan (1), exclusive scan (2).
+            let group = arg(3)?;
+            if group > 2 || a.len() > 5 {
+                return Err(Error::Shape("clustered or partitioned subgroup operation"));
+            }
+            let x = l.get(arg(4)?)?;
+            l.lanes(x, Val::K(0), |l, x, _| {
+                let v = l.reg(x)?;
+                let v = if group == 0 { warp_reduce(l, o, v, float, signed)? } else { warp_scan(l, o, v, group == 2)? };
+                Ok(Val::R(v))
+            })
+        }
+    }
+}
+
+/// `d & 1 != 0` as a condition.
+fn bit0(l: &mut Lower, d: VReg) -> Result<Val, Error> {
+    let m = (l.val(1), 0);
+    l.emit(OpR::Lop3 { d: m, a: d, b: SrcR::Imm(1), c: VRZ, lut: 0xc0 });
+    let p = l.new_pred()?;
+    l.emit(OpR::Isetp { p, a: m, b: SrcR::Imm(0), cmp: Cmp::Ne, signed: false, acc: VPT });
+    Ok(Val::P(p, false))
+}
+
+/// The warp's mask of lanes where `c` holds.
+fn ballot(l: &mut Lower, c: Cond) -> Result<VReg, Error> {
+    let d = (l.val(1), 0);
+    l.emit(OpR::Vote { d, p: VPT, src: c, mode: 1 });
+    Ok(d)
+}
+
+fn vote_pred(l: &mut Lower, c: Cond, any: bool) -> Result<Val, Error> {
+    let p = l.new_pred()?;
+    l.emit(OpR::Vote { d: VRZ, p, src: c, mode: any as u8 });
+    Ok(Val::P(p, false))
+}
+
+/// `d = a <op> b` for a subgroup arithmetic op.
+fn combine(l: &mut Lower, o: u16, a: VReg, b: VReg) -> Result<VReg, Error> {
+    use op::*;
+    let d = (l.val(1), 0);
+    let rb = SrcR::Reg(b);
+    l.emit(match o {
+        GROUP_NON_UNIFORM_I_ADD => OpR::Iadd3 { d, a, b: rb, c: VRZ, neg_b: false },
+        GROUP_NON_UNIFORM_F_ADD => OpR::Fadd { d, a, b: rb, neg_b: false },
+        GROUP_NON_UNIFORM_I_MUL => OpR::Imad { d, a, b: rb, c: VRZ, signed: false },
+        GROUP_NON_UNIFORM_F_MUL => OpR::Fmul { d, a, b: rb },
+        GROUP_NON_UNIFORM_S_MIN => OpR::Imnmx { d, a, b: rb, signed: true, max: false },
+        GROUP_NON_UNIFORM_U_MIN => OpR::Imnmx { d, a, b: rb, signed: false, max: false },
+        GROUP_NON_UNIFORM_S_MAX => OpR::Imnmx { d, a, b: rb, signed: true, max: true },
+        GROUP_NON_UNIFORM_U_MAX => OpR::Imnmx { d, a, b: rb, signed: false, max: true },
+        GROUP_NON_UNIFORM_F_MIN => OpR::Fmnmx { d, a, b: rb, max: false },
+        GROUP_NON_UNIFORM_F_MAX => OpR::Fmnmx { d, a, b: rb, max: true },
+        GROUP_NON_UNIFORM_BITWISE_AND => OpR::Lop3 { d, a, b: rb, c: VRZ, lut: 0xc0 },
+        GROUP_NON_UNIFORM_BITWISE_OR => OpR::Lop3 { d, a, b: rb, c: VRZ, lut: 0xfc },
+        GROUP_NON_UNIFORM_BITWISE_XOR => OpR::Lop3 { d, a, b: rb, c: VRZ, lut: 0x3c },
+        _ => return Err(Error::Unsupported(o)),
+    });
+    Ok(d)
+}
+
+/// The op's identity, for an exclusive scan's lane 0.
+fn identity(o: u16) -> Result<u32, Error> {
+    use op::*;
+    Ok(match o {
+        GROUP_NON_UNIFORM_I_ADD | GROUP_NON_UNIFORM_F_ADD | GROUP_NON_UNIFORM_BITWISE_OR | GROUP_NON_UNIFORM_BITWISE_XOR | GROUP_NON_UNIFORM_U_MAX => 0,
+        GROUP_NON_UNIFORM_I_MUL => 1,
+        GROUP_NON_UNIFORM_F_MUL => 0x3f80_0000,
+        GROUP_NON_UNIFORM_S_MIN => 0x7fff_ffff,
+        GROUP_NON_UNIFORM_U_MIN | GROUP_NON_UNIFORM_BITWISE_AND => u32::MAX,
+        GROUP_NON_UNIFORM_S_MAX => 0x8000_0000,
+        GROUP_NON_UNIFORM_F_MIN => 0x7f80_0000,
+        GROUP_NON_UNIFORM_F_MAX => 0xff80_0000,
+        _ => return Err(Error::Unsupported(o)),
+    })
+}
+
+/// A butterfly over the 32 lanes: every lane ends with the whole warp's result.
+fn warp_reduce(l: &mut Lower, o: u16, mut v: VReg, _float: bool, _signed: bool) -> Result<VReg, Error> {
+    for lane in [16u8, 8, 4, 2, 1] {
+        let t = (l.val(1), 0);
+        l.emit(OpR::ShflBfly { d: t, a: v, lane });
+        v = combine(l, o, v, t)?;
+    }
+    Ok(v)
+}
+
+/// Hillis-Steele: lane i combines lane i - k for k = 1, 2, 4, 8, 16 (inclusive); an
+/// exclusive scan then shifts up by one, lane 0 taking the identity.
+fn warp_scan(l: &mut Lower, o: u16, mut v: VReg, exclusive: bool) -> Result<VReg, Error> {
+    let lane = l.builtin_comp(crate::spirv::builtin::SUBGROUP_LOCAL_INVOCATION_ID, 0)?;
+    let lane = l.reg(lane)?;
+    for k in [1u32, 2, 4, 8, 16] {
+        let t = (l.val(1), 0);
+        l.emit(OpR::Shfl { d: t, a: v, lane: SrcR::Imm(k), mode: 1, clamp: 0 });
+        let n = combine(l, o, v, t)?;
+        let p = l.new_pred()?;
+        l.emit(OpR::Isetp { p, a: lane, b: SrcR::Imm(k), cmp: Cmp::Ge, signed: false, acc: VPT });
+        let d = (l.val(1), 0);
+        l.emit(OpR::Sel { d, a: n, b: SrcR::Reg(v), p, not: false });
+        v = d;
+    }
+    if exclusive {
+        let t = (l.val(1), 0);
+        l.emit(OpR::Shfl { d: t, a: v, lane: SrcR::Imm(1), mode: 1, clamp: 0 });
+        let p = l.new_pred()?;
+        l.emit(OpR::Isetp { p, a: lane, b: SrcR::Imm(0), cmp: Cmp::Eq, signed: false, acc: VPT });
+        let d = (l.val(1), 0);
+        l.emit(OpR::Sel { d, a: t, b: SrcR::Imm(identity(o)?), p, not: true });
+        v = d;
+    }
+    Ok(v)
 }

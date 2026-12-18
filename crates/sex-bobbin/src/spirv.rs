@@ -61,6 +61,39 @@ pub mod op {
     pub const LOOP_MERGE: u16 = 246;
     pub const CONTROL_BARRIER: u16 = 224;
     pub const GROUP_NON_UNIFORM_F_ADD: u16 = 350;
+    pub const GROUP_NON_UNIFORM_ELECT: u16 = 333;
+    pub const GROUP_NON_UNIFORM_ALL: u16 = 334;
+    pub const GROUP_NON_UNIFORM_ANY: u16 = 335;
+    pub const GROUP_NON_UNIFORM_ALL_EQUAL: u16 = 336;
+    pub const GROUP_NON_UNIFORM_BROADCAST: u16 = 337;
+    pub const GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
+    pub const GROUP_NON_UNIFORM_BALLOT: u16 = 339;
+    pub const GROUP_NON_UNIFORM_INVERSE_BALLOT: u16 = 340;
+    pub const GROUP_NON_UNIFORM_BALLOT_BIT_EXTRACT: u16 = 341;
+    pub const GROUP_NON_UNIFORM_BALLOT_BIT_COUNT: u16 = 342;
+    pub const GROUP_NON_UNIFORM_BALLOT_FIND_LSB: u16 = 343;
+    pub const GROUP_NON_UNIFORM_BALLOT_FIND_MSB: u16 = 344;
+    pub const GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
+    pub const GROUP_NON_UNIFORM_SHUFFLE_XOR: u16 = 346;
+    pub const GROUP_NON_UNIFORM_SHUFFLE_UP: u16 = 347;
+    pub const GROUP_NON_UNIFORM_SHUFFLE_DOWN: u16 = 348;
+    pub const GROUP_NON_UNIFORM_I_ADD: u16 = 349;
+    pub const GROUP_NON_UNIFORM_I_MUL: u16 = 351;
+    pub const GROUP_NON_UNIFORM_F_MUL: u16 = 352;
+    pub const GROUP_NON_UNIFORM_S_MIN: u16 = 353;
+    pub const GROUP_NON_UNIFORM_U_MIN: u16 = 354;
+    pub const GROUP_NON_UNIFORM_F_MIN: u16 = 355;
+    pub const GROUP_NON_UNIFORM_S_MAX: u16 = 356;
+    pub const GROUP_NON_UNIFORM_U_MAX: u16 = 357;
+    pub const GROUP_NON_UNIFORM_F_MAX: u16 = 358;
+    pub const GROUP_NON_UNIFORM_BITWISE_AND: u16 = 359;
+    pub const GROUP_NON_UNIFORM_BITWISE_OR: u16 = 360;
+    pub const GROUP_NON_UNIFORM_BITWISE_XOR: u16 = 361;
+    pub const GROUP_NON_UNIFORM_LOGICAL_AND: u16 = 362;
+    pub const GROUP_NON_UNIFORM_LOGICAL_OR: u16 = 363;
+    pub const GROUP_NON_UNIFORM_LOGICAL_XOR: u16 = 364;
+    pub const BIT_REVERSE: u16 = 204;
+    pub const BIT_COUNT: u16 = 205;
     pub const F_MUL: u16 = 133;
     pub const SHIFT_RIGHT_LOGICAL: u16 = 194;
     pub const SHIFT_RIGHT_ARITHMETIC: u16 = 195;
@@ -200,6 +233,9 @@ pub mod glsl {
     pub const U_CLAMP: u32 = 44;
     pub const S_CLAMP: u32 = 45;
     pub const F_MIX: u32 = 46;
+    pub const FIND_I_LSB: u32 = 73;
+    pub const FIND_S_MSB: u32 = 74;
+    pub const FIND_U_MSB: u32 = 75;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

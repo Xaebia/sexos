@@ -179,11 +179,49 @@ impl Gpu {
                     _ => None,
                 }).collect();
                 for &i in &live {
-                    let Some(Ev::Shfl { d, lane, .. }) = warp[i].at else { unreachable!() };
-                    let src = (i as u32 ^ lane) as usize;
-                    let v = vals.get(src).copied().flatten().unwrap_or_else(|| panic!("SHFL from inactive lane {src}"));
+                    let Some(Ev::Shfl { d, lane, mode, clamp, val, .. }) = warp[i].at else { unreachable!() };
+                    // The PTX ISA's shfl.sync with a whole-warp mask: clamp 0x1f bounds
+                    // IDX/DOWN/BFLY at lane 31, clamp 0 bounds UP at lane 0.
+                    let me = i as i64;
+                    let (j, ok) = match mode {
+                        0 => ((lane & 31) as i64, true),
+                        1 => (me - lane as i64, me - lane as i64 >= clamp as i64),
+                        2 => (me + lane as i64, me + lane as i64 <= clamp as i64),
+                        _ => (me ^ lane as i64, (me ^ lane as i64) <= clamp as i64),
+                    };
+                    let src = j as usize;
+                    let v = if ok { vals.get(src).copied().flatten().unwrap_or_else(|| panic!("SHFL from inactive lane {src}")) } else { val };
                     if d != 255 {
                         warp[i].r[d as usize] = v;
+                    }
+                    warp[i].at = None;
+                }
+                moved = true;
+            }
+            // Votes, warp by warp.
+            for w in 0..ths.len().div_ceil(32) {
+                let n = ths.len();
+                let warp = &mut ths[w * 32..((w + 1) * 32).min(n)];
+                let live: Vec<usize> = (0..warp.len()).filter(|&i| !warp[i].done).collect();
+                let Some(&first) = live.first() else { continue };
+                let Some(Ev::Vote { pc, .. }) = warp[first].at else { continue };
+                if !live.iter().all(|&i| matches!(warp[i].at, Some(Ev::Vote { pc: q, .. }) if q == pc)) {
+                    continue;
+                }
+                let mut ballot = 0u32;
+                for &i in &live {
+                    if let Some(Ev::Vote { val: true, .. }) = warp[i].at {
+                        ballot |= 1 << i;
+                    }
+                }
+                let all_mask = live.iter().fold(0u32, |m, &i| m | 1 << i);
+                for &i in &live {
+                    let Some(Ev::Vote { d, p, mode, .. }) = warp[i].at else { unreachable!() };
+                    if d != 255 {
+                        warp[i].r[d as usize] = ballot;
+                    }
+                    if p != 7 {
+                        warp[i].p[p as usize] = if mode == 1 { ballot != 0 } else { ballot == all_mask };
                     }
                     warp[i].at = None;
                 }
@@ -396,11 +434,28 @@ impl Gpu {
                 }
                 (_, 0x941) => {}
                 (_, 0xb1d) => out!(Ev::Bar),
-                (_, 0xf89) => {
-                    assert_eq!(f(58, 2), 3, "BFLY only");
-                    assert_eq!(f(40, 13), 0x1f, "whole-warp clamp");
+                (_, 0xf89) | (_, 0x589) => {
                     let val = reg(&r, f(24, 8));
-                    out!(Ev::Shfl { pc, d, val, lane: f(53, 5) as u32 })
+                    let lane = if opc == 0xf89 { f(53, 5) as u32 } else { reg(&r, f(32, 8)) };
+                    out!(Ev::Shfl { pc, d, val, lane, mode: f(58, 2) as u32, clamp: f(40, 13) as u32 })
+                }
+                (_, 0x806) => {
+                    let val = p[f(87, 3) as usize] != bit(90);
+                    out!(Ev::Vote { pc, d, p: f(81, 3), val, mode: f(72, 2) as u32 })
+                }
+                (_, 0x309) => {
+                    let v = reg(&r, f(32, 8)).count_ones();
+                    set(&mut r, d, v);
+                }
+                (_, 0x301) => {
+                    let v = reg(&r, f(32, 8)).reverse_bits();
+                    set(&mut r, d, v);
+                }
+                (_, 0x300) => {
+                    let x = reg(&r, f(32, 8));
+                    let msb = if x == 0 { u32::MAX } else { 31 - x.leading_zeros() };
+                    let v = if bit(74) { if x == 0 { u32::MAX } else { x.leading_zeros() } } else { msb };
+                    set(&mut r, d, v);
                 }
                 (_, 0x984) | (_, 0x388) => {
                     assert_eq!(f(73, 3), 4, "32-bit shared access");
@@ -806,8 +861,11 @@ struct Env {
 enum Ev {
     Exit,
     Bar,
-    /// At a shuffle: its address, destination register, this lane's value, the lane xor.
-    Shfl { pc: u64, d: u64, val: u32, lane: u32 },
+    /// At a shuffle: its address, destination register, this lane's value, its lane
+    /// operand, the mode (IDX UP DOWN BFLY) and the clamp.
+    Shfl { pc: u64, d: u64, val: u32, lane: u32, mode: u32, clamp: u32 },
+    /// At a VOTE: destination register and predicate, this lane's vote, ALL (0) or ANY (1).
+    Vote { pc: u64, d: u64, p: u64, val: bool, mode: u32 },
     /// At an IMMA.16832.S8.S8: its address, D, and this lane's A (4), B (2), C (4).
     Imma { pc: u64, d: u64, a: [u32; 4], b: [u32; 2], c: [u32; 4] },
     /// At an HMMA.16816.F32 (f16 inputs): the same fields.

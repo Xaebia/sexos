@@ -412,7 +412,7 @@ fn expected_latency<R: Copy>(op: &OpR<R>) -> u32 {
         OpR::Ldg { .. } | OpR::Atomg { .. } | OpR::AtomgCas { .. } => 300,
         OpR::Ldl { .. } => 100,
         OpR::Atoms { .. } | OpR::AtomsCas { .. } => 30,
-        OpR::Lds { .. } | OpR::ShflBfly { .. } => 30,
+        OpR::Lds { .. } | OpR::ShflBfly { .. } | OpR::Shfl { .. } => 30,
         OpR::Hmma16816 { .. } | OpR::Imma16832 { .. } => 24,
         o if o.variable_latency() => 20,
         OpR::Fadd { .. } | OpR::Fmul { .. } | OpR::Ffma { .. } | OpR::Fmnmx { .. } => 4,
