@@ -1,0 +1,5 @@
+name=delta
+program=delta
+version=0.23.0
+summary=delta: a syntax-highlighting pager for git, diff and grep output
+license=MIT
