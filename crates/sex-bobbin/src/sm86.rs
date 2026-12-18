@@ -261,6 +261,16 @@ pub enum OpR<R> {
     /// Per-thread local memory, 32-bit, byte address `addr + off` (register spills).
     Ldl { d: R, addr: R, off: i32 },
     Stl { addr: R, data: R, off: i32 },
+    /// `SHFL.<mode> PT, d, a, lane, clamp`: mode 0 IDX, 1 UP, 2 DOWN, 3 BFLY; a lane
+    /// register or immediate, an immediate clamp (0x1f, or 0 for UP).
+    Shfl { d: R, a: R, lane: SrcR<R>, mode: u8, clamp: u8 },
+    /// `VOTE.<ALL|ANY> d, p, [!]src`: mode 0 ALL, 1 ANY. `d` gets the ballot (RZ for
+    /// none), `p` the vote (PT for none).
+    Vote { d: R, p: u8, src: (u8, bool), mode: u8 },
+    Popc { d: R, s: R },
+    Brev { d: R, s: R },
+    /// `FLO.U32`: index of the highest set bit (0xffffffff for 0); `.SH`: 31 - that.
+    Flo { d: R, s: R, sh: bool },
 }
 
 pub type Op = OpR<u8>;
@@ -288,6 +298,10 @@ impl<R: Copy> OpR<R> {
                 | OpR::AtomsCas { .. }
                 | OpR::Ldl { .. }
                 | OpR::Stl { .. }
+                | OpR::Shfl { .. }
+                | OpR::Popc { .. }
+                | OpR::Brev { .. }
+                | OpR::Flo { .. }
         )
     }
     /// Predicates the op reads or writes beyond its guard: `(pred, is_def)`. PT (7) and
@@ -300,6 +314,10 @@ impl<R: Copy> OpR<R> {
             }
             OpR::Fsetp { p, .. } => f(p, true),
             OpR::Sel { p, .. } => f(p, false),
+            OpR::Vote { p, src, .. } => {
+                f(src.0, false);
+                f(p, true)
+            }
             OpR::Plop3 { p, a, b, c, .. } => {
                 f(a.0, false);
                 f(b.0, false);
@@ -315,6 +333,7 @@ impl<R: Copy> OpR<R> {
             OpR::Isetp { p, a, b, cmp, signed, acc } => OpR::Isetp { p: m(p), a, b, cmp, signed, acc: m(acc) },
             OpR::Fsetp { p, a, b, cmp } => OpR::Fsetp { p: m(p), a, b, cmp },
             OpR::Sel { d, a, b, p, not } => OpR::Sel { d, a, b, p: m(p), not },
+            OpR::Vote { d, p, src, mode } => OpR::Vote { d, p: m(p), src: (m(src.0), src.1), mode },
             OpR::Plop3 { p, a, b, c, lut } => OpR::Plop3 { p: m(p), a: (m(a.0), a.1), b: (m(b.0), b.1), c: (m(c.0), c.1), lut },
             other => other,
         }
@@ -417,6 +436,16 @@ impl<R: Copy> OpR<R> {
                 }
                 f(*d, true, 1)
             }
+            OpR::Shfl { d, a, lane, .. } => {
+                f(*a, false, 1);
+                b(lane, f);
+                f(*d, true, 1)
+            }
+            OpR::Vote { d, .. } => f(*d, true, 1),
+            OpR::Popc { d, s } | OpR::Brev { d, s } | OpR::Flo { d, s, .. } => {
+                f(*s, false, 1);
+                f(*d, true, 1)
+            }
             OpR::Mufu { d, s, .. } | OpR::ShflBfly { d, a: s, .. } | OpR::Lds { d, addr: s, .. } => {
                 f(*s, false, 1);
                 f(*d, true, 1)
@@ -515,6 +544,11 @@ impl<R: Copy> OpR<R> {
             OpR::F2iU32 { d, s } => OpR::F2iU32 { s: f(s), d: f(d) },
             OpR::Fmnmx { d, a, b, max } => OpR::Fmnmx { a: f(a), b: m(b, &mut f), d: f(d), max },
             OpR::ShflBfly { d, a, lane } => OpR::ShflBfly { a: f(a), d: f(d), lane },
+            OpR::Shfl { d, a, lane, mode, clamp } => OpR::Shfl { a: f(a), lane: m(lane, &mut f), d: f(d), mode, clamp },
+            OpR::Vote { d, p, src, mode } => OpR::Vote { d: f(d), p, src, mode },
+            OpR::Popc { d, s } => OpR::Popc { s: f(s), d: f(d) },
+            OpR::Brev { d, s } => OpR::Brev { s: f(s), d: f(d) },
+            OpR::Flo { d, s, sh } => OpR::Flo { s: f(s), d: f(d), sh },
             OpR::Lds { d, addr, off } => OpR::Lds { addr: f(addr), d: f(d), off },
             OpR::Sts { addr, data, off } => OpR::Sts { addr: f(addr), data: f(data), off },
             OpR::BarSync => OpR::BarSync,
@@ -891,6 +925,54 @@ pub fn encode(i: &Instr) -> u128 {
             // The select predicate: !PT picks the larger value.
             w.set(87, 3, PT as u64);
             w.bit(90, max);
+        }
+        Op::Shfl { d, a, lane, mode, clamp } => {
+            base = 0x189;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, a as u64);
+            w.set(40, 13, clamp as u64);
+            w.set(58, 2, mode as u64);
+            w.set(81, 3, PT as u64);
+            form = match lane {
+                Src::Reg(r) => {
+                    w.set(32, 8, r as u64);
+                    2
+                }
+                Src::Imm(i) => {
+                    w.set(53, 5, (i & 31) as u64);
+                    7
+                }
+                Src::Cbuf { .. } => unreachable!("SHFL lane from the constant bank"),
+            };
+        }
+        Op::Vote { d, p, src, mode } => {
+            base = 0x006;
+            form = 4;
+            w.set(16, 8, d as u64);
+            w.set(72, 2, mode as u64);
+            w.set(81, 3, p as u64);
+            w.set(87, 3, src.0 as u64);
+            w.bit(90, src.1);
+        }
+        Op::Popc { d, s } => {
+            base = 0x109;
+            form = 1;
+            w.set(16, 8, d as u64);
+            w.set(32, 8, s as u64);
+        }
+        Op::Brev { d, s } => {
+            base = 0x101;
+            form = 1;
+            w.set(16, 8, d as u64);
+            w.set(32, 8, s as u64);
+        }
+        Op::Flo { d, s, sh } => {
+            base = 0x100;
+            form = 1;
+            w.set(16, 8, d as u64);
+            w.set(32, 8, s as u64);
+            w.bit(74, sh);
+            w.set(81, 3, PT as u64);
         }
         Op::ShflBfly { d, a, lane } => {
             // Immediate lane and immediate clamp (0x1f: the whole warp).
@@ -1339,6 +1421,27 @@ pub fn text(i: &Instr, pc: u64) -> String {
             alloc::format!("FMNMX {}, {}, {}, {}PT", reg(d), reg(a), fsrc(b), if max { "!" } else { "" })
         }
         Op::ShflBfly { d, a, lane } => alloc::format!("SHFL.BFLY PT, {}, {}, {lane:#x}, 0x1f", reg(d), reg(a)),
+        Op::Shfl { d, a, lane, mode, clamp } => {
+            let m = ["IDX", "UP", "DOWN", "BFLY"][mode as usize & 3];
+            let l = match lane {
+                Src::Reg(r) => reg(r),
+                Src::Imm(i) => alloc::format!("{:#x}", i & 31),
+                Src::Cbuf { .. } => alloc::string::String::from("?"),
+            };
+            alloc::format!("SHFL.{m} PT, {}, {}, {l}, {clamp:#x}", reg(d), reg(a))
+        }
+        Op::Vote { d, p, src, mode } => {
+            let m = if mode == 0 { "ALL" } else { "ANY" };
+            let sp = alloc::format!("{}{}", if src.1 { "!" } else { "" }, pred(src.0));
+            if d == RZ {
+                alloc::format!("VOTE.{m} {}, {sp}", pred(p))
+            } else {
+                alloc::format!("VOTE.{m} {}, {}, {sp}", reg(d), pred(p))
+            }
+        }
+        Op::Popc { d, s } => alloc::format!("POPC {}, {}", reg(d), reg(s)),
+        Op::Brev { d, s } => alloc::format!("BREV {}, {}", reg(d), reg(s)),
+        Op::Flo { d, s, sh } => alloc::format!("FLO.U32{} {}, {}", if sh { ".SH" } else { "" }, reg(d), reg(s)),
         Op::Lds { d, addr: a, off } => alloc::format!("LDS {}, {}", reg(d), saddr(a, off)),
         Op::Sts { addr: a, data, off } => alloc::format!("STS {}, {}", saddr(a, off), reg(data)),
         Op::BarSync => "BAR.SYNC.DEFER_BLOCKING 0x0".into(),

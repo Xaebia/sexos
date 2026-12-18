@@ -863,6 +863,93 @@ pub fn narrow_ints() -> Vec<u32> {
     end(c)
 }
 
+/// Subgroup operations on 32-lane warps (64 threads = 2 warps; `uint x = a[i]`,
+/// `float y = b[i]`, `lane = gl_SubgroupInvocationID`):
+/// ```glsl
+/// bool c = x % 3u == 0u; uvec4 bl = subgroupBallot(c);
+/// o[24i..] = { bl.x, subgroupAny(x == 7u) ? 1 : 0, subgroupAll(x < 1000u) ? 1 : 0,
+///   subgroupBroadcast(x, 5u), subgroupShuffle(x, (lane * 7u) % 32u), subgroupShuffleXor(x, lane % 4u),
+///   subgroupShuffleUp(x, 3u), subgroupShuffleDown(x, 5u), subgroupAdd(x), subgroupMax(x),
+///   floatBitsToUint(subgroupMax(y)), uint(subgroupMin(int(x) - 500)), subgroupInclusiveAdd(x),
+///   subgroupExclusiveAdd(x), subgroupBallotBitCount(bl), subgroupBallotFindLSB(bl),
+///   subgroupBallotFindMSB(bl), subgroupBallotBitExtract(bl, lane ^ 1u) ? 1 : 0,
+///   subgroupElect() ? 1 : 0, bitCount(x), bitfieldReverse(x), subgroupAnd(c) ? 1 : 0,
+///   subgroupXor(c) ? 1 : 0, subgroupBroadcastFirst(x) };
+/// ```
+pub fn subgroups() -> Vec<u32> {
+    let mut s = v4(false, true, false, 24);
+    let (uint, float, boolean) = (s.c.uint, s.c.float, s.c.boolean);
+    let int = s.c.b.ty(op::TYPE_INT, &[32, 1]);
+    let uvec4 = s.c.b.ty(op::TYPE_VECTOR, &[uint, 4]);
+    let lane_var = s.c.b.id();
+    let ptr_in_uint = s.c.ptr_in_uint;
+    s.c.b.global(op::VARIABLE, &[ptr_in_uint, lane_var, storage::INPUT]);
+    s.c.b.deco(op::DECORATE, &[lane_var, deco::BUILT_IN, builtin::SUBGROUP_LOCAL_INVOCATION_ID]);
+    let kper = s.k(24);
+    let kj: Vec<u32> = (0..24).map(|j| s.k(j)).collect();
+    let (k3, k7, k1000, k5, k32, k4, k1, k500) = (s.k(3), s.k(7), s.k(1000), s.k(5), s.k(32), s.k(4), s.k(1), s.k(500));
+    let k0 = s.c.c0;
+    let k500i = s.c.b.constant(int, 500);
+    let _ = k500;
+    s.begin(false, true);
+    let (x, y) = (s.x, s.y);
+    let lane = s.v(op::LOAD, uint, &[lane_var]);
+    let g = |s: &mut V4, o: u16, ty: u32, args: &[u32]| {
+        let mut a = vec![k3];
+        a.extend_from_slice(args);
+        s.v(o, ty, &a)
+    };
+    let sel = |s: &mut V4, c: u32| s.v(op::SELECT, uint, &[c, k1, k0]);
+    let m3 = s.v(op::U_MOD, uint, &[x, k3]);
+    let c = s.v(op::I_EQUAL, boolean, &[m3, k0]);
+    let bl = g(&mut s, op::GROUP_NON_UNIFORM_BALLOT, uvec4, &[c]);
+    let o0 = s.v(op::COMPOSITE_EXTRACT, uint, &[bl, 0]);
+    let e7 = s.v(op::I_EQUAL, boolean, &[x, k7]);
+    let any = g(&mut s, op::GROUP_NON_UNIFORM_ANY, boolean, &[e7]);
+    let o1 = sel(&mut s, any);
+    let lt = s.v(op::U_LESS_THAN, boolean, &[x, k1000]);
+    let all = g(&mut s, op::GROUP_NON_UNIFORM_ALL, boolean, &[lt]);
+    let o2 = sel(&mut s, all);
+    let o3 = g(&mut s, op::GROUP_NON_UNIFORM_BROADCAST, uint, &[x, k5]);
+    let l7 = s.v(op::I_MUL, uint, &[lane, k7]);
+    let l7 = s.v(op::U_MOD, uint, &[l7, k32]);
+    let o4 = g(&mut s, op::GROUP_NON_UNIFORM_SHUFFLE, uint, &[x, l7]);
+    let l4 = s.v(op::U_MOD, uint, &[lane, k4]);
+    let o5 = g(&mut s, op::GROUP_NON_UNIFORM_SHUFFLE_XOR, uint, &[x, l4]);
+    let o6 = g(&mut s, op::GROUP_NON_UNIFORM_SHUFFLE_UP, uint, &[x, k3]);
+    let o7 = g(&mut s, op::GROUP_NON_UNIFORM_SHUFFLE_DOWN, uint, &[x, k5]);
+    let o8 = g(&mut s, op::GROUP_NON_UNIFORM_I_ADD, uint, &[0, x]);
+    let o9 = g(&mut s, op::GROUP_NON_UNIFORM_U_MAX, uint, &[0, x]);
+    let fm = g(&mut s, op::GROUP_NON_UNIFORM_F_MAX, float, &[0, y]);
+    let o10 = s.v(op::BITCAST, uint, &[fm]);
+    let xi = s.v(op::BITCAST, int, &[x]);
+    let xs = s.v(op::I_SUB, int, &[xi, k500i]);
+    let mn = g(&mut s, op::GROUP_NON_UNIFORM_S_MIN, int, &[0, xs]);
+    let o11 = s.v(op::BITCAST, uint, &[mn]);
+    let o12 = g(&mut s, op::GROUP_NON_UNIFORM_I_ADD, uint, &[1, x]);
+    let o13 = g(&mut s, op::GROUP_NON_UNIFORM_I_ADD, uint, &[2, x]);
+    let o14 = g(&mut s, op::GROUP_NON_UNIFORM_BALLOT_BIT_COUNT, uint, &[0, bl]);
+    let o15 = g(&mut s, op::GROUP_NON_UNIFORM_BALLOT_FIND_LSB, uint, &[bl]);
+    let o16 = g(&mut s, op::GROUP_NON_UNIFORM_BALLOT_FIND_MSB, uint, &[bl]);
+    let lx = s.v(op::BITWISE_XOR, uint, &[lane, k1]);
+    let be = g(&mut s, op::GROUP_NON_UNIFORM_BALLOT_BIT_EXTRACT, boolean, &[bl, lx]);
+    let o17 = sel(&mut s, be);
+    let el = g(&mut s, op::GROUP_NON_UNIFORM_ELECT, boolean, &[]);
+    let o18 = sel(&mut s, el);
+    let o19 = s.v(op::BIT_COUNT, uint, &[x]);
+    let o20 = s.v(op::BIT_REVERSE, uint, &[x]);
+    let la = g(&mut s, op::GROUP_NON_UNIFORM_LOGICAL_AND, boolean, &[0, c]);
+    let o21 = sel(&mut s, la);
+    let lxr = g(&mut s, op::GROUP_NON_UNIFORM_LOGICAL_XOR, boolean, &[0, c]);
+    let o22 = sel(&mut s, lxr);
+    let o23 = g(&mut s, op::GROUP_NON_UNIFORM_BROADCAST_FIRST, uint, &[x]);
+    let outs = [o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15, o16, o17, o18, o19, o20, o21, o22, o23];
+    for (j, v) in outs.into_iter().enumerate() {
+        s.out(kper, kj[j], v);
+    }
+    end(s.c)
+}
+
 pub mod lang {
     use alloc::vec;
     use alloc::vec::Vec;
@@ -1129,6 +1216,50 @@ pub mod lang {
             spirv: super::narrow_ints(),
             buffers: vec![bytes(&qf), halves(&hf), bytes(&|i| sf(i) as u8), vec![0; 64 * 9], vec![0; 16], vec![0; 32]],
             checks: vec![(3, want, vec![EXACT; 64 * 9]), (4, w8, vec![EXACT; 16]), (5, w16, vec![EXACT; 32])],
+        });
+        // Subgroups.
+        let x: Vec<u32> = (0..64u32).map(|i| (i * 37 + 11) % 997).collect();
+        let y: Vec<f32> = (0..64u32).map(|i| ((i * 29) % 31) as f32 * 0.75 - 9.0).collect();
+        let mut want = Vec::new();
+        for i in 0..64usize {
+            let (w0, lane) = (i / 32 * 32, (i % 32) as u32);
+            let wx = &x[w0..w0 + 32];
+            let wy = &y[w0..w0 + 32];
+            let bl = (0..32).fold(0u32, |m, j| if wx[j] % 3 == 0 { m | 1 << j } else { m });
+            let at = |j: i64| -> u32 { if (0..32).contains(&j) { wx[j as usize] } else { wx[lane as usize] } };
+            let incl: u32 = wx[..=lane as usize].iter().sum();
+            want.extend([
+                bl,
+                wx.iter().any(|&v| v == 7) as u32,
+                wx.iter().all(|&v| v < 1000) as u32,
+                wx[5],
+                wx[((lane * 7) % 32) as usize],
+                wx[(lane ^ (lane % 4)) as usize],
+                at(lane as i64 - 3),
+                at(lane as i64 + 5),
+                wx.iter().sum::<u32>(),
+                *wx.iter().max().unwrap(),
+                wy.iter().cloned().fold(f32::MIN, f32::max).to_bits(),
+                wx.iter().map(|&v| v as i32 - 500).min().unwrap() as u32,
+                incl,
+                incl - wx[lane as usize],
+                bl.count_ones(),
+                if bl == 0 { u32::MAX } else { bl.trailing_zeros() },
+                if bl == 0 { u32::MAX } else { 31 - bl.leading_zeros() },
+                (bl >> (lane ^ 1) & 1),
+                (lane == 0) as u32,
+                x[i].count_ones(),
+                x[i].reverse_bits(),
+                (bl == u32::MAX) as u32,
+                bl.count_ones() & 1,
+                wx[0],
+            ]);
+        }
+        out.push(Case {
+            name: "lang_subgroups",
+            spirv: super::subgroups(),
+            buffers: vec![x, y.iter().map(|v| v.to_bits()).collect(), vec![0; 64 * 24]],
+            checks: vec![(2, want, vec![EXACT; 64 * 24])],
         });
         out
     }

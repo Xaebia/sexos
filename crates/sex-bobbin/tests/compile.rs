@@ -324,6 +324,7 @@ fn shader_language_kernels_compile() {
         ("lang_vectors", s::vectors()),
         ("lang_atomics", s::atomics()),
         ("lang_narrow_ints", s::narrow_ints()),
+        ("lang_subgroups", s::subgroups()),
     ];
     for (name, spv) in &all {
         let k = compile(spv).unwrap_or_else(|e| panic!("{name}: {e:?}"));
@@ -343,6 +344,12 @@ fn shader_language_kernels_compile() {
                 assert!(has(&k, &|o| matches!(o, sm86::Op::Atoms { .. })), "shared atomics are ATOMS");
                 assert!(has(&k, &|o| matches!(o, sm86::Op::Red { .. })), "unread global atomics are RED");
                 assert!(has(&k, &|o| matches!(o, sm86::Op::AtomgCas { .. })), "compare-exchange is ATOMG.CAS");
+            }
+            "lang_subgroups" => {
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Vote { .. })), "VOTE");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Shfl { mode: 1, .. })), "SHFL.UP");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Popc { .. })), "POPC");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Flo { sh: true, .. })), "FLO.SH");
             }
             "lang_narrow_ints" => {
                 for m in [sm86::Mem::U8, sm86::Mem::S8, sm86::Mem::U16] {
@@ -380,6 +387,18 @@ fn shader_language_encodings_reach_the_oracle() {
         Op::AtomsCas { d: 2, addr: 3, off: 0, cmp: 6, new: 7 },
         Op::Ldl { d: 9, addr: 255, off: 0x40 },
         Op::Stl { addr: 255, data: 9, off: 0x44 },
+        Op::Shfl { d: 4, a: 5, lane: Src::Reg(10), mode: 0, clamp: 0x1f },
+        Op::Shfl { d: 4, a: 5, lane: Src::Imm(5), mode: 0, clamp: 0x1f },
+        Op::Shfl { d: 4, a: 5, lane: Src::Imm(1), mode: 1, clamp: 0 },
+        Op::Shfl { d: 4, a: 5, lane: Src::Imm(2), mode: 2, clamp: 0x1f },
+        Op::Shfl { d: 4, a: 5, lane: Src::Reg(10), mode: 3, clamp: 0x1f },
+        Op::Vote { d: 255, p: 1, src: (0, false), mode: 1 },
+        Op::Vote { d: 255, p: 0, src: (2, true), mode: 0 },
+        Op::Vote { d: 7, p: sm86::PT, src: (0, true), mode: 1 },
+        Op::Popc { d: 4, s: 0 },
+        Op::Brev { d: 5, s: 0 },
+        Op::Flo { d: 6, s: 0, sh: false },
+        Op::Flo { d: 7, s: 5, sh: true },
     ];
     for cmp in [Cmp::Num, Cmp::Nan, Cmp::Ltu, Cmp::Equ, Cmp::Leu, Cmp::Gtu, Cmp::Neu, Cmp::Geu] {
         ops.push(Op::Fsetp { p: 1, a: 2, b: Src::Reg(3), cmp });
