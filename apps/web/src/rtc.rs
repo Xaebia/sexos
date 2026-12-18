@@ -127,6 +127,7 @@ impl VoiceDsp {
 pub struct Rtc {
     pub shared: Rc<RefCell<sex_rtc::Rtc>>,
     pub dsp: Rc<RefCell<VoiceDsp>>,
+    entropy_ok: bool,
     sockets: Vec<Socket>,
     turn_streams: Vec<TurnStream>,
     remotes: Vec<Remote>,
@@ -149,31 +150,66 @@ fn to_app(ip: IpAddr) -> net::IpAddr {
     match ip { IpAddr::V4(a) => net::IpAddr::V4(a.octets()), IpAddr::V6(a) => net::IpAddr::V6(a.octets()) }
 }
 
-/// A seed for certificates, ICE credentials and SSRCs: the CPU's random numbers when it
-/// has them, mixed with its cycle counter.
-fn seed() -> [u8; 32] {
+/// Real hardware CSPRNG seed for WebRTC DTLS certificates, ICE credentials and SSRCs.
+/// Prefers `RDSEED` with `RDRAND` fallback via inline `asm!`; never uses `_rdrand64_step`
+/// or timer fallbacks and fails closed (`None`) if hardware entropy is unavailable.
+fn try_seed() -> Option<[u8; 32]> {
     let mut s = [0u8; 32];
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        let rdrand = core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0;
-        for (i, c) in s.chunks_mut(8).enumerate() {
-            let mut v = core::arch::x86_64::_rdtsc().rotate_left(i as u32 * 17) ^ sex_pdx::get_ticks().wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            if rdrand {
-                let mut r = 0u64;
-                for _ in 0..10 { if core::arch::x86_64::_rdrand64_step(&mut r) == 1 { break; } }
-                v ^= r;
-            }
-            c.copy_from_slice(&v.to_le_bytes());
+        let has_rdseed = core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 18) != 0;
+        let has_rdrand = core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0;
+        if !has_rdseed && !has_rdrand {
+            return None;
         }
+        for c in s.chunks_mut(8) {
+            let mut word = 0u64;
+            let mut ok_word = false;
+            for _ in 0..128 {
+                let ok: u8;
+                if has_rdseed {
+                    core::arch::asm!(
+                        "rdseed {w}",
+                        "setc {ok}",
+                        w = out(reg) word,
+                        ok = out(reg_byte) ok,
+                        options(nomem, nostack),
+                    );
+                } else {
+                    core::arch::asm!(
+                        "rdrand {w}",
+                        "setc {ok}",
+                        w = out(reg) word,
+                        ok = out(reg_byte) ok,
+                        options(nomem, nostack),
+                    );
+                }
+                if ok != 0 {
+                    ok_word = true;
+                    break;
+                }
+                core::ptr::write_volatile(&mut word, 0);
+                core::hint::spin_loop();
+            }
+            if !ok_word {
+                for b in s.iter_mut() { core::ptr::write_volatile(b, 0); }
+                return None;
+            }
+            c.copy_from_slice(&word.to_le_bytes());
+        }
+        return Some(s);
     }
-    s
+    #[cfg(not(target_arch = "x86_64"))]
+    None
 }
 
 impl Rtc {
     pub fn new() -> Rtc {
+        let seeded = try_seed();
         Rtc {
-            shared: Rc::new(RefCell::new(sex_rtc::Rtc::new(seed()))),
+            shared: Rc::new(RefCell::new(sex_rtc::Rtc::new(seeded.unwrap_or([0; 32])))),
             dsp: Rc::new(RefCell::new(VoiceDsp::new())),
+            entropy_ok: seeded.is_some(),
             sockets: Vec::new(),
             turn_streams: Vec::new(),
             remotes: Vec::new(),
@@ -191,6 +227,7 @@ impl Rtc {
     pub fn hook(&self) -> Rc<dyn Fn(u64, &[&str]) -> Option<String>> {
         let shared = self.shared.clone();
         let dsp = self.dsp.clone();
+        let entropy_ok = self.entropy_ok;
         Rc::new(move |owner, args: &[&str]| {
             if args.first().copied() == Some("aec") {
                 let mut d = dsp.borrow_mut();
@@ -203,6 +240,9 @@ impl Rtc {
                     "{{\"enabled\":{},\"erleDb\":{:.2},\"doubleTalk\":{},\"speech\":{},\"noiseFloor\":{:.5}}}",
                     d.aec_enabled, d.aec.erle_db(), d.aec.is_double_talk(), speech, d.ns.noise_floor_rms()
                 ));
+            }
+            if !entropy_ok {
+                return Some(String::from("!NotSupportedError\tHardware CSPRNG (RDSEED/RDRAND) unavailable"));
             }
             let mut r = shared.borrow_mut();
             r.now = sex_pdx::get_ticks();
