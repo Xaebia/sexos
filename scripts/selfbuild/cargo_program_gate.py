@@ -83,7 +83,8 @@ def evidence(section: str) -> str:
     system = [entry[:300] for entry in lines if not entry.startswith(noise)]
     # What an idle system keeps printing; a step that hangs ends in pages of it.
     idle = ("[sched.", "[scheduler.self_wait", "[silkbar.", "[clock.", "[ipc.xcore]", "[display.", "[sexinput.",
-            "[input.keyboard", "[lifecycle.focusref", "[browser.", "[spindle.", "[sexdisplay.clock", "[std.watch")
+            "[input.keyboard", "[lifecycle.focusref", "[browser.", "[spindle.", "[sexdisplay.clock", "[std.watch",
+            "[sexfiles.defer.", "[scheduler.ownership]", "[views.switch]", "[shell.tile.", "[linen.", "[shell.desktop.state.")
     events = [entry for entry in system if not entry.startswith(idle)]
     # A run that started and never ended: every line that names it.
     stuck = stuck_runs(section)
