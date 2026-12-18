@@ -16,7 +16,7 @@ linked_list_allocator = "0.10.5"
 # Hybrid graphics: every NVIDIA build can give the RTX back live (proven on
 # the x17, dgpu-release-run2 v372). Diagnostic chains that never reach the
 # plain serve loop are unaffected.
-default = ["gpu-clean-release"]
+default = ["gpu-clean-release", "organza-service"]
 diagnostic-boot-vtd-samples = []
 diagnostic-ga104-flush-page = []
 diagnostic-gsp-empty-start = ["diagnostic-boot-vtd-samples"]
