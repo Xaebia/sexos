@@ -1,0 +1,8 @@
+[package]
+name = "sex-x9-offload"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Transparent X9 LAN GPU/LLM/build compute offload scheduler with attenuated leases and local fallback"
+
+[dependencies]

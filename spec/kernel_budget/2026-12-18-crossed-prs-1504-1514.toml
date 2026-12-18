@@ -1,0 +1,2 @@
+change = 10
+reason = "Crossing PRs: the rollup (1504) used the budget's free lines that the program pool's per-holder lifecycle slot lookup (5 lines in app_resources::init) was written against. Not a new kernel function; the lookup goes away when pool rows are opened through OPEN."

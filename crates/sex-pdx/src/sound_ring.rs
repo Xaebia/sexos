@@ -76,9 +76,14 @@ pub const INPUTS: usize = 112;
 
 /// The program's own view, writable.
 pub const CLIENT_SLOT: u64 = 260;
-/// Bell's views, one per program row; Bell writes the counters it owns.
-pub const BELL_FIRST_SLOT: u64 = 900;
-pub const fn bell_slot(index: usize) -> u64 { BELL_FIRST_SLOT + index as u64 }
+/// Bell's view of program row `index`'s ring (its `program_pool` slot); Bell writes the
+/// counters it owns.
+pub const fn bell_slot(index: usize) -> u64 {
+    match crate::program_pool::slot(crate::program_pool::Holder::Bell, crate::program_pool::Grant::Ring, index) {
+        Some(slot) => slot as u64,
+        None => panic!("no such program row"),
+    }
+}
 pub const fn region_id(index: usize) -> u32 { 0x4800 + index as u32 }
 /// Program to Bell (`SLOT_BELL`): there is sound in my ring; play it. No arguments.
 pub const OP_PLAY: u64 = 0xC9;
