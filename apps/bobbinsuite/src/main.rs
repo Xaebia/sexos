@@ -451,6 +451,7 @@ pub extern "C" fn _start() -> ! {
     };
 
     let mut passed = 0usize;
+    let mut skipped = 0usize;
     let mut point = 0u64;
     for case in cases.iter_mut() {
         let t0 = sex_pdx::get_ticks();
@@ -462,10 +463,12 @@ pub extern "C" fn _start() -> ! {
             },
         };
         let compile_ms = sex_pdx::get_ticks().saturating_sub(t0);
-        // This loan has no room for NVK's local-memory area (per TPC, times 20 TPCs), so
-        // a kernel that spills would fault: refuse it here.
+        // This loan has no room for NVK's local-memory area (per TPC, times 20 TPCs), so a
+        // kernel that uses local memory (spills, function-local arrays) would fault. Skip it
+        // and leave it out of the count: it needs Satin Device memory, not this loan.
         if k.local_bytes > 0 {
-            sex_pdx::serial_record!("[bobbinsuite] case={} result=fail reason=spills local_bytes={}", case.name, k.local_bytes);
+            sex_pdx::serial_record!("[bobbinsuite] case={} result=skip reason=local_memory local_bytes={}", case.name, k.local_bytes);
+            skipped += 1;
             continue;
         }
         if k.bytes.len() as u64 > ROOT1_AT - PROGRAM1_AT {
@@ -578,7 +581,7 @@ pub extern "C" fn _start() -> ! {
         ok
     };
     if api_ok { passed += 1; }
-    let total = cases.len() + 1;
-    sex_pdx::serial_record!("[bobbinsuite] complete passed={}/{} ms={}", passed, total, sex_pdx::get_ticks().saturating_sub(started));
+    let total = cases.len() + 1 - skipped;
+    sex_pdx::serial_record!("[bobbinsuite] complete passed={}/{} skipped={} ms={}", passed, total, skipped, sex_pdx::get_ticks().saturating_sub(started));
     sex_pdx::task_finish(if passed == total { 0 } else { 3 });
 }

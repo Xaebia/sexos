@@ -1,7 +1,7 @@
 # Every simulator-proven Bobbin kernel on the RTX 3070: needs the NVIDIA entry
 # (`boot once nvidia`) and the GPU service up ([nvidia.rm.ready]) before `run bobbinsuite`.
 name = "pr-bobbinsuite"
-about = "22 Bobbin kernels (six of them the shader language, one half floats) match their simulator references on the RTX, then Satin's compute API (device, pipelines, command buffer, submit) runs two dependent dispatches"
+about = "25 Bobbin kernels (ten of them the shader language: narrow ints, subgroups, switches, half floats...) match their simulator references on the RTX, then Satin's compute API runs two dependent dispatches; lang_local_arrays is skipped (needs local memory)"
 proof = "P3"
 
 [[step]]
@@ -16,7 +16,7 @@ wait = 40
 [[step]]
 send = "hw bobbinsuite"
 wait = 6
-expect = ['\[bobbinsuite\] case=satin_api result=pass', '\[bobbinsuite\] complete passed=23/23']
+expect = ['\[bobbinsuite\] case=lang_local_arrays result=skip', '\[bobbinsuite\] case=satin_api result=pass', '\[bobbinsuite\] complete passed=26/26']
 forbid = ['bobbinsuite\.fatal', '\[bobbinsuite\] stopped', 'result=fail', '(?i)panic']
 
 [[step]]
