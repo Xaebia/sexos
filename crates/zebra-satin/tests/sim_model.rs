@@ -59,6 +59,8 @@ impl Platform for Sim {
 const F32: u32 = 0;
 const Q4_K: u32 = 12;
 const Q6_K: u32 = 14;
+/// `zebra import`'s MLX 4-bit blocks (f16 scale, f16 bias, 32 bytes of nibbles per 64).
+const A4: u32 = zebra::quant::A4_64_ID;
 
 struct Rng(u64);
 impl Rng {
@@ -79,13 +81,14 @@ fn f16(v: f32) -> [u8; 2] {
 
 /// `rows x cols` of random K-quant blocks with sensible scales (as Zebra's fixtures do).
 fn kquant(r: &mut Rng, ty: u32, rows: usize, cols: usize) -> Vec<u8> {
-    let (bb, scales): (usize, &[(usize, f32)]) = match ty {
-        Q4_K => (144, &[(0, 0.0002), (2, 0.0003)]),
-        Q6_K => (210, &[(208, 0.00003)]),
+    let (be, bb, scales): (usize, usize, &[(usize, f32)]) = match ty {
+        Q4_K => (256, 144, &[(0, 0.0002), (2, 0.0003)]),
+        Q6_K => (256, 210, &[(208, 0.00003)]),
+        A4 => (64, 36, &[(0, 0.004), (2, -0.03)]),
         _ => unreachable!(),
     };
     let mut out = Vec::new();
-    for _ in 0..rows * cols / 256 {
+    for _ in 0..rows * cols / be {
         let mut b: Vec<u8> = (0..bb).map(|_| r.next() as u8).collect();
         for &(at, mag) in scales {
             b[at..at + 2].copy_from_slice(&f16((0.5 + r.unit()) * mag));
@@ -172,7 +175,8 @@ const FF: usize = 512;
 const LAYERS: usize = 2;
 const VOCAB: usize = 320;
 
-fn tiny_llama() -> Vec<u8> {
+/// `[embedding/output, q, k, v, o, gate, up, down]` weight types.
+fn tiny_llama(t: [u32; 8]) -> Vec<u8> {
     let mut r = Rng(0x5a7_1e5_2026);
     let mut w = Writer { kv: Vec::new(), kvs: 0, tensors: Vec::new() };
     w.str("general.architecture", "llama");
@@ -186,28 +190,36 @@ fn tiny_llama() -> Vec<u8> {
     w.f32("llama.attention.layer_norm_rms_epsilon", 1e-5);
     w.f32("llama.rope.freq_base", 10000.0);
     // Tied: the Q6_K embedding is the output layer too (as Llama 3.2 1B ships).
-    w.mat("token_embd.weight", Q6_K, VOCAB, DIM, &mut r);
+    w.mat("token_embd.weight", t[0], VOCAB, DIM, &mut r);
     w.norm("output_norm.weight", DIM, &mut r);
     let hd = DIM / HEADS;
     for l in 0..LAYERS {
         let n = |x: &str| format!("blk.{l}.{x}");
         w.norm(&n("attn_norm.weight"), DIM, &mut r);
-        w.mat(&n("attn_q.weight"), Q4_K, HEADS * hd, DIM, &mut r);
-        w.mat(&n("attn_k.weight"), Q4_K, KV_HEADS * hd, DIM, &mut r);
-        w.mat(&n("attn_v.weight"), Q6_K, KV_HEADS * hd, DIM, &mut r);
-        w.mat(&n("attn_output.weight"), Q4_K, DIM, HEADS * hd, &mut r);
+        w.mat(&n("attn_q.weight"), t[1], HEADS * hd, DIM, &mut r);
+        w.mat(&n("attn_k.weight"), t[2], KV_HEADS * hd, DIM, &mut r);
+        w.mat(&n("attn_v.weight"), t[3], KV_HEADS * hd, DIM, &mut r);
+        w.mat(&n("attn_output.weight"), t[4], DIM, HEADS * hd, &mut r);
         w.norm(&n("ffn_norm.weight"), DIM, &mut r);
-        w.mat(&n("ffn_gate.weight"), Q4_K, FF, DIM, &mut r);
-        w.mat(&n("ffn_up.weight"), Q4_K, FF, DIM, &mut r);
-        w.mat(&n("ffn_down.weight"), Q6_K, DIM, FF, &mut r);
+        w.mat(&n("ffn_gate.weight"), t[5], FF, DIM, &mut r);
+        w.mat(&n("ffn_up.weight"), t[6], FF, DIM, &mut r);
+        w.mat(&n("ffn_down.weight"), t[7], DIM, FF, &mut r);
     }
     w.bytes()
 }
 
 #[test]
 fn a_tiny_llama_runs_on_the_simulated_gpu_like_the_cpu() {
+    same_logits(tiny_llama([Q6_K, Q4_K, Q4_K, Q6_K, Q4_K, Q4_K, Q4_K, Q6_K]));
+}
+
+#[test]
+fn an_imported_mlx_4bit_llama_runs_on_the_simulated_gpu_like_the_cpu() {
+    same_logits(tiny_llama([A4; 8]));
+}
+
+fn same_logits(bytes: Vec<u8>) {
     zebra::cpu::set_exact(true);
-    let bytes = tiny_llama();
     let g = Gguf::parse(&bytes).expect("gguf");
     let m = Model::load(&g).expect("model");
     let gpu = SatinModel::new(&m, Sim { q: sim::SimQueue(sim::Gpu::new()), next: sim::VA }).expect("onto the GPU");

@@ -1635,6 +1635,25 @@ fn zebra_matvec_q6k_matches_the_cpu_reference() {
 }
 
 #[test]
+fn zebra_matvec_a4_matches_the_cpu_reference() {
+    let k = zebra(include_bytes!("zebra/matvec_a4.spv"));
+    let w = words(include_bytes!("zebra/matvec_a4.w.in.bin"));
+    let x = words(include_bytes!("zebra/matvec_a4.x.in.bin"));
+    let want = words(include_bytes!("zebra/matvec_a4.out.bin"));
+    let mut cx = Ctx::new();
+    let (vw, vx, vo) = (cx.buffer_u32(&w), cx.buffer_u32(&x), cx.buffer_u32(&[0; 8]));
+    let mut root = Root::default();
+    root.set_buffer(0, vw, (w.len() * 4) as u32).unwrap();
+    root.set_buffer(1, vx, (x.len() * 4) as u32).unwrap();
+    root.set_buffer(2, vo, 24).unwrap();
+    root.set_push(0, &[512, 6]).unwrap();
+    cx.run(&k, &mut root, [2, 1, 1]);
+    let got = cx.read(vo, 8);
+    assert_close("matvec_a4", &got[..6], &want);
+    assert_eq!(&got[6..], &[0, 0], "rows past 6 untouched");
+}
+
+#[test]
 fn zebra_kv_store_rounds_like_the_cpu() {
     let k = zebra(include_bytes!("zebra/kv_store.spv"));
     let kin = words(include_bytes!("zebra/kv_store.k.in.bin"));
