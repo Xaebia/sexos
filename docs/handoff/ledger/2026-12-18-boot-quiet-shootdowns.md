@@ -1,0 +1,19 @@
+# Boot: no shootdown interrupts while the other cores wait (megawave 6, lane P18)
+
+Measured on the x17 (image v514, NVIDIA entry, `/mnt/project-files/x17-logs/v514/`):
+kernel entry to first task 1,174 ms, first desktop frame at 1,297 ms.
+`[boot.kernel.cost]` named only 79 ms of the 1,141 ms window (spawn 20, zero 40,
+PCI walk 19) and counted `shootdowns=6872`. Each shootdown interrupts 15 halted cores
+and waits for all of them.
+
+While `BOOT_PHASE` is below `SchedulerRunning` every other core sits in the wait loop of
+`smp::limine_ap_entry` and has run no task, so it holds no translation that BOOT
+changes. `smp::tlb::request` now only invalidates locally in that phase. When a core
+leaves the wait it calls `tlb::forget_all()` (CR4.PGE off and on), which drops every
+translation it holds, global ones included, before it runs anything.
+
+- Kernel: +12 lines (`spec/kernel_budget/2026-12-18-boot-quiet-shootdowns.toml`).
+- No ABI change. After hand-over shootdowns work as before (`scripts/smp_gate.py`
+  still needs at least one for a retired program).
+- Expected on the x17: `shootdowns` near 0 in `[boot.kernel.cost]` and the window down by
+  most of a second. Not booted on the x17 yet.
