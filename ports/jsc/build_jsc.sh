@@ -40,12 +40,29 @@ cmake --build "$WORK/build" --target jsc -- "${KEEP[@]}"
   -I"$WORK/build/JavaScriptCore/Headers" -I"$SRC/Source/JavaScriptCore/API" -I"$ROOT/ports/jsc" \
   -c "$ROOT/ports/jsc/sexos_jsc_bridge.cpp" -o "$WORK/build/sexos_jsc_bridge.o"
 AR_BIN=$("$SYSROOT/bin/x86_64-sexos-ar" --version >/dev/null 2>&1 && echo "$SYSROOT/bin/x86_64-sexos-ar" || command -v llvm-ar)
+# Static JSC splits LLInt and bytecode/JIT objects into CMake OBJECT subtargets
+# (LowLevelInterpreterLib, JavaScriptCoreJIT) that CMake attaches only via
+# INTERFACE_LINK_LIBRARIES; archive them so external Rust/Cargo builds get every JSC symbol.
+JSC_SUB_OBJS=()
+while IFS= read -r -d '' obj; do
+  JSC_SUB_OBJS+=("$obj")
+done < <(find \
+  "$WORK/build/Source/JavaScriptCore/CMakeFiles/JavaScriptCoreJIT.dir" \
+  "$WORK/build/Source/JavaScriptCore/CMakeFiles/LowLevelInterpreterLib.dir" \
+  -type f \( -name '*.o' -o -name '*.obj' \) ! -name '*.pch' ! -name '*.gch' -print0 2>/dev/null || true)
+if [[ ${#JSC_SUB_OBJS[@]} -eq 0 ]]; then
+  echo "[jsc.build] ERROR: expected JavaScriptCoreJIT / LowLevelInterpreterLib objects under $WORK/build/Source/JavaScriptCore/CMakeFiles" >&2
+  exit 1
+fi
+rm -f "$WORK/build/lib/libJavaScriptCoreJIT.a"
+"$AR_BIN" qcs "$WORK/build/lib/libJavaScriptCoreJIT.a" "${JSC_SUB_OBJS[@]}"
 "$AR_BIN" rcs "$WORK/build/lib/libsexos_jsc_bridge.a" "$WORK/build/sexos_jsc_bridge.o"
 python3 "$ROOT/scripts/key_bytes.py" "$WORK/build/bin/jsc" "$WORK/build/sexos_jsc_bridge.o"
 if [[ -n "${SEXOS_JSC_INSTALL_DIR:-}" ]]; then
   mkdir -p "$SEXOS_JSC_INSTALL_DIR/lib" "$SEXOS_JSC_INSTALL_DIR/include/sexos"
   cp "$WORK/build/lib/libsexos_jsc_bridge.a" "$WORK/build/lib/libJavaScriptCore.a" \
-     "$WORK/build/lib/libWTF.a" "$WORK/build/lib/libbmalloc.a" "$SEXOS_JSC_INSTALL_DIR/lib/"
+     "$WORK/build/lib/libJavaScriptCoreJIT.a" "$WORK/build/lib/libWTF.a" \
+     "$WORK/build/lib/libbmalloc.a" "$SEXOS_JSC_INSTALL_DIR/lib/"
   cp "$ROOT/ports/jsc/sexos_jsc_bridge.h" "$ROOT/ports/jsc/sexos_jsc_platform.h" "$SEXOS_JSC_INSTALL_DIR/include/sexos/"
 fi
 echo "[jsc.build] built $WORK/build/bin/jsc and $WORK/build/lib/libsexos_jsc_bridge.a"

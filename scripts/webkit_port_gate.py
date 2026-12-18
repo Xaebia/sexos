@@ -310,9 +310,13 @@ int sexos_jsc_abi_probe(void) {
 
 
 def check_kaleidoscope_wiring(skip_cargo: bool):
+    build_sh = (ROOT / "ports/jsc/build_jsc.sh").read_text()
+    for sub in ("JavaScriptCoreJIT", "LowLevelInterpreterLib", "libJavaScriptCoreJIT.a"):
+        if sub not in build_sh:
+            raise AssertionError(f"ports/jsc/build_jsc.sh must archive {sub}")
     build_rs = (ROOT / "apps/web/build.rs").read_text()
-    if "libWPEWebKit-2.0.a" not in build_rs or "libsexos_jsc_bridge.a" not in build_rs:
-        raise AssertionError("apps/web/build.rs must require real libWPEWebKit-2.0.a and support libsexos_jsc_bridge.a")
+    if "libWPEWebKit-2.0.a" not in build_rs or "libsexos_jsc_bridge.a" not in build_rs or "libJavaScriptCoreJIT.a" not in build_rs:
+        raise AssertionError("apps/web/build.rs must require real libWPEWebKit-2.0.a and support libsexos_jsc_bridge.a + libJavaScriptCoreJIT.a")
     policy = (ROOT / "apps/web/src/webkit_policy.rs").read_text()
     wb = (ROOT / "apps/web/src/webkit_backend.rs").read_text()
     main_rs = (ROOT / "apps/web/src/main.rs").read_text()
