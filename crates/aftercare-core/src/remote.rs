@@ -1,5 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Repository [`Backend`] over any [`loom_remote::Place`] (SFTP or WebDAV on a Zima box).
+//!
+//! # Supported Protocols & Transport Verification
+//! - **`davs://` (WebDAV over HTTPS, port 443) and `dav://` (WebDAV over HTTP, port 80)** via
+//!   `loom_remote::webdav::WebDav`: on SexOS (`apps/aftercare/src/store.rs`), TLS connections use
+//!   `sex_app::net::Duplex::start(..., tls = true, ...)`, which enforces X.509 chain + hostname
+//!   verification (`w::TLS_STAGE` / `w::TLS_FAILED_CERTIFICATE => Err(Error::Certificate)`) in the
+//!   network service (`crates/sex-tls/src/verifier.rs`). Server certificate verification is always
+//!   active when TLS is used and has no insecure bypass or skip-verify knob.
+//! - **`sftp://` (SFTP v3 over SSHv2, port 22)** via `loom_remote::sftp::Sftp`: encrypted SSHv2
+//!   transport (`sex_ssh::Client` / `SshChannel`) seeded from hardware RNG (`rdseed`/`rdrand` via
+//!   inline `asm!`) with TOFU host-key fingerprint pinning (`known_hosts` algorithm + SHA-256
+//!   fingerprint check).
+//!
+//! # Credential Custody
+//! Destination URLs refuse embedded passwords (`RemoteDest::parse` rejects `user:pass@host`).
+//! Repository encryption passphrases (`aftercare.repo.*`) and remote transport credentials
+//! (`aftercare.remote.*`) are stored **only** in Leeloo Keychain (`sex_app::keychain::{put_own,
+//! get_own}`, strictly scoped to `aftercare` on `localhost`) and wiped in memory immediately after
+//! opening the session (`leeloo_keychain::wipe`).
 
 use crate::backend::{Backend, FileKind};
 use crate::Error;

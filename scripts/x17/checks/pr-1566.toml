@@ -1,0 +1,33 @@
+# PR #1566 (Megawave 5 Lane N7): Valentine OAuth2/XOAUTH2, Dreamroot CalDAV, Crush CardDAV, and Aftercare Argon2id encrypted backup
+name = "pr-1566"
+about = "Sync & accounts lane: Valentine, Dreamroot Calendar, Crush Contacts, Aftercare encrypted backup, and Leeloo Keychain boot cleanly on x17 without fatal errors"
+proof = "P3"
+
+[[step]]
+send = "run +net valentine"
+wait = 8
+expect = ['\[valentine\.ready\]']
+forbid = ['valentine\.fatal', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run +net calendar"
+wait = 8
+expect = ['\[calendar\.ready\]']
+forbid = ['calendar\.fatal', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run +net crush"
+wait = 8
+expect = ['\[crush\.ready\]']
+forbid = ['crush\.fatal', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run aftercare"
+wait = 8
+expect = ['\[aftercare\.ready\].*rng=1']
+forbid = ['aftercare\.fatal', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
