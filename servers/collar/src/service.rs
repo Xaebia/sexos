@@ -157,6 +157,18 @@ pub struct CollarService<D: DiarySink> {
     grant_guard: GrantGuard,
 }
 
+/// Pure caller authorization check for Ring-3 Collar Keyholder PDX calls (Rule 3):
+/// accepts only `silk_shell_pd` or a Shell-authenticated `trusted_tatami_pd`.
+pub const fn is_tatami_or_shell_caller(
+    caller_pd: u32,
+    silk_shell_pd: u32,
+    trusted_tatami_pd: Option<u32>,
+) -> bool {
+    caller_pd != 0
+        && (caller_pd == silk_shell_pd
+            || matches!(trusted_tatami_pd, Some(pd) if pd == caller_pd))
+}
+
 /// Pure caller authorization check for Keyholder / Collar grant elevation & extension (Rule 3).
 pub const fn authorize_keyholder_approver(
     approver_pd: u32,
@@ -748,6 +760,25 @@ impl<D: DiarySink> CollarService<D> {
             return Err(DenyReason::DiaryFailure);
         }
         Ok(updated)
+    }
+
+    /// Exports active, unexpired Collar grants into `/system/collar/grants` store format.
+    pub fn sync_timed_grants(&self, now: u64) -> sex_collar::TimedGrantStore {
+        let mut store = sex_collar::TimedGrantStore::new();
+        for g in &self.active_grants {
+            if now < g.grant.expires_at {
+                store.grants.push(sex_collar::TimedGrant {
+                    id: g.grant_id,
+                    right: g.grant.right,
+                    target: g.grant.target.clone(),
+                    granted_at: now.min(g.grant.expires_at),
+                    expires_at: g.grant.expires_at,
+                    revoked: false,
+                    actor: "collar:service".to_string(),
+                });
+            }
+        }
+        store
     }
 
     /// Issue a Keyholder-approved timed elevation directly for `(target_pd, right, target, run)`.
@@ -1571,5 +1602,24 @@ deny network target https://pkg.sexos.org run 11 until 1000
             .unwrap()
             .iter()
             .any(|r| r.actor == "collar:auto_expired" && r.effect == Effect::Deny && r.at == 1_000));
+    }
+
+    #[test]
+    fn ring3_tatami_caller_trust_and_timed_grant_sync_require_shell_binding() {
+        assert!(!is_tatami_or_shell_caller(0, SILK_SHELL_PD, Some(40)));
+        assert!(is_tatami_or_shell_caller(SILK_SHELL_PD, SILK_SHELL_PD, None));
+        assert!(!is_tatami_or_shell_caller(40, SILK_SHELL_PD, None));
+        assert!(is_tatami_or_shell_caller(40, SILK_SHELL_PD, Some(40)));
+        assert!(!is_tatami_or_shell_caller(41, SILK_SHELL_PD, Some(40)));
+
+        let mut svc = CollarService::new(MemoryDiary::new());
+        let tatami_ok = is_tatami_or_shell_caller(40, SILK_SHELL_PD, Some(40));
+        let _ = svc
+            .grant_keyholder_elevation(40, tatami_ok, 20, "tatami:40", Right::Network, "stream", 1, 300, 50)
+            .unwrap();
+        let synced = svc.sync_timed_grants(60);
+        assert_eq!(synced.grants.len(), 1);
+        assert_eq!(synced.grants[0].target, "stream");
+        assert_eq!(synced.grants[0].expires_at, 350);
     }
 }

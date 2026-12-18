@@ -541,6 +541,12 @@ pub fn is_security_file_writer(program: &[u8]) -> bool {
     program == b"settings" || program == b"tatami"
 }
 
+/// Strips `/data/` or `/bin/` from a bound program root so both store and `/bin/*`
+/// programs bind cleanly into `sexnet` policy enforcement.
+pub fn program_name_from_root(root: &[u8]) -> Option<&[u8]> {
+    root.strip_prefix(b"/data/").or_else(|| root.strip_prefix(b"/bin/"))
+}
+
 /// Packs `(target_pd, net_permitted, program_name)` into `(a0, a1, a2)` for `NET_POLICY_BIND`.
 pub fn encode_policy_bind(target_pd: u32, net_permitted: bool, program: &[u8]) -> (u64, u64, u64) {
     let mut name = [0u8; MAX_NAME_LEN];

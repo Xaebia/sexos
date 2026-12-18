@@ -1402,9 +1402,11 @@ pub fn bind(target: u32, task: u32) {
             if !grant_picked(b, &cwd[1..]) { sex_pdx::serial_record!("[files.pipe.cwd.denied] row={} why=full", index); }
         }
     }
-    if let Some(b) = &bindings[index] { remember_binding(index, b); }
-    if let Some(prog) = root[..len].strip_prefix(sex_pdx::program_store::DATA) {
-        crate::program_store::push_program_net_policy(target, prog);
+    if let Some(b) = &bindings[index] {
+        remember_binding(index, b);
+        if let Some(prog) = program_name_from_root(&b.root[..b.len]) {
+            crate::program_store::push_program_net_policy(target, prog);
+        }
     }
     crate::console_relay::bound(launcher, index, target, task);
     unsafe { (*core::ptr::addr_of_mut!(PICKS))[index] = None; }
@@ -1464,12 +1466,21 @@ fn confine(binding: &Binding, path: &[u8], out: &mut [u8; w::PATH_BYTES]) -> Opt
         // (Observe/Dev/FullControl), and F12 kill switch, and needs full `@/` access to
         // deploy `/bin/*` binaries and configs unattended when launched from Spotlight.
         let tether_sys = binding.system && root == b"/data/tether";
-        // System-installed Settings (tatami) manages `/system/app-permissions.cfg`
-        // for live per-app Spotlight network overrides.
-        let settings_perms = binding.system
-            && root == b"/data/tatami"
-            && (path == b"@/system/app-permissions.cfg"
-                || w::saving::is_saving_of(path, b"@/system/app-permissions.cfg"));
+        // System-installed Settings (tatami / settings) manages `/system/app-permissions.cfg`
+        // and `/system/choke/rules` (read/write) and inspects `/system/collar/{rules,grants,diary}`
+        // (read-only via Files; mutations go through authenticated Collar PDX ops).
+        let settings_root = root == b"/data/tatami" || root == b"/data/settings";
+        let settings_rw = [
+            b"@/system/app-permissions.cfg".as_slice(),
+            b"@/system/choke/rules",
+        ]
+        .iter()
+        .any(|p| path == *p || w::saving::is_saving_of(path, p));
+        let settings_ro = matches!(
+            path,
+            b"@/system/collar/rules" | b"@/system/collar/grants" | b"@/system/collar/diary"
+        );
+        let settings_perms = binding.system && settings_root && (settings_rw || settings_ro);
         let granted = own || tether_sys || settings_perms || binding.args[..binding.args_len].split(|b| *b == b' ').chain(binding.picked[..binding.picked_len].split(|b| *b == b' ')).filter(|t| t.len() > 1 && t[0] == b'@').any(|token| {
             token == path || path.starts_with(token) && (token.ends_with(b"/") || path[token.len()] == b'/')
                 // A run given one file may replace it whole (`w::saving`): the bytes go
@@ -2186,19 +2197,17 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
     }
     // Its sealed file changes only through it.
     if !read_only && (path == sex_pdx::home_lock::IMAGE || rename_halves.is_some_and(|(_, b)| b == sex_pdx::home_lock::IMAGE)) { return w::reply(r.seq, w::DENIED, 0); }
-    // Security policy files (`/system/choke/*`, `/system/collar/*`, `/system/app-permissions.cfg`)
-    // may only be mutated by Settings (`tatami`) or Spindle (`@/`).
+    // Security policy files (`/system/choke/*`, `/system/collar/*`, `/system/app-permissions.cfg`):
+    // - `/system/collar/*` may never be directly mutated by user programs (Collar PDX ops only).
+    // - `/system/choke/rules` and `/system/app-permissions.cfg` may only be mutated by Settings or `@/`.
+    // Enforce on BOTH source `path` and rename destination `b` (Rule 3).
     if !read_only {
-        let target_path = rename_halves.map_or(path, |(_, b)| b);
-        let is_sec_file = target_path == b"/system/choke/rules"
-            || target_path == b"/system/collar/grants"
-            || target_path == b"/system/collar/rules"
-            || target_path == b"/system/collar/diary"
-            || target_path == sex_pdx::app_permissions::CONFIG_PATH;
-        if is_sec_file
-            && program.is_some()
-            && program_name(caller, sex_pdx::app_permissions::is_security_file_writer) != Some(true)
-        {
+        let is_prog = program.is_some();
+        let is_settings = is_prog
+            && program_name(caller, sex_pdx::app_permissions::is_security_file_writer) == Some(true);
+        let src_ok = may_mutate_security_path(is_prog, is_settings, path);
+        let dst_ok = rename_halves.map_or(true, |(_, b)| may_mutate_security_path(is_prog, is_settings, b));
+        if !src_ok || !dst_ok {
             return w::reply(r.seq, w::DENIED, 0);
         }
     }
@@ -2747,12 +2756,36 @@ fn prepare(fs: *mut Fs<'static, Disk>, r: w::Request, path: &[u8], data: &mut [u
 /// True when `caller` is a live program run from `/data/NAME`: the folder Files
 /// bound it to, never a name the program claims; and the program came from the system
 /// (the disk program store or `/bin/NAME`), not another file with the same base name.
+pub fn is_collar_policy_path(p: &[u8]) -> bool {
+    p == b"/system/collar/grants" || p == b"/system/collar/rules" || p == b"/system/collar/diary"
+}
+
+pub fn is_choke_or_perm_path(p: &[u8]) -> bool {
+    p == b"/system/choke/rules"
+        || p == sex_pdx::app_permissions::CONFIG_PATH
+        || w::saving::is_saving_of(p, b"/system/choke/rules")
+        || w::saving::is_saving_of(p, sex_pdx::app_permissions::CONFIG_PATH)
+}
+
+/// Pure security-file mutation check shared across path and handle paths (Rule 3).
+pub fn may_mutate_security_path(is_program: bool, is_trusted_settings: bool, p: &[u8]) -> bool {
+    if is_collar_policy_path(p) {
+        return !is_program;
+    }
+    if is_choke_or_perm_path(p) {
+        return !is_program || is_trusted_settings;
+    }
+    true
+}
+
+pub use sex_pdx::app_permissions::program_name_from_root;
+
 pub fn program_is(caller: u32, name: &[u8]) -> bool { program_name(caller, |n| n == name) == Some(true) }
 /// `f` of the NAME a live system program run in row `caller` was bound to (`program_is`).
 pub fn program_name<R>(caller: u32, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
     let b = unsafe { (*core::ptr::addr_of!(BINDINGS))[program_index(caller)?] }?;
     (program_live(caller, b.task) && b.system).then_some(())?;
-    b.root[..b.len].strip_prefix(sex_pdx::program_store::DATA).map(f)
+    program_name_from_root(&b.root[..b.len]).map(f)
 }
 
 pub fn push_all_bound_net_policies() {
@@ -2760,7 +2793,7 @@ pub fn push_all_bound_net_policies() {
     let rows = sex_pdx::app_catalog::INCARNATIONS.iter().filter(|i| i.app == sex_pdx::app_catalog::App::Program);
     for (k, row) in rows.enumerate() {
         if let Some(b) = bindings.get(k).and_then(|b| b.as_ref()) {
-            if let Some(prog) = b.root[..b.len].strip_prefix(sex_pdx::program_store::DATA) {
+            if let Some(prog) = program_name_from_root(&b.root[..b.len]) {
                 crate::program_store::push_program_net_policy(row.target, prog);
             }
         }
@@ -2856,6 +2889,113 @@ pub fn autofill_identity(subject:sex_pdx::autofill::Subject,part:usize)->u64{
         if name.len()<=16 {for (i,out) in bytes.iter_mut().enumerate(){if let Some(v)=name.get(part*3+i){*out=*v;}}}
     }}}
     sex_pdx::autofill::identity_reply(subject.task,part,bytes)
+}
+
+/// Authenticated Collar Keyholder PDX ops (`OP_KEYHOLDER_GRANT`, `OP_KEYHOLDER_EXTEND`, `OP_KEYHOLDER_REVOKE`)
+/// on `SLOT_STORAGE`: verifies caller via kernel-bound program name (`tatami`/`settings`) or Shell PD (3).
+pub fn handle_collar_pdx(caller: u32, type_id: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 {
+    use alloc::string::String;
+    use sex_collar::{
+        collar_pdx_caller_allowed, decode_pdx_ok, encode_pdx_err, encode_pdx_ok,
+        format_diary_line, parse_rules, unpack_target_word, Right, TimedGrantError,
+        TimedGrantStore, DIARY_PATH, OP_KEYHOLDER_EXTEND, OP_KEYHOLDER_GRANT,
+        OP_KEYHOLDER_REVOKE, RULES_PATH, TIMED_GRANTS_MAX_BYTES, TIMED_GRANTS_PATH,
+    };
+
+    let is_settings =
+        program_name(caller, sex_pdx::app_permissions::is_security_file_writer) == Some(true);
+    if !collar_pdx_caller_allowed(caller, is_settings) {
+        return encode_pdx_err(TimedGrantError::PermissionDenied);
+    }
+
+    let mut gbuf = [0u8; TIMED_GRANTS_MAX_BYTES];
+    let mut store = read_own(TIMED_GRANTS_PATH.as_bytes(), &mut gbuf)
+        .and_then(|n| core::str::from_utf8(&gbuf[..n]).ok())
+        .and_then(|s| TimedGrantStore::parse(s).ok())
+        .unwrap_or_else(TimedGrantStore::new);
+
+    let mut rbuf = [0u8; 4096];
+    let rules = read_own(RULES_PATH.as_bytes(), &mut rbuf)
+        .and_then(|n| core::str::from_utf8(&rbuf[..n]).ok())
+        .and_then(|s| parse_rules(s).ok())
+        .unwrap_or_default();
+
+    let now_s = sex_pdx::get_ticks() / 1000;
+    let mut new_diary = store.sweep_expired(now_s);
+
+    let res = match type_id {
+        OP_KEYHOLDER_GRANT => {
+            let right_code = (arg0 & 0xFF) as u8;
+            let ttl_secs = arg0 >> 8;
+            let mut tbuf = [0u8; 8];
+            let target = unpack_target_word(arg2, &mut tbuf);
+            match Right::from_u8(right_code) {
+                None => Err(TimedGrantError::InvalidTarget),
+                Some(right) => store
+                    .grant_elevation(
+                        true,
+                        true,
+                        &rules,
+                        right,
+                        target,
+                        ttl_secs,
+                        "tatami:keyholder",
+                        now_s,
+                    )
+                    .map(|(g, rec)| {
+                        new_diary.push(rec);
+                        g.expires_at
+                    }),
+            }
+        }
+        OP_KEYHOLDER_EXTEND => store
+            .extend_elevation(true, true, &rules, arg0, arg1, now_s)
+            .map(|(g, rec)| {
+                new_diary.push(rec);
+                g.expires_at
+            }),
+        OP_KEYHOLDER_REVOKE => store
+            .revoke_elevation(true, true, arg1, now_s)
+            .map(|rec| {
+                new_diary.push(rec);
+                now_s
+            }),
+        _ => Err(TimedGrantError::PermissionDenied),
+    };
+
+    if res.is_ok() || !new_diary.is_empty() {
+        let encoded_grants = store.encode();
+        let _ = replace_own(TIMED_GRANTS_PATH.as_bytes(), encoded_grants.as_bytes());
+        if !new_diary.is_empty() {
+            let mut dbuf = [0u8; 4096];
+            let existing = read_own(DIARY_PATH.as_bytes(), &mut dbuf)
+                .and_then(|n| core::str::from_utf8(&dbuf[..n]).ok())
+                .unwrap_or("");
+            let mut out = String::from(existing);
+            for rec in &new_diary {
+                out.push_str(&format_diary_line(rec));
+                out.push('\n');
+            }
+            if out.len() > 3500 {
+                if let Some(cut) = out[out.len() - 3500..].find('\n') {
+                    out = String::from(&out[out.len() - 3500 + cut + 1..]);
+                }
+            }
+            let _ = replace_own(DIARY_PATH.as_bytes(), out.as_bytes());
+        }
+    }
+
+    let word = match res {
+        Ok(val) => encode_pdx_ok(val),
+        Err(err) => encode_pdx_err(err),
+    };
+    sex_pdx::serial_record!(
+        "[files.collar.keyholder] caller={} op={:#x} ok={}",
+        caller,
+        type_id,
+        decode_pdx_ok(word).is_some() as u8
+    );
+    word
 }
 
 /// Stop ambient authority and retained old-run acknowledgments before the row's

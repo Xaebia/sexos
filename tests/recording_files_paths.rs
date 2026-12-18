@@ -34,3 +34,28 @@ fn a_picked_root_is_available_only_when_the_explicit_grant_was_installed(){
  assert!(confined(&binding,b"@/recordings2/private.mkv").is_none());
  assert!(confined(&binding,b"@/recordings/../private.mkv").is_none());
 }
+#[test]
+fn confine_allows_policy_paths_only_for_system_tatami(){
+ let mut tatami=recording_binding(109).unwrap();
+ tatami.system=true;
+ tatami.root[..12].copy_from_slice(b"/data/tatami");
+ tatami.len=12;
+ assert_eq!(confined(&tatami,b"@/system/app-permissions.cfg"),Some(b"/system/app-permissions.cfg".to_vec()));
+ assert_eq!(confined(&tatami,b"@/system/choke/rules"),Some(b"/system/choke/rules".to_vec()));
+ assert_eq!(confined(&tatami,b"@/system/collar/rules"),Some(b"/system/collar/rules".to_vec()));
+ assert_eq!(confined(&tatami,b"@/system/collar/grants"),Some(b"/system/collar/grants".to_vec()));
+ assert_eq!(confined(&tatami,b"@/system/collar/diary"),Some(b"/system/collar/diary".to_vec()));
+ assert!(confined(&tatami,b"@/system/password").is_none());
+
+ // Non-system `/data/tatami` or other apps cannot escape into `/system/choke/*` or `/system/collar/*`.
+ tatami.system=false;
+ assert!(confined(&tatami,b"@/system/choke/rules").is_none());
+ assert!(confined(&tatami,b"@/system/collar/grants").is_none());
+
+ let mut other=recording_binding(110).unwrap();
+ other.system=true;
+ other.root[..10].copy_from_slice(b"/data/quil");
+ other.len=10;
+ assert!(confined(&other,b"@/system/choke/rules").is_none());
+ assert!(confined(&other,b"@/system/app-permissions.cfg").is_none());
+}

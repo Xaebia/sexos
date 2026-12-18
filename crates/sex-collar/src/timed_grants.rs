@@ -19,6 +19,56 @@ pub const TIMED_GRANTS_MAX_BYTES: usize = 4096;
 pub const MAX_KEYHOLDER_GRANTS: usize = 32;
 pub const MAX_KEYHOLDER_GRANT_TTL_SECS: u64 = 86_400; // 24 hours max per timed elevation
 
+pub const OP_KEYHOLDER_GRANT: u64 = 0xCE;
+pub const OP_KEYHOLDER_EXTEND: u64 = 0xCD;
+pub const OP_KEYHOLDER_REVOKE: u64 = 0xC2;
+
+pub fn pack_target_word(target: &str) -> u64 {
+    let mut b = [0u8; 8];
+    let n = target.len().min(8);
+    b[..n].copy_from_slice(&target.as_bytes()[..n]);
+    u64::from_le_bytes(b)
+}
+
+pub fn unpack_target_word<'a>(word: u64, buf: &'a mut [u8; 8]) -> &'a str {
+    let bytes = word.to_le_bytes();
+    let n = bytes.iter().position(|&c| c == 0).unwrap_or(8);
+    buf[..n].copy_from_slice(&bytes[..n]);
+    core::str::from_utf8(&buf[..n]).unwrap_or("")
+}
+
+pub const fn encode_pdx_ok(val: u64) -> u64 {
+    val & !(1u64 << 63)
+}
+
+pub const fn encode_pdx_err(err: TimedGrantError) -> u64 {
+    (1u64 << 63) | (err as u64)
+}
+
+pub const fn decode_pdx_ok(word: u64) -> Option<u64> {
+    if (word >> 63) == 0 {
+        Some(word)
+    } else {
+        None
+    }
+}
+
+pub const fn collar_pdx_caller_allowed(caller_pd: u32, is_trusted_settings: bool) -> bool {
+    caller_pd == 3 || (caller_pd != 0 && is_trusted_settings)
+}
+
+pub fn format_diary_line(rec: &DiaryRecord) -> String {
+    format!(
+        "at={} {} {} target={} until={} actor={}",
+        rec.at,
+        rec.effect.as_str(),
+        rec.right.as_str(),
+        rec.target,
+        rec.expires_at,
+        rec.actor
+    )
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TimedGrantError {
     PermissionDenied,

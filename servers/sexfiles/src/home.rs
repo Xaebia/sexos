@@ -10,9 +10,11 @@
 //! flush commits that one too, so a power cut leaves both whole. Locking writes it out,
 //! forgets the key, and ends every grant into `/home`.
 //!
-//! The key lives in Files' memory while home is unlocked, as the plaintext it serves does:
-//! Files is the storage server that already sees every file, and the kernel never holds
-//! either.
+//! The key lives in Files' memory (sealed inside `Shibari` `VolumeVault`) while home is
+//! unlocked, as the plaintext it serves does: Files is the storage server that already sees
+//! every file, and the kernel never holds either. Unencrypted `/store` volumes coexist
+//! seamlessly with `/.home.sexcrypt` and full-volume encryption via
+//! `sexfs::crypt::{mount_store_coexist, migrate_unencrypted_to_encrypted}`.
 use crate::fs_service::Disk as FsDisk;
 use alloc::vec;
 use leeloo_keychain::volume_vault::VolumeVault;

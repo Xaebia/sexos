@@ -7,6 +7,7 @@ edition = "2021"
 [dependencies]
 spin = "0.9.8"
 sex-pdx = { path = "../../crates/sex-pdx" }
+sex-collar = { path = "../../crates/sex-collar" }
 sex-config = { path = "../../crates/sex-config", features = ["password", "accounts", "trousseau", "keychain"] }
 sexfs = { path = "../../crates/sexfs", features = ["repair", "crypt"] }
 sex-organize = { path = "../../crates/sex-organize" }

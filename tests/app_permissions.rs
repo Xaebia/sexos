@@ -128,6 +128,9 @@ fn upgraded_machine_and_caller_auth_rules_never_block_spindle_tether() {
     assert!(is_security_file_writer(b"settings"));
     assert!(!is_security_file_writer(b"quil"));
     assert!(!is_security_file_writer(b"web"));
+    assert_eq!(program_name_from_root(b"/data/streamtube"), Some(b"streamtube".as_slice()));
+    assert_eq!(program_name_from_root(b"/bin/spindle"), Some(b"spindle".as_slice()));
+    assert_eq!(program_name_from_root(b"/tmp/evil"), None);
 
     let (a0, a1, a2) = encode_policy_bind(42, true, b"streamtube");
     let decoded = decode_policy_bind(a0, a1, a2).unwrap();

@@ -18,13 +18,31 @@ use sex_collar::{DiaryRecord, Right, Rule, TimedGrantError, TimedGrantStore};
 use sex_net::firewall::{is_protected_recovery_program, Firewall};
 
 pub const GRANT_TARGETS: [&str; 6] = [
-    "kaleidoscope",
+    "browser",
     "cabaret",
     "splicy",
-    "streamtube",
+    "stream",
     "broot",
     "spindle",
 ];
+
+pub const HOME_STATE_UNLOCKED: u32 = 2;
+
+/// Pure Keyholder authorization check (Rule 3):
+/// When `password_set == true`, Keyholder elevation MUST NEVER succeed while `/home`
+/// is not unlocked (`home_state != HOME_STATE_UNLOCKED`) unless the user has explicitly
+/// verified their lock password/passkey (`keyholder_verified`).
+pub const fn caller_is_keyholder_allowed(
+    password_set: bool,
+    account_exists: bool,
+    home_state: u32,
+    keyholder_verified: bool,
+) -> bool {
+    if !password_set {
+        return true;
+    }
+    account_exists && (home_state == HOME_STATE_UNLOCKED || keyholder_verified)
+}
 
 pub const GRANT_RIGHTS: [(Right, &[u8]); 5] = [
     (Right::Network, b"network"),
@@ -75,6 +93,10 @@ pub struct SecurityState {
     pub note_bad: bool,
     pub loaded: bool,
     pub now_secs: u64,
+    pub keyholder_verified: bool,
+    pub pass_focused: bool,
+    pub pass_buf: [u8; 64],
+    pub pass_len: usize,
 }
 
 impl SecurityState {
@@ -95,7 +117,43 @@ impl SecurityState {
             note_bad: false,
             loaded: false,
             now_secs: 0,
+            keyholder_verified: false,
+            pass_focused: false,
+            pass_buf: [0; 64],
+            pass_len: 0,
         }
+    }
+
+    pub fn type_pass_char(&mut self, c: u8) {
+        if self.pass_len < self.pass_buf.len() && (0x20..=0x7E).contains(&c) {
+            self.pass_buf[self.pass_len] = c;
+            self.pass_len += 1;
+        }
+    }
+
+    pub fn backspace_pass(&mut self) {
+        if self.pass_len > 0 {
+            self.pass_len -= 1;
+            unsafe { core::ptr::write_volatile(&mut self.pass_buf[self.pass_len], 0) };
+        }
+    }
+
+    pub fn wipe_pass(&mut self) {
+        for b in self.pass_buf.iter_mut() {
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        self.pass_len = 0;
+        self.pass_focused = false;
+    }
+
+    pub fn selected_grant_args(&self) -> (u64, u64, u64) {
+        let target = GRANT_TARGETS[self.grant_target_idx % GRANT_TARGETS.len()];
+        let (right, _) = GRANT_RIGHTS[self.grant_right_idx % GRANT_RIGHTS.len()];
+        let (dur, _) = GRANT_DURATIONS[self.grant_dur_idx % GRANT_DURATIONS.len()];
+        let a0 = (right.to_u8() as u64) | (dur << 8);
+        let a1 = 1u64 | (1u64 << 32);
+        let a2 = sex_collar::pack_target_word(target);
+        (a0, a1, a2)
     }
 
     /// Loads Collar grants, rules, audit diary tail, and Choke firewall rules.
@@ -295,16 +353,7 @@ impl SecurityState {
     }
 
     pub fn push_diary_record(&mut self, rec: &DiaryRecord) {
-        let line = format!(
-            "at={} {} {} target={} until={} actor={}",
-            rec.at,
-            rec.effect.as_str(),
-            rec.right.as_str(),
-            rec.target,
-            rec.expires_at,
-            rec.actor
-        );
-        self.diary_lines.push(line);
+        self.diary_lines.push(sex_collar::format_diary_line(rec));
         if self.diary_lines.len() > DIARY_KEEP_LINES {
             let drop_n = self.diary_lines.len() - DIARY_KEEP_LINES;
             self.diary_lines.drain(..drop_n);
@@ -365,6 +414,19 @@ mod tests {
         let id2 = sec.grants.grants[1].id;
         assert!(sec.revoke_grant(true, id2, 1310));
         assert!(sec.grants.grants[1].revoked);
+
+        // Keyholder session verification: password_set=true never authorizes while home != UNLOCKED unless verified.
+        assert!(caller_is_keyholder_allowed(false, false, 0, false));
+        assert!(!caller_is_keyholder_allowed(true, true, 0, false));
+        assert!(!caller_is_keyholder_allowed(true, true, 1, false));
+        assert!(caller_is_keyholder_allowed(true, true, HOME_STATE_UNLOCKED, false));
+        assert!(caller_is_keyholder_allowed(true, true, 0, true));
+        assert!(!caller_is_keyholder_allowed(true, false, HOME_STATE_UNLOCKED, true));
+
+        // Selected PDX args pack losslessly into 8 bytes for all GRANT_TARGETS.
+        let (_a0, _a1, a2) = sec.selected_grant_args();
+        let mut tbuf = [0u8; 8];
+        assert_eq!(sex_collar::unpack_target_word(a2, &mut tbuf), GRANT_TARGETS[0]);
     }
 
     #[test]

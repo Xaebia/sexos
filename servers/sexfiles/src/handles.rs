@@ -159,6 +159,24 @@ fn answer(index: usize, binding: Option<&Binding>, r: w::Request, region: &mut [
     }
     let mut plain = r;
     plain.kind = kind;
+    let mutating = changes(kind, flags)
+        || (kind == w::OPEN
+            && (flags & (w::open::WRITE | w::open::MODIFY | w::open::CREATE | w::open::TRUNC)) != 0);
+    if mutating && place.vol == Vol::System {
+        let is_prog = binding.is_some();
+        let is_settings = binding.is_some_and(|b| {
+            b.system
+                && super::program_name_from_root(&b.root[..b.len])
+                    .is_some_and(sex_pdx::app_permissions::is_security_file_writer)
+        });
+        if !super::may_mutate_security_path(is_prog, is_settings, &place.path)
+            || to
+                .as_ref()
+                .is_some_and(|t| !super::may_mutate_security_path(is_prog, is_settings, &t.path))
+        {
+            return Err(w::DENIED);
+        }
+    }
     let data = &mut region[w::PATH_BYTES..w::CACHE_AT];
     let mut fs = fs;
     // REMOVE of only a file or only a folder: looked at and removed in this one request.
@@ -168,6 +186,14 @@ fn answer(index: usize, binding: Option<&Binding>, r: w::Request, region: &mut [
         match (word(data, 0) != 0, r.offset == w::open::DIR) { (true, false) => return Err(w::IS_DIR), (false, true) => return Err(w::NOT_DIR), _ => {} }
     }
     let value = on_volume(fs, plain, &place, to.as_ref(), data)?;
+    if place.vol == Vol::System && changes(kind, flags) {
+        let written_path = to.as_ref().map_or(&place.path, |t| &t.path);
+        if written_path.as_slice() == b"/system/choke/rules" {
+            crate::program_store::push_choke_firewall();
+        } else if written_path.as_slice() == sex_pdx::app_permissions::CONFIG_PATH {
+            super::push_all_bound_net_policies();
+        }
+    }
     if kind != w::OPEN { return Ok(value); }
     let node = Node { vol: place.vol, id: word(data, 3), dir: word(data, 0) != 0, rights: wanted, path: place.path };
     table(index).insert(node).ok_or(w::TOO_MANY)

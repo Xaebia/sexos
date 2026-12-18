@@ -88,30 +88,51 @@ fn save_app_perms(window: &mut Window, m: &mut Model, gui: &GuiState, notice: &s
 }
 
 fn caller_is_keyholder(gui: &GuiState) -> bool {
-    !gui.account.password_set || (gui.account.exists && gui.account.home_state != 1)
+    security::caller_is_keyholder_allowed(
+        gui.account.password_set,
+        gui.account.exists,
+        gui.account.home_state,
+        gui.security.keyholder_verified,
+    )
 }
 
-fn save_security_grants(window: &mut Window, m: &mut Model, gui: &GuiState, notice: &str) {
-    let grants_str = gui.security.grants.encode();
-    let g_ok = sex_app::files::write(
-        window,
-        sex_collar::TIMED_GRANTS_PATH_AT.as_bytes(),
-        grants_str.as_bytes(),
-    )
-    .is_ok();
-    let diary_str = gui.security.encode_diary();
-    if !diary_str.is_empty() {
-        let _ = sex_app::files::write(
-            window,
-            sex_collar::DIARY_PATH_AT.as_bytes(),
-            diary_str.as_bytes(),
-        );
+fn send_collar_pdx(op: u64, a0: u64, a1: u64, a2: u64) -> Option<u64> {
+    match sex_pdx::pdx_call_wait(sex_pdx::SLOT_STORAGE, op, a0, a1, a2) {
+        (0, word) => sex_collar::decode_pdx_ok(word),
+        _ => None,
     }
-    if g_ok {
-        m.say(notice);
-    } else {
-        m.say("Could not save Keyholder timed grants.");
+}
+
+fn verify_keyholder_password(window: &mut Window, m: &mut Model, gui: &mut GuiState) {
+    let n = gui.security.pass_len;
+    if n == 0 {
+        gui.security.note = b"Enter lock password to authorize Keyholder.";
+        gui.security.note_bad = true;
+        m.say("Enter lock password first.");
+        return;
     }
+    let mut tmp = [0u8; 64];
+    tmp[..n].copy_from_slice(&gui.security.pass_buf[..n]);
+    gui.security.wipe_pass();
+    let res = settings::password(sex_config::secret::CHECK, &tmp[..n]);
+    for b in tmp.iter_mut() {
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    match res {
+        Ok(sex_config::secret::OK) | Ok(sex_config::secret::NO_PASSWORD) => {
+            gui.security.keyholder_verified = true;
+            gui.security.note = b"Keyholder session verified.";
+            gui.security.note_bad = false;
+            m.say("Keyholder verified.");
+        }
+        _ => {
+            gui.security.keyholder_verified = false;
+            gui.security.note = b"Incorrect lock password.";
+            gui.security.note_bad = true;
+            m.say("Keyholder password verification failed.");
+        }
+    }
+    let _ = window;
 }
 
 fn save_choke_rules(window: &mut Window, m: &mut Model, gui: &GuiState, notice: &str) {
@@ -142,7 +163,16 @@ fn load_security(window: &mut Window, m: &mut Model, gui: &mut GuiState) {
         .and_then(|n| core::str::from_utf8(&cbuf[..n]).ok());
     let now_s = sex_pdx::get_ticks() / 1000;
     if gui.security.load(grants_s, rules_s, diary_s, choke_s, now_s) {
-        save_security_grants(window, m, gui, "Auto-revoked expired Keyholder grants.");
+        // Trigger authoritative Collar PDX sweep & reload read-only view.
+        let _ = send_collar_pdx(sex_collar::OP_KEYHOLDER_REVOKE, 0, 0, 0);
+        if let Ok(n) = sex_app::files::read(window, sex_collar::TIMED_GRANTS_PATH_AT.as_bytes(), &mut gbuf) {
+            if let Ok(s) = core::str::from_utf8(&gbuf[..n]) {
+                let _ = gui.security.load(Some(s), rules_s, diary_s, choke_s, now_s);
+            }
+        }
+        m.say("Auto-revoked expired Keyholder grants.");
+    } else {
+        let _ = m;
     }
 }
 
@@ -566,6 +596,10 @@ fn refresh_home_state(window: &mut Window, gui: &mut GuiState) {
             gui.account.home_loaded = true;
             gui.account.home_state = st;
             gui.account.home_note_bad = false;
+            if st == 1 {
+                gui.security.keyholder_verified = false;
+                gui.security.wipe_pass();
+            }
         }
         Err(e) => {
             gui.account.home_loaded = false;
@@ -2051,7 +2085,9 @@ pub extern "C" fn _start() -> ! {
             } else if gui.view == SidebarView::Privacy && gui.security.loaded {
                 let now_s = sex_pdx::get_ticks() / 1000;
                 if gui.security.sweep_expired(now_s) {
-                    save_security_grants(&mut window, &mut m, gui, "Auto-revoked expired Keyholder grant.");
+                    let _ = send_collar_pdx(sex_collar::OP_KEYHOLDER_REVOKE, 0, 0, 0);
+                    load_security(&mut window, &mut m, gui);
+                    m.say("Auto-revoked expired Keyholder grant.");
                 }
                 show(&mut window, &m, gui);
             }
@@ -2146,6 +2182,9 @@ pub extern "C" fn _start() -> ! {
                         }
                         if !matches!(act, UiAction::KeychainFocus(_) | UiAction::KeychainKind | UiAction::KeychainAdd | UiAction::KeychainGenerate | UiAction::KeychainGenMode | UiAction::KeychainEdit(_) | UiAction::KeychainCancelEdit) {
                             gui.keychain.focus = None;
+                        }
+                        if !matches!(act, UiAction::KeyholderPassFocus | UiAction::KeyholderPassVerify) {
+                            gui.security.pass_focused = false;
                         }
                         if !matches!(act, UiAction::FocusSearch | UiAction::ClearSearch) {
                             gui.search_focused = false;
@@ -2571,30 +2610,61 @@ pub extern "C" fn _start() -> ! {
                             UiAction::KeyholderDurationCycle => {
                                 gui.security.grant_dur_idx = (gui.security.grant_dur_idx + 1) % security::GRANT_DURATIONS.len();
                             }
+                            UiAction::KeyholderPassFocus => {
+                                gui.security.pass_focused = true;
+                                m.say("Type lock password and click Verify Keyholder.");
+                            }
+                            UiAction::KeyholderPassVerify => {
+                                verify_keyholder_password(&mut window, &mut m, gui);
+                            }
                             UiAction::KeyholderGrantIssue => {
-                                let now_s = sex_pdx::get_ticks() / 1000;
-                                let kh = caller_is_keyholder(gui);
-                                if gui.security.issue_timed_grant(kh, now_s) {
-                                    save_security_grants(&mut window, &mut m, gui, "Issued timed Keyholder elevation grant.");
+                                if !caller_is_keyholder(gui) {
+                                    gui.security.note = b"Verify lock password or unlock /home to authorize Keyholder.";
+                                    gui.security.note_bad = true;
+                                    m.say("Keyholder authentication required.");
                                 } else {
-                                    m.say("Keyholder elevation grant refused.");
+                                    let (a0, a1, a2) = gui.security.selected_grant_args();
+                                    if send_collar_pdx(sex_collar::OP_KEYHOLDER_GRANT, a0, a1, a2).is_some() {
+                                        load_security(&mut window, &mut m, gui);
+                                        gui.security.note = b"Issued timed Keyholder elevation grant over PDX.";
+                                        gui.security.note_bad = false;
+                                        m.say("Issued timed Keyholder elevation grant.");
+                                    } else {
+                                        gui.security.note = b"Collar refused timed grant.";
+                                        gui.security.note_bad = true;
+                                        m.say("Keyholder elevation grant refused.");
+                                    }
                                 }
                             }
                             UiAction::KeyholderGrantExtend(id) => {
-                                let now_s = sex_pdx::get_ticks() / 1000;
-                                let kh = caller_is_keyholder(gui);
-                                if gui.security.extend_grant(kh, id, 300, now_s) {
-                                    save_security_grants(&mut window, &mut m, gui, "Extended Keyholder grant (+5m).");
+                                if !caller_is_keyholder(gui) {
+                                    gui.security.note = b"Verify lock password or unlock /home to authorize Keyholder.";
+                                    gui.security.note_bad = true;
+                                    m.say("Keyholder authentication required.");
+                                } else if send_collar_pdx(sex_collar::OP_KEYHOLDER_EXTEND, id, 300, 0).is_some() {
+                                    load_security(&mut window, &mut m, gui);
+                                    gui.security.note = b"Extended Keyholder timed grant (+5m).";
+                                    gui.security.note_bad = false;
+                                    m.say("Extended Keyholder grant (+5m).");
                                 } else {
+                                    gui.security.note = b"Could not extend Keyholder grant.";
+                                    gui.security.note_bad = true;
                                     m.say("Could not extend Keyholder grant.");
                                 }
                             }
                             UiAction::KeyholderGrantRevoke(id) => {
-                                let now_s = sex_pdx::get_ticks() / 1000;
-                                let kh = caller_is_keyholder(gui);
-                                if gui.security.revoke_grant(kh, id, now_s) {
-                                    save_security_grants(&mut window, &mut m, gui, "Revoked Keyholder timed grant.");
+                                if !caller_is_keyholder(gui) {
+                                    gui.security.note = b"Verify lock password or unlock /home to authorize Keyholder.";
+                                    gui.security.note_bad = true;
+                                    m.say("Keyholder authentication required.");
+                                } else if send_collar_pdx(sex_collar::OP_KEYHOLDER_REVOKE, 0, id, 0).is_some() {
+                                    load_security(&mut window, &mut m, gui);
+                                    gui.security.note = b"Revoked Keyholder timed grant.";
+                                    gui.security.note_bad = false;
+                                    m.say("Revoked Keyholder timed grant.");
                                 } else {
+                                    gui.security.note = b"Could not revoke Keyholder grant.";
+                                    gui.security.note_bad = true;
                                     m.say("Could not revoke Keyholder grant.");
                                 }
                             }
@@ -2646,6 +2716,20 @@ pub extern "C" fn _start() -> ! {
             }
             Event::Key(key) => {
                 sex_pdx::serial_record!("[settings.key] code={} page={} row={}", key.code, m.page, m.row);
+                if gui.view == SidebarView::Privacy && gui.security.pass_focused {
+                    match key.code {
+                        ESC => gui.security.wipe_pass(),
+                        BACKSPACE => gui.security.backspace_pass(),
+                        ENTER => verify_keyholder_password(&mut window, &mut m, gui),
+                        _ => {
+                            if let Some(c) = sex_app::typed(key) {
+                                gui.security.type_pass_char(c);
+                            }
+                        }
+                    }
+                    show(&mut window, &m, gui);
+                    continue;
+                }
                 if gui.view == SidebarView::Wifi && gui.wifi.focus != candy_gui::WifiFieldFocus::None {
                     match key.code {
                         ESC => gui.wifi.focus = candy_gui::WifiFieldFocus::None,

@@ -415,6 +415,11 @@ impl Service {
     }
     /// A program that ended holds nothing here.
     pub fn retire(&mut self, who: Identity, mut engine: Option<&mut Engine<'static>>) {
+        if let Some(k) = program_index(who.pd).filter(|&k| self.bound[k] == who.task || who.task == 0) {
+            self.bound[k] = 0;
+            self.program_names[k] = ([0; ap::MAX_NAME_LEN], 0);
+            self.net_permitted[k] = false;
+        }
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.owner.is_some_and(|(o, _)| o == who) { slot.free(i, engine.as_deref_mut()); }
         }

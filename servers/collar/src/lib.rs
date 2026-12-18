@@ -45,15 +45,16 @@ pub use live_enforcer::{
 pub use protocol::{
     decode_reply, encode_reply, ConsentCard, ConsentDecision, ConsentRequestId, ConsentStatus,
     DenyReason, ReplyStatus, OP_COLLAR_CHECK, OP_COLLAR_CONSENT_DECIDE, OP_COLLAR_CONSENT_POLL,
-    OP_COLLAR_DIARY_COUNT, OP_COLLAR_EXTEND, OP_COLLAR_KEYHOLDER_GRANT, OP_COLLAR_RELOAD_RULES,
-    OP_COLLAR_REQUEST, OP_COLLAR_REVOKE, OP_COLLAR_SESSION_LOCK, OP_COLLAR_SESSION_UNLOCK,
+    OP_COLLAR_DIARY_COUNT, OP_COLLAR_EXTEND, OP_COLLAR_KEYHOLDER_GRANT, OP_COLLAR_REGISTER_TATAMI,
+    OP_COLLAR_RELOAD_RULES, OP_COLLAR_REQUEST, OP_COLLAR_REVOKE, OP_COLLAR_SESSION_LOCK,
+    OP_COLLAR_SESSION_UNLOCK,
 };
 pub use schedule::{
     GrantGuard, GuardDenial, TimeWindow, DEFAULT_MAX_GRANTS_PER_WINDOW, DEFAULT_RATE_WINDOW_SECS,
     MAX_TRACKED_PDS, MINUTES_PER_DAY, SECS_PER_DAY,
 };
 pub use service::{
-    ActiveGrant, CollarService, DiarySink, DiaryWriteError, MemoryDiary, ReloadReceipt,
-    CONSENT_PROMPT_TTL_SECS, MAX_ACTIVE_GRANTS, MAX_GRANT_TTL_SECS, MAX_PENDING_CONSENTS,
-    SILK_SHELL_PD,
+    authorize_keyholder_approver, is_tatami_or_shell_caller, ActiveGrant, CollarService,
+    DiarySink, DiaryWriteError, MemoryDiary, ReloadReceipt, CONSENT_PROMPT_TTL_SECS,
+    MAX_ACTIVE_GRANTS, MAX_GRANT_TTL_SECS, MAX_PENDING_CONSENTS, SILK_SHELL_PD,
 };

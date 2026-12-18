@@ -1333,6 +1333,8 @@ pub enum UiAction {
     KeyholderGrantIssue,
     KeyholderGrantExtend(u64),
     KeyholderGrantRevoke(u64),
+    KeyholderPassFocus,
+    KeyholderPassVerify,
     /// Choke per-app firewall rules editor controls.
     ChokeAppCycle,
     ChokeActionToggle,
@@ -2701,10 +2703,17 @@ fn render_keyholder_grants_card(
     cw: i32,
 ) -> i32 {
     let show_n = gui.security.grants.grants.len().min(8);
+    let need_verify = !security::caller_is_keyholder_allowed(
+        gui.account.password_set,
+        gui.account.exists,
+        gui.account.home_state,
+        gui.security.keyholder_verified,
+    );
+    let verify_h = if need_verify { 34 } else { 0 };
     let note_h = if gui.security.note.is_empty() { 0 } else { 22 };
     let diary_h = if gui.security.diary_lines.is_empty() { 0 } else { 22 };
     let list_h = if show_n == 0 { 28 } else { show_n as i32 * 36 };
-    let card_h = 98 + note_h + list_h + diary_h;
+    let card_h = 98 + verify_h + note_h + list_h + diary_h;
     draw_noir_card(buf, w, h, x, y, cw, card_h, 10, pal);
     draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 28, 13, b"Keyholder Timed Grants (Collar)", pal.text);
     draw_sans_sm(
@@ -2739,6 +2748,29 @@ fn render_keyholder_grants_card(
     gui.push_hit(gx, bar_y, 108, 24, UiAction::KeyholderGrantIssue);
 
     let mut row_y = y + 86;
+    if need_verify {
+        let box_w = cw - 168;
+        let border = if gui.security.pass_focused { pal.accent } else { pal.hairline };
+        draw_noir_well(buf, w, h, x + 14, row_y, box_w, 26, 6, border, pal);
+        let dots = [b'*'; 64];
+        let show = gui.security.pass_len.min(dots.len());
+        let label: &[u8] = if show > 0 {
+            &dots[..show]
+        } else if gui.security.pass_focused {
+            b"Type lock password..."
+        } else {
+            b"Verify lock password for Keyholder"
+        };
+        let col = if show > 0 { pal.text } else { pal.text_dim };
+        draw_sans_sm(buf, w, h, g, x + 22, row_y + 6, box_w - 16, label, col);
+        gui.push_hit(x + 14, row_y, box_w, 26, UiAction::KeyholderPassFocus);
+
+        let vx = x + cw - 144;
+        draw_candy_button(buf, w, h, vx, row_y, 130, 26, 6, ButtonStyle::Active, gui.btn_state(UiAction::KeyholderPassVerify), pal);
+        draw_sans_sm(buf, w, h, g, vx + 14, row_y + 6, 106, b"Verify Keyholder", pal.text);
+        gui.push_hit(vx, row_y, 130, 26, UiAction::KeyholderPassVerify);
+        row_y += verify_h;
+    }
     if !gui.security.note.is_empty() {
         let col = if gui.security.note_bad { pal.danger } else { pal.mint };
         draw_sans_sm(buf, w, h, g, x + 14, row_y, cw - 28, gui.security.note, col);
