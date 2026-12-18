@@ -1837,8 +1837,7 @@
   // The browser runs ICE, DTLS-SRTP, RTP and the codecs (sex-rtc); the page holds the
   // objects and their state, and hears what happens as `rtc\tID\t...` dispatches.
   // A remote track's pictures are the live source `rtc:ID:N`, which a <video> shows.
-  // Data channels need SCTP, which is not here yet: createDataChannel gives a channel
-  // that stays 'connecting'.
+  // Data channels are backed by sex-rtc SCTP (included in the next offer/answer).
   const peers = new Map();
   function rtcCall(...a) {
     const r = H(OP.RTC, ...a.map(x => x === undefined || x === null ? '' : String(x)));
@@ -2194,7 +2193,6 @@
       const res = rtcCall('createdc', this._id, lbl, o.ordered === false ? '0' : '1', o.maxRetransmits ?? '', o.maxPacketLifeTime ?? '', o.protocol || '', o.negotiated ? '1' : '0', o.id ?? '');
       const dc = new RTCDataChannel(lbl, Object.assign({}, o, { id: res.id }), this, res.dc);
       this._dcs.set(res.dc, dc);
-      this._needed();
       return dc;
     }
     restartIce() { if (!this._closed) { rtcCall('restart', this._id); this._needed(); } }

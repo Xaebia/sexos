@@ -371,9 +371,7 @@ impl Peer {
     /// Whether a new offer would differ from what was last agreed.
     pub fn negotiation_needed(&self) -> bool {
         if self.closed || self.signaling != Signaling::Stable { return false; }
-        let media_needed = self.transceivers.iter().any(|t| if t.stopped { t.negotiated.is_some() } else { t.mid.is_none() || t.mline.is_none() || t.negotiated != Some(t.direction) });
-        let dc_needed = self.has_data_channels() && !self.sctp_negotiated;
-        media_needed || dc_needed
+        self.transceivers.iter().any(|t| if t.stopped { t.negotiated.is_some() } else { t.mid.is_none() || t.mline.is_none() || t.negotiated != Some(t.direction) })
     }
 
     pub fn has_data_channels(&self) -> bool {
