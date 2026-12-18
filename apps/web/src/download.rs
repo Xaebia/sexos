@@ -45,24 +45,17 @@ fn shown(content_type: &str) -> bool {
 
 /// Whether an answer with these headers is a download.
 pub fn is_download(head: &sex_fetch::Head) -> bool {
-    head.status < 300 && (head.get("content-disposition").is_some_and(|d| d.trim().to_ascii_lowercase().starts_with("attachment")) || !shown(head.get("content-type").unwrap_or("")))
+    head.status < 300 && (head.is_attachment() || !shown(head.get("content-type").unwrap_or("")))
 }
 
-/// A safe file name for the download: the header's `filename`, else the address's
-/// last part, else `download`.
+/// A safe file name for the download: the header's `filename*=` / `filename=`, else the
+/// address's last part, else `download`. Blocks `..`, slashes, control chars, and reserved names.
 pub fn file_name(head: &sex_fetch::Head, url: &str) -> String {
-    let from_header = head.get("content-disposition").and_then(|d| {
-        d.split(';').filter_map(|p| p.trim().strip_prefix("filename=")).next().map(|f| String::from(f.trim().trim_matches('"')))
-    });
-    let from_url = || {
+    let raw = head.content_disposition_filename().unwrap_or_else(|| {
         let path = sex_html::url::fragment(url).0.split('?').next().unwrap_or("");
-        path.rsplit('/').next().map(String::from)
-    };
-    let raw = from_header.or_else(from_url).unwrap_or_default();
-    let mut name: String = raw.chars().map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '\t') { '_' } else { c }).collect();
-    name = String::from(name.trim_start_matches('.').trim());
-    if name.is_empty() { name = String::from("download"); }
-    name.chars().take(120).collect()
+        String::from(path.rsplit('/').next().unwrap_or(""))
+    });
+    sex_web::downloads::sanitize_filename(&raw)
 }
 
 use sex_web::sex_html;
@@ -247,7 +240,13 @@ impl Browser {
             let range = resume.as_ref().and_then(|r| part_offset(&mut self.window, r).map(|n| alloc::format!("bytes={n}-")));
             if resume.is_some() && range.is_none() { self.drop_resume(url); resume = None; }
             let headers_owned: Vec<(String, String)> = match (&resume, &range) {
-                (Some(r), Some(range)) => vec![(String::from("Range"), range.clone()), (String::from("If-Range"), r.etag.clone())],
+                (Some(r), Some(range)) => {
+                    let mut h = vec![(String::from("Range"), range.clone())];
+                    if !r.etag.is_empty() {
+                        h.push((String::from("If-Range"), r.etag.clone()));
+                    }
+                    h
+                }
                 _ => Vec::new(),
             };
             let headers: Vec<(&str, &str)> = headers_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -418,15 +417,28 @@ impl Browser {
         }
         let start = resume.as_ref().and_then(|_| files::size(&mut self.window, part.as_bytes()).ok()).unwrap_or(0);
         let resumable = if self.jarbox == super::profile::Jarbox::Private { None }
-            else { resume.or_else(|| download_resume::eligible(head, url, &path)) };
-        web_record!("[web.download.start] path={} url={} offset={}", path, url, start);
+            else { resume.clone().or_else(|| download_resume::eligible(head, url, &path)) };
+        let initial_total = resumable.as_ref().map(|r| r.total)
+            .or_else(|| head.get("content-length").and_then(|s| s.trim().parse::<u64>().ok()));
+        let began_ms = sex_pdx::get_ticks();
+        let queue_id = self.download_queue.start(url, name, initial_total, None, began_ms);
+        if start > 0 {
+            let _ = self.download_queue.apply_server_response(
+                queue_id,
+                head.status,
+                head.get("content-length").and_then(|s| s.trim().parse::<u64>().ok()),
+                head.if_range_validator().is_some(),
+            );
+            let _ = self.download_queue.on_chunk(queue_id, &vec![0u8; 0], began_ms);
+        }
+        web_record!("[web.download.start] id={} path={} url={} offset={}", queue_id, path, url, start);
         let mut cancelled = false;
         let mut interrupted = false;
         let mut written = start;
         let result = (|| -> Result<(u64, u64), &'static [u8]> {
         let began = sex_pdx::get_ticks();
         let mut transfer = Transfer::from_offset(DOWNLOAD_MAX as u64, start).ok_or(b"Download exceeds its size limit." as &'static [u8])?;
-        let mut total: Option<u64> = None;
+        let mut total: Option<u64> = initial_total;
         let mut chunk: Vec<u8> = Vec::new();
         let mut shown_at = 0u64;
         let mut streamed = false;
@@ -434,6 +446,7 @@ impl Browser {
             match self.download_control() {
                 Control::Cancel => {
                     ex.cancel(&mut self.window, &mut self.http_mux);
+                    let _ = self.download_queue.cancel(queue_id);
                     cancelled = true;
                     return Err(b"Download cancelled.");
                 }
@@ -444,7 +457,12 @@ impl Browser {
                 }
                 Control::TogglePause => {
                     let paused = transfer.toggle();
-                    if !paused { ex.resume_after_pause(); }
+                    if paused {
+                        let _ = self.download_queue.pause(queue_id);
+                    } else {
+                        let _ = self.download_queue.resume(queue_id, sex_pdx::get_ticks());
+                        ex.resume_after_pause();
+                    }
                     self.download_status = Some(if paused {
                         alloc::format!("Paused at {} KB  {}  ·  Ctrl+Shift+J resumes  ·  Esc cancels", transfer.written() >> 10, name)
                     } else {
@@ -466,6 +484,7 @@ impl Browser {
                         ex.cancel(&mut self.window, &mut self.http_mux);
                         return Err(b"Files is full: the download stopped.");
                     }
+                    let _ = self.download_queue.on_chunk(queue_id, &chunk, sex_pdx::get_ticks());
                     transfer.committed(chunk.len());
                     written = transfer.written();
                     chunk.clear();
@@ -488,6 +507,7 @@ impl Browser {
             if files::write_at(&mut self.window, part.as_bytes(), offset, &r.body).map_or(true, |n| n < r.body.len()) {
                 return Err(b"Files is full: the download stopped.");
             }
+            let _ = self.download_queue.on_chunk(queue_id, &r.body, sex_pdx::get_ticks());
             transfer.committed(r.body.len());
         }
         if total.is_some_and(|expected| transfer.written() != expected) {
@@ -523,6 +543,7 @@ impl Browser {
         if let Some(ticket) = &ticket { let _ = files::remove(&mut self.window, ticket.as_bytes()); }
         match result {
             Ok((wrote, _)) => {
+                let _ = self.download_queue.finish(queue_id);
                 if resumable.is_some() {
                     self.download_resumes.retain(|r| r.url != url);
                     let _ = self.keep_resumes();
@@ -535,6 +556,10 @@ impl Browser {
                 Ok(())
             }
             Err(why) => {
+                if !cancelled {
+                    let msg = core::str::from_utf8(why).unwrap_or("Download stopped");
+                    let _ = self.download_queue.fail(queue_id, sex_web::downloads::DownloadError::Network(String::from(msg)));
+                }
                 let kept = !cancelled && interrupted && written > 0 && resumable.as_ref().is_some_and(|r| written < r.total)
                     && files::sync(&mut self.window).is_ok() && {
                         self.download_resumes.retain(|r| r.url != url);
@@ -596,15 +621,65 @@ impl Browser {
         alloc::format!("{DIR}/{stem}-{}{ext}", sex_pdx::get_ticks())
     }
 
-    /// The `about:downloads` page: this run's downloads, then what else is in the folder.
+    pub(super) fn cancel_download(&mut self, id: u64) {
+        if let Some(item) = self.download_queue.get(id).cloned() {
+            if self.download_queue.cancel(id) {
+                self.drop_resume(&item.url);
+                web_record!("[web.download.queue.cancelled] id={} file={}", id, item.filename);
+            }
+        }
+        self.open("about:downloads", false);
+    }
+
+    pub(super) fn retry_download(&mut self, id: u64) {
+        let Some(item) = self.download_queue.get(id).cloned() else { return };
+        let url = item.url.clone();
+        if self.download_queue.retry(id, sex_pdx::get_ticks()).is_ok() {
+            web_record!("[web.download.queue.retry] id={} file={}", id, item.filename);
+            self.open(&url, false);
+        } else {
+            self.open("about:downloads", false);
+        }
+    }
+
+    /// The `about:downloads` page: live queue, this run's downloads, then what else is in the folder.
     pub(super) fn downloads_page(&mut self) -> String {
-        web_record!("[web.download.panel] done={} failed={}", self.downloads.len(), self.download_failures.len());
+        web_record!("[web.download.panel] done={} failed={} queue={}", self.downloads.len(), self.download_failures.len(), self.download_queue.list().len());
         let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
         let mut html = String::from("<title>Downloads</title><body style='margin:24px;font-size:15px'><h2>Downloads</h2>");
         if self.jarbox == super::profile::Jarbox::Private {
             html.push_str("<p>Ctrl+Alt+J clears private history in this window; normal saved history and downloaded files stay.</p>");
         } else {
             html.push_str("<p>Ctrl+Alt+J clears this history; downloaded files and resumable transfers stay.</p>");
+        }
+        if !self.download_queue.list().is_empty() {
+            html.push_str("<h3>Transfer queue</h3><ul>");
+            for q in self.download_queue.list().iter().rev() {
+                let state = match q.state {
+                    sex_web::downloads::DownloadState::Active => "active",
+                    sex_web::downloads::DownloadState::Paused => "paused",
+                    sex_web::downloads::DownloadState::Completed => "completed",
+                    sex_web::downloads::DownloadState::Cancelled => "cancelled",
+                    sex_web::downloads::DownloadState::Failed => "failed",
+                };
+                let pct = q.progress_permille().map_or(String::new(), |pm| alloc::format!(" ({}%)", pm / 10));
+                let actions = match q.state {
+                    sex_web::downloads::DownloadState::Active | sex_web::downloads::DownloadState::Paused =>
+                        alloc::format!(" <a href=\"about:downloads?cancel={}\">Cancel</a>", q.id),
+                    sex_web::downloads::DownloadState::Failed | sex_web::downloads::DownloadState::Cancelled =>
+                        alloc::format!(" <a href=\"about:downloads?retry={}\">Retry</a>", q.id),
+                    sex_web::downloads::DownloadState::Completed => String::new(),
+                };
+                html.push_str(&alloc::format!(
+                    "<li><b>{}</b> — [{}]{} {} KB{}</li>",
+                    esc(&q.filename),
+                    state,
+                    pct,
+                    q.bytes_received >> 10,
+                    actions
+                ));
+            }
+            html.push_str("</ul>");
         }
         if self.downloads.is_empty() { html.push_str("<p>No completed downloads in history yet.</p>"); }
         html.push_str("<ul>");

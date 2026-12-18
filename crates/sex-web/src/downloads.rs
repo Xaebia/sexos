@@ -20,6 +20,7 @@ pub enum DownloadState {
     Active,
     Paused,
     Completed,
+    Cancelled,
     Failed,
 }
 
@@ -522,6 +523,47 @@ impl DownloadManager {
         true
     }
 
+    /// Cancels an active, paused, or failed download and resets partial progress.
+    pub fn cancel(&mut self, id: DownloadId) -> bool {
+        let Some(item) = self.get_mut(id) else {
+            return false;
+        };
+        if matches!(item.state, DownloadState::Completed | DownloadState::Cancelled) {
+            return false;
+        }
+        item.state = DownloadState::Cancelled;
+        item.speed_bps = 0;
+        item.bytes_received = 0;
+        item.fnv1a = Fnv1a64Hasher::new();
+        item.sha256 = Sha256Hasher::new();
+        item.last_error = None;
+        true
+    }
+
+    /// Retries a failed or cancelled download from byte 0 (or partial offset if failed & resumable).
+    pub fn retry(&mut self, id: DownloadId, now_ms: u64) -> Result<Option<String>, DownloadError> {
+        let item = self.get_mut(id).ok_or(DownloadError::NotFound)?;
+        match item.state {
+            DownloadState::Failed => {
+                item.state = DownloadState::Active;
+                item.last_error = None;
+                item.last_sample_ms = now_ms;
+                Ok(item.resume_header())
+            }
+            DownloadState::Cancelled => {
+                item.state = DownloadState::Active;
+                item.bytes_received = 0;
+                item.speed_bps = 0;
+                item.fnv1a = Fnv1a64Hasher::new();
+                item.sha256 = Sha256Hasher::new();
+                item.last_error = None;
+                item.last_sample_ms = now_ms;
+                Ok(None)
+            }
+            _ => Err(DownloadError::InvalidState),
+        }
+    }
+
     pub fn get(&self, id: DownloadId) -> Option<&DownloadItem> {
         self.items.iter().find(|i| i.id == id)
     }
@@ -689,5 +731,24 @@ mod tests {
         let long_dot = format!("{}.", "b".repeat(179)) + &"c".repeat(40);
         let clean = sanitize_filename(&long_dot);
         assert!(!clean.ends_with('.') && clean.len() <= 180, "{clean}");
+    }
+
+    #[test]
+    fn queue_cancel_and_retry_reset_or_resume_cleanly() {
+        let mut mgr = DownloadManager::new();
+        let id = mgr.start("https://example.com/archive.tar.gz", "archive.tar.gz", Some(100), None, 0);
+        mgr.on_chunk(id, &[9u8; 25], 500).unwrap();
+        assert!(mgr.cancel(id));
+        assert_eq!(mgr.get(id).unwrap().state, DownloadState::Cancelled);
+        assert_eq!(mgr.get(id).unwrap().bytes_received, 0);
+        assert!(!mgr.cancel(id));
+        // Retrying a cancelled download starts fresh at byte 0.
+        assert_eq!(mgr.retry(id, 1000), Ok(None));
+        assert_eq!(mgr.get(id).unwrap().state, DownloadState::Active);
+
+        // Retrying a failed download preserves partial offset for Range resume.
+        mgr.on_chunk(id, &[7u8; 30], 1500).unwrap();
+        assert!(mgr.fail(id, DownloadError::Network(String::from("reset"))));
+        assert_eq!(mgr.retry(id, 2000).unwrap().as_deref(), Some("Range: bytes=30-"));
     }
 }

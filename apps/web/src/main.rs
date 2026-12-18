@@ -206,7 +206,7 @@ struct Serving;
 impl Serving {
     fn arm(browser: &mut Browser) -> Self {
         SERVING.store(browser, core::sync::atomic::Ordering::Relaxed);
-        PICK_WINDOW.store(&mut browser.window, core::sync::atomic::Ordering::Relaxed);
+        PICK_WINDOW.store(&mut *browser.window, core::sync::atomic::Ordering::Relaxed);
         Serving
     }
 }
@@ -638,6 +638,8 @@ struct Browser {
     download_failures: Vec<download::Failure>,
     /// Input received while a streaming download owns this task.
     download_events: Vec<Event>,
+    /// Live queue of active, paused, completed, cancelled, and failed downloads.
+    download_queue: sex_web::downloads::DownloadManager,
     /// Web font files loaded, by address, with their font number (None: unreadable).
     web_fonts: Vec<(String, Option<u8>)>,
     download_status: Option<String>,
@@ -1186,10 +1188,33 @@ impl Browser {
         }
     }
 
+    fn jsc_smoke(&mut self) -> Result<String, String> {
+        let sum = self.eval_with_jsc("1 + 2", "about:engine")?;
+        if sum != "3" {
+            return Err(alloc::format!("unexpected 1+2 result: {sum}"));
+        }
+        let ticks = self.eval_with_jsc("__sexos_host('now_ms', '')", "about:engine")?;
+        if ticks.parse::<u64>().is_err() {
+            return Err(alloc::format!("unexpected now_ms host result: {ticks}"));
+        }
+        let exc_caught = self.eval_with_jsc("throw new Error('jsc-smoke-err')", "about:engine").is_err();
+        if !exc_caught {
+            return Err(String::from("expected JS exception to return Err"));
+        }
+        Ok(alloc::format!(
+            "ver={} pal={} full_webcore={} sum={} ticks={}",
+            JscSession::runtime_version(),
+            JscSession::pal_status(),
+            JscSession::is_full_webcore_engine(),
+            sum,
+            ticks
+        ))
+    }
+
     fn engine_page(&mut self) -> String {
         let jsc_probe = if JscSession::is_linked() {
-            match self.eval_with_jsc("1 + 2", "about:engine") {
-                Ok(v) => alloc::format!("eval(\"1 + 2\") = {v}"),
+            match self.jsc_smoke() {
+                Ok(v) => v,
                 Err(e) => alloc::format!("error: {e}"),
             }
         } else {
@@ -1200,7 +1225,7 @@ impl Browser {
             <style>body{{font-family:sans-serif;max-width:44em;margin:2em auto;padding:0 1em;color:#222}}\
             code{{background:#f2eff7;padding:2px 6px;border-radius:4px}}</style>\
             <h1>Kaleidoscope Rendering Engine</h1>\
-            <p>Active mode: <code>{}</code> | WebKit linked: <code>{}</code> | Full WPE WebKit: <code>{}</code> | JavaScriptCore (JSCOnly) linked: <code>{}</code> ({}) | Current tab uses WebKit: <code>{}</code></p>\
+            <p>Active mode: <code>{}</code> | WebKit linked: <code>{}</code> | Full WPE WebKit: <code>{}</code> | JavaScriptCore (JSCOnly) linked: <code>{}</code> (<code>{}</code>) | Current tab uses WebKit: <code>{}</code></p>\
             <p>Override via CLI (<code>--engine=webkit</code> / <code>--engine=rust</code>) or config (<code>KALEIDOSCOPE_WEBKIT=1|0</code>).</p>",
             self.engine.as_str(),
             WebKitSession::is_linked(),
@@ -2237,6 +2262,12 @@ impl Browser {
             if let Some(index) = url.strip_prefix("about:downloads?forget=").and_then(|s| s.parse::<usize>().ok()) {
                 return self.forget_download(index);
             }
+            if let Some(id) = url.strip_prefix("about:downloads?cancel=").and_then(|s| s.parse::<u64>().ok()) {
+                return self.cancel_download(id);
+            }
+            if let Some(id) = url.strip_prefix("about:downloads?retry=").and_then(|s| s.parse::<u64>().ok()) {
+                return self.retry_download(id);
+            }
         }
         // "Continue to the site" on the HTTPS-only page: this host may use plain HTTP
         // for the rest of the run.
@@ -2977,7 +3008,17 @@ impl Browser {
             }
         }
         if let Some(url) = doc.navigate.take() {
+            let is_post = doc.navigate_post.is_some();
             self.post = doc.navigate_post.take().map(|b| (b, core::mem::take(&mut doc.navigate_type)));
+            if is_post {
+                let owner = self.doc.get_ref().owner();
+                let frame_url = self.url.clone();
+                let top_url = self.parent.as_deref().unwrap_or(&frame_url).to_string();
+                let is_private = self.jarbox == profile::Jarbox::Private;
+                if self.autofill.on_form_submitted(owner, &top_url, &frame_url, &self.doc.get_ref().dom, is_private) {
+                    web_record!("[web.autofill.submit_captured] origin={}", autofill::origin_of(&top_url).unwrap_or_default());
+                }
+            }
             self.referrer_next = Some(self.url.clone());
             self.open(&url, true);
             return true;
@@ -3111,7 +3152,7 @@ impl Browser {
                 script.page_mut().stop = Some(script_stop);
                 SERVING_LOADED.store(true, core::sync::atomic::Ordering::Relaxed);
                 SERVING.store(this, core::sync::atomic::Ordering::Relaxed);
-                PICK_WINDOW.store(&mut (*this).window, core::sync::atomic::Ordering::Relaxed);
+                PICK_WINDOW.store(&mut *(*this).window, core::sync::atomic::Ordering::Relaxed);
                 let next = script.dispatch("tick");
                 PICK_WINDOW.store(core::ptr::null_mut(), core::sync::atomic::Ordering::Relaxed);
                 SERVING.store(core::ptr::null_mut(), core::sync::atomic::Ordering::Relaxed);
@@ -3401,6 +3442,21 @@ impl Browser {
                 let now = sex_pdx::get_ticks();
                 self.autofill.start_chastity_request(&self.window, owner, origin, form, now);
                 self.timer = Some(self.timer.map_or(now.saturating_add(1), |t| t.min(now.saturating_add(1))));
+            }
+            autofill::PromptDecision::SaveConfirmed { origin, username, password } => {
+                let host = origin.split_once("://").map(|(_, h)| h).unwrap_or(&origin);
+                let res = sex_app::keychain::add(&origin, "password", host, "web", &username, password.as_str());
+                drop(password);
+                match res {
+                    Ok(()) => {
+                        sex_pdx::serial_record!("[web.autofill.save.done] origin={}", origin);
+                        self.status = Some("Saved login to Leeloo Keychain.");
+                    }
+                    Err(_) => {
+                        sex_pdx::serial_record!("[web.autofill.save.handoff] origin={}", origin);
+                        self.status = Some("Confirm in Chastity / Settings > Keychain to store.");
+                    }
+                }
             }
             autofill::PromptDecision::Dismissed | autofill::PromptDecision::NoAction => {}
         }
@@ -5147,7 +5203,7 @@ fn run_browser(mut window: BrowserWindow) -> ! {
     let mut b = Browser { fullscreen_video: None, fullscreen_pending: None, fullscreen_gesture: false, fullscreen_active: false,
         fullscreen_clicks: Default::default(), fullscreen_f_down: false, #[cfg(feature = "baseline-jit")] jit_enabled: !given.split_ascii_whitespace().any(|a| a == "--no-jit"), code_cache: alloc::rc::Rc::new(core::cell::RefCell::new(sex_js::CodeCache::new(CODE_CACHE_BYTES))), window, surface, reported_size: (width, height), fonts, page, doc, sheets: Vec::new(), timer: None, timeline: Default::default(), animating: false, canvases: sex_web::canvas::PageCanvases::new(), media: Vec::new(), media_asked: false, watch_runtime: None, media_loads: Vec::new(), fetch_waiting: Vec::new(), fetch_going: Vec::new(), pictures: Default::default(), url: String::new(), history: Vec::new(), scroll: 0, focus: None, editing: None, status: None, buf: Vec::new(), full_redraw: true, jar: Default::default(), storage: Default::default(), jarbox: Default::default(), press_link: None, script_scroll: 0, hover_css: false, post: None, import_map: Vec::new(), view, parent: None, frames: Vec::new(), in_frame: None, frame_dirty: false, referrer_next: None, reader_pending: None, nav_from: None, frames_check: false,
         tabs: Vec::new(), active: 0, forward: Vec::new(), profile: Default::default(), code_store: Default::default(), http_cache: Default::default(), prefetched: Vec::new(), prefetch_going: Vec::new(), suggestions: Vec::new(), chosen: None,
-        find: None, find_at: 0, marks: Vec::new(), finding: false, laid_zoom: 100, layout_pacing: Default::default(), stop: false, stop_looked: 0, backlog: Vec::new(), in_tick: false, sockets: Vec::new(), downloads: Vec::new(), download_resumes: Vec::new(), download_failures: Vec::new(), download_events: Vec::new(), download_status: None, web_fonts: Vec::new(),
+        find: None, find_at: 0, marks: Vec::new(), finding: false, laid_zoom: 100, layout_pacing: Default::default(), stop: false, stop_looked: 0, backlog: Vec::new(), in_tick: false, sockets: Vec::new(), downloads: Vec::new(), download_resumes: Vec::new(), download_failures: Vec::new(), download_events: Vec::new(), download_queue: sex_web::downloads::DownloadManager::new(), download_status: None, web_fonts: Vec::new(),
         shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), media_tally: 0, rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new(), engine: selection.mode, webkit: None, jsc: None, page_uses_webkit: false,
         http_mux: http_mux::HttpMux::new(), pwa_auth: alloc::rc::Rc::new(core::cell::RefCell::new(pwa_auth::PwaAuthHub::new())), tab_isolation: tabs::TabIsolation::new(), streamed_dom: None, auth_prompt: None, watch_ui_force: given.split_ascii_whitespace().any(|a| a == "--watch-ui"), autofill: autofill::AutofillManager::new() };
     b.profile = profile::Profile::load(&mut b.window, wall());
@@ -5177,6 +5233,23 @@ fn run_browser(mut window: BrowserWindow) -> ! {
     let selftest_net = given.split_ascii_whitespace().any(|a| a == "--selftest-net");
     let selftest_offline = given.split_ascii_whitespace().any(|a| a == "--selftest");
     let selftest_exit = given.split_ascii_whitespace().any(|a| a == "--selftest-exit");
+    if given.split_ascii_whitespace().any(|a| a == "--jsc-smoke") {
+        if !JscSession::is_linked() {
+            sex_pdx::serial_record!("[web.jsc.smoke] status=skipped reason=not_linked");
+            sex_pdx::task_finish(0);
+        } else {
+            match b.jsc_smoke() {
+                Ok(detail) => {
+                    sex_pdx::serial_record!("[web.jsc.smoke] status=pass {}", detail);
+                    sex_pdx::task_finish(0);
+                }
+                Err(err) => {
+                    sex_pdx::serial_record!("[web.jsc.smoke] status=fail err={}", err);
+                    sex_pdx::task_finish(1);
+                }
+            }
+        }
+    }
     if selftest_net || selftest_offline {
         b.open(if selftest_net { "about:selftest-net" } else { "about:selftest" }, false);
         if selftest_exit {

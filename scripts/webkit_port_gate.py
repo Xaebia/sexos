@@ -93,11 +93,14 @@ def check_ports_jsc():
     jsc_dir = ROOT / "ports/jsc"
     required = [
         "README.md",
+        "PlatformSexOS.cmake",
         "build_jsc.sh",
         "sexos.py",
         "sexos_jsc_platform.h",
         "sexos_jsc_bridge.h",
         "sexos_jsc_bridge.cpp",
+        "sexos_webcore_pal.h",
+        "sexos_webcore_pal.cpp",
     ]
     for name in required:
         if not (jsc_dir / name).is_file():
@@ -184,17 +187,25 @@ void JSGarbageCollect(JSContextRef);
 
         cxx = os.environ.get("HOST_CXX", "clang++")
         bridge_o = tdir / "sexos_jsc_bridge.o"
+        pal_o = tdir / "sexos_webcore_pal.o"
         subprocess.run([
             cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
             f"-I{jsc_dir}", f"-I{hdr_inc}",
             "-c", str(jsc_dir / "sexos_jsc_bridge.cpp"),
             "-o", str(bridge_o),
         ], cwd=ROOT, check=True)
+        subprocess.run([
+            cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+            f"-I{jsc_dir}",
+            "-c", str(jsc_dir / "sexos_webcore_pal.cpp"),
+            "-o", str(pal_o),
+        ], cwd=ROOT, check=True)
 
         smoke_cpp = tdir / "smoke.cpp"
         smoke_cpp.write_text(r'''
 #include "sexos_jsc_bridge.h"
 #include "sexos_jsc_platform.h"
+#include "sexos_webcore_pal.h"
 #include <JavaScriptCore/JavaScript.h>
 #include <algorithm>
 #include <cassert>
@@ -250,8 +261,27 @@ static void on_trap(SexosWasmTrapCode code, uintptr_t, void *) {
         g_trap_called += 1;
 }
 
+static int g_pal_fetch_called = 0;
+static int g_pal_present_called = 0;
+static int32_t on_pal_fetch(void *, const char *, const char *, const char *, char *out, size_t cap, size_t *out_len) {
+    g_pal_fetch_called += 1;
+    const char *msg = "pal-ok";
+    size_t n = std::strlen(msg);
+    if (out_len) *out_len = n;
+    if (out && cap > n) std::memcpy(out, msg, n + 1);
+    return 0;
+}
+static int32_t on_pal_present(void *, const uint32_t *, uint32_t w, uint32_t h, uint32_t stride) {
+    if (w > 0 && h > 0 && stride >= w)
+        g_pal_present_called += 1;
+    return 0;
+}
+static uint64_t on_pal_now_ms(void *) { return 4242; }
+
 int main() {
     assert(sexos_jsc_is_available() == 1);
+    assert(std::strstr(sexos_jsc_runtime_version(), "jsc") != nullptr);
+    assert(sexos_webcore_is_full_engine() == 0);
     sexos_jsc_wasm_register_trap_handler(on_trap, nullptr);
     assert(sexos_jsc_wasm_bounds_check(0, 8, 4096) == 1);
     assert(sexos_jsc_wasm_bounds_check(4092, 8, 4096) == 0);
@@ -265,19 +295,45 @@ int main() {
 
     SexosJscVm *vm = sexos_jsc_create(nullptr, nullptr);
     assert(vm != nullptr);
-    char out[64]{};
+    char out[128]{};
     size_t out_len = 0;
+    assert(sexos_jsc_eval_script(vm, "1 + 2", "about:engine", 1, out, sizeof(out), &out_len) == 0);
+    assert(std::strcmp(out, "3") == 0);
     assert(sexos_jsc_eval(vm, "1 + 2", "about:engine", out, sizeof(out), &out_len) == 0);
     assert(std::strcmp(out, "3") == 0);
     assert(sexos_jsc_gc(vm) == 0);
     sexos_jsc_destroy(vm);
+
+    assert(sexos_wtf_page_size() >= 4096);
+    void *vm_ptr = sexos_wtf_vm_reserve(4096);
+    assert(vm_ptr != nullptr);
+    assert(sexos_wtf_vm_commit(vm_ptr, 4096) == 0);
+    std::memset(vm_ptr, 0xAB, 4096);
+    assert(sexos_wtf_vm_decommit(vm_ptr, 4096) == 0);
+    sexos_wtf_vm_release(vm_ptr, 4096);
+    void *s_orig = nullptr, *s_end = nullptr;
+    assert(sexos_wtf_thread_stack_bounds(&s_orig, &s_end) == 0);
+    assert(s_orig != nullptr && sexos_wtf_current_thread_id() != 0);
+
+    SexosWebCorePalHooks hooks{nullptr, on_pal_fetch, on_pal_present, on_pal_now_ms};
+    assert(sexos_webcore_pal_init(&hooks) == 0);
+    assert(sexos_webcore_pal_now_ms() == 4242);
+    assert(sexos_webcore_pal_fetch("GET", "https://example.com/", "", out, sizeof(out), &out_len) == 0);
+    assert(std::strcmp(out, "pal-ok") == 0 && g_pal_fetch_called == 1);
+    SexosPlatformDisplay *disp = sexos_platform_display_create(1280, 720, 100);
+    assert(disp != nullptr);
+    uint32_t px[4]{1, 2, 3, 4};
+    assert(sexos_platform_display_present(disp, px, 2, 2, 2) == 0 && g_pal_present_called == 1);
+    sexos_platform_display_destroy(disp);
+    assert(sexos_webcore_pal_status(out, sizeof(out), &out_len) == 0);
+    assert(std::strstr(out, "full_engine=0") != nullptr);
     return 0;
 }
 ''')
         smoke_bin = tdir / "smoke"
         subprocess.run([
             cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
-            f"-I{jsc_dir}", f"-I{hdr_inc}", str(smoke_cpp), str(bridge_o), "-o", str(smoke_bin),
+            f"-I{jsc_dir}", f"-I{hdr_inc}", str(smoke_cpp), str(bridge_o), str(pal_o), "-o", str(smoke_bin),
         ], cwd=ROOT, check=True)
         subprocess.run([str(smoke_bin)], check=True)
 
@@ -320,10 +376,10 @@ def check_kaleidoscope_wiring(skip_cargo: bool):
     for sym in ("enum EngineMode", "WebKit", "RustFallback", "KALEIDOSCOPE_WEBKIT", "select_engine", "url_uses_rust_fallback", "should_blit_webkit"):
         if sym not in policy:
             raise AssertionError(f"apps/web/src/webkit_policy.rs missing {sym}")
-    for sym in ("ScopedNetWindow", "AtomicPtr", "struct JscSession"):
+    for sym in ("ScopedNetWindow", "AtomicPtr", "struct JscSession", "sexos_jsc_eval_script", "sexos_webcore_pal_status", "sexos_webcore_is_full_engine"):
         if sym not in wb:
             raise AssertionError(f"apps/web/src/webkit_backend.rs missing {sym}")
-    for sym in ("mod webkit_backend;", "EngineMode::WebKit", "fallback_to_rust", "page_uses_webkit", "using_webkit", "JscSession"):
+    for sym in ("mod webkit_backend;", "EngineMode::WebKit", "fallback_to_rust", "page_uses_webkit", "using_webkit", "JscSession", "jsc_smoke"):
         if sym not in main_rs:
             raise AssertionError(f"apps/web/src/main.rs missing {sym}")
     if "page_uses_webkit" not in tabs_rs:

@@ -606,22 +606,58 @@ mod jsc_ffi {
             out_len: *mut usize,
         ) -> i32,
     >;
+    pub type SexosPalNowMsFn = Option<unsafe extern "C" fn(userdata: *mut core::ffi::c_void) -> u64>;
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct SexosWebCorePalHooks {
+        pub userdata: *mut core::ffi::c_void,
+        pub network_fetch: Option<
+            unsafe extern "C" fn(
+                userdata: *mut core::ffi::c_void,
+                method: *const core::ffi::c_char,
+                url: *const core::ffi::c_char,
+                headers: *const core::ffi::c_char,
+                out_buf: *mut core::ffi::c_char,
+                out_cap: usize,
+                out_len: *mut usize,
+            ) -> i32,
+        >,
+        pub present_frame: Option<
+            unsafe extern "C" fn(
+                userdata: *mut core::ffi::c_void,
+                argb_pixels: *const u32,
+                width: u32,
+                height: u32,
+                stride_pixels: u32,
+            ) -> i32,
+        >,
+        pub now_ms: SexosPalNowMsFn,
+    }
     extern "C" {
         pub fn sexos_jsc_create(
             cb: SexosJscHostCallback,
             userdata: *mut core::ffi::c_void,
         ) -> *mut SexosJscVm;
         pub fn sexos_jsc_destroy(vm: *mut SexosJscVm);
-        pub fn sexos_jsc_eval(
+        pub fn sexos_jsc_eval_script(
             vm: *mut SexosJscVm,
             source: *const core::ffi::c_char,
             source_url: *const core::ffi::c_char,
+            starting_line: i32,
             out_buf: *mut core::ffi::c_char,
             out_cap: usize,
             out_len: *mut usize,
         ) -> i32;
         pub fn sexos_jsc_gc(vm: *mut SexosJscVm) -> i32;
         pub fn sexos_jsc_is_available() -> i32;
+        pub fn sexos_jsc_runtime_version() -> *const core::ffi::c_char;
+        pub fn sexos_webcore_pal_init(hooks: *const SexosWebCorePalHooks) -> i32;
+        pub fn sexos_webcore_pal_status(
+            out_buf: *mut core::ffi::c_char,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> i32;
+        pub fn sexos_webcore_is_full_engine() -> i32;
     }
 }
 
@@ -640,6 +676,44 @@ impl JscSession {
         { unsafe { jsc_ffi::sexos_jsc_is_available() != 0 } }
         #[cfg(not(sexos_jsc))]
         { false }
+    }
+
+    pub fn runtime_version() -> &'static str {
+        #[cfg(sexos_jsc)]
+        {
+            let p = unsafe { jsc_ffi::sexos_jsc_runtime_version() };
+            if p.is_null() { "unknown" } else { unsafe { cstr_to_str(p) } }
+        }
+        #[cfg(not(sexos_jsc))]
+        { "not linked" }
+    }
+
+    pub fn pal_status() -> String {
+        #[cfg(sexos_jsc)]
+        {
+            let mut out = alloc::vec![0u8; 256];
+            let mut out_len = 0usize;
+            let rc = unsafe { jsc_ffi::sexos_webcore_pal_status(out.as_mut_ptr().cast(), out.len(), &mut out_len) };
+            if rc == 0 {
+                let used = out.iter().position(|&b| b == 0).unwrap_or(out_len.min(out.len()));
+                return String::from_utf8_lossy(&out[..used]).into_owned();
+            }
+            String::from("pal_error")
+        }
+        #[cfg(not(sexos_jsc))]
+        { String::from("not linked") }
+    }
+
+    pub fn is_full_webcore_engine() -> bool {
+        #[cfg(sexos_jsc)]
+        { unsafe { jsc_ffi::sexos_webcore_is_full_engine() != 0 } }
+        #[cfg(not(sexos_jsc))]
+        { false }
+    }
+
+    #[cfg(sexos_jsc)]
+    unsafe extern "C" fn pal_now_ms(_userdata: *mut core::ffi::c_void) -> u64 {
+        sex_pdx::get_ticks()
     }
 
     #[cfg_attr(not(sexos_jsc), allow(dead_code))]
@@ -705,6 +779,15 @@ impl JscSession {
         });
         #[cfg(sexos_jsc)]
         {
+            let hooks = jsc_ffi::SexosWebCorePalHooks {
+                userdata: core::ptr::null_mut(),
+                network_fetch: None,
+                present_frame: None,
+                now_ms: Some(Self::pal_now_ms),
+            };
+            unsafe {
+                let _ = jsc_ffi::sexos_webcore_pal_init(&hooks);
+            }
             let vm = unsafe {
                 jsc_ffi::sexos_jsc_create(
                     Some(Self::host_cb),
@@ -743,10 +826,11 @@ impl JscSession {
             let mut out = alloc::vec![0u8; 65536];
             let mut out_len = 0usize;
             let rc = unsafe {
-                jsc_ffi::sexos_jsc_eval(
+                jsc_ffi::sexos_jsc_eval_script(
                     self.vm,
                     src.as_ptr().cast(),
                     url.as_ptr().cast(),
+                    1,
                     out.as_mut_ptr().cast(),
                     out.len(),
                     &mut out_len,

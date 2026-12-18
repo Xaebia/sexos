@@ -152,22 +152,80 @@ impl Manifest {
         })
     }
 
-    /// Replaces `__MSG_key__` in the name and description from a locale's
+    /// Replaces `__MSG_key__` tokens in the name and description from a locale's
     /// `messages.json` (keys match without regard to case, as in Chrome).
     pub fn localize(&mut self, messages: &str) {
         let Ok(Value::Object(m)) = serde_json::from_str::<Value>(messages) else { return };
-        let look = |s: &str| -> Option<String> {
-            let key = s.strip_prefix("__MSG_")?.strip_suffix("__")?;
-            m.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).and_then(|(_, v)| v.get("message")).and_then(Value::as_str).map(String::from)
+        let replace_msgs = |input: &str| -> String {
+            let mut out = String::with_capacity(input.len());
+            let mut rest = input;
+            while let Some(start) = rest.find("__MSG_") {
+                out.push_str(&rest[..start]);
+                let after = &rest[start + 6..];
+                if let Some(end) = after.find("__") {
+                    let key = &after[..end];
+                    if let Some(msg) = m
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                        .and_then(|(_, v)| v.get("message"))
+                        .and_then(Value::as_str)
+                    {
+                        out.push_str(msg);
+                    } else {
+                        out.push_str(&rest[start..start + 6 + end + 2]);
+                    }
+                    rest = &after[end + 2..];
+                } else {
+                    out.push_str(&rest[start..]);
+                    return out;
+                }
+            }
+            out.push_str(rest);
+            out
         };
-        if let Some(n) = look(&self.name) { self.name = n; }
-        if let Some(d) = look(&self.description) { self.description = d; }
+        if self.name.contains("__MSG_") {
+            self.name = replace_msgs(&self.name);
+        }
+        if self.description.contains("__MSG_") {
+            self.description = replace_msgs(&self.description);
+        }
     }
 
-    /// The path of the locale file `localize` wants, if the name needs one.
+    /// The path of the locale file `localize` wants, if the name or description needs one.
     pub fn locale_file(&self) -> Option<String> {
-        if !self.name.starts_with("__MSG_") && !self.description.starts_with("__MSG_") { return None; }
+        if !self.name.contains("__MSG_") && !self.description.contains("__MSG_") { return None; }
         Some(alloc::format!("_locales/{}/messages.json", self.default_locale.as_deref().unwrap_or("en")))
+    }
+
+    /// True if `manifest.json` explicitly declares `perm` (e.g. `"storage"`, `"tabs"`, `"scripting"`).
+    pub fn has_permission(&self, perm: &str) -> bool {
+        self.permissions.iter().any(|p| p == perm)
+    }
+
+    /// True if `url` is an `http://` or `https://` page allowed by `host_permissions`
+    /// (never matches privileged `about:`, `sexos:`, `file:`, `javascript:`, `data:`,
+    /// or `kaleidoscope-extension:` URLs).
+    pub fn allows_host(&self, url: &str) -> bool {
+        let lower = url.trim().to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            return false;
+        }
+        self.host_permissions.iter().any(|p| p.matches(url))
+    }
+
+    /// True if the extension has `"storage"` permission (`chrome.storage.local` etc.).
+    pub fn can_use_storage(&self) -> bool {
+        self.has_permission("storage")
+    }
+
+    /// True if the extension has `"scripting"` permission AND host access for `url`.
+    pub fn can_execute_script(&self, url: &str) -> bool {
+        self.has_permission("scripting") && self.allows_host(url)
+    }
+
+    /// True if the extension may inspect the active tab's `url` and `title`.
+    pub fn can_query_tab(&self, url: &str) -> bool {
+        self.has_permission("tabs") || self.allows_host(url)
     }
 }
 

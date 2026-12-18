@@ -143,21 +143,27 @@ void sexos_jsc_destroy(SexosJscVm *vm) {
     delete vm;
 }
 
-int32_t sexos_jsc_eval(
+int32_t sexos_jsc_eval_script(
     SexosJscVm *vm,
     const char *source,
     const char *source_url,
+    int32_t starting_line,
     char *out_buf,
     size_t out_cap,
     size_t *out_len
 ) {
     if (!vm || !vm->ctx || !source)
         return -22;
+    struct MutatorGuard {
+        MutatorGuard() { sexos_jsc_mutator_enter(); }
+        ~MutatorGuard() { sexos_jsc_mutator_leave(); }
+    } guard;
     sexos_jsc_safepoint_poll();
     JSStringRef script = JSStringCreateWithUTF8CString(source);
     JSStringRef url = source_url ? JSStringCreateWithUTF8CString(source_url) : nullptr;
     JSValueRef exception = nullptr;
-    JSValueRef val = JSEvaluateScript(vm->ctx, script, nullptr, url, 1, &exception);
+    int line = starting_line > 0 ? starting_line : 1;
+    JSValueRef val = JSEvaluateScript(vm->ctx, script, nullptr, url, line, &exception);
     JSStringRelease(script);
     if (url)
         JSStringRelease(url);
@@ -170,6 +176,17 @@ int32_t sexos_jsc_eval(
     return 0;
 }
 
+int32_t sexos_jsc_eval(
+    SexosJscVm *vm,
+    const char *source,
+    const char *source_url,
+    char *out_buf,
+    size_t out_cap,
+    size_t *out_len
+) {
+    return sexos_jsc_eval_script(vm, source, source_url, 1, out_buf, out_cap, out_len);
+}
+
 int32_t sexos_jsc_gc(SexosJscVm *vm) {
     if (!vm || !vm->ctx)
         return -22;
@@ -179,6 +196,10 @@ int32_t sexos_jsc_gc(SexosJscVm *vm) {
 
 int32_t sexos_jsc_is_available(void) {
     return 1;
+}
+
+const char *sexos_jsc_runtime_version(void) {
+    return "webkitglib/2.54-jsc-cloop-sexos";
 }
 
 } // extern "C"

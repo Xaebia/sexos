@@ -42,8 +42,20 @@ int32_t sexos_jsc_eval(
     size_t *out_len
 );
 
+/* Explicit JSEvaluateScript wrapper with starting line number and safepoint guard. */
+int32_t sexos_jsc_eval_script(
+    SexosJscVm *vm,
+    const char *source,
+    const char *source_url,
+    int32_t starting_line,
+    char *out_buf,
+    size_t out_cap,
+    size_t *out_len
+);
+
 int32_t sexos_jsc_gc(SexosJscVm *vm);
 int32_t sexos_jsc_is_available(void);
+const char *sexos_jsc_runtime_version(void);
 
 #ifdef __cplusplus
 }

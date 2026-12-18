@@ -194,3 +194,47 @@ fn real_rulesets() {
     }
     std::println!("filters={filters} skipped={skipped}");
 }
+
+#[test]
+fn permission_enforcement_and_host_origin_boundaries() {
+    let mut m = Manifest::parse(
+        r#"{
+            "manifest_version": 3,
+            "name": "Ext __MSG_short__",
+            "description": "Helper for __MSG_site__",
+            "default_locale": "en",
+            "permissions": ["storage", "scripting"],
+            "host_permissions": ["https://*.allowed.example/*"]
+        }"#,
+    )
+    .unwrap();
+    m.localize(r#"{"short":{"message":"One"},"site":{"message":"Docs"}}"#);
+    assert_eq!(m.name, "Ext One");
+    assert_eq!(m.description, "Helper for Docs");
+
+    assert!(m.can_use_storage());
+    assert!(!m.has_permission("tabs"));
+    assert!(m.allows_host("https://docs.allowed.example/path"));
+    assert!(!m.allows_host("http://docs.allowed.example/path"));
+    assert!(!m.allows_host("https://evil.example/"));
+    assert!(!m.allows_host("about:settings"));
+    assert!(!m.allows_host("sexos://settings"));
+    assert!(!m.allows_host("kaleidoscope-extension://other/popup.html"));
+    assert!(!m.allows_host("file:///etc/passwd"));
+    assert!(!m.allows_host("javascript:alert(1)"));
+
+    assert!(m.can_execute_script("https://allowed.example/app"));
+    assert!(!m.can_execute_script("https://evil.example/app"));
+    assert!(!m.can_execute_script("about:blank"));
+    assert!(m.can_query_tab("https://allowed.example/app"));
+    assert!(!m.can_query_tab("https://other.example/app"));
+
+    // Extension without storage/scripting permissions is denied even on allowed hosts.
+    let minimal = Manifest::parse(
+        r#"{"manifest_version":2,"name":"Minimal","version":"1","permissions":["https://allowed.example/*"]}"#,
+    )
+    .unwrap();
+    assert!(!minimal.can_use_storage());
+    assert!(!minimal.can_execute_script("https://allowed.example/"));
+    assert!(minimal.can_query_tab("https://allowed.example/"));
+}

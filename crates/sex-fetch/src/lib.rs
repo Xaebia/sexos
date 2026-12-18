@@ -129,6 +129,33 @@ fn strip_prefix_ci<'a>(s: &'a str, p: &str) -> Option<&'a str> {
     (s.len() >= p.len() && s.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes())).then(|| &s[p.len()..])
 }
 
+fn percent_decode_utf8(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| String::from(s))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// One request. Headers the request names replace the defaults of the same name.
 #[derive(Clone, Copy, Debug)]
 pub struct Request<'a> {
@@ -204,6 +231,72 @@ impl Head {
     pub fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a { self.headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()) }
     pub fn content_type(&self) -> &str { self.get("content-type").unwrap_or("") }
     pub fn is_redirect(&self) -> bool { matches!(self.status, 301 | 302 | 303 | 307 | 308) && self.get("location").is_some() }
+
+    /// Whether `Content-Disposition` explicitly marks this reply as a file attachment.
+    pub fn is_attachment(&self) -> bool {
+        self.all("content-disposition").any(|d| {
+            d.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("attachment")
+        })
+    }
+
+    /// Extracts a raw filename hint from `Content-Disposition` (`filename*=` preferred over `filename=`).
+    /// Callers MUST still sanitize the returned basename before writing to disk.
+    pub fn content_disposition_filename(&self) -> Option<String> {
+        let mut plain: Option<String> = None;
+        for disp in self.all("content-disposition") {
+            for part in disp.split(';').map(str::trim) {
+                let Some((k, v)) = part.split_once('=') else { continue };
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("filename*") {
+                    let encoded = if let Some((_, rest)) = val.split_once("''") {
+                        rest
+                    } else {
+                        val
+                    };
+                    let decoded = percent_decode_utf8(encoded);
+                    if !decoded.is_empty() {
+                        return Some(decoded);
+                    }
+                } else if key.eq_ignore_ascii_case("filename") && plain.is_none() {
+                    let unquoted = val.trim_matches('"').replace("\\\"", "\"");
+                    if !unquoted.is_empty() {
+                        plain = Some(unquoted);
+                    }
+                }
+            }
+        }
+        plain
+    }
+
+    /// Strong validator suitable for HTTP `If-Range` (`ETag` without weak `W/` prefix, else `Last-Modified`).
+    pub fn if_range_validator(&self) -> Option<&str> {
+        if let Some(etag) = self.get("etag").map(str::trim) {
+            if !etag.is_empty() && !etag.starts_with("W/") && !etag.starts_with("w/") {
+                return Some(etag);
+            }
+        }
+        self.get("last-modified").map(str::trim).filter(|v| !v.is_empty())
+    }
+
+    /// Parses `Content-Range: bytes <start>-<end>/<total|*>`.
+    pub fn content_range_bounds(&self) -> Option<(u64, u64, Option<u64>)> {
+        let raw = self.get("content-range")?.trim();
+        let rest = strip_prefix_ci(raw, "bytes ")?;
+        let (span, total_str) = rest.trim().split_once('/')?;
+        let (start_str, end_str) = span.split_once('-')?;
+        let start = start_str.trim().parse::<u64>().ok()?;
+        let end = end_str.trim().parse::<u64>().ok()?;
+        if end < start { return None; }
+        let total = if total_str.trim() == "*" {
+            None
+        } else {
+            let t = total_str.trim().parse::<u64>().ok()?;
+            if t <= end { return None; }
+            Some(t)
+        };
+        Some((start, end, total))
+    }
     fn chunked(&self) -> bool { self.all("transfer-encoding").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked"))) }
     /// How the body is delimited, for a reply to a request with `method`.
     pub fn framing(&self, method: &str) -> Result<Framing, Error> {

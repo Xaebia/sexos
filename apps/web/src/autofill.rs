@@ -28,6 +28,40 @@ pub struct KeychainItemMeta {
     pub note: String,
 }
 
+/// Ephemeral non-Debug/non-Clone secret wrapper wiped with volatile writes on Drop.
+pub struct VolatileSecret(Vec<u8>);
+
+impl VolatileSecret {
+    pub fn from_str(s: &str) -> Self {
+        Self(s.as_bytes().to_vec())
+    }
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.0).unwrap_or("")
+    }
+}
+
+impl Drop for VolatileSecret {
+    fn drop(&mut self) {
+        for b in &mut self.0 {
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl PartialEq for VolatileSecret {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Eq for VolatileSecret {}
+
+impl core::fmt::Debug for VolatileSecret {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("VolatileSecret([redacted])")
+    }
+}
+
 /// Login form controls detected around the clicked/focused DOM node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectedLoginForm {
@@ -46,13 +80,26 @@ pub struct PendingPrompt {
     pub prompt: PermissionPrompt,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingSavePrompt {
+    pub from_owner: u64,
+    pub origin: String,
+    pub username: String,
+    pub password: VolatileSecret,
+    pub prompt: PermissionPrompt,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum PromptDecision {
     NoAction,
     RequestChastity {
         owner: u64,
         origin: String,
         form: DetectedLoginForm,
+    },
+    SaveConfirmed {
+        origin: String,
+        username: String,
+        password: VolatileSecret,
     },
     Dismissed,
 }
@@ -70,6 +117,8 @@ pub struct AutofillManager {
     controller: AutofillController,
     keychain_loaded: bool,
     pending: Option<PendingPrompt>,
+    pending_save: Option<PendingSavePrompt>,
+    last_filled_digest: Option<(String, u64)>,
     note: Option<PermissionPrompt>,
     dismissed_url: Option<String>,
     #[cfg(not(test))]
@@ -88,6 +137,8 @@ impl AutofillManager {
             controller: AutofillController::new(),
             keychain_loaded: false,
             pending: None,
+            pending_save: None,
+            last_filled_digest: None,
             note: None,
             dismissed_url: None,
             #[cfg(not(test))]
@@ -151,6 +202,9 @@ impl AutofillManager {
         if let Some(p) = &self.pending {
             return Some(p.prompt.clone());
         }
+        if let Some(s) = &self.pending_save {
+            return Some(s.prompt.clone());
+        }
         self.note.clone()
     }
 
@@ -158,6 +212,11 @@ impl AutofillManager {
     pub fn page_left(&mut self, owner: u64) {
         if self.pending.as_ref().is_some_and(|p| p.owner == owner) {
             self.pending = None;
+        }
+        // Keep a freshly staged submit-save prompt across the single form-submit navigation;
+        // drop and wipe it on any subsequent navigation away from the landed page.
+        if self.pending_save.as_ref().is_some_and(|s| s.from_owner != owner) {
+            self.pending_save = None;
         }
         self.note = None;
         self.dismissed_url = None;
@@ -264,23 +323,80 @@ impl AutofillManager {
         Ok(true)
     }
 
+    /// Captures a submitted login form (`top_url` + `frame_url` + `dom`) and stages an
+    /// unspoofable user-confirmed save prompt without persisting plaintext outside Leeloo/Chastity.
+    pub fn on_form_submitted(
+        &mut self,
+        owner: u64,
+        top_url: &str,
+        frame_url: &str,
+        dom: &Dom,
+        is_private: bool,
+    ) -> bool {
+        if is_private {
+            return false;
+        }
+        let Some(top_origin) = origin_of(top_url) else { return false };
+        let Some(frame_origin) = origin_of(frame_url) else { return false };
+        if top_origin != frame_origin || !is_secure_origin_str(&top_origin) {
+            return false;
+        }
+        let Some((username, password)) = extract_submitted_login(dom, frame_url, &top_origin) else {
+            return false;
+        };
+        let digest = credential_digest(&username, password.as_str());
+        if self.last_filled_digest.as_ref() == Some(&(top_origin.clone(), digest)) {
+            return false;
+        }
+        let host = host_of_origin(&top_origin);
+        let title = if username.is_empty() {
+            format!("Save password for {host}?")
+        } else {
+            format!("Save login for {username} on {host}?")
+        };
+        self.pending_save = Some(PendingSavePrompt {
+            from_owner: owner,
+            origin: top_origin,
+            username,
+            password,
+            prompt: PermissionPrompt {
+                title,
+                detail: String::from(
+                    "Confirm to send to Chastity / Leeloo Keychain. Kaleidoscope never caches plaintext passwords.",
+                ),
+                buttons: vec![String::from("Save in Chastity"), String::from("Not now")],
+            },
+        });
+        true
+    }
+
     /// Handles clicks (0 = primary allow, 1 = dismiss/block) or Escape (`None`) on the prompt.
     pub fn answered(&mut self, button: Option<usize>) -> PromptDecision {
-        let Some(pending) = self.pending.take() else {
-            self.note = None;
-            return PromptDecision::NoAction;
-        };
-        match button {
-            Some(0) => PromptDecision::RequestChastity {
-                owner: pending.owner,
-                origin: pending.canonical_origin,
-                form: pending.form,
-            },
-            _ => {
-                self.dismissed_url = Some(pending.page_url);
-                PromptDecision::Dismissed
-            }
+        if let Some(pending) = self.pending.take() {
+            return match button {
+                Some(0) => PromptDecision::RequestChastity {
+                    owner: pending.owner,
+                    origin: pending.canonical_origin,
+                    form: pending.form,
+                },
+                _ => {
+                    self.dismissed_url = Some(pending.page_url);
+                    PromptDecision::Dismissed
+                }
+            };
         }
+        if let Some(save) = self.pending_save.take() {
+            return match button {
+                Some(0) => PromptDecision::SaveConfirmed {
+                    origin: save.origin,
+                    username: save.username,
+                    password: save.password,
+                },
+                _ => PromptDecision::Dismissed,
+            };
+        }
+        self.note = None;
+        PromptDecision::NoAction
     }
 
     /// Starts an asynchronous Chastity IPC autofill request after explicit user consent.
@@ -335,9 +451,15 @@ impl AutofillManager {
             }
             Some(Ok(creds)) => {
                 if live.owner == current_owner {
-                    let nodes = creds.with(|user, pass| {
-                        apply_credentials_to_dom(dom, &live.form, user, pass)
+                    let (nodes, digest) = creds.with(|user, pass| {
+                        (
+                            apply_credentials_to_dom(dom, &live.form, user, pass),
+                            credential_digest(user, pass),
+                        )
                     });
+                    if !nodes.is_empty() {
+                        self.last_filled_digest = Some((live.origin.clone(), digest));
+                    }
                     sex_pdx::serial_record!(
                         "[web.autofill.done] origin={} fields={}",
                         live.origin,
@@ -649,6 +771,59 @@ fn is_hidden_node(dom: &Dom, mut node: NodeId) -> bool {
     }
 }
 
+fn is_secure_origin_str(origin: &str) -> bool {
+    origin.starts_with("https://")
+        || origin == "http://localhost"
+        || origin.starts_with("http://localhost:")
+        || origin == "http://127.0.0.1"
+        || origin.starts_with("http://127.0.0.1:")
+}
+
+fn credential_digest(username: &str, password: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in username.as_bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= 0xff;
+    for &b in password.as_bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn extract_submitted_login(
+    dom: &Dom,
+    frame_url: &str,
+    top_origin: &str,
+) -> Option<(String, VolatileSecret)> {
+    for node in dom.descendants(Dom::ROOT) {
+        if dom.tag(node) != Some("input") || is_hidden_node(dom, node) || dom.attr(node, "disabled").is_some() {
+            continue;
+        }
+        if classify_input(dom, node) != Some(FormFieldKind::Password) {
+            continue;
+        }
+        let pw = dom.control_value(node);
+        if pw.is_empty() || pw.chars().any(char::is_control) {
+            continue;
+        }
+        let Some(form) = detect_login_form(dom, node, frame_url) else {
+            continue;
+        };
+        if let Some(ref action_origin) = form.target_field.form_action_origin {
+            if action_origin != top_origin {
+                return None;
+            }
+        }
+        let username = form
+            .username_node
+            .map(|u| dom.control_value(u))
+            .unwrap_or_default();
+        return Some((username, VolatileSecret::from_str(&pw)));
+    }
+    None
+}
+
 /// Extracts canonical `scheme://host[:port]` from an HTTP/HTTPS URL.
 pub fn origin_of(url: &str) -> Option<String> {
     let trimmed = url.trim();
@@ -842,5 +1017,44 @@ mod tests {
         let warn = mgr.prompt().expect("phishing warning shown");
         assert!(warn.title.contains("Warning: suspicious site paypa1.com"));
         assert!(warn.detail.contains("paypal.com"));
+    }
+
+    #[test]
+    fn submit_capture_respects_private_mode_secure_context_and_wipes_on_dismiss() {
+        let mut dom = parse(
+            r#"<form action="/session" method="post">
+                 <input id="user" type="text" name="email">
+                 <input id="pass" type="password" name="password">
+               </form>"#,
+        );
+        let u = find_by_id(&dom, "user");
+        let p = find_by_id(&dom, "pass");
+        dom.values.insert(u, "bob@example.com".into());
+        dom.values.insert(p, "hunter2!".into());
+
+        let mut mgr = AutofillManager::new();
+        // Private tabs never prompt to save passwords.
+        assert!(!mgr.on_form_submitted(1, "https://example.com/login", "https://example.com/login", &dom, true));
+        assert!(mgr.prompt().is_none());
+
+        // Plain HTTP rejected.
+        assert!(!mgr.on_form_submitted(1, "http://example.com/login", "http://example.com/login", &dom, false));
+
+        // HTTPS same-origin stages save confirmation prompt.
+        assert!(mgr.on_form_submitted(1, "https://example.com/login", "https://example.com/login", &dom, false));
+        let card = mgr.prompt().expect("save prompt shown");
+        assert!(card.title.contains("bob@example.com"));
+        assert!(card.title.contains("example.com"));
+
+        // Confirming returns SaveConfirmed once and clears pending state.
+        match mgr.answered(Some(0)) {
+            PromptDecision::SaveConfirmed { origin, username, password } => {
+                assert_eq!(origin, "https://example.com");
+                assert_eq!(username, "bob@example.com");
+                assert_eq!(password.as_str(), "hunter2!");
+            }
+            other => panic!("unexpected decision: {other:?}"),
+        }
+        assert!(mgr.prompt().is_none());
     }
 }

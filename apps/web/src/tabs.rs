@@ -97,9 +97,9 @@ pub struct Tab {
     pictures: super::Pictures,
     layout_pacing: super::LayoutPacing,
     pub url: String,
-    history: Vec<String>,
-    forward: Vec<String>,
-    scroll: i32,
+    pub(super) history: Vec<String>,
+    pub(super) forward: Vec<String>,
+    pub(super) scroll: i32,
     focus: Option<usize>,
     hover_css: bool,
     import_map: Vec<(String, String)>,
@@ -124,6 +124,10 @@ pub struct Tab {
     pub group: Option<usize>,
     /// A restored tab's address, loaded when it is first shown.
     pub restore: Option<String>,
+    /// A restored tab's scroll offset, applied when its restored page opens.
+    pub restore_scroll: Option<i32>,
+    /// Whether this tab slot is pinned (preserved across restarts).
+    pub pinned: bool,
     /// The tab agent control drives (at most one). Stays with the slot, like `group`.
     pub agent: bool,
     /// Per-tab WebKit session and active-page flag so tabs never leak framebuffers.
@@ -155,7 +159,7 @@ impl Tab {
             url: String::new(), history: Vec::new(), forward: Vec::new(), scroll: 0, focus: None, hover_css: false,
             import_map: Vec::new(), script_scroll: 0, view, frames: Vec::new(), images: Vec::new(), svgs: Vec::new(),
             moving: Vec::new(), frames_shown: 0, find: None, find_at: 0, marks: Vec::new(), title: String::new(), laid_zoom: sex_html::style::zoom(), blocked: 0,
-            jar: Default::default(), storage: Default::default(), jarbox: Jarbox::Own, group: None, restore: None, agent: false,
+            jar: Default::default(), storage: Default::default(), jarbox: Jarbox::Own, group: None, restore: None, restore_scroll: None, pinned: false, agent: false,
             webkit: None, page_uses_webkit: false, fault: None,
         }
     }
@@ -196,8 +200,18 @@ impl Browser {
         (0..self.strip_len()).map(|i| {
             let (title, url) = if i == self.active { (self.page.title.as_str(), self.url.as_str()) } else { (self.tabs[i].title.as_str(), self.tabs[i].url.as_str()) };
             let label = if !title.is_empty() { title } else if url.is_empty() { "New tab" } else { url.trim_start_matches("https://").trim_start_matches("http://") };
-            if self.tabs[i].agent && self.agent.on() { alloc::format!("{} · {label}", super::agent::NAME) } else { String::from(label) }
+            let pin = if self.tabs[i].pinned { "[Pin] " } else { "" };
+            if self.tabs[i].agent && self.agent.on() { alloc::format!("{pin}{} · {label}", super::agent::NAME) } else { alloc::format!("{pin}{label}") }
         }).collect()
+    }
+
+    pub(super) fn toggle_pin_tab(&mut self) {
+        if self.in_frame.is_some() || self.active >= self.strip_len() { return; }
+        let pinned = !self.tabs[self.active].pinned;
+        self.tabs[self.active].pinned = pinned;
+        web_record!("[web.tab.pinned] index={} pinned={}", self.active, pinned as u8);
+        self.save_session();
+        self.draw();
     }
 
     /// Shows tab `i`.
@@ -252,7 +266,15 @@ impl Browser {
         self.window.title(if title.is_empty() { b"Kaleidoscope" } else { &title });
         sex_pdx::serial_record!("[web.tab.shown] index={} count={} url={}", i, self.tabs.len(), crate::PRIVATE_DIAGNOSTICS.address(&self.url));
         // A restored tab loads the first time it shows.
-        if let Some(url) = self.tabs[i].restore.take() { return self.open(&url, false); }
+        if let Some(url) = self.tabs[i].restore.take() {
+            let scroll = self.tabs[i].restore_scroll.take();
+            self.open(&url, false);
+            if let Some(y) = scroll {
+                self.scroll = y.clamp(0, self.max_scroll());
+                self.draw();
+            }
+            return;
+        }
         self.save_session();
         self.draw();
     }
@@ -291,6 +313,10 @@ impl Browser {
         if self.panel_shown() { return self.close_panel(); }
         if self.strip_len() <= 1 { self.quit(); }
         let going = self.active;
+        if self.tabs[going].pinned {
+            web_record!("[web.tab.close_blocked] index={} reason=pinned", going);
+            return;
+        }
         let going_id = self.tabs[going].id;
         let next = if going + 1 < self.strip_len() { going + 1 } else { going - 1 };
         self.split = None;
@@ -313,6 +339,10 @@ impl Browser {
     /// Closes tab slot `index` (active or background) from the tab strip's `x` button.
     pub(super) fn close_tab_at(&mut self, index: usize) {
         if self.in_frame.is_some() || index >= self.strip_len() { return; }
+        if self.tabs[index].pinned {
+            web_record!("[web.tab.close_blocked] index={} reason=pinned", index);
+            return;
+        }
         if index == self.active { return self.close_tab(); }
         if self.split.is_some_and(|(l, r)| l == index || r == index) { self.split = None; }
         let going_id = self.tabs[index].id;

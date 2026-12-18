@@ -20,7 +20,7 @@ fn realm(url: &str, store: &Rc<RefCell<WebStorage>>, key: &str) -> Script<Docume
 }
 
 fn api(where_: &str) -> String {
-    format!("const chrome = __kaleidoscopeExt('demo', '{KEY}', {{name:'Demo', version:'1', manifest_version:3}}, {{hello:{{message:'Hi $1'}}}}, '{where_}');")
+    format!("const chrome = __kaleidoscopeExt('demo', '{KEY}', {{name:'Demo', version:'1', manifest_version:3, permissions:['storage','tabs']}}, {{hello:{{message:'Hi $1'}}}}, '{where_}');")
 }
 
 /// Delivers what each realm posted until both have been quiet for a while (so short
@@ -138,4 +138,43 @@ fn a_page_that_replaces_built_ins_gets_no_api_object() {
     page.dispatch("tick").unwrap();
     page.eval("console.log('stolen', stolen.length)", "check.js").unwrap();
     assert_eq!(logs(&mut page), ["stolen 0"]);
+}
+
+#[test]
+fn extension_storage_isolated_and_permissions_enforced() {
+    let store = Rc::new(RefCell::new(WebStorage::default()));
+    let mut ext_a = realm("https://a.example/", &store, KEY);
+    ext_a.eval(&format!("(async function(){{
+        const c = __kaleidoscopeExt('ext-a', '{KEY}', {{name:'A', version:'1', manifest_version:3, permissions:['storage']}}, {{}}, 'content');
+        await c.storage.local.set({{secret: 'alpha'}});
+        const t = await c.tabs.query({{active:true}});
+        const hasStorage = await c.permissions.contains({{permissions:['storage']}});
+        const hasTabs = await c.permissions.contains({{permissions:['tabs']}});
+        console.log('a', hasStorage, hasTabs, t[0].url === undefined);
+    }})()"), "a.js").unwrap();
+    ext_a.dispatch("tick").unwrap();
+    assert_eq!(logs(&mut ext_a), ["a true false true"]);
+
+    let mut ext_b = realm("https://a.example/", &store, KEY);
+    ext_b.eval(&format!("(async function(){{
+        const c = __kaleidoscopeExt('ext-b', '{KEY}', {{name:'B', version:'1', manifest_version:3, permissions:['storage']}}, {{}}, 'content');
+        const got = await c.storage.local.get('secret');
+        console.log('b', got.secret === undefined);
+    }})()"), "b.js").unwrap();
+    ext_b.dispatch("tick").unwrap();
+    assert_eq!(logs(&mut ext_b), ["b true"]);
+
+    // Extension without storage permission is denied.
+    let mut unprivileged = realm("https://a.example/", &store, KEY);
+    unprivileged.eval(&format!("(async function(){{
+        const c = __kaleidoscopeExt('ext-c', '{KEY}', {{name:'C', version:'1', manifest_version:3, permissions:[]}}, {{}}, 'content');
+        try {{
+            await c.storage.local.set({{x: 1}});
+            console.log('denied', false);
+        }} catch (e) {{
+            console.log('denied', String(e).includes('storage'));
+        }}
+    }})()"), "c.js").unwrap();
+    unprivileged.dispatch("tick").unwrap();
+    assert_eq!(logs(&mut unprivileged), ["denied true"]);
 }
