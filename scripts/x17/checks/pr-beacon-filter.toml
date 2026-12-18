@@ -10,7 +10,7 @@ proof = "P3"
 [[step]]
 send = "wifi"
 wait = 8
-expect = ['\[wifi\.link\.now\] up=1 ready=1', '\[wifi\.link\.now8\] polls=\d+']
+expect = ['\[wifi\.link\.now\] up=1 ready=1']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'BeaconLoss']
 
 [[step]]
@@ -19,7 +19,12 @@ wait = 15
 expect = ['score syscalls domains=\d+']
 
 [[step]]
-send = "wifi"
+send = "hw wifi.link.now8"
 wait = 30
 expect = ['\[wifi\.link\.now8\] polls=\d+']
 forbid = ['BeaconLoss']
+
+[[step]]
+send = "hw wifi.link.now9"
+wait = 5
+expect = ['\[wifi\.link\.now9\] messages=\d+ top=']
