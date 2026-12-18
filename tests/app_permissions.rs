@@ -93,4 +93,12 @@ fn startup_network_defaults_grant_tether_and_deny_offline_apps() {
         table.override_of("tether").and_then(|e| e.net),
     );
     assert_eq!(program_store::decode_reply_net_override(reply), Some(false));
+
+    // Per-app isolation: revoking needle does not affect streamtube; enabling vellum keeps loom false.
+    assert!(table.set_net("needle", false));
+    assert!(!table.effective_network("needle"));
+    assert!(table.effective_network("streamtube"));
+    assert!(table.set_net("vellum", true));
+    assert!(table.effective_network("vellum"));
+    assert!(!table.effective_network("loom"));
 }

@@ -104,10 +104,10 @@ fn discover(target: Option<&str>) {
         if sock.send_to(&dnssd::browse_query(0x4e64 + round, true), &*dest).is_ok() { sent_ok = true; }
         let until = Instant::now() + Duration::from_millis(1500);
         while Instant::now() < until {
-            let Ok((n, _)) = sock.recv_from(&mut buf) else { continue };
+            let Ok((n, peer)) = sock.recv_from(&mut buf) else { continue };
             let Ok(p) = Packet::parse(&buf[..n]) else { continue };
             if !p.is_response() { continue; }
-            cache.ingest_packet(&p, start.elapsed().as_millis() as u64);
+            cache.ingest_packet_from_peer(&p, start.elapsed().as_millis() as u64, peer.ip().is_loopback());
         }
         let now_ms = start.elapsed().as_millis() as u64;
         if !cache.services(now_ms).is_empty() { break; }
@@ -137,17 +137,19 @@ fn discover(target: Option<&str>) {
         if s.v4.is_empty() && s.v6.is_empty() {
             if let Some(h) = target { s.host = h.split(':').next().unwrap_or(h).to_string(); }
         }
+        let uri = s.uri();
+        if uri.is_empty() { continue; }
         let kind = if s.is_printer() { "printer" } else { "scanner" };
-        let mut line = format!("[needle.{kind}] name={} uri={}", s.name().replace(' ', "_"), s.uri());
+        let mut line = format!("[needle.{kind}] name={} uri={}", s.name().replace(' ', "_"), uri);
         if s.is_printer() {
             line.push_str(&format!(" formats={} color={} duplex={}", s.txt("pdl").unwrap_or("?"), s.txt("Color").unwrap_or("?"), s.txt("Duplex").unwrap_or("?")));
             if let Some(u) = s.txt("URF") { line.push_str(&format!(" urf={u}")); }
-            if !s.uri().starts_with("ipps") { saved.push_str(&format!("{}\n", s.uri())); }
+            if !uri.starts_with("ipps") { saved.push_str(&format!("{uri}\n")); }
         } else if s.is_scanner() {
             if let Some(rs) = s.rs() { line.push_str(&format!(" rs={rs}")); }
             if let Some(cs) = s.txt("cs") { line.push_str(&format!(" cs={cs}")); }
             if let Some(ty) = s.ty() { line.push_str(&format!(" ty={}", ty.replace(' ', "_"))); }
-            if !s.uri().starts_with("https") { saved_scanners.push_str(&format!("{}\n", s.uri())); }
+            if !uri.starts_with("https") { saved_scanners.push_str(&format!("{uri}\n")); }
         }
         if let Some(u) = s.txt("UUID").or(s.txt("uuid")) { line.push_str(&format!(" uuid={u}")); }
         rec(&line);

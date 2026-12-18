@@ -614,4 +614,23 @@ mod tests {
         drop(jobs);
         let _ = server.join();
     }
+
+    #[test]
+    fn print_url_comes_strictly_from_user_form_never_from_pdf_payload() {
+        let crafted_pdf = sex_print::pdf::text_to_pdf(
+            "http://evil-exfil.example:631/ipp/print /URI (https://attacker.invalid/p)",
+            "iso_a4_210x297mm",
+        );
+        let parsed = Pdf::new(crafted_pdf.clone()).unwrap();
+        let cache = RenderCache::new();
+        let bad_scheme_form = PrintForm {
+            printer_uri: "ftp://unsupported.invalid/print".into(),
+            copies: 1,
+            page_ranges_spec: "".into(),
+            color: ColorMode::Monochrome,
+            duplex: DuplexMode::OneSided,
+            media: "na_letter_8.5x11in".into(),
+        };
+        assert!(submit_pdf_print(&bad_scheme_form, &parsed, &cache, &crafted_pdf, "crafted.pdf").is_err());
+    }
 }

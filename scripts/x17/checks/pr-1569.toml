@@ -1,6 +1,6 @@
 # Megawave 5 Lane N9: IPP Everywhere printing, eSCL AirScan scanning, mDNS discovery,
 # and Loom / Vellum UI integration.
-name = "mw5-n9-printing-scanning"
+name = "pr-1569"
 about = "Verify needle mDNS discovery, IPP Everywhere printing, eSCL scanning, and upgraded-machine app startup without saved printers"
 proof = "P3"
 
