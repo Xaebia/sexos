@@ -43,7 +43,11 @@ programs = [
 ]
 firmware = ["*", "-NVGSP.PAK"]
 menu_drop = ["SexOS with NVIDIA GPU"]
-budget_mib = 128
+# 128 -> 132 (2026-12-18, x17 rollup #1504): Lite measured 125.9 MiB on master
+# 42a3ab1d0 and 130.0 with the rollup. Most of the +4.1 is #1387's shared font pool,
+# which ships in firmware/fonts.pack for every edition (flagship firmware 47.2 -> 49.9),
+# plus +0.4 boot services. One build serves every edition.
+budget_mib = 132
 
 [edition.server]
 name = "Server Desktop"
