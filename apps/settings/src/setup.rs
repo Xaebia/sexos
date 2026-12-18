@@ -470,8 +470,7 @@ mod tests {
 
     #[test]
     fn arabic_rtl_selection_suggests_ara_keyboard_and_cairo_zone() {
-        let mut s = Setup::new();
-        s.next(); // -> Language
+        let mut s = Setup::new(); // starts on Language
         let ar = sex_config::LANGUAGES.iter().position(|t| *t == "ar").unwrap();
         s.pick(ar);
         assert_eq!(s.speaks(), ar);
@@ -480,8 +479,6 @@ mod tests {
         assert!(s.suggests_layout(ara));
         s.pick(ara);
         assert_eq!(LAYOUTS[s.layout], "ara");
-        s.next(); // -> Wifi
-        s.skip_wifi(); // -> Zone
         assert_eq!(ZONES[s.suggested_zone()], "Africa/Cairo");
     }
 }

@@ -10016,6 +10016,7 @@ dependencies = [
 name = "sex-font"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "ttf-parser",
 ]
 

@@ -3,6 +3,14 @@
 //! dictionary (`data/japanese.txt`), pre-edit underline state, and paged candidate selection.
 //!
 //! No allocation and no IPC: Shell owns one [`Japanese`] and feeds it keys.
+//!
+//! Dictionary: `data/japanese.txt` is a hand-written seed of about 150 common
+//! readings, written for SexOS (GPL-3.0-only like this crate). The full
+//! dictionary is to come from Mozc's open-source dictionary
+//! (`src/data/dictionary_oss`, BSD-3-Clause, compatible with GPL-3), converted
+//! by a script into this same `reading word...` line format with its licence
+//! file kept beside it. SKK-JISYO (GPL-2.0-or-later) would also be compatible,
+//! but Mozc's carries word costs, which ranking needs.
 
 use crate::{CandidatePopup, Input, Outcome, PreeditUnderline, COMMIT_MAX, PAGE};
 

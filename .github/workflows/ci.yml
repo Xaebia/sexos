@@ -253,7 +253,7 @@ jobs:
     - name: Keyboard layouts, dead keys and Compose
       run: cargo test --locked -p sex-keymap
     - name: Fonts (fallbacks, colour emoji, bold and italic, hinting, darkening, gamma), icon set and theme tokens
-      run: cargo test --locked -p sex-font -p sex-icons -p sex-theme && python3 scripts/brand/icons.py --check
+      run: cargo test --locked -p sex-font -p sex-icons -p sex-theme --features sex-font/alloc && python3 scripts/brand/icons.py --check
     - name: Shaping (rustybuzz vs hb-shape), Arabic joining and bidi
       run: cargo test --locked -p sex-shape --features shaping
     - name: Shuttle userspace font fallback, RTL/BiDi shaping and font picker on the host
