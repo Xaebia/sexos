@@ -19,8 +19,14 @@ wait = 15
 expect = ['score syscalls domains=\d+']
 
 [[step]]
-send = "hw wifi.link.now8"
+send = "wifi"
 wait = 30
+forbid = ['BeaconLoss']
+
+# The pacing lines print with `wifi` but show only through `hw`.
+[[step]]
+send = "hw wifi.link.now8"
+wait = 5
 expect = ['\[wifi\.link\.now8\] polls=\d+']
 forbid = ['BeaconLoss']
 
