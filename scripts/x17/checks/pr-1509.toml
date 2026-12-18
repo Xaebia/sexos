@@ -1,6 +1,6 @@
 # Spindle `score syscalls` names the busiest domains (pd, name, per second), so an
 # idle x17 that spins can say which service does it.
-name = "pr-SYSC"
+name = "pr-1509"
 about = "score syscalls prints the machine rate and the busiest domains by name"
 proof = "P3"
 
