@@ -1351,3 +1351,34 @@ artifacts = ["sexos-v1.0.0.iso"]
 id = "limine_bios_install"
 action = "limine_bios_install"
 artifacts = ["sexos-v1.0.0.iso"]
+
+# TEST ONLY: Mesa NVK check programs (vendor/mesa-checks, prebuilt by the Mesa CI).
+[[stage]]
+id = "stage_nvk_device_check"
+action = "copy_file"
+src = "vendor/mesa-checks/nvk_sexos_device_check"
+dst = "iso_root/programs/nvk_device"
+
+[[stage]]
+id = "stage_nvk_compute_check"
+action = "copy_file"
+src = "vendor/mesa-checks/nvk_sexos_compute_check"
+dst = "iso_root/programs/nvk_compute"
+
+[[stage]]
+id = "stage_nvk_draw_check"
+action = "copy_file"
+src = "vendor/mesa-checks/nvk_sexos_draw_check"
+dst = "iso_root/programs/nvk_draw"
+
+[[stage]]
+id = "stage_nvk_window_check"
+action = "copy_file"
+src = "vendor/mesa-checks/nvk_sexos_window_check"
+dst = "iso_root/programs/nvk_window"
+
+[[stage]]
+id = "stage_nvk_scene_check"
+action = "copy_file"
+src = "vendor/mesa-checks/nvk_sexos_scene_check"
+dst = "iso_root/programs/nvk_scene"
