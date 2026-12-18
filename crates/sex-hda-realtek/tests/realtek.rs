@@ -332,6 +332,15 @@ fn alc287_asus_apply_all_and_jack_unsol_sequence() {
 }
 
 #[test]
+fn alc289_x17_never_matches_alc287_apply_gate() {
+    assert_eq!(Variant::of(0x10ec0289, 0x0010), Some(Variant::Alc245));
+    assert_eq!(Variant::of(0x10ec0289, 0x0000), Some(Variant::Alc215));
+    assert_ne!(Variant::of(0x10ec0289, 0x0010), Some(Variant::Alc287));
+    assert_ne!(Variant::of(0x10ec0289, 0x0000), Some(Variant::Alc287));
+    assert_eq!(Variant::of(0x10ec0287, 0x0000), Some(Variant::Alc287));
+}
+
+#[test]
 fn alc225_init_brings_up_a_plugged_headphone() {
     let mut m = Model::default();
     m.sense.insert(0x21, true);
