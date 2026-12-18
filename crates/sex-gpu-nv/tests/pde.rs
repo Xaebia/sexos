@@ -62,3 +62,49 @@ fn fresh_small_table_pairs_and_bounds() {
         assert_eq!(image, before);
     }
 }
+
+#[test]
+fn fresh_big_table_dual_pde_encoding_and_coexistence_with_small_table() {
+    use sex_gpu_nv::pde::{
+        big_table_pointer, install_fresh_big_table, install_fresh_small_table, BIG_TABLE_BYTES,
+    };
+    use sex_gpu_nv::pte::Aperture;
+
+    assert_eq!(BIG_TABLE_BYTES, 256);
+    let mut image = [0u8; 4096];
+    let base = 1u64 << 32;
+    let va = base + (3 << 21);
+
+    // 256-byte-aligned big-page table at non-4KiB offset 0x2000_0100.
+    let big_addr = 0x2000_0100u64;
+    let big_backing = 0x2000_0000..0x2000_1000;
+    let expected_big = (big_addr >> 4) | (1 << 1); // LocalVideo aperture=1
+    assert_eq!(big_table_pointer(big_backing.clone(), big_addr, Aperture::LocalVideo), Some(expected_big));
+    assert_eq!(
+        big_table_pointer(0x5000_0000..0x5000_1000, 0x5000_0200, Aperture::CoherentSystem),
+        Some((0x5000_0200 >> 4) | (2 << 1) | (1 << 3))
+    );
+
+    // Install small table first in high word [8..16], then big table in low word [0..8].
+    let small_addr = 0x2001_0000u64;
+    let small_backing = small_addr..small_addr + 4096;
+    assert_eq!(install_fresh_small_table(&mut image, base, va, small_backing, small_addr), Some(()));
+    assert_eq!(install_fresh_big_table(&mut image, base, va, big_backing.clone(), big_addr), Some(()));
+
+    let slot_off = 3 * 16;
+    assert_eq!(u64::from_le_bytes(image[slot_off..slot_off + 8].try_into().unwrap()), expected_big);
+    assert_eq!(
+        u64::from_le_bytes(image[slot_off + 8..slot_off + 16].try_into().unwrap()),
+        (small_addr >> 4) | (1 << 1)
+    );
+
+    // Re-installing big table on occupied slot fails without mutating.
+    let before = image;
+    assert_eq!(install_fresh_big_table(&mut image, base, va, big_backing.clone(), big_addr), None);
+    assert_eq!(image, before);
+
+    // Rejects unaligned (<256B), truncated backing, and out-of-range.
+    assert!(big_table_pointer(big_backing.clone(), big_addr + 128, Aperture::LocalVideo).is_none());
+    assert!(big_table_pointer(big_addr..big_addr + 255, big_addr, Aperture::LocalVideo).is_none());
+    assert!(big_table_pointer(0..u64::MAX, 1 << 37, Aperture::LocalVideo).is_none());
+}
