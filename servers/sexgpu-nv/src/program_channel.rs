@@ -215,8 +215,29 @@ pub(super) fn proof(
         }
         log!("{} phase=lanes count={} first_chid={} last_chid={}", LABEL, 1 + EXTRA_LANES,
             slot_b.chid(), extra_slots[EXTRA_LANES - 1].chid());
-        core::hint::black_box((&tree_b, &tables_b, &extra_trees, &extra_tables, &held, &tail));
-        super::nvk_v3_fixture::serve_lanes(&mut all, session, bar0, &mut clock)
+        #[cfg(feature = "organza-service")]
+        {
+            // The last lane is Organza's (Display's compositor): no app Open lands there.
+            let lane = all[EXTRA_LANES].take().unwrap_or_else(|| stop(LABEL, "organza_lane", Error::Gsp("lane missing")));
+            let bytes = super::organza_service::DMA_BYTES;
+            log!("{} phase=organza_lane lane={} dma_tail={} want={}", LABEL, EXTRA_LANES, tail.len(), bytes);
+            let mut organza = if tail.len() >= bytes {
+                let Dma { cpu, bus } = core::mem::replace(&mut tail, Dma::new(&mut [], 0));
+                let (mine, rest) = cpu.split_at_mut(bytes);
+                tail = Dma::new(rest, bus + bytes as u64);
+                super::organza_service::Organza::start(lane, Dma::new(mine, bus), session, bar0, &mut clock)
+            } else {
+                None
+            };
+            core::hint::black_box((&tree_b, &tables_b, &extra_trees, &extra_tables, &held, &tail));
+            super::nvk_v3_fixture::serve_lanes_with(&mut all[..EXTRA_LANES], session, bar0, &mut clock,
+                |session, bar0, clock, m| organza.as_mut().is_some_and(|o| o.handle(session, bar0, clock, m)))
+        }
+        #[cfg(not(feature = "organza-service"))]
+        {
+            core::hint::black_box((&tree_b, &tables_b, &extra_trees, &extra_tables, &held, &tail));
+            super::nvk_v3_fixture::serve_lanes(&mut all, session, bar0, &mut clock)
+        }
     }
     // The 3D engine on program 1's own channel (the queue's C797 object).
     control(&mut b, session, bar0, &mut clock, chip, Kind::Graphics);

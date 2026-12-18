@@ -146,6 +146,8 @@ mod nvk_submit;
 mod nvk_v3_fixture;
 #[cfg(feature = "diagnostic-nvk-program-channels")]
 mod program_channel;
+#[cfg(feature = "organza-service")]
+mod organza_service;
 #[cfg(any(feature = "gpu-clean-release", feature = "nvk-resource-v2-plan", feature = "diagnostic-vram-alloc", feature = "diagnostic-vram-memlist", feature = "diagnostic-gsp-reload", feature = "diagnostic-sysmem-copy", feature = "diagnostic-compute-admission", feature = "diagnostic-compute-gr-child", feature = "diagnostic-compute-gr-fresh-c56f", feature = "diagnostic-hdmi-prepare", feature = "diagnostic-hdmi-scdc-readback", feature = "diagnostic-hdmi-i2c-402c-ports", feature = "diagnostic-hdmi-i2c-402c-read"))]
 mod vtd_guard;
 #[cfg(any(feature = "diagnostic-gsp-reload", feature = "diagnostic-copy-gsp-unload", feature = "gpu-clean-release"))]

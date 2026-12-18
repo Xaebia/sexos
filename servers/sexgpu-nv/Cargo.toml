@@ -8,6 +8,7 @@ description = "sexgpu-nv: SexOS's native NVIDIA GPU service (GSP-RM boot on Ampe
 [dependencies]
 sex-pdx = { path = "../../crates/sex-pdx" }
 sex-gpu-nv = { path = "../../crates/sex-gpu-nv" }
+organza = { path = "../../crates/organza", optional = true }
 sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
 linked_list_allocator = "0.10.5"
 
@@ -105,6 +106,9 @@ diagnostic-nvk-program-vram = ["diagnostic-nvk-program-channels"]
 diagnostic-nvk-program-irq = ["diagnostic-nvk-program-channels"]
 # Program 1 serves NVK v3 rings to program rows (nvkpin, Mesa) after program 0 closes.
 nvk-program-service = ["diagnostic-nvk-program-channels"]
+# Organza (Display's GPU compositor) on the last program lane, driven by the
+# service's own session; self-test at start, Display frames once paired.
+organza-service = ["nvk-program-service", "dep:organza"]
 diagnostic-compute-gr-mesa-add-one = ["diagnostic-compute-gr-fresh-token"]
 diagnostic-compute-gr-vram-add-one = ["diagnostic-compute-gr-fresh-token"]
 nvk-submit-service = ["diagnostic-compute-gr-mesa-add-one"]
