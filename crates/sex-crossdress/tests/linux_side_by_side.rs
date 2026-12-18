@@ -97,6 +97,8 @@ struct SessionHost {
     committed_tile: Option<(TileRect, Vec<u32>, u32, u32)>,
     tile_rect: TileRect,
     now: u64,
+    polls: u32,
+    arm_paste_on_poll: Option<u32>,
 }
 
 impl SessionHost {
@@ -110,6 +112,8 @@ impl SessionHost {
             committed_tile: None,
             tile_rect,
             now: 1_700_000_000_000_000_000,
+            polls: 0,
+            arm_paste_on_poll: None,
         }
     }
 }
@@ -120,7 +124,14 @@ impl LinuxHost for SessionHost {
     fn sound(&mut self) -> &mut dyn SoundSink { &mut self.sound }
     fn stdout(&mut self, _fd: u32, bytes: &[u8]) { self.stdout_log.extend_from_slice(bytes); }
     fn now_ns(&mut self) -> u64 { self.now }
-    fn poll_events(&mut self) -> Vec<InputEvent> { core::mem::take(&mut self.pending_events) }
+    fn poll_events(&mut self) -> Vec<InputEvent> {
+        self.polls += 1;
+        let mut out = core::mem::take(&mut self.pending_events);
+        if self.arm_paste_on_poll == Some(self.polls) {
+            out.push(InputEvent::UserPaste);
+        }
+        out
+    }
     fn on_surface_commit(&mut self, surfaces: &[&SurfaceFrame]) {
         if let Some(sf) = surfaces.iter().find(|s| s.mapped) {
             self.committed_tile = Some((self.tile_rect, sf.pixels.clone(), sf.width, sf.height));
@@ -267,6 +278,13 @@ fn three_isolated_linux_apps_run_side_by_side_with_files_clipboard_audio_and_cle
     gui_host.pending_events.push(InputEvent::PointerMove { x: 40, y: 20 });
     gui_host.pending_events.push(InputEvent::Scroll { delta_y: -1 });
 
+    // Confirm symlink escape in /home pointing outside the confined root is blocked.
+    env.fs.borrow_mut().add_symlink("/home/host_leak", "/etc/shadow");
+    assert_eq!(
+        cli_host.fs().stat("/home/host_leak"),
+        Err(sex_crossdress::bridge::FsError::PermissionDenied)
+    );
+
     // Pre-allocate guest shm via memfd_create + ftruncate + mmap inside Cell 2!
     let gui_mem = gui_proc.handle_syscall(9, [0, 8192, 3, 0x22, u64::MAX, 0], &mut gui_host) as u64;
     let shm_fd = gui_proc.handle_syscall(319, [gui_mem, 0, 0, 0, 0, 0], &mut gui_host) as i32;
@@ -403,22 +421,29 @@ fn three_isolated_linux_apps_run_side_by_side_with_files_clipboard_audio_and_cle
     assert_eq!(env.sound.borrow().frames.len(), 4);
     assert_eq!(env.sound.borrow().active_slots(), 0, "Bell sound sink must have zero hung slots on exit");
 
-    // Drive Cell 2 Wayland socket + clipboard pull + surface commit + input events -> exit_group(0)
+    // Drive Cell 2 Wayland socket + verify background clipboard read is blocked without UserPaste!
+    // Poll #5 delivers the explicit UserPaste gesture before step 5 retries the pull.
+    gui_host.arm_paste_on_poll = Some(5);
     let mut gui_vcpu = ScriptedVcpu::new();
     let wire_len = wire.len() as u64;
-    gui_vcpu.push(|r| sys(r, 41, [1, 1, 0, 0, 0, 0])); // socket(AF_UNIX)
-    gui_vcpu.push(move |r| sys(r, 42, [r.rax, gui_mem, 28, 0, 0, 0])); // connect wayland-0
-    // save wl_fd in r12
+    gui_vcpu.push(|r| sys(r, 41, [1, 1, 0, 0, 0, 0])); // step 1: socket(AF_UNIX)
+    gui_vcpu.push(move |r| sys(r, 42, [r.rax, gui_mem, 28, 0, 0, 0])); // step 2: connect wayland-0
     gui_vcpu.push(move |r| {
         assert_eq!(r.rax, 0);
         // find fd: since stdin/out/err=0..2, shm_fd=3, socket=4
-        sys(r, 1, [4, gui_mem + 128, wire_len, 0, 0, 0])
+        sys(r, 1, [4, gui_mem + 128, wire_len, 0, 0, 0]) // step 3: Wayland setup + commit
     });
-    // Now pull clipboard via Wayland data_device opcode 101 right after commit
+    // Step 4: Background pull attempt BEFORE UserPaste -> must NOT touch HostClipboard (`pastes == 0`).
     let pull_wire = wl_msg(16, 101, &wl_str("text/plain;charset=utf-8"));
     let pull_len = pull_wire.len() as u64;
     gui_proc.cell.write_user(gui_mem + 2048, &pull_wire).unwrap();
     gui_vcpu.push(move |r| sys(r, 1, [4, gui_mem + 2048, pull_len, 0, 0, 0]));
+    // Step 5: Poll #5 has just delivered UserPaste; verify background attempt had 0 pastes, then retry.
+    let clip_check = Rc::clone(&env.clip);
+    gui_vcpu.push(move |r| {
+        assert_eq!(clip_check.borrow().pastes, 0, "no background clipboard read allowed");
+        sys(r, 1, [4, gui_mem + 2048, pull_len, 0, 0, 0])
+    });
     // Drain Wayland events (registry globals + configure + key/pointer/scroll + clipboard offer)
     gui_vcpu.push(move |r| sys(r, 0, [4, gui_mem + 4096, 1024, 0, 0, 0]));
     gui_vcpu.push(|r| {
@@ -427,6 +452,7 @@ fn three_isolated_linux_apps_run_side_by_side_with_files_clipboard_audio_and_cle
     });
 
     assert_eq!(gui_proc.run(&mut gui_vcpu, &mut gui_host), LinuxStop::Exited(0));
+    assert_eq!(env.clip.borrow().pastes, 1, "exactly one user-initiated clipboard read");
 
     // Verify Cell 2 committed surface renders into tile 2 without corrupting neighboring tiles!
     let (rect, pixels, sw, sh) = gui_host.committed_tile.expect("GUI surface committed");

@@ -265,6 +265,7 @@ pub trait GuestFsBackend {
 pub struct InMemoryFs {
     dirs: BTreeMap<String, u64>,
     files: BTreeMap<String, (u64, Vec<u8>)>,
+    symlinks: BTreeMap<String, String>,
     next_ino: u64,
 }
 
@@ -279,6 +280,7 @@ impl Default for InMemoryFs {
         Self {
             dirs,
             files: BTreeMap::new(),
+            symlinks: BTreeMap::new(),
             next_ino: 100,
         }
     }
@@ -289,6 +291,19 @@ impl InMemoryFs {
         let i = self.next_ino;
         self.next_ino += 1;
         i
+    }
+
+    pub fn add_symlink(&mut self, link_path: &str, target: &str) {
+        self.symlinks.insert(String::from(link_path), String::from(target));
+    }
+
+    fn reject_if_symlink(&self, host_path: &str) -> Result<(), FsError> {
+        for (link, _) in &self.symlinks {
+            if host_path == link || host_path.starts_with(&format!("{link}/")) {
+                return Err(FsError::PermissionDenied);
+            }
+        }
+        Ok(())
     }
 
     fn parent_exists(&self, path: &str) -> bool {
@@ -302,6 +317,7 @@ impl InMemoryFs {
 
 impl GuestFsBackend for InMemoryFs {
     fn stat(&self, host_path: &str) -> Result<FsStat, FsError> {
+        self.reject_if_symlink(host_path)?;
         if let Some(&ino) = self.dirs.get(host_path) {
             return Ok(FsStat {
                 is_dir: true,
@@ -322,6 +338,7 @@ impl GuestFsBackend for InMemoryFs {
     }
 
     fn read_at(&self, host_path: &str, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
+        self.reject_if_symlink(host_path)?;
         if self.dirs.contains_key(host_path) {
             return Err(FsError::IsDir);
         }
@@ -336,6 +353,7 @@ impl GuestFsBackend for InMemoryFs {
     }
 
     fn write_at(&mut self, host_path: &str, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        self.reject_if_symlink(host_path)?;
         if self.dirs.contains_key(host_path) {
             return Err(FsError::IsDir);
         }
@@ -352,6 +370,7 @@ impl GuestFsBackend for InMemoryFs {
     }
 
     fn create_file(&mut self, host_path: &str, truncate: bool, excl: bool) -> Result<(), FsError> {
+        self.reject_if_symlink(host_path)?;
         if self.dirs.contains_key(host_path) {
             return Err(FsError::IsDir);
         }
@@ -373,12 +392,14 @@ impl GuestFsBackend for InMemoryFs {
     }
 
     fn truncate(&mut self, host_path: &str, size: u64) -> Result<(), FsError> {
+        self.reject_if_symlink(host_path)?;
         let (_, buf) = self.files.get_mut(host_path).ok_or(FsError::NotFound)?;
         buf.resize(size as usize, 0);
         Ok(())
     }
 
     fn mkdir(&mut self, host_path: &str) -> Result<(), FsError> {
+        self.reject_if_symlink(host_path)?;
         if self.dirs.contains_key(host_path) || self.files.contains_key(host_path) {
             return Err(FsError::AlreadyExists);
         }
@@ -391,6 +412,7 @@ impl GuestFsBackend for InMemoryFs {
     }
 
     fn unlink(&mut self, host_path: &str) -> Result<(), FsError> {
+        self.reject_if_symlink(host_path)?;
         if self.dirs.contains_key(host_path) {
             return Err(FsError::IsDir);
         }
@@ -398,6 +420,7 @@ impl GuestFsBackend for InMemoryFs {
     }
 
     fn rmdir(&mut self, host_path: &str) -> Result<(), FsError> {
+        self.reject_if_symlink(host_path)?;
         if !self.dirs.contains_key(host_path) {
             return Err(FsError::NotFound);
         }
@@ -412,6 +435,8 @@ impl GuestFsBackend for InMemoryFs {
     }
 
     fn rename(&mut self, from_host: &str, to_host: &str) -> Result<(), FsError> {
+        self.reject_if_symlink(from_host)?;
+        self.reject_if_symlink(to_host)?;
         if !self.parent_exists(to_host) {
             return Err(FsError::NotFound);
         }
@@ -423,6 +448,7 @@ impl GuestFsBackend for InMemoryFs {
     }
 
     fn list_dir(&self, host_path: &str) -> Result<Vec<FsDirEntry>, FsError> {
+        self.reject_if_symlink(host_path)?;
         let Some(&self_ino) = self.dirs.get(host_path) else {
             return Err(if self.files.contains_key(host_path) {
                 FsError::NotDir
@@ -542,9 +568,16 @@ pub struct ClipboardBridge {
     pub mime: String,
     pub payload: Vec<u8>,
     pub serial: u32,
+    user_paste_armed: bool,
 }
 
 impl ClipboardBridge {
+    /// Arms one explicit user-initiated paste read (e.g., Ctrl+V / host Paste).
+    /// Without arming, guest clipboard reads are denied without touching `HostClipboard`.
+    pub fn arm_user_paste(&mut self) {
+        self.user_paste_armed = true;
+    }
+
     pub fn push_from_guest(
         &mut self,
         mime: &str,
@@ -568,6 +601,10 @@ impl ClipboardBridge {
         requested_mime: &str,
         host: &mut (impl HostClipboard + ?Sized),
     ) -> Result<(&str, &[u8]), ClipboardError> {
+        if !self.user_paste_armed {
+            return Err(ClipboardError::Denied);
+        }
+        self.user_paste_armed = false;
         let clean_mime = sanitize_mime(requested_mime)?;
         let text = host.paste_utf8()?;
         if text.len() > MAX_CLIPBOARD_BYTES {
@@ -825,6 +862,14 @@ mod tests {
         assert_eq!(resolve_confined_path("/home", "/etc/passwd", &table), Err(PathError::OutsideMount));
         assert_eq!(resolve_confined_path("/home", "bad\\win\\path", &table), Err(PathError::Backslash));
         assert_eq!(resolve_confined_path("/home", "bad\0path", &table), Err(PathError::NullByte));
+
+        // Symlinks inside /home pointing out to host files are strictly refused.
+        let mut fs = InMemoryFs::default();
+        fs.add_symlink("/home/host_etc", "/etc/passwd");
+        assert_eq!(fs.stat("/home/host_etc"), Err(FsError::PermissionDenied));
+        let mut tmp = [0u8; 32];
+        assert_eq!(fs.read_at("/home/host_etc", 0, &mut tmp), Err(FsError::PermissionDenied));
+        assert_eq!(fs.read_at("/home/host_etc/sub", 0, &mut tmp), Err(FsError::PermissionDenied));
     }
 
     #[test]
@@ -836,11 +881,19 @@ mod tests {
         assert_eq!(sanitize_mime("application/x-evil-exec"), Err(ClipboardError::UnsafeMime));
         assert_eq!(sanitize_mime("TEXT/PLAIN;CHARSET=UTF-8").unwrap(), "text/plain;charset=utf-8");
 
-        // Native SexOS -> Linux guest
+        // Native SexOS -> Linux guest MUST be denied when no user paste gesture occurred!
         host.copy_utf8("hello from SilkShell").unwrap();
+        assert_eq!(bridge.pull_to_guest("text/plain;charset=utf-8", &mut host), Err(ClipboardError::Denied));
+        assert_eq!(host.pastes, 0);
+
+        // Armed after explicit user paste gesture -> single read succeeds, then disarms.
+        bridge.arm_user_paste();
         let (mime, data) = bridge.pull_to_guest("text/plain;charset=utf-8", &mut host).unwrap();
         assert_eq!(mime, "text/plain;charset=utf-8");
         assert_eq!(data, b"hello from SilkShell");
+        assert_eq!(host.pastes, 1);
+        assert_eq!(bridge.pull_to_guest("text/plain;charset=utf-8", &mut host), Err(ClipboardError::Denied));
+        assert_eq!(host.pastes, 1);
 
         // Linux guest -> Native SexOS
         bridge.push_from_guest("UTF8_STRING", "reply from Linux 🦀".as_bytes(), &mut host).unwrap();
