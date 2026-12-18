@@ -45,3 +45,12 @@ from.
   child), the address, the value expected there and the value now.
 - `sexbuild run` sets that variable for the tools it starts.
 - The gate does not count those lines as progress and prints them with its evidence.
+
+## Outcome (2026-12-18)
+
+The cause was not the assembler: Files dropped the ninth request that arrived
+during one drive wait. See `2026-12-18-files-kept-only-eight-waiting-requests.md`.
+With the fix, a KVM runner built the whole staged workspace on SexOS (91 crates in
+434.8 s, the fresh second build in 15.8 s) in fork run 50206425783. The twenty
+test copies of the native job are gone again; the whole-workspace build stays on
+for runners with KVM.
