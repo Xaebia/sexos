@@ -3962,8 +3962,22 @@ fn service_next_request(next: &mut Option<sex_pdx::PdxMessage>){
         block_buffer_view(msg.caller_pd, _buf_cap, size,
             if matches!(cmd, BLOCK_READ | BLOCK_RAW_READ | BLOCK_SD_READ) { WRITE } else { READ })
     } else { None };
+    // Enforce pure caller authorization across ALL 5 BLOCK_SD_* opcodes (`sexfiles` peer only).
+    let sd_cmd = matches!(
+        cmd,
+        BLOCK_SD_STATUS | BLOCK_SD_READ | BLOCK_SD_WRITE | BLOCK_SD_SYNC | BLOCK_SD_EJECT
+    );
+    let sd_caller_ok = if sd_cmd {
+        let peer = sex_pdx::memory_region_info(SLOT_BLOCK_BUFFER).ok().and_then(|i| i.peer_pd);
+        sdhci::sd_block_caller_allowed(msg.caller_pd, peer)
+    } else {
+        true
+    };
     // [sexblock.abi.request.decode] — dispatch on typed command
-    let reply_val: u64 = if io
+    let reply_val: u64 = if !sd_caller_ok {
+        serial_println!("[sexdrive.sd.refused] caller={} cmd={}", msg.caller_pd, cmd);
+        BLOCK_ERR_NO_DEVICE
+    } else if io
         && (size == 0 || size > BLOCK_MAX_RUN || offset % BLOCK_SECTOR_SIZE != 0) {
         BLOCK_ERR_BAD_LEN
     } else if powered_down() && cmd != BLOCK_CAPACITY {

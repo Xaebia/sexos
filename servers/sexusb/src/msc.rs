@@ -2,6 +2,17 @@
 //! USB Mass Storage Class (MSC) protocol framing: Bulk-Only Transport (BOT `0x50`) and
 //! USB Attached SCSI Protocol (UASP `0x62` + Pipe Usage `0x24`), multi-LUN discovery, and
 //! removable card-reader media-change SCSI sense handling (`#![no_std]`, zero-heap).
+//!
+//! Reference Linux driver citations & named protocol assumptions:
+//! - Linux `drivers/usb/storage/usb.c` & `drivers/usb/storage/protocol.c` & `scsiglue.c`:
+//!   - Bulk-Only Transport (`USB_PR_BULK = 0x50`, `US_SC_SCSI = 0x06`, `US_SC_RBC = 0x01`):
+//!     31-byte CBW (`US_BULK_CB_SIGN = 0x43425355`) -> bulk data -> 13-byte CSW (`US_BULK_CS_SIGN = 0x53425355`).
+//!   - Removable card readers emit SCSI Sense `0x02/0x3A` (`NOT READY / MEDIUM NOT PRESENT`) and
+//!     `0x06/0x28` (`UNIT ATTENTION / NOT READY TO READY CHANGE`) across `TEST UNIT READY`.
+//! - Linux `drivers/usb/storage/uas.c` (`UAS` USB Attached SCSI `USB_PR_UAS = 0x62`):
+//!   - USB Pipe Usage class-specific descriptor (`bDescriptorType = 0x24`) maps endpoints to
+//!     `CMD_PIPE_ID = 1`, `STATUS_PIPE_ID = 2`, `DATA_IN_PIPE_ID = 3`, `DATA_OUT_PIPE_ID = 4`.
+//!   - Command IU (`IU_ID_COMMAND = 0x01`, 32B big-endian tag/LUN) and Sense/Response IU (`0x03`/`0x04`).
 
 pub const USB_CLASS_MASS_STORAGE: u8 = 0x08;
 pub const USB_SUBCLASS_SCSI: u8 = 0x06;
@@ -455,5 +466,19 @@ mod tests {
         assert_eq!(parse_report_luns(&raw, &mut luns), 2);
         assert_eq!(&luns[..2], &[0, 1]);
         assert_eq!(cdb_start_stop_unit(true, false), [0x1B, 0, 0, 0, 0x02, 0]);
+    }
+
+    #[test]
+    fn hw_replay_bot_cbw_and_sense_transition_sequence() {
+        // Hardware replay framing check: BOT INQUIRY CBW bytes + card-reader UNIT ATTENTION -> READY.
+        let mut cbw = [0u8; 31];
+        encode_bot_cbw(1, 36, true, 0, &[0x12, 0, 0, 0, 36, 0], &mut cbw);
+        assert_eq!(u32::from_le_bytes(cbw[0..4].try_into().unwrap()), BOT_CBW_SIG);
+        assert_eq!(cbw[12], 0x80);
+        assert_eq!(cbw[14], 6);
+        assert_eq!(cbw[15], 0x12);
+        assert_eq!(decode_sense_action(0x06, 0x28, 0x00), SenseAction::UnitAttentionChanged);
+        assert_eq!(decode_sense_action(0x07, 0x27, 0x00), SenseAction::WriteProtected);
+        assert_eq!(decode_sense_action(0x00, 0x00, 0x00), SenseAction::Ready);
     }
 }

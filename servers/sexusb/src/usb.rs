@@ -35,9 +35,7 @@ mod uvc;
 #[path = "sleep.rs"]
 mod sleep;
 #[path = "eject_guard.rs"]
-mod eject_guard;
-#[path = "eject_guard.rs"]
-mod eject_guard;
+pub(crate) mod eject_guard;
 #[path = "msc.rs"]
 mod msc;
 #[path = "ctap2_hid.rs"]
@@ -66,13 +64,20 @@ pub enum Role { None, Keyboard, Pointer, Hub, Media, PointerMedia, Fido }
 #[derive(Clone, Copy)]
 struct Storage {
     active: bool,
+    uasp: bool,
     iface: u8,
+    alt: u8,
+    lun: u8,
     in_ep: u8,
     out_ep: u8,
     in_dci: u32,
     out_dci: u32,
+    cmd_dci: u32,
+    sts_dci: u32,
     in_ring: Ring,
     out_ring: Ring,
+    cmd_ring: Ring,
+    sts_ring: Ring,
     io: (u64, u64),
     tag: u32,
     block: u32,
@@ -84,7 +89,9 @@ struct Storage {
 }
 impl Storage {
     const fn empty() -> Self {
-        Storage { active: false, iface: 0, in_ep: 0, out_ep: 0, in_dci: 0, out_dci: 0, in_ring: Ring::empty(), out_ring: Ring::empty(),
+        Storage { active: false, uasp: false, iface: 0, alt: 0, lun: 0, in_ep: 0, out_ep: 0,
+            in_dci: 0, out_dci: 0, cmd_dci: 0, sts_dci: 0,
+            in_ring: Ring::empty(), out_ring: Ring::empty(), cmd_ring: Ring::empty(), sts_ring: Ring::empty(),
             io: (0, 0), tag: 1, block: 512, blocks: 0, disk: 0, read_only: false, name: [0; 40], name_len: 0 }
     }
 }
@@ -461,6 +468,8 @@ impl Usb {
             );
         }
         let msc = bot_msc.map(|m| (m.iface, (m.data_in.addr, m.data_in.mps, m.data_in.burst), (m.data_out.addr, m.data_out.mps, m.data_out.burst)));
+        let uasp_only = msc.is_none() && uasp_msc.is_some();
+        let has_storage = msc.is_some() || uasp_only;
         while at + 2 <= cfg.len() {
             let len = cfg[at] as usize;
             if len < 2 || at + len > cfg.len() { break; }
@@ -494,18 +503,18 @@ impl Usb {
         }
         let _ = protocol;
         if picks.iter().flatten().any(|p| p.hub) { picks.iter_mut().for_each(|p| if p.as_ref().is_some_and(|p| !p.hub) { *p = None; }); }
-        if msc.is_some() { picks = [None, None, None]; }
+        if has_storage { picks = [None, None, None]; }
         // Nothing else to drive: perhaps a network adapter (its ECM function may be in
         // another configuration, as on Realtek RTL8152/8153).
-        if msc.is_none() && picks.iter().all(|p| p.is_none()) && self.try_bt(i, cfg, config_value, speed)? { return Ok(i); }
-        if msc.is_none() && picks.iter().all(|p| p.is_none()) && self.try_fingerprint(i, cfg, config_value)? { return Ok(i); }
-        if msc.is_none() && picks.iter().all(|p| p.is_none()) && self.try_ether(i, configs)? { return Ok(i); }
+        if !has_storage && picks.iter().all(|p| p.is_none()) && self.try_bt(i, cfg, config_value, speed)? { return Ok(i); }
+        if !has_storage && picks.iter().all(|p| p.is_none()) && self.try_fingerprint(i, cfg, config_value)? { return Ok(i); }
+        if !has_storage && picks.iter().all(|p| p.is_none()) && self.try_ether(i, configs)? { return Ok(i); }
         if let Some(cam) = uvc_cam {
-            if msc.is_none() && picks.iter().all(|p| p.is_none()) && self.try_uvc(i, cam, config_value, speed)? { return Ok(i); }
+            if !has_storage && picks.iter().all(|p| p.is_none()) && self.try_uvc(i, cam, config_value, speed)? { return Ok(i); }
         }
         // A sound card; a headset's buttons (its HID interface) are driven next to it,
         // without choosing the configuration again (that would stop the sound).
-        let audio = msc.is_none() && !picks.iter().flatten().any(|p| p.hub) && self.try_audio(i, configs)?;
+        let audio = !has_storage && !picks.iter().flatten().any(|p| p.hub) && self.try_audio(i, configs)?;
         if audio {
             let same = self.audio_config(i) == Some(config_value);
             if !same { picks = [None, None, None]; }
@@ -542,6 +551,32 @@ impl Usb {
                 io: mem.reports[0], ..Storage::empty() };
             add |= (1 << in_dci) | (1 << out_dci);
             last_dci = last_dci.max(in_dci).max(out_dci);
+        } else if let Some(u) = uasp_msc {
+            let in_dci = (u.data_in.addr & 0xf) as u32 * 2 + 1;
+            let out_dci = (u.data_out.addr & 0xf) as u32 * 2;
+            let cmd_dci = (u.cmd_out.addr & 0xf) as u32 * 2;
+            let sts_dci = (u.status_in.addr & 0xf) as u32 * 2 + 1;
+            let mut in_ring = Ring::empty();
+            in_ring.init(mem.rings[0].0, mem.rings[0].1, 256);
+            let mut out_ring = Ring::empty();
+            out_ring.init(mem.rings[1].0, mem.rings[1].1, 256);
+            let mut cmd_ring = Ring::empty();
+            cmd_ring.init(mem.rings[2].0, mem.rings[2].1, 128);
+            let mut sts_ring = Ring::empty();
+            sts_ring.init(mem.rings[2].0 + 2048, mem.rings[2].1 + 2048, 128);
+            self.endpoint_context_burst(i, in_dci, 6, u.data_in.mps & 0x7ff, u.data_in.burst, in_ring.dequeue_pointer());
+            self.endpoint_context_burst(i, out_dci, 2, u.data_out.mps & 0x7ff, u.data_out.burst, out_ring.dequeue_pointer());
+            self.endpoint_context_burst(i, cmd_dci, 2, u.cmd_out.mps & 0x7ff, u.cmd_out.burst, cmd_ring.dequeue_pointer());
+            self.endpoint_context_burst(i, sts_dci, 6, u.status_in.mps & 0x7ff, u.status_in.burst, sts_ring.dequeue_pointer());
+            self.dev[i].storage = Storage {
+                active: true, uasp: true, iface: u.iface, alt: u.alt,
+                in_ep: u.data_in.addr, out_ep: u.data_out.addr,
+                in_dci, out_dci, cmd_dci, sts_dci,
+                in_ring, out_ring, cmd_ring, sts_ring,
+                io: mem.reports[0], ..Storage::empty()
+            };
+            add |= (1 << in_dci) | (1 << out_dci) | (1 << cmd_dci) | (1 << sts_dci);
+            last_dci = last_dci.max(in_dci).max(out_dci).max(cmd_dci).max(sts_dci);
         }
         if add != 1 {
             // Endpoints a sound card configured stay inside the slot's context entries.
@@ -551,6 +586,10 @@ impl Usb {
             self.x.command_ok(mem.in_ctx.0 as u32, (mem.in_ctx.0 >> 32) as u32, 0, (trb::CONFIGURE_ENDPOINT << 10) | (slot << 24))?;
         }
         if !audio { self.set(i, 0x00, 9, config_value as u16, 0)?; }
+        if self.dev[i].storage.active && self.dev[i].storage.uasp && self.dev[i].storage.alt != 0 {
+            let (iface, alt) = (self.dev[i].storage.iface, self.dev[i].storage.alt);
+            self.set(i, 0x01, 11, alt as u16, iface as u16)?;
+        }
         if self.dev[i].storage.active {
             if let Err(e) = self.start_storage(i) {
                 log!("[sexusb.storage.fail] slot={} reason={:?}", slot, e);
@@ -1168,6 +1207,14 @@ impl Usb {
             if n < name.len() && (0x20..0x7f).contains(&c) && !(c == b' ' && n > 0 && name[n - 1] == b' ') { name[n] = c; n += 1; }
         }
         while n > 0 && name[n - 1] == b' ' { n -= 1; }
+        if let Ok(rlen) = self.scsi(i, &[0xA0, 0, 0, 0, 0, 0, 0, 0, 0, 72, 0, 0], true, 72) {
+            let rl = unsafe { core::slice::from_raw_parts(b as *const u8, (rlen as usize).min(72)) };
+            let mut luns = [0u8; 8];
+            let count = msc::parse_report_luns(rl, &mut luns);
+            if count > 0 {
+                self.dev[i].storage.lun = luns[0];
+            }
+        }
         // TEST UNIT READY until the medium is ready (handles card-reader unit-attention & spin-up).
         let mut ready = false;
         let mut no_medium = false;
@@ -1229,16 +1276,20 @@ impl Usb {
         Ok(())
     }
 
-    /// One SCSI command: CBW out, data through the bounce buffer, CSW in.
+    /// One SCSI command: dispatches via UASP (`cmd`/`sts` IUs) or BOT (`CBW`/`CSW`).
     fn scsi(&mut self, i: usize, cdb: &[u8], input: bool, len: u32) -> Result<u32, Scsi> {
+        if self.dev[i].storage.uasp {
+            return self.scsi_uasp(i, cdb, input, len);
+        }
         self.select(self.dev[i].ctl);
         let slot = self.dev[i].slot;
         let st = &mut self.dev[i].storage;
         st.tag = st.tag.wrapping_add(1);
         let tag = st.tag;
+        let lun = st.lun;
         let (io_phys, io) = st.io;
         let mut cbw = [0u8; 31];
-        msc::encode_bot_cbw(tag, len, input, 0, cdb, &mut cbw);
+        msc::encode_bot_cbw(tag, len, input, lun, cdb, &mut cbw);
         unsafe {
             core::ptr::write_bytes(io as *mut u8, 0, 64);
             core::ptr::copy_nonoverlapping(cbw.as_ptr(), io as *mut u8, 31);
@@ -1276,8 +1327,50 @@ impl Usb {
             (core::ptr::read_unaligned((io + 64) as *const u32), core::ptr::read_unaligned((io + 68) as *const u32),
              core::ptr::read_volatile((io + 76) as *const u8))
         };
-        if !csw_ok || sig != 0x5342_5355 || ctag != tag || status == 2 { self.reset_recovery(i); return Err(Scsi::Phase); }
+        if !csw_ok || sig != msc::BOT_CSW_SIG || ctag != tag || status == 2 { self.reset_recovery(i); return Err(Scsi::Phase); }
         if status == 1 { return Err(Scsi::Check); }
+        Ok(moved)
+    }
+
+    fn scsi_uasp(&mut self, i: usize, cdb: &[u8], input: bool, len: u32) -> Result<u32, Scsi> {
+        self.select(self.dev[i].ctl);
+        let slot = self.dev[i].slot;
+        let st = &mut self.dev[i].storage;
+        st.tag = st.tag.wrapping_add(1);
+        let tag = (st.tag & 0xFFFF).max(1) as u16;
+        let lun = st.lun as u64;
+        let (io_phys, io) = st.io;
+        let mut iu = [0u8; 32];
+        msc::encode_uasp_command_iu(tag, lun, cdb, &mut iu);
+        unsafe {
+            core::ptr::write_bytes(io as *mut u8, 0, 128);
+            core::ptr::copy_nonoverlapping(iu.as_ptr(), io as *mut u8, 32);
+        }
+        let (cmd_dci, sts_dci, in_dci, out_dci) = (st.cmd_dci, st.sts_dci, st.in_dci, st.out_dci);
+        let mut cmd_ring = st.cmd_ring;
+        let r = self.x.bulk(slot, cmd_dci, &mut cmd_ring, io_phys, 32, 600);
+        self.dev[i].storage.cmd_ring = cmd_ring;
+        if r.is_err() { return Err(Scsi::Phase); }
+        let mut moved = 0;
+        if len > 0 {
+            let dci = if input { in_dci } else { out_dci };
+            let mut ring = if input { self.dev[i].storage.in_ring } else { self.dev[i].storage.out_ring };
+            let r = self.x.bulk(slot, dci, &mut ring, self.bounce.0, len, 3000);
+            if input { self.dev[i].storage.in_ring = ring; } else { self.dev[i].storage.out_ring = ring; }
+            match r {
+                Ok(n) => moved = n,
+                Err(e) => return Err(Scsi::Usb(e)),
+            }
+        }
+        let mut sts_ring = self.dev[i].storage.sts_ring;
+        let got = self.x.bulk(slot, sts_dci, &mut sts_ring, io_phys + 64, 64, 3000);
+        self.dev[i].storage.sts_ring = sts_ring;
+        let got = got.map_err(|_| Scsi::Phase)? as usize;
+        let sts_buf = unsafe { core::slice::from_raw_parts((io + 64) as *const u8, got.min(64)) };
+        let Some(sts) = msc::decode_uasp_status_iu(sts_buf) else { return Err(Scsi::Phase); };
+        if sts.tag != tag { return Err(Scsi::Phase); }
+        if sts.scsi_status == 0x02 { return Err(Scsi::Check); }
+        if sts.scsi_status != 0 { return Err(Scsi::Phase); }
         Ok(moved)
     }
 

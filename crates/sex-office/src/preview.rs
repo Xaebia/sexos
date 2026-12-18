@@ -791,4 +791,20 @@ mod tests {
         let plain_zip = make_zip(&[("readme.txt", b"just a normal zip")]);
         assert!(extract_preview(b"archive.zip", &plain_zip).is_none());
     }
+
+    #[test]
+    fn zip_bomb_member_truncates_cleanly_without_oom_or_panic() {
+        // Construct a DOCX member exceeding MAX_MEMBER_BYTES (1 MiB) to simulate an oversized bomb payload.
+        let mut oversized = alloc::vec::Vec::with_capacity(MAX_MEMBER_BYTES + 65_536);
+        oversized.extend_from_slice(b"<w:document><w:body><w:p><w:r><w:t>");
+        oversized.resize(MAX_MEMBER_BYTES + 32_768, b'A');
+        oversized.extend_from_slice(b"</w:t></w:r></w:p></w:body></w:document>");
+        let zip = make_zip(&[("word/document.xml", &oversized)]);
+
+        // Archive parsing & extraction stay bounded within MAX_MEMBER_BYTES + MAX_EXTRACT_CHARS.
+        let prev = extract_preview(b"bomb.docx", &zip).expect("bounded docx extraction");
+        assert_eq!(prev.format, OfficeFormat::Docx);
+        assert!(prev.truncated);
+        assert!(prev.full_text.len() <= MAX_EXTRACT_CHARS);
+    }
 }

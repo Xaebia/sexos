@@ -21,6 +21,10 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'servers/sexusb/src/main.rs', '1d3515ae449da40adecd757ca2622cb2b15db3b1c4361f21f5bbd68160e9f937'),  # eject_caller_allowed pure gate + hw-breadth dispatch added; wait shape unchanged, 2026-12-18
+
+    ('timed', 'apps/spindle/src/main.rs', 'b2417a97f578feeddcc4824cadc81489751918ce568628045ce33d63f866f96c'),  # repair/update/monitors/fp CLI dispatch added; wait shape unchanged, 2026-12-18
+
     ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:0c4a112b2c09de243dd5bb065d4000f782fc095ab05e26539b59e9a69693aaa5'),  # add BLOCK_SD_STATUS..EJECT opcodes; wait/yield/listen unchanged, 2026-12-18
     ('timed', 'servers/sexusb/src/main.rs', 'c4476541640d90aba7cc9de5f17d8219f94c7d10eff2e8def5f7581366dadf4a'),  # Switched FIDO/fingerprint/TBT dispatch to 0x348..0x34B with fido_caller_allowed; wait loop unchanged, 2026-12-18
 
