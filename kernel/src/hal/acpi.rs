@@ -596,8 +596,8 @@ pub fn idle() {
         } else {
             u64::MAX
         };
-        let max_ms = if core == 0 { 50 } else { 100 };
-        let sleep_ms = crate::scheduler::self_wait::tickless_sleep_ms(now, earliest, local_deferred, max_ms);
+        let slack = if earliest <= local_deferred { 0 } else { 4 };
+        let sleep_ms = sex_idle::coalesce_sleep_ms(now, earliest, local_deferred, core == 0, slack);
         crate::apic::arm_oneshot_ms(sleep_ms);
     }
     let tsc0 = if tickless { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
@@ -639,6 +639,13 @@ pub fn idle_usage() -> ([u64; sex_idle::MAX + 1], usize) {
     let mut sum = [0u64; sex_idle::MAX + 1];
     for core in IDLE_USAGE.iter() { for (i, c) in core.iter().enumerate() { sum[i] += c.load(Ordering::Relaxed); } }
     (sum, IDLE_COUNT.load(Ordering::Acquire))
+}
+pub fn idle_wakeups() -> (u64, u64, u64) {
+    let (sum, n) = idle_usage();
+    let top = n.min(sex_idle::MAX);
+    let entries: u64 = sum[..=top].iter().sum();
+    let deep = if top >= 2 { sum[2..=top].iter().sum() } else if top == 1 { sum[1] } else { 0 };
+    (entries, deep, crate::apic::timer_irqs())
 }
 
 static IS_TGL: AtomicU8 = AtomicU8::new(0);

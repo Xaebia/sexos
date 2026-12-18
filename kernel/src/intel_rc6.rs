@@ -26,10 +26,13 @@ const FORCEWAKE_GT_GEN9: u32 = 0x0000_A188;
 const GEN9_PG_ENABLE: u32 = 0x0000_A210;
 const FORCEWAKE_ACK_GT_GEN9: u32 = 0x0013_0044;
 const GEN6_GT_CORE_STATUS: u32 = 0x0013_8060;
+const GEN6_GT_GFX_RC6: u32 = 0x0013_8108;
 
 const FORCEWAKE_GT_SET: u32 = 0x0001_0001;
 const FORCEWAKE_GT_CLEAR: u32 = 0x0001_0000;
 const FORCEWAKE_ACK_BIT: u32 = 1 << 0;
+/// GEN9_PG_ENABLE: Render PG (0) | Media PG (1) | Gen11 Media Sampler PG (2).
+const GEN9_PG_ENABLE_VAL: u32 = 0x7;
 
 /// GEN6_RC_CONTROL: HW_MODE (31) | EI_MODE(1) (27) | RC6_ENABLE (18) = 0x8804_0000.
 /// Never omit EI_MODE(1): 0x8004_0000 forces GT into RC0 and blocks package C2+.
@@ -159,6 +162,7 @@ pub fn enable(dev: &PciDevice) {
     mmio.write(GEN6_RC_IDLE_HYSTERSIS, RC_IDLE_HYSTERSIS_VAL);
     mmio.write(GEN6_RC6_THRESHOLD, RC6_THRESHOLD_VAL);
     mmio.write(GEN6_RC_CONTROL, GEN12_RC_CONTROL_ENABLE);
+    mmio.write(GEN9_PG_ENABLE, GEN9_PG_ENABLE_VAL);
     let _ = mmio.read(GEN6_RC_CONTROL);
 
     mmio.write(FORCEWAKE_GT_GEN9, FORCEWAKE_GT_CLEAR);
@@ -169,11 +173,12 @@ pub fn enable(dev: &PciDevice) {
     let state_after = mmio.read(GEN6_RC_STATE);
     let gt_status_after = mmio.read(GEN6_GT_CORE_STATUS);
     let fw_gt_after = mmio.read(FORCEWAKE_ACK_GT_GEN9);
+    let rc6_res = mmio.read(GEN6_GT_GFX_RC6);
     let wake_guard_ok = (ctrl_after & GEN12_RC_CONTROL_ENABLE) == GEN12_RC_CONTROL_ENABLE
         && (fw_gt_after & FORCEWAKE_ACK_BIT) == 0;
     serial_println!(
-        "[intel.rc6.after] ctrl=0x{:08x} state=0x{:08x} gt_status=0x{:08x} fw_gt=0x{:08x} ei_mode={} wake_guard={}",
-        ctrl_after, state_after, gt_status_after, fw_gt_after,
+        "[intel.rc6.after] ctrl=0x{:08x} state=0x{:08x} gt_status=0x{:08x} fw_gt=0x{:08x} pg=0x{:x} rc6_res={} ei_mode={} wake_guard={}",
+        ctrl_after, state_after, gt_status_after, fw_gt_after, GEN9_PG_ENABLE_VAL, rc6_res,
         ((ctrl_after & GEN6_RC_CTL_EI_MODE_1) != 0) as u8, wake_guard_ok as u8
     );
 }

@@ -37,7 +37,7 @@ use crate::devices::Family;
 use crate::hcmd::{self as h, Packet};
 use crate::ieee80211 as w;
 use crate::init::Failure;
-use crate::join::Target;
+use crate::join::{self, PowerSaveConfig, Target};
 use crate::scan::parse_mpdu;
 use crate::eapol;
 use crate::rsna::{Key, Rekey};
@@ -69,6 +69,20 @@ pub enum Down { Disconnected(u16), Failed(Failure), BeaconLoss(u32) }
 /// A command sent once after the link is up: waiting to go, sent, taken, or refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setup { Wanted, Sent(u64), On, Refused }
+
+/// Dynamic 802.11 power mode on an associated link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerMode { Cam, PowerSave }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PowerState { Idle(PowerMode), Sending { from: PowerMode, to: PowerMode, since: u64 } }
+
+/// Enter U-APSD / 802.11 PS after 1 s with zero TX/RX frames; leave back to CAM
+/// immediately if a 250 ms burst exceeds 16 frames (so Tether & transfers run full-rate).
+pub const PS_IDLE_ENTER_US: u64 = 1_000_000;
+const PS_WINDOW_US: u64 = 250_000;
+const PS_BURST_FRAMES: u32 = 16;
+const PS_FAIL_COOLDOWN_US: u64 = 30_000_000;
 
 /// Consecutive beacons missed before the link counts as lost: about two seconds
 /// at the usual 102.4 ms beacon interval (net80211 probes after 7).
@@ -315,6 +329,13 @@ pub struct Link {
     pub ba_sessions: u32,
     pub ba_declined: u32,
     pub ba_flushes: u32,
+    ps_config: PowerSaveConfig,
+    ps_state: PowerState,
+    ps_cooldown_until: u64,
+    last_traffic_us: Option<u64>,
+    last_sent_seen: u64,
+    window_start_us: u64,
+    window_frames: u32,
 }
 
 /// Ethernet frame out of a data frame body from the AP: checks and strips CCMP.
@@ -413,7 +434,9 @@ impl Link {
         Self { tx, target, me, family, protected, seq: 0x400, qos: target.mode().qos, qos_seq: [0; 8], pn: [[None; 16]; 4], late: Late::EMPTY, sent: 0, tx_ok: 0, tx_failed: 0, tx_last_failure: 0, received: 0, dropped: 0, last_drop: None, malformed: None, malformed_count: 0, dup_flagged: 0, last_unicast: None, rx_stats: RxStats { tid_in: [0; 8], tid_not_decrypted: [0; 8], replays: [0; 8], sw_ok: 0, sw_fail: 0, last_other: None }, ba_bypass: false, replay_check: true, ba_gave_up: 0, down: None,
             rekey: None, rekey_messages: 0, rekeyed: 0, rekey_error: None, reply: None, rate_control: RateControl::Off, rate: DATA_RATE,
             multicast: Setup::Wanted, missed_beacons: 0,
-            ba: [None; ba::SESSIONS], ba_command: None, ba_step: BaStep::Idle, addba: [None; 8], ba_delba: None, ba_moved: [0; ba::SESSIONS], ba_sessions: 0, ba_declined: 0, ba_flushes: 0 }
+            ba: [None; ba::SESSIONS], ba_command: None, ba_step: BaStep::Idle, addba: [None; 8], ba_delba: None, ba_moved: [0; ba::SESSIONS], ba_sessions: 0, ba_declined: 0, ba_flushes: 0,
+            ps_config: PowerSaveConfig::default(), ps_state: PowerState::Idle(PowerMode::Cam), ps_cooldown_until: 0,
+            last_traffic_us: None, last_sent_seen: 0, window_start_us: 0, window_frames: 0 }
     }
     /// Answers later key messages with the handshake's state.
     pub fn with_rekey(mut self, r: Rekey) -> Self { self.rekey = Some(r); self }
@@ -438,6 +461,17 @@ impl Link {
     pub fn protected(&self) -> bool { self.protected }
     /// Room for another frame on the queue.
     pub fn ready(&self) -> bool { self.up() && (self.tx.queued as usize) < crate::context::TX_SLOTS }
+    /// Current dynamic 802.11 power mode (CAM during bursts, U-APSD PowerSave when idle).
+    pub fn power_mode(&self) -> PowerMode {
+        match self.ps_state { PowerState::Idle(m) | PowerState::Sending { from: m, .. } => m }
+    }
+    /// True once the link is in settled U-APSD PowerSave with empty TX queue and no recent frames.
+    pub fn idle_quiet(&self, now_us: u64) -> bool {
+        self.up()
+            && matches!(self.ps_state, PowerState::Idle(PowerMode::PowerSave))
+            && self.tx.queued == 0
+            && self.last_traffic_us.is_some_and(|t| now_us.saturating_sub(t) >= PS_IDLE_ENTER_US)
+    }
 
     /// Sends one Ethernet II frame to the AP.
     pub fn send<D: Dma>(&mut self, b: &Bringup, r: &mut impl Registers, dma: &mut D, ethernet: &[u8]) -> Result<(), tx::Error> {
@@ -682,6 +716,7 @@ impl Link {
         self.pn = pn; self.late = late;
         self.received += received;
         self.dropped += dropped;
+        self.record_traffic(now, received);
         if last_drop.is_some() { self.last_drop = last_drop; }
         if slots.is_some() { self.ba = sessions; }
         // A window the firmware stopped moving (its own release timer should
@@ -727,6 +762,9 @@ impl Link {
             Some(Ok(Some(_))) => self.rekeyed += 1,
             Some(Err(f)) => { self.down = Some(Down::Failed(f)); return false; }
             _ => {}
+        }
+        if self.reply.is_none() && self.rekey.as_ref().is_none_or(|k| k.keys.idle()) && self.ba_step == BaStep::Idle {
+            if !self.power_save_step(b, cmdq, r, dma, now) { return true; }
         }
         if self.rekey.as_ref().is_none_or(|k| k.keys.idle()) {
             let held = slots.as_deref_mut();
@@ -915,6 +953,61 @@ impl Link {
                 } else { false }
             }
             _ => true,
+        }
+    }
+
+    fn record_traffic(&mut self, now: u64, rx_frames: u64) {
+        if self.last_traffic_us.is_none() {
+            self.last_traffic_us = Some(now);
+            self.window_start_us = now;
+        }
+        if now.saturating_sub(self.window_start_us) >= PS_WINDOW_US {
+            self.window_start_us = now;
+            self.window_frames = 0;
+        }
+        let tx_delta = self.sent.saturating_sub(self.last_sent_seen);
+        self.last_sent_seen = self.sent;
+        let active = rx_frames.saturating_add(tx_delta);
+        if active > 0 {
+            self.last_traffic_us = Some(now);
+            self.window_frames = self.window_frames.saturating_add(active.min(u32::MAX as u64) as u32);
+        }
+    }
+
+    fn power_save_step<D: Dma + DmaRead>(&mut self, b: &Bringup, cmdq: &mut CommandQueue, r: &mut impl Registers, dma: &mut D, now: u64) -> bool {
+        if !matches!(self.rate_control, RateControl::Off | RateControl::On | RateControl::Refused) { return true; }
+        if matches!(self.multicast, Setup::Wanted | Setup::Sent(_)) { return true; }
+        match self.ps_state {
+            PowerState::Sending { from, to, since } => {
+                if let Some(a) = cmdq.answer.take() {
+                    self.ps_state = PowerState::Idle(if a.failed { from } else { to });
+                    if a.failed { self.ps_cooldown_until = now.saturating_add(PS_FAIL_COOLDOWN_US); }
+                    true
+                } else if now.saturating_sub(since) >= COMMAND_US {
+                    cmdq.abandon();
+                    self.ps_state = PowerState::Idle(from);
+                    self.ps_cooldown_until = now.saturating_add(PS_FAIL_COOLDOWN_US);
+                    true
+                } else { false }
+            }
+            PowerState::Idle(mode) => {
+                if cmdq.pending.is_some() || now < self.ps_cooldown_until { return true; }
+                let idle_us = self.last_traffic_us.map_or(0, |t| now.saturating_sub(t));
+                let want = match mode {
+                    PowerMode::Cam if self.tx.queued == 0 && idle_us >= PS_IDLE_ENTER_US => PowerMode::PowerSave,
+                    PowerMode::PowerSave if self.window_frames >= PS_BURST_FRAMES => PowerMode::Cam,
+                    _ => return true,
+                };
+                let mut cmd = [0u8; join::MAC_POWER_BYTES];
+                match want {
+                    PowerMode::PowerSave => join::mac_power_save(&mut cmd, &self.target, &self.ps_config),
+                    PowerMode::Cam => join::mac_power_awake(&mut cmd, &self.target),
+                }
+                if cmdq.send(dma, r, &b.layout, b.base, h::LONG_GROUP, h::MAC_PM_POWER_TABLE, 0, &cmd).is_ok() {
+                    self.ps_state = PowerState::Sending { from: mode, to: want, since: now };
+                    false
+                } else { true }
+            }
         }
     }
 

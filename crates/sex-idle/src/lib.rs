@@ -20,6 +20,45 @@
 pub const MAX: usize = 6;
 /// Samples of history per core.
 pub const SAMPLES: usize = 8;
+/// Maximum tickless sleep duration for the timekeeper (core 0) and AP cores (ms).
+/// Caps wakeups when no tighter user/deferred deadline is armed (4 Hz BSP, 1 Hz AP).
+pub const IDLE_MAX_TIMEKEEPER_MS: u64 = 250;
+pub const IDLE_MAX_AP_MS: u64 = 1_000;
+/// 16 ms (~60 Hz frame) coalescing grid so deferred timer polls wake together in PC8/PC10.
+pub const COALESCE_GRID_MS: u64 = 16;
+
+/// Coalesced tickless sleep duration (ms): honors `earliest_wait` and `local_deferred`,
+/// caps at `IDLE_MAX_TIMEKEEPER_MS` / `IDLE_MAX_AP_MS`, and optionally snaps deferred wakeups
+/// onto `COALESCE_GRID_MS` boundaries within `slack_ms`.
+pub fn coalesce_sleep_ms(
+    now_ms: u64,
+    earliest_wait: u64,
+    local_deferred: u64,
+    is_timekeeper: bool,
+    slack_ms: u64,
+) -> u64 {
+    let max_ms = if is_timekeeper { IDLE_MAX_TIMEKEEPER_MS } else { IDLE_MAX_AP_MS };
+    let next = earliest_wait.min(local_deferred);
+    if next <= now_ms {
+        return 1;
+    }
+    let raw = next.saturating_sub(now_ms).clamp(1, max_ms);
+    if slack_ms > 0 && raw >= COALESCE_GRID_MS && raw < max_ms {
+        let aligned = raw.div_ceil(COALESCE_GRID_MS).saturating_mul(COALESCE_GRID_MS);
+        if aligned <= raw.saturating_add(slack_ms) && aligned <= max_ms {
+            return aligned;
+        }
+    }
+    raw
+}
+
+/// Wakeups per second scaled by 100 (e.g. 1250 = 12.50 wakeups/s).
+pub fn wakeups_per_s_x100(delta_wakeups: u64, elapsed_ms: u64) -> u64 {
+    if elapsed_ms == 0 {
+        return 0;
+    }
+    ((delta_wakeups as u128 * 100_000) / elapsed_ms as u128) as u64
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct State {
@@ -188,6 +227,20 @@ mod tests {
         assert_eq!(choose(&t, &h, 100, 500), None);
         // Performance profile limit (100 us): caps at C6 (85 us) even with 1 ms ahead.
         assert_eq!(choose(&t, &h, 1000, 100), Some(0));
+    }
+
+    #[test]
+    fn tickless_coalescing_caps_timekeeper_and_ap_and_snaps_within_slack() {
+        assert_eq!(coalesce_sleep_ms(1000, u64::MAX, u64::MAX, true, 0), IDLE_MAX_TIMEKEEPER_MS);
+        assert_eq!(coalesce_sleep_ms(1000, u64::MAX, u64::MAX, false, 0), IDLE_MAX_AP_MS);
+        assert_eq!(coalesce_sleep_ms(1000, 1002, u64::MAX, true, 0), 2);
+        assert_eq!(coalesce_sleep_ms(1000, 990, u64::MAX, false, 4), 1);
+        // Deferred timer at +29 ms snaps to +32 ms boundary when slack >= 3 ms.
+        assert_eq!(coalesce_sleep_ms(1000, u64::MAX, 1029, false, 4), 32);
+        // Too far from next 16 ms grid (17 ms -> 32 ms exceeds slack=4): keeps exact 17 ms.
+        assert_eq!(coalesce_sleep_ms(1000, u64::MAX, 1017, false, 4), 17);
+        assert_eq!(wakeups_per_s_x100(40, 2_000), 2_000);
+        assert_eq!(wakeups_per_s_x100(40, 0), 0);
     }
 
     /// A fixed-size vector for comparing without alloc.

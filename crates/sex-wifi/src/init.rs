@@ -394,8 +394,12 @@ impl Init {
                 if !f.capa(u::CAPA_CT_KILL_BY_FW) { return Ok(None); }
                 (h::PHY_OPS_GROUP, h::TEMP_REPORTING_THRESHOLDS_CMD, 4 + 8 * 2)
             }
-            // Device power: no power saving while the driver is young (iwx level 0).
-            Step::Power => (h::LEGACY_GROUP, h::POWER_TABLE_CMD, 4),
+            // Device power: enable firmware D0i3/SRAM power save (`DEVICE_POWER_FLAGS_POWER_SAVE_ENA_MSK`),
+            // matching Linux `iwl_mvm_power_update_device` balanced power scheme.
+            Step::Power => {
+                p[0..2].copy_from_slice(&1u16.to_le_bytes());
+                (h::LEGACY_GROUP, h::POWER_TABLE_CMD, 4)
+            }
             Step::Mcc => {
                 if !nvm.lar { return Ok(None); }
                 if f.mcc_answer_version.is_some_and(|v| v >= 8) { return Err(Failure::Unsupported("mcc_answer_v8")); }

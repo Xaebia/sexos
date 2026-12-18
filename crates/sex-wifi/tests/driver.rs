@@ -2442,3 +2442,46 @@ fn block_ack_duplicates_do_not_end_a_session() {
     assert_eq!(&out[24..n], &[ba::CATEGORY_BLOCK_ACK, ba::DELBA, 0x00, 0x60, 1, 0], "TID 6, recipient, reason 1");
     assert_eq!(&out[4..10], &[1; 6]);
 }
+
+#[test]
+fn uapsd_power_save_command_and_dynamic_idle_hysteresis() {
+    let (r, mut sim, _, _, _, mut i, mut b, mut m, mut hw) = x17_connect(b"correct horse", true);
+    let target = r.target();
+
+    // Verify 40-byte U-APSD wire command: flags, 100ms rx/tx data timeouts, 50ms U-APSD, no DTIM skip.
+    let mut pkt = [0u8; join::MAC_POWER_BYTES];
+    join::mac_power_save(&mut pkt, &target, &join::PowerSaveConfig::default());
+    let u16_at = |o: usize| u16::from_le_bytes([pkt[o], pkt[o + 1]]);
+    let u32_at = |o: usize| u32::from_le_bytes([pkt[o], pkt[o + 1], pkt[o + 2], pkt[o + 3]]);
+    assert_eq!(u16_at(4), join::POWER_FLAGS_POWER_SAVE_ENA_MSK | join::POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK | join::POWER_FLAGS_ADVANCE_PM_ENA_MSK);
+    assert!(u16_at(6) >= 25);
+    assert_eq!((u32_at(8), u32_at(12), pkt[16], pkt[17], pkt[22], pkt[23], u32_at(24), u32_at(28)), (100_000, 100_000, 0, 75, 0x0f, 0, 50_000, 50_000));
+
+    let mut link = link::Link::new(r.tx, target, i.mac, b.boot.chip.family, true);
+    for _ in 0..3 { link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, 10_000, |_| {}); sim.serve(&mut m, &b.layout, &mut hw); }
+    assert_eq!(link.power_mode(), link::PowerMode::Cam);
+    assert!(!link.idle_quiet(10_000));
+
+    // After PS_IDLE_ENTER_US idle: sends MAC_PM_POWER_TABLE with PS flags and settles into PowerSave.
+    let before = sim.commands.len();
+    link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, 10_000 + link::PS_IDLE_ENTER_US, |_| {});
+    sim.serve(&mut m, &b.layout, &mut hw);
+    link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, 20_000 + link::PS_IDLE_ENTER_US, |_| {});
+    assert_eq!(link.power_mode(), link::PowerMode::PowerSave);
+    assert!(link.idle_quiet(20_000 + link::PS_IDLE_ENTER_US));
+    assert_eq!((sim.commands[before].0, sim.commands[before].1), (hcmd::LONG_GROUP, hcmd::MAC_PM_POWER_TABLE));
+    assert_ne!(u16::from_le_bytes([sim.commands[before].2[4], sim.commands[before].2[5]]), 0);
+
+    // Burst (16 TX frames in 250ms) snaps link right back to CAM so Tether stays unthrottled.
+    let frame = [0xaa; 64];
+    for _ in 0..16 { link.send(&b, &mut hw, &mut m, &frame).unwrap(); }
+    let t_burst = 30_000 + link::PS_IDLE_ENTER_US;
+    link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, t_burst, |_| {});
+    sim.serve(&mut m, &b.layout, &mut hw);
+    link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, t_burst + 1_000, |_| {});
+    assert_eq!(link.power_mode(), link::PowerMode::Cam);
+    assert!(!link.idle_quiet(t_burst + 1_000));
+    let last_cmd = sim.commands.last().unwrap();
+    assert_eq!((last_cmd.0, last_cmd.1), (hcmd::LONG_GROUP, hcmd::MAC_PM_POWER_TABLE));
+    assert_eq!(u16::from_le_bytes([last_cmd.2[4], last_cmd.2[5]]), 0, "CAM restores flags=0");
+}

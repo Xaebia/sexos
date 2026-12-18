@@ -358,3 +358,64 @@ fn scanout_rejects_aliasing_and_wrapped_allocations_before_programming() {
     assert!(edge.valid());
     assert!(!plane::Surface { width: u32::MAX, ..edge }.valid());
 }
+
+#[test]
+fn rc6_residency_reads_always_on_counters_without_forcewake() {
+    use sex_gpu_intel::rc6;
+    let mut f = Fake::default();
+    f.set(rc6::GEN6_GT_CORE_STATUS, 0x3);
+    f.set(rc6::FORCEWAKE_ACK_GT, 0);
+    f.set(rc6::GEN6_GT_GFX_RC6, 10_000);
+    let a = rc6::Residency::read(&mut f);
+    assert!(a.in_rc6());
+    // Must not touch FORCEWAKE_GT (0xa188) when reading residency.
+    assert!(!f.log.iter().any(|&(r, _)| r == sex_gpu_intel::blit::FORCEWAKE_GT));
+
+    f.set(rc6::GEN6_GT_GFX_RC6, 11_000);
+    let b = rc6::Residency::read(&mut f);
+    assert_eq!(rc6::Residency::delta_us(a, b), 1_280);
+
+    // Forcewake held blocks RC6.
+    f.set(rc6::FORCEWAKE_ACK_GT, 1);
+    assert!(!rc6::Residency::read(&mut f).in_rc6());
+
+    rc6::enable_power_gating(&mut f);
+    assert_eq!(f.get(rc6::GEN9_PG_ENABLE), rc6::PG_ALL);
+}
+
+#[test]
+fn edp_psr1_enters_on_static_frames_and_exits_on_activity() {
+    use sex_gpu_intel::psr;
+    let mut f = Fake::default();
+    let mut dpcd = vec![0u8; 0x300];
+    dpcd[aux::dpcd::PSR_SUPPORT as usize] = 1; // PSR1 supported
+    f.sinks.insert(0, Sink { dpcd, edid: panel_edid(), i2c_off: 0, defers: 0 });
+
+    let mut ctrl = psr::Controller::probe_after_takeover(&mut f, 0, 0, false, 1_000);
+    assert!(ctrl.is_supported());
+    assert!(!ctrl.is_active());
+
+    // Inside static threshold: does not enter PSR yet.
+    assert_eq!(ctrl.tick_idle(&mut f, 1_000 + psr::STATIC_ENTER_MS - 1), Ok(false));
+    assert!(!ctrl.is_active());
+
+    // Static threshold reached: DPCD 0x170 and EDP_PSR_CTL enabled with link standby.
+    assert_eq!(ctrl.tick_idle(&mut f, 1_000 + psr::STATIC_ENTER_MS), Ok(true));
+    assert!(ctrl.is_active());
+    assert_eq!(ctrl.entries, 1);
+    assert_eq!(f.sinks[&0].dpcd[aux::dpcd::PSR_EN_CFG as usize], aux::dpcd::DP_PSR_ENABLE | aux::dpcd::DP_PSR_MAIN_LINK_ACTIVE);
+    let ctl = f.get(trans(0, PSR_CTL));
+    assert_ne!(ctl & PSR_ENABLE, 0);
+    assert_ne!(ctl & PSR_LINK_STANDBY, 0);
+
+    // Activity while PSR active: clears PSR_ENABLE, waits for PSR_STATUS == IDLE, clears DPCD 0x170.
+    f.set(trans(0, PSR_STATUS), PSR_STATUS_IDLE);
+    assert_eq!(ctrl.note_activity(&mut f, 2_000, true, 16), Ok(true));
+    assert!(!ctrl.is_active());
+    assert_eq!(ctrl.exits, 1);
+    assert_eq!(f.get(trans(0, PSR_CTL)) & PSR_ENABLE, 0);
+    assert_eq!(f.sinks[&0].dpcd[aux::dpcd::PSR_EN_CFG as usize], 0);
+
+    // PSR2 active blocks takeover PSR1 control.
+    assert!(!psr::Controller::probe_after_takeover(&mut f, 0, 0, true, 2_000).is_supported());
+}

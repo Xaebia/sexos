@@ -45,6 +45,13 @@ pub const FUNC_PVSYNC: u32 = 1 << 17;
 pub fn bpc(func: u32) -> u8 { match (func >> FUNC_BPC_SHIFT) & 7 { 0 => 8, 1 => 10, 2 => 6, 3 => 12, _ => 0 } }
 
 pub const PSR_ENABLE: u32 = 1 << 31;
+pub const PSR_LINK_STANDBY: u32 = 1 << 27;
+pub const PSR_MIN_LINK_ENTRY_8: u32 = 0 << 25;
+pub const PSR_CRC_ENABLE: u32 = 1 << 11;
+pub const PSR_IDLE_FRAMES_MASK: u32 = 0xF;
+pub const PSR_STATUS_STATE_MASK: u32 = 0x7 << 29;
+pub const PSR_STATUS_IDLE: u32 = 0;
+pub const PSR_STATUS_SRDENT: u32 = 2 << 29;
 pub const PSR2_ENABLE: u32 = 1 << 31;
 
 // ---- Pipes ----

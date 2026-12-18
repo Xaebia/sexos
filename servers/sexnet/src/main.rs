@@ -840,11 +840,14 @@ pub extern "C" fn _start() -> ! {
                     }
                     // Existing try-listen yields once; then bounded own-task
                     // wait retains IPC publication and guarantees a later poll.
+                    // In idle Wi-Fi PS, back off from 500 Hz (2 ticks) to 62 Hz (16 ticks)
+                    // while snapping back to 2 ticks immediately on any traffic or IPC.
                     let before=sex_pdx::get_ticks();
-                    sex_pdx::sys_wait_self_ticks(2).expect("BOOT_SELF_WAIT_AUTHORITY");
+                    let wait_ticks=if wifi_transport&&!preparing&&!reply_pending&&!seed.busy()&&wifi.as_ref().is_some_and(|w|w.idle_quiet(before)){16}else{2};
+                    sex_pdx::sys_wait_self_ticks(wait_ticks).expect("BOOT_SELF_WAIT_AUTHORITY");
                     let after=sex_pdx::get_ticks();timed_waits=timed_waits.saturating_add(1);
                     if wifi_transport{wifi::note_sleep(after.saturating_sub(before));}
-                    if timed_waits<=32||timed_waits.is_power_of_two(){sex_pdx::serial_record!("[sexnet.receive.wait] before={} after={} ticks=2 count={} kind=timer_assisted_poll irq=0 device={} reply_pending={}",before,after,timed_waits,(preparing||polling)as u8,reply_pending as u8);}
+                    if timed_waits<=32||timed_waits.is_power_of_two(){sex_pdx::serial_record!("[sexnet.receive.wait] before={} after={} ticks={} count={} kind=timer_assisted_poll irq=0 device={} reply_pending={}",before,after,wait_ticks,timed_waits,(preparing||polling)as u8,reply_pending as u8);}
                     continue;
                 },
             }

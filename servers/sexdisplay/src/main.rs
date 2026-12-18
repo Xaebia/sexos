@@ -5547,6 +5547,11 @@ pub extern "C" fn _start() -> ! {
                 continue;
             }
             if msg.type_id == sex_pdx::power::OP_DEVICE_SLEEP && msg.caller_pd == 0 {
+                if msg.arg0 == 1 {
+                    if let Some(gpu) = unsafe { (*core::ptr::addr_of_mut!(INTEL)).as_mut() } {
+                        gpu.suspend_psr();
+                    }
+                }
                 let intel = intel::device_sleep(msg.arg0 == 1);
                 sex_pdx::serial_record!("[sexdisplay.sleep] asleep={} intel={}", msg.arg0, intel as u8);
                 let _ = amd::device_sleep(msg.arg0 == 1);
@@ -7179,6 +7184,11 @@ pub extern "C" fn _start() -> ! {
                 || unsafe { (*core::ptr::addr_of!(AMD)).is_some() }
             {
                 want_wake(64);
+            }
+            if published.is_none() {
+                if let Some(gpu) = unsafe { (*core::ptr::addr_of_mut!(INTEL)).as_mut() } {
+                    gpu.tick_idle(post_now);
+                }
             }
             match next_wake {
                 Some(ticks) => { let _ = sex_pdx::sys_wait_self_ticks(ticks); }

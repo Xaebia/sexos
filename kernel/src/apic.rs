@@ -370,6 +370,23 @@ static TSC_DEADLINE_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::A
 static TSC_BOOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static TSC_PER_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 static NEXT_DEADLINE_TSC: [core::sync::atomic::AtomicU64; 64] = [const { core::sync::atomic::AtomicU64::new(0) }; 64];
+static TIMER_IRQS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn record_timer_irq() { TIMER_IRQS.fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
+pub fn timer_irqs() -> u64 { TIMER_IRQS.load(core::sync::atomic::Ordering::Relaxed) }
+
+/// Wakes core 0 (the timekeeper) if its armed TSC deadline exceeds `ticks` ms from now.
+pub fn wake_timekeeper_within(ticks: u64) {
+    if !is_tsc_deadline() { return; }
+    let core = if crate::core_local::INITIALIZED.load(core::sync::atomic::Ordering::Acquire) {
+        crate::core_local::CoreLocal::get().core_id
+    } else { 0 };
+    if core == 0 { return; }
+    let per_ms = TSC_PER_MS.load(core::sync::atomic::Ordering::Relaxed).max(1);
+    let want = unsafe { core::arch::x86_64::_rdtsc() }.saturating_add(ticks.max(1).saturating_mul(per_ms));
+    let dl = NEXT_DEADLINE_TSC[0].load(core::sync::atomic::Ordering::Relaxed);
+    if dl > want { send_to_core(0, crate::smp::WAKE_VECTOR); }
+}
 
 pub fn is_tsc_deadline() -> bool { TSC_DEADLINE_MODE.load(core::sync::atomic::Ordering::Acquire) }
 

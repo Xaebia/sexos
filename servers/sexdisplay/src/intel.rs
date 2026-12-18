@@ -9,7 +9,7 @@
 //! register logic is `sex-gpu-intel`, host-tested against simulated registers.
 
 use sex_gpu_intel::regs::{self, PORTS};
-use sex_gpu_intel::{aux, backlight, dpll, hotplug, modeset, readout, refresh, timing, watermarks, Mmio};
+use sex_gpu_intel::{aux, backlight, dpll, hotplug, modeset, psr, rc6, readout, refresh, timing, watermarks, Mmio};
 use sex_gpu_intel::timing::Timing;
 use sex_pdx::{display_frames as df, memory_region as m};
 
@@ -208,6 +208,9 @@ pub struct Intel {
     /// Rows the back buffer lacks: what the last flip changed on the front.
     behind: (usize, usize),
     refresh: Option<Refresh>,
+    psr: psr::Controller,
+    rc6_prev: rc6::Residency,
+    rc6_last_log: u64,
 }
 
 /// Write back cache lines so the display engine, which does not snoop the
@@ -293,7 +296,18 @@ pub fn take_over(width: u32, height: u32, boot_fb: u64, boot_pitch_px: u32) -> R
     let cursor = Cursor::new(chain.pipe, 64, layout.ggtt(2) as u32);
     sex_pdx::serial_record!("[display.intel.takeover] takeover=1 pipe={} width={} height={} stride={} buffers={:#x},{:#x} firmware_surf={:#x} cursor_plane={} source=boot_copy modeset=0",
         (b'A' + chain.pipe as u8) as char, width, height, layout.stride, buffers[0], buffers[1], chain.saved.surf, cursor.is_some() as u8);
-    let mut intel = Intel { bar, chain, cursor, cursor_scale: 0, va: so.virtual_address, layout, width: w, height: h, behind: (0, 0), refresh: None };
+    let now_ms = sex_pdx::get_ticks();
+    let pipe_ro = readout::read_pipe(&mut bar, chain.pipe);
+    let psr_ctrl = if pipe_ro.port == Some(0) && pipe_ro.mode_select == regs::FUNC_MODE_DP_SST {
+        psr::Controller::probe_after_takeover(&mut bar, chain.pipe, 0, pipe_ro.psr2, now_ms)
+    } else {
+        psr::Controller::unsupported()
+    };
+    if psr_ctrl.is_supported() {
+        sex_pdx::serial_record!("[display.intel.psr] supported=1 active={} pipe={}", psr_ctrl.is_active() as u8, (b'A' + chain.pipe as u8) as char);
+    }
+    let rc6_prev = rc6::Residency::read(&mut bar);
+    let mut intel = Intel { bar, chain, cursor, cursor_scale: 0, va: so.virtual_address, layout, width: w, height: h, behind: (0, 0), refresh: None, psr: psr_ctrl, rc6_prev, rc6_last_log: now_ms };
     intel.refresh = intel.panel_refresh();
     if intel.refresh.is_some() { let _ = intel.set_refresh(0); }
     Ok(intel)
@@ -355,6 +369,7 @@ impl Intel {
     fn gpu_rows(&mut self, back: usize, first: usize, end: usize) -> bool {
         let slot = unsafe { &mut *core::ptr::addr_of_mut!(BLITTER) };
         let Some((b, mem, bar)) = slot.as_mut() else { return false };
+        if blit::forcewake(bar, true, 200_000).is_err() { return false; }
         let surf = |i: usize| Surface { gpu: self.layout.ggtt(i as u64), pitch: self.layout.stride as u32, width: self.width as u32, height: self.height as u32 };
         let c0 = crate::decor::cycles_now();
         let job = b.copy(&surf(back), 0, first as u32, &surf(1 - back), 0, first as u32, self.width as u32, (end - first) as u32)
@@ -362,9 +377,11 @@ impl Intel {
         let done = job.ok().and_then(|s| wait_fence(b, mem, s, 50));
         let Some(cycles) = done else {
             gpu_failed(b, bar, mem, "frame_rows");
+            let _ = b.release(bar, 200_000);
             *slot = None;
             return false;
         };
+        let _ = b.release(bar, 200_000);
         let n = b.submitted;
         if n <= 4 || n % 1024 == 0 {
             sex_pdx::serial_record!("[display.intel.gpu.rows] job={} rows={}..{} cycles={}", n, first, end, cycles.max(crate::decor::cycles_now().wrapping_sub(c0)));
@@ -375,6 +392,7 @@ impl Intel {
     /// Rows `first..end` of the back buffer are drawn: make them visible to
     /// the engine and flip at the next vblank.
     pub fn present(&mut self, first: usize, end: usize) -> Result<(), &'static str> {
+        let _ = self.psr.note_activity(&mut self.bar, sex_pdx::get_ticks(), false, LATCH_READS);
         let back = 1 - self.chain.front;
         let end = end.min(self.height);
         if end > first {
@@ -393,6 +411,7 @@ impl Intel {
     /// Hardware cursor: draw the arrow once per scale into the cursor image,
     /// then every move is two register writes and no pixels.
     pub fn cursor(&mut self, x: usize, y: usize, scale: usize, bitmap: &[u8; 16], color: u32) -> bool {
+        let _ = self.psr.note_activity(&mut self.bar, sex_pdx::get_ticks(), false, LATCH_READS);
         let Some(cur) = self.cursor.as_mut() else { return false };
         if scale == 0 || scale * 16 > 64 { return false; }
         if scale != self.cursor_scale {
@@ -458,7 +477,7 @@ impl Intel {
     /// The pipe, link and picture stay up; on any sign of trouble the boot
     /// M/N and watermarks come back. Returns the refresh now running.
     pub fn set_refresh(&mut self, mhz: u32) -> Result<u32, &'static str> {
-        let Some(rf) = self.refresh else { return Err("no_refresh_control") };
+        let Some(mut rf) = self.refresh else { return Err("no_refresh_control") };
         let panel = unsafe { &*core::ptr::addr_of!(PANEL) };
         // Every mode at the panel's own resolution: same raster ones switch
         // seamlessly, the others need a modeset (same size, so the desktop
@@ -467,10 +486,44 @@ impl Intel {
         let target = if mhz == 0 { same.max_by_key(|t| t.refresh_mhz()) } else { same.min_by_key(|t| t.refresh_mhz().abs_diff(mhz)) };
         let Some(target) = target.copied() else { return Err("no_mode") };
         if target == rf.running || target.refresh_mhz() == rf.running.refresh_mhz() { return Ok(target.refresh_mhz()); }
-        // PSR1 may have the main link off while the panel self-refreshes; a
-        // stream-rate change belongs with PSR's own exit, which stage 3 owns.
+        // Exit PSR1 cleanly before changing M/N; refuse if firmware left PSR active uncontrollably.
+        if self.psr.is_active() {
+            if self.psr.note_activity(&mut self.bar, sex_pdx::get_ticks(), true, TAKE_READS).is_ok() {
+                rf.psr = false;
+                self.refresh = Some(rf);
+            }
+        }
         if rf.psr { return self.refuse(&rf.running, &target, "psr_active"); }
         if target.same_raster(&rf.running) { self.seamless(rf, target) } else { self.retime(rf, target) }
+    }
+
+    /// Periodic idle hook: enters eDP PSR1 on static frames and samples always-on RC6 residency.
+    pub fn tick_idle(&mut self, now_ms: u64) {
+        if let Ok(true) = self.psr.tick_idle(&mut self.bar, now_ms) {
+            if self.psr.entries <= 16 || self.psr.entries.is_power_of_two() {
+                sex_pdx::serial_record!("[display.intel.psr] state=enter entries={} exits={}", self.psr.entries, self.psr.exits);
+            }
+        }
+        if now_ms.saturating_sub(self.rc6_last_log) >= 10_000 {
+            let cur = rc6::Residency::read(&mut self.bar);
+            let delta_us = rc6::Residency::delta_us(self.rc6_prev, cur);
+            self.rc6_prev = cur;
+            self.rc6_last_log = now_ms;
+            static mut RC6_LOG_BUDGET: u32 = 32;
+            unsafe {
+                if RC6_LOG_BUDGET > 0 {
+                    RC6_LOG_BUDGET -= 1;
+                    sex_pdx::serial_record!(
+                        "[display.intel.rc6] rc6_us={} in_rc6={} fw_ack={:#x} psr_active={}",
+                        delta_us, cur.in_rc6() as u8, cur.fw_ack_gt, self.psr.is_active() as u8
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn suspend_psr(&mut self) {
+        let _ = self.psr.suspend(&mut self.bar, TAKE_READS);
     }
 
     /// Same raster: new M/N (and deeper watermarks first when faster).
@@ -780,15 +833,15 @@ pub fn gpu_selftest(width: u32, height: u32) -> bool {
     // 1. Fill all of frame 0.
     let color = 0x00c0_ffee;
     let fenced = b.fill(&surf(0), 0, 0, width, height, color).and_then(|_| b.submit(&mut bar, &mut mem));
-    let Ok(s1) = fenced else { gpu_failed(&b, &mut bar, &mut mem, "fill_submit"); return false };
-    let Some(fill_cycles) = wait_fence(&b, &mut mem, s1, 500) else { gpu_failed(&b, &mut bar, &mut mem, "fill"); return false };
+    let Ok(s1) = fenced else { gpu_failed(&b, &mut bar, &mut mem, "fill_submit"); let _ = b.release(&mut bar, 200_000); return false };
+    let Some(fill_cycles) = wait_fence(&b, &mut mem, s1, 500) else { gpu_failed(&b, &mut bar, &mut mem, "fill"); let _ = b.release(&mut bar, 200_000); return false };
     let fill_ok = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (w / 2, h / 2)].iter().all(|&(x, y)| px(&mut mem, 0, x, y) == color);
     // 2. A pattern in frame 0, copied by the GPU to frame 1.
     for y in 0..h { for x in (0..w).step_by(97) { blit::Memory::write(&mut mem, y * pitch + x * 4, (y << 16 | x) as u32 ^ 0x5a5a_5a5a); } }
     flush(so.virtual_address, layout.span);
     let fenced = b.copy(&surf(1), 0, 0, &surf(0), 0, 0, width, height).and_then(|_| b.submit(&mut bar, &mut mem));
-    let Ok(s2) = fenced else { gpu_failed(&b, &mut bar, &mut mem, "copy_submit"); return false };
-    let Some(copy_cycles) = wait_fence(&b, &mut mem, s2, 500) else { gpu_failed(&b, &mut bar, &mut mem, "copy"); return false };
+    let Ok(s2) = fenced else { gpu_failed(&b, &mut bar, &mut mem, "copy_submit"); let _ = b.release(&mut bar, 200_000); return false };
+    let Some(copy_cycles) = wait_fence(&b, &mut mem, s2, 500) else { gpu_failed(&b, &mut bar, &mut mem, "copy"); let _ = b.release(&mut bar, 200_000); return false };
     let copy_ok = (0..h).step_by(53).all(|y| (0..w).step_by(97).all(|x| px(&mut mem, 1, x, y) == (y << 16 | x) as u32 ^ 0x5a5a_5a5a))
         && px(&mut mem, 1, 1, 0) == color;
     // 3. The same frame copy on the CPU, made visible the way present() does.
@@ -797,6 +850,8 @@ pub fn gpu_selftest(width: u32, height: u32) -> bool {
     flush(so.virtual_address, pitch * h);
     let cpu_cycles = crate::decor::cycles_now().wrapping_sub(c1);
     let st = b.status(&mut bar, &mut mem);
+    // Release GT forcewake so RC6 & PC8/PC10 deep idle are unblocked between jobs!
+    let _ = b.release(&mut bar, 200_000);
     sex_pdx::serial_record!("[display.intel.gpu] step=selftest ok={} engine=bcs0 fill_ok={} copy_ok={} bytes={} start_cycles={} fill_cycles={} gpu_copy_cycles={} cpu_copy_cycles={} execlist={:#x} csb_write={} esr={:#x} fault={:#x}",
         (fill_ok && copy_ok) as u8, fill_ok as u8, copy_ok as u8, pitch * h, start_cycles, fill_cycles, copy_cycles, cpu_cycles, st.execlist, st.csb_write, st.esr, st.fault);
     if !(fill_ok && copy_ok) { gpu_failed(&b, &mut bar, &mut mem, "verify"); return false; }

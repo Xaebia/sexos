@@ -20,6 +20,9 @@ pub const OP_KERNEL: u64 = 5;
 /// rsi = domain (0: the machine) → rsi = pages Denim holds packed for the domain's run
 /// (the machine: for every run), rdx = pages Denim's store takes (the machine only).
 pub const OP_PACKED: u64 = 10;
+/// Kernel idle/wakeup counters across all cores: rsi = idle entries, rdx = TSC,
+/// r10 = deep C-state entries (C8/C10), r8 = LAPIC timer IRQs.
+pub const OP_IDLE_WAKEUPS: u64 = 11;
 pub const OK: u64 = 0;
 pub const INVALID: u64 = 1;
 pub const NONE: u64 = 2;
@@ -46,6 +49,8 @@ pub struct Domain { pub pd: u32, pub cycles: u64, pub pages: u64, pub task: u32,
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Kernel { pub heap_used: u64, pub heap_mapped: u64, pub heap_blocks: u64, pub heap_peak: u64, pub free_frames: u64 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdleWakeups { pub entries: u64, pub tsc: u64, pub deep_entries: u64, pub timer_irqs: u64 }
 
 #[cfg(target_arch = "x86_64")]
 fn call(op: u64, a: u64, b: u64) -> (u64, [u64; 4]) {
@@ -87,6 +92,10 @@ pub fn next(after: u32) -> Option<u32> {
 pub fn packed(pd: u32) -> Option<(u64, u64)> {
     let (s, r) = call(OP_PACKED, pd as u64, 0);
     (s == OK).then_some((r[0], r[1]))
+}
+pub fn idle_wakeups() -> Option<IdleWakeups> {
+    let (s, r) = call(OP_IDLE_WAKEUPS, 0, 0);
+    (s == OK).then_some(IdleWakeups { entries: r[0], tsc: r[1], deep_entries: r[2], timer_irqs: r[3] })
 }
 /// Names the calling domain; at most sixteen bytes are kept.
 pub fn set_name(name: &[u8]) {

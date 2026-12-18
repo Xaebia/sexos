@@ -7,6 +7,8 @@
 //! ceiling are not used.
 
 /// Identify Controller offsets.
+pub const ID_RTD3R: usize = 92;
+pub const ID_RTD3E: usize = 96;
 pub const ID_NPSS: usize = 263;
 pub const ID_APSTA: usize = 265;
 pub const ID_PSD: usize = 2048;
@@ -21,6 +23,9 @@ pub const ENTRIES: usize = 32;
 pub const MAX_EXIT_LATENCY_US: u64 = 100_000;
 const LATENCY_TOLERANCE_US: [u64; 2] = [15_000, 100_000];
 const IDLE_TIMEOUT_MS: [u64; 2] = [100, 2_000];
+/// Aggressive laptop battery timeouts: enter <=15ms states in 50ms, <=100ms states in 500ms
+/// so sub-second system ticks still allow PS4/RTD3 residency between bursts.
+pub const BATTERY_IDLE_TIMEOUT_MS: [u64; 2] = [50, 500];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PowerState { pub non_operational: bool, pub entry_us: u32, pub exit_us: u32 }
@@ -51,9 +56,21 @@ pub fn parse(id: &[u8]) -> Option<([PowerState; ENTRIES], u8)> {
 /// The APST table, or None when no state is worth using. `skip_deepest` is for
 /// drives known to misbehave in their deepest state.
 pub fn plan(states: &[PowerState; ENTRIES], npss: u8, skip_deepest: bool) -> Option<Plan> {
+    plan_with_timeouts(states, npss, skip_deepest, IDLE_TIMEOUT_MS)
+}
+
+pub fn plan_battery(states: &[PowerState; ENTRIES], npss: u8, skip_deepest: bool) -> Option<Plan> {
+    plan_with_timeouts(states, npss, skip_deepest, BATTERY_IDLE_TIMEOUT_MS)
+}
+
+pub fn plan_with_timeouts(
+    states: &[PowerState; ENTRIES],
+    npss: u8,
+    skip_deepest: bool,
+    timeouts_ms: [u64; 2],
+) -> Option<Plan> {
     let mut table = [0u64; ENTRIES];
     let mut target = 0u64;
-    let mut tier = 0usize;
     let mut deepest = None;
     let mut worst = 0u64;
     for state in (0..=npss.min((ENTRIES - 1) as u8) as usize).rev() {
@@ -64,13 +81,27 @@ pub fn plan(states: &[PowerState; ENTRIES], npss: u8, skip_deepest: bool) -> Opt
         // Like Linux, a state over the ceiling is passed over before the tier search,
         // so it cannot use up the tiers and hide shallower states.
         if !s.non_operational || total > MAX_EXIT_LATENCY_US { continue; }
-        while tier < LATENCY_TOLERANCE_US.len() && total > LATENCY_TOLERANCE_US[tier] { tier += 1; }
-        if tier == LATENCY_TOLERANCE_US.len() { continue; }
-        target = ((state as u64) << 3) | (IDLE_TIMEOUT_MS[tier] << 8);
+        // Select tier independently per state (reverse loop means shallower PS3 often has
+        // much lower latency than PS4; carrying tier monotonically gave PS3 a 2 s timeout!).
+        let tier = match LATENCY_TOLERANCE_US.iter().position(|&tol| total <= tol) {
+            Some(t) => t,
+            None => continue,
+        };
+        target = ((state as u64) << 3) | (timeouts_ms[tier] << 8);
         deepest.get_or_insert(state as u8);
         worst = worst.max(total);
     }
     deepest.map(|deepest| Plan { table, deepest, worst_latency_us: worst })
+}
+
+/// RTD3 Resume (`RTD3R`) and Entry (`RTD3E`) latencies in microseconds from Identify Controller.
+pub fn rtd3_latencies(id: &[u8]) -> Option<(u32, u32)> {
+    if id.len() < ID_RTD3E + 4 {
+        return None;
+    }
+    let rtd3r = u32::from_le_bytes(id[ID_RTD3R..ID_RTD3R + 4].try_into().ok()?);
+    let rtd3e = u32::from_le_bytes(id[ID_RTD3E..ID_RTD3E + 4].try_into().ok()?);
+    Some((rtd3r, rtd3e))
 }
 
 /// Drives whose deepest state is unreliable on some laptops (Linux's

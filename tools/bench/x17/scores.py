@@ -45,6 +45,8 @@ METRICS = [
      'Display `[display.frame.meter]` p50; Linux: no like-for-like counter yet'),
     ('idle_pct', 'Cores idle at the desktop', '%', 'higher', .02, 'Kernel idle',
      '`SYS_STATS` idle cycles over 2 s vs /proc/stat over 2 s'),
+    ('wakeups_per_s', 'Idle wakeups', '/s', 'lower', .25, 'Kernel idle / Power',
+     '`SYS_STATS` idle/C-state wakeups per second vs Linux vmstat/IRQ rate'),
     ('idle_power_mw', 'Idle power on battery', 'mW', 'lower', .10, 'Laptop power',
      'ACPI `_BST` rate vs `power_now`, mean of the newest minute, same brightness'),
     ('video_power_mw', 'Video playback power on battery', 'mW', 'lower', .10, 'Laptop power / Video',
@@ -109,6 +111,9 @@ def parse_sexos(text):
     v = num(r'score idle pct_x10=(\d+)', text)
     if v is not None:
         out['idle_pct'] = v / 10
+    v = num(r'\[bench\.idle\][^\n]* wakeups_per_s_x100=(\d+)', text)
+    if v is not None:
+        out['wakeups_per_s'] = round(v / 100)
     p = re.search(r'score power mw=(\d+) samples=(\d+) remaining_mwh=\d+ on_battery=(\d)', text)
     if p and p[3] == '1':
         out['idle_power_mw'] = int(p[1])
@@ -120,11 +125,18 @@ def parse_sexos(text):
         for k in ('bright', 'dgpu', 'wifi_ps', 'epp'):
             if k in kv:
                 extra[f'power_{k}'] = kv[k]
-    spw = re.search(r'\[score\.power\.wifi\] ([^\n]+)', text)
+    spw = re.findall(r'\[score\.power\.wifi\] ([^\n]+)', text)
     if spw:
-        kv = dict(re.findall(r'(\w+)=([^\s]+)', spw[1]))
+        kv = dict(re.findall(r'(\w+)=([^\s]+)', spw[-1]))
         if 'wifi_ps' in kv:
             extra['power_wifi_ps'] = kv['wifi_ps']
+        if kv.get('deep_c_pct', '').isdigit():
+            extra['deep_c_pct'] = int(kv['deep_c_pct'])
+    sp_wifi = re.search(r'\[score\.power\][^\n]*\n\[score\.power\.wifi\] ([^\n]+)', text)
+    if sp_wifi:
+        kv = dict(re.findall(r'(\w+)=([^\s]+)', sp_wifi[1]))
+        if kv.get('wakeups_per_s', '').isdigit():
+            out['wakeups_per_s'] = int(kv['wakeups_per_s'])
     pv = re.search(r'score power\.video mw=(\d+) samples=(\d+) remaining_mwh=\d+ on_battery=(\d)', text)
     if pv and pv[3] == '1':
         out['video_power_mw'] = int(pv[1])
@@ -133,6 +145,11 @@ def parse_sexos(text):
         kv = dict(re.findall(r'(\w+)=([^\s]+)', spv[1]))
         if kv.get('rapl_mw', '').isdigit():
             out['rapl_video_w'] = round(int(kv['rapl_mw']) / 1000, 2)
+    spv_wifi = re.search(r'\[score\.power\.video\][^\n]*\n\[score\.power\.wifi\] ([^\n]+)', text)
+    if spv_wifi:
+        kv = dict(re.findall(r'(\w+)=([^\s]+)', spv_wifi[1]))
+        if kv.get('wakeups_per_s', '').isdigit():
+            extra['video_wakeups_per_s'] = int(kv['wakeups_per_s'])
     free = num(r'score mem free_mib=(\d+)', text)
     if free is not None:
         extra['free_mib'] = free
@@ -172,6 +189,7 @@ def parse_linux(text):
         out['idle_pct'] = v / 10
     v = num(r'\[idle\] wakeups_per_s=(\d+)', text)
     if v is not None:
+        out['wakeups_per_s'] = int(v)
         extra['wakeups_per_s'] = v
     v = num(r'\[power\] mw=(\d+)', text)
     if v is not None:

@@ -22,6 +22,12 @@ pub mod dpcd {
     pub const MAX_LINK_RATE: u32 = 0x001;
     pub const MAX_LANE_COUNT: u32 = 0x002;
     pub const PSR_SUPPORT: u32 = 0x070;
+    pub const PSR_CAPS: u32 = 0x071;
+    pub const PSR_EN_CFG: u32 = 0x170;
+    pub const PSR_SINK_STATUS: u32 = 0x2008;
+    pub const DP_PSR_ENABLE: u8 = 1 << 0;
+    pub const DP_PSR_MAIN_LINK_ACTIVE: u8 = 1 << 1;
+    pub const DP_PSR_CRC_VERIFICATION: u8 = 1 << 2;
     pub const EDP_REV: u32 = 0x700;
     pub const EDP_BACKLIGHT_CAP: u32 = 0x701;
     pub const SET_POWER: u32 = 0x600;
