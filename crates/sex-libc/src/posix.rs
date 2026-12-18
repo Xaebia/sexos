@@ -433,6 +433,11 @@ pub unsafe extern "C" fn closedir(dir: *mut DIR) -> c_int {
 }
 #[no_mangle]
 pub unsafe extern "C" fn rewinddir(dir: *mut DIR) { unsafe { (*dir).at = 0 } }
+#[no_mangle]
+pub unsafe extern "C" fn getdents64(fd: c_int, dirp: *mut c_void, count: usize) -> isize {
+    if dirp.is_null() { set_errno(crate::EFAULT); return -1; }
+    ret(unsafe { sys_getdents64(fd, dirp.cast(), count) }) as isize
+}
 
 // ---- streams ---------------------------------------------------------------------------
 
@@ -1066,11 +1071,17 @@ mod dl_exports {
         #[link_name = "memchr"] pub fn f12(); #[link_name = "printf"] pub fn f13(); #[link_name = "fprintf"] pub fn f14(); #[link_name = "snprintf"] pub fn f15();
         #[link_name = "puts"] pub fn f16(); #[link_name = "fwrite"] pub fn f17(); #[link_name = "abort"] pub fn f18(); #[link_name = "exit"] pub fn f19();
         #[link_name = "getenv"] pub fn f20(); #[link_name = "qsort"] pub fn f21(); #[link_name = "strtol"] pub fn f22(); #[link_name = "__errno_location"] pub fn f23();
+        #[link_name = "epoll_create"] pub fn f24(); #[link_name = "epoll_create1"] pub fn f25(); #[link_name = "epoll_ctl"] pub fn f26(); #[link_name = "epoll_wait"] pub fn f27();
+        #[link_name = "socketpair"] pub fn f28(); #[link_name = "getdents64"] pub fn f29(); #[link_name = "getauxval"] pub fn f30(); #[link_name = "syscall"] pub fn f31();
+        #[link_name = "mremap"] pub fn f32(); #[link_name = "clock_gettime"] pub fn f33(); #[link_name = "fcntl"] pub fn f34();
     }
     pub static TABLE: &[(&str, unsafe extern "C" fn())] = &[
         ("malloc", f0), ("calloc", f1), ("realloc", f2), ("free", f3), ("strcmp", f4), ("strncmp", f5), ("strcpy", f6), ("strncpy", f7),
         ("strchr", f8), ("strrchr", f9), ("strstr", f10), ("strdup", f11), ("memchr", f12), ("printf", f13), ("fprintf", f14), ("snprintf", f15),
         ("puts", f16), ("fwrite", f17), ("abort", f18), ("exit", f19), ("getenv", f20), ("qsort", f21), ("strtol", f22), ("__errno_location", f23),
+        ("epoll_create", f24), ("epoll_create1", f25), ("epoll_ctl", f26), ("epoll_wait", f27),
+        ("socketpair", f28), ("getdents64", f29), ("getauxval", f30), ("syscall", f31),
+        ("mremap", f32), ("clock_gettime", f33), ("fcntl", f34),
     ];
 }
 /// Loads the shared object at `path` into this program (`flags` change nothing: every
@@ -1265,6 +1276,43 @@ pub unsafe extern "C" fn posix_madvise(_addr: *mut c_void, _len: usize, _advice:
 pub unsafe extern "C" fn mlock(_addr: *const c_void, _len: usize) -> c_int { 0 }
 #[no_mangle]
 pub unsafe extern "C" fn munlock(_addr: *const c_void, _len: usize) -> c_int { 0 }
+
+/// `mremap`: supports `MREMAP_MAYMOVE` (1) for anonymous/file mappings.
+#[no_mangle]
+pub unsafe extern "C" fn mremap(old_addr: *mut c_void, old_size: usize, new_size: usize, flags: c_int, _ap: ...) -> *mut c_void {
+    const MREMAP_MAYMOVE: c_int = 1;
+    const MREMAP_FIXED: c_int = 2;
+    if flags & MREMAP_FIXED != 0 { set_errno(crate::ENOTSUP); return MAP_FAILED; }
+    let Some(new_pages) = crate::posix_util::map_len(new_size) else { set_errno(crate::EINVAL); return MAP_FAILED; };
+    let old_entry = {
+        let (_held, all) = maps();
+        all.iter().position(|m| m.addr == old_addr as usize).map(|i| (i, all[i]))
+    };
+    let Some((idx, old)) = old_entry else { set_errno(crate::EFAULT); return MAP_FAILED; };
+    let _ = old_size;
+    if new_pages <= old.pages {
+        let (_held, all) = maps();
+        all[idx].len = new_size;
+        return old_addr;
+    }
+    if flags & MREMAP_MAYMOVE == 0 {
+        set_errno(crate::ENOMEM);
+        return MAP_FAILED;
+    }
+    let Some(layout) = page_layout(new_pages) else { set_errno(crate::ENOMEM); return MAP_FAILED; };
+    let p = unsafe { alloc::alloc::alloc_zeroed(layout) };
+    if p.is_null() { set_errno(crate::ENOMEM); return MAP_FAILED; }
+    let copy_n = old.len.min(new_size);
+    unsafe { core::ptr::copy_nonoverlapping(old.addr as *const u8, p, copy_n) };
+    if let Some(old_layout) = page_layout(old.pages) {
+        unsafe { alloc::alloc::dealloc(old.addr as *mut u8, old_layout) };
+    }
+    let (_held, all) = maps();
+    all[idx].addr = p as usize;
+    all[idx].pages = new_pages;
+    all[idx].len = new_size;
+    p as *mut c_void
+}
 
 // ---- ending ---------------------------------------------------------------------------
 

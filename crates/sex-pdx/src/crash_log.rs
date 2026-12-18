@@ -335,6 +335,8 @@ pub fn peer_state(slot:u64)->Result<PeerState,u64>{
     if status!=OK{return Err(status)}
     PeerState::decode(epoch,life)
 }
+#[cfg(not(target_arch="x86_64"))]
+pub fn peer_state(_slot:u64)->Result<PeerState,u64>{ Err(INVALID) }
 
 /// 64-bit FNV-1a offset basis.
 pub const FNV64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;

@@ -139,6 +139,171 @@ export_weak! {
     }
 }
 
+// ── Linux auxiliary vector & syscall() bridge ────────────────────────────────
+
+static mut AUX_RANDOM: [u8; 16] = *b"sexos-auxv-rnd!\0";
+static AUX_RANDOM_INIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static AUX_PLATFORM: &[u8] = b"x86_64\0";
+
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+pub extern "C" fn getauxval(kind: crate::c_ulong) -> crate::c_ulong {
+    const AT_PAGESZ: crate::c_ulong = 6;
+    const AT_UID: crate::c_ulong = 11;
+    const AT_EUID: crate::c_ulong = 12;
+    const AT_GID: crate::c_ulong = 13;
+    const AT_EGID: crate::c_ulong = 14;
+    const AT_PLATFORM: crate::c_ulong = 15;
+    const AT_HWCAP: crate::c_ulong = 16;
+    const AT_CLKTCK: crate::c_ulong = 17;
+    const AT_SECURE: crate::c_ulong = 23;
+    const AT_RANDOM: crate::c_ulong = 25;
+    match kind {
+        AT_PAGESZ => 4096,
+        AT_UID | AT_EUID | AT_GID | AT_EGID => 1000,
+        AT_PLATFORM => AUX_PLATFORM.as_ptr() as crate::c_ulong,
+        AT_HWCAP => 0x178b_fbff, // SSE2 / FXSR / FPU baseline
+        AT_CLKTCK => 100,
+        AT_SECURE => 0,
+        AT_RANDOM => {
+            if !AUX_RANDOM_INIT.swap(true, core::sync::atomic::Ordering::AcqRel) {
+                #[cfg(target_os = "hermit")]
+                unsafe {
+                    let _ = crate::posix::getrandom(core::ptr::addr_of_mut!(AUX_RANDOM).cast(), 16, 0);
+                }
+            }
+            core::ptr::addr_of!(AUX_RANDOM) as crate::c_ulong
+        }
+        _ => {
+            crate::set_errno(crate::ENOENT);
+            0
+        }
+    }
+}
+
+/// Variadic Linux x86_64 `syscall(number, ...)` dispatcher for ports (rg/jq/sqlite3/curl).
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+pub unsafe extern "C" fn syscall(number: c_long, mut ap: ...) -> c_long {
+    const SYS_FUTEX: c_long = 202;
+    const SYS_CLOCK_GETTIME: c_long = 228;
+    #[cfg(target_os = "hermit")] const SYS_GETTID: c_long = 186;
+    #[cfg(target_os = "hermit")] const SYS_EPOLL_CREATE: c_long = 213;
+    #[cfg(target_os = "hermit")] const SYS_GETDENTS64: c_long = 217;
+    #[cfg(target_os = "hermit")] const SYS_EPOLL_WAIT: c_long = 232;
+    #[cfg(target_os = "hermit")] const SYS_EPOLL_CTL: c_long = 233;
+    #[cfg(target_os = "hermit")] const SYS_EVENTFD: c_long = 284;
+    #[cfg(target_os = "hermit")] const SYS_EVENTFD2: c_long = 290;
+    #[cfg(target_os = "hermit")] const SYS_EPOLL_CREATE1: c_long = 291;
+    #[cfg(target_os = "hermit")] const SYS_DUP3: c_long = 292;
+    #[cfg(target_os = "hermit")] const SYS_PIPE2: c_long = 293;
+    #[cfg(target_os = "hermit")] const SYS_GETRANDOM: c_long = 318;
+    const FUTEX_WAIT: c_int = 0;
+    const FUTEX_WAKE: c_int = 1;
+    const FUTEX_PRIVATE_FLAG: c_int = 128;
+
+    match number {
+        SYS_CLOCK_GETTIME => {
+            let clk = unsafe { ap.next_arg::<c_int>() };
+            let ts = unsafe { ap.next_arg::<*mut crate::time::timespec>() };
+            unsafe { crate::time::clock_gettime(clk, ts) as c_long }
+        }
+        SYS_FUTEX => {
+            let uaddr = unsafe { ap.next_arg::<*mut u32>() };
+            let op = unsafe { ap.next_arg::<c_int>() } & !FUTEX_PRIVATE_FLAG;
+            let val = unsafe { ap.next_arg::<u32>() };
+            if uaddr.is_null() {
+                crate::set_errno(crate::EFAULT);
+                return -1;
+            }
+            match op {
+                FUTEX_WAIT => {
+                    let timeout = unsafe { ap.next_arg::<*const crate::time::timespec>() };
+                    let ms = if timeout.is_null() {
+                        0
+                    } else {
+                        let t = unsafe { &*timeout };
+                        (t.tv_sec.max(0) as u64).saturating_mul(1000).saturating_add((t.tv_nsec.max(0) as u64).div_ceil(1_000_000))
+                    };
+                    if !sex_pdx::program_threads::wait_for(uaddr, val, ms) {
+                        crate::set_errno(crate::EAGAIN);
+                        return -1;
+                    }
+                    0
+                }
+                FUTEX_WAKE => sex_pdx::program_threads::wake(uaddr, val as u64) as c_long,
+                _ => {
+                    crate::set_errno(crate::ENOSYS);
+                    -1
+                }
+            }
+        }
+        #[cfg(target_os = "hermit")]
+        SYS_GETTID => crate::posix_ext::gettid() as c_long,
+        #[cfg(target_os = "hermit")]
+        SYS_EPOLL_CREATE => {
+            let sz = unsafe { ap.next_arg::<c_int>() };
+            crate::posix_net::epoll_create(sz) as c_long
+        }
+        #[cfg(target_os = "hermit")]
+        SYS_EPOLL_CREATE1 => {
+            let fl = unsafe { ap.next_arg::<c_int>() };
+            crate::posix_net::epoll_create1(fl) as c_long
+        }
+        #[cfg(target_os = "hermit")]
+        SYS_EPOLL_CTL => {
+            let ep = unsafe { ap.next_arg::<c_int>() };
+            let op = unsafe { ap.next_arg::<c_int>() };
+            let fd = unsafe { ap.next_arg::<c_int>() };
+            let ev = unsafe { ap.next_arg::<*mut crate::ipc::epoll_event>() };
+            unsafe { crate::posix_net::epoll_ctl(ep, op, fd, ev) as c_long }
+        }
+        #[cfg(target_os = "hermit")]
+        SYS_EPOLL_WAIT => {
+            let ep = unsafe { ap.next_arg::<c_int>() };
+            let ev = unsafe { ap.next_arg::<*mut crate::ipc::epoll_event>() };
+            let max = unsafe { ap.next_arg::<c_int>() };
+            let to = unsafe { ap.next_arg::<c_int>() };
+            unsafe { crate::posix_net::epoll_wait(ep, ev, max, to) as c_long }
+        }
+        #[cfg(target_os = "hermit")]
+        SYS_GETDENTS64 => {
+            let fd = unsafe { ap.next_arg::<c_int>() };
+            let dirp = unsafe { ap.next_arg::<*mut c_void>() };
+            let cnt = unsafe { ap.next_arg::<usize>() };
+            unsafe { crate::posix::getdents64(fd, dirp, cnt) as c_long }
+        }
+        #[cfg(target_os = "hermit")]
+        SYS_EVENTFD | SYS_EVENTFD2 => {
+            let init = unsafe { ap.next_arg::<crate::c_uint>() };
+            let flags = if number == SYS_EVENTFD2 { unsafe { ap.next_arg::<c_int>() } } else { 0 };
+            crate::posix::eventfd(init, flags) as c_long
+        }
+        #[cfg(target_os = "hermit")]
+        SYS_PIPE2 => {
+            let fds = unsafe { ap.next_arg::<*mut c_int>() };
+            let fl = unsafe { ap.next_arg::<c_int>() };
+            unsafe { crate::posix::pipe2(fds, fl) as c_long }
+        }
+        #[cfg(target_os = "hermit")]
+        SYS_DUP3 => {
+            let old = unsafe { ap.next_arg::<c_int>() };
+            let new = unsafe { ap.next_arg::<c_int>() };
+            let _fl = unsafe { ap.next_arg::<c_int>() };
+            unsafe { crate::posix::dup2(old, new) as c_long }
+        }
+        #[cfg(target_os = "hermit")]
+        SYS_GETRANDOM => {
+            let buf = unsafe { ap.next_arg::<*mut c_void>() };
+            let len = unsafe { ap.next_arg::<usize>() };
+            let fl = unsafe { ap.next_arg::<u32>() };
+            unsafe { crate::posix::getrandom(buf, len, fl) as c_long }
+        }
+        _ => {
+            crate::set_errno(crate::ENOSYS);
+            -1
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +321,9 @@ mod tests {
         assert_eq!(iswctype('7' as u32, cls), 1);
         assert_eq!(iswctype('x' as u32, cls), 0);
         assert_eq!(unsafe { wctype(c"nope".as_ptr()) }, 0);
+        assert_eq!(getauxval(6), 4096);
+        assert_eq!(getauxval(11), 1000);
+        assert_ne!(getauxval(25), 0);
+        assert_eq!(getauxval(9999), 0);
     }
 }

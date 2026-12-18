@@ -45,11 +45,17 @@ pub struct tm {
 }
 
 
-/// CLOCK_REALTIME is 0; every other clock is monotonic.
+/// CLOCK_REALTIME (0) and CLOCK_REALTIME_COARSE (5) return wall time; monotonic clocks
+/// (1, 2, 3, 4, 6, 7) return monotonic time; invalid clock IDs fail with EINVAL.
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub unsafe extern "C" fn clock_gettime(id: c_int, ts: *mut timespec) -> c_int {
+    if ts.is_null() { crate::set_errno(crate::EFAULT); return -1; }
     let (wall, mono) = now();
-    let ns = if id == 0 { wall } else { mono as i64 };
+    let ns = match id {
+        0 | 5 => wall,
+        1 | 2 | 3 | 4 | 6 | 7 => mono as i64,
+        _ => { crate::set_errno(crate::EINVAL); return -1; }
+    };
     unsafe {
         (*ts).tv_sec = ns.div_euclid(1_000_000_000);
         (*ts).tv_nsec = ns.rem_euclid(1_000_000_000) as c_long;
