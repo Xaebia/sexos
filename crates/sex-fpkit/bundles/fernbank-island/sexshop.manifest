@@ -1,0 +1,12 @@
+name=fernbank
+version=0.1.0
+program=fernbank
+summary=Fernbank Island open-world Foreplay sandbox
+license=GPL-3.0-only
+engine=foreplay
+fpkit_level=fernbank-island
+fpkit_project=Game.fpproject
+fpkit_plugins=island-world,avatar-controller,jetpack,wingsuit,skate-v2,voyager-fps,neptune-water,atmosphere-weather,spatial-audio
+fpkit_fullscreen=1
+fpkit_gamepad=1
+category=games

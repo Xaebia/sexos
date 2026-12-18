@@ -237,6 +237,7 @@ members = [
     "apps/python",
     "apps/store",
     "crates/sex-sdl",
+    "crates/sex-fpkit",
     "crates/sex-archive",
     "crates/sex-diskimage",
     "apps/sdltest",

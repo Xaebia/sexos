@@ -11,6 +11,8 @@ enum {
     SEX_SDL_POINTER = 2, /* x, y, buttons, kind (1 move 2 down 3 up 4 wheel 5 leave), detail */
     SEX_SDL_CLOSE = 3,
     SEX_SDL_RESIZE = 4,  /* x = width, y = height */
+    SEX_SDL_KEY_UP = 5,  /* key release matching Shell Event::KeyUp */
+    SEX_SDL_FULLSCREEN = 6, /* detail = 1 when Shell confirmed fullscreen, 0 otherwise */
 };
 
 struct sex_sdl_event {
@@ -31,6 +33,8 @@ uint32_t *sex_sdl_window_pixels(uint64_t *len);
 void sex_sdl_window_size(int32_t *w, int32_t *h);
 void sex_sdl_window_present(int32_t w, int32_t h);
 void sex_sdl_window_title(const char *title);
+int32_t sex_sdl_window_set_fullscreen(int32_t on);
+int32_t sex_sdl_window_fullscreen(void);
 /* 1 and the event, or 0 when nothing is waiting. */
 int32_t sex_sdl_poll(struct sex_sdl_event *out);
 
@@ -39,6 +43,8 @@ int32_t sex_sdl_audio_open(uint32_t rate);
 uint64_t sex_sdl_audio_write(const int16_t *frames, uint64_t count);
 uint64_t sex_sdl_audio_room(void);
 uint64_t sex_sdl_audio_pending(void);
+void sex_sdl_audio_set_volume(uint8_t percent);
+void sex_sdl_audio_pause(int32_t paused);
 void sex_sdl_audio_close(void);
 
 /* A line in the serial record. */

@@ -15,6 +15,8 @@
 #![cfg_attr(feature = "sexos", no_std)]
 #![cfg_attr(feature = "sexos", no_main)]
 
+mod fpkit;
+
 #[cfg(feature = "sexos")]
 mod program {
     extern crate alloc;
@@ -210,12 +212,21 @@ mod program {
         fn launch(&mut self, g: &Game, path: &str) -> Result<(), String> {
             self.st.cookie = self.st.cookie.wrapping_add(1).max(1);
             let cookie = self.st.cookie;
-            // Games ask Shell for their whole screen, no title bar, themselves (SDL's
-            // full screen); Sexport starts them as ordinary programs.
+            let (is_fp, args) = crate::fpkit::launch_args_for_game(&mut self.files, g, path)
+                .map_err(String::from)?;
+            sex_pdx::serial_record!(
+                "[sexport.launch] id={} foreplay={} fs={} args_len={}",
+                g.id,
+                is_fp as u8,
+                g.prefs.fullscreen as u8,
+                args.len()
+            );
             let r = if g.is_system() {
-                launch::run(path.as_bytes(), b"", false, cookie)
+                launch::run(path.as_bytes(), args.as_bytes(), false, cookie)
             } else {
-                direct::prepare(&granted(path), b"").map_err(launch::Error::Files).and_then(|t| launch::start_ticket(t, false, false, cookie))
+                direct::prepare(&granted(path), args.as_bytes())
+                    .map_err(launch::Error::Files)
+                    .and_then(|t| launch::start_ticket(t, false, false, cookie))
             };
             match r { Ok(()) => { self.st.playing = Some(cookie); Ok(()) } Err(e) => Err(alloc::format!("{e:?}")) }
         }
@@ -266,15 +277,26 @@ mod program {
             keychain::open(own(from)?, own(to)?, |_, _| {}).map(|_| ()).map_err(key_words)
         }
 
-        // Full screen arrives with Shell's program full screen (app_fullscreen); until
-        // then Big Picture fills the window.
-        fn fullscreen(&mut self, on: bool) { sex_pdx::serial_record!("[sexport.fullscreen] on={}", on as u8); }
+        fn fullscreen(&mut self, on: bool) {
+            let sent = self.window.set_fullscreen(on);
+            sex_pdx::serial_record!(
+                "[sexport.fullscreen] on={} sent={} active={}",
+                on as u8,
+                sent as u8,
+                self.window.fullscreen() as u8
+            );
+        }
     }
 
     extern "C" fn main() -> ! {
         let mut app = App::open("Sexport", Theme::dark(), Strings::new("en"));
         let mut st = State::default();
         let mut dr = Driver::start(&mut app.ui, &mut Sys { window: &mut app.window, st: &mut st, files: Files });
+        let fp_found = crate::fpkit::sync_foreplay_library(&mut Files, &mut dr.s.library);
+        if !fp_found.is_empty() {
+            dr.s.refresh(&mut app.ui);
+            sex_pdx::serial_record!("[sexport.fpkit] discovered={}", fp_found.len());
+        }
         app.present();
         sex_pdx::serial_record!("[sexport.ready] target={} task={} games={}", app.window.target, app.window.task, dr.s.library.games.len());
         let mut size = app.window.size();
@@ -302,11 +324,45 @@ mod program {
     pub extern "C" fn _start() -> ! { sex_app::with_stack(1 << 20, main) }
 }
 
-/// On the host: show what Sexport would pick from a release reply (a file of
-/// GitHub's JSON), for checking a port's file names.
+/// On the host: check a release JSON reply, or inspect/smoke-test Foreplay (`fpkit`)
+/// bundles through the exact same `fpkit` module Sexport uses on SexOS.
 #[cfg(not(feature = "sexos"))]
 fn main() {
-    for path in std::env::args().skip(1) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = args.first().map(String::as_str) {
+        match first {
+            "--fpkit-discover" => {
+                let root = args.get(1).map(String::as_str).unwrap_or(".");
+                let mut disk = HostDirDisk { root: std::path::PathBuf::from(root) };
+                let mut lib = sexport_ui::library::Library::default();
+                let entries = fpkit::sync_foreplay_library(&mut disk, &mut lib);
+                for e in &entries {
+                    let g = lib.get(&e.id).expect("synced game");
+                    let exe = format!("{}/{}", e.bundle_dir, e.program);
+                    let (_, launch_args) = fpkit::launch_args_for_game(&mut disk, g, &exe).unwrap_or((false, String::new()));
+                    println!("bundle id={} title=\"{}\" level={} spawn={} program={} args=\"{}\"", e.id, e.title, e.level, e.spawn, e.program, launch_args);
+                }
+                return;
+            }
+            "--fpkit-manifest" => {
+                let dir = args.get(1).map(String::as_str).unwrap_or(".");
+                let text = std::fs::read_to_string(std::path::Path::new(dir).join("sexshop.manifest"))
+                    .unwrap_or_else(|e| { eprintln!("manifest read error: {e}"); std::process::exit(1); });
+                let m = sex_fpkit::manifest::SexshopManifest::parse(&text)
+                    .unwrap_or_else(|e| { eprintln!("manifest error: {e}"); std::process::exit(1); });
+                println!("{}", m.to_manifest_text());
+                return;
+            }
+            "--fpkit-smoke" => {
+                let dir = std::path::PathBuf::from(args.get(1).map(String::as_str).unwrap_or("."));
+                let frames: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
+                run_fpkit_smoke(&dir, frames);
+                return;
+            }
+            _ => {}
+        }
+    }
+    for path in args {
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         match sexport_ui::release::parse_release(&text) {
             Ok(r) => match sexport_ui::release::pick(&r) {
@@ -315,5 +371,138 @@ fn main() {
             },
             Err(e) => println!("{path}: {e}"),
         }
+    }
+}
+
+#[cfg(not(feature = "sexos"))]
+struct HostDirDisk {
+    root: std::path::PathBuf,
+}
+
+#[cfg(not(feature = "sexos"))]
+impl HostDirDisk {
+    fn map_path(&self, logical: &str) -> Option<std::path::PathBuf> {
+        let rel = logical.trim_start_matches('/');
+        if rel.split('/').any(|p| p == "..") {
+            return None;
+        }
+        Some(if rel.is_empty() { self.root.clone() } else { self.root.join(rel) })
+    }
+}
+
+#[cfg(not(feature = "sexos"))]
+impl sexport_ui::disk::Disk for HostDirDisk {
+    fn read_at(&mut self, path: &str, offset: u64, out: &mut [u8]) -> Result<usize, String> {
+        let p = self.map_path(path).ok_or_else(|| "rejected path".to_string())?;
+        let data = std::fs::read(p).map_err(|e| e.to_string())?;
+        let start = offset as usize;
+        if start >= data.len() {
+            return Ok(0);
+        }
+        let n = out.len().min(data.len() - start);
+        out[..n].copy_from_slice(&data[start..start + n]);
+        Ok(n)
+    }
+    fn write_at(&mut self, _path: &str, _offset: u64, _data: &[u8]) -> Result<(), String> { Err("read-only".to_string()) }
+    fn create(&mut self, _path: &str) -> Result<(), String> { Err("read-only".to_string()) }
+    fn mkdir(&mut self, _path: &str) -> Result<(), String> { Err("read-only".to_string()) }
+    fn remove(&mut self, _path: &str) -> Result<(), String> { Err("read-only".to_string()) }
+    fn rename(&mut self, _from: &str, _to: &str) -> Result<(), String> { Err("read-only".to_string()) }
+    fn list(&mut self, dir: &str) -> Result<Vec<sexport_ui::disk::Item>, String> {
+        let p = self.map_path(dir).ok_or_else(|| "rejected path".to_string())?;
+        let rd = std::fs::read_dir(p).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for ent in rd.flatten() {
+            let meta = ent.metadata().ok();
+            out.push(sexport_ui::disk::Item {
+                name: ent.file_name().to_string_lossy().into_owned(),
+                dir: meta.as_ref().map(|m| m.is_dir()).unwrap_or(false),
+                size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+            });
+        }
+        Ok(out)
+    }
+    fn size(&mut self, path: &str) -> Option<u64> {
+        let p = self.map_path(path)?;
+        std::fs::metadata(p).ok().map(|m| m.len())
+    }
+}
+
+#[cfg(not(feature = "sexos"))]
+fn run_fpkit_smoke(bundle_dir: &std::path::Path, frames: usize) {
+    use sex_fpkit::audio::MemoryAudioSink;
+    use sex_fpkit::display::{HostTarget, LaunchArgs, SoftwareScanoutSurface};
+    use sex_fpkit::input::{GamepadButtonId, KeyCode, RumbleEffect};
+    use sex_fpkit::manifest::{BundleMount, MemoryBundleMount};
+    use sex_fpkit::runtime::{FernbankVerifyScene, FpkitSession, PlatformBackend, PlatformInputEvent};
+    use std::collections::VecDeque;
+
+    struct SmokeBackend {
+        surface: SoftwareScanoutSurface,
+        audio: MemoryAudioSink,
+        mount: MemoryBundleMount,
+        events: VecDeque<PlatformInputEvent>,
+        clock_us: u64,
+    }
+    impl PlatformBackend for SmokeBackend {
+        type Surface = SoftwareScanoutSurface;
+        type Audio = MemoryAudioSink;
+        type Mount = MemoryBundleMount;
+        fn host_target(&self) -> HostTarget { HostTarget::SexOsSilkUserspace }
+        fn cpu_cores(&self) -> usize { 4 }
+        fn surface(&mut self) -> &mut Self::Surface { &mut self.surface }
+        fn audio(&mut self) -> &mut Self::Audio { &mut self.audio }
+        fn mount(&mut self) -> &mut Self::Mount { &mut self.mount }
+        fn poll_event(&mut self) -> Option<PlatformInputEvent> { self.events.pop_front() }
+        fn submit_rumble(&mut self, _effect: RumbleEffect) {}
+        fn now_us(&self) -> u64 { self.clock_us }
+        fn log(&mut self, line: &str) { println!("{line}"); }
+    }
+
+    let mut mount = MemoryBundleMount::new(&bundle_dir.to_string_lossy());
+    for name in ["Game.fpproject", "island_config.json", "controls.cfg", "sexshop.manifest"] {
+        let path = bundle_dir.join(name);
+        if let Ok(bytes) = std::fs::read(&path) {
+            mount.insert(name, bytes).unwrap_or_else(|e| { eprintln!("insert {name}: {e}"); std::process::exit(1); });
+        }
+    }
+    let _ = mount.load_descriptor("fernbank").unwrap_or_else(|e| { eprintln!("bundle error: {e}"); std::process::exit(1); });
+    let mut session = FpkitSession::boot(
+        SmokeBackend {
+            surface: SoftwareScanoutSurface::new(320, 180, 60),
+            audio: MemoryAudioSink::new(24_000),
+            mount,
+            events: VecDeque::new(),
+            clock_us: 1_000_000,
+        },
+        "fernbank",
+        &LaunchArgs::parse(["--play", "--fullscreen", "--width", "320", "--height", "180"]).unwrap(),
+        48_000,
+    )
+    .unwrap_or_else(|e| { eprintln!("boot error: {e}"); std::process::exit(1); });
+
+    let mut scene = FernbankVerifyScene::from_island(session.descriptor.island.as_ref());
+    for f in 0..frames.max(1) {
+        session.backend.clock_us += 16_667;
+        if f == 0 {
+            session.backend.events.push_back(PlatformInputEvent::Key {
+                key: KeyCode::KeyW, pressed: true, ctrl: false, shift: false, alt: false,
+            });
+            let _ = fpkit::route_gamepad_button(GamepadButtonId::Start, false, true);
+        }
+        if f == 1 {
+            session.backend.events.push_back(PlatformInputEvent::GamepadButton {
+                pad: 0, button: GamepadButtonId::South, pressed: true, strength: 1.0,
+            });
+        }
+        let _ = session.tick(|surf, inp, dt, rate, audio_out| {
+            scene.step_and_render(surf, inp, dt);
+            if let Some(out) = audio_out { scene.synthesize_ambient_audio(rate, dt, out); }
+        });
+        let _ = session.backend.audio.drain_frames(256);
+    }
+    let receipt = session.shutdown();
+    if !receipt.clean_shutdown || receipt.audio_stats.nonsilent_frames == 0 {
+        std::process::exit(1);
     }
 }

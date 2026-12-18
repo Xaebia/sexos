@@ -10020,6 +10020,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-fpkit"
+version = "0.1.0"
+
+[[package]]
 name = "sex-gate"
 version = "0.1.0"
 dependencies = [
@@ -10515,6 +10519,7 @@ version = "0.1.0"
 name = "sex-sdl"
 version = "0.1.0"
 dependencies = [
+ "sex-fpkit",
  "sex-libc",
  "sex-std",
 ]
@@ -10982,6 +10987,7 @@ version = "0.1.0"
 dependencies = [
  "sex-app",
  "sex-fetch",
+ "sex-fpkit",
  "sex-image",
  "sex-pdx",
  "sexport-ui",
