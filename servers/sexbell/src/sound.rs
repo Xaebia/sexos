@@ -1335,6 +1335,7 @@ const STREAM_POLL_TICKS: u64 = 4;
 pub fn wait_ticks() -> u64 {
     let Some(p) = player() else { return 1 };
     if !p.card.irq() { return 1; }
+    p.wake_hda();
     p.card.arm(true);
     let w = wakes();
     if sex_pdx::device::irq_take() != 0 { w.interrupts += 1; }

@@ -21,11 +21,8 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-#[cfg(test)]
-mod wire {
-use alloc::format;
-use alloc::string::String;
-use alloc::vec::Vec;
+pub mod wire {
+use super::{format, String, ToString, Vec};
 
 /// RFC 8484 media type for wire-format DNS messages.
 pub const DOH_CONTENT_TYPE: &str = "application/dns-message";
@@ -280,13 +277,17 @@ fn parse_hex_usize(s: &str) -> Option<usize> {
     Some(val)
 }
 
-fn decode_chunked_body(mut body: &[u8]) -> Result<Vec<u8>, DnsTransportError> {
+fn decode_chunked_body_with_consumed(mut body: &[u8]) -> Result<(Vec<u8>, usize), DnsTransportError> {
+    let orig_len = body.len();
     let mut out = Vec::new();
     loop {
-        let line_end = body
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or(DnsTransportError::InvalidChunkedEncoding)?;
+        let Some(line_end) = body.windows(2).position(|w| w == b"\r\n") else {
+            return if body.len() < 64 {
+                Err(DnsTransportError::Incomplete { needed: 2 })
+            } else {
+                Err(DnsTransportError::InvalidChunkedEncoding)
+            };
+        };
         let size_str = core::str::from_utf8(&body[..line_end])
             .map_err(|_| DnsTransportError::InvalidChunkedEncoding)?;
         let size_token = size_str.split(';').next().unwrap_or("");
@@ -299,10 +300,16 @@ fn decode_chunked_body(mut body: &[u8]) -> Result<Vec<u8>, DnsTransportError> {
             return Err(DnsTransportError::MessageTooLarge);
         }
         if chunk_len == 0 {
-            if body.len() < 2 || &body[..2] != b"\r\n" {
+            if body.len() < 2 {
+                return Err(DnsTransportError::Incomplete {
+                    needed: 2 - body.len(),
+                });
+            }
+            if &body[..2] != b"\r\n" {
                 return Err(DnsTransportError::InvalidChunkedEncoding);
             }
-            return Ok(out);
+            let consumed = orig_len - (body.len() - 2);
+            return Ok((out, consumed));
         }
         if body.len() < chunk_len + 2 {
             return Err(DnsTransportError::Incomplete {
@@ -436,10 +443,18 @@ pub fn encode_doh_response(
     Ok(out)
 }
 
-/// Decodes an RFC 8484 DoH HTTP/1.1 response, validating HTTP 200 and
-/// `Content-Type: application/dns-message`.
-pub fn decode_doh_response(http_bytes: &[u8]) -> Result<DecodedDohResponse, DnsTransportError> {
-    let hdr_end = find_header_end(http_bytes).ok_or(DnsTransportError::InvalidHttpHeader)?;
+/// Decodes an RFC 8484 DoH HTTP/1.1 response, returning `(response, bytes_consumed)`.
+/// Supports incremental buffering via `DnsTransportError::Incomplete`, `Content-Length`,
+/// `Transfer-Encoding: chunked`, and `Cache-Control: max-age=`.
+pub fn decode_doh_response_with_consumed(
+    http_bytes: &[u8],
+) -> Result<(DecodedDohResponse, usize), DnsTransportError> {
+    let Some(hdr_end) = find_header_end(http_bytes) else {
+        if http_bytes.len() < 16_384 && (http_bytes.len() < 7 || http_bytes.starts_with(b"HTTP/1.")) {
+            return Err(DnsTransportError::Incomplete { needed: 4 });
+        }
+        return Err(DnsTransportError::InvalidHttpHeader);
+    };
     let hdr_str = core::str::from_utf8(&http_bytes[..hdr_end - 4])
         .map_err(|_| DnsTransportError::InvalidHttpHeader)?;
     let mut lines = hdr_str.split("\r\n");
@@ -495,25 +510,34 @@ pub fn decode_doh_response(http_bytes: &[u8]) -> Result<DecodedDohResponse, DnsT
     }
 
     let body = &http_bytes[hdr_end..];
-    let dns_wire = if chunked {
-        decode_chunked_body(body)?
+    let (dns_wire, body_consumed) = if chunked {
+        decode_chunked_body_with_consumed(body)?
     } else if let Some(cl) = content_length {
         if body.len() < cl {
             return Err(DnsTransportError::Incomplete {
                 needed: cl - body.len(),
             });
         }
-        body[..cl].to_vec()
+        (body[..cl].to_vec(), cl)
     } else {
         return Err(DnsTransportError::MissingContentLength);
     };
 
     validate_dns_len(&dns_wire)?;
-    Ok(DecodedDohResponse {
-        status,
-        dns_wire,
-        cache_max_age_secs,
-    })
+    Ok((
+        DecodedDohResponse {
+            status,
+            dns_wire,
+            cache_max_age_secs,
+        },
+        hdr_end + body_consumed,
+    ))
+}
+
+/// Decodes an RFC 8484 DoH HTTP/1.1 response, validating HTTP 200 and
+/// `Content-Type: application/dns-message`.
+pub fn decode_doh_response(http_bytes: &[u8]) -> Result<DecodedDohResponse, DnsTransportError> {
+    decode_doh_response_with_consumed(http_bytes).map(|(resp, _)| resp)
 }
 
 /// Zeroes the 2-byte DNS Message ID in-place for RFC 9250 DoQ transmission and
@@ -617,6 +641,7 @@ use wire::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpstreamProtocol {
     DoQ,
+    DoT,
     DoHPost,
     DoHGet,
 }
@@ -633,6 +658,7 @@ pub enum UpstreamHealth {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpstreamServer {
     pub id: u16,
+    pub addr: [u8; 4],
     pub host: String,
     pub path: String,
     pub port: u16,
@@ -658,6 +684,7 @@ impl UpstreamServer {
     ) -> Self {
         Self {
             id,
+            addr: [0; 4],
             host: host.to_string(),
             path: path.to_string(),
             port,
@@ -670,6 +697,11 @@ impl UpstreamServer {
             successes: 0,
             failures: 0,
         }
+    }
+
+    pub fn with_addr(mut self, addr: [u8; 4]) -> Self {
+        self.addr = addr;
+        self
     }
 
     /// Returns `true` if the server is eligible to receive a query at `now_ms`.
