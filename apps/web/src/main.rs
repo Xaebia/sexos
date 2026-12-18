@@ -55,6 +55,8 @@ mod watch_network;
 mod watch_ui;
 mod site_settings;
 mod gpu_info;
+mod http_mux;
+mod pwa_auth;
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -188,6 +190,9 @@ static WINDOW_IS: [core::sync::atomic::AtomicU32; 3] = [const { core::sync::atom
 /// The browser whose page script is being evaluated right now, for `script_stop` to
 /// keep its address bar alive (`Browser::serve_bar`); null otherwise.
 static SERVING: core::sync::atomic::AtomicPtr<Browser> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+/// The window pointer during JS dispatch so `<input type="file">` / `showOpenFilePicker()`
+/// can open the SexOS file chooser and read selected bytes safely.
+static PICK_WINDOW: core::sync::atomic::AtomicPtr<Window> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 /// The script being served is a loaded page's timers, not a loading page's own scripts:
 /// Escape and the Reload button then mean what they usually do.
 static SERVING_LOADED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -195,10 +200,46 @@ static SERVING_LOADED: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 /// Lends the browser to `script_stop` for the length of one script evaluation.
 struct Serving;
 impl Serving {
-    fn arm(browser: &mut Browser) -> Self { SERVING.store(browser, core::sync::atomic::Ordering::Relaxed); Serving }
+    fn arm(browser: &mut Browser) -> Self {
+        SERVING.store(browser, core::sync::atomic::Ordering::Relaxed);
+        PICK_WINDOW.store(&mut browser.window, core::sync::atomic::Ordering::Relaxed);
+        Serving
+    }
 }
 impl Drop for Serving {
-    fn drop(&mut self) { SERVING.store(core::ptr::null_mut(), core::sync::atomic::Ordering::Relaxed); }
+    fn drop(&mut self) {
+        SERVING.store(core::ptr::null_mut(), core::sync::atomic::Ordering::Relaxed);
+        PICK_WINDOW.store(core::ptr::null_mut(), core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+struct PickWinGuard;
+impl PickWinGuard {
+    fn arm(win: &mut Window) -> Self {
+        PICK_WINDOW.store(win, core::sync::atomic::Ordering::Relaxed);
+        PickWinGuard
+    }
+}
+impl Drop for PickWinGuard {
+    fn drop(&mut self) {
+        PICK_WINDOW.store(core::ptr::null_mut(), core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn pick_files_via_window(_multiple: bool, _accept: &str) -> Vec<(String, Vec<u8>)> {
+    let w = PICK_WINDOW.load(core::sync::atomic::Ordering::Relaxed);
+    if w.is_null() { return Vec::new(); }
+    let window = unsafe { &mut *w };
+    let mut path_buf = [0u8; sex_pdx::fs::PATH_BYTES];
+    let Ok(picked) = files::pick(window, files::Pick::Open, b"", &mut path_buf) else {
+        return Vec::new();
+    };
+    let name = core::str::from_utf8(picked).unwrap_or("file").rsplit('/').next().unwrap_or("file").to_string();
+    let max_read = files::size(window, picked).ok().map_or(4 * 1024 * 1024, |n| (n as usize).min(16 * 1024 * 1024));
+    let mut buf = alloc::vec![0u8; max_read];
+    let n = files::read(window, picked, &mut buf).unwrap_or(0);
+    buf.truncate(n);
+    alloc::vec![(name, buf)]
 }
 
 /// The script engine asks this each time it reads its clock, so also in the middle of
@@ -269,10 +310,22 @@ struct FetchStream {
     bytes: usize,
 }
 
+#[derive(Clone)]
+enum SwFetchTarget {
+    Script { scope: String, script_url: String },
+    WorkerNet {
+        scope: String,
+        ask_id: u32,
+        page_req: Option<(u32, String, String, u64, u64)>,
+    },
+    Revalidate,
+}
+
 struct Pending {
     allow_stream: bool,
     stream: Option<FetchStream>,
     classic: Option<sex_js::ClassicScript>,
+    sw_purpose: Option<SwFetchTarget>,
     secure_only: bool,
     id: u32, asked: String, since: u64, begun: u64, hops: usize,
     method: String, url: String, headers: Vec<(String, String)>, body: Vec<u8>, max: usize, script: Option<String>,
@@ -293,7 +346,7 @@ impl Pending {
 
     fn new(id: u32, method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max: usize, script: Option<&str>) -> Pending {
         Pending {
-            allow_stream: false, stream: None, classic: None, id, asked: String::from(url), since: sex_pdx::get_ticks(), begun: 0, hops: 0, secure_only: false,
+            allow_stream: false, stream: None, classic: None, sw_purpose: None, id, asked: String::from(url), since: sex_pdx::get_ticks(), begun: 0, hops: 0, secure_only: false,
             method: String::from(if method.is_empty() { "GET" } else { method }), url: String::from(sex_html::url::fragment(url).0),
             headers: headers.iter().map(|(k, v)| (String::from(*k), String::from(*v))).collect(), body: Vec::from(body), max, script: script.map(String::from),
             kind: None, credentials: false, preflight: false, preflight_done: false,
@@ -427,7 +480,7 @@ struct Browser {
     /// Script `fetch`/XHR requests waiting for a free network flow.
     fetch_waiting: Vec<Pending>,
     /// Script `fetch`/XHR requests currently in flight, polled incrementally per tick.
-    fetch_going: Vec<(Pending, net::Exchange)>,
+    fetch_going: Vec<(Pending, http_mux::MuxExchange)>,
     pictures: Pictures,
     url: String,
     history: Vec<String>,
@@ -488,7 +541,7 @@ struct Browser {
     /// Page resources fetched side by side before the page's loading code asks for them.
     prefetched: Vec<(String, Result<Loaded, &'static [u8]>)>,
     /// Critical exchanges still live at the end of the look-ahead window.
-    prefetch_going: Vec<(Pending, net::Exchange)>,
+    prefetch_going: Vec<(Pending, http_mux::MuxExchange)>,
     /// Addresses offered while typing in the bar, and the one chosen with the arrows.
     suggestions: Vec<String>,
     chosen: Option<usize>,
@@ -589,6 +642,26 @@ struct Browser {
     gpu_diag: gpu_info::GpuDiagnostics,
     /// Login form autofill backed by Chastity, Leeloo Keychain, and `sex_web::autofill_passkey`.
     autofill: autofill::AutofillManager,
+    /// HTTP/2 + HTTP/3/QUIC multiplexer, WebTransport & SSE hub.
+    http_mux: http_mux::HttpMux,
+    /// Service Worker, PWA Manifest, WebAuthn, Autofill, FedCM & HTTP Auth hub.
+    pwa_auth: alloc::rc::Rc<core::cell::RefCell<pwa_auth::PwaAuthHub>>,
+    /// Per-tab OOPIF, PKU sandbox, idle suspender, and memory compactor.
+    tab_isolation: tabs::TabIsolation,
+    /// HTML DOM produced incrementally by `StreamingParser` while bytes arrived.
+    streamed_dom: Option<sex_html::dom::Dom>,
+    /// Active interactive HTTP 401/407 credentials prompt shown in chrome bar.
+    auth_prompt: Option<AuthPrompt>,
+    /// Explicitly prefer native `watch_ui` for YouTube watch pages (`--watch-ui`).
+    watch_ui_force: bool,
+}
+
+struct AuthPrompt {
+    realm: String,
+    proxy: bool,
+    user: String,
+    pass: String,
+    focus_pass: bool,
 }
 
 /// Most iframes a page loads; more show as empty boxes.
@@ -614,7 +687,7 @@ struct Frame {
     media_asked: bool,
     media_loads: Vec<MediaLoad>,
     fetch_waiting: Vec<Pending>,
-    fetch_going: Vec<(Pending, net::Exchange)>,
+    fetch_going: Vec<(Pending, http_mux::MuxExchange)>,
     pictures: Pictures,
     layout_pacing: LayoutPacing,
     url: String,
@@ -1362,6 +1435,12 @@ impl Browser {
         let start = sex_pdx::get_ticks();
         self.paint_split();
         let bar = match (&self.editing, self.status) {
+            _ if self.auth_prompt.is_some() => {
+                let a = self.auth_prompt.as_ref().unwrap();
+                let kind = if a.proxy { "Proxy Auth" } else { "Sign in" };
+                let stars = "*".repeat(a.pass.len());
+                alloc::format!("{} ({}) User: {}{}  Pass: {}{}", kind, a.realm, a.user, if !a.focus_pass { "_" } else { "" }, stars, if a.focus_pass { "_" } else { "" })
+            }
             (None, _) if self.download_status.is_some() => self.download_status.clone().unwrap_or_default(),
             (Some(t), _) if self.naming.is_some() => alloc::format!("Group name: {t}"),
             (Some(t), _) => t.clone(),
@@ -1505,7 +1584,7 @@ impl Browser {
             waiting.push(p);
         }
         let asked = waiting.len();
-        let mut going: Vec<(Pending, net::Exchange)> = Vec::new();
+        let mut going: Vec<(Pending, http_mux::MuxExchange)> = Vec::new();
         let picture = |p: &Pending| p.kind == Some(sex_shields::Kind::Image);
         let stylesheet = |p: &Pending| p.kind == Some(sex_shields::Kind::Stylesheet);
         let image_grace = start.saturating_add(INITIAL_PICTURE_GRACE_MS);
@@ -1521,7 +1600,7 @@ impl Browser {
                         if body.len() <= p.max { self.prefetched.push((p.asked.clone(), Ok(Loaded { url: u, status, headers, body }))); continue; }
                     }
                 }
-                match self.send(&mut p, false) {
+                match self.send_mux(&mut p, false) {
                     Ok(ex) => {
                         images_going += picture(&p) as usize;
                         going.push((p, ex));
@@ -1533,12 +1612,12 @@ impl Browser {
             let mut progressed = false;
             let mut i = 0;
             while i < going.len() {
-                let step = going[i].1.poll(&mut self.window);
+                let step = going[i].1.poll(&mut self.window, &mut self.http_mux);
                 if let Ok(false) = step { i += 1; continue; }
                 progressed = true;
                 let (mut p, ex) = going.remove(i);
                 let landed = match step {
-                    Ok(_) => match ex.finish() { Ok(r) => self.landed(&mut p, r), Err(e) => Some(Err(net::message(e))) },
+                    Ok(_) => match ex.finish(&mut self.http_mux) { Ok(r) => self.landed(&mut p, r), Err(e) => Some(Err(net::message(e))) },
                     Err(e) => Some(Err(net::message(e))),
                 };
                 match landed {
@@ -1549,11 +1628,11 @@ impl Browser {
                     }
                 }
             }
-            if !progressed { if going.iter().all(|(_, ex)| ex.idle() > 64) { pause() } else { sex_pdx::sys_yield() } }
+            if !progressed { if going.iter().all(|(_, ex)| ex.idle(&self.http_mux) > 64) { pause() } else { sex_pdx::sys_yield() } }
         }
         let left = waiting.len() + going.len();
         for (p, mut ex) in going {
-            if picture(&p) { ex.cancel(&mut self.window); }
+            if picture(&p) { ex.cancel(&mut self.window, &mut self.http_mux); }
             else { self.prefetch_going.push((p, ex)); }
         }
         sex_pdx::serial_record!("[web.prefetch] asked={} done={} left={} cache_hits={} ticks={} retained={}", asked, self.prefetched.len(), left, self.http_cache.hits, sex_pdx::get_ticks() - start, self.prefetch_going.len());
@@ -1658,20 +1737,85 @@ impl Browser {
         self.http_pending_from(p, None)
     }
 
-    fn http_pending_from(&mut self, mut p: Pending, mut active: Option<net::Exchange>) -> Result<Loaded, &'static [u8]> {
+    fn http_pending_from(&mut self, mut p: Pending, mut active: Option<http_mux::MuxExchange>) -> Result<Loaded, &'static [u8]> {
+        let mut auth_retried = false;
         loop {
             if self.stop_asked() { return Err(STOPPED); }
             let mut ex = match active.take() {
                 Some(ex) => ex,
-                None => self.send(&mut p, true)?,
+                None => self.send_mux(&mut p, true)?,
             };
-            while !ex.poll(&mut self.window).map_err(net::message)? {
-                if self.stop_asked() { return Err(STOPPED); }
-                if ex.idle() > 64 { pause() } else if ex.idle() > 0 { sex_pdx::sys_yield() }
+            while !ex.poll(&mut self.window, &mut self.http_mux).map_err(net::message)? {
+                if self.stop_asked() { ex.cancel(&mut self.window, &mut self.http_mux); return Err(STOPPED); }
+                if ex.idle(&self.http_mux) > 64 { pause() } else if ex.idle(&self.http_mux) > 0 { sex_pdx::sys_yield() }
             }
-            let r = ex.finish().map_err(net::message)?;
+            let r = ex.finish(&mut self.http_mux).map_err(net::message)?;
+            if (r.head.status == 401 || r.head.status == 407) && !auth_retried && self.in_frame.is_none() {
+                let proxy = r.head.status == 407;
+                let challenge = r.head.get(if proxy { "proxy-authenticate" } else { "www-authenticate" }).unwrap_or("");
+                let realm = pwa_auth::parse_auth_realm(challenge);
+                let cached_auth = self.pwa_auth.borrow().cached_auth_header(&p.url, &realm, proxy)
+                    .map(|(hk, hv)| (String::from(hk), String::from(hv)));
+                let hdr = cached_auth.or_else(|| self.prompt_http_auth(&p.url, &realm, proxy));
+                if let Some((hk, hv)) = hdr {
+                    auth_retried = true;
+                    p.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&hk));
+                    p.headers.push((hk, hv));
+                    continue;
+                }
+            }
             if let Some(done) = self.landed(&mut p, r) { return done; }
         }
+    }
+
+    pub(crate) fn prompt_http_auth(&mut self, url: &str, realm: &str, proxy: bool) -> Option<(String, String)> {
+        self.auth_prompt = Some(AuthPrompt {
+            realm: String::from(realm),
+            proxy,
+            user: String::new(),
+            pass: String::new(),
+            focus_pass: false,
+        });
+        self.draw();
+        let out = loop {
+            let Some(ev) = self.window.poll() else { pause(); continue };
+            match ev {
+                Event::Close => break None,
+                Event::Key(k) => {
+                    let Some(ap) = self.auth_prompt.as_mut() else { break None };
+                    match k.code {
+                        0x01 => break None, // Escape cancels
+                        0x0F => { ap.focus_pass = !ap.focus_pass; self.draw(); } // Tab switches user <-> pass
+                        0x1C => { // Enter advances or submits
+                            if !ap.focus_pass {
+                                ap.focus_pass = true;
+                                self.draw();
+                            } else {
+                                let hdr_val = self.pwa_auth.borrow_mut().store_basic_auth(url, realm, &ap.user, &ap.pass);
+                                let hdr_name = if proxy { "Proxy-Authorization" } else { "Authorization" };
+                                break Some((String::from(hdr_name), hdr_val));
+                            }
+                        }
+                        0x0E => { // Backspace
+                            if ap.focus_pass { ap.pass.pop(); } else { ap.user.pop(); }
+                            self.draw();
+                        }
+                        _ => {
+                            if let Some(ch) = sex_app::text(k) {
+                                if !ch.is_control() {
+                                    if ap.focus_pass { ap.pass.push(ch); } else { ap.user.push(ch); }
+                                    self.draw();
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        };
+        self.auth_prompt = None;
+        self.draw();
+        out
     }
 
     /// The address of the tab's own page, for whether a request is first party: the page
@@ -1686,6 +1830,55 @@ impl Browser {
         let rest = url.strip_prefix("http://")?;
         let u = sex_fetch::Url::parse(url).ok()?;
         (sex_fetch::upgradable(&u.host) && !self.http_ok.contains(&u.host)).then(|| alloc::format!("https://{rest}"))
+    }
+
+    fn send_mux(&mut self, p: &mut Pending, patient: bool) -> Result<http_mux::MuxExchange, &'static [u8]> {
+        if p.hops >= MAX_REDIRECTS { return Err(b"Too many redirects."); }
+        let target = sex_fetch::Url::parse(&p.url).map_err(|_| net::message(net::Error::Address))?;
+        if p.hops == 0 && p.kind.is_none() {
+            let hint = self.next_kind.take();
+            p.kind = Some(match hint {
+                Some(k) => k,
+                None if self.nav_from.is_some() => if self.in_frame.is_some() { sex_shields::Kind::Subdocument } else { sex_shields::Kind::Document },
+                None if p.script.is_some() => sex_shields::Kind::Xhr,
+                None => sex_shields::Kind::guess(&p.url),
+            });
+        }
+        let kind = p.kind.unwrap_or(sex_shields::Kind::Other);
+        if kind != sex_shields::Kind::Document {
+            let page = if kind == sex_shields::Kind::Subdocument && self.nav_from.is_some() { self.parent.clone().unwrap_or_default() } else { self.url.clone() };
+            if self.shields.blocks(&p.url, &page, kind) || self.extensions.blocks(&p.url, &page, kind).is_some() { self.blocked += 1; return Err(shields::BLOCKED); }
+        }
+        if p.secure_only && !target.secure { return Err(b"An HTTPS page cannot load an insecure script."); }
+        let cross = p.script.as_deref().filter(|o| *o != target.origin());
+        let from = match &self.nav_from { Some(loading) => loading.as_deref(), None => Some(self.url.as_str()) };
+        let referrer = from.and_then(|f| sex_fetch::referrer(f, &target));
+        if let Some(acrh_list) = cross.filter(|_| !p.preflight_done).and_then(|_| cors_preflight_headers(&p.method, &p.headers)) {
+            p.preflight = true;
+            let acrh = acrh_list.join(", ");
+            let req_method = p.method.to_ascii_uppercase();
+            let mut sent: Vec<(&str, &str)> = Vec::new();
+            sent.push(("Sec-GPC", "1"));
+            if let Some(o) = cross { sent.push(("Origin", o)); }
+            sent.push(("Access-Control-Request-Method", &req_method));
+            if !acrh.is_empty() { sent.push(("Access-Control-Request-Headers", &acrh)); }
+            let req = sex_fetch::Request { method: "OPTIONS", url: &p.url, headers: &sent, body: &[], trusted_origin: true, referrer: referrer.as_deref() };
+            p.begun = sex_pdx::get_ticks();
+            return self.http_mux.start(&mut self.window, &req, None, PREFLIGHT_MAX, false)
+                .map_err(|e| if e == net::Error::Busy { BUSY } else { net::message(e) });
+        }
+        p.preflight = false;
+        let first = cookie_ok(&self.shields, &self.top_url(kind), &target, kind);
+        let send_cookie = match cross { None => first, Some(_) => p.credentials && first };
+        let cookie = if send_cookie { self.jar.borrow().header(&target, wall()) } else { None };
+        let mut sent: Vec<(&str, &str)> = p.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).filter(|(k, _)| !sex_fetch::forbidden_header(k)).collect();
+        sent.push(("Sec-GPC", "1"));
+        if let Some(o) = cross { sent.push(("Origin", o)); }
+        let req = sex_fetch::Request { method: &p.method, url: &p.url, headers: &sent, body: &p.body, trusted_origin: cross.is_some(), referrer: referrer.as_deref() };
+        p.begun = sex_pdx::get_ticks();
+        let prefer_mux = !patient || kind == sex_shields::Kind::Document;
+        self.http_mux.start(&mut self.window, &req, cookie.as_deref(), p.max, prefer_mux)
+            .map_err(|e| if e == net::Error::Busy { BUSY } else { net::message(e) })
     }
 
     /// Starts `p`'s current hop. `patient` waits while every flow is someone else's.
@@ -1796,6 +1989,12 @@ impl Browser {
                 let mut jar = self.jar.borrow_mut();
                 for c in r.head.all("set-cookie") { jar.store(&target, c, wall()); }
             }
+        }
+        if let Some(alt) = r.head.get("alt-svc") {
+            self.http_mux.observe_alt_svc(&p.url, alt);
+        }
+        if p.method == "GET" && (200..300).contains(&r.head.status) {
+            self.pwa_auth.borrow_mut().sw_cache_response(&p.url, r.head.status, r.head.content_type(), &r.body);
         }
         let lines = r.head.lines(true);
         Some(Ok(Loaded { url: core::mem::take(&mut p.url), status: r.head.status, headers: lines, body: r.body }))
@@ -1990,21 +2189,40 @@ impl Browser {
         let mut native_watch = false;
         let mut watch_resources = None;
         if post.is_none() && self.in_frame.is_none() {
+            let has_bridge = bridged_watch.is_some();
             if let Some(mut watch) = bridged_watch.or_else(|| watch_data::parse(&base, &html)) {
-                let source = watch.playback_url.clone().or_else(|| {
-                    watch_playback::source(&mut self.window, &watch.id, watch.is_live)
-                });
-                let page_bytes = html.len();
-                html = watch_ui::document(&watch, source.as_deref(), thumbnails_bridge);
-                native_watch = true;
-                let transcript = if watch.transcript.is_empty() { watch.transcript_url.take() } else { None };
-                watch_resources = Some((watch.chat.take(), transcript, bridge_origin));
-                sex_pdx::serial_record!("[web.watch] id={} live={} related={} playable={} ticks={} page_bytes={}",
-                    watch.id, watch.is_live as u8, watch.recommendations.len(), source.is_some() as u8,
-                    sex_pdx::get_ticks().saturating_sub(begun), page_bytes);
+                let force_watch_ui = has_bridge
+                    || self.watch_ui_force
+                    || url.contains("kaleidoscope_watch_ui=1")
+                    || (!html.contains("<script") && !html.contains("ytInitialPlayerResponse"));
+                if force_watch_ui {
+                    self.streamed_dom = None;
+                    let source = watch.playback_url.clone().or_else(|| {
+                        watch_playback::source(&mut self.window, &watch.id, watch.is_live)
+                    });
+                    let page_bytes = html.len();
+                    html = watch_ui::document(&watch, source.as_deref(), thumbnails_bridge);
+                    native_watch = true;
+                    let transcript = if watch.transcript.is_empty() { watch.transcript_url.take() } else { None };
+                    watch_resources = Some((watch.chat.take(), transcript, bridge_origin));
+                    sex_pdx::serial_record!("[web.watch] mode=watch_ui id={} live={} related={} playable={} ticks={} page_bytes={}",
+                        watch.id, watch.is_live as u8, watch.recommendations.len(), source.is_some() as u8,
+                        sex_pdx::get_ticks().saturating_sub(begun), page_bytes);
+                } else {
+                    sex_pdx::serial_record!("[web.watch] mode=real_mse id={} live={} page_bytes={}",
+                        watch.id, watch.is_live as u8, html.len());
+                }
             }
         }
-        let dom = sex_html::parse::parse(&html);
+        let dom = if let Some(streamed) = self.streamed_dom.take().filter(|_| !native_watch) {
+            streamed
+        } else {
+            let mut sp = sex_html::parse::StreamingParser::new();
+            for chunk in html.as_bytes().chunks(16 * 1024) {
+                sp.push_bytes(chunk);
+            }
+            sp.finish()
+        };
         drop(html);
         let fetched = sex_pdx::get_ticks();
         // Style sheets and pictures from the network, within limits.
@@ -2026,6 +2244,9 @@ impl Browser {
         }
         // The native watch page paints immediately. Its pictures join through
         // the existing late image queue once the document owns a viewport.
+        if base.starts_with("http") {
+            let _ = self.pwa_auth.borrow_mut().check_oauth_callback(&base);
+        }
         if base.starts_with("http") && !native_watch {
             let mut items: Vec<(String, sex_shields::Kind, usize)> = Vec::new();
             for h in sex_html::stylesheet_links(&dom).into_iter().take(MAX_SHEETS) {
@@ -2143,7 +2364,47 @@ impl Browser {
         doc.referrer = referrer;
         doc.parent_origin = self.parent.as_deref().and_then(|p| sex_fetch::Url::parse(p).ok()).map(|u| u.origin());
         doc.pictures = self.fonts.images.clone();
+        if base.starts_with("http") {
+            let _ = self.pwa_auth.borrow_mut().check_oauth_callback(&base);
+        }
+        if base.starts_with("http") && !native_watch {
+            // Load `<link rel="manifest">` for PWA installability & manifest metadata.
+            let manifest_href = doc.dom.descendants(sex_html::dom::Dom::ROOT).into_iter().find_map(|n| {
+                (doc.dom.tag(n) == Some("link")
+                    && doc.dom.attr(n, "rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("manifest"))))
+                    .then(|| doc.dom.attr(n, "href").and_then(|h| sex_html::url::resolve(&base, h.trim())))
+                    .flatten()
+            });
+            if let Some(murl) = manifest_href {
+                self.next_kind = Some(sex_shields::Kind::Other);
+                if let Ok((final_murl, mrange)) = self.fetch(&murl) {
+                    let mtext = text_of(&self.buf[mrange]);
+                    self.buf = Vec::new();
+                    self.pwa_auth.borrow_mut().register_manifest(&base, &final_murl, &mtext);
+                }
+            }
+        }
+        if self.in_frame.is_none() && !self.tabs.is_empty() {
+            let tid = self.tabs[self.active].id;
+            self.tabs[self.active].fault = None;
+            self.tab_isolation.note_tab_origin(tid, &base, 8 * 1024 * 1024, true);
+            let _ = self.tab_isolation.pku.switch_to_tab(tid);
+        }
         self.canvases.connect(&mut doc);
+        doc.gpu_driver_factory = Some(alloc::rc::Rc::new(gpu_info::create_nvk_driver_bridge));
+        doc.file_picker = Some(alloc::rc::Rc::new(pick_files_via_window));
+        {
+            let pwa_sw = self.pwa_auth.clone();
+            let page_url_sw = base.clone();
+            doc.service_worker = Some(alloc::rc::Rc::new(move |_, a| pwa_sw.borrow_mut().sw_op(&page_url_sw, a)));
+            let pwa_cr = self.pwa_auth.clone();
+            let page_url_cr = base.clone();
+            doc.credentials = Some(alloc::rc::Rc::new(move |_, a| pwa_cr.borrow_mut().credentials_op(&page_url_cr, a)));
+            let wt_cmd = self.http_mux.wt.clone();
+            doc.webtransport = Some(alloc::rc::Rc::new(move |o, a| wt_cmd.borrow_mut().command(o, a)));
+            let wt_bin = self.http_mux.wt.clone();
+            doc.webtransport_bytes = Some(alloc::rc::Rc::new(move |o, a| wt_bin.borrow_mut().bytes(o, a)));
+        }
         self.doc = Doc::Plain(doc);
         if self.in_frame.is_none() {
             self.watch_runtime = watch_resources.and_then(|(chat, transcript, bridge)| {
@@ -2538,6 +2799,7 @@ impl Browser {
 
     fn tick_inner(&mut self) {
         self.ws_asks();
+        self.serve_sw();
         self.serve_imports();
         self.serve_fetches();
         self.serve_pictures();
@@ -2572,7 +2834,9 @@ impl Browser {
                 script.page_mut().stop = Some(script_stop);
                 SERVING_LOADED.store(true, core::sync::atomic::Ordering::Relaxed);
                 SERVING.store(this, core::sync::atomic::Ordering::Relaxed);
+                PICK_WINDOW.store(&mut (*this).window, core::sync::atomic::Ordering::Relaxed);
                 let next = script.dispatch("tick");
+                PICK_WINDOW.store(core::ptr::null_mut(), core::sync::atomic::Ordering::Relaxed);
                 SERVING.store(core::ptr::null_mut(), core::sync::atomic::Ordering::Relaxed);
                 SERVING_LOADED.store(false, core::sync::atomic::Ordering::Relaxed);
                 script.page_mut().stop = None;
@@ -2580,12 +2844,13 @@ impl Browser {
             };
             self.timer = match next { Ok(ms) if ms >= 0 => Some(sex_pdx::get_ticks() + ms as u64), _ => None };
             self.next_frame();
-            if let Err(sex_js::Error::Trapped(why)) = next { web_record!("[web.script] trapped={}", why); self.doc = Doc::Plain(Document::new(sex_html::dom::Dom::new(), "", self.view, clock)); }
+            if let Err(sex_js::Error::Trapped(why)) = next { web_record!("[web.script] trapped={}", why); self.isolate_tab_fault(&why); return; }
             self.after_script(true);
         } else {
             self.timer = None;
             self.next_frame();
         }
+        if self.in_frame.is_none() { self.sweep_tab_resources(); }
         // A request carried out during this tick (from a media event handler, or the
         // tick's own script) is played from the next pass.
         let asked = core::mem::take(&mut self.media_asked);
@@ -2599,10 +2864,10 @@ impl Browser {
             | (self.pictures.going.len().min(15) as u32) << 12 | (self.pictures.waiting.len().min(255) as u32) << 4
             | (waiting as u32) | (asked as u32) << 1, core::sync::atomic::Ordering::Relaxed);
         let gap = if loading {
-            let mark = |ex: &net::Exchange| (ex.received() as u64).wrapping_mul(31).wrapping_add(ex.phase().as_ptr() as u64);
+            let mark = |ex: &http_mux::MuxExchange| (ex.received() as u64).wrapping_mul(31).wrapping_add(ex.phase().as_ptr() as u64);
             let seen = self.fetch_going.iter().map(|(_, ex)| mark(ex))
-                .chain(self.pictures.going.iter().map(|g| mark(&g.3)))
-                .chain(self.media_loads.iter().map(|l| mark(&l.ex)))
+                .chain(self.pictures.going.iter().map(|g| (g.3.received() as u64).wrapping_mul(31).wrapping_add(g.3.phase().as_ptr() as u64)))
+                .chain(self.media_loads.iter().map(|l| (l.ex.received() as u64).wrapping_mul(31).wrapping_add(l.ex.phase().as_ptr() as u64)))
                 .fold(PACE_WHY.load(core::sync::atomic::Ordering::Relaxed) as u64, |a, m| a.wrapping_mul(1_000_003).wrapping_add(m));
             poll_gap(seen)
         } else { 2 };
@@ -2710,11 +2975,11 @@ impl Browser {
     /// Runs the pages' Web Audio graphs and tells the shown page what ended.
     #[inline(never)]
     fn webaudio_tick(&mut self) -> Option<u64> {
-        let media = self.media.iter().any(|m| m.sounding());
-        let (next, want) = self.webaudio.tick(sex_pdx::get_ticks(), media);
+        let direct_media = self.media.iter().any(|m| m.sounding());
+        let (next, want) = self.webaudio.tick(sex_pdx::get_ticks(), direct_media);
         if want {
-            // Web Audio has sound and no element plays: it takes the ring.
-            for m in self.media.iter_mut() { m.hush(); }
+            // Transfer any sounding element smoothly into software mixing without pausing it.
+            for m in self.media.iter_mut() { m.enter_mix_mode(); }
             self.webaudio.take_ring();
         }
         let owner = self.doc.get().owner();
@@ -3023,13 +3288,23 @@ impl Browser {
             if self.media[i].relay.is_some() { next = Some(10); }
         }
         let mut changed: Vec<String> = Vec::new();
+        let mut mix_pcm: Vec<[i16; 2]> = Vec::new();
         for m in self.media.iter_mut() {
             let (drew, wait) = m.step(&mut self.fonts);
+            if m.mix_mode {
+                mix_pcm.clear();
+                m.drain_mix_pcm(&mut mix_pcm);
+                self.webaudio.push_media_pcm(m.node, &mix_pcm, m.volume, m.muted, m.want_play);
+            }
             if drew { changed.push(m.picture_name()); }
             if let Some(w) = wait { next = Some(next.map_or(w, |n| n.min(w))); }
             relayout |= core::mem::take(&mut m.resized);
             // A MediaSource still filling: look again soon.
             if (m.player.is_none() || m.pending.is_some()) && m.mse.is_some() && m.state != media::State::Failed { next = Some(next.map_or(10, |n| n.min(10))); }
+        }
+        if self.webaudio.active_media_mix() {
+            self.webaudio.take_ring();
+            next = Some(next.map_or(20, |n| n.min(20)));
         }
         // The native watch player: how its pictures reach the window, now and then.
         let watched = self.media.iter().find(|m| m.relay.is_some() && matches!(m.frames, 1 | 30 | 300 | 1800))
@@ -3075,12 +3350,15 @@ impl Browser {
         next
     }
 
-    /// Element `i` is about to play: every other one gives up the sound ring first,
-    /// since a program has one.
+    /// Element `i` is about to play: if Web Audio or another media element is active,
+    /// route active streams through `WebAudio`'s software mixer instead of cutting off either.
     fn hush_media(&mut self, i: usize) {
-        self.webaudio.release();
-        for (j, m) in self.media.iter_mut().enumerate() {
-            if j != i { m.hush(); }
+        let other_playing = self.media.iter().enumerate().any(|(j, m)| j != i && (m.sounding() || m.want_play));
+        if self.webaudio.running_graphs() || other_playing {
+            for m in self.media.iter_mut() {
+                m.enter_mix_mode();
+            }
+            self.webaudio.take_ring();
         }
     }
 
@@ -3184,6 +3462,42 @@ impl Browser {
     }
 
     fn answer_pending(&mut self, p: &Pending, result: Loaded) -> bool {
+        if let Some(target) = &p.sw_purpose {
+            match target {
+                SwFetchTarget::Script { scope, script_url } => {
+                    if result.status == 200 {
+                        let source = String::from_utf8_lossy(&result.body);
+                        let asks = self.pwa_auth.borrow_mut().sw_install_script(scope, script_url, &source);
+                        self.enqueue_sw_asks(scope, asks);
+                    }
+                }
+                SwFetchTarget::WorkerNet { scope, ask_id, page_req } => {
+                    let reply = self.pwa_auth.borrow_mut().sw_finish_js_subfetch(
+                        scope,
+                        *ask_id,
+                        page_req.as_ref().map(|x| x.3),
+                        result.status,
+                        &result.url,
+                        &result.headers,
+                        result.body,
+                    );
+                    if let Some((pid, method, asked, _, since)) = page_req {
+                        let out = match reply {
+                            Some(r) => Loaded {
+                                url: result.url,
+                                status: r.status,
+                                headers: r.header_lines(),
+                                body: r.body,
+                            },
+                            None => failed(asked),
+                        };
+                        return self.answer(pid, method, asked, *since, out);
+                    }
+                }
+                SwFetchTarget::Revalidate => {}
+            }
+            return true;
+        }
         if let Some(ask) = &p.classic {
             self.finish_classic(ask, Some(result));
             return true;
@@ -3191,12 +3505,64 @@ impl Browser {
         self.answer(&p.id, &p.method, &p.asked, p.since, result)
     }
 
-    /// Publish a final, readable chunked response as its bytes arrive. Encoded
-    /// bodies keep their existing decompressor and redirects stay in landed().
+    fn enqueue_sw_asks(&mut self, scope: &str, asks: Vec<sex_js::FetchAsk>) {
+        for ask in asks {
+            let abs = sex_html::url::resolve(scope, &ask.url).unwrap_or_else(|| ask.url.clone());
+            if !abs.starts_with("http") {
+                let _ = self.pwa_auth.borrow_mut().sw_finish_js_subfetch(
+                    scope, ask.id, None, 0, &abs, "", Vec::new(),
+                );
+                continue;
+            }
+            let mut p = Pending::new(0, &ask.method, &abs, &ask.header_pairs(), &ask.body, FETCH_MAX, None);
+            p.sw_purpose = Some(SwFetchTarget::WorkerNet {
+                scope: String::from(scope),
+                ask_id: ask.id,
+                page_req: None,
+            });
+            self.fetch_waiting.push(p);
+        }
+    }
+
+    fn serve_sw(&mut self) {
+        let pending = self.pwa_auth.borrow_mut().sw_take_pending_loads();
+        for (scope, script_url) in pending {
+            let inline = if script_url.starts_with(extensions::SCHEME) {
+                self.extension_file(&script_url).map(|b| String::from_utf8_lossy(&b).into_owned())
+            } else if script_url.starts_with("about:") {
+                built_in(&script_url).map(String::from)
+            } else if let Some(path) = local_path(&scope, &script_url) {
+                files::size(&mut self.window, path.as_bytes()).ok().and_then(|n| {
+                    if n as usize > FETCH_MAX { return None; }
+                    let mut body = alloc::vec![0u8; n as usize];
+                    files::read(&mut self.window, path.as_bytes(), &mut body).ok().map(|got| {
+                        body.truncate(got);
+                        String::from_utf8_lossy(&body).into_owned()
+                    })
+                })
+            } else {
+                None
+            };
+            if let Some(src) = inline {
+                let asks = self.pwa_auth.borrow_mut().sw_install_script(&scope, &script_url, &src);
+                self.enqueue_sw_asks(&scope, asks);
+            } else if script_url.starts_with("http") {
+                let mut p = Pending::new(0, "GET", &script_url, &[], &[], FETCH_MAX, None);
+                p.sw_purpose = Some(SwFetchTarget::Script { scope, script_url });
+                self.fetch_waiting.push(p);
+            }
+        }
+    }
+
+    /// Publish a final, readable response (chunked, length-delimited, or H2/H3 stream)
+    /// incrementally into `ReadableStream` as its bytes arrive.
     fn start_fetch_stream(&mut self, index: usize) {
         let (p, exchange) = &self.fetch_going[index];
-        if !p.allow_stream || p.preflight || exchange.chunked_body().is_none() { return; }
-        let Some(head) = exchange.head() else { return };
+        if !p.allow_stream || p.preflight || !exchange.is_streamable(&self.http_mux) { return; }
+        let Some(head) = exchange.head(&self.http_mux) else { return };
+        if let Some(alt) = head.get("alt-svc") {
+            self.http_mux.observe_alt_svc(&p.url, alt);
+        }
         // A redirect may still lead to a streamable response on the next hop.
         if head.is_redirect() { return; }
         // Inspect these headers once, even when the response needs whole-body decoding.
@@ -3225,8 +3591,10 @@ impl Browser {
     fn deliver_fetch_stream(&mut self, index: usize, step: Result<bool, net::Error>) -> bool {
         let (p, exchange) = &mut self.fetch_going[index];
         let stream = p.stream.as_mut().expect("started response");
+        let is_sse = exchange.head(&self.http_mux)
+            .is_some_and(|h| h.content_type().to_ascii_lowercase().starts_with("text/event-stream"));
         let mut bytes = Vec::new();
-        let result = exchange.chunked_body().ok_or(sex_fetch::Error::Malformed).and_then(|raw| {
+        let result = if let Some(raw) = exchange.chunked_body() {
             stream.chunks.visit(raw, |data| {
                 if data.len() > p.max.saturating_sub(stream.bytes) { return Err(sex_fetch::Error::TooLarge); }
                 bytes.try_reserve(data.len()).map_err(|_| sex_fetch::Error::TooLarge)?;
@@ -3234,13 +3602,36 @@ impl Browser {
                 stream.bytes += data.len();
                 Ok(())
             })
-        });
+        } else {
+            let mut tmp = Vec::new();
+            let got = exchange.stream(&mut tmp, &mut self.http_mux);
+            if tmp.len() > p.max.saturating_sub(stream.bytes) {
+                Err(sex_fetch::Error::TooLarge)
+            } else {
+                stream.bytes += tmp.len();
+                bytes = tmp;
+                if matches!(step, Ok(true)) {
+                    Ok(Some(stream.bytes))
+                } else if got.is_some() {
+                    Ok(None)
+                } else {
+                    Err(sex_fetch::Error::Malformed)
+                }
+            }
+        };
         let end = match (step, result) {
-            (Err(_), _) | (_, Err(_)) | (Ok(true), Ok(None)) => -1,
-            (_, Ok(Some(_))) => 1,
+            (Err(_), _) | (_, Err(_)) => -1,
+            (Ok(true), Ok(_)) | (_, Ok(Some(_))) => 1,
             _ => 0,
         };
-        if end < 0 { exchange.cancel(&mut self.window); bytes.clear(); }
+        if end < 0 { exchange.cancel(&mut self.window, &mut self.http_mux); bytes.clear(); }
+        if is_sse && !bytes.is_empty() {
+            let events = self.http_mux.feed_sse(p.id, &bytes);
+            if !events.is_empty() {
+                sex_pdx::serial_record!("[web.sse] id={} events={}", p.id, events.len());
+            }
+        }
+        if end != 0 { let _ = self.http_mux.finish_sse(p.id); }
         if end != 0 || !bytes.is_empty() {
             let n = bytes.len();
             if let Doc::Scripted(script) = &mut self.doc {
@@ -3261,6 +3652,7 @@ impl Browser {
     /// MSE `updateend` never starve while network fetches are in flight.
     #[inline(never)]
     fn serve_fetches(&mut self) {
+        self.serve_sw();
         let budget = sex_pdx::get_ticks() + FETCH_BUDGET_MS;
         loop {
             let (asked, aborts) = match &mut self.doc {
@@ -3271,15 +3663,15 @@ impl Browser {
                 _ => { self.cancel_fetches(); return; }
             };
             for id in &aborts {
-                if let Some(i) = self.fetch_waiting.iter().position(|p| p.classic.is_none() && p.id == *id) {
+                if let Some(i) = self.fetch_waiting.iter().position(|p| p.classic.is_none() && p.sw_purpose.is_none() && p.id == *id) {
                     let p = self.fetch_waiting.remove(i);
                     sex_pdx::serial_record!("[web.fetch.abort] id={} phase=queued ticks={}", p.id, sex_pdx::get_ticks() - p.since);
                 }
-                if let Some(i) = self.fetch_going.iter().position(|(p, _)| p.classic.is_none() && p.id == *id) {
+                if let Some(i) = self.fetch_going.iter().position(|(p, _)| p.classic.is_none() && p.sw_purpose.is_none() && p.id == *id) {
                     let (p, mut exchange) = self.fetch_going.remove(i);
                     sex_pdx::serial_record!("[web.fetch.abort] id={} phase={} received={} queue_ms={} active_ms={}",
                         p.id, exchange.phase(), exchange.received(), p.begun.saturating_sub(p.since), sex_pdx::get_ticks() - p.begun);
-                    exchange.cancel(&mut self.window);
+                    exchange.cancel(&mut self.window, &mut self.http_mux);
                 }
             }
             for ask in asked {
@@ -3295,12 +3687,25 @@ impl Browser {
             // Start what fits; one the service has no flow for waits for a later tick.
             while self.fetch_going.len() < PARALLEL && !self.fetch_waiting.is_empty() {
                 let mut p = self.fetch_waiting.remove(0);
-                match self.send(&mut p, false) {
+                match self.send_mux(&mut p, false) {
                     Ok(ex) => self.fetch_going.push((p, ex)),
                     Err(BUSY) => { self.fetch_waiting.insert(0, p); break; }
                     Err(why) => {
                         p.log_fetch_error("start", why, p.preflight, 0);
-                        if !self.answer_pending(&p, failed(&p.url)) { self.cancel_fetches(); return; }
+                        let fallback = if p.sw_purpose.is_none() && p.method.eq_ignore_ascii_case("GET") {
+                            self.pwa_auth.borrow_mut().sw_fallback_cached(&p.url).map(|c| Loaded {
+                                url: p.url.clone(),
+                                status: c.status,
+                                headers: alloc::format!("content-type: {}\r\n", c.content_type),
+                                body: c.body,
+                            })
+                        } else {
+                            None
+                        };
+                        if !self.answer_pending(&p, fallback.unwrap_or_else(|| failed(&p.url))) {
+                            self.cancel_fetches();
+                            return;
+                        }
                     }
                 }
             }
@@ -3308,10 +3713,10 @@ impl Browser {
             let mut progressed = false;
             let mut i = 0;
             while i < self.fetch_going.len() {
-                let step = self.fetch_going[i].1.poll(&mut self.window);
+                let step = self.fetch_going[i].1.poll(&mut self.window, &mut self.http_mux);
                 if step == Ok(false) { self.start_fetch_stream(i); }
                 if self.fetch_going[i].0.stream.is_some() {
-                    progressed |= self.fetch_going[i].1.idle() == 0 || step != Ok(false);
+                    progressed |= self.fetch_going[i].1.idle(&self.http_mux) == 0 || step != Ok(false);
                     if self.deliver_fetch_stream(i, step) { self.fetch_going.remove(i); } else { i += 1; }
                     if sex_pdx::get_ticks() >= budget { return; }
                     continue;
@@ -3321,26 +3726,37 @@ impl Browser {
                     // Setup can advance and RECEIVE can return bytes before a
                     // reply is complete. Give every flow a turn, then use the
                     // remaining budget for another sweep if any flow advanced.
-                    progressed |= exchange.idle() == 0;
+                    progressed |= exchange.idle(&self.http_mux) == 0;
                     i += 1;
                     continue;
                 }
                 progressed = true;
                 let (mut p, ex) = self.fetch_going.remove(i);
                 let received = ex.received();
+                let phase = ex.phase();
                 let preflight = p.preflight;
                 let landed = match step {
-                    Ok(_) => match ex.finish() {
+                    Ok(_) => match ex.finish(&mut self.http_mux) {
                         Ok(r) => self.landed(&mut p, r).map(|result| result.map_err(|why| ("response", why))),
                         Err(e) => Some(Err(("decode", net::message(e)))),
                     },
-                    Err(e) => Some(Err((ex.phase(), net::message(e)))),
+                    Err(e) => Some(Err((phase, net::message(e)))),
                 };
                 match landed {
                     None => self.fetch_waiting.insert(0, p),
                     Some(r) => {
                         let r = r.unwrap_or_else(|(phase, why)| {
                             p.log_fetch_error(phase, why, preflight, received);
+                            if p.sw_purpose.is_none() && p.method.eq_ignore_ascii_case("GET") {
+                                if let Some(c) = self.pwa_auth.borrow_mut().sw_fallback_cached(&p.url) {
+                                    return Loaded {
+                                        url: p.url.clone(),
+                                        status: c.status,
+                                        headers: alloc::format!("content-type: {}\r\n", c.content_type),
+                                        body: c.body,
+                                    };
+                                }
+                            }
                             failed(&p.url)
                         });
                         if !self.answer_pending(&p, r) { self.cancel_fetches(); return; }
@@ -3520,7 +3936,7 @@ impl Browser {
     }
 
     /// Lets go of every request still going, when the page that asked is gone.
-    fn cancel_all(&mut self, going: Vec<(Pending, net::Exchange)>) { for (_, mut ex) in going { ex.cancel(&mut self.window); } }
+    fn cancel_all(&mut self, going: Vec<(Pending, http_mux::MuxExchange)>) { for (_, mut ex) in going { ex.cancel(&mut self.window, &mut self.http_mux); } }
 
     /// Loads the pictures scripts put into the page after it loaded, side by side, and
     /// tells the page which landed (their elements hear `load` or `error`). The page is
@@ -3692,7 +4108,7 @@ impl Browser {
         s.page_mut().keep_body(*id, r.status, r.body);
         if let Err(sex_js::Error::Trapped(why)) = s.dispatch(&alloc::format!("fetched\t{}\t{}\t{}", id, r.status, n)) {
             web_record!("[web.script] trapped={}", why);
-            self.doc = Doc::Plain(Document::new(sex_html::dom::Dom::new(), "", self.view, clock));
+            self.isolate_tab_fault(&why);
             return false;
         }
         true
@@ -3725,6 +4141,44 @@ impl Browser {
         let Some(abs) = sex_html::url::resolve(&base, url) else { return Ok(done(0, Vec::new())) };
         if !abs.starts_with("http") { return Ok(done(0, Vec::new())); }
         let origin = sex_fetch::Url::parse(&base).map(|u| u.origin()).unwrap_or_else(|_| String::from("null"));
+        if !ask.stream {
+            match self.pwa_auth.borrow_mut().sw_dispatch_js_fetch(&ask.method, &abs, &ask.header_pairs()) {
+                pwa_auth::SwFetchAction::Immediate(resp) => {
+                    return Ok(Loaded {
+                        url: abs,
+                        status: resp.status,
+                        headers: resp.header_lines(),
+                        body: resp.body,
+                    });
+                }
+                pwa_auth::SwFetchAction::SubFetch { scope, req_id, ask: sub_ask } => {
+                    let sub_abs = sex_html::url::resolve(&abs, &sub_ask.url).unwrap_or_else(|| sub_ask.url.clone());
+                    let mut p = Pending::new(0, &sub_ask.method, &sub_abs, &sub_ask.header_pairs(), &sub_ask.body, FETCH_MAX, None);
+                    p.sw_purpose = Some(SwFetchTarget::WorkerNet {
+                        scope,
+                        ask_id: sub_ask.id,
+                        page_req: Some((ask.id, ask.method.clone(), ask.url.clone(), req_id, sex_pdx::get_ticks())),
+                    });
+                    return Err(p);
+                }
+                pwa_auth::SwFetchAction::Pass => {}
+            }
+        }
+        if (ask.method.is_empty() || ask.method.eq_ignore_ascii_case("GET")) && !ask.stream {
+            if let Some((cached, revalidate)) = self.pwa_auth.borrow_mut().sw_route_cache_hit(&abs) {
+                if revalidate {
+                    let mut bg = Pending::new(0, "GET", &abs, &[], &[], FETCH_MAX, None);
+                    bg.sw_purpose = Some(SwFetchTarget::Revalidate);
+                    self.fetch_waiting.push(bg);
+                }
+                return Ok(Loaded {
+                    url: abs,
+                    status: cached.status,
+                    headers: alloc::format!("content-type: {}\r\n", cached.content_type),
+                    body: cached.body,
+                });
+            }
+        }
         let mut p = Pending::new(ask.id, &ask.method, &abs, &ask.header_pairs(), &ask.body, FETCH_MAX, Some(&origin));
         p.asked = ask.url.clone();
         p.credentials = ask.credentials;
@@ -3759,7 +4213,6 @@ impl Browser {
         };
         let control = if key.control { "1" } else { "0" };
         self.sync_scroll();
-        let Some(script) = self.doc.script() else { return false };
         let physical = sex_pdx::app_key::us_char(sex_pdx::app_key::Key::new(key.code, false, false));
         let code = match physical {
             Some(c @ b'a'..=b'z') => alloc::format!("Key{}", c.to_ascii_uppercase() as char),
@@ -3768,8 +4221,12 @@ impl Browser {
             None => name.clone(),
             _ => String::new(),
         };
-        let kept = script.dispatch(&alloc::format!("key\t{event}\t{name}\t{code}\t{control}\t{}\t{}",
-            key.shift as u8, key.alt as u8)).map_or(false, |r| r == 1);
+        let kept = {
+            let _win = PickWinGuard::arm(&mut self.window);
+            let Some(script) = self.doc.script() else { return false };
+            script.dispatch(&alloc::format!("key\t{event}\t{name}\t{code}\t{control}\t{}\t{}",
+                key.shift as u8, key.alt as u8)).map_or(false, |r| r == 1)
+        };
         if event == "keydown" {
             self.fullscreen_gesture = key.code != 0x01;
             self.media_requests();
@@ -4053,7 +4510,20 @@ impl Browser {
         let mut video_kept = false;
         if let Doc::Scripted(_) = self.doc {
             self.sync_scroll();
-            let node = if y >= 0 { self.doc.get().node_at(px, py).map_or(String::new(), |n| alloc::format!("{n}")) } else { String::new() };
+            let hit_node = (y >= 0).then(|| self.doc.get().node_at(px, py)).flatten();
+            if matches!(p.kind, Kind::Down { button: 0 }) {
+                if let Some(n) = hit_node {
+                    if self.doc.get().dom.tag(n) == Some("input") {
+                        if let Some(origin) = origin_of(&self.url) {
+                            let cands = self.pwa_auth.borrow_mut().autofill_candidates_for_node(&origin, &self.doc.get().dom, n);
+                            if !cands.is_empty() {
+                                sex_pdx::serial_record!("[web.autofill] node={} candidates={}", n, cands.len());
+                            }
+                        }
+                    }
+                }
+            }
+            let node = hit_node.map_or(String::new(), |n| alloc::format!("{n}"));
             let (kind, button, steps) = match p.kind {
                 Kind::Move => ("move", 0, 0),
                 Kind::Down { button } => ("down", button, 0),
@@ -4061,8 +4531,11 @@ impl Browser {
                 Kind::Wheel { steps } => ("wheel", 0, steps),
                 Kind::Leave => ("leave", 0, 0),
             };
-            let script = self.doc.script().unwrap();
-            let result = script.dispatch(&alloc::format!("mouse\t{kind}\t{node}\t{x}\t{y}\t{button}\t{}\t{steps}", p.buttons)).unwrap_or(0);
+            let result = {
+                let _win = PickWinGuard::arm(&mut self.window);
+                let script = self.doc.script().unwrap();
+                script.dispatch(&alloc::format!("mouse\t{kind}\t{node}\t{x}\t{y}\t{button}\t{}\t{steps}", p.buttons)).unwrap_or(0)
+            };
             kept = result == 1;
             video_kept = result != 0;
             self.fullscreen_gesture = p.mods == 0 && matches!(p.kind, Kind::Down { button: 0 } | Kind::Up { button: 0 });
@@ -4119,12 +4592,17 @@ impl Browser {
     }
 
     fn follow_link(&mut self, href: String, node: usize, click: bool) {
-        if let Some(script) = self.doc.script() {
-            let mut kept = click && script.dispatch(&alloc::format!("click\t{}", node)).map_or(false, |r| r == 1);
-            if let (false, Some(code)) = (kept, href.strip_prefix("javascript:")) {
-                let _ = script.eval(&sex_html::parse::decode(code), "javascript:");
-                kept = true;
-            }
+        if self.doc.script().is_some() {
+            let kept = {
+                let _win = PickWinGuard::arm(&mut self.window);
+                let script = self.doc.script().unwrap();
+                let mut kept = click && script.dispatch(&alloc::format!("click\t{}", node)).map_or(false, |r| r == 1);
+                if let (false, Some(code)) = (kept, href.strip_prefix("javascript:")) {
+                    let _ = script.eval(&sex_html::parse::decode(code), "javascript:");
+                    kept = true;
+                }
+                kept
+            };
             let navigated = self.doc.get().navigate.is_some();
             self.after_script(true);
             self.timers_changed();
@@ -4314,7 +4792,8 @@ pub extern "C" fn _start() -> ! {
         fullscreen_clicks: Default::default(), fullscreen_f_down: false, #[cfg(feature = "baseline-jit")] jit_enabled: !given.split_ascii_whitespace().any(|a| a == "--no-jit"), code_cache: alloc::rc::Rc::new(core::cell::RefCell::new(sex_js::CodeCache::new(CODE_CACHE_BYTES))), window, surface, reported_size: (width, height), fonts, page, doc, sheets: Vec::new(), timer: None, timeline: Default::default(), animating: false, canvases: sex_web::canvas::PageCanvases::new(), media: Vec::new(), media_asked: false, watch_runtime: None, media_loads: Vec::new(), fetch_waiting: Vec::new(), fetch_going: Vec::new(), pictures: Default::default(), url: String::new(), history: Vec::new(), scroll: 0, focus: None, editing: None, status: None, buf: Vec::new(), full_redraw: true, jar: Default::default(), storage: Default::default(), jarbox: Default::default(), press_link: None, script_scroll: 0, hover_css: false, post: None, import_map: Vec::new(), view, parent: None, frames: Vec::new(), in_frame: None, frame_dirty: false, referrer_next: None, reader_pending: None, nav_from: None, frames_check: false,
         tabs: Vec::new(), active: 0, forward: Vec::new(), profile: Default::default(), code_store: Default::default(), http_cache: Default::default(), prefetched: Vec::new(), prefetch_going: Vec::new(), suggestions: Vec::new(), chosen: None,
         find: None, find_at: 0, marks: Vec::new(), finding: false, laid_zoom: 100, layout_pacing: Default::default(), stop: false, stop_looked: 0, backlog: Vec::new(), in_tick: false, sockets: Vec::new(), downloads: Vec::new(), download_resumes: Vec::new(), download_failures: Vec::new(), download_events: Vec::new(), download_status: None, web_fonts: Vec::new(),
-        shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), media_tally: 0, rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new(), autofill: autofill::AutofillManager::new() };
+        shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), media_tally: 0, rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new(), autofill: autofill::AutofillManager::new(),
+        http_mux: http_mux::HttpMux::new(), pwa_auth: alloc::rc::Rc::new(core::cell::RefCell::new(pwa_auth::PwaAuthHub::new())), tab_isolation: tabs::TabIsolation::new(), streamed_dom: None, auth_prompt: None, watch_ui_force: given.split_ascii_whitespace().any(|a| a == "--watch-ui") };
     b.profile = profile::Profile::load(&mut b.window, wall());
     b.vertical = profile::vertical_tabs(&mut b.window);
     b.view = b.page_view();

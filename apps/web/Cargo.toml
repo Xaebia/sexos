@@ -41,6 +41,8 @@ sex-uvc = { path = "../../crates/sex-uvc" }
 sex-image = { path = "../../crates/sex-image" }
 sex-gl = { path = "../../crates/sex-gl", features = ["native-shaders"] }
 sex-fetch = { path = "../../crates/sex-fetch" }
+sex-http = { path = "../../crates/sex-http" }
+sex-tls = { path = "../../crates/sex-tls", features = ["open-web"] }
 sex-shields = { path = "../../crates/sex-shields" }
 sex-cobrowse = { path = "../../crates/sex-cobrowse" }
 sex-extensions = { path = "../../crates/sex-extensions" }

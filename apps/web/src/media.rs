@@ -76,6 +76,8 @@ pub struct Media {
     pub live_seq: u32,
     /// It showed the camera and no longer does: its picture goes.
     pub blank: bool,
+    /// True when audio routes through `WebAudio`'s software mixer instead of directly holding the ring.
+    pub mix_mode: bool,
 }
 
 impl Media {
@@ -89,6 +91,7 @@ impl Media {
             want_play: dom.attr(node, "autoplay").is_some(), looped: dom.attr(node, "loop").is_some(),
             controls: dom.attr(node, "controls").is_some(), muted: dom.attr(node, "muted").is_some(), volume: 100,
             events: Vec::new(), last_report: 0, size: (0, 0), frames: 0, first_picture_tick: 0,
+            mix_mode: false,
         }
     }
 
@@ -130,13 +133,17 @@ impl Media {
     pub(super) fn start(&mut self, dec: Decoder, sound: Option<Decoder>) -> bool {
         let info = dec.info.clone();
         let (w, h) = if self.audio { (0, 0) } else { sex_media::fit(info.width as usize, info.height as usize, MAX_W, MAX_H) };
+        let direct_sound = !self.mix_mode;
         let mut player = match sound {
-            Some(s) => Player::pair(dec, s, w, h, true, !self.want_play),
-            None => Player::new(dec, w, h, true, !self.want_play),
+            Some(s) => Player::pair(dec, s, w, h, direct_sound, !self.want_play),
+            None => Player::new(dec, w, h, direct_sound, !self.want_play),
         };
         let info = player.info().clone();
         player.set_volume(self.volume);
         player.set_muted(self.muted);
+        if self.mix_mode {
+            player.set_mix_output(true);
+        }
         web_record!("[web.media.opened] node={} format={} video={} audio={} w={} h={} ms={} sound={}",
             self.node, info.format, info.video_codec, info.audio_codec, w, h, info.duration_ms, player.has_sound() as u8);
         self.size = player.size();
@@ -145,6 +152,23 @@ impl Media {
         self.events.extend_from_slice(&["durationchange", "loadedmetadata", "loadeddata", "canplay", "canplaythrough"]);
         if self.want_play { self.events.extend_from_slice(&["play", "playing"]); }
         self.size.0 > 0
+    }
+
+    /// Switches this element (Blob, Growing, MSE, or Relay) to software-mixed audio
+    /// via `WebAudio` without pausing playback or losing audio.
+    pub fn enter_mix_mode(&mut self) {
+        self.mix_mode = true;
+        if let Some(p) = self.player.as_mut() {
+            p.set_mix_output(true);
+        }
+    }
+
+    /// Pulls 48kHz stereo PCM frames directly from `Player` when in mix mode.
+    pub fn drain_mix_pcm(&mut self, out: &mut Vec<[i16; 2]>) {
+        if !self.mix_mode || !self.want_play { return; }
+        let Some(p) = self.player.as_mut() else { return };
+        if p.paused() || p.ended() { return; }
+        p.take_pcm(out, 4800);
     }
 
     /// Carries out a script's request. True if the element must be loaded (again).
@@ -195,7 +219,8 @@ impl Media {
                     if let Some(p) = self.player.as_mut() { if !p.paused() { p.pause(); self.resume = true; } }
                     self.events.push("seeking");
                 } else if let Some(p) = self.player.as_mut() {
-                    p.seek((s.max(0.0) * 1000.0) as u64);
+                    let ms = (s.max(0.0) * 1000.0) as u64;
+                    p.seek(ms);
                     self.seeked_at = Some(s.max(0.0));
                     self.events.extend_from_slice(&["seeking", "seeked", "timeupdate"]);
                 }
@@ -586,6 +611,7 @@ pub fn decode_avif(bytes: &[u8], max_w: usize, max_h: usize) -> Option<Image> {
 impl super::Browser {
     pub(super) fn clear_media(&mut self) {
         for m in &mut self.media {
+            self.webaudio.remove_media(m.node);
             if let Some(relay) = &mut m.relay { relay.cancel(&mut self.window); }
         }
         self.media.clear();
