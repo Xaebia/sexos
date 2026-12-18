@@ -75,9 +75,20 @@ pub fn key(path: &[u8]) -> u64 { path.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, 
 
 #[cfg(not(test))]
 impl Index {
+    pub fn is_enabled(&self) -> bool { self.trigram.is_enabled() }
+    pub fn set_enabled(&mut self, window: &mut Window, enabled: bool) {
+        self.trigram.set_enabled(enabled);
+        if !enabled {
+            let _ = files::remove(window, INDEX);
+            self.trigram.clear_dirty();
+        }
+    }
     /// Up to `most` indexed files for `query` (space-separated terms, any case) using the
     /// sub-millisecond trigram/token inverted index: filename matches first, then content matches.
     pub fn lookup(&mut self, window: &mut Window, query: &[u8], most: usize) -> Vec<(Vec<u8>, bool)> {
+        if !self.trigram.is_enabled() {
+            return Vec::new();
+        }
         self.load(window);
         self.trigram
             .query(query, most)
@@ -169,17 +180,20 @@ impl Search {
         })
     }
     pub fn step(&mut self, window: &mut Window, index: &mut Index) -> Step {
+        if self.crawl && !index.is_enabled() { return Step::Done; }
         if self.terms.is_empty() && !self.crawl { return Step::Done; }
         if let Some((path, size)) = self.pending.pop_front() {
             self.looked += 1;
             self.seen.insert(path.clone());
-            if core::str::from_utf8(&path).map_or(true, |u| index.privacy.check_uri(u).is_err()) {
+            if core::str::from_utf8(&path).map_or(true, |u| index.privacy.check_uri(u).is_err())
+                || (self.crawl && !index.trigram.allows_path(&path))
+            {
                 index.trigram.remove(&path);
                 return Step::Running;
             }
             let name_hit = self.name_hit(&path);
             let mut content_hit = false;
-            if size <= TEXT_MAX {
+            if size <= TEXT_MAX && index.trigram.allows_path(&path) {
                 let mtime = files::stat(window, &at(&path)).map(|s| s.mtime).unwrap_or(0);
                 if !index.trigram.is_fresh(&path, size, mtime) {
                     let mut buf = vec![0u8; size as usize];
@@ -190,7 +204,7 @@ impl Search {
                     index.trigram.upsert(&path, size, mtime, &content);
                 }
                 content_hit = !self.crawl && self.doc_matches(index, &path);
-            } else if index.trigram.get(&path).is_none() {
+            } else if size > TEXT_MAX && index.trigram.allows_path(&path) && index.trigram.get(&path).is_none() {
                 // Too big to read: indexed by filename only.
                 index.trigram.upsert(&path, size, 0, b"");
             }
@@ -205,6 +219,8 @@ impl Search {
                 if e.name == crate::TRASH || e.name.first() == Some(&b'.') && e.name.ends_with(b".part") { continue; }
                 let path = join(&dir, &e.name);
                 if e.dir {
+                    let probe = join(&path, b"_");
+                    if self.crawl && !index.trigram.allows_path(&probe) { continue; }
                     if self.name_hit(&path) && !self.crawl && self.results.len() < RESULTS_MAX { let rel = self.rel(&path).to_vec(); self.results.push(Found { path: rel, by_words: false, size: 0, dir: true }); }
                     self.dirs.push_back(path);
                 } else { self.pending.push_back((path, e.size)); }

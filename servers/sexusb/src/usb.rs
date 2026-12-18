@@ -1194,9 +1194,12 @@ impl From<Failure> for Scsi { fn from(f: Failure) -> Self { Scsi::Usb(f) } }
 
 impl Usb {
     fn start_storage(&mut self, i: usize) -> Result<(), Scsi> {
+        let slot = self.dev[i].slot;
+        if !msc::is_removable_usb_msc(msc::USB_CLASS_MASS_STORAGE, slot, false) {
+            return Ok(());
+        }
         if self.bounce.0 == 0 { self.bounce = page(&mut self.x.pool, BOUNCE / xhci::PAGE)?; }
         let st = self.dev[i].storage;
-        let slot = self.dev[i].slot;
         // INQUIRY: a direct-access device, and its names.
         let got = self.scsi(i, &[0x12, 0, 0, 0, 36, 0], true, 36)?;
         let b = self.bounce.1;

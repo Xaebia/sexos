@@ -1,8 +1,8 @@
-# Megawave 5 Lane N6: Loom Open/Save portal, multi-format QuickLook previews,
-# transactional Trash & Restore, fast content search, USB MSC + SDHCI external
-# storage & safe-eject, and large copy verification.
-name = "mw5-n6-files-loom"
-about = "Loom file manager, Open/Save portal, previews, Trash, content search, USB/SDHCI mounts & safe-eject"
+# PR 1584 (N6): Loom open/save portal, multi-format previews, transactional Trash,
+# confined Home content search, verified copy/move, USB MSC/SDHCI removable media
+# isolation, and NVMe byte-identical host verification.
+name = "pr-1584"
+about = "PR 1584: Loom portal, Trash, copy resume/verify, Home content search, USB/SDHCI removable media"
 proof = "P3"
 
 [[step]]

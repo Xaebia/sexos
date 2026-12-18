@@ -11,6 +11,104 @@ use alloc::vec::Vec;
 
 pub const MAX_CONTENT_INDEX_BYTES: usize = 256 * 1024;
 pub const MAX_TOKENS_PER_DOC: usize = 4096;
+pub const DEFAULT_HOME_ROOT: &[u8] = b"/home";
+
+/// Privacy & confinement policy for [`TrigramIndex`]:
+/// - Confines content indexing strictly inside the user's home directory (`/home/...`).
+/// - Honours folder and path-segment exclusions (`.Trash`, `.git`, `.vault`, `.ssh`, plus user additions).
+/// - Respects the Settings indexing toggle (`enabled`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexPolicy {
+    pub enabled: bool,
+    pub home_root: Vec<u8>,
+    pub excluded_dirs: BTreeSet<Vec<u8>>,
+    pub excluded_segments: BTreeSet<Vec<u8>>,
+}
+
+impl Default for IndexPolicy {
+    fn default() -> Self {
+        let mut excluded_dirs = BTreeSet::new();
+        excluded_dirs.insert(b"/home/.Trash".to_vec());
+        excluded_dirs.insert(b"/home/.ssh".to_vec());
+        excluded_dirs.insert(b"/home/.vault".to_vec());
+
+        let mut excluded_segments = BTreeSet::new();
+        excluded_segments.insert(b".Trash".to_vec());
+        excluded_segments.insert(b".git".to_vec());
+        excluded_segments.insert(b".vault".to_vec());
+
+        Self {
+            enabled: true,
+            home_root: DEFAULT_HOME_ROOT.to_vec(),
+            excluded_dirs,
+            excluded_segments,
+        }
+    }
+}
+
+impl IndexPolicy {
+    pub fn normalize_dir(path: &[u8]) -> Option<Vec<u8>> {
+        if path.is_empty() || path[0] != b'/' {
+            return None;
+        }
+        if path.iter().any(|&b| b == 0 || b == b'\n' || b == b'\r') {
+            return None;
+        }
+        let mut segs: Vec<&[u8]> = Vec::new();
+        for seg in path[1..].split(|&b| b == b'/') {
+            if seg.is_empty() || seg == b"." || seg == b".." {
+                return None;
+            }
+            segs.push(seg);
+        }
+        if segs.is_empty() {
+            return Some(b"/".to_vec());
+        }
+        let mut out = Vec::with_capacity(path.len());
+        for s in segs {
+            out.push(b'/');
+            out.extend_from_slice(s);
+        }
+        Some(out)
+    }
+
+    pub fn allows_path(&self, path: &[u8]) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let Some(norm) = Self::normalize_dir(path) else {
+            return false;
+        };
+        if !is_strictly_under(&norm, &self.home_root) {
+            return false;
+        }
+        for seg in norm[1..].split(|&b| b == b'/') {
+            if self.excluded_segments.contains(seg) {
+                return false;
+            }
+        }
+        for ex in &self.excluded_dirs {
+            if is_same_or_under(&norm, ex) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn is_same_or_under(path: &[u8], dir: &[u8]) -> bool {
+    if dir == b"/" {
+        return path.starts_with(b"/");
+    }
+    path == dir || (path.starts_with(dir) && path.get(dir.len()) == Some(&b'/'))
+}
+
+fn is_strictly_under(path: &[u8], dir: &[u8]) -> bool {
+    if dir == b"/" {
+        return path.len() > 1 && path[0] == b'/';
+    }
+    path.len() > dir.len() && path.starts_with(dir) && path.get(dir.len()) == Some(&b'/')
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DocEntry {
@@ -38,6 +136,7 @@ pub struct TrigramIndex {
     unigrams: BTreeMap<u8, Vec<u32>>,
     tokens: BTreeMap<Vec<u8>, Vec<u32>>,
     dirty: bool,
+    policy: IndexPolicy,
 }
 
 impl Default for TrigramIndex {
@@ -47,7 +146,11 @@ impl Default for TrigramIndex {
 }
 
 impl TrigramIndex {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
+        Self::with_policy(IndexPolicy::default())
+    }
+
+    pub fn with_policy(policy: IndexPolicy) -> Self {
         Self {
             next_id: 1,
             docs: BTreeMap::new(),
@@ -57,7 +160,72 @@ impl TrigramIndex {
             unigrams: BTreeMap::new(),
             tokens: BTreeMap::new(),
             dirty: false,
+            policy,
         }
+    }
+
+    pub fn policy(&self) -> &IndexPolicy {
+        &self.policy
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.policy.enabled
+    }
+
+    pub fn allows_path(&self, path: &[u8]) -> bool {
+        self.policy.allows_path(path)
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if self.policy.enabled == enabled {
+            return;
+        }
+        self.policy.enabled = enabled;
+        if !enabled && !self.docs.is_empty() {
+            self.docs.clear();
+            self.path_to_id.clear();
+            self.trigrams.clear();
+            self.bigrams.clear();
+            self.unigrams.clear();
+            self.tokens.clear();
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_home_root(&mut self, home_root: &[u8]) -> bool {
+        let Some(norm) = IndexPolicy::normalize_dir(home_root) else {
+            return false;
+        };
+        if norm == b"/" {
+            // Never allow root `/` to bypass user-home confinement.
+            return false;
+        }
+        self.policy.home_root = norm;
+        self.purge_disallowed();
+        true
+    }
+
+    pub fn exclude_folder(&mut self, folder: &[u8]) -> bool {
+        let Some(norm) = IndexPolicy::normalize_dir(folder) else {
+            return false;
+        };
+        self.policy.excluded_dirs.insert(norm);
+        self.purge_disallowed();
+        true
+    }
+
+    pub fn purge_disallowed(&mut self) -> usize {
+        let disallowed: Vec<Vec<u8>> = self
+            .path_to_id
+            .keys()
+            .filter(|p| !self.policy.allows_path(p))
+            .cloned()
+            .collect();
+        let count = disallowed.len();
+        for p in disallowed {
+            self.remove(&p);
+        }
+        count
     }
 
     pub fn len(&self) -> usize {
@@ -97,10 +265,15 @@ impl TrigramIndex {
         self.path_to_id.get(path).and_then(|id| self.docs.get(id))
     }
 
-    /// Inserts or incrementally updates a document in the inverted index.
-    pub fn upsert(&mut self, path: &[u8], size: u64, mtime: u64, content: &[u8]) {
+    /// Inserts or incrementally updates a document in the inverted index if permitted by
+    /// `self.policy` (enabled, inside user's home, and not in an excluded folder).
+    pub fn upsert(&mut self, path: &[u8], size: u64, mtime: u64, content: &[u8]) -> bool {
+        if !self.policy.allows_path(path) {
+            self.remove(path);
+            return false;
+        }
         if self.is_fresh(path, size, mtime) {
-            return;
+            return true;
         }
         let doc_id = if let Some(&existing_id) = self.path_to_id.get(path) {
             self.remove_postings(existing_id);
@@ -129,10 +302,11 @@ impl TrigramIndex {
         self.insert_postings(doc_id, &entry);
         self.docs.insert(doc_id, entry);
         self.dirty = true;
+        true
     }
 
     /// Inserts a legacy v1 record (words only, no raw content).
-    pub fn upsert_legacy_words(&mut self, path: &[u8], size: u64, mtime: u64, words: Vec<Vec<u8>>) {
+    pub fn upsert_legacy_words(&mut self, path: &[u8], size: u64, mtime: u64, words: Vec<Vec<u8>>) -> bool {
         let mut joined = Vec::new();
         for (i, w) in words.iter().enumerate() {
             if i > 0 {
@@ -140,7 +314,7 @@ impl TrigramIndex {
             }
             joined.extend_from_slice(w);
         }
-        self.upsert(path, size, mtime, &joined);
+        self.upsert(path, size, mtime, &joined)
     }
 
     pub fn remove(&mut self, path: &[u8]) -> bool {
@@ -258,6 +432,9 @@ impl TrigramIndex {
     /// Sub-millisecond prefix & substring query over both filenames and indexed content.
     /// Every space-separated term must match either the filename or content (case-insensitive).
     pub fn query(&self, raw_query: &[u8], limit: usize) -> Vec<SearchHit> {
+        if !self.policy.enabled {
+            return Vec::new();
+        }
         let terms: Vec<Vec<u8>> = raw_query
             .split(|&b| b == b' ')
             .filter(|t| !t.is_empty())
@@ -331,6 +508,9 @@ impl TrigramIndex {
 
     /// Fast token prefix lookup (every term is a prefix of at least one token in the doc).
     pub fn query_token_prefix(&self, raw_query: &[u8], limit: usize) -> Vec<SearchHit> {
+        if !self.policy.enabled {
+            return Vec::new();
+        }
         let terms: Vec<Vec<u8>> = raw_query
             .split(|&b| b == b' ')
             .filter(|t| !t.is_empty())
@@ -394,9 +574,16 @@ impl TrigramIndex {
     }
 
     /// Loads either v2 (`V2\n`...) or legacy v1 (`F\tsize\tmtime\tpath\nW ...`) index
-    /// without failing on upgraded machines (Rule 1).
+    /// confined to `DEFAULT_HOME_ROOT` (`/home`).
     pub fn decode_any(raw: &[u8]) -> Self {
+        Self::decode_any_for_home(raw, DEFAULT_HOME_ROOT)
+    }
+
+    /// Loads either v2 or legacy v1 index confined to an explicit non-root user directory
+    /// `home_root` (e.g. `/home` or pre-migration `/documents`).
+    pub fn decode_any_for_home(raw: &[u8], home_root: &[u8]) -> Self {
         let mut idx = Self::new();
+        let _ = idx.set_home_root(home_root);
         if let Some(rest) = raw.strip_prefix(b"V2\n") {
             let mut lines = rest.split(|&b| b == b'\n');
             while let Some(head) = lines.next() {
@@ -591,7 +778,7 @@ mod tests {
         let mut docs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
 
         for i in 0..250usize {
-            let path = format!("/store/docs/project_{}/note_{:03}.md", i % 10, i).into_bytes();
+            let path = format!("/home/docs/project_{}/note_{:03}.md", i % 10, i).into_bytes();
             let body = format!(
                 "Megawave {} Loom quicklook trigram search index benchmark alpha{} beta_{:04x} xylophone",
                 i,
@@ -599,12 +786,12 @@ mod tests {
                 i * 31
             )
             .into_bytes();
-            idx.upsert(&path, body.len() as u64, (i + 1) as u64, &body);
+            assert!(idx.upsert(&path, body.len() as u64, (i + 1) as u64, &body));
             docs.push((path, body));
         }
 
         // Incremental update & delete.
-        idx.upsert(docs[10].0.as_slice(), 99, 999, b"Updated quantum photonics specification");
+        assert!(idx.upsert(docs[10].0.as_slice(), 99, 999, b"Updated quantum photonics specification"));
         docs[10].1 = b"Updated quantum photonics specification".to_vec();
         let removed_path = docs.remove(20).0;
         assert!(idx.remove(&removed_path));
@@ -627,36 +814,77 @@ mod tests {
             .map(|(p, b)| (p.as_slice(), b.as_slice()))
             .collect();
 
-        let started = std::time::Instant::now();
+        let mut idx_elapsed = std::time::Duration::ZERO;
         for q in queries {
+            let t0 = std::time::Instant::now();
             let fast: Vec<(Vec<u8>, bool)> = idx
                 .query(q, 500)
                 .into_iter()
                 .map(|h| (h.path, h.by_content_only))
                 .collect();
+            idx_elapsed += t0.elapsed();
             let brute = brute_force_query(&corpus_refs, q);
             assert_eq!(fast, brute, "mismatch on query {:?}", core::str::from_utf8(q));
         }
-        let elapsed = started.elapsed();
         assert!(
-            elapsed.as_millis() < 50,
+            idx_elapsed.as_millis() < 50,
             "10 inverted-index queries took {}ms",
-            elapsed.as_millis()
+            idx_elapsed.as_millis()
         );
     }
 
     #[test]
     fn v2_round_trip_and_v1_upgrade_fixture() {
         let mut idx = TrigramIndex::new();
-        idx.upsert(b"/store/readme.txt", 18, 42, b"Hello SexOS World!");
+        assert!(idx.upsert(b"/home/readme.txt", 18, 42, b"Hello SexOS World!"));
         let encoded = idx.encode_v2();
         let decoded = TrigramIndex::decode_any(&encoded);
         assert_eq!(decoded.query(b"sexos", 10).len(), 1);
 
         // Rule 1: existing v1 search.idx from an upgraded machine loads cleanly.
-        let legacy = b"F\t120\t555\t/store/notes/todo.txt\nW alpha beta gamma\n";
+        let legacy = b"F\t120\t555\t/home/notes/todo.txt\nW alpha beta gamma\n";
         let upgraded = TrigramIndex::decode_any(legacy);
         assert_eq!(upgraded.len(), 1);
-        assert_eq!(upgraded.query(b"beta", 10)[0].path, b"/store/notes/todo.txt");
+        assert_eq!(upgraded.query(b"beta", 10)[0].path, b"/home/notes/todo.txt");
+    }
+
+    #[test]
+    fn confines_index_to_user_home_honours_exclusions_and_settings_toggle() {
+        let mut idx = TrigramIndex::new();
+        // System, root-store, removable media, and traversal paths must never be indexed.
+        assert!(!idx.upsert(b"/system/kernel.bin", 100, 1, b"kernel secret"));
+        assert!(!idx.upsert(b"/etc/shadow", 100, 1, b"shadow token"));
+        assert!(!idx.upsert(b"/media/usb1/doc.txt", 100, 1, b"external drive"));
+        assert!(!idx.upsert(b"/store/old.txt", 100, 1, b"system store"));
+        assert!(!idx.upsert(b"/home/../etc/passwd", 100, 1, b"traversal"));
+        // Default excluded home subdirs (.Trash, .ssh, .vault, .git) are skipped.
+        assert!(!idx.upsert(b"/home/.ssh/id_ed25519", 64, 1, b"private ssh key"));
+        assert!(!idx.upsert(b"/home/.Trash/files/old.txt", 64, 1, b"trashed text"));
+        assert!(!idx.upsert(b"/home/proj/.git/config", 64, 1, b"git metadata"));
+        assert!(!idx.set_home_root(b"/")); // cannot widen back to `/`
+
+        // Valid home documents index cleanly.
+        assert!(idx.upsert(b"/home/docs/plan.md", 30, 2, b"alpha photonics budget"));
+        assert!(idx.upsert(b"/home/private/secret.txt", 30, 3, b"confidential blueprint"));
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx.query(b"photonics", 10).len(), 1);
+        assert_eq!(idx.query(b"blueprint", 10).len(), 1);
+
+        // Honour folder exclusions immediately and purge existing entries under excluded folder.
+        assert!(idx.exclude_folder(b"/home/private"));
+        assert_eq!(idx.len(), 1);
+        assert!(idx.query(b"blueprint", 10).is_empty());
+        assert!(!idx.upsert(b"/home/private/more.txt", 20, 4, b"more secrets"));
+
+        // Settings toggle OFF disables indexing and drops cached document content; ON re-enables.
+        idx.set_enabled(false);
+        assert!(!idx.is_enabled());
+        assert_eq!(idx.len(), 0);
+        assert!(idx.query(b"photonics", 10).is_empty());
+        assert!(!idx.upsert(b"/home/docs/new.md", 20, 5, b"photonics resumed"));
+
+        idx.set_enabled(true);
+        assert!(idx.upsert(b"/home/docs/new.md", 20, 5, b"photonics resumed"));
+        assert_eq!(idx.query(b"resumed", 10).len(), 1);
     }
 }

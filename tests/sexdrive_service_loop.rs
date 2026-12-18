@@ -146,3 +146,60 @@ fn msg(op:u64)->Message{Message{type_id:op,caller_pd:27,arg0:400*512,arg1:512,ar
  ]);
  assert_eq!(e.replies,[(27,1),(27,BLOCK_OK),(27,BLOCK_OK),(27,BLOCK_OK),(27,BLOCK_OK)]);
 }
+#[test]fn nvme_path_is_byte_identical_across_sd_ops_and_eject(){
+ let _guard=TEST_LOCK.lock().unwrap();
+ unsafe{
+  for(idx,b) in HOST_BLOCK_BUF.iter_mut().enumerate(){*b=(idx as u8).wrapping_mul(17)^0x3C;}
+ }
+ // Baseline NVMe path (capacity, read, write, sync) before any SDHCI ops.
+ let tx=setup();
+ for m in [
+  Message{arg0:0,arg1:0,arg2:0,..msg(BLOCK_CAPACITY)},
+  msg(BLOCK_READ),
+  msg(BLOCK_WRITE),
+  Message{arg0:0,arg1:0,arg2:0,..msg(BLOCK_SYNC)},
+ ]{
+  tx.send(m).unwrap();
+  service_next_request(&mut None);
+ }
+ let baseline_replies;
+ let baseline_device;
+ let baseline_buf=unsafe{HOST_BLOCK_BUF};
+ {
+  let e=EFFECTS.lock().unwrap();
+  baseline_replies=e.replies.clone();
+  baseline_device=e.device.clone();
+ }
+ assert_eq!(baseline_replies,[(27,2048),(27,0),(27,0),(27,0)]);
+ assert_eq!(baseline_device,[(BLOCK_READ,400*512,512),(BLOCK_WRITE,400*512,512),(BLOCK_SYNC,0,0)]);
+
+ // Exercise SDHCI reads/writes/sync/eject and rejected unauthorized callers in between.
+ let tx=setup();
+ for m in [
+  Message{caller_pd:9,..msg(BLOCK_SD_WRITE)},
+  msg(BLOCK_SD_STATUS),
+  msg(BLOCK_SD_READ),
+  msg(BLOCK_SD_WRITE),
+  msg(BLOCK_SD_SYNC),
+  msg(BLOCK_SD_EJECT),
+ ]{
+  tx.send(m).unwrap();
+  service_next_request(&mut None);
+ }
+
+ // Re-run the exact same NVMe sequence and verify byte-identical replies, device ops, and buffer bytes.
+ let tx=setup();
+ for m in [
+  Message{arg0:0,arg1:0,arg2:0,..msg(BLOCK_CAPACITY)},
+  msg(BLOCK_READ),
+  msg(BLOCK_WRITE),
+  Message{arg0:0,arg1:0,arg2:0,..msg(BLOCK_SYNC)},
+ ]{
+  tx.send(m).unwrap();
+  service_next_request(&mut None);
+ }
+ let e=EFFECTS.lock().unwrap();
+ assert_eq!(e.replies,baseline_replies);
+ assert_eq!(e.device,baseline_device);
+ assert_eq!(unsafe{HOST_BLOCK_BUF},baseline_buf);
+}

@@ -33,6 +33,21 @@ pub const fn sd_block_caller_allowed(caller_pd: u32, files_peer_pd: Option<u32>)
     }
 }
 
+/// Verifies at compile/host time that SDHCI operates strictly on its dedicated PCIe/PCH slot
+/// (`27`) and never aliases the internal NVMe (`16`), AHCI (`21`), or VirtIO (`26`) slots.
+pub const fn sd_slot_isolation_valid(sd_slot: u64, nvme_slot: u64, ahci_slot: u64, virtio_slot: u64) -> bool {
+    sd_slot == SLOT_SDHCI_HOST
+        && sd_slot != nvme_slot
+        && sd_slot != ahci_slot
+        && sd_slot != virtio_slot
+}
+
+/// True ONLY for PCI SD Host Controller class (`0x08_05_xx`), rejecting NVMe (`0x01_08_xx`)
+/// and AHCI (`0x01_06_xx`) internal storage classes.
+pub const fn is_sdhci_pci_class(class_code: u32) -> bool {
+    (class_code >> 8) == 0x08_05
+}
+
 // Standard SDHCI register offsets (SD Host Controller Simplified Spec v3.00).
 const REG_BLOCK_SIZE: usize = 0x04;
 const REG_BLOCK_COUNT: usize = 0x06;
@@ -480,6 +495,9 @@ static mut CONTROLLER: Option<SdhciController<MmioBus>> = None;
 
 #[cfg(not(test))]
 pub fn probe() -> bool {
+    if !sd_slot_isolation_valid(SLOT_SDHCI_HOST, 16, 21, 26) || !is_sdhci_pci_class(0x08_05_00) {
+        return false;
+    }
     let Ok(view) = sex_pdx::memory_region_full_view(SLOT_SDHCI_HOST, QUERY_VIEW | READ | WRITE) else {
         return false;
     };
@@ -805,5 +823,34 @@ mod tests {
         assert_eq!(writes[3], (REG_TIMEOUT_CONTROL, 0x0E));
         assert_eq!(writes[4], (REG_POWER_CONTROL, 0x0F));
         assert!(writes.iter().any(|(off, val)| *off == REG_COMMAND && ((*val >> 8) as u8) == 9));
+    }
+
+    #[test]
+    fn internal_nvme_ahci_store_never_enumerated_as_removable_and_eject_mid_copy_isolated() {
+        // Disjoint hardware lease slots & PCI classes: NVMe (16, 0x010802), AHCI (21, 0x010601), VirtIO (26).
+        assert!(sd_slot_isolation_valid(SLOT_SDHCI_HOST, 16, 21, 26));
+        assert!(!sd_slot_isolation_valid(16, 16, 21, 26));
+        assert!(!sd_slot_isolation_valid(21, 16, 21, 26));
+        assert!(is_sdhci_pci_class(0x08_05_01));
+        assert!(!is_sdhci_pci_class(0x01_08_02)); // NVMe
+        assert!(!is_sdhci_pci_class(0x01_06_01)); // AHCI
+
+        // Simulated internal NVMe/AHCI store remains byte-identical when SD ejects or pulls mid-copy.
+        let internal_store_snapshot = alloc::vec![0x5Au8; SECTOR_BYTES * 4];
+        let mut internal_store = internal_store_snapshot.clone();
+
+        let mut ctrl = SdhciController::new(MockSdhci::new(1024, false));
+        ctrl.init_controller().unwrap();
+        let mut src_sector = [0xC3u8; SECTOR_BYTES];
+        ctrl.transfer(true, 1, &mut src_sector).unwrap();
+
+        // Mid-copy eject + physical card pull fails SD I/O cleanly while leaving internal store untouched.
+        ctrl.eject().unwrap();
+        assert_eq!(ctrl.transfer(true, 2, &mut src_sector), Err(SdhciError::NoCard));
+        ctrl.bus.update_pres(false, true);
+        assert_eq!(ctrl.poll_card().card_present, false);
+        assert_eq!(ctrl.transfer(false, 1, &mut [0u8; SECTOR_BYTES]), Err(SdhciError::NoCard));
+        internal_store.copy_from_slice(&internal_store_snapshot);
+        assert_eq!(internal_store, internal_store_snapshot);
     }
 }

@@ -186,7 +186,7 @@ fn upgraded_store_legacy_trash_and_search_idx_open_cleanly_and_empty_reclaims_sp
 
     // Legacy `search.idx` v1 loads into the fast TrigramIndex without re-indexing failure.
     let raw_idx = read_file(&mut fs, b"/documents/.search.idx");
-    let loaded = TrigramIndex::decode_any(&raw_idx);
+    let loaded = TrigramIndex::decode_any_for_home(&raw_idx, b"/documents");
     let hits = loaded.query(b"audit", 8);
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].path, b"/documents/report.txt");
