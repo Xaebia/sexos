@@ -99,7 +99,10 @@ def main():
   press('w',r'\[date.view\] view=Week');shot('date-week')
   press('d',r'\[date.view\] view=Day');shot('date-day')
   press('c',r'\[date.view\] view=Clock')
-  s=len(t());keys('r');time.sleep(.3);keys('5s tea');q.key('ret')
+  # New Timer is a card: Length (filled with 5m), Tab, Label, Enter starts it.
+  s=len(t());keys('r');time.sleep(.3)
+  for _ in range(2):q.key('backspace');time.sleep(.05)
+  keys('5s');q.key('tab');time.sleep(.1);keys('tea');q.key('ret')
   g['wait'](r'\[date.timer.started\] seconds=5 label=tea\n',s,30)
   g['wait'](r'\[date.alarm.fired\] kind=timer title=tea notified=1\n',s,60)
   g['wait'](r'\[bell.post.ok\] caller_pd=\d+ ',s,30);shot('date-clock')

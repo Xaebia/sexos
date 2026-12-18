@@ -85,6 +85,34 @@ struct NoirContextMenu {
     divider_after: Option<usize>,
 }
 
+/// Shows `menu` as the system's context menu (Ruffle) at its place, in window
+/// pixels (`ppp` pixels per point). The token, or None when the desktop could not
+/// take it (the field draws its own menu then).
+#[cfg(target_os = "hermit")]
+fn system_menu(menu: &NoirContextMenu, ppp: f32) -> Option<u32> {
+    use sex_std::sex_app::menu as rm;
+    let mut m = rm::Menu::new().at(rm::Anchor::point((menu.pos.x * ppp) as i32, (menu.pos.y * ppp) as i32));
+    for (i, it) in menu.items.iter().enumerate() {
+        let icon = match it.action {
+            MenuAction::Cut => rm::icon::CUT,
+            MenuAction::Copy => rm::icon::COPY,
+            MenuAction::Paste => rm::icon::PASTE,
+            MenuAction::Ignore(_) => rm::icon::EYE,
+            MenuAction::Learn(_) => rm::icon::PLUS,
+            _ => rm::icon::NONE,
+        };
+        let row = m.item(i as u16 + 1, &it.label).hint(it.shortcut).icon(icon).enabled(it.enabled);
+        let _ = if it.prominent { row.default() } else { row };
+        if menu.divider_after == Some(i) { m.separator(rm::TOP); }
+    }
+    let token = rm::show(&mut m);
+    crate::record(&format!("[egui.menu] via=ruffle rows={} token={}", m.count, token));
+    (token != 0).then_some(token)
+}
+
+#[cfg(not(target_os = "hermit"))]
+fn system_menu(_menu: &NoirContextMenu, _ppp: f32) -> Option<u32> { None }
+
 #[derive(Clone, Debug, Default)]
 struct NoirFieldState {
     /// Active inline ghost completion stored as `(cursor_char_idx, suffix)`.
@@ -92,6 +120,9 @@ struct NoirFieldState {
     autocorrect: AutocorrectRevert,
     suppress_autocorrect_at: Option<usize>,
     context_menu: Option<NoirContextMenu>,
+    /// The menu showing as the system's context menu (Ruffle): its token, and the
+    /// menu itself for the answer (or to draw it here if the desktop refuses it).
+    system_menu: Option<(u32, NoirContextMenu)>,
     pending_changed: bool,
 }
 
@@ -441,6 +472,12 @@ impl<'t> NoirTextEdit<'t> {
         // Open Noir Context Menu on Right-Click (`button == 2`) OR `Ctrl + Left-Click`.
         if self.interactive {
             self.check_context_menu_trigger(ui, id, &mut output, &spell.0, &mut field);
+        }
+
+        // The system context menu's answer, if it came.
+        if self.interactive && self.take_system_answer(ui, id, &mut output, &mut spell.0, &mut field) {
+            output.response.mark_changed();
+            ui.ctx().request_repaint();
         }
 
         // Render and handle Noir Context Menu popup if active.
@@ -871,6 +908,32 @@ impl<'t> NoirTextEdit<'t> {
             items,
             divider_after,
         });
+        // The desktop draws it, above every window, when it can.
+        if let Some(menu) = field.context_menu.as_ref() {
+            if let Some(token) = system_menu(menu, ui.ctx().pixels_per_point()) {
+                field.system_menu = field.context_menu.take().map(|m| (token, m));
+            }
+        }
+    }
+
+    /// The answer to this field's system context menu, once it came.
+    fn take_system_answer(&mut self, ui: &Ui, id: Id, output: &mut TextEditOutput, spell: &mut SpellEngine, field: &mut NoirFieldState) -> bool {
+        let Some(token) = field.system_menu.as_ref().map(|m| m.0) else { return false };
+        let Some(answer) = crate::take_menu_answer(token) else { return false };
+        let Some((_, menu)) = field.system_menu.take() else { return false };
+        match answer {
+            crate::MenuAnswer::Chosen(row) => {
+                let Some(item) = menu.items.get((row as usize).wrapping_sub(1)).filter(|i| i.enabled) else { return false };
+                ui.memory_mut(|m| m.request_focus(id));
+                self.apply_menu_action(ui, id, output, spell, field, menu.target_chars, item.action.clone())
+            }
+            crate::MenuAnswer::Dismissed => false,
+            crate::MenuAnswer::Refused => {
+                field.context_menu = Some(menu);
+                ui.ctx().request_repaint();
+                false
+            }
+        }
     }
 
     fn show_context_menu(

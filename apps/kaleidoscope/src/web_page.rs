@@ -53,43 +53,17 @@ pub fn parse(url: &[u8]) -> Option<Parts<'_>> {
     if host.is_empty() || host.len() > 253 { return None; }
     Some(Parts { tls, host, port, path: if path.is_empty() { b"/" } else { path } })
 }
-/// `target` as a whole address, seen from the page at `base`.
+/// `target` as a whole address, seen from the page at `base`, via `sex_html::url`.
 pub fn resolve(base: &[u8], target: &[u8], out: &mut [u8; URL_MAX]) -> Option<usize> {
-    let mut put = |parts: &[&[u8]]| -> Option<usize> {
-        let mut at = 0;
-        for part in parts {
-            if at + part.len() > URL_MAX { return None; }
-            out[at..at + part.len()].copy_from_slice(part);
-            at += part.len();
-        }
-        Some(at)
-    };
-    let target = &target[..target.iter().position(|b| *b == b'#').unwrap_or(target.len())];
-    if target.starts_with(b"http://") || target.starts_with(b"https://") { return put(&[target]); }
-    let scheme_end = base.windows(3).position(|w| w == b"://")? + 3;
-    let origin_end = base[scheme_end..].iter().position(|b| matches!(*b, b'/' | b'?' | b'#')).map_or(base.len(), |i| scheme_end + i);
-    if target.starts_with(b"//") { return put(&[&base[..scheme_end - 2], target]); }
-    if target.first() == Some(&b'/') { return put(&[&base[..origin_end], target]); }
-    if target.iter().take_while(|b| **b != b'/').any(|b| *b == b':') { return None; }
-    let path_end = base[origin_end..].iter().position(|b| matches!(*b, b'?' | b'#')).map_or(base.len(), |i| origin_end + i);
-    let dir_end = base[origin_end..path_end].iter().rposition(|b| *b == b'/').map_or(origin_end, |i| origin_end + i + 1);
-    if dir_end == origin_end { return put(&[&base[..origin_end], b"/", target]); }
-    // Collapse `.` and `..` so the server sees a plain path.
-    let mut path = [0u8; URL_MAX];
-    let mut len = 0;
-    for piece in base[origin_end..dir_end].split(|b| *b == b'/').chain(target.split(|b| *b == b'/')) {
-        if piece == b"." || (piece.is_empty()) { continue; }
-        if piece == b".." {
-            while len > 0 { len -= 1; if path[len] == b'/' { break; } }
-            continue;
-        }
-        if len + 1 + piece.len() > URL_MAX { return None; }
-        path[len] = b'/';
-        path[len + 1..len + 1 + piece.len()].copy_from_slice(piece);
-        len += 1 + piece.len();
-    }
-    let trailing: &[u8] = if target.last() == Some(&b'/') { b"/" } else { b"" };
-    put(&[&base[..origin_end], &path[..len], trailing])
+    let base_str = core::str::from_utf8(base).ok()?;
+    let target_str = core::str::from_utf8(target).ok()?;
+    let (target_no_frag, _) = sex_web::sex_html::url::fragment(target_str);
+    let resolved = sex_web::sex_html::url::resolve(base_str, target_no_frag)?;
+    let (no_frag, _) = sex_web::sex_html::url::fragment(&resolved);
+    let bytes = no_frag.as_bytes();
+    if bytes.len() > URL_MAX { return None; }
+    out[..bytes.len()].copy_from_slice(bytes);
+    Some(bytes.len())
 }
 fn numeric(host: &[u8]) -> Option<[u8; 4]> {
     let mut out = [0u8; 4];

@@ -249,11 +249,10 @@ impl Capture {
         self.sent_at = sex_pdx::get_ticks();
         Ok(())
     }
-    pub fn step(&mut self, sb: &mut Scrollback, display_idle: bool) -> bool {
+    pub fn step(&mut self, sb: &mut Scrollback, display_idle: bool, now: u64) -> bool {
         if !self.busy() {
             return false;
         }
-        let now = sex_pdx::get_ticks();
         if matches!(
             self.phase,
             Phase::Stat | Phase::Create | Phase::Write | Phase::Sync

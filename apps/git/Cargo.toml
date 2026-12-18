@@ -1,0 +1,22 @@
+[package]
+name = "git-app"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "git for SexOS: init, clone, fetch, status, add, commit, log on gitoxide (gix), HTTPS through SexOS's TLS"
+build = "build.rs"
+
+[[bin]]
+name = "git"
+path = "src/main.rs"
+
+# gitoxide's library: pure Rust, no libgit2 or curl. Smart HTTP(S) goes through the
+# `http-client-sexos` back end added in vendor/gix-transport-0.63.0 (plain std sockets,
+# TLS by SexOS's network service on SexOS).
+[dependencies]
+gix = { version = "0.91", default-features = false, features = ["blocking-network-client", "worktree-mutation", "status", "revision", "index", "excludes", "attributes", "credentials", "sha1"] }
+gix-fs = "1.0.0"
+gix-transport = { version = "0.63", default-features = false, features = ["http-client-sexos"] }
+
+[target.'cfg(target_os = "hermit")'.dependencies]
+sex-std = { path = "../../crates/sex-std" }

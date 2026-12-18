@@ -45,11 +45,6 @@ pub(crate) const SURFACE_ID_LIFETIME_INPUT_SAFETY_PROOF_ENABLED: bool =
 pub(crate) const INPUT_NEGATIVE_PROOF_ENABLED: bool =
     option_env!("SEXOS_INPUT_NEGATIVE_PROOF").is_some();
 
-/// Visible focus + topbar regression proof gate.
-/// Default OFF. Exercises focus/zoom/minimize/restore via existing keyboard action
-/// path and emits chrome-size/state diagnostics to prove topbar stays at 28 px.
-pub(crate) const VISIBLE_FOCUS_TOPBAR_PROOF_ENABLED: bool =
-    option_env!("SEXOS_VISIBLE_FOCUS_TOPBAR_PROOF").is_some();
 pub const OP_HID_EVENT: u64 = 0x202;
 pub const OP_SURFACE_UPDATE: u64 = 0xEB;
 
