@@ -16,3 +16,22 @@ memory, one fading, one redrawn by the CPU each frame, SilkBar, cursor),
 reads frames 0/299/599 back and compares every pixel with the reference,
 and measures frames per second waited one by one and pipelined 8 deep.
 Receipts: `[organza]`, `[organza.check]`, `[organza.bench]`.
+
+## Display side (stage 2, first cut)
+
+- `crates/organza/src/defer.rs`: `Deferred<N>` records window-content row runs
+  in row order, hands parts back (`take`) when Display must blend over them on
+  the CPU, and joins the rest into rectangles (`pieces`) for one GPU submission.
+  Host tests: one window = one rect, refusals, split/take, full buffer, cut
+  window coverage exact.
+- `servers/sexdisplay/src/organza_out.rs` (feature `organza-desktop`, off by
+  default): text_run's program-pixel copy is deferred while a body pass runs;
+  decor takes back marked pixels before it blends; `raster_batch` finishes the
+  copies after the body/strip pass, before glass, overlays and the cursor. The
+  GPU link (`link::submit`) stays off until the kernel's three pieces land
+  (frame spans lent to PD53, app pages offered, scene page); then the CPU
+  copies every run, so the feature alone only moves the copies later.
+  `[display.organza] gpu= cpu= runs= refused= taken= link=` every 600 frames.
+- `frame_output::Target::span()` names the held span (0/1) for the GPU service.
+- Host fixtures `tests/display_decor.rs`, `tests/display_frame_pipeline.rs`,
+  `tests/display_surface_groups.rs` carry no-op `organza_out` stubs.

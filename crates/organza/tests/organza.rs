@@ -161,3 +161,84 @@ fn wire_roundtrip_and_checks() {
     page[0] = 0;
     assert!(Page::decode(&page, 1920, 1080, &mut s, &mut it).is_none());
 }
+
+mod deferred {
+    use organza::defer::{Deferred, Piece, Run};
+    use organza::Rect;
+
+    fn run(y: u16, x0: u16, x1: u16, sx: u16, sy: u16) -> Run { Run { y, x0, x1, source: 1, sx, sy } }
+
+    #[test]
+    fn window_rows_become_one_rect() {
+        let mut d = Deferred::<64>::new();
+        for y in 0..10u16 { assert!(d.push(run(100 + y, 50, 250, 0, y))); }
+        let mut out = [Piece::EMPTY; 4];
+        assert_eq!(d.pieces(&mut out), Some(1));
+        assert_eq!(out[0].dst, Rect::new(50, 100, 200, 10));
+        assert_eq!((out[0].sx, out[0].sy), (0, 0));
+    }
+
+    #[test]
+    fn refuses_going_back_up_and_overflow() {
+        let mut d = Deferred::<2>::new();
+        assert!(d.push(run(5, 0, 10, 0, 0)));
+        assert!(!d.push(run(4, 0, 10, 0, 0)));
+        assert!(!d.push(run(6, 3, 3, 0, 0)));
+        assert!(d.push(run(6, 0, 10, 0, 1)));
+        assert!(!d.push(run(7, 0, 10, 0, 2)));
+    }
+
+    #[test]
+    fn take_middle_splits_and_keeps_row_together() {
+        let mut d = Deferred::<8>::new();
+        d.push(run(1, 0, 100, 10, 20));
+        d.push(run(2, 0, 100, 10, 21));
+        d.push(run(2, 200, 300, 0, 0));
+        let mut got = [Run::EMPTY; 4];
+        let mut k = 0;
+        assert_eq!(d.take(2, 40, 60, |r| { got[k] = *r; k += 1; }), 1);
+        assert_eq!(got[0], Run { y: 2, x0: 40, x1: 60, source: 1, sx: 50, sy: 21 });
+        assert_eq!(d.runs(), &[run(1, 0, 100, 10, 20), run(2, 0, 40, 10, 21), run(2, 60, 100, 70, 21), run(2, 200, 300, 0, 0)]);
+        // Row 1 untouched by a take on row 2; whole-run take removes it.
+        assert_eq!(d.take(1, 0, 1000, |_| {}), 1);
+        assert_eq!(d.runs().len(), 3);
+        assert_eq!(d.take(2, 0, 1000, |_| {}), 3);
+        assert!(d.is_empty());
+    }
+
+    #[test]
+    fn take_when_full_hands_back_right_part() {
+        let mut d = Deferred::<1>::new();
+        d.push(run(0, 0, 100, 0, 0));
+        let mut widths = [0usize; 2];
+        let mut k = 0;
+        assert_eq!(d.take(0, 10, 20, |r| { widths[k] = r.width(); k += 1; }), 2);
+        assert_eq!(widths, [10, 80]);
+        assert_eq!(d.runs(), &[run(0, 0, 10, 0, 0)]);
+    }
+
+    #[test]
+    fn cut_window_gives_extra_rects_not_wrong_ones() {
+        // A window whose middle rows are split by a shadow taken back on row 3.
+        let mut d = Deferred::<64>::new();
+        for y in 0..6u16 {
+            d.push(run(y, 0, 100, 0, y));
+            if y == 3 { d.take(3, 30, 40, |_| {}); }
+        }
+        let mut out = [Piece::EMPTY; 8];
+        let n = d.pieces(&mut out).unwrap();
+        // Every remaining pixel covered exactly once, from the right place.
+        let mut cover = [[0u8; 100]; 6];
+        for p in &out[..n] {
+            for y in p.dst.y..p.dst.y + p.dst.h {
+                for x in p.dst.x..p.dst.x + p.dst.w {
+                    cover[y as usize][x as usize] += 1;
+                    assert_eq!(p.sx + (x - p.dst.x), x);
+                    assert_eq!(p.sy + (y - p.dst.y), y);
+                }
+            }
+        }
+        for y in 0..6 { for x in 0..100 { assert_eq!(cover[y][x], u8::from(!(y == 3 && (30..40).contains(&x)))); } }
+        assert!(n <= 5);
+    }
+}

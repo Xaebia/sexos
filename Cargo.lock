@@ -10854,6 +10854,7 @@ name = "sexdisplay"
 version = "0.1.0"
 dependencies = [
  "harness",
+ "organza",
  "sex-font",
  "sex-gpu-amd",
  "sex-gpu-intel",

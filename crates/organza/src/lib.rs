@@ -21,6 +21,7 @@
 #![no_std]
 
 pub mod cpu;
+pub mod defer;
 pub mod push;
 pub mod scene;
 pub mod twod;
