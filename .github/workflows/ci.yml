@@ -472,8 +472,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.scope != 'docs' && needs.changes.outputs.scope != 'mirror'
     runs-on: ubuntu-26.04
-    # 90: an uncached Splicy Studio build alone takes ~18 min.
-    timeout-minutes: 90
+    # 120: a build after a big change (or from an older cache) took 88 min on 12-18
+    # (Splicy Studio 34 min, sexgpu_nv 14 min). The build step stops at 105 so the
+    # master target cache is still saved when it runs out of time.
+    timeout-minutes: 120
     outputs:
       # The jobs that test this image run only when every gate runs.
       full: ${{ needs.changes.outputs.scope == 'full' }}
@@ -488,6 +490,7 @@ jobs:
       with:
         save-cache: "true"
     - name: Build and boot via single entrypoint (mandatory)
+      timeout-minutes: 105
       run: GATE_DIR="$RUNNER_TEMP/sexos-runtime" bash scripts/master_runtime_gate.sh --probe 60 --keep-log
     - name: Pack the image for the gate jobs
       run: |
@@ -501,7 +504,9 @@ jobs:
         compression-level: 0
         retention-days: 2
     - name: Save the cargo target cache for the next runs
-      if: github.ref == 'refs/heads/master'
+      # Also after a failed or timed-out build: what did compile is kept, so the next
+      # master run continues from it instead of starting cold again.
+      if: ${{ always() && github.ref == 'refs/heads/master' }}
       uses: ./.github/actions/save-target
     - name: Preserve the entrypoint gate's evidence
       if: ${{ !cancelled() }}
