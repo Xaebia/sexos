@@ -412,6 +412,45 @@ static mut HEARD: [u8; PERIOD_BYTES] = [0; PERIOD_BYTES];
 const PCM_RING_FRAMES: usize = 16_384;
 static mut PCM_RING: [[i16; 2]; PCM_RING_FRAMES] = [[0; 2]; PCM_RING_FRAMES];
 
+/// Per-stream Q16 gain ramp step (~64 frames = 1.33 ms at 48 kHz for click-free volume/mute changes).
+const ROW_GAIN_RAMP_Q16_STEP: i64 = 65_536 / crate::routing::ROUTE_FADE_FRAMES as i64;
+
+/// Linearly fade `period` (S16LE stereo bytes) in from 0 to unity over `rem` frames.
+fn fade_in_period_bytes(period: &mut [u8; PERIOD_BYTES], rem: &mut u16) {
+    let total = crate::routing::ROUTE_FADE_FRAMES as i32;
+    let total_frames = PERIOD_FRAMES.min(*rem as usize);
+    let done = (total - *rem as i32).max(0);
+    for i in 0..total_frames {
+        let g = (done + i as i32 + 1).min(total);
+        let at = i * FRAME_BYTES;
+        let l = i16::from_le_bytes([period[at], period[at + 1]]) as i32;
+        let r = i16::from_le_bytes([period[at + 2], period[at + 3]]) as i32;
+        let fl = ((l * g) / total) as i16;
+        let fr = ((r * g) / total) as i16;
+        period[at..at + 2].copy_from_slice(&fl.to_le_bytes());
+        period[at + 2..at + 4].copy_from_slice(&fr.to_le_bytes());
+    }
+    *rem = rem.saturating_sub(total_frames as u16);
+}
+
+/// Linearly fade the head of `period` (S16LE stereo bytes) to silence over `ROUTE_FADE_FRAMES`,
+/// zeroing the remainder, so switching off a sink never clicks.
+fn fade_out_period_bytes(period: &mut [u8; PERIOD_BYTES]) {
+    let total = crate::routing::ROUTE_FADE_FRAMES as i32;
+    let n = PERIOD_FRAMES.min(crate::routing::ROUTE_FADE_FRAMES as usize);
+    for i in 0..n {
+        let g = (total - 1 - i as i32).max(0);
+        let at = i * FRAME_BYTES;
+        let l = i16::from_le_bytes([period[at], period[at + 1]]) as i32;
+        let r = i16::from_le_bytes([period[at + 2], period[at + 3]]) as i32;
+        let fl = ((l * g) / total) as i16;
+        let fr = ((r * g) / total) as i16;
+        period[at..at + 2].copy_from_slice(&fl.to_le_bytes());
+        period[at + 2..at + 4].copy_from_slice(&fr.to_le_bytes());
+    }
+    period[n * FRAME_BYTES..].fill(0);
+}
+
 struct Player {
     card: Card,
     started: bool,
@@ -431,6 +470,14 @@ struct Player {
     /// Frames each stream gave each in-flight period, credited to PLAYED when the
     /// card hands that period back.
     took: [[u16; STREAMS]; IN_FLIGHT],
+    /// Smoothed per-stream Q16 gain (`0..=65536`) for click-free volume/mute changes.
+    row_gain_q16: [i64; STREAMS],
+    /// Glitchless output/input routers and switch fade counters.
+    output_router: crate::routing::AudioRouter,
+    input_router: crate::routing::AudioInputRouter,
+    card_fade_in: u16,
+    bt_fade_in: u16,
+    xruns: crate::audio_pipeline::XrunCounter,
     /// The microphone stream runs; `asked` periods are with the device.
     hearing: bool,
     asked: usize,
@@ -528,22 +575,34 @@ impl Player {
             // Its gain in 1/65536: what the program asks, times the person's row
             // volume and master volume.
             let m = settings();
-            let gain = if crate::sound_muted(st.pd) || m.rows_muted[i] { 0 } else {
+            let target_gain = if crate::sound_muted(st.pd) || m.rows_muted[i] { 0 } else {
                 (r.load(ring::VOLUME).min(100) * m.rows[i] as u64 * master as u64 / 10_000) as i64
             };
             let frames = r.frames();
             let read = |f: usize| unsafe { core::ptr::read_volatile(frames.add(((taken + f as u64) % ring::FRAMES) as usize)) };
+            let cur_gain = &mut self.row_gain_q16[i];
             // Frames of the program's taken, and frames of the mix made.
             let (used, made) = if rate == crate::resample::OUT_RATE {
                 for (f, out) in mix.iter_mut().enumerate().take(n) {
+                    if *cur_gain < target_gain {
+                        *cur_gain = (*cur_gain + ROW_GAIN_RAMP_Q16_STEP).min(target_gain);
+                    } else if *cur_gain > target_gain {
+                        *cur_gain = (*cur_gain - ROW_GAIN_RAMP_Q16_STEP).max(target_gain);
+                    }
                     let [l, rr] = read(f);
-                    out[0] += (l as i64 * gain >> 16) as i32;
-                    out[1] += (rr as i64 * gain >> 16) as i32;
+                    out[0] += (l as i64 * *cur_gain >> 16) as i32;
+                    out[1] += (rr as i64 * *cur_gain >> 16) as i32;
                 }
                 (n, n)
             } else {
+                // Smoothly step per-period gain toward target across resampled streams.
+                if *cur_gain < target_gain {
+                    *cur_gain = (*cur_gain + ROW_GAIN_RAMP_Q16_STEP * PERIOD_FRAMES as i64).min(target_gain);
+                } else if *cur_gain > target_gain {
+                    *cur_gain = (*cur_gain - ROW_GAIN_RAMP_Q16_STEP * PERIOD_FRAMES as i64).max(target_gain);
+                }
                 let made = crate::resample::outputs(have, st.frac, step, PERIOD_FRAMES);
-                let (used, frac) = crate::resample::mix_into(&mut mix[..], made, have, st.frac, step, gain, read);
+                let (used, frac) = crate::resample::mix_into(&mut mix[..], made, have, st.frac, step, *cur_gain, read);
                 st.frac = frac;
                 // A closed stream's last frame has no next to blend with: it is done.
                 if made == 0 && r.load(ring::OPEN) == 0 { st.frac = 0; (have, 0) } else { (used, made) }
@@ -604,8 +663,26 @@ impl Player {
         }
         if use_usb != self.mic_usb || use_dsp != self.mic_dsp {
             if self.hearing { self.input_run(false); self.hearing = false; self.asked = 0; }
+            let prev_in = self.input_router.active();
+            let dev = if use_usb {
+                crate::routing::AudioInput::UsbMic
+            } else if kind == mixer::INPUT_HEADSET {
+                crate::routing::AudioInput::HeadsetJack
+            } else {
+                crate::routing::AudioInput::BuiltInMic
+            };
+            let _ = self.input_router.set_connected(dev, true);
+            let _ = self.input_router.pin_input(dev);
+            self.xruns.record_route_switch();
             self.mic_usb = use_usb;
             self.mic_dsp = use_dsp;
+            sex_pdx::serial_record!(
+                "[bell.route.switch] kind=input from={} to={} fade_frames={} switches={}",
+                prev_in.map_or("none", |d| d.name()),
+                dev.name(),
+                crate::routing::ROUTE_FADE_FRAMES,
+                self.xruns.route_switches
+            );
             sex_pdx::serial_record!("[bell.mic.source] input={} usb={} dsp={} vendor={:#06x} product={:#06x}", mixer::input_name(kind),
                 use_usb as u8, use_dsp as u8, usb.and_then(|l| l.mic()).map_or(0, |m| m.0), usb.and_then(|l| l.mic()).map_or(0, |m| m.1));
         }
@@ -642,27 +719,34 @@ impl Player {
             let n = (frames.len() / FRAME_BYTES) as u64;
             let (mic_vol, mic_muted) = { let m = settings(); (m.mic_volume.min(100), m.mic_muted) };
             let silence_mic = mic_muted || mic_vol == 0;
+            let mut cap_frames = [[0i16; 2]; PERIOD_FRAMES];
+            let frame_count = (n as usize).min(PERIOD_FRAMES);
+            for (f, dst) in cap_frames.iter_mut().enumerate().take(frame_count) {
+                *dst = if silence_mic {
+                    [0, 0]
+                } else {
+                    let b = &frames[f * FRAME_BYTES..];
+                    let l = i16::from_le_bytes([b[0], b[1]]);
+                    let right = i16::from_le_bytes([b[2], b[3]]);
+                    if mic_vol == 100 {
+                        [l, right]
+                    } else {
+                        [((l as i32 * mic_vol as i32) / 100) as i16, ((right as i32 * mic_vol as i32) / 100) as i16]
+                    }
+                };
+            }
+            if !silence_mic {
+                self.input_router.apply_fade_in_i16(&mut cap_frames[..frame_count]);
+            }
             for i in 0..STREAMS {
                 if !self.listener(i) { continue; }
                 let r = self.streams[i].unwrap().ring;
                 let at = r.load(ring::HEARD);
                 let slots = r.heard();
-                for f in 0..n as usize {
-                    let pair = if silence_mic {
-                        [0, 0]
-                    } else {
-                        let b = &frames[f * FRAME_BYTES..];
-                        let l = i16::from_le_bytes([b[0], b[1]]);
-                        let right = i16::from_le_bytes([b[2], b[3]]);
-                        if mic_vol == 100 {
-                            [l, right]
-                        } else {
-                            [((l as i32 * mic_vol as i32) / 100) as i16, ((right as i32 * mic_vol as i32) / 100) as i16]
-                        }
-                    };
+                for (f, &pair) in cap_frames[..frame_count].iter().enumerate() {
                     unsafe { core::ptr::write_volatile(slots.add(((at + f as u64) % ring::CAPTURE_FRAMES) as usize), pair) };
                 }
-                r.store(ring::HEARD, at + n);
+                r.store(ring::HEARD, at + frame_count as u64);
             }
             if self.heard == 0 { sex_pdx::serial_record!("[bell.mic.first] frames={}", n); }
             self.heard += n;
@@ -743,14 +827,58 @@ impl Player {
             if !notes && !pcm_used && self.took[slot].iter().all(|&n| n == 0) && self.flying >= MIN_AHEAD { break; }
             let mut period = self.period;
             // A Bluetooth headset is up: the mix goes to Cufflinks, the card plays
-            // silence (and keeps the clock).
+            // silence (and keeps the clock), with click-free 64-frame crossfade ramps
+            // and zero stream drops across output transitions.
             if let Some(bt) = bt_ring() {
                 let on = bt.sink();
-                if on != bt_was_on() {
+                let was_on = bt_was_on();
+                if on != was_on {
                     unsafe { *core::ptr::addr_of_mut!(BT_ON) = on };
+                    self.xruns.record_route_switch();
+                    let _ = self.output_router.set_connected(crate::routing::AudioOutput::BluetoothHeadphones, on);
+                    if on {
+                        self.bt_fade_in = crate::routing::ROUTE_FADE_FRAMES;
+                        fade_out_period_bytes(&mut period);
+                        sex_pdx::serial_record!(
+                            "[bell.route.switch] kind=output from=card to=bluetooth_headphones fade_frames={} switches={}",
+                            crate::routing::ROUTE_FADE_FRAMES,
+                            self.xruns.route_switches
+                        );
+                    } else {
+                        let mut tail = self.period;
+                        fade_out_period_bytes(&mut tail);
+                        bt.push_bytes(&tail);
+                        self.card_fade_in = crate::routing::ROUTE_FADE_FRAMES;
+                        sex_pdx::serial_record!(
+                            "[bell.route.switch] kind=output from=bluetooth_headphones to=card fade_frames={} switches={}",
+                            crate::routing::ROUTE_FADE_FRAMES,
+                            self.xruns.route_switches
+                        );
+                    }
                     sex_pdx::serial_record!("[bell.bt.sink] on={} sinks={} dropped={}", on as u8, bt.sinks(), bt.dropped());
                 }
-                if on { bt.push_bytes(&period); period = [0; PERIOD_BYTES]; }
+                if on {
+                    let mut bt_period = self.period;
+                    if self.bt_fade_in > 0 {
+                        fade_in_period_bytes(&mut bt_period, &mut self.bt_fade_in);
+                    }
+                    let pushed = bt.push_bytes(&bt_period);
+                    if pushed < PERIOD_FRAMES {
+                        self.xruns.overruns = self.xruns.overruns.saturating_add((PERIOD_FRAMES - pushed) as u64);
+                        sex_pdx::serial_record!(
+                            "[bell.audio.xrun] overruns={} underruns={} glitches={}",
+                            self.xruns.overruns,
+                            self.xruns.underruns,
+                            self.xruns.glitches
+                        );
+                    }
+                    // On the transition tick `period` carries the 64-frame fade-out tail; thereafter silence.
+                    if was_on { period = [0; PERIOD_BYTES]; }
+                } else if self.card_fade_in > 0 {
+                    fade_in_period_bytes(&mut period, &mut self.card_fade_in);
+                }
+            } else if self.card_fade_in > 0 {
+                fade_in_period_bytes(&mut period, &mut self.card_fade_in);
             }
             match self.card.submit(&period) {
                 Ok(token) => { self.tokens[(self.first + self.flying) % IN_FLIGHT] = token; self.flying += 1; }
@@ -810,9 +938,15 @@ pub fn init() {
 }
 
 fn player_with(card: Card) -> Player {
+    let mut output_router = crate::routing::AudioRouter::new();
+    let _ = output_router.set_connected(crate::routing::AudioOutput::InternalSpeakers, true);
+    let _ = output_router.take_fade_flag();
     Player { card, started: false, notes: [Note { hz: 0, frames: 0, volume: 0 }; NOTES],
         head: 0, len: 0, done: 0, phase: 0, pcm_head: 0, pcm_len: 0, tokens: [0; IN_FLIGHT], first: 0, flying: 0,
-        period: [0; PERIOD_BYTES], played: 0, streams: [None; STREAMS], took: [[0; STREAMS]; IN_FLIGHT], hearing: false, asked: 0, heard: 0, mic_usb: false, mic_dsp: false, inputs: mixer::inputs(0, 0, 0) }
+        period: [0; PERIOD_BYTES], played: 0, streams: [None; STREAMS], took: [[0; STREAMS]; IN_FLIGHT],
+        row_gain_q16: [65_536; STREAMS], output_router, input_router: crate::routing::AudioInputRouter::new(),
+        card_fade_in: 0, bt_fade_in: 0, xruns: crate::audio_pipeline::XrunCounter::new(),
+        hearing: false, asked: 0, heard: 0, mic_usb: false, mic_dsp: false, inputs: mixer::inputs(0, 0, 0) }
 }
 
 fn open() -> Result<Player, &'static str> {
@@ -1109,6 +1243,14 @@ fn usb_check() {
                     if !matches!(old, Card::Usb { .. }) { *parked = Some((old, p.started)); }
                     // Periods still with the old card play out there; counting starts again.
                     p.forget_flying(); p.started = false;
+                    p.card_fade_in = crate::routing::ROUTE_FADE_FRAMES;
+                    let _ = p.output_router.set_connected(crate::routing::AudioOutput::UsbDac, true);
+                    p.xruns.record_route_switch();
+                    sex_pdx::serial_record!(
+                        "[bell.route.switch] kind=output from=card to=usb_dac fade_frames={} switches={}",
+                        crate::routing::ROUTE_FADE_FRAMES,
+                        p.xruns.route_switches
+                    );
                 }
             }
             sex_pdx::serial_record!("[bell.usb.card] vendor={:#06x} product={:#06x} uac={} generation={} parked={}",
@@ -1121,6 +1263,14 @@ fn usb_check() {
             sex_pdx::serial_record!("[bell.usb.gone] generation={} back={}", *seen, back.as_ref().map_or("none", |(c, _)| c.name()));
             if let Some((card, started)) = back { p.card = card; p.started = started; }
             p.forget_flying();
+            p.card_fade_in = crate::routing::ROUTE_FADE_FRAMES;
+            let _ = p.output_router.set_connected(crate::routing::AudioOutput::UsbDac, false);
+            p.xruns.record_route_switch();
+            sex_pdx::serial_record!(
+                "[bell.route.switch] kind=output from=usb_dac to=card fade_frames={} switches={}",
+                crate::routing::ROUTE_FADE_FRAMES,
+                p.xruns.route_switches
+            );
             *seen = 0;
         }
         _ => {}
@@ -1194,6 +1344,7 @@ pub fn stream(caller: u32) -> bool {
     if !st.active {
         st.active = true;
         st.start = sex_pdx::get_ticks().max(1);
+        p.row_gain_q16[k] = 0;
         played()[k] = caller;
         *last_played() = Some(k);
         sex_pdx::serial_record!("[bell.sound.stream.open] row={} caller={} written={} taken={}",
@@ -1376,6 +1527,14 @@ pub fn mixer_request(action: u64, a: u64, b: u64, write: bool) -> u64 {
             let (ok, moved) = p.card.select(a);
             if !ok { return mixer::REFUSED; }
             if moved { p.forget_flying(); }
+            p.card_fade_in = crate::routing::ROUTE_FADE_FRAMES;
+            p.xruns.record_route_switch();
+            sex_pdx::serial_record!(
+                "[bell.route.switch] kind=output mask={:#x} fade_frames={} switches={}",
+                a,
+                crate::routing::ROUTE_FADE_FRAMES,
+                p.xruns.route_switches
+            );
             sex_pdx::serial_record!("[bell.outputs] on={:#x}", a);
             p.card.outputs()
         }

@@ -1,21 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Headphones (W3): Bell's mix, from the `sex_pdx::bt_audio` region, to the headset's
-//! A2DP stream.
+//! Headphones (W3 / Megawave 6 P3): Bell's mix, from the `sex_pdx::bt_audio` region,
+//! through `sex_bt::a2dp::A2dpSoakRing` to the headset's A2DP stream.
 //!
-//! - When a stream is ready (`Note::AudioReady`) Cufflinks turns the region's sink on,
-//!   and Bell sends its mix there instead of to the speakers; when the stream or the
-//!   link goes, the sink goes off and the speakers come back.
-//! - Pacing: the headset plays at its own 48 kHz and has a small buffer, while Bell
-//!   renders ahead of its card. Cufflinks sends no more than real time allows by its
-//!   own clock (the kernel's 1 ms tick) plus a short lead, and drops the oldest frames
-//!   when Bell is more than `MAX_BACKLOG` ahead, so latency stays bounded.
+//! - When a stream is ready (`Note::AudioReady` / `Note::AudioReadyAac`) Cufflinks turns
+//!   the region's sink on, and Bell sends its mix there instead of to the speakers; when
+//!   the stream or the link goes, the sink goes off and the speakers come back.
+//! - Soak ring & pacing: `A2dpSoakRing` absorbs clock jitter between Bell and the
+//!   Bluetooth controller, trims excess oldest frames smoothly if Bell runs past the high
+//!   watermark, retains any unaccepted tail when `Host::play` hits `MEDIA_WINDOW`, and
+//!   emits a click-free fade-out concealment tail + fade-in recovery on underrun.
 //! - With nothing to play for `IDLE_SUSPEND` the stream is suspended (the headset may
 //!   sleep its radio); sound in the region starts it again.
 //! - A short chime plays when a headset's stream first starts: the receipt that the
-//!   whole path (SBC, AVDTP, the radio) works, even before any program plays sound.
+//!   whole path (SBC/AAC, AVDTP, the radio) works, even before any program plays sound.
 
 use alloc::vec::Vec;
-use sex_bt::avdtp::State;
+use sex_bt::a2dp::A2dpSoakRing;
+use sex_bt::aac;
+use sex_bt::avdtp::{MediaCodec, State};
 use sex_bt::host::Host;
 use sex_pdx::bt_audio::{self, Shared};
 use sex_pdx::memory_region::{QUERY_VIEW, READ, WRITE};
@@ -25,10 +27,12 @@ use sex_pdx::serial_record as log;
 const LEAD: u64 = 4_800;
 /// Frames per millisecond.
 const PER_MS: u64 = bt_audio::RATE as u64 / 1000;
-/// Bell may be this far ahead of the headset before the oldest frames are dropped.
+/// Bell may be this far ahead of the headset before the oldest frames are trimmed.
 const MAX_BACKLOG: u32 = 36_000;
 /// Silence long enough to suspend the stream, in ms.
 const IDLE_SUSPEND: u64 = 3_000;
+/// Interval between periodic soak telemetry lines while streaming, in ms (60 s).
+const SOAK_REPORT_MS: u64 = 60_000;
 /// Frames looked at per pass.
 const CHUNK: usize = 2_048;
 
@@ -39,8 +43,11 @@ pub struct Audio {
     t0: u64,
     sent: u64,
     last_sound: u64,
+    last_report: u64,
     chime: Vec<[i16; 2]>,
     chimed: bool,
+    soak: A2dpSoakRing,
+    pending: Vec<[i16; 2]>,
     buf: Vec<[i16; 2]>,
     pub total: u64,
     pub dropped: u64,
@@ -70,6 +77,21 @@ fn chime() -> Vec<[i16; 2]> {
     out
 }
 
+fn codec_name(h: &Host, handle: u16) -> &'static str {
+    match h.audio_codec(handle) {
+        Some(MediaCodec::Aac(_)) => "aac",
+        _ => "sbc",
+    }
+}
+
+fn codec_quantum(h: &Host, handle: u16) -> usize {
+    match h.audio_codec(handle) {
+        Some(MediaCodec::Aac(_)) => aac::SAMPLES_PER_FRAME,
+        Some(MediaCodec::Sbc(c)) => c.samples(),
+        None => 128,
+    }
+}
+
 impl Audio {
     /// The region BOOT shares with Bell, checked (Bell's peer view, our length).
     fn region() -> Option<Shared> {
@@ -84,7 +106,21 @@ impl Audio {
     pub fn new() -> Audio {
         let ring = Self::region();
         if let Some(r) = ring { r.set_sink(false); r.set_headset_volume(false); }
-        Audio { ring, handle: None, t0: 0, sent: 0, last_sound: 0, chime: Vec::new(), chimed: false, buf: alloc::vec![[0; 2]; CHUNK], total: 0, dropped: 0 }
+        Audio {
+            ring,
+            handle: None,
+            t0: 0,
+            sent: 0,
+            last_sound: 0,
+            last_report: 0,
+            chime: Vec::new(),
+            chimed: false,
+            soak: A2dpSoakRing::default_48k(),
+            pending: Vec::new(),
+            buf: alloc::vec![[0; 2]; CHUNK],
+            total: 0,
+            dropped: 0,
+        }
     }
 
     pub fn handle(&self) -> Option<u16> { self.handle }
@@ -107,7 +143,11 @@ impl Audio {
         if self.handle.is_some_and(|h| h != handle) { return; }
         self.handle = Some(handle);
         self.t0 = 0;
+        self.sent = 0;
+        self.last_report = 0;
         self.chimed = false;
+        self.soak.reset();
+        self.pending.clear();
         if let Some(r) = self.ring { r.set_sink(true); }
     }
     /// It streams: the first time, queue the chime.
@@ -117,21 +157,59 @@ impl Audio {
     /// The stream or its link is gone.
     pub fn gone(&mut self, handle: u16) {
         if self.handle != Some(handle) { return; }
+        let st = self.soak.stats();
         self.handle = None;
         self.chime.clear();
+        self.pending.clear();
+        self.soak.reset();
         if let Some(r) = self.ring { r.set_sink(false); }
-        log!("[cufflinks.audio.stopped] handle={:#06x} frames={} dropped={}", handle, self.total, self.dropped);
+        log!(
+            "[cufflinks.audio.stopped] handle={:#06x} frames={} dropped={} underruns={} concealed={} recoveries={} trims={}",
+            handle,
+            self.total,
+            self.dropped + st.dropped_frames,
+            st.underrun_events,
+            st.concealed_frames,
+            st.recovery_events,
+            st.backlog_trims
+        );
+    }
+
+    /// Drain Bell's shared ring into the local soak ring (bounded per pass).
+    fn ingest_from_bell(&mut self) {
+        let Some(r) = self.ring else { return };
+        let q = r.queued();
+        if q > MAX_BACKLOG {
+            let skip = (q - MAX_BACKLOG / 2) as usize;
+            r.consume(skip);
+            self.dropped += skip as u64;
+        }
+        let room = self.soak.capacity().saturating_sub(self.soak.queued());
+        if room == 0 { return; }
+        let want = room.min(CHUNK).min(r.queued() as usize);
+        if want == 0 { return; }
+        let n = r.peek(&mut self.buf[..want]);
+        if n > 0 {
+            self.soak.push(&self.buf[..n]);
+            r.consume(n);
+        }
     }
 
     /// Send what the pace allows. True when something moved.
     pub fn pump(&mut self, h: &mut Host, now: u64) -> bool {
         let Some(handle) = self.handle else { return false };
-        let ring = self.ring;
-        let waiting = ring.map(|r| r.queued()).unwrap_or(0) as usize + self.chime.len();
+        let quantum = codec_quantum(h, handle);
         let state = h.audio_state(handle);
-        if waiting < 128 {
+        if state == Some(State::Streaming) {
+            self.ingest_from_bell();
+        }
+        let ring_waiting = self.ring.map(|r| r.queued()).unwrap_or(0) as usize;
+        let waiting = ring_waiting + self.soak.queued() + self.pending.len() + self.chime.len();
+        if waiting < quantum {
             if state == Some(State::Streaming) && now.saturating_sub(self.last_sound) > IDLE_SUSPEND {
                 log!("[cufflinks.audio.idle] handle={:#06x} suspend=1", handle);
+                self.soak.reset();
+                self.pending.clear();
                 h.suspend_audio(handle);
                 return true;
             }
@@ -140,17 +218,18 @@ impl Audio {
         self.last_sound = now;
         match state {
             Some(State::Streaming) => {}
-            Some(State::Open) => { h.resume_audio(handle); self.t0 = 0; return true; }
+            Some(State::Open) => {
+                self.soak.reset();
+                self.pending.clear();
+                h.resume_audio(handle);
+                self.t0 = 0;
+                return true;
+            }
             _ => return false,
-        }
-        // Bell far ahead (its card's clock runs faster than the headset's): drop the oldest.
-        if let Some(r) = ring {
-            let q = r.queued();
-            if q > MAX_BACKLOG { r.consume((q - MAX_BACKLOG / 2) as usize); self.dropped += (q - MAX_BACKLOG / 2) as u64; }
         }
         // Start the clock on a new or resumed stream; after an underrun, send at most the
         // lead again rather than everything the gap would allow.
-        if self.t0 == 0 || self.t0 > now { self.t0 = now; self.sent = 0; }
+        if self.t0 == 0 || self.t0 > now { self.t0 = now; self.sent = 0; self.last_report = now; }
         let allowed = (now - self.t0) * PER_MS + LEAD;
         if allowed > self.sent + 2 * LEAD { self.sent = allowed - LEAD; }
         if allowed <= self.sent { return false; }
@@ -160,18 +239,47 @@ impl Audio {
             let n = want.min(self.chime.len());
             let used = h.play(handle, &self.chime[..n]);
             self.chime.drain(..used);
-            // A chime shorter than one SBC frame at its end: drop it.
-            if self.chime.len() < 128 { self.chime.clear(); }
+            // A chime shorter than one frame at its end: drop it.
+            if self.chime.len() < quantum { self.chime.clear(); }
             self.sent += used as u64;
             return used > 0;
         }
-        if let Some(r) = ring {
-            let n = r.peek(&mut self.buf[..want]);
-            let used = h.play(handle, &self.buf[..n]);
-            r.consume(used);
+        if !self.pending.is_empty() {
+            let n = want.min(self.pending.len());
+            let used = h.play(handle, &self.pending[..n]);
+            self.pending.drain(..used);
             self.sent += used as u64;
             self.total += used as u64;
             moved = used > 0;
+        }
+        if self.pending.is_empty() && allowed > self.sent {
+            let rem = ((allowed - self.sent) as usize).min(CHUNK);
+            let got = self.soak.pop_quantum(&mut self.buf[..rem], quantum);
+            if got > 0 {
+                let used = h.play(handle, &self.buf[..got]);
+                if used < got {
+                    self.pending.extend_from_slice(&self.buf[used..got]);
+                }
+                self.sent += used as u64;
+                self.total += used as u64;
+                moved = used > 0;
+            }
+        }
+        if now.saturating_sub(self.last_report) >= SOAK_REPORT_MS {
+            let st = self.soak.stats();
+            self.last_report = now;
+            log!(
+                "[cufflinks.audio.soak] handle={:#06x} codec={} frames={} dropouts={} underruns={} concealed={} recoveries={} trims={} queued={}",
+                handle,
+                codec_name(h, handle),
+                self.total,
+                self.dropped + st.dropped_frames,
+                st.underrun_events,
+                st.concealed_frames,
+                st.recovery_events,
+                st.backlog_trims,
+                self.soak.queued()
+            );
         }
         moved
     }

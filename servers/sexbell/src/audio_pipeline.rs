@@ -58,7 +58,10 @@ pub use compressor_bus::{
 #[allow(unused_imports)]
 pub use convolver::{FirConvolver, IrNormalization};
 #[allow(unused_imports)]
-pub use routing::{AudioOutput, AudioRouter, RouteChange, RouteError, ROUTE_FADE_FRAMES};
+pub use routing::{
+    AudioInput, AudioInputRouter, AudioOutput, AudioRouter, InputRouteChange, RouteChange,
+    RouteError, ROUTE_FADE_FRAMES,
+};
 
 /// Unity gain in Q15 fixed-point (`1 << 15 = 32768`).
 pub const Q15_ONE: i32 = 32_768;
@@ -75,6 +78,136 @@ pub const DEFAULT_RING_FRAMES: usize = 1024;
 pub const DEFAULT_IR_TAPS: usize = 128;
 /// Default internal DSP processing block size (64 frames ≈ 1.33 ms at 48 kHz).
 pub const DEFAULT_BLOCK_FRAMES: usize = 64;
+/// Low-latency studio quantum (64 frames ≈ 1.33 ms at 48 kHz).
+pub const LOW_LATENCY_FRAMES: usize = 64;
+/// Standard desktop quantum (512 frames ≈ 10.67 ms at 48 kHz).
+pub const STANDARD_FRAMES: usize = 512;
+/// Maximum permitted inter-sample step jump before a block is counted as a glitch
+/// when not inside an intentional step transient test.
+pub const GLITCH_STEP_THRESHOLD: i32 = 24_576;
+
+/// Buffer latency mode negotiated for studio apps such as Moan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BufferMode {
+    Standard,
+    LowLatency64,
+}
+
+/// Errors returned by [`validate_low_latency_request`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LowLatencyError {
+    /// Caller PD is zero or does not match the authorized studio domain.
+    UnauthorizedCaller,
+    /// Requested block size is not supported (must be `64` or a power-of-two in `64..=2048`).
+    InvalidBlockFrames,
+}
+
+/// Pure caller-authorization and boundary check for requesting low-latency 64-frame mode.
+///
+/// Only a nonzero caller PD matching the explicitly authorized foreground studio PD
+/// (no wildcard access) may switch Bell's mixing cadence into 64-frame low-latency mode.
+pub const fn validate_low_latency_request(
+    caller_pd: u32,
+    frames: usize,
+    authorized_pd: Option<u32>,
+) -> Result<BufferMode, LowLatencyError> {
+    if caller_pd == 0 {
+        return Err(LowLatencyError::UnauthorizedCaller);
+    }
+    match authorized_pd {
+        Some(allowed) if allowed == caller_pd => {}
+        _ => return Err(LowLatencyError::UnauthorizedCaller),
+    }
+    if frames == LOW_LATENCY_FRAMES {
+        return Ok(BufferMode::LowLatency64);
+    }
+    if frames >= LOW_LATENCY_FRAMES && frames <= 2048 && (frames & (frames - 1)) == 0 {
+        return Ok(BufferMode::Standard);
+    }
+    Err(LowLatencyError::InvalidBlockFrames)
+}
+
+/// Cumulative xrun, glitch, and route-switch counter for deterministic low-latency proofs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct XrunCounter {
+    pub blocks_processed: u64,
+    pub clean_blocks: u64,
+    pub overruns: u64,
+    pub underruns: u64,
+    pub glitches: u64,
+    pub route_switches: u64,
+    pub max_step_delta: i32,
+    prev_tail: [i16; 2],
+    has_prev: bool,
+}
+
+impl XrunCounter {
+    pub const fn new() -> Self {
+        Self {
+            blocks_processed: 0,
+            clean_blocks: 0,
+            overruns: 0,
+            underruns: 0,
+            glitches: 0,
+            route_switches: 0,
+            max_step_delta: 0,
+            prev_tail: [0, 0],
+            has_prev: false,
+        }
+    }
+
+    pub fn record_block(&mut self, frames: &[[i16; 2]], new_overruns: u64, new_underruns: u64) {
+        self.blocks_processed = self.blocks_processed.saturating_add(1);
+        self.overruns = self.overruns.saturating_add(new_overruns);
+        self.underruns = self.underruns.saturating_add(new_underruns);
+        let mut blk_glitch = false;
+        let mut prev = self.prev_tail;
+        let mut check_prev = self.has_prev;
+        for &f in frames {
+            if check_prev {
+                let dl = (f[0] as i32 - prev[0] as i32).abs();
+                let dr = (f[1] as i32 - prev[1] as i32).abs();
+                let d = if dl > dr { dl } else { dr };
+                if d > self.max_step_delta {
+                    self.max_step_delta = d;
+                }
+                if d > GLITCH_STEP_THRESHOLD {
+                    blk_glitch = true;
+                }
+            }
+            prev = f;
+            check_prev = true;
+        }
+        if let Some(&last) = frames.last() {
+            self.prev_tail = last;
+            self.has_prev = true;
+        }
+        if blk_glitch {
+            self.glitches = self.glitches.saturating_add(1);
+        }
+        if new_overruns == 0 && new_underruns == 0 && !blk_glitch {
+            self.clean_blocks = self.clean_blocks.saturating_add(1);
+        }
+    }
+
+    pub fn record_route_switch(&mut self) {
+        self.route_switches = self.route_switches.saturating_add(1);
+    }
+
+    #[inline]
+    pub const fn is_glitch_free(&self) -> bool {
+        self.overruns == 0 && self.underruns == 0 && self.glitches == 0
+    }
+}
+
+/// Per-block result returned by [`SexBellPipeline::process_low_latency_64`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LowLatencyBlockReport {
+    pub frames: usize,
+    pub new_overruns: u64,
+    pub new_underruns: u64,
+    pub xruns: XrunCounter,
+}
 
 /// Number of samples over which per-stream gain/mute changes ramp linearly.
 pub const STREAM_GAIN_RAMP_SAMPLES: i32 = 64;
@@ -678,6 +811,9 @@ pub struct SexBellPipeline<
     peak_r: u16,
     rms_l: u16,
     rms_r: u16,
+    xruns: XrunCounter,
+    last_overruns: u64,
+    last_underruns: u64,
 }
 
 impl<const STREAMS: usize, const RING_FRAMES: usize, const IR_TAPS: usize, const BLOCK: usize>
@@ -702,6 +838,9 @@ impl<const STREAMS: usize, const RING_FRAMES: usize, const IR_TAPS: usize, const
             peak_r: 0,
             rms_l: 0,
             rms_r: 0,
+            xruns: XrunCounter::new(),
+            last_overruns: 0,
+            last_underruns: 0,
         }
     }
 
@@ -799,6 +938,38 @@ impl<const STREAMS: usize, const RING_FRAMES: usize, const IR_TAPS: usize, const
     #[inline]
     pub fn sink_mut(&mut self) -> &mut OutputSinkState {
         &mut self.sink
+    }
+
+    /// Execute one deterministic 64-frame low-latency DSP pass (~1.33 ms at 48 kHz),
+    /// returning per-block xrun and glitch discontinuity telemetry.
+    pub fn process_low_latency_64(
+        &mut self,
+        out: &mut [[i16; 2]; LOW_LATENCY_FRAMES],
+    ) -> LowLatencyBlockReport {
+        self.process_frames(out);
+        let mut cur_over = 0u64;
+        let mut cur_under = 0u64;
+        for s in &self.streams {
+            cur_over = cur_over.saturating_add(s.overruns() as u64);
+            cur_under = cur_under.saturating_add(s.underruns() as u64);
+        }
+        let new_overruns = cur_over.saturating_sub(self.last_overruns);
+        let new_underruns = cur_under.saturating_sub(self.last_underruns);
+        self.last_overruns = cur_over;
+        self.last_underruns = cur_under;
+        self.xruns.record_block(out, new_overruns, new_underruns);
+        LowLatencyBlockReport {
+            frames: LOW_LATENCY_FRAMES,
+            new_overruns,
+            new_underruns,
+            xruns: self.xruns,
+        }
+    }
+
+    /// Snapshot cumulative xrun/glitch counter.
+    #[inline]
+    pub const fn xruns(&self) -> XrunCounter {
+        self.xruns
     }
 
     /// Process `out.len()` stereo output frames through the full pipeline:
@@ -1345,5 +1516,79 @@ mod tests {
         assert_eq!(out[9], [1_234, -5_678]);
         // Frame 10 starts fading smoothly rather than hard-dropping to 0 immediately.
         assert!(out[10][0] > 0 && out[10][0] < 1_234);
+    }
+
+    #[test]
+    fn low_latency_auth_and_boundary_checks() {
+        assert_eq!(
+            validate_low_latency_request(0, 64, Some(0)),
+            Err(LowLatencyError::UnauthorizedCaller)
+        );
+        assert_eq!(
+            validate_low_latency_request(12, 64, None),
+            Err(LowLatencyError::UnauthorizedCaller)
+        );
+        assert_eq!(
+            validate_low_latency_request(12, 64, Some(13)),
+            Err(LowLatencyError::UnauthorizedCaller)
+        );
+        assert_eq!(
+            validate_low_latency_request(12, 32, Some(12)),
+            Err(LowLatencyError::InvalidBlockFrames)
+        );
+        assert_eq!(
+            validate_low_latency_request(12, 96, Some(12)),
+            Err(LowLatencyError::InvalidBlockFrames)
+        );
+        assert_eq!(
+            validate_low_latency_request(12, 4096, Some(12)),
+            Err(LowLatencyError::InvalidBlockFrames)
+        );
+        assert_eq!(
+            validate_low_latency_request(12, 64, Some(12)),
+            Ok(BufferMode::LowLatency64)
+        );
+        assert_eq!(
+            validate_low_latency_request(12, 512, Some(12)),
+            Ok(BufferMode::Standard)
+        );
+    }
+
+    #[test]
+    fn low_latency_64_frame_deterministic_pass_and_glitch_detection() {
+        let mut pipe = SexBellPipeline::<2, 256, 32, 64>::new();
+        let mut cfg = pipe.compressor().config();
+        cfg.bypass = true;
+        pipe.compressor_mut().set_config(cfg);
+
+        let s0 = pipe.open_stream(StreamPriority::Media, Q15_ONE as u16).unwrap();
+        let mut out = [[0i16; 2]; LOW_LATENCY_FRAMES];
+        let mut phase = 0i32;
+
+        // 200 consecutive 64-frame blocks (12,800 frames = ~267 ms) with smooth triangle wave:
+        // zero overruns, zero underruns, zero glitches.
+        for _ in 0..200 {
+            let mut src = [[0i16; 2]; LOW_LATENCY_FRAMES];
+            for frame in &mut src {
+                let sample = ((phase % 64) - 32) * 200;
+                *frame = [sample as i16, -sample as i16];
+                phase += 1;
+            }
+            assert_eq!(pipe.stream_mut(s0).unwrap().push_frames(&src), LOW_LATENCY_FRAMES);
+            let rep = pipe.process_low_latency_64(&mut out);
+            assert_eq!(rep.frames, 64);
+            assert_eq!(rep.new_overruns, 0);
+            assert_eq!(rep.new_underruns, 0);
+            assert!(rep.xruns.is_glitch_free(), "unexpected xrun: {:?}", rep.xruns);
+        }
+        assert_eq!(pipe.xruns().blocks_processed, 200);
+        assert_eq!(pipe.xruns().clean_blocks, 200);
+
+        // Inject a harsh full-scale polarity flip -> glitch counter increments.
+        let mut bad = [[30_000i16, -30_000i16]; LOW_LATENCY_FRAMES];
+        bad[32] = [-30_000, 30_000];
+        pipe.stream_mut(s0).unwrap().push_frames(&bad);
+        let rep = pipe.process_low_latency_64(&mut out);
+        assert_eq!(rep.xruns.glitches, 1);
     }
 }

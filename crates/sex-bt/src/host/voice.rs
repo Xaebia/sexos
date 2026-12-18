@@ -21,6 +21,7 @@
 
 use super::*;
 use crate::hfp::{self, Ag};
+use crate::msbc::{self, H2StreamDecoder, MsbcEncoder};
 use crate::rfcomm::{self, Session};
 
 pub mod code {
@@ -36,12 +37,25 @@ pub const SCO: u8 = 0x03;
 pub const VOICE_SETTING_CVSD: u16 = 0x0060;
 /// Voice Setting: transparent air mode (mSBC wide-band speech frames).
 pub const VOICE_SETTING_MSBC: u16 = 0x0003;
-/// Microphone samples kept for the reader: one second at 8 kHz.
+/// Microphone samples kept for the reader: one second at 8 kHz (CVSD).
 pub const MIC_BUFFER: usize = 8000;
-/// Speaker data per SCO packet (24 samples, 3 ms), as USB alternate setting 2 frames it.
+/// Microphone samples kept for the reader in wideband mode: one second at 16 kHz (mSBC).
+pub const MSBC_MIC_BUFFER: usize = 16_000;
+/// Speaker data per CVSD SCO packet (24 samples, 3 ms), as USB alternate setting 2 frames it.
 pub const SCO_PAYLOAD: usize = 48;
-/// SCO packets queued for the controller at most (60 ms).
+/// SCO packets queued for the controller at most (60 ms CVSD / 150 ms mSBC).
 pub const SCO_QUEUE: usize = 20;
+
+/// Per-link HFP voice codec & packet-loss concealment telemetry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoiceStats {
+    pub codec: u8,
+    pub sample_rate_hz: u32,
+    pub tx_frames: u64,
+    pub rx_frames: u64,
+    pub plc_concealed: u64,
+    pub h2_resyncs: u64,
+}
 /// Reason for ending the audio link: remote user terminated... from our side, 0x13.
 const USER_ENDED: u8 = 0x13;
 
@@ -74,6 +88,9 @@ pub(super) struct Voice {
     /// Setup Synchronous Connection sent: which of `SETTINGS` / `MSBC_SETTINGS`.
     pub(super) attempt: Option<usize>,
     mic: VecDeque<i16>,
+    msbc_enc: MsbcEncoder,
+    msbc_dec: H2StreamDecoder,
+    tx_frames: u64,
 }
 
 impl Voice {
@@ -91,6 +108,9 @@ impl Voice {
             sco: None,
             attempt: None,
             mic: VecDeque::new(),
+            msbc_enc: MsbcEncoder::new(),
+            msbc_dec: H2StreamDecoder::new(),
+            tx_frames: 0,
         }
     }
 }
@@ -316,6 +336,24 @@ impl Host {
         v.ag.connected().then_some(v.codec)
     }
 
+    /// Sample rate (Hz) of the negotiated HFP voice path (`16000` for mSBC, `8000` for CVSD).
+    pub fn voice_sample_rate(&self, handle: u16) -> Option<u32> {
+        self.voice_codec(handle).map(|c| if c == hfp::MSBC { msbc::SAMPLE_RATE } else { 8_000 })
+    }
+
+    /// HFP voice codec and H2/PLC telemetry for `handle`, if a voice state exists.
+    pub fn voice_stats(&self, handle: u16) -> Option<VoiceStats> {
+        let v = self.conns.iter().find(|c| c.handle == handle)?.voice.as_ref()?;
+        Some(VoiceStats {
+            codec: v.codec,
+            sample_rate_hz: if v.codec == hfp::MSBC { msbc::SAMPLE_RATE } else { 8_000 },
+            tx_frames: v.tx_frames,
+            rx_frames: v.msbc_dec.rx_frames,
+            plc_concealed: v.msbc_dec.plc_concealed,
+            h2_resyncs: v.msbc_dec.h2_resyncs,
+        })
+    }
+
     /// The desktop starts listening to the headset's microphone. With the Service Level
     /// Connection not up yet, it opens as soon as it is.
     pub fn start_voice(&mut self, handle: u16) {
@@ -364,13 +402,35 @@ impl Host {
         n
     }
 
-    /// Audio for the headset's speaker (8 kHz mono), in whole SCO packets: the samples
-    /// taken (a multiple of 24; the rest waits for the next call).
+    /// Audio for the headset's speaker (8 kHz mono CVSD in 24-sample packets, or 16 kHz
+    /// mono mSBC in 120-sample H2-framed 60-byte transparent SCO packets). Returns the
+    /// number of input samples consumed (remainder waits for the next call).
     pub fn speak(&mut self, handle: u16, pcm: &[i16]) -> usize {
         let Some(sco) = self.voice_link(handle) else { return 0 };
         if !self.secure(handle) { return 0; }
-        let per = SCO_PAYLOAD / 2;
+        let msbc = self.conn(handle).and_then(|c| c.voice.as_ref()).is_some_and(|v| v.codec == hfp::MSBC);
         let mut taken = 0;
+        if msbc {
+            for chunk in pcm.chunks_exact(msbc::FRAME_SAMPLES) {
+                if self.sco_out.len() >= SCO_QUEUE { break; }
+                let arr: &[i16; msbc::FRAME_SAMPLES] = chunk.try_into().unwrap();
+                let pkt = {
+                    let Some(v) = self.conn(handle).and_then(|c| c.voice.as_mut()) else { break };
+                    let pkt = v.msbc_enc.encode_packet(arr);
+                    v.tx_frames = v.tx_frames.saturating_add(1);
+                    pkt
+                };
+                let mut p = Vec::with_capacity(4 + msbc::PACKET_BYTES);
+                p.push(SCO);
+                p.extend_from_slice(&(sco & 0xFFF).to_le_bytes());
+                p.push(msbc::PACKET_BYTES as u8);
+                p.extend_from_slice(&pkt);
+                self.sco_out.push_back(p);
+                taken += msbc::FRAME_SAMPLES;
+            }
+            return taken;
+        }
+        let per = SCO_PAYLOAD / 2;
         for chunk in pcm.chunks_exact(per) {
             if self.sco_out.len() >= SCO_QUEUE { break; }
             let mut p = Vec::with_capacity(4 + SCO_PAYLOAD);
@@ -380,6 +440,9 @@ impl Host {
             for s in chunk { p.extend_from_slice(&s.to_le_bytes()); }
             self.sco_out.push_back(p);
             taken += per;
+            if let Some(v) = self.conn(handle).and_then(|c| c.voice.as_mut()) {
+                v.tx_frames = v.tx_frames.saturating_add(1);
+            }
         }
         taken
     }
@@ -411,6 +474,16 @@ impl Host {
         let Some(v) = self.conns.iter_mut().filter_map(|c| c.voice.as_mut()).find(|v| v.sco == Some(sco)) else { return };
         if !v.wanted { return; }
         let data = &p[4..];
+        if v.codec == hfp::MSBC {
+            let mic = &mut v.mic;
+            v.msbc_dec.push(data, status == 2, |frame| {
+                for &s in frame {
+                    if mic.len() >= MSBC_MIC_BUFFER { mic.pop_front(); }
+                    mic.push_back(s);
+                }
+            });
+            return;
+        }
         for b in data.chunks_exact(2) {
             // Status 2: the controller received nothing for this packet.
             let s = if status == 2 { 0 } else { i16::from_le_bytes([b[0], b[1]]) };
@@ -450,6 +523,9 @@ impl Host {
         if !v.wanted { self.disconnect_sco(sco); return; }
         v.sco = Some(sco);
         v.mic.clear();
+        v.msbc_enc.reset();
+        v.msbc_dec.reset();
+        v.tx_frames = 0;
         self.notes.push_back(Note::VoiceOpen { handle, sco, air_mode: air });
     }
 
