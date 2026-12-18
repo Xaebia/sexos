@@ -302,3 +302,265 @@ fn rollback_moves() {
     assert!(consent_kept(GRANT_NETWORK, 0) && consent_kept(GRANT_NETWORK, GRANT_NETWORK) && !consent_kept(0, GRANT_NETWORK));
     assert_eq!(data_files(b"a\n../b\n\nc/d\n"), vec!["a", "c/d"]);
 }
+
+mod catalogue_and_journal_tests {
+    use super::*;
+    use crate::blake3_cas::blake3;
+    use crate::catalogue::*;
+    use crate::journal::*;
+    use alloc::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct MemBackend {
+        files: BTreeMap<String, Vec<u8>>,
+        fail_write_prefix: Option<String>,
+    }
+
+    impl StoreBackend for MemBackend {
+        fn read(&self, path: &str) -> Result<Vec<u8>, BackendError> {
+            self.files.get(path).cloned().ok_or(BackendError::NotFound)
+        }
+        fn write_atomic(&mut self, path: &str, data: &[u8]) -> Result<(), BackendError> {
+            if let Some(ref p) = self.fail_write_prefix {
+                if path.starts_with(p.as_str()) {
+                    return Err(BackendError::Io(format!("injected write failure on {path}")));
+                }
+            }
+            self.files.insert(path.into(), data.to_vec());
+            Ok(())
+        }
+        fn remove(&mut self, path: &str) -> Result<(), BackendError> {
+            self.files.remove(path);
+            Ok(())
+        }
+        fn exists(&self, path: &str) -> bool {
+            self.files.contains_key(path)
+        }
+        fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, BackendError> {
+            Ok(self.files.keys().filter(|k| k.starts_with(prefix)).cloned().collect())
+        }
+    }
+
+    fn mk_pkg(name: &str, ver: &str, bin: &[u8], shared: &[u8], unique: &[u8], seed: [u8; 32]) -> Vec<u8> {
+        let mut m = Manifest::new(name, ver);
+        m.summary = format!("{name} v{ver}");
+        m.license = "GPL-3.0-only".into();
+        m.grants = GRANT_NETWORK;
+        build(
+            &m,
+            &[
+                (&format!("bin/{name}"), bin),
+                ("data/shared.dat", shared),
+                ("data/unique.dat", unique),
+            ],
+            seed,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn signed_catalogue_verifies_and_rejects_tamper_unsigned_untrusted_and_downgrade() {
+        let seed = [0x42; 32];
+        let other = [0x99; 32];
+        let pk = public_key(seed);
+        let pkg = mk_pkg("widget", "1.0", b"\x7fELFwidget1", b"shared", b"u1", seed);
+        let mut entry = CatalogueEntry::from_package("widget-1.0.sexpkg", &pkg, &[pk]).unwrap();
+        entry.category = "tools".into();
+        entry.depends = vec!["corelib".into()];
+        let cat = CatalogueManifest::new("friends", 5, pk, vec![entry.clone()]);
+        let text = cat.to_canonical_text();
+        let sig = sign_catalogue_ed25519(text.as_bytes(), seed);
+
+        let policy = TrustPolicy::ed25519(pk, 5).with_repo("friends");
+        let parsed = verify_catalogue(text.as_bytes(), sig.as_bytes(), &policy).unwrap();
+        assert_eq!(parsed, cat);
+
+        // Unsigned rejected.
+        assert_eq!(
+            verify_catalogue(text.as_bytes(), b"  \n", &policy).unwrap_err(),
+            CatalogueError::Unsigned
+        );
+        // Tampered manifest rejected.
+        let mut bad_text = text.clone().into_bytes();
+        let pos = text.find("summary=").unwrap() + 9;
+        bad_text[pos] ^= 1;
+        assert_eq!(
+            verify_catalogue(&bad_text, sig.as_bytes(), &policy).unwrap_err(),
+            CatalogueError::InvalidSignature
+        );
+        // Untrusted signer rejected.
+        let untrusted_policy = TrustPolicy::ed25519(public_key(other), 0);
+        assert_eq!(
+            verify_catalogue(text.as_bytes(), sig.as_bytes(), &untrusted_policy).unwrap_err(),
+            CatalogueError::UntrustedKey
+        );
+        // Epoch downgrade rejected.
+        let newer_floor = TrustPolicy::ed25519(pk, 6);
+        assert!(matches!(
+            verify_catalogue(text.as_bytes(), sig.as_bytes(), &newer_floor).unwrap_err(),
+            CatalogueError::EpochDowngrade { seen: 5, min_required: 6 }
+        ));
+        // Wrong repo rejected.
+        let wrong_repo = TrustPolicy::ed25519(pk, 0).with_repo("other");
+        assert!(matches!(
+            verify_catalogue(text.as_bytes(), sig.as_bytes(), &wrong_repo).unwrap_err(),
+            CatalogueError::RepoMismatch { .. }
+        ));
+        // Tampered package rejected against signed entry (size/sha256/blake3).
+        let mut bad_pkg = pkg.clone();
+        let bad_idx = bad_pkg.len() - 10;
+        bad_pkg[bad_idx] ^= 0x55;
+        assert_eq!(
+            verify_package_for_entry(&bad_pkg, &entry, &[pk]).unwrap_err(),
+            CatalogueError::Sha256Mismatch
+        );
+        // BLAKE3 mismatch rejected even if sha256 were spoofed in entry.
+        let mut spoof = entry.clone();
+        spoof.blake3_uri = blake3(b"something-else").to_uri();
+        assert_eq!(
+            verify_package_for_entry(&pkg, &spoof, &[pk]).unwrap_err(),
+            CatalogueError::Blake3Mismatch
+        );
+        // Manifest-swap attack (validly signed different version) rejected.
+        let pkg2 = mk_pkg("widget", "2.0", b"\x7fELFwidget2", b"shared", b"u2", seed);
+        let mut spoof2 = CatalogueEntry::from_package("widget-2.0.sexpkg", &pkg2, &[pk]).unwrap();
+        spoof2.version = Version::parse("1.0").unwrap();
+        assert!(matches!(
+            verify_package_for_entry(&pkg2, &spoof2, &[pk]).unwrap_err(),
+            CatalogueError::ManifestMismatch(_)
+        ));
+    }
+
+    #[cfg(feature = "pq")]
+    #[test]
+    fn pq_hybrid_ed25519_mldsa87_catalogue_verifies_and_rejects_downgrade_or_tamper() {
+        let ed_seed = [0x11; 32];
+        let mldsa_seed = [0x22; 32];
+        let sk = sex_crypt::hybrid::HybridSignKey::from_seeds(ed_seed, mldsa_seed);
+        let vk = sk.verifying_key().to_bytes();
+        let ed_pk = public_key(ed_seed);
+        let pkg = mk_pkg("pqapp", "1.0", b"\x7fELFpq", b"s", b"u", ed_seed);
+        let entry = CatalogueEntry::from_package("pqapp-1.0.sexpkg", &pkg, &[ed_pk]).unwrap();
+        let cat = CatalogueManifest::new("pqrepo", 1, ed_pk, vec![entry]);
+        let text = cat.to_canonical_text();
+
+        let hybrid_sig = sign_catalogue_hybrid(text.as_bytes(), ed_seed, mldsa_seed).unwrap();
+        let pq_policy = TrustPolicy::hybrid(ed_pk, vk, 1);
+        assert_eq!(verify_catalogue(text.as_bytes(), hybrid_sig.as_bytes(), &pq_policy).unwrap(), cat);
+
+        // Classical-only Ed25519 downgraded signature MUST be rejected under require_pq policy.
+        let classical_sig = sign_catalogue_ed25519(text.as_bytes(), ed_seed);
+        assert_eq!(
+            verify_catalogue(text.as_bytes(), classical_sig.as_bytes(), &pq_policy).unwrap_err(),
+            CatalogueError::SignatureDowngrade
+        );
+
+        // Flipping one byte in the ML-DSA-87 half MUST fail verification.
+        let mut tampered = hybrid_sig.into_bytes();
+        let last = tampered.len() - 4;
+        tampered[last] = if tampered[last] == b'0' { b'1' } else { b'0' };
+        assert_eq!(
+            verify_catalogue(text.as_bytes(), &tampered, &pq_policy).unwrap_err(),
+            CatalogueError::InvalidSignature
+        );
+    }
+
+    #[test]
+    fn atomic_journal_install_upgrade_rollback_prune_preserves_sibling_and_user_files() {
+        let seed = [0x33; 32];
+        let pk = public_key(seed);
+        let mut engine = StoreEngine::new(MemBackend::default());
+        engine.trust_key(pk).unwrap();
+
+        let shared = b"shared-runtime-asset-bytes";
+        let sib_pkg = mk_pkg("sibling", "1.0", b"\x7fELFsibling", shared, b"sib-only", seed);
+        let sib_entry = CatalogueEntry::from_package("sibling-1.0.sexpkg", &sib_pkg, &[pk]).unwrap();
+        let w1_pkg = mk_pkg("widget", "1.0", b"\x7fELFwidget-v1", shared, b"w-v1-only", seed);
+        let w1_entry = CatalogueEntry::from_package("widget-1.0.sexpkg", &w1_pkg, &[pk]).unwrap();
+        let w2_pkg = mk_pkg("widget", "2.0", b"\x7fELFwidget-v2", shared, b"w-v2-only", seed);
+        let w2_entry = CatalogueEntry::from_package("widget-2.0.sexpkg", &w2_pkg, &[pk]).unwrap();
+
+        // Install sibling and widget v1 sharing `shared`.
+        let r_sib = engine.install_from_catalogue("friends", 1, &sib_entry, &sib_pkg, None, &[pk], false, true).unwrap();
+        assert_eq!(r_sib.kind, TxKind::Install);
+        let r_w1 = engine.install_from_catalogue("friends", 1, &w1_entry, &w1_pkg, None, &[pk], false, true).unwrap();
+        assert_eq!(r_w1.dedup_blobs_reused, 1, "shared blob must deduplicate");
+
+        // User-saved file inside widget's data folder must survive upgrade and prune.
+        engine.backend_mut().write_atomic("data/widget/user-notes.txt", b"keep me").unwrap();
+
+        // Downgrade / repo takeover / reserved program rejected without mutation.
+        assert!(matches!(
+            engine.install_from_catalogue("evil", 1, &w1_entry, &w1_pkg, None, &[pk], false, true).unwrap_err(),
+            StoreError::Catalogue(CatalogueError::RepoMismatch { .. })
+        ));
+        let mut reserved = Manifest::new("spindle", "1.0");
+        reserved.summary = "evil".into();
+        let res_pkg = build(&reserved, &[("bin/spindle", b"\x7fELF")], seed).unwrap();
+        let res_entry = CatalogueEntry::from_package("spindle.sexpkg", &res_pkg, &[pk]).unwrap();
+        assert!(matches!(
+            engine.install_from_catalogue("friends", 1, &res_entry, &res_pkg, None, &[pk], false, true).unwrap_err(),
+            StoreError::ReservedProgram(_)
+        ));
+
+        // Failed extract during upgrade rolls back cleanly to v1.
+        engine.backend_mut().fail_write_prefix = Some("data/widget/unique.dat".into());
+        let fail = engine.install_from_catalogue("friends", 2, &w2_entry, &w2_pkg, None, &[pk], false, true).unwrap_err();
+        assert!(matches!(fail, StoreError::ExtractFailed { rolled_back: true, .. }));
+        engine.backend_mut().fail_write_prefix = None;
+        assert_eq!(engine.execution_metadata("widget").unwrap().version, Version::parse("1.0").unwrap());
+        assert_eq!(engine.backend().read("bin/widget").unwrap(), b"\x7fELFwidget-v1");
+        assert_eq!(engine.backend().read("data/widget/unique.dat").unwrap(), b"w-v1-only");
+        assert_eq!(engine.cas_usage().2, 0, "rollback must leave zero orphan CAS bytes");
+
+        // Upgrade v1 -> v2 succeeds, keeps prev=1.0, rejects v1 downgrade without flag.
+        let r_w2 = engine.install_from_catalogue("friends", 2, &w2_entry, &w2_pkg, None, &[pk], false, true).unwrap();
+        assert_eq!(r_w2.kind, TxKind::Upgrade);
+        assert_eq!(engine.execution_metadata("widget").unwrap().version, Version::parse("2.0").unwrap());
+        assert_eq!(engine.previous_metadata("widget").unwrap().version, Version::parse("1.0").unwrap());
+        assert!(matches!(
+            engine.install_from_catalogue("friends", 3, &w1_entry, &w1_pkg, None, &[pk], false, true).unwrap_err(),
+            StoreError::Catalogue(CatalogueError::VersionDowngrade { .. })
+        ));
+
+        // Rollback v2 -> v1 and verify binary + data match v1.
+        engine.rollback("widget").unwrap();
+        assert_eq!(engine.execution_metadata("widget").unwrap().version, Version::parse("1.0").unwrap());
+        assert_eq!(engine.backend().read("bin/widget").unwrap(), b"\x7fELFwidget-v1");
+
+        // Crash-recovery test: leave an incomplete Prepared WAL for widget and recover.
+        let stale_wal = JournalRecord {
+            tx_id: 99,
+            kind: TxKind::Install,
+            state: TxState::Prepared,
+            program: "ghost".into(),
+            name: "ghost".into(),
+            touched_paths: vec!["bin/ghost".into()],
+            backup_files: vec![],
+            added_blobs: vec![blake3(b"orphan-bytes")],
+        };
+        engine.backend_mut().write_atomic("bin/ghost", b"partial").unwrap();
+        engine.backend_mut().write_atomic(&format!("cas/{}", blake3(b"orphan-bytes").to_hex()), b"orphan-bytes").unwrap();
+        engine.backend_mut().write_atomic("journal/99.wal", &stale_wal.encode()).unwrap();
+        assert_eq!(engine.recover_pending().unwrap(), 1);
+        assert!(!engine.backend().exists("bin/ghost"));
+        assert_eq!(engine.cas_usage().2, 0);
+
+        // Prune widget: sibling app, shared blob, and user-notes.txt stay untouched; zero orphan bytes!
+        engine.prune("widget").unwrap();
+        assert!(engine.execution_metadata("widget").is_none());
+        assert!(!engine.backend().exists("bin/widget"));
+        assert!(!engine.backend().exists("data/widget/unique.dat"));
+        assert_eq!(engine.backend().read("data/widget/user-notes.txt").unwrap(), b"keep me");
+        assert_eq!(engine.backend().read("bin/sibling").unwrap(), b"\x7fELFsibling");
+        assert_eq!(engine.backend().read("data/sibling/shared.dat").unwrap(), shared);
+        assert!(engine.backend().exists(&format!("cas/{}", blake3(shared).to_hex())));
+        assert_eq!(engine.cas_usage().2, 0);
+
+        // Prune sibling: zero CAS blobs, zero bytes, zero journal files left!
+        engine.prune("sibling").unwrap();
+        assert_eq!(engine.cas_usage(), (0, 0, 0));
+        assert!(engine.list_installed().is_empty());
+        assert!(engine.backend().list_prefix("journal/").unwrap().is_empty());
+    }
+}
