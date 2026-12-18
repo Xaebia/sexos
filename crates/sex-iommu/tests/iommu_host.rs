@@ -418,3 +418,12 @@ fn offers_name_their_lender_and_shrink_from_the_front() {
     assert_eq!(t.find(2, 53, 0x1000, PAGE, R), None);
     assert!(t.put(Offer { client: 9, va: 0x1000, bytes: PAGE, lender: 53, access: R }, 1 << 32, R | W));
 }
+
+#[test]
+fn only_a_blocked_read_of_address_zero_is_a_page_zero_read() {
+    let f = |address, reason, write| sex_iommu::Fault { source: sex_iommu::Bdf::new(1, 0, 0), address, reason, write };
+    assert!(vtd::is_page_zero_read(f(0, 0x06, false)));
+    assert!(!vtd::is_page_zero_read(f(0, 0x05, true)), "write");
+    assert!(!vtd::is_page_zero_read(f(0x1000, 0x06, false)), "other page");
+    assert!(!vtd::is_page_zero_read(f(0, 0x02, false)), "other reason");
+}

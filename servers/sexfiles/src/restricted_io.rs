@@ -122,7 +122,7 @@ fn live(actor: Subject) -> bool {
 }
 fn view(actor: Subject) -> Option<u64> {
     let index = f::PROGRAM_INDEX_BASE + ordinal(actor.pd)?;
-    let slot = f::PROVIDER_SLOT_BASE + index as u64;
+    let slot = f::provider_slot(index);
     use sex_pdx::memory_region::{QUERY_VIEW, READ, WRITE};
     let info = sex_pdx::memory_region_info(slot).ok()?;
     if info.peer_pd != Some(actor.pd)

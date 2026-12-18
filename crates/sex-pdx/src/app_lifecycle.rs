@@ -186,9 +186,13 @@ impl Authority for KernelAuthority {
     fn ack(&mut self,s:usize,t:u32)->Result<(),u64>{ack(s,t)}
 }
 #[derive(Clone,Copy)]
-pub struct ServiceCustody { retired: [Option<ExitNotice>;SLOTS.len()], acked:[bool;SLOTS.len()] }
+pub struct ServiceCustody { slots:[usize;SLOTS.len()], retired: [Option<ExitNotice>;SLOTS.len()], acked:[bool;SLOTS.len()] }
 impl ServiceCustody {
-    pub const fn new()->Self { Self {retired:[None;SLOTS.len()],acked:[false;SLOTS.len()]} }
+    /// For a holder whose lifecycle slots are the catalog's (the same number in every table).
+    pub const fn new()->Self { Self::at(SLOTS) }
+    /// For a holder with its own slot per row: program rows sit at the holder's program
+    /// pool slots (`program_rows::FILES_SLOTS` and the like), not at the Shell's.
+    pub const fn at(slots:[usize;SLOTS.len()])->Self { Self {slots,retired:[None;SLOTS.len()],acked:[false;SLOTS.len()]} }
     pub fn is_retired(&self,target:u32)->bool {
         self.retired.iter().flatten().any(|n|n.target_pd==target)
     }
@@ -197,7 +201,7 @@ impl ServiceCustody {
     pub fn receive<A:Authority,F:FnMut(ExitNotice)>(&mut self,a:&mut A,
         opcode:u64,caller:u64,args:[u64;3],mut cleanup:F)->Option<(ExitNotice,bool)> {
         let notice=ExitNotice::decode(opcode,caller,args).ok()?;
-        for (index,slot) in SLOTS.into_iter().enumerate() {
+        for (index,slot) in self.slots.into_iter().enumerate() {
             let Ok(c)=a.catalog(slot) else {continue};
             if c.target_pd!=notice.target_pd || c.task_id!=notice.task_id {continue}
             let Ok(i)=a.info(slot) else {return None};
@@ -219,7 +223,7 @@ impl ServiceCustody {
     pub fn reborn<A:Authority>(&mut self,a:&mut A,opcode:u64,caller:u64,args:[u64;3])->Option<(ExitNotice,bool)> {
         if opcode!=OP_APP_REBORN {return None}
         let notice=ExitNotice::decode(OP_APP_EXIT,caller,args).ok()?;
-        for (index,slot) in SLOTS.into_iter().enumerate() {
+        for (index,slot) in self.slots.into_iter().enumerate() {
             let Ok(c)=a.catalog(slot) else {continue};
             if c.target_pd!=notice.target_pd {continue}
             if c.task_id!=notice.task_id {return None}

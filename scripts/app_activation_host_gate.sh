@@ -24,7 +24,8 @@ app=(r/'apps/spindle/src/main.rs').read_text()
 parts.append(re.findall(r'^fn scancode_to_ascii\b.*?^}',app,re.M|re.S)[0])
 Path(sys.argv[2]+'.spindle').write_text('\n'.join(parts))
 k=(r/'kernel/src/app_resources.rs').read_text();a=k[k.index('pub fn activation('):k.index('pub fn ack(')]
-assert a.index('g.authorize(')<a.index('if new.activated')<a.index('restore_reserved_pages(')<a.index('new.activated=true')<a.index('activate_task(main)')
+m=k[k.index('fn map_image('):k.index('fn follows(')];assert m.index('restore_reserved_pages(')<m.index('flush_pages(')<m.index('program_tenancy::adopt(')
+assert a.index('g.authorize(')<a.index('if new.activated')<a.index('map_image(new)')<a.index('new.activated=true')<a.index('activate_task(main)')
 assert 'app_resources::accepts_ipc(' in (r/'kernel/src/ipc/mailbox.rs').read_text()
 assert 'app_resources::activation_permitted(' in (r/'kernel/src/scheduler.rs').read_text()
 assert 'load_elf(elf_path, pd_id, layout, domain_id)' in (r/'kernel/src/pd/create.rs').read_text()
@@ -59,8 +60,8 @@ from pathlib import Path
 import sys
 s=(Path(sys.argv[1])/'apps/spindle/src/main.rs').read_text()
 assert 'DISPLAY_IO.poll(128,' in s
-assert 'registration_pending || presentation_pending || storage_owner!=0 || unsafe{DISPLAY_IO.pending() || HISTORY_STATUS.pending() || NETWORK_PROBE.busy()}' in s
-assert s.index('NETWORK_PROBE.advance(sex_pdx::get_ticks())')<s.index('let msg=if registration_pending')
+assert 'if registration_pending || presentation_pending || storage_owner != 0\n            || unsafe { DISPLAY_IO.pending() || HISTORY_STATUS.pending() || NETWORK_PROBE.busy() }' in s  # busy work keeps a 2-tick wait
+assert s.index('NETWORK_PROBE.advance(now)')<s.index('let msg = if let Some(wait) = wait_ticks')
 assert 'if msg.type_id==1 && msg.caller_pd==13' in s
 assert s.index('NETWORK_PROBE.close()')<s.index('"[app.close.accepted]')
 assert 'if presentation_pending && !unsafe{DISPLAY_IO.pending()}' in s

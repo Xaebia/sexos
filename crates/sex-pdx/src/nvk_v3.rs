@@ -19,6 +19,10 @@ pub const WAIT_POINT: u32 = 7;
 pub const MEM_PIN: u32 = 8;
 pub const MEM_UNPIN: u32 = 9;
 pub const TIMESTAMP: u32 = 10;
+pub const VRAM_ALLOC: u32 = 11;
+pub const VRAM_FREE: u32 = 12;
+pub const VRAM_USED: u32 = 13;
+pub const TELEMETRY: u32 = 14;
 
 /// CTX_PAGE selectors.
 pub const PAGE_RING: u64 = 0;
@@ -80,6 +84,100 @@ pub enum Call {
     MemUnpin { epoch: u64, object: u64 },
     /// Reply: GPU time in nanoseconds (below 2^63).
     Timestamp { epoch: u64 },
+    /// Allocate `pages` (4 KiB units, rounded up to 64 KiB chunks) of zeroed
+    /// local GDDR6 VRAM (`DEVICE_LOCAL`). Reply: object handle (`1..2^62`).
+    VramAlloc { epoch: u64, pages: u64 },
+    /// Free a local VRAM object once no GPU VA mappings reference it.
+    VramFree { epoch: u64, object: u64 },
+    /// Reply: total local GDDR6 VRAM bytes currently allocated by the session.
+    VramUsed { epoch: u64 },
+    /// Read-only live GPU telemetry (die temperature, boost, NVDEC/NVENC/OFA,
+    /// VRAM used/total MiB) packed into one `u64` via [`Telemetry::pack`].
+    /// `epoch == 0` queries regardless of session ownership (for status tools
+    /// such as Spindle `gpu nvidia status`).
+    Telemetry { epoch: u64 },
+}
+
+/// The sender rule for the GPU service. Program rows (Vulkan drivers) may make
+/// every call; Spindle holds the same route at BOOT only for `gpu nvidia
+/// status`, so a Spindle incarnation may make the read-only [`Call::Telemetry`]
+/// and nothing else. Any other sender is refused.
+pub fn sender_may(call: &Call, sender: crate::app_catalog::App) -> bool {
+    use crate::app_catalog::App;
+    match sender {
+        App::Program => true,
+        App::Spindle => matches!(call, Call::Telemetry { .. }),
+        _ => false,
+    }
+}
+
+/// [`sender_may`] for a sender named by its protection domain, as the service
+/// sees it. A domain that is no app incarnation is refused.
+pub fn pd_may(call: &Call, caller_pd: u32) -> bool {
+    crate::app_catalog::by_target(caller_pd).is_some_and(|row| sender_may(call, row.app))
+}
+
+/// Packed live GPU telemetry returned by [`Call::Telemetry`] in a single `u64`.
+///
+/// Bit layout (top 12 bits are always zero, so a packed word never collides
+/// with [`ERROR_FLOOR`]):
+/// - `0..16`:  `temp_c` (GPU die temperature in °C; `0` if sensor unavailable)
+/// - `16..32`: `vram_used_mib` (GDDR6 pool used, in MiB)
+/// - `32..48`: `vram_total_mib` (GDDR6 pool total, in MiB)
+/// - `48`:     `boosted` (`1` = GSP P0 perf boost active)
+/// - `49`:     `nvdec` (`1` = Ampere NVDEC `0xC7B0` present)
+/// - `50`:     `nvenc` (`1` = Ampere NVENC `0xC7B7` present)
+/// - `51`:     `ofa` (`1` = Ampere OFA `0xC6FA` present)
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Telemetry {
+    pub temp_c: u16,
+    pub boosted: u8,
+    pub nvdec: u8,
+    pub nvenc: u8,
+    pub ofa: u8,
+    pub vram_used_mib: u16,
+    pub vram_total_mib: u16,
+}
+
+impl Telemetry {
+    pub const FLAG_BOOSTED: u64 = 1 << 48;
+    pub const FLAG_NVDEC: u64 = 1 << 49;
+    pub const FLAG_NVENC: u64 = 1 << 50;
+    pub const FLAG_OFA: u64 = 1 << 51;
+
+    pub const fn pack(self) -> u64 {
+        let mut word = (self.temp_c as u64)
+            | ((self.vram_used_mib as u64) << 16)
+            | ((self.vram_total_mib as u64) << 32);
+        if self.boosted != 0 {
+            word |= Self::FLAG_BOOSTED;
+        }
+        if self.nvdec != 0 {
+            word |= Self::FLAG_NVDEC;
+        }
+        if self.nvenc != 0 {
+            word |= Self::FLAG_NVENC;
+        }
+        if self.ofa != 0 {
+            word |= Self::FLAG_OFA;
+        }
+        word
+    }
+
+    pub const fn unpack(word: u64) -> Option<Self> {
+        if word >= ERROR_FLOOR {
+            return None;
+        }
+        Some(Self {
+            temp_c: (word & 0xffff) as u16,
+            vram_used_mib: ((word >> 16) & 0xffff) as u16,
+            vram_total_mib: ((word >> 32) & 0xffff) as u16,
+            boosted: if word & Self::FLAG_BOOSTED != 0 { 1 } else { 0 },
+            nvdec: if word & Self::FLAG_NVDEC != 0 { 1 } else { 0 },
+            nvenc: if word & Self::FLAG_NVENC != 0 { 1 } else { 0 },
+            ofa: if word & Self::FLAG_OFA != 0 { 1 } else { 0 },
+        })
+    }
 }
 
 const PIN_PAGES_BITS: u32 = 16;
@@ -97,6 +195,10 @@ impl Call {
             Call::MemPin { epoch, address, pages } => (MEM_PIN, epoch, (address >> 12 << PIN_PAGES_BITS) | pages),
             Call::MemUnpin { epoch, object } => (MEM_UNPIN, epoch, object),
             Call::Timestamp { epoch } => (TIMESTAMP, epoch, 0),
+            Call::VramAlloc { epoch, pages } => (VRAM_ALLOC, epoch, pages),
+            Call::VramFree { epoch, object } => (VRAM_FREE, epoch, object),
+            Call::VramUsed { epoch } => (VRAM_USED, epoch, 0),
+            Call::Telemetry { epoch } => (TELEMETRY, epoch, 0),
         };
         Wire { opcode: OP, args: [(VERSION << 32) | u64::from(method), a, b] }
     }
@@ -132,6 +234,10 @@ impl Call {
             }
             MEM_UNPIN => if b != 0 && b < 1 << 62 { Ok(Call::MemUnpin { epoch: a, object: b }) } else { Err(INVALID) },
             TIMESTAMP => zero(Call::Timestamp { epoch: a }),
+            VRAM_ALLOC => if b != 0 && b <= PIN_MAX_PAGES { Ok(Call::VramAlloc { epoch: a, pages: b }) } else { Err(INVALID) },
+            VRAM_FREE => if b != 0 && b < 1 << 62 { Ok(Call::VramFree { epoch: a, object: b }) } else { Err(INVALID) },
+            VRAM_USED => zero(Call::VramUsed { epoch: a }),
+            TELEMETRY => zero(Call::Telemetry { epoch: a }),
             _ => Err(UNSUPPORTED),
         }
     }
@@ -160,6 +266,11 @@ mod tests {
             Call::MemPin { epoch: 7, address: 0x1000, pages: 1 },
             Call::MemUnpin { epoch: 7, object: 9 },
             Call::Timestamp { epoch: 7 },
+            Call::VramAlloc { epoch: 7, pages: 256 },
+            Call::VramFree { epoch: 7, object: 9 },
+            Call::VramUsed { epoch: 7 },
+            Call::Telemetry { epoch: 0 },
+            Call::Telemetry { epoch: 7 },
         ] {
             let wire = call.wire();
             assert_eq!(wire.opcode, OP);
@@ -174,7 +285,7 @@ mod tests {
         assert_eq!(Call::decode(Wire { opcode: OP - 1, args: [(VERSION << 32) | 1, 0, 0] }), Err(UNSUPPORTED));
         assert_eq!(Call::decode(Wire { opcode: OP, args: [(2 << 32) | 1, 0, 0] }), Err(UNSUPPORTED));
         assert_eq!(Call::decode(w(0, 0, 0)), Err(UNSUPPORTED));
-        assert_eq!(Call::decode(w(11, 0, 0)), Err(UNSUPPORTED));
+        assert_eq!(Call::decode(w(15, 0, 0)), Err(UNSUPPORTED));
         for bad in [
             w(OPEN, 1, 0),
             w(OPEN, 0, 1),
@@ -192,9 +303,42 @@ mod tests {
             w(MEM_UNPIN, 7, 0),
             w(MEM_UNPIN, 7, 1 << 62),
             w(TIMESTAMP, 7, 1),
+            w(VRAM_ALLOC, 7, 0),
+            w(VRAM_USED, 7, 1),
+            w(TELEMETRY, 7, 1),
         ] {
             assert_eq!(Call::decode(bad), Err(INVALID), "{bad:?}");
         }
         assert!(is_error(BUSY) && is_error(DENIED) && !is_error(u64::MAX - 16) && !is_error(0));
+    }
+
+    #[test]
+    fn telemetry_pack_round_trip() {
+        let sample = Telemetry {
+            temp_c: 58,
+            boosted: 1,
+            nvdec: 1,
+            nvenc: 1,
+            ofa: 1,
+            vram_used_mib: 128,
+            vram_total_mib: 512,
+        };
+        let word = sample.pack();
+        assert!(!is_error(word));
+        assert_eq!(Telemetry::unpack(word), Some(sample));
+
+        let max_fields = Telemetry {
+            temp_c: u16::MAX,
+            boosted: 1,
+            nvdec: 1,
+            nvenc: 1,
+            ofa: 1,
+            vram_used_mib: u16::MAX,
+            vram_total_mib: u16::MAX,
+        };
+        assert!(!is_error(max_fields.pack()));
+        assert_eq!(Telemetry::unpack(max_fields.pack()), Some(max_fields));
+        assert_eq!(Telemetry::unpack(STALE), None);
+        assert_eq!(Telemetry::unpack(ERROR_FLOOR), None);
     }
 }

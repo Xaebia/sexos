@@ -65,11 +65,13 @@ pub(crate) fn validate_user_bytes(start: u64, len: usize, writable: bool) -> boo
         match crate::memory::manager::read_pte_flags(x86_64::VirtAddr::new(va)) {
             // A page committed on first touch that the caller has not touched yet is
             // committed now, as a touch would, then checked again: a program's stack
-            // (#306), a service's stack (`service_stack`), a pixel page (`pixel_pages`).
+            // (#306), a service's stack (`service_stack`), a pixel page (`pixel_pages`),
+            // or Files's program image region (`boot_memory::program_image_commit`).
             // The walk reports an absent leaf as an error, so both arms try.
             Err(_) if crate::app_resources::stack_fault(pd, va) == Some(true)
                 || crate::service_stack::commit(pd, va) == Some(true)
-                || crate::pixel_pages::commit(pd.id, va) == Some(true) => continue,
+                || crate::pixel_pages::commit(pd.id, va) == Some(true)
+                || crate::boot_memory::program_image_commit(pd.id, va) == Some(true) => continue,
             Ok(pte) => {
                 if (pte & 0x1) == 0 {
                     return false; // not present
@@ -282,7 +284,8 @@ pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
                     Some(CapabilityData::InputRing) => {
                         crate::interrupts::INPUT_LISTENER.store(pd.id, Ordering::Relaxed);
                         // The pending byte: IRQ1 never came for it (x17 first boot: no keys).
-                        crate::interrupts::INPUT_RING.dequeue().or_else(crate::keyboard::take_pending)
+                        let ring = &crate::interrupts::INPUT_RING;
+                        ring.dequeue().or_else(|| { crate::keyboard::take_pending(|b| ring.enqueue(b).is_ok()); ring.dequeue() })
                             .map(|scancode| [0x201, 1, scancode as u64, 0, 0, 0])
                     }
                     Some(CapabilityData::MessageQueue) => pd.inbox.take_message(),
@@ -376,7 +379,7 @@ pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
                 };
                 regs.rdx=reply[1]; return reply[0];
             }
-            let reply=crate::app_resources::status(pd,rdi,rsi);
+            let reply=crate::app_resources::status(pd,rdi,rsi,rdx);
             regs.rsi=reply[1]; regs.rdx=reply[2]; regs.r10=reply[3]; regs.r8=reply[4]; reply[0]
         },
         64 => {

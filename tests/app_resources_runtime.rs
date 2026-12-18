@@ -19,8 +19,10 @@ static REGISTRY:[AtomicPtr<capability::ProtectionDomain>;ipc::MAX_DOMAINS]=[cons
 static WAKES:AtomicUsize=AtomicUsize::new(0);
 #[macro_export]macro_rules! serial_println{($($arg:tt)*)=>{{let _=format_args!($($arg)*);}};}
 #[path="../crates/sex-program-rules/src/app_resource_state.rs"]mod app_resource_state;
+#[path="../crates/sex-program-rules/src/program_pool.rs"]mod program_pool_state;
 #[path="../crates/sex-program-rules/src/app_catalog_state.rs"]mod app_catalog_state;
 #[path="../crates/sex-pdx/src/app_catalog.rs"]pub mod app_catalog;
+#[path="../crates/sex-pdx/src/program_pool.rs"]pub mod program_pool;
 #[path="../crates/sex-pdx/src/organs.rs"]pub mod organs;
 #[path="../kernel/src/capability_slot.rs"]mod capability_slot;
 #[path="../crates/sex-kernel-rules/src/task_ownership.rs"]pub mod ownership;
@@ -50,7 +52,7 @@ mod service_restart{pub static GONE:crate::AtomicU32=crate::AtomicU32::new(0);pu
  pub static RESTARTS:crate::AtomicU32=crate::AtomicU32::new(0);pub fn restarts_of(_:u32)->u32{RESTARTS.load(crate::Ordering::Acquire)}}
 mod capability{
  use crate::*;
- #[derive(Clone,Copy)]pub enum CapabilityData{AppLifecycle(app_resource_state::LifecycleGrant),AppActivation(app_resource_state::ActivationGrant),Domain(u32),Other}
+ #[derive(Clone,Copy)]pub enum CapabilityData{AppLifecycle(app_resource_state::LifecycleGrant),AppActivation(app_resource_state::ActivationGrant),Domain(u32),ProgramPool,Other}
  #[derive(Clone,Copy)]pub struct Capability{pub id:u32,pub data:CapabilityData}
  impl CapabilityData{pub const REPLY_TAG:u8=4;pub fn object_tag(&self)->Option<(u8,crate::capability_table::ObjectCap)>{None}pub fn from_object_tag(_:u8,_:crate::capability_table::ObjectCap)->Option<Self>{None}}
  pub struct ProtectionDomain{pub id:u32,pub pku_key:u8,pub main_task:AtomicPtr<scheduler::Task>,pub trampoline_task:AtomicPtr<scheduler::Task>,pub inbox:&'static inbox::Inbox,pub cap_table:*mut capability_table::CapabilityTable,caps:Mutex<Vec<(u32,CapabilityData)>>}
@@ -120,18 +122,8 @@ mod paging{
  pub static CLOSED:crate::AtomicBool=crate::AtomicBool::new(false);
  pub fn target_cleanup_complete(_:u32)->Result<bool,u64>{Ok(CLOSED.load(crate::Ordering::Acquire))}
 }
-mod elf{
- pub const PT_LOAD:u32=1;
- #[repr(C)]#[derive(Clone,Copy)]pub struct ElfHeader{pub phoff:u64,pub phentsize:u16,pub phnum:u16}
- #[repr(C)]#[derive(Clone,Copy)]pub struct ProgramHeader{pub p_type:u32,pub p_vaddr:u64,pub p_memsz:u64}
-}
 #[path="../kernel/src/app_resources.rs"]mod app_resources;
-fn fixture_elf()->Vec<u8>{
- let h=elf::ElfHeader{phoff:16,phentsize:core::mem::size_of::<elf::ProgramHeader>()as u16,phnum:1};
- let ph=elf::ProgramHeader{p_type:1,p_vaddr:0x1000,p_memsz:4096};
- let mut bytes=vec![0;16+core::mem::size_of::<elf::ProgramHeader>()];
- unsafe{core::ptr::write_unaligned(bytes.as_mut_ptr()as *mut elf::ElfHeader,h);core::ptr::write_unaligned(bytes.as_mut_ptr().add(16)as *mut elf::ProgramHeader,ph);}bytes
-}
+fn fixture_elf()->impl Iterator<Item=(u64,u64)>{[(0,4096)].into_iter()}
 #[test]fn actual_lifecycle_checks_all_barriers_retries_hints_then_hands_off_once(){
  use app_resource_state::*;use capability::*;use ownership::{Admission,Phase};
  let services=[3,1,11,13,10];for id in services{ProtectionDomain::new(id);}
@@ -154,13 +146,13 @@ fn fixture_elf()->Vec<u8>{
  for (k,(base,top,pa,key)) in [(0x6300_0000u64,0x7501_0000u64,0xA0000u64,10u64),(0x6400_0000,0x7601_0000,0xC0000,11)].into_iter().enumerate(){
   for i in 0..17{let va=if i==0{base}else{top-65536+(i as u64-1)*4096};row_leaves[k*17+i]=(pa+i as u64*4096)|5|(key<<59);LEAVES.lock().insert(va,&mut row_leaves[k*17+i]as *mut u64 as usize);}
  }
- app_resources::plan_boot_apps(&[15,16,12,17,18,41,42]);app_resources::capture_boot_image(15,15,&fixture_elf(),base,top).unwrap();
- app_resources::capture_boot_image(16,15,&fixture_elf(),0x5000_0000,0x7101_0000).unwrap();
- app_resources::capture_boot_image(12,12,&fixture_elf(),0x6000_0000,0x7201_0000).unwrap();
- app_resources::capture_boot_image(17,12,&fixture_elf(),0x6100_0000,0x7301_0000).unwrap();
- app_resources::capture_boot_image(18,15,&fixture_elf(),0x6200_0000,0x7401_0000).unwrap();
- app_resources::capture_boot_image(41,10,&fixture_elf(),0x6300_0000,0x7501_0000).unwrap();
- app_resources::capture_boot_image(42,11,&fixture_elf(),0x6400_0000,0x7601_0000).unwrap();
+ app_resources::plan_boot_apps(&[15,16,12,17,18,41,42]);app_resources::capture_boot_image(15,15,fixture_elf(),base,top).unwrap();
+ app_resources::capture_boot_image(16,15,fixture_elf(),0x5000_0000,0x7101_0000).unwrap();
+ app_resources::capture_boot_image(12,12,fixture_elf(),0x6000_0000,0x7201_0000).unwrap();
+ app_resources::capture_boot_image(17,12,fixture_elf(),0x6100_0000,0x7301_0000).unwrap();
+ app_resources::capture_boot_image(18,15,fixture_elf(),0x6200_0000,0x7401_0000).unwrap();
+ app_resources::capture_boot_image(41,10,fixture_elf(),0x6300_0000,0x7501_0000).unwrap();
+ app_resources::capture_boot_image(42,11,fixture_elf(),0x6400_0000,0x7601_0000).unwrap();
  app_resources::init(14,3,&[(15,300),(16,301),(12,154),(17,302),(18,307),(41,358),(42,359)],services);
  app_resources::reserve_successor(15,16,3,44);
  app_resources::reserve_successor(16,18,3,55);
@@ -169,13 +161,24 @@ fn fixture_elf()->Vec<u8>{
  let reserved=*next_leaves;assert_eq!(reserved,[0;17]);assert!(!app_resources::activation_permitted(16));assert!(!app_resources::accepts_ipc(16));
  FLUSHES.lock().clear();
  let shell=ipc::DOMAIN_REGISTRY.get(3).unwrap();
+ // The pool call is the Shell's alone. Row 1 (target 42) is the one reusable row here: it
+ // is free, and its first run waits for row 0's, so OPEN says to try again and marks nothing.
+ {use program_pool as p;let free=p::Entry{row:1,target:42,task:0,state:p::State::Free}.pack();
+ for (op,word) in [(p::OPEN,0),(p::CLOSE,1),(p::LIST,0)]{assert_eq!(app_resources::status(pager,p::POOL_SLOT as u64,op,word),[INVALID,0,0,0,0]);}
+ assert_eq!(app_resources::status(shell,p::POOL_SLOT as u64,p::LIST,0),[0,free,0,0,p::ROWS as u64]);
+ assert_eq!(app_resources::status(shell,p::POOL_SLOT as u64,p::OPEN,0),[RETRY,0,0,0,0]);
+ assert_eq!(app_resources::status(shell,p::POOL_SLOT as u64,p::OPEN,1),[INVALID,0,0,0,0]);
+ assert_eq!(app_resources::status(shell,p::POOL_SLOT as u64,p::CLOSE,1),[0;5]);
+ assert_eq!(app_resources::status(shell,p::POOL_SLOT as u64,p::CLOSE,0),[INVALID,0,0,0,0]);
+ assert_eq!(app_resources::status(shell,p::POOL_SLOT as u64,p::LIST,0),[0,free,0,0,p::ROWS as u64]);
+ assert_eq!(app_resources::status(shell,p::POOL_SLOT as u64,19,0),[INVALID,0,0,0,0]);}
  assert_eq!(app_resources::activation(shell,44,0,0),[0,16,16,301,0]);
  assert_eq!(app_resources::activation(shell,44,1,0),[RETRY,0,0,0,0]);
  assert_eq!(app_resources::activation(pager,44,1,0),[INVALID,0,0,0,0]);
  assert_eq!(app_resources::activation(shell,0x1_0000_002c,1,0),[INVALID,0,0,0,0]);
- assert_eq!(app_resources::status(shell,38,1),[0,15,15,300,3]);
- assert_eq!(app_resources::status(shell,38,0),[LIVE,0,0,0,0]);
- assert_eq!(app_resources::status(shell,0x1_0000_0026,1),[INVALID,0,0,0,0]);
+ assert_eq!(app_resources::status(shell,38,1,0),[0,15,15,300,3]);
+ assert_eq!(app_resources::status(shell,38,0,0),[LIVE,0,0,0,0]);
+ assert_eq!(app_resources::status(shell,0x1_0000_0026,1,0),[INVALID,0,0,0,0]);
  // Watchers: a service may watch only the program it is answering right now.
  let gpu=ProtectionDomain::new_key(53,9);let other=ProtectionDomain::new_key(54,9);let late=ProtectionDomain::new_key(55,9);
  assert_eq!(app_resources::watch(gpu,15),[DENIED,0],"no call from 15 is in flight");
@@ -190,7 +193,7 @@ fn fixture_elf()->Vec<u8>{
  assert_eq!(app_resources::retire(shell,38),[DENIED,0,0,0]);
  let task=unsafe{&*target.main_task.load(Ordering::Acquire)};
  assert!(task.state.activate());assert_eq!(task.state.try_admit(||Ok::<(),()>(())),Admission::Published);assert!(task.state.begin_dispatch(0));assert!(task.state.attach(0));
- task.state.exit();assert_eq!(app_resources::status(shell,38,0),[RETRY,0,0,0,0]);app_resources::poll_exit_notifications();assert!(app_resources::accepts_ipc(15));
+ task.state.exit();assert_eq!(app_resources::status(shell,38,0,0),[RETRY,0,0,0,0]);app_resources::poll_exit_notifications();assert!(app_resources::accepts_ipc(15));
  assert!(task.state.begin_switch_out(0));unsafe{assert!(task.state.release_after_stack_switch(0));}assert_eq!(task.state.snapshot().phase,Phase::Dead);
  // Simulate a saturated consumer. Retry survives both full queue and accepted
  // notice discarded by a nested wait; ACK alone stops periodic notifications.
@@ -210,12 +213,12 @@ fn fixture_elf()->Vec<u8>{
  assert_eq!(app_resources::ack(shell,38,0x1_0000_000f),DENIED);
  assert_eq!(app_resources::ack(shell,38,15),0);assert_eq!(app_resources::ack(shell,38,15),0);
  interrupts::TICKS.store(200,Ordering::Release);app_resources::poll_exit_notifications();assert!(shell.inbox.take().is_none());
- assert_eq!(app_resources::status(shell,38,0),[0,15,15,31,1]);assert_eq!(app_resources::retire(pager,38),[RETRY,0,0,0]);
+ assert_eq!(app_resources::status(shell,38,0,0),[0,15,15,31,1]);assert_eq!(app_resources::retire(pager,38),[RETRY,0,0,0]);
  // A holder the kernel has given up on holds nothing of the run: the row does not wait for its ack.
  service_restart::GONE.store(services[4],Ordering::Release);interrupts::TICKS.store(400,Ordering::Release);app_resources::poll_exit_notifications();
- service_restart::GONE.store(0,Ordering::Release);assert_eq!(app_resources::status(shell,38,0),[0,15,15,31,17]);
+ service_restart::GONE.store(0,Ordering::Release);assert_eq!(app_resources::status(shell,38,0,0),[0,15,15,31,17]);
  for id in &services[1..4]{assert_eq!(app_resources::ack(ipc::DOMAIN_REGISTRY.get(*id).unwrap(),38,15),0);}
- assert_eq!(app_resources::status(shell,38,0),[0,15,15,31,31]);assert_eq!(app_resources::retire(pager,38),[RETRY,0,0,0]);
+ assert_eq!(app_resources::status(shell,38,0,0),[0,15,15,31,31]);assert_eq!(app_resources::retire(pager,38),[RETRY,0,0,0]);
  paging::CLOSED.store(true,Ordering::Release);let before=*leaves;leaves[16]^=2;
  assert_eq!(app_resources::retire(pager,38),[DENIED,0,0,0]);assert_eq!(leaves[0],before[0]);assert!(FLUSHES.lock().is_empty());leaves[16]=before[16]|0x60;
  assert!(target.inbox.post([9,13,0,0,0,213],13,||true));assert!(target.inbox.answer([1,13,7,0,0,213]));
@@ -331,15 +334,15 @@ fn actual_boot_capture_joins_independent_registered_predecessor_tasks(){
   return;
  };
  use capability::{ProtectionDomain,CapabilityData};use app_resource_state::{LifecycleGrant,QUERY};
- assert_eq!(app_catalog::TARGETS,[9,12,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,56,57,58,59,60,61,62,63]);
- for pd in 1..=63{
+ assert_eq!(app_catalog::TARGETS,[9,12,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79]);
+ for pd in 1..=79{
   let key=app_catalog::by_target(pd).map_or(pd as u8,|r|if r.app==app_catalog::App::Program{organs::program_key(r.ordinal)}else{app_catalog::boot_incarnation(r.app).target as u8});
   let domain=ProtectionDomain::new_key(pd,key);
   // Deliberately distinct task namespace, with the actual context pointer
   // established by new_key. The production capturer reads these Task objects.
   unsafe{(*domain.main_task.load(Ordering::Acquire)).id=pd*10;}
  }
- assert_eq!(REGISTRY.iter().filter(|p|!p.load(Ordering::Acquire).is_null()).count(),63);
+ assert_eq!(REGISTRY.iter().filter(|p|!p.load(Ordering::Acquire).is_null()).count(),79);
  app_resources::plan_boot_apps(&app_catalog::TARGETS);
  let mut owned_leaves=Vec::new();
  for(index,row)in app_catalog::INCARNATIONS.iter().enumerate(){
@@ -350,7 +353,7 @@ fn actual_boot_capture_joins_independent_registered_predecessor_tasks(){
    leaves[page]=(0x10_0000+index as u64*0x2_0000+page as u64*4096)|5|((key as u64)<<59);
    LEAVES.lock().insert(va,&mut leaves[page]as *mut u64 as usize);
   }
-  app_resources::capture_boot_image(row.target,key,&fixture_elf(),base,top).unwrap();owned_leaves.push(leaves);
+  app_resources::capture_boot_image(row.target,key,fixture_elf(),base,top).unwrap();owned_leaves.push(leaves);
  }
  app_resources::init(14,3,&app_catalog::CONTENT,[3,1,11,13,10]);
  let shell=ipc::DOMAIN_REGISTRY.get(3).unwrap();
@@ -384,7 +387,7 @@ fn actual_boot_capture_joins_independent_registered_predecessor_tasks(){
   };
   assert!(message.contains(expected),"case {case} failed for an unrelated reason: {message}");
  }
- assert_eq!(owned_leaves.len(),45);
+ assert_eq!(owned_leaves.len(),61);
 }
 
 #[test]

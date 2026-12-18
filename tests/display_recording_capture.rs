@@ -16,8 +16,10 @@ use std::sync::Mutex;
 #[derive(Clone,Copy)]pub struct PdxMessage {pub caller_pd:u32,pub caller_task:u32,pub arg0:u64,pub arg1:u64,pub arg2:u64}
 struct Fixture {base:usize,epoch:u64,shell:bool,record:bool,spindle:bool,blocked:bool,replies:Vec<(u32,u64)>,events:Vec<[u64;3]>}
 static FIX:Mutex<Fixture>=Mutex::new(Fixture{base:0,epoch:1,shell:true,record:true,spindle:true,blocked:false,replies:Vec::new(),events:Vec::new()});
+pub mod program_pool {pub enum Holder {Display}}
+pub mod program_rows {pub fn holder_slot(_:super::program_pool::Holder,row:super::app_catalog::Row)->usize{row.lifecycle_slot}}
 pub mod app_catalog {
- pub struct Row {pub lifecycle_slot:usize}
+ #[derive(Clone,Copy)]pub struct Row {pub lifecycle_slot:usize}
  pub fn by_target(target:u32)->Option<Row>{match target{42|12=>Some(Row{lifecycle_slot:target as usize}),_=>None}}
 }
 pub mod app_lifecycle {

@@ -112,6 +112,12 @@ jobs:
         cp sexos.ini *.log gen/
         # Linked programs ride along too (artifact storage is not reachable from port containers).
         mkdir gen/bin && cp mesa-build/src/nouveau/vulkan/nvk_sexos_*_check gen/bin/ 2>/dev/null || true
+        # Stripped copies are what goes on an x17 test image (iso_root/programs/).
+        for f in gen/bin/nvk_sexos_*_check; do
+          [ -f "$f" ] || continue
+          (llvm-strip-20 -o "$f.stripped" "$f" || strip -o "$f.stripped" "$f") && mv "$f.stripped" "$f"
+        done
+        (cd gen/bin && sha256sum nvk_sexos_*_check > SHA256SUMS 2>/dev/null) || true
         cd gen
         git init -q -b "vendor/mesa-${MESA_VERSION}-gen"
         git config user.name "github-actions[bot]"

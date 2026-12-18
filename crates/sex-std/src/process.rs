@@ -408,6 +408,7 @@ fn find(runs: &[Run], id: i64) -> Option<usize> {
 /// names no run started here.
 pub fn wait(id: i64, block: bool) -> Result<Option<(u32, Option<u32>)>, i32> {
     let mut round = 0;
+    let _waiting = block.then(|| crate::sys::watch::enter(crate::sys::watch::CHILD, id as u64, 0));
     loop {
         let ended = {
             let runs = runs();

@@ -177,7 +177,7 @@ pub struct Text { font: sex_font::Font<'static>, w: usize, h: usize, acc: Vec<i3
 
 impl Text {
     pub fn new(w: usize, h: usize) -> Option<Text> {
-        Some(Text { font: sex_font::Font::new(sex_font::GEIST_MONO)?, w, h, acc: vec![0; sex_font::raster::scratch_len(w, h)], cell: vec![0; w * h] })
+        Some(Text { font: sex_font::resolve_font(true, sex_font::Weight::Regular, false)?, w, h, acc: vec![0; sex_font::raster::scratch_len(w, h)], cell: vec![0; w * h] })
     }
     pub fn width(&self, s: &str) -> usize { s.chars().count() * self.w }
     pub fn height(&self) -> usize { self.h }

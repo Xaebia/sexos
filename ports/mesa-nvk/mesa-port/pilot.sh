@@ -78,7 +78,8 @@ def path(p):
     '[lib]\ncrate-type=["staticlib"]\npath=' + path(here/'crt.rs') +
     '\n[dependencies]\nsex-std={path=' + path(repo/'crates/sex-std') + '}\n'
     'sex-libc={path=' + path(repo/'crates/sex-libc') + '}\n'
-    'sex-pdx={path=' + path(repo/'crates/sex-pdx') + '}\n')
+    'sex-pdx={path=' + path(repo/'crates/sex-pdx') + '}\n'
+    'sex-app={path=' + path(repo/'crates/sex-app') + ', default-features=false}\n')
 (out/'Cargo.toml').write_text('[workspace]\nresolver="2"\nmembers=["bitview", "crt"]\n')
 PYCRT
 # Use the integration branch's locked versions when resolving the runtime.
@@ -203,6 +204,11 @@ PYFLAGS
 )
 export BINDGEN_EXTRA_CLANG_ARGS
 printf '%s\n' "$BINDGEN_EXTRA_CLANG_ARGS" > "$out/bindgen-args"
+# Mesa 25.0.3 requires zlib or zstd for its internal disk_cache (`-Dshader-cache=enabled`
+# fails Meson configure with "Shader Cache requires compression" when both are disabled).
+# Because the SexOS LLVM SDK does not ship zlib/zstd, keep `-Dshader-cache=disabled` here
+# and persist compiled NAK SM86 pipelines via Vulkan's standard VkPipelineCache API
+# (`ports/mesa/winsys/sexos_nvk_cache.[ch]` -> `/data/cache/nvk_pipeline.bin`).
 meson setup "$out/mesa-build" "$src" --cross-file "$out/sexos.ini" --native-file "$out/native.ini" \
     --wrap-mode="$wrap_mode" -Dplatforms=[] -Dgallium-drivers=[] \
     -Dvulkan-drivers=nouveau -Dglx=disabled -Degl=disabled -Dgbm=disabled \

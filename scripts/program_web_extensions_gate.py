@@ -72,6 +72,9 @@ def main():
     time.sleep(.25)
    if typed and typed[-1]==url:break
    print(f'[gate.extensions.retype] attempt={attempt} wanted={url} typed={typed[-1] if typed else None}',flush=True)
+   # Where a lost key went (docs/ci/FLAKES.md "Lost keys"): these reach the job log.
+   for m in ('[kernel.ps2.polled]','[ps2.input_ring.drop]','[sexinput.key.uncertain]','[sexinput.key.rejected]','[shell.app.input.full]'):
+    print(f'[gate.extensions.lost_key] {m} count={t()[s:].count(m)} before={t()[:s].count(m)}',flush=True)
    if attempt==2:raise AssertionError(f'omnibox holds {typed[-1] if typed else None!r}, not {url!r}')
    q.key('esc');time.sleep(.5)
   q.key('ret');return s
@@ -95,6 +98,9 @@ def main():
   for line in ('background installed install','content script registered','dynamic rule added'):g['wait'](rf'\[web.extension.console\] id=recolour-sample level=0 {line}',s,120)
   g['wait'](r'\[web.extension.rules\] id=recolour-sample dynamic=1 session=0 rules=2',s,60)
   assert '/sample.crx' in hits,hits
+  # A fetch still in flight from the page load before the install (when nothing was
+  # blocked) can land after the clear above; count only requests of this load.
+  hits.clear()
   s=go(page);g['wait'](loaded,s,600)
   g['wait'](r'\[web.console\] level=0 extension content script ran',s,60)
   # Isolated worlds (N7d): the content script has a world of its own over the page's

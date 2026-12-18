@@ -480,6 +480,12 @@ fn read_frame_blocking(stream: &mut TcpStream, dec: &mut FrameDecoder) -> Result
     }
 }
 
+/// This computer's tether id, read once.
+fn mac_id() -> String {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(crate::discovery::mac_id).clone()
+}
+
 fn perform_host_handshake(
     stream: &mut TcpStream,
     dec: &mut FrameDecoder,
@@ -488,10 +494,13 @@ fn perform_host_handshake(
     // 1. Send magic + Hello
     let mut hello_wire = Vec::new();
     hello_wire.extend_from_slice(&MAGIC);
+    // `mac_id`: the app keeps it, and a search after a failed connect takes only this
+    // computer's answer (tether-proto discovery).
     let hello_json = format!(
-        "{{\"role\":\"host-bridge\",\"version\":{},\"auth_required\":{}}}",
+        "{{\"role\":\"host-bridge\",\"version\":{},\"auth_required\":{},\"mac_id\":\"{}\"}}",
         tether_proto::frame::PROTOCOL_VERSION,
-        pin.is_some()
+        pin.is_some(),
+        mac_id()
     );
     Frame::control(FrameKind::Hello, hello_json.into_bytes()).encode(&mut hello_wire);
     stream.write_all(&hello_wire).map_err(|e| e.to_string())?;
@@ -1515,6 +1524,9 @@ pub fn run_serve(cfg: BridgeConfig) -> Result<(), String> {
     let _ctrl = spawn_control_server(cfg.control_addr.clone(), Arc::clone(&state))?;
     let listener = TcpListener::bind(&cfg.listen_addr).map_err(|e| e.to_string())?;
     eprintln!("tether-bridge v2 listening on {}", cfg.listen_addr);
+    if let Ok(addr) = listener.local_addr() {
+        crate::discovery::start(addr.port(), &mac_id());
+    }
     eprintln!("  control port : {} (for `tether-bridge mcp` & CLI)", cfg.control_addr);
     if let Some(pin) = &cfg.pin {
         eprintln!("  pairing PIN  : {}  (enter in SexOS Tether app)", pin);
