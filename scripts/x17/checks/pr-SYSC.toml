@@ -1,0 +1,11 @@
+# Spindle `score syscalls` names the busiest domains (pd, name, per second), so an
+# idle x17 that spins can say which service does it.
+name = "pr-SYSC"
+about = "score syscalls prints the machine rate and the busiest domains by name"
+proof = "P3"
+
+[[step]]
+send = "score syscalls"
+wait = 8
+expect = ['score syscalls domains=\d+ syscalls_per_s=\d+ total_syscalls=\d+', 'score syscalls pd=\d+ name=\S* per_s=\d+']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

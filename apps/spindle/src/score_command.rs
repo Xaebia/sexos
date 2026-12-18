@@ -140,33 +140,54 @@ fn frame(sb: &mut Scrollback) {
     }
 }
 
-fn sum_domain_syscalls() -> (u32, u64) {
-    let mut domains = 0u32;
-    let mut total = 0u64;
-    let mut cur = 0u32;
-    for _ in 0..256 {
+/// Domains read for the per-domain list (pd numbers seen by `system_stats::next`).
+const TOP_DOMAINS: usize = 256;
+/// Busiest domains listed by `score syscalls`.
+const TOP_SHOWN: usize = 8;
+
+/// (pd, syscalls so far) of every domain, in `next` order; the count of entries.
+fn domain_syscalls(out: &mut [(u32, u64); TOP_DOMAINS]) -> usize {
+    let (mut n, mut cur) = (0usize, 0u32);
+    while n < TOP_DOMAINS {
         let Some(pd) = system_stats::next(cur) else { break };
-        if let Some(d) = system_stats::domain(pd) {
-            domains += 1;
-            total = total.saturating_add(d.syscalls);
-        }
+        if let Some(d) = system_stats::domain(pd) { out[n] = (pd, d.syscalls); n += 1; }
         cur = pd;
     }
-    (domains, total)
+    n
 }
 
+/// `score syscalls`: the machine's rate over one second, then the busiest domains
+/// with their names, so a spinning service on the x17 is named, not guessed.
 fn syscalls(sb: &mut Scrollback) {
-    let (_, before) = sum_domain_syscalls();
+    let mut before = [(0u32, 0u64); TOP_DOMAINS];
+    let mut after = [(0u32, 0u64); TOP_DOMAINS];
+    let nb = domain_syscalls(&mut before);
     let t0 = sex_pdx::get_ticks();
     loop {
         let elapsed = sex_pdx::get_ticks().saturating_sub(t0);
         if elapsed >= 1_000 { break; }
         let _ = sex_pdx::sys_wait_self_ticks((1_000 - elapsed).min(64));
     }
-    let (domains, after) = sum_domain_syscalls();
+    let na = domain_syscalls(&mut after);
     let elapsed_ms = sex_pdx::get_ticks().saturating_sub(t0).max(1);
-    let rate = after.saturating_sub(before).saturating_mul(1_000) / elapsed_ms;
-    say!(sb, "score syscalls domains={} syscalls_per_s={} total_syscalls={}", domains, rate, after);
+    // Per-domain rate: a domain new since the first read counts from zero.
+    let mut rates = [(0u32, 0u64); TOP_DOMAINS];
+    let (mut total_before, mut total_after) = (0u64, 0u64);
+    for &(_, c) in &before[..nb] { total_before = total_before.saturating_add(c); }
+    for (i, &(pd, c)) in after[..na].iter().enumerate() {
+        total_after = total_after.saturating_add(c);
+        let was = before[..nb].iter().find(|e| e.0 == pd).map_or(0, |e| e.1);
+        rates[i] = (pd, c.saturating_sub(was).saturating_mul(1_000) / elapsed_ms);
+    }
+    let rate = total_after.saturating_sub(total_before).saturating_mul(1_000) / elapsed_ms;
+    say!(sb, "score syscalls domains={} syscalls_per_s={} total_syscalls={}", na, rate, total_after);
+    let top = &mut rates[..na];
+    top.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    for &(pd, r) in top.iter().take(TOP_SHOWN).filter(|e| e.1 > 0) {
+        let name = system_stats::name(pd);
+        let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        say!(sb, "score syscalls pd={} name={} per_s={}", pd, core::str::from_utf8(&name[..len]).unwrap_or("?"), r);
+    }
 }
 
 /// Bytes logged so far.
