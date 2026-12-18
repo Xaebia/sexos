@@ -68,6 +68,10 @@ fn a_list_word_round_trips_and_a_wrong_one_is_refused() {
     assert_eq!(Entry::unpack(Entry { task: 0, ..entry }.pack()), None, "a running row has a task");
     assert_eq!(Entry::unpack(Entry { task: 7, ..free }.pack()), None, "a free row has none");
     assert_eq!(Entry::unpack(entry.pack() | 7 << 56), None);
+    let open = Entry { row: 1, target: 42, task: 0, state: State::Open };
+    assert_eq!(Entry::unpack(open.pack()), Some(open));
+    assert_eq!(Entry::unpack(Entry { task: 7, ..open }.pack()), None, "an open row has no run");
+    assert_eq!(POOL_SLOT, 239);
 
     let ending = Entry { row: 10, target: 57, task: 3, state: State::Ending };
     assert_eq!(list_decode([entry.pack(), ending.pack(), 0, 11]), Some(([Some(entry), Some(ending), None], 11)));
@@ -77,12 +81,11 @@ fn a_list_word_round_trips_and_a_wrong_one_is_refused() {
 }
 
 #[test]
-fn an_open_answer_must_name_a_real_row_its_target_and_a_task() {
-    assert_eq!(opened([9, 56, 77]), Some(Opened { row: 9, target: 56, task: 77 }));
-    assert_eq!(opened([9, 57, 77]), None);
-    assert_eq!(opened([ROWS as u64, 56, 77]), None);
-    assert_eq!(opened([9, 56, 0]), None);
-    assert_eq!(opened([9, 56, 1 << 32]), None);
+fn an_open_answer_must_name_a_real_row_and_its_target() {
+    assert_eq!(opened([9, 56]), Some(Opened { row: 9, target: 56 }));
+    assert_eq!(opened([9, 57]), None);
+    assert_eq!(opened([ROWS as u64, 56]), None);
+    assert_eq!(opened([9, 56 | 1 << 32]), None);
 }
 
 #[test]

@@ -30,7 +30,7 @@ pub const PROVIDER_BASE: usize = 400;
 /// Slots in one capability table (the kernel's `CAPABILITY_SLOT_COUNT`).
 pub const TABLE_SLOTS: usize = 1024;
 /// The Shell's slot for the pool itself. Only its holder may `OPEN`, `CLOSE` or `LIST`.
-pub const POOL_SLOT: usize = 262;
+pub const POOL_SLOT: usize = 239;
 
 /// The domain (and main task) of each row.
 pub const TARGETS: [u32; ROWS] = [
@@ -117,11 +117,14 @@ const _: () = {
 
 /// The system call number (equal to `app_lifecycle::SYS_INFO`; `lib.rs` asserts it).
 pub const SYS: u64 = 63;
-/// Start a run in a free row. Second result word: row, third: target, fourth: task.
-/// All or nothing: on any other status no row changed.
+/// Take a free row and make what a run needs in it (domain, view, grants). The word is
+/// 0. Answers the row and its target. All or nothing: on any other status no row
+/// changed. The Shell then loads the program through the row's activation slot with
+/// `app_lifecycle::load_program`, the same path BOOT rows use.
 pub const OPEN: u64 = 16;
-/// End the bookkeeping of a row whose run has ended and whose holders have all
-/// acknowledged. The row's domain, view and slots stay and are used again.
+/// Give a row back: one that was opened and never loaded, or one whose run has ended
+/// and whose holders have all acknowledged. Its domain, view and slots stay and are
+/// used again.
 pub const CLOSE: u64 = 17;
 /// Read up to `LIST_ENTRIES` rows from a cursor.
 pub const LIST: u64 = 18;
@@ -141,6 +144,8 @@ pub enum State {
     Running = 1,
     /// The run has ended; holders are still letting go. `CLOSE` answers `RETRY`.
     Ending = 2,
+    /// Opened, no program loaded yet.
+    Open = 3,
 }
 
 /// One row as `LIST` reports it, packed in a word that is never zero.
@@ -151,10 +156,10 @@ impl Entry {
         (self.state as u64 + 1) << 56 | (self.row as u64) << 48 | (self.target as u64) << 32 | self.task as u64
     }
     pub const fn unpack(word: u64) -> Option<Self> {
-        let state = match word >> 56 { 1 => State::Free, 2 => State::Running, 3 => State::Ending, _ => return None };
+        let state = match word >> 56 { 1 => State::Free, 2 => State::Running, 3 => State::Ending, 4 => State::Open, _ => return None };
         let entry = Self { row: (word >> 48) as u8, target: (word >> 32) as u16, task: word as u32, state };
         if entry.row as usize >= ROWS || TARGETS[entry.row as usize] != entry.target as u32 { return None; }
-        if matches!(state, State::Free) != (entry.task == 0) { return None; }
+        if matches!(state, State::Free | State::Open) != (entry.task == 0) { return None; }
         Some(entry)
     }
 }
@@ -173,12 +178,11 @@ pub fn list_decode(words: [u64; 4]) -> Option<([Option<Entry>; LIST_ENTRIES], us
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Opened { pub row: usize, pub target: u32, pub task: u32 }
+pub struct Opened { pub row: usize, pub target: u32 }
 /// Checks an `OPEN` answer before the Shell trusts its numbers.
-pub fn opened(words: [u64; 3]) -> Option<Opened> {
+pub fn opened(words: [u64; 2]) -> Option<Opened> {
     let row = usize::try_from(words[0]).ok()?;
-    let task = u32::try_from(words[2]).ok().filter(|task| *task != 0)?;
-    (target_of(row).map(u64::from) == Some(words[1])).then(|| Opened { row, target: words[1] as u32, task })
+    (target_of(row).map(u64::from) == Some(words[1])).then(|| Opened { row, target: words[1] as u32 })
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -189,12 +193,11 @@ fn call(op: u64, word: u64) -> Result<[u64; 4], u64> {
         lateout("r10") c, lateout("r8") d, out("rcx") _, out("r11") _, options(nostack)); }
     if status == OK { Ok([a, b, c, d]) } else { Err(status) }
 }
-/// Starts the program whose image the Shell prepared under `image` (a program store
-/// handle) in a free row.
+/// Takes a free row. Load the program next, on `slot(Holder::Shell, Grant::Activation, row)`.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub fn open(image: u64) -> Result<Opened, u64> {
-    let r = call(OPEN, image)?;
-    opened([r[0], r[1], r[2]]).ok_or(INVALID)
+pub fn open() -> Result<Opened, u64> {
+    let r = call(OPEN, 0)?;
+    opened([r[0], r[1]]).ok_or(INVALID)
 }
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn close(row: usize) -> Result<(), u64> { call(CLOSE, row as u64).map(|_| ()) }

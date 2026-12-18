@@ -13,8 +13,10 @@ pub const BUSY: u64 = 5;
 pub enum Row {
     /// No run. `used` says the row's domain and view exist from an earlier run.
     Free { used: bool },
-    /// A run is being put together; nothing may read the row yet.
+    /// The row's domain, view and grants are being made; nothing may read the row yet.
     Opening,
+    /// Opened: everything a run needs is there, no program is loaded.
+    Open,
     Running { task: u32 },
     /// The run ended; `owed` holds one bit per holder that has not let go.
     Ending { task: u32, owed: u64 },
@@ -36,13 +38,19 @@ impl<const N: usize> Pool<N> {
         self.rows[row] = Row::Opening;
         Ok((row, used))
     }
-    /// The run was started in a reserved row.
-    pub fn opened(&mut self, row: usize, task: u32) -> Result<(), u64> {
-        if task == 0 || self.row(row) != Some(Row::Opening) { return Err(INVALID); }
+    /// Everything was made in a reserved row: `OPEN` answers OK.
+    pub fn opened(&mut self, row: usize) -> Result<(), u64> {
+        if self.row(row) != Some(Row::Opening) { return Err(INVALID); }
+        self.rows[row] = Row::Open;
+        Ok(())
+    }
+    /// A program was loaded into an open row and its run `task` started.
+    pub fn loaded(&mut self, row: usize, task: u32) -> Result<(), u64> {
+        if task == 0 || self.row(row) != Some(Row::Open) { return Err(INVALID); }
         self.rows[row] = Row::Running { task };
         Ok(())
     }
-    /// A reserved row could not be started. `used`: its domain and view exist (they did
+    /// A reserved row could not be made. `used`: its domain and view exist (they did
     /// before, or the failed attempt made them and they are kept).
     pub fn abandon(&mut self, row: usize, used: bool) -> Result<(), u64> {
         if self.row(row) != Some(Row::Opening) { return Err(INVALID); }
@@ -66,17 +74,18 @@ impl<const N: usize> Pool<N> {
             _ => Err(INVALID),
         }
     }
-    /// `CLOSE`: the row becomes free only when its run has ended and nobody holds it.
+    /// `CLOSE`: the row becomes free when it never ran, or when its run has ended and
+    /// nobody holds it.
     pub fn close(&mut self, row: usize) -> u64 {
         match self.row(row) {
-            Some(Row::Ending { owed: 0, .. }) => { self.rows[row] = Row::Free { used: true }; OK }
+            Some(Row::Ending { owed: 0, .. }) | Some(Row::Open) => { self.rows[row] = Row::Free { used: true }; OK }
             Some(Row::Ending { .. }) | Some(Row::Opening) => RETRY,
             Some(Row::Running { .. }) => BUSY,
             Some(Row::Free { .. }) | None => INVALID,
         }
     }
     /// `LIST` from `cursor`: up to `M` rows as (row, task, state) with state 0 free,
-    /// 1 running, 2 ending, and the next cursor (`N` at the end). A row that is being
+    /// 1 running, 2 ending, 3 open, and the next cursor (`N` at the end). A row that is being
     /// opened reads as free: its run does not exist yet.
     pub fn list<const M: usize>(&self, cursor: usize) -> Result<([Option<(usize, u32, u8)>; M], usize), u64> {
         if cursor > N { return Err(INVALID); }
@@ -88,6 +97,7 @@ impl<const N: usize> Pool<N> {
                 Row::Free { .. } | Row::Opening => (next, 0, 0),
                 Row::Running { task } => (next, task, 1),
                 Row::Ending { task, .. } => (next, task, 2),
+                Row::Open => (next, 0, 3),
             });
             next += 1;
         }
