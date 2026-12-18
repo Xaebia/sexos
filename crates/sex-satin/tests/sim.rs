@@ -121,10 +121,11 @@ impl Gpu {
         let regs = q.get(qmd::REGISTER_COUNT_V) as u32;
         let shared_bytes = q.get(qmd::SHARED_MEMORY_SIZE) as usize;
         let uses_bar = q.get(qmd::BARRIER_COUNT) > 0;
+        let local_bytes = q.get(qmd::SHADER_LOCAL_MEMORY_LOW_SIZE) as u32;
         for gz in 0..groups[2] {
             for gy in 0..groups[1] {
                 for gx in 0..groups[0] {
-                    let env = Env { prog, cb0, cb0_size, regs, ctaid: [gx, gy, gz], uses_bar };
+                    let env = Env { local_bytes, prog, cb0, cb0_size, regs, ctaid: [gx, gy, gz], uses_bar };
                     self.workgroup(&env, local, shared_bytes);
                 }
             }
@@ -148,7 +149,7 @@ impl Gpu {
                     let n = ths.len() as u32;
                     let mut p = [false; 8];
                     p[7] = true;
-                    ths.push(Th { r: [0; 256], p, pc: env.prog, tid: [tx, ty, tz], lane: n % 32, at: None, done: false });
+                    ths.push(Th { r: [0; 256], p, pc: env.prog, tid: [tx, ty, tz], lane: n % 32, at: None, done: false, local: Vec::new() });
                 }
             }
         }
@@ -398,6 +399,17 @@ impl Gpu {
                     };
                     use core::cmp::Ordering::*;
                     let v = match (cmp, ord) {
+                        (7, o) => o.is_some(),
+                        (8, o) => o.is_none(),
+                        (9..=14, None) => true,
+                        (9..=14, Some(o)) => match cmp - 8 {
+                            1 => o == Less,
+                            2 => o == Equal,
+                            3 => o != Greater,
+                            4 => o == Greater,
+                            5 => o != Equal,
+                            _ => o != Less,
+                        },
                         (_, None) => false,
                         (1, Some(o)) => o == Less,
                         (2, Some(o)) => o == Equal,
@@ -450,12 +462,112 @@ impl Gpu {
                     }
                     set(&mut r, d, v.to_bits());
                 }
+                (_, 0x305) if bit(72) => {
+                    // F2I.TRUNC.NTZ (S32): NaN 0, saturating.
+                    assert_eq!((f(76, 2), f(78, 2), f(84, 2)), (3, 3, 2), "F2I.S32.TRUNC fields");
+                    let x = fl(reg(&r, f(32, 8)));
+                    set(&mut r, d, if x.is_nan() { 0 } else { x as i32 as u32 });
+                }
                 (_, 0x305) => {
                     // F2I.FTZ.U32.TRUNC.NTZ.
                     assert_eq!((f(76, 2), f(78, 2), f(80, 1), f(84, 2)), (3, 3, 1, 2), "F2I.U32.TRUNC fields");
                     let x = fl(reg(&r, f(32, 8)));
                     let v = if x.is_nan() || x <= 0.0 { 0 } else if x >= 4294967296.0 { u32::MAX } else { x as u32 };
                     set(&mut r, d, v);
+                }
+                (_, 0x307) => {
+                    // FRND.FLOOR / .CEIL / .TRUNC.
+                    let x = fl(reg(&r, f(32, 8)));
+                    let v = match f(78, 2) {
+                        1 => x.floor(),
+                        2 => x.ceil(),
+                        3 => x.trunc(),
+                        _ => panic!("FRND mode"),
+                    };
+                    set(&mut r, d, v.to_bits());
+                }
+                (0x007, _) => {
+                    // SEL d, a, b, p.
+                    let b = src_b(&r, self);
+                    let pick = p[f(87, 3) as usize] != bit(90);
+                    set(&mut r, d, if pick { a } else { b });
+                }
+                (0x017, _) => {
+                    // IMNMX: !PT picks the larger.
+                    let b = src_b(&r, self);
+                    let min = p[f(87, 3) as usize] != bit(90);
+                    let v = if bit(73) {
+                        let (x, y) = (a as i32, b as i32);
+                        (if min { x.min(y) } else { x.max(y) }) as u32
+                    } else if min {
+                        a.min(b)
+                    } else {
+                        a.max(b)
+                    };
+                    set(&mut r, d, v);
+                }
+                (_, 0x81c) => {
+                    // PLOP3.LUT p, PT, a, b, c, lut, 0x0.
+                    let pr = |at: u32, neg: u32| p[f(at, 3) as usize] != bit(neg);
+                    let (x, y, z) = (pr(87, 90), pr(77, 80), pr(68, 71));
+                    let lut = (f(64, 3) | f(72, 5) << 3) as u32;
+                    let idx = (x as u32) << 2 | (y as u32) << 1 | z as u32;
+                    assert_eq!(f(84, 3), 7, "PLOP3 second result is PT");
+                    let pd = f(81, 3) as usize;
+                    if pd != 7 {
+                        p[pd] = lut >> idx & 1 == 1;
+                    }
+                }
+                (_, 0x9a8) | (_, 0x3a9) | (_, 0x98e) => {
+                    // ATOMG.E.<op> / ATOMG.E.CAS / RED.E.<op>, 64-bit address.
+                    assert!(bit(72), "64-bit address");
+                    let an = f(24, 8);
+                    let addr = reg(&r, an) as u64 | (reg(&r, an + 1) as u64) << 32;
+                    let va = (addr as i64 + ((f(40, 24) as i64) << 40 >> 40)) as u64;
+                    assert!(va % 4 == 0, "atomic at {va:#x} not aligned");
+                    let old = self.r32(va);
+                    let x = reg(&r, f(32, 8));
+                    let new = if opc == 0x3a9 {
+                        if old == x { reg(&r, f(64, 8)) } else { old }
+                    } else {
+                        atom_op(f(87, 3) as u32 | if opc == 0x9a8 { (f(90, 1) as u32) << 3 } else { 0 }, bit(73), old, x)
+                    };
+                    self.w32(va, new);
+                    if opc != 0x98e {
+                        set(&mut r, d, old);
+                    }
+                }
+                (_, 0x38c) | (_, 0x38d) => {
+                    // ATOMS.<op> / ATOMS.CAS: [Ra.Xn + off], scale 1 << bits 78..79 (nvdisasm).
+                    let off = ((f(40, 24) as i64) << 40 >> 40) as i64;
+                    let ad = (((reg(&r, f(24, 8)) as i64) << f(78, 2)) + off) as usize;
+                    assert!(ad % 4 == 0 && ad + 4 <= shared.len(), "shared atomic {ad:#x} outside {} bytes", shared.len());
+                    let old = u32::from_le_bytes(shared[ad..ad + 4].try_into().unwrap());
+                    let x = reg(&r, f(32, 8));
+                    let new = if opc == 0x38d {
+                        if old == x { reg(&r, f(64, 8)) } else { old }
+                    } else {
+                        atom_op(f(87, 4) as u32, bit(73), old, x)
+                    };
+                    shared[ad..ad + 4].copy_from_slice(&new.to_le_bytes());
+                    set(&mut r, d, old);
+                }
+                (_, 0x983) | (_, 0x387) => {
+                    // LDL / STL, 32-bit, within the QMD's local memory per thread.
+                    assert_eq!(f(73, 3), 4, "32-bit local access");
+                    let off = ((f(40, 24) as i64) << 40 >> 40) as i64;
+                    let ad = (reg(&r, f(24, 8)) as i64 + off) as usize;
+                    assert!(ad % 4 == 0 && ad + 4 <= env.local_bytes as usize, "local access {ad:#x} outside {} bytes", env.local_bytes);
+                    if th.local.len() < ad + 4 {
+                        th.local.resize(ad + 4, 0);
+                    }
+                    if opc == 0x983 {
+                        let v = u32::from_le_bytes(th.local[ad..ad + 4].try_into().unwrap());
+                        set(&mut r, d, v);
+                    } else {
+                        let v = reg(&r, f(32, 8));
+                        th.local[ad..ad + 4].copy_from_slice(&v.to_le_bytes());
+                    }
                 }
                 (_, 0x308) => {
                     // MUFU: SIN/COS take revolutions. The hardware is good to about 2^-22;
@@ -469,6 +581,7 @@ impl Gpu {
                         3 => x.log2(),
                         4 => 1.0 / x,
                         5 => 1.0 / x.sqrt(),
+                        8 => x.sqrt(),
                         m => panic!("MUFU {m}"),
                     };
                     set(&mut r, d, (v as f32).to_bits());
@@ -502,7 +615,21 @@ impl Gpu {
     }
 }
 
+/// An atomic's new value: ADD, MIN, MAX (signed with `.S32`), EXCH.
+fn atom_op(op: u32, signed: bool, old: u32, x: u32) -> u32 {
+    match op {
+        0 => old.wrapping_add(x),
+        1 if signed => (old as i32).min(x as i32) as u32,
+        1 => old.min(x),
+        2 if signed => (old as i32).max(x as i32) as u32,
+        2 => old.max(x),
+        8 => x,
+        o => panic!("atomic op {o}"),
+    }
+}
+
 struct Env {
+    local_bytes: u32,
     prog: u64,
     cb0: u64,
     cb0_size: u32,
@@ -527,6 +654,8 @@ struct Th {
     lane: u32,
     at: Option<Ev>,
     done: bool,
+    /// Local memory (register spills), grown on first touch.
+    local: Vec<u8>,
 }
 
 /// The channel memory as the simulated GPU sees it: GPFIFO entries pointing at push
@@ -1000,6 +1129,45 @@ fn unrolled_loops_fused_math_and_halves_compute_what_the_shader_says() {
         let want = [s, t, u, half_bits_to_f32(halves[g % 8]), half_bits_to_f32(halves[(g + 3) % 8]), p, 4.0];
         for (n, w) in want.iter().enumerate() {
             assert_eq!(got[g * 7 + n], w.to_bits(), "invocation {g} output {n}: {} vs {w}", f32::from_bits(got[g * 7 + n]));
+        }
+    }
+}
+
+/// std's float math for the stage V4 references.
+struct StdMath;
+impl sex_bobbin::samples::lang::FloatMath for StdMath {
+    fn floor(&self, x: f32) -> f32 { x.floor() }
+    fn ceil(&self, x: f32) -> f32 { x.ceil() }
+    fn trunc(&self, x: f32) -> f32 { x.trunc() }
+    fn fma(&self, a: f32, b: f32, c: f32) -> f32 { a.mul_add(b, c) }
+    fn powf(&self, x: f32, y: f32) -> f32 { x.powf(y) }
+    fn ln(&self, x: f32) -> f32 { x.ln() }
+    fn exp2(&self, x: f32) -> f32 { x.exp2() }
+    fn log2(&self, x: f32) -> f32 { x.log2() }
+    fn sqrt(&self, x: f32) -> f32 { x.sqrt() }
+    fn tanh(&self, x: f32) -> f32 { x.tanh() }
+}
+
+/// Stage V4: conditions, selects, phis, nested ifs, break/continue, signed and float
+/// math, conversions, comparisons, vectors and atomics, each kernel run on the
+/// simulated GPU against plain Rust (the same cases `run bobbinsuite` runs on the RTX).
+#[test]
+fn shader_language_kernels_run() {
+    use sex_bobbin::samples::lang;
+    for case in lang::cases(&StdMath) {
+        let k = compile(&case.spirv).unwrap_or_else(|e| panic!("{}: {e:?}", case.name));
+        let mut cx = Ctx::new();
+        let mut root = Root::default();
+        let vas: Vec<u64> = case.buffers.iter().map(|b| cx.buffer_u32(b)).collect();
+        for (n, (va, b)) in vas.iter().zip(&case.buffers).enumerate() {
+            root.set_buffer(n as u32, *va, (b.len() * 4) as u32).unwrap();
+        }
+        cx.run(&k, &mut root, [1, 1, 1]);
+        for (binding, want, tol) in &case.checks {
+            let got = cx.read(vas[*binding], want.len());
+            for (i, ((&g, &w), &t)) in got.iter().zip(want).zip(tol).enumerate() {
+                assert!(lang::close(g, w, t), "{} binding {binding} word {i}: got {g:#010x} ({}) want {w:#010x} ({})", case.name, f32::from_bits(g), f32::from_bits(w));
+            }
         }
     }
 }
