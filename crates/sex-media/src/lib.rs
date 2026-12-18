@@ -777,8 +777,8 @@ pub struct Player {
     wants_sound: bool,
     /// Unified 4K60 scanout pacing gate & `[media.4k60]` telemetry shared across players.
     gate: SharedPresentGate,
-    /// Honest hardware decode capability probe (`SoftwareFallback` unless HW lease bound).
-    hw_probe: HwDecodeProbe,
+    /// Honest hardware decode capability probe & automatic software-fallback gate.
+    hw_gate: hw_decode::HwDecodeGate,
 }
 
 /// Sound queued before it starts: half a second.
@@ -793,16 +793,17 @@ impl Player {
         let cap = (QUEUE_BYTES / (w * h * 4).max(1)).clamp(2, QUEUE_MAX);
         let (fps_num, fps_den) = match dec.info.fps {
             (num, den) if num > 0 && den > 0 => (num, den),
-            _ => (60, 1),
+            _ => (0, 0),
         };
         let frame_period_us = match dec.info.fps {
             (num, den) if num > 0 && den > 0 => {
-                ((1_000_000i64 * i64::from(den)) / i64::from(num)).clamp(4_166, 100_000)
+                ((1_000_000i64 * i64::from(den)) / i64::from(num))
+                    .clamp(sex_scanout_pacing::MIN_FRAME_PERIOD_US, 100_000)
             }
-            _ => 16_667,
+            _ => sex_scanout_pacing::DEFAULT_FRAME_PERIOD_US,
         };
-        let hw_probe = hw_decode::probe_hw_decode();
-        let gate = SharedPresentGate::new(fps_num, fps_den, hw_probe.backend);
+        let hw_gate = hw_decode::HwDecodeGate::default_software();
+        let gate = SharedPresentGate::new(fps_num, fps_den, hw_gate.active.backend);
         // Pre-allocate ring buffers up front (up to 8 slots) so the hot decode loop
         // performs zero per-frame heap allocations or zero-fills.
         let prealloc = if pictures { (cap + 1).min(8) } else { 0 };
@@ -823,7 +824,7 @@ impl Player {
             skip_until: i64::MIN, error: None, silence: None, shown: 0, heard: 0, late_ms: 0,
             dropped_late: 0, last_decode_us: 0, last_late_us: 0, last_present_wall_us: 0, frame_period_us, drop_late: false,
             volume: 100, muted: false, effects: None, priming: false, prime_from: 0, wants_sound,
-            gate, hw_probe,
+            gate, hw_gate,
         };
         if paused {
             p.clock.paused = true;
@@ -881,10 +882,32 @@ impl Player {
     pub fn set_drop_late(&mut self, drop_late: bool) { self.drop_late = drop_late; }
     pub fn last_decode_us(&self) -> u64 { self.last_decode_us }
     pub fn last_late_us(&self) -> i64 { self.last_late_us }
-    pub fn hw_probe(&self) -> &HwDecodeProbe { &self.hw_probe }
+    pub fn hw_probe(&self) -> &HwDecodeProbe { &self.hw_gate.active }
+    pub fn hw_gate(&self) -> hw_decode::HwDecodeGate { self.hw_gate }
+    /// Select hardware decode ONLY when both `probe.hw_available` and `x17_validated` hold;
+    /// otherwise remains on software decoding.
+    pub fn select_hw_decode(&mut self, probe: HwDecodeProbe, x17_validated: bool) {
+        self.hw_gate = hw_decode::HwDecodeGate::select(probe, x17_validated);
+        self.gate.pacer.set_backend(self.hw_gate.active.backend);
+    }
     pub fn set_hw_probe(&mut self, probe: HwDecodeProbe) {
-        self.hw_probe = probe;
-        self.gate.pacer.set_backend(probe.backend);
+        self.select_hw_decode(probe, false);
+    }
+    /// Configure pacing with the active panel's real mode refresh rate in Hz (e.g. `360` on x17).
+    pub fn set_panel_refresh_hz(&mut self, hz: u32) {
+        self.gate.set_panel_refresh_hz(hz);
+        if self.dec.info.fps.0 == 0 || self.dec.info.fps.1 == 0 {
+            self.frame_period_us = self.gate.panel_period_us();
+        }
+    }
+    /// Seamlessly fall back to software decoding on hardware decode error or hang.
+    pub fn fallback_to_software(&mut self, reason: &'static str) -> bool {
+        if self.hw_gate.on_decode_error(reason) {
+            self.gate.pacer.set_backend(self.hw_gate.active.backend);
+            true
+        } else {
+            false
+        }
     }
     /// Unified `[media.4k60]` playback telemetry snapshot.
     pub fn telemetry(&self) -> PlaybackTelemetry {
@@ -1237,6 +1260,9 @@ impl Player {
         }
         match got {
             Err(e) => {
+                if self.hw_gate.on_decode_error("hw_decode_error_fallback") {
+                    self.gate.pacer.set_backend(self.hw_gate.active.backend);
+                }
                 self.free.push(px);
                 self.fail(e);
                 true
@@ -1252,6 +1278,12 @@ impl Player {
                 true
             }
             Ok(NextUs::Picture { at_us }) => {
+                if self
+                    .hw_gate
+                    .check_decode_hang(dec_us, hw_decode::HW_DECODE_HANG_BUDGET_US)
+                {
+                    self.gate.pacer.set_backend(self.hw_gate.active.backend);
+                }
                 self.last_decode_us = dec_us;
                 self.gate.pacer.record_decoded(dec_us);
                 let (num, den) = match self.dec.info.fps { (0, _) | (_, 0) => (25, 1), f => f };

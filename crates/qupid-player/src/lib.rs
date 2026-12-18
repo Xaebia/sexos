@@ -339,6 +339,7 @@ impl QupidPlayer {
                     self.segments = from_chapters(&self.chapters, self.duration_ms);
                     self.chapter_starts = self.chapters.iter().map(|c| c.start_ms).collect();
                     p.set_drop_late(true);
+                    p.set_panel_refresh_hz(window.panel_refresh_hz());
                     p.set_sound_effects(self.effects);
                     if self.muted {
                         p.set_muted(true);

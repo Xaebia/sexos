@@ -809,6 +809,7 @@ fn play(window: &mut Window, src: Box<dyn Source>, ui: &mut Ui, start_ms: u64, p
     }
     let mut player = Player::new(dec, w, h, true, false);
     player.set_drop_late(true);
+    player.set_panel_refresh_hz(window.panel_refresh_hz());
     if ui.muted { player.set_muted(true); }
     player.set_sound_effects(ui.effects);
     if info.sample_rate > 0 && !player.has_sound() {

@@ -3,11 +3,33 @@
 //! command-streamer ring builder, surface descriptors, and hardware probe.
 //!
 //! References studied for hardware register & command packet layout (no code copied):
-//! - Linux `i915`: `drivers/gpu/drm/i915/gt/intel_engine_cs.c`, `intel_engine_regs.h`,
-//!   `intel_engine_types.h`, `intel_gt_regs.h`, `intel_lrc.c` (MIT).
+//! - Linux `i915` (`drivers/gpu/drm/i915/`, MIT):
+//!   - `gt/intel_engine_cs.c`: `intel_engines_init_mmio`, `intel_engine_init_registers`,
+//!     `engine_mask` & `GEN11_GT_VEBOX_VDBOX_DISABLE` fuse probing (`intel_gt_init_hw`).
+//!   - `gt/intel_engine_regs.h`: `GEN11_BSD_RING_BASE` (`0x1c0000`),
+//!     `GEN11_BSD3_RING_BASE` (`0x1c4000`), `GEN11_VEBOX_RING_BASE` (`0x1c8000`),
+//!     `GEN11_VCS_SFC_LOCK_STATUS`, `GEN12_SFC_DONE`, `RING_EXECLIST_*`.
+//!   - `gt/intel_gt_regs.h`: `GEN11_GT_VEBOX_VDBOX_DISABLE` (`0x9140`),
+//!     `FORCEWAKE_MEDIA_VDBOX_GEN11`, `FORCEWAKE_MEDIA_VEBOX_GEN11`.
+//!   - `gt/intel_lrc.c`: `gen12_xcs_offsets`, `gen12_init_regs`, execlist context layout.
+//!   - `gt/intel_engine_types.h`: `VIDEO_DECODE_CLASS`, `VIDEO_ENHANCE_CLASS`.
+//!   - `gt/uc/intel_guc_submission.c` & `gt/uc/intel_guc_hwconfig.c`: studied for GuC-VDBox
+//!     interface boundaries (SexOS drives `VCS0` / `VECS0` via Gen12 execlists without GuC).
 //! - Intel Tiger Lake PRM Vol 2c ("Command Reference: Registers") & Vol 11 ("Media").
-//! - `intel-media-driver` (MIT): `mhw_vdbox_mfx_hwcmd_g12_X.h`, `mhw_vdbox_hcp_hwcmd_g12_X.h`,
-//!   `mhw_vdbox_avp_hwcmd_g12_X.h`, `mhw_vebox_hwcmd_g12_X.h`, `mhw_sfc_hwcmd_g12_X.h`.
+//! - `intel-media-driver` (`iHD`, MIT, `media_driver/agnostic/gen12/hw/`):
+//!   - `vdbox/mhw_vdbox_mfx_g12_X.cpp` & `mhw_vdbox_mfx_hwcmd_g12_X.h`:
+//!     `AddMfxPipeModeSelectCmd`, `AddMfxSurfaceCmd`, `AddMfxPipeBufAddrCmd`,
+//!     `AddMfxIndObjBaseAddrCmd`, `AddMfxAvcImgCmd`, `AddMfdAvcBsdObjectCmd`.
+//!   - `vdbox/mhw_vdbox_hcp_g12_X.cpp` & `mhw_vdbox_hcp_hwcmd_g12_X.h`:
+//!     `AddHcpPipeModeSelectCmd`, `AddHcpSurfaceCmd`, `AddHcpIndObjBaseAddrCmd`,
+//!     `AddHcpPicStateCmd`, `AddHcpSliceStateCmd`, `AddHcpBsdObjectCmd`.
+//!   - `vdbox/mhw_vdbox_avp_g12_X.cpp` & `mhw_vdbox_avp_hwcmd_g12_X.h`:
+//!     `AddAvpPipeModeSelectCmd`, `AddAvpSurfaceCmd`, `AddAvpIndObjBaseAddrCmd`,
+//!     `AddAvpPicStateCmd`, `AddAvpTileCodingCmd`, `AddAvpBsdObjectCmd`.
+//!   - `vdbox/mhw_vdbox_vdenc_hwcmd_g12_X.h` (checked encode/decode opcode split; decode-only).
+//!   - `mhw_vebox_g12_X.cpp` / `mhw_vebox_hwcmd_g12_X.h`: `AddVeboxSurfaceStateCmd`.
+//!   - `mhw_sfc_g12_X.cpp` / `mhw_sfc_hwcmd_g12_X.h`: `AddSfcLockCmd`, `AddSfcStateCmd`,
+//!     `AddSfcFrameStartCmd`.
 //!
 //! All register reads/writes go through [`Mmio`] and all GPU memory writes go through
 //! [`Memory`], enabling deterministic host replay & golden pushbuffer tests.

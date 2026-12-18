@@ -2940,8 +2940,12 @@ impl Browser {
             }
             if self.media[i].relay.is_some() { next = Some(10); }
         }
+        let panel_hz = self.window.panel_refresh_hz();
         let mut changed: Vec<String> = Vec::new();
         for m in self.media.iter_mut() {
+            if let Some(p) = m.player.as_mut() && p.telemetry().panel_refresh_hz == 0 {
+                p.set_panel_refresh_hz(panel_hz);
+            }
             let (drew, wait) = m.step(&mut self.fonts);
             if drew { changed.push(m.picture_name()); }
             if let Some(w) = wait { next = Some(next.map_or(w, |n| n.min(w))); }

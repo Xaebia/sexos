@@ -881,6 +881,7 @@ impl Playback {
                 Player::new(decoder, width, height, true, self.pause)
             };
             player.set_drop_late(true);
+            player.set_panel_refresh_hz(window.panel_refresh_hz());
             player.set_volume(self.volume);
             player.set_muted(self.muted);
             player.set_speed(self.speed);

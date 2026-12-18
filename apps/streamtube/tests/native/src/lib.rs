@@ -521,3 +521,28 @@ fn shared_present_gate_skips_redraw_on_skip_late_and_drop_busy() {
     assert_eq!(gate.pacer.telemetry.frames_dropped_late, 1);
     assert_eq!(gate.pacer.telemetry.frames_dropped_busy, 1);
 }
+
+#[test]
+fn streamtube_360hz_panel_mode_and_standalone_sw_default_preserved() {
+    use sex_scanout_pacing::{HwDecodeBackend, HwDecodeProbe, SharedPresentGate};
+
+    // Standalone Stream Tube keeps 512 KiB pieces, 48 MiB cache, 24 MiB prefetch (stutter/smear fixes).
+    assert_eq!(pipeline::STREAM_PIECE, 512 * 1024);
+    assert_eq!(pipeline::STREAM_CACHE_BYTES, 48 * 1024 * 1024);
+    assert_eq!(pipeline::STREAM_PREFETCH_BYTES, 24 * 1024 * 1024);
+
+    // Default decode backend is strictly SoftwareFallback.
+    let sw = HwDecodeProbe::default();
+    assert_eq!(sw.backend, HwDecodeBackend::SoftwareFallback);
+    assert!(!sw.hw_available);
+
+    // Active 360 Hz panel mode on x17 updates pacing period to 2,777 us (not hardcoded 60 Hz).
+    let mut gate = SharedPresentGate::with_panel_hz(0, 0, 360, sw.backend);
+    assert_eq!(gate.panel_refresh_hz(), 360);
+    assert_eq!(gate.panel_period_us(), 2_777);
+    assert_eq!(gate.pacer.frame_period_us(), 2_777);
+    let _ = gate.evaluate_present(2_777, 0, false, true);
+    let line = gate.pacer.telemetry.format_media_4k60_line("streamtube", 3840, 2160);
+    assert!(line.contains("backend=software-fallback"), "line={line}");
+    assert!(line.contains("panel_hz=360"), "line={line}");
+}

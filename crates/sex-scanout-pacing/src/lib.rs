@@ -15,7 +15,11 @@ use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 
 /// Maximum interval without presenting a frame during a catch-up skip burst (100 ms).
 pub const MAX_SKIP_GAP_US: i64 = 100_000;
-/// Default 60 fps frame period in microseconds (`1_000_000 / 60`).
+/// Maximum supported panel refresh rate in Hz (matches x17 R1 360 Hz panel & `sex_pdx::gpu_direct::MAX_REFRESH_HZ`).
+pub const MAX_REFRESH_HZ: u32 = 360;
+/// Minimum frame period in microseconds (`1_000_000 / 360 = 2_777 us`).
+pub const MIN_FRAME_PERIOD_US: i64 = 2_777;
+/// Fallback 60 fps frame period in microseconds when neither stream FPS nor panel mode is known.
 pub const DEFAULT_FRAME_PERIOD_US: i64 = 16_667;
 /// Lateness threshold above which a presented frame is counted as late (`2 ms`).
 pub const LATE_PRESENT_THRESHOLD_US: i64 = 2_000;
@@ -148,6 +152,7 @@ pub struct PlaybackTelemetry {
     pub ring_depth: u16,
     pub ring_cap: u16,
     pub rebuffer_count: u32,
+    pub panel_refresh_hz: u16,
     pub backend: HwDecodeBackend,
 }
 
@@ -172,11 +177,12 @@ impl PlaybackTelemetry {
     /// `qupid-player`, Stream Tube, and Kaleidoscope.
     pub fn format_media_4k60_line(&self, player: &str, width: usize, height: usize) -> String {
         format!(
-            "[media.4k60] player={} backend={} res={}x{} decoded={} presented={} dropped_late={} dropped_busy={} late={} fps_x100={} dec_avg_us={} dec_max_us={} jitter_avg_us={} jitter_max_us={} ring={}/{} rebuffers={}",
+            "[media.4k60] player={} backend={} res={}x{} panel_hz={} decoded={} presented={} dropped_late={} dropped_busy={} late={} fps_x100={} dec_avg_us={} dec_max_us={} jitter_avg_us={} jitter_max_us={} ring={}/{} rebuffers={}",
             player,
             self.backend.as_str(),
             width,
             height,
+            self.panel_refresh_hz,
             self.frames_decoded,
             self.frames_presented,
             self.frames_dropped_late,
@@ -197,6 +203,9 @@ impl PlaybackTelemetry {
 /// Sub-millisecond monotonic PTS pacer with smooth A/V clock tracking and late-frame policy.
 pub struct FramePacer {
     frame_period_us: i64,
+    stream_fps_known: bool,
+    panel_refresh_hz: u32,
+    panel_period_us: i64,
     last_present_us: Option<i64>,
     /// Rolling window for measured FPS (microsecond timestamps of presented frames).
     fps_window: VecDeque<i64>,
@@ -207,17 +216,46 @@ pub struct FramePacer {
 impl FramePacer {
     /// Creates a pacer for the given stream frame rate `(fps_num, fps_den)`.
     pub fn new(fps_num: u32, fps_den: u32) -> Self {
-        let frame_period_us = if fps_num > 0 && fps_den > 0 {
-            ((1_000_000i64 * i64::from(fps_den)) / i64::from(fps_num)).clamp(4_166, 100_000)
+        let stream_fps_known = fps_num > 0 && fps_den > 0;
+        let frame_period_us = if stream_fps_known {
+            ((1_000_000i64 * i64::from(fps_den)) / i64::from(fps_num))
+                .clamp(MIN_FRAME_PERIOD_US, 100_000)
         } else {
             DEFAULT_FRAME_PERIOD_US
         };
         Self {
             frame_period_us,
+            stream_fps_known,
+            panel_refresh_hz: 0,
+            panel_period_us: DEFAULT_FRAME_PERIOD_US,
             last_present_us: None,
             fps_window: VecDeque::with_capacity(128),
             telemetry: PlaybackTelemetry::default(),
         }
+    }
+
+    /// Configure pacing with the active display panel's real mode refresh rate in Hz
+    /// (e.g. `360` on x17, `240`, `144`, `60`), never assuming a fixed 60 Hz panel.
+    pub fn set_panel_refresh_hz(&mut self, hz: u32) {
+        if hz == 0 {
+            return;
+        }
+        let clamped_hz = hz.clamp(30, MAX_REFRESH_HZ);
+        let period_us = (1_000_000i64 / i64::from(clamped_hz)).clamp(MIN_FRAME_PERIOD_US, 100_000);
+        self.panel_refresh_hz = clamped_hz;
+        self.panel_period_us = period_us;
+        self.telemetry.panel_refresh_hz = clamped_hz as u16;
+        if !self.stream_fps_known {
+            self.frame_period_us = period_us;
+        }
+    }
+
+    pub fn panel_refresh_hz(&self) -> u32 {
+        self.panel_refresh_hz
+    }
+
+    pub fn panel_period_us(&self) -> i64 {
+        self.panel_period_us
     }
 
     pub fn set_backend(&mut self, backend: HwDecodeBackend) {
@@ -331,6 +369,29 @@ impl SharedPresentGate {
         Self { pacer }
     }
 
+    pub fn with_panel_hz(
+        fps_num: u32,
+        fps_den: u32,
+        panel_refresh_hz: u32,
+        backend: HwDecodeBackend,
+    ) -> Self {
+        let mut gate = Self::new(fps_num, fps_den, backend);
+        gate.set_panel_refresh_hz(panel_refresh_hz);
+        gate
+    }
+
+    pub fn set_panel_refresh_hz(&mut self, hz: u32) {
+        self.pacer.set_panel_refresh_hz(hz);
+    }
+
+    pub fn panel_refresh_hz(&self) -> u32 {
+        self.pacer.panel_refresh_hz()
+    }
+
+    pub fn panel_period_us(&self) -> i64 {
+        self.pacer.panel_period_us()
+    }
+
     /// Decide whether to present the current picture, skip a late catch-up picture,
     /// or drop because the display surface is still busy with the previous frame.
     pub fn evaluate_present(
@@ -358,8 +419,10 @@ impl SharedPresentGate {
 
     pub fn reset_period(&mut self, fps_num: u32, fps_den: u32) {
         let backend = self.pacer.telemetry.backend;
+        let panel_hz = self.pacer.panel_refresh_hz();
         self.pacer = FramePacer::new(fps_num, fps_den);
         self.pacer.set_backend(backend);
+        self.pacer.set_panel_refresh_hz(panel_hz);
     }
 }
 
@@ -1200,5 +1263,47 @@ mod tests {
         assert_eq!(sw.backend, HwDecodeBackend::SoftwareFallback);
         assert_eq!(sw.backend.as_str(), "software-fallback");
         assert!(!sw.backend.is_hardware());
+    }
+
+    #[test]
+    fn frame_pacer_and_gate_follow_real_panel_360hz_mode() {
+        // 1. Native 360 Hz panel/stream period must be 2,777 us (not clamped to 240 Hz / 60 Hz).
+        let mut pacer_360 = FramePacer::new(360, 1);
+        pacer_360.set_panel_refresh_hz(360);
+        assert_eq!(pacer_360.frame_period_us(), 2_777);
+        assert_eq!(pacer_360.panel_period_us(), 2_777);
+        assert_eq!(pacer_360.panel_refresh_hz(), 360);
+
+        for frame in 0..360i64 {
+            let pts_us = frame * 2_777;
+            let next_pts = (frame + 1) * 2_777;
+            assert_eq!(
+                pacer_360.evaluate(pts_us - 500, pts_us, Some(next_pts)),
+                PaceDecision::Wait { sleep_us: 500 }
+            );
+            assert_eq!(
+                pacer_360.evaluate(pts_us + 100, pts_us, Some(next_pts)),
+                PaceDecision::Present { late_us: 100 }
+            );
+            pacer_360.record_present(pts_us + 100, 100);
+        }
+        assert_eq!(pacer_360.telemetry.frames_presented, 360);
+        assert_eq!(pacer_360.telemetry.total_dropped(), 0);
+        assert_eq!(pacer_360.telemetry.panel_refresh_hz, 360);
+        assert!(
+            pacer_360.telemetry.measured_fps_x100 >= 35_800
+                && pacer_360.telemetry.measured_fps_x100 <= 36_200,
+            "360 Hz measured_fps_x100={}",
+            pacer_360.telemetry.measured_fps_x100
+        );
+
+        // 2. When stream FPS is unknown (0/0), SharedPresentGate follows active panel mode (360 Hz),
+        //    never falling back to hardcoded 60 Hz when the real mode is known.
+        let gate = SharedPresentGate::with_panel_hz(0, 0, 360, HwDecodeBackend::SoftwareFallback);
+        assert_eq!(gate.panel_refresh_hz(), 360);
+        assert_eq!(gate.panel_period_us(), 2_777);
+        assert_eq!(gate.pacer.frame_period_us(), 2_777);
+        let line = gate.pacer.telemetry.format_media_4k60_line("streamtube", 3840, 2160);
+        assert!(line.contains("panel_hz=360"), "line={line}");
     }
 }
