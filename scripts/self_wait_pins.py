@@ -21,6 +21,10 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('acpi', '830b1f7b748d7422beb32928c35b2177cd08c07da66c79cbbb07c0e8bdaa5c6b', '5723d041e5c713392da8c95408786e727918fb5dcd48e5d8f6b8a11c01295005'),  # PR 1589: power.rs gains CUT/CUT_CONFIRM and cut(); sexacpi waits and the flush handshake unchanged, 2026-12-18
+
+    ('timed', 'apps/spindle/src/main.rs', 'c6cf138b766efeed6286be214066aebe617e679c0316e907257a3cdab4866c90'),  # PR 1589: adds the powercut command arm (one syscall, no wait); Spindle wait calls unchanged, 2026-12-18
+
     ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of master (RTX fold 1501) with the program pool lifecycle grants: both reviewed, grants only at BOOT, 2026-12-18
 
     ('observer', 'kernel/src/app_resources.rs', '02e686f6638e9ecc21b7d7c62405974c6d63882bfa03b3df91490555ce27f390'),  # master merged (rollup 1504 loader change) with the pool's per-holder lifecycle slot lookup in init; grant data unchanged, 2026-12-18
