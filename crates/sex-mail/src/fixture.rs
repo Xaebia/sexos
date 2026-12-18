@@ -86,7 +86,7 @@ impl Store {
 enum Proto { Imap(Imap), Smtp(Smtp) }
 
 #[derive(Default)]
-struct Imap { user: Option<String>, selected: Option<String>, seen_count: usize, idle: Option<String>, append: Option<(String, String, Vec<String>, usize)> }
+struct Imap { user: Option<String>, selected: Option<String>, seen_count: usize, idle: Option<String>, append: Option<(String, String, Vec<String>, usize)>, pending_sasl: Option<(String, String)>, sasl_ir: bool, xoauth2_challenge_fail: bool }
 
 #[derive(Default)]
 struct Smtp { user: Option<String>, from: Option<String>, rcpt: Vec<String>, data: Option<Vec<u8>> }
@@ -96,12 +96,22 @@ pub struct FixtureConn { store: Shared, proto: Proto, input: Vec<u8>, out: VecDe
 
 impl FixtureConn {
     pub fn imap(store: &Shared) -> Self {
-        let mut c = Self { store: store.clone(), proto: Proto::Imap(Imap::default()), input: Vec::new(), out: VecDeque::new(), closed: false, tls_active: true, starttls_mode: false };
+        let mut c = Self { store: store.clone(), proto: Proto::Imap(Imap { sasl_ir: true, ..Imap::default() }), input: Vec::new(), out: VecDeque::new(), closed: false, tls_active: true, starttls_mode: false };
         c.say("* OK [CAPABILITY IMAP4rev1 IDLE SASL-IR AUTH=PLAIN AUTH=XOAUTH2] fixture ready");
         c
     }
+    /// IMAP fixture without `SASL-IR` and with Google/Outlook-style `+ <base64 JSON>` XOAUTH2 error challenges.
+    pub fn imap_xoauth2_challenge(store: &Shared, sasl_ir: bool) -> Self {
+        let mut c = Self { store: store.clone(), proto: Proto::Imap(Imap { sasl_ir, xoauth2_challenge_fail: true, ..Imap::default() }), input: Vec::new(), out: VecDeque::new(), closed: false, tls_active: true, starttls_mode: false };
+        if sasl_ir {
+            c.say("* OK [CAPABILITY IMAP4rev1 IDLE SASL-IR AUTH=XOAUTH2] fixture ready");
+        } else {
+            c.say("* OK [CAPABILITY IMAP4rev1 IDLE AUTH=XOAUTH2] fixture ready");
+        }
+        c
+    }
     pub fn imap_starttls(store: &Shared) -> Self {
-        let mut c = Self { store: store.clone(), proto: Proto::Imap(Imap::default()), input: Vec::new(), out: VecDeque::new(), closed: false, tls_active: false, starttls_mode: true };
+        let mut c = Self { store: store.clone(), proto: Proto::Imap(Imap { sasl_ir: true, ..Imap::default() }), input: Vec::new(), out: VecDeque::new(), closed: false, tls_active: false, starttls_mode: true };
         c.say("* OK [CAPABILITY IMAP4rev1 STARTTLS LOGINDISABLED] fixture ready");
         c
     }
@@ -143,6 +153,29 @@ impl FixtureConn {
 
     fn imap_line(&mut self, line: &str) {
         let Proto::Imap(st) = &mut self.proto else { return };
+        if let Some((tag, mech)) = st.pending_sasl.take() {
+            if mech.is_empty() {
+                // Client acknowledged XOAUTH2 error challenge with empty line.
+                self.say(&format!("{tag} NO [AUTHENTICATIONFAILED] invalid XOAUTH2 token"));
+                return;
+            }
+            let who = self.store.borrow().sasl(&mech, line.trim());
+            match who {
+                Some(u) => { if let Proto::Imap(st) = &mut self.proto { st.user = Some(u); } self.say(&format!("{tag} OK authenticated")); }
+                None => {
+                    if let Proto::Imap(st) = &mut self.proto {
+                        if st.xoauth2_challenge_fail && mech.eq_ignore_ascii_case("XOAUTH2") {
+                            st.pending_sasl = Some((tag, String::new()));
+                            let err_b64 = b64::encode(br#"{"status":"401","schemes":"Bearer","scope":"https://mail.google.com/"}"#);
+                            self.say(&format!("+ {err_b64}"));
+                            return;
+                        }
+                    }
+                    self.say(&format!("{tag} NO [AUTHENTICATIONFAILED] invalid credentials"));
+                }
+            }
+            return;
+        }
         if let Some(tag) = st.idle.clone() {
             if line.eq_ignore_ascii_case("DONE") { st.idle = None; self.say(&format!("{tag} OK IDLE terminated")); }
             return;
@@ -156,8 +189,10 @@ impl FixtureConn {
         let authed = |s: &mut Self| -> Option<String> { if user.is_none() { s.say(&format!("{tag} NO authenticate first")); } user.clone() };
         match cmd.as_str() {
             "CAPABILITY" => {
+                let sasl_ir = if let Proto::Imap(st) = &self.proto { st.sasl_ir } else { true };
                 if self.tls_active {
-                    self.say("* CAPABILITY IMAP4rev1 IDLE SASL-IR UIDPLUS MOVE AUTH=PLAIN AUTH=XOAUTH2");
+                    let ir_cap = if sasl_ir { " SASL-IR" } else { "" };
+                    self.say(&format!("* CAPABILITY IMAP4rev1 IDLE{ir_cap} UIDPLUS MOVE AUTH=PLAIN AUTH=XOAUTH2"));
                 } else {
                     self.say("* CAPABILITY IMAP4rev1 STARTTLS LOGINDISABLED");
                 }
@@ -168,6 +203,16 @@ impl FixtureConn {
                 else { self.say(&format!("{tag} OK Begin TLS negotiation now")); }
             }
             "NOOP" => self.say(&format!("{tag} OK done")),
+            "AUTHENTICATE" if words.len() == 1 => {
+                if !self.tls_active {
+                    self.say(&format!("{tag} NO [PRIVACYREQUIRED] STARTTLS required"));
+                    return;
+                }
+                if let Proto::Imap(st) = &mut self.proto {
+                    st.pending_sasl = Some((tag, words[0].clone()));
+                }
+                self.say("+ ");
+            }
             "AUTHENTICATE" if words.len() == 2 => {
                 if !self.tls_active {
                     self.say(&format!("{tag} NO [PRIVACYREQUIRED] STARTTLS required"));
@@ -176,7 +221,17 @@ impl FixtureConn {
                 let who = self.store.borrow().sasl(&words[0], &words[1]);
                 match who {
                     Some(u) => { if let Proto::Imap(st) = &mut self.proto { st.user = Some(u); } self.say(&format!("{tag} OK authenticated")); }
-                    None => self.say(&format!("{tag} NO [AUTHENTICATIONFAILED] invalid credentials")),
+                    None => {
+                        if let Proto::Imap(st) = &mut self.proto {
+                            if st.xoauth2_challenge_fail && words[0].eq_ignore_ascii_case("XOAUTH2") {
+                                st.pending_sasl = Some((tag, String::new()));
+                                let err_b64 = b64::encode(br#"{"status":"401","schemes":"Bearer","scope":"https://mail.google.com/"}"#);
+                                self.say(&format!("+ {err_b64}"));
+                                return;
+                            }
+                        }
+                        self.say(&format!("{tag} NO [AUTHENTICATIONFAILED] invalid credentials"));
+                    }
                 }
             }
             "LIST" => {

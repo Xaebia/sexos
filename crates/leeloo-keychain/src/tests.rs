@@ -43,6 +43,7 @@ fn fill_replaces_only_this_entry() {
     assert_eq!(fill(b"GET /x?a=1&key={{secret%20steampowered.com}} HTTP/1.1\r\n\r\n", b"steampowered.com", b"ABC", 4096).unwrap(), b"GET /x?a=1&key=ABC HTTP/1.1\r\n\r\n".to_vec());
     assert_eq!(fill(b"{{secret%20nas.lan%20base64}} {{secret nas.lan}}", b"nas.lan", b"f", 64).unwrap(), b"Zg== f".to_vec());
     assert_eq!(fill(b"{{secret%20other}}", b"nas.lan", b"f", 64), Err(FillError::Other));
+    assert_eq!(fill(b"refresh_token={{secret val.rt url}}&x=1", b"val.rt", b"1//ab+cd/ef=", 128).unwrap(), b"refresh_token=1%2F%2Fab%2Bcd%2Fef%3D&x=1".to_vec());
 }
 
 #[test]

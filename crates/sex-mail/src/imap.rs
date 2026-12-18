@@ -167,15 +167,58 @@ impl<C: Conn> Client<C> {
         Ok(&self.capabilities)
     }
 
-    /// Run by Multipass with the secret from Shibari, before Valentine gets the flow.
+    /// SASL authentication (`PLAIN` or `XOAUTH2`), supporting both `SASL-IR` (RFC 4959)
+    /// and two-step `+` challenge/response (including Gmail/Outlook XOAUTH2 error challenges).
     pub fn authenticate(&mut self, auth: &Auth) -> Result<()> {
         let (mech, ir) = auth.sasl();
         let tag = self.next_tag();
-        let line = format!("{tag} AUTHENTICATE {mech} {ir}\r\n");
-        if auth.is_secret() { self.io.conn.write_secret(line.as_bytes())?; } else { self.io.send(line.as_bytes())?; }
-        self.finish(&tag)?;
-        self.authenticated = true;
-        Ok(())
+        let use_ir = auth.is_secret() || self.capabilities.is_empty() || self.has("SASL-IR");
+        let mut sent_ir = false;
+        if use_ir {
+            let line = format!("{tag} AUTHENTICATE {mech} {ir}\r\n");
+            if auth.is_secret() { self.io.conn.write_secret(line.as_bytes())?; } else { self.io.send(line.as_bytes())?; }
+            sent_ir = true;
+        } else {
+            self.io.send(format!("{tag} AUTHENTICATE {mech}\r\n").as_bytes())?;
+        }
+        let mut challenge_err: Option<String> = None;
+        loop {
+            let (r, _) = self.read_sized()?;
+            if r.tag == tag {
+                return match r.word(0).as_deref() {
+                    Some("OK") => {
+                        self.authenticated = true;
+                        Ok(())
+                    }
+                    _ => {
+                        let msg = match challenge_err {
+                            Some(e) => format!("{} ({e})", r.rest()),
+                            None => r.rest(),
+                        };
+                        Err(Error::Refused(msg))
+                    }
+                };
+            }
+            if r.tag == "+" {
+                if !sent_ir {
+                    let line = format!("{ir}\r\n");
+                    if auth.is_secret() { self.io.conn.write_secret(line.as_bytes())?; } else { self.io.send(line.as_bytes())?; }
+                    sent_ir = true;
+                } else {
+                    // Gmail/Outlook XOAUTH2 sends `+ <base64 JSON error>` and awaits `\r\n` before NO.
+                    if let Some(b64) = r.tokens.first().and_then(Token::text) {
+                        if let Some(raw) = crate::b64::decode(b64.as_bytes()) {
+                            if let Ok(s) = String::from_utf8(raw) {
+                                challenge_err = Some(s);
+                            }
+                        }
+                    }
+                    self.io.send(b"\r\n")?;
+                }
+            } else if r.tag == "*" && r.word(0).as_deref() == Some("CAPABILITY") {
+                self.capabilities = caps(&r);
+            }
+        }
     }
 
     pub fn has(&self, capability: &str) -> bool { self.capabilities.iter().any(|c| c.eq_ignore_ascii_case(capability)) }

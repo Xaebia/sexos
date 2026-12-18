@@ -19,3 +19,4 @@ sex-mail = { path = "../../crates/sex-mail" }
 sex-html = { path = "../../crates/sex-html" }
 sex-pdx = { path = "../../crates/sex-pdx", optional = true }
 sex-app = { path = "../../crates/sex-app", optional = true }
+leeloo-keychain = { path = "../../crates/leeloo-keychain" }

@@ -155,34 +155,39 @@ pub enum FillError {
 /// for HTTP Basic sign-ins (`authorization: Basic {{secret nas.lan base64}}` with the
 /// value `user:password`).
 pub const BASE64_SUFFIX: &[u8] = b" base64";
+/// ` url` puts the value percent-encoded (RFC 3986 unreserved kept) for form bodies
+/// (`refresh_token={{secret valentine.oauth.refresh.x url}}`).
+pub const URL_SUFFIX: &[u8] = b" url";
 /// The same placeholder inside an address, whose spaces the request line carries as
 /// `%20` (`?key={{secret%20steampowered.com}}`).
 pub const PLACEHOLDER_OPEN_IN_ADDRESS: &[u8] = b"{{secret%20";
 const BASE64_SUFFIX_IN_ADDRESS: &[u8] = b"%20base64";
+const URL_SUFFIX_IN_ADDRESS: &[u8] = b"%20url";
 
-/// The next placeholder in `r`: where it starts, how long its opening is, and its
-/// base64 suffix.
-fn next_placeholder(r: &[u8]) -> Option<(usize, usize, &'static [u8])> {
-    let plain = find(r, PLACEHOLDER_OPEN).map(|k| (k, PLACEHOLDER_OPEN.len(), BASE64_SUFFIX));
-    let coded = find(r, PLACEHOLDER_OPEN_IN_ADDRESS).map(|k| (k, PLACEHOLDER_OPEN_IN_ADDRESS.len(), BASE64_SUFFIX_IN_ADDRESS));
+/// The next placeholder in `r`: where it starts, how long its opening is, its
+/// base64 suffix, and its URL-encode suffix.
+fn next_placeholder(r: &[u8]) -> Option<(usize, usize, &'static [u8], &'static [u8])> {
+    let plain = find(r, PLACEHOLDER_OPEN).map(|k| (k, PLACEHOLDER_OPEN.len(), BASE64_SUFFIX, URL_SUFFIX));
+    let coded = find(r, PLACEHOLDER_OPEN_IN_ADDRESS).map(|k| (k, PLACEHOLDER_OPEN_IN_ADDRESS.len(), BASE64_SUFFIX_IN_ADDRESS, URL_SUFFIX_IN_ADDRESS));
     match (plain, coded) { (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }), (a, b) => a.or(b) }
 }
 
-/// `request` with every `{{secret name}}` (or `{{secret name base64}}`, or either with
-/// `%20` for the space, as in an address) replaced by
+/// `request` with every `{{secret name}}` (or `{{secret name base64}}`, `{{secret name url}}`,
+/// or any with `%20` for the space, as in an address) replaced by
 /// `value`. Every placeholder must name this entry, and at least one must be there.
 pub fn fill(request: &[u8], name: &[u8], value: &[u8], max: usize) -> Result<Vec<u8>, FillError> {
     let mut out = Vec::new();
     let mut at = 0;
     let mut found = false;
     let mut coded = Vec::new();
-    while let Some((k, open, suffix)) = next_placeholder(&request[at..]) {
+    while let Some((k, open, b64_suffix, url_suffix)) = next_placeholder(&request[at..]) {
         let start = at + k;
         let inner = start + open;
         let Some(len) = find(&request[inner..], PLACEHOLDER_CLOSE) else { wipe(&mut out); wipe(&mut coded); return Err(FillError::Other) };
         let said = &request[inner..inner + len];
         let v: &[u8] = if said == name { value }
-            else if said.strip_suffix(suffix) == Some(name) { wipe(&mut coded); coded = base64(value); &coded }
+            else if said.strip_suffix(b64_suffix) == Some(name) { wipe(&mut coded); coded = base64(value); &coded }
+            else if said.strip_suffix(url_suffix) == Some(name) { wipe(&mut coded); coded = url_encode(value); &coded }
             else if let Some(sasl) = sasl_form(said, name) { wipe(&mut coded); coded = sasl.encode(value); &coded }
             else { wipe(&mut out); wipe(&mut coded); return Err(FillError::Other); };
         if out.len() + (start - at) + v.len() > max { wipe(&mut out); wipe(&mut coded); return Err(FillError::TooLong); }
@@ -235,6 +240,20 @@ fn sasl_form<'a>(said: &'a [u8], name: &[u8]) -> Option<Sasl<'a>> {
 fn base64(data: &[u8]) -> Vec<u8> {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(data).into_bytes()
+}
+fn url_encode(data: &[u8]) -> Vec<u8> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = Vec::with_capacity(data.len());
+    for &b in data {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b);
+        } else {
+            out.push(b'%');
+            out.push(HEX[(b >> 4) as usize]);
+            out.push(HEX[(b & 0x0F) as usize]);
+        }
+    }
+    out
 }
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> { hay.windows(needle.len()).position(|w| w == needle) }
 

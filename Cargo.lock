@@ -121,9 +121,12 @@ name = "aftercare"
 version = "0.1.0"
 dependencies = [
  "aftercare-core",
+ "leeloo-keychain",
+ "loom-remote",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
  "sex-font",
+ "sex-ssh",
  "sex-std",
  "sex-theme",
  "sha2 0.10.9",
@@ -136,6 +139,7 @@ dependencies = [
  "argon2",
  "chacha20poly1305",
  "hmac 0.12.1",
+ "loom-remote",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
  "ruzstd",
@@ -13294,6 +13298,7 @@ dependencies = [
 name = "valentine"
 version = "0.1.0"
 dependencies = [
+ "leeloo-keychain",
  "sex-app",
  "sex-html",
  "sex-mail",
