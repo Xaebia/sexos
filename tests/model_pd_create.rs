@@ -74,50 +74,45 @@ mod ipc {
         }
     }
 }
-mod loader {
-    pub mod elf {
-        use super::super::*;
-        #[derive(Clone, Copy)]
-        pub struct Entry(u64);
-        impl Entry {
-            pub fn as_u64(&self) -> u64 {
-                self.0
-            }
+mod elf {
+    use super::*;
+    #[derive(Clone, Copy)]
+    pub struct Entry(u64);
+    impl Entry {
+        pub fn as_u64(&self) -> u64 {
+            self.0
         }
-        pub struct ElfLoader;
-        impl ElfLoader {
-            pub fn load_elf(
-                path: &str,
-                id: u32,
-                layout: u8,
-                key: u8,
-            ) -> Result<(Entry, u64), &'static str> {
-                HOST.with_borrow_mut(|h| {
-                    h.events.push("load");
-                    h.loaded = Some((path.into(), id, layout, key));
-                    if h.fail == Some("load") {
-                        Err("load")
-                    } else {
-                        Ok((Entry(0x100), 0x200))
-                    }
-                })
+    }
+    pub fn load_elf(
+        path: &str,
+        id: u32,
+        layout: u8,
+        key: u8,
+    ) -> Result<(Entry, u64), &'static str> {
+        HOST.with_borrow_mut(|h| {
+            h.events.push("load");
+            h.loaded = Some((path.into(), id, layout, key));
+            if h.fail == Some("load") {
+                Err("load")
+            } else {
+                Ok((Entry(0x100), 0x200))
             }
-            pub fn assert_user_rip_mapped_executable(
-                id: u32,
-                entry: Entry,
-            ) -> Result<(), &'static str> {
-                HOST.with_borrow_mut(|h| {
-                    h.events.push("validate");
-                    assert_eq!(id, h.loaded.as_ref().unwrap().1);
-                    assert_eq!(entry.0, 0x100);
-                    if h.fail == Some("validate") {
-                        Err("validate")
-                    } else {
-                        Ok(())
-                    }
-                })
+        })
+    }
+    pub fn assert_user_rip_mapped_executable(
+        id: u32,
+        entry: Entry,
+    ) -> Result<(), &'static str> {
+        HOST.with_borrow_mut(|h| {
+            h.events.push("validate");
+            assert_eq!(id, h.loaded.as_ref().unwrap().1);
+            assert_eq!(entry.0, 0x100);
+            if h.fail == Some("validate") {
+                Err("validate")
+            } else {
+                Ok(())
             }
-        }
+        })
     }
 }
 mod capabilities {

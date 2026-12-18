@@ -48,6 +48,10 @@ PINS = (
     ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:5d67341567a6cc391eb8b204f050c703b6984d4fb7eb78c3271bb669b76e0ba3'),  # program pool: program_pool is now re-exported from app_catalog (pub use); no wait, yield or listen changed, 2026-12-18
 
     ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:4d14fb9c83a811b26ec54b9bf8dbc17bb95fa45d2fb2df446283b65037c5de80'),  # program_pool module line and a compile-time check that its call number equals app_lifecycle::SYS_INFO; no wait added or changed, 2026-12-18
+    ('timed', 'kernel/src/pd/create.rs', 'fn-v1:3069fe4c303f21498011161234cd3066109e27b24d80ede3baba14880e8aed8b'),  # Keep load_elf + assert_user_rip_mapped_executable boundary; trim redundant boot_trace calls; no wait change, 2026-12-18
+
+    ('timed', 'kernel/src/pd/create.rs', 'fn-v1:57a5accd279df6a9df17ef350385aad727d3b4dbe4a22b6ac523aa8bef26b87e'),  # Call unified crate::elf::load_elf and assert_user_rip_mapped_executable; no wait change, 2026-12-18
+
     ('timed', 'kernel/src/pd/create.rs', 'fn-v1:30667fb84b62ef27332c39ac8ec960d26d7d9e2e6654b8069c2c7f5f43655f02'),  # Call unified crate::elf::load_elf instead of duplicate loader/elf; no wait change, 2026-12-18
 
     ('observer', 'kernel/src/crash_log.rs', 'e1ce4515abd8b3fedf30daceb1b627e550f1dcc34cf7126e1a43c531661ba564'),  # Store raw fault reason and restart count in Record instead of ring-0 human formatting; no wait change, 2026-12-18

@@ -103,12 +103,15 @@ pub fn load_elf(path: &str, pd_id: u32, domain_id: u8, pku_key: u8) -> Result<(V
     };
     if !crate::app_resources::is_program_slot(pd_id) { crate::service_stack::register(pd_id, stack_top); }
     crate::app_resources::capture_boot_image(pd_id, pku_key, image.segments[..image.count].iter().map(|s| (s.window, s.memory)), code_base, stack_top)?;
+    serial_println!("loader: done path={} elapsed_ticks={}", path, crate::hal::get_monotonic_counter().saturating_sub(start_ticks));
+    Ok((entry, stack_top))
+}
 
+pub fn assert_user_rip_mapped_executable(pd_id: u32, entry: VirtAddr) -> Result<(), &'static str> {
     let pte = crate::memory::manager::read_pte_flags(entry)?;
     let (present, writable, user, nx) = ((pte & 1) != 0, (pte & 2) != 0, (pte & 4) != 0, (pte & (1u64 << 63)) != 0);
     serial_println!("loader: entry.assert rip={:#x} pte={:#x} present={} user={} writable={} nx={}", entry.as_u64(), pte, present, user, writable, nx);
     serial_println!("loader: entry.assert.pd_id={}", pd_id);
     if !present || !user || nx { return Err("loader: entrypoint mapping not user-executable"); }
-    serial_println!("loader: done path={} elapsed_ticks={}", path, crate::hal::get_monotonic_counter().saturating_sub(start_ticks));
-    Ok((entry, stack_top))
+    Ok(())
 }
