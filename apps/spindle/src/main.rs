@@ -103,6 +103,7 @@ mod display_delivery;
 mod sextime_command;
 mod volume_command;
 mod wifi_command;
+mod vpn_command;
 mod tui_commands;
 mod hw_command;
 mod tether_command;
@@ -1642,6 +1643,10 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             }
             true
         }
+        b"vpn" => {
+            unsafe { (*core::ptr::addr_of_mut!(vpn_command::VPN)).start(args, sb); }
+            true
+        }
         b"wifi" => {
             unsafe { (*core::ptr::addr_of_mut!(wifi_command::WIFI)).start(args, sb); }
             true
@@ -2924,6 +2929,7 @@ pub extern "C" fn _start() -> ! {
             let before=sb.total_lines;
             unsafe{(*core::ptr::addr_of_mut!(tether_command::TETHER)).step(sb,fetch_command::FETCH.region_in_use(),now);}
             unsafe{(*core::ptr::addr_of_mut!(wifi_command::WIFI)).step(sb,now);}
+            unsafe{(*core::ptr::addr_of_mut!(vpn_command::VPN)).step(sb,now);}
             let files_free=unsafe{!session_command::SESSION.io_busy()&&!autoconf::AUTOCONF.io_busy()&&!play_command::PLAY.busy()&&!capture_command::CAPTURE.busy()&&!fetch_command::FETCH.busy()&&!update_command::UPDATE.busy()&&!pkg_command::PKG.busy()&&!record_command::RECORD.sending()&&HELD_LEN==0};
             hw_command::tick(sb,files_free,now);
             unsafe{(*core::ptr::addr_of_mut!(autoconf::AUTOCONF)).step(files_free&&!fs_commands::FS.busy(),now,sb);}
@@ -2942,6 +2948,7 @@ pub extern "C" fn _start() -> ! {
         };
         need_wait(unsafe { tether_command::TETHER.next_wait_ms(now) });
         need_wait(unsafe { (*core::ptr::addr_of!(wifi_command::WIFI)).next_wait_ms(now) });
+        need_wait(unsafe { (*core::ptr::addr_of!(vpn_command::VPN)).next_wait_ms(now) });
         need_wait(unsafe { autoconf::AUTOCONF.next_wait_ms(now) });
         need_wait(unsafe { session_command::SESSION.next_wait_ms(now) });
         need_wait(unsafe { (*core::ptr::addr_of!(desk::DESK)).next_wait_ms(now) });
@@ -3014,6 +3021,7 @@ pub extern "C" fn _start() -> ! {
         if unsafe{(*core::ptr::addr_of_mut!(silk_command::SILK)).receive(&msg,sb)} {unsafe{content_render(&line,sb);}continue;}
         if msg.type_id==1 && unsafe{(*core::ptr::addr_of_mut!(volume_command::VOLUME)).receive(msg.caller_pd,msg.arg0,sb)} {unsafe{content_render(&line,sb);}continue;}
         if msg.type_id==1 && unsafe{(*core::ptr::addr_of_mut!(wifi_command::WIFI)).receive(msg.caller_pd,msg.arg0,sb)} {unsafe{content_render(&line,sb);}continue;}
+        if msg.type_id==1 && unsafe{(*core::ptr::addr_of_mut!(vpn_command::VPN)).receive(msg.caller_pd,msg.arg0,sb)} {unsafe{content_render(&line,sb);}continue;}
         if msg.type_id==1 && msg.caller_pd==13 {
             sex_pdx::serial_record!("[spindle.net.reply] target={} task={} tag={} seq={} value={} observed=1",instance_pd(),catalog.task_id,msg.arg0>>56,(msg.arg0>>32)&sex_pdx::network_job::MAX_SEQ as u64,msg.arg0 as u32);
             unsafe{NETWORK_PROBE.reply(msg.arg0,sex_pdx::get_ticks());}
@@ -3080,7 +3088,7 @@ pub extern "C" fn _start() -> ! {
                 serial_println!("[spindle.cmd.recv] line_len={}", line.len);
                 let cmd_name = tokenize(line.as_bytes()).0;
                 let control=matches!(cmd_name,b"save"|b"load"|b"history-status"|b"history-cancel"|b"history-retry"|b"probe-status"|b"probe-cancel"|b"probe-retry");
-                if !control{let idx=hist.push(wifi_command::without_passphrase(line.as_bytes()));serial_println!("[spindle.history.push] idx={} len={}",idx,line.len);}
+                if !control{let idx=hist.push(vpn_command::without_keys(wifi_command::without_passphrase(line.as_bytes())));serial_println!("[spindle.history.push] idx={} len={}",idx,line.len);}
                 let lines_before = sb.total_lines;
                 let recognized = dispatch(line.as_bytes(), sb, hist, &mut ev);
                 if !control{unsafe{HISTORY_IO.mark_dirty();}}

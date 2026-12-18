@@ -353,6 +353,8 @@ jobs:
         # The runner account is password-locked; without PAM sshd refuses locked accounts even for keys.
         sudo usermod -p '*' "$USER"
         cargo test --locked -p sex-wg
+        # Spindle's `vpn` words for sexnet (megawave 6 lane P4).
+        cargo test --locked -p sex-pdx --test vpn
         cargo test --locked -p sex-ssh
         # sexgate: the real OpenSSH sftp and ssh clients against the daemon core, and
         # the xsh client core against its xsh server.
