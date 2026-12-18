@@ -117,8 +117,8 @@ pub enum Go {
     At(usize),
     /// Open this file.
     Open(Vec<u8>),
-    /// Open this file and place the cursor at 0-based (line, byte col).
-    OpenAt { path: Vec<u8>, line: u32, col: u32 },
+    /// Open this file and place the cursor at 0-based (line, col in `col_unit`).
+    OpenAt { path: Vec<u8>, line: u32, col: u32, col_unit: lsp::ColUnit },
     /// Apply a quickfix edit cleanly in the active document (undoable).
     ApplyFix(lsp::QuickFix),
     /// Replace bytes `start..cursor` of the current document with this text.
@@ -242,7 +242,7 @@ pub struct App {
     pub pal: CandyPalette,
     pub sym_index: index::WorkspaceIndex,
     pub diags: index::DiagnosticsStore,
-    diag_seen: Option<(usize, u64)>,
+    diag_seen: Option<(u64, u64)>,
     ink: Option<Ink>,
     mono: Option<Mono>,
 }
@@ -947,7 +947,7 @@ impl App {
                             [] => self.status = String::from("No declaration found in file or workspace index"),
                             [only] => {
                                 let full = project::join(&self.root, &only.path);
-                                self.list_go(Go::OpenAt { path: full, line: only.line, col: only.character }, h);
+                                self.list_go(Go::OpenAt { path: full, line: only.line, col: only.character, col_unit: lsp::ColUnit::Utf16 }, h);
                                 h.log(&format!("[quil.code.definition.ws] name={} path={} line={}", only.name, lossy(&only.path), only.line + 1));
                             }
                             many => {
@@ -955,7 +955,7 @@ impl App {
                                     label: format!("{}{}", s.kind_prefix(), s.name),
                                     detail: format!("{}:{}", lossy(&s.path), s.line + 1),
                                     icon: "list",
-                                    go: Go::OpenAt { path: project::join(&self.root, &s.path), line: s.line, col: s.character },
+                                    go: Go::OpenAt { path: project::join(&self.root, &s.path), line: s.line, col: s.character, col_unit: lsp::ColUnit::Utf16 },
                                 }).collect();
                                 self.overlay = Overlay::List { title: "Go to definition", query: String::new(), sel: 0, items };
                             }
@@ -1055,10 +1055,9 @@ impl App {
     pub fn poll_diagnostics(&mut self, h: &mut dyn Host) -> bool {
         let mut changed = false;
         if let Some(batch) = h.poll_diagnostics() {
-            for (raw_path, diags) in batch {
+            for (raw_path, source, diags) in batch {
                 let rel = self.rel_path(&raw_path);
                 let count = diags.len();
-                let source = diags.first().map(|d| d.source.clone()).unwrap_or_else(|| String::from("lsp"));
                 self.diags.replace_source(&rel, &source, diags);
                 h.log(&format!("[quil.code.diag] path={} source={} count={}", lossy(&rel), source, count));
                 changed = true;
@@ -1066,7 +1065,7 @@ impl App {
         }
         let i = self.tabs.active;
         if let Some(t) = self.tabs.list.get(i) {
-            let key = (i, t.ed.version());
+            let key = (t.id, t.ed.version());
             if self.diag_seen != Some(key) && t.ed.buf.len() <= (1 << 20) {
                 self.diag_seen = Some(key);
                 let lang = match t.lang { Lang::Rust => "rust", Lang::Python => "python", Lang::Js => "javascript", _ => "" };
@@ -1089,7 +1088,7 @@ impl App {
             label: format!("{}{}", s.kind_prefix(), s.name),
             detail: format!("{}:{}", lossy(&s.path), s.line + 1),
             icon: "list",
-            go: Go::OpenAt { path: project::join(&self.root, &s.path), line: s.line, col: s.character },
+            go: Go::OpenAt { path: project::join(&self.root, &s.path), line: s.line, col: s.character, col_unit: lsp::ColUnit::Utf16 },
         }).collect();
         if items.is_empty() {
             self.status = String::from("No workspace symbols indexed; open a folder first");
@@ -1111,7 +1110,7 @@ impl App {
                 label: format!("[{sev}] {}", d.message),
                 detail: format!("{}:{}", lossy(&path), d.line + 1),
                 icon: "warning",
-                go: Go::OpenAt { path: project::join(&self.root, &path), line: d.line, col: d.character },
+                go: Go::OpenAt { path: project::join(&self.root, &path), line: d.line, col: d.character, col_unit: d.col_unit },
             }
         }).collect();
         h.log(&format!("[quil.code.problems] count={}", items.len()));
@@ -1149,14 +1148,17 @@ impl App {
         self.tab();
         let i = self.tabs.active;
         let cur_path = self.tabs.list[i].path.clone();
-        let cur_line = self.tabs.list[i].ed.buf.line_of(self.tabs.list[i].ed.cursor()).unwrap_or(0) as u32;
+        let cur_pos = self.tabs.list[i].ed.cursor();
+        let cur_line = self.tabs.list[i].ed.buf.line_of(cur_pos).unwrap_or(0) as u32;
+        let cur_ls = self.tabs.list[i].ed.buf.line_start(cur_pos);
+        let cur_char = cur_pos.saturating_sub(cur_ls) as u32;
         let rel = self.rel_path(&cur_path);
-        let Some((path, d)) = self.diags.step(&rel, cur_line, forward) else {
+        let Some((path, d)) = self.diags.step(&rel, cur_line, cur_char, forward) else {
             self.status = String::from("No problems detected");
             return;
         };
         let full = project::join(&self.root, &path);
-        self.list_go(Go::OpenAt { path: full, line: d.line, col: d.character }, h);
+        self.list_go(Go::OpenAt { path: full, line: d.line, col: d.character, col_unit: d.col_unit }, h);
         self.status = format!("{} ({}:{})", d.message, lossy(&path), d.line + 1);
     }
 
@@ -1165,7 +1167,7 @@ impl App {
             Go::At(usize::MAX) => self.status = String::from("That file was deleted"),
             Go::At(at) => { self.tab().ed.set_cursor(at); self.focus = Focus::Editor; }
             Go::Open(path) => self.open(&path, h),
-            Go::OpenAt { path, line, col } => {
+            Go::OpenAt { path, line, col, col_unit } => {
                 if !path.is_empty() {
                     self.open(&path, h);
                 }
@@ -1175,7 +1177,12 @@ impl App {
                     ed.buf.offset_of_line(line as usize).unwrap_or(ed.buf.len())
                 });
                 let le = ed.buf.line_end(base);
-                ed.set_cursor((base + col as usize).min(le));
+                let line_bytes = ed.buf.slice(base..le);
+                let byte_col = match core::str::from_utf8(&line_bytes) {
+                    Ok(line_str) => lsp::resolve_col_byte(line_str, col, col_unit),
+                    Err(_) => (col as usize).min(line_bytes.len()),
+                };
+                ed.set_cursor((base + byte_col).min(le));
                 self.focus = Focus::Editor;
             }
             Go::ApplyFix(fix) => {

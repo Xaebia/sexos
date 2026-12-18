@@ -70,22 +70,49 @@ pub fn format_openssh_entry(host: &str, port: u16, algorithm: &str, blob: &[u8])
     format!("{} {} {}", format_host_name(host, port), algorithm, base64(blob))
 }
 
+fn glob_match_ci(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_p: Option<usize> = None;
+    let mut star_t = 0usize;
+    while ti < text.len() {
+        if pi < pattern.len()
+            && (pattern[pi] == b'?' || pattern[pi].eq_ignore_ascii_case(&text[ti]))
+        {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.len() && pattern[pi] == b'*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
 fn pattern_matches(pattern: &str, target: &str) -> bool {
-    let p = pattern.trim().to_ascii_lowercase();
+    let p = pattern.trim();
     if p.is_empty() || p.starts_with('!') {
         return false;
     }
-    // Simple exact match (case-insensitive) over comma-separated host tokens.
-    p == target
+    glob_match_ci(p.as_bytes(), target.as_bytes())
 }
 
 fn host_field_matches(field: &str, target: &str) -> bool {
-    // Exclude negated host tokens (`!bad.example`).
+    // Exclude negated host tokens (`!bad.example`), while supporting `*` and `?` wildcards.
     let mut matched = false;
     for tok in field.split(',') {
         let t = tok.trim();
         if let Some(neg) = t.strip_prefix('!') {
-            if neg.to_ascii_lowercase() == target {
+            if glob_match_ci(neg.as_bytes(), target.as_bytes()) {
                 return false;
             }
         } else if pattern_matches(t, target) {
@@ -176,6 +203,9 @@ pub fn check_host_key(
         }
 
         let (Some(entry_alg), Some(entry_key)) = (parts.next(), parts.next()) else {
+            if revoked {
+                return HostKeyCheck::Malformed { host: target, line: idx + 1 };
+            }
             malformed_line.get_or_insert(idx + 1);
             continue;
         };
@@ -186,10 +216,16 @@ pub fn check_host_key(
             (norm.to_string(), entry_alg == algorithm && norm == presented_fp)
         } else {
             let Some(entry_blob) = unbase64(entry_key) else {
+                if revoked {
+                    return HostKeyCheck::Malformed { host: target, line: idx + 1 };
+                }
                 malformed_line.get_or_insert(idx + 1);
                 continue;
             };
             if !validate_blob(entry_alg, &entry_blob) {
+                if revoked {
+                    return HostKeyCheck::Malformed { host: target, line: idx + 1 };
+                }
                 malformed_line.get_or_insert(idx + 1);
                 continue;
             }
@@ -211,6 +247,10 @@ pub fn check_host_key(
         }
     }
 
+    // Fail closed if ANY matching line (including a malformed entry alongside a valid one) is corrupt.
+    if let Some(line) = malformed_line {
+        return HostKeyCheck::Malformed { host: target, line };
+    }
     if trusted {
         return HostKeyCheck::Trusted;
     }
@@ -222,9 +262,6 @@ pub fn check_host_key(
             presented_alg: algorithm.to_string(),
             presented_fingerprint: presented_fp,
         };
-    }
-    if let Some(line) = malformed_line {
-        return HostKeyCheck::Malformed { host: target, line };
     }
     match mode {
         StrictHostKeyMode::Strict => HostKeyCheck::Unknown {
@@ -313,6 +350,27 @@ mod tests {
         assert!(matches!(
             check_host_key("", "x17.local", 22, "ssh-ed25519", b"short", StrictHostKeyMode::AcceptNew),
             HostKeyCheck::Malformed { line: 0, .. }
+        ));
+
+        // OpenSSH wildcard revocation (`@revoked * ...`) overrides trusted entries.
+        let wildcard_revoked = format!("{known}@revoked * ssh-ed25519 {}\n", base64(&blob_a));
+        assert_eq!(
+            check_host_key(&wildcard_revoked, "github.com", 22, "ssh-ed25519", &blob_a, StrictHostKeyMode::Strict),
+            HostKeyCheck::Revoked { host: "github.com".into(), fingerprint: fp_a.clone() }
+        );
+
+        // Malformed matching @revoked line fails closed even alongside a valid trusted line.
+        let corrupt_revoked = format!("{known}@revoked *.com ssh-ed25519 bad=garbage\n");
+        assert!(matches!(
+            check_host_key(&corrupt_revoked, "github.com", 22, "ssh-ed25519", &blob_a, StrictHostKeyMode::Strict),
+            HostKeyCheck::Malformed { line: 2, .. }
+        ));
+
+        // Base64 garbage after '=' padding is rejected.
+        let pad_garbage = format!("x17.local ssh-ed25519 {}=evil\n", base64(&blob_a).trim_end_matches('='));
+        assert!(matches!(
+            check_host_key(&pad_garbage, "x17.local", 22, "ssh-ed25519", &blob_a, StrictHostKeyMode::Strict),
+            HostKeyCheck::Malformed { line: 1, .. }
         ));
     }
 }

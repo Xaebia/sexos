@@ -332,12 +332,23 @@ impl App {
                 if dc + width > left && dc < left + text_cols {
                     let x = l.text.x + (dc.max(left) - left) as i32 * cw as i32;
                     let wpx = ((dc + width).min(left + text_cols) - dc.max(left)) as i32 * cw as i32;
+                    let line_str = core::str::from_utf8(&bytes).ok();
                     let diag_u = line_num_0.and_then(|ln| {
                         let mut best: Option<lsp::Severity> = None;
                         for d in file_diags {
-                            let s = d.character as usize;
-                            let e = (d.end_character as usize).max(s + 1);
-                            if d.line == ln && k >= s && k < e && best.is_none_or(|b| d.severity < b) {
+                            if d.line != ln { continue; }
+                            let (s, e) = match line_str {
+                                Some(ls) => {
+                                    let sb = lsp::resolve_col_byte(ls, d.character, d.col_unit);
+                                    let eb = lsp::resolve_col_byte(ls, d.end_character, d.col_unit).max(sb + 1);
+                                    (sb, eb)
+                                }
+                                None => {
+                                    let sb = d.character as usize;
+                                    (sb, (d.end_character as usize).max(sb + 1))
+                                }
+                            };
+                            if k >= s && k < e && best.is_none_or(|b| d.severity < b) {
                                 best = Some(d.severity);
                             }
                         }

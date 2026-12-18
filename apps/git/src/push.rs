@@ -429,12 +429,13 @@ pub fn shell_single_quote(s: &str) -> String {
 
 /// Parses `ssh://[user@]host[:port]/path` or SCP-style `[user@]host:path`.
 pub fn parse_ssh_remote(url: &str) -> Res<SshTarget> {
+    let safe_url = strip_url_credentials(url);
     if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err("refusing control characters in SSH remote URL".into());
     }
-    let parsed = gix::url::parse(url).map_err(|e| format!("invalid remote URL '{url}': {e}"))?;
+    let parsed = gix::url::parse(url).map_err(|e| format!("invalid remote URL '{safe_url}': {e}"))?;
     if parsed.scheme != gix::url::Scheme::Ssh {
-        return Err(format!("not an SSH URL: '{url}'").into());
+        return Err(format!("not an SSH URL: '{safe_url}'").into());
     }
     let host = parsed.host().ok_or("SSH URL missing host")?.to_string();
     validate_ssh_component(&host, "host")?;
@@ -497,26 +498,85 @@ pub fn classify_remote(url: &str) -> Res<RemoteKind> {
     Ok(RemoteKind::Local(PathBuf::from(url)))
 }
 
-fn basic_auth_header(url: &str) -> Option<String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HttpOrigin {
+    https: bool,
+    host: String,
+    port: u16,
+}
+
+fn parse_http_origin(url: &str) -> Option<HttpOrigin> {
+    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return None;
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (host, port) = if let Some(h) = authority.strip_prefix('[') {
+        let (h, tail) = h.split_once(']')?;
+        let p = tail.strip_prefix(':').map(str::parse).transpose().ok()?;
+        (h.to_ascii_lowercase(), p)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h.to_ascii_lowercase(), Some(p.parse().ok()?))
+    } else {
+        (authority.to_ascii_lowercase(), None)
+    };
+    Some(HttpOrigin { https, host, port: port.unwrap_or(if https { 443 } else { 80 }) })
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Returns true only when `a` and `b` share scheme, host (case-insensitive), and port.
+pub fn same_http_origin(a: &str, b: &str) -> bool {
+    match (parse_http_origin(a), parse_http_origin(b)) {
+        (Some(oa), Some(ob)) => oa == ob,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+pub fn basic_auth_header_for_test(url: &str) -> Res<Option<String>> {
+    basic_auth_header(url)
+}
+
+fn basic_auth_header(url: &str) -> Res<Option<String>> {
+    let origin = parse_http_origin(url);
+    let allow_insecure = std::env::var("GIT_ALLOW_INSECURE_HTTP_TOKEN").as_deref() == Ok("1")
+        && origin.as_ref().is_some_and(|o| is_loopback_host(&o.host));
+    let is_https = origin.as_ref().is_some_and(|o| o.https);
+
     // Prefer explicit URL credentials, then GIT_TOKEN / GITHUB_TOKEN (never logged).
     let (user, pass) = if let Some(rest) = url.split_once("://").map(|(_, r)| r) {
         let auth_part = rest.split('/').next().unwrap_or("");
         if let Some((creds, _host)) = auth_part.rsplit_once('@') {
+            if !is_https && !allow_insecure {
+                return Err("refusing to send credentials over plaintext http://".into());
+            }
             if let Some((u, p)) = creds.split_once(':') {
                 (u.to_string(), p.to_string())
             } else {
-                (creds.to_string(), String::new())
+                ("x-access-token".to_string(), creds.to_string())
             }
         } else if let Ok(tok) = std::env::var("GIT_TOKEN").or_else(|_| std::env::var("GITHUB_TOKEN")) {
-            if tok.is_empty() { return None; }
+            if tok.is_empty() {
+                return Ok(None);
+            }
+            if !is_https && !allow_insecure {
+                return Err("refusing to send GIT_TOKEN/GITHUB_TOKEN over plaintext http://".into());
+            }
             ("x-access-token".to_string(), tok)
         } else {
-            return None;
+            return Ok(None);
         }
     } else {
-        return None;
+        return Ok(None);
     };
-    Some(format!("Authorization: Basic {}", base64_encode(format!("{user}:{pass}").as_bytes())))
+    Ok(Some(format!("Authorization: Basic {}", base64_encode(format!("{user}:{pass}").as_bytes()))))
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -535,7 +595,7 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn strip_url_credentials(url: &str) -> String {
+pub fn strip_url_credentials(url: &str) -> String {
     if let Some((scheme, rest)) = url.split_once("://") {
         let (auth, path) = match rest.find('/') {
             Some(i) => (&rest[..i], &rest[i..]),
@@ -543,13 +603,17 @@ fn strip_url_credentials(url: &str) -> String {
         };
         if let Some((creds, host)) = auth.rsplit_once('@') {
             if let Some((user, _pass)) = creds.split_once(':') {
-                // Keep username only for HTTP/SSH identification; never print password/token.
+                // Keep username only for SSH; redact password/token everywhere else.
                 if scheme == "ssh" {
                     return format!("{scheme}://{user}@{host}{path}");
                 }
-                return format!("{scheme}://{host}{path}");
+                return format!("{scheme}://***@{host}{path}");
             }
-            return format!("{scheme}://{creds}@{host}{path}");
+            // Bare userinfo in HTTP/HTTPS URLs is commonly a bearer/PAT token (e.g. https://ghp_xxx@host).
+            if scheme == "ssh" {
+                return format!("{scheme}://{creds}@{host}{path}");
+            }
+            return format!("{scheme}://***@{host}{path}");
         }
         format!("{scheme}://{auth}{path}")
     } else {
@@ -744,19 +808,27 @@ fn push_http(
     dry_run: bool,
 ) -> Res<(Vec<RefUpdate>, ReportStatus)> {
     let mut client = gix_transport::client::blocking_io::http::sexos::Remote::default();
+    let auth_hdr = basic_auth_header(base_url)?;
     let mut headers = vec![
         format!("User-Agent: {AGENT}"),
         "Accept: application/x-git-receive-pack-advertisement".to_string(),
     ];
-    if let Some(auth) = basic_auth_header(base_url) {
-        headers.push(auth);
+    if let Some(auth) = &auth_hdr {
+        headers.push(auth.clone());
     }
     let clean_base = strip_url_credentials(base_url);
     let info_url = format!("{clean_base}/info/refs?service=git-receive-pack");
     let mut resp = client.get(&info_url, &clean_base, headers.iter().map(String::as_str))?;
     let mut adv_body = Vec::new();
     resp.body.read_to_end(&mut adv_body)?;
-    let eff_base = client.redirected_base_url().unwrap_or(clean_base);
+    let eff_base = client.redirected_base_url().unwrap_or_else(|| clean_base.clone());
+    if client.redirected_base_url().is_some() {
+        if let (Some(orig), Some(eff)) = (parse_http_origin(&clean_base), parse_http_origin(&eff_base)) {
+            if orig.https && !eff.https {
+                return Err("refusing HTTPS-to-HTTP redirect during git push".into());
+            }
+        }
+    }
     let (remote_refs, server_caps) = parse_ref_advertisement(&adv_body, true)?;
     let updates = resolve_push_updates(repo, remote_name, &remote_refs, refspecs, delete_flag, force, force_with_lease)?;
     if updates.is_empty() {
@@ -788,8 +860,11 @@ fn push_http(
         "Content-Type: application/x-git-receive-pack-request".to_string(),
         "Accept: application/x-git-receive-pack-result".to_string(),
     ];
-    if let Some(auth) = basic_auth_header(base_url) {
-        post_headers.push(auth);
+    // Only forward Authorization on POST when redirected target stays on the exact same origin.
+    if let Some(auth) = &auth_hdr {
+        if same_http_origin(&clean_base, &eff_base) {
+            post_headers.push(auth.clone());
+        }
     }
     let post_url = format!("{eff_base}/git-receive-pack");
     let mut post_resp = client.post(

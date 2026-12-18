@@ -593,36 +593,101 @@ fn collect_tree_entries(
     Ok(())
 }
 
+fn ensure_no_symlink_parents(root: &Path, rel: &Path) -> Res<()> {
+    let mut cur = root.to_path_buf();
+    let comps: Vec<_> = rel.components().collect();
+    for c in comps.iter().take(comps.len().saturating_sub(1)) {
+        cur.push(c);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(md) if md.file_type().is_symlink() => {
+                return Err(format!("refusing to write through symlink parent '{}'", cur.display()).into());
+            }
+            Ok(md) if !md.is_dir() => {
+                return Err(format!("file '{}' blocks directory creation for '{}'", cur.display(), rel.display()).into());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+fn read_worktree_entry(full: &Path) -> Res<Option<(Vec<u8>, bool)>> {
+    match std::fs::symlink_metadata(full) {
+        Ok(md) if md.file_type().is_symlink() => {
+            let target = std::fs::read_link(full)?;
+            Ok(Some((target.to_string_lossy().into_owned().into_bytes(), true)))
+        }
+        Ok(md) if md.is_dir() => Err(format!("directory '{}' conflicts with file checkout", full.display()).into()),
+        Ok(_) => Ok(Some((std::fs::read(full)?, false))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn write_worktree_blob(full: &Path, data: &[u8], kind: gix::object::tree::EntryKind) -> Res<()> {
+    if let Ok(md) = std::fs::symlink_metadata(full) {
+        if md.is_dir() && !md.file_type().is_symlink() {
+            std::fs::remove_dir_all(full)?;
+        } else {
+            // Unlink existing file or symlink so we never write through a symlink target.
+            std::fs::remove_file(full)?;
+        }
+    }
+    if kind == gix::object::tree::EntryKind::Link {
+        #[cfg(unix)]
+        {
+            let target = std::str::from_utf8(data).map_err(|_| "non-UTF8 symlink target")?;
+            std::os::unix::fs::symlink(target, full)?;
+        }
+        #[cfg(not(unix))]
+        std::fs::write(full, data)?;
+        return Ok(());
+    }
+    std::fs::write(full, data)?;
+    #[cfg(unix)]
+    if kind == gix::object::tree::EntryKind::BlobExecutable {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(full)?.permissions();
+        perms.set_mode(perms.mode() | 0o111);
+        std::fs::set_permissions(full, perms)?;
+    }
+    Ok(())
+}
+
 fn materialize_tree(repo: &gix::Repository, target_commit: gix::ObjectId, force: bool) -> Res<()> {
     let root = repo.workdir().ok_or("this operation must be run in a work tree")?.to_path_buf();
     let mut target_files = std::collections::BTreeMap::new();
     let tree_id = repo.find_commit(target_commit)?.tree_id()?.detach();
     collect_tree_entries(repo, tree_id, Path::new(""), &mut target_files)?;
+    for rel in target_files.keys() {
+        let rel_str = rel.to_string_lossy();
+        let _ = crate::diff::validate_rel_path(&rel_str)?;
+    }
 
     let cur_index = repo.index_or_empty()?;
     let mut old_tracked = std::collections::BTreeMap::new();
     for e in cur_index.entries() {
-        let rel = PathBuf::from(e.path(&cur_index).to_str_lossy().as_ref());
+        let rel_str = e.path(&cur_index).to_str_lossy().into_owned();
+        let rel = crate::diff::validate_rel_path(&rel_str)?;
         old_tracked.insert(rel, e.id);
     }
 
     if !force {
         for (rel, (new_id, _)) in &target_files {
+            ensure_no_symlink_parents(&root, rel)?;
             let full = root.join(rel);
-            if !full.exists() {
-                continue;
-            }
+            let Some((disk, _is_link)) = read_worktree_entry(&full)? else { continue };
             match old_tracked.get(rel) {
                 Some(old_id) if old_id == new_id => {}
                 Some(old_id) => {
-                    let disk = std::fs::read(&full)?;
                     let disk_id = gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, &disk)?;
                     if &disk_id != old_id {
                         return Err(format!("your local changes to '{}' would be overwritten by checkout", rel.display()).into());
                     }
                 }
                 None => {
-                    let disk = std::fs::read(&full)?;
                     let disk_id = gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, &disk)?;
                     if &disk_id != new_id {
                         return Err(format!("untracked working tree file '{}' would be overwritten by checkout", rel.display()).into());
@@ -632,12 +697,17 @@ fn materialize_tree(repo: &gix::Repository, target_commit: gix::ObjectId, force:
         }
     }
 
-    // Remove tracked files no longer present in the target tree.
+    // Remove tracked files no longer present in the target tree (never following symlinks).
     for rel in old_tracked.keys() {
         if !target_files.contains_key(rel) {
+            if ensure_no_symlink_parents(&root, rel).is_err() {
+                continue;
+            }
             let full = root.join(rel);
-            if full.exists() {
-                let _ = std::fs::remove_file(&full);
+            if let Ok(md) = std::fs::symlink_metadata(&full) {
+                if !md.is_dir() || md.file_type().is_symlink() {
+                    let _ = std::fs::remove_file(&full);
+                }
                 if let Some(mut dir) = full.parent() {
                     while dir != root && dir.starts_with(&root) {
                         if std::fs::remove_dir(dir).is_err() {
@@ -656,18 +726,28 @@ fn materialize_tree(repo: &gix::Repository, target_commit: gix::ObjectId, force:
     let mut new_index = gix::index::File::from_state(gix::index::State::new(repo.object_hash()), repo.index_path());
     for (rel, (id, kind)) in &target_files {
         let full = root.join(rel);
+        // Handle file-blocking-dir on replacement when forced or after deleting old tracked file.
+        let mut parent_cur = root.clone();
+        let comps: Vec<_> = rel.components().collect();
+        for c in comps.iter().take(comps.len().saturating_sub(1)) {
+            parent_cur.push(c);
+            if let Ok(md) = std::fs::symlink_metadata(&parent_cur) {
+                if md.file_type().is_symlink() {
+                    if force {
+                        std::fs::remove_file(&parent_cur)?;
+                    } else {
+                        return Err(format!("refusing to write through symlink parent '{}'", parent_cur.display()).into());
+                    }
+                } else if !md.is_dir() {
+                    std::fs::remove_file(&parent_cur)?;
+                }
+            }
+        }
         if let Some(parent) = full.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let blob = repo.find_blob(*id)?;
-        std::fs::write(&full, &blob.data)?;
-        #[cfg(unix)]
-        if *kind == gix::object::tree::EntryKind::BlobExecutable {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&full)?.permissions();
-            perms.set_mode(perms.mode() | 0o111);
-            std::fs::set_permissions(&full, perms)?;
-        }
+        write_worktree_blob(&full, &blob.data, *kind)?;
         let stat = gix::index::entry::Stat::from_fs(&gix::index::fs::Metadata::from_path_no_follow(&full)?)?;
         let mode = match kind {
             gix::object::tree::EntryKind::BlobExecutable => gix::index::entry::Mode::FILE_EXECUTABLE,
@@ -686,16 +766,25 @@ fn checkout_paths(repo: &gix::Repository, paths: &[String]) -> Res<u8> {
     let root = repo.workdir().ok_or("this operation must be run in a work tree")?.to_path_buf();
     let index = repo.index_or_empty()?;
     for raw in paths {
-        let key = rel_to_bstr(Path::new(raw));
+        let rel = crate::diff::validate_rel_path(raw)?;
+        ensure_no_symlink_parents(&root, &rel)?;
+        let key = rel_to_bstr(&rel);
         let entry = index
             .entry_by_path(key.as_bstr())
             .ok_or_else(|| format!("pathspec '{raw}' did not match any file(s) known to git"))?;
-        let full = root.join(raw);
+        let full = root.join(&rel);
         if let Some(parent) = full.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let blob = repo.find_blob(entry.id)?;
-        std::fs::write(&full, &blob.data)?;
+        let kind = if entry.mode == gix::index::entry::Mode::FILE_EXECUTABLE {
+            gix::object::tree::EntryKind::BlobExecutable
+        } else if entry.mode == gix::index::entry::Mode::SYMLINK {
+            gix::object::tree::EntryKind::Link
+        } else {
+            gix::object::tree::EntryKind::Blob
+        };
+        write_worktree_blob(&full, &blob.data, kind)?;
     }
     Ok(0)
 }

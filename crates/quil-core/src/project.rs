@@ -13,12 +13,20 @@ pub trait Fs {
     fn list(&mut self, path: &[u8]) -> Option<Vec<Entry>>;
     fn read(&mut self, path: &[u8]) -> Option<Vec<u8>>;
     fn write(&mut self, path: &[u8], data: &[u8]) -> bool;
+    /// Optional unique directory identifier `(dev, ino)` used to break symlink cycles.
+    fn dir_id(&mut self, _path: &[u8]) -> Option<(u64, u64)> { None }
 }
 
 /// Folders a walk never enters (build output and version-control stores).
 pub const SKIP: &[&[u8]] = &[b".git", b"target", b"node_modules", b".hg", b".svn", b"__pycache__", b".cache"];
 /// Files bigger than this are left out of project search.
 pub const SEARCH_MAX: u64 = 8 << 20;
+/// Maximum directory nesting depth visited by `walk` and `Tree::add` (breaks symlink cycles).
+pub const MAX_WALK_DEPTH: usize = 64;
+/// Maximum `.gitignore` file size read during `walk`.
+pub const MAX_GITIGNORE_BYTES: usize = 64 << 10;
+/// Maximum `.gitignore` patterns kept per walk.
+pub const MAX_GITIGNORE_RULES: usize = 512;
 
 pub fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
     if name.is_empty() { return dir.to_vec(); }
@@ -30,23 +38,36 @@ pub fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
 }
 
 /// Every file under `root`, as paths relative to it, sorted; at most `limit`.
-/// Honors top-level `.gitignore` rules (plus [`SKIP`]) so searches match `rg`.
+/// Honors top-level `.gitignore` rules (plus [`SKIP`]), bounds nesting depth to
+/// [`MAX_WALK_DEPTH`], and tracks visited `(dev, ino)` / relative paths to break cycles.
 pub fn walk(fs: &mut dyn Fs, root: &[u8], limit: usize) -> Vec<(Vec<u8>, u64)> {
     let ignore_rules = fs
         .read(&join(root, b".gitignore"))
-        .map(|b| parse_gitignore(&b))
+        .map(|b| parse_gitignore(&b[..b.len().min(MAX_GITIGNORE_BYTES)]))
         .unwrap_or_default();
     let mut out = Vec::new();
-    let mut stack: Vec<Vec<u8>> = alloc::vec![Vec::new()];
-    while let Some(rel) = stack.pop() {
-        let Some(mut entries) = fs.list(&join(root, &rel)) else { continue };
+    let mut visited_dirs: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let mut visited_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut stack: Vec<(Vec<u8>, usize)> = alloc::vec![(Vec::new(), 0)];
+    while let Some((rel, depth)) = stack.pop() {
+        if depth > MAX_WALK_DEPTH || !visited_paths.insert(rel.clone()) {
+            continue;
+        }
+        let full_dir = join(root, &rel);
+        if let Some(id) = fs.dir_id(&full_dir) {
+            if !visited_dirs.insert(id) {
+                continue;
+            }
+        }
+        let Some(mut entries) = fs.list(&full_dir) else { continue };
         entries.sort_by(|a, b| b.name.cmp(&a.name));
         for e in entries {
+            if e.name.is_empty() || e.name == b"." || e.name == b".." { continue; }
             if e.name.first() == Some(&b'.') && e.name != b".github" && e.dir { continue; }
             let p = if rel.is_empty() { e.name.clone() } else { join(&rel, &e.name) };
             if e.dir {
-                if !SKIP.contains(&&e.name[..]) && !is_ignored(&p, true, &ignore_rules) {
-                    stack.push(p);
+                if depth < MAX_WALK_DEPTH && !SKIP.contains(&&e.name[..]) && !is_ignored(&p, true, &ignore_rules) {
+                    stack.push((p, depth + 1));
                 }
             } else if !is_ignored(&p, false, &ignore_rules) {
                 out.push((p, e.size));
@@ -67,10 +88,14 @@ pub struct IgnoreRule {
 }
 
 /// Parses `.gitignore`-style patterns (comments, blank lines, `!` negation, trailing `/`,
-/// leading `/`, and `*` wildcards).
+/// leading `/`, and `*` wildcards), bounded to [`MAX_GITIGNORE_BYTES`] and [`MAX_GITIGNORE_RULES`].
 pub fn parse_gitignore(content: &[u8]) -> Vec<IgnoreRule> {
+    let bounded = &content[..content.len().min(MAX_GITIGNORE_BYTES)];
     let mut rules = Vec::new();
-    for raw in content.split(|&b| b == b'\n') {
+    for raw in bounded.split(|&b| b == b'\n') {
+        if rules.len() >= MAX_GITIGNORE_RULES {
+            break;
+        }
         let mut line = raw.strip_suffix(b"\r").unwrap_or(raw);
         while let Some(rest) = line.strip_suffix(b" ") {
             line = rest;
@@ -290,6 +315,7 @@ impl Tree {
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
     }
     fn add(&mut self, fs: &mut dyn Fs, root: &[u8], rel: &[u8], depth: usize) {
+        if depth > MAX_WALK_DEPTH { return; }
         let Some(mut entries) = fs.list(&join(root, rel)) else { return };
         // Folders first, then names, case-insensitively.
         entries.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())));

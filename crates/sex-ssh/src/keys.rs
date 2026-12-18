@@ -68,14 +68,33 @@ pub fn unbase64(s: &str) -> Option<Vec<u8>> {
         &STANDARD,
         GeneralPurposeConfig::new()
             .with_decode_padding_mode(DecodePaddingMode::Indifferent)
-            .with_decode_allow_trailing_bits(true),
+            .with_decode_allow_trailing_bits(false),
     );
-    let cleaned: Vec<u8> = s
-        .bytes()
-        .filter(|c| !c.is_ascii_whitespace())
-        .take_while(|&c| c != b'=')
-        .collect();
-    ENGINE.decode(&cleaned).ok()
+    let compact: Vec<u8> = s.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
+    if compact.is_empty() {
+        return Some(Vec::new());
+    }
+    let eq_pos = compact.iter().position(|&c| c == b'=');
+    let body = match eq_pos {
+        Some(pos) => {
+            let pad = &compact[pos..];
+            // Reject any non-'=' garbage after padding, >2 '=', or unaligned padded length.
+            if pad.len() > 2 || !pad.iter().all(|&c| c == b'=') || compact.len() % 4 != 0 {
+                return None;
+            }
+            &compact[..pos]
+        }
+        None => {
+            if compact.len() % 4 == 1 {
+                return None;
+            }
+            &compact[..]
+        }
+    };
+    if body.len() % 4 == 1 {
+        return None;
+    }
+    ENGINE.decode(body).ok()
 }
 
 /// An Ed25519 key (a user's, or a server's host key).

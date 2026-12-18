@@ -308,8 +308,9 @@ impl DiagnosticsStore {
         out
     }
 
-    /// Finds the next (`forward=true`) or previous (`forward=false`) diagnostic across files.
-    pub fn step(&self, cur_path: &[u8], cur_line: u32, forward: bool) -> Option<(Vec<u8>, Diagnostic)> {
+    /// Finds the next (`forward=true`) or previous (`forward=false`) diagnostic across files,
+    /// advancing by `(path, line, character)` so multiple diagnostics on the same line are visited.
+    pub fn step(&self, cur_path: &[u8], cur_line: u32, cur_char: u32, forward: bool) -> Option<(Vec<u8>, Diagnostic)> {
         let mut ordered = Vec::new();
         for (path, list) in &self.by_file {
             for d in list {
@@ -327,14 +328,14 @@ impl DiagnosticsStore {
         if forward {
             ordered
                 .iter()
-                .find(|(p, d)| (p.as_slice(), d.line) > (cur_path, cur_line))
+                .find(|(p, d)| (p.as_slice(), d.line, d.character) > (cur_path, cur_line, cur_char))
                 .or_else(|| ordered.first())
                 .cloned()
         } else {
             ordered
                 .iter()
                 .rev()
-                .find(|(p, d)| (p.as_slice(), d.line) < (cur_path, cur_line))
+                .find(|(p, d)| (p.as_slice(), d.line, d.character) < (cur_path, cur_line, cur_char))
                 .or_else(|| ordered.last())
                 .cloned()
         }

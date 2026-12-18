@@ -18,12 +18,20 @@ pub enum Severity {
     Info,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColUnit {
+    Byte,
+    Char,
+    Utf16,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuickFix {
     pub title: String,
     pub line: u32,
     pub start_col: u32,
     pub end_col: u32,
+    pub col_unit: ColUnit,
     pub replacement: String,
 }
 
@@ -32,6 +40,7 @@ pub struct Diagnostic {
     pub line: u32,
     pub character: u32,
     pub end_character: u32,
+    pub col_unit: ColUnit,
     pub severity: Severity,
     pub code: Option<String>,
     pub source: String,
@@ -45,11 +54,49 @@ impl Diagnostic {
             line,
             character,
             end_character: character.saturating_add(1),
+            col_unit: ColUnit::Byte,
             severity: Severity::Warning,
             code: None,
             source: "quil-syntax".to_string(),
             message: message.into(),
             quickfixes: Vec::new(),
+        }
+    }
+}
+
+/// Converts a column in `unit` (Byte, Char, or Utf16) within a single UTF-8 line
+/// to a safe byte offset snapped down to a UTF-8 character boundary.
+pub fn resolve_col_byte(line: &str, col: u32, unit: ColUnit) -> usize {
+    match unit {
+        ColUnit::Byte => {
+            let mut at = (col as usize).min(line.len());
+            while at > 0 && !line.is_char_boundary(at) {
+                at -= 1;
+            }
+            at
+        }
+        ColUnit::Char => {
+            let mut count = 0u32;
+            for (idx, _) in line.char_indices() {
+                if count == col {
+                    return idx;
+                }
+                count += 1;
+            }
+            line.len()
+        }
+        ColUnit::Utf16 => {
+            let mut units = 0u32;
+            for (idx, ch) in line.char_indices() {
+                if units >= col {
+                    return idx;
+                }
+                units += ch.len_utf16() as u32;
+                if units > col {
+                    return idx;
+                }
+            }
+            line.len()
         }
     }
 }
@@ -62,7 +109,7 @@ pub struct Symbol {
     pub character: u32,
 }
 
-/// Converts a `QuickFix` (0-based line, byte columns within that line) into a
+/// Converts a `QuickFix` (0-based line, column in `fix.col_unit`) into a
 /// UTF-8-safe byte range `(start, end)` and replacement text for `Editor`.
 pub fn apply_quickfix(text: &str, fix: &QuickFix) -> Option<(usize, usize, String)> {
     let mut line_start = 0usize;
@@ -72,9 +119,9 @@ pub fn apply_quickfix(text: &str, fix: &QuickFix) -> Option<(usize, usize, Strin
     let line_end = text[line_start..]
         .find('\n')
         .map_or(text.len(), |n| line_start + n);
-    let max_col = line_end - line_start;
-    let s_col = (fix.start_col as usize).min(max_col);
-    let e_col = (fix.end_col as usize).min(max_col);
+    let line_str = &text[line_start..line_end];
+    let s_col = resolve_col_byte(line_str, fix.start_col, fix.col_unit);
+    let e_col = resolve_col_byte(line_str, fix.end_col, fix.col_unit);
     if s_col > e_col {
         return None;
     }
@@ -400,6 +447,7 @@ pub fn diagnose(text: &str, language: &str) -> Vec<Diagnostic> {
                     line,
                     character: trim_start,
                     end_character: col,
+                    col_unit: ColUnit::Byte,
                     severity: Severity::Warning,
                     code: Some("trailing-ws".to_string()),
                     source: "quil-syntax".to_string(),
@@ -409,6 +457,7 @@ pub fn diagnose(text: &str, language: &str) -> Vec<Diagnostic> {
                         line,
                         start_col: trim_start,
                         end_col: col,
+                        col_unit: ColUnit::Byte,
                         replacement: String::new(),
                     }],
                 });
@@ -437,6 +486,18 @@ pub fn diagnose(text: &str, language: &str) -> Vec<Diagnostic> {
         }
         if quote != 0 {
             if b == b'\\' {
+                if next == b'\n' {
+                    line += 1;
+                    col = 0;
+                    i += 2;
+                    continue;
+                }
+                if next == b'\r' && bytes.get(i + 2) == Some(&b'\n') {
+                    line += 1;
+                    col = 0;
+                    i += 3;
+                    continue;
+                }
                 i = (i + 2).min(bytes.len());
                 col += 2;
                 continue;
@@ -466,8 +527,53 @@ pub fn diagnose(text: &str, language: &str) -> Vec<Diagnostic> {
             col += 1;
             continue;
         }
-        if matches!(b, b'"' | b'\'') {
-            quote = b;
+        if b == b'"' {
+            quote = b'"';
+            i += 1;
+            col += 1;
+            continue;
+        }
+        if b == b'\'' {
+            if language == "rust" {
+                // Distinguish Rust char literals ('a', '\n', '🦀') from lifetimes/labels (<'a>, &'static, 'outer:).
+                if next == b'\\' {
+                    let mut j = (i + 2).min(bytes.len());
+                    if j < bytes.len() && bytes[j] == b'x' {
+                        j = (j + 3).min(bytes.len());
+                    } else if j < bytes.len() && bytes[j] == b'u' {
+                        while j < bytes.len() && bytes[j] != b'}' && bytes[j] != b'\n' {
+                            j += 1;
+                        }
+                        if j < bytes.len() && bytes[j] == b'}' {
+                            j += 1;
+                        }
+                    } else if j < bytes.len() {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'\'') {
+                        col += (j + 1 - i) as u32;
+                        i = j + 1;
+                        continue;
+                    }
+                    // Unknown/non-char escape: skip single quote cleanly.
+                    i += 1;
+                    col += 1;
+                    continue;
+                }
+                if let Some(ch) = text.get(i + 1..).and_then(|s| s.chars().next()) {
+                    let after = i + 1 + ch.len_utf8();
+                    if ch != '\n' && bytes.get(after) == Some(&b'\'') {
+                        col += (after + 1 - i) as u32;
+                        i = after + 1;
+                        continue;
+                    }
+                }
+                // Rust lifetime or loop label: do not enter quote mode.
+                i += 1;
+                col += 1;
+                continue;
+            }
+            quote = b'\'';
             i += 1;
             col += 1;
             continue;
@@ -488,6 +594,7 @@ pub fn diagnose(text: &str, language: &str) -> Vec<Diagnostic> {
                     line,
                     character: col,
                     end_character: col.saturating_add(1),
+                    col_unit: ColUnit::Byte,
                     severity: Severity::Error,
                     code: Some("unmatched-delim".to_string()),
                     source: "quil-syntax".to_string(),
@@ -497,6 +604,7 @@ pub fn diagnose(text: &str, language: &str) -> Vec<Diagnostic> {
                         line,
                         start_col: col,
                         end_col: col.saturating_add(1),
+                        col_unit: ColUnit::Byte,
                         replacement: String::new(),
                     }],
                 });
@@ -519,6 +627,7 @@ pub fn diagnose(text: &str, language: &str) -> Vec<Diagnostic> {
             line,
             character,
             end_character: character.saturating_add(1),
+            col_unit: ColUnit::Byte,
             severity: Severity::Error,
             code: Some("unclosed-delim".to_string()),
             source: "quil-syntax".to_string(),
@@ -528,6 +637,7 @@ pub fn diagnose(text: &str, language: &str) -> Vec<Diagnostic> {
                 line: last_line_idx,
                 start_col: last_line_len,
                 end_col: last_line_len,
+                col_unit: ColUnit::Byte,
                 replacement: close.to_string(),
             }],
         });
@@ -807,6 +917,7 @@ pub fn parse_publish_diagnostics(body: &[u8]) -> Option<(String, Vec<Diagnostic>
             line,
             character,
             end_character,
+            col_unit: ColUnit::Utf16,
             severity,
             code,
             source,
@@ -865,6 +976,7 @@ pub fn parse_compiler_diagnostics(output: &str) -> Vec<(String, Diagnostic)> {
                             line: l.saturating_sub(1),
                             character: c.saturating_sub(1),
                             end_character: c,
+                            col_unit: ColUnit::Char,
                             severity: sev,
                             code,
                             source: "rustc".to_string(),
@@ -938,6 +1050,7 @@ fn parse_rustc_json_line(line: &str) -> Option<(String, Diagnostic)> {
                                 line: (sl as u32).saturating_sub(1),
                                 start_col: (sc as u32).saturating_sub(1),
                                 end_col: (ec as u32).saturating_sub(1),
+                                col_unit: ColUnit::Char,
                                 replacement: rep.to_string(),
                             });
                         }
@@ -952,6 +1065,7 @@ fn parse_rustc_json_line(line: &str) -> Option<(String, Diagnostic)> {
             line: l1.saturating_sub(1),
             character: c1.saturating_sub(1),
             end_character: c2.saturating_sub(1).max(c1),
+            col_unit: ColUnit::Char,
             severity,
             code,
             source: "rustc".to_string(),

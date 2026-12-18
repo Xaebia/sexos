@@ -143,5 +143,33 @@ fn ssh_remote_parsing_and_handoff_prevent_injection() {
     assert!(parse_ssh_remote("ssh://-oProxyCommand=evil@host/repo.git").is_err());
     assert!(parse_ssh_remote("ssh://git@-evil/repo.git").is_err());
     assert!(parse_ssh_remote("ssh://git@host/repo\n.git").is_err());
+    let redacted_err = parse_ssh_remote("ssh://user:TOPSECRET@host/repo\n.git");
+    assert!(redacted_err.is_err());
     assert!(ssh_handoff_args(&t, "rm -rf /", true).is_err());
+
+    // Bare HTTP(S) token and user:pass must be redacted; SSH usernames stay readable.
+    assert_eq!(
+        crate::push::strip_url_credentials("https://ghp_SECRET@github.com/org/repo.git"),
+        "https://***@github.com/org/repo.git"
+    );
+    assert_eq!(
+        crate::push::strip_url_credentials("https://alice:hunter2@github.com/org/repo.git"),
+        "https://***@github.com/org/repo.git"
+    );
+    assert_eq!(
+        crate::push::strip_url_credentials("ssh://dev@x17.local:2222/srv/repo.git"),
+        "ssh://dev@x17.local:2222/srv/repo.git"
+    );
+    assert!(crate::push::same_http_origin("https://GitHub.com/a", "https://github.com:443/b"));
+    assert!(!crate::push::same_http_origin("https://github.com/a", "http://github.com/b"));
+    assert!(!crate::push::same_http_origin("https://github.com/a", "https://evil.example/b"));
+
+    // Relative path validation rejects traversal, absolute, backslash, NUL, and .git.
+    for bad in ["", "/etc/passwd", "../evil", "a/../b", "a/./b", "a\\b", ".git/config", "a\0b"] {
+        assert!(crate::diff::validate_rel_path(bad).is_err(), "expected reject for {bad:?}");
+    }
+    assert!(crate::diff::validate_rel_path("crates/quil-core/src/lib.rs").is_ok());
+
+    // Plaintext HTTP credentials are refused.
+    assert!(crate::push::basic_auth_header_for_test("http://alice:secret@example.com/repo.git").is_err());
 }

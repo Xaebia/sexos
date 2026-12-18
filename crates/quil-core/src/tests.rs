@@ -864,18 +864,87 @@ fn workspace_symbol_index_ranks_and_updates_incrementally() {
     store.replace_source(
         b"a.rs",
         "rustc",
-        vec![Diagnostic { line: 1, character: 0, end_character: 2, severity: Severity::Error, code: Some("E0425".into()), source: "rustc".into(), message: "missing".into(), quickfixes: vec![] }],
+        vec![Diagnostic { line: 1, character: 0, end_character: 2, col_unit: crate::lsp::ColUnit::Byte, severity: Severity::Error, code: Some("E0425".into()), source: "rustc".into(), message: "missing".into(), quickfixes: vec![] }],
     );
     store.replace_source(
         b"b.rs",
         "rustc",
-        vec![Diagnostic { line: 0, character: 0, end_character: 1, severity: Severity::Warning, code: None, source: "rustc".into(), message: "warn".into(), quickfixes: vec![] }],
+        vec![
+            Diagnostic { line: 0, character: 0, end_character: 1, col_unit: crate::lsp::ColUnit::Byte, severity: Severity::Warning, code: None, source: "rustc".into(), message: "warn1".into(), quickfixes: vec![] },
+            Diagnostic { line: 0, character: 5, end_character: 8, col_unit: crate::lsp::ColUnit::Byte, severity: Severity::Warning, code: None, source: "rustc".into(), message: "warn2".into(), quickfixes: vec![] },
+        ],
     );
-    assert_eq!(store.counts(), (1, 2));
+    assert_eq!(store.counts(), (1, 3));
     store.clear_source("quil-syntax");
-    assert_eq!(store.counts(), (1, 1));
-    let next = store.step(b"a.rs", 1, true).unwrap();
-    assert_eq!(next.0, b"b.rs");
-    let wrap = store.step(b"b.rs", 0, true).unwrap();
+    assert_eq!(store.counts(), (1, 2));
+    // Multiple diagnostics on the same line are stepped in column order.
+    let first_b = store.step(b"a.rs", 1, 0, true).unwrap();
+    assert_eq!((first_b.0.as_slice(), first_b.1.character), (b"b.rs".as_slice(), 0));
+    let second_b = store.step(b"b.rs", 0, 0, true).unwrap();
+    assert_eq!((second_b.0.as_slice(), second_b.1.character), (b"b.rs".as_slice(), 5));
+    let wrap = store.step(b"b.rs", 0, 5, true).unwrap();
     assert_eq!(wrap.0, b"a.rs");
+}
+
+#[test]
+fn walk_breaks_symlink_cycles_and_bounds_depth_and_gitignore() {
+    struct CyclicFs;
+    impl project::Fs for CyclicFs {
+        fn list(&mut self, path: &[u8]) -> Option<Vec<Entry>> {
+            match path {
+                b"r" => Some(vec![Entry { name: b"loop".to_vec(), dir: true, size: 0 }, Entry { name: b"a.rs".to_vec(), dir: false, size: 4 }]),
+                p if p.ends_with(b"loop") => Some(vec![Entry { name: b"loop".to_vec(), dir: true, size: 0 }, Entry { name: b"b.rs".to_vec(), dir: false, size: 4 }]),
+                _ => None,
+            }
+        }
+        fn read(&mut self, path: &[u8]) -> Option<Vec<u8>> {
+            if path == b"r/.gitignore" {
+                let mut big = Vec::new();
+                for i in 0..800 {
+                    big.extend_from_slice(format!("pat{i}*\n").as_bytes());
+                }
+                return Some(big);
+            }
+            Some(b"fn x(){}".to_vec())
+        }
+        fn write(&mut self, _: &[u8], _: &[u8]) -> bool { false }
+        fn dir_id(&mut self, path: &[u8]) -> Option<(u64, u64)> {
+            if path == b"r" { Some((1, 1)) } else { Some((1, 2)) }
+        }
+    }
+    let mut fs = CyclicFs;
+    let walked = project::walk(&mut fs, b"r", 100);
+    assert_eq!(walked.len(), 2);
+    let rules = project::parse_gitignore(&vec![b'a'; project::MAX_GITIGNORE_BYTES + 1024]);
+    assert!(rules.len() <= project::MAX_GITIGNORE_RULES);
+    let many_rules = (0..800).map(|i| format!("x{i}\n")).collect::<String>();
+    assert_eq!(project::parse_gitignore(many_rules.as_bytes()).len(), project::MAX_GITIGNORE_RULES);
+}
+
+#[test]
+fn rust_lifetimes_string_continuations_and_multibyte_columns_work() {
+    use crate::lsp::{apply_quickfix, diagnose, resolve_col_byte, ColUnit, QuickFix};
+
+    let src = "fn f<'a, 'static>(s: &'a str) -> char { 'outer: loop { let c = 'é'; break 'outer c; } }\nlet m = \"a \\\n(b\";\n";
+    let diags = diagnose(src, "rust");
+    assert!(diags.is_empty(), "unexpected diagnostics for valid Rust lifetimes/char/multiline str: {diags:?}");
+
+    // Multibyte UTF-8 line: 🦀 is 4 UTF-8 bytes, 2 UTF-16 code units, 1 char.
+    let line = "let s = \"🦀\"; let mut x = 1;";
+    let mut_byte = line.find("mut ").unwrap();
+    let mut_chars = line[..mut_byte].chars().count() as u32;
+    let mut_utf16 = line[..mut_byte].encode_utf16().count() as u32;
+    assert_eq!(resolve_col_byte(line, mut_chars, ColUnit::Char), mut_byte);
+    assert_eq!(resolve_col_byte(line, mut_utf16, ColUnit::Utf16), mut_byte);
+    let fix = QuickFix {
+        title: "remove mut".into(),
+        line: 0,
+        start_col: mut_chars,
+        end_col: mut_chars + 4,
+        col_unit: ColUnit::Char,
+        replacement: String::new(),
+    };
+    let (s, e, rep) = apply_quickfix(line, &fix).unwrap();
+    assert_eq!(&line[s..e], "mut ");
+    assert_eq!(rep, "");
 }

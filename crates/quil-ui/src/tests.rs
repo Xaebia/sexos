@@ -462,7 +462,7 @@ fn workspace_definition_jump_inline_diagnostics_and_quickfix() {
     // Non-blocking external rustc diagnostic arrives via Host::poll_diagnostics().
     let rustc_line = r#"{"reason":"compiler-message","message":{"level":"warning","message":"variable does not need to be mutable","code":{"code":"unused_mut"},"spans":[{"file_name":"crates/lib/lib.rs","line_start":2,"column_start":1,"column_end":4,"is_primary":true}],"children":[{"message":"remove trailing spaces","spans":[{"file_name":"crates/lib/lib.rs","line_start":2,"column_start":20,"column_end":22,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}]}]}}"#;
     let parsed = quil_core::lsp::parse_compiler_diagnostics(rustc_line);
-    h.incoming_diagnostics.push((parsed[0].0.as_bytes().to_vec(), vec![parsed[0].1.clone()]));
+    h.incoming_diagnostics.push((parsed[0].0.as_bytes().to_vec(), "rustc".into(), vec![parsed[0].1.clone()]));
     assert!(a.poll_diagnostics(&mut h));
     assert!(a.diags.counts().1 >= 1);
 
@@ -475,6 +475,21 @@ fn workspace_definition_jump_inline_diagnostics_and_quickfix() {
     let Overlay::List { items, .. } = &a.overlay else { panic!("problems") };
     assert!(items.iter().any(|i| i.label.contains("Trailing whitespace") || i.label.contains("variable does not need")));
     a.key(KeyIn::named(Named::Esc), &mut h);
+
+    // Empty batch explicitly clears only the matching source ("rustc"), preserving "quil-syntax".
+    h.incoming_diagnostics.push((b"crates/lib/lib.rs".to_vec(), "rustc".into(), Vec::new()));
+    assert!(a.poll_diagnostics(&mut h));
+    assert!(a.diags.for_file(b"crates/lib/lib.rs").iter().all(|d| d.source != "rustc"));
+    assert!(a.diags.for_file(b"crates/lib/lib.rs").iter().any(|d| d.source == "quil-syntax"));
+
+    // Closing tab 0 and opening another file gets a new monotonic Tab::id and refreshes diagnostics.
+    let old_id = a.tabs.list[a.tabs.active].id;
+    a.close_tab(a.tabs.active, &mut h);
+    a.open(b"crates/lib/lib.rs", &mut h);
+    assert_ne!(a.tabs.list[a.tabs.active].id, old_id);
+    assert!(a.poll_diagnostics(&mut h));
+    // Re-opened file starts at line 0; jump back to line 1 (`pub fn remote_fn() {  `) for quickfix.
+    a.tab().ed.set_cursor(lib_rs.find("pub fn").unwrap());
 
     // QuickFix (Ctrl+.) applies the fix and Ctrl+Z undoes it cleanly.
     a.run(Command::QuickFix, &mut h);

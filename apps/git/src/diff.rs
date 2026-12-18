@@ -36,16 +36,24 @@ fn split_lines(text: &str) -> Vec<&str> {
     if text.is_empty() {
         return Vec::new();
     }
-    text.split('\n')
-        .enumerate()
-        .filter_map(|(idx, line)| {
-            if idx + 1 == text.split('\n').count() && line.is_empty() && text.ends_with('\n') {
-                None
-            } else {
-                Some(line)
-            }
-        })
-        .collect()
+    let stripped = text.strip_suffix('\n').unwrap_or(text);
+    stripped.split('\n').collect()
+}
+
+/// Validates a repository-relative path (rejects absolute paths, `..`, `.`, `.git`,
+/// backslashes, and NUL bytes).
+pub(crate) fn validate_rel_path(raw: &str) -> Res<std::path::PathBuf> {
+    if raw.is_empty() || raw.starts_with('/') || raw.contains('\\') || raw.contains('\0') {
+        return Err(format!("refusing unsafe repository path '{raw}'").into());
+    }
+    let mut out = std::path::PathBuf::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg == ".git" {
+            return Err(format!("refusing unsafe repository path '{raw}'").into());
+        }
+        out.push(seg);
+    }
+    Ok(out)
 }
 
 fn edit_script<'a>(before: &[&'a str], after: &[&'a str]) -> Vec<Op<'a>> {
@@ -435,14 +443,23 @@ pub fn run(repo: &gix::Repository, args: &[String]) -> Res<u8> {
             if !matches_pathspec(&p, &filters) {
                 continue;
             }
-            let full = root.join(&p);
+            let rel = validate_rel_path(&p)?;
+            let full = root.join(&rel);
             let old_mode = index_mode_str(e.mode);
             let before_buf = repo.find_blob(e.id)?.data.to_vec();
-            let after_info = if full.exists() {
-                let bytes = std::fs::read(&full)?;
-                Some((bytes, worktree_mode_str(&full)))
-            } else {
-                None
+            let after_info = match std::fs::symlink_metadata(&full) {
+                Ok(md) if md.file_type().is_symlink() => {
+                    let target = std::fs::read_link(&full)?;
+                    let bytes = target.to_string_lossy().into_owned().into_bytes();
+                    Some((bytes, "120000"))
+                }
+                Ok(md) if md.is_dir() => None,
+                Ok(_) => {
+                    let bytes = std::fs::read(&full)?;
+                    Some((bytes, worktree_mode_str(&full)))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err.into()),
             };
             let after = after_info.as_ref().map(|(b, m)| (b.as_slice(), *m));
             if let Some(d) = unified_diff(&p, Some((&before_buf, old_mode)), after, CONTEXT_LINES) {

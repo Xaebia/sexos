@@ -11,7 +11,7 @@
 //! `xterm-256color` at the pane's size, keys sent as they are typed (Ctrl+C included,
 //! for the remote side), and every resize of the pane passed on.
 use sex_ssh::known_hosts::{check_host_key, HostKeyCheck, StrictHostKeyMode};
-use sex_ssh::ssh_agent::{AllowAllCollar, KeyConstraint, SshAgent};
+use sex_ssh::ssh_agent::{CollarConsent, CollarSignPrompt, DenyAllCollar, KeyConstraint, SshAgent};
 use sex_ssh::{keys::Ed25519, Auth, Client, Event, Run};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -52,6 +52,35 @@ fn getrandom(out: &mut [u8]) {
     }
 }
 
+struct PromptCollar {
+    interactive: bool,
+}
+
+impl CollarConsent for PromptCollar {
+    fn confirm_sign(&mut self, prompt: &CollarSignPrompt<'_>) -> bool {
+        if !self.interactive {
+            println!("ssh: agent sign refused (non-interactive session has no Collar consent)");
+            record("[ssh.agent.denied] non_interactive=1");
+            return false;
+        }
+        print!(
+            "ssh-agent: approve signing with {} ({}, {} bytes)? [y/N]: ",
+            prompt.fingerprint, prompt.comment, prompt.data_len
+        );
+        let _ = std::io::stdout().flush();
+        let mut ans = String::new();
+        let was_raw = sex_std::terminal::set_raw(false);
+        let read_ok = std::io::stdin().read_line(&mut ans).is_ok();
+        if was_raw { let _ = sex_std::terminal::set_raw(true); }
+        if !read_ok {
+            return false;
+        }
+        let ok = matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+        record(&format!("[ssh.agent.consent] approved={}", ok as u8));
+        ok
+    }
+}
+
 fn usage() -> ! {
     println!("usage: ssh [-p PORT] [-i KEY] [-o StrictHostKeyChecking=yes|accept-new] [-o UserKnownHostsFile=PATH] [--strict-host-key] [--known-hosts PATH] [-A|--agent] [--password] [--] USER@HOST [COMMAND]");
     std::process::exit(2)
@@ -70,7 +99,14 @@ fn main() {
         if !after_sep && target.is_none() {
             match a.as_str() {
                 "--" => { after_sep = true; continue; }
-                "-p" => { port = it.next().and_then(|p| p.parse().ok()).unwrap_or_else(|| usage()); continue; }
+                "-p" => {
+                    port = it
+                        .next()
+                        .and_then(|p| p.parse::<u16>().ok())
+                        .filter(|&p| p != 0)
+                        .unwrap_or_else(|| usage());
+                    continue;
+                }
                 "-i" => { key_file = it.next().unwrap_or_else(|| usage()); continue; }
                 "--known-hosts" => { known_hosts_file = it.next().unwrap_or_else(|| usage()); continue; }
                 "--strict-host-key" => { host_key_mode = StrictHostKeyMode::Strict; continue; }
@@ -100,6 +136,7 @@ fn main() {
     }
     let Some(target) = target else { usage() };
     let Some((user, host)) = target.split_once('@') else { usage() };
+    if user.is_empty() || host.is_empty() || port == 0 { usage() }
     let Some(mut rng) = random() else { println!("ssh: this computer has no hardware random generator to make keys with"); std::process::exit(1) };
 
     let key = match std::fs::read_to_string(&key_file) {
@@ -118,15 +155,16 @@ fn main() {
         }
     };
     record(&format!("[ssh.key] {}", key.authorized_line()));
+    let interactive = command.is_empty();
     let mut auth = if use_agent {
-        // Load key material into a real RFC draft-miller-ssh-agent store with a bounded
-        // 1-hour lifetime so `Client` only sees the public blob and wire signer callback.
+        // Load key material into a real RFC draft-miller-ssh-agent store with bounded lifetime
+        // and explicit Collar user consent on every signature request.
         let started = Instant::now();
         let mut agent = SshAgent::new();
         let now = started.elapsed().as_secs();
-        let add_msg = key.to_agent_add_msg(vec![KeyConstraint::LifetimeSecs(3600)]);
-        let mut consent = AllowAllCollar;
-        if agent.handle_message(add_msg, now, &mut consent) != sex_ssh::ssh_agent::AgentReply::Success {
+        let add_msg = key.to_agent_add_msg(vec![KeyConstraint::LifetimeSecs(3600), KeyConstraint::ConfirmCollar]);
+        let mut no_consent = DenyAllCollar;
+        if agent.handle_message(add_msg, now, &mut no_consent) != sex_ssh::ssh_agent::AgentReply::Success {
             println!("ssh: failed to load identity into ssh-agent");
             finish_early(1);
         }
@@ -138,7 +176,8 @@ fn main() {
             public_blob: pub_blob,
             sign: Box::new(move |data: &[u8]| {
                 let ts = started.elapsed().as_secs();
-                shared.borrow_mut().sign_wire(&blob_for_sign, data, ts, &mut AllowAllCollar)
+                let mut collar = PromptCollar { interactive };
+                shared.borrow_mut().sign_wire(&blob_for_sign, data, ts, &mut collar)
             }),
         }]
     } else {
@@ -152,36 +191,24 @@ fn main() {
         if echo { sex_std::terminal::set_echo(true); println!(); }
         auth.insert(0, Auth::Password(line.trim_end_matches(['\r', '\n']).to_string()));
     }
-    let interactive = command.is_empty();
-    // A terminal's pane: raw keys and a real PTY of the pane's size. Elsewhere, lines.
-    let tty = interactive && sex_std::terminal::set_raw(true);
-    let (cols, rows) = if tty { sex_std::terminal::size() } else { (100, 30) };
-    let mut changes = sex_std::terminal::size_changes();
-    record(&format!("[ssh.pty] tty={} cols={cols} rows={rows}", tty as u8));
-    let run = if !interactive { Run::Exec(command.join(" ")) }
-        else { Run::Shell { term: if tty { "xterm-256color" } else { "dumb" }.into(), cols: cols as u32, rows: rows as u32 } };
     let (keys_tx, keys) = mpsc::channel::<Vec<u8>>();
-    if interactive {
-        std::thread::spawn(move || {
-            if tty {
-                let mut b = [0u8; 1024];
-                loop {
-                    match std::io::stdin().read(&mut b) { Ok(0) | Err(_) => break, Ok(n) => if keys_tx.send(b[..n].to_vec()).is_err() { break } }
-                }
-            } else {
-                for l in std::io::stdin().lock().lines() { if keys_tx.send(format!("{}\n", l.unwrap_or_default()).into_bytes()).is_err() { break; } }
-            }
-        });
-    }
-    if tty { print!("\x1b]0;{user}@{host}\x07"); let _ = std::io::stdout().flush(); }
-    let finish = move |code: i32| -> ! { if tty { sex_std::terminal::set_raw(false); } let _ = std::io::stdout().flush(); std::process::exit(code) };
+    let mut keys_tx_opt = Some(keys_tx);
+    let mut tty = false;
+    let mut changes = 0u32;
+    let run = if !interactive { Run::Exec(command.join(" ")) }
+        else { Run::Shell { term: "xterm-256color".into(), cols: 100, rows: 30 } };
+    let finish = |tty_active: bool, code: i32| -> ! {
+        if tty_active { sex_std::terminal::set_raw(false); }
+        let _ = std::io::stdout().flush();
+        std::process::exit(code)
+    };
 
     let mut sock = match TcpStream::connect((host, port)) {
         Ok(s) => s,
-        Err(e) => { println!("ssh: can't reach {host}:{port}: {e}"); record(&format!("[ssh.failed] connect {e}")); finish(1) }
+        Err(e) => { println!("ssh: can't reach {host}:{port}: {e}"); record(&format!("[ssh.failed] connect {e}")); finish(false, 1) }
     };
     // Keys wait at most this long for the socket's next look.
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(if tty { 10 } else { 50 })));
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(if interactive { 10 } else { 50 })));
     let mut c = Client::new(user, auth, Some(run), Box::new(move |b: &mut [u8]| rng(b)));
     let mut buf = vec![0u8; 65536];
     let mut status = None;
@@ -205,7 +232,7 @@ fn main() {
         if let Err(e) = c.receive(&buf[..n]) {
             println!("ssh: {}", match e { sex_ssh::Error::AuthFailed => "the server refused the key (is it in authorized_keys?)".into(), other => format!("{other:?}") });
             record(&format!("[ssh.failed] {e:?}"));
-            finish(1);
+            finish(tty, 1);
         }
         while let Some(e) = c.event() {
             match e {
@@ -215,44 +242,72 @@ fn main() {
                     match check_host_key(&known, host, port, &algorithm, &blob, host_key_mode) {
                         HostKeyCheck::Trusted => {}
                         HostKeyCheck::AcceptedNew { entry } => {
-                            println!("New host {name}, {algorithm} key {fingerprint}: remembered.");
                             let sep = if known.is_empty() || known.ends_with('\n') { "" } else { "\n" };
-                            let _ = std::fs::write(&known_hosts_file, format!("{known}{sep}{entry}\n"));
+                            if let Err(e) = std::fs::write(&known_hosts_file, format!("{known}{sep}{entry}\n")) {
+                                println!("ssh: failed to persist host key for {name} to {known_hosts_file}: {e}. Refusing.");
+                                record(&format!("[ssh.failed] known_hosts write {e}"));
+                                c.reject_host_key();
+                                let _ = sock.write_all(&c.output());
+                                finish(tty, 1);
+                            }
+                            println!("New host {name}, {algorithm} key {fingerprint}: remembered.");
                         }
                         HostKeyCheck::Mismatch { expected_alg, expected_fingerprint, presented_alg, presented_fingerprint, .. } => {
                             println!("ssh: the host key of {name} CHANGED (expected {expected_alg} {expected_fingerprint}, got {presented_alg} {presented_fingerprint}). Refusing.");
                             record("[ssh.failed] host key changed");
                             c.reject_host_key();
                             let _ = sock.write_all(&c.output());
-                            finish(1);
+                            finish(tty, 1);
                         }
                         HostKeyCheck::Revoked { fingerprint, .. } => {
                             println!("ssh: the host key of {name} ({fingerprint}) is REVOKED. Refusing.");
                             record("[ssh.failed] host key revoked");
                             c.reject_host_key();
                             let _ = sock.write_all(&c.output());
-                            finish(1);
+                            finish(tty, 1);
                         }
                         HostKeyCheck::Unknown { fingerprint, .. } => {
                             println!("ssh: unknown host {name} ({algorithm} {fingerprint}) refused under StrictHostKeyChecking=yes.");
                             record("[ssh.failed] host key unknown");
                             c.reject_host_key();
                             let _ = sock.write_all(&c.output());
-                            finish(1);
+                            finish(tty, 1);
                         }
                         HostKeyCheck::Malformed { line, .. } => {
                             println!("ssh: malformed host key or known_hosts entry at line {line} for {name}. Refusing.");
                             record("[ssh.failed] host key malformed");
                             c.reject_host_key();
                             let _ = sock.write_all(&c.output());
-                            finish(1);
+                            finish(tty, 1);
                         }
                     }
                     record(&format!("[ssh.host] {name} {algorithm} {fingerprint}"));
-                    if c.accept_host_key().is_err() { finish(1); }
+                    if c.accept_host_key().is_err() { finish(tty, 1); }
                 }
                 Event::Banner(b) => print!("{b}"),
-                Event::Authenticated => record("[ssh.authenticated]"),
+                Event::Authenticated => {
+                    record("[ssh.authenticated]");
+                    if interactive {
+                        if let Some(tx) = keys_tx_opt.take() {
+                            tty = sex_std::terminal::set_raw(true);
+                            let (cols, rows) = if tty { sex_std::terminal::size() } else { (100, 30) };
+                            changes = sex_std::terminal::size_changes();
+                            record(&format!("[ssh.pty] tty={} cols={cols} rows={rows}", tty as u8));
+                            c.resize(cols as u32, rows as u32);
+                            if tty { print!("\x1b]0;{user}@{host}\x07"); let _ = std::io::stdout().flush(); }
+                            std::thread::spawn(move || {
+                                if tty {
+                                    let mut b = [0u8; 1024];
+                                    loop {
+                                        match std::io::stdin().read(&mut b) { Ok(0) | Err(_) => break, Ok(n) => if tx.send(b[..n].to_vec()).is_err() { break } }
+                                    }
+                                } else {
+                                    for l in std::io::stdin().lock().lines() { if tx.send(format!("{}\n", l.unwrap_or_default()).into_bytes()).is_err() { break; } }
+                                }
+                            });
+                        }
+                    }
+                }
                 Event::Data { bytes, stderr } => {
                     let text = String::from_utf8_lossy(&bytes);
                     if stderr { eprint!("{text}"); } else { print!("{text}"); let _ = std::io::stdout().flush(); }
@@ -264,5 +319,5 @@ fn main() {
         }
     }
     record(&format!("[ssh.done] status={}", status.map_or(-1, |s| s as i64)));
-    finish(status.map_or(255, |s| s as i32));
+    finish(tty, status.map_or(255, |s| s as i32));
 }
