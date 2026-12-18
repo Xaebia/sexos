@@ -19,3 +19,4 @@ sex-pdx = { path = "../../crates/sex-pdx" }
 sex-satin = { path = "../../crates/sex-satin" }
 sex-satin-v3 = { path = "../../crates/sex-satin-v3" }
 sex-bobbin = { path = "../../crates/sex-bobbin" }
+zebra-satin = { path = "../../crates/zebra-satin" }

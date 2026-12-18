@@ -14,10 +14,10 @@ use sex_satin::ring::{self, Channel, Ring, Timeline};
 use sex_satin::root::Root;
 mod differential;
 
-const VA: u64 = 0x1_0000_0000;
-const SIZE: usize = 8 << 20;
+pub(crate) const VA: u64 = 0x1_0000_0000;
+pub(crate) const SIZE: usize = 8 << 20;
 
-struct Gpu {
+pub(crate) struct Gpu {
     mem: Vec<u8>,
     // inline-to-memory state
     line_len: u32,
@@ -30,18 +30,18 @@ struct Gpu {
 }
 
 impl Gpu {
-    fn new() -> Gpu {
+    pub(crate) fn new() -> Gpu {
         Gpu { mem: vec![0; SIZE], line_len: 0, dst: 0, inline_at: 0, inline_left: 0, sem: [0; 3], launches: 0, instrs: 0 }
     }
     fn at(&self, va: u64) -> usize {
         assert!(va >= VA && va < VA + SIZE as u64, "GPU fault at {va:#x}");
         (va - VA) as usize
     }
-    fn r32(&self, va: u64) -> u32 {
+    pub(crate) fn r32(&self, va: u64) -> u32 {
         let i = self.at(va);
         u32::from_le_bytes(self.mem[i..i + 4].try_into().unwrap())
     }
-    fn w32(&mut self, va: u64, v: u32) {
+    pub(crate) fn w32(&mut self, va: u64, v: u32) {
         let i = self.at(va);
         self.mem[i..i + 4].copy_from_slice(&v.to_le_bytes());
     }
@@ -1454,7 +1454,7 @@ fn tile_mma_f16_runs() {
 
 /// The simulated GA104 as a Satin [`device::Queue`]: CPU writes go straight into its
 /// memory, `execute` runs the push words the device wrote there.
-struct SimQueue(Gpu);
+pub(crate) struct SimQueue(pub(crate) Gpu);
 
 impl sex_satin::device::Queue for SimQueue {
     fn write(&mut self, va: u64, words: &[u32]) {

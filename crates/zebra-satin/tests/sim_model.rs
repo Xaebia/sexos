@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Zebra's whole model on Satin's simulated GA104: a tiny llama with Q4_K and Q6_K
+//! weights runs token by token through `SatinModel`, and every position's logits are
+//! checked against Zebra's CPU float reference (`zebra::cpu::set_exact`).
+#[allow(dead_code, unused_imports, clippy::all)]
+#[path = "../../sex-satin/tests/sim.rs"]
+mod sim;
+
+use sex_satin::device::Queue;
+use zebra::gguf::Gguf;
+use zebra::model::{Model, State};
+use zebra::ops::Serial;
+use zebra_satin::{Platform, Region, SatinModel};
+
+/// Every memory the back end asks for is a slice of the simulator's one flat range.
+struct Sim {
+    q: sim::SimQueue,
+    next: u64,
+}
+
+impl Queue for Sim {
+    fn write(&mut self, va: u64, words: &[u32]) {
+        self.q.write(va, words)
+    }
+    fn read(&mut self, va: u64, out: &mut [u32]) {
+        self.q.read(va, out)
+    }
+    fn execute(&mut self, va: u64, words: u32) -> Result<(), &'static str> {
+        self.q.execute(va, words)
+    }
+}
+
+impl Sim {
+    fn take(&mut self, pages: u64) -> Result<Region, String> {
+        let bytes = pages * 4096;
+        let va = (self.next + 0xffff) & !0xffff;
+        if va + bytes > sim::VA + sim::SIZE as u64 {
+            return Err(format!("simulator memory full ({pages} pages at {va:#x})"));
+        }
+        self.next = va + bytes;
+        Ok(Region { va, bytes })
+    }
+}
+
+impl Platform for Sim {
+    fn sysmem(&mut self, pages: u64) -> Result<Region, String> {
+        self.take(pages)
+    }
+    fn vram(&mut self, pages: u64) -> Result<Region, String> {
+        self.take(pages)
+    }
+    fn sizes(&self) -> (u64, u64) {
+        (512, 64)
+    }
+}
+
+// --- A tiny GGUF, written here (llama layout, K-quant blocks of random bits) ---
+
+const F32: u32 = 0;
+const Q4_K: u32 = 12;
+const Q6_K: u32 = 14;
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn unit(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
+fn f16(v: f32) -> [u8; 2] {
+    zebra::f16::f32_to_f16(v).to_le_bytes()
+}
+
+/// `rows x cols` of random K-quant blocks with sensible scales (as Zebra's fixtures do).
+fn kquant(r: &mut Rng, ty: u32, rows: usize, cols: usize) -> Vec<u8> {
+    let (bb, scales): (usize, &[(usize, f32)]) = match ty {
+        Q4_K => (144, &[(0, 0.0002), (2, 0.0003)]),
+        Q6_K => (210, &[(208, 0.00003)]),
+        _ => unreachable!(),
+    };
+    let mut out = Vec::new();
+    for _ in 0..rows * cols / 256 {
+        let mut b: Vec<u8> = (0..bb).map(|_| r.next() as u8).collect();
+        for &(at, mag) in scales {
+            b[at..at + 2].copy_from_slice(&f16((0.5 + r.unit()) * mag));
+        }
+        out.extend(b);
+    }
+    out
+}
+
+struct Writer {
+    kv: Vec<u8>,
+    kvs: u64,
+    tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)>,
+}
+
+fn s(out: &mut Vec<u8>, v: &str) {
+    out.extend((v.len() as u64).to_le_bytes());
+    out.extend(v.as_bytes());
+}
+
+impl Writer {
+    fn u32(&mut self, k: &str, v: u32) {
+        s(&mut self.kv, k);
+        self.kv.extend(4u32.to_le_bytes());
+        self.kv.extend(v.to_le_bytes());
+        self.kvs += 1;
+    }
+    fn f32(&mut self, k: &str, v: f32) {
+        s(&mut self.kv, k);
+        self.kv.extend(6u32.to_le_bytes());
+        self.kv.extend(v.to_le_bytes());
+        self.kvs += 1;
+    }
+    fn str(&mut self, k: &str, v: &str) {
+        s(&mut self.kv, k);
+        self.kv.extend(8u32.to_le_bytes());
+        s(&mut self.kv, v);
+        self.kvs += 1;
+    }
+    /// A matrix of `rows` outputs over `cols` inputs.
+    fn mat(&mut self, name: &str, ty: u32, rows: usize, cols: usize, r: &mut Rng) {
+        let data = kquant(r, ty, rows, cols);
+        self.tensors.push((name.into(), vec![cols as u64, rows as u64], ty, data));
+    }
+    fn norm(&mut self, name: &str, n: usize, r: &mut Rng) {
+        let data = (0..n).flat_map(|_| (0.8 + 0.4 * r.unit()).to_le_bytes()).collect();
+        self.tensors.push((name.into(), vec![n as u64], F32, data));
+    }
+    fn bytes(self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(b"GGUF");
+        out.extend(3u32.to_le_bytes());
+        out.extend((self.tensors.len() as u64).to_le_bytes());
+        out.extend(self.kvs.to_le_bytes());
+        out.extend(&self.kv);
+        let mut off = 0u64;
+        for (name, dims, ty, data) in &self.tensors {
+            s(&mut out, name);
+            out.extend((dims.len() as u32).to_le_bytes());
+            for d in dims {
+                out.extend(d.to_le_bytes());
+            }
+            out.extend(ty.to_le_bytes());
+            out.extend(off.to_le_bytes());
+            off = (off + data.len() as u64 + 31) & !31;
+        }
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
+        for (_, _, _, data) in &self.tensors {
+            out.extend(data);
+            while out.len() % 32 != 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+}
+
+const DIM: usize = 256;
+const HEADS: usize = 4;
+const KV_HEADS: usize = 2;
+const FF: usize = 512;
+const LAYERS: usize = 2;
+const VOCAB: usize = 320;
+
+fn tiny_llama() -> Vec<u8> {
+    let mut r = Rng(0x5a7_1e5_2026);
+    let mut w = Writer { kv: Vec::new(), kvs: 0, tensors: Vec::new() };
+    w.str("general.architecture", "llama");
+    w.u32("general.alignment", 32);
+    w.u32("llama.context_length", 64);
+    w.u32("llama.embedding_length", DIM as u32);
+    w.u32("llama.block_count", LAYERS as u32);
+    w.u32("llama.feed_forward_length", FF as u32);
+    w.u32("llama.attention.head_count", HEADS as u32);
+    w.u32("llama.attention.head_count_kv", KV_HEADS as u32);
+    w.f32("llama.attention.layer_norm_rms_epsilon", 1e-5);
+    w.f32("llama.rope.freq_base", 10000.0);
+    // Tied: the Q6_K embedding is the output layer too (as Llama 3.2 1B ships).
+    w.mat("token_embd.weight", Q6_K, VOCAB, DIM, &mut r);
+    w.norm("output_norm.weight", DIM, &mut r);
+    let hd = DIM / HEADS;
+    for l in 0..LAYERS {
+        let n = |x: &str| format!("blk.{l}.{x}");
+        w.norm(&n("attn_norm.weight"), DIM, &mut r);
+        w.mat(&n("attn_q.weight"), Q4_K, HEADS * hd, DIM, &mut r);
+        w.mat(&n("attn_k.weight"), Q4_K, KV_HEADS * hd, DIM, &mut r);
+        w.mat(&n("attn_v.weight"), Q6_K, KV_HEADS * hd, DIM, &mut r);
+        w.mat(&n("attn_output.weight"), Q4_K, DIM, HEADS * hd, &mut r);
+        w.norm(&n("ffn_norm.weight"), DIM, &mut r);
+        w.mat(&n("ffn_gate.weight"), Q4_K, FF, DIM, &mut r);
+        w.mat(&n("ffn_up.weight"), Q4_K, FF, DIM, &mut r);
+        w.mat(&n("ffn_down.weight"), Q6_K, DIM, FF, &mut r);
+    }
+    w.bytes()
+}
+
+#[test]
+fn a_tiny_llama_runs_on_the_simulated_gpu_like_the_cpu() {
+    zebra::cpu::set_exact(true);
+    let bytes = tiny_llama();
+    let g = Gguf::parse(&bytes).expect("gguf");
+    let m = Model::load(&g).expect("model");
+    let gpu = SatinModel::new(&m, Sim { q: sim::SimQueue(sim::Gpu::new()), next: sim::VA }).expect("onto the GPU");
+    let tokens = [1u32, 300, 17, 42, 299, 3, 260, 5, 5, 128];
+    let ctx = 32;
+    let mut cpu = State::new(&m, ctx);
+    let mut dev = State::with_accel(&m, ctx, gpu.seq(ctx).expect("sequence"));
+    for (pos, &t) in tokens.iter().enumerate() {
+        let want = m.forward(&Serial, &mut cpu, t).to_vec();
+        let got = m.forward(&Serial, &mut dev, t).to_vec();
+        let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+        let err = want.iter().zip(&got).fold(0f32, |a, (w, g)| a.max((w - g).abs()));
+        let argmax = |v: &[f32]| (0..v.len()).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap();
+        eprintln!("pos {pos}: max |logit| {scale:.4} max err {err:.2e} argmax cpu {} gpu {}", argmax(&want), argmax(&got));
+        assert!(got.iter().all(|v| v.is_finite()), "pos {pos}: non-finite logits");
+        assert!(err <= 2e-3 * scale.max(1.0), "pos {pos}: max err {err} against max |logit| {scale}");
+        assert_eq!(argmax(&want), argmax(&got), "pos {pos}: greedy tokens differ");
+    }
+}
