@@ -794,6 +794,9 @@ pub struct RepairPlan {
     pub repair_slot_a: bool,
     pub repair_slot_b: bool,
     pub target_active: crate::update::Slot,
+    /// Currently booted system slot (when running from the installed disk); `repair_apply`
+    /// refuses to overwrite this active slot.
+    pub booted_slot: Option<crate::update::Slot>,
 }
 
 impl RepairPlan {
@@ -802,6 +805,34 @@ impl RepairPlan {
             || self.esp_health.needs_repair()
             || self.repair_slot_a
             || self.repair_slot_b
+    }
+
+    pub fn would_overwrite_booted_slot(&self) -> Option<crate::update::Slot> {
+        match self.booted_slot {
+            Some(crate::update::Slot::A) if self.repair_slot_a => Some(crate::update::Slot::A),
+            Some(crate::update::Slot::B) if self.repair_slot_b => Some(crate::update::Slot::B),
+            _ => None,
+        }
+    }
+
+    /// Resolves which slot (`A` or `B`) the running kernel came from using `BOOT_FACTS_SLOT`,
+    /// without relying on `LIMINE.CFG` (which may itself be corrupt during repair).
+    pub fn booted_slot_from_facts(&self, facts: &[u8]) -> Option<crate::update::Slot> {
+        if facts.len() < 16 {
+            return None;
+        }
+        (0..=facts.len() - 16).step_by(4).find_map(|at| {
+            let g = Guid(facts[at..at + 16].try_into().ok()?);
+            if g.is_zero() {
+                None
+            } else if g == self.slot_a.1 {
+                Some(crate::update::Slot::A)
+            } else if g == self.slot_b.1 {
+                Some(crate::update::Slot::B)
+            } else {
+                None
+            }
+        })
     }
 }
 
@@ -1113,7 +1144,19 @@ pub fn repair_plan<D: BlockDev + ?Sized>(dev: &mut D) -> Result<RepairPlan, Erro
         repair_slot_a,
         repair_slot_b,
         target_active,
+        booted_slot: None,
     })
+}
+
+/// Same as [`repair_plan`], recording which slot (`A` or `B`) is currently booted so
+/// [`repair_apply`] refuses to overwrite the running active slot.
+pub fn repair_plan_for<D: BlockDev + ?Sized>(
+    dev: &mut D,
+    booted_slot: Option<crate::update::Slot>,
+) -> Result<RepairPlan, Error> {
+    let mut plan = repair_plan(dev)?;
+    plan.booted_slot = booted_slot;
+    Ok(plan)
 }
 
 fn slot_volume_sectors<D: BlockDev + ?Sized>(dev: &mut D, slot: Extent) -> Result<u64, Error> {
@@ -1199,6 +1242,9 @@ pub fn repair_apply<D: BlockDev + ?Sized, I: BlockDev + ?Sized>(
             repaired_slot_a: false,
             repaired_slot_b: false,
         });
+    }
+    if plan.would_overwrite_booted_slot().is_some() {
+        return Err(Error::Invalid);
     }
 
     let need_slot_or_esp = plan.repair_slot_a || plan.repair_slot_b || plan.esp_health.needs_repair();
@@ -1345,6 +1391,12 @@ pub fn repair_apply<D: BlockDev + ?Sized, I: BlockDev + ?Sized>(
                 extra.push(format!(":{name}\n    PROTOCOL=efi_chainload\n    IMAGE_PATH=boot://{}\n\n", o.loader));
             }
             let version = plan.esp_health.menu_state.map_or(0, |s| s.version);
+            let epoch = plan.esp_health.menu_state.map_or(version, |s| s.effective_epoch());
+            let prev_epoch = if prev != 0 {
+                plan.esp_health.menu_state.map_or(epoch, |s| s.prev_epoch)
+            } else {
+                0
+            };
             let state = crate::update::State {
                 version,
                 candidate: version,
@@ -1352,6 +1404,10 @@ pub fn repair_apply<D: BlockDev + ?Sized, I: BlockDev + ?Sized>(
                 trial: crate::update::Trial::None,
                 prev,
                 once: 0,
+                attempts: 0,
+                epoch,
+                prev_epoch,
+                candidate_epoch: epoch,
             };
             let menu = compose(&active_cfg, active_ext.1, &extra, &state)?;
             let mut esp = Window::new(dev, plan.esp.first, plan.esp.sectors)?;

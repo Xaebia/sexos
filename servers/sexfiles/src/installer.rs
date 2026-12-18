@@ -78,6 +78,8 @@ pub(crate) fn why(e: Error) -> &'static str {
         Error::BadSignature => "The update is not signed by this system's release key, or its image is not the one the signature covers.",
         Error::Older => "The update is not newer than the running system.",
         Error::Pending => "An update already waits for a reboot. Reboot to try it, then update again.",
+        Error::DeltaBaseMismatch => "The running slot differs from the delta base image; falling back to the full image.",
+        Error::BundleInconsistent => "The staged update bundle is missing required firmware or /programs files.",
     }
 }
 
@@ -340,15 +342,30 @@ fn run_repair(
         text.push_str(&line);
         text.push('\n');
     }
+    if DiskFs::diskfs_block_call(sex_pdx::BLOCK_LAYOUT, 0, 0, 0) & 0xFF == sex_pdx::BLOCK_LAYOUT_STORE {
+        if let Ok(view) = sex_pdx::memory_region_view(w::BOOT_FACTS_SLOT, 0, 4096, QUERY_VIEW | READ) {
+            let facts = unsafe { core::slice::from_raw_parts(view.virtual_address as *const u8, 96) };
+            plan.booted_slot = plan.booted_slot_from_facts(facts);
+        }
+    }
     sex_pdx::serial_record!(
-        "[files.install.repair_plan] gpt={:?} esp_ok={} a={:?} b={:?} needs={}",
+        "[files.install.repair_plan] gpt={:?} esp_ok={} a={:?} b={:?} booted={:?} needs={}",
         plan.gpt_health,
         !plan.esp_health.needs_repair(),
         plan.slot_a_health,
         plan.slot_b_health,
+        plan.booted_slot,
         plan.needs_repair() as u8
     );
     if !plan.needs_repair() {
+        return Ok(text);
+    }
+    if let Some(active) = plan.would_overwrite_booted_slot() {
+        sex_pdx::serial_record!("[files.install.repair_refused] reason=active_booted_slot slot={:?}", active);
+        text.push_str(&format!(
+            "Repair refused: cannot overwrite currently booted active slot {:?}; boot from live media or the sibling slot to repair it.\n",
+            active
+        ));
         return Ok(text);
     }
     if !go {
