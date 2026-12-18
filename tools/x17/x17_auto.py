@@ -13,6 +13,12 @@ Every 20 s:
      "x17-selfbuild-kit" (rustc, cargo, clang, wild, sexbuild, stage.tar) and writes it to
      the x17 through the Tether app's bridge (`tether-bridge call fs_write`, as
      tools/x17_release.py does for large programs), to the fixed paths in KIT_FILES.
+     An update loop {"ota_loop": 20, "run": RUN, "version": V} (megawave 6 round 0, PR 1593)
+     waits for that run, then installs its image 20 times as versions V, V+1, ...: even
+     cycles start it and wait for it to be accepted, odd cycles stage it, turn it down
+     (`update decline`) and Reboot, and the x17 must come back by itself on the system
+     before, data disk readable. It stops at the first cycle that does not come back (a
+     stranded x17 needs Andreas at the machine). Table in done/NAME/results.md.
 Only numbers and booleans are read from a request; nothing in it is run as a command.
 
 Updates: the helper runs from ~/Projects/Sex/sexwork/x17-auto/x17_auto.py. Every 10 minutes it
@@ -178,10 +184,50 @@ def handle_kit(req: Path, name: str, run: int):
     log(f'{name}: exit {rc}')
 
 
+def handle_ota_loop(req: Path, name: str, cycles: int, run: int, version: int):
+    write_status(state='ota_loop', request=name, run=run, cycles=cycles)
+    log(f'{name}: update loop, {cycles} cycles from run {run}, versions {version}..{version + cycles - 1}')
+    out_dir = DONE / name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rows = ['| cycle | version | kind | result | seconds |', '|---|---|---|---|---|']
+    release = str(RELEASE if RELEASE.exists() else SEX / 'tools/x17_release.py')
+    env = {**os.environ, 'SEXOS_ROOT': str(SEX)}
+    rc = 0
+    with open(DONE / f'{name}.log', 'w') as out:
+        w = subprocess.run(['gh', 'run', 'watch', str(run), '-R', 'Xaebia/sexos', '--exit-status', '-i', '30'],
+                           stdout=subprocess.DEVNULL, stderr=out)
+        if w.returncode != 0:
+            out.write(f'[auto] CI run {run} did not succeed; no loop\n'); rc = w.returncode
+        for i in range(cycles if rc == 0 else 0):
+            v, decline = version + i, i % 2 == 1
+            cmd = [sys.executable, release, '--run', str(run), '--version', str(v), '--host', mac_ip(), '--no-programs'] + (['--decline'] if decline else [])
+            out.write(f'[auto] cycle {i + 1}/{cycles}: {" ".join(cmd)}\n'); out.flush()
+            write_status(state='ota_loop', request=name, run=run, cycles=cycles, cycle=i + 1)
+            t0 = time.time()
+            proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, cwd=str(SEX), env=env)
+            while proc.poll() is None:
+                ensure_tether(); time.sleep(10)
+            secs = int(time.time() - t0)
+            rows.append(f'| {i + 1} | {v} | {"declined, back on previous" if decline else "started, accepted"} | {"pass" if proc.returncode == 0 else "FAIL"} | {secs} |')
+            (out_dir / 'results.md').write_text('\n'.join(rows) + '\n')
+            if proc.returncode != 0:
+                out.write(f'[auto] cycle {i + 1} failed (rc={proc.returncode}); loop stopped\n'); rc = proc.returncode
+                break
+        passed = sum(1 for r in rows[2:] if '| pass |' in r)
+        summary = f'{passed}/{cycles} cycles passed' + ('' if rc == 0 else ' (stopped at the first failure)')
+        (out_dir / 'results.md').write_text(f'# x17 update loop {name}\n\nrun {run}, versions {version}..{version + cycles - 1}: {summary}\n\n' + '\n'.join(rows) + '\n')
+        out.write(f'[auto] {summary}\n[auto] exit {rc}\n')
+    req.rename(DONE / req.name)
+    write_status(state='idle', last=name, last_rc=rc)
+    log(f'{name}: exit {rc}')
+
+
 def handle(req: Path):
     name = req.stem
     try:
         d = json.loads(req.read_text())
+        if 'ota_loop' in d:
+            return handle_ota_loop(req, name, max(1, min(int(d['ota_loop']), 100)), int(d['run']), int(d['version']))
         if d.get('kit') is True:
             return handle_kit(req, name, int(d['run']))
         run, version = int(d['run']), int(d['version'])
