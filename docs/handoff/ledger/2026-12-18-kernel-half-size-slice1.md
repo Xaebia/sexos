@@ -4,11 +4,11 @@ Date: 2026-12-18
 
 ## Measured Before / After (`python3 scripts/kernel_size.py`)
 
-| Metric | Before | After | Delta | Budget / Ceiling |
+| Metric | Before (`origin/master` `98df38201`) | After | Delta | Budget / Ceiling |
 | --- | ---: | ---: | ---: | ---: |
-| `kernel/src` (formatted lines) | 28,553 | 28,019 | -534 | 28,019 (`spec/kernel_budget/2026-12-18-mw4-kernel-half-s1.toml`) |
-| `kernel-mode code` (total) | 38,643 | 38,109 | -534 | 38,583 (`spec/privileged_budget/2026-12-18-mw4-kernel-half-s1.toml`) |
-| Privileged crates (`sex-*`) | 10,090 | 10,090 | 0 | Unchanged |
+| `kernel/src` (formatted lines) | 28,575 | 28,036 | -539 | 28,038 (`spec/kernel_budget/2026-12-18-mw4-kernel-half-s1.toml`) |
+| `kernel-mode code` (total) | 38,814 | 38,275 | -539 | 38,578 (`spec/privileged_budget/2026-12-18-mw4-kernel-half-s1.toml`) |
+| Privileged crates (`sex-*`) | 10,239 | 10,239 | 0 | Unchanged |
 
 ## Slice 1 Cuts Implemented
 
@@ -17,7 +17,7 @@ Date: 2026-12-18
 2. **Duplicate & dead code removal**:
    - Deleted orphan `kernel/src/arch/x86_64/serial.rs`.
    - Replaced `crate::drivers::pci::enumerate_display_devices()` in `kernel/src/graphics/gpu_lease.rs` with `crate::hal::pci::present_functions()`; deleted `kernel/src/drivers/pci.rs` and `kernel/src/drivers/mod.rs`.
-   - Unified `kernel/src/loader/elf.rs` into `kernel/src/elf.rs::load_boot_domain_elf`, removing the duplicate post-load executable check in `kernel/src/pd/create.rs` and deleting `kernel/src/loader/`.
+   - Unified `kernel/src/loader/elf.rs` into `kernel/src/elf.rs` (`load_elf`, `assert_user_rip_mapped_executable`, and `load_boot_domain_elf`), removing the duplicate `loader/elf.rs` file and deleting `kernel/src/loader/`.
    - Deleted `console::restart()` in `kernel/src/console.rs`, delegating panic restart to `crate::hal::acpi::restart()`.
    - Deleted dead `NET_DIAG_HTTP_*` / `get_net_diag*` statics and accessors in `kernel/src/hal/pci.rs`, keeping `SYS_NET_DIAG` (52) ABI v1 return values in `kernel/src/syscalls/mod.rs`, and deduplicated `probe_boot_bar` / `probe_boot_bar_any` into `probe_bar_raw`.
    - Deleted unused `core_local::{get_pd, validate_core_state}`, `smp::tlb::flush_pages_local`, `interrupts::syscall_stub_*`, and temporary boot bring-up dumps `scheduler::{debug_dump_iret_frame, debug_dump_user_entry_bytes, is_canonical}` and `gdt::{debug_dump_user_selectors, debug_tss_rsp0}`.
@@ -28,7 +28,7 @@ Date: 2026-12-18
    - Consolidated `init_web_regions` + `init_fs_regions` via `paired_group`, `init_boot_image` + `init_font_pack` + `module_region` via `module_bytes`, `init_usb_uvc` + `init_screen_share` via `program_bank`, paired/DMA region loops via `init_pairs` and a DMA slice table, and `region_query` negative assertions via `assert_denied` + `assert_leaf_pte`.
    - Consolidated `init.rs` 15-branch service spawn dispatch, optional service spawning (`sexacpi`, `denim`, `cufflinks`, `sexuvc`, `saddle`, `sexgpu-nv`), `service_restart::capture` list, and app capability grant loops via `grant_fresh`.
 
-## Remaining Slice Breakdown to Reach `<= 14,500` (`-13,519` from `28,019`)
+## Remaining Slice Breakdown to Reach `<= 14,500` (`-13,536` from `28,036`)
 
 | Slice | Target Area | Est. Reduction | Mechanism / Ring-3 Move |
 | --- | --- | ---: | --- |

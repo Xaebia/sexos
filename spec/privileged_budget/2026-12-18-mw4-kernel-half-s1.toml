@@ -1,2 +1,2 @@
-change = -534
-reason = "Lowered. Kernel half-size Slice 1: true ring-0 reductions with zero lines moved to privileged ring-0 crates (kernel-mode code 38,643 -> 38,109; ceiling 39,117 -> 38,583)."
+change = -539
+reason = "Lowered. Kernel half-size Slice 1: true ring-0 reductions with zero lines moved to privileged ring-0 crates (kernel-mode code 38,814 -> 38,275; ceiling 39,117 -> 38,578)."
