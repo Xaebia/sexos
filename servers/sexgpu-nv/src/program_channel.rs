@@ -203,7 +203,10 @@ pub(super) fn proof(
         })();
         let epoch = sex_pdx::crash_log::self_epoch().unwrap_or(1);
         let (first, first_backing) = lane(&mut b, 0, bar0, chip, golden, nonstall_irq, epoch);
-        let mut all: [Option<super::nvk_v3_fixture::Service<'_>>; 1 + EXTRA_LANES] =
+        // Boxed: one Service is ~145 KiB, so four of them (plus the moves that build
+        // them) overflowed sexgpu-nv's 1 MiB stack (v480: page fault 1.1 MiB below the
+        // stack top right after b_irq_armed).
+        let mut all: [Option<alloc::boxed::Box<super::nvk_v3_fixture::Service<'_>>>; 1 + EXTRA_LANES] =
             core::array::from_fn(|_| None);
         let mut held: [Option<LaneBacking>; 1 + EXTRA_LANES] = core::array::from_fn(|_| None);
         all[0] = Some(first);
@@ -743,7 +746,7 @@ struct LaneBacking {
 fn lane<'p>(
     p: &'p mut Program<'_, '_, '_>, index: usize, bar0: &mut Bar0, chip: Chip, golden: &GoldenContext<'_>,
     irq: Option<super::nvk_v3_fixture::NonstallIrq>, epoch: u64,
-) -> (super::nvk_v3_fixture::Service<'p>, LaneBacking) {
+) -> (alloc::boxed::Box<super::nvk_v3_fixture::Service<'p>>, LaneBacking) {
     use sex_gpu_nv::{program_vram::{ProgramVram, CHUNK}, vas_map::PageTablePool};
     let slot = p.slot;
     let tables = super::nvk_v3_fixture::Tables {
@@ -768,8 +771,10 @@ fn lane<'p>(
     log!("{} phase=b_serving lane={} slot={} chid={} epoch={} engines={:#x} pt_vram={:#x}+{:#x} vram={:#x}+{:#x} msi={}",
         LABEL, index, slot.index(), slot.chid(), epoch, PROGRAM_ENGINES, pt_ext.addr, pt_ext.size,
         vram_ext.addr, vram_ext.size, msi as u8);
-    let service = super::nvk_v3_fixture::Service::new(channel, epoch, tables, PROGRAM_ENGINES, Some(pt_pool), irq)
-        .with_vram_pool(vram, slot)
-        .on_lane(index);
+    let service = alloc::boxed::Box::new(
+        super::nvk_v3_fixture::Service::new(channel, epoch, tables, PROGRAM_ENGINES, Some(pt_pool), irq)
+            .with_vram_pool(vram, slot)
+            .on_lane(index),
+    );
     (service, LaneBacking { _page_tables: pt_res, _program_vram: vram_res })
 }

@@ -175,7 +175,9 @@ use sex_pdx::pci_command as c;
 use sex_pdx::serial_record as log;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-const HEAP_BYTES: usize = 64 * 1024;
+/// 64 KiB, plus room for the NVK v3 service lanes (four boxed `Service`s of ~145 KiB
+/// each) when they are built.
+const HEAP_BYTES: usize = if cfg!(feature = "nvk-program-service") { 1024 * 1024 } else { 64 * 1024 };
 #[repr(align(4096))]
 #[allow(dead_code)]
 struct HeapBytes([u8; HEAP_BYTES]);
