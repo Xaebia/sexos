@@ -198,6 +198,10 @@ pub mod id {
     pub const STARTUP_CUSTOMIZED: u16 = 67;
     /// Auto-hide SilkBar (0 = always visible, 1 = collapse & reveal on top-edge hover for 2.5s).
     pub const SILKBAR_AUTOHIDE: u16 = 68;
+    /// Display refresh rate target (`REFRESH_RATES`: auto, 60, 120, 144, 165, 240).
+    pub const REFRESH_RATE: u16 = 69;
+    /// Graphics / GPU mode (`GPU_MODES`: hybrid, nvidia, power_saver).
+    pub const GPU_MODE: u16 = 70;
 }
 
 /// Programs (program store names) the Shell may start at login and whose
@@ -231,6 +235,12 @@ pub const CORNER_ACTIONS: &[&str] = &["none", "overview", "launcher", "notificat
 
 /// Themes, in `sex_theme::Mode` setting order. Append-only.
 pub const THEMES: &[&str] = &["Light", "Dark", "High contrast"];
+
+/// Display refresh rate choices (`display.refresh_rate`). Append-only.
+pub const REFRESH_RATES: &[&str] = &["auto", "60", "120", "144", "165", "240"];
+
+/// Graphics / GPU mode choices (`display.gpu_mode`). Append-only.
+pub const GPU_MODES: &[&str] = &["hybrid", "nvidia", "power_saver"];
 
 /// The answer a program's first-run question gets without asking (`sex_pdx::package`
 /// grants): ask the person, no, or yes. Files applies it to a run; nothing is recorded,
@@ -331,6 +341,8 @@ pub const KEYS: &[Key] = &[
     Key { id: id::WINDOWS_FLOAT_FREELY, name: "desktop.windows_float_freely", label: "Float windows freely (off for auto-tiling)", kind: Kind::Bool, default: 0 },
     Key { id: id::SILKBAR_AUTOHIDE, name: "desktop.silkbar_autohide", label: "Auto-hide SilkBar", kind: Kind::Bool, default: 0 },
     Key { id: id::SCALE, name: "display.scale", label: "Scale (0 automatic)", kind: int(0, 3), default: 0 },
+    Key { id: id::REFRESH_RATE, name: "display.refresh_rate", label: "Refresh rate", kind: Kind::Choice(REFRESH_RATES), default: 0 },
+    Key { id: id::GPU_MODE, name: "display.gpu_mode", label: "GPU mode", kind: Kind::Choice(GPU_MODES), default: 0 },
     Key { id: id::LAYOUT, name: "keyboard.layout", label: "Keyboard layout", kind: Kind::Choice(LAYOUTS), default: 0 },
     Key { id: id::REPEAT_DELAY, name: "keyboard.repeat_delay_ms", label: "Repeat delay (ms)", kind: int(150, 1000), default: 400 },
     Key { id: id::REPEAT_RATE, name: "keyboard.repeat_rate", label: "Repeat rate (per second)", kind: int(2, 60), default: 25 },
@@ -830,6 +842,24 @@ mod tests {
         assert_eq!(d.value(id::WINDOW_TITLE_BARS), 0);
         assert_eq!(d.value(id::WINDOWS_FLOAT_FREELY), 1);
         assert_eq!(d.value(id::SILKBAR_AUTOHIDE), 1);
+    }
+
+    #[test]
+    fn display_refresh_and_gpu_mode_round_trip() {
+        let mut c = Config::new();
+        assert_eq!(c.choice(id::REFRESH_RATE), Some("auto"));
+        assert_eq!(c.choice(id::GPU_MODE), Some("hybrid"));
+        c.set(id::REFRESH_RATE, 2).unwrap();
+        c.set(id::GPU_MODE, 1).unwrap();
+        let mut buf = [0u8; TEXT_MAX];
+        let n = c.write(&mut buf).unwrap();
+        let text = core::str::from_utf8(&buf[..n]).unwrap();
+        assert!(text.contains("refresh_rate = \"120\"\n"), "{text}");
+        assert!(text.contains("gpu_mode = \"nvidia\"\n"), "{text}");
+        let mut d = Config::new();
+        assert_eq!(d.read(text.as_bytes()).invalid, 0);
+        assert_eq!(d.value(id::REFRESH_RATE), 2);
+        assert_eq!(d.value(id::GPU_MODE), 1);
     }
 
     #[test]

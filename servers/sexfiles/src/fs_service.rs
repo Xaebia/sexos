@@ -1939,10 +1939,13 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         return w::reply(r.seq, status, value);
     }
     if matches!(r.kind, sex_pdx::home_lock::SETUP | sex_pdx::home_lock::UNLOCK | sex_pdx::home_lock::LOCK | sex_pdx::home_lock::STATE | sex_pdx::home_lock::CHANGE) {
-        // Only Spindle, Shell or a run holding the whole filesystem.
+        // Only Spindle, Shell, a run holding the whole filesystem, or system Tatami Settings
+        // (for SETUP / STATE / CHANGE during OOBE and Accounts/Privacy).
         if let Some(k) = program {
             let b = unsafe { (*core::ptr::addr_of!(BINDINGS))[k] }.unwrap();
-            if !b.args[..b.args_len].split(|c| *c == b' ').any(|t| t == b"@/") {
+            let tatami_ok = is_settings(&b)
+                && matches!(r.kind, sex_pdx::home_lock::SETUP | sex_pdx::home_lock::STATE | sex_pdx::home_lock::CHANGE);
+            if !tatami_ok && !b.args[..b.args_len].split(|c| *c == b' ').any(|t| t == b"@/") {
                 sex_pdx::serial_record!("[files.program.denied] target={} task={} bound={} kind={} why=home_needs_whole args={}", caller, b.task, b.task, r.kind, core::str::from_utf8(&b.args[..b.args_len]).unwrap_or("?"));
                 return w::reply(r.seq, w::DENIED, 0);
             }
@@ -2691,6 +2694,13 @@ pub fn read_own(path: &[u8], out: &mut [u8]) -> Option<usize> {
         match fs.read(st.id, n as u64, &mut out[n..]) { Ok(0) => break, Ok(got) => n += got, Err(_) => return None }
     }
     Some(n)
+}
+/// Whether Files' own path `path` exists (file or folder), bringing up the disk if needed.
+pub fn own_path_exists(path: &[u8]) -> bool {
+    let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
+    if matches!(state, State::Untried) { *state = bring_up(); }
+    let State::Ready(fs) = state else { return false };
+    fs.open(path).is_ok()
 }
 /// Replaces Files' own file `path` (its folder is made if missing) and commits at once.
 pub fn replace_own(path: &[u8], data: &[u8]) -> bool {

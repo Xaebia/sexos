@@ -107,6 +107,10 @@ pub const SOUND: &[Group] = &[
 pub const DISPLAY: &[Group] = &[
     Group { title: "Display", note: "", rows: &[
         row(id::SCALE, "Scale", "Size of text and windows", Ctl::Seg(&["Automatic", "100%", "200%", "300%"])),
+        row(id::REFRESH_RATE, "Refresh rate", "Panel refresh target in Hz", Ctl::Menu),
+    ] },
+    Group { title: "Graphics & GPU Mode", note: "NVIDIA RTX 3070 mode requires NVGSP.PAK on the EFI system partition (/EFI/SEXOS/NVGSP.PAK).", rows: &[
+        row(id::GPU_MODE, "GPU mode", "Hybrid Auto, NVIDIA RTX 3070 Default, or Power Saver (Intel/AMD)", Ctl::Seg(&["Hybrid Auto", "NVIDIA RTX 3070", "Power Saver"])),
     ] },
     Group { title: "Night Light", note: "", rows: &[
         row(id::NIGHT_LIGHT, "Warmth", "Warmer colours are easier on the eyes at night", Ctl::Slider("Off", "Warm", Fmt::Level)),
@@ -436,6 +440,21 @@ pub fn choice_label(key: u16, name: &str) -> PrettyName {
             None => name,
         },
         id::LAYOUT => sex_keymap::layouts::by_name(name).map_or(name, |i| sex_keymap::layouts::ALL[i].title),
+        id::REFRESH_RATE => match name {
+            "auto" => "Automatic",
+            "60" => "60 Hz",
+            "120" => "120 Hz",
+            "144" => "144 Hz",
+            "165" => "165 Hz",
+            "240" => "240 Hz",
+            other => other,
+        },
+        id::GPU_MODE => match name {
+            "hybrid" => "Hybrid Auto",
+            "nvidia" => "NVIDIA RTX 3070",
+            "power_saver" => "Power Saver",
+            other => other,
+        },
         _ => return pretty(name),
     };
     let mut p = PrettyName { buf: [0; 48], len: 0 };
@@ -561,6 +580,10 @@ mod tests {
         assert_eq!(pane_of(id::SILKBAR_AUTOHIDE), Some(SidebarView::Desktop));
         assert_eq!(SidebarView::from_section("pointer", 4), SidebarView::Trackpad);
         assert_eq!(SidebarView::from_section("time", 6), SidebarView::DateTime);
+        assert_eq!(pane_of(id::REFRESH_RATE), Some(SidebarView::Display));
+        assert_eq!(pane_of(id::GPU_MODE), Some(SidebarView::Display));
+        assert_eq!(choice_label(id::REFRESH_RATE, "120").as_bytes(), b"120 Hz");
+        assert_eq!(choice_label(id::GPU_MODE, "nvidia").as_bytes(), b"NVIDIA RTX 3070");
     }
 
     #[test]

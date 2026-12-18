@@ -214,15 +214,63 @@ pub struct Model {
     pub trackpad: TrackpadProfile,
 }
 
-/// A new lock password, typed twice.
-pub struct Entry { pub typed: [u8; 64], pub len: usize, pub first: [u8; 64], pub first_len: usize, pub confirming: bool }
+/// What kind of password prompt is active in [`Entry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    LockPassword,
+    HomeEncrypt,
+    HomeChange,
+}
+
+/// A new lock password or encrypted-home passphrase prompt.
+pub struct Entry {
+    pub kind: EntryKind,
+    pub typed: [u8; 64],
+    pub len: usize,
+    pub first: [u8; 64],
+    pub first_len: usize,
+    pub old: [u8; 64],
+    pub old_len: usize,
+    pub stage: u8,
+    pub confirming: bool,
+}
 impl Entry {
-    fn new() -> Self { Entry { typed: [0; 64], len: 0, first: [0; 64], first_len: 0, confirming: false } }
-    fn wipe(&mut self) { self.typed = [0; 64]; self.first = [0; 64]; self.len = 0; self.first_len = 0; }
+    fn new(kind: EntryKind) -> Self {
+        Entry {
+            kind,
+            typed: [0; 64],
+            len: 0,
+            first: [0; 64],
+            first_len: 0,
+            old: [0; 64],
+            old_len: 0,
+            stage: 0,
+            confirming: false,
+        }
+    }
+    fn wipe(&mut self) {
+        self.typed = [0; 64];
+        self.first = [0; 64];
+        self.old = [0; 64];
+        self.len = 0;
+        self.first_len = 0;
+        self.old_len = 0;
+    }
 }
 
 /// What a key asks for.
-pub enum Change { None, Set(u16, i32), Password([u8; 64], usize) }
+pub enum Change {
+    None,
+    Set(u16, i32),
+    Password([u8; 64], usize),
+    HomeEncrypt([u8; 64], usize),
+    HomeChange {
+        old: [u8; 64],
+        old_len: usize,
+        new: [u8; 64],
+        new_len: usize,
+    },
+}
 
 /// Live publication helper for `apps/settings` commits backed by [`SharedConfigArena`].
 ///
@@ -526,7 +574,11 @@ impl Model {
     pub fn backspace(&mut self) { self.query_len = self.query_len.saturating_sub(1); self.row = 0; }
     pub fn clear_search(&mut self) { self.query_len = 0; self.row = 0; }
     /// Ctrl+P: start typing a new lock password.
-    pub fn start_password(&mut self) { self.entry = Some(Entry::new()); }
+    pub fn start_password(&mut self) { self.entry = Some(Entry::new(EntryKind::LockPassword)); }
+    /// Start encrypting `/home` (`home_lock::SETUP`) with an 8+ char passphrase.
+    pub fn start_home_encrypt(&mut self) { self.entry = Some(Entry::new(EntryKind::HomeEncrypt)); }
+    /// Start changing `/home`'s encryption passphrase (`home_lock::CHANGE`: old -> new -> confirm).
+    pub fn start_home_change(&mut self) { self.entry = Some(Entry::new(EntryKind::HomeChange)); }
     pub fn entering(&self) -> bool { self.entry.is_some() }
     /// A key while typing a password: a character, Backspace (8), Esc (27) or Enter (13).
     pub fn password_key(&mut self, c: u8) -> Change {
@@ -535,16 +587,44 @@ impl Model {
             27 => { e.wipe(); self.entry = None; self.say("Password not changed."); }
             8 => e.len = e.len.saturating_sub(1),
             13 if e.len == 0 => self.say("Type at least one character."),
+            13 if e.kind == EntryKind::HomeChange && e.stage == 0 => {
+                e.old = e.typed;
+                e.old_len = e.len;
+                e.typed = [0; 64];
+                e.len = 0;
+                e.stage = 1;
+            }
+            13 if matches!(e.kind, EntryKind::HomeEncrypt | EntryKind::HomeChange) && !e.confirming && e.len < 8 => {
+                self.say("Home encryption passphrase must be at least 8 characters.");
+            }
             13 if !e.confirming => {
-                e.first = e.typed; e.first_len = e.len; e.typed = [0; 64]; e.len = 0; e.confirming = true;
+                e.first = e.typed;
+                e.first_len = e.len;
+                e.typed = [0; 64];
+                e.len = 0;
+                e.confirming = true;
+                e.stage += 1;
             }
             13 => {
                 let same = e.len == e.first_len && e.typed[..e.len] == e.first[..e.len];
                 let out = (e.typed, e.len);
+                let old = (e.old, e.old_len);
+                let kind = e.kind;
                 e.wipe();
                 self.entry = None;
-                if same { return Change::Password(out.0, out.1); }
-                self.say("The two passwords differ. Press Ctrl+P to try again.");
+                if same {
+                    return match kind {
+                        EntryKind::LockPassword => Change::Password(out.0, out.1),
+                        EntryKind::HomeEncrypt => Change::HomeEncrypt(out.0, out.1),
+                        EntryKind::HomeChange => Change::HomeChange {
+                            old: old.0,
+                            old_len: old.1,
+                            new: out.0,
+                            new_len: out.1,
+                        },
+                    };
+                }
+                self.say("The two passwords differ. Try again.");
             }
             c if (0x20..0x7F).contains(&c) && e.len < 64 => { e.typed[e.len] = c; e.len += 1; }
             _ => {}
@@ -771,6 +851,33 @@ mod tests {
         assert!(matches!(m.password_key(13), Change::None), "empty refused");
         m.password_key(27);
         assert!(!m.entering());
+
+        // Home encryption enforces >= 8 chars and emits Change::HomeEncrypt.
+        m.start_home_encrypt();
+        for c in b"short" { m.password_key(*c); }
+        assert!(matches!(m.password_key(13), Change::None));
+        assert!(m.entering());
+        for c in b"123" { m.password_key(*c); }
+        assert!(matches!(m.password_key(13), Change::None));
+        for c in b"short123" { m.password_key(*c); }
+        match m.password_key(13) {
+            Change::HomeEncrypt(p, n) => assert_eq!(&p[..n], b"short123"),
+            _ => panic!("expected Change::HomeEncrypt"),
+        }
+
+        // Home key change collects old, new (>= 8), confirm -> Change::HomeChange.
+        m.start_home_change();
+        for c in b"oldpass1" { m.password_key(*c); }
+        assert!(matches!(m.password_key(13), Change::None));
+        for c in b"newpass9" { m.password_key(*c); }
+        assert!(matches!(m.password_key(13), Change::None));
+        for c in b"newpass9" { m.password_key(*c); }
+        match m.password_key(13) {
+            Change::HomeChange { old, old_len, new, new_len } => {
+                assert_eq!((&old[..old_len], &new[..new_len]), (&b"oldpass1"[..], &b"newpass9"[..]));
+            }
+            _ => panic!("expected Change::HomeChange"),
+        }
     }
 
     #[test]

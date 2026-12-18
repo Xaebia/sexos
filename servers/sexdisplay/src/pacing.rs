@@ -13,6 +13,19 @@ const STEP_US_60HZ: u64 = 16_667;
 /// Intervals kept for percentiles.
 const KEEP: usize = 128;
 
+/// Maps `sex_config::REFRESH_RATES` (`0=auto`, `1=60`, `2=120`, `3=144`, `4=165`, `5=240`)
+/// to pacing millihertz, falling back to `hardware_mhz` on `0` (`auto`).
+pub const fn mhz_for_refresh_choice(choice: usize, hardware_mhz: u32) -> u32 {
+    match choice {
+        1 => 60_000,
+        2 => 120_000,
+        3 => 144_000,
+        4 => 165_000,
+        5 => 240_000,
+        _ => hardware_mhz,
+    }
+}
+
 pub struct Pacer {
     /// Step per frame in microseconds, rounded up so pacing never runs faster than the panel
     /// (60 Hz = 16,667 us, 144 Hz = 6,945 us, 240 Hz = 4,167 us, 360 Hz = 2,778 us).
@@ -193,5 +206,18 @@ mod tests {
         let mut buf = [0u16; 4];
         assert_eq!(m.recent(&mut buf), 4);
         assert_eq!(buf, [14, 16, 18, 25]);
+    }
+    #[test]
+    fn refresh_choice_maps_tiers_and_paces_accurately() {
+        assert_eq!(mhz_for_refresh_choice(0, 165_000), 165_000);
+        assert_eq!(mhz_for_refresh_choice(1, 165_000), 60_000);
+        assert_eq!(mhz_for_refresh_choice(2, 60_000), 120_000);
+        assert_eq!(mhz_for_refresh_choice(3, 60_000), 144_000);
+        assert_eq!(mhz_for_refresh_choice(4, 60_000), 165_000);
+        assert_eq!(mhz_for_refresh_choice(5, 60_000), 240_000);
+        let mut p = Pacer::new();
+        p.set_refresh_mhz(mhz_for_refresh_choice(2, 60_000));
+        assert_eq!(p.refresh_hz(), 120);
+        assert_eq!(p.step_us(), 8_334);
     }
 }
