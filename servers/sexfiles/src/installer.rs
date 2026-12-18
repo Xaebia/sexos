@@ -78,6 +78,8 @@ pub(crate) fn why(e: Error) -> &'static str {
         Error::BadSignature => "The update is not signed by this system's release key, or its image is not the one the signature covers.",
         Error::Older => "The update is not newer than the running system.",
         Error::Pending => "An update already waits for a reboot. Reboot to try it, then update again.",
+        Error::DeltaBaseMismatch => "The running slot differs from the delta base image; falling back to the full image.",
+        Error::BundleInconsistent => "The staged update bundle is missing required firmware or /programs files.",
     }
 }
 
