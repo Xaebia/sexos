@@ -821,6 +821,18 @@ pub fn call(pd: &crate::capability::ProtectionDomain, op: u64, a: u64, b: u64, c
     }
 }
 
+fn map_loan_pages(dom: &mut Domain, table_frames: &mut KernelFrames, address: u64, frames: &[u64], access: u64) -> bool {
+    let r = (if access & abi::DEVICE_READ != 0 { READ } else { 0 }) | (if access & abi::DEVICE_WRITE != 0 { WRITE } else { 0 });
+    for (n, frame) in frames.iter().enumerate() {
+        if dom.table.map(table_frames, address + n as u64 * PAGE, *frame, r, false).is_err() {
+            for undo in 0..n as u64 { dom.table.unmap(table_frames, address + undo * PAGE); }
+            dom.give(address, frames.len() as u64);
+            return false;
+        }
+    }
+    true
+}
+
 fn lend(s: &mut State, i: usize, pd: &crate::capability::ProtectionDomain, slot: u64, offset: u64, length: u64, access: u64) -> [u64; 5] {
     use sex_pdx::memory_region as m;
     let deny = [abi::DENIED, 0, 0, 0, 0];
@@ -844,14 +856,7 @@ fn lend(s: &mut State, i: usize, pd: &crate::capability::ProtectionDomain, slot:
     }
     let dom = &mut s.domains[i];
     let Some(address) = dom.window.take(pages) else { return [abi::EXHAUSTED, 0, 0, 0, 0] };
-    let r = (if access & abi::DEVICE_READ != 0 { READ } else { 0 }) | (if access & abi::DEVICE_WRITE != 0 { WRITE } else { 0 });
-    for (n, frame) in frames.iter().enumerate() {
-        if dom.table.map(&mut s.frames, address + n as u64 * PAGE, *frame, r, false).is_err() {
-            for undo in 0..n as u64 { dom.table.unmap(&mut s.frames, address + undo * PAGE); }
-            dom.window.give(address, pages);
-            return deny;
-        }
-    }
+    if !map_loan_pages(dom, &mut s.frames, address, &frames, access) { return deny; }
     dom.loans.push(Loan { address, pages, lender: 0, client: 0, frames: Vec::new() });
     // Units that cache not-present entries must forget them.
     let did = dom.did;
@@ -942,14 +947,7 @@ fn lend_client(pd: &crate::capability::ProtectionDomain, slot: Option<u64>, clie
             if (held + pages) * PAGE > abi::CLIENT_BYTES { return Err(abi::EXHAUSTED); }
             dom.large.as_mut().ok_or(abi::DENIED)?.take(pages)
         }.ok_or(abi::EXHAUSTED)?;
-        let r = (if access & abi::DEVICE_READ != 0 { READ } else { 0 }) | (if access & abi::DEVICE_WRITE != 0 { WRITE } else { 0 });
-        for (n, frame) in frames.iter().enumerate() {
-            if dom.table.map(&mut s.frames, address + n as u64 * PAGE, *frame, r, false).is_err() {
-                for undo in 0..n as u64 { dom.table.unmap(&mut s.frames, address + undo * PAGE); }
-                dom.give(address, pages);
-                return Err(abi::DENIED);
-            }
-        }
+        if !map_loan_pages(dom, &mut s.frames, address, frames, access) { return Err(abi::DENIED); }
         dom.loans.push(Loan { address, pages, lender: pd.id, client, frames: frames.to_vec() });
         s.offers.take(offer, bytes);
         let did = s.domains[i].did;
