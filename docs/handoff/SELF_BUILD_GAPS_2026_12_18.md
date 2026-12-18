@@ -112,3 +112,7 @@ home, Cranelift, wild): 116 of 124 Rust stages build from the stage alone. Left:
 kernel (interrupt handlers), Files (needs the scanned Moan plug-in first), git, pdf,
 spreadeagle, gestalt (`malloc`/`free`/`nearbyint` from the runtime), assuit and moan
 (C code). Ledger: 2026-12-18-whole-tree-stage.md.
+
+Update 23:10Z: `libsexrt_answers.a` in the staged sysroot answers `malloc`, `free`,
+`nearbyint` and `nearbyintf`; git, pdf, spreadeagle and gestalt build. 120 of 124.
+Ledger: 2026-12-18-runtime-answers-malloc-nearbyint.md.

@@ -62,13 +62,17 @@ SERVICES = ["servers/sexinput"]
 SERVICE_FLAGS = ["-C", "relocation-model=pic", "-C", "link-arg=-pie"]
 RUNTIME_CRATE = "crates/sex-std"
 RUNTIME = "libsexrt.a"
+# Names a few packages keep in code nothing calls (scripts/selfbuild/sexrt-answers):
+# one archive member per group of names, each taken only while its names are unanswered.
+ANSWERS = "libsexrt_answers.a"
+ANSWER_CRATES = {"alloc": ("malloc", "free"), "math": ("nearbyint", "nearbyintf")}
 INCLUDED = re.compile(r'include(?:_bytes|_str)?!\(\s*"([^"]+)"')
 
 
 def native_target() -> dict:
     spec = json.loads((ROOT / f"{TARGET}.json").read_text())
     spec.update({"linker": "wild", "dynamic-linking": True, "tls-model": "global-dynamic"})
-    spec["post-link-objects"] = {kind: [RUNTIME] for kind in
+    spec["post-link-objects"] = {kind: [RUNTIME, ANSWERS] for kind in
                                 ("dynamic-nopic-exe", "dynamic-pic-exe", "static-nopic-exe", "static-pic-exe")}
     return spec
 
@@ -270,6 +274,26 @@ def make_sysroot(sysroot: Path, work: Path) -> None:
     if not re.search(r"\bT _start$", symbols, re.M) or not re.search(r"\bT sys_write$", symbols, re.M):
         raise SystemExit(f"{RUNTIME} lacks the program entry or the std calls")
     print(f"{RUNTIME}: {len(parts)} libraries, {len(objects)} objects, {(libs / RUNTIME).stat().st_size} bytes")
+
+    members = []
+    for name, wanted in ANSWER_CRATES.items():
+        run(command + ["--manifest-path", str(ROOT / "scripts/selfbuild/sexrt-answers" / name / "Cargo.toml")], env=env)
+        library = sorted(built.glob(f"libsexrt_answers_{name}-*.rlib"))
+        if len(library) != 1:
+            raise SystemExit(f"the {name} answers left {len(library)} libraries")
+        folder = work / "answers-objects" / name
+        folder.mkdir(parents=True)
+        subprocess.run(["llvm-ar", "x", str(library[0])], cwd=folder, check=True)
+        member = work / f"sexrt_answers_{name}.o"
+        run([str(lld), "-flavor", "gnu", "-r", "-o", str(member)]
+            + sorted(str(found) for found in folder.iterdir() if found.suffix == ".o"))
+        defined = subprocess.run(["llvm-nm", "--defined-only", "--extern-only", str(member)], check=True,
+                                 capture_output=True, text=True).stdout
+        if sorted(re.findall(r"\bT (\w+)$", defined, re.M)) != sorted(wanted):
+            raise SystemExit(f"the {name} answers define {defined!r}, not exactly {wanted}")
+        members.append(str(member))
+    run(["llvm-ar", "rcs", str(libs / ANSWERS)] + members)
+    print(f"{ANSWERS}: {len(members)} members, {(libs / ANSWERS).stat().st_size} bytes")
 
 
 def make_bare_sysroot(sysroot: Path, work: Path) -> None:
