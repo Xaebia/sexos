@@ -325,6 +325,7 @@ fn shader_language_kernels_compile() {
         ("lang_atomics", s::atomics()),
         ("lang_narrow_ints", s::narrow_ints()),
         ("lang_subgroups", s::subgroups()),
+        ("lang_local_arrays", s::local_arrays()),
     ];
     for (name, spv) in &all {
         let k = compile(spv).unwrap_or_else(|e| panic!("{name}: {e:?}"));
@@ -350,6 +351,11 @@ fn shader_language_kernels_compile() {
                 assert!(has(&k, &|o| matches!(o, sm86::Op::Shfl { mode: 1, .. })), "SHFL.UP");
                 assert!(has(&k, &|o| matches!(o, sm86::Op::Popc { .. })), "POPC");
                 assert!(has(&k, &|o| matches!(o, sm86::Op::Flo { sh: true, .. })), "FLO.SH");
+            }
+            "lang_local_arrays" => {
+                assert_eq!(k.local_bytes, 4 * (8 + 12 + 5), "t, h and lut in local memory");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Ldl { addr, .. } if *addr != sm86::RZ)), "dynamic LDL");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Stl { addr, .. } if *addr != sm86::RZ)), "dynamic STL");
             }
             "lang_narrow_ints" => {
                 for m in [sm86::Mem::U8, sm86::Mem::S8, sm86::Mem::U16] {

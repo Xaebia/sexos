@@ -950,6 +950,94 @@ pub fn subgroups() -> Vec<u32> {
     end(s.c)
 }
 
+/// Function-local arrays in local memory, constant and dynamic indices, 64 threads
+/// (`uint x = a[i]; float y = b[i]`):
+/// ```glsl
+/// float t[8]; uint h[4][3]; const uint lut[5] = uint[](3, 1, 4, 1, 5);
+/// for k in 0..8: t[k] = y * k;  for r, c: h[r][c] = r * 10 + c + x;
+/// uint j = x % 8; o[7i] = floatBitsToUint(t[j]); t[j] = y + 100.0;
+/// o[7i+1] = floatBitsToUint(t[(j + 1) % 8]); o[7i+2] = floatBitsToUint(t[j]);
+/// uint r = i % 4, c = x % 3; h[r][c] = 7777; o[7i+3] = h[r][c];
+/// o[7i+4] = h[(r + 1) % 4][c]; o[7i+5] = h[r][(c + 1) % 3]; o[7i+6] = lut[i % 5];
+/// ```
+pub fn local_arrays() -> Vec<u32> {
+    let mut s = v4(false, true, false, 7);
+    let (uint, float) = (s.c.uint, s.c.float);
+    let kn = |s: &mut V4, n: u32| s.k(n);
+    let (k8, k3, k4, k5, k1, k10, k7777) = (kn(&mut s, 8), kn(&mut s, 3), kn(&mut s, 4), kn(&mut s, 5), kn(&mut s, 1), kn(&mut s, 10), kn(&mut s, 7777));
+    let arr8 = s.c.b.ty(op::TYPE_ARRAY, &[float, k8]);
+    let arr3 = s.c.b.ty(op::TYPE_ARRAY, &[uint, k3]);
+    let arr43 = s.c.b.ty(op::TYPE_ARRAY, &[arr3, k4]);
+    let arr5 = s.c.b.ty(op::TYPE_ARRAY, &[uint, k5]);
+    let p8 = s.c.b.ty(op::TYPE_POINTER, &[storage::FUNCTION, arr8]);
+    let p43 = s.c.b.ty(op::TYPE_POINTER, &[storage::FUNCTION, arr43]);
+    let p5 = s.c.b.ty(op::TYPE_POINTER, &[storage::FUNCTION, arr5]);
+    let pf = s.c.b.ty(op::TYPE_POINTER, &[storage::FUNCTION, float]);
+    let pu = s.c.b.ty(op::TYPE_POINTER, &[storage::FUNCTION, uint]);
+    let kidx: Vec<u32> = (0..8).map(|j| s.k(j)).collect();
+    let kfl: Vec<u32> = (0..8).map(|j| s.kf(j as f32)).collect();
+    let k100 = s.kf(100.0);
+    let lut_vals: Vec<u32> = [3u32, 1, 4, 1, 5].iter().map(|&v| s.k(v)).collect();
+    let lut = s.c.b.id();
+    let mut ca = vec![arr5, lut];
+    ca.extend(&lut_vals);
+    s.c.b.global(op::CONSTANT_COMPOSITE, &ca);
+    let kper = s.k(7);
+    s.begin(false, true);
+    let (x, y, i) = (s.x, s.y, s.i);
+    let t = s.v(op::VARIABLE, p8, &[storage::FUNCTION]);
+    let h = s.v(op::VARIABLE, p43, &[storage::FUNCTION]);
+    let l5 = s.v(op::VARIABLE, p5, &[storage::FUNCTION]);
+    for k in 0..8 {
+        let p = s.v(op::ACCESS_CHAIN, pf, &[t, kidx[k]]);
+        let v = s.v(op::F_MUL, float, &[y, kfl[k]]);
+        s.c.b.code(op::STORE, &[p, v]);
+    }
+    for r in 0..4 {
+        for c in 0..3 {
+            let p = s.v(op::ACCESS_CHAIN, pu, &[h, kidx[r], kidx[c]]);
+            let rc = s.k((r * 10 + c) as u32);
+            let v = s.v(op::I_ADD, uint, &[rc, x]);
+            s.c.b.code(op::STORE, &[p, v]);
+        }
+    }
+    s.c.b.code(op::STORE, &[l5, lut]);
+    let j = s.v(op::U_MOD, uint, &[x, k8]);
+    let pj = s.v(op::ACCESS_CHAIN, pf, &[t, j]);
+    let tj = s.v(op::LOAD, float, &[pj]);
+    let o0 = s.v(op::BITCAST, uint, &[tj]);
+    let y100 = s.v(op::F_ADD, float, &[y, k100]);
+    s.c.b.code(op::STORE, &[pj, y100]);
+    let j1 = s.v(op::I_ADD, uint, &[j, k1]);
+    let j1 = s.v(op::U_MOD, uint, &[j1, k8]);
+    let pj1 = s.v(op::ACCESS_CHAIN, pf, &[t, j1]);
+    let tj1 = s.v(op::LOAD, float, &[pj1]);
+    let o1 = s.v(op::BITCAST, uint, &[tj1]);
+    let tj2 = s.v(op::LOAD, float, &[pj]);
+    let o2 = s.v(op::BITCAST, uint, &[tj2]);
+    let r = s.v(op::U_MOD, uint, &[i, k4]);
+    let c = s.v(op::U_MOD, uint, &[x, k3]);
+    let prc = s.v(op::ACCESS_CHAIN, pu, &[h, r, c]);
+    s.c.b.code(op::STORE, &[prc, k7777]);
+    let o3 = s.v(op::LOAD, uint, &[prc]);
+    let r1 = s.v(op::I_ADD, uint, &[r, k1]);
+    let r1 = s.v(op::U_MOD, uint, &[r1, k4]);
+    let p = s.v(op::ACCESS_CHAIN, pu, &[h, r1, c]);
+    let o4 = s.v(op::LOAD, uint, &[p]);
+    let c1 = s.v(op::I_ADD, uint, &[c, k1]);
+    let c1 = s.v(op::U_MOD, uint, &[c1, k3]);
+    let p = s.v(op::ACCESS_CHAIN, pu, &[h, r, c1]);
+    let o5 = s.v(op::LOAD, uint, &[p]);
+    let i5 = s.v(op::U_MOD, uint, &[i, k5]);
+    let p = s.v(op::ACCESS_CHAIN, pu, &[l5, i5]);
+    let o6 = s.v(op::LOAD, uint, &[p]);
+    let _ = k10;
+    for (n, v) in [o0, o1, o2, o3, o4, o5, o6].into_iter().enumerate() {
+        s.out(kper, kidx[n], v);
+    }
+    end(s.c)
+}
+
 pub mod lang {
     use alloc::vec;
     use alloc::vec::Vec;
@@ -1260,6 +1348,31 @@ pub mod lang {
             spirv: super::subgroups(),
             buffers: vec![x, y.iter().map(|v| v.to_bits()).collect(), vec![0; 64 * 24]],
             checks: vec![(2, want, vec![EXACT; 64 * 24])],
+        });
+        // Local arrays.
+        let x: Vec<u32> = (0..64u32).map(|i| i * 13 + 2).collect();
+        let y: Vec<f32> = (0..64u32).map(|i| i as f32 * 0.5 - 3.0).collect();
+        let mut want = Vec::new();
+        for i in 0..64usize {
+            let mut t: Vec<f32> = (0..8).map(|k| y[i] * k as f32).collect();
+            let mut h = [[0u32; 3]; 4];
+            for (r, row) in h.iter_mut().enumerate() {
+                for (c, v) in row.iter_mut().enumerate() {
+                    *v = (r * 10 + c) as u32 + x[i];
+                }
+            }
+            let j = (x[i] % 8) as usize;
+            let o0 = t[j].to_bits();
+            t[j] = y[i] + 100.0;
+            let (r, c) = (i % 4, (x[i] % 3) as usize);
+            h[r][c] = 7777;
+            want.extend([o0, t[(j + 1) % 8].to_bits(), t[j].to_bits(), h[r][c], h[(r + 1) % 4][c], h[r][(c + 1) % 3], [3, 1, 4, 1, 5][i % 5]]);
+        }
+        out.push(Case {
+            name: "lang_local_arrays",
+            spirv: super::local_arrays(),
+            buffers: vec![x, y.iter().map(|v| v.to_bits()).collect(), vec![0; 64 * 7]],
+            checks: vec![(2, want, vec![EXACT; 64 * 7])],
         });
         out
     }
