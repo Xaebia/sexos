@@ -18,6 +18,7 @@ mod l10n;
 mod grants;
 mod model;
 mod os_migrator;
+mod password_manager;
 mod profile_sync;
 mod setup;
 mod updates;
@@ -941,6 +942,89 @@ fn restore_run(window: &mut Window, gui: &mut GuiState) {
     load_backup(gui);
 }
 
+const TOTP_SEALED: &str = "totp_secrets.sealed";
+const TOTP_TMP: &str = "totp_secrets.tmp";
+
+fn load_totp_entries() -> Vec<(String, String)> {
+    let Ok(_) = sex_app::keychain::open(TOTP_SEALED, TOTP_TMP, |_, _| {}) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let p = alloc::format!("/{TOTP_TMP}");
+    if let Ok(st) = sex_app::files::direct::stat(p.as_bytes()) {
+        let sz = (st.size as usize).min(64 * 1024);
+        let mut buf = alloc::vec![0u8; sz];
+        if let Ok(n) = sex_app::files::direct::read_at(p.as_bytes(), 0, &mut buf) {
+            let text = core::str::from_utf8(&buf[..n]).unwrap_or("");
+            for line in text.lines() {
+                if let Some((k, v)) = line.split_once('\t') {
+                    if !k.is_empty() && !v.is_empty() {
+                        out.push((k.into(), v.into()));
+                    }
+                }
+            }
+        }
+    }
+    let _ = sex_app::files::direct::remove(p.as_bytes());
+    out
+}
+
+fn save_totp_entries(entries: &[(String, String)]) {
+    let mut raw = String::new();
+    for (k, v) in entries {
+        raw.push_str(k);
+        raw.push('\t');
+        raw.push_str(v);
+        raw.push('\n');
+    }
+    let p = alloc::format!("/{TOTP_TMP}");
+    let _ = sex_app::files::direct::remove(p.as_bytes());
+    if sex_app::files::direct::create(p.as_bytes()).is_ok() {
+        let _ = sex_app::files::direct::write_at(p.as_bytes(), 0, raw.as_bytes());
+        let _ = sex_app::keychain::seal(TOTP_TMP, TOTP_SEALED, |_, _| {});
+        let _ = sex_app::files::direct::remove(p.as_bytes());
+    }
+}
+
+fn set_totp_for(name: &str, secret_input: &str) {
+    let mut list = load_totp_entries();
+    list.retain(|(k, _)| k != name);
+    if let Some(raw) = password_manager::parse_totp_secret(secret_input) {
+        list.push((name.into(), leeloo_accounts::totp::base32(&raw)));
+    }
+    save_totp_entries(&list);
+}
+
+fn remove_totp_for(name: &str) {
+    let mut list = load_totp_entries();
+    let before = list.len();
+    list.retain(|(k, _)| k != name);
+    if list.len() != before {
+        save_totp_entries(&list);
+    }
+}
+
+fn refresh_totp_rows(gui: &mut GuiState) {
+    let list = load_totp_entries();
+    let now_s = sex_pdx::civil_time_ms().unwrap_or(0) / 1000;
+    for i in 0..gui.keychain.count {
+        let r = &mut gui.keychain.rows[i];
+        let name = core::str::from_utf8(r.name.bytes()).unwrap_or("");
+        if let Some((_, b32)) = list.iter().find(|(k, _)| k == name) {
+            if let Some(sec) = password_manager::parse_totp_secret(b32) {
+                let (code, rem) = password_manager::live_totp_code(&sec, now_s);
+                r.has_totp = true;
+                r.totp_code.set(code.as_bytes());
+                r.totp_rem = rem;
+                continue;
+            }
+        }
+        r.has_totp = false;
+        r.totp_code.wipe();
+        r.totp_rem = 0;
+    }
+}
+
 /// The Keychain card: entries (never values) and the three latest uses.
 fn load_keychain(gui: &mut GuiState) {
     let k = &mut gui.keychain;
@@ -959,6 +1043,8 @@ fn load_keychain(gui: &mut GuiState) {
         }
         Err(e) => { k.available = false; k.count = 0; k.more = 0; sex_pdx::serial_record!("[settings.keychain] list=fail status={}", e); }
     }
+    refresh_totp_rows(gui);
+    let k = &mut gui.keychain;
     k.uses_n = 0;
     if let Ok(log) = sex_app::keychain::uses() {
         for (when, program, name) in log.iter().rev().take(3) {
@@ -977,20 +1063,195 @@ fn load_keychain(gui: &mut GuiState) {
     sex_pdx::serial_record!("[settings.keychain] available={} entries={} uses={}", k.available as u8, k.count + k.more, k.uses_n);
 }
 
-/// Adds the form's entry; the typed key is wiped whatever happens.
+/// Adds or updates the form's entry; the typed key is wiped whatever happens.
 fn keychain_add(gui: &mut GuiState) {
     let k = &mut gui.keychain;
     fn text(b: &[u8]) -> &str { core::str::from_utf8(b).unwrap_or("") }
     let (kind, _) = candy_gui::KEY_KINDS[k.kind % candy_gui::KEY_KINDS.len()];
-    let r = sex_app::keychain::add(text(k.name.bytes()), kind, text(k.sites.bytes()), text(k.apps.bytes()), "", text(k.value.bytes()));
+    let name_str = String::from(text(k.name.bytes()));
+    let totp_str = String::from(text(k.totp.bytes()));
+    let was_edit = k.editing_row.is_some();
+    let r = sex_app::keychain::add(&name_str, kind, text(k.sites.bytes()), text(k.apps.bytes()), "", text(k.value.bytes()));
     k.value.wipe();
     match r {
-        Ok(()) => { k.clear_form(); k.note = b"Added. Only the apps and sites listed can use it."; k.note_bad = false; }
+        Ok(()) => {
+            if !totp_str.trim().is_empty() {
+                set_totp_for(&name_str, &totp_str);
+            } else if was_edit {
+                remove_totp_for(&name_str);
+            }
+            k.clear_form();
+            k.note = if was_edit { b"Updated entry. Only the apps and sites listed can use it." } else { b"Added. Only the apps and sites listed can use it." };
+            k.note_bad = false;
+        }
         Err(sex_app::keychain::k::FULL) => { k.note = b"The keychain is full: prune a key first."; k.note_bad = true; }
         Err(sex_app::keychain::k::INVALID) => { k.note = b"Check the name, the sites and the key: one of them can't be used."; k.note_bad = true; }
         Err(_) => { k.note = b"The key could not be added."; k.note_bad = true; }
     }
     load_keychain(gui);
+}
+
+fn keychain_generate(gui: &mut GuiState) {
+    let k = &mut gui.keychain;
+    let generated = if k.gen_passphrase {
+        password_manager::generate_passphrase(password_manager::PassphraseOptions::default())
+    } else {
+        password_manager::generate_password(password_manager::PasswordOptions::default())
+    };
+    k.value.set(generated.as_bytes());
+    k.note = if k.gen_passphrase {
+        b"Generated a 5-word BIP-39 passphrase into Key."
+    } else {
+        b"Generated a 20-char random password into Key."
+    };
+    k.note_bad = false;
+}
+
+fn keychain_edit(gui: &mut GuiState, row: usize) {
+    if row >= gui.keychain.count { return; }
+    let r = gui.keychain.rows[row];
+    let totp_list = load_totp_entries();
+    let name_str = core::str::from_utf8(r.name.bytes()).unwrap_or("");
+    let k = &mut gui.keychain;
+    k.name.set(r.name.bytes());
+    k.sites.set(r.sites.bytes());
+    k.apps.set(r.apps.bytes());
+    k.value.wipe();
+    k.kind = candy_gui::KEY_KINDS.iter().position(|(w, _)| w.as_bytes() == r.kind.bytes()).unwrap_or(2);
+    if let Some((_, b32)) = totp_list.iter().find(|(n, _)| n == name_str) {
+        k.totp.set(b32.as_bytes());
+    } else {
+        k.totp.wipe();
+    }
+    k.editing_row = Some(row);
+    k.focus = Some(candy_gui::KeyField::Value);
+    k.note = b"Editing entry: update Sites/Apps/2FA and enter or Generate Key, then Save Changes.";
+    k.note_bad = false;
+}
+
+fn keychain_copy_totp(window: &mut Window, gui: &mut GuiState, row: usize) {
+    if row >= gui.keychain.count { return; }
+    refresh_totp_rows(gui);
+    let r = gui.keychain.rows[row];
+    if !r.has_totp { return; }
+    if let Ok(code) = core::str::from_utf8(r.totp_code.bytes()) {
+        let _ = sex_app::clipboard::copy(window, code);
+        gui.keychain.note = b"Copied 6-digit 2FA code to clipboard.";
+        gui.keychain.note_bad = false;
+    }
+}
+
+fn collect_vault_entries_for_export(gui: &GuiState) -> Vec<password_manager::VaultEntry> {
+    let totp_list = load_totp_entries();
+    let mut out = Vec::new();
+    for i in 0..gui.keychain.count {
+        let r = &gui.keychain.rows[i];
+        let name = core::str::from_utf8(r.name.bytes()).unwrap_or("").to_string();
+        let kind = core::str::from_utf8(r.kind.bytes()).unwrap_or("password").to_string();
+        let sites = core::str::from_utf8(r.sites.bytes()).unwrap_or("").to_string();
+        let apps = core::str::from_utf8(r.apps.bytes()).unwrap_or("").to_string();
+        let totp_secret = totp_list.iter().find(|(n, _)| *n == name).map(|(_, s)| s.clone()).unwrap_or_default();
+        // Raw keychain secret values never leave Files/Multipass; export carries metadata + TOTP secrets + placeholder.
+        out.push(password_manager::VaultEntry {
+            name,
+            kind,
+            sites,
+            apps,
+            username: String::new(),
+            password: String::from("[sealed-in-leeloo-keychain]"),
+            totp_secret,
+            note: String::from("Exported from Leeloo Keychain"),
+        });
+    }
+    out
+}
+
+fn keychain_export_vault(window: &mut Window, gui: &mut GuiState, kdbx: bool) {
+    let pass = core::str::from_utf8(gui.keychain.vault_pass.bytes()).unwrap_or("").to_string();
+    if pass.is_empty() {
+        gui.keychain.note = b"Type a Vault Key passphrase first to encrypt the export.";
+        gui.keychain.note_bad = true;
+        return;
+    }
+    let entries = collect_vault_entries_for_export(gui);
+    let entropy = password_manager::hardware_entropy_40();
+    let payload = if kdbx {
+        password_manager::export_kdbx(&entries, &pass, entropy)
+    } else {
+        password_manager::export_encrypted_json(&entries, &pass, entropy).map(|s| s.into_bytes())
+    };
+    let Ok(bytes) = payload else {
+        gui.keychain.note = b"Could not encrypt vault export.";
+        gui.keychain.note_bad = true;
+        return;
+    };
+    let default_name: &[u8] = if kdbx { b"leeloo-vault.kdbx" } else { b"leeloo-vault.json" };
+    let mut out = [0u8; sex_pdx::fs::PATH_BYTES];
+    let Ok(path) = sex_app::files::pick(window, sex_app::files::Pick::Save, default_name, &mut out).map(|p| p.to_vec()) else {
+        return;
+    };
+    match sex_app::files::write(window, &path, &bytes) {
+        Ok(()) => {
+            gui.keychain.vault_pass.wipe();
+            gui.keychain.note = if kdbx { b"Exported encrypted KDBX vault." } else { b"Exported encrypted JSON vault." };
+            gui.keychain.note_bad = false;
+        }
+        Err(_) => {
+            gui.keychain.note = b"Could not save vault file.";
+            gui.keychain.note_bad = true;
+        }
+    }
+}
+
+fn keychain_import_vault(window: &mut Window, gui: &mut GuiState) {
+    let pass = core::str::from_utf8(gui.keychain.vault_pass.bytes()).unwrap_or("").to_string();
+    let mut out = [0u8; sex_pdx::fs::PATH_BYTES];
+    let Ok(path) = sex_app::files::pick(window, sex_app::files::Pick::Open, b"", &mut out).map(|p| p.to_vec()) else {
+        return;
+    };
+    let Ok(size) = sex_app::files::size(window, &path) else {
+        gui.keychain.note = b"Could not read vault file.";
+        gui.keychain.note_bad = true;
+        return;
+    };
+    let mut buf = alloc::vec![0u8; (size as usize).min(2 << 20)];
+    let Ok(n) = sex_app::files::read_at(window, &path, 0, &mut buf) else {
+        gui.keychain.note = b"Could not read vault file.";
+        gui.keychain.note_bad = true;
+        return;
+    };
+    buf.truncate(n);
+    match password_manager::import_vault_auto(&buf, &pass) {
+        Ok(entries) => {
+            let mut imported = 0usize;
+            for e in entries {
+                if !leeloo_keychain::valid_name(e.name.as_bytes()) || !leeloo_keychain::valid_value(e.password.as_bytes()) {
+                    continue;
+                }
+                let kind = if matches!(e.kind.as_str(), "api_key" | "token" | "password") { e.kind.as_str() } else { "password" };
+                let sites = if e.sites.is_empty() { e.name.as_str() } else { e.sites.as_str() };
+                let apps = if e.apps.is_empty() { "web" } else { e.apps.as_str() };
+                if sex_app::keychain::add(&e.name, kind, sites, apps, &e.note, &e.password).is_ok() {
+                    if !e.totp_secret.is_empty() {
+                        set_totp_for(&e.name, &e.totp_secret);
+                    }
+                    imported += 1;
+                }
+            }
+            gui.keychain.vault_pass.wipe();
+            gui.keychain.note = if imported > 0 { b"Imported vault entries into Leeloo Keychain." } else { b"No compatible entries found in vault." };
+            gui.keychain.note_bad = imported == 0;
+            load_keychain(gui);
+        }
+        Err(password_manager::VaultError::EmptyPassphrase) => {
+            gui.keychain.note = b"Enter the Vault Key passphrase first, then Import Vault.";
+            gui.keychain.note_bad = true;
+        }
+        Err(_) => {
+            gui.keychain.note = b"Wrong Vault Key passphrase or unsupported vault format.";
+            gui.keychain.note_bad = true;
+        }
+    }
 }
 
 /// `tatami keychain NAME<TAB>SITES<TAB>APPS`: another app (Valentine adding a mail
@@ -1021,7 +1282,9 @@ fn keychain_from_args(window: &mut Window, m: &mut Model, gui: &mut GuiState) {
 fn keychain_prune(gui: &mut GuiState, row: usize) {
     if row >= gui.keychain.count { return; }
     let name = gui.keychain.rows[row].name;
-    let r = sex_app::keychain::prune(core::str::from_utf8(name.bytes()).unwrap_or(""));
+    let name_str = core::str::from_utf8(name.bytes()).unwrap_or("");
+    let r = sex_app::keychain::prune(name_str);
+    if r.is_ok() { remove_totp_for(name_str); }
     gui.keychain.note = if r.is_ok() { b"Pruned. Apps can no longer use it." } else { b"The key could not be pruned." };
     gui.keychain.note_bad = r.is_err();
     load_keychain(gui);
@@ -1345,6 +1608,9 @@ pub extern "C" fn _start() -> ! {
                 generation = g;
                 let _ = live_arena.sync_from_config(&m.values);
                 show(&mut window, &m, gui);
+            } else if gui.view == SidebarView::Accounts && gui.keychain.rows[..gui.keychain.count].iter().any(|r| r.has_totp) {
+                refresh_totp_rows(gui);
+                show(&mut window, &m, gui);
             }
             continue;
         };
@@ -1435,7 +1701,7 @@ pub extern "C" fn _start() -> ! {
                         if !matches!(act, UiAction::RestoreFocus | UiAction::RestoreRun) {
                             gui.account.restore_editing = false;
                         }
-                        if !matches!(act, UiAction::KeychainFocus(_) | UiAction::KeychainKind | UiAction::KeychainAdd) {
+                        if !matches!(act, UiAction::KeychainFocus(_) | UiAction::KeychainKind | UiAction::KeychainAdd | UiAction::KeychainGenerate | UiAction::KeychainGenMode | UiAction::KeychainEdit(_) | UiAction::KeychainCancelEdit) {
                             gui.keychain.focus = None;
                         }
                         if !matches!(act, UiAction::FocusSearch | UiAction::ClearSearch) {
@@ -1687,6 +1953,14 @@ pub extern "C" fn _start() -> ! {
                             UiAction::KeychainFocus(field) => gui.keychain.focus = Some(field),
                             UiAction::KeychainKind => gui.keychain.kind = (gui.keychain.kind + 1) % candy_gui::KEY_KINDS.len(),
                             UiAction::KeychainAdd => keychain_add(gui),
+                            UiAction::KeychainGenerate => keychain_generate(gui),
+                            UiAction::KeychainGenMode => gui.keychain.gen_passphrase = !gui.keychain.gen_passphrase,
+                            UiAction::KeychainEdit(row) => keychain_edit(gui, row),
+                            UiAction::KeychainCancelEdit => gui.keychain.clear_form(),
+                            UiAction::KeychainCopyTotp(row) => keychain_copy_totp(&mut window, gui, row),
+                            UiAction::KeychainExportJson => keychain_export_vault(&mut window, gui, false),
+                            UiAction::KeychainExportKdbx => keychain_export_vault(&mut window, gui, true),
+                            UiAction::KeychainImportVault => keychain_import_vault(&mut window, gui),
                             UiAction::KeychainPrune(row) => keychain_prune(gui, row),
                             UiAction::CancelPassword => {
                                 m.password_key(27);

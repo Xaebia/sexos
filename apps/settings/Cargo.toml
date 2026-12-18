@@ -14,7 +14,13 @@ sex-app = { path = "../../crates/sex-app", default-features = false }
 sex-config = { path = "../../crates/sex-config" }
 leeloo-trousseau = { path = "../../crates/leeloo-trousseau" }
 leeloo-keychain = { path = "../../crates/leeloo-keychain" }
+leeloo-accounts = { path = "../../crates/leeloo-accounts", default-features = false }
 leeloo-wink = { path = "../../crates/leeloo-wink" }
+chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
+hmac = { version = "=0.12.1", default-features = false }
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+serde_json = { version = "1.0.154", default-features = false, features = ["alloc"] }
 sex-theme = { path = "../../crates/sex-theme" }
 sex-font = { path = "../../crates/sex-font", default-features = false }
 sex-shape = { path = "../../crates/sex-shape" }

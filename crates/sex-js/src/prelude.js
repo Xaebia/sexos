@@ -1671,9 +1671,16 @@
       if (this.kind === 'video') return { deviceId: this._dev, groupId: GROUP, width: { min: 1, max: s.width || 0 }, height: { min: 1, max: s.height || 0 },
         aspectRatio: { min: 0.001, max: s.width || 1 }, frameRate: { min: 1, max: s.frameRate || 30 }, facingMode: ['user'], resizeMode: ['none'] };
       return { deviceId: this._dev, groupId: GROUP, sampleRate: { min: 48000, max: 48000 }, sampleSize: { min: 16, max: 16 }, channelCount: { min: 1, max: 2 },
-        echoCancellation: [false], autoGainControl: [false], noiseSuppression: [false], latency: { min: 0.01, max: 0.01 } };
+        echoCancellation: [true, false], autoGainControl: [false], noiseSuppression: [true, false], latency: { min: 0.01, max: 0.01 } };
     }
-    applyConstraints(c) { this._c = Object.assign({}, c && typeof c === 'object' ? c : {}); return Promise.resolve(); }
+    applyConstraints(c) {
+      this._c = Object.assign({}, c && typeof c === 'object' ? c : {});
+      if (this.kind === 'audio' && this._c.echoCancellation !== undefined) {
+        const on = typeof this._c.echoCancellation === 'object' ? this._c.echoCancellation.exact !== false && this._c.echoCancellation.ideal !== false : !!this._c.echoCancellation;
+        try { rtcCall('aec', on ? '1' : '0'); } catch (e) {}
+      }
+      return Promise.resolve();
+    }
     // The browser ended it (device gone, permission taken back, page hid it).
     _end() {
       if (this.readyState === 'ended') return;
@@ -1954,16 +1961,40 @@
       rtcCall('prefs', this._pc._id, this._i, list.map(c => c.mimeType).join(','));
     }
   }
+  function hexFromBytes(u8) {
+    let out = '';
+    for (let i = 0; i < u8.length; i++) out += u8[i].toString(16).padStart(2, '0');
+    return out;
+  }
+  function bytesFromHex(h) {
+    const out = new Uint8Array(h.length >> 1);
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16) || 0;
+    return out;
+  }
   class RTCDataChannel extends EventTarget {
-    constructor(label, o) {
+    constructor(label, o, pc, dcId) {
       super(); o = o || {};
+      this._pc = pc || null; this._dc = dcId || 0;
       this.label = String(label); this.ordered = o.ordered !== false; this.maxPacketLifeTime = o.maxPacketLifeTime ?? null; this.maxRetransmits = o.maxRetransmits ?? null;
       this.protocol = o.protocol || ''; this.negotiated = !!o.negotiated; this.id = o.id ?? null; this.readyState = 'connecting';
       this.bufferedAmount = 0; this.bufferedAmountLowThreshold = 0; this.binaryType = 'arraybuffer';
       this.onopen = this.onclose = this.onclosing = this.onerror = this.onmessage = this.onbufferedamountlow = null;
     }
-    send() { throw domError("Failed to execute 'send' on 'RTCDataChannel': RTCDataChannel.readyState is not 'open'", 'InvalidStateError'); }
-    close() { if (this.readyState === 'closed') return; this.readyState = 'closed'; setTimeout(() => this.dispatchEvent(new Event('close')), 0); }
+    send(data) {
+      if (this.readyState !== 'open' || !this._pc || !this._dc) throw domError("Failed to execute 'send' on 'RTCDataChannel': RTCDataChannel.readyState is not 'open'", 'InvalidStateError');
+      if (typeof data === 'string') {
+        rtcCall('dcsend', this._pc._id, this._dc, 'str', data);
+      } else {
+        const u8 = data instanceof ArrayBuffer ? new Uint8Array(data) : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(0);
+        rtcCall('dcsend', this._pc._id, this._dc, 'bin', hexFromBytes(u8));
+      }
+    }
+    close() {
+      if (this.readyState === 'closed') return;
+      this.readyState = 'closed';
+      if (this._pc && this._dc) { try { rtcCall('dcclose', this._pc._id, this._dc); } catch (e) {} }
+      setTimeout(() => this.dispatchEvent(new Event('close')), 0);
+    }
   }
   const RTC_EVENTS = ['icecandidate', 'icecandidateerror', 'icegatheringstatechange', 'iceconnectionstatechange', 'connectionstatechange', 'signalingstatechange', 'negotiationneeded', 'track', 'datachannel'];
   class RTCPeerConnection extends EventTarget {
@@ -1981,7 +2012,7 @@
       const r = rtcCall('new', servers.join('\n'), config.iceTransportPolicy === 'relay' ? 'relay' : 'all');
       this._id = r.id; this._fp = r.fingerprint;
       this._cfg = Object.assign({ iceServers: [], iceTransportPolicy: 'all', bundlePolicy: 'balanced', rtcpMuxPolicy: 'require', iceCandidatePoolSize: 0 }, config);
-      this._tr = []; this._st = { sig: 'stable', ice: 'new', gather: 'new', conn: 'new' }; this._closed = false; this._neg = false; this._streams = new Map();
+      this._tr = []; this._dcs = new Map(); this._st = { sig: 'stable', ice: 'new', gather: 'new', conn: 'new' }; this._closed = false; this._neg = false; this._streams = new Map();
       for (const e of RTC_EVENTS) this['on' + e] = null;
       this.canTrickleIceCandidates = true; this.sctp = null;
       peers.set(this._id, this);
@@ -2134,14 +2165,26 @@
     }
     createDataChannel(label, o) {
       this._live();
-      if (o && o.id !== undefined && (o.id < 0 || o.id > 65534)) throw new TypeError("Failed to execute 'createDataChannel' on 'RTCPeerConnection': RTCDataChannelInit.id is out of range.");
-      if (o && o.maxPacketLifeTime !== undefined && o.maxRetransmits !== undefined) throw new TypeError("Failed to execute 'createDataChannel' on 'RTCPeerConnection': RTCDataChannelInit can not have both maxPacketLifeTime and maxRetransmits set.");
-      return new RTCDataChannel(label === undefined ? '' : label, o);
+      o = o || {};
+      if (o.id !== undefined && (o.id < 0 || o.id > 65534)) throw new TypeError("Failed to execute 'createDataChannel' on 'RTCPeerConnection': RTCDataChannelInit.id is out of range.");
+      if (o.maxPacketLifeTime !== undefined && o.maxRetransmits !== undefined) throw new TypeError("Failed to execute 'createDataChannel' on 'RTCPeerConnection': RTCDataChannelInit can not have both maxPacketLifeTime and maxRetransmits set.");
+      const lbl = label === undefined ? '' : String(label);
+      const res = rtcCall('createdc', this._id, lbl, o.ordered === false ? '0' : '1', o.maxRetransmits ?? '', o.maxPacketLifeTime ?? '', o.protocol || '', o.negotiated ? '1' : '0', o.id ?? '');
+      const dc = new RTCDataChannel(lbl, Object.assign({}, o, { id: res.id }), this, res.dc);
+      this._dcs.set(res.dc, dc);
+      this._needed();
+      return dc;
     }
     restartIce() { if (!this._closed) { rtcCall('restart', this._id); this._needed(); } }
     getStats(selector) {
       return rtcTry(() => {
         const list = this._closed ? [] : rtcCall('stats', this._id).stats;
+        if (!this._closed) {
+          try {
+            const aec = rtcCall('aec');
+            list.push({ id: 'AEC0', type: 'media-source', kind: 'audio', echoReturnLossEnhancement: aec.erleDb, aecEnabled: aec.enabled, doubleTalk: aec.doubleTalk, voiceActivity: aec.speech, noiseFloor: aec.noiseFloor });
+          } catch (e) {}
+        }
         const now = performance.now();
         return new RTCStatsReport(list.map(s => { s.timestamp = now; return [s.id, s]; }));
       });
@@ -2164,6 +2207,36 @@
       case 'ice': pc._set('ice', f[3], 'iceconnectionstatechange'); break;
       case 'connection': pc._set('conn', f[3], 'connectionstatechange'); break;
       case 'unmute': { const tr = pc._tr[+f[3]]; if (tr) { tr.receiver.track._mute(false); for (const el of liveElements) el._live(); } break; }
+      case 'dc-open': {
+        const dc = pc._dcs.get(+f[3]);
+        if (dc) { dc.id = +f[4]; if (dc.readyState !== 'open') { dc.readyState = 'open'; dc.dispatchEvent(new Event('open')); } }
+        break;
+      }
+      case 'dc-new': {
+        const dcId = +f[3], streamId = +f[4], ordered = f[5] !== '0';
+        const maxRetransmits = f[6] ? +f[6] : null, maxPacketLifeTime = f[7] ? +f[7] : null;
+        const label = new TextDecoder().decode(bytesFromHex(f[8] || ''));
+        const protocol = new TextDecoder().decode(bytesFromHex(f[9] || ''));
+        const dc = new RTCDataChannel(label, { ordered, maxRetransmits, maxPacketLifeTime, protocol, id: streamId }, pc, dcId);
+        dc.readyState = 'open';
+        pc._dcs.set(dcId, dc);
+        pc.dispatchEvent(new RTCDataChannelEvent('datachannel', { channel: dc }));
+        break;
+      }
+      case 'dc-msg': {
+        const dc = pc._dcs.get(+f[3]);
+        if (dc && dc.readyState === 'open') {
+          const raw = bytesFromHex(f[5] || '');
+          const data = f[4] === '1' ? raw.buffer : new TextDecoder().decode(raw);
+          dc.dispatchEvent(new MessageEvent('message', { data }));
+        }
+        break;
+      }
+      case 'dc-close': {
+        const dc = pc._dcs.get(+f[3]);
+        if (dc && dc.readyState !== 'closed') { dc.readyState = 'closed'; dc.dispatchEvent(new Event('close')); }
+        break;
+      }
     }
   }
   // ---- Web Audio ----
@@ -6797,6 +6870,15 @@
           return 1;
         }
         return 0;
+      }
+      case 'autofill': {
+        if (ISOLATED) return 0;
+        const el = wrap(f[1]);
+        if (!el || el.nodeType !== 1 || disabledControl(el)) return 0;
+        if (edit.el === el) { edit.caret = Array.from(el.value).length; edit.start = el.value; showCaret(); }
+        fire(el, 'input', InputEvent, { inputType: 'insertReplacementText' });
+        fire(el, 'change');
+        return 1;
       }
       case 'ready': {
         document.readyState = 'interactive';

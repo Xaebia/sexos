@@ -9,21 +9,42 @@
 //! and the microphone's sound handed to the senders (VP8 and G.711 from sex-rtc); and
 //! what arrives decoded with sex-media (VP8, VP9, H.264, Opus; G.711 here) into the
 //! live pictures `rtc:ID:N` that stream elements show, and remote sound played.
-//! TURN over TCP and TLS is not wired yet (UDP TURN is).
+//! TURN over TCP, TLS and UDP are all wired through `sex-ice::Route`.
+//! Microphone capture passes through `sex_webaudio::voice_aec_jitter` (NLMS AEC + VAD +
+//! NoiseSuppressor) and remote decoded audio plays through `AdaptiveJitterBuffer` + PLC.
+use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use sex_app::net::{self, UdpSocket};
+use sex_app::net::{self, TcpStream, UdpSocket};
 use sex_app::Window;
+use sex_ice::turn::Transport;
+use sex_rtc::peer::ServerKind;
 use sex_rtc::Codec;
 use sex_web::Image;
+use sex_webaudio::voice_aec_jitter::{
+    AdaptiveJitterBuffer, AudioPacket, JitterBufferConfig, NlmsAecConfig, NlmsEchoCanceller,
+    NoiseSuppressor, NoiseSuppressorConfig, PlayoutFrame, VadConfig, VadDecision,
+    VoiceActivityDetector,
+};
 
 const MAX_W: usize = crate::media::MAX_W;
 const MAX_H: usize = crate::media::MAX_H;
+const FAR_END_MAX_SAMPLES: usize = 24_000;
 
 struct Socket { peer: u32, socket: UdpSocket, hosts: Vec<SocketAddr>, sent: u32, unsent: u32, got: u32, dropped: u32 }
+
+struct TurnStream {
+    peer: u32,
+    server: usize,
+    stream: TcpStream,
+    sent: u32,
+    unsent: u32,
+    got: u32,
+}
 
 enum Decoder { Media(sex_media::frames::FrameDecoder), Ulaw, Alaw, None }
 
@@ -31,14 +52,83 @@ struct Remote {
     key: String,
     codec: Codec,
     decoder: Decoder,
+    jitter: Option<AdaptiveJitterBuffer>,
+    jitter_next_ms: u64,
     pixels: Vec<u32>,
     pub frames: u32,
     errors: u32,
 }
 
+pub struct VoiceDsp {
+    pub aec_enabled: bool,
+    pub aec: NlmsEchoCanceller,
+    pub vad: VoiceActivityDetector,
+    pub ns: NoiseSuppressor,
+    pub far_end_ref: Vec<f32>,
+    pub last_vad: VadDecision,
+}
+
+impl VoiceDsp {
+    pub fn new() -> Self {
+        Self {
+            aec_enabled: true,
+            aec: NlmsEchoCanceller::with_config(NlmsAecConfig::default()),
+            vad: VoiceActivityDetector::new(VadConfig::default()),
+            ns: NoiseSuppressor::new(NoiseSuppressorConfig::default()),
+            far_end_ref: Vec::new(),
+            last_vad: VadDecision::Silence,
+        }
+    }
+
+    pub fn push_far_end(&mut self, stereo: &[[i16; 2]]) {
+        for &[l, r] in stereo {
+            let s = ((l as f32) + (r as f32)) * 0.5 / 32768.0;
+            self.far_end_ref.push(s);
+        }
+        if self.far_end_ref.len() > FAR_END_MAX_SAMPLES {
+            let excess = self.far_end_ref.len() - FAR_END_MAX_SAMPLES;
+            self.far_end_ref.drain(..excess);
+        }
+    }
+
+    pub fn process_mic(&mut self, mic: &[[i16; 2]], out: &mut Vec<[i16; 2]>) {
+        out.clear();
+        if mic.is_empty() {
+            return;
+        }
+        if !self.aec_enabled {
+            out.extend_from_slice(mic);
+            return;
+        }
+        let n = mic.len();
+        let mut near = Vec::with_capacity(n);
+        for &[l, r] in mic {
+            near.push(((l as f32) + (r as f32)) * 0.5 / 32768.0);
+        }
+        let take = n.min(self.far_end_ref.len());
+        let mut far = vec![0.0f32; n];
+        if take > 0 {
+            far[..take].copy_from_slice(&self.far_end_ref[..take]);
+            self.far_end_ref.drain(..take);
+        }
+        let mut cleaned = vec![0.0f32; n];
+        self.aec.process_frame(&far, &near, &mut cleaned);
+        let vad = self.vad.process_frame(&cleaned);
+        self.last_vad = vad;
+        self.ns.process_frame_with_vad(&mut cleaned, vad);
+        out.reserve(n);
+        for s in cleaned {
+            let q = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+            out.push([q, q]);
+        }
+    }
+}
+
 pub struct Rtc {
     pub shared: Rc<RefCell<sex_rtc::Rtc>>,
+    pub dsp: Rc<RefCell<VoiceDsp>>,
     sockets: Vec<Socket>,
+    turn_streams: Vec<TurnStream>,
     remotes: Vec<Remote>,
     /// The newest picture of each remote video track: (source, picture, seq).
     pub pictures: Vec<(String, Rc<Image>, u32)>,
@@ -48,6 +138,7 @@ pub struct Rtc {
     /// Remote sound sources a shown, unmuted element plays.
     pub audible: Vec<String>,
     buf: Vec<u8>,
+    mic_buf: Vec<[i16; 2]>,
     logged: u64,
 }
 
@@ -80,14 +171,39 @@ fn seed() -> [u8; 32] {
 
 impl Rtc {
     pub fn new() -> Rtc {
-        Rtc { shared: Rc::new(RefCell::new(sex_rtc::Rtc::new(seed()))), sockets: Vec::new(), remotes: Vec::new(), pictures: Vec::new(),
-            sound_out: Vec::new(), speaker: None, audible: Vec::new(), buf: alloc::vec![0; 2048], logged: 0 }
+        Rtc {
+            shared: Rc::new(RefCell::new(sex_rtc::Rtc::new(seed()))),
+            dsp: Rc::new(RefCell::new(VoiceDsp::new())),
+            sockets: Vec::new(),
+            turn_streams: Vec::new(),
+            remotes: Vec::new(),
+            pictures: Vec::new(),
+            sound_out: Vec::new(),
+            speaker: None,
+            audible: Vec::new(),
+            buf: alloc::vec![0; 2048],
+            mic_buf: Vec::new(),
+            logged: 0,
+        }
     }
 
     /// What a page's Document calls for op::RTC.
     pub fn hook(&self) -> Rc<dyn Fn(u64, &[&str]) -> Option<String>> {
         let shared = self.shared.clone();
+        let dsp = self.dsp.clone();
         Rc::new(move |owner, args: &[&str]| {
+            if args.first().copied() == Some("aec") {
+                let mut d = dsp.borrow_mut();
+                if let Some(v) = args.get(1).copied() {
+                    if v == "1" || v == "true" { d.aec_enabled = true; }
+                    else if v == "0" || v == "false" { d.aec_enabled = false; }
+                }
+                let speech = matches!(d.last_vad, VadDecision::Speech);
+                return Some(format!(
+                    "{{\"enabled\":{},\"erleDb\":{:.2},\"doubleTalk\":{},\"speech\":{},\"noiseFloor\":{:.5}}}",
+                    d.aec_enabled, d.aec.erle_db(), d.aec.is_double_talk(), speech, d.ns.noise_floor_rms()
+                ));
+            }
             let mut r = shared.borrow_mut();
             r.now = sex_pdx::get_ticks();
             let out = r.call(owner, args);
@@ -140,10 +256,42 @@ impl Rtc {
             resolved.push(got.map(|ip| SocketAddr::new(ip, s.port)));
         }
         sex_pdx::serial_record!("[web.rtc.socket] peer={} ok=1 port={} hosts={} servers={}/{}", id, port, hosts.len(), resolved.iter().filter(|r| r.is_some()).count(), servers.len());
-        let mut r = self.shared.borrow_mut();
-        r.now = sex_pdx::get_ticks();
-        r.start_transport(id, &hosts, &resolved);
-        drop(r);
+        let turn_indices = {
+            let mut r = self.shared.borrow_mut();
+            r.now = sex_pdx::get_ticks();
+            r.start_transport(id, &hosts, &resolved)
+        };
+        let mut turn_cursor = 0usize;
+        for (si, srv) in servers.iter().enumerate() {
+            let Some(addr) = resolved.get(si).copied().flatten() else { continue };
+            let ServerKind::Turn(tr) = srv.kind else { continue };
+            let Some(&agent_turn_idx) = turn_indices.get(turn_cursor) else { break };
+            turn_cursor += 1;
+            if matches!(tr, Transport::Tcp | Transport::Tls) {
+                match TcpStream::connect_to(window, &to_app(addr.ip()), addr.port()) {
+                    Ok(mut stream) => {
+                        let tls_ok = if tr == Transport::Tls {
+                            stream.start_tls(window, srv.host.as_bytes(), false)
+                        } else {
+                            Ok(())
+                        };
+                        match tls_ok {
+                            Ok(()) => {
+                                sex_pdx::serial_record!("[web.rtc.turn_stream] peer={} server={} transport={:?} addr={} ok=1", id, agent_turn_idx, tr, addr);
+                                self.turn_streams.push(TurnStream { peer: id, server: agent_turn_idx, stream, sent: 0, unsent: 0, got: 0 });
+                            }
+                            Err(e) => {
+                                sex_pdx::serial_record!("[web.rtc.turn_stream] peer={} server={} tls=fail error={:?}", id, agent_turn_idx, e);
+                                stream.close(window);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        sex_pdx::serial_record!("[web.rtc.turn_stream] peer={} server={} connect=fail error={:?}", id, agent_turn_idx, e);
+                    }
+                }
+            }
+        }
         self.sockets.push(Socket { peer: id, socket, hosts, sent: 0, unsent: 0, got: 0, dropped: 0 });
     }
 
@@ -173,22 +321,48 @@ impl Rtc {
                 r.receive(id, local, from, &self.buf[..n]);
             }
         }
+        // TURN TCP/TLS streams in.
+        for k in 0..self.turn_streams.len() {
+            for _ in 0..64 {
+                let ts = &mut self.turn_streams[k];
+                let n = match ts.stream.read(window, &mut self.buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                ts.got += 1;
+                let (peer, server) = (ts.peer, ts.server);
+                let mut r = self.shared.borrow_mut();
+                r.now = sex_pdx::get_ticks();
+                r.receive_stream(peer, server, &self.buf[..n]);
+            }
+        }
+        if !mic.is_empty() {
+            let mut dsp = self.dsp.borrow_mut();
+            let mut mic_buf = core::mem::take(&mut self.mic_buf);
+            dsp.process_mic(mic, &mut mic_buf);
+            self.mic_buf = mic_buf;
+        } else {
+            self.mic_buf.clear();
+        }
         {
             let mut r = self.shared.borrow_mut();
             r.now = sex_pdx::get_ticks();
             r.handle_timeout();
             if let Some(pic) = camera { r.send_picture("camera", &pic.pixels, pic.width, pic.height); }
             if let Some(pic) = screen { r.send_picture("screen", &pic.pixels, pic.width, pic.height); }
-            if !mic.is_empty() { r.send_sound("mic", mic); }
+            if !self.mic_buf.is_empty() { r.send_sound("mic", &self.mic_buf); }
         }
         self.flush(window);
-        self.receive_frames();
+        self.receive_frames(now);
+        self.drain_audio_jitter(now);
         self.play();
         // Closed peers with nothing left to send let their sockets go.
         let gone = self.shared.borrow_mut().take_closed();
         for id in gone {
             self.shared.borrow_mut().remove(id);
             while let Some(i) = self.sockets.iter().position(|s| s.peer == id) { let s = self.sockets.swap_remove(i); s.socket.close(window); }
+            while let Some(i) = self.turn_streams.iter().position(|s| s.peer == id) { let s = self.turn_streams.swap_remove(i); s.stream.close(window); }
             let prefix = alloc::format!("rtc:{id}:");
             self.remotes.retain(|r| !r.key.starts_with(&prefix));
             self.pictures.retain(|p| !p.0.starts_with(&prefix));
@@ -224,18 +398,29 @@ impl Rtc {
             loop {
                 let t = self.shared.borrow_mut().peer(id).and_then(|p| p.poll_transmit());
                 let Some((route, data)) = t else { break };
-                let sex_ice::Route::Udp { to, .. } = route else { continue };
-                if let Some(s) = self.sockets.iter_mut().find(|s| s.peer == id) {
-                    match s.socket.send_to(window, &data, &to_app(to.ip()), to.port()) {
-                        Ok(true) => s.sent += 1,
-                        r => { s.unsent += 1; if s.unsent <= 4 { sex_pdx::serial_record!("[web.rtc.unsent] peer={} to={} bytes={} result={:?}", id, to, data.len(), r); } }
+                match route {
+                    sex_ice::Route::Udp { to, .. } => {
+                        if let Some(s) = self.sockets.iter_mut().find(|s| s.peer == id) {
+                            match s.socket.send_to(window, &data, &to_app(to.ip()), to.port()) {
+                                Ok(true) => s.sent += 1,
+                                r => { s.unsent += 1; if s.unsent <= 4 { sex_pdx::serial_record!("[web.rtc.unsent] peer={} to={} bytes={} result={:?}", id, to, data.len(), r); } }
+                            }
+                        }
+                    }
+                    sex_ice::Route::Stream { server } => {
+                        if let Some(ts) = self.turn_streams.iter_mut().find(|s| s.peer == id && s.server == server) {
+                            match ts.stream.write_all(window, &data) {
+                                Ok(()) => ts.sent += 1,
+                                Err(e) => { ts.unsent += 1; if ts.unsent <= 4 { sex_pdx::serial_record!("[web.rtc.turn_unsent] peer={} server={} bytes={} err={:?}", id, server, data.len(), e); } }
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    fn receive_frames(&mut self) {
+    fn receive_frames(&mut self, now_ms: u64) {
         loop {
             let f = self.shared.borrow_mut().poll_frame();
             let Some((_, key, f)) = f else { break };
@@ -254,7 +439,8 @@ impl Rtc {
                             }
                         }
                     };
-                    self.remotes.push(Remote { key: key.clone(), codec: f.codec, decoder, pixels: Vec::new(), frames: 0, errors: 0 });
+                    let jitter = f.codec.is_audio().then(|| AdaptiveJitterBuffer::new(JitterBufferConfig::default()));
+                    self.remotes.push(Remote { key: key.clone(), codec: f.codec, decoder, jitter, jitter_next_ms: now_ms, pixels: Vec::new(), frames: 0, errors: 0 });
                     self.remotes.len() - 1
                 }
             };
@@ -281,7 +467,15 @@ impl Rtc {
                 },
                 Decoder::Media(d) => {
                     let mut pcm = Vec::new();
-                    if d.sound(&f.data, &mut pcm).is_ok() && self.audible.contains(&key) { mix(&mut self.sound_out, &pcm); }
+                    if d.sound(&f.data, &mut pcm).is_ok() && !pcm.is_empty() {
+                        r.frames += 1;
+                        if let Some(jb) = r.jitter.as_mut() {
+                            let mono: Vec<f32> = pcm.iter().map(|&[l, rw]| ((l as f32) + (rw as f32)) * 0.5 / 32768.0).collect();
+                            let _ = jb.push(AudioPacket { seq: f.seq, timestamp: f.timestamp, arrival_ms: now_ms as f64, samples: mono });
+                        } else if self.audible.contains(&key) {
+                            mix(&mut self.sound_out, &pcm);
+                        }
+                    }
                 }
                 Decoder::Ulaw | Decoder::Alaw => {
                     let u = matches!(r.decoder, Decoder::Ulaw);
@@ -291,9 +485,46 @@ impl Rtc {
                     sex_rtc::g711::upsample(&s, &mut last, &mut pcm);
                     r.frames += 1;
                     if r.frames == 1 || r.frames.is_power_of_two() && r.frames >= 64 { sex_pdx::serial_record!("[web.rtc.sound] key={} packets={}", key, r.frames); }
-                    if self.audible.contains(&key) { mix(&mut self.sound_out, &pcm); }
+                    if let Some(jb) = r.jitter.as_mut() {
+                        let mono: Vec<f32> = pcm.iter().map(|&[l, rw]| ((l as f32) + (rw as f32)) * 0.5 / 32768.0).collect();
+                        let _ = jb.push(AudioPacket { seq: f.seq, timestamp: f.timestamp, arrival_ms: now_ms as f64, samples: mono });
+                    } else if self.audible.contains(&key) {
+                        mix(&mut self.sound_out, &pcm);
+                    }
                 }
                 Decoder::None => {}
+            }
+        }
+    }
+
+    /// Drains 20 ms playout frames (or PLC) from each audible audio track's AdaptiveJitterBuffer.
+    fn drain_audio_jitter(&mut self, now_ms: u64) {
+        for r in &mut self.remotes {
+            let Some(jb) = r.jitter.as_mut() else { continue };
+            while now_ms >= r.jitter_next_ms {
+                if jb.buffered_packets() == 0 && !self.audible.contains(&r.key) {
+                    r.jitter_next_ms = now_ms + 20;
+                    break;
+                }
+                let frame = jb.pop_frame();
+                r.jitter_next_ms = r.jitter_next_ms.saturating_add(20);
+                if now_ms.saturating_sub(r.jitter_next_ms) > 200 {
+                    r.jitter_next_ms = now_ms + 20;
+                }
+                match frame {
+                    PlayoutFrame::Audio(s) | PlayoutFrame::PlcConcealed(s) => {
+                        if self.audible.contains(&r.key) {
+                            let stereo: Vec<[i16; 2]> = s.iter().map(|&v| { let q = (v.clamp(-1.0, 1.0) * 32767.0) as i16; [q, q] }).collect();
+                            mix(&mut self.sound_out, &stereo);
+                        }
+                    }
+                    PlayoutFrame::Silence(_) => {
+                        if jb.buffered_packets() == 0 {
+                            r.jitter_next_ms = now_ms + 20;
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
@@ -305,7 +536,10 @@ impl Rtc {
         let out = core::mem::take(&mut self.sound_out);
         if let Some(s) = self.speaker.as_mut() {
             let room = s.room().min(out.len());
-            s.write(&out[..room]);
+            if room > 0 {
+                self.dsp.borrow_mut().push_far_end(&out[..room]);
+                s.write(&out[..room]);
+            }
             s.kick();
         }
     }

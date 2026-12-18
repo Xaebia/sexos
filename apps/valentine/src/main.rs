@@ -28,6 +28,8 @@ mod program {
     use sex_app::files::{self, direct, Pick};
     use sex_app::{launch, net, Window};
     use sex_mail::compose::{self, Mail};
+    use sex_mail::contacts::ContactCache;
+    use sex_mail::oauth::{self, PkceSession};
     use sex_mail::outbox::{self, Outbox};
     use sex_mail::store::{self, flag, Account, Mailstore, Role, SignIn};
     use sex_mail::sync::{self, Bodies};
@@ -39,10 +41,13 @@ mod program {
     const ROOT: &str = "/data/valentine";
     const STORE: &str = "store.txt";
     const OUTBOX: &str = "outbox.txt";
+    const CONTACTS: &str = "contacts.txt";
     /// Messages fetched per folder per round; the rest come in later rounds.
     const ROUND: usize = 40;
-    /// Mail is checked this often while Valentine is open (ms).
+    /// Mail is checked this often when IDLE is unavailable (ms).
     const CHECK_MS: u64 = 5 * 60_000;
+    /// Renew IMAP IDLE every 20 minutes per RFC 2177 (servers drop at 29 minutes).
+    const IDLE_RENEW_MS: u64 = 20 * 60_000;
     const ATTACH_MAX: u64 = 25 << 20;
 
     #[panic_handler]
@@ -113,10 +118,8 @@ mod program {
         fn remove_dir(&mut self, dir: &str) { remove_tree(dir); }
     }
 
-    /// A TLS connection to a mail server. The window routes the network service's
-    /// answers; it outlives every connection (the program owns it until it exits,
-    /// and only this task uses it).
-    struct NetConn { s: Option<net::TcpStream>, w: *mut Window, entry: String }
+    /// A TLS connection (or plaintext awaiting STARTTLS) to a mail server.
+    struct NetConn { s: Option<net::TcpStream>, w: *mut Window, entry: String, host: String }
     fn io(e: net::Error) -> sex_mail::Error { sex_mail::Error::Refused(String::from_utf8_lossy(net::message(e)).into_owned()) }
     impl NetConn {
         /// The stream and the window, apart.
@@ -130,6 +133,22 @@ mod program {
     impl Conn for NetConn {
         fn write_all(&mut self, data: &[u8]) -> sex_mail::Result<()> { let (s, w) = self.parts()?; s.write_all(w, data).map_err(io) }
         fn read(&mut self, buf: &mut [u8]) -> sex_mail::Result<usize> { let (s, w) = self.parts()?; s.read_within(w, buf, 60_000).map_err(io) }
+        fn read_nonblocking(&mut self, buf: &mut [u8]) -> sex_mail::Result<Option<usize>> {
+            let (s, w) = self.parts()?;
+            let n = s.read(w, buf).map_err(io)?;
+            if n > 0 {
+                return Ok(Some(n));
+            }
+            if s.is_closed(w).map_err(io)? {
+                return Ok(Some(0));
+            }
+            Ok(None)
+        }
+        fn start_tls(&mut self) -> sex_mail::Result<()> {
+            let host = self.host.clone();
+            let (s, w) = self.parts()?;
+            s.start_tls(w, host.as_bytes(), false).map_err(io)
+        }
         fn write_secret(&mut self, data: &[u8]) -> sex_mail::Result<()> {
             let entry = self.entry.clone();
             let (s, w) = self.parts()?;
@@ -143,11 +162,13 @@ mod program {
         }
     }
 
-    fn open(window: *mut Window, host: &str, port: u16, entry: &str) -> sex_mail::Result<NetConn> {
+    fn open(window: *mut Window, host: &str, port: u16, entry: &str, implicit_tls: bool) -> sex_mail::Result<NetConn> {
         let w = unsafe { &mut *window };
         let mut s = net::TcpStream::connect(w, host.as_bytes(), port).map_err(io)?;
-        s.start_tls(w, host.as_bytes(), false).map_err(io)?;
-        Ok(NetConn { s: Some(s), w: window, entry: entry.into() })
+        if implicit_tls {
+            s.start_tls(w, host.as_bytes(), false).map_err(io)?;
+        }
+        Ok(NetConn { s: Some(s), w: window, entry: entry.into(), host: host.into() })
     }
     fn auth(a: &Account) -> Auth<'_> {
         Auth::Keychain { mech: if a.sign_in == SignIn::OAuth { Mech::XOAuth2 } else { Mech::Plain }, user: &a.user, entry: &a.entry }
@@ -156,7 +177,44 @@ mod program {
         match e { sex_mail::Error::Io => "The connection closed".into(), sex_mail::Error::Protocol(p) => format!("The server answered oddly ({p})"), sex_mail::Error::Refused(r) => r.clone() }
     }
 
-    struct Program { app: App, v: Valentine, imap: Vec<(String, imap::Client<NetConn>)>, sent_counter: u64, next_check: u64 }
+    struct IdleSession {
+        account: String,
+        folder: String,
+        tag: String,
+        started_ms: u64,
+    }
+
+    struct Program {
+        app: App,
+        v: Valentine,
+        imap: Vec<(String, imap::Client<NetConn>)>,
+        idle: Option<IdleSession>,
+        oauth: Option<(String, PkceSession)>,
+        sent_counter: u64,
+        next_check: u64,
+    }
+
+    fn entropy48() -> [u8; 48] {
+        let mut out = [0u8; 48];
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let rdrand = core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0;
+            for (i, chunk) in out.chunks_mut(8).enumerate() {
+                let mut v = core::arch::x86_64::_rdtsc()
+                    .rotate_left((i as u32) * 11)
+                    ^ sex_pdx::get_ticks().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                if rdrand {
+                    let mut r = 0u64;
+                    for _ in 0..10 {
+                        if core::arch::x86_64::_rdrand64_step(&mut r) == 1 { break; }
+                    }
+                    v ^= r;
+                }
+                chunk.copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        out
+    }
 
     fn civil() -> i64 { (sex_pdx::civil_time_ms().unwrap_or(0) / 1000) as i64 }
 
@@ -166,18 +224,105 @@ mod program {
         fn save(&mut self) {
             if let Err(e) = write_all(STORE, self.v.store.to_text().as_bytes()) { sex_pdx::serial_record!("[valentine.save.failed] {}", e); }
             if let Err(e) = write_all(OUTBOX, self.v.outbox.to_text().as_bytes()) { sex_pdx::serial_record!("[valentine.save.failed] {}", e); }
+            if let Err(e) = write_all(CONTACTS, self.v.contacts.to_text().as_bytes()) { sex_pdx::serial_record!("[valentine.save.failed] {}", e); }
+        }
+
+        fn end_idle(&mut self, account: Option<&str>) {
+            let matches = match (&self.idle, account) {
+                (Some(s), Some(a)) => s.account == a,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if !matches { return; }
+            if let Some(sess) = self.idle.take() {
+                if let Some((_, c)) = self.imap.iter_mut().find(|(a, _)| a == &sess.account) {
+                    if c.idle_done(&sess.tag).is_err() {
+                        self.drop_imap(&sess.account);
+                    }
+                }
+            }
+        }
+
+        fn start_idle(&mut self) {
+            if self.idle.is_some() { return; }
+            let Some(acc) = self.v.store.accounts.first().cloned() else { return };
+            let inbox = self.v.store.folder_with(&acc.id, Role::Inbox).map(|f| f.name.clone()).unwrap_or_else(|| "INBOX".into());
+            let Ok(c) = self.imap(&acc) else { return };
+            if !c.has("IDLE") { return; }
+            if c.select(&inbox).is_err() { self.drop_imap(&acc.id); return; }
+            match c.idle_start() {
+                Ok(tag) => {
+                    sex_pdx::serial_record!("[valentine.idle.start] account={} folder={}", acc.id, inbox);
+                    self.idle = Some(IdleSession { account: acc.id, folder: inbox, tag, started_ms: sex_pdx::get_ticks() });
+                }
+                Err(_) => self.drop_imap(&acc.id),
+            }
+        }
+
+        fn poll_idle(&mut self) {
+            let Some(sess) = self.idle.as_ref() else { return };
+            let account = sess.account.clone();
+            let folder = sess.folder.clone();
+            let started = sess.started_ms;
+            let now = sex_pdx::get_ticks();
+            let poll_res = {
+                let Some((_, c)) = self.imap.iter_mut().find(|(a, _)| *a == account) else {
+                    self.idle = None;
+                    return;
+                };
+                c.idle_poll()
+            };
+            match poll_res {
+                Ok(Some(ev)) => {
+                    sex_pdx::serial_record!("[valentine.idle.event] account={} folder={} event={:?}", account, folder, ev);
+                    self.end_idle(Some(&account));
+                    let mut fresh = Vec::new();
+                    match self.sync_account(&account, &mut fresh) {
+                        Ok(more) => {
+                            self.save();
+                            self.v.changed(&mut self.app.ui);
+                            if !fresh.is_empty() {
+                                let body = if fresh.len() == 1 { fresh[0].clone() } else { format!("{} and {} more", fresh[0], fresh.len() - 1) };
+                                let _ = sex_pdx::notify::post(b"New mail", body.as_bytes(), 1);
+                            }
+                            if more { self.next_check = sex_pdx::get_ticks() + 2_000; }
+                        }
+                        Err(e) => {
+                            sex_pdx::serial_record!("[valentine.sync.failed] account={} why={}", account, why(&e));
+                            self.drop_imap(&account);
+                        }
+                    }
+                    self.start_idle();
+                }
+                Ok(None) => {
+                    if now.saturating_sub(started) >= IDLE_RENEW_MS {
+                        self.end_idle(Some(&account));
+                        self.start_idle();
+                    }
+                }
+                Err(_) => {
+                    self.idle = None;
+                    self.drop_imap(&account);
+                }
+            }
         }
 
         /// The account's IMAP connection, signed in; kept for the next action.
         fn imap(&mut self, a: &Account) -> sex_mail::Result<&mut imap::Client<NetConn>> {
             let account = a.id.as_str();
+            self.end_idle(Some(account));
             if let Some(i) = self.imap.iter().position(|(x, _)| x == account) {
                 // A connection idle for a while may be gone: NOOP tells.
                 if self.imap[i].1.noop().is_ok() { return Ok(&mut self.imap[i].1); }
                 self.imap.remove(i);
             }
-            let conn = open(self.win(), &a.imap_host, a.imap_port, &a.entry)?;
-            let mut c = imap::Client::connect(conn)?;
+            let starttls = a.imap_port == 143;
+            let conn = open(self.win(), &a.imap_host, a.imap_port, &a.entry, !starttls)?;
+            let mut c = if starttls {
+                imap::Client::connect_starttls(conn)?
+            } else {
+                imap::Client::connect(conn)?
+            };
             if !c.authenticated {
                 c.authenticate(&auth(a)).map_err(|e| match e { sex_mail::Error::Refused(r) if r.contains("keychain") || r.contains("Keychain") => sex_mail::Error::Refused("The keychain has no password for this account that Valentine may use. Add it in Settings > Keychain.".into()), e => e })?;
             }
@@ -186,7 +331,12 @@ mod program {
             Ok(&mut self.imap.last_mut().unwrap().1)
         }
 
-        fn drop_imap(&mut self, account: &str) { self.imap.retain(|(a, _)| a != account); }
+        fn drop_imap(&mut self, account: &str) {
+            if self.idle.as_ref().is_some_and(|s| s.account == account) {
+                self.idle = None;
+            }
+            self.imap.retain(|(a, _)| a != account);
+        }
 
         fn busy(&mut self, text: &str) {
             self.v.note = text.into();
@@ -221,6 +371,7 @@ mod program {
                 let _ = sex_pdx::notify::post(b"New mail", body.as_bytes(), 1);
             }
             self.send_outbox();
+            self.start_idle();
             more
         }
 
@@ -284,8 +435,13 @@ mod program {
         }
 
         fn submit(&mut self, a: &Account, from: &str, rcpt: &[String], raw: &[u8]) -> sex_mail::Result<()> {
-            let conn = open(self.win(), &a.smtp_host, a.smtp_port, &a.entry)?;
-            let mut c = smtp::Client::connect(conn, "valentine.sexos")?;
+            let starttls = a.smtp_port == 587;
+            let conn = open(self.win(), &a.smtp_host, a.smtp_port, &a.entry, !starttls)?;
+            let mut c = if starttls {
+                smtp::Client::connect_starttls(conn, "valentine.sexos")?
+            } else {
+                smtp::Client::connect(conn, "valentine.sexos")?
+            };
             c.authenticate(&auth(a))?;
             let to: Vec<&str> = rcpt.iter().map(String::as_str).collect();
             c.send(from, &to, raw)?;
@@ -381,6 +537,11 @@ mod program {
                     let args = format!("keychain\t{}\t{}\tvalentine", a.entry, a.hosts());
                     if launch::run(b"tatami", args.as_bytes(), false, 0).is_err() { self.v.say(&mut self.app.ui, "Open Settings > Users & Accounts > Keychain to add the password"); }
                 }
+                Do::OAuthStart(a) => self.oauth_start(a),
+                Do::OAuthExchange { account, pasted } => self.oauth_exchange(account, &pasted),
+                Do::CopyLink(url) => {
+                    let _ = sex_app::clipboard::copy(&mut self.app.window, &url);
+                }
                 Do::CheckKeychain => self.load_keychain(),
                 Do::Accounts => { self.save(); self.load_keychain(); self.check_mail(false); }
                 Do::SaveStore => self.save(),
@@ -421,12 +582,97 @@ mod program {
             }
         }
 
+        fn oauth_start(&mut self, a: Account) {
+            let provider = oauth::provider_for_email(&a.email).unwrap_or(&oauth::MICROSOFT_OAUTH);
+            let sess = PkceSession::start(provider, &a.email, "http://127.0.0.1:48123/callback", None, entropy48());
+            let auth_url = sess.authorization_url();
+            let _ = sex_app::clipboard::copy(&mut self.app.window, &auth_url);
+            let _ = launch::run(b"kaleidoscope", auth_url.as_bytes(), false, 0);
+            self.oauth = Some((a.id.clone(), sess));
+            self.v.show_oauth_prompt(&mut self.app.ui, &auth_url);
+        }
+
+        fn oauth_exchange(&mut self, a: Account, pasted: &str) {
+            let Some((_, sess)) = self.oauth.as_ref() else {
+                self.v.finish_oauth_prompt(&mut self.app.ui, false, "Start OAuth2 sign-in first.");
+                return;
+            };
+            let code = match sess.extract_code(pasted) {
+                Ok(c) => c,
+                Err(oauth::OAuthError::StateMismatch) => {
+                    self.v.finish_oauth_prompt(&mut self.app.ui, false, "OAuth2 state mismatch — please try again.");
+                    return;
+                }
+                Err(oauth::OAuthError::ProviderError { error, .. }) => {
+                    self.v.finish_oauth_prompt(&mut self.app.ui, false, &format!("OAuth2 refused: {error}"));
+                    return;
+                }
+                Err(_) => {
+                    self.v.finish_oauth_prompt(&mut self.app.ui, false, "Paste the full callback URL or authorization code.");
+                    return;
+                }
+            };
+            let body = sess.token_exchange_body(&code);
+            let token_url = sess.token_url.clone();
+            let reply = self.https_post_form(&token_url, &body);
+            match reply.and_then(|raw| oauth::parse_token_response(&raw).map_err(|e| format!("{e:?}"))) {
+                Ok(tok) => {
+                    match sex_app::keychain::add(&a.entry, "token", &a.hosts(), "valentine", "oauth2", &tok.access_token) {
+                        Ok(()) => {
+                            if let Some(acc) = self.v.store.accounts.iter_mut().find(|acc| acc.id == a.id) {
+                                acc.sign_in = SignIn::OAuth;
+                            }
+                            self.oauth = None;
+                            self.load_keychain();
+                            self.v.finish_oauth_prompt(&mut self.app.ui, true, "OAuth2 token stored in Leeloo keychain");
+                        }
+                        Err(_) => self.v.finish_oauth_prompt(&mut self.app.ui, false, "Could not save token to Leeloo keychain."),
+                    }
+                }
+                Err(e) => self.v.finish_oauth_prompt(&mut self.app.ui, false, &format!("Token exchange failed: {e}")),
+            }
+        }
+
+        fn https_post_form(&mut self, url: &str, form_body: &str) -> Result<Vec<u8>, String> {
+            let rest = url.strip_prefix("https://").ok_or_else(|| String::from("HTTPS required"))?;
+            let (host_port, path) = rest.split_once('/').unwrap_or((rest, ""));
+            let (host, port) = match host_port.split_once(':') {
+                Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
+                None => (host_port, 443),
+            };
+            let w = unsafe { &mut *self.win() };
+            let mut stream = net::TcpStream::connect(w, host.as_bytes(), port).map_err(|e| why(&io(e)))?;
+            stream.start_tls(w, host.as_bytes(), false).map_err(|e| why(&io(e)))?;
+            let req = format!(
+                "POST /{path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                form_body.len(),
+                form_body
+            );
+            stream.write_all(w, req.as_bytes()).map_err(|e| why(&io(e)))?;
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stream.read_within(w, &mut buf, 15_000) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if raw.len() > 256 * 1024 { break; }
+                    }
+                    Err(_) => break,
+                }
+            }
+            stream.close(w);
+            let body_start = raw.windows(4).position(|x| x == b"\r\n\r\n").map(|i| i + 4).unwrap_or(0);
+            Ok(raw[body_start..].to_vec())
+        }
+
         fn load_keychain(&mut self) {
             let names = sex_app::keychain::list().map(|l| l.into_iter().map(|i| i.name).collect()).unwrap_or_default();
             self.v.set_keychain(&mut self.app.ui, names);
         }
 
         fn close(&mut self) -> ! {
+            self.end_idle(None);
             self.save();
             self.imap.clear();
             sex_pdx::serial_record!("[valentine.closed]");
@@ -441,9 +687,12 @@ mod program {
         let _ = direct::mkdir(&at("outbox"));
         let store = read_all(STORE, 64 << 20).map(|b| Mailstore::parse(&String::from_utf8_lossy(&b))).unwrap_or_default();
         let outbox = read_all(OUTBOX, 4 << 20).map(|b| Outbox::parse(&String::from_utf8_lossy(&b))).unwrap_or_default();
+        let mut contacts = read_all(CONTACTS, 4 << 20).map(|b| ContactCache::parse(&String::from_utf8_lossy(&b))).unwrap_or_default();
+        contacts.ingest_store(&store);
         let mut v = Valentine::build(&mut app.ui, store, outbox);
+        v.contacts = contacts;
         v.now = civil();
-        let mut p = Program { app, v, imap: Vec::new(), sent_counter: 0, next_check: 0 };
+        let mut p = Program { app, v, imap: Vec::new(), idle: None, oauth: None, sent_counter: 0, next_check: 0 };
         p.v.refresh(&mut p.app.ui);
         p.load_keychain();
         p.app.present();
@@ -452,7 +701,8 @@ mod program {
         loop {
             let now = sex_pdx::get_ticks();
             let due = p.v.outbox.next_due().map_or(p.next_check, |d| d.min(p.next_check));
-            let out = if p.v.store.accounts.is_empty() { p.app.next() } else { p.app.next_within(due.saturating_sub(now).clamp(1, CHECK_MS)) };
+            let wait = if p.idle.is_some() { due.saturating_sub(now).clamp(1, 100) } else { due.saturating_sub(now).clamp(1, CHECK_MS) };
+            let out = if p.v.store.accounts.is_empty() { p.app.next() } else { p.app.next_within(wait) };
             for r in out {
                 if r == Response::Close { p.close(); }
                 if let Response::Copy(t) = &r { let _ = sex_app::clipboard::copy(&mut p.app.window, t); }
@@ -460,6 +710,9 @@ mod program {
                 for d in ds { p.act(d); }
             }
             p.v.now = civil();
+            if p.idle.is_some() {
+                p.poll_idle();
+            }
             let now = sex_pdx::get_ticks();
             if !p.v.store.accounts.is_empty() && now >= p.next_check {
                 let more = p.check_mail(true);

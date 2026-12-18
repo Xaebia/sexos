@@ -17,7 +17,8 @@ fn call(r: &mut Rtc, args: &[&str]) -> serde_json::Value {
 }
 
 /// Delivers datagrams between the peers' sockets, and trickles candidates both ways.
-fn run(r: &mut Rtc, socks: &[(u32, SocketAddr)], ms: u64) {
+fn run(r: &mut Rtc, socks: &[(u32, SocketAddr)], ms: u64) -> Vec<(u64, String)> {
+    let mut kept = Vec::new();
     for _ in 0..ms {
         r.now += 1;
         r.handle_timeout();
@@ -32,12 +33,14 @@ fn run(r: &mut Rtc, socks: &[(u32, SocketAddr)], ms: u64) {
             if !moved { break; }
         }
         r.collect();
-        for (_, ev) in std::mem::take(&mut r.events) {
+        for (owner, ev) in std::mem::take(&mut r.events) {
             let f: Vec<&str> = ev.split('\t').collect();
             if f[2] == "candidate" {
                 let id: u32 = f[1].parse().unwrap();
                 let other = socks.iter().find(|s| s.0 != id).unwrap().0.to_string();
                 r.call(OWNER, &["candidate", &other, f[4], f[3]]).unwrap();
+            } else {
+                kept.push((owner, ev));
             }
         }
         for id in r.wants_transport() {
@@ -45,6 +48,7 @@ fn run(r: &mut Rtc, socks: &[(u32, SocketAddr)], ms: u64) {
             r.start_transport(id, &[addr], &[]);
         }
     }
+    kept
 }
 
 #[test]
@@ -76,8 +80,8 @@ fn two_peers_call_each_other() {
     assert_eq!(st["state"]["sig"], "stable");
     assert_eq!(st["state"]["t"][0]["cur"], "sendonly");
     assert_eq!(st["state"]["t"][1]["cur"], "sendrecv");
-    // The audio sender uses PCMU (Kaleidoscope encodes G.711), listed first.
-    assert_eq!(st["state"]["t"][0]["codecs"][0]["mimeType"], "audio/PCMU");
+    // The audio sender prefers Opus (now natively encoded by sex-rtc), listed first.
+    assert_eq!(st["state"]["t"][0]["codecs"][0]["mimeType"], "audio/opus");
     assert_eq!(st["tracks"].as_array().unwrap().len(), 1);
 
     let socks = [(a, "10.0.2.15:40001".parse().unwrap()), (b, "10.0.2.15:40002".parse().unwrap())];
@@ -109,6 +113,7 @@ fn two_peers_call_each_other() {
             assert_eq!(owner, OWNER);
             match f.codec {
                 sex_rtc::Codec::Vp8 => { got += 1; keys += f.keyframe as usize; if key == format!("rtc:{b}:1") { last_pic = f.data.clone(); } r.decoded(&key, 320, 240); }
+                sex_rtc::Codec::Opus => { audio += 1; assert_eq!(key, format!("rtc:{b}:0")); assert_eq!(f.data[0], 0xF8); }
                 sex_rtc::Codec::Pcmu => { audio += 1; assert_eq!(key, format!("rtc:{b}:0")); assert_eq!(f.data.len(), 160); }
                 c => panic!("{c:?}"),
             }
@@ -137,4 +142,34 @@ fn two_peers_call_each_other() {
     assert!(bout["pliCount"].as_u64().unwrap() >= 1, "{bout}");
     call(&mut r, &["close", &sa]);
     assert_eq!(r.peer(a).unwrap().connection, "closed");
+}
+
+#[test]
+fn loopback_datachannel_sctp_over_dtls() {
+    let mut r = Rtc::new([9u8; 32]);
+    let a = call(&mut r, &["new", "", "all"])["id"].as_u64().unwrap() as u32;
+    let b = call(&mut r, &["new", "", "all"])["id"].as_u64().unwrap() as u32;
+    let (sa, sb) = (a.to_string(), b.to_string());
+
+    let dc = call(&mut r, &["createdc", &sa, "meet-chat", "1", "", "", "json", "0", ""])["dc"].as_u64().unwrap();
+    let offer = call(&mut r, &["offer", &sa, "0"])["sdp"].as_str().unwrap().to_string();
+    assert!(offer.contains("m=application 9 UDP/DTLS/SCTP webrtc-datachannel"), "{offer}");
+    call(&mut r, &["local", &sa, "offer", ""]);
+    call(&mut r, &["remote", &sb, "offer", &offer]);
+    let answer = call(&mut r, &["answer", &sb])["sdp"].as_str().unwrap().to_string();
+    assert!(answer.contains("m=application 9 UDP/DTLS/SCTP webrtc-datachannel"), "{answer}");
+    call(&mut r, &["local", &sb, "answer", &answer]);
+    call(&mut r, &["remote", &sa, "answer", &answer]);
+
+    let socks = [(a, "10.0.2.15:40101".parse().unwrap()), (b, "10.0.2.15:40102".parse().unwrap())];
+    let evs = run(&mut r, &socks, 1500);
+    assert!(evs.iter().any(|(_, e)| e.starts_with(&format!("rtc\t{a}\tdc-open\t{dc}\t"))), "missing dc-open: {evs:?}");
+    let dc_new = evs.iter().find(|(_, e)| e.starts_with(&format!("rtc\t{b}\tdc-new\t"))).expect("missing dc-new");
+    let b_dc: u64 = dc_new.1.split('\t').nth(3).unwrap().parse().unwrap();
+
+    call(&mut r, &["dcsend", &sa, &dc.to_string(), "str", "hello from meet"]);
+    call(&mut r, &["dcsend", &sb, &b_dc.to_string(), "bin", "deadbeef"]);
+    let msg_evs = run(&mut r, &socks, 200);
+    assert!(msg_evs.iter().any(|(_, e)| e == &format!("rtc\t{b}\tdc-msg\t{b_dc}\t0\t68656c6c6f2066726f6d206d656574")), "{msg_evs:?}");
+    assert!(msg_evs.iter().any(|(_, e)| e == &format!("rtc\t{a}\tdc-msg\t{dc}\t1\tdeadbeef")), "{msg_evs:?}");
 }
