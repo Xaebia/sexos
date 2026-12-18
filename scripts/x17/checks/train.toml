@@ -13,3 +13,21 @@ expect = ['source=crystal']
 send = "crashes"
 wait = 6
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+# The tether came up on its own: nobody typed `tether` or opened the Tether app.
+# A train whose x17 needs a hand to reconnect fails here (run_checks.py also waits
+# --wait-tether seconds for the link after the restart, and fails the train without it).
+[[step]]
+send = "hw shell.boot.spindle"
+wait = 6
+expect = ['open=1 program=spindle|open=0 reason=running']
+
+[[step]]
+send = "hw spindle.tether.boot"
+wait = 6
+expect = ['auto=1']
+
+[[step]]
+send = "hw shell.boot.tether"
+wait = 6
+expect = ['open=1 program=tether|open=0 reason=running']

@@ -62,4 +62,7 @@ programs = [
 # Wired and virtio networks first: no Wi-Fi, sound DSP or NVIDIA firmware.
 firmware = []
 menu_drop = ["SexOS with NVIDIA GPU"]
-budget_mib = 64
+# 64 -> 68 (2026-12-17, #1315): the boot reader Kaleidoscope runs its scripts on
+# sex-js (QuickJS) instead of its own interpreter, +4.5 MiB of boot services. One
+# build serves every edition, so it cannot leave sex-js out for Server alone.
+budget_mib = 68
