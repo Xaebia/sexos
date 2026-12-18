@@ -24,9 +24,9 @@ fn x17_r1_parts_find_their_services() {
 
 #[test]
 fn unclaimed_devices_stay_unleased() {
-    // VMD (RAID class 01:04), other makers' Wi-Fi, IDE-mode SATA, USB 2 EHCI, legacy virtio-net, bridges.
+    // VMD (RAID class 01:04), other makers' Wi-Fi, IDE-mode SATA, USB 2 EHCI, virtio-input, bridges.
     for d in [id(0x8086, 0x9a0b, 1, 4, 0), id(0x14c3, 0x0616, 2, 0x80, 0), id(0x8086, 0x2922, 1, 6, 0),
-              id(0x8086, 0x293a, 0x0c, 3, 0x20), id(0x1af4, 0x1000, 2, 0, 0), id(0x8086, 0x29c0, 6, 0, 0)] {
+              id(0x8086, 0x293a, 0x0c, 3, 0x20), id(0x1af4, 0x1052, 9, 0x80, 0), id(0x8086, 0x29c0, 6, 0, 0)] {
         assert!(claim(d).is_none(), "{:?}", d);
     }
 }
@@ -50,8 +50,17 @@ fn virtio_sound_is_claimed_by_id_not_class() {
 fn virtio_net_is_claimed_by_id_not_class() {
     assert_eq!(claim(id(0x1af4, 0x1041, 2, 0, 0)).map(|(m, e)| (m.service, e.lease, e.slot)),
         Some((Service::Net, Lease::Virtio, 19)));
-    // Legacy/transitional virtio-net (0x1000) stays unleased.
-    assert!(claim(id(0x1af4, 0x1000, 2, 0, 0)).is_none());
+    // Transitional virtio-net (0x1000) is also claimed when it exposes modern PCI caps.
+    assert_eq!(claim(id(0x1af4, 0x1000, 2, 0, 0)).map(|(m, e)| (m.service, e.lease, e.slot)),
+        Some((Service::Net, Lease::Virtio, 19)));
+}
+
+#[test]
+fn virtio_blk_is_claimed_by_id() {
+    for dev in [0x1042u16, 0x1001u16] {
+        assert_eq!(claim(id(0x1af4, dev, 1, 0, 0)).map(|(m, e)| (m.service, e.lease, e.slot)),
+            Some((Service::Drive, Lease::Virtio, 26)));
+    }
 }
 
 #[test]
