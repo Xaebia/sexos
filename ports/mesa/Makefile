@@ -16,6 +16,10 @@ check:
 	$(OUT)/test_ctx
 	$(CC) $(CFLAGS) -I../mesa-nvk winsys/test_pdx.c winsys/sexos_nvk_pdx.c ../mesa-nvk/device_info_v2.c -o $(OUT)/test_pdx
 	$(OUT)/test_pdx
+	$(CC) $(CFLAGS) winsys/test_cache.c winsys/sexos_nvk_cache.c -o $(OUT)/test_cache
+	$(OUT)/test_cache
+	$(CC) $(CFLAGS) winsys/test_swapchain.c winsys/sexos_nvk_swapchain.c -o $(OUT)/test_swapchain
+	$(OUT)/test_swapchain
 .PHONY: check
 
 # The NVKMD back end against Mesa's real headers and a model GPU service.

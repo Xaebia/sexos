@@ -289,6 +289,34 @@ pdx_unpin(void *user, uint64_t handle)
    return call(SEXOS_NVK3_MEM_UNPIN, c->epoch, handle, CALL_TIMEOUT_MS, NULL);
 }
 
+static enum sexos_nvk_status
+pdx_vram_alloc(void *user, uint64_t bytes, uint64_t *handle)
+{
+   struct client *c = user;
+   uint64_t count = bytes / SEXOS_NVK3_PAGE;
+   if (!bytes || bytes % SEXOS_NVK3_PAGE || count > SEXOS_NVK3_PIN_MAX_PAGES)
+      return SEXOS_NVK_INVALID;
+   enum sexos_nvk_status s = call(SEXOS_NVK3_VRAM_ALLOC, c->epoch, count,
+                                  CALL_TIMEOUT_MS, handle);
+   return s == SEXOS_NVK_BUSY ? SEXOS_NVK_NO_QUOTA : s;
+}
+
+static enum sexos_nvk_status
+pdx_vram_free(void *user, uint64_t handle)
+{
+   struct client *c = user;
+   return call(SEXOS_NVK3_VRAM_FREE, c->epoch, handle, CALL_TIMEOUT_MS, NULL);
+}
+
+static uint64_t
+pdx_vram_used(void *user)
+{
+   struct client *c = user;
+   uint64_t used = 0;
+   call(SEXOS_NVK3_VRAM_USED, c->epoch, 0, CALL_TIMEOUT_MS, &used);
+   return used;
+}
+
 static const struct sexos_nvk_service pdx_service = {
    .open = pdx_open,
    .close = pdx_close,
@@ -298,6 +326,9 @@ static const struct sexos_nvk_service pdx_service = {
    .kick = pdx_kick,
    .yield = pdx_yield,
    .gpu_timestamp = pdx_gpu_timestamp,
+   .vram_alloc = pdx_vram_alloc,
+   .vram_free = pdx_vram_free,
+   .vram_used = pdx_vram_used,
    .mem = {
       .pages_alloc = pdx_pages_alloc,
       .pages_free = pdx_pages_free,

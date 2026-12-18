@@ -16,7 +16,7 @@ diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
 index f7a4b50..ccd7ba6 100644
 --- a/src/nouveau/vulkan/meson.build
 +++ b/src/nouveau/vulkan/meson.build
-@@ -65,16 +65,32 @@ nvk_files = files(
+@@ -65,16 +65,36 @@ nvk_files = files(
    'nvk_upload_queue.h',
    'nvk_wsi.c',
    'nvk_wsi.h',
@@ -35,10 +35,14 @@ index f7a4b50..ccd7ba6 100644
 +  nvk_files += files(
 +    'nvkmd/sexos/nvkmd_sexos.c',
 +    'nvkmd/sexos/nvkmd_sexos.h',
++    'nvkmd/sexos/sexos_nvk_cache.c',
++    'nvkmd/sexos/sexos_nvk_cache.h',
 +    'nvkmd/sexos/sexos_nvk_ctx.c',
 +    'nvkmd/sexos/sexos_nvk_mem.c',
 +    'nvkmd/sexos/sexos_nvk_pdx.c',
 +    'nvkmd/sexos/device_info_v2.c',
++    'nvkmd/sexos/sexos_nvk_swapchain.c',
++    'nvkmd/sexos/sexos_nvk_swapchain.h',
 +    'nvkmd/sexos/sexos_nvk_sync.c',
 +  )
 +else
@@ -55,7 +59,7 @@ index f7a4b50..ccd7ba6 100644
  nvk_entrypoints = custom_target(
    'nvk_entrypoints',
    input : [vk_entrypoints_gen, vk_api_xml],
-@@ -98,7 +114,6 @@ if host_machine.system() == 'sexos'
+@@ -98,7 +118,6 @@ if host_machine.system() == 'sexos'
                   '-Wl,--build-id=sha1', '-Wl,-T,' + meson.current_source_dir() / 'sexos-build-id.ld'],
      link_depends : [files('sexos-build-id.ld'), meson.get_external_property('sexos_discovery_archive')],
    )
@@ -63,7 +67,7 @@ index f7a4b50..ccd7ba6 100644
  endif
  
  nvk_deps = [
-@@ -118,6 +133,10 @@ nvk_deps = [
+@@ -118,6 +137,10 @@ nvk_deps = [
  
  nvk_flags = []
  
@@ -74,7 +78,7 @@ index f7a4b50..ccd7ba6 100644
  if with_platform_android
    nvk_deps += [dep_android, idep_u_gralloc]
    nvk_flags += '-DVK_USE_PLATFORM_ANDROID_KHR'
-@@ -144,6 +163,49 @@ libnvk = static_library(
+@@ -144,6 +167,49 @@ libnvk = static_library(
    gnu_symbol_visibility : 'hidden',
  )
  
@@ -102,9 +106,9 @@ index f7a4b50..ccd7ba6 100644
 +  )
 +
 +  # Not built by default. The link check proves the archive links into a
-+  # SexOS program with no GPU service; the device check is Stage N1 and
-+  # the compute check is Stage N2 (SPIR-V -> NAK SM86 -> vkCmdDispatch).
-+  foreach check : ['link', 'device', 'compute']
++  # SexOS program with no GPU service; device is Stage N1, compute is Stage N2,
++  # draw is Stage N3 (3D C797 triangle), and window is Stage N4 (live Silk Shell).
++  foreach check : ['link', 'device', 'compute', 'draw', 'window']
 +    executable(
 +      'nvk_sexos_' + check + '_check',
 +      ['nvkmd/sexos/sexos_nvk_' + check + '_check.c'],
