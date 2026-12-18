@@ -9,6 +9,10 @@ Every 20 s:
        {"run": 50141777770, "version": 460, "nvidia": true, "no_programs": false, "skip_update": false}
      with tools/x17_release.py (signing key stays in ~/sexos-release-key), then moves the
      request to done/ and writes done/NAME.log with the full output.
+     A kit request {"run": RUN, "kit": true} instead downloads that CI run's artifact
+     "x17-selfbuild-kit" (rustc, cargo, clang, wild, sexbuild, stage.tar) and writes it to
+     the x17 through the Tether app's bridge (`tether-bridge call fs_write`, as
+     tools/x17_release.py does for large programs), to the fixed paths in KIT_FILES.
 Only numbers and booleans are read from a request; nothing in it is run as a command.
 
 Updates: the helper runs from ~/Projects/Sex/sexwork/x17-auto/x17_auto.py. Every 10 minutes it
@@ -16,7 +20,7 @@ fetches Xaebia/sexos master and, when tools/x17/x17_auto.py there differs, copie
 itself and restarts. Only merged master is taken (reviewed, CI-gated, the same source as
 tools/x17_release.py); files dropped next to the helper never change its code.
 """
-import json, os, subprocess, sys, time
+import json, os, subprocess, sys, tempfile, time
 from pathlib import Path
 
 SEX = Path.home() / 'Projects/Sex'
@@ -28,6 +32,16 @@ BRIDGE = WORK / 'bridge/tether-bridge'
 BRIDGE_PORT = '7278'  # the port in the x17's /data/tether/tether.cfg since 12-14 ([tether.boot] port=7278)
 BRIDGE_PIN = '482910'  # the pairing PIN the x17's Tether app already knows (Andreas: run the bridge yourself)
 STATUS = AUTO / 'status.json'
+KIT_ARTIFACT = 'x17-selfbuild-kit'
+# artifact file (inside its work folders) -> path on the x17 (Self-build thread, 12-18)
+KIT_FILES = {
+    'b3-kept/rustc': '/bin/rustc',
+    'b3-rustc/cargo': '/bin/cargo',
+    'b7-clang/clang': '/bin/clang',
+    'b6-tools/wild': '/bin/wild',
+    'b6-tools/sexbuild': '/bin/sexbuild',
+    'b6-tools/stage.tar': '/data/sexbuild/stage.tar',
+}
 
 
 def log(msg):
@@ -116,10 +130,51 @@ def mac_ip():
     return '192.168.1.177'
 
 
+def bridge_write(local: Path, remote: str):
+    """(ok, reply) for one file written through the bridge, judged as tools/x17_release.py does."""
+    r = subprocess.run([str(BRIDGE), 'call', 'fs_write', json.dumps({'path': remote, 'local_path': str(local)})],
+                       capture_output=True, text=True, timeout=1800)
+    try:
+        reply = json.loads(r.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return False, (r.stdout + r.stderr)[-300:]
+    return reply.get('ok') is True, str(reply)[:300]
+
+
+def handle_kit(req: Path, name: str, run: int):
+    write_status(state='kit', request=name, run=run)
+    log(f'{name}: kit from run {run}')
+    rc = 0
+    with open(DONE / f'{name}.log', 'w') as out, tempfile.TemporaryDirectory(dir=str(AUTO)) as tmp:
+        w = subprocess.run(['gh', 'run', 'watch', str(run), '-R', 'Xaebia/sexos', '--exit-status', '-i', '30'],
+                           stdout=subprocess.DEVNULL, stderr=out)
+        rc = w.returncode
+        if rc == 0:
+            rc = subprocess.run(['gh', 'run', 'download', str(run), '-R', 'Xaebia/sexos', '-n', KIT_ARTIFACT, '-D', tmp],
+                                stdout=out, stderr=subprocess.STDOUT).returncode
+        if rc == 0:
+            end = time.time() + 900
+            while time.time() < end and not bridge_connected():
+                ensure_bridge(); time.sleep(10)
+            for rel, remote in KIT_FILES.items():
+                local = Path(tmp) / rel if (Path(tmp) / rel).is_file() else next(Path(tmp).rglob(Path(rel).name), None)
+                if local is None:
+                    out.write(f'[kit] {rel}: missing from the artifact\n'); rc = 1; continue
+                ok, reply = bridge_write(local, remote)
+                out.write(f'[kit] {remote} {local.stat().st_size} bytes: {"ok" if ok else reply}\n'); out.flush()
+                rc = rc or (0 if ok else 1)
+        out.write(f'[auto] exit {rc}\n')
+    req.rename(DONE / req.name)
+    write_status(state='idle', last=name, last_rc=rc)
+    log(f'{name}: exit {rc}')
+
+
 def handle(req: Path):
     name = req.stem
     try:
         d = json.loads(req.read_text())
+        if d.get('kit') is True:
+            return handle_kit(req, name, int(d['run']))
         run, version = int(d['run']), int(d['version'])
         nvidia, no_programs = bool(d.get('nvidia', False)), bool(d.get('no_programs', False))
         skip_update = bool(d.get('skip_update', False))

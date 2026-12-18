@@ -1,0 +1,2 @@
+change = 24
+reason = "PR 1413: the GPU driver reads its firmware pack through Files at wake (Files route + region for PD 53, GPU_FIRMWARE request kind) and gets its own service arena. Measured with scripts/kernel_size.py: 38,374 on master 4616f300f, 38,398 with this PR. Routes and regions are boot tables the kernel must own; the firmware read itself runs in sexfiles."

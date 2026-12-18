@@ -1,0 +1,2 @@
+change = 10
+reason = "Spindle incarnations get the GPU service route (nvidia_gpu::SWEEP_SLOT 265) alongside program rows when sexgpu-nv runs, so Spindle `gpu nvidia status` can query read-only NVK v3 TELEMETRY from PD53. Measured with scripts/kernel_size.py: 38,904 -> 38,914."
