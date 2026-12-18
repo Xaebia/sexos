@@ -334,9 +334,11 @@ pub fn format_tether_conf(host: &[u8], port: u16, out: &mut [u8]) -> usize {
 mod runtime {
     /// A saved tether starts at boot: ask the Shell to open the Tether app too, so its
     /// tray shows the link. Machines with no saved tether (the CI's VMs) get no window.
+    /// It asks for the network (RUN_NETWORK): Tether dials the Mac's bridge, and without
+    /// the flag sexnet refuses every dial with NotAllowed (seen on the x17, v472/v473).
     fn open_tether_app() {
         if let Some(name) = sex_pdx::program_store::pack_name(b"tether") {
-            let ok = sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, sex_pdx::program_store::OP_RUN, name[0], name[1], 0).is_ok();
+            let ok = sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, sex_pdx::program_store::OP_RUN, name[0], name[1], sex_pdx::program_store::RUN_NETWORK).is_ok();
             sex_pdx::serial_record!("[spindle.tether.app] asked={}", ok as u8);
         }
     }
