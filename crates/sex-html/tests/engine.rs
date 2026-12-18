@@ -716,3 +716,87 @@ fn inline_block_list_in_a_table_cell_wraps_inside_the_cell() {
     }
     assert!(texts(&page).iter().any(|(_, _, t)| t.ends_with(',')) && texts(&page).iter().any(|(_, _, t)| t == "structured"), "the list's commas are generated: {:?}", texts(&page));
 }
+
+#[test]
+fn wired_flexbox_grid_layers_container_shadow_a11y_and_streaming() {
+    let rect = |page: &sex_html::layout::Page, c: u32| {
+        page.items.iter().find_map(|i| match i {
+            sex_html::layout::Item::Rect { x, y, w, h, color, .. } if *color == c => Some((*x, *y, *w, *h)),
+            _ => None,
+        })
+    };
+
+    // 1. Flexbox column + order + align-self via flexbox_layout.rs
+    let flex_html = "<body style='margin:0'><div style='display:flex;flex-direction:column;width:200px;gap:5px'>\
+        <div style='order:2;background:#ff0000;width:40px;height:20px;align-self:flex-end'></div>\
+        <div style='order:1;background:#00ff00;width:50px;height:15px'></div></div></body>";
+    let flex_page = render(flex_html, 200, 200, &Fixed);
+    assert_eq!(rect(&flex_page, 0xFF00_FF00), Some((0, 0, 50, 15)));
+    assert_eq!(rect(&flex_page, 0xFFFF_0000), Some((160, 20, 40, 20)));
+
+    // 2. Grid rows + grid-row span via grid.rs
+    let grid_html = "<body style='margin:0'><div style='display:grid;grid-template-columns:50px 50px;grid-template-rows:20px 30px;gap:10px 10px;width:110px'>\
+        <div style='grid-row:1 / span 2;background:#ff0000'></div>\
+        <div style='background:#00ff00'></div>\
+        <div style='background:#0000ff'></div></div></body>";
+    let grid_page = render(grid_html, 110, 200, &Fixed);
+    assert_eq!(rect(&grid_page, 0xFFFF_0000), Some((0, 0, 50, 60)));
+    assert_eq!(rect(&grid_page, 0xFF00_FF00), Some((60, 0, 50, 20)));
+    assert_eq!(rect(&grid_page, 0xFF00_00FF), Some((60, 30, 50, 30)));
+
+    // 3. @layer cascade ordering + !important reversal + unlayered win
+    let layer_dom = parse::parse("<style>\
+        @layer base, theme;\
+        @layer theme { .a { color: #111111; background: #222222 !important; } }\
+        @layer base { .a { color: #333333; background: #444444 !important; } }\
+        .b { color: #555555; }\
+        @layer theme { .b { color: #666666; } }\
+        </style><p id=x class='a b'>hi</p>");
+    let layer_styles = sex_html::styles(&layer_dom, &[], 400, 300);
+    let x = layer_dom.by_id(sex_html::dom::Dom::ROOT, "x").unwrap();
+    let xs = layer_styles[x].as_ref().unwrap();
+    assert_eq!(xs.color, 0xFF55_5555, "unlayered wins normal rules");
+    assert_eq!(xs.background, 0xFF44_4444, "earlier @layer wins !important rules");
+
+    // 4. @container query evaluation
+    let cq_dom = parse::parse("<style>\
+        .wrap { container-type: inline-size; }\
+        @container (min-width: 300px) { .card { color: #00aa00; } }\
+        @container (max-width: 250px) { .card { color: #aa0000; } }\
+        </style>\
+        <div class='wrap' style='width:360px'><p id=wide class='card'>W</p></div>\
+        <div class='wrap' style='width:200px'><p id=narrow class='card'>N</p></div>");
+    let cq_styles = sex_html::styles(&cq_dom, &[], 600, 300);
+    assert_eq!(cq_styles[cq_dom.by_id(0, "wide").unwrap()].as_ref().unwrap().color, 0xFF00_AA00);
+    assert_eq!(cq_styles[cq_dom.by_id(0, "narrow").unwrap()].as_ref().unwrap().color, 0xFFAA_0000);
+
+    // 5. Shadow DOM encapsulation + :host + ::slotted + slot composition
+    let sh_html = "<style>p { color: #990000; }</style>\
+        <div id=host><sx-shadow><style>:host { display: block; color: #001122; } ::slotted(span) { color: #008844; } p { color: #0000cc; }</style>\
+        <p id=shadow_p>inner</p><slot name='lead'></slot></sx-shadow>\
+        <span slot='lead' id=slotted_span>Lead</span><span id=unslotted>HiddenLight</span></div>";
+    let sh_dom = parse::parse(sh_html);
+    let sh_styles = sex_html::styles(&sh_dom, &[], 400, 300);
+    assert_eq!(sh_styles[sh_dom.by_id(0, "host").unwrap()].as_ref().unwrap().color, 0xFF00_1122);
+    assert_eq!(sh_styles[sh_dom.by_id(0, "shadow_p").unwrap()].as_ref().unwrap().color, 0xFF00_00CC);
+    assert_eq!(sh_styles[sh_dom.by_id(0, "slotted_span").unwrap()].as_ref().unwrap().color, 0xFF00_8844);
+    let sh_page = sex_html::layout::layout(&sh_dom, &sh_styles, 400, &Fixed);
+    let shown: String = texts(&sh_page).into_iter().map(|(_, _, t)| t).collect::<Vec<_>>().join(" ");
+    assert!(shown.contains("inner") && shown.contains("Lead"));
+    assert!(!shown.contains("HiddenLight"), "unslotted light DOM child must not render: {shown}");
+
+    // 6. Accessibility tree populated on Page
+    let a11y_page = render("<h1>Title</h1><button>Go</button><div style='display:none'><button>Skip</button></div>", 400, 300, &Fixed);
+    assert!(a11y_page.a11y.nodes.iter().any(|n| n.name == "Title"));
+    assert!(a11y_page.a11y.nodes.iter().any(|n| n.name == "Go"));
+    assert!(!a11y_page.a11y.nodes.iter().any(|n| n.name == "Skip"));
+
+    // 7. StreamingParser incremental chunking matches full parse
+    let full = "<!doctype html><html><body><div class='a'>Hello <b>World</b></div><script>let x=1;</script></body></html>";
+    let mut sp = parse::StreamingParser::new();
+    for chunk in full.as_bytes().chunks(5) {
+        sp.push_bytes(chunk);
+    }
+    let streamed_dom = sp.finish();
+    assert!(streamed_dom.text_content(streamed_dom.find("body").unwrap()).contains("Hello World"));
+}

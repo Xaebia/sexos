@@ -139,6 +139,29 @@ impl ShadowDom {
         Self::default()
     }
 
+    /// Builds a read-only [`ShadowDom`] view from `<sx-shadow>` host-attached containers already present in `dom`.
+    pub fn from_dom(dom: &Dom) -> Self {
+        let mut s = Self::new();
+        for (id, node) in dom.nodes.iter().enumerate() {
+            if let Kind::Element { tag, .. } = &node.kind {
+                if tag == "sx-shadow" {
+                    if let Some(host) = node.parent {
+                        s.by_root.insert(id, host);
+                        s.by_host.entry(host).or_insert_with(|| ShadowRoot {
+                            host,
+                            root_node: id,
+                            mode: ShadowRootMode::Open,
+                            delegates_focus: false,
+                            slot_assignment: SlotAssignmentMode::Named,
+                            adopted_stylesheets: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+        s
+    }
+
     /// Attaches a new [`ShadowRoot`] with `mode` to `host`, creating a detached
     /// `<sx-shadow>` container node in `dom` to hold shadow children.
     pub fn attach_shadow(
@@ -360,6 +383,9 @@ impl SlotAssignment {
                 // Distribute direct light-DOM children of `sr.host`.
                 if let Some(host_node) = dom.nodes.get(sr.host) {
                     for &child in &host_node.children {
+                        if child == sr.root_node || dom.tag(child) == Some("sx-shadow") {
+                            continue;
+                        }
                         let slot_name = match &dom.nodes[child].kind {
                             Kind::Element { .. } => dom.attr(child, "slot").unwrap_or(""),
                             Kind::Text(_) => "",

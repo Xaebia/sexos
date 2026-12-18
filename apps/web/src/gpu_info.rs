@@ -12,7 +12,8 @@ use alloc::string::String;
 
 use sex_gl::{
     render_about_gpu_html, run_spirv_selftest_probe, AboutGpuReport, Canvas3dAttributes,
-    Canvas3dContext, CanvasContextKind, GpuHardwareTelemetry, NvkHardwareIdentity,
+    Canvas3dContext, CanvasContextKind, GpuComputeShader, GpuDeviceInfo, GpuDispatchPacket,
+    GpuDriverBridge, GpuHardwareTelemetry, GpuShaderPair, NvkHardwareIdentity,
 };
 use sex_pdx::nvidia_gpu;
 
@@ -127,6 +128,52 @@ pub(super) fn probe_nvidia_hardware() -> GpuHardwareTelemetry {
             "Host build without SexOS PD53; using transparent CPU software rasterizer",
         )
     }
+}
+
+/// Live SexOS PD53 (`sexgpu-nv`) NVK driver bridge used by `Document.gpu_driver_factory`.
+#[derive(Debug)]
+struct Pd53NvkBridge {
+    info: GpuDeviceInfo,
+}
+
+impl GpuDriverBridge for Pd53NvkBridge {
+    fn device_info(&self) -> GpuDeviceInfo {
+        self.info.clone()
+    }
+
+    fn upload_graphics_shaders(&mut self, pair: &GpuShaderPair) -> Result<(), String> {
+        if pair.vs_spirv.first().copied() != Some(0x0723_0203)
+            || pair.fs_spirv.first().copied() != Some(0x0723_0203)
+        {
+            return Err(String::from("Invalid SPIR-V magic word"));
+        }
+        Ok(())
+    }
+
+    fn upload_compute_shader(&mut self, shader: &GpuComputeShader) -> Result<(), String> {
+        if shader.cs_spirv.first().copied() != Some(0x0723_0203) {
+            return Err(String::from("Invalid SPIR-V compute magic word"));
+        }
+        Ok(())
+    }
+
+    fn submit_packet(&mut self, _packet: &GpuDispatchPacket) -> Result<(), String> {
+        // PD53 currently exposes identity + capability verification; hardware DMA vkQueueSubmit
+        // routing returns Err so sex-js WebGL2/WebGPU executes on sex-gl CPU rasterizer fallback.
+        Err(String::from("PD53 hardware queue submission unavailable; using sex-gl CPU fallback"))
+    }
+}
+
+/// Probing factory wired into `sex_js::Document.gpu_driver_factory`.
+/// Returns `Some((driver, device_info))` when PD53 NVK hardware is active, or `None` for software fallback.
+pub(super) fn create_nvk_driver_bridge(
+) -> Option<(alloc::boxed::Box<dyn GpuDriverBridge>, GpuDeviceInfo)> {
+    let telemetry = probe_nvidia_hardware();
+    let info = telemetry.to_device_info()?;
+    Some((
+        alloc::boxed::Box::new(Pd53NvkBridge { info: info.clone() }),
+        info,
+    ))
 }
 
 impl super::Browser {

@@ -30,7 +30,7 @@
   delete globalThis.__host;
   const OP = { LOG: 1, BY_ID: 2, QUERY: 3, INFO: 4, GET_ATTR: 5, SET_ATTR: 6, REMOVE_ATTR: 7, GET_TEXT: 8, SET_TEXT: 9,
     GET_HTML: 10, SET_HTML: 11, CREATE_ELEMENT: 12, CREATE_TEXT: 13, INSERT: 14, DETACH: 15, PARENT: 16, CHILDREN: 17,
-    ATTR_NAMES: 18, VIEWPORT: 19, NAVIGATE: 20, CLICKABLE: 21, RECT: 22, LOCATION: 23, CANVAS: 24, MEASURE: 25, HIT: 26, VALUE: 27, CARET: 28, MEDIA: 48, GL: 64, GL_QUERY: 65, FETCH: 66, FETCH_BODY: 67, FETCH_ABORT: 97, FETCH_HEAD: 68, COOKIE: 69, MEDIA_APPEND: 70, MSE_TRACE: 92, CANVAS_PIXELS: 93, CLASSIC_SCRIPT: 71, FRAME: 31, POST_MESSAGE: 32, STORAGE: 33, IDB: 34, CAPTURE: 40, RECORDER: 80, PICTURE: 81, RTC: 42, AUDIO: 41, AUDIO_DATA: 77, ADOPTED_STYLES: 35, MATCHES: 36, SVG_CONTEXT: 37, POSITION: 38, HISTORY: 43, WS: 73, WS_TAKE: 74, UTF8_DECODE: 90, UTF8_ENCODE: 91, BASE64_DECODE: 95, GL_FRAME_START: 98, GL_FRAME_END: 99, BITMAP_DECODE: 100, DECOMPRESS: 101, TO_FIXED: 102 };
+    ATTR_NAMES: 18, VIEWPORT: 19, NAVIGATE: 20, CLICKABLE: 21, RECT: 22, LOCATION: 23, CANVAS: 24, MEASURE: 25, HIT: 26, VALUE: 27, CARET: 28, MEDIA: 48, GL: 64, GL_QUERY: 65, FETCH: 66, FETCH_BODY: 67, FETCH_ABORT: 97, FETCH_HEAD: 68, COOKIE: 69, MEDIA_APPEND: 70, MSE_TRACE: 92, CANVAS_PIXELS: 93, CLASSIC_SCRIPT: 71, FRAME: 31, POST_MESSAGE: 32, STORAGE: 33, IDB: 34, CAPTURE: 40, RECORDER: 80, PICTURE: 81, RTC: 42, AUDIO: 41, AUDIO_DATA: 77, ADOPTED_STYLES: 35, MATCHES: 36, SVG_CONTEXT: 37, POSITION: 38, HISTORY: 43, FILE_PICK: 44, SERVICE_WORKER: 45, CREDENTIALS: 46, WEBTRANSPORT: 47, WS: 73, WS_TAKE: 74, UTF8_DECODE: 90, UTF8_ENCODE: 91, BASE64_DECODE: 95, GL_FRAME_START: 98, GL_FRAME_END: 99, BITMAP_DECODE: 100, DECOMPRESS: 101, TO_FIXED: 102, FILE_BYTES: 103, WEBTRANSPORT_BYTES: 104 };
   // ECMA-262 §21.1.3.3 Number.prototype.toFixed: musl snprintf in quickjs.wasm
   // rounds exact binary ties (e.g. 2.5) to even instead of half-away-from-zero.
   {
@@ -1111,6 +1111,28 @@
     set disabled(v) { this.toggleAttribute('disabled', !!v); }
     get type() { return (this.getAttribute('type') || 'text').toLowerCase(); }
     set type(v) { this.setAttribute('type', v); }
+    get files() { return this._files || (this._files = makeFileList([])); }
+    set files(v) { this._files = makeFileList(v || []); }
+    _pickFile() {
+      const r = H(OP.FILE_PICK, this.multiple ? '1' : '0', this.getAttribute('accept') || '');
+      if (!r) return;
+      const picked = [];
+      for (const line of String(r).split('\n')) {
+        if (!line) continue;
+        const [fid, name, sz] = line.split('\t');
+        picked.push(new PickedFile(+fid, name || 'file', +sz || 0));
+      }
+      if (!picked.length) return;
+      this._files = makeFileList(picked);
+      this.value = 'C:\\fakepath\\' + picked[0].name;
+      fire(this, 'input', InputEvent);
+      fire(this, 'change');
+    }
+    click() {
+      const ev = new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 });
+      this.dispatchEvent(ev);
+      if (!ev.defaultPrevented && this.type === 'file' && !this.disabled) this._pickFile();
+    }
   }
   reflect(HTMLInputElement, ['name', 'placeholder', 'min', 'max', 'step', 'pattern', 'autocomplete']);
   for (const p of ['required', 'readOnly', 'multiple', 'autofocus']) Object.defineProperty(HTMLInputElement.prototype, p, { get() { return this.hasAttribute(p.toLowerCase()); }, set(v) { this.toggleAttribute(p.toLowerCase(), !!v); }, configurable: true });
@@ -2599,6 +2621,83 @@
     createMediaElementSource(el) { return new MediaElementAudioSourceNode(this, { mediaElement: el }); }
     createMediaStreamDestination() { return new MediaStreamAudioDestinationNode(this); }
   }
+  Object.defineProperty(BaseAudioContext.prototype, 'audioWorklet', {
+    get() { return this._worklet || (this._worklet = new AudioWorklet(this)); },
+    configurable: true,
+  });
+  class AudioWorklet {
+    constructor(ctx) { this._ctx = ctx; this._defs = new Map(); }
+    addModule(url) {
+      return fetch(url).then(r => {
+        if (!r.ok) throw domError('Failed to load AudioWorklet module: ' + url, 'AbortError');
+        return r.text();
+      }).then(code => {
+        const defs = this._defs, sr = this._ctx.sampleRate;
+        const registerProcessor = (name, ctor) => { defs.set(String(name), ctor); };
+        try {
+          new Function('registerProcessor', 'sampleRate', 'currentFrame', 'currentTime', code)(
+            registerProcessor, sr, Math.floor(this._ctx.currentTime * sr), this._ctx.currentTime
+          );
+        } catch (e) { report(e); throw e; }
+      });
+    }
+  }
+  class AudioWorkletNode extends AudioNode {
+    constructor(ctx, name, opts) {
+      super(ctx, 'worklet', String(name || 'default'), 1, 1, 2, 'max', 'speakers');
+      this._name = String(name || 'default');
+      this._opts(opts);
+      const gainParam = new AudioParam(this, 0, opts?.parameterData?.gain ?? 1, -1000, 1000);
+      gainParam._worklet = true;
+      const setWorklet = gainParam._set;
+      gainParam._set = (verb, v, t, tau) => {
+        AH('worklet_param', this._ctx._id, this._id, 0, verb, v, t || 0);
+        return setWorklet(verb, v, t, tau);
+      };
+      this.parameters = new Map([['gain', gainParam]]);
+      const mc = new MessageChannel();
+      this.port = mc.port1;
+      const innerPort = mc.port2;
+      innerPort.start();
+      const origPost = this.port.postMessage.bind(this.port);
+      this.port.postMessage = (data, transfer) => {
+        if (data && typeof data === 'object' && 'gain' in data) {
+          AH('worklet_msg', this._ctx._id, this._id, 'param', 0, +data.gain);
+        } else if (data && typeof data === 'object' && 'event' in data) {
+          AH('worklet_msg', this._ctx._id, this._id, 'event', data.event | 0, +(data.arg || 0));
+        } else {
+          AH('worklet_msg', this._ctx._id, this._id, 'bytes', typeof data === 'string' ? data : JSON.stringify(data));
+        }
+        origPost(data, transfer);
+      };
+      this.port._poll = () => {
+        const rep = AH('worklet_recv', this._ctx._id, this._id);
+        if (rep !== null) innerPort.postMessage(rep);
+      };
+      const ctor = ctx.audioWorklet && ctx.audioWorklet._defs.get(this._name);
+      if (typeof ctor === 'function') {
+        try {
+          const proc = new ctor(opts || {});
+          if (typeof proc.process === 'function') {
+            this._jsTimer = setInterval(() => {
+              if (ctx.state === 'closed') { clearInterval(this._jsTimer); return; }
+              const rawIn = AB('worklet_pull', ctx._id, this._id);
+              const inL = rawIn ? new Float32Array(rawIn, 0, 128) : new Float32Array(128);
+              const inR = rawIn ? new Float32Array(rawIn, 512, 128) : new Float32Array(128);
+              const outL = new Float32Array(128), outR = new Float32Array(128);
+              try {
+                const keep = proc.process([[inL, inR]], [[outL, outR]], { gain: new Float32Array([gainParam.value]) });
+                const inter = new Float32Array(256);
+                for (let k = 0; k < 128; k++) { inter[k * 2] = outL[k]; inter[k * 2 + 1] = outR[k]; }
+                AB('worklet_push', ctx._id, this._id, inter.buffer);
+                if (keep === false) clearInterval(this._jsTimer);
+              } catch (e) { report(e); clearInterval(this._jsTimer); }
+            }, 3);
+          }
+        } catch (e) { report(e); }
+      }
+    }
+  }
   class OfflineAudioCompletionEvent extends Event {
     constructor(type, init) { super(type, init); this.renderedBuffer = init && init.renderedBuffer || null; }
   }
@@ -3558,6 +3657,7 @@
       H(OP.GL, this.canvas._id, q, all.buffer);
     }
     _ask(what, ...a) { this._flush(); return H(OP.GL_QUERY, this.canvas._id, what, ...a.map(String)); }
+    _askBytes(what, ...a) { this._flush(); return H(OP.GL_QUERY | 0x10000, this.canvas._id, what, ...a.map(String)); }
     _resize(w, h) { this._c('rz', w, h); this._s.viewport = [0, 0, w, h]; }
     getContextAttributes() { return Object.assign({}, this._attrs); }
     isContextLost() { return false; }
@@ -4165,7 +4265,20 @@
       for (const [ab, off] of this._maps || []) this._bytes.set(new Uint8Array(ab), off);
       this._maps = null; this._ver++; this.mapState = 'unmapped';
     }
-    mapAsync() { this.mapState = 'mapped'; return Promise.resolve(); }
+    mapAsync() {
+      const gl = this._dirtyRead;
+      if (gl) {
+        this._dirtyRead = null;
+        gl._flush();
+        const raw = gl._askBytes('read-buf', this._id);
+        if (raw) {
+          const u = new Uint8Array(raw);
+          this._bytes.set(u.subarray(0, this._bytes.length));
+        }
+      }
+      this.mapState = 'mapped';
+      return Promise.resolve();
+    }
     destroy() {}
     _upload(gl) {
       if (this._in.get(gl) === this._ver) return;
@@ -4345,11 +4458,53 @@
     end() {}
   }
   class GPUCommandBuffer extends GPUObjectBase {}
+  class GPUComputePipeline extends GPUObjectBase {
+    constructor(d) {
+      super(d);
+      this._in = new Set();
+      this._cs = (d && d.compute && d.compute.module && d.compute.module._code) || '';
+      this._entry = (d && d.compute && d.compute.entryPoint) || 'main';
+    }
+    getBindGroupLayout() { return new GPUBindGroupLayout(); }
+    _program(gl) {
+      if (this._in.has(gl)) return;
+      this._in.add(gl);
+      const enc = new TextEncoderLite();
+      const [co, cl] = gl._data(enc.encode(this._cs));
+      gl._c('gcp', this._id, co, cl, this._entry);
+      const st = gl._ask('compute-status', this._id).split('\x1f');
+      if (st[0] !== '1') console.error('WebGPU compute pipeline:', st[1]);
+    }
+  }
+  class GPUComputePassEncoder extends GPUObjectBase {
+    constructor(enc, d) {
+      super(d);
+      this._cmds = [];
+      enc._passes.push({ compute: true, cmds: this._cmds });
+    }
+    setPipeline(p) { this._cmds.push(['pipe', p]); }
+    setBindGroup(i, g) { this._cmds.push(['bg', i | 0, g]); }
+    dispatchWorkgroups(x, y = 1, z = 1) { this._cmds.push(['dispatch', x >>> 0, y >>> 0, z >>> 0]); }
+    dispatchWorkgroupsIndirect() {}
+    pushDebugGroup() {} popDebugGroup() {} insertDebugMarker() {}
+    end() {}
+  }
   class GPUCommandEncoder extends GPUObjectBase {
     constructor(d) { super(d); this._passes = []; }
     beginRenderPass(d) { return new GPURenderPassEncoder(this, d); }
-    beginComputePass() { return { setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, end() {} }; }
-    copyBufferToBuffer(src, so, dst, doff, size) { this._passes.push({ copy: () => { dst._bytes.set(src._bytes.subarray(so, so + size), doff); dst._ver++; } }); }
+    beginComputePass(d) { return new GPUComputePassEncoder(this, d); }
+    copyBufferToBuffer(src, so, dst, doff, size) {
+      this._passes.push({ copy: (gl) => {
+        if (src._dirtyRead === gl) {
+          gl._flush();
+          const raw = gl._askBytes('read-buf', src._id);
+          if (raw) src._bytes.set(new Uint8Array(raw).subarray(0, src._bytes.length));
+          src._dirtyRead = null;
+        }
+        dst._bytes.set(src._bytes.subarray(so, so + size), doff);
+        dst._ver++;
+      } });
+    }
     copyTextureToTexture() {} copyBufferToTexture() {} copyTextureToBuffer() {} clearBuffer() {} resolveQuerySet() {}
     pushDebugGroup() {} popDebugGroup() {} insertDebugMarker() {}
     finish() { const b = new GPUCommandBuffer(); b._passes = this._passes; return b; }
@@ -4472,6 +4627,35 @@
     }
   }
 
+  function gpuRunComputePass(pass, queue) {
+    const gl = queue._renderContext();
+    if (!gl) return;
+    let pipe = null;
+    const groups = [];
+    for (const c of pass.cmds) {
+      if (c[0] === 'pipe') { pipe = c[1]; }
+      else if (c[0] === 'bg') { groups[c[1]] = c[2]; }
+      else if (c[0] === 'dispatch' && pipe) {
+        pipe._program(gl);
+        const flat = [];
+        groups.forEach((g, gi) => {
+          if (!g) return;
+          for (const e of g._entries) {
+            const r = e.resource, buf = r && (r.buffer || r);
+            if (buf instanceof GPUBuffer) {
+              buf._upload(gl);
+              buf._dirtyRead = gl;
+              const off = (r.offset | 0);
+              const sz = r.size === undefined ? buf.size - off : (r.size | 0);
+              flat.push(gi, e.binding | 0, buf._id, off, sz);
+            }
+          }
+        });
+        gl._c('gcd', pipe._id, c[1], c[2], c[3], ...flat);
+        gl._flush();
+      }
+    }
+  }
   class GPUQueue extends GPUObjectBase {
     _renderContext() {
       if (!this._gl) {
@@ -4482,7 +4666,12 @@
       return this._gl;
     }
     submit(buffers) {
-      for (const b of buffers || []) for (const p of b._passes || []) { if (p.copy) p.copy(); else gpuRunPass(p, this); }
+      const gl = this._renderContext();
+      for (const b of buffers || []) for (const p of b._passes || []) {
+        if (p.copy) p.copy(gl);
+        else if (p.compute) gpuRunComputePass(p, this);
+        else gpuRunPass(p, this);
+      }
     }
     writeBuffer(buf, offset, data, dataOffset = 0, size) {
       const src = bytesOf(data);
@@ -4585,7 +4774,7 @@
     createBindGroup(d) { return new GPUBindGroup(d); }
     createRenderPipeline(d) { return new GPURenderPipeline(d); }
     createRenderPipelineAsync(d) { return Promise.resolve(new GPURenderPipeline(d)); }
-    createComputePipeline(d) { return { label: '', getBindGroupLayout: () => new GPUBindGroupLayout() }; }
+    createComputePipeline(d) { return new GPUComputePipeline(d); }
     createComputePipelineAsync(d) { return Promise.resolve(this.createComputePipeline(d)); }
     createRenderBundleEncoder(d) { return new GPURenderBundleEncoder(d); }
     createCommandEncoder(d) { return new GPUCommandEncoder(d); }
@@ -4596,8 +4785,19 @@
   }
   class GPUAdapter {
     constructor() {
-      this.features = new Set(); this.limits = Object.assign({}, GPU_LIMITS); this.isFallbackAdapter = true;
+      this.features = new Set(); this.limits = Object.assign({}, GPU_LIMITS);
       this.info = { vendor: 'SexOS', architecture: 'sex-gl', device: 'software', description: 'SexOS software renderer' };
+      this.isFallbackAdapter = true;
+      try {
+        const c = document.createElement('canvas'); c.width = 1; c.height = 1;
+        const gl = new WebGLRenderingContext(c);
+        const raw = gl._ask('gpu-info');
+        if (raw) {
+          const [mode, drv, dev] = raw.split('\x1f');
+          this.isFallbackAdapter = mode !== 'mesa-nvk';
+          this.info = { vendor: mode === 'mesa-nvk' ? 'NVIDIA / Mesa NVK' : 'SexOS', architecture: mode, device: dev || 'GPU', description: drv || mode };
+        }
+      } catch (_) {}
     }
     requestDevice() { return Promise.resolve(new GPUDevice(this)); }
     requestAdapterInfo() { return Promise.resolve(this.info); }
@@ -5308,6 +5508,8 @@
             signal.addEventListener('abort', abort);
             response.cleanup = () => signal.removeEventListener('abort', abort);
           }
+        } else if (status !== 204 && status !== 205 && status !== 304) {
+          r.body;
         }
         r.redirected = head.url !== url && !url.startsWith('/') && url.indexOf('://') > 0;
         resolve(r);
@@ -6242,6 +6444,217 @@
     slice(a, b, type) { const x = new Blob([], { type }); x._b = this._b.slice(a, b); return x; }
   }
   class File extends Blob { constructor(parts, name, opts) { super(parts, opts); this.name = String(name); this.lastModified = Date.now(); } }
+  class PickedFile extends File {
+    constructor(fid, name, size) {
+      super([], name);
+      this._fid = fid;
+      this._diskSize = size;
+      this._loaded = false;
+    }
+    _ensure() {
+      if (!this._loaded) {
+        const raw = H(OP.FILE_BYTES | 0x10000, '' + this._fid);
+        this._b = raw ? new Uint8Array(raw) : new Uint8Array(0);
+        this._loaded = true;
+      }
+      return this._b;
+    }
+    get size() { return this._loaded ? this._b.length : this._diskSize; }
+    arrayBuffer() { return Promise.resolve(this._ensure().slice().buffer); }
+    bytes() { return Promise.resolve(this._ensure().slice()); }
+    text() { return Promise.resolve(new TextDecoder().decode(this._ensure())); }
+    slice(a, b, type) { this._ensure(); return super.slice(a, b, type); }
+  }
+  function makeFileList(files) {
+    const arr = Array.from(files);
+    arr.item = i => arr[i] || null;
+    return arr;
+  }
+  function showOpenFilePicker(opts) {
+    const mult = !!(opts && opts.multiple);
+    const r = H(OP.FILE_PICK, mult ? '1' : '0', '');
+    if (!r) return Promise.reject(domError('The user aborted a file request.', 'AbortError'));
+    const handles = [];
+    for (const line of String(r).split('\n')) {
+      if (!line) continue;
+      const [fid, name, sz] = line.split('\t');
+      const f = new PickedFile(+fid, name || 'file', +sz || 0);
+      handles.push({ kind: 'file', name: f.name, getFile: () => Promise.resolve(f) });
+    }
+    return handles.length ? Promise.resolve(handles) : Promise.reject(domError('No file selected.', 'AbortError'));
+  }
+
+  class EventSource extends EventTarget {
+    constructor(url, init) {
+      super();
+      this.url = resolveUrl(String(url));
+      this.withCredentials = !!(init && init.withCredentials);
+      this.readyState = 0;
+      this.onopen = this.onmessage = this.onerror = null;
+      this._lastEventId = '';
+      this._retryMs = 3000;
+      this._ctrl = null;
+      this._connect();
+    }
+    _connect() {
+      if (this.readyState === 2) return;
+      this._ctrl = new AbortController();
+      const hdrs = { Accept: 'text/event-stream' };
+      if (this._lastEventId) hdrs['Last-Event-ID'] = this._lastEventId;
+      fetch(this.url, {
+        headers: hdrs,
+        credentials: this.withCredentials ? 'include' : 'same-origin',
+        signal: this._ctrl.signal,
+      }).then(resp => {
+        if (!resp.ok || !resp.body) throw new Error('EventSource status ' + resp.status);
+        this.readyState = 1;
+        this.dispatchEvent(new Event('open'));
+        const reader = resp.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '', evType = 'message', dataLines = [], evId = this._lastEventId;
+        const dispatch = () => {
+          if (!dataLines.length) { evType = 'message'; return; }
+          this._lastEventId = evId;
+          const ev = new MessageEvent(evType, {
+            data: dataLines.join('\n'),
+            origin: new URL(this.url).origin,
+            lastEventId: evId,
+          });
+          evType = 'message'; dataLines = [];
+          this.dispatchEvent(ev);
+        };
+        const pump = () => reader.read().then(({ done, value }) => {
+          if (this.readyState === 2) return;
+          if (value) buf += dec.decode(value);
+          let nl;
+          while ((nl = buf.indexOf('\n')) >= 0) {
+            let line = buf.slice(0, nl);
+            if (line.endsWith('\r')) line = line.slice(0, -1);
+            buf = buf.slice(nl + 1);
+            if (line === '') { dispatch(); continue; }
+            if (line[0] === ':') continue;
+            const c = line.indexOf(':');
+            const field = c < 0 ? line : line.slice(0, c);
+            let val = c < 0 ? '' : line.slice(c + 1);
+            if (val[0] === ' ') val = val.slice(1);
+            if (field === 'event') evType = val || 'message';
+            else if (field === 'data') dataLines.push(val);
+            else if (field === 'id' && !val.includes('\0')) evId = val;
+            else if (field === 'retry' && /^\d+$/.test(val)) this._retryMs = Math.max(100, +val);
+          }
+          if (done) { dispatch(); if (this.readyState !== 2) { this.readyState = 0; setTimeout(() => this._connect(), this._retryMs); } }
+          else return pump();
+        });
+        return pump();
+      }).catch(() => {
+        if (this.readyState === 2) return;
+        this.readyState = 0;
+        this.dispatchEvent(new Event('error'));
+        setTimeout(() => this._connect(), this._retryMs);
+      });
+    }
+    close() {
+      this.readyState = 2;
+      if (this._ctrl) try { this._ctrl.abort(); } catch (_) {}
+    }
+  }
+
+  class WebTransport {
+    constructor(url) {
+      this._url = String(url);
+      this._id = H(OP.WEBTRANSPORT, 'open', this._url);
+      let okReady, noReady, okClosed;
+      this.ready = new Promise((res, rej) => { okReady = res; noReady = rej; });
+      this.closed = new Promise(res => { okClosed = res; });
+      this._okClosed = okClosed;
+      if (this._id === null) noReady(domError('WebTransport connection failed', 'NetworkError'));
+      else setTimeout(() => okReady(), 0);
+      const id = this._id;
+      this.datagrams = {
+        writable: new WritableStream({
+          write(chunk) { if (id !== null) H(OP.WEBTRANSPORT_BYTES, 'dgram-send', '' + id, wholeBuffer(bytesOf(chunk) || new Uint8Array(0))); },
+        }),
+        readable: new ReadableStream({
+          pull(c) {
+            if (id === null) { c.close(); return; }
+            const d = H(OP.WEBTRANSPORT_BYTES | 0x10000, 'dgram-recv', '' + id);
+            if (d && d.byteLength) c.enqueue(new Uint8Array(d));
+            else c.close();
+          },
+        }),
+      };
+    }
+    createBidirectionalStream() {
+      const id = this._id;
+      if (id === null) return Promise.reject(domError('WebTransport closed', 'InvalidStateError'));
+      const sid = H(OP.WEBTRANSPORT, 'bidi', '' + id) || '1';
+      return Promise.resolve({
+        writable: new WritableStream({
+          write(chunk) { H(OP.WEBTRANSPORT_BYTES, 'send', '' + id, sid, wholeBuffer(bytesOf(chunk) || new Uint8Array(0))); },
+          close() { H(OP.WEBTRANSPORT, 'fin', '' + id, sid); },
+        }),
+        readable: new ReadableStream({
+          pull(c) {
+            const d = H(OP.WEBTRANSPORT_BYTES | 0x10000, 'recv', '' + id, sid);
+            if (d && d.byteLength) c.enqueue(new Uint8Array(d));
+            else c.close();
+          },
+        }),
+      });
+    }
+    close(info) {
+      if (this._id !== null) H(OP.WEBTRANSPORT, 'close', '' + this._id, String(info?.closeCode || 0));
+      if (this._okClosed) this._okClosed(info || { closeCode: 0, reason: '' });
+    }
+  }
+
+  class ServiceWorkerRegistration extends EventTarget {
+    constructor(scope, scriptUrl) {
+      super();
+      this.scope = scope;
+      this.active = { scriptURL: scriptUrl, state: 'activated', postMessage: (msg) => H(OP.SERVICE_WORKER, 'post', scope, JSON.stringify(msg)) };
+      this.installing = null;
+      this.waiting = null;
+    }
+    update() { return Promise.resolve(this); }
+    unregister() { H(OP.SERVICE_WORKER, 'unregister', this.scope); return Promise.resolve(true); }
+  }
+  const serviceWorker = Object.assign(new EventTarget(), {
+    controller: null,
+    ready: Promise.resolve(new ServiceWorkerRegistration(location.origin + '/', '')),
+    register(url, opts) {
+      const scriptUrl = resolveUrl(String(url));
+      const scope = opts && opts.scope ? resolveUrl(String(opts.scope)) : location.origin + '/';
+      const ok = H(OP.SERVICE_WORKER, 'register', scope, scriptUrl);
+      if (ok === '!') return Promise.reject(domError('ServiceWorker registration rejected', 'SecurityError'));
+      const reg = new ServiceWorkerRegistration(scope, scriptUrl);
+      this.controller = reg.active;
+      this.ready = Promise.resolve(reg);
+      return Promise.resolve(reg);
+    },
+    getRegistration(scope) {
+      const sc = scope ? resolveUrl(String(scope)) : location.href;
+      const url = H(OP.SERVICE_WORKER, 'get', sc);
+      return Promise.resolve(url ? new ServiceWorkerRegistration(sc, url) : undefined);
+    },
+    getRegistrations() {
+      const url = H(OP.SERVICE_WORKER, 'get', location.href);
+      return Promise.resolve(url ? [new ServiceWorkerRegistration(location.origin + '/', url)] : []);
+    },
+  });
+
+  const credentials = {
+    create(opts) {
+      const r = H(OP.CREDENTIALS, 'create', JSON.stringify(opts || {}));
+      if (!r || r.startsWith('!')) return Promise.reject(domError(r ? r.slice(1) : 'WebAuthn create failed', 'NotAllowedError'));
+      try { return Promise.resolve(JSON.parse(r)); } catch (e) { return Promise.reject(e); }
+    },
+    get(opts) {
+      const r = H(OP.CREDENTIALS, 'get', JSON.stringify(opts || {}));
+      if (!r || r.startsWith('!')) return Promise.reject(domError(r ? r.slice(1) : 'Credentials get failed', 'NotAllowedError'));
+      try { return Promise.resolve(JSON.parse(r)); } catch (e) { return Promise.reject(e); }
+    },
+  };
   // Observers: everything counts as on screen and at its laid-out size, once, soon after
   // it is observed (pages use them to start lazy loading and animations).
   // Watched elements are checked against the viewport after layouts (every 100 ms while
@@ -6469,6 +6882,7 @@
       vendor: '', vendorSub: '', language: 'en-US', languages: ['en-US', 'en'], platform: 'SexOS', onLine: true, cookieEnabled: true, doNotTrack: null, globalPrivacyControl: true,
       hardwareConcurrency: 4, maxTouchPoints: 0, pdfViewerEnabled: false, webdriver: false, plugins: [], mimeTypes: [], javaEnabled: () => false,
       mediaCapabilities, sendBeacon, gpu: new GPU(),
+      serviceWorker, credentials,
       mediaDevices, permissions: { query: permissionQuery } },
     screen: { get width() { return view()[0]; }, get height() { return view()[1]; } },
     history,
@@ -6495,7 +6909,8 @@
     BaseAudioContext, AudioContext, webkitAudioContext: AudioContext, OfflineAudioContext, OfflineAudioCompletionEvent, AudioNode, AudioParam,
     AudioDestinationNode, AudioScheduledSourceNode, AudioBuffer, AudioBufferSourceNode, AudioListener, GainNode, OscillatorNode, PeriodicWave,
     ConstantSourceNode, BiquadFilterNode, DelayNode, StereoPannerNode, ChannelSplitterNode, ChannelMergerNode, DynamicsCompressorNode,
-    AnalyserNode, MediaStreamAudioSourceNode, MediaElementAudioSourceNode, MediaStreamAudioDestinationNode,
+    AnalyserNode, MediaStreamAudioSourceNode, MediaElementAudioSourceNode, MediaStreamAudioDestinationNode, AudioWorklet, AudioWorkletNode,
+    EventSource, WebTransport, ServiceWorkerRegistration, showOpenFilePicker,
     RTCPeerConnection, RTCSessionDescription, RTCIceCandidate, RTCRtpSender, RTCRtpReceiver, RTCRtpTransceiver, RTCDataChannel,
     RTCPeerConnectionIceEvent, RTCPeerConnectionIceErrorEvent, RTCTrackEvent, RTCDataChannelEvent, RTCStatsReport, RTCCertificate,
     webkitRTCPeerConnection: RTCPeerConnection,
@@ -6505,7 +6920,7 @@
     WebGLRenderbuffer, WebGLVertexArrayObject, WebGLUniformLocation, WebGLActiveInfo, WebGLShaderPrecisionFormat,
     WebGLQuery, WebGLSampler, WebGLSync, WebGLTransformFeedback,
     GPU, GPUAdapter, GPUDevice, GPUBuffer, GPUTexture, GPUTextureView, GPUSampler, GPUShaderModule, GPUBindGroup,
-    GPUBindGroupLayout, GPUPipelineLayout, GPURenderPipeline, GPUCommandEncoder, GPUCommandBuffer, GPURenderPassEncoder, GPURenderBundleEncoder, GPURenderBundle,
+    GPUBindGroupLayout, GPUPipelineLayout, GPURenderPipeline, GPUComputePipeline, GPUCommandEncoder, GPUCommandBuffer, GPURenderPassEncoder, GPUComputePassEncoder, GPURenderBundleEncoder, GPURenderBundle,
     GPUQueue, GPUCanvasContext, GPUBufferUsage, GPUTextureUsage, GPUShaderStage, GPUMapMode, GPUColorWrite,
     ImageBitmap, createImageBitmap,
     fetch, Request, Response, Headers, ReadableStream, ReadableStreamDefaultReader, ReadableStreamDefaultController,

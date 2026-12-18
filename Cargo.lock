@@ -9991,7 +9991,10 @@ name = "sex-fetch"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "brotli-decompressor 5.0.3",
  "psl",
+ "ruzstd",
+ "wuff",
  "zune-inflate",
 ]
 
@@ -14161,6 +14164,7 @@ dependencies = [
  "sex-extensions",
  "sex-fetch",
  "sex-gl",
+ "sex-http",
  "sex-ice",
  "sex-image",
  "sex-js",
@@ -14168,6 +14172,7 @@ dependencies = [
  "sex-pdx",
  "sex-rtc",
  "sex-shields",
+ "sex-tls",
  "sex-uvc",
  "sex-web",
  "sex-webaudio",
