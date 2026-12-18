@@ -115,6 +115,7 @@ crates = [
   "apps/git/Cargo.toml",
   "apps/btm/Cargo.toml",
   "apps/yazi/Cargo.toml",
+  "apps/delta/Cargo.toml",
   "apps/chastity/Cargo.toml",
   "apps/python/Cargo.toml",
   "apps/store/Cargo.toml",
