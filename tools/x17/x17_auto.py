@@ -13,6 +13,9 @@ Every 20 s:
      "x17-selfbuild-kit" (rustc, cargo, clang, wild, sexbuild, stage.tar) and writes it to
      the x17 through the Tether app's bridge (`tether-bridge call fs_write`, as
      tools/x17_release.py does for large programs), to the fixed paths in KIT_FILES.
+     A soak request {"run": RUN, "version": V, "soak": true, "count": 10} runs
+     tools/x17/update_soak.py: that build signed as V..V+count-1, installed one after
+     another, then `update rollback` (megawave 6 P14 proof); report in soak-V.json.
      A models request {"models": true} writes every *.gguf in ~/Projects/Sex/models to the
      x17's /models/ the same way (for Zebra's GPU checks).
 Only numbers and booleans are read from a request; nothing in it is run as a command.
@@ -35,6 +38,7 @@ BRIDGE_PORT = '7278'  # the port in the x17's /data/tether/tether.cfg since 12-1
 BRIDGE_PIN = '482910'  # the pairing PIN the x17's Tether app already knows (Andreas: run the bridge yourself)
 STATUS = AUTO / 'status.json'
 RELEASE = AUTO / 'x17_release.py'  # merged master's copy, see update_from_master
+SOAK = AUTO / 'update_soak.py'  # the same, for soak requests
 MODELS = SEX / 'models'  # GGUF files copied to the x17's /models/ by a models request
 KIT_ARTIFACT = 'x17-selfbuild-kit'
 # artifact file (inside its work folders) -> path on the x17 (Self-build thread, 12-18)
@@ -87,6 +91,12 @@ def update_from_master():
         RELEASE.with_suffix('.new').write_bytes(rel.stdout)
         RELEASE.with_suffix('.new').replace(RELEASE)
         log('x17_release.py updated from master')
+    soak = subprocess.run(['git', '-C', str(SEX), 'show', 'origin/master:tools/x17/update_soak.py'], capture_output=True, timeout=30)
+    if soak.returncode == 0 and soak.stdout and (not SOAK.exists() or soak.stdout != SOAK.read_bytes()):
+        compile(soak.stdout, 'tools/x17/update_soak.py', 'exec')
+        SOAK.with_suffix('.new').write_bytes(soak.stdout)
+        SOAK.with_suffix('.new').replace(SOAK)
+        log('update_soak.py updated from master')
     new = subprocess.run(['git', '-C', str(SEX), 'show', f'origin/master:{UPSTREAM}'], capture_output=True, timeout=30)
     if new.returncode != 0 or not new.stdout or new.stdout == me.read_bytes():
         return
@@ -208,6 +218,7 @@ def handle(req: Path):
         if d.get('models') is True:
             return handle_models(req, name)
         run, version = int(d['run']), int(d['version'])
+        soak = int(d['count']) if d.get('soak') is True else 0
         nvidia, no_programs = bool(d.get('nvidia', False)), bool(d.get('no_programs', False))
         skip_update = bool(d.get('skip_update', False))
     except Exception as e:  # malformed: park it with the reason
@@ -216,6 +227,10 @@ def handle(req: Path):
         return
     cmd = [sys.executable, str(RELEASE if RELEASE.exists() else SEX / 'tools/x17_release.py'), '--run', str(run), '--version', str(version),
            '--host', mac_ip()] + (['--nvidia'] if nvidia else []) + (['--no-programs'] if no_programs else []) + (['--skip-update'] if skip_update else [])
+    if soak:
+        # P14 proof: `count` signed updates of one build in a row, then a rollback.
+        cmd = [sys.executable, str(SOAK if SOAK.exists() else SEX / 'tools/x17/update_soak.py'), '--run', str(run),
+               '--first-version', str(version), '--count', str(soak), '--host', mac_ip()] + (['--no-rollback'] if d.get('no_rollback') else [])
     write_status(state='installing', request=name, run=run, version=version)
     log(f'{name}: waiting for run {run}')
     with open(DONE / f'{name}.log', 'w') as out:
@@ -227,7 +242,7 @@ def handle(req: Path):
         else:
             out.write(f'[auto] {" ".join(cmd)}\n'); out.flush()
             rc = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, cwd=str(SEX), env={**os.environ, 'SEXOS_ROOT': str(SEX)}).returncode
-            if rc != 0 and 'programs not written' in (DONE / f'{name}.log').read_text(errors='replace'):
+            if rc != 0 and not soak and 'programs not written' in (DONE / f'{name}.log').read_text(errors='replace'):
                 # Large programs need the Tether app's bridge: wait for it (Tether autostarts
                 # on the x17 since PR 1173), then write the programs again without an update.
                 out.write('[auto] waiting up to 15 min for the x17 Tether app on the bridge\n'); out.flush()
