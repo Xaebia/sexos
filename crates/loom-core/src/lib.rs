@@ -27,6 +27,7 @@ pub mod dupes;
 pub mod glob;
 pub mod hash;
 pub mod journal;
+pub mod print_dialog;
 pub mod rename;
 pub mod session;
 pub mod tags;

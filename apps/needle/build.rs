@@ -1,6 +1,8 @@
 // An ordinary program's stack, as on Linux.
 fn main() {
-    println!("cargo:rustc-link-arg-bins=-zstack-size=8388608");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        println!("cargo:rustc-link-arg-bins=-zstack-size=8388608");
+    }
     // The loader refuses code holding WRPKRU/XRSTOR bytes; a displacement can hold them
     // by chance. scripts/sexos_build_trace.sh then relinks with SEX_LAYOUT_SEED, which
     // moves every section.

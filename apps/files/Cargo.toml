@@ -23,3 +23,4 @@ sex-diskimage = { path = "../../crates/sex-diskimage" }
 sex-volumes = { path = "../../crates/sex-volumes" }
 loom-remote = { path = "../../crates/loom-remote" }
 sex-ssh = { path = "../../crates/sex-ssh" }
+sex-print = { path = "../../crates/sex-print" }

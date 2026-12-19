@@ -168,6 +168,9 @@ pub fn configure(h: &mut impl Hardware, rx_ring: u64, tx_ring: u64, buffer: u16)
     h.write(RX_DESC_HIGH, (rx_ring >> 32) as u32);
     h.write(RX_DESC_LOW, rx_ring as u32);
     h.write8(CFG9346, CFG_LOCK);
+    // Note: Realtek hardware multicast filter (`MAR0`) is zeroed here; IPv4/IPv6 mDNS
+    // discovery on bare-metal r8169 requires either populating MAR0 hashes or using
+    // unicast fallback (`needle discover <IP>`) until MAR0 multicast hash programming is added.
     h.write(MAR0, 0);
     h.write(MAR0 + 4, 0);
     mask(h);
