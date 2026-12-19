@@ -1,0 +1,48 @@
+# The installer link survives its Whorl window closing (parked in the SilkBar) and a new Whorl window picks it up after a Quit (2026-12-19).
+# Live checks over the tether: the state line every program reads says this window
+# holds the link, the friendly words work, and a word that is not an address is not
+# dialled. The window-close part needs a person at the x17: close the Whorl window,
+# open Spindle again, and within 45 s the Mac's tether log shows a new session with
+# "picking up the saved tether" and no typing.
+name = "pr-tether-pickup"
+about = "installer link: /system/tether.link says up, tether words understood, no dialling of plain words"
+proof = "P3"
+
+[[step]]
+send = "tether status"
+wait = 4
+expect = ['up to \d+\.\d+\.\d+\.\d+:7177']
+
+[[step]]
+sleep = 12
+
+[[step]]
+send = "cat /system/tether.link"
+wait = 4
+expect = ['SEXOS-TETHER-LINK 1 owner=\d+ at=\d+ state=up to=\d+\.\d+\.\d+\.\d+ port=7177']
+
+[[step]]
+send = "tether mac"
+wait = 3
+expect = ["not the Mac's address"]
+forbid = ['connecting to mac']
+
+[[step]]
+send = "tether 192.168.1.236 7177"
+wait = 3
+forbid = ['(?i)usage']
+
+[[step]]
+send = "silk windows"
+wait = 4
+expect = ['ok']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw shell.spindle.holds_link"
+wait = 4
+expect = ['holds_link\] target=\d+ holds=1']
