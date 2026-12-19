@@ -20,7 +20,7 @@ accesskit = { version = "0.25.2", default-features = false }
 # BSD-3-Clause. Anti-aliased shapes; the same version sex-canvas uses.
 tiny-skia = { version = "0.11.4", default-features = false, features = ["no-std-float"] }
 libm = "0.2"
-sex-font = { path = "../sex-font", default-features = false }
+sex-font = { path = "../sex-font", default-features = false, features = ["alloc"] }
 sex-icons = { path = "../sex-icons" }
 sex-theme = { path = "../sex-theme" }
 sex-l10n = { path = "../sex-l10n" }

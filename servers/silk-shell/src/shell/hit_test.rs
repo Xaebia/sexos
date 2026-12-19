@@ -50,9 +50,9 @@ unsafe fn hit_test_surface_chrome(x: i32, y: i32, sid: u64) -> Option<HitTarget>
 
     // Compact (borderless) mode: 6px*scale resize edges/corners + 10px*scale top drag strip.
     // Content clicks below the top strip pass straight through to the application.
-    let rz = (chrome_metrics().px(6) as i32).max(FRAME_RESIZE_ZONE_PX);
+    let rz = (chrome_metrics().px_pct(6) as i32).max(FRAME_RESIZE_ZONE_PX);
     if !top_bar {
-        let top_drag = (chrome_metrics().px(10) as i32).max(10);
+        let top_drag = (chrome_metrics().px_pct(10) as i32).max(10);
         return match hypr_ux::compact_chrome_hit(x, y, sx, sy, sw, sh, rz, top_drag) {
             hypr_ux::CompactHit::ResizeEdge => Some(HitTarget::FrameChrome { frame_id, kind: FRAME_CHROME_RESIZE }),
             hypr_ux::CompactHit::TopDragStrip => Some(HitTarget::FrameChrome { frame_id, kind: FRAME_CHROME_RIM }),

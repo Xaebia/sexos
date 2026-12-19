@@ -28,6 +28,9 @@ use sex_theme::candy_ui::{
 };
 use sex_theme::Mode;
 
+use crate::a11y_settings::{
+    A11yConfig, A11yValidationError, ColorFilterMode, ScreenReaderVerbosity,
+};
 use crate::about::Facts as KernelFacts;
 use crate::facts;
 use crate::grants;
@@ -1281,6 +1284,12 @@ pub enum UiAction {
     ResetCloseOverrides,
     /// Clear one remembered per-app close override bit (`0..=30`).
     ResetCloseOverride(u8),
+    /// Step UI font scale percentage (`FONT_SCALE_PCT`) via `A11yConfig::step_font_scale`.
+    StepA11yFontScale(i16),
+    /// Apply `A11yConfig::high_contrast_preset()` atomically.
+    ApplyA11yHighContrastPreset,
+    /// Reset accessibility settings to `A11yConfig::standard()`.
+    ResetA11yDefaults,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1484,6 +1493,7 @@ pub struct Track {
     pub w: i32,
     pub min: i32,
     pub max: i32,
+    pub rtl: bool,
 }
 
 /// Where an open pop-up menu hangs.
@@ -1689,6 +1699,21 @@ impl GuiState {
         self.clear_hits();
     }
 
+    /// Mirrors hit rectangles, slider tracks, and open menu bounds horizontally
+    /// across `0..wi` to match [`Glyphs::end_mirror`].
+    pub fn mirror_rtl(&mut self, wi: i32) {
+        for hit in self.hits[..self.hit_count].iter_mut().flatten() {
+            hit.x = wi - hit.x - hit.w;
+        }
+        for track in self.tracks[..self.track_count].iter_mut().flatten() {
+            track.x = wi - track.x - track.w;
+            track.rtl = true;
+        }
+        if let Some(ref mut rect) = self.menu_rect {
+            rect.x = wi - rect.x - rect.w;
+        }
+    }
+
     /// The slider track drawn for `key` in the last frame.
     pub fn track(&self, key: u16) -> Option<Track> {
         self.tracks[..self.track_count].iter().flatten().copied().find(|t| t.key == key)
@@ -1762,13 +1787,124 @@ impl GuiState {
     }
 
     pub fn palette(&self, values: &Config) -> CandyPalette {
-        let mode = Mode::from_setting(values.value(id::THEME));
+        let mode = if values.value(id::HIGH_CONTRAST) != 0 {
+            Mode::HighContrast
+        } else {
+            Mode::from_setting(values.value(id::THEME))
+        };
         noir_palette(mode, values.value(id::ACCENT))
     }
 
     pub fn scroll_by(&mut self, delta: i32) {
         self.scroll_y = (self.scroll_y + delta).clamp(0, 2400);
     }
+}
+
+const A11Y_CONFIG_IDS: crate::a11y_settings::A11yConfigIds = crate::a11y_settings::A11yConfigIds {
+    font_scale_pct: id::FONT_SCALE_PCT,
+    cursor_scale_pct: id::CURSOR_SCALE_PCT,
+    high_contrast: id::HIGH_CONTRAST,
+    reduce_transparency: id::REDUCE_TRANSPARENCY,
+    animations: id::ANIMATIONS,
+    colour_filter: id::COLOUR_FILTER,
+    screen_reader: id::SCREEN_READER,
+    reader_verbosity: id::READER_VERBOSITY,
+    sticky_keys: id::STICKY_KEYS,
+    sticky_timeout_ms: id::STICKY_TIMEOUT_MS,
+    slow_keys: id::SLOW_KEYS,
+    slow_delay_ms: id::SLOW_DELAY_MS,
+    bounce_keys: id::BOUNCE_KEYS,
+    bounce_ms: id::BOUNCE_MS,
+};
+
+/// Maps `sex_config` values into a validated [`A11yConfig`].
+pub fn a11y_config_from(values: &Config) -> A11yConfig {
+    let cfg = A11yConfig::from_config_ids(A11Y_CONFIG_IDS, |key| values.value(key));
+    let mut round_trip = A11yConfig::standard();
+    for (k, v) in cfg.to_kv_pairs() {
+        let _ = round_trip.apply_kv(k, &v);
+    }
+    round_trip.clamped()
+}
+
+/// Converts an [`A11yConfig`] into `(key_id, value)` pairs for batch persistence.
+pub fn a11y_config_pairs(cfg: &A11yConfig) -> [(u16, i32); 14] {
+    cfg.to_config_pairs(A11Y_CONFIG_IDS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_a11y_card(
+    buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut GuiState, m: &Model, pal: &CandyPalette,
+    x: i32, mut y: i32, cw: i32, top: i32, bot: i32,
+) -> i32 {
+    let start = y;
+    let cfg = a11y_config_from(&m.values);
+    draw_sans_bold(buf, w, h, g, x + 4, y, cw, 13, b"Accessibility Presets & Live Preview", pal.text);
+    y += 24;
+    let card_h = 112;
+    if y + card_h >= top - 40 && y <= bot + 40 {
+        draw_noir_card(buf, w, h, x, y, cw, card_h, 12, pal);
+        let body_px = cfg.scaled_px(14);
+        let valid_tag = match cfg.validate() {
+            Ok(()) => alloc::string::String::from("Validated"),
+            Err(errs) => match errs.first() {
+                Some(A11yValidationError::FontScaleOutOfRange(_)) => alloc::string::String::from("Font out of range"),
+                Some(A11yValidationError::CursorScaleOutOfRange(_)) => alloc::string::String::from("Cursor out of range"),
+                Some(A11yValidationError::StickyTimeoutOutOfRange(_)) => alloc::string::String::from("Sticky timeout out of range"),
+                Some(A11yValidationError::SlowKeysDelayOutOfRange(_)) => alloc::string::String::from("Slow delay out of range"),
+                Some(A11yValidationError::BounceKeysDebounceOutOfRange(_)) => alloc::string::String::from("Bounce window out of range"),
+                None => alloc::string::String::from("Clamped"),
+            },
+        };
+        let summary = alloc::format!(
+            "Body 14px -> {}px ({}%)  |  Cursor {}%  |  Whisper: {}  |  {}",
+            body_px,
+            cfg.font_scale_pct,
+            cfg.cursor_scale_pct,
+            cfg.screen_reader.label(),
+            valid_tag
+        );
+        draw_sans(buf, w, h, g, x + 16, y + 14, cw - 32, summary.as_bytes(), pal.text);
+
+        let filter_note = alloc::format!(
+            "Colour filter: {} ({})  |  High contrast: {}",
+            cfg.color_filter.label(),
+            if cfg.color_filter.is_active() { "active" } else { "off" },
+            if cfg.high_contrast { "ON" } else { "off" }
+        );
+        draw_sans_sm(buf, w, h, g, x + 16, y + 36, cw - 120, filter_note.as_bytes(), pal.text_dim);
+
+        // Live color filter preview swatches (R, G, B transformed via ColorFilterMode::apply_rgb).
+        for (idx, (sr, sg, sb)) in [(225u8, 29u8, 72u8), (16, 185, 129), (56, 189, 248)].iter().enumerate() {
+            let (r, gr, b) = cfg.color_filter.apply_rgb(*sr, *sg, *sb);
+            let rgb = ((r as u32) << 16) | ((gr as u32) << 8) | (b as u32);
+            fill_rounded_rect(buf, w, h, x + cw - 82 + idx as i32 * 22, y + 33, 16, 16, 4, rgb);
+        }
+
+        let by = y + 66;
+        let dec_act = UiAction::StepA11yFontScale(-10);
+        draw_candy_button(buf, w, h, x + 16, by, 44, 28, 7, ButtonStyle::Normal, gui.btn_state(dec_act), pal);
+        draw_sans_bold(buf, w, h, g, x + 28, by + 7, 28, 12, b"A-", pal.text);
+        gui.push_hit(x + 16, by, 44, 28, dec_act);
+
+        let inc_act = UiAction::StepA11yFontScale(10);
+        draw_candy_button(buf, w, h, x + 68, by, 44, 28, 7, ButtonStyle::Normal, gui.btn_state(inc_act), pal);
+        draw_sans_bold(buf, w, h, g, x + 78, by + 7, 28, 12, b"A+", pal.text);
+        gui.push_hit(x + 68, by, 44, 28, inc_act);
+
+        let hc_act = UiAction::ApplyA11yHighContrastPreset;
+        let hc_style = if cfg.high_contrast { ButtonStyle::Primary } else { ButtonStyle::Normal };
+        draw_candy_button(buf, w, h, x + 124, by, 164, 28, 7, hc_style, gui.btn_state(hc_act), pal);
+        draw_sans(buf, w, h, g, x + 136, by + 6, 140, b"High Contrast Preset", button_text_color(hc_style, pal));
+        gui.push_hit(x + 124, by, 164, 28, hc_act);
+
+        let std_act = UiAction::ResetA11yDefaults;
+        draw_candy_button(buf, w, h, x + 298, by, 136, 28, 7, ButtonStyle::Normal, gui.btn_state(std_act), pal);
+        draw_sans(buf, w, h, g, x + 310, by + 6, 112, b"Standard Defaults", pal.text);
+        gui.push_hit(x + 298, by, 136, 28, std_act);
+    }
+    y += card_h + 24;
+    y - start
 }
 
 /// Renders the remembered per-app Close-to-Tray / Quit overrides card under Apps & Notifications.
@@ -1862,7 +1998,14 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
         return;
     }
     gui.clear_hits();
-    follow_language(m.values.value(id::LANGUAGE));
+    let lang_val = m.values.value(id::LANGUAGE);
+    follow_language(lang_val);
+    let rtl = sex_l10n::LANGUAGES
+        .get(lang_val.max(0) as usize)
+        .is_some_and(|l| l.direction == sex_l10n::Direction::Rtl);
+    if rtl {
+        g.begin_mirror();
+    }
     let pal = gui.palette(&m.values);
     let (wi, hi) = (w as i32, h as i32);
 
@@ -1991,6 +2134,8 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
         let mut used = panes::render_groups(buf, w, h, g, gui, m, &pal, cx, content_y, cw, groups, body_top, body_bottom);
         if gui.view == SidebarView::Apps {
             used += render_close_overrides_card(buf, w, h, g, gui, m, &pal, cx, content_y + used, cw, body_top, body_bottom);
+        } else if gui.view == SidebarView::Accessibility {
+            used += render_a11y_card(buf, w, h, g, gui, m, &pal, cx, content_y + used, cw, body_top, body_bottom);
         }
         used
     } else {
@@ -2030,13 +2175,6 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
         gui.push_hit(reset_x, btn_y, reset_w, btn_h, UiAction::ResetDefaults);
     }
 
-    if let Some(ref entry) = m.entry {
-        render_password_modal(buf, w, h, g, gui, entry, m, &pal);
-    }
-    if gui.wink.is_some() {
-        render_wink_sheet(buf, w, h, g, gui, &pal);
-    }
-
     // Status line: what the last change did.
     let status_y = hi - STATUS_H;
     fill_solid(buf, w, h, SIDEBAR_W + 1, status_y, wi - SIDEBAR_W - 1, STATUS_H, pal.bg);
@@ -2045,6 +2183,16 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
     }
 
     panes::render_menu(buf, w, h, g, gui, m, &pal);
+    if rtl {
+        g.end_mirror(buf, w, h, 0, wi);
+        gui.mirror_rtl(wi);
+    }
+    if let Some(ref entry) = m.entry {
+        render_password_modal(buf, w, h, g, gui, entry, m, &pal);
+    }
+    if gui.wink.is_some() {
+        render_wink_sheet(buf, w, h, g, gui, &pal);
+    }
 }
 
 /// Helper: draws a setting label + description + toggle switch inside a card row.
@@ -4299,7 +4447,7 @@ fn render_language(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mu
     let input = match lang.input {
         sex_l10n::Input::Pinyin => "Types with Pinyin input (Super+Ctrl+Space).",
         sex_l10n::Input::Zhuyin => "Zhuyin input is coming; Pinyin works today.",
-        sex_l10n::Input::Japanese => "Japanese input (romaji to kana and kanji) is coming.",
+        sex_l10n::Input::Japanese => "Types Japanese with Japanese (Romaji) input (Super+Ctrl+Space).",
         sex_l10n::Input::Hangul => "Types Korean with the Korean (2-set) keyboard: syllables build as you type.",
         sex_l10n::Input::Vietnamese => "Types Vietnamese with the Vietnamese (Telex) keyboard: aa, ow, dd and the tone keys s f r x j.",
         _ => "",
@@ -5235,5 +5383,56 @@ mod snapshots {
         gui.view = SidebarView::Trackpad;
         render_gui(&mut buf[..sw * sh], sw, sh, &mut g, &mut gui, &m);
         dump("short", &buf[..sw * sh], sw, sh);
+    }
+
+    #[test]
+    fn live_language_switch_en_ar_ja_en_mirrors_rtl_and_restores_ltr() {
+        let (w, h) = (1040, 700);
+        let mut buf = vec![0u32; w * h];
+        let mut g = Glyphs::new();
+        let mut gui = GuiState::new();
+        gui.view = SidebarView::Language;
+
+        let en_idx = sex_config::LANGUAGES.iter().position(|&t| t == "en").unwrap() as i32;
+        let ar_idx = sex_config::LANGUAGES.iter().position(|&t| t == "ar").unwrap() as i32;
+        let ja_idx = sex_config::LANGUAGES.iter().position(|&t| t == "ja").unwrap() as i32;
+
+        // 1. English (LTR): sidebar hit sits on the left half.
+        let mut cfg = Config::new();
+        cfg.set(id::LANGUAGE, en_idx).unwrap();
+        let m_en = Model::new(cfg.clone());
+        render_gui(&mut buf, w, h, &mut g, &mut gui, &m_en);
+        let en_side_x = gui.hits[..gui.hit_count].iter().flatten()
+            .find(|hit| hit.action == UiAction::SelectView(SidebarView::Language))
+            .unwrap().x;
+        assert!(en_side_x < SIDEBAR_W, "LTR sidebar hit on left: {en_side_x}");
+
+        // 2. Arabic (RTL): sidebar and hits mirror to the right half cleanly.
+        cfg.set(id::LANGUAGE, ar_idx).unwrap();
+        let m_ar = Model::new(cfg.clone());
+        render_gui(&mut buf, w, h, &mut g, &mut gui, &m_ar);
+        let ar_side_x = gui.hits[..gui.hit_count].iter().flatten()
+            .find(|hit| hit.action == UiAction::SelectView(SidebarView::Language))
+            .unwrap().x;
+        assert!(ar_side_x > (w as i32) - SIDEBAR_W, "RTL sidebar hit mirrored right: {ar_side_x}");
+
+        // 3. Japanese (LTR): sidebar returns to left half.
+        cfg.set(id::LANGUAGE, ja_idx).unwrap();
+        let m_ja = Model::new(cfg.clone());
+        render_gui(&mut buf, w, h, &mut g, &mut gui, &m_ja);
+        let ja_side_x = gui.hits[..gui.hit_count].iter().flatten()
+            .find(|hit| hit.action == UiAction::SelectView(SidebarView::Language))
+            .unwrap().x;
+        assert_eq!(ja_side_x, en_side_x);
+
+        // 4. Back to English.
+        cfg.set(id::LANGUAGE, en_idx).unwrap();
+        let m_en2 = Model::new(cfg);
+        render_gui(&mut buf, w, h, &mut g, &mut gui, &m_en2);
+        let en2_side_x = gui.hits[..gui.hit_count].iter().flatten()
+            .find(|hit| hit.action == UiAction::SelectView(SidebarView::Language))
+            .unwrap().x;
+        assert_eq!(en2_side_x, en_side_x);
+        follow_language(0);
     }
 }

@@ -18,6 +18,10 @@ alloc = []
 inspect = []
 
 [[test]]
+name = "bidi_vectors"
+required-features = ["alloc"]
+
+[[test]]
 name = "fallback"
 required-features = ["bundled-fonts"]
 
@@ -53,3 +57,10 @@ required-features = ["bundled-fonts"]
 # MIT/Apache-2.0, zero-allocation, no_std. `no-std-float` supplies the few float
 # helpers it needs without std; the outline coordinates leave it as plain numbers.
 ttf-parser = { version = "0.25", default-features = false, features = ["no-std-float", "opentype-layout"] }
+
+[dev-dependencies]
+flate2 = "1"
+
+[[test]]
+name = "bidi_conformance"
+required-features = ["alloc"]

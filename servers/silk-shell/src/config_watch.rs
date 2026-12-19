@@ -38,6 +38,8 @@ struct Watch {
     motion_owed: bool,
     /// Target UI scale factor (`1..=3`) still stepping toward Display.
     scale_target: Option<u32>,
+    /// Target UI scale percentage (`100..=300`) when using fractional scaling.
+    scale_target_pct: Option<u16>,
     /// Last UI scale before stepping, to detect `fit_scale` clamping.
     scale_prev: u32,
     /// The bar clock's time zone still has to reach Display.
@@ -65,7 +67,7 @@ struct Watch {
 
 static mut WATCH: Watch = Watch {
     copy: Config::new(), seen: None, target: 0, asked: Asked::Nothing, asked_at: 0, last_poll: 0,
-    queue: [(0, 0); QUEUE], queued: 0, look_owed: false, motion_owed: false, scale_target: None, scale_prev: 0,
+    queue: [(0, 0); QUEUE], queued: 0, look_owed: false, motion_owed: false, scale_target: None, scale_target_pct: None, scale_prev: 0,
     zone_owed: false, volume_owed: false, mute_owed: false, time_owed: false, pointer_owed: false, pointer_at: 0,
     walked: false, rows: [0; ROWS], row_count: 0, present_owed: 0, absent: 0,
 };
@@ -83,10 +85,24 @@ pub fn default_browser() -> &'static str { choice(id::OPEN_PAGE).unwrap_or("kale
 /// Configured default music & audio player (`open.audio`), falling back to `"qupid"`.
 pub fn default_audio() -> &'static str { choice(id::OPEN_AUDIO).unwrap_or("qupid") }
 /// Cancels any pending config-driven scale step (e.g. when the user steps scale via hotkey).
-pub fn clear_scale_target() { watch().scale_target = None; }
+pub fn clear_scale_target() {
+    let w = watch();
+    w.scale_target = None;
+    w.scale_target_pct = None;
+}
 /// Called when Display confirms a new applied UI scale.
 pub fn on_display_scale_applied(applied: u32) {
     let w = watch();
+    let applied_pct = sex_pdx::desktop_style::ui_scale_pct();
+    if let Some(target_pct) = w.scale_target_pct {
+        if applied_pct == target_pct {
+            w.scale_target = None;
+            w.scale_target_pct = None;
+        } else {
+            give_scale(w);
+        }
+        return;
+    }
     if let Some(target) = w.scale_target {
         if applied == target || applied == w.scale_prev {
             w.scale_target = None;
@@ -238,8 +254,13 @@ fn take(w: &mut Watch, key: u16, value: i32) {
     sex_pdx::serial_record!("[shell.config.changed] key={} value={}", key, value);
     if before == value { return; }
     match key {
-        // The theme, and Reduce transparency, ride with the look (`theme_glue`).
-        id::WALLPAPER | id::NIGHT_LIGHT | id::THEME | id::ACCENT | id::REDUCE_TRANSPARENCY => show_look(w),
+        // The theme, and Reduce transparency / High contrast, ride with the look (`theme_glue`).
+        id::WALLPAPER | id::NIGHT_LIGHT | id::THEME | id::ACCENT | id::REDUCE_TRANSPARENCY | id::HIGH_CONTRAST => {
+            if key == id::HIGH_CONTRAST {
+                unsafe { crate::access_glue::setting(key, value); }
+            }
+            show_look(w);
+        }
         id::ANIMATIONS => give_animations(w),
         id::SCALE => request_scale(w),
         id::ZONE => show_zone(w),
@@ -247,6 +268,10 @@ fn take(w: &mut Watch, key: u16, value: i32) {
         id::MUTE => give_mute(w),
         id::NTP => give_network_time(w),
         id::REPEAT_DELAY | id::REPEAT_RATE | id::CAPS_AS_CTRL => keyboard(w),
+        id::LANGUAGE | id::FORMATS => unsafe {
+            crate::spotlight_glue::catalog_changed();
+            crate::meta_hub_glue::mark_dirty();
+        },
         id::BLUETOOTH => crate::bt_panel::set_power(value != 0),
         id::TRACKPAD_SPEED | id::TRACKPAD_ACCEL | id::SCROLL_SPEED | id::NATURAL_SCROLL | id::TAP_TO_CLICK | id::GESTURES | id::MOUSE_SPEED => give_pointer(w),
         id::WIDGETS => unsafe { crate::widgets_glue::set(value != 0) },
@@ -263,7 +288,18 @@ fn take(w: &mut Watch, key: u16, value: i32) {
             crate::set_silkbar_autohide(value != 0);
             crate::meta_hub_glue::mark_dirty();
         },
-        id::MAGNIFIER_ZOOM | id::COLOUR_FILTER | id::STICKY_KEYS | id::SLOW_KEYS | id::BOUNCE_KEYS | id::SCREEN_READER => unsafe { crate::access_glue::setting(key, value) },
+        id::MAGNIFIER_ZOOM
+        | id::COLOUR_FILTER
+        | id::STICKY_KEYS
+        | id::SLOW_KEYS
+        | id::BOUNCE_KEYS
+        | id::SCREEN_READER
+        | id::FONT_SCALE_PCT
+        | id::CURSOR_SCALE_PCT
+        | id::READER_VERBOSITY
+        | id::STICKY_TIMEOUT_MS
+        | id::SLOW_DELAY_MS
+        | id::BOUNCE_MS => unsafe { crate::access_glue::setting(key, value) },
         _ => {}
     }
 }
@@ -334,25 +370,32 @@ fn give_animations(w: &mut Watch) {
 
 fn request_scale(w: &mut Watch) {
     let width = unsafe { crate::desktop_width().max(0) as u32 };
-    let raw = sex_pdx::config::schema::resolve_display_scale(w.copy.value(id::SCALE), width);
+    let setting = w.copy.value(id::SCALE);
+    let raw_pct = sex_pdx::config::schema::resolve_display_scale_pct(setting, width);
+    let fitted_pct = sex_pdx::desktop_style::chrome::fit_scale_pct(width, raw_pct, silkbar_model::MIN_CHROME_WIDTH);
+    let raw = sex_pdx::config::schema::resolve_display_scale(setting, width);
     let fitted = sex_pdx::desktop_style::chrome::fit_scale(width, raw, silkbar_model::MIN_CHROME_WIDTH);
     w.scale_target = Some(fitted);
+    w.scale_target_pct = Some(fitted_pct);
     give_scale(w);
 }
 
 fn give_scale(w: &mut Watch) {
     let Some(target) = w.scale_target else { return };
+    let target_pct = w.scale_target_pct.unwrap_or((target * 100) as u16);
     let cur = sex_pdx::desktop_style::ui_scale();
-    if cur == target {
+    let cur_pct = sex_pdx::desktop_style::ui_scale_pct();
+    if cur_pct == target_pct && cur == target {
         w.scale_target = None;
+        w.scale_target_pct = None;
         return;
     }
     if unsafe { crate::DISPLAY_SCALE.pending() } { return; }
-    let step: i64 = if target > cur { 1 } else { -1 };
+    let step: i64 = if target_pct > cur_pct { 1 } else if target_pct < cur_pct { -1 } else { 0 };
     w.scale_prev = cur;
-    if unsafe { crate::DISPLAY_SCALE.begin(step) } {
+    if unsafe { crate::DISPLAY_SCALE.begin_pct(step, target_pct) } {
         unsafe { crate::display_scale_poll(); }
-        sex_pdx::serial_record!("[shell.display.scale.config] cur={} target={} step={}", cur, target, step);
+        sex_pdx::serial_record!("[shell.display.scale.config] cur={} cur_pct={} target={} target_pct={} step={}", cur, cur_pct, target, target_pct, step);
     }
 }
 

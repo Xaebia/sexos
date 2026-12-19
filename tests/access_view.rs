@@ -78,6 +78,71 @@ fn filters() {
     assert_ne!(apply(0x00FF_0000, Filter::RedGreen), 0x00FF_0000);
     assert_ne!(apply(0x0000_00FF, Filter::BlueYellow), 0x0000_00FF);
     assert_eq!(apply(0xFF12_3456, Filter::None), 0x0012_3456);
+    for (_, f) in FILTERS {
+        let src = [0xFF80_8080, 0x0010_2030, 0x80E1_1D48, 0x007A_A2F7];
+        let mut span = src;
+        apply_span(&mut span, f);
+        let mut argb = src;
+        apply_span_argb(&mut argb, f);
+        for i in 0..src.len() {
+            assert_eq!(span[i], apply(src[i], f));
+            assert_eq!(argb[i], (src[i] & 0xFF00_0000) | (apply(src[i], f) & 0x00FF_FFFF));
+        }
+    }
+}
+
+#[test]
+fn invert_fast_path_and_neutral_axis_is_involution() {
+    for v in 0u32..=255 {
+        let gray = 0xCC00_0000 | (v << 16) | (v << 8) | v;
+        let expected = (gray ^ 0x00FF_FFFF) & 0x00FF_FFFF;
+        assert_eq!(apply(gray, Filter::Inverted), expected);
+        assert_eq!(apply(expected, Filter::Inverted), gray & 0x00FF_FFFF);
+        let mut span = [gray];
+        apply_span_argb(&mut span, Filter::Inverted);
+        assert_eq!(span[0], 0xCC00_0000 | expected);
+        apply_span_argb(&mut span, Filter::Inverted);
+        assert_eq!(span[0], gray);
+    }
+    let red = 0xFF80_2020;
+    let mut span = [red];
+    apply_span_argb(&mut span, Filter::Inverted);
+    assert_eq!(span[0] >> 24, 0xFF);
+    assert_eq!(span[0], 0xFF00_0000 | apply(red, Filter::Inverted));
+}
+
+#[test]
+fn apply_span_and_apply_rect_match_apply_pixel_for_all_filters() {
+    let base = [
+        0x0010_2030, 0xFF88_C0D0, 0x80EB_BCBA, 0x00E1_1D48,
+        0x00F7_F7F5, 0xFF1A_1B26, 0x007A_A2F7, 0x0000_0000,
+    ];
+    for (_, filter) in FILTERS {
+        let mut span = base;
+        apply_span(&mut span, filter);
+        for i in 0..base.len() {
+            assert_eq!(span[i], apply(base[i], filter), "{filter:?} span[{i}]");
+        }
+        let mut argb = base;
+        apply_span_argb(&mut argb, filter);
+        for i in 0..base.len() {
+            assert_eq!(
+                argb[i],
+                (base[i] & 0xFF00_0000) | (apply(base[i], filter) & 0x00FF_FFFF),
+                "{filter:?} argb[{i}]"
+            );
+        }
+    }
+
+    let mut fb = [0x0040_80C0u32; 16];
+    apply_rect(&mut fb, 4, 1, 1, 2, 2, Filter::Inverted);
+    let inv = apply(0x0040_80C0, Filter::Inverted);
+    for y in 0..4 {
+        for x in 0..4 {
+            let inside = (1..3).contains(&x) && (1..3).contains(&y);
+            assert_eq!(fb[y * 4 + x], if inside { inv } else { 0x0040_80C0 });
+        }
+    }
 }
 
 #[test]

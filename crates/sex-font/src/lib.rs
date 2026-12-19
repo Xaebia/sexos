@@ -16,6 +16,9 @@ extern crate alloc;
 
 #[cfg(any(feature = "alloc", test))]
 #[forbid(unsafe_code)]
+pub mod arabic_shaping;
+#[cfg(any(feature = "alloc", test))]
+#[forbid(unsafe_code)]
 pub mod bidi_layout;
 pub mod cache;
 #[cfg(any(feature = "alloc", test))]
@@ -45,9 +48,12 @@ pub mod stack;
 pub mod webfont_woff2;
 
 #[cfg(any(feature = "alloc", test))]
+pub use arabic_shaping::{is_arabic_letter, needs_arabic_shaping, shape_arabic, shape_arabic_with_offsets};
+#[cfg(any(feature = "alloc", test))]
 pub use bidi_layout::{
-    classify_char, mirror_bracket, resolve_base_level, resolve_bidi_runs, visual_reorder_text,
-    BaseDirection, BidiClass, BidiRun,
+    classify_char, logical_to_visual_cursor, logical_to_visual_shaped_cursor, mirror_bracket,
+    resolve_base_level, resolve_bidi_runs, shape_and_reorder_bidi, visual_byte_ranges,
+    visual_reorder_text, visual_to_logical_cursor, BaseDirection, BidiClass, BidiRun,
 };
 #[cfg(any(feature = "alloc", test))]
 pub use emoji_color_table::{

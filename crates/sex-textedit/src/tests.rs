@@ -537,3 +537,24 @@ fn rich_editor_context_menu_right_click_and_ctrl_click_with_spell_actions() {
     ed.execute_context_action(learn, None);
     assert!(ed.misspelled_spans().is_empty());
 }
+
+#[test]
+fn rich_editor_ime_composition_and_bidi_cursor_mapping() {
+    let mut ed = RichEditor::from_str("", TextMode::Prose);
+    ed.set_ime_composition("にほんご", (0, "にほんご".len()), &["日本語", "にほんご", "ニホンゴ"], 0, 0);
+    let ime = ed.ime.as_ref().unwrap();
+    assert_eq!(ime.preedit, "にほんご");
+    assert_eq!(ime.candidates, vec!["日本語", "にほんご", "ニホンゴ"]);
+
+    ed.commit_ime_composition("日本語");
+    assert!(ed.ime.is_none());
+    assert_eq!(ed.text_str(), "日本語");
+
+    // Arabic BiDi visual shaping and logical/visual cursor round-trip
+    let ar = "سلام 2026";
+    let vis = RichEditor::visual_line_text(ar, true);
+    assert!(vis.contains("2026"));
+    assert!(vis.contains('\u{FEFC}'));
+    assert_eq!(RichEditor::visual_cursor_in_line("أبج", true, 0), 3);
+    assert_eq!(RichEditor::logical_cursor_in_line("أبج", true, 3), 0);
+}

@@ -25,6 +25,7 @@ macro_rules! web_record {
 }
 
 mod download;
+mod a11y;
 mod watch_playback;
 mod webfont;
 mod media;
@@ -583,6 +584,12 @@ struct Browser {
     show_bookmarks_bar: bool,
     /// Persistent 3D / SPIR-V / NVK diagnostics state for `about:gpu`.
     gpu_diag: gpu_info::GpuDiagnostics,
+    /// Cached Web Accessibility Tree + FocusWalker + pending live announcement for Whisper.
+    a11y_tree: Option<sex_html::A11yTree>,
+    a11y_walker: Option<sex_html::FocusWalker>,
+    a11y_focus_dom: Option<usize>,
+    a11y_live_hint: Option<String>,
+    a11y_dirty: bool,
 }
 
 /// Most iframes a page loads; more show as empty boxes.
@@ -2497,6 +2504,7 @@ impl Browser {
         if self.in_frame.is_none() { self.frames_check = true; }
         self.scroll = self.scroll.min(self.max_scroll());
         if self.focus.map_or(false, |f| f >= self.page.links.len()) { self.focus = None; }
+        self.a11y_rebuild(&styles);
         if self.in_frame.is_none() { self.laid_zoom = sex_html::style::zoom(); if self.find.is_some() { self.refind(); } }
         // Ask for the next tick soon: the change may have started timers.
         if (matches!(self.doc, Doc::Scripted(_)) || self.pictures.watch_scroll.is_some()) && self.timer.is_none() {
@@ -3725,6 +3733,7 @@ impl Browser {
             Some(f) => if back { (f + n - 1) % n } else { (f + 1) % n },
         };
         self.focus = Some(next);
+        self.sync_a11y_link_focus();
         let l = &self.page.links[next];
         let view = self.view.1;
         if l.y < self.scroll || l.y + l.h > self.scroll + view { self.scroll = (l.y - view / 3).clamp(0, self.max_scroll()); }
@@ -4000,6 +4009,7 @@ impl Browser {
                 let i = match (link, pressed) { (Some(n), Some(m)) if n == m => self.page.links.iter().position(|l| l.node == n), _ => None };
                 if let Some(i) = i {
                     self.focus = Some(i);
+                    self.sync_a11y_link_focus();
                     let l = &self.page.links[i];
                     let (href, node) = (l.href.clone(), l.node);
                     // The page already had its click.
@@ -4118,6 +4128,7 @@ impl Browser {
             return;
         }
         match key.code {
+            0x0F => return self.step_a11y_focus(key.shift),
             0x1C => return self.follow(),
             0x0E if key.shift => { self.go_forward(); return; }
             0x0E => { self.go_back(); return; }
@@ -4194,6 +4205,7 @@ fn dev_prelude(window: &mut Window) {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut window = Window::open();
+    sex_app::a11y::ask();
     WINDOW_IS[0].store(window.target, core::sync::atomic::Ordering::Relaxed);
     WINDOW_IS[1].store(window.task, core::sync::atomic::Ordering::Relaxed);
     window.title(b"Kaleidoscope");
@@ -4212,7 +4224,8 @@ pub extern "C" fn _start() -> ! {
         fullscreen_clicks: Default::default(), fullscreen_f_down: false, #[cfg(feature = "baseline-jit")] jit_enabled: !given.split_ascii_whitespace().any(|a| a == "--no-jit"), code_cache: alloc::rc::Rc::new(core::cell::RefCell::new(sex_js::CodeCache::new(CODE_CACHE_BYTES))), window, surface, reported_size: (width, height), fonts, page, doc, sheets: Vec::new(), timer: None, timeline: Default::default(), animating: false, canvases: sex_web::canvas::PageCanvases::new(), media: Vec::new(), media_asked: false, watch_runtime: None, media_loads: Vec::new(), fetch_waiting: Vec::new(), fetch_going: Vec::new(), pictures: Default::default(), url: String::new(), history: Vec::new(), scroll: 0, focus: None, editing: None, status: None, buf: Vec::new(), full_redraw: true, jar: Default::default(), storage: Default::default(), jarbox: Default::default(), press_link: None, script_scroll: 0, hover_css: false, post: None, import_map: Vec::new(), view, parent: None, frames: Vec::new(), in_frame: None, frame_dirty: false, referrer_next: None, reader_pending: None, nav_from: None, frames_check: false,
         tabs: Vec::new(), active: 0, forward: Vec::new(), profile: Default::default(), code_store: Default::default(), http_cache: Default::default(), prefetched: Vec::new(), prefetch_going: Vec::new(), suggestions: Vec::new(), chosen: None,
         find: None, find_at: 0, marks: Vec::new(), finding: false, laid_zoom: 100, layout_pacing: Default::default(), stop: false, stop_looked: 0, backlog: Vec::new(), in_tick: false, sockets: Vec::new(), downloads: Vec::new(), download_resumes: Vec::new(), download_failures: Vec::new(), download_events: Vec::new(), download_status: None, web_fonts: Vec::new(),
-        shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new() };
+        shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new(),
+        a11y_tree: None, a11y_walker: None, a11y_focus_dom: None, a11y_live_hint: None, a11y_dirty: false };
     b.profile = profile::Profile::load(&mut b.window, wall());
     b.vertical = profile::vertical_tabs(&mut b.window);
     b.view = b.page_view();
@@ -4281,6 +4294,7 @@ pub extern "C" fn _start() -> ! {
         b.resize(width, height);
         b.voyeur();
         b.agent_tick();
+        b.a11y_flush();
         // With agent control on the window wakes often for its requests.
         let look = if b.agent.on() { agent::POLL_MS } else { SEARCH_LOOK_MS };
         let event = if let Some(e) = queued.take().or_else(|| if b.download_events.is_empty() { None } else { Some(b.download_events.remove(0)) }) { e } else if !b.backlog.is_empty() { b.backlog.remove(0) } else { match b.next_due() {
