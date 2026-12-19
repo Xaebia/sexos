@@ -556,7 +556,14 @@ pub unsafe fn close_window(sid: u64) -> bool {
     let (store, slen, kind, title, tlen) = app_identity(entry.target, sid);
     let keep_mask = crate::config_watch::value(id::CLOSE_KEEP);
     let quit_mask = crate::config_watch::value(id::CLOSE_QUIT);
-    let policy = resolve_policy(&store[..slen as usize], kind, keep_mask, quit_mask);
+    let mut policy = resolve_policy(&store[..slen as usize], kind, keep_mask, quit_mask);
+    // The Whorl window holding the installer link (the tether images arrive over) keeps
+    // running in the SilkBar when closed: closing a batch of windows on 2026-12-19 ended
+    // the link. Quit still ends it.
+    if kind == AppKind::Spindle && policy != ClosePolicy::KeepInSilkBar && crate::spindle_holds_link(entry.target) {
+        sex_pdx::serial_record!("[shell.bg_apps.close] sid={} target={} keep=installer_link", sid, entry.target);
+        policy = ClosePolicy::KeepInSilkBar;
+    }
 
     match policy {
         ClosePolicy::KeepInSilkBar => {

@@ -1,5 +1,10 @@
 //! Presentation data on existing BOOT app/shell routes; grants no authority.
 pub const OP:u64=0x271;
+/// Spindle -> Shell: this Whorl window holds the installer link (its tether to the
+/// Mac): arg0 = target | task << 32, arg1 = 1 while it holds it, 0 after. Shell then
+/// parks the window on Close (SilkBar, still running) instead of ending it, so closing
+/// windows never drops the link (2026-12-19). Explicit Quit still ends it.
+pub const OP_HOLDS_LINK:u64=0x27E;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]#[repr(u64)]pub enum State{Ready=1,Loading=2,Saving=3,Queued=4,Cancelling=5,Uncertain=6,Denied=7,RetryReady=8,ProbeRunning=9,ProbeCancelling=10,ProbeUncertain=11,ProbeReady=12,ProbeDenied=13}
 impl State{fn decode(v:u64)->Option<Self>{Some(match v{1=>Self::Ready,2=>Self::Loading,3=>Self::Saving,4=>Self::Queued,5=>Self::Cancelling,6=>Self::Uncertain,7=>Self::Denied,8=>Self::RetryReady,9=>Self::ProbeRunning,10=>Self::ProbeCancelling,11=>Self::ProbeUncertain,12=>Self::ProbeReady,13=>Self::ProbeDenied,_=>return None})}}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub struct Notice{pub target:u32,pub task:u32,pub sequence:u64,pub state:State}

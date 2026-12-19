@@ -1,4 +1,4 @@
-# The installer link comes back by itself when its Whorl window closes (2026-12-19).
+# The installer link survives its Whorl window closing (parked in the SilkBar) and a new Whorl window picks it up after a Quit (2026-12-19).
 # Live checks over the tether: the state line every program reads says this window
 # holds the link, the friendly words work, and a word that is not an address is not
 # dialled. The window-close part needs a person at the x17: close the Whorl window,
@@ -36,3 +36,8 @@ forbid = ['(?i)usage']
 send = "crashes"
 wait = 6
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw shell.spindle.holds_link"
+wait = 4
+expect = ['holds_link\] target=\d+ holds=1']
