@@ -33,6 +33,11 @@ wait = 3
 forbid = ['(?i)usage']
 
 [[step]]
+send = "silk windows"
+wait = 4
+expect = ['ok']
+
+[[step]]
 send = "crashes"
 wait = 6
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
