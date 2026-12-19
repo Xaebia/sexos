@@ -83,7 +83,7 @@ jobs:
     name: jsc runs on SexOS (QEMU)
     runs-on: ubuntu-26.04
     needs: jsc
-    timeout-minutes: 40
+    timeout-minutes: 90
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -97,14 +97,30 @@ jobs:
       with:
         name: jsc-build
         path: ${{ runner.temp }}/jsc-build
-    - name: The newest packed image of master
+    - name: The packed image of this commit, else master's newest
+      # A branch that changes the system (kernel, libc calls) needs its own image: the
+      # pull request's CI run packs one for this commit. Wait for it, then fall back.
       run: |
-        for id in $(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch master --limit 30 --json databaseId --jq '.[].databaseId'); do
-          if gh run download "$id" --repo "$GITHUB_REPOSITORY" -n sexos-image -D "$RUNNER_TEMP/sexos-image" 2>/dev/null; then
-            echo "[jsc.run] image from CI run $id"; break
-          fi
+        got() { [ -f "$RUNNER_TEMP/sexos-image/image.tar.zst" ]; }
+        for try in $(seq 1 40); do
+          for id in $(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --limit 5 --json databaseId --jq '.[].databaseId'); do
+            if gh run download "$id" --repo "$GITHUB_REPOSITORY" -n sexos-image -D "$RUNNER_TEMP/sexos-image" 2>/dev/null; then
+              echo "[jsc.run] image of this commit, from CI run $id"; break
+            fi
+          done
+          got && break
+          busy=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --limit 5 --json status --jq '[.[] | select(.status != "completed")] | length')
+          [ "$busy" = "0" ] && break
+          sleep 60
         done
-        [ -f "$RUNNER_TEMP/sexos-image/image.tar.zst" ] || { echo "no sexos-image artifact found on master's recent CI runs (they are kept 2 days)"; exit 1; }
+        if ! got; then
+          for id in $(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch master --limit 30 --json databaseId --jq '.[].databaseId'); do
+            if gh run download "$id" --repo "$GITHUB_REPOSITORY" -n sexos-image -D "$RUNNER_TEMP/sexos-image" 2>/dev/null; then
+              echo "[jsc.run] NOT this commit's system: image of master, from CI run $id"; break
+            fi
+          done
+        fi
+        got || { echo "no sexos-image artifact found for this commit or on master's recent CI runs (they are kept 2 days)"; exit 1; }
         tar -I zstd -xf "$RUNNER_TEMP/sexos-image/image.tar.zst"
         rm -rf "$RUNNER_TEMP/sexos-image"
     - name: jsc runs
