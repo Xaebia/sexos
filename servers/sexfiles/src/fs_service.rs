@@ -1892,7 +1892,11 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         let mut confined_len = 0usize;
         let run_paths: &[u8] = if let Some(b) = binding.filter(|b| is_settings(b)) {
             let raw = &path[..path_len];
-            if raw.starts_with(crate::updater::ONCE) || raw.starts_with(crate::updater::ESP_FIRMWARE) {
+            if raw.starts_with(crate::updater::ONCE)
+                || raw.starts_with(crate::updater::ESP_FIRMWARE)
+                || raw == b"confirm"
+                || raw.starts_with(crate::updater::CONFIRM)
+            {
                 return w::reply(r.seq, w::DENIED, 0);
             }
             for (idx, part) in raw.split(|c| *c == 0).enumerate() {

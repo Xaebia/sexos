@@ -177,8 +177,11 @@ static DISK: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0)
 /// Files tried the data disk (`fs_service::bring_up`).
 pub fn disk_readable(ok: bool) { core::hint::black_box(&READS_MARK); DISK.store(if ok { 1 } else { 2 }, core::sync::atomic::Ordering::Relaxed); }
 
-/// The desktop works: once per run. A trial passes only once the data disk is known to
-/// mount; a system that cannot read it fails its trial, so the next start goes back.
+/// The desktop works: once per run. A trial passes only once BOTH the data disk
+/// (`/store` `sexfs`) is mounted readable AND desktop/Tether confirmation arrives
+/// (Spindle's first request or Tether's explicit `CONFIRM` call). A system that cannot
+/// read `/store` fails its trial, so the next start goes back. If Tether never starts
+/// on a non-trial, upgraded, or fallback boot, no attempts are consumed.
 pub fn on_healthy() {
     static mut DONE: bool = false;
     if unsafe { DONE } { return; }
@@ -190,6 +193,28 @@ pub fn on_healthy() {
             sex_pdx::serial_record!("[files.update.unreadable] disk=unreadable trial=fails");
             step(State::on_unreadable, "unreadable");
         }
+    }
+}
+
+/// Explicit Tether health confirmation (`w::UPDATE` `"confirm"`): promotes an active trial
+/// only when `/store` mounted cleanly, using `State::confirm_boot_healthy` / `on_healthy_with_epoch`.
+pub fn confirm_healthy() -> (u8, String) {
+    if DISK.load(core::sync::atomic::Ordering::Relaxed) != 1 {
+        return (w::DENIED, String::from("Not confirmed: the data store is not readable.\n"));
+    }
+    let Some((_, _, slot, st)) = installed() else {
+        return (w::DENIED, String::from("Not confirmed: this system was not started from a grafted slot.\n"));
+    };
+    on_healthy();
+    match st.confirm_boot_healthy(slot, st.candidate) {
+        Some(next) => (
+            w::OK,
+            format!("Confirmed boot healthy on slot {:?} (version {} epoch {}).\n", slot, next.version, next.effective_epoch()),
+        ),
+        None => (
+            w::OK,
+            format!("Slot {:?} is already healthy (version {} epoch {}).\n", slot, st.version, st.effective_epoch()),
+        ),
     }
 }
 
@@ -258,6 +283,9 @@ pub const ONCE: &[u8] = b"once\0";
 /// system partition, where boot entries load it with `boot:///EFI/SEXOS/NAME` (Spindle
 /// `firmware nvidia [PATH]`). Only known packs, by their header: today the NVIDIA GSP pack.
 pub const ESP_FIRMWARE: &[u8] = b"espfw\0";
+
+/// `UPDATE` command from system Tether confirming the running trial slot is healthy.
+pub const CONFIRM: &[u8] = b"confirm\0";
 
 fn esp_has(disk: &mut RawDisk, sys: &System, path: &str) -> bool {
     let Ok(mut win) = sex_disk::Window::new(disk, sys.esp.first, sys.esp.sectors) else { return false };
@@ -524,6 +552,10 @@ pub fn run(fs: &mut Fs<'static, crate::fs_service::Disk>, paths: &[u8], out: &mu
     }
     if let Some(path) = paths.strip_prefix(ESP_FIRMWARE) {
         let (status, report) = esp_firmware(fs, path);
+        return finish(status, report, out);
+    }
+    if paths == b"confirm" || paths.starts_with(CONFIRM) {
+        let (status, report) = confirm_healthy();
         return finish(status, report, out);
     }
     let mut parts = paths.split(|b| *b == 0);
