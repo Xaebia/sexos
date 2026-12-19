@@ -237,8 +237,14 @@ static void as_barrier(VkCommandBuffer cmd)
                          0, 1, &b, 0, NULL, 0, NULL);
 }
 
+/* Which submit is on the GPU, said before it goes (a hung submit never
+ * returns, so its STOP line never comes). */
+static const char *submit_step = "none";
+
 static VkResult submit_wait(VkDevice device, VkQueue queue, VkCommandBuffer cmd, VkFence fence)
 {
+    printf("[nvk.rayquery] submit step=%s\n", submit_step);
+    fflush(stdout);
     VkSubmitInfo submit = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1,
@@ -775,6 +781,7 @@ int main(void)
         cmd_build_as(cmd, 1, &smoke_info[1], &ones);
         as_barrier(cmd);
         CHECK(22, "end_smoke_build", vkEndCommandBuffer(cmd));
+        submit_step = "smoke_build";
         CHECK(23, "smoke_build", submit_wait(device, queue, cmd, fence));
         uint64_t build_ms = now_ms() - b0;
 
@@ -785,6 +792,7 @@ int main(void)
         };
         memset(hits.map, 0xff, hits.size);
         bind_tlas(device, set, smoke_tlas.handle);
+        submit_step = "smoke_trace";
         CHECK(26, "smoke_trace", trace(device, queue, cmd, fence, pipeline, pl, set, 1));
         bind_tlas(device, set, tlas.handle);
         ray[0] = saved;
@@ -833,10 +841,14 @@ int main(void)
         cmd_build_as(cmd, 1, &tlas_info, &tranges);
         as_barrier(cmd);
         CHECK(22, "end_build", vkEndCommandBuffer(cmd));
+        static const char *const build_steps[] = { "", "build1", "build2", "build3" };
+        submit_step = build_steps[pass];
         CHECK(23, "build", submit_wait(device, queue, cmd, fence));
         uint64_t build_ms = now_ms() - b0;
 
         uint64_t d0 = now_ms();
+        static const char *const trace_steps[] = { "", "trace1", "trace2", "trace3" };
+        submit_step = trace_steps[pass];
         CHECK(26, "trace", trace(device, queue, cmd, fence, pipeline, pl, set, RQ_RAY_COUNT));
         uint64_t trace_ms = now_ms() - d0;
 
