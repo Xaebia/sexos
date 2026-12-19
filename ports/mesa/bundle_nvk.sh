@@ -130,7 +130,9 @@ if "$nm" -u "$work/nvk-all.o" | grep -q ' nvkpriv_'; then
     echo "a renamed runtime name is asked for but not in the bundle:"; "$nm" -u "$work/nvk-all.o" | grep ' nvkpriv_' | head; exit 1
 fi
 printf '%s\n' $KEEP > "$work/keep.txt"
-"$objcopy" --strip-debug --keep-global-symbols="$work/keep.txt" "$work/nvk-all.o" "$work/libvulkan_nouveau.o"
+# .deplibs: libc++ asks the linker for "pthread" and "dl" by name; SexOS has
+# neither as a library (sex-libc has the functions), and lld would stop on it.
+"$objcopy" --strip-debug --remove-section=.deplibs --keep-global-symbols="$work/keep.txt" "$work/nvk-all.o" "$work/libvulkan_nouveau.o"
 for s in $KEEP; do
     "$nm" --defined-only -g "$work/libvulkan_nouveau.o" | grep -q " $s\$" || { echo "bundle does not export $s"; exit 1; }
 done
