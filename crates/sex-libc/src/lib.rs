@@ -24,6 +24,8 @@
 extern crate alloc;
 use alloc::vec::Vec;
 
+#[macro_use]
+pub mod va;
 pub mod format;
 pub mod mem;
 pub mod stdio;
@@ -251,9 +253,9 @@ pub unsafe extern "C" fn iconv_close(_cd: *mut c_void) -> c_int {
     0
 }
 
+variadic! { 2; target_os = "none";
 /// No file system path reaches C code; see the crate notes.
-#[cfg_attr(target_os = "none", no_mangle)]
-pub unsafe extern "C" fn open(_path: *const c_char, _flags: c_int, _: ...) -> c_int {
+pub unsafe extern "C" fn open(_path: *const c_char, _flags: c_int; _) -> c_int {
     set_errno(ENOENT);
     -1
-}
+} }
