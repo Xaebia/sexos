@@ -11024,6 +11024,10 @@ version = "0.1.0"
 [[package]]
 name = "sex-volumes"
 version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.9.1",
+ "ruzstd",
+]
 
 [[package]]
 name = "sex-vt"

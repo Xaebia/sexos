@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Other systems' filesystems, as Files sees them: FAT12/16/32, exFAT and ext4 (with
-//! extents) read and write; ext2/3 and NTFS read only. USB sticks, SD cards and disks from other machines mount
+//! extents) read and write; ext2/3, btrfs and NTFS read only. USB sticks, SD cards and disks from other machines mount
 //! under `/media`; until USB mass storage lands, an image file on the SexOS filesystem
 //! stands in for the stick.
 //!
@@ -21,6 +21,8 @@ pub mod exfat;
 pub mod ext4;
 pub mod ntfs;
 pub mod diagnose;
+pub mod btrfs;
+mod lzo;
 
 pub const SECTOR: usize = 512;
 
@@ -177,10 +179,10 @@ pub struct Stat {
 pub struct Entry { pub name: String, pub kind: Kind, pub size: u64 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format { Fat12, Fat16, Fat32, ExFat, Ext4, Ntfs }
+pub enum Format { Fat12, Fat16, Fat32, ExFat, Ext4, Ntfs, Btrfs }
 impl Format {
     pub fn name(self) -> &'static str {
-        match self { Format::Fat12 => "FAT12", Format::Fat16 => "FAT16", Format::Fat32 => "FAT32", Format::ExFat => "exFAT", Format::Ext4 => "ext4", Format::Ntfs => "NTFS" }
+        match self { Format::Fat12 => "FAT12", Format::Fat16 => "FAT16", Format::Fat32 => "FAT32", Format::ExFat => "exFAT", Format::Ext4 => "ext4", Format::Ntfs => "NTFS", Format::Btrfs => "btrfs" }
     }
 }
 
@@ -236,6 +238,11 @@ pub fn probe(disk: &mut dyn Disk) -> Result<Box<dyn Volume>> {
         let mut sb = [0u8; SECTOR];
         disk.read(2, &mut sb)?;
         if u16::from_le_bytes([sb[56], sb[57]]) == 0xEF53 { return Ok(Box::new(ext4::Ext4::mount(disk)?)); }
+    }
+    if disk.sectors() > 0x10000 / SECTOR as u64 + 8 {
+        let mut sb = [0u8; SECTOR];
+        disk.read(0x10000 / SECTOR as u64, &mut sb)?;
+        if &sb[0x40..0x48] == b"_BHRfS_M" { return Ok(Box::new(btrfs::Btrfs::mount(disk)?)); }
     }
     if boot[510] == 0x55 && boot[511] == 0xAA && fat::looks_like_fat(&boot) { return Ok(Box::new(fat::Fat::mount(disk)?)); }
     Err(Error::Unsupported)
