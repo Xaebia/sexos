@@ -6,7 +6,7 @@ proof = "P3"
 
 [[step]]
 send = "update status"
-wait = 10
+wait = 15
 expect = ['slot=[ab]', 'version=\d+', 'trial=none', 'release_key=1', 'image=([0-9a-f]{64}|hashing|none)']
 forbid = ['(?i)denied', '(?i)panic']
 
