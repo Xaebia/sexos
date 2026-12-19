@@ -69,9 +69,13 @@ pub fn resize_decode(word: u64, reserved: u64, class: u64) -> Option<(u32, u32)>
 }
 /// The program's own view, writable.
 pub const CLIENT_SLOT: u64 = 97;
-/// Display's read-only views, one per program row.
-pub const DISPLAY_FIRST_SLOT: u64 = 600;
-pub const fn display_slot(index: usize) -> u64 { DISPLAY_FIRST_SLOT + index as u64 }
+/// Display's read-only view of program row `index` (`program_pool` row): its pool slot.
+pub const fn display_slot(index: usize) -> u64 {
+    match crate::program_pool::slot(crate::program_pool::Holder::Display, crate::program_pool::Grant::Pixel, index) {
+        Some(slot) => slot as u64,
+        None => panic!("no such program row"),
+    }
+}
 pub const fn region_id(index: usize) -> u32 { 0x4200 + index as u32 }
 /// Program to Display: show `arg1 >> 32` by `arg1 & 0xFFFF_FFFF` pixels of page `arg2`
 /// (0, 1 or [`WHOLE`]) of its region (0x00RRGGBB, row-major) in surface `arg0`. A size of zero

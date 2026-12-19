@@ -15,6 +15,9 @@ pub use memory_region::MemoryRegionInfo;
 mod client;
 #[path = "../crates/sex-pdx/src/desktop_look.rs"]
 pub mod desktop_look;
+#[path = "../crates/sex-pdx/src/program_pool.rs"]
+#[allow(dead_code)]
+mod program_pool;
 #[path = "../crates/sex-pdx/src/fs.rs"]
 pub mod fs;
 #[path = "../crates/sex-graphics/src/png_encode.rs"]

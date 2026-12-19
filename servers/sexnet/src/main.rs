@@ -55,9 +55,7 @@ fn new_engine(config:sex_pdx::network_config::Config,mac:[u8;6],seed:u64)->sex_n
 fn network_owner(caller:u32)->Option<jobs::Identity>{
     if caller==0||restricted::denied(caller){return None;}
     use sex_pdx::app_lifecycle as a;
-    // Every lifecycle slot, not app_catalog::by_target: programs started from the
-    // program pool have no catalog row and still own network jobs.
-    for slot in a::SLOTS{
+    for slot in sex_pdx::program_rows::NET_SLOTS{
         let Ok(c)=a::catalog(slot)else{continue;};
         if c.target_pd==caller&&c.task_id!=0&&a::info(slot)==Err(a::LIVE){
             return Some(jobs::Identity{pd:caller,task:c.task_id});
@@ -511,7 +509,7 @@ pub extern "C" fn _start() -> ! {
     let denial_bytes=core::mem::size_of::<source_denial::Outbox>();
     assert!(denial_bytes<4096,"SOURCE_DENIAL_STORAGE_BUDGET");
     sex_pdx::serial_record!("[net.source.denial.storage] bytes={} owners={} slots={} bound=4096 public=1",denial_bytes,source_denial::OWNERS_PER_KIND,source_denial::TOTAL_SLOTS);
-    let mut app_custody=sex_pdx::app_lifecycle::ServiceCustody::new();
+    let mut app_custody=sex_pdx::app_lifecycle::ServiceCustody::at(sex_pdx::program_rows::NET_SLOTS);
     let mut outbound=jobs::Machine::new();
     let mut outbound_changes=0u64;
     let mut dns=dns_jobs::Machine::new();

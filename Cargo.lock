@@ -775,6 +775,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bobbinrun"
+version = "0.1.0"
+dependencies = [
+ "sex-bobbin",
+ "sex-pdx",
+ "sex-satin",
+ "talc",
+]
+
+[[package]]
 name = "bodice"
 version = "0.1.0"
 dependencies = [
@@ -7468,6 +7478,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nvkpin"
+version = "0.1.0"
+dependencies = [
+ "sex-pdx",
+]
+
+[[package]]
 name = "objc-sys"
 version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7806,6 +7823,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95be4d57809897b5a7539fc15a7dfe0e84141bc3dfaa2e9b1b27caa90acf61ab"
 dependencies = [
  "crossbeam-channel",
+]
+
+[[package]]
+name = "organza"
+version = "0.1.0"
+
+[[package]]
+name = "organza-check"
+version = "0.1.0"
+dependencies = [
+ "organza",
+ "sex-pdx",
 ]
 
 [[package]]
@@ -10758,6 +10787,10 @@ dependencies = [
 
 [[package]]
 name = "sex-wifi-rtw"
+version = "0.1.0"
+
+[[package]]
+name = "sex-x9-offload"
 version = "0.1.0"
 
 [[package]]

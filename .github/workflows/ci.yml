@@ -39,8 +39,9 @@ jobs:
   changes:
     name: What this change needs
     runs-on: ubuntu-26.04
-    # A merge-queue run may wait here for the deeper entry (the queue's timeout is 150).
-    timeout-minutes: ${{ github.event_name == 'merge_group' && 145 || 5 }}
+    # A merge-queue run may wait here for the deeper entry. 300: deep groups took over
+    # 2 h on 2026-12-18 and the 145 min waiters of 1540 and 1537 were cancelled.
+    timeout-minutes: ${{ github.event_name == 'merge_group' && 300 || 5 }}
     permissions:
       contents: read
       actions: write
@@ -136,6 +137,10 @@ jobs:
       run: bash scripts/volumes_host_gate.sh
     - name: Program record pool size rule on the host
       run: bash scripts/record_pool_host_gate.sh
+    - name: Program row pool rules on the host
+      run: bash scripts/program_pool_host_gate.sh
+    - name: Boot framebuffer inventory rules on the host
+      run: bash scripts/boot_fb_inventory_host_gate.sh
     - name: IOMMU tables, page tables and lending window on the host
       run: bash scripts/iommu_host_gate.sh
     - name: Per-core I/O lanes (shared rings, adaptive polling, NVMe queues, RSS) on the host
@@ -170,6 +175,8 @@ jobs:
       run: cargo test --locked -p sex-pdx --test audio_dsp
     - name: Ruffle, the shared context menu (wire, layout, keyboard and pointer navigation) on the host
       run: cargo test --locked -p sex-pdx --test ruffle
+    - name: GPU service sender rule (Spindle reaches only telemetry) on the host
+      run: cargo test --locked -p sex-pdx --test nvk_sender
     - name: Driver SDK (Harness), its edu template driver, fuzz hooks and the hardware list on the host
       run: bash scripts/driver_sdk_host_gate.sh
     - name: USB isochronous endpoints and UVC camera detection on the host
@@ -228,6 +235,8 @@ jobs:
       run: cargo test --locked -p sex-extensions
     - name: Kaleidoscope agent control (MCP over HTTP, page snapshots, screenshots)
       run: cargo test --locked -p sex-cobrowse
+    - name: X9 compute offload scheduler and RRNS sharded matrix offload
+      run: cargo test --locked -p sex-x9-offload
     - name: Settings schema, file format, protocol and the Settings program's pages
       run: bash scripts/settings_host_gate.sh
     - name: egui backend (input mapping, CPU rasterizer, whole frames of the egui demo)
@@ -291,7 +300,7 @@ jobs:
         cargo test --locked -p sex-pdx --test speech_voice
         cargo test --locked -p sex-pdx --test a11y
     - name: Screen sharing wire, picker layout, bank and Shell custody on the host
-      run: cargo test --locked -p sex-pdx --test screen_share && cargo test --locked -p sex-pdx --test program_image && cargo test --locked -p sex-pdx --test boot_routes && cargo test --locked -p sex-pdx --test launcher_present
+      run: cargo test --locked -p sex-pdx --test screen_share && cargo test --locked -p sex-pdx --test program_image && cargo test --locked -p sex-pdx --test boot_routes && cargo test --locked -p sex-pdx --test launcher_present && cargo test --locked -p sex-pdx --test program_pool
     - name: Tatami settings pages and pointer settings wire on the host
       run: cargo test --locked -p settings && cargo test --locked -p sex-pdx --test pointer_settings
     - name: Denim page compression (compressed RAM codec)
@@ -466,8 +475,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.scope != 'docs' && needs.changes.outputs.scope != 'mirror'
     runs-on: ubuntu-26.04
-    # 90: an uncached Splicy Studio build alone takes ~18 min.
-    timeout-minutes: 90
+    # 120: a build after a big change (or from an older cache) took 88 min on 12-18
+    # (Splicy Studio 34 min, sexgpu_nv 14 min). The build step stops at 105 so the
+    # master target cache is still saved when it runs out of time.
+    timeout-minutes: 120
     outputs:
       # The jobs that test this image run only when every gate runs.
       full: ${{ needs.changes.outputs.scope == 'full' }}
@@ -482,6 +493,7 @@ jobs:
       with:
         save-cache: "true"
     - name: Build and boot via single entrypoint (mandatory)
+      timeout-minutes: 105
       run: GATE_DIR="$RUNNER_TEMP/sexos-runtime" bash scripts/master_runtime_gate.sh --probe 60 --keep-log
     - name: Pack the image for the gate jobs
       run: |
@@ -495,7 +507,9 @@ jobs:
         compression-level: 0
         retention-days: 2
     - name: Save the cargo target cache for the next runs
-      if: github.ref == 'refs/heads/master'
+      # Also after a failed or timed-out build: what did compile is kept, so the next
+      # master run continues from it instead of starting cold again.
+      if: ${{ always() && github.ref == 'refs/heads/master' }}
       uses: ./.github/actions/save-target
     - name: Preserve the entrypoint gate's evidence
       if: ${{ !cancelled() }}
@@ -626,6 +640,21 @@ jobs:
         bash scripts/selfbuild/build_sexbuild.sh "$RUNNER_TEMP/b6-tools/sexbuild" 2>&1 | tail -n 5
         python3 scripts/selfbuild/stage_program_tree.py \
           --work "$RUNNER_TEMP/b6-stage" --out "$RUNNER_TEMP/b6-tools/stage.tar" 2>&1 | tail -n 5
+    - name: Keep the tools for a build on the x17 (manual runs only)
+      if: github.event_name == 'workflow_dispatch'
+      uses: actions/upload-artifact@v4
+      with:
+        name: x17-selfbuild-kit
+        retention-days: 7
+        compression-level: 1
+        if-no-files-found: error
+        path: |
+          ${{ runner.temp }}/b3-kept/rustc
+          ${{ runner.temp }}/b3-rustc/cargo
+          ${{ runner.temp }}/b7-clang/clang
+          ${{ runner.temp }}/b6-tools/wild
+          ${{ runner.temp }}/b6-tools/sexbuild
+          ${{ runner.temp }}/b6-tools/stage.tar
     - name: SexOS builds and runs a std program (native cargo, rustc and wild)
       run: |
         # About 40 crates: minutes with KVM, far longer under emulation.
@@ -1246,7 +1275,8 @@ jobs:
     runs-on: ubuntu-26.04
     # A Cargo.lock change (crates added or removed) misses the exact build cache and
     # rebuilds cold, which takes ~45 minutes here; 40 left such PRs no way to pass.
-    timeout-minutes: 80
+    # 120: on 2026-12-18 (runners full, cache 1 h old) views and app-resource hit 80.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -1303,7 +1333,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.scope == 'full'
     runs-on: ubuntu-26.04
-    timeout-minutes: 80
+    timeout-minutes: 120
     outputs:
       image: ${{ steps.packed.outputs.image }}
     steps:

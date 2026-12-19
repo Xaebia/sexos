@@ -13,6 +13,7 @@ pub mod ivrs;
 pub mod vtd;
 pub mod table;
 pub mod window;
+pub mod offer;
 
 /// One 4 KiB page, the unit every IOMMU here maps.
 pub const PAGE: u64 = 4096;

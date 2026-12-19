@@ -151,34 +151,47 @@ pub fn init_web_regions(net: u32) {
     require_boot();
     if net == 0 { return; }
     for (index, client) in sex_pdx::app_catalog::SPINDLE_TARGETS.into_iter().enumerate() {
-        paired_at(net, client, w::PROVIDER_SLOT_BASE + index as u64, w::CLIENT_SLOT,
+        paired_at(net, client, w::provider_slot(index), w::CLIENT_SLOT,
             w::REGION_ID_BASE + index as u32, w::REGION_BYTES as u64, true);
     }
     let first_browser = sex_pdx::app_catalog::SPINDLE_TARGETS.len();
     for (index, plan) in sex_pdx::browser_sources::PLANS.iter().enumerate() {
-        paired_at(net, plan.target(), w::PROVIDER_SLOT_BASE + (first_browser + index) as u64, w::CLIENT_SLOT,
+        paired_at(net, plan.target(), w::provider_slot(first_browser + index), w::CLIENT_SLOT,
             w::REGION_ID_BASE + (first_browser + index) as u32, w::REGION_BYTES as u64, true);
     }    // Program rows too. A run reaches the network only once Shell binds it there.
     let programs = sex_pdx::app_catalog::INCARNATIONS.iter().filter(|i| i.app == sex_pdx::app_catalog::App::Program);
     for (k, row) in programs.enumerate() {
         let index = w::PROGRAM_INDEX_BASE + k;
-        paired_at(net, row.target, w::PROVIDER_SLOT_BASE + index as u64, w::CLIENT_SLOT,
+        paired_at(net, row.target, w::provider_slot(index), w::CLIENT_SLOT,
             w::REGION_ID_BASE + index as u32, w::REGION_BYTES as u64, true);
     }
 }
 /// One region per possible Spindle and program row for the file protocol, shared with Files alone.
+// The file-region client list names the GPU service by number (fs.rs is shared with
+// host tools); every client index keeps its provider slot and region id in range.
+const _: () = assert!(sex_pdx::fs::SERVICE_CLIENTS[0] == sex_pdx::nvidia_gpu::GPU_PD);
+// Files keeps 64 client regions (servers/sexfiles fs_service): slots 300..364, region ids below web's.
+const _: () = assert!(sex_pdx::fs::PROGRAM_INDEX_BASE
+    + sex_pdx::app_catalog::count(sex_pdx::app_catalog::App::Program) <= 64);
 pub fn init_fs_regions(files: u32) {
     use sex_pdx::fs as w;
     require_boot();
     if files == 0 { return; }
     for (index, client) in sex_pdx::app_catalog::SPINDLE_TARGETS.into_iter().enumerate() {
-        paired_at(files, client, w::PROVIDER_SLOT_BASE + index as u64, w::CLIENT_SLOT,
+        paired_at(files, client, w::provider_slot(index), w::CLIENT_SLOT,
             w::REGION_ID_BASE + index as u32, w::REGION_BYTES as u64, true);
-    }    // Each program row too: what it may reach there is decided by Files, per run.
+    }
+    // Services (the GPU service's firmware read), only where the service was spawned.
+    for (k, client) in w::SERVICE_CLIENTS.into_iter().enumerate() {
+        if crate::ipc::DOMAIN_REGISTRY.get(client).is_none() { continue; }
+        let index = w::SERVICE_INDEX_BASE + k;
+        paired_at(files, client, w::PROVIDER_SLOT_BASE + index as u64, w::CLIENT_SLOT, w::REGION_ID_BASE + index as u32, w::REGION_BYTES as u64, true);
+    }
+    // Each program row too: what it may reach there is decided by Files, per run.
     let programs = sex_pdx::app_catalog::INCARNATIONS.iter().filter(|i| i.app == sex_pdx::app_catalog::App::Program);
     for (k, row) in programs.enumerate() {
         let index = w::PROGRAM_INDEX_BASE + k;
-        paired_at(files, row.target, w::PROVIDER_SLOT_BASE + index as u64, w::CLIENT_SLOT,
+        paired_at(files, row.target, w::provider_slot(index), w::CLIENT_SLOT,
             w::REGION_ID_BASE + index as u32, w::REGION_BYTES as u64, true);
     }
 }
@@ -462,8 +475,9 @@ pub fn init_recording_capture(display:u32){
 
 /// Immutable Display-only frame storage, reserved at geometry-known genesis.
 /// One buddy reservation contains two page-aligned, disjoint frame spans.
-/// This is PD-held memory authority; tasks within the PD share its access.
-pub fn init_display_frames(display: u32, layout: sex_pdx::display_frames::Layout) {
+/// This is PD-held memory authority; tasks within the PD share its access. Where the GPU
+/// service runs it gets its own view of the same frames (`init_gpu_frames`).
+pub fn init_display_frames(display: u32, gpu: u32, layout: sex_pdx::display_frames::Layout) {
     use sex_pdx::display_frames::{SLOT, REGION_ID};
     require_boot();
     SCREEN_PIXELS.store(((layout.width() as u64) << 32) | layout.height() as u64, core::sync::atomic::Ordering::Relaxed);
@@ -537,6 +551,21 @@ pub fn init_display_frames(display: u32, layout: sex_pdx::display_frames::Layout
         dma_at(display, SCANOUT_SLOT, SCANOUT_REGION_ID, layout.span_bytes());
         crate::serial_println!("[boot.display.scanout] pd={} slot={} region={:#x} bytes={} device=virtio-gpu runtime_mint=0",
             display, SCANOUT_SLOT, SCANOUT_REGION_ID, layout.span_bytes());
+    }
+    init_gpu_frames(display, gpu, physical, layout.total_bytes());
+}
+
+/// The GPU compositor's memory, only where the GPU service runs: its own view of
+/// Display's frame spans (one reservation, so one physical run) and the scene region
+/// Display writes and it reads. The device reaches the frames only through a loan.
+fn init_gpu_frames(display: u32, gpu: u32, physical: u64, length: u64) {
+    use sex_pdx::display_frames as f;
+    if let Some(pd) = DOMAIN_REGISTRY.get(gpu) {
+        let va = alias(pd, physical, length, true, false);
+        let view = RegionGrant::view(f::REGION_ID, va, length, QUERY_VIEW | READ | WRITE);
+        grant(pd, f::GPU_SLOT, view.peer(display));
+        let (slot, id, bytes) = (f::SCENE_SLOT, f::SCENE_REGION_ID, f::SCENE_BYTES);
+        paired(display, gpu, slot, id, bytes, false);
     }
 }
 
