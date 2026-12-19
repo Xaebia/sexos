@@ -141,6 +141,7 @@ pub const COMMANDS: &[&[u8]] = &[
     b"url",
     b"url-status",
     b"volume",
+    b"vpn",
     b"web",
     b"wifi",
     b"window-keys",

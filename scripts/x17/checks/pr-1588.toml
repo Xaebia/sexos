@@ -1,0 +1,57 @@
+# Megawave 6 lane P4 (#1557), PR 1588: WireGuard in sexnet, unattended. No peer is
+# needed: the endpoint is TEST-NET-1 (192.0.2.1), so the handshake goes out and is never
+# answered. Proves the tunnel plumbing on the x17 and that the network is unharmed after
+# `vpn down`. The real-peer proof is p4-wireguard-peer.toml. Test keys, not secrets.
+name = "pr-1588"
+about = "P4 WireGuard plumbing: vpn up, handshake sent, vpn down, network still fine"
+proof = "P4"
+
+[[step]]
+send = "vpn"
+wait = 6
+expect = ['VPN: off\.']
+
+[[step]]
+send = "vpn up WIA5OXSOllDbZEav7rjKxWkTv7CGKrqlIAeslJ1apns= HAa2sLX7k1sALR6RNc9v3NheJYRoZIRr9dH/MY9Wum0= 192.0.2.1:51820 10.66.0.2/32 10.66.0.1"
+wait = 6
+expect = ['VPN: up']
+
+[[step]]
+send = "hw vpn.up"
+wait = 6
+expect = ['\[vpn\.up\] ok=1 endpoint=192\.0\.2\.1:51820 address=10\.66\.0\.2 dns=1']
+
+[[step]]
+send = "fetch http://93.184.215.14/ /tmp/vpn.html"
+wait = 10
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "vpn"
+wait = 6
+expect = ['VPN: connecting', 'handshakes [1-9]']
+
+[[step]]
+send = "vpn down"
+wait = 6
+expect = ['VPN: down']
+
+[[step]]
+send = "hw vpn.down"
+wait = 6
+expect = ['\[vpn\.down\] sent=0 received=0 handshakes=[1-9]']
+
+[[step]]
+send = "vpn"
+wait = 6
+expect = ['VPN: off\.']
+
+[[step]]
+send = "wifi"
+wait = 6
+expect = ['Wi-Fi: connected']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

@@ -10984,6 +10984,7 @@ dependencies = [
  "sex-pdx",
  "sex-rt",
  "sex-tls",
+ "sex-wg",
  "sex-wifi",
  "spin",
 ]
