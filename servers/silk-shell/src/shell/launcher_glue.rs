@@ -39,6 +39,10 @@ pub(crate) unsafe fn spindle_holds_link(target:u32)->bool{
  let Some(task)=SPINDLE_HOLDS_LINK[index]else{return false};
  APP_CUSTODY.iter().flatten().any(|e|e.target==target&&e.task==task&&!e.dead&&!e.retired)
 }
+/// The window `sid` belongs to the Spindle run that holds the installer link.
+pub(crate) unsafe fn spindle_surface_holds_link(sid:u64)->bool{
+ APP_CUSTODY.iter().flatten().find(|e|!e.dead&&!e.retired&&e.owns_surface(sid)).is_some_and(|e|spindle_holds_link(e.target))
+}
 pub(crate) unsafe fn spindle_history_label(fallback:&'static str,available:bool,reason:&str)->&'static str{
  if !available||reason!="original_incarnation_live"{return fallback}
  let target=spindle_active_frame().map_or(app_catalog::boot_incarnation(app_catalog::App::Spindle).target,|(target,_)|target);

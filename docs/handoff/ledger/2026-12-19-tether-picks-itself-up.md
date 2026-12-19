@@ -34,7 +34,8 @@ one line printed only the usage text, and `tether end`, `tether leave` and
   (`spindle_status::OP_HOLDS_LINK` 0x27E, target|task, 1/0; Shell checks it against the
   live custody entry like status notices). Shell's Close then parks that window in the
   SilkBar (`KeepInSilkBar`) instead of ending it; serial
-  `[shell.bg_apps.close] ... keep=installer_link`. Explicit Quit still ends it, and the
+  `[shell.bg_apps.close] ... keep=installer_link`. `silk close` on that window parks it
+  too (`[shell.silk.close] ... keep=1`). Explicit Quit still ends it, and the
   pickup above covers that.
 
 Check: `scripts/x17/checks/pr-tether-pickup.toml` (window-close part by hand).
