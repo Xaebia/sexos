@@ -93,3 +93,21 @@ impl Authority for Auth{
  assert!(c.receive(&mut a,OP_APP_EXIT,0,[15,72,0],|_|effects.set(effects.get()+1)).is_some());
  assert_eq!(effects.get(),1);assert!(c.is_retired(15));
 }
+/// A holder whose program rows sit at its own slots (the program pool) asks and
+/// acknowledges there, never at the catalog's (Shell's) slot numbers.
+struct OwnSlot(usize,usize);
+impl Authority for OwnSlot{
+ fn catalog(&mut self,slot:usize)->Result<CatalogInfo,u64>{if slot==self.0{Ok(CatalogInfo{target_pd:41,task_id:90,surface_id:358,coordinator_pd:3})}else{Err(INVALID)}}
+ fn info(&mut self,slot:usize)->Result<LifecycleInfo,u64>{assert_eq!(slot,self.0);Ok(LifecycleInfo{target_pd:41,task_id:90,required_mask:31,acked_mask:0})}
+ fn ack(&mut self,slot:usize,task:u32)->Result<(),u64>{assert_eq!((slot,task),(self.0,90));self.1+=1;Ok(())}
+}
+#[test]fn a_holder_with_its_own_slots_acks_at_them(){
+ let mut slots=SLOTS;let row=slots.iter().position(|s|*s==264).expect("first program row");slots[row]=400;
+ let mut a=OwnSlot(400,0);
+ // The catalog's numbers miss the grant: no effect and no ack (the x17 v470 stall).
+ let mut plain=ServiceCustody::new();assert!(plain.receive(&mut a,0x107,0,[41,90,0],|_|panic!("no grant at the catalog slot")).is_none());assert_eq!(a.1,0);
+ let mut own=ServiceCustody::at(slots);let effects=Cell::new(0);
+ assert!(own.receive(&mut a,0x107,0,[41,90,0],|_|effects.set(effects.get()+1)).is_some_and(|(_,acked)|acked));
+ assert_eq!((effects.get(),a.1),(1,1));assert!(own.is_retired(41));
+ assert!(own.reborn(&mut a,0x10F,0,[41,90,0]).is_some_and(|(_,acked)|acked));assert!(!own.is_retired(41));
+}

@@ -40,6 +40,7 @@ power
 program_code
 program_image
 program_memory
+program_pool
 program_store
 program_threads
 sched

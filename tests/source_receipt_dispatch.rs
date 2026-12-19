@@ -8,6 +8,8 @@ pub use sex_trust_config as trust_config;
 // The gate emits only a path declaration here; the complete fresh catalog
 // copy remains a module, preserving its actual SDK inner documentation.
 #[cfg(browser_source_catalog)]include!(env!("BROWSER_SOURCE_CATALOG_MODULE"));
+#[path="../crates/sex-pdx/src/program_pool.rs"]#[allow(dead_code)]pub mod program_pool;
+#[path="../crates/sex-pdx/src/program_rows.rs"]#[allow(dead_code)]pub mod program_rows;
 #[path="../crates/sex-pdx/src/browser_sources.rs"]pub mod browser_sources;
 #[path="../servers/sexnet/src/source_binding.rs"]mod source_binding;
 #[path="../crates/sex-pdx/src/app_lifecycle.rs"]mod lifecycle_wire;
