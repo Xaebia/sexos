@@ -526,11 +526,13 @@ fn live(app:&App,pd:&ProtectionDomain)->Result<u32,u64>{
 /// `then` runs with the program table still held, so no page can go out to Denim or
 /// end with its run before the loan is recorded: `denim_out` and `retire` take the table
 /// first too, and then the VM lock (`vmx::lent`, `vmx::revoke`). Lock order: table, VMs.
-pub fn heap_frames<R>(pd:&ProtectionDomain,va:u64,pages:usize,writable:bool,out:&mut alloc::vec::Vec<u64>,then:impl FnOnce(&[u64])->Result<R,u64>)->Result<R,u64>{
+pub fn heap_frames<R>(pd:&ProtectionDomain,shown:u32,va:u64,pages:usize,writable:bool,out:&mut alloc::vec::Vec<u64>,then:impl FnOnce(&[u64])->Result<R,u64>)->Result<R,u64>{
     use sex_pdx::vm as v;
     let apps=apps_lock!().ok_or(v::BUSY)?;
     let app=apps.iter().find(|a|a.ready&&a.target==pd.id).ok_or(v::DENIED)?;
     live(app,pd).map_err(|_|v::DENIED)?;
+    // Or pages of the run's pixels, as the service that shows them (`shown`) maps them.
+    if shown!=0{crate::pixel_pages::frames(pd.id,shown,va,pages,out).ok_or(v::DENIED)?;return then(out)}
     let heap=app.arena+(app.image_pages*4096) as u64;
     let first=(va.checked_sub(heap).ok_or(v::DENIED)?/4096) as usize;
     if va&0xFFF!=0||first.checked_add(pages).map_or(true,|end|end>app.grown){return Err(v::DENIED)}
