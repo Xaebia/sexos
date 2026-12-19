@@ -135,9 +135,11 @@ pub extern "C" fn sys_exit(status: i32) -> ! {
     let me = sex_pdx::app_lifecycle::catalog(sex_pdx::app_lifecycle::SELF_CATALOG_SLOT).map_or((0, 0), |i| (i.target_pd, i.task_id));
     sex_pdx::serial_record!("[std.exit] target={} task={} status={}", me.0, me.1, status);
     console::ended(status);
-    console::finish(&if status == 0 { "Finished".to_string() } else { format!("Finished with status {status}") });
-    // Whoever started this run hears how it ended (`sex_pdx::launch`).
+    // Whoever started this run hears how it ended (`sex_pdx::launch`), before the
+    // window waits to be read: the run is over, whatever the window still shows.
     sex_app::launch::report(status as u32);
+    console::finish(&if status == 0 { "Finished".to_string() } else { format!("Finished with status {status}") },
+        &if status == 0 { "Finished".to_string() } else { format!("Ended ({status})") });
     sex_pdx::task_finish(status as u32 as u64)
 }
 
@@ -145,7 +147,8 @@ pub extern "C" fn sys_exit(status: i32) -> ! {
 pub extern "C" fn sys_abort() -> ! {
     sex_pdx::serial_record!("[std.abort]");
     console::ended(134);
-    console::finish("Stopped: the program failed");
+    sex_app::launch::report(134);
+    console::finish("Stopped: the program failed", "Failed");
     sex_pdx::task_finish(134)
 }
 

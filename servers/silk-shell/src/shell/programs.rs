@@ -209,6 +209,27 @@ pub(crate) unsafe fn session_placed(frame_surface:u64,scene:u8){
     let Some(e)=APP_CUSTODY.iter().flatten().find(|e|e.shell_surface().unwrap_or(e.surface)==frame_surface)else{return};
     session_tell(sex_pdx::session_restore::PLACED,e.target,e.task,scene as u64);
 }
+/// A run Spindle started says it is ending (`OP_EXIT`, sent before a console window
+/// waits to be read and closed): it is no longer open, so it leaves the session now,
+/// not when its window closes. A restored run that ends on its own also closes its
+/// window: it came back by itself at boot (a test program that found no GPU, say), so
+/// nobody is reading what it printed, and its window would stay an empty tile.
+unsafe fn session_exit(target:u32,task:u32,status:u32){
+    if !program_run(target).is_some_and(|(_,t)|t==task){return}
+    session_tell(sex_pdx::session_restore::ENDED,target,task,0);
+    if !PLACED_RUNS.iter().any(|p|p.is_some_and(|p|p.0==target&&p.1==task)){return}
+    let closing=APP_CUSTODY.iter_mut().flatten().find(|e|e.target==target&&e.task==task).is_some_and(|e|e.request_close());
+    sex_pdx::serial_record!("[shell.session.exit] target={} task={} status={} restored=1 closing={}",target,task,status,closing as u8);
+}
+/// Restored runs the person has not yet pressed a key or button in.
+static mut RESTORED_UNUSED:[Option<(u32,u32)>;sex_pdx::launch::MAX_RUNS]=[None;sex_pdx::launch::MAX_RUNS];
+/// A key or button went to `target`'s window: a restored run the person has now used
+/// stays in the session (`session_restore::USED`, once per run).
+pub(crate) unsafe fn session_used(target:u32,task:u32){
+    let Some(slot)=RESTORED_UNUSED.iter_mut().find(|s|**s==Some((target,task)))else{return};
+    *slot=None;
+    session_tell(sex_pdx::session_restore::USED,target,task,0);
+}
 /// Runs Shell gave the network, which alone may hand it on.
 static mut NETWORK_RUNS:[Option<(u32,u32)>;sex_pdx::launch::MAX_RUNS]=[None;sex_pdx::launch::MAX_RUNS];
 /// The run a program row has now, if `target` is a program row that is running.
@@ -234,7 +255,10 @@ pub(crate) unsafe fn launch_started(target:u32,task:u32,network:bool){
     let scene=PROGRAM_SCENE.take();
     let Some((parent,parent_task,cookie))=LAUNCH_ASKER.take()else{
         // Spindle's run: it keeps the session, and a restored run opens on its workspace.
-        if let Some(scene)=scene{if let Some(slot)=PLACED_RUNS.iter_mut().find(|s|s.is_none()){*slot=Some((target,task,scene));}}
+        if let Some(scene)=scene{
+            if let Some(slot)=PLACED_RUNS.iter_mut().find(|s|s.is_none()){*slot=Some((target,task,scene));}
+            if let Some(slot)=RESTORED_UNUSED.iter_mut().find(|s|s.is_none()){*slot=Some((target,task));}
+        }
         session_tell(sex_pdx::session_restore::STARTED,target,task,core::mem::take(&mut PROGRAM_TICKET));
         return
     };
@@ -247,7 +271,7 @@ pub(crate) unsafe fn launch_started(target:u32,task:u32,network:bool){
 /// A run ended: what it started is no longer its to end, and its starter hears how it
 /// ended once its status is in, or the grace for it has passed.
 pub(crate) unsafe fn launch_ended(target:u32,task:u32){
-    for slot in NETWORK_RUNS.iter_mut().chain(HIDDEN_RUNS.iter_mut()){if *slot==Some((target,task)){*slot=None;}}
+    for slot in NETWORK_RUNS.iter_mut().chain(HIDDEN_RUNS.iter_mut()).chain(RESTORED_UNUSED.iter_mut()){if *slot==Some((target,task)){*slot=None;}}
     for slot in PLACED_RUNS.iter_mut(){if slot.is_some_and(|p|p.0==target&&p.1==task){*slot=None;}}
     session_tell(sex_pdx::session_restore::ENDED,target,task,0);
     let now=sex_pdx::get_ticks();
@@ -313,6 +337,7 @@ pub(crate) unsafe fn shell_launch_message(msg:&sex_pdx::PdxMessage)->bool{
             if launch_exit_subject(run.child,run.child_task,run.status,msg.caller_pd,msg.caller_task){run.status=Some(msg.arg0 as u32);matched=true;}
         }
         if matched{sex_pdx::serial_record!("[shell.launch.exit] child={} sender_task={} status={}",msg.caller_pd,msg.caller_task,msg.arg0 as u32);launch_report(sex_pdx::get_ticks());}
+        else{session_exit(msg.caller_pd,msg.caller_task,msg.arg0 as u32);}
         return true;
     }
     let Some((_,task))=program_run(msg.caller_pd)else{sex_pdx::serial_record!("[shell.launch.stale] caller={} op={:#x}",msg.caller_pd,msg.type_id);return true};
