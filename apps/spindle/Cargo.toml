@@ -8,3 +8,4 @@ sex-pdx = { path = "../../crates/sex-pdx" }
 sex-graphics = { path = "../../crates/sex-graphics" }
 sex-time = { path = "../../crates/sex-time" }
 tether-proto = { path = "../../crates/tether-proto" }
+spindle-shell = { path = "../../crates/spindle-shell" }
