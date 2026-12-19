@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! HTTP/1.1 for SexOS programs, without any I/O: addresses, requests, reply heads,
 //! body framing (Content-Length, chunked, until close), content decoding (gzip,
-//! deflate) and a cookie jar. `sex_app::net::request` moves the bytes; this crate
-//! decides what they mean, so all of it is tested on the host.
+//! deflate, brotli, zstd) and a cookie jar. `sex_app::net::request` moves the bytes;
+//! this crate decides what they mean, so all of it is tested on the host.
 //!
 //! What a hostile server can do here is bounded: heads are capped at [`HEAD_MAX`],
 //! decoded bodies at the caller's limit, and cookies by count and size.
@@ -41,7 +41,7 @@ pub enum Error {
     TooLarge,
     /// The body ended before its framing said it would.
     Truncated,
-    /// A content encoding we did not ask for (brotli, zstd).
+    /// A content encoding we do not support.
     Encoding,
     /// The compressed body is damaged.
     Corrupt,
@@ -170,7 +170,7 @@ pub fn encode(req: &Request, url: &Url, cookie: Option<&str>) -> Result<Vec<u8>,
     if !named("accept") { put("Accept: */*\r\n"); }
     if let Some(r) = req.referrer.filter(|r| value_ok(r)) { put("Referer: "); put(r); put("\r\n"); }
     if !named("accept-language") { put("Accept-Language: en-US,en;q=0.8\r\n"); }
-    put("Accept-Encoding: gzip, deflate\r\n");
+    put("Accept-Encoding: gzip, deflate, br, zstd\r\n");
     for (k, v) in req.headers {
         if !token(k) || !value_ok(v) { return Err(Error::Header); }
         // The browser's own Origin goes through; a page's Origin or Host never does.
@@ -406,12 +406,19 @@ fn inflate(encoding: &str, data: &[u8], max: usize) -> Result<Vec<u8>, Error> {
         "deflate" => decompress("deflate", data, max).or_else(|err| {
             if err == Error::TooLarge { Err(err) } else { decompress("deflate-raw", data, max) }
         }),
+        "br" | "brotli" => decompress("br", data, max),
+        "zstd" | "x-zstd" => decompress("zstd", data, max),
         _ => Err(Error::Encoding),
     }
 }
 
 /// Decode an explicitly selected compression format with a caller-supplied byte ceiling.
 pub fn decompress(format: &str, data: &[u8], max: usize) -> Result<Vec<u8>, Error> {
+    match format {
+        "br" | "brotli" => return decode_brotli(data, max),
+        "zstd" | "x-zstd" => return decode_zstd(data, max),
+        _ => {}
+    }
     use zune_inflate::{errors::DecodeErrorStatus, DeflateDecoder, DeflateOptions};
     let options = DeflateOptions::default().set_confirm_checksum(true).set_limit(max)
         .set_size_hint(data.len().saturating_mul(4).min(max));
@@ -426,6 +433,106 @@ pub fn decompress(format: &str, data: &[u8], max: usize) -> Result<Vec<u8>, Erro
         DecodeErrorStatus::OutputLimitExceeded(..) => Error::TooLarge,
         _ => Error::Corrupt,
     })
+}
+
+struct VecSlice<T>(Vec<T>);
+impl<T: Default> Default for VecSlice<T> {
+    fn default() -> Self { Self(Vec::new()) }
+}
+impl<T> brotli_decompressor::SliceWrapper<T> for VecSlice<T> {
+    fn slice(&self) -> &[T] { &self.0 }
+}
+impl<T> brotli_decompressor::SliceWrapperMut<T> for VecSlice<T> {
+    fn slice_mut(&mut self) -> &mut [T] { &mut self.0 }
+}
+
+struct VecAlloc<T>(core::marker::PhantomData<T>);
+impl<T> Default for VecAlloc<T> {
+    fn default() -> Self { Self(core::marker::PhantomData) }
+}
+impl<T: Clone + Default> brotli_decompressor::Allocator<T> for VecAlloc<T> {
+    type AllocatedMemory = VecSlice<T>;
+    fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
+        VecSlice(alloc::vec![T::default(); len])
+    }
+    fn free_cell(&mut self, _data: Self::AllocatedMemory) {}
+}
+
+pub(crate) fn decode_brotli(data: &[u8], max: usize) -> Result<Vec<u8>, Error> {
+    use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState};
+    let mut state = BrotliState::new(
+        VecAlloc::<u8>::default(),
+        VecAlloc::<u32>::default(),
+        VecAlloc::<brotli_decompressor::HuffmanCode>::default(),
+    );
+    let mut out = Vec::new();
+    let mut scratch = [0u8; 16 * 1024];
+    let mut avail_in = data.len();
+    let mut in_off = 0usize;
+    let mut total_out = 0usize;
+    loop {
+        let mut avail_out = scratch.len();
+        let mut out_off = 0usize;
+        let res = BrotliDecompressStream(
+            &mut avail_in,
+            &mut in_off,
+            data,
+            &mut avail_out,
+            &mut out_off,
+            &mut scratch,
+            &mut total_out,
+            &mut state,
+        );
+        if out_off > 0 {
+            if out.len().saturating_add(out_off) > max {
+                return Err(Error::TooLarge);
+            }
+            out.extend_from_slice(&scratch[..out_off]);
+        }
+        match res {
+            BrotliResult::ResultSuccess => return Ok(out),
+            BrotliResult::NeedsMoreOutput => continue,
+            BrotliResult::NeedsMoreInput | BrotliResult::ResultFailure => return Err(Error::Corrupt),
+        }
+    }
+}
+
+fn decode_zstd(data: &[u8], max: usize) -> Result<Vec<u8>, Error> {
+    use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
+    let mut dec = FrameDecoder::new();
+    let mut cursor = data;
+    dec.init(&mut cursor).map_err(|_| Error::Corrupt)?;
+    if let Some(content_size) = dec.content_size().checked_sub(0) {
+        // Note: FrameDecoder::content_size() returns 0 when unknown or empty, or declared bytes.
+        // Only reject immediately if declared non-zero size exceeds max; actual decoded bytes
+        // are always bounded below.
+        if content_size > max as u64 {
+            return Err(Error::TooLarge);
+        }
+    }
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    while !dec.is_finished() {
+        dec.decode_blocks(&mut cursor, BlockDecodingStrategy::UptoBytes(16 * 1024))
+            .map_err(|_| Error::Corrupt)?;
+        while dec.can_collect() > 0 {
+            let n = ruzstd::io::Read::read(&mut dec, &mut buf).map_err(|_| Error::Corrupt)?;
+            if n == 0 {
+                break;
+            }
+            if out.len().saturating_add(n) > max {
+                return Err(Error::TooLarge);
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        if dec.is_finished() {
+            break;
+        }
+        if cursor.is_empty() && dec.can_collect() == 0 {
+            return Err(Error::Corrupt);
+        }
+    }
+    Ok(out)
 }
 
 /// `base` joined with a relative reference, the way a `Location` header or a link is
