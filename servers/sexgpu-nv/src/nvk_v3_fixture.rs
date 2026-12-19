@@ -1234,7 +1234,19 @@ impl<'a> Service<'a> {
                 return v3::LOST;
             }
             if let Err(error) = check_events(session, bar0, clock) {
-                log!("{} phase=wait_events point={} reason={:?}", LABEL, point, error);
+                // A client that keeps waiting after LOST would flood the boot
+                // log (v539: >10,000 lines pushed every other line out of
+                // `hw`). Say it in full the first times, then every 1024th.
+                use core::sync::atomic::{AtomicU32, Ordering};
+                static SAID: AtomicU32 = AtomicU32::new(0);
+                let n = SAID.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                if n <= 3 || n % 1024 == 0 {
+                    let xid = session.first_error_log().map(|e| (e.exception, e.runlist, e.chid));
+                    log!(
+                        "{} phase=wait_events point={} reason={:?} fault={:?} xid={:?} n={}",
+                        LABEL, point, error, session.first_fault(), xid, n
+                    );
+                }
                 return v3::LOST;
             }
             let completed = self.completed(k);
