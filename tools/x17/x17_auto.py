@@ -13,6 +13,8 @@ Every 20 s:
      "x17-selfbuild-kit" (rustc, cargo, clang, wild, sexbuild, stage.tar) and writes it to
      the x17 through the Tether app's bridge (`tether-bridge call fs_write`, as
      tools/x17_release.py does for large programs), to the fixed paths in KIT_FILES.
+     A models request {"models": true} writes every *.gguf in ~/Projects/Sex/models to the
+     x17's /models/ the same way (for Zebra's GPU checks).
      A power-cut request {"powercut": 100, "seed": 5} runs merged master's
      scripts/x17/powercut_loop.py for that many cycles (megawave 6 P5): the x17 is cut
      cold mid-write that many times and every committed file must read back. Its
@@ -37,6 +39,7 @@ BRIDGE_PORT = '7278'  # the port in the x17's /data/tether/tether.cfg since 12-1
 BRIDGE_PIN = '482910'  # the pairing PIN the x17's Tether app already knows (Andreas: run the bridge yourself)
 STATUS = AUTO / 'status.json'
 RELEASE = AUTO / 'x17_release.py'  # merged master's copy, see update_from_master
+MODELS = SEX / 'models'  # GGUF files copied to the x17's /models/ by a models request
 KIT_ARTIFACT = 'x17-selfbuild-kit'
 # artifact file (inside its work folders) -> path on the x17 (Self-build thread, 12-18)
 KIT_FILES = {
@@ -220,6 +223,24 @@ def handle_powercut(req: Path, name: str, cycles: int, seed: int):
     log(f'{name}: exit {rc}')
 
 
+def handle_models(req: Path, name: str):
+    write_status(state='models', request=name)
+    log(f'{name}: models')
+    rc = 0
+    with open(DONE / f'{name}.log', 'w') as out:
+        end = time.time() + 900
+        while time.time() < end and not bridge_connected():
+            ensure_bridge(); time.sleep(10)
+        for local in sorted(MODELS.glob('*.gguf')):
+            ok, reply = bridge_write(local, f'/models/{local.name}')
+            out.write(f'[models] /models/{local.name} {local.stat().st_size} bytes: {"ok" if ok else reply}\n'); out.flush()
+            rc = rc or (0 if ok else 1)
+        out.write(f'[auto] exit {rc}\n')
+    req.rename(DONE / req.name)
+    write_status(state='idle', last=name, last_rc=rc)
+    log(f'{name}: exit {rc}')
+
+
 def handle(req: Path):
     name = req.stem
     try:
@@ -228,6 +249,8 @@ def handle(req: Path):
             return handle_powercut(req, name, max(1, min(int(d['powercut']), 1000)), int(d.get('seed', 5)))
         if d.get('kit') is True:
             return handle_kit(req, name, int(d['run']))
+        if d.get('models') is True:
+            return handle_models(req, name)
         run, version = int(d['run']), int(d['version'])
         nvidia, no_programs = bool(d.get('nvidia', False)), bool(d.get('no_programs', False))
         skip_update = bool(d.get('skip_update', False))
