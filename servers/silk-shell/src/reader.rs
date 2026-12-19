@@ -160,6 +160,8 @@ pub struct Tree {
     gathering: bool,
     /// Nodes kept at most, so a program cannot fill the Shell's memory.
     limit: usize,
+    last_alert: Vec<u8>,
+    pending_alert: Option<(bool, Vec<u8>, Vec<u8>)>,
 }
 
 /// What an update did to the tree.
@@ -168,7 +170,17 @@ pub enum Applied { Refused, Same, FocusMoved }
 
 impl Tree {
     pub const MAX_NODES: usize = 2048;
-    pub const fn new() -> Self { Self { nodes: Vec::new(), focus: 0, gather: Vec::new(), gathering: false, limit: Self::MAX_NODES } }
+    pub const fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            focus: 0,
+            gather: Vec::new(),
+            gathering: false,
+            limit: Self::MAX_NODES,
+            last_alert: Vec::new(),
+            pending_alert: None,
+        }
+    }
     pub fn focus(&self) -> u64 { self.focus }
     pub fn len(&self) -> usize { self.nodes.len() }
 
@@ -196,8 +208,12 @@ impl Tree {
         if head.full { self.nodes.clear(); }
         let limit = self.limit;
         let nodes = &mut self.nodes;
+        let mut saw_alert: Option<(bool, Vec<u8>, Vec<u8>)> = None;
         a11y::scan(bytes, |n| {
             let entry = (n.id, n.role, n.disabled, n.label.to_vec(), n.value.to_vec());
+            if n.role == 44 && !n.hidden && saw_alert.is_none() && (!n.label.is_empty() || !n.value.is_empty()) {
+                saw_alert = Some((n.disabled, n.label.to_vec(), n.value.to_vec()));
+            }
             // Kept in order of last update: when full, the node not updated the
             // longest (a row scrolled away long ago) makes room, so a long
             // scrolled list never fills the tree. Updates name the focused node,
@@ -206,14 +222,48 @@ impl Tree {
             else if nodes.len() >= limit { nodes.remove(0); }
             nodes.push(entry);
         });
+        if let Some((disabled, lbl, val)) = saw_alert {
+            let key = if lbl.is_empty() { &val } else { &lbl };
+            if !first && key.as_slice() != self.last_alert.as_slice() {
+                self.last_alert = key.clone();
+                if head.focus == self.focus {
+                    self.pending_alert = Some((disabled, lbl, val));
+                } else {
+                    // FocusMoved will announce the newly focused node; only enqueue live alert if it is NOT the focused node itself.
+                    let focused_is_alert = nodes.iter().find(|e| e.0 == head.focus).is_some_and(|e| e.1 == 44);
+                    if !focused_is_alert {
+                        self.pending_alert = Some((disabled, lbl, val));
+                    }
+                }
+            } else if first {
+                self.last_alert = key.clone();
+            }
+        } else if head.full {
+            self.last_alert.clear();
+        }
         let moved = head.focus != self.focus && !first;
         self.focus = head.focus;
         if moved { Applied::FocusMoved } else { Applied::Same }
     }
 
+    /// Takes any pending non-focused live `Role::Alert` announcement (does not move keyboard focus).
+    pub fn take_alert_text(&mut self, verbosity: u8, out: &mut [u8]) -> usize {
+        let Some((disabled, lbl, val)) = self.pending_alert.take() else { return 0 };
+        a11y::speak_with_verbosity(
+            &a11y::NodeText { id: 0, role: 44, hidden: false, disabled, label: &lbl, value: &val },
+            verbosity,
+            out,
+        )
+    }
+
     /// What to say for the focused node ("7 button"); 0 if there is nothing to name.
     pub fn focused_text(&self, out: &mut [u8]) -> usize {
+        self.focused_text_with_verbosity(2, out)
+    }
+
+    /// What to say for the focused node honoring verbosity (`1` terse, `2` normal, `3` verbose).
+    pub fn focused_text_with_verbosity(&self, verbosity: u8, out: &mut [u8]) -> usize {
         let Some(e) = self.nodes.iter().find(|e| e.0 == self.focus) else { return 0 };
-        a11y::speak(&a11y::NodeText { id: e.0, role: e.1, hidden: false, disabled: e.2, label: &e.3, value: &e.4 }, out)
+        a11y::speak_with_verbosity(&a11y::NodeText { id: e.0, role: e.1, hidden: false, disabled: e.2, label: &e.3, value: &e.4 }, verbosity, out)
     }
 }
