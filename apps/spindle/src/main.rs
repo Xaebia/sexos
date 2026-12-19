@@ -1531,6 +1531,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
         }
         b"ls" if unsafe{fs_commands::FS.submit_line(cmd,args,sb)} => true,
         b"fetch" => {unsafe{let fs=&*core::ptr::addr_of!(fs_commands::FS);fetch_command::FETCH.start(args,sb,|p,o|fs.join(p,o));}true},
+        b"update" if args.trim_ascii()==b"status" => {unsafe{fs_commands::FS.start_facts(sex_pdx::facts::UPDATES,sb);}true},
         b"update" => {unsafe{update_command::UPDATE.start(args,sb);}true},
         b"boot" => {unsafe{update_command::boot_once(args,sb);}true},
         b"firmware" => {unsafe{update_command::firmware(args,sb);}true},
