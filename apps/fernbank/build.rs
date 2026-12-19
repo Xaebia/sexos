@@ -11,8 +11,4 @@ fn main() {
         println!("cargo:rustc-link-search=native={}", std::path::Path::new(&dir).display());
     }
     println!("cargo:rustc-link-lib=static=vulkan_nouveau");
-    // The archive's private Rust std records `pthread` and `dl` as dependent
-    // libraries (.deplibs); sex-libc provides those calls, there are no such
-    // archives on SexOS.
-    println!("cargo:rustc-link-arg-bins=--no-dependent-libraries");
 }

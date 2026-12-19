@@ -5,4 +5,4 @@
 `vendor/wgpu-sexos` builds wgpu 30.0.2's Vulkan backend for `x86_64-sex-std`. The entry comes from a linked Mesa NVK (`vk_icdGetInstanceProcAddr`); there is no loader. The program has its own workspace and is not in the image yet.
 
 - Without `--features nvk` it links (755 KB) and shows "no Vulkan driver".
-- With `--features nvk` the only missing symbol is that NVK entry. The program needs `libvulkan_nouveau.a` (`SEXOS_NVK_LIB_DIR`) from the Mesa NVK port before the x17 run.
+- With `--features nvk` it links `libvulkan_nouveau.a` from `SEXOS_NVK_LIB_DIR`: the Mesa NVK port's archive, fork xirtus/sexos-surculus branch `vendor/nvk-lib-2949d6448` (commit fd6d8208, sha256 6a8ceb99...c481). That archive has no `.deplibs`, so no extra linker flags. Result: 35.6 MB static PIE, only R_X86_64_RELATIVE relocations, no undefined dynamic symbols.
