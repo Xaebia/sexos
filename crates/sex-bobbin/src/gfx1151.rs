@@ -4,8 +4,9 @@
 //! kernel descriptor builder for Wave32 compute shaders.
 //!
 //! Instruction encodings and field positions follow AMD's RDNA 3.5 ISA / LLVM
-//! AMDGPU backend (`--mcpu=gfx1151`), verified against `llvm-mc` in
-//! `tests/gfx1151.rs`.
+//! AMDGPU backend (`llvm-mc --arch=amdgcn --mcpu=gfx1151`, Apache-2.0 WITH
+//! LLVM-exception), `gc_11_5_0_sh_mask.h`, and Mesa AMDHSA descriptors, verified
+//! instruction-for-instruction against `llvm-mc` in `tests/gfx1151.rs`.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -213,6 +214,8 @@ pub enum Vop1Op {
     CvtF32U32 = 0x06,
     CvtU32F32 = 0x07,
     CvtF32F16 = 0x0b,
+    TruncF32 = 0x21,
+    FloorF32 = 0x24,
     ExpF32 = 0x25,
     LogF32 = 0x27,
     RcpF32 = 0x2a,
@@ -231,6 +234,8 @@ impl Vop1Op {
             Vop1Op::CvtU32F32 => "v_cvt_u32_f32_e32",
             Vop1Op::CvtI32F32 => "v_cvt_i32_f32_e32",
             Vop1Op::CvtF32F16 => "v_cvt_f32_f16_e32",
+            Vop1Op::TruncF32 => "v_trunc_f32_e32",
+            Vop1Op::FloorF32 => "v_floor_f32_e32",
             Vop1Op::ExpF32 => "v_exp_f32_e32",
             Vop1Op::LogF32 => "v_log_f32_e32",
             Vop1Op::RcpF32 => "v_rcp_f32_e32",
@@ -404,6 +409,107 @@ pub enum Instr {
     DsStoreB32 { vaddr: VReg, vdata: VReg, offset: u16 },
     /// `ds_swizzle_b32 vd, vsrc offset:swizzle(SWAP, swap_mask)` (`offset = (swap_mask << 10) | 0x1f`).
     DsSwizzleSwap { d: VReg, vsrc: VReg, swap: u8 },
+    /// `ds_swizzle_b32 vd, vsrc offset:swizzle(QUAD_PERM, q0, q1, q2, q3)`.
+    DsSwizzleQuad { d: VReg, vsrc: VReg, quad: [u8; 4] },
+    /// `v_bfe_i32 vd, s0, offset, width`.
+    VBfeI32 { d: VReg, s0: Src, offset: Src, width: Src },
+    /// `v_bcnt_u32_b32 vd, s0, s1` (`d = popcount(s0) + s1`).
+    VBcntU32B32 { d: VReg, s0: Src, s1: Src },
+    /// `v_cmp_{o,u}_f32_e64 sd, s0, s1`.
+    VCmpF32Special { ordered: bool, d: SReg, s0: Src, s1: Src },
+    /// `v_dot4_{i32_i8,i32_iu8,u32_u8} vd, s0, s1, s2`.
+    VDot4 { signed_a: bool, signed_b: bool, d: VReg, s0: Src, s1: Src, s2: Src },
+    /// `global_atomic_* vdst, vaddr, vdata, saddr offset:off glc`.
+    GlobalAtomic { op: GlobalAtomicOp, d: VReg, vaddr: VReg, vdata: VReg, saddr: SReg, offset: i16 },
+    /// `ds_*_rtn_* vdst, vaddr, vdata[, vdata2] offset:off`.
+    DsAtomic { op: DsAtomicOp, d: VReg, vaddr: VReg, vdata: VReg, vdata2: VReg, offset: u16 },
+    /// `lds_param_load vd, attr{attr}.{chan} wait_vdst:{wait_vdst}`.
+    LdsParamLoad { d: VReg, attr: u8, chan: u8, wait_vdst: u8 },
+    /// `v_interp_p10_f32 vd, p, attr, j wait_exp:{wait_exp}`.
+    VInterpP10F32 { d: VReg, p: VReg, attr: VReg, j: VReg, wait_exp: u8 },
+    /// `v_interp_p2_f32 vd, p, attr_hi, p10 wait_exp:{wait_exp}`.
+    VInterpP2F32 { d: VReg, p: VReg, attr_hi: VReg, p10: VReg, wait_exp: u8 },
+    /// `exp target, v0, v1, v2, v3 [done]`.
+    Exp { target: ExpTarget, chans: [VReg; 4], en: u8, done: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlobalAtomicOp {
+    Swap = 0x33,
+    CmpSwap = 0x34,
+    AddU32 = 0x35,
+    MinI32 = 0x38,
+    MinU32 = 0x39,
+    MaxI32 = 0x3a,
+    MaxU32 = 0x3b,
+    AndB32 = 0x3c,
+    OrB32 = 0x3d,
+    XorB32 = 0x3e,
+}
+
+impl GlobalAtomicOp {
+    fn mnemonic(self) -> &'static str {
+        match self {
+            GlobalAtomicOp::Swap => "global_atomic_swap_b32",
+            GlobalAtomicOp::CmpSwap => "global_atomic_cmpswap_b32",
+            GlobalAtomicOp::AddU32 => "global_atomic_add_u32",
+            GlobalAtomicOp::MinI32 => "global_atomic_min_i32",
+            GlobalAtomicOp::MinU32 => "global_atomic_min_u32",
+            GlobalAtomicOp::MaxI32 => "global_atomic_max_i32",
+            GlobalAtomicOp::MaxU32 => "global_atomic_max_u32",
+            GlobalAtomicOp::AndB32 => "global_atomic_and_b32",
+            GlobalAtomicOp::OrB32 => "global_atomic_or_b32",
+            GlobalAtomicOp::XorB32 => "global_atomic_xor_b32",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DsAtomicOp {
+    AddU32 = 0x20,
+    MinI32 = 0x25,
+    MaxI32 = 0x26,
+    MinU32 = 0x27,
+    MaxU32 = 0x28,
+    AndB32 = 0x29,
+    OrB32 = 0x2a,
+    XorB32 = 0x2b,
+    XchgB32 = 0x2d,
+    CmpXchgB32 = 0x30,
+}
+
+impl DsAtomicOp {
+    fn mnemonic(self) -> &'static str {
+        match self {
+            DsAtomicOp::AddU32 => "ds_add_rtn_u32",
+            DsAtomicOp::MinI32 => "ds_min_rtn_i32",
+            DsAtomicOp::MaxI32 => "ds_max_rtn_i32",
+            DsAtomicOp::MinU32 => "ds_min_rtn_u32",
+            DsAtomicOp::MaxU32 => "ds_max_rtn_u32",
+            DsAtomicOp::AndB32 => "ds_and_rtn_b32",
+            DsAtomicOp::OrB32 => "ds_or_rtn_b32",
+            DsAtomicOp::XorB32 => "ds_xor_rtn_b32",
+            DsAtomicOp::XchgB32 => "ds_storexchg_rtn_b32",
+            DsAtomicOp::CmpXchgB32 => "ds_cmpstore_rtn_b32",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpTarget {
+    Mrt(u8),
+    Pos(u8),
+    Null,
+}
+
+impl ExpTarget {
+    fn code(self) -> u8 {
+        match self {
+            ExpTarget::Mrt(i) => i & 7,
+            ExpTarget::Pos(i) => 12 + (i & 3),
+            ExpTarget::Null => 9,
+        }
+    }
 }
 
 fn sopp(op: u32, simm16: u16) -> u32 {
@@ -451,6 +557,7 @@ fn vop3(
 }
 
 /// Encode a single instruction into 1..3 little-endian 32-bit words.
+#[inline(never)]
 pub fn encode(ins: &Instr) -> ([u32; 3], usize) {
     match *ins {
         Instr::Nop(imm) => ([sopp(0x00, imm), 0, 0], 1),
@@ -589,6 +696,97 @@ pub fn encode(ins: &Instr) -> ([u32; 3], usize) {
             let offset = (((swap & 0x1f) as u32) << 10) | 0x1f;
             let w0 = (0b110110 << 26) | (0x35 << 18) | offset;
             let w1 = ((d.0 as u32) << 24) | vsrc.0 as u32;
+            ([w0, w1, 0], 2)
+        }
+        Instr::DsSwizzleQuad { d, vsrc, quad } => {
+            let offset = 0x8000
+                | (quad[0] as u32 & 3)
+                | ((quad[1] as u32 & 3) << 2)
+                | ((quad[2] as u32 & 3) << 4)
+                | ((quad[3] as u32 & 3) << 6);
+            let w0 = (0b110110 << 26) | (0x35 << 18) | offset;
+            let w1 = ((d.0 as u32) << 24) | vsrc.0 as u32;
+            ([w0, w1, 0], 2)
+        }
+        Instr::VBfeI32 { d, s0, offset, width } => {
+            vop3(0x211, d.0, s0, Some(offset), Some(width), 0, 0)
+        }
+        Instr::VBcntU32B32 { d, s0, s1 } => vop3(0x31e, d.0, s0, Some(s1), None, 0, 0),
+        Instr::VCmpF32Special { ordered, d, s0, s1 } => {
+            vop3(if ordered { 0x017 } else { 0x018 }, d.0, s0, Some(s1), None, 0, 0)
+        }
+        Instr::VDot4 { signed_a, signed_b, d, s0, s1, s2 } => {
+            let (op, neg, sa, sb) = if signed_a && signed_b {
+                (0x16u32, 3u32, s0, s1)
+            } else if !signed_a && !signed_b {
+                (0x17u32, 0u32, s0, s1)
+            } else if signed_a {
+                (0x16u32, 0u32, s0, s1)
+            } else {
+                (0x16u32, 0u32, s1, s0)
+            };
+            let (e0, l0) = sa.encode9();
+            let (e1, l1) = sb.encode9();
+            let (e2, l2) = s2.encode9();
+            let w0 = (0b110011 << 26) | (op << 16) | (1 << 14) | d.0 as u32;
+            let w1 = (neg << 29)
+                | (0b11 << 27)
+                | ((e2 as u32 & 0x1ff) << 18)
+                | ((e1 as u32 & 0x1ff) << 9)
+                | (e0 as u32 & 0x1ff);
+            match l0.or(l1).or(l2) {
+                Some(k) => ([w0, w1, k], 3),
+                None => ([w0, w1, 0], 2),
+            }
+        }
+        Instr::GlobalAtomic { op, d, vaddr, vdata, saddr, offset } => {
+            let w0 = (0b110111 << 26)
+                | ((op as u32) << 18)
+                | (2 << 16)
+                | (1 << 14)
+                | (offset as u32 & 0x1fff);
+            let w1 = ((d.0 as u32) << 24)
+                | ((saddr.0 as u32 & 0x7f) << 16)
+                | ((vdata.0 as u32) << 8)
+                | vaddr.0 as u32;
+            ([w0, w1, 0], 2)
+        }
+        Instr::DsAtomic { op, d, vaddr, vdata, vdata2, offset } => {
+            let d2 = if op == DsAtomicOp::CmpXchgB32 { vdata2.0 as u32 } else { 0 };
+            let w0 = (0b110110 << 26) | ((op as u32) << 18) | offset as u32;
+            let w1 = ((d.0 as u32) << 24)
+                | (d2 << 16)
+                | ((vdata.0 as u32) << 8)
+                | vaddr.0 as u32;
+            ([w0, w1, 0], 2)
+        }
+        Instr::LdsParamLoad { d, attr, chan, wait_vdst } => {
+            let w0 = (0b11001110 << 24)
+                | ((wait_vdst as u32 & 0xf) << 16)
+                | ((attr as u32 & 0x3f) << 10)
+                | ((chan as u32 & 3) << 8)
+                | d.0 as u32;
+            ([w0, 0, 0], 1)
+        }
+        Instr::VInterpP10F32 { d, p, attr, j, wait_exp } => {
+            let w0 = (0b11001101 << 24) | ((wait_exp as u32 & 7) << 8) | d.0 as u32;
+            let w1 = ((256 + j.0 as u32) << 18) | ((256 + attr.0 as u32) << 9) | (256 + p.0 as u32);
+            ([w0, w1, 0], 2)
+        }
+        Instr::VInterpP2F32 { d, p, attr_hi, p10, wait_exp } => {
+            let w0 = (0b11001101 << 24) | (1 << 16) | ((wait_exp as u32 & 7) << 8) | d.0 as u32;
+            let w1 = ((256 + p10.0 as u32) << 18) | ((256 + attr_hi.0 as u32) << 9) | (256 + p.0 as u32);
+            ([w0, w1, 0], 2)
+        }
+        Instr::Exp { target, chans, en, done } => {
+            let w0 = (0b111110 << 26)
+                | ((done as u32) << 11)
+                | ((target.code() as u32 & 0x3f) << 4)
+                | (en as u32 & 0xf);
+            let w1 = ((chans[3].0 as u32) << 24)
+                | ((chans[2].0 as u32) << 16)
+                | ((chans[1].0 as u32) << 8)
+                | chans[0].0 as u32;
             ([w0, w1, 0], 2)
         }
     }
@@ -892,6 +1090,121 @@ pub fn text(ins: &Instr) -> String {
         Instr::DsSwizzleSwap { d, vsrc, swap } => {
             let _ = write!(s, "ds_swizzle_b32 v{}, v{} offset:swizzle(SWAP,{})", d.0, vsrc.0, swap);
         }
+        Instr::DsSwizzleQuad { d, vsrc, quad } => {
+            let _ = write!(
+                s,
+                "ds_swizzle_b32 v{}, v{} offset:swizzle(QUAD_PERM,{},{},{},{})",
+                d.0, vsrc.0, quad[0], quad[1], quad[2], quad[3]
+            );
+        }
+        Instr::VBfeI32 { d, s0, offset, width } => {
+            let _ = write!(s, "v_bfe_i32 v{}, ", d.0);
+            fmt_src(s0, &mut s);
+            s.push_str(", ");
+            fmt_src(offset, &mut s);
+            s.push_str(", ");
+            fmt_src(width, &mut s);
+        }
+        Instr::VBcntU32B32 { d, s0, s1 } => {
+            let _ = write!(s, "v_bcnt_u32_b32 v{}, ", d.0);
+            fmt_src(s0, &mut s);
+            s.push_str(", ");
+            fmt_src(s1, &mut s);
+        }
+        Instr::VCmpF32Special { ordered, d, s0, s1 } => {
+            let name = if ordered { "v_cmp_o_f32_e64" } else { "v_cmp_u_f32_e64" };
+            let _ = write!(s, "{name} ");
+            fmt_sreg(d, &mut s);
+            s.push_str(", ");
+            fmt_src(s0, &mut s);
+            s.push_str(", ");
+            fmt_src(s1, &mut s);
+        }
+        Instr::VDot4 { signed_a, signed_b, d, s0, s1, s2 } => {
+            let (name, sa, sb) = if signed_a && signed_b {
+                ("v_dot4_i32_i8", s0, s1)
+            } else if !signed_a && !signed_b {
+                ("v_dot4_u32_u8", s0, s1)
+            } else if signed_a {
+                ("v_dot4_i32_iu8", s0, s1)
+            } else {
+                ("v_dot4_i32_iu8", s1, s0)
+            };
+            let _ = write!(s, "{name} v{}, ", d.0);
+            fmt_src(sa, &mut s);
+            s.push_str(", ");
+            fmt_src(sb, &mut s);
+            s.push_str(", ");
+            fmt_src(s2, &mut s);
+        }
+        Instr::GlobalAtomic { op, d, vaddr, vdata, saddr, offset } => {
+            let vdata_cnt = if op == GlobalAtomicOp::CmpSwap { 2 } else { 1 };
+            let _ = write!(s, "{} v{}, ", op.mnemonic(), d.0);
+            if saddr == SReg::NULL {
+                fmt_vreg_range(vaddr, 2, &mut s);
+                s.push_str(", ");
+                fmt_vreg_range(vdata, vdata_cnt, &mut s);
+                s.push_str(", off");
+            } else {
+                let _ = write!(s, "v{}, ", vaddr.0);
+                fmt_vreg_range(vdata, vdata_cnt, &mut s);
+                s.push_str(", ");
+                fmt_sreg_range(saddr, 2, &mut s);
+            }
+            if offset != 0 {
+                let _ = write!(s, " offset:{offset}");
+            }
+            s.push_str(" glc");
+        }
+        Instr::DsAtomic { op, d, vaddr, vdata, vdata2, offset } => {
+            let _ = write!(s, "{} v{}, v{}, v{}", op.mnemonic(), d.0, vaddr.0, vdata.0);
+            if op == DsAtomicOp::CmpXchgB32 {
+                let _ = write!(s, ", v{}", vdata2.0);
+            }
+            if offset != 0 {
+                let _ = write!(s, " offset:{offset}");
+            }
+        }
+        Instr::LdsParamLoad { d, attr, chan, wait_vdst } => {
+            let c = ['x', 'y', 'z', 'w'][chan as usize & 3];
+            let _ = write!(s, "lds_param_load v{}, attr{attr}.{c} wait_vdst:{wait_vdst}", d.0);
+        }
+        Instr::VInterpP10F32 { d, p, attr, j, wait_exp } => {
+            let _ = write!(
+                s,
+                "v_interp_p10_f32 v{}, v{}, v{}, v{} wait_exp:{wait_exp}",
+                d.0, p.0, attr.0, j.0
+            );
+        }
+        Instr::VInterpP2F32 { d, p, attr_hi, p10, wait_exp } => {
+            let _ = write!(
+                s,
+                "v_interp_p2_f32 v{}, v{}, v{}, v{} wait_exp:{wait_exp}",
+                d.0, p.0, attr_hi.0, p10.0
+            );
+        }
+        Instr::Exp { target, chans, en, done } => {
+            s.push_str("exp ");
+            match target {
+                ExpTarget::Mrt(i) => {
+                    let _ = write!(s, "mrt{i}");
+                }
+                ExpTarget::Pos(i) => {
+                    let _ = write!(s, "pos{i}");
+                }
+                ExpTarget::Null => s.push_str("null"),
+            }
+            for k in 0..4 {
+                if (en >> k) & 1 != 0 {
+                    let _ = write!(s, ", v{}", chans[k].0);
+                } else {
+                    s.push_str(", off");
+                }
+            }
+            if done {
+                s.push_str(" done");
+            }
+        }
     }
     s
 }
@@ -970,4 +1283,9 @@ pub struct RadeonKernel {
     pub push_bytes: u32,
     pub shared_bytes: u32,
     pub barriers: u32,
+    pub stage: crate::ShaderStage,
+    pub input_locations: u32,
+    pub output_locations: u32,
+    pub uses_kill: bool,
+    pub has_position: bool,
 }

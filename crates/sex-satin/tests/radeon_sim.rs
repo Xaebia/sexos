@@ -3,8 +3,11 @@
 //! command ring / Indirect Buffers and executes Bobbin's `gfx1151` machine code
 //! bit-for-bit across Wave32 workgroups.
 
-use sex_bobbin::spirv::{self, builtin, deco, op, storage};
-use sex_bobbin::{compile_gfx1151, samples, RadeonKernel};
+use sex_bobbin::spirv::{
+    self, builtin, deco, op, storage, Builder, EXEC_MODEL_FRAGMENT, EXEC_MODEL_GL_COMPUTE,
+    EXEC_MODEL_VERTEX, EXEC_MODE_LOCAL_SIZE, EXEC_MODE_ORIGIN_UPPER_LEFT,
+};
+use sex_bobbin::{compile_gfx1151, compile_gfx1151_stage, samples, RadeonKernel, ShaderStage};
 use sex_satin::heap::{Heap, Kind};
 use sex_satin::radeon::dispatch::{self, Slots};
 use sex_satin::radeon::pm4::{self, Pm4Buf};
@@ -25,6 +28,8 @@ struct RadeonSim {
     wptr: u64,
     pub dispatches: u32,
     pub instrs: u64,
+    pub last_lds: Vec<u8>,
+    pub last_exports: Vec<(u8, u8, [[u32; 4]; 32])>,
 }
 
 impl RadeonSim {
@@ -37,6 +42,8 @@ impl RadeonSim {
             wptr: 0,
             dispatches: 0,
             instrs: 0,
+            last_lds: Vec::new(),
+            last_exports: Vec::new(),
         }
     }
 
@@ -217,6 +224,7 @@ impl RadeonSim {
                 at_barrier: false,
                 done: false,
                 max_vgprs,
+                exports: Vec::new(),
             });
         }
 
@@ -225,6 +233,10 @@ impl RadeonSim {
                 self.step_wave(w, &mut lds);
             }
             if waves.iter().all(|w| w.done) {
+                self.last_lds = lds;
+                if let Some(w0) = waves.first() {
+                    self.last_exports = w0.exports.clone();
+                }
                 return;
             }
             if waves.iter().all(|w| w.done || w.at_barrier) {
@@ -239,6 +251,7 @@ impl RadeonSim {
         self.instrs += 1;
         let pc = w.pc;
         let w0 = self.r32(pc);
+        assert!(self.instrs < 500_000, "RadeonSim watchdog at pc={pc:#x} w0={w0:#010x} exec={:#x}", w.exec);
         // SOPP: 0b1011_1111_1xxx_xxxx (0xbf80..0xbfff)
         if (w0 >> 23) == 0b1011_1111_1 {
             let op = (w0 >> 16) & 0x7f;
@@ -404,6 +417,8 @@ impl RadeonSim {
                     0x07 => f32::from_bits(x).trunc().max(0.0) as u32,
                     0x08 => (f32::from_bits(x).trunc() as i32) as u32,
                     0x0b => half_bits_to_f32((x & 0xffff) as u16).to_bits(),
+                    0x21 => f32::from_bits(x).trunc().to_bits(),
+                    0x24 => f32::from_bits(x).floor().to_bits(),
                     0x25 => f32::from_bits(x).exp2().to_bits(),
                     0x27 => f32::from_bits(x).log2().to_bits(),
                     0x2a => (1.0f32 / f32::from_bits(x)).to_bits(),
@@ -499,8 +514,22 @@ impl RadeonSim {
                         let width = c & 31;
                         if width == 0 { 0 } else { (a >> off) & ((1u32 << width) - 1) }
                     }
+                    0x211 => {
+                        let off = b & 31;
+                        let width = c & 31;
+                        if width == 0 {
+                            0
+                        } else if width >= 32 {
+                            (a as i32).wrapping_shr(off) as u32
+                        } else {
+                            let val = a.wrapping_shr(off);
+                            let sh = 32 - width;
+                            (((val as i32).wrapping_shl(sh)).wrapping_shr(sh)) as u32
+                        }
+                    }
                     0x213 => f32::from_bits(a).mul_add(f32::from_bits(b), f32::from_bits(c)).to_bits(),
                     0x255 => a.wrapping_add(b).wrapping_add(c),
+                    0x31e => a.count_ones().wrapping_add(b),
                     0x31f => {
                         let lo_mask = if lane == 0 { 0 } else { (1u32 << lane) - 1 };
                         (a & lo_mask).count_ones() + b
@@ -562,6 +591,29 @@ impl RadeonSim {
                             self.w32(addr + k as u64 * 4, w.v[lane][vdata_r + k]);
                         }
                     }
+                    0x33 | 0x34 | 0x35 | 0x38 | 0x39 | 0x3a | 0x3b | 0x3c | 0x3d | 0x3e => {
+                        let old = self.r32(addr);
+                        let src = w.v[lane][vdata_r];
+                        let next = match op {
+                            0x33 => src,
+                            0x34 => {
+                                let cmp = w.v[lane][vdata_r + 1];
+                                if old == cmp { src } else { old }
+                            }
+                            0x35 => old.wrapping_add(src),
+                            0x38 => ((old as i32).min(src as i32)) as u32,
+                            0x39 => old.min(src),
+                            0x3a => ((old as i32).max(src as i32)) as u32,
+                            0x3b => old.max(src),
+                            0x3c => old & src,
+                            0x3d => old | src,
+                            _ => old ^ src,
+                        };
+                        self.w32(addr, next);
+                        if (w0 >> 14) & 1 != 0 {
+                            w.v[lane][vdst_r] = old;
+                        }
+                    }
                     _ => panic!("unknown GLOBAL op {op:#x}"),
                 }
             }
@@ -596,19 +648,30 @@ impl RadeonSim {
                     }
                 }
                 0x35 => {
-                    // ds_swizzle_b32: BITMASK_PERM with xor = (off >> 10) & 0x1f, and = off & 0x1f
-                    assert_eq!(off & 0x8000, 0);
-                    let and_m = off & 0x1f;
-                    let or_m = (off >> 5) & 0x1f;
-                    let xor_m = (off >> 10) & 0x1f;
+                    // ds_swizzle_b32: QUAD_PERM (bit 15 == 1) or BITMASK_PERM (bit 15 == 0)
                     let mut tmp = [0u32; 32];
-                    for lane in 0..32usize {
-                        let src_lane = ((lane & and_m) | or_m) ^ xor_m;
-                        tmp[lane] = if (w.exec >> src_lane) & 1 != 0 {
-                            w.v[src_lane][addr_r]
-                        } else {
-                            0
-                        };
+                    if off & 0x8000 != 0 {
+                        for lane in 0..32usize {
+                            let sel = (off >> ((lane & 3) * 2)) & 3;
+                            let src_lane = (lane & !3) | sel;
+                            tmp[lane] = if (w.exec >> src_lane) & 1 != 0 {
+                                w.v[src_lane][addr_r]
+                            } else {
+                                0
+                            };
+                        }
+                    } else {
+                        let and_m = off & 0x1f;
+                        let or_m = (off >> 5) & 0x1f;
+                        let xor_m = (off >> 10) & 0x1f;
+                        for lane in 0..32usize {
+                            let src_lane = ((lane & and_m) | or_m) ^ xor_m;
+                            tmp[lane] = if (w.exec >> src_lane) & 1 != 0 {
+                                w.v[src_lane][addr_r]
+                            } else {
+                                0
+                            };
+                        }
                     }
                     for lane in 0..32usize {
                         if (w.exec >> lane) & 1 != 0 {
@@ -616,8 +679,146 @@ impl RadeonSim {
                         }
                     }
                 }
+                0x20 | 0x25 | 0x26 | 0x27 | 0x28 | 0x29 | 0x2a | 0x2b | 0x2d | 0x30 => {
+                    let vdata2_r = ((w1 >> 16) & 0xff) as usize;
+                    for lane in 0..32usize {
+                        if (w.exec >> lane) & 1 == 0 {
+                            continue;
+                        }
+                        let a = w.v[lane][addr_r] as usize + off;
+                        let old = u32::from_le_bytes(lds[a..a + 4].try_into().unwrap());
+                        let src = w.v[lane][data_r];
+                        let next = match op {
+                            0x20 => old.wrapping_add(src),
+                            0x25 => ((old as i32).min(src as i32)) as u32,
+                            0x26 => ((old as i32).max(src as i32)) as u32,
+                            0x27 => old.min(src),
+                            0x28 => old.max(src),
+                            0x29 => old & src,
+                            0x2a => old | src,
+                            0x2b => old ^ src,
+                            0x2d => src,
+                            _ => if old == src { w.v[lane][vdata2_r] } else { old },
+                        };
+                        lds[a..a + 4].copy_from_slice(&next.to_le_bytes());
+                        w.v[lane][vdst_r] = old;
+                    }
+                }
                 _ => panic!("unknown DS op {op:#x}"),
             }
+            return;
+        }
+        // LDS_PARAM_LOAD: 0b11001110 (bits 31..24) - check before VOP3P
+        if (w0 >> 24) == 0b11001110 {
+            w.pc += 4;
+            let attr = ((w0 >> 10) & 0x3f) as usize;
+            let chan = ((w0 >> 8) & 3) as usize;
+            let d = (w0 & 0xff) as usize;
+            let off = attr * 16 + chan * 4;
+            let val = if off + 4 <= lds.len() {
+                u32::from_le_bytes(lds[off..off + 4].try_into().unwrap())
+            } else {
+                0
+            };
+            for lane in 0..32usize {
+                if (w.exec >> lane) & 1 != 0 {
+                    w.v[lane][d] = val;
+                }
+            }
+            return;
+        }
+        // VINTERP: 0b11001101 (bits 31..24) - check before VOP3P
+        if (w0 >> 24) == 0b11001101 {
+            let w1 = self.r32(pc + 4);
+            w.pc += 8;
+            let op = (w0 >> 16) & 0x7f;
+            let d = (w0 & 0xff) as usize;
+            let s0_code = (w1 & 0x1ff) as u16;
+            let s1_code = ((w1 >> 9) & 0x1ff) as u16;
+            let s2_code = ((w1 >> 18) & 0x1ff) as u16;
+            for lane in 0..32usize {
+                if (w.exec >> lane) & 1 == 0 {
+                    continue;
+                }
+                let val = match op {
+                    0x00 => w.read_v_src(s1_code, lane, 0),
+                    0x01 => w.read_v_src(s2_code, lane, 0),
+                    _ => {
+                        let _ = s0_code;
+                        0
+                    }
+                };
+                w.v[lane][d] = val;
+            }
+            return;
+        }
+        // VOP3P: 0b110011 (bits 31..26) - v_dot4_*
+        if (w0 >> 26) == 0b110011 {
+            let w1 = self.r32(pc + 4);
+            let op = (w0 >> 16) & 0x7f;
+            let d = (w0 & 0xff) as usize;
+            let s0_code = (w1 & 0x1ff) as u16;
+            let s1_code = ((w1 >> 9) & 0x1ff) as u16;
+            let s2_code = ((w1 >> 18) & 0x1ff) as u16;
+            let neg = (w1 >> 29) & 0x7;
+            let extra = s0_code == 0xff || s1_code == 0xff || s2_code == 0xff;
+            let lit = if extra { self.r32(pc + 8) } else { 0 };
+            w.pc += if extra { 12 } else { 8 };
+            for lane in 0..32usize {
+                if (w.exec >> lane) & 1 == 0 {
+                    continue;
+                }
+                let a = w.read_v_src(s0_code, lane, lit);
+                let b = w.read_v_src(s1_code, lane, lit);
+                let c = w.read_v_src(s2_code, lane, lit);
+                let out = match op {
+                    0x16 => {
+                        let mut sum = c as i32;
+                        for k in 0..4 {
+                            let ba = ((a >> (k * 8)) & 0xff) as u8 as i8 as i32;
+                            let bb = if neg == 3 {
+                                ((b >> (k * 8)) & 0xff) as u8 as i8 as i32
+                            } else {
+                                ((b >> (k * 8)) & 0xff) as i32
+                            };
+                            sum = sum.wrapping_add(ba * bb);
+                        }
+                        sum as u32
+                    }
+                    0x17 => {
+                        let mut sum = c;
+                        for k in 0..4 {
+                            let ba = (a >> (k * 8)) & 0xff;
+                            let bb = (b >> (k * 8)) & 0xff;
+                            sum = sum.wrapping_add(ba * bb);
+                        }
+                        sum
+                    }
+                    _ => panic!("unknown VOP3P op {op:#x}"),
+                };
+                w.v[lane][d] = out;
+            }
+            return;
+        }
+        // EXP: 0b111110 (bits 31..26)
+        if (w0 >> 26) == 0b111110 {
+            let w1 = self.r32(pc + 4);
+            w.pc += 8;
+            let en = (w0 & 0xf) as u8;
+            let target = ((w0 >> 4) & 0x3f) as u8;
+            let mut vals = [[0u32; 4]; 32];
+            for lane in 0..32usize {
+                if (w.exec >> lane) & 1 == 0 {
+                    continue;
+                }
+                for c in 0..4 {
+                    if (en >> c) & 1 != 0 {
+                        let r = ((w1 >> (c * 8)) & 0xff) as usize;
+                        vals[lane][c] = w.v[lane][r];
+                    }
+                }
+            }
+            w.exports.push((target, en, vals));
             return;
         }
         panic!("unknown gfx1151 instruction {w0:#010x} at {pc:#x}");
@@ -634,6 +835,7 @@ struct Wave {
     at_barrier: bool,
     done: bool,
     max_vgprs: usize,
+    exports: Vec<(u8, u8, [[u32; 4]; 32])>,
 }
 
 impl Wave {
@@ -727,6 +929,10 @@ fn eval_vcmp(op: u32, a: u32, b: u32) -> bool {
         0x1d => {
             let (fa, fb) = (f32::from_bits(a), f32::from_bits(b));
             fa.is_nan() || fb.is_nan() || fa != fb
+        }
+        0x18 => {
+            let (fa, fb) = (f32::from_bits(a), f32::from_bits(b));
+            fa.is_nan() || fb.is_nan()
         }
         0x40..=0x47 => {
             let (ia, ib) = (a as i32, b as i32);
@@ -1263,4 +1469,358 @@ fn radeon_descriptor_pm4_and_ring_validation() {
     ring.submit_ib(&mut sim, ib_va, 1, 0, Some((VA + 0x1000, 2))).unwrap();
     assert_eq!(ring.wptr(), 512);
     assert_eq!(sim.r64(VA + 0x1000), 2);
+}
+
+#[test]
+fn rdna35_full_coverage_executes_on_radeon_sim() {
+    // 1) Switch, SpecConstant*, bit ops, signed div/mod/rem, FMod, IsNan/IsInf, Dot4,
+    //    multi-set descriptor, BDA, atomics (global + LDS), and image read/write!
+    let mut b = Builder::new();
+    b.head(op::CAPABILITY, &[1]);
+    b.head(op::CAPABILITY, &[5348]);
+    b.head(op::MEMORY_MODEL, &[2, 1]);
+    let entry = b.id();
+    let void = b.ty(op::TYPE_VOID, &[]);
+    let fn_ty = b.ty(op::TYPE_FUNCTION, &[void]);
+    let bool_ty = b.ty(op::TYPE_BOOL, &[]);
+    let u32_ty = b.ty(op::TYPE_INT, &[32, 0]);
+    let i32_ty = b.ty(op::TYPE_INT, &[32, 1]);
+    let u64_ty = b.ty(op::TYPE_INT, &[64, 0]);
+    let f32_ty = b.ty(op::TYPE_FLOAT, &[32]);
+    let fvec4 = b.ty(op::TYPE_VECTOR, &[f32_ty, 4]);
+    let uvec2 = b.ty(op::TYPE_VECTOR, &[u32_ty, 2]);
+    let uvec3 = b.ty(op::TYPE_VECTOR, &[u32_ty, 3]);
+    let ptr_gid = b.ty(op::TYPE_POINTER, &[storage::INPUT, uvec3]);
+    let gid = b.var(ptr_gid, storage::INPUT);
+    b.deco(op::DECORATE, &[gid, deco::BUILT_IN, builtin::GLOBAL_INVOCATION_ID]);
+
+    let rta = b.ty(op::TYPE_RUNTIME_ARRAY, &[u32_ty]);
+    b.deco(op::DECORATE, &[rta, deco::ARRAY_STRIDE, 4]);
+    let st = b.ty(op::TYPE_STRUCT, &[rta]);
+    b.deco(op::DECORATE, &[st, deco::BLOCK]);
+    b.deco(op::MEMBER_DECORATE, &[st, 0, deco::OFFSET, 0]);
+    let ptr_st = b.ty(op::TYPE_POINTER, &[storage::STORAGE_BUFFER, st]);
+    let out_buf = b.var(ptr_st, storage::STORAGE_BUFFER);
+    b.deco(op::DECORATE, &[out_buf, deco::DESCRIPTOR_SET, 0]);
+    b.deco(op::DECORATE, &[out_buf, deco::BINDING, 0]);
+    let set1_buf = b.var(ptr_st, storage::STORAGE_BUFFER);
+    b.deco(op::DECORATE, &[set1_buf, deco::DESCRIPTOR_SET, 1]);
+    b.deco(op::DECORATE, &[set1_buf, deco::BINDING, 0]);
+    let ptr_u32 = b.ty(op::TYPE_POINTER, &[storage::STORAGE_BUFFER, u32_ty]);
+
+    let push_st = b.ty(op::TYPE_STRUCT, &[u64_ty]);
+    b.deco(op::DECORATE, &[push_st, deco::BLOCK]);
+    b.deco(op::MEMBER_DECORATE, &[push_st, 0, deco::OFFSET, 0]);
+    let ptr_push = b.ty(op::TYPE_POINTER, &[storage::PUSH_CONSTANT, push_st]);
+    let push_var = b.var(ptr_push, storage::PUSH_CONSTANT);
+    let ptr_push_u64 = b.ty(op::TYPE_POINTER, &[storage::PUSH_CONSTANT, u64_ty]);
+    let ptr_bda = b.ty(op::TYPE_POINTER, &[storage::PHYSICAL_STORAGE_BUFFER, u32_ty]);
+    b.deco(op::DECORATE, &[ptr_bda, deco::ARRAY_STRIDE, 4]);
+
+    let img_ty = b.ty(op::TYPE_IMAGE, &[f32_ty, 1, 0, 0, 0, 2, 4]);
+    let ptr_img = b.ty(op::TYPE_POINTER, &[storage::UNIFORM_CONSTANT, img_ty]);
+    let src_ivar = b.var(ptr_img, storage::UNIFORM_CONSTANT);
+    b.deco(op::DECORATE, &[src_ivar, deco::DESCRIPTOR_SET, 0]);
+    b.deco(op::DECORATE, &[src_ivar, deco::BINDING, 0]);
+    let dst_ivar = b.var(ptr_img, storage::UNIFORM_CONSTANT);
+    b.deco(op::DECORATE, &[dst_ivar, deco::DESCRIPTOR_SET, 0]);
+    b.deco(op::DECORATE, &[dst_ivar, deco::BINDING, 1]);
+
+    let ptr_wg = b.ty(op::TYPE_POINTER, &[storage::WORKGROUP, u32_ty]);
+    let wg = b.var(ptr_wg, storage::WORKGROUP);
+
+    b.entry_point(EXEC_MODEL_GL_COMPUTE, entry, "main", &[gid, out_buf, set1_buf, push_var, src_ivar, dst_ivar, wg]);
+    b.execution_mode(entry, EXEC_MODE_LOCAL_SIZE, &[32, 1, 1]);
+
+    let spec_a = b.val(op::SPEC_CONSTANT, u32_ty, &[7]);
+    let spec_b = b.val(op::SPEC_CONSTANT, u32_ty, &[3]);
+    let spec_sum = b.val(op::SPEC_CONSTANT_OP, u32_ty, &[op::I_ADD as u32, spec_a, spec_b]); // 10
+    let c0 = b.constant(u32_ty, 0);
+    let c1 = b.constant(u32_ty, 1);
+    let c2 = b.constant(u32_ty, 2);
+    let c3 = b.constant(u32_ty, 3);
+    let c4 = b.constant(u32_ty, 4);
+    let c8 = b.constant(u32_ty, 8);
+    let c_neg7 = b.constant(i32_ty, (-7i32) as u32);
+    let c_pos3 = b.constant(i32_ty, 3);
+    let c_bits = b.constant(u32_ty, 0x5555_aa0f);
+    let c_rev = b.constant(u32_ty, 0x1234_5678);
+    let c_base = b.constant(u32_ty, 0x1111_1111);
+    let c_ins = b.constant(u32_ty, 0x0000_00ab);
+    let c_dot_a = b.constant(u32_ty, 0x0102_ff04); // bytes: 4, -1, 2, 1
+    let c_dot_b = b.constant(u32_ty, 0x0203_0405); // bytes: 5, 4, 3, 2
+    let f2 = b.constant(f32_ty, 2.0f32.to_bits());
+    let f5_5 = b.constant(f32_ty, (-5.5f32).to_bits());
+    let f_nan = b.constant(f32_ty, f32::NAN.to_bits());
+    let f_inf = b.constant(f32_ty, f32::NEG_INFINITY.to_bits());
+
+    b.code(op::FUNCTION, &[void, entry, 0, fn_ty]);
+    let lbl = b.id();
+    b.code(op::LABEL, &[lbl]);
+    let g = b.val(op::LOAD, uvec3, &[gid]);
+    let lane = b.val(op::COMPOSITE_EXTRACT, u32_ty, &[g, 0]);
+
+    // Global & LDS atomics
+    let p_s1 = b.val(op::ACCESS_CHAIN, ptr_u32, &[set1_buf, c0, c0]);
+    let _gadd = b.val(op::ATOMIC_I_ADD, u32_ty, &[p_s1, c1, c0, c1]);
+    let p_out0 = b.val(op::ACCESS_CHAIN, ptr_u32, &[out_buf, c0, c0]);
+    let p_out1 = b.val(op::ACCESS_CHAIN, ptr_u32, &[out_buf, c0, c1]);
+    let _gmax = b.val(op::ATOMIC_U_MAX, u32_ty, &[p_out0, c1, c0, lane]);
+    let _dsadd = b.val(op::ATOMIC_I_ADD, u32_ty, &[wg, c2, c0, lane]);
+    b.code(op::CONTROL_BARRIER, &[c2, c2, c0]);
+    let wg_v = b.val(op::LOAD, u32_ty, &[wg]);
+
+    // Switch over (lane & 3)
+    let sw_sel = b.val(op::BITWISE_AND, u32_ty, &[lane, c3]);
+    let l_c0 = b.id();
+    let l_c1 = b.id();
+    let l_def = b.id();
+    let l_m = b.id();
+    b.code(op::SELECTION_MERGE, &[l_m, 0]);
+    b.code(op::SWITCH, &[sw_sel, l_def, 0, l_c0, 1, l_c1]);
+    b.code(op::LABEL, &[l_c0]);
+    let sw_0 = b.constant(u32_ty, 100);
+    b.code(op::BRANCH, &[l_m]);
+    b.code(op::LABEL, &[l_c1]);
+    let sw_1 = b.constant(u32_ty, 200);
+    b.code(op::BRANCH, &[l_m]);
+    b.code(op::LABEL, &[l_def]);
+    let sw_d = b.constant(u32_ty, 300);
+    b.code(op::BRANCH, &[l_m]);
+    b.code(op::LABEL, &[l_m]);
+    let sw_phi = b.val(op::PHI, u32_ty, &[sw_0, l_c0, sw_1, l_c1, sw_d, l_def]);
+
+    // Math/Bit/Dot4/Classify
+    let bcnt = b.val(op::BIT_COUNT, u32_ty, &[c_bits]);
+    let brev = b.val(op::BIT_REVERSE, u32_ty, &[c_rev]);
+    let bins = b.val(op::BIT_FIELD_INSERT, u32_ty, &[c_base, c_ins, c8, c8]);
+    let bfes = b.val(op::BIT_FIELD_S_EXTRACT, i32_ty, &[c_dot_a, c8, c8]); // -1
+    let sd = b.val(op::S_DIV, i32_ty, &[c_neg7, c_pos3]); // -2
+    let sm = b.val(op::S_MOD, i32_ty, &[c_neg7, c_pos3]); // +2
+    let sr = b.val(op::S_REM, i32_ty, &[c_neg7, c_pos3]); // -1
+    let fm = b.val(op::F_MOD, f32_ty, &[f5_5, f2]); // +0.5
+    let fm_u = b.val(op::BITCAST, u32_ty, &[fm]);
+    let dot_iu = b.val(op::S_U_DOT, i32_ty, &[c_dot_a, c_dot_b]); // 4*5 + (-1)*4 + 2*3 + 1*2 = 24
+    let is_nan = b.val(op::IS_NAN, bool_ty, &[f_nan]);
+    let is_inf = b.val(op::IS_INF, bool_ty, &[f_inf]);
+    let nan_u = b.val(op::SELECT, u32_ty, &[is_nan, c1, c0]);
+    let inf_u = b.val(op::SELECT, u32_ty, &[is_inf, c2, c0]);
+    let cls = b.val(op::BITWISE_OR, u32_ty, &[nan_u, inf_u]);
+
+    // Image read + write
+    let simg = b.val(op::LOAD, img_ty, &[src_ivar]);
+    let dimg = b.val(op::LOAD, img_ty, &[dst_ivar]);
+    let uv0 = b.val(op::COMPOSITE_CONSTRUCT, uvec2, &[c0, c0]);
+    let uvl = b.val(op::COMPOSITE_CONSTRUCT, uvec2, &[lane, c0]);
+    let px = b.val(op::IMAGE_READ, fvec4, &[simg, uv0]);
+    b.code(op::IMAGE_WRITE, &[dimg, uvl, px]);
+
+    // BDA PTR_ACCESS_CHAIN store
+    let pp = b.val(op::ACCESS_CHAIN, ptr_push_u64, &[push_var, c0]);
+    let base_bda = b.val(op::LOAD, u64_ty, &[pp]);
+    let p_base = b.val(op::CONVERT_U_TO_PTR, ptr_bda, &[base_bda]);
+    let p_lane = b.val(op::PTR_ACCESS_CHAIN, ptr_bda, &[p_base, lane]);
+    b.code(op::STORE, &[p_lane, sw_phi]);
+
+    // Write scalars from lane 0
+    b.code(op::STORE, &[p_out1, wg_v]);
+    let outputs = [spec_sum, bcnt, brev, bins, bfes, sd, sm, sr, fm_u, dot_iu, cls];
+    for (idx, val) in outputs.iter().enumerate() {
+        let idx_c = b.constant(u32_ty, (2 + idx) as u32);
+        let p = b.val(op::ACCESS_CHAIN, ptr_u32, &[out_buf, c0, idx_c]);
+        b.code(op::STORE, &[p, *val]);
+    }
+    let _ = c4;
+    b.code(op::RETURN, &[]);
+    b.code(op::FUNCTION_END, &[]);
+
+    let k = compile_gfx1151(&b.finish()).unwrap();
+    let mut cx = Ctx::new();
+    let out_va = cx.buffer_u32(&[0; 16]);
+    let s1_va = cx.buffer_u32(&[0; 4]);
+    let set1_tbl = cx.buffer_u32(&[s1_va as u32, (s1_va >> 32) as u32, 16, 0]);
+    let bda_va = cx.buffer_u32(&[0; 32]);
+    let src_img = cx.buffer_u32(&[0xff_80_40_20]);
+    let dst_img = cx.buffer_u32(&[0; 32]);
+
+    let mut ext = sex_satin::root::ExtRoot::default();
+    ext.set_descriptor_set(1, set1_tbl).unwrap();
+    ext.set_image(0, src_img, 1, 1, 4, 0xd5).unwrap();
+    ext.set_image(1, dst_img, 32, 1, 128, 0xd5).unwrap();
+    let ext_va = cx.buffer_u32(&ext.0);
+
+    let mut root = Root::default();
+    root.set_buffer(0, out_va, 64).unwrap();
+    root.set_ext_table(ext_va).unwrap();
+    root.set_push(0, &[bda_va as u32, (bda_va >> 32) as u32]).unwrap();
+    cx.run(&k, &mut root, [1, 1, 1]);
+
+    assert_eq!(cx.read_u32(s1_va, 1)[0], 32, "RDNA set 1 global atomic_i_add");
+    let got = cx.read_u32(out_va, 16);
+    assert_eq!(got[0], 31, "RDNA global_atomic_max_u32");
+    assert_eq!(got[1], 496, "RDNA LDS atomic sum 0..31");
+    assert_eq!(got[2], 10, "SPEC_CONSTANT_OP 7+3");
+    assert_eq!(got[3], 16, "v_bcnt_u32_b32");
+    assert_eq!(got[4], 0x1234_5678u32.reverse_bits(), "BIT_REVERSE");
+    assert_eq!(got[5], 0x1111_ab11, "BIT_FIELD_INSERT");
+    assert_eq!(got[6] as i32, -1, "v_bfe_i32");
+    assert_eq!(got[7] as i32, -2, "S_DIV(-7, 3)");
+    assert_eq!(got[8] as i32, 2, "S_MOD(-7, 3)");
+    assert_eq!(got[9] as i32, -1, "S_REM(-7, 3)");
+    assert_eq!(f32::from_bits(got[10]), 0.5, "F_MOD(-5.5, 2.0)");
+    assert_eq!(got[11], 24, "S_U_DOT");
+    assert_eq!(got[12], 3, "IS_NAN | (IS_INF << 1)");
+
+    let bda_got = cx.read_u32(bda_va, 32);
+    for (lane, &v) in bda_got.iter().enumerate() {
+        let want = match lane & 3 {
+            0 => 100,
+            1 => 200,
+            _ => 300,
+        };
+        assert_eq!(v, want, "RDNA Switch + BDA lane {lane}");
+    }
+    let img_got = cx.read_u32(dst_img, 32);
+    for (lane, &px) in img_got.iter().enumerate() {
+        assert_eq!(px, 0xff_80_40_20, "RDNA image pixel {lane}");
+    }
+
+    // 2) Vertex + Fragment shader execution on RadeonSim (LDS attributes + derivatives + kill)
+    let mut vb = Builder::new();
+    vb.head(op::CAPABILITY, &[1]);
+    vb.head(op::MEMORY_MODEL, &[0, 1]);
+    let ventry = vb.id();
+    let vvoid = vb.ty(op::TYPE_VOID, &[]);
+    let vfn = vb.ty(op::TYPE_FUNCTION, &[vvoid]);
+    let vu32 = vb.ty(op::TYPE_INT, &[32, 0]);
+    let vf32 = vb.ty(op::TYPE_FLOAT, &[32]);
+    let vv4 = vb.ty(op::TYPE_VECTOR, &[vf32, 4]);
+    let vpin_u32 = vb.ty(op::TYPE_POINTER, &[storage::INPUT, vu32]);
+    let vid_in = vb.var(vpin_u32, storage::INPUT);
+    vb.deco(op::DECORATE, &[vid_in, deco::BUILT_IN, builtin::VERTEX_INDEX]);
+    let vpout_v4 = vb.ty(op::TYPE_POINTER, &[storage::OUTPUT, vv4]);
+    let vpos_out = vb.var(vpout_v4, storage::OUTPUT);
+    vb.deco(op::DECORATE, &[vpos_out, deco::BUILT_IN, builtin::POSITION]);
+    let vcol_out = vb.var(vpout_v4, storage::OUTPUT);
+    vb.deco(op::DECORATE, &[vcol_out, deco::LOCATION, 0]);
+    vb.entry_point(EXEC_MODEL_VERTEX, ventry, "vs_main", &[vid_in, vpos_out, vcol_out]);
+    let f1 = vb.constant(vf32, 1.0f32.to_bits());
+    let f05 = vb.constant(vf32, 0.5f32.to_bits());
+    vb.code(op::FUNCTION, &[vvoid, ventry, 0, vfn]);
+    let vl = vb.id();
+    vb.code(op::LABEL, &[vl]);
+    let vid = vb.val(op::LOAD, vu32, &[vid_in]);
+    let vf = vb.val(op::CONVERT_U_TO_F, vf32, &[vid]);
+    let pos = vb.val(op::COMPOSITE_CONSTRUCT, vv4, &[vf, f05, f05, f1]);
+    let col = vb.val(op::COMPOSITE_CONSTRUCT, vv4, &[f05, f1, f05, f1]);
+    vb.code(op::STORE, &[vpos_out, pos]);
+    vb.code(op::STORE, &[vcol_out, col]);
+    vb.code(op::RETURN, &[]);
+    vb.code(op::FUNCTION_END, &[]);
+    let vk = compile_gfx1151_stage(&vb.finish(), Some(ShaderStage::Vertex)).unwrap();
+    assert_eq!(vk.stage, ShaderStage::Vertex);
+    assert!(vk.has_position);
+
+    let mut fb = Builder::new();
+    fb.head(op::CAPABILITY, &[1]);
+    fb.head(op::MEMORY_MODEL, &[0, 1]);
+    let fentry = fb.id();
+    let fvoid = fb.ty(op::TYPE_VOID, &[]);
+    let ffn = fb.ty(op::TYPE_FUNCTION, &[fvoid]);
+    let ff32 = fb.ty(op::TYPE_FLOAT, &[32]);
+    let fbool = fb.ty(op::TYPE_BOOL, &[]);
+    let fv4 = fb.ty(op::TYPE_VECTOR, &[ff32, 4]);
+    let fpin = fb.ty(op::TYPE_POINTER, &[storage::INPUT, fv4]);
+    let fc_in = fb.var(fpin, storage::INPUT);
+    fb.deco(op::DECORATE, &[fc_in, deco::BUILT_IN, builtin::FRAG_COORD]);
+    let fin_col = fb.var(fpin, storage::INPUT);
+    fb.deco(op::DECORATE, &[fin_col, deco::LOCATION, 0]);
+    let fpout = fb.ty(op::TYPE_POINTER, &[storage::OUTPUT, fv4]);
+    let fout_rt = fb.var(fpout, storage::OUTPUT);
+    fb.deco(op::DECORATE, &[fout_rt, deco::LOCATION, 0]);
+    fb.entry_point(EXEC_MODEL_FRAGMENT, fentry, "fs_main", &[fc_in, fin_col, fout_rt]);
+    fb.execution_mode(fentry, EXEC_MODE_ORIGIN_UPPER_LEFT, &[]);
+    let f_thr = fb.constant(ff32, 0.25f32.to_bits());
+    fb.code(op::FUNCTION, &[fvoid, fentry, 0, ffn]);
+    let fl = fb.id();
+    let fl_k = fb.id();
+    let fl_ok = fb.id();
+    fb.code(op::LABEL, &[fl]);
+    let fc = fb.val(op::LOAD, fv4, &[fc_in]);
+    let fcx = fb.val(op::COMPOSITE_EXTRACT, ff32, &[fc, 0]);
+    let dx = fb.val(op::D_PDX, ff32, &[fcx]);
+    let icol = fb.val(op::LOAD, fv4, &[fin_col]);
+    let r = fb.val(op::COMPOSITE_EXTRACT, ff32, &[icol, 0]);
+    let g = fb.val(op::COMPOSITE_EXTRACT, ff32, &[icol, 1]);
+    let b_c = fb.val(op::COMPOSITE_EXTRACT, ff32, &[icol, 2]);
+    let a = fb.val(op::COMPOSITE_EXTRACT, ff32, &[icol, 3]);
+    let kill_cond = fb.val(op::F_ORD_LESS_THAN, fbool, &[fcx, f_thr]);
+    fb.code(op::SELECTION_MERGE, &[fl_ok, 0]);
+    fb.code(op::BRANCH_CONDITIONAL, &[kill_cond, fl_k, fl_ok]);
+    fb.code(op::LABEL, &[fl_k]);
+    fb.code(op::KILL, &[]);
+    fb.code(op::LABEL, &[fl_ok]);
+    let r2 = fb.val(op::F_ADD, ff32, &[r, dx]);
+    let out_v = fb.val(op::COMPOSITE_CONSTRUCT, fv4, &[r2, g, b_c, a]);
+    fb.code(op::STORE, &[fout_rt, out_v]);
+    fb.code(op::RETURN, &[]);
+    fb.code(op::FUNCTION_END, &[]);
+    let fk = compile_gfx1151_stage(&fb.finish(), Some(ShaderStage::Fragment)).unwrap();
+    assert_eq!(fk.stage, ShaderStage::Fragment);
+    assert!(fk.uses_kill);
+
+    // Execute VS & FS directly on RadeonSim waves and verify Pos0 + Mrt0 exports!
+    let vs_va = cx.heap.alloc(vk.bytes.len() as u64, 256).unwrap();
+    for (i, w) in vk.bytes.chunks_exact(4).enumerate() {
+        cx.gpu.w32(vs_va + i as u64 * 4, u32::from_le_bytes(w.try_into().unwrap()));
+    }
+    let mut vs_wave = Wave {
+        s: [0; 106],
+        v: [[0; 256]; 32],
+        exec: 0xf,
+        vcc: 0,
+        scc: false,
+        pc: vs_va,
+        at_barrier: false,
+        done: false,
+        max_vgprs: vk.vgprs.max(8) as usize,
+        exports: Vec::new(),
+    };
+    for lane in 0..4usize {
+        vs_wave.v[lane][0] = lane as u32;
+    }
+    let mut stage_lds = vec![0u8; 256];
+    while !vs_wave.done {
+        cx.gpu.step_wave(&mut vs_wave, &mut stage_lds);
+    }
+    assert_eq!(vs_wave.exports.len(), 1);
+    assert_eq!(vs_wave.exports[0].0, 12, "VS exp pos0 target=12");
+    assert_eq!(f32::from_bits(vs_wave.exports[0].2[2][0]), 2.0, "VertexIndex=2 -> pos.x=2.0");
+
+    let fs_va = cx.heap.alloc(fk.bytes.len() as u64, 256).unwrap();
+    for (i, w) in fk.bytes.chunks_exact(4).enumerate() {
+        cx.gpu.w32(fs_va + i as u64 * 4, u32::from_le_bytes(w.try_into().unwrap()));
+    }
+    let mut fs_wave = Wave {
+        s: [0; 106],
+        v: [[0; 256]; 32],
+        exec: 0xf,
+        vcc: 0,
+        scc: false,
+        pc: fs_va,
+        at_barrier: false,
+        done: false,
+        max_vgprs: fk.vgprs.max(8) as usize,
+        exports: Vec::new(),
+    };
+    // Quad pixels x = [0.0, 1.0, 0.0, 1.0] -> lane 0 killed (x < 0.25), lanes 1..3 survive, dx = 1.0!
+    for lane in 0..4usize {
+        fs_wave.v[lane][0] = ((lane & 1) as f32).to_bits();
+    }
+    while !fs_wave.done {
+        cx.gpu.step_wave(&mut fs_wave, &mut stage_lds);
+    }
+    assert_eq!(fs_wave.exports.len(), 1);
+    assert_eq!(fs_wave.exports[0].0, 0, "FS exp mrt0 target=0");
+    assert_eq!(f32::from_bits(fs_wave.exports[0].2[3][0]), 1.5, "attr0.r(0.5) + dFdx(1.0) = 1.5");
 }

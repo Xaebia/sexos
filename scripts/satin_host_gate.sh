@@ -12,7 +12,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sexos-satin.XXXXXX")"
 trap 'rm -rf "$TEST_DIR"' EXIT
-R="rustc --edition=2021 -O -C overflow-checks=on"
+# Use single CGU to avoid LLVM 21 ThinLTO exponential blowup in `HashRecognize::digRecurrence`.
+R="rustc --edition=2021 -O -C overflow-checks=on -C codegen-units=1"
 $R --crate-type=rlib --crate-name sex_bobbin crates/sex-bobbin/src/lib.rs --out-dir "$TEST_DIR"
 $R --crate-type=rlib --crate-name sex_satin -L "$TEST_DIR" --extern sex_bobbin="$TEST_DIR/libsex_bobbin.rlib" \
   crates/sex-satin/src/lib.rs --out-dir "$TEST_DIR"
