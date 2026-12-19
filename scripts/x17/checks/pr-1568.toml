@@ -1,0 +1,28 @@
+# PR 1568 (N6): Loom open/save portal, multi-format previews, transactional Trash,
+# confined Home content search, verified copy/move, USB MSC/SDHCI removable media
+# isolation, and NVMe byte-identical host verification.
+name = "pr-1568"
+about = "PR 1568: Loom portal, Trash, copy resume/verify, Home content search, USB/SDHCI removable media"
+proof = "P3"
+
+[[step]]
+send = "hw drive"
+wait = 6
+expect = ['\[sexdrive\.boot\.storage\] nvme=\d ahci=\d virtio=\d sd=\d']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run loom"
+wait = 10
+expect = ['\[files\.app\.ready\] target=\d+ task=\d+ root=/ portal=1']
+forbid = ['\[files\.app\.fatal\]', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw media"
+wait = 6
+forbid = ['\[files\.media\.usb\.refused\]', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

@@ -470,8 +470,19 @@ impl App {
     /// Voyeur's questions: answered from the index, nothing read for them. A chosen
     /// file opens in its program, or shows here selected (reveal), or with its
     /// actions (open with). Copy is the Shell's and never comes here.
+    /// Answer pending Voyeur queries and sync Settings toggle (`files.content_index`).
     fn voyeur(&mut self, window: &mut Window) -> bool {
         use sex_app::search as vs;
+        let index_on = sex_app::settings::get(sex_config::id::CONTENT_INDEX).unwrap_or(1) != 0;
+        if index_on != self.index.is_enabled() {
+            self.index.set_enabled(window, index_on);
+            if !index_on {
+                self.crawl = None;
+            } else {
+                let crawl_base = if self.root == b"/" { HOME.to_vec() } else { self.root.clone() };
+                self.crawl = Some(Search::crawl(window, &mut self.index, &crawl_base));
+            }
+        }
         while let Some((ticket, query)) = vs::asked() {
             let found = self.index.lookup(window, query.as_bytes(), vs::RESULTS_MAX);
             let records: Vec<vs::Record> = found.iter().filter_map(|(path, by_words)| {
@@ -1220,8 +1231,13 @@ pub extern "C" fn _start() -> ! {
         app.status = "Home is locked. Type its password, or Esc to leave it locked.".into();
     }
     app.poll_questions(&mut window);
-    // Voyeur asks this run about its files: their names and the words inside them.
-    app.crawl = Some(Search::crawl(&mut window, &mut app.index, &app.root));
+    // Voyeur asks this run about its files inside Home when enabled in Settings.
+    let index_on = sex_app::settings::get(sex_config::id::CONTENT_INDEX).unwrap_or(1) != 0;
+    app.index.set_enabled(&mut window, index_on);
+    if index_on {
+        let crawl_base = if app.root == b"/" { HOME.to_vec() } else { app.root.clone() };
+        app.crawl = Some(Search::crawl(&mut window, &mut app.index, &crawl_base));
+    }
     let registered = sex_app::search::register("loom", &[sex_app::search::KIND_FILE, sex_app::search::KIND_CONTENT]);
     sex_pdx::serial_record!("[files.app.voyeur.register] sent={}", registered as u8);
     app.render(&mut window);

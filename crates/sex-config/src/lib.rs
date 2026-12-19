@@ -198,6 +198,10 @@ pub mod id {
     pub const STARTUP_CUSTOMIZED: u16 = 67;
     /// Auto-hide SilkBar (0 = always visible, 1 = collapse & reveal on top-edge hover for 2.5s).
     pub const SILKBAR_AUTOHIDE: u16 = 68;
+    /// Enable background document content search indexing inside `/home` (1 = on, 0 = off).
+    pub const CONTENT_INDEX: u16 = 88;
+    /// Auto-empty Trash after N days (0 = off by default; Trash never deletes on its own).
+    pub const TRASH_AUTO_EMPTY_DAYS: u16 = 89;
 }
 
 /// Programs (program store names) the Shell may start at login and whose
@@ -385,6 +389,8 @@ pub const KEYS: &[Key] = &[
     Key { id: id::BLUETOOTH, name: "bluetooth.on", label: "Bluetooth", kind: Kind::Bool, default: 1 },
     Key { id: id::LANGUAGE, name: "locale.language", label: "Language", kind: Kind::Choice(LANGUAGES), default: 0 },
     Key { id: id::FORMATS, name: "locale.formats", label: "Date, time and number formats", kind: Kind::Choice(FORMATS), default: 0 },
+    Key { id: id::CONTENT_INDEX, name: "files.content_index", label: "Index document contents in Home for Loom/Voyeur search", kind: Kind::Bool, default: 1 },
+    Key { id: id::TRASH_AUTO_EMPTY_DAYS, name: "files.trash_auto_empty_days", label: "Auto-empty Trash after days (0 off)", kind: int(0, 365), default: 0 },
 ];
 pub const COUNT: usize = KEYS.len();
 
