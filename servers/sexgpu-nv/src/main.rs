@@ -174,7 +174,53 @@ use sex_gpu_nv::{chip::Chip, rpc::SystemInfo, Clock, Mmio};
 use sex_pdx::memory_region::{DMA_ADDRESS, QUERY_VIEW, READ, WRITE};
 use sex_pdx::nvidia_gpu as n;
 use sex_pdx::pci_command as c;
-use sex_pdx::serial_record as log;
+/// Every line also goes into LAST_WORDS, so park() can say again what stopped the
+/// run after a flood has pushed it out of the boot log (x17 v531).
+macro_rules! log {
+    ($($arg:tt)*) => {{
+        last_words::keep(core::format_args!($($arg)*));
+        sex_pdx::write_serial_record(core::format_args!($($arg)*));
+    }};
+}
+
+mod last_words {
+    const LINES: usize = 6;
+    const BYTES: usize = 160;
+    static mut RING: [([u8; BYTES], usize); LINES] = [([0; BYTES], 0); LINES];
+    static mut NEXT: usize = 0;
+    struct Cut<'a>(&'a mut [u8; BYTES], usize);
+    impl core::fmt::Write for Cut<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            for &b in s.as_bytes() { if self.1 < BYTES { self.0[self.1] = b; self.1 += 1; } }
+            Ok(())
+        }
+    }
+    /// PD53 logs from one task: no lock needed.
+    pub(crate) fn keep(args: core::fmt::Arguments<'_>) {
+        unsafe {
+            let ring = &mut *core::ptr::addr_of_mut!(RING);
+            let k = NEXT % LINES;
+            NEXT = NEXT.wrapping_add(1);
+            let mut cut = Cut(&mut ring[k].0, 0);
+            let _ = core::fmt::write(&mut cut, args);
+            ring[k].1 = cut.1;
+        }
+    }
+    /// The last lines before a park, oldest first, each once.
+    pub(crate) fn say() {
+        unsafe {
+            let ring = &*core::ptr::addr_of!(RING);
+            let next = NEXT;
+            for i in 0..LINES {
+                let k = (next + i) % LINES;
+                let (bytes, len) = &ring[k];
+                if *len == 0 { continue; }
+                let text = core::str::from_utf8(&bytes[..*len]).unwrap_or("?");
+                sex_pdx::write_serial_record(core::format_args!("[nvidia.park] last={}", text));
+            }
+        }
+    }
+}
 use core::sync::atomic::{AtomicU64, Ordering};
 
 const HEAP_BYTES: usize = 2 * 1024 * 1024;
@@ -244,6 +290,7 @@ fn await_wake() -> c::LeaseState {
 static RELEASE_CALLER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 fn park() -> ! {
+    last_words::say();
     let caller = RELEASE_CALLER.swap(0, core::sync::atomic::Ordering::Relaxed);
     if caller != 0 {
         log!("[nvidia.release] answered=busy caller={} holding=1", caller);
@@ -358,7 +405,14 @@ fn reply_or_reject(message: sex_pdx::PdxMessage) {
     }
     // Hybrid graphics: a run that cannot unload GSP cleanly holds the GPU.
     if message.type_id == n::RELEASE_OP {
-        log!("[nvidia.release] answer=busy reason=build_or_state_holds_gpu");
+        // Once, then every 256th: a broker retrying fast must not flood the log.
+        static BUSY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        let n = BUSY.fetch_add(1, Ordering::Relaxed);
+        if n % 256 == 0 {
+            sex_pdx::write_serial_record(core::format_args!(
+                "[nvidia.release] answer=busy reason=build_or_state_holds_gpu count={}", n + 1));
+            last_words::say();
+        }
         let _ = sex_pdx::pdx_reply(message.caller_pd, n::RELEASE_BUSY);
         return;
     }
