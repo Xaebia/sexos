@@ -9,7 +9,7 @@
 //! the program, without it the window says the build has no Vulkan driver.
 //!
 //! `run fernbank [--spawn plaza|car|surf|skydive|harbor|lookout]
-//! [--project Game.fpproject] [--fullscreen] [--frames N] [--width W --height H]`.
+//! [--project Game.fpproject] [--fullscreen] [--no-rt] [--frames N] [--width W --height H]`.
 //! Serial lines for the x17 check, each ending in `app=fernbank` (so
 //! `hw fernbank` finds them): `[fpkit.start]`, `[fpkit.nvk]`, `[fpkit.stage]`,
 //! `[fpkit.ready]` (with `ray_query=` and `water_rt=`), `[fpkit.frame]` (first four, then every 30th),
@@ -151,6 +151,9 @@ fn main() {
         match a.as_str() {
             "--fullscreen" => fullscreen = true,
             "--windowed" => fullscreen = false,
+            // Plain (screen-space) water even where the GPU has ray queries.
+            // SAFETY: still single-threaded here; the engine reads FP_RT later.
+            "--no-rt" => unsafe { std::env::set_var("FP_RT", "0") },
             "--frames" => frames_limit = it.next().and_then(|v| v.parse().ok()),
             _ => args.push(a),
         }
