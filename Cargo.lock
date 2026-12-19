@@ -10025,6 +10025,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-fingerprint"
+version = "0.1.0"
+
+[[package]]
 name = "sex-font"
 version = "0.1.0"
 dependencies = [
@@ -11057,6 +11061,8 @@ dependencies = [
 name = "sexusb"
 version = "0.1.0"
 dependencies = [
+ "sex-fingerprint",
+ "sex-hwdb",
  "sex-pdx",
  "sex-rt",
  "sex-thunderbolt",

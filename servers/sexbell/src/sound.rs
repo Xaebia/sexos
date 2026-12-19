@@ -437,6 +437,8 @@ struct Player {
     heard: u64,
     /// The microphone is a USB one (headset or microphone, through SexUSB), not the card's.
     mic_usb: bool,
+    /// The microphone is a Bluetooth HFP headset (through Cufflinks `bt_audio::CaptureRing`).
+    mic_bt: bool,
     /// The microphone is the built-in one on the audio DSP (`crate::dsp`).
     mic_dsp: bool,
     /// The `mixer::inputs` word: which microphones there are and which records.
@@ -579,11 +581,13 @@ impl Player {
         // it listens, else the person's, else a USB mic, a plugged-in headset, then the
         // built-in mics (on the audio DSP when there is one, else the card's own input).
         let usb = usb_link().filter(|l| l.mic().is_some());
+        let bt_mic = bt_ring().filter(|b| b.capture().is_ready());
         let dsp = crate::dsp::get().is_some();
         let card = self.card.has_input();
         let jack = card && self.jack_mic();
         let mut present = 0u8;
         if usb.is_some() { present |= 1 << mixer::INPUT_USB; }
+        if bt_mic.is_some() { present |= 1 << mixer::INPUT_BLUETOOTH; }
         if jack { present |= 1 << mixer::INPUT_HEADSET; }
         if dsp || (card && !jack) { present |= 1 << mixer::INPUT_BUILT_IN; }
         let has = |k: u8| k != mixer::INPUT_AUTO && k < mixer::INPUT_KINDS && present & 1 << k != 0;
@@ -591,9 +595,16 @@ impl Player {
             .map(|i| self.streams[i].map_or(0, |st| st.ring.load(ring::INPUT)) as u8).find(|&k| has(k));
         let chosen = settings().input;
         let kind = asked.or(Some(chosen).filter(|&k| has(k))).unwrap_or_else(|| {
-            [mixer::INPUT_USB, mixer::INPUT_HEADSET, mixer::INPUT_BUILT_IN].into_iter().find(|&k| has(k)).unwrap_or(mixer::INPUT_AUTO)
+            [mixer::INPUT_USB, mixer::INPUT_BLUETOOTH, mixer::INPUT_HEADSET, mixer::INPUT_BUILT_IN]
+                .into_iter()
+                .find(|&k| has(k))
+                .unwrap_or(mixer::INPUT_AUTO)
         });
-        let (use_usb, use_dsp) = (kind == mixer::INPUT_USB, kind == mixer::INPUT_BUILT_IN && dsp);
+        let (use_usb, use_bt, use_dsp) = (
+            kind == mixer::INPUT_USB,
+            kind == mixer::INPUT_BLUETOOTH,
+            kind == mixer::INPUT_BUILT_IN && dsp,
+        );
         // The ACP's RT721 records from either its headset mic or the built-in mics.
         if let Some(a) = self.card.acp() {
             match a.mic_select(kind == mixer::INPUT_HEADSET) {
@@ -602,12 +613,13 @@ impl Player {
                 Err(e) => sex_pdx::serial_record!("[bell.acp.mic.error] on=1 step={}", e.name()),
             }
         }
-        if use_usb != self.mic_usb || use_dsp != self.mic_dsp {
+        if use_usb != self.mic_usb || use_bt != self.mic_bt || use_dsp != self.mic_dsp {
             if self.hearing { self.input_run(false); self.hearing = false; self.asked = 0; }
             self.mic_usb = use_usb;
+            self.mic_bt = use_bt;
             self.mic_dsp = use_dsp;
-            sex_pdx::serial_record!("[bell.mic.source] input={} usb={} dsp={} vendor={:#06x} product={:#06x}", mixer::input_name(kind),
-                use_usb as u8, use_dsp as u8, usb.and_then(|l| l.mic()).map_or(0, |m| m.0), usb.and_then(|l| l.mic()).map_or(0, |m| m.1));
+            sex_pdx::serial_record!("[bell.mic.source] input={} usb={} bt={} dsp={} vendor={:#06x} product={:#06x}", mixer::input_name(kind),
+                use_usb as u8, use_bt as u8, use_dsp as u8, usb.and_then(|l| l.mic()).map_or(0, |m| m.0), usb.and_then(|l| l.mic()).map_or(0, |m| m.1));
         }
         let input = present != 0;
         let used = if input && self.listening() { kind } else { mixer::INPUT_AUTO };
@@ -667,7 +679,7 @@ impl Player {
             if self.heard == 0 { sex_pdx::serial_record!("[bell.mic.first] frames={}", n); }
             self.heard += n;
         }
-        while self.hearing && !self.mic_usb && !self.mic_dsp && self.asked < LISTEN_AHEAD && self.card.input_ask() { self.asked += 1; }
+        while self.hearing && !self.mic_usb && !self.mic_bt && !self.mic_dsp && self.asked < LISTEN_AHEAD && self.card.input_ask() { self.asked += 1; }
     }
 
     /// A headset microphone plugged into the HD Audio card, looked at once a second
@@ -684,6 +696,13 @@ impl Player {
 
     /// Starts or stops whichever microphone is in use.
     fn input_run(&mut self, on: bool) -> bool {
+        if self.mic_bt {
+            if let Some(bt) = bt_ring() {
+                bt.capture().set_listen(on);
+                return true;
+            }
+            return false;
+        }
         if self.mic_dsp {
             return crate::dsp::get().is_some_and(|d| if on { d.start() } else { d.stop() });
         }
@@ -694,6 +713,12 @@ impl Player {
     }
     /// What the microphone in use heard since last asked, as S16 stereo bytes in `out`.
     fn input_take(&mut self, out: &mut [u8; PERIOD_BYTES]) -> Option<usize> {
+        if self.mic_bt {
+            let bt = bt_ring()?;
+            let frames = unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut [i16; 2], PERIOD_FRAMES) };
+            let n = bt.capture().pop_mic(frames);
+            return (n > 0).then_some(n * FRAME_BYTES);
+        }
         if self.mic_dsp {
             return crate::dsp::get().and_then(|d| d.take(out).then_some(crate::hda::PERIOD_BYTES.min(PERIOD_BYTES)));
         }
@@ -742,15 +767,22 @@ impl Player {
             // after half a second of silence already handed to the card.
             if !notes && !pcm_used && self.took[slot].iter().all(|&n| n == 0) && self.flying >= MIN_AHEAD { break; }
             let mut period = self.period;
-            // A Bluetooth headset is up: the mix goes to Cufflinks, the card plays
-            // silence (and keeps the clock).
+            // A Bluetooth headset is up: the mix goes to Cufflinks (A2DP playback or HFP call speak),
+            // and the card plays silence (keeping the clock).
             if let Some(bt) = bt_ring() {
                 let on = bt.sink();
+                let voice_open = bt.capture().is_voice_open();
                 if on != bt_was_on() {
                     unsafe { *core::ptr::addr_of_mut!(BT_ON) = on };
                     sex_pdx::serial_record!("[bell.bt.sink] on={} sinks={} dropped={}", on as u8, bt.sinks(), bt.dropped());
                 }
-                if on { bt.push_bytes(&period); period = [0; PERIOD_BYTES]; }
+                if voice_open {
+                    bt.capture().push_speak_bytes(&period);
+                    period = [0; PERIOD_BYTES];
+                } else if on {
+                    bt.push_bytes(&period);
+                    period = [0; PERIOD_BYTES];
+                }
             }
             match self.card.submit(&period) {
                 Ok(token) => { self.tokens[(self.first + self.flying) % IN_FLIGHT] = token; self.flying += 1; }
@@ -812,7 +844,7 @@ pub fn init() {
 fn player_with(card: Card) -> Player {
     Player { card, started: false, notes: [Note { hz: 0, frames: 0, volume: 0 }; NOTES],
         head: 0, len: 0, done: 0, phase: 0, pcm_head: 0, pcm_len: 0, tokens: [0; IN_FLIGHT], first: 0, flying: 0,
-        period: [0; PERIOD_BYTES], played: 0, streams: [None; STREAMS], took: [[0; STREAMS]; IN_FLIGHT], hearing: false, asked: 0, heard: 0, mic_usb: false, mic_dsp: false, inputs: mixer::inputs(0, 0, 0) }
+        period: [0; PERIOD_BYTES], played: 0, streams: [None; STREAMS], took: [[0; STREAMS]; IN_FLIGHT], hearing: false, asked: 0, heard: 0, mic_usb: false, mic_bt: false, mic_dsp: false, inputs: mixer::inputs(0, 0, 0) }
 }
 
 fn open() -> Result<Player, &'static str> {
@@ -1104,7 +1136,7 @@ fn usb_check() {
                 Some(p) => {
                     // The old card's microphone stops before it waits; Bell starts the
                     // right one again on its next turn.
-                    if p.hearing && !p.mic_usb { p.card.input_run(false); p.hearing = false; p.asked = 0; }
+                    if p.hearing && !p.mic_usb && !p.mic_bt { p.card.input_run(false); p.hearing = false; p.asked = 0; }
                     let old = core::mem::replace(&mut p.card, card);
                     if !matches!(old, Card::Usb { .. }) { *parked = Some((old, p.started)); }
                     // Periods still with the old card play out there; counting starts again.
@@ -1116,7 +1148,7 @@ fn usb_check() {
         }
         None if *seen != 0 && player().is_some_and(|p| matches!(p.card, Card::Usb { .. })) => {
             let p = player().unwrap();
-            if p.hearing && !p.mic_usb { p.card.input_run(false); p.hearing = false; p.asked = 0; }
+            if p.hearing && !p.mic_usb && !p.mic_bt { p.card.input_run(false); p.hearing = false; p.asked = 0; }
             let back = parked.take();
             sex_pdx::serial_record!("[bell.usb.gone] generation={} back={}", *seen, back.as_ref().map_or("none", |(c, _)| c.name()));
             if let Some((card, started)) = back { p.card = card; p.started = started; }
