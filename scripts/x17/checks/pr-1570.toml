@@ -19,7 +19,13 @@ forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'failed=[1-9]']
 [[step]]
 send = "run kaleidoscope https://example.com/"
 wait = 15
-forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']
+# the reply echoes the command, so don't forbid the program's name here (x17 v527)
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[web\.(fatal|crash)']
+
+[[step]]
+send = "hw web.loaded"
+wait = 6
+expect = ['\[web\.loaded\] items=[1-9]']
 
 [[step]]
 shot = "pr-1570-example.png"
