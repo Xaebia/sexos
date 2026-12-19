@@ -104,7 +104,7 @@ a85e05125e915a7610427b185ee00972ec8a4ff3b888b442119147f550760c9b  crates/sex-pdx
 
 30fbe05ac325b1066ba035d7b6c1be075c4f3236a4cbec09bde96c8d44690f7f  crates/sex-pdx/src/spindle_probe.rs
 
-3b2307aebab4213e4b3e78687a6017e2b1f8b858531e0f16fec457b90db31de7  crates/sex-pdx/src/spindle_status.rs
+e4f53d9b5d2e607ccd1afb908dfde5a9892c9efe7f743a860aad91619ef7c8be  crates/sex-pdx/src/spindle_status.rs
 
 37a4f1a194dc43b8d1cfeddf8fa9b1d340704e5aab974f7167c43aa6d028b2dc  crates/sex-pdx/src/spindle_view.rs
 
