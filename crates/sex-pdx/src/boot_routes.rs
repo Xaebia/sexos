@@ -100,7 +100,7 @@ pub static EARLY: [Route; 12] = [
 ];
 
 /// Made after devices are found and leased.
-pub static LATE: [Route; 24] = [
+pub static LATE: [Route; 23] = [
     // SilkBar reaches Display on its own, so its updates do not depend on the Shell.
     route(Bar, SLOT_DISPLAY, "SLOT_DISPLAY", Display, 0).before("✓ SilkBar v8: Capability SLOT_DISPLAY granted"),
     // SilkBar may only list Bell's notifications; Bell's own allowlist is the second check.
@@ -152,10 +152,6 @@ pub static LATE: [Route; 24] = [
     // Files answers it that one read (`fs::GPU_FIRMWARE`) and nothing else.
     route(Gpu, SLOT_STORAGE, "SLOT_STORAGE", Files, OPT)
         .before("[kernel.cap.storage.gpu] sexgpu-nv->sexfiles slot={slot} purpose=firmware"),
-    // Display sends the GPU compositor its frames (`display_frames::GPU_ROUTE_SLOT`); the
-    // GPU service checks the sender. Only where that service runs.
-    route(Display, crate::display_frames::GPU_ROUTE_SLOT, "GPU_ROUTE_SLOT", Gpu, OPT | FRESH)
-        .before("[kernel.cap.gpu.frames] sexdisplay->sexgpu-nv slot={slot} purpose=compositor"),
     route(Browser, SLOT_NET, "", Net, QUIET)
         .before("[slot.net.grant.browser.begin] target=kaleidoscope slot=18 pd={to}")
         .after("[slot.net.grant.browser.ok] slot=18 kaleido_pd={to}"),

@@ -79,36 +79,3 @@ pub fn load_elf_for_pd(elf: &[u8], vas: &mut GlobalVas, pku_key: u8, load_base: 
     }
     Ok((load_base + image.entry, image))
 }
-
-/// Loads a BOOT domain ELF into the Global SAS, creates its guard-page stack,
-/// captures its pristine image for restart, and verifies an executable user entry.
-pub fn load_elf(path: &str, pd_id: u32, domain_id: u8, pku_key: u8) -> Result<(VirtAddr, u64), &'static str> {
-    let start_ticks = crate::hal::get_monotonic_counter();
-    let code_base = 0x4000_0000 + ((domain_id as u64).saturating_sub(1) * WINDOW);
-    let stack_top = 0x7000_0000_0000 + ((domain_id as u64).saturating_sub(1) * WINDOW) + 0x0010_0000;
-    serial_println!("sasos.layout pd_id={} name={} base={:#x} entry=pending stack={:#x}", pd_id, path, code_base, stack_top);
-
-    let module = crate::MODULE_REQUEST.response()
-        .and_then(|mods| mods.modules().iter().find(|m| m.path() == path))
-        .ok_or("loader: module not found in limine list")?;
-    let elf_data = module.data();
-
-    let (entry, image) = {
-        let mut vas_lock = crate::memory::manager::GLOBAL_VAS.lock();
-        let vas = vas_lock.as_mut().ok_or("loader: VAS not initialized")?;
-        let loaded = load_elf_for_pd(elf_data, vas, pku_key, VirtAddr::new(code_base))?;
-        let stack_flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
-        vas.map_pku_range(VirtAddr::new(stack_top - (64 * 1024)), 64 * 1024, stack_flags, pku_key)?;
-        loaded
-    };
-    if !crate::app_resources::is_program_slot(pd_id) { crate::service_stack::register(pd_id, stack_top); }
-    crate::app_resources::capture_boot_image(pd_id, pku_key, image.segments[..image.count].iter().map(|s| (s.window, s.memory)), code_base, stack_top)?;
-
-    let pte = crate::memory::manager::read_pte_flags(entry)?;
-    let (present, writable, user, nx) = ((pte & 1) != 0, (pte & 2) != 0, (pte & 4) != 0, (pte & (1u64 << 63)) != 0);
-    serial_println!("loader: entry.assert rip={:#x} pte={:#x} present={} user={} writable={} nx={}", entry.as_u64(), pte, present, user, writable, nx);
-    serial_println!("loader: entry.assert.pd_id={}", pd_id);
-    if !present || !user || nx { return Err("loader: entrypoint mapping not user-executable"); }
-    serial_println!("loader: done path={} elapsed_ticks={}", path, crate::hal::get_monotonic_counter().saturating_sub(start_ticks));
-    Ok((entry, stack_top))
-}

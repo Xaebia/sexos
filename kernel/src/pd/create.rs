@@ -1,5 +1,6 @@
 use crate::capability::ProtectionDomain;
 use crate::ipc::DOMAIN_REGISTRY;
+use crate::loader::elf::ElfLoader;
 use crate::{serial_println, boot_trace};
 use crate::capabilities::engine::CapEngine;
 
@@ -63,9 +64,10 @@ pub fn create_boot_domain(elf_path:&str,requested_id:Option<u32>,layout:u8,domai
     // 3. Load ELF via PDX to sexfiles
     checkpoint = "elf.before_load";
     boot_trace!("pd: checkpoint={} path={}", checkpoint, elf_path);
-    let (entry, stack_top) = crate::elf::load_elf(elf_path, pd_id, layout, domain_id)?;
+    let (entry, stack_top) = ElfLoader::load_elf(elf_path, pd_id, layout, domain_id)?;
     checkpoint = "elf.after_load";
     boot_trace!("pd: checkpoint={} entry={:#x}", checkpoint, entry.as_u64());
+    ElfLoader::assert_user_rip_mapped_executable(pd_id, entry)?;
     pd_watchdog(start_ticks, checkpoint);
 
     // 4. Register with Registry (Lock-free insertion) - Metadata ONLY

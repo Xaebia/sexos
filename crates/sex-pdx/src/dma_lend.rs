@@ -48,15 +48,6 @@ pub const OP_LEND_SELF: u64 = 6;
 /// many of them were blocked reads of device address 0, and the overflow epoch of the
 /// units translating its devices (+1; 0 = none). Op 6 is OP_LEND_SELF (#1169).
 pub const OP_VTD_FAULT_COUNTS: u64 = 7;
-/// The service that shows a program's pixels (Display) offers them to a large-window
-/// driver's devices, to read only: rsi = the caller's slot of its read-only view of that
-/// program's pixel region, rdx = page-aligned offset in it, r10 = bytes (0 withdraws),
-/// r8 = the driver. One such offer stands per program and driver, beside the program's
-/// own; a new one replaces it. Reply rsi = the address in the caller's view, rdx = the
-/// program: the driver names both in OP_LEND_SELF (DEVICE_READ, steps of `SELF_STEP` from
-/// the front, no watch needed). A step is refused unless every page of it has been
-/// drawn to. The loans end with the program's run like any other.
-pub const OP_OFFER_SHOWN: u64 = 8;
 /// OP_VTD_FAULT_COUNTS argument: with no loans out, drain first and refuse while a unit
 /// still reports a pending record.
 pub const VTD_DRAIN_AND_CHECK: u64 = 1;
@@ -171,15 +162,6 @@ pub fn offer_to(lender: u32, va: u64, bytes: u64, access: u64) -> Result<(), u64
     let r = call(OP_OFFER, va, bytes, lender as u64, access);
     if r[0] != 0 { return Err(r[0]); }
     Ok(())
-}
-
-/// Display: let `lender`'s devices read `bytes` at `offset` of its view `slot` of a
-/// program's pixels (0 bytes withdraws). Answers the program and the view address the
-/// lender passes to `lend_self`.
-pub fn offer_shown(slot: u64, offset: u64, bytes: u64, lender: u32) -> Result<(u32, u64), u64> {
-    let r = call(OP_OFFER_SHOWN, slot, offset, bytes, lender as u64);
-    if r[0] != 0 { return Err(r[0]); }
-    Ok((r[2] as u32, r[1]))
 }
 
 /// A large-window driver: lend the front of `client`'s offer to its own devices.

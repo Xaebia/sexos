@@ -137,7 +137,7 @@ fn new_record(kind: Kind, pd: u32) -> Record {
     r
 }
 
-/// A service or program faulted and the kernel ended it. Human sentences are formatted in ring 3.
+/// A service or program faulted and the kernel ended it.
 pub fn fault(pd: u32, vector: u64, rip: u64, addr: u64, error: u64, what: &str) {
     let kind = if (1..=15).contains(&pd) { Kind::ServiceFault } else { Kind::ProgramFault };
     let mut r = new_record(kind, pd);
@@ -145,7 +145,10 @@ pub fn fault(pd: u32, vector: u64, rip: u64, addr: u64, error: u64, what: &str) 
     r.rip = rip;
     r.addr = addr;
     r.error = error;
-    r.push_message(what.as_bytes());
+    let mut m: crate::console::Text<160> = crate::console::Text::new();
+    let _ = write!(m, "{} faulted: {} at {:#x}", wire::domain_name(pd), what, rip);
+    if vector == 14 { let _ = write!(m, " touching {:#x}", addr); }
+    r.push_message(m.as_bytes());
     push(&r);
     crate::serial_println!("[crash.record] seq={} kind={} pd={} vector={} rip={:#x}", r.seq, kind as u8, pd, vector, rip);
 }
@@ -153,7 +156,10 @@ pub fn fault(pd: u32, vector: u64, rip: u64, addr: u64, error: u64, what: &str) 
 /// A service was started again, or given up on.
 pub fn service(pd: u32, restarts: u32, gave_up: bool) {
     let mut r = new_record(if gave_up { Kind::ServiceGaveUp } else { Kind::ServiceRestart }, pd);
-    r.error = restarts as u64;
+    let mut m: crate::console::Text<160> = crate::console::Text::new();
+    if gave_up { let _ = write!(m, "{} kept ending ({} restarts) and was left down", wire::domain_name(pd), restarts); }
+    else { let _ = write!(m, "{} started again (restart {})", wire::domain_name(pd), restarts); }
+    r.push_message(m.as_bytes());
     push(&r);
     crate::serial_println!("[crash.record] seq={} kind={} pd={} restarts={}", r.seq, r.kind as u8, pd, restarts);
 }

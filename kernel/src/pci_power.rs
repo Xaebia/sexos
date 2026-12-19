@@ -24,7 +24,7 @@ pub static ASPM_FORBIDDEN: AtomicBool = AtomicBool::new(false);
 
 fn key(f: Bdf) -> u32 { 1 << 16 | (f.bus as u32) << 8 | (f.dev as u32) << 3 | f.func as u32 }
 
-pub(crate) struct Hw;
+struct Hw;
 impl Hw {
     fn page(f: Bdf) -> Option<u64> { PAGES.lock().iter().find(|p| p.0 == key(f)).map(|p| p.1) }
 }

@@ -1,4 +1,5 @@
 use lazy_static::lazy_static;
+use crate::serial_println;
 use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable, SegmentSelector};
 use x86_64::structures::tss::TaskStateSegment;
 use x86_64::VirtAddr;
@@ -57,6 +58,19 @@ pub fn get_selectors() -> Selectors {
         user_ss:   SegmentSelector::new(4, x86_64::PrivilegeLevel::Ring3),
         tss:       SegmentSelector::new(6, x86_64::PrivilegeLevel::Ring0),
     }
+}
+
+pub fn debug_dump_user_selectors() {
+    let gdt = unsafe { &*GDT };
+    let entries = gdt.entries();
+    let user_data = entries.get(4).map(|e| e.raw()).unwrap_or(0);
+    let user_code = entries.get(5).map(|e| e.raw()).unwrap_or(0);
+    serial_println!("gdt.user.sel ss=0x23 raw={:#018x}", user_data);
+    serial_println!("gdt.user.sel cs=0x2b raw={:#018x}", user_code);
+}
+
+pub fn debug_tss_rsp0() -> u64 {
+    unsafe { (*current_tss()).privilege_stack_table[0].as_u64() }
 }
 
 /// A started core's own GDT and TSS. A TSS is marked busy when loaded, so no two
