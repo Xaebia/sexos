@@ -953,6 +953,7 @@ pub extern "C" fn _start() -> ! {
             if tray_receive(&msg) { continue; }
             if net_time_receive(&msg) { continue; }
             if spindle_history_status_receive(&msg) {continue;}
+            if spindle_holds_link_receive(&msg) {continue;}
             if workspace_refresh_receive(&msg) { continue; }
             if shell_close_declined_receive(&msg) { continue; }
             if picker_glue::receive(&msg) { continue; }

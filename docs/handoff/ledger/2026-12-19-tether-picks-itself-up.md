@@ -30,10 +30,11 @@ one line printed only the usage text, and `tether end`, `tether leave` and
   (up / connecting / retrying / searching / down because its window closed / off),
   read every 3 s.
 
-## Still open
-
-- With no Whorl window open at all, nothing reopens one; the next one opened picks
-  the link up. Keeping Whorl alive with its window closed needs the Shell's close
-  lifecycle to allow a hidden run.
+- Closing the window never drops the link: the Whorl window holding it tells Shell
+  (`spindle_status::OP_HOLDS_LINK` 0x27E, target|task, 1/0; Shell checks it against the
+  live custody entry like status notices). Shell's Close then parks that window in the
+  SilkBar (`KeepInSilkBar`) instead of ending it; serial
+  `[shell.bg_apps.close] ... keep=installer_link`. Explicit Quit still ends it, and the
+  pickup above covers that.
 
 Check: `scripts/x17/checks/pr-tether-pickup.toml` (window-close part by hand).
