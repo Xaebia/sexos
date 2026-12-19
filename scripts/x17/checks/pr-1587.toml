@@ -34,6 +34,12 @@ send = "hw web.call"
 wait = 6
 expect = ['\[web\.call\] key=rtc:\d+:1 t=\d+s fps=([4-9]|[1-9]\d)\.\d .*sync=ok', '\[web\.call\] key=rtc:\d+:2 t=\d+s fps=[1-9]', '\[web\.call\.sound\] key=rtc:\d+:0 .*played=[1-9]']
 
+# The page logs why the call stopped, if it did.
+[[step]]
+send = "hw web.console"
+wait = 6
+forbid = ['meet error']
+
 [[step]]
 shot = "pr-1587-call.png"
 

@@ -219,6 +219,7 @@
       statsTimer = setInterval(pollStats, 500);
     } catch (err) {
       const msg = (err && err.message ? err.message : String(err));
+      console.log('meet error ' + (err && err.name ? err.name + ': ' : '') + msg);
       const denied = msg.toLowerCase().includes('denied') || (err && err.name === 'NotAllowedError');
       setStatus(denied
         ? 'Denied by browser/site or /system/app-permissions.cfg (check Settings > Privacy > Cam & Mic)'
