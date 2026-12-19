@@ -25,7 +25,7 @@ wait = 300
 [[step]]
 send = "hw zebra.gpu"
 wait = 6
-expect = ['\[zebra\.gpu\] loaded layers=28']
+expect = ['\[zebra\.gpu\] loaded layers=28', '\[zebra\.gpu\] rate positions=']
 forbid = ['\[zebra\.gpu\] fail', '(?i)panic']
 
 [[step]]
