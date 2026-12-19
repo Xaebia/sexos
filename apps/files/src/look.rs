@@ -1053,7 +1053,8 @@ impl Painter {
             y += 20 * k;
         }
         if !p.note.trim().is_empty() {
-            for line in self.wrap(p.note.trim(), 12 * k, inner.w, 3) {
+            for line in self.wrap(p.note.trim(), 12 * k, inner.w, 16) {
+                if y + 18 * k > r.y + r.h - 6 * k { break; }
                 self.text(c, inner.x, y, 12 * k, false, DIM, &line, inner);
                 y += 18 * k;
             }

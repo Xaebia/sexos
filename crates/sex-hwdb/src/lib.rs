@@ -102,6 +102,9 @@ pub fn vendor_name(vendor: u16) -> &'static str {
         0x1b21 => "ASMedia",
         0x1033 => "NEC/Renesas",
         0x1912 => "Renesas",
+        0x27c6 => "Goodix",
+        0x06cb => "Synaptics",
+        0x04f3 => "ELAN",
         0x1d6a => "Aquantia",
         0x1af4 => "virtio",
         0x1b36 => "QEMU",
@@ -291,6 +294,19 @@ pub fn describe(id: Id) -> Device {
     exact(id.vendor, id.device).unwrap_or_else(|| {
         let (service, support) = by_class(id);
         Device { model: "", service, support }
+    })
+}
+
+/// Known USB biometric fingerprint readers (`InProgress` drivers in `sex-fingerprint`).
+pub fn describe_usb(vendor: u16, product: u16) -> Option<Device> {
+    use Service::Usb;
+    use Support::InProgress;
+    Some(match (vendor, product) {
+        (0x27c6, p) if (p & 0xFF00) == 0x5300 => known("Goodix 53xx Fingerprint Sensor", Usb, InProgress),
+        (0x27c6, p) if (p & 0xFF00) == 0x5500 => known("Goodix 55xx Fingerprint Sensor", Usb, InProgress),
+        (0x06cb, 0x00bd | 0x00df | 0x009a | 0x00fc) => known("Synaptics Prometheus Fingerprint Reader", Usb, InProgress),
+        (0x04f3, 0x0c4b | 0x0c58 | 0x0c00 | 0x0c6e) => known("ELAN USB Fingerprint Sensor", Usb, InProgress),
+        _ => return None,
     })
 }
 
