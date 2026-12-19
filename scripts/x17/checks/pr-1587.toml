@@ -1,6 +1,6 @@
 # PR 1587: calls keep sound and pictures in sync (megawave 6 P7, slice 1).
 # Kaleidoscope runs about:meet's loopback call by itself: camera and test-tone mic
-# (--fake-media), plus a screen share as a second picture track (--fake-screen, so no
+# (--fake-media; --grant-media answers the permission card), plus a screen share as a second picture track (--fake-screen, so no
 # Shell picker needs a click). It goes through the x17's real UDP stack, ICE, DTLS-SRTP,
 # VP8/Opus encode and decode, the jitter buffer and Bell. Every 10 s Kaleidoscope logs
 # one [web.call] line per remote picture track: frame rate and lip-sync skew.
@@ -12,12 +12,17 @@ about = "loopback call with camera, mic and screen share: pictures wait for thei
 proof = "P7"
 
 [[step]]
-send = "run +net kaleidoscope about:meet#auto+screen --fake-media --fake-screen"
+send = "run +net kaleidoscope about:meet#auto+screen --fake-media --fake-screen --grant-media"
 wait = 8
 forbid = ['(?i)panic', 'fault']
 
 [[step]]
 sleep = 45
+
+[[step]]
+send = "hw web.capture"
+wait = 6
+expect = ['\[web\.capture\.auto\] origin=\S+ audio=1 video=1']
 
 [[step]]
 send = "hw web.rtc.event"

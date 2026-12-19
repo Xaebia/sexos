@@ -4336,6 +4336,7 @@ pub extern "C" fn _start() -> ! {
     b.extensions = extensions::Extensions::load(&mut b.window);
     let flag = |f: &str| given.split_ascii_whitespace().any(|a| a == f);
     b.capture = capture::Capture::new(&mut b.window, flag("--fake-media"), flag("--fake-screen"), b.jarbox == profile::Jarbox::Private);
+    b.capture.auto_grant = flag("--grant-media");
     b.capture.mic_tap = Some(b.webaudio.hub.clone());
     let first_tab = tabs::Tab::blank(&b);
     b.tabs.push(first_tab);

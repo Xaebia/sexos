@@ -13,7 +13,9 @@
 //!
 //! `--fake-media` (for gates, like Chrome's `--use-fake-device-for-media-stream`)
 //! gives a moving test pattern camera and a 440 Hz microphone, and lets plain http
-//! pages ask.
+//! pages ask. `--grant-media` (like Chrome's `--use-fake-ui-for-media-stream`) answers
+//! the card with Allow for unattended checks; it only works together with `--fake-media`,
+//! so a real camera or microphone always asks the person.
 //!
 //! Screen sharing (`getDisplayMedia`): the browser shows no card of its own; it asks
 //! the Shell (`sex_app::screen_share`), which lets the person pick a window or the
@@ -109,6 +111,8 @@ pub struct Capture {
     pub heard: Vec<[i16; 2]>,
     pub keep_heard: bool,
     fake_screen: bool,
+    /// `--grant-media`: test-pattern devices are allowed without the card.
+    pub auto_grant: bool,
     app_media_override: Option<(bool, bool)>,
     /// A `getDisplayMedia` waiting for the person's pick in the Shell.
     screen_ask: Option<(u64, CaptureAsk)>,
@@ -131,7 +135,7 @@ impl Capture {
     pub fn empty() -> Capture {
         Capture { shared: Rc::new(RefCell::new(Shared::default())), asking: None, queue: Vec::new(), answers: Vec::new(), note: None, fake: false, keep: false,
             saved: String::new(), owner: 0, camera: None, mic: None, picture: None, seq: 0, using: (false, false), row: 0,
-            fake_screen: false, app_media_override: None, screen_ask: None, screen: None, screen_picture: None, screen_seq: 0, me: 0, heard: Vec::new(), keep_heard: false, mic_tap: None, heard_now: Vec::new() }
+            fake_screen: false, auto_grant: false, app_media_override: None, screen_ask: None, screen: None, screen_picture: None, screen_seq: 0, me: 0, heard: Vec::new(), keep_heard: false, mic_tap: None, heard_now: Vec::new() }
     }
 
     pub fn new(window: &mut Window, fake: bool, fake_screen: bool, private: bool) -> Capture {
@@ -143,7 +147,7 @@ impl Capture {
         let row = sex_pdx::sound_ring::index_of(window.target).unwrap_or(0);
         let mut c = Capture { shared: Rc::new(RefCell::new(shared)), asking: None, queue: Vec::new(), answers: Vec::new(), note: None, fake, keep: !private,
             saved, owner: 0, camera: None, mic: None, picture: None, seq: 0, using: (false, false), row,
-            fake_screen, app_media_override: None, screen_ask: None, screen: None, screen_picture: None, screen_seq: 0, me: window.target, heard: Vec::new(), keep_heard: false, mic_tap: None, heard_now: Vec::new() };
+            fake_screen, auto_grant: false, app_media_override: None, screen_ask: None, screen: None, screen_picture: None, screen_seq: 0, me: window.target, heard: Vec::new(), keep_heard: false, mic_tap: None, heard_now: Vec::new() };
         c.refresh_devices();
         sex_pdx::serial_record!("[web.capture.ready] fake={} sites={} camera={}", fake as u8, c.shared.borrow().sites.len(), c.camera_present() as u8);
         c
@@ -227,6 +231,9 @@ impl Capture {
             if framed || !secure || wanted.iter().any(|(w, d)| *w && *d == Decision::Block) {
                 self.answer(owner, &ask, "denied");
             } else if wanted.iter().all(|(w, d)| !*w || *d == Decision::Allow) {
+                self.grant(owner, &ask);
+            } else if self.auto_grant && self.fake {
+                sex_pdx::serial_record!("[web.capture.auto] origin={} audio={} video={}", ask.origin, ask.audio as u8, ask.video as u8);
                 self.grant(owner, &ask);
             } else if self.asking.is_none() {
                 self.asking = Some((owner, ask));
