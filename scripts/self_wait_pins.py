@@ -26,10 +26,6 @@ check` lists every stale source with the exact command to re-pin it.
 The pin files end in .py so the frozen-source snapshot (freeze_native_evidence.py
 copies scripts/**/*.py) carries them; they are read with ast, never imported.
 """
-PINS = (
-    ('timed', 'kernel/src/smp.rs', '8547abcd6317a11afbbee336214fa7c255f1f4383c26c06676ae50bc90992e44'),  # boot shootdowns stay local while the other cores wait in limine_ap_entry; no wait added or changed, 2026-12-18
-
-    ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of master (RTX fold 1501) with the program pool lifecycle grants: both reviewed, grants only at BOOT, 2026-12-18
 import ast
 from pathlib import Path
 
