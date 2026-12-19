@@ -580,10 +580,11 @@ impl super::Instance {
             #[cfg(target_env = "ohos")]
             let loaded = ash::Entry::load_from("libvulkan.so");
             // SexOS has no dynamic loader: the program links Mesa NVK, whose
-            // `vk_icdGetInstanceProcAddr` is the whole Vulkan entry.
+            // `vk_icdGetInstanceProcAddr` is the Vulkan entry, plus the
+            // loader's own answers (layers) in `sexos_static`.
             #[cfg(target_os = "hermit")]
             let loaded: Result<ash::Entry, core::convert::Infallible> = Ok(ash::Entry::from_static_fn(ash::StaticFn {
-                get_instance_proc_addr: super::sexos_static::vk_icdGetInstanceProcAddr,
+                get_instance_proc_addr: super::sexos_static::get_instance_proc_addr,
             }));
             #[cfg(not(any(target_env = "ohos", target_os = "hermit")))]
             let loaded = ash::Entry::load();

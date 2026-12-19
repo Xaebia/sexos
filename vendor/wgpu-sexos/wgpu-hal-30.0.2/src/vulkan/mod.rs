@@ -39,8 +39,45 @@ mod sexos_static {
     //! SexOS links the Vulkan driver (Mesa NVK) into each program: no loader,
     //! no `dlopen`. The ICD's exported entry is the instance proc-addr.
     use ash::vk;
+    use core::ffi::{c_char, CStr};
     unsafe extern "system" {
-        pub fn vk_icdGetInstanceProcAddr(instance: vk::Instance, name: *const core::ffi::c_char) -> vk::PFN_vkVoidFunction;
+        fn vk_icdGetInstanceProcAddr(instance: vk::Instance, name: *const c_char) -> vk::PFN_vkVoidFunction;
+    }
+
+    /// The loader's part of `vkGetInstanceProcAddr`: an ICD leaves layer
+    /// enumeration to the loader (Mesa returns null for it), and ash panics on
+    /// a null entry when wgpu asks. There are no layers on SexOS: answer 0.
+    pub unsafe extern "system" fn get_instance_proc_addr(instance: vk::Instance, name: *const c_char) -> vk::PFN_vkVoidFunction {
+        let found = unsafe { vk_icdGetInstanceProcAddr(instance, name) };
+        if found.is_some() || name.is_null() {
+            return found;
+        }
+        let wanted = unsafe { CStr::from_ptr(name) }.to_bytes();
+        // SAFETY: each stub has the signature its name stands for; callers cast back.
+        unsafe {
+            match wanted {
+                b"vkEnumerateInstanceLayerProperties" => Some(core::mem::transmute::<vk::PFN_vkEnumerateInstanceLayerProperties, unsafe extern "system" fn()>(no_instance_layers)),
+                b"vkEnumerateDeviceLayerProperties" => Some(core::mem::transmute::<vk::PFN_vkEnumerateDeviceLayerProperties, unsafe extern "system" fn()>(no_device_layers)),
+                b"vkEnumerateInstanceVersion" => Some(core::mem::transmute::<vk::PFN_vkEnumerateInstanceVersion, unsafe extern "system" fn()>(instance_version)),
+                _ => None,
+            }
+        }
+    }
+
+    unsafe extern "system" fn no_instance_layers(count: *mut u32, _props: *mut vk::LayerProperties) -> vk::Result {
+        unsafe { *count = 0 };
+        vk::Result::SUCCESS
+    }
+
+    unsafe extern "system" fn no_device_layers(_device: vk::PhysicalDevice, count: *mut u32, _props: *mut vk::LayerProperties) -> vk::Result {
+        unsafe { *count = 0 };
+        vk::Result::SUCCESS
+    }
+
+    /// Only when the ICD has no `vkEnumerateInstanceVersion` (a 1.0 driver).
+    unsafe extern "system" fn instance_version(version: *mut u32) -> vk::Result {
+        unsafe { *version = vk::API_VERSION_1_0 };
+        vk::Result::SUCCESS
     }
 }
 
