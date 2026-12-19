@@ -298,6 +298,7 @@ pub fn init() {
     }
 
     // Final BOOT_DAG memory edges precede sealing and every task admission.
+    crate::boot_cost::lap(crate::boot_cost::Bucket::Devices);
     crate::boot_memory::init(sexdrive_id, sexdisp_id, sexusb_id, sexnet_id, sexfiles_id);
     crate::boot_memory::init_bluetooth(sexusb_id, cufflinks_id, sexfiles_id, sexbell_id, silkshell_id);
     crate::boot_memory::init_usb_uvc(sexusb_id, sexuvc_id);
@@ -346,6 +347,7 @@ pub fn init() {
     crate::boot_memory::init_web_regions(sexnet_id);
     crate::program_tenancy::claim_regions();
     // The network service parses the internet, so it is the one most likely to fall over.
+    crate::boot_cost::lap(crate::boot_cost::Bucket::Memory);
     crate::service_restart::capture(sexnet_id, 13);
     // Files holds the disk, but its filesystem commits atomically, so a fresh run remounts it.
     crate::service_restart::capture(sexfiles_id, 11);
@@ -368,8 +370,9 @@ pub fn init() {
     // USB: a new run resets the host controller and finds the same devices again.
     crate::service_restart::capture(sexusb_id, 5);
     for (id, dom) in [(sexacpi_id, 50), (cufflinks_id, 52), (sexgpu_id, 53)] { crate::service_restart::capture(id, dom); }
+    crate::boot_cost::lap(crate::boot_cost::Bucket::Capture);
     crate::program_records::init(silkshell_id);
-    crate::boot_cost::lap(crate::boot_cost::Bucket::Memory);
+    crate::boot_cost::lap(crate::boot_cost::Bucket::Records);
     assert!(sext_id != 0 && kaleido_id != 0 && sexbell_id != 0, "BOOT_PAGING_DOMAINS_MISSING");
     // The Shell's program route, the pager's clients and the Browser's fixed service edges.
     grant_routes(&sex_pdx::boot_routes::PAGING, &service_ids);

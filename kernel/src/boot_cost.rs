@@ -6,13 +6,14 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy)]
-pub enum Bucket { Spawn = 0, Zero = 1, Serial = 2, PciWalk = 3, Log = 4, Services = 5, Memory = 6, Grants = 7, Iommu = 8 }
+pub enum Bucket { Spawn = 0, Zero = 1, Serial = 2, PciWalk = 3, Log = 4, Services = 5, Memory = 6, Grants = 7, Iommu = 8, Devices = 9, Capture = 10, Records = 11 }
 /// `log` is every logged line (formatting, the log ring, the screen) and lies inside the
-/// others. The last four are consecutive stretches of `init` (`lap`); what they leave
+/// others. The rest are consecutive stretches of `init` (`lap`); what they leave
 /// of the window is the hand-over after the DMA domains.
-const NAMES: [&str; 9] = ["spawn", "zero", "serial", "pci_walk", "log", "services", "memory", "grants", "iommu"];
-static CYCLES: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
-static UNITS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+const NAMES: [&str; 12] =
+    ["spawn", "zero", "serial", "pci_walk", "log", "services", "memory", "grants", "iommu", "devices", "capture", "records"];
+static CYCLES: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static UNITS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 static START: AtomicU64 = AtomicU64::new(0);
 static LAP: AtomicU64 = AtomicU64::new(0);
 /// Ends a stretch of `init`: the cycles since the stretch before it ended go to `bucket`.
@@ -31,7 +32,7 @@ pub fn begin() { START.store(now(), Ordering::Relaxed); LAP.store(now(), Orderin
 pub fn report() {
     if !OPEN.swap(false, Ordering::AcqRel) { return; }
     let window = now().saturating_sub(START.load(Ordering::Relaxed));
-    let mut line = crate::console::Text::<640>::new();
+    let mut line = crate::console::Text::<800>::new();
     use core::fmt::Write;
     let _ = write!(line, "[boot.kernel.cost] window_cycles={} shootdowns={}", window, crate::smp::tlb::sent());
     for (i, name) in NAMES.iter().enumerate() {
