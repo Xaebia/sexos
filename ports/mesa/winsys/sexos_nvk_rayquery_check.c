@@ -40,6 +40,18 @@
  * "[nvk.rayquery] probe mode=split-builds" or
  * "[nvk.rayquery] probe mode=barrier-compute-storage" first, and
  * "[nvk.rayquery] probe result=pass|fail mode=..." last.
+ *
+ * BLAS-build shape probes (x17, v543 follow-up): --empty-build does one
+ * BLAS-only build with build-range primitiveCount=0 (no leaf/radix-sort loops;
+ * header write, lbvh_main id_count=0, encode/copy still run). --wide-blas does
+ * one BLAS-only build of 64 triangles so leaf/morton dispatch is a full
+ * workgroup path rather than the partial QMD of a 1-2 triangle build. Both
+ * print "[nvk.rayquery] probe mode=empty-build|wide-blas", submit step=
+ * empty_build|wide_build, and on a returned fence
+ * "[nvk.rayquery] probe result=pass mode=... build_ms=N". Every run also logs
+ * "[nvk.rayquery] scratch min_align=... raw=... aligned=... pad=..." and
+ * "[nvk.rayquery] addr blas0=... blas1=... tlas=... smoke_blas=... smoke_tlas=...
+ * wide_blas=...".
  */
 #include <inttypes.h>
 #include <math.h>
@@ -310,6 +322,24 @@ static VkResult begin(VkCommandBuffer cmd)
 static int split_builds = 1;
 static uint32_t split_count;
 
+/* New mode probes for the BLAS-build fault itself (nvk-fault):
+ * --empty-build builds the smoke BLAS with primitiveCount=0 (no leaf/radix-sort
+ * loops; header write, lbvh_main id_count=0, encode/copy still run).
+ * --wide-blas builds a 64-triangle BLAS so leaf/morton dispatch uses full
+ * workgroups instead of the partial-QMD path a 1-2 triangle build takes.
+ * Both do one BLAS-only build and one submit; they do not trace. */
+enum probe_kind { PROBE_FULL = 0, PROBE_EMPTY_BUILD, PROBE_WIDE_BLAS };
+static enum probe_kind probe_kind = PROBE_FULL;
+
+static const char *probe_mode_name(void)
+{
+    if (probe_kind == PROBE_EMPTY_BUILD)
+        return "empty-build";
+    if (probe_kind == PROBE_WIDE_BLAS)
+        return "wide-blas";
+    return split_builds ? "split-builds" : "barrier-compute-storage";
+}
+
 static VkResult as_barrier(VkDevice device, VkQueue queue, VkCommandBuffer cmd,
                            VkFence fence, const char *step)
 {
@@ -488,11 +518,14 @@ int main(int argc, char **argv)
             split_builds = 0;
         else if (strcmp(argv[i], "--split-builds") == 0)
             split_builds = 1;
+        else if (strcmp(argv[i], "--empty-build") == 0)
+            probe_kind = PROBE_EMPTY_BUILD;
+        else if (strcmp(argv[i], "--wide-blas") == 0)
+            probe_kind = PROBE_WIDE_BLAS;
         else
             STOP(2, "args", 2);
     }
-    printf("[nvk.rayquery] probe mode=%s\n",
-           split_builds ? "split-builds" : "barrier-compute-storage");
+    printf("[nvk.rayquery] probe mode=%s\n", probe_mode_name());
     fflush(stdout);
 
     VkApplicationInfo app = {
@@ -681,6 +714,56 @@ int main(int argc, char **argv)
             scratch_size = smoke_size[k].buildScratchSize;
     }
 
+    /* --wide-blas: 64 separate triangles, so leaf/morton dispatch is a full
+     * workgroup path (no partial QMD) and still runs radix sort and LBVH. */
+    struct buffer wide_vertices = {0};
+    VkAccelerationStructureGeometryKHR wide_geom = {0};
+    VkAccelerationStructureBuildGeometryInfoKHR wide_info = {0};
+    VkAccelerationStructureBuildSizesInfoKHR wide_size = {0};
+    const uint32_t wide_tris = 64;
+    if (probe_kind == PROBE_WIDE_BLAS) {
+        CHECK(5, "wide_vertex_buffer",
+              make_buffer(device, &mem_props, wide_tris * 9 * sizeof(float),
+                          VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+                          &wide_vertices));
+        float *wv = wide_vertices.map;
+        for (uint32_t i = 0; i < wide_tris; i++) {
+            const float x = (float)(i % 8), z = (float)(i / 8);
+            const float tri[9] = { x, 0.0f, z, x + 1.0f, 0.0f, z, x, 0.0f, z + 1.0f };
+            memcpy(wv + i * 9, tri, sizeof(tri));
+        }
+        wide_geom = (VkAccelerationStructureGeometryKHR){
+            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+            .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+            .geometry.triangles = {
+                .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+                .vertexFormat = VK_FORMAT_R32G32B32_SFLOAT,
+                .vertexData.deviceAddress = wide_vertices.address,
+                .vertexStride = 3 * sizeof(float),
+                .maxVertex = wide_tris * 3 - 1,
+                .indexType = VK_INDEX_TYPE_NONE_KHR,
+            },
+        };
+        wide_info = (VkAccelerationStructureBuildGeometryInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+            .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+            .flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+            .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+            .geometryCount = 1,
+            .pGeometries = &wide_geom,
+        };
+        wide_size.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+        uint32_t wide_prims = wide_tris;
+        get_build_sizes(device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                        &wide_info, &wide_prims, &wide_size);
+        if (wide_size.buildScratchSize > scratch_size)
+            scratch_size = wide_size.buildScratchSize;
+        printf("[nvk.rayquery] wide_blas tris=%" PRIu32 " size=%" PRIu64
+               " scratch=%" PRIu64 "\n", wide_tris,
+               (uint64_t)wide_size.accelerationStructureSize,
+               (uint64_t)wide_size.buildScratchSize);
+    }
+
     VkAccelerationStructureGeometryKHR tlas_geom;
     tlas_geometry(instances.address, &tlas_geom);
     VkAccelerationStructureBuildGeometryInfoKHR tlas_info = {
@@ -720,6 +803,10 @@ int main(int argc, char **argv)
                                       smoke_size[0].accelerationStructureSize, &smoke_blas));
     CHECK(8, "smoke_tlas", make_accel(device, &mem_props, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
                                       smoke_size[1].accelerationStructureSize, &smoke_tlas));
+    struct accel wide_blas = {0};
+    if (probe_kind == PROBE_WIDE_BLAS)
+        CHECK(7, "wide_blas", make_accel(device, &mem_props, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+                                          wide_size.accelerationStructureSize, &wide_blas));
 
     VkDeviceSize scratch_align = as_props.minAccelerationStructureScratchOffsetAlignment;
     if (scratch_align == 0)
@@ -729,6 +816,16 @@ int main(int argc, char **argv)
           make_buffer(device, &mem_props, scratch_size + scratch_align,
                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &scratch));
     VkDeviceAddress scratch_addr = align_up(scratch.address, scratch_align);
+    printf("[nvk.rayquery] scratch min_align=%" PRIu64 " raw=0x%" PRIx64
+           " aligned=0x%" PRIx64 " pad=%" PRIu64 "\n",
+           (uint64_t)as_props.minAccelerationStructureScratchOffsetAlignment,
+           (uint64_t)scratch.address, (uint64_t)scratch_addr,
+           (uint64_t)(scratch_addr - scratch.address));
+    printf("[nvk.rayquery] addr blas0=0x%" PRIx64 " blas1=0x%" PRIx64 " tlas=0x%" PRIx64
+           " smoke_blas=0x%" PRIx64 " smoke_tlas=0x%" PRIx64 " wide_blas=0x%" PRIx64 "\n",
+           (uint64_t)blas[0].address, (uint64_t)blas[1].address, (uint64_t)tlas.address,
+           (uint64_t)smoke_blas.address, (uint64_t)smoke_tlas.address,
+           (uint64_t)wide_blas.address);
 
     /* Rays and answers. */
     struct buffer rays = {0}, hits = {0};
@@ -848,6 +945,35 @@ int main(int argc, char **argv)
     VkFenceCreateInfo finfo = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     VkFence fence = VK_NULL_HANDLE;
     CHECK(20, "fence", vkCreateFence(device, &finfo, NULL, &fence));
+
+    if (probe_kind != PROBE_FULL) {
+        /* One BLAS-only build, one submit: the shape probes above need no TLAS,
+         * no trace and no second build. The submit step line (empty_build /
+         * wide_build) names the hung submit if the fence never returns. */
+        const int empty = probe_kind == PROBE_EMPTY_BUILD;
+        const char *step = empty ? "empty_build" : "wide_build";
+        uint64_t pb0 = now_ms();
+        CHECK(21, "begin_probe_build", begin(cmd));
+        if (empty) {
+            smoke_info[0].dstAccelerationStructure = smoke_blas.handle;
+            smoke_info[0].scratchData.deviceAddress = scratch_addr;
+            VkAccelerationStructureBuildRangeInfoKHR prange = { .primitiveCount = 0 };
+            const VkAccelerationStructureBuildRangeInfoKHR *pranges = &prange;
+            cmd_build_as(cmd, 1, &smoke_info[0], &pranges);
+        } else {
+            wide_info.dstAccelerationStructure = wide_blas.handle;
+            wide_info.scratchData.deviceAddress = scratch_addr;
+            VkAccelerationStructureBuildRangeInfoKHR prange = { .primitiveCount = wide_tris };
+            const VkAccelerationStructureBuildRangeInfoKHR *pranges = &prange;
+            cmd_build_as(cmd, 1, &wide_info, &pranges);
+        }
+        CHECK(22, "end_probe_build", vkEndCommandBuffer(cmd));
+        submit_step = step;
+        CHECK(23, step, submit_wait(device, queue, cmd, fence));
+        printf("[nvk.rayquery] probe result=pass mode=%s build_ms=%" PRIu64 "\n",
+               probe_mode_name(), now_ms() - pb0);
+        return 0;
+    }
 
     int all_ok = 1;
     {
@@ -978,7 +1104,7 @@ int main(int argc, char **argv)
     vkDestroyInstance(instance, NULL);
 
     printf("[nvk.rayquery] probe result=%s mode=%s\n", all_ok ? "pass" : "fail",
-           split_builds ? "split-builds" : "barrier-compute-storage");
+           probe_mode_name());
     if (!all_ok) {
         printf("[nvk.rayquery] stopped step=verify mismatch\n");
         return 27;

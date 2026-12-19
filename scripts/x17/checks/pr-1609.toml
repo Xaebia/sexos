@@ -5,7 +5,9 @@
 # `run nvk_rayquery --barrier-only` keeps one command buffer and uses the
 # compute stage + SHADER_WRITE/READ access that NVK 25.0.3 translates.
 # Same scene and expected answers in both modes (smoke ok=1; 136 / 152 / 152
-# hits, wrong=0).
+# hits, wrong=0). Also runs the v543 follow-up BLAS-build shape probes:
+# --empty-build (primitiveCount=0) and --wide-blas (64-triangle full-group
+# leaf/morton build), and logs min scratch alignment + AS/scratch addresses.
 name = "pr-1609"
 about = "NVK ray-query AS barrier probe: default split-submit fallback, then --barrier-only compute/shader-storage barrier"
 proof = "P3"
@@ -55,6 +57,46 @@ expect = ['\[nvk\.rayquery\] probe mode=barrier-compute-storage',
           'pass=3 mode=confirm hits=152 expected=152 wrong=0',
           '\[nvk\.rayquery\] probe result=pass mode=barrier-compute-storage',
           '\[nvk\.rayquery\] complete']
+forbid = ['\[nvk\.rayquery\] stopped', 'probe result=fail']
+
+[[step]]
+send = "hw nvidia.nvk.v3"
+wait = 8
+forbid = ['phase=wait_events']
+
+# v543 follow-up: the split BUILD alone faulted at smoke_build.split1.
+# --empty-build does a BLAS-only build with primitiveCount=0; --wide-blas
+# does a BLAS-only build of 64 triangles (full workgroup leaf/morton path).
+[[step]]
+send = "run nvk_rayquery --empty-build"
+wait = 20
+
+[[step]]
+send = "hw nvk.rayquery"
+wait = 10
+expect = ['\[nvk\.rayquery\] probe mode=empty-build',
+          '\[nvk\.rayquery\] scratch min_align=',
+          '\[nvk\.rayquery\] addr blas0=0x',
+          'submit step=empty_build',
+          '\[nvk\.rayquery\] probe result=pass mode=empty-build']
+forbid = ['\[nvk\.rayquery\] stopped', 'probe result=fail']
+
+[[step]]
+send = "hw nvidia.nvk.v3"
+wait = 8
+forbid = ['phase=wait_events']
+
+[[step]]
+send = "run nvk_rayquery --wide-blas"
+wait = 20
+
+[[step]]
+send = "hw nvk.rayquery"
+wait = 10
+expect = ['\[nvk\.rayquery\] probe mode=wide-blas',
+          '\[nvk\.rayquery\] wide_blas tris=64 ',
+          'submit step=wide_build',
+          '\[nvk\.rayquery\] probe result=pass mode=wide-blas']
 forbid = ['\[nvk\.rayquery\] stopped', 'probe result=fail']
 
 [[step]]
