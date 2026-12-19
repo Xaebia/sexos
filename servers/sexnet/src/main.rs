@@ -620,6 +620,7 @@ pub extern "C" fn _start() -> ! {
         if let Some(owner)=dns.owner(){if network_owner(owner.pd)!=Some(owner){dns.retire(owner,&mut DnsWire(transport.as_mut()));}}
         maintain_seed_source(&mut seed,&source_bindings);
         vpn::get().set_link(transport.is_some());
+        vpn::get().set_lease(transport.as_ref().and_then(|e|e.open_lease()));
         vpn::get().tick();
         // Released DNS observations retain no active socket. Check their exact
         // live identities and nominal-tick expiry even on transport-offline turns.
