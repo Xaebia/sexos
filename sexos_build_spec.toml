@@ -1413,3 +1413,21 @@ artifacts = ["sexos-v1.0.0.iso"]
 id = "limine_bios_install"
 action = "limine_bios_install"
 artifacts = ["sexos-v1.0.0.iso"]
+# TEST ONLY: Mesa NVK ray-query check, scene check and Crossdress Vulkan (vendor/mesa-checks).
+[[stage]]
+id = "stage_nvk_rayquery_check"
+action = "copy_file"
+src = "vendor/mesa-checks/nvk_sexos_rayquery_check"
+dst = "iso_root/programs/nvk_rayquery"
+
+[[stage]]
+id = "stage_nvk_scene_check"
+action = "copy_file"
+src = "vendor/mesa-checks/nvk_sexos_scene_check"
+dst = "iso_root/programs/nvk_scene"
+
+[[stage]]
+id = "stage_crossdress_vk"
+action = "copy_file"
+src = "vendor/mesa-checks/crossdress-vk"
+dst = "iso_root/programs/crossdress-vk"
