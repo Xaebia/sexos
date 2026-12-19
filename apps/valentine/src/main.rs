@@ -28,6 +28,12 @@ mod program {
     use sex_app::files::{self, direct, Pick};
     use sex_app::{launch, net, Window};
     use sex_mail::compose::{self, Mail};
+    use sex_mail::contacts::ContactCache;
+    use sex_mail::oauth::{
+        self, access_entry_name, exchange_code_into_vault, is_xoauth2_auth_error,
+        refresh_into_vault, OAuthMeta, OAuthMetaStore, OAuthTokenStore,
+        OAuthVault, PkceSession,
+    };
     use sex_mail::outbox::{self, Outbox};
     use sex_mail::store::{self, flag, Account, Mailstore, Role, SignIn};
     use sex_mail::sync::{self, Bodies};
@@ -39,10 +45,18 @@ mod program {
     const ROOT: &str = "/data/valentine";
     const STORE: &str = "store.txt";
     const OUTBOX: &str = "outbox.txt";
+    const CONTACTS: &str = "contacts.txt";
+    const OAUTH_CLIENTS: &str = "oauth_clients.cfg";
+    const OAUTH_TMP: &str = "oauth_tmp.txt";
+    const OAUTH_SEALED: &str = "oauth.sealed";
     /// Messages fetched per folder per round; the rest come in later rounds.
     const ROUND: usize = 40;
-    /// Mail is checked this often while Valentine is open (ms).
+    /// Mail is checked this often when IDLE is unavailable (ms).
     const CHECK_MS: u64 = 5 * 60_000;
+    /// Renew IMAP IDLE every 20 minutes per RFC 2177 (servers drop at 29 minutes).
+    const IDLE_RENEW_MS: u64 = 20 * 60_000;
+    const IDLE_BACKOFF_MIN_MS: u64 = 2_000;
+    const IDLE_BACKOFF_MAX_MS: u64 = 60_000;
     const ATTACH_MAX: u64 = 25 << 20;
 
     #[panic_handler]
@@ -113,10 +127,8 @@ mod program {
         fn remove_dir(&mut self, dir: &str) { remove_tree(dir); }
     }
 
-    /// A TLS connection to a mail server. The window routes the network service's
-    /// answers; it outlives every connection (the program owns it until it exits,
-    /// and only this task uses it).
-    struct NetConn { s: Option<net::TcpStream>, w: *mut Window, entry: String }
+    /// A TLS connection (or plaintext awaiting STARTTLS) to a mail server.
+    struct NetConn { s: Option<net::TcpStream>, w: *mut Window, entry: String, host: String }
     fn io(e: net::Error) -> sex_mail::Error { sex_mail::Error::Refused(String::from_utf8_lossy(net::message(e)).into_owned()) }
     impl NetConn {
         /// The stream and the window, apart.
@@ -130,6 +142,22 @@ mod program {
     impl Conn for NetConn {
         fn write_all(&mut self, data: &[u8]) -> sex_mail::Result<()> { let (s, w) = self.parts()?; s.write_all(w, data).map_err(io) }
         fn read(&mut self, buf: &mut [u8]) -> sex_mail::Result<usize> { let (s, w) = self.parts()?; s.read_within(w, buf, 60_000).map_err(io) }
+        fn read_nonblocking(&mut self, buf: &mut [u8]) -> sex_mail::Result<Option<usize>> {
+            let (s, w) = self.parts()?;
+            let n = s.read(w, buf).map_err(io)?;
+            if n > 0 {
+                return Ok(Some(n));
+            }
+            if s.is_closed(w).map_err(io)? {
+                return Ok(Some(0));
+            }
+            Ok(None)
+        }
+        fn start_tls(&mut self) -> sex_mail::Result<()> {
+            let host = self.host.clone();
+            let (s, w) = self.parts()?;
+            s.start_tls(w, host.as_bytes(), false).map_err(io)
+        }
         fn write_secret(&mut self, data: &[u8]) -> sex_mail::Result<()> {
             let entry = self.entry.clone();
             let (s, w) = self.parts()?;
@@ -143,20 +171,213 @@ mod program {
         }
     }
 
-    fn open(window: *mut Window, host: &str, port: u16, entry: &str) -> sex_mail::Result<NetConn> {
+    fn open(window: *mut Window, host: &str, port: u16, entry: &str, implicit_tls: bool) -> sex_mail::Result<NetConn> {
         let w = unsafe { &mut *window };
         let mut s = net::TcpStream::connect(w, host.as_bytes(), port).map_err(io)?;
-        s.start_tls(w, host.as_bytes(), false).map_err(io)?;
-        Ok(NetConn { s: Some(s), w: window, entry: entry.into() })
+        if implicit_tls {
+            s.start_tls(w, host.as_bytes(), false).map_err(io)?;
+        }
+        Ok(NetConn { s: Some(s), w: window, entry: entry.into(), host: host.into() })
     }
-    fn auth(a: &Account) -> Auth<'_> {
-        Auth::Keychain { mech: if a.sign_in == SignIn::OAuth { Mech::XOAuth2 } else { Mech::Plain }, user: &a.user, entry: &a.entry }
+    fn auth_entry_for(a: &Account, oauth_meta: &OAuthMetaStore) -> String {
+        if a.sign_in == SignIn::OAuth && oauth_meta.get(&a.id).is_some() {
+            access_entry_name(&a.id)
+        } else {
+            a.entry.clone()
+        }
+    }
+    fn auth_for<'a>(a: &'a Account, entry: &'a str) -> Auth<'a> {
+        Auth::Keychain {
+            mech: if a.sign_in == SignIn::OAuth { Mech::XOAuth2 } else { Mech::Plain },
+            user: &a.user,
+            entry,
+        }
+    }
+    fn now_epoch_ms() -> u64 {
+        sex_pdx::civil_time_ms().unwrap_or_else(|_| sex_pdx::get_ticks())
+    }
+    /// Loads non-secret OAuth2 metadata from Leeloo Keychain (`valentine.oauth.access.<id>`
+    /// entries). Actual access/refresh secrets NEVER leave Leeloo Keychain.
+    /// Also performs a one-time migration of legacy `#1551` `oauth.sealed` if present.
+    fn load_oauth_meta() -> OAuthMetaStore {
+        let mut store = OAuthMetaStore::default();
+        if let Ok(items) = sex_app::keychain::list() {
+            for item in items {
+                if let Some(acc_id) = item.name.strip_prefix("valentine.oauth.access.") {
+                    if let Some(meta) = OAuthMeta::from_note(acc_id, &item.note) {
+                        store.upsert(meta);
+                    }
+                }
+            }
+        }
+        // Rule 1 upgrade migration: move any pre-MW5 `oauth.sealed` tokens into Leeloo Keychain.
+        // Only delete `oauth.sealed` if EVERY legacy token migrated into Keychain cleanly.
+        let _ = direct::remove(&at(OAUTH_TMP));
+        if sex_app::keychain::open(OAUTH_SEALED, OAUTH_TMP, |_, _| {}).is_ok() {
+            let migrated_ok = if let Some(mut raw) = read_all(OAUTH_TMP, 256 * 1024) {
+                let legacy = OAuthTokenStore::parse(&String::from_utf8_lossy(&raw));
+                leeloo_keychain::wipe(&mut raw);
+                oauth::migrate_legacy_tokens(&legacy, &mut store, |name, hosts, note, value| {
+                    sex_app::keychain::put_own("valentine", name, "token", hosts, note, value)
+                        .map_err(|s| format!("{}", sex_app::keychain::k::message(s)))
+                })
+            } else {
+                false
+            };
+            let _ = direct::truncate(&at(OAUTH_TMP), 0);
+            let _ = direct::remove(&at(OAUTH_TMP));
+            if migrated_ok {
+                let _ = direct::remove(&at(OAUTH_SEALED));
+            }
+        }
+        store
     }
     fn why(e: &sex_mail::Error) -> String {
         match e { sex_mail::Error::Io => "The connection closed".into(), sex_mail::Error::Protocol(p) => format!("The server answered oddly ({p})"), sex_mail::Error::Refused(r) => r.clone() }
     }
 
-    struct Program { app: App, v: Valentine, imap: Vec<(String, imap::Client<NetConn>)>, sent_counter: u64, next_check: u64 }
+    struct IdleSession {
+        account: String,
+        folder: String,
+        tag: String,
+        started_ms: u64,
+    }
+
+    struct Program {
+        app: App,
+        v: Valentine,
+        imap: Vec<(String, imap::Client<NetConn>)>,
+        idle: Option<IdleSession>,
+        idle_reconnect_at: Option<u64>,
+        idle_backoff_ms: u64,
+        oauth: Option<(String, PkceSession)>,
+        oauth_meta: OAuthMetaStore,
+        sent_counter: u64,
+        next_check: u64,
+    }
+
+    struct SexosOAuthVault {
+        win: *mut Window,
+    }
+
+    impl OAuthVault for SexosOAuthVault {
+        fn store_secret(&mut self, name: &str, hosts: &str, note: &str, value: &str) -> Result<(), String> {
+            sex_app::keychain::put_own("valentine", name, "token", hosts, note, value)
+                .map_err(|s| alloc::format!("Keychain error: {}", sex_app::keychain::k::message(s)))
+        }
+        fn post_form(&mut self, url: &str, form_body: &str) -> Result<Vec<u8>, String> {
+            https_post_form_raw(self.win, url, form_body, None)
+        }
+        fn post_form_secret(&mut self, url: &str, form_body: &str, secret_entry: &str) -> Result<Vec<u8>, String> {
+            https_post_form_raw(self.win, url, form_body, Some(secret_entry))
+        }
+    }
+
+    fn https_post_form_raw(win: *mut Window, url: &str, form_body: &str, secret_entry: Option<&str>) -> Result<Vec<u8>, String> {
+        let w = unsafe { &mut *win };
+        let req = net::Request {
+            method: "POST",
+            url,
+            headers: &[("Content-Type", "application/x-www-form-urlencoded")],
+            body: form_body.as_bytes(),
+            trusted_origin: false,
+            referrer: None,
+        };
+        let resp = match secret_entry {
+            Some(entry) => net::request_secret(w, &req, None, 256 * 1024, entry),
+            None => net::request(w, &req, None, 256 * 1024),
+        }.map_err(|e| String::from_utf8_lossy(net::message(e)).into_owned())?;
+        if !(200..300).contains(&resp.head.status) {
+            let looks_json = core::str::from_utf8(&resp.body).is_ok_and(|s| s.trim_start().starts_with('{'));
+            if !looks_json {
+                return Err(format!("HTTP {}", resp.head.status));
+            }
+        }
+        Ok(resp.body)
+    }
+
+    /// Real hardware CSPRNG bytes (`RDSEED` preferred, `RDRAND` fallback via inline `asm!`).
+    /// Never falls back to timers/ticks and never uses `_rdrand64_step` intrinsics; fails closed.
+    fn try_entropy48() -> Result<[u8; 48], &'static str> {
+        let mut out = [0u8; 48];
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let has_rdseed = core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 18) != 0;
+            let has_rdrand = core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0;
+            if !has_rdseed && !has_rdrand {
+                return Err("CPU lacks hardware RNG (RDSEED/RDRAND)");
+            }
+            for chunk in out.chunks_mut(8) {
+                let mut ok_word = false;
+                let mut word = 0u64;
+                for _ in 0..128 {
+                    let ok: u8;
+                    if has_rdseed {
+                        core::arch::asm!(
+                            "rdseed {w}",
+                            "setc {ok}",
+                            w = out(reg) word,
+                            ok = out(reg_byte) ok,
+                            options(nomem, nostack),
+                        );
+                    } else {
+                        core::arch::asm!(
+                            "rdrand {w}",
+                            "setc {ok}",
+                            w = out(reg) word,
+                            ok = out(reg_byte) ok,
+                            options(nomem, nostack),
+                        );
+                    }
+                    if ok != 0 {
+                        ok_word = true;
+                        break;
+                    }
+                    core::ptr::write_volatile(&mut word, 0);
+                    core::hint::spin_loop();
+                }
+                if !ok_word {
+                    for b in out.iter_mut() { core::ptr::write_volatile(b, 0); }
+                    return Err("Hardware RNG retry limit reached");
+                }
+                chunk.copy_from_slice(&word.to_le_bytes());
+            }
+            return Ok(out);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        Err("Hardware RNG unavailable on this architecture")
+    }
+
+    fn oauth_client_id_for(provider_id: &str) -> Option<(String, String)> {
+        if let Some(raw) = read_all(OAUTH_CLIENTS, 16 * 1024) {
+            let text = String::from_utf8_lossy(&raw);
+            let mut client_id: Option<String> = None;
+            let mut redirect_mode = String::from(oauth::LOOPBACK_REDIRECT_URI);
+            for line in text.lines() {
+                let line = line.split('#').next().unwrap_or("").trim();
+                let Some((k, v)) = line.split_once('=') else { continue };
+                let (k, v) = (k.trim(), v.trim());
+                if k.eq_ignore_ascii_case(provider_id) && !v.is_empty() {
+                    client_id = Some(v.to_string());
+                } else if (k.eq_ignore_ascii_case("redirect") || k.eq_ignore_ascii_case("redirect_mode"))
+                    && v.eq_ignore_ascii_case("oob")
+                {
+                    redirect_mode = String::from(oauth::OOB_REDIRECT_URI);
+                }
+            }
+            if let Some(cid) = client_id {
+                return Some((cid, redirect_mode));
+            }
+        }
+        // Also permit non-secret client_id metadata stored via Keychain entry `oauth.<provider>` note.
+        if let Ok(items) = sex_app::keychain::list() {
+            let want = alloc::format!("oauth.{provider_id}");
+            if let Some(item) = items.into_iter().find(|i| i.name == want && !i.note.trim().is_empty()) {
+                return Some((item.note.trim().to_string(), String::from(oauth::LOOPBACK_REDIRECT_URI)));
+            }
+        }
+        None
+    }
 
     fn civil() -> i64 { (sex_pdx::civil_time_ms().unwrap_or(0) / 1000) as i64 }
 
@@ -166,27 +387,156 @@ mod program {
         fn save(&mut self) {
             if let Err(e) = write_all(STORE, self.v.store.to_text().as_bytes()) { sex_pdx::serial_record!("[valentine.save.failed] {}", e); }
             if let Err(e) = write_all(OUTBOX, self.v.outbox.to_text().as_bytes()) { sex_pdx::serial_record!("[valentine.save.failed] {}", e); }
+            if let Err(e) = write_all(CONTACTS, self.v.contacts.to_text().as_bytes()) { sex_pdx::serial_record!("[valentine.save.failed] {}", e); }
+        }
+
+        fn end_idle(&mut self, account: Option<&str>) {
+            let matches = match (&self.idle, account) {
+                (Some(s), Some(a)) => s.account == a,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if !matches { return; }
+            if let Some(sess) = self.idle.take() {
+                if let Some((_, c)) = self.imap.iter_mut().find(|(a, _)| a == &sess.account) {
+                    if c.idle_done(&sess.tag).is_err() {
+                        self.drop_imap(&sess.account);
+                    }
+                }
+            }
+        }
+
+        fn start_idle(&mut self) {
+            if self.idle.is_some() { return; }
+            let Some(acc) = self.v.store.accounts.first().cloned() else { return };
+            let inbox = self.v.store.folder_with(&acc.id, Role::Inbox).map(|f| f.name.clone()).unwrap_or_else(|| "INBOX".into());
+            let Ok(c) = self.imap(&acc) else { return };
+            if !c.has("IDLE") { return; }
+            if c.select(&inbox).is_err() { self.drop_imap(&acc.id); return; }
+            match c.idle_start() {
+                Ok(tag) => {
+                    sex_pdx::serial_record!("[valentine.idle.start] account={} folder={}", acc.id, inbox);
+                    self.idle = Some(IdleSession { account: acc.id, folder: inbox, tag, started_ms: sex_pdx::get_ticks() });
+                    self.idle_reconnect_at = None;
+                    self.idle_backoff_ms = IDLE_BACKOFF_MIN_MS;
+                }
+                Err(_) => {
+                    self.drop_imap(&acc.id);
+                    self.schedule_idle_reconnect();
+                }
+            }
+        }
+
+        fn schedule_idle_reconnect(&mut self) {
+            let now = sex_pdx::get_ticks();
+            self.idle_reconnect_at = Some(now.saturating_add(self.idle_backoff_ms));
+            self.idle_backoff_ms = (self.idle_backoff_ms.saturating_mul(2)).min(IDLE_BACKOFF_MAX_MS);
+        }
+
+        fn poll_idle(&mut self) {
+            let Some(sess) = self.idle.as_ref() else { return };
+            let account = sess.account.clone();
+            let folder = sess.folder.clone();
+            let started = sess.started_ms;
+            let now = sex_pdx::get_ticks();
+            let poll_res = {
+                let Some((_, c)) = self.imap.iter_mut().find(|(a, _)| *a == account) else {
+                    self.idle = None;
+                    self.schedule_idle_reconnect();
+                    return;
+                };
+                c.idle_poll()
+            };
+            match poll_res {
+                Ok(Some(ev)) => {
+                    sex_pdx::serial_record!("[valentine.idle.event] account={} folder={} event={:?}", account, folder, ev);
+                    self.end_idle(Some(&account));
+                    let mut fresh = Vec::new();
+                    match self.sync_account(&account, &mut fresh) {
+                        Ok(more) => {
+                            self.save();
+                            self.v.changed(&mut self.app.ui);
+                            if !fresh.is_empty() {
+                                let body = if fresh.len() == 1 { fresh[0].clone() } else { format!("{} and {} more", fresh[0], fresh.len() - 1) };
+                                let _ = sex_pdx::notify::post(b"New mail", body.as_bytes(), 1);
+                            }
+                            if more { self.next_check = sex_pdx::get_ticks() + 2_000; }
+                        }
+                        Err(e) => {
+                            sex_pdx::serial_record!("[valentine.sync.failed] account={} why={}", account, why(&e));
+                            self.drop_imap(&account);
+                            self.schedule_idle_reconnect();
+                            return;
+                        }
+                    }
+                    self.start_idle();
+                }
+                Ok(None) => {
+                    if now.saturating_sub(started) >= IDLE_RENEW_MS {
+                        self.end_idle(Some(&account));
+                        self.start_idle();
+                    }
+                }
+                Err(_) => {
+                    sex_pdx::serial_record!("[valentine.idle.dropped] account={} backoff_ms={}", account, self.idle_backoff_ms);
+                    self.idle = None;
+                    self.drop_imap(&account);
+                    self.schedule_idle_reconnect();
+                }
+            }
         }
 
         /// The account's IMAP connection, signed in; kept for the next action.
         fn imap(&mut self, a: &Account) -> sex_mail::Result<&mut imap::Client<NetConn>> {
             let account = a.id.as_str();
+            self.end_idle(Some(account));
+            self.refresh_oauth_if_needed(a, false);
             if let Some(i) = self.imap.iter().position(|(x, _)| x == account) {
                 // A connection idle for a while may be gone: NOOP tells.
                 if self.imap[i].1.noop().is_ok() { return Ok(&mut self.imap[i].1); }
                 self.imap.remove(i);
             }
-            let conn = open(self.win(), &a.imap_host, a.imap_port, &a.entry)?;
-            let mut c = imap::Client::connect(conn)?;
-            if !c.authenticated {
-                c.authenticate(&auth(a)).map_err(|e| match e { sex_mail::Error::Refused(r) if r.contains("keychain") || r.contains("Keychain") => sex_mail::Error::Refused("The keychain has no password for this account that Valentine may use. Add it in Settings > Keychain.".into()), e => e })?;
-            }
+            let starttls = a.imap_port == 143;
+            let mut attempt = 0;
+            let c = loop {
+                let entry = auth_entry_for(a, &self.oauth_meta);
+                let conn = open(self.win(), &a.imap_host, a.imap_port, &entry, !starttls)?;
+                let mut c = if starttls {
+                    imap::Client::connect_starttls(conn)?
+                } else {
+                    imap::Client::connect(conn)?
+                };
+                if !c.authenticated {
+                    let auth = auth_for(a, &entry);
+                    match c.authenticate(&auth) {
+                        Ok(()) => {}
+                        Err(e) if attempt == 0 && a.sign_in == SignIn::OAuth && is_xoauth2_auth_error(&e) && self.refresh_oauth_if_needed(a, true) => {
+                            attempt += 1;
+                            continue;
+                        }
+                        Err(e) => {
+                            return Err(match e {
+                                sex_mail::Error::Refused(r) if r.contains("keychain") || r.contains("Keychain") =>
+                                    sex_mail::Error::Refused("The keychain has no password for this account that Valentine may use. Add it in Settings > Keychain.".into()),
+                                e => e,
+                            });
+                        }
+                    }
+                }
+                break c;
+            };
+            let mut c = c;
             let _ = c.capability();
             self.imap.push((account.into(), c));
             Ok(&mut self.imap.last_mut().unwrap().1)
         }
 
-        fn drop_imap(&mut self, account: &str) { self.imap.retain(|(a, _)| a != account); }
+        fn drop_imap(&mut self, account: &str) {
+            if self.idle.as_ref().is_some_and(|s| s.account == account) {
+                self.idle = None;
+            }
+            self.imap.retain(|(a, _)| a != account);
+        }
 
         fn busy(&mut self, text: &str) {
             self.v.note = text.into();
@@ -221,6 +571,7 @@ mod program {
                 let _ = sex_pdx::notify::post(b"New mail", body.as_bytes(), 1);
             }
             self.send_outbox();
+            self.start_idle();
             more
         }
 
@@ -284,9 +635,26 @@ mod program {
         }
 
         fn submit(&mut self, a: &Account, from: &str, rcpt: &[String], raw: &[u8]) -> sex_mail::Result<()> {
-            let conn = open(self.win(), &a.smtp_host, a.smtp_port, &a.entry)?;
-            let mut c = smtp::Client::connect(conn, "valentine.sexos")?;
-            c.authenticate(&auth(a))?;
+            self.refresh_oauth_if_needed(a, false);
+            let starttls = a.smtp_port == 587;
+            let mut attempt = 0;
+            let mut c = loop {
+                let entry = auth_entry_for(a, &self.oauth_meta);
+                let conn = open(self.win(), &a.smtp_host, a.smtp_port, &entry, !starttls)?;
+                let mut c = if starttls {
+                    smtp::Client::connect_starttls(conn, "valentine.sexos")?
+                } else {
+                    smtp::Client::connect(conn, "valentine.sexos")?
+                };
+                let auth = auth_for(a, &entry);
+                match c.authenticate(&auth) {
+                    Ok(()) => break c,
+                    Err(e) if attempt == 0 && a.sign_in == SignIn::OAuth && is_xoauth2_auth_error(&e) && self.refresh_oauth_if_needed(a, true) => {
+                        attempt += 1;
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
             let to: Vec<&str> = rcpt.iter().map(String::as_str).collect();
             c.send(from, &to, raw)?;
             let _ = c.quit();
@@ -381,6 +749,11 @@ mod program {
                     let args = format!("keychain\t{}\t{}\tvalentine", a.entry, a.hosts());
                     if launch::run(b"tatami", args.as_bytes(), false, 0).is_err() { self.v.say(&mut self.app.ui, "Open Settings > Users & Accounts > Keychain to add the password"); }
                 }
+                Do::OAuthStart(a) => self.oauth_start(a),
+                Do::OAuthExchange { account, pasted } => self.oauth_exchange(account, &pasted),
+                Do::CopyLink(url) => {
+                    let _ = sex_app::clipboard::copy(&mut self.app.window, &url);
+                }
                 Do::CheckKeychain => self.load_keychain(),
                 Do::Accounts => { self.save(); self.load_keychain(); self.check_mail(false); }
                 Do::SaveStore => self.save(),
@@ -421,12 +794,97 @@ mod program {
             }
         }
 
+        fn oauth_start(&mut self, a: Account) {
+            let provider = oauth::provider_for_email(&a.email).unwrap_or(&oauth::MICROSOFT_OAUTH);
+            let Some((client_id, redirect_uri)) = oauth_client_id_for(provider.id) else {
+                self.v.finish_oauth_prompt(
+                    &mut self.app.ui,
+                    false,
+                    &format!("Configure {}=<client_id> in /data/valentine/{} (supports loopback/oob redirect).", provider.id, OAUTH_CLIENTS),
+                );
+                return;
+            };
+            let Ok(entropy) = try_entropy48() else {
+                self.v.finish_oauth_prompt(&mut self.app.ui, false, "Hardware CSPRNG unavailable for OAuth2 PKCE.");
+                return;
+            };
+            let Ok(sess) = PkceSession::try_start(provider, &a.email, &redirect_uri, Some(&client_id), entropy) else {
+                self.v.finish_oauth_prompt(&mut self.app.ui, false, "Invalid OAuth2 client configuration.");
+                return;
+            };
+            let auth_url = sess.authorization_url();
+            let _ = sex_app::clipboard::copy(&mut self.app.window, &auth_url);
+            let _ = launch::run(b"kaleidoscope", auth_url.as_bytes(), false, 0);
+            self.oauth = Some((a.id.clone(), sess));
+            self.v.show_oauth_prompt(&mut self.app.ui, &auth_url);
+        }
+
+        fn oauth_exchange(&mut self, a: Account, pasted: &str) {
+            let Some((_, sess)) = self.oauth.clone() else {
+                self.v.finish_oauth_prompt(&mut self.app.ui, false, "Start OAuth2 sign-in first.");
+                return;
+            };
+            let code = match sess.extract_code(pasted) {
+                Ok(c) => c,
+                Err(oauth::OAuthError::StateMismatch) => {
+                    self.v.finish_oauth_prompt(&mut self.app.ui, false, "OAuth2 state mismatch — please try again.");
+                    return;
+                }
+                Err(oauth::OAuthError::ProviderError { error, .. }) => {
+                    self.v.finish_oauth_prompt(&mut self.app.ui, false, &format!("OAuth2 refused: {error}"));
+                    return;
+                }
+                Err(_) => {
+                    self.v.finish_oauth_prompt(&mut self.app.ui, false, "Paste the full callback URL or authorization code.");
+                    return;
+                }
+            };
+            let mut vault = SexosOAuthVault { win: self.win() };
+            match exchange_code_into_vault(&mut vault, &a.id, &a.hosts(), &sess, &code, now_epoch_ms()) {
+                Ok(meta) => {
+                    self.oauth_meta.upsert(meta);
+                    if let Some(acc) = self.v.store.accounts.iter_mut().find(|acc| acc.id == a.id) {
+                        acc.sign_in = SignIn::OAuth;
+                    }
+                    self.save();
+                    self.oauth = None;
+                    self.drop_imap(&a.id);
+                    let oauth_ids = self.oauth_meta.ids();
+                    self.v.set_oauth_accounts(&mut self.app.ui, oauth_ids);
+                    self.load_keychain();
+                    self.v.finish_oauth_prompt(&mut self.app.ui, true, "OAuth2 signed in (tokens stored only in Leeloo Keychain)");
+                }
+                Err(e) => self.v.finish_oauth_prompt(&mut self.app.ui, false, &format!("Token exchange failed: {e}")),
+            }
+        }
+
+        fn refresh_oauth_if_needed(&mut self, account: &Account, force: bool) -> bool {
+            let now = now_epoch_ms();
+            if !force && !self.oauth_meta.needs_refresh(&account.id, now) {
+                return false;
+            }
+            let Some(cur) = self.oauth_meta.get(&account.id).cloned() else { return false };
+            let mut vault = SexosOAuthVault { win: self.win() };
+            match refresh_into_vault(&mut vault, &cur, &account.hosts(), now) {
+                Ok(meta) => {
+                    self.oauth_meta.upsert(meta);
+                    sex_pdx::serial_record!("[valentine.oauth.refresh] account={} ok=1", account.id);
+                    true
+                }
+                Err(e) => {
+                    sex_pdx::serial_record!("[valentine.oauth.refresh] account={} ok=0 why={}", account.id, e);
+                    false
+                }
+            }
+        }
+
         fn load_keychain(&mut self) {
             let names = sex_app::keychain::list().map(|l| l.into_iter().map(|i| i.name).collect()).unwrap_or_default();
             self.v.set_keychain(&mut self.app.ui, names);
         }
 
         fn close(&mut self) -> ! {
+            self.end_idle(None);
             self.save();
             self.imap.clear();
             sex_pdx::serial_record!("[valentine.closed]");
@@ -441,9 +899,26 @@ mod program {
         let _ = direct::mkdir(&at("outbox"));
         let store = read_all(STORE, 64 << 20).map(|b| Mailstore::parse(&String::from_utf8_lossy(&b))).unwrap_or_default();
         let outbox = read_all(OUTBOX, 4 << 20).map(|b| Outbox::parse(&String::from_utf8_lossy(&b))).unwrap_or_default();
+        let mut contacts = read_all(CONTACTS, 4 << 20).map(|b| ContactCache::parse(&String::from_utf8_lossy(&b))).unwrap_or_default();
+        contacts.ingest_store(&store);
         let mut v = Valentine::build(&mut app.ui, store, outbox);
+        v.contacts = contacts;
         v.now = civil();
-        let mut p = Program { app, v, imap: Vec::new(), sent_counter: 0, next_check: 0 };
+        let oauth_meta = load_oauth_meta();
+        let oauth_ids = oauth_meta.ids();
+        let mut p = Program {
+            app,
+            v,
+            imap: Vec::new(),
+            idle: None,
+            idle_reconnect_at: None,
+            idle_backoff_ms: IDLE_BACKOFF_MIN_MS,
+            oauth: None,
+            oauth_meta,
+            sent_counter: 0,
+            next_check: 0,
+        };
+        p.v.set_oauth_accounts(&mut p.app.ui, oauth_ids);
         p.v.refresh(&mut p.app.ui);
         p.load_keychain();
         p.app.present();
@@ -451,8 +926,12 @@ mod program {
         if !p.v.store.accounts.is_empty() { p.next_check = sex_pdx::get_ticks() + 500; }
         loop {
             let now = sex_pdx::get_ticks();
-            let due = p.v.outbox.next_due().map_or(p.next_check, |d| d.min(p.next_check));
-            let out = if p.v.store.accounts.is_empty() { p.app.next() } else { p.app.next_within(due.saturating_sub(now).clamp(1, CHECK_MS)) };
+            let mut due = p.v.outbox.next_due().map_or(p.next_check, |d| d.min(p.next_check));
+            if let Some(reconn) = p.idle_reconnect_at {
+                due = due.min(reconn);
+            }
+            let wait = if p.idle.is_some() { due.saturating_sub(now).clamp(1, 100) } else { due.saturating_sub(now).clamp(1, CHECK_MS) };
+            let out = if p.v.store.accounts.is_empty() { p.app.next() } else { p.app.next_within(wait) };
             for r in out {
                 if r == Response::Close { p.close(); }
                 if let Response::Copy(t) = &r { let _ = sex_app::clipboard::copy(&mut p.app.window, t); }
@@ -460,8 +939,16 @@ mod program {
                 for d in ds { p.act(d); }
             }
             p.v.now = civil();
+            if p.idle.is_some() {
+                p.poll_idle();
+            }
             let now = sex_pdx::get_ticks();
-            if !p.v.store.accounts.is_empty() && now >= p.next_check {
+            if p.idle.is_none() && p.idle_reconnect_at.is_some_and(|at| now >= at) {
+                p.idle_reconnect_at = None;
+                sex_pdx::serial_record!("[valentine.idle.reconnect]");
+                let more = p.check_mail(true);
+                p.next_check = sex_pdx::get_ticks() + if more { 2_000 } else { CHECK_MS };
+            } else if !p.v.store.accounts.is_empty() && now >= p.next_check {
                 let more = p.check_mail(true);
                 p.next_check = sex_pdx::get_ticks() + if more { 2_000 } else { CHECK_MS };
             } else if p.v.outbox.next_due().is_some_and(|d| d <= now) {

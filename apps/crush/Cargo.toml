@@ -4,14 +4,22 @@ version = "0.1.0"
 edition = "2021"
 license.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "crush"
 path = "src/main.rs"
+required-features = ["sexos"]
+
+[features]
+default = ["sexos"]
+sexos = ["dep:sex-pdx", "dep:sex-app", "dep:sex-font", "dep:sex-fetch"]
 
 [dependencies]
-sex-pdx = { path = "../../crates/sex-pdx" }
-sex-app = { path = "../../crates/sex-app" }
-sex-font = { path = "../../crates/sex-font", default-features = false }
+sex-pdx = { path = "../../crates/sex-pdx", optional = true }
+sex-app = { path = "../../crates/sex-app", optional = true }
+sex-font = { path = "../../crates/sex-font", default-features = false, optional = true }
 sex-vcard = { path = "../../crates/sex-vcard" }
 sex-dav = { path = "../../crates/sex-dav" }
-sex-fetch = { path = "../../crates/sex-fetch" }
+sex-fetch = { path = "../../crates/sex-fetch", optional = true }

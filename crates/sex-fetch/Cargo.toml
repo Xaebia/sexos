@@ -7,6 +7,9 @@ description = "HTTP/1.1 for SexOS programs: requests, chunked and gzip replies, 
 
 [dependencies]
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+brotli-decompressor = { version = "5.0.3", default-features = false }
+ruzstd = { version = "0.9.1", default-features = false }
+wuff = { version = "0.2.10", default-features = false }
 zune-inflate = { version = "0.2.54", default-features = false, features = ["gzip", "zlib"] }
 # Mozilla Public Suffix List (MIT/Apache-2.0, no_std): no cookie for a whole suffix like co.uk.
 psl = "2.1.249"

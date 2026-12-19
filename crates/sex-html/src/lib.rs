@@ -144,8 +144,16 @@ pub fn styles_at(dom: &Dom, extra_css: &[&str], width: i32, height: i32, now_ms:
     let mut kept = Vec::new();
     let ua = timeline.sheet(style::USER_AGENT_CSS, width, &mut kept);
     let mut author: Vec<alloc::rc::Rc<css::Sheet>> = extra_css.iter().map(|c| timeline.sheet(c, width, &mut kept)).collect();
-    for (text, media) in page_styles(dom) {
-        if media.map_or(true, |m| css::media_matches(&m, width)) { author.push(timeline.sheet(&text, width, &mut kept)); }
+    for (text, media, scope) in page_styles(dom) {
+        if media.map_or(true, |m| css::media_matches(&m, width)) {
+            if scope.is_some() {
+                let mut sheet = css::parse_sheet(&text, width);
+                sheet.scope = scope;
+                author.push(alloc::rc::Rc::new(sheet));
+            } else {
+                author.push(timeline.sheet(&text, width, &mut kept));
+            }
+        }
     }
     // Adopted sheets carry their scope, so they are parsed each time.
     for (&root, text) in &dom.adopted_styles {
@@ -157,12 +165,19 @@ pub fn styles_at(dom: &Dom, extra_css: &[&str], width: i32, height: i32, now_ms:
     let mut sheets: Vec<&css::Sheet> = Vec::with_capacity(author.len() + 1);
     sheets.push(&ua);
     sheets.extend(author.iter().map(|s| &**s));
-    let mut cascade = style::Cascade::new(sheets);
+    let mut cascade = style::Cascade::new(dom, sheets);
     cascade.now_ms = now_ms;
     cascade.start_default = timeline.begun.take().unwrap_or(now_ms);
     cascade.starts = core::cell::RefCell::new(core::mem::take(&mut timeline.starts));
     cascade.transitions_before = core::cell::RefCell::new(core::mem::take(&mut timeline.transitions));
     let mut out: Vec<Option<Style>> = alloc::vec![None; dom.nodes.len()];
+    let root_ctx = alloc::rc::Rc::new(container_queries::ContainerContext::new(
+        container_queries::ContainerType::InlineSize,
+        width.max(1) as f32,
+        height.max(1) as f32,
+    ));
+    let mut cq_ctxs: Vec<Option<alloc::rc::Rc<container_queries::ContainerContext>>> =
+        alloc::vec![None; dom.nodes.len()];
     let root = Style::initial();
     let mut root_font = 16;
     // Document order: scripts may move nodes, so arena order is not tree order.
@@ -170,9 +185,25 @@ pub fn styles_at(dom: &Dom, extra_css: &[&str], width: i32, height: i32, now_ms:
     let _index = dom.index_for_matching(&order);
     for &id in &order {
         if !matches!(dom.nodes[id].kind, Kind::Element { .. }) { continue; }
-        let parent = dom.nodes[id].parent.and_then(|p| out[p].as_ref()).unwrap_or(&root);
-        let s = style::compute(dom, &cascade, id, parent, root_font, (width, height));
+        let p_id = dom.nodes[id].parent;
+        let parent = p_id.and_then(|p| out[p].as_ref()).unwrap_or(&root);
+        let parent_cq = p_id.and_then(|p| cq_ctxs[p].as_ref()).unwrap_or(&root_ctx);
+        let s = style::compute_in_container(dom, &cascade, id, parent, root_font, (width, height), Some(parent_cq));
         if dom.tag(id) == Some("html") { root_font = s.font_size; }
+        let eff_w = s.width.resolve(parent_cq.width as i32).unwrap_or(parent_cq.width as i32).max(0) as f32;
+        let eff_h = s.height.resolve(parent_cq.height as i32).unwrap_or(parent_cq.height as i32).max(0) as f32;
+        let is_container = s.container_type != container_queries::ContainerType::Normal || !s.container_names.is_empty();
+        if is_container || (eff_w - parent_cq.width).abs() > 0.5 || (eff_h - parent_cq.height).abs() > 0.5 {
+            let mut next_cq = container_queries::ContainerContext::new(s.container_type, eff_w, eff_h)
+                .with_font_sizes(s.font_size as f32, root_font as f32)
+                .with_parent(parent_cq.clone());
+            if !s.container_names.is_empty() {
+                next_cq.names = s.container_names.clone();
+            }
+            cq_ctxs[id] = Some(alloc::rc::Rc::new(next_cq));
+        } else {
+            cq_ctxs[id] = Some(parent_cq.clone());
+        }
         out[id] = Some(s);
     }
     // display:none hides the subtree; carry it down so layout can skip quickly.
@@ -188,10 +219,16 @@ pub fn styles_at(dom: &Dom, extra_css: &[&str], width: i32, height: i32, now_ms:
     (out, cascade.animating.get())
 }
 
-/// `<style>` contents with their `media` attribute.
-fn page_styles(dom: &Dom) -> Vec<(alloc::string::String, Option<alloc::string::String>)> {
+/// `<style>` contents with their `media` attribute and optional shadow scope.
+fn page_styles(dom: &Dom) -> Vec<(alloc::string::String, Option<alloc::string::String>, Option<dom::NodeId>)> {
     dom.descendants(Dom::ROOT).into_iter().filter(|&i| dom.tag(i) == Some("style"))
-        .map(|i| (dom.text_content(i), dom.attr(i, "media").map(alloc::string::String::from))).collect()
+        .map(|i| {
+            let scope = match dom.style_scope(i) {
+                Dom::ROOT => None,
+                r => Some(r),
+            };
+            (dom.text_content(i), dom.attr(i, "media").map(alloc::string::String::from), scope)
+        }).collect()
 }
 
 /// The `@font-face` rules of a style sheet's text (for the caller to fetch the fonts).
@@ -199,7 +236,7 @@ pub fn font_faces(css_text: &str, width: i32) -> Vec<css::FontFace> { css::parse
 
 /// The `@font-face` rules in the page's own `<style>` elements.
 pub fn page_font_faces(dom: &Dom, width: i32) -> Vec<css::FontFace> {
-    page_styles(dom).into_iter().flat_map(|(t, _)| font_faces(&t, width)).collect()
+    page_styles(dom).into_iter().flat_map(|(t, _, _)| font_faces(&t, width)).collect()
 }
 
 /// `<link rel=stylesheet href=...>` addresses, in document order, for the caller to fetch.

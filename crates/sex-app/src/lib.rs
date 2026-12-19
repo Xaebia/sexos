@@ -3228,7 +3228,9 @@ pub mod net {
             if !url.secure { return Err(Error::Keychain); }
             let mut ex = Self::start(window, req, cookie, max)?;
             let head = find(&ex.out, b"\r\n\r\n").map(|n| n + 4).ok_or(Error::Address)?;
-            if head > w::SECRET_SEND_MAX { ex.cancel(window); return Err(Error::Address); }
+            let body_has_secret = find(&ex.out[head..], b"{{secret ").is_some() || find(&ex.out[head..], b"{{secret%20").is_some();
+            let secret_len = if body_has_secret { ex.out.len() } else { head };
+            if secret_len > w::SECRET_SEND_MAX { ex.cancel(window); return Err(Error::Address); }
             ex.secret = Some((alloc::string::String::from(name), false));
             Ok(ex)
         }
@@ -3342,17 +3344,20 @@ pub mod net {
                     _ => return Err(Error::Secure),
                 },
                 Setup::Send { at: 0 } if self.secret.is_some() => {
-                    // The head goes whole, with the key filled in by the network service.
+                    // The head (or full small request when body carries `{{secret ...}}`) goes whole,
+                    // with the key filled in by the network service.
                     let head = find(&self.out, b"\r\n\r\n").map_or(self.out.len(), |n| n + 4);
+                    let body_has_secret = find(&self.out[head..], b"{{secret ").is_some() || find(&self.out[head..], b"{{secret%20").is_some();
+                    let send_len = if body_has_secret { self.out.len() } else { head };
                     if let Some((name, authorized)) = self.secret.as_mut() {
                         if !*authorized {
                             crate::keychain::authorize(flow.0, name).map_err(|_| Error::Keychain)?;
                             *authorized = true;
                         }
                     }
-                    region()?[..head].copy_from_slice(&self.out[..head]);
-                    match call_on(window, flow, w::SEND_SECRET, head as u64)? {
-                        (w::OK, _) => self.setup = Setup::Send { at: head },
+                    region()?[..send_len].copy_from_slice(&self.out[..send_len]);
+                    match call_on(window, flow, w::SEND_SECRET, send_len as u64)? {
+                        (w::OK, _) => self.setup = Setup::Send { at: send_len },
                         (w::WAIT, _) => moved = false,
                         (w::DENIED, _) => return Err(Error::Keychain),
                         r => { ok(r)?; return Err(Error::Failed); }
@@ -3614,12 +3619,21 @@ pub mod net {
         Ok(())
     }
 
+    pub use sex_fetch::Request;
+
     /// Sends one HTTP/1.1 request (any method, headers, body) and reads the reply,
     /// undoing chunked framing and gzip/deflate. `cookie` is the jar's `Cookie` value
     /// for this address. Redirects are the caller's to follow (each hop may set
     /// cookies). Bodies larger than `max` after decoding fail.
     pub fn request(window: &mut Window, req: &sex_fetch::Request, cookie: Option<&str>, max: usize) -> Result<Response, Error> {
         let mut ex = Exchange::start(window, req, cookie, max)?;
+        wait(window, &mut ex)?;
+        ex.finish()
+    }
+
+    /// As [`request`], filling `{{secret NAME ...}}` from Leeloo Keychain on the wire.
+    pub fn request_secret(window: &mut Window, req: &sex_fetch::Request, cookie: Option<&str>, max: usize, name: &str) -> Result<Response, Error> {
+        let mut ex = Exchange::start_secret(window, req, cookie, max, name)?;
         wait(window, &mut ex)?;
         ex.finish()
     }
