@@ -15,8 +15,10 @@ wait = 8
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 
 [[step]]
-grep = '\[settings\.load\] generation=\d+'
-within = 10
+# [settings.load] lands in the hw boot log, not the session log (x17 run v519).
+send = "hw settings.load"
+wait = 6
+expect = ['\[settings\.load\] generation=\d+ failed=0']
 
 [[step]]
 shot = "pr-1549-settings.png"
