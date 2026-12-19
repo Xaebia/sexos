@@ -26,6 +26,7 @@ use sex_app::{files, Window};
 use sex_extensions::{clean_path, dnr, package, Manifest, Pattern, RunAt};
 use sex_js::{Document, Script};
 use sex_shields::{Engine, Kind, Request, Verdict};
+use sex_web::mv3_extensions::{is_privileged_url, HostPermission};
 
 /// Where an extension's own files are served from.
 pub const SCHEME: &str = "kaleidoscope-extension://";
@@ -245,18 +246,23 @@ impl Ext {
         alloc::format!("(function(){{const chrome={};const browser=chrome;\n{}\n}})();", self.api(key, "content"), source)
     }
 
-    /// Registered content scripts for a page at `url`: (css files, js files, run_at).
-    fn registered_for(&self, url: &str, in_frame: bool) -> Vec<(Vec<String>, Vec<String>, RunAt)> {
+    /// Registered content scripts for a page at `url`: (css files, js files, run_at, main_world).
+    fn registered_for(&self, url: &str, in_frame: bool) -> Vec<(Vec<String>, Vec<String>, RunAt, bool)> {
         let strings = |v: &Value| -> Vec<String> { v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default() };
         let mut out = Vec::new();
         for r in &self.registered {
             let matches = strings(&r["matches"]);
             let exclude = strings(&r["excludeMatches"]);
             if in_frame && r["allFrames"].as_bool() != Some(true) { continue; }
-            if !matches.iter().filter_map(|p| Pattern::parse(p)).any(|p| p.matches(url)) || exclude.iter().filter_map(|p| Pattern::parse(p)).any(|p| p.matches(url)) { continue; }
+            let mv3_allowed = matches.iter().any(|p| HostPermission::parse(p).is_ok_and(|hp| hp.matches_url(url)));
+            if !(mv3_allowed || matches.iter().filter_map(|p| Pattern::parse(p)).any(|p| p.matches(url)))
+                || exclude.iter().filter_map(|p| Pattern::parse(p)).any(|p| p.matches(url)) {
+                continue;
+            }
             let run_at = match r["runAt"].as_str() { Some("document_start") => RunAt::Start, Some("document_end") => RunAt::End, _ => RunAt::Idle };
+            let main_world = r["world"].as_str().is_some_and(|w| w.eq_ignore_ascii_case("MAIN"));
             let clean = |v: Vec<String>| v.iter().filter_map(|p| clean_path(p)).collect::<Vec<_>>();
-            out.push((clean(strings(&r["css"])), clean(strings(&r["js"])), run_at));
+            out.push((clean(strings(&r["css"])), clean(strings(&r["js"])), run_at, main_world));
         }
         out
     }
@@ -317,17 +323,22 @@ impl Extensions {
             }
             return (css, early, late);
         }
-        if !url.starts_with("http") { return (css, early, late); }
+        if !url.starts_with("http") || is_privileged_url(url) { return (css, early, late); }
         let key = self.key.clone();
         let worlds: Vec<u8> = self.list.iter().map(|e| self.world_of(&e.id)).collect();
-        for (e, world) in self.list.iter_mut().zip(worlds).filter(|(e, _)| e.enabled) {
-            let mut wanted: Vec<(Vec<String>, Vec<String>, RunAt)> = e.manifest.content_scripts.iter().filter(|c| c.applies(url, in_frame)).map(|c| (c.css.clone(), c.js.clone(), c.run_at)).collect();
+        for (e, isolated_world) in self.list.iter_mut().zip(worlds).filter(|(e, _)| e.enabled) {
+            let mut wanted: Vec<(Vec<String>, Vec<String>, RunAt, bool)> = e.manifest.content_scripts.iter()
+                .filter(|c| c.applies(url, in_frame))
+                .map(|c| (c.css.clone(), c.js.clone(), c.run_at, false))
+                .collect();
             wanted.extend(e.registered_for(url, in_frame));
-            for (sheets, scripts, run_at) in wanted {
+            for (sheets, scripts, run_at, main_world) in wanted {
+                let target_world = if main_world { 0 } else { isolated_world };
                 for p in sheets { if let Some(t) = e.file(window, &p) { css.push(t); } }
                 for p in scripts {
                     let Some(t) = e.file(window, &p) else { continue };
-                    let s = PageScript { source: e.wrap(&key, &t), name: alloc::format!("kaleidoscope-extension://{}/{}", e.id, p), module: false, node: None, external: false, world };
+                    let source = if main_world { t } else { e.wrap(&key, &t) };
+                    let s = PageScript { source, name: alloc::format!("kaleidoscope-extension://{}/{}", e.id, p), module: false, node: None, external: false, world: target_world };
                     if run_at == RunAt::Start { early.push(s) } else { late.push(s) }
                 }
             }
@@ -683,8 +694,18 @@ impl Browser {
         match t {
             "send" | "tabsend" => {
                 let to = if t == "send" { Realm::Background(id.clone()) } else { self.page_realm(&id) };
+                if t == "tabsend" && is_privileged_url(&self.url) {
+                    self.ext_deliver(&from, &json!({ "k": "reply", "n": n, "e": "Cannot message privileged tab." }));
+                    return;
+                }
+                let can_see_tab = self.extensions.list[ei].manifest.can_query_tab(&self.url);
+                let tab_val = if can_see_tab {
+                    serde_json::from_str::<Value>(&self.ext_tab()).unwrap_or(Value::Null)
+                } else {
+                    json!({ "id": 1, "index": 0, "windowId": 1, "active": true, "highlighted": true, "incognito": false, "status": "complete" })
+                };
                 let sender = match &from {
-                    Realm::Page(..) => json!({ "id": id, "url": self.url, "origin": super::origin_of(&self.url), "frameId": 0, "tab": serde_json::from_str::<Value>(&self.ext_tab()).unwrap_or(Value::Null) }),
+                    Realm::Page(..) => json!({ "id": id, "url": self.url, "origin": super::origin_of(&self.url), "frameId": 0, "tab": tab_val }),
                     Realm::Background(_) => json!({ "id": id, "url": alloc::format!("{}{}/_generated_background_page.html", SCHEME, id) }),
                 };
                 let e = json!({ "k": "msg", "id": id, "n": n, "m": m["m"], "to": from.tag(), "sender": sender });
@@ -705,8 +726,13 @@ impl Browser {
                 if from != bg { self.ext_deliver(&bg, &e); }
             }
             "exec" | "css" => {
-                // Explicit executeScript requests arrive after page load. They
-                // must obey the same exact-origin choice as content scripts.
+                // Explicit executeScript / insertCSS must obey manifest scripting + host permissions
+                // and must never touch privileged browser pages or user-disabled origins.
+                if is_privileged_url(&self.url) || !self.extensions.list[ei].manifest.can_execute_script(&self.url) {
+                    web_record!("[web.extension.permission_denied] id={} op={} url={}", id, t, self.url);
+                    self.ext_answer(&from, n, Value::Null);
+                    return;
+                }
                 if t == "exec" && !self.site_scripts.enabled(&self.url) {
                     web_record!("[web.extension.script.blocked] id={} origin={}", id, super::origin_of(&self.url).unwrap_or_default());
                     self.ext_answer(&from, n, Value::Null);
@@ -738,6 +764,11 @@ impl Browser {
                 self.ext_answer(&from, n, Value::Null);
             }
             "register" => {
+                if !self.extensions.list[ei].manifest.can_register_content_scripts() {
+                    web_record!("[web.extension.permission_denied] id={} op=register", id);
+                    self.ext_answer(&from, n, Value::Null);
+                    return;
+                }
                 let e = &mut self.extensions.list[ei];
                 for s in m["scripts"].as_array().into_iter().flatten() {
                     let sid = s["id"].clone();
@@ -752,6 +783,11 @@ impl Browser {
                 self.ext_answer(&from, n, Value::Null);
             }
             "unregister" => {
+                if !self.extensions.list[ei].manifest.can_register_content_scripts() {
+                    web_record!("[web.extension.permission_denied] id={} op=unregister", id);
+                    self.ext_answer(&from, n, Value::Null);
+                    return;
+                }
                 let e = &mut self.extensions.list[ei];
                 match m["ids"].as_array() { Some(ids) => e.registered.retain(|r| !ids.contains(&r["id"])), None => e.registered.clear() }
                 e.save_state(&mut self.window);
@@ -763,6 +799,11 @@ impl Browser {
                 self.ext_answer(&from, n, Value::Array(list));
             }
             "rulesets" => {
+                if !self.extensions.list[ei].manifest.can_use_dnr() {
+                    web_record!("[web.extension.permission_denied] id={} op=rulesets", id);
+                    self.ext_answer(&from, n, json!([]));
+                    return;
+                }
                 let e = &mut self.extensions.list[ei];
                 if m.get("enable").is_some() || m.get("disable").is_some() {
                     let mut on = e.rulesets_enabled();
@@ -777,6 +818,11 @@ impl Browser {
                 self.ext_answer(&from, n, json!(on));
             }
             "rules" => {
+                if !self.extensions.list[ei].manifest.can_use_dnr() {
+                    web_record!("[web.extension.permission_denied] id={} op=rules", id);
+                    self.ext_answer(&from, n, Value::Array(Vec::new()));
+                    return;
+                }
                 let e = &mut self.extensions.list[ei];
                 let dynamic = m["which"].as_str() != Some("session");
                 if m.get("add").is_some() || m.get("remove").is_some() {
@@ -794,7 +840,11 @@ impl Browser {
             }
             "open" | "reload-tab" => {
                 let url = if t == "open" { String::from(m["url"].as_str().unwrap_or("")) } else { self.url.clone() };
-                if !url.is_empty() { self.doc.get().navigate = Some(url); }
+                if !url.is_empty() && (t == "reload-tab" || Manifest::allows_extension_open(&id, &url)) {
+                    self.ext_navigate = Some(url);
+                } else if !url.is_empty() {
+                    web_record!("[web.extension.open_blocked] id={} url={}", id, url);
+                }
             }
             "reload" => { self.extensions.backgrounds.retain(|b| b.id != id); self.start_background(&id); }
             _ => {}

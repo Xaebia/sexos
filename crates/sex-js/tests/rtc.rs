@@ -89,8 +89,10 @@ fn two_peer_connections_in_one_page() {
         "bad candidate TypeError",
         "datachannel chat connecting",
     ];
-    // Negotiation was under way when addTrack's check ran: no event then.
-    assert!(!got.iter().any(|g| g == "negotiationneeded"), "{got:#?}");
+    // Negotiation was under way when addTrack's check ran: no event before createDataChannel.
+    // Creating an unnegotiated DataChannel after reaching `stable` legitimately fires it.
+    let dc_pos = got.iter().position(|g| g == "datachannel chat connecting").expect("datachannel");
+    assert!(!got[..dc_pos].iter().any(|g| g == "negotiationneeded"), "{got:#?}");
     for w in want { assert!(got.iter().any(|g| g == w), "missing {w:?} in {got:#?}"); }
     // The remote element shows the remote track's source.
     let media: Vec<String> = s.page_mut().media.drain(..).map(|(_, v, a)| format!("{v}={a}")).collect();

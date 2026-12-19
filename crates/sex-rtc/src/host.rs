@@ -8,7 +8,7 @@
 //! gives camera pictures and microphone sound to `send_picture` / `send_sound`, and
 //! decodes and shows what `poll_frame` hands out.
 use crate::peer::{Config, Encoding, Error, Event, Peer, Received, SdpType, Server};
-use crate::{g711, vp8, Codec, Kind};
+use crate::{g711, opus, sctp, vp8, Codec, Kind};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -187,6 +187,43 @@ impl Rtc {
                     Ok(String::from("{}"))
                 }
                 "candidate" => p.add_ice_candidate(now, a(2)).map(|_| String::from("{}")),
+                "createdc" => {
+                    let ordered = a(3) != "0";
+                    let max_retransmits = a(4).parse::<u16>().ok();
+                    let max_packet_life_time = a(5).parse::<u16>().ok();
+                    let protocol = String::from(a(6));
+                    let negotiated = a(7) == "1";
+                    let id = a(8).parse::<u16>().ok();
+                    p.create_data_channel(sctp::ChannelConfig {
+                        label: String::from(a(2)),
+                        ordered,
+                        max_retransmits,
+                        max_packet_life_time,
+                        protocol,
+                        negotiated,
+                        id,
+                    })
+                    .map(|(dc_id, stream_id)| format!("{{\"dc\":{dc_id},\"id\":{stream_id}}}"))
+                }
+                "dcsend" => {
+                    let dc_id = a(2).parse::<u32>().unwrap_or(0);
+                    let binary = a(3) == "bin";
+                    let bytes = if binary {
+                        match hex_decode(a(4)) {
+                            Some(b) => b,
+                            None => return Some(fail(Error { name: "TypeError", message: String::from("bad binary payload") })),
+                        }
+                    } else {
+                        a(4).as_bytes().to_vec()
+                    };
+                    p.send_data_channel(now, dc_id, binary, &bytes).map(|_| String::from("{}"))
+                }
+                "dcclose" => {
+                    if let Ok(dc_id) = a(2).parse::<u32>() {
+                        p.close_data_channel(dc_id);
+                    }
+                    Ok(String::from("{}"))
+                }
                 "close" => { p.close(now); Ok(String::from("{}")) }
                 "restart" => Ok(String::from("{}")),
                 "desc" => {
@@ -223,6 +260,22 @@ impl Rtc {
                     Event::Ice(s) => format!("rtc\t{}\tice\t{s}", e.id),
                     Event::Connection(s) => format!("rtc\t{}\tconnection\t{s}", e.id),
                     Event::Unmute(t) => format!("rtc\t{}\tunmute\t{t}", e.id),
+                    Event::DataChannelOpen { dc_id, stream_id } => format!("rtc\t{}\tdc-open\t{dc_id}\t{stream_id}", e.id),
+                    Event::DataChannelRemote { dc_id, stream_id, label, protocol, ordered, max_retransmits, max_packet_life_time } => {
+                        format!(
+                            "rtc\t{}\tdc-new\t{dc_id}\t{stream_id}\t{}\t{}\t{}\t{}\t{}",
+                            e.id,
+                            ordered as u8,
+                            max_retransmits.map_or(String::new(), |v| format!("{v}")),
+                            max_packet_life_time.map_or(String::new(), |v| format!("{v}")),
+                            hex_encode(label.as_bytes()),
+                            hex_encode(protocol.as_bytes()),
+                        )
+                    }
+                    Event::DataChannelMessage { dc_id, binary, data } => {
+                        format!("rtc\t{}\tdc-msg\t{dc_id}\t{}\t{}", e.id, binary as u8, hex_encode(&data))
+                    }
+                    Event::DataChannelClose { dc_id } => format!("rtc\t{}\tdc-close\t{dc_id}", e.id),
                 };
                 self.events.push((e.owner, text));
             }
@@ -255,6 +308,12 @@ impl Rtc {
     pub fn receive(&mut self, id: u32, local: SocketAddr, from: SocketAddr, data: &[u8]) {
         let now = self.now;
         if let Some(p) = self.peer(id) { p.receive(now, local, from, data); }
+    }
+
+    pub fn receive_stream(&mut self, id: u32, server: usize, bytes: &[u8]) {
+        let now = self.now;
+        if let Some(p) = self.peer(id) { p.receive_stream(now, server, bytes); }
+        self.collect();
     }
 
     pub fn handle_timeout(&mut self) {
@@ -314,6 +373,10 @@ impl Rtc {
         let now = self.now;
         let mut down = Vec::new();
         g711::downsample(frames, &mut down);
+        let mono_48k: Vec<i16> = frames
+            .iter()
+            .map(|&[l, r]| ((l as i32 + r as i32) / 2) as i16)
+            .collect();
         for e in self.peers.iter_mut() {
             let p = &mut e.peer;
             if !p.media_ready() { continue; }
@@ -321,6 +384,22 @@ impl Rtc {
                 let t = &mut p.transceivers[ti];
                 if t.kind != Kind::Audio || !t.sending() || t.source.as_deref() != Some(source) { continue; }
                 let Some(codec) = t.send_codec().map(|c| c.codec) else { continue };
+                if codec == Codec::Opus {
+                    t.opus_buf.extend_from_slice(&mono_48k);
+                    let n = t.opus_buf.len();
+                    if n > 48_000 { t.opus_buf.drain(..n - 48_000); }
+                    while p.transceivers[ti].opus_buf.len() >= opus::FRAME_SAMPLES {
+                        let t = &mut p.transceivers[ti];
+                        let frame_vec: Vec<i16> = t.opus_buf.drain(..opus::FRAME_SAMPLES).collect();
+                        let frame: [i16; opus::FRAME_SAMPLES] = frame_vec.try_into().unwrap();
+                        let enc = t.opus_encoder.get_or_insert_with(opus::Encoder::new);
+                        let pkt = enc.encode_20ms(&frame);
+                        let ts = t.audio_ts;
+                        t.audio_ts = ts.wrapping_add(opus::FRAME_SAMPLES as u32);
+                        p.send_frame(now, ti, &pkt, true, ts);
+                    }
+                    continue;
+                }
                 if !matches!(codec, Codec::Pcmu | Codec::Pcma) { continue; }
                 t.audio_buf.extend_from_slice(&down);
                 // Keep at most a second waiting.
@@ -374,7 +453,8 @@ pub fn stats(id: u32, p: &Peer, now: u64) -> String {
     let mut v: Vec<String> = Vec::new();
     let tid = format!("T{id}");
     let sel = p.selected();
-    v.push(format!("{{\"type\":\"peer-connection\",\"id\":\"P{id}\",\"timestamp\":{ts},\"dataChannelsOpened\":0,\"dataChannelsClosed\":0}}"));
+    let (dc_open, dc_closed) = p.sctp.as_ref().map_or((0, 0), |s| (s.opened_count, s.closed_count));
+    v.push(format!("{{\"type\":\"peer-connection\",\"id\":\"P{id}\",\"timestamp\":{ts},\"dataChannelsOpened\":{dc_open},\"dataChannelsClosed\":{dc_closed}}}"));
     let pair = sel.map(|(l, r)| {
         let rtt = p.rtt_ms.map_or(String::new(), |r| format!(",\"currentRoundTripTime\":{}", r as f64 / 1000.0));
         format!("{{\"type\":\"candidate-pair\",\"id\":\"CP{id}\",\"timestamp\":{ts},\"transportId\":\"{tid}\",\"localCandidateId\":\"L{id}\",\"remoteCandidateId\":\"R{id}\",\"state\":\"succeeded\",\"nominated\":true,\"bytesSent\":{},\"bytesReceived\":{},\"packetsSent\":{},\"packetsReceived\":{},\"availableOutgoingBitrate\":{}{rtt}}}",
@@ -416,4 +496,35 @@ pub fn stats(id: u32, p: &Peer, now: u64) -> String {
         }
     }
     format!("[{}]", v.join(","))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xF) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) { return None; }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let b = s.as_bytes();
+    for i in (0..b.len()).step_by(2) {
+        let hi = hex_nibble(b[i])?;
+        let lo = hex_nibble(b[i + 1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_nibble(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
 }

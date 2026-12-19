@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! HTTP/1.1 for SexOS programs, without any I/O: addresses, requests, reply heads,
 //! body framing (Content-Length, chunked, until close), content decoding (gzip,
-//! deflate) and a cookie jar. `sex_app::net::request` moves the bytes; this crate
-//! decides what they mean, so all of it is tested on the host.
+//! deflate, brotli, zstd) and a cookie jar. `sex_app::net::request` moves the bytes;
+//! this crate decides what they mean, so all of it is tested on the host.
 //!
 //! What a hostile server can do here is bounded: heads are capped at [`HEAD_MAX`],
 //! decoded bodies at the caller's limit, and cookies by count and size.
@@ -41,7 +41,7 @@ pub enum Error {
     TooLarge,
     /// The body ended before its framing said it would.
     Truncated,
-    /// A content encoding we did not ask for (brotli, zstd).
+    /// A content encoding we do not support.
     Encoding,
     /// The compressed body is damaged.
     Corrupt,
@@ -129,6 +129,33 @@ fn strip_prefix_ci<'a>(s: &'a str, p: &str) -> Option<&'a str> {
     (s.len() >= p.len() && s.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes())).then(|| &s[p.len()..])
 }
 
+fn percent_decode_utf8(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| String::from(s))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// One request. Headers the request names replace the defaults of the same name.
 #[derive(Clone, Copy, Debug)]
 pub struct Request<'a> {
@@ -170,7 +197,7 @@ pub fn encode(req: &Request, url: &Url, cookie: Option<&str>) -> Result<Vec<u8>,
     if !named("accept") { put("Accept: */*\r\n"); }
     if let Some(r) = req.referrer.filter(|r| value_ok(r)) { put("Referer: "); put(r); put("\r\n"); }
     if !named("accept-language") { put("Accept-Language: en-US,en;q=0.8\r\n"); }
-    put("Accept-Encoding: gzip, deflate\r\n");
+    put("Accept-Encoding: gzip, deflate, br, zstd\r\n");
     for (k, v) in req.headers {
         if !token(k) || !value_ok(v) { return Err(Error::Header); }
         // The browser's own Origin goes through; a page's Origin or Host never does.
@@ -204,6 +231,72 @@ impl Head {
     pub fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a { self.headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()) }
     pub fn content_type(&self) -> &str { self.get("content-type").unwrap_or("") }
     pub fn is_redirect(&self) -> bool { matches!(self.status, 301 | 302 | 303 | 307 | 308) && self.get("location").is_some() }
+
+    /// Whether `Content-Disposition` explicitly marks this reply as a file attachment.
+    pub fn is_attachment(&self) -> bool {
+        self.all("content-disposition").any(|d| {
+            d.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("attachment")
+        })
+    }
+
+    /// Extracts a raw filename hint from `Content-Disposition` (`filename*=` preferred over `filename=`).
+    /// Callers MUST still sanitize the returned basename before writing to disk.
+    pub fn content_disposition_filename(&self) -> Option<String> {
+        let mut plain: Option<String> = None;
+        for disp in self.all("content-disposition") {
+            for part in disp.split(';').map(str::trim) {
+                let Some((k, v)) = part.split_once('=') else { continue };
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("filename*") {
+                    let encoded = if let Some((_, rest)) = val.split_once("''") {
+                        rest
+                    } else {
+                        val
+                    };
+                    let decoded = percent_decode_utf8(encoded);
+                    if !decoded.is_empty() {
+                        return Some(decoded);
+                    }
+                } else if key.eq_ignore_ascii_case("filename") && plain.is_none() {
+                    let unquoted = val.trim_matches('"').replace("\\\"", "\"");
+                    if !unquoted.is_empty() {
+                        plain = Some(unquoted);
+                    }
+                }
+            }
+        }
+        plain
+    }
+
+    /// Strong validator suitable for HTTP `If-Range` (`ETag` without weak `W/` prefix, else `Last-Modified`).
+    pub fn if_range_validator(&self) -> Option<&str> {
+        if let Some(etag) = self.get("etag").map(str::trim) {
+            if !etag.is_empty() && !etag.starts_with("W/") && !etag.starts_with("w/") {
+                return Some(etag);
+            }
+        }
+        self.get("last-modified").map(str::trim).filter(|v| !v.is_empty())
+    }
+
+    /// Parses `Content-Range: bytes <start>-<end>/<total|*>`.
+    pub fn content_range_bounds(&self) -> Option<(u64, u64, Option<u64>)> {
+        let raw = self.get("content-range")?.trim();
+        let rest = strip_prefix_ci(raw, "bytes ")?;
+        let (span, total_str) = rest.trim().split_once('/')?;
+        let (start_str, end_str) = span.split_once('-')?;
+        let start = start_str.trim().parse::<u64>().ok()?;
+        let end = end_str.trim().parse::<u64>().ok()?;
+        if end < start { return None; }
+        let total = if total_str.trim() == "*" {
+            None
+        } else {
+            let t = total_str.trim().parse::<u64>().ok()?;
+            if t <= end { return None; }
+            Some(t)
+        };
+        Some((start, end, total))
+    }
     fn chunked(&self) -> bool { self.all("transfer-encoding").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked"))) }
     /// How the body is delimited, for a reply to a request with `method`.
     pub fn framing(&self, method: &str) -> Result<Framing, Error> {
@@ -406,12 +499,19 @@ fn inflate(encoding: &str, data: &[u8], max: usize) -> Result<Vec<u8>, Error> {
         "deflate" => decompress("deflate", data, max).or_else(|err| {
             if err == Error::TooLarge { Err(err) } else { decompress("deflate-raw", data, max) }
         }),
+        "br" | "brotli" => decompress("br", data, max),
+        "zstd" | "x-zstd" => decompress("zstd", data, max),
         _ => Err(Error::Encoding),
     }
 }
 
 /// Decode an explicitly selected compression format with a caller-supplied byte ceiling.
 pub fn decompress(format: &str, data: &[u8], max: usize) -> Result<Vec<u8>, Error> {
+    match format {
+        "br" | "brotli" => return decode_brotli(data, max),
+        "zstd" | "x-zstd" => return decode_zstd(data, max),
+        _ => {}
+    }
     use zune_inflate::{errors::DecodeErrorStatus, DeflateDecoder, DeflateOptions};
     let options = DeflateOptions::default().set_confirm_checksum(true).set_limit(max)
         .set_size_hint(data.len().saturating_mul(4).min(max));
@@ -426,6 +526,106 @@ pub fn decompress(format: &str, data: &[u8], max: usize) -> Result<Vec<u8>, Erro
         DecodeErrorStatus::OutputLimitExceeded(..) => Error::TooLarge,
         _ => Error::Corrupt,
     })
+}
+
+struct VecSlice<T>(Vec<T>);
+impl<T: Default> Default for VecSlice<T> {
+    fn default() -> Self { Self(Vec::new()) }
+}
+impl<T> brotli_decompressor::SliceWrapper<T> for VecSlice<T> {
+    fn slice(&self) -> &[T] { &self.0 }
+}
+impl<T> brotli_decompressor::SliceWrapperMut<T> for VecSlice<T> {
+    fn slice_mut(&mut self) -> &mut [T] { &mut self.0 }
+}
+
+struct VecAlloc<T>(core::marker::PhantomData<T>);
+impl<T> Default for VecAlloc<T> {
+    fn default() -> Self { Self(core::marker::PhantomData) }
+}
+impl<T: Clone + Default> brotli_decompressor::Allocator<T> for VecAlloc<T> {
+    type AllocatedMemory = VecSlice<T>;
+    fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
+        VecSlice(alloc::vec![T::default(); len])
+    }
+    fn free_cell(&mut self, _data: Self::AllocatedMemory) {}
+}
+
+pub(crate) fn decode_brotli(data: &[u8], max: usize) -> Result<Vec<u8>, Error> {
+    use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState};
+    let mut state = BrotliState::new(
+        VecAlloc::<u8>::default(),
+        VecAlloc::<u32>::default(),
+        VecAlloc::<brotli_decompressor::HuffmanCode>::default(),
+    );
+    let mut out = Vec::new();
+    let mut scratch = [0u8; 16 * 1024];
+    let mut avail_in = data.len();
+    let mut in_off = 0usize;
+    let mut total_out = 0usize;
+    loop {
+        let mut avail_out = scratch.len();
+        let mut out_off = 0usize;
+        let res = BrotliDecompressStream(
+            &mut avail_in,
+            &mut in_off,
+            data,
+            &mut avail_out,
+            &mut out_off,
+            &mut scratch,
+            &mut total_out,
+            &mut state,
+        );
+        if out_off > 0 {
+            if out.len().saturating_add(out_off) > max {
+                return Err(Error::TooLarge);
+            }
+            out.extend_from_slice(&scratch[..out_off]);
+        }
+        match res {
+            BrotliResult::ResultSuccess => return Ok(out),
+            BrotliResult::NeedsMoreOutput => continue,
+            BrotliResult::NeedsMoreInput | BrotliResult::ResultFailure => return Err(Error::Corrupt),
+        }
+    }
+}
+
+fn decode_zstd(data: &[u8], max: usize) -> Result<Vec<u8>, Error> {
+    use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
+    let mut dec = FrameDecoder::new();
+    let mut cursor = data;
+    dec.init(&mut cursor).map_err(|_| Error::Corrupt)?;
+    if let Some(content_size) = dec.content_size().checked_sub(0) {
+        // Note: FrameDecoder::content_size() returns 0 when unknown or empty, or declared bytes.
+        // Only reject immediately if declared non-zero size exceeds max; actual decoded bytes
+        // are always bounded below.
+        if content_size > max as u64 {
+            return Err(Error::TooLarge);
+        }
+    }
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    while !dec.is_finished() {
+        dec.decode_blocks(&mut cursor, BlockDecodingStrategy::UptoBytes(16 * 1024))
+            .map_err(|_| Error::Corrupt)?;
+        while dec.can_collect() > 0 {
+            let n = ruzstd::io::Read::read(&mut dec, &mut buf).map_err(|_| Error::Corrupt)?;
+            if n == 0 {
+                break;
+            }
+            if out.len().saturating_add(n) > max {
+                return Err(Error::TooLarge);
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        if dec.is_finished() {
+            break;
+        }
+        if cursor.is_empty() && dec.can_collect() == 0 {
+            return Err(Error::Corrupt);
+        }
+    }
+    Ok(out)
 }
 
 /// `base` joined with a relative reference, the way a `Location` header or a link is

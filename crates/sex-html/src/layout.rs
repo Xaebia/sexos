@@ -94,6 +94,8 @@ pub struct Page {
     pub transforms: Vec<[f32; 6]>,
     /// Each item's transform (an index into `transforms`, 0 for none); empty when none.
     pub item_transform: Vec<u16>,
+    /// Computed ARIA / semantic accessibility tree for assistive technology and automation.
+    pub a11y: crate::a11y_tree::A11yTree,
 }
 
 impl Page {
@@ -211,7 +213,8 @@ pub fn layout_in(dom: &Dom, styles: &[Option<Style>], width: i32, viewport_heigh
     let cached_host = CachingHost::new(host);
     let html = dom.find("html");
     let mut l = Layout { dom, styles, host: &cached_host, items: Vec::new(), affines: Vec::new(), links: Vec::new(), anchors: Vec::new(), intrinsic: alloc::vec![None; dom.nodes.len()], link_stack: Vec::new(), boxes: Vec::new(),
-        abs: Vec::new(), positioned: Vec::new(), force_height: None, def_h: (viewport_height > 0).then_some(viewport_height), root: html, viewport: (width, viewport_height), floats: Vec::new(), float_base: 0 };
+        abs: Vec::new(), positioned: Vec::new(), force_height: None, def_h: (viewport_height > 0).then_some(viewport_height), root: html, viewport: (width, viewport_height), floats: Vec::new(), float_base: 0,
+        shadows: crate::shadow_dom::ShadowDom::from_dom(dom), slot_cache: alloc::collections::BTreeMap::new() };
     let body = dom.find("body");
     let mut height = 0;
     if let Some(html) = html {
@@ -279,7 +282,8 @@ pub fn layout_in(dom: &Dom, styles: &[Option<Style>], width: i32, viewport_heigh
         let limit = boxes.get(parent as usize).copied().flatten().map_or(height, |b| b[1] + b[3]);
         [y, h, top, limit.max(y + h)]
     }).collect();
-    Page { width, height, background: background | 0xFF00_0000, title, items: l.items, links: l.links, anchors: l.anchors, boxes, layers, clips, item_clips, stickies, item_sticky, transforms, item_transform }
+    let a11y = crate::a11y_tree::A11yTree::build_from_nodes(dom, Some(styles));
+    Page { width, height, background: background | 0xFF00_0000, title, items: l.items, links: l.links, anchors: l.anchors, boxes, layers, clips, item_clips, stickies, item_sticky, transforms, item_transform, a11y }
 }
 
 /// Parses, styles and lays out a whole page.
@@ -302,6 +306,11 @@ const REPLACED: &[&str] = &["img", "svg", "canvas", "video", "audio", "iframe", 
 fn line_index(line: i32, n: usize) -> usize {
     let n = n as i32;
     (if line > 0 { line - 1 } else { n + 1 + line }).clamp(0, n) as usize
+}
+
+#[inline]
+fn round_f32(v: f32) -> i32 {
+    if v >= 0.0 { (v + 0.5) as i32 } else { (v - 0.5) as i32 }
 }
 
 struct BlockResult { height: i32, margin_top: i32, margin_bottom: i32, first_baseline: Option<i32>, width: i32 }
@@ -334,6 +343,8 @@ struct Layout<'a> {
     /// block formatting context being laid out.
     floats: Vec<FloatBox>,
     float_base: usize,
+    shadows: crate::shadow_dom::ShadowDom,
+    slot_cache: alloc::collections::BTreeMap<NodeId, crate::shadow_dom::SlotAssignment>,
 }
 
 #[derive(Clone, Copy)]
@@ -797,8 +808,8 @@ impl<'a> Layout<'a> {
         let (content_h, first_baseline) = match s.display {
             Display::Table => self.table(n, cx, cy, content_w),
             Display::TableRow => self.row(n, cx, cy, content_w),
-            Display::Flex if !s.flex_column => self.flex_row(n, cx, cy, content_w),
-            Display::Grid => self.grid(n, cx, cy, content_w),
+            Display::Flex => self.flex(n, cx, cy, content_w, own_h),
+            Display::Grid => self.grid(n, cx, cy, content_w, own_h),
             _ => self.flow(n, cx, cy, content_w),
         };
         let content_h = if bfc { self.floats[self.float_base..].iter().map(|f| f.y + f.h - cy).fold(content_h, i32::max) } else { content_h };
@@ -983,15 +994,41 @@ impl<'a> Layout<'a> {
         (y - cy + after, first_baseline)
     }
 
-    /// Children with `display: contents` unwrapped.
-    fn flat_children(&self, n: NodeId) -> Vec<NodeId> {
-        let mut out = Vec::new();
-        for &c in &self.dom.nodes[n].children {
-            if matches!(self.dom.nodes[c].kind, Kind::Element { .. }) && self.display(c) == Display::Contents && self.dom.nodes[c].children.iter().any(|&g| self.is_block(g)) {
-                out.extend(self.flat_children(c));
+    /// Children with Shadow DOM (`<sx-shadow>` / `<slot>`) and `display: contents` resolved.
+    fn flat_children(&mut self, n: NodeId) -> Vec<NodeId> {
+        let raw: Vec<NodeId> = if let Some(sr) = self.shadows.internal_shadow_root(n).cloned() {
+            alloc::vec![sr.root_node]
+        } else if self.dom.tag(n) == Some("slot") {
+            if let Some(sr) = self.shadows.shadow_root_of_node(self.dom, n).cloned() {
+                let dom = self.dom;
+                let shadows = &self.shadows;
+                let assign = self.slot_cache.entry(sr.host)
+                    .or_insert_with(|| shadows.compute_slot_assignment(dom, sr.host).unwrap_or_default());
+                let assigned = assign.assigned_nodes(n);
+                if !assigned.is_empty() {
+                    assigned.to_vec()
+                } else {
+                    self.dom.nodes[n].children.clone()
+                }
             } else {
-                out.push(c);
+                self.dom.nodes[n].children.clone()
             }
+        } else {
+            self.dom.nodes[n].children.clone()
+        };
+        let mut out = Vec::new();
+        for c in raw {
+            let is_elem = matches!(self.dom.nodes[c].kind, Kind::Element { .. });
+            if is_elem && self.display(c) == Display::Contents {
+                let has_inner = !self.dom.nodes[c].children.is_empty() || self.dom.tag(c) == Some("slot");
+                if matches!(self.dom.tag(c), Some("sx-shadow" | "slot"))
+                    || (has_inner && self.dom.nodes[c].children.iter().any(|&g| self.is_block(g)))
+                {
+                    out.extend(self.flat_children(c));
+                    continue;
+                }
+            }
+            out.push(c);
         }
         out
     }
@@ -1591,98 +1628,203 @@ impl<'a> Layout<'a> {
         (h, first)
     }
 
-    fn flex_row(&mut self, n: NodeId, cx: i32, cy: i32, cw: i32) -> (i32, Option<i32>) {
+    fn flex(&mut self, n: NodeId, cx: i32, cy: i32, cw: i32, own_h: Option<i32>) -> (i32, Option<i32>) {
+        use crate::flexbox_layout::{
+            compute_flexbox_layout, Edges, FlexBasis, FlexContainerStyle, FlexDirection, FlexItem,
+            FlexWrap, JustifyContent,
+        };
         let s = self.style(n).unwrap();
-        let gap = s.gap;
-        // Each child becomes a flex item; loose text becomes an anonymous one.
-        let mut items: Vec<(NodeId, i32, i32, i32)> = Vec::new(); // node, base width (margin box), grow, min
+        let direction = match (s.flex_column, s.flex_reverse) {
+            (false, false) => FlexDirection::Row,
+            (false, true) => FlexDirection::RowReverse,
+            (true, false) => FlexDirection::Column,
+            (true, true) => FlexDirection::ColumnReverse,
+        };
+        let wrap = match (s.flex_wrap, s.flex_wrap_reverse) {
+            (false, _) => FlexWrap::NoWrap,
+            (true, false) => FlexWrap::Wrap,
+            (true, true) => FlexWrap::WrapReverse,
+        };
+        let justify_content = match s.justify {
+            Justify::Start => JustifyContent::FlexStart,
+            Justify::End => JustifyContent::FlexEnd,
+            Justify::Center => JustifyContent::Center,
+            Justify::SpaceBetween => JustifyContent::SpaceBetween,
+            Justify::SpaceAround => JustifyContent::SpaceAround,
+            Justify::SpaceEvenly => JustifyContent::SpaceEvenly,
+        };
+        let container_style = FlexContainerStyle {
+            direction,
+            wrap,
+            justify_content,
+            align_items: s.align_items,
+            align_content: s.align_content,
+            row_gap: s.row_gap.max(0) as f32,
+            column_gap: s.gap.max(0) as f32,
+            padding: Edges::zero(),
+            width: Some(cw.max(0) as f32),
+            height: own_h.map(|h| h.max(0) as f32),
+        };
+
+        let mut children: Vec<NodeId> = Vec::new();
         for c in self.flat_children(n) {
             match &self.dom.nodes[c].kind {
                 Kind::Text(t) if t.trim().is_empty() => continue,
                 Kind::Element { .. } if self.display(c) == Display::None => continue,
                 Kind::Element { .. } if self.out_of_flow(c) => { self.abs.push((c, cx, cy)); continue; }
-                _ => {}
+                _ => children.push(c),
             }
-            let (min, max) = self.intrinsic(c);
-            let (grow, base) = match self.style(c).filter(|_| matches!(self.dom.nodes[c].kind, Kind::Element { .. })) {
-                Some(cs) => {
-                    let (m, bp, _) = sum_h(cs, cw);
+        }
+        if children.is_empty() {
+            return (0, None);
+        }
+
+        let to_flex_basis = |l: Len, bp: i32, box_sizing_border: bool| -> FlexBasis {
+            match l {
+                Len::Auto => FlexBasis::Auto,
+                Len::Px(p) => FlexBasis::Px((if box_sizing_border { p.max(bp) } else { p + bp }).max(0) as f32),
+                Len::Pct(p) => FlexBasis::Percent(p as f32 / 100.0),
+                Len::Mix(px, pct) => FlexBasis::Px((px + (cw as i64 * pct as i64 / 10000) as i32 + if box_sizing_border { 0 } else { bp }).max(0) as f32),
+            }
+        };
+
+        let mut flex_items: Vec<FlexItem> = Vec::with_capacity(children.len());
+        let mut child_hbp: Vec<i32> = Vec::with_capacity(children.len());
+        for (idx, &c) in children.iter().enumerate() {
+            let (min_w, max_w) = self.intrinsic(c);
+            let mut item = FlexItem::new(idx as u64);
+            if matches!(self.dom.nodes[c].kind, Kind::Element { .. }) {
+                let cs = self.style(c).unwrap();
+                let (hm, hbp, _) = sum_h(cs, cw);
+                let vbp = cs.border[TOP] + cs.border[BOTTOM] + cs.padding[TOP].or_zero(cw) + cs.padding[BOTTOM].or_zero(cw);
+                let mt = cs.margin[TOP].or_zero(cw).max(0) as f32;
+                let mr = cs.margin[RIGHT].or_zero(cw).max(0) as f32;
+                let mb = cs.margin[BOTTOM].or_zero(cw).max(0) as f32;
+                let ml = cs.margin[LEFT].or_zero(cw).max(0) as f32;
+                child_hbp.push(hbp);
+                item.order = cs.flex_order;
+                item.flex_grow = (cs.flex_grow.max(0) as f32) / 100.0;
+                item.flex_shrink = (cs.flex_shrink.max(0) as f32) / 100.0;
+                item.margin = Edges::new(mt, mr, mb, ml);
+                item.align_self = cs.align_self;
+
+                if direction.is_row() {
                     let size = if cs.flex_basis != Len::Auto { cs.flex_basis } else { cs.width };
-                    let basis = size.resolve(cw).map(|w| if cs.box_sizing_border { w.max(bp) + m } else { w + bp + m });
-                    let mut base = basis.unwrap_or(max);
-                    if let Some(mw) = cs.min_width.resolve(cw) { base = base.max(if cs.box_sizing_border { mw + m } else { mw + bp + m }); }
-                    (cs.flex_grow, base)
-                }
-                None => (0, max),
-            };
-            items.push((c, base, grow, min));
-        }
-        // Lines: wrap when allowed, otherwise one line.
-        let mut lines: Vec<Vec<(NodeId, i32, i32, i32)>> = Vec::new();
-        let mut line = Vec::new();
-        let mut used = 0;
-        for it in items {
-            if s.flex_wrap && !line.is_empty() && used + gap + it.1 > cw { lines.push(core::mem::take(&mut line)); used = 0; }
-            used += if line.is_empty() { it.1 } else { gap + it.1 };
-            line.push(it);
-        }
-        if !line.is_empty() { lines.push(line); }
-        let mut y = cy;
-        let mut first = None;
-        for mut line in lines {
-            let count = line.len() as i32;
-            let total: i32 = line.iter().map(|i| i.1).sum::<i32>() + gap * (count - 1).max(0);
-            let mut free = cw - total;
-            if free < 0 {
-                // Shrink towards min-content, proportionally to base size.
-                let shrinkable: i32 = line.iter().map(|i| (i.1 - i.3).max(0)).sum();
-                if shrinkable > 0 {
-                    let cut = (-free).min(shrinkable);
-                    for it in &mut line { let room = (it.1 - it.3).max(0); it.1 -= (cut as i64 * room as i64 / shrinkable as i64) as i32; }
-                }
-                free = 0;
-            }
-            let grow_total: i32 = line.iter().map(|i| i.2).sum();
-            if grow_total > 0 && free > 0 {
-                for it in &mut line { it.1 += (free as i64 * it.2 as i64 / grow_total as i64) as i32; }
-                free = 0;
-            }
-            let (mut x, between) = match s.justify {
-                Justify::Start => (cx, gap),
-                Justify::End => (cx + free, gap),
-                Justify::Center => (cx + free / 2, gap),
-                Justify::SpaceBetween => (cx, gap + if count > 1 { free / (count - 1) } else { 0 }),
-                Justify::SpaceAround => (cx + free / (2 * count.max(1)), gap + free / count.max(1)),
-                Justify::SpaceEvenly => (cx + free / (count + 1), gap + free / (count + 1)),
-            };
-            let mut line_h = 0;
-            let mut placed = Vec::new();
-            for (c, w, _, _) in line {
-                let start_items = self.items.len();
-                let start_links = self.links.len();
-                let h = if matches!(self.dom.nodes[c].kind, Kind::Text(_)) {
-                    self.inline_context(n, &[c], x, y, w).map_or(0, |(h, b)| { if first.is_none() { first = b; } h })
+                    item.flex_basis = to_flex_basis(size, hbp, cs.box_sizing_border);
+                    let probe_w = match item.flex_basis {
+                        FlexBasis::Px(px) => px as i32,
+                        FlexBasis::Percent(pct) => ((cw as f32 * pct / 100.0) as i32).max(0),
+                        FlexBasis::Auto | FlexBasis::Content => (max_w - hm).max(0).min(cw.max(0)),
+                    };
+                    let (probe_h, probe_base) = self.measure_element_block(c, probe_w, Some((probe_w - hbp).max(0)));
+                    item.intrinsic_min_content = (min_w - hm).max(0) as f32;
+                    item.intrinsic_max_content = (max_w - hm).max(0) as f32;
+                    let probe_h_opt = cs.height.resolve(own_h.unwrap_or(0))
+                        .map(|h| (if cs.box_sizing_border { h } else { h + vbp }).max(0) as f32);
+                    item.intrinsic_cross = probe_h_opt.unwrap_or(probe_h as f32);
+                    item.baseline = probe_base.map(|b| b as f32);
+                    item.min_main = cs.min_width.resolve(cw).map(|w| (if cs.box_sizing_border { w } else { w + hbp }).max(0) as f32);
+                    item.max_main = cs.max_width.resolve(cw).map(|w| (if cs.box_sizing_border { w } else { w + hbp }).max(0) as f32);
+                    item.min_cross = cs.min_height.resolve(own_h.unwrap_or(0)).map(|h| (if cs.box_sizing_border { h } else { h + vbp }).max(0) as f32).or(probe_h_opt);
+                    item.max_cross = probe_h_opt;
                 } else {
-                    let cs = self.style(c).unwrap();
-                    let (m, _, _) = sum_h(cs, cw);
-                    let mt = cs.margin[TOP].or_zero(cw);
-                    let r = self.block(c, x, y + mt, w, Some(w - m));
-                    if first.is_none() { first = r.first_baseline; }
-                    r.height + mt + r.margin_bottom
-                };
-                line_h = line_h.max(h);
-                placed.push((h, start_items..self.items.len(), start_links..self.links.len()));
-                x += w + between;
-            }
-            if s.align_center {
-                for (h, si, sl) in placed {
-                    let dy = (line_h - h) / 2;
-                    if dy > 0 { for it in &mut self.items[si] { it.offset(0, dy); } for l in &mut self.links[sl] { l.y += dy; } }
+                    let def_cross_w = cs.width.resolve(cw)
+                        .map(|w| (if cs.box_sizing_border { w } else { w + hbp }).max(0));
+                    let cross_w = def_cross_w
+                        .unwrap_or((max_w - hm).min((cw - hm).max(0)))
+                        .max(0);
+                    let (probe_h, probe_base) = self.measure_element_block(c, cross_w, Some((cross_w - hbp).max(0)));
+                    item.flex_basis = if cs.flex_basis != Len::Auto {
+                        match cs.flex_basis {
+                            Len::Px(p) => FlexBasis::Px((if cs.box_sizing_border { p.max(vbp) } else { p + vbp }).max(0) as f32),
+                            Len::Pct(p) => FlexBasis::Percent(p as f32 / 100.0),
+                            _ => FlexBasis::Auto,
+                        }
+                    } else if let Some(h) = cs.height.resolve(own_h.unwrap_or(0)) {
+                        FlexBasis::Px((if cs.box_sizing_border { h.max(vbp) } else { h + vbp }).max(0) as f32)
+                    } else {
+                        FlexBasis::Auto
+                    };
+                    item.intrinsic_min_content = probe_h.max(0) as f32;
+                    item.intrinsic_max_content = probe_h.max(0) as f32;
+                    item.intrinsic_cross = cross_w as f32;
+                    item.baseline = probe_base.map(|b| b as f32);
+                    item.min_main = cs.min_height.resolve(own_h.unwrap_or(0)).map(|h| (if cs.box_sizing_border { h } else { h + vbp }).max(0) as f32);
+                    item.min_cross = cs.min_width.resolve(cw).map(|w| (if cs.box_sizing_border { w } else { w + hbp }).max(0) as f32).or(def_cross_w.map(|w| w as f32));
+                    item.max_cross = cs.max_width.resolve(cw).map(|w| (if cs.box_sizing_border { w } else { w + hbp }).max(0) as f32).or(def_cross_w.map(|w| w as f32));
+                }
+            } else {
+                child_hbp.push(0);
+                let text_w = max_w.max(0).min(cw.max(0));
+                let text_h = self.measure_inline_text(n, c, text_w);
+                if direction.is_row() {
+                    item.intrinsic_min_content = min_w.max(0) as f32;
+                    item.intrinsic_max_content = max_w.max(0) as f32;
+                    item.intrinsic_cross = text_h.max(0) as f32;
+                } else {
+                    item.intrinsic_min_content = text_h.max(0) as f32;
+                    item.intrinsic_max_content = text_h.max(0) as f32;
+                    item.intrinsic_cross = text_w as f32;
                 }
             }
-            y += line_h + if s.flex_wrap { gap } else { 0 };
+            flex_items.push(item);
         }
-        (y - cy, first)
+
+        let result = compute_flexbox_layout(&container_style, &flex_items);
+        let mut first = None;
+        for laid in &result.items {
+            let idx = laid.source_index;
+            let c = children[idx];
+            let ix = cx + (laid.rect.x as i32);
+            let iy = cy + (laid.rect.y as i32);
+            let iw = ((laid.rect.x + laid.rect.width) as i32 - (laid.rect.x as i32)).max(0);
+            let ih = ((laid.rect.y + laid.rect.height) as i32 - (laid.rect.y as i32)).max(0);
+            if matches!(self.dom.nodes[c].kind, Kind::Text(_)) {
+                if let Some((_, b)) = self.inline_context(n, &[c], ix, iy, iw.max(1)) {
+                    if first.is_none() { first = b; }
+                }
+            } else {
+                let cs = self.style(c).unwrap();
+                let hbp = child_hbp[idx];
+                if cs.height == Len::Auto && ih > 0 {
+                    let eff_align = cs.align_self.resolve(s.align_items);
+                    if eff_align == crate::flexbox_layout::AlignItems::Stretch || !direction.is_row() {
+                        self.force_height = Some(ih);
+                    }
+                }
+                let r = self.block(c, ix, iy, iw, Some((iw - hbp).max(0)));
+                self.force_height = None;
+                if first.is_none() { first = r.first_baseline; }
+            }
+        }
+        (round_f32(result.container_height).max(0), first)
+    }
+
+    /// Probes an element's border-box height and relative first baseline without leaving items in `Layout`.
+    fn measure_element_block(&mut self, c: NodeId, w: i32, content_w: Option<i32>) -> (i32, Option<i32>) {
+        let marks = (self.items.len(), self.links.len(), self.boxes.len(), self.anchors.len(), self.abs.len(), self.positioned.len(), self.floats.len());
+        let r = self.block(c, 0, 0, w.max(0), content_w);
+        self.items.truncate(marks.0);
+        self.links.truncate(marks.1);
+        self.boxes.truncate(marks.2);
+        self.anchors.truncate(marks.3);
+        self.abs.truncate(marks.4);
+        self.positioned.truncate(marks.5);
+        self.floats.truncate(marks.6);
+        (r.height.max(0), r.first_baseline)
+    }
+
+    fn measure_inline_text(&mut self, container: NodeId, text_node: NodeId, w: i32) -> i32 {
+        let marks = (self.items.len(), self.links.len(), self.boxes.len(), self.anchors.len(), self.abs.len(), self.positioned.len(), self.floats.len());
+        let h = self.inline_context(container, &[text_node], 0, 0, w.max(1)).map_or(0, |(h, _)| h);
+        self.items.truncate(marks.0);
+        self.links.truncate(marks.1);
+        self.boxes.truncate(marks.2);
+        self.anchors.truncate(marks.3);
+        self.abs.truncate(marks.4);
+        self.positioned.truncate(marks.5);
+        self.floats.truncate(marks.6);
+        h.max(0)
     }
 
     /// Column widths of a grid `cw` wide holding `count` items.
@@ -1759,8 +1901,9 @@ impl<'a> Layout<'a> {
         w
     }
 
-    /// `display: grid`: items placed in rows over the column tracks.
-    fn grid(&mut self, n: NodeId, cx: i32, cy: i32, cw: i32) -> (i32, Option<i32>) {
+    /// `display: grid`: full W3C CSS Grid placement & track sizing via `crate::grid::layout_grid`,
+    /// with named template areas delegated to `grid_by_areas`.
+    fn grid(&mut self, n: NodeId, cx: i32, cy: i32, cw: i32, own_h: Option<i32>) -> (i32, Option<i32>) {
         let s = self.style(n).unwrap();
         let mut items: Vec<(NodeId, style::GridPlace)> = Vec::new();
         let mut areas: Vec<Option<[usize; 4]>> = Vec::new();
@@ -1771,7 +1914,6 @@ impl<'a> Layout<'a> {
                 Kind::Element { .. } if self.out_of_flow(c) => { self.abs.push((c, cx, cy)); continue; }
                 Kind::Element { .. } => {
                     let cs = self.style(c).unwrap();
-                    // An item in a named area takes that area's columns.
                     let area = cs.grid_area.as_ref().and_then(|name| s.grid_areas.iter().find(|(n, _)| n == name)).map(|(_, a)| *a);
                     areas.push(area);
                     items.push((c, match area {
@@ -1782,55 +1924,121 @@ impl<'a> Layout<'a> {
                 _ => { areas.push(None); items.push((c, style::GridPlace::default())); }
             }
         }
-        let cols = self.grid_tracks(s, cw, &items);
-        if !s.grid_areas.is_empty() && !cols.is_empty() { return self.grid_by_areas(n, cx, cy, cw, &cols, &items, &areas); }
-        let n_cols = cols.len();
-        let mut xs = Vec::with_capacity(n_cols + 1);
-        let mut x = cx;
-        for w in &cols { xs.push(x); x += w + s.gap; }
-        xs.push(x);
-        // Row-major placement: (node, column, span) per row.
-        let mut rows: Vec<Vec<(NodeId, usize, usize)>> = alloc::vec![Vec::new()];
-        let mut col = 0;
-        for (c, g) in items {
-            let (start, span) = match (g.start, g.end) {
-                (0, 0) => (None, g.span.max(1) as usize),
-                (a, 0) => (Some(line_index(a, n_cols)), g.span.max(1) as usize),
-                (0, b) => { let e = line_index(b, n_cols); let sp = g.span.max(1) as usize; (Some(e.saturating_sub(sp)), sp) }
-                (a, b) => { let (a, b) = (line_index(a, n_cols), line_index(b, n_cols)); (Some(a.min(b)), a.max(b).saturating_sub(a.min(b)).max(1)) }
-            };
-            let span = span.min(n_cols);
-            let start = start.map(|s| s.min(n_cols - span));
-            let at = match start {
-                Some(s0) => { if s0 < col { rows.push(Vec::new()); } s0 }
-                None => { if col + span > n_cols { rows.push(Vec::new()); 0 } else { col } }
-            };
-            rows.last_mut().unwrap().push((c, at, span));
-            col = at + span;
-            if col >= n_cols { rows.push(Vec::new()); col = 0; }
+        if items.is_empty() { return (0, None); }
+        if !s.grid_areas.is_empty() {
+            let cols = self.grid_tracks(s, cw, &items);
+            if !cols.is_empty() { return self.grid_by_areas(n, cx, cy, cw, &cols, &items, &areas); }
         }
-        let mut y = cy;
-        let mut first = None;
-        let mut any = false;
-        for row in rows.into_iter().filter(|r| !r.is_empty()) {
-            if any { y += s.row_gap; }
-            any = true;
-            let marks = (self.items.len(), self.links.len(), self.boxes.len(), self.anchors.len(), self.abs.len(), self.positioned.len(), self.floats.len());
-            let heights = self.grid_row(n, &row, &xs, y, cw, None, &mut first);
-            let row_h = heights.iter().copied().max().unwrap_or(0);
-            // Items stretch to the row (or centre in it with align-items: center): lay the
-            // row out again when one came up short.
-            let short = heights.iter().any(|h| *h < row_h) && (s.align_center || row.iter().zip(&heights).any(|((c, _, _), h)| *h < row_h
-                && matches!(self.dom.nodes[*c].kind, Kind::Element { .. })
-                && self.style(*c).is_some_and(|cs| (cs.background >> 24 != 0 || cs.border.iter().any(|b| *b > 0)) && cs.height == Len::Auto)));
-            if short {
-                self.items.truncate(marks.0); self.links.truncate(marks.1); self.boxes.truncate(marks.2); self.anchors.truncate(marks.3);
-                self.abs.truncate(marks.4); self.positioned.truncate(marks.5); self.floats.truncate(marks.6);
-                self.grid_row(n, &row, &xs, y, cw, Some((&heights, row_h)), &mut first);
+
+        let to_track = |t: style::Track, basis: i32| -> crate::grid::TrackSize {
+            let to_len = |l: Len| -> crate::grid::TrackSize {
+                match l {
+                    Len::Auto => crate::grid::TrackSize::Auto,
+                    Len::Px(p) => crate::grid::TrackSize::Px(p.max(0) as f32),
+                    Len::Pct(p) => crate::grid::TrackSize::Pct(p as f32 / 100.0),
+                    Len::Mix(px, p) => crate::grid::TrackSize::Px((px + (basis as i64 * p as i64 / 10000) as i32).max(0) as f32),
+                }
+            };
+            match t {
+                style::Track::Len(l) => to_len(l),
+                style::Track::Fr(f) => crate::grid::TrackSize::Fr((f.max(0) as f32) / 100.0),
+                style::Track::Auto => crate::grid::TrackSize::Auto,
+                style::Track::MinMax(min_l, fr) => {
+                    let min_t = to_len(min_l);
+                    let max_t = if fr > 0 { crate::grid::TrackSize::Fr(fr as f32 / 100.0) } else { crate::grid::TrackSize::Auto };
+                    crate::grid::TrackSize::minmax(min_t, max_t)
+                }
             }
-            y += row_h;
+        };
+        let to_place = |g: style::GridPlace| -> crate::grid::GridPlacement {
+            use crate::grid::{GridLine, GridPlacement};
+            let line = |v: i32| if v == 0 { GridLine::Auto } else { GridLine::Line(v) };
+            let end = if g.end != 0 { GridLine::Line(g.end) } else if g.span > 1 { GridLine::Span(g.span as usize) } else { GridLine::Auto };
+            GridPlacement { start: line(g.start), end }
+        };
+
+        let mut col_tracks: Vec<crate::grid::TrackSize> = s.grid_columns.iter().map(|&t| to_track(t, cw)).collect();
+        if let Some((t, fit)) = s.grid_auto {
+            let min = match t { style::Track::Len(l) | style::Track::MinMax(l, _) => l.resolve(cw).unwrap_or(0), _ => 0 }.max(1);
+            let fixed: i32 = s.grid_columns.iter().map(|t| match t { style::Track::Len(l) | style::Track::MinMax(l, _) => l.or_zero(cw) + s.gap, _ => s.gap }).sum();
+            let mut n_auto = ((cw - fixed + s.gap) / (min + s.gap)).clamp(1, 1000) as usize;
+            if fit { n_auto = n_auto.min(items.len().saturating_sub(col_tracks.len()).max(1)); }
+            let ts = to_track(t, cw);
+            for _ in 0..n_auto { col_tracks.push(ts.clone()); }
         }
-        (y - cy, first)
+        if col_tracks.is_empty() {
+            col_tracks.push(crate::grid::TrackSize::Fr(1.0));
+        }
+        let row_tracks: Vec<crate::grid::TrackSize> = s.grid_rows.iter().map(|&t| to_track(t, own_h.unwrap_or(0))).collect();
+        let gcontainer = crate::grid::GridContainer::new(col_tracks, row_tracks)
+            .with_gaps(s.gap as f32, s.row_gap as f32)
+            .with_auto_flow(s.grid_auto_flow)
+            .with_auto_columns(to_track(s.grid_auto_columns, cw))
+            .with_auto_rows(to_track(s.grid_auto_rows, own_h.unwrap_or(0)));
+
+        let mut gitems: Vec<crate::grid::GridItem> = Vec::with_capacity(items.len());
+        for (idx, &(c, gcol)) in items.iter().enumerate() {
+            let (min_w, max_w) = self.intrinsic(c);
+            let grow = if matches!(self.dom.nodes[c].kind, Kind::Element { .. }) {
+                self.style(c).unwrap().grid_row
+            } else {
+                style::GridPlace::default()
+            };
+            gitems.push(
+                crate::grid::GridItem::new(idx)
+                    .with_col(to_place(gcol))
+                    .with_row(to_place(grow))
+                    .with_intrinsic(min_w.max(0) as f32, max_w.max(0) as f32, 0.0, 0.0),
+            );
+        }
+        // Pass 1: resolve column tracks so we can measure each item's row height at its exact column width.
+        let pass1 = crate::grid::layout_grid(&gcontainer, &gitems, cw.max(0) as f32, own_h.map(|h| h.max(0) as f32));
+        for (gi, placed) in gitems.iter_mut().zip(&pass1.items) {
+            let c = items[placed.id].0;
+            let pw = round_f32(placed.width).max(0);
+            let h = if matches!(self.dom.nodes[c].kind, Kind::Text(_)) {
+                self.measure_inline_text(n, c, pw)
+            } else {
+                let cs = self.style(c).unwrap();
+                let (m, _, _) = sum_h(cs, cw);
+                let (mt, mb) = (cs.margin[TOP].or_zero(cw), cs.margin[BOTTOM].or_zero(cw));
+                let (bh, _) = self.measure_element_block(c, pw, Some((pw - m).max(0)));
+                bh + mt + mb
+            };
+            gi.min_height = h.max(0) as f32;
+            gi.max_height = h.max(0) as f32;
+        }
+        // Pass 2: finalize track positions and emit each child ONCE into its resolved grid cell.
+        let glayout = crate::grid::layout_grid(&gcontainer, &gitems, cw.max(0) as f32, own_h.map(|h| h.max(0) as f32));
+        let mut first = None;
+        for placed in &glayout.items {
+            let c = items[placed.id].0;
+            let ix = cx + (placed.x as i32);
+            let iy = cy + (placed.y as i32);
+            let iw = ((placed.x + placed.width) as i32 - (placed.x as i32)).max(0);
+            let ih = ((placed.y + placed.height) as i32 - (placed.y as i32)).max(0);
+            if matches!(self.dom.nodes[c].kind, Kind::Text(_)) {
+                if let Some((_, b)) = self.inline_context(n, &[c], ix, iy, iw.max(1)) {
+                    if first.is_none() { first = b; }
+                }
+            } else {
+                let cs = self.style(c).unwrap();
+                let (m, _, _) = sum_h(cs, cw);
+                let (mt, mb) = (cs.margin[TOP].or_zero(cw), cs.margin[BOTTOM].or_zero(cw));
+                let center_y = if s.align_center && ih > (gitems[placed.id].max_height as i32) {
+                    (ih - (gitems[placed.id].max_height as i32)) / 2
+                } else {
+                    if !s.align_center && cs.height == Len::Auto && ih > mt + mb {
+                        self.force_height = Some((ih - mt - mb).max(0));
+                    }
+                    0
+                };
+                let r = self.block(c, ix, iy + mt + center_y, iw, Some((iw - m).max(0)));
+                self.force_height = None;
+                if first.is_none() { first = r.first_baseline; }
+            }
+        }
+        (round_f32(glayout.total_height).max(0), first)
     }
 
     /// A grid with `grid-template-areas`: items that name an area go to its cells (and
@@ -1846,7 +2054,7 @@ impl<'a> Layout<'a> {
         xs.push(x);
         // Cells that belong to a named area are not for the unnamed items.
         let mut taken: Vec<Vec<bool>> = Vec::new();
-        let mut claim = |taken: &mut Vec<Vec<bool>>, r0: usize, c0: usize, rows: usize, span: usize| {
+        let claim = |taken: &mut Vec<Vec<bool>>, r0: usize, c0: usize, rows: usize, span: usize| {
             while taken.len() < r0 + rows { taken.push(alloc::vec![false; n_cols]); }
             for row in &mut taken[r0..r0 + rows] { for cell in &mut row[c0..c0 + span] { *cell = true; } }
         };

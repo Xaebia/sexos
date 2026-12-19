@@ -1163,6 +1163,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hmac 0.13.0",
  "keepass",
+ "leeloo-keychain",
  "rust-argon2",
  "sha1 0.11.0",
  "sha2 0.11.1",
@@ -6595,9 +6596,15 @@ dependencies = [
 name = "leeloo-keychain"
 version = "0.1.0"
 dependencies = [
+ "aes 0.9.4",
+ "argon2",
  "base64 0.23.1",
+ "cbc",
+ "chacha20 0.10.2",
  "chacha20poly1305",
  "hmac 0.12.1",
+ "miniz_oxide 0.8.9",
+ "salsa20",
  "sha2 0.10.9",
 ]
 
@@ -9655,9 +9662,14 @@ dependencies = [
 name = "settings"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "chacha20poly1305",
+ "hmac 0.12.1",
+ "leeloo-accounts",
  "leeloo-keychain",
  "leeloo-trousseau",
  "leeloo-wink",
+ "serde_json",
  "sex-app",
  "sex-config",
  "sex-fetch",
@@ -9667,6 +9679,7 @@ dependencies = [
  "sex-pdx",
  "sex-shape",
  "sex-theme",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -10008,7 +10021,10 @@ name = "sex-fetch"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "brotli-decompressor 5.0.3",
  "psl",
+ "ruzstd",
+ "wuff",
  "zune-inflate",
 ]
 
@@ -13280,6 +13296,7 @@ name = "valentine"
 version = "0.1.0"
 dependencies = [
  "sex-app",
+ "sex-html",
  "sex-mail",
  "sex-pdx",
  "weft",
@@ -14183,6 +14200,7 @@ dependencies = [
  "sex-extensions",
  "sex-fetch",
  "sex-gl",
+ "sex-http",
  "sex-ice",
  "sex-image",
  "sex-js",
@@ -14190,10 +14208,13 @@ dependencies = [
  "sex-pdx",
  "sex-rtc",
  "sex-shields",
+ "sex-std",
+ "sex-tls",
  "sex-uvc",
  "sex-web",
  "sex-webaudio",
  "sex-youtube",
+ "silkbar-model",
 ]
 
 [[package]]

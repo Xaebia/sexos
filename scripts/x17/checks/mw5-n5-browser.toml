@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# MW5 Lane N5: Kaleidoscope + WebKit JSC/PAL, downloads, session restore, autofill & extensions.
+name = "mw5-n5-browser"
+about = "Kaleidoscope daily-use smoke on x17: JSC/engine probe, page loads, downloads, session & crashes"
+proof = "P3"
+
+[[step]]
+send = "run kaleidoscope --jsc-smoke"
+wait = 12
+expect = ['\[web\.jsc\.smoke\] status=(pass|skipped)']
+forbid = ['\[web\.jsc\.smoke\] status=fail', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run kaleidoscope --selftest --selftest-exit"
+wait = 25
+expect = ['\[web\.selftest\.summary\] passed=\d+ failed=0']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'failed=[1-9]']
+
+[[step]]
+send = "run kaleidoscope https://example.com/"
+wait = 15
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']
+
+[[step]]
+shot = "mw5-n5-example.png"
+
+[[step]]
+send = "run kaleidoscope https://en.wikipedia.org/wiki/Main_Page"
+wait = 20
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']
+
+[[step]]
+shot = "mw5-n5-wikipedia.png"
+
+[[step]]
+send = "run kaleidoscope about:engine"
+wait = 12
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+shot = "mw5-n5-engine.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']
