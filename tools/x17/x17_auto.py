@@ -16,6 +16,8 @@ Every 20 s:
      A soak request {"run": RUN, "version": V, "soak": true, "count": 10} runs
      tools/x17/update_soak.py: that build signed as V..V+count-1, installed one after
      another, then `update rollback` (megawave 6 P14 proof); report in soak-V.json.
+     A models request {"models": true} writes every *.gguf in ~/Projects/Sex/models to the
+     x17's /models/ the same way (for Zebra's GPU checks).
 Only numbers and booleans are read from a request; nothing in it is run as a command.
 
 Updates: the helper runs from ~/Projects/Sex/sexwork/x17-auto/x17_auto.py. Every 10 minutes it
@@ -37,6 +39,7 @@ BRIDGE_PIN = '482910'  # the pairing PIN the x17's Tether app already knows (And
 STATUS = AUTO / 'status.json'
 RELEASE = AUTO / 'x17_release.py'  # merged master's copy, see update_from_master
 SOAK = AUTO / 'update_soak.py'  # the same, for soak requests
+MODELS = SEX / 'models'  # GGUF files copied to the x17's /models/ by a models request
 KIT_ARTIFACT = 'x17-selfbuild-kit'
 # artifact file (inside its work folders) -> path on the x17 (Self-build thread, 12-18)
 KIT_FILES = {
@@ -188,12 +191,32 @@ def handle_kit(req: Path, name: str, run: int):
     log(f'{name}: exit {rc}')
 
 
+def handle_models(req: Path, name: str):
+    write_status(state='models', request=name)
+    log(f'{name}: models')
+    rc = 0
+    with open(DONE / f'{name}.log', 'w') as out:
+        end = time.time() + 900
+        while time.time() < end and not bridge_connected():
+            ensure_bridge(); time.sleep(10)
+        for local in sorted(MODELS.glob('*.gguf')):
+            ok, reply = bridge_write(local, f'/models/{local.name}')
+            out.write(f'[models] /models/{local.name} {local.stat().st_size} bytes: {"ok" if ok else reply}\n'); out.flush()
+            rc = rc or (0 if ok else 1)
+        out.write(f'[auto] exit {rc}\n')
+    req.rename(DONE / req.name)
+    write_status(state='idle', last=name, last_rc=rc)
+    log(f'{name}: exit {rc}')
+
+
 def handle(req: Path):
     name = req.stem
     try:
         d = json.loads(req.read_text())
         if d.get('kit') is True:
             return handle_kit(req, name, int(d['run']))
+        if d.get('models') is True:
+            return handle_models(req, name)
         run, version = int(d['run']), int(d['version'])
         soak = int(d['count']) if d.get('soak') is True else 0
         nvidia, no_programs = bool(d.get('nvidia', False)), bool(d.get('no_programs', False))
