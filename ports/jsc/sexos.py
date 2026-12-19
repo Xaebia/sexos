@@ -48,7 +48,7 @@ def main():
          "#if OS(SEXOS)\n    UNUSED_PARAM(usage); UNUSED_PARAM(address); UNUSED_PARAM(writable); UNUSED_PARAM(executable);\n"
          "    UNUSED_PARAM(jitCageEnabled); UNUSED_PARAM(numGuardPagesToAddOnEachEnd);\n"
          "    void* sexosAligned = nullptr;\n    if (posix_memalign(&sexosAligned, alignment, bytes))\n        return nullptr;\n"
-         "    memset(sexosAligned, 0, bytes);\n    return sexosAligned;\n#endif\n"
+         "    WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN\n    memset(sexosAligned, 0, bytes);\n    WTF_ALLOW_UNSAFE_BUFFER_USAGE_END\n    return sexosAligned;\n#endif\n"
          "    // Add the alignment so we can ensure enough mapped memory to get an aligned start.\n",
          "void* sexosAligned")
     # 2. The structure heap is 64 MiB instead of 4 GiB of address space.
