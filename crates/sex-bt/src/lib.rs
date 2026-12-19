@@ -21,16 +21,20 @@
 //!   and AVRCP records).
 //! - `avdtp`: A2DP stream setup as source (initiator and acceptor).
 //! - `sbc`: the SBC encoder (A2DP's mandatory codec), frame header and CRC.
-//! - `a2dp`: SBC frames in RTP media packets.
+//! - `aac`: A2DP MPEG-2,4 AAC-LC capability negotiation, RFC 3016 LATM-in-RTP framing,
+//!   ADTS header helper, and caller-supplied frame encoder interface.
+//! - `a2dp`: SBC/AAC frames in RTP media packets plus jitter-tolerant soak ring.
 //! - `avrcp`: AVRCP over AVCTP: headset buttons (we are target) and absolute volume
 //!   (we are controller).
 //! - `rfcomm`: RFCOMM multiplexer sessions and channels (credit-based flow control).
 //! - `hfp`: Hands-Free Profile, Audio Gateway side: the headset's AT commands.
+//! - `msbc`: HFP 1.7/1.8 wideband speech (mSBC) encoder, decoder, H2 framing, and PLC.
 //! - `host`: all of the above composed into one packet-in/packet-out host stack.
 #![no_std]
 extern crate alloc;
 
 pub mod a2dp;
+pub mod aac;
 pub mod att;
 pub mod avdtp;
 pub mod avrcp;
@@ -45,6 +49,7 @@ pub mod hidp;
 pub mod host;
 pub mod intel;
 pub mod l2cap;
+pub mod msbc;
 pub mod pack;
 pub mod report;
 pub mod rfcomm;
