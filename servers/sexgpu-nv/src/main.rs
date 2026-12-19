@@ -857,6 +857,22 @@ pub extern "C" fn _start() -> ! {
         log!("[nvidia.gsp.failed] step=chip reason=unsupported boot0={:#010x}", boot0); park()
     };
     NVK_IDENTITY.store(n::nvk_identity_word(id.vendor, id.product, bars.bus, bars.devfn, chip.chipset), Ordering::Relaxed);
+    // A GPU powered on from D3cold runs its own firmware (GFW) devinit first; until
+    // it is done, PFB registers read reset values (x17 v516: WPR2 hi=0xe00 after a
+    // cold _ON, so the flush-page check refused a fresh card). Linux waits the same
+    // way before any use (nouveau devinit/tu102.c tu102_devinit_wait: 0x118128 bit 0,
+    // then 0x118234 low byte 0xff, up to ~2 s).
+    {
+        let began = sex_pdx::get_ticks();
+        let done = loop {
+            let ok = bar0.read(0x118128) & 1 != 0 && bar0.read(0x118234) & 0xff == 0xff;
+            if ok { break true; }
+            if sex_pdx::get_ticks().saturating_sub(began) > 2_500 { break false; }
+            sex_pdx::sys_yield();
+        };
+        log!("[nvidia.gfw] boot_done={} ms={} woken={}", done as u8, sex_pdx::get_ticks().saturating_sub(began),
+            WOKEN.load(Ordering::Relaxed) as u8);
+    }
     #[cfg(feature = "diagnostic-copy-elf-swap")]
     if chip.chipset == 0x174 {
         // The x17's FB-size register returned 0xbadf5108 for roughly one
