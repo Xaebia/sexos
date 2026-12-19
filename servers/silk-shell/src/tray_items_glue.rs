@@ -24,14 +24,14 @@ unsafe fn screen() -> Option<Screen> {
     use silkbar_model::ModuleSlot;
     let m = crate::chrome_metrics();
     let (w, h) = (crate::desktop_width().max(0) as usize, crate::desktop_height().max(0) as usize);
-    let target = m.px(sex_pdx::desktop_style::chrome::TARGET) as usize;
+    let target = m.px_pct(sex_pdx::desktop_style::chrome::TARGET) as usize;
     let mut bar = silkbar_model::DEFAULT_SILK_BAR;
-    if !silkbar_model::reflow_chrome(&mut bar, w, m.bar() as usize, target) { return None; }
+    if !silkbar_model::reflow_chrome(&mut bar, w, m.bar_pct() as usize, target) { return None; }
     let s = m.scale().max(1) as usize;
     let chips = &bar.layout[ModuleSlot::Chip0 as usize];
     let left = bar.layout[1..1 + silkbar_model::WORKSPACE_COUNT].iter().filter(|b| b.w > 0).map(|b| b.x + b.w).max().unwrap_or(0) + 8 * s;
     let right = crate::bg_apps_glue::tray_right_edge(chips.x, s);
-    Some(Screen { width: w, height: h, bar: m.bar() as usize, scale: s, right, left, y: chips.y, size: target, gap: 4 * s })
+    Some(Screen { width: w, height: h, bar: m.bar_pct() as usize, scale: s, right, left, y: chips.y, size: target, gap: 4 * s })
 }
 
 fn alive(pd: u32, task: u32) -> bool { crate::running_task(pd) == Some(task) }

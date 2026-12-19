@@ -75,7 +75,11 @@ impl App {
         let n = word.len().min(first.len());
         for (o, b) in first.iter_mut().zip(word.bytes()) { *o = b.to_ascii_lowercase(); }
         let theme = match core::str::from_utf8(&first[..n]) { Ok(name) if theme.app_accent.is_none() => theme.for_app(name), _ => theme };
-        let theme = match sex_app::settings::appearance() { Ok((t, a)) => theme.with_settings(t, a), Err(_) => theme };
+        let (t, a) = sex_app::settings::appearance().unwrap_or((0, sex_theme::DEFAULT_ACCENT as i32));
+        let hc = sex_app::settings::high_contrast();
+        let font_pct = sex_app::settings::font_scale_pct();
+        let effective_t = if hc { 2 } else { t };
+        let theme = theme.with_settings(effective_t, a).with_font_scale_pct(font_pct);
         sex_icons::set_dark(theme.mode == crate::theme::Mode::Dark);
         let mut ui = Ui::new(w as u32, h as u32, theme, strings);
         // Context menus are the system's (Ruffle): above every window, never clipped.
@@ -92,9 +96,12 @@ impl App {
         if self.settings_seen == Some(g) { return false; }
         self.settings_seen = Some(g);
         if let Ok((t, a)) = sex_app::settings::appearance() {
-            let theme = self.ui.theme().clone().with_settings(t, a);
+            let hc = sex_app::settings::high_contrast();
+            let font_pct = sex_app::settings::font_scale_pct();
+            let effective_t = if hc { 2 } else { t };
+            let theme = self.ui.theme().clone().with_settings(effective_t, a).with_font_scale_pct(font_pct);
             if theme != *self.ui.theme() {
-                sex_pdx::serial_record!("[weft.theme] mode={} accent={:06x}", t, a as u32 & 0xFF_FFFF);
+                sex_pdx::serial_record!("[weft.theme] mode={} accent={:06x} hc={} font_pct={}", effective_t, a as u32 & 0xFF_FFFF, hc as u8, font_pct);
                 sex_icons::set_dark(theme.mode == crate::theme::Mode::Dark);
                 self.ui.set_theme(theme);
                 return true;

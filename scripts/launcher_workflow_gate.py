@@ -70,7 +70,7 @@ def source_contract(root):
  linen=sources['servers/silk-shell/src/desktop_content.rs']
  slim='launcher::text_with_metrics('in shell
  compact=lambda text:re.sub(r'\s+','',text)
- layout_ok=('row_y:m.title()+m.px(8)+2*line_h'in compact(linen) and 'letline_h=9*scale;'in compact(linen)
+ layout_ok=('row_y:m.title_pct()+m.px_pct(8)+2*line_h'in compact(linen) and 'letline_h=9*scale;'in compact(linen)
             and 'ViewMetrics{ui:m.scale(),top:body.y,inset:body.x}'in compact(shell))if slim else 'row_y:36 + 2*line_h'in linen
  if not palette_ink or not header or not layout_ok or 'out.line(b"",cols)'not in linen:raise ValueError('launcher/Linen header erasure source model differs')
  if slim:
