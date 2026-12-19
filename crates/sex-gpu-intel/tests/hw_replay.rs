@@ -87,3 +87,37 @@ fn a_dark_gpu_replays_faithfully() {
     let rep = player.report();
     assert!(rep.exact(), "{rep}");
 }
+
+#[test]
+fn psr_dpcd_caps_probe_replays_faithfully() {
+    use std::cell::RefCell;
+    use harness::trace::{Recorder, Tap};
+    struct Panel;
+    impl Regs for Panel {
+        fn read32(&mut self, o: u32) -> u32 {
+            // Return AUX DONE + 3 bytes (native ACK, DPCD 0x070=3, 0x071=1).
+            if o == regs::aux_ctl(0) { return regs::AUX_DONE | (3 << regs::AUX_SIZE_SHIFT); }
+            if o == regs::aux_data(0, 0) { return 0x00_03_01_00; }
+            0
+        }
+        fn write32(&mut self, _: u32, _: u32) {}
+    }
+    struct R<'a>(Recorder<'a, Panel, Trace>);
+    impl Mmio for R<'_> {
+        fn read(&mut self, o: u32) -> u32 { self.0.read32(o) }
+        fn write(&mut self, o: u32, v: u32) { self.0.write32(o, v) }
+    }
+    let cell = RefCell::new(Trace::default());
+    {
+        let mut bar = R(Recorder::new(Panel, Tap::new(&cell)));
+        let ctrl = sex_gpu_intel::psr::Controller::probe_after_takeover(&mut bar, 0, 0, false, 100);
+        assert!(ctrl.is_supported());
+        assert_eq!(ctrl.dpcd_caps, [3, 1]);
+    }
+    let trace = cell.into_inner();
+    let player = Player::new(&trace, Mode::Strict);
+    let ctrl = sex_gpu_intel::psr::Controller::probe_after_takeover(&mut Bar(player.regs()), 0, 0, false, 100);
+    assert!(ctrl.is_supported());
+    assert_eq!(ctrl.dpcd_caps, [3, 1]);
+    assert!(player.report().exact());
+}

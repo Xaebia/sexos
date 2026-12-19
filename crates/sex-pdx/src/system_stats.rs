@@ -20,6 +20,9 @@ pub const OP_KERNEL: u64 = 5;
 /// rsi = domain (0: the machine) → rsi = pages Denim holds packed for the domain's run
 /// (the machine: for every run), rdx = pages Denim's store takes (the machine only).
 pub const OP_PACKED: u64 = 10;
+/// Kernel idle/wakeup counters across all cores: rsi = idle entries, rdx = TSC,
+/// r10 = deep C-state entries (C8/C10), r8 = LAPIC timer IRQs.
+pub const OP_IDLE_WAKEUPS: u64 = 11;
 pub const OK: u64 = 0;
 pub const INVALID: u64 = 1;
 pub const NONE: u64 = 2;
@@ -46,6 +49,8 @@ pub struct Domain { pub pd: u32, pub cycles: u64, pub pages: u64, pub task: u32,
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Kernel { pub heap_used: u64, pub heap_mapped: u64, pub heap_blocks: u64, pub heap_peak: u64, pub free_frames: u64 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdleWakeups { pub entries: u64, pub tsc: u64, pub deep_entries: u64, pub timer_irqs: u64 }
 
 #[cfg(target_arch = "x86_64")]
 fn call(op: u64, a: u64, b: u64) -> (u64, [u64; 4]) {
@@ -57,6 +62,14 @@ fn call(op: u64, a: u64, b: u64) -> (u64, [u64; 4]) {
 }
 #[cfg(not(target_arch = "x86_64"))]
 fn call(_op: u64, _a: u64, _b: u64) -> (u64, [u64; 4]) { (INVALID, [0; 4]) }
+
+/// Pure caller check for `OP_IDLE_WAKEUPS`: cross-core idle/IRQ/TSC counters are
+/// restricted to Shell, Spindle, or holders of `PROFILE`/`REQUEST`/`FIRMWARE` rights.
+pub const fn idle_wakeups_allowed(caller_pd: u32, power_rights: u8) -> bool {
+    caller_pd == crate::shell_ready::SHELL_PD_ID
+        || crate::app_catalog::is_spindle(caller_pd)
+        || (power_rights & (crate::power::PROFILE | crate::power::REQUEST | crate::power::FIRMWARE)) != 0
+}
 
 pub fn overview() -> Option<Overview> {
     let (s, r) = call(OP_OVERVIEW, 0, 0);
@@ -88,6 +101,10 @@ pub fn packed(pd: u32) -> Option<(u64, u64)> {
     let (s, r) = call(OP_PACKED, pd as u64, 0);
     (s == OK).then_some((r[0], r[1]))
 }
+pub fn idle_wakeups() -> Option<IdleWakeups> {
+    let (s, r) = call(OP_IDLE_WAKEUPS, 0, 0);
+    (s == OK).then_some(IdleWakeups { entries: r[0], tsc: r[1], deep_entries: r[2], timer_irqs: r[3] })
+}
 /// Names the calling domain; at most sixteen bytes are kept.
 pub fn set_name(name: &[u8]) {
     let mut b = [0u8; 16];
@@ -110,5 +127,21 @@ mod tests {
         assert_eq!(tenths_of_core(0, 500, 1000, 1500), 1000);
         assert_eq!(tenths_of_core(100, 150, 0, 1000), 50);
         assert_eq!(tenths_of_core(5, 1, 0, 0), 0);
+    }
+
+    #[test]
+    fn idle_wakeups_caller_authorization_check() {
+        use crate::power::{FIRMWARE, FLUSH, PROFILE, REQUEST, SENSE};
+        // Authorized: Shell, Spindle, and Power(PROFILE | REQUEST | FIRMWARE).
+        assert!(idle_wakeups_allowed(crate::shell_ready::SHELL_PD_ID, 0));
+        assert!(idle_wakeups_allowed(12, 0)); // Spindle ordinal 0
+        assert!(idle_wakeups_allowed(99, PROFILE));
+        assert!(idle_wakeups_allowed(99, REQUEST));
+        assert!(idle_wakeups_allowed(99, FIRMWARE));
+        // Denied: arbitrary apps, pd=0, and SENSE/FLUSH-only holders.
+        assert!(!idle_wakeups_allowed(0, 0));
+        assert!(!idle_wakeups_allowed(41, 0)); // App::Program ordinal 0
+        assert!(!idle_wakeups_allowed(99, SENSE));
+        assert!(!idle_wakeups_allowed(99, FLUSH));
     }
 }

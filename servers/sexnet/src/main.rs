@@ -838,6 +838,15 @@ pub extern "C" fn _start() -> ! {
                         if net_irq.took(bits){if let Some(d)=ethernet.as_mut().filter(|l|l.has_irq()){d.acknowledge_interrupts();}}
                         continue;
                     }
+                    // In idle Wi-Fi PS (with no pending restricted/reply work), relax from
+                    // 2 ticks (500 Hz) to 16 ticks (62 Hz), snapping back on any activity/IPC.
+                    if wifi_transport&&!restriction.pending()&&!preparing&&!reply_pending&&!seed.busy()&&wifi.as_ref().is_some_and(|w|w.idle_quiet(sex_pdx::get_ticks())){
+                        let before=sex_pdx::get_ticks();
+                        sex_pdx::sys_wait_self_ticks(16).expect("BOOT_SELF_WAIT_AUTHORITY");
+                        let after=sex_pdx::get_ticks();
+                        wifi::note_sleep(after.saturating_sub(before));
+                        continue;
+                    }
                     // Existing try-listen yields once; then bounded own-task
                     // wait retains IPC publication and guarantees a later poll.
                     let before=sex_pdx::get_ticks();

@@ -596,9 +596,24 @@ pub fn idle() {
         } else {
             u64::MAX
         };
-        let max_ms = if core == 0 { 50 } else { 100 };
-        let sleep_ms = crate::scheduler::self_wait::tickless_sleep_ms(now, earliest, local_deferred, max_ms);
+        let max_ms = if core == 0 { sex_idle::IDLE_MAX_TIMEKEEPER_MS } else { sex_idle::IDLE_MAX_AP_MS };
+        let slack = if earliest <= local_deferred { 0 } else { 4 };
+        let sleep_ms = crate::scheduler::self_wait::tickless_sleep_coalesced_ms(
+            now, earliest, local_deferred, max_ms, sex_idle::COALESCE_GRID_MS, slack,
+        );
         crate::apic::arm_oneshot_ms(sleep_ms);
+        // Dekker closure: re-read EARLIEST_SELF_WAIT after SeqCst store to NEXT_DEADLINE_TSC[0]
+        // so an AP arming a short self-wait never races between our load and arm_oneshot_ms.
+        if core == 0 {
+            let earliest2 = crate::scheduler::earliest_self_wait_deadline();
+            if earliest2 < earliest {
+                let slack2 = if earliest2 <= local_deferred { 0 } else { 4 };
+                let sleep_ms2 = crate::scheduler::self_wait::tickless_sleep_coalesced_ms(
+                    now, earliest2, local_deferred, max_ms, sex_idle::COALESCE_GRID_MS, slack2,
+                );
+                if sleep_ms2 < sleep_ms { crate::apic::arm_oneshot_ms(sleep_ms2); }
+            }
+        }
     }
     let tsc0 = if tickless { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
     let before = crate::apic::until_tick_us();
@@ -639,6 +654,11 @@ pub fn idle_usage() -> ([u64; sex_idle::MAX + 1], usize) {
     let mut sum = [0u64; sex_idle::MAX + 1];
     for core in IDLE_USAGE.iter() { for (i, c) in core.iter().enumerate() { sum[i] += c.load(Ordering::Relaxed); } }
     (sum, IDLE_COUNT.load(Ordering::Acquire))
+}
+pub fn idle_wakeups() -> (u64, u64, u64) {
+    let (sum, n) = idle_usage();
+    let (entries, deep) = sex_idle::summarize_usage(&sum, n);
+    (entries, deep, crate::apic::timer_irqs())
 }
 
 static IS_TGL: AtomicU8 = AtomicU8::new(0);
@@ -1015,7 +1035,7 @@ fn read_sensors(take_button: bool) -> [u64; 5] {
         Some(words) => [w::OK, words[0], words[1], words[2], 0],
         None => w::Sensors::default().encode(),
     };
-    r[2] = r[2] & !(7 << 20 | 3 << 24) | (PROFILE.load(Ordering::Relaxed) as u64 + 1) << 20 | (SLEEPING.load(Ordering::Relaxed) as u64) << 25;
+    r[2] = r[2] & !(7 << 20 | 3 << 24 | 1 << 34) | (PROFILE.load(Ordering::Relaxed) as u64 + 1) << 20 | (SLEEPING.load(Ordering::Relaxed) as u64) << 25 | ((crate::boot_option("psr=0") || crate::safe_start()) as u64) << 34;
     let pressed = if take_button { BUTTON_PRESSED.swap(false, Ordering::AcqRel) } else { BUTTON_PRESSED.load(Ordering::Acquire) };
     if pressed { r[2] |= 1 << 24; }
     r

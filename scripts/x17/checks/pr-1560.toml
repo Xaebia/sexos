@@ -1,0 +1,46 @@
+# PR 1560 / Megawave 5 Lane N2: x17 battery life validation (dGPU RTD3, iGPU RC6/PSR,
+# NVMe APST, Wi-Fi legacy dynamic PS, tickless timer coalescing & wakeups/s scoreboard).
+name = "pr-1560"
+about = "x17 battery power subsystems, wakeups/s telemetry, and score power idle+video vs Linux baseline"
+proof = "P3"
+
+[[step]]
+send = "hw intel.rc6"
+wait = 6
+expect = ['\[intel\.rc6\.after\].*pg=0x7']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw display.intel.psr"
+wait = 6
+expect = ['\[display\.intel\.psr\]']
+
+[[step]]
+send = "hw sexdrive.nvme.apst"
+wait = 6
+expect = ['\[sexdrive\.nvme\.apst\] enabled=1']
+
+[[step]]
+send = "hw wifi.ps"
+wait = 6
+expect = ['\[wifi\.ps\] mode=(powersave|cam)']
+
+[[step]]
+send = "score power 30"
+wait = 45
+expect = [
+  'score power mw=\d+ samples=[1-9]\d* remaining_mwh=\d+ on_battery=1',
+  '\[score\.power\] idle_mw=\d+ rapl_mw=\d+ samples=[1-9]\d* bright=(\d+|na) dgpu=off epp=\S+',
+  '\[score\.power\.wifi\] wifi_ps=(powersave|cam|off) wakeups_per_s=\d+ deep_c_pct=(\d+|na)',
+]
+forbid = ['rapl_mw=na', 'on_battery=0', 'score power unknown', 'dgpu=on', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "score power video 30"
+wait = 45
+expect = [
+  'score power\.video mw=\d+ samples=[1-9]\d* remaining_mwh=\d+ on_battery=1',
+  '\[score\.power\.video\] video_mw=\d+ rapl_mw=\d+ samples=[1-9]\d* bright=(\d+|na) dgpu=\S+ epp=\S+',
+  '\[score\.power\.wifi\] wifi_ps=\S+ wakeups_per_s=\d+ deep_c_pct=(\d+|na)',
+]
+forbid = ['rapl_mw=na', 'on_battery=0', '(?i)panic', 'KERNEL PAGE FAULT']

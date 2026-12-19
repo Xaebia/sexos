@@ -30,6 +30,25 @@ PINS = (
     ('timed', 'kernel/src/smp.rs', '6c89301da1819329c9fcf0ec55aac5060e5b9be7e1def04a22caf0c2fd064beb'),  # Merge #1544 + #1545 (AP park/S3 resume + flush_pages_local removal); wait invariants unchanged., 2026-12-18
 
     ('timed', 'apps/spindle/src/main.rs', '45873c704c6f28301824c8e70b8071256cd7566bf8c84e4b2b2c0615e77a2bc2'),  # Merge #1544 + #1545 (who/since + ring-3 fault/restart formatting); wait/sleep bounds unchanged., 2026-12-18
+    ('acpi', '47c916a1798df13d2077fc20dc4f327b010d1b07abe0965a49a4a83022f7b931', '82700d92f99c657a860081b6c690412378a6c8beb414cdba2dbc513477498ea5'),  # uses sex_kernel_rules::self_wait::tickless_sleep_coalesced_ms, Dekker SeqCst closure, sex_idle::summarize_usage, and psr_disabled boot flag, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', '72a31af10243aa0518c11e3085b404fad8cab035d3c91edb425125c158fb07f6'),  # idle Wi-Fi PS 16-tick bounded branch preserves exact 2-tick clock envelope, 2026-12-18
+
+    ('observer', 'kernel/src/cpu_account.rs', 'a8338707f62a73b99f026eb3d2260058e01645394d3af6da946f74d8f652685d'),  # idle_wakeups_authorized enforces wire::idle_wakeups_allowed before reading counters, 2026-12-18
+
+    ('observer', 'crates/sex-pdx/src/system_stats.rs', '33f25c947bc23ad806eb21d7a14af3799eb582e5e3394a362486546494686fe8'),  # idle_wakeups_allowed + OP_IDLE_WAKEUPS gated on Shell/Spindle/Power(PROFILE|REQUEST|FIRMWARE), 2026-12-18
+
+    ('observer', 'kernel/src/cpu_account.rs', '47d1ba5bcefa74879b0b15cd28df49e762c5271944f1e7297953dee25b7e1fad'),  # read-only OP_IDLE_WAKEUPS dispatch returning numeric idle/timer counters, 2026-12-18
+
+    ('observer', 'crates/sex-pdx/src/system_stats.rs', '5b47492349d66ffc551822118f194ce702adde5a85bacc892a2a09c564ba8ad3'),  # read-only OP_IDLE_WAKEUPS numeric counter query matching OP_OVERVIEW, 2026-12-18
+
+    ('timed', 'kernel/src/syscalls/mod.rs', 'fn-v1:818123de1fa7e7418a680ab84cea061736a798203badf246e7321cbba9a60387'),  # wake_timekeeper_within sends WAKE_VECTOR only after wait_for_message_ticks arms deadline, 2026-12-18
+
+    ('timed', 'kernel/src/interrupts.rs', 'fn-v1:677c5902747e55a08d7c46da283c448179e456a269dc03cd700fee446ebb7b84'),  # record_timer_irq relaxed increment only; timer deadlines untouched, 2026-12-18
+
+    ('acpi', '489f5d5333e938c1725e922d91f3875967a948a90d8fdb21ec8694bbfe36aa91', 'a5a0416946e7362580065f1e70ab78c15c5d87d11dac9bbbb5cfca54f0e680fe'),  # coalesced tickless idle sleep (250ms BSP, 1000ms AP) + wake_timekeeper_within + idle_wakeups counter, 2026-12-18
+
+    ('timed', 'servers/sexnet/src/main.rs', 'a5d545d438644684400a24ccd8ab2ca49a8ffe9879f5e4ce8c33fe43d7fb61f5'),  # idle Wi-Fi PS relaxes 2-tick poll to 16 ticks, snaps back to 2 on traffic/IPC, 2026-12-18
 
     ('acpi', '49c7a0910553c46f9c54838dbb964d2e48cd7a448afe82e085b1f03e35cadef2', 'a5a0416946e7362580065f1e70ab78c15c5d87d11dac9bbbb5cfca54f0e680fe'),  # PR #1544+#1528 merge: unified RAPL=8 with raw_32|esu<<32 reply and PLATYPUS PROFILE check; wait invariants unchanged, 2026-12-18
 

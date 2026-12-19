@@ -370,6 +370,35 @@ static TSC_DEADLINE_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::A
 static TSC_BOOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static TSC_PER_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 static NEXT_DEADLINE_TSC: [core::sync::atomic::AtomicU64; 64] = [const { core::sync::atomic::AtomicU64::new(0) }; 64];
+// Per-core array (mirrors NEXT_DEADLINE_TSC) so timer IRQs never bounce a shared cache line.
+static TIMER_IRQS: [core::sync::atomic::AtomicU64; 64] = [const { core::sync::atomic::AtomicU64::new(0) }; 64];
+
+pub fn record_timer_irq() {
+    let core = if crate::core_local::INITIALIZED.load(core::sync::atomic::Ordering::Acquire) {
+        (crate::core_local::CoreLocal::get().core_id as usize).min(63)
+    } else { 0 };
+    TIMER_IRQS[core].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+pub fn timer_irqs() -> u64 {
+    TIMER_IRQS.iter().map(|c| c.load(core::sync::atomic::Ordering::Relaxed)).sum()
+}
+
+/// Protects timed-wait latency on APs when core 0 enters coalesced 250 ms idle:
+/// because self-wait expiry runs on core 0's timer tick, an AP arming a
+/// short wait (`2..16 ms`) via syscall 70 would otherwise sleep up to 250 ms.
+/// Sends `WAKE_VECTOR` only when `NEXT_DEADLINE_TSC[0] > want`, so steady-state periodic
+/// waiters (16/64 ms) send 0 extra IPIs and worst-case idle transitions are <= 4 IPI/s.
+pub fn wake_timekeeper_within(ticks: u64) {
+    if !is_tsc_deadline() { return; }
+    let core = if crate::core_local::INITIALIZED.load(core::sync::atomic::Ordering::Acquire) {
+        crate::core_local::CoreLocal::get().core_id
+    } else { 0 };
+    if core == 0 { return; }
+    let per_ms = TSC_PER_MS.load(core::sync::atomic::Ordering::Relaxed).max(1);
+    let want = unsafe { core::arch::x86_64::_rdtsc() }.saturating_add(ticks.max(1).saturating_mul(per_ms));
+    let dl = NEXT_DEADLINE_TSC[0].load(core::sync::atomic::Ordering::SeqCst);
+    if dl > want { send_to_core(0, crate::smp::WAKE_VECTOR); }
+}
 
 pub fn is_tsc_deadline() -> bool { TSC_DEADLINE_MODE.load(core::sync::atomic::Ordering::Acquire) }
 
@@ -390,7 +419,7 @@ pub fn arm_oneshot_ms(ms: u64) {
     let core = if crate::core_local::INITIALIZED.load(core::sync::atomic::Ordering::Acquire) {
         (crate::core_local::CoreLocal::get().core_id as usize).min(63)
     } else { 0 };
-    NEXT_DEADLINE_TSC[core].store(target, core::sync::atomic::Ordering::Relaxed);
+    NEXT_DEADLINE_TSC[core].store(target, core::sync::atomic::Ordering::SeqCst);
     unsafe { x86_64::registers::model_specific::Msr::new(0x6E0).write(target); }
 }
 

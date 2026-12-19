@@ -121,13 +121,21 @@ fn mem(sb: &mut Scrollback) {
 
 fn idle(sb: &mut Scrollback) {
     let Some(a) = system_stats::overview() else { say!(sb, "score idle unknown"); return };
+    let w0 = system_stats::idle_wakeups();
     let t0 = sex_pdx::get_ticks();
     while sex_pdx::get_ticks() < t0 + 2_000 { sex_pdx::sys_yield(); }
     let Some(b) = system_stats::overview() else { say!(sb, "score idle unknown"); return };
+    let w1 = system_stats::idle_wakeups();
+    let dt_ms = sex_pdx::get_ticks().saturating_sub(t0).max(1);
     let span = b.tsc.saturating_sub(a.tsc).saturating_mul(b.cores.max(1));
     let idle = b.idle_cycles.saturating_sub(a.idle_cycles);
     let pct_x10 = if span == 0 { 0 } else { idle.saturating_mul(1000) / span };
-    say!(sb, "score idle pct_x10={} cores={} over_ms=2000", pct_x10.min(1000), b.cores);
+    let mut wbuf = Text { buf: [0; 160], len: 0 };
+    let wps = fmt_opt(match (w0, w1) {
+        (Some(x), Some(y)) => Some(y.entries.saturating_sub(x.entries).saturating_mul(1000) / dt_ms),
+        _ => None,
+    }, &mut wbuf);
+    say!(sb, "score idle pct_x10={} cores={} over_ms={} wakeups_per_s={}", pct_x10.min(1000), b.cores, dt_ms, wps);
 }
 
 fn parse_power_args(args: &[u8]) -> (u64, bool) {
@@ -242,9 +250,19 @@ fn drain_log_lines(mut at: usize, carry: &mut [u8; 256], carry_len: &mut usize, 
     }
 }
 
+fn fmt_opt(v: Option<u64>, buf: &mut Text) -> &str {
+    buf.len = 0;
+    match v {
+        Some(n) => { let _ = core::fmt::Write::write_fmt(buf, format_args!("{}", n)); }
+        None => { let _ = core::fmt::Write::write_str(buf, "na"); }
+    }
+    core::str::from_utf8(&buf.buf[..buf.len]).unwrap_or("na")
+}
+
 fn power_window(window_s: u64, is_video: bool, sb: &mut Scrollback) {
     let t0 = sex_pdx::get_ticks();
     let rapl0 = sex_pdx::power::rapl().ok();
+    let wake0 = sex_pdx::system_stats::idle_wakeups();
     let mut log_at = log_end();
     let (mut carry, mut carry_len) = ([0u8; 256], 0usize);
     let mut mw = [0u64; 64];
@@ -272,12 +290,21 @@ fn power_window(window_s: u64, is_video: bool, sb: &mut Scrollback) {
     }
     let t1 = sex_pdx::get_ticks();
     let rapl1 = sex_pdx::power::rapl().ok();
+    let wake1 = sex_pdx::system_stats::idle_wakeups();
     let dt_ms = t1.saturating_sub(t0).max(1);
     let rapl_mw = match (rapl0, rapl1) {
         (Some((esu, raw0)), Some((_, raw1))) if window_s > 0 => {
             Some(sex_pdx::power::rapl_delta_uj(raw0, raw1, esu) / dt_ms)
         }
         _ => None,
+    };
+    let (wakeups_per_s, deep_c_pct) = match (wake0, wake1) {
+        (Some(w0), Some(w1)) if window_s > 0 => {
+            let d_ent = w1.entries.saturating_sub(w0.entries);
+            let d_deep = w1.deep_entries.saturating_sub(w0.deep_entries);
+            (Some(d_ent.saturating_mul(1000) / dt_ms), (d_ent > 0).then_some(d_deep.saturating_mul(100) / d_ent))
+        }
+        _ => (None, None),
     };
 
     let sensors = sex_pdx::power::sensors().ok();
@@ -301,25 +328,20 @@ fn power_window(window_s: u64, is_video: bool, sb: &mut Scrollback) {
     let wifi_ps = detect_wifi_ps_state();
     let epp = epp_name(sensors.as_ref().and_then(|s| s.profile));
 
-    let mut rapl_buf = Text { buf: [0; 160], len: 0 };
-    match rapl_mw {
-        Some(v) => { let _ = core::fmt::Write::write_fmt(&mut rapl_buf, format_args!("{}", v)); }
-        None => { let _ = core::fmt::Write::write_str(&mut rapl_buf, "na"); }
-    }
-    let rapl_s = core::str::from_utf8(&rapl_buf.buf[..rapl_buf.len]).unwrap_or("na");
-
-    let mut bright_buf = Text { buf: [0; 160], len: 0 };
-    match bright {
-        Some(b) => { let _ = core::fmt::Write::write_fmt(&mut bright_buf, format_args!("{}", b)); }
-        None => { let _ = core::fmt::Write::write_str(&mut bright_buf, "na"); }
-    }
-    let bright_s = core::str::from_utf8(&bright_buf.buf[..bright_buf.len]).unwrap_or("na");
+    let (mut rapl_buf, mut bright_buf, mut wps_buf, mut dcp_buf) = (
+        Text { buf: [0; 160], len: 0 }, Text { buf: [0; 160], len: 0 },
+        Text { buf: [0; 160], len: 0 }, Text { buf: [0; 160], len: 0 },
+    );
+    let rapl_s = fmt_opt(rapl_mw, &mut rapl_buf);
+    let bright_s = fmt_opt(bright.map(|b| b as u64), &mut bright_buf);
+    let wps_s = fmt_opt(wakeups_per_s, &mut wps_buf);
+    let dcp_s = fmt_opt(deep_c_pct, &mut dcp_buf);
 
     if is_video {
         say!(sb, "score power.video mw={} samples={} remaining_mwh={} on_battery={}", mean, used, mwh, on_bat);
         say!(sb, "[score.power.video] video_mw={} rapl_mw={} samples={} bright={} dgpu={} epp={}",
             mean, rapl_s, used, bright_s, dgpu, epp);
-        say!(sb, "[score.power.wifi] wifi_ps={}", wifi_ps);
+        say!(sb, "[score.power.wifi] wifi_ps={} wakeups_per_s={} deep_c_pct={}", wifi_ps, wps_s, dcp_s);
     } else {
         if used == 0 && rapl_mw.is_none() {
             say!(sb, "score power unknown (no battery readings; unplug AC for a minute)");
@@ -328,7 +350,7 @@ fn power_window(window_s: u64, is_video: bool, sb: &mut Scrollback) {
         }
         say!(sb, "[score.power] idle_mw={} rapl_mw={} samples={} bright={} dgpu={} epp={}",
             mean, rapl_s, used, bright_s, dgpu, epp);
-        say!(sb, "[score.power.wifi] wifi_ps={}", wifi_ps);
+        say!(sb, "[score.power.wifi] wifi_ps={} wakeups_per_s={} deep_c_pct={}", wifi_ps, wps_s, dcp_s);
     }
 }
 

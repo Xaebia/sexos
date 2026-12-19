@@ -3716,9 +3716,10 @@ fn nvme_probe_bar() {
         let id = unsafe { core::slice::from_raw_parts(id_va as *const u8, PAGE_SIZE as usize) };
         let lease = sex_pdx::device::at_slot(SLOT_NVME_HOST);
         let quirk = lease.is_some_and(|l| apst::skip_deepest(l.vendor, l.device));
+        let rtd3 = apst::rtd3_latencies(id);
         match apst::parse(id).and_then(|(states, npss)| {
             sleep_ps = apst::sleep_power_state(&states, npss, quirk);
-            apst::plan(&states, npss, quirk).map(|p| (p, npss))
+            apst::plan_battery(&states, npss, quirk).map(|p| (p, npss))
         }) {
             None => sex_pdx::serial_record!("[sexdrive.nvme.apst] enabled=0 reason={}", if id[apst::ID_APSTA] & 1 == 0 { "unsupported" } else { "no_usable_state" }),
             Some((plan, npss)) => {
@@ -3752,8 +3753,9 @@ fn nvme_probe_bar() {
                     }
                 }
                 apst_enabled = status == 0;
-                sex_pdx::serial_record!("[sexdrive.nvme.apst] enabled={} npss={} deepest=ps{} worst_latency_us={} status={:#x} skip_deepest={}",
-                    apst_enabled as u8, npss, plan.deepest, plan.worst_latency_us, status, quirk as u8);
+                let (rtd3r_us, rtd3e_us) = rtd3.unwrap_or((0, 0));
+                sex_pdx::serial_record!("[sexdrive.nvme.apst] enabled={} npss={} deepest=ps{} worst_latency_us={} rtd3r_us={} rtd3e_us={} status={:#x} skip_deepest={}",
+                    apst_enabled as u8, npss, plan.deepest, plan.worst_latency_us, rtd3r_us, rtd3e_us, status, quirk as u8);
             }
         }
     }

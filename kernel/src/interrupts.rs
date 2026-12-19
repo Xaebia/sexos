@@ -524,6 +524,7 @@ pub extern "C" fn timer_interrupt_handler(stack_frame: &mut InterruptStackFrame)
     {
         serial_println!("timer.tick.enter");
     }
+    crate::apic::record_timer_irq();
     // One clock for the whole machine, kept by core 0 (caught up from invariant TSC in K4 mode).
     let timekeeper = crate::core_local::CoreLocal::get().core_id == 0;
     if crate::apic::is_tsc_deadline() {

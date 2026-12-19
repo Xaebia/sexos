@@ -1165,7 +1165,9 @@ pub unsafe fn wait_for_message_ticks(regs_ptr:*const crate::interrupts::SyscallR
     // wait, then woken it. That deadline can only be stale: its owner is running here.
     (*task).wait_deadline.cancel();
     let Some(deadline)=(*task).wait_deadline.arm(now,ticks)else{return false;};
-    EARLIEST_SELF_WAIT.fetch_min(deadline,Ordering::AcqRel);
+    EARLIEST_SELF_WAIT.fetch_min(deadline,Ordering::SeqCst);
+    // Wake core 0 BEFORE parking/yield_and_switch (yield_and_switch never returns).
+    crate::apic::wake_timekeeper_within(ticks);
     if record{crate::program_records::armed((*task).context.pd_id,deadline);}
     match (*task).state.park(core.core_id){
         ParkResult::WakeConsumed=>{(*task).wait_deadline.cancel();true},

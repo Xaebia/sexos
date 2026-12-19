@@ -709,9 +709,25 @@ fn power_off_gpus(aml: &Aml) -> Vec<Parked> {
         if len == 0 { continue; }
         let chain = (0..len.min(8)).map(|i| unpack(info[2 + i / 4] >> ((i % 4) * 16) & 0xFFFF)).collect();
         let g = Gpu { index, gpu: unpack(info[1] & 0xFFFF), label: w::gpu_product((info[1] >> 32) as u16, info[4] as u16), chain, port_alone: (info[1] >> 16) & 1 != 0 };
-        // Powered for the driver this boot started: its power is not the broker's yet
-        // (the kernel also refuses `DGPU_PREPARE` while the driver holds its lease).
-        if (info[1] >> 17) & 1 != 0 { serial_println!("[sexacpi.gpu] at={} name=\"{}\" action=keep reason=driver_held", g.gpu, g.label); continue; }
+        // Powered for the driver this boot started: record its ACPI nodes so the broker can
+        // park it into D3cold once its lease is released or its driver exits.
+        if (info[1] >> 17) & 1 != 0 {
+            serial_println!("[sexacpi.gpu] at={} name=\"{}\" action=keep reason=driver_held", g.gpu, g.label);
+            let mut path = g.chain.clone();
+            path.push(g.gpu);
+            let (gpu_node, port_node) = bounded(|| {
+                let all = acpi_devices(aml);
+                let found = nodes(aml, &all, g.chain[0].bus, &path);
+                let gpu_node = found.as_ref().and_then(|f| f.last().cloned());
+                let port_node = found.as_ref().and_then(|f| f.get(f.len().wrapping_sub(2)).cloned()).filter(|_| g.port_alone);
+                (gpu_node, port_node)
+            });
+            parked.push(Parked {
+                g, gpu_node, port_node, cut: Vec::new(), on: true,
+                policy: Policy::seeded_active(sex_pdx::get_ticks()),
+            });
+            continue;
+        }
         let (gpu_node, port_node, gate, cut) = gpu_off(aml, &g);
         let mut p = Parked { g, gpu_node, port_node, cut, on: false, policy: Policy::new() };
         if gate && gpu_on(aml, &mut p, "gate") {
@@ -953,6 +969,15 @@ pub(crate) fn dgpu_use(aml: &Aml, parked: &mut [Parked], value: u8) {
 /// Runs the broker until it has nothing more to do now (called after each request and on
 /// the service's timer).
 pub(crate) fn drive(aml: &Aml, p: &mut Parked, now: u64) {
+    if p.on && (p.policy.held() || p.policy.loans_active) {
+        let info = dgpu(w::DGPU_INFO, p.g.index, 0, 0);
+        if info[0] == w::OK {
+            let loans = ((info[1] >> 28) & 1) != 0;
+            let kernel_held = ((info[1] >> 18) & 1) != 0;
+            p.policy.set_loans_active(loans, now);
+            p.policy.sync_kernel_held(kernel_held, now);
+        }
+    }
     for _ in 0..6 {
         let Some(action) = p.policy.next(now) else { return };
         serial_println!("[sexacpi.gpu.policy] at={} action={:?} mode={:?} uses={:?}", p.g.gpu, action, p.policy.mode, p.policy.uses);
@@ -965,14 +990,14 @@ pub(crate) fn drive(aml: &Aml, p: &mut Parked, now: u64) {
             }
             Action::Park => { gpu_park(aml, p, "broker"); p.policy.parked(sex_pdx::get_ticks()); }
             // gpu_park asks the driver for a clean release first and cuts power only then.
-            Action::Release => {
-                gpu_park(aml, p, "broker");
+            Action::Release | Action::Revoke => {
+                let why = if matches!(action, Action::Revoke) { "revoke" } else { "broker" };
+                gpu_park(aml, p, why);
                 let now = sex_pdx::get_ticks();
                 if p.on { p.policy.kept(now); } else { p.policy.released(now); }
             }
-            // Start: the woken driver claims by itself (WAKE). Revoke (kernel takes the
-            // lease from a silent holder) is not wired: Release waits for the answer.
-            Action::Start | Action::Revoke => {}
+            // Start: the woken driver claims by itself (WAKE).
+            Action::Start => {}
         }
     }
 }

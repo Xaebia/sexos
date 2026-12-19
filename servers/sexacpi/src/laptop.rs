@@ -257,6 +257,7 @@ pub fn controls(aml: &Aml, light: &mut Backlight, awcc: &mut Option<crate::wmi::
                 if let Some(a) = awcc.as_mut() { a.follow(aml, p) }
                 if let Some(a) = asus.as_mut() { a.follow(aml, p) }
                 if let Some(a) = amd.as_mut() { a.follow(aml, p) }
+                for g in gpus.iter_mut() { g.policy.set_saver(p == sex_laptop::profile::Profile::Saver); }
             },
             w::CTL_DGPU => crate::dgpu_control(aml, gpus, value),
             w::CTL_DGPU_USE => crate::dgpu_use(aml, gpus, value),

@@ -235,23 +235,109 @@ pub const MAC_POWER_BYTES: usize = 40;
 /// No flags: neither POWER_SAVE_ENA (bit 0) nor POWER_MANAGEMENT_ENA (bit 1, 802.11
 /// power save with the rest of the command's timeouts) - the firmware stays awake (CAM).
 const POWER_FLAGS_AWAKE: u16 = 0;
+/// Linux `iwl_mac_power_cmd` flags (`drivers/net/wireless/intel/iwlwifi/fw/api/power.h`).
+pub const POWER_FLAGS_POWER_SAVE_ENA_MSK: u16 = 1 << 0;
+pub const POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK: u16 = 1 << 1;
+pub const POWER_FLAGS_ADVANCE_PM_ENA_MSK: u16 = 1 << 9;
+pub const POWER_FLAGS_LPRX_ENA_MSK: u16 = 1 << 11;
 /// Linux's minimum keep-alive (`POWER_KEEP_ALIVE_PERIOD_SEC`).
 const KEEP_ALIVE_SECONDS: u32 = 25;
+
+/// Dynamic 802.11 power save parameters (`iwl_mac_power_cmd`).
+/// Keeps `uapsd_ac_flags = 0` and `uapsd_max_sp = 0` because our assoc request
+/// (`ax.rs`) advertises WMM QoS Info = 0 (legacy PS across all ACs; setting U-APSD
+/// flags without negotiating WMM PS causes the AP to buffer downlink indefinitely).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerSaveConfig {
+    /// Time in us to stay awake after RX data frames (`IWL_MVM_DEFAULT_PS_RX_DATA_TIMEOUT`).
+    pub rx_data_timeout_us: u32,
+    /// Time in us to stay awake after TX data frames (`IWL_MVM_DEFAULT_PS_TX_DATA_TIMEOUT`).
+    pub tx_data_timeout_us: u32,
+    /// U-APSD RX idle timeout in us (0 when U-APSD is not negotiated).
+    pub uapsd_rx_timeout_us: u32,
+    /// U-APSD TX idle timeout in us (0 when U-APSD is not negotiated).
+    pub uapsd_tx_timeout_us: u32,
+    /// WMM U-APSD AC enable bits (`0`: legacy dynamic PS, matching `ax.rs` QoS Info = 0).
+    pub uapsd_ac_flags: u8,
+    /// U-APSD max service period (`0`).
+    pub uapsd_max_sp: u8,
+    /// Consecutive DTIM periods to skip (`0` keeps every DTIM prompt for Tether).
+    pub skip_dtim_periods: u8,
+    /// Low-power beacon RX RSSI magnitude threshold (e.g. 75 = -75 dBm).
+    pub lprx_rssi_threshold: u8,
+    pub lprx: bool,
+}
+
+impl Default for PowerSaveConfig {
+    fn default() -> Self {
+        Self {
+            rx_data_timeout_us: 100_000,
+            tx_data_timeout_us: 100_000,
+            uapsd_rx_timeout_us: 0,
+            uapsd_tx_timeout_us: 0,
+            uapsd_ac_flags: 0,
+            uapsd_max_sp: 0,
+            skip_dtim_periods: 0,
+            lprx_rssi_threshold: 75,
+            lprx: false,
+        }
+    }
+}
+
+fn keep_alive_seconds(t: &Target) -> u16 {
+    // Three DTIM intervals in TU (1.024 ms), at least 25 s, in whole seconds.
+    let dtim_ms = t.beacon_interval as u32 * t.dtim_period.max(1) as u32 * 1024 / 1000;
+    (3 * dtim_ms).max(1000 * KEEP_ALIVE_SECONDS).div_ceil(1000) as u16
+}
 
 /// MAC_PM_POWER_TABLE for our station in constantly-awake mode, as Linux sends it
 /// with power save disabled (`iwl_mvm_power_build_cmd` returns before setting any
 /// flag): only the keep-alive. Bit 1 (POWER_MANAGEMENT_ENA) turns 802.11 power save
-/// ON with this command's zero timeouts: the x17 then dozed after every frame, the
-/// AP buffered all unicast for it (ARP replies, TCP ACKs) while broadcasts still
-/// came, and every tether died 30 s in until a reboot.
+/// ON with zero timeouts if timeouts are omitted; `mac_power_save` sets Linux's
+/// 100 ms / 50 ms U-APSD exit-idle timeouts so Tether & TCP ACKs are never starved.
 pub fn mac_power_awake(out: &mut [u8; MAC_POWER_BYTES], t: &Target) {
     out.fill(0);
     put32(out, 0, MAC_ID);
     out[4..6].copy_from_slice(&POWER_FLAGS_AWAKE.to_le_bytes());
-    // Three DTIM intervals in TU (1.024 ms), at least 25 s, in whole seconds.
-    let dtim_ms = t.beacon_interval as u32 * t.dtim_period.max(1) as u32 * 1024 / 1000;
-    let keep = (3 * dtim_ms).max(1000 * KEEP_ALIVE_SECONDS).div_ceil(1000);
-    out[6..8].copy_from_slice(&(keep as u16).to_le_bytes());
+    out[6..8].copy_from_slice(&keep_alive_seconds(t).to_le_bytes());
+}
+
+/// MAC_PM_POWER_TABLE (`struct iwl_mac_power_cmd`, 40 bytes) with legacy dynamic 802.11 PS (`uapsd_ac_flags = 0`).
+/// Exact field layout from Linux `drivers/net/wireless/intel/iwlwifi/fw/api/power.h`:
+/// - `0..4`   `id_and_color` (`__le32`)
+/// - `4..6`   `flags` (`__le16`)
+/// - `6..8`   `keep_alive_seconds` (`__le16`)
+/// - `8..12`  `rx_data_timeout` (`__le32`, us)
+/// - `12..16` `tx_data_timeout` (`__le32`, us)
+/// - `16..20` `rx_data_timeout_uapsd` (`__le32`, us)
+/// - `20..24` `tx_data_timeout_uapsd` (`__le32`, us)
+/// - `24`     `lprx_rssi_threshold` (`u8`)
+/// - `25`     `skip_dtim_periods` (`u8`)
+/// - `26..28` `snooze_interval` (`__le16`)
+/// - `28..30` `snooze_window` (`__le16`)
+/// - `30`     `snooze_step` (`u8`)
+/// - `31`     `qndp_tid` (`u8`)
+/// - `32`     `uapsd_ac_flags` (`u8`)
+/// - `33`     `uapsd_max_sp` (`u8`)
+pub fn mac_power_save(out: &mut [u8; MAC_POWER_BYTES], t: &Target, cfg: &PowerSaveConfig) {
+    out.fill(0);
+    put32(out, 0, MAC_ID);
+    let mut flags = POWER_FLAGS_POWER_SAVE_ENA_MSK
+        | POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK
+        | POWER_FLAGS_ADVANCE_PM_ENA_MSK;
+    if cfg.lprx {
+        flags |= POWER_FLAGS_LPRX_ENA_MSK;
+    }
+    out[4..6].copy_from_slice(&flags.to_le_bytes());
+    out[6..8].copy_from_slice(&keep_alive_seconds(t).to_le_bytes());
+    put32(out, 8, cfg.rx_data_timeout_us);
+    put32(out, 12, cfg.tx_data_timeout_us);
+    put32(out, 16, cfg.uapsd_rx_timeout_us);
+    put32(out, 20, cfg.uapsd_tx_timeout_us);
+    out[24] = cfg.lprx_rssi_threshold;
+    out[25] = cfg.skip_dtim_periods;
+    out[32] = cfg.uapsd_ac_flags;
+    out[33] = cfg.uapsd_max_sp;
 }
 
 /// BINDING_CONTEXT_CMD v2: our MAC context on PHY context 0, on the same LMAC.

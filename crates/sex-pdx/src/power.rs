@@ -274,6 +274,8 @@ pub struct Sensors {
     pub sleeping: bool,
     /// Wrapping edge counter of hardware/WMI microphone-mute key presses (`dell_wmi::Key::MicMute`).
     pub mic_mute_events: u8,
+    /// Boot option `psr=0` (or `safe`) disabled panel self-refresh, filled in by the kernel.
+    pub psr_disabled: bool,
 }
 impl Sensors {
     pub fn encode(&self) -> [u64; 5] {
@@ -291,7 +293,7 @@ impl Sensors {
         let hot = self.hottest_decikelvin.map_or(0, |v| v as u64 | 1 << 32)
             | self.critical_decikelvin.map_or(0, |c| (c as u64) << 33 | 1 << 49)
             | (self.thermal_critical as u64) << 50;
-        [OK, battery, ac | lid << 2 | light | profile | (self.button_pressed as u64) << 24 | (self.sleeping as u64) << 25 | (self.mic_mute_events as u64) << 26, hot, 0]
+        [OK, battery, ac | lid << 2 | light | profile | (self.button_pressed as u64) << 24 | (self.sleeping as u64) << 25 | (self.mic_mute_events as u64) << 26 | (self.psr_disabled as u64) << 34, hot, 0]
     }
     pub fn decode(raw: [u64; 5]) -> Result<Self, u64> {
         if raw[0] != OK { return Err(raw[0]); }
@@ -313,6 +315,7 @@ impl Sensors {
             button_pressed: m & 1 << 24 != 0,
             sleeping: m & 1 << 25 != 0,
             mic_mute_events: (m >> 26) as u8,
+            psr_disabled: m & 1 << 34 != 0,
         })
     }
 }
@@ -557,7 +560,7 @@ mod tests {
         assert_eq!(Sensors::decode(s.encode()), Ok(s));
         let s = Sensors { battery_percent: Some(41), on_ac: Some(false), battery_minutes: Some(125), battery_health: Some(93), battery_critical: true,
             brightness: Some(60), critical_decikelvin: Some(3782), thermal_critical: true, hottest_decikelvin: Some(3800), profile: Some(PROFILE_SAVER),
-            button_pressed: true, sleeping: true, mic_mute_events: 7, ..Default::default() };
+            button_pressed: true, sleeping: true, mic_mute_events: 7, psr_disabled: true, ..Default::default() };
         assert_eq!(Sensors::decode(s.encode()), Ok(s));
         // The old layout (words written before these fields existed) still decodes.
         let old = [OK, 87 | 1 << 8 | 1 << 9, 1 | 2 | 4, 3132 | 1 << 32, 0];

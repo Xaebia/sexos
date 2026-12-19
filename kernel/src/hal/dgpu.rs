@@ -207,7 +207,8 @@ pub fn firmware_op(arg: u64, arg2: u64, arg3: u64) -> [u64; 5] {
             let mut words = [0u64; 2];
             for (i, b) in o.chain.iter().take(8).enumerate() { words[i / 4] |= pack(*b) << ((i % 4) * 16); }
             let (enrolled, held) = crate::lease_handover::group_state(index as u8);
-            [w::OK, pack(o.gpu) | (o.port_alone as u64) << 16 | (o.on as u64) << 17 | (held as u64) << 18 | (enrolled as u64) << 19 | (o.chain.len().min(8) as u64) << 20 | (o.vendor as u64) << 32,
+            let loans = crate::iommu::gpu_loans_active();
+            [w::OK, pack(o.gpu) | (o.port_alone as u64) << 16 | (o.on as u64) << 17 | (held as u64) << 18 | (enrolled as u64) << 19 | (o.chain.len().min(8) as u64) << 20 | (loans as u64) << 28 | (o.vendor as u64) << 32,
              words[0], words[1], o.device as u64]
         }
         w::DGPU_PORT_D3 if o.port_alone && !o.on => {
@@ -226,6 +227,10 @@ pub fn firmware_op(arg: u64, arg2: u64, arg3: u64) -> [u64; 5] {
         }
         // Admission for a power cut: refused while a driver holds a lease behind it.
         w::DGPU_PREPARE if o.on => {
+            if crate::iommu::gpu_loans_active() {
+                serial_println!("[gpu.power] at={} action=prepare ok=0 reason=gpu_loans_active", o.gpu);
+                return [w::BUSY, 0, 0, 0, 0];
+            }
             if !crate::lease_handover::power_cut(index as u8) {
                 serial_println!("[gpu.power] at={} action=prepare ok=0 reason=lease_held", o.gpu);
                 return [w::BUSY, 0, 0, 0, 0];

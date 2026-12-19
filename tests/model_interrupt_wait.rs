@@ -29,6 +29,7 @@ pub mod apic {
     pub fn is_tsc_deadline() -> bool { false }
     pub fn sync_ticks() -> u64 { super::TICKS.load(super::Ordering::Relaxed) }
     pub fn arm_oneshot_ms(_: u64) {}
+    pub fn record_timer_irq() {}
 }
 
 type InterruptStackFrame = ();

@@ -425,3 +425,70 @@ fn runtime_d3hot_configures_pme_and_restores_d0() {
     assert_eq!((up.from, up.to, up.restored), (3, 0, true));
     assert_eq!(s.read(SSD, PM_AT + 4) & (1 << 8), 0);
 }
+
+#[test]
+fn l1_1_without_l12_threshold_upgrades_to_l1_2() {
+    let mut s = laptop();
+    let ctl1 = EXP_AT + reg::EXP_LNKCTL;
+    for b in [RP, SSD] {
+        s.space.get_mut(&b).unwrap()[(ctl1 / 4) as usize] = reg::LNKCTL_ASPM_L1;
+        // Firmware turned on L1.1 only, leaving LTR threshold and CM restore zero.
+        s.space.get_mut(&b).unwrap()[((L1SS_AT + reg::L1SS_CTL1) / 4) as usize] = 0x0A;
+    }
+    let r = run(&mut s, Policy::POWERSAVE, false);
+    let l = r.iter().next().unwrap();
+    assert_ne!(l.after & aspm::ASPM_L1_2, 0);
+    assert_ne!(l.after & aspm::PCIPM_L1_2, 0);
+    assert_eq!(l.threshold_us, 106);
+    assert_eq!(s.l1ss_ctl1(SSD) & 0xF, 0xF);
+}
+
+#[test]
+fn d3cold_entry_power_cut_and_cold_reset_restore() {
+    let mut s = laptop();
+    programmed_ssd(&mut s);
+    s.space.get_mut(&SSD).unwrap()[(PM_AT / 4) as usize] |= 1 << 31;
+    assert!(pm::supports_pme_d3cold(&mut s, SSD));
+    let before = s.space[&SSD].clone();
+    let mut saved = None;
+    let mut power_cut = false;
+    let mut cold_backing: Option<Vec<u32>> = None;
+
+    let down = pm::enter_d3cold(&mut s, SSD, true, &mut saved, |c| {
+        power_cut = true;
+        cold_backing = c.space.remove(&SSD);
+        true
+    })
+    .unwrap();
+    assert!(power_cut);
+    assert_eq!((down.from, down.to, down.cold), (pm::D0, pm::D3COLD, true));
+    assert_eq!(s.read(SSD, 0), u32::MAX);
+
+    let up = pm::exit_d3cold(&mut s, SSD, &mut saved, |c| {
+        // Cold reset wipes writable config (BARs, Command, IntLine, PCIe/L1SS/MSI) while RO IDs/CAP_PTR stay.
+        let mut reset_cfg = cold_backing.take().unwrap();
+        for i in [1usize, 4, 5, 6, 7, 8, 9, 15] { reset_cfg[i] &= 0x00FF_0000; }
+        reset_cfg[(PM_AT / 4 + 1) as usize] &= !3;
+        reset_cfg[(MSI_AT / 4) as usize] &= 0xFFFF;
+        reset_cfg[(MSI_AT / 4 + 1) as usize] = 0;
+        reset_cfg[(MSI_AT / 4 + 3) as usize] = 0;
+        reset_cfg[((EXP_AT + reg::EXP_LNKCTL) / 4) as usize] = 0;
+        reset_cfg[((L1SS_AT + reg::L1SS_CTL1) / 4) as usize] = 0;
+        c.space.insert(SSD, reset_cfg);
+        true
+    })
+    .unwrap();
+    assert_eq!((up.from, up.to, up.cold, up.restored), (pm::D3COLD, pm::D0, true, true));
+    assert_eq!(s.space[&SSD], before, "D3cold restore replays all PCI/MSI/ASPM state");
+    assert_eq!(s.read(SSD, PM_AT + 4) & (1 << 8), 0, "PME_EN cleared on wake");
+}
+
+#[test]
+fn d3cold_falls_back_to_d3hot_if_platform_power_stays_on() {
+    let mut s = laptop();
+    programmed_ssd(&mut s);
+    let mut saved = None;
+    let down = pm::enter_d3cold(&mut s, SSD, false, &mut saved, |_| false).unwrap();
+    assert_eq!((down.from, down.to, down.cold), (pm::D0, pm::D3HOT, false));
+    assert_eq!(pm::state(&mut s, SSD), Some(pm::D3HOT));
+}
