@@ -1360,7 +1360,7 @@ index 10fcf8a..2e8515b 100644
  
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 10);
  
-@@ -835,3 +850,34 @@ nvk_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
+@@ -835,3 +850,52 @@ nvk_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
        .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
     });
  }
@@ -1388,12 +1388,30 @@ index 10fcf8a..2e8515b 100644
 +   nvk_cmd_update_memory(cmd, addr, size, data);
 +}
 +
-+/* vk_device::flush_buffer_write_cp: the copy above uses FLUSH_ENABLE and the
-+ * caller's pipeline barrier orders it against later compute work.
++/* vk_device::flush_buffer_write_cp: the copy above is NV90B5 DMA.  The
++ * common builder's next barrier has srcStageMask=TOP_OF_PIPE and
++ * srcAccessMask=0, so the NVK barrier translation sees no source access to
++ * order and emits no wait.  Order the transfer write against the builder
++ * compute shaders here, before they read the IR header.
 + */
 +void
 +nvk_cmd_flush_buffer_write_cp(VkCommandBuffer commandBuffer)
 +{
++   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   const VkMemoryBarrier2 barrier = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++      .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
++      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
++      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
++   };
++   const VkDependencyInfo dep = {
++      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++      .memoryBarrierCount = 1,
++      .pMemoryBarriers = &barrier,
++   };
++   nvk_cmd_flush_wait_dep(cmd, &dep, true);
++   nvk_cmd_invalidate_deps(cmd, 1, &dep);
 +}
 diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_dispatch.c
 index 1e11684..ec12680 100644
