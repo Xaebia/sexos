@@ -69,6 +69,73 @@
 
 #include "sexos_nvk_rayquery_check_data.h"
 
+/* Compiled locally with: glslc --target-env=vulkan1.2 -fshader-stage=compute
+ * (no optimizer) atomic_probe.comp. mode: 0=control load/store, 1=plain atomicAdd[0],
+ * 2=plain atomicAdd[7] (byte offset 28), 3=semantic builder form at [0],
+ * 4=semantic builder form at [7].
+ */
+static const uint32_t atomic_probe_spv[] = {
+    0x07230203u, 0x00010500u, 0x000d000bu, 0x00000048u, 0x00000000u, 0x00020011u, 0x00000001u, 0x00020011u,
+    0x000014e1u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu,
+    0x00000000u, 0x00000003u, 0x0007000fu, 0x00000005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000bu,
+    0x0000001bu, 0x00060010u, 0x00000004u, 0x00000011u, 0x00000001u, 0x00000001u, 0x00000001u, 0x00030003u,
+    0x00000002u, 0x000001ccu, 0x00080004u, 0x455f4c47u, 0x735f5458u, 0x616c6163u, 0x6c625f72u, 0x5f6b636fu,
+    0x6f79616cu, 0x00007475u, 0x000a0004u, 0x475f4c47u, 0x4c474f4fu, 0x70635f45u, 0x74735f70u, 0x5f656c79u,
+    0x656e696cu, 0x7269645fu, 0x69746365u, 0x00006576u, 0x00080004u, 0x475f4c47u, 0x4c474f4fu, 0x6e695f45u,
+    0x64756c63u, 0x69645f65u, 0x74636572u, 0x00657669u, 0x00090004u, 0x4b5f4c47u, 0x6d5f5248u, 0x726f6d65u,
+    0x63735f79u, 0x5f65706fu, 0x616d6573u, 0x6369746eu, 0x00000073u, 0x00040005u, 0x00000004u, 0x6e69616du,
+    0x00000000u, 0x00030005u, 0x00000008u, 0x00000069u, 0x00030005u, 0x00000009u, 0x00004350u, 0x00050006u,
+    0x00000009u, 0x00000000u, 0x65646f6du, 0x00000000u, 0x00030005u, 0x0000000bu, 0x00006370u, 0x00040005u,
+    0x00000019u, 0x61746144u, 0x00000000u, 0x00050006u, 0x00000019u, 0x00000000u, 0x64726f77u, 0x00000073u,
+    0x00040005u, 0x0000001bu, 0x61746164u, 0x00000000u, 0x00030047u, 0x00000009u, 0x00000002u, 0x00050048u,
+    0x00000009u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00040047u, 0x00000018u, 0x00000006u, 0x00000004u,
+    0x00030047u, 0x00000019u, 0x00000002u, 0x00050048u, 0x00000019u, 0x00000000u, 0x00000023u, 0x00000000u,
+    0x00040047u, 0x0000001bu, 0x00000021u, 0x00000001u, 0x00040047u, 0x0000001bu, 0x00000022u, 0x00000000u,
+    0x00040047u, 0x00000047u, 0x0000000bu, 0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u,
+    0x00000002u, 0x00040015u, 0x00000006u, 0x00000020u, 0x00000000u, 0x00040020u, 0x00000007u, 0x00000007u,
+    0x00000006u, 0x0003001eu, 0x00000009u, 0x00000006u, 0x00040020u, 0x0000000au, 0x00000009u, 0x00000009u,
+    0x0004003bu, 0x0000000au, 0x0000000bu, 0x00000009u, 0x00040015u, 0x0000000cu, 0x00000020u, 0x00000001u,
+    0x0004002bu, 0x0000000cu, 0x0000000du, 0x00000000u, 0x00040020u, 0x0000000eu, 0x00000009u, 0x00000006u,
+    0x0004002bu, 0x00000006u, 0x00000012u, 0x00000000u, 0x00020014u, 0x00000013u, 0x0004002bu, 0x00000006u,
+    0x00000017u, 0x00000040u, 0x0004001cu, 0x00000018u, 0x00000006u, 0x00000017u, 0x0003001eu, 0x00000019u,
+    0x00000018u, 0x00040020u, 0x0000001au, 0x0000000cu, 0x00000019u, 0x0004003bu, 0x0000001au, 0x0000001bu,
+    0x0000000cu, 0x00040020u, 0x0000001cu, 0x0000000cu, 0x00000006u, 0x0004002bu, 0x00000006u, 0x0000001fu,
+    0x00000001u, 0x0004002bu, 0x00000006u, 0x0000002bu, 0x00000002u, 0x0004002bu, 0x0000000cu, 0x0000002fu,
+    0x00000007u, 0x0004002bu, 0x00000006u, 0x00000034u, 0x00000003u, 0x0004002bu, 0x0000000cu, 0x00000039u,
+    0x00000001u, 0x0004002bu, 0x0000000cu, 0x0000003au, 0x00000040u, 0x0004002bu, 0x0000000cu, 0x0000003bu,
+    0x00006008u, 0x0004002bu, 0x00000006u, 0x0000003cu, 0x00006048u, 0x0004002bu, 0x00000006u, 0x00000040u,
+    0x00000004u, 0x00040017u, 0x00000046u, 0x00000006u, 0x00000003u, 0x0006002cu, 0x00000046u, 0x00000047u,
+    0x0000001fu, 0x0000001fu, 0x0000001fu, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u,
+    0x000200f8u, 0x00000005u, 0x0004003bu, 0x00000007u, 0x00000008u, 0x00000007u, 0x00050041u, 0x0000000eu,
+    0x0000000fu, 0x0000000bu, 0x0000000du, 0x0004003du, 0x00000006u, 0x00000010u, 0x0000000fu, 0x0003003eu,
+    0x00000008u, 0x00000010u, 0x0004003du, 0x00000006u, 0x00000011u, 0x00000008u, 0x000500aau, 0x00000013u,
+    0x00000014u, 0x00000011u, 0x00000012u, 0x000300f7u, 0x00000016u, 0x00000000u, 0x000400fau, 0x00000014u,
+    0x00000015u, 0x00000022u, 0x000200f8u, 0x00000015u, 0x00060041u, 0x0000001cu, 0x0000001du, 0x0000001bu,
+    0x0000000du, 0x0000000du, 0x0004003du, 0x00000006u, 0x0000001eu, 0x0000001du, 0x00050080u, 0x00000006u,
+    0x00000020u, 0x0000001eu, 0x0000001fu, 0x00060041u, 0x0000001cu, 0x00000021u, 0x0000001bu, 0x0000000du,
+    0x0000000du, 0x0003003eu, 0x00000021u, 0x00000020u, 0x000200f9u, 0x00000016u, 0x000200f8u, 0x00000022u,
+    0x0004003du, 0x00000006u, 0x00000023u, 0x00000008u, 0x000500aau, 0x00000013u, 0x00000024u, 0x00000023u,
+    0x0000001fu, 0x000300f7u, 0x00000026u, 0x00000000u, 0x000400fau, 0x00000024u, 0x00000025u, 0x00000029u,
+    0x000200f8u, 0x00000025u, 0x00060041u, 0x0000001cu, 0x00000027u, 0x0000001bu, 0x0000000du, 0x0000000du,
+    0x000700eau, 0x00000006u, 0x00000028u, 0x00000027u, 0x0000001fu, 0x00000012u, 0x0000001fu, 0x000200f9u,
+    0x00000026u, 0x000200f8u, 0x00000029u, 0x0004003du, 0x00000006u, 0x0000002au, 0x00000008u, 0x000500aau,
+    0x00000013u, 0x0000002cu, 0x0000002au, 0x0000002bu, 0x000300f7u, 0x0000002eu, 0x00000000u, 0x000400fau,
+    0x0000002cu, 0x0000002du, 0x00000032u, 0x000200f8u, 0x0000002du, 0x00060041u, 0x0000001cu, 0x00000030u,
+    0x0000001bu, 0x0000000du, 0x0000002fu, 0x000700eau, 0x00000006u, 0x00000031u, 0x00000030u, 0x0000001fu,
+    0x00000012u, 0x0000001fu, 0x000200f9u, 0x0000002eu, 0x000200f8u, 0x00000032u, 0x0004003du, 0x00000006u,
+    0x00000033u, 0x00000008u, 0x000500aau, 0x00000013u, 0x00000035u, 0x00000033u, 0x00000034u, 0x000300f7u,
+    0x00000037u, 0x00000000u, 0x000400fau, 0x00000035u, 0x00000036u, 0x0000003eu, 0x000200f8u, 0x00000036u,
+    0x00060041u, 0x0000001cu, 0x00000038u, 0x0000001bu, 0x0000000du, 0x0000000du, 0x000700eau, 0x00000006u,
+    0x0000003du, 0x00000038u, 0x00000039u, 0x0000003cu, 0x0000001fu, 0x000200f9u, 0x00000037u, 0x000200f8u,
+    0x0000003eu, 0x0004003du, 0x00000006u, 0x0000003fu, 0x00000008u, 0x000500aau, 0x00000013u, 0x00000041u,
+    0x0000003fu, 0x00000040u, 0x000300f7u, 0x00000043u, 0x00000000u, 0x000400fau, 0x00000041u, 0x00000042u,
+    0x00000043u, 0x000200f8u, 0x00000042u, 0x00060041u, 0x0000001cu, 0x00000044u, 0x0000001bu, 0x0000000du,
+    0x0000002fu, 0x000700eau, 0x00000006u, 0x00000045u, 0x00000044u, 0x00000039u, 0x0000003cu, 0x0000001fu,
+    0x000200f9u, 0x00000043u, 0x000200f8u, 0x00000043u, 0x000200f9u, 0x00000037u, 0x000200f8u, 0x00000037u,
+    0x000200f9u, 0x0000002eu, 0x000200f8u, 0x0000002eu, 0x000200f9u, 0x00000026u, 0x000200f8u, 0x00000026u,
+    0x000200f9u, 0x00000016u, 0x000200f8u, 0x00000016u, 0x000100fdu, 0x00010038u,
+};
+
 #ifdef SEXOS_NVK_RQ_HOST
 #include <time.h>
 static uint64_t now_ms(void)
@@ -490,7 +557,8 @@ static uint32_t split_count;
  * --wide-blas builds a 64-triangle BLAS so leaf/morton dispatch uses full
  * workgroups instead of the partial-QMD path a 1-2 triangle build takes.
  * Both do one BLAS-only build and one submit; they do not trace. */
-enum probe_kind { PROBE_FULL = 0, PROBE_EMPTY_BUILD, PROBE_WIDE_BLAS, PROBE_HAND_BVH, PROBE_COPY };
+enum probe_kind { PROBE_FULL = 0, PROBE_EMPTY_BUILD, PROBE_WIDE_BLAS, PROBE_HAND_BVH, PROBE_COPY,
+                  PROBE_ATOMIC };
 static enum probe_kind probe_kind = PROBE_FULL;
 
 static const char *probe_mode_name(void)
@@ -503,6 +571,8 @@ static const char *probe_mode_name(void)
         return "hand-bvh";
     if (probe_kind == PROBE_COPY)
         return "copy-probe";
+    if (probe_kind == PROBE_ATOMIC)
+        return "atomic-probe";
     return split_builds ? "split-builds" : "barrier-compute-storage";
 }
 
@@ -691,6 +761,8 @@ int main(int argc, char **argv)
             probe_kind = PROBE_HAND_BVH;
         else if (strcmp(argv[i], "--copy-probe") == 0)
             probe_kind = PROBE_COPY;
+        else if (strcmp(argv[i], "--atomic-probe") == 0)
+            probe_kind = PROBE_ATOMIC;
         else
             STOP(2, "args", 2);
     }
@@ -1226,6 +1298,70 @@ int main(int argc, char **argv)
                " want=0x11223344\n", fill_ok, p[16]);
         all_ok = update_ok && fill_ok;
         free_buffer(device, &probe);
+        goto cleanup;
+    }
+    if (probe_kind == PROBE_ATOMIC) {
+        /* No AS build. A tiny compute shader runs five modes in sequence, each
+         * its own submit/fence, on the existing rays storage buffer (binding 1):
+         * 0 control load/store, 1 plain atomicAdd at word0, 2 plain atomicAdd
+         * at word7 (byte offset 28), 3 builder-semantics atomic at word0, 4
+         * builder-semantics atomic at word7. The last printed submit step names
+         * the mode that faults. */
+        VkShaderModule amod = VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo amod_info = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = sizeof(atomic_probe_spv),
+            .pCode = atomic_probe_spv,
+        };
+        CHECK(30, "atomic_shader", vkCreateShaderModule(device, &amod_info, NULL, &amod));
+        VkComputePipelineCreateInfo apinfo = {
+            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .stage = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                .module = amod,
+                .pName = "main",
+            },
+            .layout = pl,
+        };
+        VkPipeline apipe = VK_NULL_HANDLE;
+        CHECK(31, "atomic_pipeline",
+              vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &apinfo, NULL, &apipe));
+        if (rays.size < 64 * sizeof(uint32_t))
+            STOP(32, "atomic_rays_size", 0);
+        memset(rays.map, 0, rays.size);
+        static const char *const anames[5] = {
+            "atomic_control", "atomic_plain0", "atomic_plain28",
+            "atomic_sem0", "atomic_sem28",
+        };
+        for (uint32_t m = 0; m < 5; m++) {
+            uint32_t *w = rays.map;
+            printf("[nvk.rayquery] atomic-probe mode=%" PRIu32 " %s start word0=%" PRIu32
+                   " word7=%" PRIu32 "\n", m, anames[m], w[0], w[7]);
+            CHECK(21, "begin_atomic", begin(cmd));
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, apipe);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set,
+                                    0, NULL);
+            vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(m), &m);
+            vkCmdDispatch(cmd, 1, 1, 1);
+            VkMemoryBarrier hb = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+            };
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, NULL, 0, NULL);
+            CHECK(22, "end_atomic", vkEndCommandBuffer(cmd));
+            submit_step = anames[m];
+            CHECK(23, "atomic_submit", submit_wait(device, queue, cmd, fence));
+            printf("[nvk.rayquery] atomic-probe mode=%" PRIu32 " %s done word0=%" PRIu32
+                   " word7=%" PRIu32 "\n", m, anames[m], w[0], w[7]);
+        }
+        uint32_t *w = rays.map;
+        int atomic_ok = w[0] == 3 && w[7] == 2;
+        printf("[nvk.rayquery] atomic-probe result ok=%d word0=%" PRIu32
+               " word7=%" PRIu32 " want=3/2\n", atomic_ok, w[0], w[7]);
+        all_ok = atomic_ok;
         goto cleanup;
     }
     {
