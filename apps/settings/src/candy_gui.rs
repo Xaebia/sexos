@@ -919,7 +919,7 @@ impl SidebarView {
             "storage" => return SidebarView::Install,
             "updates" => return SidebarView::Updates,
             "setup" => return SidebarView::About,
-            "privacy" => return SidebarView::Privacy,
+            "privacy" | "files" => return SidebarView::Privacy,
             _ => {}
         }
         KEYS.iter().find(|k| k.section() == sec).and_then(|k| panes::pane_of(k.id)).unwrap_or(SidebarView::SystemPage(idx))
@@ -1281,6 +1281,13 @@ pub enum UiAction {
     ResetCloseOverrides,
     /// Clear one remembered per-app close override bit (`0..=30`).
     ResetCloseOverride(u8),
+    /// Multi-monitor topology refresh & arrangement (`Display` pane).
+    RefreshMonitors,
+    ArrangeSecondary(u8),
+    /// USB Fingerprint & FIDO2 Security Key actions (`Privacy` pane).
+    RefreshHardwareAuth,
+    EnrollFingerprint,
+    WinkFidoKey,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1541,6 +1548,15 @@ pub struct GuiState {
     pub keychain: KeychainState,
     /// "Add your phone" (Wink) while its sheet is open.
     pub wink: Option<WinkSheet>,
+    pub monitor_count: u16,
+    pub monitor_vw: u16,
+    pub monitor_vh: u16,
+    pub monitor_mirror: bool,
+    pub fp_ready: bool,
+    pub fp_enrolled: u8,
+    pub fp_matched: u32,
+    pub fido_present: bool,
+    pub fido_wink: bool,
 }
 
 /// What the Wink sheet shows: the live code and how far the phone has got.
@@ -1594,6 +1610,15 @@ impl GuiState {
             account: AccountState::new(),
             keychain: KeychainState::new(),
             wink: None,
+            monitor_count: 1,
+            monitor_vw: 0,
+            monitor_vh: 0,
+            monitor_mirror: false,
+            fp_ready: false,
+            fp_enrolled: 0,
+            fp_matched: 0,
+            fido_present: false,
+            fido_wink: false,
         }
     }
 
@@ -1991,6 +2016,8 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
         let mut used = panes::render_groups(buf, w, h, g, gui, m, &pal, cx, content_y, cw, groups, body_top, body_bottom);
         if gui.view == SidebarView::Apps {
             used += render_close_overrides_card(buf, w, h, g, gui, m, &pal, cx, content_y + used, cw, body_top, body_bottom);
+        } else if gui.view == SidebarView::Display {
+            used += render_monitors_card(buf, w, h, g, gui, &pal, cx, content_y + used, cw);
         }
         used
     } else {
@@ -2313,6 +2340,17 @@ fn render_privacy(
     draw_segmented(buf, w, h, g, gui, pal, x + 150, y + 74, cw - 164, &[b"Ask", b"Deny", b"Allow"], mic_v, |i| UiAction::SetSettingValue(id::FIRST_RUN_MICROPHONE, i as i32));
     y += 130;
 
+    // Content Search Indexing & Trash Auto-Empty (files.content_index / files.trash_auto_empty_days).
+    draw_noir_card(buf, w, h, x, y, cw, 118, 10, pal);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 28, 13, b"Search Index & Trash", pal.text);
+    let idx_v = if m.values.flag(id::CONTENT_INDEX) { 1usize } else { 0usize };
+    let trash_v = if m.values.value(id::TRASH_AUTO_EMPTY_DAYS) > 0 { 1usize } else { 0usize };
+    draw_sans(buf, w, h, g, x + 14, y + 40, 170, b"Home content indexing", pal.text);
+    draw_segmented(buf, w, h, g, gui, pal, x + 190, y + 34, cw - 204, &[b"Off", b"On"], idx_v, |i| UiAction::SetSettingValue(id::CONTENT_INDEX, i as i32));
+    draw_sans(buf, w, h, g, x + 14, y + 80, 170, b"Auto-empty Trash", pal.text);
+    draw_segmented(buf, w, h, g, gui, pal, x + 190, y + 74, cw - 204, &[b"Off (Never)", b"30 Days"], trash_v, |i| UiAction::SetSettingValue(id::TRASH_AUTO_EMPTY_DAYS, if i == 0 { 0 } else { 30 }));
+    y += 130;
+
     // Per-App Permissions List (`grants::Row`).
     let rows_h = if gui.grant_count == 0 { 64 } else { 36 + gui.grant_count as i32 * 40 };
     draw_noir_card(buf, w, h, x, y, cw, rows_h, 10, pal);
@@ -2419,7 +2457,107 @@ fn render_privacy(
         }
     }
     y += perm_card_h + 12;
+
+    // Hardware Biometrics (Fingerprint) & FIDO2 CTAP2 Security Key card.
+    let auth_h = 128;
+    draw_noir_card(buf, w, h, x, y, cw, auth_h, 10, pal);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 120, 13, b"Hardware Biometrics & Security Keys", pal.text);
+    let ref_act = UiAction::RefreshHardwareAuth;
+    draw_candy_button(buf, w, h, x + cw - 86, y + 8, 72, 22, 6, ButtonStyle::Normal, gui.btn_state(ref_act), pal);
+    draw_sans_sm(buf, w, h, g, x + cw - 74, y + 12, 54, b"Refresh", pal.text);
+    gui.push_hit(x + cw - 86, y + 8, 72, 22, ref_act);
+
+    let fp_row_y = y + 40;
+    let mut fp_line = [0u8; 64];
+    let fp_len = {
+        let mut idx = 0usize;
+        let msg: &[u8] = if gui.fp_ready { b"Fingerprint sensor ready" } else { b"No USB fingerprint sensor" };
+        let n = msg.len().min(fp_line.len());
+        fp_line[..n].copy_from_slice(&msg[..n]);
+        idx += n;
+        if gui.fp_ready {
+            let suffix = b" (enrolled: ";
+            let k = suffix.len().min(fp_line.len() - idx);
+            fp_line[idx..idx + k].copy_from_slice(&suffix[..k]);
+            idx += k;
+            if idx < fp_line.len() {
+                fp_line[idx] = b'0' + (gui.fp_enrolled % 10);
+                idx += 1;
+            }
+            if idx < fp_line.len() {
+                fp_line[idx] = b')';
+                idx += 1;
+            }
+        }
+        idx
+    };
+    draw_sans(buf, w, h, g, x + 14, fp_row_y + 4, cw - 160, &fp_line[..fp_len], pal.text);
+    let enroll_act = UiAction::EnrollFingerprint;
+    draw_candy_button(
+        buf, w, h, x + cw - 134, fp_row_y, 120, 26, 6,
+        if gui.fp_ready { ButtonStyle::Active } else { ButtonStyle::Normal },
+        gui.btn_state(enroll_act), pal,
+    );
+    draw_sans_sm(buf, w, h, g, x + cw - 122, fp_row_y + 6, 100, b"Enroll Finger", pal.text);
+    gui.push_hit(x + cw - 134, fp_row_y, 120, 26, enroll_act);
+
+    let fido_row_y = y + 82;
+    let fido_msg: &[u8] = if gui.fido_present { b"FIDO2 CTAP2 security key attached" } else { b"No FIDO2 security key attached" };
+    draw_sans(buf, w, h, g, x + 14, fido_row_y + 4, cw - 160, fido_msg, pal.text);
+    let wink_act = UiAction::WinkFidoKey;
+    draw_candy_button(
+        buf, w, h, x + cw - 134, fido_row_y, 120, 26, 6,
+        if gui.fido_present && gui.fido_wink { ButtonStyle::Active } else { ButtonStyle::Normal },
+        gui.btn_state(wink_act), pal,
+    );
+    draw_sans_sm(buf, w, h, g, x + cw - 118, fido_row_y + 6, 96, b"Wink Key", pal.text);
+    gui.push_hit(x + cw - 134, fido_row_y, 120, 26, wink_act);
+
+    y += auth_h + 12;
     y - start_y
+}
+
+fn render_monitors_card(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    g: &mut Glyphs,
+    gui: &mut GuiState,
+    pal: &CandyPalette,
+    x: i32,
+    y: i32,
+    cw: i32,
+) -> i32 {
+    let card_h = 104;
+    draw_noir_card(buf, w, h, x, y, cw, card_h, 10, pal);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 110, 13, b"Multi-Monitor Arrangement", pal.text);
+    let ref_act = UiAction::RefreshMonitors;
+    draw_candy_button(buf, w, h, x + cw - 86, y + 8, 72, 22, 6, ButtonStyle::Normal, gui.btn_state(ref_act), pal);
+    draw_sans_sm(buf, w, h, g, x + cw - 74, y + 12, 54, b"Refresh", pal.text);
+    gui.push_hit(x + cw - 86, y + 8, 72, 22, ref_act);
+
+    let sub: &[u8] = if gui.monitor_count > 1 {
+        b"Multiple displays connected: choose Extended or Mirror layout"
+    } else {
+        b"Connect an external USB-C/DisplayPort/HDMI monitor to extend"
+    };
+    draw_sans_sm(buf, w, h, g, x + 14, y + 32, cw - 28, sub, pal.text_dim);
+
+    let by = y + 60;
+    let btns: [(&[u8], u8); 3] = [(b"Extend Right", 1), (b"Extend Left", 0), (b"Mirror", 4)];
+    for (idx, (lbl, kind)) in btns.iter().enumerate() {
+        let bx = x + 14 + idx as i32 * 116;
+        let act = UiAction::ArrangeSecondary(*kind);
+        let style = if (*kind == 4 && gui.monitor_mirror) || (*kind == 1 && !gui.monitor_mirror && gui.monitor_count > 1) {
+            ButtonStyle::Active
+        } else {
+            ButtonStyle::Normal
+        };
+        draw_candy_button(buf, w, h, bx, by, 108, 28, 7, style, gui.btn_state(act), pal);
+        draw_sans_sm(buf, w, h, g, bx + 12, by + 7, 90, lbl, pal.text);
+        gui.push_hit(bx, by, 108, 28, act);
+    }
+    card_h + 12
 }
 
 #[allow(clippy::too_many_arguments)]

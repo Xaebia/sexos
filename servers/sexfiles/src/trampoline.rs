@@ -352,6 +352,17 @@ pub extern "C" fn trampoline_main() {
             if caller==3{crate::fs_service::give(msg.arg0,msg.arg1,msg.arg2);}
             continue;
         }
+        if msg.type_id==sex_pdx::file_chooser::OP_FILE_CHOOSER_DATA{
+            if caller==3{crate::fs_service::portal_data_chunk([msg.arg0,msg.arg1,msg.arg2]);}
+            continue;
+        }
+        if msg.type_id==sex_pdx::file_chooser::OP_FILE_CHOOSER_GRANT{
+            if caller==3{
+                let word=crate::fs_service::grant_portal_path(msg.arg0 as u32,msg.arg1,msg.arg2);
+                reply_fast_queued!(caller,word);
+            }
+            continue;
+        }
         if msg.type_id==sex_pdx::program_store::OP_BIND{
             if caller==3{crate::fs_service::bind(msg.arg0 as u32,msg.arg1 as u32);}
             continue;

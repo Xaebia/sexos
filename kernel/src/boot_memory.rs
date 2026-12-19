@@ -1011,7 +1011,7 @@ pub fn class_bar(pd:&ProtectionDomain,dev:&crate::hal::pci::PciDevice,slot:u64,k
 /// service already holds its pool from `init`.
 pub fn class_dma(pd_id:u32,kind:crate::device_lease::Kind){
     require_boot();
-    if matches!(kind,crate::device_lease::Kind::Ahci|crate::device_lease::Kind::SerialIo) { return; }
+    if kind.skips_class_dma() { return; }
     let (region,bytes)=kind.dma();
     dma_at(pd_id,kind.dma_slot(),region,bytes);
     if kind==crate::device_lease::Kind::Wifi { firmware_pack(pd_id, sex_pdx::pci_command::SLOT_WIFI_FIRMWARE, sex_pdx::pci_command::WIFI_FIRMWARE_REGION_ID); }
