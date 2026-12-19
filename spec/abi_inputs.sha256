@@ -82,7 +82,7 @@ abdd8e52815f29c8d67e409906f4ddf0e1d5f9c5446d1a314a306da29bf50f26  crates/sex-pdx
 
 eac0c2eb5f726f3cfac35fc4ce3f4d3d8eb64fedb7879de9d2f9620ab2a48994  crates/sex-pdx/src/paging.rs
 
-04d0affed34c207205ad2e350eb785e6fb52f9f0e35b8420277091c9b8cf773c  crates/sex-pdx/src/program_memory.rs
+f57087a1901a6d3026a254991b4cbfa4094d8ed04c9b95c995bc83559b5afa27  crates/sex-pdx/src/program_memory.rs
 
 4ae3aa64fe8ff756b72ce335f015fda352f2f719b8ad8ef5a06b79e0f246d35c  crates/sex-pdx/src/program_store.rs
 
@@ -142,7 +142,7 @@ f9bf5f1c92e000b7ed9072fe3e6343e3738ca61ce544f649ec02829e35b1142a  crates/sex-pro
 
 bb26c87962fd27b2fadfa620f3b5292aa6e1eb0cc569cb81e44cea9c3146fdea  crates/silkbar-model/src/lib.rs
 
-5711f24202a663ca3424491089d61a139651f790bb41a59899cd3382e6173f82  kernel/src/app_resources.rs
+7efc677ee2470008c7f2aa61bacee83db2a6cc071a201d21c38312a9a0d5632e  kernel/src/app_resources.rs
 
 f6246b2ba9d3c3aa8354736e5a1f51f9b55972b078efa2008a9e3d0e259125b3  kernel/src/boot_display_state.rs
 
@@ -180,7 +180,7 @@ cae67c2ff9adc1e53c84114f80246865f1b7dd70b6a2718098d45738ed846fda  kernel/src/ipc
 
 ebf4f5f735b80f64ec5367fe708805882c764d02a846faa8858a58a28aa45235  kernel/src/svm.rs
 
-69428df554c33981b64368d1466b3625d69419f08bd85ac1c88ca91ba8404ea1  kernel/src/syscalls/mod.rs
+996a25b7c8ad375cea41a2de2f15360539c93c8ccc1b2c05f6fc6b617efd2436  kernel/src/syscalls/mod.rs
 
 d96aa774f2c9ddf72f5fca8c9aa31e6127d182038f9bff826faa5e55ef8083eb  kernel/src/trust_source.rs
 
