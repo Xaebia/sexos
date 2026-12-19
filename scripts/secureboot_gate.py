@@ -59,9 +59,11 @@ def boot(disk: Path, vars_fd: Path, log: Path, seconds: int, want=None):
            '-drive', f'if=pflash,format=raw,unit=1,file={v}',
            '-drive', f'if=none,id=d0,format=raw,file={disk}', '-device', 'virtio-blk-pci,drive=d0,bootindex=1',
            '-serial', f'file:{log}', '-monitor', 'none', '-display', 'none', '-net', 'none']
-    if os.path.exists('/dev/kvm'):
+    # A runner can have /dev/kvm that its user may not open; QEMU then exits at once.
+    if os.access('/dev/kvm', os.R_OK | os.W_OK):
         cmd[1:1] = ['-enable-kvm', '-cpu', 'host']
-    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    err = open(log.with_suffix('.qemu.txt'), 'w')
+    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err)
     end = time.time() + seconds
     text = ''
     try:
@@ -71,7 +73,7 @@ def boot(disk: Path, vars_fd: Path, log: Path, seconds: int, want=None):
             if want and re.search(want, text):
                 break
     finally:
-        p.kill(); p.wait()
+        p.kill(); p.wait(); err.close()
     return plain(log.read_text(errors='replace')) if log.exists() else text
 
 
@@ -162,6 +164,9 @@ def main():
         if not ok:
             tail = '\n'.join(text.strip().splitlines()[-15:])
             print(f'--- {name} serial (last lines) ---\n{tail}\n---')
+            qemu = log.with_suffix('.qemu.txt')
+            if qemu.exists() and qemu.read_text(errors='replace').strip():
+                print(f'--- {name} qemu ---\n{qemu.read_text(errors="replace").strip()}\n---')
         if not a.keep:
             shutil.rmtree(out / name / 'tree', ignore_errors=True)
             disk.unlink(missing_ok=True)

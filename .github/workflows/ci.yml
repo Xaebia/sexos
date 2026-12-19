@@ -786,6 +786,7 @@ jobs:
       run: |
         bash scripts/ci/apt_install.sh efitools sbsigntool ovmf gdisk mtools
         python3 -m pip install --quiet --break-system-packages virt-firmware
+        if [ -e /dev/kvm ]; then sudo chmod a+rw /dev/kvm || true; fi
         python3 scripts/secureboot_gate.py --tree iso_root --out "$RUNNER_TEMP/editions/secureboot"
     - name: Compose the Server image
       run: python3 scripts/compose_edition.py server --out "$RUNNER_TEMP/editions/server" --iso
