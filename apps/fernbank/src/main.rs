@@ -10,8 +10,12 @@
 //!
 //! `run fernbank [--spawn plaza|car|surf|skydive|harbor|lookout]
 //! [--project Game.fpproject] [--fullscreen] [--frames N] [--width W --height H]`.
-//! Serial lines for the x17 check: `[fpkit.ready]`, `[fpkit.frame]` (first four,
-//! then every 600th), `[fpkit.closed]`, or `[fpkit.novulkan]` / `[fpkit.error]`.
+//! Serial lines for the x17 check, each ending in `app=fernbank` (so
+//! `hw fernbank` finds them): `[fpkit.start]`, `[fpkit.nvk]`, `[fpkit.stage]`,
+//! `[fpkit.ready]`, `[fpkit.frame]` (first four, then every 30th),
+//! `[fpkit.closed] frames=N`; `[fpkit.alive]` every 5 s from a watch thread
+//! (stage, frames, heap asked for); on failure `[fpkit.panic]`, `[fpkit.oom]`,
+//! `[fpkit.novulkan]` or `[fpkit.error]`.
 /// The six calls Mesa NVK's archive makes into the program (GPU service
 /// ring, yield, windows), shared with every Mesa program on SexOS.
 #[cfg(feature = "nvk")]
@@ -21,7 +25,79 @@ mod nvk_platform;
 use foreplay_showcase::play::host::{HostSession, Key, Mouse};
 use sex_libc as _;
 use sex_std::sex_app::{sound::Sound, Event};
-use std::time::Instant;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+/// One serial line, tagged so `hw fernbank` finds it.
+fn log(line: &str) {
+    sex_std::record(&format!("{line} app=fernbank"));
+}
+
+/// Where the run is, for the watch thread: an index into `STAGES`.
+static STAGE: AtomicUsize = AtomicUsize::new(0);
+const STAGES: [&str; 6] = ["start", "nvk", "window", "engine-load", "playing", "closing"];
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+/// Bytes the program holds from its heap right now (by this allocator).
+static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+fn stage(i: usize) {
+    STAGE.store(i, Relaxed);
+    log(&format!("[fpkit.stage] {} heap_mb={}", STAGES[i], HEAP_BYTES.load(Relaxed) >> 20));
+}
+
+/// The system heap, counting bytes and naming a refused allocation on the
+/// serial record (std aborts after it with only a console message).
+struct Counted;
+unsafe impl GlobalAlloc for Counted {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc(l) };
+        self.note(p, l.size());
+        p
+    }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc_zeroed(l) };
+        self.note(p, l.size());
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        HEAP_BYTES.fetch_sub(l.size(), Relaxed);
+        unsafe { System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+        let q = unsafe { System.realloc(p, l, new) };
+        if q.is_null() {
+            self.note(q, new);
+        } else {
+            HEAP_BYTES.fetch_sub(l.size(), Relaxed);
+            HEAP_BYTES.fetch_add(new, Relaxed);
+        }
+        q
+    }
+}
+impl Counted {
+    fn note(&self, p: *mut u8, size: usize) {
+        if p.is_null() {
+            // Once only: recording may itself need the heap.
+            static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if TOLD.swap(true, Relaxed) {
+                return;
+            }
+            // No allocation here: a fixed buffer only.
+            let mut buf = [0u8; 160];
+            let mut w = std::io::Cursor::new(&mut buf[..]);
+            let _ = std::io::Write::write_fmt(&mut w, format_args!(
+                "[fpkit.oom] asked={size} held_mb={} stage={} app=fernbank",
+                HEAP_BYTES.load(Relaxed) >> 20, STAGES[STAGE.load(Relaxed)]));
+            let n = w.position() as usize;
+            sex_std::record(std::str::from_utf8(&buf[..n]).unwrap_or("[fpkit.oom] app=fernbank"));
+        } else {
+            HEAP_BYTES.fetch_add(size, Relaxed);
+        }
+    }
+}
+#[global_allocator]
+static ALLOC: Counted = Counted;
 
 /// Without the `nvk` feature nothing provides the Vulkan entry: answer every
 /// lookup with null, and never build the renderer (wgpu would abort on it).
@@ -80,9 +156,23 @@ fn main() {
         }
     }
     sex_std::name_window(b"Fernbank Island");
+    log(&format!("[fpkit.start] args={:?} frames_limit={frames_limit:?}", args));
+    // A panic aborts (panic = "abort") with its message only in the console:
+    // put it on the serial record too.
+    std::panic::set_hook(Box::new(|info| {
+        log(&format!("[fpkit.panic] stage={} {info}", STAGES[STAGE.load(Relaxed)]));
+    }));
+    // A watch thread, so a long load or a hang still says where it is.
+    let started = Instant::now();
+    let _ = std::thread::Builder::new().name("fpkit-watch".into()).spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(5));
+        log(&format!("[fpkit.alive] stage={} frames={} heap_mb={} t={}s",
+            STAGES[STAGE.load(Relaxed)], FRAMES.load(Relaxed), HEAP_BYTES.load(Relaxed) >> 20,
+            started.elapsed().as_secs()));
+    });
 
     if cfg!(not(feature = "nvk")) {
-        sex_std::record("[fpkit.novulkan] this build has no Vulkan driver (build with --features nvk)");
+        log("[fpkit.novulkan] this build has no Vulkan driver (build with --features nvk)");
         show_message(&[
             "Fernbank Island",
             "This build has no Vulkan driver linked in.",
@@ -93,15 +183,17 @@ fn main() {
 
     #[cfg(feature = "nvk")]
     {
+        stage(1);
         // What a Vulkan loader does first: agree the ICD interface version.
         unsafe extern "C" {
             fn vk_icdNegotiateLoaderICDInterfaceVersion(version: *mut u32) -> i32;
         }
         let mut v: u32 = 5;
         let r = unsafe { vk_icdNegotiateLoaderICDInterfaceVersion(&mut v) };
-        sex_std::record(&format!("[fpkit.nvk] icd interface v{v} result={r}"));
+        log(&format!("[fpkit.nvk] icd interface v{v} result={r}"));
     }
 
+    stage(2);
     let window = sex_std::window();
     if fullscreen {
         window.set_fullscreen(true);
@@ -110,17 +202,19 @@ fn main() {
     if !args.iter().any(|a| a == "--width") {
         args.extend(["--width".into(), w.max(320).to_string(), "--height".into(), h.max(180).to_string()]);
     }
+    stage(3);
     let mut session = match HostSession::new(&args) {
         Ok(s) => s,
         Err(e) => {
-            sex_std::record(&format!("[fpkit.error] {e}"));
+            log(&format!("[fpkit.error] {e}"));
             show_message(&["Fernbank Island could not start:", &e]);
             return;
         }
     };
     let (sw, sh) = session.size();
-    sex_std::record(&format!("[fpkit.ready] {sw}x{sh} rate={}", session.sample_rate()));
+    log(&format!("[fpkit.ready] {sw}x{sh} rate={}", session.sample_rate()));
 
+    stage(4);
     let mut sound = Sound::open();
     if let Some(s) = sound.as_mut() {
         s.set_rate(session.sample_rate());
@@ -172,8 +266,9 @@ fn main() {
         blit(img.as_raw(), page);
         window.show_frame(fw as usize, fh as usize);
         n += 1;
-        if n <= 4 || n % 600 == 0 {
-            sex_std::record(&format!("[fpkit.frame] n={n} t={:.2} {:.1}ms", session.time(), dt * 1000.0));
+        FRAMES.store(n, Relaxed);
+        if n <= 4 || n % 30 == 0 {
+            log(&format!("[fpkit.frame] n={n} t={:.2} {:.1}ms", session.time(), dt * 1000.0));
         }
         if let Some(s) = sound.as_mut() {
             let want = s.room().min(mix.len());
@@ -186,5 +281,6 @@ fn main() {
             break;
         }
     }
-    sex_std::record(&format!("[fpkit.closed] frames={n} t={:.2}", session.time()));
+    stage(5);
+    log(&format!("[fpkit.closed] frames={n} t={:.2}", session.time()));
 }
