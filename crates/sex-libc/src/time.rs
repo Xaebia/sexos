@@ -502,39 +502,6 @@ pub unsafe extern "C" fn strptime(s: *const c_char, fmt: *const c_char, tm: *mut
     }
 }
 
-static UTC_NAME: [c_char; 4] = [b'U' as c_char, b'T' as c_char, b'C' as c_char, 0];
-
-#[repr(transparent)]
-pub struct SyncCharPtr(pub *mut c_char);
-unsafe impl Sync for SyncCharPtr {}
-
-/// POSIX `<time.h>` timezone globals (`extern char *tzname[2]; extern int daylight; extern long timezone;`).
-/// SexOS clocks report UTC, so both standard and DST names point to `"UTC"`.
-#[allow(non_upper_case_globals)]
-#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
-pub static mut tzname: [SyncCharPtr; 2] = [
-    SyncCharPtr(UTC_NAME.as_ptr().cast_mut()),
-    SyncCharPtr(UTC_NAME.as_ptr().cast_mut()),
-];
-#[allow(non_upper_case_globals)]
-#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
-pub static mut daylight: c_int = 0;
-#[allow(non_upper_case_globals)]
-#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
-pub static mut timezone: c_long = 0;
-
-/// POSIX `tzset`: keeps `tzname`, `daylight`, and `timezone` initialized to UTC.
-#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
-pub extern "C" fn tzset() {
-    unsafe {
-        let utc = UTC_NAME.as_ptr().cast_mut();
-        let tz = core::ptr::addr_of_mut!(tzname);
-        (*tz)[0] = SyncCharPtr(utc);
-        (*tz)[1] = SyncCharPtr(utc);
-        *core::ptr::addr_of_mut!(daylight) = 0;
-        *core::ptr::addr_of_mut!(timezone) = 0;
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -592,8 +559,8 @@ mod tests {
         tzset();
         unsafe {
             let tz = &*core::ptr::addr_of!(tzname);
-            let s0 = core::ffi::CStr::from_ptr(tz[0].0.cast_const());
-            let s1 = core::ffi::CStr::from_ptr(tz[1].0.cast_const());
+            let s0 = core::ffi::CStr::from_ptr(tz[0]);
+            let s1 = core::ffi::CStr::from_ptr(tz[1]);
             assert_eq!(s0.to_str().unwrap(), "UTC");
             assert_eq!(s1.to_str().unwrap(), "UTC");
             assert_eq!(core::ptr::addr_of!(daylight).read(), 0);
