@@ -22,7 +22,7 @@ fetches Xaebia/sexos master and, when tools/x17/x17_auto.py there differs, copie
 itself and restarts. Only merged master is taken (reviewed, CI-gated, the same source as
 tools/x17_release.py); files dropped next to the helper never change its code.
 """
-import json, os, subprocess, sys, tempfile, time
+import json, os, socket, subprocess, sys, tempfile, time
 from pathlib import Path
 
 SEX = Path.home() / 'Projects/Sex'
@@ -142,14 +142,33 @@ def mac_ip():
     return '192.168.1.177'
 
 
+CONTROL = ('127.0.0.1', 7179)  # tether-bridge's control port (one JSON line in, one out)
+SLOW_BYTES_PER_S = 256 * 1024  # x17 Wi-Fi writes run ~0.7 MB/s; allow for a slow night
+
+
 def bridge_write(local: Path, remote: str):
-    """(ok, reply) for one file written through the bridge, judged as tools/x17_release.py does."""
-    r = subprocess.run([str(BRIDGE), 'call', 'fs_write', json.dumps({'path': remote, 'local_path': str(local)})],
-                       capture_output=True, text=True, timeout=1800)
+    """(ok, reply) for one file written through the bridge, judged as tools/x17_release.py does.
+
+    The bridge gives fs_write 600 s unless the request names a longer timeout_ms, and the
+    `tether-bridge call` command cannot. A model file (1-2 GB at ~0.7 MB/s) needs far
+    longer, so ask the control port directly with a timeout sized to the file."""
+    size = local.stat().st_size
+    secs = max(600, size // SLOW_BYTES_PER_S + 120)
+    req = json.dumps({'method': 'fs_write', 'caller': 'x17-auto', 'timeout_ms': secs * 1000,
+                      'params': {'path': remote, 'local_path': str(local)}})
     try:
-        reply = json.loads(r.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        return False, (r.stdout + r.stderr)[-300:]
+        with socket.create_connection(CONTROL, timeout=30) as s:
+            s.settimeout(secs + 60)
+            s.sendall(req.encode() + b'\n')
+            buf = b''
+            while not buf.endswith(b'\n'):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+        reply = json.loads(buf.decode(errors='replace').strip().splitlines()[-1])
+    except (OSError, ValueError, IndexError) as e:
+        return False, f'control port: {e}'[:300]
     return reply.get('ok') is True, str(reply)[:300]
 
 
