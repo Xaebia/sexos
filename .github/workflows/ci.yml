@@ -1459,6 +1459,10 @@ jobs:
       run: |
         truncate -s 1G "$RUNNER_TEMP/blank-git.img"
         python3 scripts/git_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-git.img" --out "$RUNNER_TEMP/sexos-runtime/git"
+    - name: coreutils (uutils) runs cp, head, tail, sort and wc typed in Spindle
+      run: |
+        truncate -s 1G "$RUNNER_TEMP/blank-coreutils.img"
+        python3 scripts/coreutils_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-coreutils.img" --out "$RUNNER_TEMP/sexos-runtime/coreutils"
     - name: Python 3.13 interpreter (CPython)
       run: python3 scripts/python_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/python"
     - name: Store program and the +pkg run grant
