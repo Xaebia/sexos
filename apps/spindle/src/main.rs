@@ -107,6 +107,9 @@ mod tui_commands;
 mod hw_command;
 /// What Shell was last told about this window holding the installer link.
 static mut HOLDS_SENT: Option<bool> = None;
+/// When Shell was last told; a held link is told again every heartbeat so one lost
+/// message can't leave Shell thinking nothing holds it.
+static mut HOLDS_AT: u64 = 0;
 mod tether_command;
 mod desk;
 mod autoconf;
@@ -2926,7 +2929,7 @@ pub extern "C" fn _start() -> ! {
             let before=sb.total_lines;
             unsafe{(*core::ptr::addr_of_mut!(tether_command::TETHER)).step(sb,fetch_command::FETCH.region_in_use(),now);}
             // Shell parks this window on Close (instead of ending it) while it holds the link.
-            {let holds=unsafe{tether_command::TETHER.active()};if unsafe{HOLDS_SENT}!=Some(holds){match sex_pdx::pdx_call_checked(SLOT_SHELL,sex_pdx::spindle_status::OP_HOLDS_LINK,catalog.target_pd as u64|((catalog.task_id as u64)<<32),holds as u64,0){Err(sex_pdx::ERR_SERVICE_NOT_READY)=>{},r=>{if r.is_err(){sex_pdx::serial_record!("[spindle.tether.holds] refused=1");}unsafe{HOLDS_SENT=Some(holds);}}}}}
+            {let holds=unsafe{tether_command::TETHER.active()};if unsafe{HOLDS_SENT}!=Some(holds)||(holds&&now.saturating_sub(unsafe{HOLDS_AT})>=tether_proto::link::HEARTBEAT_MS){match sex_pdx::pdx_call_checked(SLOT_SHELL,sex_pdx::spindle_status::OP_HOLDS_LINK,catalog.target_pd as u64|((catalog.task_id as u64)<<32),holds as u64,0){Err(sex_pdx::ERR_SERVICE_NOT_READY)=>{},r=>{if r.is_err(){sex_pdx::serial_record!("[spindle.tether.holds] refused=1");}else if unsafe{HOLDS_SENT}!=Some(holds){sex_pdx::serial_record!("[spindle.tether.holds] target={} holds={}",catalog.target_pd,holds as u8);}unsafe{HOLDS_SENT=Some(holds);HOLDS_AT=now;}}}}}
             // Which window holds the installer link, for a Whorl window opened later and the Tether app.
             {let mut rec=[0u8;tether_proto::link::RECORD_BYTES];if unsafe{(*core::ptr::addr_of_mut!(tether_command::TETHER)).link_report(catalog.target_pd,now,&mut rec)}{unsafe{(*core::ptr::addr_of_mut!(autoconf::AUTOCONF)).queue_link(&rec);}}}
             unsafe{(*core::ptr::addr_of_mut!(wifi_command::WIFI)).step(sb,now);}
