@@ -1761,11 +1761,12 @@ pub fn handle(caller: u32, caller_task: u32, a: u64, offset: u64, length: u64) -
             let bound = unsafe { (*core::ptr::addr_of!(BINDINGS))[k] };
             // A program may eject (UNMOUNT) a volume its grant covers whole, checked with
             // its other paths below; mounting stays Spindle's. Tatami Settings may also
-            // invoke the safe partition installer (`w::INSTALL`).
+            // invoke the safe partition installer (`w::INSTALL`) and signed self-updater
+            // (`w::UPDATE`, with paths confined to `/data/tatami`).
             // The system-installed Tether may apply a signed update (Full Control on its
             // side): Files still checks the release signature, the version and the image.
             if r.kind == w::MOUNT
-                || (r.kind == w::UPDATE && !bound.is_some_and(|b| is_system_tether(&b)))
+                || (r.kind == w::UPDATE && !bound.is_some_and(|b| is_system_tether(&b) || is_settings(&b)))
                 || (r.kind == w::INSTALL && !bound.is_some_and(|b| is_settings(&b)))
             {
                 return w::reply(r.seq, w::DENIED, 0);
@@ -1886,8 +1887,41 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         let path_len = (r.path_len as usize).min(w::PATH_BYTES);
         let mut path = [0u8; w::PATH_BYTES];
         path[..path_len].copy_from_slice(&region[..path_len]);
+        let binding = program.and_then(|k| unsafe { (*core::ptr::addr_of!(BINDINGS))[k] });
+        let mut confined = [0u8; w::PATH_BYTES];
+        let mut confined_len = 0usize;
+        let run_paths: &[u8] = if let Some(b) = binding.filter(|b| is_settings(b)) {
+            let raw = &path[..path_len];
+            if raw.starts_with(crate::updater::ONCE)
+                || raw.starts_with(crate::updater::ESP_FIRMWARE)
+                || raw == b"confirm"
+                || raw.starts_with(crate::updater::CONFIRM)
+                || raw == b"decline"
+                || raw.starts_with(crate::updater::DECLINE)
+            {
+                return w::reply(r.seq, w::DENIED, 0);
+            }
+            for (idx, part) in raw.split(|c| *c == 0).enumerate() {
+                if idx > 0 {
+                    if confined_len >= confined.len() { return w::reply(r.seq, w::DENIED, 0); }
+                    confined[confined_len] = 0;
+                    confined_len += 1;
+                }
+                if part.is_empty() { continue; }
+                let mut abs = [0u8; w::PATH_BYTES];
+                let Some(n) = confine(&b, part, &mut abs) else {
+                    return w::reply(r.seq, w::DENIED, 0);
+                };
+                if confined_len + n > confined.len() { return w::reply(r.seq, w::DENIED, 0); }
+                confined[confined_len..confined_len + n].copy_from_slice(&abs[..n]);
+                confined_len += n;
+            }
+            &confined[..confined_len]
+        } else {
+            &path[..path_len]
+        };
         if writes_pending() { commit_writes(fs); }
-        let result = crate::updater::run(fs, &path[..path_len], &mut region[w::PATH_BYTES..]);
+        let result = crate::updater::run(fs, run_paths, &mut region[w::PATH_BYTES..]);
         return match result { Ok((st, n)) => w::reply(r.seq, st, n), Err(e) => w::reply(r.seq, status(e), 0) };
     }
     if r.kind == sex_pdx::package::KIND {

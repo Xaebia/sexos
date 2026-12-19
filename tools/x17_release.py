@@ -15,6 +15,11 @@
    release that skipped this would leave stale apps). Through the Tether app's bridge
    (`tether-bridge call fs_write`) when it is connected, else Spindle's push-file (16 MiB
    at most per file).
+
+--decline (the x17 update loop's failing half, megawave 6 round 0): after the image is in
+the standby slot, `update decline` turns it down before its first start; then `restart`,
+and the x17 must come back by itself on the system it ran before, data disk readable
+(`[files.update.healthy] ... trial=Failed ... unchanged=1`). Implies --no-programs.
 """
 import argparse, atexit, functools, hashlib, http.server, json, os, re, shutil, subprocess, sys, tarfile, tempfile, threading, time
 from pathlib import Path
@@ -132,6 +137,8 @@ def main():
     p.add_argument('--host', default='192.168.1.177', help="this Mac's address as the x17 sees it")
     p.add_argument('--port', type=int, default=8792)
     p.add_argument('--skip-update', action='store_true', help='only push the programs')
+    p.add_argument('--decline', action='store_true',
+                   help='stage the update, turn it down, restart: the x17 must come back on the previous system')
     p.add_argument('--full-programs', action='store_true',
                    help='write every program even if the x17 already has the same bytes')
     p.add_argument('--no-programs', action='store_true',
@@ -174,6 +181,10 @@ def main():
         if not m or 'is in system slot' not in m[0]:
             sys.exit(f'[release] update failed: {m[0] if m else "no answer in 30 minutes"}')
         print(f'[release] {m[0]}', flush=True)
+        if a.decline:
+            decline_and_come_back(a)
+            finish(a, server, work)
+            return
         since = len(log_text())
         tether('send', 'restart')
         print('[release] restarting; waiting for the x17 to come back on the tether', flush=True)
@@ -184,7 +195,7 @@ def main():
             sys.exit('[release] version did not come up healthy within 15 minutes; the next start falls back by itself')
         print(f'[release] version {a.version} is running and accepted', flush=True)
 
-    if a.no_programs:
+    if a.no_programs or a.decline:
         print('[release] done: boot slot only (--no-programs)', flush=True)
         finish(a, server, work)
         return
@@ -228,6 +239,28 @@ def main():
         sys.exit(f'[release] programs not written: {", ".join(failed)}')
     print('[release] done: system and every app are from one build', flush=True)
     finish(a, server, work)
+
+
+def decline_and_come_back(a):
+    since = len(log_text())
+    tether('send', 'update decline')
+    m = wait_log(r'\[files\.update\.declined\][^\n]*|Not declined[^\n]*', since, 120)
+    if not m or 'ok=1' not in m[0]:
+        sys.exit(f'[release] decline: {m[0] if m else "no answer to update decline"}')
+    print(f'[release] {m[0]}', flush=True)
+    before = session_name()
+    tether('send', 'restart')
+    print('[release] declined; restarting, the x17 must come back on the previous system', flush=True)
+    end = time.time() + 900
+    while time.time() < end and session_name() == before:
+        time.sleep(2)
+    if session_name() == before:
+        sys.exit('[release] decline: the x17 did not come back on the tether within 15 minutes')
+    bad = rf'\[files\.update\.unreadable\][^\n]*|\[files\.update\.\w+\] slot=\w trial=\w+ version={a.version} [^\n]*'
+    m = wait_log(rf'\[files\.update\.healthy\] slot=\w trial=Failed version=\d+ unchanged=1[^\n]*|{bad}', 0, max(60, end - time.time()))
+    if not m or 'trial=Failed' not in m[0] or f'version={a.version} ' in m[0]:
+        sys.exit(f'[release] decline: {m[0] if m else "no health line within 15 minutes"}')
+    print(f'[release] back on the previous system, data disk readable: {m[0]}', flush=True)
 
 
 def finish(a, server, work):
