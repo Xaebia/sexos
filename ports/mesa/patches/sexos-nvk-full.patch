@@ -977,7 +977,7 @@ index dba1c1f..9d407ea 100644
 +    * invocation 0 also handles the empty case.
 +    */
 +   uint32_t invocations = MAX2(leaf_count, 2) - 1;
-+   dev->vk.dispatch_table.CmdDispatch(commandBuffer,
++   if (0) dev->vk.dispatch_table.CmdDispatch(commandBuffer, /* DEBUG skip-dispatch-probe */
 +                                      DIV_ROUND_UP(invocations, 64), 1, 1);
 +
 +   /* Everything else in the header is known now. The encoder writes only
