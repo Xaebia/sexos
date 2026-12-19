@@ -794,8 +794,11 @@ impl<'a> LiveNvkV3<'a> {
         self.lanes[i].service.owner_exit(session, bar0, &mut self.clock, pd, task);
     }
 
+    /// App clients only: PD53's own lane (Organza) is not a client. It never keeps
+    /// the GPU wanted or a release busy; Organza gives its loans back itself before
+    /// close_for_release (x17 v530: every release was refused with holds=1).
     pub(super) fn active_client_count(&self) -> usize {
-        self.lanes.iter().map(|l| l.service.active_client_count()).sum()
+        self.lanes.iter().take(APP_LANES).map(|l| l.service.active_client_count()).sum()
     }
 
     /// Lane 0 owns the non-stall MSI.
