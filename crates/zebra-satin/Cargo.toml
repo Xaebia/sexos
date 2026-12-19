@@ -1,0 +1,15 @@
+[package]
+name = "zebra-satin"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Zebra's passes on an NVIDIA Ampere GPU through Satin and Bobbin (the RTX 3070 on SexOS; Satin's simulator in tests)"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+sex-bobbin = { path = "../sex-bobbin" }
+sex-satin = { path = "../sex-satin" }
+zebra = { git = "https://github.com/xirtus/Zebra", rev = "6264442eec9720f1aeba2cf7dc9a143e679172e3", features = ["std"] }
+zebra-cli = { git = "https://github.com/xirtus/Zebra", rev = "6264442eec9720f1aeba2cf7dc9a143e679172e3" }

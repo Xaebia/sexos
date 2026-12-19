@@ -1,0 +1,20 @@
+[package]
+name = "docroundtrip"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Round-trips real Office documents through Assuit, Spreadeagle and Burlesque's engines and reports what changed (megawave 6 P10)"
+publish = false
+
+[[bin]]
+name = "docroundtrip"
+path = "src/main.rs"
+
+[dependencies]
+# The same engines and revisions the apps use, so the report is about what they save.
+wordcraft-engine = { git = "https://github.com/storytold/wordcraft", rev = "a4b898f820eb28626865292fd037a155e4a07aef" }
+gridcraft-engine = { git = "https://github.com/storytold/gridcraft", rev = "c0ee120ac2d9b59630f5abf1151dd9b471fe2926" }
+burlesque-core = { path = "../../crates/burlesque-core" }
+serde_json = "1"
+zip = { version = "3", default-features = false, features = ["deflate"] }
+roxmltree = "0.21"

@@ -47,6 +47,13 @@ use super::{
 };
 
 const LABEL: &str = "[nvidia.nvk.program]";
+/// Program slots served besides program 1 (slots 2..): one Vulkan program per slot.
+#[cfg(feature = "nvk-program-service")]
+const EXTRA_LANES: usize = 3;
+/// VRAM each lane's programs may allocate (DEVICE_LOCAL heaps), in 64 KiB chunks:
+/// 2 GiB on the first lane (a model's weights: Zebra on the RTX), 512 MiB on the rest.
+#[cfg(feature = "nvk-program-service")]
+const LANE_VRAM_CHUNKS: [u64; 2] = [32768, 8192];
 /// Every engine the NVK queue objects on a program channel serve.
 #[cfg(feature = "nvk-program-service")]
 const PROGRAM_ENGINES: u64 = {
@@ -150,34 +157,28 @@ pub(super) fn proof(
     // report semaphore push from it on this channel.
     #[cfg(feature = "nvk-program-service")]
     {
-        use sex_gpu_nv::{
-            program_vram::{ProgramVram, CHUNK},
-            vas_map::PageTablePool,
-        };
         use sex_pdx::{device, nvidia_gpu as n};
         graphics_smoke::clean_vtd().unwrap_or_else(|error| stop(LABEL, "b_vtd", error));
-        let tables = super::nvk_v3_fixture::Tables {
-            local: b.image.local_extent(),
-            root: b.image.levels()[0].physical,
-        };
-        // Reserve an 8 MiB cleared-on-demand VRAM pool for dynamic GA104 page tables
-        // covering Mesa NVK's VA_USABLE (0x1_2000_0000..1<<38) and VA_REPLAY ranges.
-        let pt_pool_res = golden
-            .reserve_child_buffer(128 * CHUNK, CHUNK)
-            .unwrap_or_else(|error| stop(LABEL, "b_pt_pool", error));
-        let pt_ext = pt_pool_res.extent();
-        let pt_vram = ProgramVram::new(pt_ext.addr..pt_ext.end())
-            .unwrap_or_else(|error| stop(LABEL, "b_pt_vram", error));
-        let pt_pool = PageTablePool::new(pt_vram, slot_b);
-        // Reserve a 2 GiB (32768 * 64 KiB) GDDR6 DEVICE_LOCAL VRAM pool for program allocations.
-        let prog_vram_res = golden
-            .reserve_child_buffer(32768 * CHUNK, CHUNK)
-            .unwrap_or_else(|error| stop(LABEL, "b_prog_vram_pool", error));
-        let prog_vram_ext = prog_vram_res.extent();
-        let prog_vram = ProgramVram::new(prog_vram_ext.addr..prog_vram_ext.end())
-            .unwrap_or_else(|error| stop(LABEL, "b_prog_vram", error));
+        // More lanes: each Vulkan program gets a whole program slot of its own
+        // (RM client tree, VAS, C56F channel with the NVK queue objects), the
+        // same open as program 1. Program 1 is lane 0.
+        let extra_slots: [ProgramSlot; EXTRA_LANES] =
+            core::array::from_fn(|k| ProgramSlot::new(2 + k as u8).unwrap());
+        let extra_trees: [RmTree; EXTRA_LANES] =
+            core::array::from_fn(|k| open_tree(extra_slots[k], session, bar0, &mut clock));
+        let extra_tables: [GrVramReservation; EXTRA_LANES] =
+            core::array::from_fn(|k| reserve_tables(extra_slots[k], golden));
+        let mut tail = _tail;
+        let mut extras: [Program<'_, '_, '_>; EXTRA_LANES] = core::array::from_fn(|k| {
+            let rest = core::mem::replace(&mut tail, Dma::new(&mut [], 0));
+            let (p, rest) = open(extra_slots[k], session, bar0, &mut clock, chip, info, golden,
+                &extra_trees[k], &extra_tables[k], rest, channels, None);
+            tail = rest;
+            p
+        });
         // Arm the Graphics non-stall MSI vector (proved in irq-run1) for low-latency
-        // WaitPoint wakes when the GPU lease provides an MSI vector.
+        // WaitPoint wakes when the GPU lease provides an MSI vector. Lane 0 owns it;
+        // the other lanes wait on their release words with the timer.
         let nonstall_irq = (|| -> Option<super::nvk_v3_fixture::NonstallIrq> {
             let lease = device::at_slot(n::SLOT)?;
             if lease.vectors == 0 {
@@ -201,35 +202,25 @@ pub(super) fn proof(
             );
             Some(super::nvk_v3_fixture::NonstallIrq { route, bits: lease.bits() })
         })();
-        let channel = unsafe {
-            b.owner.into_v3_channel(
-                bar0, chip, &b.vas, &b.reservation, &b.route, b.object, b.token,
-            )
-        }
-        .unwrap_or_else(|error| stop(LABEL, "b_v3_channel", error));
         let epoch = sex_pdx::crash_log::self_epoch().unwrap_or(1);
-        log!(
-            "{} phase=b_serving slot={} chid={} epoch={} engines={:#x} pt_vram={:#x}+{:#x} msi={}",
-            LABEL,
-            slot_b.index(),
-            slot_b.chid(),
-            epoch,
-            PROGRAM_ENGINES,
-            pt_ext.addr,
-            pt_ext.size,
-            nonstall_irq.is_some() as u8
-        );
-        let service = super::nvk_v3_fixture::Service::new(
-            channel,
-            epoch,
-            tables,
-            PROGRAM_ENGINES,
-            Some(pt_pool),
-            nonstall_irq,
-        )
-        .with_vram_pool(prog_vram, slot_b);
-        core::hint::black_box((&tree_b, &tables_b, &pt_pool_res, &prog_vram_res));
-        super::nvk_v3_fixture::serve(service, session, bar0, &mut clock)
+        let (first, first_backing) = lane(&mut b, 0, bar0, chip, golden, nonstall_irq, epoch);
+        // Boxed: one Service is ~145 KiB, so four of them (plus the moves that build
+        // them) overflowed sexgpu-nv's 1 MiB stack (v480: page fault 1.1 MiB below the
+        // stack top right after b_irq_armed).
+        let mut all: [Option<alloc::boxed::Box<super::nvk_v3_fixture::Service<'_>>>; 1 + EXTRA_LANES] =
+            core::array::from_fn(|_| None);
+        let mut held: [Option<LaneBacking>; 1 + EXTRA_LANES] = core::array::from_fn(|_| None);
+        all[0] = Some(first);
+        held[0] = Some(first_backing);
+        for (k, p) in extras.iter_mut().enumerate() {
+            let (service, backing) = lane(p, 1 + k, bar0, chip, golden, None, epoch);
+            all[1 + k] = Some(service);
+            held[1 + k] = Some(backing);
+        }
+        log!("{} phase=lanes count={} first_chid={} last_chid={}", LABEL, 1 + EXTRA_LANES,
+            slot_b.chid(), extra_slots[EXTRA_LANES - 1].chid());
+        core::hint::black_box((&tree_b, &tables_b, &extra_trees, &extra_tables, &held, &tail));
+        super::nvk_v3_fixture::serve_lanes(&mut all, session, bar0, &mut clock)
     }
     // The 3D engine on program 1's own channel (the queue's C797 object).
     control(&mut b, session, bar0, &mut clock, chip, Kind::Graphics);
@@ -720,4 +711,51 @@ fn irq_proof(a: &mut Program<'_, '_, '_>, session: &mut Session<'_, '_>, bar0: &
         total_us / u64::from(ROUNDS + 1), worst_us, after);
     core::hint::black_box(&c);
     park()
+}
+
+/// VRAM a serving lane keeps reserved for as long as it serves.
+#[cfg(feature = "nvk-program-service")]
+struct LaneBacking {
+    _page_tables: GrVramReservation,
+    _program_vram: GrVramReservation,
+}
+
+/// Program `p`'s channel as an NVK v3 service lane: its own VAS page-table pool
+/// (16 MiB on lane 0, else 8) and DEVICE_LOCAL pool (2 GiB on lane 0, else 512 MiB),
+/// on its own C56F channel.
+#[cfg(feature = "nvk-program-service")]
+fn lane<'p>(
+    p: &'p mut Program<'_, '_, '_>, index: usize, bar0: &mut Bar0, chip: Chip, golden: &GoldenContext<'_>,
+    irq: Option<super::nvk_v3_fixture::NonstallIrq>, epoch: u64,
+) -> (alloc::boxed::Box<super::nvk_v3_fixture::Service<'p>>, LaneBacking) {
+    use sex_gpu_nv::{program_vram::{ProgramVram, CHUNK}, vas_map::PageTablePool};
+    let slot = p.slot;
+    let tables = super::nvk_v3_fixture::Tables {
+        local: p.image.local_extent(),
+        root: p.image.levels()[0].physical,
+    };
+    let pt_res = golden.reserve_child_buffer(if index == 0 { 256 } else { 128 } * CHUNK, CHUNK)
+        .unwrap_or_else(|error| stop(LABEL, "lane_pt_pool", error));
+    let pt_ext = pt_res.extent();
+    let pt_pool = PageTablePool::new(
+        ProgramVram::new(pt_ext.addr..pt_ext.end()).unwrap_or_else(|error| stop(LABEL, "lane_pt_vram", error)),
+        slot);
+    let vram_res = golden.reserve_child_buffer(LANE_VRAM_CHUNKS[(index > 0) as usize] * CHUNK, CHUNK)
+        .unwrap_or_else(|error| stop(LABEL, "lane_vram_pool", error));
+    let vram_ext = vram_res.extent();
+    let vram = ProgramVram::new(vram_ext.addr..vram_ext.end())
+        .unwrap_or_else(|error| stop(LABEL, "lane_vram", error));
+    let msi = irq.is_some();
+    let channel = unsafe {
+        p.owner.into_v3_channel(bar0, chip, &p.vas, &p.reservation, &p.route, p.object, p.token)
+    }.unwrap_or_else(|error| stop(LABEL, "lane_v3_channel", error));
+    log!("{} phase=b_serving lane={} slot={} chid={} epoch={} engines={:#x} pt_vram={:#x}+{:#x} vram={:#x}+{:#x} msi={}",
+        LABEL, index, slot.index(), slot.chid(), epoch, PROGRAM_ENGINES, pt_ext.addr, pt_ext.size,
+        vram_ext.addr, vram_ext.size, msi as u8);
+    let service = alloc::boxed::Box::new(
+        super::nvk_v3_fixture::Service::new(channel, epoch, tables, PROGRAM_ENGINES, Some(pt_pool), irq)
+            .with_vram_pool(vram, slot)
+            .on_lane(index),
+    );
+    (service, LaneBacking { _page_tables: pt_res, _program_vram: vram_res })
 }

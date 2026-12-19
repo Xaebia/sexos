@@ -1,0 +1,25 @@
+# P14 (Category D, hardware_optional: usb_installer): Installer and updates.
+# Full #1557 proof still requires a fresh USB install on the x17 followed by
+# 10 updates and 1 rollback. Per #1557 Round 0 rule 1, #1527 self-update stays
+# isolated until its 20x update/rollback loop passes.
+name = "p14-installer-updates"
+about = "Installer and updates baseline: files service live, disk layout probed, zero crashes"
+proof = "P4"
+
+[[step]]
+send = "service-state files"
+wait = 6
+expect = ['files: Live, generation \d+']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw sexdrive.disk.layout"
+wait = 6
+expect = ['\[sexdrive\.disk\.layout\] kind=(whole|store|foreign-gpt|foreign-mbr|foreign-fs|foreign-damaged) base=\d+ sectors=\d+ disk=[1-9]\d*']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "crashes"
+wait = 6
+expect = ['Nothing has crashed\.']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexdrive', 'sexfiles']
