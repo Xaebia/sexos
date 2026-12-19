@@ -37,7 +37,20 @@ def main():
          "    auto memoryUse = memoryStatus();\n    return memoryUse.memoryFootprint;\n",
          "#if OS(SEXOS)\n    return 0;\n#else\n    auto memoryUse = memoryStatus();\n    return memoryUse.memoryFootprint;\n#endif\n",
          "#if OS(SEXOS)\n    return 0;")
-
+    # Random numbers come from getentropy(): SexOS has no /dev/urandom to open.
+    edit(wk / "Source/WTF/wtf/RandomDevice.cpp",
+         "    int ret = 0;\n    do {\n        ret = open(\"/dev/urandom\", O_RDONLY, 0);\n",
+         "#if OS(SEXOS)\n    m_fd = -1;\n    return;\n#endif\n"
+         "    int ret = 0;\n    do {\n        ret = open(\"/dev/urandom\", O_RDONLY, 0);\n",
+         "m_fd = -1;\n    return;")
+    edit(wk / "Source/WTF/wtf/RandomDevice.cpp",
+         "#elif OS(UNIX)\n    ssize_t amountRead = 0;\n",
+         "#elif OS(SEXOS)\n    for (size_t done = 0; done < buffer.size();) {\n"
+         "        size_t count = buffer.size() - done > 256 ? 256 : buffer.size() - done;\n"
+         "        RELEASE_ASSERT(!getentropy(buffer.subspan(done).data(), count));\n"
+         "        done += count;\n    }\n"
+         "#elif OS(UNIX)\n    ssize_t amountRead = 0;\n",
+         "#elif OS(SEXOS)\n    for (size_t done")
 
 if __name__ == "__main__":
     main()
