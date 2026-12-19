@@ -857,13 +857,28 @@ fn legacy_slot_metadata_without_epoch_or_attempts_stays_healthy_untouched() {
         );
         let (st, is_legacy) = State::parse_with_legacy(menu.as_bytes()).unwrap();
         assert!(is_legacy, "expected legacy flag for trial={legacy_trial}");
-        assert_eq!(st.trial, Trial::None, "legacy trial={legacy_trial} must normalize to Trial::None");
+        // The trial is kept exactly as the older updater wrote it (x17 v523: forcing `none`
+        // left an update installed by master never tried and never promoted).
+        assert_eq!(st.trial.word(), legacy_trial, "legacy trial={legacy_trial} must be kept");
         assert_eq!(st.attempts, 0);
-        assert_eq!(st.default_entry(), 1);
+        assert_eq!(st.epoch, 7);
+        // No pre-Files attempt is ever counted for a legacy header.
         assert_eq!(st.on_early_boot(Slot::B), None);
-        assert_eq!(st.on_start(Slot::B), None);
-        assert_eq!(st.on_healthy(Slot::B), None);
     }
+    // A legacy pending trial starts and is promoted like any other once Files starts in it.
+    let legacy_pending = State::parse(
+        format!("{MENU_MARK}\n# sexos-state version=522 candidate=523 current=b trial=pending prev=3\nDEFAULT_ENTRY=1\n").as_bytes(),
+    ).unwrap();
+    let started = legacy_pending.on_start(Slot::B).unwrap();
+    assert_eq!(started.trial, Trial::Started);
+    assert_eq!(started.default_entry(), 3);
+    let healthy = started.on_healthy(Slot::B).unwrap();
+    assert_eq!(healthy.trial, Trial::None);
+    assert_eq!(healthy.version, 523);
+    assert_eq!(healthy.default_entry(), 1);
+    // Its next write carries `attempts=` and `epoch=`, so it is never legacy again.
+    let (_, again_legacy) = State::parse_with_legacy(format!("{MENU_MARK}\n{}", started.line()).as_bytes()).unwrap();
+    assert!(!again_legacy);
 
     // State written by THIS state machine with Trial::Started / Trial::Failed includes `attempts=0`
     // so it is NOT misclassified as pre-state-machine legacy metadata.
@@ -919,8 +934,8 @@ fn legacy_slot_metadata_without_epoch_or_attempts_stays_healthy_untouched() {
     assert!(report.legacy_metadata);
     assert!(!report.changed);
     let st = report.state.unwrap();
-    assert_eq!(st.trial, Trial::None);
-    assert_eq!(st.default_entry(), 1);
+    assert_eq!(st.trial, Trial::Pending);
+    assert_eq!(st.attempts, 0);
     assert_eq!(d.0, disk_before, "legacy upgraded disk must remain byte-for-byte untouched");
 }
 

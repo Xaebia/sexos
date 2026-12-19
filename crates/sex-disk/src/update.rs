@@ -163,8 +163,12 @@ impl State {
         if !cur || !tri { return Err(Error::Corrupt); }
         let legacy = !saw_epoch && !saw_attempts;
         if legacy {
+            // A header written by a system before `epoch=`/`attempts=` (master's updater, the
+            // one that installs the first update carrying this code). Its trial is kept as
+            // written: forcing it to `none` meant an update installed by such a system never
+            // started its trial and never became the new version (x17 v523). No pre-Files
+            // attempts are counted for it.
             st.epoch = st.version;
-            st.trial = Trial::None;
             st.attempts = 0;
             return Ok((st, true));
         }
