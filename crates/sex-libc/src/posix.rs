@@ -1055,14 +1055,49 @@ pub extern "C" fn __libc_current_sigrtmax() -> c_int { 64 }
 // then exact (changes stay in memory). `MAP_SHARED` with `PROT_WRITE` writes the
 // memory back to the file at `msync` and `munmap` (and when the program exits): up to
 // the file's end, never extending it. What it cannot do: show another descriptor's
-// writes to the file in the mapping, place a mapping at a fixed address (`MAP_FIXED`),
-// or unmap part of a mapping.
+// writes to the file in the mapping, or place or partly unmap a file mapping.
+//
+// Anonymous mappings are first-touch address space from the kernel's RESERVE call
+// (crate::vmspace): nothing is committed until a page is touched, `munmap` and
+// `madvise(MADV_DONTNEED/FREE)` give frames back (DECOMMIT), any page-aligned part may
+// be unmapped, and `MAP_FIXED` works inside that space. On a kernel without RESERVE
+// they fall back to zeroed heap memory, whole mappings only.
 
 const PROT_WRITE: c_int = 2;
 const MAP_SHARED: c_int = 1;
 const MAP_PRIVATE: c_int = 2;
 const MAP_FIXED: c_int = 0x10;
 const MAP_ANONYMOUS: c_int = 0x20;
+const MADV_DONTNEED: c_int = 4;
+const MADV_FREE: c_int = 8;
+
+static mut SPACE: crate::vmspace::Space = crate::vmspace::Space::new();
+static SPACE_HELD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Set once RESERVE is refused as unknown (an older kernel) or not ours (a BOOT service).
+static NO_LAZY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+struct SpaceGuard;
+impl Drop for SpaceGuard { fn drop(&mut self) { SPACE_HELD.store(false, core::sync::atomic::Ordering::Release); } }
+fn space() -> (SpaceGuard, &'static mut crate::vmspace::Space) {
+    while SPACE_HELD.swap(true, core::sync::atomic::Ordering::Acquire) { unsafe { sys_yield() }; }
+    (SpaceGuard, unsafe { &mut *core::ptr::addr_of_mut!(SPACE) })
+}
+fn reserve(pages: usize) -> Result<usize, u64> { sex_pdx::program_memory::reserve(pages as u64).map(|b| b as usize) }
+fn decommit(at: usize, pages: usize) -> Result<(), u64> { sex_pdx::program_memory::decommit(at as u64, pages as u64) }
+fn in_space(at: usize, len: usize) -> bool { let (_held, s) = space(); s.contains(at, len) }
+
+/// An anonymous mapping from first-touch space. None: use the heap instead.
+fn lazy_map(hint: usize, bytes: usize, fixed: bool) -> Option<Result<usize, c_int>> {
+    if NO_LAZY.load(core::sync::atomic::Ordering::Relaxed) && !fixed { return None; }
+    let (_held, s) = space();
+    if fixed {
+        return Some(s.map_fixed(hint, bytes, &mut decommit).map_err(|_| crate::EINVAL));
+    }
+    match s.map(hint, bytes, &mut reserve) {
+        Ok(at) => Some(Ok(at)),
+        Err(sex_pdx::program_memory::FULL) => Some(Err(crate::ENOMEM)),
+        Err(_) => { NO_LAZY.store(true, core::sync::atomic::Ordering::Relaxed); None }
+    }
+}
 const MS_SYNC: c_int = 4;
 const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
 
@@ -1110,10 +1145,18 @@ pub unsafe extern "C" fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags:
     let fail = |e: c_int| { set_errno(e); MAP_FAILED };
     let kind = flags & (MAP_SHARED | MAP_PRIVATE); // 3: MAP_SHARED_VALIDATE, shared
     if kind == 0 || offset < 0 || offset as usize % crate::posix_util::PAGE != 0 { return fail(crate::EINVAL); }
-    if flags & MAP_FIXED != 0 { let _ = addr; return fail(95); } // ENOTSUP: no fixed placement
     let Some(pages) = crate::posix_util::map_len(len) else { return fail(crate::EINVAL) };
-    let Some(layout) = page_layout(pages) else { return fail(crate::ENOMEM) };
     let anonymous = flags & MAP_ANONYMOUS != 0;
+    let fixed = flags & MAP_FIXED != 0;
+    if anonymous {
+        match lazy_map(addr as usize, pages, fixed) {
+            Some(Ok(at)) => return at as *mut c_void,
+            Some(Err(e)) => return fail(e),
+            None => {}
+        }
+    }
+    if fixed { return fail(95); } // ENOTSUP: fixed placement only inside first-touch space
+    let Some(layout) = page_layout(pages) else { return fail(crate::ENOMEM) };
     let shared_write = !anonymous && kind & MAP_SHARED != 0 && prot & PROT_WRITE != 0;
     if !anonymous {
         // A regular file, open for reading (and writing, to share writes).
@@ -1146,7 +1189,13 @@ pub unsafe extern "C" fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags:
 pub unsafe extern "C" fn munmap(addr: *mut c_void, len: usize) -> c_int {
     let m = {
         let (_held, all) = maps();
-        let Some(i) = all.iter().position(|m| m.addr == addr as usize) else { set_errno(crate::EINVAL); return -1 };
+        let Some(i) = all.iter().position(|m| m.addr == addr as usize) else {
+            drop(_held);
+            let (at, bytes) = (addr as usize, crate::posix_util::map_len(len).unwrap_or(0));
+            let (_space, s) = space();
+            if bytes == 0 || s.unmap(at, bytes, &mut decommit).is_err() { set_errno(crate::EINVAL); return -1; }
+            return 0;
+        };
         if crate::posix_util::map_len(len) != Some(all[i].pages) { set_errno(crate::EINVAL); return -1; } // whole mappings only
         all.swap_remove(i)
     };
@@ -1163,7 +1212,10 @@ pub unsafe extern "C" fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c
         let (_held, all) = maps();
         all.iter().find(|m| at >= m.addr && end <= m.addr + m.pages).copied()
     };
-    let Some(m) = found else { set_errno(crate::ENOMEM); return -1 };
+    let Some(m) = found else {
+        if in_space(at, len) { return 0; } // anonymous: nothing to write back
+        set_errno(crate::ENOMEM); return -1
+    };
     let mut r = unsafe { write_back(&m) };
     if r == 0 && m.fd >= 0 && flags & MS_SYNC != 0 { r = unsafe { sys_fsync(m.fd) }; }
     ret(r as i64) as c_int
@@ -1179,7 +1231,17 @@ unsafe fn unmap_all() {
 #[no_mangle]
 pub unsafe extern "C" fn mprotect(_addr: *mut c_void, _len: usize, _prot: c_int) -> c_int { 0 }
 #[no_mangle]
-pub unsafe extern "C" fn madvise(_addr: *mut c_void, _len: usize, _advice: c_int) -> c_int { 0 }
+pub unsafe extern "C" fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int {
+    // DONTNEED and FREE on first-touch space give the frames back; the pages read zero
+    // when next touched (what Linux gives for private anonymous memory). Other advice,
+    // and memory outside that space, is accepted and ignored.
+    if advice != MADV_DONTNEED && advice != MADV_FREE { return 0; }
+    let (at, Some(bytes)) = (addr as usize, crate::posix_util::map_len(len)) else { return 0 };
+    if at % crate::posix_util::PAGE != 0 { set_errno(crate::EINVAL); return -1; }
+    let (_held, s) = space();
+    if s.contains(at, bytes) && decommit(at, bytes / crate::posix_util::PAGE).is_err() { set_errno(crate::EINVAL); return -1; }
+    0
+}
 #[no_mangle]
 pub unsafe extern "C" fn posix_madvise(_addr: *mut c_void, _len: usize, _advice: c_int) -> c_int { 0 }
 #[no_mangle]

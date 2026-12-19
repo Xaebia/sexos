@@ -181,4 +181,21 @@ void sysroot_more_checks(check_fn check) {
   tzset();
   check("statvfs and the time zone", statvfs(".", &vfs) == 0 && vfs.f_frsize == 4096 && vfs.f_blocks > 0 &&
                                          vfs.f_bavail <= vfs.f_blocks && strcmp(tzname[0], "UTC") == 0 && timezone == 0 && daylight == 0);
+
+  // JavaScriptCore and libpas reserve gigabytes and touch little: anonymous mmap is
+  // first-touch space, parts can be unmapped or remapped (MAP_FIXED), and
+  // MADV_DONTNEED gives pages back so they read zero.
+  size_t big = (size_t)1 << 30, pg = 4096;
+  unsigned char *r = mmap(NULL, big, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  int lazy = r != MAP_FAILED && ((uintptr_t)r & (pg - 1)) == 0;
+  if (lazy) {
+    r[0] = 1; r[big / 2] = 2; r[big - 1] = 3;
+    lazy = r[1] == 0 && r[big / 2] == 2 && r[big - 1] == 3;
+    lazy = lazy && madvise(r + big / 2, pg, MADV_DONTNEED) == 0 && r[big / 2] == 0;
+    lazy = lazy && munmap(r + pg, 4 * pg) == 0;
+    unsigned char *f = mmap(r + 2 * pg, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    lazy = lazy && f == r + 2 * pg && f[0] == 0 && (f[0] = 9, f[0] == 9) && r[0] == 1;
+    lazy = lazy && munmap(r, big) == 0;
+  }
+  check("first-touch mmap (1 GiB, partial munmap, MAP_FIXED, DONTNEED)", lazy);
 }
