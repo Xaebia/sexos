@@ -48,6 +48,7 @@ pub(crate) unsafe fn try_set_focus_inner(sid: u64,refresh_children:bool) -> bool
     program_held_release(sid);
     if sid == 0 {
         FOCUSED_SURFACE_ID = 0;
+        crate::gamepad_glue::refocus();
         let _ = sex_pdx::sched::set_priority_hint(0);
         serial_println!("[silk-shell.focus.change] from=0 to=0 (clear)");
         pdx_call(SLOT_DISPLAY, 0xED, 0, 0, 0);
@@ -112,6 +113,7 @@ pub(crate) unsafe fn try_set_focus_inner(sid: u64,refresh_children:bool) -> bool
     if refresh_children {if let Some((x,y,w,h))=get_surface_bounds(sid) { native_child_geometry(sid,x,y,w,h); }}
     let old_focus = FOCUSED_SURFACE_ID;
     FOCUSED_SURFACE_ID = sid;
+    crate::gamepad_glue::refocus();
     let _ = sex_pdx::sched::set_priority_hint(focused_domain_for_surface(sid));
     // Alt+Tab order; steps inside an open switcher do not reorder it.
     if !SWITCHER.is_open() { SWITCHER_RECENT.touch(sid); }

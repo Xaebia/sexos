@@ -85,6 +85,11 @@ mod shim {
 
     #[no_mangle]
     pub extern "C" fn sex_sdl_window_present(w: i32, h: i32) {
+        let now_us = sex_std::sex_pdx::get_ticks().saturating_mul(1000);
+        let wait_us = crate::vulkan::record_window_present(now_us);
+        if wait_us >= 1000 {
+            let _ = sex_std::sex_pdx::sys_wait_self_ticks(wait_us / 1000);
+        }
         let window = window();
         window.show_pixels(w.max(0) as usize, h.max(0) as usize);
         // The first frames and then one in a thousand, so a game does not flood the record.
@@ -99,9 +104,33 @@ mod shim {
         window().title(bytes);
     }
 
+    fn drain_app_gamepads() {
+        while let Some(ev) = sex_app::gamepad::poll() {
+            match ev {
+                sex_app::gamepad::PadEvent::Attach(info) => {
+                    crate::controller::push_live_attach(
+                        info.dev_id,
+                        info.bus,
+                        info.vendor,
+                        info.product,
+                        info.version,
+                    );
+                }
+                sex_app::gamepad::PadEvent::Report { dev_id, len, data } => {
+                    crate::controller::push_live_report(dev_id, data[..len as usize].to_vec());
+                }
+                sex_app::gamepad::PadEvent::Detach(dev_id) => {
+                    crate::controller::detach_live_device(dev_id);
+                }
+            }
+        }
+    }
+
     #[no_mangle]
     pub unsafe extern "C" fn sex_sdl_poll(out: *mut SexSdlEvent) -> i32 {
-        let Some(event) = window().poll() else { return 0 };
+        let polled = window().poll();
+        drain_app_gamepads();
+        let Some(event) = polled else { return 0 };
         let mut e = SexSdlEvent { kind: 0, code: 0, shift: 0, control: 0, text: 0, x: 0, y: 0, buttons: 0, pointer: 0, detail: 0 };
         match event {
             Event::Key(key) => {

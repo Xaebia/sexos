@@ -117,6 +117,8 @@ impl Entry {
             // Shell-mediated FIDO2 CTAP2 (Settings/Spindle/Browser) and Fingerprint (Settings/Spindle).
             0x348 => crate::app_catalog::by_surface(self.target,self.surface).is_some_and(|i|matches!(i.app, crate::app_catalog::App::Browser | crate::app_catalog::App::Program | crate::app_catalog::App::Spindle)),
             0x349 => crate::app_catalog::by_surface(self.target,self.surface).is_some_and(|i|matches!(i.app, crate::app_catalog::App::Program | crate::app_catalog::App::Spindle)),
+            // Shell-mediated USB/BT gamepad output & feature reports from focused programs.
+            0x264 | 0x265 | 0x266 => crate::app_catalog::by_surface(self.target,self.surface).is_some_and(|i|i.app==crate::app_catalog::App::Program),
             0 => crate::app_catalog::by_surface(self.target,self.surface).is_some_and(|i|i.app==crate::app_catalog::App::Spindle) && args == [0;3], // no-effect endpoint probe
             _ => false,
         }

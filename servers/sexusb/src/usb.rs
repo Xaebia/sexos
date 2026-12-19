@@ -45,6 +45,8 @@ pub mod ctap2_hid;
 mod fido;
 #[path = "fingerprint.rs"]
 mod fingerprint;
+#[path = "gamepad.rs"]
+mod gamepad;
 
 use crate::{send_report_to_sexinput, record_device_wheel, OP_USB_KEYBOARD_REPORT, OP_USB_MOUSE_REPORT};
 
@@ -58,7 +60,7 @@ const IN_FLIGHT: u32 = 4;
 const REPORT: u64 = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Role { None, Keyboard, Pointer, Hub, Media, PointerMedia, Fido }
+pub enum Role { None, Keyboard, Pointer, Hub, Media, PointerMedia, Fido, Gamepad }
 
 /// A USB mass storage device (bulk-only transport, SCSI commands): a stick, a card
 /// reader, an external disk. Files sees it as disk `disk`.
@@ -482,10 +484,12 @@ impl Usb {
                     let mps = u16::from_le_bytes([cfg[at + 4], cfg[at + 5]]);
                     let interval = cfg[at + 6];
                     let hub = iclass == 9 || class == 9;
-                    if addr & 0x80 != 0 && attr & 3 == 3 && (iclass == 3 || hub) && n < MAX_INTR {
+                    let xbox_vendor = iclass == 0xFF
+                        && sex_pdx::gamepad::is_xbox_vendor_class(self.dev[i].vendor, self.dev[i].product);
+                    if addr & 0x80 != 0 && attr & 3 == 3 && (iclass == 3 || hub || xbox_vendor) && n < MAX_INTR {
                         picks[n] = Some(Pick { iface, sub: isub, proto: iproto, ep: addr & 0xf, out_ep: None, mps, interval, report_len, hub });
                         n += 1;
-                    } else if addr & 0x80 == 0 && attr & 3 == 3 && iclass == 3 {
+                    } else if addr & 0x80 == 0 && attr & 3 == 3 && (iclass == 3 || xbox_vendor) {
                         if let Some(slot_out) = hid_out.iter_mut().find(|s| s.is_none()) {
                             *slot_out = Some((iface, addr, mps));
                         }
@@ -696,25 +700,32 @@ impl Usb {
             let mut pointer = false;
             let mut media = false;
             let mut fido = false;
-            if let Ok(got) = self.get(i, 0x81, 6, 0x2200, iface as u16, buf.0, len) {
-                let desc = unsafe { core::slice::from_raw_parts(buf.1 as *const u8, got as usize) };
-                if crate::hid::is_fido_ctaphid(desc) {
-                    fido = true;
-                    fido_out = out_ep;
-                } else {
-                    if let Some(layout) = crate::hid::parse_pointer(desc) {
-                        self.dev[i].intr[k].layout = layout;
-                        pointer = true;
-                    }
-                    if let (Some(m), Some(at)) = (crate::hid::parse_media(desc), self.media.iter().position(|s| s.0 == 0)) {
-                        // Media buttons: a headset's, a remote's, a keyboard's or a composite interface's media keys.
-                        self.media[at] = (i as u8 + 1, k as u8, m);
-                        media = true;
-                        log!("[sexusb.hid.media] slot={} iface={} fields={} report_ids={} pointer={}", self.dev[i].slot, iface, m.n, m.ids as u8, pointer as u8);
+            let mut gamepad = sex_pdx::gamepad::is_xbox_vendor_class(self.dev[i].vendor, self.dev[i].product);
+            if !gamepad {
+                if let Ok(got) = self.get(i, 0x81, 6, 0x2200, iface as u16, buf.0, len) {
+                    let desc = unsafe { core::slice::from_raw_parts(buf.1 as *const u8, got as usize) };
+                    if crate::hid::is_fido_ctaphid(desc) {
+                        fido = true;
+                        fido_out = out_ep;
+                    } else if sex_pdx::gamepad::is_hid_gamepad_descriptor(desc)
+                        || sex_pdx::gamepad::is_known_gamepad_vid_pid(self.dev[i].vendor, self.dev[i].product)
+                    {
+                        gamepad = true;
+                    } else {
+                        if let Some(layout) = crate::hid::parse_pointer(desc) {
+                            self.dev[i].intr[k].layout = layout;
+                            pointer = true;
+                        }
+                        if let (Some(m), Some(at)) = (crate::hid::parse_media(desc), self.media.iter().position(|s| s.0 == 0)) {
+                            // Media buttons: a headset's, a remote's, a keyboard's or a composite interface's media keys.
+                            self.media[at] = (i as u8 + 1, k as u8, m);
+                            media = true;
+                            log!("[sexusb.hid.media] slot={} iface={} fields={} report_ids={} pointer={}", self.dev[i].slot, iface, m.n, m.ids as u8, pointer as u8);
+                        }
                     }
                 }
             }
-            if !fido && !pointer && !media && sub == 1 && proto == 2 {
+            if !fido && !gamepad && !pointer && !media && sub == 1 && proto == 2 {
                 // A boot mouse whose descriptor we couldn't read: the boot protocol has a known layout.
                 let _ = self.set(i, 0x21, 0x0B, 0, iface as u16);
                 self.dev[i].intr[k].layout = boot_mouse_layout();
@@ -723,6 +734,8 @@ impl Usb {
             if pointer { self.stats.pointers += 1; }
             if fido {
                 Role::Fido
+            } else if gamepad {
+                Role::Gamepad
             } else {
                 match (pointer, media) {
                     (true, true) => Role::PointerMedia,
@@ -745,12 +758,15 @@ impl Usb {
                 Role::Pointer => "mouse",
                 Role::Media => "media",
                 Role::Fido => "fido",
+                Role::Gamepad => "gamepad",
                 _ => "none",
             },
             self.dev[i].slot, iface, l.report_id, l.wheel.present() as u8, self.dev[i].intr[k].dci);
         self.arm(i, k, IN_FLIGHT);
         if role == Role::Fido {
             self.start_fido(i, k, iface, fido_out);
+        } else if role == Role::Gamepad {
+            self.start_gamepad(i, k, iface);
         }
     }
 
@@ -903,6 +919,7 @@ impl Usb {
         self.uvc_gone(i);
         self.fido_gone(i);
         self.fingerprint_gone(i);
+        self.gamepad_usb_gone(i);
         if self.dev[i].storage.active {
             let disk = self.dev[i].storage.disk as usize;
             // Writes acknowledged since the last successful SYNCHRONIZE CACHE may still
@@ -1018,6 +1035,7 @@ impl Usb {
                 self.dev[i].hub_pending |= bits & !1;
             }
             Role::Fido => self.fido_report(i, report),
+            Role::Gamepad => self.gamepad_usb_report(i, k, report),
             Role::None => {}
         }
         self.arm(i, k, 1);

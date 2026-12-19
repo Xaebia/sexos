@@ -300,12 +300,87 @@ mod program {
         fn fullscreen(&mut self, on: bool) { sex_pdx::serial_record!("[sexport.fullscreen] on={}", on as u8); }
     }
 
+    fn try_launch_from_args(sys: &mut Sys<'_>, dr: &mut Driver) {
+        let mut arg_buf = [0u8; 256];
+        let raw_args = files::args(sys.window, &mut arg_buf);
+        let Ok(cmdline) = core::str::from_utf8(raw_args) else { return };
+        let Some(rest) = cmdline.trim().strip_prefix("run ") else { return };
+        let id = rest.trim();
+        if !sex_pdx::sexport_titles::valid_game_id(id) {
+            sex_pdx::serial_record!("[sexport.launcher.run] id=? ok=0 reason=invalid_id");
+            return;
+        }
+        // Check confined manifest under /games/<id> or /store/games/<id> first.
+        let mut chosen: Option<sex_pdx::sexport_titles::SexportTitle> = None;
+        let mut raw = [0u8; 1024];
+        for root in ["/games", "/store/games"] {
+            for manifest in ["title.toml", "manifest.toml"] {
+                let path = alloc::format!("{root}/{id}/{manifest}");
+                if let Ok(read_n) = direct::read_at(&granted(&path), 0, &mut raw) {
+                    if let Some(entry) = sex_pdx::sexport_titles::parse_title_manifest(&raw[..read_n], id) {
+                        if entry.is_valid() && entry.id_str() == id {
+                            chosen = Some(entry);
+                            break;
+                        }
+                    }
+                }
+            }
+            if chosen.is_some() { break; }
+        }
+        if let Some(entry) = chosen {
+            let exec = entry.exec_str();
+            let game = dr
+                .s
+                .library
+                .games
+                .iter()
+                .find(|g| g.id == id)
+                .cloned()
+                .unwrap_or_else(|| Game {
+                    id: String::from(entry.id_str()),
+                    title: String::from(entry.title_str()),
+                    repo: String::new(),
+                    system: String::new(),
+                    version: String::from("1.0"),
+                    asset: String::new(),
+                    runs: if exec.ends_with(".exe") { library::Runs::Crossdress } else { library::Runs::Here },
+                    program: String::from(exec),
+                    saves: String::new(),
+                    sha256: String::new(),
+                    checked: library::Checked::Unchecked,
+                    size: 0,
+                    added_ms: 0,
+                    played_ms: 0,
+                    last_played_ms: 0,
+                    favourite: false,
+                    prefs: library::Prefs {
+                        fullscreen: true,
+                        args: String::new(),
+                        collections: Vec::new(),
+                    },
+                });
+            let res = sys.launch(&game, exec);
+            sex_pdx::serial_record!(
+                "[sexport.launcher.run] id={} exec={} profile={} ok={}",
+                id,
+                exec,
+                entry.controller_profile_str(),
+                res.is_ok() as u8
+            );
+        } else if let Some(game) = dr.s.library.games.iter().find(|g| g.id == id).cloned() {
+            let path = alloc::format!("{}/games/{}/{}", library::ROOT, game.id, game.program);
+            let res = sys.launch(&game, &path);
+            sex_pdx::serial_record!("[sexport.launcher.run] id={} exec={} ok={}", id, path, res.is_ok() as u8);
+        }
+    }
+
     extern "C" fn main() -> ! {
         let mut app = App::open("Sexport", Theme::dark(), Strings::new("en"));
         let mut st = State::default();
         let mut dr = Driver::start(&mut app.ui, &mut Sys { window: &mut app.window, st: &mut st, files: Files });
         app.present();
         sex_pdx::serial_record!("[sexport.ready] target={} task={} games={}", app.window.target, app.window.task, dr.s.library.games.len());
+        try_launch_from_args(&mut Sys { window: &mut app.window, st: &mut st, files: Files }, &mut dr);
         let mut size = app.window.size();
         let mut page = dr.s.page.clone();
         loop {

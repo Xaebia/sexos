@@ -451,6 +451,22 @@ pub extern "C" fn _start() -> ! {
                 let _ = sex_pdx::pdx_reply(m.caller_pd, res);
                 continue;
             }
+            if m.type_id == sex_pdx::gamepad::OP_GAMEPAD_OUTPUT
+                || m.type_id == sex_pdx::gamepad::OP_GAMEPAD_FEATURE_SET
+                || m.type_id == sex_pdx::gamepad::OP_GAMEPAD_FEATURE_GET
+            {
+                if !sex_pdx::gamepad::usb_output_caller_allowed(m.caller_pd) {
+                    let _ = sex_pdx::pdx_reply(m.caller_pd, u64::MAX);
+                    continue;
+                }
+                let res = if m.type_id == sex_pdx::gamepad::OP_GAMEPAD_FEATURE_GET {
+                    usb.gamepad_feature_get_request(m.arg0, m.arg1)
+                } else {
+                    usb.gamepad_output_request(m.type_id, m.arg0, m.arg1, m.arg2)
+                };
+                let _ = sex_pdx::pdx_reply(m.caller_pd, res);
+                continue;
+            }
             if m.type_id == sex_pdx::usb_auth::OP_TBT_APPROVAL {
                 if !sex_pdx::usb_auth::fido_caller_allowed(m.caller_pd) {
                     serial_println!("[sexusb.auth.refused] caller={} op=tbt", m.caller_pd);

@@ -1295,6 +1295,41 @@ static mut LOADED: ([u8; 32], usize) = ([0; 32], 0);
 /// The program last read came from the system: the disk program store or `/bin/NAME`,
 /// never a file elsewhere that merely has the same base name.
 static mut LOADED_SYSTEM: bool = false;
+/// Pending Sexport title ID prepared by SilkShell (`OP_LAUNCH_PREP`) for the
+/// next bound `/data/sexport` run.
+static mut PENDING_SEXPORT_TITLE: ([u8; 24], usize) = ([0; 24], 0);
+/// Sets the pending Sexport title ID for the next `/data/sexport` launch.
+pub fn set_pending_sexport_title(id: &[u8]) -> bool {
+    let Ok(s) = core::str::from_utf8(id) else { return false };
+    if id.is_empty() || id.len() > 24 || !sex_pdx::sexport_titles::valid_game_id(s) {
+        return false;
+    }
+    let pending = unsafe { &mut *core::ptr::addr_of_mut!(PENDING_SEXPORT_TITLE) };
+    pending.0.fill(0);
+    pending.0[..id.len()].copy_from_slice(id);
+    pending.1 = id.len();
+    true
+}
+/// Lists subdirectory names inside Files' own directory `dir` without creating
+/// anything. Returns `0` cleanly when `dir` is absent (Rule 1 safe).
+pub fn list_own_dirs(dir: &[u8], out: &mut [[u8; 64]], lens: &mut [usize]) -> usize {
+    let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
+    if matches!(state, State::Untried) { *state = bring_up(); }
+    let State::Ready(fs) = state else { return 0 };
+    let Ok(st) = fs.open(dir) else { return 0 };
+    if st.kind != Kind::Dir { return 0; }
+    let (mut cursor, mut count, mut name) = (0u64, 0usize, [0u8; sexfs::NAME_MAX]);
+    while count < out.len() && count < lens.len() {
+        let Ok(Some((len, kind, _, after))) = fs.read_dir(st.id, cursor, &mut name) else { break };
+        cursor = after;
+        if kind == Kind::Dir && len > 0 && len <= 64 {
+            out[count][..len].copy_from_slice(&name[..len]);
+            lens[count] = len;
+            count += 1;
+        }
+    }
+    count
+}
 /// The arguments typed with the program last read.
 static mut LOADED_ARGS: ([u8; w::ARGS_MAX], usize) = ([0; w::ARGS_MAX], 0);
 /// The target of program row `k`.
@@ -1374,6 +1409,23 @@ pub fn bind(target: u32, task: u32) {
     if system && &root[..len] == b"/data/tailor" {
         if let Some(b) = bindings[index].as_mut() {
             let _ = grant_picked(b, b"/");
+        }
+    }
+    if system && &root[..len] == b"/data/sexport" {
+        if let Some(b) = bindings[index].as_mut() {
+            let _ = grant_picked(b, b"/games");
+            let _ = grant_picked(b, b"/store/games");
+            let pending = unsafe { &mut *core::ptr::addr_of_mut!(PENDING_SEXPORT_TITLE) };
+            if pending.1 > 0 && b.args_len == 0 {
+                let prefix = b"run ";
+                let total = prefix.len() + pending.1;
+                if total <= b.args.len() {
+                    b.args[..prefix.len()].copy_from_slice(prefix);
+                    b.args[prefix.len()..total].copy_from_slice(&pending.0[..pending.1]);
+                    b.args_len = total;
+                }
+                pending.1 = 0;
+            }
         }
     }
     let launcher = unsafe { core::mem::take(&mut *core::ptr::addr_of_mut!(LOADED_LAUNCHER)) };
