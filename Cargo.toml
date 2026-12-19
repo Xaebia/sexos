@@ -32,6 +32,8 @@ members = [
     "apps/hello",
     "apps/fortune",
     "apps/nvkpin",
+    "crates/organza",
+    "apps/organza-check",
     "apps/bobbinrun",
     "apps/jot",
     "apps/term",
