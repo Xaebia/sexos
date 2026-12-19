@@ -31,6 +31,11 @@ extern "C" {
     fn sys_setsockopt(s: i32, level: i32, name: i32, value: *const c_void, len: u32) -> i32;
     fn sys_poll(fds: *mut pollfd, n: usize, timeout: i32) -> i32;
     fn sys_fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+    fn sys_sexos_socketpair(domain: i32, kind: i32, protocol: i32, sv: *mut i32) -> i32;
+    fn sys_sexos_epoll_create1(flags: i32) -> i32;
+    fn sys_sexos_epoll_ctl(epfd: i32, op: i32, fd: i32, events: u32, data: u64) -> i32;
+    fn sys_sexos_epoll_wait(epfd: i32, out_events: *mut u32, out_data: *mut u64, maxevents: i32, timeout_ms: i32) -> i32;
+    fn sys_sexos_flock(fd: i32, op: i32) -> i32;
     fn sys_getaddrinfo(name: *const c_char, service: *const c_char, hints: *const HAddrinfo, out: *mut *mut HAddrinfo) -> i32;
     fn sys_freeaddrinfo(ai: *mut HAddrinfo);
 }
@@ -242,12 +247,93 @@ pub struct pollfd { pub fd: c_int, pub events: i16, pub revents: i16 }
 #[no_mangle]
 pub unsafe extern "C" fn poll(fds: *mut pollfd, n: usize, timeout: c_int) -> c_int { ret(unsafe { sys_poll(fds, n, timeout) } as i64) as c_int }
 
-/// `F_GETFL` and `F_SETFL` (`O_NONBLOCK` on sockets); other commands succeed.
+/// `F_GETFL` / `F_SETFL`, `F_DUPFD*`, `F_GETFD`/`F_SETFD`, and `F_GETLK`/`F_SETLK`/`F_SETLKW`.
 #[no_mangle]
 pub unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, mut ap: ...) -> c_int {
+    const F_GETFD: c_int = 1;
+    const F_SETFD: c_int = 2;
+    const F_GETLK: c_int = 5;
+    const F_SETLK: c_int = 6;
+    const F_SETLKW: c_int = 7;
+    if matches!(cmd, F_GETLK | F_SETLK | F_SETLKW) {
+        #[repr(C)]
+        struct Flk { l_type: i16, l_whence: i16, l_start: i64, l_len: i64, l_pid: i32 }
+        let flk = unsafe { ap.next_arg::<*mut Flk>() };
+        if flk.is_null() { set_errno(crate::EFAULT); return -1; }
+        let ltype = unsafe { (*flk).l_type };
+        if cmd == F_GETLK {
+            unsafe { (*flk).l_type = 2; } // F_UNLCK
+            return 0;
+        }
+        let op = match ltype {
+            0 => 1, // F_RDLCK -> LOCK_SH
+            1 => 2, // F_WRLCK -> LOCK_EX
+            2 => 8, // F_UNLCK -> LOCK_UN
+            _ => { set_errno(crate::EINVAL); return -1; }
+        } | if cmd == F_SETLK && ltype != 2 { 4 } else { 0 }; // LOCK_NB
+        return ret(unsafe { sys_sexos_flock(fd, op) } as i64) as c_int;
+    }
+    if cmd == F_GETFD {
+        return if unsafe { sys_fcntl(fd, 3, 0) } < 0 { -1 } else { 0 };
+    }
+    if cmd == F_SETFD {
+        let _ = unsafe { ap.next_arg::<c_int>() };
+        return if unsafe { sys_fcntl(fd, 3, 0) } < 0 { set_errno(crate::EBADF); -1 } else { 0 };
+    }
     // F_DUPFD (0), F_SETFL (4) and F_DUPFD_CLOEXEC (1030) take an int.
     let arg = if matches!(cmd, 0 | 4 | 1030) { unsafe { ap.next_arg::<c_int>() } } else { 0 };
     ret(unsafe { sys_fcntl(fd, cmd, arg) } as i64) as c_int
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn socketpair(domain: c_int, kind: c_int, protocol: c_int, sv: *mut c_int) -> c_int {
+    ret(unsafe { sys_sexos_socketpair(domain, kind, protocol, sv) } as i64) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn epoll_create(size: c_int) -> c_int {
+    if size <= 0 { set_errno(crate::EINVAL); return -1; }
+    ret(unsafe { sys_sexos_epoll_create1(0) } as i64) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn epoll_create1(flags: c_int) -> c_int {
+    ret(unsafe { sys_sexos_epoll_create1(flags) } as i64) as c_int
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn epoll_ctl(epfd: c_int, op: c_int, fd: c_int, event: *mut crate::ipc::epoll_event) -> c_int {
+    let (events, data) = if op == crate::ipc::EPOLL_CTL_DEL {
+        (0u32, 0u64)
+    } else if event.is_null() {
+        set_errno(crate::EFAULT);
+        return -1;
+    } else {
+        let ev = unsafe { event.read_unaligned() };
+        (ev.events, ev.data)
+    };
+    ret(unsafe { sys_sexos_epoll_ctl(epfd, op, fd, events, data) } as i64) as c_int
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn epoll_wait(epfd: c_int, events: *mut crate::ipc::epoll_event, maxevents: c_int, timeout: c_int) -> c_int {
+    if maxevents <= 0 { set_errno(crate::EINVAL); return -1; }
+    if events.is_null() { set_errno(crate::EFAULT); return -1; }
+    let cap = maxevents as usize;
+    let mut evs = alloc::vec![0u32; cap];
+    let mut data = alloc::vec![0u64; cap];
+    let n = ret(unsafe { sys_sexos_epoll_wait(epfd, evs.as_mut_ptr(), data.as_mut_ptr(), maxevents, timeout) } as i64) as c_int;
+    if n > 0 {
+        for i in 0..n as usize {
+            unsafe { events.add(i).write_unaligned(crate::ipc::epoll_event { events: evs[i], data: data[i] }) };
+        }
+    }
+    n
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn epoll_pwait(epfd: c_int, events: *mut crate::ipc::epoll_event, maxevents: c_int, timeout: c_int, _sigmask: *const c_void) -> c_int {
+    unsafe { epoll_wait(epfd, events, maxevents, timeout) }
 }
 
 // ---- names --------------------------------------------------------------------------------

@@ -1716,7 +1716,10 @@ pub mod files {
         /// TSC cycles spent per step of reads, for the one line a long read logs:
         /// offering the buffer, waiting for Files, checking sums, ordinary reads.
         static SPENT: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+        #[cfg(target_arch = "x86_64")]
         fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
+        #[cfg(not(target_arch = "x86_64"))]
+        fn tsc() -> u64 { unreachable!("x86_64 rdtsc invoked on non-x86_64 host") }
         fn spent(step: usize, since: u64) { SPENT[step].fetch_add(tsc().wrapping_sub(since), core::sync::atomic::Ordering::Relaxed); }
         /// Shortest read worth a direct read: below it the copies cost less than the loan.
         const DIRECT_MIN: usize = 1 << 20;
@@ -2027,6 +2030,11 @@ pub mod files {
         pub fn stat(path: &[u8]) -> Result<Stat, Error> {
             if let Some(st) = super::cached(path) { return Ok(st); }
             exchange(None, w::STAT, path, 0, 0, |_| {}, |_, d| Stat::decode(d))
+        }
+        /// (total, free) bytes of the disk holding `path`, for a run without a window.
+        pub fn space(path: &[u8]) -> Result<(u64, u64), Error> {
+            let word = |d: &[u8], i: usize| u64::from_le_bytes(d[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+            exchange(None, w::STATFS, path, 0, 0, |_| {}, |_, d| (word(d, 0) * 4096, word(d, 1) * 4096))
         }
         /// Makes an empty file; `EXISTS` if there is one.
         pub fn create(path: &[u8]) -> Result<(), Error> { simple(w::CREATE, path, 0) }

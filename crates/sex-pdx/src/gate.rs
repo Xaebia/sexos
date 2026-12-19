@@ -41,6 +41,7 @@ pub const EXPORT_PING: u64 = 1;
 /// so Files can show that a dying callee hands back [`PEER_DIED`] and leaves it running.
 pub const PING_FAULT: u64 = 0xFA17_FA17;
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn gate(op: u64, slot: u64, a: u64, b: u64) -> Result<u64, u64> {
     let (status, value): (u64, u64);
@@ -49,6 +50,12 @@ fn gate(op: u64, slot: u64, a: u64, b: u64) -> Result<u64, u64> {
             inlateout("rsi") a => value, in("rdx") b, lateout("rcx") _, lateout("r11") _, options(nostack));
     }
     if status == 0 { Ok(value) } else { Err(status) }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn gate(_op: u64, _slot: u64, _a: u64, _b: u64) -> Result<u64, u64> {
+    Err(UNAVAILABLE)
 }
 
 /// Makes a Gate into `entry`, exported as `export` (0: not exported); returns its slot.

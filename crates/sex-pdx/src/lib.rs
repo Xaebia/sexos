@@ -318,6 +318,7 @@ pub struct PdxEvent; // Stub
 
 /// Receive from a capability slot. Self-inbox waits retain wake events across
 /// scheduler ownership transfers; other slot kinds remain cooperative polls.
+#[cfg(target_arch = "x86_64")]
 pub fn pdx_listen_raw(slot: u64) -> PdxMessage {
     static mut PDX_LISTEN_WRAPPER_BUDGET: u32 = 8;
     loop {
@@ -365,7 +366,13 @@ pub fn pdx_listen_raw(slot: u64) -> PdxMessage {
     }
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+pub fn pdx_listen_raw(_slot: u64) -> PdxMessage {
+    unreachable!("x86_64 syscall invoked on non-x86_64 host")
+}
+
 /// Non-blocking listen — calls syscall 28 once, returns None if empty.
+#[cfg(target_arch = "x86_64")]
 pub fn pdx_try_listen_raw(slot: u64) -> Option<PdxMessage> {
     let type_id: u64;
     let caller_pd: u64;
@@ -404,6 +411,11 @@ pub fn pdx_try_listen_raw(slot: u64) -> Option<PdxMessage> {
     }
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+pub fn pdx_try_listen_raw(_slot: u64) -> Option<PdxMessage> {
+    unreachable!("x86_64 syscall invoked on non-x86_64 host")
+}
+
 /// Spin-receive from default message ring (Slot 0).
 pub fn pdx_listen() -> PdxMessage {
     pdx_listen_raw(0)
@@ -413,6 +425,7 @@ pub fn pdx_try_listen() -> Option<PdxMessage> {
     pdx_try_listen_raw(0)
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub fn pdx_reply(target_pd: u32, value: u64) -> u64 {
     let ret: u64;
@@ -431,6 +444,11 @@ pub fn pdx_reply(target_pd: u32, value: u64) -> u64 {
     ret
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub fn pdx_reply(_target_pd: u32, _value: u64) -> u64 { ERR_CAP_INVALID }
+
+#[cfg(target_arch = "x86_64")]
 pub fn sys_yield() {
     unsafe {
         core::arch::asm!(
@@ -442,9 +460,15 @@ pub fn sys_yield() {
     }
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+pub fn sys_yield() {
+    unreachable!("x86_64 syscall invoked on non-x86_64 host")
+}
+
 /// Wait for this domain's own inbox/reply activity without consuming a message.
 /// There is no target-domain argument and no authority to wake another task.
 /// Spurious/coalesced wakes are allowed: callers recheck their actual input.
+#[cfg(target_arch = "x86_64")]
 pub fn sys_wait_self() {
     unsafe {
         core::arch::asm!(
@@ -457,6 +481,11 @@ pub fn sys_wait_self() {
     }
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+pub fn sys_wait_self() {
+    unreachable!("x86_64 syscall invoked on non-x86_64 host")
+}
+
 /// Pause this BOOT-created main task until inbox/reply activity or a bounded
 /// nominal timer delay (1..=64 ticks). Wakes can be spurious/coalesced; callers
 /// recheck their own inputs. No target task, new grant or delivery receipt.
@@ -465,6 +494,7 @@ pub const SELF_WAIT_MAX_TICKS:u64=64;
 /// Waits up to `ticks` (at most [`SELF_WAIT_MAX_TICKS`]) or until a message comes.
 /// Longer requests are clamped: a refused wait returns at once, and a service that
 /// loops on it would spin a whole core while it looks idle.
+#[cfg(target_arch = "x86_64")]
 pub fn sys_wait_self_ticks(ticks:u64)->Result<(),u64>{
     let ticks=ticks.min(SELF_WAIT_MAX_TICKS);
     let result:u64;
@@ -474,8 +504,12 @@ pub fn sys_wait_self_ticks(ticks:u64)->Result<(),u64>{
     if result==0{Ok(())}else{Err(result)}
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+pub fn sys_wait_self_ticks(_ticks: u64) -> Result<(), u64> { Err(ERR_CAP_INVALID) }
+
 pub const SYSCALL_GET_TICKS: u64 = 34;
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 pub fn get_ticks() -> u64 {
     let ret: u64;
@@ -491,6 +525,12 @@ pub fn get_ticks() -> u64 {
     ret
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+pub fn get_ticks() -> u64 {
+    unreachable!("x86_64 syscall invoked on non-x86_64 host")
+}
+
 pub fn sched_yield() {
     sys_yield();
 }
@@ -502,6 +542,7 @@ pub const SYS_SET_STATE: u64      = 42;
 
 pub const SVC_STATE_LISTENING: u64 = 1;
 
+#[cfg(target_arch = "x86_64")]
 pub unsafe fn sys_set_state(state: u64) -> u64 {
     let ret: u64;
     core::arch::asm!(
@@ -514,6 +555,9 @@ pub unsafe fn sys_set_state(state: u64) -> u64 {
     );
     ret
 }
+
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe fn sys_set_state(_state: u64) -> u64 { ERR_CAP_INVALID }
 
 // Capability slots — single source of truth for all protection domains.
 // These are capability graph edges, NOT service ports.
@@ -543,6 +587,7 @@ pub const SLOT_BLOCK_BUFFER: u64 = 17;
 /// Change only explicitly BOOT-sanctioned command bits on the held device.
 /// A hardware error may follow a partial mutation: inspect with set=clear=0;
 /// never silently retry a failed mutation.
+#[cfg(target_arch = "x86_64")]
 pub fn device_command(slot:u64,set:u64,clear:u64)->Result<pci_command::Reply,u64> {
     let(status,before,after,changed,reserved):(u64,u64,u64,u64,u64);
     unsafe { core::arch::asm!("syscall",
@@ -558,7 +603,11 @@ pub fn device_command(slot:u64,set:u64,clear:u64)->Result<pci_command::Reply,u64
     Ok(pci_command::Reply{before:before as u16,after:after as u16,changed:changed!=0})
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+pub fn device_command(_slot:u64,_set:u64,_clear:u64)->Result<pci_command::Reply,u64> { Err(ERR_CAP_INVALID) }
+
 /// Read metadata from this subject's exact held BOOT device-command lease.
+#[cfg(target_arch = "x86_64")]
 pub fn device_identity(slot:u64)->Result<pci_command::Identity,u64> {
     let(status,vendor,product,reserved0,reserved1):(u64,u64,u64,u64,u64);
     unsafe { core::arch::asm!("syscall",
@@ -574,8 +623,12 @@ pub fn device_identity(slot:u64)->Result<pci_command::Identity,u64> {
     Ok(pci_command::Identity{vendor:vendor as u16,product:product as u16})
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+pub fn device_identity(_slot:u64)->Result<pci_command::Identity,u64> { Err(ERR_CAP_INVALID) }
+
 /// Offset and length of the held device's registers inside its leased view. A
 /// BAR smaller than a page is leased as its whole page; this says where in it.
+#[cfg(target_arch = "x86_64")]
 pub fn device_window(slot:u64)->Result<(u64,u64),u64> {
     let(status,offset,length,reserved0,reserved1):(u64,u64,u64,u64,u64);
     unsafe { core::arch::asm!("syscall",
@@ -588,7 +641,11 @@ pub fn device_window(slot:u64)->Result<(u64,u64),u64> {
     Ok((offset,length))
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+pub fn device_window(_slot:u64)->Result<(u64,u64),u64> { Err(ERR_CAP_INVALID) }
+
 /// The held device's PCI subsystem vendor and device ids.
+#[cfg(target_arch = "x86_64")]
 pub fn device_subsystem(slot:u64)->Result<(u16,u16),u64> {
     let(status,vendor,device,reserved0,reserved1):(u64,u64,u64,u64,u64);
     unsafe { core::arch::asm!("syscall",
@@ -601,7 +658,11 @@ pub fn device_subsystem(slot:u64)->Result<(u16,u16),u64> {
     Ok((vendor as u16,device as u16))
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+pub fn device_subsystem(_slot:u64)->Result<(u16,u16),u64> { Err(ERR_CAP_INVALID) }
+
 /// Checked immutable BOOT data through this subject's held NIC lease.
+#[cfg(target_arch = "x86_64")]
 pub fn device_network_config(slot:u64)->Result<network_config::Config,u64>{
     let(status,a,b,c,d):(u64,u64,u64,u64,u64);
     unsafe{core::arch::asm!("syscall",
@@ -613,8 +674,12 @@ pub fn device_network_config(slot:u64)->Result<network_config::Config,u64>{
     network_config::Config::from_words([a,b,c,d]).ok_or(pci_command::IO)
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+pub fn device_network_config(_slot:u64)->Result<network_config::Config,u64>{ Err(ERR_CAP_INVALID) }
+
 /// Invoke only this subject's typed BOOT seed-source grant. All output words
 /// are decoded; a failed or malformed result cannot become seed material.
+#[cfg(target_arch = "x86_64")]
 fn entropy_registers(slot:u64,kind:u64)->[u64;5]{
     let(status,a,b,c,d):(u64,u64,u64,u64,u64);
     unsafe{core::arch::asm!("syscall",
@@ -624,6 +689,8 @@ fn entropy_registers(slot:u64,kind:u64)->[u64;5]{
         out("rcx")_,out("r11")_,options(nostack));}
     [status,a,b,c,d]
 }
+#[cfg(not(target_arch = "x86_64"))]
+fn entropy_registers(_slot:u64,_kind:u64)->[u64;5]{ [ERR_CAP_INVALID,0,0,0,0] }
 pub fn entropy_info(slot:u64)->Result<entropy_source::Info,u64>{
     entropy_source::Info::decode(entropy_registers(slot,entropy_source::INFO))
 }
@@ -631,6 +698,7 @@ pub fn entropy_word(slot:u64)->Result<entropy_source::Word,u64>{
     entropy_source::Word::decode(entropy_registers(slot,entropy_source::READ))
 }
 
+#[cfg(target_arch = "x86_64")]
 fn clock_registers(slot:u64,kind:u64)->[u64;5]{
     let(status,a,b,c,d):(u64,u64,u64,u64,u64);
     unsafe{core::arch::asm!("syscall",inlateout("rax")clock_source::SYS=>status,
@@ -639,12 +707,15 @@ fn clock_registers(slot:u64,kind:u64)->[u64;5]{
         out("rcx")_,out("r11")_,options(nostack));}
     [status,a,b,c,d]
 }
+#[cfg(not(target_arch = "x86_64"))]
+fn clock_registers(_slot:u64,_kind:u64)->[u64;5]{ [ERR_CAP_INVALID,0,0,0,0] }
 pub fn clock_info(slot:u64)->Result<clock_source::Info,u64>{clock_source::Info::decode(clock_registers(slot,clock_source::INFO))}
 pub fn clock_snapshot(slot:u64)->Result<clock_source::Snapshot,u64>{clock_source::Snapshot::decode(clock_registers(slot,clock_source::READ))}
 
 /// Civil time, for any task: milliseconds since the Unix epoch (UTC), from the
 /// kernel's CMOS reading carried forward by its tick. No grant; see
 /// [`clock_source::civil`].
+#[cfg(target_arch = "x86_64")]
 pub fn civil_time_ms()->Result<u64,u64>{
     let(status,ms):(u64,u64);
     unsafe{core::arch::asm!("syscall",inlateout("rax")clock_source::civil::SYS=>status,
@@ -652,8 +723,11 @@ pub fn civil_time_ms()->Result<u64,u64>{
         out("rcx")_,out("r11")_,options(nostack));}
     if status==0{Ok(ms)}else{Err(status)}
 }
+#[cfg(not(target_arch = "x86_64"))]
+pub fn civil_time_ms()->Result<u64,u64>{ Err(ERR_CAP_INVALID) }
 
 /// The time keeper only (sexnet): civil time becomes `ms` since the Unix epoch.
+#[cfg(target_arch = "x86_64")]
 pub fn set_civil_time_ms(ms:u64)->Result<(),u64>{
     let status:u64;
     unsafe{core::arch::asm!("syscall",inlateout("rax")clock_source::civil::SYS=>status,
@@ -661,8 +735,11 @@ pub fn set_civil_time_ms(ms:u64)->Result<(),u64>{
         out("rcx")_,out("r11")_,options(nostack));}
     if status==0{Ok(())}else{Err(status)}
 }
+#[cfg(not(target_arch = "x86_64"))]
+pub fn set_civil_time_ms(_ms:u64)->Result<(),u64>{ Err(ERR_CAP_INVALID) }
 
 /// Inspect only this exact subject's held immutable BOOT trust-policy source.
+#[cfg(target_arch = "x86_64")]
 pub fn trust_info(slot:u64)->Result<trust_source::Info,u64>{
     let(status,a,b,c,d):(u64,u64,u64,u64,u64);
     unsafe{core::arch::asm!("syscall",inlateout("rax")trust_source::SYS=>status,
@@ -671,8 +748,11 @@ pub fn trust_info(slot:u64)->Result<trust_source::Info,u64>{
         out("rcx")_,out("r11")_,options(nostack));}
     trust_source::Info::decode([status,a,b,c,d])
 }
+#[cfg(not(target_arch = "x86_64"))]
+pub fn trust_info(_slot:u64)->Result<trust_source::Info,u64>{ Err(ERR_CAP_INVALID) }
 
 /// Inspect a boot paging capability without allocating or mapping anything.
+#[cfg(target_arch = "x86_64")]
 pub fn paging_info(slot: u64) -> Result<paging::PagingInfo, u64> {
     let (status, base, length, target, rights): (u64, u64, u64, u64, u64);
     unsafe { core::arch::asm!("syscall",
@@ -684,7 +764,10 @@ pub fn paging_info(slot: u64) -> Result<paging::PagingInfo, u64> {
         target_pd: u32::try_from(target).map_err(|_| paging::ERR_PAGING_INVALID)?,
         rights: u8::try_from(rights).map_err(|_| paging::ERR_PAGING_INVALID)? })
 }
+#[cfg(not(target_arch = "x86_64"))]
+pub fn paging_info(_slot: u64) -> Result<paging::PagingInfo, u64> { Err(ERR_CAP_INVALID) }
 
+#[cfg(target_arch = "x86_64")]
 pub fn paging_query(mapping_slot: u64, token: u64) -> Result<paging::FaultQuery, u64> {
     let (status, page, error, target, rights): (u64, u64, u64, u64, u64);
     unsafe { core::arch::asm!("syscall",
@@ -697,8 +780,11 @@ pub fn paging_query(mapping_slot: u64, token: u64) -> Result<paging::FaultQuery,
         target_pd: u32::try_from(target).map_err(|_| paging::ERR_PAGING_INVALID)?,
         allowed_rights: u8::try_from(rights).map_err(|_| paging::ERR_PAGING_INVALID)? })
 }
+#[cfg(not(target_arch = "x86_64"))]
+pub fn paging_query(_mapping_slot: u64, _token: u64) -> Result<paging::FaultQuery, u64> { Err(ERR_CAP_INVALID) }
 
 /// RETRY retains custody of the same frame; only exact arguments may be retried.
+#[cfg(target_arch = "x86_64")]
 pub fn paging_commit(mapping_slot: u64, pool_slot: u64, frame_index: u64, token: u64, rights: u8) -> u64 {
     let status: u64;
     unsafe { core::arch::asm!("syscall",
@@ -708,7 +794,10 @@ pub fn paging_commit(mapping_slot: u64, pool_slot: u64, frame_index: u64, token:
         out("rcx") _, out("r11") _, options(nostack)); }
     status
 }
+#[cfg(not(target_arch = "x86_64"))]
+pub fn paging_commit(_mapping_slot: u64, _pool_slot: u64, _frame_index: u64, _token: u64, _rights: u8) -> u64 { ERR_CAP_INVALID }
 
+#[cfg(target_arch = "x86_64")]
 pub fn paging_reject(mapping_slot: u64, token: u64) -> u64 {
     let status: u64;
     unsafe { core::arch::asm!("syscall",
@@ -718,8 +807,11 @@ pub fn paging_reject(mapping_slot: u64, token: u64) -> u64 {
         out("rcx") _, out("r11") _, options(nostack)); }
     status
 }
+#[cfg(not(target_arch = "x86_64"))]
+pub fn paging_reject(_mapping_slot: u64, _token: u64) -> u64 { ERR_CAP_INVALID }
 
 /// Free backing only after OK: the exact old leaf and its BSP TLB entry are gone.
+#[cfg(target_arch = "x86_64")]
 pub fn paging_reclaim(mapping_slot: u64, pool_slot: u64, frame_index: u64, token: u64) -> u64 {
     let status: u64;
     unsafe { core::arch::asm!("syscall",
@@ -729,10 +821,13 @@ pub fn paging_reclaim(mapping_slot: u64, pool_slot: u64, frame_index: u64, token
         lateout("r8") _, out("rcx") _, out("r11") _, options(nostack)); }
     status
 }
+#[cfg(not(target_arch = "x86_64"))]
+pub fn paging_reclaim(_mapping_slot: u64, _pool_slot: u64, _frame_index: u64, _token: u64) -> u64 { ERR_CAP_INVALID }
 
 /// Permanently close one boot paging range after its main task has exited and
 /// released CPU/stack custody. OK covers every target-owned leaf, even an
 /// uncertain earlier commit. Apply cleanup to local target ownership once.
+#[cfg(target_arch = "x86_64")]
 pub fn paging_cleanup(mapping_slot: u64, pool_slot: u64) -> Result<paging::CleanupResult, u64> {
     let (status, frame_bitmap, task_id): (u64, u64, u64);
     unsafe { core::arch::asm!("syscall",
@@ -743,9 +838,12 @@ pub fn paging_cleanup(mapping_slot: u64, pool_slot: u64) -> Result<paging::Clean
     if status != paging::PAGING_OK { return Err(status); }
     Ok(paging::CleanupResult { frame_bitmap, task_id })
 }
+#[cfg(not(target_arch = "x86_64"))]
+pub fn paging_cleanup(_mapping_slot: u64, _pool_slot: u64) -> Result<paging::CleanupResult, u64> { Err(ERR_CAP_INVALID) }
 
 /// Finish only the invoking task. The kernel releases its CPU custody before
 /// authorizing cleanup; this call grants no authority over another task.
+#[cfg(target_arch = "x86_64")]
 pub fn task_finish(reason: u64) -> ! {
     unsafe { core::arch::asm!("syscall",
         inlateout("rax") paging::SYS_TASK_FINISH => _, in("rdi") reason,
@@ -753,11 +851,14 @@ pub fn task_finish(reason: u64) -> ! {
     // Defensive fallback if a broken kernel unexpectedly returns.
     loop { sys_yield(); }
 }
+#[cfg(not(target_arch = "x86_64"))]
+pub fn task_finish(_reason: u64) -> ! { panic!("task_finish on non-x86_64 host") }
 
 pub const SYS_MEMORY_REGION_VIEW: u64 = 54;
 pub const SYS_MEMORY_REGION_INFO: u64 = 55;
 
 /// Query immutable boot authority. No frames, mappings or capabilities are created.
+#[cfg(target_arch = "x86_64")]
 pub fn memory_region_info(slot: u64) -> Result<MemoryRegionInfo, u64> {
     let (status, length, rights, peer, region_id): (u64, u64, u64, u64, u64);
     unsafe {
@@ -771,7 +872,10 @@ pub fn memory_region_info(slot: u64) -> Result<MemoryRegionInfo, u64> {
     Ok(MemoryRegionInfo { region_id: region_id as u32, length, rights: rights as u8,
         peer_pd: if peer == 0 { None } else { Some(peer as u32) } })
 }
+#[cfg(not(target_arch = "x86_64"))]
+pub fn memory_region_info(_slot: u64) -> Result<MemoryRegionInfo, u64> { Err(ERR_CAP_INVALID) }
 
+#[cfg(target_arch = "x86_64")]
 pub fn memory_region_view(slot: u64, offset: u64, length: u64, rights: u8) -> Result<memory_region::RegionView, u64> {
     let (status, virtual_address, view_length, physical, region_id): (u64, u64, u64, u64, u64);
     unsafe {
@@ -786,6 +890,8 @@ pub fn memory_region_view(slot: u64, offset: u64, length: u64, rights: u8) -> Re
     Ok(memory_region::RegionView { region_id: region_id as u32, virtual_address,
         length: view_length, dma_address: if physical == 0 { None } else { Some(physical) } })
 }
+#[cfg(not(target_arch = "x86_64"))]
+pub fn memory_region_view(_slot: u64, _offset: u64, _length: u64, _rights: u8) -> Result<memory_region::RegionView, u64> { Err(ERR_CAP_INVALID) }
 
 pub fn memory_region_full_view(slot: u64, rights: u8) -> Result<memory_region::RegionView, u64> {
     let info = memory_region_info(slot)?;
@@ -906,6 +1012,7 @@ pub fn uiir_consumer(peer: u32) -> Result<uiir::Consumer, u64> {
 // page with `app_lifecycle::lend`.
 pub const SYS_MAP_PCI_BAR: u64 = 43;
 
+#[cfg(target_arch = "x86_64")]
 pub fn sys_map_pci_bar(cap_slot: u64, bar_index: u64, map_size: u64) -> u64 {
     let va: u64;
     unsafe {
@@ -922,6 +1029,11 @@ pub fn sys_map_pci_bar(cap_slot: u64, bar_index: u64, map_size: u64) -> u64 {
         );
     }
     va
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn sys_map_pci_bar(_cap_slot: u64, _bar_index: u64, _map_size: u64) -> u64 {
+    unreachable!("x86_64 syscall invoked on non-x86_64 host")
 }
 
 // ── Block DMA protocol (SLOT_BLOCK, namespace B0-BF assigned) ──
@@ -1187,6 +1299,7 @@ pub const SYSCALL_PDX_REPLY: u64 = 1;
 pub const ERR_SERVICE_NOT_READY: u64 = 0xFFFF_FFFF_FFFF_FFFE;
 pub const ERR_CAP_INVALID:       u64 = 0xFFFF_FFFF_FFFF_FFFC;
 
+#[cfg(target_arch = "x86_64")]
 pub fn pdx_call(slot: u64, opcode: u64, arg0: u64, arg1: u64, arg2: u64) -> (u64, u64) {
     let status: u64;
     let value: u64;
@@ -1209,6 +1322,12 @@ pub fn pdx_call(slot: u64, opcode: u64, arg0: u64, arg1: u64, arg2: u64) -> (u64
     (status, value)
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+pub fn pdx_call(_slot: u64, _opcode: u64, _arg0: u64, _arg1: u64, _arg2: u64) -> (u64, u64) {
+    (ERR_CAP_INVALID, 0)
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline]
 /// `pdx_call`, then wait for this domain's own inbox or reply slot (`sys_wait_self`),
 /// in one kernel entry. The callee runs next if it lives on this core. Returns as
@@ -1233,8 +1352,15 @@ pub fn pdx_call_wait(slot: u64, opcode: u64, arg0: u64, arg1: u64, arg2: u64) ->
     (status, value)
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+pub fn pdx_call_wait(_slot: u64, _opcode: u64, _arg0: u64, _arg1: u64, _arg2: u64) -> (u64, u64) {
+    (ERR_CAP_INVALID, 0)
+}
+
 /// `pdx_reply`, then, if it was delivered, `sys_wait_self`, in one kernel entry. The
 /// caller runs next if it lives on this core. Returns as `pdx_reply`.
+#[cfg(target_arch = "x86_64")]
 pub fn pdx_reply_wait(target_pd: u32, value: u64) -> u64 {
     let ret: u64;
     unsafe {
@@ -1249,6 +1375,11 @@ pub fn pdx_reply_wait(target_pd: u32, value: u64) -> u64 {
         );
     }
     ret
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn pdx_reply_wait(_target_pd: u32, _value: u64) -> u64 {
+    ERR_CAP_INVALID
 }
 
 pub fn pdx_call_checked(slot: u64, opcode: u64, arg0: u64, arg1: u64, arg2: u64) -> Result<u64, u64> {
