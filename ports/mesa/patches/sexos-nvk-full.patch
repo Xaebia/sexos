@@ -1507,7 +1507,7 @@ index 1e11684..ec12680 100644
 +                           uint32_t invocations_y,
 +                           uint32_t invocations_z)
 +{
-+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer); if (1) return; /* DEBUG skeleton-probe */
++   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 +   const struct nvk_shader *shader = cmd->state.cs.shader;
 +
 +   assert(invocations_y == 1 && invocations_z == 1);
@@ -4234,3 +4234,17 @@ index fee7090..c90568a 100644
  
  struct wsi_device {
     /* Allocator for the instance */
+diff --git a/src/vulkan/runtime/bvh/lbvh_generate_ir.comp b/src/vulkan/runtime/bvh/lbvh_generate_ir.comp
+--- a/src/vulkan/runtime/bvh/lbvh_generate_ir.comp
++++ b/src/vulkan/runtime/bvh/lbvh_generate_ir.comp
+@@ -74,8 +74,9 @@
+       /* We allocate nodes on demand with the atomic here to ensure children come before their
+        * parents, which is a requirement of the encoder.
+        */
++      /* DEBUG atomic-load probe: read the zero-initialised count without an atomic */
+       uint32_t dst_idx =
+-         atomicAdd(DEREF(REF(vk_ir_header)(args.header)).ir_internal_node_count, 1);
++         DEREF(REF(vk_ir_header)(args.header)).ir_internal_node_count;
+ 
+       uint32_t current_offset = args.internal_node_base + dst_idx * SIZEOF(vk_ir_box_node);
+       uint32_t current_id = pack_ir_node_id(current_offset, vk_ir_node_internal);
