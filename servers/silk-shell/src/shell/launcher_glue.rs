@@ -21,6 +21,31 @@ pub(crate) unsafe fn spindle_history_status_receive(msg:&sex_pdx::PdxMessage)->b
   if COMMAND_PALETTE_OPEN{palette_render_list();}
  }true
 }
+/// Which Spindle incarnation holds the installer link, by the task that said so.
+static mut SPINDLE_HOLDS_LINK:[Option<u32>;app_catalog::SPINDLE_COUNT]=[None;app_catalog::SPINDLE_COUNT];
+/// `spindle_status::OP_HOLDS_LINK` from a live Spindle incarnation, checked like its status notices.
+pub(crate) unsafe fn spindle_holds_link_receive(msg:&sex_pdx::PdxMessage)->bool{
+ if msg.type_id!=sex_pdx::spindle_status::OP_HOLDS_LINK{return false}
+ let Some(index)=app_catalog::SPINDLE_TARGETS.iter().position(|target|*target==msg.caller_pd)else{sex_pdx::serial_record!("[shell.spindle.holds_link] target={} refused=not_spindle",msg.caller_pd);return true};
+ let Some(e)=APP_CUSTODY.iter().flatten().find(|e|e.target==msg.caller_pd)else{sex_pdx::serial_record!("[shell.spindle.holds_link] target={} refused=no_custody",msg.caller_pd);return true};
+ let why=if e.dead||e.retired{"ended"}else if e.close_pending{"closing"}else if msg.caller_task!=e.task{"task"}else if msg.arg0!=(e.target as u64|((e.task as u64)<<32)){"arg0"}else if msg.arg1>1||msg.arg2!=0{"args"}else{""};
+ if !why.is_empty(){sex_pdx::serial_record!("[shell.spindle.holds_link] target={} holds={} refused={}",msg.caller_pd,msg.arg1,why);return true}
+ let was=SPINDLE_HOLDS_LINK[index];
+ SPINDLE_HOLDS_LINK[index]=(msg.arg1==1).then_some(e.task);
+ // Spindle repeats a held link every heartbeat: record only changes.
+ if was!=SPINDLE_HOLDS_LINK[index]{sex_pdx::serial_record!("[shell.spindle.holds_link] target={} holds={}",msg.caller_pd,msg.arg1);}
+ true
+}
+/// This Spindle window's run holds the installer link now (its Close parks it).
+pub(crate) unsafe fn spindle_holds_link(target:u32)->bool{
+ let Some(index)=app_catalog::SPINDLE_TARGETS.iter().position(|t|*t==target)else{return false};
+ let Some(task)=SPINDLE_HOLDS_LINK[index]else{return false};
+ APP_CUSTODY.iter().flatten().any(|e|e.target==target&&e.task==task&&!e.dead&&!e.retired)
+}
+/// The window `sid` belongs to the Spindle run that holds the installer link.
+pub(crate) unsafe fn spindle_surface_holds_link(sid:u64)->bool{
+ APP_CUSTODY.iter().flatten().find(|e|!e.dead&&!e.retired&&e.owns_surface(sid)).is_some_and(|e|spindle_holds_link(e.target))
+}
 pub(crate) unsafe fn spindle_history_label(fallback:&'static str,available:bool,reason:&str)->&'static str{
  if !available||reason!="original_incarnation_live"{return fallback}
  let target=spindle_active_frame().map_or(app_catalog::boot_incarnation(app_catalog::App::Spindle).target,|(target,_)|target);

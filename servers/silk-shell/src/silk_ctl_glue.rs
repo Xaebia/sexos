@@ -195,8 +195,11 @@ unsafe fn act_on(pd: u32, task: u32, tag: u16, act: Act, wins: &[Win]) -> bool {
             true
         }
         Act::Close { frame, sid } => {
-            let ok = crate::close_surface_from_frame_light(sid);
-            sex_pdx::serial_record!("[shell.silk.close] frame={} sid={} ok={}", frame, sid, ok as u8);
+            // `silk close` on the Whorl window holding the installer link parks it, as the
+            // close button does, so a script never drops the tether either.
+            let keep = crate::spindle_surface_holds_link(sid);
+            let ok = if keep { crate::park_frame_by_surface(sid) } else { crate::close_surface_from_frame_light(sid) };
+            sex_pdx::serial_record!("[shell.silk.close] frame={} sid={} ok={} keep={}", frame, sid, ok as u8, keep as u8);
             end(pd, task, tag, &line(format_args!("{} close frame={} sid={}", if ok { "ok" } else { "error" }, frame, sid)), ok);
             ok
         }

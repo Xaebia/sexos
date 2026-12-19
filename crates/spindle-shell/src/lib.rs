@@ -93,6 +93,7 @@ pub mod ergonomics;
 pub mod error;
 mod eval;
 pub mod formats;
+pub mod tether_words;
 pub mod highlight;
 pub mod history;
 pub mod host;

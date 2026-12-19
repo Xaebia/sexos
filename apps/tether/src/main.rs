@@ -33,6 +33,7 @@ use tether_proto::acp::{
 };
 use tether_proto::auth::{compute_auth_tag, fnv64_update, verify_auth_tag, FNV64_OFFSET};
 use tether_proto::discovery as disc;
+use tether_proto::link;
 use tether_proto::frame::{
     Frame, FrameDecoder, FrameKind, DEFAULT_PORT, HEARTBEAT_PING, MAGIC,
 };
@@ -146,7 +147,14 @@ struct TetherApp {
     dials: u32,
     searched_at: u32,
     search: Option<Search>,
+    /// The installer link (Whorl's tether to tether_host.py, port 7177: images and
+    /// `update` arrive over it), from `/system/tether.link`, and when it was last read.
+    installer: (link::Tone, String),
+    installer_read_at: u64,
 }
+
+/// Between reads of the installer link's state.
+const INSTALLER_READ_MS: u64 = 3_000;
 
 impl TetherApp {
     fn new(
@@ -204,6 +212,8 @@ impl TetherApp {
             dials: 0,
             searched_at: 0,
             search: None,
+            installer: link::describe(None, 0),
+            installer_read_at: 0,
         }
     }
 
@@ -254,6 +264,26 @@ impl TetherApp {
         }
     }
 
+    /// Reads `/system/tether.link` every `INSTALLER_READ_MS`; true when what the window
+    /// and tray say about the installer link changed.
+    fn poll_installer(&mut self, window: &mut Window) -> bool {
+        let now = sex_pdx::get_ticks();
+        if self.installer_read_at != 0 && now.saturating_sub(self.installer_read_at) < INSTALLER_READ_MS {
+            return false;
+        }
+        self.installer_read_at = now.max(1);
+        let mut buf = [0u8; link::RECORD_BYTES];
+        let n = files::read(window, sex_pdx::fs::TETHER_LINK_SPELLED, &mut buf).unwrap_or(0);
+        let seen = link::describe(link::parse(&buf[..n]).as_ref(), now);
+        if seen == self.installer {
+            return false;
+        }
+        sex_pdx::serial_record!("[tether.installer] {}", seen.1);
+        self.installer = seen;
+        self.update_tray();
+        true
+    }
+
     fn update_tray(&self) {
         let (label, color, tip): (&[u8], u32, &[u8]) = if self.kill_switch {
             (b"TH!", 0x00F8_7171, b"Tether: KILL SWITCH ACTIVE")
@@ -266,7 +296,9 @@ impl TetherApp {
         } else {
             (b"TTH", 0x0094_A3B8, b"Tether: Disconnected")
         };
-        let _ = tray::add(TRAY_ID, label, color, tip, &[b"Kill Switch", b"Disconnect"]);
+        // The tray's tip says both links: this app's and the installer link.
+        let tip = format!("{} · {}", core::str::from_utf8(tip).unwrap_or("Tether"), self.installer.1);
+        let _ = tray::add(TRAY_ID, label, color, tip.as_bytes(), &[b"Kill Switch", b"Disconnect"]);
     }
 
     fn connect(&mut self, window: &mut Window) {
@@ -1721,6 +1753,7 @@ impl TetherApp {
             self.wave_review.as_ref(),
             &mut self.input,
             &self.status_line,
+            (self.installer.0, &self.installer.1),
             self.scroll_lines,
         );
     }
@@ -1987,6 +2020,7 @@ pub extern "C" fn _start() -> ! {
 
     loop {
         let mut dirty = app.poll_network(&mut window);
+        dirty |= app.poll_installer(&mut window);
         if app.superseded {
             window.close();
         }
