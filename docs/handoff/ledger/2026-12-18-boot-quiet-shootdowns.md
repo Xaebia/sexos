@@ -36,3 +36,9 @@ else changes. Unproven until the next x17 boot shows `records_cycles`; if it sta
 the cause is elsewhere in that loop (the per-record table reservation is next).
 The cost line prints four parts a line (`[boot.kernel.cost]`, `[boot.kernel.cost.more]`)
 because the boot log keeps 256 bytes a line.
+
+## 2026-12-19: second cut (x17 v536 result)
+v536 with the stacks carved: kernel boot window 618 ms (v532: 1,254 ms), `records` 264 ms
+(was 858 ms), `devices` 206 ms, `grants` 76 ms. The same fault remained for each task's
+register area (a 64-byte-aligned heap allocation), so `scheduler::carve` now serves both
+from the 2 MiB blocks and a task holds its area as `&'static mut`. Tasks were never freed.
