@@ -11,9 +11,10 @@ expect = ['\[intel\.rc6\.after\].*pg=0x7']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 
 [[step]]
-send = "hw display.intel.psr"
+send = "hw psr"
 wait = 6
-expect = ['\[display\.intel\.psr\]']
+# PSR only runs on PSR2-SU panels; the x17 R1 panel reports psr=0x0 and stays off (v527)
+expect = ['\[display\.intel\.psr\]|psr=0x0|psr=0 psr2=0']
 
 [[step]]
 send = "hw sexdrive.nvme.apst"
@@ -26,6 +27,7 @@ wait = 6
 expect = ['\[wifi\.ps\] mode=(powersave|cam)']
 
 [[step]]
+# score power steps need the x17 unplugged (on_battery=1): attended run only
 send = "score power 30"
 wait = 45
 expect = [
