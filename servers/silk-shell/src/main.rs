@@ -58,6 +58,8 @@ mod silk_ctl;
 mod silk_ctl_glue;
 mod denim_notice;
 mod hot_corners;
+mod gamepad_glue;
+mod sexport_titles;
 mod hot_corners_glue;
 mod program_notify;
 mod startup;
@@ -947,6 +949,7 @@ pub extern "C" fn _start() -> ! {
             if shell_program_message(&msg) { continue; }
             if clipboard_receive(&msg) { continue; }
             if voyeur::receive(&msg) { continue; }
+            if tb_approval_receive(&msg) { continue; }
             if notification_receive(&msg) { continue; }
             if media_keys_receive(&msg) { continue; }
             if wifi_popover_glue::receive(&msg) { continue; }
@@ -964,6 +967,8 @@ pub extern "C" fn _start() -> ! {
                 sex_pdx::serial_record!("[shell.app.stale] target={} opcode={:#x} rejected=1", msg.caller_pd, msg.type_id);
                 continue;
             }
+            if usb_auth_receive(&msg) { continue; }
+            if gamepad_glue::receive(&msg) { continue; }
         }
         if msg.type_id==sex_pdx::document_view::READY{unsafe{if let Some(e)=APP_CUSTODY.iter().flatten().find(|e|document_view_sender(e,&msg)){let view=app_catalog::by_target(e.target).unwrap();let frame=view.frame();DOCUMENT_VIEWS[app_catalog::document_view_index(e.target).unwrap()].refresh();if let Some((x,y,w,h))=get_surface_bounds(frame){native_child_geometry(frame,x,y,w,h);}}}continue;}
         if msg.type_id==sex_pdx::document_view::OPEN_LINEN{unsafe{if APP_CUSTODY.iter().flatten().any(|e|document_view_sender(e,&msg)){focus_or_open_linen();sex_pdx::serial_record!("[shell.document.open] target={} linen=200",msg.caller_pd);}}continue;}

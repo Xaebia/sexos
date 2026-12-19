@@ -1285,7 +1285,9 @@ pub mod bt_ui;
 pub mod wink_advert;
 pub mod wink_lock;
 pub mod usb_audio;
+pub mod usb_auth;
 pub mod usb_uvc;
+pub mod display_monitors;
 pub mod network_config;
 
 pub mod desktop_style;
@@ -1375,3 +1377,5 @@ pub mod bg_apps;
 pub mod space_slide;
 pub mod meta_hub;
 pub mod pku_callgate;
+pub mod gamepad;
+pub mod sexport_titles;

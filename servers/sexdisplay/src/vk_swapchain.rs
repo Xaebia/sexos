@@ -28,8 +28,22 @@ pub const DEFAULT_MAX_WIDTH: u16 = 3840;
 /// Default maximum height advertised when framebuffer geometry is not yet initialized.
 pub const DEFAULT_MAX_HEIGHT: u16 = 2160;
 
-/// Default refresh rate advertised in Hz.
+/// Fallback refresh rate advertised in Hz only when no live panel mode exists yet.
 pub const DEFAULT_MAX_REFRESH_HZ: u16 = 60;
+
+/// Resolve live swapchain maximum refresh rate in Hz from display driver mode timing
+/// (`active_refresh_mhz`, e.g. `360_000` -> `360`) or connected monitor topology,
+/// falling back to `60 Hz` only when neither is initialized yet.
+pub fn resolve_max_refresh_hz(active_mhz: Option<u32>, topology_hz: Option<u16>) -> u16 {
+    if let Some(mhz) = active_mhz.filter(|&m| m >= 1000) {
+        let hz = ((mhz + 500) / 1000).clamp(1, MAX_REFRESH_HZ as u32) as u16;
+        return hz;
+    }
+    if let Some(hz) = topology_hz.filter(|&h| h > 0) {
+        return hz.min(MAX_REFRESH_HZ);
+    }
+    DEFAULT_MAX_REFRESH_HZ
+}
 
 /// Supported SDR BGRA8_UNORM (`Xrgb8888` | `Argb8888`) pixel formats bitmask.
 pub const SUPPORTED_FORMATS_MASK: u8 =
@@ -325,6 +339,24 @@ impl SwapchainRegistry {
         max_width: u16,
         max_height: u16,
     ) -> u64 {
+        self.handle_register_image_with_refresh(
+            caller_pd,
+            words,
+            max_width,
+            max_height,
+            DEFAULT_MAX_REFRESH_HZ,
+        )
+    }
+
+    /// Handle `OP_SWAPCHAIN_REGISTER_IMAGE` (`0x5357_4332`) against live monitor refresh `max_refresh_hz`.
+    pub fn handle_register_image_with_refresh(
+        &mut self,
+        caller_pd: u32,
+        words: [u64; 3],
+        max_width: u16,
+        max_height: u16,
+        max_refresh_hz: u16,
+    ) -> u64 {
         if caller_pd == 0 {
             return STATUS_ERR_INVALID_OWNER;
         }
@@ -336,7 +368,7 @@ impl SwapchainRegistry {
             desc.surface_id,
             max_width,
             max_height,
-            DEFAULT_MAX_REFRESH_HZ,
+            max_refresh_hz,
         ) {
             Ok(c) => c,
             Err(status) => return status,
@@ -409,6 +441,24 @@ impl SwapchainRegistry {
         max_width: u16,
         max_height: u16,
     ) -> PresentOutcome {
+        self.handle_present_with_refresh(
+            caller_pd,
+            words,
+            max_width,
+            max_height,
+            DEFAULT_MAX_REFRESH_HZ,
+        )
+    }
+
+    /// Handle `OP_SWAPCHAIN_PRESENT` (`0x5357_4333`) against live monitor refresh `max_refresh_hz`.
+    pub fn handle_present_with_refresh(
+        &mut self,
+        caller_pd: u32,
+        words: [u64; 3],
+        max_width: u16,
+        max_height: u16,
+        max_refresh_hz: u16,
+    ) -> PresentOutcome {
         if caller_pd == 0 {
             return PresentOutcome::err(STATUS_ERR_INVALID_OWNER);
         }
@@ -420,7 +470,7 @@ impl SwapchainRegistry {
             token.surface_id,
             max_width,
             max_height,
-            DEFAULT_MAX_REFRESH_HZ,
+            max_refresh_hz,
         ) {
             Ok(c) => c,
             Err(status) => return PresentOutcome::err(status),
@@ -477,6 +527,25 @@ impl SwapchainRegistry {
             needs_repaint: true,
             superseded,
         }
+    }
+
+    /// Release a single swapchain surface owned by `caller_pd` (`OP_SWAPCHAIN_DESTROY`).
+    pub fn handle_destroy(&mut self, caller_pd: u32, surface_id: u32) -> u64 {
+        if caller_pd == 0 || surface_id == 0 {
+            return STATUS_ERR_INVALID_ARGS;
+        }
+        let Some(surface) = self
+            .surfaces
+            .iter_mut()
+            .find(|s| s.active && s.surface_id == surface_id)
+        else {
+            return STATUS_ERR_SURFACE_NOT_FOUND;
+        };
+        if surface.owner_pd != caller_pd {
+            return STATUS_ERR_INVALID_OWNER;
+        }
+        surface.reset();
+        STATUS_OK
     }
 
     /// Release all swapchain surfaces and image slots owned by `caller_pd` on client disconnect.
@@ -856,5 +925,52 @@ mod tests {
         // New owner 50 can now allocate a freed slot.
         assert_eq!(reg.handle_register_image(50, extra, 1920, 1080), STATUS_OK);
         assert_eq!(reg.active_count(), 5);
+    }
+
+    #[test]
+    fn destroy_enforces_owner_and_frees_slot() {
+        let mut reg = SwapchainRegistry::new();
+        let owner_a = 11u32;
+        let owner_b = 22u32;
+        let sid = 777u32;
+
+        // Zero caller or surface_id rejected cleanly.
+        assert_eq!(reg.handle_destroy(0, sid), STATUS_ERR_INVALID_ARGS);
+        assert_eq!(reg.handle_destroy(owner_a, 0), STATUS_ERR_INVALID_ARGS);
+        assert_eq!(reg.handle_destroy(owner_a, sid), STATUS_ERR_SURFACE_NOT_FOUND);
+
+        let img = make_image_words(sid, 0, 1280, 720, SwapchainFormat::Argb8888, 0x5000_0000);
+        assert_eq!(reg.handle_register_image(owner_a, img, 1920, 1080), STATUS_OK);
+        assert_eq!(reg.active_count(), 1);
+
+        // Cross-PD destroy denied without removing surface.
+        assert_eq!(reg.handle_destroy(owner_b, sid), STATUS_ERR_INVALID_OWNER);
+        assert_eq!(reg.active_count(), 1);
+
+        // Owning PD destroys cleanly; duplicate destroy returns SURFACE_NOT_FOUND.
+        assert_eq!(reg.handle_destroy(owner_a, sid), STATUS_OK);
+        assert_eq!(reg.active_count(), 0);
+        assert!(reg.surface(sid).is_none());
+        assert_eq!(reg.handle_destroy(owner_a, sid), STATUS_ERR_SURFACE_NOT_FOUND);
+    }
+
+    #[test]
+    fn query_caps_and_present_use_live_360hz_monitor_mode() {
+        let mut reg = SwapchainRegistry::new();
+        let hz = resolve_max_refresh_hz(Some(360_000), Some(60));
+        assert_eq!(hz, 360);
+        assert_eq!(resolve_max_refresh_hz(None, Some(240)), 240);
+        assert_eq!(resolve_max_refresh_hz(None, None), 60);
+
+        let raw = reg.handle_query_caps_for_bounds(99, 2560, 1600, hz);
+        assert_eq!(raw & STATUS_ERR_FLAG, 0);
+        let caps = SwapchainCaps(raw);
+        assert_eq!(caps.max_refresh_hz(), 360);
+
+        let img = make_image_words(99, 0, 1280, 720, SwapchainFormat::Argb8888, 0x6000_0000);
+        assert_eq!(reg.handle_register_image_with_refresh(12, img, 2560, 1600, hz), STATUS_OK);
+        let pres = make_present_words(99, 0, PresentMode::Mailbox, PRESENT_FLAG_DIRECT_SCANOUT, 1, 2);
+        let out = reg.handle_present_with_refresh(12, pres, 2560, 1600, hz);
+        assert_eq!(out.status, STATUS_OK);
     }
 }

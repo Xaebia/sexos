@@ -235,22 +235,49 @@ fn load_intel_firmware(ring: &Shared, generation: u32, packet: &mut [u8], no_fir
 
 /// The HID devices connected now: connection handle -> the small device number SexUSB
 /// keys their held keys by.
-struct HidDevices { slots: [Option<u16>; 8] }
+struct HidDevices {
+    slots: [Option<u16>; 8],
+    gamepad_attached: [bool; 8],
+}
 
 impl HidDevices {
     fn id(&self, handle: u16) -> Option<u8> { self.slots.iter().position(|s| *s == Some(handle)).map(|i| i as u8 + 1) }
+    fn handle(&self, device: u8) -> Option<u16> {
+        let idx = device.checked_sub(1)? as usize;
+        self.slots.get(idx).copied().flatten()
+    }
     fn add(&mut self, handle: u16) -> Option<u8> {
         if let Some(id) = self.id(handle) { return Some(id); }
         let at = self.slots.iter().position(|s| s.is_none())?;
         self.slots[at] = Some(handle);
+        self.gamepad_attached[at] = false;
         Some(at as u8 + 1)
     }
     fn remove(&mut self, handle: u16) -> Option<u8> {
         let id = self.id(handle)?;
         self.slots[id as usize - 1] = None;
+        self.gamepad_attached[id as usize - 1] = false;
         Some(id)
     }
     fn count(&self) -> u32 { self.slots.iter().filter(|s| s.is_some()).count() as u32 }
+}
+
+/// Rule 9 assumption: `sex-bt` does not yet query classic Bluetooth SDP PnP/Device ID
+/// (`0x1200`) attributes or HOGP PnP ID (`0x2A50`). Until SDP Device ID parsing lands,
+/// infer representative controller VID:PIDs from standard classic BT HID report IDs:
+/// - `0x31` -> DualSense (`0x054C:0x0CE6`, Linux `drivers/hid/hid-playstation.c`)
+/// - `0x11` -> DualShock 4 (`0x054C:0x09CC`, Linux `drivers/hid/hid-playstation.c`)
+/// - `0x30` -> Switch Pro (`0x057E:0x2009`, Linux `drivers/hid/hid-nintendo.c`)
+/// - `0x01` (len >= 16) -> Xbox Wireless (`0x045E:0x0B13`, Linux `drivers/hid/hid-microsoft.c`)
+/// Fallback `(0, 0)` routes through generic HID gamepad handling in `sex-sdl`.
+fn infer_bt_gamepad_ids(data: &[u8]) -> (u16, u16) {
+    match data.first().copied() {
+        Some(0x31) => (0x054C, 0x0CE6), // DualSense BT
+        Some(0x11) => (0x054C, 0x09CC), // DualShock 4 BT
+        Some(0x30) => (0x057E, 0x2009), // Switch Pro BT
+        Some(0x01) if data.len() >= 16 => (0x045E, 0x0B13), // Xbox Wireless BT
+        _ => (0x0000, 0x0000),
+    }
 }
 
 /// A headset's AVRCP buttons count as one more keyboard, numbered apart from a HID
@@ -333,7 +360,7 @@ fn run_host(ring: &Shared, generation: u32, packet: &mut [u8], desk: &mut ui::De
     let mut h = Host::new(Box::new(random));
     let mut policy = pairing::Policy::new(0, 1);
     let mut tried: alloc::vec::Vec<Addr> = alloc::vec::Vec::new();
-    let mut hid = HidDevices { slots: [None; 8] };
+    let mut hid = HidDevices { slots: [None; 8], gamepad_attached: [false; 8] };
     // Open links (handle -> the address they are listed under), for the panel.
     let mut links: alloc::vec::Vec<(u16, Addr)> = alloc::vec::Vec::new();
     // The comparison shown in the panel, and the devices the user asked to pair.
@@ -519,7 +546,7 @@ fn run_host(ring: &Shared, generation: u32, packet: &mut [u8], desk: &mut ui::De
                 Note::Disconnected { handle, reason } => {
                     log!("[cufflinks.disconnected] handle={:#06x} reason={:#04x}", handle, reason);
                     sound.gone(handle);
-                    mic.gone(ring, handle);
+                    mic.gone(ring, sound.shared(), handle);
                     remote_gone(ring, &mut hid, &mut buttons, handle);
                     quiet.retain(|q| q.0 != handle);
                     if let Some(at) = links.iter().position(|l| l.0 == handle) {
@@ -653,22 +680,40 @@ fn run_host(ring: &Shared, generation: u32, packet: &mut [u8], desk: &mut ui::De
                 }
                 Note::RemoteNoVolume { handle } => { log!("[cufflinks.remote.volume] handle={:#06x} absolute=0", handle); buttons.no_volume(handle); }
                 Note::RemoteClosed { handle } => { log!("[cufflinks.remote.closed] handle={:#06x}", handle); remote_gone(ring, &mut hid, &mut buttons, handle); }
-                Note::VoiceReady { handle, addr } => { log!("[cufflinks.voice] addr={} handle={:#06x} slc=1", addr, handle); if mic.ready(handle, now) { h.start_voice(handle); } }
+                Note::VoiceReady { handle, addr } => { log!("[cufflinks.voice] addr={} handle={:#06x} slc=1", addr, handle); if mic.ready(handle, now, sound.shared()) { h.start_voice(handle); } }
                 Note::VoiceOpen { handle, sco, air_mode } => {
                     log!("[cufflinks.voice.open] handle={:#06x} sco={:#06x} air_mode={}", handle, sco, air_mode);
-                    mic.open(ring, handle, sco, now);
+                    mic.open(ring, sound.shared(), handle, sco, now);
                 }
-                Note::VoiceClosed { handle } => { log!("[cufflinks.voice.closed] handle={:#06x}", handle); mic.closed(ring, handle); }
+                Note::VoiceClosed { handle } => { log!("[cufflinks.voice.closed] handle={:#06x}", handle); mic.closed(ring, sound.shared(), handle); }
                 Note::VoiceFailed { handle, code } => log!("[cufflinks.voice.failed] handle={:#06x} code={:#06x}", handle, code),
                 Note::VoiceButton { handle, button } => log!("[cufflinks.voice.button] handle={:#06x} button={:?}", handle, button),
                 Note::VoiceGain { handle, mic: is_mic, gain } => log!("[cufflinks.voice.gain] handle={:#06x} mic={} gain={}", handle, is_mic as u8, gain),
                 Note::Input { handle, input } => {
                     let Some(device) = hid.id(handle) else { continue };
-                    push_input(ring, match input {
-                        Input::Keys { modifiers, keys } => HidInput::Keys { device, modifiers, keys: Input::packed_keys(&keys) },
-                        Input::Pointer { buttons, dx, dy, wheel } => HidInput::Pointer { device, buttons, dx, dy, wheel },
-                    });
+                    match input {
+                        Input::Keys { modifiers, keys } => {
+                            push_input(ring, HidInput::Keys { device, modifiers, keys: Input::packed_keys(&keys) });
+                        }
+                        Input::Pointer { buttons, dx, dy, wheel } => {
+                            push_input(ring, HidInput::Pointer { device, buttons, dx, dy, wheel });
+                        }
+                        Input::Gamepad { len, data } => {
+                            let idx = (device - 1) as usize;
+                            if !hid.gamepad_attached[idx] {
+                                hid.gamepad_attached[idx] = true;
+                                let (vendor, product) = infer_bt_gamepad_ids(&data[..len as usize]);
+                                push_input(ring, HidInput::GamepadAttach { device, vendor, product, version: 0x0100 });
+                            }
+                            push_input(ring, HidInput::GamepadReport { device, len, data });
+                        }
+                    }
                 }
+            }
+        }
+        while let Some(out) = ring.hid_out_pop() {
+            if let Some(handle) = hid.handle(out.device) {
+                let _ = h.send_hid_output(handle, &out.data[..out.len as usize]);
             }
         }
         // A comparison nobody answered is refused; a Pair that never connected has failed.
@@ -742,7 +787,7 @@ fn run_host(ring: &Shared, generation: u32, packet: &mut [u8], desk: &mut ui::De
         let applies = buttons.absolute && buttons.handle.is_some() && buttons.handle == sound.handle();
         if applies != headset_volume { headset_volume = applies; sound.headset_volume(applies); }
         if sound.pump(&mut h, now) { moved = true; }
-        if mic.pump(ring, &mut h, now) { moved = true; }
+        if mic.pump(ring, sound.shared(), &mut h, now) { moved = true; }
         if !moved {
             serve();
             let wait_ticks = if sound.is_streaming(&h) || mic.is_open() {
@@ -772,6 +817,9 @@ fn run_host(ring: &Shared, generation: u32, packet: &mut [u8], desk: &mut ui::De
         }
     }
     if let Some(handle) = sound.handle() { sound.gone(handle); }
+    if let Some(a) = sound.shared() {
+        a.capture().set_ready(false);
+    }
     ring.set_sco_wanted(0);
     sound.headset_volume(false);
     for device in 1..=8 { if hid.slots[device as usize - 1].is_some() { push_input(ring, HidInput::Gone { device }); } }

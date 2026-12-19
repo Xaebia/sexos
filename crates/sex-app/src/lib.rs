@@ -511,6 +511,7 @@ impl Window {
         // Voyeur's questions wait for `search::asked` and `search::activated`.
         if sex_pdx::search::shell_opcode(m.type_id) { search::receive(m); return None; }
         if let Some(on) = sex_pdx::a11y::decode_state(m.type_id, m.arg0, m.arg1) { a11y::told(on); return None; }
+        if gamepad::receive(m) { return None; }
         if let Some(kind) = lifecycle::close_request(m.type_id, m.caller_pd, [m.arg0, m.arg1, m.arg2], self.target, self.task) {
             doc::note_close(kind);
             return Some(Event::Close);
@@ -941,6 +942,88 @@ pub mod a11y {
             }
         }
         false
+    }
+}
+
+/// Live USB & Bluetooth gamepads forwarded by Shell ([`sex_pdx::gamepad`]).
+pub mod gamepad {
+    use sex_pdx::gamepad as wire;
+    use sex_pdx::PdxMessage;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum PadEvent {
+        Attach(wire::AttachInfo),
+        Report { dev_id: i32, len: u8, data: [u8; 64] },
+        Detach(i32),
+    }
+
+    const CAP: usize = 32;
+    static mut QUEUE: [Option<PadEvent>; CAP] = [None; CAP];
+    static mut HEAD: usize = 0;
+    static mut LEN: usize = 0;
+    static mut REASM_ID: i32 = -1;
+    static mut REASM_BUF: [u8; 64] = [0; 64];
+    static mut REASM_LEN: usize = 0;
+
+    fn push(ev: PadEvent) {
+        unsafe {
+            let q = &mut *core::ptr::addr_of_mut!(QUEUE);
+            if LEN == CAP {
+                q[HEAD] = None;
+                HEAD = (HEAD + 1) % CAP;
+                LEN -= 1;
+            }
+            let tail = (HEAD + LEN) % CAP;
+            q[tail] = Some(ev);
+            LEN += 1;
+        }
+    }
+
+    pub fn poll() -> Option<PadEvent> {
+        unsafe {
+            if LEN == 0 { return None; }
+            let q = &mut *core::ptr::addr_of_mut!(QUEUE);
+            let out = q[HEAD].take();
+            HEAD = (HEAD + 1) % CAP;
+            LEN -= 1;
+            out
+        }
+    }
+
+    pub(crate) fn receive(m: &PdxMessage) -> bool {
+        match m.type_id {
+            wire::OP_GAMEPAD_ATTACH => {
+                push(PadEvent::Attach(wire::unpack_attach(m.arg0, m.arg1)));
+                true
+            }
+            wire::OP_GAMEPAD_DETACH => {
+                push(PadEvent::Detach(wire::unpack_detach(m.arg0)));
+                true
+            }
+            wire::OP_GAMEPAD_REPORT => {
+                let Some((dev_id, len, eof, chunk)) = wire::unpack_report_chunk(m.arg0, m.arg1, m.arg2) else {
+                    return true;
+                };
+                unsafe {
+                    if REASM_ID != dev_id {
+                        REASM_ID = dev_id;
+                        REASM_LEN = 0;
+                    }
+                    let take = len.min(64 - REASM_LEN);
+                    REASM_BUF[REASM_LEN..REASM_LEN + take].copy_from_slice(&chunk[..take]);
+                    REASM_LEN += take;
+                    if eof || REASM_LEN >= 64 {
+                        let n = REASM_LEN.min(64) as u8;
+                        let mut data = [0u8; 64];
+                        data[..n as usize].copy_from_slice(&REASM_BUF[..n as usize]);
+                        REASM_LEN = 0;
+                        push(PadEvent::Report { dev_id, len: n, data });
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
     }
 }
 

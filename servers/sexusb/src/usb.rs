@@ -36,9 +36,14 @@ mod uvc;
 mod sleep;
 #[path = "eject_guard.rs"]
 mod eject_guard;
-#[allow(dead_code)]
 #[path = "ctap2_hid.rs"]
 pub mod ctap2_hid;
+#[path = "fido.rs"]
+mod fido;
+#[path = "fingerprint.rs"]
+mod fingerprint;
+#[path = "gamepad.rs"]
+mod gamepad;
 
 use crate::{send_report_to_sexinput, record_device_wheel, OP_USB_KEYBOARD_REPORT, OP_USB_MOUSE_REPORT};
 
@@ -52,7 +57,7 @@ const IN_FLIGHT: u32 = 4;
 const REPORT: u64 = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Role { None, Keyboard, Pointer, Hub, Media, PointerMedia }
+pub enum Role { None, Keyboard, Pointer, Hub, Media, PointerMedia, Fido, Gamepad }
 
 /// A USB mass storage device (bulk-only transport, SCSI commands): a stick, a card
 /// reader, an external disk. Files sees it as disk `disk`.
@@ -203,8 +208,9 @@ pub struct Usb {
     /// The USB microphone in use (it may be another device than the card).
     mic: Option<audio::Mic>,
     mic_buffers: (u64, u64),
-    /// The USB UVC webcam in use, and the shared region to SexUVC (0: none).
-    uvc: Option<uvc::Uvc>,
+    /// The USB UVC webcams attached (up to `MAX_CAMERAS`), active camera slot, and shared region to SexUVC (0: none).
+    uvc: [Option<uvc::Uvc>; sex_pdx::usb_uvc::MAX_CAMERAS],
+    uvc_active_slot: usize,
     pub uvc_region: u64,
     uvc_ring: (u64, u64),
     uvc_buffers: (u64, u64),
@@ -215,6 +221,10 @@ pub struct Usb {
     suspended: [u64; MAX_CTL],
     /// Writes since the last cache flush, per mounted disk (keyed by disk slot).
     eject_guard: eject_guard::SafeEjectGuard,
+    /// FIDO2 CTAP2 USB-HID security key state, if attached.
+    fido: Option<fido::FidoKey>,
+    /// USB biometric fingerprint reader state, if attached.
+    fp: Option<fingerprint::FingerprintDevice>,
 }
 
 const BOUNCE: u64 = sex_pdx::usb_disk::BUFFER_BYTES + 8192;
@@ -231,7 +241,7 @@ impl Usb {
     /// True when an attached device communicates over a shared-memory ring without a
     /// PDX wake (UVC command mailbox, BT HCI TX ring, USB Ethernet TX ring, or USB audio).
     pub fn needs_slow_poll(&self) -> bool {
-        self.uvc.is_some() || self.bt.is_some() || self.ether.is_some() || self.audio.is_some() || self.mic.is_some()
+        self.uvc.iter().any(|u| u.is_some()) || self.bt.is_some() || self.ether.is_some() || self.audio.is_some() || self.mic.is_some()
     }
     pub fn new(x: Xhci) -> Usb {
         Usb { x, ctl: 0, controllers: 1, parked: [None, None, None, None], dev: [Device::empty(); MAX_DEVICES], slot_dev: [[0; 256]; MAX_CTL], root_pending: [0; MAX_CTL], sent_keys: 0,
@@ -239,7 +249,8 @@ impl Usb {
             generation: 0, changed: false, freed: 0, ether: None, net_region: 0, ether_buffers: ((0, 0), (0, 0)),
             bt: None, bt_region: 0, bt_buffers: ((0, 0), (0, 0), (0, 0)), bt_sco_mem: ((0, 0), (0, 0), (0, 0)), bt_keys: [(0, 0, 0); 8], bt_buttons: [(0, 0); 8],
             audio: None, audio_region: 0, audio_buffers: (0, 0), audio_ring: (0, 0), mic: None, mic_buffers: (0, 0),
-            uvc: None, uvc_region: 0, uvc_ring: (0, 0), uvc_buffers: (0, 0), media: [(0, 0, crate::hid::MediaLayout { fields: [crate::hid::MediaField { report_id: 0, bit: 0, size: 0, key: 0, array: false, umin: 0, umax: 0, lmin: 0 }; crate::hid::MEDIA_FIELDS], n: 0, ids: false }); 8], suspended: [0; MAX_CTL], eject_guard: eject_guard::SafeEjectGuard::new() }
+            uvc: [None; sex_pdx::usb_uvc::MAX_CAMERAS], uvc_active_slot: 0, uvc_region: 0, uvc_ring: (0, 0), uvc_buffers: (0, 0), media: [(0, 0, crate::hid::MediaLayout { fields: [crate::hid::MediaField { report_id: 0, bit: 0, size: 0, key: 0, array: false, umin: 0, umax: 0, lmin: 0 }; crate::hid::MEDIA_FIELDS], n: 0, ids: false }); 8], suspended: [0; MAX_CTL], eject_guard: eject_guard::SafeEjectGuard::new(),
+            fido: None, fp: None }
     }
 
     /// Adds another controller; Ok(its index).
@@ -431,9 +442,10 @@ impl Usb {
         }
 
         // Choose interfaces we drive: HID with an interrupt IN endpoint, or a hub.
-        struct Pick { iface: u8, sub: u8, proto: u8, ep: u8, mps: u16, interval: u8, report_len: u16, hub: bool }
+        struct Pick { iface: u8, sub: u8, proto: u8, ep: u8, out_ep: Option<(u8, u16)>, mps: u16, interval: u8, report_len: u16, hub: bool }
         let mut picks: [Option<Pick>; MAX_INTR] = [None, None, None];
         let mut n = 0usize;
+        let mut hid_out: [Option<(u8, u8, u16)>; MAX_INTR] = [None; MAX_INTR];
         let (mut iface, mut iclass, mut isub, mut iproto, mut alt, mut report_len) = (0u8, 0u8, 0u8, 0u8, 0u8, 0u16);
         let mut at = 0usize;
         let config_value = if cfg.len() > 5 { cfg[5] } else { 1 };
@@ -465,9 +477,15 @@ impl Usb {
                     let mps = u16::from_le_bytes([cfg[at + 4], cfg[at + 5]]);
                     let interval = cfg[at + 6];
                     let hub = iclass == 9 || class == 9;
-                    if addr & 0x80 != 0 && attr & 3 == 3 && (iclass == 3 || hub) && n < MAX_INTR {
-                        picks[n] = Some(Pick { iface, sub: isub, proto: iproto, ep: addr & 0xf, mps, interval, report_len, hub });
+                    let xbox_vendor = iclass == 0xFF
+                        && sex_pdx::gamepad::is_xbox_vendor_class(self.dev[i].vendor, self.dev[i].product);
+                    if addr & 0x80 != 0 && attr & 3 == 3 && (iclass == 3 || hub || xbox_vendor) && n < MAX_INTR {
+                        picks[n] = Some(Pick { iface, sub: isub, proto: iproto, ep: addr & 0xf, out_ep: None, mps, interval, report_len, hub });
                         n += 1;
+                    } else if addr & 0x80 == 0 && attr & 3 == 3 && (iclass == 3 || xbox_vendor) {
+                        if let Some(slot_out) = hid_out.iter_mut().find(|s| s.is_none()) {
+                            *slot_out = Some((iface, addr, mps));
+                        }
                     } else if addr & 0x80 != 0 && attr & 3 == 3 && iclass == 3 {
                         log!("[sexusb.hid.skip] slot={} iface={} sub={} proto={} reason=max_intr", self.dev[i].slot, iface, isub, iproto);
                     }
@@ -476,6 +494,11 @@ impl Usb {
             }
             at += len;
         }
+        for p in picks.iter_mut().flatten() {
+            if let Some((_, oep, omps)) = hid_out.iter().flatten().find(|(ifc, _, _)| *ifc == p.iface) {
+                p.out_ep = Some((*oep, *omps));
+            }
+        }
         let _ = protocol;
         if picks.iter().flatten().any(|p| p.hub) { picks.iter_mut().for_each(|p| if p.as_ref().is_some_and(|p| !p.hub) { *p = None; }); }
         let msc = msc.filter(|m| m.1 .0 != 0 && m.2 .0 != 0);
@@ -483,6 +506,7 @@ impl Usb {
         // Nothing else to drive: perhaps a network adapter (its ECM function may be in
         // another configuration, as on Realtek RTL8152/8153).
         if msc.is_none() && picks.iter().all(|p| p.is_none()) && self.try_bt(i, cfg, config_value, speed)? { return Ok(i); }
+        if msc.is_none() && picks.iter().all(|p| p.is_none()) && self.try_fingerprint(i, cfg, config_value)? { return Ok(i); }
         if msc.is_none() && picks.iter().all(|p| p.is_none()) && self.try_ether(i, configs)? { return Ok(i); }
         if let Some(cam) = uvc_cam {
             if msc.is_none() && picks.iter().all(|p| p.is_none()) && self.try_uvc(i, cam, config_value, speed)? { return Ok(i); }
@@ -547,7 +571,7 @@ impl Usb {
             if p.hub {
                 self.start_hub(i, k)?;
             } else {
-                self.start_hid(i, k, p.iface, p.sub, p.proto, p.report_len);
+                self.start_hid(i, k, p.iface, p.sub, p.proto, p.report_len, p.out_ep);
             }
         }
         Ok(i)
@@ -612,9 +636,10 @@ impl Usb {
         }
     }
 
-    fn start_hid(&mut self, i: usize, k: usize, iface: u8, sub: u8, proto: u8, report_len: u16) {
+    fn start_hid(&mut self, i: usize, k: usize, iface: u8, sub: u8, proto: u8, report_len: u16, out_ep: Option<(u8, u16)>) {
         let _ = self.set(i, 0x21, 0x0A, 0, iface as u16); // SET_IDLE 0: report on change only
         let buf = self.dev[i].mem.unwrap().buf;
+        let mut fido_out: Option<(u8, u16)> = None;
         let role = if sub == 1 && proto == 1 {
             // A keyboard whose descriptor puts its keys under a report ID and also has
             // media keys (a laptop's built-in one, such as the x17's) stays in report
@@ -638,31 +663,50 @@ impl Usb {
             let len = report_len.clamp(1, 4096);
             let mut pointer = false;
             let mut media = false;
-            if let Ok(got) = self.get(i, 0x81, 6, 0x2200, iface as u16, buf.0, len) {
-                let desc = unsafe { core::slice::from_raw_parts(buf.1 as *const u8, got as usize) };
-                if let Some(layout) = crate::hid::parse_pointer(desc) {
-                    self.dev[i].intr[k].layout = layout;
-                    pointer = true;
-                }
-                if let (Some(m), Some(at)) = (crate::hid::parse_media(desc), self.media.iter().position(|s| s.0 == 0)) {
-                    // Media buttons: a headset's, a remote's, a keyboard's or a composite interface's media keys.
-                    self.media[at] = (i as u8 + 1, k as u8, m);
-                    media = true;
-                    log!("[sexusb.hid.media] slot={} iface={} fields={} report_ids={} pointer={}", self.dev[i].slot, iface, m.n, m.ids as u8, pointer as u8);
+            let mut fido = false;
+            let mut gamepad = sex_pdx::gamepad::is_xbox_vendor_class(self.dev[i].vendor, self.dev[i].product);
+            if !gamepad {
+                if let Ok(got) = self.get(i, 0x81, 6, 0x2200, iface as u16, buf.0, len) {
+                    let desc = unsafe { core::slice::from_raw_parts(buf.1 as *const u8, got as usize) };
+                    if crate::hid::is_fido_ctaphid(desc) {
+                        fido = true;
+                        fido_out = out_ep;
+                    } else if sex_pdx::gamepad::is_hid_gamepad_descriptor(desc)
+                        || sex_pdx::gamepad::is_known_gamepad_vid_pid(self.dev[i].vendor, self.dev[i].product)
+                    {
+                        gamepad = true;
+                    } else {
+                        if let Some(layout) = crate::hid::parse_pointer(desc) {
+                            self.dev[i].intr[k].layout = layout;
+                            pointer = true;
+                        }
+                        if let (Some(m), Some(at)) = (crate::hid::parse_media(desc), self.media.iter().position(|s| s.0 == 0)) {
+                            // Media buttons: a headset's, a remote's, a keyboard's or a composite interface's media keys.
+                            self.media[at] = (i as u8 + 1, k as u8, m);
+                            media = true;
+                            log!("[sexusb.hid.media] slot={} iface={} fields={} report_ids={} pointer={}", self.dev[i].slot, iface, m.n, m.ids as u8, pointer as u8);
+                        }
+                    }
                 }
             }
-            if !pointer && !media && sub == 1 && proto == 2 {
+            if !fido && !gamepad && !pointer && !media && sub == 1 && proto == 2 {
                 // A boot mouse whose descriptor we couldn't read: the boot protocol has a known layout.
                 let _ = self.set(i, 0x21, 0x0B, 0, iface as u16);
                 self.dev[i].intr[k].layout = boot_mouse_layout();
                 pointer = true;
             }
             if pointer { self.stats.pointers += 1; }
-            match (pointer, media) {
-                (true, true) => Role::PointerMedia,
-                (true, false) => Role::Pointer,
-                (false, true) => Role::Media,
-                (false, false) => Role::None,
+            if fido {
+                Role::Fido
+            } else if gamepad {
+                Role::Gamepad
+            } else {
+                match (pointer, media) {
+                    (true, true) => Role::PointerMedia,
+                    (true, false) => Role::Pointer,
+                    (false, true) => Role::Media,
+                    (false, false) => Role::None,
+                }
             }
         };
         self.dev[i].intr[k].role = role;
@@ -677,10 +721,17 @@ impl Usb {
                 Role::Pointer if l.absolute => "tablet",
                 Role::Pointer => "mouse",
                 Role::Media => "media",
+                Role::Fido => "fido",
+                Role::Gamepad => "gamepad",
                 _ => "none",
             },
             self.dev[i].slot, iface, l.report_id, l.wheel.present() as u8, self.dev[i].intr[k].dci);
         self.arm(i, k, IN_FLIGHT);
+        if role == Role::Fido {
+            self.start_fido(i, k, iface, fido_out);
+        } else if role == Role::Gamepad {
+            self.start_gamepad(i, k, iface);
+        }
     }
 
     /// A HID interface's report descriptor in the log: one nothing here understood (no
@@ -830,6 +881,9 @@ impl Usb {
         self.bt_gone(i);
         self.audio_gone(i);
         self.uvc_gone(i);
+        self.fido_gone(i);
+        self.fingerprint_gone(i);
+        self.gamepad_usb_gone(i);
         if self.dev[i].storage.active {
             let disk = self.dev[i].storage.disk as usize;
             // Writes acknowledged since the last successful SYNCHRONIZE CACHE may still
@@ -906,6 +960,8 @@ impl Usb {
         if self.bt_event(i, e) { return; }
         if self.audio_event(i, e) { return; }
         if self.uvc_event(i, e) { return; }
+        if self.fido_event(i, e) { return; }
+        if self.fingerprint_event(i, e) { return; }
         let Some(k) = self.dev[i].intr.iter().position(|x| x.active && x.dci == dci) else { return };
         let Some(pos) = self.dev[i].intr[k].ring.index_of(e.pointer()) else { return };
         let code = e.code();
@@ -942,6 +998,8 @@ impl Usb {
                 for (b, byte) in report.iter().enumerate().take(4) { bits |= (*byte as u32) << (8 * b); }
                 self.dev[i].hub_pending |= bits & !1;
             }
+            Role::Fido => self.fido_report(i, report),
+            Role::Gamepad => self.gamepad_usb_report(i, k, report),
             Role::None => {}
         }
         self.arm(i, k, 1);

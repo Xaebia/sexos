@@ -5,6 +5,8 @@
 //! device on root ports and behind hubs (`usb.rs`), and turns keyboards, mice and tablets
 //! into reports for Input. Report packing and the ordered outbox to Input live here.
 
+extern crate alloc;
+
 mod hid;
 mod uac;
 mod thunderbolt;
@@ -310,6 +312,7 @@ fn send_report_once(op: u64, arg0: u64, arg1: u64, arg2: u64) -> Result<bool, u6
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    sex_rt::heap_init();
     // Declare low-latency USB HID/audio deadline class explicitly from userspace (syscall 104).
     let _ = sex_pdx::sched::deadline(8_000);
     serial_println!("[sexusb.init.start]");
@@ -412,6 +415,7 @@ pub extern "C" fn _start() -> ! {
         busy |= usb.bt_hid_pump();
         busy |= usb.audio_pump();
         busy |= usb.uvc_pump();
+        busy |= usb.fido_pump();
         if usb.changed && files != 0 {
             usb.changed = false;
             let (status, _) = sex_pdx::pdx_call(sex_pdx::usb_disk::SLOT, sex_pdx::usb_disk::OP_CHANGED, usb.generation, 0, 0);
@@ -425,6 +429,52 @@ pub extern "C" fn _start() -> ! {
                 if let Some(b) = bolt.as_mut() { b.sleep(m.arg0 == 1); }
                 let ports = usb.device_sleep(m.arg0 == 1);
                 serial_println!("[sexusb.sleep] asleep={} devices={} ports={}", m.arg0, usb.summary().slots, ports);
+                continue;
+            }
+            if m.type_id == sex_pdx::usb_auth::OP_USB_FIDO {
+                if !sex_pdx::usb_auth::fido_caller_allowed(m.caller_pd) {
+                    serial_println!("[sexusb.auth.refused] caller={} op=fido", m.caller_pd);
+                    let _ = sex_pdx::pdx_reply(m.caller_pd, u64::MAX);
+                    continue;
+                }
+                let res = usb.fido_request(m.arg0, m.arg1, m.arg2);
+                let _ = sex_pdx::pdx_reply(m.caller_pd, res);
+                continue;
+            }
+            if m.type_id == sex_pdx::usb_auth::OP_USB_FINGERPRINT {
+                if !sex_pdx::usb_auth::fido_caller_allowed(m.caller_pd) {
+                    serial_println!("[sexusb.auth.refused] caller={} op=fingerprint", m.caller_pd);
+                    let _ = sex_pdx::pdx_reply(m.caller_pd, u64::MAX);
+                    continue;
+                }
+                let res = usb.fingerprint_request(m.arg0, m.arg1);
+                let _ = sex_pdx::pdx_reply(m.caller_pd, res);
+                continue;
+            }
+            if m.type_id == sex_pdx::gamepad::OP_GAMEPAD_OUTPUT
+                || m.type_id == sex_pdx::gamepad::OP_GAMEPAD_FEATURE_SET
+                || m.type_id == sex_pdx::gamepad::OP_GAMEPAD_FEATURE_GET
+            {
+                if !sex_pdx::gamepad::usb_output_caller_allowed(m.caller_pd) {
+                    let _ = sex_pdx::pdx_reply(m.caller_pd, u64::MAX);
+                    continue;
+                }
+                let res = if m.type_id == sex_pdx::gamepad::OP_GAMEPAD_FEATURE_GET {
+                    usb.gamepad_feature_get_request(m.arg0, m.arg1)
+                } else {
+                    usb.gamepad_output_request(m.type_id, m.arg0, m.arg1, m.arg2)
+                };
+                let _ = sex_pdx::pdx_reply(m.caller_pd, res);
+                continue;
+            }
+            if m.type_id == sex_pdx::usb_auth::OP_TBT_APPROVAL {
+                if !sex_pdx::usb_auth::fido_caller_allowed(m.caller_pd) {
+                    serial_println!("[sexusb.auth.refused] caller={} op=tbt", m.caller_pd);
+                    let _ = sex_pdx::pdx_reply(m.caller_pd, 1);
+                    continue;
+                }
+                let ok = bolt.as_mut().is_some_and(|b| b.handle_approval(m.arg0, m.arg1 != 0));
+                let _ = sex_pdx::pdx_reply(m.caller_pd, if ok { 0 } else { 1 });
                 continue;
             }
             if m.caller_pd != files || region == 0 {

@@ -36,6 +36,7 @@ mod account_store;
 mod trousseau_store;
 mod keychain_store;
 mod bt_bonds;
+mod sexport_titles;
 mod wink_adverts;
 mod gate_ping;
 mod gpu_firmware;

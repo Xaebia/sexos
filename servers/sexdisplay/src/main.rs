@@ -191,6 +191,91 @@ static mut GPU: Option<virtio_gpu::Gpu> = None;
 static mut INTEL: Option<intel::Intel> = None;
 /// Display's own buffers on an AMD APU (slice A3), when it took the panel over.
 static mut AMD: Option<amd::Amd> = None;
+mod monitors;
+static mut TOPOLOGY: monitors::MonitorTopology = monitors::MonitorTopology::new();
+
+unsafe fn topology_rescue_windows() {
+    if TOPOLOGY.is_empty() { return; }
+    for slot in SURFACES.iter_mut() {
+        if !slot.active || slot.surface_id == LAUNCHER_PANEL_SURFACE_ID { continue; }
+        if slot.surface_id == CURSOR_SURFACE_ID {
+            let (cx, cy) = TOPOLOGY.clamp_pointer(slot.x, slot.y);
+            slot.x = cx;
+            slot.y = cy;
+            continue;
+        }
+        let rescued = TOPOLOGY.rescue_window_rect(monitors::LogicalRect::new(slot.x, slot.y, slot.w, slot.h));
+        if rescued.x != slot.x || rescued.y != slot.y {
+            sex_pdx::serial_record!("[display.monitors.rescue] sid={} from={},{} to={},{}", slot.surface_id, slot.x, slot.y, rescued.x, rescued.y);
+            slot.x = rescued.x;
+            slot.y = rescued.y;
+        }
+    }
+}
+
+unsafe fn topology_apply_intel(ev: intel::HotplugEvent) -> bool {
+    let id = 0x100u32 + ev.port;
+    if ev.plugged {
+        let hz = monitors::RefreshRate::from_hz_nearest((ev.refresh_mhz / 1000) as u16);
+        let ok = TOPOLOGY.connect(id, ev.width, ev.height, monitors::ScalePct::S100, hz, None).is_ok();
+        let vb = TOPOLOGY.virtual_bounds();
+        sex_pdx::serial_record!("[display.monitors.connect] src=intel id={:#x} tbt={} count={} virtual={}x{} ok={}",
+            id, ev.is_tbt as u8, TOPOLOGY.count(), vb.w, vb.h, ok as u8);
+        ok
+    } else if TOPOLOGY.disconnect(id).is_ok() {
+        topology_rescue_windows();
+        let vb = TOPOLOGY.virtual_bounds();
+        sex_pdx::serial_record!("[display.monitors.disconnect] src=intel id={:#x} tbt={} count={} virtual={}x{}",
+            id, ev.is_tbt as u8, TOPOLOGY.count(), vb.w, vb.h);
+        true
+    } else {
+        false
+    }
+}
+
+unsafe fn topology_apply_amd(ev: amd::HotplugEvent) -> bool {
+    let id = 0x200u32 + ev.index as u32;
+    if ev.plugged {
+        let hz = monitors::RefreshRate::from_hz_nearest((ev.refresh_mhz / 1000) as u16);
+        let ok = TOPOLOGY.connect(id, ev.width, ev.height, monitors::ScalePct::S100, hz, None).is_ok();
+        let vb = TOPOLOGY.virtual_bounds();
+        sex_pdx::serial_record!("[display.monitors.connect] src=amd id={:#x} usb_c={} count={} virtual={}x{} ok={}",
+            id, ev.usb_c as u8, TOPOLOGY.count(), vb.w, vb.h, ok as u8);
+        ok
+    } else if TOPOLOGY.disconnect(id).is_ok() {
+        topology_rescue_windows();
+        let vb = TOPOLOGY.virtual_bounds();
+        sex_pdx::serial_record!("[display.monitors.disconnect] src=amd id={:#x} count={} virtual={}x{}",
+            id, TOPOLOGY.count(), vb.w, vb.h);
+        true
+    } else {
+        false
+    }
+}
+
+unsafe fn topology_pointer_coords(x: i32, y: i32) -> (i32, i32, u32, usize, usize) {
+    let (cx, cy) = if TOPOLOGY.count() > 0 { TOPOLOGY.clamp_pointer(x, y) } else { (x, y) };
+    let (mon_id, px, py) = if TOPOLOGY.count() > 0 {
+        TOPOLOGY.monitor_at(cx, cy)
+            .and_then(|id| TOPOLOGY.get(id).map(|m| (id, m.to_physical_point(cx, cy))))
+            .map(|(id, (px, py))| (id, px, py))
+            .unwrap_or((0, cx, cy))
+    } else {
+        (0, cx, cy)
+    };
+    (cx, cy, mon_id, px.max(0) as usize, py.max(0) as usize)
+}
+
+unsafe fn topology_secondary_mirror() -> bool {
+    TOPOLOGY.iter().any(|m| m.id != 0 && m.placement.is_some_and(|p| p.arrangement == monitors::Arrangement::Mirror))
+}
+
+unsafe fn topology_secondary_origin() -> (i32, i32) {
+    TOPOLOGY.iter()
+        .find(|m| m.id != 0)
+        .map(|m| { let r = m.logical_rect(); (r.x, r.y) })
+        .unwrap_or((FB_W as i32, 0))
+}
 mod screen_capture;
 mod recording_capture;
 mod recording_indicator;
@@ -200,6 +285,19 @@ mod screen_share;
 static mut SCREEN_SHARE:screen_share::Server=screen_share::Server::new();
 mod vk_swapchain;
 static mut VK_SWAPCHAINS: vk_swapchain::SwapchainRegistry = vk_swapchain::SwapchainRegistry::new();
+
+unsafe fn active_max_refresh_hz() -> u16 {
+    let active_mhz = (*core::ptr::addr_of!(INTEL))
+        .as_ref()
+        .map(|g| g.active_refresh_mhz())
+        .or_else(|| (*core::ptr::addr_of!(AMD)).as_ref().map(|g| g.active_refresh_mhz()));
+    let topo_hz = (*core::ptr::addr_of!(TOPOLOGY))
+        .iter()
+        .find(|m| m.primary)
+        .or_else(|| (*core::ptr::addr_of!(TOPOLOGY)).iter().next())
+        .map(|m| m.refresh as u16);
+    vk_swapchain::resolve_max_refresh_hz(active_mhz, topo_hz)
+}
 fn draw_screen_share(fb:*mut u32,w:usize,h:usize,total:usize,scene:&scene::SceneSnapshot){unsafe{(*core::ptr::addr_of!(SCREEN_SHARE)).draw(fb,w,h,total,scene);}}
 fn screen_share_published(w:usize,h:usize,front:&[u32],scene:&scene::SceneSnapshot){unsafe{(*core::ptr::addr_of_mut!(SCREEN_SHARE)).published(w,h,front,scene,sex_pdx::get_ticks());}}
 mod paint_batch;
@@ -211,6 +309,9 @@ static mut RENDER_SCENE: scene::SceneSnapshot = scene::SceneSnapshot::EMPTY;
 struct SceneLease { _single_task: core::marker::PhantomData<*mut ()> }
 impl SceneLease {
     fn capture(w: usize, h: usize, bar: &SilkBar) -> Option<Self> {
+        Self::capture_at(w, h, bar, 0, 0)
+    }
+    fn capture_at(w: usize, h: usize, bar: &SilkBar, origin_x: i32, origin_y: i32) -> Option<Self> {
         unsafe {
             // Reject reentry using a shared read before constructing an
             // exclusive reference: an existing lease may still borrow data.
@@ -220,6 +321,9 @@ impl SceneLease {
             if !destination.capture(&SURFACES, &FRAME_GROUPS, &BITMAP_STORES, &TEXT_STAGES, bar,
                 DISPLAY_TOKENS, FOCUSED_SURFACE_ID, frame, w, h) { return None; }
             motion_place(destination);
+            if origin_x != 0 || origin_y != 0 {
+                destination.place(|s| Some((s.x.saturating_sub(origin_x), s.y.saturating_sub(origin_y), s.w, s.h)));
+            }
             destination.recording=RECORDING_CAPTURE.mark();
         }
         Some(Self { _single_task: core::marker::PhantomData })
@@ -3696,15 +3800,15 @@ fn draw_cursor_z_top(fb: *mut u32, w: usize, h: usize, total_pixels: usize, save
     unsafe {
         for surf in scene.surfaces.iter() {
             if !surf.active || surf.surface_id != CURSOR_SURFACE_ID { continue; }
-            let ox = surf.x.max(0) as usize; // origin x (not clamped — arrow clips naturally)
-            let oy = surf.y.max(0) as usize; // origin y
+            let ox = surf.x.max(0) as usize; // primary-pipe clamped origin for software draw
+            let oy = surf.y.max(0) as usize;
             // Save-under capture: full 8x16 rect, same clip rules as the
             // arrow write loop below, read-only against the framebuffer.
             // HiDPI: each arrow bit covers cs x cs pixels.
             let cs = scene.metrics.scale() as usize;
             sex_pdx::access_view::set_pointer(ox, oy);
-            // Intel cursor plane: the pointer moves by register writes, no pixels.
-            if hw_cursor(ox, oy, cs) {
+            // Hardware cursor plane: encode signed i32 bits losslessly into usize for host-gate ABI compat.
+            if hw_cursor(surf.x as u32 as usize, surf.y as u32 as usize, cs) {
                 // No drawn arrow this frame: an old save-under is stale now.
                 CURSOR_UNDER_VALID = false;
                 PREPARED_CURSOR=Some(PreparedCursor{x:ox,y:oy,seq:INPUT_TRACE_LAST_SEQ,shell_tick:INPUT_TRACE_LAST_SHELL_TICK});
@@ -3761,27 +3865,106 @@ fn draw_cursor_z_top(fb: *mut u32, w: usize, h: usize, total_pixels: usize, save
     }
 }
 
-/// Show the pointer on the Intel cursor plane; false when it must be drawn
-/// into the frame (no plane, magnifier zooming it, screen off shading it).
+/// Show the pointer on the active monitor's hardware cursor plane; false when it
+/// must be drawn in software (no plane, magnifier zooming it, screen off shading it).
 fn hw_cursor(x: usize, y: usize, scale: usize) -> bool {
     unsafe { HW_CURSOR_SCALE = 0; }
+    let hidden = x == usize::MAX
+        || sex_pdx::access_view::active()
+        || sex_pdx::screen_state::mode() == sex_pdx::screen_state::OFF;
+    let (mon_id, px, py) = if hidden {
+        (0u32, usize::MAX, 0)
+    } else {
+        let (_, _, id, mx, my) = unsafe { topology_pointer_coords(x as u32 as i32, y as u32 as i32) };
+        (id, mx, my)
+    };
+    let is_mirror = unsafe { topology_secondary_mirror() };
     if let Some(gpu) = unsafe { (*core::ptr::addr_of_mut!(AMD)).as_mut() } {
-        if x == usize::MAX || sex_pdx::access_view::active() || sex_pdx::screen_state::mode() == sex_pdx::screen_state::OFF {
+        if hidden {
             gpu.hide_cursor();
+            gpu.hide_secondary_cursor();
             return false;
         }
-        let shown = gpu.cursor(x, y, scale, &CURSOR_ARROW_BITMAP, CURSOR_ARROW_COLOR);
+        let shown = if mon_id == 0 || is_mirror {
+            gpu.cursor(px, py, scale, &CURSOR_ARROW_BITMAP, CURSOR_ARROW_COLOR)
+        } else {
+            gpu.secondary_cursor(px, py, scale, &CURSOR_ARROW_BITMAP, CURSOR_ARROW_COLOR)
+        };
         if shown { unsafe { HW_CURSOR_SCALE = scale; } }
         return shown;
     }
     let Some(gpu) = (unsafe { (*core::ptr::addr_of_mut!(INTEL)).as_mut() }) else { return false };
-    if x == usize::MAX || sex_pdx::access_view::active() || sex_pdx::screen_state::mode() == sex_pdx::screen_state::OFF {
+    if hidden {
         gpu.hide_cursor();
+        gpu.hide_secondary_cursor();
         return false;
     }
-    let shown = gpu.cursor(x, y, scale, &CURSOR_ARROW_BITMAP, CURSOR_ARROW_COLOR);
+    let shown = if mon_id == 0 || is_mirror {
+        gpu.cursor(px, py, scale, &CURSOR_ARROW_BITMAP, CURSOR_ARROW_COLOR)
+    } else {
+        gpu.secondary_cursor(px, py, scale, &CURSOR_ARROW_BITMAP, CURSOR_ARROW_COLOR)
+    };
     if shown { unsafe { HW_CURSOR_SCALE = scale; } }
     shown
+}
+
+/// Render and flip the extended-mode secondary output buffer when a hardware secondary pipe is active.
+unsafe fn render_secondary_output(bar: &SilkBar) {
+    let target = if let Some(gpu) = (*core::ptr::addr_of!(AMD)).as_ref() {
+        gpu.secondary_target().filter(|t| !t.4)
+    } else if let Some(gpu) = (*core::ptr::addr_of!(INTEL)).as_ref() {
+        gpu.secondary_target().filter(|t| !t.4)
+    } else {
+        None
+    };
+    let Some((sec_fb, sec_w, sec_h, sec_pitch, _)) = target else { return };
+    if sec_fb.is_null() || sec_w == 0 || sec_h == 0 || sec_w > MAX_FB_W || sec_h > MAX_FB_H || sec_pitch < sec_w {
+        return;
+    }
+    let (ox, oy) = topology_secondary_origin();
+    let Some(lease) = SceneLease::capture_at(sec_w, sec_h, bar, ox, oy) else { return };
+    let scene = lease.view();
+    static mut SEC_STAGE: [u32; MAX_FB_W] = [0; MAX_FB_W];
+    let night = sex_pdx::desktop_look::night_level();
+    let mode = sex_pdx::screen_state::mode();
+    if sec_pitch == sec_w {
+        raster_rows(sec_fb, 0, sec_h, 0, sec_w, sec_w, sec_h, scene);
+        if night != 0 || mode != sex_pdx::screen_state::NORMAL {
+            for y in 0..sec_h {
+                let row = sec_fb.add(y * sec_pitch);
+                for x in 0..sec_w {
+                    let mut p = core::ptr::read_volatile(row.add(x));
+                    if night != 0 { p = sex_pdx::desktop_look::night(p, night); }
+                    if mode != sex_pdx::screen_state::NORMAL { p = sex_pdx::screen_state::shade(p, mode); }
+                    core::ptr::write_volatile(row.add(x), p);
+                }
+            }
+        }
+    } else {
+        let row_buf = (*core::ptr::addr_of_mut!(SEC_STAGE)).as_mut_ptr();
+        for y in 0..sec_h {
+            raster_rows(row_buf, 0, 1, 0, sec_w, sec_w, sec_h, scene);
+            let out = sec_fb.add(y * sec_pitch);
+            if night == 0 && mode == sex_pdx::screen_state::NORMAL {
+                core::ptr::copy_nonoverlapping(row_buf, out, sec_w);
+            } else {
+                for x in 0..sec_w {
+                    let mut p = *row_buf.add(x);
+                    if night != 0 { p = sex_pdx::desktop_look::night(p, night); }
+                    if mode != sex_pdx::screen_state::NORMAL { p = sex_pdx::screen_state::shade(p, mode); }
+                    core::ptr::write_volatile(out.add(x), p);
+                }
+            }
+        }
+    }
+    drop(lease);
+    #[cfg(target_arch = "x86_64")]
+    core::arch::asm!("sfence", options(nostack, preserves_flags));
+    if let Some(gpu) = (*core::ptr::addr_of_mut!(AMD)).as_mut() {
+        gpu.present_secondary();
+    } else if let Some(gpu) = (*core::ptr::addr_of_mut!(INTEL)).as_mut() {
+        gpu.present_secondary();
+    }
 }
 /// The cursor plane's scale while the last frame showed the pointer on it, else 0.
 /// A pointer move then goes straight to the plane as it arrives, so the cursor
@@ -5063,6 +5246,14 @@ pub extern "C" fn _start() -> ! {
     sex_pdx::desktop_style::set_ui_scale(boot_scale);
     unsafe{FRAME_GROUPS.set_scale(boot_scale);}
     unsafe{BOOT_UI_SCALE=boot_scale;}
+    unsafe {
+        let scale = monitors::ScalePct::from_pct_nearest((boot_scale * 100) as u16);
+        let hz = INTEL.as_ref().map(|g| g.active_refresh_mhz())
+            .or_else(|| AMD.as_ref().map(|g| g.active_refresh_mhz()))
+            .unwrap_or(60_000);
+        let refresh = monitors::RefreshRate::from_hz_nearest((hz / 1000) as u16);
+        let _ = TOPOLOGY.connect(0, geometry.width, geometry.height, scale, refresh, None);
+    }
     sex_pdx::serial_record!("[display.scale] scale={} width_mm={} height_mm={} reason=boot",boot_scale,physical.width_mm,physical.height_mm);
     serial_println!("[sexdisplay.init.start]");
     serial_println!("[silk.contract.validate.start]");
@@ -5206,18 +5397,29 @@ pub extern "C" fn _start() -> ! {
         display_loop_counter = display_loop_counter.wrapping_add(1);
         // Liveness record about every 6000 ticks: a wedged Display stops it,
         // and the last opcode names the work it last accepted.
-        unsafe {
+        let hotplug_redraw = unsafe {
             static mut HEARTBEAT_TICK: u64 = 0;
             if now.wrapping_sub(HEARTBEAT_TICK) >= 6000 {
                 HEARTBEAT_TICK = now;
                 sex_pdx::serial_record!("[display.heartbeat] ticks={} loops={} last_op={:#x} last_caller={}", now, display_loop_counter, DISPLAY_LAST_OP, DISPLAY_LAST_CALLER);
             }
             static mut HOTPLUG_TICK: u64 = 0;
-            if now.wrapping_sub(HOTPLUG_TICK) >= 1000 { HOTPLUG_TICK = now; amd::poll_hotplug(); }
-        }
+            let mut changed = false;
+            if now.wrapping_sub(HOTPLUG_TICK) >= 1000 {
+                HOTPLUG_TICK = now;
+                for ev in intel::poll_hotplug().into_iter().flatten() {
+                    changed |= topology_apply_intel(ev);
+                }
+                for ev in amd::poll_hotplug().into_iter().flatten() {
+                    changed |= topology_apply_amd(ev);
+                }
+                if changed { CURSOR_UNDER_VALID = false; }
+            }
+            changed
+        };
         // ── Per-cycle flags ──
         unsafe { REPAINT_SEEN=0; REPAINT_DRAINED=0; REPAINT_UPSERTS=0; REPAINT_FITTED_NOOPS=0; }
-        let mut needs_surface_redraw = false;
+        let mut needs_surface_redraw = hotplug_redraw;
         let active_clip_top = if unsafe { (*core::ptr::addr_of!(SILKBAR_ANIM)).autohide_enabled() } { 0 } else { bar_height() };
         let mut text_damage = damage::Damage::new(active_clip_top);
         // Windows that moved, resized or changed chrome: only their old and new rectangles.
@@ -5228,7 +5430,7 @@ pub extern "C" fn _start() -> ! {
         // Cursor moved this cycle but nothing else did: eligible for the
         // save-under fast path instead of a full surface composite.
         let mut cursor_only_moved = false;
-        let mut needs_full_redraw = false;
+        let mut needs_full_redraw = hotplug_redraw;
         let mut drained: usize = 0;
         if lifecycle_ipc_seen || now.saturating_sub(last_cleanup_scan) >= 1000 {
             lifecycle_ipc_seen = false;
@@ -6257,6 +6459,13 @@ pub extern "C" fn _start() -> ! {
                         let before = SURFACES.iter().find(|s|s.active && s.surface_id==surface_id)
                             .map(|s|(s.x,s.y,s.w,s.h,s.color));
                         geom_snapshot();
+                        let (x, y) = if TOPOLOGY.count() > 1 && surface_id != CURSOR_SURFACE_ID && surface_id != LAUNCHER_PANEL_SURFACE_ID {
+                            let rect = monitors::LogicalRect::new(x, y, w, h);
+                            if TOPOLOGY.virtual_bounds().intersects(&rect) { (x, y) } else {
+                                let r = TOPOLOGY.rescue_window_rect(rect);
+                                (r.x, r.y)
+                            }
+                        } else { (x, y) };
                         if surface_lifecycle::upsert(&mut SURFACES, admission, surface_id, x, y, w, h, color) {
                             REPAINT_UPSERTS += 1;
                             if let Some(index)=vacant {
@@ -6369,12 +6578,19 @@ pub extern "C" fn _start() -> ! {
                                     }
                                     continue;
                                 }
-                                found = slot.x != new_x || slot.y != new_y || target_id == CURSOR_SURFACE_ID;
-                                slot.x = new_x;
-                                slot.y = new_y;
-                                if target_id == CURSOR_SURFACE_ID { run_stats_move(sex_pdx::get_ticks()); }
-                                if target_id == CURSOR_SURFACE_ID && HW_CURSOR_SCALE != 0 && fb_live {
-                                    hw_cursor(new_x.max(0) as usize, new_y.max(0) as usize, HW_CURSOR_SCALE);
+                                if target_id == CURSOR_SURFACE_ID {
+                                    let (cx, cy, _, _, _) = topology_pointer_coords(new_x, new_y);
+                                    found = slot.x != cx || slot.y != cy || target_id == CURSOR_SURFACE_ID;
+                                    slot.x = cx;
+                                    slot.y = cy;
+                                    run_stats_move(sex_pdx::get_ticks());
+                                    if HW_CURSOR_SCALE != 0 && fb_live {
+                                        hw_cursor(cx as u32 as usize, cy as u32 as usize, HW_CURSOR_SCALE);
+                                    }
+                                } else {
+                                    found = slot.x != new_x || slot.y != new_y;
+                                    slot.x = new_x;
+                                    slot.y = new_y;
                                 }
                                 break;
                             }
@@ -6843,43 +7059,129 @@ pub extern "C" fn _start() -> ! {
                 }
                 sex_pdx::gpu_direct::OP_SWAPCHAIN_QUERY_CAPS => {
                     let (fw, fh) = unsafe { (FB_W as u16, FB_H as u16) };
+                    let hz = unsafe { active_max_refresh_hz() };
                     let sid = vk_swapchain::decode_query_surface_id(msg.arg0);
                     let reply = unsafe {
                         (*core::ptr::addr_of!(VK_SWAPCHAINS)).handle_query_caps_for_bounds(
                             sid,
                             fw,
                             fh,
-                            vk_swapchain::DEFAULT_MAX_REFRESH_HZ,
+                            hz,
                         )
                     };
                     let _ = sex_pdx::pdx_reply(msg.caller_pd, reply);
                 }
                 sex_pdx::gpu_direct::OP_SWAPCHAIN_REGISTER_IMAGE => {
                     let (fw, fh) = unsafe { (FB_W as u16, FB_H as u16) };
+                    let hz = unsafe { active_max_refresh_hz() };
                     let status = unsafe {
-                        (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).handle_register_image(
+                        (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).handle_register_image_with_refresh(
                             msg.caller_pd,
                             [msg.arg0, msg.arg1, msg.arg2],
                             fw,
                             fh,
+                            hz,
                         )
                     };
                     let _ = sex_pdx::pdx_reply(msg.caller_pd, status);
                 }
                 sex_pdx::gpu_direct::OP_SWAPCHAIN_PRESENT => {
                     let (fw, fh) = unsafe { (FB_W as u16, FB_H as u16) };
+                    let hz = unsafe { active_max_refresh_hz() };
                     let outcome = unsafe {
-                        (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).handle_present(
+                        (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).handle_present_with_refresh(
                             msg.caller_pd,
                             [msg.arg0, msg.arg1, msg.arg2],
                             fw,
                             fh,
+                            hz,
                         )
                     };
                     if outcome.needs_repaint {
                         needs_surface_redraw = true;
                     }
                     let _ = sex_pdx::pdx_reply(msg.caller_pd, outcome.status);
+                }
+                sex_pdx::gpu_direct::OP_SWAPCHAIN_DESTROY => {
+                    let sid = vk_swapchain::decode_query_surface_id(msg.arg0);
+                    let status = unsafe {
+                        (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).handle_destroy(msg.caller_pd, sid)
+                    };
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, status);
+                }
+                sex_pdx::display_monitors::OP_MONITOR_ARRANGE => {
+                    let allowed = msg.caller_pd == sex_pdx::uiir::SHELL_PD
+                        || app_catalog::is_spindle(msg.caller_pd)
+                        || app_catalog::by_target(msg.caller_pd)
+                            .is_some_and(|r| r.app == app_catalog::App::Program);
+                    if !allowed {
+                        let _ = sex_pdx::pdx_reply(msg.caller_pd, 1);
+                        continue;
+                    }
+                    // OP_MONITOR_ARRANGE: arg0=monitor_id (u32::MAX = first secondary), arg1=kind|(anchor<<8)|(scale_pct<<40), arg2=align_offset.
+                    let raw_id = msg.arg0 as u32;
+                    let kind = (msg.arg1 & 0xff) as u8;
+                    let anchor = ((msg.arg1 >> 8) & 0xffff_ffff) as u32;
+                    let scale_pct = ((msg.arg1 >> 40) & 0xffff) as u16;
+                    let align_offset = msg.arg2 as i32;
+                    let ok = unsafe {
+                        let id = if raw_id == u32::MAX {
+                            TOPOLOGY.iter().find(|m| m.id != 0).map_or(0, |m| m.id)
+                        } else {
+                            raw_id
+                        };
+                        let arr = match kind {
+                            0 => Some(monitors::Arrangement::LeftOf),
+                            1 => Some(monitors::Arrangement::RightOf),
+                            2 => Some(monitors::Arrangement::Above),
+                            3 => Some(monitors::Arrangement::Below),
+                            4 => Some(monitors::Arrangement::Mirror),
+                            _ => None,
+                        };
+                        let res = if let Some(a) = arr {
+                            TOPOLOGY.set_arrangement(id, a, anchor, align_offset).is_ok()
+                        } else if kind == 5 {
+                            TOPOLOGY.set_primary(id).is_ok()
+                        } else {
+                            false
+                        };
+                        let scale_ok = if scale_pct >= 100 {
+                            TOPOLOGY.set_scale(id, monitors::ScalePct::from_pct_nearest(scale_pct)).is_ok()
+                        } else { true };
+                        if res || scale_ok {
+                            let is_mirror = topology_secondary_mirror();
+                            if let Some(gpu) = (*core::ptr::addr_of_mut!(INTEL)).as_mut() {
+                                gpu.set_secondary_mirror(is_mirror);
+                            }
+                            if let Some(gpu) = (*core::ptr::addr_of_mut!(AMD)).as_mut() {
+                                gpu.set_secondary_mirror(is_mirror);
+                            }
+                            topology_rescue_windows();
+                            CURSOR_UNDER_VALID = false;
+                            needs_surface_redraw = true;
+                            needs_full_redraw = true;
+                        }
+                        res && scale_ok
+                    };
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, if ok { 0 } else { 1 });
+                }
+                sex_pdx::display_monitors::OP_MONITOR_QUERY => {
+                    // OP_MONITOR_QUERY: returns packed (count<<48)|(virtual_w<<16)|virtual_h.
+                    let packed = unsafe {
+                        let vb = TOPOLOGY.virtual_bounds();
+                        for m in TOPOLOGY.iter() {
+                            let r = m.logical_rect();
+                            sex_pdx::serial_record!("[display.monitors.item] id={:#x} primary={} pos={},{} size={}x{} scale={}",
+                                m.id, m.primary as u8, r.x, r.y, r.w, r.h, m.scale.as_pct());
+                        }
+                        sex_pdx::display_monitors::MonitorSummary {
+                            count: TOPOLOGY.count() as u16,
+                            virtual_w: vb.w as u16,
+                            virtual_h: vb.h as u16,
+                        }
+                        .pack()
+                    };
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, packed);
                 }
                 // The Shell's old window snapshot (OP_DISPLAY_SET_SNAPSHOT), still sent on every
                 // key and focus change: Display places windows from surface messages, so it is
@@ -7057,6 +7359,9 @@ pub extern "C" fn _start() -> ! {
         // Only this completed publication discharges the retained requirements.
         // The service performs no intake during prepare/publish/receipt handling.
         pending_paint.complete(published.is_some());
+        if published.is_some() {
+            unsafe { render_secondary_output(&bar); }
+        }
         if published.is_some() && first_paint_wait.take().is_some() {
             let (mode, _) = sex_pdx::desktop_look::theme();
             sex_pdx::serial_record!("[boot.firstpaint.display_surface] ok=1 settings={} mode={}",
