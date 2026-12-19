@@ -27,8 +27,12 @@ unsafe fn title_at(x: i32, y: i32) -> Option<(u32, u64, TitleHit)> {
         crate::HitTarget::FrameChrome { frame_id, kind } if kind == crate::FRAME_CHROME_RIM || kind == crate::FRAME_CHROME_TAB_STRIP => frame_id,
         _ => return None,
     };
-    if !crate::frame_has_top_bar(frame) { return None; }
     let sid = crate::active_surface_for_frame(frame)?;
+    // Compact (borderless) windows have no title bar: their top drag strip,
+    // the only rim the hit test calls RIM there, stands in for it, so a
+    // double click on a window's top edge maximises and a right click opens
+    // the window menu with title bars on or off. It has no buttons.
+    if !crate::frame_has_top_bar(frame) { return Some((frame, sid, TitleHit::Title)); }
     let (sx, sy, sw, sh) = crate::get_surface_bounds(sid)?;
     match decorations::title_hit(crate::chrome_metrics(), sw, sh, x - sx, y - sy) {
         TitleHit::Outside => None,
