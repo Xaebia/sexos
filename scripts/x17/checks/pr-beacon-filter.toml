@@ -1,0 +1,36 @@
+# Wi-Fi beacon filtering (Linux's defaults, sent on association): an idle link is
+# no longer woken by every beacon (~10/s). Proof: Wi-Fi still joins and moves data,
+# and sexnet's idle work drops below v465's 721 syscalls/s (target ~200).
+# Read the per-service numbers from `score` and the `[wifi.link.now8]` turns and
+# frames twice, 30 s apart, with the machine idle.
+name = "pr-beacon-filter"
+about = "Wi-Fi stays up with beacon filtering on; idle sexnet does less work"
+proof = "P3"
+
+[[step]]
+send = "wifi"
+wait = 8
+expect = ['\[wifi\.link\.now\] up=1 ready=1']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'BeaconLoss']
+
+[[step]]
+send = "score syscalls 10"
+wait = 15
+expect = ['score syscalls domains=\d+']
+
+[[step]]
+send = "wifi"
+wait = 30
+forbid = ['BeaconLoss']
+
+# The pacing lines print with `wifi` but show only through `hw`.
+[[step]]
+send = "hw wifi.link.now8"
+wait = 5
+expect = ['\[wifi\.link\.now8\] polls=\d+']
+forbid = ['BeaconLoss']
+
+[[step]]
+send = "hw wifi.link.now9"
+wait = 5
+expect = ['\[wifi\.link\.now9\] messages=\d+ top=']
