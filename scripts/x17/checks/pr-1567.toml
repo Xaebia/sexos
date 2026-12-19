@@ -10,9 +10,14 @@ wait = 6
 expect = ['source=crystal']
 
 [[step]]
-send = "hw display"
+send = "hw vdbox"
 wait = 8
-expect = ['\[display\.intel\.vdbox\] available=(0|1)', 'refresh_mhz=']
+expect = ['\[display\.intel\.vdbox\] available=(0|1)']
+
+[[step]]
+send = "hw display.intel.pipe"
+wait = 8
+expect = ['refresh_mhz=']
 
 [[step]]
 send = "crashes"
