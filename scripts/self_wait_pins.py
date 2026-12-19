@@ -22,6 +22,8 @@ PINS = (
     ('timed', 'servers/sexusb/src/main.rs', 'a66dc3cca082bd78a1273de1dd1d8f2f90261204997a367c3a74caf7ae8af7a3'),  # PR 1586: media_poll() runs each loop; a card reader present selects the existing 64-tick slow poll (removable-medium polling once a second), wait calls unchanged, 2026-12-18
 
     ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of master (RTX fold 1501) with the program pool lifecycle grants: both reviewed, grants only at BOOT, 2026-12-18
+import ast
+from pathlib import Path
 
     ('timed', 'apps/spindle/src/main.rs', 'f005173b49f0e553d51d9b11cbf61ce979ca1d76925058c6ff53c622df1560d7'),  # Main loop sleeps via bounded sys_wait_self_ticks(1..=64) computed from earliest subsystem timer and wakes immediately on any incoming PDX message, 2026-12-07
 
