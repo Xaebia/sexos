@@ -379,7 +379,7 @@ pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
                 };
                 regs.rdx=reply[1]; return reply[0];
             }
-            let reply=crate::app_resources::status(pd,rdi,rsi);
+            let reply=crate::app_resources::status(pd,rdi,rsi,rdx);
             regs.rsi=reply[1]; regs.rdx=reply[2]; regs.r10=reply[3]; regs.r8=reply[4]; reply[0]
         },
         64 => {
