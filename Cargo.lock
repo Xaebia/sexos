@@ -947,6 +947,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bobbinsuite"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "sex-bobbin",
+ "sex-pdx",
+ "sex-satin",
+ "talc",
+]
+
+[[package]]
 name = "bodice"
 version = "0.1.0"
 dependencies = [
@@ -3041,6 +3052,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
 dependencies = [
  "libloading 0.8.9",
+]
+
+[[package]]
+name = "docroundtrip"
+version = "0.1.0"
+dependencies = [
+ "burlesque-core",
+ "gridcraft-engine",
+ "roxmltree 0.21.2",
+ "serde_json",
+ "wordcraft-engine",
+ "zip 3.0.0",
 ]
 
 [[package]]
@@ -9086,6 +9109,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ozakirun"
+version = "0.1.0"
+dependencies = [
+ "sex-bobbin",
+ "sex-ozaki",
+ "sex-pdx",
+ "sex-satin",
+ "talc",
+]
+
+[[package]]
 name = "p256"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12000,6 +12034,10 @@ name = "sex-organize"
 version = "0.1.0"
 
 [[package]]
+name = "sex-ozaki"
+version = "0.1.0"
+
+[[package]]
 name = "sex-pcipm"
 version = "0.1.0"
 
@@ -12021,6 +12059,7 @@ name = "sex-pkg"
 version = "0.1.0"
 dependencies = [
  "ed25519-compact",
+ "sex-crypt",
  "sha2 0.10.9",
 ]
 
@@ -12082,6 +12121,14 @@ name = "sex-satin"
 version = "0.1.0"
 dependencies = [
  "sex-bobbin",
+]
+
+[[package]]
+name = "sex-satin-v3"
+version = "0.1.0"
+dependencies = [
+ "sex-pdx",
+ "sex-satin",
 ]
 
 [[package]]
@@ -12373,8 +12420,14 @@ dependencies = [
 name = "sex-zebra"
 version = "0.1.0"
 dependencies = [
+ "sex-bobbin",
+ "sex-pdx",
+ "sex-satin",
+ "sex-satin-v3",
  "sex-std",
+ "zebra",
  "zebra-cli",
+ "zebra-satin",
 ]
 
 [[package]]
@@ -12592,7 +12645,9 @@ dependencies = [
  "libsys",
  "linked_list_allocator",
  "serde",
+ "sex-crypt",
  "sex-pdx",
+ "sex-pkg",
  "sex-rt",
  "spin",
 ]
@@ -17971,12 +18026,12 @@ dependencies = [
 [[package]]
 name = "zebra"
 version = "0.1.0"
-source = "git+https://github.com/xirtus/Zebra?rev=729dd039b1362895218aa73ddf20b80b950d716c#729dd039b1362895218aa73ddf20b80b950d716c"
+source = "git+https://github.com/xirtus/Zebra?rev=6264442eec9720f1aeba2cf7dc9a143e679172e3#6264442eec9720f1aeba2cf7dc9a143e679172e3"
 
 [[package]]
 name = "zebra-cli"
 version = "0.1.0"
-source = "git+https://github.com/xirtus/Zebra?rev=729dd039b1362895218aa73ddf20b80b950d716c#729dd039b1362895218aa73ddf20b80b950d716c"
+source = "git+https://github.com/xirtus/Zebra?rev=6264442eec9720f1aeba2cf7dc9a143e679172e3#6264442eec9720f1aeba2cf7dc9a143e679172e3"
 dependencies = [
  "zebra",
  "zebra-metal",
@@ -17985,9 +18040,19 @@ dependencies = [
 [[package]]
 name = "zebra-metal"
 version = "0.1.0"
-source = "git+https://github.com/xirtus/Zebra?rev=729dd039b1362895218aa73ddf20b80b950d716c#729dd039b1362895218aa73ddf20b80b950d716c"
+source = "git+https://github.com/xirtus/Zebra?rev=6264442eec9720f1aeba2cf7dc9a143e679172e3#6264442eec9720f1aeba2cf7dc9a143e679172e3"
 dependencies = [
  "zebra",
+]
+
+[[package]]
+name = "zebra-satin"
+version = "0.1.0"
+dependencies = [
+ "sex-bobbin",
+ "sex-satin",
+ "zebra",
+ "zebra-cli",
 ]
 
 [[package]]
