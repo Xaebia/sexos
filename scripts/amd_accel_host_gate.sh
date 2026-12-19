@@ -7,7 +7,9 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sexos-amd-accel.XXXXXX")"
 trap 'rm -rf "$TEST_DIR"' EXIT
 R="rustc --edition=2021 -O -C overflow-checks=on"
-$R --crate-type=rlib --crate-name sex_gpu_amd "$ROOT_DIR/crates/sex-gpu-amd/src/lib.rs" --out-dir "$TEST_DIR"
+$R --crate-type=rlib --crate-name sex_display_mst "$ROOT_DIR/crates/sex-display-mst/src/lib.rs" --out-dir "$TEST_DIR"
+$R --crate-type=rlib --crate-name sex_gpu_amd -L "$TEST_DIR" --extern sex_display_mst="$TEST_DIR/libsex_display_mst.rlib" \
+  "$ROOT_DIR/crates/sex-gpu-amd/src/lib.rs" --out-dir "$TEST_DIR"
 $R -D warnings --crate-type=rlib --crate-name sex_gpu_amd_accel -L "$TEST_DIR" --extern sex_gpu_amd="$TEST_DIR/libsex_gpu_amd.rlib" \
   "$ROOT_DIR/crates/sex-gpu-amd-accel/src/lib.rs" --out-dir "$TEST_DIR"
 for t in "$ROOT_DIR"/crates/sex-gpu-amd-accel/tests/*.rs; do
