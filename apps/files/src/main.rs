@@ -29,6 +29,7 @@ mod loom;
 mod look;
 mod meta;
 mod places;
+mod print;
 mod quicklook;
 mod rename;
 mod search;

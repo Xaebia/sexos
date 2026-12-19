@@ -140,6 +140,8 @@ fn menu_icon(cmd: Cmd) -> u8 {
         Cmd::Reload => icon::REFRESH,
         Cmd::Find => icon::SEARCH,
         Cmd::Network => icon::GLOBE,
+        Cmd::Print => icon::UPLOAD,
+        Cmd::Scan => icon::DOWNLOAD,
         Cmd::LockHome => icon::LOCK,
         Cmd::Disks => icon::SAVE,
         _ => icon::NONE,
@@ -372,6 +374,8 @@ impl App {
         match cmd {
             Cmd::Open => self.key(window, key(ENTER, false, false)),
             Cmd::OpenWith => self.key(window, key(crate::loom::KEY_O, true, true)),
+            Cmd::Print => self.print_open(window),
+            Cmd::Scan => self.scan_open(window),
             Cmd::Cut | Cmd::Copy => {
                 let cut = cmd == Cmd::Cut;
                 if multi {
@@ -931,7 +935,10 @@ impl App {
                 let n = self.gui.sel.len();
                 let archive = !e.dir && crate::archive::is_archive(&e.name);
                 rows.push((if e.dir { "Open".into() } else { "Open".into() }, "Enter", Some(Cmd::Open), n == 1, false));
-                if !e.dir && !virt { rows.push(("Open With\u{2026}".into(), "Ctrl+Shift+O", Some(Cmd::OpenWith), n == 1, false)); }
+                if !e.dir && !virt {
+                    rows.push(("Open With\u{2026}".into(), "Ctrl+Shift+O", Some(Cmd::OpenWith), n == 1, false));
+                    rows.push(("Print\u{2026}".into(), "Ctrl+P", Some(Cmd::Print), n == 1, false));
+                }
                 if e.dir && !virt { rows.push(("Open in New Tab".into(), "Middle click", Some(Cmd::OpenInTab), n == 1, false)); }
                 sep(&mut rows);
                 if in_trash {
@@ -992,6 +999,7 @@ impl App {
                 sep(&mut rows);
                 rows.push(("Disks".into(), "Ctrl+D", Some(Cmd::Disks), !busy, false));
                 if self.portal { rows.push(("Network Places".into(), "Ctrl+Shift+P", Some(Cmd::Network), !busy, false)); }
+                if !virt && self.portal { rows.push(("Scan Document\u{2026}".into(), "", Some(Cmd::Scan), !busy, false)); }
                 if disk_root(&self.cwd) != b"/" && !in_trash { rows.push(("Eject This Disk".into(), "Ctrl+E", Some(Cmd::Eject), !busy, false)); }
                 if in_trash { rows.push(("Empty Trash".into(), "Ctrl+E", Some(Cmd::EmptyTrash), !busy && !self.entries.is_empty(), true)); }
                 if self.portal { rows.push(("Lock or Encrypt Home\u{2026}".into(), "Ctrl+K", Some(Cmd::LockHome), !busy, false)); }

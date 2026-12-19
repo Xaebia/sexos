@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 //! The HTTP/1.1 Needle needs: one request per connection (`Connection: close`),
 //! bodies by `Content-Length`, `chunked`, or the end of the connection.
 use crate::url::Url;

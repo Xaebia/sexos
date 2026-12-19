@@ -30,6 +30,7 @@ sex-rt = { path = "../../sex-rt" }
 libsys = { path = "../../sex-src/lib/libsys" }
 
 sex-net = { path = "../../crates/sex-net" }
+sex-print = { path = "../../crates/sex-print" }
 sex-ntp = { path = "../../crates/sex-ntp" }
 sex-wifi = { path = "../../crates/sex-wifi" }
 # WireGuard (megawave 6 lane P4): the tunnel between the IP stack and the link.
