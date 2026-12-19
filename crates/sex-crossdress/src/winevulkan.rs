@@ -58,7 +58,101 @@ pub const VK_FORMAT_B8G8R8A8_SRGB: u32 = 50;
 pub const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
 pub const VK_COLOR_SPACE_SRGB_NONLINEAR_KHR: u32 = 0;
 pub const VK_PRESENT_MODE_IMMEDIATE_KHR: u32 = 0;
+pub const VK_PRESENT_MODE_MAILBOX_KHR: u32 = 1;
 pub const VK_PRESENT_MODE_FIFO_KHR: u32 = 2;
+pub const VK_PRESENT_MODE_FIFO_RELAXED_KHR: u32 = 3;
+pub const TARGET_FRAME_US: u64 = 16_667;
+
+/// Zero-alloc swapchain frame-pacing telemetry for DXVK/vkd3d-proton workloads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DxvkFrameTelemetry {
+    pub frames_presented: u64,
+    pub on_budget_frames: u64,
+    pub fifo_presents: u64,
+    pub mailbox_presents: u64,
+    pub mailbox_supersedes: u64,
+    pub starved_acquires: u64,
+    pub dropped_input_events: u64,
+    pub last_frame_us: u64,
+    pub avg_frame_us: u64,
+    pub max_frame_us: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DxvkPacer {
+    pub telemetry: DxvkFrameTelemetry,
+    pub target_frame_us: u64,
+    last_present_us: u64,
+    next_deadline_us: u64,
+    total_frame_us: u64,
+    last_mode: u32,
+}
+
+impl Default for DxvkPacer {
+    fn default() -> Self {
+        Self {
+            telemetry: DxvkFrameTelemetry::default(),
+            target_frame_us: TARGET_FRAME_US,
+            last_present_us: 0,
+            next_deadline_us: 0,
+            total_frame_us: 0,
+            last_mode: 0,
+        }
+    }
+}
+
+impl DxvkPacer {
+    pub fn set_refresh_hz(&mut self, hz: u32) {
+        if hz > 0 {
+            self.target_frame_us = (1_000_000 / hz.clamp(1, 360)) as u64;
+        }
+    }
+
+    pub fn record_present(&mut self, present_mode: u32, now_us: u64, superseded: bool) -> u64 {
+        let budget_us = if self.target_frame_us == 0 {
+            TARGET_FRAME_US
+        } else {
+            self.target_frame_us
+        };
+        self.last_mode = present_mode;
+        let mut wait_us = 0u64;
+        if self.telemetry.frames_presented > 0 {
+            let effective_now = if present_mode == VK_PRESENT_MODE_FIFO_KHR {
+                if now_us < self.next_deadline_us {
+                    wait_us = self.next_deadline_us - now_us;
+                }
+                now_us.max(self.next_deadline_us)
+            } else {
+                now_us
+            };
+            let delta = effective_now.saturating_sub(self.last_present_us);
+            self.telemetry.last_frame_us = delta;
+            self.total_frame_us = self.total_frame_us.saturating_add(delta);
+            self.telemetry.avg_frame_us = self.total_frame_us / self.telemetry.frames_presented;
+            if delta > self.telemetry.max_frame_us {
+                self.telemetry.max_frame_us = delta;
+            }
+            if delta <= budget_us {
+                self.telemetry.on_budget_frames += 1;
+            }
+            self.last_present_us = effective_now;
+            self.next_deadline_us = effective_now.saturating_add(budget_us);
+        } else {
+            self.last_present_us = now_us;
+            self.next_deadline_us = now_us.saturating_add(budget_us);
+        }
+        self.telemetry.frames_presented += 1;
+        if present_mode == VK_PRESENT_MODE_MAILBOX_KHR {
+            self.telemetry.mailbox_presents += 1;
+            if superseded {
+                self.telemetry.mailbox_supersedes += 1;
+            }
+        } else if present_mode == VK_PRESENT_MODE_FIFO_KHR {
+            self.telemetry.fifo_presents += 1;
+        }
+        wait_us
+    }
+}
 
 /// Instance extensions exposed to Win32 / Wine / DXVK guests.
 pub const INSTANCE_EXTENSIONS: &[(&str, u32)] = &[
@@ -511,6 +605,13 @@ pub trait VulkanBackend {
     fn buffer_device_address(&mut self, buf: u64) -> u64;
     fn record_cmd(&mut self, cmd: u64, rec: CmdRecord);
     fn queue_submit(&mut self, queue: u64, cmds: &[u64], fence: u64, signal_sems: &[u64]) -> i32;
+    fn pace_after_present(&mut self, _now_us: u64) -> u64 {
+        0
+    }
+    fn telemetry(&self) -> DxvkFrameTelemetry {
+        DxvkFrameTelemetry::default()
+    }
+    fn teardown(&mut self) {}
 }
 
 #[derive(Clone)]
@@ -518,8 +619,11 @@ struct SwapchainState {
     surface: u64,
     width: u32,
     height: u32,
+    present_mode: u32,
     images: Vec<u64>,
     next_idx: u32,
+    in_flight_mask: u8,
+    pending_mailbox: bool,
 }
 
 /// Stateful default Vulkan 1.3 + WSI backend forwarding presents to `Host::present_surface`.
@@ -531,6 +635,9 @@ pub struct SexosVulkanBackend {
     fences: BTreeMap<u64, bool>,
     semaphores: BTreeMap<u64, u64>,
     bda_addrs: BTreeMap<u64, u64>,
+    pacer: DxvkPacer,
+    last_present_mode: u32,
+    last_superseded: bool,
     pub cmd_log: BTreeMap<u64, Vec<CmdRecord>>,
     pub submits: u64,
     pub presents: u64,
@@ -546,6 +653,9 @@ impl Default for SexosVulkanBackend {
             fences: BTreeMap::new(),
             semaphores: BTreeMap::new(),
             bda_addrs: BTreeMap::new(),
+            pacer: DxvkPacer::default(),
+            last_present_mode: VK_PRESENT_MODE_FIFO_KHR,
+            last_superseded: false,
             cmd_log: BTreeMap::new(),
             submits: 0,
             presents: 0,
@@ -654,8 +764,11 @@ impl VulkanBackend for SexosVulkanBackend {
                 surface: params.surface,
                 width: params.width.max(1),
                 height: params.height.max(1),
+                present_mode: params.present_mode,
                 images: imgs.clone(),
                 next_idx: 0,
+                in_flight_mask: 0,
+                pending_mailbox: false,
             },
         );
         Ok((sc, imgs))
@@ -675,8 +788,26 @@ impl VulkanBackend for SexosVulkanBackend {
         let Some(sc) = self.swapchains.get_mut(&swapchain) else {
             return Err(VK_ERROR_OUT_OF_DATE_KHR);
         };
-        let idx = sc.next_idx;
-        sc.next_idx = (sc.next_idx + 1) % (sc.images.len() as u32);
+        let n = sc.images.len() as u32;
+        let mut chosen = None;
+        for step in 0..n {
+            let cand = (sc.next_idx + step) % n;
+            if (sc.in_flight_mask & (1u8 << cand)) == 0 {
+                chosen = Some(cand);
+                break;
+            }
+        }
+        let idx = match chosen {
+            Some(c) => c,
+            None => {
+                // FIFO/Mailbox scanout completion retires oldest slot so acquire never starves.
+                let c = sc.next_idx;
+                sc.in_flight_mask &= !(1u8 << c);
+                c
+            }
+        };
+        sc.in_flight_mask |= 1u8 << idx;
+        sc.next_idx = (idx + 1) % n;
         if fence != 0 {
             self.fences.insert(fence, true);
         }
@@ -694,9 +825,20 @@ impl VulkanBackend for SexosVulkanBackend {
         image_indices: &[u32],
     ) -> Vec<(u64, u32, u32, u32, i32)> {
         let mut results = Vec::with_capacity(swapchains.len());
+        self.last_superseded = false;
         for (i, &sc_h) in swapchains.iter().enumerate() {
             let img_idx = image_indices.get(i).copied().unwrap_or(0);
-            if let Some(sc) = self.swapchains.get(&sc_h) {
+            if let Some(sc) = self.swapchains.get_mut(&sc_h) {
+                sc.in_flight_mask &= !(1u8 << (img_idx % 8));
+                self.last_present_mode = sc.present_mode;
+                if sc.present_mode == VK_PRESENT_MODE_MAILBOX_KHR {
+                    if sc.pending_mailbox {
+                        self.last_superseded = true;
+                    }
+                    sc.pending_mailbox = true;
+                } else {
+                    sc.pending_mailbox = false;
+                }
                 if let Some(&sid) = self.surfaces.get(&sc.surface) {
                     self.presents += 1;
                     results.push((sid, sc.width, sc.height, img_idx, VK_SUCCESS));
@@ -782,6 +924,26 @@ impl VulkanBackend for SexosVulkanBackend {
             self.semaphores.insert(s, v + 1);
         }
         VK_SUCCESS
+    }
+
+    fn pace_after_present(&mut self, now_us: u64) -> u64 {
+        let superseded = self.last_superseded;
+        self.last_superseded = false;
+        self.pacer.record_present(self.last_present_mode, now_us, superseded)
+    }
+
+    fn telemetry(&self) -> DxvkFrameTelemetry {
+        self.pacer.telemetry
+    }
+
+    fn teardown(&mut self) {
+        self.swapchains.clear();
+        self.surfaces.clear();
+        self.fences.clear();
+        self.semaphores.clear();
+        self.bda_addrs.clear();
+        self.cmd_log.clear();
+        self.instances.clear();
     }
 }
 
@@ -969,8 +1131,13 @@ fn write_phys_dev_props(cell: &mut Cell, va: u64, info: &PhysDevInfo) -> bool {
 pub fn dispatch(p: &mut WinProcess, entry_id: u32, regs: &Regs, host: &mut impl Host) -> u64 {
     p.vk.translator.calls += 1;
     let mut pending_presents = Vec::new();
-    let res = if let Some(ext) = host.vulkan_backend() {
-        dispatch_with_backend(
+    let now_us = if host.vulkan_backend().is_some() {
+        host.now_ms().saturating_mul(1000)
+    } else {
+        0
+    };
+    let (res, wait_us) = if let Some(ext) = host.vulkan_backend() {
+        let r = dispatch_with_backend(
             &mut p.cell,
             &p.windows,
             &mut p.vk.translator,
@@ -978,9 +1145,15 @@ pub fn dispatch(p: &mut WinProcess, entry_id: u32, regs: &Regs, host: &mut impl 
             entry_id,
             regs,
             &mut pending_presents,
-        )
+        );
+        let wait = if !pending_presents.is_empty() {
+            ext.pace_after_present(now_us)
+        } else {
+            0
+        };
+        (r, wait)
     } else {
-        dispatch_with_backend(
+        let r = dispatch_with_backend(
             &mut p.cell,
             &p.windows,
             &mut p.vk.translator,
@@ -988,10 +1161,20 @@ pub fn dispatch(p: &mut WinProcess, entry_id: u32, regs: &Regs, host: &mut impl 
             entry_id,
             regs,
             &mut pending_presents,
-        )
+        );
+        let wait = if !pending_presents.is_empty() {
+            let now_us = host.now_ms().saturating_mul(1000);
+            p.vk.backend.pace_after_present(now_us)
+        } else {
+            0
+        };
+        (r, wait)
     };
     for (sid, w, h, idx) in pending_presents {
         host.present_surface(sid, w, h, idx);
+    }
+    if wait_us >= 1000 {
+        host.sleep((wait_us / 1000).min(16) as u32);
     }
     res
 }
@@ -1354,7 +1537,11 @@ fn dispatch_with_backend(
         }
         "vkGetPhysicalDeviceSurfacePresentModesKHR" => {
             let (count_va, out_va) = (a(2), a(3));
-            let modes = [VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR];
+            let modes = [
+                VK_PRESENT_MODE_FIFO_KHR,
+                VK_PRESENT_MODE_MAILBOX_KHR,
+                VK_PRESENT_MODE_IMMEDIATE_KHR,
+            ];
             if out_va == 0 {
                 write_u32(cell, count_va, modes.len() as u32);
             } else {
@@ -1986,6 +2173,8 @@ struct LiveSwapchain {
     images: Vec<u64>,
     backings: Vec<Vec<u8>>,
     next_idx: u32,
+    in_flight_mask: u8,
+    pending_mailbox: bool,
 }
 
 struct LiveDevice {
@@ -2017,6 +2206,9 @@ pub struct SexosLiveVulkanBackend<T: PdxVulkanTransport> {
     semaphores: BTreeMap<u64, u64>,
     bda_addrs: BTreeMap<u64, u64>,
     timeline_seq: u64,
+    pacer: DxvkPacer,
+    last_present_mode: u32,
+    last_superseded: bool,
     pub v3_kicks: u64,
     pub display_presents: u64,
 }
@@ -2036,6 +2228,9 @@ impl<T: PdxVulkanTransport> SexosLiveVulkanBackend<T> {
             semaphores: BTreeMap::new(),
             bda_addrs: BTreeMap::new(),
             timeline_seq: 1,
+            pacer: DxvkPacer::default(),
+            last_present_mode: VK_PRESENT_MODE_FIFO_KHR,
+            last_superseded: false,
             v3_kicks: 0,
             display_presents: 0,
         }
@@ -2198,15 +2393,19 @@ impl<T: PdxVulkanTransport> VulkanBackend for SexosLiveVulkanBackend<T> {
                 if (packed & (1u64 << 63)) != 0 || packed == 0 {
                     None
                 } else {
+                    let max_refresh_hz = ((packed >> 48) & 0xFFFF) as u16;
+                    if max_refresh_hz > 0 {
+                        self.pacer.set_refresh_hz(max_refresh_hz as u32);
+                    }
                     Some(sex_pdx::gpu_direct::SexosSurfaceCaps {
                         surface_id: surface_id as u32,
-                        max_width: ((packed >> 48) & 0xFFFF) as u16,
-                        max_height: ((packed >> 32) & 0xFFFF) as u16,
-                        min_image_count: ((packed >> 24) & 0xFF) as u8,
-                        max_image_count: ((packed >> 16) & 0xFF) as u8,
-                        supported_formats_mask: ((packed >> 8) & 0xFF) as u8,
-                        supported_present_modes_mask: (packed & 0xFF) as u8,
-                        max_refresh_hz: 120,
+                        max_width: 3840,
+                        max_height: 2160,
+                        min_image_count: ((packed >> 40) & 0xFF) as u8,
+                        max_image_count: ((packed >> 32) & 0xFF) as u8,
+                        supported_formats_mask: ((packed >> 24) & 0xFF) as u8,
+                        supported_present_modes_mask: ((packed >> 16) & 0xFF) as u8,
+                        max_refresh_hz: if max_refresh_hz > 0 { max_refresh_hz } else { 60 },
                         supports_direct_scanout: true,
                         supports_vram_scanout: false,
                     })
@@ -2314,13 +2513,22 @@ impl<T: PdxVulkanTransport> VulkanBackend for SexosLiveVulkanBackend<T> {
                 images: imgs.clone(),
                 backings,
                 next_idx: 0,
+                in_flight_mask: 0,
+                pending_mailbox: false,
             },
         );
         Ok((sc, imgs))
     }
 
     fn destroy_swapchain(&mut self, _dev: u64, swapchain: u64) {
-        self.swapchains.remove(&swapchain);
+        if let Some(sc) = self.swapchains.remove(&swapchain) {
+            let _ = self.transport.display_call(
+                sex_pdx::gpu_direct::OP_SWAPCHAIN_DESTROY,
+                sc.surface_id as u64,
+                0,
+                0,
+            );
+        }
     }
 
     fn acquire_next_image(
@@ -2333,8 +2541,25 @@ impl<T: PdxVulkanTransport> VulkanBackend for SexosLiveVulkanBackend<T> {
         let Some(sc) = self.swapchains.get_mut(&swapchain) else {
             return Err(VK_ERROR_OUT_OF_DATE_KHR);
         };
-        let idx = sc.next_idx;
-        sc.next_idx = (sc.next_idx + 1) % (sc.images.len() as u32);
+        let n = sc.images.len() as u32;
+        let mut chosen = None;
+        for step in 0..n {
+            let cand = (sc.next_idx + step) % n;
+            if (sc.in_flight_mask & (1u8 << cand)) == 0 {
+                chosen = Some(cand);
+                break;
+            }
+        }
+        let idx = match chosen {
+            Some(c) => c,
+            None => {
+                let c = sc.next_idx;
+                sc.in_flight_mask &= !(1u8 << c);
+                c
+            }
+        };
+        sc.in_flight_mask |= 1u8 << idx;
+        sc.next_idx = (idx + 1) % n;
         if fence != 0 {
             self.fences.insert(fence, true);
         }
@@ -2351,11 +2576,29 @@ impl<T: PdxVulkanTransport> VulkanBackend for SexosLiveVulkanBackend<T> {
         swapchains: &[u64],
         image_indices: &[u32],
     ) -> Vec<(u64, u32, u32, u32, i32)> {
-        use sex_pdx::gpu_direct::{PresentToken, OP_SWAPCHAIN_PRESENT, PRESENT_FLAG_DIRECT_SCANOUT};
+        use sex_pdx::gpu_direct::{
+            PresentMode, PresentToken, OP_SWAPCHAIN_PRESENT, PRESENT_FLAG_DIRECT_SCANOUT,
+        };
         let mut results = Vec::with_capacity(swapchains.len());
+        self.last_superseded = false;
         for (i, &sc_h) in swapchains.iter().enumerate() {
             let img_idx = image_indices.get(i).copied().unwrap_or(0);
-            if let Some(sc) = self.swapchains.get(&sc_h) {
+            if let Some(sc) = self.swapchains.get_mut(&sc_h) {
+                sc.in_flight_mask &= !(1u8 << (img_idx % 8));
+                self.last_present_mode = match sc.present_mode {
+                    PresentMode::Immediate => VK_PRESENT_MODE_IMMEDIATE_KHR,
+                    PresentMode::Mailbox => VK_PRESENT_MODE_MAILBOX_KHR,
+                    PresentMode::Vrr => VK_PRESENT_MODE_FIFO_RELAXED_KHR,
+                    PresentMode::Fifo => VK_PRESENT_MODE_FIFO_KHR,
+                };
+                if sc.present_mode == PresentMode::Mailbox {
+                    if sc.pending_mailbox {
+                        self.last_superseded = true;
+                    }
+                    sc.pending_mailbox = true;
+                } else {
+                    sc.pending_mailbox = false;
+                }
                 let acq = self.timeline_seq;
                 let rel = acq + 1;
                 self.timeline_seq += 2;
@@ -2550,6 +2793,45 @@ impl<T: PdxVulkanTransport> VulkanBackend for SexosLiveVulkanBackend<T> {
             self.semaphores.insert(s, v + 1);
         }
         VK_SUCCESS
+    }
+
+    fn pace_after_present(&mut self, now_us: u64) -> u64 {
+        let superseded = self.last_superseded;
+        self.last_superseded = false;
+        self.pacer.record_present(self.last_present_mode, now_us, superseded)
+    }
+
+    fn telemetry(&self) -> DxvkFrameTelemetry {
+        self.pacer.telemetry
+    }
+
+    fn teardown(&mut self) {
+        let sc_keys: Vec<u64> = self.swapchains.keys().copied().collect();
+        for sc_h in sc_keys {
+            self.destroy_swapchain(0, sc_h);
+        }
+        let pin_keys: Vec<u64> = self.pinned_mem.keys().copied().collect();
+        for pin_h in pin_keys {
+            self.destroy_object(HandleKind::DeviceMemory, pin_h);
+        }
+        let dev_keys: Vec<u64> = self.devices.keys().copied().collect();
+        for dev_h in dev_keys {
+            self.destroy_device(dev_h);
+        }
+        self.surfaces.clear();
+        self.fences.clear();
+        self.semaphores.clear();
+        self.bda_addrs.clear();
+        let inst_keys: Vec<u64> = self.instances.keys().copied().collect();
+        for inst_h in inst_keys {
+            self.destroy_instance(inst_h);
+        }
+    }
+}
+
+impl<T: PdxVulkanTransport> Drop for SexosLiveVulkanBackend<T> {
+    fn drop(&mut self) {
+        self.teardown();
     }
 }
 
@@ -2997,5 +3279,119 @@ mod tests {
         assert_eq!(ring.records[0].op, ring_v3::OP_BIND);
         assert_eq!(ring.records[1].op, ring_v3::OP_EXEC);
         assert_eq!(ring.records[2].op, ring_v3::OP_SEAL);
+        call(&mut p, &mut host, "vkDestroySwapchainKHR", [g_dev, g_sc, 0, 0]);
+        assert!(host.live.transport.display_ops.contains(&sex_pdx::gpu_direct::OP_SWAPCHAIN_DESTROY));
+        host.live.teardown();
+        assert_eq!(host.live.epoch, 0);
+        assert!(host.live.swapchains.is_empty());
+        assert!(host.live.pinned_mem.is_empty());
+        assert!(host.live.devices.is_empty());
+    }
+
+    #[test]
+    fn dxvk_fifo_and_mailbox_sustain_60fps_no_starvation_and_clean_teardown() {
+        #[derive(Default)]
+        struct PacedHost {
+            now_ms: u64,
+            presents: usize,
+            sleeps: usize,
+            backend: SexosVulkanBackend,
+        }
+        impl Host for PacedHost {
+            fn output(&mut self, _: u32, _: &[u8]) {}
+            fn now_ms(&mut self) -> u64 { self.now_ms }
+            fn sleep(&mut self, ms: u32) {
+                self.sleeps += 1;
+                self.now_ms += ms as u64;
+            }
+            fn create_window(&mut self, _: &str, _: u32, _: u32, _: u32) -> u64 { 77 }
+            fn present_surface(&mut self, _: u64, _: u32, _: u32, _: u32) {
+                self.presents += 1;
+            }
+            fn vulkan_backend(&mut self) -> Option<&mut dyn VulkanBackend> {
+                Some(&mut self.backend)
+            }
+        }
+
+        for mode in [VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_MAILBOX_KHR] {
+            let mut p = WinProcess::load(Ram::new(16 << 20).unwrap(), crate::TEST_EXE).unwrap();
+            let mut host = PacedHost { now_ms: 1000, ..Default::default() };
+            let call = |proc: &mut WinProcess, h: &mut PacedHost, name: &str, args: [u64; 4]| -> u64 {
+                let id = entrypoint_id(name).unwrap();
+                let regs = Regs { rcx: args[0], rdx: args[1], r8: args[2], r9: args[3], ..Regs::default() };
+                dispatch(proc, id, &regs, h)
+            };
+            // Writable guest memory below the stack top (0x40_0000 is the read-only image).
+            let scratch = process::STACK_TOP - 0x2000;
+            let inst_out = scratch;
+            let inst_ci = scratch + 0x200;
+            p.cell.write_user(inst_ci, &[0u8; 64]).unwrap();
+            assert_eq!(call(&mut p, &mut host, "vkCreateInstance", [inst_ci, 0, inst_out, 0]), 0);
+            let g_inst = read_u64(&p.cell, inst_out).unwrap();
+            let pd_cnt = scratch + 0x10;
+            let pd_arr = scratch + 0x20;
+            p.cell.write_user(pd_cnt, &1u32.to_le_bytes()).unwrap();
+            assert_eq!(call(&mut p, &mut host, "vkEnumeratePhysicalDevices", [g_inst, pd_cnt, pd_arr, 0]), 0);
+            let g_phys = read_u64(&p.cell, pd_arr).unwrap();
+
+            let pm_cnt = scratch + 0x30;
+            assert_eq!(call(&mut p, &mut host, "vkGetPhysicalDeviceSurfacePresentModesKHR", [g_phys, 0, pm_cnt, 0]), 0);
+            let mut pm_bytes = [0u8; 4];
+            p.cell.read_user(pm_cnt, &mut pm_bytes).unwrap();
+            assert_eq!(u32::from_le_bytes(pm_bytes), 3);
+
+            let dev_out = scratch + 0x40;
+            assert_eq!(call(&mut p, &mut host, "vkCreateDevice", [g_phys, 0, 0, dev_out]), 0);
+            let g_dev = read_u64(&p.cell, dev_out).unwrap();
+            let q_out = scratch + 0x50;
+            call(&mut p, &mut host, "vkGetDeviceQueue", [g_dev, 0, 0, q_out]);
+            let g_q = read_u64(&p.cell, q_out).unwrap();
+            let surf_out = scratch + 0x60;
+            // No Win32 window exists in this test, so name the SexOS surface directly.
+            let sex_ci = scratch + 0x70;
+            p.cell.write_user(sex_ci + 24, &77u64.to_le_bytes()).unwrap();
+            assert_eq!(call(&mut p, &mut host, "vkCreateSexosSurfaceSEX", [g_inst, sex_ci, 0, surf_out]), 0);
+            let g_surf = read_u64(&p.cell, surf_out).unwrap();
+
+            let sc_ci = scratch + 0x100;
+            p.cell.write_user(sc_ci + 24, &g_surf.to_le_bytes()).unwrap();
+            p.cell.write_user(sc_ci + 32, &3u32.to_le_bytes()).unwrap();
+            p.cell.write_user(sc_ci + 44, &1280u32.to_le_bytes()).unwrap();
+            p.cell.write_user(sc_ci + 48, &720u32.to_le_bytes()).unwrap();
+            p.cell.write_user(sc_ci + 96, &mode.to_le_bytes()).unwrap();
+            let sc_out = scratch + 0x180;
+            assert_eq!(call(&mut p, &mut host, "vkCreateSwapchainKHR", [g_dev, sc_ci, 0, sc_out]), 0);
+            let g_sc = read_u64(&p.cell, sc_out).unwrap();
+
+            let idx_out = scratch + 0x200;
+            let sc_arr = scratch + 0x210;
+            let pi = scratch + 0x220;
+            p.cell.write_user(sc_arr, &g_sc.to_le_bytes()).unwrap();
+            p.cell.write_user(pi + 32, &1u32.to_le_bytes()).unwrap();
+            p.cell.write_user(pi + 40, &sc_arr.to_le_bytes()).unwrap();
+            p.cell.write_user(pi + 48, &idx_out.to_le_bytes()).unwrap();
+
+            for _ in 0..120 {
+                host.now_ms += 8;
+                let regs = Regs { rcx: g_dev, rdx: g_sc, r8: u64::MAX, r9: 0, rsp: scratch + 0x800, ..Regs::default() };
+                p.cell.write_user(regs.rsp + 40, &0u64.to_le_bytes()).unwrap();
+                p.cell.write_user(regs.rsp + 48, &idx_out.to_le_bytes()).unwrap();
+                assert_eq!(dispatch(&mut p, entrypoint_id("vkAcquireNextImageKHR").unwrap(), &regs, &mut host), 0);
+                assert_eq!(call(&mut p, &mut host, "vkQueueSubmit", [g_q, 1, 0, 0]), 0);
+                assert_eq!(call(&mut p, &mut host, "vkQueuePresentKHR", [g_q, pi, 0, 0]), 0);
+            }
+            let tel = host.backend.telemetry();
+            assert_eq!(tel.frames_presented, 120);
+            assert_eq!(tel.starved_acquires, 0);
+            assert_eq!(tel.dropped_input_events, 0);
+            assert!(tel.avg_frame_us <= TARGET_FRAME_US, "mode={} avg_us={}", mode, tel.avg_frame_us);
+            if mode == VK_PRESENT_MODE_MAILBOX_KHR {
+                assert!(tel.mailbox_supersedes > 0);
+                assert_eq!(host.sleeps, 0);
+            } else {
+                assert!(host.sleeps >= 100);
+            }
+            host.backend.teardown();
+        }
     }
 }

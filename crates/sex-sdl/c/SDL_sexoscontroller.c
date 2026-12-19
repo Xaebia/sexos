@@ -4,6 +4,7 @@
 #include "SDL_internal.h"
 
 #include "SDL_events.h"
+#include "SDL_hints.h"
 #include "SDL_gamecontroller.h"
 #include "SDL_hidapi.h"
 #include "SDL_joystick.h"
@@ -56,8 +57,15 @@ void SDL_UnlockJoysticks(void)
 
 int SDL_JoystickInit(void)
 {
+    const char *dz = SDL_GetHint("SDL_SEXOS_STICK_DEADZONE");
     if (!g_joy_mutex) {
         g_joy_mutex = SDL_CreateMutex();
+    }
+    if (dz && *dz) {
+        int val = SDL_atoi(dz);
+        if (val >= 0 && val <= 32767) {
+            sex_sdl_pad_set_deadzone((int16_t)val, 1024, 1);
+        }
     }
     g_joy_init = SDL_TRUE;
     g_joy_quitting = SDL_FALSE;
@@ -312,20 +320,22 @@ int SDL_JoystickRumble(SDL_Joystick *joystick, Uint16 low, Uint16 high, Uint32 d
 }
 int SDL_JoystickRumbleTriggers(SDL_Joystick *joystick, Uint16 l, Uint16 r, Uint32 duration_ms)
 {
-    (void)joystick; (void)l; (void)r; (void)duration_ms;
-    return -1;
+    (void)duration_ms;
+    return joystick ? sex_sdl_pad_rumble_triggers(joystick->instance_id, l, r) : -1;
 }
 SDL_bool SDL_JoystickHasLED(SDL_Joystick *joystick) { return joystick ? SDL_TRUE : SDL_FALSE; }
 SDL_bool SDL_JoystickHasRumble(SDL_Joystick *joystick) { return joystick ? SDL_TRUE : SDL_FALSE; }
-SDL_bool SDL_JoystickHasRumbleTriggers(SDL_Joystick *joystick) { (void)joystick; return SDL_FALSE; }
+SDL_bool SDL_JoystickHasRumbleTriggers(SDL_Joystick *joystick) { return joystick ? SDL_TRUE : SDL_FALSE; }
 int SDL_JoystickSetLED(SDL_Joystick *joystick, Uint8 r, Uint8 g, Uint8 b)
 {
     return joystick ? sex_sdl_pad_set_led(joystick->instance_id, r, g, b) : -1;
 }
 int SDL_JoystickSendEffect(SDL_Joystick *joystick, const void *data, int size)
 {
-    (void)joystick; (void)data; (void)size;
-    return -1;
+    if (!joystick || !data || size <= 0) {
+        return -1;
+    }
+    return sex_sdl_hid_write(joystick->instance_id, (const uint8_t *)data, (size_t)size) >= 0 ? 0 : -1;
 }
 SDL_JoystickPowerLevel SDL_JoystickCurrentPowerLevel(SDL_Joystick *joystick)
 {
@@ -469,9 +479,22 @@ int SDL_GameControllerAddMappingsFromRW(SDL_RWops *rw, int freerw)
 
 int SDL_GameControllerNumMappings(void) { return sex_sdl_pad_num_mappings(); }
 char *SDL_GameControllerMappingForIndex(int mapping_index) { (void)mapping_index; return NULL; }
-char *SDL_GameControllerMappingForGUID(SDL_JoystickGUID guid) { (void)guid; return NULL; }
-char *SDL_GameControllerMapping(SDL_GameController *gc) { (void)gc; return NULL; }
-char *SDL_GameControllerMappingForDeviceIndex(int idx) { (void)idx; return NULL; }
+char *SDL_GameControllerMappingForGUID(SDL_JoystickGUID guid)
+{
+    char buf[512];
+    if (sex_sdl_pad_mapping_for_guid(guid.data, buf, sizeof(buf)) < 0) {
+        return NULL;
+    }
+    return SDL_strdup(buf);
+}
+char *SDL_GameControllerMapping(SDL_GameController *gc)
+{
+    return gc ? SDL_GameControllerMappingForGUID(SDL_JoystickGetGUID(gc->joystick)) : NULL;
+}
+char *SDL_GameControllerMappingForDeviceIndex(int idx)
+{
+    return SDL_GameControllerMappingForGUID(SDL_JoystickGetDeviceGUID(idx));
+}
 
 SDL_bool SDL_IsGameController(int joystick_index)
 {

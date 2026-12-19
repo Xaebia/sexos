@@ -15,6 +15,178 @@ pub const VK_SUCCESS: i32 = 0;
 pub const VK_ERROR_INITIALIZATION_FAILED: i32 = -3;
 pub const VK_ERROR_EXTENSION_NOT_PRESENT: i32 = -7;
 
+pub const TARGET_60FPS_US: u64 = 16_667;
+
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PresentMode {
+    Immediate = 0,
+    Mailbox = 1,
+    #[default]
+    Fifo = 2,
+    Vrr = 3,
+}
+
+impl PresentMode {
+    pub const fn from_vk(mode: i32) -> Self {
+        match mode {
+            0 => Self::Immediate,
+            1 => Self::Mailbox,
+            3 => Self::Vrr,
+            _ => Self::Fifo,
+        }
+    }
+}
+
+/// Zero-alloc swapchain frame-pacing telemetry shared by SDL2 WSI and DXVK/winevulkan.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameTelemetry {
+    pub frames_presented: u64,
+    pub on_budget_frames: u64,
+    pub fifo_presents: u64,
+    pub mailbox_presents: u64,
+    pub mailbox_supersedes: u64,
+    pub starved_acquires: u64,
+    pub dropped_input_events: u64,
+    pub last_frame_us: u64,
+    pub avg_frame_us: u64,
+    pub max_frame_us: u64,
+}
+
+impl FrameTelemetry {
+    pub const fn zero() -> Self {
+        Self {
+            frames_presented: 0,
+            on_budget_frames: 0,
+            fifo_presents: 0,
+            mailbox_presents: 0,
+            mailbox_supersedes: 0,
+            starved_acquires: 0,
+            dropped_input_events: 0,
+            last_frame_us: 0,
+            avg_frame_us: 0,
+            max_frame_us: 0,
+        }
+    }
+}
+
+/// Deterministic `FIFO` vs `MAILBOX` swapchain frame pacer targeting 60 fps (`<= 16.67 ms`).
+#[derive(Clone, Copy, Debug)]
+pub struct FramePacer {
+    pub present_mode: PresentMode,
+    pub target_frame_us: u64,
+    pub last_present_us: u64,
+    pub next_deadline_us: u64,
+    pub total_frame_us: u64,
+    pub pending_unconsumed: bool,
+    pub telemetry: FrameTelemetry,
+}
+
+impl Default for FramePacer {
+    fn default() -> Self {
+        Self::new(PresentMode::Fifo)
+    }
+}
+
+impl FramePacer {
+    pub const fn new(present_mode: PresentMode) -> Self {
+        Self {
+            present_mode,
+            target_frame_us: TARGET_60FPS_US,
+            last_present_us: 0,
+            next_deadline_us: 0,
+            total_frame_us: 0,
+            pending_unconsumed: false,
+            telemetry: FrameTelemetry::zero(),
+        }
+    }
+
+    pub fn set_present_mode(&mut self, mode: PresentMode) {
+        self.present_mode = mode;
+    }
+
+    pub fn set_refresh_hz(&mut self, hz: u32) {
+        if hz > 0 {
+            self.target_frame_us = (1_000_000 / hz.clamp(1, 360)) as u64;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        let mode = self.present_mode;
+        *self = Self::new(mode);
+    }
+
+    pub fn mark_scanout_consumed(&mut self) {
+        self.pending_unconsumed = false;
+    }
+
+    pub fn note_starved_acquire(&mut self) {
+        self.telemetry.starved_acquires = self.telemetry.starved_acquires.saturating_add(1);
+    }
+
+    pub fn note_dropped_input(&mut self) {
+        self.telemetry.dropped_input_events = self.telemetry.dropped_input_events.saturating_add(1);
+    }
+
+    /// Compute the wait interval (in microseconds) required before presenting at `now_us`,
+    /// and record frame telemetry. Under `FIFO`, returns remaining time to the next
+    /// 60 Hz (`16_667 us`) vblank deadline; under `MAILBOX` / `IMMEDIATE`, returns `0`
+    /// and records any superseded unconsumed frame without stalling the producer.
+    pub fn record_present(&mut self, now_us: u64) -> u64 {
+        let mut wait_us = 0u64;
+        if self.telemetry.frames_presented > 0 {
+            let effective_now = match self.present_mode {
+                PresentMode::Fifo => {
+                    if now_us < self.next_deadline_us {
+                        wait_us = self.next_deadline_us - now_us;
+                    }
+                    now_us.max(self.next_deadline_us)
+                }
+                PresentMode::Mailbox | PresentMode::Immediate | PresentMode::Vrr => now_us,
+            };
+            let delta = effective_now.saturating_sub(self.last_present_us);
+            self.telemetry.last_frame_us = delta;
+            self.total_frame_us = self.total_frame_us.saturating_add(delta);
+            let n = self.telemetry.frames_presented;
+            self.telemetry.avg_frame_us = self.total_frame_us / n;
+            if delta > self.telemetry.max_frame_us {
+                self.telemetry.max_frame_us = delta;
+            }
+            if delta <= self.target_frame_us {
+                self.telemetry.on_budget_frames =
+                    self.telemetry.on_budget_frames.saturating_add(1);
+            }
+            self.last_present_us = effective_now;
+            self.next_deadline_us = effective_now.saturating_add(self.target_frame_us);
+        } else {
+            self.last_present_us = now_us;
+            self.next_deadline_us = now_us.saturating_add(self.target_frame_us);
+        }
+
+        self.telemetry.frames_presented = self.telemetry.frames_presented.saturating_add(1);
+        match self.present_mode {
+            PresentMode::Fifo => {
+                self.telemetry.fifo_presents = self.telemetry.fifo_presents.saturating_add(1);
+                self.pending_unconsumed = false;
+            }
+            PresentMode::Mailbox => {
+                self.telemetry.mailbox_presents =
+                    self.telemetry.mailbox_presents.saturating_add(1);
+                if self.pending_unconsumed {
+                    self.telemetry.mailbox_supersedes =
+                        self.telemetry.mailbox_supersedes.saturating_add(1);
+                }
+                self.pending_unconsumed = true;
+            }
+            PresentMode::Immediate | PresentMode::Vrr => {
+                self.pending_unconsumed = false;
+            }
+        }
+        wait_us
+    }
+}
+
 pub type VkInstance = *mut c_void;
 pub type VkSurfaceKHR = u64;
 pub type PfnVkVoidFunction = Option<unsafe extern "C" fn()>;
@@ -44,6 +216,7 @@ pub struct VulkanLoaderState {
     pub surfaces_created: u64,
     pub last_surface_id: u64,
     pub drawable_size: (i32, i32),
+    pub pacer: FramePacer,
 }
 
 static VULKAN_STATE: Mutex<VulkanLoaderState> = Mutex::new(VulkanLoaderState {
@@ -53,6 +226,7 @@ static VULKAN_STATE: Mutex<VulkanLoaderState> = Mutex::new(VulkanLoaderState {
     surfaces_created: 0,
     last_surface_id: 0,
     drawable_size: (640, 400),
+    pacer: FramePacer::new(PresentMode::Fifo),
 });
 
 pub fn required_instance_extensions() -> [&'static str; 2] {
@@ -100,6 +274,9 @@ impl VulkanLoaderState {
         if self.loaded_count == 0 {
             self.loader_path = None;
             self.get_instance_proc_addr = None;
+            self.surfaces_created = 0;
+            self.last_surface_id = 0;
+            self.pacer.reset();
         }
     }
 
@@ -196,6 +373,51 @@ pub extern "C" fn sex_sdl_vulkan_get_proc_addr() -> *mut c_void {
             }
         })
         .unwrap_or(0) as *mut c_void
+}
+
+pub fn record_window_present(now_us: u64) -> u64 {
+    VULKAN_STATE
+        .lock()
+        .map(|mut st| st.pacer.record_present(now_us))
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn sex_sdl_vulkan_set_present_mode(mode: i32) {
+    if let Ok(mut st) = VULKAN_STATE.lock() {
+        st.pacer.set_present_mode(PresentMode::from_vk(mode));
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sex_sdl_vulkan_set_refresh_hz(hz: u32) {
+    if let Ok(mut st) = VULKAN_STATE.lock() {
+        st.pacer.set_refresh_hz(hz);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sex_sdl_vulkan_pace_present(now_us: u64) -> u64 {
+    record_window_present(now_us)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sex_sdl_vulkan_get_telemetry(out: *mut FrameTelemetry) -> i32 {
+    if out.is_null() {
+        return -1;
+    }
+    let Ok(st) = VULKAN_STATE.lock() else {
+        return -1;
+    };
+    *out = st.pacer.telemetry;
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn sex_sdl_vulkan_reset_telemetry() {
+    if let Ok(mut st) = VULKAN_STATE.lock() {
+        st.pacer.reset();
+    }
 }
 
 #[no_mangle]
@@ -298,5 +520,42 @@ mod tests {
         assert_eq!(seen.s_type, VK_STRUCTURE_TYPE_SEXOS_SURFACE_CREATE_INFO_SEX);
         assert_eq!(seen.surface_id, 42);
         assert!(unsafe { st.create_surface(fake_instance, 0) }.is_err());
+    }
+
+    #[test]
+    fn fifo_and_mailbox_pacer_sustains_60fps_without_starvation_and_resets_cleanly() {
+        // FIFO: workload renders in 8 ms; pacer enforces ~16.667 ms cadence (60 fps).
+        let mut fifo = FramePacer::new(PresentMode::Fifo);
+        let mut now_us = 1_000_000u64;
+        for _ in 0..120 {
+            let wait = fifo.record_present(now_us);
+            now_us = now_us.saturating_add(wait).saturating_add(8_000);
+        }
+        assert_eq!(fifo.telemetry.frames_presented, 120);
+        assert_eq!(fifo.telemetry.fifo_presents, 120);
+        assert_eq!(fifo.telemetry.starved_acquires, 0);
+        assert_eq!(fifo.telemetry.dropped_input_events, 0);
+        assert!(fifo.telemetry.avg_frame_us <= TARGET_60FPS_US);
+        assert_eq!(fifo.telemetry.on_budget_frames, 119);
+
+        // MAILBOX: fast producer never stalls (`wait == 0`), supersedes unconsumed frames.
+        let mut mailbox = FramePacer::new(PresentMode::Mailbox);
+        let mut mb_us = 2_000_000u64;
+        for frame in 0..120u64 {
+            let wait = mailbox.record_present(mb_us);
+            assert_eq!(wait, 0);
+            if frame % 2 == 1 {
+                mailbox.mark_scanout_consumed();
+            }
+            mb_us += 8_000;
+        }
+        assert_eq!(mailbox.telemetry.frames_presented, 120);
+        assert_eq!(mailbox.telemetry.mailbox_presents, 120);
+        assert!(mailbox.telemetry.mailbox_supersedes > 0);
+        assert!(mailbox.telemetry.avg_frame_us <= TARGET_60FPS_US);
+
+        mailbox.reset();
+        assert_eq!(mailbox.telemetry, FrameTelemetry::zero());
+        assert_eq!(mailbox.present_mode, PresentMode::Mailbox);
     }
 }

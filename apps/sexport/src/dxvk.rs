@@ -25,21 +25,26 @@ pub const DXVK_DLLS: &[&str] = &["dxgi.dll", "d3d9.dll", "d3d10core.dll", "d3d11
 pub const VKD3D_DLLS: &[&str] = &["d3d12.dll", "d3d12core.dll"];
 pub const VULKAN_BRIDGE_DLLS: &[&str] = &["vulkan-1.dll", "winevulkan.dll"];
 
+// SexOS statically links Mesa NVK (`ports/mesa` ships `libvulkan_sexos.a`, not a `.so`);
+// `SDL_Vulkan_LoadLibrary` and Crossdress `winevulkan.dll` resolve Vulkan in-process.
 pub const SEXOS_NVK_ICD_JSON: &str = concat!(
     "{\n",
     "  \"file_format_version\": \"1.0.0\",\n",
     "  \"ICD\": {\n",
-    "    \"library_path\": \"/system/lib/libvulkan_sexos.so\",\n",
+    "    \"library_path\": \"libvulkan_sexos.a\",\n",
     "    \"api_version\": \"1.3.290\"\n",
     "  }\n",
     "}\n",
 );
 
+// Valid DXVK `dxvk.conf` options (`dxvk.presentMode` is not a DXVK option; present mode
+// is negotiated by the swapchain and `dxgi.syncInterval`: `0` disables forced VSync wait,
+// `1` forces FIFO, `-1` leaves sync interval application-controlled).
 pub const DEFAULT_DXVK_CONF: &str = concat!(
     "# SexOS Sexport default DXVK profile\n",
     "dxgi.enableHDR = Auto\n",
     "dxgi.tearFree = Auto\n",
-    "dxgi.syncInterval = -1\n",
+    "dxgi.syncInterval = 0\n",
     "dxvk.enableAsync = True\n",
     "dxvk.numCompilerThreads = 0\n",
     "d3d9.shaderModel = 3\n",
@@ -339,9 +344,12 @@ mod tests {
         assert!(spec.staged_dlls.iter().any(|n| n == "winevulkan.dll"));
 
         let icd = disk::read_all(&mut d, ICD_JSON_PATH, 4096).unwrap();
-        assert!(core::str::from_utf8(&icd).unwrap().contains("libvulkan_sexos.so"));
+        assert!(core::str::from_utf8(&icd).unwrap().contains("libvulkan_sexos.a"));
         let conf = disk::read_all(&mut d, DXVK_CONF_PATH, 4096).unwrap();
-        assert!(core::str::from_utf8(&conf).unwrap().contains("dxvk.enableAsync = True"));
+        let conf_str = core::str::from_utf8(&conf).unwrap();
+        assert!(conf_str.contains("dxvk.enableAsync = True"));
+        assert!(conf_str.contains("dxgi.syncInterval = 0"));
+        assert!(!conf_str.contains("dxvk.presentMode"));
         assert!(d
             .size("/data/sexport/games/elden-dx11/prefix/drive_c/windows/system32/d3d11.dll")
             .is_some());
