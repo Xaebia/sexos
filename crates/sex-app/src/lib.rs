@@ -1017,6 +1017,58 @@ pub mod a11y {
         if !on() || bytes.len() > wire::MAX_UPDATE { return false; }
         wire::pieces(bytes).all(|[a, b, c]| send(a, b, c))
     }
+
+    /// Minimal accessibility node descriptor for non-Weft apps (e.g. Kaleidoscope Web DOM).
+    #[derive(Clone, Debug)]
+    pub struct WireNode<'a> {
+        pub id: u64,
+        pub role: u8,
+        pub label: &'a str,
+        pub value: &'a str,
+        pub description: &'a str,
+        pub disabled: bool,
+        pub hidden: bool,
+        pub children: &'a [u64],
+    }
+
+    /// Encodes a tree update in `WA11` v1 wire format (`sex_pdx::a11y::scan` compatible).
+    pub fn encode_update(
+        full: bool,
+        root: Option<u64>,
+        focus: u64,
+        nodes: &[WireNode<'_>],
+    ) -> alloc::vec::Vec<u8> {
+        let mut out = alloc::vec::Vec::with_capacity(32 + nodes.len() * 48);
+        out.extend_from_slice(wire::MAGIC);
+        out.push(wire::VERSION);
+        out.push(full as u8);
+        if full {
+            out.extend_from_slice(&root.unwrap_or(1).to_le_bytes());
+        }
+        out.extend_from_slice(&focus.to_le_bytes());
+        out.extend_from_slice(&(nodes.len() as u32).to_le_bytes());
+        let put_str = |buf: &mut alloc::vec::Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        for n in nodes {
+            out.extend_from_slice(&n.id.to_le_bytes());
+            out.push(n.role);
+            let flags = (n.disabled as u32) | ((n.hidden as u32) << 1);
+            out.extend_from_slice(&flags.to_le_bytes());
+            put_str(&mut out, n.label);
+            put_str(&mut out, n.value);
+            put_str(&mut out, n.description);
+            put_str(&mut out, "");
+            put_str(&mut out, "");
+            out.extend_from_slice(&[0u8; 16]); // position, set_size, level, actions
+            out.extend_from_slice(&(n.children.len() as u32).to_le_bytes());
+            for &c in n.children {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        out
+    }
     fn send(a: u64, b: u64, c: u64) -> bool {
         for _ in 0..1000 {
             match sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, wire::OP_A11Y, a, b, c) {

@@ -382,6 +382,10 @@ name = "sex-config"
 version = "0.1.0"
 
 [[package]]
+name = "sex-display-mst"
+version = "0.1.0"
+
+[[package]]
 name = "sex-fingerprint"
 version = "0.1.0"
 
@@ -389,6 +393,7 @@ version = "0.1.0"
 name = "sex-gpu-intel"
 version = "0.1.0"
 dependencies = [
+ "sex-display-mst",
  "sex-kms",
 ]
 
