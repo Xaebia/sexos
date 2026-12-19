@@ -14,7 +14,9 @@
 //! check: `[crossdress.vk.start]`, `[crossdress.vk.nvk]`, `[crossdress.vk.loaded]`,
 //! `[crossdress.vk.out] <the program's own lines>`, `[crossdress.vk.stop] reason=..
 //! code=.. vk_calls=.. refused=.. lent=.. frames=..`; on failure
-//! `[crossdress.vk.refused]` or `[crossdress.vk.error]`.
+//! `[crossdress.vk.refused]` or `[crossdress.vk.error]`. Where a run is:
+//! `[crossdress.vk.stage]`, `[crossdress.vk.call]`/`[crossdress.vk.done]` for the first
+//! 96 Vulkan calls and every thousandth, and `[crossdress.vk.alive]` every 5 s.
 /// The six calls Mesa NVK's archive makes into the program (GPU service ring,
 /// yield, windows), shared with every Mesa program on SexOS.
 #[cfg(feature = "nvk")]
@@ -89,6 +91,28 @@ impl Vcpu for KernelVcpu {
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// Set when the window was closed: the Windows program stops at its next time slice.
 static CLOSED: AtomicU64 = AtomicU64::new(0);
+/// Where the run is, for the watch thread and the serial record: Vulkan calls begun
+/// and finished, the command of the last one, and the cell's time slices.
+static VK_BEGUN: AtomicU64 = AtomicU64::new(0);
+static VK_DONE: AtomicU64 = AtomicU64::new(0);
+static VK_LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+static SLICES: AtomicU64 = AtomicU64::new(0);
+static STAGE: AtomicU64 = AtomicU64::new(0);
+const STAGES: [&str; 7] = ["start", "load", "vm-create", "vm-lend", "vcpu", "running", "stopped"];
+/// The first calls are logged one by one, later ones every thousandth.
+const LOGGED_CALLS: u64 = 96;
+
+fn command_name(index: u64) -> &'static str {
+    match index {
+        sex_crossdress_vk::QUERY_COMMAND => "query-command",
+        sex_crossdress_vk::QUERY_VERSION => "query-version",
+        i => sex_crossdress_vk::tables::COMMANDS.get(i as usize).map_or("?", |c| c.name),
+    }
+}
+fn stage(i: u64) {
+    STAGE.store(i, Relaxed);
+    log(&format!("[crossdress.vk.stage] {}", STAGES[i as usize]));
+}
 
 /// A presented frame (B8G8R8A8 rows `stride` bytes apart) into this program's window.
 unsafe extern "C" fn present(user: *mut c_void, bgra: *const u32, w: u32, h: u32, stride: u32) -> bool {
@@ -192,11 +216,17 @@ impl Host for Program {
     }
     fn now_ms(&mut self) -> u64 { sex_std::sex_pdx::get_ticks().saturating_sub(self.t0) }
     fn sleep(&mut self, ms: u32) { let _ = sex_std::sex_pdx::sys_wait_self_ticks((ms as u64).clamp(1, 64)); }
-    fn keep_going(&mut self) -> bool { self.lend_error.is_none() && CLOSED.load(Relaxed) == 0 }
+    fn keep_going(&mut self) -> bool { SLICES.fetch_add(1, Relaxed); self.lend_error.is_none() && CLOSED.load(Relaxed) == 0 }
     fn callback(&mut self, n: u32, args: [u64; 4], cell: &mut Cell) -> u64 {
         if n != VULKAN_CALLBACK { return 0; }
+        let n = VK_BEGUN.fetch_add(1, Relaxed);
+        VK_LAST.store(args[0], Relaxed);
+        let loud = n < LOGGED_CALLS || n % 1000 == 0;
+        if loud { log(&format!("[crossdress.vk.call] n={n} {} slots={:#x}", command_name(args[0]), args[1])); }
         let r = self.bridge.call(&mut CellMem(cell), &mut self.nvk, args[0], args[1]);
         self.give(cell);
+        VK_DONE.fetch_add(1, Relaxed);
+        if loud { log(&format!("[crossdress.vk.done] n={n} result={r:#x} lent={}", self.given.len())); }
         r
     }
 }
@@ -227,6 +257,7 @@ fn stop_line(stop: &Stop) -> (&'static str, u64) {
 }
 
 fn run(exe: &[u8], cell_mib: usize, window: *mut Window) -> Result<bool, String> {
+    stage(1);
     let ram = Ram::new(cell_mib << 20).ok_or("no memory for the cell")?;
     let mut proc = WinProcess::load(ram, exe).map_err(|_| "not a 64-bit Windows program this cell can load")?;
     log(&format!("[crossdress.vk.loaded] base={:#x} entry={:#x} imports={} cell_mib={cell_mib}", proc.base, proc.entry, proc.imports.len()));
@@ -235,19 +266,25 @@ fn run(exe: &[u8], cell_mib: usize, window: *mut Window) -> Result<bool, String>
         Ok((false, reason)) => { log(&format!("[crossdress.vk.refused] status={} reason={reason}", vm::UNAVAILABLE)); return Err("this machine cannot run cells".into()); }
         Err(s) => return Err(format!("vm info status={s}")),
     }
+    stage(2);
     let machine = vm::create().map_err(|s| format!("vm create status={s}"))?;
     let mut p = Program { machine, bridge: Bridge::new(), nvk: Nvk { window, surfaces: 0 }, line: Vec::new(), given: Vec::new(), lend_error: None, t0: sex_std::sex_pdx::get_ticks() };
     let result = (|| {
+        stage(3);
         let pages = proc.cell.ram.len() / memory::PAGE;
         for (first, n) in memory::loans(pages, LOAN_PAGES) {
             lend_pages(machine, proc.cell.ram.host_address() + first * memory::PAGE, first * memory::PAGE, n, vm::READ | vm::WRITE | vm::EXEC).map_err(|s| format!("lend status={s}"))?;
         }
+        stage(4);
         let cpu = vm::vcpu_create(machine).map_err(|s| format!("vcpu status={s}"))?;
         vm::set_state(machine, cpu, &proc.initial_state()).map_err(|s| format!("set_regs status={s}"))?;
         let mut vcpu = KernelVcpu::new(machine, cpu);
+        log(&format!("[crossdress.vk.run] vm={machine} cpu={cpu} pages={pages}"));
+        stage(5);
         Ok::<Stop, String>(proc.run(&mut vcpu, &mut p))
     })();
     // The VM goes before the bridge: its loans of driver memory end with it.
+    STAGE.store(6, Relaxed);
     let destroyed = vm::destroy(machine);
     let stop = result?;
     if !p.line.is_empty() { p.finish_line(); }
@@ -274,6 +311,14 @@ fn main() {
     sex_std::name_window(b"Crossdress");
     log(&format!("[crossdress.vk.start] program={} nvk={}", path.as_deref().unwrap_or("built-in vk_triangle.exe"), cfg!(feature = "nvk") as u8));
     std::panic::set_hook(Box::new(|info| log(&format!("[crossdress.vk.error] panic {info}"))));
+    // A watch thread: a run that hangs still says where it is.
+    let _ = std::thread::Builder::new().name("crossdress-watch".into()).spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        let last = VK_LAST.load(Relaxed);
+        log(&format!("[crossdress.vk.alive] stage={} slices={} vk_begun={} vk_done={} last={} frames={}",
+            STAGES[STAGE.load(Relaxed) as usize], SLICES.load(Relaxed), VK_BEGUN.load(Relaxed), VK_DONE.load(Relaxed),
+            if last == u64::MAX { "none" } else { command_name(last) }, FRAMES.load(Relaxed)));
+    });
     if cfg!(not(feature = "nvk")) {
         log("[crossdress.vk.error] this build has no Vulkan driver (build with --features nvk)");
         println!("Crossdress: this build has no Vulkan driver linked in.");
