@@ -6,26 +6,46 @@ proof = "P3"
 [[step]]
 send = "run +net valentine"
 wait = 8
-expect = ['\[valentine\.ready\]']
 forbid = ['valentine\.fatal', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+# ready lines land in the hw boot log, not the run reply (x17 v522)
+send = "hw valentine.ready"
+wait = 6
+expect = ['\[valentine\.ready\]']
 
 [[step]]
 send = "run +net calendar"
 wait = 8
-expect = ['\[calendar\.ready\]']
 forbid = ['calendar\.fatal', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+# ready lines land in the hw boot log, not the run reply (x17 v522)
+send = "hw calendar.ready"
+wait = 6
+expect = ['\[calendar\.ready\]']
 
 [[step]]
 send = "run +net crush"
 wait = 8
-expect = ['\[crush\.ready\]']
 forbid = ['crush\.fatal', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+# ready lines land in the hw boot log, not the run reply (x17 v522)
+send = "hw crush.ready"
+wait = 6
+expect = ['\[crush\.ready\]']
 
 [[step]]
 send = "run aftercare"
 wait = 8
-expect = ['\[aftercare\.ready\].*rng=1']
 forbid = ['aftercare\.fatal', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+# ready lines land in the hw boot log, not the run reply (x17 v522)
+send = "hw aftercare.ready"
+wait = 6
+expect = ['\[aftercare\.ready\].*rng=1']
 
 [[step]]
 send = "crashes"
