@@ -28,6 +28,9 @@ use sex_theme::candy_ui::{
 };
 use sex_theme::Mode;
 
+use crate::a11y_settings::{
+    A11yConfig, A11yValidationError, ColorFilterMode, ScreenReaderVerbosity,
+};
 use crate::about::Facts as KernelFacts;
 use crate::facts;
 use crate::grants;
@@ -1281,6 +1284,19 @@ pub enum UiAction {
     ResetCloseOverrides,
     /// Clear one remembered per-app close override bit (`0..=30`).
     ResetCloseOverride(u8),
+    /// Multi-monitor topology refresh & arrangement (`Display` pane).
+    RefreshMonitors,
+    ArrangeSecondary(u8),
+    /// USB Fingerprint & FIDO2 Security Key actions (`Privacy` pane).
+    RefreshHardwareAuth,
+    EnrollFingerprint,
+    WinkFidoKey,
+    /// Step UI font scale percentage (`FONT_SCALE_PCT`) via `A11yConfig::step_font_scale`.
+    StepA11yFontScale(i16),
+    /// Apply `A11yConfig::high_contrast_preset()` atomically.
+    ApplyA11yHighContrastPreset,
+    /// Reset accessibility settings to `A11yConfig::standard()`.
+    ResetA11yDefaults,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1541,6 +1557,15 @@ pub struct GuiState {
     pub keychain: KeychainState,
     /// "Add your phone" (Wink) while its sheet is open.
     pub wink: Option<WinkSheet>,
+    pub monitor_count: u16,
+    pub monitor_vw: u16,
+    pub monitor_vh: u16,
+    pub monitor_mirror: bool,
+    pub fp_ready: bool,
+    pub fp_enrolled: u8,
+    pub fp_matched: u32,
+    pub fido_present: bool,
+    pub fido_wink: bool,
 }
 
 /// What the Wink sheet shows: the live code and how far the phone has got.
@@ -1594,6 +1619,15 @@ impl GuiState {
             account: AccountState::new(),
             keychain: KeychainState::new(),
             wink: None,
+            monitor_count: 1,
+            monitor_vw: 0,
+            monitor_vh: 0,
+            monitor_mirror: false,
+            fp_ready: false,
+            fp_enrolled: 0,
+            fp_matched: 0,
+            fido_present: false,
+            fido_wink: false,
         }
     }
 
@@ -1762,13 +1796,124 @@ impl GuiState {
     }
 
     pub fn palette(&self, values: &Config) -> CandyPalette {
-        let mode = Mode::from_setting(values.value(id::THEME));
+        let mode = if values.value(id::HIGH_CONTRAST) != 0 {
+            Mode::HighContrast
+        } else {
+            Mode::from_setting(values.value(id::THEME))
+        };
         noir_palette(mode, values.value(id::ACCENT))
     }
 
     pub fn scroll_by(&mut self, delta: i32) {
         self.scroll_y = (self.scroll_y + delta).clamp(0, 2400);
     }
+}
+
+const A11Y_CONFIG_IDS: crate::a11y_settings::A11yConfigIds = crate::a11y_settings::A11yConfigIds {
+    font_scale_pct: id::FONT_SCALE_PCT,
+    cursor_scale_pct: id::CURSOR_SCALE_PCT,
+    high_contrast: id::HIGH_CONTRAST,
+    reduce_transparency: id::REDUCE_TRANSPARENCY,
+    animations: id::ANIMATIONS,
+    colour_filter: id::COLOUR_FILTER,
+    screen_reader: id::SCREEN_READER,
+    reader_verbosity: id::READER_VERBOSITY,
+    sticky_keys: id::STICKY_KEYS,
+    sticky_timeout_ms: id::STICKY_TIMEOUT_MS,
+    slow_keys: id::SLOW_KEYS,
+    slow_delay_ms: id::SLOW_DELAY_MS,
+    bounce_keys: id::BOUNCE_KEYS,
+    bounce_ms: id::BOUNCE_MS,
+};
+
+/// Maps `sex_config` values into a validated [`A11yConfig`].
+pub fn a11y_config_from(values: &Config) -> A11yConfig {
+    let cfg = A11yConfig::from_config_ids(A11Y_CONFIG_IDS, |key| values.value(key));
+    let mut round_trip = A11yConfig::standard();
+    for (k, v) in cfg.to_kv_pairs() {
+        let _ = round_trip.apply_kv(k, &v);
+    }
+    round_trip.clamped()
+}
+
+/// Converts an [`A11yConfig`] into `(key_id, value)` pairs for batch persistence.
+pub fn a11y_config_pairs(cfg: &A11yConfig) -> [(u16, i32); 14] {
+    cfg.to_config_pairs(A11Y_CONFIG_IDS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_a11y_card(
+    buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut GuiState, m: &Model, pal: &CandyPalette,
+    x: i32, mut y: i32, cw: i32, top: i32, bot: i32,
+) -> i32 {
+    let start = y;
+    let cfg = a11y_config_from(&m.values);
+    draw_sans_bold(buf, w, h, g, x + 4, y, cw, 13, b"Accessibility Presets & Live Preview", pal.text);
+    y += 24;
+    let card_h = 112;
+    if y + card_h >= top - 40 && y <= bot + 40 {
+        draw_noir_card(buf, w, h, x, y, cw, card_h, 12, pal);
+        let body_px = cfg.scaled_px(14);
+        let valid_tag = match cfg.validate() {
+            Ok(()) => alloc::string::String::from("Validated"),
+            Err(errs) => match errs.first() {
+                Some(A11yValidationError::FontScaleOutOfRange(_)) => alloc::string::String::from("Font out of range"),
+                Some(A11yValidationError::CursorScaleOutOfRange(_)) => alloc::string::String::from("Cursor out of range"),
+                Some(A11yValidationError::StickyTimeoutOutOfRange(_)) => alloc::string::String::from("Sticky timeout out of range"),
+                Some(A11yValidationError::SlowKeysDelayOutOfRange(_)) => alloc::string::String::from("Slow delay out of range"),
+                Some(A11yValidationError::BounceKeysDebounceOutOfRange(_)) => alloc::string::String::from("Bounce window out of range"),
+                None => alloc::string::String::from("Clamped"),
+            },
+        };
+        let summary = alloc::format!(
+            "Body 14px -> {}px ({}%)  |  Cursor {}%  |  Whisper: {}  |  {}",
+            body_px,
+            cfg.font_scale_pct,
+            cfg.cursor_scale_pct,
+            cfg.screen_reader.label(),
+            valid_tag
+        );
+        draw_sans(buf, w, h, g, x + 16, y + 14, cw - 32, summary.as_bytes(), pal.text);
+
+        let filter_note = alloc::format!(
+            "Colour filter: {} ({})  |  High contrast: {}",
+            cfg.color_filter.label(),
+            if cfg.color_filter.is_active() { "active" } else { "off" },
+            if cfg.high_contrast { "ON" } else { "off" }
+        );
+        draw_sans_sm(buf, w, h, g, x + 16, y + 36, cw - 120, filter_note.as_bytes(), pal.text_dim);
+
+        // Live color filter preview swatches (R, G, B transformed via ColorFilterMode::apply_rgb).
+        for (idx, (sr, sg, sb)) in [(225u8, 29u8, 72u8), (16, 185, 129), (56, 189, 248)].iter().enumerate() {
+            let (r, gr, b) = cfg.color_filter.apply_rgb(*sr, *sg, *sb);
+            let rgb = ((r as u32) << 16) | ((gr as u32) << 8) | (b as u32);
+            fill_rounded_rect(buf, w, h, x + cw - 82 + idx as i32 * 22, y + 33, 16, 16, 4, rgb);
+        }
+
+        let by = y + 66;
+        let dec_act = UiAction::StepA11yFontScale(-10);
+        draw_candy_button(buf, w, h, x + 16, by, 44, 28, 7, ButtonStyle::Normal, gui.btn_state(dec_act), pal);
+        draw_sans_bold(buf, w, h, g, x + 28, by + 7, 28, 12, b"A-", pal.text);
+        gui.push_hit(x + 16, by, 44, 28, dec_act);
+
+        let inc_act = UiAction::StepA11yFontScale(10);
+        draw_candy_button(buf, w, h, x + 68, by, 44, 28, 7, ButtonStyle::Normal, gui.btn_state(inc_act), pal);
+        draw_sans_bold(buf, w, h, g, x + 78, by + 7, 28, 12, b"A+", pal.text);
+        gui.push_hit(x + 68, by, 44, 28, inc_act);
+
+        let hc_act = UiAction::ApplyA11yHighContrastPreset;
+        let hc_style = if cfg.high_contrast { ButtonStyle::Primary } else { ButtonStyle::Normal };
+        draw_candy_button(buf, w, h, x + 124, by, 164, 28, 7, hc_style, gui.btn_state(hc_act), pal);
+        draw_sans(buf, w, h, g, x + 136, by + 6, 140, b"High Contrast Preset", button_text_color(hc_style, pal));
+        gui.push_hit(x + 124, by, 164, 28, hc_act);
+
+        let std_act = UiAction::ResetA11yDefaults;
+        draw_candy_button(buf, w, h, x + 298, by, 136, 28, 7, ButtonStyle::Normal, gui.btn_state(std_act), pal);
+        draw_sans(buf, w, h, g, x + 310, by + 6, 112, b"Standard Defaults", pal.text);
+        gui.push_hit(x + 298, by, 136, 28, std_act);
+    }
+    y += card_h + 24;
+    y - start
 }
 
 /// Renders the remembered per-app Close-to-Tray / Quit overrides card under Apps & Notifications.
@@ -1991,6 +2136,10 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
         let mut used = panes::render_groups(buf, w, h, g, gui, m, &pal, cx, content_y, cw, groups, body_top, body_bottom);
         if gui.view == SidebarView::Apps {
             used += render_close_overrides_card(buf, w, h, g, gui, m, &pal, cx, content_y + used, cw, body_top, body_bottom);
+        } else if gui.view == SidebarView::Display {
+            used += render_monitors_card(buf, w, h, g, gui, &pal, cx, content_y + used, cw);
+        } else if gui.view == SidebarView::Accessibility {
+            used += render_a11y_card(buf, w, h, g, gui, m, &pal, cx, content_y + used, cw, body_top, body_bottom);
         }
         used
     } else {
@@ -2419,7 +2568,107 @@ fn render_privacy(
         }
     }
     y += perm_card_h + 12;
+
+    // Hardware Biometrics (Fingerprint) & FIDO2 CTAP2 Security Key card.
+    let auth_h = 128;
+    draw_noir_card(buf, w, h, x, y, cw, auth_h, 10, pal);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 120, 13, b"Hardware Biometrics & Security Keys", pal.text);
+    let ref_act = UiAction::RefreshHardwareAuth;
+    draw_candy_button(buf, w, h, x + cw - 86, y + 8, 72, 22, 6, ButtonStyle::Normal, gui.btn_state(ref_act), pal);
+    draw_sans_sm(buf, w, h, g, x + cw - 74, y + 12, 54, b"Refresh", pal.text);
+    gui.push_hit(x + cw - 86, y + 8, 72, 22, ref_act);
+
+    let fp_row_y = y + 40;
+    let mut fp_line = [0u8; 64];
+    let fp_len = {
+        let mut idx = 0usize;
+        let msg: &[u8] = if gui.fp_ready { b"Fingerprint sensor ready" } else { b"No USB fingerprint sensor" };
+        let n = msg.len().min(fp_line.len());
+        fp_line[..n].copy_from_slice(&msg[..n]);
+        idx += n;
+        if gui.fp_ready {
+            let suffix = b" (enrolled: ";
+            let k = suffix.len().min(fp_line.len() - idx);
+            fp_line[idx..idx + k].copy_from_slice(&suffix[..k]);
+            idx += k;
+            if idx < fp_line.len() {
+                fp_line[idx] = b'0' + (gui.fp_enrolled % 10);
+                idx += 1;
+            }
+            if idx < fp_line.len() {
+                fp_line[idx] = b')';
+                idx += 1;
+            }
+        }
+        idx
+    };
+    draw_sans(buf, w, h, g, x + 14, fp_row_y + 4, cw - 160, &fp_line[..fp_len], pal.text);
+    let enroll_act = UiAction::EnrollFingerprint;
+    draw_candy_button(
+        buf, w, h, x + cw - 134, fp_row_y, 120, 26, 6,
+        if gui.fp_ready { ButtonStyle::Active } else { ButtonStyle::Normal },
+        gui.btn_state(enroll_act), pal,
+    );
+    draw_sans_sm(buf, w, h, g, x + cw - 122, fp_row_y + 6, 100, b"Enroll Finger", pal.text);
+    gui.push_hit(x + cw - 134, fp_row_y, 120, 26, enroll_act);
+
+    let fido_row_y = y + 82;
+    let fido_msg: &[u8] = if gui.fido_present { b"FIDO2 CTAP2 security key attached" } else { b"No FIDO2 security key attached" };
+    draw_sans(buf, w, h, g, x + 14, fido_row_y + 4, cw - 160, fido_msg, pal.text);
+    let wink_act = UiAction::WinkFidoKey;
+    draw_candy_button(
+        buf, w, h, x + cw - 134, fido_row_y, 120, 26, 6,
+        if gui.fido_present && gui.fido_wink { ButtonStyle::Active } else { ButtonStyle::Normal },
+        gui.btn_state(wink_act), pal,
+    );
+    draw_sans_sm(buf, w, h, g, x + cw - 118, fido_row_y + 6, 96, b"Wink Key", pal.text);
+    gui.push_hit(x + cw - 134, fido_row_y, 120, 26, wink_act);
+
+    y += auth_h + 12;
     y - start_y
+}
+
+fn render_monitors_card(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    g: &mut Glyphs,
+    gui: &mut GuiState,
+    pal: &CandyPalette,
+    x: i32,
+    y: i32,
+    cw: i32,
+) -> i32 {
+    let card_h = 104;
+    draw_noir_card(buf, w, h, x, y, cw, card_h, 10, pal);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 110, 13, b"Multi-Monitor Arrangement", pal.text);
+    let ref_act = UiAction::RefreshMonitors;
+    draw_candy_button(buf, w, h, x + cw - 86, y + 8, 72, 22, 6, ButtonStyle::Normal, gui.btn_state(ref_act), pal);
+    draw_sans_sm(buf, w, h, g, x + cw - 74, y + 12, 54, b"Refresh", pal.text);
+    gui.push_hit(x + cw - 86, y + 8, 72, 22, ref_act);
+
+    let sub: &[u8] = if gui.monitor_count > 1 {
+        b"Multiple displays connected: choose Extended or Mirror layout"
+    } else {
+        b"Connect an external USB-C/DisplayPort/HDMI monitor to extend"
+    };
+    draw_sans_sm(buf, w, h, g, x + 14, y + 32, cw - 28, sub, pal.text_dim);
+
+    let by = y + 60;
+    let btns: [(&[u8], u8); 3] = [(b"Extend Right", 1), (b"Extend Left", 0), (b"Mirror", 4)];
+    for (idx, (lbl, kind)) in btns.iter().enumerate() {
+        let bx = x + 14 + idx as i32 * 116;
+        let act = UiAction::ArrangeSecondary(*kind);
+        let style = if (*kind == 4 && gui.monitor_mirror) || (*kind == 1 && !gui.monitor_mirror && gui.monitor_count > 1) {
+            ButtonStyle::Active
+        } else {
+            ButtonStyle::Normal
+        };
+        draw_candy_button(buf, w, h, bx, by, 108, 28, 7, style, gui.btn_state(act), pal);
+        draw_sans_sm(buf, w, h, g, bx + 12, by + 7, 90, lbl, pal.text);
+        gui.push_hit(bx, by, 108, 28, act);
+    }
+    card_h + 12
 }
 
 #[allow(clippy::too_many_arguments)]

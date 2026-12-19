@@ -239,10 +239,10 @@ pub unsafe fn translate_button(button: u8, pressed: bool) -> u8 {
 unsafe fn bar_edges() -> Option<(usize, usize, u32, usize, usize)> {
     let m = crate::chrome_metrics();
     let w = crate::desktop_width().max(0) as usize;
-    let bar_h = m.bar() as usize;
+    let bar_h = m.bar_pct() as usize;
     let sc = m.scale().clamp(1, 3);
     let s = sc as usize;
-    let target = m.px(sex_pdx::desktop_style::chrome::TARGET) as usize;
+    let target = m.px_pct(sex_pdx::desktop_style::chrome::TARGET) as usize;
     let mut bar = DEFAULT_SILK_BAR;
     if !silkbar_model::reflow_chrome(&mut bar, w, bar_h, target) {
         return None;

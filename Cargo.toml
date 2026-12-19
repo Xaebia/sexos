@@ -93,6 +93,7 @@ members = [
     "crates/sex-iommu",
     "crates/sex-lanes",
     "crates/sex-kms",
+    "crates/sex-display-mst",
     "crates/sex-gpu-intel",
     "crates/sex-gpu-amd",
     "crates/sex-gpu-amd-accel",
@@ -159,6 +160,7 @@ members = [
     "crates/sex-wg",
     "crates/sex-ssh",
     "crates/sexgate-core",
+    "crates/parlor-core",
     "crates/sex-torrent",
     "crates/sex-acquire",
     "servers/sex-acquire",
@@ -181,6 +183,7 @@ members = [
     "crates/sex-crt",
     "crates/sex-speech",
     "crates/sex-media",
+    "crates/qupid-player",
     "crates/sex-splice",
     "crates/sex-episodes",
     "crates/sex-kodi",
@@ -210,6 +213,7 @@ members = [
     "apps/zebra",
     "apps/ssh",
     "apps/sexgate",
+    "apps/parlor",
     "apps/swingers",
     "apps/needle",
     "apps/pdf",
@@ -321,6 +325,7 @@ members = [
     "servers/sex-comms",
     "crates/sex-debrid",
     "servers/sex-debrid",
+    "crates/sex-fingerprint",
 ]
 [workspace.package]
 license = "GPL-3.0-only"

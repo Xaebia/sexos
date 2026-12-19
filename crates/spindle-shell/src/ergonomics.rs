@@ -25,9 +25,11 @@ const FROST: &str = "\x1b[38;2;236;239;244m";
 
 /// Commands handled directly by Spindle / session host rather than external binaries.
 pub const SHELL_EXTRA_CMDS: &[&str] = &[
-    "abbr", "alias", "attach", "bars", "btop", "clear", "colors", "exit", "export", "fm", "help",
-    "history", "htop", "ranger", "snapshot", "spin", "theme", "top",
-    "unabbr", "unalias", "update", "vtcheck", "which", "write", "y", "yazi", "z",
+    "abbr", "alias", "attach", "bars", "btop", "captop", "clear", "cmatrix", "colors", "exit",
+    "export", "fm", "help", "hex", "hexyl", "history", "htop", "lnav", "matrix", "pku-top",
+    "ranger", "snapshot", "spin", "tableview", "theme", "top", "unabbr", "unalias", "update",
+    "vtcheck", "weathr", "weather", "which", "write", "x9-e", "x9-explore", "x9-i", "x9top",
+    "xxd", "y", "yazi", "z",
 ];
 
 /// Default Void `.zshrc` / Linux quality-of-life aliases.
@@ -44,6 +46,12 @@ pub fn default_aliases() -> BTreeMap<String, String> {
         ("htop", "btop"),
         ("top", "btop"),
         ("spin", "bars"),
+        ("grep", "find"),
+        ("diff", "compare"),
+        ("wc", "measure"),
+        ("tr", "replace"),
+        ("head", "first"),
+        ("tail", "last"),
     ] {
         map.insert(String::from(k), String::from(v));
     }

@@ -17,4 +17,5 @@ sex-theme = { path = "../../crates/sex-theme" }
 sex-fetch = { path = "../../crates/sex-fetch" }
 sex-image = { path = "../../crates/sex-image" }
 sex-media = { path = "../../crates/sex-media" }
+qupid-player = { path = "../../crates/qupid-player" }
 sex-kodi = { path = "../../crates/sex-kodi" }

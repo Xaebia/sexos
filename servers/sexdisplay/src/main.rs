@@ -79,21 +79,21 @@ const BAR_BG_W_CAP: usize = 2560;
 // Bounded backing for the shared 28px bar at the maximum 3x scale.
 const BAR_BG_H: usize = 84;
 fn chrome_metrics()->sex_pdx::desktop_style::chrome::Metrics {
-    sex_pdx::desktop_style::chrome::Metrics::new(sex_pdx::desktop_style::ui_scale())
+    sex_pdx::desktop_style::chrome::Metrics::from_pct(sex_pdx::desktop_style::ui_scale_pct())
 }
 fn bar_height()->usize {
-    chrome_metrics().bar() as usize
+    chrome_metrics().bar_pct() as usize
 }
 fn frame_height()->usize {
-    chrome_metrics().title() as usize
+    chrome_metrics().title_pct() as usize
 }
 fn frame_rim()->usize {
-    chrome_metrics().px(sex_pdx::desktop_style::chrome::RESIZE) as usize
+    chrome_metrics().px_pct(sex_pdx::desktop_style::chrome::RESIZE) as usize
 }
 fn reflow_bar(bar:&mut SilkBar,width:usize){
     let m=chrome_metrics();
-    if !silkbar_model::reflow_chrome(bar,width,m.bar()as usize,m.px(sex_pdx::desktop_style::chrome::TARGET)as usize){
-        sex_pdx::serial_record!("[display.chrome.unsupported] width={} scale={} minimum={}",width,m.scale(),silkbar_model::MIN_CHROME_WIDTH);
+    if !silkbar_model::reflow_chrome(bar,width,m.bar_pct()as usize,m.px_pct(sex_pdx::desktop_style::chrome::TARGET)as usize){
+        sex_pdx::serial_record!("[display.chrome.unsupported] width={} scale={} pct={} minimum={}",width,m.scale(),m.pct(),silkbar_model::MIN_CHROME_WIDTH);
     }
 }
 
@@ -191,6 +191,123 @@ static mut GPU: Option<virtio_gpu::Gpu> = None;
 static mut INTEL: Option<intel::Intel> = None;
 /// Display's own buffers on an AMD APU (slice A3), when it took the panel over.
 static mut AMD: Option<amd::Amd> = None;
+mod monitors;
+static mut TOPOLOGY: monitors::MonitorTopology = monitors::MonitorTopology::new();
+
+unsafe fn topology_rescue_windows() {
+    if TOPOLOGY.is_empty() { return; }
+    for slot in SURFACES.iter_mut() {
+        if !slot.active || slot.surface_id == LAUNCHER_PANEL_SURFACE_ID { continue; }
+        if slot.surface_id == CURSOR_SURFACE_ID {
+            let (cx, cy) = TOPOLOGY.clamp_pointer(slot.x, slot.y);
+            slot.x = cx;
+            slot.y = cy;
+            continue;
+        }
+        let rescued = TOPOLOGY.rescue_window_rect(monitors::LogicalRect::new(slot.x, slot.y, slot.w, slot.h));
+        if rescued.x != slot.x || rescued.y != slot.y {
+            sex_pdx::serial_record!("[display.monitors.rescue] sid={} from={},{} to={},{}", slot.surface_id, slot.x, slot.y, rescued.x, rescued.y);
+            slot.x = rescued.x;
+            slot.y = rescued.y;
+        }
+    }
+}
+
+unsafe fn topology_ensure_primary() {
+    if TOPOLOGY.get(0).is_some() { return; }
+    let w = FB_W.max(1);
+    let h = FB_H.max(1);
+    let scale = monitors::ScalePct::from_pct_nearest(sex_pdx::desktop_style::ui_scale_pct());
+    let hz_val = (*core::ptr::addr_of!(PACER)).refresh_hz().max(60) as u16;
+    let hz = monitors::RefreshRate::from_hz_nearest(hz_val);
+    let _ = TOPOLOGY.connect(0, w, h, scale, hz, None);
+    (*core::ptr::addr_of_mut!(MULTI_PACER)).configure(0, hz_val as u32 * 1000);
+}
+
+unsafe fn topology_apply_intel(ev: intel::HotplugEvent) -> bool {
+    let id = if let Some(sink) = ev.mst_sink_port {
+        0x100u32 + (sink as u32) * 16 + ev.port
+    } else {
+        0x100u32 + ev.port
+    };
+    if ev.plugged {
+        topology_ensure_primary();
+        let hz = monitors::RefreshRate::from_hz_nearest((ev.refresh_mhz / 1000) as u16);
+        let ok = TOPOLOGY.connect(id, ev.width, ev.height, monitors::ScalePct::S100, hz, None).is_ok();
+        if ok {
+            (*core::ptr::addr_of_mut!(MULTI_PACER)).configure(id, ev.refresh_mhz);
+        }
+        let vb = TOPOLOGY.virtual_bounds();
+        sex_pdx::serial_record!("[display.monitors.connect] src=intel id={:#x} mst={} tbt={} count={} virtual={}x{} refresh_mhz={} ok={}",
+            id, ev.mst_sink_port.is_some() as u8, ev.is_tbt as u8, TOPOLOGY.active_count(), vb.w, vb.h, ev.refresh_mhz, ok as u8);
+        ok
+    } else if TOPOLOGY.disconnect(id).is_ok() {
+        (*core::ptr::addr_of_mut!(MULTI_PACER)).remove(id);
+        if !TOPOLOGY.is_internal_parked() {
+            let _ = intel::park_edp(false);
+        }
+        topology_rescue_windows();
+        let vb = TOPOLOGY.virtual_bounds();
+        sex_pdx::serial_record!("[display.monitors.disconnect] src=intel id={:#x} mst={} tbt={} count={} virtual={}x{}",
+            id, ev.mst_sink_port.is_some() as u8, ev.is_tbt as u8, TOPOLOGY.active_count(), vb.w, vb.h);
+        true
+    } else {
+        false
+    }
+}
+
+unsafe fn topology_apply_amd(ev: amd::HotplugEvent) -> bool {
+    let id = if let Some(sink) = ev.mst_sink_port {
+        0x200u32 + (sink as u32) * 16 + ev.index as u32
+    } else {
+        0x200u32 + ev.index as u32
+    };
+    if ev.plugged {
+        topology_ensure_primary();
+        let hz = monitors::RefreshRate::from_hz_nearest((ev.refresh_mhz / 1000) as u16);
+        let ok = TOPOLOGY.connect(id, ev.width, ev.height, monitors::ScalePct::S100, hz, None).is_ok();
+        if ok {
+            (*core::ptr::addr_of_mut!(MULTI_PACER)).configure(id, ev.refresh_mhz);
+        }
+        let vb = TOPOLOGY.virtual_bounds();
+        sex_pdx::serial_record!("[display.monitors.connect] src=amd id={:#x} mst={} usb_c={} count={} virtual={}x{} refresh_mhz={} ok={}",
+            id, ev.mst_sink_port.is_some() as u8, ev.usb_c as u8, TOPOLOGY.active_count(), vb.w, vb.h, ev.refresh_mhz, ok as u8);
+        ok
+    } else if TOPOLOGY.disconnect(id).is_ok() {
+        (*core::ptr::addr_of_mut!(MULTI_PACER)).remove(id);
+        if !TOPOLOGY.is_internal_parked() {
+            let _ = amd::park_edp(false);
+        }
+        topology_rescue_windows();
+        let vb = TOPOLOGY.virtual_bounds();
+        sex_pdx::serial_record!("[display.monitors.disconnect] src=amd id={:#x} mst={} count={} virtual={}x{}",
+            id, ev.mst_sink_port.is_some() as u8, TOPOLOGY.active_count(), vb.w, vb.h);
+        true
+    } else {
+        false
+    }
+}
+
+unsafe fn topology_pointer_coords(x: i32, y: i32) -> (i32, i32, u32, usize, usize) {
+    if TOPOLOGY.active_count() > 0 {
+        let (cx, cy) = TOPOLOGY.clamp_physical_pointer(x, y);
+        let (mon_id, lx, ly) = TOPOLOGY.local_physical_cursor(cx, cy);
+        (cx, cy, mon_id, lx, ly)
+    } else {
+        (x, y, 0, x.max(0) as usize, y.max(0) as usize)
+    }
+}
+
+unsafe fn topology_secondary_mirror() -> bool {
+    TOPOLOGY.active_iter().any(|m| m.id != 0 && m.placement.is_some_and(|p| p.arrangement == monitors::Arrangement::Mirror))
+}
+
+unsafe fn topology_secondary_target_info() -> (u32, i32, i32) {
+    TOPOLOGY.active_iter()
+        .find(|m| m.id != 0)
+        .map(|m| { let r = m.logical_rect(); (m.id, r.x, r.y) })
+        .unwrap_or((0x100, FB_W as i32, 0))
+}
 mod screen_capture;
 mod recording_capture;
 mod recording_indicator;
@@ -211,6 +328,9 @@ static mut RENDER_SCENE: scene::SceneSnapshot = scene::SceneSnapshot::EMPTY;
 struct SceneLease { _single_task: core::marker::PhantomData<*mut ()> }
 impl SceneLease {
     fn capture(w: usize, h: usize, bar: &SilkBar) -> Option<Self> {
+        Self::capture_at(w, h, bar, 0, 0)
+    }
+    fn capture_at(w: usize, h: usize, bar: &SilkBar, origin_x: i32, origin_y: i32) -> Option<Self> {
         unsafe {
             // Reject reentry using a shared read before constructing an
             // exclusive reference: an existing lease may still borrow data.
@@ -220,6 +340,9 @@ impl SceneLease {
             if !destination.capture(&SURFACES, &FRAME_GROUPS, &BITMAP_STORES, &TEXT_STAGES, bar,
                 DISPLAY_TOKENS, FOCUSED_SURFACE_ID, frame, w, h) { return None; }
             motion_place(destination);
+            if origin_x != 0 || origin_y != 0 {
+                destination.place(|s| Some((s.x.saturating_sub(origin_x), s.y.saturating_sub(origin_y), s.w, s.h)));
+            }
             destination.recording=RECORDING_CAPTURE.mark();
         }
         Some(Self { _single_task: core::marker::PhantomData })
@@ -238,6 +361,8 @@ static mut FOCUSED_SURFACE_ID: u64 = 0;
 static mut MOTION: sex_pdx::window_motion::Motion<32> = sex_pdx::window_motion::Motion::new();
 /// Animation frames at 60 Hz (pacing.rs).
 static mut PACER: pacing::Pacer = pacing::Pacer::new();
+/// Independent per-output vblank pacer for mixed-refresh external displays.
+static mut MULTI_PACER: pacing::MultiOutputPacer = pacing::MultiOutputPacer::new();
 /// Frame times for the Super+Shift+F HUD and the periodic serial summary.
 static mut FRAME_METER: pacing::FrameMeter = pacing::FrameMeter::new();
 /// Draws moving windows at their tweened geometry in this frame's scene.
@@ -577,7 +702,7 @@ fn composite_pixel_source(x: usize, y: usize, w: usize, h: usize, bg: u32, sourc
         // ── TOP BAR ZONE (default chrome mode, R6 glass) ──
         if y < scene.bar_visible_h {
             // y is in or above the visible SilkBar strip — skip frame chrome entirely.
-        } else if top_bar_active && ly < (scene.metrics.title()as usize) {
+        } else if top_bar_active && ly < (scene.metrics.title_pct()as usize) {
             let base_alpha: u8 = if use_candy {
                 if frame_hovered || focused { 236 } else { 216 }
             } else if frame_hovered { 220 } else { 200 };
@@ -592,18 +717,18 @@ fn composite_pixel_source(x: usize, y: usize, w: usize, h: usize, bg: u32, sourc
             if use_candy {
                 if ly < edge || lx < edge || lx >= sw.saturating_sub(edge) {
                     c = alpha_blend_xrgb_over_xrgb(rim_tok, c, if focused || frame_hovered { 210 } else { 140 });
-                } else if ly >= (scene.metrics.title()as usize).saturating_sub(edge) {
+                } else if ly >= (scene.metrics.title_pct()as usize).saturating_sub(edge) {
                     c = alpha_blend_xrgb_over_xrgb(div_tok, c, if surf.tab_count == 0 { 220 } else { 120 });
                 }
-            } else if surf.tab_count == 0 && ly >= (scene.metrics.title()as usize).saturating_sub(edge) {
+            } else if surf.tab_count == 0 && ly >= (scene.metrics.title_pct()as usize).saturating_sub(edge) {
                 c = scene.tokens.frame_rim_color;
             }
             if surf.tab_count > 1
-                && lx >= scene.metrics.controls_end()as usize
+                && lx >= scene.metrics.controls_end_pct()as usize
                 && lx < rim_right
                 && (!use_candy || ly >= edge)
             {
-                let exclusion=scene.metrics.controls_end()as usize;
+                let exclusion=scene.metrics.controls_end_pct()as usize;
                 let available = rim_right.saturating_sub(exclusion);
                 let slot_w = available / surf.tab_count as usize;
                 if slot_w > 0 && (lx - exclusion) / slot_w != surf.active_tab as usize {
@@ -615,8 +740,8 @@ fn composite_pixel_source(x: usize, y: usize, w: usize, h: usize, bg: u32, sourc
                 c = chrome_candy::control_button_pixel(lx, ly, c, scene.metrics, close_allowed, light_hovered, hovered_light_kind, focused);
             } else {
                 for index in 0..sex_pdx::desktop_style::chrome::CONTROLS {
-                    let r=scene.metrics.control(index).unwrap();
-                    let size=scene.metrics.px(10)as usize;
+                    let r=scene.metrics.control_pct(index).unwrap();
+                    let size=scene.metrics.px_pct(10)as usize;
                     let left=r.x as usize+(r.w as usize-size)/2;
                     let top=r.y as usize+(r.h as usize-size)/2;
                     if !in_rect(lx,ly,left,top,size,size){continue;}
@@ -690,7 +815,7 @@ fn fast_content_row(row:*mut u32,x0:usize,x1:usize,y:usize,w:usize,h:usize,sourc
         let ly=y-sy;
         let top_bar_active=surf.chrome_flags&SURFACE_CHROME_TOP_BAR!=0;
         let border=chrome_candy::frame_border_px(scene.metrics,top_bar_active);
-        let top=if top_bar_active{scene.metrics.title()as usize}else{border};
+        let top=if top_bar_active{scene.metrics.title_pct()as usize}else{border};
         if y < scene.bar_visible_h || ly < top || ly >= sh.saturating_sub(border)
             || x0 - sx < border || x1 - sx > sw.saturating_sub(border) { return false; }
         source.content
@@ -742,8 +867,8 @@ fn text_run(row:*mut u32,x0:usize,x1:usize,y:usize,surf:&Surface,metrics:sex_pdx
     const GLYPH_W:usize=sex_pdx::desktop_style::GLYPH_WIDTH as usize;
     const GLYPH_H:usize=sex_pdx::desktop_style::GLYPH_HEIGHT as usize;
     let scale=surface_text_scale_for(surf,metrics.scale());
-    let tx=(surf.x.max(0) as usize).saturating_add(metrics.px(sex_pdx::desktop_style::INSET)as usize);
-    let top_inset=if surf.chrome_flags&SURFACE_CHROME_TOP_BAR!=0{(metrics.title()as usize)+(metrics.px(8)as usize)}else{metrics.px(sex_pdx::desktop_style::TEXT_TOP)as usize};
+    let tx=(surf.x.max(0) as usize).saturating_add(metrics.px_pct(sex_pdx::desktop_style::INSET)as usize);
+    let top_inset=if surf.chrome_flags&SURFACE_CHROME_TOP_BAR!=0{(metrics.title_pct()as usize)+(metrics.px_pct(8)as usize)}else{metrics.px_pct(sex_pdx::desktop_style::TEXT_TOP)as usize};
     let ty=(surf.y.max(0) as usize).saturating_add(top_inset);
     if y<ty{return;}
     let line=(y-ty)/((GLYPH_H+2)*scale);
@@ -831,7 +956,7 @@ fn fast_chrome_row(row:*mut u32,x0:usize,x1:usize,y:usize,w:usize,h:usize,source
     let div_tok=if use_candy{wp.title_divider}else{scene.tokens.frame_rim_color};
     let fb_h=scene.height as u32;
     let mask=surface_lifecycle::native_pixel_bit(surf.owner_pd,surf.surface_id);
-    if top_bar_active&&ly<(m.title()as usize){
+    if top_bar_active&&ly<(m.title_pct()as usize){
         let light_hovered=surf.chrome_flags&SURFACE_CHROME_LIGHT_HOVER!=0;
         let hovered_light_kind=(surf.chrome_flags&SURFACE_CHROME_LIGHT_KIND_MASK)>>SURFACE_CHROME_LIGHT_KIND_SHIFT;
         let close_allowed=surf.chrome_flags&SURFACE_CHROME_CLOSE_ALLOWED!=0;
@@ -846,13 +971,13 @@ fn fast_chrome_row(row:*mut u32,x0:usize,x1:usize,y:usize,w:usize,h:usize,source
         let rim_alpha:u8=if focused||frame_hovered{210}else{140};
         let rim_blend=alpha_blend_xrgb_over_xrgb(rim_tok,base_raw,rim_alpha);
         let base=if use_candy{
-            if ly<edge{rim_blend}else if ly>=(m.title()as usize).saturating_sub(edge){alpha_blend_xrgb_over_xrgb(div_tok,base_raw,if surf.tab_count==0{220}else{120})}else{base_raw}
-        }else if surf.tab_count==0&&ly>=(m.title()as usize).saturating_sub(edge){scene.tokens.frame_rim_color}else{base_raw};
+            if ly<edge{rim_blend}else if ly>=(m.title_pct()as usize).saturating_sub(edge){alpha_blend_xrgb_over_xrgb(div_tok,base_raw,if surf.tab_count==0{220}else{120})}else{base_raw}
+        }else if surf.tab_count==0&&ly>=(m.title_pct()as usize).saturating_sub(edge){scene.tokens.frame_rim_color}else{base_raw};
         let inactive=if surf.tab_count>1{tab_paint(inactive_tok,if use_candy{210}else{200})}else{base};
-        let exclusion=m.controls_end()as usize;
+        let exclusion=m.controls_end_pct()as usize;
         let slot_w=if surf.tab_count>1{rim_right.saturating_sub(exclusion)/surf.tab_count as usize}else{0};
         let ui_scale=m.scale();
-        let title_x=m.title_x()as usize;
+        let title_x=m.title_x_pct()as usize;
         let title_end=surface_title(surf.surface_id).and_then(|t|glyphs::ui_ink_end(t,ui_scale)).map_or(usize::MAX,|e|title_x.saturating_add(e.max(0) as usize).saturating_add(2));
         for lx in l0..l1{
             let mut c=if use_candy&&(lx<edge||lx>=sw.saturating_sub(edge)){rim_blend}else{base};
@@ -863,8 +988,8 @@ fn fast_chrome_row(row:*mut u32,x0:usize,x1:usize,y:usize,w:usize,h:usize,source
                     c=chrome_candy::control_button_pixel(lx,ly,c,m,close_allowed,light_hovered,hovered_light_kind,focused);
                 }else if lx<exclusion{
                     for index in 0..sex_pdx::desktop_style::chrome::CONTROLS{
-                        let r=m.control(index).unwrap();
-                        let size=m.px(10)as usize;
+                        let r=m.control_pct(index).unwrap();
+                        let size=m.px_pct(10)as usize;
                         let left=r.x as usize+(r.w as usize-size)/2;
                         let top=r.y as usize+(r.h as usize-size)/2;
                         if !in_rect(lx,ly,left,top,size,size){continue;}
@@ -1062,7 +1187,7 @@ fn bitmap_viewport(surf: &Surface) -> bitmap_transaction::Viewport{
 fn bitmap_viewport_for(surf: &Surface, metrics:sex_pdx::desktop_style::chrome::Metrics) -> bitmap_transaction::Viewport{
     let chrome = surf.chrome_flags & SURFACE_CHROME_TOP_BAR != 0;
     bitmap_transaction::Viewport { x: surf.x, y: surf.y, width: surf.w, height: surf.h,
-        inset: if chrome { metrics.px(8) } else { 0 }, top: if chrome { metrics.title() + metrics.px(8) } else { 0 } }
+        inset: if chrome { metrics.px_pct(8) } else { 0 }, top: if chrome { metrics.title_pct() + metrics.px_pct(8) } else { 0 } }
 }
 fn bitmap_color(surf: &Surface, x: usize, y: usize, base: u32, scene: &scene::SceneSnapshot) -> u32 {
     if !surf.active || !(unsafe { scene.bitmaps.matches_surface(surf.owner_pd, surf.surface_id) }) { return base; }
@@ -1294,7 +1419,7 @@ fn compute_bar_pill_cache(bar: &SilkBar, scene: &scene::SceneSnapshot) -> BarPil
             }
         }
         if let Some(open_kind) = silkbar_menus::active_kind() {
-            let bar_h = scene.metrics.bar() as usize;
+            let bar_h = scene.metrics.bar_pct() as usize;
             for (trig, r) in sex_pdx::silkbar_menus::top_bar_menu_rects(bar_h, scale as u32, app_pill_right, ws0.x) {
                 if r.2 > 0 && open_kind == trig.menu_kind() {
                     active_menu_pill = r;
@@ -1477,7 +1602,7 @@ fn chip_color(x:usize,y:usize,bar:&SilkBar,scene: &scene::SceneSnapshot)->Option
     if let Some((bx,by,bw,bh))=bluetooth_chip(bar){
         if in_rect(x,y,bx,by,bw,bh){
             let bg=bar_pill_bg(x,y,bar,scene);
-            let size=scene.metrics.px(16)as usize;
+            let size=scene.metrics.px_pct(16)as usize;
             let left=bx+bw.saturating_sub(size)/2;let top=by+bh.saturating_sub(size)/2;
             if !in_rect(x,y,left,top,size,size){ return Some(bg); }
             return Some(tray_icons::at(tray_icons::BLUETOOTH,x-left,y-top,size,unsafe{&*core::ptr::addr_of!(TRAY_STATUS)})
@@ -1492,7 +1617,7 @@ fn chip_color(x:usize,y:usize,bar:&SilkBar,scene: &scene::SceneSnapshot)->Option
         if cw == 0 || !in_rect(x, y, cx, cy, cw, ch) { continue; }
         let bg = bar_slot_bg(x, y, slot_idx, b, bar, scene);
         if !bar.chips[idx].visible { return Some(bg); }
-        let size=scene.metrics.px(16)as usize;
+        let size=scene.metrics.px_pct(16)as usize;
         let left=cx+cw.saturating_sub(size)/2;let top=cy+ch.saturating_sub(size)/2;
         if !in_rect(x,y,left,top,size,size){ return Some(bg); }
         // The SexOS icon set's tray icons, anti-aliased over the animated capsule.
@@ -1546,7 +1671,7 @@ fn panel_title_fg_at(x:usize,y:usize,bar:&SilkBar,scene: &scene::SceneSnapshot,b
     let left=52*scale;
     // The title stays inside its pill: past it are the File/Edit/View/Window menus.
     let end=app_pill_right_for(bar,scene).saturating_sub(8*scale);
-    let line_h=glyphs::UI_H*scale;let top=(scene.metrics.bar()as usize).saturating_sub(line_h)/2;
+    let line_h=glyphs::UI_H*scale;let top=(scene.metrics.bar_pct()as usize).saturating_sub(line_h)/2;
     if x<left||x>=end||y<top||y>=top+line_h{return None;}
     let (text,_)=panel_title_text(scene)?;
     let (keep,cut)=panel_title_fit(text,end-left,scene.metrics.scale());
@@ -1649,7 +1774,7 @@ fn panel_battery_at(x: usize, y: usize, bar: &SilkBar, scene: &scene::SceneSnaps
     let end = status_left(bar).saturating_sub(10 * scale);
     let left = end.saturating_sub(*width);
     let line_h = glyphs::UI_H * scale;
-    let top = (scene.metrics.bar() as usize).saturating_sub(line_h) / 2;
+    let top = (scene.metrics.bar_pct() as usize).saturating_sub(line_h) / 2;
     if x < left || x >= end || y < top || y >= top + line_h { return None; }
     ui_label_at_scaled(&text[..*n], x - left, y - top, background, scene.metrics.scale())
 }
@@ -1661,7 +1786,7 @@ fn top_bar_menu_fg_at(x: usize, y: usize, bar: &SilkBar, scene: &scene::SceneSna
         return None;
     }
     let app_pill_right = app_pill_right_for(bar, scene);
-    let bar_h = scene.metrics.bar() as usize;
+    let bar_h = scene.metrics.bar_pct() as usize;
     let line_h = glyphs::UI_H * scale;
     for (trig, r) in sex_pdx::silkbar_menus::top_bar_menu_rects(bar_h, scale as u32, app_pill_right, ws0.x) {
         if r.2 == 0 || !in_rect(x, y, r.0, r.1, r.2, r.3) {
@@ -1912,7 +2037,7 @@ fn launcher_mark_at(x: usize, y: usize, bw: usize, bh: usize, boost: u8) -> Opti
 fn bar_body(x: usize, y: usize, scene: &scene::SceneSnapshot) -> u32 {
     let fb_w = scene.width as u32;
     let fb_h = scene.height as u32;
-    let bar_bottom = scene.metrics.bar() as usize;
+    let bar_bottom = scene.metrics.bar_pct() as usize;
     let blurred_wall = if fb_h == 0 {
         scene.tokens.bar.panel_fill
     } else {
@@ -2190,9 +2315,10 @@ fn toolbar_title_fg_at(lx: usize, ly: usize, surface_id: u64, background: u32) -
     toolbar_title_fg_at_scaled(lx,ly,surface_id,background,sex_pdx::desktop_style::ui_scale())
 }
 fn toolbar_title_fg_at_scaled(lx: usize, ly: usize, surface_id: u64, background: u32, ui_scale:u32) -> Option<u32>{
-    let title_x = sex_pdx::desktop_style::chrome::Metrics::new(ui_scale).title_x()as usize;
+    let m = if ui_scale == sex_pdx::desktop_style::ui_scale() { chrome_metrics() } else { sex_pdx::desktop_style::chrome::Metrics::new(ui_scale) };
+    let title_x = m.title_x_pct() as usize;
     let line_h=glyphs::UI_H*ui_scale as usize;
-    let title_y = (sex_pdx::desktop_style::chrome::Metrics::new(ui_scale).title()as usize).saturating_sub(line_h) / 2;
+    let title_y = (m.title_pct() as usize).saturating_sub(line_h) / 2;
     if lx + 2 < title_x || ly < title_y || ly >= title_y + line_h { return None; }
     let title = surface_title(surface_id)?;
     // Geist Sans, kerned, each glyph at its quarter-pixel position; two pixels of
@@ -2260,7 +2386,7 @@ fn recompute_text_lines(surf: &mut Surface) {
     let has_newline = surf.text_buf[..len].iter().any(|&b| b == b'\n');
     surf.wrap_cols = if has_newline {
         let advance = 6 * surface_text_scale(surf) as u32;
-        (surf.w.saturating_sub(chrome_metrics().px(16)) / advance).clamp(1, 160) as u8
+        (surf.w.saturating_sub(chrome_metrics().px_pct(16)) / advance).clamp(1, 160) as u8
     } else {
         TEXT_LEGACY_COLS
     };
@@ -2363,7 +2489,7 @@ fn changed_text_rows(old:&Surface,new:&Surface,rect:damage::Rect)->damage::Rect{
         }
     }
     if first==usize::MAX{return rect;}
-    let top=if new.chrome_flags & SURFACE_CHROME_TOP_BAR != 0 {frame_height()+frame_rim()} else {chrome_metrics().px(sex_pdx::desktop_style::TEXT_TOP)as usize};
+    let top=if new.chrome_flags & SURFACE_CHROME_TOP_BAR != 0 {frame_height()+frame_rim()} else {chrome_metrics().px_pct(sex_pdx::desktop_style::TEXT_TOP)as usize};
     let line=9*surface_text_scale(new);
     let origin=(new.y.max(0) as usize).saturating_add(top);
     let y=origin.saturating_add(first*line).max(rect.y).min(rect.bottom);
@@ -2439,7 +2565,7 @@ fn program_pixel_at_for(x:usize,y:usize,surf:&Surface,metrics:sex_pdx::desktop_s
     let (w,h)=unsafe{PIXEL_SIZE[k]};let base=pixel_page_base(k);
     if w==0||h==0||base==0{return None;}
     let top_bar_active = surf.chrome_flags & SURFACE_CHROME_TOP_BAR != 0;
-    let body = metrics.body_for_chrome(surf.w, surf.h, top_bar_active);
+    let body = metrics.body_for_chrome_pct(surf.w, surf.h, top_bar_active);
     let bx = (surf.x.max(0) as usize).saturating_add(body.x as usize);
     let by = (surf.y.max(0) as usize).saturating_add(body.y as usize);
     // Inside the frame's border, whatever size the program asked for.
@@ -2460,7 +2586,7 @@ fn program_pixel_row_for(y:usize,x0:usize,x1:usize,surf:&Surface,metrics:sex_pdx
     let (w,h)=unsafe{PIXEL_SIZE[k]};let base=pixel_page_base(k);
     if w==0||h==0||base==0{return None;}
     let top_bar_active = surf.chrome_flags & SURFACE_CHROME_TOP_BAR != 0;
-    let body = metrics.body_for_chrome(surf.w, surf.h, top_bar_active);
+    let body = metrics.body_for_chrome_pct(surf.w, surf.h, top_bar_active);
     let bx = (surf.x.max(0) as usize).saturating_add(body.x as usize);
     let by = (surf.y.max(0) as usize).saturating_add(body.y as usize);
     let right = bx.saturating_add(body.w as usize).min(bx + w).min(x1);
@@ -2507,16 +2633,17 @@ fn surface_text_fg_at(x: usize, y: usize, surf: &Surface) -> Option<u32>{
     surface_text_fg_at_scaled(x,y,surf,sex_pdx::desktop_style::ui_scale())
 }
 fn surface_text_fg_at_scaled(x: usize, y: usize, surf: &Surface, ui_scale:u32) -> Option<u32>{
+    let m = if ui_scale == sex_pdx::desktop_style::ui_scale() { chrome_metrics() } else { sex_pdx::desktop_style::chrome::Metrics::new(ui_scale) };
     // A program showing pixels shows only them.
-    if let Some(pixel) = program_pixel_at_for(x,y,surf,sex_pdx::desktop_style::chrome::Metrics::new(ui_scale)) { return pixel; }
+    if let Some(pixel) = program_pixel_at_for(x,y,surf,m) { return pixel; }
     if surf.text_len == 0 || surf.line_count == 0 { return None; }
     const GLYPH_W: usize = sex_pdx::desktop_style::GLYPH_WIDTH as usize;
     const GLYPH_H: usize = sex_pdx::desktop_style::GLYPH_HEIGHT as usize;
     const CHAR_SPACING: usize = 1;
     let scale = surface_text_scale_for(surf,ui_scale);
     let line_h = (GLYPH_H + 2) * scale;
-    let tx = (surf.x.max(0) as usize).saturating_add(sex_pdx::desktop_style::chrome::Metrics::new(ui_scale).px(sex_pdx::desktop_style::INSET)as usize);
-    let top_inset = if surf.chrome_flags & SURFACE_CHROME_TOP_BAR != 0 { (sex_pdx::desktop_style::chrome::Metrics::new(ui_scale).title()as usize) + (sex_pdx::desktop_style::chrome::Metrics::new(ui_scale).px(8)as usize) } else { sex_pdx::desktop_style::chrome::Metrics::new(ui_scale).px(sex_pdx::desktop_style::TEXT_TOP)as usize };
+    let tx = (surf.x.max(0) as usize).saturating_add(m.px_pct(sex_pdx::desktop_style::INSET)as usize);
+    let top_inset = if surf.chrome_flags & SURFACE_CHROME_TOP_BAR != 0 { (m.title_pct()as usize) + (m.px_pct(8)as usize) } else { m.px_pct(sex_pdx::desktop_style::TEXT_TOP)as usize };
     let ty = (surf.y.max(0) as usize).saturating_add(top_inset);
 
     if x < tx || y < ty { return None; }
@@ -2662,7 +2789,8 @@ fn civil_clock_fg_at(x:usize,y:usize,bar:&SilkBar,text:&[u8;48],background:u32)-
 }
 fn civil_clock_fg_at_scaled(x:usize,y:usize,bar:&SilkBar,text:&[u8;48],background:u32,ui_scale:u32)->Option<u32>{
     let(cx,cy,cw,ch)=module_rect(bar,ModuleSlot::Clock);
-    let pad=sex_pdx::desktop_style::chrome::Metrics::new(ui_scale).px(4)as usize;
+    let m=if ui_scale==sex_pdx::desktop_style::ui_scale(){chrome_metrics()}else{sex_pdx::desktop_style::chrome::Metrics::new(ui_scale)};
+    let pad=m.px_pct(4)as usize;
     let top=cy+ch.saturating_sub(glyphs::UI_H*ui_scale as usize)/2;
     if x<cx+pad||x>=cx+cw||y<top||y>=cy+ch{return None;}
     ui_label_at_scaled(text,x-cx-pad,y-top,background,ui_scale)
@@ -2724,7 +2852,7 @@ struct PublishedFrame{plan:Plan,bar_height:usize,present_bits:u64,canon_ss:u8,
 
 // Small output bookkeeping is tentative until the prepared frame is published.
 // Its retained pixel copy is erased before this invocation returns to cleanup.
-struct OutputBackup{saved:[u32;CURSOR_ARROW_W*CURSOR_ARROW_H*9],x:usize,y:usize,valid:bool,bits:u64,frame:u64,pending:Option<PreparedCursor>}
+struct OutputBackup{saved:[u32;CURSOR_ARROW_W*CURSOR_ARROW_H*16],x:usize,y:usize,valid:bool,bits:u64,frame:u64,pending:Option<PreparedCursor>}
 impl OutputBackup{
     fn capture()->Self{unsafe{Self{saved:CURSOR_UNDER_SAVED,x:CURSOR_UNDER_X,y:CURSOR_UNDER_Y,valid:CURSOR_UNDER_VALID,bits:APP_PRESENT_BITS,
         frame:RENDER_FRAME_COUNTER.load(core::sync::atomic::Ordering::Relaxed),pending:PREPARED_CURSOR}}}
@@ -2905,7 +3033,7 @@ fn gpu_present(first:usize,end:usize)->bool{
 /// Every popup that shows this frame and is drawn as frosted glass (S6b),
 /// with its whole rectangle, in drawing order.
 fn glass_panels(w:usize,h:usize,scene:&scene::SceneSnapshot)->frost::Shown{
-    let (bar,scale)=(scene.metrics.bar()as usize,scene.metrics.scale());
+    let (bar,scale)=(scene.metrics.bar_pct()as usize,scene.metrics.scale());
     let mut shown:frost::Shown=frost::EMPTY_SHOWN;
     let mut n=0;
     let mut add=|p:frost::Panel,r:Option<glass::Rect>|{if let Some(r)=r.filter(|r|r.2!=0&&r.3!=0){if n<shown.len(){shown[n]=Some((p,r));n+=1;}}};
@@ -2936,7 +3064,7 @@ fn glass_body(fb:*mut u32,w:usize,h:usize,scene:&scene::SceneSnapshot,plan:Plan)
     let shown=glass_panels(w,h,scene);
     frost::frame(&shown);
     if plan.is_full()||matches!(plan.content,Content::Area){return;}
-    let (bar,scale)=(scene.metrics.bar()as usize,scene.metrics.scale());
+    let (bar,scale)=(scene.metrics.bar_pct()as usize,scene.metrics.scale());
     for (_,r) in shown.iter().flatten(){
         let (x0,y0,x1,y1)=frost::region(*r,w,h,bar,scale);
         if x0<x1&&y0<y1{raster_rows(fb,y0,y1,x0,x1,w,h,scene);}
@@ -2949,7 +3077,7 @@ fn draw_frame_meter_hud(fb:*mut u32,w:usize,h:usize,total:usize,scene:&scene::Sc
     let meter=unsafe{&*core::ptr::addr_of!(FRAME_METER)};
     if !meter.hud_enabled(){return;}
     let s=scene.metrics.scale().max(1) as usize;
-    let bar_y=scene.metrics.bar() as usize;
+    let bar_y=scene.metrics.bar_pct() as usize;
     let pad=6*s;
     let pw=220*s;
     let ph=38*s;
@@ -3070,17 +3198,17 @@ fn raster_batch(target:&frame_output::Target<'_>,scene: &scene::SceneSnapshot,pl
     }
     if !plan.cursor_only(){
         draw_launcher_panel(fb,w,h,total,scene);
-        if !fullscreen { program_tray::draw(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar()as usize); }
+        if !fullscreen { program_tray::draw(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar_pct()as usize); }
         draw_tray_menu(fb,w,h,total,scene);
-        bt_panel::draw(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar()as usize);
+        bt_panel::draw(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar_pct()as usize);
         draw_window_switcher(fb,w,h,total,scene);
-        window_menu::draw(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar()as usize);
-        silkbar_menus::draw(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar()as usize,scene);
-        bg_apps::draw(fb,w,h,total,&scene.bar,scene.metrics.scale(),scene.metrics.bar()as usize);
-        spotlight::draw(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar()as usize);
-        spotlight::draw_center(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar()as usize);
-        meta_hub::draw(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar()as usize);
-        ruffle::draw(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar()as usize);
+        window_menu::draw(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar_pct()as usize);
+        silkbar_menus::draw(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar_pct()as usize,scene);
+        bg_apps::draw(fb,w,h,total,&scene.bar,scene.metrics.scale(),scene.metrics.bar_pct()as usize);
+        spotlight::draw(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar_pct()as usize);
+        spotlight::draw_center(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar_pct()as usize);
+        meta_hub::draw(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar_pct()as usize);
+        ruffle::draw(fb,w,h,total,scene.metrics.scale(),scene.metrics.bar_pct()as usize);
         draw_screenshot_ui(fb,w,h,total,scene);
         draw_screen_share(fb,w,h,total,scene);
         draw_frame_meter_hud(fb,w,h,total,scene);
@@ -3123,13 +3251,17 @@ fn render_prepared(fb:*mut u32,w:usize,h:usize,bar:&SilkBar,requested:Plan)->Opt
     // lock screen, a recording marker and the magnifier paint more): publication
     // compares those rows, not both whole frames, for every pointer move.
     if plan.cursor_only()&&scene.recording.is_none()&&!sex_pdx::access_view::active()&&!sex_pdx::screen_state::lock().locked{
-        let span=CURSOR_ARROW_H*(scene.metrics.scale()as usize).max(3);
+        let acc_pct=(sex_pdx::access_view::cursor_scale()as usize).clamp(100,400);
+        let desk_pct=(scene.metrics.pct()as usize).clamp(100,400);
+        let cpct=acc_pct.max(desk_pct);
+        let ch=((CURSOR_ARROW_H*cpct+50)/100).clamp(CURSOR_ARROW_H,CURSOR_ARROW_H*4);
+        let span=ch.max(CURSOR_ARROW_H*3);
         let arrow_after=unsafe{CURSOR_UNDER_VALID.then_some(CURSOR_UNDER_Y)};
         let rows=[arrow_before,arrow_after].into_iter().flatten().fold(frame_output::Rows::NONE,|r,y|
             if r.is_empty(){frame_output::Rows{first:y,end:y+span}}else{frame_output::Rows{first:r.first.min(y),end:r.end.max(y+span)}});
         preparation.limit_rows(rows);
     }else if matches!(plan.content,Content::None)&&plan.strip&&scene.recording.is_none()&&!sex_pdx::access_view::active()&&!sex_pdx::screen_state::lock().locked{
-        preparation.limit_rows(frame_output::Rows{first:0,end:(scene.metrics.bar()as usize).min(h)});
+        preparation.limit_rows(frame_output::Rows{first:0,end:(scene.metrics.bar_pct()as usize).min(h)});
     }
     if !preparation.commit(|frame|publish_frame(fb,w,h,frame)){backup.restore();return None;}
     if let Some(front)=store.front_pixels(){unsafe{
@@ -3142,7 +3274,7 @@ fn render_prepared(fb:*mut u32,w:usize,h:usize,bar:&SilkBar,requested:Plan)->Opt
             let frame=app_catalog::by_target(sex_pdx::screen_capture::CLIENT).map(|row|row.frame());
             if let Some(surface)=scene.surfaces.iter().find(|s|s.active&&Some(s.surface_id)==frame){
                 sex_pdx::serial_record!("[display.capture.reference] generation={} frame={} x={} y={} w={} h={} bar_h={} source=published_scene",
-                    store.generation(),surface.surface_id,surface.x,surface.y,surface.w,surface.h,scene.metrics.bar());
+                    store.generation(),surface.surface_id,surface.x,surface.y,surface.w,surface.h,scene.metrics.bar_pct());
             }
         }
     }}
@@ -3159,18 +3291,18 @@ fn render_prepared(fb:*mut u32,w:usize,h:usize,bar:&SilkBar,requested:Plan)->Opt
                 store.generation(),match plan.content{Content::Full=>"full",Content::Area=>"area",Content::Damage(_)=>"damage",Content::Cursor=>"cursor",Content::Settle=>"settle",Content::None=>"none"},plan.strip as u8,LAST_WRITTEN,PUBLISHED_PIXELS);}
     }
     if plan.is_full(){
-        static mut LAST_CHROME_METRICS:Option<(u32,usize,usize)>=None;
-        let m=scene.metrics;let stamp=(m.scale(),w,h);
+        static mut LAST_CHROME_METRICS:Option<(u16,usize,usize)>=None;
+        let m=scene.metrics;let stamp=(m.pct(),w,h);
         unsafe{if LAST_CHROME_METRICS!=Some(stamp){
             LAST_CHROME_METRICS=Some(stamp);
-            sex_pdx::serial_record!("[display.chrome.metrics] scale={} bar={} title={} inset={} body_top={} target={} width={} height={} publication=1",m.scale(),m.bar(),m.title(),m.px(8),m.title()+m.px(8),m.px(24),w,h);
+            sex_pdx::serial_record!("[display.chrome.metrics] scale={} pct={} bar={} title={} inset={} body_top={} target={} width={} height={} publication=1",m.scale(),m.pct(),m.bar_pct(),m.title_pct(),m.px_pct(8),m.title_pct()+m.px_pct(8),m.px_pct(24),w,h);
         }}
     }
     if plan.clock_dirty(){civil_clock_drawn(&scene.bar,w,h,plan.label());}
     // Copy only descriptive transaction identities. The payload remains owned
     // by this scene, which ordinary scope Drop scrubs before Main commits text.
     let text_projections=scene.text_projections;
-    Some(PublishedFrame{plan,bar_height:scene.metrics.bar()as usize,present_bits,canon_ss,text_projections})
+    Some(PublishedFrame{plan,bar_height:scene.metrics.bar_pct()as usize,present_bits,canon_ss,text_projections})
 }
 fn render(fb:*mut u32,w:usize,h:usize,bar:&SilkBar)->bool{
     render_prepared(fb,w,h,bar,Plan::full()).is_some()
@@ -3231,7 +3363,7 @@ fn raster_full(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot) 
     let clock_lines=civil_clock_caption(&bar.civil_clock);
     let _=focused_id;
     if total_pixels<w*h{return false;}
-    let full_bar_h = scene.metrics.bar() as usize;
+    let full_bar_h = scene.metrics.bar_pct() as usize;
     let vis_bar_h = scene.bar_visible_h.min(h);
     let y_shift = full_bar_h.saturating_sub(vis_bar_h);
     for y in 0..vis_bar_h {
@@ -3259,7 +3391,7 @@ fn raster_strip(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot)
     if w == 0 || h == 0 || w > MAX_FB_W || h > MAX_FB_H {
         return false;
     }
-    if h < (scene.metrics.bar()as usize) {
+    if h < (scene.metrics.bar_pct()as usize) {
         return false;
     }
     let total_pixels = match w.checked_mul(h) {
@@ -3366,7 +3498,7 @@ fn raster_strip(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot)
         }
     }
     // Top strip boundary: rows 0..bar_visible_h (0 when SilkBar is collapsed/auto-hidden).
-    let full_bar_h = scene.metrics.bar() as usize;
+    let full_bar_h = scene.metrics.bar_pct() as usize;
     let vis_bar_h = scene.bar_visible_h.min(h);
     if vis_bar_h == 0 {
         return true;
@@ -3407,7 +3539,7 @@ fn raster_area(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot) 
     let (w,h)=(target.width(),target.height());
 
     if w == 0 || h == 0 || w > MAX_FB_W || h > MAX_FB_H { return false; }
-    if h < (scene.metrics.bar()as usize) { return false; }
+    if h < (scene.metrics.bar_pct()as usize) { return false; }
     let total_pixels = match w.checked_mul(h) {
         Some(v) => v,
         None => return false,
@@ -3435,7 +3567,7 @@ fn raster_area(target: &frame_output::Target<'_>, scene: &scene::SceneSnapshot) 
 fn text_surface_damage(surf: &Surface, w: usize, h: usize) -> (usize,usize,usize,usize) {
     if surf.text_len == 0 || surf.line_count == 0 {return (0,0,0,0);}
     let (x,y,sw,sh)=surface_groups::rect(surf,w,h);
-    let top=if surf.chrome_flags & SURFACE_CHROME_TOP_BAR != 0 {frame_height()+frame_rim()} else {chrome_metrics().px(sex_pdx::desktop_style::TEXT_TOP)as usize};
+    let top=if surf.chrome_flags & SURFACE_CHROME_TOP_BAR != 0 {frame_height()+frame_rim()} else {chrome_metrics().px_pct(sex_pdx::desktop_style::TEXT_TOP)as usize};
     let text_y=(surf.y.max(0) as usize).saturating_add(top).max(y);
     let bottom=(surf.y.max(0) as usize).saturating_add(top)
         .saturating_add(surf.line_count as usize * 9 * surface_text_scale(surf))
@@ -3496,9 +3628,9 @@ const CURSOR_ARROW_BITMAP: [u8; 16] = [
 /// a cursor-only move can restore + redraw the 8x16 rect instead of running
 /// a full redraw_surface_area() composite. Local sexdisplay state — no
 /// shared memory, no backing-buffer redesign, no ABI change.
-// Room for the arrow at the largest screen scale (3x3 pixels per bit).
-static mut CURSOR_UNDER_SAVED: [u32; CURSOR_ARROW_W * CURSOR_ARROW_H * 9] =
-    [0; CURSOR_ARROW_W * CURSOR_ARROW_H * 9];
+// Room for the arrow at the largest cursor scale (400% = 4x4 pixels per bit).
+static mut CURSOR_UNDER_SAVED: [u32; CURSOR_ARROW_W * CURSOR_ARROW_H * 16] =
+    [0; CURSOR_ARROW_W * CURSOR_ARROW_H * 16];
 static mut CURSOR_UNDER_X: usize = 0;
 static mut CURSOR_UNDER_Y: usize = 0;
 static mut CURSOR_UNDER_VALID: bool = false;
@@ -3523,18 +3655,22 @@ fn restore_cursor_under(fb: *mut u32, w: usize, h: usize, total_pixels: usize, m
         if !CURSOR_UNDER_VALID { return; }
         let ox = CURSOR_UNDER_X;
         let oy = CURSOR_UNDER_Y;
-        let cs = metrics.scale() as usize;
-        for row in 0..CURSOR_ARROW_H * cs {
+        let acc_pct = (sex_pdx::access_view::cursor_scale() as usize).clamp(100, 400);
+        let desk_pct = (metrics.pct() as usize).clamp(100, 400);
+        let cpct = acc_pct.max(desk_pct);
+        let cw = ((CURSOR_ARROW_W * cpct + 50) / 100).clamp(CURSOR_ARROW_W, CURSOR_ARROW_W * 4);
+        let ch = ((CURSOR_ARROW_H * cpct + 50) / 100).clamp(CURSOR_ARROW_H, CURSOR_ARROW_H * 4);
+        for row in 0..ch {
             let py = oy + row;
             if py >= h { break; }
-            for col in 0..CURSOR_ARROW_W * cs {
+            for col in 0..cw {
                 let px = ox + col;
                 if px >= w { continue; }
                 let idx = py * w + px;
                 if idx < total_pixels {
                     core::ptr::write_volatile(
                         fb.add(idx),
-                        CURSOR_UNDER_SAVED[row * CURSOR_ARROW_W * cs + col],
+                        CURSOR_UNDER_SAVED[row * cw + col],
                     );
                 }
             }
@@ -3696,15 +3832,19 @@ fn draw_cursor_z_top(fb: *mut u32, w: usize, h: usize, total_pixels: usize, save
     unsafe {
         for surf in scene.surfaces.iter() {
             if !surf.active || surf.surface_id != CURSOR_SURFACE_ID { continue; }
-            let ox = surf.x.max(0) as usize; // origin x (not clamped — arrow clips naturally)
-            let oy = surf.y.max(0) as usize; // origin y
+            let ox = surf.x.max(0) as usize; // primary-pipe clamped origin for software draw
+            let oy = surf.y.max(0) as usize;
             // Save-under capture: full 8x16 rect, same clip rules as the
             // arrow write loop below, read-only against the framebuffer.
-            // HiDPI: each arrow bit covers cs x cs pixels.
-            let cs = scene.metrics.scale() as usize;
+            // HiDPI + Accessibility cursor scale (100%..=400%).
+            let acc_pct = (sex_pdx::access_view::cursor_scale() as usize).clamp(100, 400);
+            let desk_pct = (scene.metrics.pct() as usize).clamp(100, 400);
+            let cpct = acc_pct.max(desk_pct).clamp(100, 400);
+            let cw = ((CURSOR_ARROW_W * cpct + 50) / 100).clamp(CURSOR_ARROW_W, CURSOR_ARROW_W * 4);
+            let ch = ((CURSOR_ARROW_H * cpct + 50) / 100).clamp(CURSOR_ARROW_H, CURSOR_ARROW_H * 4);
             sex_pdx::access_view::set_pointer(ox, oy);
-            // Intel cursor plane: the pointer moves by register writes, no pixels.
-            if hw_cursor(ox, oy, cs) {
+            // Hardware cursor plane: encode signed i32 bits losslessly into usize for host-gate ABI compat.
+            if hw_cursor(surf.x as u32 as usize, surf.y as u32 as usize, cpct) {
                 // No drawn arrow this frame: an old save-under is stale now.
                 CURSOR_UNDER_VALID = false;
                 PREPARED_CURSOR=Some(PreparedCursor{x:ox,y:oy,seq:INPUT_TRACE_LAST_SEQ,shell_tick:INPUT_TRACE_LAST_SHELL_TICK});
@@ -3713,28 +3853,28 @@ fn draw_cursor_z_top(fb: *mut u32, w: usize, h: usize, total_pixels: usize, save
             if save_under {
                 CURSOR_UNDER_X = ox;
                 CURSOR_UNDER_Y = oy;
-                for row in 0..CURSOR_ARROW_H * cs {
+                for row in 0..ch {
                     let py = oy + row;
                     if py >= h { break; }
-                    for col in 0..CURSOR_ARROW_W * cs {
+                    for col in 0..cw {
                         let px = ox + col;
                         if px >= w { continue; }
                         let idx = py * w + px;
                         if idx < total_pixels {
-                            CURSOR_UNDER_SAVED[row * CURSOR_ARROW_W * cs + col] =
+                            CURSOR_UNDER_SAVED[row * cw + col] =
                                 core::ptr::read_volatile(fb.add(idx));
                         }
                     }
                 }
                 CURSOR_UNDER_VALID = true;
             }
-            for row in 0..CURSOR_ARROW_H * cs {
+            for row in 0..ch {
                 let py = oy + row;
                 if py >= h { break; }
-                let lr = row / cs;
+                let lr = (row * 100 / cpct).min(CURSOR_ARROW_H - 1);
                 let bits = CURSOR_ARROW_BITMAP[lr];
-                for col in 0..CURSOR_ARROW_W * cs {
-                    let lc = col / cs;
+                for col in 0..cw {
+                    let lc = (col * 100 / cpct).min(CURSOR_ARROW_W - 1);
                     if bits & (0x80u8 >> lc) == 0 { continue; }
                     let px = ox + col;
                     if px >= w { continue; }
@@ -3761,27 +3901,112 @@ fn draw_cursor_z_top(fb: *mut u32, w: usize, h: usize, total_pixels: usize, save
     }
 }
 
-/// Show the pointer on the Intel cursor plane; false when it must be drawn
-/// into the frame (no plane, magnifier zooming it, screen off shading it).
+/// Show the pointer on the active monitor's hardware cursor plane; false when it
+/// must be drawn in software (no plane, magnifier zooming it, screen off shading it).
 fn hw_cursor(x: usize, y: usize, scale: usize) -> bool {
     unsafe { HW_CURSOR_SCALE = 0; }
+    let hidden = x == usize::MAX
+        || sex_pdx::access_view::active()
+        || sex_pdx::screen_state::mode() == sex_pdx::screen_state::OFF;
+    let (mon_id, px, py) = if hidden {
+        (0u32, usize::MAX, 0)
+    } else {
+        let (_, _, id, mx, my) = unsafe { topology_pointer_coords(x as u32 as i32, y as u32 as i32) };
+        (id, mx, my)
+    };
+    let is_mirror = unsafe { topology_secondary_mirror() };
     if let Some(gpu) = unsafe { (*core::ptr::addr_of_mut!(AMD)).as_mut() } {
-        if x == usize::MAX || sex_pdx::access_view::active() || sex_pdx::screen_state::mode() == sex_pdx::screen_state::OFF {
+        if hidden {
             gpu.hide_cursor();
+            gpu.hide_secondary_cursor();
             return false;
         }
-        let shown = gpu.cursor(x, y, scale, &CURSOR_ARROW_BITMAP, CURSOR_ARROW_COLOR);
+        let shown = if mon_id == 0 || is_mirror {
+            gpu.cursor(px, py, scale, &CURSOR_ARROW_BITMAP, CURSOR_ARROW_COLOR)
+        } else {
+            gpu.secondary_cursor(px, py, scale, &CURSOR_ARROW_BITMAP, CURSOR_ARROW_COLOR)
+        };
         if shown { unsafe { HW_CURSOR_SCALE = scale; } }
         return shown;
     }
     let Some(gpu) = (unsafe { (*core::ptr::addr_of_mut!(INTEL)).as_mut() }) else { return false };
-    if x == usize::MAX || sex_pdx::access_view::active() || sex_pdx::screen_state::mode() == sex_pdx::screen_state::OFF {
+    if hidden {
         gpu.hide_cursor();
+        gpu.hide_secondary_cursor();
         return false;
     }
-    let shown = gpu.cursor(x, y, scale, &CURSOR_ARROW_BITMAP, CURSOR_ARROW_COLOR);
+    let shown = if mon_id == 0 || is_mirror {
+        gpu.cursor(px, py, scale, &CURSOR_ARROW_BITMAP, CURSOR_ARROW_COLOR)
+    } else {
+        gpu.secondary_cursor(px, py, scale, &CURSOR_ARROW_BITMAP, CURSOR_ARROW_COLOR)
+    };
     if shown { unsafe { HW_CURSOR_SCALE = scale; } }
     shown
+}
+
+/// Render and flip the extended-mode secondary output buffer when a hardware secondary pipe is active.
+/// Respects each external monitor's independent vblank pacing interval in `MULTI_PACER`.
+unsafe fn render_secondary_output(bar: &SilkBar, now: u64) {
+    let target = if let Some(gpu) = (*core::ptr::addr_of!(AMD)).as_ref() {
+        gpu.secondary_target().filter(|t| !t.4)
+    } else if let Some(gpu) = (*core::ptr::addr_of!(INTEL)).as_ref() {
+        gpu.secondary_target().filter(|t| !t.4)
+    } else {
+        None
+    };
+    let Some((sec_fb, sec_w, sec_h, sec_pitch, _)) = target else { return };
+    if sec_fb.is_null() || sec_w == 0 || sec_h == 0 || sec_w > MAX_FB_W || sec_h > MAX_FB_H || sec_pitch < sec_w {
+        return;
+    }
+    let (sec_id, ox, oy) = topology_secondary_target_info();
+    let mp = &mut *core::ptr::addr_of_mut!(MULTI_PACER);
+    if mp.refresh_hz(sec_id).is_some() && !mp.due(sec_id, now) {
+        return;
+    }
+    let Some(lease) = SceneLease::capture_at(sec_w, sec_h, bar, ox, oy) else { return };
+    let scene = lease.view();
+    static mut SEC_STAGE: [u32; MAX_FB_W] = [0; MAX_FB_W];
+    let night = sex_pdx::desktop_look::night_level();
+    let mode = sex_pdx::screen_state::mode();
+    if sec_pitch == sec_w {
+        raster_rows(sec_fb, 0, sec_h, 0, sec_w, sec_w, sec_h, scene);
+        if night != 0 || mode != sex_pdx::screen_state::NORMAL {
+            for y in 0..sec_h {
+                let row = sec_fb.add(y * sec_pitch);
+                for x in 0..sec_w {
+                    let mut p = core::ptr::read_volatile(row.add(x));
+                    if night != 0 { p = sex_pdx::desktop_look::night(p, night); }
+                    if mode != sex_pdx::screen_state::NORMAL { p = sex_pdx::screen_state::shade(p, mode); }
+                    core::ptr::write_volatile(row.add(x), p);
+                }
+            }
+        }
+    } else {
+        let row_buf = (*core::ptr::addr_of_mut!(SEC_STAGE)).as_mut_ptr();
+        for y in 0..sec_h {
+            raster_rows(row_buf, 0, 1, 0, sec_w, sec_w, sec_h, scene);
+            let out = sec_fb.add(y * sec_pitch);
+            if night == 0 && mode == sex_pdx::screen_state::NORMAL {
+                core::ptr::copy_nonoverlapping(row_buf, out, sec_w);
+            } else {
+                for x in 0..sec_w {
+                    let mut p = *row_buf.add(x);
+                    if night != 0 { p = sex_pdx::desktop_look::night(p, night); }
+                    if mode != sex_pdx::screen_state::NORMAL { p = sex_pdx::screen_state::shade(p, mode); }
+                    core::ptr::write_volatile(out.add(x), p);
+                }
+            }
+        }
+    }
+    drop(lease);
+    #[cfg(target_arch = "x86_64")]
+    core::arch::asm!("sfence", options(nostack, preserves_flags));
+    if let Some(gpu) = (*core::ptr::addr_of_mut!(AMD)).as_mut() {
+        gpu.present_secondary();
+    } else if let Some(gpu) = (*core::ptr::addr_of_mut!(INTEL)).as_mut() {
+        gpu.present_secondary();
+    }
+    let _ = (*core::ptr::addr_of_mut!(MULTI_PACER)).presented(sec_id, now);
 }
 /// The cursor plane's scale while the last frame showed the pointer on it, else 0.
 /// A pointer move then goes straight to the plane as it arrives, so the cursor
@@ -3864,8 +4089,9 @@ fn draw_window_switcher(fb: *mut u32, w: usize, h: usize, total_pixels: usize, s
     let state = unsafe { WINDOW_SWITCHER };
     if !state.visible() { return; }
     let scale = scene.metrics.scale();
-    let grid_top = sex_pdx::space_slide::MissionControlLayout::new(w, h, scene.metrics.bar() as usize, scale)
-        .map_or(scene.metrics.bar() as usize, |mc| mc.content_top);
+    let bar = scene.metrics.bar_pct() as usize;
+    let grid_top = sex_pdx::space_slide::MissionControlLayout::new(w, h, bar, scale)
+        .map_or(bar, |mc| mc.content_top);
     let layout = if state.grid { Layout::grid(w, h, grid_top, state.count as usize, scale) }
         else { Layout::new(w, h, state.count as usize, scale) };
     let Some(layout) = layout else { return; };
@@ -3877,7 +4103,7 @@ fn draw_window_switcher(fb: *mut u32, w: usize, h: usize, total_pixels: usize, s
     // The overview dims the whole desktop below the panel; the switcher is a rounded glass panel.
     let (radius, shade) = if state.grid { (0, 200) } else { (10 * scale as usize, 225) };
     // Frosted glass (S6b); the overview, and the switcher with glass off, shade it.
-    let frosted = !state.grid && switcher_frost(fb, w, h, total_pixels, layout.panel, radius, scale, scene.metrics.bar() as usize);
+    let frosted = !state.grid && switcher_frost(fb, w, h, total_pixels, layout.panel, radius, scale, bar);
     if !frosted {
     for y in py..py + ph {
         for x in px..px + pw {
@@ -4050,7 +4276,7 @@ fn draw_tray_menu(fb: *mut u32, w: usize, h: usize, total: usize, scene: &scene:
     if view.menu == Menu::None { return; }
     let scale = scene.metrics.scale();
     let s = scale as usize;
-    let bar = scene.metrics.bar() as usize;
+    let bar = scene.metrics.bar_pct() as usize;
     let slide = unsafe { (*core::ptr::addr_of!(SILKBAR_ANIM)).menu_slide_offset(s) };
     let y_bar = bar.saturating_add(slide);
     let line = glyphs::UI_H * s;
@@ -4235,7 +4461,7 @@ fn draw_screenshot_ui(fb: *mut u32, w: usize, h: usize, total_pixels: usize, sce
     let tw = glyphs::ui_width(HINT, scale as u32).unwrap_or(0).min(w.saturating_sub(16 * scale));
     let pad = 10 * scale;
     let (pw, ph) = (tw + 2 * pad, line + pad);
-    let (px, py) = (w.saturating_sub(pw) / 2, scene.metrics.bar() as usize + 12 * scale);
+    let (px, py) = (w.saturating_sub(pw) / 2, scene.metrics.bar_pct() as usize + 12 * scale);
     for y in py..py + ph {
         for x in px..px + pw {
             if let Some(i) = at(x, y) { unsafe { core::ptr::write_volatile(fb.add(i), pill); } }
@@ -4374,7 +4600,7 @@ fn draw_atlas_cards_pass(fb: *mut u32, w: usize, h: usize, total_pixels: usize, 
                 continue;
             }
             // Card must be entirely below the SilkBar (y >= 51).
-            if sy < scene.metrics.bar()as usize {
+            if sy < scene.metrics.bar_pct()as usize {
                 unsafe {
                     static mut ATLAS_CARD_SKIP_BUDGET: u32 = 8;
                     let b = &mut ATLAS_CARD_SKIP_BUDGET;
@@ -4415,7 +4641,7 @@ fn draw_atlas_cards_pass(fb: *mut u32, w: usize, h: usize, total_pixels: usize, 
             for edge_row in 0..ATLAS_CARD_BORDER_PX {
                 // Top edge
                 let ty = sy.saturating_add(edge_row);
-                if ty < h && ty >= scene.metrics.bar()as usize {
+                if ty < h && ty >= scene.metrics.bar_pct()as usize {
                     for px in sx..right {
                         if px < w {
                             let idx = ty * w + px;
@@ -4427,7 +4653,7 @@ fn draw_atlas_cards_pass(fb: *mut u32, w: usize, h: usize, total_pixels: usize, 
                 }
                 // Bottom edge
                 let by = bottom.saturating_sub(edge_row + 1);
-                if by < h && by >= scene.metrics.bar()as usize {
+                if by < h && by >= scene.metrics.bar_pct()as usize {
                     for px in sx..right {
                         if px < w {
                             let idx = by * w + px;
@@ -4443,7 +4669,7 @@ fn draw_atlas_cards_pass(fb: *mut u32, w: usize, h: usize, total_pixels: usize, 
                 let lx = sx.saturating_add(edge_col);
                 if lx < w {
                     for py in sy..bottom {
-                        if py < h && py >= scene.metrics.bar()as usize {
+                        if py < h && py >= scene.metrics.bar_pct()as usize {
                             let idx = py * w + lx;
                             if idx < total_pixels {
                                 core::ptr::write_volatile(fb.add(idx), ATLAS_CARD_BORDER_COLOR);
@@ -4455,7 +4681,7 @@ fn draw_atlas_cards_pass(fb: *mut u32, w: usize, h: usize, total_pixels: usize, 
                 let rx = right.saturating_sub(edge_col + 1);
                 if rx < w {
                     for py in sy..bottom {
-                        if py < h && py >= scene.metrics.bar()as usize {
+                        if py < h && py >= scene.metrics.bar_pct()as usize {
                             let idx = py * w + rx;
                             if idx < total_pixels {
                                 core::ptr::write_volatile(fb.add(idx), ATLAS_CARD_BORDER_COLOR);
@@ -4536,7 +4762,7 @@ fn draw_atlas_frame_previews_pass(fb: *mut u32, w: usize, h: usize, total_pixels
                 if !surf.active { continue; }
                 if surf.surface_id == CURSOR_SURFACE_ID || surf.surface_id == LAUNCHER_PANEL_SURFACE_ID { continue; }
                 let (_, sy, sw, sh) = scene.groups.rect(surf, w, h);
-                if sw == 0 || sh == 0 || sy < scene.metrics.bar()as usize { continue; }
+                if sw == 0 || sh == 0 || sy < scene.metrics.bar_pct()as usize { continue; }
                 let inner_w = sw.saturating_sub(2 * ATLAS_PREVIEW_INNER_MARGIN);
                 let inner_h = sh.saturating_sub(2 * ATLAS_PREVIEW_INNER_MARGIN);
                 if inner_w < 4 || inner_h < 4 { continue; }
@@ -4577,7 +4803,7 @@ fn draw_atlas_frame_previews_pass(fb: *mut u32, w: usize, h: usize, total_pixels
                 }
                 continue;
             }
-            if sy < scene.metrics.bar()as usize {
+            if sy < scene.metrics.bar_pct()as usize {
                 unsafe {
                     static mut ATLAS_PREVIEW_SKIP_BUDGET: u32 = 8;
                     let b = &mut ATLAS_PREVIEW_SKIP_BUDGET;
@@ -4644,7 +4870,7 @@ fn draw_atlas_frame_previews_pass(fb: *mut u32, w: usize, h: usize, total_pixels
 
             // Draw interior fill — flat ARGB, per-pixel bounds-checked.
             for py in inner_y..inner_bottom {
-                if py >= scene.metrics.bar()as usize {
+                if py >= scene.metrics.bar_pct()as usize {
                     for px in inner_x..inner_right {
                         if px < w {
                             let idx = py * w + px;
@@ -5061,8 +5287,16 @@ pub extern "C" fn _start() -> ! {
     let physical=sex_pdx::display_boot::physical().unwrap_or(sex_pdx::display_boot::Physical{scale:1,width_mm:0,height_mm:0});
     let boot_scale=sex_pdx::desktop_style::chrome::fit_scale(geometry.width,physical.scale,silkbar_model::MIN_CHROME_WIDTH);
     sex_pdx::desktop_style::set_ui_scale(boot_scale);
-    unsafe{FRAME_GROUPS.set_scale(boot_scale);}
+    unsafe{FRAME_GROUPS.set_scale_pct((boot_scale * 100) as u16);}
     unsafe{BOOT_UI_SCALE=boot_scale;}
+    unsafe {
+        let scale = monitors::ScalePct::from_pct_nearest((boot_scale * 100) as u16);
+        let hz = INTEL.as_ref().map(|g| g.active_refresh_mhz())
+            .or_else(|| AMD.as_ref().map(|g| g.active_refresh_mhz()))
+            .unwrap_or(60_000);
+        let refresh = monitors::RefreshRate::from_hz_nearest((hz / 1000) as u16);
+        let _ = TOPOLOGY.connect(0, geometry.width, geometry.height, scale, refresh, None);
+    }
     sex_pdx::serial_record!("[display.scale] scale={} width_mm={} height_mm={} reason=boot",boot_scale,physical.width_mm,physical.height_mm);
     serial_println!("[sexdisplay.init.start]");
     serial_println!("[silk.contract.validate.start]");
@@ -5206,18 +5440,29 @@ pub extern "C" fn _start() -> ! {
         display_loop_counter = display_loop_counter.wrapping_add(1);
         // Liveness record about every 6000 ticks: a wedged Display stops it,
         // and the last opcode names the work it last accepted.
-        unsafe {
+        let hotplug_redraw = unsafe {
             static mut HEARTBEAT_TICK: u64 = 0;
             if now.wrapping_sub(HEARTBEAT_TICK) >= 6000 {
                 HEARTBEAT_TICK = now;
                 sex_pdx::serial_record!("[display.heartbeat] ticks={} loops={} last_op={:#x} last_caller={}", now, display_loop_counter, DISPLAY_LAST_OP, DISPLAY_LAST_CALLER);
             }
             static mut HOTPLUG_TICK: u64 = 0;
-            if now.wrapping_sub(HOTPLUG_TICK) >= 1000 { HOTPLUG_TICK = now; amd::poll_hotplug(); }
-        }
+            let mut changed = false;
+            if now.wrapping_sub(HOTPLUG_TICK) >= 1000 {
+                HOTPLUG_TICK = now;
+                for ev in intel::poll_hotplug().into_iter().flatten() {
+                    changed |= topology_apply_intel(ev);
+                }
+                for ev in amd::poll_hotplug().into_iter().flatten() {
+                    changed |= topology_apply_amd(ev);
+                }
+                if changed { CURSOR_UNDER_VALID = false; }
+            }
+            changed
+        };
         // ── Per-cycle flags ──
         unsafe { REPAINT_SEEN=0; REPAINT_DRAINED=0; REPAINT_UPSERTS=0; REPAINT_FITTED_NOOPS=0; }
-        let mut needs_surface_redraw = false;
+        let mut needs_surface_redraw = hotplug_redraw;
         let active_clip_top = if unsafe { (*core::ptr::addr_of!(SILKBAR_ANIM)).autohide_enabled() } { 0 } else { bar_height() };
         let mut text_damage = damage::Damage::new(active_clip_top);
         // Windows that moved, resized or changed chrome: only their old and new rectangles.
@@ -5228,7 +5473,7 @@ pub extern "C" fn _start() -> ! {
         // Cursor moved this cycle but nothing else did: eligible for the
         // save-under fast path instead of a full surface composite.
         let mut cursor_only_moved = false;
-        let mut needs_full_redraw = false;
+        let mut needs_full_redraw = hotplug_redraw;
         let mut drained: usize = 0;
         if lifecycle_ipc_seen || now.saturating_sub(last_cleanup_scan) >= 1000 {
             lifecycle_ipc_seen = false;
@@ -5687,10 +5932,20 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
                 sex_pdx::access_view::OP_ACCESS_VIEW => {
-                    // Only the Shell sets the magnifier and colour filter.
-                    if msg.caller_pd == 3 && sex_pdx::access_view::set(msg.arg0, msg.arg1) {
-                        needs_full_redraw = true;
-                        sex_pdx::serial_record!("[display.access] zoom={} filter={}", msg.arg0, msg.arg1);
+                    // Only the Shell sets the magnifier, colour filter, and cursor scale.
+                    if msg.caller_pd == 3 {
+                        let view_changed = sex_pdx::access_view::set(msg.arg0, msg.arg1);
+                        let cur_changed = msg.arg2 != 0 && sex_pdx::access_view::set_cursor_scale(msg.arg2);
+                        if view_changed || cur_changed {
+                            if cur_changed { unsafe { CURSOR_UNDER_VALID = false; HW_CURSOR_SCALE = 0; } }
+                            needs_full_redraw = true;
+                            sex_pdx::serial_record!(
+                                "[display.access] zoom={} filter={} cursor_pct={}",
+                                msg.arg0,
+                                msg.arg1,
+                                sex_pdx::access_view::cursor_scale()
+                            );
+                        }
                     }
                 }
                 sex_pdx::window_switcher::OP_WINDOW_SWITCHER => {
@@ -5894,16 +6149,23 @@ pub extern "C" fn _start() -> ! {
                     // the value retained for an outstanding publication reply.
                     if !scale_receipts.allows_change(msg.caller_pd,msg.caller_task,msg.arg1){continue;}
                     let step = msg.arg0 as i64;
+                    let before_pct = sex_pdx::desktop_style::ui_scale_pct();
                     let before = sex_pdx::desktop_style::ui_scale();
-                    let requested = sex_pdx::desktop_style::chrome::step_scale(before, unsafe { BOOT_UI_SCALE }, step);
-                    let wanted=sex_pdx::desktop_style::chrome::fit_scale(unsafe{FB_W},requested,silkbar_model::MIN_CHROME_WIDTH);
+                    let explicit_pct = msg.arg2.min(u16::MAX as u64) as u16;
+                    let wanted_pct = if explicit_pct != 0 {
+                        sex_pdx::desktop_style::chrome::fit_scale_pct(unsafe { FB_W }, explicit_pct, silkbar_model::MIN_CHROME_WIDTH)
+                    } else {
+                        let requested = sex_pdx::desktop_style::chrome::step_scale(before, unsafe { BOOT_UI_SCALE }, step);
+                        (sex_pdx::desktop_style::chrome::fit_scale(unsafe { FB_W }, requested, silkbar_model::MIN_CHROME_WIDTH) * 100) as u16
+                    };
+                    let wanted = sex_pdx::desktop_style::chrome::coarse_scale_for_pct(wanted_pct);
                     // arg1 is a nonzero Shell request sequence. One accepted
                     // request stays retained through full publication + reply.
                     if msg.arg1!=0 && !scale_receipts.admit(msg.caller_pd,msg.caller_task,msg.arg1,wanted) {continue;}
-                    sex_pdx::desktop_style::set_ui_scale(wanted);
-                    unsafe{FRAME_GROUPS.set_scale(wanted);FRAME_GROUPS.fit_children(&mut SURFACES);}
+                    sex_pdx::desktop_style::set_ui_scale_pct(wanted_pct);
+                    unsafe{FRAME_GROUPS.set_scale_pct(wanted_pct);FRAME_GROUPS.fit_children(&mut SURFACES);}
                     reflow_bar(&mut bar,unsafe{FB_W}as usize);
-                    if wanted != before {
+                    if wanted_pct != before_pct {
                         unsafe {
                             for slot in SURFACES.iter_mut().filter(|s| s.active) { recompute_text_lines(slot); }
                             // The cursor's saved underlay has the old size.
@@ -5911,7 +6173,7 @@ pub extern "C" fn _start() -> ! {
                         }
                         needs_full_redraw = true;
                     }
-                    sex_pdx::serial_record!("[display.scale] scale={} step={} reason=keys", wanted, step);
+                    sex_pdx::serial_record!("[display.scale] scale={} step={} reason={} pct={}", wanted, step, if explicit_pct != 0 { "config" } else { "keys" }, wanted_pct);
                 }
                 sex_pdx::pixel_region::OP => {
                     // Only the program row that owns this surface shows pixels in it.
@@ -6257,6 +6519,13 @@ pub extern "C" fn _start() -> ! {
                         let before = SURFACES.iter().find(|s|s.active && s.surface_id==surface_id)
                             .map(|s|(s.x,s.y,s.w,s.h,s.color));
                         geom_snapshot();
+                        let (x, y) = if TOPOLOGY.count() > 1 && surface_id != CURSOR_SURFACE_ID && surface_id != LAUNCHER_PANEL_SURFACE_ID {
+                            let rect = monitors::LogicalRect::new(x, y, w, h);
+                            if TOPOLOGY.virtual_bounds().intersects(&rect) { (x, y) } else {
+                                let r = TOPOLOGY.rescue_window_rect(rect);
+                                (r.x, r.y)
+                            }
+                        } else { (x, y) };
                         if surface_lifecycle::upsert(&mut SURFACES, admission, surface_id, x, y, w, h, color) {
                             REPAINT_UPSERTS += 1;
                             if let Some(index)=vacant {
@@ -6369,12 +6638,19 @@ pub extern "C" fn _start() -> ! {
                                     }
                                     continue;
                                 }
-                                found = slot.x != new_x || slot.y != new_y || target_id == CURSOR_SURFACE_ID;
-                                slot.x = new_x;
-                                slot.y = new_y;
-                                if target_id == CURSOR_SURFACE_ID { run_stats_move(sex_pdx::get_ticks()); }
-                                if target_id == CURSOR_SURFACE_ID && HW_CURSOR_SCALE != 0 && fb_live {
-                                    hw_cursor(new_x.max(0) as usize, new_y.max(0) as usize, HW_CURSOR_SCALE);
+                                if target_id == CURSOR_SURFACE_ID {
+                                    let (cx, cy, _, _, _) = topology_pointer_coords(new_x, new_y);
+                                    found = slot.x != cx || slot.y != cy || target_id == CURSOR_SURFACE_ID;
+                                    slot.x = cx;
+                                    slot.y = cy;
+                                    run_stats_move(sex_pdx::get_ticks());
+                                    if HW_CURSOR_SCALE != 0 && fb_live {
+                                        hw_cursor(cx as u32 as usize, cy as u32 as usize, HW_CURSOR_SCALE);
+                                    }
+                                } else {
+                                    found = slot.x != new_x || slot.y != new_y;
+                                    slot.x = new_x;
+                                    slot.y = new_y;
                                 }
                                 break;
                             }
@@ -6514,9 +6790,10 @@ pub extern "C" fn _start() -> ! {
                     let Some(changed)=scale_receipts.register(caller,msg.caller_task,msg.arg0)else{continue;};
                     if changed {
                         let boot=unsafe{BOOT_UI_SCALE};
-                        sex_pdx::desktop_style::set_ui_scale(boot);
+                        let boot_pct = (boot * 100) as u16;
+                        sex_pdx::desktop_style::set_ui_scale_pct(boot_pct);
                         reflow_bar(&mut bar,unsafe{FB_W}as usize);
-                        unsafe{FRAME_GROUPS.set_scale(boot);FRAME_GROUPS.fit_children(&mut SURFACES);}
+                        unsafe{FRAME_GROUPS.set_scale_pct(boot_pct);FRAME_GROUPS.fit_children(&mut SURFACES);}
                         unsafe{for slot in SURFACES.iter_mut().filter(|s|s.active){recompute_text_lines(slot);}CURSOR_UNDER_VALID=false;}
                         needs_full_redraw=true;
                     }
@@ -6829,9 +7106,9 @@ pub extern "C" fn _start() -> ! {
                                 match SURFACES.iter().find(|s| s.active && s.surface_id == surface_id) {
                                     Some(s) if hover_only => {
                                         let m = chrome_metrics();
-                                        let top = if s.chrome_flags & SURFACE_CHROME_TOP_BAR != 0 { m.title() as usize } else { chrome_candy::frame_border_px(m, false) };
+                                        let top = if s.chrome_flags & SURFACE_CHROME_TOP_BAR != 0 { m.title_pct() as usize } else { chrome_candy::frame_border_px(m, false) };
                                         // The rounded corners reach a little past the rim.
-                                        let edge = m.px(12) as usize;
+                                        let edge = m.px_pct(12) as usize;
                                         hover_bands.add_edges(FRAME_GROUPS.rect(s, w, h), top.max(edge), edge, w, h, bar_height());
                                     }
                                     Some(s) => surface_damage(&mut geom_damage_rect, FRAME_GROUPS.rect(s, w, h), w, h),
@@ -6880,6 +7157,127 @@ pub extern "C" fn _start() -> ! {
                         needs_surface_redraw = true;
                     }
                     let _ = sex_pdx::pdx_reply(msg.caller_pd, outcome.status);
+                }
+                sex_pdx::display_monitors::OP_MONITOR_ARRANGE => {
+                    let allowed = sex_pdx::display_monitors::monitor_arrange_caller_allowed(
+                        msg.caller_pd,
+                        app_catalog::is_spindle(msg.caller_pd),
+                        app_catalog::by_target(msg.caller_pd)
+                            .is_some_and(|r| r.app == app_catalog::App::Program),
+                    );
+                    if !allowed {
+                        let _ = sex_pdx::pdx_reply(msg.caller_pd, 1);
+                        continue;
+                    }
+                    // OP_MONITOR_ARRANGE: arg0=monitor_id (u32::MAX = first secondary), arg1=kind|(anchor<<8)|(scale_pct<<40), arg2=align_offset.
+                    let raw_id = msg.arg0 as u32;
+                    let kind = (msg.arg1 & 0xff) as u8;
+                    let anchor = ((msg.arg1 >> 8) & 0xffff_ffff) as u32;
+                    let scale_pct = ((msg.arg1 >> 40) & 0xffff) as u16;
+                    let align_offset = msg.arg2 as i32;
+                    let ok = unsafe {
+                        if raw_id == 0 && kind == 6 {
+                            topology_ensure_primary();
+                        }
+                        let id = if raw_id == u32::MAX {
+                            TOPOLOGY.iter().find(|m| m.id != 0).map_or(0, |m| m.id)
+                        } else {
+                            raw_id
+                        };
+                        let arr = match kind {
+                            0 => Some(monitors::Arrangement::LeftOf),
+                            1 => Some(monitors::Arrangement::RightOf),
+                            2 => Some(monitors::Arrangement::Above),
+                            3 => Some(monitors::Arrangement::Below),
+                            4 => Some(monitors::Arrangement::Mirror),
+                            _ => None,
+                        };
+                        let res = if let Some(a) = arr {
+                            TOPOLOGY.set_arrangement(id, a, anchor, align_offset).is_ok()
+                        } else if kind == 5 {
+                            TOPOLOGY.set_primary(id).is_ok()
+                        } else if kind == 6 {
+                            scale_pct >= 100 && TOPOLOGY.get(id).is_some()
+                        } else {
+                            false
+                        };
+                        let scale_ok = if scale_pct >= 100 {
+                            let target_pct = if id == 0 || TOPOLOGY.primary_id() == Some(id) {
+                                sex_pdx::desktop_style::chrome::fit_scale_pct(FB_W, scale_pct, silkbar_model::MIN_CHROME_WIDTH)
+                            } else {
+                                scale_pct
+                            };
+                            let applied = TOPOLOGY.set_scale(id, monitors::ScalePct::from_pct_nearest(target_pct)).is_ok();
+                            if applied && (id == 0 || TOPOLOGY.primary_id() == Some(id)) {
+                                sex_pdx::desktop_style::set_ui_scale_pct(target_pct);
+                                FRAME_GROUPS.set_scale_pct(target_pct);
+                                FRAME_GROUPS.fit_children(&mut SURFACES);
+                                reflow_bar(&mut bar, FB_W as usize);
+                                for slot in SURFACES.iter_mut().filter(|s| s.active) {
+                                    recompute_text_lines(slot);
+                                }
+                            }
+                            applied
+                        } else {
+                            kind != 6
+                        };
+                        if res && scale_ok {
+                            let is_mirror = topology_secondary_mirror();
+                            if let Some(gpu) = (*core::ptr::addr_of_mut!(INTEL)).as_mut() {
+                                gpu.set_secondary_mirror(is_mirror);
+                            }
+                            if let Some(gpu) = (*core::ptr::addr_of_mut!(AMD)).as_mut() {
+                                gpu.set_secondary_mirror(is_mirror);
+                            }
+                            topology_rescue_windows();
+                            CURSOR_UNDER_VALID = false;
+                            needs_surface_redraw = true;
+                            needs_full_redraw = true;
+                        }
+                        res && scale_ok
+                    };
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, if ok { 0 } else { 1 });
+                }
+                sex_pdx::display_monitors::OP_MONITOR_QUERY => {
+                    // OP_MONITOR_QUERY: returns packed (count<<48)|(virtual_w<<16)|virtual_h.
+                    let packed = unsafe {
+                        let vb = TOPOLOGY.virtual_bounds();
+                        for m in TOPOLOGY.active_iter() {
+                            let r = m.logical_rect();
+                            sex_pdx::serial_record!("[display.monitors.item] id={:#x} primary={} pos={},{} size={}x{} scale={} refresh_hz={}",
+                                m.id, m.primary as u8, r.x, r.y, r.w, r.h, m.scale.as_pct(), m.refresh.hz());
+                        }
+                        sex_pdx::display_monitors::MonitorSummary {
+                            count: TOPOLOGY.active_count() as u16,
+                            virtual_w: vb.w as u16,
+                            virtual_h: vb.h as u16,
+                        }
+                        .pack()
+                    };
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, packed);
+                }
+                sex_pdx::display_monitors::OP_LID_STATE => {
+                    if !sex_pdx::display_monitors::lid_state_caller_allowed(msg.caller_pd) {
+                        let _ = sex_pdx::pdx_reply(msg.caller_pd, 0);
+                        continue;
+                    }
+                    let lid_open = msg.arg0 != 0;
+                    let docked = unsafe {
+                        if !lid_open && TOPOLOGY.has_external() {
+                            topology_ensure_primary();
+                        }
+                        let docked = TOPOLOGY.set_lid_closed(!lid_open);
+                        let _ = intel::park_edp(docked);
+                        let _ = amd::park_edp(docked);
+                        topology_rescue_windows();
+                        CURSOR_UNDER_VALID = false;
+                        needs_surface_redraw = true;
+                        needs_full_redraw = true;
+                        sex_pdx::serial_record!("[display.dock.lid] lid_open={} docked={} active_monitors={}",
+                            lid_open as u8, docked as u8, TOPOLOGY.active_count());
+                        docked
+                    };
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, if docked { 1 } else { 0 });
                 }
                 // The Shell's old window snapshot (OP_DISPLAY_SET_SNAPSHOT), still sent on every
                 // key and focus change: Display places windows from surface messages, so it is
@@ -7057,6 +7455,9 @@ pub extern "C" fn _start() -> ! {
         // Only this completed publication discharges the retained requirements.
         // The service performs no intake during prepare/publish/receipt handling.
         pending_paint.complete(published.is_some());
+        if published.is_some() {
+            unsafe { render_secondary_output(&bar, now); }
+        }
         if published.is_some() && first_paint_wait.take().is_some() {
             let (mode, _) = sex_pdx::desktop_look::theme();
             sex_pdx::serial_record!("[boot.firstpaint.display_surface] ok=1 settings={} mode={}",
@@ -7153,6 +7554,11 @@ pub extern "C" fn _start() -> ! {
             };
             if animating {
                 want_wake(pacer.wait(post_now).clamp(1, 8));
+                if let Some(ext_wait) = unsafe { (*core::ptr::addr_of!(MULTI_PACER)).next_wake_ms(post_now) } {
+                    if ext_wait > 0 {
+                        want_wake(ext_wait.clamp(1, 16));
+                    }
+                }
             }
             if unsafe { (*core::ptr::addr_of!(SILKBAR_ANIM)).is_lingering() } {
                 want_wake(8);
