@@ -71,8 +71,24 @@ fn spotlight_right_click_permission_reply_round_trip() {
             effective_net: true,
             overridden: true,
             default_net: false,
+            effective_cam: false,
+            effective_mic: false,
         })
     );
+    let wf = encode_reply_full(true, true, false, true, true, false);
+    assert_eq!(
+        decode_reply(wf),
+        Some(PermissionReply {
+            ok: true,
+            effective_net: true,
+            overridden: false,
+            default_net: true,
+            effective_cam: true,
+            effective_mic: false,
+        })
+    );
+    assert!(default_cam("kaleidoscope") && default_mic("kaleidoscope"));
+    assert!(!default_cam("jot") && !default_mic("jot"));
     // Reject wrong tag or reserved bits.
     assert_eq!(decode_reply(0), None);
     assert_eq!(decode_reply(w | (1 << 12)), None);
