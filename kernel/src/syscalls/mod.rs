@@ -379,7 +379,7 @@ pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
                 };
                 regs.rdx=reply[1]; return reply[0];
             }
-            let reply=crate::app_resources::status(pd,rdi,rsi);
+            let reply=crate::app_resources::status(pd,rdi,rsi,rdx);
             regs.rsi=reply[1]; regs.rdx=reply[2]; regs.r10=reply[3]; regs.r8=reply[4]; reply[0]
         },
         64 => {
@@ -399,7 +399,10 @@ pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
         81 => { // SYS_PROGRAM_MEMORY: self-only, pages from the caller's own row window.
             let pd=crate::core_local::CoreLocal::get().current_pd_ref();
             // A BOOT service with an arena grows there; a program row in its window.
-            let reply=crate::service_memory::grow(pd.id,rdi).unwrap_or_else(||crate::app_resources::grow(pd,rdi));
+            // The top byte names a call other than GROW: RESERVE, DECOMMIT (program rows only).
+            let (op,pages)=(rdi>>56,if rdi>>56==1{rdi<<8>>8}else{rdx});
+            let lazy=||crate::app_resources::lazy(pd,op,rsi,pages).map_or_else(|e|[e,0,0],|base|[0,base,0]);
+            let reply=if op!=0{lazy()}else{crate::service_memory::grow(pd.id,rdi).unwrap_or_else(||crate::app_resources::grow(pd,rdi))};
             regs.rsi=reply[1];regs.rdx=reply[2];
             // Every caller learns the machine's memory pressure, whatever the status.
             regs.r10=crate::program_frames::pressure();reply[0]
