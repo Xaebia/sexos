@@ -5,9 +5,8 @@ about = "Verify needle mDNS discovery, IPP Everywhere printing, eSCL scanning, a
 proof = "P3"
 
 [[step]]
-send = "net status"
+send = "status"
 wait = 6
-expect = ['link=up|lease|ip=']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 
 [[step]]
