@@ -17,3 +17,6 @@
   `[std.alloc.refused] bytes= heap_pages=`; a full reservation prints `[libc.mmap.full]`.
   A first `run jsc` ended in a bare `[std.abort]`: C++ without exceptions turns a null
   `operator new` into a silent abort.
+- posix_memalign/aligned_alloc/memalign take any power-of-two alignment. Above 4 KiB the
+  block carries no header (exact layout from the heap, side table by address), so JSC's
+  16 KiB MarkedBlocks cost 16 KiB, not 32. Refusals print `[libc.alloc.refused]`.
