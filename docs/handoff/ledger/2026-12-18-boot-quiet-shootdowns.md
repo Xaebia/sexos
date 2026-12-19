@@ -24,3 +24,15 @@ x17 v518 (normal entry): `shootdowns=0`, kernel boot window 965 ms (v514: 1,141 
 `[boot.kernel.cost]` line gains five parts: `log` (every logged line: formatting, log
 ring, screen; lies inside the others) and four consecutive stretches of `init`
 (`services`, `memory`, `grants`, `iommu`) through `boot_cost::lap`. Measurement only.
+
+## 2026-12-19: where the kernel's boot second goes, and the first cut
+x17 v532 (normal entry) with the split cost line: window 1,254 ms, of which
+`records` 858 ms (program_records::init, 4,096 records), `devices` 208 ms, `grants` 97 ms,
+`services` 48 ms, `log` 42 ms, `iommu` 30 ms, `memory` 10 ms, `capture` 3 ms.
+Each record's task took one page-aligned 20 KiB heap allocation for its kernel stack;
+the heap is a first-fit free list. `scheduler::guarded_kernel_stack` now carves stacks
+(guard page and all, as before) from 2 MiB blocks. Stacks were never freed, so nothing
+else changes. Unproven until the next x17 boot shows `records_cycles`; if it stays high
+the cause is elsewhere in that loop (the per-record table reservation is next).
+The cost line prints four parts a line (`[boot.kernel.cost]`, `[boot.kernel.cost.more]`)
+because the boot log keeps 256 bytes a line.
