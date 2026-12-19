@@ -4,6 +4,7 @@
 # Shell picker needs a click). It goes through the x17's real UDP stack, ICE, DTLS-SRTP,
 # VP8/Opus encode and decode, the jitter buffer and Bell. Every 10 s Kaleidoscope logs
 # one [web.call] line per remote picture track: frame rate and lip-sync skew.
+# The lines land in the hardware boot log, so the steps read them with `hw PREFIX`.
 # Pass: camera pictures at 4+ fps with sync=ok (no picture outside ITU-R BT.1359),
 # screen pictures arriving, remote sound played.
 name = "pr-1587"
@@ -16,20 +17,17 @@ wait = 8
 forbid = ['(?i)panic', 'fault']
 
 [[step]]
-grep = '\[web\.rtc\.event\] .*connection connected'
-within = 40
+sleep = 45
 
 [[step]]
-grep = '\[web\.call\] key=rtc:\d+:1 t=\d+s fps=([4-9]|[1-9]\d)\.\d .*sync=ok'
-within = 60
+send = "hw web.rtc.event"
+wait = 6
+expect = ['connection connected']
 
 [[step]]
-grep = '\[web\.call\] key=rtc:\d+:2 t=\d+s fps=[1-9]'
-within = 30
-
-[[step]]
-grep = '\[web\.call\.sound\] key=rtc:\d+:0 .*played=[1-9]'
-within = 30
+send = "hw web.call"
+wait = 6
+expect = ['\[web\.call\] key=rtc:\d+:1 t=\d+s fps=([4-9]|[1-9]\d)\.\d .*sync=ok', '\[web\.call\] key=rtc:\d+:2 t=\d+s fps=[1-9]', '\[web\.call\.sound\] key=rtc:\d+:0 .*played=[1-9]']
 
 [[step]]
 shot = "pr-1587-call.png"
