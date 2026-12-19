@@ -72,11 +72,17 @@ const LSC:u32=1<<2;
 const WAIT_TICKS:u64=5000;const WAIT_TURNS:u32=32768;
 const TX_TICKS:u64=2000;const TX_TURNS:u32=8192;
 
-/// The multicast table words and bits that pass IPv6's all-nodes group and the
-/// solicited-node group of addresses made from `mac` (RCTL.MO=0: the table index is
+/// The multicast table words and bits that pass IPv6's all-nodes group, the
+/// solicited-node group of addresses made from `mac`, and IPv4/IPv6 mDNS (`224.0.0.251`
+/// and `ff02::fb`) for printer/scanner discovery (RCTL.MO=0: the table index is
 /// bits 47:36 of the destination address).
-pub fn multicast_bits(mac:[u8;6])->[(u32,u32);2]{
-    [[0x33,0x33,0,0,0,1],[0x33,0x33,0xff,mac[3],mac[4],mac[5]]].map(|a:[u8;6]|{let h=((a[5] as u32)<<4|(a[4] as u32)>>4)&0xfff;(h>>5,1<<(h&31))})
+pub fn multicast_bits(mac:[u8;6])->[(u32,u32);4]{
+    [
+        [0x33,0x33,0,0,0,1],
+        [0x33,0x33,0xff,mac[3],mac[4],mac[5]],
+        [0x01,0x00,0x5e,0x00,0x00,0xfb],
+        [0x33,0x33,0x00,0x00,0x00,0xfb],
+    ].map(|a:[u8;6]|{let h=((a[5] as u32)<<4|(a[4] as u32)>>4)&0xfff;(h>>5,1<<(h&31))})
 }
 pub trait Hardware:nic::Hardware {
     fn mmio_length(&self)->u64;

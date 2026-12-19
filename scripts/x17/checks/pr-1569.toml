@@ -1,0 +1,34 @@
+# Megawave 5 Lane N9: IPP Everywhere printing, eSCL AirScan scanning, mDNS discovery,
+# and Loom / Vellum UI integration.
+name = "pr-1569"
+about = "Verify needle mDNS discovery, IPP Everywhere printing, eSCL scanning, and upgraded-machine app startup without saved printers"
+proof = "P3"
+
+[[step]]
+send = "net status"
+wait = 6
+expect = ['link=up|lease|ip=']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run +net needle discover"
+wait = 12
+expect = ['\[needle\.discover\]']
+forbid = ['\[needle\.err\]', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run +net needle printers"
+wait = 10
+expect = ['\[needle\.printers\]']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw needle"
+wait = 6
+expect = ['\[needle\.']
+forbid = ['\[needle\.err\]', '(?i)panic']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

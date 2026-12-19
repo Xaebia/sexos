@@ -83,6 +83,7 @@ const KEY_R: u8 = 0x13;
 const KEY_S: u8 = 0x1F;
 const KEY_H: u8 = 0x23;
 const KEY_O: u8 = 0x18;
+const KEY_P: u8 = 0x19;
 const HIGHLIGHT_COLORS: [(&str, [f32; 3]); 4] = [
     ("yellow", [1.0, 0.92, 0.0]),
     ("green", [0.45, 0.9, 0.45]),
@@ -124,7 +125,7 @@ const SHORTCUTS: &[&str] = &[
     "Visual signatures are markup, not digital signatures",
     "Ctrl+Shift+V inspects stored digital signature fields",
     "Ctrl+Shift+D places an empty digital signature field",
-    "Ctrl+S saves edits; Ctrl+Shift+/ opens this help",
+    "Ctrl+P prints the document (IPP Everywhere); Ctrl+S saves edits; Ctrl+Shift+/ opens this help",
 ];
 /// The chosen region's outline, and a focused form field's.
 const REGION: u32 = 0x00e0457b;
@@ -389,6 +390,8 @@ struct Viewer {
     comment: Option<(usize, String, &'static str)>,
     /// A typed visual signature; it is markup, not a cryptographic signature.
     signature: Option<String>,
+    /// Print dialog requested (`Ctrl+P` / Print button).
+    printing: bool,
     form: Option<Form>,
     /// The focused text field whose form-bar drag began with the primary button.
     text_drag: Option<usize>,
@@ -420,7 +423,7 @@ enum Then { Close, Open }
 
 /// What a dialog's text becomes.
 #[derive(Clone, Copy)]
-enum Asking { Note, Signature, Comment(usize, &'static str) }
+enum Asking { Note, Signature, Comment(usize, &'static str), Print }
 
 /// Where each part of the window is.
 struct Layout { panel: usize, bar: usize, x0: usize, y0: usize, aw: usize, ah: usize }
@@ -1323,6 +1326,7 @@ impl Viewer {
         }
         if ctrl(KEY_V) && key.shift { self.inspect_signatures(); return true; }
         if ctrl(KEY_D) && key.shift { self.place_signature_field(pdf); return true; }
+        if ctrl(KEY_P) { self.printing = true; return true; }
         if ctrl(KEY_S) { self.save(); return true; }
         if ctrl(KEY_H) && key.shift {
             self.highlight_color = (self.highlight_color + 1) % HIGHLIGHT_COLORS.len();
@@ -1547,6 +1551,20 @@ impl Viewer {
         } else if let Some((index, text, kind)) = self.comment.take() {
             let title = if kind == "Note" { "Edit Note" } else { "Highlight Comment" };
             (Dialog::new(title, "Save", vec![(Field::text(if kind == "Note" { "Note" } else { "Comment" }, text, ""), None)], |d| d.text(0).to_string()), Asking::Comment(index, kind))
+        } else if self.printing {
+            self.printing = false;
+            let saved = crate::print::load_saved_printers().into_iter().next().unwrap_or_default();
+            let fields = vec![
+                (Field::text("Printer", saved, "ipp://printer.local:631/ipp/print"), None),
+                (Field::text("Copies", "1", "1..999"), None),
+                (Field::text("Pages", "", "all or e.g. 1-3, 5"), None),
+                (Field::choice("Color", &[("Color", "color"), ("Grayscale", "mono")]), None),
+                (Field::choice("Sides", &[("One-sided", "one-sided"), ("Duplex (long)", "two-sided-long-edge"), ("Duplex (short)", "two-sided-short-edge")]), None),
+                (Field::choice("Media", &[("Letter", "na_letter_8.5x11in"), ("A4", "iso_a4_210x297mm")]), None),
+            ];
+            (Dialog::new("Print PDF", "Print", fields, |d| {
+                format!("{}\n{}\n{}\n{}\n{}\n{}", d.text(0), d.text(1), d.text(2), d.word(3), d.word(4), d.word(5))
+            }), Asking::Print)
         } else { return };
         sex_std::record(&format!("[pdf.dialog] {}", dialog.title));
         self.asking = Some((dialog, asking));
@@ -1566,6 +1584,29 @@ impl Viewer {
             Asking::Comment(index, kind) => {
                 self.comment = Some((index, text, kind));
                 self.comment_key(sex_std::sex_pdx::app_key::Key::new(ENTER, false, false));
+            }
+            Asking::Print => {
+                match crate::print::parse_dialog_payload(&text).and_then(|form| {
+                    let bytes = self.current_bytes()?;
+                    let print_cache = RenderCache::new();
+                    crate::print::submit_pdf_print(&form, pdf, &print_cache, &bytes, &self.name)
+                }) {
+                    Ok(outcome) => {
+                        sex_std::record(&format!(
+                            "[pdf.print] id={} format={} bytes={} pages={} state={}",
+                            outcome.job_id, outcome.format, outcome.bytes, outcome.pages, outcome.state_name
+                        ));
+                        self.status = Some(format!(
+                            "Printed job #{} ({}, {} bytes, {}) to {}",
+                            outcome.job_id, outcome.format, outcome.bytes, outcome.state_name, outcome.printer_uri
+                        ));
+                    }
+                    Err(err) => {
+                        sex_std::record(&format!("[pdf.print.err] {err}"));
+                        dialog.error = err;
+                        self.asking = Some((dialog, Asking::Print));
+                    }
+                }
             }
         }
     }
@@ -2448,7 +2489,7 @@ pub fn main() {
         hits_buf: Vec::new(), sel_rects_buf: Vec::new(), pending_pdf: None,
         reveal: None, letters: Letters::new(),
         path: name, editor, recovered_pending, recovery_fingerprint: None,
-        edit_history: EditHistory::default(), highlight_color: 0, highlight_opacity: 0, region: None, region_drag: None, note: None, comment: None, signature: None, form: None, text_drag: None, annots: Vec::new(),
+        edit_history: EditHistory::default(), highlight_color: 0, highlight_opacity: 0, region: None, region_drag: None, note: None, comment: None, signature: None, printing: false, form: None, text_drag: None, annots: Vec::new(),
         status: recovered_pending.then(|| "Brought back unsaved changes. Ctrl+S saves them to the PDF.".into()),
         want: None, unsaved: None, dialog: None, close_declined: false, quit: false,
         shortcuts: false, shortcuts_top: 0,
