@@ -67,6 +67,11 @@ PINS = (
     ('observer', 'crates/sex-pdx/src/crash_log.rs', '6e709ca65ecda495a9ec2d57f869022b7b50906fcff39da98dbb2fd2ab7a326e'),  # Gemini mw3: optional BOOT services 50..=55 get names and service_pd lookup; no wait change., 2026-12-18
 
     ('timed', 'apps/spindle/src/main.rs', '42047298aa9b356a77cb5e932ce11d4d63ea13b096b8685e9572c223a6a743a6'),  # Gemini mw3: crashes command gains clear/all, names the crashed domain; no wait or timer code changed., 2026-12-18
+    ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:856f461efe3c31a8ca28bed97ba7a9a46919e7461cdcfa3e213d3db165d301d8'),  # Host-arch cfg(target_arch=x86_64) fail-closed guards around syscall0-6; no wait logic change, 2026-12-18
+
+    ('observer', 'crates/sex-pdx/src/crash_log.rs', '234aed31cefa514e7d78c1413025b76bf7664072aa2247bd8fc554595e0a4bd8'),  # Host-arch cfg(target_arch=x86_64) guard only around syscall asm; no observer change, 2026-12-18
+
+    ('timed', 'crates/sex-pdx/src/lib.rs', 'wait-v1:5e975a0433c9b7fdebaecf17e570badf3d756ce35687c285977197ca8554c9a4'),  # Host-arch cfg(target_arch=x86_64) guard only around syscall0-6 asm; no wait logic change, 2026-12-18
 
     ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of master (RTX fold 1501) with the program pool lifecycle grants: both reviewed, grants only at BOOT, 2026-12-18
 

@@ -1631,7 +1631,10 @@ pub mod files {
         /// TSC cycles spent per step of reads, for the one line a long read logs:
         /// offering the buffer, waiting for Files, checking sums, ordinary reads.
         static SPENT: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+        #[cfg(target_arch = "x86_64")]
         fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
+        #[cfg(not(target_arch = "x86_64"))]
+        fn tsc() -> u64 { unreachable!("x86_64 rdtsc invoked on non-x86_64 host") }
         fn spent(step: usize, since: u64) { SPENT[step].fetch_add(tsc().wrapping_sub(since), core::sync::atomic::Ordering::Relaxed); }
         /// Shortest read worth a direct read: below it the copies cost less than the loan.
         const DIRECT_MIN: usize = 1 << 20;

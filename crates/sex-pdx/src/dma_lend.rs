@@ -92,6 +92,7 @@ pub struct Info { pub active: bool, pub domain: u64, pub faults: u64, pub pages_
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Loan { pub device_address: u64, pub pages: u64 }
 
+#[cfg(target_arch = "x86_64")]
 fn call(op: u64, a: u64, b: u64, c: u64, d: u64) -> [u64; 5] {
     let (status, r1, r2, r3, r4): (u64, u64, u64, u64, u64);
     unsafe { core::arch::asm!("syscall",
@@ -100,6 +101,11 @@ fn call(op: u64, a: u64, b: u64, c: u64, d: u64) -> [u64; 5] {
         inlateout("r10") c => r3, inlateout("r8") d => r4,
         out("rcx") _, out("r11") _, options(nostack)); }
     [status, r1, r2, r3, r4]
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn call(_op: u64, _a: u64, _b: u64, _c: u64, _d: u64) -> [u64; 5] {
+    [DENIED, 0, 0, 0, 0]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
