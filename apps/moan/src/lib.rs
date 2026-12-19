@@ -7,6 +7,7 @@ pub mod arpeggiator;
 pub mod audio_graph;
 pub mod automation_fx;
 pub mod conv_reverb;
+pub mod dsp_simd;
 pub mod europarack_ui;
 pub mod lv2_catalog;
 pub mod mastering_chain;
