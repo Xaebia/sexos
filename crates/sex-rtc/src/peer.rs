@@ -168,8 +168,10 @@ pub struct Transceiver {
     pub want_keyframe: bool,
     pli_at: u64,
     pub encoder: Option<crate::vp8::Encoder>,
+    pub opus_encoder: Option<crate::opus::Encoder>,
     pub next_frame_ms: u64,
     pub audio_buf: Vec<i16>,
+    pub opus_buf: Vec<i16>,
     pub audio_ts: u32,
     pub video_ts_base: Option<u64>,
 }
@@ -181,8 +183,8 @@ impl Transceiver {
             source: None, track_id, stream_ids: Vec::new(), encodings: alloc::vec![Encoding::default()], preferences: Vec::new(),
             codecs: Vec::new(), ssrc, cname: cname.into(), stream: RtpStream::new(ssrc, 0, seq), vp8: Default::default(), remote_ssrc: None,
             remote_streams: Vec::new(), remote_track: String::new(), jitter: None, depack: None, rstats: ReceiveStats::default(),
-            sent: SendStats::default(), received: RecvStats::default(), want_keyframe: true, pli_at: 0, encoder: None, next_frame_ms: 0,
-            audio_buf: Vec::new(), audio_ts: 0, video_ts_base: None,
+            sent: SendStats::default(), received: RecvStats::default(), want_keyframe: true, pli_at: 0, encoder: None, opus_encoder: None, next_frame_ms: 0,
+            audio_buf: Vec::new(), opus_buf: Vec::new(), audio_ts: 0, video_ts_base: None,
         }
     }
     pub fn sending(&self) -> bool { !self.stopped && self.current_direction.is_some_and(|d| d.sends()) && self.source.is_some() }
@@ -192,7 +194,7 @@ impl Transceiver {
 
 /// A whole frame that arrived on a transceiver, for the browser to decode.
 #[derive(Clone, Debug)]
-pub struct Received { pub transceiver: usize, pub codec: Codec, pub data: Vec<u8>, pub keyframe: bool, pub timestamp: u32 }
+pub struct Received { pub transceiver: usize, pub codec: Codec, pub data: Vec<u8>, pub keyframe: bool, pub seq: u16, pub timestamp: u32 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -203,6 +205,22 @@ pub enum Event {
     Connection(&'static str),
     /// Media started arriving on transceiver N (its track unmutes).
     Unmute(usize),
+    /// A local or negotiated DataChannel transitioned to `open`.
+    DataChannelOpen { dc_id: u32, stream_id: u16 },
+    /// A remote peer opened a DataChannel via DCEP (`ondatachannel`).
+    DataChannelRemote {
+        dc_id: u32,
+        stream_id: u16,
+        label: String,
+        protocol: String,
+        ordered: bool,
+        max_retransmits: Option<u16>,
+        max_packet_life_time: Option<u16>,
+    },
+    /// A DataChannel message arrived.
+    DataChannelMessage { dc_id: u32, binary: bool, data: Vec<u8> },
+    /// A DataChannel closed.
+    DataChannelClose { dc_id: u32 },
 }
 
 pub struct Peer {
@@ -258,6 +276,11 @@ pub struct Peer {
     pub candidates_remote: Vec<String>,
     mid_counter: u32,
     pub log: Vec<String>,
+    pub sctp: Option<crate::sctp::SctpAssoc>,
+    pub sctp_mid: Option<String>,
+    pub sctp_mline: Option<usize>,
+    pub sctp_negotiated: bool,
+    pending_channels: Vec<crate::sctp::ChannelConfig>,
 }
 
 fn kind_str(k: Kind) -> &'static str { match k { Kind::Audio => "audio", Kind::Video => "video" } }
@@ -295,6 +318,7 @@ impl Peer {
             ext_abs: None, ext_twcc: None, ext_mid: None, next_rtcp: 0, next_nack: 0, next_fb: 0,
             bytes_sent: 0, bytes_received: 0, packets_sent: 0, packets_received: 0, rtt_ms: None,
             candidates_local: Vec::new(), candidates_remote: Vec::new(), mid_counter: 0, log: Vec::new(),
+            sctp: None, sctp_mid: None, sctp_mline: None, sctp_negotiated: false, pending_channels: Vec::new(),
         }
     }
 
@@ -347,7 +371,71 @@ impl Peer {
     /// Whether a new offer would differ from what was last agreed.
     pub fn negotiation_needed(&self) -> bool {
         if self.closed || self.signaling != Signaling::Stable { return false; }
-        self.transceivers.iter().any(|t| if t.stopped { t.negotiated.is_some() } else { t.mid.is_none() || t.mline.is_none() || t.negotiated != Some(t.direction) })
+        let media_needed = self.transceivers.iter().any(|t| if t.stopped { t.negotiated.is_some() } else { t.mid.is_none() || t.mline.is_none() || t.negotiated != Some(t.direction) });
+        let dc_needed = self.has_data_channels() && !self.sctp_negotiated;
+        media_needed || dc_needed
+    }
+
+    pub fn has_data_channels(&self) -> bool {
+        !self.pending_channels.is_empty() || self.sctp.as_ref().is_some_and(|s| !s.channels.is_empty()) || self.sctp_mline.is_some()
+    }
+
+    fn ensure_sctp(&mut self, is_client: bool) -> &mut crate::sctp::SctpAssoc {
+        if self.sctp.is_none() {
+            let seed = self.rng.next_u32();
+            let mut assoc = crate::sctp::SctpAssoc::new(seed, is_client);
+            for cfg in self.pending_channels.drain(..) {
+                let _ = assoc.create_channel(cfg);
+            }
+            self.sctp = Some(assoc);
+        }
+        self.sctp.as_mut().unwrap()
+    }
+
+    pub fn create_data_channel(&mut self, cfg: crate::sctp::ChannelConfig) -> Result<(u32, u16), Error> {
+        if self.closed { return Err(err("InvalidStateError", "The RTCPeerConnection's signalingState is 'closed'.")); }
+        if self.sctp.is_some() {
+            let is_client = self.dtls_role != Some(Role::Server);
+            let sctp = self.ensure_sctp(is_client);
+            sctp.create_channel(cfg).map_err(|m| err("OperationError", m))
+        } else {
+            let is_client = self.dtls_role != Some(Role::Server);
+            let sctp = self.ensure_sctp(is_client);
+            sctp.create_channel(cfg).map_err(|m| err("OperationError", m))
+        }
+    }
+
+    pub fn send_data_channel(&mut self, now: u64, dc_id: u32, binary: bool, data: &[u8]) -> Result<(), Error> {
+        if self.closed { return Err(err("InvalidStateError", "The RTCPeerConnection's signalingState is 'closed'.")); }
+        let sctp = self.sctp.as_mut().ok_or_else(|| err("InvalidStateError", "RTCDataChannel.readyState is not 'open'"))?;
+        sctp.send_message(now, dc_id, binary, data).map_err(|m| err("InvalidStateError", m))?;
+        self.pump(now);
+        Ok(())
+    }
+
+    pub fn close_data_channel(&mut self, dc_id: u32) {
+        let mut evs = Vec::new();
+        if let Some(sctp) = self.sctp.as_mut() {
+            sctp.close_channel(dc_id);
+            while let Some(ev) = sctp.poll_event() {
+                evs.push(ev);
+            }
+        }
+        for ev in evs {
+            self.push_sctp_event(ev);
+        }
+    }
+
+    fn push_sctp_event(&mut self, ev: crate::sctp::SctpEvent) {
+        let mapped = match ev {
+            crate::sctp::SctpEvent::Open { dc_id, stream_id } => Event::DataChannelOpen { dc_id, stream_id },
+            crate::sctp::SctpEvent::RemoteChannel { dc_id, stream_id, label, protocol, ordered, max_retransmits, max_packet_life_time } => {
+                Event::DataChannelRemote { dc_id, stream_id, label, protocol, ordered, max_retransmits, max_packet_life_time }
+            }
+            crate::sctp::SctpEvent::Message { dc_id, binary, data } => Event::DataChannelMessage { dc_id, binary, data },
+            crate::sctp::SctpEvent::Close { dc_id } => Event::DataChannelClose { dc_id },
+        };
+        self.events.push_back(mapped);
     }
 
     fn ensure_agent(&mut self, controlling: bool) {
@@ -450,18 +538,41 @@ impl Peer {
         s
     }
 
+    fn sctp_section(&self, mid: &str, setup: &str) -> String {
+        let (ufrag, pwd) = self.credentials();
+        let mut s = String::new();
+        let _ = write!(s, "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\n");
+        let _ = write!(s, "a=ice-ufrag:{ufrag}\r\na=ice-pwd:{pwd}\r\na=ice-options:trickle\r\na=fingerprint:{}\r\na=setup:{setup}\r\n", self.certificate.fingerprint().to_sdp());
+        let _ = write!(s, "a=mid:{mid}\r\na=sctp-port:{}\r\na=max-message-size:{}\r\n", crate::sctp::SCTP_DEFAULT_PORT, crate::sctp::MAX_MESSAGE_SIZE);
+        s
+    }
+
     pub fn create_offer(&mut self, _ice_restart: bool) -> Result<String, Error> {
         if self.closed { return Err(err("InvalidStateError", "The RTCPeerConnection's signalingState is 'closed'.")); }
         self.ensure_agent(true);
         self.assign_mids();
         let order = self.mline_order();
-        let mids: Vec<String> = order.iter().filter(|&&i| !self.transceivers[i].stopped).filter_map(|&i| self.transceivers[i].mid.clone()).collect();
+        let mut mids: Vec<String> = order.iter().filter(|&&i| !self.transceivers[i].stopped).filter_map(|&i| self.transceivers[i].mid.clone()).collect();
+        if self.has_data_channels() && self.sctp_mid.is_none() {
+            let used: Vec<String> = mids.clone();
+            loop {
+                let m = self.mid_counter.to_string();
+                self.mid_counter += 1;
+                if !used.contains(&m) { self.sctp_mid = Some(m); break; }
+            }
+        }
+        if let Some(m) = &self.sctp_mid {
+            if !mids.contains(m) { mids.push(m.clone()); }
+        }
         let mut s = self.session_head(&mids);
         let ext: [(u8, &str); 3] = [(1, ABS_SEND_TIME), (3, TWCC), (4, SDES_MID)];
         for &i in &order {
             let t = &self.transceivers[i];
             let codecs: Vec<(Codec, u8, Option<String>)> = self.codec_list(t).into_iter().map(|(c, p)| (c, p, None)).collect();
             s.push_str(&self.media_section(t, &codecs, "actpass", t.direction, &ext));
+        }
+        if let Some(mid) = self.sctp_mid.clone() {
+            s.push_str(&self.sctp_section(&mid, "actpass"));
         }
         self.last_offer = Some(s.clone());
         Ok(s)
@@ -478,9 +589,16 @@ impl Peer {
         let mut mids = Vec::new();
         let mut body = String::new();
         for (mi, m) in remote.media.iter().enumerate() {
+            if m.kind == "application" && m.proto.contains("SCTP") && !m.rejected() {
+                let mid = self.sctp_mid.clone().or_else(|| m.mid().map(String::from)).unwrap_or_else(|| format!("{mi}"));
+                if bundle.as_ref().map_or(true, |b| b.mids.contains(&mid)) {
+                    mids.push(mid.clone());
+                }
+                body.push_str(&self.sctp_section(&mid, "active"));
+                continue;
+            }
             let ti = order.iter().copied().find(|&i| self.transceivers[i].mline == Some(mi));
             let Some(ti) = ti else {
-                // An m-line we do not take (a data channel): rejected.
                 let _ = write!(body, "m={} 0 {} {}\r\nc=IN IP4 0.0.0.0\r\n", m.kind, m.proto, m.formats.first().map_or("0", |f| f.as_str()));
                 if let Some(mid) = m.mid() { let _ = write!(body, "a=mid:{mid}\r\n"); }
                 continue;
@@ -536,6 +654,7 @@ impl Peer {
                 // m-line positions are now fixed.
                 let order = self.mline_order();
                 for (pos, &i) in order.iter().enumerate() { self.transceivers[i].mline = Some(pos); }
+                if self.sctp_mid.is_some() { self.sctp_mline = Some(order.len()); }
                 self.local = Some((SdpType::Offer, sdp));
                 self.signaling = Signaling::HaveLocalOffer;
             }
@@ -591,6 +710,12 @@ impl Peer {
                 self.ensure_agent(false);
                 // Match each m-line to a transceiver: by mid, else one addTrack made.
                 for (mi, m) in s.media.iter().enumerate() {
+                    if m.kind == "application" && m.proto.contains("SCTP") && !m.rejected() {
+                        self.sctp_mid = m.mid().map(String::from).or_else(|| Some(format!("{mi}")));
+                        self.sctp_mline = Some(mi);
+                        self.ensure_sctp(false);
+                        continue;
+                    }
                     let kind = match m.kind.as_str() { "audio" => Kind::Audio, "video" => Kind::Video, _ => continue };
                     let mid = m.mid().map(String::from);
                     let found = self.transceivers.iter().position(|t| t.mid.is_some() && t.mid == mid)
@@ -635,6 +760,9 @@ impl Peer {
                 }
                 self.remote = Some((ty, sdp.into()));
                 if ty == SdpType::Answer {
+                    if s.media.iter().any(|m| m.kind == "application" && m.proto.contains("SCTP") && !m.rejected()) {
+                        self.sctp_negotiated = true;
+                    }
                     self.apply_negotiated(&local, &s, true);
                     self.signaling = Signaling::Stable;
                     self.current_local = self.local.clone();
@@ -695,6 +823,9 @@ impl Peer {
             }
         }
         self.stable_transceivers = self.transceivers.len();
+        if self.sctp_mline.is_some() {
+            self.sctp_negotiated = true;
+        }
     }
 
     pub fn add_ice_candidate(&mut self, now: u64, line: &str) -> Result<(), Error> {
@@ -766,7 +897,7 @@ impl Peer {
     }
 
     fn mid_of(&self) -> String {
-        self.mline_order().first().and_then(|&i| self.transceivers[i].mid.clone()).unwrap_or_else(|| String::from("0"))
+        self.mline_order().first().and_then(|&i| self.transceivers[i].mid.clone()).or_else(|| self.sctp_mid.clone()).unwrap_or_else(|| String::from("0"))
     }
 
     /// Moves ICE and DTLS along: their events and their datagrams.
@@ -822,10 +953,44 @@ impl Peer {
                     self.dtls_state = "connected";
                     self.update_connection();
                     for t in self.transceivers.iter_mut() { t.want_keyframe = true; }
+                    if self.has_data_channels() {
+                        let is_client = self.dtls.as_ref().is_some_and(|d| d.role() == Role::Client);
+                        self.ensure_sctp(is_client).start(now);
+                    }
                 }
                 sex_dtls::Event::Closed => { self.dtls_state = "closed"; self.update_connection(); }
-                sex_dtls::Event::Data(_) => {} // SCTP: no data channels yet
+                sex_dtls::Event::Data(bytes) => {
+                    if self.sctp.is_none() {
+                        let is_client = self.dtls.as_ref().is_some_and(|d| d.role() == Role::Client);
+                        self.ensure_sctp(is_client);
+                    }
+                    if let Some(sctp) = self.sctp.as_mut() {
+                        sctp.handle_packet(now, &bytes);
+                    }
+                }
             }
+        }
+        // Flush outbound SCTP packets through DTLS -> ICE.
+        if let (Some(sctp), Some(dtls)) = (self.sctp.as_mut(), self.dtls.as_mut()) {
+            if dtls.is_connected() {
+                while let Some(pkt) = sctp.poll_transmit() {
+                    let _ = dtls.send(&pkt);
+                }
+            }
+        }
+        if selected {
+            while let Some(rec) = self.dtls.as_mut().and_then(|d| d.poll_transmit()) {
+                if let Some(t) = self.agent.as_mut().and_then(|a| a.send(&rec)) { self.out.push_back((t.route, t.data)); }
+            }
+        }
+        let mut sctp_evs = Vec::new();
+        if let Some(sctp) = self.sctp.as_mut() {
+            while let Some(ev) = sctp.poll_event() {
+                sctp_evs.push(ev);
+            }
+        }
+        for ev in sctp_evs {
+            self.push_sctp_event(ev);
         }
     }
 
@@ -901,12 +1066,13 @@ impl Peer {
         let Some(codec) = t.codecs.iter().find(|c| c.pt == *pt).map(|c| c.codec) else { return };
         while let Some(pkts) = jb.pop(now) {
             let ts = pkts.last().map_or(0, |p| p.timestamp);
+            let seq = pkts.last().map_or(0, |p| p.seq);
             let mut got = None;
             for p in &pkts { if let Some(f) = dp.push(&p.payload, p.marker) { got = Some(f); } }
             if let Some(f) = got {
                 t.received.frames += 1;
                 if f.keyframe { t.received.keyframes += 1; }
-                self.frames.push_back(Received { transceiver: ti, codec, data: f.data, keyframe: f.keyframe, timestamp: ts });
+                self.frames.push_back(Received { transceiver: ti, codec, data: f.data, keyframe: f.keyframe, seq, timestamp: ts });
             }
         }
     }
@@ -1064,6 +1230,9 @@ impl Peer {
         if let Some(a) = self.agent.as_mut() { a.handle_timeout(now); }
         if let Some(d) = self.dtls.as_mut() {
             if d.handle_timeout(now).is_err() { self.dtls_state = "failed"; self.update_connection(); }
+        }
+        if let Some(sctp) = self.sctp.as_mut() {
+            sctp.handle_timeout(now);
         }
         if self.media_ready() {
             if now >= self.next_nack {

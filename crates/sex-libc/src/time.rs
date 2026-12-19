@@ -271,6 +271,249 @@ pub unsafe extern "C" fn localtime(t: *const i64) -> *mut tm {
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub extern "C" fn difftime(end: i64, start: i64) -> f64 { (end - start) as f64 }
 
+fn parse_uint(s: &[u8], max_digits: usize, min: i64, max: i64) -> Option<(i64, usize)> {
+    let mut n = 0usize;
+    let mut val = 0i64;
+    while n < s.len() && n < max_digits && s[n].is_ascii_digit() {
+        val = val * 10 + (s[n] - b'0') as i64;
+        n += 1;
+    }
+    if n == 0 || val < min || val > max { None } else { Some((val, n)) }
+}
+
+fn match_ci_word(s: &[u8], list: &[&[u8]]) -> Option<(usize, usize)> {
+    // Prefer longest match (full name before 3-letter abbreviation).
+    for (idx, &full) in list.iter().enumerate() {
+        if s.len() >= full.len() && s[..full.len()].eq_ignore_ascii_case(full) {
+            return Some((idx, full.len()));
+        }
+    }
+    for (idx, &full) in list.iter().enumerate() {
+        if s.len() >= 3 && s[..3].eq_ignore_ascii_case(&full[..3]) {
+            return Some((idx, 3));
+        }
+    }
+    None
+}
+
+fn parse_fmt(s: &[u8], fmt: &[u8], t: &mut tm, ampm: &mut Option<bool>) -> Option<usize> {
+    let mut si = 0usize;
+    let mut fi = 0usize;
+    while fi < fmt.len() {
+        if fmt[fi].is_ascii_whitespace() {
+            while fi < fmt.len() && fmt[fi].is_ascii_whitespace() { fi += 1; }
+            while si < s.len() && s[si].is_ascii_whitespace() { si += 1; }
+            continue;
+        }
+        if fmt[fi] != b'%' {
+            if si >= s.len() || s[si] != fmt[fi] { return None; }
+            si += 1;
+            fi += 1;
+            continue;
+        }
+        if fi + 1 >= fmt.len() { return None; }
+        let mut c = fmt[fi + 1];
+        let mut step = 2usize;
+        if (c == b'E' || c == b'O') && fi + 2 < fmt.len() {
+            c = fmt[fi + 2];
+            step = 3;
+        }
+        match c {
+            b'%' => {
+                if si >= s.len() || s[si] != b'%' { return None; }
+                si += 1;
+            }
+            b'n' | b't' => {
+                while si < s.len() && s[si].is_ascii_whitespace() { si += 1; }
+            }
+            b'Y' => {
+                let (v, used) = parse_uint(&s[si..], 4, 0, 9999)?;
+                t.tm_year = (v - 1900) as c_int;
+                si += used;
+            }
+            b'y' => {
+                let (v, used) = parse_uint(&s[si..], 2, 0, 99)?;
+                t.tm_year = (if v <= 68 { v + 100 } else { v }) as c_int;
+                si += used;
+            }
+            b'C' => {
+                let (v, used) = parse_uint(&s[si..], 2, 0, 99)?;
+                let rem = (t.tm_year as i64 + 1900).rem_euclid(100);
+                t.tm_year = (v * 100 + rem - 1900) as c_int;
+                si += used;
+            }
+            b'm' => {
+                let (v, used) = parse_uint(&s[si..], 2, 1, 12)?;
+                t.tm_mon = (v - 1) as c_int;
+                si += used;
+            }
+            b'd' | b'e' => {
+                if c == b'e' {
+                    while si < s.len() && s[si] == b' ' { si += 1; }
+                }
+                let (v, used) = parse_uint(&s[si..], 2, 1, 31)?;
+                t.tm_mday = v as c_int;
+                si += used;
+            }
+            b'H' => {
+                let (v, used) = parse_uint(&s[si..], 2, 0, 23)?;
+                t.tm_hour = v as c_int;
+                *ampm = None;
+                si += used;
+            }
+            b'I' => {
+                let (v, used) = parse_uint(&s[si..], 2, 1, 12)?;
+                t.tm_hour = (v % 12) as c_int;
+                if *ampm == Some(true) { t.tm_hour += 12; }
+                si += used;
+            }
+            b'M' => {
+                let (v, used) = parse_uint(&s[si..], 2, 0, 59)?;
+                t.tm_min = v as c_int;
+                si += used;
+            }
+            b'S' => {
+                let (v, used) = parse_uint(&s[si..], 2, 0, 60)?;
+                t.tm_sec = v as c_int;
+                si += used;
+            }
+            b'j' => {
+                let (v, used) = parse_uint(&s[si..], 3, 1, 366)?;
+                t.tm_yday = (v - 1) as c_int;
+                si += used;
+            }
+            b'w' => {
+                let (v, used) = parse_uint(&s[si..], 1, 0, 6)?;
+                t.tm_wday = v as c_int;
+                si += used;
+            }
+            b'u' => {
+                let (v, used) = parse_uint(&s[si..], 1, 1, 7)?;
+                t.tm_wday = if v == 7 { 0 } else { v as c_int };
+                si += used;
+            }
+            b'a' | b'A' => {
+                let (idx, used) = match_ci_word(&s[si..], &DAYS)?;
+                t.tm_wday = idx as c_int;
+                si += used;
+            }
+            b'b' | b'B' | b'h' => {
+                let (idx, used) = match_ci_word(&s[si..], &MONTHS)?;
+                t.tm_mon = idx as c_int;
+                si += used;
+            }
+            b'p' => {
+                if s[si..].len() < 2 { return None; }
+                if s[si..si + 2].eq_ignore_ascii_case(b"am") {
+                    if t.tm_hour >= 12 { t.tm_hour -= 12; }
+                    *ampm = Some(false);
+                } else if s[si..si + 2].eq_ignore_ascii_case(b"pm") {
+                    if t.tm_hour < 12 { t.tm_hour += 12; }
+                    *ampm = Some(true);
+                } else {
+                    return None;
+                }
+                si += 2;
+            }
+            b'T' | b'X' => si += parse_fmt(&s[si..], b"%H:%M:%S", t, ampm)?,
+            b'R' => si += parse_fmt(&s[si..], b"%H:%M", t, ampm)?,
+            b'D' | b'x' => si += parse_fmt(&s[si..], b"%m/%d/%y", t, ampm)?,
+            b'F' => si += parse_fmt(&s[si..], b"%Y-%m-%d", t, ampm)?,
+            b'r' => si += parse_fmt(&s[si..], b"%I:%M:%S %p", t, ampm)?,
+            b'c' => si += parse_fmt(&s[si..], b"%a %b %e %H:%M:%S %Y", t, ampm)?,
+            b'z' => {
+                if si >= s.len() { return None; }
+                if s[si] == b'Z' || s[si] == b'z' {
+                    t.tm_gmtoff = 0;
+                    si += 1;
+                } else if s[si] == b'+' || s[si] == b'-' {
+                    let sign = if s[si] == b'-' { -1i64 } else { 1i64 };
+                    si += 1;
+                    let (hh, u1) = parse_uint(&s[si..], 2, 0, 23)?;
+                    si += u1;
+                    let mut mm = 0i64;
+                    if si < s.len() && s[si] == b':' { si += 1; }
+                    if let Some((m, u2)) = parse_uint(&s[si..], 2, 0, 59) {
+                        mm = m;
+                        si += u2;
+                    }
+                    t.tm_gmtoff = (sign * (hh * 3600 + mm * 60)) as c_long;
+                } else {
+                    return None;
+                }
+            }
+            b'Z' => {
+                let start = si;
+                while si < s.len() && s[si].is_ascii_alphabetic() { si += 1; }
+                if si == start { return None; }
+                let z = &s[start..si];
+                if z.eq_ignore_ascii_case(b"UTC") || z.eq_ignore_ascii_case(b"GMT") || z.eq_ignore_ascii_case(b"Z") {
+                    t.tm_gmtoff = 0;
+                }
+            }
+            b's' => {
+                let neg = s.get(si) == Some(&b'-');
+                if neg { si += 1; }
+                let (v, used) = parse_uint(&s[si..], 19, 0, i64::MAX)?;
+                si += used;
+                *t = civil(if neg { -v } else { v });
+            }
+            _ => return None,
+        }
+        fi += step;
+    }
+    Some(si)
+}
+
+/// Parses date/time string `s` according to `fmt` into `tm`, returning a pointer to
+/// the first unparsed character in `s`, or NULL on failure.
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+pub unsafe extern "C" fn strptime(s: *const c_char, fmt: *const c_char, tm: *mut tm) -> *mut c_char {
+    if s.is_null() || fmt.is_null() || tm.is_null() { return core::ptr::null_mut(); }
+    let s_bytes = unsafe { core::slice::from_raw_parts(s.cast::<u8>(), crate::string::strnlen(s, usize::MAX)) };
+    let fmt_bytes = unsafe { core::slice::from_raw_parts(fmt.cast::<u8>(), crate::string::strnlen(fmt, usize::MAX)) };
+    let mut ampm = None;
+    let out = unsafe { &mut *tm };
+    match parse_fmt(s_bytes, fmt_bytes, out, &mut ampm) {
+        Some(used) => unsafe { s.add(used) as *mut c_char },
+        None => core::ptr::null_mut(),
+    }
+}
+
+static UTC_NAME: [c_char; 4] = [b'U' as c_char, b'T' as c_char, b'C' as c_char, 0];
+
+#[repr(transparent)]
+pub struct SyncCharPtr(pub *mut c_char);
+unsafe impl Sync for SyncCharPtr {}
+
+/// POSIX `<time.h>` timezone globals (`extern char *tzname[2]; extern int daylight; extern long timezone;`).
+/// SexOS clocks report UTC, so both standard and DST names point to `"UTC"`.
+#[allow(non_upper_case_globals)]
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+pub static mut tzname: [SyncCharPtr; 2] = [
+    SyncCharPtr(UTC_NAME.as_ptr().cast_mut()),
+    SyncCharPtr(UTC_NAME.as_ptr().cast_mut()),
+];
+#[allow(non_upper_case_globals)]
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+pub static mut daylight: c_int = 0;
+#[allow(non_upper_case_globals)]
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+pub static mut timezone: c_long = 0;
+
+/// POSIX `tzset`: keeps `tzname`, `daylight`, and `timezone` initialized to UTC.
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+pub extern "C" fn tzset() {
+    unsafe {
+        let utc = UTC_NAME.as_ptr().cast_mut();
+        let tz = core::ptr::addr_of_mut!(tzname);
+        (*tz)[0] = SyncCharPtr(utc);
+        (*tz)[1] = SyncCharPtr(utc);
+        *core::ptr::addr_of_mut!(daylight) = 0;
+        *core::ptr::addr_of_mut!(timezone) = 0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,5 +532,50 @@ mod tests {
         let n = unsafe { strftime(out.as_mut_ptr(), 32, b"%c|%p|%j\0".as_ptr().cast(), &civil(86_399)) };
         let s: Vec<u8> = out[..n].iter().map(|&c| c as u8).collect();
         assert_eq!(s, b"Thu Jan  1 23:59:59 1970|PM|001");
+    }
+
+    #[test]
+    fn strptime_parses_iso_http_and_12h() {
+        let zero_tm = || tm {
+            tm_sec: 0, tm_min: 0, tm_hour: 0, tm_mday: 0, tm_mon: 0, tm_year: 0,
+            tm_wday: 0, tm_yday: 0, tm_isdst: 0, tm_gmtoff: 0, tm_zone: core::ptr::null(),
+        };
+        unsafe {
+            let mut parsed = zero_tm();
+            let input = b"2026-12-18T14:03:15+02:30 tail\0";
+            let rest = strptime(input.as_ptr().cast(), b"%FT%T%z\0".as_ptr().cast(), &mut parsed);
+            assert!(!rest.is_null());
+            assert_eq!(rest as usize - input.as_ptr() as usize, 25);
+            assert_eq!((parsed.tm_year + 1900, parsed.tm_mon + 1, parsed.tm_mday), (2026, 12, 18));
+            assert_eq!((parsed.tm_hour, parsed.tm_min, parsed.tm_sec, parsed.tm_gmtoff), (14, 3, 15, 2 * 3600 + 30 * 60));
+
+            let mut http = zero_tm();
+            let rfc = b"Fri, 08 May 2026 09:05:01 GMT\0";
+            let end = strptime(rfc.as_ptr().cast(), b"%a, %d %b %Y %H:%M:%S %Z\0".as_ptr().cast(), &mut http);
+            assert!(!end.is_null());
+            assert_eq!(*end, 0);
+            assert_eq!((http.tm_wday, http.tm_mday, http.tm_mon + 1, http.tm_year + 1900), (5, 8, 5, 2026));
+
+            let mut ampm = zero_tm();
+            assert!(!strptime(b"11:45:09 PM\0".as_ptr().cast(), b"%r\0".as_ptr().cast(), &mut ampm).is_null());
+            assert_eq!((ampm.tm_hour, ampm.tm_min, ampm.tm_sec), (23, 45, 9));
+
+            let mut bad = zero_tm();
+            assert!(strptime(b"not-a-date\0".as_ptr().cast(), b"%Y-%m-%d\0".as_ptr().cast(), &mut bad).is_null());
+        }
+    }
+
+    #[test]
+    fn tzname_and_tzset_report_utc() {
+        tzset();
+        unsafe {
+            let tz = &*core::ptr::addr_of!(tzname);
+            let s0 = core::ffi::CStr::from_ptr(tz[0].0.cast_const());
+            let s1 = core::ffi::CStr::from_ptr(tz[1].0.cast_const());
+            assert_eq!(s0.to_str().unwrap(), "UTC");
+            assert_eq!(s1.to_str().unwrap(), "UTC");
+            assert_eq!(core::ptr::addr_of!(daylight).read(), 0);
+            assert_eq!(core::ptr::addr_of!(timezone).read(), 0);
+        }
     }
 }

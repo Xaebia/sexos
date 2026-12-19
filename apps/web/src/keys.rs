@@ -32,6 +32,8 @@ impl Browser {
             // Ctrl+T: a new tab; from a private tab it is private too, from a container
             // tab it is an ordinary one (as in Firefox).
             0x14 => { let b = if self.jarbox == Jarbox::Private { Jarbox::Private } else { Jarbox::Own }; self.new_tab(None, b) }
+            // Ctrl+Alt+P: pin or unpin the active tab.
+            0x19 if key.alt && !key.shift => self.toggle_pin_tab(),
             // Ctrl+Shift+P: a private tab. Ctrl+Shift+1..4: a tab in that container.
             0x19 if key.shift => self.new_tab(None, Jarbox::Private),
             0x02..=0x05 if key.shift => self.new_tab(None, Jarbox::Container((key.code - 0x01) as u8)),

@@ -161,6 +161,21 @@ pub struct Document {
     pub audio_alive: alloc::rc::Rc<()>,
     /// The page's `MediaRecorder`s: calls for the browser and pieces for the page.
     pub recorders: crate::recorder::Recorders,
+    /// Optional Mesa NVK hardware GPU bridge factory attached when `<canvas>` initializes WebGL/WebGPU.
+    pub gpu_driver_factory: Option<alloc::rc::Rc<dyn Fn() -> Option<(alloc::boxed::Box<dyn sex_gl::GpuDriverBridge>, sex_gl::GpuDeviceInfo)>>>,
+    /// OS file picker callback `(multiple, accept) -> Vec<(filename, bytes)>`.
+    pub file_picker: Option<alloc::rc::Rc<dyn Fn(bool, &str) -> Vec<(String, Vec<u8>)>>>,
+    /// Files selected by the user for `<input type="file">`, keyed by monotonic file id.
+    pub picked_files: Vec<(u32, String, Vec<u8>)>,
+    next_file_id: u32,
+    /// Service Worker engine bridge (`(owner, args) -> Option<String>`).
+    pub service_worker: Option<alloc::rc::Rc<dyn Fn(u64, &[&str]) -> Option<String>>>,
+    /// WebAuthn / Passkey / FedCM / OAuth credentials bridge (`(owner, args) -> Option<String>`).
+    pub credentials: Option<alloc::rc::Rc<dyn Fn(u64, &[&str]) -> Option<String>>>,
+    /// HTTP/3 WebTransport control bridge (`(owner, args) -> Option<String>`).
+    pub webtransport: Option<alloc::rc::Rc<dyn Fn(u64, &[&str]) -> Option<String>>>,
+    /// HTTP/3 WebTransport binary stream/datagram bridge (`(owner, args) -> Option<Vec<u8>>`).
+    pub webtransport_bytes: Option<alloc::rc::Rc<dyn Fn(u64, &[&[u8]]) -> Option<Vec<u8>>>>,
 }
 
 /// What a page asked of its WebSockets.
@@ -274,7 +289,7 @@ fn rough_measure(font: &str, text: &str) -> i32 {
 
 impl Document {
     pub fn new(dom: Dom, url: &str, viewport: (i32, i32), clock: fn() -> u64) -> Self {
-        Self { canvas_pixels: None, #[cfg(feature = "jit-profile")] query_profile: Vec::new(), #[cfg(feature = "jit-profile")] profile_clock: None, selectors: Vec::new(), resource_owner: NEXT_RESOURCE_OWNER.fetch_add(1, Ordering::Relaxed), source_policies: Default::default(), source_policy_overflow: false, dom, url: String::from(url), history: None, viewport, dirty: false, log: Vec::new(), navigate: None, navigate_post: None, navigate_type: String::new(), referrer: String::new(), parent_origin: None, outbox: Vec::new(), rects: Vec::new(), layers: Vec::new(), pointer_events: Vec::new(), clock, stop: None, canvas_queue: Vec::new(), measure: rough_measure, gl: Default::default(), pictures: Vec::new(), fetches: Vec::new(), fetch_aborts: Vec::new(), classic_scripts: Vec::new(), picture_asks: Vec::new(), bodies: Vec::new(), media: Vec::new(), media_bytes: Vec::new(), mse_trace: Vec::new(), heads: Vec::new(), next_fetch: 0, cookies: None, wall: || 0, clock_epoch_ns: 0, storage: None, ws_asks: Vec::new(), ws_in: Vec::new(), next_ws: 0, modules: Default::default(), modules_wanted: Vec::new(), import_map: Vec::new(), code_cache: None, capture: None, capture_asks: Vec::new(), capture_use: None, rtc: None, screen_use: None, recorders: Default::default(), audio: None, audio_alive: alloc::rc::Rc::new(()), ext_key: String::new(), ext_outbox: Vec::new(), ext_tab: String::new(), wasm: Default::default(), workers: Default::default() }
+        Self { canvas_pixels: None, #[cfg(feature = "jit-profile")] query_profile: Vec::new(), #[cfg(feature = "jit-profile")] profile_clock: None, selectors: Vec::new(), resource_owner: NEXT_RESOURCE_OWNER.fetch_add(1, Ordering::Relaxed), source_policies: Default::default(), source_policy_overflow: false, dom, url: String::from(url), history: None, viewport, dirty: false, log: Vec::new(), navigate: None, navigate_post: None, navigate_type: String::new(), referrer: String::new(), parent_origin: None, outbox: Vec::new(), rects: Vec::new(), layers: Vec::new(), pointer_events: Vec::new(), clock, stop: None, canvas_queue: Vec::new(), measure: rough_measure, gl: Default::default(), pictures: Vec::new(), fetches: Vec::new(), fetch_aborts: Vec::new(), classic_scripts: Vec::new(), picture_asks: Vec::new(), bodies: Vec::new(), media: Vec::new(), media_bytes: Vec::new(), mse_trace: Vec::new(), heads: Vec::new(), next_fetch: 0, cookies: None, wall: || 0, clock_epoch_ns: 0, storage: None, ws_asks: Vec::new(), ws_in: Vec::new(), next_ws: 0, modules: Default::default(), modules_wanted: Vec::new(), import_map: Vec::new(), code_cache: None, capture: None, capture_asks: Vec::new(), capture_use: None, rtc: None, screen_use: None, recorders: Default::default(), gpu_driver_factory: None, file_picker: None, picked_files: Vec::new(), next_file_id: 1, service_worker: None, credentials: None, webtransport: None, webtransport_bytes: None, audio: None, audio_alive: alloc::rc::Rc::new(()), ext_key: String::new(), ext_outbox: Vec::new(), ext_tab: String::new(), wasm: Default::default(), workers: Default::default() }
     }
 
     /// Takes each element's laid-out box from the browser's layout, for
@@ -513,6 +528,14 @@ impl Page for Document {
                 let i = self.bodies.iter().position(|(n, _)| *n == id)?;
                 return Some(self.bodies.swap_remove(i).1);
             }
+            op::FILE_BYTES => {
+                let fid: u32 = text(0).parse().ok()?;
+                return self.picked_files.iter().find(|(id, ..)| *id == fid).map(|(_, _, data)| data.clone());
+            }
+            op::WEBTRANSPORT_BYTES => {
+                let f = self.webtransport_bytes.clone()?;
+                return f(self.resource_owner, a);
+            }
             _ => {}
         }
         let node: NodeId = text(0).parse().ok()?;
@@ -533,10 +556,17 @@ impl Page for Document {
             }
             op::GL_QUERY => {
                 if text(1) == "init" {
-                    // init W H ALPHA: makes (or keeps) the canvas's context.
+                    // init W H ALPHA: makes (or keeps) the canvas's context, attaching NVK driver when present.
                     let (w, h) = (text(2).parse().unwrap_or(300), text(3).parse().unwrap_or(150));
                     let alpha = text(4) != "0";
-                    self.gl.by_node.entry(node).or_insert_with(|| crate::webgl::GlCanvas::new(w, h, alpha));
+                    let factory = self.gpu_driver_factory.as_ref();
+                    self.gl.by_node.entry(node).or_insert_with(|| {
+                        let mut c = crate::webgl::GlCanvas::new(w, h, alpha);
+                        if let Some((drv, info)) = factory.and_then(|f| f()) {
+                            c.attach_gpu_driver(drv, info);
+                        }
+                        c
+                    });
                     return Some(Vec::from(&b"1"[..]));
                 }
                 if text(1) == "share-texture" {
@@ -622,6 +652,35 @@ impl Page for Document {
             op::RTC => {
                 let f = self.rtc.clone()?;
                 return f(self.resource_owner, a);
+            }
+            op::FILE_PICK => {
+                let picker = self.file_picker.clone()?;
+                let multiple = a.first().is_some_and(|v| *v == "1");
+                let accept = a.get(1).copied().unwrap_or("");
+                let chosen = picker(multiple, accept);
+                if chosen.is_empty() { return Some(String::new()); }
+                let mut out = Vec::with_capacity(chosen.len());
+                for (name, bytes) in chosen {
+                    let fid = self.next_file_id;
+                    self.next_file_id = self.next_file_id.wrapping_add(1).max(1);
+                    let len = bytes.len();
+                    if self.picked_files.len() >= 32 { self.picked_files.remove(0); }
+                    self.picked_files.push((fid, name.clone(), bytes));
+                    out.push(format!("{fid}\t{name}\t{len}"));
+                }
+                return Some(out.join("\n"));
+            }
+            op::SERVICE_WORKER => {
+                let sw = self.service_worker.clone()?;
+                return sw(self.resource_owner, a);
+            }
+            op::CREDENTIALS => {
+                let cr = self.credentials.clone()?;
+                return cr(self.resource_owner, a);
+            }
+            op::WEBTRANSPORT => {
+                let wt = self.webtransport.clone()?;
+                return wt(self.resource_owner, a);
             }
             op::IDB => {
                 let store = self.storage.clone()?;
@@ -778,11 +837,22 @@ impl Page for Document {
                 Some(attrs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join("\n"))
             }
             op::VIEWPORT => Some(format!("{},{}", self.viewport.0, self.viewport.1)),
-            op::NAVIGATE => { self.navigate = Some(String::from(*a.first()?)); self.navigate_post = a.get(1).filter(|m| m.eq_ignore_ascii_case("post")).map(|_| String::from(a.get(2).copied().unwrap_or("")));
+            op::NAVIGATE => {
+                let target = a.first().copied()?.trim();
+                let lower = target.to_ascii_lowercase();
+                let is_privileged = (lower.starts_with("about:") && lower != "about:blank")
+                    || target.starts_with('@')
+                    || lower.starts_with("kaleidoscope-extension://");
+                if is_privileged && !self.url.starts_with("about:") {
+                    return None;
+                }
+                self.navigate = Some(String::from(target));
+                self.navigate_post = a.get(1).filter(|m| m.eq_ignore_ascii_case("post")).map(|_| String::from(a.get(2).copied().unwrap_or("")));
                 // Only the form encodings a page may choose.
                 let ty = a.get(3).copied().unwrap_or("");
                 self.navigate_type = if ty.starts_with("multipart/form-data; boundary=") || ty == "text/plain" { String::from(ty) } else { String::new() };
-                None }
+                None
+            }
             op::CLICKABLE => {
                 let n = self.element(a.first())?;
                 if self.dom.clickable.insert(n) { self.dirty = true; }
@@ -986,3 +1056,26 @@ pub fn import_map(base: &str, json: &str) -> Vec<(String, String)> {
 }
 
 pub(crate) fn strip_fragment(url: &str) -> &str { url.split('#').next().unwrap_or("") }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_page_cannot_navigate_to_action_about_urls() {
+        let mut doc = Document::new(sex_html::dom::Dom::new(), "https://evil.example/", (800, 600), || 0);
+        assert_eq!(doc.call(op::NAVIGATE, &["about:extensions?remove=adblock"]), None);
+        assert_eq!(doc.navigate, None);
+        assert_eq!(doc.call(op::NAVIGATE, &["ABOUT:HTTP?url=http://evil.example/"]), None);
+        assert_eq!(doc.navigate, None);
+        assert_eq!(doc.call(op::NAVIGATE, &["@Kaleidoscope/bookmarks.tsv"]), None);
+        assert_eq!(doc.navigate, None);
+        assert_eq!(doc.call(op::NAVIGATE, &["about:blank"]), None);
+        assert_eq!(doc.navigate.as_deref(), Some("about:blank"));
+
+        // Internal about:extensions page may submit its own action query.
+        let mut ext_doc = Document::new(sex_html::dom::Dom::new(), "about:extensions", (800, 600), || 0);
+        let _ = ext_doc.call(op::NAVIGATE, &["about:extensions?toggle=demo"]);
+        assert_eq!(ext_doc.navigate.as_deref(), Some("about:extensions?toggle=demo"));
+    }
+}
