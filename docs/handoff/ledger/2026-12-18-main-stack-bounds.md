@@ -19,3 +19,7 @@ Same PR, also for WebKit (WTF FileSystemPOSIX volume free space): `statvfs` and
 `sys_sexos_statfs` in sex-std and a windowless `sex_app::files::direct::space`
 (Files' STATFS). `fstatvfs` answers for the program's folder's disk (one volume).
 The LLVM host crate's fake statvfs copies are removed. cxxhello checks it (47).
+
+Then, for ICU's putil.cpp (any ICU-linking program; seen linking jsc): `tzname`,
+`timezone`, `daylight` and `tzset` in sex-libc time.rs, all saying UTC, matching
+`localtime_r` (SexOS keeps civil time in UTC; `TZ` is not read).

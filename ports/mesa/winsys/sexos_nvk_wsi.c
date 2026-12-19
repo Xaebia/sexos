@@ -1,0 +1,285 @@
+/* SPDX-License-Identifier: MIT */
+/* SexOS WSI surface, swapchain image enumeration, and presentation bridge. */
+#include "sexos_nvk_wsi.h"
+#include "sexos_nvk_platform.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef __sexos__
+static struct sexos_nvk_wsi_ops g_ops = {
+   .open_window = sexos_nvk_window_open,
+   .present_bgra = sexos_nvk_window_present_bgra,
+   .close_window = sexos_nvk_window_close,
+   .display_call = NULL,
+   .user = NULL,
+};
+#else
+static struct sexos_nvk_wsi_ops g_ops = { 0 };
+#endif
+
+void
+sexos_nvk_wsi_set_ops(const struct sexos_nvk_wsi_ops *ops)
+{
+   if (ops) {
+      g_ops = *ops;
+   } else {
+      memset(&g_ops, 0, sizeof(g_ops));
+   }
+}
+
+static bool
+wsi_transport_send(void *user, uint64_t opcode, const uint64_t words[3])
+{
+   (void)user;
+   if (g_ops.display_call) {
+      uint64_t reply = 0;
+      return g_ops.display_call(g_ops.user, opcode, words, &reply);
+   }
+   return true;
+}
+
+static uint64_t
+wsi_transport_completed(void *user)
+{
+   struct sexos_nvk_wsi_swapchain *wsi_sc = (struct sexos_nvk_wsi_swapchain *)user;
+   if (!wsi_sc)
+      return 0u;
+   /* Release the prior scanout frame once the next frame has entered scanout. */
+   return wsi_sc->sc.next_timeline_point;
+}
+
+enum sexos_swapchain_status
+sexos_nvk_wsi_open_surface(uint32_t surface_id,
+                           uint64_t display_channel,
+                           struct sexos_nvk_surface *out_surface)
+{
+   if (!out_surface)
+      return SEXOS_SWAPCHAIN_ERR_INVALID_SURFACE_ID;
+
+   memset(out_surface, 0, sizeof(*out_surface));
+   uint32_t sid = surface_id ? surface_id : 1u;
+   out_surface->surface_id = sid;
+   out_surface->display_channel = display_channel;
+
+   uint32_t w = 1280u;
+   uint32_t h = 720u;
+   if (g_ops.open_window) {
+      uint32_t ow = 0u, oh = 0u;
+      if (g_ops.open_window("SexOS Vulkan", &ow, &oh)) {
+         out_surface->owns_window = true;
+         if (ow > 0u && ow <= SEXOS_SWAPCHAIN_MAX_WIDTH)
+            w = ow;
+         if (oh > 0u && oh <= SEXOS_SWAPCHAIN_MAX_HEIGHT)
+            h = oh;
+      }
+   }
+   out_surface->width = w;
+   out_surface->height = h;
+
+   out_surface->caps = (struct sexos_surface_caps){
+      .surface_id = sid,
+      .min_image_count = SEXOS_SWAPCHAIN_MIN_IMAGES,
+      .max_image_count = SEXOS_SWAPCHAIN_MAX_IMAGES,
+      .max_width = SEXOS_SWAPCHAIN_MAX_WIDTH,
+      .max_height = SEXOS_SWAPCHAIN_MAX_HEIGHT,
+      .max_refresh_hz = 120u,
+      .supported_formats_mask = SEXOS_SWAPCHAIN_FORMAT_ALL_MASK,
+      .supported_present_modes_mask = SEXOS_PRESENT_MODE_ALL_MASK,
+      .supports_direct_scanout = true,
+      .supports_vram_scanout = true,
+   };
+
+   if (g_ops.display_call) {
+      uint64_t words[3] = { sid, display_channel, 0u };
+      uint64_t reply = 0u;
+      if (g_ops.display_call(g_ops.user, SEXOS_SWAPCHAIN_OP_QUERY_CAPS, words, &reply) &&
+          reply != 0u) {
+         /* When display_call encodes wire caps in `words`, decode them into out_surface->caps. */
+         struct sexos_surface_caps probed;
+         if (sexos_surface_caps_decode(words, &probed) == SEXOS_SWAPCHAIN_OK)
+            out_surface->caps = probed;
+      }
+   }
+
+   return sexos_surface_caps_validate(&out_surface->caps);
+}
+
+void
+sexos_nvk_wsi_close_surface(struct sexos_nvk_surface *surface)
+{
+   if (!surface)
+      return;
+   if (surface->owns_window && g_ops.close_window) {
+      g_ops.close_window();
+   }
+   memset(surface, 0, sizeof(*surface));
+}
+
+enum sexos_swapchain_status
+sexos_nvk_wsi_create_swapchain(struct sexos_nvk_surface *surface,
+                               enum sexos_present_mode mode,
+                               enum sexos_swapchain_format fmt,
+                               uint16_t width,
+                               uint16_t height,
+                               uint8_t image_count,
+                               const uint64_t *image_handles,
+                               void *const *image_cpu_ptrs,
+                               const uint32_t *strides,
+                               struct sexos_nvk_wsi_swapchain *out_wsi_sc)
+{
+   if (!surface || !out_wsi_sc || !image_handles)
+      return SEXOS_SWAPCHAIN_ERR_INVALID_SURFACE_ID;
+
+   memset(out_wsi_sc, 0, sizeof(*out_wsi_sc));
+   out_wsi_sc->surface = surface;
+
+   struct sexos_nvk_swapchain_transport transport = {
+      .send_words = wsi_transport_send,
+      .timeline_completed = wsi_transport_completed,
+      .user = out_wsi_sc,
+   };
+
+   enum sexos_swapchain_status st = sexos_nvk_swapchain_init(
+      &out_wsi_sc->sc, &surface->caps, mode, fmt, width, height, image_count, &transport);
+   if (st != SEXOS_SWAPCHAIN_OK)
+      return st;
+
+   uint32_t bpp = sexos_swapchain_format_bpp(fmt);
+   uint32_t min_stride = (uint32_t)width * bpp;
+   uint32_t aligned_min_stride =
+      (min_stride + SEXOS_SWAPCHAIN_STRIDE_ALIGN - 1u) & ~(SEXOS_SWAPCHAIN_STRIDE_ALIGN - 1u);
+
+   for (uint8_t i = 0; i < image_count; i++) {
+      uint32_t stride = strides && strides[i] ? strides[i] : aligned_min_stride;
+      uint32_t wire_stride =
+         (stride + SEXOS_SWAPCHAIN_STRIDE_ALIGN - 1u) & ~(SEXOS_SWAPCHAIN_STRIDE_ALIGN - 1u);
+      uint64_t byte_len =
+         ((uint64_t)wire_stride * (uint64_t)height + SEXOS_SWAPCHAIN_PAGE_BYTES - 1u) &
+         ~(SEXOS_SWAPCHAIN_PAGE_BYTES - 1u);
+
+      /* Align backing handle cleanly to 4 KiB wire contract for sexdisplay scanout registration. */
+      uintptr_t raw_ptr = image_cpu_ptrs ? (uintptr_t)image_cpu_ptrs[i] : 0u;
+      uint64_t backing_va = raw_ptr
+         ? ((uint64_t)raw_ptr & ~(SEXOS_SWAPCHAIN_PAGE_BYTES - 1u))
+         : (UINT64_C(0x100000) + ((uint64_t)i * UINT64_C(0x1000000)));
+      if (backing_va > SEXOS_SWAPCHAIN_MAX_GPU_VA || backing_va == 0u)
+         backing_va = UINT64_C(0x100000) + ((uint64_t)i * UINT64_C(0x1000000));
+
+      struct sexos_swapchain_image_desc desc = {
+         .surface_id = surface->surface_id,
+         .image_index = i,
+         .backing = SEXOS_IMAGE_BACKING_DMA_LEND,
+         .format = fmt,
+         .width = width,
+         .height = height,
+         .stride_bytes = wire_stride,
+         .backing_handle = backing_va,
+         .byte_len = byte_len,
+      };
+      st = sexos_nvk_swapchain_register_image(&out_wsi_sc->sc, &desc);
+      if (st != SEXOS_SWAPCHAIN_OK)
+         return st;
+
+      out_wsi_sc->image_handles[i] = image_handles[i];
+      out_wsi_sc->image_ptrs[i] = image_cpu_ptrs ? image_cpu_ptrs[i] : NULL;
+      out_wsi_sc->stride_bytes[i] = stride;
+   }
+
+   return SEXOS_SWAPCHAIN_OK;
+}
+
+enum sexos_swapchain_status
+sexos_nvk_wsi_get_swapchain_images(const struct sexos_nvk_wsi_swapchain *wsi_sc,
+                                   uint32_t *p_count,
+                                   uint64_t *out_images)
+{
+   if (!wsi_sc || !p_count)
+      return SEXOS_SWAPCHAIN_ERR_INVALID_SURFACE_ID;
+
+   uint32_t total = wsi_sc->sc.image_count;
+   if (!out_images) {
+      *p_count = total;
+      return SEXOS_SWAPCHAIN_OK;
+   }
+
+   uint32_t n = *p_count < total ? *p_count : total;
+   for (uint32_t i = 0; i < n; i++)
+      out_images[i] = wsi_sc->image_handles[i];
+   *p_count = n;
+   return (n < total) ? SEXOS_SWAPCHAIN_ERR_BUFFER_TOO_SMALL : SEXOS_SWAPCHAIN_OK;
+}
+
+enum sexos_swapchain_status
+sexos_nvk_wsi_acquire(struct sexos_nvk_wsi_swapchain *wsi_sc,
+                      uint32_t *out_index)
+{
+   if (!wsi_sc || !out_index)
+      return SEXOS_SWAPCHAIN_ERR_INVALID_SURFACE_ID;
+
+   uint8_t idx = 0u;
+   enum sexos_swapchain_status st = sexos_nvk_swapchain_acquire(&wsi_sc->sc, &idx);
+   if (st == SEXOS_SWAPCHAIN_OK)
+      *out_index = idx;
+   return st;
+}
+
+enum sexos_swapchain_status
+sexos_nvk_wsi_present(struct sexos_nvk_wsi_swapchain *wsi_sc,
+                      uint32_t image_index,
+                      uint8_t flags,
+                      const uint32_t *pixels_override,
+                      uint32_t stride_bytes,
+                      struct sexos_present_token *out_token)
+{
+   if (!wsi_sc || image_index >= wsi_sc->sc.image_count)
+      return SEXOS_SWAPCHAIN_ERR_INVALID_IMAGE_INDEX;
+
+   enum sexos_swapchain_status st = sexos_nvk_swapchain_present(
+      &wsi_sc->sc, (uint8_t)image_index, flags, out_token);
+   if (st != SEXOS_SWAPCHAIN_OK)
+      return st;
+
+   if (wsi_sc->sc.present_mode == SEXOS_PRESENT_MODE_MAILBOX ||
+       wsi_sc->sc.present_mode == SEXOS_PRESENT_MODE_FIFO) {
+      struct sexos_present_token commit_tok;
+      if (sexos_nvk_swapchain_commit_next(&wsi_sc->sc, &commit_tok) && out_token)
+         *out_token = commit_tok;
+   }
+
+   const uint32_t *src = pixels_override
+      ? pixels_override
+      : (const uint32_t *)wsi_sc->image_ptrs[image_index];
+   uint32_t pitch = stride_bytes ? stride_bytes : wsi_sc->stride_bytes[image_index];
+   uint32_t w = wsi_sc->sc.width;
+   uint32_t h = wsi_sc->sc.height;
+
+   if (src && g_ops.present_bgra && w > 0u && h > 0u) {
+      uint32_t tight_pitch = w * 4u;
+      if (pitch == 0u || pitch == tight_pitch) {
+         if (!g_ops.present_bgra(src, w, h))
+            return SEXOS_SWAPCHAIN_ERR_TRANSPORT;
+      } else {
+         uint32_t *packed = (uint32_t *)malloc((size_t)tight_pitch * (size_t)h);
+         if (!packed)
+            return SEXOS_SWAPCHAIN_ERR_BUFFER_TOO_SMALL;
+         const uint8_t *row = (const uint8_t *)src;
+         for (uint32_t y = 0; y < h; y++)
+            memcpy(&packed[(size_t)y * (size_t)w], &row[(size_t)y * (size_t)pitch], tight_pitch);
+         bool ok = g_ops.present_bgra(packed, w, h);
+         free(packed);
+         if (!ok)
+            return SEXOS_SWAPCHAIN_ERR_TRANSPORT;
+      }
+   }
+
+   return SEXOS_SWAPCHAIN_OK;
+}
+
+void
+sexos_nvk_wsi_destroy_swapchain(struct sexos_nvk_wsi_swapchain *wsi_sc)
+{
+   if (!wsi_sc)
+      return;
+   memset(wsi_sc, 0, sizeof(*wsi_sc));
+}

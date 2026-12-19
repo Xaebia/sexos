@@ -1,0 +1,672 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! `run bobbinsuite`: every kernel Bobbin passes on Satin's simulated GPU, run on the
+//! RTX 3070 with the same inputs and the same expected outputs (Zebra's CPU
+//! references for its five AI kernels, computed values for the rest). Bobbin compiles
+//! each SPIR-V here on the x17; each kernel is one launch through the NVK v3 service
+//! (bobbinrun's loan and bind path). Two more cases run Bobbin's hand-written
+//! tensor-core kernels (IMMA int8, HMMA f16). Receipts: `[bobbinsuite] ...`, one `case=` line
+//! per kernel, a `case=satin_api` line for Satin's compute API, then `complete passed=N/N`.
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use core::sync::atomic::{AtomicBool, Ordering};
+use sex_pdx::nvidia_gpu::{ring_v3 as ring, v3, GPU_PD, SWEEP_SLOT};
+use sex_satin::push::{self, Push};
+use sex_satin::qmd;
+use sex_satin::root::Root;
+use alloc::vec::Vec;
+use alloc::vec;
+
+/// The GPU service's bind window (crates/sex-gpu-nv vas_map LEGACY_BIND_START, 16 pages).
+const BIND_VA: u64 = 0x0070_0000;
+const PAGES: u64 = 16;
+const BYTES: u64 = PAGES * 4096;
+// Layout of the 64 KiB loan, as offsets from BIND_VA.
+const PUSH1_AT: u64 = 0x0000; // pass 1 push (small)
+const PROGRAM1_AT: u64 = 0x2000; // code, written by the CPU (up to 12 KiB)
+const ROOT1_AT: u64 = 0x5000;
+const QMD1_AT: u64 = 0x5400;
+const FENCE1_AT: u64 = 0x5800;
+/// Each case's buffers, packed from here (24 KiB).
+const DATA_AT: u64 = 0x6000;
+const DATA_END: u64 = 0xc000;
+const FENCE_BASE: u32 = 0xb0b5_0000;
+/// Local-memory window base. Bobbin kernels never spill (no local memory), so the
+/// per-TPC size is 0 and the GPU never reads it; it is still mapped loan memory.
+/// NVK's local-memory (spill) area: its own 16 MiB loan (one MemPin), bound in the lane's dynamic
+/// range (the lanes service binds anywhere in 0x1_2000_0000..2^38). Enough for
+/// `qmd::local_per_tpc(bytes) * LOCAL_TPCS` up to 224 bytes per lane.
+const LOCAL_AREA_VA: u64 = 0x1_2000_0000;
+const LOCAL_AREA_PAGES: u64 = 4096;
+const LOCAL_AREA_BYTES: u64 = LOCAL_AREA_PAGES * 4096;
+/// TPCs the area is sized for: the RTX 3070 Laptop has 20 (device facts); 24 leaves margin
+/// for floorswept parts that number TPCs past the enabled count.
+const LOCAL_TPCS: u64 = 24;
+const LOCAL_AT: u64 = 0xc000;
+const LOCAL_BYTES: u64 = 0x4000;
+/// RTX 3070 Laptop: 20 TPCs x 2 SMs (x17 device facts tpcs=20).
+const MAX_SM_COUNT: u32 = 40;
+const QUEUE_COMPUTE: u64 = v3::ENGINE_COPY | v3::ENGINE_3D | v3::ENGINE_COMPUTE;
+const TIMEOUT_MS: u64 = 3000;
+
+// The compiler's heap: talc (MIT) over a static 512 KiB arena (the host measure:
+// compiling a sample allocates ~128 KiB in all). Its own arena, not the program
+// window, so the raw grow of the GPU loan below can't overlap it.
+const HEAP_BYTES: usize = 2 << 20;
+static mut ARENA: [u8; HEAP_BYTES] = [0; HEAP_BYTES];
+/// A spin lock (this program runs on one task; talc wants a RawMutex).
+struct Lock(AtomicBool);
+unsafe impl talc::lock_api::RawMutex for Lock {
+    #[allow(clippy::declare_interior_mutable_const)]
+    const INIT: Self = Lock(AtomicBool::new(false));
+    type GuardMarker = talc::lock_api::GuardSend;
+    fn lock(&self) { while !self.try_lock() { core::hint::spin_loop(); } }
+    fn try_lock(&self) -> bool { self.0.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() }
+    unsafe fn unlock(&self) { self.0.store(false, Ordering::Release); }
+}
+#[global_allocator]
+// SAFETY: ARENA is only ever touched through this allocator.
+static HEAP: talc::TalcLock<Lock, talc::source::Claim> =
+    talc::TalcLock::new(unsafe { talc::source::Claim::array(&raw mut ARENA) });
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    sex_pdx::serial_record!("[bobbinsuite.fatal] {}", info);
+    sex_pdx::task_finish(1);
+}
+
+fn stop(step: &str, why: &str) -> ! {
+    sex_pdx::serial_record!("[bobbinsuite] stopped step={} reason={}", step, why);
+    sex_pdx::task_finish(2);
+}
+
+/// One request and the GPU service's one-word reply, other inbox traffic skipped (as nvkpin).
+fn call(c: v3::Call) -> Result<u64, &'static str> {
+    let w = c.wire();
+    let deadline = sex_pdx::get_ticks().saturating_add(TIMEOUT_MS);
+    let mut cur = sex_pdx::ipc_recv::pdx_call_recv(SWEEP_SLOT, w.opcode, w.args[0], w.args[1], w.args[2])
+        .map_err(|_| "no_route")?;
+    loop {
+        if let Some(m) = cur {
+            if m.type_id == 1 && m.caller_pd == GPU_PD {
+                return match m.arg0 {
+                    v if !v3::is_error(v) => Ok(v),
+                    v3::BUSY => Err("busy"), v3::STALE => Err("stale"), v3::LOST => Err("lost"),
+                    v3::DENIED => Err("denied"), v3::UNSUPPORTED => Err("unsupported"), _ => Err("invalid"),
+                };
+            }
+        }
+        if sex_pdx::get_ticks() > deadline { return Err("timeout"); }
+        cur = sex_pdx::pdx_try_listen_raw(0);
+        if cur.is_none() { sex_pdx::sys_yield(); }
+    }
+}
+
+
+
+fn words(b: &[u8]) -> Vec<u32> {
+    b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+}
+fn f(v: u32) -> f32 { f32::from_bits(v) }
+fn fabs(x: f32) -> f32 { if x < 0.0 { -x } else { x } }
+
+/// What a case's output buffer must hold.
+enum Want {
+    /// Bit for bit.
+    Exact(Vec<u32>),
+    /// f32 within 1e-5 of |want| floored at the given value (1e-3 = relative,
+    /// 1.0 = absolute): reductions and MUFU.
+    Close(Vec<u32>, f32),
+    /// Stage V4 shader-language cases: several bindings, a tolerance per word
+    /// (`sex_bobbin::samples::lang::close`).
+    Lang(Vec<(usize, Vec<u32>, Vec<f32>)>),
+}
+
+/// The float library the shader-language references use (libm, as on the host).
+struct LibmMath;
+impl sex_bobbin::samples::lang::FloatMath for LibmMath {
+    fn floor(&self, x: f32) -> f32 { libm::floorf(x) }
+    fn ceil(&self, x: f32) -> f32 { libm::ceilf(x) }
+    fn trunc(&self, x: f32) -> f32 { libm::truncf(x) }
+    fn fma(&self, a: f32, b: f32, c: f32) -> f32 { libm::fmaf(a, b, c) }
+    fn powf(&self, x: f32, y: f32) -> f32 { libm::powf(x, y) }
+    fn ln(&self, x: f32) -> f32 { libm::logf(x) }
+    fn exp2(&self, x: f32) -> f32 { libm::exp2f(x) }
+    fn log2(&self, x: f32) -> f32 { libm::log2f(x) }
+    fn sqrt(&self, x: f32) -> f32 { libm::sqrtf(x) }
+    fn tanh(&self, x: f32) -> f32 { libm::tanhf(x) }
+}
+
+struct Case {
+    name: &'static str,
+    /// SPIR-V for Bobbin to compile here, or a kernel Bobbin wrote in machine code.
+    spirv: Vec<u32>,
+    built: Option<sex_bobbin::Kernel>,
+    /// Initial contents of each binding.
+    buffers: Vec<Vec<u32>>,
+    push: Vec<u32>,
+    groups: [u32; 3],
+    /// (binding, first word) of the output and what it must be.
+    out: (usize, usize),
+    want: Want,
+}
+
+fn spv(b: &[u8]) -> Vec<u32> { sex_bobbin::spirv::words_from_bytes(b).unwrap_or_else(|| stop("spirv", "bytes")) }
+
+fn half_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let man = (h & 0x3ff) as u32;
+    let bits = match (exp, man) {
+        (0, 0) => sign,
+        (0, m) => { let v = (m as f32) * f32::from_bits(0x3380_0000); return if sign != 0 { -v } else { v }; }
+        (31, 0) => sign | 0x7f80_0000,
+        // HADD2.F32 turns any NaN into NVIDIA's canonical 0x7fffffff (x17 v510).
+        (31, _) => 0x7fff_ffff,
+        (e, m) => sign | ((e + 112) << 23) | (m << 13),
+    };
+    f32::from_bits(bits)
+}
+
+fn cases() -> Vec<Case> {
+    use sex_bobbin::samples as s;
+    let mut v = Vec::new();
+    // vector_add: c = a + b over 1000 of 1024.
+    let a: Vec<f32> = (0..1024).map(|i| i as f32 * 0.5).collect();
+    let b: Vec<f32> = (0..1024).map(|i| 3.0 - i as f32).collect();
+    v.push(Case { name: "vector_add", built: None, spirv: s::vector_add(),
+        buffers: vec![a.iter().map(|x| x.to_bits()).collect(), b.iter().map(|x| x.to_bits()).collect(), vec![0xdead_beef; 1024]],
+        push: vec![1000], groups: [16, 1, 1], out: (2, 0),
+        want: Want::Exact((0..1024).map(|i| if i < 1000 { (a[i] + b[i]).to_bits() } else { 0xdead_beef }).collect()) });
+    // saxpy: y = fma(2.5, x, y) over 300 of 384 (f64 product then f32: within 1 ulp of fma).
+    let x: Vec<f32> = (0..384).map(|i| (i as f32) * 0.013 - 2.0).collect();
+    let y: Vec<f32> = (0..384).map(|i| i as f32 / 7.0).collect();
+    v.push(Case { name: "saxpy", built: None, spirv: s::saxpy(),
+        buffers: vec![x.iter().map(|t| t.to_bits()).collect(), y.iter().map(|t| t.to_bits()).collect()],
+        push: vec![300, 2.5f32.to_bits()], groups: [3, 1, 1], out: (1, 0),
+        want: Want::Close((0..384).map(|i| if i < 300 { ((2.5f64 * x[i] as f64 + y[i] as f64) as f32).to_bits() } else { y[i].to_bits() }).collect(), 1e-3) });
+    // int_mix: shifts, xor, and, or, multiply, subtract.
+    let xi: Vec<u32> = (0..256u32).map(|i| i.wrapping_mul(2654435761)).collect();
+    v.push(Case { name: "int_mix", built: None, spirv: s::int_mix(), buffers: vec![xi.clone(), vec![0; 256]], push: vec![], groups: [8, 1, 1], out: (1, 0),
+        want: Want::Exact(xi.iter().map(|&t| ((t << 3) ^ (t >> 1)) & 0xff | t.wrapping_mul(7).wrapping_sub(5)).collect()) });
+    // udiv_umod: division edges including divisors of 2^31 and up.
+    let pairs: Vec<(u32, u32)> = (0..64u32).map(|i| {
+        ([0, 1, 7, 100, 0xffff_ffff, 0x8000_0000, 0xfffe_0001, 12345678][(i % 8) as usize],
+         [1, 2, 3, 7, 0x8000_0000, 0xffff_ffff, 0x8000_0001, 65536][(i / 8) as usize])
+    }).collect();
+    let mut want = vec![0u32; 128];
+    for (i, (a, b)) in pairs.iter().enumerate() { want[i] = a / b; want[i + 64] = a % b; }
+    v.push(Case { name: "udiv_umod", built: None, spirv: s::udiv_umod(),
+        buffers: vec![pairs.iter().map(|p| p.0).collect(), pairs.iter().map(|p| p.1).collect(), vec![0; 128]],
+        push: vec![], groups: [1, 1, 1], out: (2, 0), want: Want::Exact(want) });
+    // residue_gemm: one Ozaki slice, 13 x 11 times 11 x 9, residues mod 251.
+    let (m, n, kd) = (13usize, 9usize, 11usize);
+    let r = |t: usize| ((t.wrapping_mul(2654435761) >> 7) % 251) as i32 - 125;
+    let ra: Vec<i32> = (0..m * kd).map(r).collect();
+    let rb: Vec<i32> = (0..kd * n).map(|t| r(t + 1000)).collect();
+    let mut want = vec![0xdead_beefu32; m * n + 64];
+    for i in 0..m { for j in 0..n { want[i * n + j] = (0..kd).map(|t| ra[i * kd + t] * rb[t * n + j]).sum::<i32>() as u32; } }
+    v.push(Case { name: "residue_gemm", built: None, spirv: s::residue_gemm(),
+        buffers: vec![ra.iter().map(|&t| t as u32).collect(), rb.iter().map(|&t| t as u32).collect(), vec![0xdead_beef; m * n + 64]],
+        push: vec![(m * n) as u32, n as u32, kd as u32], groups: [2, 1, 1], out: (2, 0), want: Want::Exact(want) });
+    // Zebra's five AI kernels against Zebra's CPU references.
+    let input = words(include_bytes!("../../../crates/sex-satin/tests/zebra/dequant_q4k.in.bin"));
+    let want = words(include_bytes!("../../../crates/sex-satin/tests/zebra/dequant_q4k.out.bin"));
+    let nq = want.len();
+    v.push(Case { name: "zebra_dequant_q4k", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/dequant_q4k.spv")),
+        buffers: vec![input, vec![0; nq]], push: vec![nq as u32], groups: [(nq as u32).div_ceil(256), 1, 1], out: (1, 0), want: Want::Exact(want) });
+    let x = words(include_bytes!("../../../crates/sex-satin/tests/zebra/rope.x.in.bin"));
+    let freq = words(include_bytes!("../../../crates/sex-satin/tests/zebra/rope.freq.bin"));
+    for (mode, name, want) in [
+        (0u32, "zebra_rope_mode0", words(include_bytes!("../../../crates/sex-satin/tests/zebra/rope.mode0.out.bin"))),
+        (1, "zebra_rope_mode1", words(include_bytes!("../../../crates/sex-satin/tests/zebra/rope.mode1.out.bin"))),
+    ] {
+        v.push(Case { name, built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/rope.spv")),
+            buffers: vec![x.clone(), freq.clone()], push: vec![4, 64, 64, 37, mode], groups: [(4u32 * 64 / 2).div_ceil(64), 1, 1],
+            out: (0, 0), want: Want::Close(want, 1.0) });
+    }
+    let x = words(include_bytes!("../../../crates/sex-satin/tests/zebra/rms_norm.x.in.bin"));
+    let w = words(include_bytes!("../../../crates/sex-satin/tests/zebra/rms_norm.w.in.bin"));
+    let n2 = x.len();
+    v.push(Case { name: "zebra_rms_norm", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/rms_norm.spv")),
+        buffers: vec![x, w, vec![0; n2]], push: vec![1000, 1e-5f32.to_bits()], groups: [2, 1, 1], out: (2, 0),
+        want: Want::Close(words(include_bytes!("../../../crates/sex-satin/tests/zebra/rms_norm.out.bin")), 1e-3) });
+    v.push(Case { name: "zebra_softmax", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/softmax.spv")),
+        buffers: vec![words(include_bytes!("../../../crates/sex-satin/tests/zebra/softmax.in.bin"))], push: vec![700, 768], groups: [3, 1, 1],
+        out: (0, 0), want: Want::Close(words(include_bytes!("../../../crates/sex-satin/tests/zebra/softmax.out.bin")), 1e-3) });
+    let mut want = words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_q4k.out.bin"));
+    want.extend([0, 0]);
+    v.push(Case { name: "zebra_matvec_q4k", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_q4k.spv")),
+        buffers: vec![words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_q4k.w.in.bin")),
+                      words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_q4k.x.in.bin")), vec![0; 8]],
+        push: vec![512, 6], groups: [2, 1, 1], out: (2, 0), want: Want::Close(want, 1e-3) });
+    // The rest of Zebra's decoder layer (xirtus/zebra c56ae5b).
+    let mut want = words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_q6k.out.bin"));
+    want.extend([0, 0]);
+    v.push(Case { name: "zebra_matvec_q6k", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_q6k.spv")),
+        buffers: vec![words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_q6k.w.in.bin")),
+                      words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_q6k.x.in.bin")), vec![0; 8]],
+        push: vec![512, 6], groups: [2, 1, 1], out: (2, 0), want: Want::Close(want, 1e-3) });
+    let mut want = words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_a4.out.bin"));
+    want.extend([0, 0]);
+    v.push(Case { name: "zebra_matvec_a4", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_a4.spv")),
+        buffers: vec![words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_a4.w.in.bin")),
+                      words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_a4.x.in.bin")), vec![0; 8]],
+        push: vec![512, 6], groups: [2, 1, 1], out: (2, 0), want: Want::Close(want, 1e-3) });
+    // Every MLX affine layout runs through one kernel; the suite takes Fnords' 4-bit/64 BF16.
+    let mut want = words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_affine.4_64_1.out.bin"));
+    want.extend([0, 0]);
+    v.push(Case { name: "zebra_matvec_affine", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_affine.spv")),
+        buffers: vec![words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_affine.4_64_1.w.in.bin")),
+                      words(include_bytes!("../../../crates/sex-satin/tests/zebra/matvec_affine.x.in.bin")), vec![0; 8]],
+        push: vec![512, 6, 4, 64, 1], groups: [2, 1, 1], out: (2, 0), want: Want::Close(want, 1e-3) });
+    v.push(Case { name: "zebra_kv_store", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/kv_store.spv")),
+        buffers: vec![words(include_bytes!("../../../crates/sex-satin/tests/zebra/kv_store.k.in.bin")), words(include_bytes!("../../../crates/sex-satin/tests/zebra/kv_store.v.in.bin")), vec![0; 256], vec![0; 256]],
+        push: vec![128, 256], groups: [2, 1, 1], out: (2, 0), want: Want::Exact(words(include_bytes!("../../../crates/sex-satin/tests/zebra/kv_store.kc.exact.bin"))) });
+    let kc = words(include_bytes!("../../../crates/sex-satin/tests/zebra/attention.kc.in.bin"));
+    let vc = words(include_bytes!("../../../crates/sex-satin/tests/zebra/attention.vc.in.bin"));
+    v.push(Case { name: "zebra_attention", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/attention.spv")),
+        buffers: vec![words(include_bytes!("../../../crates/sex-satin/tests/zebra/attention.q.in.bin")), kc, vc, vec![0; 4 * 320], vec![0; 256]],
+        // head_dim, group, kv_dim, n, stride, scale, off
+        push: vec![64, 2, 128, 300, 320, 0.125f32.to_bits(), 64], groups: [4, 1, 1], out: (4, 0),
+        want: Want::Close(words(include_bytes!("../../../crates/sex-satin/tests/zebra/attention.out.bin")), 0.1) });
+    v.push(Case { name: "zebra_silu_mul", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/zebra/silu_mul.spv")),
+        buffers: vec![words(include_bytes!("../../../crates/sex-satin/tests/zebra/silu_mul.g.in.bin")), words(include_bytes!("../../../crates/sex-satin/tests/zebra/silu_mul.u.in.bin"))],
+        push: vec![1000], groups: [4, 1, 1], out: (0, 0), want: Want::Close(words(include_bytes!("../../../crates/sex-satin/tests/zebra/silu_mul.out.bin")), 1e-3) });
+    // Regressions: a predicated copy in a loop; unrolling, folding, fusing and halves.
+    let mut want = vec![0u32; 128];
+    for g in 0..32u32 { want[g as usize] = 10 + g; for i in 0..3u32 { want[(32 + g * 3 + i) as usize] = i + 10 + g; } }
+    v.push(Case { name: "pred_copy_in_loop", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/regress/pred_copy_in_loop.spv")),
+        buffers: vec![vec![0; 128]], push: vec![], groups: [1, 1, 1], out: (0, 0), want: Want::Exact(want) });
+    let xs: Vec<f32> = (0..128).map(|i| (i % 7) as f32 - 3.0).chain([1.0 + 1.0 / 4096.0, 1.0 + 1.0 / 4096.0, -1.0]).collect();
+    let halves = [0x3c00u16, 0x8000, 0x7c00, 0xfc00, 0x0001, 0x03ff, 0x7bff, 0x7e00];
+    let hs: Vec<u32> = (0..32).map(|g| halves[g % 8] as u32 | (halves[(g + 3) % 8] as u32) << 16).collect();
+    let p = xs[128] * xs[129] + xs[130];
+    let mut want = vec![0u32; 32 * 7];
+    for g in 0..32usize {
+        let sx: f32 = (0..4).map(|k| xs[g * 4 + k] * (k + 1) as f32).sum();
+        let t = (0..4).rev().fold(0.0f32, |t, k| t * 2.0 + xs[g * 4 + k]);
+        let u: f32 = (0..12).map(|k| xs[(g + k) & 127]).sum();
+        let row = [sx, t, u, half_bits_to_f32(halves[g % 8]), half_bits_to_f32(halves[(g + 3) % 8]), p, 4.0];
+        for (n, w) in row.iter().enumerate() { want[g * 7 + n] = w.to_bits(); }
+    }
+    v.push(Case { name: "unroll_fold_fuse", built: None, spirv: spv(include_bytes!("../../../crates/sex-satin/tests/regress/unroll_fold_fuse.spv")),
+        buffers: vec![xs.iter().map(|t| t.to_bits()).collect(), hs, vec![0; 32 * 7]], push: vec![], groups: [1, 1, 1],
+        out: (2, 0), want: Want::Exact(want) });
+    // Tensor cores: an int8 Ozaki-style slice (IMMA) and an f16 GEMM (HMMA), machine
+    // code from Bobbin's sm_86 emitter; inputs as in Satin's simulator tests.
+    let (m, n, kd) = (32usize, 24usize, 64usize);
+    let r8 = |t: usize| (((t.wrapping_mul(2654435761) >> 7) % 251) as i32 - 125) as i8;
+    let a8: Vec<i8> = (0..m * kd).map(r8).collect();
+    let b8: Vec<i8> = (0..n * kd).map(|i| r8(i + 5000)).collect();
+    let pack8 = |v: &[i8]| -> Vec<u32> { v.chunks(4).map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8])).collect() };
+    let mut want = vec![0u32; m * n];
+    for i in 0..m { for j in 0..n { want[i * n + j] = (0..kd).map(|t| a8[i * kd + t] as i32 * b8[j * kd + t] as i32).sum::<i32>() as u32; } }
+    v.push(Case { name: "imma_tile", spirv: Vec::new(), built: sex_bobbin::imma::tile_mma(sex_bobbin::imma::Mma::S8, 2),
+        buffers: vec![pack8(&a8), pack8(&b8), vec![0xdead_beef; m * n]], push: vec![kd as u32, n as u32],
+        groups: [(n / 8) as u32, (m / 16) as u32, 1], out: (2, 0), want: Want::Exact(want) });
+    let (m, n, kd) = (32usize, 16usize, 48usize);
+    let val = |t: usize| ((t.wrapping_mul(2654435761) >> 9) % 15) as i32 - 7;
+    let to_half = |v: i32| -> u16 {
+        if v == 0 { return 0; }
+        let a = v.unsigned_abs(); let e = 31 - a.leading_zeros(); let man = (a << (10 - e)) & 0x3ff;
+        ((v < 0) as u16) << 15 | ((e + 15) as u16) << 10 | man as u16
+    };
+    let ah: Vec<i32> = (0..m * kd).map(val).collect();
+    let bh: Vec<i32> = (0..n * kd).map(|i| val(i + 777)).collect();
+    let pack16 = |v: &[i32]| -> Vec<u32> { v.chunks(2).map(|c| to_half(c[0]) as u32 | (to_half(c[1]) as u32) << 16).collect() };
+    let mut want = vec![0u32; m * n];
+    for i in 0..m { for j in 0..n { want[i * n + j] = ((0..kd).map(|t| ah[i * kd + t] * bh[j * kd + t]).sum::<i32>() as f32).to_bits(); } }
+    v.push(Case { name: "hmma_tile", spirv: Vec::new(), built: sex_bobbin::imma::tile_mma(sex_bobbin::imma::Mma::F16, 3),
+        buffers: vec![pack16(&ah), pack16(&bh), vec![0xdead_beef; m * n]], push: vec![(kd * 2) as u32, n as u32],
+        groups: [(n / 8) as u32, (m / 16) as u32, 1], out: (2, 0), want: Want::Exact(want) });
+    // Stage V4: the shader language (select, phi, logic, signed math, conversions,
+    // GLSL.std.450, nested control flow, vectors, atomics). One workgroup of 64.
+    for c in sex_bobbin::samples::lang::cases(&LibmMath) {
+        v.push(Case { name: c.name, built: None, spirv: c.spirv, buffers: c.buffers, push: vec![], groups: [1, 1, 1],
+            out: (0, 0), want: Want::Lang(c.checks) });
+    }
+    // half_math: f16 loads, HADD2/HMUL2/HFMA2, -q stored as f16, float(q) + float(x - y) * 0.5.
+    let h = sex_bobbin::tensor::f32_to_f16;
+    let hf = sex_bobbin::tensor::f16_to_f32;
+    let hx: Vec<u16> = (0..256).map(|i| h((i as f32 - 100.0) * 0.125)).collect();
+    let hy: Vec<u16> = (0..256).map(|i| h(1.5 - (i % 17) as f32 * 0.25)).collect();
+    let pack = |v: &[u16]| -> Vec<u32> { v.chunks(2).map(|c| c[0] as u32 | (c[1] as u32) << 16).collect() };
+    let want: Vec<u32> = (0..256).map(|i| {
+        if i >= 200 { return 0xdead_beef; }
+        let (x, y) = (hf(hx[i]), hf(hy[i]));
+        let s = hf(h(x + y));
+        let p = hf(h(s * x));
+        let q = hf(h(p * y + s)); // exact in f32 for these inputs, so one rounding
+        let d = hf(h(x - y));
+        (q + d * 0.5).to_bits()
+    }).collect();
+    v.push(Case { name: "half_math", built: None, spirv: s::half_math(),
+        buffers: vec![pack(&hx), pack(&hy), vec![0xdead_beef; 128], vec![0xdead_beef; 256]],
+        push: vec![200], groups: [4, 1, 1], out: (3, 0), want: Want::Exact(want) });
+    v
+}
+
+type RunFn<'a> = dyn Fn(usize, &[ring::Record], u64) -> Result<u64, &'static str> + 'a;
+
+/// Satin's [`sex_satin::device::Queue`] over this run's loan and its v3 compute context.
+struct V3Queue<'a> {
+    base: u64,
+    run: &'a RunFn<'a>,
+    point: u64,
+}
+
+impl sex_satin::device::Queue for V3Queue<'_> {
+    fn write(&mut self, va: u64, words: &[u32]) {
+        let at = (self.base + (va - BIND_VA)) as *mut u32;
+        // SAFETY: the device's range lies inside this run's pinned loan.
+        for (i, w) in words.iter().enumerate() { unsafe { at.add(i).write_volatile(*w); } }
+    }
+    fn read(&mut self, va: u64, out: &mut [u32]) {
+        let at = (self.base + (va - BIND_VA)) as *const u32;
+        // SAFETY: as above.
+        for (i, w) in out.iter_mut().enumerate() { *w = unsafe { at.add(i).read_volatile() }; }
+    }
+    fn execute(&mut self, va: u64, words: u32) -> Result<(), &'static str> {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let p = self.point;
+        self.point += 1;
+        let exec = ring::Record { op: ring::OP_EXEC, flags: 0, w: [va, words as u64 * 4, 0, 0, 0, 0, 0] };
+        let seal = ring::Record { op: ring::OP_SEAL, flags: 0, w: [p, 0, 0, 0, 0, 0, 0] };
+        (self.run)(0, &[exec, seal], p).map(|_| ())
+    }
+}
+
+/// Returns how many output values were wrong.
+fn satin_api(q: &mut V3Queue, setup: push::ComputeSetup) -> Result<usize, &'static str> {
+    use sex_satin::device::Device;
+    let mut dev = Device::new(q, BIND_VA, LOCAL_AT, setup).map_err(|_| "device")?;
+    let add = dev.create_pipeline(&sex_bobbin::samples::vector_add()).map_err(|_| "pipeline_add")?;
+    let saxpy = dev.create_pipeline(&sex_bobbin::samples::saxpy()).map_err(|_| "pipeline_saxpy")?;
+    let n = 1000usize;
+    let a: Vec<f32> = (0..n).map(|i| i as f32 * 0.25).collect();
+    let b: Vec<f32> = (0..n).map(|i| 7.0 - i as f32).collect();
+    let bytes = (n * 4) as u64;
+    let mut bufs = [sex_satin::device::Buffer { va: 0, bytes: 0 }; 4];
+    for x in bufs.iter_mut() { *x = dev.create_buffer(bytes).map_err(|_| "buffer")?; }
+    let [ba, bb, bc, bd] = bufs;
+    dev.write(&ba, 0, &a.iter().map(|x| x.to_bits()).collect::<Vec<_>>()).map_err(|_| "write")?;
+    dev.write(&bb, 0, &b.iter().map(|x| x.to_bits()).collect::<Vec<_>>()).map_err(|_| "write")?;
+    dev.write(&bd, 0, &vec![1.5f32.to_bits(); n]).map_err(|_| "write")?;
+    let before = dev.used();
+    for _ in 0..3 {
+        let mut c = dev.commands();
+        c.dispatch(&mut dev, &add, &[&ba, &bb, &bc], &[n as u32], [(n as u32).div_ceil(add.kernel.local_size[0]), 1, 1]).map_err(|_| "record_add")?;
+        c.dispatch(&mut dev, &saxpy, &[&bc, &bd], &[n as u32, 2.0f32.to_bits()], [(n as u32).div_ceil(saxpy.kernel.local_size[0]), 1, 1]).map_err(|_| "record_saxpy")?;
+        match dev.submit(c) {
+            Ok(()) => {}
+            Err(sex_satin::device::Error::Queue(e)) => return Err(e),
+            Err(sex_satin::device::Error::Fence { got, .. }) => {
+                sex_pdx::serial_record!("[bobbinsuite] case=satin_api fence_got={:#x}", got);
+                return Err("fence");
+            }
+            Err(_) => return Err("submit"),
+        }
+        if dev.used() != before { return Err("leak"); }
+    }
+    let mut d = vec![0u32; n];
+    dev.read(&bd, 0, &mut d).map_err(|_| "read")?;
+    let mut wrong = 0;
+    for i in 0..n {
+        let c = a[i] + b[i];
+        let mut want = 1.5f32;
+        for _ in 0..3 { want = 2.0 * c + want; } // 2c is exact, so FFMA rounds the same
+        if d[i] != want.to_bits() {
+            if wrong == 0 { sex_pdx::serial_record!("[bobbinsuite] case=satin_api first_wrong i={} got={:#010x} want={:#010x}", i, d[i], want.to_bits()); }
+            wrong += 1;
+        }
+    }
+    Ok(wrong)
+}
+
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    let started = sex_pdx::get_ticks();
+    let mut cases = cases();
+    let epoch = call(v3::Call::Open).unwrap_or_else(|e| stop("open", e));
+    let mut contexts = [(0u64, 0u64, 0u64); 2];
+    for (n, engines) in [QUEUE_COMPUTE, v3::ENGINE_BIND].into_iter().enumerate() {
+        let token = match call(v3::Call::CtxCreate { epoch, engines }) {
+            Ok(token) => token,
+            Err("unsupported") if engines == QUEUE_COMPUTE =>
+                call(v3::Call::CtxCreate { epoch, engines: v3::ENGINE_COMPUTE }).unwrap_or_else(|e| stop("ctx_create", e)),
+            Err(e) => stop("ctx_create", e),
+        };
+        let ring_va = call(v3::Call::CtxPage { context: token, which: v3::PAGE_RING }).unwrap_or_else(|e| stop("ring_page", e));
+        let status_va = call(v3::Call::CtxPage { context: token, which: v3::PAGE_STATUS }).unwrap_or_else(|e| stop("status_page", e));
+        contexts[n] = (token, ring_va, status_va);
+    }
+    let base = match sex_pdx::program_memory::grow(PAGES) {
+        Ok(m) if m.pages >= PAGES => m.end() - BYTES,
+        _ => stop("grow", "refused"),
+    };
+    let word = |off: u64| (base + off) as *mut u32;
+    let gpu = |off: u64| BIND_VA + off;
+    // SAFETY: this run's own fresh pages; the GPU sees them only after the pin below.
+    unsafe { core::ptr::write_bytes(base as *mut u8, 0, BYTES as usize); }
+    let access = sex_pdx::dma_lend::DEVICE_READ | sex_pdx::dma_lend::DEVICE_WRITE;
+    if let Err(status) = sex_pdx::dma_lend::offer_to(GPU_PD, base, BYTES, access) {
+        sex_pdx::serial_record!("[bobbinsuite] offer status={:#x}", status);
+        stop("offer", "kernel");
+    }
+    let object = call(v3::Call::MemPin { epoch, address: base, pages: PAGES }).unwrap_or_else(|e| stop("mem_pin", e));
+    let run = |n: usize, records: &[ring::Record], point: u64| -> Result<u64, &'static str> {
+        let (token, ring_va, status_va) = contexts[n];
+        let ring = ring_va as *mut ring::Ring;
+        let status = status_va as *const ring::Status;
+        // SAFETY: the service lent these pages to this run: ring read/write, status read-only.
+        unsafe {
+            let tail = core::ptr::addr_of!((*ring).tail).read_volatile();
+            for (i, r) in records.iter().enumerate() {
+                core::ptr::addr_of_mut!((*ring).records[(tail as usize + i) % ring::RECORDS]).write_volatile(*r);
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            core::ptr::addr_of_mut!((*ring).tail).write_volatile(tail + records.len() as u32);
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        call(v3::Call::Kick { context: token })?;
+        let mut answer = Err("timeout");
+        for _ in 0..10 {
+            answer = call(v3::Call::WaitPoint { context: token, point });
+            if answer != Ok(v3::WAIT_AGAIN) { break; }
+        }
+        let completed = unsafe { core::ptr::addr_of!((*status).completed).read_volatile() };
+        let lost = unsafe { core::ptr::addr_of!((*status).lost).read_volatile() };
+        if answer != Ok(v3::WAIT_DONE) {
+            sex_pdx::serial_record!("[bobbinsuite] context={} wait={:?} completed={} lost={}", n, answer, completed, lost);
+            return Err(if lost != 0 { "lost" } else { "not_completed" });
+        }
+        Ok(completed)
+    };
+    let seal = |point: u64| ring::Record { op: ring::OP_SEAL, flags: 0, w: [point, 0, 0, 0, 0, 0, 0] };
+    let exec = |at: u64, n: usize| ring::Record { op: ring::OP_EXEC, flags: 0, w: [gpu(at), (n * 4) as u64, 0, 0, 0, 0, 0] };
+    let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [BIND_VA, object, 0, BYTES, 0, 0, 0] };
+    if let Err(e) = run(1, &[bind, seal(1)], 1) { stop("bind", e); }
+    // The local-memory area: a second loan, pinned and bound at LOCAL_AREA_VA. If any
+    // step is refused the suite still runs, and local-memory kernels are skipped.
+    let local_area = (|| -> Result<u64, &'static str> {
+        // One grow call grants at most MAX_PAGES_PER_CALL (256) pages; the window's
+        // pages follow each other, so the last call's end closes the whole area.
+        let mut left = LOCAL_AREA_PAGES;
+        let mut m = None;
+        while left > 0 {
+            let n = left.min(sex_pdx::program_memory::MAX_PAGES_PER_CALL);
+            m = Some(sex_pdx::program_memory::grow(n).map_err(|_| "grow")?);
+            left -= n;
+        }
+        let m = m.ok_or("grow")?;
+        let at = m.end() - LOCAL_AREA_BYTES;
+        sex_pdx::dma_lend::offer_to(GPU_PD, at, LOCAL_AREA_BYTES, access).map_err(|_| "offer")?;
+        let obj = call(v3::Call::MemPin { epoch, address: at, pages: LOCAL_AREA_PAGES })?;
+        let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [LOCAL_AREA_VA, obj, 0, LOCAL_AREA_BYTES, 0, 0, 0] };
+        run(1, &[bind, seal(2)], 2).map(|_| at)
+    })();
+    match local_area {
+        Ok(_) => sex_pdx::serial_record!("[bobbinsuite] local_area va={:#x} bytes={} tpcs={}", LOCAL_AREA_VA, LOCAL_AREA_BYTES, LOCAL_TPCS),
+        Err(why) => sex_pdx::serial_record!("[bobbinsuite] local_area refused step={}", why),
+    }
+    let setup = push::ComputeSetup {
+        local_memory: gpu(LOCAL_AT), local_memory_bytes: LOCAL_BYTES, local_per_tpc: 0, max_sm_count: MAX_SM_COUNT,
+    };
+
+    let mut passed = 0usize;
+    let mut skipped = 0usize;
+    let mut point = 0u64;
+    for case in cases.iter_mut() {
+        let t0 = sex_pdx::get_ticks();
+        let k = match case.built.take() {
+            Some(k) => k,
+            None => match sex_bobbin::compile(&case.spirv) {
+                Ok(k) => k,
+                Err(_) => { sex_pdx::serial_record!("[bobbinsuite] case={} result=fail reason=compile", case.name); continue; }
+            },
+        };
+        let compile_ms = sex_pdx::get_ticks().saturating_sub(t0);
+        // This loan has no room for NVK's local-memory area (per TPC, times 20 TPCs), so a
+        // kernel that uses local memory (spills, function-local arrays) would fault. Skip it
+        // and leave it out of the count: it needs Satin Device memory, not this loan.
+        // A kernel with local memory (spills, function-local arrays) needs NVK's area for
+        // every TPC; without the area loan, or past its size, it is skipped and left out
+        // of the count.
+        let per_tpc = qmd::local_per_tpc(k.local_bytes);
+        if k.local_bytes > 0 && (local_area.is_err() || per_tpc * LOCAL_TPCS > LOCAL_AREA_BYTES) {
+            sex_pdx::serial_record!("[bobbinsuite] case={} result=skip reason=local_memory local_bytes={}", case.name, k.local_bytes);
+            skipped += 1;
+            continue;
+        }
+        let setup = if k.local_bytes > 0 {
+            push::ComputeSetup { local_memory: LOCAL_AREA_VA, local_memory_bytes: LOCAL_AREA_BYTES, local_per_tpc: per_tpc, max_sm_count: MAX_SM_COUNT }
+        } else {
+            push::ComputeSetup { local_memory: setup.local_memory, local_memory_bytes: setup.local_memory_bytes, local_per_tpc: 0, max_sm_count: MAX_SM_COUNT }
+        };
+        if k.bytes.len() as u64 > ROOT1_AT - PROGRAM1_AT {
+            sex_pdx::serial_record!("[bobbinsuite] case={} result=fail reason=code_too_big bytes={}", case.name, k.bytes.len());
+            continue;
+        }
+        // Lay the buffers out from DATA_AT, 256-byte aligned; cases too big for that
+        // (attention over a KV cache) and with no local memory use the local-area loan.
+        let need: u64 = case.buffers.iter().map(|b| ((b.len() * 4) as u64 + 255) & !255).sum();
+        let (cpu0, gpu0, end) = match local_area {
+            Ok(la) if need > DATA_END - DATA_AT && k.local_bytes == 0 => (la, LOCAL_AREA_VA, LOCAL_AREA_BYTES),
+            _ => (base + DATA_AT, gpu(DATA_AT), DATA_END - DATA_AT),
+        };
+        let mut at = 0u64;
+        let mut root = Root::default();
+        let mut addrs = Vec::new();
+        let mut fits = true;
+        for (i, buf) in case.buffers.iter().enumerate() {
+            let bytes = (buf.len() * 4) as u64;
+            if at + bytes > end { fits = false; break; }
+            if root.set_buffer(i as u32, gpu0 + at, bytes as u32).is_err() { fits = false; break; }
+            addrs.push(cpu0 + at);
+            at = (at + bytes + 255) & !255;
+        }
+        if !fits || root.set_push(0, &case.push).is_err() {
+            sex_pdx::serial_record!("[bobbinsuite] case={} result=fail reason=layout", case.name);
+            continue;
+        }
+        root.set_groups(case.groups);
+        let mut qmd1 = match qmd::build(&qmd::Launch {
+            program: gpu(PROGRAM1_AT), regs: k.regs, local_size: k.local_size, groups: case.groups,
+            shared_bytes: k.shared_bytes, barriers: k.barriers,
+            root: gpu(ROOT1_AT), root_bytes: sex_bobbin::abi::ROOT_SIZE, release: None,
+        }) {
+            Ok(q) => q,
+            Err(_) => { sex_pdx::serial_record!("[bobbinsuite] case={} result=fail reason=qmd", case.name); continue; }
+        };
+        if qmd::set_local_bytes(&mut qmd1, k.local_bytes).is_err() {
+            sex_pdx::serial_record!("[bobbinsuite] case={} result=fail reason=qmd_local", case.name);
+            continue;
+        }
+        point += 1;
+        let fence_word = FENCE_BASE + point as u32;
+        let mut pw = [0u32; 64];
+        let mut p = Push::new(&mut pw);
+        let built = push::compute_setup(&mut p, &setup).is_ok()
+            && push::dispatch(&mut p, gpu(QMD1_AT)).is_ok()
+            && push::release_semaphore(&mut p, gpu(FENCE1_AT), fence_word).is_ok();
+        if !built { stop("push", case.name); }
+        let len = p.len();
+        // SAFETY: this run's pinned pages; the GPU reads them only after the kick below.
+        unsafe {
+            core::ptr::write_bytes((base + PROGRAM1_AT) as *mut u8, 0, (DATA_END - PROGRAM1_AT) as usize);
+            for (i, w) in pw[..len].iter().enumerate() { word(PUSH1_AT).add(i).write_volatile(*w); }
+            for (i, c) in k.bytes.chunks_exact(4).enumerate() {
+                word(PROGRAM1_AT).add(i).write_volatile(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+            for (i, w) in root.0.iter().enumerate() { word(ROOT1_AT).add(i).write_volatile(*w); }
+            for (i, w) in qmd1.0.iter().enumerate() { word(QMD1_AT).add(i).write_volatile(*w); }
+            for (buf, &cpu) in case.buffers.iter().zip(&addrs) {
+                for (i, w) in buf.iter().enumerate() { (cpu as *mut u32).add(i).write_volatile(*w); }
+            }
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        let t1 = sex_pdx::get_ticks();
+        if let Err(e) = run(0, &[exec(PUSH1_AT, len), seal(point)], point) {
+            sex_pdx::serial_record!("[bobbinsuite] case={} result=fail reason=gpu_{}", case.name, e);
+            stop("exec", e);
+        }
+        let gpu_ms = sex_pdx::get_ticks().saturating_sub(t1);
+        let fence = unsafe { word(FENCE1_AT).read_volatile() };
+        // Every check as (binding, first word, want, tolerance per word); EXACT = bits.
+        use sex_bobbin::samples::lang::{close, EXACT};
+        let checks: Vec<(usize, usize, &[u32], Vec<f32>)> = match &case.want {
+            Want::Exact(w) => vec![(case.out.0, case.out.1, &w[..], vec![EXACT; w.len()])],
+            Want::Close(w, fl) => vec![(case.out.0, case.out.1, &w[..], vec![*fl; w.len()])],
+            Want::Lang(c) => c.iter().map(|(b, w, t)| (*b, 0, &w[..], t.clone())).collect(),
+        };
+        let (mut wrong, mut first_bad, mut worst, mut values) = (0usize, None, 0f32, 0usize);
+        for (buf, first, want, tols) in &checks {
+            let out = addrs[*buf];
+            values += want.len();
+            for (i, (&w, &tol)) in want.iter().zip(tols).enumerate() {
+                let g = unsafe { (out as *const u32).add(first + i).read_volatile() };
+                if tol > 0.0 {
+                    let a = fabs(f(w));
+                    let err = fabs(f(g) - f(w)) / if a > tol { a } else { tol };
+                    if err > worst && err == err { worst = err; }
+                }
+                if !close(g, w, tol) { wrong += 1; if first_bad.is_none() { first_bad = Some((*buf * 100_000 + i, g, w)); } }
+            }
+        }
+        let good = wrong == 0 && fence == fence_word;
+        // Worst relative error in units of 1e-9 (no float printing needed).
+        sex_pdx::serial_record!("[bobbinsuite] case={} result={} values={} wrong={} worst_e9={} bytes={} regs={} shared={} compile_ms={} gpu_ms={} fence_ok={}",
+            case.name, if good { "pass" } else { "fail" }, values, wrong, (worst * 1e9) as u64, k.bytes.len(), k.regs,
+            k.shared_bytes, compile_ms, gpu_ms, (fence == fence_word) as u8);
+        if let Some((i, g, w)) = first_bad {
+            sex_pdx::serial_record!("[bobbinsuite] case={} first_wrong i={} got={:#010x} want={:#010x}", case.name, i, g, w);
+        }
+        if good { passed += 1; }
+    }
+    // Satin's compute API (sex_satin::device) on the same queue: a device over the
+    // loan's first 48 KiB, two pipelines, a command buffer with two dependent
+    // dispatches (c = a + b, then d = 2c + d), submitted three times.
+    let api_ok = {
+        let t0 = sex_pdx::get_ticks();
+        let mut q = V3Queue { base, run: &run, point: point + 1 };
+        // SAFETY: the cases are done; nothing on the GPU reads the loan any more.
+        unsafe { core::ptr::write_bytes(base as *mut u8, 0, DATA_END as usize); }
+        let r = satin_api(&mut q, setup);
+        point = q.point;
+        let _ = point;
+        let (ok, wrong, why) = match r {
+            Ok(wrong) => (wrong == 0, wrong, "none"),
+            Err(why) => (false, 0, why),
+        };
+        sex_pdx::serial_record!("[bobbinsuite] case=satin_api result={} wrong={} error={} ms={}",
+            if ok { "pass" } else { "fail" }, wrong, why, sex_pdx::get_ticks().saturating_sub(t0));
+        ok
+    };
+    if api_ok { passed += 1; }
+    let total = cases.len() + 1 - skipped;
+    sex_pdx::serial_record!("[bobbinsuite] complete passed={}/{} skipped={} ms={}", passed, total, skipped, sex_pdx::get_ticks().saturating_sub(started));
+    sex_pdx::task_finish(if passed == total { 0 } else { 3 });
+}

@@ -23,13 +23,15 @@ extern "C" {
 
 /// The stack pointer the program was entered with: the top page of the main task's
 /// stack (`main_stack`).
+#[export_name = "__sex_std_start_rsp"]
 static mut START_RSP: usize = 0;
 
 /// Where the program starts: notes the entry stack pointer, then `start`.
+/// Plain exported names, no `sym` operands: Cranelift (the compiler on SexOS) has none.
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn _start() -> ! {
-    core::arch::naked_asm!("mov [rip + {rsp}], rsp", "jmp {start}", rsp = sym START_RSP, start = sym start);
+    core::arch::naked_asm!("mov [rip + __sex_std_start_rsp], rsp", "jmp __sex_std_start");
 }
 
 /// The main task's stack as (lowest address, bytes): the top is the page above the
@@ -77,6 +79,7 @@ pub unsafe extern "C" fn sys_sexos_main_stack(low: *mut usize, bytes: *mut usize
 
 /// The program proper: its thread-local block first (std keeps its state there), then
 /// the words it was started with, then std.
+#[export_name = "__sex_std_start"]
 unsafe extern "C" fn start() -> ! {
     if !sex_app::tls::init() { sex_pdx::task_finish(3); }
     let mut line = [0u8; w::ARGS_MAX];
