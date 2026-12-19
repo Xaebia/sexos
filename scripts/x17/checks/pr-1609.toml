@@ -1,0 +1,68 @@
+# PR 1609: x17-only NVK ray-query AS-barrier probe (stacked on #1608).
+# Default `run nvk_rayquery` is the correctness-safe split-submit fallback:
+# every as_barrier() point ends/submits/waits (submit step=x.splitN), so a
+# shared-scratch build can never overlap the next one. Then
+# `run nvk_rayquery --barrier-only` keeps one command buffer and uses the
+# compute stage + SHADER_WRITE/READ access that NVK 25.0.3 translates.
+# Same scene and expected answers in both modes (smoke ok=1; 136 / 152 / 152
+# hits, wrong=0).
+name = "pr-1609"
+about = "NVK ray-query AS barrier probe: default split-submit fallback, then --barrier-only compute/shader-storage barrier"
+proof = "P3"
+# #1608's check runs `run nvk_rayquery` (now the split-submit default) before this
+# one; let that run finish before starting again on the same boot.
+[[step]]
+sleep = 45
+
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['driver_held|rm\.ready']
+
+[[step]]
+send = "run nvk_rayquery"
+wait = 60
+
+[[step]]
+send = "hw nvk.rayquery"
+wait = 20
+expect = ['\[nvk\.rayquery\] probe mode=split-builds',
+          'submit step=smoke_build\.split1',
+          'pass=0 mode=one ',
+          'pass=1 mode=opaque hits=136 expected=136 wrong=0',
+          'pass=2 mode=update hits=152 expected=152 wrong=0',
+          'pass=3 mode=confirm hits=152 expected=152 wrong=0',
+          '\[nvk\.rayquery\] probe result=pass mode=split-builds',
+          '\[nvk\.rayquery\] complete']
+forbid = ['\[nvk\.rayquery\] stopped', 'probe result=fail']
+
+[[step]]
+send = "hw nvidia.nvk.v3"
+wait = 8
+forbid = ['phase=wait_events']
+
+[[step]]
+send = "run nvk_rayquery --barrier-only"
+wait = 40
+
+[[step]]
+send = "hw nvk.rayquery"
+wait = 20
+expect = ['\[nvk\.rayquery\] probe mode=barrier-compute-storage',
+          'pass=1 mode=opaque hits=136 expected=136 wrong=0',
+          'pass=2 mode=update hits=152 expected=152 wrong=0',
+          'pass=3 mode=confirm hits=152 expected=152 wrong=0',
+          '\[nvk\.rayquery\] probe result=pass mode=barrier-compute-storage',
+          '\[nvk\.rayquery\] complete']
+forbid = ['\[nvk\.rayquery\] stopped', 'probe result=fail']
+
+[[step]]
+send = "hw nvidia.nvk.v3"
+wait = 8
+forbid = ['phase=wait_events']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

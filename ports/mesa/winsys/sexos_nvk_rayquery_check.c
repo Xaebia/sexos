@@ -29,6 +29,17 @@
  *
  * With -DSEXOS_NVK_RQ_HOST the same program builds against any Vulkan loader
  * (lavapipe checks the expected answers).
+ *
+ * NVK AS-barrier probe (x17 only, after #1608): the default run ends, submits
+ * and fence-waits at every as_barrier() point (split-builds, a correctness-safe
+ * fallback that does not depend on the barrier translator); --split-builds is
+ * accepted as the same mode. --barrier-only keeps one command buffer and makes
+ * the AS build -> build/trace dependency visible to NVK 25.0.3's barrier code
+ * (compute stage + SHADER_STORAGE access next to the real AS bits). Both modes
+ * run the same scene and the same checks and print
+ * "[nvk.rayquery] probe mode=split-builds" or
+ * "[nvk.rayquery] probe mode=barrier-compute-storage" first, and
+ * "[nvk.rayquery] probe result=pass|fail mode=..." last.
  */
 #include <inttypes.h>
 #include <math.h>
@@ -77,6 +88,35 @@ static uint64_t now_ms(void)
     } while (0)
 
 #define RAY_FLAG_TERMINATE_ON_FIRST_HIT 0x4u
+
+/* scripts/key_bytes.py refuses WRPKRU/XRSTOR byte patterns anywhere in the
+ * executable segment; a fresh link can contain one by chance (build 08ef82e0b
+ * had 0f c7 1b 00 inside a rip displacement). This referenced array of three
+ * pointers lands in .data.rel.ro ahead of the relro strings in the link; its
+ * 24 bytes move those targets relative to .text, which no code-size pad did.
+ * main has a never-taken branch reading it, so --gc-sections keeps it; no probe
+ * logic changes. */
+__attribute__((used, retain)) static const char *const nvk_rq_layout_pad[3] = {
+    "nvk-rq-layout-pad-0", "nvk-rq-layout-pad-1", "nvk-rq-layout-pad-2",
+};
+/* .data.rel.ro alone did not move the .rodata target of the next chance
+ * hit; this referenced .rodata array is the second layout knob (its size is
+ * what the CI side varies when looking for a key_bytes-clean link). */
+#ifndef NVK_RQ_RO_PAD
+#define NVK_RQ_RO_PAD 16
+#endif
+__attribute__((used, retain)) static const unsigned char nvk_rq_ro_pad[NVK_RQ_RO_PAD] = { 0x52 };
+/* Third layout knob, varied by the CI side: raw never-executed bytes in
+ * .text. Small code-size differences move later functions past different
+ * alignment boundaries, which changes relative call offsets. */
+#ifndef NVK_RQ_CODE_PAD
+#define NVK_RQ_CODE_PAD 16
+#endif
+#ifdef SEXOS_NVK_RQ_HOST
+__attribute__((used, retain)) static const unsigned char nvk_rq_code_pad[NVK_RQ_CODE_PAD] = { 0x90 };
+#else
+__attribute__((used, retain, section(".text"))) static const unsigned char nvk_rq_code_pad[NVK_RQ_CODE_PAD] = { 0x90 };
+#endif
 
 struct gpu_ray {
     float origin_tmin[4];
@@ -223,20 +263,6 @@ static void free_accel(VkDevice device, struct accel *a)
     a->handle = VK_NULL_HANDLE;
 }
 
-static void as_barrier(VkCommandBuffer cmd)
-{
-    VkMemoryBarrier b = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
-        .dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR |
-                         VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
-    };
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                         VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         0, 1, &b, 0, NULL, 0, NULL);
-}
-
 /* Which submit is on the GPU, said before it goes (a hung submit never
  * returns, so its STOP line never comes). */
 static const char *submit_step = "none";
@@ -269,6 +295,54 @@ static VkResult begin(VkCommandBuffer cmd)
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
     return vkBeginCommandBuffer(cmd, &info);
+}
+
+/* NVK 25.0.3 runs acceleration-structure builds as compute dispatches, but its
+ * barrier translation (nvk_cmd_buffer.c, nvk_barrier_flushes_waits and
+ * nvk_barrier_invalidates) only tests SHADER_STORAGE_WRITE / SHADER_STORAGE_READ
+ * (which VK_ACCESS_SHADER_WRITE / READ expand to there) with a compute stage:
+ * AS_WRITE and the AS_BUILD stage are filtered out and it emits no wait at all.
+ * Keep the real AS dependency and also name it in the compute/storage domain
+ * NVK actually translates. By default as_barrier() also ends/submits/waits at
+ * every one of these points (split-builds, the correctness-safe fallback that
+ * does not depend on the driver's barrier code); --barrier-only leaves just
+ * the barrier. */
+static int split_builds = 1;
+static uint32_t split_count;
+
+static VkResult as_barrier(VkDevice device, VkQueue queue, VkCommandBuffer cmd,
+                           VkFence fence, const char *step)
+{
+    VkMemoryBarrier b = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+                         VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                         VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+                         VK_ACCESS_SHADER_READ_BIT |
+                         VK_ACCESS_SHADER_WRITE_BIT,
+    };
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &b, 0, NULL, 0, NULL);
+    if (!split_builds)
+        return VK_SUCCESS;
+
+    VkResult r = vkEndCommandBuffer(cmd);
+    if (r != VK_SUCCESS)
+        return r;
+    static char label[96];
+    const char *saved = submit_step;
+    snprintf(label, sizeof(label), "%s.split%u", step, ++split_count);
+    submit_step = label;
+    r = submit_wait(device, queue, cmd, fence);
+    submit_step = saved;
+    if (r != VK_SUCCESS)
+        return r;
+    return begin(cmd);
 }
 
 static void blas_geometry(uint32_t b, VkDeviceAddress vertices, int opaque,
@@ -402,8 +476,25 @@ static void bind_tlas(VkDevice device, VkDescriptorSet set, VkAccelerationStruct
  * from (1, 3.6, -1). Expected t 3.6, primitive 0, custom index 7. */
 #define SMOKE_CUSTOM_INDEX 7
 
-int main(void)
+int main(int argc, char **argv)
 {
+    /* Never true for a real run; keeps the layout pad's relocations live. */
+    if (argc == 0x7fffffff) {
+        printf("%s\n", nvk_rq_layout_pad[argc & 1]);
+        printf("%u\n", (unsigned)nvk_rq_ro_pad[argc & 1]);
+    }
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--barrier-only") == 0)
+            split_builds = 0;
+        else if (strcmp(argv[i], "--split-builds") == 0)
+            split_builds = 1;
+        else
+            STOP(2, "args", 2);
+    }
+    printf("[nvk.rayquery] probe mode=%s\n",
+           split_builds ? "split-builds" : "barrier-compute-storage");
+    fflush(stdout);
+
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName = "nvk-rayquery-check",
@@ -777,9 +868,9 @@ int main(void)
         VkAccelerationStructureBuildRangeInfoKHR one = { .primitiveCount = 1 };
         const VkAccelerationStructureBuildRangeInfoKHR *ones = &one;
         cmd_build_as(cmd, 1, &smoke_info[0], &ones);
-        as_barrier(cmd);
+        CHECK(24, "as_barrier", as_barrier(device, queue, cmd, fence, "smoke_build"));
         cmd_build_as(cmd, 1, &smoke_info[1], &ones);
-        as_barrier(cmd);
+        CHECK(24, "as_barrier", as_barrier(device, queue, cmd, fence, "smoke_build"));
         CHECK(22, "end_smoke_build", vkEndCommandBuffer(cmd));
         submit_step = "smoke_build";
         CHECK(23, "smoke_build", submit_wait(device, queue, cmd, fence));
@@ -808,6 +899,7 @@ int main(void)
             all_ok = 0;
     }
 
+    static const char *const build_steps[] = { "", "build1", "build2", "build3" };
     for (int pass = 1; pass <= 3; pass++) {
         const int moved = pass >= 2;
         const int rebuild_blas = pass != 2;
@@ -828,7 +920,7 @@ int main(void)
                 const VkAccelerationStructureBuildRangeInfoKHR *ranges = &range;
                 cmd_build_as(cmd, 1, &blas_info[b], &ranges);
                 /* Both builds share the scratch memory. */
-                as_barrier(cmd);
+                CHECK(24, "as_barrier", as_barrier(device, queue, cmd, fence, build_steps[pass]));
             }
         }
         tlas_info.mode = rebuild_blas ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR
@@ -839,9 +931,8 @@ int main(void)
         VkAccelerationStructureBuildRangeInfoKHR trange = { .primitiveCount = RQ_INSTANCE_COUNT };
         const VkAccelerationStructureBuildRangeInfoKHR *tranges = &trange;
         cmd_build_as(cmd, 1, &tlas_info, &tranges);
-        as_barrier(cmd);
+        CHECK(24, "as_barrier", as_barrier(device, queue, cmd, fence, build_steps[pass]));
         CHECK(22, "end_build", vkEndCommandBuffer(cmd));
-        static const char *const build_steps[] = { "", "build1", "build2", "build3" };
         submit_step = build_steps[pass];
         CHECK(23, "build", submit_wait(device, queue, cmd, fence));
         uint64_t build_ms = now_ms() - b0;
@@ -886,6 +977,8 @@ int main(void)
     vkDestroyDevice(device, NULL);
     vkDestroyInstance(instance, NULL);
 
+    printf("[nvk.rayquery] probe result=%s mode=%s\n", all_ok ? "pass" : "fail",
+           split_builds ? "split-builds" : "barrier-compute-storage");
     if (!all_ok) {
         printf("[nvk.rayquery] stopped step=verify mismatch\n");
         return 27;
