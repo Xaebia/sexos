@@ -227,7 +227,8 @@ pub struct BellState {
     /// Bit 0: bell_available (1 = Bell responded, 0 = unreachable/timeout).
     /// Bits 1-7: reserved (future: mute indicator, overflow flag, etc.).
     pub flags: u8,
-    _pad: u8,
+    /// Active browser/app live media capture bits (bit 0 = camera, bit 1 = mic).
+    pub media_capture_mask: u8,
 }
 
 /// Phase 1 ABI extension (v4): fields added after BellState.
@@ -451,6 +452,8 @@ pub enum UpdateKind {
     /// Versioned source-bound UTC snapshots; only the exact-metadata receiver
     /// may apply this form. Generic apply_update deliberately rejects it.
     SetCivilClock = 11,
+    /// Active camera/microphone capture mask (`a = bit 0 camera | bit 1 mic`).
+    SetMediaCapture = 12,
 }
 
 /// ABI-stable update message for mutating a `SilkBar` from a PDX caller.
@@ -598,7 +601,100 @@ pub fn apply_update(bar: &mut SilkBar, update: SilkBarUpdate) -> bool {
             bar.phase1.palette_available = ((update.a >> 9) & 0xFF) as u8;
             true
         }
+        // SetMediaCapture (12) requires caller_pd authentication via MediaCaptureTracker
+        // so unrelated PDs cannot silence or hijack another app's live indicator.
         _ => false,
+    }
+}
+
+/// Maximum number of concurrent capture-owning PDs tracked by the top strip.
+pub const MAX_MEDIA_CAPTURE_OWNERS: usize = 16;
+
+/// Per-PD active camera/microphone capture owner tracker.
+///
+/// Each entry holds `(pd, mask)` where `pd != 0` and `mask` has bits `0..2`
+/// (`bit 0 = camera, bit 1 = mic`). Unrelated callers cannot clear or overwrite
+/// another PD's entry, and process cleanup retires only the exiting PD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaCaptureTracker {
+    owners: [(u32, u8); MAX_MEDIA_CAPTURE_OWNERS],
+}
+
+impl MediaCaptureTracker {
+    pub const fn new() -> Self {
+        Self { owners: [(0, 0); MAX_MEDIA_CAPTURE_OWNERS] }
+    }
+
+    pub const fn aggregate_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        let mut i = 0;
+        while i < MAX_MEDIA_CAPTURE_OWNERS {
+            if self.owners[i].0 != 0 {
+                mask |= self.owners[i].1 & 0x3;
+            }
+            i += 1;
+        }
+        mask
+    }
+
+    pub fn owner_mask(&self, pd: u32) -> u8 {
+        if pd == 0 { return 0; }
+        self.owners.iter().find(|&&(owner, _)| owner == pd).map_or(0, |&(_, m)| m)
+    }
+
+    /// Authenticate and apply a `SetMediaCapture` update for `caller_pd`.
+    /// Returns `Ok(mask_changed)` on valid input or `Err(())` if malformed/full.
+    pub fn apply(
+        &mut self,
+        bar: &mut SilkBar,
+        caller_pd: u32,
+        raw_arg0: u64,
+        raw_mask: u64,
+        raw_b: u64,
+    ) -> Result<bool, ()> {
+        if caller_pd == 0
+            || raw_arg0 != UpdateKind::SetMediaCapture as u64
+            || raw_mask > 0x3
+            || raw_b != 0
+        {
+            return Err(());
+        }
+        let m = (raw_mask & 0x3) as u8;
+        let prev_agg = bar.bell_state.media_capture_mask;
+        if m == 0 {
+            for slot in &mut self.owners {
+                if slot.0 == caller_pd {
+                    *slot = (0, 0);
+                }
+            }
+        } else if let Some(slot) = self.owners.iter_mut().find(|s| s.0 == caller_pd) {
+            slot.1 = m;
+        } else if let Some(slot) = self.owners.iter_mut().find(|s| s.0 == 0) {
+            *slot = (caller_pd, m);
+        } else {
+            return Err(());
+        }
+        let next_agg = self.aggregate_mask();
+        bar.bell_state.media_capture_mask = next_agg;
+        Ok(next_agg != prev_agg)
+    }
+
+    /// Clear `pd`'s capture slot on process exit without touching other owners.
+    /// Returns `true` if `bar.bell_state.media_capture_mask` changed.
+    pub fn retire_owner(&mut self, bar: &mut SilkBar, pd: u32) -> bool {
+        if pd == 0 { return false; }
+        let prev_agg = bar.bell_state.media_capture_mask;
+        let mut touched = false;
+        for slot in &mut self.owners {
+            if slot.0 == pd {
+                *slot = (0, 0);
+                touched = true;
+            }
+        }
+        if !touched { return false; }
+        let next_agg = self.aggregate_mask();
+        bar.bell_state.media_capture_mask = next_agg;
+        next_agg != prev_agg
     }
 }
 
@@ -963,7 +1059,7 @@ pub const DEFAULT_SILK_BAR: SilkBar = SilkBar {
         total_visible: 0,
         redacted_count: 0,
         flags: 0,
-        _pad: 0,
+        media_capture_mask: 0,
     },
     phase1: SilkBarPhase1Ext {
         active_app_sid: 0,

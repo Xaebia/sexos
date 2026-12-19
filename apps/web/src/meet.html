@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Kaleidoscope Meet — Video Call Room</title>
+<style>
+  body { margin: 0; font-family: sans-serif; background: #0d1117; color: #e6edf3; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 20px; }
+  .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+  .title { font-size: 20px; font-weight: bold; color: #f0f6fc; }
+  .badge { padding: 4px 10px; border-radius: 12px; font-size: 12px; background: #21262d; color: #8b949e; }
+  .badge.live { background: #3b1219; color: #ff7b72; border: 1px solid #f85149; }
+  .grid { display: flex; gap: 16px; margin-bottom: 16px; }
+  .pane { flex: 1; background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 10px; }
+  .pane-title { font-size: 12px; color: #8b949e; margin-bottom: 8px; }
+  video { width: 100%; height: 280px; background: #010409; border-radius: 8px; }
+  .controls { display: flex; gap: 10px; margin-bottom: 16px; flex-wrap: wrap; }
+  button { padding: 8px 14px; border-radius: 8px; border: 1px solid #30363d; background: #21262d; color: #f0f6fc; cursor: pointer; font-size: 13px; }
+  button.primary { background: #238636; border-color: #2ea043; }
+  button.danger { background: #da3633; border-color: #f85149; }
+  button.active { background: #1f6feb; border-color: #388bfd; }
+  .bottom { display: flex; gap: 16px; }
+  .stats, .chat { flex: 1; background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 12px; }
+  .stat-row { font-size: 12px; color: #c9d1d9; margin: 4px 0; font-family: monospace; }
+  .chat-log { height: 130px; overflow-y: auto; background: #0d1117; border: 1px solid #30363d; border-radius: 6px; padding: 8px; font-size: 12px; margin-bottom: 8px; }
+  .chat-form { display: flex; gap: 8px; }
+  input { flex: 1; padding: 7px 10px; border-radius: 6px; border: 1px solid #30363d; background: #0d1117; color: #f0f6fc; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="title">Kaleidoscope Meet</div>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <div id="recIndicator" class="badge" style="display:none;">REC ● Camera &amp; Mic Active</div>
+      <div id="statusBadge" class="badge">Idle — ready to start loopback or call</div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="pane">
+      <div class="pane-title">Local Preview (Camera / Screen)</div>
+      <video id="localVideo" muted autoplay playsinline></video>
+    </div>
+    <div class="pane">
+      <div class="pane-title">Remote Peer (WebRTC VP8 + Opus)</div>
+      <video id="remoteVideo" autoplay playsinline></video>
+    </div>
+    <div class="pane" id="remoteScreenPane" style="display:none">
+      <div class="pane-title">Remote Screen Share</div>
+      <video id="remoteScreen" autoplay playsinline muted></video>
+    </div>
+  </div>
+
+  <div class="controls">
+    <button id="btnStart" class="primary">Start Call (Loopback)</button>
+    <button id="btnHangup" class="danger" disabled>Hang Up</button>
+    <button id="btnMic">Mic: On</button>
+    <button id="btnCam">Camera: On</button>
+    <button id="btnAec" class="active">AEC: On</button>
+    <button id="btnScreen">Share Screen</button>
+  </div>
+
+  <div class="bottom">
+    <div class="stats">
+      <div class="pane-title">Live Call &amp; DSP Telemetry</div>
+      <div id="statsOut">
+        <div class="stat-row">State: new / ice: new</div>
+        <div class="stat-row">AEC: enabled (NLMS + NoiseSuppressor + VAD)</div>
+      </div>
+    </div>
+    <div class="chat">
+      <div class="pane-title">RTCDataChannel Room Chat (SCTP)</div>
+      <div id="chatLog" class="chat-log"></div>
+      <div class="chat-form">
+        <input id="chatInput" type="text" placeholder="Type a DataChannel message...">
+        <button id="btnSend">Send</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function() {
+  const localVideo = document.getElementById('localVideo');
+  const remoteVideo = document.getElementById('remoteVideo');
+  const remoteScreen = document.getElementById('remoteScreen');
+  // about:meet#auto starts the loopback call by itself (camera + mic); #auto+screen also
+  // sends a screen share as a second picture track, as Meet and Jitsi do. The x17 checks
+  // use it; Kaleidoscope logs [web.call] lines (frame rate, lip sync) every 10 s.
+  const autoMode = /(^#|[#+&])auto\b/.test(location.hash);
+  const autoScreen = autoMode && /screen/.test(location.hash);
+  let screenStreamId = null;
+  const recIndicator = document.getElementById('recIndicator');
+  const badge = document.getElementById('statusBadge');
+  const statsOut = document.getElementById('statsOut');
+  const chatLog = document.getElementById('chatLog');
+  const chatInput = document.getElementById('chatInput');
+
+  const btnStart = document.getElementById('btnStart');
+  const btnHangup = document.getElementById('btnHangup');
+  const btnMic = document.getElementById('btnMic');
+  const btnCam = document.getElementById('btnCam');
+  const btnAec = document.getElementById('btnAec');
+  const btnScreen = document.getElementById('btnScreen');
+  const btnSend = document.getElementById('btnSend');
+
+  let localStream = null;
+  let screenStream = null;
+  let pc1 = null;
+  let pc2 = null;
+  let dc1 = null;
+  let dc2 = null;
+  let videoSender = null;
+  let statsTimer = null;
+  let micOn = true;
+  let camOn = true;
+  let aecOn = true;
+  let sharingScreen = false;
+
+  function logChat(who, text) {
+    const line = document.createElement('div');
+    line.textContent = who + ': ' + text;
+    chatLog.appendChild(line);
+  }
+
+  function setStatus(text) {
+    badge.textContent = text;
+  }
+
+  function updateRecIndicator() {
+    const camActive = !!(localStream && localStream.getVideoTracks().some(t => t.readyState === 'live' && t.enabled));
+    const micActive = !!(localStream && localStream.getAudioTracks().some(t => t.readyState === 'live' && t.enabled));
+    if (camActive || micActive) {
+      const parts = [];
+      if (camActive) parts.push('Camera');
+      if (micActive) parts.push('Mic');
+      recIndicator.textContent = 'REC ● ' + parts.join(' & ') + ' Active';
+      recIndicator.className = 'badge live';
+      recIndicator.style.display = 'inline-block';
+    } else {
+      recIndicator.style.display = 'none';
+    }
+  }
+
+  async function ensureMedia() {
+    if (!localStream) {
+      localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+      localVideo.srcObject = localStream;
+    }
+    updateRecIndicator();
+    return localStream;
+  }
+
+  async function startCall() {
+    try {
+      setStatus('Requesting camera & microphone...');
+      const stream = await ensureMedia();
+      btnStart.disabled = true;
+      btnHangup.disabled = false;
+
+      pc1 = new RTCPeerConnection({ iceServers: [] });
+      pc2 = new RTCPeerConnection({ iceServers: [] });
+
+      pc1.onicecandidate = e => { if (e.candidate) pc2.addIceCandidate(e.candidate).catch(() => {}); };
+      pc2.onicecandidate = e => { if (e.candidate) pc1.addIceCandidate(e.candidate).catch(() => {}); };
+      pc1.onconnectionstatechange = () => setStatus('Call: ' + pc1.connectionState + ' (ICE: ' + pc1.iceConnectionState + ')');
+
+      pc2.ontrack = e => {
+        if (screenStreamId && e.streams && e.streams[0] && e.streams[0].id === screenStreamId) {
+          remoteScreen.srcObject = e.streams[0];
+          document.getElementById('remoteScreenPane').style.display = '';
+          return;
+        }
+        if (e.streams && e.streams[0]) {
+          remoteVideo.srcObject = e.streams[0];
+        } else {
+          const rs = remoteVideo.srcObject || new MediaStream();
+          rs.addTrack(e.track);
+          remoteVideo.srcObject = rs;
+        }
+      };
+
+      dc1 = pc1.createDataChannel('meet-chat', { ordered: true });
+      dc1.onopen = () => logChat('System', 'DataChannel open (SCTP)');
+      dc1.onmessage = e => logChat('Peer', String(e.data));
+      pc2.ondatachannel = e => {
+        dc2 = e.channel;
+        dc2.onmessage = ev => {
+          logChat('Peer2 Rx', String(ev.data));
+          if (dc2.readyState === 'open') dc2.send('echo: ' + ev.data);
+        };
+      };
+
+      for (const track of stream.getTracks()) {
+        const sender = pc1.addTrack(track, stream);
+        if (track.kind === 'video') videoSender = sender;
+        if (track.kind === 'audio') {
+          await track.applyConstraints({ echoCancellation: aecOn });
+        }
+      }
+      if (autoScreen) {
+        // The screen goes as its own stream and track next to the camera.
+        const shared = await navigator.mediaDevices.getDisplayMedia({ video: true });
+        screenStreamId = shared.id;
+        for (const t of shared.getVideoTracks()) pc1.addTrack(t, shared);
+        logChat('System', 'Screen share added as a second track');
+      }
+
+      const offer = await pc1.createOffer();
+      await pc1.setLocalDescription(offer);
+      await pc2.setRemoteDescription(offer);
+      const answer = await pc2.createAnswer();
+      await pc2.setLocalDescription(answer);
+      await pc1.setRemoteDescription(answer);
+
+      setStatus('Connecting WebRTC loopback...');
+      if (statsTimer) clearInterval(statsTimer);
+      statsTimer = setInterval(pollStats, 500);
+    } catch (err) {
+      const msg = (err && err.message ? err.message : String(err));
+      console.log('meet error ' + (err && err.name ? err.name + ': ' : '') + msg);
+      const denied = msg.toLowerCase().includes('denied') || (err && err.name === 'NotAllowedError');
+      setStatus(denied
+        ? 'Denied by browser/site or /system/app-permissions.cfg (check Settings > Privacy > Cam & Mic)'
+        : ('Error: ' + msg));
+      updateRecIndicator();
+      btnStart.disabled = false;
+      btnHangup.disabled = true;
+    }
+  }
+
+  async function pollStats() {
+    if (!pc1) return;
+    try {
+      const report = await pc1.getStats();
+      const lines = ['State: ' + pc1.connectionState + ' | ICE: ' + pc1.iceConnectionState + ' | DC: ' + (dc1 ? dc1.readyState : 'none')];
+      report.forEach(s => {
+        if (s.type === 'outbound-rtp') {
+          lines.push('TX ' + s.kind + ': ' + s.packetsSent + ' pkts, ' + s.bytesSent + ' B' + (s.framesEncoded ? ', ' + s.framesEncoded + ' frames (' + s.frameWidth + 'x' + s.frameHeight + ')' : ''));
+        } else if (s.type === 'inbound-rtp') {
+          lines.push('RX ' + s.kind + ': ' + s.packetsReceived + ' pkts, ' + s.bytesReceived + ' B');
+        } else if (s.type === 'candidate-pair' && s.nominated) {
+          lines.push('ICE Pair: ' + s.bytesSent + ' B out / ' + s.bytesReceived + ' B in, BWE=' + Math.round((s.availableOutgoingBitrate || 0) / 1000) + ' kbps');
+        } else if (s.type === 'media-source' && s.kind === 'audio') {
+          lines.push('DSP AEC=' + (s.aecEnabled ? 'ON' : 'OFF') + ' ERLE=' + Number(s.echoReturnLossEnhancement || 0).toFixed(1) + 'dB VAD=' + (s.voiceActivity ? 'speech' : 'silence'));
+        }
+      });
+      statsOut.innerHTML = lines.map(l => '<div class="stat-row">' + l + '</div>').join('');
+    } catch (e) {}
+  }
+
+  function hangup() {
+    if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+    if (dc1) { try { dc1.close(); } catch (e) {} dc1 = null; }
+    if (dc2) { try { dc2.close(); } catch (e) {} dc2 = null; }
+    if (pc1) { pc1.close(); pc1 = null; }
+    if (pc2) { pc2.close(); pc2 = null; }
+    if (screenStream) { for (const t of screenStream.getTracks()) t.stop(); screenStream = null; sharingScreen = false; }
+    if (localStream) { for (const t of localStream.getTracks()) t.stop(); localStream = null; }
+    localVideo.srcObject = null;
+    remoteVideo.srcObject = null;
+    videoSender = null;
+    btnStart.disabled = false;
+    btnHangup.disabled = true;
+    btnScreen.textContent = 'Share Screen';
+    btnScreen.className = '';
+    updateRecIndicator();
+    setStatus('Call ended');
+  }
+
+  btnStart.onclick = startCall;
+  btnHangup.onclick = hangup;
+
+  btnMic.onclick = () => {
+    micOn = !micOn;
+    if (localStream) for (const t of localStream.getAudioTracks()) t.enabled = micOn;
+    btnMic.textContent = micOn ? 'Mic: On' : 'Mic: Muted';
+    btnMic.className = micOn ? '' : 'danger';
+    updateRecIndicator();
+  };
+
+  btnCam.onclick = () => {
+    camOn = !camOn;
+    if (localStream) for (const t of localStream.getVideoTracks()) t.enabled = camOn;
+    btnCam.textContent = camOn ? 'Camera: On' : 'Camera: Off';
+    btnCam.className = camOn ? '' : 'danger';
+    updateRecIndicator();
+  };
+
+  btnAec.onclick = async () => {
+    aecOn = !aecOn;
+    btnAec.textContent = aecOn ? 'AEC: On' : 'AEC: Off';
+    btnAec.className = aecOn ? 'active' : '';
+    if (localStream) {
+      for (const t of localStream.getAudioTracks()) {
+        await t.applyConstraints({ echoCancellation: aecOn });
+      }
+    }
+  };
+
+  btnScreen.onclick = async () => {
+    try {
+      if (!sharingScreen) {
+        screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+        const st = screenStream.getVideoTracks()[0];
+        if (st) {
+          localVideo.srcObject = screenStream;
+          if (videoSender) await videoSender.replaceTrack(st);
+          sharingScreen = true;
+          btnScreen.textContent = 'Stop Sharing';
+          btnScreen.className = 'active';
+          st.onended = () => { if (sharingScreen) btnScreen.click(); };
+        }
+      } else {
+        if (screenStream) { for (const t of screenStream.getTracks()) t.stop(); screenStream = null; }
+        sharingScreen = false;
+        btnScreen.textContent = 'Share Screen';
+        btnScreen.className = '';
+        if (localStream) {
+          localVideo.srcObject = localStream;
+          const cam = localStream.getVideoTracks()[0];
+          if (cam && videoSender) await videoSender.replaceTrack(cam);
+        }
+      }
+    } catch (err) {
+      setStatus('Screen share error: ' + (err && err.message ? err.message : String(err)));
+    }
+  };
+
+  function sendChat() {
+    const msg = chatInput.value.trim();
+    if (!msg) return;
+    if (dc1 && dc1.readyState === 'open') {
+      dc1.send(msg);
+      logChat('You', msg);
+      chatInput.value = '';
+    } else {
+      logChat('System', 'Start call first to open SCTP DataChannel');
+    }
+  }
+  btnSend.onclick = sendChat;
+  chatInput.onkeydown = e => { if (e.key === 'Enter') sendChat(); };
+  if (autoMode) startCall();
+})();
+</script>
+</body>
+</html>
