@@ -12,6 +12,12 @@
 //! [--project Game.fpproject] [--fullscreen] [--frames N] [--width W --height H]`.
 //! Serial lines for the x17 check: `[fpkit.ready]`, `[fpkit.frame]` (first four,
 //! then every 600th), `[fpkit.closed]`, or `[fpkit.novulkan]` / `[fpkit.error]`.
+/// The six calls Mesa NVK's archive makes into the program (GPU service
+/// ring, yield, windows), shared with every Mesa program on SexOS.
+#[cfg(feature = "nvk")]
+#[path = "../../../ports/mesa/service/nvk_platform.rs"]
+mod nvk_platform;
+
 use foreplay_showcase::play::host::{HostSession, Key, Mouse};
 use sex_libc as _;
 use sex_std::sex_app::{sound::Sound, Event};
@@ -83,6 +89,17 @@ fn main() {
             "Build apps/fernbank-island with --features nvk (Mesa NVK for the RTX 3070).",
         ]);
         return;
+    }
+
+    #[cfg(feature = "nvk")]
+    {
+        // What a Vulkan loader does first: agree the ICD interface version.
+        unsafe extern "C" {
+            fn vk_icdNegotiateLoaderICDInterfaceVersion(version: *mut u32) -> i32;
+        }
+        let mut v: u32 = 5;
+        let r = unsafe { vk_icdNegotiateLoaderICDInterfaceVersion(&mut v) };
+        sex_std::record(&format!("[fpkit.nvk] icd interface v{v} result={r}"));
     }
 
     let window = sex_std::window();

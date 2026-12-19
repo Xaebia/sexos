@@ -4,7 +4,8 @@
 [package]
 name = "fernbank"
 version = "0.1.0"
-edition = "2024"
+# 2021: the NVK platform shim (ports/mesa/service/nvk_platform.rs) is 2021 code
+edition = "2021"
 license = "GPL-3.0-only"
 publish = false
 build = "build.rs"
@@ -22,6 +23,9 @@ nvk = []
 [dependencies]
 sex-std = { path = "../../crates/sex-std" }
 sex-libc = { path = "../../crates/sex-libc" }
+# for the NVK platform shim
+sex-pdx = { path = "../../crates/sex-pdx" }
+sex-app = { path = "../../crates/sex-app", default-features = false }
 foreplay-showcase = { git = "https://github.com/xirtus/Foreplay", rev = "f1087c1" }
 
 [workspace]
