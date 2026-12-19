@@ -219,6 +219,8 @@ pub struct AdaptiveJitterBuffer {
     /// Whether the previous playout frame was PLC or Silence (triggers smooth
     /// recovery crossfade when real audio resumes).
     last_was_concealed: bool,
+    /// RTP sequence number of the last real (not concealed) frame played, for lip sync.
+    last_played_seq: Option<u16>,
     stats: JitterBufferStats,
 }
 
@@ -247,6 +249,7 @@ impl AdaptiveJitterBuffer {
             last_rx_seq: None,
             started: false,
             jitter_ms: 0.0,
+            last_played_seq: None,
             prev_rtp_timestamp: None,
             prev_arrival_ms: None,
             plc_history: vec![0.0; history_len],
@@ -279,6 +282,11 @@ impl AdaptiveJitterBuffer {
 
     /// Number of packets currently buffered awaiting playout.
     #[inline]
+    /// RTP sequence number of the last real frame [`Self::pop_frame`] played.
+    pub fn last_played_seq(&self) -> Option<u16> {
+        self.last_played_seq
+    }
+
     pub fn buffered_packets(&self) -> usize {
         self.queue.len()
     }
@@ -297,6 +305,7 @@ impl AdaptiveJitterBuffer {
         self.started = false;
         self.jitter_ms = 0.0;
         self.prev_rtp_timestamp = None;
+        self.last_played_seq = None;
         self.prev_arrival_ms = None;
         self.target_delay_ms = self.config.min_delay_ms;
         for s in &mut self.plc_history {
@@ -456,6 +465,7 @@ impl AdaptiveJitterBuffer {
             self.plc_gain = 1.0;
             self.last_output_sample = samples.last().copied().unwrap_or(0.0);
             self.last_was_concealed = false;
+            self.last_played_seq = Some(seq as u16);
             self.stats.packets_played += 1;
             return PlayoutFrame::Audio(samples);
         }
@@ -1209,6 +1219,32 @@ mod tests {
         }
         assert_eq!(jb.stats().packets_played, 4);
     }
+
+    /// Lip sync reads which packet just played (its RTP timestamp is looked up by sequence).
+    #[test]
+    fn jitter_buffer_names_the_last_real_packet_played() {
+        let cfg = JitterBufferConfig { sample_rate: 48_000, frame_samples: 960, min_delay_ms: 20.0, max_delay_ms: 200.0, ..JitterBufferConfig::default() };
+        let mut jb = AdaptiveJitterBuffer::new(cfg);
+        assert_eq!(jb.last_played_seq(), None);
+        // 65520..=65535 then 1..=20: sequence 0 never comes.
+        let seqs: Vec<u16> = (65520u16..=65535).chain(1..=20).collect();
+        for &seq in &seqs {
+            let n = seq.wrapping_sub(65520) as u32;
+            jb.push(AudioPacket { seq, timestamp: n * 960, arrival_ms: n as f64 * 20.0, samples: vec![0.1; 960] });
+        }
+        let mut played = Vec::new();
+        for _ in 0..80 {
+            match jb.pop_frame() {
+                PlayoutFrame::Audio(_) => played.push(jb.last_played_seq().unwrap()),
+                PlayoutFrame::PlcConcealed(_) => assert_eq!(jb.last_played_seq(), played.last().copied(), "concealment keeps the last real one"),
+                PlayoutFrame::Silence(_) => {}
+            }
+        }
+        assert_eq!(played, seqs, "every real packet named once, in order");
+        jb.reset();
+        assert_eq!(jb.last_played_seq(), None);
+    }
+
 
     #[test]
     fn jitter_buffer_discards_late_and_duplicate_packets() {

@@ -128,6 +128,24 @@ pub fn default_pkg(name: &str) -> bool {
     matches!(canon, "sexshop")
 }
 
+/// Built-in default camera (`+cam`) permission for a SexOS program.
+pub fn default_cam(name: &str) -> bool {
+    let mut buf = [0u8; MAX_NAME_LEN];
+    let Some(canon) = canonical_name(name, &mut buf) else {
+        return false;
+    };
+    matches!(canon, "kaleidoscope" | "web" | "cabaret")
+}
+
+/// Built-in default microphone (`+mic`) permission for a SexOS program.
+pub fn default_mic(name: &str) -> bool {
+    let mut buf = [0u8; MAX_NAME_LEN];
+    let Some(canon) = canonical_name(name, &mut buf) else {
+        return false;
+    };
+    matches!(canon, "kaleidoscope" | "web" | "cabaret")
+}
+
 /// One per-app permission override row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -135,6 +153,8 @@ pub struct Entry {
     pub name_len: u8,
     pub net: Option<bool>,
     pub pkg: Option<bool>,
+    pub cam: Option<bool>,
+    pub mic: Option<bool>,
 }
 
 impl Entry {
@@ -143,6 +163,8 @@ impl Entry {
         name_len: 0,
         net: None,
         pkg: None,
+        cam: None,
+        mic: None,
     };
 
     pub fn name_bytes(&self) -> &[u8] {
@@ -154,7 +176,7 @@ impl Entry {
     }
 
     fn is_empty_override(&self) -> bool {
-        self.net.is_none() && self.pkg.is_none()
+        self.net.is_none() && self.pkg.is_none() && self.cam.is_none() && self.mic.is_none()
     }
 }
 
@@ -245,6 +267,8 @@ impl PermissionTable {
             };
             let mut net: Option<bool> = None;
             let mut pkg: Option<bool> = None;
+            let mut cam: Option<bool> = None;
+            let mut mic: Option<bool> = None;
             for tok in tokens {
                 let Some(eq) = tok.iter().position(|&b| b == b'=') else {
                     continue;
@@ -259,6 +283,14 @@ impl PermissionTable {
                     if let Some(b) = parse_bool_val(v) {
                         pkg = Some(b);
                     }
+                } else if k == b"cam" {
+                    if let Some(b) = parse_bool_val(v) {
+                        cam = Some(b);
+                    }
+                } else if k == b"mic" {
+                    if let Some(b) = parse_bool_val(v) {
+                        mic = Some(b);
+                    }
                 }
             }
             if let Some(v) = net {
@@ -266,6 +298,12 @@ impl PermissionTable {
             }
             if let Some(v) = pkg {
                 let _ = table.set_pkg(norm_name, v);
+            }
+            if let Some(v) = cam {
+                let _ = table.set_cam(norm_name, v);
+            }
+            if let Some(v) = mic {
+                let _ = table.set_mic(norm_name, v);
             }
         }
         table
@@ -280,7 +318,7 @@ impl PermissionTable {
             at += take;
         };
         put(b"# SexOS per-app launch permissions (managed by Settings & Spotlight)\n");
-        put(b"# Format: <app> net=<0|1> [pkg=<0|1>]\n");
+        put(b"# Format: <app> net=<0|1> [pkg=<0|1>] [cam=<0|1>] [mic=<0|1>]\n");
         for e in &self.entries[..self.len] {
             if e.is_empty_override() {
                 continue;
@@ -291,6 +329,12 @@ impl PermissionTable {
             }
             if let Some(pkg) = e.pkg {
                 put(if pkg { b" pkg=1" } else { b" pkg=0" });
+            }
+            if let Some(cam) = e.cam {
+                put(if cam { b" cam=1" } else { b" cam=0" });
+            }
+            if let Some(mic) = e.mic {
+                put(if mic { b" mic=1" } else { b" mic=0" });
             }
             put(b"\n");
         }
@@ -342,6 +386,22 @@ impl PermissionTable {
             return pkg;
         }
         default_pkg(name)
+    }
+
+    /// Live effective `+cam` permission for `name`: user override if set, else built-in default.
+    pub fn effective_cam(&self, name: &str) -> bool {
+        if let Some(cam) = self.override_of(name).and_then(|e| e.cam) {
+            return cam;
+        }
+        default_cam(name)
+    }
+
+    /// Live effective `+mic` permission for `name`: user override if set, else built-in default.
+    pub fn effective_mic(&self, name: &str) -> bool {
+        if let Some(mic) = self.override_of(name).and_then(|e| e.mic) {
+            return mic;
+        }
+        default_mic(name)
     }
 
     fn ensure_slot(&mut self, name: &str) -> Option<usize> {
@@ -412,10 +472,47 @@ impl PermissionTable {
         self.prune_if_empty(idx);
         had
     }
+
+    /// Sets or updates the user's `+cam` override for `name`.
+    pub fn set_cam(&mut self, name: &str, allow: bool) -> bool {
+        let Some(idx) = self.ensure_slot(name) else {
+            return false;
+        };
+        self.entries[idx].cam = Some(allow);
+        true
+    }
+
+    /// Clears the user's `+cam` override for `name`, reverting to `default_cam(name)`.
+    pub fn clear_cam(&mut self, name: &str) -> bool {
+        let Some(idx) = self.find_index(name) else {
+            return false;
+        };
+        let had = self.entries[idx].cam.take().is_some();
+        self.prune_if_empty(idx);
+        had
+    }
+
+    /// Sets or updates the user's `+mic` override for `name`.
+    pub fn set_mic(&mut self, name: &str, allow: bool) -> bool {
+        let Some(idx) = self.ensure_slot(name) else {
+            return false;
+        };
+        self.entries[idx].mic = Some(allow);
+        true
+    }
+
+    /// Clears the user's `+mic` override for `name`, reverting to `default_mic(name)`.
+    pub fn clear_mic(&mut self, name: &str) -> bool {
+        let Some(idx) = self.find_index(name) else {
+            return false;
+        };
+        let had = self.entries[idx].mic.take().is_some();
+        self.prune_if_empty(idx);
+        had
+    }
 }
 
-/// Shell -> Files PDX opcode for querying and persisting per-app `+net` overrides
-/// from Spotlight right-click without leaving the launcher.
+/// Shell -> Files PDX opcode for querying and persisting per-app `+net`/`+cam`/`+mic` overrides.
 ///
 /// Request: `arg0`, `arg1` = 16-byte packed program name (`program_store::pack_name`),
 /// `arg2` = one of `VERB_*`.
@@ -430,6 +527,10 @@ pub const VERB_SET_NET_OFF: u64 = 1;
 pub const VERB_SET_NET_ON: u64 = 2;
 pub const VERB_RESET: u64 = 3;
 pub const VERB_TOGGLE_NET: u64 = 4;
+pub const VERB_SET_CAM_OFF: u64 = 5;
+pub const VERB_SET_CAM_ON: u64 = 6;
+pub const VERB_SET_MIC_OFF: u64 = 7;
+pub const VERB_SET_MIC_ON: u64 = 8;
 
 /// Decoded reply from `sexfiles` for `app_permissions::OP`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -438,25 +539,41 @@ pub struct PermissionReply {
     pub effective_net: bool,
     pub overridden: bool,
     pub default_net: bool,
+    pub effective_cam: bool,
+    pub effective_mic: bool,
 }
 
 /// Encodes a `PermissionReply` into a single 64-bit PDX reply word.
-pub const fn encode_reply(
+pub const fn encode_reply_full(
     ok: bool,
     effective_net: bool,
     overridden: bool,
     default_net: bool,
+    effective_cam: bool,
+    effective_mic: bool,
 ) -> u64 {
     (REPLY_TAG << 56)
         | (ok as u64)
         | ((effective_net as u64) << 1)
         | ((overridden as u64) << 2)
         | ((default_net as u64) << 3)
+        | ((effective_cam as u64) << 4)
+        | ((effective_mic as u64) << 5)
+}
+
+/// Backwards-compatible 4-flag encoder (`effective_cam = false`, `effective_mic = false`).
+pub const fn encode_reply(
+    ok: bool,
+    effective_net: bool,
+    overridden: bool,
+    default_net: bool,
+) -> u64 {
+    encode_reply_full(ok, effective_net, overridden, default_net, false, false)
 }
 
 /// Decodes a 64-bit PDX reply word if it carries [`REPLY_TAG`].
 pub const fn decode_reply(word: u64) -> Option<PermissionReply> {
-    if (word >> 56) != REPLY_TAG || ((word >> 4) & 0x000F_FFFF_FFFF_FFFF) != 0 {
+    if (word >> 56) != REPLY_TAG || ((word >> 6) & 0x0003_FFFF_FFFF_FFFF) != 0 {
         return None;
     }
     Some(PermissionReply {
@@ -464,6 +581,8 @@ pub const fn decode_reply(word: u64) -> Option<PermissionReply> {
         effective_net: ((word >> 1) & 1) != 0,
         overridden: ((word >> 2) & 1) != 0,
         default_net: ((word >> 3) & 1) != 0,
+        effective_cam: ((word >> 4) & 1) != 0,
+        effective_mic: ((word >> 5) & 1) != 0,
     })
 }
 
@@ -564,5 +683,38 @@ mod tests {
         let err = ps::failed(ps::NOT_FOUND);
         assert_eq!(ps::decode_reply(err), Some(Err(ps::NOT_FOUND)));
         assert_eq!(ps::decode_reply_net_override(err), None);
+    }
+
+    #[test]
+    fn cam_and_mic_overrides_roundtrip_and_encode_in_reply() {
+        assert!(default_cam("kaleidoscope"));
+        assert!(default_mic("kaleidoscope"));
+        assert!(default_cam("cabaret"));
+        assert!(!default_cam("quil"));
+        assert!(!default_mic("loom"));
+
+        let mut t = PermissionTable::parse(b"kaleidoscope cam=0 mic=1\ncabaret net=1 cam=0\n");
+        assert!(!t.effective_cam("kaleidoscope"));
+        assert!(t.effective_mic("kaleidoscope"));
+        assert!(!t.effective_cam("cabaret"));
+        assert!(t.effective_mic("cabaret"));
+
+        assert!(t.set_mic("kaleidoscope", false));
+        let mut buf = [0u8; MAX_CONFIG_BYTES];
+        let n = t.serialize(&mut buf);
+        let parsed = PermissionTable::parse(&buf[..n]);
+        assert!(!parsed.effective_cam("kaleidoscope"));
+        assert!(!parsed.effective_mic("kaleidoscope"));
+
+        let word = encode_reply_full(true, true, true, true, false, true);
+        let rep = decode_reply(word).unwrap();
+        assert_eq!(rep, PermissionReply {
+            ok: true,
+            effective_net: true,
+            overridden: true,
+            default_net: true,
+            effective_cam: false,
+            effective_mic: true,
+        });
     }
 }
