@@ -1,7 +1,10 @@
 TEST ONLY (x17 test branches, never merge). Prebuilt by the Mesa NVK CI on xirtus/sexos-surculus:
-- nvk_sexos_rayquery_check (PR 1609 probe): fork Mesa NVK CI run 50531321992
-  (workflow_dispatch on claude/rtx-rayquery-barrier-probe 8f7d5201e, pad variant 16;
-  sha256 7010a287639236cb607ddbb75b66ddbf98fdc1c34675130023675f5cf50f442d); default split-submit
+- nvk_sexos_rayquery_check (PR 1609 probe + PR 1610 copy-wait driver fix):
+  fork Mesa NVK CI run 50538507039 (workflow_dispatch on
+  claude/rtx-nvk-probe-copywait 92b1b1af4, pad variant NVK_RQ_CODE_PAD=1;
+  sha256 f1f398d0904f65801d8b8c99bc0238841792d108453c694f6b3d713a4df27ee0);
+  adds PR 1610 / b11f75627: nvk_cmd_flush_buffer_write_cp orders the IR-header
+  NV90B5 copy against builder compute; default split-submit
   AS barrier, --barrier-only compute/shader-storage barrier, --empty-build (primitiveCount=0)
   and --wide-blas (64-triangle BLAS) BLAS-only shape probes; prints probe mode=.../result=...,
   scratch min_align/raw/aligned/pad and blas/tlas device addresses.

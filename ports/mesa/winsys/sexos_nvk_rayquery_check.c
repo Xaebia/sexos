@@ -122,7 +122,7 @@ __attribute__((used, retain)) static const unsigned char nvk_rq_ro_pad[NVK_RQ_RO
  * .text. Small code-size differences move later functions past different
  * alignment boundaries, which changes relative call offsets. */
 #ifndef NVK_RQ_CODE_PAD
-#define NVK_RQ_CODE_PAD 16
+#define NVK_RQ_CODE_PAD 1
 #endif
 #ifdef SEXOS_NVK_RQ_HOST
 __attribute__((used, retain)) static const unsigned char nvk_rq_code_pad[NVK_RQ_CODE_PAD] = { 0x90 };
