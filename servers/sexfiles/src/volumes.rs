@@ -33,8 +33,12 @@ enum Source {
     /// The block device sexdrive serves, when it holds no SexOS filesystem. Read only.
     Device { sectors: u64 },
 }
-struct Mount { name: String, source: Source, start: u64, len: u64, volume: Box<dyn Volume> }
-impl Mount { fn read_only(&self) -> bool { matches!(self.source, Source::Device { .. }) } }
+/// `shadow`: Some for a Linux volume on a removable disk, mounted and used only through
+/// `sv::Shadowed`, so nothing Files does can change it (Linux write support is a later step).
+struct Mount { name: String, source: Source, start: u64, len: u64, volume: Box<dyn Volume>, shadow: Option<sv::Shadow> }
+impl Mount { fn read_only(&self) -> bool { self.shadow.is_some() || matches!(self.source, Source::Device { .. }) } }
+/// Filesystem kinds (`sv::diagnose::sniff`) mounted locked when they come on USB.
+fn usb_locked(kind: &str) -> bool { matches!(kind, "ext" | "btrfs") }
 static mut MOUNTS: Vec<Mount> = Vec::new();
 fn mounts() -> &'static mut Vec<Mount> { unsafe { &mut *core::ptr::addr_of_mut!(MOUNTS) } }
 
@@ -107,6 +111,7 @@ fn with<T>(fs: Option<&mut Fs<'static, FsDisk>>, m: &mut Mount, op: impl FnOnce(
         Source::Usb { disk, sectors } => {
             let mut usb = UsbDisk { disk, sectors };
             let mut slice = sv::Slice { disk: &mut usb, start: m.start, len: m.len };
+            if let Some(shadow) = m.shadow.as_mut() { return op(m.volume.as_mut(), &mut sv::Shadowed::new(&mut slice, shadow)); }
             op(m.volume.as_mut(), &mut slice)
         }
         Source::Device { sectors } => {
@@ -268,15 +273,21 @@ fn mount_usb(disk: u64) {
     if sectors == 0 { return; }
     let product = usb_product();
     let mut usb = UsbDisk { disk, sectors };
-    let found = match sv::scan(&mut usb) { Ok(f) => f, Err(e) => { sex_pdx::serial_record!("[files.media.usb.unreadable] disk={} error={:?}", disk, e); return } };
-    if found.is_empty() { sex_pdx::serial_record!("[files.media.usb.unknown] disk={} product={}", disk, product); }
+    let found = match sv::scan_guarded(&mut usb, usb_locked) { Ok(f) => f, Err(e) => { sex_pdx::serial_record!("[files.media.usb.unreadable] disk={} error={:?}", disk, e); return } };
+    if found.is_empty() {
+        sex_pdx::serial_record!("[files.media.usb.unknown] disk={} product={}", disk, product);
+        // What is on it, so the log says which filesystem or feature we lack. Reads only.
+        for line in sv::diagnose::describe(&mut sv::NoWrite(&mut usb)) {
+            sex_pdx::serial_record!("[files.media.usb.probe] disk={} {}", disk, line);
+        }
+    }
     replayed();
     for (part, f) in found.into_iter().enumerate() {
         if mounts().len() >= MOUNTS_MAX { break; }
         let name = mount_name(&f.volume.label(), product.as_bytes(), part);
-        sex_pdx::serial_record!("[files.media.mounted] name={} format={} sectors={} start={} read_only={} source=usb disk={}",
-            name, f.volume.format().name(), f.len, f.start, f.volume.read_only() as u8, disk);
-        mounts().push(Mount { name, source: Source::Usb { disk, sectors }, start: f.start, len: f.len, volume: f.volume });
+        sex_pdx::serial_record!("[files.media.mounted] name={} format={} sectors={} start={} read_only={} locked={} source=usb disk={}",
+            name, f.volume.format().name(), f.len, f.start, (f.volume.read_only() || f.shadow.is_some()) as u8, f.shadow.is_some() as u8, disk);
+        mounts().push(Mount { name, source: Source::Usb { disk, sectors }, start: f.start, len: f.len, volume: f.volume, shadow: f.shadow });
     }
 }
 /// A raw disk session ended (`fs_disks`): the disk is scanned again, as if just plugged in.
@@ -460,7 +471,7 @@ pub fn mount(fs: &mut Fs<'static, FsDisk>, path: &[u8], data: &mut [u8]) -> Resu
         let name = mount_name(&f.volume.label(), path, part);
         let _ = core::fmt::Write::write_fmt(&mut out, format_args!("{} {} {} MiB{}\n", name, f.volume.format().name(), f.len / 2048, if f.volume.read_only() { " read-only" } else { "" }));
         sex_pdx::serial_record!("[files.media.mounted] name={} format={} sectors={} start={} read_only={}", name, f.volume.format().name(), f.len, f.start, f.volume.read_only() as u8);
-        mounts().push(Mount { name, source: Source::Image { id: st.id, sectors }, start: f.start, len: f.len, volume: f.volume });
+        mounts().push(Mount { name, source: Source::Image { id: st.id, sectors }, start: f.start, len: f.len, volume: f.volume, shadow: f.shadow });
     }
     let n = out.len().min(data.len());
     data[..n].copy_from_slice(&out.as_bytes()[..n]);
@@ -529,7 +540,7 @@ pub fn attach_device(sectors: u64) {
         if mounts().len() >= MOUNTS_MAX { break; }
         let name = mount_name(&f.volume.label(), b"disk", part);
         sex_pdx::serial_record!("[files.media.mounted] name={} format={} sectors={} start={} read_only=1", name, f.volume.format().name(), f.len, f.start);
-        mounts().push(Mount { name, source: Source::Device { sectors }, start: f.start, len: f.len, volume: f.volume });
+        mounts().push(Mount { name, source: Source::Device { sectors }, start: f.start, len: f.len, volume: f.volume, shadow: f.shadow });
     }
 }
 
