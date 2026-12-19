@@ -105,6 +105,17 @@ impl Map {
     fn contains(&self, va: u64) -> bool { va >= self.va && va < self.end() }
 }
 
+/// Host memory outside the cell's RAM that user code in the cell can reach
+/// ([`Cell::lend`]): `pages` pages of the host program at `host`, at guest-physical
+/// `gpa`, mapped at guest address `va`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lent { pub va: u64, pub pages: u64, pub gpa: u64, pub host: u64, pub write: bool }
+
+/// Where lent host memory appears in the guest.
+pub const LEND_VA: u64 = 0x0000_0300_0000_0000;
+/// Lent memory gets guest-physical addresses from here up (or from the end of a bigger RAM).
+pub const LEND_GPA: u64 = 1 << 32;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The cell's memory block is used up.
@@ -120,6 +131,9 @@ pub struct Cell {
     maps: Vec<Map>,
     /// Address ranges reserved without memory (Windows MEM_RESERVE): (va, bytes).
     reserved: Vec<(u64, u64)>,
+    /// Host memory lent into the cell, and where the next loan goes.
+    lent: Vec<Lent>,
+    next_lend: (u64, u64),
 }
 
 fn overlaps(a: u64, alen: u64, b: u64, blen: u64) -> bool { a < b + blen && b < a + alen }
@@ -127,7 +141,8 @@ fn overlaps(a: u64, alen: u64, b: u64, blen: u64) -> bool { a < b + blen && b < 
 impl Cell {
     /// A cell over `ram`, with the ring-0 pieces in place.
     pub fn new(ram: Ram) -> Result<Cell, Error> {
-        let mut c = Cell { ram, next_gpa: PAGE, guest_root: 0, maps: Vec::new(), reserved: Vec::new() };
+        let lend_gpa = LEND_GPA.max(ram.len().next_multiple_of(1 << 30));
+        let mut c = Cell { ram, next_gpa: PAGE, guest_root: 0, maps: Vec::new(), reserved: Vec::new(), lent: Vec::new(), next_lend: (LEND_VA, lend_gpa) };
         c.guest_root = c.page()?;
         c.build_system()?;
         Ok(c)
@@ -166,7 +181,9 @@ impl Cell {
     fn canonical(va: u64) -> bool { va <= 0x0000_7FFF_FFFF_FFFF || va >= 0xFFFF_8000_0000_0000 }
 
     /// Is any part of [va, va+bytes) mapped?
-    pub fn is_mapped(&self, va: u64, bytes: u64) -> bool { self.maps.iter().any(|m| overlaps(va, bytes, m.va, m.pages * PAGE)) }
+    pub fn is_mapped(&self, va: u64, bytes: u64) -> bool {
+        self.maps.iter().any(|m| overlaps(va, bytes, m.va, m.pages * PAGE)) || self.lent.iter().any(|l| overlaps(va, bytes, l.va, l.pages * PAGE))
+    }
     /// Is any part of [va, va+bytes) mapped or reserved?
     pub fn is_taken(&self, va: u64, bytes: u64) -> bool {
         self.is_mapped(va, bytes) || self.reserved.iter().any(|&(r, n)| overlaps(va, bytes, r, n))
@@ -226,6 +243,43 @@ impl Cell {
         }
         Ok(old.unwrap_or(access))
     }
+
+    /// Lets user code in the cell reach `pages` pages of the host program at `host`
+    /// (page-aligned; memory outside the cell's RAM, such as a buffer a host driver
+    /// mapped). Returns the guest address. The pages get a guest-physical address above
+    /// the RAM and a guest address of their own; neither is used again. The program that
+    /// runs the cell must lend the pages to the VM at `Lent::gpa` before the next entry
+    /// (`lent` lists them; on SexOS `vm::lend`, on KVM a memory region). The cell's own
+    /// `read` and `write` do not reach lent memory: the host has it at `Lent::host`.
+    pub fn lend(&mut self, host: u64, pages: u64, write: bool) -> Result<u64, Error> {
+        let bytes = pages.checked_mul(PAGE).ok_or(Error::BadRange)?;
+        let (va, gpa) = self.next_lend;
+        let end = va.checked_add(bytes).ok_or(Error::BadRange)?;
+        if pages == 0 || host % PAGE != 0 || end > USER_TOP + 1 || self.is_taken(va, bytes) { return Err(Error::BadRange); }
+        let access = if write { Access::USER_RW } else { Access::USER_RO };
+        for i in 0..pages {
+            let slot = self.pte(va + i * PAGE)?;
+            self.ram.write_u64(slot, (gpa + i * PAGE) | access.bits()).map_err(|_| Error::OutOfMemory)?;
+        }
+        self.lent.push(Lent { va, pages, gpa, host, write });
+        // A guard page between loans, in both address spaces.
+        self.next_lend = (end + PAGE, gpa + bytes + PAGE);
+        Ok(va)
+    }
+
+    /// Takes lent memory at guest address `va` away from the guest again. A stale TLB
+    /// entry can outlive this until the next entry flushes it, as with `protect`.
+    pub fn unlend(&mut self, va: u64) -> Option<Lent> {
+        let i = self.lent.iter().position(|l| l.va == va)?;
+        let l = self.lent.remove(i);
+        for p in 0..l.pages {
+            if let Ok(slot) = self.pte(l.va + p * PAGE) { let _ = self.ram.write_u64(slot, 0); }
+        }
+        Some(l)
+    }
+
+    /// Host memory the guest can reach now.
+    pub fn lent(&self) -> &[Lent] { &self.lent }
 
     /// The rights of the mapped page holding `va`, if any.
     pub fn access_at(&self, va: u64) -> Option<Access> { self.maps.iter().find(|m| va >= m.va && va < m.va + m.pages * PAGE).map(|m| m.access) }
@@ -400,6 +454,31 @@ mod tests {
     use drag_vmm::x86;
 
     fn cell() -> Cell { Cell::new(Ram::new(4 << 20).unwrap()).unwrap() }
+
+    #[test]
+    fn lent_host_memory_gets_its_own_guest_addresses() {
+        let mut c = cell();
+        let a = c.lend(0x7000_0000, 3, true).unwrap();
+        let b = c.lend(0x7100_0000, 1, false).unwrap();
+        assert_eq!((a, b), (LEND_VA, LEND_VA + 4 * PAGE), "a guard page lies between loans");
+        assert_eq!(c.lent()[0], Lent { va: a, pages: 3, gpa: LEND_GPA, host: 0x7000_0000, write: true });
+        assert_eq!(c.lent()[1].gpa, LEND_GPA + 4 * PAGE);
+        assert!(c.is_mapped(a + 2 * PAGE, 1) && !c.is_mapped(a + 3 * PAGE, PAGE));
+        assert_eq!(c.map(a, 1, Access::USER_RW), Err(Error::BadRange), "ordinary memory cannot land on a loan");
+        assert_eq!(c.lend(0x7000_0001, 1, true), Err(Error::BadRange), "host memory is lent by whole pages");
+        // The page-table entries name the loan's guest-physical pages, user, writable or not.
+        let slot = c.pte(a + PAGE).unwrap();
+        assert_eq!(c.ram.read_u64(slot).unwrap() & (ADDR | P | RW | US), (LEND_GPA + PAGE) | P | RW | US);
+        let slot = c.pte(b).unwrap();
+        assert_eq!(c.ram.read_u64(slot).unwrap() & (ADDR | P | RW | US), (LEND_GPA + 4 * PAGE) | P | US);
+        // The cell's own reads do not reach it: the host has the memory itself.
+        assert_eq!(c.read_user(a, &mut [0u8; 1]), None);
+        assert_eq!(c.unlend(a).map(|l| l.host), Some(0x7000_0000));
+        assert!(!c.is_mapped(a, 3 * PAGE) && c.unlend(a).is_none());
+        let slot = c.pte(a).unwrap();
+        assert_eq!(c.ram.read_u64(slot).unwrap(), 0);
+        assert_eq!(c.lend(0x7200_0000, 1, true), Ok(LEND_VA + 6 * PAGE), "addresses are not used again");
+    }
 
     /// The leaf entry for `va`, by walking the tables the way the CPU does.
     fn leaf(c: &Cell, va: u64) -> Option<u64> {

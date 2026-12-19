@@ -10434,6 +10434,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-crossdress-vk"
+version = "0.1.0"
+dependencies = [
+ "drag-vmm",
+ "libc",
+ "sex-crossdress",
+ "sex-pdx",
+]
+
+[[package]]
 name = "sex-crt"
 version = "0.1.0"
 dependencies = [

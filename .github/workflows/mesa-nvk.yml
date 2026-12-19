@@ -5,9 +5,9 @@ name: Mesa NVK
 on:
   push:
     branches: [ 'claude/project-thread-dpzlwv', 'claude/rtx-mesa-complete' ]
-    paths: [ 'ports/mesa/**', 'ports/mesa-nvk/**', 'crates/sex-libc/**', 'crates/sex-std/**', 'crates/sex-app/**', 'crates/sex-pdx/**', '.github/workflows/mesa-nvk.yml' ]
+    paths: [ 'ports/mesa/**', 'ports/mesa-nvk/**', 'crates/sex-libc/**', 'crates/sex-std/**', 'crates/sex-app/**', 'crates/sex-pdx/**', 'crates/sex-crossdress/**', 'crates/sex-crossdress-vk/**', '.github/workflows/mesa-nvk.yml' ]
   pull_request:
-    paths: [ 'ports/mesa/**', 'ports/mesa-nvk/**', 'crates/sex-libc/**', 'crates/sex-std/**', 'crates/sex-app/**', 'crates/sex-pdx/**', '.github/workflows/mesa-nvk.yml' ]
+    paths: [ 'ports/mesa/**', 'ports/mesa-nvk/**', 'crates/sex-libc/**', 'crates/sex-std/**', 'crates/sex-app/**', 'crates/sex-pdx/**', 'crates/sex-crossdress/**', 'crates/sex-crossdress-vk/**', '.github/workflows/mesa-nvk.yml' ]
   workflow_dispatch:
 permissions:
   contents: read
@@ -63,6 +63,33 @@ jobs:
         git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}" "vendor/mesa-${MESA_VERSION}"
   # Stage N0: Codex's pilot on a Linux runner. Builds the SexOS C/C++ runtime, then
   # cross-builds Mesa's Vulkan runtime, the NAK compiler and the NVK discovery probe.
+  # The Windows-to-host Vulkan bridge (crates/sex-crossdress-vk): its generated tables
+  # against this Mesa's vk.xml and headers, then a Windows Vulkan triangle in a
+  # Crossdress cell on Mesa's software driver.
+  bridge:
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with:
+        name: mesa-source
+        path: ${{ runner.temp }}/mesa
+    - name: Host tools
+      run: |
+        bash scripts/ci/apt_install.sh clang lld llvm libvulkan-dev mesa-vulkan-drivers
+        rustup show
+    - name: Generated tables are fresh; structure layouts hold for Linux and Windows x64
+      run: |
+        cd "$RUNNER_TEMP/mesa"
+        tar -xf mesa.tar.xz "mesa-${MESA_VERSION}/src/vulkan/registry/vk.xml" "mesa-${MESA_VERSION}/include/vulkan" "mesa-${MESA_VERSION}/include/vk_video"
+        bash "$GITHUB_WORKSPACE/crates/sex-crossdress-vk/gen/check.sh" "$RUNNER_TEMP/mesa/mesa-${MESA_VERSION}"
+    - name: A Windows Vulkan triangle through the bridge (host process, then a Crossdress cell)
+      run: |
+        set -o pipefail
+        CROSSDRESS_VK_REQUIRE=1 CROSSDRESS_VK_INCLUDE="$RUNNER_TEMP/mesa/mesa-${MESA_VERSION}/include" \
+          cargo test --locked -p sex-crossdress-vk -- --nocapture --test-threads=1 2>&1 | grep -E '^\[vk\.|^SKIP|^test |^test result|FAILED|panicked|^error'
   pilot:
     needs: source
     runs-on: ubuntu-24.04
