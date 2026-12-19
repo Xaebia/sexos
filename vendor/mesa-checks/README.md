@@ -1,12 +1,11 @@
 TEST ONLY (x17 test branches, never merge). Prebuilt by the Mesa NVK CI on xirtus/sexos-surculus:
-- nvk_sexos_rayquery_check (DEBUG skeleton-probe + --copy-probe):
-  fork Mesa NVK CI run 50546886338 (workflow_dispatch on
-  claude/rtx-nvk-skeleton-probe baa4de8b3, pad variant NVK_RQ_CODE_PAD=1;
-  sha256 940f8b864863feb1d5efe7a2ca32824204cf173d10b90ab1f345f05b7bcbeae8).
-  Driver patched for this debug blob: nvk_build_ops.encode_as[0] = NULL (no
-  encode dispatch or final copy) AND nvk_cmd_dispatch_unaligned returns
-  immediately (no builder compute). Use `--empty-build` for the skeleton
-  (only header write/wait, barriers, pipeline setup, submit) and
+- nvk_sexos_rayquery_check (DEBUG skip-genir-probe; on top of skeleton probes):
+  fork Mesa NVK CI run 50548416727 (workflow_dispatch on
+  claude/rtx-nvk-skip-genir-probe 378550f22, pad variant NVK_RQ_CODE_PAD=4;
+  sha256 c2e1d4e7d6d68bd3025767c4a9df6f012ed9a951f2ceac20e5daaa97de530e84).
+  Driver: encode_as NULL (no encode), dispatch helper normal, but skips the
+  2nd positive cmd_dispatch_unaligned call of the build: empty builds run
+  lbvh_main (#1) only and skip lbvh_generate_ir (#2). Use `--empty-build`.
   `--copy-probe` for vkCmdUpdateBuffer→verify then vkCmdFillBuffer→verify.
   --hand-bvh still bypasses the builder and works. The full scene/default
   trace is NOT expected to work. Probes remain: --hand-bvh CPU-written BVH (submit
@@ -14,7 +13,7 @@ TEST ONLY (x17 test branches, never merge). Prebuilt by the Mesa NVK CI on xirtu
   AS barrier, --barrier-only compute/shader-storage barrier, --empty-build (primitiveCount=0)
   and --wide-blas (64-triangle BLAS) BLAS-only shape probes; prints probe mode=.../result=...,
   scratch min_align/raw/aligned/pad and blas/tlas device addresses. Driver =
-  PR 1610 / b11f75627 copy-wait + #1612 probes + skeleton debug.
+  PR 1610 / b11f75627 copy-wait + #1612 probes + skeleton/skip-genir debug.
 - nvk_sexos_compute_check: generic compute sanity from fork Mesa NVK CI run 50538507039
   (same combined driver; sha256 e0a29307276b63f706a197d55a446f21ba09de27225b2563b4f0db14ff7d4caa);
   one 1x1 add-one compute dispatch so a failure here is a general compute problem, not ray
