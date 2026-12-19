@@ -417,6 +417,7 @@ dependencies = [
  "serde_json",
  "sex-font",
  "sex-icons",
+ "sex-langpacks",
  "sex-office",
  "sex-std",
  "sex-theme",
@@ -9676,6 +9677,7 @@ dependencies = [
  "sex-font",
  "sex-keymap",
  "sex-l10n",
+ "sex-langpacks",
  "sex-pdx",
  "sex-shape",
  "sex-theme",
@@ -10292,6 +10294,14 @@ name = "sex-lanes"
 version = "0.1.0"
 
 [[package]]
+name = "sex-langpacks"
+version = "0.1.0"
+dependencies = [
+ "sex-archive",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "sex-laptop"
 version = "0.1.0"
 dependencies = [
@@ -10898,6 +10908,7 @@ dependencies = [
  "sex-config",
  "sex-crypt",
  "sex-disk",
+ "sex-langpacks",
  "sex-object-model",
  "sex-organize",
  "sex-pdx",
