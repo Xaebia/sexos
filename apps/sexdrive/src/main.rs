@@ -15,7 +15,6 @@ use sex_pdx::{
 
 
 mod dma_transfer;
-mod early_boot_guard;
 mod lens;
 use lens::{Lens, LENS, RAW};
 /// Largest direct read into lent program memory: one batch per Files request.
@@ -1316,129 +1315,6 @@ fn probe_layout() {
     unsafe { LENS = lens; }
     let (kind, base, sectors) = layout_parts(lens);
     sex_pdx::serial_record!("[sexdrive.disk.layout] kind={} base={} sectors={} disk={}", kind, base, sectors, disk_sectors());
-    if let Lens::Store { base, sectors } = lens {
-        early_boot_update_tick(base, sectors);
-    }
-}
-
-struct GuardedEarlyBootDisk {
-    guard: early_boot_guard::EarlyBootMetaGuard,
-}
-
-impl sex_disk::BlockDev for GuardedEarlyBootDisk {
-    fn sectors(&self) -> u64 { disk_sectors() }
-    fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), sex_disk::Error> {
-        RawDisk.read(lba, buf)
-    }
-    fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), sex_disk::Error> {
-        if !matches!(unsafe { LENS }, Lens::Store { .. })
-            || raid::writes_refused()
-            || !self.guard.allows_write(lba, buf.len())
-        {
-            serial_println!("[sexdrive.update.early_boot.guard_reject] lba={} bytes={}", lba, buf.len());
-            return Err(sex_disk::Error::Invalid);
-        }
-        const STEP: usize = 4096;
-        for (i, chunk) in buf.chunks(STEP).enumerate() {
-            let byte_off = lba.checked_mul(NVME_LBA_BYTES).and_then(|b| b.checked_add((i * STEP) as u64)).ok_or(sex_disk::Error::Invalid)?;
-            unsafe { RAW = true; }
-            let status = nvme_write_one_block(byte_off, chunk.len() as u64, chunk.as_ptr() as u64);
-            unsafe { RAW = false; }
-            if status != 0 { return Err(sex_disk::Error::Io); }
-        }
-        Ok(())
-    }
-}
-
-fn log_early_boot(report: sex_disk::update::EarlyBootReport, flushed: bool) {
-    let booted = match report.booted {
-        Some(sex_disk::update::Slot::A) => "A",
-        Some(sex_disk::update::Slot::B) => "B",
-        None => "none",
-    };
-    if let Some(st) = report.state {
-        sex_pdx::serial_record!(
-            "[sexdrive.update.early_boot] status={} booted={} current={:?} trial={:?} version={} candidate={} epoch={} attempts={} prev_attempts={} default_entry={} legacy={} changed={} flushed={}",
-            report.status.as_str(),
-            booted,
-            st.current,
-            st.trial,
-            st.version,
-            st.candidate,
-            st.effective_epoch(),
-            st.attempts,
-            report.prev_attempts,
-            st.default_entry(),
-            report.legacy_metadata as u8,
-            report.changed as u8,
-            flushed as u8
-        );
-    } else {
-        sex_pdx::serial_record!(
-            "[sexdrive.update.early_boot] status={} booted={} current=none trial=none version=0 candidate=0 epoch=0 attempts=0 prev_attempts=0 default_entry=0 legacy={} changed=0 flushed={}",
-            report.status.as_str(),
-            booted,
-            report.legacy_metadata as u8,
-            flushed as u8
-        );
-    }
-}
-
-fn early_boot_update_tick(store_base: u64, store_sectors: u64) {
-    use early_boot_guard::{EarlyBootMetaGuard, LbaRange};
-    use sex_disk::update::{EarlyBootReport, EarlyBootStatus};
-
-    if raid::writes_refused() {
-        sex_pdx::serial_record!(
-            "[sexdrive.update.early_boot] status=raid_ro booted=none current=none trial=none version=0 candidate=0 epoch=0 attempts=0 prev_attempts=0 default_entry=0 legacy=0 changed=0 flushed=0"
-        );
-        return;
-    }
-    let Ok(view) = sex_pdx::memory_region_view(sex_pdx::fs::BOOT_FACTS_SLOT, 0, 4096, QUERY_VIEW | READ) else {
-        log_early_boot(EarlyBootReport {
-            status: EarlyBootStatus::NoBootFacts,
-            booted: None,
-            state: None,
-            prev_attempts: 0,
-            legacy_metadata: false,
-            changed: false,
-        }, false);
-        return;
-    };
-    let facts = unsafe { core::slice::from_raw_parts(view.virtual_address as *const u8, 96) };
-    let Ok(sys) = sex_disk::update::System::find(&mut RawDisk) else {
-        log_early_boot(EarlyBootReport {
-            status: EarlyBootStatus::NoSystem,
-            booted: None,
-            state: None,
-            prev_attempts: 0,
-            legacy_metadata: false,
-            changed: false,
-        }, false);
-        return;
-    };
-    let Some(guard) = EarlyBootMetaGuard::new(
-        disk_sectors(),
-        LbaRange::new(sys.esp.first, sys.esp.sectors),
-        LbaRange::new(sys.menu.first_lba, sys.menu.sectors),
-        LbaRange::new(sys.a.0.first, sys.a.0.sectors),
-        LbaRange::new(sys.b.0.first, sys.b.0.sectors),
-        LbaRange::new(store_base, store_sectors),
-    ) else {
-        log_early_boot(EarlyBootReport {
-            status: EarlyBootStatus::GuardRefused,
-            booted: sex_disk::update::slot_from_boot_facts(&sys, facts),
-            state: None,
-            prev_attempts: 0,
-            legacy_metadata: false,
-            changed: false,
-        }, false);
-        return;
-    };
-    let mut guarded = GuardedEarlyBootDisk { guard };
-    let report = sex_disk::update::tick_early_boot_on_system(&mut guarded, &sys, facts);
-    let flushed = if report.changed { nvme_flush() == 0 } else { false };
-    log_early_boot(report, flushed);
 }
 
 fn layout_parts(lens: Lens) -> (&'static str, u64, u64) {
@@ -1454,20 +1330,15 @@ fn layout_parts(lens: Lens) -> (&'static str, u64, u64) {
     }
 }
 
-/// Reads whole sectors for layout probe and read-only system discovery (writes stay refused).
+/// Reads whole sectors for the probe through the ordinary read path.
 struct RawDisk;
 impl sex_disk::BlockDev for RawDisk {
     fn sectors(&self) -> u64 { disk_sectors() }
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), sex_disk::Error> {
-        const STEP: usize = 4096;
-        for (i, chunk) in buf.chunks_mut(STEP).enumerate() {
-            let byte_off = lba.checked_mul(NVME_LBA_BYTES).and_then(|b| b.checked_add((i * STEP) as u64)).ok_or(sex_disk::Error::Invalid)?;
-            unsafe { RAW = true; }
-            let status = nvme_read_into_mapped_va(byte_off, chunk.len() as u64, chunk.as_mut_ptr() as u64, 0);
-            unsafe { RAW = false; }
-            if status != 0 { return Err(sex_disk::Error::Io); }
-        }
-        Ok(())
+        unsafe { RAW = true; }
+        let status = nvme_read_into_mapped_va(lba * NVME_LBA_BYTES, buf.len() as u64, buf.as_mut_ptr() as u64, 0);
+        unsafe { RAW = false; }
+        if status == 0 { Ok(()) } else { Err(sex_disk::Error::Io) }
     }
     fn write(&mut self, _: u64, _: &[u8]) -> Result<(), sex_disk::Error> { Err(sex_disk::Error::Io) }
 }
