@@ -247,8 +247,8 @@ jobs:
       run: cargo test --locked -p weft --features color-emoji && cargo test --locked -p abacus --no-default-features && cargo build --locked -p sexport --no-default-features && cargo test --locked -p valentine --no-default-features
     - name: Signed package format and store catalog
       run: cargo test --locked -p sex-pkg
-    - name: Spreadeagle workbook engine and office painting (host)
-      run: cargo test --locked -p spreadeagle -p assuit -p gestalt -p sex-office
+    - name: Spreadeagle workbook engine, office painting and the 20-document round trip (host)
+      run: cargo test --locked -p spreadeagle -p assuit -p gestalt -p sex-office -p docroundtrip && bash scripts/docroundtrip.sh "$RUNNER_TEMP/docroundtrip"
     - name: Disk layouts (GPT, FAT, install beside other systems)
       run: cargo test --locked -p sex-disk --lib
     - name: Keyboard layouts, dead keys and Compose

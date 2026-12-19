@@ -21,16 +21,29 @@ extern "C" {
     fn runtime_entry(argc: i32, argv: *const *const c_char, env: *const *const c_char) -> !;
 }
 
+/// The stack pointer the program was entered with: the top page of the main task's
+/// stack (`main_stack`).
+#[export_name = "__sex_std_start_rsp"]
+static mut START_RSP: usize = 0;
+
+/// Where the program starts: notes the entry stack pointer, then `start`.
+/// Plain exported names, no `sym` operands: Cranelift (the compiler on SexOS) has none.
+#[unsafe(naked)]
+#[no_mangle]
+pub unsafe extern "C" fn _start() -> ! {
+    core::arch::naked_asm!("mov [rip + __sex_std_start_rsp], rsp", "jmp __sex_std_start");
+}
+
 /// The main task's stack as (lowest address, bytes): the top is the page above the
-/// current main-thread stack marker, the size the program's own PT_GNU_STACK request
-/// as the loader grants it (0 means 1 MiB, at most 256 MiB, whole pages; kernel app_resources.rs).
-/// Only the top pages exist at first; the rest appear on first touch.
+/// entry stack pointer, the size the program's own PT_GNU_STACK request as the loader
+/// grants it (0 means 1 MiB, at most 256 MiB, whole pages; kernel app_resources.rs).
+/// Only the top pages exist at first; the rest appear on first touch. None before start.
 pub fn main_stack() -> Option<(usize, usize)> {
     const STACK_DEFAULT: u64 = 1 << 20;
     const STACK_MAX: u64 = 256 << 20;
     const PT_GNU_STACK: u32 = 0x6474_e551;
-    let marker: u8 = 0;
-    let rsp = (&raw const marker) as usize;
+    let rsp = unsafe { core::ptr::addr_of!(START_RSP).read() };
+    if rsp == 0 { return None; }
     let top = (rsp + 4095) & !4095;
     extern "C" {
         static __ehdr_start: u8;
@@ -64,10 +77,10 @@ pub unsafe extern "C" fn sys_sexos_main_stack(low: *mut usize, bytes: *mut usize
     }
 }
 
-/// Where the program starts: its thread-local block first (std keeps its state there),
-/// then the words it was started with, then std.
-#[no_mangle]
-pub unsafe extern "C" fn _start() -> ! {
+/// The program proper: its thread-local block first (std keeps its state there), then
+/// the words it was started with, then std.
+#[export_name = "__sex_std_start"]
+unsafe extern "C" fn start() -> ! {
     if !sex_app::tls::init() { sex_pdx::task_finish(3); }
     let mut line = [0u8; w::ARGS_MAX];
     let n = files::args(&mut line);

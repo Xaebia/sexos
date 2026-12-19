@@ -48,6 +48,8 @@ crates = [
   "apps/nvkpin/Cargo.toml",
   "apps/organza-check/Cargo.toml",
   "apps/bobbinrun/Cargo.toml",
+  "apps/ozakirun/Cargo.toml",
+  "apps/bobbinsuite/Cargo.toml",
   "apps/hello/Cargo.toml",
   "apps/fortune/Cargo.toml",
   "apps/hum/Cargo.toml",
@@ -351,6 +353,24 @@ target = "x86_64-sex-app.json"
 manifest = "apps/bobbinrun/Cargo.toml"
 source_artifact = "target/x86_64-sex-app/release/bobbinrun"
 dest_artifact = "iso_root/programs/bobbinrun"
+
+# ozakirun: FP64-accurate GEMM from integer residue products (Ozaki II) on the RTX (`run ozakirun`, RTX entry only).
+[[stage]]
+id = "build_ozakirun"
+action = "cargo_manifest"
+target = "x86_64-sex-app.json"
+manifest = "apps/ozakirun/Cargo.toml"
+source_artifact = "target/x86_64-sex-app/release/ozakirun"
+dest_artifact = "iso_root/programs/ozakirun"
+
+# bobbinsuite: every simulator-proven Bobbin kernel run on the RTX with the same inputs (`run bobbinsuite`, RTX entry only).
+[[stage]]
+id = "build_bobbinsuite"
+action = "cargo_manifest"
+target = "x86_64-sex-app.json"
+manifest = "apps/bobbinsuite/Cargo.toml"
+source_artifact = "target/x86_64-sex-app/release/bobbinsuite"
+dest_artifact = "iso_root/programs/bobbinsuite"
 
 # Voice: types a prompt, asks a host voice worker for a take, saves it under /data/voice.
 [[stage]]

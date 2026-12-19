@@ -103,8 +103,8 @@ pub fn init(sexdrive_pd_id: u32, sexdisplay_pd_id: u32, sexusb_pd_id: u32, sexne
         };
         if !leased { continue; }
         held[index] += 1;
-        serial_println!("[devmgr.lease] {:02x}:{:02x}.{} {:04x}:{:04x} service={} pd={} slot={} kind={:?} nth={}",
-            dev.bus, dev.dev, dev.func, dev.vendor_id, dev.device_id, manifest.service.name(), owner, slot, entry.lease, held[index]);
+        serial_println!("[devmgr.lease] {:02x}:{:02x}.{} {:04x}:{:04x} service={} pd={} slot={} kind={:?} nth={} tsc={}",
+            dev.bus, dev.dev, dev.func, dev.vendor_id, dev.device_id, manifest.service.name(), owner, slot, entry.lease, held[index], crate::boot_cost::now());
         if slot != 0 { crate::device_irq::record(owner, slot, &dev, if safe { 0 } else { manifest.vectors }); }
     }
     for &(service, lines) in sex_hwdb::manifest::LINES {

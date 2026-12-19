@@ -178,5 +178,7 @@ void sysroot_more_checks(check_fn check) {
 
   // WebKit's FileSystemPOSIX asks how much room the volume has.
   struct statvfs vfs;
-  check("statvfs", statvfs(".", &vfs) == 0 && vfs.f_frsize == 4096 && vfs.f_blocks > 0 && vfs.f_bavail <= vfs.f_blocks);
+  tzset();
+  check("statvfs and the time zone", statvfs(".", &vfs) == 0 && vfs.f_frsize == 4096 && vfs.f_blocks > 0 &&
+                                         vfs.f_bavail <= vfs.f_blocks && strcmp(tzname[0], "UTC") == 0 && timezone == 0 && daylight == 0);
 }

@@ -1744,10 +1744,16 @@ fn same(float: bool, got: u32, want: u32) -> bool {
     got == want || (float && (got | want) << 1 == 0)
 }
 
+std::thread_local! {
+    /// Registers Bobbin may use (`BOBBIN_FUZZ_MAX_REGS`, default 253); fewer forces spills.
+    static MAX_REGS: std::cell::Cell<u32> = std::cell::Cell::new(env("BOBBIN_FUZZ_MAX_REGS").map_or(253, |n| n as u32));
+}
+
 fn run(p: &Prog, d: &Data, want: &(Vec<u32>, Vec<u32>)) -> Outcome {
     let words = spirv(p);
+    let opts = sex_bobbin::Options { max_regs: MAX_REGS.with(|m| m.get()) };
     let result = std::panic::catch_unwind(|| {
-        let k = match sex_bobbin::compile(&words) {
+        let k = match sex_bobbin::compile_with(&words, &opts) {
             Ok(k) => k,
             Err(e) => return Outcome::Skip(format!("{e:?}")),
         };
@@ -2171,6 +2177,34 @@ fn failure_report(seed: u64, p: &Prog, d: &Data, kind: Kind, msg: &str) -> Strin
         show(p),
         show(&small)
     )
+}
+
+/// Random shaders squeezed into 16 registers: spills (LDL/STL) inside loops, `if`
+/// arms and predicated writes must keep every result.
+#[test]
+fn random_shaders_still_compute_it_when_values_spill() {
+    MAX_REGS.with(|m| m.set(16));
+    let (start, count) = (env("BOBBIN_FUZZ_START").unwrap_or(0), env("BOBBIN_FUZZ_SEEDS").unwrap_or(CI_SEEDS / 2));
+    let (mut passed, mut spilled) = (0u64, 0u64);
+    let mut skips: BTreeMap<String, u64> = BTreeMap::new();
+    for seed in start..start + count {
+        if KNOWN_BAD.contains(&seed) {
+            continue;
+        }
+        let d = data(seed);
+        let (p, want, _) = generate(seed, &d);
+        let words = spirv(&p);
+        if let Ok(k) = sex_bobbin::compile_with(&words, &sex_bobbin::Options { max_regs: 16 }) {
+            spilled += (k.local_bytes > 0) as u64;
+        }
+        match run(&p, &d, &want) {
+            Outcome::Pass => passed += 1,
+            Outcome::Skip(why) => *skips.entry(why).or_default() += 1,
+            Outcome::Fail(kind, msg) => panic!("seed {seed} fails with 16 registers ({kind:?}): {msg}\n{}rerun: BOBBIN_FUZZ_START={seed} BOBBIN_FUZZ_SEEDS=1 BOBBIN_FUZZ_MAX_REGS=16", show(&p)),
+        }
+    }
+    eprintln!("[bobbin.fuzz.spill] passed={passed} spilled={spilled} of {count} skipped={skips:?}");
+    assert!(spilled * 4 >= count, "too few seeds spilled ({spilled} of {count})");
 }
 
 #[test]

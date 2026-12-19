@@ -161,6 +161,22 @@ pub unsafe extern "C" fn localtime_r(t: *const i64, out: *mut tm) -> *mut tm {
     unsafe { gmtime_r(t, out) }
 }
 
+/// The zone C names for local time (`tzname`, `timezone`, `daylight`, `tzset`): UTC,
+/// like `localtime_r`. ICU's putil reads these to name the default zone.
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static mut tzname: [*const c_char; 2] = [c"UTC".as_ptr(), c"UTC".as_ptr()];
+/// Seconds west of UTC.
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static mut timezone: c_long = 0;
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static mut daylight: c_int = 0;
+/// Nothing to read: local time is UTC (`TZ` is not consulted).
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+pub extern "C" fn tzset() {}
+
 /// Local time is UTC, so `timegm` is `mktime`.
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub unsafe extern "C" fn timegm(t: *mut tm) -> i64 { unsafe { mktime(t) } }

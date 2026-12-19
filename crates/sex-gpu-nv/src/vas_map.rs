@@ -34,7 +34,7 @@ pub const VA_USABLE_END: u64 = 1 << 38;
 pub const VA_REPLAY_START: u64 = 1 << 38;
 pub const VA_REPLAY_END: u64 = 1 << 39;
 
-pub const MAX_PINS: usize = 64;
+pub const MAX_PINS: usize = 256;
 pub const MAX_PIN_PAGES: u64 = 4096;
 pub const MAX_MAPPINGS: usize = 512;
 pub const MAX_SPARSE: usize = 64;
