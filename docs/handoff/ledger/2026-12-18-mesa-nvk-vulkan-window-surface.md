@@ -19,3 +19,21 @@
   `surfaceId`; one window per program; the swapchain must have the window's
   size. Presenting through Display without the copy is the next step.
 - Not yet run on the x17 when this was written.
+
+## 2026-12-19 The driver as one archive for Rust programs
+
+- `ports/mesa/bundle_nvk.sh` (run by the Mesa workflow after the driver
+  build) makes `libvulkan_nouveau.a`: NVK, NAK, libc++ and the driver's own
+  private Rust std as one relocatable object whose only global names are
+  `vk_icdGetInstanceProcAddr`, `vk_icdGetPhysicalDeviceProcAddr`,
+  `vk_icdNegotiateLoaderICDInterfaceVersion` and `sexos_nvk_wsi_set_ops`.
+  A Rust std program (wgpu/ash, Crossdress) links it next to its own std.
+- The program provides sex-libc, sex-std's `sys_*` calls, `main`, and the six
+  calls of `ports/mesa/service/nvk_platform.rs`; the build writes the exact
+  list (190 names) to `libvulkan_nouveau.undefined.txt`.
+- Runtime crates that Mesa's Rust code is built next to stay in the archive
+  under private names (`nvkpriv_...`), because rustc reuses never-inlined
+  generic functions from them; the script explains why at the top.
+- On the fork the archive is published on branch `vendor/nvk-lib-<commit>`.
+- Proven: a C program with the program runtime links it with nothing missing.
+  Not yet proven: a Rust program running with it on the x17.
