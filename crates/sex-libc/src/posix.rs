@@ -1094,7 +1094,10 @@ fn lazy_map(hint: usize, bytes: usize, fixed: bool) -> Option<Result<usize, c_in
     }
     match s.map(hint, bytes, &mut reserve) {
         Ok(at) => Some(Ok(at)),
-        Err(sex_pdx::program_memory::FULL) => Some(Err(crate::ENOMEM)),
+        Err(sex_pdx::program_memory::FULL) => {
+            sex_pdx::serial_record!("[libc.mmap.full] bytes={} reserved={}", bytes, s.hi - s.lo);
+            Some(Err(crate::ENOMEM))
+        }
         Err(_) => { NO_LAZY.store(true, core::sync::atomic::Ordering::Relaxed); None }
     }
 }

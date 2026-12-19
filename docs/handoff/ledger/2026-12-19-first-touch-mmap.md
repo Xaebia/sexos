@@ -12,3 +12,8 @@
 - Not done: `mprotect` (PROT_NONE guards) needs a kernel slice 2; file mappings unchanged.
 - Proof: host tests `cargo test -p sex-libc vmspace`; cxxhello check "first-touch mmap"
   (1 GiB mapping, gate count 48 in scripts/program_std_gate.py).
+- Also: `sys_abort` prints `[std.abort] callers=` (code addresses found on the stack, as
+  file addresses for `llvm-addr2line -fCe PROGRAM`); a refused heap allocation prints
+  `[std.alloc.refused] bytes= heap_pages=`; a full reservation prints `[libc.mmap.full]`.
+  A first `run jsc` ended in a bare `[std.abort]`: C++ without exceptions turns a null
+  `operator new` into a silent abort.
