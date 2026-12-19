@@ -13,6 +13,8 @@ Every 20 s:
      "x17-selfbuild-kit" (rustc, cargo, clang, wild, sexbuild, stage.tar) and writes it to
      the x17 through the Tether app's bridge (`tether-bridge call fs_write`, as
      tools/x17_release.py does for large programs), to the fixed paths in KIT_FILES.
+     A models request {"models": true} writes every *.gguf in ~/Projects/Sex/models to the
+     x17's /models/ the same way (for Zebra's GPU checks).
 Only numbers and booleans are read from a request; nothing in it is run as a command.
 
 Updates: the helper runs from ~/Projects/Sex/sexwork/x17-auto/x17_auto.py. Every 10 minutes it
@@ -32,6 +34,8 @@ BRIDGE = WORK / 'bridge/tether-bridge'
 BRIDGE_PORT = '7278'  # the port in the x17's /data/tether/tether.cfg since 12-14 ([tether.boot] port=7278)
 BRIDGE_PIN = '482910'  # the pairing PIN the x17's Tether app already knows (Andreas: run the bridge yourself)
 STATUS = AUTO / 'status.json'
+RELEASE = AUTO / 'x17_release.py'  # merged master's copy, see update_from_master
+MODELS = SEX / 'models'  # GGUF files copied to the x17's /models/ by a models request
 KIT_ARTIFACT = 'x17-selfbuild-kit'
 # artifact file (inside its work folders) -> path on the x17 (Self-build thread, 12-18)
 KIT_FILES = {
@@ -75,6 +79,14 @@ def update_from_master():
     me = Path(__file__).resolve()
     if subprocess.run(['git', '-C', str(SEX), 'fetch', '-q', 'origin', 'master'], capture_output=True, timeout=120).returncode != 0:
         return
+    # The release script runs from the helper's own copy of merged master's file, so fixes
+    # to it reach the Mac without touching Andreas's checkout.
+    rel = subprocess.run(['git', '-C', str(SEX), 'show', 'origin/master:tools/x17_release.py'], capture_output=True, timeout=30)
+    if rel.returncode == 0 and rel.stdout and (not RELEASE.exists() or rel.stdout != RELEASE.read_bytes()):
+        compile(rel.stdout, 'tools/x17_release.py', 'exec')
+        RELEASE.with_suffix('.new').write_bytes(rel.stdout)
+        RELEASE.with_suffix('.new').replace(RELEASE)
+        log('x17_release.py updated from master')
     new = subprocess.run(['git', '-C', str(SEX), 'show', f'origin/master:{UPSTREAM}'], capture_output=True, timeout=30)
     if new.returncode != 0 or not new.stdout or new.stdout == me.read_bytes():
         return
@@ -169,12 +181,32 @@ def handle_kit(req: Path, name: str, run: int):
     log(f'{name}: exit {rc}')
 
 
+def handle_models(req: Path, name: str):
+    write_status(state='models', request=name)
+    log(f'{name}: models')
+    rc = 0
+    with open(DONE / f'{name}.log', 'w') as out:
+        end = time.time() + 900
+        while time.time() < end and not bridge_connected():
+            ensure_bridge(); time.sleep(10)
+        for local in sorted(MODELS.glob('*.gguf')):
+            ok, reply = bridge_write(local, f'/models/{local.name}')
+            out.write(f'[models] /models/{local.name} {local.stat().st_size} bytes: {"ok" if ok else reply}\n'); out.flush()
+            rc = rc or (0 if ok else 1)
+        out.write(f'[auto] exit {rc}\n')
+    req.rename(DONE / req.name)
+    write_status(state='idle', last=name, last_rc=rc)
+    log(f'{name}: exit {rc}')
+
+
 def handle(req: Path):
     name = req.stem
     try:
         d = json.loads(req.read_text())
         if d.get('kit') is True:
             return handle_kit(req, name, int(d['run']))
+        if d.get('models') is True:
+            return handle_models(req, name)
         run, version = int(d['run']), int(d['version'])
         nvidia, no_programs = bool(d.get('nvidia', False)), bool(d.get('no_programs', False))
         skip_update = bool(d.get('skip_update', False))
@@ -182,7 +214,7 @@ def handle(req: Path):
         (DONE / f'{name}.log').write_text(f'bad request: {e}\n')
         req.rename(DONE / req.name)
         return
-    cmd = [sys.executable, str(SEX / 'tools/x17_release.py'), '--run', str(run), '--version', str(version),
+    cmd = [sys.executable, str(RELEASE if RELEASE.exists() else SEX / 'tools/x17_release.py'), '--run', str(run), '--version', str(version),
            '--host', mac_ip()] + (['--nvidia'] if nvidia else []) + (['--no-programs'] if no_programs else []) + (['--skip-update'] if skip_update else [])
     write_status(state='installing', request=name, run=run, version=version)
     log(f'{name}: waiting for run {run}')
@@ -194,7 +226,7 @@ def handle(req: Path):
             rc = w.returncode
         else:
             out.write(f'[auto] {" ".join(cmd)}\n'); out.flush()
-            rc = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, cwd=str(SEX)).returncode
+            rc = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, cwd=str(SEX), env={**os.environ, 'SEXOS_ROOT': str(SEX)}).returncode
             if rc != 0 and 'programs not written' in (DONE / f'{name}.log').read_text(errors='replace'):
                 # Large programs need the Tether app's bridge: wait for it (Tether autostarts
                 # on the x17 since PR 1173), then write the programs again without an update.
@@ -204,7 +236,7 @@ def handle(req: Path):
                     ensure_bridge(); time.sleep(10)
                 again = [c for c in cmd if c not in ('--nvidia', '--skip-update')] + ['--skip-update'] + (['--nvidia'] if nvidia else [])
                 out.write(f'[auto] {" ".join(again)}\n'); out.flush()
-                rc = subprocess.run(again, stdout=out, stderr=subprocess.STDOUT, cwd=str(SEX)).returncode
+                rc = subprocess.run(again, stdout=out, stderr=subprocess.STDOUT, cwd=str(SEX), env={**os.environ, 'SEXOS_ROOT': str(SEX)}).returncode
         out.write(f'[auto] exit {rc}\n')
     req.rename(DONE / req.name)
     write_status(state='idle', last=name, last_rc=rc)

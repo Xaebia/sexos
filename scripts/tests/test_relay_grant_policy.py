@@ -54,6 +54,8 @@ def harness(root):
         raise ValueError('production Binding layout changed')
     return ('#![allow(dead_code)]\nmod sex_pdx {\n'
             + f'#[path="{root / "crates/sex-pdx/src/app_catalog.rs"}"] pub mod app_catalog;\n'
+            + f'#[path="{root / "crates/sex-pdx/src/program_pool.rs"}"] pub mod program_pool;\n'
+            + f'#[path="{root / "crates/sex-pdx/src/program_rows.rs"}"] pub mod program_rows;\n'
             + LIFECYCLE
             + 'pub mod fs { ' + constant(wire, 'PATH_BYTES') + constant(wire, 'ARGS_MAX') + module(wire, 'saving') + '}\n'
             + 'pub mod console_relay { ' + constant(relay, 'GRANT_TOKEN') + '}\n'
