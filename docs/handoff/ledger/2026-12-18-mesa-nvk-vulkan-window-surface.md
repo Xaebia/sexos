@@ -37,3 +37,13 @@
 - On the fork the archive is published on branch `vendor/nvk-lib-<commit>`.
 - Proven: a C program with the program runtime links it with nothing missing.
   Not yet proven: a Rust program running with it on the x17.
+
+## 2026-12-19 A Vulkan surface on the program's own window
+
+- `sexos_nvk_wsi_bind_surface(id, target)` binds a window the program already
+  owns (size, a present call, a user pointer) to a surface id. A surface
+  created with that id opens no window of its own and hands each frame to the
+  target with its real row stride. Up to 16 at once; id 0 keeps the default
+  window. Host test in `test_wsi.c`. Exported from `libvulkan_nouveau.a`.
+- This is what SDL and Crossdress need: their window already exists.
+- Not yet run on the x17.
