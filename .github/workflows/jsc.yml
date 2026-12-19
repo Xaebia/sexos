@@ -88,6 +88,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
     - uses: actions/checkout@v4
+      with:
+        fetch-depth: 40
     - uses: ./.github/actions/setup
       with:
         media: "false"
@@ -97,16 +99,25 @@ jobs:
       with:
         name: jsc-build
         path: ${{ runner.temp }}/jsc-build
-    - name: The packed image of this commit, else master's newest
+    - name: The packed image of this system, else master's newest
       # A branch that changes the system (kernel, libc calls) needs its own image: the
-      # pull request's CI run packs one for this commit. Wait for it, then fall back.
+      # pull request's CI run packs one per commit. Any commit back to the last one that
+      # changed something outside the jsc port has the same system, so its image serves.
       run: |
         got() { [ -f "$RUNNER_TEMP/sexos-image/image.tar.zst" ]; }
+        same=()
+        for c in $(git rev-list --first-parent -n 30 HEAD); do
+          if [ -n "$(git diff --name-only "$c" HEAD -- . ':!ports/jsc' ':!scripts/jsc_gate.py' ':!.github/workflows/jsc.yml' ':!docs')" ]; then break; fi
+          same+=("$c")
+        done
+        echo "[jsc.run] commits with this system: ${same[*]}"
         for try in $(seq 1 100); do
-          for id in $(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --limit 5 --json databaseId --jq '.[].databaseId'); do
-            if gh run download "$id" --repo "$GITHUB_REPOSITORY" -n sexos-image -D "$RUNNER_TEMP/sexos-image" 2>/dev/null; then
-              echo "[jsc.run] image of this commit, from CI run $id"; break
-            fi
+          for c in "${same[@]}"; do
+            for id in $(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$c" --limit 5 --json databaseId --jq '.[].databaseId'); do
+              if gh run download "$id" --repo "$GITHUB_REPOSITORY" -n sexos-image -D "$RUNNER_TEMP/sexos-image" 2>/dev/null; then
+                echo "[jsc.run] image of this system (commit $c), from CI run $id"; break 2
+              fi
+            done
           done
           got && break
           busy=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --limit 5 --json status --jq '[.[] | select(.status != "completed")] | length')
