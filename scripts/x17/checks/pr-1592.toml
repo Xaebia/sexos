@@ -1,13 +1,13 @@
 # P14 slice 1: Spindle's `update status` reads Files' Updates and About facts (read only).
 # The 10-update + rollback soak is a helper request (tools/x17/update_soak.py), not a check.
 name = "pr-1592"
-about = "update status names the running slot, a healthy version and the image hash"
+about = "update status names the running slot, a healthy version, and the image hash or none (installed start)"
 proof = "P3"
 
 [[step]]
 send = "update status"
 wait = 10
-expect = ['slot=[ab]', 'version=\d+', 'trial=none', 'release_key=1', 'image=([0-9a-f]{64}|hashing)']
+expect = ['slot=[ab]', 'version=\d+', 'trial=none', 'release_key=1', 'image=([0-9a-f]{64}|hashing|none)']
 forbid = ['(?i)denied', '(?i)panic']
 
 [[step]]

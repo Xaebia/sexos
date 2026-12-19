@@ -763,11 +763,19 @@ impl Client {
             if status != w::OK { say!(sb, "update status: {}", shown(w::message(status))); return true; }
             let about = self.offset == sex_pdx::facts::ABOUT;
             let bytes = &region[data_at..data_at + (value as usize).min(w::DATA_MAX)];
+            let mut image = false;
             for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
                 // ABOUT repeats slot= and version=; only its image lines are new.
                 if about && !line.starts_with(b"image") { continue; }
+                image |= line.starts_with(b"image");
                 sex_pdx::serial_record!("[spindle.update.status] {}", shown(line));
                 for part in line.chunks(96) { sb.push(part); }
+            }
+            // Only a stick or CD start loads the boot image into memory (`boot:///boot.img`);
+            // an installed system starts from its slot and has none for Files to hash.
+            if about && !image {
+                sex_pdx::serial_record!("[spindle.update.status] image=none");
+                sb.push(b"image=none (started from the disk; the image is hashed only on a stick or CD start)");
             }
             // Then the running image's size and hash (`image=hashing N%` until Files is done).
             if !about { self.cmd = Some(Cmd::Facts); self.next(sex_pdx::facts::KIND, sex_pdx::facts::ABOUT, 0); }
