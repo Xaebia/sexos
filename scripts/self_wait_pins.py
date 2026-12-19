@@ -26,14 +26,6 @@ check` lists every stale source with the exact command to re-pin it.
 The pin files end in .py so the frozen-source snapshot (freeze_native_evidence.py
 copies scripts/**/*.py) carries them; they are read with ast, never imported.
 """
-PINS = (
-    ('timed', 'servers/sexnet/src/main.rs', '98c84e8923571735cf1807fce8fa38cdf9a6bb027ecfb76047ff0c5180c13134'),  # vpn set_lease each turn beside set_link; no wait added or changed, 2026-12-19, 2026-12-19
-
-    ('timed', 'apps/spindle/src/main.rs', 'afe49563ec158780be86f0fb267a7918d9591cc0fc322f65f0a2e15b055fb272'),  # vpn command: step/next_wait_ms/receive beside wifi's, same 500 ms resend clock; no new wait, 2026-12-18, 2026-12-18
-
-    ('timed', 'servers/sexnet/src/main.rs', 'cd77798605ff2ed26e09d1b8b81692419822317bc209e0b76d4358a83a0df423'),  # WireGuard shim (vpn.rs) on the frame pump: tunnel datagrams go first, frames pass through vpn egress/ingress, vpn tick each turn; no wait added or changed, 2026-12-18, 2026-12-18
-
-    ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of master (RTX fold 1501) with the program pool lifecycle grants: both reviewed, grants only at BOOT, 2026-12-18
 import ast
 from pathlib import Path
 
