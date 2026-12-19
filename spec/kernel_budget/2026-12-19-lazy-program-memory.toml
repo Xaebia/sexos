@@ -1,0 +1,2 @@
+change = 44
+reason = "Raised. Lazy program memory: a run reserves first-touch address space under its stack (RESERVE) and gives touched frames back (DECOMMIT) on SYS_PROGRAM_MEMORY 81. Only the kernel can map a frame at a fault and unmap it with a shootdown before the frame is reused; the range and ordering rules are in sex-program-rules::lazy (host tested). Asked by the C/C++ toolchain lane for malloc, thread stacks and JIT heaps."
