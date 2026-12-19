@@ -490,7 +490,7 @@ static uint32_t split_count;
  * --wide-blas builds a 64-triangle BLAS so leaf/morton dispatch uses full
  * workgroups instead of the partial-QMD path a 1-2 triangle build takes.
  * Both do one BLAS-only build and one submit; they do not trace. */
-enum probe_kind { PROBE_FULL = 0, PROBE_EMPTY_BUILD, PROBE_WIDE_BLAS, PROBE_HAND_BVH };
+enum probe_kind { PROBE_FULL = 0, PROBE_EMPTY_BUILD, PROBE_WIDE_BLAS, PROBE_HAND_BVH, PROBE_COPY };
 static enum probe_kind probe_kind = PROBE_FULL;
 
 static const char *probe_mode_name(void)
@@ -501,6 +501,8 @@ static const char *probe_mode_name(void)
         return "wide-blas";
     if (probe_kind == PROBE_HAND_BVH)
         return "hand-bvh";
+    if (probe_kind == PROBE_COPY)
+        return "copy-probe";
     return split_builds ? "split-builds" : "barrier-compute-storage";
 }
 
@@ -687,6 +689,8 @@ int main(int argc, char **argv)
             probe_kind = PROBE_WIDE_BLAS;
         else if (strcmp(argv[i], "--hand-bvh") == 0)
             probe_kind = PROBE_HAND_BVH;
+        else if (strcmp(argv[i], "--copy-probe") == 0)
+            probe_kind = PROBE_COPY;
         else
             STOP(2, "args", 2);
     }
@@ -1173,6 +1177,55 @@ int main(int argc, char **argv)
                now_ms() - h0);
         if (!ok)
             all_ok = 0;
+        goto cleanup;
+    }
+    if (probe_kind == PROBE_COPY) {
+        /* No acceleration-structure build at all: exercise exactly the
+         * NV90B5 copy path with vkCmdUpdateBuffer (same nvk_cmd_update_memory
+         * helper as write_buffer_cp) and then vkCmdFillBuffer. */
+        struct buffer probe = {0};
+        CHECK(29, "copy_probe_buffer",
+              make_buffer(device, &mem_props, 256,
+                          VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &probe));
+        uint32_t src[16];
+        for (int i = 0; i < 16; i++)
+            src[i] = 0x11110000u + (uint32_t)i;
+        CHECK(21, "begin_copy_update", begin(cmd));
+        vkCmdUpdateBuffer(cmd, probe.buffer, 0, sizeof(src), src);
+        VkMemoryBarrier to_host = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+        };
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host,
+                             0, NULL, 0, NULL);
+        CHECK(22, "end_copy_update", vkEndCommandBuffer(cmd));
+        submit_step = "copy_update";
+        CHECK(23, "copy_update", submit_wait(device, queue, cmd, fence));
+        uint32_t *p = probe.map;
+        int update_ok = 1;
+        for (int i = 0; i < 16; i++)
+            update_ok &= p[i] == src[i];
+        printf("[nvk.rayquery] copy-probe update ok=%d first=0x%08" PRIx32
+               " want=0x%08" PRIx32 "\n", update_ok, p[0], src[0]);
+
+        CHECK(21, "begin_copy_fill", begin(cmd));
+        vkCmdFillBuffer(cmd, probe.buffer, 64, 64, 0x11223344u);
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host,
+                             0, NULL, 0, NULL);
+        CHECK(22, "end_copy_fill", vkEndCommandBuffer(cmd));
+        submit_step = "copy_fill";
+        CHECK(23, "copy_fill", submit_wait(device, queue, cmd, fence));
+        int fill_ok = 1;
+        for (int i = 16; i < 32; i++)
+            fill_ok &= p[i] == 0x11223344u;
+        printf("[nvk.rayquery] copy-probe fill ok=%d first=0x%08" PRIx32
+               " want=0x11223344\n", fill_ok, p[16]);
+        all_ok = update_ok && fill_ok;
+        free_buffer(device, &probe);
         goto cleanup;
     }
     {
