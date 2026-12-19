@@ -25,7 +25,7 @@ mod program {
     use alloc::string::{String, ToString};
     use alloc::vec::Vec;
 
-    use sex_app::files::{self, direct, Pick};
+    use sex_app::files::{self, direct};
     use sex_app::{launch, net, Window};
     use sex_mail::compose::{self, Mail};
     use sex_mail::contacts::ContactCache;
@@ -620,8 +620,7 @@ mod program {
                     if self.online(&account, "Saving the draft", |c, _| c.append(&drafts, &["\\Draft", "\\Seen"], &raw)).is_some() { self.v.say(&mut self.app.ui, "Draft saved"); }
                 }
                 Do::Attach => {
-                    let mut out = [0u8; sex_pdx::fs::PATH_BYTES];
-                    let Ok(path) = files::pick(&mut self.app.window, Pick::Open, b"", &mut out).map(|p| p.to_vec()) else { return };
+                    let Some(path) = self.app.open_file() else { return };
                     match self.read_picked(&path) {
                         Ok(data) => { let name = String::from_utf8_lossy(&path).into_owned(); self.v.attach(&mut self.app.ui, &name, data); }
                         Err(e) => self.v.say(&mut self.app.ui, &e),
@@ -629,9 +628,8 @@ mod program {
                 }
                 Do::SaveAttachment(i) => {
                     let Some(a) = self.v.message.as_ref().and_then(|m| m.attachments.get(i)).cloned() else { return };
-                    let mut out = [0u8; sex_pdx::fs::PATH_BYTES];
                     let name = if a.filename.is_empty() { "attachment" } else { a.filename.as_str() };
-                    let Ok(path) = files::pick(&mut self.app.window, Pick::Save, name.as_bytes(), &mut out).map(|p| p.to_vec()) else { return };
+                    let Some(path) = self.app.save_file(name.as_bytes()) else { return };
                     match files::write(&mut self.app.window, &path, &a.data) { Ok(()) => self.v.say(&mut self.app.ui, &format!("Saved {name}")), Err(e) => self.v.say(&mut self.app.ui, &words(e)) }
                 }
                 Do::Keychain(a) => {

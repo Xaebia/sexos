@@ -28,6 +28,8 @@ pub const OP_READ: u64 = 0x5D2;
 pub const OP_WRITE: u64 = 0x5D3;
 /// arg0 disk: write the disk's cache out. Reply: a status.
 pub const OP_SYNC: u64 = 0x5D4;
+/// arg0 disk: flush cache, verify eject guard, and issue START STOP UNIT eject/unload.
+pub const OP_EJECT: u64 = 0x5D5;
 /// SexUSB to Files: the set of disks changed. arg0 = the new generation.
 pub const OP_CHANGED: u64 = 0x5D8;
 

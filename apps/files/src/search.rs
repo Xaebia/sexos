@@ -15,7 +15,7 @@
 extern crate alloc;
 
 #[cfg(not(test))]
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeSet, VecDeque};
 #[cfg(not(test))]
 use alloc::vec;
 use alloc::vec::Vec;
@@ -23,30 +23,37 @@ use alloc::vec::Vec;
 use sex_app::files;
 #[cfg(not(test))]
 use sex_app::Window;
+#[cfg(not(test))]
+use voyeur::trigram::TrigramIndex;
 
 #[cfg(not(test))]
-use crate::{at, join};
+use crate::{at, join, quicklook, spotlight_recall};
 
 #[cfg(not(test))]
 const INDEX: &[u8] = b"search.idx";
-/// Text files up to this size have their words indexed.
+/// Text, PDF, and Office files up to this size have their words indexed.
 #[cfg(not(test))]
 const TEXT_MAX: u64 = 1024 * 1024;
-#[cfg(not(test))]
-const WORDS_MAX: usize = 4096;
 #[cfg(not(test))]
 const RESULTS_MAX: usize = 500;
 
 #[cfg(not(test))]
-struct Known { size: u64, mtime: u64, words: Vec<Vec<u8>> }
-
-#[cfg(not(test))]
-pub struct Index { files: BTreeMap<Vec<u8>, Known>, loaded: bool, changed: bool }
+pub struct Index {
+    trigram: TrigramIndex,
+    privacy: spotlight_recall::PrivacyPolicy,
+    loaded: bool,
+}
 
 #[cfg(not(test))]
 impl Index {
-    pub const fn new() -> Self { Index { files: BTreeMap::new(), loaded: false, changed: false } }
-    /// Reads `search.idx` once: lines `F size mtime path` each followed by `W words...`.
+    pub fn new() -> Self {
+        Index {
+            trigram: TrigramIndex::new(),
+            privacy: spotlight_recall::PrivacyPolicy::new(),
+            loaded: false,
+        }
+    }
+    /// Reads `search.idx` once (supports both v2 and legacy v1 formats without failure).
     fn load(&mut self, window: &mut Window) {
         if self.loaded { return; }
         self.loaded = true;
@@ -54,66 +61,73 @@ impl Index {
         let mut raw = vec![0u8; st.size as usize];
         let Ok(n) = files::read(window, INDEX, &mut raw) else { return };
         raw.truncate(n);
-        let mut lines = raw.split(|b| *b == b'\n');
-        while let Some(head) = lines.next() {
-            let mut parts = head.splitn(4, |b| *b == b'\t');
-            let (Some(b"F"), Some(size), Some(mtime), Some(path)) = (parts.next(), parts.next(), parts.next(), parts.next()) else { continue };
-            let (Some(size), Some(mtime)) = (num(size), num(mtime)) else { continue };
-            let words = match lines.next() { Some(w) if w.first() == Some(&b'W') => w[1..].split(|b| *b == b' ').filter(|w| !w.is_empty()).map(|w| w.to_vec()).collect(), _ => Vec::new() };
-            self.files.insert(path.to_vec(), Known { size, mtime, words });
-        }
+        self.trigram = TrigramIndex::decode_any(&raw);
     }
     fn save(&mut self, window: &mut Window) {
-        if !self.changed { return; }
-        let mut out = Vec::new();
-        for (path, k) in &self.files {
-            out.extend_from_slice(alloc::format!("F\t{}\t{}\t", k.size, k.mtime).as_bytes());
-            out.extend_from_slice(path);
-            out.extend_from_slice(b"\nW");
-            for w in &k.words { out.push(b' '); out.extend_from_slice(w); }
-            out.push(b'\n');
-        }
-        if files::write(window, INDEX, &out).is_ok() { self.changed = false; }
+        if !self.trigram.is_dirty() { return; }
+        let out = self.trigram.encode_v2();
+        if files::write(window, INDEX, &out).is_ok() { self.trigram.clear_dirty(); }
     }
 }
-#[cfg(not(test))]
-fn num(b: &[u8]) -> Option<u64> { core::str::from_utf8(b).ok()?.parse().ok() }
 
 /// Voyeur's handle for a path (FNV-1a): Files finds the path again by it.
 pub fn key(path: &[u8]) -> u64 { path.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3)) }
 
 #[cfg(not(test))]
 impl Index {
-    /// Up to `most` indexed files for `query` (space-separated terms, any case): those
-    /// whose name holds every term first, then those with a word starting with each.
-    /// (path, by words).
-    pub fn lookup(&mut self, window: &mut Window, query: &[u8], most: usize) -> Vec<(Vec<u8>, bool)> {
-        self.load(window);
-        let terms: Vec<Vec<u8>> = query.split(|b| *b == b' ').filter(|t| !t.is_empty()).map(|t| t.to_ascii_lowercase()).collect();
-        if terms.is_empty() { return Vec::new(); }
-        let named = |p: &[u8]| { let n = p.rsplit(|b| *b == b'/').next().unwrap_or(p).to_ascii_lowercase(); terms.iter().all(|t| n.windows(t.len()).any(|w| w == &t[..])) };
-        let worded = |k: &Known| terms.iter().all(|t| { let i = k.words.partition_point(|w| w < t); k.words.get(i).is_some_and(|w| w.starts_with(t)) });
-        let mut out: Vec<(Vec<u8>, bool)> = self.files.keys().filter(|p| named(p)).take(most).map(|p| (p.clone(), false)).collect();
-        for (p, k) in &self.files {
-            if out.len() >= most { break; }
-            if !named(p) && worded(k) { out.push((p.clone(), true)); }
+    pub fn is_enabled(&self) -> bool { self.trigram.is_enabled() }
+    pub fn set_enabled(&mut self, window: &mut Window, enabled: bool) {
+        self.trigram.set_enabled(enabled);
+        if !enabled {
+            let _ = files::remove(window, INDEX);
+            self.trigram.clear_dirty();
         }
-        out
+    }
+    /// Up to `most` indexed files for `query` (space-separated terms, any case) using the
+    /// sub-millisecond trigram/token inverted index: filename matches first, then content matches.
+    pub fn lookup(&mut self, window: &mut Window, query: &[u8], most: usize) -> Vec<(Vec<u8>, bool)> {
+        if !self.trigram.is_enabled() {
+            return Vec::new();
+        }
+        self.load(window);
+        self.trigram
+            .query(query, most)
+            .into_iter()
+            .filter(|h| core::str::from_utf8(&h.path).map_or(false, |u| self.privacy.check_uri(u).is_ok()))
+            .map(|h| (h.path, h.by_content_only))
+            .collect()
     }
     /// The indexed path Voyeur's `key` names.
-    pub fn path_for(&self, k: u64) -> Option<Vec<u8>> { self.files.keys().find(|p| key(p) == k).cloned() }
-    pub fn len(&self) -> usize { self.files.len() }
+    pub fn path_for(&self, k: u64) -> Option<Vec<u8>> { self.trigram.path_for_key(k) }
+    pub fn len(&self) -> usize { self.trigram.len() }
 }
 
-/// Lower-case words of letters and digits, 2 to 32 bytes, each once.
+/// Extracts searchable UTF-8 text from plain text, PDF, or Office (`DOCX/XLSX/PPTX/ODT/ODS/ODP`) bytes.
 #[cfg(not(test))]
-fn words(text: &[u8]) -> Vec<Vec<u8>> {
-    let mut set = BTreeSet::new();
-    for w in text.split(|b| !(b.is_ascii_alphanumeric() || *b >= 0x80)) {
-        if (2..=32).contains(&w.len()) { set.insert(w.to_ascii_lowercase()); if set.len() >= WORDS_MAX { break; } }
+fn extract_searchable_content(path: &[u8], buf: &[u8]) -> Vec<u8> {
+    if buf.starts_with(b"%PDF-") || path.to_ascii_lowercase().ends_with(b".pdf") {
+        if let Some((_, _, title, author, text)) = quicklook::extract_pdf_text(buf) {
+            let mut out = Vec::new();
+            if !title.is_empty() { out.extend_from_slice(title.as_bytes()); out.push(b'\n'); }
+            if !author.is_empty() { out.extend_from_slice(author.as_bytes()); out.push(b'\n'); }
+            out.extend_from_slice(text.as_bytes());
+            return out;
+        }
+        return Vec::new();
     }
-    set.into_iter().collect()
+    if sex_office::preview::format_from_extension(path).is_some() {
+        if let Some(text) = sex_office::preview::extract_text(path, buf) {
+            return text.into_bytes();
+        }
+        return Vec::new();
+    }
+    if is_text(buf) {
+        buf[..buf.len().min(voyeur::trigram::MAX_CONTENT_INDEX_BYTES)].to_vec()
+    } else {
+        Vec::new()
+    }
 }
+
 /// Text, not a program or a picture: no zero bytes near the start.
 #[cfg(not(test))]
 fn is_text(head: &[u8]) -> bool { !head.iter().take(4096).any(|b| *b == 0) }
@@ -159,37 +173,40 @@ impl Search {
         let name = path.rsplit(|b| *b == b'/').next().unwrap_or(path).to_ascii_lowercase();
         self.terms.iter().all(|t| name.windows(t.len()).any(|w| w == &t[..]))
     }
-    /// Every term starts some word of the file.
-    fn word_hit(&self, words: &[Vec<u8>]) -> bool {
+    fn doc_matches(&self, index: &Index, path: &[u8]) -> bool {
+        let Some(doc) = index.trigram.get(path) else { return false };
         self.terms.iter().all(|t| {
-            let i = words.partition_point(|w| w < t);
-            words.get(i).is_some_and(|w| w.starts_with(t))
+            doc.content_lower.windows(t.len()).any(|w| w == &t[..])
         })
     }
     pub fn step(&mut self, window: &mut Window, index: &mut Index) -> Step {
+        if self.crawl && !index.is_enabled() { return Step::Done; }
         if self.terms.is_empty() && !self.crawl { return Step::Done; }
         if let Some((path, size)) = self.pending.pop_front() {
             self.looked += 1;
             self.seen.insert(path.clone());
+            if core::str::from_utf8(&path).map_or(true, |u| index.privacy.check_uri(u).is_err())
+                || (self.crawl && !index.trigram.allows_path(&path))
+            {
+                index.trigram.remove(&path);
+                return Step::Running;
+            }
             let name_hit = self.name_hit(&path);
             let mut content_hit = false;
-            if size <= TEXT_MAX {
+            if size <= TEXT_MAX && index.trigram.allows_path(&path) {
                 let mtime = files::stat(window, &at(&path)).map(|s| s.mtime).unwrap_or(0);
-                let fresh = index.files.get(&path).is_some_and(|k| k.size == size && k.mtime == mtime && mtime != 0);
-                if !fresh {
+                if !index.trigram.is_fresh(&path, size, mtime) {
                     let mut buf = vec![0u8; size as usize];
                     let n = files::read(window, &at(&path), &mut buf).unwrap_or(0);
                     buf.truncate(n);
                     self.read += 1;
-                    let w = if is_text(&buf) { words(&buf) } else { Vec::new() };
-                    index.files.insert(path.clone(), Known { size, mtime, words: w });
-                    index.changed = true;
+                    let content = extract_searchable_content(&path, &buf);
+                    index.trigram.upsert(&path, size, mtime, &content);
                 }
-                content_hit = index.files.get(&path).is_some_and(|k| self.word_hit(&k.words));
-            } else if !index.files.contains_key(&path) {
-                // Too big to read: known by name only.
-                index.files.insert(path.clone(), Known { size, mtime: 0, words: Vec::new() });
-                index.changed = true;
+                content_hit = !self.crawl && self.doc_matches(index, &path);
+            } else if size > TEXT_MAX && index.trigram.allows_path(&path) && index.trigram.get(&path).is_none() {
+                // Too big to read: indexed by filename only.
+                index.trigram.upsert(&path, size, 0, b"");
             }
             if (name_hit || content_hit) && !self.crawl && self.results.len() < RESULTS_MAX {
                 let rel = self.rel(&path).to_vec();
@@ -202,6 +219,8 @@ impl Search {
                 if e.name == crate::TRASH || e.name.first() == Some(&b'.') && e.name.ends_with(b".part") { continue; }
                 let path = join(&dir, &e.name);
                 if e.dir {
+                    let probe = join(&path, b"_");
+                    if self.crawl && !index.trigram.allows_path(&probe) { continue; }
                     if self.name_hit(&path) && !self.crawl && self.results.len() < RESULTS_MAX { let rel = self.rel(&path).to_vec(); self.results.push(Found { path: rel, by_words: false, size: 0, dir: true }); }
                     self.dirs.push_back(path);
                 } else { self.pending.push_back((path, e.size)); }
@@ -209,10 +228,7 @@ impl Search {
             return Step::Running;
         }
         // Files under this folder that are gone leave the index too.
-        let base = self.base.clone();
-        let before = index.files.len();
-        index.files.retain(|p, _| !(p.starts_with(&base) && (base == b"/" || p.get(base.len()) == Some(&b'/'))) || self.seen.contains(p));
-        if index.files.len() != before { index.changed = true; }
+        index.trigram.retain_under(&self.base, &self.seen);
         index.save(window);
         Step::Done
     }

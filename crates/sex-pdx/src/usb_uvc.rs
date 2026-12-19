@@ -30,9 +30,50 @@ pub const CLIENT_NOTIFY_SLOT: u64 = 1014;
 pub const OP_CLIENT_START: u64 = 0x2CD;
 /// Program -> SexUVC: release webcam stream (turns physical camera LED OFF when last client exits).
 pub const OP_CLIENT_STOP: u64 = 0x2CE;
+/// Program/Shell -> SexUVC: switch active camera slot (`arg0 = slot`, `0..MAX_CAMERAS` or `u64::MAX` for virtual cam).
+pub const OP_CLIENT_SWITCH_CAM: u64 = 0x340;
+/// Program/Shell -> SexUVC: adjust ISP 3A / focus / privacy shutter (`arg0 = kind`, `arg1 = value`).
+pub const OP_CLIENT_3A_CONTROL: u64 = 0x341;
+/// Cabaret/Program -> SexUVC: push or configure virtual camera feed.
+pub const OP_CLIENT_VIRTUAL_CAM: u64 = 0x342;
+
+/// `OP_CLIENT_3A_CONTROL` kinds.
+pub const CTRL_COLLAR_LEASE: u64 = 0;
+pub const CTRL_PRIVACY_SHUTTER: u64 = 1;
+pub const CTRL_AE_TARGET_LUMA: u64 = 2;
+pub const CTRL_FOCUS: u64 = 3;
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn uvc_client_call(op: u64, arg0: u64, arg1: u64, arg2: u64) -> bool {
+    crate::pdx_call_checked(CLIENT_NOTIFY_SLOT, op, arg0, arg1, arg2).is_ok()
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+fn uvc_client_call(_op: u64, _arg0: u64, _arg1: u64, _arg2: u64) -> bool {
+    false
+}
+
+/// Program row client helper: switch active SexUVC camera (`None` = Cabaret virtual cam, `Some(slot)` = physical UVC slot).
+pub fn switch_camera(slot: Option<usize>) -> bool {
+    let arg0 = slot.map_or(u64::MAX, |s| s as u64);
+    uvc_client_call(OP_CLIENT_SWITCH_CAM, arg0, 0, 0)
+}
+
+/// Program row client helper: adjust SexUVC ISP 3A or Collar privacy shutter (`CTRL_*`).
+pub fn set_3a_control(kind: u64, value: u64) -> bool {
+    uvc_client_call(OP_CLIENT_3A_CONTROL, kind, value, 0)
+}
+
+/// Program row client helper: configure/push Cabaret virtual camera stream on SexUVC.
+pub fn set_virtual_cam(active: bool, width: u16, height: u16, fps: u16) -> bool {
+    let dims = (width as u64) | ((height as u64) << 16);
+    uvc_client_call(OP_CLIENT_VIRTUAL_CAM, active as u64, dims, fps as u64)
+}
 
 /// Maximum advertised formats in the shared header.
 pub const MAX_FORMATS: usize = 6;
+/// Maximum simultaneous physical USB UVC cameras tracked in shared memory.
+pub const MAX_CAMERAS: usize = 4;
 
 /// Format kind tags in [`FormatMeta::kind`].
 pub const FMT_OTHER: u8 = 0;
@@ -44,6 +85,7 @@ pub const FMT_NV12: u8 = 3;
 pub const CMD_NONE: u32 = 0;
 pub const CMD_START: u32 = 1;
 pub const CMD_STOP: u32 = 2;
+pub const CMD_SWITCH_CAMERA: u32 = 3;
 
 /// Stream state reported by `sexusb`.
 pub const STATE_STOPPED: u32 = 0;
@@ -88,9 +130,22 @@ const W_FRAMES_DONE: usize = 64;
 const W_FRAMES_DROPPED: usize = 68;
 const W_PACKETS_IN: usize = 72;
 const W_BYTES_IN: usize = 76;
+const W_CAM_COUNT: usize = 80;
+const W_ACTIVE_CAM: usize = 84;
+const W_CTRL_EXPOSURE: usize = 88;
+const W_CTRL_WB: usize = 92;
+const W_CTRL_FOCUS: usize = 96;
+const W_CTRL_PRIVACY: usize = 100;
+const W_META_PTS: usize = 104;
+const W_META_SCR_STC: usize = 108;
+const W_META_SCR_SOF: usize = 112;
+const W_META_FLAGS: usize = 116;
 
 const FORMATS_AT: usize = 128;
 const FORMAT_RECORD: usize = 16;
+const CAMERAS_AT: usize = 256;
+const CAMERA_RECORD: usize = 128;
+const _: () = assert!(CAMERAS_AT + MAX_CAMERAS * CAMERA_RECORD <= HEADER);
 
 /// One video format advertised by the attached USB camera.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -165,6 +220,15 @@ pub struct ChunkMeta {
     pub frame_seq: u32,
 }
 
+/// Latest UVC 1.5 frame header timestamps & flags observed on the active stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UvcFrameMeta {
+    pub pts: Option<u32>,
+    pub scr_stc: Option<u32>,
+    pub scr_sof: Option<u16>,
+    pub still_image: bool,
+}
+
 /// View over the 128 KiB shared memory region. `base` must be [`BYTES`] long and 4-byte aligned.
 #[derive(Clone, Copy)]
 pub struct Shared {
@@ -190,6 +254,14 @@ impl Shared {
 
     /// SexUSB: publish an attached camera (`Some`) or clear on disconnect (`None`).
     pub fn set_camera(&self, info: Option<&CameraInfo>) {
+        self.set_camera_slot(0, info);
+        self.write_active_camera(info);
+        if info.is_some() {
+            self.store(W_ACTIVE_CAM, 0);
+        }
+    }
+
+    fn write_active_camera(&self, info: Option<&CameraInfo>) {
         self.store(W_LINK, 0);
         for w in [
             W_CMD_SEQ,
@@ -229,6 +301,164 @@ impl Shared {
             self.store(W_MAGIC, MAGIC);
             self.store(W_LINK, 1);
         }
+    }
+
+    /// SexUSB: publish or clear metadata for camera slot `slot` (`0..MAX_CAMERAS`).
+    pub fn set_camera_slot(&self, slot: usize, info: Option<&CameraInfo>) {
+        if slot >= MAX_CAMERAS {
+            return;
+        }
+        let base = CAMERAS_AT + slot * CAMERA_RECORD;
+        if let Some(c) = info {
+            self.store(base, 1);
+            self.store(base + 4, c.vendor as u32 | ((c.product as u32) << 16));
+            let ifaces = c.control_iface as u32
+                | ((c.stream_iface as u32) << 8)
+                | ((c.alt_count as u32) << 16)
+                | ((c.bulk as u32) << 24);
+            self.store(base + 8, ifaces);
+            self.store(base + 12, c.max_payload);
+            let n = (c.format_count as usize).min(MAX_FORMATS);
+            self.store(base + 16, n as u32);
+            let gen = self.load(base + 20).wrapping_add(1).max(1);
+            self.store(base + 20, gen);
+            for (k, f) in c.formats[..n].iter().enumerate() {
+                let off = base + 32 + k * FORMAT_RECORD;
+                self.store(off, f.index as u32 | ((f.kind as u32) << 8) | ((f.frames as u32) << 16));
+                self.store(off + 4, f.max_w as u32 | ((f.max_h as u32) << 16));
+            }
+            self.store(W_MAGIC, MAGIC);
+        } else {
+            self.store(base, 0);
+        }
+        let mut count = 0u32;
+        for s in 0..MAX_CAMERAS {
+            if self.load(CAMERAS_AT + s * CAMERA_RECORD) != 0 {
+                count += 1;
+            }
+        }
+        self.store(W_CAM_COUNT, count);
+    }
+
+    /// Either side: read camera metadata stored in slot `slot` (`0..MAX_CAMERAS`).
+    pub fn camera_slot(&self, slot: usize) -> Option<CameraInfo> {
+        if slot >= MAX_CAMERAS || self.load(W_MAGIC) != MAGIC {
+            return None;
+        }
+        let base = CAMERAS_AT + slot * CAMERA_RECORD;
+        if self.load(base) == 0 {
+            return None;
+        }
+        let ids = self.load(base + 4);
+        let ifaces = self.load(base + 8);
+        let max_payload = self.load(base + 12);
+        let n = (self.load(base + 16) as usize).min(MAX_FORMATS);
+        let generation = self.load(base + 20);
+        let mut formats = [FormatMeta::default(); MAX_FORMATS];
+        for (k, fslot) in formats[..n].iter_mut().enumerate() {
+            let off = base + 32 + k * FORMAT_RECORD;
+            let w0 = self.load(off);
+            let w1 = self.load(off + 4);
+            *fslot = FormatMeta {
+                index: w0 as u8,
+                kind: (w0 >> 8) as u8,
+                frames: (w0 >> 16) as u8,
+                max_w: w1 as u16,
+                max_h: (w1 >> 16) as u16,
+            };
+        }
+        Some(CameraInfo {
+            vendor: ids as u16,
+            product: (ids >> 16) as u16,
+            generation,
+            control_iface: ifaces as u8,
+            stream_iface: (ifaces >> 8) as u8,
+            alt_count: (ifaces >> 16) as u8,
+            bulk: ((ifaces >> 24) & 1) != 0,
+            max_payload,
+            format_count: n as u8,
+            formats,
+        })
+    }
+
+    /// Number of currently attached physical USB UVC cameras (`0..=MAX_CAMERAS`).
+    pub fn camera_count(&self) -> usize {
+        if self.load(W_MAGIC) != MAGIC {
+            return 0;
+        }
+        (self.load(W_CAM_COUNT) as usize).min(MAX_CAMERAS)
+    }
+
+    /// Currently active physical camera slot index (`0..MAX_CAMERAS`).
+    pub fn active_camera_slot(&self) -> usize {
+        (self.load(W_ACTIVE_CAM) as usize).min(MAX_CAMERAS - 1)
+    }
+
+    /// SexUSB: promote camera `slot` as the active camera visible in the primary header & ring.
+    pub fn select_camera_slot(&self, slot: usize) -> bool {
+        let Some(info) = self.camera_slot(slot) else {
+            return false;
+        };
+        self.store(W_ACTIVE_CAM, slot as u32);
+        self.write_active_camera(Some(&info));
+        true
+    }
+
+    /// SexUVC: request SexUSB to switch the active streaming camera to `slot`.
+    pub fn request_switch_camera(&self, slot: u8) -> u32 {
+        self.store(W_CMD_PARAM0, slot as u32);
+        self.store(W_CMD_PARAM1, 0);
+        self.store(W_CMD_OP, CMD_SWITCH_CAMERA);
+        let seq = self.load(W_CMD_SEQ).wrapping_add(1);
+        self.store(W_CMD_SEQ, seq);
+        seq
+    }
+
+    /// SexUSB: record latest UVC 1.5 header PTS/SCR/still metadata.
+    pub fn set_frame_meta(&self, pts: Option<u32>, scr_stc: Option<u32>, scr_sof: Option<u16>, still: bool) {
+        let mut flags = if still { 1u32 } else { 0 };
+        if let Some(p) = pts {
+            self.store(W_META_PTS, p);
+            flags |= 1 << 1;
+        }
+        if let Some(stc) = scr_stc {
+            self.store(W_META_SCR_STC, stc);
+            flags |= 1 << 2;
+        }
+        if let Some(sof) = scr_sof {
+            self.store(W_META_SCR_SOF, sof as u32);
+            flags |= 1 << 3;
+        }
+        self.store(W_META_FLAGS, flags);
+    }
+
+    /// SexUVC: read latest UVC 1.5 header PTS/SCR/still metadata.
+    pub fn frame_meta(&self) -> UvcFrameMeta {
+        let flags = self.load(W_META_FLAGS);
+        UvcFrameMeta {
+            pts: (flags & (1 << 1) != 0).then(|| self.load(W_META_PTS)),
+            scr_stc: (flags & (1 << 2) != 0).then(|| self.load(W_META_SCR_STC)),
+            scr_sof: (flags & (1 << 3) != 0).then(|| self.load(W_META_SCR_SOF) as u16),
+            still_image: (flags & 1) != 0,
+        }
+    }
+
+    /// Publish 3A exposure/WB/focus/privacy state into the shared header.
+    pub fn set_3a_controls(&self, exposure_us: u32, wb_gains_packed: u32, focus_pos: u32, privacy_mode: u32) {
+        self.store(W_CTRL_EXPOSURE, exposure_us);
+        self.store(W_CTRL_WB, wb_gains_packed);
+        self.store(W_CTRL_FOCUS, focus_pos);
+        self.store(W_CTRL_PRIVACY, privacy_mode);
+    }
+
+    /// Read 3A exposure/WB/focus/privacy state from the shared header.
+    pub fn controls_3a(&self) -> (u32, u32, u32, u32) {
+        (
+            self.load(W_CTRL_EXPOSURE),
+            self.load(W_CTRL_WB),
+            self.load(W_CTRL_FOCUS),
+            self.load(W_CTRL_PRIVACY),
+        )
     }
 
     /// Either side: read the currently attached camera metadata, if any.
@@ -709,6 +939,23 @@ mod tests {
         assert!(s.camera().is_none());
         s.set_camera(Some(&info));
         assert_eq!(s.camera().unwrap().generation, 2);
+
+        // Multi-camera slot indexing & switching
+        let mut info2 = info;
+        info2.vendor = 0x046d;
+        info2.product = 0x085e;
+        s.set_camera_slot(1, Some(&info2));
+        assert_eq!(s.camera_count(), 2);
+        assert_eq!(s.active_camera_slot(), 0);
+        assert!(s.select_camera_slot(1));
+        assert_eq!(s.active_camera_slot(), 1);
+        assert_eq!(s.camera().unwrap().vendor, 0x046d);
+        s.set_frame_meta(Some(90_000), Some(12345), Some(42), true);
+        let meta = s.frame_meta();
+        assert_eq!(meta.pts, Some(90_000));
+        assert_eq!(meta.scr_stc, Some(12345));
+        assert_eq!(meta.scr_sof, Some(42));
+        assert!(meta.still_image);
     }
 
     #[test]

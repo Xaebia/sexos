@@ -30,11 +30,17 @@ enum Source {
     Image { id: u64, sectors: u64 },
     /// A USB stick or disk, by SexUSB's disk number.
     Usb { disk: u64, sectors: u64 },
+    /// A PCIe/PCH SDHCI card slot served by SexDrive (`BLOCK_SD_*`).
+    SdCard { sectors: u64, read_only: bool },
     /// The block device sexdrive serves, when it holds no SexOS filesystem. Read only.
     Device { sectors: u64 },
 }
 struct Mount { name: String, source: Source, start: u64, len: u64, volume: Box<dyn Volume> }
-impl Mount { fn read_only(&self) -> bool { matches!(self.source, Source::Device { .. }) } }
+impl Mount {
+    fn read_only(&self) -> bool {
+        matches!(self.source, Source::Device { .. } | Source::SdCard { read_only: true, .. })
+    }
+}
 static mut MOUNTS: Vec<Mount> = Vec::new();
 fn mounts() -> &'static mut Vec<Mount> { unsafe { &mut *core::ptr::addr_of_mut!(MOUNTS) } }
 
@@ -95,6 +101,53 @@ impl sv::Disk for DeviceDisk {
     fn flush(&mut self) -> sv::Result<()> { Ok(()) }
 }
 
+/// PCIe/PCH SD card via SexDrive (`BLOCK_SD_*`).
+struct SdCardDisk { sectors: u64, read_only: bool }
+impl sv::Disk for SdCardDisk {
+    fn sectors(&self) -> u64 { self.sectors }
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> sv::Result<()> {
+        use crate::backends::diskfs::DiskFs;
+        let va = crate::vfs::diskfs_bridge_get_buf_va();
+        let room = crate::vfs::diskfs_bridge_buf_len() as usize / sv::SECTOR * sv::SECTOR;
+        if va == 0 || va == u64::MAX || room == 0 { return Err(sv::Error::Io); }
+        if lba.checked_add((buf.len() / sv::SECTOR) as u64).is_none_or(|end| end > self.sectors) { return Err(sv::Error::Io); }
+        let mut done = 0;
+        while done < buf.len() {
+            let n = (buf.len() - done).min(room);
+            if DiskFs::diskfs_block_call(sex_pdx::BLOCK_SD_READ, lba * sv::SECTOR as u64 + done as u64, n as u64, sex_pdx::SLOT_BUF_LEND) != sex_pdx::BLOCK_OK {
+                return Err(sv::Error::Io);
+            }
+            let shared = unsafe { core::slice::from_raw_parts(va as *const u8, n) };
+            buf[done..done + n].copy_from_slice(shared);
+            done += n;
+        }
+        Ok(())
+    }
+    fn write(&mut self, lba: u64, buf: &[u8]) -> sv::Result<()> {
+        use crate::backends::diskfs::DiskFs;
+        if self.read_only { return Err(sv::Error::ReadOnly); }
+        let va = crate::vfs::diskfs_bridge_get_buf_va();
+        let room = crate::vfs::diskfs_bridge_buf_len() as usize / sv::SECTOR * sv::SECTOR;
+        if va == 0 || va == u64::MAX || room == 0 { return Err(sv::Error::Io); }
+        if lba.checked_add((buf.len() / sv::SECTOR) as u64).is_none_or(|end| end > self.sectors) { return Err(sv::Error::Io); }
+        let mut done = 0;
+        while done < buf.len() {
+            let n = (buf.len() - done).min(room);
+            let shared = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, n) };
+            shared.copy_from_slice(&buf[done..done + n]);
+            if DiskFs::diskfs_block_call(sex_pdx::BLOCK_SD_WRITE, lba * sv::SECTOR as u64 + done as u64, n as u64, sex_pdx::SLOT_BUF_LEND) != sex_pdx::BLOCK_OK {
+                return Err(sv::Error::Io);
+            }
+            done += n;
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> sv::Result<()> {
+        use crate::backends::diskfs::DiskFs;
+        if DiskFs::diskfs_block_call(sex_pdx::BLOCK_SD_SYNC, 0, 0, 0) == sex_pdx::BLOCK_OK { Ok(()) } else { Err(sv::Error::Io) }
+    }
+}
+
 /// Runs `op` with a mount's volume and its disk. An image needs the SexOS filesystem.
 fn with<T>(fs: Option<&mut Fs<'static, FsDisk>>, m: &mut Mount, op: impl FnOnce(&mut dyn Volume, &mut dyn sv::Disk) -> sv::Result<T>) -> sv::Result<T> {
     match m.source {
@@ -107,6 +160,11 @@ fn with<T>(fs: Option<&mut Fs<'static, FsDisk>>, m: &mut Mount, op: impl FnOnce(
         Source::Usb { disk, sectors } => {
             let mut usb = UsbDisk { disk, sectors };
             let mut slice = sv::Slice { disk: &mut usb, start: m.start, len: m.len };
+            op(m.volume.as_mut(), &mut slice)
+        }
+        Source::SdCard { sectors, read_only } => {
+            let mut sd = SdCardDisk { sectors, read_only };
+            let mut slice = sv::Slice { disk: &mut sd, start: m.start, len: m.len };
             op(m.volume.as_mut(), &mut slice)
         }
         Source::Device { sectors } => {
@@ -205,6 +263,9 @@ pub fn usb_poll_idle() {
     if gate.should_run_idle(crate::config_store::is_loaded(), now) && gate.take() {
         usb_scan_now(true);
     }
+    if crate::config_store::is_loaded() {
+        sd_poll_if_due(now);
+    }
 }
 
 /// Flushes a deferred USB rescan immediately when a client explicitly accesses `/media`
@@ -213,6 +274,75 @@ pub(crate) fn usb_flush_on_demand() {
     let gate = unsafe { &mut *core::ptr::addr_of_mut!(USB_GATE) };
     if gate.take() {
         usb_scan_now(false);
+    }
+    if crate::config_store::is_loaded() {
+        sd_poll_if_due(sex_pdx::get_ticks());
+    }
+}
+
+static mut SD_EJECTED: bool = false;
+static mut SD_LAST_POLL_TICK: u64 = 0;
+
+fn sd_poll_if_due(now: u64) {
+    unsafe {
+        if now.saturating_sub(SD_LAST_POLL_TICK) < 2000 {
+            return;
+        }
+        SD_LAST_POLL_TICK = now;
+    }
+    sd_scan_now();
+}
+
+fn sd_scan_now() {
+    use crate::backends::diskfs::DiskFs;
+    let status_word = DiskFs::diskfs_block_call(sex_pdx::BLOCK_SD_STATUS, 0, 0, 0);
+    let controller_ready = (status_word & 4) != 0;
+    if !controller_ready {
+        return;
+    }
+    let card_present = (status_word & 1) != 0;
+    let read_only = (status_word & 2) != 0;
+    let sectors = status_word >> 8;
+    if !card_present || sectors == 0 {
+        unsafe { SD_EJECTED = false; }
+        mounts().retain(|m| match m.source {
+            Source::SdCard { .. } => {
+                sex_pdx::serial_record!("[files.media.sd.gone] name={}", m.name);
+                revoke(&m.name);
+                false
+            }
+            _ => true,
+        });
+        return;
+    }
+    if unsafe { SD_EJECTED }
+        || mounts().iter().any(|m| matches!(m.source, Source::SdCard { .. }))
+    {
+        return;
+    }
+    let mut sd = SdCardDisk { sectors, read_only };
+    let found = match sv::scan(&mut sd) {
+        Ok(f) => f,
+        Err(e) => {
+            sex_pdx::serial_record!("[files.media.sd.unreadable] sectors={} error={:?}", sectors, e);
+            return;
+        }
+    };
+    replayed();
+    for (part, f) in found.into_iter().enumerate() {
+        if mounts().len() >= MOUNTS_MAX { break; }
+        let name = mount_name(&f.volume.label(), b"sdcard", part);
+        sex_pdx::serial_record!(
+            "[files.media.mounted] name={} format={} sectors={} start={} read_only={} source=sd",
+            name, f.volume.format().name(), f.len, f.start, (read_only || f.volume.read_only()) as u8
+        );
+        mounts().push(Mount {
+            name,
+            source: Source::SdCard { sectors, read_only },
+            start: f.start,
+            len: f.len,
+            volume: f.volume,
+        });
     }
 }
 
@@ -291,10 +421,15 @@ pub(crate) fn release(mut fs: Option<&mut Fs<'static, FsDisk>>, usb: Option<u64>
     let on = |m: &Mount| match m.source {
         Source::Usb { disk, .. } => Some(disk) == usb,
         Source::Image { id, .. } => Some(id) == image,
-        Source::Device { .. } => false,
+        Source::SdCard { .. } | Source::Device { .. } => false,
     };
     for m in mounts().iter_mut().filter(|m| on(m) && !m.read_only()) {
         with(fs.as_deref_mut(), m, |v, d| v.sync(d)).map_err(status)?;
+    }
+    if let Some(disk) = usb {
+        if usb_call(ud::OP_EJECT, disk, 0, 0) != Some(ud::OK) {
+            return Err(w::IO);
+        }
     }
     let mut gone = 0;
     let mut i = 0;
@@ -483,10 +618,28 @@ pub fn unmount(fs: &mut Fs<'static, FsDisk>, path: &[u8]) -> Result<u32, u8> {
     let Some((index, inner)) = find(path) else { return Err(w::NOT_FOUND) };
     if !inner.iter().all(|b| *b == b'/') { return Err(w::INVALID); }
     let usb = match mounts()[index].source { Source::Usb { disk, .. } => Some(disk), _ => None };
-    let same = |m: &Mount, i: usize| i == index || usb.is_some() && matches!(m.source, Source::Usb { disk, .. } if Some(disk) == usb);
+    let is_sd = matches!(mounts()[index].source, Source::SdCard { .. });
+    let same = |m: &Mount, i: usize| {
+        i == index
+            || usb.is_some() && matches!(m.source, Source::Usb { disk, .. } if Some(disk) == usb)
+            || is_sd && matches!(m.source, Source::SdCard { .. })
+    };
     let all: Vec<usize> = (0..mounts().len()).filter(|i| same(&mounts()[*i], *i)).collect();
     for &i in &all {
         if !mounts()[i].read_only() { with(Some(&mut *fs), &mut mounts()[i], |v, d| v.sync(d)).map_err(status)?; }
+    }
+    if let Some(disk) = usb {
+        if usb_call(ud::OP_EJECT, disk, 0, 0) != Some(ud::OK) {
+            return Err(w::IO);
+        }
+    }
+    if is_sd {
+        use crate::backends::diskfs::DiskFs;
+        if DiskFs::diskfs_block_call(sex_pdx::BLOCK_SD_SYNC, 0, 0, 0) != sex_pdx::BLOCK_OK {
+            return Err(w::IO);
+        }
+        let _ = DiskFs::diskfs_block_call(sex_pdx::BLOCK_SD_EJECT, 0, 0, 0);
+        unsafe { SD_EJECTED = true; }
     }
     for &i in all.iter().rev() {
         let m = mounts().remove(i);
@@ -500,7 +653,7 @@ pub fn unmount(fs: &mut Fs<'static, FsDisk>, path: &[u8]) -> Result<u32, u8> {
 pub fn facts(mut fs: Option<&mut Fs<'static, FsDisk>>, out: &mut String) {
     for m in mounts().iter_mut() {
         let free = with(fs.as_deref_mut(), m, |v, d| v.statfs(d)).map_or(String::from("-"), |(_, free)| alloc::format!("{}", free / 4096));
-        let source = match m.source { Source::Image { .. } => "image", Source::Usb { .. } => "usb", Source::Device { .. } => "disk" };
+        let source = match m.source { Source::Image { .. } => "image", Source::Usb { .. } => "usb", Source::SdCard { .. } => "sd", Source::Device { .. } => "disk" };
         out.push_str(&alloc::format!("volume={} {} {} {} {} {}\n", m.volume.format().name(), m.len, free, source, (m.read_only() || m.volume.read_only()) as u8, m.name));
     }
 }
