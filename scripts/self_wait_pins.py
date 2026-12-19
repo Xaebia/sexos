@@ -26,10 +26,6 @@ check` lists every stale source with the exact command to re-pin it.
 The pin files end in .py so the frozen-source snapshot (freeze_native_evidence.py
 copies scripts/**/*.py) carries them; they are read with ast, never imported.
 """
-PINS = (
-    ('observer', 'kernel/src/app_resources.rs', '7bb3af4a27fd79c13156ba7c3d9a925c29f053fc0eab91dbf5d81548b9c05e4b'),  # Lazy program memory: lazy() takes the APPS lock once per RESERVE/DECOMMIT call from the calling run only, does no wait and no IPC; first touch reuses stack_fault., 2026-12-19
-
-    ('observer', 'kernel/src/app_resources.rs', '5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f'),  # merge of master (RTX fold 1501) with the program pool lifecycle grants: both reviewed, grants only at BOOT, 2026-12-18
 import ast
 from pathlib import Path
 
