@@ -20,6 +20,8 @@ check:
 	$(OUT)/test_cache
 	$(CC) $(CFLAGS) winsys/test_swapchain.c winsys/sexos_nvk_swapchain.c -o $(OUT)/test_swapchain
 	$(OUT)/test_swapchain
+	$(CC) $(CFLAGS) winsys/test_wsi.c winsys/sexos_nvk_wsi.c winsys/sexos_nvk_swapchain.c -o $(OUT)/test_wsi
+	$(OUT)/test_wsi
 .PHONY: check
 
 # The NVKMD back end against Mesa's real headers and a model GPU service.
@@ -39,3 +41,13 @@ check-mesa:
 	  $(addprefix $(MESA_SRC)/src/,$(MESA_UTIL)) -o $(OUT)/test_nvkmd -lpthread
 	$(OUT)/test_nvkmd
 .PHONY: check-mesa
+
+# The scene check's expected pixels, on any host Vulkan driver (CI and port
+# containers use lavapipe: VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json).
+# Not part of `check`: it needs a Vulkan loader and takes about 10 s.
+check-scene-host:
+	mkdir -p $(OUT)
+	$(CC) -std=c11 -O1 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DSEXOS_NVK_SCENE_HOST \
+		winsys/sexos_nvk_scene_check.c -lvulkan -o $(OUT)/scene_host
+	$(OUT)/scene_host
+.PHONY: check-scene-host
