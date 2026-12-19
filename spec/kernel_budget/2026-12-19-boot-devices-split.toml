@@ -1,0 +1,2 @@
+change = 7
+reason = "Boot cost line: device setup (206 ms of the x17 kernel boot, image v538) split into dgpu, devmgr, network and the display hand-over, and a tsc on each device lease line, to find the next cut. Megawave 6 lane P18."
