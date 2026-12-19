@@ -5020,6 +5020,7 @@ pub extern "C" fn _start() -> ! {
     // panel over with our own flipped buffers (slice L3). Any refusal keeps
     // the firmware framebuffer exactly as it was.
     let intel_present=intel::report();
+    if intel_present{intel::vdbox_report();}
     // Copy engine self-test (GPU acceleration stage G1): only the scanout
     // frames are touched, before the takeover fills them with the boot picture.
     if intel_present&&intel::GPU_ACCEL{let _=intel::gpu_selftest(geometry.width,geometry.height);}
@@ -6844,12 +6845,17 @@ pub extern "C" fn _start() -> ! {
                 sex_pdx::gpu_direct::OP_SWAPCHAIN_QUERY_CAPS => {
                     let (fw, fh) = unsafe { (FB_W as u16, FB_H as u16) };
                     let sid = vk_swapchain::decode_query_surface_id(msg.arg0);
+                    let refresh_hz = unsafe {
+                        (*core::ptr::addr_of!(PACER))
+                            .refresh_hz()
+                            .clamp(30, sex_pdx::gpu_direct::MAX_REFRESH_HZ as u32) as u16
+                    };
                     let reply = unsafe {
                         (*core::ptr::addr_of!(VK_SWAPCHAINS)).handle_query_caps_for_bounds(
                             sid,
                             fw,
                             fh,
-                            vk_swapchain::DEFAULT_MAX_REFRESH_HZ,
+                            refresh_hz,
                         )
                     };
                     let _ = sex_pdx::pdx_reply(msg.caller_pd, reply);
