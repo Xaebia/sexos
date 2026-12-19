@@ -36,6 +36,7 @@ def main():
  def named(elf,text):
   # [jsc.abort] lines carry offsets into jsc (ports/jsc/sexos_abort.c): name the functions.
   at=re.findall(r'\[jsc\.abort\] (?:at|from)=(0x[0-9a-f]+)',text)
+  for row in re.findall(r'\[std\.abort\] callers=([0-9a-fx,]+)',text):at+=[x for x in row.split(',') if x]
   tool=shutil.which('llvm-symbolizer-20') or shutil.which('llvm-symbolizer')
   if not at or not tool:return
   import subprocess
@@ -43,7 +44,7 @@ def main():
   print('--- where jsc called abort() ---\n'+out,flush=True)
  failed=[]
  def said(s):
-  keep=re.compile(r'\[std\.|\[app\.program|\[shell\.program|fault|FAULT|panic|\[crash|jsc|stack')
+  keep=re.compile(r'\[std\.|\[libc\.|\[app\.program|\[shell\.program|fault|FAULT|panic|\[crash|jsc|stack')
   return ''.join(l+'\n' for l in t()[s:].split('\n') if keep.search(l))[-6000:]
  def step(line,wanted,seconds):
   s=len(t());run(line)
