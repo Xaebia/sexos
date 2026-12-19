@@ -131,7 +131,7 @@ impl Frames for KernelFrames {
 }
 
 fn flush(p: *const u8) {
-    unsafe { core::arch::x86_64::_mm_clflush(p); core::arch::x86_64::_mm_mfence(); }
+    unsafe { core::arch::asm!("clflush [{p}]", "mfence", p = in(reg) p, options(nostack, preserves_flags)) }
 }
 
 impl Unit {
