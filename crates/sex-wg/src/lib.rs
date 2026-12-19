@@ -10,6 +10,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod blake2s;
+pub mod frame;
 pub mod policy;
 mod x25519;
 
