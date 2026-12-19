@@ -1001,7 +1001,7 @@ index dba1c1f..9d407ea 100644
 +   };
 +
 +   const size_t base = offsetof(struct nvk_bvh_header, instance_count);
-+   nvk_cmd_write_buffer_cp(commandBuffer, as_addr + base,
++   if (0) nvk_cmd_write_buffer_cp(commandBuffer, as_addr + base, /* DEBUG skip-copy-probe */
 +                           (char *)&header + base, sizeof(header) - base);
 +}
 +
