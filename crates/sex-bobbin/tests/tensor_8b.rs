@@ -64,11 +64,7 @@ fn sm86_hmma_and_f2fp_encoding_and_disassembly() {
     assert_eq!((w_hmma >> 24) as u8, 4);
     assert_eq!((w_hmma >> 32) as u8, 8);
     assert_eq!((w_hmma >> 64) as u8, 0);
-    assert_eq!((w_hmma >> 72) & 1, 0); // A row-major
-    assert_eq!((w_hmma >> 73) & 1, 1); // B col-major
-    assert_eq!((w_hmma >> 74) & 3, 1); // C FP32
-    assert_eq!((w_hmma >> 76) & 3, 1); // D FP32
-    assert_eq!((w_hmma >> 78) & 3, 2); // shape 16816
+    assert_eq!((w_hmma >> 72) as u8, 0x18); // ptxas 13.5 modifier byte
     assert_eq!(sm86::text(&hmma, 0), "HMMA.16816.F32 R0, R4, R8, R0");
 }
 
@@ -92,17 +88,10 @@ fn sm86_hmma_scheduling_and_hazard_verification() {
     let scheduled = sched::schedule(raw);
     sched::verify(&scheduled).unwrap();
 
-    // HMMA must allocate a write scoreboard and the consumer FADD must wait on it.
+    // HMMA is fixed latency (24 cycles, no scoreboard, as ptxas): the scheduler
+    // stretches the stalls before the FADD that reads its result.
     let hmma_idx = scheduled.iter().position(|i| matches!(i.op, Op::Hmma16816 { .. })).unwrap();
-    let wr_sb = scheduled[hmma_idx].ctl.wr;
-    assert!(wr_sb < 4, "HMMA must assign a write scoreboard");
-    assert_ne!(scheduled[hmma_idx + 1].ctl.wait & (1 << wr_sb), 0);
-
-    // Dropping the wait mask on the consumer must fail sched::verify.
-    let mut broken = scheduled.clone();
-    broken[hmma_idx + 1].ctl.wait = 0;
-    assert!(sched::verify(&broken).is_err());
-
+    assert_eq!(scheduled[hmma_idx].ctl.wr, 7, "no scoreboard, as ptxas");
     // Cutting the stall on the last F2FP before HMMA must also fail sched::verify.
     let mut broken_stall = scheduled.clone();
     broken_stall[hmma_idx - 1].ctl.stall = 1;
@@ -327,4 +316,41 @@ fn fused_swiglu_and_gqa_attention_spirv_compile_and_verify() {
     let shfl_count = gqa.code.iter().filter(|i| matches!(i.op, Op::ShflBfly { .. })).count();
     assert_eq!(shfl_count, 5, "32-lane warp butterfly reduction uses 5 SHFL.BFLY steps");
     assert!(gqa.code.iter().any(|i| matches!(i.op, Op::Ffma { .. })));
+}
+
+/// IMMA.16832.S8.S8 and IDP.4A.S8.S8 against ptxas 13.5 / nvdisasm words for
+/// `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` and `dp4a.s32.s32` on sm_86
+/// (control bits aside), and HMMA.16816.F32 likewise.
+#[test]
+fn sm86_tensor_and_dot_encodings_match_ptxas() {
+    let low = |op: Op| { let w = sm86::encode(&Instr::new(op)); (w as u64, ((w >> 64) as u64) & 0x1ff_ffff_ffff) };
+    assert_eq!(low(Op::Hmma16816 { d: 16, a: 16, b: 20, c: 24 }), (0x000000141010723c, 0x004fe20000001818 & 0x1ff_ffff_ffff));
+    assert_eq!(low(Op::Imma16832 { d: 4, a: 4, b: 22, c: 8 }), (0x0000001604047237, 0x008fe20000405c08 & 0x1ff_ffff_ffff));
+    assert_eq!(low(Op::Idp4a { d: 13, a: 12, b: 13, c: 14 }), (0x0000000d0c0d7226, 0x010fca000000060e & 0x1ff_ffff_ffff));
+    assert_eq!(sm86::text(&Instr::new(Op::Imma16832 { d: 4, a: 4, b: 22, c: 8 }), 0), "IMMA.16832.S8.S8 R4, R4.ROW, R22.COL, R8");
+    assert_eq!(sm86::text(&Instr::new(Op::Idp4a { d: 13, a: 12, b: 13, c: 14 }), 0), "IDP.4A.S8.S8 R13, R12, R13, R14");
+    // Fixed latency, no scoreboards (ptxas waits 24 cycles for HMMA/IMMA, 5 for IDP).
+    for op in [Op::Hmma16816 { d: 0, a: 4, b: 8, c: 0 }, Op::Imma16832 { d: 0, a: 4, b: 8, c: 0 }, Op::Idp4a { d: 0, a: 1, b: 2, c: 3 }] {
+        assert!(!op.variable_latency());
+    }
+    assert_eq!(sched::latency(&Op::Imma16832 { d: 0, a: 4, b: 8, c: 0 }), 24);
+    assert_eq!(sched::latency(&Op::Idp4a { d: 0, a: 1, b: 2, c: 3 }), 5);
+}
+
+/// Packed and scalar half math against ptxas 13.5 (`add/mul/fma.rn.f16x2` and `.f16`).
+#[test]
+fn sm86_half_math_encodings_match_ptxas() {
+    use sex_bobbin::sm86::{H2, H0_H0, H1_H0, H1_H1};
+    let low = |op: Op| { let w = sm86::encode(&Instr::new(op)); (w as u64, ((w >> 64) as u64) & 0x1ff_ffff_ffff) };
+    let m = 0x1ff_ffff_ffff;
+    let p = [H1_H0; 3];
+    assert_eq!(low(Op::Hop2 { d: 6, a: 0, b: 5, c: 0, op: H2::Add, sw: p }), (0x0000000500067230, 0x004fc80000000000 & m));
+    assert_eq!(low(Op::Hop2 { d: 6, a: 6, b: 4, c: 6, op: H2::Mul, sw: p }), (0x0000000406067232, 0x008fc80000000000 & m));
+    assert_eq!(low(Op::Hop2 { d: 6, a: 6, b: 0, c: 5, op: H2::Fma, sw: p }), (0x0000000006067231, 0x000fc80000000005 & m));
+    assert_eq!(low(Op::Hop2 { d: 0, a: 6, b: 6, c: 6, op: H2::Add, sw: [H0_H0, H1_H1, 0] }), (0x3000000606007230, 0x000fc80000000800 & m));
+    assert_eq!(low(Op::Hop2 { d: 4, a: 0, b: 6, c: 0, op: H2::Mul, sw: [H0_H0, H0_H0, 0] }), (0x2000000600047232, 0x000fc80000000800 & m));
+    let fma = Op::Hop2 { d: 4, a: 4, b: 6, c: 0, op: H2::Fma, sw: [H0_H0, H1_H1, H0_H0] };
+    assert_eq!(low(fma), (0x3000000604047231, 0x000fca0000040800 & m));
+    assert_eq!(sm86::text(&Instr::new(fma), 0), "HFMA2 R4, R4.H0_H0, R6.H1_H1, R0.H0_H0");
+    assert!(!fma.variable_latency());
 }
