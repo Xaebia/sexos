@@ -253,8 +253,10 @@ extern "C" fn main() -> ! {
             if token != 0 { menu = Some((token, m.at.x, m.at.y)); } else { app.native_refused(m.at.x, m.at.y); }
         }
         // Named documents save themselves after a rest (revision history keeps the old text).
-        let saved = app.autosave(&mut Sys { window: &mut window });
-        if redraw || saved { paint(&mut app, &mut window, &mut title); }
+        let mut host = Sys { window: &mut window };
+        let diags = app.poll_diagnostics(&mut host);
+        let saved = app.autosave(&mut host);
+        if redraw || saved || diags { paint(&mut app, &mut window, &mut title); }
     }
 }
 
