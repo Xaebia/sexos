@@ -807,6 +807,18 @@ pub fn power_off() -> ! {
     loop { x86_64::instructions::hlt(); }
 }
 
+/// `CUT`: a cold reset at once, nothing flushed or stopped (the x17 power-cut loop).
+pub fn cut(by: u32) -> ! {
+    serial_println!("[acpi.power.cut] by={} method=port_cf9_full", by);
+    unsafe {
+        Port::<u8>::new(0xCF9).write(0x02);
+        stall_us(10);
+        Port::<u8>::new(0xCF9).write(0x0E);
+    }
+    stall_us(50_000);
+    restart()
+}
+
 pub fn restart() -> ! {
     serial_println!("[acpi.power.restart] entering=1");
     stop_everything();
@@ -940,6 +952,7 @@ pub fn invoke(pd: &crate::capability::ProtectionDomain, slot: u64, op: u64, arg:
     match op {
         w::INFO => { log_idle_residency(); INFO.lock().encode() }
         w::RESTART if has(w::RESTART_ONLY) && !has(w::REQUEST) => if begin(op, "spindle") { [w::OK, 0, 0, 0, 0] } else { [w::BUSY, 0, 0, 0, 0] },
+        w::CUT if (has(w::RESTART_ONLY) || has(w::REQUEST)) && arg == w::CUT_CONFIRM => cut(pd.id),
         w::OFF | w::RESTART if has(w::REQUEST) => {
             let info = INFO.lock().flags;
             if op == w::OFF && info & w::CAN_OFF == 0 { return [w::UNAVAILABLE, 0, 0, 0, 0]; }
@@ -968,7 +981,7 @@ pub fn invoke(pd: &crate::capability::ProtectionDomain, slot: u64, op: u64, arg:
             sensors_reported([arg, arg2, arg3]);
             [w::OK, 0, 0, 0, 0]
         }
-        w::OFF | w::RESTART | w::READY | w::SENSORS | w::CONTROL => denied,
+        w::OFF | w::RESTART | w::CUT | w::READY | w::SENSORS | w::CONTROL => denied,
         w::FW_TABLE | w::FW_IO | w::FW_MEM | w::FW_PCI | w::FW_INVENTORY | w::FW_IDLE | w::FW_SENSORS | w::FW_DGPU | w::FW_CONTROL | w::FW_HOTPLUG => denied,
         _ => [w::INVALID, 0, 0, 0, 0],
     }
