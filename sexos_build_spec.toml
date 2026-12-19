@@ -118,6 +118,9 @@ crates = [
   "apps/tokei/Cargo.toml",
   "apps/hyperfine/Cargo.toml",
   "apps/git/Cargo.toml",
+  "apps/btm/Cargo.toml",
+  "apps/yazi/Cargo.toml",
+  "apps/delta/Cargo.toml",
   "apps/chastity/Cargo.toml",
   "apps/python/Cargo.toml",
   "apps/store/Cargo.toml",
@@ -871,6 +874,16 @@ build_std = "std,panic_abort"
 manifest = "apps/hyperfine/Cargo.toml"
 source_artifact = "target/x86_64-sex-std/release/hyperfine"
 dest_artifact = "iso_root/programs/hyperfine"
+# delta 0.23.0 (vendor/git-delta-0.23.0): the git pager, with git config read by gitoxide's
+# parser (apps/delta/git2-gix) and fancy-regex instead of Oniguruma; diffs two files itself.
+[[stage]]
+id = "build_delta"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+manifest = "apps/delta/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/release/delta"
+dest_artifact = "iso_root/programs/delta"
 # git on gitoxide (apps/git): init, clone, fetch, status, add, commit, log; smart HTTP(S)
 # through vendor/gix-transport-0.63.0's std-socket back end (TLS by SexOS's network service).
 [[stage]]
@@ -881,6 +894,26 @@ build_std = "std,panic_abort"
 manifest = "apps/git/Cargo.toml"
 source_artifact = "target/x86_64-sex-std/release/git"
 dest_artifact = "iso_root/programs/git"
+# bottom 0.15.0 (vendor/bottom-0.15.0), a terminal system monitor: crossterm and sysinfo
+# with SexOS backends (vendor/crossterm-0.29.0, vendor/sysinfo-0.39.6).
+[[stage]]
+id = "build_btm"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+manifest = "apps/btm/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/release/btm"
+dest_artifact = "iso_root/programs/btm"
+# yazi 26.5.6 (vendor/yazi-fm-26.5.6 and the yazi crates it needed changed), a terminal
+# file manager: Lua 5.5 through mlua (cc crate, sdk/cc), tokio::process for openers.
+[[stage]]
+id = "build_yazi"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+manifest = "apps/yazi/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/release/yazi"
+dest_artifact = "iso_root/programs/yazi"
 
 # Chastity, the password vault: KDBX4 vaults (keepass-rs, pure Rust) in its folder.
 [[stage]]

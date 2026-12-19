@@ -103,6 +103,8 @@ def check_manifests(tls, workspace, app, trust=None):
                                       'acpi': {'path': 'vendor/acpi-6.1.1'},
                                       'ignore': {'path': 'vendor/ignore-0.4.34'},
                                       'console': {'path': 'vendor/console-0.16.6'},
+                                      # delta (lane L20): console 0.15 beside 0.16, same stand-in terminal.
+                                      'console015': {'path': 'vendor/console-0.15.11', 'package': 'console'},
                                       'path_abs': {'path': 'vendor/path_abs-0.5.1'},
                                       'clircle': {'path': 'vendor/clircle-0.6.1'},
                                       # Chastity-only KDF wiping and bounded KDBX expansion;
@@ -120,6 +122,37 @@ def check_manifests(tls, workspace, app, trust=None):
                                       'tokio': {'path': 'vendor/tokio-1.54.1'},
                                       # Rust command-line ports (lane L20): no TLS.
                                       'tempfile': {'path': 'vendor/tempfile-3.27.0'},
+                                      'yazi-scheduler': {'path': 'vendor/yazi-scheduler-26.5.6'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'symlink': {'path': 'vendor/symlink-0.1.0'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'yazi-runner': {'path': 'vendor/yazi-runner-26.5.6'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'yazi-plugin': {'path': 'vendor/yazi-plugin'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'yazi-binding': {'path': 'vendor/yazi-binding-26.5.6'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'yazi-widgets': {'path': 'vendor/yazi-widgets-26.5.6'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'yazi-config': {'path': 'vendor/yazi-config-26.5.6'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'yazi-fs': {'path': 'vendor/yazi-fs-26.5.6'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'yazi-tty': {'path': 'vendor/yazi-tty-26.5.9'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'yazi-shared': {'path': 'vendor/yazi-shared-26.5.6'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'typed-path': {'path': 'vendor/typed-path-0.12.4'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'lua-src': {'path': 'vendor/lua-src-550.0.0'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'yazi-vfs': {'path': 'vendor/yazi-vfs-26.5.6'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'yazi-sftp': {'path': 'vendor/yazi-sftp-26.5.6'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'sysinfo': {'path': 'vendor/sysinfo-0.39.6'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'crossterm': {'path': 'vendor/crossterm-0.29.0'},
                                       # Rust command-line ports (lane L20): no TLS.
                                       'memmap2': {'path': 'vendor/memmap2-0.9.12'},
                                       # Rust command-line ports (lane L20): no TLS.
