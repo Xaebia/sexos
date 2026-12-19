@@ -788,6 +788,12 @@ jobs:
       run: python3 scripts/ram_sizes_gate.py --iso "$RUNNER_TEMP/editions/ultralight/sexos-ultralight.iso" --sizes 2G --panels '' --memory --out "$RUNNER_TEMP/editions/ram"
     - name: The launcher shows only the programs a machine has
       run: python3 scripts/edition_launcher_gate.py --iso "$RUNNER_TEMP/editions/ultralight/sexos-ultralight.iso" --programs "$RUNNER_TEMP/editions/ultralight/iso_root/programs" --out "$RUNNER_TEMP/editions/launcher"
+    - name: Secure Boot with our own keys (signed starts; unsigned, other keys, changed menu or kernel refused)
+      run: |
+        bash scripts/ci/apt_install.sh efitools sbsigntool ovmf gdisk mtools
+        python3 -m pip install --quiet --break-system-packages virt-firmware
+        if [ -e /dev/kvm ]; then sudo chmod a+rw /dev/kvm || true; fi
+        python3 scripts/secureboot_gate.py --tree iso_root --out "$RUNNER_TEMP/editions/secureboot"
     - name: Compose the Server image
       run: python3 scripts/compose_edition.py server --out "$RUNNER_TEMP/editions/server" --iso
     - name: Server boots to its console with 1 GiB of RAM
@@ -801,6 +807,7 @@ jobs:
           ${{ runner.temp }}/editions/ram
           ${{ runner.temp }}/editions/server/sexos-server.iso
           ${{ runner.temp }}/editions/ram-server
+          ${{ runner.temp }}/editions/secureboot/*/serial.log
         if-no-files-found: ignore
         retention-days: 2
 
