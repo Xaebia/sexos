@@ -33,6 +33,14 @@ def main():
    else:q.key(PLAIN.get(k,k))
    time.sleep(.05)
   q.key('ret')
+ def named(elf,text):
+  # [jsc.abort] lines carry offsets into jsc (ports/jsc/sexos_abort.c): name the functions.
+  at=re.findall(r'\[jsc\.abort\] (?:at|from)=(0x[0-9a-f]+)',text)
+  tool=shutil.which('llvm-symbolizer-20') or shutil.which('llvm-symbolizer')
+  if not at or not tool:return
+  import subprocess
+  out=subprocess.run([tool,'--obj='+str(elf),'-f','-C','-p','--relative-address']+at,capture_output=True,text=True).stdout
+  print('--- where jsc called abort() ---\n'+out,flush=True)
  failed=[]
  def said(s):
   keep=re.compile(r'\[std\.|\[app\.program|\[shell\.program|fault|FAULT|panic|\[crash|jsc|stack')
@@ -45,6 +53,7 @@ def main():
   except Exception as e:
    time.sleep(2);failed.append(line)
    print(f'[jsc.gate] FAILED: {line}: {type(e).__name__}: {str(e)[:300]}\n--- what the system said ---\n{said(s)}',flush=True)
+   named(a.jsc,t()[s:])
  try:
   g['wait'](r'\[app.private.retired\] target=41 ',0,180)
   step('run jsc -e 6',[r'\[std\.exit\] target=\d+ task=\d+ status=0\n'],300)

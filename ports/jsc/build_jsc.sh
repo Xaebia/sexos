@@ -24,6 +24,9 @@ fi
 echo "[jsc.build] WebKit $BRANCH at $(git -C "$SRC" rev-parse --short HEAD)"
 python3 "$ROOT/ports/jsc/sexos.py" "$SRC"
 
+# abort() says where it was called from (sexos_abort.c).
+"$SYSROOT/bin/x86_64-sexos-clang" -O1 -fno-omit-frame-pointer -c "$ROOT/ports/jsc/sexos_abort.c" -o "$WORK/sexos_abort.o"
+
 # Interpreter only for now: no JIT, no WebAssembly, the system allocator.
 cmake -G Ninja -S "$SRC" -B "$WORK/build" \
   -DCMAKE_TOOLCHAIN_FILE="$ROOT/sdk/cmake/sexos-toolchain.cmake" -DSEXOS_SYSROOT="$SYSROOT" \
@@ -31,7 +34,8 @@ cmake -G Ninja -S "$SRC" -B "$WORK/build" \
   -DENABLE_JIT=OFF -DENABLE_C_LOOP=ON -DENABLE_DFG_JIT=OFF -DENABLE_FTL_JIT=OFF \
   -DENABLE_WEBASSEMBLY=OFF -DENABLE_SAMPLING_PROFILER=OFF -DENABLE_REMOTE_INSPECTOR=OFF \
   -DUSE_SYSTEM_MALLOC=ON -DENABLE_STATIC_JSC=ON -DENABLE_API_TESTS=OFF \
-  -DUSE_LIBBACKTRACE=OFF -DDEVELOPER_MODE=OFF
+  -DUSE_LIBBACKTRACE=OFF -DDEVELOPER_MODE=OFF \
+  -DCMAKE_EXE_LINKER_FLAGS="-Wl,--wrap=abort $WORK/sexos_abort.o"
 KEEP=()
 [[ "${JSC_KEEP_GOING:-0}" == 1 ]] && KEEP=(-k 0)
 cmake --build "$WORK/build" --target jsc -- "${KEEP[@]}"

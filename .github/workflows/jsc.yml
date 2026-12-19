@@ -83,7 +83,7 @@ jobs:
     name: jsc runs on SexOS (QEMU)
     runs-on: ubuntu-26.04
     needs: jsc
-    timeout-minutes: 90
+    timeout-minutes: 150
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -102,7 +102,7 @@ jobs:
       # pull request's CI run packs one for this commit. Wait for it, then fall back.
       run: |
         got() { [ -f "$RUNNER_TEMP/sexos-image/image.tar.zst" ]; }
-        for try in $(seq 1 40); do
+        for try in $(seq 1 100); do
           for id in $(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --limit 5 --json databaseId --jq '.[].databaseId'); do
             if gh run download "$id" --repo "$GITHUB_REPOSITORY" -n sexos-image -D "$RUNNER_TEMP/sexos-image" 2>/dev/null; then
               echo "[jsc.run] image of this commit, from CI run $id"; break
