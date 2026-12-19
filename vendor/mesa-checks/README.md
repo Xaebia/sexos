@@ -1,15 +1,19 @@
 TEST ONLY (x17 test branches, never merge). Prebuilt by the Mesa NVK CI on xirtus/sexos-surculus:
-- nvk_sexos_rayquery_check (PR 1609 probe + PR 1610 copy-wait driver fix +
-  --hand-bvh): fork Mesa NVK CI run 50540915547 (workflow_dispatch on
-  claude/rtx-nvk-handbvh-probe fa35b6134, pad variant NVK_RQ_CODE_PAD=56;
-  sha256 f9187c35b5863822f5712f6a2b5c4aefaec2f9e27f777f286d9c484f159b6fc5);
-  adds --hand-bvh: CPU-written 1-triangle BLAS + 1-instance TLAS in nvk_bvh.h
-  layout, then the existing smoke trace with no vkCmdBuildAccelerationStructuresKHR
-  (submit step=hand_trace; expected t=3.6 inst=7 prim=0); default split-submit
+- nvk_sexos_rayquery_check (DEBUG skip-encode-probe; built on the #1612 probes):
+  fork Mesa NVK CI run 50542119446 (workflow_dispatch on
+  claude/rtx-nvk-skip-encode-probe 29300c7f1, pad variant NVK_RQ_CODE_PAD=56;
+  sha256 b80697a33399688b3da52c60c482803c77d4b296877706cf6f068c84c5ace5ef).
+  Driver patched for this debug blob: nvk_build_ops.encode_as[0] = NULL, so
+  common skips nvk_encode_as (no encode dispatch AND no final header copy).
+  Use --empty-build / --wide-blas only: a clean fence means the builder compute
+  (without encode/copy) did not fault. --hand-bvh still bypasses the builder
+  and works. The full scene/default trace is NOT expected to work with encode
+  skipped. The #1612 probes remain: --hand-bvh CPU-written BVH (submit
+  step=hand_trace), default split-submit
   AS barrier, --barrier-only compute/shader-storage barrier, --empty-build (primitiveCount=0)
   and --wide-blas (64-triangle BLAS) BLAS-only shape probes; prints probe mode=.../result=...,
   scratch min_align/raw/aligned/pad and blas/tlas device addresses. Driver =
-  PR 1610 / b11f75627 copy-wait (nvk_cmd_flush_buffer_write_cp).
+  PR 1610 / b11f75627 copy-wait (nvk_cmd_flush_buffer_write_cp) plus skip-encode debug.
 - nvk_sexos_compute_check: generic compute sanity from fork Mesa NVK CI run 50538507039
   (same combined driver; sha256 e0a29307276b63f706a197d55a446f21ba09de27225b2563b4f0db14ff7d4caa);
   one 1x1 add-one compute dispatch so a failure here is a general compute problem, not ray
