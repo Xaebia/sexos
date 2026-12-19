@@ -1234,6 +1234,8 @@ pub enum UiAction {
     StepRow(usize, bool),
     SetGrant(usize, bool),
     ToggleAppNet(usize),
+    ToggleAppCam(usize),
+    ToggleAppMic(usize),
     ResetAppNet(usize),
     StartPassword,
     CancelPassword,
@@ -1271,6 +1273,22 @@ pub enum UiAction {
     /// Keychain card: the next kind (API key, token, password).
     KeychainKind,
     KeychainAdd,
+    /// Keychain card: generate random password or passphrase into the Value field.
+    KeychainGenerate,
+    /// Keychain card: toggle Password vs BIP-39 Passphrase mode.
+    KeychainGenMode,
+    /// Keychain card: edit the entry shown in this row.
+    KeychainEdit(usize),
+    /// Keychain card: cancel editing an existing entry.
+    KeychainCancelEdit,
+    /// Keychain card: copy live 6-digit TOTP code for this row.
+    KeychainCopyTotp(usize),
+    /// Keychain card: export encrypted JSON vault via Loom Save dialog.
+    KeychainExportJson,
+    /// Keychain card: export KDBX-compatible vault via Loom Save dialog.
+    KeychainExportKdbx,
+    /// Keychain card: import encrypted JSON / KDBX / XML vault via Loom Open dialog.
+    KeychainImportVault,
     /// Keychain card: prune the entry shown in this row.
     KeychainPrune(usize),
     RestoreRun,
@@ -1329,10 +1347,17 @@ pub struct AccountState {
 
 /// A field of the Keychain card's form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyField { Name, Sites, Apps, Value }
+pub enum KeyField { Name, Sites, Apps, Value, Totp, VaultPass }
 impl KeyField {
     pub fn next(self) -> KeyField {
-        match self { KeyField::Name => KeyField::Sites, KeyField::Sites => KeyField::Apps, KeyField::Apps => KeyField::Value, KeyField::Value => KeyField::Name }
+        match self {
+            KeyField::Name => KeyField::Sites,
+            KeyField::Sites => KeyField::Apps,
+            KeyField::Apps => KeyField::Value,
+            KeyField::Value => KeyField::Totp,
+            KeyField::Totp => KeyField::Name,
+            KeyField::VaultPass => KeyField::Name,
+        }
     }
 }
 
@@ -1352,10 +1377,32 @@ impl<const N: usize> Text<N> {
 pub const KEY_KINDS: [(&str, &[u8]); 3] = [("api_key", b"API key"), ("token", b"Token"), ("password", b"Password")];
 pub const KEY_ROWS: usize = 16;
 
-/// One keychain entry as the card shows it (never its value).
+/// One keychain entry as the card shows it (never its password value; live TOTP code when configured).
 #[derive(Clone, Copy)]
-pub struct KeyRow { pub name: Text<64>, pub kind: Text<16>, pub sites: Text<96>, pub apps: Text<64>, pub last_used: u64 }
-impl KeyRow { pub const fn new() -> Self { Self { name: Text::new(), kind: Text::new(), sites: Text::new(), apps: Text::new(), last_used: 0 } } }
+pub struct KeyRow {
+    pub name: Text<64>,
+    pub kind: Text<16>,
+    pub sites: Text<96>,
+    pub apps: Text<64>,
+    pub last_used: u64,
+    pub has_totp: bool,
+    pub totp_code: Text<8>,
+    pub totp_rem: u64,
+}
+impl KeyRow {
+    pub const fn new() -> Self {
+        Self {
+            name: Text::new(),
+            kind: Text::new(),
+            sites: Text::new(),
+            apps: Text::new(),
+            last_used: 0,
+            has_totp: false,
+            totp_code: Text::new(),
+            totp_rem: 0,
+        }
+    }
+}
 
 /// Settings > Users & Accounts > Keychain (`sex_config::keychain`).
 pub struct KeychainState {
@@ -1373,7 +1420,13 @@ pub struct KeychainState {
     pub sites: Text<256>,
     pub apps: Text<128>,
     pub value: Text<512>,
+    pub totp: Text<256>,
+    pub vault_pass: Text<128>,
     pub kind: usize,
+    /// Row index currently being edited, or `None` when adding new.
+    pub editing_row: Option<usize>,
+    /// `false` = random 20-char password, `true` = 5-word BIP-39 passphrase.
+    pub gen_passphrase: bool,
     pub note: &'static [u8],
     pub note_bad: bool,
 }
@@ -1381,7 +1434,8 @@ impl KeychainState {
     pub const fn new() -> Self {
         Self {
             available: false, rows: [KeyRow::new(); KEY_ROWS], count: 0, more: 0, uses: [Text::new(); 3], uses_n: 0,
-            focus: None, name: Text::new(), sites: Text::new(), apps: Text::new(), value: Text::new(), kind: 0, note: b"", note_bad: false,
+            focus: None, name: Text::new(), sites: Text::new(), apps: Text::new(), value: Text::new(), totp: Text::new(), vault_pass: Text::new(),
+            kind: 0, editing_row: None, gen_passphrase: false, note: b"", note_bad: false,
         }
     }
     /// Takes a typed character into the focused field, if that field takes it.
@@ -1391,6 +1445,8 @@ impl KeychainState {
             Some(KeyField::Sites) if c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'*' | b',' | b' ') => { self.sites.push(c.to_ascii_lowercase()); }
             Some(KeyField::Apps) if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b',' | b' ') => { self.apps.push(c.to_ascii_lowercase()); }
             Some(KeyField::Value) if (0x20..0x7F).contains(&c) => { self.value.push(c); }
+            Some(KeyField::Totp) if (0x20..0x7F).contains(&c) => { self.totp.push(c); }
+            Some(KeyField::VaultPass) if (0x20..0x7F).contains(&c) => { self.vault_pass.push(c); }
             _ => {}
         }
     }
@@ -1400,6 +1456,8 @@ impl KeychainState {
             Some(KeyField::Sites) => self.sites.pop(),
             Some(KeyField::Apps) => self.apps.pop(),
             Some(KeyField::Value) => self.value.pop(),
+            Some(KeyField::Totp) => self.totp.pop(),
+            Some(KeyField::VaultPass) => self.vault_pass.pop(),
             None => {}
         }
     }
@@ -1410,8 +1468,11 @@ impl KeychainState {
             && self.sites.bytes().iter().any(|c| c.is_ascii_alphanumeric())
             && leeloo_keychain::valid_value(self.value.bytes())
     }
-    /// Empties the form; the typed key is wiped.
-    pub fn clear_form(&mut self) { self.name.wipe(); self.sites.wipe(); self.apps.wipe(); self.value.wipe(); self.focus = None; self.kind = 0; }
+    /// Empties the form; the typed key and TOTP secret are wiped.
+    pub fn clear_form(&mut self) {
+        self.name.wipe(); self.sites.wipe(); self.apps.wipe(); self.value.wipe(); self.totp.wipe();
+        self.focus = None; self.kind = 0; self.editing_row = None;
+    }
 }
 
 /// Room for 24 words of up to 8 letters and the spaces between them.
@@ -2397,10 +2458,26 @@ fn render_privacy(
         draw_sans_bold(buf, w, h, g, x + 174, ry + 12, 86, 11, st_lbl, st_fg);
 
         let toggle_act = UiAction::ToggleAppNet(i);
-        let has_override = net_override.is_some();
+        let has_media = matches!(bin, "kaleidoscope" | "web" | "cabaret");
+        let has_override = net_override.is_some()
+            || (has_media && (gui.app_perms.override_of(bin).and_then(|e| e.cam).is_some() || gui.app_perms.override_of(bin).and_then(|e| e.mic).is_some()));
         let toggle_w = 96;
         let reset_w = 56;
-        let tx = if has_override { x + cw - toggle_w - reset_w - 20 } else { x + cw - toggle_w - 14 };
+        let media_w = if has_media { 98 } else { 0 };
+        let tx = x + cw - toggle_w - (if has_override { reset_w + 6 } else { 0 }) - media_w - 14;
+        if has_media {
+            let cam_on = gui.app_perms.effective_cam(bin);
+            let mic_on = gui.app_perms.effective_mic(bin);
+            let cam_act = UiAction::ToggleAppCam(i);
+            let mic_act = UiAction::ToggleAppMic(i);
+            let cx = tx - 98;
+            draw_candy_button(buf, w, h, cx, ry + 8, 44, 22, 6, if cam_on { ButtonStyle::Active } else { ButtonStyle::Danger }, gui.btn_state(cam_act), pal);
+            draw_sans_sm(buf, w, h, g, cx + 8, ry + 12, 30, b"Cam", pal.text);
+            gui.push_hit(cx, ry + 6, 44, 26, cam_act);
+            draw_candy_button(buf, w, h, cx + 48, ry + 8, 44, 22, 6, if mic_on { ButtonStyle::Active } else { ButtonStyle::Danger }, gui.btn_state(mic_act), pal);
+            draw_sans_sm(buf, w, h, g, cx + 58, ry + 12, 30, b"Mic", pal.text);
+            gui.push_hit(cx + 48, ry + 6, 44, 26, mic_act);
+        }
         let (btn_style, btn_lbl): (ButtonStyle, &[u8]) = if eff_net {
             (ButtonStyle::Active, b"Disable +net")
         } else {
@@ -3593,11 +3670,18 @@ fn draw_key_input(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
     fill_rounded_rect(buf, w, h, x, y, iw, 26, 6, rim);
     fill_rounded_rect(buf, w, h, x + 1, y + 1, iw - 2, 24, 5, pal.control);
     let k = &gui.keychain;
-    let value = match field { KeyField::Name => k.name.bytes(), KeyField::Sites => k.sites.bytes(), KeyField::Apps => k.apps.bytes(), KeyField::Value => k.value.bytes() };
+    let value = match field {
+        KeyField::Name => k.name.bytes(),
+        KeyField::Sites => k.sites.bytes(),
+        KeyField::Apps => k.apps.bytes(),
+        KeyField::Value => k.value.bytes(),
+        KeyField::Totp => k.totp.bytes(),
+        KeyField::VaultPass => k.vault_pass.bytes(),
+    };
     let inner = iw - 20;
     if value.is_empty() && !focused {
         draw_sans(buf, w, h, g, x + 10, y + 5, inner, placeholder, pal.text_dim);
-    } else if field == KeyField::Value {
+    } else if matches!(field, KeyField::Value | KeyField::Totp | KeyField::VaultPass) {
         let dots = value.len().min((inner / 10).max(1) as usize);
         for i in 0..dots { fill_rounded_rect(buf, w, h, x + 10 + i as i32 * 10, y + 11, 5, 5, 2, pal.text); }
         if focused { fill_solid(buf, w, h, x + 12 + dots as i32 * 10, y + 6, 1, 15, pal.accent); }
@@ -3615,14 +3699,19 @@ fn draw_key_input(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
 /// pruning them, and their latest uses.
 #[allow(clippy::too_many_arguments)]
 fn render_keychain(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut GuiState, pal: &CandyPalette, x: i32, y: i32, cw: i32) -> i32 {
-    let rows_h = if gui.keychain.count == 0 { 30 } else { gui.keychain.count as i32 * 46 + if gui.keychain.more > 0 { 20 } else { 0 } };
+    let mut rows_h = if gui.keychain.count == 0 { 30 } else { 0 };
+    for i in 0..gui.keychain.count {
+        rows_h += if gui.keychain.rows[i].has_totp { 68 } else { 46 };
+    }
+    if gui.keychain.count > 0 && gui.keychain.more > 0 { rows_h += 20; }
     let uses_h = if gui.keychain.uses_n > 0 { 24 + gui.keychain.uses_n as i32 * 18 } else { 0 };
     let note_h = if gui.keychain.note.is_empty() { 0 } else { 22 };
-    let card_h = 36 + 24 + rows_h + 10 + 26 + 4 * 34 + 40 + note_h + uses_h + 6;
+    let vault_h = 14 + 24 + 34 + 34;
+    let card_h = 36 + 24 + rows_h + 10 + 26 + 5 * 34 + 40 + vault_h + note_h + uses_h + 8;
     draw_noir_card(buf, w, h, x, y, cw, card_h, 10, pal);
     draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 28, 13, b"Keychain \xE2\x80\xA2 Leeloo Multipass", pal.text);
     let mut ry = y + 36;
-    let intro: &[u8] = if gui.keychain.available { b"Keys and passwords your apps use without ever seeing them." } else { b"The keychain is not available right now." };
+    let intro: &[u8] = if gui.keychain.available { b"Keys, passwords, 2FA TOTP codes, and encrypted vaults." } else { b"The keychain is not available right now." };
     draw_sans_sm(buf, w, h, g, x + 14, ry, cw - 28, intro, if gui.keychain.available { pal.text_dim } else { pal.accent });
     ry += 24;
 
@@ -3632,8 +3721,9 @@ fn render_keychain(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mu
     }
     for i in 0..gui.keychain.count {
         let r = gui.keychain.rows[i];
-        fill_rounded_rect(buf, w, h, x + 14, ry, cw - 28, 40, 7, pal.well);
-        draw_sans(buf, w, h, g, x + 24, ry + 4, cw - 160, r.name.bytes(), pal.text);
+        let row_box_h = if r.has_totp { 62 } else { 40 };
+        fill_rounded_rect(buf, w, h, x + 14, ry, cw - 28, row_box_h, 7, pal.well);
+        draw_sans(buf, w, h, g, x + 24, ry + 4, cw - 230, r.name.bytes(), pal.text);
         let mut line = Text::<200>::new();
         let label = KEY_KINDS.iter().find(|k| k.0.as_bytes() == r.kind.bytes()).map_or(r.kind.bytes(), |k| k.1);
         for b in label { line.push(*b); }
@@ -3641,12 +3731,33 @@ fn render_keychain(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mu
         for b in r.sites.bytes() { line.push(*b); }
         for b in b" \xE2\x80\xA2 for " { line.push(*b); }
         for b in if r.apps.n == 0 { &b"no apps yet"[..] } else { r.apps.bytes() } { line.push(*b); }
-        draw_sans_sm(buf, w, h, g, x + 24, ry + 22, cw - 160, line.bytes(), pal.text_dim);
+        draw_sans_sm(buf, w, h, g, x + 24, ry + 22, cw - 230, line.bytes(), pal.text_dim);
+        let edit_act = UiAction::KeychainEdit(i);
+        draw_candy_button(buf, w, h, x + cw - 186, ry + 7, 68, 26, 7, ButtonStyle::Normal, gui.btn_state(edit_act), pal);
+        draw_sans_bold(buf, w, h, g, x + cw - 168, ry + 13, 40, 11, b"Edit", button_text_color(ButtonStyle::Normal, pal));
+        gui.push_hit(x + cw - 186, ry + 7, 68, 26, edit_act);
+
         let act = UiAction::KeychainPrune(i);
         draw_candy_button(buf, w, h, x + cw - 110, ry + 7, 86, 26, 7, ButtonStyle::Normal, gui.btn_state(act), pal);
         draw_sans_bold(buf, w, h, g, x + cw - 94, ry + 13, 70, 11, b"Prune", button_text_color(ButtonStyle::Normal, pal));
         gui.push_hit(x + cw - 110, ry + 7, 86, 26, act);
-        ry += 46;
+
+        if r.has_totp {
+            let mut tline = Text::<64>::new();
+            for b in b"2FA TOTP: " { tline.push(*b); }
+            for b in r.totp_code.bytes() { tline.push(*b); }
+            for b in b" (" { tline.push(*b); }
+            let mut rem = r.totp_rem;
+            if rem >= 10 { tline.push(b'0' + (rem / 10) as u8); rem %= 10; }
+            tline.push(b'0' + rem as u8);
+            for b in b"s)" { tline.push(*b); }
+            draw_sans_bold(buf, w, h, g, x + 24, ry + 41, cw - 230, 11, tline.bytes(), pal.mint);
+            let cact = UiAction::KeychainCopyTotp(i);
+            draw_candy_button(buf, w, h, x + cw - 110, ry + 36, 86, 22, 6, ButtonStyle::Normal, gui.btn_state(cact), pal);
+            draw_sans_bold(buf, w, h, g, x + cw - 98, ry + 41, 66, 10, b"Copy 2FA", button_text_color(ButtonStyle::Normal, pal));
+            gui.push_hit(x + cw - 110, ry + 36, 86, 22, cact);
+        }
+        ry += row_box_h + 6;
     }
     if gui.keychain.more > 0 {
         draw_sans_sm(buf, w, h, g, x + 14, ry, cw - 28, b"More keys are kept than fit here.", pal.text_dim);
@@ -3655,8 +3766,8 @@ fn render_keychain(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mu
     fill_solid(buf, w, h, x + 14, ry, cw - 28, 1, pal.hairline);
     ry += 10;
 
-    // Add a key: every field the entry needs, the key itself masked.
-    draw_sans(buf, w, h, g, x + 14, ry + 2, cw - 28, b"Add a key", pal.text);
+    let form_title: &[u8] = if gui.keychain.editing_row.is_some() { b"Edit key" } else { b"Add a key" };
+    draw_sans(buf, w, h, g, x + 14, ry + 2, cw - 28, form_title, pal.text);
     ry += 26;
     let label_w = 64;
     let fx = x + 14 + label_w;
@@ -3673,19 +3784,71 @@ fn render_keychain(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mu
     draw_key_input(buf, w, h, g, gui, pal, fx, ry, fw, KeyField::Sites, b"api.nexusmods.com, *.example.com");
     ry += 34;
     draw_sans_sm(buf, w, h, g, x + 14, ry + 6, label_w, b"Apps", pal.text_dim);
-    draw_key_input(buf, w, h, g, gui, pal, fx, ry, fw, KeyField::Apps, b"sexport, vegavis");
+    draw_key_input(buf, w, h, g, gui, pal, fx, ry, fw, KeyField::Apps, b"web, valentine, vegavis");
     ry += 34;
     draw_sans_sm(buf, w, h, g, x + 14, ry + 6, label_w, b"Key", pal.text_dim);
-    draw_key_input(buf, w, h, g, gui, pal, fx, ry, fw, KeyField::Value, b"Paste or type the key");
+    let mode_w = 88;
+    let gen_w = 84;
+    draw_key_input(buf, w, h, g, gui, pal, fx, ry, fw - mode_w - gen_w - 12, KeyField::Value, b"Paste, type, or Generate");
+    let mact = UiAction::KeychainGenMode;
+    draw_candy_button(buf, w, h, fx + fw - mode_w - gen_w - 6, ry, mode_w, 26, 7, ButtonStyle::Normal, gui.btn_state(mact), pal);
+    let mode_lbl: &[u8] = if gui.keychain.gen_passphrase { b"5 Words" } else { b"Pass 20" };
+    draw_sans_bold(buf, w, h, g, fx + fw - mode_w - gen_w + 6, ry + 6, mode_w - 18, 11, mode_lbl, button_text_color(ButtonStyle::Normal, pal));
+    gui.push_hit(fx + fw - mode_w - gen_w - 6, ry, mode_w, 26, mact);
+    let gact = UiAction::KeychainGenerate;
+    draw_candy_button(buf, w, h, fx + fw - gen_w, ry, gen_w, 26, 7, ButtonStyle::Normal, gui.btn_state(gact), pal);
+    draw_sans_bold(buf, w, h, g, fx + fw - gen_w + 10, ry + 6, gen_w - 16, 11, b"Generate", button_text_color(ButtonStyle::Normal, pal));
+    gui.push_hit(fx + fw - gen_w, ry, gen_w, 26, gact);
     ry += 34;
+
+    draw_sans_sm(buf, w, h, g, x + 14, ry + 6, label_w, b"2FA", pal.text_dim);
+    draw_key_input(buf, w, h, g, gui, pal, fx, ry, fw, KeyField::Totp, b"Optional TOTP base32 secret or otpauth:// URI");
+    ry += 34;
+
     let ready = gui.keychain.available && gui.keychain.ready();
     let add = UiAction::KeychainAdd;
     let style = if ready { ButtonStyle::Primary } else { ButtonStyle::Disabled };
-    draw_sans_sm(buf, w, h, g, x + 14, ry + 10, cw - 200, b"Only the sites listed ever receive it.", pal.text_dim);
+    let val_str = core::str::from_utf8(gui.keychain.value.bytes()).unwrap_or("");
+    let strength_msg: &[u8] = if val_str.is_empty() {
+        b"Only the sites listed ever receive it."
+    } else {
+        crate::password_manager::strength_label(crate::password_manager::estimate_entropy_bits(val_str))
+    };
+    draw_sans_sm(buf, w, h, g, x + 14, ry + 10, cw - 280, strength_msg, pal.text_dim);
+    if gui.keychain.editing_row.is_some() {
+        let cancel_act = UiAction::KeychainCancelEdit;
+        draw_candy_button(buf, w, h, x + cw - 254, ry + 4, 80, 26, 7, ButtonStyle::Normal, gui.btn_state(cancel_act), pal);
+        draw_sans_bold(buf, w, h, g, x + cw - 238, ry + 10, 56, 11, b"Cancel", button_text_color(ButtonStyle::Normal, pal));
+        gui.push_hit(x + cw - 254, ry + 4, 80, 26, cancel_act);
+    }
+    let save_lbl: &[u8] = if gui.keychain.editing_row.is_some() { b"Save Changes" } else { b"Add to Keychain" };
     draw_candy_button(buf, w, h, x + cw - 166, ry + 4, 152, 26, 7, style, if ready { gui.btn_state(add) } else { ButtonState::Rest }, pal);
-    draw_sans_bold(buf, w, h, g, x + cw - 154, ry + 10, 132, 11, b"Add to Keychain", button_text_color(style, pal));
+    draw_sans_bold(buf, w, h, g, x + cw - 154, ry + 10, 132, 11, save_lbl, button_text_color(style, pal));
     if ready { gui.push_hit(x + cw - 166, ry + 4, 152, 26, add); }
     ry += 40;
+
+    // Encrypted Vault JSON / KDBX Import & Export.
+    fill_solid(buf, w, h, x + 14, ry, cw - 28, 1, pal.hairline);
+    ry += 14;
+    draw_sans(buf, w, h, g, x + 14, ry + 2, cw - 28, b"Encrypted Vault Import / Export", pal.text);
+    ry += 24;
+    draw_sans_sm(buf, w, h, g, x + 14, ry + 6, label_w, b"Vault Key", pal.text_dim);
+    draw_key_input(buf, w, h, g, gui, pal, fx, ry, fw, KeyField::VaultPass, b"Passphrase for encrypted JSON / KDBX");
+    ry += 34;
+    let ej_act = UiAction::KeychainExportJson;
+    let ek_act = UiAction::KeychainExportKdbx;
+    let im_act = UiAction::KeychainImportVault;
+    draw_candy_button(buf, w, h, fx, ry, 112, 26, 7, ButtonStyle::Normal, gui.btn_state(ej_act), pal);
+    draw_sans_bold(buf, w, h, g, fx + 12, ry + 6, 92, 11, b"Export JSON", button_text_color(ButtonStyle::Normal, pal));
+    gui.push_hit(fx, ry, 112, 26, ej_act);
+    draw_candy_button(buf, w, h, fx + 120, ry, 112, 26, 7, ButtonStyle::Normal, gui.btn_state(ek_act), pal);
+    draw_sans_bold(buf, w, h, g, fx + 132, ry + 6, 92, 11, b"Export KDBX", button_text_color(ButtonStyle::Normal, pal));
+    gui.push_hit(fx + 120, ry, 112, 26, ek_act);
+    draw_candy_button(buf, w, h, fx + 240, ry, 112, 26, 7, ButtonStyle::Normal, gui.btn_state(im_act), pal);
+    draw_sans_bold(buf, w, h, g, fx + 252, ry + 6, 92, 11, b"Import Vault", button_text_color(ButtonStyle::Normal, pal));
+    gui.push_hit(fx + 240, ry, 112, 26, im_act);
+    ry += 34;
+
     if !gui.keychain.note.is_empty() {
         draw_sans_sm(buf, w, h, g, x + 14, ry, cw - 28, gui.keychain.note, if gui.keychain.note_bad { pal.accent } else { pal.mint });
         ry += 22;
@@ -5071,13 +5234,25 @@ mod snapshots {
         gui.keychain.rows[0].name.set(b"nexusmods.com");
         gui.keychain.rows[0].kind.set(b"api_key");
         gui.keychain.rows[0].sites.set(b"api.nexusmods.com");
+        gui.keychain.rows[0].has_totp = true;
+        gui.keychain.rows[0].totp_code.set(b"287082");
+        gui.keychain.rows[0].totp_rem = 19;
         let (w, h) = (1280, 2400);
         let mut buf = vec![0u32; w * h];
         render_gui(&mut buf, w, h, &mut g, &mut gui, &m);
         let has = |gui: &GuiState, a: UiAction| gui.hits[..gui.hit_count].iter().flatten().any(|r| r.action == a);
-        for f in [KeyField::Name, KeyField::Sites, KeyField::Apps, KeyField::Value] { assert!(has(&gui, UiAction::KeychainFocus(f)), "{f:?}"); }
+        for f in [KeyField::Name, KeyField::Sites, KeyField::Apps, KeyField::Value, KeyField::Totp, KeyField::VaultPass] {
+            assert!(has(&gui, UiAction::KeychainFocus(f)), "{f:?}");
+        }
         assert!(has(&gui, UiAction::KeychainPrune(0)));
+        assert!(has(&gui, UiAction::KeychainEdit(0)));
+        assert!(has(&gui, UiAction::KeychainCopyTotp(0)));
         assert!(has(&gui, UiAction::KeychainKind));
+        assert!(has(&gui, UiAction::KeychainGenerate));
+        assert!(has(&gui, UiAction::KeychainGenMode));
+        assert!(has(&gui, UiAction::KeychainExportJson));
+        assert!(has(&gui, UiAction::KeychainExportKdbx));
+        assert!(has(&gui, UiAction::KeychainImportVault));
         // Add is offered only once the form holds a whole entry.
         assert!(!has(&gui, UiAction::KeychainAdd));
         let k = &mut gui.keychain;

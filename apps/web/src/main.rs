@@ -30,6 +30,7 @@ mod webfont;
 mod media;
 mod fullscreen;
 mod capture;
+mod autofill;
 mod rtc;
 mod webaudio;
 mod recorder;
@@ -75,6 +76,7 @@ const WELCOME: &str = include_str!("welcome.html");
 const BUILT_IN: &[(&str, &str)] = &[
     ("about:welcome", WELCOME),
     ("about:shortcuts", include_str!("shortcuts.html")),
+    ("about:meet", include_str!("meet.html")),
     ("about:blank", "<title></title>"),
     ("about:games", include_str!("games/index.html")),
     ("about:solitaire", include_str!("games/solitaire.html")),
@@ -551,6 +553,8 @@ struct Browser {
     extensions: extensions::Extensions,
     /// The camera and microphone pages asked for, and the question card.
     capture: capture::Capture,
+    /// Last `(cam | (mic << 1))` tally bitmask sent to SilkBar / SexDisplay.
+    media_tally: u8,
     /// Pages' WebRTC peer connections: their sockets and codecs.
     rtc: rtc::Rtc,
     /// The camera picture last given to the senders (`capture.seq`).
@@ -583,6 +587,8 @@ struct Browser {
     show_bookmarks_bar: bool,
     /// Persistent 3D / SPIR-V / NVK diagnostics state for `about:gpu`.
     gpu_diag: gpu_info::GpuDiagnostics,
+    /// Login form autofill backed by Chastity, Leeloo Keychain, and `sex_web::autofill_passkey`.
+    autofill: autofill::AutofillManager,
 }
 
 /// Most iframes a page loads; more show as empty boxes.
@@ -1372,7 +1378,7 @@ impl Browser {
         // The agent's tab says who is using it.
         let held = if self.editing.is_none() && self.agent_shown() { alloc::format!("{} is using this tab · {held}", agent::NAME) } else { held };
         let bar = alloc::format!("{held}{bar}");
-        let prompt = self.capture.prompt().or_else(|| self.handoff_card());
+        let prompt = self.capture.prompt().or_else(|| self.handoff_card()).or_else(|| self.autofill.prompt());
         // Drawn from `serve_bar` in the middle of a page script, the document is in
         // the script's hands: use what the last ordinary draw saw.
         static CAPTURING: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
@@ -1384,6 +1390,9 @@ impl Browser {
             CAPTURING.store(now.0 as u8 | (now.1 as u8) << 1, core::sync::atomic::Ordering::Relaxed);
             now
         };
+        if SERVING.load(core::sync::atomic::Ordering::Relaxed).is_null() {
+            self.sync_media_tally();
+        }
         // A single pane repaints every pixel, including the sidebar and chrome.
         // Split views need the other pane's pixels carried into the back buffer.
         let pane = if self.split_pair().is_some() { self.pane() } else { (0, 0) };
@@ -2127,7 +2136,7 @@ impl Browser {
         doc.audio = Some(self.webaudio.hub.clone());
         doc.recorders.codecs = self.recorder_codecs;
         // The page before lets go of the camera and microphone, its recorders end, its sound stops and its peer connections close.
-        if self.in_frame.is_none() { let old = self.doc.get().owner(); self.capture.page_left(old); self.recorders.page_left(old); self.webaudio.hub.borrow_mut().page_left(old); self.rtc.page_left(old); }
+        if self.in_frame.is_none() { let old = self.doc.get().owner(); self.capture.page_left(old); self.autofill.page_left(old); self.recorders.page_left(old); self.webaudio.hub.borrow_mut().page_left(old); self.rtc.page_left(old); }
         doc.rtc = Some(self.rtc.hook());
         doc.wall = wall;
         doc.clock_epoch_ns = sex_pdx::civil_time_ms().unwrap_or(0).saturating_mul(1_000_000).saturating_sub(clock());
@@ -2536,10 +2545,11 @@ impl Browser {
         self.sync_scroll();
         self.media_requests();
         let capture_next = self.capture_tick();
+        let autofill_next = self.autofill_tick();
         let audio_next = self.webaudio_tick();
         let recorder_next = self.recorder_tick();
         let rtc_next = self.rtc_tick();
-        let capture_next = [recorder_next, rtc_next].into_iter().flatten().fold(capture_next, |c, n| Some(c.map_or(n, |c| c.min(n))));
+        let capture_next = [autofill_next, recorder_next, rtc_next].into_iter().flatten().fold(capture_next, |c, n| Some(c.map_or(n, |c| c.min(n))));
         let media_next = self.media_tick();
         let soonest = |a: Option<u64>, b: Option<u64>| match (a, b) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) };
         let media_next = soonest(soonest(media_next, capture_next), audio_next);
@@ -2627,9 +2637,26 @@ impl Browser {
 
     /// Answers the page, shows the camera in its stream elements, and keeps the
     /// microphone flowing. Returns how soon to come back.
+    fn sync_media_tally(&mut self) {
+        let mask = (self.capture.using.0 as u8) | ((self.capture.using.1 as u8) << 1);
+        if mask != self.media_tally {
+            self.media_tally = mask;
+            #[cfg(target_os = "none")]
+            let _ = sex_pdx::pdx_call(
+                sex_pdx::SLOT_DISPLAY,
+                silkbar_model::OP_SILKBAR_UPDATE,
+                silkbar_model::UpdateKind::SetMediaCapture as u64,
+                mask as u64,
+                0,
+            );
+        }
+    }
+
+    /// Runs the capture devices and delivers frames/answers.
     #[inline(never)]
     fn capture_tick(&mut self) -> Option<u64> {
         let ((fresh, fresh_screen), card, next) = self.capture.tick(sex_pdx::get_ticks());
+        self.sync_media_tally();
         if card { self.frame_dirty = true; }
         let owner = self.doc.get().owner();
         let answers: Vec<String> = self.capture.answers.drain(..).filter(|(o, _)| *o == owner).map(|(_, t)| t).collect();
@@ -2808,6 +2835,61 @@ impl Browser {
         self.capture.save(&mut self.window);
         self.timer = Some(sex_pdx::get_ticks());
         self.draw();
+    }
+
+    fn autofill_field_clicked(&mut self, node: usize) {
+        let owner = self.doc.get_ref().owner();
+        let frame_url = self.url.clone();
+        let top_url = self.parent.as_deref().unwrap_or(&frame_url).to_string();
+        let now = sex_pdx::get_ticks();
+        match self.autofill.on_node_clicked(owner, &top_url, &frame_url, &self.doc.get_ref().dom, node, now) {
+            Ok(true) => {
+                if self.in_frame.is_some() { self.frame_dirty = true; } else { self.draw(); }
+            }
+            Err(err) => {
+                web_record!("[web.autofill.blocked] origin={} reason={:?}", top_url, err);
+            }
+            Ok(false) => {}
+        }
+    }
+
+    fn autofill_answered(&mut self, button: Option<usize>) {
+        match self.autofill.answered(button) {
+            autofill::PromptDecision::RequestChastity { owner, origin, form } => {
+                let now = sex_pdx::get_ticks();
+                self.autofill.start_chastity_request(&self.window, owner, origin, form, now);
+                self.timer = Some(self.timer.map_or(now.saturating_add(1), |t| t.min(now.saturating_add(1))));
+            }
+            autofill::PromptDecision::Dismissed | autofill::PromptDecision::NoAction => {}
+        }
+        self.draw();
+    }
+
+    fn autofill_tick(&mut self) -> Option<u64> {
+        if !self.autofill.active() { return None; }
+        let now = sex_pdx::get_ticks();
+        let had_prompt = self.autofill.prompt().is_some();
+        let owner = self.doc.get_ref().owner();
+        let poll_res = self.autofill.poll(owner, &mut self.doc.get().dom, now);
+        if let Some((nodes, retry)) = poll_res {
+            if !nodes.is_empty() {
+                self.doc.get().dirty = true;
+                if let Some(script) = self.doc.script() {
+                    for n in &nodes {
+                        let _ = script.dispatch(&alloc::format!("autofill\t{n}"));
+                    }
+                    self.after_script(true);
+                }
+                self.relayout();
+                self.draw();
+            }
+            if retry {
+                return Some(now.saturating_add(1));
+            }
+        } else if !had_prompt && self.autofill.prompt().is_some() {
+            self.draw();
+        }
+        None
     }
 
     /// Finds the page's video and audio elements and shows their posters.
@@ -3773,6 +3855,16 @@ impl Browser {
                     }
                     return;
                 }
+            } else if self.handoff_card().is_none() {
+                if let Some(card) = self.autofill.prompt() {
+                    let (w, bb) = (self.surface.w, self.show_bookmarks_bar);
+                    if sex_web::permission_contains(&card, w, bb, wx, wy) {
+                        if let Kind::Down { button: 0 } = p.kind {
+                            if let Some(b) = sex_web::permission_hit(&card, w, bb, wx, wy) { self.autofill_answered(Some(b)); }
+                        }
+                        return;
+                    }
+                }
             }
         }
         // 1. Floating context / browser menu intercepts pointer events while open.
@@ -3996,14 +4088,23 @@ impl Browser {
                 self.menu_target = (link_url, img_url);
                 self.open_context_menu(wx, wy);
             }
-            Kind::Up { button: 0 } if !kept && y >= 0 => {
-                let i = match (link, pressed) { (Some(n), Some(m)) if n == m => self.page.links.iter().position(|l| l.node == n), _ => None };
+            Kind::Up { button: 0 } if y >= 0 => {
+                let i = if !kept {
+                    match (link, pressed) { (Some(n), Some(m)) if n == m => self.page.links.iter().position(|l| l.node == n), _ => None }
+                } else { None };
                 if let Some(i) = i {
                     self.focus = Some(i);
                     let l = &self.page.links[i];
                     let (href, node) = (l.href.clone(), l.node);
                     // The page already had its click.
                     self.follow_link(href, node, false);
+                } else if self.capture.prompt().is_none() && self.handoff_card().is_none() {
+                    let clicked = self.doc.get().node_at(px, py)
+                        .filter(|&n| self.doc.get_ref().dom.tag(n) == Some("input"))
+                        .or_else(|| self.doc.get_ref().dom.caret.map(|(n, _)| n));
+                    if let Some(node) = clicked {
+                        self.autofill_field_clicked(node);
+                    }
                 }
             }
             _ => {}
@@ -4061,8 +4162,9 @@ impl Browser {
             self.draw();
             return;
         }
-        // Escape answers the camera/microphone question "not now".
+        // Escape answers the camera/microphone or autofill question "not now".
         if key.code == 0x01 && self.in_frame.is_none() && self.capture.prompt().is_some() { return self.capture_answered(None); }
+        if key.code == 0x01 && self.in_frame.is_none() && self.autofill.prompt().is_some() { return self.autofill_answered(None); }
         // The browser's own shortcuts come before the page's.
         // Ctrl+A in the address bar selects the whole address.
         if key.control && !key.alt && key.code == 0x1E && self.editing.is_some() && self.naming.is_none() && !self.finding {
@@ -4212,7 +4314,7 @@ pub extern "C" fn _start() -> ! {
         fullscreen_clicks: Default::default(), fullscreen_f_down: false, #[cfg(feature = "baseline-jit")] jit_enabled: !given.split_ascii_whitespace().any(|a| a == "--no-jit"), code_cache: alloc::rc::Rc::new(core::cell::RefCell::new(sex_js::CodeCache::new(CODE_CACHE_BYTES))), window, surface, reported_size: (width, height), fonts, page, doc, sheets: Vec::new(), timer: None, timeline: Default::default(), animating: false, canvases: sex_web::canvas::PageCanvases::new(), media: Vec::new(), media_asked: false, watch_runtime: None, media_loads: Vec::new(), fetch_waiting: Vec::new(), fetch_going: Vec::new(), pictures: Default::default(), url: String::new(), history: Vec::new(), scroll: 0, focus: None, editing: None, status: None, buf: Vec::new(), full_redraw: true, jar: Default::default(), storage: Default::default(), jarbox: Default::default(), press_link: None, script_scroll: 0, hover_css: false, post: None, import_map: Vec::new(), view, parent: None, frames: Vec::new(), in_frame: None, frame_dirty: false, referrer_next: None, reader_pending: None, nav_from: None, frames_check: false,
         tabs: Vec::new(), active: 0, forward: Vec::new(), profile: Default::default(), code_store: Default::default(), http_cache: Default::default(), prefetched: Vec::new(), prefetch_going: Vec::new(), suggestions: Vec::new(), chosen: None,
         find: None, find_at: 0, marks: Vec::new(), finding: false, laid_zoom: 100, layout_pacing: Default::default(), stop: false, stop_looked: 0, backlog: Vec::new(), in_tick: false, sockets: Vec::new(), downloads: Vec::new(), download_resumes: Vec::new(), download_failures: Vec::new(), download_events: Vec::new(), download_status: None, web_fonts: Vec::new(),
-        shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new() };
+        shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), media_tally: 0, rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new(), autofill: autofill::AutofillManager::new() };
     b.profile = profile::Profile::load(&mut b.window, wall());
     b.vertical = profile::vertical_tabs(&mut b.window);
     b.view = b.page_view();
