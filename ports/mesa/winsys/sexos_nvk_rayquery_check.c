@@ -52,6 +52,12 @@
  * "[nvk.rayquery] scratch min_align=... raw=... aligned=... pad=..." and
  * "[nvk.rayquery] addr blas0=... blas1=... tlas=... smoke_blas=... smoke_tlas=...
  * wide_blas=...".
+ *
+ * --hand-bvh bypasses vkCmdBuildAccelerationStructuresKHR entirely: it writes
+ * the smoke 1-triangle BLAS and 1-instance TLAS in NVK's binary BVH layout
+ * from the CPU, binds that TLAS and submits only smoke_trace (step=hand_trace).
+ * A pass means AS memory/address/descriptor/traversal are fine and the fault
+ * is inside the builder or encoder; a fault means look before the builder.
  */
 #include <inttypes.h>
 #include <math.h>
@@ -143,6 +149,65 @@ struct gpu_hit {
     uint32_t primitive;
     float u;
 };
+
+/* --hand-bvh writes a 1-triangle BLAS and 1-instance TLAS in NVK's binary
+ * BVH layout directly from the CPU, so no vkCmdBuildAccelerationStructuresKHR
+ * (and no builder or encoder dispatch) runs.  These mirror
+ * src/nouveau/vulkan/bvh/nvk_bvh.h; the check target's include path does not
+ * contain that header, so keep the layout here and assert its size. */
+struct hb_aabb {
+    float min[3];
+    float max[3];
+};
+struct hb_header {
+    struct hb_aabb bounds;
+    uint32_t instance_count;
+    uint32_t leaf_offset;
+    uint64_t compacted_size;
+    uint64_t serialization_size;
+    uint64_t size;
+    uint32_t copy_dispatch_size[3];
+    uint32_t leaf_size;
+    uint32_t padding[2];
+};
+struct hb_box {
+    struct hb_aabb bounds[2];
+    uint32_t children[2];
+};
+struct hb_triangle {
+    float coords[3][3];
+    uint32_t padding;
+    uint32_t primitive_id;
+    uint32_t geometry_id_and_flags;
+};
+struct hb_instance {
+    uint64_t bvh_ptr;
+    uint32_t custom_instance_and_mask;
+    uint32_t sbt_offset_and_flags;
+    float wto_matrix[3][4];
+    uint32_t padding;
+    uint32_t instance_id;
+    float otw_matrix[3][4];
+};
+_Static_assert(sizeof(struct hb_aabb) == 24, "hb_aabb layout");
+_Static_assert(sizeof(struct hb_header) == 80, "hb_header layout");
+_Static_assert(sizeof(struct hb_box) == 56, "hb_box layout");
+_Static_assert(sizeof(struct hb_triangle) == 48, "hb_triangle layout");
+_Static_assert(sizeof(struct hb_instance) == 120, "hb_instance layout");
+
+#define HB_ROOT_NODE_OFFSET 80u
+#define HB_BLAS_LEAF_OFFSET 136u
+#define HB_TLAS_LEAF_OFFSET 136u
+#define HB_BLAS_SIZE 184u
+#define HB_TLAS_SIZE 256u
+#define HB_NODE_TRIANGLE 0u
+#define HB_NODE_INTERNAL 1u
+#define HB_NODE_INSTANCE 2u
+#define HB_INVALID_NODE 0xFFFFFFFFu
+#define HB_GEOMETRY_OPAQUE (1u << 31)
+#define HB_INSTANCE_NO_FORCE_NOT_OPAQUE (1u << 30)
+#define HB_INSTANCE_TRIANGLE_FACING_CULL_DISABLE (1u << 29)
+#define SMOKE_CUSTOM_INDEX 7
 
 struct buffer {
     VkBuffer buffer;
@@ -242,6 +307,103 @@ struct accel {
     VkDeviceAddress address;
 };
 
+static void hb_set_aabb(struct hb_aabb *a, const float mn[3], const float mx[3])
+{
+    memcpy(a->min, mn, sizeof(a->min));
+    memcpy(a->max, mx, sizeof(a->max));
+}
+
+static void hb_set_empty(struct hb_aabb *a)
+{
+    for (int i = 0; i < 3; i++) {
+        a->min[i] = NAN;
+        a->max[i] = NAN;
+    }
+}
+
+/* Write the NVK binary BVH directly: one triangle BLAS (leaf 136) and one
+ * instance TLAS (leaf 136).  This is the same layout the encoder produces;
+ * nothing here calls vkCmdBuildAccelerationStructuresKHR. */
+static int write_hand_bvh(struct accel *blas, struct accel *tlas, const float *v)
+{
+    if (blas->storage.size < HB_BLAS_SIZE || tlas->storage.size < HB_TLAS_SIZE) {
+        printf("[nvk.rayquery] hand-bvh storage too small blas=%" PRIu64 " tlas=%" PRIu64 "\n",
+               (uint64_t)blas->storage.size, (uint64_t)tlas->storage.size);
+        return 0;
+    }
+
+    float mn[3], mx[3];
+    for (int j = 0; j < 3; j++) {
+        mn[j] = mx[j] = v[j];
+    }
+    for (int i = 1; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            if (v[i * 3 + j] < mn[j])
+                mn[j] = v[i * 3 + j];
+            if (v[i * 3 + j] > mx[j])
+                mx[j] = v[i * 3 + j];
+        }
+    }
+
+    unsigned char *bp = blas->storage.map;
+    struct hb_header *bh = (void *)bp;
+    memset(bh, 0, sizeof(*bh));
+    hb_set_aabb(&bh->bounds, mn, mx);
+    bh->instance_count = 0;
+    bh->leaf_offset = HB_BLAS_LEAF_OFFSET;
+    bh->compacted_size = bh->serialization_size = bh->size = HB_BLAS_SIZE;
+    bh->leaf_size = sizeof(struct hb_triangle);
+
+    struct hb_box *br = (void *)(bp + HB_ROOT_NODE_OFFSET);
+    hb_set_aabb(&br->bounds[0], mn, mx);
+    hb_set_empty(&br->bounds[1]);
+    br->children[0] = HB_BLAS_LEAF_OFFSET | HB_NODE_TRIANGLE;
+    br->children[1] = HB_INVALID_NODE;
+
+    struct hb_triangle *tri = (void *)(bp + HB_BLAS_LEAF_OFFSET);
+    memcpy(tri->coords, v, 9 * sizeof(float));
+    tri->padding = 0;
+    tri->primitive_id = 0;
+    tri->geometry_id_and_flags = HB_GEOMETRY_OPAQUE;
+
+    unsigned char *tp = tlas->storage.map;
+    struct hb_header *th = (void *)tp;
+    memset(th, 0, sizeof(*th));
+    hb_set_aabb(&th->bounds, mn, mx);
+    th->instance_count = 1;
+    th->leaf_offset = HB_TLAS_LEAF_OFFSET;
+    th->compacted_size = th->serialization_size = th->size = HB_TLAS_SIZE;
+    th->leaf_size = sizeof(struct hb_instance);
+
+    struct hb_box *tr = (void *)(tp + HB_ROOT_NODE_OFFSET);
+    hb_set_aabb(&tr->bounds[0], mn, mx);
+    hb_set_empty(&tr->bounds[1]);
+    tr->children[0] = HB_TLAS_LEAF_OFFSET | HB_NODE_INSTANCE;
+    tr->children[1] = HB_INVALID_NODE;
+
+    static const float identity[3][4] = {
+        { 1.0f, 0.0f, 0.0f, 0.0f },
+        { 0.0f, 1.0f, 0.0f, 0.0f },
+        { 0.0f, 0.0f, 1.0f, 0.0f },
+    };
+    struct hb_instance *in = (void *)(tp + HB_TLAS_LEAF_OFFSET);
+    in->bvh_ptr = blas->address;
+    in->custom_instance_and_mask = (0xffu << 24) | SMOKE_CUSTOM_INDEX;
+    in->sbt_offset_and_flags = HB_INSTANCE_NO_FORCE_NOT_OPAQUE |
+                               HB_INSTANCE_TRIANGLE_FACING_CULL_DISABLE;
+    memcpy(in->wto_matrix, identity, sizeof(identity));
+    in->padding = 0;
+    in->instance_id = SMOKE_CUSTOM_INDEX;
+    memcpy(in->otw_matrix, identity, sizeof(identity));
+
+    printf("[nvk.rayquery] hand-bvh wrote blas=%" PRIu64 " tlas=%" PRIu64
+           " blas_leaf=%u tlas_leaf=%u bounds=(%.1f,%.1f,%.1f)-(%.1f,%.1f,%.1f)\n",
+           (uint64_t)blas->address, (uint64_t)tlas->address, HB_BLAS_LEAF_OFFSET,
+           HB_TLAS_LEAF_OFFSET, (double)mn[0], (double)mn[1], (double)mn[2],
+           (double)mx[0], (double)mx[1], (double)mx[2]);
+    return 1;
+}
+
 static VkResult make_accel(VkDevice device, const VkPhysicalDeviceMemoryProperties *mem_props,
                            VkAccelerationStructureTypeKHR type, VkDeviceSize size,
                            struct accel *out)
@@ -328,7 +490,7 @@ static uint32_t split_count;
  * --wide-blas builds a 64-triangle BLAS so leaf/morton dispatch uses full
  * workgroups instead of the partial-QMD path a 1-2 triangle build takes.
  * Both do one BLAS-only build and one submit; they do not trace. */
-enum probe_kind { PROBE_FULL = 0, PROBE_EMPTY_BUILD, PROBE_WIDE_BLAS };
+enum probe_kind { PROBE_FULL = 0, PROBE_EMPTY_BUILD, PROBE_WIDE_BLAS, PROBE_HAND_BVH };
 static enum probe_kind probe_kind = PROBE_FULL;
 
 static const char *probe_mode_name(void)
@@ -337,6 +499,8 @@ static const char *probe_mode_name(void)
         return "empty-build";
     if (probe_kind == PROBE_WIDE_BLAS)
         return "wide-blas";
+    if (probe_kind == PROBE_HAND_BVH)
+        return "hand-bvh";
     return split_builds ? "split-builds" : "barrier-compute-storage";
 }
 
@@ -504,7 +668,6 @@ static void bind_tlas(VkDevice device, VkDescriptorSet set, VkAccelerationStruct
 /* Smoke pass: the floor's first triangle ((-4,0,-4) (4,0,-4) (4,0,4), y = 0)
  * alone in a BLAS, one instance with custom index 7, one ray straight down
  * from (1, 3.6, -1). Expected t 3.6, primitive 0, custom index 7. */
-#define SMOKE_CUSTOM_INDEX 7
 
 int main(int argc, char **argv)
 {
@@ -522,6 +685,8 @@ int main(int argc, char **argv)
             probe_kind = PROBE_EMPTY_BUILD;
         else if (strcmp(argv[i], "--wide-blas") == 0)
             probe_kind = PROBE_WIDE_BLAS;
+        else if (strcmp(argv[i], "--hand-bvh") == 0)
+            probe_kind = PROBE_HAND_BVH;
         else
             STOP(2, "args", 2);
     }
@@ -946,7 +1111,7 @@ int main(int argc, char **argv)
     VkFence fence = VK_NULL_HANDLE;
     CHECK(20, "fence", vkCreateFence(device, &finfo, NULL, &fence));
 
-    if (probe_kind != PROBE_FULL) {
+    if (probe_kind == PROBE_EMPTY_BUILD || probe_kind == PROBE_WIDE_BLAS) {
         /* One BLAS-only build, one submit: the shape probes above need no TLAS,
          * no trace and no second build. The submit step line (empty_build /
          * wide_build) names the hung submit if the fence never returns. */
@@ -976,6 +1141,40 @@ int main(int argc, char **argv)
     }
 
     int all_ok = 1;
+    if (probe_kind == PROBE_HAND_BVH) {
+        /* No vkCmdBuildAccelerationStructuresKHR and no build/encode dispatch:
+         * CPU-write the two binary BVHs, then run the same smoke ray. */
+        if (!write_hand_bvh(&smoke_blas, &smoke_tlas, rq_blases[RQ_BLAS_FLOOR].vertices))
+            STOP(28, "hand-bvh", 0);
+
+        VkAccelerationStructureInstanceKHR *si = smoke_instance.map;
+        static const float identity[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+        memcpy(si->transform.matrix, identity, sizeof(identity));
+        si->instanceCustomIndex = SMOKE_CUSTOM_INDEX;
+        si->mask = 0xff;
+        si->flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+        si->accelerationStructureReference = smoke_blas.address;
+
+        ray[0] = (struct gpu_ray){
+            .origin_tmin = { 1.0f, 3.6f, -1.0f, 0.0001f },
+            .dir_tmax = { 0.0f, -1.0f, 0.0f, 100.0f },
+        };
+        memset(hits.map, 0xff, hits.size);
+        bind_tlas(device, set, smoke_tlas.handle);
+        uint64_t h0 = now_ms();
+        submit_step = "hand_trace";
+        CHECK(26, "hand_trace", trace(device, queue, cmd, fence, pipeline, pl, set, 1));
+        const struct gpu_hit *h = hits.map;
+        int ok = h->instance == SMOKE_CUSTOM_INDEX && h->primitive == 0 &&
+                 fabsf(h->t - 3.6f) < 1e-3f;
+        printf("[nvk.rayquery] pass=0 mode=hand-bvh t=%.5f inst=%" PRId32 " prim=%" PRIu32
+               " u=%.4f want t=3.60000 inst=%d prim=0 ok=%d trace_ms=%" PRIu64 "\n",
+               (double)h->t, h->instance, h->primitive, (double)h->u, SMOKE_CUSTOM_INDEX, ok,
+               now_ms() - h0);
+        if (!ok)
+            all_ok = 0;
+        goto cleanup;
+    }
     {
         VkAccelerationStructureInstanceKHR *si = smoke_instance.map;
         static const float identity[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
@@ -1080,6 +1279,7 @@ int main(int argc, char **argv)
             all_ok = 0;
     }
 
+cleanup:
     vkDeviceWaitIdle(device);
     vkDestroyFence(device, fence, NULL);
     vkDestroyCommandPool(device, cmd_pool, NULL);
