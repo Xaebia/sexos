@@ -962,3 +962,207 @@ fn site_local_source_prefers_routed_ipv4_for_global_destinations() {
  let mut seen=false;for _ in 0..8{if let Some(f)=tick(&mut e,&mut now){if let Some((7176,7176,body))=parse_udp(&f){assert_eq!(&f.bytes[..6],&[255;6]);assert_eq!(&body[..],b"SEXOS-TETHER-FIND 1");seen=true;break;}}}
  assert!(seen,"broadcast query never left");
 }
+
+#[test]
+fn early_happy_eyeballs_return_caches_partial_answer_for_second_connection() {
+    let (mut e, mut now, q) = resolving();
+    // Only A answers; AAAA never arrives.
+    e.submit_frame(&udp(PEER_IP, LOCAL, 53, q[0].0, &answer_ttl(&q[0].1, &[192, 0, 2, 44], 90))).unwrap();
+    tick(&mut e, &mut now);
+    assert_eq!(e.open_resolved_all(), Ok(None));
+    now += RESOLUTION_DELAY_MS;
+    e.advance(now);
+    let first = Answers { v6: None, v4: Some([192, 0, 2, 44]) };
+    assert_eq!(e.open_resolved_all(), Ok(Some(first)));
+    assert_eq!(e.open_cache_len(), 1);
+    // Immediate 2nd connection (e.g. git clone) hits cache with zero wire queries!
+    e.open_resolve_all(b"both.example").unwrap();
+    assert_eq!(e.open_resolved_all(), Ok(Some(first)));
+    assert!(queries(&mut e, &mut now).is_empty());
+
+    // Conversely, if only AAAA answers early, 2nd RESOLVE_ALL hits cache with v6,
+    // while an IPv4-only open_resolve does not falsely report no-v4 from partial cache.
+    e.open_cache_flush();
+    e.open_resolve_all(b"v6first.example").unwrap();
+    let q2 = queries(&mut e, &mut now);
+    assert_eq!(q2.len(), 2);
+    e.submit_frame(&udp(PEER_IP, LOCAL, 53, q2[1].0, &answer_ttl(&q2[1].1, &PEER6, 90))).unwrap();
+    tick(&mut e, &mut now);
+    now += RESOLUTION_DELAY_MS;
+    e.advance(now);
+    let first6 = Answers { v6: Some(PEER6), v4: None };
+    assert_eq!(e.open_resolved_all(), Ok(Some(first6)));
+    e.open_resolve_all(b"v6first.example").unwrap();
+    assert_eq!(e.open_resolved_all(), Ok(Some(first6)));
+    assert!(queries(&mut e, &mut now).is_empty());
+    e.open_resolve(b"v6first.example").unwrap();
+    assert_eq!(queries(&mut e, &mut now).len(), 1);
+}
+
+#[test]
+fn concurrent_resolve_slots_and_same_name_dedup() {
+    let (mut e, mut now) = slaac();
+    e.submit_frame(&arp()).unwrap();
+    tick(&mut e, &mut now);
+    e.open.as_mut().unwrap().lease = Some(Lease { address: LOCAL, prefix: 24, gateway: Some(PEER_IP), dns: Some(PEER_IP) });
+
+    let t1 = e.open_resolve_slot(b"alpha.example", true).unwrap();
+    let t1_dup = e.open_resolve_slot(b"ALPHA.EXAMPLE", true).unwrap();
+    assert_eq!(t1, t1_dup, "same-name lookup shares in-flight slot");
+    let t2 = e.open_resolve_slot(b"beta.example", true).unwrap();
+    assert_ne!(t1, t2);
+    let sent = queries(&mut e, &mut now);
+    assert_eq!(sent.len(), 4, "2 queries for alpha + 2 for beta (dedup avoided extra 2)");
+
+    // Answer beta before alpha: both resolve independently.
+    e.submit_frame(&udp(PEER_IP, LOCAL, 53, sent[2].0, &answer(&sent[2].1, &[198, 51, 100, 1]))).unwrap();
+    e.submit_frame(&udp(PEER_IP, LOCAL, 53, sent[3].0, &answer(&sent[3].1, &PEER6))).unwrap();
+    tick(&mut e, &mut now);
+    assert_eq!(e.open_resolved_slot(t1), Ok(None));
+    assert_eq!(e.open_resolved_slot(t2), Ok(Some(Answers { v6: Some(PEER6), v4: Some([198, 51, 100, 1]) })));
+    e.open_release_slot(t2);
+
+    e.submit_frame(&udp(PEER_IP, LOCAL, 53, sent[0].0, &answer(&sent[0].1, &[198, 51, 100, 2]))).unwrap();
+    e.submit_frame(&udp(PEER_IP, LOCAL, 53, sent[1].0, &answer(&sent[1].1, &PEER6))).unwrap();
+    tick(&mut e, &mut now);
+    assert_eq!(e.open_resolved_slot(t1), Ok(Some(Answers { v6: Some(PEER6), v4: Some([198, 51, 100, 2]) })));
+    e.open_release_slot(t1);
+}
+
+#[test]
+fn udp_retransmission_rotates_configured_nameservers_with_backoff() {
+    let (mut e, mut now) = slaac();
+    e.submit_frame(&arp()).unwrap();
+    tick(&mut e, &mut now);
+    let dns2 = [8, 8, 8, 8];
+    let open = e.open.as_mut().unwrap();
+    open.lease = Some(Lease { address: LOCAL, prefix: 24, gateway: Some(PEER_IP), dns: Some(PEER_IP) });
+    open.dns_servers = [Some(PEER_IP), Some(dns2), None, None];
+
+    e.open_resolve(b"retry.example").unwrap();
+    let initial = queries(&mut e, &mut now);
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].1.len() > 12, true);
+
+    // Advance 250ms: first retry fires toward secondary nameserver dns2.
+    let mut retried: Vec<([u8; 4], u16, Vec<u8>)> = Vec::new();
+    for _ in 0..260 {
+        now += 1;
+        e.advance(now);
+        while let Some(f) = e.take_frame() {
+            if let Some((sport, 53, body)) = parse_udp(&f) {
+                let dst: [u8; 4] = f.bytes[30..34].try_into().unwrap();
+                retried.push((dst, sport, body));
+            }
+        }
+    }
+    assert_eq!(retried.len(), 1);
+    assert_eq!(retried[0].0, dns2, "retry rotated to secondary DNS");
+
+    // Answer from secondary nameserver succeeds!
+    e.submit_frame(&udp(dns2, LOCAL, 53, retried[0].1, &answer(&retried[0].2, &[203, 0, 113, 55]))).unwrap();
+    tick(&mut e, &mut now);
+    assert_eq!(e.open_resolved(), Ok(Some([203, 0, 113, 55])));
+}
+
+#[test]
+fn edns0_opt_and_tc_truncated_tcp_fallback_up_to_4096() {
+    let (mut e, mut now) = slaac();
+    e.submit_frame(&arp()).unwrap();
+    tick(&mut e, &mut now);
+    e.open.as_mut().unwrap().lease = Some(Lease { address: LOCAL, prefix: 24, gateway: Some(PEER_IP), dns: Some(PEER_IP) });
+
+    // 1) UDP reply carrying an EDNS0 OPT additional record resolves cleanly.
+    e.open_resolve(b"edns.example").unwrap();
+    let q = queries(&mut e, &mut now);
+    assert_eq!(q.len(), 1);
+    let mut resp = answer(&q[0].1, &[192, 0, 2, 77]);
+    resp[11] = 1; // ARCOUNT = 1
+    resp.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]); // OPT payload=1232
+    e.submit_frame(&udp(PEER_IP, LOCAL, 53, q[0].0, &resp)).unwrap();
+    tick(&mut e, &mut now);
+    assert_eq!(e.open_resolved(), Ok(Some([192, 0, 2, 77])));
+
+    // 2) UDP reply with TC=1 triggers TCP DNS fallback on port 53 up to 4096 bytes.
+    e.open_resolve(b"bigtcp.example").unwrap();
+    let q_tcp = queries(&mut e, &mut now);
+    assert_eq!(q_tcp.len(), 1);
+    let mut tc_reply = q_tcp[0].1.clone();
+    tc_reply[2] = 0x83; // QR=1, TC=1, RD=1
+    tc_reply[3] = 0x80;
+    e.submit_frame(&udp(PEER_IP, LOCAL, 53, q_tcp[0].0, &tc_reply)).unwrap();
+
+    // Capture outbound TCP SYN to PEER_IP:53.
+    let mut syn_info = None;
+    for _ in 0..8 {
+        if let Some(f) = tick(&mut e, &mut now) {
+            if let Some(s) = parse(&f) {
+                let dport = u16::from_be_bytes([f.bytes[36], f.bytes[37]]);
+                let sport = u16::from_be_bytes([f.bytes[34], f.bytes[35]]);
+                if dport == 53 && (s.flags & 2 != 0) {
+                    syn_info = Some((sport, s.seq));
+                    break;
+                }
+            }
+        }
+    }
+    let (sport, client_isn) = syn_info.expect("TCP SYN to DNS:53 after TC=1");
+    e.submit_frame(&tcp_for(PEER_IP, LOCAL, 53, sport, 9000, client_isn.wrapping_add(1), 0x12, &[])).unwrap();
+
+    // Read the 2-byte length-prefixed DNS query sent over TCP.
+    let mut tcp_req = Vec::new();
+    let mut next_ack = client_isn.wrapping_add(1);
+    for _ in 0..8 {
+        if let Some(f) = tick(&mut e, &mut now) {
+            if let Some(s) = parse(&f) {
+                let f_sport = u16::from_be_bytes([f.bytes[34], f.bytes[35]]);
+                let f_dport = u16::from_be_bytes([f.bytes[36], f.bytes[37]]);
+                if f_sport == sport && f_dport == 53 && !s.body.is_empty() {
+                    tcp_req.extend_from_slice(&s.body);
+                    next_ack = s.seq.wrapping_add(s.body.len() as u32);
+                }
+            }
+        }
+    }
+    assert!(tcp_req.len() >= 2 + q_tcp[0].1.len());
+    let req_len = u16::from_be_bytes([tcp_req[0], tcp_req[1]]) as usize;
+    assert_eq!(&tcp_req[2..2 + req_len], q_tcp[0].1.as_slice());
+
+    // Send a >512-byte TCP DNS answer with 2-byte length prefix.
+    let mut big_dns = answer(&q_tcp[0].1, &[203, 0, 113, 88]);
+    // Pad with large EDNS0 OPT option so total DNS payload > 512 bytes (e.g. ~800 bytes).
+    big_dns[11] = 1;
+    big_dns.extend_from_slice(&[0, 0, 41, 0x10, 0x00, 0, 0, 0, 0]);
+    big_dns.extend_from_slice(&750u16.to_be_bytes());
+    big_dns.extend(core::iter::repeat_n(0x55u8, 750));
+    assert!(big_dns.len() > 512 && big_dns.len() <= dns_wire::TCP_MAX_BYTES);
+
+    let mut framed = (big_dns.len() as u16).to_be_bytes().to_vec();
+    framed.extend_from_slice(&big_dns);
+    e.submit_frame(&tcp_for(PEER_IP, LOCAL, 53, sport, 9001, next_ack, 0x18, &framed)).unwrap();
+    for _ in 0..8 { tick(&mut e, &mut now); }
+    assert_eq!(e.open_resolved(), Ok(Some([203, 0, 113, 88])));
+}
+
+#[test]
+fn max_dns_queries_capacity_returns_busy_without_dropping_active_slots() {
+    let (mut e, mut now) = slaac();
+    e.submit_frame(&arp()).unwrap();
+    tick(&mut e, &mut now);
+    e.open.as_mut().unwrap().lease = Some(Lease { address: LOCAL, prefix: 24, gateway: Some(PEER_IP), dns: Some(PEER_IP) });
+
+    let mut slots = Vec::new();
+    for i in 0..MAX_DNS_QUERIES {
+        let host = alloc::format!("host-{i}.example");
+        let id = e.open_resolve_slot(host.as_bytes(), false).expect("slot within MAX_DNS_QUERIES");
+        slots.push(id);
+    }
+    // 17th distinct host hits capacity (Err(Error::Busy)), but dedup for an in-flight name still succeeds.
+    assert_eq!(e.open_resolve_slot(b"host-overflow.example", false), Err(Error::Busy));
+    assert_eq!(e.open_resolve_slot(b"HOST-0.EXAMPLE", false), Ok(slots[0]));
+
+    // Releasing one slot makes room for a new lookup without disturbing the remaining 15.
+    e.open_release_slot(slots[0]);
+    let replacement = e.open_resolve_slot(b"host-overflow.example", false).expect("slot freed after release");
+    assert_ne!(replacement, 0);
+}
