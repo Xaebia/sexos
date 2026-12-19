@@ -2763,18 +2763,27 @@ pub mod net {
         if let Some(found) = remembered(name) { return Ok(found.into_iter().flatten().collect()); }
         let began = sex_pdx::get_ticks();
         let held = || unsafe { *core::ptr::addr_of!(RESOLVING) };
+        let mut cached = None;
         loop {
             if sex_pdx::get_ticks().saturating_sub(began) > 30_000 { return Err(Error::TooSlow); }
             if held().is_none() {
                 let _turn = Turn::take();
                 region()?[..host.len()].copy_from_slice(host);
                 let r = call(window, w::RESOLVE_ALL, host.len() as u64)?;
+                // A cached name is answered at once; no question stays open to ask about.
+                if r.0 == w::OK {
+                    let region = region()?;
+                    let mut found = [None; 2];
+                    for (i, slot) in found.iter_mut().enumerate().take(r.1 as usize) { *slot = ip_of(&region[i * w::ADDRESS_BYTES..]); }
+                    cached = Some(found);
+                    break;
+                }
                 if r.0 != w::BUSY { ok(r)?; break; }
             }
             pause();
         }
-        unsafe { RESOLVING = Some(RESOLVE_HOLDER); }
-        let answer = loop {
+        if cached.is_none() { unsafe { RESOLVING = Some(RESOLVE_HOLDER); } }
+        let answer = if let Some(found) = cached { Ok(found) } else { loop {
             let turn = Turn::take();
             let r = call(window, w::RESOLVE_ALL, 0);
             match r {
@@ -2789,7 +2798,7 @@ pub mod net {
                 }),
                 Err(e) => break Err(e),
             }
-        };
+        } };
         unsafe { RESOLVING = None; }
         let found = answer?;
         remember(name, found);
@@ -2827,10 +2836,21 @@ pub mod net {
             if host.is_empty() || host.len() > 253 || core::str::from_utf8(host).is_err() { return Err(Error::Address); }
             if !*asked {
                 if RESOLVING.swap(true, Ordering::AcqRel) { return Err(Error::Busy); }
-                let r = exchange(Flow(0), w::RESOLVE_ALL, host.len() as u64, |d| d[..host.len()].copy_from_slice(host), |r, _| r);
+                // A name the service has cached is answered at once (OK with the
+                // addresses), with no question left open: asking again with 0 would
+                // get NO_NAME, so the answer is read here.
+                let r = exchange(Flow(0), w::RESOLVE_ALL, host.len() as u64, |d| d[..host.len()].copy_from_slice(host), |r, d| {
+                    let n = if r.0 == w::OK { (r.1 as usize).min(2) } else { 0 };
+                    (r, (0..n).filter_map(|i| ip_of(&d[i * w::ADDRESS_BYTES..])).collect::<alloc::vec::Vec<_>>())
+                });
                 match r {
-                    Ok((w::BUSY, _)) => { RESOLVING.store(false, Ordering::Release); return Err(Error::Busy); }
-                    Ok(r) => if let Err(e) = ok(r) { RESOLVING.store(false, Ordering::Release); return Err(e); },
+                    Ok(((w::WAIT, _), _)) => {}
+                    Ok(((w::BUSY, _), _)) => { RESOLVING.store(false, Ordering::Release); return Err(Error::Busy); }
+                    Ok((r, found)) => {
+                        RESOLVING.store(false, Ordering::Release);
+                        ok(r)?;
+                        return if found.is_empty() { Err(Error::NoName) } else { Ok(Some(found)) };
+                    }
                     Err(e) => { RESOLVING.store(false, Ordering::Release); return Err(e); }
                 }
                 *asked = true;

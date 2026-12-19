@@ -6,7 +6,8 @@ proof = "P3"
 
 [[step]]
 send = "hw shell.boot.spindle"
-wait = 6
+# the line can land a few seconds late on x17 (v528)
+wait = 15
 expect = ['open=1 program=spindle|open=0 reason=running']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 
