@@ -32,11 +32,17 @@ pub fn begin() { START.store(now(), Ordering::Relaxed); LAP.store(now(), Orderin
 pub fn report() {
     if !OPEN.swap(false, Ordering::AcqRel) { return; }
     let window = now().saturating_sub(START.load(Ordering::Relaxed));
-    let mut line = crate::console::Text::<800>::new();
     use core::fmt::Write;
-    let _ = write!(line, "[boot.kernel.cost] window_cycles={} shootdowns={}", window, crate::smp::tlb::sent());
-    for (i, name) in NAMES.iter().enumerate() {
-        let _ = write!(line, " {}_cycles={} {}_units={}", name, CYCLES[i].load(Ordering::Relaxed), name, UNITS[i].load(Ordering::Relaxed));
+    // Four parts a line: the log keeps only a line's first 256 bytes.
+    for (n, names) in NAMES.chunks(4).enumerate() {
+        let mut line = crate::console::Text::<320>::new();
+        let _ = match n {
+            0 => write!(line, "[boot.kernel.cost] window_cycles={} shootdowns={}", window, crate::smp::tlb::sent()),
+            _ => write!(line, "[boot.kernel.cost.more]"),
+        };
+        for (i, name) in names.iter().enumerate().map(|(i, name)| (n * 4 + i, name)) {
+            let _ = write!(line, " {}_cycles={} {}_units={}", name, CYCLES[i].load(Ordering::Relaxed), name, UNITS[i].load(Ordering::Relaxed));
+        }
+        crate::serial_println!("{}", core::str::from_utf8(line.as_bytes()).unwrap_or("[boot.kernel.cost] utf8"));
     }
-    crate::serial_println!("{}", core::str::from_utf8(line.as_bytes()).unwrap_or("[boot.kernel.cost] utf8"));
 }
