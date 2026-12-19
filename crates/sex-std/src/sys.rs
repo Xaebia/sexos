@@ -21,10 +21,116 @@ extern "C" {
     fn runtime_entry(argc: i32, argv: *const *const c_char, env: *const *const c_char) -> !;
 }
 
-/// Where the program starts: its thread-local block first (std keeps its state there),
-/// then the words it was started with, then std.
+/// The stack pointer the program was entered with: the top page of the main task's
+/// stack (`main_stack`).
+#[export_name = "__sex_std_start_rsp"]
+static mut START_RSP: usize = 0;
+
+/// Where the program starts: notes the entry stack pointer, then `start`.
+/// Plain exported names, no `sym` operands: Cranelift (the compiler on SexOS) has none.
+#[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn _start() -> ! {
+    core::arch::naked_asm!("mov [rip + __sex_std_start_rsp], rsp", "jmp __sex_std_start");
+}
+
+/// The main task's stack as (lowest address, bytes): the top is the page above the
+/// entry stack pointer, the size the program's own PT_GNU_STACK request as the loader
+/// grants it (0 means 1 MiB, at most 256 MiB, whole pages; kernel app_resources.rs).
+/// Only the top pages exist at first; the rest appear on first touch. None before start.
+pub fn main_stack() -> Option<(usize, usize)> {
+    const STACK_DEFAULT: u64 = 1 << 20;
+    const STACK_MAX: u64 = 256 << 20;
+    const PT_GNU_STACK: u32 = 0x6474_e551;
+    let rsp = unsafe { core::ptr::addr_of!(START_RSP).read() };
+    if rsp == 0 { return None; }
+    let top = (rsp + 4095) & !4095;
+    extern "C" {
+        static __ehdr_start: u8;
+    }
+    let mut asked = 0u64;
+    unsafe {
+        let ehdr = core::ptr::addr_of!(__ehdr_start);
+        if core::slice::from_raw_parts(ehdr, 4) == b"\x7fELF" {
+            let phoff = (ehdr.add(32) as *const u64).read_unaligned() as usize;
+            let phentsize = (ehdr.add(54) as *const u16).read_unaligned() as usize;
+            let phnum = (ehdr.add(56) as *const u16).read_unaligned() as usize;
+            for i in 0..phnum.min(64) {
+                let ph = ehdr.add(phoff + i * phentsize);
+                if (ph as *const u32).read_unaligned() == PT_GNU_STACK {
+                    asked = (ph.add(40) as *const u64).read_unaligned();
+                }
+            }
+        }
+    }
+    let size = (if asked == 0 { STACK_DEFAULT } else { asked.min(STACK_MAX) }).div_ceil(4096) * 4096;
+    Some((top - size as usize, size as usize))
+}
+
+/// Scans the stack above the caller for values that point into the program's code
+/// (executable PT_LOAD segments), so an abort says who called it even without frame
+/// pointers or unwind tables. Writes them as file addresses (load base taken off).
+fn abort_callers(out: &mut [usize]) -> usize {
+    const PT_LOAD: u32 = 1;
+    const PF_X: u32 = 1;
+    extern "C" {
+        static __ehdr_start: u8;
+    }
+    let mut code = [(0usize, 0usize); 4];
+    let mut segs = 0;
+    let ehdr = unsafe { core::ptr::addr_of!(__ehdr_start) };
+    let base = ehdr as usize;
+    unsafe {
+        if core::slice::from_raw_parts(ehdr, 4) != b"\x7fELF" { return 0; }
+        let phoff = (ehdr.add(32) as *const u64).read_unaligned() as usize;
+        let phentsize = (ehdr.add(54) as *const u16).read_unaligned() as usize;
+        let phnum = (ehdr.add(56) as *const u16).read_unaligned() as usize;
+        for i in 0..phnum.min(64) {
+            let ph = ehdr.add(phoff + i * phentsize);
+            let kind = (ph as *const u32).read_unaligned();
+            let flags = (ph.add(4) as *const u32).read_unaligned();
+            if kind == PT_LOAD && flags & PF_X != 0 && segs < code.len() {
+                let vaddr = (ph.add(16) as *const u64).read_unaligned() as usize;
+                let memsz = (ph.add(40) as *const u64).read_unaligned() as usize;
+                code[segs] = (base + vaddr, base + vaddr + memsz);
+                segs += 1;
+            }
+        }
+    }
+    let rsp: usize;
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)) };
+    // Stay inside the main task's stack when on it; a worker's stack is heap memory.
+    let limit = match main_stack() {
+        Some((low, bytes)) if rsp >= low && rsp < low + bytes => (low + bytes).min(rsp + 16 * 1024),
+        _ => rsp + 2048,
+    };
+    let mut n = 0;
+    let mut at = rsp & !7;
+    while at < limit && n < out.len() {
+        let v = unsafe { (at as *const usize).read_volatile() };
+        if code[..segs].iter().any(|&(lo, hi)| v > lo && v < hi) {
+            out[n] = v - base;
+            n += 1;
+        }
+        at += 8;
+    }
+    n
+}
+
+/// C's view of `main_stack` (sex-libc's `pthread_getattr_np` on the main task): 0, or
+/// -ENOSYS before start.
+#[no_mangle]
+pub unsafe extern "C" fn sys_sexos_main_stack(low: *mut usize, bytes: *mut usize) -> i32 {
+    match main_stack() {
+        Some((l, b)) => { unsafe { *low = l; *bytes = b; } 0 }
+        None => -(errno::ENOSYS),
+    }
+}
+
+/// The program proper: its thread-local block first (std keeps its state there), then
+/// the words it was started with, then std.
+#[export_name = "__sex_std_start"]
+unsafe extern "C" fn start() -> ! {
     if !sex_app::tls::init() { sex_pdx::task_finish(3); }
     let mut line = [0u8; w::ARGS_MAX];
     let n = files::args(&mut line);
@@ -143,7 +249,20 @@ pub extern "C" fn sys_exit(status: i32) -> ! {
 
 #[no_mangle]
 pub extern "C" fn sys_abort() -> ! {
-    sex_pdx::serial_record!("[std.abort]");
+    let mut found = [0usize; 12];
+    let n = abort_callers(&mut found);
+    // No heap here: an abort may come from a failed allocation.
+    struct Hex<'a>(&'a [usize]);
+    impl core::fmt::Display for Hex<'_> {
+        fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+            for (i, a) in self.0.iter().enumerate() { write!(f, "{}{:#x}", if i == 0 { "" } else { "," }, a)?; }
+            Ok(())
+        }
+    }
+    let line = Hex(&found[..n]);
+    // Code addresses found on the stack, as the program file's own addresses (first =
+    // nearest caller; a scan, so a few may be stale): `llvm-addr2line -fCe PROGRAM ...`.
+    sex_pdx::serial_record!("[std.abort] callers={}", line);
     console::ended(134);
     console::finish("Stopped: the program failed");
     sex_pdx::task_finish(134)
@@ -162,29 +281,39 @@ fn layout(size: usize, align: usize) -> Option<std::alloc::Layout> {
     std::alloc::Layout::from_size_align(size, align).ok()
 }
 
+/// A refused allocation says so on the serial log (C++ built without exceptions turns a
+/// null from `operator new` into a bare abort). No heap used here.
+fn refused(p: *mut u8, size: usize) -> *mut u8 {
+    if p.is_null() {
+        let held = sex_pdx::program_memory::grow(0).map_or(0, |m| m.pages);
+        sex_pdx::serial_record!("[std.alloc.refused] bytes={} heap_pages={}", size, held);
+    }
+    p
+}
+
 #[no_mangle]
 pub extern "C" fn sys_malloc(size: usize, align: usize) -> *mut u8 {
     use std::alloc::GlobalAlloc;
-    layout(size, align).map_or(core::ptr::null_mut(), |l| unsafe { HEAP.alloc(l) })
+    refused(layout(size, align).map_or(core::ptr::null_mut(), |l| unsafe { HEAP.alloc(l) }), size)
 }
 #[no_mangle]
 pub extern "C" fn sys_alloc(size: usize, align: usize) -> *mut u8 { sys_malloc(size, align) }
 #[no_mangle]
 pub extern "C" fn sys_alloc_zeroed(size: usize, align: usize) -> *mut u8 {
     use std::alloc::GlobalAlloc;
-    layout(size, align).map_or(core::ptr::null_mut(), |l| unsafe { HEAP.alloc_zeroed(l) })
+    refused(layout(size, align).map_or(core::ptr::null_mut(), |l| unsafe { HEAP.alloc_zeroed(l) }), size)
 }
 #[no_mangle]
 pub unsafe extern "C" fn sys_realloc(ptr: *mut u8, size: usize, align: usize, new_size: usize) -> *mut u8 {
     use std::alloc::GlobalAlloc;
     let (Some(old), Some(new)) = (layout(size, align), layout(new_size, align)) else { return core::ptr::null_mut() };
-    if old.align() == new.align() { return unsafe { HEAP.realloc(ptr, old, new_size) }; }
+    if old.align() == new.align() { return refused(unsafe { HEAP.realloc(ptr, old, new_size) }, new_size); }
     // Crossing PAGE_ALIGNED_FROM: a new block with the other alignment.
     let to = unsafe { HEAP.alloc(new) };
     if !to.is_null() {
         unsafe { core::ptr::copy_nonoverlapping(ptr, to, size.min(new_size)); HEAP.dealloc(ptr, old); }
     }
-    to
+    refused(to, new_size)
 }
 #[no_mangle]
 pub unsafe extern "C" fn sys_free(ptr: *mut u8, size: usize, align: usize) {
@@ -822,6 +951,15 @@ pub unsafe extern "C" fn sys_stat(name: *const c_char, out: *mut stat) -> i32 {
     let p = match unsafe { resolve(name) } { Ok(p) => p, Err(e) => return e };
     if p.is_empty() { fill_stat(&files::Stat { dir: true, ..Default::default() }, out); return 0; }
     match files::stat(&p) { Ok(st) => { fill_stat(&st, out); 0 } Err(e) => errno_of(e) }
+}
+/// (total, free) bytes of the disk holding `name` (sex-libc's `statvfs`).
+#[no_mangle]
+pub unsafe extern "C" fn sys_sexos_statfs(name: *const c_char, total: *mut u64, free: *mut u64) -> i32 {
+    let p = match unsafe { resolve(name) } { Ok(p) => p, Err(e) => return e };
+    match files::space(&p) {
+        Ok((t, f)) => { unsafe { *total = t; *free = f; } 0 }
+        Err(e) => errno_of(e),
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn sys_lstat(name: *const c_char, out: *mut stat) -> i32 { unsafe { sys_stat(name, out) } }

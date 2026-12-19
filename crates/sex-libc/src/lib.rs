@@ -42,6 +42,7 @@ pub mod cxx;
 pub mod locale;
 pub mod wide;
 pub mod posix_util;
+pub mod vmspace;
 pub mod setjmp;
 #[cfg(target_os = "hermit")]
 pub mod posix;
