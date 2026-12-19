@@ -67,6 +67,9 @@ pub(crate) fn installed() -> Option<(RawDisk, System, update::Slot, State)> {
     Some((disk, sys, slot, st))
 }
 
+/// How long an updated system has to reach a working desktop before it is given up on.
+const TRIAL_WATCH_SECS: u64 = 300;
+
 fn step(next: fn(&State, update::Slot) -> Option<State>, what: &str) {
     let Some((mut disk, sys, slot, st)) = installed() else { return };
     let Some(new) = next(&st, slot) else {
@@ -80,6 +83,15 @@ fn step(next: fn(&State, update::Slot) -> Option<State>, what: &str) {
         "[files.update.{}] slot={:?} trial={:?} version={} epoch={} default_entry={} health_active={} ok={}",
         what, slot, new.trial, new.version, new.effective_epoch(), new.default_entry(), health.active_slot().as_str(), ok as u8
     );
+    // A trial that starts gets a kernel watchdog: no healthy mark in TRIAL_WATCH_SECS and the
+    // machine restarts into the previous system (the menu already points there).
+    if what == "start" && ok && new.trial == update::Trial::Started {
+        let armed = sex_pdx::power::trial_watch(TRIAL_WATCH_SECS);
+        sex_pdx::serial_record!("[files.update.trial_watch] armed={} seconds={}", (armed == sex_pdx::power::OK) as u8, TRIAL_WATCH_SECS);
+    }
+    if what == "healthy" && ok && new.trial == update::Trial::None && st.trial != update::Trial::None {
+        sex_pdx::power::trial_watch(0);
+    }
     if what == "healthy" && ok && (new.version != st.version || st.trial != update::Trial::None) {
         crate::fs_service::clear_bin_overrides();
     }

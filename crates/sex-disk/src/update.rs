@@ -19,8 +19,10 @@
 //! `current` is the slot whose entries come first; `prev` is the number of the entry that
 //! starts the other slot. After an update the new slot is current with `trial=pending` and
 //! `attempts=2` (`DEFAULT_EARLY_ATTEMPTS`), so the next start runs it.
-//! - **Pre-Files early boot (`tick_early_boot` in `sexdrive`)**: before `sexfiles` even
-//!   starts, early boot decrements `attempts` on disk (`2 -> 1`, then `1 -> 0`). Once
+//! - **Pre-Files early boot (`tick_early_boot`)**: NOT WIRED into `sexdrive` yet. That
+//!   driver has no heap (its allocator returns null and its panic spins), and this tick's
+//!   GPT and menu reads allocate, so wiring it hung the driver on the x17 (v517). Once it
+//!   runs alloc-free (or with an arena), early boot decrements `attempts` on disk (`2 -> 1`, then `1 -> 0`). Once
 //!   `attempts == 0` while still `trial=pending`, `DEFAULT_ENTRY` immediately reverts to
 //!   `prev` so a crash before `sexfiles` starts (e.g. 2 failed early boots) automatically
 //!   boots `"SexOS previous system"` on the next restart without manual menu intervention.
@@ -200,8 +202,12 @@ impl State {
         }
         let legacy = !saw_epoch && !saw_attempts;
         if legacy {
+            // A header written by a system before `epoch=`/`attempts=` (master's updater, the
+            // one that installs the first update carrying this code). Its trial is kept as
+            // written: forcing it to `none` meant an update installed by such a system never
+            // started its trial and never became the new version (x17 v523). No pre-Files
+            // attempts are counted for it.
             st.epoch = st.version;
-            st.trial = Trial::None;
             st.attempts = 0;
             return Ok((st, true));
         }

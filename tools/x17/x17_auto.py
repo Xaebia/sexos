@@ -19,6 +19,8 @@ Every 20 s:
      (`update decline`) and Reboot, and the x17 must come back by itself on the system
      before, data disk readable. It stops at the first cycle that does not come back (a
      stranded x17 needs Andreas at the machine). Table in done/NAME/results.md.
+     A models request {"models": true} writes every *.gguf in ~/Projects/Sex/models to the
+     x17's /models/ the same way (for Zebra's GPU checks).
 Only numbers and booleans are read from a request; nothing in it is run as a command.
 
 Updates: the helper runs from ~/Projects/Sex/sexwork/x17-auto/x17_auto.py. Every 10 minutes it
@@ -39,6 +41,7 @@ BRIDGE_PORT = '7278'  # the port in the x17's /data/tether/tether.cfg since 12-1
 BRIDGE_PIN = '482910'  # the pairing PIN the x17's Tether app already knows (Andreas: run the bridge yourself)
 STATUS = AUTO / 'status.json'
 RELEASE = AUTO / 'x17_release.py'  # merged master's copy, see update_from_master
+MODELS = SEX / 'models'  # GGUF files copied to the x17's /models/ by a models request
 KIT_ARTIFACT = 'x17-selfbuild-kit'
 # artifact file (inside its work folders) -> path on the x17 (Self-build thread, 12-18)
 KIT_FILES = {
@@ -222,6 +225,24 @@ def handle_ota_loop(req: Path, name: str, cycles: int, run: int, version: int):
     log(f'{name}: exit {rc}')
 
 
+def handle_models(req: Path, name: str):
+    write_status(state='models', request=name)
+    log(f'{name}: models')
+    rc = 0
+    with open(DONE / f'{name}.log', 'w') as out:
+        end = time.time() + 900
+        while time.time() < end and not bridge_connected():
+            ensure_bridge(); time.sleep(10)
+        for local in sorted(MODELS.glob('*.gguf')):
+            ok, reply = bridge_write(local, f'/models/{local.name}')
+            out.write(f'[models] /models/{local.name} {local.stat().st_size} bytes: {"ok" if ok else reply}\n'); out.flush()
+            rc = rc or (0 if ok else 1)
+        out.write(f'[auto] exit {rc}\n')
+    req.rename(DONE / req.name)
+    write_status(state='idle', last=name, last_rc=rc)
+    log(f'{name}: exit {rc}')
+
+
 def handle(req: Path):
     name = req.stem
     try:
@@ -230,6 +251,8 @@ def handle(req: Path):
             return handle_ota_loop(req, name, max(1, min(int(d['ota_loop']), 100)), int(d['run']), int(d['version']))
         if d.get('kit') is True:
             return handle_kit(req, name, int(d['run']))
+        if d.get('models') is True:
+            return handle_models(req, name)
         run, version = int(d['run']), int(d['version'])
         nvidia, no_programs = bool(d.get('nvidia', False)), bool(d.get('no_programs', False))
         skip_update = bool(d.get('skip_update', False))

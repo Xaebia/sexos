@@ -5,9 +5,8 @@
 # `cargo test --locked -p sex-disk`, `cargo test --locked -p patchwork`, and
 # `scripts/update_gate.py`. On the x17, this single-lane check confirms:
 # 1. Internal NVMe disk classified as `kind=store` (not foreign or locked).
-# 2. Unconditional `[sexdrive.update.early_boot]` serial decision line present with
-#    slot metadata (`booted`, `current`, `trial`, `version`, `epoch`, `attempts`,
-#    `default_entry`, `legacy`, `changed`, `status`) and zero guard rejections.
+# 2. (The pre-Files early-boot tick in sexdrive is not wired: sexdrive has no heap,
+#    and the tick's GPT/menu reads allocate, so it hung the driver on v517.)
 # 3. `[files.update.` healthy/start decision recorded cleanly with no crashes.
 name = "pr-1527"
 about = "x17 self-update early-boot guard, metadata logging, and update health check"
@@ -18,12 +17,6 @@ send = "hw sexdrive.disk.layout"
 wait = 6
 expect = ['\[sexdrive\.disk\.layout\] kind=store base=\d+ sectors=\d+ disk=\d+']
 forbid = ['kind=foreign', 'kind=locked', '(?i)panic', 'KERNEL PAGE FAULT']
-
-[[step]]
-send = "hw sexdrive.update.early_boot"
-wait = 6
-expect = ['\[sexdrive\.update\.early_boot\] status=(unchanged|updated|not_slot) booted=(A|B|none) current=(A|B|none) trial=\w+ version=\d+ candidate=\d+ epoch=\d+ attempts=\d+ prev_attempts=\d+ default_entry=\d+ legacy=[01] changed=[01] flushed=[01]']
-forbid = ['guard_reject', 'status=guard_refused', 'status=write_err', '(?i)panic', 'KERNEL PAGE FAULT']
 
 [[step]]
 send = "hw files.update"
