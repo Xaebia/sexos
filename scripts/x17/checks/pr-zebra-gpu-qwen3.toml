@@ -1,0 +1,34 @@
+# Zebra (our LLM engine) on the RTX 3070 through Satin + Bobbin: the same greedy reply
+# on the CPU (float reference: --f32-acts) and on the GPU. Needs the NVIDIA entry
+# (`boot once nvidia`), the GPU service up, and the model in /models/ (SOMA's, made by
+# `zebra import`; the x17 helper's models request copies the Mac's Sex/models/*.gguf).
+# SOMA's Qwen3-1.7B-4bit-fnords (zebra import: 197 Affine 4-bit/64 BF16, q/k norms, NeoX).
+# Mac CPU --f32-acts reference (issue #1550): ids 12095 11 323 279 6722 315 279 3639 4180 374 6515 11 ...
+# text " Paris, and the capital of the United States is Washington, D.C. Which of the following is true about the capital"
+name = "pr-zebra-gpu-qwen3"
+about = "zebra run on the GPU gives the CPU's greedy reply"
+proof = "P3"
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['driver_held|rm\.ready']
+
+[[step]]
+send = "run zebra run /models/qwen3-1.7b-fnords.gguf -p \"The capital of France is\" -n 24 --temp 0 --f32-acts --cpu"
+wait = 300
+
+[[step]]
+send = "run zebra run /models/qwen3-1.7b-fnords.gguf -p \"The capital of France is\" -n 24 --temp 0 --f32-acts"
+wait = 300
+
+[[step]]
+send = "hw zebra.gpu"
+wait = 6
+expect = ['\[zebra\.gpu\] loaded layers=28', '\[zebra\.gpu\] rate positions=']
+forbid = ['\[zebra\.gpu\] fail', '(?i)panic']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

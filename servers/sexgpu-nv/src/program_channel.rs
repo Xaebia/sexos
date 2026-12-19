@@ -1069,7 +1069,7 @@ fn open_lane(
     }
     wait_child_quiet(session, bar0, clock)?;
 
-    let pt_pool_res = Box::leak(Box::new(golden_ref.reserve_child_buffer(128 * CHUNK, CHUNK)?));
+    let pt_pool_res = Box::leak(Box::new(golden_ref.reserve_child_buffer(if index == 0 { 256 } else { 128 } * CHUNK, CHUNK)?));
     let pt_ext = pt_pool_res.extent();
     let pt_pool = PageTablePool::boxed(pt_ext.addr..pt_ext.end(), slot_b)?;
 
