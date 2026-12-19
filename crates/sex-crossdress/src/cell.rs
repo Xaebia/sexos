@@ -19,7 +19,7 @@
 //! same cell runs in the CI harness (tests/kvm.rs). EAX says what the call is.
 use alloc::vec::Vec;
 use drag_vmm::memory::Ram;
-use sex_pdx::vm::{Segment, State};
+use sex_pdx::vm::{Segment, State, SyscallMsrs};
 
 pub const PAGE: u64 = 4096;
 
@@ -40,6 +40,12 @@ pub const CALL_RETURN: u32 = 0x7F00_0002;
 pub const CALLBACK: u32 = 0x7D00_0000;
 /// EAX of the NT system call dispatcher thunk (the call number is in R11).
 pub const SYSCALL: u32 = 0x7B00_0000;
+/// EAX of a guest->host Vulkan thunk (`VK_CALL | entry_id`).
+pub const VK_CALL: u32 = 0x7A00_0000;
+/// EAX of a Linux x86_64 `syscall` ring-0 trampoline exit (nr saved at [`LINUX_SYSCALL_NR_VA`],
+/// or inline in low 16 bits when bit 16 is set: `0x7801_0000 | nr`).
+pub const LINUX_SYSCALL: u32 = 0x7800_0000;
+pub const LINUX_SYSCALL_INLINE: u32 = 0x7801_0000;
 /// EAX of the Unix call dispatcher thunk.
 pub const UNIX_CALL: u32 = 0x7F00_0003;
 pub const MAGIC_MASK: u32 = 0xFF00_0000;
@@ -51,6 +57,10 @@ const SYS_IDT: u64 = SYS_VA + PAGE;
 const SYS_TSS: u64 = SYS_VA + 2 * PAGE;
 const SYS_STUBS: u64 = SYS_VA + 3 * PAGE;
 const SYS_STACK: u64 = SYS_VA + 4 * PAGE;
+/// Scratch word at the bottom of the ring-0 exception page holding the Linux syscall number.
+pub const LINUX_SYSCALL_NR_VA: u64 = SYS_STACK;
+/// Ring-0 LSTAR entry point for Linux `syscall` instructions inside the cell.
+pub const LINUX_SYSCALL_STUB_VA: u64 = SYS_STUBS + 32 * STUB_SIZE;
 const SYS_STACK_PAGES: u64 = 4;
 /// Top of the ring-0 exception stack (IST1 and RSP0).
 pub const SYS_STACK_TOP: u64 = SYS_STACK + SYS_STACK_PAGES * PAGE;
@@ -227,6 +237,66 @@ impl Cell {
         Ok(old.unwrap_or(access))
     }
 
+    /// Unmaps `[va, va + pages * PAGE)` user pages, splitting partial overlaps and clearing PTEs.
+    pub fn unmap(&mut self, va: u64, pages: u64) -> Result<(), Error> {
+        let bytes = pages.checked_mul(PAGE).ok_or(Error::BadRange)?;
+        let end = va.checked_add(bytes).ok_or(Error::BadRange)?;
+        if pages == 0 || va % PAGE != 0 || end > USER_TOP + 1 {
+            return Err(Error::BadRange);
+        }
+        let mut out = Vec::with_capacity(self.maps.len() + 2);
+        for m in core::mem::take(&mut self.maps) {
+            let m_end = m.va + m.pages * PAGE;
+            let lo = m.va.max(va);
+            let hi = m_end.min(end);
+            if !m.access.user || lo >= hi {
+                out.push(m);
+                continue;
+            }
+            let piece = |from: u64, to: u64| Map {
+                va: from,
+                pages: (to - from) / PAGE,
+                gpa: m.gpa + (from - m.va),
+                access: m.access,
+            };
+            if m.va < lo {
+                out.push(piece(m.va, lo));
+            }
+            if hi < m_end {
+                out.push(piece(hi, m_end));
+            }
+        }
+        self.maps = out;
+        for i in 0..pages {
+            let slot = self.pte(va + i * PAGE)?;
+            self.ram.write_u64(slot, 0).map_err(|_| Error::OutOfMemory)?;
+        }
+        Ok(())
+    }
+
+    /// Finds an unmapped/unreserved page-aligned range of `bytes` starting at or above `hint`.
+    pub fn find_free_va(&self, hint: u64, bytes: u64) -> Option<u64> {
+        let aligned_len = bytes.max(PAGE).next_multiple_of(PAGE);
+        let mut candidate = hint.max(0x0000_0001_0000_0000).next_multiple_of(PAGE);
+        while candidate.checked_add(aligned_len)? <= USER_TOP + 1 {
+            if !self.is_taken(candidate, aligned_len) {
+                return Some(candidate);
+            }
+            // Jump past the overlapping mapping or reservation.
+            let next_m = self.maps.iter()
+                .filter(|m| overlaps(candidate, aligned_len, m.va, m.pages * PAGE))
+                .map(|m| (m.va + m.pages * PAGE).next_multiple_of(PAGE))
+                .max();
+            let next_r = self.reserved.iter()
+                .filter(|&&(r, n)| overlaps(candidate, aligned_len, r, n))
+                .map(|&(r, n)| (r + n).next_multiple_of(PAGE))
+                .max();
+            let jump = next_m.into_iter().chain(next_r).max().unwrap_or(candidate + PAGE);
+            candidate = jump.max(candidate + PAGE);
+        }
+        None
+    }
+
     /// The rights of the mapped page holding `va`, if any.
     pub fn access_at(&self, va: u64) -> Option<Access> { self.maps.iter().find(|m| va >= m.va && va < m.va + m.pages * PAGE).map(|m| m.access) }
 
@@ -348,6 +418,41 @@ impl Cell {
             idtr_base: SYS_IDT, idtr_limit: IDT_LIMIT,
             interruptibility: 0, activity: 0,
         }
+    }
+
+    /// The vCPU state for ring-3 64-bit Linux ELF code at `rip`, stack `rsp`, `%fs` TLS `fs_base`.
+    pub fn linux_state(&self, rip: u64, rsp: u64, fs_base: u64) -> State {
+        let mut st = self.user_state(rip, rsp, 0);
+        st.efer |= 1; // EFER.SCE (enable SYSCALL/SYSRET)
+        st.segments[4].base = fs_base; // FS: Linux x86_64 TLS
+        st
+    }
+
+    /// Installs the ring-0 `LSTAR` trampoline for Linux `syscall` instructions and returns
+    /// the [`SyscallMsrs`] to load on the vCPU (`SYS_VM` `OP_VCPU_MSRS`).
+    pub fn install_linux_syscall_trampoline(&mut self) -> Result<SyscallMsrs, Error> {
+        // Stub at LINUX_SYSCALL_STUB_VA:
+        //   mov [rip + disp32], rax   (48 89 05 disp32) -> saves Linux syscall nr at LINUX_SYSCALL_NR_VA
+        //   mov eax, LINUX_SYSCALL    (B8 00 00 00 78)
+        //   out 0xE0, eax             (E7 E0)
+        //   sysretq                   (48 0F 07)
+        let next_rip = LINUX_SYSCALL_STUB_VA + 7;
+        let disp = (LINUX_SYSCALL_NR_VA as i64 - next_rip as i64) as i32;
+        let mut code = [0xCCu8; 20];
+        code[0..3].copy_from_slice(&[0x48, 0x89, 0x05]);
+        code[3..7].copy_from_slice(&disp.to_le_bytes());
+        code[7] = 0xB8;
+        code[8..12].copy_from_slice(&LINUX_SYSCALL.to_le_bytes());
+        code[12..14].copy_from_slice(&[0xE7, HYPERCALL_PORT]);
+        code[14..17].copy_from_slice(&[0x48, 0x0F, 0x07]);
+        self.write(LINUX_SYSCALL_STUB_VA, &code).ok_or(Error::OutOfMemory)?;
+        Ok(SyscallMsrs {
+            star: (0x20u64 << 48) | ((KERNEL_CS as u64) << 32),
+            lstar: LINUX_SYSCALL_STUB_VA,
+            cstar: LINUX_SYSCALL_STUB_VA,
+            sfmask: 0x0300, // clear TF/IF on syscall entry; R11 restores user RFLAGS on sysretq
+            kernel_gs_base: 0,
+        })
     }
 }
 
@@ -489,5 +594,25 @@ mod tests {
         assert_eq!(&s[..3], &[0x6A, 0x00, 0x50], "no CPU error code: push a zero");
         // The stubs must not hold the key bytes the SexOS loader refuses (WRPKRU 0F 01 EF).
         for v in 0..32 { assert!(!stub_code(v).windows(3).any(|w| w == [0x0F, 0x01, 0xEF])); }
+    }
+
+    #[test]
+    fn linux_syscall_trampoline_and_unmap_work() {
+        let mut c = cell();
+        let msrs = c.install_linux_syscall_trampoline().unwrap();
+        assert!(msrs.valid());
+        assert_eq!(msrs.lstar, LINUX_SYSCALL_STUB_VA);
+        assert_eq!((msrs.star >> 48) as u16, 0x20);
+        assert_eq!((msrs.star >> 32) as u16, KERNEL_CS);
+        let st = c.linux_state(0x40_1000, 0x7000_0000, 0x7000_8000);
+        assert_eq!(st.efer & 1, 1);
+        assert_eq!(st.segments[4].base, 0x7000_8000);
+
+        let va = c.find_free_va(0x2000_0000, 3 * PAGE).unwrap();
+        c.map(va, 3, Access::USER_RW).unwrap();
+        c.unmap(va + PAGE, 1).unwrap();
+        assert!(c.access_at(va).is_some());
+        assert!(c.access_at(va + PAGE).is_none());
+        assert!(c.access_at(va + 2 * PAGE).is_some());
     }
 }

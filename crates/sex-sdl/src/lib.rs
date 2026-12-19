@@ -10,7 +10,8 @@
 //!   mixing thread is a sex-libc pthread, so it runs on one of the program's workers.
 //! * timers: sex-libc's `clock_gettime` and `nanosleep`.
 //!
-//! Joysticks, haptics, sensors, HIDAPI, OpenGL/Vulkan and shared objects are off.
+//! Joysticks, USB/BT game controllers (HIDAPI mapping), Vulkan (`VK_SEXOS_surface`),
+//! timers, video and audio are enabled; OpenGL and shared objects are off.
 //!
 //! The C side (crates/sex-sdl/c) calls the `extern "C"` functions below. Nothing here
 //! goes past the program's own window and sound ring, so SDL holds only the authority
@@ -18,6 +19,10 @@
 //!
 //! A program uses it with `use sex_sdl as _;`. Its build script finds SDL's headers in
 //! `DEP_SDL2_INCLUDE` (`#include <SDL.h>`).
+pub mod controller;
+pub mod vulkan;
+
+#[cfg(target_os = "hermit")]
 use sex_libc as _;
 
 #[cfg(target_os = "hermit")]
@@ -59,7 +64,21 @@ mod shim {
     #[no_mangle]
     pub unsafe extern "C" fn sex_sdl_window_size(w: *mut i32, h: *mut i32) {
         let (width, height) = window().size();
+        crate::vulkan::set_drawable_size(width as i32, height as i32);
         unsafe { *w = width as i32; *h = height as i32; }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sex_sdl_window_surface_id() -> u64 {
+        window().surface()
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn sex_sdl_window_drawable_size(w: *mut i32, h: *mut i32) {
+        let (width, height) = window().size();
+        crate::vulkan::set_drawable_size(width as i32, height as i32);
+        if !w.is_null() { unsafe { *w = width as i32 }; }
+        if !h.is_null() { unsafe { *h = height as i32 }; }
     }
 
     static PRESENTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

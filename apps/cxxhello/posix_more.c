@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/statvfs.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
 #include <threads.h>
@@ -66,8 +67,16 @@ void sysroot_more_checks(check_fn check) {
   pthread_mutex_lock(&m);
   int timed = pthread_mutex_timedlock(&m, &soon);
   pthread_mutex_unlock(&m);
-  check("threads: semaphore, barrier, timedlock, getattr_np stack",
-        got_attr && stack && stack_size >= 16 * 1024 && timed != 0);
+  // The main task's stack holds this frame's locals.
+  pthread_attr_t main_attr;
+  void *main_stack = 0;
+  size_t main_size = 0;
+  int got_main = pthread_getattr_np(pthread_self(), &main_attr) == 0 &&
+                 pthread_attr_getstack(&main_attr, &main_stack, &main_size) == 0 &&
+                 (char *)&main_attr > (char *)main_stack && (char *)&main_attr < (char *)main_stack + main_size &&
+                 main_size >= 1024 * 1024;
+  check("threads: semaphore, barrier, timedlock, getattr_np stacks (worker and main)",
+        got_attr && stack && stack_size >= 16 * 1024 && timed != 0 && got_main);
 
   int in = 21, out = 0;
   thrd_t ct;
@@ -166,4 +175,8 @@ void sysroot_more_checks(check_fn check) {
   ms_ok = ms_ok && fm && fgetc(fm) == 'a' && fgetc(fm) == 'b';
   if (fm) fclose(fm);
   check("open_memstream and fmemopen", ms_ok);
+
+  // WebKit's FileSystemPOSIX asks how much room the volume has.
+  struct statvfs vfs;
+  check("statvfs", statvfs(".", &vfs) == 0 && vfs.f_frsize == 4096 && vfs.f_blocks > 0 && vfs.f_bavail <= vfs.f_blocks);
 }

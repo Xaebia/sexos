@@ -60,11 +60,19 @@ pub struct Tab {
     pub restore: Option<String>,
     /// The tab agent control drives (at most one). Stays with the slot, like `group`.
     pub agent: bool,
+    /// Per-tab WebKit session and active-page flag so tabs never leak framebuffers.
+    webkit: Option<super::WebKitSession>,
+    page_uses_webkit: bool,
 }
 
 impl Tab {
     /// When the tab's next timer is due, while it waits.
     pub fn timer(&self) -> Option<u64> { self.timer }
+
+    pub fn clear_webkit(&mut self) {
+        self.page_uses_webkit = false;
+        self.webkit = None;
+    }
 
     /// An empty tab, before its first page.
     pub fn blank(b: &Browser) -> Tab {
@@ -79,6 +87,7 @@ impl Tab {
             import_map: Vec::new(), script_scroll: 0, view, frames: Vec::new(), images: Vec::new(), svgs: Vec::new(),
             moving: Vec::new(), frames_shown: 0, find: None, find_at: 0, marks: Vec::new(), title: String::new(), laid_zoom: sex_html::style::zoom(), blocked: 0,
             jar: Default::default(), storage: Default::default(), jarbox: Jarbox::Own, group: None, restore: None, agent: false,
+            webkit: None, page_uses_webkit: false,
         }
     }
 }
@@ -105,6 +114,7 @@ impl Browser {
         swap(&mut self.laid_zoom, &mut t.laid_zoom);
         swap(&mut self.blocked, &mut t.blocked);
         swap(&mut self.jar, &mut t.jar); swap(&mut self.storage, &mut t.storage); swap(&mut self.jarbox, &mut t.jarbox);
+        swap(&mut self.webkit, &mut t.webkit); swap(&mut self.page_uses_webkit, &mut t.page_uses_webkit);
     }
 
     /// The colour under each tab: its box's.
@@ -155,6 +165,11 @@ impl Browser {
             self.view = want;
             self.doc.get().viewport = want;
             self.relayout();
+            if self.using_webkit() {
+                if let Some(wk) = self.webkit.as_mut() {
+                    wk.resize(self.view.0.max(1) as u32, self.view.1.max(1) as u32);
+                }
+            }
             if let Some(script) = self.doc.script() { let _ = script.dispatch("resize"); }
             self.after_script(false);
         }
@@ -269,6 +284,8 @@ impl Browser {
         self.pictures.cancel(&mut self.window);
         for mut l in core::mem::take(&mut self.media_loads) { l.ex.cancel(&mut self.window); }
         self.clear_media();
+        self.page_uses_webkit = false;
+        self.webkit = None;
     }
 
     /// In a split view, paints the half that waits (as it last was) and the line
@@ -279,12 +296,19 @@ impl Browser {
         let (other, (ox, ow)) = if self.active == l { (r, right) } else { (l, left) };
         let gap = left.0 + left.1;
         let (w, h) = (self.surface.w, self.surface.h);
+        let surface_pixels = self.surface.pixels;
         let bar_h = self.bar_h();
+        let engine = self.engine;
         let t = &mut self.tabs[other];
         use core::mem::swap;
         swap(&mut self.fonts.images, &mut t.images); swap(&mut self.fonts.svgs, &mut t.svgs);
-        let pixels = &mut self.window.pixels()[..self.surface.pixels];
+        let pixels = &mut self.window.pixels()[..surface_pixels];
         if let Some(mut target) = sex_web::column_below(pixels, w, h, t.scroll, ox, ow, bar_h) { sex_web::paint(&t.page, &mut self.fonts, &mut target, None); }
+        if super::webkit_backend::should_blit_webkit(engine, t.page_uses_webkit, false) {
+            if let Some(wk) = t.webkit.as_mut() {
+                let _ = wk.blit_to_pixels(pixels, w as usize, h as usize, ox.max(0) as usize, ow.max(0) as usize, bar_h.max(0) as usize);
+            }
+        }
         swap(&mut self.fonts.images, &mut t.images); swap(&mut self.fonts.svgs, &mut t.svgs);
         for y in bar_h..h {
             let row = (y * w) as usize;

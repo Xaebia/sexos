@@ -72,6 +72,9 @@ extern "C" {
     fn sys_sexos_canonical(name: *const c_char, out: *mut u8, len: usize) -> isize;
     fn sys_yield();
     fn sys_read_entropy(buf: *mut u8, len: usize, flags: u32) -> isize;
+    fn sys_sexos_pipe(fds: *mut i32) -> i32;
+    fn sys_eventfd(initial: u64, flags: i16) -> i32;
+    fn sys_fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
 }
 
 /// A negative error number becomes `errno` and -1.
@@ -89,6 +92,7 @@ pub(crate) fn log_line(bytes: &[u8]) {
 
 /// Runs a C program's `main` with `argv`, then ends the program as `exit` does.
 pub fn run(main: unsafe extern "C" fn(c_int, *mut *mut c_char) -> c_int, argv: &mut [*mut c_char]) -> ! {
+    crate::pthread::init_main_stack();
     unsafe {
         // `environ` starts as the environment the starter handed over (empty for a run
         // the person started).
@@ -255,13 +259,84 @@ pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
     ret(unsafe { sys_sexos_chdir(p.as_ptr(), p.len()) } as i64) as c_int
 }
 #[no_mangle]
+pub unsafe extern "C" fn pipe2(fds: *mut c_int, flags: c_int) -> c_int {
+    if fds.is_null() { set_errno(crate::EFAULT); return -1; }
+    let nonblock = match crate::ipc::validate_pipe2_flags(flags) {
+        Ok(nb) => nb,
+        Err(e) => { set_errno(e); return -1; }
+    };
+    let r = unsafe { sys_sexos_pipe(fds) };
+    if r < 0 { return ret(r as i64) as c_int; }
+    if nonblock {
+        const F_SETFL: i32 = 4;
+        unsafe {
+            sys_fcntl(*fds, F_SETFL, crate::ipc::O_NONBLOCK);
+            sys_fcntl(*fds.add(1), F_SETFL, crate::ipc::O_NONBLOCK);
+        }
+    }
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn pipe(fds: *mut c_int) -> c_int { unsafe { pipe2(fds, 0) } }
+
+#[no_mangle]
+pub extern "C" fn eventfd(initval: crate::c_uint, flags: c_int) -> c_int {
+    use crate::ipc::{EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE};
+    if flags & !(EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC) != 0 {
+        set_errno(crate::EINVAL);
+        return -1;
+    }
+    let kflags = (flags & (EFD_SEMAPHORE | EFD_NONBLOCK)) as i16;
+    ret(unsafe { sys_eventfd(initval as u64, kflags) } as i64) as c_int
+}
+#[no_mangle]
+pub unsafe extern "C" fn eventfd_read(fd: c_int, value: *mut u64) -> c_int {
+    if value.is_null() { set_errno(crate::EFAULT); return -1; }
+    if unsafe { read(fd, value.cast(), 8) } == 8 { 0 } else { -1 }
+}
+#[no_mangle]
+pub unsafe extern "C" fn eventfd_write(fd: c_int, value: u64) -> c_int {
+    if unsafe { write(fd, (&value as *const u64).cast(), 8) } == 8 { 0 } else { -1 }
+}
+#[no_mangle]
 pub unsafe extern "C" fn sleep(seconds: u32) -> u32 { unsafe { sys_usleep(seconds as u64 * 1_000_000) }; 0 }
 #[no_mangle]
 pub unsafe extern "C" fn usleep(us: u32) -> c_int { unsafe { sys_usleep(us as u64) }; 0 }
 #[no_mangle]
-pub unsafe extern "C" fn nanosleep(req: *const [i64; 2], _rem: *mut [i64; 2]) -> c_int {
+pub unsafe extern "C" fn nanosleep(req: *const [i64; 2], rem: *mut [i64; 2]) -> c_int {
+    if req.is_null() { set_errno(crate::EFAULT); return -1; }
     let t = unsafe { *req };
-    unsafe { sys_usleep((t[0] as u64) * 1_000_000 + t[1] as u64 / 1000) };
+    if t[0] < 0 || !(0..1_000_000_000).contains(&t[1]) {
+        set_errno(crate::EINVAL);
+        return -1;
+    }
+    let us = (t[0] as u64).saturating_mul(1_000_000).saturating_add((t[1] as u64).div_ceil(1000));
+    unsafe { sys_usleep(us) };
+    if !rem.is_null() { unsafe { *rem = [0, 0] }; }
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn clock_nanosleep(clock_id: c_int, flags: c_int, req: *const [i64; 2], rem: *mut [i64; 2]) -> c_int {
+    const TIMER_ABSTIME: c_int = 1;
+    if req.is_null() { return crate::EFAULT; }
+    if flags != 0 && flags != TIMER_ABSTIME { return crate::EINVAL; }
+    if !matches!(clock_id, 0 | 1 | 5 | 6 | 7) { return crate::ENOTSUP; }
+    let t = unsafe { *req };
+    if t[0] < 0 || !(0..1_000_000_000).contains(&t[1]) { return crate::EINVAL; }
+    if flags == TIMER_ABSTIME {
+        let mut now = crate::time::timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe { crate::time::clock_gettime(clock_id, &mut now) };
+        let delta_ns = (t[0] as i128 * 1_000_000_000 + t[1] as i128)
+            - (now.tv_sec as i128 * 1_000_000_000 + now.tv_nsec as i128);
+        if delta_ns > 0 {
+            let us = (delta_ns as u128).div_ceil(1000).min(u64::MAX as u128) as u64;
+            unsafe { sys_usleep(us) };
+        }
+        return 0;
+    }
+    let us = (t[0] as u64).saturating_mul(1_000_000).saturating_add((t[1] as u64).div_ceil(1000));
+    unsafe { sys_usleep(us) };
+    if !rem.is_null() { unsafe { *rem = [0, 0] }; }
     0
 }
 
@@ -358,6 +433,11 @@ pub unsafe extern "C" fn closedir(dir: *mut DIR) -> c_int {
 }
 #[no_mangle]
 pub unsafe extern "C" fn rewinddir(dir: *mut DIR) { unsafe { (*dir).at = 0 } }
+#[no_mangle]
+pub unsafe extern "C" fn getdents64(fd: c_int, dirp: *mut c_void, count: usize) -> isize {
+    if dirp.is_null() { set_errno(crate::EFAULT); return -1; }
+    ret(unsafe { sys_getdents64(fd, dirp.cast(), count) }) as isize
+}
 
 // ---- streams ---------------------------------------------------------------------------
 
@@ -991,11 +1071,17 @@ mod dl_exports {
         #[link_name = "memchr"] pub fn f12(); #[link_name = "printf"] pub fn f13(); #[link_name = "fprintf"] pub fn f14(); #[link_name = "snprintf"] pub fn f15();
         #[link_name = "puts"] pub fn f16(); #[link_name = "fwrite"] pub fn f17(); #[link_name = "abort"] pub fn f18(); #[link_name = "exit"] pub fn f19();
         #[link_name = "getenv"] pub fn f20(); #[link_name = "qsort"] pub fn f21(); #[link_name = "strtol"] pub fn f22(); #[link_name = "__errno_location"] pub fn f23();
+        #[link_name = "epoll_create"] pub fn f24(); #[link_name = "epoll_create1"] pub fn f25(); #[link_name = "epoll_ctl"] pub fn f26(); #[link_name = "epoll_wait"] pub fn f27();
+        #[link_name = "socketpair"] pub fn f28(); #[link_name = "getdents64"] pub fn f29(); #[link_name = "getauxval"] pub fn f30(); #[link_name = "syscall"] pub fn f31();
+        #[link_name = "mremap"] pub fn f32(); #[link_name = "clock_gettime"] pub fn f33(); #[link_name = "fcntl"] pub fn f34();
     }
     pub static TABLE: &[(&str, unsafe extern "C" fn())] = &[
         ("malloc", f0), ("calloc", f1), ("realloc", f2), ("free", f3), ("strcmp", f4), ("strncmp", f5), ("strcpy", f6), ("strncpy", f7),
         ("strchr", f8), ("strrchr", f9), ("strstr", f10), ("strdup", f11), ("memchr", f12), ("printf", f13), ("fprintf", f14), ("snprintf", f15),
         ("puts", f16), ("fwrite", f17), ("abort", f18), ("exit", f19), ("getenv", f20), ("qsort", f21), ("strtol", f22), ("__errno_location", f23),
+        ("epoll_create", f24), ("epoll_create1", f25), ("epoll_ctl", f26), ("epoll_wait", f27),
+        ("socketpair", f28), ("getdents64", f29), ("getauxval", f30), ("syscall", f31),
+        ("mremap", f32), ("clock_gettime", f33), ("fcntl", f34),
     ];
 }
 /// Loads the shared object at `path` into this program (`flags` change nothing: every
@@ -1037,6 +1123,10 @@ pub unsafe extern "C" fn realpath(path: *const c_char, resolved: *mut c_char) ->
     if out.is_null() { set_errno(12); return null_mut(); }
     unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), out as *mut u8, n as usize + 1) };
     out
+}
+#[no_mangle]
+pub unsafe extern "C" fn canonicalize_file_name(path: *const c_char) -> *mut c_char {
+    unsafe { realpath(path, null_mut()) }
 }
 /// No signal ever arrives, so waiting for one would never end.
 #[no_mangle]
@@ -1186,6 +1276,43 @@ pub unsafe extern "C" fn posix_madvise(_addr: *mut c_void, _len: usize, _advice:
 pub unsafe extern "C" fn mlock(_addr: *const c_void, _len: usize) -> c_int { 0 }
 #[no_mangle]
 pub unsafe extern "C" fn munlock(_addr: *const c_void, _len: usize) -> c_int { 0 }
+
+/// `mremap`: supports `MREMAP_MAYMOVE` (1) for anonymous/file mappings.
+#[no_mangle]
+pub unsafe extern "C" fn mremap(old_addr: *mut c_void, old_size: usize, new_size: usize, flags: c_int, _ap: ...) -> *mut c_void {
+    const MREMAP_MAYMOVE: c_int = 1;
+    const MREMAP_FIXED: c_int = 2;
+    if flags & MREMAP_FIXED != 0 { set_errno(crate::ENOTSUP); return MAP_FAILED; }
+    let Some(new_pages) = crate::posix_util::map_len(new_size) else { set_errno(crate::EINVAL); return MAP_FAILED; };
+    let old_entry = {
+        let (_held, all) = maps();
+        all.iter().position(|m| m.addr == old_addr as usize).map(|i| (i, all[i]))
+    };
+    let Some((idx, old)) = old_entry else { set_errno(crate::EFAULT); return MAP_FAILED; };
+    let _ = old_size;
+    if new_pages <= old.pages {
+        let (_held, all) = maps();
+        all[idx].len = new_size;
+        return old_addr;
+    }
+    if flags & MREMAP_MAYMOVE == 0 {
+        set_errno(crate::ENOMEM);
+        return MAP_FAILED;
+    }
+    let Some(layout) = page_layout(new_pages) else { set_errno(crate::ENOMEM); return MAP_FAILED; };
+    let p = unsafe { alloc::alloc::alloc_zeroed(layout) };
+    if p.is_null() { set_errno(crate::ENOMEM); return MAP_FAILED; }
+    let copy_n = old.len.min(new_size);
+    unsafe { core::ptr::copy_nonoverlapping(old.addr as *const u8, p, copy_n) };
+    if let Some(old_layout) = page_layout(old.pages) {
+        unsafe { alloc::alloc::dealloc(old.addr as *mut u8, old_layout) };
+    }
+    let (_held, all) = maps();
+    all[idx].addr = p as usize;
+    all[idx].pages = new_pages;
+    all[idx].len = new_size;
+    p as *mut c_void
+}
 
 // ---- ending ---------------------------------------------------------------------------
 

@@ -18,11 +18,20 @@ use noir::{
     CARD, CARD_ALT, DIM, EMERALD, EMERALD_BG, EMERALD_BORDER, HEADER, MUTED, ROSE, ROSE_BG,
     ROSE_BORDER, SIDEBAR, SKY, SKY_BG, SKY_BORDER, TEXT, WELL,
 };
-use sex_app::{files, Event, Window};
+use sex_app::{clipboard, files, sound::Sound, Event, Window};
+use sex_crossdress::bridge::{
+    ClipboardError, FsDirEntry, FsError, FsStat, GuestFsBackend, HostClipboard, SoundSink,
+};
 use sex_crossdress::clap::{self, ClapPlugin, ParamChange};
+use sex_crossdress::elf::{build_test_elf64, Elf64};
+use sex_crossdress::launch_args::{parse_launch_line, LaunchOptions};
+use sex_crossdress::linux::{LinuxHost, LinuxProcess, LinuxStop};
 use sex_crossdress::process::{Host, Stop, WinProcess};
+use sex_crossdress::wayland::{InputEvent, SurfaceFrame, TileRect};
+use sex_crossdress::winevulkan::{SexosKernelPdx, SexosLiveVulkanBackend, VulkanBackend};
 use sex_pdx::app_pointer::Kind as PointerKind;
-use sex_pdx::vm::{self, Exit, State};
+use sex_pdx::fs as pfs;
+use sex_pdx::vm::{self, Exit, State, SyscallMsrs};
 use sex_theme::candy_ui::{fill_rounded_rect, ButtonState, ButtonStyle};
 
 #[panic_handler]
@@ -76,6 +85,8 @@ impl Vcpu for KernelVcpu {
     fn get_state(&mut self, st: &mut State) -> Result<(), u64> { vm::get_state(self.vm, self.cpu, st) }
     fn set_state(&mut self, st: &State) -> Result<(), u64> { vm::set_state(self.vm, self.cpu, st) }
     fn inject(&mut self, vector: u8, kind: u32, error: Option<u32>) -> Result<(), u64> { vm::inject(self.vm, self.cpu, vector, kind, error) }
+    fn get_msrs(&mut self, m: &mut SyscallMsrs) -> Result<(), u64> { vm::get_msrs(self.vm, self.cpu, m) }
+    fn set_msrs(&mut self, m: &SyscallMsrs) -> Result<(), u64> { vm::set_msrs(self.vm, self.cpu, m) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -169,6 +180,8 @@ struct Program<'a> {
     mouse: (i32, i32),
     mouse_down: bool,
     hovered: Option<usize>,
+    launch_opts: LaunchOptions,
+    vk_backend: SexosLiveVulkanBackend<SexosKernelPdx>,
 }
 
 impl Program<'_> {
@@ -261,7 +274,8 @@ impl Program<'_> {
             let cells = [
                 ("Win64 PE Cell", "hello.exe · SYS_VM"),
                 ("CLAP Audio Cell", "gain.clap · 48 kHz"),
-                ("Custom Binary", "Pick .exe / .clap…"),
+                ("Linux ELF Cell", "wayland-0 · x86_64 ELF"),
+                ("Custom Binary", "Pick .exe / .clap / ELF…"),
             ];
             let mut cy = 84;
             for (idx, (title, sub)) in cells.iter().enumerate() {
@@ -434,6 +448,20 @@ impl Host for Program<'_> {
         if self.polls % 64 != 0 { return true; }
         !self.closing()
     }
+    fn create_window(&mut self, _title: &str, _width: u32, _height: u32, _style: u32) -> u64 {
+        (self.window.task as u64).max(1)
+    }
+    fn present_surface(&mut self, _surface_id: u64, _width: u32, _height: u32, _image_index: u32) {
+        let (w, h) = window_dims(self.window);
+        self.window.show_pixels(w, h);
+    }
+    fn display_metrics(&mut self) -> (u32, u32, u32) {
+        let (w, h) = window_dims(self.window);
+        (w as u32, h as u32, 60)
+    }
+    fn vulkan_backend(&mut self) -> Option<&mut dyn VulkanBackend> {
+        Some(&mut self.vk_backend)
+    }
 }
 
 fn read_file(path: &[u8], limit: u64) -> Result<Vec<u8>, &'static str> {
@@ -478,6 +506,7 @@ fn windows(p: &mut Program, exe: &[u8]) -> Result<Stop, (&'static str, u64)> {
     let cell_mib = p.cell_mib;
     let ram = Ram::new(cell_mib << 20).ok_or(("cell_ram", cell_mib as u64))?;
     let mut proc = WinProcess::load(ram, exe).map_err(|_| ("load", 0))?;
+    proc.configure_launch(&p.launch_opts).map_err(|_| ("launch_env", 0))?;
     p.telemetry.mode = "Win64 PE32+".into();
     p.telemetry.base = proc.base;
     p.telemetry.entry = proc.entry;
@@ -513,6 +542,300 @@ fn windows(p: &mut Program, exe: &[u8]) -> Result<Stop, (&'static str, u64)> {
         why, code, c.exits, c.calls, c.exceptions, c.handled);
     if let Stop::Unimplemented { dll, name } = &stop { sex_pdx::serial_record!("[crossdress.unimplemented] {}!{}", dll, name); }
     if let Stop::Unhandled { code, address } = &stop { sex_pdx::serial_record!("[crossdress.unhandled] code={:#x} address={:#x}", code, address); }
+    Ok(stop)
+}
+
+fn map_fs_err(e: u8) -> FsError {
+    match e {
+        pfs::NOT_FOUND => FsError::NotFound,
+        pfs::EXISTS => FsError::AlreadyExists,
+        pfs::IS_DIR => FsError::IsDir,
+        pfs::NOT_DIR => FsError::NotDir,
+        pfs::DENIED | pfs::READ_ONLY => FsError::PermissionDenied,
+        pfs::INVALID | pfs::NAME => FsError::Invalid,
+        _ => FsError::Io,
+    }
+}
+
+fn is_confined_host_path(path: &str) -> bool {
+    path == "/home"
+        || path.starts_with("/home/")
+        || path == "/data/loom"
+        || path.starts_with("/data/loom/")
+        || path == "/tmp"
+        || path.starts_with("/tmp/")
+}
+
+struct SexFilesGuestFs;
+
+impl GuestFsBackend for SexFilesGuestFs {
+    fn stat(&self, host_path: &str) -> Result<FsStat, FsError> {
+        if !is_confined_host_path(host_path) {
+            return Err(FsError::PermissionDenied);
+        }
+        let st = files::direct::stat(host_path.as_bytes()).map_err(map_fs_err)?;
+        Ok(FsStat { is_dir: st.dir, size: st.size, inode: st.id.max(1), mtime_sec: st.modified as i64 })
+    }
+    fn read_at(&self, host_path: &str, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
+        if !is_confined_host_path(host_path) {
+            return Err(FsError::PermissionDenied);
+        }
+        files::direct::read_at(host_path.as_bytes(), offset, out).map_err(map_fs_err)
+    }
+    fn write_at(&mut self, host_path: &str, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if !is_confined_host_path(host_path) {
+            return Err(FsError::PermissionDenied);
+        }
+        files::direct::write_at(host_path.as_bytes(), offset, data).map_err(map_fs_err)
+    }
+    fn create_file(&mut self, host_path: &str, truncate: bool, excl: bool) -> Result<(), FsError> {
+        if !is_confined_host_path(host_path) {
+            return Err(FsError::PermissionDenied);
+        }
+        match files::direct::create(host_path.as_bytes()) {
+            Ok(()) => Ok(()),
+            Err(pfs::EXISTS) if !excl => {
+                if truncate {
+                    files::direct::truncate(host_path.as_bytes(), 0).map_err(map_fs_err)?;
+                }
+                Ok(())
+            }
+            Err(e) => Err(map_fs_err(e)),
+        }
+    }
+    fn truncate(&mut self, host_path: &str, size: u64) -> Result<(), FsError> {
+        if !is_confined_host_path(host_path) {
+            return Err(FsError::PermissionDenied);
+        }
+        files::direct::truncate(host_path.as_bytes(), size).map_err(map_fs_err)
+    }
+    fn mkdir(&mut self, host_path: &str) -> Result<(), FsError> {
+        if !is_confined_host_path(host_path) {
+            return Err(FsError::PermissionDenied);
+        }
+        files::direct::mkdir(host_path.as_bytes()).map_err(map_fs_err)
+    }
+    fn unlink(&mut self, host_path: &str) -> Result<(), FsError> {
+        if !is_confined_host_path(host_path) {
+            return Err(FsError::PermissionDenied);
+        }
+        files::direct::remove(host_path.as_bytes()).map_err(map_fs_err)
+    }
+    fn rmdir(&mut self, host_path: &str) -> Result<(), FsError> {
+        if !is_confined_host_path(host_path) {
+            return Err(FsError::PermissionDenied);
+        }
+        files::direct::remove(host_path.as_bytes()).map_err(map_fs_err)
+    }
+    fn rename(&mut self, from_host: &str, to_host: &str) -> Result<(), FsError> {
+        if !is_confined_host_path(from_host) || !is_confined_host_path(to_host) {
+            return Err(FsError::PermissionDenied);
+        }
+        files::direct::rename(from_host.as_bytes(), to_host.as_bytes()).map_err(map_fs_err)
+    }
+    fn list_dir(&self, host_path: &str) -> Result<Vec<FsDirEntry>, FsError> {
+        if !is_confined_host_path(host_path) {
+            return Err(FsError::PermissionDenied);
+        }
+        let entries = files::direct::list(host_path.as_bytes()).map_err(map_fs_err)?;
+        Ok(entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, e)| FsDirEntry {
+                name: String::from_utf8_lossy(&e.name).into_owned(),
+                is_dir: e.dir,
+                inode: (i as u64) + 100,
+            })
+            .collect())
+    }
+}
+
+struct SexBellSoundSink {
+    sound: Option<Sound>,
+}
+
+impl SexBellSoundSink {
+    fn new() -> Self {
+        Self { sound: None }
+    }
+}
+
+impl SoundSink for SexBellSoundSink {
+    fn open(&mut self) -> bool {
+        if self.sound.is_none() {
+            self.sound = Sound::open();
+        }
+        self.sound.is_some()
+    }
+    fn set_rate(&mut self, hz: u32) {
+        if let Some(s) = &mut self.sound {
+            s.set_rate(hz);
+        }
+    }
+    fn write_frames(&mut self, frames: &[[i16; 2]]) -> usize {
+        if let Some(s) = &mut self.sound { s.write(frames) } else { 0 }
+    }
+    fn close(&mut self) {
+        if let Some(mut s) = self.sound.take() {
+            s.close();
+        }
+    }
+    fn active_slots(&self) -> usize {
+        usize::from(self.sound.is_some())
+    }
+}
+
+impl Drop for SexBellSoundSink {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+struct SingleWindowLinuxHost<'a> {
+    window: &'a mut Window,
+    t0: u64,
+    closed: &'a mut bool,
+    fs: SexFilesGuestFs,
+    sound: SexBellSoundSink,
+}
+
+impl HostClipboard for SingleWindowLinuxHost<'_> {
+    fn copy_utf8(&mut self, text: &str) -> Result<(), ClipboardError> {
+        clipboard::copy(self.window, text).map_err(|_| ClipboardError::TooLarge)
+    }
+    fn paste_utf8(&mut self) -> Result<String, ClipboardError> {
+        clipboard::paste(self.window)
+            .map(String::from)
+            .map_err(|_| ClipboardError::Empty)
+    }
+}
+
+impl LinuxHost for SingleWindowLinuxHost<'_> {
+    fn fs(&mut self) -> &mut dyn GuestFsBackend { &mut self.fs }
+    fn clipboard(&mut self) -> &mut dyn HostClipboard { self }
+    fn sound(&mut self) -> &mut dyn SoundSink { &mut self.sound }
+    fn stdout(&mut self, _fd: u32, bytes: &[u8]) {
+        sex_pdx::serial_record!("[crossdress.linux.out] {}", core::str::from_utf8(bytes).unwrap_or("?"));
+    }
+    fn now_ns(&mut self) -> u64 {
+        sex_pdx::get_ticks().saturating_sub(self.t0).saturating_mul(1_000_000)
+    }
+    fn sleep_ns(&mut self, ns: u64) {
+        let ticks = (ns / 1_000_000).clamp(1, 64);
+        let _ = sex_pdx::sys_wait_self_ticks(ticks);
+    }
+    fn poll_events(&mut self) -> Vec<InputEvent> {
+        let mut out = Vec::new();
+        while let Some(ev) = self.window.poll() {
+            match ev {
+                Event::Close => *self.closed = true,
+                Event::Key(k) => {
+                    if k.control && matches!(k.char(), Some('v') | Some('V')) {
+                        out.push(InputEvent::UserPaste);
+                    }
+                    out.push(InputEvent::Key { scancode: k.code as u32, pressed: true });
+                }
+                Event::KeyUp(k) => out.push(InputEvent::Key { scancode: k.code as u32, pressed: false }),
+                Event::Resize { width, height } => out.push(InputEvent::Configure {
+                    width: width as u32,
+                    height: height as u32,
+                }),
+                Event::Hidden(_) => out.push(InputEvent::Focus { focused: false }),
+                Event::Shown => out.push(InputEvent::Focus { focused: true }),
+                Event::Pointer(ptr) => match ptr.kind {
+                    PointerKind::Move => out.push(InputEvent::PointerMove { x: ptr.x as i32, y: ptr.y as i32 }),
+                    PointerKind::Down { button } => out.push(InputEvent::PointerButton { button: button as u32, pressed: true }),
+                    PointerKind::Up { button } => out.push(InputEvent::PointerButton { button: button as u32, pressed: false }),
+                    PointerKind::Wheel { steps } => out.push(InputEvent::Scroll { delta_y: steps as i32 }),
+                    PointerKind::Leave => out.push(InputEvent::Focus { focused: false }),
+                },
+                _ => {}
+            }
+        }
+        out
+    }
+    fn on_surface_commit(&mut self, surfaces: &[&SurfaceFrame]) {
+        if let Some(sf) = surfaces.iter().find(|s| s.mapped).or_else(|| surfaces.first()) {
+            let (w, h) = window_dims(self.window);
+            let buf = self.window.frame(w, h);
+            sf.blit_clipped(buf, w, h, TileRect { x: 0, y: 0, w: w as u32, h: h as u32 });
+            self.window.show_pixels(w, h);
+        }
+    }
+    fn keep_going(&mut self) -> bool {
+        !*self.closed
+    }
+}
+
+fn linux_elf(p: &mut Program, elf: &[u8]) -> Result<LinuxStop, (&'static str, u64)> {
+    let parsed = Elf64::parse(elf).map_err(|_| ("parse_elf", 0))?;
+    let interp_bytes = match parsed.interp.as_deref() {
+        Some(path) => Some(read_file(path.as_bytes(), 32 << 20).map_err(|_| ("interp_read", 0))?),
+        None => None,
+    };
+
+    let cell_mib = p.cell_mib;
+    let ram = Ram::new(cell_mib << 20).ok_or(("cell_ram", cell_mib as u64))?;
+    let argv0 = if p.launch_opts.exe_path.is_empty() { "linux-app" } else { p.launch_opts.exe_path.as_str() };
+    let mut argv_refs: Vec<&str> = Vec::with_capacity(1 + p.launch_opts.exe_args.len());
+    argv_refs.push(argv0);
+    for a in &p.launch_opts.exe_args {
+        argv_refs.push(a.as_str());
+    }
+    let mut env_owned: Vec<String> = alloc::vec![
+        String::from("HOME=/home"),
+        String::from("XDG_RUNTIME_DIR=/run/user/1000"),
+        String::from("WAYLAND_DISPLAY=wayland-0"),
+        String::from("DISPLAY=:0"),
+        String::from("PULSE_SERVER=unix:/run/user/1000/pulse/native"),
+    ];
+    for (k, v) in &p.launch_opts.env {
+        env_owned.push(format!("{}={}", k, v));
+    }
+    let env_refs: Vec<&str> = env_owned.iter().map(String::as_str).collect();
+    let mut proc = LinuxProcess::load(
+        ram,
+        elf,
+        interp_bytes.as_deref(),
+        &argv_refs,
+        &env_refs,
+    )
+    .map_err(|_| ("load_elf", 0))?;
+    p.telemetry.mode = "Linux x86_64 ELF".into();
+    p.telemetry.base = proc.elf.interp_base;
+    p.telemetry.entry = proc.elf.entry_rip;
+    sex_pdx::serial_record!(
+        "[crossdress.linux.loaded] entry={:#x} brk={:#x} fs={:#x} cell_mib={}",
+        proc.elf.entry_rip, proc.brk_start, proc.fs_base, cell_mib
+    );
+    match vm::info() {
+        Ok((true, _)) => {}
+        Ok((false, reason)) => return Err(("unavailable", reason)),
+        Err(s) => return Err(("info", s)),
+    }
+    let machine = vm::create().map_err(|s| ("create", s))?;
+    let mut closed = p.closed;
+    let t0 = p.t0;
+    let result = (|| {
+        lend(machine, &proc.cell.ram)?;
+        let cpu = vm::vcpu_create(machine).map_err(|s| ("vcpu", s))?;
+        let mut vcpu = KernelVcpu::new(machine, cpu);
+        let mut host = SingleWindowLinuxHost {
+            window: p.window,
+            t0,
+            closed: &mut closed,
+            fs: SexFilesGuestFs,
+            sound: SexBellSoundSink::new(),
+        };
+        let stop = proc.run(&mut vcpu, &mut host);
+        proc.teardown(&mut host);
+        Ok(stop)
+    })();
+    p.closed = closed;
+    vm::destroy(machine).map_err(|s| ("destroy", s))?;
+    let stop = result?;
+    p.telemetry.stop_reason = format!("{:?}", stop);
+    sex_pdx::serial_record!("[crossdress.linux.stop] {:?}", stop);
     Ok(stop)
 }
 
@@ -633,13 +956,49 @@ fn run_target(p: &mut Program, path: &[u8]) {
         return;
     }
 
-    let exe = if path.is_empty() { Ok(sex_crossdress::TEST_EXE.to_vec()) } else { read_file(path, 256 << 20) };
+    let exe = if path == b"linux" {
+        // Minimal self-contained x86_64 Linux ELF exit_group(0) check binary:
+        // mov eax, 231 (0xE7); xor edi, edi; syscall
+        Ok(build_test_elf64(0x40_1000, &[0xB8, 0xE7, 0x00, 0x00, 0x00, 0x31, 0xFF, 0x0F, 0x05], None))
+    } else if path.is_empty() {
+        Ok(sex_crossdress::TEST_EXE.to_vec())
+    } else {
+        read_file(path, 256 << 20)
+    };
     let text: &[u8] = match exe {
         Err(why) => {
             p.status = CellStatus::Error;
             sex_pdx::serial_record!("[crossdress.fail] step=read why={}", why);
             b"Crossdress: could not read that .exe. F11 closes."
         }
+        Ok(exe) if exe.get(..4) == Some(b"\x7fELF") => match linux_elf(p, &exe) {
+            Ok(LinuxStop::Exited(0)) => {
+                p.status = CellStatus::ExitedOk;
+                sex_pdx::serial_record!("[crossdress.linux.done] target={} task={}", p.window.target, p.window.task);
+                b"Crossdress: Linux ELF program finished cleanly. F11 closes."
+            }
+            Ok(LinuxStop::HostStopped) if p.closed => {
+                p.status = CellStatus::ExitedOk;
+                sex_app::launch::exit(0);
+            }
+            Ok(_) => {
+                p.status = CellStatus::Error;
+                b"Crossdress: Linux ELF program stopped (see Inspect or log). F11 closes."
+            }
+            Err(("unavailable", reason)) => {
+                p.status = CellStatus::Refused;
+                p.telemetry.stop_reason = format!("VMX/SVM unavailable (reason {})", reason);
+                sex_pdx::serial_record!("[crossdress.refused] status={} reason={}", vm::UNAVAILABLE, reason);
+                b"Crossdress: this machine has no usable VMX/SVM. F11 closes."
+            }
+            Err(_) if p.closed => sex_app::launch::exit(0),
+            Err((step, status)) => {
+                p.status = CellStatus::Error;
+                p.telemetry.stop_reason = format!("{} (status {})", step, status);
+                sex_pdx::serial_record!("[crossdress.fail] step={} status={}", step, status);
+                b"Crossdress: the Linux cell stopped with an error. F11 closes."
+            }
+        },
         Ok(exe) => match windows(p, &exe) {
             Ok(Stop::Exited(0)) => {
                 p.status = CellStatus::ExitedOk;
@@ -675,7 +1034,16 @@ pub extern "C" fn _start() -> ! {
     let mut buf = [0u8; sex_pdx::fs::ARGS_MAX];
     let line = files::args(&mut window, &mut buf).to_vec();
     sex_pdx::serial_record!("[crossdress.start] target={} task={} args_len={}", window.target, window.task, line.len());
-    let path: Vec<u8> = line.split(|&c| c == b' ').find(|w| !w.is_empty()).map(|w| w.to_vec()).unwrap_or_default();
+    let line_str = String::from_utf8_lossy(&line).into_owned();
+    let launch_opts = parse_launch_line(&line_str);
+    let path: Vec<u8> = launch_opts.exe_path.as_bytes().to_vec();
+    sex_pdx::serial_record!(
+        "[crossdress.launch] exe={} profile={:?} env_count={} args_count={}",
+        launch_opts.exe_path,
+        launch_opts.profile,
+        launch_opts.env.len(),
+        launch_opts.exe_args.len()
+    );
 
     let initial_idx = if path == b"plugin" || path.ends_with(b".clap") {
         1
@@ -704,6 +1072,8 @@ pub extern "C" fn _start() -> ! {
         mouse: (-1, -1),
         mouse_down: false,
         hovered: None,
+        launch_opts,
+        vk_backend: SexosLiveVulkanBackend::new(SexosKernelPdx),
     };
 
     run_target(&mut p, &path);
@@ -749,6 +1119,7 @@ pub extern "C" fn _start() -> ! {
                                     let target: Vec<u8> = match p.cell_idx {
                                         0 => Vec::new(),
                                         1 => b"plugin".to_vec(),
+                                        2 => b"linux".to_vec(),
                                         _ => p.custom_path.clone().unwrap_or_default(),
                                     };
                                     run_target(&mut p, &target);
