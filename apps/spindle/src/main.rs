@@ -106,7 +106,7 @@ mod wifi_command;
 mod tui_commands;
 mod hw_command;
 /// What Shell was last told about this window holding the installer link.
-static mut HOLDS_SENT: Option<bool> = None;
+pub(crate) static mut HOLDS_SENT: Option<bool> = None;
 /// When Shell was last told; a held link is told again every heartbeat so one lost
 /// message can't leave Shell thinking nothing holds it.
 static mut HOLDS_AT: u64 = 0;

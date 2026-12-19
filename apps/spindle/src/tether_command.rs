@@ -494,7 +494,10 @@ impl Tether {
         };
         if args.is_empty() {
             if self.phase == Phase::Live {
-                say!(sb, "tether: up to {}:{}, {} bytes sent, {} commands run", core::str::from_utf8(&self.host[..self.host_len]).unwrap_or("?"), self.port, self.bytes_out, self.commands);
+                // What Shell was told (`[shell.spindle.holds_link]` can land after the boot log head
+                // that `hw` reads fills): "kept on Close" means Close parks this window.
+                let kept = match unsafe { crate::HOLDS_SENT } { Some(true) => "kept on Close", Some(false) => "Shell told not held", None => "Shell not told yet" };
+                say!(sb, "tether: up to {}:{}, {} bytes sent, {} commands run, link {}", core::str::from_utf8(&self.host[..self.host_len]).unwrap_or("?"), self.port, self.bytes_out, self.commands, kept);
                 if self.found > 0 { say!(sb, "tether: found by searching {} time(s) since Spindle started", self.found); }
             } else if matches!(self.phase, Phase::RetryWait | Phase::RetryClose) && self.connect_attempt > CONNECT_MAX_ATTEMPTS {
                 say!(sb, "tether: {}:{} has not answered yet; trying every {} s (tether off stops).", core::str::from_utf8(&self.host[..self.host_len]).unwrap_or("?"), self.port, LONG_RETRY_MS / 1000);

@@ -43,6 +43,8 @@ wait = 6
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 
 [[step]]
-send = "hw shell.spindle.holds_link"
+# `hw` reads only the boot log head, which fills before the tether is up, so the
+# held-link state is read from `tether status` instead.
+send = "tether status"
 wait = 4
-expect = ['holds_link\] target=\d+ holds=1']
+expect = ['link kept on Close']
