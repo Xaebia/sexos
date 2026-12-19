@@ -93,6 +93,10 @@ def main():
   shell('mkdir','/data/cu/d',MKDIR);shell('write','/data/cu/d/x.txt inside',WRITE)
   out,err=run('cp -r d e');same(out+err,[],'cp -r')
   same(cat('/data/cu/e/x.txt'),'inside','cp -r copy')
+  # Absolute paths become granted ones (`@/data/...`): x17 v540 found `cp -r` refused
+  # them ("File name too long") when uucore looked at `@` alone as a file.
+  out,err=run('cp -r /data/cu/d /data/cu/e3');same(out+err,[],'cp -r absolute')
+  same(cat('/data/cu/e3/x.txt'),'inside','cp -r absolute copy')
   shell('mkdir','/data/cu/empty',MKDIR)
   out,err=run('rmdir empty');same(out+err,[],'rmdir')
   s=shell('cat','/data/cu/empty');g['wait'](r'\[spindle\.fs\.result\] kind=\d+ status=[1-9]',s,60)

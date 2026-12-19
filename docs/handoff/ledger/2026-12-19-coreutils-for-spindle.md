@@ -24,3 +24,14 @@ platform gates, util name set by the multicall program, build.rs also embeds the
 locales of uu_* crates in Cargo's registry), uu_cp/uu_mv (no symlinks), uu_cat,
 uu_tail, uu_rm (hermit takes WASI's portable branches). Gate: scripts/coreutils_gate.py.
 Server edition does not list it yet (10 MiB; its 68 MiB budget is nearly spent).
+
+## x17 v540 finding: `cp -r` refused granted paths
+
+`cp -r d e` and `cp -r /data/cu/d /data/cu/e3` printed `cp: File name too long
+(os error 36)` on the x17. uucore's `canonicalize` (cp's "into itself" check) looked
+at each prefix of `@/data/cu/...` for a symlink, starting with `@` alone, and Files
+`confine` answers a bare `@` with NAME (ENAMETOOLONG). `Path::is_absolute` also calls
+`@/...` relative, so canonicalize and cp's copydir joined the working folder in front
+(`@/data/cu/@/data/cu/d`). Fix: uucore `fs::is_absolute_here` (granted paths count as
+absolute on SexOS), canonicalize skips the bare `@` part, copydir uses
+`is_absolute_here`. The gate now also copies a folder by absolute paths.

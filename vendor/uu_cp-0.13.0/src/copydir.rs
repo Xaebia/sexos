@@ -131,7 +131,7 @@ fn ends_with_dot_component(path: &Path) -> bool {
 
 impl<'a> Context<'a> {
     fn new(root: &'a Path, target: &'a Path, no_target_dir: bool) -> io::Result<Self> {
-        let current_dir = if root.is_absolute() {
+        let current_dir = if uucore::fs::is_absolute_here(root) {
             PathBuf::new()
         } else {
             env::current_dir()?
