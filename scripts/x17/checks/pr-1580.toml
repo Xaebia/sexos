@@ -32,5 +32,6 @@ forbid = ['\[files\.pkg\.denied\]', '\[store\.fatal\]', '(?i)panic']
 [[step]]
 send = "crashes"
 wait = 6
-expect = ['Nothing has crashed\.']
-forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[store\.fatal\]']
+expect = ['Nothing has crashed\.|earlier start']
+# An earlier start's record is fine; one from this start is a crash since boot.
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[store\.fatal\]', 'this start, \d+ s in']
