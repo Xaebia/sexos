@@ -11,9 +11,14 @@ send = "run burlesque --pptx-selftest"
 wait = 8
 forbid = ['(?i)panic', 'fault']
 
+# The selftest line goes to the hardware boot log, so read it back with Spindle's `hw`.
 [[step]]
-grep = '\[burlesque\.pptx\.selftest\] ok=1 slides=2 text=1 shapes=1 lines=1 tables=1 pictures=1 notes=2 moved_px=[01] '
-within = 30
+sleep = 5
+
+[[step]]
+send = "hw burlesque.pptx"
+wait = 6
+expect = ['\[burlesque\.pptx\.selftest\] ok=1 slides=2 text=1 shapes=1 lines=1 tables=1 pictures=1 notes=2 moved_px=[01] ']
 
 [[step]]
 shot = "pr-1597-burlesque.png"
