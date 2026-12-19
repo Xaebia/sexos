@@ -42,12 +42,20 @@ static mut FRAME: Frame = Frame { fb: core::ptr::null_mut(), w: 0, h: 0, runs: D
 
 /// Counters for `[display.organza]`: frames done by the GPU and by the CPU,
 /// runs recorded, runs refused (copied at once), runs handed back to decor.
-static mut STATS: [u64; 5] = [0; 5];
+static mut STATS: [u64; 8] = [0; 8];
 const S_GPU: usize = 0;
 const S_CPU: usize = 1;
 const S_RUNS: usize = 2;
 const S_REFUSED: usize = 3;
 const S_TAKEN: usize = 4;
+/// Frames whose span was unknown, frames with more pieces than a scene holds,
+/// and raster frames with no program content at all.
+const S_NOSPAN: usize = 5;
+const S_MANY: usize = 6;
+const S_EMPTY: usize = 7;
+static mut LOGGED_TICK: u64 = 0;
+/// How often the summary line is written while Display draws.
+const LOG_EVERY_MS: u64 = 60_000;
 static mut LOGGED_AT: u64 = 0;
 
 fn frame() -> &'static mut Frame { unsafe { &mut *core::ptr::addr_of_mut!(FRAME) } }
@@ -118,7 +126,8 @@ pub fn finish(span: Option<u8>) {
         let mut pieces = [Piece::EMPTY; organza::wire::MAX_ITEMS];
         let gpu = match (span, f.runs.pieces(&mut pieces)) {
             (Some(span), Some(n)) => link::submit(span, f.w, f.h, &f.sources[..f.nsrc], &pieces[..n]),
-            _ => false,
+            (None, _) => { stat(S_NOSPAN, 1); false }
+            (_, None) => { stat(S_MANY, 1); false }
         };
         if gpu && !check(f) { link::disable("check"); }
         if gpu && link::enabled() {
@@ -127,13 +136,16 @@ pub fn finish(span: Option<u8>) {
             for r in f.runs.runs() { cpu_copy(f.fb, f.w, &f.sources, r); }
             stat(S_CPU, 1);
         }
+    } else {
+        stat(S_EMPTY, 1);
     }
     f.runs.clear();
     f.fb = core::ptr::null_mut();
     let s = unsafe { *core::ptr::addr_of!(STATS) };
     let frames = s[S_GPU] + s[S_CPU];
-    if frames % 600 == 1 && frames != unsafe { LOGGED_AT } {
-        unsafe { LOGGED_AT = frames; }
+    let now = sex_pdx::get_ticks();
+    if (frames == 1 && unsafe { LOGGED_AT } == 0) || now.saturating_sub(unsafe { LOGGED_TICK }) >= LOG_EVERY_MS {
+        unsafe { LOGGED_AT = frames.max(1); LOGGED_TICK = now; }
         log();
     }
 }
@@ -142,8 +154,8 @@ pub fn finish(span: Option<u8>) {
 pub fn log() {
     if !ON { return; }
     let s = unsafe { *core::ptr::addr_of!(STATS) };
-    sex_pdx::serial_record!("[display.organza] gpu={} cpu={} runs={} refused={} taken={} link={}",
-        s[S_GPU], s[S_CPU], s[S_RUNS], s[S_REFUSED], s[S_TAKEN], link::ready() as u8);
+    sex_pdx::serial_record!("[display.organza] gpu={} cpu={} runs={} refused={} taken={} empty={} nospan={} many={} link={} enabled={}",
+        s[S_GPU], s[S_CPU], s[S_RUNS], s[S_REFUSED], s[S_TAKEN], s[S_EMPTY], s[S_NOSPAN], s[S_MANY], link::ready() as u8, link::enabled() as u8);
 }
 
 /// GPU frames compared word by word with the CPU copy before the link is trusted.
