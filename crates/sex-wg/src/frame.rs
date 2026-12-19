@@ -157,7 +157,8 @@ impl Shim {
         let dport = l4_port(ip, h, 2);
         let dns = self.settings.dns.filter(|_| dst == self.settings.lan_dns && (proto == 17 || proto == 6) && dport == Some(53));
         if dns.is_none() && self.on_link(dst) { return Egress::Pass; }
-        if ip[12..16] != self.settings.lan { return Egress::Pass; }
+        // Off-link from an address that isn't ours: never around the tunnel (no leak).
+        if ip[12..16] != self.settings.lan { self.stats.dropped += 1; return Egress::Dropped; }
         let total = (u16::from_be_bytes([ip[2], ip[3]]) as usize).min(ip.len());
         if total > self.settings.mtu as usize { self.stats.dropped += 1; return Egress::Dropped; }
         self.header = Some(frame[..ETH].try_into().unwrap());
@@ -584,5 +585,19 @@ mod tests {
         let other = packet(17, [8, 8, 8, 8], [192, 168, 1, 20], 51820, 40001, b"zz", None);
         assert_eq!(shim.ingress(0, 0, &frame(ME, GW, 0x0800, &other), &mut r), Ingress::Pass);
         assert_eq!(max_inner(), 1440);
+    }
+
+    #[test]
+    fn a_new_dhcp_address_is_the_one_tunnelled() {
+        let (mut shim, _) = pair();
+        let mut r = rng(4);
+        let from_lease = packet(6, [172, 20, 10, 5], [93, 184, 215, 14], 50000, 80, &[], Some(1460));
+        // Before the lease is known the frame is not from our address: dropped, not leaked.
+        assert_eq!(shim.egress(0, 0, &frame(GW, ME, 0x0800, &from_lease), &mut r), Egress::Dropped);
+        shim.set_lan([172, 20, 10, 5], 28, [172, 20, 10, 1]);
+        assert_eq!(shim.egress(1, 1_700_000_000_000, &frame(GW, ME, 0x0800, &from_lease), &mut r), Egress::Held);
+        assert_eq!(shim.stats().handshakes, 1);
+        let init = shim.take_out().unwrap();
+        assert_eq!(&init[ETH + 12..ETH + 16], &[172, 20, 10, 5]);
     }
 }

@@ -18,9 +18,13 @@ impl Draft {
     }
 }
 
-pub struct Vpn { draft: Draft, shim: Option<Shim>, link: bool, last_handshake: Option<u64>, logged: Stats, log_at: u64 }
+/// The stack's own IPv4 address, prefix and resolver once DHCP gave them (the open side
+/// replaces the BOOT address with the lease's).
+type Lan = ([u8; 4], u8, [u8; 4]);
 
-static mut VPN: Vpn = Vpn { draft: Draft::EMPTY, shim: None, link: false, last_handshake: None, logged: Stats { sent: 0, received: 0, sent_bytes: 0, received_bytes: 0, handshakes: 0, dropped: 0, refused: 0, dns_redirected: 0, mss_clamped: 0 }, log_at: 0 };
+pub struct Vpn { draft: Draft, shim: Option<Shim>, link: bool, lease: Option<Lan>, last_handshake: Option<u64>, logged: Stats, log_at: u64 }
+
+static mut VPN: Vpn = Vpn { draft: Draft::EMPTY, shim: None, link: false, lease: None, last_handshake: None, logged: Stats { sent: 0, received: 0, sent_bytes: 0, received_bytes: 0, handshakes: 0, dropped: 0, refused: 0, dns_redirected: 0, mss_clamped: 0 }, log_at: 0 };
 
 /// The one VPN state (sexnet runs one thread).
 pub fn get() -> &'static mut Vpn {
@@ -125,8 +129,9 @@ impl Vpn {
         tunnel.set_persistent_keepalive((keepalive != 0).then_some(keepalive));
         let mut port = [0u8; 2];
         fresh(&mut port);
+        let (local, prefix, dns) = self.lease.unwrap_or((lan.local, lan.prefix, lan.dns));
         let settings = Settings {
-            lan: lan.local, lan_prefix: lan.prefix, lan_dns: lan.dns, address: d.address, dns: d.dns,
+            lan: local, lan_prefix: prefix, lan_dns: dns, address: d.address, dns: d.dns,
             endpoint: d.endpoint, endpoint_port: d.port, listen_port: 49152 + (u16::from_le_bytes(port) & 0x3fff),
             mtu: ((a >> 16) & 0xffff) as u16,
         };
@@ -137,6 +142,17 @@ impl Vpn {
             s.dns.is_some() as u8, s.lan[0], s.lan[1], s.lan[2], s.lan[3], s.lan_prefix, s.mtu, keepalive, psk.is_some() as u8, s.listen_port);
         self.shim = Some(shim);
         self.state().word()
+    }
+
+    /// The stack's DHCP lease (`Engine::open_lease`): the tunnel takes frames from the
+    /// address the stack really sends from, and DNS to the resolver it really asks.
+    pub fn set_lease(&mut self, lease: Option<sex_net::Lease>) {
+        let lan = lease.map(|l| (l.address, l.prefix, l.dns.unwrap_or(l.gateway.unwrap_or(l.address))));
+        if lan == self.lease || lan.is_none() { return; }
+        self.lease = lan;
+        let Some((local, prefix, dns)) = lan else { return };
+        if let Some(s) = self.shim.as_mut() { s.set_lan(local, prefix, dns); }
+        sex_pdx::serial_record!("[vpn.lan] address={}.{}.{}.{}/{} dns={}.{}.{}.{} tunnel={}", local[0], local[1], local[2], local[3], prefix, dns[0], dns[1], dns[2], dns[3], self.shim.is_some() as u8);
     }
 
     /// The link that carries the stack came or went.

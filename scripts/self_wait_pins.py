@@ -21,6 +21,8 @@ which computes the fingerprint and inserts the line. `python3 scripts/self_wait_
 check` lists every stale source with the exact command to re-pin it.
 """
 PINS = (
+    ('timed', 'servers/sexnet/src/main.rs', '98c84e8923571735cf1807fce8fa38cdf9a6bb027ecfb76047ff0c5180c13134'),  # vpn set_lease each turn beside set_link; no wait added or changed, 2026-12-19, 2026-12-19
+
     ('timed', 'apps/spindle/src/main.rs', 'afe49563ec158780be86f0fb267a7918d9591cc0fc322f65f0a2e15b055fb272'),  # vpn command: step/next_wait_ms/receive beside wifi's, same 500 ms resend clock; no new wait, 2026-12-18, 2026-12-18
 
     ('timed', 'servers/sexnet/src/main.rs', 'cd77798605ff2ed26e09d1b8b81692419822317bc209e0b76d4358a83a0df423'),  # WireGuard shim (vpn.rs) on the frame pump: tunnel datagrams go first, frames pass through vpn egress/ingress, vpn tick each turn; no wait added or changed, 2026-12-18, 2026-12-18
