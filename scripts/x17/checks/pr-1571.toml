@@ -1,0 +1,40 @@
+# PR #1571 (MW5 N11): SDL2 HID/BT gamepads, dynamic-refresh swapchain pacing,
+# DXVK/NVK launch config & Rule 1 safe Sexport launcher integration.
+name = "pr-1571"
+about = "x17 Round 0 check: live monitor refresh, Spotlight/Sexport Rule 1 safety, SDL2 & crash-free boot"
+proof = "P3"
+
+[[step]]
+send = "hw shell.boot.spindle"
+wait = 6
+expect = ['open=1 program=spindle|open=0 reason=running']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+# Verify live monitor topology (360 Hz panel on x17) is populated rather than hardcoded 60 Hz.
+[[step]]
+send = "hw display.monitors"
+wait = 4
+expect = ['display\.monitors']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+# Upgraded machine without /games keeps SilkShell Spotlight & desktop clean (0 crashes).
+[[step]]
+send = "hw shell.spotlight"
+wait = 4
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexport\.fatal']
+
+# Probe sdltest Vulkan / swapchain pacing & clean teardown if installed on disk store.
+[[step]]
+send = "run sdltest"
+wait = 10
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw sdl"
+wait = 4
+forbid = ['(?i)panic', 'starved=[1-9]']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

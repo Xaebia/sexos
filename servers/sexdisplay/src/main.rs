@@ -317,6 +317,19 @@ mod screen_share;
 static mut SCREEN_SHARE:screen_share::Server=screen_share::Server::new();
 mod vk_swapchain;
 static mut VK_SWAPCHAINS: vk_swapchain::SwapchainRegistry = vk_swapchain::SwapchainRegistry::new();
+
+unsafe fn active_max_refresh_hz() -> u16 {
+    let active_mhz = (*core::ptr::addr_of!(INTEL))
+        .as_ref()
+        .map(|g| g.active_refresh_mhz())
+        .or_else(|| (*core::ptr::addr_of!(AMD)).as_ref().map(|g| g.active_refresh_mhz()));
+    let topo_hz = (*core::ptr::addr_of!(TOPOLOGY))
+        .iter()
+        .find(|m| m.primary)
+        .or_else(|| (*core::ptr::addr_of!(TOPOLOGY)).iter().next())
+        .map(|m| m.refresh as u16);
+    vk_swapchain::resolve_max_refresh_hz(active_mhz, topo_hz)
+}
 fn draw_screen_share(fb:*mut u32,w:usize,h:usize,total:usize,scene:&scene::SceneSnapshot){unsafe{(*core::ptr::addr_of!(SCREEN_SHARE)).draw(fb,w,h,total,scene);}}
 fn screen_share_published(w:usize,h:usize,front:&[u32],scene:&scene::SceneSnapshot){unsafe{(*core::ptr::addr_of_mut!(SCREEN_SHARE)).published(w,h,front,scene,sex_pdx::get_ticks());}}
 mod paint_batch;
@@ -7120,43 +7133,55 @@ pub extern "C" fn _start() -> ! {
                 }
                 sex_pdx::gpu_direct::OP_SWAPCHAIN_QUERY_CAPS => {
                     let (fw, fh) = unsafe { (FB_W as u16, FB_H as u16) };
+                    let hz = unsafe { active_max_refresh_hz() };
                     let sid = vk_swapchain::decode_query_surface_id(msg.arg0);
                     let reply = unsafe {
                         (*core::ptr::addr_of!(VK_SWAPCHAINS)).handle_query_caps_for_bounds(
                             sid,
                             fw,
                             fh,
-                            vk_swapchain::DEFAULT_MAX_REFRESH_HZ,
+                            hz,
                         )
                     };
                     let _ = sex_pdx::pdx_reply(msg.caller_pd, reply);
                 }
                 sex_pdx::gpu_direct::OP_SWAPCHAIN_REGISTER_IMAGE => {
                     let (fw, fh) = unsafe { (FB_W as u16, FB_H as u16) };
+                    let hz = unsafe { active_max_refresh_hz() };
                     let status = unsafe {
-                        (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).handle_register_image(
+                        (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).handle_register_image_with_refresh(
                             msg.caller_pd,
                             [msg.arg0, msg.arg1, msg.arg2],
                             fw,
                             fh,
+                            hz,
                         )
                     };
                     let _ = sex_pdx::pdx_reply(msg.caller_pd, status);
                 }
                 sex_pdx::gpu_direct::OP_SWAPCHAIN_PRESENT => {
                     let (fw, fh) = unsafe { (FB_W as u16, FB_H as u16) };
+                    let hz = unsafe { active_max_refresh_hz() };
                     let outcome = unsafe {
-                        (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).handle_present(
+                        (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).handle_present_with_refresh(
                             msg.caller_pd,
                             [msg.arg0, msg.arg1, msg.arg2],
                             fw,
                             fh,
+                            hz,
                         )
                     };
                     if outcome.needs_repaint {
                         needs_surface_redraw = true;
                     }
                     let _ = sex_pdx::pdx_reply(msg.caller_pd, outcome.status);
+                }
+                sex_pdx::gpu_direct::OP_SWAPCHAIN_DESTROY => {
+                    let sid = vk_swapchain::decode_query_surface_id(msg.arg0);
+                    let status = unsafe {
+                        (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).handle_destroy(msg.caller_pd, sid)
+                    };
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, status);
                 }
                 sex_pdx::display_monitors::OP_MONITOR_ARRANGE => {
                     let allowed = sex_pdx::display_monitors::monitor_arrange_caller_allowed(
