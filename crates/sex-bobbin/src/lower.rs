@@ -17,8 +17,8 @@ use alloc::vec::Vec;
 
 use crate::abi;
 use crate::sched;
-use crate::sm86::{self, Cmp, Ctl, Instr, Mem, Mufu, OpR, SrcR};
-use crate::spirv::{builtin, deco, op, storage, Error, Module, EXEC_MODEL_GL_COMPUTE, EXEC_MODE_LOCAL_SIZE, GLSL_COS, GLSL_EXP, GLSL_FMA, GLSL_FMAX, GLSL_INVERSE_SQRT, GLSL_SIN, GLSL_UNPACK_HALF_2X16};
+use crate::sm86::{self, H2, AtomOp, Cmp, Ctl, Instr, Mem, Mufu, OpR, Round, SrcR};
+use crate::spirv::{builtin, deco, glsl, op, storage, Error, Module, EXEC_MODEL_GL_COMPUTE, EXEC_MODE_LOCAL_SIZE, GLSL_COS, GLSL_EXP, GLSL_FMA, GLSL_FMAX, GLSL_INVERSE_SQRT, GLSL_SIN, GLSL_UNPACK_HALF_2X16};
 
 /// A virtual register: a value and which 32-bit word of it.
 pub type VReg = (u32, u8);
@@ -43,7 +43,9 @@ enum Val {
     K(u32),
     /// A word of the root constant buffer (c[0x0][off]).
     Cb(u16),
-    P(u8),
+    /// A condition: virtual predicate and whether it is negated. `P(VPT, false)` is
+    /// `true`, `P(VPT, true)` is `false`.
+    P(u8, bool),
     /// A storage-buffer element: binding, element index, element size, byte offset.
     BufPtr { binding: u32, index: Opnd, stride: u32, offset: u32 },
     PushPtr { offset: u32 },
@@ -57,6 +59,9 @@ enum Val {
     SharedPtr { base: u32, index: Opnd },
     /// A vector of up to four 32-bit values.
     Vec { n: u8, r: [VReg; 4] },
+    /// A place in a function-local array in local memory: its type, a byte offset, and
+    /// a dynamic byte offset (VRZ for none). Every element takes 4 bytes per component.
+    LocalPtr { ty: u32, off: u32, dynamic: VReg },
 }
 
 const ALL: u32 = u32::MAX;
@@ -98,6 +103,23 @@ pub struct Kernel {
     /// Shared memory per workgroup, and named barriers used (0 or 1).
     pub shared_bytes: u32,
     pub barriers: u32,
+    /// Local memory per thread in bytes (register spills); the QMD's
+    /// SHADER_LOCAL_MEMORY_LOW_SIZE. 0 when every value fits in registers.
+    pub local_bytes: u32,
+}
+
+/// Compiler limits, for tests that want spills without a 254-register kernel.
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    /// The kernel's register count, as ptxas -maxrregcount: R0..R(max-3) hold values (the
+    /// count names two past the last one used); 16 to 255.
+    pub max_regs: u32,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options { max_regs: 255 }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -142,6 +164,8 @@ struct Lower {
     /// Workgroup (shared) arrays: id -> byte offset; and the bytes used.
     shared: BTreeMap<u32, u32>,
     shared_bytes: u32,
+    /// Local memory per thread taken by function-local arrays (spills go above).
+    local_arr_bytes: u32,
     barriers: u32,
     array_len: BTreeMap<u32, u32>,
     /// Code position of each label, and the loops as (first, last) code positions.
@@ -164,6 +188,15 @@ struct Lower {
     /// 64-bit element addresses already made in this block, by (binding, index,
     /// stride, predicate).
     addr_cache: BTreeMap<(u32, VReg, u32, Option<(u8, bool)>), u32>,
+    /// Boolean constants, and each OpPhi's value (made by the first edge into its block).
+    bconsts: BTreeMap<u32, bool>,
+    phi_vals: BTreeMap<u32, Val>,
+    /// Vector constants: their component ids.
+    cconsts: BTreeMap<u32, Vec<u32>>,
+    /// Each vector type's component type.
+    elem_ty: BTreeMap<u32, u32>,
+    /// Result type of each id (from instructions whose first operand is a type).
+    id_ty: BTreeMap<u32, u32>,
 }
 
 impl Lower {
@@ -186,6 +219,9 @@ impl Lower {
     fn get(&self, id: u32) -> Result<Val, Error> {
         if let Some(k) = self.consts.get(&id) {
             return Ok(Val::K(*k));
+        }
+        if let Some(b) = self.bconsts.get(&id) {
+            return Ok(Val::P(VPT, !b));
         }
         self.vals.get(&id).copied().ok_or(Error::BadId(id))
     }
@@ -229,6 +265,104 @@ impl Lower {
     }
     fn is_float(&self, ty: u32) -> bool {
         matches!(self.tys.get(&ty), Some(Ty::Float { .. }))
+    }
+    fn is_f16(&self, ty: u32) -> bool {
+        matches!(self.tys.get(&ty), Some(Ty::Float { width: 16 }))
+    }
+    /// A 32-bit scalar, or a 16-bit float (kept in a register's low half; buffers of
+    /// them are read and written with LDG/STG.U16).
+    fn scalar32_or_f16(&self, ty: u32) -> Result<(), Error> {
+        if self.is_f16(ty) || self.narrow(ty).is_some() {
+            return Ok(());
+        }
+        self.scalar32(ty)
+    }
+    /// An 8- or 16-bit integer type: (bits, signed). Such values live in a 32-bit
+    /// register zero-extended (unsigned) or sign-extended (signed), as SPIR-V spells
+    /// their constants.
+    /// Bytes a value of this type takes in local memory: 4 per scalar component.
+    fn local_size_of(&self, ty: u32) -> Result<u32, Error> {
+        match self.tys.get(&ty) {
+            Some(Ty::Int { .. } | Ty::Float { .. } | Ty::Bool) => Ok(4),
+            Some(Ty::Vector { n }) => Ok(4 * n),
+            Some(Ty::Array { elem }) => {
+                let len = *self.array_len.get(&ty).ok_or(Error::Shape("local array length"))?;
+                len.checked_mul(self.local_size_of(*elem)?).ok_or(Error::Shape("local array size"))
+            }
+            _ => Err(Error::Shape("local variable of this type")),
+        }
+    }
+    /// A constant composite's scalar words, nested composites flattened.
+    fn flatten_const(&self, comps: &[u32], out: &mut Vec<u32>) -> Result<(), Error> {
+        for c in comps {
+            if let Some(k) = self.consts.get(c) {
+                out.push(*k);
+            } else if let Some(inner) = self.cconsts.get(c) {
+                self.flatten_const(inner, out)?;
+            } else {
+                return Err(Error::Shape("constant initializer"));
+            }
+        }
+        Ok(())
+    }
+    fn type_of(&self, id: u32) -> Result<u32, Error> {
+        self.id_ty.get(&id).copied().ok_or(Error::Shape("operand type"))
+    }
+    fn narrow(&self, ty: u32) -> Option<(u32, bool)> {
+        let ty = match self.tys.get(&ty) {
+            Some(Ty::Vector { .. }) => *self.elem_ty.get(&ty)?,
+            _ => ty,
+        };
+        match self.tys.get(&ty) {
+            Some(Ty::Int { width, signed }) if *width == 8 || *width == 16 => Some((*width, *signed)),
+            _ => None,
+        }
+    }
+    /// `x` cut to its low `bits` and zero- or sign-extended back to 32.
+    fn extend(&mut self, x: Val, bits: u32, signed: bool) -> Result<Val, Error> {
+        if let Val::Vec { n, r } = x {
+            let mut out = [VRZ; 4];
+            for k in 0..n as usize {
+                let e = self.extend(Val::R(r[k]), bits, signed)?;
+                out[k] = self.reg(e)?;
+            }
+            return Ok(Val::Vec { n, r: out });
+        }
+        if let Val::K(k) = x {
+            let sh = 32 - bits;
+            return Ok(Val::K(if signed { ((k << sh) as i32 >> sh) as u32 } else { k & ((1u32 << bits) - 1) }));
+        }
+        let a = self.reg(x)?;
+        let d = (self.val(1), 0);
+        if signed {
+            let t = (self.val(1), 0);
+            self.emit(OpR::Shf { d: t, a, s: SrcR::Imm(32 - bits), right: false, signed: false });
+            self.emit(OpR::Shf { d, a: t, s: SrcR::Imm(32 - bits), right: true, signed: true });
+        } else {
+            self.emit(OpR::Lop3 { d, a, b: SrcR::Imm((1u32 << bits) - 1), c: VRZ, lut: 0xc0 });
+        }
+        Ok(Val::R(d))
+    }
+    /// `d = op(a, b(, c))` on halves in the low 16 bits (HADD2/HMUL2/HFMA2 with every
+    /// source's low half broadcast, as ptxas does for scalar `.f16`).
+    fn half_op(&mut self, op: H2, a: Val, b: Val, c: Option<Val>) -> Result<Val, Error> {
+        let (a, b) = (self.reg(a)?, self.reg(b)?);
+        let c = match c {
+            Some(c) => self.reg(c)?,
+            None => a,
+        };
+        let d = (self.val(1), 0);
+        self.emit(OpR::Hop2 { d, a, b, c, op, sw: [sm86::H0_H0; 3] });
+        Ok(Val::R(d))
+    }
+    fn half_neg(&mut self, x: Val) -> Result<Val, Error> {
+        if let Val::K(k) = x {
+            return Ok(Val::K(k ^ 0x8000));
+        }
+        let r = self.reg(x)?;
+        let d = (self.val(1), 0);
+        self.emit(OpR::Lop3 { d, a: r, b: SrcR::Imm(0x8000), c: VRZ, lut: 0x3c });
+        Ok(Val::R(d))
     }
     fn is_signed(&self, ty: u32) -> bool {
         matches!(self.tys.get(&ty), Some(Ty::Int { signed: true, .. }))
@@ -420,7 +554,144 @@ impl Lower {
         self.known.clear();
         self.addr_cache.clear();
     }
+
+    /// A SPIR-V boolean as a condition.
+    fn cond(&self, id: u32) -> Result<Cond, Error> {
+        match self.get(id)? {
+            Val::P(p, n) => Ok((p, n)),
+            _ => Err(Error::Shape("condition")),
+        }
+    }
+
+    /// `f(a, b, c)` over three conditions as one PLOP3, folded when all are constant.
+    /// Unpredicated: the result is a new condition, so lanes outside an `if` may hold
+    /// anything (no reader there looks at it).
+    fn plop(&mut self, a: Cond, b: Cond, c: Cond, f: impl Fn(bool, bool, bool) -> bool) -> Result<Cond, Error> {
+        let k = |x: Cond| (x.0 == VPT).then_some(!x.1);
+        if let (Some(x), Some(y), Some(z)) = (k(a), k(b), k(c)) {
+            return Ok((VPT, !f(x, y, z)));
+        }
+        let mut lut = 0u8;
+        for i in 0..8 {
+            if f(i >> 2 & 1 == 1, i >> 1 & 1 == 1, i & 1 == 1) {
+                lut |= 1 << i;
+            }
+        }
+        let p = self.new_pred()?;
+        self.emit_unpredicated(OpR::Plop3 { p, a, b, c, lut });
+        Ok((p, false))
+    }
+
+    /// `x && y`, where `x` is the current `if` (none: always).
+    fn and(&mut self, x: Option<Cond>, y: Cond) -> Result<Cond, Error> {
+        match x {
+            None => Ok(y),
+            Some(x) if y == TRUE => Ok(x),
+            Some(x) => self.plop(x, y, TRUE, |a, b, _| a && b),
+        }
+    }
+
+    /// Under a given condition, whatever the current `if`.
+    fn emit_if(&mut self, c: Option<Cond>, op: OpR<VReg>) {
+        self.code.push(VInstr { pred: c, op, target: None });
+    }
+
+    /// One component of a value: vector components, or the scalar itself.
+    fn comp(v: Val, k: usize) -> Val {
+        match v {
+            Val::Vec { r, .. } if r[k] == VRZ => Val::K(0),
+            Val::Vec { r, .. } => Val::R(r[k]),
+            other => other,
+        }
+    }
+
+    /// Applies `f` to each component when either operand is a vector.
+    fn lanes(&mut self, x: Val, y: Val, mut f: impl FnMut(&mut Lower, Val, Val) -> Result<Val, Error>) -> Result<Val, Error> {
+        let n = match (x, y) {
+            (Val::Vec { n, .. }, _) | (_, Val::Vec { n, .. }) => n,
+            _ => return f(self, x, y),
+        };
+        let mut r = [VRZ; 4];
+        for k in 0..n as usize {
+            let v = f(self, Self::comp(x, k), Self::comp(y, k))?;
+            r[k] = self.reg(v)?;
+        }
+        Ok(Val::Vec { n, r })
+    }
+
+    /// The register(s) or condition an OpPhi's result lives in, made on first use.
+    fn phi_val(&mut self, id: u32, ty: u32) -> Result<Val, Error> {
+        if let Some(v) = self.phi_vals.get(&id) {
+            return Ok(*v);
+        }
+        let v = match self.tys.get(&ty).cloned() {
+            Some(Ty::Bool) => Val::P(self.new_pred()?, false),
+            Some(Ty::Vector { n }) if (1..=4).contains(&n) => {
+                let mut r = [VRZ; 4];
+                for x in r.iter_mut().take(n as usize) {
+                    *x = (self.val(1), 0);
+                }
+                Val::Vec { n: n as u8, r }
+            }
+            Some(Ty::Int { width: 8 | 16 | 32, .. } | Ty::Float { width: 16 | 32 }) => Val::R((self.val(1), 0)),
+            _ => return Err(Error::Shape("OpPhi of this type")),
+        };
+        self.phi_vals.insert(id, v);
+        Ok(v)
+    }
+
+    /// Control leaving block `from` for block `to` (lanes where `c` holds): the phis of
+    /// `to` take their values from `from`, as a parallel copy (all read, then all written).
+    fn edge(&mut self, phis: &Phis, from: u32, to: u32, c: Option<Cond>) -> Result<(), Error> {
+        let Some(list) = phis.get(&to) else { return Ok(()) };
+        let mut tmps = Vec::with_capacity(list.len());
+        for (res, ty, inc) in list {
+            let Some(&(v, _)) = inc.iter().find(|x| x.1 == from) else {
+                return Err(Error::Shape("OpPhi without this predecessor"));
+            };
+            let t = match self.get(v)? {
+                Val::P(p, n) => {
+                    let c = self.plop((p, n), TRUE, TRUE, |a, _, _| a)?;
+                    Val::P(c.0, c.1)
+                }
+                Val::Vec { n, r } => {
+                    let mut o = [VRZ; 4];
+                    for k in 0..n as usize {
+                        o[k] = (self.val(1), 0);
+                        self.emit_unpredicated(OpR::Mov { d: o[k], s: SrcR::Reg(r[k]) });
+                    }
+                    Val::Vec { n, r: o }
+                }
+                other => {
+                    let s = self.src(other)?;
+                    let d = (self.val(1), 0);
+                    self.emit_unpredicated(OpR::Mov { d, s });
+                    Val::R(d)
+                }
+            };
+            tmps.push((*res, *ty, t));
+        }
+        for (res, ty, t) in tmps {
+            match (self.phi_val(res, ty)?, t) {
+                (Val::P(p, _), Val::P(a, n)) => self.emit_if(c, OpR::Plop3 { p, a: (a, n), b: TRUE, c: TRUE, lut: 0xf0 }),
+                (Val::Vec { n, r }, Val::Vec { r: s, .. }) => {
+                    for k in 0..n as usize {
+                        self.emit_if(c, OpR::Mov { d: r[k], s: SrcR::Reg(s[k]) });
+                    }
+                }
+                (Val::R(d), Val::R(s)) => self.emit_if(c, OpR::Mov { d, s: SrcR::Reg(s) }),
+                _ => return Err(Error::Shape("OpPhi operand types")),
+            }
+        }
+        Ok(())
+    }
 }
+
+/// A condition: virtual predicate, negated.
+type Cond = (u8, bool);
+const TRUE: Cond = (VPT, false);
+/// Each block's OpPhis: (result id, type, [(value, predecessor block)]).
+type Phis = BTreeMap<u32, Vec<(u32, u32, Vec<(u32, u32)>)>>;
 
 /// Integer ops on two constants, as the shader would compute them.
 fn fold_int(opc: u16, x: u32, y: u32) -> Option<u32> {
@@ -634,7 +905,48 @@ fn compare(l: &mut Lower, opc: u16, x: Val, y: Val) -> Result<Val, Error> {
         op::S_GREATER_THAN_EQUAL => (Cmp::Ge, true, false),
         op::F_ORD_LESS_THAN => (Cmp::Lt, false, true),
         op::F_ORD_GREATER_THAN => (Cmp::Gt, false, true),
+        op::F_ORD_EQUAL => (Cmp::Eq, false, true),
+        op::F_ORD_NOT_EQUAL => (Cmp::Ne, false, true),
+        op::F_ORD_LESS_THAN_EQUAL => (Cmp::Le, false, true),
+        op::F_ORD_GREATER_THAN_EQUAL => (Cmp::Ge, false, true),
+        op::F_UNORD_EQUAL => (Cmp::Equ, false, true),
+        op::F_UNORD_NOT_EQUAL => (Cmp::Neu, false, true),
+        op::F_UNORD_LESS_THAN => (Cmp::Ltu, false, true),
+        op::F_UNORD_LESS_THAN_EQUAL => (Cmp::Leu, false, true),
+        op::F_UNORD_GREATER_THAN => (Cmp::Gtu, false, true),
+        op::F_UNORD_GREATER_THAN_EQUAL => (Cmp::Geu, false, true),
         _ => return Err(Error::Unsupported(opc)),
+    };
+    // Integers compared as constants fold (the shader's own arithmetic, done here).
+    if let (false, Val::K(a), Val::K(b)) = (float, x, y) {
+        let o = if signed { (a as i32).cmp(&(b as i32)) } else { a.cmp(&b) };
+        use core::cmp::Ordering::*;
+        let v = match cmp {
+            Cmp::Lt => o == Less,
+            Cmp::Le => o != Greater,
+            Cmp::Gt => o == Greater,
+            Cmp::Ge => o != Less,
+            Cmp::Eq => o == Equal,
+            _ => o != Equal,
+        };
+        return Ok(Val::P(VPT, !v));
+    }
+    // A constant first operand: swap, mirroring the comparison.
+    let (x, y, cmp) = if matches!(x, Val::K(_) | Val::Cb(_)) && matches!(y, Val::R(_)) {
+        let m = match cmp {
+            Cmp::Lt => Cmp::Gt,
+            Cmp::Gt => Cmp::Lt,
+            Cmp::Le => Cmp::Ge,
+            Cmp::Ge => Cmp::Le,
+            Cmp::Ltu => Cmp::Gtu,
+            Cmp::Gtu => Cmp::Ltu,
+            Cmp::Leu => Cmp::Geu,
+            Cmp::Geu => Cmp::Leu,
+            c => c,
+        };
+        (y, x, m)
+    } else {
+        (x, y, cmp)
     };
     let p = l.new_pred()?;
     let a = l.reg(x)?;
@@ -644,10 +956,17 @@ fn compare(l: &mut Lower, opc: u16, x: Val, y: Val) -> Result<Val, Error> {
     } else {
         l.emit(OpR::Isetp { p, a, b, cmp, signed, acc: VPT });
     }
-    Ok(Val::P(p))
+    Ok(Val::P(p, false))
 }
 
 pub fn compile(words: &[u32]) -> Result<Kernel, Error> {
+    compile_with(words, &Options::default())
+}
+
+/// [`compile`] under explicit limits.
+pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
+    // The count names two registers past the last one used (see `allocate`).
+    let limit = opts.max_regs.clamp(16, 255) as usize - 2;
     let m = Module::parse(words)?;
     let mut l = Lower {
         tys: BTreeMap::new(),
@@ -667,6 +986,7 @@ pub fn compile(words: &[u32]) -> Result<Kernel, Error> {
         pending_merge: None,
         shared: BTreeMap::new(),
         shared_bytes: 0,
+        local_arr_bytes: 0,
         barriers: 0,
         array_len: BTreeMap::new(),
         label_at: BTreeMap::new(),
@@ -683,6 +1003,11 @@ pub fn compile(words: &[u32]) -> Result<Kernel, Error> {
         precise: BTreeSet::new(),
         sums: BTreeMap::new(),
         addr_cache: BTreeMap::new(),
+        bconsts: BTreeMap::new(),
+        phi_vals: BTreeMap::new(),
+        cconsts: BTreeMap::new(),
+        elem_ty: BTreeMap::new(),
+        id_ty: BTreeMap::new(),
     };
     let mut entry = None;
     let mut in_fn = false;
@@ -693,6 +1018,10 @@ pub fn compile(words: &[u32]) -> Result<Kernel, Error> {
     for i in m.insts() {
         let a = i.args;
         let arg = |n: usize| a.get(n).copied().ok_or(Error::Truncated);
+        let typed = matches!(i.op, op::CONSTANT | op::CONSTANT_TRUE | op::CONSTANT_FALSE | op::CONSTANT_NULL | op::CONSTANT_COMPOSITE | op::VARIABLE | op::UNDEF);
+        if let (true, Some(&t), Some(&id)) = (typed && !in_fn, a.first(), a.get(1)) {
+            l.id_ty.insert(id, t);
+        }
         if in_fn {
             let f = funcs.get_mut(&cur).ok_or(Error::Truncated)?;
             match i.op {
@@ -753,6 +1082,7 @@ pub fn compile(words: &[u32]) -> Result<Kernel, Error> {
             }
             op::TYPE_VECTOR => {
                 l.tys.insert(arg(0)?, Ty::Vector { n: arg(2)? });
+                l.elem_ty.insert(arg(0)?, arg(1)?);
             }
             op::TYPE_ARRAY | op::TYPE_RUNTIME_ARRAY => {
                 l.tys.insert(arg(0)?, Ty::Array { elem: arg(1)? });
@@ -774,7 +1104,19 @@ pub fn compile(words: &[u32]) -> Result<Kernel, Error> {
                 l.consts.insert(arg(1)?, arg(2)?);
             }
             op::CONSTANT_TRUE | op::CONSTANT_FALSE => {
-                return Err(Error::Unsupported(i.op));
+                l.bconsts.insert(arg(1)?, i.op == op::CONSTANT_TRUE);
+            }
+            op::CONSTANT_NULL => match l.tys.get(&arg(0)?) {
+                Some(Ty::Bool) => {
+                    l.bconsts.insert(arg(1)?, false);
+                }
+                Some(Ty::Int { .. } | Ty::Float { .. }) => {
+                    l.consts.insert(arg(1)?, 0);
+                }
+                _ => return Err(Error::Shape("OpConstantNull of this type")),
+            },
+            op::CONSTANT_COMPOSITE => {
+                l.cconsts.insert(arg(1)?, a[2..].to_vec());
             }
             op::VARIABLE => {
                 let ty = arg(0)?;
@@ -840,6 +1182,20 @@ pub fn compile(words: &[u32]) -> Result<Kernel, Error> {
         }
     }
 
+    // Vector constants live in registers, made once up front (dead code drops the unused).
+    let cc: Vec<(u32, Vec<u32>)> = l.cconsts.iter().map(|(k, v)| (*k, v.clone())).collect();
+    for (id, comps) in cc {
+        if comps.is_empty() || comps.len() > 4 || !comps.iter().all(|c| l.consts.contains_key(c)) {
+            continue;
+        }
+        let mut r = [VRZ; 4];
+        for (k, c) in comps.iter().enumerate() {
+            let v = l.consts[c];
+            r[k] = l.reg(Val::K(v))?;
+        }
+        l.vals.insert(id, Val::Vec { n: comps.len() as u8, r });
+    }
+
     // Pass 2: the entry function's body, with calls inlined.
     let (_, body) = funcs.get(&entry.unwrap_or(0)).ok_or(Error::NoComputeEntry)?;
     run_body(&mut l, &funcs, body, false)?;
@@ -869,12 +1225,35 @@ pub fn compile(words: &[u32]) -> Result<Kernel, Error> {
         common_subexpressions(&mut code, l.widths.len(), &label_at, &mut l.precise.clone());
         dead_code(&mut code, l.widths.len(), &label_at);
         reorder_virtual(&mut code, &label_at, arms);
-        let (out, regs) = allocate(&code, &l.widths, &loops)?;
-        tried.push((resident_warps(regs, threads, l.shared_bytes), code, label_at, out, regs));
+        // Too many conditions live at once: the longest-lived waits in a register.
+        let mut widths = l.widths.clone();
+        let mut next_pred = l.next_pred;
+        let mut demoted = 0;
+        // Too many values live at once: the cheapest long-lived one waits in local memory.
+        let (mut slots, mut temps, mut spills) = (0u32, BTreeSet::new(), 0u32);
+        // Spill slots go above the local arrays.
+        let arr_words = l.local_arr_bytes.div_ceil(4);
+        let (out, regs) = loop {
+            match allocate(&code, &widths, &loops, limit) {
+                Err(Error::Shape(TOO_MANY_PREDS)) if demoted < 128 => {
+                    demote_pred(&mut code, &mut widths, &mut label_at, &mut loops, &mut next_pred)?;
+                    demoted += 1;
+                }
+                Err(Error::Shape(OUT_OF_REGS)) if slots < MAX_SPILLS && spills < 4 * MAX_SPILLS => {
+                    spills += 1;
+                    slots += spill_reg(&mut code, &mut widths, &mut label_at, &mut loops, &mut temps, arr_words + slots)?;
+                }
+                r => break r?,
+            }
+        };
+        tried.push((resident_warps(regs, threads, l.shared_bytes), code, label_at, out, regs, slots * 4));
     }
+    // Spilling costs a memory round trip per use: only the variants that spill least.
+    let least = tried.iter().map(|t| t.5).min().unwrap_or(0);
+    tried.retain(|t| t.5 == least);
     let enough = tried.iter().map(|t| t.0).max().unwrap_or(0).min(MIN_RESIDENT_WARPS);
     let pick = tried.iter().position(|t| t.0 >= enough).unwrap_or(0);
-    let (_, vcode, label_at, mut code, regs) = tried.swap_remove(pick);
+    let (_, vcode, label_at, mut code, regs, local_bytes) = tried.swap_remove(pick);
     l.code = vcode;
     l.label_at = label_at;
     // Drop the copies propagated away and the moves allocation made no-ops, then point
@@ -916,6 +1295,7 @@ pub fn compile(words: &[u32]) -> Result<Kernel, Error> {
         push_bytes: l.push_bytes,
         shared_bytes: l.shared_bytes,
         barriers: l.barriers,
+        local_bytes: if local_bytes > 0 || l.local_arr_bytes > 0 { l.local_arr_bytes.div_ceil(4) * 4 + local_bytes } else { 0 },
     })
 }
 
@@ -938,7 +1318,7 @@ fn vector_loads(l: &mut Lower) {
         let mut renames: Vec<(u32, u32)> = Vec::new();
         for i in start..end {
             match l.code[i].op {
-                OpR::Stg { .. } | OpR::Sts { .. } | OpR::BarSync => groups.clear(),
+                OpR::Stg { .. } | OpR::Sts { .. } | OpR::BarSync | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Red { .. } | OpR::Atoms { .. } | OpR::AtomsCas { .. } => groups.clear(),
                 OpR::Ldg { d, addr, off, mem: Mem::B32 }
                     if aligned(addr) && d.1 == 0 && defs[d.0 as usize] == 1 && !wide[d.0 as usize] =>
                 {
@@ -1057,7 +1437,7 @@ fn plan_unroll(l: &Lower, body: &[(u16, Vec<u32>)], headers: &BTreeMap<u32, u32>
     if count(op::LOOP_MERGE) != 1 || count(op::BRANCH_CONDITIONAL) != 1 {
         return None;
     }
-    let refused = [op::SELECTION_MERGE, op::RETURN, op::RETURN_VALUE, op::FUNCTION_CALL, op::CONTROL_BARRIER];
+    let refused = [op::SELECTION_MERGE, op::RETURN, op::RETURN_VALUE, op::FUNCTION_CALL, op::CONTROL_BARRIER, op::PHI];
     if range.iter().any(|(o, _)| refused.contains(o)) {
         return None;
     }
@@ -1165,16 +1545,27 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
     // headers get their BSSY before the header's code.
     let order: Vec<u32> = body.iter().filter(|(o, _)| *o == op::LABEL).filter_map(|(_, a)| a.first().copied()).collect();
     let mut headers: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut continues: BTreeSet<u32> = BTreeSet::new();
+    let mut phis: Phis = BTreeMap::new();
     let mut cur_label = 0u32;
     for (o, a) in body {
         match *o {
             op::LABEL => cur_label = a.first().copied().unwrap_or(0),
             op::LOOP_MERGE => {
                 headers.insert(cur_label, a.first().copied().ok_or(Error::Truncated)?);
+                continues.insert(a.get(1).copied().ok_or(Error::Truncated)?);
+            }
+            op::PHI => {
+                let (ty, id) = (a.first().copied().ok_or(Error::Truncated)?, a.get(1).copied().ok_or(Error::Truncated)?);
+                let inc: Vec<(u32, u32)> = a[2..].chunks_exact(2).map(|c| (c[0], c[1])).collect();
+                phis.entry(cur_label).or_default().push((id, ty, inc));
             }
             _ => {}
         }
     }
+    // Loop merges, continue targets and headers: where a branch out of an `if` may go.
+    let loop_targets: BTreeSet<u32> = headers.values().copied().chain(continues.iter().copied()).chain(headers.keys().copied()).collect();
+    let mut cur_label = 0u32;
     // Labels up to and including each position, and the order the body is lowered
     // in: small loops with a fixed trip count are lowered once per trip.
     let mut label_no = Vec::with_capacity(body.len());
@@ -1201,12 +1592,19 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
     }
     // Open loops: (merge label, convergence barrier, BSSY position).
     let mut open: Vec<(u32, u8, usize)> = Vec::new();
+    // Case labels of the switches lowered so far, with their merges.
+    let mut switch_cases: BTreeMap<u32, u32> = BTreeMap::new();
     let mut block = 0usize;
     let mut first_label = true;
     for &(at, unrolled) in &seq {
         let (opc, a) = &body[at];
         let opc = *opc;
         let arg = |n: usize| a.get(n).copied().ok_or(Error::Truncated);
+        if let (Some(&t), Some(&id)) = (a.first(), a.get(1)) {
+            if l.tys.contains_key(&t) {
+                l.id_ty.insert(id, t);
+            }
+        }
         let next = order.get(block).copied();
         if unrolled {
             // One trip of an unrolled loop: straight-line code, so its labels, loop
@@ -1227,6 +1625,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
             op::LABEL => {
                 let id = arg(0)?;
                 block = label_no[at];
+                cur_label = id;
                 if first_label {
                     // A callee's entry continues the caller's straight-line code.
                     first_label = false;
@@ -1263,47 +1662,116 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
             }
             op::LOOP_MERGE => {}
             op::SELECTION_MERGE => {
-                if l.pred.is_some() {
-                    return Err(Error::Shape("nested if (stage V3)"));
-                }
                 l.pending_merge = Some(arg(0)?);
             }
             op::BRANCH_CONDITIONAL => {
-                let p = match l.get(arg(0)?)? {
-                    Val::P(p) => p,
-                    _ => return Err(Error::Shape("condition")),
-                };
+                let p = l.cond(arg(0)?)?;
+                let not = (p.0, !p.1);
                 let (t, f) = (arg(1)?, arg(2)?);
+                let cur = l.pred;
                 if let Some(merge) = l.pending_merge.take() {
-                    // A selection: both arms run as predicated code.
+                    // A selection: both arms run as predicated code, under the enclosing
+                    // `if`'s condition too when nested.
+                    let (pt, pf) = (l.and(cur, p)?, l.and(cur, not)?);
                     if t != merge {
-                        l.label_pred.insert(t, Some((p, false)));
+                        l.label_pred.insert(t, Some(pt));
                     }
                     if f != merge {
-                        l.label_pred.insert(f, Some((p, true)));
+                        l.label_pred.insert(f, Some(pf));
                     }
-                    l.label_pred.insert(merge, None);
+                    l.label_pred.insert(merge, cur);
+                    l.edge(&phis, cur_label, t, Some(pt))?;
+                    l.edge(&phis, cur_label, f, Some(pf))?;
+                } else if cur.is_none() && Some(t) != next && Some(f) != next {
+                    // Both elsewhere: a branch for each.
+                    l.edge(&phis, cur_label, t, Some(p))?;
+                    l.edge(&phis, cur_label, f, Some(not))?;
+                    l.code.push(VInstr { pred: Some(p), op: OpR::Bra { rel: 0 }, target: Some(t) });
+                    l.code.push(VInstr { pred: None, op: OpR::Bra { rel: 0 }, target: Some(f) });
                 } else {
-                    // A loop's exit test: a real branch.
-                    if l.pred.is_some() {
-                        return Err(Error::Shape("loop test inside an if"));
+                    // A loop's exit test, or a conditional break/continue: the lanes that
+                    // leave take a real branch, the rest fall through into the next block.
+                    let (exit, stay, ce, cs) = if Some(t) == next { (f, t, not, p) } else if Some(f) == next { (t, f, p, not) } else {
+                        return Err(Error::Shape("conditional branch with neither target next, inside an if"));
+                    };
+                    if cur.is_some() && !loop_targets.contains(&exit) {
+                        return Err(Error::Shape("conditional branch out of an if to a block that is not a loop's"));
                     }
-                    if Some(t) == next {
-                        l.code.push(VInstr { pred: Some((p, true)), op: OpR::Bra { rel: 0 }, target: Some(f) });
-                    } else {
-                        l.code.push(VInstr { pred: Some((p, false)), op: OpR::Bra { rel: 0 }, target: Some(t) });
-                        if Some(f) != next {
-                            l.code.push(VInstr { pred: None, op: OpR::Bra { rel: 0 }, target: Some(f) });
-                        }
+                    let (ce, cs) = (l.and(cur, ce)?, l.and(cur, cs)?);
+                    l.edge(&phis, cur_label, exit, Some(ce))?;
+                    l.edge(&phis, cur_label, stay, Some(cs))?;
+                    l.code.push(VInstr { pred: Some(ce), op: OpR::Bra { rel: 0 }, target: Some(exit) });
+                    if cur.is_some() {
+                        l.label_pred.insert(stay, cur);
                     }
                 }
             }
+            op::SWITCH => {
+                // A selection with many arms: each case block runs as predicated code
+                // under `selector == literal` (any of its literals), the default under
+                // none of them. Fallthrough from one case into another is refused.
+                let merge = l.pending_merge.take().ok_or(Error::Shape("OpSwitch without OpSelectionMerge"))?;
+                let cur = l.pred;
+                let sel = l.get(arg(0)?)?;
+                let default = arg(1)?;
+                let pairs: Vec<(u32, u32)> = a[2..].chunks(2).map(|c| (c[0], *c.get(1).unwrap_or(&merge))).collect();
+                let mut targets: Vec<(u32, Cond)> = Vec::new();
+                let mut any = (VPT, true);
+                for &(lit, label) in &pairs {
+                    let hit = match sel {
+                        Val::K(k) => (VPT, k != lit),
+                        v => {
+                            let r = l.reg(v)?;
+                            let p = l.new_pred()?;
+                            l.emit_unpredicated(OpR::Isetp { p, a: r, b: SrcR::Imm(lit), cmp: Cmp::Eq, signed: false, acc: VPT });
+                            (p, false)
+                        }
+                    };
+                    any = l.plop(any, hit, TRUE, |a, b, _| a || b)?;
+                    match targets.iter_mut().find(|t| t.0 == label) {
+                        Some(t) => t.1 = l.plop(t.1, hit, TRUE, |a, b, _| a || b)?,
+                        None => targets.push((label, hit)),
+                    }
+                }
+                let none = (any.0, !any.1);
+                match targets.iter_mut().find(|t| t.0 == default) {
+                    Some(t) => t.1 = l.plop(t.1, none, TRUE, |a, b, _| a || b)?,
+                    None => targets.push((default, none)),
+                }
+                let mut to_merge = (VPT, true);
+                for (label, c) in targets {
+                    let c = l.and(cur, c)?;
+                    if label == merge {
+                        to_merge = l.plop(to_merge, c, TRUE, |a, b, _| a || b)?;
+                    } else {
+                        if l.label_pred.contains_key(&label) {
+                            return Err(Error::Shape("switch case reached twice"));
+                        }
+                        l.label_pred.insert(label, Some(c));
+                        l.edge(&phis, cur_label, label, Some(c))?;
+                        switch_cases.insert(label, merge);
+                    }
+                }
+                if to_merge != (VPT, true) {
+                    l.edge(&phis, cur_label, merge, Some(to_merge))?;
+                }
+                l.label_pred.insert(merge, cur);
+            }
             op::BRANCH => {
                 let target = arg(0)?;
+                if switch_cases.contains_key(&target) {
+                    // Case labels are reached only from their OpSwitch.
+                    return Err(Error::Shape("switch case falling through into another"));
+                }
+                l.edge(&phis, cur_label, target, l.pred)?;
                 if l.pred.is_some() {
-                    // The end of a predicated arm: only to its merge.
-                    if l.label_pred.get(&target) != Some(&None) {
-                        return Err(Error::Shape("branch out of an if (break/continue are stage V3)"));
+                    if l.label_pred.contains_key(&target) && !loop_targets.contains(&target) {
+                        // The end of a predicated arm, into its merge.
+                    } else if loop_targets.contains(&target) {
+                        // `break` or `continue` inside an `if`: those lanes leave.
+                        l.code.push(VInstr { pred: l.pred, op: OpR::Bra { rel: 0 }, target: Some(target) });
+                    } else {
+                        return Err(Error::Shape("branch out of an if to a block that is not its merge or a loop's"));
                     }
                 } else if Some(target) != next {
                     // Backward only to a loop header (the continue block's back edge).
@@ -1313,6 +1781,10 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     l.code.push(VInstr { pred: None, op: OpR::Bra { rel: 0 }, target: Some(target) });
                 }
             }
+            op::PHI => {
+                let v = l.phi_val(arg(1)?, arg(0)?)?;
+                l.vals.insert(arg(1)?, v);
+            }
             op::RETURN if callee => return Ok(None),
             op::RETURN_VALUE => {
                 if !callee {
@@ -1321,9 +1793,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 return Ok(Some(l.get(arg(0)?)?));
             }
             op::RETURN => {
-                if !open.is_empty() {
-                    return Err(Error::Shape("return inside a loop (stage V3)"));
-                }
+                // Inside a loop too: EXIT leaves the convergence barrier's mask.
                 match l.pred {
                     Some((p, n)) => l.code.push(VInstr { pred: Some((p, n)), op: OpR::Exit, target: None }),
                     // The last block falls into the final EXIT.
@@ -1337,6 +1807,22 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 }
                 l.emit_unpredicated(OpR::BarSync);
                 l.barriers = 1;
+            }
+            o if o != op::GROUP_NON_UNIFORM_F_ADD && (op::GROUP_NON_UNIFORM_ELECT..=op::GROUP_NON_UNIFORM_LOGICAL_XOR).contains(&o)
+                || (o == op::GROUP_NON_UNIFORM_F_ADD && a.get(3) != Some(&0)) =>
+            {
+                let v = subgroup(l, o, a)?;
+                l.vals.insert(arg(1)?, v);
+            }
+            op::BIT_COUNT | op::BIT_REVERSE => {
+                let x = l.get(arg(2)?)?;
+                let v = l.lanes(x, Val::K(0), |l, x, _| {
+                    let s = l.reg(x)?;
+                    let d = (l.val(1), 0);
+                    l.emit(if opc == op::BIT_COUNT { OpR::Popc { d, s } } else { OpR::Brev { d, s } });
+                    Ok(Val::R(d))
+                })?;
+                l.vals.insert(arg(1)?, v);
             }
             op::GROUP_NON_UNIFORM_F_ADD => {
                 let (scope, group) = (l.consts.get(&arg(2)?).copied(), arg(3)?);
@@ -1368,10 +1854,18 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 let (ty, id, ptr) = (arg(0)?, arg(1)?, arg(2)?);
                 let v = match l.get(ptr)? {
                     Val::BufPtr { binding, index, stride, offset } => {
-                        l.scalar32(ty)?;
+                        l.scalar32_or_f16(ty)?;
+                        let mem = match l.narrow(ty) {
+                            Some((8, false)) => Mem::U8,
+                            Some((8, true)) => Mem::S8,
+                            Some((16, true)) => Mem::S16,
+                            Some(_) => Mem::U16,
+                            None if l.is_f16(ty) => Mem::U16,
+                            None => Mem::B32,
+                        };
                         let (addr, off) = l.address(binding, index, stride, offset)?;
                         let d = (l.val(1), 0);
-                        l.emit(OpR::Ldg { d, addr, off, mem: Mem::B32 });
+                        l.emit(OpR::Ldg { d, addr, off, mem });
                         Val::R(d)
                     }
                     Val::PushPtr { offset } => {
@@ -1394,6 +1888,18 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     }
                     Val::BuiltinCompPtr { kind, comp } => l.builtin_comp(kind, comp)?,
                     Val::VarPtr { var, comp } => l.load_var(var, comp)?,
+                    Val::LocalPtr { ty, off, dynamic } => {
+                        let n = l.local_size_of(ty)? / 4;
+                        if !(1..=4).contains(&n) || matches!(l.tys.get(&ty), Some(Ty::Array { .. })) {
+                            return Err(Error::Shape("load of a whole local array"));
+                        }
+                        let mut r = [VRZ; 4];
+                        for (k, x) in r.iter_mut().enumerate().take(n as usize) {
+                            *x = (l.val(1), 0);
+                            l.emit(OpR::Ldl { d: *x, addr: dynamic, off: (off + 4 * k as u32) as i32 });
+                        }
+                        if n == 1 { Val::R(r[0]) } else { Val::Vec { n: n as u8, r } }
+                    }
                     _ => return Err(Error::Shape("load")),
                 };
                 l.vals.insert(id, v);
@@ -1405,11 +1911,39 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                         let v = l.get(obj)?;
                         let data = l.reg(v)?;
                         let (addr, off) = l.address(binding, index, stride, offset)?;
-                        l.emit(OpR::Stg { addr, data, off, mem: Mem::B32 });
+                        // Only 8- and 16-bit elements have a 1- or 2-byte stride.
+                        let mem = match stride {
+                            1 => Mem::U8,
+                            2 => Mem::U16,
+                            _ => Mem::B32,
+                        };
+                        l.emit(OpR::Stg { addr, data, off, mem });
                     }
                     Val::VarPtr { var, comp } => {
                         let v = l.get(obj)?;
                         l.store_var(var, comp, v)?;
+                    }
+                    Val::LocalPtr { ty, off, dynamic } => {
+                        // A whole array from a constant composite (an initializer), or one element.
+                        let mut words = Vec::new();
+                        if let Some(c) = l.cconsts.get(&obj).cloned() {
+                            l.flatten_const(&c, &mut words)?;
+                            if words.len() as u32 * 4 != l.local_size_of(ty)? {
+                                return Err(Error::Shape("local array initializer size"));
+                            }
+                            for (k, w) in words.into_iter().enumerate() {
+                                let data = l.reg(Val::K(w))?;
+                                l.emit(OpR::Stl { addr: dynamic, data, off: (off + 4 * k as u32) as i32 });
+                            }
+                        } else {
+                            let regs = match l.get(obj)? {
+                                Val::Vec { n, r } => r[..n as usize].to_vec(),
+                                v => alloc::vec![l.reg(v)?],
+                            };
+                            for (k, data) in regs.into_iter().enumerate() {
+                                l.emit(OpR::Stl { addr: dynamic, data, off: (off + 4 * k as u32) as i32 });
+                            }
+                        }
                     }
                     Val::SharedPtr { base, index } => {
                         let v = l.get(obj)?;
@@ -1436,7 +1970,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                             (_, 1) => Val::BufPtr { binding, index: Opnd::K(0), stride: 0, offset },
                             (Some(Ty::Array { elem }), 2) => {
                                 let stride = l.decos.get(&mty).and_then(|d| d.stride).ok_or(Error::Shape("ArrayStride"))?;
-                                l.scalar32(elem)?;
+                                l.scalar32_or_f16(elem)?;
                                 let mut offset = offset;
                                 let index = match l.get(idx[1])? {
                                     Val::K(k) => Opnd::K(k),
@@ -1482,6 +2016,27 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                         let comp = *l.consts.get(&idx[0]).ok_or(Error::Shape("dynamic index into a local vector"))?;
                         Val::VarPtr { var, comp }
                     }
+                    Val::LocalPtr { mut ty, mut off, mut dynamic } => {
+                        for &i in idx {
+                            let elem = match l.tys.get(&ty) {
+                                Some(Ty::Array { elem }) => *elem,
+                                Some(Ty::Vector { .. }) => *l.elem_ty.get(&ty).ok_or(Error::Shape("vector type"))?,
+                                _ => return Err(Error::Shape("access chain into a local of this type")),
+                            };
+                            let stride = l.local_size_of(elem)?;
+                            match l.get(i)? {
+                                Val::K(k) => off = off.checked_add(k.checked_mul(stride).ok_or(Error::Shape("local index"))?).ok_or(Error::Shape("local index"))?,
+                                v => {
+                                    let r = l.reg(v)?;
+                                    let d = (l.val(1), 0);
+                                    l.emit(OpR::Imad { d, a: r, b: SrcR::Imm(stride), c: dynamic, signed: false });
+                                    dynamic = d;
+                                }
+                            }
+                            ty = elem;
+                        }
+                        Val::LocalPtr { ty, off, dynamic }
+                    }
                     _ => return Err(Error::Shape("access chain base")),
                 };
                 l.vals.insert(id, v);
@@ -1502,31 +2057,33 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
             }
             op::U_DIV | op::U_MOD => {
                 let (x, y) = (l.get(arg(2)?)?, l.get(arg(3)?)?);
-                let v = udiv(l, x, y, opc == op::U_MOD)?;
+                let v = l.lanes(x, y, |l, x, y| udiv(l, x, y, opc == op::U_MOD))?;
                 l.vals.insert(arg(1)?, v);
             }
             op::I_ADD | op::I_SUB | op::I_MUL | op::BITWISE_AND | op::BITWISE_OR | op::BITWISE_XOR
             | op::SHIFT_LEFT_LOGICAL | op::SHIFT_RIGHT_LOGICAL | op::SHIFT_RIGHT_ARITHMETIC => {
                 let ty = arg(0)?;
                 let (x, y) = (l.get(arg(2)?)?, l.get(arg(3)?)?);
-                let v = binop_int(l, opc, ty, x, y)?;
                 let _ = l.is_signed(ty);
+                let v = l.lanes(x, y, |l, x, y| binop_int(l, opc, ty, x, y))?;
                 l.vals.insert(arg(1)?, v);
             }
             op::F_DIV => {
                 let (x, y) = (l.get(arg(2)?)?, l.get(arg(3)?)?);
-                let yr = l.reg(y)?;
-                let r = (l.val(1), 0);
-                l.emit(OpR::Mufu { d: r, s: yr, f: Mufu::Rcp });
-                let v = if matches!(x, Val::K(0x3f80_0000)) {
-                    r
-                } else {
-                    let xr = l.reg(x)?;
-                    let d = (l.val(1), 0);
-                    l.emit(OpR::Fmul { d, a: xr, b: SrcR::Reg(r) });
-                    d
-                };
-                l.vals.insert(arg(1)?, Val::R(v));
+                let v = l.lanes(x, y, |l, x, y| {
+                    let yr = l.reg(y)?;
+                    let r = (l.val(1), 0);
+                    l.emit(OpR::Mufu { d: r, s: yr, f: Mufu::Rcp });
+                    Ok(Val::R(if matches!(x, Val::K(0x3f80_0000)) {
+                        r
+                    } else {
+                        let xr = l.reg(x)?;
+                        let d = (l.val(1), 0);
+                        l.emit(OpR::Fmul { d, a: xr, b: SrcR::Reg(r) });
+                        d
+                    }))
+                })?;
+                l.vals.insert(arg(1)?, v);
             }
             op::EXT_INST if l.glsl == Some(arg(2)?) && matches!(arg(3)?, GLSL_EXP | GLSL_INVERSE_SQRT) => {
                 let v = l.get(arg(4)?)?;
@@ -1548,12 +2105,53 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 l.emit(OpR::Fmnmx { d, a, b, max: true });
                 l.vals.insert(arg(1)?, Val::R(d));
             }
+            op::F_ADD | op::F_SUB | op::F_MUL if l.is_f16(arg(0)?) => {
+                let (x, y) = (l.get(arg(2)?)?, l.get(arg(3)?)?);
+                let v = match opc {
+                    op::F_ADD => l.half_op(H2::Add, x, y, None)?,
+                    op::F_MUL => l.half_op(H2::Mul, x, y, None)?,
+                    _ => {
+                        let ny = l.half_neg(y)?;
+                        l.half_op(H2::Add, x, ny, None)?
+                    }
+                };
+                l.vals.insert(arg(1)?, v);
+            }
+            op::F_NEGATE if l.is_f16(arg(0)?) => {
+                let x = l.get(arg(2)?)?;
+                let v = l.half_neg(x)?;
+                l.vals.insert(arg(1)?, v);
+            }
+            op::F_CONVERT => {
+                let (to16, x) = (l.is_f16(arg(0)?), l.get(arg(2)?)?);
+                let v = match (to16, x) {
+                    (true, Val::K(k)) => Val::K(crate::tensor::f32_to_f16(f32::from_bits(k)) as u32),
+                    (false, Val::K(k)) => Val::K(match crate::tensor::f16_to_f32(k as u16) {
+                        // As HADD2.F32 does at run time: NVIDIA's canonical NaN.
+                        v if v.is_nan() => 0x7fff_ffff,
+                        v => v.to_bits(),
+                    }),
+                    (true, x) => {
+                        let s = l.reg(x)?;
+                        let d = (l.val(1), 0);
+                        l.emit(OpR::F2fpF16 { d, lo: s, hi: VRZ });
+                        Val::R(d)
+                    }
+                    (false, x) => {
+                        let s = l.reg(x)?;
+                        let d = (l.val(1), 0);
+                        l.emit(OpR::Hadd2F32 { d, s, high: false });
+                        Val::R(d)
+                    }
+                };
+                l.vals.insert(arg(1)?, v);
+            }
             op::F_ADD | op::F_SUB | op::F_MUL => {
-                if !l.is_float(arg(0)?) {
+                if !l.is_float(arg(0)?) && !matches!(l.tys.get(&arg(0)?), Some(Ty::Vector { .. })) {
                     return Err(Error::Shape("float op type"));
                 }
                 let (x, y) = (l.get(arg(2)?)?, l.get(arg(3)?)?);
-                let v = binop_float(l, opc, x, y)?;
+                let v = l.lanes(x, y, |l, x, y| binop_float(l, opc, x, y))?;
                 if let (true, Val::R(r)) = (l.no_contract.contains(&arg(1)?), v) {
                     l.precise.insert(r.0);
                 }
@@ -1561,7 +2159,10 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
             }
             op::I_EQUAL | op::I_NOT_EQUAL | op::U_LESS_THAN | op::S_LESS_THAN | op::U_LESS_THAN_EQUAL
             | op::S_LESS_THAN_EQUAL | op::U_GREATER_THAN | op::S_GREATER_THAN | op::U_GREATER_THAN_EQUAL
-            | op::S_GREATER_THAN_EQUAL | op::F_ORD_LESS_THAN | op::F_ORD_GREATER_THAN => {
+            | op::S_GREATER_THAN_EQUAL | op::F_ORD_LESS_THAN | op::F_ORD_GREATER_THAN
+            | op::F_ORD_EQUAL | op::F_UNORD_EQUAL | op::F_ORD_NOT_EQUAL | op::F_UNORD_NOT_EQUAL
+            | op::F_UNORD_LESS_THAN | op::F_UNORD_GREATER_THAN | op::F_ORD_LESS_THAN_EQUAL
+            | op::F_UNORD_LESS_THAN_EQUAL | op::F_ORD_GREATER_THAN_EQUAL | op::F_UNORD_GREATER_THAN_EQUAL => {
                 let (x, y) = (l.get(arg(2)?)?, l.get(arg(3)?)?);
                 let v = compare(l, opc, x, y)?;
                 l.vals.insert(arg(1)?, v);
@@ -1583,16 +2184,227 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 l.emit(OpR::Mufu { d, s: rev, f });
                 l.vals.insert(arg(1)?, Val::R(d));
             }
+            op::EXT_INST if l.glsl == Some(arg(2)?) && glsl_v4(arg(3)?) => {
+                let f = arg(3)?;
+                let xs: Vec<Val> = a[4..].iter().map(|&i| l.get(i)).collect::<Result<_, _>>()?;
+                let n = xs.iter().find_map(|v| if let Val::Vec { n, .. } = v { Some(*n) } else { None });
+                let v = match n {
+                    None => ext_v4(l, f, &xs)?,
+                    Some(n) => {
+                        let mut r = [VRZ; 4];
+                        for k in 0..n as usize {
+                            let c: Vec<Val> = xs.iter().map(|v| Lower::comp(*v, k)).collect();
+                            let v = ext_v4(l, f, &c)?;
+                            r[k] = l.reg(v)?;
+                        }
+                        Val::Vec { n, r }
+                    }
+                };
+                l.vals.insert(arg(1)?, v);
+            }
+            op::UNDEF => {
+                let v = match l.tys.get(&arg(0)?) {
+                    Some(Ty::Vector { n }) => Val::Vec { n: (*n).min(4) as u8, r: [VRZ; 4] },
+                    Some(Ty::Bool) => Val::P(VPT, true),
+                    _ => Val::K(0),
+                };
+                l.vals.insert(arg(1)?, v);
+            }
+            op::SELECT => {
+                let c = l.get(arg(2)?)?;
+                let (x, y) = (l.get(arg(3)?)?, l.get(arg(4)?)?);
+                let Val::P(p, n) = c else { return Err(Error::Shape("select on a vector of conditions")) };
+                let v = l.lanes(x, y, |l, x, y| select(l, (p, n), x, y))?;
+                l.vals.insert(arg(1)?, v);
+            }
+            op::LOGICAL_AND | op::LOGICAL_OR | op::LOGICAL_EQUAL | op::LOGICAL_NOT_EQUAL => {
+                let (x, y) = (l.cond(arg(2)?)?, l.cond(arg(3)?)?);
+                let c = match opc {
+                    op::LOGICAL_AND => l.plop(x, y, TRUE, |a, b, _| a && b)?,
+                    op::LOGICAL_OR => l.plop(x, y, TRUE, |a, b, _| a || b)?,
+                    op::LOGICAL_EQUAL => l.plop(x, y, TRUE, |a, b, _| a == b)?,
+                    _ => l.plop(x, y, TRUE, |a, b, _| a != b)?,
+                };
+                l.vals.insert(arg(1)?, Val::P(c.0, c.1));
+            }
+            op::LOGICAL_NOT => {
+                let (p, n) = l.cond(arg(2)?)?;
+                l.vals.insert(arg(1)?, Val::P(p, !n));
+            }
+            op::NOT | op::S_NEGATE | op::F_NEGATE => {
+                let x = l.get(arg(2)?)?;
+                let v = l.lanes(x, x, |l, x, _| {
+                    if let Val::K(k) = x {
+                        return Ok(Val::K(match opc {
+                            op::NOT => !k,
+                            op::S_NEGATE => k.wrapping_neg(),
+                            _ => k ^ 0x8000_0000,
+                        }));
+                    }
+                    let r = l.reg(x)?;
+                    let d = (l.val(1), 0);
+                    match opc {
+                        op::NOT => l.emit(OpR::Lop3 { d, a: r, b: SrcR::Imm(0), c: VRZ, lut: 0x0f }),
+                        op::S_NEGATE => l.emit(OpR::Iadd3 { d, a: VRZ, b: SrcR::Reg(r), c: VRZ, neg_b: true }),
+                        // The sign bit flipped, NaNs too (SPIR-V's OpFNegate).
+                        _ => l.emit(OpR::Lop3 { d, a: r, b: SrcR::Imm(0x8000_0000), c: VRZ, lut: 0x3c }),
+                    }
+                    Ok(Val::R(d))
+                })?;
+                l.vals.insert(arg(1)?, v);
+            }
+            op::S_DIV | op::S_REM | op::S_MOD => {
+                let (x, y) = (l.get(arg(2)?)?, l.get(arg(3)?)?);
+                let v = l.lanes(x, y, |l, x, y| sdiv(l, opc, x, y))?;
+                l.vals.insert(arg(1)?, v);
+            }
+            op::CONVERT_F_TO_U | op::CONVERT_F_TO_S | op::CONVERT_S_TO_F => {
+                let x = l.get(arg(2)?)?;
+                let v = l.lanes(x, x, |l, x, _| {
+                    if let Val::K(k) = x {
+                        let f = f32::from_bits(k);
+                        return Ok(Val::K(match opc {
+                            op::CONVERT_F_TO_U => f as u32,
+                            op::CONVERT_F_TO_S => f as i32 as u32,
+                            _ => (k as i32 as f32).to_bits(),
+                        }));
+                    }
+                    let s = l.reg(x)?;
+                    let d = (l.val(1), 0);
+                    l.emit(match opc {
+                        op::CONVERT_F_TO_U => OpR::F2iU32 { d, s },
+                        op::CONVERT_F_TO_S => OpR::F2iS32 { d, s },
+                        _ => OpR::I2fp { d, s, signed: true },
+                    });
+                    Ok(Val::R(d))
+                })?;
+                l.vals.insert(arg(1)?, v);
+            }
+            op::IS_NAN | op::IS_INF => {
+                let x = l.get(arg(2)?)?;
+                let r = l.reg(x)?;
+                let p = l.new_pred()?;
+                if opc == op::IS_NAN {
+                    l.emit(OpR::Fsetp { p, a: r, b: SrcR::Reg(r), cmp: Cmp::Nan });
+                } else {
+                    let t = (l.val(1), 0);
+                    l.emit(OpR::Lop3 { d: t, a: r, b: SrcR::Imm(0x7fff_ffff), c: VRZ, lut: 0xc0 });
+                    l.emit(OpR::Isetp { p, a: t, b: SrcR::Imm(0x7f80_0000), cmp: Cmp::Eq, signed: false, acc: VPT });
+                }
+                l.vals.insert(arg(1)?, Val::P(p, false));
+            }
+            op::VECTOR_SHUFFLE => {
+                let (x, y) = (l.get(arg(2)?)?, l.get(arg(3)?)?);
+                let width = |v: Val| if let Val::Vec { n, .. } = v { n as u32 } else { 1 };
+                let nx = width(x);
+                let sel = &a[4..];
+                if sel.len() > 4 {
+                    return Err(Error::Shape("vector of more than 4"));
+                }
+                let mut r = [VRZ; 4];
+                for (k, &c) in sel.iter().enumerate() {
+                    let v = match c {
+                        u32::MAX => Val::K(0),
+                        c if c < nx => Lower::comp(x, c as usize),
+                        c if c < nx + width(y) => Lower::comp(y, (c - nx) as usize),
+                        _ => return Err(Error::Shape("shuffle component")),
+                    };
+                    r[k] = l.reg(v)?;
+                }
+                l.vals.insert(arg(1)?, Val::Vec { n: sel.len() as u8, r });
+            }
+            op::COMPOSITE_CONSTRUCT => {
+                let mut r = Vec::new();
+                for &c in &a[2..] {
+                    match l.get(c)? {
+                        Val::Vec { n, r: s } => r.extend_from_slice(&s[..n as usize]),
+                        v => r.push(l.reg(v)?),
+                    }
+                }
+                if r.is_empty() || r.len() > 4 {
+                    return Err(Error::Shape("composite of more than 4 (stage V4: vectors only)"));
+                }
+                let mut out = [VRZ; 4];
+                out[..r.len()].copy_from_slice(&r);
+                l.vals.insert(arg(1)?, Val::Vec { n: r.len() as u8, r: out });
+            }
+            op::COMPOSITE_INSERT => {
+                let (obj, comp) = (l.get(arg(2)?)?, l.get(arg(3)?)?);
+                let k = arg(4)? as usize;
+                let Val::Vec { n, mut r } = comp else { return Err(Error::Shape("insert into a non-vector")) };
+                if k >= n as usize || a.len() != 5 {
+                    return Err(Error::Shape("insert index"));
+                }
+                r[k] = l.reg(obj)?;
+                l.vals.insert(arg(1)?, Val::Vec { n, r });
+            }
+            op::VECTOR_TIMES_SCALAR => {
+                let (x, y) = (l.get(arg(2)?)?, l.get(arg(3)?)?);
+                let v = l.lanes(x, y, |l, x, y| binop_float(l, op::F_MUL, x, y))?;
+                l.vals.insert(arg(1)?, v);
+            }
+            op::DOT => {
+                let (x, y) = (l.get(arg(2)?)?, l.get(arg(3)?)?);
+                let (Val::Vec { n, .. }, Val::Vec { .. }) = (x, y) else { return Err(Error::Shape("dot of non-vectors")) };
+                let mut acc = binop_float(l, op::F_MUL, Lower::comp(x, 0), Lower::comp(y, 0))?;
+                for k in 1..n as usize {
+                    let (a1, b1) = l.ab(Lower::comp(x, k), Lower::comp(y, k))?;
+                    let c = l.reg(acc)?;
+                    let d = (l.val(1), 0);
+                    l.emit(OpR::Ffma { d, a: a1, b: b1, c });
+                    acc = Val::R(d);
+                }
+                l.vals.insert(arg(1)?, acc);
+            }
+            op::ATOMIC_I_ADD | op::ATOMIC_I_SUB | op::ATOMIC_S_MIN | op::ATOMIC_U_MIN | op::ATOMIC_S_MAX | op::ATOMIC_U_MAX
+            | op::ATOMIC_EXCHANGE | op::ATOMIC_LOAD => {
+                l.scalar32(arg(0)?)?;
+                let v = if opc == op::ATOMIC_LOAD { Val::K(0) } else { l.get(arg(5)?)? };
+                let (aop, signed, v) = match opc {
+                    op::ATOMIC_I_SUB => (AtomOp::Add, false, match v {
+                        Val::K(k) => Val::K(k.wrapping_neg()),
+                        v => {
+                            let r = l.reg(v)?;
+                            let d = (l.val(1), 0);
+                            l.emit(OpR::Iadd3 { d, a: VRZ, b: SrcR::Reg(r), c: VRZ, neg_b: true });
+                            Val::R(d)
+                        }
+                    }),
+                    op::ATOMIC_S_MIN => (AtomOp::Min, true, v),
+                    op::ATOMIC_U_MIN => (AtomOp::Min, false, v),
+                    op::ATOMIC_S_MAX => (AtomOp::Max, true, v),
+                    op::ATOMIC_U_MAX => (AtomOp::Max, false, v),
+                    op::ATOMIC_EXCHANGE => (AtomOp::Exch, false, v),
+                    _ => (AtomOp::Add, false, v),
+                };
+                let r = atomic(l, arg(2)?, aop, signed, v, None)?;
+                l.vals.insert(arg(1)?, r);
+            }
+            op::ATOMIC_COMPARE_EXCHANGE => {
+                l.scalar32(arg(0)?)?;
+                let (new, cmp) = (l.get(arg(6)?)?, l.get(arg(7)?)?);
+                let r = atomic(l, arg(2)?, AtomOp::Exch, false, new, Some(cmp))?;
+                l.vals.insert(arg(1)?, r);
+            }
+            op::ATOMIC_STORE => {
+                let v = l.get(arg(3)?)?;
+                atomic(l, arg(0)?, AtomOp::Exch, false, v, None)?;
+            }
             op::EXT_INST => {
                 if Some(arg(2)?) != l.glsl || arg(3)? != GLSL_FMA {
                     return Err(Error::Unsupported(opc));
                 }
                 let (x, y, z) = (l.get(arg(4)?)?, l.get(arg(5)?)?, l.get(arg(6)?)?);
-                let (a, b) = l.ab(x, y)?;
-                let c = l.reg(z)?;
-                let d = (l.val(1), 0);
-                l.emit(OpR::Ffma { d, a, b, c });
-                l.vals.insert(arg(1)?, Val::R(d));
+                if l.is_f16(arg(0)?) {
+                    let v = l.half_op(H2::Fma, x, y, Some(z))?;
+                    l.vals.insert(arg(1)?, v);
+                } else {
+                    let (a, b) = l.ab(x, y)?;
+                    let c = l.reg(z)?;
+                    let d = (l.val(1), 0);
+                    l.emit(OpR::Ffma { d, a, b, c });
+                    l.vals.insert(arg(1)?, Val::R(d));
+                }
             }
             op::VARIABLE => {
                 let (ty, id) = (arg(0)?, arg(1)?);
@@ -1603,9 +2415,17 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     Some(Ty::Ptr { pointee }) => *pointee,
                     _ => return Err(Error::Shape("variable type")),
                 };
+                if let Some(Ty::Array { .. }) = l.tys.get(&pointee) {
+                    // Arrays live in local memory (LDL/STL), where an index may be dynamic.
+                    let bytes = l.local_size_of(pointee)?;
+                    let off = l.local_arr_bytes;
+                    l.local_arr_bytes = off.checked_add(bytes).filter(|&b| b <= 1 << 20).ok_or(Error::Shape("local arrays over 1 MiB"))?;
+                    l.vals.insert(id, Val::LocalPtr { ty: pointee, off, dynamic: VRZ });
+                    continue;
+                }
                 let n = match l.tys.get(&pointee) {
                     Some(Ty::Vector { n }) => *n,
-                    Some(Ty::Int { width: 32, .. }) | Some(Ty::Float { width: 32 }) => 1,
+                    Some(Ty::Int { width: 8 | 16 | 32, .. }) | Some(Ty::Float { width: 16 | 32 }) => 1,
                     _ => return Err(Error::Shape("local variable of this type (stage V2)")),
                 };
                 if !(1..=4).contains(&n) {
@@ -1636,6 +2456,26 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     l.vals.insert(id, v);
                 }
             }
+            op::U_CONVERT | op::S_CONVERT => {
+                // Integer width changes. Narrow values are already extended by their own
+                // signedness; widening re-extends by the instruction's, narrowing cuts.
+                let (to, from) = (l.narrow(arg(0)?), l.narrow(l.type_of(arg(2)?)?));
+                let x = l.get(arg(2)?)?;
+                let signed = opc == op::S_CONVERT;
+                let v = match (from, to) {
+                    // Widening by the value's own extension: already in its register.
+                    (Some((_, s)), None) if s == signed => x,
+                    (Some((fb, s)), Some((tb, ts))) if tb > fb && s == signed && ts == signed => x,
+                    (Some((bits, _)), None) => l.extend(x, bits, signed)?,
+                    (Some((fb, _)), Some((tb, ts))) if tb > fb => {
+                        let w = l.extend(x, fb, signed)?;
+                        l.extend(w, tb, ts)?
+                    }
+                    (_, Some((bits, s))) => l.extend(x, bits, s)?,
+                    (None, None) => x,
+                };
+                l.vals.insert(arg(1)?, v);
+            }
             op::CONVERT_U_TO_F => {
                 let v = l.get(arg(2)?)?;
                 let r = l.u32_to_f32(v)?;
@@ -1644,6 +2484,33 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
             // Debug information.
             op::SOURCE | op::SOURCE_EXTENSION | op::NAME | op::MEMBER_NAME | op::LINE | op::NO_LINE => {}
             other => return Err(Error::Unsupported(other)),
+        }
+        // 8- and 16-bit results wrap at their width: back to the canonical extension.
+        if matches!(
+            opc,
+            op::I_ADD
+                | op::I_SUB
+                | op::I_MUL
+                | op::SHIFT_LEFT_LOGICAL
+                | op::NOT
+                | op::S_NEGATE
+                | op::BITCAST
+                | op::S_DIV
+                | op::S_REM
+                | op::S_MOD
+        ) {
+            if let Some((bits, signed)) = l.narrow(arg(0)?) {
+                let v = l.get(arg(1)?)?;
+                let v = l.extend(v, bits, signed)?;
+                l.vals.insert(arg(1)?, v);
+            }
+        }
+        if matches!(opc, op::SHIFT_RIGHT_LOGICAL | op::SHIFT_RIGHT_ARITHMETIC) {
+            if let Some((_, signed)) = l.narrow(arg(0)?) {
+                if signed != (opc == op::SHIFT_RIGHT_ARITHMETIC) {
+                    return Err(Error::Shape("8/16-bit shift right of the other signedness"));
+                }
+            }
         }
     }
     Ok(None)
@@ -1705,14 +2572,15 @@ fn pred_refs(vi: &VInstr, i: usize, out: &mut Vec<Ref>) {
     if let Some((p, _)) = vi.pred {
         add(p, true);
     }
-    match vi.op {
-        OpR::Isetp { p, acc, .. } => {
-            add(acc, true);
-            add(p, false);
+    // A predicated write keeps the old value where it does not run: a boolean phi's
+    // copies (`@c PLOP3 p = a`, the only predicated writes of one condition) read it too.
+    let partial = vi.pred.is_some() && matches!(vi.op, OpR::Plop3 { lut: 0xf0, .. });
+    vi.op.preds(&mut |p, def| {
+        if def && partial {
+            add(p, true);
         }
-        OpR::Fsetp { p, .. } => add(p, false),
-        _ => {}
-    }
+        add(p, !def)
+    });
 }
 
 fn phys_pred(map: &[u8], p: u8) -> u8 {
@@ -1759,7 +2627,7 @@ fn scan(ranges: &[Option<(usize, usize)>], widths: &dyn Fn(usize) -> usize, slot
                 }
                 r += align;
             }
-            let r = found.ok_or(Error::Shape("out of registers (no spilling yet)"))?;
+            let r = found.ok_or(Error::Shape(OUT_OF_REGS))?;
             for x in r..r + w {
                 owner[x] = Some(v);
             }
@@ -1808,16 +2676,18 @@ fn reorder_virtual(code: &mut [VInstr], label_at: &BTreeMap<u32, usize>, arms: b
                     n.predicated = true;
                     n.pred_reads.push(p as u64);
                 }
-                match vi.op {
-                    OpR::Isetp { p, acc, .. } => {
-                        if acc != VPT {
-                            n.pred_reads.push(acc as u64);
+                vi.op.preds(&mut |p, def| {
+                    if p != VPT {
+                        if def {
+                            n.pred_writes.push(p as u64);
+                            if vi.pred.is_some() {
+                                n.pred_reads.push(p as u64);
+                            }
+                        } else {
+                            n.pred_reads.push(p as u64);
                         }
-                        n.pred_writes.push(p as u64);
                     }
-                    OpR::Fsetp { p, .. } => n.pred_writes.push(p as u64),
-                    _ => {}
-                }
+                });
                 n
             })
             .collect();
@@ -1858,6 +2728,12 @@ fn dead_code(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>)
                 | OpR::Lds { .. }
                 | OpR::Isetp { .. }
                 | OpR::Fsetp { .. }
+                | OpR::Plop3 { .. }
+                | OpR::Sel { .. }
+                | OpR::Imnmx { .. }
+                | OpR::F2iS32 { .. }
+                | OpR::Frnd { .. }
+                | OpR::Ldl { .. }
         )
     };
     loop {
@@ -1867,21 +2743,31 @@ fn dead_code(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>)
             if let Some((p, _)) = vi.pred {
                 pred_read[p as usize] = true;
             }
-            if let OpR::Isetp { acc, .. } = vi.op {
-                pred_read[acc as usize] = true;
-            }
+            vi.op.preds(&mut |p, def| {
+                if !def {
+                    pred_read[p as usize] = true;
+                }
+            });
         }
         let mut changed = false;
         for vi in code.iter_mut() {
+            // An atomic add, min or max whose old value nobody reads is a reduction.
+            if let OpR::Atomg { d, addr, off, data, op, signed } = vi.op {
+                if d != VRZ && reads[d.0 as usize] == 0 && op != AtomOp::Exch {
+                    vi.op = OpR::Red { addr, data, off, op, signed };
+                    changed = true;
+                }
+            }
             if !removable(&vi.op) {
                 continue;
             }
             let mut live = false;
             vi.op.regs(&mut |r: VReg, def, _| live |= def && r != VRZ && reads[r.0 as usize] > 0);
-            match vi.op {
-                OpR::Isetp { p, .. } | OpR::Fsetp { p, .. } => live |= p == VPT || pred_read[p as usize],
-                _ => {}
-            }
+            vi.op.preds(&mut |p, def| {
+                if def {
+                    live |= p == VPT || pred_read[p as usize];
+                }
+            });
             if !live {
                 *vi = VInstr { pred: None, op: OpR::Nop, target: None };
                 changed = true;
@@ -1890,7 +2776,7 @@ fn dead_code(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>)
         // A write overwritten in the same block before anything reads it (a variable
         // assigned on every trip of an unrolled loop, its first value never read).
         for i in 0..code.len() {
-            if !removable(&code[i].op) || matches!(code[i].op, OpR::Isetp { .. } | OpR::Fsetp { .. }) {
+            if !removable(&code[i].op) || matches!(code[i].op, OpR::Isetp { .. } | OpR::Fsetp { .. } | OpR::Plop3 { .. }) {
                 continue;
             }
             let mut dst = None;
@@ -1975,6 +2861,7 @@ fn hoist_invariants(code: &mut Vec<VInstr>, nvals: usize, label_at: &mut BTreeMa
                 | OpR::Fmnmx { .. }
                 | OpR::I2fp { .. }
                 | OpR::Hadd2F32 { .. }
+                | OpR::Imnmx { .. }
         )
     };
     for _ in 0..4 {
@@ -2184,10 +3071,16 @@ fn common_subexpressions(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<
                 | OpR::ImadHi { .. }
                 | OpR::ImadWide { .. }
                 | OpR::ImadWideCb { .. }
+                | OpR::Imnmx { .. }
         )
     };
     let load = |op: &OpR<VReg>| matches!(op, OpR::Ldg { .. } | OpR::Lds { .. });
-    let clobbers = |op: &OpR<VReg>| matches!(op, OpR::Stg { .. } | OpR::Sts { .. } | OpR::BarSync);
+    let clobbers = |op: &OpR<VReg>| {
+        matches!(
+            op,
+            OpR::Stg { .. } | OpR::Sts { .. } | OpR::BarSync | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Red { .. } | OpR::Atoms { .. } | OpR::AtomsCas { .. }
+        )
+    };
     for j in 0..code.len() {
         if !pure(&code[j].op) && !load(&code[j].op) {
             continue;
@@ -2354,8 +3247,38 @@ fn copy_propagate(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, us
 
 /// Register and predicate allocation by linear scan over live ranges, with loops
 /// keeping everything they name alive throughout. Multi-word values get an aligned run.
-fn allocate(code: &[VInstr], widths: &[u8], loops: &[(usize, usize)]) -> Result<(Vec<Instr>, u32), Error> {
-    const LIMIT: usize = 253;
+fn allocate(code: &[VInstr], widths: &[u8], loops: &[(usize, usize)], limit: usize) -> Result<(Vec<Instr>, u32), Error> {
+    let vr = live_ranges(code, widths, loops);
+    let mut prefs: Vec<Ref> = Vec::new();
+    for (i, vi) in code.iter().enumerate() {
+        pred_refs(vi, i, &mut prefs);
+    }
+    let (phys, high) = scan(&vr, &|v| widths[v] as usize, limit, code.len())?;
+    let pr = ranges(VP_USER_MAX as usize, &mut prefs, loops);
+    let (pmap, _) = scan(&pr, &|_| 1, USER_PREDS as usize, code.len()).map_err(|_| Error::Shape(TOO_MANY_PREDS))?;
+
+    let mut out = Vec::with_capacity(code.len() + 2);
+    for vi in code {
+        let op = vi.op.map(|r: VReg| if r == VRZ { sm86::RZ } else { phys[r.0 as usize] + r.1 });
+        let op = op.map_preds(|p| phys_pred(&pmap, p));
+        let mut ins = Instr::new(op);
+        if let Some((p, not)) = vi.pred {
+            ins.pred = phys_pred(&pmap, p);
+            ins.pred_not = not;
+        }
+        out.push(ins);
+    }
+    // R0..R(high-1) are used. Like ptxas (its "Used N registers" is the highest Rn + 3 on
+    // sm_70+: -maxrregcount 48 gives R45 at most), the count names two registers past the
+    // last one used: a kernel whose count covered only its own registers (R47 at 48) hung
+    // the RTX (zebra_matvec_q4k, x17 v497). Ampere allocates in steps of 8; 255 at most.
+    let regs = (((high as u32).max(1) + 2 + 7) & !7).min(255);
+    Ok((out, regs.max(16)))
+}
+
+
+/// Each virtual register's live range, as positions in `code`.
+fn live_ranges(code: &[VInstr], widths: &[u8], loops: &[(usize, usize)]) -> Vec<Option<(usize, usize)>> {
     // Values written more than once (local variables, the division's running values):
     // a predicated write keeps the old value in the other lanes, so it reads it. So
     // does one written once in a loop and read where it may not have run this
@@ -2387,7 +3310,6 @@ fn allocate(code: &[VInstr], widths: &[u8], loops: &[(usize, usize)]) -> Result<
         });
     }
     let mut refs: Vec<Ref> = Vec::new();
-    let mut prefs: Vec<Ref> = Vec::new();
     for (i, vi) in code.iter().enumerate() {
         vi.op.regs(&mut |r: VReg, def, _w| {
             if r != VRZ {
@@ -2396,33 +3318,8 @@ fn allocate(code: &[VInstr], widths: &[u8], loops: &[(usize, usize)]) -> Result<
                 refs.push((v, i, !def || partial));
             }
         });
-        pred_refs(vi, i, &mut prefs);
     }
-    let vr = ranges(widths.len(), &mut refs, loops);
-    let (phys, high) = scan(&vr, &|v| widths[v] as usize, LIMIT, code.len())?;
-    let pr = ranges(VP_USER_MAX as usize, &mut prefs, loops);
-    let (pmap, _) = scan(&pr, &|_| 1, USER_PREDS as usize, code.len()).map_err(|_| Error::Shape("more than 4 conditions live at once"))?;
-
-    let mut out = Vec::with_capacity(code.len() + 2);
-    for vi in code {
-        let mut op = vi.op.map(|r: VReg| if r == VRZ { sm86::RZ } else { phys[r.0 as usize] + r.1 });
-        op = match op {
-            OpR::Isetp { p, a, b, cmp, signed, acc } => {
-                OpR::Isetp { p: phys_pred(&pmap, p), a, b, cmp, signed, acc: phys_pred(&pmap, acc) }
-            }
-            OpR::Fsetp { p, a, b, cmp } => OpR::Fsetp { p: phys_pred(&pmap, p), a, b, cmp },
-            other => other,
-        };
-        let mut ins = Instr::new(op);
-        if let Some((p, not)) = vi.pred {
-            ins.pred = phys_pred(&pmap, p);
-            ins.pred_not = not;
-        }
-        out.push(ins);
-    }
-    // Ampere allocates registers per thread in steps of 8; R0..R(high-1) are used.
-    let regs = ((high as u32).max(1) + 7) & !7;
-    Ok((out, regs.max(16)))
+    ranges(widths.len(), &mut refs, loops)
 }
 
 /// Conservative scheduling: fixed-latency ops stall long enough for any consumer;
@@ -2448,4 +3345,725 @@ fn schedule(code: Vec<Instr>) -> Vec<Instr> {
 #[allow(dead_code)]
 fn unused(_: &Ty) {
     let _ = (Ty::Void, Ty::Bool, Ty::Other);
+}
+
+// ---- Stage V4: the rest of the shader language ----
+
+/// ln 2, for log(x) = log2(x) ln 2.
+const LN2: u32 = 0x3f31_7218;
+
+fn glsl_v4(f: u32) -> bool {
+    matches!(
+        f,
+        glsl::TRUNC
+            | glsl::F_ABS
+            | glsl::S_ABS
+            | glsl::FLOOR
+            | glsl::CEIL
+            | glsl::FRACT
+            | glsl::TANH
+            | glsl::POW
+            | glsl::LOG
+            | glsl::EXP2
+            | glsl::LOG2
+            | glsl::SQRT
+            | glsl::F_MIN
+            | glsl::U_MIN
+            | glsl::S_MIN
+            | glsl::U_MAX
+            | glsl::S_MAX
+            | glsl::F_CLAMP
+            | glsl::U_CLAMP
+            | glsl::S_CLAMP
+            | glsl::F_MIX
+    )
+}
+
+fn unary(l: &mut Lower, x: Val, op: impl FnOnce(VReg, VReg) -> OpR<VReg>) -> Result<VReg, Error> {
+    let s = l.reg(x)?;
+    let d = (l.val(1), 0);
+    l.emit(op(d, s));
+    Ok(d)
+}
+
+fn fminmax(l: &mut Lower, x: Val, y: Val, max: bool) -> Result<Val, Error> {
+    let (a, b) = l.ab(x, y)?;
+    let d = (l.val(1), 0);
+    l.emit(OpR::Fmnmx { d, a, b, max });
+    Ok(Val::R(d))
+}
+
+fn iminmax(l: &mut Lower, x: Val, y: Val, signed: bool, max: bool) -> Result<Val, Error> {
+    if let (Val::K(a), Val::K(b)) = (x, y) {
+        let v = if signed {
+            let (a, b) = (a as i32, b as i32);
+            (if max { a.max(b) } else { a.min(b) }) as u32
+        } else if max {
+            a.max(b)
+        } else {
+            a.min(b)
+        };
+        return Ok(Val::K(v));
+    }
+    let (a, b) = l.ab(x, y)?;
+    let d = (l.val(1), 0);
+    l.emit(OpR::Imnmx { d, a, b, signed, max });
+    Ok(Val::R(d))
+}
+
+/// `(x ^ s) - s`: negates `x` where `s` is all ones, keeps it where `s` is 0.
+fn neg_where(l: &mut Lower, x: VReg, s: VReg) -> VReg {
+    let t = (l.val(1), 0);
+    l.emit(OpR::Lop3 { d: t, a: x, b: SrcR::Reg(s), c: VRZ, lut: 0x3c });
+    let d = (l.val(1), 0);
+    l.emit(OpR::Iadd3 { d, a: t, b: SrcR::Reg(s), c: VRZ, neg_b: true });
+    d
+}
+
+/// All ones where `x` is negative, else 0.
+fn sign_mask(l: &mut Lower, x: VReg) -> VReg {
+    let d = (l.val(1), 0);
+    l.emit(OpR::Shf { d, a: x, s: SrcR::Imm(31), right: true, signed: true });
+    d
+}
+
+/// One GLSL.std.450 instruction on scalars.
+fn ext_v4(l: &mut Lower, f: u32, xs: &[Val]) -> Result<Val, Error> {
+    let arg = |n: usize| xs.get(n).copied().ok_or(Error::Truncated);
+    let x = arg(0)?;
+    let fl = f32::from_bits;
+    Ok(match f {
+        glsl::F_ABS => match x {
+            Val::K(k) => Val::K(k & 0x7fff_ffff),
+            _ => Val::R(unary(l, x, |d, s| OpR::Lop3 { d, a: s, b: SrcR::Imm(0x7fff_ffff), c: VRZ, lut: 0xc0 })?),
+        },
+        glsl::S_ABS => match x {
+            Val::K(k) => Val::K((k as i32).wrapping_abs() as u32),
+            _ => {
+                let r = l.reg(x)?;
+                let s = sign_mask(l, r);
+                Val::R(neg_where(l, r, s))
+            }
+        },
+        glsl::FLOOR | glsl::CEIL | glsl::TRUNC => {
+            let mode = match f {
+                glsl::FLOOR => Round::Floor,
+                glsl::CEIL => Round::Ceil,
+                _ => Round::Trunc,
+            };
+            Val::R(unary(l, x, |d, s| OpR::Frnd { d, s, mode })?)
+        }
+        glsl::FRACT => {
+            let s = l.reg(x)?;
+            let fl = (l.val(1), 0);
+            l.emit(OpR::Frnd { d: fl, s, mode: Round::Floor });
+            let d = (l.val(1), 0);
+            l.emit(OpR::Fadd { d, a: s, b: SrcR::Reg(fl), neg_b: true });
+            Val::R(d)
+        }
+        // tanh x = 1 - 2 / (e^2x + 1): exact at both ends (e^2x overflowing to infinity
+        // gives 1, underflowing to 0 gives -1).
+        glsl::TANH => {
+            let s = l.reg(x)?;
+            let t = (l.val(1), 0);
+            l.emit(OpR::Fmul { d: t, a: s, b: SrcR::Imm((2.0 * fl(LOG2E)).to_bits()) });
+            let e = (l.val(1), 0);
+            l.emit(OpR::Mufu { d: e, s: t, f: Mufu::Ex2 });
+            let u = (l.val(1), 0);
+            l.emit(OpR::Fadd { d: u, a: e, b: SrcR::Imm(0x3f80_0000), neg_b: false });
+            let r = (l.val(1), 0);
+            l.emit(OpR::Mufu { d: r, s: u, f: Mufu::Rcp });
+            let one = l.reg(Val::K(0x3f80_0000))?;
+            let d = (l.val(1), 0);
+            l.emit(OpR::Ffma { d, a: r, b: SrcR::Imm((-2.0f32).to_bits()), c: one });
+            Val::R(d)
+        }
+        // pow(x, y) = 2^(y log2 x), what GLSL defines for x > 0.
+        glsl::POW => {
+            let lg = unary(l, x, |d, s| OpR::Mufu { d, s, f: Mufu::Lg2 })?;
+            let y = arg(1)?;
+            let m = binop_float(l, op::F_MUL, Val::R(lg), y)?;
+            Val::R(unary(l, m, |d, s| OpR::Mufu { d, s, f: Mufu::Ex2 })?)
+        }
+        glsl::LOG => {
+            let lg = unary(l, x, |d, s| OpR::Mufu { d, s, f: Mufu::Lg2 })?;
+            binop_float(l, op::F_MUL, Val::R(lg), Val::K(LN2))?
+        }
+        glsl::EXP2 => Val::R(unary(l, x, |d, s| OpR::Mufu { d, s, f: Mufu::Ex2 })?),
+        glsl::LOG2 => Val::R(unary(l, x, |d, s| OpR::Mufu { d, s, f: Mufu::Lg2 })?),
+        glsl::SQRT => Val::R(unary(l, x, |d, s| OpR::Mufu { d, s, f: Mufu::Sqrt })?),
+        glsl::F_MIN => fminmax(l, x, arg(1)?, false)?,
+        glsl::U_MIN => iminmax(l, x, arg(1)?, false, false)?,
+        glsl::S_MIN => iminmax(l, x, arg(1)?, true, false)?,
+        glsl::U_MAX => iminmax(l, x, arg(1)?, false, true)?,
+        glsl::S_MAX => iminmax(l, x, arg(1)?, true, true)?,
+        glsl::F_CLAMP => {
+            let lo = fminmax(l, x, arg(1)?, true)?;
+            fminmax(l, lo, arg(2)?, false)?
+        }
+        glsl::U_CLAMP | glsl::S_CLAMP => {
+            let signed = f == glsl::S_CLAMP;
+            let lo = iminmax(l, x, arg(1)?, signed, true)?;
+            iminmax(l, lo, arg(2)?, signed, false)?
+        }
+        // mix(x, y, a) = x + a (y - x).
+        glsl::F_MIX => {
+            let t = binop_float(l, op::F_SUB, arg(1)?, x)?;
+            let (a1, b1) = l.ab(arg(2)?, t)?;
+            let c = l.reg(x)?;
+            let d = (l.val(1), 0);
+            l.emit(OpR::Ffma { d, a: a1, b: b1, c });
+            Val::R(d)
+        }
+        _ => return Err(Error::Unsupported(op::EXT_INST)),
+    })
+}
+
+/// `c ? x : y` for one component.
+fn select(l: &mut Lower, c: Cond, x: Val, y: Val) -> Result<Val, Error> {
+    if c.0 == VPT {
+        return Ok(if c.1 { y } else { x });
+    }
+    if let (Val::P(a, na), Val::P(b, nb)) = (x, y) {
+        let p = l.plop(c, (a, na), (b, nb), |c, a, b| if c { a } else { b })?;
+        return Ok(Val::P(p.0, p.1));
+    }
+    // SEL takes a register first: swap the arms (and the condition) when only y is one.
+    let (x, y, c) = if !matches!(x, Val::R(_)) && matches!(y, Val::R(_)) { (y, x, (c.0, !c.1)) } else { (x, y, c) };
+    let a = l.reg(x)?;
+    let b = l.src(y)?;
+    let d = (l.val(1), 0);
+    l.emit(OpR::Sel { d, a, b, p: c.0, not: c.1 });
+    Ok(Val::R(d))
+}
+
+/// Signed `/`, `%` (sign of the dividend) and `mod` (sign of the divisor) on the
+/// unsigned division of the magnitudes.
+fn sdiv(l: &mut Lower, opc: u16, x: Val, y: Val) -> Result<Val, Error> {
+    if let (Val::K(a), Val::K(b)) = (x, y) {
+        if b != 0 {
+            let (a, b) = (a as i32, b as i32);
+            let r = a.wrapping_rem(b);
+            return Ok(Val::K(match opc {
+                op::S_DIV => a.wrapping_div(b),
+                op::S_REM => r,
+                _ if r != 0 && (r < 0) != (b < 0) => r.wrapping_add(b),
+                _ => r,
+            } as u32));
+        }
+    }
+    let (xr, yr) = (l.reg(x)?, l.reg(y)?);
+    let (sx, sy) = (sign_mask(l, xr), sign_mask(l, yr));
+    let (ax, ay) = (neg_where(l, xr, sx), neg_where(l, yr, sy));
+    if opc == op::S_DIV {
+        let q = udiv(l, Val::R(ax), Val::R(ay), false)?;
+        let q = l.reg(q)?;
+        let s = (l.val(1), 0);
+        l.emit(OpR::Lop3 { d: s, a: sx, b: SrcR::Reg(sy), c: VRZ, lut: 0x3c });
+        return Ok(Val::R(neg_where(l, q, s)));
+    }
+    let r = udiv(l, Val::R(ax), Val::R(ay), true)?;
+    let r = l.reg(r)?;
+    let r = neg_where(l, r, sx);
+    if opc == op::S_REM {
+        return Ok(Val::R(r));
+    }
+    // mod: a nonzero remainder whose sign differs from the divisor's moves by y.
+    let t = (l.val(1), 0);
+    l.emit(OpR::Lop3 { d: t, a: r, b: SrcR::Reg(yr), c: VRZ, lut: 0x3c });
+    let m = sign_mask(l, t);
+    let adj = (l.val(1), 0);
+    l.emit(OpR::Lop3 { d: adj, a: yr, b: SrcR::Reg(m), c: VRZ, lut: 0xc0 });
+    let sum = (l.val(1), 0);
+    l.emit(OpR::Iadd3 { d: sum, a: r, b: SrcR::Reg(adj), c: VRZ, neg_b: false });
+    l.emit(OpR::Isetp { p: P_DIV_FIX, a: r, b: SrcR::Imm(0), cmp: Cmp::Ne, signed: false, acc: VPT });
+    let d = (l.val(1), 0);
+    l.emit(OpR::Sel { d, a: sum, b: SrcR::Reg(r), p: P_DIV_FIX, not: false });
+    Ok(Val::R(d))
+}
+
+/// An atomic on a storage-buffer or shared element; `cmp` makes it a compare-and-swap.
+/// Returns the old value.
+fn atomic(l: &mut Lower, ptr: u32, op: AtomOp, signed: bool, v: Val, cmp: Option<Val>) -> Result<Val, Error> {
+    let data = l.reg(v)?;
+    let cmp = match cmp {
+        Some(c) => Some(l.reg(c)?),
+        None => None,
+    };
+    let d = (l.val(1), 0);
+    match l.get(ptr)? {
+        Val::BufPtr { binding, index, stride, offset } => {
+            let (addr, off) = l.address(binding, index, stride, offset)?;
+            match cmp {
+                Some(c) => l.emit(OpR::AtomgCas { d, addr, off, cmp: c, new: data }),
+                None => l.emit(OpR::Atomg { d, addr, off, data, op, signed }),
+            }
+        }
+        Val::SharedPtr { base, index } => {
+            let (addr, off) = l.shared_address(base, index);
+            match cmp {
+                Some(c) => l.emit(OpR::AtomsCas { d, addr, off, cmp: c, new: data }),
+                None => l.emit(OpR::Atoms { d, addr, off, data, op, signed }),
+            }
+        }
+        _ => return Err(Error::Shape("atomic on this kind of pointer (storage buffers and shared arrays only)")),
+    }
+    Ok(Val::R(d))
+}
+
+const TOO_MANY_PREDS: &str = "more than 4 conditions live at once";
+const OUT_OF_REGS: &str = "out of registers";
+/// Spill slots (4 bytes each) a kernel may use before Bobbin gives up.
+const MAX_SPILLS: u32 = 1024;
+
+/// Keeps the condition with the longest live range in a register (0 or 1) instead of
+/// a predicate: a SEL after each write, and an ISETP into a fresh, short-lived predicate
+/// before each read. Positions move as `hoist_invariants`' do.
+fn demote_pred(code: &mut Vec<VInstr>, widths: &mut Vec<u8>, label_at: &mut BTreeMap<u32, usize>, loops: &mut Vec<(usize, usize)>, next_pred: &mut u8) -> Result<(), Error> {
+    let mut prefs = Vec::new();
+    for (i, vi) in code.iter().enumerate() {
+        pred_refs(vi, i, &mut prefs);
+    }
+    let pr = ranges(VP_USER_MAX as usize, &mut prefs, loops);
+    let victim = pr
+        .iter()
+        .enumerate()
+        .filter_map(|(p, r)| r.map(|(a, b)| (b - a, p)))
+        .max()
+        .filter(|&(len, _)| len > 1)
+        .map(|(_, p)| p as u8)
+        .ok_or(Error::Shape(TOO_MANY_PREDS))?;
+    let r = (widths.len() as u32, 0u8);
+    widths.push(1);
+    let mut fresh = || -> Result<u8, Error> {
+        if *next_pred >= VP_USER_MAX {
+            return Err(Error::Shape("too many conditions"));
+        }
+        *next_pred += 1;
+        Ok(*next_pred - 1)
+    };
+    let mut out = Vec::with_capacity(code.len() + 8);
+    let mut start_new = alloc::vec![0usize; code.len() + 1];
+    let mut self_new = alloc::vec![0usize; code.len() + 1];
+    for (i, vi) in code.iter().enumerate() {
+        start_new[i] = out.len();
+        let (mut reads, mut writes) = (false, false);
+        if vi.pred.map(|g| g.0) == Some(victim) {
+            reads = true;
+        }
+        vi.op.preds(&mut |p, def| {
+            if p == victim {
+                if def { writes = true } else { reads = true }
+            }
+        });
+        let mut vi = *vi;
+        if reads {
+            let q = fresh()?;
+            out.push(VInstr { pred: None, op: OpR::Isetp { p: q, a: r, b: SrcR::Imm(0), cmp: Cmp::Ne, signed: false, acc: VPT }, target: None });
+            if let Some((g, n)) = vi.pred {
+                if g == victim {
+                    vi.pred = Some((q, n));
+                }
+            }
+            // Reads only: a write of the victim keeps its own name.
+            vi.op = match vi.op {
+                OpR::Isetp { p, a, b, cmp, signed, acc } if acc == victim => OpR::Isetp { p, a, b, cmp, signed, acc: q },
+                OpR::Sel { d, a, b, p, not } if p == victim => OpR::Sel { d, a, b, p: q, not },
+                OpR::Vote { d, p, src, mode } if src.0 == victim => OpR::Vote { d, p, src: (q, src.1), mode },
+                OpR::Plop3 { p, a, b, c, lut } => {
+                    let m = |x: (u8, bool)| if x.0 == victim { (q, x.1) } else { x };
+                    OpR::Plop3 { p, a: m(a), b: m(b), c: m(c), lut }
+                }
+                other => other,
+            };
+        }
+        self_new[i] = out.len();
+        out.push(vi);
+        if writes {
+            out.push(VInstr { pred: vi.pred, op: OpR::Sel { d: r, a: VRZ, b: SrcR::Imm(1), p: victim, not: true }, target: None });
+        }
+    }
+    start_new[code.len()] = out.len();
+    self_new[code.len()] = out.len();
+    for at in label_at.values_mut() {
+        *at = start_new[*at];
+    }
+    for lp in loops.iter_mut() {
+        *lp = (self_new[lp.0], self_new[lp.1]);
+    }
+    *code = out;
+    Ok(())
+}
+
+/// Moves one value to local memory: of those live across the point of most pressure,
+/// the one with the longest range per reference (32-bit values first). After each
+/// write it is stored to its slots (`STL`, one per 32-bit part); each instruction that
+/// reads it, writes it under a guard (other lanes keep the old value) or writes only
+/// part of it first loads it into fresh registers (`LDL`). Returns the slots used.
+fn spill_reg(
+    code: &mut Vec<VInstr>,
+    widths: &mut Vec<u8>,
+    label_at: &mut BTreeMap<u32, usize>,
+    loops: &mut Vec<(usize, usize)>,
+    temps: &mut BTreeSet<u32>,
+    slot: u32,
+) -> Result<u32, Error> {
+    let vr = live_ranges(code, widths, loops);
+    let n = widths.len();
+    let (mut wide, mut nrefs) = (alloc::vec![false; n], alloc::vec![0u32; n]);
+    for vi in code.iter() {
+        vi.op.regs(&mut |r: VReg, _, w| {
+            if r != VRZ {
+                wide[r.0 as usize] |= w != 1 || r.1 != 0;
+                nrefs[r.0 as usize] += 1;
+            }
+        });
+    }
+    let mut delta = alloc::vec![0i64; code.len() + 2];
+    for (v, r) in vr.iter().enumerate() {
+        if let Some((a, b)) = r {
+            delta[*a] += widths[v] as i64;
+            delta[*b + 1] -= widths[v] as i64;
+        }
+    }
+    let (mut live, mut peak, mut at) = (0i64, -1i64, 0usize);
+    for (i, d) in delta.iter().enumerate().take(code.len()) {
+        live += d;
+        if live > peak {
+            peak = live;
+            at = i;
+        }
+    }
+    let victim = vr
+        .iter()
+        .enumerate()
+        .filter_map(|(v, r)| {
+            let (a, b) = (*r)?;
+            let ok = a <= at && at <= b && b > a + 1 && !temps.contains(&(v as u32));
+            let plain = widths[v] == 1 && !wide[v];
+            ok.then(|| (plain, ((b - a) as u64) * 1024 / nrefs[v].max(1) as u64, v as u32))
+        })
+        .max()
+        .map(|(_, _, v)| v)
+        .ok_or(Error::Shape(OUT_OF_REGS))?;
+    let w = widths[victim as usize];
+    let plain = w == 1 && !wide[victim as usize];
+    let off = (slot * 4) as i32;
+    // A constant is made again where it is read instead of kept in memory.
+    let mut defs = code.iter().enumerate().filter(|(_, vi)| {
+        let mut d = false;
+        vi.op.regs(&mut |r: VReg, def, _| d |= def && r.0 == victim && r != VRZ);
+        d
+    });
+    let remat = match (defs.next(), defs.next()) {
+        (Some((at, vi)), None) if plain && vi.pred.is_none() => match vi.op {
+            OpR::Mov { s: SrcR::Imm(k), .. } => Some((at, k)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(code.len() + 16);
+    let mut start_new = alloc::vec![0usize; code.len() + 1];
+    let mut self_new = alloc::vec![0usize; code.len() + 1];
+    for (i, vi) in code.iter().enumerate() {
+        start_new[i] = out.len();
+        let (mut reads, mut writes) = (false, false);
+        vi.op.regs(&mut |r: VReg, def, _| {
+            if r.0 == victim && r != VRZ {
+                if def { writes = true } else { reads = true }
+            }
+        });
+        let mut vi = *vi;
+        if let Some((def_at, k)) = remat {
+            self_new[i] = out.len();
+            if i == def_at {
+                out.push(VInstr { pred: vi.pred, op: OpR::Nop, target: None });
+                continue;
+            }
+            if reads {
+                let t = widths.len() as u32;
+                widths.push(1);
+                temps.insert(t);
+                out.push(VInstr { pred: None, op: OpR::Mov { d: (t, 0), s: SrcR::Imm(k) }, target: None });
+                self_new[i] = out.len();
+                vi.op = vi.op.map(|r: VReg| if r.0 == victim && r != VRZ { (t, r.1) } else { r });
+            }
+            out.push(vi);
+            continue;
+        }
+        if reads || writes {
+            let t = widths.len() as u32;
+            widths.push(w);
+            temps.insert(t);
+            if reads || vi.pred.is_some() || !plain {
+                for k in 0..w {
+                    out.push(VInstr { pred: None, op: OpR::Ldl { d: (t, k), addr: VRZ, off: off + 4 * k as i32 }, target: None });
+                }
+            }
+            vi.op = vi.op.map(|r: VReg| if r.0 == victim && r != VRZ { (t, r.1) } else { r });
+            self_new[i] = out.len();
+            out.push(vi);
+            if writes {
+                for k in 0..w {
+                    out.push(VInstr { pred: None, op: OpR::Stl { addr: VRZ, data: (t, k), off: off + 4 * k as i32 }, target: None });
+                }
+            }
+        } else {
+            self_new[i] = out.len();
+            out.push(vi);
+        }
+    }
+    start_new[code.len()] = out.len();
+    self_new[code.len()] = out.len();
+    for at in label_at.values_mut() {
+        *at = start_new[*at];
+    }
+    for lp in loops.iter_mut() {
+        *lp = (start_new[lp.0], self_new[lp.1]);
+    }
+    *code = out;
+    Ok(if remat.is_some() { 0 } else { w as u32 })
+}
+
+// ---- Subgroups: votes, ballots, shuffles, reductions and scans on 32-lane warps ----
+
+/// One subgroup operation (SPIR-V 1.3 GroupNonUniform*). Like subgroupAdd, every lane of
+/// the warp must take part: whole warps, not inside an `if`.
+fn subgroup(l: &mut Lower, o: u16, a: &[u32]) -> Result<Val, Error> {
+    let arg = |n: usize| a.get(n).copied().ok_or(Error::Truncated);
+    if l.consts.get(&arg(2)?).copied() != Some(3) {
+        return Err(Error::Shape("subgroup operation at a scope other than the subgroup"));
+    }
+    if l.local.iter().product::<u32>() % 32 != 0 {
+        return Err(Error::Shape("subgroup operation needs a workgroup of whole 32-lane warps"));
+    }
+    if l.pred.is_some() {
+        return Err(Error::Shape("subgroup operation where some lanes are inactive"));
+    }
+    let ty = arg(0)?;
+    let float = l.is_float(ty);
+    let signed = l.is_signed(ty);
+    use op::*;
+    match o {
+        GROUP_NON_UNIFORM_ALL | GROUP_NON_UNIFORM_ANY => {
+            let c = l.cond(arg(3)?)?;
+            Ok(vote_pred(l, c, o == GROUP_NON_UNIFORM_ANY)?)
+        }
+        GROUP_NON_UNIFORM_BALLOT => {
+            let c = l.cond(arg(3)?)?;
+            let b = ballot(l, c)?;
+            Ok(Val::Vec { n: 4, r: [b, VRZ, VRZ, VRZ] })
+        }
+        GROUP_NON_UNIFORM_ELECT => {
+            // The lowest active lane: all lanes are active here, so lane 0.
+            let lane = l.builtin_comp(crate::spirv::builtin::SUBGROUP_LOCAL_INVOCATION_ID, 0)?;
+            let lane = l.reg(lane)?;
+            let p = l.new_pred()?;
+            l.emit(OpR::Isetp { p, a: lane, b: SrcR::Imm(0), cmp: Cmp::Eq, signed: false, acc: VPT });
+            Ok(Val::P(p, false))
+        }
+        GROUP_NON_UNIFORM_BALLOT_BIT_COUNT | GROUP_NON_UNIFORM_BALLOT_FIND_LSB | GROUP_NON_UNIFORM_BALLOT_FIND_MSB | GROUP_NON_UNIFORM_INVERSE_BALLOT => {
+            let at = if o == GROUP_NON_UNIFORM_BALLOT_BIT_COUNT { 4 } else { 3 };
+            let x = match l.get(arg(at)?)? {
+                Val::Vec { r, .. } => Val::R(r[0]),
+                v => v,
+            };
+            let s = l.reg(x)?;
+            let d = (l.val(1), 0);
+            match o {
+                GROUP_NON_UNIFORM_BALLOT_BIT_COUNT => {
+                    if arg(3)? != 0 {
+                        return Err(Error::Shape("ballot bit count other than reduce"));
+                    }
+                    l.emit(OpR::Popc { d, s });
+                }
+                GROUP_NON_UNIFORM_BALLOT_FIND_MSB => l.emit(OpR::Flo { d, s, sh: false }),
+                GROUP_NON_UNIFORM_BALLOT_FIND_LSB => {
+                    let r = (l.val(1), 0);
+                    l.emit(OpR::Brev { d: r, s });
+                    l.emit(OpR::Flo { d, s: r, sh: true });
+                }
+                _ => {
+                    // This lane's bit of the mask.
+                    let lane = l.builtin_comp(crate::spirv::builtin::SUBGROUP_LOCAL_INVOCATION_ID, 0)?;
+                    let lane = l.reg(lane)?;
+                    l.emit(OpR::Shf { d, a: s, s: SrcR::Reg(lane), right: true, signed: false });
+                    return bit0(l, d);
+                }
+            }
+            Ok(Val::R(d))
+        }
+        GROUP_NON_UNIFORM_BALLOT_BIT_EXTRACT => {
+            let x = match l.get(arg(3)?)? {
+                Val::Vec { r, .. } => Val::R(r[0]),
+                v => v,
+            };
+            let s = l.reg(x)?;
+            let i = l.get(arg(4)?)?;
+            let i = match i {
+                Val::K(k) => SrcR::Imm(k & 31),
+                v => SrcR::Reg(l.reg(v)?),
+            };
+            let d = (l.val(1), 0);
+            l.emit(OpR::Shf { d, a: s, s: i, right: true, signed: false });
+            bit0(l, d)
+        }
+        GROUP_NON_UNIFORM_BROADCAST | GROUP_NON_UNIFORM_SHUFFLE | GROUP_NON_UNIFORM_SHUFFLE_XOR | GROUP_NON_UNIFORM_SHUFFLE_UP | GROUP_NON_UNIFORM_SHUFFLE_DOWN => {
+            let (mode, clamp) = match o {
+                GROUP_NON_UNIFORM_SHUFFLE_XOR => (3, 0x1f),
+                GROUP_NON_UNIFORM_SHUFFLE_UP => (1, 0),
+                GROUP_NON_UNIFORM_SHUFFLE_DOWN => (2, 0x1f),
+                _ => (0, 0x1f),
+            };
+            let x = l.get(arg(3)?)?;
+            let lane = match l.get(arg(4)?)? {
+                Val::K(k) => SrcR::Imm(k & 31),
+                v => SrcR::Reg(l.reg(v)?),
+            };
+            l.lanes(x, Val::K(0), |l, x, _| {
+                let a = l.reg(x)?;
+                let d = (l.val(1), 0);
+                l.emit(OpR::Shfl { d, a, lane, mode, clamp });
+                Ok(Val::R(d))
+            })
+        }
+        GROUP_NON_UNIFORM_BROADCAST_FIRST => {
+            // Every lane is active here: lane 0.
+            let x = l.get(arg(3)?)?;
+            l.lanes(x, Val::K(0), |l, x, _| {
+                let a = l.reg(x)?;
+                let d = (l.val(1), 0);
+                l.emit(OpR::Shfl { d, a, lane: SrcR::Imm(0), mode: 0, clamp: 0x1f });
+                Ok(Val::R(d))
+            })
+        }
+        GROUP_NON_UNIFORM_LOGICAL_AND | GROUP_NON_UNIFORM_LOGICAL_OR | GROUP_NON_UNIFORM_LOGICAL_XOR => {
+            if arg(3)? != 0 {
+                return Err(Error::Shape("boolean subgroup scan"));
+            }
+            let c = l.cond(arg(4)?)?;
+            match o {
+                GROUP_NON_UNIFORM_LOGICAL_AND => vote_pred(l, c, false),
+                GROUP_NON_UNIFORM_LOGICAL_OR => vote_pred(l, c, true),
+                _ => {
+                    let b = ballot(l, c)?;
+                    let d = (l.val(1), 0);
+                    l.emit(OpR::Popc { d, s: b });
+                    bit0(l, d)
+                }
+            }
+        }
+        _ => {
+            // Arithmetic: reduce (0), inclusive scan (1), exclusive scan (2).
+            let group = arg(3)?;
+            if group > 2 || a.len() > 5 {
+                return Err(Error::Shape("clustered or partitioned subgroup operation"));
+            }
+            let x = l.get(arg(4)?)?;
+            l.lanes(x, Val::K(0), |l, x, _| {
+                let v = l.reg(x)?;
+                let v = if group == 0 { warp_reduce(l, o, v, float, signed)? } else { warp_scan(l, o, v, group == 2)? };
+                Ok(Val::R(v))
+            })
+        }
+    }
+}
+
+/// `d & 1 != 0` as a condition.
+fn bit0(l: &mut Lower, d: VReg) -> Result<Val, Error> {
+    let m = (l.val(1), 0);
+    l.emit(OpR::Lop3 { d: m, a: d, b: SrcR::Imm(1), c: VRZ, lut: 0xc0 });
+    let p = l.new_pred()?;
+    l.emit(OpR::Isetp { p, a: m, b: SrcR::Imm(0), cmp: Cmp::Ne, signed: false, acc: VPT });
+    Ok(Val::P(p, false))
+}
+
+/// The warp's mask of lanes where `c` holds.
+fn ballot(l: &mut Lower, c: Cond) -> Result<VReg, Error> {
+    let d = (l.val(1), 0);
+    l.emit(OpR::Vote { d, p: VPT, src: c, mode: 1 });
+    Ok(d)
+}
+
+fn vote_pred(l: &mut Lower, c: Cond, any: bool) -> Result<Val, Error> {
+    let p = l.new_pred()?;
+    l.emit(OpR::Vote { d: VRZ, p, src: c, mode: any as u8 });
+    Ok(Val::P(p, false))
+}
+
+/// `d = a <op> b` for a subgroup arithmetic op.
+fn combine(l: &mut Lower, o: u16, a: VReg, b: VReg) -> Result<VReg, Error> {
+    use op::*;
+    let d = (l.val(1), 0);
+    let rb = SrcR::Reg(b);
+    l.emit(match o {
+        GROUP_NON_UNIFORM_I_ADD => OpR::Iadd3 { d, a, b: rb, c: VRZ, neg_b: false },
+        GROUP_NON_UNIFORM_F_ADD => OpR::Fadd { d, a, b: rb, neg_b: false },
+        GROUP_NON_UNIFORM_I_MUL => OpR::Imad { d, a, b: rb, c: VRZ, signed: false },
+        GROUP_NON_UNIFORM_F_MUL => OpR::Fmul { d, a, b: rb },
+        GROUP_NON_UNIFORM_S_MIN => OpR::Imnmx { d, a, b: rb, signed: true, max: false },
+        GROUP_NON_UNIFORM_U_MIN => OpR::Imnmx { d, a, b: rb, signed: false, max: false },
+        GROUP_NON_UNIFORM_S_MAX => OpR::Imnmx { d, a, b: rb, signed: true, max: true },
+        GROUP_NON_UNIFORM_U_MAX => OpR::Imnmx { d, a, b: rb, signed: false, max: true },
+        GROUP_NON_UNIFORM_F_MIN => OpR::Fmnmx { d, a, b: rb, max: false },
+        GROUP_NON_UNIFORM_F_MAX => OpR::Fmnmx { d, a, b: rb, max: true },
+        GROUP_NON_UNIFORM_BITWISE_AND => OpR::Lop3 { d, a, b: rb, c: VRZ, lut: 0xc0 },
+        GROUP_NON_UNIFORM_BITWISE_OR => OpR::Lop3 { d, a, b: rb, c: VRZ, lut: 0xfc },
+        GROUP_NON_UNIFORM_BITWISE_XOR => OpR::Lop3 { d, a, b: rb, c: VRZ, lut: 0x3c },
+        _ => return Err(Error::Unsupported(o)),
+    });
+    Ok(d)
+}
+
+/// The op's identity, for an exclusive scan's lane 0.
+fn identity(o: u16) -> Result<u32, Error> {
+    use op::*;
+    Ok(match o {
+        GROUP_NON_UNIFORM_I_ADD | GROUP_NON_UNIFORM_F_ADD | GROUP_NON_UNIFORM_BITWISE_OR | GROUP_NON_UNIFORM_BITWISE_XOR | GROUP_NON_UNIFORM_U_MAX => 0,
+        GROUP_NON_UNIFORM_I_MUL => 1,
+        GROUP_NON_UNIFORM_F_MUL => 0x3f80_0000,
+        GROUP_NON_UNIFORM_S_MIN => 0x7fff_ffff,
+        GROUP_NON_UNIFORM_U_MIN | GROUP_NON_UNIFORM_BITWISE_AND => u32::MAX,
+        GROUP_NON_UNIFORM_S_MAX => 0x8000_0000,
+        GROUP_NON_UNIFORM_F_MIN => 0x7f80_0000,
+        GROUP_NON_UNIFORM_F_MAX => 0xff80_0000,
+        _ => return Err(Error::Unsupported(o)),
+    })
+}
+
+/// A butterfly over the 32 lanes: every lane ends with the whole warp's result.
+fn warp_reduce(l: &mut Lower, o: u16, mut v: VReg, _float: bool, _signed: bool) -> Result<VReg, Error> {
+    for lane in [16u8, 8, 4, 2, 1] {
+        let t = (l.val(1), 0);
+        l.emit(OpR::ShflBfly { d: t, a: v, lane });
+        v = combine(l, o, v, t)?;
+    }
+    Ok(v)
+}
+
+/// Hillis-Steele: lane i combines lane i - k for k = 1, 2, 4, 8, 16 (inclusive); an
+/// exclusive scan then shifts up by one, lane 0 taking the identity.
+fn warp_scan(l: &mut Lower, o: u16, mut v: VReg, exclusive: bool) -> Result<VReg, Error> {
+    let lane = l.builtin_comp(crate::spirv::builtin::SUBGROUP_LOCAL_INVOCATION_ID, 0)?;
+    let lane = l.reg(lane)?;
+    for k in [1u32, 2, 4, 8, 16] {
+        let t = (l.val(1), 0);
+        l.emit(OpR::Shfl { d: t, a: v, lane: SrcR::Imm(k), mode: 1, clamp: 0 });
+        let n = combine(l, o, v, t)?;
+        let p = l.new_pred()?;
+        l.emit(OpR::Isetp { p, a: lane, b: SrcR::Imm(k), cmp: Cmp::Ge, signed: false, acc: VPT });
+        let d = (l.val(1), 0);
+        l.emit(OpR::Sel { d, a: n, b: SrcR::Reg(v), p, not: false });
+        v = d;
+    }
+    if exclusive {
+        let t = (l.val(1), 0);
+        l.emit(OpR::Shfl { d: t, a: v, lane: SrcR::Imm(1), mode: 1, clamp: 0 });
+        let p = l.new_pred()?;
+        l.emit(OpR::Isetp { p, a: lane, b: SrcR::Imm(0), cmp: Cmp::Eq, signed: false, acc: VPT });
+        let d = (l.val(1), 0);
+        l.emit(OpR::Sel { d, a: t, b: SrcR::Imm(identity(o)?), p, not: true });
+        v = d;
+    }
+    Ok(v)
 }
