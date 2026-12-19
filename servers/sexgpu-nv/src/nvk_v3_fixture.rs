@@ -1220,8 +1220,8 @@ impl<'a> Service<'a> {
                 if n <= 3 || n % 1024 == 0 {
                     let xid = session.first_error_log().map(|e| (e.exception, e.runlist, e.chid));
                     log!(
-                        "{} phase=wait_events point={} reason={:?} fault={:?} xid={:?} n={}",
-                        LABEL, point, error, session.first_fault(), xid, n
+                        "{} phase=wait_events context={} point={} reason={:?} fault={:?} xid={:?} n={}",
+                        LABEL, k, point, error, session.first_fault(), xid, n
                     );
                 }
                 return v3::LOST;
