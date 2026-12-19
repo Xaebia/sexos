@@ -52,48 +52,12 @@ impl ProgramVram {
     /// `pool` must come from the service's exclusive VRAM allocator and stay
     /// reserved for this GPU epoch.
     pub fn new(pool: Range<u64>) -> Result<Self, Error> {
-        let mut uninit = core::mem::MaybeUninit::<Self>::uninit();
-        // SAFETY: `uninit` points to valid, aligned storage for `Self`.
-        unsafe { Self::init_in_place(uninit.as_mut_ptr(), pool)? };
-        // SAFETY: `init_in_place` initialized every field.
-        Ok(unsafe { uninit.assume_init() })
-    }
-
-    /// Allocate and initialize [`ProgramVram`] directly on the heap, avoiding any
-    /// 32 KiB stack allocation.
-    pub fn boxed(pool: Range<u64>) -> Result<alloc::boxed::Box<Self>, Error> {
-        let layout = core::alloc::Layout::new::<Self>();
-        // SAFETY: `Self` is non-zero-sized.
-        let raw = unsafe { alloc::alloc::alloc(layout) as *mut Self };
-        if raw.is_null() {
-            alloc::alloc::handle_alloc_error(layout);
-        }
-        // SAFETY: `raw` points to valid, aligned, writable memory for `Self`.
-        if let Err(e) = unsafe { Self::init_in_place(raw, pool) } {
-            unsafe { alloc::alloc::dealloc(raw as *mut u8, layout) };
-            return Err(e);
-        }
-        // SAFETY: `init_in_place` initialized all fields of `Self`.
-        Ok(unsafe { alloc::boxed::Box::from_raw(raw) })
-    }
-
-    /// Initialize [`ProgramVram`] directly into `dst` (e.g. static BSS or heap `Box`),
-    /// avoiding a 32 KiB stack temporary on no_std service threads.
-    ///
-    /// # Safety
-    /// `dst` must be valid, writable, and properly aligned for `ProgramVram`.
-    pub unsafe fn init_in_place(dst: *mut Self, pool: Range<u64>) -> Result<(), Error> {
         let bytes = pool.end.checked_sub(pool.start).ok_or(Error::Gsp("invalid program VRAM pool"))?;
         if pool.start % CHUNK != 0 || bytes % CHUNK != 0 || bytes == 0
             || bytes / CHUNK > MAX_CHUNKS as u64 || pool.end > 1 << 37 {
             return Err(Error::Gsp("invalid program VRAM pool"));
         }
-        unsafe {
-            core::ptr::addr_of_mut!((*dst).base).write(pool.start);
-            core::ptr::addr_of_mut!((*dst).chunks).write((bytes / CHUNK) as usize);
-            core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).owner) as *mut u8, FREE, OWNER_BYTES);
-        }
-        Ok(())
+        Ok(Self { base: pool.start, chunks: (bytes / CHUNK) as usize, owner: [FREE; OWNER_BYTES] })
     }
 
     #[inline]

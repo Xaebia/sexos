@@ -34,7 +34,7 @@ pub const VA_USABLE_END: u64 = 1 << 38;
 pub const VA_REPLAY_START: u64 = 1 << 38;
 pub const VA_REPLAY_END: u64 = 1 << 39;
 
-pub const MAX_PINS: usize = 64;
+pub const MAX_PINS: usize = 256;
 pub const MAX_PIN_PAGES: u64 = 4096;
 pub const MAX_MAPPINGS: usize = 512;
 pub const MAX_SPARSE: usize = 64;
@@ -114,37 +114,6 @@ impl PinTable {
             mappings: [None; MAX_MAPPINGS],
             sparse: [None; MAX_SPARSE],
             next_object: 1,
-        }
-    }
-
-    /// Allocate and initialize [`PinTable`] directly on the heap, avoiding any stack temporary.
-    pub fn boxed() -> alloc::boxed::Box<Self> {
-        let layout = core::alloc::Layout::new::<Self>();
-        // SAFETY: `Self` is non-zero-sized.
-        let raw = unsafe { alloc::alloc::alloc(layout) as *mut Self };
-        if raw.is_null() {
-            alloc::alloc::handle_alloc_error(layout);
-        }
-        // SAFETY: `raw` points to valid, aligned, writable memory for `Self`.
-        unsafe { Self::init_in_place(raw) };
-        // SAFETY: `init_in_place` initialized all fields.
-        unsafe { alloc::boxed::Box::from_raw(raw) }
-    }
-
-    /// Initialize [`PinTable`] directly into `dst` (e.g. static BSS or heap `Box`),
-    /// avoiding a ~22 KiB stack temporary.
-    ///
-    /// # Safety
-    /// `dst` must be valid, writable, and properly aligned for `PinTable`.
-    pub unsafe fn init_in_place(dst: *mut Self) {
-        unsafe {
-            let pins = core::ptr::addr_of_mut!((*dst).pins) as *mut Option<Pin>;
-            for i in 0..MAX_PINS { pins.add(i).write(None); }
-            let mappings = core::ptr::addr_of_mut!((*dst).mappings) as *mut Option<Mapping>;
-            for i in 0..MAX_MAPPINGS { mappings.add(i).write(None); }
-            let sparse = core::ptr::addr_of_mut!((*dst).sparse) as *mut Option<SparseRange>;
-            for i in 0..MAX_SPARSE { sparse.add(i).write(None); }
-            core::ptr::addr_of_mut!((*dst).next_object).write(1);
         }
     }
 
@@ -487,42 +456,6 @@ impl PageTablePool {
         Self { vram, slot, current: None }
     }
 
-    /// Allocate and initialize [`PageTablePool`] directly on the heap, avoiding any
-    /// 32 KiB `ProgramVram` stack allocation.
-    pub fn boxed(pool: Range<u64>, slot: ProgramSlot) -> Result<alloc::boxed::Box<Self>, Error> {
-        let layout = core::alloc::Layout::new::<Self>();
-        // SAFETY: `Self` is non-zero-sized.
-        let raw = unsafe { alloc::alloc::alloc(layout) as *mut Self };
-        if raw.is_null() {
-            alloc::alloc::handle_alloc_error(layout);
-        }
-        // SAFETY: `raw` points to valid, aligned, writable memory for `Self`.
-        if let Err(e) = unsafe { Self::init_in_place(raw, pool, slot) } {
-            unsafe { alloc::alloc::dealloc(raw as *mut u8, layout) };
-            return Err(e);
-        }
-        // SAFETY: `init_in_place` initialized all fields.
-        Ok(unsafe { alloc::boxed::Box::from_raw(raw) })
-    }
-
-    /// Initialize [`PageTablePool`] directly into `dst`, avoiding a 32 KiB
-    /// `ProgramVram` stack temporary on no_std service threads.
-    ///
-    /// # Safety
-    /// `dst` must be valid, writable, and properly aligned for `PageTablePool`.
-    pub unsafe fn init_in_place(
-        dst: *mut Self,
-        pool: Range<u64>,
-        slot: ProgramSlot,
-    ) -> Result<(), Error> {
-        unsafe {
-            ProgramVram::init_in_place(core::ptr::addr_of_mut!((*dst).vram), pool)?;
-            core::ptr::addr_of_mut!((*dst).slot).write(slot);
-            core::ptr::addr_of_mut!((*dst).current).write(None);
-        }
-        Ok(())
-    }
-
     pub fn pool_extent(&self) -> Range<u64> {
         self.vram.pool()
     }
@@ -564,7 +497,7 @@ struct LeafEntry {
 pub struct DynamicVas {
     local: Range<u64>,
     root: u64,
-    pool: Option<alloc::boxed::Box<PageTablePool>>,
+    pool: Option<PageTablePool>,
     replay_pd1: Option<u64>,
     pd0s: [Option<Pd0Entry>; MAX_DYNAMIC_PD0],
     leaves: [LeafEntry; MAX_DYNAMIC_LEAVES],
@@ -573,55 +506,14 @@ pub struct DynamicVas {
 
 impl DynamicVas {
     pub fn new(local: Range<u64>, root: u64, pool: Option<PageTablePool>) -> Self {
-        let mut uninit = core::mem::MaybeUninit::<Self>::uninit();
-        // SAFETY: `uninit` points to valid, aligned storage for `Self`.
-        unsafe { Self::init_in_place(uninit.as_mut_ptr(), local, root, pool.map(alloc::boxed::Box::new)) };
-        // SAFETY: `init_in_place` initialized every field.
-        unsafe { uninit.assume_init() }
-    }
-
-    /// Allocate and initialize [`DynamicVas`] directly on the heap (zero stack temporaries).
-    pub fn boxed(
-        local: Range<u64>,
-        root: u64,
-        pool: Option<alloc::boxed::Box<PageTablePool>>,
-    ) -> alloc::boxed::Box<Self> {
-        let layout = core::alloc::Layout::new::<Self>();
-        // SAFETY: `Self` is non-zero-sized.
-        let raw = unsafe { alloc::alloc::alloc(layout) as *mut Self };
-        if raw.is_null() {
-            alloc::alloc::handle_alloc_error(layout);
-        }
-        // SAFETY: `raw` points to valid, aligned, writable memory for `Self`.
-        unsafe { Self::init_in_place(raw, local, root, pool) };
-        // SAFETY: `init_in_place` initialized all fields.
-        unsafe { alloc::boxed::Box::from_raw(raw) }
-    }
-
-    /// Initialize [`DynamicVas`] directly into `dst` (e.g. static BSS or heap `Box`),
-    /// avoiding a ~33 KiB stack temporary.
-    ///
-    /// # Safety
-    /// `dst` must be valid, writable, and properly aligned for `DynamicVas`.
-    pub unsafe fn init_in_place(
-        dst: *mut Self,
-        local: Range<u64>,
-        root: u64,
-        pool: Option<alloc::boxed::Box<PageTablePool>>,
-    ) {
-        unsafe {
-            core::ptr::addr_of_mut!((*dst).local).write(local);
-            core::ptr::addr_of_mut!((*dst).root).write(root);
-            core::ptr::addr_of_mut!((*dst).pool).write(pool);
-            core::ptr::addr_of_mut!((*dst).replay_pd1).write(None);
-            let pd0s = core::ptr::addr_of_mut!((*dst).pd0s) as *mut Option<Pd0Entry>;
-            for i in 0..MAX_DYNAMIC_PD0 { pd0s.add(i).write(None); }
-            core::ptr::write_bytes(
-                core::ptr::addr_of_mut!((*dst).leaves) as *mut u8,
-                0,
-                MAX_DYNAMIC_LEAVES * core::mem::size_of::<LeafEntry>(),
-            );
-            core::ptr::addr_of_mut!((*dst).leaves_len).write(0);
+        Self {
+            local,
+            root,
+            pool,
+            replay_pd1: None,
+            pd0s: [None; MAX_DYNAMIC_PD0],
+            leaves: [LeafEntry { va_2m: 0, phys: 0 }; MAX_DYNAMIC_LEAVES],
+            leaves_len: 0,
         }
     }
 

@@ -137,18 +137,6 @@ impl Queues {
         self.push_record(s, scratch, function, payload, 0)
     }
 
-    /// Queue an RPC whose payload is built directly inside `scratch` (zero stack buffer).
-    pub fn push_with(
-        &mut self,
-        s: &mut [u8],
-        scratch: &mut [u8],
-        function: u32,
-        payload_len: usize,
-        fill: impl FnOnce(&mut [u8]) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        self.push_record_with(s, scratch, function, payload_len, 0, fill)
-    }
-
     /// Queue a single RPC record with an explicit RPC header `sequence` (`rpc_seq`).
     /// Used for both single-element RPCs and multi-element continuation records.
     pub fn push_record(
@@ -159,23 +147,7 @@ impl Queues {
         payload: &[u8],
         rpc_seq: u32,
     ) -> Result<(), Error> {
-        self.push_record_with(s, scratch, function, payload.len(), rpc_seq, |dst| {
-            dst.copy_from_slice(payload);
-            Ok(())
-        })
-    }
-
-    /// Queue a single RPC record, writing its payload directly into `scratch`.
-    pub fn push_record_with(
-        &mut self,
-        s: &mut [u8],
-        scratch: &mut [u8],
-        function: u32,
-        payload_len: usize,
-        rpc_seq: u32,
-        fill: impl FnOnce(&mut [u8]) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        let rpc_len = RPC_HDR + payload_len;
+        let rpc_len = RPC_HDR + payload.len();
         let len = (ELEM_HDR + crate::align_up(rpc_len as u64, 8) as usize).div_ceil(PAGE) * PAGE;
         if len > MAX_MSG || scratch.len() < len { return Err(Error::QueueFull); }
         let pages = (len / PAGE) as u32;
@@ -192,7 +164,7 @@ impl Queues {
         wr32(e, r + 16, 0xffff_ffff);
         wr32(e, r + 20, 0xffff_ffff);
         wr32(e, r + 24, rpc_seq);
-        fill(&mut e[r + RPC_HDR..r + rpc_len])?;
+        e[r + RPC_HDR..r + rpc_len].copy_from_slice(payload);
         let c = checksum(e);
         wr32(e, 32, c);
         self.seq = self.seq.wrapping_add(1);

@@ -12,9 +12,10 @@ sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"
 linked_list_allocator = "0.10.5"
 
 [features]
-# Hybrid graphics + default NVK v3 GPU service: every default NVIDIA build
-# serves NVK v3 programs and gives the RTX back live on RELEASE_OP.
-default = ["gpu-clean-release", "nvk-program-service"]
+# Hybrid graphics: every NVIDIA build can give the RTX back live (proven on
+# the x17, dgpu-release-run2 v372). Diagnostic chains that never reach the
+# plain serve loop are unaffected.
+default = ["gpu-clean-release"]
 diagnostic-boot-vtd-samples = []
 diagnostic-ga104-flush-page = []
 diagnostic-gsp-empty-start = ["diagnostic-boot-vtd-samples"]
@@ -102,9 +103,8 @@ diagnostic-nvk-program-wait = ["diagnostic-nvk-program-channels"]
 diagnostic-nvk-program-vram = ["diagnostic-nvk-program-channels"]
 # Step 5: program completion wakes sexgpu-nv by MSI (Graphics non-stall vector).
 diagnostic-nvk-program-irq = ["diagnostic-nvk-program-channels"]
-# Production NVK v3 service integrated into gpu-clean-release / serve_until_release.
-# (The standalone two-program proof remains opt-in under `diagnostic-nvk-program-channels`.)
-nvk-program-service = ["diagnostic-ga104-flush-page"]
+# Program 1 serves NVK v3 rings to program rows (nvkpin, Mesa) after program 0 closes.
+nvk-program-service = ["diagnostic-nvk-program-channels"]
 diagnostic-compute-gr-mesa-add-one = ["diagnostic-compute-gr-fresh-token"]
 diagnostic-compute-gr-vram-add-one = ["diagnostic-compute-gr-fresh-token"]
 nvk-submit-service = ["diagnostic-compute-gr-mesa-add-one"]

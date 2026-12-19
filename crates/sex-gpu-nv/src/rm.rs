@@ -355,28 +355,12 @@ impl<'m, 'a> Session<'m, 'a> {
     /// Send `function` with `payload` and wait for GSP-RM's answer to it; returns the
     /// answer's payload. Sequencer scripts are run meanwhile, other messages skipped.
     pub fn call(&mut self, m: &mut impl Mmio, c: &mut impl Clock, function: u32, payload: &[u8]) -> Result<&[u8], Error> {
-        self.call_with(m, c, function, payload.len(), |dst| {
-            dst.copy_from_slice(payload);
-            Ok(())
-        })
-    }
-
-    /// Like [`Self::call`], building the RPC payload directly inside `self.mem.scratch`
-    /// so callers avoid allocating large request buffers on the stack.
-    pub fn call_with(
-        &mut self,
-        m: &mut impl Mmio,
-        c: &mut impl Clock,
-        function: u32,
-        payload_len: usize,
-        fill: impl FnOnce(&mut [u8]) -> Result<(), Error>,
-    ) -> Result<&[u8], Error> {
         if self.awaiting_reply { return Err(Error::Gsp("previous RPC reply remains outstanding")); }
         c.checkpoint()?;
         let half = self.mem.scratch.len() / 2;
         {
             let (tx, _) = self.mem.scratch.split_at_mut(half);
-            self.q.push_with(self.mem.shm.cpu, tx, function, payload_len, fill)?;
+            self.q.push(self.mem.shm.cpu, tx, function, payload)?;
         }
         self.awaiting_reply = true;
         GSP.wr(m, regs::falcon::QUEUE_HEAD0, 0);
@@ -456,22 +440,18 @@ impl<'m, 'a> Session<'m, 'a> {
 
     /// What GSP-RM found while starting: the GPU's name, memory, units, handles.
     pub fn static_info(&mut self, m: &mut impl Mmio, c: &mut impl Clock) -> Result<StaticInfo, Error> {
-        let r = self.call_with(m, c, FN_GET_GSP_STATIC_INFO, STATIC_INFO_SIZE, |buf| {
-            buf.fill(0);
-            Ok(())
-        })?;
+        let req = [0u8; STATIC_INFO_SIZE];
+        let r = self.call(m, c, FN_GET_GSP_STATIC_INFO, &req)?;
         StaticInfo::parse(r)
     }
 
     /// Allocate an RM object; `params` is the class's allocation structure.
     pub fn alloc(&mut self, m: &mut impl Mmio, c: &mut impl Clock, client: u32, parent: u32, object: u32, class: u32, params: &[u8]) -> Result<(), Error> {
+        let mut req = [0u8; ALLOC_HDR + 128];
         let n = ALLOC_HDR + params.len();
-        let max_tx = (self.mem.scratch.len() / 2).saturating_sub(msgq::ELEM_HDR + msgq::RPC_HDR);
-        if n > max_tx { return Err(Error::BufferTooSmall { need: n, have: max_tx }); }
-        let r = self.call_with(m, c, FN_GSP_RM_ALLOC, n, |req| {
-            alloc_request(req, client, parent, object, class, params);
-            Ok(())
-        })?;
+        if n > req.len() { return Err(Error::BufferTooSmall { need: n, have: req.len() }); }
+        alloc_request(&mut req[..n], client, parent, object, class, params);
+        let r = self.call(m, c, FN_GSP_RM_ALLOC, &req[..n])?;
         match rd32(r, 16) {
             Some(0) => Ok(()),
             Some(status) => Err(Error::Rm { what: class, status }),
@@ -706,21 +686,11 @@ impl<'m, 'a> Session<'m, 'a> {
     /// Run an RM control on `object`; returns the control's parameters as GSP-RM
     /// filled them in.
     pub fn control(&mut self, m: &mut impl Mmio, c: &mut impl Clock, client: u32, object: u32, cmd: u32, params: &[u8]) -> Result<&[u8], Error> {
-        let want = params.len();
-        let n = CONTROL_HDR + want;
-        let max_tx = (self.mem.scratch.len() / 2).saturating_sub(msgq::ELEM_HDR + msgq::RPC_HDR);
-        if n > max_tx { return Err(Error::BufferTooSmall { need: n, have: max_tx }); }
-        let r = self.call_with(m, c, FN_GSP_RM_CONTROL, n, |frame| {
-            control_header(frame, client, object, cmd, want);
-            frame[CONTROL_HDR..n].copy_from_slice(params);
-            Ok(())
-        })?;
-        match rd32(r, 12) {
-            Some(0) if r.len() >= CONTROL_HDR + want => Ok(&r[CONTROL_HDR..CONTROL_HDR + want]),
-            Some(0) => Err(Error::Gsp("RM_CONTROL reply too short")),
-            Some(status) => Err(Error::Rm { what: cmd, status }),
-            None => Err(Error::Gsp("RM_CONTROL reply too short")),
-        }
+        let mut req = [0u8; CONTROL_HDR + 512];
+        let n = CONTROL_HDR + params.len();
+        if n > req.len() { return Err(Error::BufferTooSmall { need: n, have: req.len() }); }
+        req[CONTROL_HDR..n].copy_from_slice(params);
+        self.control_frame(m, c, client, object, cmd, &mut req[..n])
     }
 
     /// Inventory the dedicated R535 NV40_I2C object's physical ports. This
@@ -843,17 +813,16 @@ impl<'m, 'a> Session<'m, 'a> {
                            client: u32, subdevice: u32) -> Result<&[u8], Error> {
         const CMD: u32 = 0x20800a32;
         const PARAMS: usize = 8 * 25 * 8;
-        let reply = self.call_with(m, c, FN_GSP_RM_CONTROL, CONTROL_HDR + PARAMS, |frame| {
-            control_header(frame, client, subdevice, CMD, PARAMS);
-            Ok(())
-        })?;
+        let mut frame = [0u8; CONTROL_HDR + PARAMS];
+        control_header(&mut frame, client, subdevice, CMD, PARAMS);
+        let reply = self.call(m, c, FN_GSP_RM_CONTROL, &frame)?;
         if rd32(reply, 0) != Some(client) || rd32(reply, 4) != Some(subdevice)
             || rd32(reply, 8) != Some(CMD) {
             return Err(Error::Gsp("uncorrelated R535 GR context inventory"));
         }
         match rd32(reply, 12) {
             Some(0) if rd32(reply, 16) == Some(PARAMS as u32)
-                && reply.len() == CONTROL_HDR + PARAMS => Ok(&reply[CONTROL_HDR..]),
+                && reply.len() == frame.len() => Ok(&reply[CONTROL_HDR..]),
             Some(0) => Err(Error::Gsp("invalid R535 GR context inventory size")),
             Some(status) => Err(Error::Rm { what: CMD, status }),
             None => Err(Error::Gsp("missing R535 GR context status")),
@@ -1064,17 +1033,16 @@ impl<'m, 'a> Session<'m, 'a> {
     /// Fetch the inline R535 device class list without passing a host pointer to RM.
     pub fn device_classes(&mut self, m: &mut impl Mmio, c: &mut impl Clock,
                           client: u32, device: u32) -> Result<DeviceClasses, Error> {
-        let reply = self.call_with(m, c, FN_GSP_RM_CONTROL, CONTROL_HDR + CLASS_LIST_PARAMS, |request| {
-            control_header(request, client, device, CTRL_GPU_GET_CLASSLIST_V2, CLASS_LIST_PARAMS);
-            Ok(())
-        })?;
+        let mut request = [0; CONTROL_HDR + CLASS_LIST_PARAMS];
+        control_header(&mut request, client, device, CTRL_GPU_GET_CLASSLIST_V2, CLASS_LIST_PARAMS);
+        let reply = self.call(m, c, FN_GSP_RM_CONTROL, &request)?;
         if rd32(reply, 0) != Some(client) || rd32(reply, 4) != Some(device)
             || rd32(reply, 8) != Some(CTRL_GPU_GET_CLASSLIST_V2) {
             return Err(Error::Gsp("unexpected RM class list reply"));
         }
         match rd32(reply, 12) {
             Some(0) if rd32(reply, 16) == Some(CLASS_LIST_PARAMS as u32)
-                && reply.len() == CONTROL_HDR + CLASS_LIST_PARAMS => DeviceClasses::parse(&reply[CONTROL_HDR..]),
+                && reply.len() == request.len() => DeviceClasses::parse(&reply[CONTROL_HDR..]),
             Some(status) if status != 0 => Err(Error::Rm { what: CTRL_GPU_GET_CLASSLIST_V2, status }),
             _ => Err(Error::Gsp("invalid RM class list reply length")),
         }
@@ -1133,17 +1101,16 @@ impl<'m, 'a> Session<'m, 'a> {
         if base >= DEVICE_TABLE_LIMIT || base % DEVICE_TABLE_ENTRIES != 0 {
             return Err(Error::Gsp("invalid FIFO base index"));
         }
+        let mut request = [0; CONTROL_HDR + DEVICE_TABLE_BYTES];
         let (client, object, cmd) = (s.internal_client, s.internal_subdevice, CTRL_FIFO_GET_DEVICE_INFO_TABLE);
-        let reply = self.call_with(m, c, FN_GSP_RM_CONTROL, CONTROL_HDR + DEVICE_TABLE_BYTES, |request| {
-            control_header(request, client, object, cmd, DEVICE_TABLE_BYTES);
-            wr32(request, CONTROL_HDR, base);
-            Ok(())
-        })?;
+        control_header(&mut request, client, object, cmd, DEVICE_TABLE_BYTES);
+        wr32(&mut request, CONTROL_HDR, base);
+        let reply = self.call(m, c, FN_GSP_RM_CONTROL, &request)?;
         if rd32(reply, 0) != Some(client) || rd32(reply, 4) != Some(object) || rd32(reply, 8) != Some(cmd) {
             return Err(Error::Gsp("unexpected FIFO table reply"));
         }
         match rd32(reply, 12) {
-            Some(0) if rd32(reply, 16) == Some(DEVICE_TABLE_BYTES as u32) && reply.len() == CONTROL_HDR + DEVICE_TABLE_BYTES =>
+            Some(0) if rd32(reply, 16) == Some(DEVICE_TABLE_BYTES as u32) && reply.len() == request.len() =>
                 DevicePage::parse(&reply[CONTROL_HDR..], base),
             Some(status) if status != 0 => Err(Error::Rm { what: cmd, status }),
             _ => Err(Error::Gsp("invalid FIFO table reply length")),
@@ -1162,16 +1129,15 @@ impl<'m, 'a> Session<'m, 'a> {
     /// control on the internal subdevice, entries indexed by position.
     pub fn gr_static_info(&mut self, m: &mut impl Mmio, c: &mut impl Clock,
                           s: &StaticInfo) -> Result<GrInfo, Error> {
+        let mut request = [0u8; CONTROL_HDR + GR_INFO_PARAMS];
         let (client, object, cmd) = (s.internal_client, s.internal_subdevice, CTRL_INTERNAL_STATIC_KGR_GET_INFO);
-        let reply = self.call_with(m, c, FN_GSP_RM_CONTROL, CONTROL_HDR + GR_INFO_PARAMS, |request| {
-            control_header(request, client, object, cmd, GR_INFO_PARAMS);
-            Ok(())
-        })?;
+        control_header(&mut request, client, object, cmd, GR_INFO_PARAMS);
+        let reply = self.call(m, c, FN_GSP_RM_CONTROL, &request)?;
         if rd32(reply, 0) != Some(client) || rd32(reply, 4) != Some(object) || rd32(reply, 8) != Some(cmd) {
             return Err(Error::Gsp("unexpected GR info reply"));
         }
         match rd32(reply, 12) {
-            Some(0) if rd32(reply, 16) == Some(GR_INFO_PARAMS as u32) && reply.len() == CONTROL_HDR + GR_INFO_PARAMS =>
+            Some(0) if rd32(reply, 16) == Some(GR_INFO_PARAMS as u32) && reply.len() == request.len() =>
                 GrInfo::parse(&reply[CONTROL_HDR..]),
             Some(status) if status != 0 => Err(Error::Rm { what: cmd, status }),
             _ => Err(Error::Gsp("invalid GR info reply length")),
