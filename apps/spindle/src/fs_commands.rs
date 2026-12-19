@@ -761,11 +761,16 @@ impl Client {
         if cmd == Cmd::Facts {
             self.cmd = None;
             if status != w::OK { say!(sb, "update status: {}", shown(w::message(status))); return true; }
+            let about = self.offset == sex_pdx::facts::ABOUT;
             let bytes = &region[data_at..data_at + (value as usize).min(w::DATA_MAX)];
             for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+                // ABOUT repeats slot= and version=; only its image lines are new.
+                if about && !line.starts_with(b"image") { continue; }
                 sex_pdx::serial_record!("[spindle.update.status] {}", shown(line));
                 for part in line.chunks(96) { sb.push(part); }
             }
+            // Then the running image's size and hash (`image=hashing N%` until Files is done).
+            if !about { self.cmd = Some(Cmd::Facts); self.next(sex_pdx::facts::KIND, sex_pdx::facts::ABOUT, 0); }
             return true;
         }
         if cmd == Cmd::Update {
