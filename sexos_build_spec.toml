@@ -1392,3 +1392,11 @@ artifacts = ["sexos-v1.0.0.iso"]
 id = "limine_bios_install"
 action = "limine_bios_install"
 artifacts = ["sexos-v1.0.0.iso"]
+
+# TEST-ONLY (megawave 6 lane P13, draft PR 1594 head c389369d): Fernbank Island,
+# x86_64-sex-std static PIE, sha256 2f372cb590f9b36517ad2d0863c184245402f8406f7d7cd9f114ade678ff8d01.
+[[stage]]
+id = "stage_fernbank_p13"
+action = "copy_file"
+src = "vendor/p13/fernbank"
+dst = "iso_root/programs/fernbank"
