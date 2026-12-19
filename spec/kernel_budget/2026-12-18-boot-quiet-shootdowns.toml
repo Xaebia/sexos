@@ -1,2 +1,2 @@
-change = 12
-reason = "Boot speed: while BOOT builds the system the other cores wait in limine_ap_entry, so a translation change needs no interrupt to them (6,872 synchronous shootdowns, about 1 s of a 1.17 s kernel boot on the x17 in image v514); each core forgets every translation when it leaves the wait. Megawave 6 lane P18."
+change = 31
+reason = "Boot speed: while BOOT builds the system the other cores wait in limine_ap_entry, so a translation change needs no interrupt to them (6,872 synchronous shootdowns on the x17, image v514; with this change 0 and the kernel's boot window fell from 1,141 ms to 965 ms in v518); each core forgets every translation when it leaves the wait. Also five more named parts on the [boot.kernel.cost] line (log, services, memory, grants, iommu), because 860 ms of that window is still unnamed. Megawave 6 lane P18."

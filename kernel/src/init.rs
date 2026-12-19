@@ -222,6 +222,7 @@ pub fn init() {
     let saddle_id = spawn_opt("/saddle", sex_pdx::pci_command::SADDLE_PD, sex_pdx::pci_command::SADDLE_KEY, "saddle", "senses");
     let sexgpu_id = spawn_opt(sex_pdx::nvidia_gpu::SERVICE_MODULE, sex_pdx::nvidia_gpu::GPU_PD, sex_pdx::nvidia_gpu::GPU_KEY, "sexgpu-nv", "core");
 
+    crate::boot_cost::lap(crate::boot_cost::Bucket::Services);
     // The fixed service routes (`sex_pdx::boot_routes`), made here and never at run time.
     serial_println!("[bootgraph.phase25.begin]");
     if sexdisp_id != 0 {
@@ -368,6 +369,7 @@ pub fn init() {
     crate::service_restart::capture(sexusb_id, 5);
     for (id, dom) in [(sexacpi_id, 50), (cufflinks_id, 52), (sexgpu_id, 53)] { crate::service_restart::capture(id, dom); }
     crate::program_records::init(silkshell_id);
+    crate::boot_cost::lap(crate::boot_cost::Bucket::Memory);
     assert!(sext_id != 0 && kaleido_id != 0 && sexbell_id != 0, "BOOT_PAGING_DOMAINS_MISSING");
     // The Shell's program route, the pager's clients and the Browser's fixed service edges.
     grant_routes(&sex_pdx::boot_routes::PAGING, &service_ids);
@@ -558,7 +560,9 @@ pub fn init() {
         serial_println!("[boot.browser.sources.readback] holder={} target={} entropy={} clock={} trust={} late_before_seal=1 typed_info=1 runtime_context=0 trust_profile={} trust_root_bytes={} trust_version={}",sexnet_id,plan.target(),plan.entropy_slot(),plan.clock_slot(),plan.trust_slot(),info.profile,info.root_bytes,info.version);
     }
     // Every device lease and DMA pool exists now: give each driver its DMA domain.
+    crate::boot_cost::lap(crate::boot_cost::Bucket::Grants);
     crate::iommu::init_boot();
+    crate::boot_cost::lap(crate::boot_cost::Bucket::Iommu);
     crate::boot_memory::seal_all();
 
     // Snapshot the actual kernel heap after all reserved images/grants exist.

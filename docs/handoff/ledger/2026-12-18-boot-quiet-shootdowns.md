@@ -17,3 +17,10 @@ translation it holds, global ones included, before it runs anything.
   still needs at least one for a retired program).
 - Expected on the x17: `shootdowns` near 0 in `[boot.kernel.cost]` and the window down by
   most of a second. Not booted on the x17 yet.
+
+## 2026-12-19: x17 result and more named parts
+x17 v518 (normal entry): `shootdowns=0`, kernel boot window 965 ms (v514: 1,141 ms with
+6,872 shootdowns). Only 105 ms of the window is named (spawn, zero, pci_walk), so the
+`[boot.kernel.cost]` line gains five parts: `log` (every logged line: formatting, log
+ring, screen; lies inside the others) and four consecutive stretches of `init`
+(`services`, `memory`, `grants`, `iommu`) through `boot_cost::lap`. Measurement only.
