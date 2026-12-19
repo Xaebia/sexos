@@ -105,7 +105,7 @@ jobs:
         set -eu
         src="$RUNNER_TEMP/nvk-pilot/mesa-25.0.3/src/nouveau/vulkan/nvkmd/sexos/sexos_nvk_rayquery_check.c"
         bld="$RUNNER_TEMP/nvk-pilot/mesa-build"
-        for n in 1 2 3 4 5 6 7 8 10 12 16 20 24 32 40 48 56 64 80 96 128 192; do
+        for n in $(seq 193 400); do
           sed -i -E "s/^#define NVK_RQ_CODE_PAD [0-9]+/#define NVK_RQ_CODE_PAD $n/" "$src"
           ninja -C "$bld" src/nouveau/vulkan/nvk_sexos_rayquery_check >/dev/null
           cp "$bld/src/nouveau/vulkan/nvk_sexos_rayquery_check" "$bld/src/nouveau/vulkan/nvk_sexos_rayquery_code${n}_check"
