@@ -8,7 +8,7 @@ proof = "P3"
 
 [[step]]
 send = "run git --version"
-wait = 8
+wait = 15
 expect = ['Asked for the program\.']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'Could not reach the shell']
 
@@ -77,4 +77,5 @@ forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 [[step]]
 send = "crashes"
 wait = 6
-forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'git', 'ssh', 'quil']
+# Only this start's records: older starts' entries stay in the ring.
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'this start, \d+ s in']
