@@ -1507,7 +1507,7 @@ index 1e11684..ec12680 100644
 +                           uint32_t invocations_y,
 +                           uint32_t invocations_z)
 +{
-+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer); if (1) return; /* DEBUG skeleton-probe */
++   static uint32_t nvk_dbg_pos; VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer); if (invocations_x != 0 && nvk_dbg_pos++ == 1) return; /* DEBUG skip-genir-probe */
 +   const struct nvk_shader *shader = cmd->state.cs.shader;
 +
 +   assert(invocations_y == 1 && invocations_z == 1);
