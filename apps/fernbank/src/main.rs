@@ -12,7 +12,7 @@
 //! [--project Game.fpproject] [--fullscreen] [--frames N] [--width W --height H]`.
 //! Serial lines for the x17 check, each ending in `app=fernbank` (so
 //! `hw fernbank` finds them): `[fpkit.start]`, `[fpkit.nvk]`, `[fpkit.stage]`,
-//! `[fpkit.ready]`, `[fpkit.frame]` (first four, then every 30th),
+//! `[fpkit.ready]` (with `ray_query=` and `water_rt=`), `[fpkit.frame]` (first four, then every 30th),
 //! `[fpkit.closed] frames=N`; `[fpkit.alive]` every 5 s from a watch thread
 //! (stage, frames, heap asked for); on failure `[fpkit.panic]`, `[fpkit.oom]`,
 //! `[fpkit.novulkan]` or `[fpkit.error]`.
@@ -212,7 +212,7 @@ fn main() {
         }
     };
     let (sw, sh) = session.size();
-    log(&format!("[fpkit.ready] {sw}x{sh} rate={}", session.sample_rate()));
+    log(&format!("[fpkit.ready] {sw}x{sh} rate={} {}", session.sample_rate(), session.gpu_summary()));
 
     stage(4);
     let mut sound = Sound::open();
