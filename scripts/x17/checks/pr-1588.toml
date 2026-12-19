@@ -17,11 +17,12 @@ wait = 6
 expect = ['VPN: up']
 
 [[step]]
-grep = '\[vpn\.up\] ok=1 endpoint=192\.0\.2\.1:51820 address=10\.66\.0\.2 dns=1'
-within = 10
+send = "hw vpn.up"
+wait = 6
+expect = ['\[vpn\.up\] ok=1 endpoint=192\.0\.2\.1:51820 address=10\.66\.0\.2 dns=1']
 
 [[step]]
-send = "fetch http://93.184.215.14/"
+send = "fetch http://93.184.215.14/ /tmp/vpn.html"
 wait = 10
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 
@@ -36,8 +37,9 @@ wait = 6
 expect = ['VPN: down']
 
 [[step]]
-grep = '\[vpn\.down\] sent=0 received=0 handshakes=[1-9]'
-within = 10
+send = "hw vpn.down"
+wait = 6
+expect = ['\[vpn\.down\] sent=0 received=0 handshakes=[1-9]']
 
 [[step]]
 send = "vpn"

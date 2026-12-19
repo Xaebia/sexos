@@ -17,13 +17,17 @@ wait = 6
 expect = ['VPN: up']
 
 [[step]]
-grep = '\[vpn\.connected\]'
-within = 30
+sleep = 3
 
 [[step]]
-send = "fetch http://10.66.0.1:8000/"
+send = "fetch http://10.66.0.1:8000/ /tmp/vpn-peer.html"
 wait = 15
 forbid = ['(?i)panic']
+
+[[step]]
+send = "hw vpn.connected"
+wait = 6
+expect = ['\[vpn\.connected\]']
 
 [[step]]
 send = "vpn"
