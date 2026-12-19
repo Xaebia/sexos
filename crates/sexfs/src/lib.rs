@@ -183,6 +183,10 @@ pub enum Kind { File, Dir }
 pub struct Stat { pub id: u64, pub kind: Kind, pub size: u64, pub mtime: u64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FsStat { pub total: u64, pub free: u64, pub generation: u64 }
+/// One write span `(offset, data)` for [`Fs::write_vectored`].
+pub struct IoSpan<'a> { pub offset: u64, pub data: &'a [u8] }
+/// One read span `(offset, data)` for [`Fs::read_vectored`].
+pub struct IoMutSpan<'a> { pub offset: u64, pub data: &'a mut [u8] }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct Key { id: u64, kind: u8, off: u64 }
@@ -1448,31 +1452,119 @@ impl<'a, D: Device> Fs<'a, D> {
         })
     }
     pub fn read(&mut self, id: u64, offset: u64, out: &mut [u8]) -> Result<usize> {
+        self.guarded(|f| f.read_inner(id, offset, out))
+    }
+    fn read_inner(&mut self, id: u64, offset: u64, out: &mut [u8]) -> Result<usize> {
+        let (kind, size, _) = self.inode(id)?;
+        if kind != Kind::File { return Err(Error::IsDir); }
+        if offset >= size { return Ok(0); }
+        let want = (out.len() as u64).min(size - offset) as usize;
+        let (mut done, mut at) = (0usize, offset);
+        while done < want {
+            let inside = (at % BLOCK as u64) as usize;
+            if inside == 0 {
+                let n = self.read_run(id, at / BLOCK as u64, &mut out[done..want])?;
+                if n > 0 { done += n * BLOCK; at += (n * BLOCK) as u64; continue; }
+            }
+            let take = (BLOCK - inside).min(want - done);
+            let index = at / BLOCK as u64;
+            // A block read alone still keeps a sequential reader sequential.
+            if self.sequential == (id, index) { self.sequential = (id, index + 1); }
+            if self.read_block(id, index)? {
+                out[done..done + take].copy_from_slice(&self.mem.scratch[inside..inside + take]);
+            } else {
+                out[done..done + take].fill(0);
+            }
+            done += take;
+            at += take as u64;
+        }
+        Ok(done)
+    }
+    /// Vectored multi-span batch write in one guarded transaction and single `K_INODE` update.
+    pub fn write_vectored(&mut self, id: u64, spans: &[IoSpan<'_>], now: u64) -> Result<usize> {
+        self.guarded(|f| {
+            let (kind, mut size, _) = f.inode(id)?;
+            if kind != Kind::File { return Err(Error::IsDir); }
+            let mut total_written = 0usize;
+            for span in spans {
+                span.offset.checked_add(span.data.len() as u64).ok_or(Error::TooBig)?;
+                if span.data.is_empty() { continue; }
+                let (mut done, mut at) = (0usize, span.offset);
+                while done < span.data.len() {
+                    if f.free <= RESERVED { break; }
+                    match f.write_step(id, at, &span.data[done..]) {
+                        Ok(n) => { done += n; at += n as u64; }
+                        Err(e) if done > 0 && !matches!(e, Error::Io | Error::Corrupt | Error::Poisoned) => { f.suspect = true; break }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if done == 0 && !span.data.is_empty() { return Err(Error::NoSpace); }
+                size = size.max(span.offset + done as u64);
+                total_written += done;
+            }
+            if total_written > 0 {
+                f.insert(Key { id, kind: K_INODE, off: 0 }, &encode_inode(Kind::File, size, now))?;
+            }
+            Ok(total_written)
+        })
+    }
+    /// Vectored multi-span batch read in one guarded transaction, verifying every block checksum.
+    pub fn read_vectored(&mut self, id: u64, spans: &mut [IoMutSpan<'_>]) -> Result<usize> {
         self.guarded(|f| {
             let (kind, size, _) = f.inode(id)?;
             if kind != Kind::File { return Err(Error::IsDir); }
-            if offset >= size { return Ok(0); }
-            let want = (out.len() as u64).min(size - offset) as usize;
-            let (mut done, mut at) = (0usize, offset);
-            while done < want {
-                let inside = (at % BLOCK as u64) as usize;
-                if inside == 0 {
-                    let n = f.read_run(id, at / BLOCK as u64, &mut out[done..want])?;
-                    if n > 0 { done += n * BLOCK; at += (n * BLOCK) as u64; continue; }
+            let mut total_read = 0usize;
+            for span in spans.iter_mut() {
+                if span.offset >= size || span.data.is_empty() { continue; }
+                let want = (span.data.len() as u64).min(size - span.offset) as usize;
+                let (mut done, mut at) = (0usize, span.offset);
+                while done < want {
+                    let inside = (at % BLOCK as u64) as usize;
+                    if inside == 0 {
+                        let n = f.read_run(id, at / BLOCK as u64, &mut span.data[done..want])?;
+                        if n > 0 { done += n * BLOCK; at += (n * BLOCK) as u64; continue; }
+                    }
+                    let take = (BLOCK - inside).min(want - done);
+                    let index = at / BLOCK as u64;
+                    if f.sequential == (id, index) { f.sequential = (id, index + 1); }
+                    if f.read_block(id, index)? {
+                        span.data[done..done + take].copy_from_slice(&f.mem.scratch[inside..inside + take]);
+                    } else {
+                        span.data[done..done + take].fill(0);
+                    }
+                    done += take;
+                    at += take as u64;
                 }
-                let take = (BLOCK - inside).min(want - done);
-                let index = at / BLOCK as u64;
-                // A block read alone still keeps a sequential reader sequential.
-                if f.sequential == (id, index) { f.sequential = (id, index + 1); }
-                if f.read_block(id, index)? {
-                    out[done..done + take].copy_from_slice(&f.mem.scratch[inside..inside + take]);
-                } else {
-                    out[done..done + take].fill(0);
-                }
-                done += take;
-                at += take as u64;
+                total_read += done;
             }
-            Ok(done)
+            Ok(total_read)
+        })
+    }
+    /// Batched whole-file copy between two files on the same filesystem using `scratch`
+    /// (rounded down to whole 4 KiB blocks; minimum 1 block) with single final inode update.
+    pub fn copy_file_batched(&mut self, src_id: u64, dst_id: u64, scratch: &mut [u8], now: u64) -> Result<u64> {
+        let chunk = (scratch.len() / BLOCK) * BLOCK;
+        if chunk == 0 { return Err(Error::Io); }
+        self.guarded(|f| {
+            let (skind, ssize, _) = f.inode(src_id)?;
+            let (dkind, dsize, _) = f.inode(dst_id)?;
+            if skind != Kind::File || dkind != Kind::File { return Err(Error::IsDir); }
+            let mut at = 0u64;
+            while at < ssize {
+                let want = ((ssize - at) as usize).min(chunk);
+                let got = f.read_inner(src_id, at, &mut scratch[..want])?;
+                if got == 0 { break; }
+                let mut wdone = 0usize;
+                while wdone < got {
+                    if f.free <= RESERVED { return Err(Error::NoSpace); }
+                    let n = f.write_step(dst_id, at + wdone as u64, &scratch[wdone..got])?;
+                    wdone += n;
+                }
+                at += got as u64;
+            }
+            let new_size = dsize.max(at);
+            f.insert(Key { id: dst_id, kind: K_INODE, off: 0 }, &encode_inode(Kind::File, new_size, now))?;
+            Ok(at)
         })
     }
     /// Whole file blocks from `index` that sit side by side on disk, read with one device

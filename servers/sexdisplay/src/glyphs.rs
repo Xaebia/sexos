@@ -105,9 +105,28 @@ pub fn warm() -> (bool, u32) {
     sex_font::stack::set_source(pack_source);
     sex_font::stack::warm_all()
 }
+static PACK_CHECKSUM: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static mut THEME_GLYPH_SNAPSHOT: Option<sex_font::shared_pool::PreMappedThemeGlyphCache> = None;
+
 fn pack_source(s: &mut sex_font::stack::Stack) {
     #[cfg(target_os = "none")]
-    if let Some(pack) = sex_pdx::fonts::pack() { s.set_pack(pack); }
+    if let Some(pack) = sex_pdx::fonts::pack() {
+        let cached = PACK_CHECKSUM.load(core::sync::atomic::Ordering::Acquire);
+        let bound = if cached != 0 {
+            s.set_pack_prevalidated(pack, cached)
+        } else {
+            s.set_pack(pack)
+        };
+        if bound {
+            if let Some(csum) = s.pack_checksum() {
+                PACK_CHECKSUM.store(csum, core::sync::atomic::Ordering::Release);
+            }
+            let (mode, accent) = sex_pdx::desktop_look::theme();
+            unsafe {
+                THEME_GLYPH_SNAPSHOT = s.theme_glyph_cache(0, mode, accent, 1);
+            }
+        }
+    }
     let _ = s;
 }
 #[cold]

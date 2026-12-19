@@ -14,7 +14,7 @@
 use alloc::vec::Vec;
 
 /// Maximum number of cached program images in the fixed slot table.
-pub const MAX_SLOTS: usize = 8;
+pub const MAX_SLOTS: usize = 16;
 
 /// Maximum cached VFS path length (bytes). Longer paths bypass the cache.
 pub const MAX_PATH_BYTES: usize = 64;
@@ -95,12 +95,75 @@ impl CacheKey {
     }
 }
 
+/// Pre-parsed ELF64 / LUBE launch fast-path metadata computed once at cache insertion
+/// so repeated launches skip re-scanning program headers and relocating hints.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ElfWarmMeta {
+    pub valid_elf: bool,
+    pub is_pie: bool,
+    pub phnum: u16,
+    pub entry: u64,
+    pub total_mem_bytes: u64,
+    pub lube_hash: u64,
+}
+
+impl ElfWarmMeta {
+    /// Parses ELF64 header and `PT_LOAD` segment bounds without allocating.
+    pub fn parse(data: &[u8]) -> Self {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &b in data.iter().take(256) {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        if data.len() < 64 || &data[0..4] != b"\x7fELF" || data[4] != 2 || data[5] != 1 {
+            return Self {
+                valid_elf: false,
+                is_pie: false,
+                phnum: 0,
+                entry: 0,
+                total_mem_bytes: data.len() as u64,
+                lube_hash: hash,
+            };
+        }
+        let e_type = u16::from_le_bytes([data[16], data[17]]);
+        let e_entry = u64::from_le_bytes(data[24..32].try_into().unwrap_or([0; 8]));
+        let e_phoff = u64::from_le_bytes(data[32..40].try_into().unwrap_or([0; 8])) as usize;
+        let e_phentsize = u16::from_le_bytes([data[54], data[55]]) as usize;
+        let e_phnum = u16::from_le_bytes([data[56], data[57]]);
+        let mut max_end = 0u64;
+        if e_phentsize >= 56 && e_phoff > 0 {
+            for i in 0..(e_phnum as usize).min(32) {
+                let off = e_phoff.saturating_add(i * e_phentsize);
+                if off + 56 > data.len() {
+                    break;
+                }
+                let p_type = u32::from_le_bytes(data[off..off + 4].try_into().unwrap_or([0; 4]));
+                if p_type == 1 {
+                    let p_vaddr = u64::from_le_bytes(data[off + 16..off + 24].try_into().unwrap_or([0; 8]));
+                    let p_memsz = u64::from_le_bytes(data[off + 40..off + 48].try_into().unwrap_or([0; 8]));
+                    max_end = max_end.max(p_vaddr.saturating_add(p_memsz));
+                }
+            }
+        }
+        Self {
+            valid_elf: true,
+            is_pie: e_type == 3,
+            phnum: e_phnum,
+            entry: e_entry,
+            total_mem_bytes: if max_end > 0 { max_end } else { data.len() as u64 },
+            lube_hash: hash,
+        }
+    }
+}
+
 struct Slot {
     key: CacheKey,
     /// Optional FNV hash (used for disk-store entries; 0 for VFS path entries).
     hash: u64,
     /// Monotonic LRU timestamp (higher = more recently used).
     last_used: u64,
+    /// Pre-parsed ELF64 / LUBE launch metadata.
+    meta: ElfWarmMeta,
     data: Vec<u8>,
 }
 
@@ -183,6 +246,17 @@ impl ProgramCache {
             return None;
         };
         self.get_key(key, None, out)
+    }
+
+    /// Looks up cached ELF64/LUBE warm metadata for a VFS program path without copying bytes.
+    #[allow(dead_code)]
+    pub fn warm_meta_path(&self, path: &[u8]) -> Option<ElfWarmMeta> {
+        let key = CacheKey::from_path(path)?;
+        self.slots
+            .iter()
+            .flatten()
+            .find(|s| s.key == key)
+            .map(|s| s.meta)
     }
 
     /// Inserts or replaces a VFS program image in the cache. Returns `true` if cached.
@@ -353,8 +427,9 @@ impl ProgramCache {
         buf.extend_from_slice(data);
 
         let now = self.tick();
+        let meta = ElfWarmMeta::parse(data);
         let target = self.slots.iter_mut().find(|s| s.is_none()).unwrap();
-        *target = Some(Slot { key, hash, last_used: now, data: buf });
+        *target = Some(Slot { key, hash, last_used: now, meta, data: buf });
         self.used_bytes += len;
         self.inserts += 1;
         true

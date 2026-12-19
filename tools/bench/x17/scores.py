@@ -37,8 +37,12 @@ METRICS = [
      '`run zebra info @/data/zebra/model2.gguf` (std::fs::read, direct reads) vs buffered read of a same-size file after drop_caches'),
     ('disk_read_shared_mib_s', 'Big file read, Files shared-region path (64 KiB pieces)', 'MiB/s', 'higher', .10,
      'Disk read speed', '`sweep disk FILE` (old path, no direct reads); no Linux counterpart'),
+    ('file_copy_mib_s', 'File copy throughput (Loom / sexfs batch)', 'MiB/s', 'higher', .10,
+     'Disk read speed', 'Loom / `sweep copy` 64 MiB batched copy vs `cp` + `fsync`'),
     ('small_save_us', 'Small save (create, 4 KiB, rename, sync)', 'µs', 'lower', .20, 'Disk small saves',
      '`sweep save` median vs the same steps with fsync, median of 16'),
+    ('compile_ms', 'Workspace compile time (sexbuild)', 'ms', 'lower', .15, 'Compile speed',
+     '`sexbuild bench-compile` vs Linux `cargo build` / `make`'),
     ('wifi_mib_s', 'Wi-Fi download (same file, same AP)', 'MiB/s', 'higher', .20, 'Wi-Fi download speed',
      'Spindle `fetch` vs `curl`, both from the Mac on the LAN, written to disk'),
     ('frame_p50_ms', 'Desktop frame time p50', 'ms', 'lower', .20, 'Full-screen frame cost',
@@ -47,6 +51,12 @@ METRICS = [
      '`SYS_STATS` idle cycles over 2 s vs /proc/stat over 2 s'),
     ('idle_power_mw', 'Idle power on battery', 'mW', 'lower', .10, 'Laptop power',
      'ACPI `_BST` rate vs `power_now`, mean of the newest minute, same brightness'),
+    ('video_power_mw', 'Video playback power on battery', 'mW', 'lower', .10, 'Laptop power / Video',
+     'Qupid `--benchmark-loop` vs `mpv --hwdec=no` / `ffplay` on battery (`_BST` vs `power_now`)'),
+    ('rapl_idle_w', 'RAPL pkg watts (idle)', 'W', 'lower', .15, 'Laptop power',
+     'Intel `MSR_PKG_ENERGY_STATUS` (`0x611`) vs `intel-rapl:0/energy_uj` over idle window'),
+    ('rapl_video_w', 'RAPL pkg watts (video)', 'W', 'lower', .15, 'Laptop power / Video',
+     'Intel `MSR_PKG_ENERGY_STATUS` (`0x611`) vs `intel-rapl:0/energy_uj` over video playback'),
     ('mem_used_mib', 'Memory in use at the desktop', 'MiB', 'lower', .10, 'Memory',
      'installed RAM minus free frames vs MemTotal minus MemAvailable'),
 ]
@@ -90,6 +100,19 @@ def parse_sexos(text):
         mib, sec = int(z[-1][0]), float(z[-1][1])
         if sec > 0:
             out['disk_read_mib_s'] = round(mib / sec, 1)
+    cp_kib = num(r'^\s*copy\s+\d+ KiB in\s+\d+ms ->\s+(\d+) KiB/s', text)
+    if cp_kib is not None:
+        out['file_copy_mib_s'] = round(cp_kib / 1024, 1)
+    else:
+        cp_b = re.findall(r'\[files\.copy\] bytes=(\d+) ms=(\d+)', text)
+        if cp_b and int(cp_b[-1][1]) > 0:
+            b, ms = map(int, cp_b[-1])
+            out['file_copy_mib_s'] = round(b / (1 << 20) / (ms / 1000), 1)
+    comp = num(r'\[sexbuild\.compile\] compile_ms=(\d+)', text)
+    if comp is None:
+        comp = num(r'score compile ms=(\d+)', text)
+    if comp is not None:
+        out['compile_ms'] = int(comp)
     v = num(r'^\s*save\s+(\d+) /\s+\d+', text)
     if v is not None:
         out['small_save_us'] = v
@@ -106,6 +129,27 @@ def parse_sexos(text):
     p = re.search(r'score power mw=(\d+) samples=(\d+) remaining_mwh=\d+ on_battery=(\d)', text)
     if p and p[3] == '1':
         out['idle_power_mw'] = int(p[1])
+    sp = re.search(r'\[score\.power\] ([^\n]+)', text)
+    if sp:
+        kv = dict(re.findall(r'(\w+)=([^\s]+)', sp[1]))
+        if kv.get('rapl_mw', '').isdigit():
+            out['rapl_idle_w'] = round(int(kv['rapl_mw']) / 1000, 2)
+        for k in ('bright', 'dgpu', 'wifi_ps', 'epp'):
+            if k in kv:
+                extra[f'power_{k}'] = kv[k]
+    spw = re.search(r'\[score\.power\.wifi\] ([^\n]+)', text)
+    if spw:
+        kv = dict(re.findall(r'(\w+)=([^\s]+)', spw[1]))
+        if 'wifi_ps' in kv:
+            extra['power_wifi_ps'] = kv['wifi_ps']
+    pv = re.search(r'score power\.video mw=(\d+) samples=(\d+) remaining_mwh=\d+ on_battery=(\d)', text)
+    if pv and pv[3] == '1':
+        out['video_power_mw'] = int(pv[1])
+    spv = re.search(r'\[score\.power\.video\] ([^\n]+)', text)
+    if spv:
+        kv = dict(re.findall(r'(\w+)=([^\s]+)', spv[1]))
+        if kv.get('rapl_mw', '').isdigit():
+            out['rapl_video_w'] = round(int(kv['rapl_mw']) / 1000, 2)
     free = num(r'score mem free_mib=(\d+)', text)
     if free is not None:
         extra['free_mib'] = free
@@ -134,6 +178,12 @@ def parse_linux(text):
     v = num(r'\[micro\] name=disk_read bytes=\d+ ms=\d+ mib_s_x10=(\d+)', text)
     if v is not None:
         out['disk_read_mib_s'] = v / 10
+    v = num(r'\[micro\] name=file_copy bytes=\d+ ms=\d+ mib_s_x10=(\d+)', text)
+    if v is not None:
+        out['file_copy_mib_s'] = v / 10
+    v = num(r'\[compile\] ms=(\d+)', text)
+    if v is not None:
+        out['compile_ms'] = int(v)
     v = num(r'\[micro\] name=small_save p50_us=(\d+)', text)
     if v is not None:
         out['small_save_us'] = v
@@ -149,6 +199,15 @@ def parse_linux(text):
     v = num(r'\[power\] mw=(\d+)', text)
     if v is not None:
         out['idle_power_mw'] = v
+    v = num(r'\[power\][^\n]* rapl_mw=(\d+)', text)
+    if v is not None:
+        out['rapl_idle_w'] = round(v / 1000, 2)
+    v = num(r'\[video_power\] mw=(\d+)', text)
+    if v is not None:
+        out['video_power_mw'] = v
+    v = num(r'\[video_power\][^\n]* rapl_mw=(\d+)', text)
+    if v is not None:
+        out['rapl_video_w'] = round(v / 1000, 2)
     v = num(r'\[mem\] used_mib=(\d+)', text)
     if v is not None:
         out['mem_used_mib'] = v

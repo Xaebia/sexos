@@ -1,0 +1,2 @@
+change = -103
+reason = "Lowered. Kernel half-size Slice 2 (mw5-n14): deduplicate console::pit_10ms into apic::pit_wait, hal::acpi::Hw MMIO/PIO dispatch & cpu_vendor helper, boot_memory::hhdm helper & init_bluetooth capability loop, init.rs grant_fresh & merged browser_sources::PLANS loop, interrupts.rs save_user_frame/kill closure + dead faulted_task_halt (29,492 -> 29,388; budget 29,491 -> 29,388)."

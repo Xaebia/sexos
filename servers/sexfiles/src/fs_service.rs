@@ -419,6 +419,7 @@ pub(crate) mod image_cache {
     use crate::program_cache::{budget_for_heap, ProgramCache};
 
     static mut PROGRAM_CACHE: Option<ProgramCache> = None;
+    static mut PREWARMED: bool = false;
 
     fn ensure_cache() -> &'static mut ProgramCache {
         unsafe {
@@ -445,6 +446,57 @@ pub(crate) mod image_cache {
 
     pub fn get_path(path: &[u8], out: &mut [u8]) -> Option<Result<usize, ()>> {
         ensure_cache().get_path(path, out)
+    }
+
+    pub fn warm_meta_path(path: &[u8]) -> Option<crate::program_cache::ElfWarmMeta> {
+        ensure_cache().warm_meta_path(path)
+    }
+
+    /// Pre-warms core frequently-launched `/bin/` binaries into `ProgramCache` once the
+    /// grown service arena has headroom, keeping total pre-warmed bytes <= `max_bytes / 2`.
+    pub fn prewarm_defaults<D: sexfs::Device>(fs: &mut sexfs::Fs<'static, D>, scratch: &mut [u8]) {
+        if unsafe { PREWARMED } || sex_pdx::program_memory::pressure() > 0 {
+            return;
+        }
+        unsafe { PREWARMED = true; }
+        let cache = ensure_cache();
+        let cap = cache.max_bytes() / 2;
+        if cap == 0 || scratch.is_empty() {
+            return;
+        }
+        let mut warmed = 0usize;
+        let mut total_bytes = 0usize;
+        for path in [&b"/bin/jot"[..], &b"/bin/spindle"[..], &b"/bin/climax"[..]] {
+            if cache.warm_meta_path(path).is_some() {
+                continue;
+            }
+            let Ok(st) = fs.open(path) else { continue };
+            if st.kind != sexfs::Kind::File || st.size == 0 || st.size as usize > scratch.len() {
+                continue;
+            }
+            let sz = st.size as usize;
+            if total_bytes + sz > cap {
+                continue;
+            }
+            let mut done = 0usize;
+            let mut ok = true;
+            while done < sz {
+                match fs.read(st.id, done as u64, &mut scratch[done..sz]) {
+                    Ok(0) | Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                    Ok(n) => done += n,
+                }
+            }
+            if ok && cache.put_path(path, &scratch[..sz]) {
+                warmed += 1;
+                total_bytes += sz;
+            }
+        }
+        if warmed > 0 {
+            sex_pdx::serial_record!("[files.program_cache.prewarm] entries={} bytes={}", warmed, total_bytes);
+        }
     }
 
     pub fn put_path(path: &[u8], data: &[u8]) {
@@ -2270,10 +2322,18 @@ fn read_program(path: &[u8], image: &mut [u8], remember: bool) -> Program {
     let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
     if matches!(state, State::Untried) { *state = bring_up(); }
     let State::Ready(fs) = state else { return Program::Absent };
+    image_cache::prewarm_defaults(fs, image);
     match image_cache::get_path(path, image) {
         Some(Ok(size)) => {
+            let meta = image_cache::warm_meta_path(path).unwrap_or_default();
             if remember { loaded(path); }
-            sex_pdx::serial_record!("[files.program.file] bytes={} cached=1", size);
+            sex_pdx::serial_record!(
+                "[files.program.file] bytes={} cached=1 pie={} phnum={} lube={:#x}",
+                size,
+                meta.is_pie as u8,
+                meta.phnum,
+                meta.lube_hash
+            );
             return Program::Loaded(size as u32);
         }
         Some(Err(())) => return Program::Failed(store::TOO_LARGE),
@@ -2581,7 +2641,8 @@ pub fn run_from<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, base: 
             }
             let own = unsafe { &mut *core::ptr::addr_of_mut!(OWN) };
             let want = (r.length as usize).min(data.len()).min(own.len());
-            let n = fs.read(st.id, r.offset, &mut own[..want])?;
+            let mut spans = [sexfs::IoMutSpan { offset: r.offset, data: &mut own[..want] }];
+            let n = fs.read_vectored(st.id, &mut spans)?;
             data[..n].copy_from_slice(&own[..n]);
             Ok(n as u32)
         }
@@ -2594,7 +2655,8 @@ pub fn run_from<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, base: 
             own[..total].copy_from_slice(&data[..total]);
             // sexfs ends the write short after progress, as Linux does, so the counted
             // prefix commits with the rest.
-            Ok(fs.write(st.id, r.offset, &own[..total], now)? as u32)
+            let spans = [sexfs::IoSpan { offset: r.offset, data: &own[..total] }];
+            Ok(fs.write_vectored(st.id, &spans, now)? as u32)
         }
         w::TRUNCATE => { if base == sexfs::ROOT { image_cache::invalidate_path(path); } let st = fs.open_in(base, path)?; fs.truncate(st.id, r.offset, now)?; settle(fs)?; Ok(0) }
         w::SET_TIME => { let st = fs.open_in(base, path)?; fs.set_mtime(st.id, r.offset)?; settle(fs)?; Ok(0) }
