@@ -37,6 +37,26 @@ def main():
          "    auto memoryUse = memoryStatus();\n    return memoryUse.memoryFootprint;\n",
          "#if OS(SEXOS)\n    return 0;\n#else\n    auto memoryUse = memoryStatus();\n    return memoryUse.memoryFootprint;\n#endif\n",
          "#if OS(SEXOS)\n    return 0;")
+    # UNTIL SexOS HAS RESERVE-ONLY MAPPINGS (pages on first touch): its mmap commits
+    # and clears every page at once and cannot give back part of a mapping, so the
+    # two edits below keep JavaScriptCore from asking for gigabytes at start. Remove
+    # both when sex-libc's reservation allocator lands (toolchain thread + kernel).
+    # 1. An aligned reservation is one aligned block instead of "map twice the size,
+    #    give back both ends".
+    edit(wk / "Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp",
+         "    // Add the alignment so we can ensure enough mapped memory to get an aligned start.\n",
+         "#if OS(SEXOS)\n    UNUSED_PARAM(usage); UNUSED_PARAM(address); UNUSED_PARAM(writable); UNUSED_PARAM(executable);\n"
+         "    UNUSED_PARAM(jitCageEnabled); UNUSED_PARAM(numGuardPagesToAddOnEachEnd);\n"
+         "    void* sexosAligned = nullptr;\n    if (posix_memalign(&sexosAligned, alignment, bytes))\n        return nullptr;\n"
+         "    memset(sexosAligned, 0, bytes);\n    return sexosAligned;\n#endif\n"
+         "    // Add the alignment so we can ensure enough mapped memory to get an aligned start.\n",
+         "void* sexosAligned")
+    # 2. The structure heap is 64 MiB instead of 4 GiB of address space.
+    edit(wk / "Source/JavaScriptCore/heap/StructureAlignedMemoryAllocator.cpp",
+         "        RELEASE_ASSERT(hasOneBitSet(preferredStructureHeapSize));\n",
+         "#if OS(SEXOS)\n        if (!Options::structureHeapSizeInKB())\n            preferredStructureHeapSize = 64 * MB;\n#endif\n"
+         "        RELEASE_ASSERT(hasOneBitSet(preferredStructureHeapSize));\n",
+         "preferredStructureHeapSize = 64 * MB")
 
 
 if __name__ == "__main__":
