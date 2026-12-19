@@ -7,3 +7,6 @@
 - spec/editions.toml: ultralight budget_mib 132 -> 136 (about 2.5 MiB headroom again).
 - scripts/compose_edition.py: when an edition is over budget it now prints its size line and
   its 12 largest files to stderr before failing, so the next overage names what grew.
+- .github/workflows/ci.yml: Host regressions on hosted runners 60 -> 90 min. On 12-19 PR runs
+  took 39-58 min (the 20-document Spreadeagle step alone is ~12 min) and this PR's own run was
+  cancelled at 60:06 with one step left, failing `build`.
