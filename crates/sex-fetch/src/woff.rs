@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Web font files: WOFF 1.0 (each table zlib-compressed) back to the TrueType or
-//! OpenType file it wraps. WOFF2 (Brotli and transformed tables) is not read; pages
-//! that list another format as well get that one.
+//! Web font files: WOFF 1.0 (each table zlib-compressed) and WOFF 2.0 (Brotli
+//! compressed stream with transformed `glyf`/`loca`/`hmtx` tables) unpacked back to
+//! the TrueType or OpenType SFNT file they wrap.
 
 use alloc::vec::Vec;
 
@@ -24,13 +24,32 @@ pub fn kind(data: &[u8]) -> Kind {
 fn be16(d: &[u8], at: usize) -> Option<u16> { Some(u16::from_be_bytes(d.get(at..at + 2)?.try_into().ok()?)) }
 fn be32(d: &[u8], at: usize) -> Option<u32> { Some(u32::from_be_bytes(d.get(at..at + 4)?.try_into().ok()?)) }
 
-/// The font file a web font holds: TrueType/OpenType as is, WOFF unpacked.
+/// The font file a web font holds: TrueType/OpenType as is, WOFF 1.0 and WOFF 2.0 unpacked.
 pub fn to_sfnt(data: &[u8]) -> Option<Vec<u8>> {
     match kind(data) {
         Kind::Sfnt => Some(Vec::from(data)),
         Kind::Woff => unwoff(data),
-        _ => None,
+        Kind::Woff2 => unwoff2(data),
+        Kind::Unknown => None,
     }
+}
+
+#[derive(Debug)]
+struct Woff2BrotliError;
+impl core::fmt::Display for Woff2BrotliError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("woff2 brotli decode failed")
+    }
+}
+impl core::error::Error for Woff2BrotliError {}
+
+fn unwoff2(d: &[u8]) -> Option<Vec<u8>> {
+    let out = wuff::decompress_woff2_with_custom_brotli(d, &mut |src, expected| {
+        let cap = expected.min(MAX_FONT);
+        let plain = crate::decode_brotli(src, cap).map_err(|_| alloc::boxed::Box::new(Woff2BrotliError) as alloc::boxed::Box<dyn core::error::Error>)?;
+        Ok(plain)
+    }).ok()?;
+    (out.len() <= MAX_FONT).then_some(out)
 }
 
 fn unwoff(d: &[u8]) -> Option<Vec<u8>> {

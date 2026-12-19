@@ -769,10 +769,16 @@ pub struct Player {
     /// Whether this player plays sound: it takes the ring when it first plays, and
     /// can give it up (`release_sound`) for another player in the same program.
     wants_sound: bool,
+    /// When true, decoded 48 kHz stereo PCM is buffered into `mix_pcm` instead of
+    /// holding the single hardware `Sound` ring directly.
+    mix_out: bool,
+    mix_pcm: VecDeque<[i16; 2]>,
 }
 
 /// Sound queued before it starts: half a second.
 const PRIME_FRAMES: u64 = RATE as u64 / 2;
+/// Bounded software-mix PCM queue (1 second at 48 kHz stereo).
+const MIX_PCM_CAP: usize = RATE as usize;
 
 impl Player {
     /// Play `dec` with pictures scaled to `w` x `h` (see [`fit`]). With `sound` false
@@ -807,6 +813,7 @@ impl Player {
             skip_until: i64::MIN, error: None, silence: None, shown: 0, heard: 0, late_ms: 0,
             dropped_late: 0, last_decode_us: 0, last_late_us: 0, last_present_wall_us: 0, frame_period_us, drop_late: false,
             volume: 100, muted: false, effects: None, priming: false, prime_from: 0, wants_sound,
+            mix_out: false, mix_pcm: VecDeque::new(),
         };
         if paused {
             p.clock.paused = true;
@@ -918,7 +925,7 @@ impl Player {
     /// True when it did. A program has one ring: before this, every other player
     /// in the program must have called `release_sound`.
     fn claim_sound(&mut self) -> bool {
-        if !self.wants_sound || self.sound.is_some() { return false; }
+        if !self.wants_sound || self.mix_out || self.sound.is_some() { return false; }
         self.sound = Sound::open();
         if self.sound.is_none() { self.wants_sound = false; return false; }
         self.apply_volume();
@@ -926,6 +933,38 @@ impl Player {
         self.clock.started = false;
         self.prime();
         true
+    }
+
+    /// Switches audio output between the hardware `Sound` ring (`enabled = false`) and
+    /// the pull-based `mix_pcm` queue (`enabled = true`) without pausing playback.
+    pub fn set_mix_output(&mut self, enabled: bool) {
+        if self.mix_out == enabled { return; }
+        self.mix_out = enabled;
+        if enabled {
+            self.release_sound();
+            self.wants_sound = true;
+            if !self.clock.started {
+                let (now_us, _) = self.clock.now_us(&mut self.sound);
+                self.clock.started = true;
+                self.clock.base_us = now_us;
+                self.clock.moved_us = monotonic_us();
+            }
+        } else {
+            self.mix_pcm.clear();
+            if !self.clock.paused {
+                let _ = self.claim_sound();
+            }
+        }
+    }
+
+    pub fn mix_output(&self) -> bool { self.mix_out }
+
+    /// Drains up to `max_frames` of decoded 48 kHz stereo PCM queued by `set_mix_output(true)`.
+    pub fn take_pcm(&mut self, out: &mut Vec<[i16; 2]>, max_frames: usize) -> usize {
+        let n = max_frames.min(self.mix_pcm.len());
+        out.extend(self.mix_pcm.drain(..n));
+        self.heard += n as u64;
+        n
     }
 
     /// Gives up the sound ring without touching it, so another player in this
@@ -1046,6 +1085,7 @@ impl Player {
         self.ended = false;
         self.tail = (0, 0);
         self.skip_until = (ms as i64).saturating_mul(1000);
+        self.mix_pcm.clear();
         // A stream that reached its end closed its ring: open it again first, or Bell
         // drops the stream the moment the skip empties it.
         if let Some(s) = self.sound.as_mut() { s.reopen(); s.skip(); }
@@ -1114,7 +1154,7 @@ impl Player {
                 return Step::Wait { ms: 10 };
             }
             // Sound running low gets a longer turn: a gap is worse than a late picture.
-            let lead = self.sound.as_ref().map_or(u64::MAX, Sound::pending);
+            let lead = if self.mix_out { self.mix_pcm.len() as u64 } else { self.sound.as_ref().map_or(u64::MAX, Sound::pending) };
             let low = lead < LOW_FRAMES;
             let full = self.queue.len() >= self.cap;
             let part = self.next_part(full, lead < PRIME_FRAMES);
@@ -1135,8 +1175,27 @@ impl Player {
         }
     }
 
-    /// Put waiting sound into the ring; false if some still waits for room.
+    /// Put waiting sound into the ring (or `mix_pcm` when `mix_out`); false if some still waits for room.
     fn feed(&mut self) -> bool {
+        if self.mix_out {
+            while self.pad > 0 {
+                let room = MIX_PCM_CAP.saturating_sub(self.mix_pcm.len());
+                if room == 0 { return false; }
+                let n = room.min(self.pad.min(SILENCE.len() as u64) as usize);
+                self.mix_pcm.extend(SILENCE[..n].iter().copied());
+                self.pad -= n as u64;
+            }
+            if self.left.0 < self.left.1 {
+                let room = MIX_PCM_CAP.saturating_sub(self.mix_pcm.len());
+                if room == 0 { return false; }
+                let avail = self.left.1 - self.left.0;
+                let n = avail.min(room);
+                self.mix_pcm.extend(self.pcm[self.left.0..self.left.0 + n].iter().copied());
+                self.left.0 += n;
+                if self.left.0 < self.left.1 { return false; }
+            }
+            return true;
+        }
         while self.pad > 0 {
             let Some(s) = self.sound.as_mut() else { self.pad = 0; break };
             let n = s.write(&SILENCE[..self.pad.min(SILENCE.len() as u64) as usize]);
@@ -1219,7 +1278,7 @@ impl Player {
             }
             Ok(NextUs::Sound { frames, at_us }) => {
                 self.free.push(px);
-                if self.sound.is_none() || (at_us >= 0 && at_us < self.skip_until) {
+                if (!self.mix_out && self.sound.is_none()) || (at_us >= 0 && at_us < self.skip_until) {
                     return false;
                 }
                 if !self.clock.started {
@@ -1228,10 +1287,10 @@ impl Player {
                     // place.
                     let (now_us, _) = self.clock.now_us(&mut self.sound);
                     let at = at_us.max(0);
-                    let s = self.sound.as_ref().unwrap();
+                    let played_base = self.sound.as_ref().map_or(0, |s| s.written_total());
                     self.clock.started = true;
                     self.clock.base_us = at.min(now_us);
-                    self.clock.played_base = s.written_total();
+                    self.clock.played_base = played_base;
                     self.clock.moved_us = monotonic_us();
                     self.pad = ((at - at.min(now_us)).min(PAD_MAX_MS * 1000) as u64) * RATE as u64 / 1_000_000;
                 }
@@ -1275,5 +1334,58 @@ impl Drop for Player {
             s.skip();
             s.close();
         }
+    }
+}
+
+#[cfg(test)]
+mod mix_tests {
+    use super::*;
+
+    #[test]
+    fn mix_output_buffers_and_drains_pcm_for_all_players() {
+        let mut p = Player::new(
+            Decoder::open(Box::new(Vec::<u8>::new())).unwrap_or_else(|_| Decoder {
+                s: core::ptr::null_mut(),
+                io: Box::new(Io { src: Box::new(Vec::<u8>::new()), at: 0 }),
+                info: Info {
+                    width: 0,
+                    height: 0,
+                    fps: (0, 0),
+                    duration_ms: 0,
+                    video_codec: Name::default(),
+                    sample_rate: 48_000,
+                    channels: 2,
+                    audio_codec: Name::default(),
+                    format: Name::default(),
+                },
+                parked: false,
+                stalled: false,
+                sought: None,
+                lost: 0,
+                waiting: false,
+            }),
+            0,
+            0,
+            false,
+            true,
+        );
+        p.set_mix_output(true);
+        assert!(p.mix_output());
+        assert!(!p.has_sound());
+        // Simulate decoded PCM frames fed into the player's mix queue (covers Blob, Growing, MSE, and Relay players).
+        p.pcm = alloc::vec![[1234, -1234], [5678, -5678], [42, -42]];
+        p.left = (0, 3);
+        p.pad = 2;
+        assert!(p.feed());
+        let mut drained = Vec::new();
+        let n = p.take_pcm(&mut drained, 8);
+        assert_eq!(n, 5);
+        assert_eq!(drained, alloc::vec![[0, 0], [0, 0], [1234, -1234], [5678, -5678], [42, -42]]);
+        assert_eq!(p.heard, 5);
+        // Switching back clears buffered mix frames cleanly.
+        p.mix_pcm.push_back([1, 1]);
+        p.set_mix_output(false);
+        assert!(!p.mix_output());
+        assert!(p.mix_pcm.is_empty());
     }
 }
