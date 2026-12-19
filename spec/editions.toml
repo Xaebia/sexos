@@ -47,7 +47,9 @@ menu_drop = ["SexOS with NVIDIA GPU"]
 # 42a3ab1d0 and 130.0 with the rollup. Most of the +4.1 is #1387's shared font pool,
 # which ships in firmware/fonts.pack for every edition (flagship firmware 47.2 -> 49.9),
 # plus +0.4 boot services. One build serves every edition.
-budget_mib = 132
+# 132 -> 134 (2026-12-19, #1529): Kaleidoscope's WOFF2 web fonts and encrypted
+# HTTP/3 + TLS 1.3 paths put Lite at 133.4 MiB. One build serves every edition.
+budget_mib = 134
 
 [edition.server]
 name = "Server Desktop"
