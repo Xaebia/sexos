@@ -109,10 +109,21 @@ static GUARDED_STACKS: AtomicU32 = AtomicU32::new(0);
 /// A zeroed kernel stack (never freed) with an unmapped page below it: an overflow
 /// faults into the double-fault IST instead of writing over its heap neighbour.
 /// Returns the top. The guard is skipped where the heap is not mapped by 4 KiB leaves.
+/// Stacks are carved from 2 MiB blocks: a page-aligned allocation for each made the heap
+/// walk a free list that grew with every task (858 ms of BOOT for the x17's 4,096
+/// program records, image v532).
 fn guarded_kernel_stack(bytes: usize) -> u64 {
-    let layout = core::alloc::Layout::from_size_align(bytes + 4096, 4096).expect("KSTACK_LAYOUT");
-    let base = unsafe { alloc::alloc::alloc_zeroed(layout) } as u64;
-    assert!(base != 0, "KSTACK_OUT_OF_MEMORY");
+    static BLOCK: spin::Mutex<(u64, u64)> = spin::Mutex::new((0, 0));
+    let (mut block, need) = (BLOCK.lock(), bytes as u64 + 4096);
+    if block.1 - block.0 < need {
+        let size = need.max(2 << 20) as usize;
+        let layout = core::alloc::Layout::from_size_align(size, 4096).expect("KSTACK_LAYOUT");
+        block.0 = unsafe { alloc::alloc::alloc_zeroed(layout) } as u64;
+        assert!(block.0 != 0, "KSTACK_OUT_OF_MEMORY");
+        block.1 = block.0 + size as u64;
+    }
+    let base = block.0;
+    block.0 += need;
     if let Some(leaf) = crate::boot_memory::existing_leaf_address(base) {
         unsafe { ptr::write_volatile(leaf as *mut u64, ptr::read_volatile(leaf as *const u64) & !1); }
         x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(base));
