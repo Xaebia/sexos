@@ -718,10 +718,10 @@ index f7a4b50..24aa786 100644
    'vulkan_nouveau',
    link_whole : [libnvk],
 diff --git a/src/nouveau/vulkan/nvk_acceleration_structure.c b/src/nouveau/vulkan/nvk_acceleration_structure.c
-index dba1c1f..586cfc2 100644
+index dba1c1f..9d407ea 100644
 --- a/src/nouveau/vulkan/nvk_acceleration_structure.c
 +++ b/src/nouveau/vulkan/nvk_acceleration_structure.c
-@@ -1,9 +1,506 @@
+@@ -1,9 +1,510 @@
  /*
 - * Copyright © 2022 Collabora Ltd. and Red Hat Inc.
 + * Copyright © 2024 Valve Corporation
@@ -1221,7 +1221,11 @@ index dba1c1f..586cfc2 100644
 +   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 +   VK_FROM_HANDLE(vk_acceleration_structure, dst, pInfo->dst);
 +
-+   /* The size lives behind the serialized handles; the shader loops. */
++   /* The size lives behind the serialized handles, so the CPU cannot pick
++    * the group count. 512 groups x 64 lanes x 8 bytes = 256 KiB per sweep;
++    * copy.comp strides by that and loops, so any size is covered (a 128 MiB
++    * structure takes 512 sweeps per lane). No upper limit, only time.
++    */
 +   nvk_cmd_copy_as(cmd, pInfo->src.deviceAddress,
 +                   vk_acceleration_structure_get_va(dst),
 +                   NVK_COPY_MODE_DESERIALIZE, 0, 512);
@@ -1278,7 +1282,7 @@ index 03c5120..efc5a6c 100644
                               struct nvk_shader *shader,
                               const void *push_data, size_t push_size,
 diff --git a/src/nouveau/vulkan/nvk_cmd_copy.c b/src/nouveau/vulkan/nvk_cmd_copy.c
-index 10fcf8a..da20c86 100644
+index 10fcf8a..2e8515b 100644
 --- a/src/nouveau/vulkan/nvk_cmd_copy.c
 +++ b/src/nouveau/vulkan/nvk_cmd_copy.c
 @@ -729,19 +729,10 @@ nvk_CmdCopyImage2(VkCommandBuffer commandBuffer,
@@ -1304,7 +1308,7 @@ index 10fcf8a..da20c86 100644
     uint32_t max_dim = 1 << 15;
  
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 7);
-@@ -801,17 +792,35 @@ nvk_CmdFillBuffer(VkCommandBuffer commandBuffer,
+@@ -801,19 +792,43 @@ nvk_CmdFillBuffer(VkCommandBuffer commandBuffer,
  }
  
  VKAPI_ATTR void VKAPI_CALL
@@ -1322,13 +1326,13 @@ index 10fcf8a..da20c86 100644
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 -   VK_FROM_HANDLE(nvk_buffer, dst, dstBuffer);
 +   VK_FROM_HANDLE(nvk_buffer, dst_buffer, dstBuffer);
- 
--   uint64_t dst_addr = nvk_buffer_address(dst, dstOffset);
++
 +   nvk_cmd_fill_memory(cmd, nvk_buffer_address(dst_buffer, dstOffset),
 +                       vk_buffer_range(&dst_buffer->vk, dstOffset, size),
 +                       data);
 +}
  
+-   uint64_t dst_addr = nvk_buffer_address(dst, dstOffset);
 +/* vk_device::cmd_fill_buffer_addr */
 +void
 +nvk_cmd_fill_buffer_addr(VkCommandBuffer commandBuffer,
@@ -1339,15 +1343,24 @@ index 10fcf8a..da20c86 100644
 +   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 +   nvk_cmd_fill_memory(cmd, dst_addr, size, data);
 +}
-+
+ 
 +static void
 +nvk_cmd_update_memory(struct nvk_cmd_buffer *cmd, uint64_t dst_addr,
 +                      uint64_t dataSize, const void *pData)
 +{
     uint64_t data_addr;
-    nvk_cmd_buffer_upload_data(cmd, pData, dataSize, 64, &data_addr);
+-   nvk_cmd_buffer_upload_data(cmd, pData, dataSize, 64, &data_addr);
++   VkResult result = nvk_cmd_buffer_upload_data(cmd, pData, dataSize, 64, &data_addr);
++   if (result != VK_SUCCESS) {
++      /* Never copy from an address the upload did not fill (a BVH header
++       * written from garbage would send traversal anywhere). */
++      vk_command_buffer_set_error(&cmd->vk, result);
++      return;
++   }
  
-@@ -835,3 +844,34 @@ nvk_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
+    struct nv_push *p = nvk_cmd_buffer_push(cmd, 10);
+ 
+@@ -835,3 +850,34 @@ nvk_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
        .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
     });
  }

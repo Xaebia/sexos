@@ -6,7 +6,9 @@
  * The scene is the Rays House driver check (2 BLASes: an 8x8 floor and a
  * 1.6x1.6 plate; 3 instances; 192 rays, half of them TerminateOnFirstHit).
  * A compute shader traces every ray with rayQueryEXT and writes t, custom
- * index, primitive and u. Three passes:
+ * index, primitive and u. First a smoke pass: one BLAS with one triangle,
+ * one instance, one ray (so a red run says whether the very first build or
+ * the traversal broke), then three scene passes:
  *   1 opaque  BLAS + TLAS full builds (TLAS ALLOW_UPDATE); 136 hits expected.
  *   2 update  instance 1 moves, TLAS built in UPDATE mode; 152 hits expected.
  *   3 confirm BLASes rebuilt without the OPAQUE geometry flag, so traversal
@@ -16,7 +18,8 @@
  * (where any hit may come first), |t - expected| < 1e-3 and the custom index
  * matches.
  *
- * Output: "[nvk.rayquery] pass=N hits= expected= wrong= max_dt= build_ms=
+ * Output: "[nvk.rayquery] pass=0 mode=one ..." for the smoke pass, the first
+ * wrong rays (index, got and expected t), "[nvk.rayquery] pass=N hits= expected= wrong= max_dt= build_ms=
  * trace_ms=" per pass, then "[nvk.rayquery] complete". Exit: 0 pass, 10 no
  * GPU offered, 11 no ray-query support, other values name the failing step.
  *
@@ -349,6 +352,50 @@ static uint32_t expected_hits(const struct rq_expect *want)
     return n;
 }
 
+static VkResult trace(VkDevice device, VkQueue queue, VkCommandBuffer cmd, VkFence fence,
+                      VkPipeline pipeline, VkPipelineLayout pl, VkDescriptorSet set,
+                      uint32_t ray_count)
+{
+    VkResult r = begin(cmd);
+    if (r != VK_SUCCESS)
+        return r;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set, 0, NULL);
+    vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ray_count), &ray_count);
+    vkCmdDispatch(cmd, (ray_count + 63) / 64, 1, 1);
+    VkMemoryBarrier host = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 1, &host, 0, NULL, 0, NULL);
+    r = vkEndCommandBuffer(cmd);
+    if (r != VK_SUCCESS)
+        return r;
+    return submit_wait(device, queue, cmd, fence);
+}
+
+static void bind_tlas(VkDevice device, VkDescriptorSet set, VkAccelerationStructureKHR tlas)
+{
+    VkWriteDescriptorSetAccelerationStructureKHR as_write = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+        .accelerationStructureCount = 1,
+        .pAccelerationStructures = &tlas,
+    };
+    VkWriteDescriptorSet write = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .pNext = &as_write, .dstSet = set,
+        .dstBinding = 0, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+    };
+    vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
+}
+
+/* Smoke pass: the floor's first triangle ((-4,0,-4) (4,0,-4) (4,0,4), y = 0)
+ * alone in a BLAS, one instance with custom index 7, one ray straight down
+ * from (1, 3.6, -1). Expected t 3.6, primitive 0, custom index 7. */
+#define SMOKE_CUSTOM_INDEX 7
+
 int main(void)
 {
     VkApplicationInfo app = {
@@ -507,6 +554,36 @@ int main(void)
         if (blas_size[b].buildScratchSize > scratch_size)
             scratch_size = blas_size[b].buildScratchSize;
     }
+    struct buffer smoke_instance = {0};
+    CHECK(6, "smoke_instance_buffer",
+          make_buffer(device, &mem_props, sizeof(VkAccelerationStructureInstanceKHR),
+                      VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+                      &smoke_instance));
+    VkAccelerationStructureGeometryKHR smoke_blas_geom, smoke_tlas_geom;
+    blas_geometry(RQ_BLAS_FLOOR, vertices[RQ_BLAS_FLOOR].address, 1, &smoke_blas_geom);
+    tlas_geometry(smoke_instance.address, &smoke_tlas_geom);
+    VkAccelerationStructureBuildGeometryInfoKHR smoke_info[2] = {
+        { .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+          .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+          .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+          .geometryCount = 1, .pGeometries = &smoke_blas_geom },
+        { .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+          .type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+          .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+          .geometryCount = 1, .pGeometries = &smoke_tlas_geom },
+    };
+    VkAccelerationStructureBuildSizesInfoKHR smoke_size[2];
+    for (int k = 0; k < 2; k++) {
+        smoke_size[k] = (VkAccelerationStructureBuildSizesInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+        };
+        uint32_t one = 1;
+        get_build_sizes(device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                        &smoke_info[k], &one, &smoke_size[k]);
+        if (smoke_size[k].buildScratchSize > scratch_size)
+            scratch_size = smoke_size[k].buildScratchSize;
+    }
+
     VkAccelerationStructureGeometryKHR tlas_geom;
     tlas_geometry(instances.address, &tlas_geom);
     VkAccelerationStructureBuildGeometryInfoKHR tlas_info = {
@@ -541,6 +618,11 @@ int main(void)
                                     blas_size[b].accelerationStructureSize, &blas[b]));
     CHECK(8, "tlas", make_accel(device, &mem_props, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
                                 tlas_size.accelerationStructureSize, &tlas));
+    struct accel smoke_blas = {0}, smoke_tlas = {0};
+    CHECK(7, "smoke_blas", make_accel(device, &mem_props, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+                                      smoke_size[0].accelerationStructureSize, &smoke_blas));
+    CHECK(8, "smoke_tlas", make_accel(device, &mem_props, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+                                      smoke_size[1].accelerationStructureSize, &smoke_tlas));
 
     VkDeviceSize scratch_align = as_props.minAccelerationStructureScratchOffsetAlignment;
     if (scratch_align == 0)
@@ -671,6 +753,53 @@ int main(void)
     CHECK(20, "fence", vkCreateFence(device, &finfo, NULL, &fence));
 
     int all_ok = 1;
+    {
+        VkAccelerationStructureInstanceKHR *si = smoke_instance.map;
+        static const float identity[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+        memcpy(si->transform.matrix, identity, sizeof(identity));
+        si->instanceCustomIndex = SMOKE_CUSTOM_INDEX;
+        si->mask = 0xff;
+        si->flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+        si->accelerationStructureReference = smoke_blas.address;
+
+        uint64_t b0 = now_ms();
+        CHECK(21, "begin_smoke_build", begin(cmd));
+        smoke_info[0].dstAccelerationStructure = smoke_blas.handle;
+        smoke_info[0].scratchData.deviceAddress = scratch_addr;
+        smoke_info[1].dstAccelerationStructure = smoke_tlas.handle;
+        smoke_info[1].scratchData.deviceAddress = scratch_addr;
+        VkAccelerationStructureBuildRangeInfoKHR one = { .primitiveCount = 1 };
+        const VkAccelerationStructureBuildRangeInfoKHR *ones = &one;
+        cmd_build_as(cmd, 1, &smoke_info[0], &ones);
+        as_barrier(cmd);
+        cmd_build_as(cmd, 1, &smoke_info[1], &ones);
+        as_barrier(cmd);
+        CHECK(22, "end_smoke_build", vkEndCommandBuffer(cmd));
+        CHECK(23, "smoke_build", submit_wait(device, queue, cmd, fence));
+        uint64_t build_ms = now_ms() - b0;
+
+        struct gpu_ray saved = ray[0];
+        ray[0] = (struct gpu_ray){
+            .origin_tmin = { 1.0f, 3.6f, -1.0f, 0.0001f },
+            .dir_tmax = { 0.0f, -1.0f, 0.0f, 100.0f },
+        };
+        memset(hits.map, 0xff, hits.size);
+        bind_tlas(device, set, smoke_tlas.handle);
+        CHECK(26, "smoke_trace", trace(device, queue, cmd, fence, pipeline, pl, set, 1));
+        bind_tlas(device, set, tlas.handle);
+        ray[0] = saved;
+
+        const struct gpu_hit *h = hits.map;
+        int ok = h->instance == SMOKE_CUSTOM_INDEX && h->primitive == 0 &&
+                 fabsf(h->t - 3.6f) < 1e-3f;
+        printf("[nvk.rayquery] pass=0 mode=one t=%.5f inst=%" PRId32 " prim=%" PRIu32
+               " u=%.4f want t=3.60000 inst=%d prim=0 ok=%d build_ms=%" PRIu64 "\n",
+               (double)h->t, h->instance, h->primitive, (double)h->u, SMOKE_CUSTOM_INDEX, ok,
+               build_ms);
+        if (!ok)
+            all_ok = 0;
+    }
+
     for (int pass = 1; pass <= 3; pass++) {
         const int moved = pass >= 2;
         const int rebuild_blas = pass != 2;
@@ -708,21 +837,7 @@ int main(void)
         uint64_t build_ms = now_ms() - b0;
 
         uint64_t d0 = now_ms();
-        CHECK(24, "begin_trace", begin(cmd));
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set, 0, NULL);
-        uint32_t ray_count = RQ_RAY_COUNT;
-        vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ray_count), &ray_count);
-        vkCmdDispatch(cmd, (RQ_RAY_COUNT + 63) / 64, 1, 1);
-        VkMemoryBarrier host = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
-        };
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                             0, 1, &host, 0, NULL, 0, NULL);
-        CHECK(25, "end_trace", vkEndCommandBuffer(cmd));
-        CHECK(26, "trace", submit_wait(device, queue, cmd, fence));
+        CHECK(26, "trace", trace(device, queue, cmd, fence, pipeline, pl, set, RQ_RAY_COUNT));
         uint64_t trace_ms = now_ms() - d0;
 
         const struct rq_expect *want = moved ? rq_expected_step2 : rq_expected_step1;
@@ -745,6 +860,9 @@ int main(void)
     vkDestroyPipelineLayout(device, pl, NULL);
     vkDestroyDescriptorSetLayout(device, dsl, NULL);
     free_accel(device, &tlas);
+    free_accel(device, &smoke_tlas);
+    free_accel(device, &smoke_blas);
+    free_buffer(device, &smoke_instance);
     for (uint32_t b = 0; b < RQ_BLAS_COUNT; b++) {
         free_accel(device, &blas[b]);
         free_buffer(device, &vertices[b]);

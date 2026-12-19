@@ -12,6 +12,12 @@ sdk=$(cd "$2" && pwd)
 [[ -f "$sdk/include-c/stdio.h" && -f "$sdk/libcxx/include/c++/v1/vector" ]]
 mkdir "$3"
 out=$(cd "$3" && pwd)
+# NVK's acceleration-structure shaders (ray queries) are GLSL compiled at
+# build time: Meson stops without glslangValidator.
+command -v glslangValidator >/dev/null || {
+    echo "pilot.sh: glslangValidator not found (Debian/Ubuntu: apt install glslang-tools; macOS: brew install glslang)" >&2
+    exit 1
+}
 python3 - "$archive" <<'PY'
 import hashlib, sys
 with open(sys.argv[1], 'rb') as f:
