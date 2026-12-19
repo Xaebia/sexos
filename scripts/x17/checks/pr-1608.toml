@@ -1,0 +1,56 @@
+# PR 1608: x17 NVK ray-query debug image (rolling base test/x17-525 + NVK
+# ray-query 49803e412 + wait_events first_fault/xid cap). Captures the
+# nvk_rayquery submit step lines, the capped nvidia.nvk.v3 fault line,
+# nvk_scene, crossdress-vk (new stage/heartbeat logging) and drag.
+name = "pr-1608"
+about = "NVK R1 ray-query submit steps + first_fault/xid, nvk_scene, crossdress-vk, drag"
+proof = "P3"
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['driver_held|rm\.ready']
+
+[[step]]
+send = "run nvk_scene"
+wait = 25
+
+[[step]]
+send = "hw nvk.scene"
+wait = 8
+expect = ['\[nvk\.scene\] complete', 'pixel_ok=1']
+
+[[step]]
+send = "run crossdress-vk"
+wait = 5
+
+[[step]]
+send = "hw crossdress"
+wait = 8
+expect = ['\[crossdress\.vk\.loaded\]']
+
+[[step]]
+send = "run drag"
+wait = 5
+
+[[step]]
+send = "hw drag"
+wait = 8
+
+[[step]]
+send = "run nvk_rayquery"
+wait = 5
+
+[[step]]
+send = "hw nvk.rayquery"
+wait = 8
+expect = ['\[nvk\.rayquery\] submit step=']
+
+[[step]]
+send = "hw nvidia.nvk.v3"
+wait = 8
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
