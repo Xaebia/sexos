@@ -2923,6 +2923,8 @@ pub extern "C" fn _start() -> ! {
             // The tether and `hw record` poll on their own clocks: draw only when they said something.
             let before=sb.total_lines;
             unsafe{(*core::ptr::addr_of_mut!(tether_command::TETHER)).step(sb,fetch_command::FETCH.region_in_use(),now);}
+            // Which window holds the installer link, for a Whorl window opened later and the Tether app.
+            {let mut rec=[0u8;tether_proto::link::RECORD_BYTES];if unsafe{(*core::ptr::addr_of_mut!(tether_command::TETHER)).link_report(catalog.target_pd,now,&mut rec)}{unsafe{(*core::ptr::addr_of_mut!(autoconf::AUTOCONF)).queue_link(&rec);}}}
             unsafe{(*core::ptr::addr_of_mut!(wifi_command::WIFI)).step(sb,now);}
             let files_free=unsafe{!session_command::SESSION.io_busy()&&!autoconf::AUTOCONF.io_busy()&&!play_command::PLAY.busy()&&!capture_command::CAPTURE.busy()&&!fetch_command::FETCH.busy()&&!update_command::UPDATE.busy()&&!pkg_command::PKG.busy()&&!record_command::RECORD.sending()&&HELD_LEN==0};
             hw_command::tick(sb,files_free,now);
