@@ -46,7 +46,8 @@ pub unsafe fn forward_page_fault(fault_addr: u64, error_code: u64, pd_id: u64) -
     let task = if denim && crate::program_workers::is_worker(current) { current } else { target_task(pd.id)? };
     // A stack page, or a page the run reserved, gets its frame on first touch, for the main
     // task and its workers alike; the guard page under the stack ends the run.
-    if !denim && is_live_fault(current) {
+    let mine = current == task || crate::program_workers::is_worker(current);
+    if !denim && mine && is_live_fault(current) {
         match crate::app_resources::stack_fault(pd, fault_addr) {
             Some(true) => { crate::scheduler::resume_resolved_fault(current); return Ok(0); }
             Some(false) => {
