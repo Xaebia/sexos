@@ -434,6 +434,16 @@ fn ensure_is_directory(path: &Path) -> IOResult<()> {
 ///   before symlinks
 ///
 #[allow(clippy::cognitive_complexity)]
+/// Whether `path` names its place without the working folder. SexOS: a granted
+/// path (`@/abs/path`, see Files `confine`) is absolute too, though `Path` says not.
+pub fn is_absolute_here(path: &Path) -> bool {
+    path.is_absolute()
+        || cfg!(target_os = "hermit") && {
+            let b = path.as_os_str().as_encoded_bytes();
+            b == b"@" || b.starts_with(b"@/")
+        }
+}
+
 pub fn canonicalize<P: AsRef<Path>>(
     original: P,
     miss_mode: MissingHandling,
@@ -445,7 +455,7 @@ pub fn canonicalize<P: AsRef<Path>>(
             let path_str = original.to_string_lossy();
             path_str.ends_with(MAIN_SEPARATOR) || path_str.ends_with('/')
         };
-    let original = if original.is_absolute() {
+    let original = if is_absolute_here(original) {
         original.to_path_buf()
     } else {
         let current_dir = env::current_dir()?;
@@ -474,6 +484,10 @@ pub fn canonicalize<P: AsRef<Path>>(
             }
         }
         if res_mode == ResolveMode::None {
+            continue;
+        }
+        // SexOS: `@` alone is the mark of a granted path, not a file to look at.
+        if cfg!(target_os = "hermit") && result.as_os_str() == "@" {
             continue;
         }
         match resolve_symlink(&result) {
