@@ -250,11 +250,6 @@ impl Session {
             let line = &self.text[self.next..end];
             self.next = end + 1;
             let Some(e) = r::Entry::decode(line) else { continue };
-            // The same program with the same words once only (older sessions kept copies).
-            if r::entries(&self.text[..start]).any(|o| o.path == e.path && o.args == e.args) {
-                sex_pdx::serial_record!("[spindle.session.restore.skipped] path={} why=again", core::str::from_utf8(e.path).unwrap_or("?"));
-                continue;
-            }
             // A run that needs the network waits for it (Wi-Fi joins after boot), for a while.
             if e.network && !network_ready() {
                 let since = *self.network_since.get_or_insert(now);

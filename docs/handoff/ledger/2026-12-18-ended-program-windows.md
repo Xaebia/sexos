@@ -33,8 +33,10 @@ before their window is closed. The session must not depend on the program, so:
   sends Spindle `session_restore::USED` (once per restored run) on the first key or
   mouse button in its window (`[spindle.session.used]`). Runs the person started are
   kept as before. A restored window left untouched until shutdown does not come back.
-- Restore opens each program-and-arguments line once (`[spindle.session.restore.skipped]
-  ... why=again`): the x17 session file held 12 lines, nvk_device three times.
+- The x17 session file held 12 lines, nvk_device three times: restored runs were saved
+  again each boot, beside new runs of the same checks. Untouched restored runs are no
+  longer saved, so copies stop piling up. (Two windows of one program on one file are
+  two lines on purpose, so restore does not merge equal lines.)
 
-On the first boot with this, the old session's checks open once more (each once);
-from the next boot on they are gone.
+On the first boot with this, the old session's checks open once more; from the next
+boot on they are gone (x17 v515: `programs=0`, no `-` tiles on either boot).
