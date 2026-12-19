@@ -88,7 +88,12 @@ const BUILT_IN: &[(&str, &str)] = &[
     ("about:chess-engine.js", include_str!("games/chess-engine.js")),
     ("about:three.cjs", include_str!("games/three.cjs")),
 ];
-fn built_in(url: &str) -> Option<&'static str> { BUILT_IN.iter().find(|(a, _)| *a == url).map(|(_, p)| *p) }
+/// The built-in page at `url`; a `#fragment` names a place in it, not another page
+/// (`about:meet#auto` is about:meet, with `location.hash` "#auto").
+fn built_in(url: &str) -> Option<&'static str> {
+    let page = url.split('#').next().unwrap_or(url);
+    BUILT_IN.iter().find(|(a, _)| *a == page).map(|(_, p)| *p)
+}
 /// The page a run without arguments opens: this program is also built as `solitaire`
 /// `chess`, `maze`, `chess3d` and `pinball`, which start on their game.
 fn first_page() -> &'static str {
