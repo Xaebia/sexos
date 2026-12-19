@@ -8,7 +8,7 @@ proof = "P3"
 [[step]]
 send = "hw drive"
 wait = 6
-expect = ['\[sexdrive\.boot\.storage\] nvme=\d ahci=\d virtio=\d sd=\d']
+expect = ['\[sexdrive\.boot\.storage\] nvme=\d ahci=\d virtio=\d sd=(true|false)']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 
 [[step]]
