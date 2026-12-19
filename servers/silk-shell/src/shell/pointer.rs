@@ -140,8 +140,8 @@ pub(crate) unsafe fn send_cursor_checked(x: i32, y: i32, source: &str) {
 
 /// Apply relative pointer movement with gain reduction and bounds clamping,
 /// then send cursor surface update to sexdisplay.
-/// Returns the filtered (dx, dy) actually applied, so callers can reuse
-/// the same filtered deltas for drag movement.
+/// Returns the accepted displacement after both filtering and clipping, so a
+/// captured window or resize moves exactly as far as the pointer did.
 pub(crate) unsafe fn apply_rel_pointer(dx_raw: i32, dy_raw: i32) -> (i32, i32) {
     // Mark that real relative input has been seen.
     REAL_POINTER_SEEN = true;
@@ -215,14 +215,12 @@ pub(crate) unsafe fn apply_rel_pointer(dx_raw: i32, dy_raw: i32) -> (i32, i32) {
 
     let old_x = POINTER_X;
     let old_y = POINTER_Y;
-    let raw_new_x = POINTER_X.wrapping_add(dx);
-    let raw_new_y = POINTER_Y.wrapping_add(dy);
-    POINTER_X = raw_new_x;
-    POINTER_Y = raw_new_y;
-
-    // Clamp to display bounds.
-    let new_x = POINTER_X.clamp(0, desktop_width() - 1);
-    let new_y = POINTER_Y.clamp(0, desktop_height() - 1);
+    let raw_new_x = old_x.saturating_add(dx);
+    let raw_new_y = old_y.saturating_add(dy);
+    let motion = crate::wm::PointerMotion::to(
+        Some((old_x, old_y)), raw_new_x, raw_new_y, desktop_width(), desktop_height(),
+    );
+    let (new_x, new_y) = (motion.x, motion.y);
     let clamped = ((raw_new_x != new_x) || (raw_new_y != new_y)) as u8;
     let in_bounds = (new_x >= 0 && new_x < desktop_width() && new_y >= 0 && new_y < desktop_height()) as u8;
     if SHELL_INTERACTION_CONTRACT_PROOF_ENABLED {
@@ -267,7 +265,7 @@ pub(crate) unsafe fn apply_rel_pointer(dx_raw: i32, dy_raw: i32) -> (i32, i32) {
     INPUT_TRACE_SEQ = INPUT_TRACE_SEQ.wrapping_add(1);
     INPUT_TRACE_APPLIES = INPUT_TRACE_APPLIES.wrapping_add(1);
     SHELL_APPLY_TICK = SHELL_APPLY_TICK.wrapping_add(1);
-    let jump = dx.abs().max(dy.abs());
+    let jump = motion.dx.abs().max(motion.dy.abs());
     if jump > INPUT_TRACE_MAX_JUMP { INPUT_TRACE_MAX_JUMP = jump; }
     {
         static mut INPUT_TRACE_APPLY_BUDGET: u32 = 32;
@@ -275,7 +273,7 @@ pub(crate) unsafe fn apply_rel_pointer(dx_raw: i32, dy_raw: i32) -> (i32, i32) {
             INPUT_TRACE_APPLY_BUDGET -= 1;
             serial_println!(
                 "[input.trace.shell.apply] seq={} tick={} x={} y={} dx={} dy={} source=usb",
-                INPUT_TRACE_SEQ, SHELL_APPLY_TICK, new_x, new_y, dx, dy
+                INPUT_TRACE_SEQ, SHELL_APPLY_TICK, new_x, new_y, motion.dx, motion.dy
             );
             if INPUT_TRACE_APPLY_BUDGET == 0 { INPUT_TRACE_BUDGET_HIT = 1; }
         }
@@ -290,7 +288,7 @@ pub(crate) unsafe fn apply_rel_pointer(dx_raw: i32, dy_raw: i32) -> (i32, i32) {
     if INPUT_TRACE_APPLIES == 4 || INPUT_TRACE_APPLIES % 32 == 0 {
         input_trace_shell_summary();
     }
-    (dx, dy)
+    (motion.dx, motion.dy)
 }
 
 pub(crate) fn normalize_abs_coord(raw: i32, screen_dim: i32) -> i32 {
@@ -344,7 +342,7 @@ pub(crate) unsafe fn process_abs_tablet(raw_x: i32, raw_y: i32) {
         {
             accepted = false;
             reason = "edge_poison_after_ready";
-        } else if sx == last_x && sy == last_y {
+        } else if sx == POINTER_X && sy == POINTER_Y {
             accepted = false;
             reason = "duplicate_sample";
         }
@@ -354,8 +352,11 @@ pub(crate) unsafe fn process_abs_tablet(raw_x: i32, raw_y: i32) {
         if !ABS_SEEN_VALID {
             serial_println!("[usb.tablet.abs.init] x={} y={} ok=1", sx, sy);
         }
-        let delta_x = if last_x >= 0 { sx - last_x } else { 0 };
-        let delta_y = if last_y >= 0 { sy - last_y } else { 0 };
+        // Deltas from the shared seat position, so a tablet sample after mouse motion
+        // (or the reverse) moves a captured window by what the pointer really did.
+        let previous = (ABS_SEEN_VALID || POINTER_USB_STATE_INIT).then_some((POINTER_X, POINTER_Y));
+        let motion = crate::wm::PointerMotion::to(previous, sx, sy, desktop_width(), desktop_height());
+        let (delta_x, delta_y) = (motion.dx, motion.dy);
         serial_println!(
             "[usb.tablet.abs.delta] dx={} dy={} buttons={} ok=1",
             delta_x,
@@ -363,10 +364,11 @@ pub(crate) unsafe fn process_abs_tablet(raw_x: i32, raw_y: i32) {
             buttons
         );
         ABS_SEEN_VALID = true;
+        POINTER_USB_STATE_INIT = true;
         LAST_VALID_ABS_X = sx;
         LAST_VALID_ABS_Y = sy;
-        POINTER_X = sx;
-        POINTER_Y = sy;
+        POINTER_X = motion.x;
+        POINTER_Y = motion.y;
         REAL_POINTER_SEEN = true;
         if SHELL_INTERACTION_CONTRACT_PROOF_ENABLED {
             static mut CURSOR_MOTION_BOUNDS_ABS_BUDGET: u32 = 64;
