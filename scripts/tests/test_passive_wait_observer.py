@@ -155,7 +155,35 @@ class ProductionAccounting(unittest.TestCase):
             # Only the architecture-specific TSC intrinsic is stubbed for the
             # ARM host. Production count/read code and SDK wire stay intact.
             cpu=directory/'cpu.rs';cpu.write_text(source.replace(hardware,'fn now() -> u64 { 1 }'))
-            program='extern crate self as sex_pdx;\npub const SLOT_SHELL:u64=6;pub fn pdx_call(_:u64,_:u64,_:u64,_:u64,_:u64)->(u64,u64){panic!("unrelated end_program API must not run")}\nuse std::sync::atomic::{AtomicU32,Ordering};\nstatic CURRENT:AtomicU32=AtomicU32::new(3);\n#[path="__STATS__"]pub mod system_stats;\npub mod ipc{pub const MAX_DOMAINS:usize=64;}\npub mod smp{pub static ONLINE:std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(1);}\npub mod core_local{pub struct CoreLocal;impl CoreLocal{pub fn get()->Self{Self}pub fn current_pd(&self)->u32{crate::CURRENT.load(crate::Ordering::Relaxed)}}}\npub mod program_frames{pub fn available()->u64{0}}\npub mod app_resources{pub fn held_pages(_:u32)->Option<(u32,u64)>{None}pub fn packed(_:u32)->(u64,u64){(0,0)}}\npub mod memory{pub mod kheap{pub fn syscall(_:&mut crate::interrupts::SyscallRegs,_:u64)->u64{unreachable!()}}}\npub mod interrupts{#[derive(Default)]pub struct SyscallRegs{pub rdi:u64,pub rsi:u64,pub rdx:u64,pub r10:u64,pub r8:u64}}\n#[path="__CPU__"]mod cpu_account;\nfn read(pd:u32)->u64{cpu_account::count_syscall();let mut r=interrupts::SyscallRegs{rdi:system_stats::OP_DOMAIN,rsi:pd as u64,..Default::default()};assert_eq!(cpu_account::syscall(&mut r),system_stats::OK);assert_eq!(r.r10,0);r.r8}\nfn main(){assert_eq!(read(13),0);assert_eq!(read(13),0);CURRENT.store(13,Ordering::Relaxed);cpu_account::count_syscall();CURRENT.store(3,Ordering::Relaxed);assert_eq!(read(13),1);assert_eq!(read(13),1);assert!(read(3)>=5);}\n'.replace('__STATS__',str(ROOT/'crates/sex-pdx/src/system_stats.rs')).replace('__CPU__',str(cpu))
+            program=(
+                'extern crate self as sex_pdx;\n'
+                'pub const SLOT_SHELL:u64=6;pub fn pdx_call(_:u64,_:u64,_:u64,_:u64,_:u64)->(u64,u64){panic!("unrelated end_program API must not run")}\n'
+                'use std::sync::atomic::{AtomicU32,Ordering};\nstatic CURRENT:AtomicU32=AtomicU32::new(3);\n'
+                'pub mod shell_ready{pub const SHELL_PD_ID:u32=3;}\n'
+                'pub mod app_catalog{pub const fn is_spindle(pd:u32)->bool{pd==12}}\n'
+                '#[path="__POWER__"]pub mod power;\n'
+                '#[path="__STATS__"]pub mod system_stats;\n'
+                'pub mod capability{#[derive(Clone,Copy)]pub enum CapabilityData{Power(crate::power::Grant)}}\n'
+                'pub mod hal{pub mod acpi{pub fn idle_wakeups()->(u64,u64,u64){(100,80,10)}}}\n'
+                'pub mod ipc{pub const MAX_DOMAINS:usize=64;\n'
+                ' pub struct Cap{pub data:crate::capability::CapabilityData}\n'
+                ' pub struct Domain{pub id:u32}\n'
+                ' impl Domain{pub fn find_capability(&self,_:u32)->Option<Cap>{None}}\n'
+                ' pub struct Registry;impl Registry{pub fn get(&self,id:u32)->Option<Domain>{Some(Domain{id})}}\n'
+                ' pub static DOMAIN_REGISTRY:Registry=Registry;}\n'
+                'pub mod smp{pub static ONLINE:std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(1);}\n'
+                'pub mod core_local{pub struct CoreLocal;impl CoreLocal{pub fn get()->Self{Self}pub fn current_pd(&self)->u32{crate::CURRENT.load(crate::Ordering::Relaxed)}}}\n'
+                'pub mod program_frames{pub fn available()->u64{0}}\n'
+                'pub mod app_resources{pub fn held_pages(_:u32)->Option<(u32,u64)>{None}pub fn packed(_:u32)->(u64,u64){(0,0)}}\n'
+                'pub mod memory{pub mod kheap{pub fn syscall(_:&mut crate::interrupts::SyscallRegs,_:u64)->u64{unreachable!()}}}\n'
+                'pub mod interrupts{#[derive(Default)]pub struct SyscallRegs{pub rdi:u64,pub rsi:u64,pub rdx:u64,pub r10:u64,pub r8:u64}}\n'
+                '#[path="__CPU__"]mod cpu_account;\n'
+                'fn read(pd:u32)->u64{cpu_account::count_syscall();let mut r=interrupts::SyscallRegs{rdi:system_stats::OP_DOMAIN,rsi:pd as u64,..Default::default()};assert_eq!(cpu_account::syscall(&mut r),system_stats::OK);assert_eq!(r.r10,0);r.r8}\n'
+                'fn main(){assert_eq!(read(13),0);assert_eq!(read(13),0);CURRENT.store(13,Ordering::Relaxed);cpu_account::count_syscall();\n'
+                'let mut wr=interrupts::SyscallRegs{rdi:system_stats::OP_IDLE_WAKEUPS,..Default::default()};assert_eq!(cpu_account::syscall(&mut wr),system_stats::INVALID);\n'
+                'CURRENT.store(3,Ordering::Relaxed);assert_eq!(read(13),1);assert_eq!(read(13),1);assert!(read(3)>=5);\n'
+                'let mut ok=interrupts::SyscallRegs{rdi:system_stats::OP_IDLE_WAKEUPS,..Default::default()};assert_eq!(cpu_account::syscall(&mut ok),system_stats::OK);assert_eq!((ok.rsi,ok.r10,ok.r8),(100,80,10));}\n'
+            ).replace('__POWER__',str(ROOT/'crates/sex-pdx/src/power.rs')).replace('__STATS__',str(ROOT/'crates/sex-pdx/src/system_stats.rs')).replace('__CPU__',str(cpu))
             probe=directory/'probe.rs';probe.write_text(program);exe=directory/'probe'
             compiled=subprocess.run(['rustc','--edition=2021',str(probe),'-o',str(exe)],capture_output=True,text=True,timeout=60)
             self.assertEqual(compiled.returncode,0,compiled.stderr)

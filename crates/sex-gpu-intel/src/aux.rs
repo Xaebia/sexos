@@ -22,6 +22,19 @@ pub mod dpcd {
     pub const MAX_LINK_RATE: u32 = 0x001;
     pub const MAX_LANE_COUNT: u32 = 0x002;
     pub const PSR_SUPPORT: u32 = 0x070;
+    pub const PSR_CAPS: u32 = 0x071;
+    /// DPCD `0x070` (`DP_PSR_SUPPORT`): 1 = PSR1, 2 = PSR2, 3 = PSR2 + Y-coord, 4 = PSR2 + Y-coord + ET/SU.
+    pub const DP_PSR_IS_SUPPORTED: u8 = 1;
+    pub const DP_PSR2_IS_SUPPORTED: u8 = 2;
+    pub const DP_PSR2_WITH_Y_COORD_IS_SUPPORTED: u8 = 3;
+    pub const DP_PSR2_WITH_Y_COORD_ET_SUPPORTED: u8 = 4;
+    /// DPCD `0x071` bit 0: main link stays off / no training required on PSR exit.
+    pub const DP_PSR_NO_TRAIN_ON_EXIT: u8 = 1 << 0;
+    pub const PSR_EN_CFG: u32 = 0x170;
+    pub const PSR_SINK_STATUS: u32 = 0x2008;
+    pub const DP_PSR_ENABLE: u8 = 1 << 0;
+    pub const DP_PSR_MAIN_LINK_ACTIVE: u8 = 1 << 1;
+    pub const DP_PSR_CRC_VERIFICATION: u8 = 1 << 2;
     pub const EDP_REV: u32 = 0x700;
     pub const EDP_BACKLIGHT_CAP: u32 = 0x701;
     pub const SET_POWER: u32 = 0x600;

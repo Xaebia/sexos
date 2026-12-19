@@ -113,6 +113,7 @@ pub struct Wifi {
     /// The passphrase for the next join (`wifi_status::PASSWORD`), wiped when used.
     password: [u8; ws::PASSWORD_MAX],
     password_len: usize,
+    last_ps_mode: Option<wlink::PowerMode>,
     /// Stage W5e: the connection as sexnet's Ethernet link.
     link: Option<Link>,
     /// Frames from the air waiting for the IP stack.
@@ -362,7 +363,7 @@ impl Wifi {
         };
         sex_pdx::serial_record!("[wifi.prepared] pool={} used={} rx_pages={} bus={:#x}",
             dma.length, bringup.layout.end, context::RX_BUFFERS, bus);
-        Some(Wifi { mmio, trace_next: false, device: identity.product, sub_device, pool, bringup, last: csr::Step::Ready, file, pnvm, hw_rev, rf_id, init: None, last_init: None, scan: None, scans: 0, enabled: true, join: None, joined_ssid: [0; 32], joined_ssid_len: 0, joined_bss: None, joined_rssi: 0, joined_channel: 0, joined_security: 0, dhcp_ip: None, assoc: None, rsna: None, password: [0; ws::PASSWORD_MAX], password_len: 0, link: None, rx: RxQueue::EMPTY, finished: false,
+        Some(Wifi { mmio, trace_next: false, device: identity.product, sub_device, pool, bringup, last: csr::Step::Ready, file, pnvm, hw_rev, rf_id, init: None, last_init: None, scan: None, scans: 0, enabled: true, join: None, joined_ssid: [0; 32], joined_ssid_len: 0, joined_bss: None, joined_rssi: 0, joined_channel: 0, joined_security: 0, dhcp_ip: None, assoc: None, rsna: None, password: [0; ws::PASSWORD_MAX], password_len: 0, last_ps_mode: None, link: None, rx: RxQueue::EMPTY, finished: false,
             saved: None, restart_at: None, want_join: false, attempts: 0, restarts: 0, settle_until: 0, why: Why::NONE })
     }
 
@@ -625,7 +626,7 @@ impl Wifi {
             let _ = csr::stop(&mut self.mmio);
             self.init = None; self.last_init = None; self.scan = None;
             self.join = None; self.assoc = None; self.rsna = None;
-            self.link = None; self.rx = RxQueue::EMPTY; self.joined_bss = None;
+            self.link = None; self.last_ps_mode = None; self.rx = RxQueue::EMPTY; self.joined_bss = None;
             self.joined_ssid = [0; 32]; self.joined_ssid_len = 0;
             self.joined_rssi = 0; self.joined_channel = 0; self.joined_security = 0;
             self.dhcp_ip = None;
@@ -792,6 +793,7 @@ impl Wifi {
             self.rx = RxQueue::EMPTY;
             let (version, command) = (self.tlc_version(), self.block_ack_command());
             self.link = self.rsna.take().map(|r| r.into_link().with_rate_control(version).with_block_ack(command));
+            self.last_ps_mode = Some(wlink::PowerMode::Cam);
             self.attempts = 0;
             sex_pdx::serial_record!("[wifi.link.up] security=WPA2 rate={:#x}", wlink::DATA_RATE);
         } else {
@@ -894,6 +896,9 @@ impl Wifi {
     pub fn link_up(&self) -> bool { self.link.as_ref().is_some_and(|l| l.up()) }
     pub fn link_mac(&self) -> Option<[u8; 6]> { self.link.as_ref().map(|l| l.me()) }
     pub fn link_ready(&self) -> bool { self.link.as_ref().is_some_and(|l| l.ready()) }
+    pub fn idle_quiet(&self, now_ticks: u64) -> bool {
+        !self.pending() && self.link.as_ref().is_some_and(|l| l.idle_quiet(now_ticks * 1000))
+    }
     /// Logs the link's counters now (`[wifi.link.now]`, `[wifi.link.now2]`): Spindle's
     /// `wifi` shows them, since typing alone can push older lines out of the log's tail.
     pub fn log_link_now(&self) {
@@ -1034,8 +1039,15 @@ impl Wifi {
         if let Some(yi) = ack_ip { self.dhcp_ip = Some(yi); }
         if !up {
             sex_pdx::serial_record!("[wifi.link.down] reason={:?} sent={} received={} dropped={} overflow={}", l.down, l.sent, l.received, l.dropped, q.overflow);
+            self.last_ps_mode = None;
             *q = RxQueue::EMPTY;
             return false;
+        }
+        let ps_now = l.power_mode();
+        if self.last_ps_mode != Some(ps_now) {
+            self.last_ps_mode = Some(ps_now);
+            let label = match ps_now { wlink::PowerMode::PowerSave => "powersave", wlink::PowerMode::Cam => "cam" };
+            sex_pdx::serial_record!("[wifi.ps] mode={}", label);
         }
         if (l.tx_ok, l.tx_failed) != answered {
             let n = l.tx_ok + l.tx_failed;
