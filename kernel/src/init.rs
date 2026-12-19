@@ -211,7 +211,7 @@ pub fn init() {
                 let fb_size = fb.pitch * fb.height;
                 let physical = sex_pdx::display_boot::Physical::from_edid(fb.edid(), fb.width as u32, fb.height as u32);
                 report_display_modes(fb_res, fb.width, fb.height, physical);
-                crate::boot_memory::init_display_frames(sexdisp_id, layout);
+                crate::boot_memory::init_display_frames(sexdisp_id, sexgpu_id, layout);
                 crate::boot_display::init(crate::boot_display_state::Info{display:sexdisp_id,shell:silkshell_id,input:sexinput_id,address:fb_addr,width:fb.width as u32,height:fb.height as u32,pitch:fb.pitch as u32,physical:physical.pack()});
 
                 // Remap FB pages USER_ACCESSIBLE — Ring-3 sexdisplay can't write without this.

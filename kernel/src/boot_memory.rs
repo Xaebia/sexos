@@ -482,8 +482,9 @@ pub fn init_recording_capture(display:u32){
 
 /// Immutable Display-only frame storage, reserved at geometry-known genesis.
 /// One buddy reservation contains two page-aligned, disjoint frame spans.
-/// This is PD-held memory authority; tasks within the PD share its access.
-pub fn init_display_frames(display: u32, layout: sex_pdx::display_frames::Layout) {
+/// This is PD-held memory authority; tasks within the PD share its access. Where the GPU
+/// service runs it gets its own view of the same frames (`init_gpu_frames`).
+pub fn init_display_frames(display: u32, gpu: u32, layout: sex_pdx::display_frames::Layout) {
     use sex_pdx::display_frames::{SLOT, REGION_ID};
     require_boot();
     SCREEN_PIXELS.store(((layout.width() as u64) << 32) | layout.height() as u64, core::sync::atomic::Ordering::Relaxed);
@@ -548,6 +549,21 @@ pub fn init_display_frames(display: u32, layout: sex_pdx::display_frames::Layout
         dma_at(display, SCANOUT_SLOT, SCANOUT_REGION_ID, layout.span_bytes());
         crate::serial_println!("[boot.display.scanout] pd={} slot={} region={:#x} bytes={} device=virtio-gpu runtime_mint=0",
             display, SCANOUT_SLOT, SCANOUT_REGION_ID, layout.span_bytes());
+    }
+    init_gpu_frames(display, gpu, physical, layout.total_bytes());
+}
+
+/// The GPU compositor's memory, only where the GPU service runs: its own view of
+/// Display's frame spans (one reservation, so one physical run) and the scene region
+/// Display writes and it reads. The device reaches the frames only through a loan.
+fn init_gpu_frames(display: u32, gpu: u32, physical: u64, length: u64) {
+    use sex_pdx::display_frames as f;
+    if let Some(pd) = DOMAIN_REGISTRY.get(gpu) {
+        let va = alias(pd, physical, length, true, false);
+        let view = RegionGrant::view(f::REGION_ID, va, length, QUERY_VIEW | READ | WRITE);
+        grant(pd, f::GPU_SLOT, view.peer(display));
+        let (slot, id, bytes) = (f::SCENE_SLOT, f::SCENE_REGION_ID, f::SCENE_BYTES);
+        paired(display, gpu, slot, id, bytes, false);
     }
 }
 
