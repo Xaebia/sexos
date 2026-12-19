@@ -14,10 +14,10 @@ use sex_satin::ring::{self, Channel, Ring, Timeline};
 use sex_satin::root::Root;
 mod differential;
 
-const VA: u64 = 0x1_0000_0000;
-const SIZE: usize = 8 << 20;
+pub(crate) const VA: u64 = 0x1_0000_0000;
+pub(crate) const SIZE: usize = 8 << 20;
 
-struct Gpu {
+pub(crate) struct Gpu {
     mem: Vec<u8>,
     // inline-to-memory state
     line_len: u32,
@@ -30,18 +30,18 @@ struct Gpu {
 }
 
 impl Gpu {
-    fn new() -> Gpu {
+    pub(crate) fn new() -> Gpu {
         Gpu { mem: vec![0; SIZE], line_len: 0, dst: 0, inline_at: 0, inline_left: 0, sem: [0; 3], launches: 0, instrs: 0 }
     }
     fn at(&self, va: u64) -> usize {
         assert!(va >= VA && va < VA + SIZE as u64, "GPU fault at {va:#x}");
         (va - VA) as usize
     }
-    fn r32(&self, va: u64) -> u32 {
+    pub(crate) fn r32(&self, va: u64) -> u32 {
         let i = self.at(va);
         u32::from_le_bytes(self.mem[i..i + 4].try_into().unwrap())
     }
-    fn w32(&mut self, va: u64, v: u32) {
+    pub(crate) fn w32(&mut self, va: u64, v: u32) {
         let i = self.at(va);
         self.mem[i..i + 4].copy_from_slice(&v.to_le_bytes());
     }
@@ -121,10 +121,11 @@ impl Gpu {
         let regs = q.get(qmd::REGISTER_COUNT_V) as u32;
         let shared_bytes = q.get(qmd::SHARED_MEMORY_SIZE) as usize;
         let uses_bar = q.get(qmd::BARRIER_COUNT) > 0;
+        let local_bytes = q.get(qmd::SHADER_LOCAL_MEMORY_LOW_SIZE) as u32;
         for gz in 0..groups[2] {
             for gy in 0..groups[1] {
                 for gx in 0..groups[0] {
-                    let env = Env { prog, cb0, cb0_size, regs, ctaid: [gx, gy, gz], uses_bar };
+                    let env = Env { local_bytes, prog, cb0, cb0_size, regs, ctaid: [gx, gy, gz], uses_bar };
                     self.workgroup(&env, local, shared_bytes);
                 }
             }
@@ -148,7 +149,7 @@ impl Gpu {
                     let n = ths.len() as u32;
                     let mut p = [false; 8];
                     p[7] = true;
-                    ths.push(Th { r: [0; 256], p, pc: env.prog, tid: [tx, ty, tz], lane: n % 32, at: None, done: false });
+                    ths.push(Th { r: [0; 256], p, pc: env.prog, tid: [tx, ty, tz], lane: n % 32, at: None, done: false, local: Vec::new() });
                 }
             }
         }
@@ -178,13 +179,142 @@ impl Gpu {
                     _ => None,
                 }).collect();
                 for &i in &live {
-                    let Some(Ev::Shfl { d, lane, .. }) = warp[i].at else { unreachable!() };
-                    let src = (i as u32 ^ lane) as usize;
-                    let v = vals.get(src).copied().flatten().unwrap_or_else(|| panic!("SHFL from inactive lane {src}"));
+                    let Some(Ev::Shfl { d, lane, mode, clamp, val, .. }) = warp[i].at else { unreachable!() };
+                    // The PTX ISA's shfl.sync with a whole-warp mask: clamp 0x1f bounds
+                    // IDX/DOWN/BFLY at lane 31, clamp 0 bounds UP at lane 0.
+                    let me = i as i64;
+                    let (j, ok) = match mode {
+                        0 => ((lane & 31) as i64, true),
+                        1 => (me - lane as i64, me - lane as i64 >= clamp as i64),
+                        2 => (me + lane as i64, me + lane as i64 <= clamp as i64),
+                        _ => (me ^ lane as i64, (me ^ lane as i64) <= clamp as i64),
+                    };
+                    let src = j as usize;
+                    let v = if ok { vals.get(src).copied().flatten().unwrap_or_else(|| panic!("SHFL from inactive lane {src}")) } else { val };
                     if d != 255 {
                         warp[i].r[d as usize] = v;
                     }
                     warp[i].at = None;
+                }
+                moved = true;
+            }
+            // Votes, warp by warp.
+            for w in 0..ths.len().div_ceil(32) {
+                let n = ths.len();
+                let warp = &mut ths[w * 32..((w + 1) * 32).min(n)];
+                let live: Vec<usize> = (0..warp.len()).filter(|&i| !warp[i].done).collect();
+                let Some(&first) = live.first() else { continue };
+                let Some(Ev::Vote { pc, .. }) = warp[first].at else { continue };
+                if !live.iter().all(|&i| matches!(warp[i].at, Some(Ev::Vote { pc: q, .. }) if q == pc)) {
+                    continue;
+                }
+                let mut ballot = 0u32;
+                for &i in &live {
+                    if let Some(Ev::Vote { val: true, .. }) = warp[i].at {
+                        ballot |= 1 << i;
+                    }
+                }
+                let all_mask = live.iter().fold(0u32, |m, &i| m | 1 << i);
+                for &i in &live {
+                    let Some(Ev::Vote { d, p, mode, .. }) = warp[i].at else { unreachable!() };
+                    if d != 255 {
+                        warp[i].r[d as usize] = ballot;
+                    }
+                    if p != 7 {
+                        warp[i].p[p as usize] = if mode == 1 { ballot != 0 } else { ballot == all_mask };
+                    }
+                    warp[i].at = None;
+                }
+                moved = true;
+            }
+            // IMMA.16832.S8.S8, warp by warp: the PTX ISA's m16n8k32 fragments
+            // (group g = lane / 4, t = lane % 4): A a0/a2 row g, a1/a3 row g + 8,
+            // k = 4t + byte (+16 for a2/a3); B b0/b1 col g, k = 4t + byte (+16 for b1);
+            // C/D c0/c1 row g, c2/c3 row g + 8, col 2t + (i & 1).
+            for w in 0..ths.len().div_ceil(32) {
+                let n = ths.len();
+                let warp = &mut ths[w * 32..((w + 1) * 32).min(n)];
+                let Some(Ev::Imma { pc, .. }) = warp.first().and_then(|t| t.at) else { continue };
+                if warp.len() != 32 || !warp.iter().all(|t| !t.done && matches!(t.at, Some(Ev::Imma { pc: q, .. }) if q == pc)) {
+                    continue;
+                }
+                let (mut am, mut bm, mut cm) = ([[0i32; 32]; 16], [[0i32; 8]; 32], [[0i32; 8]; 16]);
+                let sb = |w: u32, j: usize| (w >> (8 * j)) as u8 as i8 as i32;
+                for (l, t) in warp.iter().enumerate() {
+                    let Some(Ev::Imma { a, b, c, .. }) = t.at else { unreachable!() };
+                    let (g, q) = (l / 4, l % 4);
+                    for j in 0..4 {
+                        am[g][4 * q + j] = sb(a[0], j);
+                        am[g + 8][4 * q + j] = sb(a[1], j);
+                        am[g][4 * q + j + 16] = sb(a[2], j);
+                        am[g + 8][4 * q + j + 16] = sb(a[3], j);
+                        bm[4 * q + j][g] = sb(b[0], j);
+                        bm[4 * q + j + 16][g] = sb(b[1], j);
+                    }
+                    cm[g][2 * q] = c[0] as i32;
+                    cm[g][2 * q + 1] = c[1] as i32;
+                    cm[g + 8][2 * q] = c[2] as i32;
+                    cm[g + 8][2 * q + 1] = c[3] as i32;
+                }
+                for i in 0..16 {
+                    for jn in 0..8 {
+                        let dot: i32 = (0..32).map(|k| am[i][k] * bm[k][jn]).fold(0i32, |x, y| x.wrapping_add(y));
+                        cm[i][jn] = cm[i][jn].wrapping_add(dot);
+                    }
+                }
+                for (l, t) in warp.iter_mut().enumerate() {
+                    let Some(Ev::Imma { d, .. }) = t.at else { unreachable!() };
+                    let (g, q) = (l / 4, l % 4);
+                    let v = [cm[g][2 * q], cm[g][2 * q + 1], cm[g + 8][2 * q], cm[g + 8][2 * q + 1]];
+                    for (k, x) in v.iter().enumerate() {
+                        t.r[d as usize + k] = *x as u32;
+                    }
+                    t.at = None;
+                }
+                moved = true;
+            }
+            // HMMA.16816.F32, warp by warp: m16n8k16 f16 fragments (A a0/a2 row g,
+            // a1/a3 row g + 8, k = 2t + half (+8 for a2/a3); B b0/b1 col g, k = 2t + half
+            // (+8 for b1); C as for IMMA). Products of halves are exact in f32; sums go
+            // in k order (tests use values whose sums are exact).
+            for w in 0..ths.len().div_ceil(32) {
+                let n = ths.len();
+                let warp = &mut ths[w * 32..((w + 1) * 32).min(n)];
+                let Some(Ev::Hmma { pc, .. }) = warp.first().and_then(|t| t.at) else { continue };
+                if warp.len() != 32 || !warp.iter().all(|t| !t.done && matches!(t.at, Some(Ev::Hmma { pc: q, .. }) if q == pc)) {
+                    continue;
+                }
+                let (mut am, mut bm, mut cm) = ([[0f32; 16]; 16], [[0f32; 8]; 16], [[0f32; 8]; 16]);
+                let hf = |w: u32, j: usize| half_bits_to_f32((w >> (16 * j)) as u16);
+                for (l, t) in warp.iter().enumerate() {
+                    let Some(Ev::Hmma { a, b, c, .. }) = t.at else { unreachable!() };
+                    let (g, q) = (l / 4, l % 4);
+                    for j in 0..2 {
+                        am[g][2 * q + j] = hf(a[0], j);
+                        am[g + 8][2 * q + j] = hf(a[1], j);
+                        am[g][2 * q + j + 8] = hf(a[2], j);
+                        am[g + 8][2 * q + j + 8] = hf(a[3], j);
+                        bm[2 * q + j][g] = hf(b[0], j);
+                        bm[2 * q + j + 8][g] = hf(b[1], j);
+                    }
+                    cm[g][2 * q] = f32::from_bits(c[0]);
+                    cm[g][2 * q + 1] = f32::from_bits(c[1]);
+                    cm[g + 8][2 * q] = f32::from_bits(c[2]);
+                    cm[g + 8][2 * q + 1] = f32::from_bits(c[3]);
+                }
+                for i in 0..16 {
+                    for jn in 0..8 {
+                        cm[i][jn] += (0..16).map(|k| am[i][k] * bm[k][jn]).sum::<f32>();
+                    }
+                }
+                for (l, t) in warp.iter_mut().enumerate() {
+                    let Some(Ev::Hmma { d, .. }) = t.at else { unreachable!() };
+                    let (g, q) = (l / 4, l % 4);
+                    let v = [cm[g][2 * q], cm[g][2 * q + 1], cm[g + 8][2 * q], cm[g + 8][2 * q + 1]];
+                    for (k, x) in v.iter().enumerate() {
+                        t.r[d as usize + k] = x.to_bits();
+                    }
+                    t.at = None;
                 }
                 moved = true;
             }
@@ -260,6 +390,34 @@ impl Gpu {
             let fl = f32::from_bits;
             match (base, opc) {
                 (_, 0x94d) => out!(Ev::Exit),
+                (_, 0x237) => {
+                    // IMMA.16832.S8.S8 (only the ptxas form: modifier bytes 0x5c, 0x40).
+                    assert_eq!((f(72, 8), f(80, 8)), (0x5c, 0x40), "IMMA modifiers");
+                    let (an, bn, cn) = (f(24, 8), f(32, 8), f(64, 8));
+                    let a4 = [reg(&r, an), reg(&r, an + 1), reg(&r, an + 2), reg(&r, an + 3)];
+                    let b2 = [reg(&r, bn), reg(&r, bn + 1)];
+                    let c4 = [reg(&r, cn), reg(&r, cn + 1), reg(&r, cn + 2), reg(&r, cn + 3)];
+                    assert!(d + 3 < regs as u64, "IMMA D beyond REGISTER_COUNT_V");
+                    out!(Ev::Imma { pc: pc - 16, d, a: a4, b: b2, c: c4 })
+                }
+                (_, 0x23c) => {
+                    // HMMA.16816.F32 with f16 inputs (ptxas's modifier byte 0x18 only).
+                    assert_eq!(f(72, 8), 0x18, "HMMA modifiers");
+                    let (an, bn, cn) = (f(24, 8), f(32, 8), f(64, 8));
+                    let a4 = [reg(&r, an), reg(&r, an + 1), reg(&r, an + 2), reg(&r, an + 3)];
+                    let b2 = [reg(&r, bn), reg(&r, bn + 1)];
+                    let c4 = [reg(&r, cn), reg(&r, cn + 1), reg(&r, cn + 2), reg(&r, cn + 3)];
+                    assert!(d + 3 < regs as u64, "HMMA D beyond REGISTER_COUNT_V");
+                    out!(Ev::Hmma { pc: pc - 16, d, a: a4, b: b2, c: c4 })
+                }
+                (_, 0x226) => {
+                    // IDP.4A.S8.S8: c + the dot product of a and b as four signed bytes.
+                    assert_eq!(f(72, 8), 0x06, "IDP modifiers");
+                    let bv = reg(&r, f(32, 8));
+                    let sb = |w: u32, j: u32| (w >> (8 * j)) as u8 as i8 as i32;
+                    let dot = (0..4).map(|j| sb(a, j) * sb(bv, j)).sum::<i32>();
+                    set(&mut r, d, c.wrapping_add(dot as u32));
+                }
                 (_, 0x918) => {}
                 (_, 0x947) => {
                     let rel = ((f(34, 48) as i64) << 16 >> 16) * 4;
@@ -276,11 +434,28 @@ impl Gpu {
                 }
                 (_, 0x941) => {}
                 (_, 0xb1d) => out!(Ev::Bar),
-                (_, 0xf89) => {
-                    assert_eq!(f(58, 2), 3, "BFLY only");
-                    assert_eq!(f(40, 13), 0x1f, "whole-warp clamp");
+                (_, 0xf89) | (_, 0x589) => {
                     let val = reg(&r, f(24, 8));
-                    out!(Ev::Shfl { pc, d, val, lane: f(53, 5) as u32 })
+                    let lane = if opc == 0xf89 { f(53, 5) as u32 } else { reg(&r, f(32, 8)) };
+                    out!(Ev::Shfl { pc, d, val, lane, mode: f(58, 2) as u32, clamp: f(40, 13) as u32 })
+                }
+                (_, 0x806) => {
+                    let val = p[f(87, 3) as usize] != bit(90);
+                    out!(Ev::Vote { pc, d, p: f(81, 3), val, mode: f(72, 2) as u32 })
+                }
+                (_, 0x309) => {
+                    let v = reg(&r, f(32, 8)).count_ones();
+                    set(&mut r, d, v);
+                }
+                (_, 0x301) => {
+                    let v = reg(&r, f(32, 8)).reverse_bits();
+                    set(&mut r, d, v);
+                }
+                (_, 0x300) => {
+                    let x = reg(&r, f(32, 8));
+                    let msb = if x == 0 { u32::MAX } else { 31 - x.leading_zeros() };
+                    let v = if bit(74) { if x == 0 { u32::MAX } else { x.leading_zeros() } } else { msb };
+                    set(&mut r, d, v);
                 }
                 (_, 0x984) | (_, 0x388) => {
                     assert_eq!(f(73, 3), 4, "32-bit shared access");
@@ -398,6 +573,17 @@ impl Gpu {
                     };
                     use core::cmp::Ordering::*;
                     let v = match (cmp, ord) {
+                        (7, o) => o.is_some(),
+                        (8, o) => o.is_none(),
+                        (9..=14, None) => true,
+                        (9..=14, Some(o)) => match cmp - 8 {
+                            1 => o == Less,
+                            2 => o == Equal,
+                            3 => o != Greater,
+                            4 => o == Greater,
+                            5 => o != Equal,
+                            _ => o != Less,
+                        },
                         (_, None) => false,
                         (1, Some(o)) => o == Less,
                         (2, Some(o)) => o == Equal,
@@ -423,6 +609,37 @@ impl Gpu {
                     let v = (a as u64 * b).wrapping_add(cc);
                     set(&mut r, d, (v >> 32) as u32);
                 }
+                (_, 0x23e) => {
+                    // F2FP.F16.F32.PACK_AB d, hi, lo: two f32 to halves, nearest even.
+                    let h = |x: u32| f64_to_half_bits(f32::from_bits(x) as f64) as u32;
+                    let (hi, lo) = (reg(&r, f(24, 8)), reg(&r, f(32, 8)));
+                    set(&mut r, d, h(lo) | h(hi) << 16);
+                }
+                (_, 0x230 | 0x231 | 0x232) if !bit(78) => {
+                    // HADD2 / HFMA2 / HMUL2 on two halves, each source swizzled (0 = both
+                    // halves, 2 = low half twice, 3 = high half twice), round to nearest.
+                    let sw = |x: u32, s: u64| match s {
+                        0 => x,
+                        2 => (x & 0xffff) * 0x1_0001,
+                        3 => (x >> 16) * 0x1_0001,
+                        _ => panic!("half swizzle {s}"),
+                    };
+                    let op = f(0, 12) & 0xff;
+                    let av = sw(a, f(74, 2));
+                    let bv = sw(reg(&r, f(32, 8)), f(60, 2));
+                    let cv = if op == 0x31 { sw(reg(&r, f(64, 8)), f(81, 2)) } else { 0 };
+                    let h = |x: u32, j: u32| half_bits_to_f32((x >> (16 * j)) as u16) as f64;
+                    let mut out = 0u32;
+                    for j in 0..2 {
+                        let v = match op {
+                            0x30 => h(av, j) + h(bv, j),
+                            0x32 => h(av, j) * h(bv, j),
+                            _ => h(av, j) * h(bv, j) + h(cv, j),
+                        };
+                        out |= (f64_to_half_bits(v) as u32) << (16 * j);
+                    }
+                    set(&mut r, d, out);
+                }
                 (_, 0x230) => {
                     // HADD2.F32 d, -RZ, b.H0_H0 / .H1_H1: one half of b, exactly, as f32.
                     assert_eq!(f(24, 8), 255, "HADD2.F32 a is -RZ");
@@ -431,7 +648,9 @@ impl Gpu {
                     assert!(bit(72) && bit(78), "HADD2.F32 fields");
                     let x = reg(&r, f(32, 8));
                     let h = if sw == 3 { x >> 16 } else { x & 0xffff };
-                    set(&mut r, d, half_bits_to_f32(h as u16).to_bits());
+                    // A NaN comes out as NVIDIA's canonical 0x7fffffff, payload dropped (RTX, x17 v510).
+                    let v = half_bits_to_f32(h as u16);
+                    set(&mut r, d, if v.is_nan() { 0x7fff_ffff } else { v.to_bits() });
                 }
                 (_, 0x245) => {
                     // I2FP.F32.U32 / .S32, round to nearest.
@@ -450,12 +669,112 @@ impl Gpu {
                     }
                     set(&mut r, d, v.to_bits());
                 }
+                (_, 0x305) if bit(72) => {
+                    // F2I.TRUNC.NTZ (S32): NaN 0, saturating.
+                    assert_eq!((f(76, 2), f(78, 2), f(84, 2)), (3, 3, 2), "F2I.S32.TRUNC fields");
+                    let x = fl(reg(&r, f(32, 8)));
+                    set(&mut r, d, if x.is_nan() { 0 } else { x as i32 as u32 });
+                }
                 (_, 0x305) => {
                     // F2I.FTZ.U32.TRUNC.NTZ.
                     assert_eq!((f(76, 2), f(78, 2), f(80, 1), f(84, 2)), (3, 3, 1, 2), "F2I.U32.TRUNC fields");
                     let x = fl(reg(&r, f(32, 8)));
                     let v = if x.is_nan() || x <= 0.0 { 0 } else if x >= 4294967296.0 { u32::MAX } else { x as u32 };
                     set(&mut r, d, v);
+                }
+                (_, 0x307) => {
+                    // FRND.FLOOR / .CEIL / .TRUNC.
+                    let x = fl(reg(&r, f(32, 8)));
+                    let v = match f(78, 2) {
+                        1 => x.floor(),
+                        2 => x.ceil(),
+                        3 => x.trunc(),
+                        _ => panic!("FRND mode"),
+                    };
+                    set(&mut r, d, v.to_bits());
+                }
+                (0x007, _) => {
+                    // SEL d, a, b, p.
+                    let b = src_b(&r, self);
+                    let pick = p[f(87, 3) as usize] != bit(90);
+                    set(&mut r, d, if pick { a } else { b });
+                }
+                (0x017, _) => {
+                    // IMNMX: !PT picks the larger.
+                    let b = src_b(&r, self);
+                    let min = p[f(87, 3) as usize] != bit(90);
+                    let v = if bit(73) {
+                        let (x, y) = (a as i32, b as i32);
+                        (if min { x.min(y) } else { x.max(y) }) as u32
+                    } else if min {
+                        a.min(b)
+                    } else {
+                        a.max(b)
+                    };
+                    set(&mut r, d, v);
+                }
+                (_, 0x81c) => {
+                    // PLOP3.LUT p, PT, a, b, c, lut, 0x0.
+                    let pr = |at: u32, neg: u32| p[f(at, 3) as usize] != bit(neg);
+                    let (x, y, z) = (pr(87, 90), pr(77, 80), pr(68, 71));
+                    let lut = (f(64, 3) | f(72, 5) << 3) as u32;
+                    let idx = (x as u32) << 2 | (y as u32) << 1 | z as u32;
+                    assert_eq!(f(84, 3), 7, "PLOP3 second result is PT");
+                    let pd = f(81, 3) as usize;
+                    if pd != 7 {
+                        p[pd] = lut >> idx & 1 == 1;
+                    }
+                }
+                (_, 0x9a8) | (_, 0x3a9) | (_, 0x98e) => {
+                    // ATOMG.E.<op> / ATOMG.E.CAS / RED.E.<op>, 64-bit address.
+                    assert!(bit(72), "64-bit address");
+                    let an = f(24, 8);
+                    let addr = reg(&r, an) as u64 | (reg(&r, an + 1) as u64) << 32;
+                    let va = (addr as i64 + ((f(40, 24) as i64) << 40 >> 40)) as u64;
+                    assert!(va % 4 == 0, "atomic at {va:#x} not aligned");
+                    let old = self.r32(va);
+                    let x = reg(&r, f(32, 8));
+                    let new = if opc == 0x3a9 {
+                        if old == x { reg(&r, f(64, 8)) } else { old }
+                    } else {
+                        atom_op(f(87, 3) as u32 | if opc == 0x9a8 { (f(90, 1) as u32) << 3 } else { 0 }, bit(73), old, x)
+                    };
+                    self.w32(va, new);
+                    if opc != 0x98e {
+                        set(&mut r, d, old);
+                    }
+                }
+                (_, 0x38c) | (_, 0x38d) => {
+                    // ATOMS.<op> / ATOMS.CAS: [Ra.Xn + off], scale 1 << bits 78..79 (nvdisasm).
+                    let off = ((f(40, 24) as i64) << 40 >> 40) as i64;
+                    let ad = (((reg(&r, f(24, 8)) as i64) << f(78, 2)) + off) as usize;
+                    assert!(ad % 4 == 0 && ad + 4 <= shared.len(), "shared atomic {ad:#x} outside {} bytes", shared.len());
+                    let old = u32::from_le_bytes(shared[ad..ad + 4].try_into().unwrap());
+                    let x = reg(&r, f(32, 8));
+                    let new = if opc == 0x38d {
+                        if old == x { reg(&r, f(64, 8)) } else { old }
+                    } else {
+                        atom_op(f(87, 4) as u32, bit(73), old, x)
+                    };
+                    shared[ad..ad + 4].copy_from_slice(&new.to_le_bytes());
+                    set(&mut r, d, old);
+                }
+                (_, 0x983) | (_, 0x387) => {
+                    // LDL / STL, 32-bit, within the QMD's local memory per thread.
+                    assert_eq!(f(73, 3), 4, "32-bit local access");
+                    let off = ((f(40, 24) as i64) << 40 >> 40) as i64;
+                    let ad = (reg(&r, f(24, 8)) as i64 + off) as usize;
+                    assert!(ad % 4 == 0 && ad + 4 <= env.local_bytes as usize, "local access {ad:#x} outside {} bytes", env.local_bytes);
+                    if th.local.len() < ad + 4 {
+                        th.local.resize(ad + 4, 0);
+                    }
+                    if opc == 0x983 {
+                        let v = u32::from_le_bytes(th.local[ad..ad + 4].try_into().unwrap());
+                        set(&mut r, d, v);
+                    } else {
+                        let v = reg(&r, f(32, 8));
+                        th.local[ad..ad + 4].copy_from_slice(&v.to_le_bytes());
+                    }
                 }
                 (_, 0x308) => {
                     // MUFU: SIN/COS take revolutions. The hardware is good to about 2^-22;
@@ -469,14 +788,17 @@ impl Gpu {
                         3 => x.log2(),
                         4 => 1.0 / x,
                         5 => 1.0 / x.sqrt(),
+                        8 => x.sqrt(),
                         m => panic!("MUFU {m}"),
                     };
                     set(&mut r, d, (v as f32).to_bits());
                 }
                 (_, 0x381) | (_, 0x386) => {
                     assert!(bit(72), "64-bit address");
-                    let words = match f(73, 3) {
-                        4 => 1,
+                    let size = f(73, 3);
+                    let half = size < 4;
+                    let words = match size {
+                        0..=4 => 1,
                         6 if opc == 0x381 => 4,
                         m => panic!("memory size {m}"),
                     };
@@ -484,7 +806,25 @@ impl Gpu {
                     let addr = reg(&r, an) as u64 | (reg(&r, an + 1) as u64) << 32;
                     let off = ((f(40, 24) as i64) << 40 >> 40) as i64;
                     let va = (addr as i64 + off) as u64;
-                    if opc == 0x381 {
+                    if half {
+                        // .U8 .S8 .U16 .S16: one or two bytes, zero- or sign-extended on load.
+                        let n = if size < 2 { 1 } else { 2 };
+                        assert!(va % n == 0, "{n}-byte access at {va:#x} not aligned");
+                        assert!(opc == 0x381 || size % 2 == 0, "signed store size {size}");
+                        let i = self.at(va);
+                        if opc == 0x381 {
+                            let v = match size {
+                                0 => self.mem[i] as u32,
+                                1 => self.mem[i] as i8 as i32 as u32,
+                                2 => u16::from_le_bytes([self.mem[i], self.mem[i + 1]]) as u32,
+                                _ => i16::from_le_bytes([self.mem[i], self.mem[i + 1]]) as i32 as u32,
+                            };
+                            set(&mut r, d, v);
+                        } else {
+                            let v = reg(&r, f(32, 8)).to_le_bytes();
+                            self.mem[i..i + n as usize].copy_from_slice(&v[..n as usize]);
+                        }
+                    } else if opc == 0x381 {
                         assert!(va % (4 * words) == 0, "LDG at {va:#x} not aligned to its size");
                         for k in 0..words {
                             let v = self.r32(va + 4 * k);
@@ -502,7 +842,21 @@ impl Gpu {
     }
 }
 
+/// An atomic's new value: ADD, MIN, MAX (signed with `.S32`), EXCH.
+fn atom_op(op: u32, signed: bool, old: u32, x: u32) -> u32 {
+    match op {
+        0 => old.wrapping_add(x),
+        1 if signed => (old as i32).min(x as i32) as u32,
+        1 => old.min(x),
+        2 if signed => (old as i32).max(x as i32) as u32,
+        2 => old.max(x),
+        8 => x,
+        o => panic!("atomic op {o}"),
+    }
+}
+
 struct Env {
+    local_bytes: u32,
     prog: u64,
     cb0: u64,
     cb0_size: u32,
@@ -515,8 +869,15 @@ struct Env {
 enum Ev {
     Exit,
     Bar,
-    /// At a shuffle: its address, destination register, this lane's value, the lane xor.
-    Shfl { pc: u64, d: u64, val: u32, lane: u32 },
+    /// At a shuffle: its address, destination register, this lane's value, its lane
+    /// operand, the mode (IDX UP DOWN BFLY) and the clamp.
+    Shfl { pc: u64, d: u64, val: u32, lane: u32, mode: u32, clamp: u32 },
+    /// At a VOTE: destination register and predicate, this lane's vote, ALL (0) or ANY (1).
+    Vote { pc: u64, d: u64, p: u64, val: bool, mode: u32 },
+    /// At an IMMA.16832.S8.S8: its address, D, and this lane's A (4), B (2), C (4).
+    Imma { pc: u64, d: u64, a: [u32; 4], b: [u32; 2], c: [u32; 4] },
+    /// At an HMMA.16816.F32 (f16 inputs): the same fields.
+    Hmma { pc: u64, d: u64, a: [u32; 4], b: [u32; 2], c: [u32; 4] },
 }
 
 struct Th {
@@ -527,6 +888,8 @@ struct Th {
     lane: u32,
     at: Option<Ev>,
     done: bool,
+    /// Local memory (register spills), grown on first touch.
+    local: Vec<u8>,
 }
 
 /// The channel memory as the simulated GPU sees it: GPFIFO entries pointing at push
@@ -689,6 +1052,35 @@ fn int_mix_runs() {
         let want = ((v << 3) ^ (v >> 1)) & 0xff | v.wrapping_mul(7).wrapping_sub(5);
         assert_eq!(out[i], want, "o[{i}]");
     }
+}
+
+/// One Ozaki-II residue slice (`samples::residue_gemm`): 13 x 11 times 11 x 9 signed
+/// residues of modulus 251 (|r| <= 125), summed exactly in 32 bits.
+#[test]
+fn residue_gemm_runs() {
+    let k = compile(&samples::residue_gemm()).unwrap();
+    let (m, n, kd) = (13usize, 9usize, 11usize);
+    let r = |s: usize| ((s.wrapping_mul(2654435761) >> 7) % 251) as i32 - 125;
+    let a: Vec<i32> = (0..m * kd).map(|i| r(i)).collect();
+    let b: Vec<i32> = (0..kd * n).map(|i| r(i + 1000)).collect();
+    let mut cx = Ctx::new();
+    let va = cx.buffer_u32(&a.iter().map(|&v| v as u32).collect::<Vec<_>>());
+    let vb = cx.buffer_u32(&b.iter().map(|&v| v as u32).collect::<Vec<_>>());
+    let vc = cx.buffer_u32(&vec![0xdead_beef; m * n + 64]);
+    let mut root = Root::default();
+    root.set_buffer(0, va, (m * kd * 4) as u32).unwrap();
+    root.set_buffer(1, vb, (kd * n * 4) as u32).unwrap();
+    root.set_buffer(2, vc, ((m * n + 64) * 4) as u32).unwrap();
+    root.set_push(0, &[(m * n) as u32, n as u32, kd as u32]).unwrap();
+    cx.run(&k, &mut root, [((m * n) as u32).div_ceil(k.local_size[0]), 1, 1]);
+    let c = cx.read(vc, m * n + 64);
+    for i in 0..m {
+        for j in 0..n {
+            let want: i32 = (0..kd).map(|t| a[i * kd + t] * b[t * n + j]).sum();
+            assert_eq!(c[i * n + j] as i32, want, "c[{i},{j}]");
+        }
+    }
+    assert!(c[m * n..].iter().all(|&w| w == 0xdead_beef), "past m*n must be untouched");
 }
 
 #[test]
@@ -917,6 +1309,29 @@ fn a_copy_under_an_if_in_a_loop_keeps_its_iteration() {
 }
 
 /// IEEE half to f32, exactly: normals, subnormals, zeros, infinities and NaNs.
+/// Nearest-even IEEE half for `v` (overflow to infinity, subnormals kept).
+fn f64_to_half_bits(v: f64) -> u16 {
+    let sign = if v.is_sign_negative() { 0x8000u16 } else { 0 };
+    let a = v.abs();
+    if a.is_nan() {
+        return 0x7e00;
+    }
+    // Quantum of the half binade holding `a` (subnormal quantum 2^-24).
+    let e = if a < f64::MIN_POSITIVE { -24 } else { (a.log2().floor() as i32).max(-14) - 10 };
+    let q = (2f64).powi(e);
+    let mut m = (a / q).round_ties_even();
+    let mut e = e;
+    if m >= 2048.0 {
+        m /= 2.0;
+        e += 1;
+    }
+    let v = m * (2f64).powi(e);
+    if v >= 65520.0 {
+        return sign | 0x7c00;
+    }
+    sign | sex_bobbin::tensor::f32_to_f16(v as f32)
+}
+
 fn half_bits_to_f32(h: u16) -> f32 {
     let sign = ((h >> 15) as u32) << 31;
     let exp = ((h >> 10) & 0x1f) as u32;
@@ -929,7 +1344,8 @@ fn half_bits_to_f32(h: u16) -> f32 {
             return if sign != 0 { -v } else { v };
         }
         (31, 0) => sign | 0x7f80_0000,
-        (31, m) => sign | 0x7f80_0000 | (m << 13),
+        // Any NaN: NVIDIA's canonical 0x7fffffff, as HADD2.F32 gives it (x17 v510).
+        (31, _) => 0x7fff_ffff,
         (e, m) => sign | ((e + 112) << 23) | (m << 13),
     };
     f32::from_bits(bits)
@@ -972,5 +1388,383 @@ fn unrolled_loops_fused_math_and_halves_compute_what_the_shader_says() {
         for (n, w) in want.iter().enumerate() {
             assert_eq!(got[g * 7 + n], w.to_bits(), "invocation {g} output {n}: {} vs {w}", f32::from_bits(got[g * 7 + n]));
         }
+    }
+}
+
+/// Ozaki-II residue slice on the tensor cores (`imma::residue_gemm_imma`): 32 x 64
+/// times 64 x 24 signed residues of modulus 251, IMMA.16832.S8.S8 per 32 of K, against
+/// the plain integer product. The simulator plays the PTX ISA's m16n8k32 fragments.
+#[test]
+fn residue_gemm_imma_runs() {
+    let (m, n, kd) = (32usize, 24usize, 64usize);
+    let k = sex_bobbin::imma::residue_gemm_imma((kd / 32) as u32).unwrap();
+    sex_bobbin::sched::verify(&k.code).unwrap();
+    let r = |s: usize| (((s.wrapping_mul(2654435761) >> 7) % 251) as i32 - 125) as i8;
+    let a: Vec<i8> = (0..m * kd).map(r).collect(); // row-major
+    let bt: Vec<i8> = (0..n * kd).map(|i| r(i + 5000)).collect(); // column-major: bt[col * k + t]
+    let pack = |v: &[i8]| -> Vec<u32> { v.chunks(4).map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8])).collect() };
+    let mut cx = Ctx::new();
+    let va = cx.buffer_u32(&pack(&a));
+    let vb = cx.buffer_u32(&pack(&bt));
+    let vc = cx.buffer_u32(&vec![0xdead_beef; m * n]);
+    let mut root = Root::default();
+    root.set_buffer(0, va, (m * kd) as u32).unwrap();
+    root.set_buffer(1, vb, (n * kd) as u32).unwrap();
+    root.set_buffer(2, vc, (m * n * 4) as u32).unwrap();
+    root.set_push(0, &[kd as u32, n as u32]).unwrap();
+    cx.run(&k, &mut root, [(n / 8) as u32, (m / 16) as u32, 1]);
+    let c = cx.read(vc, m * n);
+    for i in 0..m {
+        for j in 0..n {
+            let want: i32 = (0..kd).map(|t| a[i * kd + t] as i32 * bt[j * kd + t] as i32).sum();
+            assert_eq!(c[i * n + j] as i32, want, "c[{i},{j}]");
+        }
+    }
+}
+
+/// The same tile kernel on HMMA.16816.F32 (f16 inputs, f32 sums): 32 x 48 times
+/// 48 x 16 halves with small integer values, so every sum is exact in any order.
+#[test]
+fn tile_mma_f16_runs() {
+    use sex_bobbin::imma::{tile_mma, Mma};
+    let (m, n, kd) = (32usize, 16usize, 48usize); // K = 48 halves = 96 bytes = 3 steps
+    let k = tile_mma(Mma::F16, 3).unwrap();
+    sex_bobbin::sched::verify(&k.code).unwrap();
+    let val = |s: usize| ((s.wrapping_mul(2654435761) >> 9) % 15) as i32 - 7;
+    let to_half = |v: i32| -> u16 { if v == 0 { 0 } else { let a = v.unsigned_abs(); let e = 31 - a.leading_zeros(); let man = (a << (10 - e)) & 0x3ff; ((v < 0) as u16) << 15 | ((e + 15) as u16) << 10 | man as u16 } };
+    let a: Vec<i32> = (0..m * kd).map(val).collect();
+    let bt: Vec<i32> = (0..n * kd).map(|i| val(i + 777)).collect();
+    for v in -7..=7 { assert_eq!(half_bits_to_f32(to_half(v)), v as f32); }
+    let pack = |v: &[i32]| -> Vec<u32> { v.chunks(2).map(|c| to_half(c[0]) as u32 | (to_half(c[1]) as u32) << 16).collect() };
+    let mut cx = Ctx::new();
+    let va = cx.buffer_u32(&pack(&a));
+    let vb = cx.buffer_u32(&pack(&bt));
+    let vc = cx.buffer_u32(&vec![0xdead_beef; m * n]);
+    let mut root = Root::default();
+    root.set_buffer(0, va, (m * kd * 2) as u32).unwrap();
+    root.set_buffer(1, vb, (n * kd * 2) as u32).unwrap();
+    root.set_buffer(2, vc, (m * n * 4) as u32).unwrap();
+    root.set_push(0, &[(kd * 2) as u32, n as u32]).unwrap();
+    cx.run(&k, &mut root, [(n / 8) as u32, (m / 16) as u32, 1]);
+    let c = cx.read(vc, m * n);
+    for i in 0..m {
+        for j in 0..n {
+            let want: i32 = (0..kd).map(|t| a[i * kd + t] * bt[j * kd + t]).sum();
+            assert_eq!(f32::from_bits(c[i * n + j]), want as f32, "c[{i},{j}]");
+        }
+    }
+}
+
+/// The simulated GA104 as a Satin [`device::Queue`]: CPU writes go straight into its
+/// memory, `execute` runs the push words the device wrote there.
+pub(crate) struct SimQueue(pub(crate) Gpu);
+
+impl sex_satin::device::Queue for SimQueue {
+    fn write(&mut self, va: u64, words: &[u32]) {
+        for (i, w) in words.iter().enumerate() {
+            self.0.w32(va + 4 * i as u64, *w);
+        }
+    }
+    fn read(&mut self, va: u64, out: &mut [u32]) {
+        for (i, w) in out.iter_mut().enumerate() {
+            *w = self.0.r32(va + 4 * i as u64);
+        }
+    }
+    fn execute(&mut self, va: u64, words: u32) -> Result<(), &'static str> {
+        let seg: Vec<u32> = (0..words as u64).map(|i| self.0.r32(va + 4 * i)).collect();
+        self.0.run_push(&seg);
+        Ok(())
+    }
+}
+
+#[test]
+fn the_compute_api_runs_dependent_dispatches_and_frees_its_memory() {
+    use sex_satin::device::Device;
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = Device::new(SimQueue(Gpu::new()), VA, 4 << 20, setup).unwrap();
+    let add = dev.create_pipeline(&samples::vector_add()).unwrap();
+    let saxpy = dev.create_pipeline(&samples::saxpy()).unwrap();
+    let n = 1000usize;
+    let a: Vec<f32> = (0..n).map(|i| i as f32 * 0.25).collect();
+    let b: Vec<f32> = (0..n).map(|i| 7.0 - i as f32).collect();
+    let bytes = (n * 4) as u64;
+    let (ba, bb, bc, bd) = (dev.create_buffer(bytes).unwrap(), dev.create_buffer(bytes).unwrap(), dev.create_buffer(bytes).unwrap(), dev.create_buffer(bytes).unwrap());
+    dev.write(&ba, 0, &a.iter().map(|x| x.to_bits()).collect::<Vec<_>>()).unwrap();
+    dev.write(&bb, 0, &b.iter().map(|x| x.to_bits()).collect::<Vec<_>>()).unwrap();
+    dev.write(&bd, 0, &vec![1.5f32.to_bits(); n]).unwrap();
+    let before = dev.used();
+    for round in 0..3 {
+        let mut c = dev.commands();
+        // c = a + b, then d = alpha * c + d: the second reads what the first wrote.
+        c.dispatch(&mut dev, &add, &[&ba, &bb, &bc], &[n as u32], [(n as u32).div_ceil(add.kernel.local_size[0]), 1, 1]).unwrap();
+        c.dispatch(&mut dev, &saxpy, &[&bc, &bd], &[n as u32, 2.0f32.to_bits()], [(n as u32).div_ceil(saxpy.kernel.local_size[0]), 1, 1]).unwrap();
+        dev.submit(c).unwrap();
+        assert_eq!(dev.used(), before, "round {round}: transient memory freed");
+    }
+    let mut d = vec![0u32; n];
+    dev.read(&bd, 0, &mut d).unwrap();
+    for i in 0..n {
+        let c = a[i] + b[i];
+        let mut want = 1.5f32;
+        for _ in 0..3 {
+            want = 2.0f32.mul_add(c, want);
+        }
+        assert_eq!(f32::from_bits(d[i]), want, "d[{i}]");
+    }
+    assert_eq!(dev.queue.0.launches, 6);
+}
+
+/// std's float math for the stage V4 references.
+struct StdMath;
+impl sex_bobbin::samples::lang::FloatMath for StdMath {
+    fn floor(&self, x: f32) -> f32 { x.floor() }
+    fn ceil(&self, x: f32) -> f32 { x.ceil() }
+    fn trunc(&self, x: f32) -> f32 { x.trunc() }
+    fn fma(&self, a: f32, b: f32, c: f32) -> f32 { a.mul_add(b, c) }
+    fn powf(&self, x: f32, y: f32) -> f32 { x.powf(y) }
+    fn ln(&self, x: f32) -> f32 { x.ln() }
+    fn exp2(&self, x: f32) -> f32 { x.exp2() }
+    fn log2(&self, x: f32) -> f32 { x.log2() }
+    fn sqrt(&self, x: f32) -> f32 { x.sqrt() }
+    fn tanh(&self, x: f32) -> f32 { x.tanh() }
+}
+
+/// Stage V4: conditions, selects, phis, nested ifs, break/continue, signed and float
+/// math, conversions, comparisons, vectors and atomics, each kernel run on the
+/// simulated GPU against plain Rust (the same cases `run bobbinsuite` runs on the RTX).
+#[test]
+fn shader_language_kernels_run() {
+    run_lang(&sex_bobbin::Options::default());
+}
+
+/// The same kernels squeezed into 16 registers: values spill to local memory (LDL/STL)
+/// and every result must still match.
+#[test]
+fn shader_language_kernels_run_with_spills() {
+    let spilled = run_lang(&sex_bobbin::Options { max_regs: 16 });
+    assert!(spilled >= 3, "only {spilled} kernels spilled");
+}
+
+/// Runs every stage-V4 kernel; returns how many used local memory.
+fn run_lang(opts: &sex_bobbin::Options) -> usize {
+    use sex_bobbin::samples::lang;
+    let mut spilled = 0;
+    for case in lang::cases(&StdMath) {
+        let k = sex_bobbin::compile_with(&case.spirv, opts).unwrap_or_else(|e| panic!("{}: {e:?}", case.name));
+        sex_bobbin::sched::verify(&k.code).unwrap_or_else(|e| panic!("{}: {e}", case.name));
+        assert!(k.regs <= opts.max_regs.max(16), "{}: {} registers", case.name, k.regs);
+        spilled += (k.local_bytes > 0) as usize;
+        let mut cx = Ctx::new();
+        let mut root = Root::default();
+        let vas: Vec<u64> = case.buffers.iter().map(|b| cx.buffer_u32(b)).collect();
+        for (n, (va, b)) in vas.iter().zip(&case.buffers).enumerate() {
+            root.set_buffer(n as u32, *va, (b.len() * 4) as u32).unwrap();
+        }
+        cx.run(&k, &mut root, [1, 1, 1]);
+        for (binding, want, tol) in &case.checks {
+            let got = cx.read(vas[*binding], want.len());
+            for (i, ((&g, &w), &t)) in got.iter().zip(want).zip(tol).enumerate() {
+                assert!(lang::close(g, w, t), "{} (local {} bytes) binding {binding} word {i}: got {g:#010x} ({}) want {w:#010x} ({})", case.name, k.local_bytes, f32::from_bits(g), f32::from_bits(w));
+            }
+        }
+    }
+    spilled
+}
+
+#[test]
+fn half_floats_load_compute_convert_and_store() {
+    let k = compile(&samples::half_math()).unwrap();
+    assert!(k.code.iter().any(|i| matches!(i.op, sex_bobbin::sm86::Op::Hop2 { op: sex_bobbin::sm86::H2::Fma, .. })));
+    let n = 200usize;
+    let h = |v: f32| sex_bobbin::tensor::f32_to_f16(v);
+    let x: Vec<u16> = (0..256).map(|i| h((i as f32 - 100.0) * 0.125)).collect();
+    let y: Vec<u16> = (0..256).map(|i| h(1.5 - (i % 17) as f32 * 0.25)).collect();
+    let pack = |v: &[u16]| -> Vec<u32> { v.chunks(2).map(|c| c[0] as u32 | (c[1] as u32) << 16).collect() };
+    let mut cx = Ctx::new();
+    let (va, vb) = (cx.buffer_u32(&pack(&x)), cx.buffer_u32(&pack(&y)));
+    let vo = cx.buffer_u32(&vec![0xdead_beef; 128]);
+    let vf = cx.buffer_u32(&vec![0xdead_beef; 256]);
+    let mut root = Root::default();
+    root.set_buffer(0, va, 512).unwrap();
+    root.set_buffer(1, vb, 512).unwrap();
+    root.set_buffer(2, vo, 512).unwrap();
+    root.set_buffer(3, vf, 1024).unwrap();
+    root.set_push(0, &[n as u32]).unwrap();
+    cx.run(&k, &mut root, [(n as u32).div_ceil(64), 1, 1]);
+    let (o, fo) = (cx.read(vo, 128), cx.read(vf, 256));
+    let r16 = |v: f64| f64_to_half_bits(v);
+    let f = |b: u16| half_bits_to_f32(b) as f64;
+    for i in 0..256 {
+        let got_o = (o[i / 2] >> (16 * (i % 2))) as u16;
+        if i >= n {
+            assert_eq!(got_o, if i % 2 == 0 { 0xbeef } else { 0xdead }, "o[{i}] untouched");
+            assert_eq!(fo[i], 0xdead_beef, "f[{i}] untouched");
+            continue;
+        }
+        let s = r16(f(x[i]) + f(y[i]));
+        let p = r16(f(s) * f(x[i]));
+        let q = r16(f(p) * f(y[i]) + f(s));
+        assert_eq!(got_o, q ^ 0x8000, "o[{i}]");
+        let d = r16(f(x[i]) - f(y[i]));
+        let want = (f(q) as f32) + (f(d) as f32) * 0.5;
+        assert_eq!(f32::from_bits(fo[i]), want, "f[{i}]");
+    }
+}
+
+/// Zebra's decoder-layer kernels (xirtus/zebra kernels/vulkan, fixtures from Zebra's
+/// CPU code in tests/kernel_fixtures.rs).
+fn halves16(b: &[u8]) -> Vec<u32> {
+    // Two halves a word, as the cache buffers hold them.
+    words(b)
+}
+
+#[test]
+fn zebra_matvec_q6k_matches_the_cpu_reference() {
+    let k = zebra(include_bytes!("zebra/matvec_q6k.spv"));
+    let w = words(include_bytes!("zebra/matvec_q6k.w.in.bin"));
+    let x = words(include_bytes!("zebra/matvec_q6k.x.in.bin"));
+    let want = words(include_bytes!("zebra/matvec_q6k.out.bin"));
+    let mut cx = Ctx::new();
+    let (vw, vx, vo) = (cx.buffer_u32(&w), cx.buffer_u32(&x), cx.buffer_u32(&[0; 8]));
+    let mut root = Root::default();
+    root.set_buffer(0, vw, (w.len() * 4) as u32).unwrap();
+    root.set_buffer(1, vx, (x.len() * 4) as u32).unwrap();
+    root.set_buffer(2, vo, 24).unwrap();
+    root.set_push(0, &[512, 6]).unwrap();
+    cx.run(&k, &mut root, [2, 1, 1]);
+    let got = cx.read(vo, 8);
+    assert_close("matvec_q6k", &got[..6], &want);
+    assert_eq!(&got[6..], &[0, 0], "rows past 6 untouched");
+}
+
+#[test]
+fn zebra_matvec_a4_matches_the_cpu_reference() {
+    let k = zebra(include_bytes!("zebra/matvec_a4.spv"));
+    let w = words(include_bytes!("zebra/matvec_a4.w.in.bin"));
+    let x = words(include_bytes!("zebra/matvec_a4.x.in.bin"));
+    let want = words(include_bytes!("zebra/matvec_a4.out.bin"));
+    let mut cx = Ctx::new();
+    let (vw, vx, vo) = (cx.buffer_u32(&w), cx.buffer_u32(&x), cx.buffer_u32(&[0; 8]));
+    let mut root = Root::default();
+    root.set_buffer(0, vw, (w.len() * 4) as u32).unwrap();
+    root.set_buffer(1, vx, (x.len() * 4) as u32).unwrap();
+    root.set_buffer(2, vo, 24).unwrap();
+    root.set_push(0, &[512, 6]).unwrap();
+    cx.run(&k, &mut root, [2, 1, 1]);
+    let got = cx.read(vo, 8);
+    assert_close("matvec_a4", &got[..6], &want);
+    assert_eq!(&got[6..], &[0, 0], "rows past 6 untouched");
+}
+
+#[test]
+fn zebra_matvec_affine_matches_the_cpu_reference_for_every_layout() {
+    let k = zebra(include_bytes!("zebra/matvec_affine.spv"));
+    let x = words(include_bytes!("zebra/matvec_affine.x.in.bin"));
+    let cases: [(u32, u32, u32, &[u8], &[u8]); 6] = [
+        (4, 64, 1, include_bytes!("zebra/matvec_affine.4_64_1.w.in.bin"), include_bytes!("zebra/matvec_affine.4_64_1.out.bin")),
+        (6, 64, 0, include_bytes!("zebra/matvec_affine.6_64_0.w.in.bin"), include_bytes!("zebra/matvec_affine.6_64_0.out.bin")),
+        (3, 32, 2, include_bytes!("zebra/matvec_affine.3_32_2.w.in.bin"), include_bytes!("zebra/matvec_affine.3_32_2.out.bin")),
+        (8, 128, 1, include_bytes!("zebra/matvec_affine.8_128_1.w.in.bin"), include_bytes!("zebra/matvec_affine.8_128_1.out.bin")),
+        (2, 32, 0, include_bytes!("zebra/matvec_affine.2_32_0.w.in.bin"), include_bytes!("zebra/matvec_affine.2_32_0.out.bin")),
+        (5, 128, 0, include_bytes!("zebra/matvec_affine.5_128_0.w.in.bin"), include_bytes!("zebra/matvec_affine.5_128_0.out.bin")),
+    ];
+    for (bits, group, head, w, want) in cases {
+        let (w, want) = (words(w), words(want));
+        let mut cx = Ctx::new();
+        let (vw, vx, vo) = (cx.buffer_u32(&w), cx.buffer_u32(&x), cx.buffer_u32(&[0; 8]));
+        let mut root = Root::default();
+        root.set_buffer(0, vw, (w.len() * 4) as u32).unwrap();
+        root.set_buffer(1, vx, (x.len() * 4) as u32).unwrap();
+        root.set_buffer(2, vo, 24).unwrap();
+        root.set_push(0, &[512, 6, bits, group, head]).unwrap();
+        cx.run(&k, &mut root, [2, 1, 1]);
+        let got = cx.read(vo, 8);
+        // Rows can sum close to zero (bias times sum x against the weights), so the
+        // error is measured against the largest row, not each row.
+        let scale = want.iter().fold(0f32, |m, v| m.max(f32::from_bits(*v).abs()));
+        for i in 0..6 {
+            let (g, w) = (f32::from_bits(got[i]), f32::from_bits(want[i]));
+            assert!((g - w).abs() <= 1e-5 * scale, "matvec_affine {bits}/{group}/{head}[{i}]: {g} vs {w}");
+        }
+        assert_eq!(&got[6..], &[0, 0], "rows past 6 untouched");
+    }
+}
+
+#[test]
+fn zebra_kv_store_rounds_like_the_cpu() {
+    let k = zebra(include_bytes!("zebra/kv_store.spv"));
+    let kin = words(include_bytes!("zebra/kv_store.k.in.bin"));
+    let vin = words(include_bytes!("zebra/kv_store.v.in.bin"));
+    let mut cx = Ctx::new();
+    let (vk, vv) = (cx.buffer_u32(&kin), cx.buffer_u32(&vin));
+    let (kc, vc) = (cx.buffer_u32(&[0; 256]), cx.buffer_u32(&[0; 256]));
+    let mut root = Root::default();
+    root.set_buffer(0, vk, 512).unwrap();
+    root.set_buffer(1, vv, 512).unwrap();
+    root.set_buffer(2, kc, 1024).unwrap();
+    root.set_buffer(3, vc, 1024).unwrap();
+    root.set_push(0, &[128, 256]).unwrap();
+    cx.run(&k, &mut root, [2, 1, 1]);
+    assert_eq!(cx.read(kc, 256), halves16(include_bytes!("zebra/kv_store.kc.exact.bin")), "keys");
+    assert_eq!(cx.read(vc, 256), halves16(include_bytes!("zebra/kv_store.vc.exact.bin")), "values");
+}
+
+#[test]
+fn zebra_attention_matches_the_cpu_reference() {
+    let k = zebra(include_bytes!("zebra/attention.spv"));
+    let q = words(include_bytes!("zebra/attention.q.in.bin"));
+    let kc = halves16(include_bytes!("zebra/attention.kc.in.bin"));
+    let vc = halves16(include_bytes!("zebra/attention.vc.in.bin"));
+    let want = words(include_bytes!("zebra/attention.out.bin"));
+    let mut cx = Ctx::new();
+    let (vq, vk, vv) = (cx.buffer_u32(&q), cx.buffer_u32(&kc), cx.buffer_u32(&vc));
+    let (vs, vo) = (cx.buffer_u32(&vec![0; 4 * 320]), cx.buffer_u32(&vec![0; 256]));
+    let mut root = Root::default();
+    root.set_buffer(0, vq, 1024).unwrap();
+    root.set_buffer(1, vk, (kc.len() * 4) as u32).unwrap();
+    root.set_buffer(2, vv, (vc.len() * 4) as u32).unwrap();
+    root.set_buffer(3, vs, 4 * 320 * 4).unwrap();
+    root.set_buffer(4, vo, 1024).unwrap();
+    // head_dim, group, kv_dim, n, stride, scale, off
+    root.set_push(0, &[64, 2, 128, 300, 320, 0.125f32.to_bits(), 64]).unwrap();
+    cx.run(&k, &mut root, [4, 1, 1]);
+    // exp() is MUFU.EX2: allow 1e-4 relative (the outputs are averages near 1e-3).
+    let got = cx.read(vo, 256);
+    for i in 0..256 {
+        let (g, w) = (f32::from_bits(got[i]), f32::from_bits(want[i]));
+        assert!((g - w).abs() <= 1e-4 * w.abs().max(1e-3), "attention[{i}]: {g} vs {w}");
+    }
+}
+
+#[test]
+fn zebra_silu_mul_matches_the_cpu_reference() {
+    let k = zebra(include_bytes!("zebra/silu_mul.spv"));
+    let g = words(include_bytes!("zebra/silu_mul.g.in.bin"));
+    let u = words(include_bytes!("zebra/silu_mul.u.in.bin"));
+    let mut cx = Ctx::new();
+    let (vg, vu) = (cx.buffer_u32(&g), cx.buffer_u32(&u));
+    let mut root = Root::default();
+    root.set_buffer(0, vg, 4000).unwrap();
+    root.set_buffer(1, vu, 4000).unwrap();
+    root.set_push(0, &[1000]).unwrap();
+    cx.run(&k, &mut root, [4, 1, 1]);
+    assert_close("silu_mul", &cx.read(vg, 1000), &words(include_bytes!("zebra/silu_mul.out.bin")));
+}
+
+#[test]
+fn zebra_add_adds_in_place() {
+    let k = zebra(include_bytes!("zebra/add.spv"));
+    let y: Vec<u32> = (0..300).map(|i| (i as f32 * 0.5).to_bits()).collect();
+    let x: Vec<u32> = (0..300).map(|i| (1.0 - i as f32).to_bits()).collect();
+    let mut cx = Ctx::new();
+    let (vy, vx) = (cx.buffer_u32(&y), cx.buffer_u32(&x));
+    let mut root = Root::default();
+    root.set_buffer(0, vy, 1200).unwrap();
+    root.set_buffer(1, vx, 1200).unwrap();
+    root.set_push(0, &[300]).unwrap();
+    cx.run(&k, &mut root, [2, 1, 1]);
+    let got = cx.read(vy, 300);
+    for i in 0..300 {
+        assert_eq!(f32::from_bits(got[i]), i as f32 * 0.5 + (1.0 - i as f32), "y[{i}]");
     }
 }

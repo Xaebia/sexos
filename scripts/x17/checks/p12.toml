@@ -1,0 +1,42 @@
+# P12 (Category C, required): Windows games on NVK (Crossdress/DXVK/VKD3D-Proton).
+# Full #1557 proof still requires three Windows games running at 60 fps on
+# Mesa NVK with frame times logged.
+name = "p12-windows-games-nvk"
+about = "Windows games foundation: RTX ready, Sexport opens cleanly with [sexport.ready], screenshot"
+proof = "P3"
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['\[sexacpi\.gpu\] at=.*(action=keep reason=driver_held|action=on ok=1)']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw nvidia.rm.ready"
+wait = 6
+expect = ['\[nvidia\.rm\.ready\] other_events=\d+']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run sexport"
+wait = 15
+expect = ['Asked for the program\.']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+sleep = 5
+
+[[step]]
+send = "hw sexport"
+wait = 6
+expect = ['\[sexport\.ready\] target=\d+ task=\d+ games=\d+']
+forbid = ['sexport\.fatal', '(?i)panic']
+
+[[step]]
+shot = "p12-sexport-nvk.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+expect = ['Nothing has crashed\.']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexport']
