@@ -199,6 +199,9 @@ impl Mono {
     }
 }
 
+/// Largest file Quil indexes and lints (it holds a whole copy to do so).
+const INDEX_MAX_BYTES: usize = 4 << 20;
+
 pub struct App {
     pub tabs: Tabs,
     pub tree: Tree,
@@ -385,8 +388,12 @@ impl App {
                 t.path = path.clone();
                 t.lang = highlight::Lang::from_path(&path);
                 t.ed.mark_saved();
-                let saved_text = t.ed.text();
-                self.update_file_index_and_syntax(&path, &saved_text);
+                // Index and lint only files small enough to hold twice: a lazy 100 MB file
+                // copied whole here asked for 200 MB and panicked Quil (merge queue 12-19).
+                if n as usize <= INDEX_MAX_BYTES {
+                    let saved_text = t.ed.text();
+                    self.update_file_index_and_syntax(&path, &saved_text);
+                }
                 h.log(&format!("[quil.code.saved] path={} bytes={} hash={:016x}", lossy(&path), n, hash));
                 self.status = format!("Saved {}", lossy(self.tab().name()));
                 true
@@ -1041,7 +1048,7 @@ impl App {
     }
 
     fn update_file_index_and_syntax(&mut self, path: &[u8], bytes: &[u8]) {
-        if bytes.len() > (4 << 20) { return; }
+        if bytes.len() > INDEX_MAX_BYTES { return; }
         let Ok(text) = core::str::from_utf8(bytes) else { return };
         let rel = self.rel_path(path);
         self.sym_index.update_file(&rel, text);
