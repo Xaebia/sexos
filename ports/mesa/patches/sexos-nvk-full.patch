@@ -1011,7 +1011,7 @@ index dba1c1f..9d407ea 100644
 +   .get_as_size = nvk_get_as_size,
 +   .get_encode_key = { nvk_get_encode_key },
 +   .encode_bind_pipeline = { nvk_encode_bind_pipeline },
-+   .encode_as = { nvk_encode_as },
++   .encode_as = { NULL }, /* DEBUG skip-encode-probe: no encode dispatch/header copy */
 +};
 +
 +static VkResult
@@ -1052,7 +1052,7 @@ index dba1c1f..9d407ea 100644
 +      goto exit;
 +   }
 +
-+   dev->vk.as_build_ops = &nvk_build_ops;
++   (void)nvk_encode_as; dev->vk.as_build_ops = &nvk_build_ops;
 +   dev->vk.write_buffer_cp = nvk_cmd_write_buffer_cp;
 +   dev->vk.flush_buffer_write_cp = nvk_cmd_flush_buffer_write_cp;
 +   dev->vk.cmd_dispatch_unaligned = nvk_cmd_dispatch_unaligned;
