@@ -4302,3 +4302,22 @@ diff --git a/src/vulkan/runtime/bvh/leaf.comp b/src/vulkan/runtime/bvh/leaf.comp
 +      DEREF(args.header).max_bounds[2] = to_emulated_float(bounds.max.z);
 +   }
 +}
+
+diff --git a/src/vulkan/runtime/bvh/leaf.comp b/src/vulkan/runtime/bvh/leaf.comp
+--- a/src/vulkan/runtime/bvh/leaf.comp
++++ b/src/vulkan/runtime/bvh/leaf.comp
+@@ -58,9 +58,11 @@
+ build_triangle(inout vk_aabb bounds, VOID_REF dst_ptr, vk_bvh_geometry_data geom_data, uint32_t global_id)
+ {
+    bool is_valid = true;
+-   triangle_indices indices = load_indices(geom_data.indices, geom_data.index_format, global_id);
+-
+-   triangle_vertices vertices = load_vertices(geom_data.data, indices, geom_data.vertex_format, geom_data.stride);
++   /* DEBUG no-vertex-load probe: fixed triangle vertices, no buffer reads. */
++   triangle_vertices vertices;
++   vertices.vertex[0] = vec4(0.0, 0.0, 0.0, 1.0);
++   vertices.vertex[1] = vec4(1.0, 0.0, 0.0, 1.0);
++   vertices.vertex[2] = vec4(0.0, 0.0, 1.0, 1.0);
+ 
+    /* An inactive triangle is one for which the first (X) component of any vertex is NaN. If any
+     * other vertex component is NaN, and the first is not, the behavior is undefined. If the vertex
