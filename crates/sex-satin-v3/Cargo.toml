@@ -1,0 +1,13 @@
+[package]
+name = "sex-satin-v3"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "Satin on the x17's RTX 3070 for programs: an NVK v3 session of sexgpu-nv as a Satin queue, with pinned system memory and VRAM"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+sex-pdx = { path = "../sex-pdx" }
+sex-satin = { path = "../sex-satin" }

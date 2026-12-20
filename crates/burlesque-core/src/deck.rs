@@ -280,6 +280,8 @@ pub struct Deck {
     pub aspect_ratio: AspectRatio,
     pub theme: Theme,
     pub slides: Vec<Slide>,
+    /// The slide size an imported PowerPoint file had (EMU), so saving it back keeps it.
+    pub slide_emu: Option<(u64, u64)>,
     next_slide_id: u64,
 }
 
@@ -290,6 +292,7 @@ impl Deck {
             aspect_ratio,
             theme: Theme::burlesque_velvet(),
             slides: Vec::new(),
+            slide_emu: None,
             next_slide_id: 1,
         }
     }

@@ -244,10 +244,19 @@ def main():
 def decline_and_come_back(a):
     since = len(log_text())
     tether('send', 'update decline')
-    m = wait_log(r'\[files\.update\.declined\][^\n]*|Not declined[^\n]*', since, 120)
-    if not m or 'ok=1' not in m[0]:
+    # The command answers on Spindle's scrollback ("Declined version N: ...");
+    # the serial record only appears in the tether stream when `hw` asks for it.
+    m = wait_log(r'Declined version \d+:[^\n]*|\[files\.update\.declined\][^\n]*|Not declined[^\n]*', since, 120)
+    if not m or ('Declined version' not in m[0] and 'ok=1' not in m[0]):
         sys.exit(f'[release] decline: {m[0] if m else "no answer to update decline"}')
     print(f'[release] {m[0]}', flush=True)
+    if 'Declined version' in m[0]:
+        hw_since = len(log_text())
+        tether('send', 'hw files.update.declined')
+        h = wait_log(r'\[files\.update\.declined\][^\n]*', hw_since, 30)
+        if not h or 'ok=1' not in h[0]:
+            sys.exit(f'[release] decline: {h[0] if h else "no files.update.declined record"}')
+        print(f'[release] {h[0]}', flush=True)
     before = session_name()
     tether('send', 'restart')
     print('[release] declined; restarting, the x17 must come back on the previous system', flush=True)
