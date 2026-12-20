@@ -4316,3 +4316,18 @@ diff --git a/src/vulkan/runtime/vk_acceleration_structure.c b/src/vulkan/runtime
        }
  
        vk_barrier_compute_w_to_compute_r(commandBuffer);
+
+diff --git a/src/vulkan/runtime/bvh/leaf.comp b/src/vulkan/runtime/bvh/leaf.comp
+--- a/src/vulkan/runtime/bvh/leaf.comp
++++ b/src/vulkan/runtime/bvh/leaf.comp
+@@ -237,9 +237,7 @@
+ 
+    DEREF(id_ptr).id = is_active ? pack_ir_node_id(dst_offset, node_type) : VK_BVH_INVALID_NODE;
+ 
+-   uvec4 ballot = subgroupBallot(is_active);
+-   if (subgroupElect())
+-      atomicAdd(DEREF(args.header).active_leaf_count, subgroupBallotBitCount(ballot));
++   /* DEBUG no-active-count probe: active_leaf_count is not updated. */
+ 
+    atomicMin(DEREF(args.header).min_bounds[0], to_emulated_float(bounds.min.x));
+    atomicMin(DEREF(args.header).min_bounds[1], to_emulated_float(bounds.min.y));
