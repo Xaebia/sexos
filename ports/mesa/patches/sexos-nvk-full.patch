@@ -4368,3 +4368,25 @@ diff --git a/src/vulkan/runtime/vk_acceleration_structure.c b/src/vulkan/runtime
  
        vk_barrier_compute_w_to_compute_r(commandBuffer);
  
+
+diff --git a/src/vulkan/runtime/vk_acceleration_structure.c b/src/vulkan/runtime/vk_acceleration_structure.c
+--- a/src/vulkan/runtime/vk_acceleration_structure.c
++++ b/src/vulkan/runtime/vk_acceleration_structure.c
+@@ -243,11 +243,17 @@
+    scratch->header_offset = offset;
+    offset += sizeof(struct vk_ir_header);
+ 
++   offset = (offset + (uint32_t)requirements.keyvals_alignment - 1) &
++            ~((uint32_t)requirements.keyvals_alignment - 1);
++
+    scratch->sort_buffer_offset[0] = offset;
+    offset += requirements.keyvals_size;
+ 
+    scratch->sort_buffer_offset[1] = offset;
+    offset += requirements.keyvals_size;
++
++   offset = (offset + (uint32_t)requirements.internal_alignment - 1) &
++            ~((uint32_t)requirements.internal_alignment - 1);
+ 
+    scratch->sort_internal_offset = offset;
+    /* Internal sorting data is not needed when PLOC/LBVH are invoked,
