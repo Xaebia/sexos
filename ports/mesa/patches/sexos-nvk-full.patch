@@ -4234,3 +4234,18 @@ index fee7090..c90568a 100644
  
  struct wsi_device {
     /* Allocator for the instance */
+
+diff --git a/src/nouveau/compiler/nak/from_nir.rs b/src/nouveau/compiler/nak/from_nir.rs
+--- a/src/nouveau/compiler/nak/from_nir.rs
++++ b/src/nouveau/compiler/nak/from_nir.rs
+@@ -2491,9 +2491,9 @@
+                     atom_op: atom_op,
+                     atom_type: atom_type,
+                     addr_offset: offset,
+                     mem_space: MemSpace::Global(MemAddrType::A64),
+-                    mem_order: MemOrder::Strong(MemScope::System),
++                    mem_order: MemOrder::Strong(MemScope::GPU),
+                     mem_eviction_priority: MemEvictionPriority::Normal, // Note: no intrinic access
+                 });
+                 self.set_dst(&intrin.def, dst);
+             }

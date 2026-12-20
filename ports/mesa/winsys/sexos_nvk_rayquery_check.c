@@ -135,6 +135,15 @@ __attribute__((used, retain)) static const unsigned char nvk_rq_code_pad[NVK_RQ_
 #else
 __attribute__((used, retain, section(".text"))) static const unsigned char nvk_rq_code_pad[NVK_RQ_CODE_PAD] = { 0x90 };
 #endif
+/* .data.rel.ro padding knob, varied by CI to change RIP displacements. */
+#ifndef NVK_RQ_DATA_PAD
+#define NVK_RQ_DATA_PAD 1
+#endif
+#ifdef SEXOS_NVK_RQ_HOST
+__attribute__((used, retain)) static const unsigned char nvk_rq_data_pad[NVK_RQ_DATA_PAD] = { 0 };
+#else
+__attribute__((used, retain, section(".data.rel.ro"))) static const unsigned char nvk_rq_data_pad[NVK_RQ_DATA_PAD] = { 0 };
+#endif
 
 struct gpu_ray {
     float origin_tmin[4];
