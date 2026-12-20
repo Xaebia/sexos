@@ -115,7 +115,7 @@ jobs:
     runs-on: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","sexos-mac"]') || 'ubuntu-26.04' }}
     # 23-35 min warm; a cold cargo cache (after a red master) or a slow apt mirror
     # needs more. Rosetta on the Mac is slower.
-    timeout-minutes: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 120 || 60 }}
+    timeout-minutes: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 120 || 90 }}
     steps:
     - uses: actions/checkout@v4
     - uses: ./.github/actions/setup
@@ -495,6 +495,8 @@ jobs:
     - name: Build and boot via single entrypoint (mandatory)
       timeout-minutes: 105
       run: GATE_DIR="$RUNNER_TEMP/sexos-runtime" bash scripts/master_runtime_gate.sh --probe 60 --keep-log
+    - name: Scan built Ring-3 ELF64 binaries for forbidden WRPKRU opcodes
+      run: python3 scripts/check_wrpkru_safety.py --allowlist sexos-kernel -q iso_root
     - name: Pack the image for the gate jobs
       run: |
         mkdir -p "$RUNNER_TEMP/sexos-image"

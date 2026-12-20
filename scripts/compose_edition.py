@@ -149,6 +149,13 @@ def report(key, ed, dest):
          'programs_mib': round(size('programs') / MIB, 1), 'firmware_mib': round(size('firmware') / MIB, 1),
          'total_mib': round(total / MIB, 1), 'budget_mib': ed['budget_mib']}
     if total > ed['budget_mib'] * MIB:
+        # Name the biggest files so a queue failure says what grew without a rebuild.
+        big = sorted((f for f in dest.rglob('*') if f.is_file() and f.name != 'boot.img'),
+                     key=lambda f: f.stat().st_size, reverse=True)[:12]
+        print(json.dumps(r), file=sys.stderr)
+        for f in big:
+            print(f'[editions] {key} largest: {f.relative_to(dest).as_posix()} '
+                  f'{f.stat().st_size / MIB:.2f} MiB', file=sys.stderr)
         raise EditionError(f'{key}: {r["total_mib"]} MiB, over its {ed["budget_mib"]} MiB budget')
     return r
 

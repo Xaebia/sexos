@@ -160,15 +160,186 @@ fn compute_peaks(pcm: &[Frame], bins: usize) -> Vec<f32> {
         .map(|i| {
             let start = i * step;
             let end = (start + step).min(pcm.len());
-            let mut peak = 0.0f32;
-            for f in &pcm[start..end] {
-                let l = (f[0] as f32 / 32768.0).abs();
-                let r = (f[1] as f32 / 32768.0).abs();
-                peak = peak.max(l).max(r);
-            }
-            peak.clamp(0.05, 1.0)
+            slice_peak_normalized(&pcm[start..end]).clamp(0.05, 1.0)
         })
         .collect()
+}
+
+/// Scalar reference peak reduction for a stereo `i16` frame slice.
+#[inline]
+fn slice_peak_normalized_scalar(frames: &[Frame]) -> f32 {
+    let mut lo = 0i32;
+    let mut hi = 0i32;
+    for f in frames {
+        lo = lo.min(f[0] as i32).min(f[1] as i32);
+        hi = hi.max(f[0] as i32).max(f[1] as i32);
+    }
+    ((-lo).max(hi) as f32) / 32768.0
+}
+
+/// SIMD-accelerated peak amplitude reduction (`max(|L|, |R|) / 32768.0`),
+/// bit-exact with [`slice_peak_normalized_scalar`].
+#[inline]
+fn slice_peak_normalized(frames: &[Frame]) -> f32 {
+    if frames.is_empty() {
+        return 0.0;
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is enabled by target_feature.
+        return unsafe { slice_peak_normalized_neon(frames) };
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        #[cfg(target_feature = "avx2")]
+        {
+            // SAFETY: AVX2 is enabled by target_feature.
+            return unsafe { slice_peak_normalized_avx2(frames) };
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 verified at runtime.
+                return unsafe { slice_peak_normalized_avx2(frames) };
+            }
+            // SAFETY: SSE2 is enabled by target_feature.
+            return unsafe { slice_peak_normalized_sse2(frames) };
+        }
+    }
+
+    #[allow(unreachable_code)]
+    slice_peak_normalized_scalar(frames)
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+unsafe fn slice_peak_normalized_neon(frames: &[Frame]) -> f32 {
+    use core::arch::aarch64::*;
+    let total_i16 = frames.len() * 2;
+    let ptr = frames.as_ptr() as *const i16;
+    let chunks4 = total_i16 / 32;
+
+    let mut vmin0 = vdupq_n_s16(0);
+    let mut vmin1 = vdupq_n_s16(0);
+    let mut vmin2 = vdupq_n_s16(0);
+    let mut vmin3 = vdupq_n_s16(0);
+    let mut vmax0 = vdupq_n_s16(0);
+    let mut vmax1 = vdupq_n_s16(0);
+    let mut vmax2 = vdupq_n_s16(0);
+    let mut vmax3 = vdupq_n_s16(0);
+
+    for c in 0..chunks4 {
+        let base = c * 32;
+        let v0 = vld1q_s16(ptr.add(base));
+        let v1 = vld1q_s16(ptr.add(base + 8));
+        let v2 = vld1q_s16(ptr.add(base + 16));
+        let v3 = vld1q_s16(ptr.add(base + 24));
+        vmin0 = vminq_s16(vmin0, v0);
+        vmax0 = vmaxq_s16(vmax0, v0);
+        vmin1 = vminq_s16(vmin1, v1);
+        vmax1 = vmaxq_s16(vmax1, v1);
+        vmin2 = vminq_s16(vmin2, v2);
+        vmax2 = vmaxq_s16(vmax2, v2);
+        vmin3 = vminq_s16(vmin3, v3);
+        vmax3 = vmaxq_s16(vmax3, v3);
+    }
+
+    let mut vmin = vminq_s16(vminq_s16(vmin0, vmin1), vminq_s16(vmin2, vmin3));
+    let mut vmax = vmaxq_s16(vmaxq_s16(vmax0, vmax1), vmaxq_s16(vmax2, vmax3));
+
+    let mut idx = chunks4 * 32;
+    while idx + 8 <= total_i16 {
+        let v = vld1q_s16(ptr.add(idx));
+        vmin = vminq_s16(vmin, v);
+        vmax = vmaxq_s16(vmax, v);
+        idx += 8;
+    }
+
+    let mut lo = vminvq_s16(vmin) as i32;
+    let mut hi = vmaxvq_s16(vmax) as i32;
+    while idx < total_i16 {
+        let s = *ptr.add(idx) as i32;
+        lo = lo.min(s);
+        hi = hi.max(s);
+        idx += 1;
+    }
+    ((-lo).max(hi) as f32) / 32768.0
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2")]
+unsafe fn slice_peak_normalized_avx2(frames: &[Frame]) -> f32 {
+    use core::arch::x86_64::*;
+    let total_i16 = frames.len() * 2;
+    let ptr = frames.as_ptr() as *const i16;
+    let chunks = total_i16 / 16;
+
+    let mut vmin = _mm256_setzero_si256();
+    let mut vmax = _mm256_setzero_si256();
+    for c in 0..chunks {
+        let v = _mm256_loadu_si256(ptr.add(c * 16) as *const __m256i);
+        vmin = _mm256_min_epi16(vmin, v);
+        vmax = _mm256_max_epi16(vmax, v);
+    }
+
+    let mut min_lanes = [0i16; 16];
+    let mut max_lanes = [0i16; 16];
+    _mm256_storeu_si256(min_lanes.as_mut_ptr() as *mut __m256i, vmin);
+    _mm256_storeu_si256(max_lanes.as_mut_ptr() as *mut __m256i, vmax);
+
+    let mut lo = 0i32;
+    let mut hi = 0i32;
+    for i in 0..16 {
+        lo = lo.min(min_lanes[i] as i32);
+        hi = hi.max(max_lanes[i] as i32);
+    }
+    for i in (chunks * 16)..total_i16 {
+        let s = *ptr.add(i) as i32;
+        lo = lo.min(s);
+        hi = hi.max(s);
+    }
+    ((-lo).max(hi) as f32) / 32768.0
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "sse2",
+    not(target_feature = "avx2")
+))]
+#[target_feature(enable = "sse2")]
+unsafe fn slice_peak_normalized_sse2(frames: &[Frame]) -> f32 {
+    use core::arch::x86_64::*;
+    let total_i16 = frames.len() * 2;
+    let ptr = frames.as_ptr() as *const i16;
+    let chunks = total_i16 / 8;
+
+    let mut vmin = _mm_setzero_si128();
+    let mut vmax = _mm_setzero_si128();
+    for c in 0..chunks {
+        let v = _mm_loadu_si128(ptr.add(c * 8) as *const __m128i);
+        vmin = _mm_min_epi16(vmin, v);
+        vmax = _mm_max_epi16(vmax, v);
+    }
+
+    let mut min_lanes = [0i16; 8];
+    let mut max_lanes = [0i16; 8];
+    _mm_storeu_si128(min_lanes.as_mut_ptr() as *mut __m128i, vmin);
+    _mm_storeu_si128(max_lanes.as_mut_ptr() as *mut __m128i, vmax);
+
+    let mut lo = 0i32;
+    let mut hi = 0i32;
+    for i in 0..8 {
+        lo = lo.min(min_lanes[i] as i32);
+        hi = hi.max(max_lanes[i] as i32);
+    }
+    for i in (chunks * 8)..total_i16 {
+        let s = *ptr.add(i) as i32;
+        lo = lo.min(s);
+        hi = hi.max(s);
+    }
+    ((-lo).max(hi) as f32) / 32768.0
 }
 
 fn synth_demo_bass(frames: usize) -> Arc<Vec<Frame>> {
@@ -2521,5 +2692,66 @@ mod files {
         pub fn read(_: &[u8]) -> Result<Vec<u8>, &'static str> { Err("Opening projects needs SexOS") }
         pub fn write(_: &[u8], _: &[u8]) -> Result<(), &'static str> { Err("Saving projects needs SexOS") }
         pub fn title(_: &str) {}
+    }
+}
+
+#[cfg(test)]
+mod peak_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn simd_compute_peaks_matches_scalar_bit_exact() {
+        for &len in &[0usize, 1, 3, 4, 7, 8, 15, 16, 17, 160, 1023, 16384] {
+            let mut s = (len as u64).wrapping_add(0x517c_c1b7_2722_0a95);
+            let mut pcm = Vec::with_capacity(len);
+            for _ in 0..len {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                let l = (s >> 48) as i16;
+                let r = (s >> 32) as i16;
+                pcm.push([l, r]);
+            }
+            assert_eq!(
+                slice_peak_normalized(&pcm),
+                slice_peak_normalized_scalar(&pcm),
+                "peak mismatch at len={}",
+                len
+            );
+        }
+        // Verify i16::MIN (-32768) maps to 1.0 exactly
+        let min_pcm = vec![[i16::MIN, 0], [0, 0], [0, 0], [0, 0], [0, 0]];
+        assert_eq!(slice_peak_normalized(&min_pcm), 1.0);
+        let peaks = compute_peaks(&min_pcm, 1);
+        assert_eq!(peaks, vec![1.0]);
+    }
+
+    #[test]
+    fn microbench_compute_peaks() {
+        use core::hint::black_box;
+        let pcm: Vec<Frame> = (0..524_288usize)
+            .map(|i| [((i * 73) as i16), ((i * 97) as i16).wrapping_neg()])
+            .collect();
+
+        let t0 = Instant::now();
+        let mut p_simd = 0.0f32;
+        for _ in 0..16 {
+            p_simd = black_box(slice_peak_normalized(black_box(&pcm)));
+        }
+        let dt_simd = t0.elapsed();
+
+        let t1 = Instant::now();
+        let mut p_scalar = 0.0f32;
+        for _ in 0..16 {
+            p_scalar = black_box(slice_peak_normalized_scalar(black_box(&pcm)));
+        }
+        let dt_scalar = t1.elapsed();
+
+        assert_eq!(p_simd, p_scalar);
+        eprintln!(
+            "[moan-studio microbench] peaks 16x524k: simd={:?} scalar={:?}",
+            dt_simd, dt_scalar
+        );
     }
 }
