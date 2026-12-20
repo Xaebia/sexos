@@ -1,12 +1,11 @@
 TEST ONLY (x17 test branches, never merge). Prebuilt by the Mesa NVK CI on xirtus/sexos-surculus:
-- nvk_sexos_rayquery_check (FULL scope-GPU fix + stage-stop hooks + radix-sort phase stops):
-  fork Mesa NVK CI run 50589864786 (workflow_dispatch on
-  claude/rtx-nvk-stop-sortphases-probe 1e1fa049c; NVK_RQ_CODE_PAD=1,
+- nvk_sexos_rayquery_check (FULL scope-GPU fix + stage-stop hooks + histogram zero-offset probe):
+  fork Mesa NVK CI run 50598226935 (workflow_dispatch on
+  claude/rtx-nvk-histoffsetzero-probe 00c287c72; NVK_RQ_CODE_PAD=1,
   NVK_RQ_RO_PAD=1, NVK_RQ_DATA_PAD=1;
-  sha256 e8ffff2131eeace875070d0ae80502bfb1c692e4072bae5871f17da0661a01f8).
-  Includes stage-stop hooks --stop-leaves/morton/sort/internal plus new
-  --stop-sortfill (after cmd_fill_buffer_addr), --stop-sorthist, --stop-sortprefix,
-  --stop-sortscatter1 (inside morton_sort; sets stage back to sort).
+  sha256 89661068e1634021204bfca4de6eb2a53eece738fc44eea9f005f414f2472c4c).
+  Includes stage-stop/sortphase stops. histogram.comp keeps U32VEC2 buffer-ref macro
+  but forces kv_in_offset=u32vec2(0,0) (all threads load keyvals[0]).
   NAK global atomic scope System→GPU, encode ENABLED, PR 1610 copy-wait,
   --hand-bvh, --empty-build, --wide-blas.
 - nvk_sexos_compute_check: generic compute sanity from fork Mesa NVK CI run 50538507039
