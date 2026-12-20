@@ -1,12 +1,15 @@
 TEST ONLY (x17 test branches, never merge). Prebuilt by the Mesa NVK CI on xirtus/sexos-surculus:
-- nvk_sexos_rayquery_check (DEBUG genir-noatomic shader probe; skeleton base):
-  fork Mesa NVK CI run 50552662448 (workflow_dispatch on
-  claude/rtx-nvk-genir-noatomic-probe c3bec8f44, pad variant NVK_RQ_CODE_PAD=1;
-  sha256 0b446a6a771e6a969e8965261ef9fc9080e36da4e5bbdbfc95ed17b5892249e1).
-  Driver: encode NULL, normal dispatch. lbvh_generate_ir.comp has both
-  atomicAdds replaced by plain loads (path_count reads 2 from lbvh_main;
-  header ir_internal_node_count reads initial 0); everything else original.
-  Use `--empty-build`; `--copy-probe` for vkCmdUpdateBuffer/vkCmdFillBuffer.
+- nvk_sexos_rayquery_check (DEBUG atomic-probe v2; no builder):
+  fork Mesa NVK CI run 50557889233 (workflow_dispatch on
+  claude/rtx-nvk-atomic-probe2 e8ce5f074, NVK_RQ_CODE_PAD=1,
+  NVK_RQ_DATA_PAD=1; sha256 75778693779cb01a285ccb5de729dcb93bcb5ac75dc6d0d10e4679f95d5eb16d).
+  `--atomic-probe` runs 13 tiny compute modes, each its own submit/fence:
+  0 load/store control; 1-4 SSBO atomics with result used (plain+0, plain+28,
+  builder scope/semantics+0, +28); 5-6 SSBO result ignored (RED path);
+  7-10 push-constant uint64 buffer_reference BDA atomics with result used
+  (same four); 11-12 BDA result ignored. Expected final word0=9 word7=4.
+  Driver: encode NULL, normal dispatch; data.rel.ro pad defuses one
+  key_bytes collision shifted into a RIP displacement by the atomic code.
   --hand-bvh still bypasses the builder and works. The full scene/default
   trace is NOT expected to work. Probes remain: --hand-bvh CPU-written BVH (submit
   step=hand_trace), default split-submit
