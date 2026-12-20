@@ -1,17 +1,20 @@
 TEST ONLY (x17 test branches, never merge). Prebuilt by the Mesa NVK CI on xirtus/sexos-surculus:
-- nvk_sexos_rayquery_check (FULL fix candidate: NAK global atomic scope
-  Strong(System)→Strong(GPU) for global_atomic and global_atomic_swap, encode
-  ENABLED; PR 1609 probes + PR 1610 copy-wait + --hand-bvh):
-  fork Mesa NVK CI run 50565556122 (workflow_dispatch on
-  claude/rtx-nvk-scope-gpu-full 5412bcda9; NVK_RQ_CODE_PAD=1, NVK_RQ_RO_PAD=49,
-  NVK_RQ_DATA_PAD=1; sha256 67ec60a5c06c08ee4bd58d45d9785d5a18e3f3b67957f1c34268c7104363b499);
+- nvk_sexos_rayquery_check (FULL scope-GPU fix + leaf no-subgroup probe):
+  fork Mesa NVK CI run 50570212721 (workflow_dispatch on
+  claude/rtx-nvk-leaf-nosubgroup-probe 30f726287; NVK_RQ_CODE_PAD=1,
+  NVK_RQ_RO_PAD=49, NVK_RQ_DATA_PAD=1;
+  sha256 20e5533d3040837234203fbbe497e2b1a30ec49f2bf5df805b88988eaaf09123).
+  leaf.comp: subgroupBallot(subgroupBallotBitCount(subgroupElect)) active count
+  replaced by `if (is_active) atomicAdd(active_leaf_count, 1);`; rest original.
+  Includes NAK global atomic scope System→GPU for global_atomic/global_atomic_swap.
+  PR 1609 probes + PR 1610 copy-wait + --hand-bvh:
   adds --hand-bvh: CPU-written 1-triangle BLAS + 1-instance TLAS in nvk_bvh.h
   layout, then the existing smoke trace with no vkCmdBuildAccelerationStructuresKHR
   (submit step=hand_trace; expected t=3.6 inst=7 prim=0); default split-submit
   AS barrier, --barrier-only compute/shader-storage barrier, --empty-build (primitiveCount=0)
   and --wide-blas (64-triangle BLAS) BLAS-only shape probes; prints probe mode=.../result=...,
   scratch min_align/raw/aligned/pad and blas/tlas device addresses. Driver =
-  PR 1610 / b11f75627 copy-wait (nvk_cmd_flush_buffer_write_cp) + NAK GPU-scope fix.
+  PR 1610 / b11f75627 copy-wait + NAK GPU-scope fix + leaf no-subgroup probe.
 - nvk_sexos_compute_check: generic compute sanity from fork Mesa NVK CI run 50538507039
   (same combined driver; sha256 e0a29307276b63f706a197d55a446f21ba09de27225b2563b4f0db14ff7d4caa);
   one 1x1 add-one compute dispatch so a failure here is a general compute problem, not ray
