@@ -1,12 +1,11 @@
 TEST ONLY (x17 test branches, never merge). Prebuilt by the Mesa NVK CI on xirtus/sexos-surculus:
-- nvk_sexos_rayquery_check (FULL scope-GPU fix + stage-stop hooks + radix-sort phase stops):
-  fork Mesa NVK CI run 50589864786 (workflow_dispatch on
-  claude/rtx-nvk-stop-sortphases-probe 1e1fa049c; NVK_RQ_CODE_PAD=1,
+- nvk_sexos_rayquery_check (FULL scope-GPU fix + stage-stop hooks + histogram no-global-atomic probe):
+  fork Mesa NVK CI run 50595131103 (workflow_dispatch on
+  claude/rtx-nvk-histnoglobal-probe fc7f7c082; NVK_RQ_CODE_PAD=1,
   NVK_RQ_RO_PAD=1, NVK_RQ_DATA_PAD=1;
-  sha256 e8ffff2131eeace875070d0ae80502bfb1c692e4072bae5871f17da0661a01f8).
-  Includes stage-stop hooks --stop-leaves/morton/sort/internal plus new
-  --stop-sortfill (after cmd_fill_buffer_addr), --stop-sorthist, --stop-sortprefix,
-  --stop-sortscatter1 (inside morton_sort; sets stage back to sort).
+  sha256 b981717957b55f571ab30ec7fe57424a4a8dddbbd133b91551745b88869f3ca1).
+  Includes stage-stop and sortphase stops. histogram.comp global atomicAdd on
+  rs_histograms.extent[0] replaced by plain racy store `= count`; shared path intact.
   NAK global atomic scope System→GPU, encode ENABLED, PR 1610 copy-wait,
   --hand-bvh, --empty-build, --wide-blas.
 - nvk_sexos_compute_check: generic compute sanity from fork Mesa NVK CI run 50538507039
