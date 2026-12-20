@@ -1,8 +1,11 @@
 TEST ONLY (x17 test branches, never merge). Prebuilt by the Mesa NVK CI on xirtus/sexos-surculus:
-- nvk_sexos_rayquery_check (DEBUG skip-encode-probe; built on the #1612 probes):
-  fork Mesa NVK CI run 50542119446 (workflow_dispatch on
-  claude/rtx-nvk-skip-encode-probe 29300c7f1, pad variant NVK_RQ_CODE_PAD=56;
-  sha256 b80697a33399688b3da52c60c482803c77d4b296877706cf6f068c84c5ace5ef).
+- nvk_sexos_rayquery_check (DEBUG scope-GPU NAK probe; skip-encode base):
+  fork Mesa NVK CI run 50558928325 (workflow_dispatch on
+  claude/rtx-nvk-scope-gpu-probe ac27bca83, NVK_RQ_CODE_PAD=1, NVK_RQ_DATA_PAD=1;
+  sha256 d5f02c9dd847c2d33da1da87a129faff318b9059f7a483c4b639358fd08209ab).
+  Driver: encode_as[0]=NULL; only NAK change is nir_intrinsic_global_atomic
+  mem_order Strong(MemScope::System) -> Strong(MemScope::GPU) in from_nir.rs.
+  (Plus .data.rel.ro pad knob + key_bytes-clean layout; no shader edits.)
   Driver patched for this debug blob: nvk_build_ops.encode_as[0] = NULL, so
   common skips nvk_encode_as (no encode dispatch AND no final header copy).
   Use --empty-build / --wide-blas only: a clean fence means the builder compute
@@ -13,7 +16,7 @@ TEST ONLY (x17 test branches, never merge). Prebuilt by the Mesa NVK CI on xirtu
   AS barrier, --barrier-only compute/shader-storage barrier, --empty-build (primitiveCount=0)
   and --wide-blas (64-triangle BLAS) BLAS-only shape probes; prints probe mode=.../result=...,
   scratch min_align/raw/aligned/pad and blas/tlas device addresses. Driver =
-  PR 1610 / b11f75627 copy-wait (nvk_cmd_flush_buffer_write_cp) plus skip-encode debug.
+  PR 1610 / b11f75627 copy-wait + skip-encode debug + System→GPU scope probe.
 - nvk_sexos_compute_check: generic compute sanity from fork Mesa NVK CI run 50538507039
   (same combined driver; sha256 e0a29307276b63f706a197d55a446f21ba09de27225b2563b4f0db14ff7d4caa);
   one 1x1 add-one compute dispatch so a failure here is a general compute problem, not ray

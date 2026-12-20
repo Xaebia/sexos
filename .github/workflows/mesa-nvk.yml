@@ -100,24 +100,6 @@ jobs:
           MESA_SRC="$RUNNER_TEMP/nvk-pilot/mesa-25.0.3" MESA_GEN="$RUNNER_TEMP/nvk-pilot/mesa-build"
     - name: Whole NVK driver for SexOS (static archive, SexOS GPU service back end)
       run: NVK_LINK_REQUIRED=1 bash ports/mesa/build_nvk.sh "$RUNNER_TEMP/nvk-pilot"
-    - name: Probe pad variants for key_bytes-clean rayquery check
-      run: |
-        set -eu
-        src="$RUNNER_TEMP/nvk-pilot/mesa-25.0.3/src/nouveau/vulkan/nvkmd/sexos/sexos_nvk_rayquery_check.c"
-        bld="$RUNNER_TEMP/nvk-pilot/mesa-build"
-        export PATH="/usr/lib/llvm-20/bin:$PATH"
-        for n in $(seq 1 256); do
-          sed -i -E "s/^#define NVK_RQ_CODE_PAD [0-9]+/#define NVK_RQ_CODE_PAD 1/" "$src"
-          sed -i -E "s/^#define NVK_RQ_DATA_PAD [0-9]+/#define NVK_RQ_DATA_PAD $n/" "$src"
-          ninja -C "$bld" src/nouveau/vulkan/nvk_sexos_rayquery_check >/dev/null
-          chk="$bld/src/nouveau/vulkan/nvk_sexos_rayquery_check"
-          if python3 scripts/key_bytes.py "$chk" >/dev/null; then
-            cp "$chk" "$bld/src/nouveau/vulkan/nvk_sexos_rayquery_code${n}_check"
-            echo "clean data pad variant $n"
-            break
-          fi
-          echo "data pad variant $n hit"
-        done
     - name: One archive of the driver for Rust programs (libvulkan_nouveau.a)
       run: bash ports/mesa/bundle_nvk.sh "$RUNNER_TEMP/nvk-pilot" "$RUNNER_TEMP/sdk"
     # Port threads compile-check their Mesa-side files in containers that cannot run
