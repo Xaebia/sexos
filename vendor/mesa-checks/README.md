@@ -1,14 +1,10 @@
 TEST ONLY (x17 test branches, never merge). Prebuilt by the Mesa NVK CI on xirtus/sexos-surculus:
-- nvk_sexos_rayquery_check (FULL scope-GPU fix + stage-stop hooks + radix-sort phase stops):
-  fork Mesa NVK CI run 50589864786 (workflow_dispatch on
-  claude/rtx-nvk-stop-sortphases-probe 1e1fa049c; NVK_RQ_CODE_PAD=1,
-  NVK_RQ_RO_PAD=1, NVK_RQ_DATA_PAD=1;
-  sha256 e8ffff2131eeace875070d0ae80502bfb1c692e4072bae5871f17da0661a01f8).
-  Includes stage-stop hooks --stop-leaves/morton/sort/internal plus new
-  --stop-sortfill (after cmd_fill_buffer_addr), --stop-sorthist, --stop-sortprefix,
-  --stop-sortscatter1 (inside morton_sort; sets stage back to sort).
+- nvk_sexos_rayquery_check (FULL scope-GPU fix + stage-stop hooks + histogram keyval-load-loop→constants probe):
+  fork Mesa NVK CI run 50596607285 (workflow_dispatch on claude/rtx-nvk-histnokvload-probe 19d36eb7d; NVK_RQ_CODE_PAD=1,
+  NVK_RQ_RO_PAD=1, NVK_RQ_DATA_PAD=1; sha256 7f0993e823f4dfe7cc669624932a32fc08452ff4db33f3e9ed1145ac0c7aff4a).
+  Includes stage-stop/sortphase stops. histogram.comp keyval load loop kv[ii]=rs_kv_in.extent[ii*RS_WORKGROUP_SIZE] replaced by constant u32vec2(0xffffffff).
   NAK global atomic scope System→GPU, encode ENABLED, PR 1610 copy-wait,
-  --hand-bvh, --empty-build, --wide-blas.
+  --hand-bvh, --empty-build, --wide-blas. Pilot success (histnokvload mirror race only).
 - nvk_sexos_compute_check: generic compute sanity from fork Mesa NVK CI run 50538507039
   (same combined driver; sha256 e0a29307276b63f706a197d55a446f21ba09de27225b2563b4f0db14ff7d4caa);
   one 1x1 add-one compute dispatch so a failure here is a general compute problem, not ray
