@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+# Packaging manifest for the Harness QEMU `edu` teaching driver.
+name=edu
+version=0.1.0
+program=edu
+summary=QEMU edu teaching device driver built on Harness
+license=GPL-2.0-or-later OR MIT
