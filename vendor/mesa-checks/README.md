@@ -1,11 +1,13 @@
 TEST ONLY (x17 test branches, never merge). Prebuilt by the Mesa NVK CI on xirtus/sexos-surculus:
-- nvk_sexos_rayquery_check (FULL scope-GPU fix + leaf no-subgroup + no-bounds-atomic probe):
-  fork Mesa NVK CI run 50571363935 (workflow_dispatch on
-  claude/rtx-nvk-leaf-noboundsatomic-probe ffb076a3b; NVK_RQ_CODE_PAD=1,
+- nvk_sexos_rayquery_check (FULL scope-GPU fix + leaf no-subgroup + no-bounds-atomic
+  + no-vertex-load probe):
+  fork Mesa NVK CI run 50572350771 (workflow_dispatch on
+  claude/rtx-nvk-leaf-novertex-probe 22c1969de; NVK_RQ_CODE_PAD=1,
   NVK_RQ_RO_PAD=1, NVK_RQ_DATA_PAD=1;
-  sha256 c96b8fbac00ec04ee431312e63ba6eea7bcd4cdaa3ff354c80b7de8a879c2f5a).
-  leaf.comp: subgroup active count replaced by per-thread atomicAdd(...,1); the six
-  atomicMin/Max header bounds replaced by thread0 plain stores. Rest original.
+  sha256 f9303cd5ddb45b376edb58dd8b87ece13b0ef8058094669cadcc4dc9254a55c1).
+  leaf.comp: subgroup active count -> per-thread atomicAdd(...,1); six
+  atomicMin/Max -> thread0 plain stores; build_triangle uses fixed vertices
+  instead of load_indices/load_vertices. Rest original.
   Includes NAK global atomic scope System→GPU for global_atomic/global_atomic_swap.
   PR 1609 probes + PR 1610 copy-wait + --hand-bvh:
   adds --hand-bvh: CPU-written 1-triangle BLAS + 1-instance TLAS in nvk_bvh.h
