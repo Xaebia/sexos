@@ -110,23 +110,11 @@ fn capture_range(app:&mut App,start:u64,length:u64)->Result<(),&'static str>{
     Ok(())
 }
 /// Called only after loader final permissions/relocations and stack creation.
-pub fn capture_boot_image(target:u32,pkey:u8,elf:&[u8],base:u64,stack_top:u64)->Result<(),&'static str>{
+pub fn capture_boot_image(target:u32,pkey:u8,spans:impl Iterator<Item=(u64,u64)>,base:u64,stack_top:u64)->Result<(),&'static str>{
     boot();let mut apps=APPS.lock();let Some(app)=apps.iter_mut().find(|a|a.target==target)else{return Ok(())};
     if app.captured{return Err("APP_IMAGE_CAPTURE_REPEATED")}
     app.pkey=pkey;
-    if elf.len()<core::mem::size_of::<crate::elf::ElfHeader>(){return Err("APP_ELF_HEADER")}
-    let header=unsafe{core::ptr::read_unaligned(elf.as_ptr() as *const crate::elf::ElfHeader)};
-    let phsize=header.phentsize as usize;
-    if phsize<core::mem::size_of::<crate::elf::ProgramHeader>(){return Err("APP_ELF_PH_SIZE")}
-    let phstart=usize::try_from(header.phoff).map_err(|_|"APP_ELF_PH_OFFSET")?;
-    let phend=phstart.checked_add(phsize.checked_mul(header.phnum as usize).ok_or("APP_ELF_PH_OVERFLOW")?).ok_or("APP_ELF_PH_OVERFLOW")?;
-    if phend>elf.len(){return Err("APP_ELF_PH_BOUNDS")}
-    let ph=|i:usize|unsafe{core::ptr::read_unaligned(elf.as_ptr().add(phstart+i*phsize) as *const crate::elf::ProgramHeader)};
-    let bias=(0..header.phnum as usize).map(ph).filter(|p|p.p_type==crate::elf::PT_LOAD && p.p_memsz!=0).map(|p|p.p_vaddr).min().ok_or("APP_ELF_EMPTY")?;
-    for index in 0..header.phnum as usize {let p=ph(index);if p.p_type==crate::elf::PT_LOAD && p.p_memsz!=0{
-        let va=base.checked_add(p.p_vaddr.checked_sub(bias).ok_or("APP_ELF_BIAS")?).ok_or("APP_ELF_VA")?;
-        capture_range(app,va,p.p_memsz)?;
-    }}
+    for (window,bytes) in spans{capture_range(app,base.checked_add(window).ok_or("APP_ELF_VA")?,bytes)?;}
     capture_range(app,stack_top.checked_sub(65536).ok_or("APP_STACK_RANGE")?,65536)?;
     app.captured=true;Ok(())
 }
@@ -152,13 +140,18 @@ pub fn init(pager:u32,coordinator:u32,catalog:&[(u32,u64)],services:[u32;5]){
             }
         }
         app.pool=alias;
-        let slot=sex_pdx::app_lifecycle::SLOTS[slot_index] as u64;
+        let shell_slot=sex_pdx::app_lifecycle::SLOTS[slot_index] as u64;
+        // A program row has its own slot in each holder (the pool's map); other rows use one number.
+        use sex_pdx::program_pool::{self as pool,Holder as H};
+        let at=|holder|pool::row_of(target).and_then(|row|pool::slot(holder,pool::Grant::Lifecycle,row)).map_or(shell_slot,|slot|slot as u64);
         for (role,&holder) in services.iter().enumerate(){
             assert!(holder!=0 && holder!=target && !services[..role].contains(&holder),"APP_SERVICE_IDENTITY");
             let pd=crate::ipc::DOMAIN_REGISTRY.get(holder).expect("APP_SERVICE_MISSING");
+            let slot=at([H::Shell,H::Display,H::Files,H::Net,H::Bell][role]);
             assert!(pd.find_capability(slot as u32).is_none(),"APP_GRANT_SLOT_OCCUPIED");
             pd.grant_capability(slot,CapabilityData::AppLifecycle(LifecycleGrant{target_pd:target,task_id:app.task,holder_pd:holder,rights:QUERY|ACK,ack_bit:1<<role}));
         }
+        let slot=at(H::Pager);
         assert!(pager_pd.find_capability(slot as u32).is_none(),"APP_PAGER_SLOT_OCCUPIED");
         pager_pd.grant_capability(slot,CapabilityData::AppLifecycle(LifecycleGrant{target_pd:target,task_id:app.task,holder_pd:pager,rights:QUERY|RETIRE,ack_bit:0}));
         app.ready=true;
@@ -762,6 +755,10 @@ pub fn watch(pd:&ProtectionDomain,caller:u64)->[u64;2]{
         *app.watch.iter_mut().find(|w|w.holder==0).ok_or(DENIED)?=Watch{holder:pd.id,task:app.task,..Watch::NONE};
         Ok(app.task)})();
     result.map_or_else(|e|[e,0],|task|[0,task as u64])
+}
+/// Whether service `holder` watches `client`'s current run. False while the table is busy.
+pub fn watches(holder:u32,client:u32)->bool{
+    apps_lock!().is_some_and(|apps|apps.iter().any(|a|a.ready&&a.target==client&&a.watch.iter().any(|w|w.holder==holder&&w.task==a.task)))
 }
 /// The watcher has dealt with the end of run `task`: its watch goes. It frees nothing
 /// of the run, which never waited for it. Asking twice, or for no watch, changes nothing.

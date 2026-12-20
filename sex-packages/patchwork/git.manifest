@@ -1,0 +1,6 @@
+name=git
+program=git
+version=0.1.0
+summary=git on gitoxide: clone, fetch, status, add, commit and log; HTTPS through SexOS's TLS
+license=GPL-3.0-only
+grant=network

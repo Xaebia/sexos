@@ -10,6 +10,8 @@ name = "polyamour"
 path = "src/main.rs"
 
 [dependencies]
+crc32fast = { version = "1.5.4", default-features = false }
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 sex-3d = { path = "../../crates/sex-3d" }
 sex-office = { path = "../../crates/sex-office" }
 sex-icons = { path = "../../crates/sex-icons" }
@@ -25,3 +27,7 @@ sex-std = { path = "../../crates/sex-std" }
 png = "0.18"
 winit = "0.30"
 softbuffer = "0.4"
+
+[dev-dependencies]
+# Text strip tests need real glyphs; #1387 made sex-office shared-pool only.
+sex-font = { path = "../../crates/sex-font", features = ["bundled-fonts"] }

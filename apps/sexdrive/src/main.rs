@@ -22,6 +22,7 @@ const DEVICE_RUN: u64 = sex_pdx::fs::DEVICE_RUN;
 mod completion_wait;
 mod raid;
 mod ahci;
+mod virtio_blk;
 mod controller_ready;
 mod apst;
 mod gate_ping;
@@ -149,8 +150,6 @@ const STORAGE_100_NEGATIVE_ENABLED: bool =
     option_env!("SEXOS_STORAGE_100_NEGATIVE").is_some();
 const STORAGE_100_NEG_MISMATCH_ENABLED: bool =
     option_env!("SEXOS_STORAGE_100_NEG_MISMATCH").is_some();
-const STORAGE_100_IO_READ_PROBE_ENABLED: bool =
-    option_env!("SEXOS_STORAGE_100_IO_READ_PROBE").is_some();
 const AP6_NEG_MISMATCH_LBA: u64 = sex_pdx::SEXDRIVE_AP6_NEG_MISMATCH_LBA;
 const AP6_NEG_MISMATCH_BYTES: u64 = NVME_LBA_BYTES;
 const MANIFEST_LBA: u64 = sex_pdx::DISKFS_MANIFEST_LBA;
@@ -316,6 +315,7 @@ fn stop_uncertain_io() {
     readahead_invalidate_all();
     end_block_loan();
     ahci::stop_io();
+    virtio_blk::stop_io();
     serial_println!("[sexdrive.dma.quarantine] ready=0 reason=unresolved_submission");
 }
 
@@ -670,7 +670,7 @@ fn nvme_read_into_bounce(offset: u64, size: u64) -> u64 {
 fn device_read(offset: u64, size: u64, address: u64) -> u64 {
     if address == 0 || address % PAGE_SIZE != 0 || size == 0 || size > DEVICE_RUN
         || size % NVME_LBA_BYTES != 0 || offset % NVME_LBA_BYTES != 0 { return BLOCK_ERR_BAD_LEN; }
-    if (raid::serving() && !raid::raw()) || serving_ahci() || block_loan() == 0 { return BLOCK_ERR_NO_DEVICE; }
+    if (raid::serving() && !raid::raw()) || serving_ahci() || serving_virtio() || block_loan() == 0 { return BLOCK_ERR_NO_DEVICE; }
     // One batch for the whole run, however long: commands are refilled as others finish.
     if size > cmd_run() { note_mdts_split(false, size, cmd_run()); return nvme_batch(false, offset, size, address, address); }
     nvme_read_into_mapped_va(offset, size, address, address)
@@ -682,7 +682,7 @@ fn device_read(offset: u64, size: u64, address: u64) -> u64 {
 fn device_read_runs(caller: u32, runs: u64, size: u64, address: u64) -> u64 {
     if runs == 0 || runs > sex_pdx::fs::DEVICE_RUNS_MAX || address == 0 || address % PAGE_SIZE != 0
         || size == 0 || size > DEVICE_RUN || size % NVME_LBA_BYTES != 0 { return BLOCK_ERR_BAD_LEN; }
-    if (raid::serving() && !raid::raw()) || serving_ahci() || block_loan() == 0 { return BLOCK_ERR_NO_DEVICE; }
+    if (raid::serving() && !raid::raw()) || serving_ahci() || serving_virtio() || block_loan() == 0 { return BLOCK_ERR_NO_DEVICE; }
     let Some(view) = block_buffer_view(caller, SLOT_BLOCK_BUFFER, (runs * 16).next_multiple_of(PAGE_SIZE), READ) else { return BLOCK_ERR_NO_DEVICE };
     if view.virtual_address == 0 || view.virtual_address == u64::MAX || view.length < runs * 16 { return BLOCK_ERR_NO_DEVICE; }
     let list = view.virtual_address as *const u64;
@@ -722,6 +722,7 @@ fn readahead_invalidate_all() {
 fn readahead_try_read(offset: u64, size: u64, dst_va: u64) -> Option<u64> {
     if unsafe { RAW }
         || serving_ahci()
+        || serving_virtio()
         || (raid::serving() && !raid::raw())
         || !unsafe { NVME_IO_STATE.ready }
         || size == 0
@@ -791,8 +792,8 @@ fn nvme_read_into_mapped_va(offset: u64, size: u64, dst_va: u64, loan: u64) -> u
     // A call longer than one command (#307): NVMe sends the whole run as one batch of
     // commands in flight together (nvme_batch); RAID and AHCI take the pieces one
     // after another.
-    let direct = !(raid::serving() && !raid::raw()) && !serving_ahci();
-    let run = if serving_ahci() { BLOCK_CMD_RUN } else if direct && loan != 0 { loan_cmd_run() } else { cmd_run() };
+    let direct = !(raid::serving() && !raid::raw()) && !serving_ahci() && !serving_virtio();
+    let run = if serving_ahci() || serving_virtio() { BLOCK_CMD_RUN } else if direct && loan != 0 { loan_cmd_run() } else { cmd_run() };
     if size > run && size <= BLOCK_MAX_RUN && size % NVME_LBA_BYTES == 0 && dst_va != 0 {
         note_mdts_split(false, size, run);
         if direct { return nvme_batch(false, offset, size, dst_va, loan); }
@@ -808,6 +809,7 @@ fn nvme_read_into_mapped_va(offset: u64, size: u64, dst_va: u64, loan: u64) -> u
     }
     if raid::serving() && !raid::raw() { return raid::read(offset, size, dst_va); }
     if serving_ahci() { return ahci_read_into_mapped_va(offset, size, dst_va); }
+    if serving_virtio() { return virtio_read_into_mapped_va(offset, size, dst_va); }
     let max_cmd = if loan != 0 { loan_cmd_run() } else { cmd_run() };
     if size == 0
         || size > max_cmd
@@ -1267,6 +1269,7 @@ fn nvme_wait_batch(cq_va: u64, head: u32, phase: u32, accept: impl Fn(u16) -> bo
 fn disk_sectors() -> u64 {
     if raid::serving() { return raid::sectors(); }
     if serving_ahci() { return ahci::sectors(); }
+    if serving_virtio() { return virtio_blk::sectors(); }
     match unsafe { NVME_IO_STATE.sectors } { 0 => WRITE_PROOF_LBA + 1, sectors => sectors }
 }
 
@@ -1461,10 +1464,10 @@ fn nvme_write_one_block(offset: u64, size: u64, src_va: u64) -> u64 {
     if raid::writes_refused() { return BLOCK_ERR_NO_DEVICE; }
     // Writes longer than one command go to NVMe as one batch (each command through
     // its own bounce), to AHCI as consecutive commands.
-    let run = if serving_ahci() { BLOCK_CMD_RUN } else { cmd_run() };
+    let run = if serving_ahci() || serving_virtio() { BLOCK_CMD_RUN } else { cmd_run() };
     if size > run && size <= BLOCK_MAX_RUN && size % NVME_LBA_BYTES == 0 && src_va != 0 && src_va != u64::MAX {
         note_mdts_split(true, size, run);
-        if !serving_ahci() { return nvme_batch(true, offset, size, src_va, 0); }
+        if !serving_ahci() && !serving_virtio() { return nvme_batch(true, offset, size, src_va, 0); }
         let mut at = 0u64;
         while at < size {
             let len = (size - at).min(run);
@@ -1475,6 +1478,7 @@ fn nvme_write_one_block(offset: u64, size: u64, src_va: u64) -> u64 {
         return 0;
     }
     if serving_ahci() { return ahci_write(offset, size, src_va); }
+    if serving_virtio() { return virtio_write(offset, size, src_va); }
     // Success chatter shares the existing finite hot-log budget. Device errors,
     // timeout/quarantine and actual FLUSH receipts remain unconditional.
     if size == 0 || size > cmd_run()
@@ -1671,6 +1675,7 @@ fn nvme_write_readback_proof(offset: u64, size: u64, src_va: u64) -> u64 {
     readahead_invalidate(offset, size);
     if raid::writes_refused() { return BLOCK_ERR_NO_DEVICE; }
     if serving_ahci() { return ahci_write_readback_proof(offset, size, src_va); }
+    if serving_virtio() { return virtio_write_readback_proof(offset, size, src_va); }
     if size != WRITE_PROOF_LEN || src_va == 0 || src_va == u64::MAX {
         serial_println!("[sexdrive.storage100.rw.fail] reason=bad_args");
         serial_println!(
@@ -2287,6 +2292,7 @@ fn nvme_flush() -> u64 {
     let flushes=FLUSHES.fetch_add(1,Ordering::Relaxed)+1;
     let logged=flushes<=8||flushes.is_power_of_two();
     if serving_ahci() { return ahci_flush(); }
+    if serving_virtio() { return virtio_flush(); }
     let io_sq_va: u64;
     let io_cq_va: u64;
     let map_va: u64;
@@ -2574,6 +2580,102 @@ fn ahci_flush() -> u64 {
     match ahci::flush() {
         Ok(()) => { serial_println!("[sexdrive.ahci.flush.ok] port={}", ahci::port()); 0 }
         Err(failure) => { serial_println!("[sexdrive.ahci.flush.err] {:?}", failure); BLOCK_ERR_NO_DEVICE }
+    }
+}
+
+// ── VirtIO-blk backend ─────────────────────────────────────────────────────
+static mut VIRTIO_TAG: u16 = 0x0B00;
+
+fn serving_virtio() -> bool {
+    virtio_blk::ready() && !unsafe { NVME_IO_STATE.ready } && !ahci::ready()
+}
+
+fn virtio_blk_probe() -> bool {
+    virtio_blk::probe(|| {
+        let phys = reserve_dma_phys(PAGE_SIZE);
+        let va = own_dma_virtual(phys, PAGE_SIZE);
+        if phys == 0 || va == 0 { None } else { Some((va, phys)) }
+    })
+}
+
+fn next_virtio_tag() -> u16 {
+    unsafe { let tag = VIRTIO_TAG; VIRTIO_TAG = VIRTIO_TAG.wrapping_add(1); tag }
+}
+
+fn virtio_bounce(write: bool, offset: u64, size: u64, fill: impl FnOnce(u64), drain: impl FnOnce(u64)) -> u64 {
+    if size == 0 || size > BLOCK_CMD_RUN || size % NVME_LBA_BYTES != 0 || offset % NVME_LBA_BYTES != 0
+        || offset.checked_add(size).map_or(true, |end| end > device_sectors() * NVME_LBA_BYTES) {
+        serial_println!("[sexdrive.virtio.io.err] reason=bad_args write={} offset={:#x} size={}", write as u8, offset, size);
+        return BLOCK_ERR_BAD_LEN;
+    }
+    if !virtio_blk::ready() {
+        serial_println!("[sexdrive.virtio.io.err] reason=not_ready write={}", write as u8);
+        return BLOCK_ERR_NO_DEVICE;
+    }
+    let tag = next_virtio_tag();
+    let Some(mut transfer) = prepare_bounce(write, tag) else { return BLOCK_ERR_NO_DEVICE };
+    let (phys, va) = (transfer.buffer.physical_address, transfer.buffer.virtual_address);
+    if transfer.buffer.length < size || phys == 0 || phys % PAGE_SIZE != 0 || va == 0 || va == u64::MAX {
+        serial_println!("[sexdrive.virtio.io.err] reason=bounce_invalid phys={:#x} va={:#x}", phys, va);
+        return BLOCK_ERR_NO_DEVICE;
+    }
+    if write { fill(va); } else { unsafe { core::ptr::write_bytes(va as *mut u8, 0, size as usize); } }
+    let Some(lba) = place(offset / NVME_LBA_BYTES, size / NVME_LBA_BYTES, write) else { return BLOCK_ERR_NO_DEVICE };
+    let result = virtio_blk::transfer(write, lba, size, phys, || transfer.submit().is_ok());
+    match result {
+        Ok(()) => {
+            if transfer.complete(tag, 1, 1).is_err() { return BLOCK_ERR_NO_DEVICE; }
+            if !write { drain(va); }
+            if hot_log() { serial_println!("[sexdrive.virtio.io.ok] write={} lba={} bytes={} tag={}", write as u8, lba, size, tag); }
+            0
+        }
+        Err(virtio_blk::Failure::DeviceStatus(_)) => { let _ = transfer.complete(tag, 1, 1); BLOCK_ERR_NO_DEVICE }
+        Err(_) => BLOCK_ERR_NO_DEVICE,
+    }
+}
+
+fn virtio_read_into_mapped_va(offset: u64, size: u64, dst_va: u64) -> u64 {
+    if dst_va == 0 || dst_va == u64::MAX { return BLOCK_ERR_BAD_LEN; }
+    virtio_bounce(false, offset, size, |_| {}, |va| unsafe {
+        core::ptr::copy_nonoverlapping(va as *const u8, dst_va as *mut u8, size as usize);
+    })
+}
+
+fn virtio_write(offset: u64, size: u64, src_va: u64) -> u64 {
+    if src_va == 0 || src_va == u64::MAX { return BLOCK_ERR_BAD_LEN; }
+    virtio_bounce(true, offset, size, |va| unsafe {
+        core::ptr::copy_nonoverlapping(src_va as *const u8, va as *mut u8, size as usize);
+    }, |_| {})
+}
+
+fn virtio_write_readback_proof(offset: u64, size: u64, src_va: u64) -> u64 {
+    if size != WRITE_PROOF_LEN || src_va == 0 || src_va == u64::MAX || offset != WRITE_PROOF_LBA * NVME_LBA_BYTES {
+        serial_println!("[sexdrive.storage100.rw.fail] reason=bad_args");
+        return BLOCK_ERR_BAD_LEN;
+    }
+    let lba = offset / NVME_LBA_BYTES;
+    serial_println!("[sexdrive.storage100.rw.begin] lba={} bytes={} disk=virtio", lba, size);
+    let mut pattern = [0u8; WRITE_PROOF_LEN as usize];
+    for (i, b) in pattern.iter_mut().enumerate() { *b = 0xA5u8 ^ (i as u8) ^ 0x3Cu8; }
+    let mut back = [0u8; WRITE_PROOF_LEN as usize];
+    let status = virtio_write(offset, size, pattern.as_ptr() as u64);
+    if status != 0 { serial_println!("[sexdrive.storage100.rw.fail] reason=write_status status={}", status); return status; }
+    let status = virtio_read_into_mapped_va(offset, size, back.as_mut_ptr() as u64);
+    if status != 0 { serial_println!("[sexdrive.storage100.rw.fail] reason=readback_status status={}", status); return status; }
+    if back != pattern {
+        serial_println!("[sexdrive.storage100.rw.fail] reason=byte_mismatch");
+        serial_println!("[sexdrive.storage100.read.match] lba={} bytes={} ok=0", lba, size);
+        return BLOCK_ERR_NO_DEVICE;
+    }
+    serial_println!("[sexdrive.storage100.read.match] lba={} bytes={} ok=1", lba, size);
+    serial_println!("[sexdrive.storage100.rw.done] ok=1");
+    0
+}
+
+fn virtio_flush() -> u64 {
+    match virtio_blk::flush() {
+        Ok(()) => { serial_println!("[sexdrive.virtio.flush.ok]"); 0 }
+        Err(failure) => { serial_println!("[sexdrive.virtio.flush.err] {:?}", failure); BLOCK_ERR_NO_DEVICE }
     }
 }
 
@@ -3701,180 +3803,6 @@ fn nvme_probe_bar() {
     // Default: OFF.  Must NOT run under SEXOS_STORAGE_100_PROOF or DiskFS profile
     // because it writes io_sq_tail=1 (local tracking) which overwrites the
     // storage proof tail (~10) and corrupts the IO SQ doorbell.
-    if STORAGE_100_IO_READ_PROBE_ENABLED && unsafe { NVME_IO_STATE.ready } {
-    // One real IO READ proof (no BLOCK API wiring in this mission).
-    let io_q_entries: u32 = io_qdepth();
-    let mut io_sq_tail: u32 = 0;
-    let mut io_cq_head: u32 = 0;
-    let mut io_cq_phase: u32 = 1;
-
-    let data_phys = reserve_dma_phys(PAGE_SIZE);
-    if data_phys == 0 || data_phys == u64::MAX || (data_phys % PAGE_SIZE) != 0 {
-        serial_println!(
-            "[sexdrive.nvme.io.read.err] reason=data_alloc_invalid phys={:#x}",
-            data_phys
-        );
-        return;
-    }
-    let data_va = own_dma_virtual(data_phys, PAGE_SIZE);
-    if data_va == 0 || data_va == u64::MAX {
-        serial_println!(
-            "[sexdrive.nvme.io.read.err] reason=data_map_failed va={:#x}",
-            data_va
-        );
-        return;
-    }
-    unsafe {
-        for i in 0..(PAGE_SIZE / 8) as usize {
-            core::ptr::write_volatile((data_va as *mut u64).add(i), 0);
-        }
-    }
-    serial_println!(
-        "[sexdrive.nvme.io.read.begin] data_phys={:#x} data_va={:#x} qid={} depth={} sq_tail={} cq_head={} cq_phase={}",
-        data_phys,
-        data_va,
-        1u64,
-        io_q_entries as u64,
-        io_sq_tail as u64,
-        io_cq_head as u64,
-        io_cq_phase as u64
-    );
-
-    // NVMe READ opcode=0x02, NSID=1, SLBA=0, NLB=0 (one logical block, zero-based count).
-    let read_cid: u16 = 0x0045;
-    let io_sqe_ptr = (io_sq_va as *mut u8).wrapping_add((io_sq_tail as usize) * 64) as *mut u32;
-    unsafe {
-        for i in 0..16usize {
-            core::ptr::write_volatile(io_sqe_ptr.add(i), 0);
-        }
-        core::ptr::write_volatile(io_sqe_ptr.add(0), 0x02u32 | ((read_cid as u32) << 16)); // OPC + CID
-        core::ptr::write_volatile(io_sqe_ptr.add(1), 1u32); // NSID=1
-        core::ptr::write_volatile(io_sqe_ptr.add(6), (data_phys & 0xFFFF_FFFF) as u32); // PRP1 low
-        core::ptr::write_volatile(io_sqe_ptr.add(7), (data_phys >> 32) as u32); // PRP1 high
-        core::ptr::write_volatile(io_sqe_ptr.add(10), 0u32); // SLBA low
-        core::ptr::write_volatile(io_sqe_ptr.add(11), 0u32); // SLBA high
-        core::ptr::write_volatile(io_sqe_ptr.add(12), 0u32); // NLB=0 => one LBA
-    }
-    serial_println!(
-        "[sexdrive.nvme.io.read.submit] cid={} opc={:#x} nsid={} slba={} nlb={} prp1={:#x}",
-        read_cid as u64,
-        0x02u64,
-        1u64,
-        0u64,
-        0u64,
-        data_phys
-    );
-
-    compiler_fence(Ordering::SeqCst);
-    io_sq_tail = (io_sq_tail + 1) % io_q_entries;
-    unsafe {
-        core::ptr::write_volatile((map_va + sq1tdbl) as *mut u32, io_sq_tail);
-    }
-    serial_println!(
-        "[sexdrive.nvme.io.read.doorbell] sq1tdbl={:#x} new_tail={} dstrd={}",
-        sq1tdbl,
-        io_sq_tail as u64,
-        cap_dstrd as u64
-    );
-
-    let mut read_done = false;
-    let mut rd_dw0 = 0u32;
-    let mut rd_dw1 = 0u32;
-    let mut rd_dw2 = 0u32;
-    let mut rd_dw3 = 0u32;
-    // The device only moves when something lets it: count no polls as time.
-    let admin_start = sex_pdx::get_ticks();
-    let mut poll = 0u64;
-    while admin_patience(poll, admin_start) {
-        poll += 1;
-        let cqe_ptr = (io_cq_va as *const u8).wrapping_add((io_cq_head as usize) * 16) as *const u32;
-        let dw0 = unsafe { core::ptr::read_volatile(cqe_ptr.add(0)) };
-        let dw1 = unsafe { core::ptr::read_volatile(cqe_ptr.add(1)) };
-        let dw2 = unsafe { core::ptr::read_volatile(cqe_ptr.add(2)) };
-        let dw3 = unsafe { core::ptr::read_volatile(cqe_ptr.add(3)) };
-        let cid_now = dw3 & 0xFFFF;
-        let phase_now = (dw3 >> 16) & 0x1;
-        if cid_now == read_cid as u32 && phase_now == io_cq_phase {
-            read_done = true;
-            rd_dw0 = dw0;
-            rd_dw1 = dw1;
-            rd_dw2 = dw2;
-            rd_dw3 = dw3;
-            serial_println!(
-                "[sexdrive.nvme.io.read.cqe] cid={} phase={} dw0={:#x} dw1={:#x} dw2={:#x} dw3={:#x}",
-                cid_now as u64,
-                phase_now as u64,
-                dw0 as u64,
-                dw1 as u64,
-                dw2 as u64,
-                dw3 as u64
-            );
-            break;
-        }
-    }
-    if !read_done {
-        stop_uncertain_io();
-        serial_println!(
-            "[sexdrive.nvme.io.read.err] reason=cqe_timeout cid={} head={} phase={}",
-            read_cid as u64,
-            io_cq_head as u64,
-            io_cq_phase as u64
-        );
-        return;
-    }
-
-    let rd_sf = (rd_dw3 >> 17) & 0x7FFF;
-    let rd_sc = rd_sf & 0xFF;
-    let rd_sct = (rd_sf >> 8) & 0x7;
-    let rd_sqhd = rd_dw2 & 0xFFFF;
-    let rd_sqid = (rd_dw2 >> 16) & 0xFFFF;
-
-    io_cq_head = (io_cq_head + 1) % io_q_entries;
-    if io_cq_head == 0 { io_cq_phase ^= 1; }
-    unsafe {
-        core::ptr::write_volatile((map_va + cq1hdbl) as *mut u32, io_cq_head);
-    }
-
-    if rd_sc != 0 || rd_sct != 0 {
-        unsafe { NVME_IO_STATE.ready = false; }
-        serial_println!(
-            "[sexdrive.nvme.io.read.err] reason=status_fail cid={} sc={} sct={} sqhd={} sqid={} dw3={:#x}",
-            read_cid as u64,
-            rd_sc as u64,
-            rd_sct as u64,
-            rd_sqhd as u64,
-            rd_sqid as u64,
-            rd_dw3 as u64
-        );
-        return;
-    }
-
-    let d0 = unsafe { core::ptr::read_volatile(data_va as *const u64) };
-    let d1 = unsafe { core::ptr::read_volatile((data_va + 8) as *const u64) };
-    let d2 = unsafe { core::ptr::read_volatile((data_va + 16) as *const u64) };
-    let d3 = unsafe { core::ptr::read_volatile((data_va + 24) as *const u64) };
-    serial_println!(
-        "[sexdrive.nvme.io.read.ok] cid={} sc={} sct={} sqhd={} sqid={} cqh={} cqp={} d0={:#x} d1={:#x} d2={:#x} d3={:#x}",
-        read_cid as u64,
-        rd_sc as u64,
-        rd_sct as u64,
-        rd_sqhd as u64,
-        rd_sqid as u64,
-        io_cq_head as u64,
-        io_cq_phase as u64,
-        d0,
-        d1,
-        d2,
-        d3
-    );
-    unsafe {
-        NVME_IO_STATE.sq_tail = io_sq_tail;
-        NVME_IO_STATE.cq_head = io_cq_head;
-        NVME_IO_STATE.cq_phase = io_cq_phase;
-    } // end unsafe + if STORAGE_100_IO_READ_PROBE_ENABLED
-    } else {
-        serial_println!("[sexdrive.storage100.io_read_probe.skip] reason=not_requested");
-    }
 }
 
 fn xhci_probe_mmio() {
@@ -3928,8 +3856,9 @@ static NVME_RTD3E_US: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomic
 fn block_shutdown() -> u64 {
     let status = nvme_flush();
     DISK_POWERED_DOWN.store(true, Ordering::Release);
-    if serving_ahci() || !unsafe { NVME_IO_STATE.ready } {
-        sex_pdx::serial_record!("[sexdrive.shutdown] flush={} notify=0 reason={}", status, if serving_ahci() { "ahci" } else { "no_nvme" });
+    if serving_ahci() || serving_virtio() || !unsafe { NVME_IO_STATE.ready } {
+        let reason = if serving_ahci() { "ahci" } else if serving_virtio() { "virtio" } else { "no_nvme" };
+        sex_pdx::serial_record!("[sexdrive.shutdown] flush={} notify=0 reason={}", status, reason);
         return status;
     }
     let map_va = unsafe { NVME_IO_STATE.map_va };
@@ -3950,7 +3879,7 @@ fn block_shutdown() -> u64 {
 /// runs out while asleep loses nothing. The idle SSD then sinks into its deepest
 /// APST state with the link in L1.2; waking needs nothing from the drive.
 fn device_sleep(asleep: bool) {
-    let flush = if asleep && !powered_down() && (serving_ahci() || unsafe { NVME_IO_STATE.ready }) { nvme_flush() } else { 0 };
+    let flush = if asleep && !powered_down() && (serving_ahci() || serving_virtio() || unsafe { NVME_IO_STATE.ready }) { nvme_flush() } else { 0 };
     sex_pdx::serial_record!("[sexdrive.sleep] asleep={} flush={:#x}", asleep as u8, flush);
 }
 
@@ -4085,6 +4014,7 @@ fn service_next_request(next: &mut Option<sex_pdx::PdxMessage>){
             let status=nvme_flush();
             if status!=0{
                 if serving_ahci(){sex_pdx::serial_record!("[sexdrive.sync.result] status={} actual_ahci_flush=1",status);}
+                else if serving_virtio(){sex_pdx::serial_record!("[sexdrive.sync.result] status={} actual_virtio_flush=1",status);}
                 else{sex_pdx::serial_record!("[sexdrive.sync.result] status={} actual_nvme_flush=1",status);}
             }
             status
@@ -4162,11 +4092,12 @@ pub extern "C" fn _start() -> ! {
         // NVMe is preferred: AHCI is only probed (and its ports only touched)
         // when no NVMe controller came up. A machine with both serves NVMe.
         if !unsafe { NVME_IO_STATE.ready } && ahci_probe() { storage_selftests(); }
+        if !unsafe { NVME_IO_STATE.ready } && !ahci::ready() && virtio_blk_probe() { storage_selftests(); }
         reserve_spare_bounce();
     }
     else { serial_println!("[sexdrive.dma.region.err] ready=0"); }
     // Boot timing (#309, scripts/boot_time_gate.py): disk up and self-tested.
-    sex_pdx::serial_record!("[sexdrive.boot.storage] nvme={} ahci={}", unsafe { NVME_IO_STATE.ready } as u8, ahci::ready() as u8);
+    sex_pdx::serial_record!("[sexdrive.boot.storage] nvme={} ahci={} virtio={}", unsafe { NVME_IO_STATE.ready } as u8, ahci::ready() as u8, virtio_blk::ready() as u8);
     xhci_probe_mmio();
     // No spin "for the shell" here (#309): the bind below is a call, so it already
     // waits for the shell, and Files waits on this service.

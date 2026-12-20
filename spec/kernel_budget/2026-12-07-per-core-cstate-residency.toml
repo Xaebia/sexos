@@ -1,0 +1,2 @@
+change = 45
+reason = "Raised. Per-core Intel C-state residency sampling (MSR_CORE_C3/C6/C7_RESIDENCY 0x3FC/0x3FD/0x3FE on every core's idle exit plus 10s delta reporting alongside package C2..C10 MSRs) requires privileged ring-0 RDMSR on each core and cannot live in a ring-3 server."

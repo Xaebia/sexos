@@ -24,8 +24,16 @@ use crate::sm86::{Ctl, Instr, Op, OpR, PT, RZ};
 pub fn latency(op: &Op) -> u8 {
     match op {
         OpR::Fadd { .. } | OpR::Fmul { .. } | OpR::Ffma { .. } | OpR::Fmnmx { .. } => 4,
-        // HADD2.F32: ptxas leaves 6 cycles before the first use.
-        OpR::ImadWide { .. } | OpR::ImadWideCb { .. } | OpR::ImadHi { .. } | OpR::Hadd2F32 { .. } => 6,
+        // HADD2.F32 / F2FP.F16.F32: ptxas leaves 6 cycles before the first use.
+        OpR::ImadWide { .. }
+        | OpR::ImadWideCb { .. }
+        | OpR::ImadHi { .. }
+        | OpR::Hadd2F32 { .. }
+        | OpR::F2fpF16 { .. } => 6,
+        // HMMA / IMMA: fixed latency on sm_86 (ptxas sets no scoreboard and waits 24
+        // cycles before any use, an accumulator chain included). More than one
+        // instruction's stall (15): [`schedule`] stretches the instructions before it.
+        OpR::Hmma16816 { .. } | OpR::Imma16832 { .. } => 24,
         _ => 5,
     }
 }
@@ -75,18 +83,11 @@ fn uses(i: &Instr) -> Uses {
     if i.pred != PT {
         u.pred_reads.push(i.pred);
     }
-    match i.op {
-        OpR::Isetp { p, acc, .. } => {
-            if acc != PT {
-                u.pred_reads.push(acc);
-            }
-            if p != PT {
-                u.pred_writes.push(p);
-            }
+    i.op.preds(&mut |p, def| {
+        if p != PT {
+            if def { u.pred_writes.push(p) } else { u.pred_reads.push(p) }
         }
-        OpR::Fsetp { p, .. } if p != PT => u.pred_writes.push(p),
-        _ => {}
-    }
+    });
     u
 }
 
@@ -107,8 +108,58 @@ fn yield_for(stall: u8, op: &Op) -> bool {
     (1..=4).contains(&stall) || (is_control(op) && stall < 15)
 }
 
+/// Cycles a fixed-latency result needs beyond one stall field (15).
+fn long_latency(op: &Op) -> bool {
+    !op.variable_latency() && latency(op) > 15
+}
+
+/// Puts a NOP straight after a long fixed-latency op (HMMA/IMMA, 24 cycles) whose result
+/// the next instruction reads, so the two stalls between them can cover it. Branch and
+/// BSSY offsets are rewritten for the moved code.
+fn pad_long_latency(code: Vec<Instr>) -> Vec<Instr> {
+    let n = code.len();
+    let mut insert_after = vec![false; n];
+    for j in 0..n.saturating_sub(1) {
+        if long_latency(&code[j].op) {
+            let w = uses(&code[j]).writes;
+            let next = uses(&code[j + 1]);
+            if next.reads.iter().chain(next.writes.iter()).any(|r| w.contains(r)) {
+                insert_after[j] = true;
+            }
+        }
+    }
+    if !insert_after.iter().any(|&b| b) {
+        return code;
+    }
+    // New index of each old instruction.
+    let mut at = vec![0usize; n + 1];
+    let mut k = 0;
+    for j in 0..n {
+        at[j] = k;
+        k += 1 + insert_after[j] as usize;
+    }
+    at[n] = k;
+    let target = |j: usize, rel: i64| (j as i64 + 1 + rel / 16) as usize;
+    let mut out = Vec::with_capacity(k);
+    for (j, mut i) in code.into_iter().enumerate() {
+        match &mut i.op {
+            OpR::Bra { rel } | OpR::Bssy { rel, .. } => {
+                let t = target(j, *rel);
+                *rel = (at[t] as i64 - at[j] as i64 - 1) * 16;
+            }
+            _ => {}
+        }
+        out.push(i);
+        if insert_after[j] {
+            out.push(Instr::new(OpR::Nop));
+        }
+    }
+    out
+}
+
 /// Sets every instruction's control bits. Branch offsets must already be final.
-pub fn schedule(mut code: Vec<Instr>) -> Vec<Instr> {
+pub fn schedule(code: Vec<Instr>) -> Vec<Instr> {
+    let mut code = pad_long_latency(code);
     let n = code.len();
     let targets = labels(&code);
     // Absolute cycle at which each register / predicate may be read.
@@ -118,6 +169,9 @@ pub fn schedule(mut code: Vec<Instr>) -> Vec<Instr> {
     let mut pend_w = [0u8; 256];
     let mut pend_r = [0u8; 256];
     let (mut wr_next, mut rd_next) = (0usize, 0usize);
+    // Which instruction last wrote each register / predicate (for long-latency spreads).
+    let mut prod = [usize::MAX; 256];
+    let mut pprod = [usize::MAX; 8];
     let mut t = 0u32;
     for j in 0..n {
         let u = uses(&code[j]);
@@ -153,6 +207,34 @@ pub fn schedule(mut code: Vec<Instr>) -> Vec<Instr> {
             code[j - 1].ctl.stall = st;
             code[j - 1].ctl.yield_ = yield_for(st, &code[j - 1].op);
             t += st as u32;
+            // A wait longer than one stall field (HMMA/IMMA, 24 cycles): stretch the
+            // instructions before this one. Everything issued after a stretched one
+            // moves later, so its results' ready times move with it.
+            let mut excess = need.saturating_sub(t);
+            // Only instructions after the latest producer of what this one reads help.
+            let floor = u.reads.iter().chain(u.writes.iter()).map(|&r| prod[r as usize]).filter(|&p| p != usize::MAX).max().unwrap_or(0);
+            let mut m = j - 1;
+            while excess > 0 && m > floor {
+                m -= 1;
+                let add = (15 - code[m].ctl.stall as u32).min(excess);
+                if add == 0 {
+                    continue;
+                }
+                code[m].ctl.stall += add as u8;
+                code[m].ctl.yield_ = yield_for(code[m].ctl.stall, &code[m].op);
+                for r in 0..256 {
+                    if prod[r] != usize::MAX && prod[r] > m {
+                        ready[r] += add;
+                    }
+                }
+                for p in 0..8 {
+                    if pprod[p] != usize::MAX && pprod[p] > m {
+                        pready[p] += add;
+                    }
+                }
+                t += add;
+                excess = need.saturating_sub(t);
+            }
         }
         // Waiting on a scoreboard waits for everything counted on it.
         if wait != 0 {
@@ -182,8 +264,12 @@ pub fn schedule(mut code: Vec<Instr>) -> Vec<Instr> {
                 ready[r as usize] = t + lat;
             }
         }
+        for &r in &u.writes {
+            prod[r as usize] = j;
+        }
         for &p in &u.pred_writes {
             pready[p as usize] = t + PRED_LATENCY as u32;
+            pprod[p as usize] = j;
         }
         code[j].ctl = c;
     }
@@ -323,12 +409,19 @@ pub fn verify(code: &[Instr]) -> Result<(), String> {
 /// scoreboards [`schedule`] sets are what make the code correct).
 fn expected_latency<R: Copy>(op: &OpR<R>) -> u32 {
     match op {
-        OpR::Ldg { .. } => 300,
-        OpR::Lds { .. } | OpR::ShflBfly { .. } => 30,
+        OpR::Ldg { .. } | OpR::Atomg { .. } | OpR::AtomgCas { .. } => 300,
+        OpR::Ldl { .. } => 100,
+        OpR::Atoms { .. } | OpR::AtomsCas { .. } => 30,
+        OpR::Lds { .. } | OpR::ShflBfly { .. } | OpR::Shfl { .. } => 30,
+        OpR::Hmma16816 { .. } | OpR::Imma16832 { .. } => 24,
         o if o.variable_latency() => 20,
         OpR::Fadd { .. } | OpR::Fmul { .. } | OpR::Ffma { .. } | OpR::Fmnmx { .. } => 4,
-        // HADD2.F32: ptxas leaves 6 cycles before the first use.
-        OpR::ImadWide { .. } | OpR::ImadWideCb { .. } | OpR::ImadHi { .. } | OpR::Hadd2F32 { .. } => 6,
+        // HADD2.F32 / F2FP.F16.F32: ptxas leaves 6 cycles before the first use.
+        OpR::ImadWide { .. }
+        | OpR::ImadWideCb { .. }
+        | OpR::ImadHi { .. }
+        | OpR::Hadd2F32 { .. }
+        | OpR::F2fpF16 { .. } => 6,
         _ => 5,
     }
 }
@@ -350,6 +443,10 @@ fn memory<R>(op: &OpR<R>) -> Option<(u8, bool)> {
         OpR::Stg { .. } => Some((0, true)),
         OpR::Lds { .. } => Some((1, false)),
         OpR::Sts { .. } => Some((1, true)),
+        OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Red { .. } => Some((0, true)),
+        OpR::Atoms { .. } | OpR::AtomsCas { .. } => Some((1, true)),
+        OpR::Ldl { .. } => Some((2, false)),
+        OpR::Stl { .. } => Some((2, true)),
         _ => None,
     }
 }

@@ -12,45 +12,21 @@ use core::fmt;
 // IEEE 802.3 CRC-32 (Reflected polynomial 0xEDB88320)
 // -----------------------------------------------------------------------------
 
-const fn crc32_table() -> [u32; 256] {
-    let mut t = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 {
-                0xEDB8_8320 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
-            k += 1;
-        }
-        t[i] = c;
-        i += 1;
-    }
-    t
-}
-
-static CRC32_TABLE: [u32; 256] = crc32_table();
-
 /// Incremental IEEE CRC-32 calculation.
-#[derive(Clone, Copy, Debug)]
-pub struct Crc32(u32);
+#[derive(Clone, Debug)]
+pub struct Crc32(crc32fast::Hasher);
 
 impl Crc32 {
-    pub const fn new() -> Self {
-        Self(0xFFFF_FFFF)
+    pub fn new() -> Self {
+        Self(crc32fast::Hasher::new())
     }
 
     pub fn update(&mut self, data: &[u8]) {
-        for &b in data {
-            self.0 = CRC32_TABLE[((self.0 ^ (b as u32)) & 0xFF) as usize] ^ (self.0 >> 8);
-        }
+        self.0.update(data);
     }
 
     pub fn finish(self) -> u32 {
-        !self.0
+        self.0.finalize()
     }
 }
 

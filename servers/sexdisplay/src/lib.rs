@@ -19,6 +19,7 @@ pub mod simd_blit;
 pub mod spring;
 pub mod subpixel_text;
 pub mod vrr_pacer;
+pub mod vk_swapchain;
 pub mod wallpaper_accent;
 pub mod wallpaper_cache;
 pub mod webgpu_surface_bridge;

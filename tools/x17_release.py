@@ -15,16 +15,24 @@
    release that skipped this would leave stale apps). Through the Tether app's bridge
    (`tether-bridge call fs_write`) when it is connected, else Spindle's push-file (16 MiB
    at most per file).
+
+--decline (the x17 update loop's failing half, megawave 6 round 0): after the image is in
+the standby slot, `update decline` turns it down before its first start; then `restart`,
+and the x17 must come back by itself on the system it ran before, data disk readable
+(`[files.update.healthy] ... trial=Failed ... unchanged=1`). Implies --no-programs.
 """
-import argparse, functools, http.server, json, os, re, shutil, subprocess, sys, tarfile, tempfile, threading, time
+import argparse, atexit, functools, hashlib, http.server, json, os, re, shutil, subprocess, sys, tarfile, tempfile, threading, time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+# SEXOS_ROOT: the x17 helper runs a copy of this file kept outside the checkout.
+ROOT = Path(os.environ.get('SEXOS_ROOT') or Path(__file__).resolve().parents[1])
 WORK = Path.home() / 'Projects/Sex/sexwork'
 TETHER = WORK / 'tether'
 BRIDGE = WORK / 'bridge/tether-bridge'
 KEY = Path.home() / 'sexos-release-key/release.key'
 PUSHFILE_MAX = 16 * 1024 * 1024
+# Delta install: sha256 and size of every program last written to the x17's /bin.
+BIN_CACHE = WORK / 'x17-auto/bin-cache.json'
 
 
 def sh(*cmd, **kw):
@@ -76,6 +84,52 @@ def bridge(method, params, timeout=900):
         return {'ok': False, 'error': r.stdout + r.stderr}
 
 
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def load_bin_cache():
+    try:
+        return json.loads(BIN_CACHE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_bin_cache(cache):
+    try:
+        tmp = BIN_CACHE.with_suffix('.tmp')
+        tmp.write_text(json.dumps(cache, indent=0, sort_keys=True))
+        tmp.replace(BIN_CACHE)
+    except OSError as e:
+        print(f'[release] bin cache not saved: {e}', flush=True)
+
+
+def x17_bin_sizes():
+    """Sizes of the files in the x17's /bin (one fs_list over the bridge), or None."""
+    r = bridge('fs_list', {'path': '/bin'}, timeout=120)
+    res = r.get('result')
+    if isinstance(res, dict):
+        res = res.get('entries')
+    if r.get('ok') is not True or not isinstance(res, list):
+        return None
+    return {e.get('name'): e.get('size') for e in res if isinstance(e, dict) and not e.get('dir')}
+
+
+def sweep_old_work_dirs(max_age_s=2 * 3600):
+    """Remove x17-release-* temp folders left by runs that were killed (atexit never ran)."""
+    for old in Path(tempfile.gettempdir()).glob('x17-release-*'):
+        try:
+            if old.is_dir() and time.time() - old.stat().st_mtime > max_age_s:
+                shutil.rmtree(old, ignore_errors=True)
+                print(f'[release] removed old work dir {old}', flush=True)
+        except OSError:
+            pass
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--run', required=True, help='GitHub Actions run id with a sexos-image artifact')
@@ -83,13 +137,21 @@ def main():
     p.add_argument('--host', default='192.168.1.177', help="this Mac's address as the x17 sees it")
     p.add_argument('--port', type=int, default=8792)
     p.add_argument('--skip-update', action='store_true', help='only push the programs')
+    p.add_argument('--decline', action='store_true',
+                   help='stage the update, turn it down, restart: the x17 must come back on the previous system')
+    p.add_argument('--full-programs', action='store_true',
+                   help='write every program even if the x17 already has the same bytes')
     p.add_argument('--no-programs', action='store_true',
                    help="test images: leave the x17's /bin alone (only the boot slot changes)")
     p.add_argument('--nvidia', action='store_true',
                    help='afterwards put the GSP pack on the ESP (firmware nvidia), start the "SexOS with NVIDIA GPU" entry once and print its receipt')
     a = p.parse_args()
 
+    sweep_old_work_dirs()
     work = Path(tempfile.mkdtemp(prefix='x17-release-'))
+    # Every exit path (a failed download, tar, signing or install too) removes the
+    # ~840 MB artifact and its unpacked copy: the Mac must keep its free space.
+    atexit.register(shutil.rmtree, work, True)
     print(f'[release] work dir {work}', flush=True)
     sh('gh', 'run', 'download', a.run, '-R', 'Xaebia/sexos', '-n', 'sexos-image', '-D', str(work))
     members = ['iso_root/boot.img', 'iso_root/programs'] + (['iso_root/firmware/NVGSP.PAK'] if a.nvidia else [])
@@ -119,6 +181,10 @@ def main():
         if not m or 'is in system slot' not in m[0]:
             sys.exit(f'[release] update failed: {m[0] if m else "no answer in 30 minutes"}')
         print(f'[release] {m[0]}', flush=True)
+        if a.decline:
+            decline_and_come_back(a)
+            finish(a, server, work)
+            return
         since = len(log_text())
         tether('send', 'restart')
         print('[release] restarting; waiting for the x17 to come back on the tether', flush=True)
@@ -129,16 +195,27 @@ def main():
             sys.exit('[release] version did not come up healthy within 15 minutes; the next start falls back by itself')
         print(f'[release] version {a.version} is running and accepted', flush=True)
 
-    if a.no_programs:
+    if a.no_programs or a.decline:
         print('[release] done: boot slot only (--no-programs)', flush=True)
         finish(a, server, work)
         return
     programs = sorted((work / 'iso_root/programs').iterdir())
     use_bridge = BRIDGE.exists() and bridge('status', {}).get('result', {}).get('connected')
-    print(f'[release] writing {len(programs)} programs to /bin via {"the Tether bridge" if use_bridge else "Spindle push-file"}', flush=True)
-    failed = []
+    # Skip a program whose bytes match what this Mac last wrote there AND whose size on the
+    # x17 still matches (anything else, or no listing, writes it again). --full-programs
+    # writes everything.
+    cache = {} if a.full_programs else load_bin_cache()
+    sizes = x17_bin_sizes() if use_bridge and cache else None
+    print(f'[release] writing {len(programs)} programs to /bin via {"the Tether bridge" if use_bridge else "Spindle push-file"}'
+          + (' (unchanged ones skipped)' if sizes is not None else ''), flush=True)
+    failed, skipped = [], 0
     for prog in programs:
         if not prog.is_file():
+            continue
+        digest, size = sha256(prog), prog.stat().st_size
+        known = cache.get(prog.name) or {}
+        if sizes is not None and known.get('sha256') == digest and sizes.get(prog.name) == size == known.get('size'):
+            skipped += 1
             continue
         if use_bridge:
             r = bridge('fs_write', {'path': f'/bin/{prog.name}', 'local_path': str(prog)})
@@ -149,13 +226,41 @@ def main():
         else:
             ok, r = False, 'too large for push-file; open the Tether app and run again with --skip-update'
         print(f'[release]   {prog.name}: {"ok" if ok else "FAILED " + str(r)[:200]}', flush=True)
-        if not ok:
+        if ok:
+            cache[prog.name] = {'sha256': digest, 'size': size}
+        else:
+            cache.pop(prog.name, None)
             failed.append(prog.name)
+    save_bin_cache(cache)
+    if skipped:
+        print(f'[release] {skipped} programs unchanged on the x17, not sent again', flush=True)
     if failed:
         shutil.rmtree(work, ignore_errors=True)
         sys.exit(f'[release] programs not written: {", ".join(failed)}')
     print('[release] done: system and every app are from one build', flush=True)
     finish(a, server, work)
+
+
+def decline_and_come_back(a):
+    since = len(log_text())
+    tether('send', 'update decline')
+    m = wait_log(r'\[files\.update\.declined\][^\n]*|Not declined[^\n]*', since, 120)
+    if not m or 'ok=1' not in m[0]:
+        sys.exit(f'[release] decline: {m[0] if m else "no answer to update decline"}')
+    print(f'[release] {m[0]}', flush=True)
+    before = session_name()
+    tether('send', 'restart')
+    print('[release] declined; restarting, the x17 must come back on the previous system', flush=True)
+    end = time.time() + 900
+    while time.time() < end and session_name() == before:
+        time.sleep(2)
+    if session_name() == before:
+        sys.exit('[release] decline: the x17 did not come back on the tether within 15 minutes')
+    bad = rf'\[files\.update\.unreadable\][^\n]*|\[files\.update\.\w+\] slot=\w trial=\w+ version={a.version} [^\n]*'
+    m = wait_log(rf'\[files\.update\.healthy\] slot=\w trial=Failed version=\d+ unchanged=1[^\n]*|{bad}', 0, max(60, end - time.time()))
+    if not m or 'trial=Failed' not in m[0] or f'version={a.version} ' in m[0]:
+        sys.exit(f'[release] decline: {m[0] if m else "no health line within 15 minutes"}')
+    print(f'[release] back on the previous system, data disk readable: {m[0]}', flush=True)
 
 
 def finish(a, server, work):

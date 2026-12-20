@@ -18,7 +18,7 @@ pub struct Face {
 
 impl Face {
     pub fn new(w: usize, h: usize) -> Face {
-        let font = Font::new(sex_font::GEIST_MONO).unwrap_or_else(|| sex_pdx::task_finish(4));
+        let font = sex_font::resolve_font(true, sex_font::Weight::Regular, false).unwrap_or_else(|| sex_pdx::task_finish(4));
         Face { w, h, font, cache: vec![0; 95 * w * h], ready: [false; 95], acc: vec![0; scratch_len(w, h)], scratch: vec![0; w * h] }
     }
     /// The glyph's coverage, `w * h` bytes, or None for a blank or missing one.

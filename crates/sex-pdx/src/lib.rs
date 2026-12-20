@@ -42,6 +42,9 @@ pub mod spindle_view;
 pub mod spindle_status;
 pub mod history_recovery;
 pub mod program_image;
+pub mod program_pool;
+pub mod program_rows;
+const _: () = assert!(program_pool::SYS == app_lifecycle::SYS_INFO);
 pub mod wav;
 pub use memory_region::MemoryRegionInfo;
 
@@ -1356,6 +1359,7 @@ pub mod config;
 pub mod clock_zone;
 pub mod screen_state;
 pub mod app_scroll;
+pub mod app_visibility;
 pub mod bitmap_batch;
 pub mod search;
 pub mod speech_voice;

@@ -10,6 +10,10 @@ pub const VENDOR: u16 = 0x1af4;
 /// Modern (virtio 1.0+) PCI product ids: 0x1040 + device type.
 pub const NET: u16 = 0x1041;
 pub const BLOCK: u16 = 0x1042;
+/// Transitional (virtio 0.95/1.0) PCI product ids that also expose modern PCI
+/// capabilities on KVM/QEMU hosts (e.g. InterServer KVM default VirtIO devices).
+pub const NET_TRANSITIONAL: u16 = 0x1000;
+pub const BLOCK_TRANSITIONAL: u16 = 0x1001;
 pub const INPUT: u16 = 0x1052;
 pub const SOUND: u16 = 0x1059;
 pub const GPU: u16 = 0x1050;
@@ -18,6 +22,8 @@ pub const GPU: u16 = 0x1050;
 pub const SLOT_SOUND: u64 = 20;
 /// virtio-gpu lease in the Display service (workstream L, slice L2).
 pub const SLOT_GPU: u64 = 25;
+/// virtio-blk lease in the Drive service (modern 0x1042 or transitional 0x1001).
+pub const SLOT_BLOCK: u64 = 26;
 /// The DMA pool BOOT gives a virtio driver at `SLOT_DMA_REGION`.
 pub const DMA_REGION_ID: u32 = 0x4200;
 pub const DMA_BYTES: u64 = 256 * 1024;

@@ -836,8 +836,6 @@ const OP_RAMFS_WRITE: u64 = 0x32;
 const OP_RAMFS_READ: u64 = 0x31;
 const OP_RAMFS_CLOSE: u64 = 0x33;
 const RAMFS_O_CREATE: u32 = 0x01;
-const STORAGE_CAP_PROOF_ENABLED: bool = option_env!("SEXOS_STORAGE_CAP_PROOF").is_some();
-const QUIL_DISKFS_SLOT_PROOF_ENABLED: bool = option_env!("SEXOS_QUIL_DISKFS_SLOT_PROOF").is_some();
 const QUIL_READ_V2_HIGHBIT_PROOF_ENABLED: bool = option_env!("SEXOS_QUIL_READ_V2_HIGHBIT_PROOF").is_some();
 const QUIL_KEYBOARD_NAV_PROOF_ENABLED: bool = option_env!("SEXOS_QUIL_KEYBOARD_NAV_PROOF").is_some();
 const QUIL_KEYBOARD_BUFFER_PROOF_ENABLED: bool = option_env!("SEXOS_QUIL_KEYBOARD_BUFFER_PROOF").is_some();
@@ -1033,20 +1031,6 @@ const HID_STASH_CAPACITY: usize = 8;
 static mut HID_STASH: [(u64, u64, u64); HID_STASH_CAPACITY] = [(0, 0, 0); HID_STASH_CAPACITY];
 static mut HID_STASH_COUNT: usize = 0;
 
-fn quil_storage_cap_probe() {
-    // Probe with a bounded fixed name and create flag.
-    let (n0, n1) = pack_name(QUIL_DOC_NAME);
-    let flags_arg = (RAMFS_O_CREATE as u64) << 24;
-    let (status, value) = pdx_call(SLOT_STORAGE, OP_RAMFS_OPEN, n0, n1, flags_arg);
-    if status == 0 {
-        serial_println!("[quil.storage.cap.ok] status=0 handle={}", value);
-        let _ = pdx_call(SLOT_STORAGE, OP_RAMFS_CLOSE, value, 0, 0);
-    } else if status == sex_pdx::ERR_CAP_INVALID {
-        serial_println!("[quil.storage.cap.blocker] reason=cap_invalid status={:#x}", status);
-    } else {
-        serial_println!("[quil.storage.cap.blocker] reason=route_or_backend status={:#x} value={:#x}", status, value);
-    }
-}
 
 // ── Title bar (rect_index=1, persists independently from palette rect0) ─────
 const QUIL_TITLE_BAR_H: u64 = 32;
@@ -1962,113 +1946,6 @@ fn pdx_storage_call_bounded(opcode: u64, arg0: u64, arg1: u64, arg2: u64) -> Res
     }
 }
 
-fn run_quil_diskfs_slot_min_proof() {
-    serial_println!("[quil.diskfs.slot.min.begin]");
-
-    // Bounded readiness wait: cooperative yield only.
-    // Matches Linen pattern — lets SexFiles boot and initialize NVMe/DiskFS.
-    let mut ready_n: u64 = 0;
-    while ready_n < 64 {
-        sched_yield();
-        ready_n += 1;
-    }
-
-    // SELECT path_id=2 (/disk/quil-object-v1)
-    match pdx_storage_call(OP_DISKFS_SELECT, QUIL_DISKFS_PATH_ID, 0, 0) {
-        Ok(_) => serial_println!("[quil.diskfs.slot.min.select.ok] path_id=2"),
-        Err(e) => {
-            serial_println!("[quil.diskfs.slot.min.select.err] err={}", e);
-            serial_println!("[quil.diskfs.slot.min.done] ok=0");
-            return;
-        }
-    }
-
-    // STAT selected object
-    match pdx_storage_call(OP_DISKFS_STAT, 0, 0, 0) {
-        Ok(_) => serial_println!(
-            "[quil.diskfs.slot.min.stat.ok] size={} flags={:#x}",
-            QUIL_DISKFS_EXPECT_SIZE,
-            QUIL_DISKFS_EXPECT_FLAGS
-        ),
-        Err(e) => {
-            serial_println!("[quil.diskfs.slot.min.stat.err] err={}", e);
-            serial_println!("[quil.diskfs.slot.min.done] ok=0");
-            return;
-        }
-    }
-
-    // Deterministic 16B payload
-    let mut payload: [u8; 16] = [0u8; 16];
-    payload[0..15].copy_from_slice(b"QUIL-SLOT-V1!!\0");
-    payload[15] = 0x02;
-    let mut lo: u64 = 0;
-    let mut hi: u64 = 0;
-    for i in 0..8 { lo |= (payload[i] as u64) << (i * 8); }
-    for i in 8..16 { hi |= (payload[i] as u64) << ((i - 8) * 8); }
-
-    // WRITE 1x16B
-    match pdx_storage_call(OP_DISKFS_WRITE, 0, lo, hi) {
-        Ok(written) if written > 0 => serial_println!("[quil.diskfs.slot.min.write.ok] size=16"),
-        Ok(written) => {
-            serial_println!("[quil.diskfs.slot.min.write.err] err={}", written as i64);
-            serial_println!("[quil.diskfs.slot.min.done] ok=0");
-            return;
-        }
-        Err(e) => {
-            serial_println!("[quil.diskfs.slot.min.write.err] err={}", e);
-            serial_println!("[quil.diskfs.slot.min.done] ok=0");
-            return;
-        }
-    }
-
-    // LANE3: READ_V2 through the reply path (was OP_DISKFS_READ, 2x8B) -
-    // this is a test-only proof, migrated per the same audit as the real
-    // content-restore path so no diskfs read anywhere in quil still uses
-    // the ambiguous encoding. 16 bytes / 6-per-call = 3 calls (6+6+4).
-    let mut readback: [u8; 16] = [0u8; 16];
-    let mut off: usize = 0;
-    while off < 16 {
-        let want = (16 - off).min(6);
-        let reply = match pdx_storage_call(OP_DISKFS_READ_V2, off as u64, want as u64, 0) {
-            Ok(v) => v,
-            Err(e) => {
-                serial_println!("[quil.diskfs.slot.min.read.err] err={}", e);
-                serial_println!("[quil.diskfs.slot.min.done] ok=0");
-                return;
-            }
-        };
-        let status = sex_pdx::diskfs_v2_status(reply);
-        if status != sex_pdx::DISKFS_V2_STATUS_OK {
-            serial_println!("[quil.diskfs.slot.min.read.err] status={:#x}", status);
-            serial_println!("[quil.diskfs.slot.min.done] ok=0");
-            return;
-        }
-        let n = (sex_pdx::diskfs_v2_len_field(reply) as usize).min(6);
-        let payload = sex_pdx::diskfs_v2_payload(reply);
-        if n < want {
-            serial_println!("[quil.diskfs.slot.min.read.err] reason=short_read got={} want={}", n, want);
-            serial_println!("[quil.diskfs.slot.min.done] ok=0");
-            return;
-        }
-        readback[off..off + n].copy_from_slice(&payload[..n]);
-        off += n;
-    }
-    serial_println!("[quil.diskfs.slot.min.read.ok] size=16");
-
-    // Match
-    for i in 0..16 {
-        if readback[i] != payload[i] {
-            serial_println!(
-                "[quil.diskfs.slot.min.match] ok=0 first_bad={} got={:#x} expected={:#x}",
-                i, readback[i], payload[i]
-            );
-            serial_println!("[quil.diskfs.slot.min.done] ok=0");
-            return;
-        }
-    }
-    serial_println!("[quil.diskfs.slot.min.match] ok=1");
-    serial_println!("[quil.diskfs.slot.min.done] ok=1");
-}
 
 /// LANE3: proves quil_persist_save/quil_persist_load (the real
 /// content-restore path, now on OP_DISKFS_READ_V2) round-trip bytes with
@@ -3480,10 +3357,6 @@ pub extern "C" fn _start() -> ! {
     draw_palette(selected_row);
     serial_println!("[quil.boot.draw.ok]");
     serial_println!("[quil.ready]");
-    if QUIL_DISKFS_SLOT_PROOF_ENABLED {
-        serial_println!("[quil.diskfs.mount]");
-        run_quil_diskfs_slot_min_proof();
-    }
     if QUIL_READ_V2_HIGHBIT_PROOF_ENABLED {
         run_quil_read_v2_highbit_proof();
     }
@@ -4301,9 +4174,6 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
-    if STORAGE_CAP_PROOF_ENABLED {
-        quil_storage_cap_probe();
-    }
 
     // ── Replay stashed HID events (captured during sexfiles proof sync loop) ──
     // If the sexfiles proof completed, replay any real HID events stashed

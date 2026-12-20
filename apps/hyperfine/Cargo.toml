@@ -1,0 +1,103 @@
+# hyperfine 2.0.0 from crates.io, vendored in vendor/hyperfine-2.0.0 (only `src`, licences, build script and
+# data); every SexOS change there is marked `SexOS:`. Dependencies are upstream's list.
+bin = [
+    { name = "hyperfine", path = "../../vendor/hyperfine-2.0.0/src/main.rs" },
+]
+
+[package]
+name = "hyperfine-app"
+version = "2.0.0"
+edition = "2018"
+license = "MIT OR Apache-2.0"
+description = "hyperfine 2.0.0 (vendor/hyperfine-2.0.0) as a SexOS program"
+build = "build.rs"
+
+[features]
+windows_process_extensions_main_thread_handle = []
+
+[dependencies.anyhow]
+version = "1.0"
+
+[dependencies.clap]
+version = "4"
+features = [
+    "suggestions",
+    "color",
+    "wrap_help",
+    "cargo",
+    "help",
+    "usage",
+    "error-context",
+    # SexOS: upstream gets `std` from its build script's clap (resolver 1); that script,
+    # which only writes shell completions, is not built here.
+    "std",
+]
+default-features = false
+
+[dependencies.colored]
+version = "3.1"
+
+[dependencies.csv]
+version = "1.4"
+
+[dependencies.humantime]
+version = "2"
+
+# SexOS: indicatif 0.18 draws through console 0.16, which builds on std's Hermit target
+# (vendor/console-0.16.6); upstream pins 0.17.4 (console 0.15).
+[dependencies.indicatif]
+version = "0.18"
+
+[dependencies.platform-info]
+version = "2.2"
+
+[dependencies.rand]
+version = "0.10"
+
+[dependencies.rust_decimal]
+version = "1.43"
+
+[dependencies.serde]
+version = "1.0"
+features = [
+    "derive",
+]
+
+[dependencies.serde_json]
+version = "1.0"
+
+[dependencies.shell-words]
+version = "1.1"
+
+[dependencies.terminal_size]
+version = "0.4"
+
+[dependencies.thiserror]
+version = "2.0"
+
+[dependencies.uom]
+version = "0.36.0"
+features = [
+    "std",
+    "si",
+    "f64",
+]
+default-features = false
+
+[target."cfg(all(target_os = \"linux\", target_pointer_width = \"64\", any(target_arch = \"aarch64\", target_arch = \"x86_64\", target_arch = \"riscv64\", target_arch = \"powerpc64\", target_arch = \"loongarch64\")))".dependencies.perf-event-open-sys]
+version = "6"
+
+[target."cfg(all(windows, not(windows_process_extensions_main_thread_handle)))".dependencies.once_cell]
+version = "1.21"
+
+[target."cfg(not(windows))".dependencies.libc]
+version = "0.2"
+
+[target."cfg(target_os=\"linux\")".dependencies.nix]
+version = "0.31"
+features = [
+    "zerocopy",
+]
+
+[target."cfg(target_os = \"hermit\")".dependencies.sex-std]
+path = "../../crates/sex-std"

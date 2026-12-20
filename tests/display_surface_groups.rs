@@ -25,6 +25,7 @@ pub const SLOT_BELL:u64=12;
 pub fn pdx_call(_:u64,_:u64,_:u64,_:u64,_:u64)->(u64,u64){unreachable!("display never posts")}
 #[path="../servers/sexdisplay/src/glyphs.rs"]mod glyphs;
 #[path="../crates/sex-pdx/src/pixel_region.rs"]pub mod pixel_region;
+#[path="../crates/sex-pdx/src/program_pool.rs"] #[allow(dead_code)] pub mod program_pool;
 #[path="../crates/sex-pdx/src/spindle_view.rs"]pub mod spindle_view;
 #[path="../crates/sex-pdx/src/app_catalog.rs"] #[allow(dead_code)] mod app_catalog;
 #[path="../servers/sexdisplay/src/surface_lifecycle.rs"] mod surface_lifecycle;
@@ -361,6 +362,20 @@ fn hover_bands_cover_window_edges_and_stand_for_their_bounds_only(){
  // Clipped at the SilkBar and the screen edge; a tiny window gives no empty bands.
  let mut c=damage::Bands::new();c.add_edges((990,0,40,40),10,4,1000,800,28);assert!(c.parts().iter().all(|r|r.y>=28&&r.right<=1000&&r.x<r.right&&r.y<r.bottom));
  let mut t=damage::Bands::new();t.add_edges((10,40,3,3),10,4,1000,800,28);assert_eq!(t.parts(),&[damage::Rect{x:10,y:40,right:13,bottom:43}]);
+}
+#[test]
+fn hover_bands_skip_duplicate_and_subsumed_rects(){
+ let mut b=damage::Bands::new();
+ b.add_edges((100,100,200,100),28,8,1280,800,28);let px_once=b.pixels();
+ b.add_edges((100,100,200,100),28,8,1280,800,28);
+ assert_eq!(b.parts().len(),4);assert_eq!(b.pixels(),px_once);
+ b.add((120,104,50,10),1280,800,28);assert_eq!(b.parts().len(),4);
+}
+#[test]
+fn hover_bands_join_collinear_neighbours_without_waste(){
+ let mut b=damage::Bands::new();
+ b.add((100,100,80,20),1280,800,28);b.add((180,100,60,20),1280,800,28);
+ assert_eq!(b.parts(),&[damage::Rect{x:100,y:100,right:240,bottom:120}]);assert_eq!(b.pixels(),140*20);
 }
 #[test]
 fn text_damage_matches_full_compositor_with_focus_clipping_overlay_and_hidden_parent(){unsafe{

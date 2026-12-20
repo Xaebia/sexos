@@ -21,10 +21,66 @@ extern "C" {
     fn runtime_entry(argc: i32, argv: *const *const c_char, env: *const *const c_char) -> !;
 }
 
-/// Where the program starts: its thread-local block first (std keeps its state there),
-/// then the words it was started with, then std.
+/// The stack pointer the program was entered with: the top page of the main task's
+/// stack (`main_stack`).
+#[export_name = "__sex_std_start_rsp"]
+static mut START_RSP: usize = 0;
+
+/// Where the program starts: notes the entry stack pointer, then `start`.
+/// Plain exported names, no `sym` operands: Cranelift (the compiler on SexOS) has none.
+#[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn _start() -> ! {
+    core::arch::naked_asm!("mov [rip + __sex_std_start_rsp], rsp", "jmp __sex_std_start");
+}
+
+/// The main task's stack as (lowest address, bytes): the top is the page above the
+/// entry stack pointer, the size the program's own PT_GNU_STACK request as the loader
+/// grants it (0 means 1 MiB, at most 256 MiB, whole pages; kernel app_resources.rs).
+/// Only the top pages exist at first; the rest appear on first touch. None before start.
+pub fn main_stack() -> Option<(usize, usize)> {
+    const STACK_DEFAULT: u64 = 1 << 20;
+    const STACK_MAX: u64 = 256 << 20;
+    const PT_GNU_STACK: u32 = 0x6474_e551;
+    let rsp = unsafe { core::ptr::addr_of!(START_RSP).read() };
+    if rsp == 0 { return None; }
+    let top = (rsp + 4095) & !4095;
+    extern "C" {
+        static __ehdr_start: u8;
+    }
+    let mut asked = 0u64;
+    unsafe {
+        let ehdr = core::ptr::addr_of!(__ehdr_start);
+        if core::slice::from_raw_parts(ehdr, 4) == b"\x7fELF" {
+            let phoff = (ehdr.add(32) as *const u64).read_unaligned() as usize;
+            let phentsize = (ehdr.add(54) as *const u16).read_unaligned() as usize;
+            let phnum = (ehdr.add(56) as *const u16).read_unaligned() as usize;
+            for i in 0..phnum.min(64) {
+                let ph = ehdr.add(phoff + i * phentsize);
+                if (ph as *const u32).read_unaligned() == PT_GNU_STACK {
+                    asked = (ph.add(40) as *const u64).read_unaligned();
+                }
+            }
+        }
+    }
+    let size = (if asked == 0 { STACK_DEFAULT } else { asked.min(STACK_MAX) }).div_ceil(4096) * 4096;
+    Some((top - size as usize, size as usize))
+}
+
+/// C's view of `main_stack` (sex-libc's `pthread_getattr_np` on the main task): 0, or
+/// -ENOSYS before start.
+#[no_mangle]
+pub unsafe extern "C" fn sys_sexos_main_stack(low: *mut usize, bytes: *mut usize) -> i32 {
+    match main_stack() {
+        Some((l, b)) => { unsafe { *low = l; *bytes = b; } 0 }
+        None => -(errno::ENOSYS),
+    }
+}
+
+/// The program proper: its thread-local block first (std keeps its state there), then
+/// the words it was started with, then std.
+#[export_name = "__sex_std_start"]
+unsafe extern "C" fn start() -> ! {
     if !sex_app::tls::init() { sex_pdx::task_finish(3); }
     let mut line = [0u8; w::ARGS_MAX];
     let n = files::args(&mut line);
@@ -57,6 +113,7 @@ pub unsafe extern "C" fn _start() -> ! {
     let mut env: Vec<*const c_char> = env_owned.iter().map(|s| s.as_ptr()).collect();
     env.push(core::ptr::null());
     let argc = owned.len() as i32;
+    if env_owned.iter().any(|e| e.as_bytes() == watch::ENABLE) { watch::start(); }
     // All live for the whole run: std keeps pointers into them.
     std::mem::forget(owned);
     std::mem::forget(env_owned);
@@ -216,6 +273,8 @@ pub unsafe extern "C" fn sys_clock_gettime(clock: abi::clockid_t, tp: *mut times
 pub(crate) fn sleep_ms(ms: u64) {
     static NEVER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     let end = sex_pdx::get_ticks().saturating_add(ms);
+    // Short sleeps are the steps of a loop that looks again (a pump, a retry): not a wait.
+    let _waiting = (ms >= 1000).then(|| watch::enter(watch::SLEEP, ms, 0));
     loop {
         let now = sex_pdx::get_ticks();
         if now >= end { return; }
@@ -293,6 +352,83 @@ fn rdrand(v: &mut u64) -> bool {
 
 // ---- threads and waiting -------------------------------------------------------------------
 
+/// What each thread is waiting for, and a watcher that says so on the serial line when
+/// a wait has lasted long (started only with `SEXOS_STD_WATCH=1` in the environment,
+/// which `sexbuild run` sets for build tools). A build whose tools all sleep leaves no
+/// other trace: this names the thread, the address it sleeps on, the value it expected
+/// there and the value now. A thread that is in no wait listed here and yet never runs
+/// is inside some other call to the system.
+pub(crate) mod watch {
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+    pub const ENABLE: &[u8] = b"SEXOS_STD_WATCH=1";
+    pub const FUTEX: u32 = 1;
+    pub const SLEEP: u32 = 2;
+    pub const JOIN: u32 = 3;
+    pub const CHILD: u32 = 4;
+    const SLOTS: usize = 96;
+    const LONG_MS: u64 = 120_000;
+    struct Slot { op: AtomicU32, expected: AtomicU32, at: AtomicU64, since: AtomicU64, waits: AtomicU64 }
+    static TABLE: [Slot; SLOTS] = [const { Slot { op: AtomicU32::new(0), expected: AtomicU32::new(0), at: AtomicU64::new(0), since: AtomicU64::new(0), waits: AtomicU64::new(0) } }; SLOTS];
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    static ON: AtomicU32 = AtomicU32::new(0);
+    std::thread_local! { static MINE: core::cell::Cell<u32> = const { core::cell::Cell::new(0) }; }
+
+    pub struct Waiting(Option<&'static Slot>);
+    impl Drop for Waiting {
+        fn drop(&mut self) { if let Some(slot) = self.0 { slot.op.store(0, Relaxed); slot.since.store(sex_pdx::get_ticks(), Relaxed); } }
+    }
+    /// The calling thread starts waiting (`op`) on `at`, expecting `expected` there.
+    pub fn enter(op: u32, at: u64, expected: u32) -> Waiting {
+        if ON.load(Relaxed) == 0 { return Waiting(None); }
+        // A thread that is ending has no thread-local block to ask any more.
+        let Ok(mine) = MINE.try_with(|m| { if m.get() == 0 { m.set(NEXT.fetch_add(1, Relaxed) + 1); } m.get() }) else { return Waiting(None) };
+        let slot = &TABLE[(mine as usize - 1) % SLOTS];
+        slot.at.store(at, Relaxed);
+        slot.expected.store(expected, Relaxed);
+        slot.since.store(sex_pdx::get_ticks(), Relaxed);
+        slot.waits.fetch_add(1, Relaxed);
+        slot.op.store(op, Relaxed);
+        Waiting(Some(slot))
+    }
+    pub fn start() {
+        if ON.swap(1, Relaxed) != 0 { return; }
+        // Not a std thread: it uses nothing of std's and never ends.
+        match sex_app::thread::spawn_with_stack(64 * 1024, run) {
+            Ok(handle) => core::mem::forget(handle),
+            Err(_) => ON.store(0, Relaxed),
+        }
+    }
+    fn run() {
+        static NEVER: AtomicU32 = AtomicU32::new(0);
+        let me = sex_pdx::app_lifecycle::catalog(sex_pdx::app_lifecycle::SELF_CATALOG_SLOT).map_or((0, 0), |i| (i.target_pd, i.task_id));
+        let mut said = 0u64;
+        loop {
+            sex_pdx::program_threads::wait_for(NEVER.as_ptr(), 0, 30_000);
+            let now = sex_pdx::get_ticks();
+            let known = (NEXT.load(Relaxed) as usize).min(SLOTS);
+            let long = |slot: &Slot| slot.op.load(Relaxed) != 0 && now.saturating_sub(slot.since.load(Relaxed)) >= LONG_MS;
+            // Said when every thread seen so far has waited long or been out of any
+            // wait long (asleep elsewhere, or busy), and then every five minutes.
+            let quiet = TABLE[..known].iter().all(|slot| now.saturating_sub(slot.since.load(Relaxed)) >= LONG_MS);
+            // A request to Files that has no answer for as long counts as a wait too.
+            let f = sex_app::files::flight();
+            let files_long = f.stage != 0 && now.saturating_sub(f.since) >= LONG_MS;
+            if !quiet || !(files_long || TABLE[..known].iter().any(long)) || now.saturating_sub(said) < 300_000 { continue; }
+            said = now;
+            for (n, slot) in TABLE[..known].iter().enumerate() {
+                let (op, at, since) = (slot.op.load(Relaxed), slot.at.load(Relaxed), slot.since.load(Relaxed));
+                // Read only while the wait stands: the word belongs to a lock that lives.
+                let value = if op == FUTEX && at != 0 { unsafe { core::ptr::read_volatile(at as *const u32) } } else { 0 };
+                sex_pdx::serial_record!("[std.watch] target={} task={} thread={} op={} at={:#x} expected={} now={} for_ms={} waits={}",
+                    me.0, me.1, n + 1, op, at, slot.expected.load(Relaxed), value, now.saturating_sub(since), slot.waits.load(Relaxed));
+            }
+            sex_pdx::serial_record!("[std.watch.files] target={} task={} stage={} kind={} seq={} for_ms={} turn_waiters={}",
+                me.0, me.1, f.stage, f.kind, f.seq, now.saturating_sub(f.since), f.turn_waiters);
+            sex_pdx::serial_record!("[std.watch.end] target={} task={} threads_seen={} started={}", me.0, me.1, NEXT.load(Relaxed), super::NEXT_TID.load(Relaxed));
+        }
+    }
+}
+
 /// Started threads by id; their stacks live until they are joined.
 static THREADS: Mutex<Vec<(Tid, sex_app::thread::JoinHandle)>> = Mutex::new(Vec::new());
 static NEXT_TID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
@@ -328,6 +464,7 @@ pub extern "C" fn sys_join(id: Tid) -> i32 {
         let mut all = THREADS.lock().unwrap_or_else(|e| e.into_inner());
         all.iter().position(|(t, _)| *t == id).map(|i| all.swap_remove(i).1)
     };
+    let _waiting = watch::enter(watch::JOIN, id as u64, 0);
     match handle { Some(h) => { h.join(); 0 } None => -errno::ESRCH }
 }
 
@@ -343,6 +480,7 @@ pub unsafe extern "C" fn sys_futex_wait(address: *mut u32, expected: u32, timeou
         if ms == 0 { return -errno::ETIMEDOUT; }
         ms
     };
+    let _waiting = watch::enter(watch::FUTEX, address as u64, expected);
     if !sex_pdx::program_threads::wait_for(address, expected, ms) { return -errno::EAGAIN; }
     if ms != 0 && sex_pdx::get_ticks().saturating_sub(start) >= ms && unsafe { core::ptr::read_volatile(address) } == expected {
         return -errno::ETIMEDOUT;
@@ -740,6 +878,15 @@ pub unsafe extern "C" fn sys_stat(name: *const c_char, out: *mut stat) -> i32 {
     let p = match unsafe { resolve(name) } { Ok(p) => p, Err(e) => return e };
     if p.is_empty() { fill_stat(&files::Stat { dir: true, ..Default::default() }, out); return 0; }
     match files::stat(&p) { Ok(st) => { fill_stat(&st, out); 0 } Err(e) => errno_of(e) }
+}
+/// (total, free) bytes of the disk holding `name` (sex-libc's `statvfs`).
+#[no_mangle]
+pub unsafe extern "C" fn sys_sexos_statfs(name: *const c_char, total: *mut u64, free: *mut u64) -> i32 {
+    let p = match unsafe { resolve(name) } { Ok(p) => p, Err(e) => return e };
+    match files::space(&p) {
+        Ok((t, f)) => { unsafe { *total = t; *free = f; } 0 }
+        Err(e) => errno_of(e),
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn sys_lstat(name: *const c_char, out: *mut stat) -> i32 { unsafe { sys_stat(name, out) } }

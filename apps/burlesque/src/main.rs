@@ -259,7 +259,7 @@ mod program {
 
     fn process_event(app: &mut App, burlesque: &mut Burlesque, e: sex_app::Event) -> bool {
         let is_resize = matches!(e, sex_app::Event::Resize { .. });
-        let weft_e = weft::sexos::event(e);
+        let Some(weft_e) = weft::sexos::event(e) else { return false };
         let responses = app.ui.handle(weft_e);
         let mut changed = is_resize;
 
@@ -384,6 +384,14 @@ mod program {
         if !args.is_empty() {
             if let Ok(arg_str) = core::str::from_utf8(args) {
                 let clean = arg_str.trim();
+                // x17 check (megawave 6 P10): every element kind through .pptx and back.
+                if clean == "--pptx-selftest" {
+                    match burlesque_core::pptx::roundtrip_selftest() {
+                        Ok(r) => sex_pdx::serial_record!("[burlesque.pptx.selftest] ok=1 slides={} text={} shapes={} lines={} tables={} pictures={} notes={} moved_px={} bytes={}",
+                            r.slides, r.text_boxes, r.shapes, r.lines, r.tables, r.pictures, r.notes, r.moved_px as u32, r.bytes),
+                        Err(e) => sex_pdx::serial_record!("[burlesque.pptx.selftest] ok=0 error={}", e),
+                    }
+                }
                 let path = clean.strip_prefix('@').unwrap_or(clean);
                 let mut file_buf = alloc::vec![0u8; 4 * 1024 * 1024];
                 if let Ok(n) = sex_app::files::read(&mut app.window, path.as_bytes(), &mut file_buf) {

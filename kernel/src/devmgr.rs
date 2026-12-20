@@ -250,8 +250,15 @@ fn virtio(dev: &crate::hal::pci::PciDevice, pd: &ProtectionDomain, slot: u64, fi
         sex_pdx::pci_command::NIC_BITS, "virtio", sex_pdx::virtio::DMA_REGION_ID);
     pd.grant_capability(slot, cap(dev, Some(view), Some(command), Some(layout), 0, (0, 0)));
     // One DMA pool per service: a second device shares the first one's.
-    // sexnet already holds its 256 KiB DMA pool from `boot_memory::init`.
-    if first && dev.device_id != sex_pdx::virtio::NET { crate::boot_memory::virtio_dma(pd.id); }
+    // sexnet and sexdrive already hold their DMA pools from `boot_memory::init`.
+    let has_own_dma = matches!(
+        dev.device_id,
+        sex_pdx::virtio::NET
+            | sex_pdx::virtio::NET_TRANSITIONAL
+            | sex_pdx::virtio::BLOCK
+            | sex_pdx::virtio::BLOCK_TRANSITIONAL
+    );
+    if first && !has_own_dma { crate::boot_memory::virtio_dma(pd.id); }
     serial_println!("[kernel.cap.virtio.grant] pd={} slot={} product={:#06x} bar={} common={:#x} notify={:#x} isr={:#x} device={:#x} multiplier={}",
         pd.id, slot, dev.device_id, bar, layout.common.offset, layout.notify.offset, layout.isr.offset, layout.device.offset, layout.notify_multiplier);
     true
@@ -285,8 +292,12 @@ fn class_lease(dev: &crate::hal::pci::PciDevice, kind: crate::device_lease::Kind
         serial_println!("[kernel.pci.hda.snoop] {:02x}:{:02x}.{} no_snoop=off", dev.bus, dev.dev, dev.func);
     }
     if kind == crate::device_lease::Kind::Thunderbolt {
-        let ready = crate::device_lease::force_power(dev);
-        serial_println!("[kernel.pci.tb.force_power] {:02x}:{:02x}.{} fw_ready={}", dev.bus, dev.dev, dev.func, ready >> 31);
+        if first {
+            let ready = crate::device_lease::force_power(dev);
+            serial_println!("[kernel.pci.tb.force_power] {:02x}:{:02x}.{} fw_ready={}", dev.bus, dev.dev, dev.func, ready >> 31);
+        } else {
+            serial_println!("[devmgr.nhi.secondary] skipped_force_power=1 {:02x}:{:02x}.{}", dev.bus, dev.dev, dev.func);
+        }
     }
     let command = crate::boot_memory::lease_command(pd, dev, slot, view, view.length >= kind.registers_end() && view.length <= kind.view_max(),
         kind.command_bits(), "class", kind.dma().0);

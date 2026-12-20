@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: MIT
+# Host checks for the SexOS side of the Mesa port.
+CC ?= cc
+OUT ?= /tmp/sexos-mesa-check
+CFLAGS = -std=c11 -D_ISOC11_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -O1 -g $(SANITIZE)
+check:
+	mkdir -p $(OUT)
+	python3 check_wire.py
+	$(CC) $(CFLAGS) winsys/test_ring.c -o $(OUT)/test_ring
+	$(OUT)/test_ring
+	$(CC) $(CFLAGS) winsys/test_mem.c winsys/sexos_nvk_mem.c -o $(OUT)/test_mem
+	$(OUT)/test_mem
+	$(CC) $(CFLAGS) winsys/test_sync.c winsys/sexos_nvk_sync.c -o $(OUT)/test_sync
+	$(OUT)/test_sync
+	$(CC) $(CFLAGS) winsys/test_ctx.c winsys/sexos_nvk_ctx.c winsys/sexos_nvk_sync.c winsys/sexos_nvk_mem.c -o $(OUT)/test_ctx
+	$(OUT)/test_ctx
+	$(CC) $(CFLAGS) -I../mesa-nvk winsys/test_pdx.c winsys/sexos_nvk_pdx.c ../mesa-nvk/device_info_v2.c -o $(OUT)/test_pdx
+	$(OUT)/test_pdx
+	$(CC) $(CFLAGS) winsys/test_cache.c winsys/sexos_nvk_cache.c -o $(OUT)/test_cache
+	$(OUT)/test_cache
+	$(CC) $(CFLAGS) winsys/test_swapchain.c winsys/sexos_nvk_swapchain.c -o $(OUT)/test_swapchain
+	$(OUT)/test_swapchain
+	$(CC) $(CFLAGS) winsys/test_wsi.c winsys/sexos_nvk_wsi.c winsys/sexos_nvk_swapchain.c -o $(OUT)/test_wsi
+	$(OUT)/test_wsi
+.PHONY: check
+
+# The NVKMD back end against Mesa's real headers and a model GPU service.
+#   make check-mesa MESA_SRC=<mesa-25.0.3 tree> MESA_GEN=<build dir with generated headers>
+MESA_INC = -Iwinsys -I$(MESA_SRC)/src -I$(MESA_SRC)/include -I$(MESA_SRC)/src/nouveau/vulkan \
+  -I$(MESA_SRC)/src/nouveau/headers -I$(MESA_SRC)/src/vulkan/runtime -I$(MESA_SRC)/src/vulkan/util \
+  -I$(MESA_SRC)/src/util -I$(MESA_GEN)/src/vulkan/runtime -I$(MESA_GEN)/src/vulkan/util \
+  -I$(MESA_GEN)/src -I$(MESA_GEN)/src/nouveau/vulkan -I$(MESA_GEN)/src/nouveau/headers
+MESA_DEF = -std=gnu11 -DHAVE_ENDIAN_H -D_GNU_SOURCE -DHAVE_SECURE_GETENV -DHAVE_STRUCT_TIMESPEC \
+  -DHAVE_PTHREAD -DHAVE_TIMESPEC_GET -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0
+MESA_UTIL = nouveau/vulkan/nvkmd/nvkmd.c util/vma.c util/os_time.c vulkan/runtime/vk_sync.c \
+  util/simple_mtx.c util/u_call_once.c c11/impl/threads_posix.c c11/impl/time.c util/rb_tree.c util/futex.c
+check-mesa:
+	mkdir -p $(OUT)
+	$(CC) $(MESA_DEF) -g -O1 -Wall -Werror -Wno-unused-parameter -Wno-unused-function $(SANITIZE) $(MESA_INC) \
+	  winsys/test_nvkmd.c winsys/nvkmd_sexos.c winsys/sexos_nvk_ctx.c winsys/sexos_nvk_sync.c winsys/sexos_nvk_mem.c \
+	  $(addprefix $(MESA_SRC)/src/,$(MESA_UTIL)) -o $(OUT)/test_nvkmd -lpthread
+	$(OUT)/test_nvkmd
+.PHONY: check-mesa
+
+# The scene check's expected pixels, on any host Vulkan driver (CI and port
+# containers use lavapipe: VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json).
+# Not part of `check`: it needs a Vulkan loader and takes about 10 s.
+check-scene-host:
+	mkdir -p $(OUT)
+	$(CC) -std=c11 -O1 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DSEXOS_NVK_SCENE_HOST \
+		winsys/sexos_nvk_scene_check.c -lvulkan -o $(OUT)/scene_host
+	$(OUT)/scene_host
+.PHONY: check-scene-host

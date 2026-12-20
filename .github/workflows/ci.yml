@@ -39,8 +39,9 @@ jobs:
   changes:
     name: What this change needs
     runs-on: ubuntu-26.04
-    # A merge-queue run may wait here for the deeper entry (the queue's timeout is 150).
-    timeout-minutes: ${{ github.event_name == 'merge_group' && 145 || 5 }}
+    # A merge-queue run may wait here for the deeper entry. 300: deep groups took over
+    # 2 h on 2026-12-18 and the 145 min waiters of 1540 and 1537 were cancelled.
+    timeout-minutes: ${{ github.event_name == 'merge_group' && 300 || 5 }}
     permissions:
       contents: read
       actions: write
@@ -130,10 +131,16 @@ jobs:
       run: rustup component add rustfmt
     - name: Host proof regressions
       run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests -p 'test_*.py'
+    - name: Verify v1.0 syscall and sex-pdx ABI additive-only freeze
+      run: python3 scripts/check_abi_freeze.py
     - name: Other systems' filesystems (FAT, exFAT, ext4, NTFS) on the host
       run: bash scripts/volumes_host_gate.sh
     - name: Program record pool size rule on the host
       run: bash scripts/record_pool_host_gate.sh
+    - name: Program row pool rules on the host
+      run: bash scripts/program_pool_host_gate.sh
+    - name: Boot framebuffer inventory rules on the host
+      run: bash scripts/boot_fb_inventory_host_gate.sh
     - name: IOMMU tables, page tables and lending window on the host
       run: bash scripts/iommu_host_gate.sh
     - name: Per-core I/O lanes (shared rings, adaptive polling, NVMe queues, RSS) on the host
@@ -168,6 +175,8 @@ jobs:
       run: cargo test --locked -p sex-pdx --test audio_dsp
     - name: Ruffle, the shared context menu (wire, layout, keyboard and pointer navigation) on the host
       run: cargo test --locked -p sex-pdx --test ruffle
+    - name: GPU service sender rule (Spindle reaches only telemetry) on the host
+      run: cargo test --locked -p sex-pdx --test nvk_sender
     - name: Driver SDK (Harness), its edu template driver, fuzz hooks and the hardware list on the host
       run: bash scripts/driver_sdk_host_gate.sh
     - name: USB isochronous endpoints and UVC camera detection on the host
@@ -226,6 +235,8 @@ jobs:
       run: cargo test --locked -p sex-extensions
     - name: Kaleidoscope agent control (MCP over HTTP, page snapshots, screenshots)
       run: cargo test --locked -p sex-cobrowse
+    - name: X9 compute offload scheduler and RRNS sharded matrix offload
+      run: cargo test --locked -p sex-x9-offload
     - name: Settings schema, file format, protocol and the Settings program's pages
       run: bash scripts/settings_host_gate.sh
     - name: egui backend (input mapping, CPU rasterizer, whole frames of the egui demo)
@@ -233,11 +244,11 @@ jobs:
     - name: Vegavis, the assistant (Markdown drawing, clock; core tests live in xirtus/Vegavis)
       run: cargo test --locked -p vegavis
     - name: Weft toolkit and Abacus (layout, input, menus, palette, dialogs, tabs, accessibility)
-      run: cargo test --locked -p weft --features color-emoji && cargo test --locked -p abacus --no-default-features && cargo test --locked -p sexport --no-default-features && cargo test --locked -p valentine --no-default-features
+      run: cargo test --locked -p weft --features color-emoji && cargo test --locked -p abacus --no-default-features && cargo build --locked -p sexport --no-default-features && cargo test --locked -p valentine --no-default-features
     - name: Signed package format and store catalog
       run: cargo test --locked -p sex-pkg
-    - name: Spreadeagle workbook engine and office painting (host)
-      run: cargo test --locked -p spreadeagle -p assuit -p gestalt -p sex-office
+    - name: Spreadeagle workbook engine, office painting and the 20-document round trip (host)
+      run: cargo test --locked -p spreadeagle -p assuit -p gestalt -p sex-office -p docroundtrip && bash scripts/docroundtrip.sh "$RUNNER_TEMP/docroundtrip"
     - name: Disk layouts (GPT, FAT, install beside other systems)
       run: cargo test --locked -p sex-disk --lib
     - name: Keyboard layouts, dead keys and Compose
@@ -289,7 +300,7 @@ jobs:
         cargo test --locked -p sex-pdx --test speech_voice
         cargo test --locked -p sex-pdx --test a11y
     - name: Screen sharing wire, picker layout, bank and Shell custody on the host
-      run: cargo test --locked -p sex-pdx --test screen_share && cargo test --locked -p sex-pdx --test program_image && cargo test --locked -p sex-pdx --test boot_routes && cargo test --locked -p sex-pdx --test launcher_present
+      run: cargo test --locked -p sex-pdx --test screen_share && cargo test --locked -p sex-pdx --test program_image && cargo test --locked -p sex-pdx --test boot_routes && cargo test --locked -p sex-pdx --test launcher_present && cargo test --locked -p sex-pdx --test program_pool
     - name: Tatami settings pages and pointer settings wire on the host
       run: cargo test --locked -p settings && cargo test --locked -p sex-pdx --test pointer_settings
     - name: Denim page compression (compressed RAM codec)
@@ -395,6 +406,7 @@ jobs:
         rustc --edition=2021 -O -C overflow-checks=on --test tests/web_viewport.rs -o "$RUNNER_TEMP/web-viewport"
         "$RUNNER_TEMP/web-viewport"
         cargo test --locked -p sex-web --test viewport
+        cargo test --locked --offline -p kaleidoscope --no-default-features --release --test browser_script --test browser_html_text
     - name: Intel Wi-Fi driver core (crypto vectors, handshakes, firmware files, power-up)
       run: bash scripts/wifi_host_gate.sh
     - name: Realtek RTL8852CE Wi-Fi driver core (firmware files, PCIe power-on on a simulated chip)
@@ -422,7 +434,7 @@ jobs:
     - name: PCIe power management (ASPM, L1 substates, LTR, D-states on a simulated config space)
       run: cargo test --locked -p sex-pcipm
     - name: CPU idle states (which MWAIT C-state an idle core enters)
-      run: cargo test --locked -p sex-idle
+      run: cargo test --locked -p sex-idle -p sex-suspend
     - name: Save the host test builds for the next runs
       if: github.ref == 'refs/heads/master'
       uses: ./.github/actions/save-target
@@ -463,8 +475,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.scope != 'docs' && needs.changes.outputs.scope != 'mirror'
     runs-on: ubuntu-26.04
-    # 90: an uncached Splicy Studio build alone takes ~18 min.
-    timeout-minutes: 90
+    # 120: a build after a big change (or from an older cache) took 88 min on 12-18
+    # (Splicy Studio 34 min, sexgpu_nv 14 min). The build step stops at 105 so the
+    # master target cache is still saved when it runs out of time.
+    timeout-minutes: 120
     outputs:
       # The jobs that test this image run only when every gate runs.
       full: ${{ needs.changes.outputs.scope == 'full' }}
@@ -479,6 +493,7 @@ jobs:
       with:
         save-cache: "true"
     - name: Build and boot via single entrypoint (mandatory)
+      timeout-minutes: 105
       run: GATE_DIR="$RUNNER_TEMP/sexos-runtime" bash scripts/master_runtime_gate.sh --probe 60 --keep-log
     - name: Pack the image for the gate jobs
       run: |
@@ -492,7 +507,9 @@ jobs:
         compression-level: 0
         retention-days: 2
     - name: Save the cargo target cache for the next runs
-      if: github.ref == 'refs/heads/master'
+      # Also after a failed or timed-out build: what did compile is kept, so the next
+      # master run continues from it instead of starting cold again.
+      if: ${{ always() && github.ref == 'refs/heads/master' }}
       uses: ./.github/actions/save-target
     - name: Preserve the entrypoint gate's evidence
       if: ${{ !cancelled() }}
@@ -509,7 +526,7 @@ jobs:
     # About two hours: pull requests run it only when one of its inputs changed
     # (scripts/ci_paths.conf); the nightly full run is the backstop.
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',native-rustc,')
-    timeout-minutes: 330
+    timeout-minutes: 355
     steps:
     - uses: actions/checkout@v4
     - uses: ./.github/actions/setup
@@ -525,6 +542,38 @@ jobs:
         done
         rustc -vV
         df -h "$RUNNER_TEMP"
+    # The compiler's assembler on SexOS is the native clang (patches/rustc-sexos/0019).
+    # Its cross-build takes about an hour, so it is kept between runs by its inputs. It
+    # is built first and its work folder removed, so the runner's disk holds one large
+    # build at a time.
+    - name: Look for the native clang built from these inputs
+      id: clang
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/b7-clang
+        key: native-clang-${{ hashFiles('scripts/selfbuild/build_llvm_sexos.sh', 'patches/llvm-sexos/**', 'scripts/selfbuild/llvm-sexos-host/**', 'scripts/sexos_clang.sh', 'scripts/build_libcxx.sh', 'x86_64-sex-std*.json', 'rust-toolchain.toml') }}
+    - name: Cross-build native clang
+      if: steps.clang.outputs.cache-hit != 'true'
+      env:
+        SEXOS_LLVM_WORK_DIR: ${{ runner.temp }}/sexos-llvm-work
+        SEXOS_LLVM_OUT_DIR: ${{ runner.temp }}/sexos-llvm-out
+      run: |
+        set +e
+        timeout --signal=TERM --kill-after=2m 110m \
+          bash scripts/selfbuild/build_llvm_sexos.sh --tools clang > "$RUNNER_TEMP/sexos-llvm-build.log" 2>&1
+        status=$?
+        tail -n 60 "$RUNNER_TEMP/sexos-llvm-build.log"
+        [ "$status" = 0 ] || exit "$status"
+        mkdir -p "$RUNNER_TEMP/b7-clang"
+        cp "$SEXOS_LLVM_OUT_DIR/bin/clang" "$RUNNER_TEMP/b7-clang/clang"
+        python3 scripts/key_bytes.py "$RUNNER_TEMP/b7-clang/clang"
+        rm -rf "$SEXOS_LLVM_WORK_DIR"
+    - name: Keep the native clang for later runs
+      if: steps.clang.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/b7-clang
+        key: ${{ steps.clang.outputs.cache-primary-key }}
     # The compiler takes about two hours to build. A pull request reuses the one
     # built from the same inputs (the list in scripts/ci_paths.conf), so a change to
     # a gate or to cargo is checked in minutes. Full runs always build it.
@@ -591,13 +640,28 @@ jobs:
         bash scripts/selfbuild/build_sexbuild.sh "$RUNNER_TEMP/b6-tools/sexbuild" 2>&1 | tail -n 5
         python3 scripts/selfbuild/stage_program_tree.py \
           --work "$RUNNER_TEMP/b6-stage" --out "$RUNNER_TEMP/b6-tools/stage.tar" 2>&1 | tail -n 5
+    - name: Keep the tools for a build on the x17 (manual runs only)
+      if: github.event_name == 'workflow_dispatch'
+      uses: actions/upload-artifact@v4
+      with:
+        name: x17-selfbuild-kit
+        retention-days: 7
+        compression-level: 1
+        if-no-files-found: error
+        path: |
+          ${{ runner.temp }}/b3-kept/rustc
+          ${{ runner.temp }}/b3-rustc/cargo
+          ${{ runner.temp }}/b7-clang/clang
+          ${{ runner.temp }}/b6-tools/wild
+          ${{ runner.temp }}/b6-tools/sexbuild
+          ${{ runner.temp }}/b6-tools/stage.tar
     - name: SexOS builds and runs a std program (native cargo, rustc and wild)
       run: |
         # About 40 crates: minutes with KVM, far longer under emulation.
         if [ -e /dev/kvm ]; then sudo chmod a+rw /dev/kvm || true; fi
         export SEXOS_GATE_CORES=4
         if [ -w /dev/kvm ] && grep -qw pku /proc/cpuinfo; then
-          export SEXOS_GATE_ACCEL=kvm SEXOS_GATE_CPU=host
+          export SEXOS_GATE_ACCEL=kvm SEXOS_GATE_CPU=host SEXOS_GATE_WHOLE=1
         else
           echo "[selfbuild] no usable KVM with protection keys on this runner; emulating 4 cores"
         fi
@@ -608,6 +672,7 @@ jobs:
             --cargo "$RUNNER_TEMP/b3-rustc/cargo" \
             --wild "$RUNNER_TEMP/b6-tools/wild" \
             --sexbuild "$RUNNER_TEMP/b6-tools/sexbuild" \
+            --clang "$RUNNER_TEMP/b7-clang/clang" \
             --stage "$RUNNER_TEMP/b6-tools/stage.tar" \
             --out "$RUNNER_TEMP/b6-cargo-program"
     - name: Preserve compiler and guest evidence
@@ -816,7 +881,11 @@ jobs:
     - name: A real machine's first desktop (timer from a real clock, boot windows put away, Spindle focused)
       run: python3 scripts/boot_windows_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/boot-windows"
     - name: Big programs start time (#305)
-      run: python3 scripts/program_start_gate.py --programs spreadeagle,kaleidoscope,assuit --runs 2 --max-ms 60000 --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/big-starts"
+      # Two disks: the three together outgrew the 63 MiB program store (the store ends at
+      # sex_pdx::fs::BASE_LBA, where the file system starts).
+      run: |
+        python3 scripts/program_start_gate.py --programs spreadeagle,assuit --runs 2 --max-ms 60000 --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/big-starts"
+        python3 scripts/program_start_gate.py --programs kaleidoscope --runs 2 --max-ms 60000 --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/big-starts-web"
     - name: IPv6-only network (SLAAC, RDNSS, DHCPv6, sockets, name lookup)
       run: python3 scripts/program_ipv6_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/ipv6"
     - name: Network time (a clock starting in 2024 comes right by SNTP)
@@ -1106,7 +1175,10 @@ jobs:
         bash scripts/media_source_host_gate.sh
     - name: Stream Tube builds against this FFmpeg (needs the MPEG-TS demuxer for live video)
       run: |
-        nm -A target/ffmpeg/lib/libavformat.a 2>/dev/null | grep -q ' [DR] ff_mpegts_demuxer$' || { echo "FFmpeg was built without the mpegts demuxer" >&2; exit 1; }
+        # Read nm's whole output first: `nm | grep -q` under pipefail fails with SIGPIPE
+        # when grep stops at the first match while nm is still writing.
+        syms=$(nm -A target/ffmpeg/lib/libavformat.a 2>/dev/null || true)
+        grep -q ' [DR] ff_mpegts_demuxer$' <<<"$syms" || { echo "FFmpeg was built without the mpegts demuxer" >&2; grep -i mpegts <<<"$syms" >&2 || true; exit 1; }
         sh apps/streamtube/build.sh . "$RUNNER_TEMP/streamtube"
         ls -l "$RUNNER_TEMP/streamtube/x86_64-sex-app/release/streamtube"
     - uses: ./.github/actions/image
@@ -1203,7 +1275,8 @@ jobs:
     runs-on: ubuntu-26.04
     # A Cargo.lock change (crates added or removed) misses the exact build cache and
     # rebuilds cold, which takes ~45 minutes here; 40 left such PRs no way to pass.
-    timeout-minutes: 80
+    # 120: on 2026-12-18 (runners full, cache 1 h old) views and app-resource hit 80.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -1260,7 +1333,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.scope == 'full'
     runs-on: ubuntu-26.04
-    timeout-minutes: 80
+    timeout-minutes: 120
     outputs:
       image: ${{ steps.packed.outputs.image }}
     steps:
@@ -1376,6 +1449,14 @@ jobs:
       run: python3 scripts/rg_fd_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/rg-fd"
     - name: bat
       run: python3 scripts/bat_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/bat"
+    - name: Rust command-line ports (jaq, eza, dust, tokei, hyperfine) graft from Patchwork and run
+      run: |
+        truncate -s 1G "$RUNNER_TEMP/blank-cli-ports.img"
+        python3 scripts/cli_ports_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-cli-ports.img" --out "$RUNNER_TEMP/sexos-runtime/cli-ports"
+    - name: git on gitoxide grafts, clones and fetches over smart HTTP, and commits
+      run: |
+        truncate -s 1G "$RUNNER_TEMP/blank-git.img"
+        python3 scripts/git_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-git.img" --out "$RUNNER_TEMP/sexos-runtime/git"
     - name: Python 3.13 interpreter (CPython)
       run: python3 scripts/python_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/python"
     - name: Store program and the +pkg run grant

@@ -92,7 +92,7 @@ SURFACE={int(a):int(b)for a,b in re.findall(r'app: App::Program, ordinal: \d+, t
 PROGRAMS=[
  ('stdhello','alpha beta',r'\[std\.out\] arguments: \["alpha", "beta"\]\n',r'\[stdhello\.(ok|fail)\] passed=(\d+)/(\d+)\n',36),
  ('chello','one two',r'\[std\.out\] arguments: \[one\] \[two\]\n',r'\[chello\.(ok|fail)\] passed=(\d+)/(\d+)\n',44),
- ('cxxhello','one two',r'\[std\.out\] arguments: \[one\] \[two\]\n',r'\[cxxhello\.(ok|fail)\] passed=(\d+)/(\d+)\n',46),
+ ('cxxhello','one two',r'\[std\.out\] arguments: \[one\] \[two\]\n',r'\[cxxhello\.(ok|fail)\] passed=(\d+)/(\d+)\n',47),
 ]
 def main():
  p=argparse.ArgumentParser();p.add_argument('--iso',required=True,type=Path);p.add_argument('--source-disk',required=True,type=Path);p.add_argument('--binding',type=Path);p.add_argument('--out',required=True,type=Path);p.add_argument('--resolution',default='1280x800');a=p.parse_args()
@@ -197,8 +197,8 @@ def main():
    assert answers==[(200,b'pong'),(200,b'pong'),(200,b'SexOS async /gate')],f'the hyper server answered {answers!r}'
    m=g['wait'](r'\[stdnet-async\.(ok|fail)\] passed=(\d+)/(\d+)\n',s,600)
    if m[1]!='ok':
-    time.sleep(1);raise AssertionError('stdnet-async checks failed:\n'+''.join(re.findall(r'\[std\.out\][^\n]*\n',t()[s:])))
-   assert int(m[3])>=12 and m[2]==m[3],f'not every check ran: {m[0]}'
+    time.sleep(1);raise AssertionError('stdnet-async checks failed:\n'+''.join(re.findall(r'\[(?:std\.out|net\.open\.closed)\][^\n]*\n',t()[s:])))
+   assert int(m[3])>=13 and m[2]==m[3],f'not every check ran: {m[0]}'
    e=g['wait'](r'\[std\.exit\] target=(\d+) task=(\d+) status=0\n',s+m.end(),60)
    r=dict(name='stdnet-async',target=int(e[1]),task=int(e[2]),passed=int(m[2]))
    if n==0:time.sleep(1);q.cmd('screendump',{'filename':str(a.out/'stdnet-async.ppm')})

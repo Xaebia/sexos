@@ -1,0 +1,2 @@
+change = 10
+reason = "Raised. Reading Intel C-state residency MSRs (MSR_CORE_C6_RESIDENCY 0x3FD and MSR_PKG_C2..C10_RESIDENCY 0x60D/0x3F8/0x3F9/0x630/0x632) requires privileged ring-0 RDMSR and cannot live in a ring-3 server; the Tiger Lake MWAIT fallback table itself lives in ring-3 sexacpi."

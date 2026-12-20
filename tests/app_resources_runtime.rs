@@ -21,6 +21,7 @@ static WAKES:AtomicUsize=AtomicUsize::new(0);
 #[path="../crates/sex-program-rules/src/app_resource_state.rs"]mod app_resource_state;
 #[path="../crates/sex-program-rules/src/app_catalog_state.rs"]mod app_catalog_state;
 #[path="../crates/sex-pdx/src/app_catalog.rs"]pub mod app_catalog;
+#[path="../crates/sex-pdx/src/program_pool.rs"]pub mod program_pool;
 #[path="../crates/sex-pdx/src/organs.rs"]pub mod organs;
 #[path="../kernel/src/capability_slot.rs"]mod capability_slot;
 #[path="../crates/sex-kernel-rules/src/task_ownership.rs"]pub mod ownership;
@@ -120,18 +121,8 @@ mod paging{
  pub static CLOSED:crate::AtomicBool=crate::AtomicBool::new(false);
  pub fn target_cleanup_complete(_:u32)->Result<bool,u64>{Ok(CLOSED.load(crate::Ordering::Acquire))}
 }
-mod elf{
- pub const PT_LOAD:u32=1;
- #[repr(C)]#[derive(Clone,Copy)]pub struct ElfHeader{pub phoff:u64,pub phentsize:u16,pub phnum:u16}
- #[repr(C)]#[derive(Clone,Copy)]pub struct ProgramHeader{pub p_type:u32,pub p_vaddr:u64,pub p_memsz:u64}
-}
 #[path="../kernel/src/app_resources.rs"]mod app_resources;
-fn fixture_elf()->Vec<u8>{
- let h=elf::ElfHeader{phoff:16,phentsize:core::mem::size_of::<elf::ProgramHeader>()as u16,phnum:1};
- let ph=elf::ProgramHeader{p_type:1,p_vaddr:0x1000,p_memsz:4096};
- let mut bytes=vec![0;16+core::mem::size_of::<elf::ProgramHeader>()];
- unsafe{core::ptr::write_unaligned(bytes.as_mut_ptr()as *mut elf::ElfHeader,h);core::ptr::write_unaligned(bytes.as_mut_ptr().add(16)as *mut elf::ProgramHeader,ph);}bytes
-}
+fn fixture_elf()->impl Iterator<Item=(u64,u64)>{[(0,4096)].into_iter()}
 #[test]fn actual_lifecycle_checks_all_barriers_retries_hints_then_hands_off_once(){
  use app_resource_state::*;use capability::*;use ownership::{Admission,Phase};
  let services=[3,1,11,13,10];for id in services{ProtectionDomain::new(id);}
@@ -154,13 +145,13 @@ fn fixture_elf()->Vec<u8>{
  for (k,(base,top,pa,key)) in [(0x6300_0000u64,0x7501_0000u64,0xA0000u64,10u64),(0x6400_0000,0x7601_0000,0xC0000,11)].into_iter().enumerate(){
   for i in 0..17{let va=if i==0{base}else{top-65536+(i as u64-1)*4096};row_leaves[k*17+i]=(pa+i as u64*4096)|5|(key<<59);LEAVES.lock().insert(va,&mut row_leaves[k*17+i]as *mut u64 as usize);}
  }
- app_resources::plan_boot_apps(&[15,16,12,17,18,41,42]);app_resources::capture_boot_image(15,15,&fixture_elf(),base,top).unwrap();
- app_resources::capture_boot_image(16,15,&fixture_elf(),0x5000_0000,0x7101_0000).unwrap();
- app_resources::capture_boot_image(12,12,&fixture_elf(),0x6000_0000,0x7201_0000).unwrap();
- app_resources::capture_boot_image(17,12,&fixture_elf(),0x6100_0000,0x7301_0000).unwrap();
- app_resources::capture_boot_image(18,15,&fixture_elf(),0x6200_0000,0x7401_0000).unwrap();
- app_resources::capture_boot_image(41,10,&fixture_elf(),0x6300_0000,0x7501_0000).unwrap();
- app_resources::capture_boot_image(42,11,&fixture_elf(),0x6400_0000,0x7601_0000).unwrap();
+ app_resources::plan_boot_apps(&[15,16,12,17,18,41,42]);app_resources::capture_boot_image(15,15,fixture_elf(),base,top).unwrap();
+ app_resources::capture_boot_image(16,15,fixture_elf(),0x5000_0000,0x7101_0000).unwrap();
+ app_resources::capture_boot_image(12,12,fixture_elf(),0x6000_0000,0x7201_0000).unwrap();
+ app_resources::capture_boot_image(17,12,fixture_elf(),0x6100_0000,0x7301_0000).unwrap();
+ app_resources::capture_boot_image(18,15,fixture_elf(),0x6200_0000,0x7401_0000).unwrap();
+ app_resources::capture_boot_image(41,10,fixture_elf(),0x6300_0000,0x7501_0000).unwrap();
+ app_resources::capture_boot_image(42,11,fixture_elf(),0x6400_0000,0x7601_0000).unwrap();
  app_resources::init(14,3,&[(15,300),(16,301),(12,154),(17,302),(18,307),(41,358),(42,359)],services);
  app_resources::reserve_successor(15,16,3,44);
  app_resources::reserve_successor(16,18,3,55);
@@ -331,15 +322,15 @@ fn actual_boot_capture_joins_independent_registered_predecessor_tasks(){
   return;
  };
  use capability::{ProtectionDomain,CapabilityData};use app_resource_state::{LifecycleGrant,QUERY};
- assert_eq!(app_catalog::TARGETS,[9,12,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,56,57,58,59,60,61,62,63]);
- for pd in 1..=63{
+ assert_eq!(app_catalog::TARGETS,[9,12,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79]);
+ for pd in 1..=79{
   let key=app_catalog::by_target(pd).map_or(pd as u8,|r|if r.app==app_catalog::App::Program{organs::program_key(r.ordinal)}else{app_catalog::boot_incarnation(r.app).target as u8});
   let domain=ProtectionDomain::new_key(pd,key);
   // Deliberately distinct task namespace, with the actual context pointer
   // established by new_key. The production capturer reads these Task objects.
   unsafe{(*domain.main_task.load(Ordering::Acquire)).id=pd*10;}
  }
- assert_eq!(REGISTRY.iter().filter(|p|!p.load(Ordering::Acquire).is_null()).count(),63);
+ assert_eq!(REGISTRY.iter().filter(|p|!p.load(Ordering::Acquire).is_null()).count(),79);
  app_resources::plan_boot_apps(&app_catalog::TARGETS);
  let mut owned_leaves=Vec::new();
  for(index,row)in app_catalog::INCARNATIONS.iter().enumerate(){
@@ -350,7 +341,7 @@ fn actual_boot_capture_joins_independent_registered_predecessor_tasks(){
    leaves[page]=(0x10_0000+index as u64*0x2_0000+page as u64*4096)|5|((key as u64)<<59);
    LEAVES.lock().insert(va,&mut leaves[page]as *mut u64 as usize);
   }
-  app_resources::capture_boot_image(row.target,key,&fixture_elf(),base,top).unwrap();owned_leaves.push(leaves);
+  app_resources::capture_boot_image(row.target,key,fixture_elf(),base,top).unwrap();owned_leaves.push(leaves);
  }
  app_resources::init(14,3,&app_catalog::CONTENT,[3,1,11,13,10]);
  let shell=ipc::DOMAIN_REGISTRY.get(3).unwrap();
@@ -384,7 +375,7 @@ fn actual_boot_capture_joins_independent_registered_predecessor_tasks(){
   };
   assert!(message.contains(expected),"case {case} failed for an unrelated reason: {message}");
  }
- assert_eq!(owned_leaves.len(),45);
+ assert_eq!(owned_leaves.len(),61);
 }
 
 #[test]

@@ -3,7 +3,7 @@
 //!
 //! `crates/sex-std` and `crates/sex-libc` already provide the C/POSIX guest layer inside
 //! the program's own folder and authority grants. This wrapper crate supplies the small
-//! remaining musl/Unix surface `libLLVMSupport` and `libc++` reference (`statvfs`, `wait4`,
+//! remaining musl/Unix surface `libLLVMSupport` and `libc++` reference (`wait4`,
 //! `pipe`, `__cxa_thread_atexit`) without touching `crates/sex-libc` or `crates/sex-std`.
 //! Signals, rlimits/rusage, uid/passwd, `uname`, `readv`/`writev` and link/chmod calls now
 //! come from sex-libc (posix_ext, pthread_ext); `touch_all` keeps them linked.
@@ -13,7 +13,7 @@
 pub use sex_libc;
 pub use sex_std;
 
-use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CString};
+use std::ffi::{c_char, c_int, c_uint, c_void, CString};
 
 /// Runs an LLVM tool `main(argc, argv)` with an explicit `argv[0]` tool name (since
 /// `x86_64-sex-std` seeds `std::env::args()` element 0 as `"program"`, whereas `llvm-ar`
@@ -105,57 +105,6 @@ mod unix_shims {
 
     // ---- Filesystem & path helpers within the program's own folder -----------------------
 
-    #[repr(C)]
-    pub struct statvfs {
-        f_bsize: c_ulong,
-        f_frsize: c_ulong,
-        f_blocks: u64,
-        f_bfree: u64,
-        f_bavail: u64,
-        f_files: u64,
-        f_ffree: u64,
-        f_favail: u64,
-        f_fsid: c_ulong,
-        __f_unused: c_int,
-        f_flag: c_ulong,
-        f_namemax: c_ulong,
-        __f_spare: [c_int; 6],
-    }
-
-    fn fill_statvfs(out: *mut statvfs) -> c_int {
-        if out.is_null() {
-            unsafe { set_errno(EINVAL) };
-            return -1;
-        }
-        unsafe {
-            *out = statvfs {
-                f_bsize: 4096,
-                f_frsize: 4096,
-                f_blocks: 262_144,
-                f_bfree: 196_608,
-                f_bavail: 196_608,
-                f_files: 65_536,
-                f_ffree: 60_000,
-                f_favail: 60_000,
-                f_fsid: 1,
-                __f_unused: 0,
-                f_flag: 0,
-                f_namemax: 255,
-                __f_spare: [0; 6],
-            };
-        }
-        0
-    }
-
-    #[no_mangle]
-    pub unsafe extern "C" fn statvfs(_path: *const c_char, buf: *mut statvfs) -> c_int {
-        fill_statvfs(buf)
-    }
-
-    #[no_mangle]
-    pub unsafe extern "C" fn fstatvfs(_fd: c_int, buf: *mut statvfs) -> c_int {
-        fill_statvfs(buf)
-    }
 
     #[no_mangle]
     pub unsafe extern "C" fn posix_fallocate(fd: c_int, offset: i64, len: i64) -> c_int {
@@ -264,8 +213,8 @@ mod unix_shims {
             ^ (sex_libc::posix::utimes as *const () as usize)
             ^ (sex_libc::posix::futimens as *const () as usize)
             ^ (sex_libc::posix::utimensat as *const () as usize)
-            ^ (statvfs as *const () as usize)
-            ^ (fstatvfs as *const () as usize)
+            ^ (sex_libc::posix_ext::statvfs as *const () as usize)
+            ^ (sex_libc::posix_ext::fstatvfs as *const () as usize)
             ^ (posix_fallocate as *const () as usize)
             ^ (sex_libc::posix::flock as *const () as usize)
             ^ (lockf as *const () as usize)

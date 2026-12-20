@@ -114,7 +114,8 @@ fn import(name: &[u8]) -> Option<usize> {
         b"strlen" => return Some(strlen as *const () as usize),
         _ => {}
     }
-    if let Some((_, f)) = HOST.iter().find(|(n, _)| *n == name) { return Some(*f as *const () as usize); }
+    // SAFETY: the table is read-only data of this library, one address per name.
+    if let Some(i) = HOST_NAMES.iter().position(|n| *n == name) { return Some(unsafe { __sex_std_host[i] }); }
     if let Some((_, at)) = PROVIDED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(n, _)| n == name) { return Some(*at); }
     libraries().iter().filter_map(Weak::upgrade).find_map(|l| l.export(name))
 }

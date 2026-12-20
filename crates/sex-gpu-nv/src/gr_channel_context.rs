@@ -145,7 +145,7 @@ impl FreshChannelVas {
 }
 
 impl<'golden, 'epoch, 'dma> ChannelContextOwner<'golden, 'epoch, 'dma> {
-    pub fn reserve(golden: &'golden mut GoldenContext<'epoch>,
+    pub fn reserve(golden: &'golden GoldenContext<'epoch>,
         requirements: ContextRequirements, start_va: u64) -> Result<Self, Error> {
         if golden.plan().requirements != requirements {
             return Err(Error::Gsp("child GR context does not match golden KGR receipt"));
@@ -282,7 +282,7 @@ impl<'golden, 'epoch, 'dma> ChannelContextOwner<'golden, 'epoch, 'dma> {
             .ok_or(Error::Gsp("fresh GR channel RM tree not ready"))?;
         let (vas_client, handle) = vas.attached_identity()
             .ok_or(Error::Gsp("fresh GR channel VAS not correlated"))?;
-        if client != rm_tree::CHILD_CLIENT || client != vas_client {
+        if !crate::program_slot::is_ordinary_client(client) || client != vas_client {
             return Err(Error::Gsp("fresh GR channel VAS owner mismatch"));
         }
         let root = vas.attached_root()
@@ -599,6 +599,24 @@ impl<'golden, 'epoch, 'dma> ChannelContextOwner<'golden, 'epoch, 'dma> {
         let userd = unsafe { CopyUserd::borrow_coherent(
             backing.userd_mut(), reservation.id, token)? };
         Ok((command, userd, base))
+    }
+
+    /// Hand this program channel to the NVK v3 ring service instead of a
+    /// one-shot control: same admission checks, nothing published yet.
+    ///
+    /// # Safety
+    /// As `submit_fresh_compute_shader`: the VAS, object, token, command
+    /// pages and USERD stay pinned until the channel is verified stopped.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn into_v3_channel(&mut self, mmio: &mut impl Mmio,
+        chip: crate::chip::Chip, vas: &R535Vas<'_>, reservation: &HostChannelReservation,
+        route: &GrRoute, object: rm::ComputeObjectReceipt, rm_token: u32,
+    ) -> Result<crate::compute_owned::V3Channel<'_>, Error> {
+        let (command, userd, base) = unsafe {
+            self.prepare_shader_submission(mmio, chip, vas, reservation, route, object, rm_token)?
+        };
+        let command = Dma::new(&mut command.cpu[..], command.bus);
+        crate::compute_owned::V3Channel::fresh(command, userd, base)
     }
 
     /// Publish one C797 no-op and fence on this retained fresh R535 VAS.
