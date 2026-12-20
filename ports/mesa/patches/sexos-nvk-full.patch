@@ -4368,3 +4368,17 @@ diff --git a/src/vulkan/runtime/vk_acceleration_structure.c b/src/vulkan/runtime
  
        vk_barrier_compute_w_to_compute_r(commandBuffer);
  
+
+diff --git a/src/vulkan/runtime/radix_sort/shaders/histogram.comp b/src/vulkan/runtime/radix_sort/shaders/histogram.comp
+--- a/src/vulkan/runtime/radix_sort/shaders/histogram.comp
++++ b/src/vulkan/runtime/radix_sort/shaders/histogram.comp
+@@ -259,7 +259,8 @@
+       {
+         const uint32_t count = smem.histogram[gl_LocalInvocationID.x];
+ 
+-        atomicAdd(rs_histograms.extent[0], count);
++        /* DEBUG no-global-atomic probe */
++        rs_histograms.extent[0] = count;
+       }
+   }
+ }
