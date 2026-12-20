@@ -696,10 +696,20 @@ int main(int argc, char **argv)
             probe_kind = PROBE_WIDE_BLAS;
         else if (strcmp(argv[i], "--hand-bvh") == 0)
             probe_kind = PROBE_HAND_BVH;
+        else if (strcmp(argv[i], "--stop-leaves") == 0)
+            setenv("NVK_STOP_STAGE", "leaves", 1);
+        else if (strcmp(argv[i], "--stop-morton") == 0)
+            setenv("NVK_STOP_STAGE", "morton", 1);
+        else if (strcmp(argv[i], "--stop-sort") == 0)
+            setenv("NVK_STOP_STAGE", "sort", 1);
+        else if (strcmp(argv[i], "--stop-internal") == 0)
+            setenv("NVK_STOP_STAGE", "internal", 1);
         else
             STOP(2, "args", 2);
     }
     printf("[nvk.rayquery] probe mode=%s\n", probe_mode_name());
+    if (getenv("NVK_STOP_STAGE"))
+        printf("[nvk.rayquery] stop stage=%s\n", getenv("NVK_STOP_STAGE"));
     fflush(stdout);
 
     VkApplicationInfo app = {

@@ -4260,3 +4260,59 @@ diff --git a/src/nouveau/compiler/nak/from_nir.rs b/src/nouveau/compiler/nak/fro
                  });
                  self.set_dst(&intrin.def, dst);
              }
+
+diff --git a/src/vulkan/runtime/vk_acceleration_structure.c b/src/vulkan/runtime/vk_acceleration_structure.c
+--- a/src/vulkan/runtime/vk_acceleration_structure.c
++++ b/src/vulkan/runtime/vk_acceleration_structure.c
+@@ -25,6 +25,7 @@
+ #include "vk_acceleration_structure.h"
+ 
+ #include "vk_alloc.h"
++#include <stdlib.h>
+ #include "vk_common_entrypoints.h"
+ #include "vk_device.h"
+ #include "vk_command_buffer.h"
+@@ -1113,6 +1114,11 @@
+          }
+       }
+ 
++      if (getenv("NVK_STOP_STAGE") && strcmp(getenv("NVK_STOP_STAGE"), "leaves") == 0) {
++         free(bvh_states);
++         return;
++      }
++
+       vk_barrier_compute_w_to_compute_r(commandBuffer);
+ 
+       result =
+@@ -1124,9 +1130,19 @@
+          return;
+       }
+ 
++      if (getenv("NVK_STOP_STAGE") && strcmp(getenv("NVK_STOP_STAGE"), "morton") == 0) {
++         free(bvh_states);
++         return;
++      }
++
+       vk_barrier_compute_w_to_compute_r(commandBuffer);
+ 
+       morton_sort(commandBuffer, device, args, infoCount, pInfos, bvh_states);
++
++      if (getenv("NVK_STOP_STAGE") && strcmp(getenv("NVK_STOP_STAGE"), "sort") == 0) {
++         free(bvh_states);
++         return;
++      }
+ 
+       vk_barrier_compute_w_to_compute_r(commandBuffer);
+ 
+@@ -1149,6 +1165,11 @@
+             vk_command_buffer_set_error(cmd_buffer, result);
+             return;
+          }
++      }
++
++      if (getenv("NVK_STOP_STAGE") && strcmp(getenv("NVK_STOP_STAGE"), "internal") == 0) {
++         free(bvh_states);
++         return;
+       }
+ 
+       vk_barrier_compute_w_to_compute_r(commandBuffer);
