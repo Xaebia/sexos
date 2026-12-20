@@ -4277,3 +4277,28 @@ diff --git a/src/vulkan/runtime/bvh/leaf.comp b/src/vulkan/runtime/bvh/leaf.comp
  
     atomicMin(DEREF(args.header).min_bounds[0], to_emulated_float(bounds.min.x));
     atomicMin(DEREF(args.header).min_bounds[1], to_emulated_float(bounds.min.y));
+
+diff --git a/src/vulkan/runtime/bvh/leaf.comp b/src/vulkan/runtime/bvh/leaf.comp
+--- a/src/vulkan/runtime/bvh/leaf.comp
++++ b/src/vulkan/runtime/bvh/leaf.comp
+@@ -241,10 +241,13 @@
+    if (is_active)
+       atomicAdd(DEREF(args.header).active_leaf_count, 1);
+ 
+-   atomicMin(DEREF(args.header).min_bounds[0], to_emulated_float(bounds.min.x));
+-   atomicMin(DEREF(args.header).min_bounds[1], to_emulated_float(bounds.min.y));
+-   atomicMin(DEREF(args.header).min_bounds[2], to_emulated_float(bounds.min.z));
+-   atomicMax(DEREF(args.header).max_bounds[0], to_emulated_float(bounds.max.x));
+-   atomicMax(DEREF(args.header).max_bounds[1], to_emulated_float(bounds.max.y));
+-   atomicMax(DEREF(args.header).max_bounds[2], to_emulated_float(bounds.max.z));
+-}
++   /* DEBUG no-bounds-atomic probe: one thread writes plain scalar bounds. */
++   if (global_id == 0) {
++      DEREF(args.header).min_bounds[0] = to_emulated_float(bounds.min.x);
++      DEREF(args.header).min_bounds[1] = to_emulated_float(bounds.min.y);
++      DEREF(args.header).min_bounds[2] = to_emulated_float(bounds.min.z);
++      DEREF(args.header).max_bounds[0] = to_emulated_float(bounds.max.x);
++      DEREF(args.header).max_bounds[1] = to_emulated_float(bounds.max.y);
++      DEREF(args.header).max_bounds[2] = to_emulated_float(bounds.max.z);
++   }
++}
