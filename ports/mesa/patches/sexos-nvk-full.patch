@@ -4368,3 +4368,16 @@ diff --git a/src/vulkan/runtime/vk_acceleration_structure.c b/src/vulkan/runtime
  
        vk_barrier_compute_w_to_compute_r(commandBuffer);
  
+
+diff --git a/src/vulkan/runtime/radix_sort/shaders/histogram.comp b/src/vulkan/runtime/radix_sort/shaders/histogram.comp
+--- a/src/vulkan/runtime/radix_sort/shaders/histogram.comp
++++ b/src/vulkan/runtime/radix_sort/shaders/histogram.comp
+@@ -352,7 +352,7 @@
+   {                                                                                                \
+     const uint32_t digit = RS_KV_EXTRACT_DIGIT(kv[jj], pass_);                                     \
+                                                                                                    \
+-    atomicAdd(smem.histogram[digit], 1);                                                           \
++    smem.histogram[digit] = smem.histogram[digit] + 1;                                                           \
+   }                                                                                                \
+                                                                                                    \
+   rs_histogram_read_after_atomic();                                                                \
