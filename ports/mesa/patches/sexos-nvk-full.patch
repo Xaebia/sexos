@@ -4368,3 +4368,20 @@ diff --git a/src/vulkan/runtime/vk_acceleration_structure.c b/src/vulkan/runtime
  
        vk_barrier_compute_w_to_compute_r(commandBuffer);
  
+
+diff --git a/src/vulkan/runtime/radix_sort/shaders/histogram.comp b/src/vulkan/runtime/radix_sort/shaders/histogram.comp
+--- a/src/vulkan/runtime/radix_sort/shaders/histogram.comp
++++ b/src/vulkan/runtime/radix_sort/shaders/histogram.comp
+@@ -310,10 +310,8 @@
+   //
+   u32vec2 kv_in_offset;
+ 
+-  umulExtended(gl_WorkGroupID.x * RS_BLOCK_KEYVALS + gl_LocalInvocationID.x,
+-               RS_KEYVAL_SIZE,
+-               kv_in_offset.y,   // msb
+-               kv_in_offset.x);  // lsb
++  kv_in_offset.x = (gl_WorkGroupID.x * RS_BLOCK_KEYVALS + gl_LocalInvocationID.x) * RS_KEYVAL_SIZE;
++  kv_in_offset.y = 0;
+ 
+   readonly RS_BUFREF_DEFINE_AT_OFFSET_U32VEC2(buffer_rs_kv,
+                                               rs_kv_in,
