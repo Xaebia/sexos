@@ -4,11 +4,12 @@
 //! it arrives, with its progress in the bar, instead of into memory. `about:downloads`
 //! lists them; each opens from there.
 
-use super::{net, state_file, Browser, Pending};
+use super::{http_mux::MuxExchange, net, state_file, Browser, Pending};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use sex_app::files;
+use sex_html::parse::StreamingParser;
 use sex_web::download_history::{self, Record};
 use sex_web::download_pause::Transfer;
 use sex_web::download_promotion::{self, Step};
@@ -245,20 +246,40 @@ impl Browser {
         'request: loop {
             let range = resume.as_ref().and_then(|r| part_offset(&mut self.window, r).map(|n| alloc::format!("bytes={n}-")));
             if resume.is_some() && range.is_none() { self.drop_resume(url); resume = None; }
-            let headers: Vec<(&str, &str)> = match (&resume, &range) {
-                (Some(r), Some(range)) => vec![("Range", range.as_str()), ("If-Range", r.etag.as_str())],
+            let headers_owned: Vec<(String, String)> = match (&resume, &range) {
+                (Some(r), Some(range)) => vec![(String::from("Range"), range.clone()), (String::from("If-Range"), r.etag.clone())],
                 _ => Vec::new(),
             };
+            let headers: Vec<(&str, &str)> = headers_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             let mut p = Pending::new(0, "GET", url, &headers, &[], DOWNLOAD_MAX, None);
+            let mut auth_retried = false;
             loop {
-            let mut ex = self.send(&mut p, true)?;
+            let mut ex = self.send_mux(&mut p, true)?;
             // Wait for the head.
             let head = loop {
-                let done = ex.poll(&mut self.window).map_err(net::message)?;
-                if let Some(h) = ex.head() { break h; }
+                let done = ex.poll(&mut self.window, &mut self.http_mux).map_err(net::message)?;
+                if let Some(h) = ex.head(&self.http_mux) { break h; }
                 if done { return Err(net::message(net::Error::Failed)); }
-                if ex.idle() > 64 { super::pause() } else if ex.idle() > 0 { sex_pdx::sys_yield() }
+                if ex.idle(&self.http_mux) > 64 { super::pause() } else if ex.idle(&self.http_mux) > 0 { sex_pdx::sys_yield() }
             };
+            if let Some(alt) = head.get("alt-svc") {
+                self.http_mux.observe_alt_svc(&p.url, alt);
+            }
+            if (head.status == 401 || head.status == 407) && !auth_retried && self.in_frame.is_none() {
+                let proxy = head.status == 407;
+                let challenge = head.get(if proxy { "proxy-authenticate" } else { "www-authenticate" }).unwrap_or("");
+                let realm = super::pwa_auth::parse_auth_realm(challenge);
+                ex.cancel(&mut self.window, &mut self.http_mux);
+                let cached_auth = self.pwa_auth.borrow().cached_auth_header(&p.url, &realm, proxy)
+                    .map(|(hk, hv)| (String::from(hk), String::from(hv)));
+                let hdr = cached_auth.or_else(|| self.prompt_http_auth(&p.url, &realm, proxy));
+                if let Some((hk, hv)) = hdr {
+                    auth_retried = true;
+                    p.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&hk));
+                    p.headers.push((hk, hv));
+                    continue;
+                }
+            }
             if let Some(r) = &resume {
                 let offset = range.as_ref().and_then(|s| s.strip_prefix("bytes=")).and_then(|s| s.strip_suffix('-')).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                 if head.status == 206 && download_resume::appendable(&head, r, offset) && p.url == r.url {
@@ -274,20 +295,20 @@ impl Browser {
                 self.drop_resume(url);
                 resume = None;
                 if head.status != 200 || p.url != url {
-                    ex.cancel(&mut self.window);
+                    ex.cancel(&mut self.window, &mut self.http_mux);
                     web_record!("[web.download.resume.restart] reason=range_response");
                     continue 'request;
                 }
                 web_record!("[web.download.resume.restart] reason=full_response");
             }
-            if head.status == 206 { ex.cancel(&mut self.window); return Err(b"The server sent an unexpected partial response."); }
+            if head.status == 206 { ex.cancel(&mut self.window, &mut self.http_mux); return Err(b"The server sent an unexpected partial response."); }
             let ty = head.get("content-type").unwrap_or("").trim();
             if self.in_frame.is_none() && (200..300).contains(&head.status)
                 && !ty.is_empty() && sex_web::media_source::media_type_supported(ty)
                 && !head.all("content-disposition").any(|d| d.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("attachment"))
             {
                 if head.get("content-length").and_then(|s| s.trim().parse::<u64>().ok()).is_some_and(|n| n > super::MEDIA_MAX as u64) {
-                    ex.cancel(&mut self.window);
+                    ex.cancel(&mut self.window, &mut self.http_mux);
                     return Err(net::message(net::Error::TooLarge));
                 }
                 let url = p.url.clone();
@@ -297,16 +318,59 @@ impl Browser {
                 p.kind = Some(sex_shields::Kind::Media);
                 p.max = super::MEDIA_MAX;
                 ex.limit_body(p.max);
-                *inline = Some((p, ex));
+                if let Some(h1) = ex.into_http1_exchange() {
+                    *inline = Some((p, h1));
+                }
                 return Ok(Some((url, 0..self.buf.len())));
             }
             if head.is_redirect() || !is_download(&head) {
-                // A page (or a hop): read it whole, as before, within the page limit.
-                while !ex.poll(&mut self.window).map_err(net::message)? {
-                    if ex.received() > super::SOURCE_MAX + sex_fetch::HEAD_MAX + (super::SOURCE_MAX >> 3) + 4096 { ex.cancel(&mut self.window); return Err(net::message(net::Error::TooLarge)); }
-                    if ex.idle() > 64 { super::pause() } else if ex.idle() > 0 { sex_pdx::sys_yield() }
+                let is_html = !head.is_redirect()
+                    && (200..300).contains(&head.status)
+                    && (ty.is_empty() || ty.to_ascii_lowercase().contains("html"));
+                if is_html && ex.is_streamable(&self.http_mux) && ex.chunked_body().is_none() {
+                    // Incrementally stream HTML bytes into StreamingParser while collecting body.
+                    let mut parser = StreamingParser::new();
+                    let mut raw_body: Vec<u8> = Vec::new();
+                    let mut chunk = Vec::new();
+                    loop {
+                        chunk.clear();
+                        let _ = ex.stream(&mut chunk, &mut self.http_mux);
+                        if !chunk.is_empty() {
+                            if raw_body.len().saturating_add(chunk.len()) > super::SOURCE_MAX {
+                                ex.cancel(&mut self.window, &mut self.http_mux);
+                                return Err(net::message(net::Error::TooLarge));
+                            }
+                            raw_body.extend_from_slice(&chunk);
+                            parser.push_bytes(&chunk);
+                        }
+                        if ex.poll(&mut self.window, &mut self.http_mux).map_err(net::message)? {
+                            chunk.clear();
+                            let _ = ex.stream(&mut chunk, &mut self.http_mux);
+                            if !chunk.is_empty() && raw_body.len().saturating_add(chunk.len()) <= super::SOURCE_MAX {
+                                raw_body.extend_from_slice(&chunk);
+                                parser.push_bytes(&chunk);
+                            }
+                            break;
+                        }
+                        if ex.idle(&self.http_mux) > 64 { super::pause() } else if ex.idle(&self.http_mux) > 0 { sex_pdx::sys_yield() }
+                    }
+                    // Same rule as landed(): a framed third-party page sets no cookies.
+                    let kind = p.kind.unwrap_or(sex_shields::Kind::Other);
+                    if let Some(t) = sex_fetch::Url::parse(&p.url).ok()
+                        .filter(|t| p.script.is_none() && super::cookie_ok(&self.shields, &self.top_url(kind), t, kind)) {
+                        let mut jar = self.jar.borrow_mut();
+                        for c in head.all("set-cookie") { jar.store(&t, c, super::wall()); }
+                    }
+                    self.streamed_dom = Some(parser.finish());
+                    self.buf = raw_body;
+                    return Ok(Some((core::mem::take(&mut p.url), 0..self.buf.len())));
                 }
-                let r = ex.finish().map_err(net::message)?;
+                // A page (or a hop): read it whole, within the page limit.
+                while !ex.poll(&mut self.window, &mut self.http_mux).map_err(net::message)? {
+                    if ex.received() > super::SOURCE_MAX + sex_fetch::HEAD_MAX + (super::SOURCE_MAX >> 3) + 4096 { ex.cancel(&mut self.window, &mut self.http_mux); return Err(net::message(net::Error::TooLarge)); }
+                    if ex.idle(&self.http_mux) > 64 { super::pause() } else if ex.idle(&self.http_mux) > 0 { sex_pdx::sys_yield() }
+                }
+                let r = ex.finish(&mut self.http_mux).map_err(net::message)?;
                 match self.landed(&mut p, r) {
                     None => continue,
                     Some(Ok(l)) => {
@@ -329,10 +393,10 @@ impl Browser {
         }
     }
 
-    /// Streams the rest of `ex` into `Downloads/NAME` (a free name), showing progress.
+    /// Streams the rest of `ex` (HTTP/1.1 or HTTP/2) into `Downloads/NAME` (a free name), showing progress.
     /// The bytes go to `Downloads/.kaleidoscope-NAME.part` and take the real name only once whole, so
     /// nothing (the Organizer, Loom, another program) ever sees half a download as a file.
-    fn save_stream(&mut self, mut ex: net::Exchange, head: &sex_fetch::Head, name: &str, url: &str, resume: Option<Resume>) -> Result<(), &'static [u8]> {
+    fn save_stream(&mut self, mut ex: MuxExchange, head: &sex_fetch::Head, name: &str, url: &str, resume: Option<Resume>) -> Result<(), &'static [u8]> {
         let _ = files::mkdir(&mut self.window, DIR.as_bytes());
         let path = resume.as_ref().map(|r| r.path.clone()).unwrap_or_else(|| self.free_name(name));
         let part = if resume.is_some() { resume_part(&mut self.window, &path) } else { part_name(&path) };
@@ -342,14 +406,14 @@ impl Browser {
             let path = ticket_name(&path);
             if files::write(&mut self.window, path.as_bytes(), &part.as_bytes()[DIR.len() + 1..]).is_err()
                 || files::sync(&mut self.window).is_err() {
-                ex.cancel(&mut self.window);
+                ex.cancel(&mut self.window, &mut self.http_mux);
                 self.failed_download(name, url, b"Can't prepare a durable download.");
                 return Err(b"Can't prepare a durable download.");
             }
             Some(path)
         } else { None };
         if resume.is_none() && files::write(&mut self.window, part.as_bytes(), &[]).is_err() {
-            ex.cancel(&mut self.window);
+            ex.cancel(&mut self.window, &mut self.http_mux);
             let _ = files::remove(&mut self.window, part.as_bytes());
             if let Some(ticket) = &ticket { let _ = files::remove(&mut self.window, ticket.as_bytes()); }
             self.failed_download(name, url, b"Can't save in Downloads.");
@@ -372,12 +436,12 @@ impl Browser {
         loop {
             match self.download_control() {
                 Control::Cancel => {
-                    ex.cancel(&mut self.window);
+                    ex.cancel(&mut self.window, &mut self.http_mux);
                     cancelled = true;
                     return Err(b"Download cancelled.");
                 }
                 Control::Close => {
-                    ex.cancel(&mut self.window);
+                    ex.cancel(&mut self.window, &mut self.http_mux);
                     interrupted = true;
                     return Err(b"Download interrupted.");
                 }
@@ -395,14 +459,14 @@ impl Browser {
                 Control::Continue => {}
             }
             if transfer.paused() { let _ = sex_pdx::sys_wait_self_ticks(16); continue; }
-            let done = match ex.poll(&mut self.window) { Ok(d) => d, Err(e) => { interrupted = true; return Err(net::message(e)); } };
-            if let Some(t) = ex.stream(&mut chunk) {
+            let done = match ex.poll(&mut self.window, &mut self.http_mux) { Ok(d) => d, Err(e) => { interrupted = true; return Err(net::message(e)); } };
+            if let Some(t) = ex.stream(&mut chunk, &mut self.http_mux) {
                 streamed = true;
                 total = resumable.as_ref().map(|r| r.total).or(t);
                 if !chunk.is_empty() {
-                    let Some(offset) = transfer.write_offset(chunk.len()) else { ex.cancel(&mut self.window); return Err(b"Download exceeds its size limit."); };
+                    let Some(offset) = transfer.write_offset(chunk.len()) else { ex.cancel(&mut self.window, &mut self.http_mux); return Err(b"Download exceeds its size limit."); };
                     if files::write_at(&mut self.window, part.as_bytes(), offset, &chunk).map_or(true, |n| n < chunk.len()) {
-                        ex.cancel(&mut self.window);
+                        ex.cancel(&mut self.window, &mut self.http_mux);
                         return Err(b"Files is full: the download stopped.");
                     }
                     transfer.committed(chunk.len());
@@ -418,13 +482,15 @@ impl Browser {
                 web_record!("[web.download.progress] bytes={} total={}", transfer.written(), total.map_or(-1, |t| t as i64));
             }
             if done { break; }
-            if ex.idle() > 64 { super::pause() } else if ex.idle() > 0 { sex_pdx::sys_yield() }
+            if ex.idle(&self.http_mux) > 64 { super::pause() } else if ex.idle(&self.http_mux) > 0 { sex_pdx::sys_yield() }
         }
         if !streamed {
-            // Compressed or chunked: the body comes whole.
-            let r = ex.finish().map_err(net::message)?;
-            if transfer.write_offset(r.body.len()).is_none() { return Err(b"Download exceeds its size limit."); }
-            if files::write(&mut self.window, part.as_bytes(), &r.body).is_err() { return Err(b"Files is full: the download stopped."); }
+            // Compressed or chunked: the body comes whole (writing at resumed offset if 206).
+            let r = ex.finish(&mut self.http_mux).map_err(net::message)?;
+            let Some(offset) = transfer.write_offset(r.body.len()) else { return Err(b"Download exceeds its size limit."); };
+            if files::write_at(&mut self.window, part.as_bytes(), offset, &r.body).map_or(true, |n| n < r.body.len()) {
+                return Err(b"Files is full: the download stopped.");
+            }
             transfer.committed(r.body.len());
         }
         if total.is_some_and(|expected| transfer.written() != expected) {

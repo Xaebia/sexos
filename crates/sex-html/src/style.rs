@@ -152,8 +152,13 @@ pub struct Style {
     /// `overflow` other than `visible`: the box contains its floats.
     pub overflow_clip: bool,
     pub flex_column: bool,
+    pub flex_reverse: bool,
     pub flex_wrap: bool,
+    pub flex_wrap_reverse: bool,
     pub flex_grow: i32,
+    /// `flex-shrink` in hundredths (default 100 = 1.0).
+    pub flex_shrink: i32,
+    pub flex_order: i32,
     /// `flex-basis`; `Auto` means the content size.
     pub flex_basis: Len,
     pub border_collapse: bool,
@@ -161,12 +166,22 @@ pub struct Style {
     pub border_spacing: Option<i32>,
     pub justify: Justify,
     pub align_center: bool,
+    pub align_items: crate::flexbox_layout::AlignItems,
+    pub align_self: crate::flexbox_layout::AlignSelf,
+    pub align_content: crate::flexbox_layout::AlignContent,
     pub gap: i32,
     pub row_gap: i32,
     pub grid_columns: Vec<Track>,
+    pub grid_rows: Vec<Track>,
     /// `repeat(auto-fill | auto-fit, track)`: the track, and whether empty tracks collapse.
     pub grid_auto: Option<(Track, bool)>,
+    pub grid_auto_rows: Track,
+    pub grid_auto_columns: Track,
+    pub grid_auto_flow: crate::grid::AutoFlow,
     pub grid_column: GridPlace,
+    pub grid_row: GridPlace,
+    pub container_type: crate::container_queries::ContainerType,
+    pub container_names: Vec<String>,
     /// `grid-template-areas` of a grid container: each named area's cells as
     /// (name, first row, first column, rows, columns), 0-based.
     pub grid_areas: Vec<(String, [usize; 4])>,
@@ -244,18 +259,32 @@ impl Style {
             clear: 0,
             overflow_clip: false,
             flex_column: false,
+            flex_reverse: false,
             flex_wrap: false,
+            flex_wrap_reverse: false,
             flex_grow: 0,
+            flex_shrink: 100,
+            flex_order: 0,
             flex_basis: Len::Auto,
             border_collapse: false,
             border_spacing: None,
             justify: Justify::Start,
             align_center: false,
+            align_items: crate::flexbox_layout::AlignItems::Stretch,
+            align_self: crate::flexbox_layout::AlignSelf::Auto,
+            align_content: crate::flexbox_layout::AlignContent::Stretch,
             gap: 0,
             row_gap: 0,
             grid_columns: Vec::new(),
+            grid_rows: Vec::new(),
             grid_auto: None,
+            grid_auto_rows: Track::Auto,
+            grid_auto_columns: Track::Auto,
+            grid_auto_flow: crate::grid::AutoFlow::Row,
             grid_column: GridPlace::default(),
+            grid_row: GridPlace::default(),
+            container_type: crate::container_queries::ContainerType::Normal,
+            container_names: Vec::new(),
             grid_areas: Vec::new(),
             grid_area: None,
             box_sizing_border: false,
@@ -363,12 +392,20 @@ summary { font-weight: bold }
 "#;
 
 #[derive(Clone, Copy)]
-struct Applied { key: u64, rule: u32, decl: u32 }
+struct Applied {
+    origin: u8,
+    layer_rank: usize,
+    specificity: u32,
+    si: u32,
+    ri: u32,
+}
 
-/// Every applicable declaration, ordered: user agent, then author (by specificity,
-/// then order), then `!important` author, then the element's `style` attribute.
+/// Every applicable declaration, ordered: user agent, then author (by `@layer`, specificity,
+/// then order), then `!important` (with reversed `@layer` order), then the element's `style` attribute.
 pub struct Cascade<'a> {
     sheets: Vec<&'a Sheet>,
+    shadows: crate::shadow_dom::ShadowDom,
+    layer_ranks: Vec<Vec<usize>>,
     by_id: BTreeMap<&'a str, Vec<(u16, u32, u16)>>,
     by_class: BTreeMap<&'a str, Vec<(u16, u32, u16)>>,
     by_tag: BTreeMap<&'a str, Vec<(u16, u32, u16)>>,
@@ -394,8 +431,43 @@ type CascadeDeclarations<'a> = (Vec<&'a Declaration>, Vec<&'a Declaration>);
 
 impl<'a> Cascade<'a> {
     /// `sheets[0]` is the user-agent sheet; the rest are the page's, in document order.
-    pub fn new(sheets: Vec<&'a Sheet>) -> Self {
-        let mut c = Cascade { sheets, by_id: BTreeMap::new(), by_class: BTreeMap::new(), by_tag: BTreeMap::new(), universal: Vec::new(), now_ms: 0, starts: Default::default(), start_default: 0, seen: Default::default(), has_transitions: false, transitions_before: Default::default(), transitions_after: Default::default(), animating: core::cell::Cell::new(false) };
+    pub fn new(dom: &Dom, sheets: Vec<&'a Sheet>) -> Self {
+        let shadows = crate::shadow_dom::ShadowDom::from_dom(dom);
+        let mut global_layers = crate::cascade_layers::LayerTree::new();
+        let mut layer_maps: Vec<Vec<crate::cascade_layers::LayerId>> = Vec::with_capacity(sheets.len());
+        for (si, sh) in sheets.iter().enumerate() {
+            if si == 0 || sh.layers.ordered_layers().is_empty() {
+                layer_maps.push(Vec::new());
+            } else {
+                layer_maps.push(global_layers.merge_from(&sh.layers));
+            }
+        }
+        let ordered = global_layers.ordered_layers();
+        let layer_ranks: Vec<Vec<usize>> = layer_maps
+            .into_iter()
+            .map(|m| {
+                m.into_iter()
+                    .map(|gid| ordered.iter().position(|&id| id == gid).unwrap_or(usize::MAX))
+                    .collect()
+            })
+            .collect();
+        let mut c = Cascade {
+            sheets,
+            shadows,
+            layer_ranks,
+            by_id: BTreeMap::new(),
+            by_class: BTreeMap::new(),
+            by_tag: BTreeMap::new(),
+            universal: Vec::new(),
+            now_ms: 0,
+            starts: Default::default(),
+            start_default: 0,
+            seen: Default::default(),
+            has_transitions: false,
+            transitions_before: Default::default(),
+            transitions_after: Default::default(),
+            animating: core::cell::Cell::new(false),
+        };
         for (si, sheet) in c.sheets.iter().enumerate() {
             for (ri, rule) in sheet.rules.iter().enumerate() {
                 for (xi, sel) in rule.selectors.iter().enumerate() {
@@ -413,16 +485,42 @@ impl<'a> Cascade<'a> {
     }
 
     /// Declarations for the element, ::before and ::after in cascade order.
-    fn declarations(&self, dom: &Dom, node: NodeId) -> [CascadeDeclarations<'a>; 3] {
+    fn declarations(
+        &self,
+        dom: &Dom,
+        node: NodeId,
+        container_ctx: Option<&crate::container_queries::ContainerContext>,
+    ) -> [CascadeDeclarations<'a>; 3] {
         let mut found: [Vec<Applied>; 3] = Default::default();
         let mut consider = |list: Option<&Vec<(u16, u32, u16)>>| {
             for &(si, ri, xi) in list.into_iter().flatten() {
-                if self.sheets[si as usize].scope.is_some_and(|root| dom.style_scope(node) != root) { continue; }
-                let sel = &self.sheets[si as usize].rules[ri as usize].selectors[xi as usize];
-                if css::matches_element(dom, node, sel) {
-                    let origin = if si == 0 { 0u64 } else { 1 };
+                let sheet = self.sheets[si as usize];
+                let rule = &sheet.rules[ri as usize];
+                if !rule.container_queries.is_empty()
+                    && !container_ctx.is_some_and(|ctx| rule.container_queries.iter().all(|q| ctx.evaluate(q)))
+                {
+                    continue;
+                }
+                let sel = &rule.selectors[xi as usize];
+                let matched = if si == 0 {
+                    css::matches_element(dom, node, sel)
+                } else {
+                    css::matches_element_in_scope(dom, &self.shadows, sheet.scope.unwrap_or(Dom::ROOT), node, sel)
+                };
+                if matched {
+                    let origin = if si == 0 { 0u8 } else { 1 };
+                    let layer_rank = rule
+                        .layer
+                        .and_then(|lid| self.layer_ranks[si as usize].get(lid.0).copied())
+                        .unwrap_or(usize::MAX);
                     let bucket = sel.parts.last().unwrap().generated.map_or(0, |pseudo| pseudo as usize);
-                    found[bucket].push(Applied { key: (origin << 62) | ((sel.specificity as u64) << 32) | ((si as u64) << 24), rule: ri, decl: si as u32 });
+                    found[bucket].push(Applied {
+                        origin,
+                        layer_rank,
+                        specificity: sel.specificity,
+                        si: si as u32,
+                        ri,
+                    });
                 }
             }
         };
@@ -438,14 +536,33 @@ impl<'a> Cascade<'a> {
         if let Some(tag) = dom.tag(node) { consider(self.by_tag.get(tag)); }
         consider(Some(&self.universal));
         found.map(|mut found| {
-            // Same selector matched through two buckets counts once; order is stable.
-            found.sort_by(|a, b| a.key.cmp(&b.key).then(a.decl.cmp(&b.decl)).then(a.rule.cmp(&b.rule)));
-            found.dedup_by(|a, b| a.key == b.key && a.rule == b.rule && a.decl == b.decl);
+            // Sort by normal cascade order first and deduplicate identical `(si, ri)` pairs.
+            found.sort_by(|a, b| {
+                (a.origin, a.layer_rank, a.specificity, a.si, a.ri)
+                    .cmp(&(b.origin, b.layer_rank, b.specificity, b.si, b.ri))
+            });
+            found.dedup_by(|a, b| {
+                (a.origin, a.layer_rank, a.specificity, a.si, a.ri)
+                    == (b.origin, b.layer_rank, b.specificity, b.si, b.ri)
+            });
             let mut normal = Vec::new();
+            for a in &found {
+                for d in &self.sheets[a.si as usize].rules[a.ri as usize].declarations {
+                    if !d.important { normal.push(d); }
+                }
+            }
+            // `!important`: author beats UA? In CSS Cascade Level 5, UA !important > Author !important,
+            // and earlier `@layer` beats later `@layer`, and all layers beat unlayered!
+            found.sort_by(|a, b| {
+                let a_rev = usize::MAX - a.layer_rank;
+                let b_rev = usize::MAX - b.layer_rank;
+                (a.origin == 0, a_rev, a.specificity, a.si, a.ri)
+                    .cmp(&(b.origin == 0, b_rev, b.specificity, b.si, b.ri))
+            });
             let mut important = Vec::new();
             for a in &found {
-                for d in &self.sheets[a.decl as usize].rules[a.rule as usize].declarations {
-                    if d.important { important.push(d) } else { normal.push(d) }
+                for d in &self.sheets[a.si as usize].rules[a.ri as usize].declarations {
+                    if d.important { important.push(d); }
                 }
             }
             (normal, important)
@@ -497,9 +614,21 @@ fn generated_block(declarations: (Vec<&Declaration>, Vec<&Declaration>), parent:
 }
 
 pub fn compute(dom: &Dom, cascade: &Cascade, node: NodeId, parent: &Style, root_font: i32, viewport: (i32, i32)) -> Style {
+    compute_in_container(dom, cascade, node, parent, root_font, viewport, None)
+}
+
+pub fn compute_in_container(
+    dom: &Dom,
+    cascade: &Cascade,
+    node: NodeId,
+    parent: &Style,
+    root_font: i32,
+    viewport: (i32, i32),
+    container_ctx: Option<&crate::container_queries::ContainerContext>,
+) -> Style {
     let mut style = Style::inherit(parent);
     let Kind::Element { .. } = &dom.nodes[node].kind else { return style };
-    let [(normal, important), before, after] = cascade.declarations(dom, node);
+    let [(normal, important), before, after] = cascade.declarations(dom, node, container_ctx);
     let inline = dom.attr(node, "style").map(css::parse_declarations).unwrap_or_default();
     let ctx = Ctx { parent, root_font, viewport };
     presentational_hints(dom, node, &mut style, &ctx);
@@ -1533,20 +1662,36 @@ fn apply(s: &mut Style, d: &Declaration, ctx: &Ctx, font_only: bool) {
         "clear" => s.clear = match lv.as_str() { "left" | "inline-start" => 1, "right" | "inline-end" => 2, "both" => 3, _ => 0 },
         "overflow" | "overflow-x" | "overflow-y" => s.overflow_clip = lv.split_ascii_whitespace().any(|w| matches!(w, "hidden" | "auto" | "scroll" | "clip")),
         "float" => s.float = match lv.as_str() { "left" => Float::Left, "right" => Float::Right, _ => Float::None },
-        "flex-direction" => s.flex_column = lv.starts_with("column"),
-        "flex-wrap" => s.flex_wrap = lv == "wrap" || lv == "wrap-reverse",
-        "flex-flow" => { s.flex_column = lv.contains("column"); s.flex_wrap = lv.contains("wrap") && !lv.contains("nowrap"); }
+        "flex-direction" => {
+            s.flex_column = lv.starts_with("column");
+            s.flex_reverse = lv.ends_with("-reverse");
+        }
+        "flex-wrap" => {
+            s.flex_wrap = lv == "wrap" || lv == "wrap-reverse";
+            s.flex_wrap_reverse = lv == "wrap-reverse";
+        }
+        "flex-flow" => {
+            s.flex_column = lv.contains("column");
+            s.flex_reverse = lv.contains("-reverse");
+            s.flex_wrap = lv.contains("wrap") && !lv.contains("nowrap");
+            s.flex_wrap_reverse = lv.contains("wrap-reverse");
+        }
         "flex" => {
             match lv.as_str() {
-                "none" | "initial" => { s.flex_grow = 0; s.flex_basis = Len::Auto; }
-                "auto" => { s.flex_grow = 100; s.flex_basis = Len::Auto; }
+                "none" | "initial" => { s.flex_grow = 0; s.flex_shrink = 100; s.flex_basis = Len::Auto; }
+                "auto" => { s.flex_grow = 100; s.flex_shrink = 100; s.flex_basis = Len::Auto; }
                 _ => {
                     let ws = words(&lv);
                     s.flex_grow = ws.first().and_then(|w| css::parse_number(w)).unwrap_or(0);
-                    // `flex: 1` means a zero basis; a length among the values is the basis.
+                    // `flex: 1` means a zero basis; `<grow> <shrink> <basis>` supported.
+                    s.flex_shrink = 100;
                     s.flex_basis = Len::Px(0);
-                    for w in ws.iter().skip(1) {
-                        if css::parse_number(w).is_none() { if let Some(l) = parse_len(w, s, ctx) { s.flex_basis = l; } }
+                    if let Some(second) = ws.get(1) {
+                        if let Some(sh) = css::parse_number(second) { s.flex_shrink = sh; }
+                        else if let Some(l) = parse_len(second, s, ctx) { s.flex_basis = l; }
+                    }
+                    if let Some(third) = ws.get(2) {
+                        if let Some(l) = parse_len(third, s, ctx) { s.flex_basis = l; }
                     }
                 }
             }
@@ -1555,11 +1700,42 @@ fn apply(s: &mut Style, d: &Declaration, ctx: &Ctx, font_only: bool) {
         "border-collapse" => s.border_collapse = lv == "collapse",
         "border-spacing" => if let Some(Len::Px(p)) = words(v).first().and_then(|w| parse_len(w, s, ctx)) { s.border_spacing = Some(p) },
         "flex-grow" => s.flex_grow = css::parse_number(&lv).unwrap_or(0),
+        "flex-shrink" => s.flex_shrink = css::parse_number(&lv).unwrap_or(100),
+        "order" => if let Ok(ord) = lv.trim().parse::<i32>() { s.flex_order = ord; },
         "justify-content" => s.justify = match lv.as_str() {
             "center" => Justify::Center, "flex-end" | "end" | "right" => Justify::End, "space-between" => Justify::SpaceBetween,
             "space-around" => Justify::SpaceAround, "space-evenly" => Justify::SpaceEvenly, _ => Justify::Start,
         },
-        "align-items" => s.align_center = lv == "center",
+        "align-items" => {
+            s.align_center = lv == "center";
+            s.align_items = match lv.as_str() {
+                "flex-start" | "start" => crate::flexbox_layout::AlignItems::FlexStart,
+                "flex-end" | "end" => crate::flexbox_layout::AlignItems::FlexEnd,
+                "center" => crate::flexbox_layout::AlignItems::Center,
+                "baseline" => crate::flexbox_layout::AlignItems::Baseline,
+                _ => crate::flexbox_layout::AlignItems::Stretch,
+            };
+        }
+        "align-self" => {
+            s.align_self = match lv.as_str() {
+                "flex-start" | "start" => crate::flexbox_layout::AlignSelf::FlexStart,
+                "flex-end" | "end" => crate::flexbox_layout::AlignSelf::FlexEnd,
+                "center" => crate::flexbox_layout::AlignSelf::Center,
+                "baseline" => crate::flexbox_layout::AlignSelf::Baseline,
+                "stretch" => crate::flexbox_layout::AlignSelf::Stretch,
+                _ => crate::flexbox_layout::AlignSelf::Auto,
+            };
+        }
+        "align-content" => {
+            s.align_content = match lv.as_str() {
+                "flex-start" | "start" => crate::flexbox_layout::AlignContent::FlexStart,
+                "flex-end" | "end" => crate::flexbox_layout::AlignContent::FlexEnd,
+                "center" => crate::flexbox_layout::AlignContent::Center,
+                "space-between" => crate::flexbox_layout::AlignContent::SpaceBetween,
+                "space-around" => crate::flexbox_layout::AlignContent::SpaceAround,
+                _ => crate::flexbox_layout::AlignContent::Stretch,
+            };
+        }
         "gap" | "column-gap" | "grid-gap" | "grid-column-gap" => {
             let w = words(v);
             if let Some(Len::Px(p)) = w.last().and_then(|w| parse_len(w, s, ctx)) { s.gap = p }
@@ -1712,25 +1888,68 @@ fn apply(s: &mut Style, d: &Declaration, ctx: &Ctx, font_only: bool) {
         }
         "row-gap" | "grid-row-gap" => if let Some(Len::Px(p)) = parse_len(v, s, ctx) { s.row_gap = p },
         "grid-template-columns" => { let (t, a) = grid_tracks(v, s, ctx); s.grid_columns = t; s.grid_auto = a; }
-        "grid-template" => if let Some((_, cols)) = v.split_once('/') { let (t, a) = grid_tracks(cols, s, ctx); s.grid_columns = t; s.grid_auto = a; },
+        "grid-template-rows" => { let (t, _) = grid_tracks(v, s, ctx); s.grid_rows = t; }
+        "grid-template" => if let Some((rows, cols)) = v.split_once('/') {
+            let (rt, _) = grid_tracks(rows, s, ctx); s.grid_rows = rt;
+            let (t, a) = grid_tracks(cols, s, ctx); s.grid_columns = t; s.grid_auto = a;
+        },
+        "grid-auto-rows" => { let (t, _) = grid_tracks(v, s, ctx); s.grid_auto_rows = t.into_iter().next().unwrap_or(Track::Auto); }
+        "grid-auto-columns" => { let (t, _) = grid_tracks(v, s, ctx); s.grid_auto_columns = t.into_iter().next().unwrap_or(Track::Auto); }
+        "grid-auto-flow" => {
+            s.grid_auto_flow = match (lv.contains("column"), lv.contains("dense")) {
+                (false, false) => crate::grid::AutoFlow::Row,
+                (true, false) => crate::grid::AutoFlow::Column,
+                (false, true) => crate::grid::AutoFlow::RowDense,
+                (true, true) => crate::grid::AutoFlow::ColumnDense,
+            };
+        }
         "grid-template-areas" => s.grid_areas = grid_areas(v),
         "grid-area" if !v.contains('/') && !v.trim().is_empty() && !v.trim().starts_with(|c: char| c.is_ascii_digit() || c == '-') && !v.trim().starts_with("span ") => {
             // A named area of the container's `grid-template-areas`.
             s.grid_area = (lv != "auto").then(|| String::from(v.trim()));
             s.grid_column = GridPlace::default();
+            s.grid_row = GridPlace::default();
         }
-        "grid-column" | "grid-area" => {
+        "grid-column" | "grid-row" | "grid-area" => {
             if d.name == "grid-area" { s.grid_area = None; }
-            // grid-area is row-start / column-start / row-end / column-end.
             let parts: Vec<&str> = v.split('/').map(str::trim).collect();
-            let (a, b) = if d.name == "grid-area" { (parts.get(1).copied().unwrap_or(""), parts.get(3).copied().unwrap_or("")) } else { (parts[0], parts.get(1).copied().unwrap_or("")) };
-            let mut g = GridPlace::default();
-            grid_line(a, &mut g, true);
-            grid_line(b, &mut g, false);
-            s.grid_column = g;
+            if d.name == "grid-row" {
+                let mut r = GridPlace::default();
+                grid_line(parts[0], &mut r, true);
+                grid_line(parts.get(1).copied().unwrap_or(""), &mut r, false);
+                s.grid_row = r;
+            } else if d.name == "grid-area" {
+                let mut r = GridPlace::default();
+                grid_line(parts[0], &mut r, true);
+                grid_line(parts.get(2).copied().unwrap_or(""), &mut r, false);
+                s.grid_row = r;
+                let mut g = GridPlace::default();
+                grid_line(parts.get(1).copied().unwrap_or(""), &mut g, true);
+                grid_line(parts.get(3).copied().unwrap_or(""), &mut g, false);
+                s.grid_column = g;
+            } else {
+                let mut g = GridPlace::default();
+                grid_line(parts[0], &mut g, true);
+                grid_line(parts.get(1).copied().unwrap_or(""), &mut g, false);
+                s.grid_column = g;
+            }
         }
         "grid-column-start" => grid_line(&lv, &mut s.grid_column, true),
         "grid-column-end" => grid_line(&lv, &mut s.grid_column, false),
+        "grid-row-start" => grid_line(&lv, &mut s.grid_row, true),
+        "grid-row-end" => grid_line(&lv, &mut s.grid_row, false),
+        "container-type" => {
+            if let Some(ct) = crate::container_queries::ContainerType::parse(&lv) { s.container_type = ct; }
+        }
+        "container-name" => s.container_names = crate::container_queries::parse_container_names(v),
+        "container" => {
+            if let Some((names, ctype)) = v.split_once('/') {
+                s.container_names = crate::container_queries::parse_container_names(names);
+                if let Some(ct) = crate::container_queries::ContainerType::parse(ctype) { s.container_type = ct; }
+            } else {
+                s.container_names = crate::container_queries::parse_container_names(v);
+            }
+        }
         "box-sizing" => s.box_sizing_border = lv == "border-box",
         "letter-spacing" => s.letter_spacing = match len(s) { Some(Len::Px(p)) => p, _ => 0 },
         "vertical-align" => s.vertical_super = match lv.as_str() { "super" | "text-top" => 1, "sub" | "text-bottom" => -1, _ => 0 },

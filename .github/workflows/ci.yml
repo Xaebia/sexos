@@ -746,6 +746,8 @@ jobs:
     timeout-minutes: 90
     steps:
     - uses: actions/checkout@v4
+      with:
+        submodules: true
     - uses: ./.github/actions/setup
     - uses: ./.github/actions/image
     - name: Verify the Rust builder on host fixtures
