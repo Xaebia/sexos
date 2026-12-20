@@ -4234,3 +4234,51 @@ index fee7090..c90568a 100644
  
  struct wsi_device {
     /* Allocator for the instance */
+
+diff --git a/src/nouveau/compiler/nak/from_nir.rs b/src/nouveau/compiler/nak/from_nir.rs
+--- a/src/nouveau/compiler/nak/from_nir.rs
++++ b/src/nouveau/compiler/nak/from_nir.rs
+@@ -2491,9 +2491,9 @@
+                     atom_op: atom_op,
+                     atom_type: atom_type,
+                     addr_offset: offset,
+                     mem_space: MemSpace::Global(MemAddrType::A64),
+-                    mem_order: MemOrder::Strong(MemScope::System),
++                    mem_order: MemOrder::Strong(MemScope::GPU),
+                     mem_eviction_priority: MemEvictionPriority::Normal, // Note: no intrinic access
+                 });
+                 self.set_dst(&intrin.def, dst);
+             }
+@@ -2516,9 +2516,9 @@
+                     atom_op: AtomOp::CmpExch(AtomCmpSrc::Separate),
+                     atom_type: atom_type,
+                     addr_offset: offset,
+                     mem_space: MemSpace::Global(MemAddrType::A64),
+-                    mem_order: MemOrder::Strong(MemScope::System),
++                    mem_order: MemOrder::Strong(MemScope::GPU),
+                     mem_eviction_priority: MemEvictionPriority::Normal, // Note: no intrinic access
+                 });
+                 self.set_dst(&intrin.def, dst);
+             }
+
+diff --git a/src/vulkan/runtime/vk_acceleration_structure.c b/src/vulkan/runtime/vk_acceleration_structure.c
+--- a/src/vulkan/runtime/vk_acceleration_structure.c
++++ b/src/vulkan/runtime/vk_acceleration_structure.c
+@@ -243,11 +243,17 @@
+    scratch->header_offset = offset;
+    offset += sizeof(struct vk_ir_header);
+ 
++   offset = (offset + (uint32_t)requirements.keyvals_alignment - 1) &
++            ~((uint32_t)requirements.keyvals_alignment - 1);
++
+    scratch->sort_buffer_offset[0] = offset;
+    offset += requirements.keyvals_size;
+ 
+    scratch->sort_buffer_offset[1] = offset;
+    offset += requirements.keyvals_size;
++
++   offset = (offset + (uint32_t)requirements.internal_alignment - 1) &
++            ~((uint32_t)requirements.internal_alignment - 1);
+ 
+    scratch->sort_internal_offset = offset;
+    /* Internal sorting data is not needed when PLOC/LBVH are invoked,
