@@ -4377,7 +4377,7 @@ diff --git a/src/vulkan/runtime/radix_sort/shaders/histogram.comp b/src/vulkan/r
      subgroupMemoryBarrierShared();
    else
 -    barrier();
-+    /* DEBUG no-barrier probe */
++    ;
  }
  
  void
@@ -4386,7 +4386,7 @@ diff --git a/src/vulkan/runtime/radix_sort/shaders/histogram.comp b/src/vulkan/r
      subgroupMemoryBarrierShared();
    else
 -    barrier();
-+    /* DEBUG no-barrier probe */
++    ;
  }
  
  #endif
