@@ -289,15 +289,31 @@ impl State {
         self.on_healthy_with_epoch(booted, self.candidate_epoch.max(self.candidate))
     }
 
+    /// Whether the recorded previous healthy slot may be rolled back to.
+    ///
+    /// A manual rollback is one step back to `prev` (the slot this update replaced), not an
+    /// arbitrary downgrade. A normal release raises the effective epoch with its version
+    /// (`565 -> 566`: no explicit `epoch=`, so `Index::effective_epoch()` is the version);
+    /// that version-tracked rise must not veto returning to the previous healthy slot.
+    /// The update path still checks every new index against the high-water
+    /// `effective_epoch()` (which a rollback leaves untouched) and the hybrid-OTA staging
+    /// floor stays at the highest healthy epoch, so arbitrary older images are still
+    /// refused. A deliberate security-epoch bump (`epoch` above the version chain) keeps
+    /// its floor and still refuses the rollback.
+    pub fn rollback_epoch_allows(&self) -> bool {
+        self.prev_epoch >= self.effective_epoch()
+            || self.effective_epoch() == self.version.max(self.candidate)
+    }
+
     /// Manually reverts to the previous slot (`prev`) by setting `trial = Trial::Failed`,
     /// clearing `once` and `attempts`, which flips `DEFAULT_ENTRY` to `prev`.
-    /// Enforces `#1527`'s monotonic anti-rollback epoch floor: refuses (`Error::Older`) if
-    /// `prev_epoch < self.effective_epoch()`.
+    /// See [`State::rollback_epoch_allows`]: a version-tracked epoch rise allows the
+    /// one-slot rollback, while an explicit security-epoch bump still refuses (`Error::Older`).
     pub fn rollback(&self) -> Result<State, Error> {
         if self.prev == 0 {
             return Err(Error::NotFound);
         }
-        if self.prev_epoch < self.effective_epoch() {
+        if !self.rollback_epoch_allows() {
             return Err(Error::Older);
         }
         Ok(State { trial: Trial::Failed, once: 0, attempts: 0, ..*self })
@@ -1771,7 +1787,8 @@ pub fn slot_sexfs_reads<D: BlockDev + ?Sized>(dev: &mut D, slot: Extent) -> Resu
 ///
 /// Verifies:
 /// 1. `LIMINE.CFG` has a valid `prev` entry pointing to the sibling slot's GUID,
-/// 2. anti-rollback security epoch floor (`st.prev_epoch >= floor`),
+/// 2. the rollback epoch rule (`st.rollback_epoch_allows()`): a version-tracked
+///    epoch rise allows the one-slot rollback, an explicit security-epoch bump does not,
 /// 3. any ESP files required by that entry exist on the ESP,
 /// 4. the sibling slot holds a readable, valid SexOS boot image, and
 /// 5. the sibling slot's `sexos.sexfs.reads=N` mark supports `/store`'s `sexfs` version,
@@ -1782,11 +1799,7 @@ pub fn rollback<D: BlockDev + ?Sized>(dev: &mut D, sys: &System, disk_sexfs_vers
     if st.prev == 0 {
         return Err(Error::NotFound);
     }
-    #[cfg(feature = "hybrid-ota")]
-    let floor = st.effective_epoch().max(st.to_slot_health([0u8; 32]).highest_healthy_epoch());
-    #[cfg(not(feature = "hybrid-ota"))]
-    let floor = st.effective_epoch();
-    if st.prev_epoch < floor {
+    if !st.rollback_epoch_allows() {
         return Err(Error::Older);
     }
     let target = st.current.other();

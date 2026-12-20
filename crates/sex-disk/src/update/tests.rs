@@ -545,6 +545,56 @@ fn update_rollback_reverts_confirmed_update_and_enforces_epoch_slot_and_sexfs_ch
 }
 
 #[test]
+fn rollback_of_a_version_raised_update_returns_to_prev_and_keeps_anti_rollback() {
+    let img_v1 = pure_image_with_reads(Some("binary\nsexos.sexfs.reads=2\n"), b"kernel-v1");
+    let img_v2 = pure_image_with_reads(Some("binary\nsexos.sexfs.reads=2\n"), b"kernel-v2");
+
+    let mut d = MemDev(vec![0u8; 2 << 30]);
+    let mut p = install::plan(&mut d, Mode::WholeDisk, &seeds(9)).unwrap();
+    install::apply(&mut d, &mut p, &mut MemDev(img_v1.clone()), &mut |_| {}).unwrap();
+    write_sexfs_superblock(&mut d, p.store.first, 2);
+    let sys = System::find(&mut d).unwrap();
+    // Seed the healthy v1 metadata as this PR writes it: epoch tracks the version.
+    let menu = sys.read_menu(&mut d).unwrap();
+    let st_a = State { version: 1, candidate: 1, current: Slot::A, trial: Trial::None, prev: 0, once: 0, attempts: 0, epoch: 1, prev_epoch: 0, candidate_epoch: 1 };
+    sys.write_menu(&mut d, &restate(&menu, &st_a).unwrap()).unwrap();
+
+    // A normal release index has no explicit `epoch=`, so its effective epoch is its
+    // version: v1 (epoch 1) -> v2 (epoch 2). The old `prev_epoch < effective_epoch()`
+    // check refused this rollback even though v1 was the previous healthy slot.
+    let idx_bytes = index_for(&img_v2, 2);
+    let index = verify_index(&idx_bytes, &sign(&idx_bytes), &key().pk).unwrap();
+    assert_eq!((index.version, index.effective_epoch()), (2, 2));
+    assert_eq!(apply(&mut d, &sys, p.slot_a_guid, &index, &mut MemDev(img_v2.clone()), &mut |_| {}).unwrap(), Slot::B);
+    let m = sys.read_menu(&mut d).unwrap();
+    let started = State::parse(&m).unwrap().on_start(Slot::B).unwrap();
+    let confirmed = started.on_healthy(Slot::B).unwrap();
+    assert_eq!((confirmed.trial, confirmed.version, confirmed.effective_epoch(), confirmed.prev_epoch), (Trial::None, 2, 2, 1));
+    sys.write_menu(&mut d, &restate(&m, &confirmed).unwrap()).unwrap();
+
+    // Rollback to the previous healthy slot is allowed even though version/epoch rose.
+    assert_eq!(rollback(&mut d, &sys, None).unwrap(), Slot::A);
+    let after = State::parse(&sys.read_menu(&mut d).unwrap()).unwrap();
+    assert_eq!((after.trial, after.current, after.prev), (Trial::Failed, Slot::B, 2));
+    assert_eq!(after.default_entry(), 2);
+    // The high-water version/epoch stay put, so arbitrary older images are still refused.
+    assert_eq!(after.effective_epoch(), 2);
+    let before = sys.read_menu(&mut d).unwrap();
+    let v1_bytes = index_for(&img_v1, 1);
+    let v1 = verify_index(&v1_bytes, &sign(&v1_bytes), &key().pk).unwrap();
+    assert_eq!(apply(&mut d, &sys, p.slot_a_guid, &v1, &mut MemDev(img_v1.clone()), &mut |_| {}).unwrap_err(), Error::Older);
+    // A newer version with a lower security epoch is refused too.
+    let lower_bytes = index_with_epoch(&img_v1, 3, 1);
+    let lower = verify_index(&lower_bytes, &sign(&lower_bytes), &key().pk).unwrap();
+    assert_eq!(apply(&mut d, &sys, p.slot_a_guid, &lower, &mut MemDev(img_v1), &mut |_| {}).unwrap_err(), Error::Older);
+    assert_eq!(sys.read_menu(&mut d).unwrap(), before);
+    // An explicit security-epoch bump (5 -> 10) is not a version-tracked rise: still refused.
+    let bumped = State { version: 3, candidate: 3, epoch: 10, prev_epoch: 5, ..after };
+    assert_eq!(bumped.rollback().unwrap_err(), Error::Older);
+    assert!(!bumped.rollback_epoch_allows());
+}
+
+#[test]
 fn early_boot_attempt_counter_reverts_default_entry_after_two_failures() {
     use crate::fat::{self, Fat};
 

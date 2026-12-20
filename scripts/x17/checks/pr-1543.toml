@@ -1,5 +1,8 @@
 # PR 1543: Whorl broken-install dry-run scan (`graft repair`) and safe manual rollback checks.
 # NEVER runs `graft repair go` on the live x17 disk.
+# The rollback steps require the positive "Rolled back default boot to system slot ..."
+# answer (not a refusal) and the [files.update.rollback] ok=1 serial record: rollback of a
+# confirmed version-raised update must actually switch the default entry to the previous slot.
 name = "pr-1543"
 about = "Whorl graft repair dry-run (GPT/ESP/slots/store) and safe update/boot rollback gate"
 proof = "P3"
@@ -13,19 +16,19 @@ forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'Repaired \(']
 [[step]]
 send = "update rollback"
 wait = 8
-expect = ['(Rolled back default boot to system slot (A|B)|Not rolled back:)']
-forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+expect = ['Rolled back default boot to system slot (A|B)']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'Not rolled back']
 
 [[step]]
 send = "boot rollback"
 wait = 8
-expect = ['(Rolled back default boot to system slot (A|B)|Not rolled back:)']
-forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+expect = ['Rolled back default boot to system slot (A|B)']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'Not rolled back']
 
 [[step]]
 send = "hw files.update.rollback"
 wait = 6
-expect = ['\[files\.update\.rollback\]']
+expect = ['\[files\.update\.rollback\].*ok=1']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 
 [[step]]
