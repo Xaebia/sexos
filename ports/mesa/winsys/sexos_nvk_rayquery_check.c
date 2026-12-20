@@ -704,6 +704,14 @@ int main(int argc, char **argv)
             setenv("NVK_STOP_STAGE", "sort", 1);
         else if (strcmp(argv[i], "--stop-internal") == 0)
             setenv("NVK_STOP_STAGE", "internal", 1);
+        else if (strcmp(argv[i], "--stop-sortfill") == 0)
+            setenv("NVK_STOP_STAGE", "sortfill", 1);
+        else if (strcmp(argv[i], "--stop-sorthist") == 0)
+            setenv("NVK_STOP_STAGE", "sorthist", 1);
+        else if (strcmp(argv[i], "--stop-sortprefix") == 0)
+            setenv("NVK_STOP_STAGE", "sortprefix", 1);
+        else if (strcmp(argv[i], "--stop-sortscatter1") == 0)
+            setenv("NVK_STOP_STAGE", "sortscatter1", 1);
         else
             STOP(2, "args", 2);
     }
