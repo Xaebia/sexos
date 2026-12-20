@@ -115,7 +115,7 @@ jobs:
     runs-on: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","sexos-mac"]') || 'ubuntu-26.04' }}
     # 23-35 min warm; a cold cargo cache (after a red master) or a slow apt mirror
     # needs more. Rosetta on the Mac is slower.
-    timeout-minutes: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 120 || 60 }}
+    timeout-minutes: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 120 || 90 }}
     steps:
     - uses: actions/checkout@v4
     - uses: ./.github/actions/setup

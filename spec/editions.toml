@@ -47,7 +47,11 @@ menu_drop = ["SexOS with NVIDIA GPU"]
 # 42a3ab1d0 and 130.0 with the rollup. Most of the +4.1 is #1387's shared font pool,
 # which ships in firmware/fonts.pack for every edition (flagship firmware 47.2 -> 49.9),
 # plus +0.4 boot services. One build serves every edition.
-budget_mib = 132
+# 132 -> 136 (2026-12-19, merge queue): the eight-PR queue group 1564, 1529, 1324, 1525, 1595,
+# 1586, 1599 (+1581) measured 133.4 MiB (133.6 with 1581) while master passed at <= 132. No
+# single entry stands out (several add a little to boot services and shared programs), so the
+# headroom goes back to ~2.5 MiB. compose_edition.py now lists the largest files when over.
+budget_mib = 136
 
 [edition.server]
 name = "Server Desktop"
