@@ -4260,3 +4260,20 @@ diff --git a/src/nouveau/compiler/nak/from_nir.rs b/src/nouveau/compiler/nak/fro
                  });
                  self.set_dst(&intrin.def, dst);
              }
+
+diff --git a/src/vulkan/runtime/bvh/leaf.comp b/src/vulkan/runtime/bvh/leaf.comp
+--- a/src/vulkan/runtime/bvh/leaf.comp
++++ b/src/vulkan/runtime/bvh/leaf.comp
+@@ -237,9 +237,9 @@
+ 
+    DEREF(id_ptr).id = is_active ? pack_ir_node_id(dst_offset, node_type) : VK_BVH_INVALID_NODE;
+ 
+-   uvec4 ballot = subgroupBallot(is_active);
+-   if (subgroupElect())
+-      atomicAdd(DEREF(args.header).active_leaf_count, subgroupBallotBitCount(ballot));
++   /* DEBUG no-subgroup probe: each active invocation increments the count. */
++   if (is_active)
++      atomicAdd(DEREF(args.header).active_leaf_count, 1);
+ 
+    atomicMin(DEREF(args.header).min_bounds[0], to_emulated_float(bounds.min.x));
+    atomicMin(DEREF(args.header).min_bounds[1], to_emulated_float(bounds.min.y));
