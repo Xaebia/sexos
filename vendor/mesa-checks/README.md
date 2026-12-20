@@ -1,14 +1,12 @@
 TEST ONLY (x17 test branches, never merge). Prebuilt by the Mesa NVK CI on xirtus/sexos-surculus:
-- nvk_sexos_rayquery_check (FULL scope-GPU fix + stage-stop hooks + radix-sort phase stops):
-  fork Mesa NVK CI run 50589864786 (workflow_dispatch on
-  claude/rtx-nvk-stop-sortphases-probe 1e1fa049c; NVK_RQ_CODE_PAD=1,
-  NVK_RQ_RO_PAD=1, NVK_RQ_DATA_PAD=1;
-  sha256 e8ffff2131eeace875070d0ae80502bfb1c692e4072bae5871f17da0661a01f8).
-  Includes stage-stop hooks --stop-leaves/morton/sort/internal plus new
-  --stop-sortfill (after cmd_fill_buffer_addr), --stop-sorthist, --stop-sortprefix,
-  --stop-sortscatter1 (inside morton_sort; sets stage back to sort).
-  NAK global atomic scope System→GPU, encode ENABLED, PR 1610 copy-wait,
-  --hand-bvh, --empty-build, --wide-blas.
+- nvk_sexos_rayquery_check (FULL scope-GPU fix + stage-stop hooks + scratch sort alignment fix):
+  fork Mesa NVK CI run 50599593220 (workflow_dispatch on
+  claude/rtx-nvk-histalign-probe 56f4bd5c4; NVK_RQ_CODE_PAD=1, NVK_RQ_RO_PAD=1,
+  NVK_RQ_DATA_PAD=1; sha256 7b4e6f3e88ac9f6b89d31e0d1e8b364618186712958cdb8d5b74ef20c619326b).
+  Includes stage-stop/sortphase stops. get_scratch_layout now aligns sort_buffer_offset[0]
+  to requirements.keyvals_alignment (256 vs old offset 76) and sort_internal_offset to
+  requirements.internal_alignment. NAK global atomic scope System→GPU, encode ENABLED,
+  PR 1610 copy-wait, --hand-bvh, --empty-build, --wide-blas.
 - nvk_sexos_compute_check: generic compute sanity from fork Mesa NVK CI run 50538507039
   (same combined driver; sha256 e0a29307276b63f706a197d55a446f21ba09de27225b2563b4f0db14ff7d4caa);
   one 1x1 add-one compute dispatch so a failure here is a general compute problem, not ray
