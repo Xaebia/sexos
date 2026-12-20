@@ -121,14 +121,14 @@ __attribute__((used, retain)) static const char *const nvk_rq_layout_pad[3] = {
  * hit; this referenced .rodata array is the second layout knob (its size is
  * what the CI side varies when looking for a key_bytes-clean link). */
 #ifndef NVK_RQ_RO_PAD
-#define NVK_RQ_RO_PAD 16
+#define NVK_RQ_RO_PAD 49
 #endif
 __attribute__((used, retain)) static const unsigned char nvk_rq_ro_pad[NVK_RQ_RO_PAD] = { 0x52 };
 /* Third layout knob, varied by the CI side: raw never-executed bytes in
  * .text. Small code-size differences move later functions past different
  * alignment boundaries, which changes relative call offsets. */
 #ifndef NVK_RQ_CODE_PAD
-#define NVK_RQ_CODE_PAD 56
+#define NVK_RQ_CODE_PAD 1
 #endif
 #ifdef SEXOS_NVK_RQ_HOST
 __attribute__((used, retain)) static const unsigned char nvk_rq_code_pad[NVK_RQ_CODE_PAD] = { 0x90 };
