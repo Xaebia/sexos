@@ -533,7 +533,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="PATTERN",
-        help="Basename or glob pattern to allowlist (repeatable or comma-separated, e.g. sex-kernel,trampoline).",
+        help="Basename or glob pattern to allowlist (repeatable or comma-separated, e.g. sexos-kernel,trampoline).",
     )
     parser.add_argument(
         "--json-out",

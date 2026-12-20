@@ -187,9 +187,9 @@ class WrpkruSafetyScannerTests(unittest.TestCase):
     def test_allowlisted_kernel_binary_passes_with_audit_note(self) -> None:
         code = b"\x90\x0f\x01\xef\xc3"
         elf = build_minimal_elf64([(PT_LOAD, PF_R | PF_X, 0xFFFFFFFF80000000, code)])
-        path = self._write_elf("boot/sex-kernel", elf)
+        path = self._write_elf("boot/sexos-kernel", elf)
 
-        report = SCANNER.scan_paths([path], allowlist=["sex-kernel"])
+        report = SCANNER.scan_paths([path], allowlist=["sexos-kernel"])
         self.assertTrue(report["summary"]["passed"])
         self.assertEqual(report["summary"]["files_allowlisted"], 1)
         self.assertEqual(report["summary"]["files_violating"], 0)
@@ -197,7 +197,7 @@ class WrpkruSafetyScannerTests(unittest.TestCase):
         self.assertEqual(entry["status"], "allowlisted")
         self.assertTrue(entry["allowlisted"])
         self.assertIsNotNone(entry["audit_note"])
-        self.assertIn("sex-kernel", entry["audit_note"])
+        self.assertIn("sexos-kernel", entry["audit_note"])
         self.assertEqual(len(entry["findings"]), 1)
 
     def test_rdpkru_optional_flag(self) -> None:
@@ -322,7 +322,7 @@ class WrpkruSafetyScannerTests(unittest.TestCase):
         kernel = build_minimal_elf64([(PT_LOAD, PF_R | PF_X, 0xFFFFFFFF80000000, b"\x0f\x01\xef\xc3")])
         bad = build_minimal_elf64([(PT_LOAD, PF_R | PF_X, 0x401000, b"\x90\x0f\x01\xef")])
         (scan_dir / "clean").write_bytes(clean)
-        (scan_dir / "sex-kernel").write_bytes(kernel)
+        (scan_dir / "sexos-kernel").write_bytes(kernel)
         (scan_dir / "bad_user").write_bytes(bad)
 
         json_path = self.tmp_path / "out" / "report.json"
@@ -332,7 +332,7 @@ class WrpkruSafetyScannerTests(unittest.TestCase):
                 [
                     str(scan_dir),
                     "--allowlist",
-                    "sex-kernel",
+                    "sexos-kernel",
                     "--json-out",
                     str(json_path),
                 ]
@@ -353,7 +353,7 @@ class WrpkruSafetyScannerTests(unittest.TestCase):
         (scan_dir / "bad_user").unlink()
         stdout_buf2, stderr_buf2 = io.StringIO(), io.StringIO()
         with redirect_stdout(stdout_buf2), redirect_stderr(stderr_buf2):
-            rc2 = SCANNER.main([str(scan_dir), "--allowlist", "sex-kernel"])
+            rc2 = SCANNER.main([str(scan_dir), "--allowlist", "sexos-kernel"])
         self.assertEqual(rc2, 0)
         self.assertEqual(stderr_buf2.getvalue(), "")
 
