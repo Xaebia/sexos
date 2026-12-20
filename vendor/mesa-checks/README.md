@@ -1,14 +1,13 @@
 TEST ONLY (x17 test branches, never merge). Prebuilt by the Mesa NVK CI on xirtus/sexos-surculus:
-- nvk_sexos_rayquery_check (FULL scope-GPU fix + stage-stop hooks + radix-sort phase stops):
-  fork Mesa NVK CI run 50589864786 (workflow_dispatch on
-  claude/rtx-nvk-stop-sortphases-probe 1e1fa049c; NVK_RQ_CODE_PAD=1,
+- nvk_sexos_rayquery_check (FULL scope-GPU fix + stage-stop hooks + histogram no-SMEM probe):
+  fork Mesa NVK CI run 50595145626 (workflow_dispatch on
+  claude/rtx-nvk-histnosmem-probe db8d3f5d4; NVK_RQ_CODE_PAD=1,
   NVK_RQ_RO_PAD=1, NVK_RQ_DATA_PAD=1;
-  sha256 e8ffff2131eeace875070d0ae80502bfb1c692e4072bae5871f17da0661a01f8).
-  Includes stage-stop hooks --stop-leaves/morton/sort/internal plus new
-  --stop-sortfill (after cmd_fill_buffer_addr), --stop-sorthist, --stop-sortprefix,
-  --stop-sortscatter1 (inside morton_sort; sets stage back to sort).
+  sha256 e503287d23288f5249beb7931db766c7e717d64565b50746dc8751cb252c542f).
+  Includes stage-stop and sortphase stops. histogram.comp now defines
+  RS_HISTOGRAM_DISABLE_SMEM_HISTOGRAM 1 (global-atomic-only path, no shared mem/barriers).
   NAK global atomic scope System→GPU, encode ENABLED, PR 1610 copy-wait,
-  --hand-bvh, --empty-build, --wide-blas.
+  --hand-bvh, --empty-build, --wide-blas. Pilot succeeded; mirror job failed race.
 - nvk_sexos_compute_check: generic compute sanity from fork Mesa NVK CI run 50538507039
   (same combined driver; sha256 e0a29307276b63f706a197d55a446f21ba09de27225b2563b4f0db14ff7d4caa);
   one 1x1 add-one compute dispatch so a failure here is a general compute problem, not ray
