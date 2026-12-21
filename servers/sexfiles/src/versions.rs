@@ -500,4 +500,57 @@ mod tests {
         assert_eq!(read(&mut fs, b"/Docs/a.txt", &v[0].3, 0, &mut old).unwrap() as usize, old.len());
         assert!(old.iter().all(|b| *b == 7));
     }
+
+    /// E1 (Moonshot #8) on the host: the exact x17 probe geometry.
+    /// 2 MiB = 512 blocks; block 1 (bytes 5000..5010) and block 256 (offset 1 << 20)
+    /// are changed. SAVE_VERSION keeps the old file, `last_shared()` is 510 (= 512 - 2),
+    /// and both versions stay readable after a remount.
+    #[test]
+    fn e1_save_version_on_a_two_mebibyte_document_shares_510_blocks_and_survives_remount() {
+        let mut fs = fresh();
+        let size = 512 * BLOCK; // 2 MiB, 512 blocks
+        let mut doc = vec![3u8; size];
+        save_as(&mut fs, &doc, b's', 1_000);
+        fs.commit().unwrap();
+        let before = fs.statfs().free;
+        doc[5000..5010].copy_from_slice(b"0123456789"); // block 1
+        doc[1 << 20] ^= 0xFF; // block 256
+        assert_eq!(save_as(&mut fs, &doc, b's', 2_000), 1, "kept=1");
+        let shared = last_shared();
+        assert_eq!(shared, 510, "512 blocks - 2 changed = 510 shared");
+        let used = before - fs.statfs().free;
+        assert!(used < 512 + 2 + 40, "two versions take {used} blocks, not ~1,024");
+        assert_eq!(get(&mut fs, b"/Docs/a.txt"), doc);
+        let v = page(&mut fs, b"/Docs/a.txt");
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].1, size as u64);
+        let name = v[0].3.clone();
+
+        // Remount: what the x17 reboot does to this same committed tree.
+        let (dev, mem) = fs.into_parts();
+        let mut fs = Fs::mount(dev, mem).unwrap();
+
+        assert_eq!(get(&mut fs, b"/Docs/a.txt"), doc);
+        let v = page(&mut fs, b"/Docs/a.txt");
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].3, name);
+        let mut old = vec![0u8; size];
+        assert_eq!(read(&mut fs, b"/Docs/a.txt", &name, 0, &mut old).unwrap() as usize, size);
+        assert!(old == vec![3u8; size], "the kept version is the pre-change document");
+        let changed = (0..512)
+            .filter(|i| {
+                let a = &doc[*i * BLOCK..(*i + 1) * BLOCK];
+                let b = &old[*i * BLOCK..(*i + 1) * BLOCK];
+                a != b
+            })
+            .count();
+        assert_eq!(changed, 2);
+        fs.verify().unwrap();
+        println!(
+            "[e1.versions] saved=2MiB blocks=512 changed=2 kept=1 shared={} used_blocks={} remount=1 old_bytes={}",
+            shared,
+            used,
+            old.len()
+        );
+    }
 }
