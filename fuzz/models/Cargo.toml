@@ -56,6 +56,10 @@ path = "../../tests/model_program_code.rs"
 name = "model_loom_v2"
 path = "../../tests/model_loom_v2.rs"
 
+[[test]]
+name = "model_loom_authority_lifecycle"
+path = "../../tests/model_loom_authority_lifecycle.rs"
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(kani)"] }
 

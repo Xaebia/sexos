@@ -1,0 +1,40 @@
+==============================================================================
+VARIANT 1  current kernel Generations: claim owner, THEN read generation
+==============================================================================
+reachable states checked before counterexample: 161
+COUNTEREXAMPLE: create(1) returned cap(object 0, generation 2); the object is now owned by pd 2 at the SAME generation -> OBJECTS.live(cap) == true
+trace:
+   1. A: reads owner[0] == FREE
+      -> owner[0]=FREE gen[0]=1 ra=None rc=None pcs=(1,0,0)
+   2. A: CAS owner[0] FREE -> 1 succeeds
+      -> owner[0]=1 gen[0]=1 ra=None rc=None pcs=(2,0,0)
+   3. T: end_incarnation(1) bumps incarnation[1]
+      -> owner[0]=1 gen[0]=1 ra=None rc=None pcs=(2,1,0)
+   4. T: scan reads owner[0] = 1
+      -> owner[0]=1 gen[0]=1 ra=None rc=None pcs=(2,2,0)
+   5. T: owner read was pd 1 -> call destroy(0)
+      -> owner[0]=1 gen[0]=1 ra=None rc=None pcs=(2,3,0)
+   6. T: destroy(0) bumps generation 1 -> 2
+      -> owner[0]=1 gen[0]=2 ra=None rc=None pcs=(2,4,0)
+   7. A: loads object_generation[0] = 2
+      -> owner[0]=1 gen[0]=2 ra=None rc=None pcs=(3,4,0)
+   8. A: create(1) RETURNS cap(object 0, generation 2)
+      -> owner[0]=1 gen[0]=2 ra=2 rc=None pcs=(4,4,0)
+   9. T: destroy(0) stores owner FREE
+      -> owner[0]=FREE gen[0]=2 ra=2 rc=None pcs=(4,5,0)
+  10. C: reads owner[0] == FREE
+      -> owner[0]=FREE gen[0]=2 ra=2 rc=None pcs=(4,5,1)
+  11. C: CAS owner[0] FREE -> 2 succeeds
+      -> owner[0]=2 gen[0]=2 ra=2 rc=None pcs=(4,5,2)
+
+This is one legal interleaving of the three threads.  A create()'s owner CAS
+and its later generation load are distinct atomic steps; end_incarnation(1)
+bumped and freed the object inside that window, and create(2) then reused the
+object at the generation A had already loaded into its capability.
+
+==============================================================================
+VARIANT 2  fixed: (generation, owner) in ONE atomic word; CAS each update
+==============================================================================
+reachable states checked (exhaustive, no depth bound): 152
+violations: 0
+SAFE holds in every reachable state of this model.
