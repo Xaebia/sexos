@@ -79,6 +79,7 @@ compile_error!("Mesa add-one and shader-free C7C0 controls require separate fres
 compile_error!("NVK execution preflight requires a standalone diagnostic without NVK services");
 
 extern crate alloc;
+mod reset;
 mod hdmi_probe;
 mod firmware_files;
 #[cfg(feature = "diagnostic-hdmi-scdc-readback")]
@@ -99,11 +100,11 @@ mod compute_smoke;
 mod copy_preflight;
 mod inventory;
 mod nvk_device_info;
-#[cfg(feature = "diagnostic-gr-preflight")]
+#[cfg(any(feature = "diagnostic-gr-preflight", feature = "nvk-program-service"))]
 mod graphics_smoke;
 #[cfg(feature = "diagnostic-gr-golden")]
 mod graphics_golden;
-#[cfg(feature = "diagnostic-gr-golden-fresh-vas")]
+#[cfg(any(feature = "diagnostic-gr-golden-fresh-vas", feature = "nvk-program-service"))]
 mod graphics_fresh_vas;
 #[cfg(any(
     feature = "diagnostic-compute-gr-fresh-token",
@@ -113,6 +114,7 @@ mod token_serial;
 #[cfg(any(
     feature = "diagnostic-compute-gr-child",
     feature = "diagnostic-compute-gr-fresh-c56f",
+    feature = "nvk-program-service",
 ))]
 mod compute_child;
 #[cfg(feature = "diagnostic-boot-vtd-samples")]
@@ -144,9 +146,9 @@ mod nvk_v2_startup_batch;
 mod nvk_submit;
 #[cfg(any(feature = "nvk-v3-fixture", feature = "nvk-program-service"))]
 mod nvk_v3_fixture;
-#[cfg(feature = "diagnostic-nvk-program-channels")]
+#[cfg(any(feature = "diagnostic-nvk-program-channels", feature = "nvk-program-service"))]
 mod program_channel;
-#[cfg(any(feature = "gpu-clean-release", feature = "nvk-resource-v2-plan", feature = "diagnostic-vram-alloc", feature = "diagnostic-vram-memlist", feature = "diagnostic-gsp-reload", feature = "diagnostic-sysmem-copy", feature = "diagnostic-compute-admission", feature = "diagnostic-compute-gr-child", feature = "diagnostic-compute-gr-fresh-c56f", feature = "diagnostic-hdmi-prepare", feature = "diagnostic-hdmi-scdc-readback", feature = "diagnostic-hdmi-i2c-402c-ports", feature = "diagnostic-hdmi-i2c-402c-read"))]
+#[cfg(any(feature = "gpu-clean-release", feature = "nvk-program-service", feature = "nvk-resource-v2-plan", feature = "diagnostic-vram-alloc", feature = "diagnostic-vram-memlist", feature = "diagnostic-gsp-reload", feature = "diagnostic-sysmem-copy", feature = "diagnostic-compute-admission", feature = "diagnostic-compute-gr-child", feature = "diagnostic-compute-gr-fresh-c56f", feature = "diagnostic-hdmi-prepare", feature = "diagnostic-hdmi-scdc-readback", feature = "diagnostic-hdmi-i2c-402c-ports", feature = "diagnostic-hdmi-i2c-402c-read"))]
 mod vtd_guard;
 #[cfg(any(feature = "diagnostic-gsp-reload", feature = "diagnostic-copy-gsp-unload", feature = "gpu-clean-release"))]
 mod reload;
@@ -173,9 +175,7 @@ use sex_pdx::pci_command as c;
 use sex_pdx::serial_record as log;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// 64 KiB, plus room for the NVK v3 service lanes (four boxed `Service`s of ~145 KiB
-/// each) when they are built.
-const HEAP_BYTES: usize = if cfg!(feature = "nvk-program-service") { 1024 * 1024 } else { 64 * 1024 };
+const HEAP_BYTES: usize = 2 * 1024 * 1024;
 #[repr(align(4096))]
 #[allow(dead_code)]
 struct HeapBytes([u8; HEAP_BYTES]);
@@ -351,6 +351,9 @@ fn nvk_info_epochs() -> Option<nvk_device_info::Epochs> {
 static NVK_IDENTITY: AtomicU64 = AtomicU64::new(0);
 
 fn reply_or_reject(message: sex_pdx::PdxMessage) {
+    if message.type_id == sex_pdx::power::OP_DEVICE_SLEEP && message.caller_pd == 0 {
+        return;
+    }
     // Hybrid graphics: a run that cannot unload GSP cleanly holds the GPU.
     if message.type_id == n::RELEASE_OP {
         log!("[nvidia.release] answer=busy reason=build_or_state_holds_gpu");
@@ -486,11 +489,17 @@ impl IdleDiagnostics {
     }
 }
 
+#[inline(never)]
 fn serve_rm_events(session: &mut Session<'_, '_>, bar0: &mut Bar0, hotplug: &mut [HdmiHotplug]) -> ! {
     let mut diagnostics = IdleDiagnostics::new(session);
     let mut fault_logged = false;
     loop {
         reject_unimplemented_requests();
+        if !reset::check_bar0_health(bar0) {
+            let outcome = reset::handle_device_fault(reset::FaultKind::Bar0Lost, bar0);
+            log!("[nvidia.rm.events] fault=bar0_lost recovery={:?}", outcome);
+            park()
+        }
         // Clear coalesced notifications before a timed wait; a leftover bit
         // otherwise wakes it immediately on every pass.
         let _ = sex_pdx::device::irq_take();
@@ -498,7 +507,9 @@ fn serve_rm_events(session: &mut Session<'_, '_>, bar0: &mut Bar0, hotplug: &mut
         let handled = match session.poll_events(bar0, &mut Tsc, BUDGET) {
             Ok(count) => count,
             Err(error) => {
-                log!("[nvidia.rm.events] stopped reason={:?}", error);
+                let kind = reset::classify_error(&error);
+                let outcome = reset::handle_device_fault(kind, bar0);
+                log!("[nvidia.rm.events] stopped reason={:?} recovery={:?}", error, outcome);
                 park()
             }
         };
@@ -778,6 +789,43 @@ pub extern "C" fn _start() -> ! {
     });
     if boot_console.is_none() { log!("[nvidia.boot_console] inventory=unknown"); }
 
+    // Firmware: the pack BOOT loaded, each file checked against its pin.
+    // Check NVGSP.PAK availability BEFORE enabling PCI Memory Decode / Bus Master
+    // (`NIC_BITS`) or touching BAR0 so systems without NVIDIA firmware release the
+    // GPU lease cleanly into D3cold without leaving bus-master enabled.
+    let bytes: &'static [u8] = match region(n::SLOT_FIRMWARE, QUERY_VIEW | READ) {
+        Some(v) => unsafe { core::slice::from_raw_parts(v.virtual_address as *const u8, v.length as usize) },
+        None => match firmware_files::load() {
+            Ok(b) => b,
+            Err(why) => {
+                reset::report_client_holds(0);
+                let _ = c::lease_release(n::SLOT);
+                log!("[nvidia.gsp.failed] step=firmware reason=no_pack module={} files={}", n::FIRMWARE_MODULE, why);
+                park()
+            }
+        },
+    };
+    let p = match Pack::parse(bytes) {
+        Ok(p) if !p.is_empty() => p,
+        Ok(_) => {
+            let _ = c::lease_release(n::SLOT);
+            log!("[nvidia.gsp.failed] step=firmware reason=pack_empty hint=run_scripts/fetch_nvidia_gsp_firmware.sh_before_building");
+            park()
+        }
+        Err(e) => {
+            let _ = c::lease_release(n::SLOT);
+            log!("[nvidia.gsp.failed] step=firmware reason={:?}", e);
+            park()
+        }
+    };
+    let (Some(booter_load), Some(bootloader), Some(gsp)) =
+        (firmware(&p, pack::BOOTER_LOAD), firmware(&p, pack::BOOTLOADER), firmware(&p, pack::GSP_RM)) else {
+        let _ = c::lease_release(n::SLOT);
+        park()
+    };
+    let booter_unload = firmware(&p, pack::BOOTER_UNLOAD);
+    let f = Firmware { booter_load, booter_unload, bootloader, gsp };
+
     // Enable Memory Space decode and Bus Master BEFORE touching BAR0: firmware
     // on Optimus laptops often leaves the dGPU with Memory Decode off.
     #[cfg(any(feature = "diagnostic-gsp-reload", feature = "diagnostic-copy-gsp-unload", feature = "gpu-clean-release"))]
@@ -819,24 +867,6 @@ pub extern "C" fn _start() -> ! {
     #[cfg(feature = "diagnostic-copy-gsp-unload")]
     if chip.chipset == 0x174 { observe_sor_bank(&mut bar0, "pre_gsp"); }
 
-    // Firmware: the pack BOOT loaded, each file checked against its pin.
-    // Without a BOOT module (the default entry), read it from the ESP through Files.
-    let bytes: &'static [u8] = match region(n::SLOT_FIRMWARE, QUERY_VIEW | READ) {
-        Some(v) => unsafe { core::slice::from_raw_parts(v.virtual_address as *const u8, v.length as usize) },
-        None => match firmware_files::load() {
-            Ok(b) => b,
-            Err(why) => { log!("[nvidia.gsp.failed] step=firmware reason=no_pack module={} files={}", n::FIRMWARE_MODULE, why); park() }
-        },
-    };
-    let p = match Pack::parse(bytes) {
-        Ok(p) if !p.is_empty() => p,
-        Ok(_) => { log!("[nvidia.gsp.failed] step=firmware reason=pack_empty hint=run_scripts/fetch_nvidia_gsp_firmware.sh_before_building"); park() }
-        Err(e) => { log!("[nvidia.gsp.failed] step=firmware reason={:?}", e); park() }
-    };
-    let (Some(booter_load), Some(bootloader), Some(gsp)) =
-        (firmware(&p, pack::BOOTER_LOAD), firmware(&p, pack::BOOTLOADER), firmware(&p, pack::GSP_RM)) else { park() };
-    let booter_unload = firmware(&p, pack::BOOTER_UNLOAD);
-    let f = Firmware { booter_load, booter_unload, bootloader, gsp };
     let sizes = match Sizes::for_firmware(&chip, &f) {
         Ok(s) => s,
         Err(e) => { log!("[nvidia.gsp.failed] step=firmware reason={:?}", e); park() }
@@ -859,6 +889,7 @@ pub extern "C" fn _start() -> ! {
         Err(e) => { log!("[nvidia.gsp.failed] step=dma reason={:?} pool={} need={}", e, pool.length, sizes.total()); park() }
     };
     #[cfg(feature = "diagnostic-ga104-flush-page")]
+    #[allow(unused_variables, unused_mut)]
     let (mut flush_dma, flush_readback, runtime_dma) = if chip.chipset == 0x174 {
         use sex_gpu_nv::flush_page::{self, PAGE_BYTES};
         let iommu = sex_pdx::dma_lend::info();
@@ -1326,10 +1357,11 @@ pub extern "C" fn _start() -> ! {
             serve_rm_events(&mut fresh_session, &mut bar0, &mut hotplug);
         }
         #[cfg(all(feature = "gpu-clean-release", not(feature = "diagnostic-gsp-reload")))]
-        if let Some((session, _)) = session {
+        if let Some((session, info)) = session {
             let console_empty = cfg.system.boot_console.is_none_or(|console| console.bytes() == 0);
             release_when_asked(session, &mut bar0, chip, &report, console_empty, framebuffer_disjoint,
-                &vbios[..report.vbios_len], booter_unload, baseline, &mut hotplug)
+                &vbios[..report.vbios_len], booter_unload, baseline, &mut hotplug,
+                info, id.vendor, id.product, bars, runtime_dma)
         }
         #[cfg(not(any(feature = "diagnostic-gsp-reload", feature = "gpu-clean-release")))]
         if let Some((mut session, _)) = session {
@@ -1347,16 +1379,48 @@ fn release_when_asked(
     mut session: Session<'_, '_>, bar0: &mut Bar0, chip: Chip, report: &Report, console_empty: bool,
     framebuffer_disjoint: Result<bool, u64>, rom: &[u8], booter_unload: Option<&[u8]>,
     baseline: Result<sex_pdx::dma_lend::VtdFaultCounts, sex_gpu_nv::Error>, hotplug: &mut [HdmiHotplug],
+    info: rm::StaticInfo, vendor: u16, product: u16, bars: n::Bars, runtime_dma: sex_gpu_nv::Dma<'static>,
 ) -> ! {
     let qualified = framebuffer_disjoint == Ok(true) && console_empty
         && chip.chipset == 0x174 && !report.boot_fault_seen && !report.unloaded_wpr2;
     let bios = Vbios::parse(rom);
     match (qualified, booter_unload, bios) {
         (true, Some(unload), Ok(bios)) => {
-            let request = serve_until_release(&mut session, bar0, hotplug);
+            #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+            let mut nvk_rt = program_channel::try_open_v3_service(
+                &mut session,
+                bar0,
+                report,
+                chip,
+                info,
+                vendor,
+                product,
+                bars,
+                framebuffer_disjoint.ok(),
+                runtime_dma,
+            )
+            .map_err(|error| {
+                log!("[nvidia.nvk.v3] unavailable reason={:?}", error);
+                error
+            })
+            .ok();
+            #[cfg(not(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels"))))]
+            let _ = (info, vendor, product, bars, runtime_dma);
+            let request = serve_until_release(
+                &mut session,
+                bar0,
+                hotplug,
+                #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+                nvk_rt.as_deref_mut(),
+            );
+            #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+            if let Some(mut rt) = nvk_rt {
+                rt.close_for_release(&mut session, bar0);
+            }
             clean_release(session, bar0, chip, baseline, &bios, unload, request)
         }
         (qualified, unload, _) => {
+            let _ = (info, vendor, product, bars, runtime_dma);
             log!("[nvidia.release] unavailable qualified={} unload_image={} framebuffer_disjoint={:?}",
                 qualified as u8, unload.is_some() as u8, framebuffer_disjoint);
             serve_rm_events(&mut session, bar0, hotplug);
@@ -1364,27 +1428,96 @@ fn release_when_asked(
     }
 }
 
-/// Hybrid graphics: serve RM events until the broker asks this run to give
-/// the GPU back with the generation this run holds.
+/// Hybrid graphics: serve RM events, `OP_DEVICE_SLEEP`, and NVK v3 programs
+/// until the broker asks this run to give the GPU back with the generation it holds.
 #[cfg(feature = "gpu-clean-release")]
-fn serve_until_release(session: &mut Session<'_, '_>, bar0: &mut Bar0, hotplug: &mut [HdmiHotplug]) -> sex_pdx::PdxMessage {
+#[inline(never)]
+fn serve_until_release(
+    session: &mut Session<'_, '_>,
+    bar0: &mut Bar0,
+    hotplug: &mut [HdmiHotplug],
+    #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+    mut nvk_rt: Option<&mut program_channel::LiveNvkV3<'static>>,
+) -> sex_pdx::PdxMessage {
     log!("[nvidia.release] ready holds=0");
     // Same idle work as serve_rm_events (HDMI hot-plug reports included):
     // this is the default build's serve loop now.
     let mut diagnostics = IdleDiagnostics::new(session);
+    #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+    let mut last_clients = 0u8;
     loop {
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
+            if m.type_id == sex_pdx::power::OP_DEVICE_SLEEP && m.caller_pd == 0 {
+                let asleep = m.arg0 == 1;
+                #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+                if let Some(rt) = nvk_rt.as_deref_mut() {
+                    rt.service.set_irq_masked(bar0, asleep);
+                }
+                if !asleep && !reset::check_bar0_health(bar0) {
+                    let outcome = reset::handle_device_fault(reset::FaultKind::Bar0Lost, bar0);
+                    log!("[nvidia.sleep] wake_fault=bar0_lost recovery={:?}", outcome);
+                    park()
+                }
+                log!("[nvidia.sleep] asleep={}", asleep as u8);
+                continue;
+            }
+            #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+            if m.type_id == n::v3::OP {
+                if let Some(rt) = nvk_rt.as_deref_mut() {
+                    let value = rt.service.handle(session, bar0, &mut rt.clock, m);
+                    let count = rt.service.active_client_count().min(31) as u8;
+                    if count != last_clients {
+                        last_clients = count;
+                        reset::report_client_holds(count);
+                    }
+                    let _ = sex_pdx::pdx_reply(m.caller_pd, value);
+                } else {
+                    reply_or_reject(m);
+                }
+                continue;
+            }
+            #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+            if m.type_id == sex_pdx::app_lifecycle::OP_APP_EXIT
+                && m.caller_pd == 0
+                && m.arg2 == sex_pdx::app_lifecycle::EXIT_WATCHED
+                && m.arg0 != 0
+                && m.arg0 <= u64::from(u32::MAX)
+                && m.arg1 != 0
+                && m.arg1 <= u64::from(u32::MAX)
+            {
+                if let Some(rt) = nvk_rt.as_deref_mut() {
+                    rt.service.owner_exit(session, bar0, &mut rt.clock, m.arg0 as u32, m.arg1 as u32);
+                    let count = rt.service.active_client_count().min(31) as u8;
+                    if count != last_clients {
+                        last_clients = count;
+                        reset::report_client_holds(count);
+                    }
+                }
+                continue;
+            }
             if m.type_id != n::RELEASE_OP { reply_or_reject(m); continue; }
             let held = c::lease(n::SLOT);
+            #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+            let holds = nvk_rt.as_ref().map_or(0, |rt| rt.service.active_client_count());
+            #[cfg(not(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels"))))]
+            let holds = 0usize;
             let valid = m.arg0 == n::RELEASE_VERSION && m.arg2 == 0
                 && held.is_ok_and(|s| s.held && u64::from(s.generation) == m.arg1);
-            if valid { return m; }
-            log!("[nvidia.release] refused caller={} version={} generation={} lease={:?}", m.caller_pd, m.arg0, m.arg1, held);
+            if valid && holds == 0 { return m; }
+            log!("[nvidia.release] refused caller={} version={} generation={} holds={} lease={:?}",
+                m.caller_pd, m.arg0, m.arg1, holds, held);
             let _ = sex_pdx::pdx_reply(m.caller_pd, n::RELEASE_BUSY);
+        }
+        if !reset::check_bar0_health(bar0) {
+            let outcome = reset::handle_device_fault(reset::FaultKind::Bar0Lost, bar0);
+            log!("[nvidia.release] fault=bar0_lost recovery={:?}", outcome);
+            park()
         }
         let _ = sex_pdx::device::irq_take();
         if let Err(error) = session.poll_events(bar0, &mut Tsc, 64) {
-            log!("[nvidia.release] stopped events={:?} holding=1", error);
+            let kind = reset::classify_error(&error);
+            let outcome = reset::handle_device_fault(kind, bar0);
+            log!("[nvidia.release] stopped events={:?} holding=1 recovery={:?}", error, outcome);
             park()
         }
         diagnostics.tick(session, bar0, hotplug, true);
@@ -1396,6 +1529,7 @@ fn serve_until_release(session: &mut Session<'_, '_>, bar0: &mut Bar0, hotplug: 
 /// lease back, answer RELEASED and end, so the kernel restarts this service
 /// dormant. Any failure keeps the lease (the GPU stays powered) and answers busy.
 #[cfg(feature = "gpu-clean-release")]
+#[inline(never)]
 fn clean_release(
     session: Session<'_, '_>, bar0: &mut Bar0, chip: Chip,
     baseline: Result<sex_pdx::dma_lend::VtdFaultCounts, sex_gpu_nv::Error>,
@@ -1463,6 +1597,7 @@ fn report_board_routes(rom: &[u8], chip: Chip, bar0: &mut Bar0) -> Vec<HdmiHotpl
 
 /// Stage N4c: ask GSP-RM what it found, then open our own client, device and subdevice
 /// and read the display engine's shape (heads), which N5 builds on.
+#[inline(never)]
 fn rm_bringup<'m, 'dma>(
     bar0: &mut Bar0, clock: &mut impl Clock, mem: &'m mut Memory<'dma>, report: &Report, chip: Chip,
     boot_framebuffers_disjoint: Option<bool>,
