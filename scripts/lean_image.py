@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -89,6 +90,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="run scripts/entrypoint_build.sh first (takes the normal ~25 min build)")
     ap.add_argument("--no-iso", action="store_true",
                     help="compose and rebuild boot.img, but do not pack the ISO")
+    ap.add_argument("--keep-program", action="append", default=[], metavar="NAME",
+                    help="with e3/e2e3, also copy root/programs/NAME (e.g. tether: "
+                         "without it the x17's default startup cannot reconnect after reboot)")
     a = ap.parse_args(argv)
 
     if a.build:
@@ -118,6 +122,30 @@ def main(argv: list[str] | None = None) -> int:
     # compose() writes into a fresh directory and never follows hard links back
     # into the build.  boot.img is rebuilt from the composed limine.cfg below.
     manifest = V.compose(ROOT, root, out, a.variant, check)
+    if a.keep_program:
+        if not manifest["e3_program_store_diet"]:
+            print("lean-image: --keep-program only applies to e3/e2e3", file=sys.stderr)
+            return 2
+        extras = []
+        for name in a.keep_program:
+            if "/" in name or name in (".", ".."):
+                print(f"lean-image: bad program name: {name!r}", file=sys.stderr)
+                return 2
+            src = root / "programs" / name
+            if not src.is_file():
+                print(f"lean-image: build has no programs/{name}", file=sys.stderr)
+                return 2
+            dst = out / "iso_root" / "programs" / name
+            if not dst.exists():
+                shutil.copy2(src, dst)
+                extras.append(name)
+        manifest["extra_programs"] = sorted(set(extras))
+        prog_files = [p for p in (out / "iso_root" / "programs").iterdir() if p.is_file()]
+        manifest["programs"] = len(prog_files)
+        manifest["files"] = sum(1 for p in (out / "iso_root").rglob("*") if p.is_file())
+        manifest["payload_bytes"] = sum(p.stat().st_size for p in (out / "iso_root").rglob("*")
+                                       if p.is_file())
+        (out / "variant.json").write_text(json.dumps(manifest, indent=2) + "\n")
     boot_out = rebuild_boot_image(out)
     artifacts = {"boot_img": artifact(boot_out, out)}
     if limine is not None:

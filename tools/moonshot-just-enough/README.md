@@ -125,3 +125,8 @@ On installed x17 the check is at **/bin/nvk_sexos_rayquery_check** (written by
 `tools/x17_release.py`); a live QEMU ISO boot has no `/programs` mount — typing
 `run /programs/nvk_sexos_rayquery_check` there says "not found". Use
 `run /bin/nvk_sexos_rayquery_check` after staging the composed image.
+
+For an x17 test that needs remote typing after reboot, compose e2e3 with
+`--keep-program tether`: the default quiet startup (`DEFAULT_STARTUP_MASK`) starts
+Tether, so pruning all `/bin` programs without it loses the Tether connection.
+The packed ISO with check+tether is 149,258,240 B (vs 148,164,608 B check-only).

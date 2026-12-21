@@ -57,7 +57,7 @@ class LeanImageTarget(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def invoke(self, variant: str):
+    def invoke(self, variant: str, *extra_args: str):
         # The boot image builder is exercised by make_boot_image's own consumers;
         # here only the wrapper/provenance path is under test.
         def fake_boot(out: Path) -> Path:
@@ -68,7 +68,7 @@ class LeanImageTarget(unittest.TestCase):
 
         with mock.patch.object(L, "rebuild_boot_image", side_effect=fake_boot):
             return L.main([variant, "--root", str(self.root), "--check", str(self.check),
-                           "--out", str(self.out), "--no-iso"])
+                           "--out", str(self.out), "--no-iso", *extra_args])
 
     def test_e2_goes_through_the_lean_target_and_records_artifacts(self):
         self.assertEqual(self.invoke("e2"), 0)
@@ -92,6 +92,13 @@ class LeanImageTarget(unittest.TestCase):
         self.assertEqual(m["programs"], 1)
         self.assertEqual(m["e3_program_store_diet"], True)
         self.assertTrue((self.out / "iso_root/programs" / "nvk_sexos_rayquery_check").is_file())
+
+    def test_e3_can_keep_remote_control_program(self):
+        self.assertEqual(self.invoke("e2e3", "--keep-program", "tether"), 0)
+        m = json.loads((self.out / "lean-image.json").read_text())
+        self.assertEqual(m["programs"], 2)
+        self.assertEqual(m["extra_programs"], ["tether"])
+        self.assertTrue((self.out / "iso_root/programs/tether").is_file())
 
     def test_refuses_to_overwrite_existing_output(self):
         self.assertEqual(self.invoke("e1"), 0)
