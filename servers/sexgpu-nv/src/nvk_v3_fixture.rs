@@ -46,10 +46,20 @@ use sex_pdx::{
     serial_record as log,
     PdxMessage,
 };
+#[cfg(feature = "nvk-v3-wait-stats")]
+use super::nvk_wait_stats::{classify, Wake, WaitStats};
 
 const LABEL: &str = "[nvidia.nvk.v3]";
 /// WaitPoint holds its reply at most this long before WAIT_AGAIN.
 const WAIT_BOUND_MS: u64 = 200;
+/// Iterations of the pre-sleep spin in `wait()` (the ~150 us adaptive spin).
+/// Production: 4096. W1a-v4: the lab-only measurement feature
+/// `nvk-v3-wait-stats` skips the spin (0 iterations) so `wait()` reaches
+/// `wait_step` instead of satisfying the point inside the spin. On x17
+/// v575..v577 every sweep completion landed inside this spin (fast_spin 0 for
+/// the one-push v1, 48..64 for the hot 3D-push batch v3), so no kernel wait was
+/// ever measured. With the feature off this is exactly 4096, as before.
+const WAIT_SPIN_ITERS: u32 = if cfg!(feature = "nvk-v3-wait-stats") { 0 } else { 4096 };
 /// A departed or closing owner's sealed work gets this long before teardown.
 const EXIT_DRAIN_MS: u64 = 1_000;
 /// Maximum number of concurrent independent Vulkan client sessions.
@@ -160,6 +170,9 @@ pub(super) struct Service<'a> {
     /// Hotpath counters for rate-limiting serial logs.
     kick_count: u64,
     wait_done_count: u64,
+    /// W1a: feature-gated WaitPoint wake-source + TSC latency accounting.
+    #[cfg(feature = "nvk-v3-wait-stats")]
+    w1a: WaitStats,
 }
 
 struct ServiceRings<'s> {
@@ -433,6 +446,8 @@ impl<'a> Service<'a> {
             page_base: 0,
             kick_count: 0,
             wait_done_count: 0,
+            #[cfg(feature = "nvk-v3-wait-stats")]
+            w1a: WaitStats::new(),
         })
     }
 
@@ -827,7 +842,7 @@ impl<'a> Service<'a> {
         let started = sex_pdx::get_ticks();
         while self.completed(k) < sealed && sex_pdx::get_ticks().wrapping_sub(started) < limit_ms {
             let _ = check_events(session, bar0, clock);
-            self.wait_step(bar0, clock, 10);
+            self.wait_step(bar0, clock, 10, None);
         }
         self.completed(k) >= sealed
     }
@@ -1145,10 +1160,26 @@ impl<'a> Service<'a> {
 
     /// Sleep briefly for GPU completion: uses the armed Graphics non-stall MSI
     /// interrupt (5–8 µs wake) when available, otherwise `clock.wait()`.
-    fn wait_step(&mut self, bar0: &mut Bar0, clock: &mut GuardClock, max_ms: u64) -> bool {
+    fn wait_step(&mut self, bar0: &mut Bar0, clock: &mut GuardClock, max_ms: u64, track: Option<usize>) -> bool {
+        let _ = track;
         if let Some(irq) = self.irq {
+            #[cfg(feature = "nvk-v3-wait-stats")]
+            let w1a_t0 = sex_pdx::get_ticks();
+            #[cfg(feature = "nvk-v3-wait-stats")]
+            let w1a_slept = sex_pdx::sys_wait_self_ticks(max_ms.max(1));
+            #[cfg(not(feature = "nvk-v3-wait-stats"))]
             let _ = sex_pdx::sys_wait_self_ticks(max_ms.max(1));
             let taken = device::irq_take();
+            #[cfg(feature = "nvk-v3-wait-stats")]
+            if let Some(k) = track {
+                let elapsed = sex_pdx::get_ticks().wrapping_sub(w1a_t0);
+                let wake = if w1a_slept.is_err() {
+                    Wake::Error
+                } else {
+                    classify(taken, irq.bits, max_ms.max(1), elapsed)
+                };
+                self.w1a.wake(k, wake);
+            }
             if taken & irq.bits != 0 {
                 match irq.route.service(bar0) {
                     Ok(NonstallService::Completed | NonstallService::Spurious) => {}
@@ -1171,7 +1202,25 @@ impl<'a> Service<'a> {
             }
             true
         } else {
-            clock.wait().is_ok()
+            #[cfg(feature = "nvk-v3-wait-stats")]
+            {
+                let t0 = sex_pdx::get_ticks();
+                let ok = clock.wait().is_ok();
+                if let Some(k) = track {
+                    let elapsed = sex_pdx::get_ticks().wrapping_sub(t0);
+                    let wake = if ok {
+                        classify(0, 0, super::vtd_guard::TIMER_SLICE_MS, elapsed)
+                    } else {
+                        Wake::Error
+                    };
+                    self.w1a.wake(k, wake);
+                }
+                ok
+            }
+            #[cfg(not(feature = "nvk-v3-wait-stats"))]
+            {
+                clock.wait().is_ok()
+            }
         }
     }
 
@@ -1186,11 +1235,15 @@ impl<'a> Service<'a> {
         let Some(c) = self.contexts[k] else { return v3::STALE };
         let slot = c.slot;
         let started = sex_pdx::get_ticks();
+        #[cfg(feature = "nvk-v3-wait-stats")]
+        let w1a_started = crate::rdtsc();
+        #[cfg(feature = "nvk-v3-wait-stats")]
+        self.w1a.call(k);
         // Adaptive sub-millisecond spin (~150 us) before entering kernel MSI sleep:
         // RTX 3070 frames at P0 boost typically retire in 15-50 us, avoiding a
         // full scheduler sleep/wakeup roundtrip on every frame.
         if self.queues.lost(slot).unwrap_or(0) == 0 {
-            for i in 0..4096u32 {
+            for i in 0..WAIT_SPIN_ITERS {
                 if (i & 15) == 0 && self.completed(k) >= point {
                     self.publish_status();
                     self.wait_done_count = self.wait_done_count.wrapping_add(1);
@@ -1201,6 +1254,11 @@ impl<'a> Service<'a> {
                             LABEL, k, point, word, i, self.wait_done_count
                         );
                     }
+                    #[cfg(feature = "nvk-v3-wait-stats")]
+                    {
+                        self.w1a.done_spin(k, crate::rdtsc().wrapping_sub(w1a_started).min(u32::MAX as u64) as u32);
+                        self.w1a_maybe_report();
+                    }
                     return v3::WAIT_DONE;
                 }
                 core::hint::spin_loop();
@@ -1208,10 +1266,20 @@ impl<'a> Service<'a> {
         }
         loop {
             if self.queues.lost(slot).unwrap_or(0) != 0 {
+                #[cfg(feature = "nvk-v3-wait-stats")]
+                {
+                    self.w1a.lost(k);
+                    self.w1a_maybe_report();
+                }
                 return v3::LOST;
             }
             if let Err(error) = check_events(session, bar0, clock) {
                 log!("{} phase=wait_events point={} reason={:?}", LABEL, point, error);
+                #[cfg(feature = "nvk-v3-wait-stats")]
+                {
+                    self.w1a.lost(k);
+                    self.w1a_maybe_report();
+                }
                 return v3::LOST;
             }
             let completed = self.completed(k);
@@ -1232,6 +1300,12 @@ impl<'a> Service<'a> {
                         self.wait_done_count
                     );
                 }
+                #[cfg(feature = "nvk-v3-wait-stats")]
+                {
+                    let wake = self.w1a.last();
+                    self.w1a.done(k, crate::rdtsc().wrapping_sub(w1a_started).min(u32::MAX as u64) as u32, wake);
+                    self.w1a_maybe_report();
+                }
                 return v3::WAIT_DONE;
             }
             let elapsed = sex_pdx::get_ticks().wrapping_sub(started);
@@ -1245,10 +1319,20 @@ impl<'a> Service<'a> {
                     sealed,
                     self.channel.pending(bar0)
                 );
+                #[cfg(feature = "nvk-v3-wait-stats")]
+                {
+                    self.w1a.again(k);
+                    self.w1a_maybe_report();
+                }
                 return v3::WAIT_AGAIN;
             }
             let rem = WAIT_BOUND_MS.saturating_sub(elapsed).min(20);
-            if !self.wait_step(bar0, clock, rem) {
+            if !self.wait_step(bar0, clock, rem, Some(k)) {
+                #[cfg(feature = "nvk-v3-wait-stats")]
+                {
+                    self.w1a.lost(k);
+                    self.w1a_maybe_report();
+                }
                 return v3::LOST;
             }
         }
@@ -1263,6 +1347,8 @@ impl<'a> Service<'a> {
         why: &str,
     ) {
         let started = sex_pdx::get_ticks();
+        #[cfg(feature = "nvk-v3-wait-stats")]
+        self.w1a_report("close");
         let mut all_drained = true;
         for k in 0..MAX_CONTEXTS {
             if self.contexts[k].is_some_and(|c| c.owner_pd == caller) {
@@ -1427,6 +1513,49 @@ impl<'a> Service<'a> {
             return;
         }
         self.close_session(session, bar0, clock, target, "owner_exit");
+    }
+}
+
+#[cfg(feature = "nvk-v3-wait-stats")]
+impl Service<'_> {
+    /// W1a: one summary line for this lane, then one line per used context.
+    /// `why` is `periodic` (every 256 calls) or `close` (close_session).
+    fn w1a_report(&self, why: &str) {
+        let s = &self.w1a;
+        let lane = self.page_base / MAX_CONTEXTS;
+        let armed = self.irq.is_some() as u8;
+        let per_us = crate::TSC_PER_US.load(Ordering::Relaxed).max(1);
+        log!(
+            "{} w1a phase=summary why={} lane={} irq={} calls={} done={} again={} lost={} spin={} steps={} w_irq={} w_timer={} w_inbox={} w_other={} w_err={} d_irq={} d_timer={} d_inbox={} d_other={} d_err={} noprogress={} samples={} overflow={} p50={} p95={} p99={} max={} tsc_per_us={}",
+            LABEL, why, lane, armed,
+            s.calls, s.done, s.again, s.lost, s.spin_done, s.steps,
+            s.wakes[Wake::Irq.index()], s.wakes[Wake::Timer.index()], s.wakes[Wake::Inbox.index()],
+            s.wakes[Wake::OtherIrq.index()], s.wakes[Wake::Error.index()],
+            s.wake_done[Wake::Irq.index()], s.wake_done[Wake::Timer.index()], s.wake_done[Wake::Inbox.index()],
+            s.wake_done[Wake::OtherIrq.index()], s.wake_done[Wake::Error.index()],
+            s.no_progress(), s.lat_len, s.lat_overflow,
+            s.quantile(50), s.quantile(95), s.quantile(99), s.max(), per_us
+        );
+        for k in 0..MAX_CONTEXTS {
+            let c = &s.ctx[k];
+            if c.calls == 0 { continue; }
+            log!(
+                "{} w1a phase=ctx lane={} ctx={} irq={} calls={} done={} again={} lost={} spin={} w_irq={} w_timer={} w_inbox={} w_other={} w_err={} d_irq={} d_timer={} d_inbox={} d_other={} d_err={} noprogress={}",
+                LABEL, lane, k, armed,
+                c.calls, c.done, c.again, c.lost, c.spin_done,
+                c.wakes[Wake::Irq.index()], c.wakes[Wake::Timer.index()], c.wakes[Wake::Inbox.index()],
+                c.wakes[Wake::OtherIrq.index()], c.wakes[Wake::Error.index()],
+                c.wake_done[Wake::Irq.index()], c.wake_done[Wake::Timer.index()], c.wake_done[Wake::Inbox.index()],
+                c.wake_done[Wake::OtherIrq.index()], c.wake_done[Wake::Error.index()],
+                c.no_progress()
+            );
+        }
+    }
+
+    fn w1a_maybe_report(&mut self) {
+        if self.w1a.calls != 0 && self.w1a.calls % 256 == 0 {
+            self.w1a_report("periodic");
+        }
     }
 }
 

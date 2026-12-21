@@ -9,3 +9,9 @@ path = "src/main.rs"
 
 [dependencies]
 sex-pdx = { path = "../../crates/sex-pdx" }
+
+[features]
+# W1a (Moonshot #2) baseline workload: after the stock nvkpin checks, run
+# SWEEP_ROUNDS WaitPoint completions over two GPU queue contexts. Off by
+# default; the stock `run nvkpin` sequence is unchanged without it.
+nvk-wait-sweep = []

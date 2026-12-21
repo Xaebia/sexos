@@ -24,6 +24,26 @@ const WORD_3D: u32 = 0x3d00_0001;
 /// Mesa's queue mask for a graphics + compute + copy queue.
 const QUEUE_3D: u64 = v3::ENGINE_COPY | v3::ENGINE_3D | v3::ENGINE_COMPUTE;
 const TIMEOUT_MS: u64 = 3000;
+/// W1a baseline workload: WaitPoint completions per boot (`nvk-wait-sweep`).
+#[cfg(feature = "nvk-wait-sweep")]
+const SWEEP_ROUNDS: u32 = 1000;
+/// W1a-v3: EXEC records per sweep round (each re-EXECs the same push).
+/// v575 (1 EXEC, tiny compute push): every completion landed in the
+/// 4096-iteration pre-sleep spin (steps == 0), so no wait_step was reached.
+/// v576 (32 EXEC) failed inside Kick: V3FixtureChannel::stage_entry allows
+/// only V3_SLOTS - 1 = 31 outstanding GPFIFO entries per publish
+/// (V3_SLOTS = 32 = PAGE / 2 / 64), and N EXEC + the SEAL's release service
+/// entry must fit: 32 + 1 = 33 > 31 -> LOST_FAULT. Safe max is 30 EXEC + 1.
+/// v3/v4 used 4 EXECs of the 3D push (three_d). v577 was still inside the
+/// spin; v578 (spin 0 via nvk-v3-wait-stats) reached wait_step but 681/704/402
+/// completions were the early return of wait_step at a coalesced pending wake
+/// (the request message's own wake, consumed by the next park -> WakeConsumed)
+/// and the 4x3D work was already done by the next check. d_irq was 0.
+/// v5: 16 EXECs (~4x the v4 work, ~26k cycles) so completion is still pending
+/// after that coalesced wake is consumed; the following wait_step then must
+/// really sleep (timer or GPU MSI). 16 + 1 = 17 staged entries <= 31 (safe).
+#[cfg(feature = "nvk-wait-sweep")]
+const SWEEP_BATCH: usize = 16;
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
@@ -63,7 +83,7 @@ pub extern "C" fn _start() -> ! {
     let started = sex_pdx::get_ticks();
     let me = sex_pdx::app_lifecycle::catalog(sex_pdx::app_lifecycle::SELF_CATALOG_SLOT).map(|i| i.target_pd).unwrap_or(0);
     let epoch = call(v3::Call::Open).unwrap_or_else(|e| stop("open", e));
-    let mut contexts = [(0u64, 0u64, 0u64); 2];
+    let mut contexts = [(0u64, 0u64, 0u64); 3];
     let mut three_d = false;
     for (k, engines) in [QUEUE_3D, v3::ENGINE_BIND].into_iter().enumerate() {
         // The fixture channel offers compute only; a program channel all engines.
@@ -76,6 +96,16 @@ pub extern "C" fn _start() -> ! {
         let ring_va = call(v3::Call::CtxPage { context: token, which: v3::PAGE_RING }).unwrap_or_else(|e| stop("ring_page", e));
         let status_va = call(v3::Call::CtxPage { context: token, which: v3::PAGE_STATUS }).unwrap_or_else(|e| stop("status_page", e));
         contexts[k] = (token, ring_va, status_va);
+    }
+    // W1a: a second GPU queue context (slot 2) so the sweep below waits on two
+    // contexts. Create it before the `run` closure borrows `contexts`.
+    #[cfg(feature = "nvk-wait-sweep")]
+    {
+        let engines = if three_d { QUEUE_3D } else { v3::ENGINE_COMPUTE };
+        let token = call(v3::Call::CtxCreate { epoch, engines }).unwrap_or_else(|e| stop("ctx_create_sweep", e));
+        let ring_va = call(v3::Call::CtxPage { context: token, which: v3::PAGE_RING }).unwrap_or_else(|e| stop("ring_page_sweep", e));
+        let status_va = call(v3::Call::CtxPage { context: token, which: v3::PAGE_STATUS }).unwrap_or_else(|e| stop("status_page_sweep", e));
+        contexts[2] = (token, ring_va, status_va);
     }
     // This program has no allocator, so a raw grow cannot be handed out twice.
     let page = match sex_pdx::program_memory::grow(1) {
@@ -148,6 +178,38 @@ pub extern "C" fn _start() -> ! {
         let word = unsafe { words.add(TARGET_3D as usize / 4).read_volatile() };
         sex_pdx::serial_record!("[nvkpin] word_3d={:#010x} expected={:#010x} engine=c797", word, WORD_3D);
         if word != WORD_3D { stop("word_3d", "3d_engine_did_not_write"); }
+    }
+    // W1a baseline workload (`nvk-wait-sweep`): SWEEP_ROUNDS WaitPoint
+    // completions spread evenly over two GPU queue contexts (slot 0, slot 2).
+    // Every round re-EXECs the push above SWEEP_BATCH times and SEALs the
+    // next point of that context; the service's feature-gated `w1a` counters
+    // classify the wake that completed it. v3: SWEEP_BATCH = 4 copies of the
+    // (slower) 3D push when three_d (x17 program channel), else the compute
+    // push. 4 EXEC + 1 SEAL = 5 entries <= the 31-outstanding V3_SLOTS limit.
+    #[cfg(feature = "nvk-wait-sweep")]
+    {
+        let exec_w1a = if three_d {
+            ring::Record { op: ring::OP_EXEC, flags: 0,
+                w: [BIND_VA + PUSH_3D, (push_3d.len() * 4) as u64, 0, 0, 0, 0, 0] }
+        } else {
+            ring::Record { op: ring::OP_EXEC, flags: 0, w: [BIND_VA, (push.len() * 4) as u64, 0, 0, 0, 0, 0] }
+        };
+        let mut batch = [exec_w1a; SWEEP_BATCH + 1];
+        // ctx 0 sealed: 2 after the 3D push, else 1 after the base exec.
+        let mut next = [if three_d { 3u64 } else { 2u64 }, 1u64];
+        for round in 0..SWEEP_ROUNDS {
+            let which = (round & 1) as usize;
+            let k = if which == 0 { 0 } else { 2 };
+            let point = next[which];
+            next[which] += 1;
+            let seal_point = ring::Record { op: ring::OP_SEAL, flags: 0, w: [point, 0, 0, 0, 0, 0, 0] };
+            batch[SWEEP_BATCH] = seal_point;
+            if let Err(e) = run(k, &batch[..SWEEP_BATCH + 1], point) { stop("wait_sweep", e); }
+            if round % 100 == 0 {
+                sex_pdx::serial_record!("[nvkpin] wait_sweep round={} context={} point={}", round, k, point);
+            }
+        }
+        sex_pdx::serial_record!("[nvkpin] wait_sweep complete rounds={} contexts=2 batch={}", SWEEP_ROUNDS, SWEEP_BATCH);
     }
     // SAFETY: this run's page; the GPU wrote it before the service's release.
     let word = unsafe { words.add(TARGET as usize / 4).read_volatile() };

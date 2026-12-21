@@ -989,6 +989,13 @@ pub(super) fn try_open_v3_service(
     let prog_vram_ext = prog_vram_res.extent();
     let prog_vram = ProgramVram::boxed(prog_vram_ext.addr..prog_vram_ext.end())?;
 
+    // W1a-v6 lab switch (`nvk-v3-wait-unarmed`): leave the GPU non-stall vector
+    // masked and give the lane `irq = None`. That is the exact wait_step path
+    // the diagnostic multi-lane build gives lanes 1-3 (clock.wait() timer
+    // slices); in the production build there is only one Service/lane.
+    #[cfg(feature = "nvk-v3-wait-unarmed")]
+    let nonstall_irq: Option<super::nvk_v3_fixture::NonstallIrq> = None;
+    #[cfg(not(feature = "nvk-v3-wait-unarmed"))]
     let nonstall_irq = (|| -> Option<super::nvk_v3_fixture::NonstallIrq> {
         let lease = device::at_slot(n::SLOT)?;
         if lease.vectors == 0 {
