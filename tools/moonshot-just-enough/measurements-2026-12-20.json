@@ -177,5 +177,38 @@
  "iso_sha256": "a4a779114bb120420a6222c1020adedec322043eba8831d5735fcbaacd06db8f",
  "listed_bytes": 680980377,
  "listed_regular_files": 144,
- "note": "Byte sizes of every regular file in the official 2026-12-20 daily ISO; from bsdtar -tvf. Built from master 73acfafcb6a5dd554e1c59cd64e7dfa9647b241b per RELEASE_NOTES.md."
+ "note": "Byte sizes of every regular file in the official 2026-12-20 daily ISO; from bsdtar -tvf. Built from master 73acfafcb6a5dd554e1c59cd64e7dfa9647b241b per RELEASE_NOTES.md.",
+ "v524_boot_log": {
+  "apps": 61,
+  "cap_grant_lines": 42,
+  "gpu_dormant_line": "[nvidia.lease] dormant=1 waiting=wake",
+  "gpu_wake_line": "[nvidia.lease] wake=1 caller=50 generation=1 claimed=Ok(1)",
+  "handoff_ids": [
+   1,
+   2,
+   3,
+   4,
+   5,
+   6,
+   8,
+   10,
+   11,
+   12,
+   13,
+   14,
+   41,
+   50,
+   51,
+   52,
+   53,
+   54,
+   55
+  ],
+  "heap_bytes": 150994944,
+  "heap_used_after_grant_seal": 116804056,
+  "limine_modules_found": 27,
+  "note": "Facts read from sexwork/x17-logs-tmp/v524-nvidia.log (2026-12-18 22:44, SexOS with NVIDIA GPU entry). Not in this checkout; measured once, frozen here so tests can check closure expectations.",
+  "spawn_ok": 15,
+  "successor_log_lines": 57
+ }
 }

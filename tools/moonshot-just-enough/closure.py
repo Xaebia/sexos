@@ -445,6 +445,22 @@ class Model:
             return dest
         return f"iso_root/???/{image}"
 
+    def boot_set_from_modules(self, modules) -> set[str]:
+        """PDs whose installed image is named by a Limine entry's MODULE_PATH list.
+
+        One image can back many PDs (quil -> 16 Quil rows, hello -> 33 Program rows),
+        so this is the count of *PDs the configured entry actually spawns* -- 79 for
+        the unmodified NVIDIA entry, 75 after the four optional modelines are gone.
+        """
+        paths = set(modules)
+        return {
+            p.name for p in self.pds
+            if "boot:///" + self.image_path(p.image).removeprefix("iso_root/") in paths
+        }
+
+    def configured_boot_set(self, entry: str = "SexOS with NVIDIA GPU") -> set[str]:
+        return self.boot_set_from_modules(self.limine[entry]["modules"])
+
 
 # ---------------------------------------------------------------------------
 # Workload declaration (hand-curated, anchored to source)
@@ -631,6 +647,18 @@ def compute_closure(model: Model, workload: Workload) -> ClosureResult:
     )
 
 
+def expected_handoffs(model: Model, configured: set[str], handoff_ids=None) -> list[int]:
+    """v524's first-boot task handoff, filtered to the PDs a variant still spawns.
+
+    The handoff list is measured data (v524 log: 19 tasks, quiet desktop), not a
+    source-level rule: it is only a prediction for the variant, to compare on x17.
+    """
+    if handoff_ids is None:
+        handoff_ids = model.measurements["v524_boot_log"]["handoff_ids"]
+    targets = {model.by_name[n].target for n in configured}
+    return [i for i in handoff_ids if i in targets]
+
+
 # ---------------------------------------------------------------------------
 # Reporting
 # ---------------------------------------------------------------------------
@@ -666,6 +694,8 @@ def facts_report(model: Model) -> str:
     w(f"  route log lines, all present   : {model.route_grant_lines(set(model.svc))}  (v524-nvidia.log: 42)")
     nv = model.limine.get("SexOS with NVIDIA GPU", {"modules": []})["modules"]
     w(f"  limine 'SexOS with NVIDIA GPU' : {len(nv)} MODULE_PATH entries; the 2026-12-20 v524 boot log says 'Found 27 Limine modules'")
+    configured = model.boot_set_from_modules(nv)
+    w(f"  PDs the configured NVIDIA entry spawns: {len(configured)} (full {len(model.pds)})")
     used = {model.image_path(p.image) for p in model.pds}
     loaded = {"iso_root/" + m.removeprefix("boot:///") for m in nv}
     w(f"  limine modules with no PD (firmware + unused app images): {sorted(loaded - used - {'iso_root/boot.img'})}")

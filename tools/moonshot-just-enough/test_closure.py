@@ -103,6 +103,27 @@ class BootPlanTests(unittest.TestCase):
         # the plain entry has the 26 non-GPU modules
         self.assertEqual(len(self.m.limine["SexOS"]["modules"]), 26)
 
+    def test_configured_nvidia_entry_spawns_the_full_79_pds(self):
+        # no E2 edit in the repo's own limine.cfg: the NVIDIA entry is the main entry
+        # plus the GPU service, so every one of the 79 PDs has its image loaded.
+        self.assertEqual(self.m.configured_boot_set(), self.m.full_boot_set())
+        self.assertEqual(len(self.m.configured_boot_set()), 79)
+
+    def test_expected_handoffs_from_the_v524_measurement(self):
+        self.assertEqual(len(C.expected_handoffs(self.m, self.m.full_boot_set())), 19)
+        wl = C.nvk_rayquery_workload()
+        r = C.compute_closure(self.m, wl)
+        self.assertEqual(len(C.expected_handoffs(self.m, r.boot_safe)), 15)
+        # the four optional drivers are the only handoff tasks the closure predicts gone
+        gone = set(C.expected_handoffs(self.m, self.m.full_boot_set())) - set(
+            C.expected_handoffs(self.m, r.boot_safe))
+        self.assertEqual(gone, {51, 52, 54, 55})
+
+    def test_rayquery_name_needs_the_path_form(self):
+        self.assertEqual(len("nvk_sexos_rayquery_check"), 24)
+        self.assertGreater(len("nvk_sexos_rayquery_check"), 16)  # program_store::NAME_BYTES
+        self.assertIn("run /programs/nvk_sexos_rayquery_check", C.nvk_rayquery_workload().launch)
+
     def test_purple_scanout_is_loaded_but_has_no_pd(self):
         loaded = {"iso_root/" + m.removeprefix("boot:///") for m in self.m.limine["SexOS with NVIDIA GPU"]["modules"]}
         used = {self.m.image_path(p.image) for p in self.m.pds}
