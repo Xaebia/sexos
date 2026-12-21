@@ -11496,6 +11496,9 @@ dependencies = [
 [[package]]
 name = "sexfs"
 version = "0.1.0"
+dependencies = [
+ "sex-pkg",
+]
 
 [[package]]
 name = "sexgate"

@@ -23,6 +23,7 @@ pub mod check;
 mod powercut;
 
 pub mod organizer;
+pub mod object;
 mod space;
 pub use space::Audit;
 use space::ext_shape;
@@ -1585,7 +1586,7 @@ impl<'a, D: Device> Fs<'a, D> {
             let (dir, name) = f.parent_from(base, path)?;
             let (id, off) = f.lookup_in(dir, name)?.ok_or(Error::NotFound)?;
             // A name whose object is gone can still be removed: the name was all that was left.
-            if f.dangling(id)? { f.drop_blocks(id, 0)?; return f.drop_entry(dir, off); }
+            if f.dangling(id)? { f.drop_blocks(id, 0)?; object::remove_records(f, id)?; return f.drop_entry(dir, off); }
             let (kind, _, _) = f.inode(id)?;
             if kind == Kind::Dir && !f.dir_is_empty(id)? { return Err(Error::NotEmpty); }
             f.drop_entry(dir, off)?;
@@ -1593,6 +1594,7 @@ impl<'a, D: Device> Fs<'a, D> {
             // goes: what is missing was never there to free (the x17's 32 MiB
             // `/old-boot.img` stat-ed fine but every `rm` said "not found").
             match f.drop_blocks(id, 0) { Ok(()) | Err(Error::NotFound) => {} Err(e) => return Err(e) }
+            object::remove_records(f, id)?;
             match f.remove(Key { id, kind: K_INODE, off: 0 }) { Ok(()) | Err(Error::NotFound) => Ok(()), Err(e) => Err(e) }
         })
     }
@@ -1621,6 +1623,7 @@ impl<'a, D: Device> Fs<'a, D> {
                 if kind == Kind::Dir { return Err(Error::NotDir); }
                 f.drop_entry(dst_dir, off)?;
                 f.drop_blocks(other, 0)?;
+                object::remove_records(f, other)?;
                 f.remove(Key { id: other, kind: K_INODE, off: 0 })?;
             }
             // The entry may have moved up if the drop above touched its chain.
