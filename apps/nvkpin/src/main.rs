@@ -27,6 +27,14 @@ const TIMEOUT_MS: u64 = 3000;
 /// W1a baseline workload: WaitPoint completions per boot (`nvk-wait-sweep`).
 #[cfg(feature = "nvk-wait-sweep")]
 const SWEEP_ROUNDS: u32 = 1000;
+/// W1a-v2: EXEC records per sweep round (each re-EXECs the same small push).
+/// The first live run (v575) used one EXEC: every completion finished inside
+/// the service's 4096-iteration pre-sleep spin (spin == done, steps == 0), so
+/// the kernel wait was never reached. A batch makes the GPU work longer so
+/// `WaitPoint` must reach `wait_step`. `SWEEP_BATCH` EXEC + 1 SEAL must fit the
+/// ring's 63 records: 32 + 1 = 33 (max 62 + 1 = 63). Raise this if needed.
+#[cfg(feature = "nvk-wait-sweep")]
+const SWEEP_BATCH: usize = 32;
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
@@ -164,12 +172,15 @@ pub extern "C" fn _start() -> ! {
     }
     // W1a baseline workload (`nvk-wait-sweep`): SWEEP_ROUNDS WaitPoint
     // completions spread evenly over two GPU queue contexts (slot 0, slot 2).
-    // Every round re-EXECs the small push above and SEALs the next point of
-    // that context; the service's feature-gated `w1a` counters classify the
-    // wake that completed it.
+    // Every round re-EXECs the small push above SWEEP_BATCH times and SEALs
+    // the next point of that context; the service's feature-gated `w1a`
+    // counters classify the wake that completed it. One EXEC (v575) was too
+    // fast: the completion landed inside the pre-sleep spin (steps == 0), so
+    // v2 batches the EXECs to make the wait reach `wait_step`.
     #[cfg(feature = "nvk-wait-sweep")]
     {
         let exec_w1a = ring::Record { op: ring::OP_EXEC, flags: 0, w: [BIND_VA, (push.len() * 4) as u64, 0, 0, 0, 0, 0] };
+        let mut batch = [exec_w1a; SWEEP_BATCH + 1];
         // ctx 0 sealed: 2 after the 3D push, else 1 after the base exec.
         let mut next = [if three_d { 3u64 } else { 2u64 }, 1u64];
         for round in 0..SWEEP_ROUNDS {
@@ -178,7 +189,8 @@ pub extern "C" fn _start() -> ! {
             let point = next[which];
             next[which] += 1;
             let seal_point = ring::Record { op: ring::OP_SEAL, flags: 0, w: [point, 0, 0, 0, 0, 0, 0] };
-            if let Err(e) = run(k, &[exec_w1a, seal_point], point) { stop("wait_sweep", e); }
+            batch[SWEEP_BATCH] = seal_point;
+            if let Err(e) = run(k, &batch[..SWEEP_BATCH + 1], point) { stop("wait_sweep", e); }
             if round % 100 == 0 {
                 sex_pdx::serial_record!("[nvkpin] wait_sweep round={} context={} point={}", round, k, point);
             }
