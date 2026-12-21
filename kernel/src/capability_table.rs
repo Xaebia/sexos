@@ -95,19 +95,27 @@ const FREE: u32 = u32::MAX;
 /// incarnation. Generation 0 is never live, so a zeroed capability is dead.
 /// The words are kernel-written only and readable without a lock, so a
 /// server can check a reply's liveness with one load.
+///
+/// Each object's owner and generation share one word: generation in the high
+/// half, owner in the low half. A successful owner change therefore always
+/// carries the generation it belongs to, so a capability built from an old
+/// generation cannot be revived by the object's reuse (claim and generation
+/// are read in the same compare-exchange, never in two atomic steps).
 pub struct Generations {
-    object_generation: [AtomicU32; MAX_OBJECTS],
-    object_owner: [AtomicU32; MAX_OBJECTS],
+    object: [AtomicU64; MAX_OBJECTS],
     incarnation: [AtomicU32; MAX_INCARNATIONS],
 }
 
 pub static OBJECTS: Generations = Generations::new();
 
+const fn object_word(owner: u32, generation: u32) -> u64 { (generation as u64) << 32 | owner as u64 }
+const fn word_owner(word: u64) -> u32 { word as u32 }
+const fn word_generation(word: u64) -> u32 { (word >> 32) as u32 }
+
 impl Generations {
     pub const fn new() -> Self {
         Self {
-            object_generation: [const { AtomicU32::new(1) }; MAX_OBJECTS],
-            object_owner: [const { AtomicU32::new(FREE) }; MAX_OBJECTS],
+            object: [const { AtomicU64::new(object_word(FREE, 1)) }; MAX_OBJECTS],
             incarnation: [const { AtomicU32::new(1) }; MAX_INCARNATIONS],
         }
     }
@@ -116,45 +124,79 @@ impl Generations {
     /// capability with every right and no badge; the owner hands out
     /// derived copies of it.
     pub fn create(&self, owner: u32) -> Option<ObjectCap> {
+        self.create_with(owner, |_| {})
+    }
+
+    fn create_with(&self, owner: u32, after_claim: impl FnOnce(&Self)) -> Option<ObjectCap> {
         if owner == FREE { return None; }
-        for (object, slot) in self.object_owner.iter().enumerate() {
-            if slot.compare_exchange(FREE, owner, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-                let generation = self.object_generation[object].load(Ordering::Acquire);
+        for (object, slot) in self.object.iter().enumerate() {
+            let word = slot.load(Ordering::Acquire);
+            if word_owner(word) != FREE { continue; }
+            let generation = word_generation(word);
+            if slot.compare_exchange(word, object_word(owner, generation), Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                after_claim(self);
                 return Some(ObjectCap { object: object as u32, generation, rights: rights::ALL, badge: 0 });
             }
         }
         None
     }
 
+    /// Test seam for the claim-to-return window: the callback runs after the
+    /// successful compare-exchange and before the capability is returned, so
+    /// it can end the creator's incarnation and let another domain reuse the
+    /// object. The returned capability must carry the generation claimed by
+    /// that compare-exchange, never one read after the callback.
+    #[cfg(all(test, not(target_os = "none")))]
+    pub(crate) fn create_with_after_claim(&self, owner: u32, after_claim: impl FnOnce(&Self)) -> Option<ObjectCap> {
+        self.create_with(owner, after_claim)
+    }
+
     pub fn owner(&self, object: u32) -> Option<u32> {
         if object as usize >= MAX_OBJECTS { return None; }
-        let owner = self.object_owner[spec_clamp(object as usize, MAX_OBJECTS)].load(Ordering::Acquire);
+        let owner = word_owner(self.object[spec_clamp(object as usize, MAX_OBJECTS)].load(Ordering::Acquire));
         (owner != FREE).then_some(owner)
     }
 
     /// True while `cap` names a live object at its current generation.
     pub fn live(&self, cap: &ObjectCap) -> bool {
-        let object = spec_clamp(cap.object as usize, MAX_OBJECTS);
-        (cap.object as usize) < MAX_OBJECTS
-            && self.object_owner[object].load(Ordering::Acquire) != FREE
-            && self.object_generation[object].load(Ordering::Acquire) == cap.generation
+        if cap.object as usize >= MAX_OBJECTS { return false; }
+        let word = self.object[spec_clamp(cap.object as usize, MAX_OBJECTS)].load(Ordering::Acquire);
+        word_owner(word) != FREE && word_generation(word) == cap.generation
     }
 
     /// Revoke every capability to `object` at once; the object lives on at a
     /// new generation and its owner mints fresh roots from the returned one.
     pub fn revoke(&self, object: u32) -> Option<ObjectCap> {
-        self.owner(object)?;
-        let generation = self.bump(&self.object_generation[spec_clamp(object as usize, MAX_OBJECTS)]);
-        Some(ObjectCap { object, generation, rights: rights::ALL, badge: 0 })
+        if object as usize >= MAX_OBJECTS { return None; }
+        let slot = &self.object[spec_clamp(object as usize, MAX_OBJECTS)];
+        let mut word = slot.load(Ordering::Acquire);
+        loop {
+            let owner = word_owner(word);
+            if owner == FREE { return None; }
+            let generation = next_generation(word_generation(word));
+            match slot.compare_exchange_weak(word, object_word(owner, generation), Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(ObjectCap { object, generation, rights: rights::ALL, badge: 0 }),
+                Err(seen) => word = seen,
+            }
+        }
     }
 
-    /// Revoke every capability to `object` and free it for reuse.
-    pub fn destroy(&self, object: u32) -> bool {
-        if self.owner(object).is_none() { return false; }
-        let index = spec_clamp(object as usize, MAX_OBJECTS);
-        self.bump(&self.object_generation[index]);
-        self.object_owner[index].store(FREE, Ordering::Release);
-        true
+    /// Revoke every capability to `object` and free it for reuse, provided it
+    /// is still owned by `owner`. The generation bump and the release of the
+    /// owner happen in one compare-exchange, so a caller whose owner read went
+    /// stale cannot free an object another domain has already reused.
+    pub fn destroy(&self, object: u32, owner: u32) -> bool {
+        if owner == FREE || object as usize >= MAX_OBJECTS { return false; }
+        let slot = &self.object[spec_clamp(object as usize, MAX_OBJECTS)];
+        let mut word = slot.load(Ordering::Acquire);
+        loop {
+            if word_owner(word) != owner { return false; }
+            let next = object_word(FREE, next_generation(word_generation(word)));
+            match slot.compare_exchange_weak(word, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(seen) => word = seen,
+            }
+        }
     }
 
     /// The current incarnation generation of domain `pd`; reply capabilities
@@ -176,8 +218,8 @@ impl Generations {
         if (pd as usize) < MAX_INCARNATIONS { self.bump(&self.incarnation[spec_clamp(pd as usize, MAX_INCARNATIONS)]); }
         if pd == FREE { return 0; }
         let mut destroyed = 0;
-        for (object, owner) in self.object_owner.iter().enumerate() {
-            if owner.load(Ordering::Acquire) == pd && self.destroy(object as u32) { destroyed += 1; }
+        for (object, slot) in self.object.iter().enumerate() {
+            if word_owner(slot.load(Ordering::Acquire)) == pd && self.destroy(object as u32, pd) { destroyed += 1; }
         }
         destroyed
     }
