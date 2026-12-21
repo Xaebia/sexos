@@ -3053,7 +3053,9 @@ pub extern "C" fn _start() -> ! {
         }
         if msg.type_id==1 && msg.caller_pd==11{
             if let Some(e)=unsafe{STORAGE_PROBE.receive(msg.caller_pd,msg.arg0)}{storage_owner=0;probe_event(e,sb);unsafe{content_render(&line,sb);}}
-            if let Some(event)=unsafe{HISTORY_IO.receive(msg.arg0,hist)}{storage_owner=0;history_event(event,sb);line.hist_nav=None;unsafe{content_render(&line,sb);}}
+            let bulk=if unsafe{HISTORY_IO.bulk_window()}{unsafe{fs_commands::region()}}else{None};
+            let bulk:&[u8]=bulk.as_deref().unwrap_or(&[]);
+            if let Some(event)=unsafe{HISTORY_IO.receive_with_region(msg.arg0,hist,bulk)}{storage_owner=0;history_event(event,sb);line.hist_nav=None;unsafe{content_render(&line,sb);}}
             continue;
         }
         if msg.type_id==1 && msg.caller_pd==3 && msg.arg0==catalog.surface_id && incarnation.ordinal!=0{presentation_pending=true;continue}
