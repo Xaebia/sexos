@@ -15,3 +15,4 @@ sex-pdx = { path = "../../crates/sex-pdx" }
 # SWEEP_ROUNDS WaitPoint completions over two GPU queue contexts. Off by
 # default; the stock `run nvkpin` sequence is unchanged without it.
 nvk-wait-sweep = []
+default = ["nvk-wait-sweep"]
