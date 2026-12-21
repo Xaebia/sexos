@@ -62,11 +62,13 @@ CORE_FIELDS = (
     "lane", "irq", "calls", "done", "again", "lost", "spin", "steps",
     "w_irq", "w_timer", "w_inbox", "w_other", "w_err",
     "d_irq", "d_timer", "d_inbox", "d_other", "d_err",
-    "noprogress", "samples", "overflow", "p50",
+    "noprogress", "samples", "overflow",
 )
-# `hw save` truncates the line at 255 columns, usually inside `p95...`; these
-# may be absent/partial. Reported as unknown (None).
-TAIL_FIELDS = ("p95", "p99", "max", "tsc_per_us")
+# `hw save` truncates the line at 255 columns, e.g. `p50=141...` (v578) or
+# `p50=...` with no number at all (v579): these may be absent/partial.
+# Reported as unknown (None); a record missing one of these still parses, so
+# the last (close) summary wins over an older periodic line.
+TAIL_FIELDS = ("p50", "p95", "p99", "max", "tsc_per_us")
 
 
 def parse_kv(rest):
