@@ -1,0 +1,2 @@
+change = 481
+reason = "Raised. Moonshot #4 L1 (two persistent leaf worlds over one pure Program record): per-world leaf and context/FPU images, cooperative world switch, world-scoped COW, and frame reference accounting across both leaves. These act on page tables and the user context before fault classification, so they cannot be a server."
