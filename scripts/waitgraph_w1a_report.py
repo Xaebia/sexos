@@ -193,10 +193,6 @@ def decide(boots):
         if 0 in lanes:
             lane0.append(lanes[0])
 
-    if len(lane0) < 3:
-        return "INCONCLUSIVE", out + [
-            f"only {len(lane0)} boot(s) with lane 0; need >= 3"
-        ]
     for rec in lane0:
         bad = check(rec)
         if bad:
@@ -225,6 +221,10 @@ def decide(boots):
         return "INCONCLUSIVE", out + [
             f"{sum(1 for r in lane0 if r['steps'] == 0)} of {len(lane0)} boots "
             "reached no kernel wait (steps=0): repeat with a workload that sleeps"
+        ]
+    if len(lane0) < 3:
+        return "INCONCLUSIVE", out + [
+            f"only {len(lane0)} boot(s) with lane 0; need >= 3"
         ]
 
     shares = [ratio(r, "d_timer", "done") for r in lane0]

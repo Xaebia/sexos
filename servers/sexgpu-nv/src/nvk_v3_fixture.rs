@@ -52,6 +52,14 @@ use super::nvk_wait_stats::{classify, Wake, WaitStats};
 const LABEL: &str = "[nvidia.nvk.v3]";
 /// WaitPoint holds its reply at most this long before WAIT_AGAIN.
 const WAIT_BOUND_MS: u64 = 200;
+/// Iterations of the pre-sleep spin in `wait()` (the ~150 us adaptive spin).
+/// Production: 4096. W1a-v4: the lab-only measurement feature
+/// `nvk-v3-wait-stats` skips the spin (0 iterations) so `wait()` reaches
+/// `wait_step` instead of satisfying the point inside the spin. On x17
+/// v575..v577 every sweep completion landed inside this spin (fast_spin 0 for
+/// the one-push v1, 48..64 for the hot 3D-push batch v3), so no kernel wait was
+/// ever measured. With the feature off this is exactly 4096, as before.
+const WAIT_SPIN_ITERS: u32 = if cfg!(feature = "nvk-v3-wait-stats") { 0 } else { 4096 };
 /// A departed or closing owner's sealed work gets this long before teardown.
 const EXIT_DRAIN_MS: u64 = 1_000;
 /// Maximum number of concurrent independent Vulkan client sessions.
@@ -1235,7 +1243,7 @@ impl<'a> Service<'a> {
         // RTX 3070 frames at P0 boost typically retire in 15-50 us, avoiding a
         // full scheduler sleep/wakeup roundtrip on every frame.
         if self.queues.lost(slot).unwrap_or(0) == 0 {
-            for i in 0..4096u32 {
+            for i in 0..WAIT_SPIN_ITERS {
                 if (i & 15) == 0 && self.completed(k) >= point {
                     self.publish_status();
                     self.wait_done_count = self.wait_done_count.wrapping_add(1);
