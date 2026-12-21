@@ -1,7 +1,7 @@
 //! One admitted exchange at a time. No inline reply waits or HID consumption.
 use sex_pdx::spindle_history as w;
 use super::History;
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]enum Phase{Idle,OpenSave,Write,Commit,CloseSave,OpenLoad,Stat,Read,CloseLoad,CloseFail(u32),Abort,Uncertain,Poison}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]enum Phase{Idle,OpenSave,Write,Commit,CloseSave,OpenLoad,Stat,Read,Bulk,CloseLoad,CloseFail(u32),Abort,Uncertain,Poison}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Outcome{Saved,Loaded,Missing,Conflict,Failed,Uncertain,Aborted}
 #[derive(Clone,Copy,Debug)]pub struct Event{pub outcome:Outcome,pub handle:u32,pub bytes:usize,pub count:usize,pub hash:u64,pub error:u32}
 // Tick units are kernel ticks, not wall-clock milliseconds. Cooperative turns
@@ -15,10 +15,11 @@ impl Client{
  pub const fn new()->Self{Self{owner:0,phase:Phase::Idle,seq:0,request:None,awaiting:false,handle:0,offset:0,len:0,count:0,buf:[0;w::MAX],revision:0,dirty:false,started:false,last_tick:0,ticks:0,stall:0,turns:0,action:None,retry_ready:false}}
  pub fn init(&mut self,owner:u32){assert!(sex_pdx::app_catalog::is_spindle(owner));self.owner=owner;}
  pub fn busy(&self)->bool{!matches!(self.phase,Phase::Idle|Phase::Uncertain|Phase::Poison)||self.dirty}
- pub fn status(&self)->Status{match self.phase{Phase::Uncertain=>Status::NeedsRetry,Phase::Poison=>Status::Denied,Phase::Abort=>Status::Cancelling,Phase::Idle if self.dirty=>Status::Queued,Phase::Idle if self.retry_ready=>Status::RetryReady,Phase::Idle=>Status::Idle,Phase::OpenLoad|Phase::Stat|Phase::Read|Phase::CloseLoad=>Status::Loading,_=>Status::Saving}}
+ pub fn status(&self)->Status{match self.phase{Phase::Uncertain=>Status::NeedsRetry,Phase::Poison=>Status::Denied,Phase::Abort=>Status::Cancelling,Phase::Idle if self.dirty=>Status::Queued,Phase::Idle if self.retry_ready=>Status::RetryReady,Phase::Idle=>Status::Idle,Phase::OpenLoad|Phase::Stat|Phase::Read|Phase::Bulk|Phase::CloseLoad=>Status::Loading,_=>Status::Saving}}
  pub fn retry(&mut self,h:&History)->bool{if self.phase!=Phase::Idle||self.dirty||!self.retry_ready{return false}let Some(action)=self.action else{return false};self.retry_ready=false;match action{Action::Save=>self.save(),Action::Load=>self.load(h)}}
  pub fn fenced(&self)->bool{matches!(self.phase,Phase::Uncertain|Phase::Poison)}
  pub fn blocked(&self)->bool{self.busy()||matches!(self.phase,Phase::Uncertain|Phase::Poison)}
+ pub fn bulk_window(&self)->bool{self.phase==Phase::Bulk}
  pub fn mark_dirty(&mut self){if !matches!(self.phase,Phase::Abort|Phase::Uncertain|Phase::Poison){self.retry_ready=false;self.dirty=true}}
  pub fn save(&mut self)->bool{if matches!(self.phase,Phase::Abort|Phase::Uncertain|Phase::Poison){return false}self.retry_ready=false;self.dirty=true;true}
  /// Quiesce only this incarnation's service session. ACK is not rollback.
@@ -48,6 +49,7 @@ impl Client{
     Phase::Write=>{let n=(self.len-self.offset).min(4);let mut b=[0;8];b[..n].copy_from_slice(&self.buf[self.offset..self.offset+n]);(w::WRITE,w::io(self.handle,self.offset,n),u64::from_le_bytes(b))},
     Phase::Commit=>(w::COMMIT,w::io(self.handle,self.len,0),0),Phase::Stat=>(w::STAT,w::io(self.handle,0,0),0),
     Phase::Read=>(w::READ,w::io(self.handle,self.offset,(self.len-self.offset).min(4)),0),
+    Phase::Bulk=>(w::READ_BULK,w::io(self.handle,0,0),0),
     Phase::CloseSave|Phase::CloseLoad|Phase::CloseFail(_)=>(w::CLOSE,w::io(self.handle,0,0),0),_=>return None};
    self.request=Some(w::Request{seq:self.seq,kind,a,b});
   }
@@ -55,17 +57,21 @@ impl Client{
    Ok(())=>self.awaiting=true,Err(sex_pdx::ERR_SERVICE_NOT_READY)=>{},Err(_)=>{let e=self.event(Outcome::Failed,w::DENIED);self.phase=Phase::Poison;self.dirty=false;return Some(e)}
   }None
  }
- pub fn receive(&mut self,value:u64,h:&mut History)->Option<Event>{
+  pub fn receive(&mut self,value:u64,h:&mut History)->Option<Event>{self.receive_with_region(value,h,&[])}
+  pub fn receive_with_region(&mut self,value:u64,h:&mut History,region:&[u8])->Option<Event>{
   if !self.awaiting{return None}let req=self.request?;let result=w::decode_reply(value,req.seq)?;
   self.awaiting=false;self.request=None;self.stall=0;let value=match result{Ok(v)=>v,Err(e)=>{if e==w::MISSING&&self.phase==Phase::OpenLoad{return Some(self.finish(Outcome::Missing,e))}return self.fail(e)}};
   match self.phase{
    Phase::Abort=>{if value!=0{return self.fail(w::INVALID)}return Some(self.finish(Outcome::Aborted,0))},
-   Phase::OpenSave|Phase::OpenLoad=>{if value==0{return self.fail(w::INVALID)}self.handle=value;self.phase=if self.phase==Phase::OpenSave{Phase::Write}else{Phase::Stat};},
+   Phase::OpenSave|Phase::OpenLoad=>{if value==0{return self.fail(w::INVALID)}self.handle=value;self.phase=if self.phase==Phase::OpenSave{Phase::Write}else{Phase::Bulk};},
    Phase::Write=>{let n=(self.len-self.offset).min(4);if value!=n as u32{return self.fail(w::INVALID)}self.offset+=n;if self.offset==self.len{self.phase=Phase::Commit}},
    Phase::Commit=>{if value!=self.len as u32{return self.fail(w::INVALID)}self.phase=Phase::CloseSave},
    Phase::Stat=>{if(value as usize)<w::HEADER||value as usize>w::MAX{return self.fail(w::CORRUPT)}self.len=value as usize;self.offset=0;self.phase=Phase::Read},
    Phase::Read=>{let n=(self.len-self.offset).min(4);if n<4&&value>>(n*8)!=0{return self.fail(w::CORRUPT)}self.buf[self.offset..self.offset+n].copy_from_slice(&value.to_le_bytes()[..n]);self.offset+=n;
     if self.offset==self.len{match w::validate(&self.buf[..self.len],self.owner){Ok(count)=>self.count=count,Err(e)=>return self.fail(e)}self.phase=Phase::CloseLoad}},
+   Phase::Bulk=>{let n=value as usize;if n<w::HEADER||n>w::MAX||region.len()<w::BULK_AT||region.len()-w::BULK_AT<n{return self.fail(w::CORRUPT)}
+    self.buf[..n].copy_from_slice(&region[w::BULK_AT..w::BULK_AT+n]);self.len=n;
+    match w::validate(&self.buf[..n],self.owner){Ok(count)=>self.count=count,Err(e)=>return self.fail(e)}self.phase=Phase::CloseLoad},
    Phase::CloseSave=>{if value!=0{return self.fail(w::INVALID)}return Some(self.finish(Outcome::Saved,0))},
    Phase::CloseLoad=>{if value!=0{return self.fail(w::INVALID)}if h.revision!=self.revision{return Some(self.finish(Outcome::Conflict,w::STALE))}
     // Validation has completed; publish the entire replacement history now.

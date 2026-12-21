@@ -24,6 +24,9 @@ impl Service{
   }
  }
  pub fn handle(&mut self,fs:&RamFs,caller:u32,live:bool,header:u64,a:u64,b:u64,store:&mut impl Store)->Option<u64>{
+  self.handle_with_region(fs,caller,live,header,a,b,store,&mut [])
+ }
+ pub fn handle_with_region(&mut self,fs:&RamFs,caller:u32,live:bool,header:u64,a:u64,b:u64,store:&mut impl Store,region:&mut [u8])->Option<u64>{
   let req=Request::decode(header,a,b)?;let Some(i)=Self::index(caller)else{return Some(reply(req.seq,Err(DENIED)))};
   let s=&mut self.sessions[i];if s.dead||!live{return Some(reply(req.seq,Err(DENIED)))}
   // Never overwrite an undelivered receipt. Legitimate clients have only one
@@ -35,13 +38,13 @@ impl Service{
    s.pending=None;
   }
   let value=if let Some(old)=s.last{
-   if req==old{s.receipt}else if req.seq<=old.seq{reply(req.seq,Err(STALE))}else{Self::execute(fs,caller,s,req,store)}
-  }else{Self::execute(fs,caller,s,req,store)};
+   if req==old{if req.kind==READ_BULK{let _=Self::operation(fs,caller,s,req,store,region);}s.receipt}else if req.seq<=old.seq{reply(req.seq,Err(STALE))}else{Self::execute(fs,caller,s,req,store,region)}
+  }else{Self::execute(fs,caller,s,req,store,region)};
   if s.last.map_or(true,|old|req.seq>old.seq){s.last=Some(req);s.receipt=value;}
   s.pending=Some(value);None
  }
- fn execute(fs:&RamFs,caller:u32,s:&mut Session,r:Request,store:&mut impl Store)->u64{reply(r.seq,Self::operation(fs,caller,s,r,store))}
- fn operation(fs:&RamFs,caller:u32,s:&mut Session,r:Request,store:&mut impl Store)->Result<u32,u32>{
+ fn execute(fs:&RamFs,caller:u32,s:&mut Session,r:Request,store:&mut impl Store,region:&mut[u8])->u64{reply(r.seq,Self::operation(fs,caller,s,r,store,region))}
+ fn operation(fs:&RamFs,caller:u32,s:&mut Session,r:Request,store:&mut impl Store,region:&mut[u8])->Result<u32,u32>{
   let (handle,offset,n)=split_io(r.a);
   match r.kind{
    ABORT=>{if r.a!=0||r.b!=0{return Err(INVALID)}
@@ -66,17 +69,24 @@ impl Service{
    _=>{
     if handle==0||handle!=s.handle{return Err(DENIED)}
     match r.kind{
-     WRITE=>{if s.mode!=Mode::Save||offset!=s.len||n==0||n>4||offset+n>MAX||r.b>>(n*8)!=0{return Err(INVALID)}
-      s.bytes[offset..offset+n].copy_from_slice(&r.b.to_le_bytes()[..n]);s.len+=n;Ok(n as u32)},
+      WRITE=>{if s.mode!=Mode::Save||offset!=s.len||n==0||n>4||offset+n>MAX||r.b>>(n*8)!=0{return Err(INVALID)}
+       s.bytes[offset..offset+n].copy_from_slice(&r.b.to_le_bytes()[..n]);s.len+=n;Ok(n as u32)},
      COMMIT=>{if s.mode!=Mode::Save||offset!=s.len||n!=0||r.b!=0{return Err(INVALID)}validate(&s.bytes[..s.len],caller)?;
       let next=fs.prepare_owned(handle as u64,&s.bytes[..s.len],caller).map_err(|_|DENIED)?;
       store.save(caller,&s.bytes[..s.len])?;
       fs.publish_owned(handle as u64,next,caller).map_err(|_|DENIED)?;sex_pdx::serial_record!("[files.history.commit] target={} handle={} seq={} bytes={} hash={:#x}",caller,handle,r.seq,s.len,hash(&s.bytes[..s.len]));Ok(s.len as u32)},
      STAT=>{if s.mode!=Mode::Load||offset!=0||n!=0||r.b!=0{return Err(INVALID)}let len=fs.stat(handle as u64,caller).map_err(|_|DENIED)?.0;
       if len as usize>MAX{return Err(CORRUPT)}s.len=len as usize;Ok(len as u32)},
-     READ=>{if s.mode!=Mode::Load||n==0||n>4||offset+n>s.len||r.b!=0{return Err(INVALID)}let mut bytes=[0u8;4];
-      if fs.read(handle as u64,offset as u64,&mut bytes[..n],caller).map_err(|_|DENIED)?!=n as u64{return Err(CORRUPT)}Ok(u32::from_le_bytes(bytes))},
-     CLOSE=>{if offset!=0||n!=0||r.b!=0{return Err(INVALID)}fs.close(handle as u64,caller).map_err(|_|DENIED)?;
+      READ=>{if s.mode!=Mode::Load||n==0||n>4||offset+n>s.len||r.b!=0{return Err(INVALID)}let mut bytes=[0u8;4];
+       if fs.read(handle as u64,offset as u64,&mut bytes[..n],caller).map_err(|_|DENIED)?!=n as u64{return Err(CORRUPT)}Ok(u32::from_le_bytes(bytes))},
+      READ_BULK=>{if s.mode!=Mode::Load||offset!=0||n!=0||r.b!=0{return Err(INVALID)}
+       let len=fs.stat(handle as u64,caller).map_err(|_|DENIED)?.0 as usize;
+       if len<HEADER||len>MAX||region.len()<BULK_AT||region.len()-BULK_AT<len{return Err(CORRUPT)}
+       if fs.read(handle as u64,0,&mut s.bytes[..len],caller).map_err(|_|DENIED)?!=len as u64{return Err(CORRUPT)}
+       let count=validate(&s.bytes[..len],caller)?;
+       region[BULK_AT..BULK_AT+len].copy_from_slice(&s.bytes[..len]);s.len=len;
+       sex_pdx::serial_record!("[files.history.bulk] target={} bytes={} count={} seq={}",caller,len,count,r.seq);Ok(len as u32)},
+      CLOSE=>{if offset!=0||n!=0||r.b!=0{return Err(INVALID)}fs.close(handle as u64,caller).map_err(|_|DENIED)?;
       s.handle=0;s.mode=Mode::Idle;s.len=0;s.bytes.fill(0);sex_pdx::serial_record!("[files.history.close] target={} handle={} seq={} ok=1",caller,handle,r.seq);Ok(0)},_=>Err(INVALID)
     }
    }
