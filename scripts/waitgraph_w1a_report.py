@@ -12,7 +12,9 @@ the wrapped continuation lines are indented and carry no `[nvidia...]` prefix.
 This reader reassembles those continuations. The tail fields
 p95/p99/max/tsc_per_us may be missing because the saved line ended in `p95...`;
 they are reported as unknown and the checks that need them are skipped. Every
-count field and p50 must be present.
+count field must be present; the latency tail p50/p95/p99/max/tsc_per_us may be
+absent or partial (v578 `p50=141...`, v579 `p50=...`) and is reported as unknown
+(so the last, close summary still wins when its p50 was cut).
 
 It checks the counter identities the instrumentation maintains
 (`done == spin + sum(d_*) + check`, `steps == sum(w_*)`,
@@ -39,6 +41,12 @@ sexwork/moonshots/waitgraph-w1a/RESULT.md:
                                                         unarmed lane / other path)
     otherwise                     -> INCONCLUSIVE
 
+  A lab unarmed-lane run (all lane-0 records irq=0; `nvk-v3-wait-unarmed`) is not
+  the armed lane-0 gate.  Its timer share is reported directly:
+    unarmed timer_share >= 0.50 -> UNARMED_LANE_HOT  (candidate for extending
+                                                     IRQ ownership to this lane)
+    else                       -> UNARMED_LANE_COLD
+
 Every lane needs done >= 1000, lost == 0 and consistent counters to count as a
 sample. Unarmed lanes (irq=0) are reported separately (d_timer/done >= 0.50 is
 annotated HOT_TARGET); they are not part of the lane-0 gate.
@@ -48,8 +56,8 @@ returned lost) is reported as VERDICT SWEEP_ABORTED instead of being read as a
 short sample.
 
 Exit code 0 when the gate comes to a decision (PROCEED_W1B, NO_ROOM_LANE0,
-H1_FALSE); 2 for NO_KERNEL_WAIT, SWEEP_ABORTED, INBOX_DOMINATED, INCONCLUSIVE
-or INVALID.
+H1_FALSE) or an unarmed-lane measurement (UNARMED_LANE_HOT, UNARMED_LANE_COLD);
+2 for NO_KERNEL_WAIT, SWEEP_ABORTED, INBOX_DOMINATED, INCONCLUSIVE or INVALID.
 """
 import statistics
 import sys
@@ -62,11 +70,13 @@ CORE_FIELDS = (
     "lane", "irq", "calls", "done", "again", "lost", "spin", "steps",
     "w_irq", "w_timer", "w_inbox", "w_other", "w_err",
     "d_irq", "d_timer", "d_inbox", "d_other", "d_err",
-    "noprogress", "samples", "overflow", "p50",
+    "noprogress", "samples", "overflow",
 )
-# `hw save` truncates the line at 255 columns, usually inside `p95...`; these
-# may be absent/partial. Reported as unknown (None).
-TAIL_FIELDS = ("p95", "p99", "max", "tsc_per_us")
+# `hw save` truncates the line at 255 columns, e.g. `p50=141...` (v578) or
+# `p50=...` with no number at all (v579): these may be absent/partial.
+# Reported as unknown (None); a record missing one of these still parses, so
+# the last (close) summary wins over an older periodic line.
+TAIL_FIELDS = ("p50", "p95", "p99", "max", "tsc_per_us")
 
 
 def parse_kv(rest):
@@ -211,6 +221,30 @@ def decide(boots):
         if 0 in lanes:
             lane0.append(lanes[0])
 
+    # W1a-v6 lab "unarmed lane" attempt: the production build has ONE Service, and
+    # the nvk-v3-wait-unarmed lab feature leaves its GPU vector masked (irq=0),
+    # running the same clock.wait() timer-slice path diagnostic lanes 1-3 use.
+    # This is not the armed lane-0 gate: report the timer share directly.
+    if lane0 and all(r["irq"] == 0 for r in lane0) \
+            and all(r["lost"] == 0 and r["done"] >= 1000 and not check(r) for r in lane0):
+        ushares = [ratio(r, "d_timer", "done") for r in lane0]
+        umed = statistics.median(ushares)
+        out.append(
+            "unarmed lane (irq=0) timer completion share per boot: "
+            + ", ".join("%.3f" % s for s in ushares) + " -> median %.3f" % umed
+        )
+        if umed >= 0.50 and max(ushares) >= 0.50:
+            return "UNARMED_LANE_HOT", out + [
+                "unarmed (irq=0, clock.wait()) lane: most completions still end by "
+                "the timer -> HOT_TARGET. A notification/IRQ-binding candidate "
+                "exists only if IRQ ownership is extended beyond lane 0 "
+                "(currently absent: program_channel arms only lane 0)."
+            ]
+        return "UNARMED_LANE_COLD", out + [
+            "unarmed (irq=0, clock.wait()) lane: timer share below 0.50 -> not the "
+            "hot unarmed-lane candidate"
+        ]
+
     for rec in lane0:
         bad = check(rec)
         if bad:
@@ -341,7 +375,8 @@ def main(argv):
     verdict, lines = decide(boots)
     print("\n".join(lines))
     print("VERDICT " + verdict)
-    return 0 if verdict in ("PROCEED_W1B", "NO_ROOM_LANE0", "H1_FALSE") else 2
+    return 0 if verdict in ("PROCEED_W1B", "NO_ROOM_LANE0", "H1_FALSE",
+                            "UNARMED_LANE_HOT", "UNARMED_LANE_COLD") else 2
 
 
 if __name__ == "__main__":

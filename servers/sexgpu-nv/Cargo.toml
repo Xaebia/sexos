@@ -109,6 +109,13 @@ nvk-program-service = ["diagnostic-ga104-flush-page"]
 # Off by default. Only adds logs/counters under `w1a phase=...`; no wait,
 # wake, deadline or reply behaviour changes.
 nvk-v3-wait-stats = []
+# W1a-v6 (Moonshot #2): lab-only unarmed-lane path. Leave the GPU non-stall
+# vector masked in the production NVK v3 service (irq = None), so its single
+# lane runs the same wait_step clock.wait() timer-slice path that diagnostic
+# lanes 1-3 use. They exist only under diagnostic-nvk-program-channels (the
+# standalone proof), which this lab build does not enable. Off by default;
+# no wait/deadline/reply change.
+nvk-v3-wait-unarmed = []
 diagnostic-compute-gr-mesa-add-one = ["diagnostic-compute-gr-fresh-token"]
 diagnostic-compute-gr-vram-add-one = ["diagnostic-compute-gr-fresh-token"]
 nvk-submit-service = ["diagnostic-compute-gr-mesa-add-one"]
