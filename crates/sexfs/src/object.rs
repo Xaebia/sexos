@@ -29,7 +29,7 @@
 //! from a separate database.
 
 use super::{Device, Error, Fs, Key, Kind, BLOCK};
-use sex_pkg::blake3_cas::Blake3Hasher;
+use super::blake3::Blake3Hasher;
 
 pub const OBJECT_SCHEMA: u16 = 1;
 /// Same bit as `sex_object_model::FLAG_SEALED`.

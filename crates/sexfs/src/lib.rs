@@ -24,6 +24,7 @@ mod powercut;
 
 pub mod organizer;
 pub mod object;
+mod blake3;
 mod space;
 pub use space::Audit;
 use space::ext_shape;
