@@ -34,11 +34,16 @@ const SWEEP_ROUNDS: u32 = 1000;
 /// only V3_SLOTS - 1 = 31 outstanding GPFIFO entries per publish
 /// (V3_SLOTS = 32 = PAGE / 2 / 64), and N EXEC + the SEAL's release service
 /// entry must fit: 32 + 1 = 33 > 31 -> LOST_FAULT. Safe max is 30 EXEC + 1.
-/// v3 uses 4 EXECs of the 3D push (three_d): the stock 3D push completion was
-/// seen at fast_spin 1936..2640 of 4096 on v575/v576 (47-64% of the spin
-/// budget), so 4 copies should outlast the spin and reach `wait_step`.
+/// v3/v4 used 4 EXECs of the 3D push (three_d). v577 was still inside the
+/// spin; v578 (spin 0 via nvk-v3-wait-stats) reached wait_step but 681/704/402
+/// completions were the early return of wait_step at a coalesced pending wake
+/// (the request message's own wake, consumed by the next park -> WakeConsumed)
+/// and the 4x3D work was already done by the next check. d_irq was 0.
+/// v5: 16 EXECs (~4x the v4 work, ~26k cycles) so completion is still pending
+/// after that coalesced wake is consumed; the following wait_step then must
+/// really sleep (timer or GPU MSI). 16 + 1 = 17 staged entries <= 31 (safe).
 #[cfg(feature = "nvk-wait-sweep")]
-const SWEEP_BATCH: usize = 4;
+const SWEEP_BATCH: usize = 16;
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {

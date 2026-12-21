@@ -28,6 +28,9 @@ sexwork/moonshots/waitgraph-w1a/RESULT.md:
   then, lane 0, median over >= 3 boots of timer_share = d_timer / done
     timer_share < 0.05            -> NO_ROOM_LANE0  (already MSI-woken; go to an
                                                         unarmed lane / other path)
+    timer_share < 0.05, irq ~ 0,  -> INBOX_DOMINATED (not a decision: the timer-
+      inbox share >= 0.50            vs-irq premise of the gate is void; the early
+                                       coalesced return dominates; gate not evaluable)
     0.05 <= timer_share <= 0.50   -> PROCEED_W1B    (timer is load-bearing and the
                                        and d_irq/done   MSI is a meaningful wake
                                        >= 0.05           source: build W1b)
@@ -45,7 +48,8 @@ returned lost) is reported as VERDICT SWEEP_ABORTED instead of being read as a
 short sample.
 
 Exit code 0 when the gate comes to a decision (PROCEED_W1B, NO_ROOM_LANE0,
-H1_FALSE); 2 for NO_KERNEL_WAIT, SWEEP_ABORTED, INCONCLUSIVE or INVALID.
+H1_FALSE); 2 for NO_KERNEL_WAIT, SWEEP_ABORTED, INBOX_DOMINATED, INCONCLUSIVE
+or INVALID.
 """
 import statistics
 import sys
@@ -75,6 +79,22 @@ def parse_kv(rest):
     return out
 
 
+def as_int(token):
+    """An int field, tolerating the `hw save` 255-column cut `141...`.
+
+    v578 logs end a line at `p50=141...` (no space before the ellipsis), so the
+    value carries the cut marker. Strip trailing dots, then parse; None if the
+    value is not an integer (an absent or mid-number-truncated tail field).
+    """
+    if token is None:
+        return None
+    token = token.rstrip(".")
+    try:
+        return int(token)
+    except ValueError:
+        return None
+
+
 def parse_summary_text(text):
     """Parse one reassembled summary record; None if a core field is missing."""
     kv = parse_kv(text)
@@ -82,15 +102,12 @@ def parse_summary_text(text):
         return None
     rec = {"why": kv.get("why", "?")}
     for f in CORE_FIELDS:
-        try:
-            rec[f] = int(kv[f])
-        except (KeyError, ValueError):
+        value = as_int(kv.get(f))
+        if value is None:
             return None
+        rec[f] = value
     for f in TAIL_FIELDS:
-        try:
-            rec[f] = int(kv[f])
-        except (KeyError, ValueError):
-            rec[f] = None  # truncated (`p95...`) or absent
+        rec[f] = as_int(kv.get(f))  # None: truncated (`p95...`) or absent
     return rec
 
 
@@ -181,12 +198,13 @@ def decide(boots):
             out.append(
                 "  boot=%s lane=%d irq=%d done=%d calls=%d again=%d lost=%d spin=%d "
                 "steps=%d w_irq=%d w_timer=%d w_inbox=%d noprogress=%d d_irq=%d "
-                "d_timer=%d p50=%s p95=%s p99=%s max=%s [%s]"
+                "d_timer=%d d_inbox=%d nowake=%d p50=%s p95=%s p99=%s max=%s [%s]"
                 % (
                     name, lane, rec["irq"], rec["done"], rec["calls"], rec["again"],
                     rec["lost"], rec["spin"], rec["steps"], rec["w_irq"],
                     rec["w_timer"], rec["w_inbox"], rec["noprogress"], rec["d_irq"],
-                    rec["d_timer"], fmt_cycles(rec, "p50"), fmt_cycles(rec, "p95"),
+                    rec["d_timer"], rec["d_inbox"], rec["check"],
+                    fmt_cycles(rec, "p50"), fmt_cycles(rec, "p95"),
                     fmt_cycles(rec, "p99"), fmt_cycles(rec, "max"), tag,
                 )
             )
@@ -229,8 +247,10 @@ def decide(boots):
 
     shares = [ratio(r, "d_timer", "done") for r in lane0]
     irq_shares = [ratio(r, "d_irq", "done") for r in lane0]
+    inbox_shares = [ratio(r, "d_inbox", "done") for r in lane0]
     med = statistics.median(shares)
     med_irq = statistics.median(irq_shares)
+    med_inbox = statistics.median(inbox_shares)
     out.append(
         "lane0 timer completion share per boot: " + ", ".join("%.3f" % s for s in shares)
         + " -> median %.3f" % med
@@ -238,6 +258,10 @@ def decide(boots):
     out.append(
         "lane0 irq completion share per boot: " + ", ".join("%.3f" % s for s in irq_shares)
         + " -> median %.3f" % med_irq
+    )
+    out.append(
+        "lane0 inbox completion share per boot: " + ", ".join("%.3f" % s for s in inbox_shares)
+        + " -> median %.3f" % med_inbox
     )
 
     # Unarmed lanes are reported, not part of the lane-0 gate: they are the
@@ -262,6 +286,22 @@ def decide(boots):
         )
 
     if med < 0.05:
+        # The pre-registered NO_ROOM_LANE0 branch presumes that the complement of
+        # the timer wake is the GPU MSI ("already MSI-woken").  v578 (spin 0)
+        # showed d_irq = 0 and d_inbox dominant instead: the wait_step returned
+        # early at a coalesced wake (the request's own wake, consumed at the next
+        # park -> WakeConsumed) and never slept to a device/timer wake.  That is
+        # NOT a NO_ROOM_LANE0 result; the gate is not evaluable.
+        if med_irq < 0.05 and med_inbox >= 0.50:
+            return "INBOX_DOMINATED", out + [
+                "timer share < 0.05 BUT irq completion share is also < 0.05 and inbox "
+                "share >= 0.50: NOT the pre-registered NO_ROOM_LANE0 case (that "
+                "branch presumes lane 0 is already MSI-woken; d_irq is ~0). The "
+                "dominant d_inbox class is the coalesced early return of wait_step "
+                "(pending wake left by the request message), not a sleep wake "
+                "source. Gate NOT EVALUABLE; H1 (MSI is a meaningful wake source) "
+                "is not supported: d_irq ~ 0."
+            ]
         return "NO_ROOM_LANE0", out + [
             "lane 0 is already MSI-woken: target an unarmed lane (if HOT_TARGET) "
             "or another candidate rather than claiming a lane-0 win"
