@@ -1,0 +1,1738 @@
+{
+ "callsite_by_pair": {
+  "apps/assuit -> silk-shell": 1,
+  "apps/cabaret -> sexdisplay": 1,
+  "apps/chastity-probe -> silk-shell": 1,
+  "apps/kaleidoscope -> sexbell": 2,
+  "apps/kaleidoscope -> sexdisplay": 4,
+  "apps/kaleidoscope -> sexfiles": 3,
+  "apps/kaleidoscope -> sexnet": 8,
+  "apps/kaleidoscope -> sext": 1,
+  "apps/kaleidoscope -> silk-shell": 4,
+  "apps/moan -> silk-shell": 1,
+  "apps/moanplug -> silk-shell": 1,
+  "apps/moanrack -> silk-shell": 1,
+  "apps/quil -> silk-shell": 1,
+  "apps/record -> sexdisplay": 1,
+  "apps/record -> sexfiles": 1,
+  "apps/record -> silk-shell": 1,
+  "apps/ribbon-seal -> silk-shell": 1,
+  "apps/settings -> sexnet": 1,
+  "apps/sexdrive -> silk-shell": 1,
+  "apps/spindle -> linen": 3,
+  "apps/spindle -> sexbell": 6,
+  "apps/spindle -> sexdisplay": 4,
+  "apps/spindle -> sexfiles": 10,
+  "apps/spindle -> sexnet": 3,
+  "apps/spindle -> silk-shell": 15,
+  "apps/steamy -> silk-shell": 1,
+  "apps/tether -> silk-shell": 1,
+  "apps/wasm -> silk-shell": 1,
+  "apps/wink -> silk-shell": 1,
+  "servers/cufflinks -> sexfiles": 2,
+  "servers/linen -> sexfiles": 20,
+  "servers/quil -> sexdisplay": 6,
+  "servers/quil -> sexfiles": 7,
+  "servers/quil -> silk-shell": 6,
+  "servers/sexacpi -> sexinput": 2,
+  "servers/sexbell -> sexinput": 1,
+  "servers/sexbell -> sext": 2,
+  "servers/sexbell -> silk-shell": 1,
+  "servers/sexfiles -> sexdrive": 1,
+  "servers/sexfiles -> sexnet": 1,
+  "servers/sexgpu-nv -> sexbell": 5,
+  "servers/sexgpu-nv -> sexfiles": 1,
+  "servers/sexinput -> silk-shell": 12,
+  "servers/silk-shell -> linen": 4,
+  "servers/silk-shell -> quil": 8,
+  "servers/silk-shell -> sexbell": 11,
+  "servers/silk-shell -> sexdisplay": 206,
+  "servers/silk-shell -> sexfiles": 14,
+  "servers/silk-shell -> sexinput": 1,
+  "servers/silk-shell -> sexnet": 5,
+  "servers/silk-shell -> sexstore": 7,
+  "servers/silk-shell -> silkbar": 10,
+  "servers/silk-shell -> spindle": 4,
+  "servers/silkbar -> sexbell": 4,
+  "servers/silkbar -> sexdisplay": 1
+ },
+ "callsite_by_target": {
+  "linen": 7,
+  "quil": 8,
+  "sexbell": 28,
+  "sexdisplay": 223,
+  "sexdrive": 1,
+  "sexfiles": 58,
+  "sexinput": 4,
+  "sexnet": 18,
+  "sexstore": 7,
+  "sext": 3,
+  "silk-shell": 51,
+  "silkbar": 10,
+  "spindle": 4
+ },
+ "callsite_total": 502,
+ "logs": {
+  "v525-boot.log": {
+   "counters": {
+    "app_routes": 4,
+    "boot_start": 1,
+    "close_routes": 3,
+    "defer_stash": 509,
+    "diskfs_call": 38,
+    "display_stats": 1,
+    "gate_ping": 1,
+    "grant_lines": 42,
+    "history_loaded": 1,
+    "history_open": 1,
+    "history_recovered": 1,
+    "ipc_xcore": 9,
+    "nvme_submit": 27,
+    "render_budget": 32,
+    "route_recv": 56,
+    "silk_update": 42
+   },
+   "defer_by_caller_type": {
+    "0:0x107": 2,
+    "12:0x4b": 424,
+    "12:0x54": 6,
+    "3:0x2f0": 20,
+    "3:0x3f0": 19,
+    "3:0x4e": 5,
+    "3:0x55": 3,
+    "42:0x54": 10,
+    "43:0x2f0": 1,
+    "43:0x54": 10,
+    "44:0x2f0": 3,
+    "44:0x54": 1,
+    "45:0x2f0": 4,
+    "5:0x5d8": 1
+   },
+   "diskfs_ops": {
+    "0x1": 21,
+    "0x3": 1,
+    "0x5": 14,
+    "0x6": 1,
+    "0x7": 1
+   },
+   "display_stats": "ms=2076 frames=11 slow=7 slow_paced=5 max_ms=71 opens=2 last_open=360 pictures=0 top_sid=0 cursor=0 full=4 area=0 damage=4 cursor_only=0 kpx=13354 hover=0 hover_px=0 wait_avg=0 wait_max=0 full_op=0x1 full_pd=0",
+   "distinct_edge_count": 41,
+   "distinct_edges": [
+    [
+     "app",
+     "15",
+     "1",
+     "11"
+    ],
+    [
+     "app",
+     "15",
+     "5",
+     "1"
+    ],
+    [
+     "app",
+     "15",
+     "6",
+     "3"
+    ],
+    [
+     "app",
+     "9",
+     "6",
+     "3"
+    ],
+    [
+     "close",
+     "3",
+     "12",
+     "42"
+    ],
+    [
+     "close",
+     "3",
+     "15",
+     "43"
+    ],
+    [
+     "close",
+     "3",
+     "9",
+     "41"
+    ],
+    [
+     "grant",
+     "1",
+     "SLOT_SHELL",
+     "3"
+    ],
+    [
+     "grant",
+     "1",
+     "SLOT_SILKBAR",
+     "6"
+    ],
+    [
+     "grant",
+     "10",
+     "INPUT_ROUTE",
+     "4"
+    ],
+    [
+     "grant",
+     "10",
+     "SLOT_BELL",
+     "10"
+    ],
+    [
+     "grant",
+     "10",
+     "SLOT_SEXT",
+     "14"
+    ],
+    [
+     "grant",
+     "10",
+     "SLOT_SHELL",
+     "3"
+    ],
+    [
+     "grant",
+     "11",
+     "SLOT_BLOCK",
+     "2"
+    ],
+    [
+     "grant",
+     "12",
+     "SLOT_BELL",
+     "10"
+    ],
+    [
+     "grant",
+     "12",
+     "SLOT_DISPLAY",
+     "1"
+    ],
+    [
+     "grant",
+     "12",
+     "SLOT_LINEN",
+     "7"
+    ],
+    [
+     "grant",
+     "12",
+     "SLOT_SHELL",
+     "3"
+    ],
+    [
+     "grant",
+     "12",
+     "SLOT_STORAGE",
+     "11"
+    ],
+    [
+     "grant",
+     "15",
+     "SLOT_BELL",
+     "10"
+    ],
+    [
+     "grant",
+     "15",
+     "SLOT_SEXT",
+     "14"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_BELL",
+     "10"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_DISPLAY",
+     "1"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_LINEN",
+     "7"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_NET",
+     "13"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_QUIL",
+     "9"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_SEXSTORE",
+     "8"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_SHELL",
+     "3"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_SHELL_INPUT_READY",
+     "4"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_SILKBAR",
+     "6"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_SPINDLE",
+     "12"
+    ],
+    [
+     "grant",
+     "4",
+     "SLOT_INPUT",
+     "input_ring"
+    ],
+    [
+     "grant",
+     "4",
+     "SLOT_SHELL",
+     "3"
+    ],
+    [
+     "grant",
+     "5",
+     "9",
+     "4"
+    ],
+    [
+     "grant",
+     "6",
+     "SLOT_BELL",
+     "10"
+    ],
+    [
+     "grant",
+     "6",
+     "SLOT_DISPLAY",
+     "1"
+    ],
+    [
+     "grant",
+     "7",
+     "SLOT_DISPLAY",
+     "1"
+    ],
+    [
+     "grant",
+     "7",
+     "SLOT_STORAGE",
+     "11"
+    ],
+    [
+     "grant",
+     "9",
+     "SLOT_DISPLAY",
+     "1"
+    ],
+    [
+     "grant",
+     "9",
+     "SLOT_STORAGE",
+     "11"
+    ],
+    [
+     "net",
+     "18",
+     "15"
+    ]
+   ],
+   "file": "v525-boot.log",
+   "gate_ticks": [
+    174
+   ],
+   "history_bytes": 3085,
+   "history_entries": 22,
+   "history_prediction": {
+    "close": 1,
+    "open_load": 1,
+    "read": 772,
+    "stat": 1,
+    "total": 775
+   },
+   "ipc_xcore_lines": [
+    {
+     "call_hits": "162",
+     "call_misses": "403",
+     "hit_avg_cycles": "7976",
+     "remote_resumes": "867",
+     "reply_hits": "512",
+     "reply_misses": "53",
+     "spin_hits": "674",
+     "spin_misses": "456"
+    },
+    {
+     "call_hits": "169",
+     "call_misses": "512",
+     "hit_avg_cycles": "8457",
+     "remote_resumes": "1019",
+     "reply_hits": "627",
+     "reply_misses": "53",
+     "spin_hits": "796",
+     "spin_misses": "565"
+    },
+    {
+     "call_hits": "194",
+     "call_misses": "884",
+     "hit_avg_cycles": "9742",
+     "remote_resumes": "1545",
+     "reply_hits": "1024",
+     "reply_misses": "54",
+     "spin_hits": "1218",
+     "spin_misses": "938"
+    },
+    {
+     "call_hits": "203",
+     "call_misses": "1024",
+     "hit_avg_cycles": "10126",
+     "remote_resumes": "1736",
+     "reply_hits": "1172",
+     "reply_misses": "54",
+     "spin_hits": "1375",
+     "spin_misses": "1078"
+    },
+    {
+     "call_hits": "256",
+     "call_misses": "1847",
+     "hit_avg_cycles": "11330",
+     "remote_resumes": "2885",
+     "reply_hits": "2048",
+     "reply_misses": "55",
+     "spin_hits": "2304",
+     "spin_misses": "1902"
+    },
+    {
+     "call_hits": "269",
+     "call_misses": "2048",
+     "hit_avg_cycles": "11487",
+     "remote_resumes": "3168",
+     "reply_hits": "2260",
+     "reply_misses": "56",
+     "spin_hits": "2529",
+     "spin_misses": "2104"
+    },
+    {
+     "call_hits": "382",
+     "call_misses": "3770",
+     "hit_avg_cycles": "12210",
+     "remote_resumes": "5581",
+     "reply_hits": "4096",
+     "reply_misses": "56",
+     "spin_hits": "4478",
+     "spin_misses": "3826"
+    },
+    {
+     "call_hits": "403",
+     "call_misses": "4096",
+     "hit_avg_cycles": "12281",
+     "remote_resumes": "6037",
+     "reply_hits": "4441",
+     "reply_misses": "57",
+     "spin_hits": "4844",
+     "spin_misses": "4153"
+    },
+    {
+     "call_hits": "512",
+     "call_misses": "5689",
+     "hit_avg_cycles": "12630",
+     "remote_resumes": "8287",
+     "reply_hits": "6146",
+     "reply_misses": "64",
+     "spin_hits": "6658",
+     "spin_misses": "5753"
+    }
+   ],
+   "render_budget_lines": 32,
+   "render_drained_sum": 131,
+   "route_recv_by_type": {
+    "0x4b:caller=12": 52,
+    "0x54:caller=12": 4
+   }
+  },
+  "v530-rtx.log": {
+   "counters": {
+    "app_routes": 4,
+    "boot_start": 1,
+    "close_routes": 3,
+    "defer_stash": 504,
+    "diskfs_call": 38,
+    "display_stats": 1,
+    "gate_ping": 1,
+    "grant_lines": 43,
+    "history_loaded": 1,
+    "history_open": 1,
+    "history_recovered": 1,
+    "ipc_xcore": 9,
+    "nvme_submit": 27,
+    "render_budget": 32,
+    "route_recv": 56,
+    "silk_update": 42
+   },
+   "defer_by_caller_type": {
+    "0:0x107": 2,
+    "12:0x4b": 423,
+    "12:0x54": 4,
+    "3:0x2f0": 20,
+    "3:0x3f0": 18,
+    "3:0x4e": 5,
+    "3:0x55": 4,
+    "42:0x54": 10,
+    "43:0x2f0": 1,
+    "43:0x54": 9,
+    "44:0x2f0": 3,
+    "44:0x54": 1,
+    "45:0x2f0": 1,
+    "45:0x54": 2,
+    "5:0x5d8": 1
+   },
+   "diskfs_ops": {
+    "0x1": 21,
+    "0x3": 1,
+    "0x5": 14,
+    "0x6": 1,
+    "0x7": 1
+   },
+   "display_stats": "ms=2085 frames=11 slow=7 slow_paced=5 max_ms=70 opens=2 last_open=360 pictures=0 top_sid=0 cursor=0 full=4 area=0 damage=4 cursor_only=0 kpx=13327 hover=0 hover_px=0 wait_avg=0 wait_max=0 full_op=0x1 full_pd=0",
+   "distinct_edge_count": 43,
+   "distinct_edges": [
+    [
+     "app",
+     "15",
+     "1",
+     "11"
+    ],
+    [
+     "app",
+     "15",
+     "5",
+     "1"
+    ],
+    [
+     "app",
+     "15",
+     "6",
+     "3"
+    ],
+    [
+     "app",
+     "9",
+     "6",
+     "3"
+    ],
+    [
+     "close",
+     "3",
+     "12",
+     "42"
+    ],
+    [
+     "close",
+     "3",
+     "15",
+     "43"
+    ],
+    [
+     "close",
+     "3",
+     "9",
+     "41"
+    ],
+    [
+     "grant",
+     "1",
+     "GPU_ROUTE_SLOT",
+     "53"
+    ],
+    [
+     "grant",
+     "1",
+     "SLOT_SHELL",
+     "3"
+    ],
+    [
+     "grant",
+     "1",
+     "SLOT_SILKBAR",
+     "6"
+    ],
+    [
+     "grant",
+     "10",
+     "INPUT_ROUTE",
+     "4"
+    ],
+    [
+     "grant",
+     "10",
+     "SLOT_BELL",
+     "10"
+    ],
+    [
+     "grant",
+     "10",
+     "SLOT_SEXT",
+     "14"
+    ],
+    [
+     "grant",
+     "10",
+     "SLOT_SHELL",
+     "3"
+    ],
+    [
+     "grant",
+     "11",
+     "SLOT_BLOCK",
+     "2"
+    ],
+    [
+     "grant",
+     "12",
+     "SLOT_BELL",
+     "10"
+    ],
+    [
+     "grant",
+     "12",
+     "SLOT_DISPLAY",
+     "1"
+    ],
+    [
+     "grant",
+     "12",
+     "SLOT_LINEN",
+     "7"
+    ],
+    [
+     "grant",
+     "12",
+     "SLOT_SHELL",
+     "3"
+    ],
+    [
+     "grant",
+     "12",
+     "SLOT_STORAGE",
+     "11"
+    ],
+    [
+     "grant",
+     "15",
+     "SLOT_BELL",
+     "10"
+    ],
+    [
+     "grant",
+     "15",
+     "SLOT_SEXT",
+     "14"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_BELL",
+     "10"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_DISPLAY",
+     "1"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_LINEN",
+     "7"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_NET",
+     "13"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_QUIL",
+     "9"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_SEXSTORE",
+     "8"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_SHELL",
+     "3"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_SHELL_INPUT_READY",
+     "4"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_SILKBAR",
+     "6"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_SPINDLE",
+     "12"
+    ],
+    [
+     "grant",
+     "4",
+     "SLOT_INPUT",
+     "input_ring"
+    ],
+    [
+     "grant",
+     "4",
+     "SLOT_SHELL",
+     "3"
+    ],
+    [
+     "grant",
+     "5",
+     "9",
+     "4"
+    ],
+    [
+     "grant",
+     "53",
+     "SLOT_STORAGE",
+     "11"
+    ],
+    [
+     "grant",
+     "6",
+     "SLOT_BELL",
+     "10"
+    ],
+    [
+     "grant",
+     "6",
+     "SLOT_DISPLAY",
+     "1"
+    ],
+    [
+     "grant",
+     "7",
+     "SLOT_DISPLAY",
+     "1"
+    ],
+    [
+     "grant",
+     "7",
+     "SLOT_STORAGE",
+     "11"
+    ],
+    [
+     "grant",
+     "9",
+     "SLOT_DISPLAY",
+     "1"
+    ],
+    [
+     "grant",
+     "9",
+     "SLOT_STORAGE",
+     "11"
+    ],
+    [
+     "net",
+     "18",
+     "15"
+    ]
+   ],
+   "file": "v530-rtx.log",
+   "gate_ticks": [
+    170
+   ],
+   "history_bytes": 3085,
+   "history_entries": 22,
+   "history_prediction": {
+    "close": 1,
+    "open_load": 1,
+    "read": 772,
+    "stat": 1,
+    "total": 775
+   },
+   "ipc_xcore_lines": [
+    {
+     "call_hits": "161",
+     "call_misses": "406",
+     "hit_avg_cycles": "7703",
+     "remote_resumes": "873",
+     "reply_hits": "512",
+     "reply_misses": "55",
+     "spin_hits": "673",
+     "spin_misses": "461"
+    },
+    {
+     "call_hits": "168",
+     "call_misses": "512",
+     "hit_avg_cycles": "8191",
+     "remote_resumes": "1021",
+     "reply_hits": "624",
+     "reply_misses": "55",
+     "spin_hits": "792",
+     "spin_misses": "567"
+    },
+    {
+     "call_hits": "192",
+     "call_misses": "887",
+     "hit_avg_cycles": "9555",
+     "remote_resumes": "1545",
+     "reply_hits": "1024",
+     "reply_misses": "55",
+     "spin_hits": "1216",
+     "spin_misses": "942"
+    },
+    {
+     "call_hits": "201",
+     "call_misses": "1024",
+     "hit_avg_cycles": "9930",
+     "remote_resumes": "1729",
+     "reply_hits": "1169",
+     "reply_misses": "55",
+     "spin_hits": "1370",
+     "spin_misses": "1079"
+    },
+    {
+     "call_hits": "255",
+     "call_misses": "1848",
+     "hit_avg_cycles": "11171",
+     "remote_resumes": "2887",
+     "reply_hits": "2048",
+     "reply_misses": "55",
+     "spin_hits": "2303",
+     "spin_misses": "1903"
+    },
+    {
+     "call_hits": "267",
+     "call_misses": "2048",
+     "hit_avg_cycles": "11324",
+     "remote_resumes": "3167",
+     "reply_hits": "2258",
+     "reply_misses": "56",
+     "spin_hits": "2525",
+     "spin_misses": "2104"
+    },
+    {
+     "call_hits": "380",
+     "call_misses": "3774",
+     "hit_avg_cycles": "12034",
+     "remote_resumes": "5597",
+     "reply_hits": "4096",
+     "reply_misses": "58",
+     "spin_hits": "4476",
+     "spin_misses": "3832"
+    },
+    {
+     "call_hits": "401",
+     "call_misses": "4096",
+     "hit_avg_cycles": "12102",
+     "remote_resumes": "6050",
+     "reply_hits": "4438",
+     "reply_misses": "58",
+     "spin_hits": "4839",
+     "spin_misses": "4154"
+    },
+    {
+     "call_hits": "512",
+     "call_misses": "5746",
+     "hit_avg_cycles": "12344",
+     "remote_resumes": "8381",
+     "reply_hits": "6203",
+     "reply_misses": "64",
+     "spin_hits": "6715",
+     "spin_misses": "5810"
+    }
+   ],
+   "render_budget_lines": 32,
+   "render_drained_sum": 80,
+   "route_recv_by_type": {
+    "0x4b:caller=12": 52,
+    "0x54:caller=12": 4
+   }
+  },
+  "v531-organza12.log": {
+   "counters": {
+    "app_routes": 4,
+    "boot_start": 1,
+    "close_routes": 3,
+    "defer_stash": 484,
+    "diskfs_call": 38,
+    "display_stats": 1,
+    "gate_ping": 1,
+    "grant_lines": 43,
+    "history_loaded": 1,
+    "history_open": 1,
+    "history_recovered": 1,
+    "ipc_xcore": 9,
+    "nvme_submit": 27,
+    "render_budget": 32,
+    "route_recv": 56,
+    "silk_update": 42
+   },
+   "defer_by_caller_type": {
+    "0:0x107": 2,
+    "12:0x4b": 415,
+    "12:0x54": 6,
+    "3:0x2f0": 17,
+    "3:0x3f0": 14,
+    "3:0x4e": 3,
+    "3:0x55": 4,
+    "42:0x54": 10,
+    "43:0x2f0": 1,
+    "43:0x54": 7,
+    "44:0x2f0": 4,
+    "5:0x5d8": 1
+   },
+   "diskfs_ops": {
+    "0x1": 21,
+    "0x3": 1,
+    "0x5": 14,
+    "0x6": 1,
+    "0x7": 1
+   },
+   "display_stats": "ms=2796 frames=11 slow=9 slow_paced=6 max_ms=65 opens=2 last_open=360 pictures=0 top_sid=0 cursor=0 full=4 area=0 damage=4 cursor_only=0 kpx=13475 hover=0 hover_px=0 wait_avg=0 wait_max=0 full_op=0x1 full_pd=0",
+   "distinct_edge_count": 43,
+   "distinct_edges": [
+    [
+     "app",
+     "15",
+     "1",
+     "11"
+    ],
+    [
+     "app",
+     "15",
+     "5",
+     "1"
+    ],
+    [
+     "app",
+     "15",
+     "6",
+     "3"
+    ],
+    [
+     "app",
+     "9",
+     "6",
+     "3"
+    ],
+    [
+     "close",
+     "3",
+     "12",
+     "42"
+    ],
+    [
+     "close",
+     "3",
+     "15",
+     "43"
+    ],
+    [
+     "close",
+     "3",
+     "9",
+     "41"
+    ],
+    [
+     "grant",
+     "1",
+     "GPU_ROUTE_SLOT",
+     "53"
+    ],
+    [
+     "grant",
+     "1",
+     "SLOT_SHELL",
+     "3"
+    ],
+    [
+     "grant",
+     "1",
+     "SLOT_SILKBAR",
+     "6"
+    ],
+    [
+     "grant",
+     "10",
+     "INPUT_ROUTE",
+     "4"
+    ],
+    [
+     "grant",
+     "10",
+     "SLOT_BELL",
+     "10"
+    ],
+    [
+     "grant",
+     "10",
+     "SLOT_SEXT",
+     "14"
+    ],
+    [
+     "grant",
+     "10",
+     "SLOT_SHELL",
+     "3"
+    ],
+    [
+     "grant",
+     "11",
+     "SLOT_BLOCK",
+     "2"
+    ],
+    [
+     "grant",
+     "12",
+     "SLOT_BELL",
+     "10"
+    ],
+    [
+     "grant",
+     "12",
+     "SLOT_DISPLAY",
+     "1"
+    ],
+    [
+     "grant",
+     "12",
+     "SLOT_LINEN",
+     "7"
+    ],
+    [
+     "grant",
+     "12",
+     "SLOT_SHELL",
+     "3"
+    ],
+    [
+     "grant",
+     "12",
+     "SLOT_STORAGE",
+     "11"
+    ],
+    [
+     "grant",
+     "15",
+     "SLOT_BELL",
+     "10"
+    ],
+    [
+     "grant",
+     "15",
+     "SLOT_SEXT",
+     "14"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_BELL",
+     "10"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_DISPLAY",
+     "1"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_LINEN",
+     "7"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_NET",
+     "13"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_QUIL",
+     "9"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_SEXSTORE",
+     "8"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_SHELL",
+     "3"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_SHELL_INPUT_READY",
+     "4"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_SILKBAR",
+     "6"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_SPINDLE",
+     "12"
+    ],
+    [
+     "grant",
+     "4",
+     "SLOT_INPUT",
+     "input_ring"
+    ],
+    [
+     "grant",
+     "4",
+     "SLOT_SHELL",
+     "3"
+    ],
+    [
+     "grant",
+     "5",
+     "9",
+     "4"
+    ],
+    [
+     "grant",
+     "53",
+     "SLOT_STORAGE",
+     "11"
+    ],
+    [
+     "grant",
+     "6",
+     "SLOT_BELL",
+     "10"
+    ],
+    [
+     "grant",
+     "6",
+     "SLOT_DISPLAY",
+     "1"
+    ],
+    [
+     "grant",
+     "7",
+     "SLOT_DISPLAY",
+     "1"
+    ],
+    [
+     "grant",
+     "7",
+     "SLOT_STORAGE",
+     "11"
+    ],
+    [
+     "grant",
+     "9",
+     "SLOT_DISPLAY",
+     "1"
+    ],
+    [
+     "grant",
+     "9",
+     "SLOT_STORAGE",
+     "11"
+    ],
+    [
+     "net",
+     "18",
+     "15"
+    ]
+   ],
+   "file": "v531-organza12.log",
+   "gate_ticks": [
+    212
+   ],
+   "history_bytes": 3085,
+   "history_entries": 22,
+   "history_prediction": {
+    "close": 1,
+    "open_load": 1,
+    "read": 772,
+    "stat": 1,
+    "total": 775
+   },
+   "ipc_xcore_lines": [
+    {
+     "call_hits": "156",
+     "call_misses": "416",
+     "hit_avg_cycles": "9279",
+     "remote_resumes": "878",
+     "reply_hits": "512",
+     "reply_misses": "60",
+     "spin_hits": "668",
+     "spin_misses": "476"
+    },
+    {
+     "call_hits": "162",
+     "call_misses": "512",
+     "hit_avg_cycles": "9688",
+     "remote_resumes": "1011",
+     "reply_hits": "613",
+     "reply_misses": "60",
+     "spin_hits": "775",
+     "spin_misses": "572"
+    },
+    {
+     "call_hits": "188",
+     "call_misses": "897",
+     "hit_avg_cycles": "10816",
+     "remote_resumes": "1551",
+     "reply_hits": "1024",
+     "reply_misses": "61",
+     "spin_hits": "1212",
+     "spin_misses": "958"
+    },
+    {
+     "call_hits": "196",
+     "call_misses": "1024",
+     "hit_avg_cycles": "11154",
+     "remote_resumes": "1722",
+     "reply_hits": "1158",
+     "reply_misses": "61",
+     "spin_hits": "1354",
+     "spin_misses": "1085"
+    },
+    {
+     "call_hits": "250",
+     "call_misses": "1859",
+     "hit_avg_cycles": "12266",
+     "remote_resumes": "2892",
+     "reply_hits": "2048",
+     "reply_misses": "61",
+     "spin_hits": "2298",
+     "spin_misses": "1920"
+    },
+    {
+     "call_hits": "262",
+     "call_misses": "2048",
+     "hit_avg_cycles": "12354",
+     "remote_resumes": "3157",
+     "reply_hits": "2246",
+     "reply_misses": "63",
+     "spin_hits": "2508",
+     "spin_misses": "2111"
+    },
+    {
+     "call_hits": "376",
+     "call_misses": "3787",
+     "hit_avg_cycles": "12909",
+     "remote_resumes": "5595",
+     "reply_hits": "4096",
+     "reply_misses": "67",
+     "spin_hits": "4472",
+     "spin_misses": "3854"
+    },
+    {
+     "call_hits": "396",
+     "call_misses": "4096",
+     "hit_avg_cycles": "12991",
+     "remote_resumes": "6032",
+     "reply_hits": "4422",
+     "reply_misses": "69",
+     "spin_hits": "4818",
+     "spin_misses": "4165"
+    },
+    {
+     "call_hits": "512",
+     "call_misses": "5824",
+     "hit_avg_cycles": "13781",
+     "remote_resumes": "8501",
+     "reply_hits": "6248",
+     "reply_misses": "97",
+     "spin_hits": "6760",
+     "spin_misses": "5921"
+    }
+   ],
+   "render_budget_lines": 32,
+   "render_drained_sum": 131,
+   "route_recv_by_type": {
+    "0x4b:caller=12": 52,
+    "0x54:caller=12": 4
+   }
+  },
+  "v533-boot.log": {
+   "counters": {
+    "app_routes": 4,
+    "boot_start": 1,
+    "close_routes": 3,
+    "defer_stash": 615,
+    "diskfs_call": 37,
+    "display_stats": 1,
+    "gate_ping": 1,
+    "grant_lines": 43,
+    "history_loaded": 1,
+    "history_open": 1,
+    "history_recovered": 1,
+    "ipc_xcore": 11,
+    "nvme_submit": 27,
+    "render_budget": 32,
+    "route_recv": 56,
+    "silk_update": 42
+   },
+   "defer_by_caller_type": {
+    "0:0x107": 2,
+    "12:0x4b": 558,
+    "12:0x54": 3,
+    "3:0x2f0": 16,
+    "3:0x3f0": 12,
+    "3:0x4e": 2,
+    "3:0x55": 2,
+    "42:0x54": 9,
+    "43:0x54": 10,
+    "5:0x5d8": 1
+   },
+   "diskfs_ops": {
+    "0x1": 23,
+    "0x5": 13,
+    "0x7": 1
+   },
+   "display_stats": "ms=2666 frames=10 slow=6 slow_paced=5 max_ms=81 opens=2 last_open=360 pictures=0 top_sid=0 cursor=0 full=4 area=0 damage=3 cursor_only=0 kpx=11409 hover=0 hover_px=0 wait_avg=0 wait_max=0 full_op=0x1 full_pd=0",
+   "distinct_edge_count": 41,
+   "distinct_edges": [
+    [
+     "app",
+     "15",
+     "1",
+     "11"
+    ],
+    [
+     "app",
+     "15",
+     "5",
+     "1"
+    ],
+    [
+     "app",
+     "15",
+     "6",
+     "3"
+    ],
+    [
+     "app",
+     "9",
+     "6",
+     "3"
+    ],
+    [
+     "close",
+     "3",
+     "12",
+     "42"
+    ],
+    [
+     "close",
+     "3",
+     "15",
+     "43"
+    ],
+    [
+     "close",
+     "3",
+     "9",
+     "41"
+    ],
+    [
+     "grant",
+     "1",
+     "SLOT_SHELL",
+     "3"
+    ],
+    [
+     "grant",
+     "1",
+     "SLOT_SILKBAR",
+     "6"
+    ],
+    [
+     "grant",
+     "10",
+     "INPUT_ROUTE",
+     "4"
+    ],
+    [
+     "grant",
+     "10",
+     "SLOT_BELL",
+     "10"
+    ],
+    [
+     "grant",
+     "10",
+     "SLOT_SEXT",
+     "14"
+    ],
+    [
+     "grant",
+     "10",
+     "SLOT_SHELL",
+     "3"
+    ],
+    [
+     "grant",
+     "11",
+     "SLOT_BLOCK",
+     "2"
+    ],
+    [
+     "grant",
+     "12",
+     "SLOT_BELL",
+     "10"
+    ],
+    [
+     "grant",
+     "12",
+     "SLOT_DISPLAY",
+     "1"
+    ],
+    [
+     "grant",
+     "12",
+     "SLOT_LINEN",
+     "7"
+    ],
+    [
+     "grant",
+     "12",
+     "SLOT_SHELL",
+     "3"
+    ],
+    [
+     "grant",
+     "12",
+     "SLOT_STORAGE",
+     "11"
+    ],
+    [
+     "grant",
+     "15",
+     "SLOT_BELL",
+     "10"
+    ],
+    [
+     "grant",
+     "15",
+     "SLOT_SEXT",
+     "14"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_BELL",
+     "10"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_DISPLAY",
+     "1"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_LINEN",
+     "7"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_NET",
+     "13"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_QUIL",
+     "9"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_SEXSTORE",
+     "8"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_SHELL",
+     "3"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_SHELL_INPUT_READY",
+     "4"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_SILKBAR",
+     "6"
+    ],
+    [
+     "grant",
+     "3",
+     "SLOT_SPINDLE",
+     "12"
+    ],
+    [
+     "grant",
+     "4",
+     "SLOT_INPUT",
+     "input_ring"
+    ],
+    [
+     "grant",
+     "4",
+     "SLOT_SHELL",
+     "3"
+    ],
+    [
+     "grant",
+     "5",
+     "9",
+     "4"
+    ],
+    [
+     "grant",
+     "6",
+     "SLOT_BELL",
+     "10"
+    ],
+    [
+     "grant",
+     "6",
+     "SLOT_DISPLAY",
+     "1"
+    ],
+    [
+     "grant",
+     "7",
+     "SLOT_DISPLAY",
+     "1"
+    ],
+    [
+     "grant",
+     "7",
+     "SLOT_STORAGE",
+     "11"
+    ],
+    [
+     "grant",
+     "9",
+     "SLOT_DISPLAY",
+     "1"
+    ],
+    [
+     "grant",
+     "9",
+     "SLOT_STORAGE",
+     "11"
+    ],
+    [
+     "net",
+     "18",
+     "15"
+    ]
+   ],
+   "file": "v533-boot.log",
+   "gate_ticks": [
+    212
+   ],
+   "history_bytes": 3085,
+   "history_entries": 22,
+   "history_prediction": {
+    "close": 1,
+    "open_load": 1,
+    "read": 772,
+    "stat": 1,
+    "total": 775
+   },
+   "ipc_xcore_lines": [
+    {
+     "call_hits": "158",
+     "call_misses": "423",
+     "hit_avg_cycles": "8940",
+     "remote_resumes": "938",
+     "reply_hits": "512",
+     "reply_misses": "69",
+     "spin_hits": "670",
+     "spin_misses": "492"
+    },
+    {
+     "call_hits": "163",
+     "call_misses": "512",
+     "hit_avg_cycles": "9285",
+     "remote_resumes": "1064",
+     "reply_hits": "605",
+     "reply_misses": "69",
+     "spin_hits": "768",
+     "spin_misses": "581"
+    },
+    {
+     "call_hits": "189",
+     "call_misses": "904",
+     "hit_avg_cycles": "10578",
+     "remote_resumes": "1630",
+     "reply_hits": "1024",
+     "reply_misses": "69",
+     "spin_hits": "1213",
+     "spin_misses": "973"
+    },
+    {
+     "call_hits": "197",
+     "call_misses": "1024",
+     "hit_avg_cycles": "10882",
+     "remote_resumes": "1802",
+     "reply_hits": "1151",
+     "reply_misses": "69",
+     "spin_hits": "1348",
+     "spin_misses": "1093"
+    },
+    {
+     "call_hits": "252",
+     "call_misses": "1866",
+     "hit_avg_cycles": "12011",
+     "remote_resumes": "3021",
+     "reply_hits": "2048",
+     "reply_misses": "70",
+     "spin_hits": "2300",
+     "spin_misses": "1936"
+    },
+    {
+     "call_hits": "263",
+     "call_misses": "2048",
+     "hit_avg_cycles": "12116",
+     "remote_resumes": "3280",
+     "reply_hits": "2240",
+     "reply_misses": "70",
+     "spin_hits": "2503",
+     "spin_misses": "2118"
+    },
+    {
+     "call_hits": "377",
+     "call_misses": "3792",
+     "hit_avg_cycles": "12765",
+     "remote_resumes": "5809",
+     "reply_hits": "4096",
+     "reply_misses": "73",
+     "spin_hits": "4473",
+     "spin_misses": "3865"
+    },
+    {
+     "call_hits": "398",
+     "call_misses": "4096",
+     "hit_avg_cycles": "12819",
+     "remote_resumes": "6260",
+     "reply_hits": "4419",
+     "reply_misses": "76",
+     "spin_hits": "4817",
+     "spin_misses": "4172"
+    },
+    {
+     "call_hits": "512",
+     "call_misses": "5568",
+     "hit_avg_cycles": "13290",
+     "remote_resumes": "11574",
+     "reply_hits": "5966",
+     "reply_misses": "115",
+     "spin_hits": "6477",
+     "spin_misses": "5683"
+    },
+    {
+     "call_hits": "652",
+     "call_misses": "7676",
+     "hit_avg_cycles": "13316",
+     "remote_resumes": "14788",
+     "reply_hits": "8192",
+     "reply_misses": "139",
+     "spin_hits": "8844",
+     "spin_misses": "7815"
+    },
+    {
+     "call_hits": "686",
+     "call_misses": "8192",
+     "hit_avg_cycles": "13294",
+     "remote_resumes": "15576",
+     "reply_hits": "8737",
+     "reply_misses": "143",
+     "spin_hits": "9423",
+     "spin_misses": "8335"
+    }
+   ],
+   "render_budget_lines": 32,
+   "render_drained_sum": 80,
+   "route_recv_by_type": {
+    "0x4b:caller=12": 52,
+    "0x54:caller=12": 4
+   }
+  }
+ },
+ "route_arrays": {
+  "CLOSE": 3,
+  "EARLY": 12,
+  "LATE": 23,
+  "PAGING": 7,
+  "SEALED": 3
+ },
+ "route_definitions": 48,
+ "route_optional": 20,
+ "route_ring": 1,
+ "route_unique_domain_pairs": 44,
+ "route_with_needs": 13
+}
