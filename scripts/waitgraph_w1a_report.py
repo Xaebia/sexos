@@ -1,19 +1,31 @@
 #!/usr/bin/env python3
 """W1a (Moonshot #2) NVK v3 WaitPoint baseline reader and pre-registered gate.
 
-Input: x17 tether serial logs, one file per boot (each may hold any number of
-boots separated only by re-launches; a file is treated as one boot). For each
-boot and lane the LAST `[nvidia.nvk.v3] w1a phase=summary ...` line wins (the
-`why=close` summary printed at close_session; periodic 256-call lines are
-ignored unless no close line exists).
+Input: x17 tether serial logs, one file per boot. For each boot and lane the LAST
+`[nvidia.nvk.v3] w1a phase=summary ...` record wins (the `why=close` summary
+printed at close_session; periodic 256-call records are ignored when a close one
+is present).
+
+Log shapes seen on x17 (v575): `hw save` cut each line at 255 columns (the tail
+ends in `...`) and the tether console also wraps a logical line at its width;
+the wrapped continuation lines are indented and carry no `[nvidia...]` prefix.
+This reader reassembles those continuations. The tail fields
+p95/p99/max/tsc_per_us may be missing because the saved line ended in `p95...`;
+they are reported as unknown and the checks that need them are skipped. Every
+count field and p50 must be present.
 
 It checks the counter identities the instrumentation maintains
-(`done == spin + sum(d_*) + check`, `step == sum(w_*)`,
-`noprogress == step - sum(d_*)`, `calls == done + again + lost`,
+(`done == spin + sum(d_*) + check`, `steps == sum(w_*)`,
+`noprogress == steps - sum(d_*)`, `calls == done + again + lost`,
 `samples + overflow == done`) and evaluates the decision rule pre-registered in
 sexwork/moonshots/waitgraph-w1a/RESULT.md:
 
-  lane 0, median over >=3 boots of timer_share = d_timer / done
+  First, lane 0 must have reached the kernel wait:
+    steps == 0 (spin == done) -> NO_KERNEL_WAIT (inconclusive: every completion
+                                  came from the pre-sleep spin; the wake-source
+                                  gate is NOT evaluable and must NOT be read as
+                                  NO_ROOM_LANE0)
+  then, lane 0, median over >= 3 boots of timer_share = d_timer / done
     timer_share < 0.05            -> NO_ROOM_LANE0  (already MSI-woken; go to an
                                                         unarmed lane / other path)
     0.05 <= timer_share <= 0.50   -> PROCEED_W1B    (timer is load-bearing and the
@@ -25,25 +37,28 @@ sexwork/moonshots/waitgraph-w1a/RESULT.md:
     otherwise                     -> INCONCLUSIVE
 
 Every lane needs done >= 1000, lost == 0 and consistent counters to count as a
-sample. Unarmed lanes (irq=0) are expected to be timer-dominated
-(d_timer / done >= 0.90); anything else invalidates the harness reading.
+sample. Unarmed lanes (irq=0) are reported separately (d_timer/done >= 0.50 is
+annotated HOT_TARGET); they are not part of the lane-0 gate.
 
 Exit code 0 when the gate comes to a decision (PROCEED_W1B, NO_ROOM_LANE0,
-H1_FALSE), 2 when INCONCLUSIVE or INVALID (missing data / inconsistency).
+H1_FALSE); 2 for NO_KERNEL_WAIT, INCONCLUSIVE or INVALID.
 """
-import re
 import statistics
 import sys
 from pathlib import Path
 
-LINE = re.compile(r"\[nvidia\.nvk\.v3\] w1a phase=summary (.*)$")
-INT_FIELDS = (
+MARKER = "[nvidia.nvk.v3] w1a phase=summary "
+
+# Every one of these must be present in a record the gate will use.
+CORE_FIELDS = (
     "lane", "irq", "calls", "done", "again", "lost", "spin", "steps",
     "w_irq", "w_timer", "w_inbox", "w_other", "w_err",
     "d_irq", "d_timer", "d_inbox", "d_other", "d_err",
-    "noprogress", "samples", "overflow", "p50", "p95", "p99", "max",
-    "tsc_per_us",
+    "noprogress", "samples", "overflow", "p50",
 )
+# `hw save` truncates the line at 255 columns, usually inside `p95...`; these
+# may be absent/partial. Reported as unknown (None).
+TAIL_FIELDS = ("p95", "p99", "max", "tsc_per_us")
 
 
 def parse_kv(rest):
@@ -56,27 +71,58 @@ def parse_kv(rest):
     return out
 
 
-def last_summaries(path):
-    """lane -> latest parsed summary of this log (per boot file)."""
-    latest = {}
-    for line in Path(path).read_text(errors="replace").splitlines():
-        m = LINE.search(line)
-        if not m:
+def parse_summary_text(text):
+    """Parse one reassembled summary record; None if a core field is missing."""
+    kv = parse_kv(text)
+    if "lane" not in kv:
+        return None
+    rec = {"why": kv.get("why", "?")}
+    for f in CORE_FIELDS:
+        try:
+            rec[f] = int(kv[f])
+        except (KeyError, ValueError):
+            return None
+    for f in TAIL_FIELDS:
+        try:
+            rec[f] = int(kv[f])
+        except (KeyError, ValueError):
+            rec[f] = None  # truncated (`p95...`) or absent
+    return rec
+
+
+def iter_summaries(path):
+    """Yield each summary record of a log, reassembling indented wrapped lines.
+
+    The first line carries the `[nvidia.nvk.v3] w1a phase=summary ` marker; the
+    following console-wrapped lines are indented and do not start a record.
+    """
+    lines = Path(path).read_text(errors="replace").splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i].rstrip("\r")
+        pos = line.find(MARKER)
+        if pos < 0:
+            i += 1
             continue
-        kv = parse_kv(m.group(1))
-        if "lane" not in kv:
-            continue
-        rec = {}
-        ok = True
-        for f in INT_FIELDS:
-            try:
-                rec[f] = int(kv[f])
-            except (KeyError, ValueError):
-                ok = False
+        text = line[pos + len(MARKER):].strip()
+        j = i + 1
+        while j < len(lines):
+            nxt = lines[j].rstrip("\r")
+            if nxt[:1] in (" ", "\t") and nxt.strip():
+                text += " " + nxt.strip()
+                j += 1
+            else:
                 break
-        if not ok:
-            continue
-        rec["why"] = kv.get("why", "?")
+        rec = parse_summary_text(text)
+        if rec is not None:
+            yield rec
+        i = j
+
+
+def last_summaries(path):
+    """lane -> latest parsed summary of this boot log."""
+    latest = {}
+    for rec in iter_summaries(path):
         latest[rec["lane"]] = rec
     return latest
 
@@ -97,9 +143,12 @@ def check(rec):
         bad.append("calls != done + again + lost")
     if rec["samples"] + rec["overflow"] != rec["done"]:
         bad.append(f"samples+overflow={rec['samples'] + rec['overflow']} != done={rec['done']}")
-    if not (rec["p50"] <= rec["p95"] <= rec["p99"] <= rec["max"]):
+    # Tail fields are optional (the 255-column `hw save` truncation ends at
+    # `p95...`); check what is present.
+    have = [rec[k] for k in ("p50", "p95", "p99", "max") if rec.get(k) is not None]
+    if len(have) >= 2 and any(a > b for a, b in zip(have, have[1:])):
         bad.append("quantiles are not ordered")
-    if rec["tsc_per_us"] <= 0:
+    if rec.get("tsc_per_us") is not None and rec["tsc_per_us"] <= 0:
         bad.append("tsc_per_us <= 0")
     rec["check"] = check_done
     return bad
@@ -107,6 +156,14 @@ def check(rec):
 
 def ratio(rec, num, den):
     return rec[num] / rec[den] if rec[den] else 0.0
+
+
+def fmt_cycles(rec, field):
+    v = rec.get(field)
+    if v is None:
+        return "?"
+    per = rec.get("tsc_per_us")
+    return f"{v // per}us" if per else f"{v}cyc"
 
 
 def decide(boots):
@@ -117,17 +174,16 @@ def decide(boots):
         for lane, rec in sorted(lanes.items()):
             bad = check(rec)
             tag = "ok" if not bad else "BAD(" + "; ".join(bad) + ")"
-            us = rec["tsc_per_us"]
             out.append(
                 "  boot=%s lane=%d irq=%d done=%d calls=%d again=%d lost=%d spin=%d "
-                "w_irq=%d w_timer=%d w_inbox=%d noprogress=%d d_irq=%d d_timer=%d "
-                "p50=%dus p95=%dus p99=%dus max=%dus [%s]"
+                "steps=%d w_irq=%d w_timer=%d w_inbox=%d noprogress=%d d_irq=%d "
+                "d_timer=%d p50=%s p95=%s p99=%s max=%s [%s]"
                 % (
                     name, lane, rec["irq"], rec["done"], rec["calls"], rec["again"],
-                    rec["lost"], rec["spin"], rec["w_irq"], rec["w_timer"],
-                    rec["w_inbox"], rec["noprogress"], rec["d_irq"], rec["d_timer"],
-                    rec["p50"] // us, rec["p95"] // us, rec["p99"] // us,
-                    rec["max"] // us, tag,
+                    rec["lost"], rec["spin"], rec["steps"], rec["w_irq"],
+                    rec["w_timer"], rec["w_inbox"], rec["noprogress"], rec["d_irq"],
+                    rec["d_timer"], fmt_cycles(rec, "p50"), fmt_cycles(rec, "p95"),
+                    fmt_cycles(rec, "p99"), fmt_cycles(rec, "max"), tag,
                 )
             )
         if 0 in lanes:
@@ -149,6 +205,23 @@ def decide(boots):
             return "H1_FALSE", out + [f"lane 0 LOST={rec['lost']} (correctness gate)"]
         if rec["irq"] != 1:
             return "INVALID", out + ["lane 0 was not armed (irq=0): not the gate case"]
+
+    # The wake-source gate is only meaningful if a wait_step reached the kernel.
+    # v575: spin == done == 1003, steps == 0 in all boots - every WAIT_DONE came
+    # from the 4096-iteration pre-sleep spin. That is a workload falsifier
+    # (INCONCLUSIVE), NOT a NO_ROOM_LANE0 result.
+    if all(r["steps"] == 0 for r in lane0):
+        return "NO_KERNEL_WAIT", out + [
+            "lane 0: steps=0 (spin == done) in all boots: every WAIT_DONE came "
+            "from the 4096-iteration pre-sleep spin and no wait_step reached the "
+            "kernel. Wake-source gate NOT EVALUABLE; this must not be read as "
+            "NO_ROOM_LANE0 (do not claim the timer is not load-bearing)."
+        ]
+    if any(r["steps"] == 0 for r in lane0):
+        return "INCONCLUSIVE", out + [
+            f"{sum(1 for r in lane0 if r['steps'] == 0)} of {len(lane0)} boots "
+            "reached no kernel wait (steps=0): repeat with a workload that sleeps"
+        ]
 
     shares = [ratio(r, "d_timer", "done") for r in lane0]
     irq_shares = [ratio(r, "d_irq", "done") for r in lane0]
