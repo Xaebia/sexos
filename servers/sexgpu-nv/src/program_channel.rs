@@ -803,6 +803,121 @@ impl<'a> LiveNvkV3<'a> {
     }
 }
 
+/// Moonshot #5 experiment B (lab only): after the observed Xid 13 robust-channel
+/// notice on the program-slot-1 NVK channel, send the cheapest per-channel RM
+/// controls and retry the same v3 WaitPoint once.
+///
+/// Everything here is a measurement, not a recovery claim: the sequence only
+/// runs when `rc_fault::route` names exactly ProgramSlot 1 for a `WaitPoint`
+/// that returned `v3::LOST` while `first_fault` was set. Every outcome is
+/// logged under `[nvidia.nvk.fault.retry]` with the exact RM reason:
+///   phase=notice         route accepted (slot/chid/exception/scope)
+///   phase=reset_channel  cmd=0xc36f0102, ok+reply or err+reason
+///   phase=clear_faulted  cmd=0x20801113, ok+reply or err+reason
+///   phase=retried        reply value after consuming the notice
+/// Any failed step leaves `first_fault` set and returns LOST (the old path).
+/// A successful reset is NOT proof that the channel is usable: the retried
+/// WaitPoint's value (WAIT_DONE=0, WAIT_AGAIN=1, LOST=0xfffffffffffffffb) is the
+/// observation the x17 run is looking for.
+#[cfg(all(feature = "lab-nvk-fault-reset", feature = "nvk-program-service"))]
+impl LiveNvkV3<'_> {
+    pub(super) fn handle_with_lab_fault_reset(
+        &mut self,
+        session: &mut Session<'_, '_>,
+        bar0: &mut Bar0,
+        m: sex_pdx::PdxMessage,
+    ) -> u64 {
+        use sex_gpu_nv::rc_fault::{self, FaultRoute};
+        use sex_pdx::nvidia_gpu::v3;
+
+        let first = self.service.handle(session, bar0, &mut self.clock, m);
+        if first != v3::LOST {
+            return first;
+        }
+        let Some(notice) = session.first_fault() else {
+            log!("[nvidia.nvk.fault.retry] phase=skip reason=lost_without_notice value={:#x}", first);
+            return first;
+        };
+        let slot = match rc_fault::route(&notice) {
+            FaultRoute::Lane(slot) => slot,
+            FaultRoute::Global => {
+                log!("[nvidia.nvk.fault.retry] phase=skip reason=not_lane_scoped notice={:?}", notice);
+                return first;
+            }
+        };
+        if Some(slot) != ProgramSlot::new(1) {
+            log!("[nvidia.nvk.fault.retry] phase=skip reason=foreign_lane slot={} notice={:?}",
+                slot.index(), notice);
+            return first;
+        }
+        let call = v3::Call::decode(v3::Wire { opcode: m.type_id, args: [m.arg0, m.arg1, m.arg2] });
+        if !matches!(call, Ok(v3::Call::WaitPoint { .. })) {
+            log!("[nvidia.nvk.fault.retry] phase=skip reason=not_waitpoint slot={} notice={:?}",
+                slot.index(), notice);
+            return first;
+        }
+        if !rc_fault::lab_retry_eligible(&notice, slot, true) {
+            log!("[nvidia.nvk.fault.retry] phase=skip reason=not_retry_eligible slot={} notice={:?}",
+                slot.index(), notice);
+            return first;
+        }
+        log!("[nvidia.nvk.fault.retry] phase=notice slot={} client={:#x} channel={:#x} notice={:?}",
+            slot.index(), self.client, self.channel, notice);
+
+        let reset = session.control(
+            bar0,
+            &mut self.clock,
+            self.client,
+            self.channel,
+            rc_fault::CTRL_CHANNEL_RESET,
+            &rc_fault::channel_reset_params(1, 0, 0),
+        );
+        match reset {
+            Ok(reply) => log!(
+                "[nvidia.nvk.fault.retry] phase=reset_channel cmd={:#x} outcome=ok reply={:02x?}",
+                rc_fault::CTRL_CHANNEL_RESET, reply),
+            Err(error) => {
+                log!(
+                    "[nvidia.nvk.fault.retry] phase=reset_channel cmd={:#x} outcome=err reason={:?}",
+                    rc_fault::CTRL_CHANNEL_RESET, error);
+                return first;
+            }
+        }
+
+        let clear = session.control(
+            bar0,
+            &mut self.clock,
+            self.client,
+            rm::SUBDEVICE,
+            rc_fault::CTRL_FIFO_CLEAR_FAULTED_BIT,
+            &rc_fault::clear_faulted_bit_params(1, u32::from(slot.chid()), rc_fault::FIFO_FAULT_TYPE_ENGINE),
+        );
+        match clear {
+            Ok(reply) => log!(
+                "[nvidia.nvk.fault.retry] phase=clear_faulted cmd={:#x} vchid={} outcome=ok reply={:02x?}",
+                rc_fault::CTRL_FIFO_CLEAR_FAULTED_BIT, slot.chid(), reply),
+            Err(error) => {
+                log!(
+                    "[nvidia.nvk.fault.retry] phase=clear_faulted cmd={:#x} vchid={} outcome=err reason={:?}",
+                    rc_fault::CTRL_FIFO_CLEAR_FAULTED_BIT, slot.chid(), error);
+                return first;
+            }
+        }
+
+        let taken = session.take_first_fault();
+        log!("[nvidia.nvk.fault.retry] phase=retry took_fault={} retry=waitpoint_again",
+            taken.is_some() as u8);
+        let retried = self.service.handle(session, bar0, &mut self.clock, m);
+        log!(
+            "[nvidia.nvk.fault.retry] phase=retried value={:#x} done={} again={} lost={}",
+            retried,
+            retried == v3::WAIT_DONE as u64,
+            retried == v3::WAIT_AGAIN as u64,
+            retried == v3::LOST as u64);
+        retried
+    }
+}
+
 /// Initialize the production NVK v3 channel, dynamic GA104 page-table pool,
 /// GDDR6 VRAM allocator, and `nvk_v3_fixture::Service` on `ProgramSlot::new(1)`
 /// without panicking or parking on unsupported hardware.

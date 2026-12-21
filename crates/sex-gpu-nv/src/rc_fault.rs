@@ -80,6 +80,13 @@ pub fn route(notice: &FaultNotice) -> FaultRoute {
     }
 }
 
+/// Experiment B's retry gate: the notice must route to exactly `lane`, and the
+/// v3 call that returned `LOST` must have been a `WaitPoint` (re-issuing a
+/// WaitPoint is read-only at the protocol level; re-issuing a Kick would not be).
+pub fn lab_retry_eligible(notice: &FaultNotice, lane: ProgramSlot, waitpoint: bool) -> bool {
+    waitpoint && route(notice) == FaultRoute::Lane(lane)
+}
+
 /// Per-lane quarantine bookkeeping. This is a model of the routing state a
 /// production service would hold, not a GPU recovery mechanism.
 pub struct LaneQuarantine {
@@ -228,6 +235,21 @@ mod tests {
             engine: 1, chid: 40, exception: 13, scope: 0, partition: 0,
         };
         assert_eq!(route(&notice), FaultRoute::Lane(ProgramSlot::new(0).unwrap()));
+    }
+
+    #[test]
+    fn lab_retry_gate_is_one_lane_and_waitpoint_only() {
+        let slot1 = ProgramSlot::new(1).unwrap();
+        assert!(lab_retry_eligible(&OBSERVED_XID13, slot1, true));
+        // A WaitPoint that returned LOST without this lane's Xid 13 is not
+        // reset-eligible, and a Kick on the right lane is never re-issued.
+        assert!(!lab_retry_eligible(&OBSERVED_XID13, ProgramSlot::new(0).unwrap(), true));
+        assert!(!lab_retry_eligible(&OBSERVED_XID13, slot1, false));
+        let global = FaultNotice::Recovery {
+            engine: 1, chid: 48, exception: 31, scope: 1, partition: 233,
+        };
+        assert!(!lab_retry_eligible(&global, slot1, true));
+        assert!(!lab_retry_eligible(&FaultNotice::MmuFaultQueued, slot1, true));
     }
 
     #[test]

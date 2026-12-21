@@ -1464,6 +1464,9 @@ fn serve_until_release(
             #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
             if m.type_id == n::v3::OP {
                 if let Some(rt) = nvk_rt.as_deref_mut() {
+                    #[cfg(feature = "lab-nvk-fault-reset")]
+                    let value = rt.handle_with_lab_fault_reset(session, bar0, m);
+                    #[cfg(not(feature = "lab-nvk-fault-reset"))]
                     let value = rt.service.handle(session, bar0, &mut rt.clock, m);
                     let count = rt.service.active_client_count().min(31) as u8;
                     if count != last_clients {
