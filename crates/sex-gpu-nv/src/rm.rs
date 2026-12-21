@@ -308,6 +308,17 @@ impl<'m, 'a> Session<'m, 'a> {
     /// First firmware error-log event (Xid number and text) seen by this Session.
     pub fn first_error_log(&self) -> Option<ErrorLog> { self.first_error_log }
 
+    /// Consume the sticky first fault notice after the service has classified
+    /// it and quarantined the lane its chid names (`crate::rc_fault::route`).
+    ///
+    /// This forgets only the observation. `awaiting_reply` and any transport
+    /// error stay exactly as they were, and clearing the notice does not prove
+    /// that the faulting channel is idle, that its RM objects are still valid,
+    /// or that a queued MMU fault has been serviced. The caller must gate every
+    /// call on the quarantined lane itself; every other caller may then let a
+    /// new `poll_events` surface the next notice.
+    pub fn take_first_fault(&mut self) -> Option<FaultNotice> { self.first_fault.take() }
+
     /// Service a bounded number of unsolicited GSP messages between RPCs.
     /// Reaching `limit` makes no claim about the rest of the queue. A timeout
     /// or protocol error leaves the transport unusable until verified reset.
@@ -1244,6 +1255,46 @@ mod gr_info_tests {
         assert_eq!(GR_INFO_PARAMS, 3392);
         assert_eq!(GrInfo { sm_version: 0x80a, ..info }.sm(), None);
         assert_eq!(GrInfo { sm_version: 0, ..info }.sm(), None);
+    }
+}
+
+#[cfg(test)]
+mod fault_take_tests {
+    use super::*;
+    use crate::boot::Memory;
+    use crate::Dma;
+
+    fn empty_dma() -> Dma<'static> {
+        extern crate std;
+        let bytes: &'static mut [u8] =
+            std::boxed::Box::leak(std::vec![0u8; 0].into_boxed_slice());
+        Dma::new(bytes, 0)
+    }
+
+    #[test]
+    fn take_first_fault_forgets_only_the_observation() {
+        extern crate std;
+        let scratch: &'static mut [u8] =
+            std::boxed::Box::leak(std::vec![0u8; 0].into_boxed_slice());
+        let mut mem = Memory {
+            fwsec: empty_dma(), booter: empty_dma(), rm_image: empty_dma(),
+            radix3_l0: empty_dma(), radix3_l1: empty_dma(), radix3_l2: empty_dma(),
+            signature: empty_dma(), bootloader: empty_dma(), wpr_meta: empty_dma(),
+            libos: empty_dma(), loginit: empty_dma(), logintr: empty_dma(),
+            logrm: empty_dma(), rmargs: empty_dma(), shm: empty_dma(), scratch,
+        };
+        let mut session = Session::new(&mut mem, 0, 0);
+        let notice = FaultNotice::Recovery {
+            engine: 1, chid: 48, exception: 13, scope: 1, partition: 233,
+        };
+        session.first_fault = Some(notice);
+        assert_eq!(session.take_first_fault(), Some(notice));
+        assert_eq!(session.first_fault(), None);
+        assert_eq!(session.take_first_fault(), None);
+        // The transport is not declared healthy by consuming the observation.
+        session.awaiting_reply = true;
+        assert_eq!(session.take_first_fault(), None);
+        assert!(session.awaiting_reply);
     }
 }
 
