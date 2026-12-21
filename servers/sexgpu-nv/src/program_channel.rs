@@ -50,6 +50,14 @@ use super::graphics_fresh_vas::{stop, stop_control, wait_fresh_control};
 use super::{graphics_smoke, park};
 
 const LABEL: &str = "[nvidia.nvk.program]";
+/// Lab experiment B fail-closed flag (x17 v583 live result): a retry that is
+/// not WAIT_DONE proves the reset did not revive the channel (completed stayed
+/// 0 while pending grew). Mark the lane dead for this process so every later
+/// v3 call returns LOST at once instead of the service accepting fresh work
+/// and wedging it in WAIT_AGAIN forever.
+#[cfg(feature = "lab-nvk-fault-reset")]
+static LAB_NVK_LANE_DEAD: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 /// Program slots served besides program 1 (slots 2..): one Vulkan program per slot.
 #[cfg(all(feature = "diagnostic-nvk-program-channels", feature = "nvk-program-service"))]
 const EXTRA_LANES: usize = 3;
@@ -830,6 +838,9 @@ impl LiveNvkV3<'_> {
         use sex_gpu_nv::rc_fault::{self, FaultRoute};
         use sex_pdx::nvidia_gpu::v3;
 
+        if LAB_NVK_LANE_DEAD.load(core::sync::atomic::Ordering::Relaxed) {
+            return v3::LOST;
+        }
         let first = self.service.handle(session, bar0, &mut self.clock, m);
         if first != v3::LOST {
             return first;
@@ -914,6 +925,12 @@ impl LiveNvkV3<'_> {
             retried == v3::WAIT_DONE as u64,
             retried == v3::WAIT_AGAIN as u64,
             retried == v3::LOST as u64);
+        if retried != v3::WAIT_DONE {
+            LAB_NVK_LANE_DEAD.store(true, core::sync::atomic::Ordering::Relaxed);
+            log!(
+                "[nvidia.nvk.fault.retry] phase=closed reason=retry_not_done value={:#x} lane_dead=1",
+                retried);
+        }
         retried
     }
 }
