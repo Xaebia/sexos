@@ -40,8 +40,12 @@ Every lane needs done >= 1000, lost == 0 and consistent counters to count as a
 sample. Unarmed lanes (irq=0) are reported separately (d_timer/done >= 0.50 is
 annotated HOT_TARGET); they are not part of the lane-0 gate.
 
+A log that contains `[nvkpin] stopped step=wait_sweep` (v576: the sweep's Kick
+returned lost) is reported as VERDICT SWEEP_ABORTED instead of being read as a
+short sample.
+
 Exit code 0 when the gate comes to a decision (PROCEED_W1B, NO_ROOM_LANE0,
-H1_FALSE); 2 for NO_KERNEL_WAIT, INCONCLUSIVE or INVALID.
+H1_FALSE); 2 for NO_KERNEL_WAIT, SWEEP_ABORTED, INCONCLUSIVE or INVALID.
 """
 import statistics
 import sys
@@ -272,10 +276,25 @@ def decide(boots):
     return "PROCEED_W1B", out
 
 
+def abort_line(path):
+    """The [nvkpin] sweep-abort receipt of a log, if any (v576: reason=lost)."""
+    for line in Path(path).read_text(errors="replace").splitlines():
+        if "[nvkpin] stopped step=wait_sweep" in line:
+            return line.strip()
+    return None
+
+
 def main(argv):
     if len(argv) < 2:
         print(__doc__)
         return 1
+    aborts = [(Path(path).name, abort_line(path)) for path in argv[1:]]
+    aborts = [(name, line) for name, line in aborts if line]
+    if aborts:
+        for name, line in aborts:
+            print(f"  boot={name} {line}")
+        print("VERDICT SWEEP_ABORTED")
+        return 2
     boots = []
     for path in argv[1:]:
         boots.append((Path(path).name, last_summaries(path)))
