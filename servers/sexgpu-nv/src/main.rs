@@ -146,6 +146,8 @@ mod nvk_v2_startup_batch;
 mod nvk_submit;
 #[cfg(any(feature = "nvk-v3-fixture", feature = "nvk-program-service"))]
 mod nvk_v3_fixture;
+#[cfg(feature = "nvk-v3-wait-stats")]
+mod nvk_wait_stats;
 #[cfg(any(feature = "diagnostic-nvk-program-channels", feature = "nvk-program-service"))]
 mod program_channel;
 #[cfg(any(feature = "gpu-clean-release", feature = "nvk-program-service", feature = "nvk-resource-v2-plan", feature = "diagnostic-vram-alloc", feature = "diagnostic-vram-memlist", feature = "diagnostic-gsp-reload", feature = "diagnostic-sysmem-copy", feature = "diagnostic-compute-admission", feature = "diagnostic-compute-gr-child", feature = "diagnostic-compute-gr-fresh-c56f", feature = "diagnostic-hdmi-prepare", feature = "diagnostic-hdmi-scdc-readback", feature = "diagnostic-hdmi-i2c-402c-ports", feature = "diagnostic-hdmi-i2c-402c-read"))]
@@ -570,8 +572,8 @@ fn report_hdmi_monitor(
 
 // ── Time: the TSC, measured against the kernel's millisecond tick ───────────
 
-static TSC_PER_US: AtomicU64 = AtomicU64::new(3000);
-fn rdtsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
+pub(crate) static TSC_PER_US: AtomicU64 = AtomicU64::new(3000);
+pub(crate) fn rdtsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
 fn calibrate() {
     let start = sex_pdx::get_ticks();
     let mut t = start;

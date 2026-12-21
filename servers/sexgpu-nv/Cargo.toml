@@ -105,6 +105,10 @@ diagnostic-nvk-program-irq = ["diagnostic-nvk-program-channels"]
 # Production NVK v3 service integrated into gpu-clean-release / serve_until_release.
 # (The standalone two-program proof remains opt-in under `diagnostic-nvk-program-channels`.)
 nvk-program-service = ["diagnostic-ga104-flush-page"]
+# W1a (Moonshot #2): baseline WaitPoint wake-source + TSC latency counters.
+# Off by default. Only adds logs/counters under `w1a phase=...`; no wait,
+# wake, deadline or reply behaviour changes.
+nvk-v3-wait-stats = []
 diagnostic-compute-gr-mesa-add-one = ["diagnostic-compute-gr-fresh-token"]
 diagnostic-compute-gr-vram-add-one = ["diagnostic-compute-gr-fresh-token"]
 nvk-submit-service = ["diagnostic-compute-gr-mesa-add-one"]

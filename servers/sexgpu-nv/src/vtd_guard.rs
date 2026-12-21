@@ -8,7 +8,7 @@ use super::{park, reject_unimplemented_requests, Bar0, Tsc};
 
 pub(super) const QUIET_MS: u64 = 250;
 const PREFLIGHT_MS: u64 = 5_000;
-const TIMER_SLICE_MS: u64 = 10;
+pub(super) const TIMER_SLICE_MS: u64 = 10;
 const EVENT_BUDGET: u32 = 64;
 
 pub(super) fn snapshot(label: &str) -> Result<VtdFaultCounts, Error> {
