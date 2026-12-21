@@ -38,5 +38,5 @@ sex-tls = { path = "../../crates/sex-tls", features = ["open-web"] }
 leeloo-keychain = { path = "../../crates/leeloo-keychain" }
 
 [features]
-default = []
+default = ["net-irq-wait-stats"]
 net-irq-wait-stats = []
