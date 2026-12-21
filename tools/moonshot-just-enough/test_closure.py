@@ -122,7 +122,7 @@ class BootPlanTests(unittest.TestCase):
     def test_rayquery_name_needs_the_path_form(self):
         self.assertEqual(len("nvk_sexos_rayquery_check"), 24)
         self.assertGreater(len("nvk_sexos_rayquery_check"), 16)  # program_store::NAME_BYTES
-        self.assertIn("run /programs/nvk_sexos_rayquery_check", C.nvk_rayquery_workload().launch)
+        self.assertIn("run /bin/nvk_sexos_rayquery_check", C.nvk_rayquery_workload().launch)
 
     def test_purple_scanout_is_loaded_but_has_no_pd(self):
         loaded = {"iso_root/" + m.removeprefix("boot:///") for m in self.m.limine["SexOS with NVIDIA GPU"]["modules"]}

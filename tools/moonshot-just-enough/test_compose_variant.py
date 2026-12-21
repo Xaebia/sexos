@@ -120,7 +120,7 @@ class ComposeVariants(unittest.TestCase):
         orig = sorted(p.relative_to(self.root).as_posix() for p in self.root.rglob("*") if p.is_file())
         self.assertEqual(files, sorted(orig + [f"programs/{V.CHECK_NAME}"]))
         self.assertEqual(m["programs"], len(built_names("programs")) + 1)
-        self.assertIn("run /programs/nvk_sexos_rayquery_check", m["launch"])
+        self.assertIn("run /bin/nvk_sexos_rayquery_check", m["launch"])
         self.assertIn("[nvk.rayquery] complete", m["expected_markers"])
 
     # -- E2 -------------------------------------------------------------

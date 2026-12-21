@@ -41,7 +41,7 @@ import closure as C  # noqa: E402
 
 NVIDIA_ENTRY = "SexOS with NVIDIA GPU"
 CHECK_NAME = "nvk_sexos_rayquery_check"
-CHECK_PATH = f"/programs/{CHECK_NAME}"
+CHECK_PATH = f"/bin/{CHECK_NAME}"
 DROPPED_MODULES = ("denim", "cufflinks", "sexuvc", "saddle")
 VARIANTS = {
     "e1": {"e2": False, "e3": False, "what": "control: full boot set + the check"},

@@ -106,5 +106,22 @@ python3 tools/moonshot-just-enough/compose_variant.py e2e3 \
 
 The check binary is the Mesa CI artifact `bin/nvk_sexos_rayquery_check` (ledger
 2026-12-17), not something this repo builds. Run it from Spindle with the path form
-`run /programs/nvk_sexos_rayquery_check` (24 chars > `program_store::NAME_BYTES = 16`).
+`run /bin/nvk_sexos_rayquery_check` (24 chars > `program_store::NAME_BYTES = 16`),
+after the x17 release helper has written the variant's `programs/` into /bin. A live
+ISO boot does not mount `iso_root/programs` at `/programs`; using that path gives
+`not found` (QEMU live-boot 2026-12-21).
 Expected markers and the full sequence are in the main-checkout RESULT.md.
+
+## W3 measured lean target (2026-12-21, a20866)
+
+`python3 scripts/lean_image.py VARIANT --check <real 13,545,176-byte check> [--iso]`
+runs the same composition and rebuilds `boot.img` from the composed `limine.cfg`;
+`--build` runs the sealed normal build first. Measured on the real run 50780602998
+iso_root: E1 144 files / 694,523,665 payload bytes; E2 144 / 694,523,507; E3 34 /
+147,714,233; E2E3 34 / 147,714,075, packed ISO **148,164,608 B**. (The earlier
+134,619,136 B figure was with a 1,800-byte stand-in check, not the real binary.)
+
+On installed x17 the check is at **/bin/nvk_sexos_rayquery_check** (written by
+`tools/x17_release.py`); a live QEMU ISO boot has no `/programs` mount — typing
+`run /programs/nvk_sexos_rayquery_check` there says "not found". Use
+`run /bin/nvk_sexos_rayquery_check` after staging the composed image.

@@ -508,8 +508,8 @@ def nvk_rayquery_workload() -> Workload:
     """The nvk_rayquery workload: Mesa's NVK ray-query driver check on x17."""
     return Workload(
         name="nvk_rayquery",
-        binary="/programs/nvk_sexos_rayquery_check",
-        launch="spindle: run /programs/nvk_sexos_rayquery_check  (-> Files PREPARE -> Shell OP_LAUNCH -> a Program row)",
+        binary="/bin/nvk_sexos_rayquery_check",
+        launch="spindle: run /bin/nvk_sexos_rayquery_check  (-> Files PREPARE -> Shell OP_LAUNCH -> a Program row)",
         seeds=(
             Seed("program#0", "one BOOT-reserved Program row runs the check (any of the 33 rows; program#0 is used as the placeholder name)", Evidence("crates/sex-pdx/src/app_catalog.rs", "Incarnation { app: App::Program, ordinal: 0, target: 41")),
             Seed("spindle", "types the run command; holds SLOT_SHELL/SLOT_STORAGE and asks Files PREPARE", Evidence("apps/spindle/src/main.rs", 'b"run" if !args.is_empty() => {')),
