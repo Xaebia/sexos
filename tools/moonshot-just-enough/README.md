@@ -70,3 +70,41 @@ proposed x17 experiment can promote it to measured fact.
 * GPU hardware presence, PCI lease details, ACPI/Wake state, firmware content, the
   Mesa/NVK runtime and the ray-query check binary itself are outside the model.
 * The ISO bytes are a one-day-old daily build of the same commit, not a fresh build.
+
+## Variants for the x17: compose_variant.py (E1–E3)
+
+`compose_variant.py` cuts a `nvk_rayquery` image out of a **finished build's** `iso_root`
+(never edits the build). It hard-links files (use `--copy` for real copies), writes
+`OUT/iso_root` and `OUT/variant.json`, and validates the result against the model above.
+
+```sh
+# E1 control: full 79-PD image + the Mesa CI check, nothing else
+python3 tools/moonshot-just-enough/compose_variant.py e1 \
+    --root iso_root --check /path/to/nvk_sexos_rayquery_check --out /tmp/je-e1
+
+# E2: the NVIDIA limine entry alone loses the 4 optional driver MODULE_PATH lines
+python3 tools/moonshot-just-enough/compose_variant.py e2 \
+    --root iso_root --check /path/to/nvk_sexos_rayquery_check --out /tmp/je-e2
+
+# E3: programs/ = the check only (~134 MB image); E2+E3 both
+python3 tools/moonshot-just-enough/compose_variant.py e2e3 \
+    --root iso_root --check /path/to/nvk_sexos_rayquery_check --out /tmp/je-e2e3 \
+    --iso --limine limine/limine
+```
+
+* **e1** keeps `limine.cfg` byte-identical: 28 MODULE_PATHs, 79 PDs, 19 predicted handoffs.
+* **e2** removes, inside `:SexOS with NVIDIA GPU` only, `MODULE_PATH` lines for `denim`,
+  `cufflinks`, `sexuvc`, `saddle`: 24 MODULE_PATHs, **75 PDs**, **15 handoffs**, 18 images.
+  The four server files stay on disk (other menu entries still reference them), so the
+  config text is the only byte saved here. The repo's own `limine.cfg` is untouched.
+* **e3** leaves the config alone and replaces `programs/` with the one check binary
+  (110 programs -> 1): 134,171,009 + check bytes (minus the 158-byte E2 config delta when
+  combined). `--iso` packs with the build's own `xorriso` + `limine bios-install` lines;
+  `--boot-img` rebuilds `OUT/iso_root/boot.img` via `scripts/make_boot_image.py` (mtools).
+* It refuses an existing `--out`, a missing check, a second E2 edit, or a configured PD set
+  that does not equal the model's 79 (e1/e3) / 75 (e2/e2e3).
+
+The check binary is the Mesa CI artifact `bin/nvk_sexos_rayquery_check` (ledger
+2026-12-17), not something this repo builds. Run it from Spindle with the path form
+`run /programs/nvk_sexos_rayquery_check` (24 chars > `program_store::NAME_BYTES = 16`).
+Expected markers and the full sequence are in the main-checkout RESULT.md.
