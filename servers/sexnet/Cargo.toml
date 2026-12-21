@@ -36,3 +36,7 @@ sex-wifi = { path = "../../crates/sex-wifi" }
 harness = { path = "../../crates/harness" }
 sex-tls = { path = "../../crates/sex-tls", features = ["open-web"] }
 leeloo-keychain = { path = "../../crates/leeloo-keychain" }
+
+[features]
+default = []
+net-irq-wait-stats = []

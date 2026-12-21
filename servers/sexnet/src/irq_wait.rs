@@ -25,6 +25,66 @@ pub struct NetIrq {
     timed_out: bool,
 }
 
+/// Feature-gated W3 wait-source accounting for the quiet interrupt-armed sleep.
+///
+/// The service's `sys_wait_self_ticks(QUIET_TICKS)` wakes on the timer, a
+/// device IRQ bit, or an inbox/reply early return. This records which one
+/// actually happened without changing the wait itself. The deadline boundary
+/// is the same comparison `W1a` used: elapsed >= requested ticks is a timer
+/// expiry; an IRQ bit taken before that boundary is an interrupt wake.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuietStats {
+    pub sleeps: u64,
+    /// A device IRQ bit was returned before the requested deadline.
+    pub irq_before_deadline: u64,
+    /// A device IRQ bit was present, but the deadline had already elapsed.
+    pub irq_after_deadline: u64,
+    /// No device bit, and the sleep reached its requested deadline.
+    pub timer_deadline: u64,
+    /// No device bit, and the wait returned early (inbox/reply/spurious).
+    pub early_other: u64,
+    pub ticks_sum: u64,
+    pub ticks_min: u64,
+    pub ticks_max: u64,
+    pub bits_or: u64,
+    pub last_bits: u64,
+}
+
+impl QuietStats {
+    /// `elapsed` is measured by `get_ticks` around the quiet wait, in the same
+    /// 1 ms ticks as `requested`; `bits` is what `device::irq_take` returned.
+    pub fn observe(&mut self, bits: u64, elapsed: u64, requested: u64) {
+        if self.sleeps == 0 || elapsed < self.ticks_min {
+            self.ticks_min = elapsed;
+        }
+        if elapsed > self.ticks_max {
+            self.ticks_max = elapsed;
+        }
+        self.sleeps = self.sleeps.saturating_add(1);
+        self.ticks_sum = self.ticks_sum.saturating_add(elapsed);
+        self.bits_or |= bits;
+        self.last_bits = bits;
+        if bits != 0 && elapsed < requested {
+            self.irq_before_deadline = self.irq_before_deadline.saturating_add(1);
+        } else if bits != 0 {
+            self.irq_after_deadline = self.irq_after_deadline.saturating_add(1);
+        } else if elapsed >= requested {
+            self.timer_deadline = self.timer_deadline.saturating_add(1);
+        } else {
+            self.early_other = self.early_other.saturating_add(1);
+        }
+    }
+
+    /// The four classes must partition the recorded sleeps. Any mismatch means
+    /// the counters (or a logged partial record) cannot be used for a verdict.
+    pub fn classified(&self) -> u64 {
+        self.irq_before_deadline
+            .saturating_add(self.irq_after_deadline)
+            .saturating_add(self.timer_deadline)
+            .saturating_add(self.early_other)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict { Keep, Silent }
 

@@ -58,6 +58,7 @@ echo '[sexnet.realtek.host] PASS scope=actual_r8169_r8125_device_and_driver_with
 rustc --edition=2021 --test "$ROOT_DIR/tests/sexnet_irq_wait.rs" -o "$TEST_DIR/irq-wait"
 "$TEST_DIR/irq-wait" --test-threads=1
 echo '[sexnet.irq_wait.host] PASS scope=interrupt_armed_sleep_and_silent_fallback_bookkeeping'
+bash "$ROOT_DIR/scripts/sexnet_irq_wait_stats_gate.sh"
 bash "$ROOT_DIR/scripts/sexnet_transport_host_gate.sh"
 
 bash "$ROOT_DIR/scripts/sexnet_jobs_host_gate.sh"
