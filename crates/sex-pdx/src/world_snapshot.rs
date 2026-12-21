@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Moonshot #4, L0: sequential snapshot/restore of one pure Program record (syscall 112).
+//! Moonshot #4 L0+L1: snapshot/restore and two persistent leaf worlds for one pure
+//! Program record (syscall 112).
 //!
 //! The caller must be the currently running program record; the kernel refuses a
 //! BOOT service, app row, or driver. There is no global or cross-domain operation:
@@ -12,11 +13,23 @@
 //! the instruction after the SNAPSHOT call with `tag` as its return value. After
 //! the last branch, `DROP` commits the live branch. Errors set bit 63, so small
 //! branch tags can never be confused with them.
+//!
+//! L1 adds `FORK`: world 0 returns 0 and the suspended world 1 returns 1 the
+//! first time it is switched to. `SWITCH` saves the caller's leaf/context/FPU
+//! and resumes the other world's saved syscall boundary. Both worlds have
+//! private leaf images; a write COWs only the current world's leaf. `DROP`
+//! commits the current world and releases the other world's frames. There is
+//! still no protection domain, view, capability, task, or device cloning.
 
 pub const SYS_WORLD: u64 = 112;
 pub const OP_SNAPSHOT: u64 = 0;
 pub const OP_RESTORE: u64 = 1;
 pub const OP_DROP: u64 = 2;
+/// L1: fork the current record world. World 0 returns 0 here; world 1 is
+/// suspended at this call and returns 1 the first time it is switched to.
+pub const OP_FORK: u64 = 3;
+/// L1: save this world and resume world `rsi` (0 or 1).
+pub const OP_SWITCH: u64 = 4;
 
 pub const ERR_BIT: u64 = 1 << 63;
 pub const ERR_INVALID: u64 = ERR_BIT | 1;

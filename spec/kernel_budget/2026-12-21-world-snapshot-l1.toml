@@ -1,0 +1,2 @@
+change = 486
+reason = "Raised. Moonshot #4 L1: two persistent leaf worlds in the kernel's world_snapshot module (per-world leaf/context/FPU images, cooperative switch, world-scoped COW, cross-world frame ref ledger and commit teardown). This must be ring 0: it replaces leaf PTEs, switches the user context and classifies error-7 faults."
