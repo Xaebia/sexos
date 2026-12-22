@@ -66,6 +66,10 @@ def main():
          "getRSAModulusLength(const RSA* rsa)")
     edit(wk / "Source/WebCore/platform/network/DNSResolveQueue.cpp", "#elif USE(CF)\n",
          "#elif PLATFORM(SEXOS)\n#include \"DNSResolveQueueSexOS.h\"\n#elif USE(CF)\n", "DNSResolveQueueSexOS.h")
+    # The engine's face to the host and its first program build with WebKit.
+    edit(wk / "Source/CMakeLists.txt", "if (ENABLE_WEBKIT_LEGACY)\n",
+         "if (SEXOS_WEB_HOST_DIR)\n    add_subdirectory(${SEXOS_WEB_HOST_DIR} ${CMAKE_BINARY_DIR}/SexOSWeb)\nendif ()\n\nif (ENABLE_WEBKIT_LEGACY)\n",
+         "SEXOS_WEB_HOST_DIR")
 
 
 if __name__ == "__main__":

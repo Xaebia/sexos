@@ -39,6 +39,7 @@ LOOK=()
 cmake -G Ninja -S "$SRC" -B "$WORK/build" \
   -DCMAKE_TOOLCHAIN_FILE="$ROOT/sdk/cmake/sexos-toolchain.cmake" -DSEXOS_SYSROOT="$SYSROOT" \
   -DCMAKE_BUILD_TYPE=Release -DPORT=SexOS -DDEVELOPER_MODE=OFF \
+  -DSEXOS_WEB_HOST_DIR="$ROOT/ports/webkit/host" \
   "${ENGINE[@]}" "${LOOK[@]}"
 [[ -f "$WORK/build/sexos-missing-packages.txt" ]] && echo "[webcore.packages] missing: $(cat "$WORK/build/sexos-missing-packages.txt")"
 KEEP=()

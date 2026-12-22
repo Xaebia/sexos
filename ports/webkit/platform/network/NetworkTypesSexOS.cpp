@@ -104,6 +104,7 @@ bool ResourceError::isCertificationVerificationError() const
 } // namespace WebCore
 
 #include "DNSResolveQueueSexOS.h"
+#include <wtf/CompletionHandler.h>
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
