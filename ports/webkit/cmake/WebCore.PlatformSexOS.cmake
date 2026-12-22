@@ -8,6 +8,7 @@ list(APPEND WebCore_PRIVATE_INCLUDE_DIRECTORIES
     ${WEBCORE_DIR}/platform/generic
     ${WEBCORE_DIR}/platform/mediacapabilities
     ${WEBCORE_DIR}/platform/sexos
+    ${WEBCORE_DIR}/platform/sexos/network
 )
 
 list(APPEND WebCore_SOURCES
@@ -20,5 +21,15 @@ list(APPEND WebCore_SOURCES
     platform/text/Hyphenation.cpp
     platform/text/LocaleICU.cpp
 
+    platform/sexos/network/NetworkTypesSexOS.cpp
+
     platform/unix/LoggingUnix.cpp
+)
+
+list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS
+    platform/sexos/network/AuthenticationChallenge.h
+    platform/sexos/network/CertificateInfo.h
+    platform/sexos/network/ResourceError.h
+    platform/sexos/network/ResourceRequest.h
+    platform/sexos/network/ResourceResponse.h
 )
