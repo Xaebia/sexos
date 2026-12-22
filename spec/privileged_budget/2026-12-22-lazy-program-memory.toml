@@ -1,0 +1,2 @@
+change = 121
+reason = "Lazy program memory (PR 1598): reserve and decommit of program pages, 121 kernel-mode lines (kernel arm 44, rules in sex-program-rules 40, call numbers in sex-pdx). The pages are mapped and unmapped in the program's own page tables on its first-touch fault, which only the kernel can do; the decisions (room, span, decommit order) are in the rules crate with host tests."
