@@ -1,0 +1,2 @@
+change = 30
+reason = "Kernel boot 1.38 s to 0.36 s on the x17 (PR 1590): 27 kernel-mode lines over the ceiling once master is merged. The code is the scheduler's carve of kernel stacks and FPU areas, boot-time TLB shootdown quieting in smp, and the boot cost line that names each part of kernel boot; all of it runs before the first task exists, so none of it can be a server."
