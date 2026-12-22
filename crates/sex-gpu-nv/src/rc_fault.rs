@@ -132,6 +132,73 @@ impl LaneQuarantine {
     }
 }
 
+/// Pending fault notices owned by their lane instead of one shared first-fault
+/// slot. A lane-scoped Xid 13 notice is recorded only in its ProgramSlot's cell;
+/// an unknown/global notice is recorded once in `global` and remains visible to
+/// every lane. Each cell preserves the first notice for its owner until that
+/// owner explicitly consumes it via `take_fault_for_slot`.
+///
+/// `first_fault()`/`take_first_fault()` retain the historical any-fault API for
+/// global health checks. The service hot path must consult the scoped methods.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FaultLedger {
+    global: Option<FaultNotice>,
+    lanes: [Option<FaultNotice>; COUNT as usize],
+}
+
+impl FaultLedger {
+    pub const fn new() -> Self {
+        Self { global: None, lanes: [None; COUNT as usize] }
+    }
+
+    /// Record one decoded notice. A second notice for the same lane (or a
+    /// second global notice) is intentionally coalesced: first observation is
+    /// what routes/quarantines the owner; it does not erase another lane's cell.
+    pub fn record(&mut self, notice: FaultNotice) -> FaultRoute {
+        let route = route(&notice);
+        match route {
+            FaultRoute::Lane(slot) => {
+                let cell = &mut self.lanes[slot.index() as usize];
+                if cell.is_none() { *cell = Some(notice); }
+            }
+            FaultRoute::Global => {
+                if self.global.is_none() { self.global = Some(notice); }
+            }
+        }
+        route
+    }
+
+    pub fn has_any(&self) -> bool {
+        self.global.is_some() || self.lanes.iter().any(Option::is_some)
+    }
+
+    /// Compatibility view: any pending notice (global first, then lane order).
+    /// This is deliberately NOT the per-lane check used by a lane's wait path.
+    pub fn first_fault(&self) -> Option<FaultNotice> {
+        self.global.or_else(|| self.lanes.iter().flatten().copied().next())
+    }
+
+    /// What one lane may observe: its own notice plus an unrouteable/global one.
+    /// Another lane's Xid 13 notice is invisible here and stays owned there.
+    pub fn first_fault_for_slot(&self, slot: ProgramSlot) -> Option<FaultNotice> {
+        self.global.or(self.lanes[slot.index() as usize])
+    }
+
+    /// Consume this lane's notice only. A foreign lane's cell and the global
+    /// cell are untouched.
+    pub fn take_fault_for_slot(&mut self, slot: ProgramSlot) -> Option<FaultNotice> {
+        self.lanes[slot.index() as usize].take()
+    }
+
+    pub fn take_first_fault(&mut self) -> Option<FaultNotice> {
+        if let Some(notice) = self.global.take() { return Some(notice); }
+        for cell in &mut self.lanes {
+            if let Some(notice) = cell.take() { return Some(notice); }
+        }
+        None
+    }
+}
+
 /// `NV906F_CTRL_CMD_RESET_CHANNEL`'s three NvU32 parameters, little-endian:
 /// `engineID`, `subdeviceInstance`, `resetReason` (0 = DEFAULT). The control
 /// is sent on the channel object itself (535.113.01 `kernel_channel.c`
@@ -293,4 +360,90 @@ mod tests {
         assert_eq!(clear[4..8], 48u32.to_le_bytes());
         assert_eq!(clear[8..12], 1u32.to_le_bytes());
     }
+
+    #[test]
+    fn interleaved_notices_are_owned_and_consumed_per_slot() {
+        let slot1 = ProgramSlot::new(1).unwrap();
+        let slot2 = ProgramSlot::new(2).unwrap();
+        let notice1 = FaultNotice::Recovery {
+            engine: 1, chid: 48, exception: 13, scope: 1, partition: 233,
+        };
+        let notice2 = FaultNotice::Recovery {
+            engine: 1, chid: 56, exception: 13, scope: 1, partition: 233,
+        };
+        let mut ledger = FaultLedger::new();
+        assert_eq!(ledger.record(notice2), FaultRoute::Lane(slot2));
+        assert_eq!(ledger.record(notice1), FaultRoute::Lane(slot1));
+        // A lane checks its own cell only; lane 2's notice must not fail a
+        // lane-1 WaitPoint or Kick before lane 2 has consumed it.
+        assert_eq!(ledger.first_fault_for_slot(slot1), Some(notice1));
+        assert_eq!(ledger.first_fault_for_slot(slot2), Some(notice2));
+        assert_eq!(ledger.take_fault_for_slot(slot2), Some(notice2));
+        assert_eq!(ledger.first_fault_for_slot(slot2), None);
+        assert_eq!(ledger.first_fault_for_slot(slot1), Some(notice1));
+        assert_eq!(ledger.take_fault_for_slot(slot1), Some(notice1));
+        assert!(!ledger.has_any());
+    }
+
+    #[test]
+    fn foreign_lane_notice_does_not_turn_other_lanes_wait_or_kick_into_lost() {
+        let slot1 = ProgramSlot::new(1).unwrap();
+        let slot2 = ProgramSlot::new(2).unwrap();
+        let n2 = FaultNotice::Recovery {
+            engine: 1, chid: 56, exception: 13, scope: 1, partition: 233,
+        };
+        let mut ledger = FaultLedger::new();
+        ledger.record(n2);
+        // check_events_for_lane(slot1) tests exactly this view. It must stay
+        // empty, so lane 1's sealed/queue wait and kick path continue normally.
+        assert_eq!(ledger.first_fault_for_slot(slot1), None);
+        assert_eq!(ledger.take_fault_for_slot(slot1), None);
+        // Repeating the foreign view never consumes the owner's notice.
+        assert_eq!(ledger.first_fault_for_slot(slot1), None);
+        assert_eq!(ledger.first_fault_for_slot(slot2), Some(n2));
+        assert_eq!(ledger.take_fault_for_slot(slot2), Some(n2));
+        assert_eq!(ledger.first_fault_for_slot(slot1), None);
+        assert!(!ledger.has_any());
+    }
+
+    #[test]
+    fn taking_one_lane_never_consumes_or_clears_the_other_lane() {
+        let slot1 = ProgramSlot::new(1).unwrap();
+        let slot2 = ProgramSlot::new(2).unwrap();
+        let o1 = FaultNotice::Recovery { engine: 1, chid: 48, exception: 13, scope: 1, partition: 1 };
+        let o2 = FaultNotice::Recovery { engine: 1, chid: 56, exception: 13, scope: 0, partition: 2 };
+        let mut ledger = FaultLedger::new();
+        ledger.record(o1);
+        ledger.record(o2);
+        assert_eq!(ledger.take_fault_for_slot(slot2), Some(o2));
+        assert_eq!(ledger.take_first_fault(), Some(o1)); // never treats o2 as o1
+        assert_eq!(ledger.take_fault_for_slot(slot1), None);
+        // MmuFaultQueued is global: it blocks both lane views, not one lane.
+        let global = FaultNotice::MmuFaultQueued;
+        assert_eq!(ledger.record(global), FaultRoute::Global);
+        assert_eq!(ledger.first_fault_for_slot(slot1), Some(global));
+        assert_eq!(ledger.first_fault_for_slot(slot2), Some(global));
+        ledger.take_fault_for_slot(slot1);
+        assert_eq!(ledger.first_fault_for_slot(slot2), Some(global));
+        assert_eq!(ledger.take_fault_for_slot(slot2), None);
+        assert_eq!(ledger.take_first_fault(), Some(global));
+        assert!(!ledger.has_any());
+    }
+
+    #[test]
+    fn duplicate_lane_notices_do_not_overwrite_first_or_leak_across_slots() {
+        let slot1 = ProgramSlot::new(1).unwrap();
+        let slot2 = ProgramSlot::new(2).unwrap();
+        let first = FaultNotice::Recovery { engine: 1, chid: 48, exception: 13, scope: 1, partition: 1 };
+        let second = FaultNotice::Recovery { engine: 1, chid: 48, exception: 13, scope: 1, partition: 2 };
+        let mut ledger = FaultLedger::new();
+        ledger.record(first);
+        ledger.record(second);
+        assert_eq!(ledger.first_fault_for_slot(slot1), Some(first));
+        assert_eq!(ledger.first_fault_for_slot(slot2), None);
+        assert_eq!(ledger.take_fault_for_slot(slot2), None);
+        assert_eq!(ledger.take_fault_for_slot(slot1), Some(first));
+        assert!(!ledger.has_any());
+    }
+
 }

@@ -451,6 +451,13 @@ impl<'a> GoldenContext<'a> {
         self.epoch.borrow_mut().reserve_gr_context(bytes, alignment)
     }
 
+    /// Read-only count of GR-context ranges occupied in the shared display/VRAM
+    /// epoch. Used for ceiling accounting in the x17 lab logs; it does not
+    /// create a free path or claim any reservation is reclaimable yet.
+    pub fn gr_context_slots_used(&self) -> usize {
+        self.epoch.borrow().gr_context_slots_used()
+    }
+
     /// Submit golden context promotion only after the caller has mapped all
     /// non-private buffers in this golden channel's VAS. `mapped_va[7]` (ID 10)
     /// must be `None`; every other slot has a private GPU VA. This does not

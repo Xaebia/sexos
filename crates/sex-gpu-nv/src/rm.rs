@@ -12,6 +12,8 @@
 use crate::boot::Memory;
 use crate::falcon::GSP;
 use crate::msgq::{self, Queues};
+use crate::program_slot::ProgramSlot;
+use crate::rc_fault::FaultLedger;
 use crate::{regs, rd32, rd64, rpc, sequencer, wr32, Clock, Error, Mmio};
 
 pub const FN_FREE: u32 = 10;
@@ -277,7 +279,11 @@ pub struct Session<'m, 'a> {
     pub polls: u32,
     /// Messages that were not the awaited reply (logs, notices, sequencer runs).
     pub other_events: u32,
-    first_fault: Option<FaultNotice>,
+    faults: FaultLedger,
+    /// Temporary hot-path view: when set, legacy `first_fault()`/generic
+    /// `check_events` see only this lane and global notices. Restored by the
+    /// runtime after the lane call. `None` preserves global any-fault checks.
+    fault_scope: Option<ProgramSlot>,
     first_error_log: Option<ErrorLog>,
 }
 
@@ -298,26 +304,45 @@ impl<'m, 'a> Session<'m, 'a> {
         let resume = sequencer::Resume { libos_bus: mem.libos.bus, app_version };
         let mut q = Queues::new(msgq::shared_layout());
         q.seq = cmdq_seq;
-        Session { mem, q, resume, saved: [0; 8], awaiting_reply: false, polls: DEFAULT_POLLS, other_events: 0, first_fault: None, first_error_log: None }
+        Session { mem, q, resume, saved: [0; 8], awaiting_reply: false, polls: DEFAULT_POLLS, other_events: 0, faults: FaultLedger::new(), fault_scope: None, first_error_log: None }
     }
 
-    /// This sticky record spans this Session only. No drain or health check is
-    /// implied; the production owner must preserve observations across calls.
-    pub fn first_fault(&self) -> Option<FaultNotice> { self.first_fault }
+    /// Any pending fault notice from this Session (global first, then lanes).
+    /// This compatibility view is for global health/diagnostic paths only.
+    /// A lane's hot path must call `first_fault_for_slot`.
+    pub fn first_fault(&self) -> Option<FaultNotice> {
+        match self.fault_scope {
+            Some(slot) => self.faults.first_fault_for_slot(slot),
+            None => self.faults.first_fault(),
+        }
+    }
+
+    /// Set the lane whose work is currently on the GPU hot path. Generic
+    /// `first_fault`/`check_events` helpers then ignore other lanes' Xid13
+    /// notices, while a `None` scope preserves the global any-fault view.
+    /// Scope only changes observation, never consumes a notice.
+    pub fn set_fault_scope(&mut self, scope: Option<ProgramSlot>) { self.fault_scope = scope; }
+    pub fn fault_scope(&self) -> Option<ProgramSlot> { self.fault_scope }
+
+    /// Pending fault visible to one live lane: its own Xid 13 notice plus any
+    /// unrouteable/global notice. Another lane's notice is not visible here.
+    pub fn first_fault_for_slot(&self, slot: ProgramSlot) -> Option<FaultNotice> {
+        self.faults.first_fault_for_slot(slot)
+    }
 
     /// First firmware error-log event (Xid number and text) seen by this Session.
     pub fn first_error_log(&self) -> Option<ErrorLog> { self.first_error_log }
 
-    /// Consume the sticky first fault notice after the service has classified
-    /// it and quarantined the lane its chid names (`crate::rc_fault::route`).
-    ///
-    /// This forgets only the observation. `awaiting_reply` and any transport
-    /// error stay exactly as they were, and clearing the notice does not prove
-    /// that the faulting channel is idle, that its RM objects are still valid,
-    /// or that a queued MMU fault has been serviced. The caller must gate every
-    /// call on the quarantined lane itself; every other caller may then let a
-    /// new `poll_events` surface the next notice.
-    pub fn take_first_fault(&mut self) -> Option<FaultNotice> { self.first_fault.take() }
+    /// Consume this lane's sticky notice after the service has classified it
+    /// and quarantined that lane. This never consumes or clears another lane's
+    /// notice. `awaiting_reply` and transport errors are unchanged, and this
+    /// observation forgets no proof about GPU quiescence.
+    pub fn take_fault_for_slot(&mut self, slot: ProgramSlot) -> Option<FaultNotice> {
+        self.faults.take_fault_for_slot(slot)
+    }
+
+    /// Compatibility any-notice consumer for global paths and old tests.
+    pub fn take_first_fault(&mut self) -> Option<FaultNotice> { self.faults.take_first_fault() }
 
     /// Service a bounded number of unsolicited GSP messages between RPCs.
     /// Reaching `limit` makes no claim about the rest of the queue. A timeout
@@ -351,8 +376,8 @@ impl<'m, 'a> Session<'m, 'a> {
                      half: usize) -> Result<(), Error> {
         let payload = &self.mem.scratch[half..half + message.len];
         self.other_events = self.other_events.saturating_add(1);
-        if self.first_fault.is_none() {
-            self.first_fault = FaultNotice::decode(message.function, message.result, payload);
+        if let Some(notice) = FaultNotice::decode(message.function, message.result, payload) {
+            self.faults.record(notice);
         }
         if self.first_error_log.is_none() {
             self.first_error_log = ErrorLog::decode(message.function, payload);
@@ -1287,7 +1312,7 @@ mod fault_take_tests {
         let notice = FaultNotice::Recovery {
             engine: 1, chid: 48, exception: 13, scope: 1, partition: 233,
         };
-        session.first_fault = Some(notice);
+        session.faults.record(notice);
         assert_eq!(session.take_first_fault(), Some(notice));
         assert_eq!(session.first_fault(), None);
         assert_eq!(session.take_first_fault(), None);
@@ -2099,4 +2124,54 @@ mod queue_object_tests {
             assert_eq!(&frame[..len], &want[..len]);
         }
     }
+
+    fn empty_dma() -> crate::Dma<'static> {
+        extern crate std;
+        let bytes: &'static mut [u8] =
+            std::boxed::Box::leak(std::vec![0u8; 0].into_boxed_slice());
+        crate::Dma::new(bytes, 0)
+    }
+
+    #[test]
+    fn session_fault_views_are_per_program_slot_not_global() {
+        extern crate std;
+        let scratch: &'static mut [u8] =
+            std::boxed::Box::leak(std::vec![0u8; 0].into_boxed_slice());
+        let mut mem = Memory {
+            fwsec: empty_dma(), booter: empty_dma(), rm_image: empty_dma(),
+            radix3_l0: empty_dma(), radix3_l1: empty_dma(), radix3_l2: empty_dma(),
+            signature: empty_dma(), bootloader: empty_dma(), wpr_meta: empty_dma(),
+            libos: empty_dma(), loginit: empty_dma(), logintr: empty_dma(),
+            logrm: empty_dma(), rmargs: empty_dma(), shm: empty_dma(), scratch,
+        };
+        let mut session = Session::new(&mut mem, 0, 0);
+        let slot1 = ProgramSlot::new(1).unwrap();
+        let slot2 = ProgramSlot::new(2).unwrap();
+        let n1 = FaultNotice::Recovery {
+            engine: 1, chid: 48, exception: 13, scope: 1, partition: 233,
+        };
+        let n2 = FaultNotice::Recovery {
+            engine: 1, chid: 56, exception: 13, scope: 1, partition: 233,
+        };
+        // Interleaved arrival order: slot 2 first, slot 1 second.
+        session.faults.record(n2);
+        session.faults.record(n1);
+        assert_eq!(session.first_fault_for_slot(slot1), Some(n1));
+        assert_eq!(session.first_fault_for_slot(slot2), Some(n2));
+        // The legacy check_events/first_fault helper inherits only the scoped
+        // lane view (used for all lower-layer checks during a lane's Wait/Kick).
+        session.set_fault_scope(Some(slot1));
+        assert_eq!(session.first_fault(), Some(n1));
+        assert_eq!(session.first_fault_for_slot(slot2), Some(n2));
+        session.set_fault_scope(Some(slot2));
+        assert_eq!(session.first_fault(), Some(n2));
+        session.set_fault_scope(None);
+        assert!(session.first_fault().is_some());
+        assert_eq!(session.take_fault_for_slot(slot2), Some(n2));
+        assert_eq!(session.first_fault_for_slot(slot2), None);
+        assert_eq!(session.first_fault_for_slot(slot1), Some(n1));
+        assert_eq!(session.take_fault_for_slot(slot1), Some(n1));
+        assert_eq!(session.first_fault(), None);
+    }
+
 }

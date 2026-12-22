@@ -21,7 +21,7 @@
 //! Receipt lines: `[nvidia.nvk.v3] ...`.
 
 use super::{
-    vtd_guard::{check_events, GuardClock},
+    vtd_guard::{check_events, check_events_for_lane, GuardClock},
     Bar0,
 };
 use core::ops::Range;
@@ -35,6 +35,7 @@ use sex_gpu_nv::{
     program_vram::ProgramVram,
     regs,
     rm::Session,
+    Error,
     vas_map::{
         DynamicVas, PageTablePool, PinTable, UnpinError, LEGACY_BIND_END, LEGACY_BIND_START,
         MAX_PIN_PAGES, PAGE, VA_REPLAY_END, VA_REPLAY_START, VA_USABLE_END, VA_USABLE_START,
@@ -157,6 +158,9 @@ pub(super) struct Service<'a> {
     boost_clients: u32,
     /// First arena context page of this lane (lane * MAX_CONTEXTS).
     page_base: usize,
+    /// ProgramSlot that owns this service's Xid13 notices. `None` is a
+    /// non-production fixture; the old global check remains its behavior.
+    fault_slot: Option<ProgramSlot>,
     /// Hotpath counters for rate-limiting serial logs.
     kick_count: u64,
     wait_done_count: u64,
@@ -431,6 +435,7 @@ impl<'a> Service<'a> {
             ce2_clear: None,
             boost_clients: 0,
             page_base: 0,
+            fault_slot: None,
             kick_count: 0,
             wait_done_count: 0,
         })
@@ -442,6 +447,23 @@ impl<'a> Service<'a> {
         assert!(lane < MAX_LANES);
         self.page_base = lane * MAX_CONTEXTS;
         self
+    }
+
+    /// Bind this service's fault-checks to the ProgramSlot that owns its
+    /// channel. Only that slot's Xid13 and global notices fail its waits.
+    pub(super) fn with_fault_slot(mut self, slot: ProgramSlot) -> Self {
+        self.fault_slot = Some(slot);
+        self
+    }
+
+    fn check_lane_events(
+        &self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock,
+    ) -> Result<(), Error> {
+        if let Some(slot) = self.fault_slot {
+            check_events_for_lane(session, bar0, clock, slot)
+        } else {
+            check_events(session, bar0, clock)
+        }
     }
 
     #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
@@ -826,7 +848,7 @@ impl<'a> Service<'a> {
         let sealed = self.queues.sealed(c.slot).unwrap_or(0);
         let started = sex_pdx::get_ticks();
         while self.completed(k) < sealed && sex_pdx::get_ticks().wrapping_sub(started) < limit_ms {
-            let _ = check_events(session, bar0, clock);
+            let _ = self.check_lane_events(session, bar0, clock);
             self.wait_step(bar0, clock, 10);
         }
         self.completed(k) >= sealed
@@ -1084,7 +1106,7 @@ impl<'a> Service<'a> {
         caller_pd: u32,
         slot: usize,
     ) -> u64 {
-        if let Err(error) = check_events(session, bar0, clock) {
+        if let Err(error) = self.check_lane_events(session, bar0, clock) {
             log!("{} phase=kick_events reason={:?}", LABEL, error);
             return v3::LOST;
         }
@@ -1210,7 +1232,7 @@ impl<'a> Service<'a> {
             if self.queues.lost(slot).unwrap_or(0) != 0 {
                 return v3::LOST;
             }
-            if let Err(error) = check_events(session, bar0, clock) {
+            if let Err(error) = self.check_lane_events(session, bar0, clock) {
                 log!("{} phase=wait_events point={} reason={:?}", LABEL, point, error);
                 return v3::LOST;
             }

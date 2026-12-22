@@ -342,6 +342,14 @@ impl<'a> HostVramEpoch<'a> {
         self.owner.reserve_gr_context_extent(self.info, self.firmware.ceiling,
             Some(self.inherited), Some(self.firmware.bar1_root), bytes, alignment)
     }
+
+    /// Number of GR-context ranges this owner epoch currently retains. Since
+    /// there is not yet a per-generation release path this value should grow by
+    /// `GR_CONTEXT_SLOTS_PER_LANE_GENERATION` on each lane rebuild (5 at the W5
+    /// audit: VAS tables, MAIN/PATCH context, page-table pool, VRAM pool).
+    pub fn gr_context_slots_used(&self) -> usize {
+        self.owner.gr_context.iter().filter(|slot| slot.is_some()).count()
+    }
 }
 
 /// Service-owned slot. A successful reservation stays occupied when callers

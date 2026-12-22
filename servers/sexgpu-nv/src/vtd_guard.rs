@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Shared classified VT-d and RM event guards for opt-in GPU diagnostics.
 
-use sex_gpu_nv::{rm::Session, Clock, Error};
+use sex_gpu_nv::{program_slot::ProgramSlot, rm::Session, Clock, Error};
 use sex_pdx::{dma_lend::{self, VtdFaultCounts}, serial_record as log};
 
 use super::{park, reject_unimplemented_requests, Bar0, Tsc};
@@ -94,8 +94,26 @@ impl Clock for GuardClock {
 pub(super) fn check_events(
     session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock,
 ) -> Result<(), Error> {
-    if session.poll_events(bar0, clock, EVENT_BUDGET)? == EVENT_BUDGET || session.first_fault().is_some() {
-        report_first_fault(session);
+    let full = session.poll_events(bar0, clock, EVENT_BUDGET)? == EVENT_BUDGET;
+    let fault = session.first_fault();
+    if full || fault.is_some() {
+        report_first_fault(session, fault);
+        return Err(Error::Gsp("RM fault or event backlog during GPU diagnostic"));
+    }
+    clock.check()
+}
+
+/// Per-lane event check: a lane sees its own Xid 13 notice and any global
+/// notice, but not a notice owned by another ProgramSlot. This is the hot-path
+/// read used by the NVK wait/kick/drain state machine.
+pub(super) fn check_events_for_lane(
+    session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock,
+    slot: ProgramSlot,
+) -> Result<(), Error> {
+    let full = session.poll_events(bar0, clock, EVENT_BUDGET)? == EVENT_BUDGET;
+    let fault = session.first_fault_for_slot(slot);
+    if full || fault.is_some() {
+        report_first_fault(session, fault);
         return Err(Error::Gsp("RM fault or event backlog during GPU diagnostic"));
     }
     clock.check()
@@ -103,13 +121,13 @@ pub(super) fn check_events(
 
 /// Once per boot: what GSP-RM said about the first fault (the robust-channel notice
 /// and its Xid text, e.g. which SM exception a shader raised).
-fn report_first_fault(session: &Session<'_, '_>) {
+fn report_first_fault(session: &Session<'_, '_>, notice: Option<sex_gpu_nv::rm::FaultNotice>) {
     use core::sync::atomic::{AtomicBool, Ordering};
     static SAID: AtomicBool = AtomicBool::new(false);
     if SAID.swap(true, Ordering::Relaxed) {
         return;
     }
-    log!("[nvidia.rm.fault] first={:?}", session.first_fault());
+    log!("[nvidia.rm.fault] first={:?}", notice);
     if let Some(e) = session.first_error_log() {
         let text = core::str::from_utf8(&e.text[..e.text_len as usize]).unwrap_or("?");
         log!("[nvidia.rm.xid] exception={} runlist={} chid={} text={}", e.exception, e.runlist, e.chid, text);

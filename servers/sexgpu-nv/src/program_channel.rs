@@ -977,7 +977,10 @@ impl NvkV3Runtime {
         // Preserve that cleanup on lane 0 when no lane owns the target.
         let index = index.unwrap_or(0);
         if let Some(lane) = self.lanes[index].as_mut() {
+            let previous_scope = session.fault_scope();
+            session.set_fault_scope(Some(lane.slot));
             lane.service.owner_exit(session, bar0, &mut lane.clock, target, task);
+            session.set_fault_scope(previous_scope);
         }
     }
 
@@ -1028,10 +1031,16 @@ impl NvkV3Runtime {
             log!("{} phase=lane_open lane={} slot={} caller={} generation={}",
                 LABEL, lane.lane, lane.slot.index(), m.caller_pd, lane.generation);
         }
+        // Scope the legacy Session fault view to this lane for the whole
+        // call. Generic `first_fault()` checks in lower layers then ignore a
+        // different lane's Xid13 notice; the notice stays owned there.
+        let previous_scope = session.fault_scope();
+        session.set_fault_scope(Some(lane.slot));
         #[cfg(feature = "lab-nvk-fault-reset")]
         let value = lane.handle_with_lab_fault_reset(session, bar0, m);
         #[cfg(not(feature = "lab-nvk-fault-reset"))]
         let value = lane.service.handle(session, bar0, &mut lane.clock, m);
+        session.set_fault_scope(previous_scope);
         value
     }
 
@@ -1043,7 +1052,10 @@ impl NvkV3Runtime {
         bar0: &mut Bar0,
     ) {
         for lane in self.lanes.iter_mut().flatten() {
+            let previous_scope = session.fault_scope();
+            session.set_fault_scope(Some(lane.slot));
             lane.close_for_release(session, bar0);
+            session.set_fault_scope(previous_scope);
         }
     }
 }
@@ -1082,7 +1094,7 @@ impl LiveNvkV3<'_> {
         if first != v3::LOST {
             return first;
         }
-        let Some(notice) = session.first_fault() else {
+        let Some(notice) = session.first_fault_for_slot(self.slot) else {
             log!("[nvidia.nvk.fault.retry] phase=skip reason=lost_without_notice value={:#x}", first);
             return first;
         };
@@ -1152,7 +1164,7 @@ impl LiveNvkV3<'_> {
             }
         }
 
-        let taken = session.take_first_fault();
+        let taken = session.take_fault_for_slot(self.slot);
         log!("[nvidia.nvk.fault.retry] phase=retry took_fault={} retry=waitpoint_again",
             taken.is_some() as u8);
         let retried = self.service.handle(session, bar0, &mut self.clock, m);
@@ -1353,9 +1365,10 @@ fn open_lane_generation(
     check_events(session, bar0, clock)?;
     let mut tree_b = RmTree::claim_program(slot_b)?;
     tree_b.open(session, bar0, clock)?;
-    let tables_b_ref: &'static GrVramReservation = Box::leak(Box::new(
-        golden_ref.reserve_child_buffer(IMAGE_BYTES as u64, PAGE as u64)?,
-    ));
+    // The VAS borrows this reservation locally; once the VAS is dropped the
+    // receipt itself may drop too (DisplayVram still owns the GR context slot
+    // until a real read/write-free exists; see W5-RESULT accounting).
+    let tables_b = golden_ref.reserve_child_buffer(IMAGE_BYTES as u64, PAGE as u64)?;
     let chid = slot_b.chid();
     let (route, reservation) =
         reserve_route_for(session, bar0, clock, chip, info_static, channels, chid)?;
@@ -1373,7 +1386,7 @@ fn open_lane_generation(
     let scratch = unsafe { &mut *core::ptr::addr_of_mut!(ZERO_PAGE) };
     unsafe { owner_ctx.stage_private_memory(bar0, scratch)? };
 
-    let extent = tables_b_ref.extent();
+    let extent = tables_b.extent();
     let context = &owner_ctx.plan().spans;
     let spans: [_; 16] = core::array::from_fn(|index| {
         if index < commands.len() {
@@ -1385,7 +1398,7 @@ fn open_lane_generation(
     let image_b =
         gr_vm::stage_r535_local_image(dma.tables.cpu, extent.addr..extent.end(), &spans)?;
     stage_pages(bar0, &image_b)?;
-    let mut vas_b = Box::new(R535Vas::from_local_image(&tree_b, tables_b_ref, &image_b)?);
+    let mut vas_b = Box::new(R535Vas::from_local_image(&tree_b, &tables_b, &image_b)?);
     unsafe {
         vas_b.stage_with_pre_control(session, bar0, clock, |bar0| {
             image_b.verify_before_control(|address, page| read(bar0, &image_b, address, page))
@@ -1393,7 +1406,10 @@ fn open_lane_generation(
     }
     image_b.capture_after_control(|address, page| read(bar0, &image_b, address, page))?;
     check_events(session, bar0, clock)?;
-    let vas_b_ref: &'static mut R535Vas<'static> = Box::leak(vas_b);
+    // No service field retains a reference to the VAS: it borrows only the
+    // local table reservation and the copied table image was consumed by the
+    // staging calls. Keep it alive for the opening sequence, then drop both.
+    let vas_b_ref: &R535Vas<'_> = &vas_b;
 
     unsafe { owner_ctx.accept_fresh_vas(&tree_b, vas_b_ref, dma.command, dma.channel, &commands)? };
     if bar0.read(chram) != 0 {
@@ -1437,14 +1453,14 @@ fn open_lane_generation(
     }
     wait_child_quiet(session, bar0, clock)?;
 
-    let pt_pool_res = Box::leak(Box::new(golden_ref.reserve_child_buffer(128 * CHUNK, CHUNK)?));
+    let pt_pool_res = golden_ref.reserve_child_buffer(128 * CHUNK, CHUNK)?;
     let pt_ext = pt_pool_res.extent();
     let pt_pool = PageTablePool::boxed(pt_ext.addr..pt_ext.end(), slot_b)?;
 
     let vram_chunks = if lane_index == 0 { 32768 } else { 8192 };
     let prog_vram_res = match golden_ref.reserve_child_buffer(vram_chunks * CHUNK, CHUNK) {
-        Ok(r) => Box::leak(Box::new(r)),
-        Err(_) => Box::leak(Box::new(golden_ref.reserve_child_buffer(4096 * CHUNK, CHUNK)?)),
+        Ok(r) => r,
+        Err(_) => golden_ref.reserve_child_buffer(4096 * CHUNK, CHUNK)?,
     };
     let prog_vram_ext = prog_vram_res.extent();
     let prog_vram = ProgramVram::boxed(prog_vram_ext.addr..prog_vram_ext.end())?;
@@ -1493,12 +1509,12 @@ fn open_lane_generation(
         Some(pt_pool),
         nonstall_irq,
     );
-    let mut service = Box::new(service.on_lane(lane_index));
+    let mut service = Box::new(service.on_lane(lane_index).with_fault_slot(slot_b));
     service.attach_vram_pool(prog_vram, slot_b);
-    let _ = Box::leak(Box::new(image_b));
 
+    let gr_slots_used = golden_ref.gr_context_slots_used();
     log!(
-        "{} phase=service_ready lane={} slot={} chid={} generation={} epoch={} engines={:#x} pt_vram={:#x}+{:#x} msi={}",
+        "{} phase=service_ready lane={} slot={} chid={} generation={} epoch={} engines={:#x} pt_vram={:#x}+{:#x} msi={} gr_slots_used={}",
         LABEL,
         lane_index,
         slot_b.index(),
@@ -1508,7 +1524,8 @@ fn open_lane_generation(
         PROGRAM_ENGINES,
         pt_ext.addr,
         pt_ext.size,
-        nonstall_irq.is_some() as u8
+        nonstall_irq.is_some() as u8,
+        gr_slots_used
     );
 
     let client = object.client();
