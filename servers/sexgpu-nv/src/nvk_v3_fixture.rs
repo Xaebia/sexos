@@ -720,6 +720,12 @@ impl<'a> Service<'a> {
                 // The forced-reset test: end as a service that died holding the GPU
                 // (the kernel parks the lease dirty and restarts this service, which
                 // waits for the broker's power cycle). Answer first, so Spindle knows.
+                // A driver_held GPU (NVIDIA entry, no broker) would stay dirty until the
+                // next boot, so refuse there and change nothing.
+                if !crate::BROKER_MANAGED.load(Ordering::Relaxed) {
+                    log!("[nvidia.reset] phase=refused by={} reason=driver_held", m.caller_pd);
+                    return v3::UNSUPPORTED;
+                }
                 log!("[nvidia.reset] phase=forced by={} lanes_open={}", m.caller_pd, (self.epoch != 0) as u8);
                 let _ = sex_pdx::pdx_reply(m.caller_pd, 0);
                 sex_pdx::task_finish(9)

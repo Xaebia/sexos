@@ -726,6 +726,11 @@ impl boot::Log for BootLog {
     }
 }
 
+/// Set when this run found the card powered off and waited for the power broker's
+/// WAKE (the dormant/hybrid entry). Only then can the broker power-cycle a card this
+/// service leaves dirty, so a forced reset (NVK v3 RESET) is refused otherwise.
+pub(crate) static BROKER_MANAGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     unsafe { ALLOCATOR.lock().init(core::ptr::addr_of_mut!(HEAP) as *mut u8, HEAP_BYTES); }
@@ -739,7 +744,10 @@ pub extern "C" fn _start() -> ! {
     // call at all) until the power broker reports it powered with WAKE.
     let state = c::lease(n::SLOT);
     let state = match state {
-        Ok(s) if !s.held && !s.powered => Ok(await_wake()),
+        Ok(s) if !s.held && !s.powered => {
+            BROKER_MANAGED.store(true, core::sync::atomic::Ordering::Relaxed);
+            Ok(await_wake())
+        }
         other => other,
     };
     match state {
@@ -754,6 +762,7 @@ pub extern "C" fn _start() -> ! {
                 log!("[nvidia.reset] phase=restarted dirty=1 status={} generation={} powered={} wanted={} next=await_power_cycle",
                     status, generation, state.powered as u8, state.wanted as u8);
                 let woke = await_wake();
+                BROKER_MANAGED.store(true, core::sync::atomic::Ordering::Relaxed);
                 log!("[nvidia.reset] phase=power_cycled generation={}", woke.generation);
             }
             Err((status, generation)) => {
