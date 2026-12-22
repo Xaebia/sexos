@@ -32,6 +32,19 @@ impl ProgramSlot {
         let index = client.checked_sub(CLIENT_BASE)?;
         u8::try_from(index).ok().and_then(Self::new)
     }
+    /// Reverse the chid scheme (`CHID_BASE + 8 * index`). Only exactly these
+    /// chids belong to a program slot: chids in between (41..47, ...) are not
+    /// ours and must not be rounded down to a slot.
+    pub const fn from_chid(chid: u32) -> Option<Self> {
+        if chid < CHID_BASE as u32 {
+            return None;
+        }
+        let index = chid - CHID_BASE as u32;
+        if index % 8 != 0 || index / 8 >= COUNT as u32 {
+            return None;
+        }
+        Self::new((index / 8) as u8)
+    }
 }
 
 /// Clients allowed to own an ordinary (non-golden) GR channel VAS.
@@ -52,6 +65,7 @@ mod tests {
             assert_eq!(slot.chid() % 8, 0);
             assert_ne!(slot.chid() / 8, 32 / 8);
             assert_eq!(ProgramSlot::from_client(slot.client()), Some(slot));
+            assert_eq!(ProgramSlot::from_chid(slot.chid() as u32), Some(slot));
             assert!(is_ordinary_client(slot.client()));
             for j in 0..i {
                 let other = ProgramSlot::new(j).unwrap();
@@ -62,6 +76,15 @@ mod tests {
         }
         assert_eq!(ProgramSlot::new(COUNT), None);
         assert_eq!(ProgramSlot::from_client(CLIENT_BASE + COUNT as u32), None);
+        assert_eq!(ProgramSlot::from_chid(40), Some(ProgramSlot::new(0).unwrap()));
+        assert_eq!(ProgramSlot::from_chid(48), Some(ProgramSlot::new(1).unwrap()));
+        assert_eq!(ProgramSlot::from_chid(96), Some(ProgramSlot::new(7).unwrap()));
+        assert_eq!(ProgramSlot::from_chid(104), None);
+        // Off-stride chids, the empty error-log chid and low boot chids are
+        // not program slots and must fall through to the global path.
+        for chid in [0u32, 32, 39, 41, 42, 47, 49, 97, 0xffff_ffff] {
+            assert_eq!(ProgramSlot::from_chid(chid), None, "chid {chid}");
+        }
         assert!(is_ordinary_client(CHILD_CLIENT));
         assert!(!is_ordinary_client(FRESH_CLIENT));
         assert!(!is_ordinary_client(rm::CLIENT));

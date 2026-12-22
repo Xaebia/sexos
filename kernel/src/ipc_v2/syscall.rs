@@ -191,9 +191,8 @@ pub fn teardown_pd(pd: u32, status: u64) -> usize {
     }
     for entry in 0..POOL {
         let ep_obj = ENDPOINT_OBJECT[entry].load(Ordering::Acquire);
-        if ep_obj != 0 && OBJECTS.owner(ep_obj - 1) == Some(pd) {
+        if ep_obj != 0 && OBJECTS.owner(ep_obj - 1) == Some(pd) && OBJECTS.destroy(ep_obj - 1, pd) {
             let obj = ep_obj - 1;
-            OBJECTS.destroy(obj);
             POOL_OF[obj as usize % MAX_OBJECTS].store(0, Ordering::Release);
             ENDPOINTS[entry].close(|rel| {
                 let task = match rel { Released::Receiver(t) => t, Released::Caller(s) => s.task };
@@ -211,9 +210,8 @@ pub fn teardown_pd(pd: u32, status: u64) -> usize {
         }
 
         let n_obj = NOTIFICATION_OBJECT[entry].load(Ordering::Acquire);
-        if n_obj != 0 && OBJECTS.owner(n_obj - 1) == Some(pd) {
+        if n_obj != 0 && OBJECTS.owner(n_obj - 1) == Some(pd) && OBJECTS.destroy(n_obj - 1, pd) {
             let obj = n_obj - 1;
-            OBJECTS.destroy(obj);
             POOL_OF[obj as usize % MAX_OBJECTS].store(0, Ordering::Release);
             if let Some(t) = NOTIFICATIONS[entry].waiter() {
                 if NOTIFICATIONS[entry].cancel_wait(t) && t != 0 && pd_of(t) != pd {
@@ -238,13 +236,13 @@ fn create(regs: &mut SyscallRegs, endpoint: bool) -> u64 {
     let Some(cap) = OBJECTS.create(pd) else { return E_FULL };
     let objects = if endpoint { &ENDPOINT_OBJECT } else { &NOTIFICATION_OBJECT };
     let claim = || objects.iter().position(|o| o.compare_exchange(0, cap.object + 1, Ordering::AcqRel, Ordering::Relaxed).is_ok());
-    let Some(entry) = claim().or_else(|| { release_dead(); claim() }) else { OBJECTS.destroy(cap.object); return E_FULL };
+    let Some(entry) = claim().or_else(|| { release_dead(); claim() }) else { OBJECTS.destroy(cap.object, pd); return E_FULL };
     if endpoint { ENDPOINTS[entry].reopen(); }
     POOL_OF[cap.object as usize % MAX_OBJECTS].store(entry as u16 + 1, Ordering::Release);
     let data = if endpoint { CapabilityData::Endpoint(cap) } else { CapabilityData::Notification(cap) };
     match table().install(data) {
         Ok(slot) => { regs.rsi = slot as u64; 0 }
-        Err(_) => { free(entry, cap.object, endpoint); OBJECTS.destroy(cap.object); E_FULL }
+        Err(_) => { free(entry, cap.object, endpoint); OBJECTS.destroy(cap.object, pd); E_FULL }
     }
 }
 
@@ -264,8 +262,8 @@ fn grant(regs: &mut SyscallRegs, slot: u32, own: bool) -> u64 {
 /// OP_DESTROY: the owner ends the object; every capability to it dies.
 fn destroy(slot: u32, endpoint: bool) -> u64 {
     let (cap, entry) = match object(slot, rights::ALL, endpoint) { Ok(o) => o, Err(e) => return e };
-    if OBJECTS.owner(cap.object) != Some(pd_of(current())) { return E_RIGHTS; }
-    OBJECTS.destroy(cap.object);
+    let pd = pd_of(current());
+    if OBJECTS.owner(cap.object) != Some(pd) || !OBJECTS.destroy(cap.object, pd) { return E_RIGHTS; }
     free(entry, cap.object, endpoint);
     table().revoke(slot);
     0
