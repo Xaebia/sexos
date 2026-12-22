@@ -312,6 +312,11 @@ void sexos_network_set_host(const SexOSNetworkHost* host)
     s_host = host;
 }
 
+const SexOSNetworkHost* sexos_network_host(void)
+{
+    return s_host;
+}
+
 void sexos_network_response(uint64_t load, int status, const char* headers)
 {
     heard(load, Answer { Answer::Kind::Response, status, String::fromUTF8(headers ? headers : ""), { } });

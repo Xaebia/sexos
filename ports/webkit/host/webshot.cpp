@@ -23,6 +23,9 @@ static const char page[] =
     "<script>document.title='script ' + [6,7].reduce(function(a,b){return a*b}) + ' ' + document.querySelectorAll('div').length</script>"
     "</body></html>";
 
+extern "C" const uint8_t webshot_font[];
+extern "C" const uint8_t webshot_font_end[];
+
 int main(int argc, char** argv)
 {
     int width = argc > 2 ? atoi(argv[1]) : 320;
@@ -31,6 +34,8 @@ int main(int argc, char** argv)
         return 2;
 
     sexos_web_initialize();
+    int faces = sexos_web_add_font(webshot_font, static_cast<size_t>(webshot_font_end - webshot_font));
+    printf("[webshot] font faces=%d\n", faces);
     sexos_web_view* view = sexos_web_view_create(width, height);
     sexos_web_view_load_html(view, page, strlen(page), "about:blank");
     for (int turn = 0; turn < 1000 && sexos_web_view_is_loading(view); ++turn)

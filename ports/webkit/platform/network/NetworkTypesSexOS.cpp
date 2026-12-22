@@ -8,6 +8,11 @@
 #include "ResourceError.h"
 #include "ResourceRequest.h"
 #include "ResourceResponse.h"
+#include "CertificateInfo.h"
+#include "WebCorePersistentCoders.h"
+#include <wtf/persistence/PersistentCoders.h>
+#include <wtf/persistence/PersistentDecoder.h>
+#include <wtf/persistence/PersistentEncoder.h>
 #include <wtf/NeverDestroyed.h>
 
 namespace WebCore {
@@ -117,3 +122,27 @@ void DNSResolveQueueSexOS::resolve(const String&, uint64_t, DNSCompletionHandler
 }
 
 } // namespace WebCore
+
+// Kept with cached answers: the host's verdict and the chain it saw.
+namespace WTF::Persistence {
+
+void Coder<WebCore::CertificateInfo>::encodeForPersistence(Encoder& encoder, const WebCore::CertificateInfo& info)
+{
+    encoder << info.verificationError();
+    encoder << info.certificateChain();
+}
+
+std::optional<WebCore::CertificateInfo> Coder<WebCore::CertificateInfo>::decodeForPersistence(Decoder& decoder)
+{
+    std::optional<int> verificationError;
+    decoder >> verificationError;
+    if (!verificationError)
+        return std::nullopt;
+    std::optional<WebCore::CertificateInfo::CertificateChain> chain;
+    decoder >> chain;
+    if (!chain)
+        return std::nullopt;
+    return WebCore::CertificateInfo(*verificationError, WTF::move(*chain));
+}
+
+}

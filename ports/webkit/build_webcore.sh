@@ -44,6 +44,8 @@ cmake -G Ninja -S "$SRC" -B "$WORK/build" \
 [[ -f "$WORK/build/sexos-missing-packages.txt" ]] && echo "[webcore.packages] missing: $(cat "$WORK/build/sexos-missing-packages.txt")"
 KEEP=()
 [[ "${WEBCORE_KEEP_GOING:-0}" == 1 ]] && KEEP=(-k 0)
-cmake --build "$WORK/build" --target WebCore -- "${KEEP[@]}"
-ls -la "$WORK"/build/lib/*.a
-echo "[webcore.build] built WebCore in $WORK/build/lib"
+cmake --build "$WORK/build" --target webshot -- "${KEEP[@]}"
+ls -la "$WORK"/build/lib/*.a "$WORK/build/bin/webshot"
+# No key-changing instruction bytes anywhere in the program (the W^X rule of the system).
+python3 "$ROOT/scripts/key_bytes.py" "$WORK/build/bin/webshot"
+echo "[webcore.build] built WebCore and webshot in $WORK/build"

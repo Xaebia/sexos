@@ -23,6 +23,14 @@ list(APPEND WebCore_SOURCES
     platform/text/Hyphenation.cpp
     platform/text/LocaleICU.cpp
 
+    platform/sexos/AccessibilitySexOS.cpp
+    platform/sexos/DesktopSexOS.cpp
+    platform/sexos/EditorSexOS.cpp
+    platform/sexos/GraphicsLayerSexOS.cpp
+    platform/sexos/PasteboardSexOS.cpp
+    platform/sexos/PublicSuffixStoreSexOS.cpp
+
+    platform/sexos/network/NetworkStorageSessionSexOS.cpp
     platform/sexos/network/NetworkTypesSexOS.cpp
     platform/sexos/network/ResourceHandleSexOS.cpp
 
@@ -37,4 +45,6 @@ list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS
     platform/sexos/network/ResourceRequest.h
     platform/sexos/network/ResourceResponse.h
     platform/sexos/network/SexOSNetwork.h
+
+    platform/sexos/SexOSPlatform.h
 )

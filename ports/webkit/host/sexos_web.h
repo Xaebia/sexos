@@ -18,6 +18,12 @@ typedef struct sexos_web_view sexos_web_view;
 /* Once, before anything else, on the thread that will own the engine. */
 void sexos_web_initialize(void);
 
+/* A typeface for pages, from memory: SexOS has no font files. `bytes` must stay where
+ * they are for the life of the program. Call after sexos_web_initialize() and before the
+ * first view; returns how many faces were taken. Pages find them by family name and
+ * through the generic names (sans-serif, serif, monospace). */
+int sexos_web_add_font(const uint8_t* bytes, size_t length);
+
 /* One step of the engine's own work: timers, script callbacks, queued loads. Returns
  * without waiting. Call it whenever input or a network answer was handed in, and at the
  * time sexos_web_next_timer() names. */

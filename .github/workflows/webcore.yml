@@ -10,6 +10,7 @@ on:
     - 'ports/webkit/**'
     - 'ports/jsc/sexos.py'
     - 'scripts/sysroot_packages/**'
+    - 'scripts/webshot_gate.py'
     - '.github/workflows/webcore.yml'
   workflow_dispatch:
 
@@ -76,4 +77,76 @@ jobs:
           ${{ runner.temp }}/webcore-build.log
           ${{ runner.temp }}/webcore-errors.txt
           ${{ runner.temp }}/webcore-error-kinds.txt
+          ${{ runner.temp }}/webkit/build/bin/webshot
+        if-no-files-found: ignore
+
+  run:
+    # webshot (parse, script, layout, paint with WebCore) on SexOS under QEMU. It is one
+    # static program, so the image is found the way the jsc run finds it.
+    name: webshot runs on SexOS (QEMU)
+    runs-on: ubuntu-26.04
+    needs: webcore
+    if: ${{ !cancelled() }}
+    timeout-minutes: 150
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 40
+    - uses: ./.github/actions/setup
+      with:
+        media: "false"
+        target-cache: none
+        limine: "false"
+    - uses: actions/download-artifact@v4
+      with:
+        name: webcore-build
+        path: ${{ runner.temp }}/webcore-build
+    - name: The packed image of this system, else master's newest
+      # A branch that changes the system (kernel, libc calls) needs its own image: the
+      # pull request's CI run packs one per commit. Any commit back to the last one that
+      # changed something outside the jsc port and the C library (both are inside the one
+      # static jsc program, not in the image) has the same system, so its image serves.
+      run: |
+        got() { [ -f "$RUNNER_TEMP/sexos-image/image.tar.zst" ]; }
+        same=()
+        for c in $(git rev-list --first-parent -n 30 HEAD); do
+          if [ -n "$(git diff --name-only "$c" HEAD -- . ':!ports/jsc' ':!scripts/jsc_gate.py' ':!scripts/webshot_gate.py' ':!.github/workflows/jsc.yml' ':!docs' ':!crates/sex-libc' ':!crates/sex-std' ':!apps/cxxhello' ':!ports/webkit' ':!.github/workflows/webcore.yml')" ]; then break; fi
+          same+=("$c")
+        done
+        echo "[webshot.run] commits with this system: ${same[*]}"
+        for try in $(seq 1 100); do
+          for c in "${same[@]}"; do
+            for id in $(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$c" --limit 5 --json databaseId --jq '.[].databaseId'); do
+              if gh run download "$id" --repo "$GITHUB_REPOSITORY" -n sexos-image -D "$RUNNER_TEMP/sexos-image" 2>/dev/null; then
+                echo "[webshot.run] image of this system (commit $c), from CI run $id"; break 2
+              fi
+            done
+          done
+          got && break
+          busy=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --limit 5 --json status --jq '[.[] | select(.status != "completed")] | length')
+          [ "$busy" = "0" ] && break
+          sleep 60
+        done
+        if ! got; then
+          for id in $(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch master --limit 30 --json databaseId --jq '.[].databaseId'); do
+            if gh run download "$id" --repo "$GITHUB_REPOSITORY" -n sexos-image -D "$RUNNER_TEMP/sexos-image" 2>/dev/null; then
+              echo "[webshot.run] NOT this commit's system: image of master, from CI run $id"; break
+            fi
+          done
+        fi
+        got || { echo "no sexos-image artifact found for this commit or on master's recent CI runs (they are kept 2 days)"; exit 1; }
+        tar -I zstd -xf "$RUNNER_TEMP/sexos-image/image.tar.zst"
+        rm -rf "$RUNNER_TEMP/sexos-image"
+    - name: webshot runs
+      run: |
+        truncate -s 1G "$RUNNER_TEMP/blank-webshot.img"
+        python3 scripts/webshot_gate.py --iso sexos-v1.0.0.iso --webshot "$(find "$RUNNER_TEMP/webcore-build" -name webshot -type f | head -1)" \
+          --source-disk "$RUNNER_TEMP/blank-webshot.img" --out "$RUNNER_TEMP/webshot-run"
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: webshot-run
+        path: ${{ runner.temp }}/webshot-run/*.log
         if-no-files-found: ignore

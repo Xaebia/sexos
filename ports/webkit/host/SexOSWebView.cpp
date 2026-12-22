@@ -11,11 +11,12 @@
 #include <WebCore/CommonVM.h>
 #include <WebCore/Document.h>
 #include <WebCore/DocumentLoader.h>
+#include <WebCore/DocumentView.h>
 #include <WebCore/DocumentWriter.h>
 #include <WebCore/EmptyClients.h>
 #include <WebCore/FrameLoader.h>
 #include <WebCore/GraphicsContextCairo.h>
-#include <WebCore/LocalFrame.h>
+#include <WebCore/LocalFrameInlines.h>
 #include <WebCore/LocalFrameView.h>
 #include <WebCore/Page.h>
 #include <WebCore/PageConfiguration.h>
@@ -43,12 +44,15 @@ static RefPtr<LocalFrame> mainFrame(const sexos_web_view* view)
     return view && view->page ? view->page->localMainFrame() : nullptr;
 }
 
+extern "C" void sexos_web_prepare_fonts(void);
+
 void sexos_web_initialize(void)
 {
     static bool done;
     if (done)
         return;
     done = true;
+    sexos_web_prepare_fonts();
     JSC::initialize();
     WTF::initializeMainThread();
     RunLoop::initializeMain();
