@@ -13,6 +13,12 @@ Every 20 s:
      "x17-selfbuild-kit" (rustc, cargo, clang, wild, sexbuild, stage.tar) and writes it to
      the x17 through the Tether app's bridge (`tether-bridge call fs_write`, as
      tools/x17_release.py does for large programs), to the fixed paths in KIT_FILES.
+     An update loop {"ota_loop": 20, "run": RUN, "version": V} (megawave 6 round 0, PR 1593)
+     waits for that run, then installs its image 20 times as versions V, V+1, ...: even
+     cycles start it and wait for it to be accepted, odd cycles stage it, turn it down
+     (`update decline`) and Reboot, and the x17 must come back by itself on the system
+     before, data disk readable. It stops at the first cycle that does not come back (a
+     stranded x17 needs Andreas at the machine). Table in done/NAME/results.md.
      A models request {"models": true} writes every *.gguf in ~/Projects/Sex/models to the
      x17's /models/ the same way (for Zebra's GPU checks).
 Only numbers and booleans are read from a request; nothing in it is run as a command.
@@ -22,7 +28,7 @@ fetches Xaebia/sexos master and, when tools/x17/x17_auto.py there differs, copie
 itself and restarts. Only merged master is taken (reviewed, CI-gated, the same source as
 tools/x17_release.py); files dropped next to the helper never change its code.
 """
-import json, os, subprocess, sys, tempfile, time
+import json, os, socket, subprocess, sys, tempfile, time
 from pathlib import Path
 
 SEX = Path.home() / 'Projects/Sex'
@@ -142,14 +148,33 @@ def mac_ip():
     return '192.168.1.177'
 
 
+CONTROL = ('127.0.0.1', 7179)  # tether-bridge's control port (one JSON line in, one out)
+SLOW_BYTES_PER_S = 256 * 1024  # x17 Wi-Fi writes run ~0.7 MB/s; allow for a slow night
+
+
 def bridge_write(local: Path, remote: str):
-    """(ok, reply) for one file written through the bridge, judged as tools/x17_release.py does."""
-    r = subprocess.run([str(BRIDGE), 'call', 'fs_write', json.dumps({'path': remote, 'local_path': str(local)})],
-                       capture_output=True, text=True, timeout=1800)
+    """(ok, reply) for one file written through the bridge, judged as tools/x17_release.py does.
+
+    The bridge gives fs_write 600 s unless the request names a longer timeout_ms, and the
+    `tether-bridge call` command cannot. A model file (1-2 GB at ~0.7 MB/s) needs far
+    longer, so ask the control port directly with a timeout sized to the file."""
+    size = local.stat().st_size
+    secs = max(600, size // SLOW_BYTES_PER_S + 120)
+    req = json.dumps({'method': 'fs_write', 'caller': 'x17-auto', 'timeout_ms': secs * 1000,
+                      'params': {'path': remote, 'local_path': str(local)}})
     try:
-        reply = json.loads(r.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        return False, (r.stdout + r.stderr)[-300:]
+        with socket.create_connection(CONTROL, timeout=30) as s:
+            s.settimeout(secs + 60)
+            s.sendall(req.encode() + b'\n')
+            buf = b''
+            while not buf.endswith(b'\n'):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+        reply = json.loads(buf.decode(errors='replace').strip().splitlines()[-1])
+    except (OSError, ValueError, IndexError) as e:
+        return False, f'control port: {e}'[:300]
     return reply.get('ok') is True, str(reply)[:300]
 
 
@@ -181,6 +206,44 @@ def handle_kit(req: Path, name: str, run: int):
     log(f'{name}: exit {rc}')
 
 
+def handle_ota_loop(req: Path, name: str, cycles: int, run: int, version: int):
+    write_status(state='ota_loop', request=name, run=run, cycles=cycles)
+    log(f'{name}: update loop, {cycles} cycles from run {run}, versions {version}..{version + cycles - 1}')
+    out_dir = DONE / name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rows = ['| cycle | version | kind | result | seconds |', '|---|---|---|---|---|']
+    release = str(RELEASE if RELEASE.exists() else SEX / 'tools/x17_release.py')
+    env = {**os.environ, 'SEXOS_ROOT': str(SEX)}
+    rc = 0
+    with open(DONE / f'{name}.log', 'w') as out:
+        w = subprocess.run(['gh', 'run', 'watch', str(run), '-R', 'Xaebia/sexos', '--exit-status', '-i', '30'],
+                           stdout=subprocess.DEVNULL, stderr=out)
+        if w.returncode != 0:
+            out.write(f'[auto] CI run {run} did not succeed; no loop\n'); rc = w.returncode
+        for i in range(cycles if rc == 0 else 0):
+            v, decline = version + i, i % 2 == 1
+            cmd = [sys.executable, release, '--run', str(run), '--version', str(v), '--host', mac_ip(), '--no-programs'] + (['--decline'] if decline else [])
+            out.write(f'[auto] cycle {i + 1}/{cycles}: {" ".join(cmd)}\n'); out.flush()
+            write_status(state='ota_loop', request=name, run=run, cycles=cycles, cycle=i + 1)
+            t0 = time.time()
+            proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, cwd=str(SEX), env=env)
+            while proc.poll() is None:
+                ensure_tether(); time.sleep(10)
+            secs = int(time.time() - t0)
+            rows.append(f'| {i + 1} | {v} | {"declined, back on previous" if decline else "started, accepted"} | {"pass" if proc.returncode == 0 else "FAIL"} | {secs} |')
+            (out_dir / 'results.md').write_text('\n'.join(rows) + '\n')
+            if proc.returncode != 0:
+                out.write(f'[auto] cycle {i + 1} failed (rc={proc.returncode}); loop stopped\n'); rc = proc.returncode
+                break
+        passed = sum(1 for r in rows[2:] if '| pass |' in r)
+        summary = f'{passed}/{cycles} cycles passed' + ('' if rc == 0 else ' (stopped at the first failure)')
+        (out_dir / 'results.md').write_text(f'# x17 update loop {name}\n\nrun {run}, versions {version}..{version + cycles - 1}: {summary}\n\n' + '\n'.join(rows) + '\n')
+        out.write(f'[auto] {summary}\n[auto] exit {rc}\n')
+    req.rename(DONE / req.name)
+    write_status(state='idle', last=name, last_rc=rc)
+    log(f'{name}: exit {rc}')
+
+
 def handle_models(req: Path, name: str):
     write_status(state='models', request=name)
     log(f'{name}: models')
@@ -203,6 +266,8 @@ def handle(req: Path):
     name = req.stem
     try:
         d = json.loads(req.read_text())
+        if 'ota_loop' in d:
+            return handle_ota_loop(req, name, max(1, min(int(d['ota_loop']), 100)), int(d['run']), int(d['version']))
         if d.get('kit') is True:
             return handle_kit(req, name, int(d['run']))
         if d.get('models') is True:

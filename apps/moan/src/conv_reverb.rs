@@ -428,18 +428,13 @@ impl ChannelConvolver {
         // Store latest input spectrum in FDL ring buffer
         self.fdl[self.fdl_head].copy_from_slice(&self.fft_scratch);
 
-        // Frequency-domain multiply-accumulate across all partitions
+        // Frequency-domain multiply-accumulate across all partitions (SIMD-accelerated)
         self.accum_scratch.fill(Complex::zero());
         for p in 0..num_parts {
             let fdl_idx = (self.fdl_head + num_parts - p) % num_parts;
             let x_spec = &self.fdl[fdl_idx];
             let h_spec = &self.ir_partitions[p];
-            for k in 0..CONV_FFT_SIZE {
-                let a = x_spec[k];
-                let b = h_spec[k];
-                self.accum_scratch[k].re += a.re * b.re - a.im * b.im;
-                self.accum_scratch[k].im += a.re * b.im + a.im * b.re;
-            }
+            crate::dsp_simd::complex_mac(&mut self.accum_scratch, x_spec, h_spec);
         }
 
         let _ = ifft_radix2(&mut self.accum_scratch);
