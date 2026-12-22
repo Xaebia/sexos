@@ -121,6 +121,18 @@ def check_manifests(tls, workspace, app, trust=None):
                                       'socket2': {'path': 'vendor/socket2-0.6.5'},
                                       'tokio': {'path': 'vendor/tokio-1.54.1'},
                                       # Rust command-line ports (lane L20): no TLS.
+                                      'uu_rm': {'path': 'vendor/uu_rm-0.13.0'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'uu_tail': {'path': 'vendor/uu_tail-0.13.0'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'uu_cat': {'path': 'vendor/uu_cat-0.13.0'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'uu_mv': {'path': 'vendor/uu_mv-0.13.0'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'uu_cp': {'path': 'vendor/uu_cp-0.13.0'},
+                                      # Rust command-line ports (lane L20): no TLS.
+                                      'uucore': {'path': 'vendor/uucore-0.13.0'},
+                                      # Rust command-line ports (lane L20): no TLS.
                                       'tempfile': {'path': 'vendor/tempfile-3.27.0'},
                                       'yazi-scheduler': {'path': 'vendor/yazi-scheduler-26.5.6'},
                                       # Rust command-line ports (lane L20): no TLS.

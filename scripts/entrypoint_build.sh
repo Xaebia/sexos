@@ -100,6 +100,8 @@ ABI_INPUTS=(
   kernel/src/vmx.rs
   kernel/src/svm.rs
   crates/sex-pdx/src/vm.rs
+  crates/sex-pdx/src/world_snapshot.rs
+  kernel/src/world_snapshot.rs
 )
 
 if [[ "$#" -ne 0 ]]; then

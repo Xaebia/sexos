@@ -12,6 +12,12 @@ sdk=$(cd "$2" && pwd)
 [[ -f "$sdk/include-c/stdio.h" && -f "$sdk/libcxx/include/c++/v1/vector" ]]
 mkdir "$3"
 out=$(cd "$3" && pwd)
+# NVK's acceleration-structure shaders (ray queries) are GLSL compiled at
+# build time: Meson stops without glslangValidator.
+command -v glslangValidator >/dev/null || {
+    echo "pilot.sh: glslangValidator not found (Debian/Ubuntu: apt install glslang-tools; macOS: brew install glslang)" >&2
+    exit 1
+}
 python3 - "$archive" <<'PY'
 import hashlib, sys
 with open(sys.argv[1], 'rb') as f:
@@ -153,7 +159,10 @@ cxx = ['-nostdinc++', '-D_GNU_SOURCE=1', '-isystem', sdk/'libcxx/include/c++/v1'
 target_deps = out/'rust-build/x86_64-sex-std/release/deps'
 host_deps = out/'rust-build/release/deps'
 runtime, = target_deps.glob('libsex_std-*.rlib')
-rust_args = [rustc, '-Zunstable-options', '--target', repo/'x86_64-sex-std.json',
+# share-generics=no: Mesa's Rust code keeps its own copies of generic functions
+# instead of borrowing them from the program runtime crates it is built next
+# to, so the driver archive (ports/mesa/bundle_nvk.sh) stands without them.
+rust_args = [rustc, '-Zunstable-options', '-Zshare-generics=no', '--target', repo/'x86_64-sex-std.json',
              '--extern', 'force:sex_std=' + str(runtime),
              '-C', 'link-arg=-fuse-ld=lld', '-C', 'link-arg=-nostdlib', '-C', 'link-arg=-Wl,-pie',
              '-L', 'dependency=' + str(host_deps), '-L', 'dependency=' + str(target_deps),

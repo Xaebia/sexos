@@ -67,6 +67,7 @@ crates = [
   "apps/talk/Cargo.toml",
   "apps/view/Cargo.toml",
   "apps/heaptest/Cargo.toml",
+  "apps/worldprobe/Cargo.toml",
   "apps/bench/Cargo.toml",
   "apps/wasm/Cargo.toml",
   "apps/monitor/Cargo.toml",
@@ -121,6 +122,7 @@ crates = [
   "apps/btm/Cargo.toml",
   "apps/yazi/Cargo.toml",
   "apps/delta/Cargo.toml",
+  "apps/coreutils/Cargo.toml",
   "apps/chastity/Cargo.toml",
   "apps/python/Cargo.toml",
   "apps/store/Cargo.toml",
@@ -464,6 +466,14 @@ target = "x86_64-sex-app.json"
 manifest = "apps/heaptest/Cargo.toml"
 source_artifact = "target/x86_64-sex-app/release/heaptest"
 dest_artifact = "iso_root/programs/heaptest"
+
+[[stage]]
+id = "build_worldprobe"
+action = "cargo_manifest"
+target = "x86_64-sex-app.json"
+manifest = "apps/worldprobe/Cargo.toml"
+source_artifact = "target/x86_64-sex-app/release/worldprobe"
+dest_artifact = "iso_root/programs/worldprobe"
 
 [[stage]]
 id = "build_bench"
@@ -914,6 +924,16 @@ build_std = "std,panic_abort"
 manifest = "apps/yazi/Cargo.toml"
 source_artifact = "target/x86_64-sex-std/release/yazi"
 dest_artifact = "iso_root/programs/yazi"
+# uutils coreutils 0.13.0 as one program (apps/coreutils): cp, head, tail, sort, wc and
+# 39 more; Spindle runs it for those names (`coreutils --sexos-shell @/ @. cp ...`).
+[[stage]]
+id = "build_coreutils"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+manifest = "apps/coreutils/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/release/coreutils"
+dest_artifact = "iso_root/programs/coreutils"
 
 # Chastity, the password vault: KDBX4 vaults (keepass-rs, pure Rust) in its folder.
 [[stage]]
