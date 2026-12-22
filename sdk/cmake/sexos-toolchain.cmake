@@ -43,6 +43,8 @@ foreach(tool ar ranlib nm objcopy strip)
 endforeach()
 
 set(CMAKE_SYSROOT "${SEXOS_SYSROOT}")
+# pkg_check_modules reads the sysroot's .pc files, never the build machine's.
+set(PKG_CONFIG_EXECUTABLE "${SEXOS_SYSROOT}/bin/x86_64-sexos-pkg-config" CACHE FILEPATH "pkg-config for SexOS")
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "SexOS programs are single static images" FORCE)
 set_property(GLOBAL PROPERTY TARGET_SUPPORTS_SHARED_LIBS FALSE)
@@ -52,3 +54,8 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+
+# project() clears UNIX again (CMakeSystemSpecificInitialize.cmake) and the Generic
+# platform does not set it, so portable projects took their non-POSIX paths (zlib named
+# its library libzlib.a, libpng liblibpng16_static.a). Set it once more after project().
+set(CMAKE_PROJECT_INCLUDE "${CMAKE_CURRENT_LIST_DIR}/sexos-project.cmake")
