@@ -25,7 +25,14 @@ pub(crate) fn incremental(doc: &Document, changes: &BTreeMap<u32, (u16, Object)>
     for (&num, (gen, obj)) in changes {
         entries.insert(num, Entry::Offset(out.len(), *gen));
         out.extend_from_slice(format!("{num} {gen} obj\n").as_bytes());
-        write_object(&mut out, obj);
+        match &doc.security {
+            Some(sec) => {
+                let mut sealed = obj.clone();
+                sec.crypt(crate::cos::ObjId(num, *gen), &mut sealed, true);
+                write_object(&mut out, &sealed);
+            }
+            None => write_object(&mut out, obj),
+        }
         out.extend_from_slice(b"\nendobj\n");
     }
 

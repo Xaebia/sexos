@@ -1,0 +1,26 @@
+# PR 1684: Vellum PDF forms and signing (megawave 6 P10, slice 3).
+# `vellum --forms-selftest` opens no window: it fills a form "enabled for Adobe Reader"
+# (text field and checkbox), removes the usage rights, adds a signature field, signs it
+# (P-256 test key), saves an incremental update and reads everything back. The line goes
+# to the hardware boot log, read with `hw`.
+name = "pr-1684"
+about = "Vellum fills, signs and reads back a Reader-extended PDF form on the x17"
+proof = "P10"
+
+[[step]]
+send = "run vellum --forms-selftest"
+wait = 8
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+sleep = 3
+
+[[step]]
+send = "hw vellum.forms"
+wait = 6
+expect = ['\[vellum\.forms\.selftest\] ok=1 fields=3 filled=2 ', 'usage_rights_removed=1', 'verifies=1']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'GENERAL PROTECTION']
