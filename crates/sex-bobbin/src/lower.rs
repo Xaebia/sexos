@@ -96,8 +96,12 @@ pub struct Kernel {
     /// Registers per thread for the QMD.
     pub regs: u32,
     pub local_size: [u32; 3],
-    /// Storage-buffer bindings in descriptor set 0 the root table must fill.
+    /// Root-table buffer slots the kernel reads, sorted.
     pub bindings: Vec<u32>,
+    /// Where each buffer's descriptor lives: (set, binding, root-table slot), sorted.
+    /// Set 0's binding `b` is slot `b`; the other sets' buffers take the slots after
+    /// set 0's highest binding, in (set, binding) order.
+    pub sets: Vec<(u32, u32, u32)>,
     /// Bytes of push constants read.
     pub push_bytes: u32,
     /// Shared memory per workgroup, and named barriers used (0 or 1).
@@ -106,6 +110,13 @@ pub struct Kernel {
     /// Local memory per thread in bytes (register spills); the QMD's
     /// SHADER_LOCAL_MEMORY_LOW_SIZE. 0 when every value fits in registers.
     pub local_bytes: u32,
+}
+
+impl Kernel {
+    /// The root-table slot of descriptor (`set`, `binding`), if the kernel reads it.
+    pub fn slot(&self, set: u32, binding: u32) -> Option<u32> {
+        self.sets.iter().find(|e| e.0 == set && e.1 == binding).map(|e| e.2)
+    }
 }
 
 /// Compiler limits, for tests that want spills without a 254-register kernel.
@@ -1164,16 +1175,39 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
     // Variables become pointer values; buffer base addresses load once up front.
     let mut bindings = Vec::new();
     let vars: Vec<(u32, (u32, u32))> = l.vars.iter().map(|(k, v)| (*k, *v)).collect();
+    // Descriptor sets: set 0 keeps slot = binding (the stage V1 ABI); the other sets
+    // follow it in (set, binding) order.
+    let mut sets: Vec<(u32, u32, u32)> = Vec::new();
+    for (id, (_, class)) in &vars {
+        if matches!(*class, storage::STORAGE_BUFFER | storage::UNIFORM) {
+            let d = l.decos.get(id);
+            let binding = d.and_then(|d| d.binding).ok_or(Error::Shape("buffer without binding"))?;
+            sets.push((d.and_then(|d| d.set).unwrap_or(0), binding, 0));
+        }
+    }
+    sets.sort_unstable();
+    sets.dedup_by_key(|e| (e.0, e.1));
+    let mut next = sets.iter().filter(|e| e.0 == 0).map(|e| e.1 + 1).max().unwrap_or(0);
+    for e in sets.iter_mut() {
+        if e.0 == 0 {
+            e.2 = e.1;
+        } else {
+            e.2 = next;
+            next += 1;
+        }
+    }
     for (id, (pointee, class)) in vars {
         let d = l.decos.get(&id);
         match class {
             storage::STORAGE_BUFFER | storage::UNIFORM => {
-                let binding = d.and_then(|d| d.binding).ok_or(Error::Shape("buffer without binding"))?;
-                if d.and_then(|d| d.set).unwrap_or(0) != 0 {
-                    return Err(Error::Shape("only descriptor set 0 (stage V1)"));
-                }
+                let (set, b) = (d.and_then(|d| d.set).unwrap_or(0), d.and_then(|d| d.binding).unwrap_or(0));
+                // From here on `binding` names the root-table slot.
+                let binding = sets.iter().find(|e| e.0 == set && e.1 == b).map(|e| e.2).ok_or(Error::Shape("buffer without binding"))?;
                 if binding >= abi::MAX_BINDINGS {
-                    return Err(Error::Shape("binding above 31"));
+                    return Err(Error::Shape("more than 32 buffers across descriptor sets"));
+                }
+                if bindings.contains(&binding) {
+                    return Err(Error::Shape("two buffers share one descriptor binding"));
                 }
                 // The base stays in the root table: each address reads it as an
                 // IMAD.WIDE constant operand, so no register pair holds it all kernel.
@@ -1323,6 +1357,7 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
         shared_bytes: l.shared_bytes,
         barriers: l.barriers,
         local_bytes: if local_bytes > 0 || l.local_arr_bytes > 0 { l.local_arr_bytes.div_ceil(4) * 4 + local_bytes } else { 0 },
+        sets,
     })
 }
 

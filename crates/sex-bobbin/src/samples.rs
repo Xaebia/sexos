@@ -57,6 +57,10 @@ pub fn common(lx: u32) -> Common {
 
 /// `layout(binding = n) buffer { T data[]; }` for T = uint (0) or float (1).
 fn buffer(c: &mut Common, binding: u32, float: bool) -> u32 {
+    buffer_in(c, 0, binding, float)
+}
+
+fn buffer_in(c: &mut Common, set: u32, binding: u32, float: bool) -> u32 {
     let elem = if float { c.float } else { c.uint };
     let rta = c.b.ty(op::TYPE_RUNTIME_ARRAY, &[elem]);
     c.b.deco(op::DECORATE, &[rta, deco::ARRAY_STRIDE, 4]);
@@ -66,7 +70,7 @@ fn buffer(c: &mut Common, binding: u32, float: bool) -> u32 {
     let ptr = c.b.ty(op::TYPE_POINTER, &[storage::STORAGE_BUFFER, st]);
     let var = c.b.id();
     c.b.global(op::VARIABLE, &[ptr, var, storage::STORAGE_BUFFER]);
-    c.b.deco(op::DECORATE, &[var, deco::DESCRIPTOR_SET, 0]);
+    c.b.deco(op::DECORATE, &[var, deco::DESCRIPTOR_SET, set]);
     c.b.deco(op::DECORATE, &[var, deco::BINDING, binding]);
     var
 }
@@ -992,6 +996,39 @@ pub fn int64_math() -> Vec<u32> {
     end(c)
 }
 
+/// Buffers in three descriptor sets (64 threads). Root-table slots: set 0 binding 0 is
+/// slot 0; set 1 bindings 0 and 2 are slots 1 and 2; set 2 binding 1 is slot 3.
+/// ```glsl
+/// layout(set = 0, binding = 0) buffer { uint a[]; };
+/// layout(set = 1, binding = 0) buffer { uint b[]; };
+/// layout(set = 1, binding = 2) buffer { uint o[]; };
+/// layout(set = 2, binding = 1) buffer { uint p[]; };
+/// o[i] = a[i] * 3 + b[i]; p[i] = a[i] ^ b[i];
+/// ```
+pub fn descriptor_sets() -> Vec<u32> {
+    let mut c = common(64);
+    let uint = c.uint;
+    let ba = buffer_in(&mut c, 0, 0, false);
+    let bb = buffer_in(&mut c, 1, 0, false);
+    let bo = buffer_in(&mut c, 1, 2, false);
+    let bp = buffer_in(&mut c, 2, 1, false);
+    let k3 = c.b.constant(uint, 3);
+    begin(&mut c);
+    let i = gid_x(&mut c);
+    let pa = elem(&mut c, ba, i, false);
+    let x = c.b.val(op::LOAD, uint, &[pa]);
+    let pb = elem(&mut c, bb, i, false);
+    let y = c.b.val(op::LOAD, uint, &[pb]);
+    let t = c.b.val(op::I_MUL, uint, &[x, k3]);
+    let o = c.b.val(op::I_ADD, uint, &[t, y]);
+    let po = elem(&mut c, bo, i, false);
+    c.b.code(op::STORE, &[po, o]);
+    let q = c.b.val(op::BITWISE_XOR, uint, &[x, y]);
+    let pp = elem(&mut c, bp, i, false);
+    c.b.code(op::STORE, &[pp, q]);
+    end(c)
+}
+
 /// Subgroup operations on 32-lane warps (64 threads = 2 warps; `uint x = a[i]`,
 /// `float y = b[i]`, `lane = gl_SubgroupInvocationID`):
 /// ```glsl
@@ -1314,7 +1351,8 @@ pub mod lang {
     pub struct Case {
         pub name: &'static str,
         pub spirv: Vec<u32>,
-        /// Initial contents of each binding, from 0. One workgroup of 64 threads.
+        /// Initial contents of each root-table slot (= binding in set 0), from 0. One
+        /// workgroup of 64 threads.
         pub buffers: Vec<Vec<u32>>,
         /// (binding, want, tolerance per word).
         pub checks: Vec<(usize, Vec<u32>, Vec<f32>)>,
@@ -1555,6 +1593,18 @@ pub mod lang {
             spirv: super::narrow_ints(),
             buffers: vec![bytes(&qf), halves(&hf), bytes(&|i| sf(i) as u8), vec![0; 64 * 9], vec![0; 16], vec![0; 32]],
             checks: vec![(3, want, vec![EXACT; 64 * 9]), (4, w8, vec![EXACT; 16]), (5, w16, vec![EXACT; 32])],
+        });
+        // Descriptor sets: buffers by root-table slot (see `descriptor_sets`).
+        let a: Vec<u32> = (0..64u32).map(|i| i.wrapping_mul(2654435761) ^ 0x5a5a).collect();
+        let b: Vec<u32> = (0..64u32).map(|i| i * 40503 + 7).collect();
+        out.push(Case {
+            name: "lang_descriptor_sets",
+            spirv: super::descriptor_sets(),
+            checks: vec![
+                (2, (0..64).map(|i| a[i].wrapping_mul(3).wrapping_add(b[i])).collect(), vec![EXACT; 64]),
+                (3, (0..64).map(|i| a[i] ^ b[i]).collect(), vec![EXACT; 64]),
+            ],
+            buffers: vec![a, b, vec![0; 64], vec![0; 64]],
         });
         // 64-bit integers.
         let xf = |i: u64| (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (i << 7)).rotate_left(i as u32 % 61);

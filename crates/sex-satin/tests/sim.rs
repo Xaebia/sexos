@@ -1541,6 +1541,33 @@ fn the_compute_api_runs_dependent_dispatches_and_frees_its_memory() {
     assert_eq!(dev.queue.0.launches, 6);
 }
 
+/// Descriptor sets through the compute API: each buffer goes to the slot the kernel
+/// gave its (set, binding).
+#[test]
+fn the_compute_api_binds_descriptor_sets() {
+    use sex_satin::device::Device;
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = Device::new(SimQueue(Gpu::new()), VA, 4 << 20, setup).unwrap();
+    let p = dev.create_pipeline(&samples::descriptor_sets()).unwrap();
+    let a: Vec<u32> = (0..64u32).map(|i| i * 11 + 3).collect();
+    let b: Vec<u32> = (0..64u32).map(|i| 1000 - i).collect();
+    let bufs: Vec<_> = (0..5).map(|_| dev.create_buffer(256).unwrap()).collect();
+    dev.write(&bufs[0], 0, &a).unwrap();
+    dev.write(&bufs[1], 0, &b).unwrap();
+    let mut c = dev.commands();
+    // set 1 binding 1 is unused by the kernel; any buffer may sit there.
+    let sets: [&[&sex_satin::device::Buffer]; 3] = [&[&bufs[0]], &[&bufs[1], &bufs[4], &bufs[2]], &[&bufs[4], &bufs[3]]];
+    c.dispatch_sets(&mut dev, &p, &sets, &[], [1, 1, 1]).unwrap();
+    dev.submit(c).unwrap();
+    let (mut o, mut q) = (vec![0u32; 64], vec![0u32; 64]);
+    dev.read(&bufs[2], 0, &mut o).unwrap();
+    dev.read(&bufs[3], 0, &mut q).unwrap();
+    for i in 0..64 {
+        assert_eq!(o[i], a[i] * 3 + b[i], "o[{i}]");
+        assert_eq!(q[i], a[i] ^ b[i], "p[{i}]");
+    }
+}
+
 /// std's float math for the stage V4 references.
 struct StdMath;
 impl sex_bobbin::samples::lang::FloatMath for StdMath {
