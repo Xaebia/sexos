@@ -1,13 +1,10 @@
-# Files: Linux disks on USB are locked read only, and unknown disks say what they hold
+# Files: btrfs disks on USB are locked read only, and unknown disks say what they hold
 
-ext2/3/4 (and, once it lands, btrfs) volumes on USB sticks, SD cards and USB disks now
-mount *locked*: through `sex_volumes::Shadowed`, a disk view that sends every write to an
-in-memory `Shadow` and never to the device. A journal Linux left unfinished is replayed
-into the shadow, so reads match what Linux would show, but the card is not touched
-(before this, mounting such a card wrote the replay to it). Files refuses every change
-under a locked mount (`read_only`). Disk images and FAT/exFAT/NTFS sticks are unchanged.
-ABI: none. Behaviour change: ext4 on USB is no longer writable from Files; Linux write
-support returns later as its own step.
+btrfs volumes on USB sticks, SD cards and USB disks mount *locked*: through `sex_volumes::Shadowed`, a disk view that sends every write to an
+in-memory `Shadow` and never to the device. Files refuses every change under a locked
+mount (`read_only`). ext2/3/4 sticks stay writable as before (journal replay at mount
+included); `usb_locked` in servers/sexfiles/src/volumes.rs can add "ext", and a locked ext
+volume replays its journal into the shadow only (tests/volumes_locked.rs). ABI: none.
 
 When a USB disk has nothing Files can mount, the log now says what is on it, read only:
 `[files.media.usb.probe] disk=N table=gpt|mbr|none sectors=... whole=KIND`, then one

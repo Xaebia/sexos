@@ -33,12 +33,15 @@ enum Source {
     /// The block device sexdrive serves, when it holds no SexOS filesystem. Read only.
     Device { sectors: u64 },
 }
-/// `shadow`: Some for a Linux volume on a removable disk, mounted and used only through
-/// `sv::Shadowed`, so nothing Files does can change it (Linux write support is a later step).
+/// `shadow`: Some for a locked volume on a removable disk (see `usb_locked`), mounted and
+/// used only through `sv::Shadowed`, so nothing Files does can change it.
 struct Mount { name: String, source: Source, start: u64, len: u64, volume: Box<dyn Volume>, shadow: Option<sv::Shadow> }
 impl Mount { fn read_only(&self) -> bool { self.shadow.is_some() || matches!(self.source, Source::Device { .. }) } }
-/// Filesystem kinds (`sv::diagnose::sniff`) mounted locked when they come on USB.
-fn usb_locked(kind: &str) -> bool { matches!(kind, "ext" | "btrfs") }
+/// Filesystem kinds (`sv::diagnose::sniff`) mounted locked when they come on USB: btrfs,
+/// which SexOS only reads. ext2/3/4 sticks stay writable (Files writes ext4 and replays its
+/// journal, checked by e2fsck in scripts/files_ext4_gate.py); lock "ext" here to make them
+/// read only too.
+fn usb_locked(kind: &str) -> bool { matches!(kind, "btrfs") }
 static mut MOUNTS: Vec<Mount> = Vec::new();
 fn mounts() -> &'static mut Vec<Mount> { unsafe { &mut *core::ptr::addr_of_mut!(MOUNTS) } }
 
