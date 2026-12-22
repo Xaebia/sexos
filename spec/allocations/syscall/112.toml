@@ -1,0 +1,2 @@
+name = "SYS_WORLD"
+note = "Moonshot #4 L0: sequential snapshot/restore of one pure program record (snapshot, restore, drop)."
