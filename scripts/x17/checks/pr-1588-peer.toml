@@ -5,9 +5,9 @@
 #   [Peer]      PublicKey = 9k6OHL6gdqBGgeBfBTE8QRZDqSF+jshMgRn6ui4sX3o=  AllowedIPs = 10.66.0.2/32
 # and an HTTP server on the tunnel address (python3 -m http.server 8000 --bind 10.66.0.1),
 # then replace MAC_IP below with the Mac's LAN address and run
-#   scripts/x17/run_checks.py --check scripts/x17/checks/p4-wireguard-peer.toml
+#   scripts/x17/run_checks.py --check scripts/x17/checks/pr-1588-peer.toml
 # The proof: the handshake completes, packets come back, `[vpn.connected]` is in the log.
-name = "p4-wireguard-peer"
+name = "pr-1588-peer"
 about = "P4 WireGuard: handshake with a real peer on the Mac, traffic both ways"
 proof = "P4"
 

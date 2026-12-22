@@ -1,7 +1,7 @@
 # Megawave 6 lane P4 (#1557), PR 1588: WireGuard in sexnet, unattended. No peer is
 # needed: the endpoint is TEST-NET-1 (192.0.2.1), so the handshake goes out and is never
 # answered. Proves the tunnel plumbing on the x17 and that the network is unharmed after
-# `vpn down`. The real-peer proof is p4-wireguard-peer.toml. Test keys, not secrets.
+# `vpn down`. The real-peer proof is pr-1588-peer.toml. Test keys, not secrets.
 name = "pr-1588"
 about = "P4 WireGuard plumbing: vpn up, handshake sent, vpn down, network still fine"
 proof = "P4"
