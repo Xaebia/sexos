@@ -239,6 +239,7 @@ fn gpu_reset(sb: &mut Scrollback) {
     }
     match answer {
         Some(0) => say!(sb, "gpu reset: the GPU service ended holding the card ({} ms).", sex_pdx::get_ticks().saturating_sub(began)),
+        Some(v) if v == v3::UNSUPPORTED => { sb.push(b"gpu reset: refused, the GPU is driver_held (only the dormant entry can power-cycle it); nothing changed."); return; }
         Some(v) => { say!(sb, "gpu reset: refused ({:#x}); nothing changed.", v); return; }
         None => { sb.push(b"gpu reset: the GPU service did not answer; nothing changed."); return; }
     }

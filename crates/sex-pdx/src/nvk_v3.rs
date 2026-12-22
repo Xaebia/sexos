@@ -298,7 +298,7 @@ mod tests {
         assert_eq!(Call::decode(Wire { opcode: OP - 1, args: [(VERSION << 32) | 1, 0, 0] }), Err(UNSUPPORTED));
         assert_eq!(Call::decode(Wire { opcode: OP, args: [(2 << 32) | 1, 0, 0] }), Err(UNSUPPORTED));
         assert_eq!(Call::decode(w(0, 0, 0)), Err(UNSUPPORTED));
-        assert_eq!(Call::decode(w(15, 0, 0)), Err(UNSUPPORTED));
+        assert_eq!(Call::decode(w(16, 0, 0)), Err(UNSUPPORTED));
         for bad in [
             w(OPEN, 1, 0),
             w(OPEN, 0, 1),
