@@ -126,6 +126,9 @@ pub struct Policy {
     plug_until: u64,
     /// `now < plug_until` as of the last [`Policy::next`].
     plugging: bool,
+    /// A holder that answered a release busy is not asked again before this time,
+    /// in any mode (mode Off asked again on every tick: x17 v606 logged ~4000 retries).
+    kept_until: u64,
 }
 
 impl Default for Policy { fn default() -> Self { Self::new() } }
@@ -133,7 +136,7 @@ impl Default for Policy { fn default() -> Self { Self::new() } }
 impl Policy {
     /// A GPU the kernel parked at boot.
     pub const fn new() -> Self {
-        Policy { mode: Mode::Auto, uses: [0; USES], state: State::Parked, idle_ms: IDLE_MS, last_wanted: 0, plug_until: 0, plugging: false }
+        Policy { mode: Mode::Auto, uses: [0; USES], state: State::Parked, idle_ms: IDLE_MS, last_wanted: 0, plug_until: 0, plugging: false, kept_until: 0 }
     }
     pub fn in_use(&self) -> bool { self.uses.iter().any(|u| *u != 0) }
     /// Whether the GPU should have power now.
@@ -165,7 +168,8 @@ impl Policy {
 
     /// Unused long enough to give the power back (at once in `Off`).
     fn idle_over(&self, now: u64) -> bool {
-        !self.wanted() && (self.mode == Mode::Off || now.saturating_sub(self.last_wanted) >= self.idle_ms)
+        !self.wanted() && now >= self.kept_until
+            && (self.mode == Mode::Off || now.saturating_sub(self.last_wanted) >= self.idle_ms)
     }
 
     /// The next step to perform, if any. Call after every report and on a timer.
@@ -214,6 +218,7 @@ impl Policy {
     pub fn kept(&mut self, now: u64) {
         if !matches!(self.state, State::Releasing { .. }) { return; }
         self.last_wanted = now.saturating_add(KEPT_RETRY_MS.saturating_sub(self.idle_ms));
+        self.kept_until = now.saturating_add(KEPT_RETRY_MS);
         self.state = State::Active;
     }
     /// The holder gave the GPU back (after `Release` or `Revoke`), or it died and the kernel
@@ -303,6 +308,19 @@ mod tests {
         assert_eq!(p.state, State::Active);
         assert!(settle(&mut p, 70_099, true).is_empty());
         assert_eq!(settle(&mut p, 70_100, true), [Action::Release]);
+    }
+
+    #[test]
+    fn mode_off_asks_a_busy_holder_again_only_a_minute_later() {
+        let mut p = Policy::new();
+        p.set_mode(Mode::On, 0);
+        settle(&mut p, 0, true);
+        p.set_mode(Mode::Off, 1_000);
+        assert_eq!(settle(&mut p, 1_000, true), [Action::Release]);
+        p.kept(1_100);
+        assert!(settle(&mut p, 1_200, true).is_empty());
+        assert!(settle(&mut p, 61_099, true).is_empty());
+        assert_eq!(settle(&mut p, 61_100, true), [Action::Release]);
     }
 
     #[test]
