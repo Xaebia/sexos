@@ -34,20 +34,25 @@ pub struct ChildDma<'a> {
 }
 
 impl<'a> ChildDma<'a> {
+    /// Bytes `reserve` takes for a FIFO method buffer of this size.
+    pub fn bytes(method_bytes: u32) -> Result<usize, Error> {
+        let span = (method_bytes as usize).next_multiple_of(PAGE);
+        if method_bytes == 0 || span > 64 * 1024 {
+            return Err(Error::Gsp("invalid GR child DMA lease"));
+        }
+        Ok(COMMAND_BYTES + TABLE_BYTES + 2 * PAGE + span)
+    }
+
     /// Carve eight command/data pages, 128 leaf tables plus four directory
     /// pages, instance, USERD, and the exact reported FIFO method buffer.
     /// Every piece is zeroed before publication. The unused suffix remains
     /// separate, but the BOOT DMA mapping must stay active for all pieces.
     pub fn reserve(tail: Dma<'a>, method_bytes: u32) -> Result<(Self, Dma<'a>), Error> {
         let invalid = Error::Gsp("invalid GR child DMA lease");
-        let method_len = usize::try_from(method_bytes).map_err(|_| invalid)?;
-        let method_span = method_len.checked_next_multiple_of(PAGE).ok_or(invalid)?;
-        let needed = COMMAND_BYTES.checked_add(TABLE_BYTES)
-            .and_then(|n| n.checked_add(2 * PAGE))
-            .and_then(|n| n.checked_add(method_span)).ok_or(invalid)?;
+        let needed = Self::bytes(method_bytes)?;
+        let method_span = needed - COMMAND_BYTES - TABLE_BYTES - 2 * PAGE;
         if tail.bus == 0 || tail.bus % PAGE as u64 != 0
             || tail.cpu.as_ptr().align_offset(8) != 0
-            || method_bytes == 0 || method_span > 64 * 1024
             || !tail.bus.checked_add(tail.len() as u64).is_some_and(|end| end <= 1 << 47) {
             return Err(invalid);
         }

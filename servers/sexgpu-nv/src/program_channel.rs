@@ -26,7 +26,8 @@ use sex_gpu_nv::{
     graphics_offscreen::GraphicsObjectReceipt,
     gr_vm::{self, MappedExtent, R535LocalImage},
     pte::Access,
-    program_slot::ProgramSlot,
+    program_slot::{pick_lane, ProgramSlot},
+    rc_fault,
     r535_vas::{self, R535Vas},
     rm::{self, FreeReply, Session, StaticInfo},
     rm_tree::{self, RmTree},
@@ -55,7 +56,7 @@ const LABEL: &str = "[nvidia.nvk.program]";
 const EXTRA_LANES: usize = 3;
 /// VRAM each lane's programs may allocate (DEVICE_LOCAL heaps), in 64 KiB chunks:
 /// 2 GiB on the first lane (a model's weights: Zebra on the RTX), 512 MiB on the rest.
-#[cfg(all(feature = "diagnostic-nvk-program-channels", feature = "nvk-program-service"))]
+#[cfg(feature = "nvk-program-service")]
 const LANE_VRAM_CHUNKS: [u64; 2] = [32768, 8192];
 /// Every engine the NVK queue objects on a program channel serve.
 #[cfg(feature = "nvk-program-service")]
@@ -764,298 +765,414 @@ fn lane<'p>(
     log!("{} phase=b_serving lane={} slot={} chid={} epoch={} engines={:#x} pt_vram={:#x}+{:#x} vram={:#x}+{:#x} msi={}",
         LABEL, index, slot.index(), slot.chid(), epoch, PROGRAM_ENGINES, pt_ext.addr, pt_ext.size,
         vram_ext.addr, vram_ext.size, msi as u8);
-    let mut service = alloc::boxed::Box::new(super::nvk_v3_fixture::Service::boxed(
-        channel, epoch, tables, PROGRAM_ENGINES, Some(pt_pool), irq)
-        .on_lane(index));
+    let mut service = super::nvk_v3_fixture::Service::boxed(
+        channel, epoch, tables, PROGRAM_ENGINES, Some(pt_pool), irq);
+    service.set_lane(index);
     service.attach_vram_pool(vram, slot);
     (service, LaneBacking { _page_tables: pt_res, _program_vram: vram_res })
 }
 
-/// Boot-once host state needed to open another program-lane generation.
-///
-/// `golden` is the fixed golden GR context, `info` is the static RM information,
-/// and `channels` is the one epoch-wide USERD-key allocator. They are created
-/// once by `try_open_v3_service`; per-generation objects are in `OpenedLane`.
+/// Lanes the v3 service runs. The second one is off until the x17 has proven it.
 #[cfg(feature = "nvk-program-service")]
-pub(super) struct V3LaneHost {
+const V3_LANES: usize = 1 + cfg!(feature = "nvk-v3-multilane") as usize;
+
+#[cfg(feature = "nvk-program-service")]
+type Owner = ChannelContextOwner<'static, 'static, 'static>;
+
+/// What every lane shares.
+#[cfg(feature = "nvk-program-service")]
+struct V3Host {
     golden: &'static GoldenContext<'static>,
     info: &'static StaticInfo,
-    channels: *mut HostCopyChannels,
-    dma_tail: Option<Dma<'static>>,
+    channels: alloc::boxed::Box<HostCopyChannels>,
     chip: Chip,
 }
 
-/// Everything opened for one program lane generation. `tree` is the owning
-/// `RmTree` claim; the VAS no longer borrows it, so the same object can be
-/// consumed by `release_program` after verified teardown.
+/// Memory a lane reserves once and reuses for every channel it opens, so a
+/// rebuild never takes more VRAM or DMA.
 #[cfg(feature = "nvk-program-service")]
-struct OpenedLane {
+struct LaneMemory {
+    tables: GrVramReservation,
+    page_tables: GrVramReservation,
+    vram: GrVramReservation,
+    /// MAIN and PATCH; the live channel's owner holds them meanwhile.
+    private: Option<[GrVramReservation; 2]>,
+    dma: *mut [u8],
+    dma_bus: u64,
+    method_bytes: u32,
+}
+
+/// One open channel and everything that must be freed with it.
+#[cfg(feature = "nvk-program-service")]
+struct LiveChannel {
     service: alloc::boxed::Box<super::nvk_v3_fixture::Service<'static>>,
+    /// Borrowed by `service`; freed after it.
+    owner: *mut Owner,
     client: u32,
     channel: u32,
     object: u32,
     vas_attached: bool,
     tree: RmTree,
     reservation: HostChannelReservation,
-    route: GrRoute,
 }
 
-/// Live production NVK v3 runtime initialized inside `release_when_asked` /
-/// `serve_until_release` when `nvk-program-service` is active.
+/// A production lane: its own RM tree, VAS, C56F channel and VRAM pools.
 #[cfg(feature = "nvk-program-service")]
-pub(super) struct LiveNvkV3<'a> {
-    pub service: alloc::boxed::Box<super::nvk_v3_fixture::Service<'a>>,
-    pub clock: GuardClock,
-    client: u32,
-    channel: u32,
-    object: u32,
-    vas_attached: bool,
-    host: V3LaneHost,
+struct Lane {
+    index: usize,
     slot: ProgramSlot,
-    generation: u64,
-    tree: Option<RmTree>,
-    reservation: HostChannelReservation,
-    route: GrRoute,
-    quarantined: bool,
+    clock: GuardClock,
+    memory: LaneMemory,
+    generation: u32,
+    next_context: u32,
+    /// None once a teardown or rebuild failed: the lane then only answers LOST.
+    live: Option<LiveChannel>,
+}
+
+/// The NVK v3 service inside `serve_until_release`.
+#[cfg(feature = "nvk-program-service")]
+pub(super) struct NvkV3Runtime {
+    host: V3Host,
+    lanes: [Option<Lane>; V3_LANES],
+}
+
+/// Stop the channel, free its RM objects in dependency order and take back its
+/// slot and USERD key. Any reply that does not match keeps everything claimed.
+#[cfg(feature = "nvk-program-service")]
+#[inline(never)]
+fn teardown(live: LiveChannel, host: &mut V3Host, session: &mut Session<'_, '_>, bar0: &mut Bar0,
+    clock: &mut GuardClock) -> Result<(u32, [GrVramReservation; 2]), Error> {
+    // Leaked on every early return: the GPU may still reach what it holds.
+    let mut live = core::mem::ManuallyDrop::new(live);
+    let client = live.client;
+    let free = |session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock, object: u32| {
+        match session.free_receipt(bar0, clock, client, object)? {
+            reply if reply == (FreeReply::Object { client, object }) => Ok(reply),
+            _ => Err(Error::Gsp("lane teardown FREE reply did not identify its handle")),
+        }
+    };
+    live.service.set_irq_masked(bar0, true);
+    stop_fresh_gr_channel(session, bar0, clock, client, live.channel)?;
+    wait_child_quiet(session, bar0, clock)?;
+    free(session, bar0, clock, live.object)?;
+    for handle in rm::QUEUE_PEER_HANDLES.iter().rev().copied().filter(|&h| h != 0) {
+        free(session, bar0, clock, handle)?;
+    }
+    free(session, bar0, clock, live.channel)?;
+    wait_child_quiet(session, bar0, clock)?;
+    if live.vas_attached {
+        free(session, bar0, clock, r535_vas::VAS_HANDLE)?;
+    }
+    let root = free(session, bar0, clock, client)?;
+    wait_child_quiet(session, bar0, clock)?;
+    let LiveChannel { mut service, owner, tree, reservation, .. } =
+        core::mem::ManuallyDrop::into_inner(live);
+    tree.release_program(root).map_err(|(_, error)| error)?;
+    host.channels.release_after_teardown(&reservation)?;
+    let next_context = service.retire(session, bar0, clock);
+    drop(service);
+    // SAFETY: from Box::into_raw in `Lane::open`; its only borrower is gone.
+    let owner = unsafe { alloc::boxed::Box::from_raw(owner) };
+    Ok((next_context, owner.into_private()))
 }
 
 #[cfg(feature = "nvk-program-service")]
-fn free_lane_object(session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock,
-    client: u32, handle: u32, what: &str) -> Result<(), Error> {
-    let reply = session.free_receipt(bar0, clock, client, handle)?;
-    if reply != (FreeReply::Object { client, object: handle }) {
-        return Err(Error::Gsp("lane teardown FREE reply did not identify its handle"));
-    }
-    let _ = what;
-    Ok(())
-}
-
-#[cfg(feature = "nvk-program-service")]
-impl<'a> LiveNvkV3<'a> {
-        /// Quiesce MSI, stop the live program channel, free its RM objects and
-    /// tree in dependency order, and return its ProgramSlot claim only after
-    /// every correlated FREE reply matched. On success the lane is left
-    /// quarantined and owns no RmTree: callers may now open a fresh generation.
-    #[inline(never)]
-    pub(super) fn teardown_owned_lane(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0)
-        -> Result<ProgramSlot, Error>
-    {
-        let client = self.client;
-        self.service.set_irq_masked(bar0, true);
-        stop_fresh_gr_channel(session, bar0, &mut self.clock, client, self.channel)?;
-        wait_child_quiet(session, bar0, &mut self.clock)?;
-        free_lane_object(session, bar0, &mut self.clock, client, self.object, "object")?;
-        for handle in rm::QUEUE_PEER_HANDLES.iter().rev().copied().filter(|&h| h != 0) {
-            free_lane_object(session, bar0, &mut self.clock, client, handle, "peer")?;
-        }
-        free_lane_object(session, bar0, &mut self.clock, client, self.channel, "channel")?;
-        wait_child_quiet(session, bar0, &mut self.clock)?;
-        if self.vas_attached {
-            free_lane_object(session, bar0, &mut self.clock, client, r535_vas::VAS_HANDLE, "vas")?;
-        }
-        let root = session.free_receipt(bar0, &mut self.clock, client, client)?;
-        if root != (FreeReply::Object { client, object: client }) {
-            return Err(Error::Gsp("lane teardown root FREE did not identify the RM tree"));
-        }
-        wait_child_quiet(session, bar0, &mut self.clock)?;
-        let tree = self.tree.take().ok_or(Error::Gsp("lane teardown has no RmTree claim"))?;
-        let slot = match tree.release_program(root) {
-            Ok(slot) => slot,
-            Err((tree, error)) => {
-                self.tree = Some(tree);
-                return Err(error);
-            }
-        };
-        let channels = unsafe { &mut *self.host.channels };
-        channels.release_after_teardown(&self.reservation)?;
-        self.vas_attached = false;
-        self.quarantined = true;
-        log!(
-            "{} phase=lane_teardown slot={} generation={} freed=object,peers,channel,vas,root userd_released=1 tree_claim_returned=1",
-            LABEL, slot.index(), self.generation
-        );
-        Ok(slot)
+impl Lane {
+    fn clients(&self) -> Option<usize> {
+        self.live.as_ref().map(|live| live.service.active_client_count())
     }
 
-    /// After `teardown_owned_lane` returned the ProgramSlot and cleared the
-    /// host reservations, open a fresh C56F/VAS/queue generation on that same
-    /// slot. This is intentionally separate from teardown: a failed teardown
-    /// leaves the RmTree claim in place and must not permit a second open.
-    pub(super) fn rebuild_owned_lane(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0,
-        chip: Chip) -> Result<(), Error> {
-        if !self.quarantined || self.tree.is_some() {
-            return Err(Error::Gsp("lane rebuild requires a completed owned teardown"));
-        }
-        let generation = self.generation.checked_add(1).ok_or(Error::Gsp("lane generation exhausted"))?;
-        let opened = open_lane_generation(
-            &mut self.host, session, bar0, &mut self.clock, chip, self.slot, generation,
-        )?;
-        self.service = opened.service;
-        self.client = opened.client;
-        self.channel = opened.channel;
-        self.object = opened.object;
-        self.vas_attached = opened.vas_attached;
-        self.tree = Some(opened.tree);
-        self.reservation = opened.reservation;
-        self.route = opened.route;
-        self.generation = generation;
-        self.quarantined = false;
+    fn close(&mut self, host: &mut V3Host, session: &mut Session<'_, '_>, bar0: &mut Bar0)
+        -> Result<(), Error> {
+        let live = self.live.take().ok_or(Error::Gsp("lane has no channel"))?;
+        let (next_context, private) = teardown(live, host, session, bar0, &mut self.clock)?;
+        self.next_context = next_context;
+        self.memory.private = Some(private);
+        log!("{} phase=lane_teardown slot={} generation={}", LABEL, self.slot.index(), self.generation);
         Ok(())
     }
 
-    /// One quarantined-lane recovery transaction: teardown, verify the same
-    /// ProgramSlot came back, then open its next generation. If any step fails
-    /// the lane remains quarantined; callers must not send it new work.
-    pub(super) fn recover_owned_lane(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0)
-        -> Result<(), Error> {
-        let slot = self.teardown_owned_lane(session, bar0)?;
-        if slot != self.slot {
-            return Err(Error::Gsp("owned lane teardown returned a different ProgramSlot"));
+    /// If GSP-RM reported this lane's channel dead, replace the channel. Its
+    /// clients lose their work and must open again. True if it had died.
+    fn recover(&mut self, host: &mut V3Host, session: &mut Session<'_, '_>, bar0: &mut Bar0) -> bool {
+        let died = |notice| rc_fault::route(&notice) == rc_fault::FaultRoute::Lane(self.slot);
+        let (Some(live), true) = (&self.live, session.first_fault().is_some_and(died)) else {
+            return false;
+        };
+        log!("{} phase=lane_fault slot={} notice={:?}", LABEL, self.slot.index(), session.first_fault());
+        let (client, channel, chid) = (live.client, live.channel, u32::from(self.slot.chid()));
+        let result = (|| {
+            // The order the x17 proved: reset, clear, then the teardown.
+            session.control(bar0, &mut self.clock, client, channel,
+                rc_fault::CTRL_CHANNEL_RESET, &rc_fault::channel_reset_params(1, 0, 0))?;
+            session.control(bar0, &mut self.clock, client, rm::SUBDEVICE,
+                rc_fault::CTRL_FIFO_CLEAR_FAULTED_BIT,
+                &rc_fault::clear_faulted_bit_params(1, chid, rc_fault::FIFO_FAULT_TYPE_ENGINE))?;
+            session.take_fault(self.slot);
+            self.close(host, session, bar0)?;
+            self.open(host, session, bar0)
+        })();
+        if let Err(error) = result {
+            log!("{} phase=lane_dead slot={} error={:?}", LABEL, self.slot.index(), error);
+            core::mem::forget(self.live.take());
         }
-        self.rebuild_owned_lane(session, bar0, self.host.chip)
+        true
     }
 
-    /// Quiesce MSI, stop the live program channel, and free its RM tree before `clean_release`.
+    /// Reserve a lane's memory and open its first channel.
+    fn new(index: usize, host: &mut V3Host, dma: &mut Option<Dma<'static>>,
+        session: &mut Session<'_, '_>, bar0: &mut Bar0, mut clock: GuardClock) -> Result<Self, Error> {
+        use sex_gpu_nv::program_vram::CHUNK;
+        let slot = ProgramSlot::new(1 + index as u8).ok_or(Error::Gsp("no program slot for this lane"))?;
+        let golden = host.golden;
+        let method_bytes = session.copy_fault_method_buffer_size(bar0, &mut clock, host.info)?;
+        let tail = dma.take().ok_or(Error::Gsp("no DMA left for this lane"))?;
+        let (need, have) = (ChildDma::bytes(method_bytes)?, tail.len());
+        let (block, rest) = tail.cpu.split_at_mut_checked(need).ok_or(Error::BufferTooSmall { need, have })?;
+        *dma = Some(Dma::new(rest, tail.bus + need as u64));
+        let mut lane = Self {
+            index,
+            slot,
+            clock,
+            memory: LaneMemory {
+                tables: golden.reserve_child_buffer(IMAGE_BYTES as u64, PAGE as u64)?,
+                private: Some(Owner::reserve_private(golden, golden.plan().requirements)?),
+                page_tables: golden.reserve_child_buffer(128 * CHUNK, CHUNK)?,
+                vram: golden.reserve_child_buffer(LANE_VRAM_CHUNKS[(index > 0) as usize] * CHUNK, CHUNK)
+                    .or_else(|_| golden.reserve_child_buffer(4096 * CHUNK, CHUNK))?,
+                dma: block,
+                dma_bus: tail.bus,
+                method_bytes,
+            },
+            generation: 0,
+            next_context: 1,
+            live: None,
+        };
+        lane.open(host, session, bar0)?;
+        Ok(lane)
+    }
+
+    /// Open a fresh channel, VAS and service on this lane's slot and memory. A
+    /// failure keeps the memory out of use: the GPU may still reach it.
     #[inline(never)]
-    pub(super) fn close_for_release(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0) {
-        match self.teardown_owned_lane(session, bar0) {
-            Ok(slot) => log!("{} phase=release_teardown slot={} returned=1", LABEL, slot.index()),
-            Err(error) => log!("{} phase=release_teardown error={:?} claim=retained", LABEL, error),
+    fn open(&mut self, host: &mut V3Host, session: &mut Session<'_, '_>, bar0: &mut Bar0)
+        -> Result<(), Error> {
+        use alloc::boxed::Box;
+        use sex_gpu_nv::{program_vram::ProgramVram, vas_map::PageTablePool};
+        use sex_pdx::{device, nvidia_gpu as n};
+        let (golden_ref, info_static, chip, slot_b) = (host.golden, host.info, host.chip, self.slot);
+        check_events(session, bar0, &mut self.clock)?;
+        let mut tree_b = RmTree::claim_program(slot_b)?;
+        tree_b.open(session, bar0, &mut self.clock)?;
+        let chid = slot_b.chid();
+        let (route, reservation) =
+            reserve_route_for(session, bar0, &mut self.clock, chip, info_static, &mut host.channels, chid)?;
+        let geometry = route.ga104_geometry(bar0, chip)?;
+        let chram = geometry.channel_ram + u32::from(chid) * 4;
+        // SAFETY: the lane owns this block, and no channel borrows it: the last one's
+        // owner was dropped after its teardown, and a failed teardown never gets here.
+        let block = Dma::new(unsafe { &mut *self.memory.dma }, self.memory.dma_bus);
+        let (dma, _) = ChildDma::reserve(block, self.memory.method_bytes)?;
+        let commands = command_spans(&dma.command)?;
+
+        let mut owner_ctx = Box::new(ChannelContextOwner::with_private(
+            golden_ref,
+            golden_ref.plan().requirements,
+            CONTEXT_VA,
+            self.memory.private.take().ok_or(Error::Gsp("lane context VRAM is not free"))?,
+        )?);
+        let scratch = unsafe { &mut *core::ptr::addr_of_mut!(ZERO_PAGE) };
+        unsafe { owner_ctx.stage_private_memory(bar0, scratch)? };
+
+        let extent = self.memory.tables.extent();
+        let context = &owner_ctx.plan().spans;
+        let spans: [_; 16] = core::array::from_fn(|index| {
+            if index < commands.len() {
+                commands[index].clone()
+            } else {
+                context[index - commands.len()].clone()
+            }
+        });
+        let image_b =
+            gr_vm::stage_r535_local_image(dma.tables.cpu, extent.addr..extent.end(), &spans)?;
+        stage_pages(bar0, &image_b)?;
+        let mut vas_b = Box::new(R535Vas::from_local_image(&tree_b, &self.memory.tables, &image_b)?);
+        unsafe {
+            vas_b.stage_with_pre_control(session, bar0, &mut self.clock, |bar0| {
+                image_b.verify_before_control(|address, page| read(bar0, &image_b, address, page))
+            })?;
         }
+        image_b.capture_after_control(|address, page| read(bar0, &image_b, address, page))?;
+        check_events(session, bar0, &mut self.clock)?;
+        unsafe { owner_ctx.accept_fresh_vas(&tree_b, &vas_b, dma.command, dma.channel, &commands)? };
+        if bar0.read(chram) != 0 {
+            return Err(Error::Gsp("program GR CHRAM slot occupied"));
+        }
+        let mut reply = None;
+        unsafe {
+            owner_ctx.allocate_channel_fresh(session, bar0, &mut self.clock, &reservation, &route, &mut reply)?;
+        }
+        log_allocation_reply(LABEL, reply);
+        wait_child_quiet(session, bar0, &mut self.clock)?;
+        let bound = unsafe { owner_ctx.bind_channel_fresh(session, bar0, &mut self.clock)? };
+        wait_child_quiet(session, bar0, &mut self.clock)?;
+        let scheduled = unsafe { session.schedule_gr_channel(bar0, &mut self.clock, bound)? };
+        wait_child_quiet(session, bar0, &mut self.clock)?;
+        unsafe { owner_ctx.promote(session, bar0, &mut self.clock, rm_tree::FRESH_SUBDEVICE, scheduled)? };
+        wait_child_quiet(session, bar0, &mut self.clock)?;
+        let promoted = owner_ctx
+            .promoted_identity()
+            .ok_or(Error::Gsp("program promotion missing"))?;
+        let (_classes, _graphics) =
+            unsafe { session.alloc_queue_objects_with_3d(bar0, &mut self.clock, scheduled, promoted)? };
+        let object = unsafe {
+            session.alloc_compute_object(bar0, &mut self.clock, scheduled, promoted, COMPUTE_OBJECT)?
+        };
+        wait_child_quiet(session, bar0, &mut self.clock)?;
+
+        let (get, put) = owner_ctx.observe_fresh_compute_userd(&reservation, &route, object)?;
+        let before = bar0.read(chram);
+        if route.runlist >= 128
+            || (get, put) != (0, 0)
+            || !sex_gpu_nv::fifo::gr_channel_ready(before)?
+        {
+            return Err(Error::Gsp("program channel not idle and empty"));
+        }
+        let candidate = (route.runlist << 16) | u32::from(chid);
+        let mut trace = rm::WorkSubmitTokenTrace::new(object.client(), object.channel());
+        let token = session.channel_work_submit_token_observed(bar0, &mut self.clock, &mut trace)?;
+        if token != 0 && token != candidate {
+            return Err(Error::Gsp("RM token differs from runlist/CHID"));
+        }
+        wait_child_quiet(session, bar0, &mut self.clock)?;
+
+        let pt_ext = self.memory.page_tables.extent();
+        let pt_pool = PageTablePool::boxed(pt_ext.addr..pt_ext.end(), slot_b)?;
+        let vram = self.memory.vram.extent();
+        let prog_vram = ProgramVram::boxed(vram.addr..vram.end())?;
+
+        // The GPU has one Graphics non-stall MSI vector, and lane 0 owns it. Other
+        // lanes poll on the timer.
+        let nonstall_irq = (|| -> Option<super::nvk_v3_fixture::NonstallIrq> {
+            let lease = device::at_slot(n::SLOT)?;
+            if self.index != 0 || lease.vectors == 0 {
+                return None;
+            }
+            let table = session.interrupt_table(bar0, &mut self.clock, info_static).ok()?;
+            let route = table.graphics_nonstall().ok()?;
+            let _stale = route.prepare(bar0).ok()?;
+            let _ = device::irq_take();
+            route.arm(bar0);
+            if device::irq_unmask(n::SLOT, 0).is_err() {
+                route.quiesce(bar0);
+                return None;
+            }
+            Some(super::nvk_v3_fixture::NonstallIrq {
+                route,
+                bits: lease.bits(),
+            })
+        })();
+
+        let owner = Box::into_raw(owner_ctx);
+        let channel = unsafe {
+            (*owner).into_v3_channel(bar0, chip, &vas_b, &reservation, &route, object, token)?
+        };
+        let tables = super::nvk_v3_fixture::Tables {
+            local: image_b.local_extent(),
+            root: image_b.levels()[0].physical,
+        };
+        let epoch = sex_pdx::crash_log::self_epoch().unwrap_or(1);
+        let mut service = super::nvk_v3_fixture::Service::boxed(
+            channel,
+            epoch,
+            tables,
+            PROGRAM_ENGINES,
+            Some(pt_pool),
+            nonstall_irq,
+        );
+        service.set_lane(self.index);
+        service.set_next_context(self.next_context);
+        service.attach_vram_pool(prog_vram, slot_b);
+        self.generation += 1;
+
+        log!(
+            "{} phase=service_ready lane={} slot={} chid={} generation={} epoch={} engines={:#x} pt_vram={:#x}+{:#x} msi={}",
+            LABEL,
+            self.index,
+            slot_b.index(),
+            chid,
+            self.generation,
+            epoch,
+            PROGRAM_ENGINES,
+            pt_ext.addr,
+            pt_ext.size,
+            nonstall_irq.is_some() as u8
+        );
+
+        let client = object.client();
+        self.live = Some(LiveChannel {
+            service,
+            owner,
+            client,
+            channel: object.channel(),
+            object: object.object(),
+            vas_attached: vas_b.attached_identity() == Some((client, r535_vas::VAS_HANDLE)),
+            tree: tree_b,
+            reservation,
+        });
+        Ok(())
     }
 }
 
-/// Moonshot #5 experiment B (lab only): after the observed Xid 13 robust-channel
-/// notice on the program-slot-1 NVK channel, send the cheapest per-channel RM
-/// controls and retry the same v3 WaitPoint once.
-///
-/// Everything here is a measurement, not a recovery claim: the sequence only
-/// runs when `rc_fault::route` names exactly ProgramSlot 1 for a `WaitPoint`
-/// that returned `v3::LOST` while `first_fault` was set. Every outcome is
-/// logged under `[nvidia.nvk.fault.retry]` with the exact RM reason:
-///   phase=notice         route accepted (slot/chid/exception/scope)
-///   phase=reset_channel  cmd=0xc36f0102, ok+reply or err+reason
-///   phase=clear_faulted  cmd=0x20801113, ok+reply or err+reason
-///   phase=retried        reply value after consuming the notice
-/// Any failed step leaves `first_fault` set and returns LOST (the old path).
-/// A successful reset is NOT proof that the channel is usable: the retried
-/// WaitPoint's value (WAIT_DONE=0, WAIT_AGAIN=1, LOST=0xfffffffffffffffb) is the
-/// observation the x17 run is looking for.
-#[cfg(all(feature = "lab-nvk-fault-reset", feature = "nvk-program-service"))]
-impl LiveNvkV3<'_> {
-    pub(super) fn handle_with_lab_fault_reset(
-        &mut self,
-        session: &mut Session<'_, '_>,
-        bar0: &mut Bar0,
-        m: sex_pdx::PdxMessage,
-    ) -> u64 {
-        use sex_gpu_nv::rc_fault::{self, FaultRoute};
-        use sex_pdx::nvidia_gpu::v3;
+#[cfg(feature = "nvk-program-service")]
+impl NvkV3Runtime {
+    pub(super) fn active_client_count(&self) -> usize {
+        self.lanes.iter().flatten().filter_map(Lane::clients).sum()
+    }
 
-        if self.quarantined {
-            return v3::LOST;
+    pub(super) fn set_irq_masked(&mut self, bar0: &mut Bar0, masked: bool) {
+        for live in self.lanes.iter_mut().flatten().filter_map(|lane| lane.live.as_mut()) {
+            live.service.set_irq_masked(bar0, masked);
         }
-        let first = self.service.handle(session, bar0, &mut self.clock, m);
-        if first != v3::LOST {
-            return first;
-        }
-        let Some(notice) = session.first_fault() else {
-            log!("[nvidia.nvk.fault.retry] phase=skip reason=lost_without_notice value={:#x}", first);
-            return first;
-        };
-        let slot = match rc_fault::route(&notice) {
-            FaultRoute::Lane(slot) => slot,
-            FaultRoute::Global => {
-                log!("[nvidia.nvk.fault.retry] phase=skip reason=not_lane_scoped notice={:?}", notice);
-                return first;
-            }
-        };
-        if Some(slot) != ProgramSlot::new(1) {
-            log!("[nvidia.nvk.fault.retry] phase=skip reason=foreign_lane slot={} notice={:?}",
-                slot.index(), notice);
-            return first;
-        }
-        let call = v3::Call::decode(v3::Wire { opcode: m.type_id, args: [m.arg0, m.arg1, m.arg2] });
-        if !matches!(call, Ok(v3::Call::WaitPoint { .. })) {
-            log!("[nvidia.nvk.fault.retry] phase=skip reason=not_waitpoint slot={} notice={:?}",
-                slot.index(), notice);
-            return first;
-        }
-        if !rc_fault::lab_retry_eligible(&notice, slot, true) {
-            log!("[nvidia.nvk.fault.retry] phase=skip reason=not_retry_eligible slot={} notice={:?}",
-                slot.index(), notice);
-            return first;
-        }
-        log!("[nvidia.nvk.fault.retry] phase=notice slot={} client={:#x} channel={:#x} notice={:?}",
-            slot.index(), self.client, self.channel, notice);
+    }
 
-        let reset = session.control(
-            bar0,
-            &mut self.clock,
-            self.client,
-            self.channel,
-            rc_fault::CTRL_CHANNEL_RESET,
-            &rc_fault::channel_reset_params(1, 0, 0),
-        );
-        match reset {
-            Ok(reply) => log!(
-                "[nvidia.nvk.fault.retry] phase=reset_channel cmd={:#x} outcome=ok reply={:02x?}",
-                rc_fault::CTRL_CHANNEL_RESET, reply),
-            Err(error) => {
-                log!(
-                    "[nvidia.nvk.fault.retry] phase=reset_channel cmd={:#x} outcome=err reason={:?}",
-                    rc_fault::CTRL_CHANNEL_RESET, error);
-                return first;
-            }
-        }
+    /// Run `call` on the lane that serves `caller`, seeing only that lane's
+    /// faults, then replace the lane's channel if it died. None if no lane
+    /// could answer or the answer died with the channel.
+    fn on_lane<T>(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, caller: u32,
+        call: impl FnOnce(&mut super::nvk_v3_fixture::Service<'static>, &mut Session<'_, '_>,
+            &mut Bar0, &mut GuardClock) -> T) -> Option<T> {
+        let own = self.lanes.iter().position(|lane| lane.as_ref().and_then(|lane| lane.live.as_ref())
+            .is_some_and(|live| live.service.client_idx(caller).is_some()));
+        let clients = self.lanes.each_ref().map(|lane| lane.as_ref().and_then(Lane::clients));
+        let lane = self.lanes[pick_lane(&clients, own)?].as_mut()?;
+        let service = &mut lane.live.as_mut()?.service;
+        session.lane = Some(lane.slot);
+        let value = call(service, session, bar0, &mut lane.clock);
+        let died = lane.recover(&mut self.host, session, bar0);
+        session.lane = None;
+        (!died).then_some(value)
+    }
 
-        let clear = session.control(
-            bar0,
-            &mut self.clock,
-            self.client,
-            rm::SUBDEVICE,
-            rc_fault::CTRL_FIFO_CLEAR_FAULTED_BIT,
-            &rc_fault::clear_faulted_bit_params(1, u32::from(slot.chid()), rc_fault::FIFO_FAULT_TYPE_ENGINE),
-        );
-        match clear {
-            Ok(reply) => log!(
-                "[nvidia.nvk.fault.retry] phase=clear_faulted cmd={:#x} vchid={} outcome=ok reply={:02x?}",
-                rc_fault::CTRL_FIFO_CLEAR_FAULTED_BIT, slot.chid(), reply),
-            Err(error) => {
-                log!(
-                    "[nvidia.nvk.fault.retry] phase=clear_faulted cmd={:#x} vchid={} outcome=err reason={:?}",
-                    rc_fault::CTRL_FIFO_CLEAR_FAULTED_BIT, slot.chid(), error);
-                return first;
-            }
-        }
+    pub(super) fn handle(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0,
+        m: sex_pdx::PdxMessage) -> u64 {
+        self.on_lane(session, bar0, m.caller_pd, |service, session, bar0, clock|
+            service.handle(session, bar0, clock, m)).unwrap_or(sex_pdx::nvidia_gpu::v3::LOST)
+    }
 
-        let taken = session.take_first_fault();
-        log!("[nvidia.nvk.fault.retry] phase=retry took_fault={} retry=waitpoint_again",
-            taken.is_some() as u8);
-        let retried = self.service.handle(session, bar0, &mut self.clock, m);
-        log!(
-            "[nvidia.nvk.fault.retry] phase=retried value={:#x} done={} again={} lost={}",
-            retried,
-            retried == v3::WAIT_DONE as u64,
-            retried == v3::WAIT_AGAIN as u64,
-            retried == v3::LOST as u64);
-        if retried != v3::WAIT_DONE {
-            self.quarantined = true;
-            log!(
-                "[nvidia.nvk.fault.retry] phase=closed reason=retry_not_done value={:#x} lane_dead=1",
-                retried);
-            match self.recover_owned_lane(session, bar0) {
-                Ok(()) => log!(
-                    "[nvidia.nvk.fault.retry] phase=rebuilt slot={} generation={} service=ready",
-                    self.slot.index(), self.generation),
-                Err(error) => log!(
-                    "[nvidia.nvk.fault.retry] phase=rebuild_error error={:?} lane_dead=1", error),
-            }
-            // The request that discovered the fault belongs to the old
-            // generation: fail it (do not send it into the new service).
-            return v3::LOST;
+    pub(super) fn owner_exit(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0,
+        target: u32, task: u32) {
+        self.on_lane(session, bar0, target, |service, session, bar0, clock|
+            service.owner_exit(session, bar0, clock, target, task));
+    }
+
+    /// Free every lane before `clean_release`.
+    #[inline(never)]
+    pub(super) fn close_for_release(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0) {
+        for lane in self.lanes.iter_mut().flatten() {
+            let result = lane.close(&mut self.host, session, bar0);
+            log!("{} phase=release_teardown slot={} result={:?}", LABEL, lane.slot.index(), result);
         }
-        retried
     }
 }
 
@@ -1076,22 +1193,14 @@ pub(super) fn try_open_v3_service(
     bars: sex_pdx::nvidia_gpu::Bars,
     framebuffer_disjoint: Option<bool>,
     runtime_dma: Dma<'static>,
-) -> Result<alloc::boxed::Box<LiveNvkV3<'static>>, Error> {
+) -> Result<alloc::boxed::Box<NvkV3Runtime>, Error> {
     use alloc::boxed::Box;
-    use sex_gpu_nv::{
-        display_vram::DisplayVram,
-        gr_golden::GoldenContext,
-        program_vram::{ProgramVram, CHUNK},
-        vas_map::PageTablePool,
-    };
-    use sex_pdx::{device, nvidia_gpu as n};
+    use sex_gpu_nv::display_vram::DisplayVram;
 
     let baseline = vtd_guard::establish_baseline(session, bar0, LABEL)?;
     if baseline.drained != 0 || baseline.page_zero_reads != 0 || baseline.unit_overflows != Some(0) {
         return Err(Error::Gsp("nvk v3 requires zero VT-d faults"));
     }
-    let mut clock = GuardClock(baseline, LABEL);
-
     let owner: &'static mut DisplayVram = Box::leak(Box::new(DisplayVram::default()));
     let info_static: &'static StaticInfo = Box::leak(Box::new(info));
     let prep = super::graphics_fresh_vas::prepare(
@@ -1121,7 +1230,7 @@ pub(super) fn try_open_v3_service(
         })?;
     }
     image_g.capture_after_control(|address, page| read(bar0, &image_g, address, page))?;
-    let channels: &'static mut HostCopyChannels = Box::leak(Box::new(unsafe { HostCopyChannels::new() }));
+    let mut channels = Box::new(unsafe { HostCopyChannels::new() });
     let golden_res = Box::leak(Box::new(channels.reserve_gr(bar0, chip, &prep.route, 0)?));
     let g_ch = super::graphics_fresh_vas::allocate_fresh(
         &mut golden,
@@ -1143,220 +1252,15 @@ pub(super) fn try_open_v3_service(
     let _ = Box::leak(vas_g);
     let _ = Box::leak(image_g);
 
-    let slot_b = ProgramSlot::new(1).ok_or(Error::Gsp("program slot 1 missing"))?;
-    let golden_ref: &'static GoldenContext<'static> = Box::leak(golden);
-    let mut host = V3LaneHost {
-        golden: golden_ref,
-        info: info_static,
-        channels: channels as *mut HostCopyChannels,
-        dma_tail: Some(runtime_dma),
-        chip,
-    };
-    let lane = open_lane_generation(&mut host, session, bar0, &mut clock, chip, slot_b, 1)?;
-    Ok(Box::new(LiveNvkV3 {
-        service: lane.service,
-        clock,
-        client: lane.client,
-        channel: lane.channel,
-        object: lane.object,
-        vas_attached: lane.vas_attached,
-        host,
-        slot: slot_b,
-        generation: 1,
-        tree: Some(lane.tree),
-        reservation: lane.reservation,
-        route: lane.route,
-        quarantined: false,
-    }))
-}
-
-#[cfg(feature = "nvk-program-service")]
-fn open_lane_generation(
-    host: &mut V3LaneHost,
-    session: &mut Session<'_, '_>,
-    bar0: &mut Bar0,
-    clock: &mut GuardClock,
-    chip: Chip,
-    slot_b: ProgramSlot,
-    generation: u64,
-) -> Result<OpenedLane, Error> {
-    use alloc::boxed::Box;
-    use sex_gpu_nv::{
-        program_vram::{ProgramVram, CHUNK},
-        vas_map::PageTablePool,
-    };
-    use sex_pdx::{device, nvidia_gpu as n};
-    let golden_ref: &'static GoldenContext<'static> = host.golden;
-    let info_static: &'static StaticInfo = host.info;
-    let channels: &'static mut HostCopyChannels = unsafe { &mut *host.channels };
-    let runtime_dma = host
-        .dma_tail
-        .take()
-        .ok_or(Error::Gsp("v3 lane has no DMA tail for the next generation"))?;
-    check_events(session, bar0, clock)?;
-    let mut tree_b = RmTree::claim_program(slot_b)?;
-    tree_b.open(session, bar0, clock)?;
-    let tables_b_ref: &'static GrVramReservation = Box::leak(Box::new(
-        golden_ref.reserve_child_buffer(IMAGE_BYTES as u64, PAGE as u64)?,
-    ));
-    let chid = slot_b.chid();
-    let (route, reservation) =
-        reserve_route_for(session, bar0, clock, chip, info_static, channels, chid)?;
-    let geometry = route.ga104_geometry(bar0, chip)?;
-    let chram = geometry.channel_ram + u32::from(chid) * 4;
-    let method_bytes = session.copy_fault_method_buffer_size(bar0, clock, info_static)?;
-    let (dma, rest) = ChildDma::reserve(runtime_dma, method_bytes)?;
-    let commands = command_spans(&dma.command)?;
-
-    let mut owner_ctx = Box::new(ChannelContextOwner::reserve(
-        golden_ref,
-        golden_ref.plan().requirements,
-        CONTEXT_VA,
-    )?);
-    let scratch = unsafe { &mut *core::ptr::addr_of_mut!(ZERO_PAGE) };
-    unsafe { owner_ctx.stage_private_memory(bar0, scratch)? };
-
-    let extent = tables_b_ref.extent();
-    let context = &owner_ctx.plan().spans;
-    let spans: [_; 16] = core::array::from_fn(|index| {
-        if index < commands.len() {
-            commands[index].clone()
-        } else {
-            context[index - commands.len()].clone()
+    let mut host = V3Host { golden: Box::leak(golden), info: info_static, channels, chip };
+    let mut dma = Some(runtime_dma);
+    let mut lanes = [const { None }; V3_LANES];
+    for (index, lane) in lanes.iter_mut().enumerate() {
+        match Lane::new(index, &mut host, &mut dma, session, bar0, GuardClock(baseline, LABEL)) {
+            Ok(opened) => *lane = Some(opened),
+            Err(error) if index == 0 => return Err(error),
+            Err(error) => log!("{} phase=lane_unavailable lane={} error={:?}", LABEL, index, error),
         }
-    });
-    let image_b =
-        gr_vm::stage_r535_local_image(dma.tables.cpu, extent.addr..extent.end(), &spans)?;
-    stage_pages(bar0, &image_b)?;
-    let mut vas_b = Box::new(R535Vas::from_local_image(&tree_b, tables_b_ref, &image_b)?);
-    unsafe {
-        vas_b.stage_with_pre_control(session, bar0, clock, |bar0| {
-            image_b.verify_before_control(|address, page| read(bar0, &image_b, address, page))
-        })?;
     }
-    image_b.capture_after_control(|address, page| read(bar0, &image_b, address, page))?;
-    check_events(session, bar0, clock)?;
-    let vas_b_ref: &'static mut R535Vas<'static> = Box::leak(vas_b);
-
-    unsafe { owner_ctx.accept_fresh_vas(&tree_b, vas_b_ref, dma.command, dma.channel, &commands)? };
-    if bar0.read(chram) != 0 {
-        return Err(Error::Gsp("program GR CHRAM slot occupied"));
-    }
-    let mut reply = None;
-    unsafe {
-        owner_ctx.allocate_channel_fresh(session, bar0, clock, &reservation, &route, &mut reply)?;
-    }
-    log_allocation_reply(LABEL, reply);
-    wait_child_quiet(session, bar0, clock)?;
-    let bound = unsafe { owner_ctx.bind_channel_fresh(session, bar0, clock)? };
-    wait_child_quiet(session, bar0, clock)?;
-    let scheduled = unsafe { session.schedule_gr_channel(bar0, clock, bound)? };
-    wait_child_quiet(session, bar0, clock)?;
-    unsafe { owner_ctx.promote(session, bar0, clock, rm_tree::FRESH_SUBDEVICE, scheduled)? };
-    wait_child_quiet(session, bar0, clock)?;
-    let promoted = owner_ctx
-        .promoted_identity()
-        .ok_or(Error::Gsp("program promotion missing"))?;
-    let (_classes, _graphics) =
-        unsafe { session.alloc_queue_objects_with_3d(bar0, clock, scheduled, promoted)? };
-    let object = unsafe {
-        session.alloc_compute_object(bar0, clock, scheduled, promoted, COMPUTE_OBJECT)?
-    };
-    wait_child_quiet(session, bar0, clock)?;
-
-    let (get, put) = owner_ctx.observe_fresh_compute_userd(&reservation, &route, object)?;
-    let before = bar0.read(chram);
-    if route.runlist >= 128
-        || (get, put) != (0, 0)
-        || !sex_gpu_nv::fifo::gr_channel_ready(before)?
-    {
-        return Err(Error::Gsp("program channel not idle and empty"));
-    }
-    let candidate = (route.runlist << 16) | u32::from(chid);
-    let mut trace = rm::WorkSubmitTokenTrace::new(object.client(), object.channel());
-    let token = session.channel_work_submit_token_observed(bar0, clock, &mut trace)?;
-    if token != 0 && token != candidate {
-        return Err(Error::Gsp("RM token differs from runlist/CHID"));
-    }
-    wait_child_quiet(session, bar0, clock)?;
-
-    let pt_pool_res = Box::leak(Box::new(golden_ref.reserve_child_buffer(128 * CHUNK, CHUNK)?));
-    let pt_ext = pt_pool_res.extent();
-    let pt_pool = PageTablePool::boxed(pt_ext.addr..pt_ext.end(), slot_b)?;
-
-    let prog_vram_res = match golden_ref.reserve_child_buffer(32768 * CHUNK, CHUNK) {
-        Ok(r) => Box::leak(Box::new(r)),
-        Err(_) => Box::leak(Box::new(golden_ref.reserve_child_buffer(4096 * CHUNK, CHUNK)?)),
-    };
-    let prog_vram_ext = prog_vram_res.extent();
-    let prog_vram = ProgramVram::boxed(prog_vram_ext.addr..prog_vram_ext.end())?;
-
-    let nonstall_irq = (|| -> Option<super::nvk_v3_fixture::NonstallIrq> {
-        let lease = device::at_slot(n::SLOT)?;
-        if lease.vectors == 0 {
-            return None;
-        }
-        let table = session.interrupt_table(bar0, clock, info_static).ok()?;
-        let route = table.graphics_nonstall().ok()?;
-        let _stale = route.prepare(bar0).ok()?;
-        let _ = device::irq_take();
-        route.arm(bar0);
-        if device::irq_unmask(n::SLOT, 0).is_err() {
-            route.quiesce(bar0);
-            return None;
-        }
-        Some(super::nvk_v3_fixture::NonstallIrq {
-            route,
-            bits: lease.bits(),
-        })
-    })();
-
-    let owner_ctx_ref = Box::leak(owner_ctx);
-    let channel = unsafe {
-        owner_ctx_ref.into_v3_channel(bar0, chip, vas_b_ref, &reservation, &route, object, token)?
-    };
-    let tables = super::nvk_v3_fixture::Tables {
-        local: image_b.local_extent(),
-        root: image_b.levels()[0].physical,
-    };
-    let epoch = sex_pdx::crash_log::self_epoch().unwrap_or(1);
-    let mut service = super::nvk_v3_fixture::Service::boxed(
-        channel,
-        epoch,
-        tables,
-        PROGRAM_ENGINES,
-        Some(pt_pool),
-        nonstall_irq,
-    );
-    service.attach_vram_pool(prog_vram, slot_b);
-    let _ = Box::leak(Box::new(image_b));
-
-    log!(
-        "{} phase=service_ready slot={} chid={} generation={} epoch={} engines={:#x} pt_vram={:#x}+{:#x} msi={}",
-        LABEL,
-        slot_b.index(),
-        chid,
-        generation,
-        epoch,
-        PROGRAM_ENGINES,
-        pt_ext.addr,
-        pt_ext.size,
-        nonstall_irq.is_some() as u8
-    );
-
-    let client = object.client();
-    let ch = object.channel();
-    let obj = object.object();
-    let vas_attached = vas_b_ref.attached_identity() == Some((client, r535_vas::VAS_HANDLE));
-    host.dma_tail = Some(rest);
-    Ok(OpenedLane {
-        service,
-        client,
-        channel: ch,
-        object: obj,
-        vas_attached,
-        tree: tree_b,
-        reservation,
-        route,
-    })
+    Ok(Box::new(NvkV3Runtime { host, lanes }))
 }
