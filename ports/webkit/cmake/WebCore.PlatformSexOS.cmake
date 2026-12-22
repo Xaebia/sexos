@@ -27,7 +27,7 @@ list(APPEND WebCore_SOURCES
     platform/sexos/network/ResourceHandleSexOS.cpp
 
     platform/unix/LoggingUnix.cpp
-    # platform/unix/SharedMemoryUnix.cpp joins when sex-libc has shm_open (asked of lane L05).
+    platform/unix/SharedMemoryUnix.cpp
 )
 
 list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS
