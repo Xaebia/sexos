@@ -46,6 +46,19 @@ SEXOS_VK_PUBLIC VKAPI_ATTR ${e.return_type} VKAPI_CALL
 vk${e.name}(${e.decl_params()})
 {
   % if table == 'GetInstanceProcAddr':
+    /* What a loader answers itself: drivers leave the layer query (and on
+     * some versions the instance version) to the loader, and ash/wgpu fail
+     * to start when vkGetInstanceProcAddr(NULL, ...) gives NULL for them. */
+    if (pName != NULL) {
+        if (strcmp(pName, "vkGetInstanceProcAddr") == 0)
+            return (PFN_vkVoidFunction)vkGetInstanceProcAddr;
+        if (strcmp(pName, "vkEnumerateInstanceLayerProperties") == 0)
+            return (PFN_vkVoidFunction)vkEnumerateInstanceLayerProperties;
+        if (strcmp(pName, "vkEnumerateInstanceVersion") == 0)
+            return (PFN_vkVoidFunction)vkEnumerateInstanceVersion;
+        if (strcmp(pName, "vkEnumerateDeviceLayerProperties") == 0)
+            return (PFN_vkVoidFunction)vkEnumerateDeviceLayerProperties;
+    }
     /* Mesa answers with entries that dispatch on the handle they are given. */
     return vk_icdGetInstanceProcAddr(${e.call_params()});
   % elif table == 'EnumerateInstanceLayerProperties':
@@ -57,6 +70,13 @@ vk${e.name}(${e.decl_params()})
     static PFN_vk${table} entry;
     if (entry == NULL)
         entry = (PFN_vk${table})vk_icdGetInstanceProcAddr(VK_NULL_HANDLE, "vk${table}");
+    % if table == 'EnumerateInstanceVersion':
+    if (entry == NULL) {
+        /* No loader to ask: the instance version this Vulkan API offers. */
+        *pApiVersion = VK_HEADER_VERSION_COMPLETE;
+        return VK_SUCCESS;
+    }
+    % endif
     % if e.return_type == 'VkResult':
     if (entry == NULL)
         return VK_ERROR_INCOMPATIBLE_DRIVER;

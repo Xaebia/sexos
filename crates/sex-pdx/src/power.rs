@@ -34,6 +34,10 @@ pub const READY: u64 = 4;
 pub const SENSORS: u64 = 5;
 /// `CONTROL`: arg = `control_word(CTL_*, value)`. `REQUEST` right.
 pub const CONTROL: u64 = 6;
+/// `TRIAL_WATCH`, Files (`FLUSH` right): arg = seconds until the kernel restarts the machine
+/// unless armed again or cleared with 0. Files arms it when an updated system starts its
+/// trial, so a start that hangs (no healthy mark) falls back to the previous system by itself.
+pub const TRIAL_WATCH: u64 = 7;
 /// Firmware window, `FIRMWARE` right only. rdx = arg, r10/r8 = arg2/arg3.
 /// `FW_TABLE`: arg = table index (0 FADT, 1 DSDT, 2.. SSDTs), arg2 = byte offset.
 /// Reply: [OK, length | signature << 32, 24 bytes of the table from offset].
@@ -386,6 +390,8 @@ pub fn control(command: u64, value: u8) -> Result<(), u64> {
 pub fn request(op: u64) -> Result<(), u64> {
     match call(op, 0)[0] { OK => Ok(()), e => Err(e) }
 }
+/// Files: restart in `seconds` unless called again (0 clears it), see [`TRIAL_WATCH`].
+pub fn trial_watch(seconds: u64) -> u64 { call(TRIAL_WATCH, seconds)[0] }
 /// Files: everything is on the disk (`flushed`), or it could not be (the kernel goes ahead).
 pub fn ready(flushed: bool) -> u64 { call(READY, flushed as u64)[0] }
 
