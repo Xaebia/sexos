@@ -15,7 +15,7 @@ new WebKit port named `SexOS`, and gives it the pieces of a platform it asks for
   and Fontconfig. WebKit gets no compositor of its own and no OpenGL.
 - The window, input, network, storage, hashing and media come from the host, through a
   small C interface (`ports/webkit/host`, to be written with the Kaleidoscope side).
-  No curl, no OpenSSL.
+  No curl. OpenSSL's libcrypto only for Web Crypto and hashes; TLS is the host's.
 - Run loop, threads and files are WTF's generic and POSIX ones on sex-libc.
 
 ## Files
@@ -29,7 +29,8 @@ new WebKit port named `SexOS`, and gives it the pieces of a platform it asks for
 ## Libraries from the sysroot
 
 zlib, libpng, libjpeg-turbo, libwebp, FreeType, HarfBuzz (with ICU), Fontconfig (and
-expat), libxml2, SQLite, pixman, cairo, and ICU. They are sysroot packages
+expat), libxml2, SQLite, pixman, cairo, OpenSSL's libcrypto, and ICU
+(`SEXOS_SYSROOT_PACKAGES="icu webcore"`). They are sysroot packages
 (`scripts/sysroot_packages`), owned by the toolchain lane. Configuring stops with one
 `[webcore.packages] missing from the sysroot:` line that names all that are absent.
 

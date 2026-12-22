@@ -12,19 +12,18 @@ with every code page going through OPEN and SEAL (CI job 157872691281, commit ba
 
 - `cmake/OptionsSexOS.cmake` and one `PlatformSexOS.cmake` per library: WTF,
   JavaScriptCore, PAL and WebCore as static libraries. No GLib, no WebKit2 process layer,
-  no curl or OpenSSL, no OpenGL. Drawing by cairo into memory, text by FreeType, HarfBuzz
+  no curl, no OpenGL. Drawing by cairo into memory, text by FreeType, HarfBuzz
   and Fontconfig, generic run loop, POSIX files and threads.
 - `sexos_port.py` puts those files into a WebKit checkout and makes three edits to
   WebKit's own files (port name, `PLATFORM(SEXOS)`, no OpenGL link).
 - `build_webcore.sh` and the workflow "WebCore for SexOS". With all packages replaced by
   empty stand-ins (look-ahead mode) the port configures: 6,489 build steps to `libWebCore.a`.
 
-## Waits on
-- Sysroot packages from the toolchain lane: zlib, libpng, libjpeg-turbo, libwebp,
-  FreeType, HarfBuzz with ICU, expat, Fontconfig, libxml2, SQLite, pixman, cairo.
-  Until then the workflow runs in look-ahead mode, only to list other errors early.
-- Web Crypto cannot be switched off in WebKit 2.54 and wants OpenSSL or libgcrypt. The
-  plan is a third backend that asks the host; until it exists those files do not build.
+## Libraries
+The toolchain lane added thirteen sysroot packages the same day (PR 1671, group
+`webcore`): zlib, libpng, libjpeg-turbo, libwebp, FreeType, HarfBuzz with ICU, expat,
+Fontconfig, libxml2, SQLite, pixman, cairo and OpenSSL's libcrypto. Web Crypto cannot be
+switched off in WebKit 2.54, so libcrypto backs it and the hashes; TLS stays with the host.
 
 ## Next
 Platform sources (`ports/webkit/platform`): fonts, screen, theme, pasteboard, network and

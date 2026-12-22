@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 include(platform/ImageDecoders.cmake)
+include(platform/OpenSSL.cmake)
 include(platform/Cairo.cmake)
 include(platform/FreeType.cmake)
 

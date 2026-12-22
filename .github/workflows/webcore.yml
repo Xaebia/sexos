@@ -30,7 +30,7 @@ jobs:
     - name: Tools
       run: |
         bash scripts/ci/apt_install.sh \
-          clang-20 lld-20 llvm-20 clang lld llvm musl-dev cmake ninja-build meson pkgconf ruby perl gperf
+          clang-20 lld-20 llvm-20 clang lld llvm musl-dev cmake ninja-build meson pkgconf ruby perl gperf tcl
         rustup show
     - name: Rust std sources cache
       uses: Swatinem/rust-cache@v2
@@ -50,14 +50,12 @@ jobs:
       with:
         path: target/sysroot-packages
         key: sysroot-packages-${{ hashFiles('scripts/sysroot_packages/**', 'scripts/build_libcxx.sh', 'scripts/sexos_clang.sh') }}
-    - name: Build the sysroot (with ICU)
-      # The WebCore libraries join this list when the toolchain lane's packages land.
-      run: SEXOS_SYSROOT_PACKAGES="icu" bash scripts/build_sysroot.sh
+    - name: Build the sysroot (with ICU and the WebCore libraries)
+      run: SEXOS_SYSROOT_PACKAGES="icu webcore" bash scripts/build_sysroot.sh
     - name: Build WebCore
-      # Look-ahead until those libraries exist: compile what can compile, list the rest.
       run: |
         set -o pipefail
-        WEBCORE_LOOKAHEAD=1 WEBCORE_KEEP_GOING=1 bash ports/webkit/build_webcore.sh "$RUNNER_TEMP/webkit" 2>&1 | tee "$RUNNER_TEMP/webcore-build.log" | tail -n 400
+        WEBCORE_KEEP_GOING=1 bash ports/webkit/build_webcore.sh "$RUNNER_TEMP/webkit" 2>&1 | tee "$RUNNER_TEMP/webcore-build.log" | tail -n 400
     - name: Distinct errors
       if: always()
       run: |

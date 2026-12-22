@@ -48,6 +48,13 @@ if (ENABLE_WEBCORE)
     SEXOS_NEEDS(LibXml2 2.9.7)
     SEXOS_NEEDS(SQLite3 3.23.1)
     SEXOS_NEEDS(Cairo 1.16.0)
+    # Web Crypto and hashing only (libcrypto). TLS is the host's.
+    SEXOS_NEEDS(OpenSSL)
+    # CMake before 4.3 names the target SQLite::SQLite3; WebCore links SQLite3::SQLite3.
+    if (TARGET SQLite::SQLite3 AND NOT TARGET SQLite3::SQLite3)
+        add_library(SQLite3::SQLite3 INTERFACE IMPORTED)
+        target_link_libraries(SQLite3::SQLite3 INTERFACE SQLite::SQLite3)
+    endif ()
     if (SEXOS_MISSING_PACKAGES)
         string(REPLACE ";" " " _missing "${SEXOS_MISSING_PACKAGES}")
         file(WRITE ${CMAKE_BINARY_DIR}/sexos-missing-packages.txt "${_missing}\n")
@@ -56,7 +63,8 @@ if (ENABLE_WEBCORE)
             # Nothing built this way is a result.
             message(WARNING "[webcore.packages] missing from the sysroot: ${_missing}")
             foreach (_target ZLIB::ZLIB PNG::PNG JPEG::JPEG WebP::libwebp WebP::demux Freetype::Freetype
-                    HarfBuzz::HarfBuzz HarfBuzz::ICU Fontconfig::Fontconfig LibXml2::LibXml2 SQLite3::SQLite3 Cairo::Cairo)
+                    HarfBuzz::HarfBuzz HarfBuzz::ICU Fontconfig::Fontconfig LibXml2::LibXml2 SQLite3::SQLite3 Cairo::Cairo
+                    OpenSSL::Crypto)
                 if (NOT TARGET ${_target})
                     add_library(${_target} INTERFACE IMPORTED)
                 endif ()
@@ -130,6 +138,7 @@ if (ENABLE_WEBCORE)
     SET_AND_EXPOSE_TO_BUILD(USE_CAIRO ON)
     SET_AND_EXPOSE_TO_BUILD(USE_FREETYPE ON)
     SET_AND_EXPOSE_TO_BUILD(USE_HARFBUZZ ON)
+    SET_AND_EXPOSE_TO_BUILD(USE_OPENSSL ON)
 endif ()
 
 set(bmalloc_LIBRARY_TYPE STATIC)
