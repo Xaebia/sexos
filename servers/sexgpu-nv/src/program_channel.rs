@@ -20,7 +20,7 @@ use sex_gpu_nv::{
     chip::Chip,
     fifo::GrRoute,
     gr_channel_context::ChannelContextOwner,
-    gr_child_dma::ChildDma,
+    gr_child_dma::{ChildDma, ChildDmaBlock},
     display_vram::GrVramReservation,
     gr_golden::GoldenContext,
     graphics_offscreen::GraphicsObjectReceipt,
@@ -782,6 +782,10 @@ pub(super) struct V3LaneHost {
     info: &'static StaticInfo,
     channels: *mut HostCopyChannels,
     dma_tail: Option<Dma<'static>>,
+    /// ChildDma blocks returned by verified teardown. A rebuild takes a block
+    /// with enough capacity first, so 50+ generations do not consume the
+    /// original runtime tail five times over.
+    dma_free: [Option<ChildDmaBlock>; sex_gpu_nv::lane_select::MULTI_LANES],
     chip: Chip,
 }
 
@@ -801,6 +805,8 @@ struct OpenedLane {
     /// Exact DisplayVram GR-context slots held by this generation: VAS tables,
     /// MAIN context, PATCH context, page-table pool, ProgramVram pool.
     gr_slots: [usize; 5],
+    /// Capacity descriptor of the ChildDma block carved for this generation.
+    dma_block: ChildDmaBlock,
 }
 
 /// Live production NVK v3 runtime initialized inside `release_when_asked` /
@@ -830,6 +836,9 @@ pub(super) struct LiveNvkV3<'a> {
     /// One-shot transition log: a quarantined lane may receive thousands of
     /// LOST calls, but `lane_quarantined` should appear at most once per state.
     quarantine_logged: bool,
+    /// The DMA block backing this generation's V3Channel. Returned to the
+    /// shared free list only after verified teardown.
+    dma_block: Option<ChildDmaBlock>,
 }
 
 /// The production NVK v3 surface: one shared boot host and one or two
@@ -843,6 +852,40 @@ pub(super) struct NvkV3Runtime {
     #[allow(dead_code)]
     host: alloc::boxed::Box<V3LaneHost>,
     lanes: [Option<alloc::boxed::Box<LiveNvkV3<'static>>>; sex_gpu_nv::lane_select::MULTI_LANES],
+}
+
+#[cfg(feature = "nvk-program-service")]
+fn reserve_child_dma_for_generation(host: &mut V3LaneHost, method_bytes: u32)
+    -> Result<(ChildDma<'static>, ChildDmaBlock), Error>
+{
+    let needed = sex_gpu_nv::gr_child_dma::required_bytes(method_bytes)?;
+    if let Some(index) = host.dma_free.iter().position(|cell| {
+        cell.as_ref().is_some_and(|block| block.len() >= needed)
+    }) {
+        let block = host.dma_free[index].take().expect("selected block");
+        // The whole block stays owned by this generation; any unused suffix
+        // inside it is intentionally not put back into the general tail.
+        let (dma, _unused_suffix) = ChildDma::reserve(unsafe { block.into_dma() }, method_bytes)?;
+        return Ok((dma, block));
+    }
+    let tail = host.dma_tail.take().ok_or(Error::Gsp("v3 lane has no DMA tail for the next generation"))?;
+    let mut block = ChildDmaBlock::from_dma(&tail);
+    let capacity = block.len();
+    let (dma, rest) = ChildDma::reserve(tail, method_bytes)?;
+    // Only the consumed prefix is owned by this generation. The remainder is
+    // still general tail for a fresh allocation of another lane.
+    block.truncate(capacity - rest.len());
+    host.dma_tail = Some(rest);
+    Ok((dma, block))
+}
+
+#[cfg(feature = "nvk-program-service")]
+fn return_child_dma_block(host: &mut V3LaneHost, block: ChildDmaBlock) -> Result<(), Error> {
+    let Some(cell) = host.dma_free.iter_mut().find(|cell| cell.is_none()) else {
+        return Err(Error::Gsp("ChildDma block free list is full"));
+    };
+    *cell = Some(block);
+    Ok(())
 }
 
 #[cfg(feature = "nvk-program-service")]
@@ -904,10 +947,12 @@ impl<'a> LiveNvkV3<'a> {
         unsafe { (*self.host).golden.release_child_slots_after_teardown(&released_slots)?; }
         self.gr_slots = [usize::MAX; 5];
         let gr_slots_used = unsafe { (*self.host).golden.gr_context_slots_used() };
+        let dma_block = self.dma_block.take().ok_or(Error::Gsp("lane teardown has no DMA block"))?;
+        return_child_dma_block(unsafe { &mut *self.host }, dma_block)?;
         self.vas_attached = false;
         self.quarantined = true;
         log!(
-            "{} phase=lane_teardown slot={} generation={} freed=object,peers,channel,vas,root userd_released=1 tree_claim_returned=1 gr_slots_released={} gr_slots_used={}",
+            "{} phase=lane_teardown slot={} generation={} freed=object,peers,channel,vas,root userd_released=1 tree_claim_returned=1 gr_slots_released={} gr_slots_used={} dma_block_released=1",
             LABEL, slot.index(), self.generation, released_slots.len(), gr_slots_used
         );
         Ok(slot)
@@ -946,6 +991,7 @@ impl<'a> LiveNvkV3<'a> {
         self.reservation = opened.reservation;
         self.route = opened.route;
         self.gr_slots = opened.gr_slots;
+        self.dma_block = Some(opened.dma_block);
         self.generation = generation;
         self.quarantined = false;
         self.quarantine_logged = false;
@@ -1316,6 +1362,7 @@ pub(super) fn try_open_v3_service(
         info: info_static,
         channels: channels as *mut HostCopyChannels,
         dma_tail: Some(runtime_dma),
+        dma_free: [None; sex_gpu_nv::lane_select::MULTI_LANES],
         chip,
     });
     let host_ptr: *mut V3LaneHost = &mut *host;
@@ -1339,6 +1386,7 @@ pub(super) fn try_open_v3_service(
         quarantined: false,
         gr_slots: lane.gr_slots,
         quarantine_logged: false,
+        dma_block: Some(lane.dma_block),
     }));
     #[cfg(feature = "nvk-v3-multilane")]
     {
@@ -1365,6 +1413,7 @@ pub(super) fn try_open_v3_service(
                     quarantined: false,
                     gr_slots: extra.gr_slots,
                     quarantine_logged: false,
+                    dma_block: Some(extra.dma_block),
                 }));
                 log!("{} phase=multilane ready lanes=2", LABEL);
             }
@@ -1396,10 +1445,6 @@ fn open_lane_generation(
     let golden_ref: &'static GoldenContext<'static> = host.golden;
     let info_static: &'static StaticInfo = host.info;
     let channels: &'static mut HostCopyChannels = unsafe { &mut *host.channels };
-    let runtime_dma = host
-        .dma_tail
-        .take()
-        .ok_or(Error::Gsp("v3 lane has no DMA tail for the next generation"))?;
     check_events(session, bar0, clock)?;
     let mut tree_b = RmTree::claim_program(slot_b)?;
     tree_b.open(session, bar0, clock)?;
@@ -1413,7 +1458,7 @@ fn open_lane_generation(
     let geometry = route.ga104_geometry(bar0, chip)?;
     let chram = geometry.channel_ram + u32::from(chid) * 4;
     let method_bytes = session.copy_fault_method_buffer_size(bar0, clock, info_static)?;
-    let (dma, rest) = ChildDma::reserve(runtime_dma, method_bytes)?;
+    let (dma, dma_block) = reserve_child_dma_for_generation(host, method_bytes)?;
     let commands = command_spans(&dma.command)?;
 
     let mut owner_ctx = Box::new(ChannelContextOwner::reserve(
@@ -1577,7 +1622,6 @@ fn open_lane_generation(
     let ch = object.channel();
     let obj = object.object();
     let vas_attached = vas_b_ref.attached_identity() == Some((client, r535_vas::VAS_HANDLE));
-    host.dma_tail = Some(rest);
     Ok(OpenedLane {
         service,
         client,
@@ -1588,5 +1632,6 @@ fn open_lane_generation(
         reservation,
         route,
         gr_slots,
+        dma_block,
     })
 }

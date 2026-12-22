@@ -33,6 +33,64 @@ pub struct ChildDma<'a> {
     pub channel: ChannelBacking<'a>,
 }
 
+/// How many bytes `ChildDma::reserve` will consume for a method buffer of
+/// this size (without the bus/alignment checks that need the actual tail).
+pub fn required_bytes(method_bytes: u32) -> Result<usize, Error> {
+    let invalid = Error::Gsp("invalid GR child DMA lease");
+    let method_len = usize::try_from(method_bytes).map_err(|_| invalid)?;
+    let method_span = method_len.checked_next_multiple_of(PAGE).ok_or(invalid)?;
+    if method_bytes == 0 || method_span > 64 * 1024 { return Err(invalid); }
+    COMMAND_BYTES.checked_add(TABLE_BYTES)
+        .and_then(|n| n.checked_add(2 * PAGE))
+        .and_then(|n| n.checked_add(method_span)).ok_or(invalid)
+}
+
+/// A complete `ChildDma` allocation capacity that can be handed to a fresh
+/// generation after the previous owner has been verified torn down.
+///
+/// The descriptor deliberately stores a raw pointer rather than a `Dma`: while
+/// a generation is live its `Dma` (and the V3 channel borrowing it) hold the
+/// sole active borrow. `into_dma` is unsafe and is only called after teardown
+/// proved every old user is quiescent and dropped the old service/owner.
+#[derive(Clone, Copy, Debug)]
+pub struct ChildDmaBlock {
+    ptr: *mut u8,
+    bus: u64,
+    len: usize,
+}
+
+impl ChildDmaBlock {
+    pub fn from_dma(dma: &Dma<'static>) -> Self {
+        Self { ptr: dma.cpu.as_ptr() as *mut u8, bus: dma.bus, len: dma.cpu.len() }
+    }
+
+    /// # Safety
+    /// `ptr`/`len` must describe a quiescent DMA allocation that is wholly
+    /// owned by the caller. No live reference may cover these bytes.
+    pub unsafe fn from_parts(ptr: *mut u8, bus: u64, len: usize) -> Self {
+        Self { ptr, bus, len }
+    }
+
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+
+    /// Shrink a just-carved block to the prefix actually consumed (before the
+    /// unused rest is returned to the general tail).
+    pub fn truncate(&mut self, len: usize) {
+        assert!(len <= self.len, "ChildDmaBlock cannot grow");
+        self.len = len;
+    }
+
+    /// # Safety
+    /// The caller must have verified that every GPU/host user of this block
+    /// has been torn down and dropped; creating a fresh `&mut [u8]` while an
+    /// older borrow is still used would violate aliasing.
+    pub unsafe fn into_dma(self) -> Dma<'static> {
+        Dma::new(unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len) }, self.bus)
+    }
+}
+
+
 impl<'a> ChildDma<'a> {
     /// Carve eight command/data pages, 128 leaf tables plus four directory
     /// pages, instance, USERD, and the exact reported FIFO method buffer.
@@ -104,4 +162,29 @@ mod tests {
         assert!(ChildDma::reserve(Dma::new(&mut bytes, 0x5000_0000), 0x1400).is_err());
         assert!(bytes.iter().all(|&byte| byte == 0xa5));
     }
+
+    #[test]
+    fn recycles_a_bounded_child_dma_block_for_sixty_four_generations() {
+        extern crate std;
+        let method_bytes = 0x5000;
+        let need = required_bytes(method_bytes).unwrap();
+        assert_eq!(need, 602112);
+        let mut bytes = std::vec![0xa5u8; need].into_boxed_slice();
+        let base = bytes.as_mut_ptr();
+        let bus = 0x5000_0000u64;
+        let mut block = unsafe { ChildDmaBlock::from_parts(base, bus, need) };
+        for generation in 0..64u64 {
+            let (pieces, rest) = ChildDma::reserve(unsafe { block.into_dma() }, method_bytes).unwrap();
+            assert_eq!(rest.len(), 0);
+            assert_eq!(pieces.command.cpu.len(), COMMAND_BYTES);
+            assert_eq!(pieces.channel.instance_range().start,
+                bus + (COMMAND_BYTES + TABLE_BYTES) as u64);
+            assert!(pieces.command.cpu.iter().all(|&b| b == 0), "generation {generation}");
+            assert!(pieces.tables.cpu.iter().all(|&b| b == 0), "generation {generation}");
+            drop(pieces);
+            block = unsafe { ChildDmaBlock::from_parts(base, bus, need) };
+        }
+        assert!(bytes.iter().all(|&b| b == 0));
+    }
+
 }
