@@ -2,16 +2,30 @@
 // SexOS port of WebKit (ports/webkit): which part of a host name is a registry's and which
 // is the site's own. WebCore partitions storage and judges "same site" by this.
 //
-// KNOWN GAP: this is the rule of thumb (one label, or two when the second-level label is a
-// well-known registry one such as co.uk), not the Public Suffix List. The list belongs in
-// the Rust host, which already needs it for cookies; this file then asks the host.
+// The Public Suffix List is the host's (SexOSPlatform.h, `public_suffix`): it needs it for
+// cookies anyway. Without a host the rule of thumb below stands in: one label, or two
+// when the second-level label is a well-known registry one such as co.uk.
 
 #include "config.h"
 #include "PublicSuffixStore.h"
 
+#include "SexOSPlatform.h"
+#include <wtf/text/CString.h>
 #include <wtf/text/StringView.h>
 
 namespace WebCore {
+
+// The registry's part of `domain` by the host's list, as a count of characters from the
+// end; nullopt when there is no host list to ask.
+static std::optional<unsigned> listedSuffix(StringView domain)
+{
+    auto* host = SexOSDesktop::host();
+    if (!host || !host->public_suffix)
+        return std::nullopt;
+    auto name = domain.toString().convertToASCIILowercase().utf8();
+    size_t length = host->public_suffix(host->context, name.data());
+    return static_cast<unsigned>(std::min<size_t>(length, name.length()));
+}
 
 static bool isRegistryLabel(StringView label)
 {
@@ -43,6 +57,8 @@ bool PublicSuffixStore::platformIsPublicSuffix(StringView domain) const
 {
     if (domain.isEmpty())
         return false;
+    if (auto suffix = listedSuffix(domain))
+        return *suffix && *suffix == domain.length();
     auto labels = labelsOf(domain);
     return !labels.isEmpty() && labels.size() <= suffixLabels(labels);
 }
@@ -54,6 +70,22 @@ String PublicSuffixStore::platformTopPrivatelyControlledDomain(StringView domain
     while (start < domain.length() && domain[start] == '.')
         ++start;
     domain = domain.substring(start);
+    if (auto suffix = listedSuffix(domain); suffix && *suffix && domain.containsOnlyASCII()) {
+        if (*suffix >= domain.length())
+            return { };
+        // The label before the registry's part, and that part.
+        unsigned before = domain.length() - *suffix - 1; // the dot
+        if (domain[before] != '.')
+            return { };
+        unsigned from = 0;
+        for (unsigned i = before; i > 0; --i) {
+            if (domain[i - 1] == '.') {
+                from = i;
+                break;
+            }
+        }
+        return domain.substring(from).convertToASCIILowercase();
+    }
     auto labels = labelsOf(domain);
     unsigned suffix = labels.isEmpty() ? 0 : suffixLabels(labels);
     if (labels.size() <= suffix)

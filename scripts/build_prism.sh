@@ -17,12 +17,14 @@ build() {
     -Z build-std=std,panic_abort -Z build-std-features=compiler-builtins-mem \
     --target "$root/x86_64-sex-std.json" --manifest-path apps/prism/Cargo.toml
 }
-# The loader refuses code holding WRPKRU/XRSTOR bytes (scripts/key_bytes.py): link again
-# with the sections in another order until none are left.
+# The loader refuses code holding WRPKRU/XRSTOR bytes (scripts/key_bytes.py). In this much
+# code a few call distances hold them by chance in any order: scripts/key_bytes_fix.py
+# sends those calls by way of a jump. Only what it cannot mend needs another order.
 seed=0
 build $seed
-while ! python3 scripts/key_bytes.py "$bin"; do
+while ! python3 scripts/key_bytes_fix.py "$bin"; do
   seed=$((seed + 1)); [[ $seed -le 24 ]] || { echo "no clean layout found" >&2; exit 1; }
   build $seed
 done
+python3 scripts/key_bytes.py "$bin"
 ls -la "$bin"

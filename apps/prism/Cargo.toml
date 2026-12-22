@@ -20,6 +20,8 @@ sex-app = { path = "../../crates/sex-app", default-features = false }
 sex-pdx = { path = "../../crates/sex-pdx" }
 sex-font = { path = "../../crates/sex-font" }
 sex-fetch = { path = "../../crates/sex-fetch" }
+# The Public Suffix List, the same copy sex-fetch judges cookies by.
+psl = "2.1.249"
 
 [profile.release]
 panic = "abort"

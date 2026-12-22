@@ -72,6 +72,8 @@ pub fn run(start: Option<String>) {
     // Before the first view: the engine asks for an origin's storage the first time a
     // page touches it.
     let mut keep = Keep::install(window_at);
+    // Until the window knows its screen: the window's own size, never smaller than a laptop's.
+    crate::desk::install(window_at, (width.max(1920), height.max(1080)));
     let mut told_box = Box::new(Told::default());
     let context = &mut *told_box as *mut Told as *mut c_void;
     let view = unsafe {

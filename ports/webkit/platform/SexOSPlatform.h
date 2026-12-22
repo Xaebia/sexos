@@ -21,6 +21,11 @@ struct SexOSPlatformHost {
     // The screen the window is on, in CSS pixels, and the part free for windows.
     int screen_width, screen_height;
     int available_x, available_y, available_width, available_height;
+    // The Public Suffix List is the host's (it needs it for cookies anyway): how many
+    // bytes at the end of `domain` (lower case, no leading dot) are a registry's, such
+    // as 5 for "example.co.uk" and 9 for "name.github.io"; 0 when the list has no rule
+    // for it. May be null: the engine then goes by a rule of thumb.
+    size_t (*public_suffix)(void* context, const char* domain);
 };
 
 // The table must outlive the engine. Without one, copy and paste work inside the engine

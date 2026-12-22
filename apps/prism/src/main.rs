@@ -18,8 +18,18 @@ use sex_std as _;
 
 mod keys;
 
+// Room for scripts/key_bytes_fix.py: a call whose distance holds bytes the loader refuses
+// is sent by way of a jump written here. Kept by the linker ("R") though nothing names it.
+core::arch::global_asm!(
+    ".pushsection .text.sexos_key_stubs,\"axR\",@progbits",
+    ".globl sexos_key_stubs", "sexos_key_stubs:", ".fill 1024, 1, 0xcc",
+    ".globl sexos_key_stubs_end", "sexos_key_stubs_end:", ".popsection",
+);
+
 #[cfg(webkit)]
 mod engine;
+#[cfg(webkit)]
+mod desk;
 #[cfg(webkit)]
 mod keep;
 #[cfg(webkit)]

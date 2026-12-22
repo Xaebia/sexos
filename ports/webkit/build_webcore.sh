@@ -47,5 +47,8 @@ KEEP=()
 cmake --build "$WORK/build" --target webshot -- "${KEEP[@]}"
 ls -la "$WORK"/build/lib/*.a "$WORK/build/bin/webshot"
 # No key-changing instruction bytes anywhere in the program (the W^X rule of the system).
+# In this much code a few call distances hold bytes the loader refuses, in any link order:
+# those calls are sent by way of a jump (scripts/key_bytes_fix.py), then the scan decides.
+python3 "$ROOT/scripts/key_bytes_fix.py" "$WORK/build/bin/webshot" || true
 python3 "$ROOT/scripts/key_bytes.py" "$WORK/build/bin/webshot"
 echo "[webcore.build] built WebCore and webshot in $WORK/build"

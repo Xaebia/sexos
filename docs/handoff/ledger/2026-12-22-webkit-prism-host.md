@@ -29,6 +29,17 @@ Date: 2026-12-22. Lane: megawave 6 P6 (issue 1557). Branch `claude/project-threa
   a run without Files keeps them in memory and logs `[prism.keep] files=0`.
 - webshot checks storage through a host (`storage title=stored b 2 1 seeded=v writes=N`).
 
+## Clipboard, Public Suffix List, refused bytes (same day)
+
+- `SexOSPlatformHost` gains `public_suffix`: the engine asks the host's Public Suffix
+  List (Prism: the `psl` crate) instead of its rule of thumb. Prism also gives the engine
+  the desktop's clipboard (plain text) and a screen size (`apps/prism/src/desk.rs`).
+- `scripts/key_bytes_fix.py`: in 60 MiB of code three or four call distances hold
+  WRPKRU or XRSTOR bytes by chance in ANY link order, so relinking with shuffled sections
+  rarely ends (about 1 layout in 40 is clean). The fixer sends each such call or jump by
+  way of a five-byte jump in a block the program sets aside (`sexos_key_stubs`), then
+  `key_bytes.py` decides as before. Used for Prism and webshot.
+
 ## Checked
 
 - Local: `webshot` and `prism` link for SexOS and pass `scripts/key_bytes.py`.
@@ -40,5 +51,5 @@ Date: 2026-12-22. Lane: megawave 6 P6 (issue 1557). Branch `claude/project-threa
   sex_fetch::Jar for cookies) is written and links; no page has been loaded over it yet.
   Bodies that are chunked or compressed arrive whole, not as they come. No cache.
 - `<select>` pop-ups are not drawn; IndexedDB and the Cache API are still the empty
-  providers; public suffix matching is a rule of thumb, not the list.
+  providers.
 - Media, WebGL, WebAssembly, FTL stay off.
