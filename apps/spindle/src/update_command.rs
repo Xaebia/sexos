@@ -33,8 +33,19 @@ pub static mut UPDATE: Update = Update { stage: Stage::Idle, base: [0; 400], bas
 impl Update {
     pub fn busy(&self) -> bool { self.stage != Stage::Idle }
     pub fn start(&mut self, args: &[u8], sb: &mut Scrollback) {
+        if args.trim_ascii().eq_ignore_ascii_case(b"rollback") {
+            rollback(sb);
+            return;
+        }
         if self.busy() { sb.push(b"An update is already running."); return; }
         let url = args.trim_ascii();
+        if url == b"decline" {
+            // Turn down a staged update before its first start (the x17 update loop's
+            // failing half): Files writes the menu so the next start stays here.
+            sex_pdx::serial_record!("[spindle.update.decline]");
+            if !unsafe { FS.start_update(&[b"decline"], sb) } { sb.push(b"The disk is busy; try again."); }
+            return;
+        }
         let url = if url.is_empty() { DEFAULT_BASE } else { url };
         if !(url.starts_with(b"http://") || url.starts_with(b"https://")) || url.len() + 2 > self.base.len() { sb.push(b"Usage: update [URL of the release folder]"); return; }
         self.base[..url.len()].copy_from_slice(url);
@@ -114,14 +125,27 @@ impl Update {
 /// The NVIDIA GPU test entry (limine.cfg; installed by OTA update images).
 pub const NVIDIA_ENTRY: &[u8] = b"SexOS with NVIDIA GPU";
 
-/// `boot once ENTRY` (`nvidia` for the NVIDIA GPU entry): Files points the boot menu at
-/// that entry for the next start alone; it puts the usual default back as soon as it
-/// starts. Then `restart`. Files' report lands in the scrollback.
+/// `update rollback` / `boot rollback`: safely reverts the default boot entry to the
+/// previous system slot after verifying that slot's image and `sexfs` compatibility.
+pub fn rollback(sb: &mut Scrollback) {
+    if unsafe { UPDATE.busy() } { sb.push(b"An update is running; try again when it is done."); return; }
+    sex_pdx::serial_record!("[spindle.update.rollback]");
+    if !unsafe { FS.start_update(&[b"rollback"], sb) } { sb.push(b"The disk is busy; try again."); }
+}
+
+/// `boot once ENTRY` (`nvidia` for the NVIDIA GPU entry) or `boot rollback`.
+/// For `once`, Files points the boot menu at that entry for the next start alone;
+/// it puts the usual default back as soon as it starts. Then `restart`.
 pub fn boot_once(args: &[u8], sb: &mut Scrollback) {
-    let Some(rest) = args.trim_ascii().strip_prefix(b"once") else { sb.push(b"Usage: boot once ENTRY|nvidia"); return };
+    let trimmed = args.trim_ascii();
+    if trimmed.eq_ignore_ascii_case(b"rollback") {
+        rollback(sb);
+        return;
+    }
+    let Some(rest) = trimmed.strip_prefix(b"once") else { sb.push(b"Usage: boot once ENTRY|nvidia | boot rollback"); return };
     let title = rest.trim_ascii();
     let title = if title.eq_ignore_ascii_case(b"nvidia") { NVIDIA_ENTRY } else { title };
-    if title.is_empty() { sb.push(b"Usage: boot once ENTRY|nvidia"); return; }
+    if title.is_empty() { sb.push(b"Usage: boot once ENTRY|nvidia | boot rollback"); return; }
     if unsafe { UPDATE.busy() } { sb.push(b"An update is running; try again when it is done."); return; }
     sex_pdx::serial_record!("[spindle.boot.once] entry={}", core::str::from_utf8(title).unwrap_or("?"));
     if !unsafe { FS.start_update(&[b"once", title], sb) } { sb.push(b"The disk is busy; try again."); }

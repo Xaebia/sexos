@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! One-shot x17 R535 VAS handoff with optional golden channel admission.
 
+#[cfg_attr(not(feature = "diagnostic-gr-golden-fresh-vas"), allow(unused_imports))]
 use sex_gpu_nv::{
     boot::Report,
     chip::Chip,
@@ -30,8 +31,14 @@ use sex_gpu_nv::{
 #[cfg(any(
     feature = "diagnostic-gr-golden-fresh-c56f",
     feature = "diagnostic-gr-golden-fresh-promotion",
+    feature = "nvk-program-service",
 ))]
-use sex_gpu_nv::channel::{HostChannelReservation, HostCopyChannels};
+use sex_gpu_nv::channel::HostChannelReservation;
+#[cfg(any(
+    feature = "diagnostic-gr-golden-fresh-c56f",
+    feature = "diagnostic-gr-golden-fresh-promotion",
+))]
+use sex_gpu_nv::channel::HostCopyChannels;
 use sex_pdx::{nvidia_gpu as n, serial_record as log};
 
 use super::{graphics_smoke, park, Bar0, Tsc};
@@ -57,19 +64,21 @@ struct Staging([u8; IMAGE_BYTES]);
 static mut STAGING: Staging = Staging([0; IMAGE_BYTES]);
 #[cfg(any(
     feature = "diagnostic-gr-golden-fresh-c56f",
-    feature = "diagnostic-gr-golden-fresh-promotion"
+    feature = "diagnostic-gr-golden-fresh-promotion",
+    feature = "nvk-program-service",
 ))]
 static mut ZERO_PAGE: [u8; PAGE] = [0; PAGE];
 
-struct Prepared<'a> {
-    tables: GrVramReservation,
-    golden: GoldenContext<'a>,
-    image: R535LocalImage<'static>,
-    route: GrRoute,
+pub(super) struct Prepared<'a> {
+    pub tables: GrVramReservation,
+    pub golden: GoldenContext<'a>,
+    pub image: R535LocalImage<'static>,
+    pub route: GrRoute,
     #[cfg(any(feature = "diagnostic-nvk-execution-preflight", feature = "diagnostic-compute-gr-vram-add-one", all(feature = "nvk-resource-service", feature = "nvk-submit-service")))]
-    resource_vram: sex_gpu_nv::display_vram::CopyVramReservation,
+    pub resource_vram: sex_gpu_nv::display_vram::CopyVramReservation,
 }
 
+#[cfg(feature = "diagnostic-gr-golden-fresh-vas")]
 pub(super) fn probe(
     session: &mut Session<'_, '_>,
     bar0: &mut Bar0,
@@ -270,9 +279,10 @@ pub(super) fn probe(
 
 #[cfg(any(
     feature = "diagnostic-gr-golden-fresh-c56f",
-    feature = "diagnostic-gr-golden-fresh-promotion"
+    feature = "diagnostic-gr-golden-fresh-promotion",
+    feature = "nvk-program-service",
 ))]
-fn allocate_fresh(
+pub(super) fn allocate_fresh(
     golden: &mut GoldenContext<'_>,
     tree: &RmTree,
     vas: &R535Vas<'_>,
@@ -323,8 +333,11 @@ fn allocate_fresh(
     Ok(channel)
 }
 
-#[cfg(feature = "diagnostic-gr-golden-fresh-promotion")]
-fn promote_fresh(
+#[cfg(any(
+    feature = "diagnostic-gr-golden-fresh-promotion",
+    feature = "nvk-program-service",
+))]
+pub(super) fn promote_fresh(
     golden: &mut GoldenContext<'_>,
     tree: &RmTree,
     session: &mut Session<'_, '_>,
@@ -1272,7 +1285,7 @@ fn probe_compute_child(
                                                 local: image.local_extent(), root: image.levels()[0].physical,
                                             };
                                             let epoch = sex_pdx::crash_log::self_epoch().unwrap_or(1);
-                                            let service = super::nvk_v3_fixture::Service::new(
+                                            let mut service = super::nvk_v3_fixture::Service::boxed(
                                                 channel,
                                                 epoch,
                                                 tables,
@@ -1280,7 +1293,7 @@ fn probe_compute_child(
                                                 None,
                                                 None,
                                             );
-                                            super::nvk_v3_fixture::serve(service, &queue, session, bar0, &mut clock);
+                                            super::nvk_v3_fixture::serve(&mut service, &queue, session, bar0, &mut clock);
                                         }
                                         Err(error) => log!("[nvidia.nvk.v3] stopped phase=fixture reason={:?}", error),
                                     }
@@ -1404,7 +1417,7 @@ fn run_execution_preflight(
     park()
 }
 
-#[cfg(feature = "diagnostic-compute-gr-fresh-c56f")]
+#[cfg(any(feature = "diagnostic-compute-gr-fresh-c56f", feature = "nvk-program-service"))]
 pub(super) fn wait_child_quiet(
     session: &mut Session<'_, '_>,
     bar0: &mut Bar0,
@@ -1422,7 +1435,8 @@ pub(super) fn wait_child_quiet(
     }
 }
 
-fn prepare<'a>(
+#[cfg_attr(not(feature = "diagnostic-gr-golden-fresh-vas"), allow(dead_code))]
+pub(super) fn prepare<'a>(
     session: &mut Session<'_, '_>,
     bar0: &mut Bar0,
     clock: &mut Tsc,
@@ -1460,7 +1474,8 @@ fn prepare<'a>(
     let golden = GoldenContext::reserve(epoch, plan)?;
     #[cfg(any(
         feature = "diagnostic-gr-golden-fresh-c56f",
-        feature = "diagnostic-gr-golden-fresh-promotion"
+        feature = "diagnostic-gr-golden-fresh-promotion",
+        feature = "nvk-program-service",
     ))]
     let mut golden = golden;
     let local = tables.extent();
@@ -1482,7 +1497,8 @@ fn prepare<'a>(
     }
     #[cfg(any(
         feature = "diagnostic-gr-golden-fresh-c56f",
-        feature = "diagnostic-gr-golden-fresh-promotion"
+        feature = "diagnostic-gr-golden-fresh-promotion",
+        feature = "nvk-program-service",
     ))]
     {
         // This happens before the fresh RM tree and VAS are published. No
@@ -1557,10 +1573,12 @@ pub(super) fn read(
     unsafe { pramin::read_page(bar0, image.local_extent(), address, page) }
 }
 
+#[cfg_attr(not(feature = "diagnostic-gr-golden-fresh-vas"), allow(dead_code))]
 fn stopped(phase: &str, error: Error) -> ! {
     stop(LABEL, phase, error)
 }
 
+#[cfg_attr(not(feature = "diagnostic-gr-golden-fresh-vas"), allow(dead_code))]
 pub(super) fn stop(label: &str, phase: &str, error: Error) -> ! {
     log!(
         "{} stopped phase={} reason={:?} backing=retained submission=none",
@@ -1765,7 +1783,7 @@ fn stop_mesa_shader(label: &str, phase: &str, error: Error, submission: &str) ->
 
 /// Mirror the R535 completed-channel STOP control used by CE2. An ACK alone
 /// never releases the fresh GR channel's DMA or RM object backing.
-#[cfg(any(feature = "diagnostic-graphics-gr-fresh-stop", feature = "diagnostic-nvk-program-channels"))]
+#[cfg(any(feature = "diagnostic-graphics-gr-fresh-stop", feature = "diagnostic-nvk-program-channels", feature = "nvk-program-service"))]
 pub(super) fn stop_fresh_gr_channel(
     session: &mut Session<'_, '_>, bar0: &mut Bar0,
     clock: &mut super::vtd_guard::GuardClock, client: u32, channel: u32,
