@@ -64,6 +64,8 @@ def main():
     edit_all(rsa, "    RSA* rsa = EVP_PKEY_get0_RSA(", "    const RSA* rsa = EVP_PKEY_get0_RSA(", "const RSA* rsa = EVP_PKEY_get0_RSA(", 3)
     edit(rsa, "static size_t getRSAModulusLength(RSA* rsa)", "static size_t getRSAModulusLength(const RSA* rsa)",
          "getRSAModulusLength(const RSA* rsa)")
+    edit(wk / "Source/WebCore/platform/network/DNSResolveQueue.cpp", "#elif USE(CF)\n",
+         "#elif PLATFORM(SEXOS)\n#include \"DNSResolveQueueSexOS.h\"\n#elif USE(CF)\n", "DNSResolveQueueSexOS.h")
 
 
 if __name__ == "__main__":

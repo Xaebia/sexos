@@ -102,3 +102,17 @@ bool ResourceError::isCertificationVerificationError() const
 }
 
 } // namespace WebCore
+
+#include "DNSResolveQueueSexOS.h"
+#include <wtf/TZoneMallocInlines.h>
+
+namespace WebCore {
+
+WTF_MAKE_TZONE_ALLOCATED_IMPL(DNSResolveQueueSexOS);
+
+void DNSResolveQueueSexOS::resolve(const String&, uint64_t, DNSCompletionHandler&& completionHandler)
+{
+    completionHandler(makeUnexpected(DNSError::CannotResolve));
+}
+
+} // namespace WebCore

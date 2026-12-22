@@ -131,6 +131,8 @@ WEBKIT_OPTION_END()
 
 SET_AND_EXPOSE_TO_BUILD(USE_GENERIC_EVENT_LOOP 1)
 SET_AND_EXPOSE_TO_BUILD(WTF_DEFAULT_EVENT_LOOP 0)
+# Shared memory handles are file descriptors (one program, so nothing is sent anywhere).
+SET_AND_EXPOSE_TO_BUILD(USE_UNIX_DOMAIN_SOCKETS ON)
 
 if (ENABLE_WEBCORE)
     # Drawing: cairo's image surface into the window buffer the host lends. Text: FreeType,
