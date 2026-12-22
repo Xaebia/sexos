@@ -90,3 +90,22 @@ answer, `index.tsv`). GET answers with status 200 are fresh for what the server 
 `If-None-Match` / `If-Modified-Since`; a 304 renews the kept copy. Limits: 8 MiB an answer,
 192 MiB and 4096 answers in all, the longest unused go first. The rules are checked on the
 host; the gate visits its site twice and counts what the server was asked.
+
+## Video and sound (same day)
+
+- `ports/webkit/host/SexOSMedia.cpp`: WebKit's media player for this port decodes nothing.
+  It asks a host table (`sexos_web_set_media`: open, play, seek, volume, rate, state,
+  frame) sixty times a second while a stream is open and tells WebCore what changed; the
+  picture is fetched when the page paints. It registers through
+  `MediaPlayerFactorySupport`, so WebCore's own files only gain an enum name (`SexOS`,
+  added by `sexos_port.py`). `WEBCORE_VIDEO=0` builds without it; with video on, the whole
+  engine compiled and linked for SexOS without further port work.
+- `apps/prism/src/media.rs`: that host on Stream Tube's streaming player
+  (`apps/streamtube/src/player.rs`, `pipeline.rs`, `redirect.rs`, taken in by path, not
+  copied): range pieces ahead of the decoder, sex-media's FFmpeg in the program, sound to
+  the sound ring. Prism moved to the 2024 edition for it.
+- Checked: `webshot` has a stream served by a stand-in decoder (size, length, play,
+  64x48 green pixels painted). Not checked yet: a real file through FFmpeg in Prism.
+- Not there: Media Source (what YouTube's own player needs), media controls drawn by the
+  engine, codec strings weighed in `canPlayType`, buffered ranges (reported as "up to
+  where it plays").
