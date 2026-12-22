@@ -9,6 +9,7 @@
 #include "SexOSEditorClient.h"
 #include "SexOSFrameLoaderClient.h"
 #include "SexOSStrategies.h"
+#include "SexOSPopupMenu.h"
 #include "SexOSStorage.h"
 #include <WebCore/ScriptController.h>
 #include <WebCore/StorageNamespaceProvider.h>
@@ -403,6 +404,8 @@ int sexos_web_view_paint(sexos_web_view* view, uint8_t* pixels, int width, int h
         IntRect visible(0, 0, width, height);
         context.fillRect(visible, Color::white);
         frameView->paint(context, visible);
+        if (view->popup)
+            view->popup->paint(context);
     }
     cairo_surface_flush(surface.get());
     return 1;
@@ -449,6 +452,8 @@ static PlatformMouseEvent mouseEvent(PlatformEvent::Type type, int x, int y, int
 
 void sexos_web_view_mouse_move(sexos_web_view* view, int x, int y, int held, int modifiers)
 {
+    if (view && view->popup && view->popup->mouseMoved(IntPoint(x, y)))
+        return;
     if (RefPtr frame = mainFrame(view))
         frame->eventHandler().mouseMoved(mouseEvent(PlatformEvent::Type::MouseMoved, x, y, held, 0, modifiers));
 }
@@ -457,6 +462,8 @@ void sexos_web_view_mouse_button(sexos_web_view* view, int x, int y, int button,
 {
     RefPtr frame = mainFrame(view);
     if (!frame)
+        return;
+    if (view->popup && view->popup->mouseButton(IntPoint(x, y), down))
         return;
     if (down)
         frame->eventHandler().handleMousePressEvent(mouseEvent(PlatformEvent::Type::MousePressed, x, y, button, std::max(clicks, 1), modifiers));
@@ -469,6 +476,8 @@ int sexos_web_view_wheel(sexos_web_view* view, int x, int y, float dx, float dy,
     RefPtr frame = mainFrame(view);
     if (!frame)
         return 0;
+    if (view->popup && view->popup->wheel(IntPoint(x, y), dy))
+        return 1;
     modifiersOf(modifiers);
     // One notch of a wheel is 40 pixels to pages that count notches.
     PlatformWheelEvent event(IntPoint(x, y), IntPoint(x, y), dx, dy, dx / 40, dy / 40, PlatformWheelEventGranularity::ScrollByPixelWheelEvent,
@@ -481,6 +490,12 @@ int sexos_web_view_key(sexos_web_view* view, int down, int virtualKey, const cha
 {
     if (!view || !view->page)
         return 0;
+    if (view->popup) {
+        // An open list has the keys: presses move in it, releases are swallowed with them.
+        if (down)
+            view->popup->key(virtualKey);
+        return 1;
+    }
     // Keys go to the frame that holds the focus (an inner frame's text field, say).
     RefPtr frame = view->page->focusController().focusedOrMainFrame();
     if (!frame)

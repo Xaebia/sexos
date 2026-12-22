@@ -31,6 +31,7 @@
 #include <WebCore/LocalFrameInlines.h>
 #include <WebCore/NavigationAction.h>
 #include <WebCore/Page.h>
+#include "SexOSPopupMenu.h"
 #include <WebCore/PopupMenu.h>
 #include <WebCore/SearchPopupMenu.h>
 #include <WebCore/ShareData.h>
@@ -45,9 +46,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(ChromeClientSexOS);
 
 namespace {
 
-// KNOWN GAP: <select> lists do not open yet. The host has to draw them (a list at a place
-// on screen, an answer back); until then the control keeps its value and the keyboard
-// still changes it.
+// Search fields keep no list of recent searches yet: their pop-up is one that never opens.
 class NoPopupMenu final : public PopupMenu {
     void show(const IntRect&, LocalFrameView&, int) final { }
     void hide() final { }
@@ -113,9 +112,9 @@ bool ChromeClientSexOS::runJavaScriptConfirm(LocalFrame&, const String& message)
     return m_view.host.confirm && m_view.host.confirm(m_view.host.context, message.utf8().data());
 }
 
-RefPtr<PopupMenu> ChromeClientSexOS::createPopupMenu(PopupMenuClient&) const
+RefPtr<PopupMenu> ChromeClientSexOS::createPopupMenu(PopupMenuClient& client) const
 {
-    return adoptRef(*new NoPopupMenu);
+    return SexOSWeb::PopupMenuSexOS::create(m_view, client);
 }
 
 RefPtr<SearchPopupMenu> ChromeClientSexOS::createSearchPopupMenu(PopupMenuClient&) const

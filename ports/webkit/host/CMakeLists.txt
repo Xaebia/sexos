@@ -6,6 +6,7 @@ add_library(sexosweb STATIC
     SexOSEditorClient.cpp
     SexOSFonts.cpp
     SexOSFrameLoaderClient.cpp
+    SexOSPopupMenu.cpp
     SexOSStorage.cpp
     SexOSStrategies.cpp
     SexOSWebView.cpp

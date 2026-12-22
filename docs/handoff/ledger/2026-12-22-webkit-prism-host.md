@@ -48,6 +48,18 @@ Date: 2026-12-22. Lane: megawave 6 P6 (issue 1557). Branch `claude/project-threa
   through `sexos_web_view_run_script` (new in `sexos_web.h`). Ctrl+L or F6 goes to the
   field; a typed host name gets https, anything else is searched for.
 
+## Drop-down lists and the JIT (same day)
+
+- `ports/webkit/host/SexOSPopupMenu.cpp`: the list a `<select>` opens is drawn by the
+  view over the page (one surface, no windows of the engine's own) and takes the pointer
+  and keys while open.
+- `ports/jsc/sexos.py --jit`: generated code is scanned before it goes into the
+  executable pool; a compile whose bytes the system would refuse is given up like one
+  that ran out of executable memory (`[jsc.code.refused]`), and a call or jump distance
+  written at link time goes by way of a jump elsewhere when it would hold them
+  (`[jsc.code.rerouted]`). Before this a refused seal stopped the program. Still open:
+  a pointer or 32-bit constant patched into sealed code later (not seen yet).
+
 ## Checked
 
 - Local: `webshot` and `prism` link for SexOS and pass `scripts/key_bytes.py`.
@@ -58,6 +70,6 @@ Date: 2026-12-22. Lane: megawave 6 P6 (issue 1557). Branch `claude/project-threa
 - Prism's network host (`apps/prism/src/net.rs`: sex_app::net::Exchange per request,
   sex_fetch::Jar for cookies) is written and links; no page has been loaded over it yet.
   Bodies that are chunked or compressed arrive whole, not as they come. No cache.
-- `<select>` pop-ups are not drawn; IndexedDB and the Cache API are still the empty
-  providers.
+- IndexedDB and the Cache API are still the empty providers. Search fields keep no list
+  of recent searches.
 - Media, WebGL, WebAssembly, FTL stay off.
