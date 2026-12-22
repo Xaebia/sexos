@@ -14,11 +14,11 @@ wait = 6
 expect = ['driver_held|rm\.ready']
 
 [[step]]
-send = "run zebra run /models/llama32-3b-mlx4.gguf -p \"The capital of France is\" -n 24 --temp 0 --f32-acts --cpu"
+send = "run zebra run @/models/llama32-3b-mlx4.gguf -p \"The capital of France is\" -n 24 --temp 0 --f32-acts --cpu"
 wait = 300
 
 [[step]]
-send = "run zebra run /models/llama32-3b-mlx4.gguf -p \"The capital of France is\" -n 24 --temp 0 --f32-acts"
+send = "run zebra run @/models/llama32-3b-mlx4.gguf -p \"The capital of France is\" -n 24 --temp 0 --f32-acts"
 wait = 300
 
 [[step]]

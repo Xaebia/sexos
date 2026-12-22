@@ -16,7 +16,7 @@ wait = 6
 expect = ['driver_held|rm\.ready']
 
 [[step]]
-send = "run +net zebra serve /models/qwen3-1.7b-fnords.gguf"
+send = "run +net zebra serve @/models/qwen3-1.7b-fnords.gguf"
 wait = 6
 
 [[step]]
