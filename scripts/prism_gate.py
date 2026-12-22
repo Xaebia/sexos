@@ -68,7 +68,9 @@ class Quiet(http.server.ThreadingHTTPServer):daemon_threads=True
 server=Quiet(('127.0.0.1',0),Handler);PORT=server.server_address[1]
 threading.Thread(target=server.serve_forever,daemon=True).start()
 os.environ['SEXOS_GATE_NIC']='-netdev user,id=n0 -device e1000e,netdev=n0'
-KEYS={' ':'spc',':':'shift-semicolon','/':'slash','.':'dot','+':'shift-equal','-':'minus'}
+from lua_gate import qcodes
+def typed(q,text,gap=.05):
+ for ch in text:q.cmd('send-key',{'keys':[{'type':'qcode','data':k} for k in qcodes(ch)],'hold-time':40});time.sleep(gap)
 from big_program import place
 from quil_autosave_gate import boot
 def main():
@@ -99,7 +101,7 @@ def main():
   g['wait'](r'\[app.private.retired\] target=41 ',0,180)
   put(g)
   s=len(t());g['focus'](153);time.sleep(.5)
-  for k in 'run prism about:check':q.key(KEYS.get(k,k));time.sleep(.05)
+  typed(q,'run prism about:check')
   q.key('ret')
   try:
    ready=g['wait'](r'\[prism\.ready\] target=(\d+) task=(\d+) fonts=(\d+) size=(\d+)x(\d+)\n',s,600)
@@ -124,12 +126,12 @@ def main():
    time.sleep(1);shot('prism-typed')
    # The toolbar is a page too: Ctrl+L puts the keys into its address field, Enter goes.
    k=len(t());q.key('ctrl-l');time.sleep(.6)
-   for key in 'about:start':q.key(KEYS.get(key,key));time.sleep(.08)
+   typed(q,'about:start',.08)
    q.key('ret');g['wait'](r'\[prism\.title\] Prism 42\n',k,120)
    time.sleep(1);shot('prism-start')
    # The network.
    n=len(t());g['focus'](153);time.sleep(.5)
-   for k in f'run +net prism http://10.0.2.2:{PORT}/net/':q.key(KEYS.get(k,k));time.sleep(.05)
+   typed(q,f'run +net prism http://10.0.2.2:{PORT}/net/')
    q.key('ret')
    try:
     g['wait'](r'\[prism\.title\] net ok css=7px img=3 cookie=seen=1 sync=42 fetch=42\n',n,300)
@@ -138,7 +140,7 @@ def main():
    # The cache, kept in Files: a second Prism shows the same page without asking for the
    # script again (fresh for ten minutes) and is told the style sheet did not change.
    time.sleep(6);n=len(t());g['focus'](153);time.sleep(.5)
-   for k in f'run +net prism http://10.0.2.2:{PORT}/net/':q.key(KEYS.get(k,k));time.sleep(.05)
+   typed(q,f'run +net prism http://10.0.2.2:{PORT}/net/')
    q.key('ret')
    try:
     g['wait'](r'\[prism\.title\] net ok css=7px img=3 cookie=seen=1 sync=42 fetch=42\n',n,300)
@@ -150,6 +152,7 @@ def main():
   except Exception as e:
    time.sleep(2);shot('prism-failed');said=''.join(l+'\n' for l in t()[s:].split('\n') if keep.search(l))[-8000:]
    print(f'[prism.gate] FAILED: {type(e).__name__}: {str(e)[:300]}\n--- what the system said ---\n{said}',flush=True)
+   print('--- the last lines, whatever they are ---\n'+'\n'.join(l[:240] for l in t()[s:].split('\n')[-60:]),flush=True)
    named(t()[s:]);sys.exit('[prism.gate] failed')
   print('[prism.gate] passed\n'+''.join(l+'\n' for l in t()[s:].split('\n') if '[prism.' in l),flush=True)
  finally:

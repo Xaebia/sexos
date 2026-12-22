@@ -54,6 +54,7 @@ def main():
   except Exception as e:
    time.sleep(2);said=''.join(l+'\n' for l in t()[s:].split('\n') if keep.search(l))[-8000:]
    print(f'[webshot.gate] FAILED: {type(e).__name__}: {str(e)[:300]}\n--- what the system said ---\n{said}',flush=True)
+   print('--- the last lines, whatever they are ---\n'+'\n'.join(l[:240] for l in t()[s:].split('\n')[-60:]),flush=True)
    named(t()[s:]);sys.exit('[webshot.gate] failed')
   print('[webshot.gate] passed\n'+''.join(l+'\n' for l in t()[s:].split('\n') if 'webshot' in l),flush=True)
  finally:
