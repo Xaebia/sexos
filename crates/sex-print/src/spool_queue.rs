@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 //! Print Job Spooler with priority scheduling, exponential retry backoff on
 //! transient printer errors, page-range parsing, and cancellation/history audit.
 //!

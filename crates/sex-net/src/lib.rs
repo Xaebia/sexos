@@ -317,6 +317,8 @@ impl<'a> Engine<'a>{
         let mut iface=Interface::new(config,&mut self.adapter,Instant::from_millis(self.last as i64));
         iface.update_ip_addrs(|ips|{for a in addresses{let _=ips.push(a);}let _=ips.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address::from(link_local(mac.0))),64));});
         let g=self.network.gateway;iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(g[0],g[1],g[2],g[3])).map_err(|_|Error::Config)?;
+        let _=iface.join_multicast_group(IpAddress::v4(224,0,0,251));
+        let _=iface.join_multicast_group(IpAddress::Ipv6(Ipv6Address::new(0xff02,0,0,0,0,0,0,0xfb)));
         self.iface=iface;
         let six=Six{rdnss:[None;v6config::MAX_RESOLVERS],dhcp6,ask:false,xid:0,started:0,next_at:0,timeout:0,dhcp_resolvers:[None;v6config::MAX_RESOLVERS],refresh_at:None};
         self.open=Some(Open{tcp,udp:alloc::vec::Vec::new(),dns,dhcp,lease:None,dns_servers:[None;4],

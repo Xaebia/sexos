@@ -313,10 +313,17 @@ struct Six{next:u8,src:[u8;16],dst:[u8;16],body:Vec<u8>}
 fn parse6(f:&Frame)->Option<Six>{
  let v=&f.bytes[..f.length];if v.get(12..14)!=Some(&[0x86,0xdd]){return None;}
  let n=u16::from_be_bytes([v[18],v[19]])as usize;let (src,dst):([u8;16],[u8;16])=(v[22..38].try_into().unwrap(),v[38..54].try_into().unwrap());
- let body=v[54..54+n].to_vec();
- let mut pseudo=Vec::from(&src[..]);pseudo.extend_from_slice(&dst);pseudo.extend_from_slice(&(n as u32).to_be_bytes());pseudo.extend_from_slice(&[0,0,0,v[20]]);pseudo.extend_from_slice(&body);
+ let mut next=v[20];
+ let mut body=&v[54..54+n];
+ // Skip Hop-by-Hop Options extension header (e.g. MLDv2 reports when multicast is joined).
+ if next==0&&body.len()>=8{
+  let hbh_len=(body[1] as usize+1)*8;
+  if hbh_len<=body.len(){next=body[0];body=&body[hbh_len..];}
+ }
+ let body=body.to_vec();
+ let mut pseudo=Vec::from(&src[..]);pseudo.extend_from_slice(&dst);pseudo.extend_from_slice(&(body.len() as u32).to_be_bytes());pseudo.extend_from_slice(&[0,0,0,next]);pseudo.extend_from_slice(&body);
  assert_eq!(sum(&pseudo),0,"upper-layer checksum");
- Some(Six{next:v[20],src,dst,body})
+ Some(Six{next,src,dst,body})
 }
 fn router_advert()->Vec<u8>{
  let mut b=vec![134,0,0,0,64,0,0x07,0x08,0,0,0,0,0,0,0,0,1,1];b.extend_from_slice(&PEER);
@@ -1165,4 +1172,39 @@ fn max_dns_queries_capacity_returns_busy_without_dropping_active_slots() {
     e.open_release_slot(slots[0]);
     let replacement = e.open_resolve_slot(b"host-overflow.example", false).expect("slot freed after release");
     assert_ne!(replacement, 0);
+}
+
+#[test]
+fn mdns_multicast_224_0_0_251_udp_rx_and_tx_work() {
+    let (mut e, mut now) = slaac();
+    e.submit_frame(&arp()).unwrap();
+    tick(&mut e, &mut now);
+
+    let s = e.open_add_udp().unwrap();
+    assert_eq!(e.open_udp_bind(s, 5353), Ok(5353));
+
+    // Outbound multicast query to 224.0.0.251:5353 maps to Ethernet 01:00:5e:00:00:fb without ARP.
+    assert_eq!(e.open_udp_send(s, Address::V4([224, 0, 0, 251]), 5353, b"mdns-query"), Ok(true));
+    let mut tx_frame = None;
+    for _ in 0..4 {
+        now += 1;
+        e.advance(now);
+        while let Some(f) = e.take_frame() {
+            let b = &f.bytes[..f.length];
+            if b.len() >= 42 && b[12..14] == [8, 0] && b[23] == 17 && b[30..34] == [224, 0, 0, 251] {
+                tx_frame = Some(f);
+            }
+        }
+    }
+    let tx_frame = tx_frame.expect("multicast mDNS TX frame");
+    assert_eq!(&tx_frame.bytes[0..6], &[0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb]);
+
+    // Inbound multicast mDNS response to 224.0.0.251:5353 is accepted by smoltcp and delivered to port 5353.
+    let mut rx = udp(PEER_IP, [224, 0, 0, 251], 5353, 5353, b"mdns-reply");
+    rx[0..6].copy_from_slice(&[0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb]);
+    e.submit_frame(&rx).unwrap();
+    tick(&mut e, &mut now);
+    let mut out = [0u8; 64];
+    assert_eq!(e.open_udp_receive(s, &mut out), Ok(Some((Address::V4(PEER_IP), 5353, 10))));
+    assert_eq!(&out[..10], b"mdns-reply");
 }

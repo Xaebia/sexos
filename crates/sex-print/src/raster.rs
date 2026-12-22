@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 //! Raster pages for driverless printers: PWG Raster (PWG 5102.4, `image/pwg-raster`,
 //! sync word `RaS2`) and Apple URF (`image/urf`, `UNIRAST`).
 //!
