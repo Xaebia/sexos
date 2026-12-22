@@ -13,12 +13,56 @@ Puts `prism` into the disk program store, boots, types `run prism about:check` i
 * `hi` typed on the keyboard reaches the page's text field (`[prism.title] typed hi`) and
   F2 arrives as the web names it (`[prism.title] key F2 113`).
 
+Then the network, on SexOS's own stack, against a small site this script serves:
+`run +net prism http://10.0.2.2:PORT/net/`. The address redirects and sets a cookie; the
+page behind it wants the cookie back and brings a packed style sheet, a script, a
+picture, a request made while the script waits and one made with fetch. The title the
+page ends with says each of them arrived (`net ok css=7px img=3 cookie=seen=1 sync=42
+fetch=42`).
+
 It reports what the run said even when it fails: a first-run fault is a result. The
 screen is kept as prism.png beside the logs."""
-import argparse,os,re,shutil,sys,time
+import argparse,gzip,http.server,os,re,shutil,struct,sys,threading,time,zlib
 from pathlib import Path
 os.environ.setdefault('SEXOS_GATE_BOUND','900')
 os.environ.setdefault('SEXOS_GATE_MEMORY','4G')
+def png(w,h,rgb):
+ raw=b''.join(b'\0'+bytes(rgb)*w for _ in range(h))
+ def chunk(kind,data):return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data))
+ return b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(raw))+chunk(b'IEND',b'')
+PAGE=b"""<!doctype html><meta charset=utf-8><title>net loading</title><link rel=stylesheet href=style.css>
+<p>Prism network check</p><img id=p src=dot.png><script src=code.js></script>"""
+CODE=b"""var x=new XMLHttpRequest();x.open('GET','data.json',false);x.send();var sync=JSON.parse(x.responseText).n;
+var img=document.getElementById('p');
+function done(){fetch('data.json').then(function(r){return r.json()}).then(function(d){
+ document.title='net ok css='+getComputedStyle(document.body).marginLeft+' img='+img.naturalWidth+' cookie='+document.cookie+' sync='+sync+' fetch='+d.n})
+ .catch(function(e){document.title='net fetch failed '+e})}
+if(img.complete&&img.naturalWidth)done();else{img.onload=done;img.onerror=function(){document.title='net picture failed'}}"""
+asked=[]
+class Handler(http.server.BaseHTTPRequestHandler):
+ protocol_version='HTTP/1.1'
+ def send(self,code,body=b'',kind='text/html; charset=utf-8',extra=()):
+  self.send_response(code);self.send_header('Content-Type',kind);self.send_header('Content-Length',str(len(body)))
+  for k,v in extra:self.send_header(k,v)
+  self.end_headers();self.wfile.write(body)
+ def do_GET(self):
+  path=self.path.split('?')[0];asked.append(path)
+  if path=='/net/':return self.send(302,extra=[('Location','/net/site/page'),('Set-Cookie','seen=1; Path=/')])
+  if not path.startswith('/net/site/'):return self.send(404,b'not here')
+  if 'seen=1' not in self.headers.get('Cookie',''):return self.send(403,b'<title>net no cookie</title>no cookie came back')
+  name=path.removeprefix('/net/site/')
+  if name=='page':return self.send(200,PAGE)
+  if name=='style.css':return self.send(200,gzip.compress(b'body{margin-left:7px;background:#fff}'),'text/css',[('Content-Encoding','gzip')])
+  if name=='code.js':return self.send(200,CODE,'text/javascript')
+  if name=='dot.png':return self.send(200,png(3,3,(255,0,0)),'image/png')
+  if name=='data.json':return self.send(200,b'{"n":42}','application/json')
+  self.send(404,b'not here')
+ def log_message(self,*a):pass
+class Quiet(http.server.ThreadingHTTPServer):daemon_threads=True
+server=Quiet(('127.0.0.1',0),Handler);PORT=server.server_address[1]
+threading.Thread(target=server.serve_forever,daemon=True).start()
+os.environ['SEXOS_GATE_NIC']='-netdev user,id=n0 -device e1000e,netdev=n0'
+KEYS={' ':'spc',':':'shift-semicolon','/':'slash','.':'dot','+':'shift-equal','-':'minus'}
 from install_program import install
 from quil_autosave_gate import boot
 def main():
@@ -48,7 +92,7 @@ def main():
  try:
   g['wait'](r'\[app.private.retired\] target=41 ',0,180)
   s=len(t());g['focus'](153);time.sleep(.5)
-  for k in 'run prism about:check':q.key({' ':'spc',':':'shift-semicolon'}.get(k,k));time.sleep(.05)
+  for k in 'run prism about:check':q.key(KEYS.get(k,k));time.sleep(.05)
   q.key('ret')
   try:
    ready=g['wait'](r'\[prism\.ready\] target=(\d+) task=(\d+) fonts=(\d+) size=(\d+)x(\d+)\n',s,600)
@@ -71,6 +115,14 @@ def main():
    g['wait'](r'\[prism\.title\] typed hi\n',k,120)
    q.key('f2');g['wait'](r'\[prism\.title\] key F2 113\n',k,60)
    time.sleep(1);shot('prism-typed')
+   # The network.
+   n=len(t());g['focus'](153);time.sleep(.5)
+   for k in f'run +net prism http://10.0.2.2:{PORT}/net/':q.key(KEYS.get(k,k));time.sleep(.05)
+   q.key('ret')
+   try:
+    g['wait'](r'\[prism\.title\] net ok css=7px img=3 cookie=seen=1 sync=42 fetch=42\n',n,300)
+   finally:
+    print(f'[prism.gate] the site was asked for: {asked}',flush=True);time.sleep(1);shot('prism-net')
    text=t()[s:];assert '[std.abort]' not in text and 'KERNEL PANIC' not in text and 'KERNEL PAGE FAULT' not in text and 'panicked' not in text,'a fault after the checks passed'
   except Exception as e:
    time.sleep(2);shot('prism-failed');said=''.join(l+'\n' for l in t()[s:].split('\n') if keep.search(l))[-8000:]
