@@ -175,6 +175,16 @@ impl Context {
     }
 }
 
+/// Gives the lane back when the program is done with the GPU, not only when its
+/// window closes (x17 v604: a finished `zebra run` kept 2 GiB of VRAM until then, so
+/// the next program fell back to the CPU). Close comes before the pinned memory
+/// below is freed, so the GPU never sees freed pages.
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        let _ = call(v3::Call::Close { epoch: self.epoch });
+    }
+}
+
 impl Gpu {
     /// Opens a session (the first free program lane) with a compute and a bind context.
     pub fn open() -> Result<Gpu, &'static str> {
