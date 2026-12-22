@@ -61,6 +61,40 @@ pub mod op {
     pub const LOOP_MERGE: u16 = 246;
     pub const CONTROL_BARRIER: u16 = 224;
     pub const GROUP_NON_UNIFORM_F_ADD: u16 = 350;
+    pub const GROUP_NON_UNIFORM_ELECT: u16 = 333;
+    pub const GROUP_NON_UNIFORM_ALL: u16 = 334;
+    pub const GROUP_NON_UNIFORM_ANY: u16 = 335;
+    pub const GROUP_NON_UNIFORM_ALL_EQUAL: u16 = 336;
+    pub const GROUP_NON_UNIFORM_BROADCAST: u16 = 337;
+    pub const GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
+    pub const GROUP_NON_UNIFORM_BALLOT: u16 = 339;
+    pub const GROUP_NON_UNIFORM_INVERSE_BALLOT: u16 = 340;
+    pub const GROUP_NON_UNIFORM_BALLOT_BIT_EXTRACT: u16 = 341;
+    pub const GROUP_NON_UNIFORM_BALLOT_BIT_COUNT: u16 = 342;
+    pub const GROUP_NON_UNIFORM_BALLOT_FIND_LSB: u16 = 343;
+    pub const GROUP_NON_UNIFORM_BALLOT_FIND_MSB: u16 = 344;
+    pub const GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
+    pub const GROUP_NON_UNIFORM_SHUFFLE_XOR: u16 = 346;
+    pub const GROUP_NON_UNIFORM_SHUFFLE_UP: u16 = 347;
+    pub const GROUP_NON_UNIFORM_SHUFFLE_DOWN: u16 = 348;
+    pub const GROUP_NON_UNIFORM_I_ADD: u16 = 349;
+    pub const GROUP_NON_UNIFORM_I_MUL: u16 = 351;
+    pub const GROUP_NON_UNIFORM_F_MUL: u16 = 352;
+    pub const GROUP_NON_UNIFORM_S_MIN: u16 = 353;
+    pub const GROUP_NON_UNIFORM_U_MIN: u16 = 354;
+    pub const GROUP_NON_UNIFORM_F_MIN: u16 = 355;
+    pub const GROUP_NON_UNIFORM_S_MAX: u16 = 356;
+    pub const GROUP_NON_UNIFORM_U_MAX: u16 = 357;
+    pub const GROUP_NON_UNIFORM_F_MAX: u16 = 358;
+    pub const GROUP_NON_UNIFORM_BITWISE_AND: u16 = 359;
+    pub const GROUP_NON_UNIFORM_BITWISE_OR: u16 = 360;
+    pub const GROUP_NON_UNIFORM_BITWISE_XOR: u16 = 361;
+    pub const GROUP_NON_UNIFORM_LOGICAL_AND: u16 = 362;
+    pub const GROUP_NON_UNIFORM_LOGICAL_OR: u16 = 363;
+    pub const GROUP_NON_UNIFORM_LOGICAL_XOR: u16 = 364;
+    pub const BIT_REVERSE: u16 = 204;
+    pub const SWITCH: u16 = 251;
+    pub const BIT_COUNT: u16 = 205;
     pub const F_MUL: u16 = 133;
     pub const SHIFT_RIGHT_LOGICAL: u16 = 194;
     pub const SHIFT_RIGHT_ARITHMETIC: u16 = 195;
@@ -86,6 +120,55 @@ pub mod op {
     pub const BRANCH: u16 = 249;
     pub const BRANCH_CONDITIONAL: u16 = 250;
     pub const RETURN: u16 = 253;
+    // Stage V4: the rest of what llama.cpp's and Magnitude's compute shaders use.
+    pub const UNDEF: u16 = 1;
+    pub const CONSTANT_NULL: u16 = 46;
+    pub const VECTOR_SHUFFLE: u16 = 79;
+    pub const COMPOSITE_CONSTRUCT: u16 = 80;
+    pub const COMPOSITE_INSERT: u16 = 82;
+    pub const CONVERT_F_TO_U: u16 = 109;
+    pub const CONVERT_F_TO_S: u16 = 110;
+    pub const CONVERT_S_TO_F: u16 = 111;
+    pub const S_NEGATE: u16 = 126;
+    pub const F_NEGATE: u16 = 127;
+    pub const U_CONVERT: u16 = 113;
+    pub const S_CONVERT: u16 = 114;
+    pub const F_CONVERT: u16 = 115;
+    pub const S_DIV: u16 = 135;
+    pub const S_REM: u16 = 138;
+    pub const S_MOD: u16 = 139;
+    pub const VECTOR_TIMES_SCALAR: u16 = 142;
+    pub const DOT: u16 = 148;
+    pub const IS_NAN: u16 = 156;
+    pub const IS_INF: u16 = 157;
+    pub const LOGICAL_EQUAL: u16 = 164;
+    pub const LOGICAL_NOT_EQUAL: u16 = 165;
+    pub const LOGICAL_OR: u16 = 166;
+    pub const LOGICAL_AND: u16 = 167;
+    pub const LOGICAL_NOT: u16 = 168;
+    pub const SELECT: u16 = 169;
+    pub const F_ORD_EQUAL: u16 = 180;
+    pub const F_UNORD_EQUAL: u16 = 181;
+    pub const F_ORD_NOT_EQUAL: u16 = 182;
+    pub const F_UNORD_NOT_EQUAL: u16 = 183;
+    pub const F_UNORD_LESS_THAN: u16 = 185;
+    pub const F_UNORD_GREATER_THAN: u16 = 187;
+    pub const F_ORD_LESS_THAN_EQUAL: u16 = 188;
+    pub const F_UNORD_LESS_THAN_EQUAL: u16 = 189;
+    pub const F_ORD_GREATER_THAN_EQUAL: u16 = 190;
+    pub const F_UNORD_GREATER_THAN_EQUAL: u16 = 191;
+    pub const NOT: u16 = 200;
+    pub const ATOMIC_LOAD: u16 = 227;
+    pub const ATOMIC_STORE: u16 = 228;
+    pub const ATOMIC_EXCHANGE: u16 = 229;
+    pub const ATOMIC_COMPARE_EXCHANGE: u16 = 230;
+    pub const ATOMIC_I_ADD: u16 = 234;
+    pub const ATOMIC_I_SUB: u16 = 235;
+    pub const ATOMIC_S_MIN: u16 = 236;
+    pub const ATOMIC_U_MIN: u16 = 237;
+    pub const ATOMIC_S_MAX: u16 = 238;
+    pub const ATOMIC_U_MAX: u16 = 239;
+    pub const PHI: u16 = 245;
 }
 
 pub mod storage {
@@ -128,6 +211,33 @@ pub const GLSL_FMAX: u32 = 40;
 pub const GLSL_FMA: u32 = 50;
 /// GLSL.std.450 `UnpackHalf2x16`.
 pub const GLSL_UNPACK_HALF_2X16: u32 = 62;
+/// More GLSL.std.450 instructions (stage V4).
+pub mod glsl {
+    pub const TRUNC: u32 = 3;
+    pub const F_ABS: u32 = 4;
+    pub const S_ABS: u32 = 5;
+    pub const FLOOR: u32 = 8;
+    pub const CEIL: u32 = 9;
+    pub const FRACT: u32 = 10;
+    pub const TANH: u32 = 21;
+    pub const POW: u32 = 26;
+    pub const LOG: u32 = 28;
+    pub const EXP2: u32 = 29;
+    pub const LOG2: u32 = 30;
+    pub const SQRT: u32 = 31;
+    pub const F_MIN: u32 = 37;
+    pub const U_MIN: u32 = 38;
+    pub const S_MIN: u32 = 39;
+    pub const U_MAX: u32 = 41;
+    pub const S_MAX: u32 = 42;
+    pub const F_CLAMP: u32 = 43;
+    pub const U_CLAMP: u32 = 44;
+    pub const S_CLAMP: u32 = 45;
+    pub const F_MIX: u32 = 46;
+    pub const FIND_I_LSB: u32 = 73;
+    pub const FIND_S_MSB: u32 = 74;
+    pub const FIND_U_MSB: u32 = 75;
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
