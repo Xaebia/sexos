@@ -354,7 +354,10 @@ impl Browser {
                         }
                         if ex.idle(&self.http_mux) > 64 { super::pause() } else if ex.idle(&self.http_mux) > 0 { sex_pdx::sys_yield() }
                     }
-                    if let Ok(t) = sex_fetch::Url::parse(&p.url) {
+                    // Same rule as landed(): a framed third-party page sets no cookies.
+                    let kind = p.kind.unwrap_or(sex_shields::Kind::Other);
+                    if let Some(t) = sex_fetch::Url::parse(&p.url).ok()
+                        .filter(|t| p.script.is_none() && super::cookie_ok(&self.shields, &self.top_url(kind), t, kind)) {
                         let mut jar = self.jar.borrow_mut();
                         for c in head.all("set-cookie") { jar.store(&t, c, super::wall()); }
                     }
