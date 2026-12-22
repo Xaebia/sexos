@@ -882,6 +882,16 @@ impl V3FixtureChannel<'_> {
         Ok((self.put + V3_RING_ENTRIES - get) % V3_RING_ENTRIES)
     }
 
+    /// The GPU's fetch index, the published put, and the GPFIFO entry at the fetch
+    /// index (what a stalled channel is stuck behind).
+    pub fn fifo_state(&self, mmio: &mut impl Mmio) -> Result<(u32, u32, u64), Error> {
+        let (get, put) = self.userd.snapshot_indices(mmio)?;
+        let at = RING_OFFSET + (get % V3_RING_ENTRIES) as usize * 8;
+        let entry = u64::from(read_owned_word(&self.command, at))
+            | (u64::from(read_owned_word(&self.command, at + 4)) << 32);
+        Ok((get, put, entry))
+    }
+
     /// Room for `need` more entries now (staged ones count until the GPU fetches them).
     pub fn has_room(&self, mmio: &mut impl Mmio, need: u32) -> Result<bool, Error> {
         Ok(self.pending(mmio)? + need < V3_SLOTS)
