@@ -1524,7 +1524,14 @@ fn serve_until_release(
             park()
         }
         diagnostics.tick(session, bar0, hotplug, true);
-        if sex_pdx::sys_wait_self_ticks(sex_pdx::SELF_WAIT_MAX_TICKS).is_err() { park() }
+        // A client that only polls its status page sees work finish without kicking
+        // again: republish here, and look again in 1 ms while work is in flight.
+        #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+        let in_flight = nvk_rt.as_deref().is_some_and(|rt| rt.service.refresh_status());
+        #[cfg(not(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels"))))]
+        let in_flight = false;
+        let ticks = if in_flight { 1 } else { sex_pdx::SELF_WAIT_MAX_TICKS };
+        if sex_pdx::sys_wait_self_ticks(ticks).is_err() { park() }
     }
 }
 
