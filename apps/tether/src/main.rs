@@ -1522,6 +1522,20 @@ impl TetherApp {
                 rpc_ok_json(id, "{\"queued_for_review\":true}")
             }
             RpcMethod::OtaPush => {
+                if json_get_bool(req_json, "confirm") == Some(true) {
+                    let mut out = vec![0u8; 4096];
+                    match files::update(window, b"confirm\0", &mut out) {
+                        Ok((status, n)) => {
+                            let report = String::from_utf8_lossy(&out[..n]).into_owned();
+                            if status == sex_pdx::fs::DENIED {
+                                rpc_err_json(id, "ota_confirm_refused", report.trim())
+                            } else {
+                                rpc_ok_json(id, &format!("{{\"state\":\"confirmed\",\"report\":\"{}\"}}", json_escape(report.trim())))
+                            }
+                        }
+                        Err(e) => rpc_err_json(id, "fs_error", &format!("confirm failed: {:?}", e)),
+                    }
+                } else {
                 // Files checks the release signature, the version and the image, then writes
                 // the slot that is not running and points the boot menu at it for one try.
                 let index = json_get_str(req_json, "index").unwrap_or_else(|| String::from("/sexos-update.txt"));
@@ -1550,6 +1564,7 @@ impl TetherApp {
                         }
                     }
                     Err(e) => rpc_err_json(id, "fs_error", &format!("update failed: {:?}", e)),
+                }
                 }
             }
             RpcMethod::Console => self.console_line(id, req_json),
