@@ -67,8 +67,8 @@ def main():
   for _ in range(5):q.key('pgup');time.sleep(.3)
   g['wait'](r'\[files\.pkg\.settings\] op=15 arg=\n',s,30)
   g['wait'](r'\[settings\.grants\] status=0 rows=1\n',s,30)
-  # Two first-run settings, then chello's network row; Left takes it away.
-  time.sleep(.3);q.key('down');time.sleep(.3);q.key('down');time.sleep(.3)
+  # Two first-run settings and the crash-report opt-in, then chello's network row; Left takes it away.
+  time.sleep(.3);q.key('down');time.sleep(.3);q.key('down');time.sleep(.3);q.key('down');time.sleep(.3)
   s=len(t());q.key('left')
   g['wait'](r'\[files\.pkg\.settings\] op=4 arg=chello\n',s,30)
   g['wait'](r'\[files\.pkg\.consent\] program=chello answered=1 allowed=0\n',s,30)
