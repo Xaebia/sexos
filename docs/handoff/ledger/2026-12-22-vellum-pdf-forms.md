@@ -17,4 +17,10 @@
 - Vellum app: Ctrl+E on a Reader-extended form removes the usage rights and fills;
   certified forms that allow filling open too. `vellum --forms-selftest` is the x17 check
   (`scripts/x17/checks/`).
-- Not yet: encrypted PDFs (2 pdf.js test files), XFA-only forms.
+- vellum-edit: encrypted PDFs (standard security handler, revisions 2-6: RC4 40-128,
+  AES-128, AES-256) open when the user password is empty, or the owner password is
+  (print/copy-protected files). Strings and streams decrypt as objects load; objects an
+  edit writes are encrypted with the same key (deterministic AES IVs); a signature's
+  /Contents is never encrypted. Files that need a password are still refused. Seven
+  encrypted files joined the corpus (47 in all, every one at 100%).
+- Not yet: opening with a typed password, XFA-only forms.

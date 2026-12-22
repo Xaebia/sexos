@@ -8,11 +8,14 @@
 //! filesystem, no clock: dates are passed in as [`PdfDate`].
 //!
 //! Coordinates are PDF user space of the page (points, origin bottom-left, before `/Rotate`).
-//! Encrypted files are refused ([`Error::Encrypted`]).
+//! Files encrypted with the standard security handler open when the user password is
+//! empty (RC4, AES-128, AES-256); edits are encrypted the same way. Files that need a
+//! password are refused ([`Error::Encrypted`]).
 
 mod annot;
 pub mod cos;
 pub mod cms;
+mod crypt;
 mod doc;
 mod filters;
 mod form;

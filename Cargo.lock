@@ -15084,8 +15084,10 @@ dependencies = [
 name = "vellum-edit"
 version = "0.1.0"
 dependencies = [
+ "aes 0.8.4",
  "hayro",
  "lopdf",
+ "md-5 0.10.6",
  "miniz_oxide 0.9.1",
  "p256",
  "sha2 0.10.9",

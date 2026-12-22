@@ -45,3 +45,12 @@ c0ce611fedd25b47b78ef8bc10a4f91c4382030f32f420e7f819f778bfb57ec1  Hopding/pdf-li
 721943816dfa9c02ca496e620cb16c9b24d0efb8e63967bbcb6b0f3079875399  py-pdf/pypdf@3b2749bea089be88bd2a0f90ce0466463061d9d2:resources/form_acrobatReader.pdf  pypdf-form_acrobatReader.pdf
 c8ec415fbd931ed699737c5891d5d8896fd98d13e904171cb698d4da9a4263bf  py-pdf/pypdf@3b2749bea089be88bd2a0f90ce0466463061d9d2:resources/form_evince.pdf  pypdf-form_evince.pdf
 9105eeef8c8cafdb141b7edd768a5e08adffe320d1d4f89e1a7112a2b37d1c57  py-pdf/pypdf@3b2749bea089be88bd2a0f90ce0466463061d9d2:resources/libreoffice-form.pdf  pypdf-libreoffice-form.pdf
+# Encrypted PDFs that open without a password (RC4 40/128, AES-128, AES-256 R5/R6); issue17069
+# is also signed, so Vellum leaves it unchanged.
+6cae9391e37b942fbf61685ad603806514940c4af64f4611ec79651b20052202  py-pdf/pypdf@3b2749bea089be88bd2a0f90ce0466463061d9d2:resources/encryption/r2-empty-password.pdf  pypdf-enc-r2-empty-password.pdf
+c519fef79688ba8b853d33087f883a5320902deea7a1e2ba776245ec98d15296  py-pdf/pypdf@3b2749bea089be88bd2a0f90ce0466463061d9d2:resources/encryption/r3-empty-password.pdf  pypdf-enc-r3-empty-password.pdf
+26bc009957639957d7fd9b49f17e123deb60bfca8617c5b0a3f6de25eef30e34  py-pdf/pypdf@3b2749bea089be88bd2a0f90ce0466463061d9d2:resources/encryption/r4-owner-password.pdf  pypdf-enc-r4-owner-password.pdf
+c3912034dff56b49de02e3e83861e04cdf86f73273ac2a956183bb7b7b4a92b1  py-pdf/pypdf@3b2749bea089be88bd2a0f90ce0466463061d9d2:resources/encryption/r5-empty-password.pdf  pypdf-enc-r5-empty-password.pdf
+ec9f1792e85a2dcad4d76c46505b87f62fe9e2bbbf167e1d5386b1d0576df468  py-pdf/pypdf@3b2749bea089be88bd2a0f90ce0466463061d9d2:resources/encryption/r6-empty-password.pdf  pypdf-enc-r6-empty-password.pdf
+89e45c197f42ce7159f1485e0841d8716a51e1375f4eab53068961c6f10c0724  py-pdf/pypdf@3b2749bea089be88bd2a0f90ce0466463061d9d2:resources/encryption/r6-owner-password.pdf  pypdf-enc-r6-owner-password.pdf
+338fa82e5d4ee20033967eafb229d3b64a38edd0465421592800165b94003dac  mozilla/pdf.js@fee7cd0a70f98f3b3daed070ea6a3e16596b842d:test/pdfs/issue17069.pdf  pdfjs-issue17069.pdf

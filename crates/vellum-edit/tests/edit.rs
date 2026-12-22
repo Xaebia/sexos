@@ -1002,3 +1002,45 @@ fn rewritten_objects_keep_every_digit() {
     let back = Editor::open(saved).unwrap();
     assert_eq!(back.page_info(0).unwrap().media_box, [0.0, 0.0, 595.303937007874, 841.889763779528]);
 }
+
+/// Forms encrypted without an open password (pypdf's resources/form.pdf, BSD-3-Clause,
+/// encrypted by pypdf with an owner password only): they open, fill, save encrypted, and
+/// an independent reader decrypts the new value.
+#[test]
+fn encrypted_forms_fill_and_stay_encrypted() {
+    for (name, bytes) in [
+        ("rc4-128", &include_bytes!("fixtures/encrypted-rc4-128.pdf")[..]),
+        ("aes-128", &include_bytes!("fixtures/encrypted-aes-128.pdf")[..]),
+        ("aes-256", &include_bytes!("fixtures/encrypted-aes-256.pdf")[..]),
+    ] {
+        let mut editor = Editor::open(bytes.to_vec()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        editor.set_field("foo", FieldValue::Text("Filled (encrypted)".into())).unwrap();
+        let saved = editor.save_incremental().unwrap();
+        assert!(saved.starts_with(bytes), "{name}: incremental");
+        assert!(!saved.windows(18).any(|w| w == b"Filled (encrypted)"), "{name}: the value is written encrypted");
+        let back = Editor::open(saved.clone()).unwrap();
+        let foo = back.fields().unwrap().into_iter().find(|f| f.name == "foo").unwrap();
+        assert_eq!(foo.value, FieldValue::Text("Filled (encrypted)".into()), "{name}");
+        let mut doc = lopdf::Document::load_mem(&saved).unwrap();
+        if doc.is_encrypted() { doc.decrypt("").unwrap(); }
+        let acro = doc.catalog().unwrap().get(b"AcroForm").unwrap().clone();
+        let acro = match acro { lopdf::Object::Reference(r) => doc.get_dictionary(r).unwrap().clone(), lopdf::Object::Dictionary(d) => d, _ => panic!() };
+        let field = doc.get_dictionary(acro.get(b"Fields").unwrap().as_array().unwrap()[0].as_reference().unwrap()).unwrap();
+        assert_eq!(field.get(b"V").unwrap().as_str().unwrap(), b"Filled (encrypted)", "{name}: lopdf reads it");
+    }
+}
+
+/// A file that needs a password to open is still refused.
+#[test]
+fn files_needing_a_password_are_refused() {
+    let enc = "<< /Filter /Standard /V 2 /R 3 /Length 128 /P -4 /O <00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff> /U <00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff> >>";
+    let mut pdf = fixtures::build(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+        (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>".into()),
+        (4, enc.into()),
+    ], Style::Table, 1);
+    let at = pdf.windows(7).rposition(|w| w == b"/Root 1").unwrap();
+    pdf.splice(at..at, b"/Encrypt 4 0 R ".iter().copied());
+    assert!(matches!(Editor::open(pdf), Err(vellum_edit::Error::Encrypted)));
+}
