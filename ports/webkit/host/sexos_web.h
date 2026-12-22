@@ -107,6 +107,36 @@ size_t sexos_web_view_url(const sexos_web_view*, char* out, size_t capacity);
  * pixel in memory order B, G, R, X, `stride` bytes a row. Returns 1 when painted. */
 int sexos_web_view_paint(sexos_web_view*, uint8_t* pixels, int width, int height, int stride);
 
+/* Video and sound. The host decodes and plays; the engine asks how far it is (`state`,
+ * about sixty times a second for each open stream) and for the current picture when the
+ * page paints. Nothing here may block. Without a host, or in a build without video,
+ * pages are told no stream can play. */
+struct sexos_web_media_state {
+    int ready;        /* 0 nothing yet, 1 size and length known, 2 a picture or sound to show now, 3 enough to play on */
+    int failed;       /* 0 no, 1 the stream cannot be played, 2 the network failed */
+    int ended;
+    int has_video, has_audio;
+    int width, height; /* of the pictures `frame` gives */
+    double duration;  /* seconds; below 0 for a stream with no end */
+    double time;      /* seconds played to */
+    double buffered;  /* seconds from the start that are here */
+    uint64_t frame;   /* changes with every new picture; 0 before the first */
+};
+struct sexos_web_media_host {
+    void* context;
+    /* Opens a stream; 0 when it cannot. It starts paused. */
+    uint64_t (*open)(void* context, const char* url, const char* referrer);
+    void (*close)(void* context, uint64_t stream);
+    void (*play)(void* context, uint64_t stream, int playing);
+    void (*seek)(void* context, uint64_t stream, double seconds);
+    void (*volume)(void* context, uint64_t stream, float volume, int muted);
+    void (*rate)(void* context, uint64_t stream, double rate);
+    void (*state)(void* context, uint64_t stream, struct sexos_web_media_state* out);
+    /* The current picture as BGRX, `width` x `height` as `state` gave them. 0 when there is none. */
+    int (*frame)(void* context, uint64_t stream, uint8_t* pixels, int width, int height, int stride);
+};
+void sexos_web_set_media(const struct sexos_web_media_host* host);
+
 /* Input, in view coordinates (CSS pixels from the view's top left). */
 enum {
     SEXOS_WEB_SHIFT = 1, SEXOS_WEB_CONTROL = 2, SEXOS_WEB_ALT = 4, SEXOS_WEB_SUPER = 8,

@@ -14,7 +14,7 @@ pub struct SexOSPlatformHost {
     available_x: c_int, available_y: c_int, available_width: c_int, available_height: c_int,
     public_suffix: Option<extern "C" fn(*mut c_void, *const c_char) -> usize>,
 }
-extern "C" { fn sexos_platform_set_host(host: *const SexOSPlatformHost); }
+unsafe extern "C" { fn sexos_platform_set_host(host: *const SexOSPlatformHost); }
 
 fn kind(p: *const c_char) -> &'static [u8] { if p.is_null() { b"" } else { unsafe { CStr::from_ptr(p) }.to_bytes() } }
 

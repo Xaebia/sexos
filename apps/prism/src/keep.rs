@@ -19,7 +19,7 @@ pub struct sexos_web_storage_host {
     read: Option<extern "C" fn(*mut c_void, *const c_char, *mut u8, usize) -> usize>,
     write: Option<extern "C" fn(*mut c_void, *const c_char, *const u8, usize)>,
 }
-extern "C" { fn sexos_web_set_storage(host: *const sexos_web_storage_host); }
+unsafe extern "C" { fn sexos_web_set_storage(host: *const sexos_web_storage_host); }
 
 pub struct Keep {
     window: *mut Window,

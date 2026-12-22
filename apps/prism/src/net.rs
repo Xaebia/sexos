@@ -25,7 +25,7 @@ pub struct SexOSNetworkHost {
     set_cookie: Option<extern "C" fn(*mut c_void, *const c_char, *const c_char, *const c_char, c_int)>,
 }
 
-extern "C" {
+unsafe extern "C" {
     fn sexos_network_set_host(host: *const SexOSNetworkHost);
     fn sexos_network_response(load: u64, status: c_int, headers: *const c_char);
     fn sexos_network_data(load: u64, bytes: *const u8, length: usize);

@@ -2,7 +2,7 @@
 //! One window: a toolbar on top and the page under it, both drawn by the engine. The
 //! toolbar is a small page of Prism's own (bar.html); the loop carries events in to
 //! whichever of the two they belong to, and pixels out.
-use crate::{engine as e, keep::Keep, keys, net::Net};
+use crate::{engine as e, keep::Keep, keys, media::Media, net::Net};
 use core::ffi::{c_char, c_int, c_void, CStr};
 use sex_app::Event;
 use sex_pdx::app_pointer::{Kind, Pointer};
@@ -178,6 +178,7 @@ pub fn run(start: Option<String>) {
         faces
     };
     let mut net = Net::install(window_at);
+    let mut media = Media::install(window_at);
     if let Some(text) = keep.cookies() { net.load_cookies(&text); }
     let mut cookies_checked = Instant::now();
 
@@ -307,6 +308,8 @@ pub fn run(start: Option<String>) {
             net_busy = net.step(window!());
             if !net.take_moved() { break; }
         }
+        // Streams a page plays: decode what is due, fetch what comes next.
+        net_busy |= media.step(window!());
         unsafe { e::sexos_web_pump() };
         // Cookies that changed go to Files, at most every two seconds.
         if cookies_checked.elapsed().as_millis() >= 2000 {

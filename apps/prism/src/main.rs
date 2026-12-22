@@ -34,7 +34,27 @@ mod desk;
 mod keep;
 #[cfg(webkit)]
 mod cache;
+#[cfg(webkit)]
 mod net;
+// Stream Tube's streaming player and its pipeline, as they are in its source: one
+// implementation of fetching ahead and pacing pictures for both programs.
+#[cfg(webkit)]
+extern crate alloc;
+#[cfg(webkit)]
+#[path = "../../streamtube/src/pipeline.rs"]
+mod pipeline;
+#[cfg(webkit)]
+#[path = "../../streamtube/src/redirect.rs"]
+mod redirect;
+// The player reads live playlists through this name; the reader itself is sex-youtube's.
+#[cfg(webkit)]
+mod native { pub use sex_youtube::hls_media; }
+#[cfg(webkit)]
+#[allow(dead_code)]
+#[path = "../../streamtube/src/player.rs"]
+mod player;
+#[cfg(webkit)]
+mod media;
 #[cfg(webkit)]
 mod view;
 

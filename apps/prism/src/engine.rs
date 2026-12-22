@@ -41,7 +41,7 @@ pub const CONTROL: c_int = 2;
 pub const ALT: c_int = 4;
 pub const BUTTON_NONE: c_int = -1;
 
-extern "C" {
+unsafe extern "C" {
     pub fn sexos_web_initialize();
     pub fn sexos_web_add_font(bytes: *const u8, length: usize) -> c_int;
     pub fn sexos_web_pump();

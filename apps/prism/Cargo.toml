@@ -6,7 +6,7 @@
 [package]
 name = "prism"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 license = "GPL-3.0-only"
 
 [[bin]]
@@ -20,8 +20,10 @@ sex-app = { path = "../../crates/sex-app", default-features = false }
 sex-pdx = { path = "../../crates/sex-pdx" }
 sex-font = { path = "../../crates/sex-font" }
 sex-fetch = { path = "../../crates/sex-fetch" }
+sex-media = { path = "../../crates/sex-media" }
 # The Public Suffix List, the same copy sex-fetch judges cookies by.
 psl = "2.1.249"
+sex-youtube = { path = "../../crates/sex-youtube" }
 
 [profile.release]
 panic = "abort"
