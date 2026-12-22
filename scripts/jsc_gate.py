@@ -31,7 +31,7 @@ def main():
  def run(line):
   g['focus'](153);time.sleep(.5)
   for k in line:
-   if k in SHIFTED:q.cmd('send-key',{'keys':[{'type':'qcode','data':'shift'},{'type':'qcode','data':SHIFTED[k]}],'hold-time':80})
+   if k in SHIFTED or k.isupper():q.cmd('send-key',{'keys':[{'type':'qcode','data':'shift'},{'type':'qcode','data':SHIFTED.get(k,k.lower())}],'hold-time':80})
    else:q.key(PLAIN.get(k,k))
    time.sleep(.05)
   q.key('ret')
