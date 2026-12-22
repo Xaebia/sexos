@@ -554,6 +554,8 @@ pub extern "C" fn _start() -> ! {
     let mut transfer_changes=0u64;
     let mut timed_waits=0u64;
     let mut net_irq=irq_wait::NetIrq::default();
+    #[cfg(feature="net-irq-wait-stats")]
+    let mut quiet_stats=irq_wait::QuietStats::default();
     let mut web=web::Service::new();let mut web_replies:[Option<(u32,u64)>;16]=[None;16];
     // `[net.engine]` every 10 s while frames move: queue depths and held frames, so a slow
     // or dropped connection shows whether the stack or the link was the bottleneck.
@@ -832,8 +834,25 @@ pub extern "C" fn _start() -> ! {
                     // Interrupt armed and nothing else to do: sleep until a frame,
                     // an IPC message or the transport's next timer granule.
                     if net_irq.armed&&!wifi_transport&&!restriction.pending()&&!preparing&&!reply_pending&&!seed.busy(){
+                        #[cfg(feature="net-irq-wait-stats")]
+                        let wait_start=sex_pdx::get_ticks();
                         sex_pdx::sys_wait_self_ticks(irq_wait::QUIET_TICKS).expect("BOOT_SELF_WAIT_AUTHORITY");
+                        #[cfg(feature="net-irq-wait-stats")]
+                        let wait_done=sex_pdx::get_ticks();
                         let bits=sex_pdx::device::irq_take();net_irq.slept(bits);
+                        #[cfg(feature="net-irq-wait-stats")]
+                        {
+                            quiet_stats.observe(bits,wait_done.saturating_sub(wait_start),irq_wait::QUIET_TICKS);
+                            let n=quiet_stats.sleeps;
+                            if n<=16||n%64==0{
+                                sex_pdx::serial_record!("[sexnet.irq.wait] phase=summary why={} n={} irq_early={} irq_late={} timer={} other={} sum={} min={} max={} bits_or={} last_bits={} quiet_ticks={}",
+                                    if n<=16{"first"}else{"every64"},n,
+                                    quiet_stats.irq_before_deadline,quiet_stats.irq_after_deadline,
+                                    quiet_stats.timer_deadline,quiet_stats.early_other,
+                                    quiet_stats.ticks_sum,quiet_stats.ticks_min,quiet_stats.ticks_max,
+                                    quiet_stats.bits_or,quiet_stats.last_bits,irq_wait::QUIET_TICKS);
+                            }
+                        }
                         if net_irq.took(bits){if let Some(d)=ethernet.as_mut().filter(|l|l.has_irq()){d.acknowledge_interrupts();}}
                         continue;
                     }
