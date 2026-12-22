@@ -18,12 +18,11 @@ A second build with the baseline and DFG JIT (`JSC_JIT=1`, workflow engine `jit`
   `mprotect`, so a page is never writable and executable at once.
 - One thread compiles (`useConcurrentJIT` off): an open page is not executable, so a
   compiler thread must not open a page the JavaScript thread runs in.
-- The gate's `--jit` step runs a function 200,000 times and wants a seal line and the
-  right sum.
+- The gate's `--jit` step runs a function 200,000 times and wants the right sum and a
+  DFG compile count above zero.
 
 ## Known gaps
 - SEAL refuses bytes that spell WRPKRU/XRSTOR; today that stops jsc with a message.
   The assembler must re-encode such constants.
-- The kernel prints a serial line per SEAL/OPEN call, which will dominate JIT time.
 - A second JavaScript thread needs thread suspension without signals.
 - No x17 run yet (needs an image with PR 1598).
