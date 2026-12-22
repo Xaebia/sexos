@@ -1,0 +1,5 @@
+name=coreutils
+program=coreutils
+version=0.13.0
+summary=uutils coreutils: cp, head, tail, sort, wc, cut, tr and 37 more file and text commands in one program
+license=MIT

@@ -574,6 +574,7 @@ pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
         104 => crate::scheduler::sched_syscall(rdi, rsi), // SYS_SCHED: the caller's own deadline class.
         105 => unsafe { crate::ipc_v2::syscall::endpoint_syscall(regs) }, // SYS_ENDPOINT: IPC v2 endpoints.
         106 => unsafe { crate::ipc_v2::syscall::notify_syscall(regs) }, // SYS_NOTIFY: IPC v2 notifications.
+        112 => unsafe { crate::world_snapshot::syscall(regs) }, // SYS_WORLD: L0 snapshot/restore of one program record.
 
         53 => { // PDX_WAIT_SELF: only this domain's own inbox/reply events.
             if rdi != 0 {

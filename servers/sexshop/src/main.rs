@@ -1,55 +1,86 @@
-#![no_std]
-#![no_main]
+// SPDX-License-Identifier: GPL-3.0-only
+//! Sexshop package-store PDX server (`0x31C..=0x31E`).
+#![cfg_attr(all(target_arch = "x86_64", target_os = "none"), no_std)]
+#![cfg_attr(all(target_arch = "x86_64", target_os = "none"), no_main)]
+#![cfg_attr(all(target_arch = "x86_64", target_os = "none"), feature(alloc_error_handler))]
 
-use sex_pdx::*;
-use core::panic::PanicInfo;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+mod guest {
+    extern crate alloc;
+    use core::panic::PanicInfo;
+    use linked_list_allocator::LockedHeap;
+    use sex_pdx::{pdx_listen, pdx_reply, sys_yield};
+    use sexshop::pdx::{authorize_op, caller_for_pd, dispatch, SexshopRequest};
+    use sexshop::storage::MemoryStore;
+    use sexshop::transactions::SexshopService;
+    use sexshop::{OP_SEXSHOP_GRAFT, OP_SEXSHOP_PRUNE, OP_SEXSHOP_QUERY};
 
-#[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    loop {}
-}
+    const HEAP_BYTES: usize = 1024 * 1024;
+    static mut HEAP: [u8; HEAP_BYTES] = [0; HEAP_BYTES];
 
-static mut REGISTRY: [([u8; 32], u32); 16] = [([0; 32], 0); 16];
-static mut REG_COUNT: usize = 0;
+    #[global_allocator]
+    static ALLOCATOR: LockedHeap = LockedHeap::empty();
 
-#[no_mangle]
-pub extern "C" fn _start() -> ! {
-    let mut name = [0u8; 32];
-    name[..7].copy_from_slice(b"sexshop");
-    unsafe { pdx_call(0, PDX_DISCOVER_SERVICE as u64, name.as_ptr() as u64, 0, 0) };
+    #[alloc_error_handler]
+    fn alloc_error_handler(_layout: core::alloc::Layout) -> ! {
+        sex_pdx::task_finish(1);
+    }
 
-    loop {
-        // NOTE: Stale API — PdxMessage has .type_id not .num. Does not compile.
-        // DO NOT ENABLE: requires sexshop protocol redesign before it can build.
-        let event = unsafe { pdx_listen_raw(0) };
+    #[panic_handler]
+    fn panic(_info: &PanicInfo) -> ! {
+        sex_pdx::task_finish(1);
+    }
 
-        if event.num == 0 {
-            unsafe { sys_yield(); }
-        } else if event.num == PDX_DISCOVER_SERVICE as u64 {
-            // Register logic
-            let name_ptr = event.arg0 as *const u8;
-            unsafe {
-                if REG_COUNT < 16 {
-                    let mut name = [0u8; 32];
-                    core::ptr::copy_nonoverlapping(name_ptr, name.as_mut_ptr(), 32);
-                    REGISTRY[REG_COUNT] = (name, event.caller_pd);
-                    REG_COUNT += 1;
-                }
+    #[no_mangle]
+    pub extern "C" fn _start() -> ! {
+        unsafe {
+            let heap_ptr = core::ptr::addr_of_mut!(HEAP) as *mut u8;
+            ALLOCATOR.lock().init(heap_ptr, HEAP_BYTES);
+        }
+        let mut service = SexshopService::new(MemoryStore::new());
+        let recovered = service
+            .recover_pending()
+            .map(|r| r.recovered)
+            .unwrap_or(0);
+        // Fail closed until Spindle / system Sexshop domain IDs are explicitly handed over.
+        let spindle_pd: u32 = 0;
+        let sexshop_pd: u32 = 0;
+        sex_pdx::serial_record!(
+            "[sexshop.ready] ops={:#x}..={:#x} recovered={}",
+            OP_SEXSHOP_GRAFT,
+            OP_SEXSHOP_QUERY,
+            recovered
+        );
+        loop {
+            let msg = pdx_listen();
+            if msg.type_id == 0 {
+                sys_yield();
+                continue;
             }
-        } else if event.num == 0x101 {
-            // Lookup logic (0x101 is discovery lookup)
-            let name_ptr = event.arg0 as *const [u8; 32];
-            let mut found = 0;
-            unsafe {
-                let name = *name_ptr;
-                for i in 0..REG_COUNT {
-                    if REGISTRY[i].0 == name {
-                        found = REGISTRY[i].1;
-                        break;
-                    }
-                }
+            let priv_tier = caller_for_pd(msg.caller_pd, spindle_pd, sexshop_pd);
+            if authorize_op(msg.type_id, priv_tier).is_err() {
+                service.record_denied();
+                let _ = pdx_reply(msg.caller_pd, u64::MAX);
+                continue;
             }
-            unsafe { pdx_reply(event.caller_pd, found as u64) };
+            let reply = match msg.type_id {
+                OP_SEXSHOP_QUERY => {
+                    let r = dispatch(&mut service, priv_tier, SexshopRequest::QueryStats);
+                    if r.status == 0 { r.cas_bytes } else { u64::MAX }
+                }
+                OP_SEXSHOP_GRAFT | OP_SEXSHOP_PRUNE => u64::MAX,
+                _ => u64::MAX,
+            };
+            let _ = pdx_reply(msg.caller_pd, reply);
         }
     }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+fn main() {
+    println!(
+        "sexshop-server: opcodes=0x{:x}..=0x{:x} (graft/prune/query)",
+        sexshop::OP_SEXSHOP_GRAFT,
+        sexshop::OP_SEXSHOP_QUERY
+    );
 }
