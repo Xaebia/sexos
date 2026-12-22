@@ -5,11 +5,16 @@
 //!   git init [DIR]
 //!   git clone URL [DIR]            (https:// through SexOS's TLS, http://, or a local path)
 //!   git fetch [REMOTE]
+//!   git push [-u] [-f|--force-with-lease] [-n] [-d] [REMOTE] [REFSPEC...]
+//!   git remote [-v | add|get-url|set-url|remove] ...
 //!   git status [-s]
+//!   git diff [--staged|--cached] [--stat] [--] [PATH...]
 //!   git add PATH...                (files or folders; `.` for everything)
 //!   git commit -m MESSAGE [-a]
 //!   git log [--oneline] [-n N] [REV]
-//!   git branch                     (list)
+//!   git branch [-d|-D|-m] [NAME [START]]
+//!   git checkout [-b] [-f] BRANCH|REV [-- PATH...]
+//!   git switch [-c] [-f] BRANCH
 //!   git config KEY [VALUE]         (this repository's config)
 //!   git rev-parse REV
 //!   git --version
@@ -20,8 +25,12 @@
 use sex_std as _;
 
 mod commands;
+mod diff;
+mod push;
 
-use std::error::Error as _;
+#[cfg(test)]
+mod tests;
+
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

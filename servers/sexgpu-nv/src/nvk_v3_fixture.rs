@@ -139,8 +139,8 @@ pub(super) struct Service<'a> {
     epoch: u64,
     clients: [Option<ClientSession>; MAX_CLIENTS],
     contexts: [Option<Context>; MAX_CONTEXTS],
-    pins: PinTable,
-    vas: DynamicVas,
+    pins: alloc::boxed::Box<PinTable>,
+    vas: alloc::boxed::Box<DynamicVas>,
     /// Engines the channel's objects serve (v3::ENGINE_* bits).
     hardware: u64,
     /// Last release payload staged on each context index `k`, across sessions.
@@ -150,7 +150,7 @@ pub(super) struct Service<'a> {
     /// Optional armed Graphics non-stall MSI for `WaitPoint`.
     irq: Option<NonstallIrq>,
     /// Optional local GDDR6 VRAM pool for `DEVICE_LOCAL` allocations.
-    vram: Option<(ProgramVram, ProgramSlot)>,
+    vram: Option<(alloc::boxed::Box<ProgramVram>, ProgramSlot)>,
     /// Optional direct-map VA window + dedicated fence slot for CE2 (`0xC7B5`) async VRAM zeroing.
     ce2_clear: Option<Ce2ClearWindow>,
     /// Reference count of active client sessions holding GSP P0 perf boost.
@@ -370,15 +370,15 @@ impl Gpu for ServiceGpu<'_, '_> {
 }
 
 impl<'a> Service<'a> {
-    pub(super) fn new(
+    pub(super) fn boxed(
         channel: V3FixtureChannel<'a>,
         epoch: u64,
         tables: Tables,
         hardware: u64,
-        pool: Option<PageTablePool>,
+        pool: Option<alloc::boxed::Box<PageTablePool>>,
         irq: Option<NonstallIrq>,
-    ) -> Self {
-        let vas = DynamicVas::new(tables.local.clone(), tables.root, pool);
+    ) -> alloc::boxed::Box<Self> {
+        let vas = DynamicVas::boxed(tables.local.clone(), tables.root, pool);
         let queues = if vas.has_dynamic_pool() {
             Queues::new(Ranges {
                 usable: (VA_USABLE_START, VA_USABLE_END),
@@ -415,13 +415,13 @@ impl<'a> Service<'a> {
             "{} phase=engines hardware={:#x} bind=1 max_contexts={} max_clients={}",
             LABEL, hardware, MAX_CONTEXTS, MAX_CLIENTS
         );
-        Self {
+        alloc::boxed::Box::new(Self {
             channel,
             queues,
             epoch,
             clients: [None; MAX_CLIENTS],
             contexts: [None; MAX_CONTEXTS],
-            pins: PinTable::new(),
+            pins: PinTable::boxed(),
             vas,
             hardware,
             released: [0; MAX_CONTEXTS],
@@ -433,7 +433,7 @@ impl<'a> Service<'a> {
             page_base: 0,
             kick_count: 0,
             wait_done_count: 0,
-        }
+        })
     }
 
     /// Put this service on arena lane `lane` (its own ring/status pages).
@@ -445,7 +445,7 @@ impl<'a> Service<'a> {
     }
 
     #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
-    pub(super) fn with_vram_pool(mut self, pool: ProgramVram, slot: ProgramSlot) -> Self {
+    pub(super) fn attach_vram_pool(&mut self, pool: alloc::boxed::Box<ProgramVram>, slot: ProgramSlot) {
         log!(
             "{} phase=vram_pool base={:#x} bytes={:#x}",
             LABEL,
@@ -453,14 +453,13 @@ impl<'a> Service<'a> {
             pool.total_bytes()
         );
         self.vram = Some((pool, slot));
-        self
     }
 
     /// Attach a direct-mapped GPU virtual window over the `ProgramVram` pool
     /// and a dedicated release-word fence slot for hardware CE2 (`0xC7B5`)
     /// async VRAM zeroing on allocations larger than `CE2_MIN_CLEAR_BYTES`.
     #[allow(dead_code)]
-    pub(super) fn with_ce2_clear_window(mut self, va_base: u64, fence_slot: usize) -> Self {
+    pub(super) fn attach_ce2_clear_window(&mut self, va_base: u64, fence_slot: usize) {
         if let Some((pool, _)) = self.vram.as_ref() {
             if self.channel.release_va_for(fence_slot).is_some()
                 && va_base % sex_gpu_nv::program_vram::CHUNK == 0
@@ -481,7 +480,21 @@ impl<'a> Service<'a> {
                 );
             }
         }
-        self
+    }
+
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn set_irq_masked(&mut self, bar0: &mut Bar0, masked: bool) {
+        if let Some(irq) = self.irq {
+            if masked {
+                irq.route.quiesce(bar0);
+                let _ = device::irq_mask(n::SLOT, 0);
+            } else {
+                let _ = irq.route.prepare(bar0);
+                let _ = device::irq_take();
+                irq.route.arm(bar0);
+                let _ = device::irq_unmask(n::SLOT, 0);
+            }
+        }
     }
 
     fn completed(&self, k: usize) -> u64 {
@@ -513,7 +526,7 @@ impl<'a> Service<'a> {
         self.clients.iter().position(|c| c.is_some_and(|c| c.pd == caller))
     }
 
-    fn active_client_count(&self) -> usize {
+    pub(super) fn active_client_count(&self) -> usize {
         self.clients.iter().flatten().count()
     }
 
@@ -1396,7 +1409,7 @@ impl<'a> Service<'a> {
     }
 
     /// A watched client's run ended (OP_APP_EXIT to this watcher).
-    fn owner_exit(
+    pub(super) fn owner_exit(
         &mut self,
         session: &mut Session<'_, '_>,
         bar0: &mut Bar0,
@@ -1480,8 +1493,9 @@ pub(super) fn serve_lanes(
 }
 
 /// Serve v3 calls (and, on the fixture path, the old submit queue's).
+#[inline(never)]
 pub(super) fn serve(
-    mut service: Service<'_>,
+    service: &mut Service<'_>,
     #[cfg(feature = "nvk-submit-service")] queue: &super::nvk_submit::Queue,
     session: &mut Session<'_, '_>,
     bar0: &mut Bar0,
@@ -1489,12 +1503,20 @@ pub(super) fn serve(
 ) -> ! {
     use sex_pdx::app_lifecycle as life;
     loop {
+        if !super::reset::check_bar0_health(bar0) {
+            let _ = super::reset::handle_device_fault(super::reset::FaultKind::Bar0Lost, bar0);
+            super::park();
+        }
         #[cfg(feature = "nvk-submit-service")]
         queue.retry_ack();
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
             #[cfg(feature = "nvk-submit-service")]
             if m.type_id == sex_pdx::nvidia_gpu::submit::OP {
                 queue.answer(m);
+                continue;
+            }
+            if m.type_id == sex_pdx::power::OP_DEVICE_SLEEP && m.caller_pd == 0 {
+                service.set_irq_masked(bar0, m.arg0 == 1);
                 continue;
             }
             if m.type_id == v3::OP {

@@ -227,6 +227,7 @@ impl App {
             Hit::BarBtn(b) if button == 0 => self.bar_button(b),
             Hit::Status(s) if button == 0 => match s {
                 StatusItem::Position => self.run(Command::GotoLine, h),
+                StatusItem::Diagnostics => self.run(Command::Problems, h),
                 StatusItem::Keys => { let rows = self.keys_menu(); let r = self.lay.status_items.iter().find(|x| x.1 == s).map_or(Rect::EMPTY, |x| x.0); self.open_menu(rows, r.x, r.y - 4, true); }
                 StatusItem::Zoom => self.run(Command::ZoomReset, h),
                 StatusItem::Lang | StatusItem::Indent => {}

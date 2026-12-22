@@ -24,6 +24,10 @@ Every 20 s:
      stranded x17 needs Andreas at the machine). Table in done/NAME/results.md.
      A models request {"models": true} writes every *.gguf in ~/Projects/Sex/models to the
      x17's /models/ the same way (for Zebra's GPU checks).
+     A power-cut request {"powercut": 100, "seed": 5} runs merged master's
+     scripts/x17/powercut_loop.py for that many cycles (megawave 6 P5): the x17 is cut
+     cold mid-write that many times and every committed file must read back. Its
+     results.md and powercut.json go to done/NAME/ and the table to done/NAME.log.
 Only numbers and booleans are read from a request; nothing in it is run as a command.
 
 Updates: the helper runs from ~/Projects/Sex/sexwork/x17-auto/x17_auto.py. Every 10 minutes it
@@ -31,7 +35,7 @@ fetches Xaebia/sexos master and, when tools/x17/x17_auto.py there differs, copie
 itself and restarts. Only merged master is taken (reviewed, CI-gated, the same source as
 tools/x17_release.py); files dropped next to the helper never change its code.
 """
-import json, os, subprocess, sys, tempfile, time
+import json, os, socket, subprocess, sys, tempfile, time
 from pathlib import Path
 
 SEX = Path.home() / 'Projects/Sex'
@@ -158,14 +162,33 @@ def mac_ip():
     return '192.168.1.177'
 
 
+CONTROL = ('127.0.0.1', 7179)  # tether-bridge's control port (one JSON line in, one out)
+SLOW_BYTES_PER_S = 256 * 1024  # x17 Wi-Fi writes run ~0.7 MB/s; allow for a slow night
+
+
 def bridge_write(local: Path, remote: str):
-    """(ok, reply) for one file written through the bridge, judged as tools/x17_release.py does."""
-    r = subprocess.run([str(BRIDGE), 'call', 'fs_write', json.dumps({'path': remote, 'local_path': str(local)})],
-                       capture_output=True, text=True, timeout=1800)
+    """(ok, reply) for one file written through the bridge, judged as tools/x17_release.py does.
+
+    The bridge gives fs_write 600 s unless the request names a longer timeout_ms, and the
+    `tether-bridge call` command cannot. A model file (1-2 GB at ~0.7 MB/s) needs far
+    longer, so ask the control port directly with a timeout sized to the file."""
+    size = local.stat().st_size
+    secs = max(600, size // SLOW_BYTES_PER_S + 120)
+    req = json.dumps({'method': 'fs_write', 'caller': 'x17-auto', 'timeout_ms': secs * 1000,
+                      'params': {'path': remote, 'local_path': str(local)}})
     try:
-        reply = json.loads(r.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        return False, (r.stdout + r.stderr)[-300:]
+        with socket.create_connection(CONTROL, timeout=30) as s:
+            s.settimeout(secs + 60)
+            s.sendall(req.encode() + b'\n')
+            buf = b''
+            while not buf.endswith(b'\n'):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+        reply = json.loads(buf.decode(errors='replace').strip().splitlines()[-1])
+    except (OSError, ValueError, IndexError) as e:
+        return False, f'control port: {e}'[:300]
     return reply.get('ok') is True, str(reply)[:300]
 
 
@@ -191,6 +214,44 @@ def handle_kit(req: Path, name: str, run: int):
                 ok, reply = bridge_write(local, remote)
                 out.write(f'[kit] {remote} {local.stat().st_size} bytes: {"ok" if ok else reply}\n'); out.flush()
                 rc = rc or (0 if ok else 1)
+        out.write(f'[auto] exit {rc}\n')
+    req.rename(DONE / req.name)
+    write_status(state='idle', last=name, last_rc=rc)
+    log(f'{name}: exit {rc}')
+
+
+POWERCUT_FILES = ('scripts/x17/powercut_loop.py', 'scripts/x17/run_checks.py')
+
+
+def handle_powercut(req: Path, name: str, cycles: int, seed: int):
+    """Runs merged master's power-cut loop; keeps tether serve up while it runs (hours)."""
+    write_status(state='powercut', request=name, cycles=cycles)
+    log(f'{name}: power-cut loop, {cycles} cycles')
+    tools, out_dir = AUTO / 'powercut-tools', DONE / name
+    tools.mkdir(parents=True, exist_ok=True)
+    rc = 0
+    with open(DONE / f'{name}.log', 'w') as out:
+        for rel in POWERCUT_FILES:
+            got = subprocess.run(['git', '-C', str(SEX), 'show', f'origin/master:{rel}'], capture_output=True, timeout=30)
+            if got.returncode != 0 or not got.stdout:
+                out.write(f'[powercut] {rel} is not on merged master yet\n'); rc = 1
+                break
+            compile(got.stdout, rel, 'exec')
+            (tools / Path(rel).name).write_bytes(got.stdout)
+        if rc == 0:
+            cmd = [sys.executable, str(tools / 'powercut_loop.py'), '--cycles', str(cycles), '--seed', str(seed),
+                   '--out', str(out_dir), '--host', str(TETHER / 'tether_host.py'), '--dir', str(TETHER / 'logs')]
+            out.write(f'[auto] {" ".join(cmd)}\n'); out.flush()
+            proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, cwd=str(TETHER))
+            while proc.poll() is None:
+                ensure_tether()
+                try:
+                    done = json.loads((out_dir / 'powercut.json').read_text()).get('done')
+                except (OSError, ValueError):
+                    done = None
+                write_status(state='powercut', request=name, cycles=cycles, done=done)
+                time.sleep(20)
+            rc = proc.returncode
         out.write(f'[auto] exit {rc}\n')
     req.rename(DONE / req.name)
     write_status(state='idle', last=name, last_rc=rc)
@@ -257,6 +318,8 @@ def handle(req: Path):
     name = req.stem
     try:
         d = json.loads(req.read_text())
+        if 'powercut' in d:
+            return handle_powercut(req, name, max(1, min(int(d['powercut']), 1000)), int(d.get('seed', 5)))
         if 'ota_loop' in d:
             return handle_ota_loop(req, name, max(1, min(int(d['ota_loop']), 100)), int(d['run']), int(d['version']))
         if d.get('kit') is True:
