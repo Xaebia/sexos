@@ -121,6 +121,8 @@ def jit(wk):
     # With the JIT on and WebAssembly off nothing else brings this header in first.
     edit(wk / "Source/JavaScriptCore/bytecode/InlineCacheCompiler.h",
          "#include \"AccessCase.h\"\n", "#include \"AccessCase.h\"\n#include \"CCallHelpers.h\"\n", "#include \"CCallHelpers.h\"")
+    edit(wk / "Source/JavaScriptCore/runtime/ScriptExecutable.cpp",
+         "#include \"CodeBlock.h\"\n", "#include \"CodeBlock.h\"\n#include \"CompilationResult.h\"\n", "#include \"CompilationResult.h\"")
     # One thread writes code for now: a page that is open for writing is not executable,
     # so a compiler thread must not open a page the JavaScript thread is running in.
     edit(wk / "Source/JavaScriptCore/runtime/Options.cpp",
