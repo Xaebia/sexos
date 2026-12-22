@@ -63,7 +63,19 @@ impl Adapter {
         async move {
             device
                 .await
-                .map(|(device, queue)| (Device { inner: device }, Queue { inner: queue }))
+                .map(|(device, queue)| {
+                    let device = Device { inner: device };
+                    // SexOS: a lost device otherwise only shows later as an invalid
+                    // object; say why at once (the program's panic hook logs to serial).
+                    // A program that sets its own callback replaces this one.
+                    #[cfg(target_os = "hermit")]
+                    device.set_device_lost_callback(|reason, message| {
+                        if reason != crate::DeviceLostReason::Destroyed {
+                            panic!("wgpu device lost: {reason:?}: {message}");
+                        }
+                    });
+                    (device, Queue { inner: queue })
+                })
         }
     }
 

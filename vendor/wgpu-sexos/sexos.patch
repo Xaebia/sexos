@@ -10,6 +10,30 @@ diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-30.0.2
              // On Apple platforms, however, we require the `vulkan-portability` feature
              // to explicitly opt-in to Vulkan since it's meant to be used with MoltenVK.
              all(target_vendor = "apple", feature = "vulkan-portability")
+diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-30.0.2/src/api/adapter.rs vendor/wgpu-sexos/wgpu-30.0.2/src/api/adapter.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-30.0.2/src/api/adapter.rs	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-30.0.2/src/api/adapter.rs	2026-12-22 22:22:41.076718956 +0000
+@@ -63,7 +63,19 @@
+         async move {
+             device
+                 .await
+-                .map(|(device, queue)| (Device { inner: device }, Queue { inner: queue }))
++                .map(|(device, queue)| {
++                    let device = Device { inner: device };
++                    // SexOS: a lost device otherwise only shows later as an invalid
++                    // object; say why at once (the program's panic hook logs to serial).
++                    // A program that sets its own callback replaces this one.
++                    #[cfg(target_os = "hermit")]
++                    device.set_device_lost_callback(|reason, message| {
++                        if reason != crate::DeviceLostReason::Destroyed {
++                            panic!("wgpu device lost: {reason:?}: {message}");
++                        }
++                    });
++                    (device, Queue { inner: queue })
++                })
+         }
+     }
+ 
 diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-30.0.2/src/util/device.rs vendor/wgpu-sexos/wgpu-30.0.2/src/util/device.rs
 --- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-30.0.2/src/util/device.rs	2006-07-24 01:21:28.000000000 +0000
 +++ vendor/wgpu-sexos/wgpu-30.0.2/src/util/device.rs	2026-12-22 22:20:28.201062920 +0000
