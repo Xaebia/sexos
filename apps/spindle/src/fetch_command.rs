@@ -397,8 +397,10 @@ impl Fetch {
                     None => self.phase = Phase::ResolveAsk,
                 }
             }
-            Phase::ResolveAsk => { self.phase = Phase::ResolveWait; self.next_at = now + TICK_POLL; }
-            Phase::ResolveWait => {
+            // A cached name is answered at once (OK with the address) and leaves no question open
+            // to ask about, so only a WAIT goes on to ask for the answer.
+            Phase::ResolveAsk if status == w::WAIT => { self.phase = Phase::ResolveWait; self.next_at = now + TICK_POLL; }
+            Phase::ResolveAsk | Phase::ResolveWait => {
                 if status == w::WAIT { self.next_at = now + TICK_POLL; return true; }
                 self.address.copy_from_slice(&region[..4]);
                 self.phase = Phase::Connect;
