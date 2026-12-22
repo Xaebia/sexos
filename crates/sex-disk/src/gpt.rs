@@ -259,6 +259,33 @@ impl Gpt {
 
     pub fn find_type(&self, t: Guid) -> impl Iterator<Item = &Entry> { self.entries.iter().filter(move |e| e.type_guid() == t) }
 
+    /// Checks whether the backup GPT header at `dev.sectors() - 1` and its entry array
+    /// are valid and match this primary table's header and entries.
+    pub fn verify_backup<D: BlockDev + ?Sized>(&self, dev: &mut D) -> Result<bool, Error> {
+        let total = dev.sectors();
+        if total < 34 * 2 + 1 { return Ok(false); }
+        let last_lba = total - 1;
+        let backup = match read_at(dev, last_lba) {
+            Ok(g) => g,
+            Err(Error::Io) => return Err(Error::Io),
+            Err(_) => return Ok(false),
+        };
+        let expected_entries_lba = last_lba.saturating_sub(self.header.entry_sectors());
+        if backup.header.alternate_lba != 1
+            || backup.header.entries_lba != expected_entries_lba
+            || backup.header.first_usable != self.header.first_usable
+            || backup.header.last_usable != self.header.last_usable
+            || backup.header.disk_guid != self.header.disk_guid
+            || backup.header.entry_count != self.header.entry_count
+            || backup.header.entry_size != self.header.entry_size
+            || backup.header.entries_crc != self.header.entries_crc
+            || backup.entries != self.entries
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn entry_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.header.entry_sectors() as usize * SECTOR);
         for e in &self.entries { out.extend_from_slice(&e.raw); }
@@ -275,12 +302,12 @@ impl Gpt {
         let n = self.header.entry_sectors();
         let last_lba = total - 1;
         let backup_entries = last_lba - n;
-        if backup_entries <= self.header.last_usable || self.header.entries_lba + n > self.header.first_usable { return Err(Error::Corrupt); }
+        let primary_entries = if self.from_backup { 2 } else { self.header.entries_lba };
+        if backup_entries <= self.header.last_usable || primary_entries + n > self.header.first_usable { return Err(Error::Corrupt); }
         let bytes = self.entry_bytes();
         let used = self.header.entry_count as usize * self.header.entry_size as usize;
         let mut c = Crc32::new(); c.update(&bytes[..used]);
         self.header.entries_crc = c.finish();
-        let primary_entries = self.header.entries_lba;
         let backup = Header { my_lba: last_lba, alternate_lba: 1, entries_lba: backup_entries, ..self.header };
         dev.write(backup_entries, &bytes)?;
         dev.write(last_lba, &backup.encode())?;

@@ -92,6 +92,7 @@ pub mod pte;
 pub mod radix3;
 pub mod regs;
 pub mod retirement_gate;
+pub mod rc_fault;
 pub mod rm;
 pub mod rm_tree;
 pub mod program_slot;
