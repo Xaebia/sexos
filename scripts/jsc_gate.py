@@ -8,6 +8,8 @@ Puts `jsc` into the disk program store, boots, and types in Spindle:
 
 * `run jsc -e 6`: the engine starts, evaluates and the program ends with status 0.
 * `run jsc -e print(6*7)`: the answer reaches standard output as `[std.out] 42`.
+* with `--jit`, a hot function: its code is sealed (`[app.program.code] ... op=seal`) and
+  the sum it computes is right.
 
 It reports what each run said even when one fails: a first-run fault is a result."""
 import argparse,os,re,shutil,sys,time
@@ -16,11 +18,11 @@ os.environ.setdefault('SEXOS_GATE_BOUND','900')
 os.environ.setdefault('SEXOS_GATE_MEMORY','4G')
 from install_program import install
 from quil_autosave_gate import boot
-SHIFTED={'+':'equal','(':'9',')':'0','*':'8'}
-PLAIN={' ':'spc','.':'dot','-':'minus'}
+SHIFTED={'+':'equal','(':'9',')':'0','*':'8','{':'bracket_left','}':'bracket_right'}
+PLAIN={' ':'spc','.':'dot','-':'minus',',':'comma'}
 def main():
  p=argparse.ArgumentParser();p.add_argument('--iso',required=True,type=Path);p.add_argument('--jsc',required=True,type=Path)
- p.add_argument('--source-disk',required=True,type=Path);p.add_argument('--out',required=True,type=Path);p.add_argument('--resolution',default='1280x800');a=p.parse_args()
+ p.add_argument('--source-disk',required=True,type=Path);p.add_argument('--out',required=True,type=Path);p.add_argument('--resolution',default='1280x800');p.add_argument('--jit',action='store_true');a=p.parse_args()
  elf=a.jsc.read_bytes();assert elf[:4]==b'\x7fELF','jsc is not an ELF file'
  print(f'[jsc.gate] jsc is {len(elf)>>20} MiB',flush=True)
  a.out.mkdir(parents=True,exist_ok=True);disk=a.out/'nvme.img';shutil.copyfile(a.source_disk,disk)
@@ -44,7 +46,7 @@ def main():
   print('--- where jsc called abort() ---\n'+out,flush=True)
  failed=[]
  def said(s):
-  keep=re.compile(r'\[std\.|\[libc\.|\[app\.program|\[shell\.program|fault|FAULT|panic|\[crash|jsc|stack')
+  keep=re.compile(r'\[std\.|\[libc\.|\[paging\.|EXCEPTION|\[app\.program|\[shell\.program|fault|FAULT|panic|\[crash|jsc|stack')
   return ''.join(l+'\n' for l in t()[s:].split('\n') if keep.search(l))[-6000:]
  def step(line,wanted,seconds):
   s=len(t());run(line)
@@ -59,6 +61,10 @@ def main():
   g['wait'](r'\[app.private.retired\] target=41 ',0,180)
   step('run jsc -e 6',[r'\[std\.exit\] target=\d+ task=\d+ status=0\n'],300)
   step('run jsc -e print(6*7)',[r'\[std\.out\] 42\n',r'\[std\.exit\] target=\d+ task=\d+ status=0\n'],300)
+  if a.jit:
+   # A function called 200,000 times is compiled (baseline, then DFG): its code pages are sealed.
+   step('run jsc -e print(Array.from(Array(200000).keys()).reduce(function(a,b){return(a+b)},0))',
+        [r'\[app\.program\.code\] target=\d+ task=\d+ op=seal',r'\[std\.out\] 19999900000\n',r'\[std\.exit\] target=\d+ task=\d+ status=0\n'],600)
  finally:
   g['stop']()
  if failed:sys.exit('[jsc.gate] failed: '+'; '.join(failed))

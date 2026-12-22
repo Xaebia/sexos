@@ -24,9 +24,14 @@ concurrency:
 
 jobs:
   jsc:
-    name: jsc builds for SexOS
+    name: jsc builds for SexOS (${{ matrix.engine }})
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        # interpreter: the proven one. jit: baseline and DFG, code pages through SEAL/OPEN.
+        engine: [interpreter, jit]
     steps:
     - uses: actions/checkout@v4
     - name: Tools
@@ -57,7 +62,7 @@ jobs:
     - name: Build jsc
       run: |
         set -o pipefail
-        JSC_KEEP_GOING=1 bash ports/jsc/build_jsc.sh "$RUNNER_TEMP/jsc" 2>&1 | tee "$RUNNER_TEMP/jsc-build.log" | tail -n 400
+        JSC_JIT=${{ matrix.engine == 'jit' && '1' || '0' }} JSC_KEEP_GOING=1 bash ports/jsc/build_jsc.sh "$RUNNER_TEMP/jsc" 2>&1 | tee "$RUNNER_TEMP/jsc-build.log" | tail -n 400
     - name: Distinct errors
       if: always()
       run: |
@@ -69,7 +74,7 @@ jobs:
     - uses: actions/upload-artifact@v4
       if: always()
       with:
-        name: jsc-build
+        name: jsc-build-${{ matrix.engine }}
         retention-days: 7
         path: |
           ${{ runner.temp }}/jsc-build.log
@@ -80,10 +85,15 @@ jobs:
   run:
     # First runs of jsc on SexOS, under QEMU, on the newest image master's CI packed
     # (jsc is one static program: it needs no rebuild of the system).
-    name: jsc runs on SexOS (QEMU)
+    name: jsc runs on SexOS (QEMU, ${{ matrix.engine }})
     runs-on: ubuntu-26.04
     needs: jsc
+    if: ${{ !cancelled() }}
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [interpreter, jit]
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -97,7 +107,7 @@ jobs:
         limine: "false"
     - uses: actions/download-artifact@v4
       with:
-        name: jsc-build
+        name: jsc-build-${{ matrix.engine }}
         path: ${{ runner.temp }}/jsc-build
     - name: The packed image of this system, else master's newest
       # A branch that changes the system (kernel, libc calls) needs its own image: the
@@ -139,10 +149,10 @@ jobs:
       run: |
         truncate -s 1G "$RUNNER_TEMP/blank-jsc.img"
         python3 scripts/jsc_gate.py --iso sexos-v1.0.0.iso --jsc "$(find "$RUNNER_TEMP/jsc-build" -name jsc -type f | head -1)" \
-          --source-disk "$RUNNER_TEMP/blank-jsc.img" --out "$RUNNER_TEMP/jsc-run"
+          --source-disk "$RUNNER_TEMP/blank-jsc.img" --out "$RUNNER_TEMP/jsc-run" ${{ matrix.engine == 'jit' && '--jit' || '' }}
     - uses: actions/upload-artifact@v4
       if: always()
       with:
-        name: jsc-run
+        name: jsc-run-${{ matrix.engine }}
         path: ${{ runner.temp }}/jsc-run/*.log
         if-no-files-found: ignore

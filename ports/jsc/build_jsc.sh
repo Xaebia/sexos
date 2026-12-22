@@ -7,6 +7,7 @@
 #   WEBKIT_BRANCH   WebKit stable branch (default webkitglib/2.54)
 #   SEXOS_SYSROOT   sysroot built with SEXOS_SYSROOT_PACKAGES="icu"
 #   JSC_KEEP_GOING  1 = build past errors, to list them all in one run
+#   JSC_JIT         1 = with the baseline and DFG JIT (code pages through SEAL/OPEN)
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=${1:-$ROOT/target/jsc}
@@ -22,16 +23,20 @@ if [[ ! -d "$SRC/.git" ]]; then
     Tools/Scripts Tools/CMake Tools/TestWebKitAPI Tools/TestRunnerShared
 fi
 echo "[jsc.build] WebKit $BRANCH at $(git -C "$SRC" rev-parse --short HEAD)"
-python3 "$ROOT/ports/jsc/sexos.py" "$SRC"
+JIT=()
+[[ "${JSC_JIT:-0}" == 1 ]] && JIT=(--jit)
+python3 "$ROOT/ports/jsc/sexos.py" "$SRC" "${JIT[@]}"
 
 # abort() says where it was called from (sexos_abort.c).
 "$SYSROOT/bin/x86_64-sexos-clang" -O1 -fno-omit-frame-pointer -c "$ROOT/ports/jsc/sexos_abort.c" -o "$WORK/sexos_abort.o"
 
-# Interpreter only for now: no JIT, no WebAssembly, the system allocator.
+# No WebAssembly, the system allocator. Interpreter only unless JSC_JIT=1.
+ENGINE=(-DENABLE_JIT=OFF -DENABLE_C_LOOP=ON -DENABLE_DFG_JIT=OFF)
+[[ "${JSC_JIT:-0}" == 1 ]] && ENGINE=(-DENABLE_JIT=ON -DENABLE_C_LOOP=OFF -DENABLE_DFG_JIT=ON)
 cmake -G Ninja -S "$SRC" -B "$WORK/build" \
   -DCMAKE_TOOLCHAIN_FILE="$ROOT/sdk/cmake/sexos-toolchain.cmake" -DSEXOS_SYSROOT="$SYSROOT" \
   -DCMAKE_BUILD_TYPE=Release -DPORT=JSCOnly \
-  -DENABLE_JIT=OFF -DENABLE_C_LOOP=ON -DENABLE_DFG_JIT=OFF -DENABLE_FTL_JIT=OFF \
+  "${ENGINE[@]}" -DENABLE_FTL_JIT=OFF \
   -DENABLE_WEBASSEMBLY=OFF -DENABLE_SAMPLING_PROFILER=OFF -DENABLE_REMOTE_INSPECTOR=OFF \
   -DUSE_SYSTEM_MALLOC=ON -DENABLE_STATIC_JSC=ON -DENABLE_API_TESTS=OFF \
   -DUSE_LIBBACKTRACE=OFF -DDEVELOPER_MODE=OFF \
