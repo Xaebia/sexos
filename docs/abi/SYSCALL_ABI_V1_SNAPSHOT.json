@@ -59,7 +59,8 @@
     "105": "SYS_ENDPOINT",
     "106": "SYS_NOTIFY",
     "110": "SYS_VM",
-    "111": "SYS_GATE"
+    "111": "SYS_GATE",
+    "112": "SYS_WORLD"
   },
   "pdx_opcodes": {
     "OP_QUIL_OPEN_DISK_DOC": 74,

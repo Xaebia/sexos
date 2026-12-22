@@ -1,0 +1,4 @@
+category=tools
+featured=1
+description=Minimal out-of-tree SexOS application template packaged as .sexpkg.
+icon=icons/hello-sdk.png
