@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/uio.h>
@@ -222,4 +223,14 @@ void sysroot_more_checks(check_fn check) {
   }
   if (shm >= 0) close(shm);
   check("shm_open + memfd_create (two MAP_SHARED views)", shared);
+
+  // libc++'s std::filesystem::copy_file copies with sendfile.
+  int src = memfd_create("sf-in", 0), dst = memfd_create("sf-out", 0);
+  off_t at = 2;
+  char got[4] = {0};
+  int sent = src >= 0 && dst >= 0 && write(src, "xxabcd", 6) == 6 && sendfile(dst, src, &at, 4) == 4 && at == 6 &&
+             pread(dst, got, 4, 0) == 4 && memcmp(got, "abcd", 4) == 0;
+  if (src >= 0) close(src);
+  if (dst >= 0) close(dst);
+  check("sendfile", sent);
 }
