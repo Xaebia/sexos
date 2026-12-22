@@ -162,10 +162,13 @@ fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
             }
             Op::Destroy { pick } => {
                 let live: Vec<u32> = m.objects.keys().copied().collect();
-                if live.is_empty() { prop_assert!(!objects.destroy(pick as u32 % 64)); continue; }
+                if live.is_empty() { prop_assert!(!objects.destroy(pick as u32 % 64, pd(0))); continue; }
                 let object = live[pick % live.len()];
-                prop_assert!(objects.destroy(object));
-                prop_assert!(!objects.destroy(object));
+                let owner = m.objects[&object].0;
+                let wrong = if owner == pd(0) { pd(1) } else { pd(0) };
+                prop_assert!(!objects.destroy(object, wrong), "only the current owner may destroy");
+                prop_assert!(objects.destroy(object, owner));
+                prop_assert!(!objects.destroy(object, owner));
                 m.destroy(object);
             }
             Op::EndIncarnation { domain } => {
