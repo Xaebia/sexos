@@ -746,6 +746,10 @@ fn keys(window: &mut Window, player: &mut Player, ui: &mut Ui) -> Option<Outcome
 struct Rate { since: u64, shown: u32, late: u32, busy: u32, work_ms: u64, work_max: u64, total: (u32, u32, u32) }
 
 const RATE_EVERY_MS: u64 = 5000;
+/// Video power soak: a late picture is dropped unless the last one drawn is at least
+/// this old, so a decode that never catches up still draws one every 100 ms (#1567 moved
+/// the player's own skip rule into the shared present gate).
+const SKIP_AT_MOST_MS: u64 = 100;
 
 impl Rate {
     fn new() -> Rate { Rate { since: sex_pdx::get_ticks(), shown: 0, late: 0, busy: 0, work_ms: 0, work_max: 0, total: (0, 0, 0) } }
