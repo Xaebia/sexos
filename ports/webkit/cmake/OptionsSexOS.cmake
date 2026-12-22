@@ -139,6 +139,8 @@ if (ENABLE_WEBCORE)
     SET_AND_EXPOSE_TO_BUILD(USE_FREETYPE ON)
     SET_AND_EXPOSE_TO_BUILD(USE_HARFBUZZ ON)
     SET_AND_EXPOSE_TO_BUILD(USE_OPENSSL ON)
+    # Buttons, boxes and scrollbars drawn by WebKit's own portable theme for now.
+    SET_AND_EXPOSE_TO_BUILD(USE_THEME_ADWAITA ON)
 endif ()
 
 set(bmalloc_LIBRARY_TYPE STATIC)

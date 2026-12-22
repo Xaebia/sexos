@@ -3,6 +3,7 @@ include(platform/ImageDecoders.cmake)
 include(platform/OpenSSL.cmake)
 include(platform/Cairo.cmake)
 include(platform/FreeType.cmake)
+include(platform/Adwaita.cmake)
 
 list(APPEND WebCore_PRIVATE_INCLUDE_DIRECTORIES
     ${WEBCORE_DIR}/platform

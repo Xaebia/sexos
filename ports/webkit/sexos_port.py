@@ -13,7 +13,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "jsc"))
-from sexos import edit  # noqa: E402
+from sexos import edit, edit_all  # noqa: E402
 
 CMAKE = {
     "OptionsSexOS.cmake": "Source/cmake/OptionsSexOS.cmake",
@@ -55,6 +55,15 @@ def main():
          "    list(APPEND WebCore_LIBRARIES Epoxy::Epoxy)\nelse ()\n",
          "    list(APPEND WebCore_LIBRARIES Epoxy::Epoxy)\nelseif (NOT PORT STREQUAL \"SexOS\")\n",
          'elseif (NOT PORT STREQUAL "SexOS")')
+    # Accessibility objects carry a plain reference-counted wrapper, as on PlayStation and
+    # Haiku, until SexOS has an accessibility service to hand them to.
+    edit_all(wk / "Source/WebCore/accessibility/AXCoreObject.h", "#elif PLATFORM(PLAYSTATION) || PLATFORM(HAIKU)\n",
+             "#elif PLATFORM(PLAYSTATION) || PLATFORM(HAIKU) || PLATFORM(SEXOS)\n", "|| PLATFORM(SEXOS)", 2)
+    # OpenSSL 3 hands out the RSA key of an EVP_PKEY as const.
+    rsa = wk / "Source/WebCore/crypto/openssl/CryptoKeyRSAOpenSSL.cpp"
+    edit_all(rsa, "    RSA* rsa = EVP_PKEY_get0_RSA(", "    const RSA* rsa = EVP_PKEY_get0_RSA(", "const RSA* rsa = EVP_PKEY_get0_RSA(", 3)
+    edit(rsa, "static size_t getRSAModulusLength(RSA* rsa)", "static size_t getRSAModulusLength(const RSA* rsa)",
+         "getRSAModulusLength(const RSA* rsa)")
 
 
 if __name__ == "__main__":
