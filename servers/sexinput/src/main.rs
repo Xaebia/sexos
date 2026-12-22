@@ -712,6 +712,7 @@ pub extern "C" fn _start() -> ! {
             if req.type_id == sex_pdx::power::OP_DEVICE_SLEEP && req.caller_pd == 0 {
                 sex_pdx::serial_record!("[sexinput.sleep] asleep={}", req.arg0);
                 touchpad::device_sleep(req.arg0 == 1, sex_pdx::get_ticks());
+                let _ = sex_pdx::device::sleep_ack(req.arg0 == 1, 0);
                 break 'input_message;
             }
             if req.type_id == sex_pdx::pointer_settings::OP_POINTER_SETTINGS {

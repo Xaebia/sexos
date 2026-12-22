@@ -34,6 +34,17 @@ pub const READY: u64 = 4;
 pub const SENSORS: u64 = 5;
 /// `CONTROL`: arg = `control_word(CTL_*, value)`. `REQUEST` right.
 pub const CONTROL: u64 = 6;
+/// `RAPL`: reads Intel/AMD package/domain RAPL energy & power telemetry + idle secs.
+/// Restricted against PLATYPUS (CVE-2020-8694): full telemetry requires `PROFILE`;
+/// `FIRMWARE` receives `idle_secs` and `RAPL_PL1_CLAMPED` only; `SENSE`/`REQUEST` are denied.
+/// Reply: `[OK, pkg_mw | (pp0_mw << 32), pp1_mw | (dram_mw << 32), raw_32 | (esu << 32), flags | (idle_secs << 16)]`.
+pub const RAPL: u64 = 8;
+pub const RAPL_INTEL: u64 = 1 << 0;
+pub const RAPL_AMD: u64 = 1 << 1;
+pub const RAPL_PP0: u64 = 1 << 2;
+pub const RAPL_PP1: u64 = 1 << 3;
+pub const RAPL_DRAM: u64 = 1 << 4;
+pub const RAPL_PL1_CLAMPED: u64 = 1 << 5;
 /// `TRIAL_WATCH`, Files (`FLUSH` right): arg = seconds until the kernel restarts the machine
 /// unless armed again or cleared with 0. Files arms it when an updated system starts its
 /// trial, so a start that hangs (no healthy mark) falls back to the previous system by itself.
@@ -82,6 +93,49 @@ pub const FW_CONTROL: u64 = 24;
 /// `FW_PCI` lets the ACPI service write BARs, bridge buses and windows only on buses
 /// below one of these ports, which is how it numbers and places what arrives there.
 pub const FW_HOTPLUG: u64 = 25;
+/// `FW_SLEEP_COMMIT`: `sexacpi` commits hardware sleep after `PowerStateMachine` &
+/// `lps0`/`_PTS` preparation. `arg` = `SLEEP_TARGET_*` (`0` = S0ix, `3` = S3),
+/// `arg2` = `WAKE_*` bitmask, `arg3` = packed 2-bit per-PD sleep tier map from ring-3
+/// (`0` = default uniform tier; else `SLEEP_TIER_ORDER`). Returns `[OK, wake_source, elapsed_ms, 0, 0]` or
+/// `[BUSY, vetoed_pd, 0, 0, 0]`.
+pub const FW_SLEEP_COMMIT: u64 = 26;
+const fn tier_shift(pd: u32) -> u32 {
+    if pd <= 15 { pd * 2 } else if pd >= 50 && pd <= 57 { 32 + (pd - 50) * 2 } else { 64 }
+}
+/// Packs ring-3 topological sleep order (0=Apps, 1=NetUsb, 2=Storage, 3=Display/Platform)
+/// for PDs 1..=15 (`bits 2*pd..`) and 50..=57 (`bits 32+2*(pd-50)..`).
+pub const fn pack_sleep_tiers(apps: &[u32], net_usb: &[u32], storage: &[u32]) -> u64 {
+    let mut map = u64::MAX; // default tier 3 (Display/Platform)
+    let groups: [(&[u32], u64); 3] = [(apps, 0), (net_usb, 1), (storage, 2)];
+    let mut g = 0;
+    while g < 3 {
+        let (pds, rank) = groups[g];
+        let mut i = 0;
+        while i < pds.len() {
+            let s = tier_shift(pds[i]);
+            if s < 64 { map = (map & !(3u64 << s)) | (rank << s); }
+            i += 1;
+        }
+        g += 1;
+    }
+    map
+}
+pub const fn sleep_tier_of(map: u64, pd: u32) -> u8 {
+    if map == 0 { return 0; }
+    let s = tier_shift(pd);
+    if s >= 64 { 3 } else { ((map >> s) & 3) as u8 }
+}
+pub const DEFAULT_SLEEP_TIERS: u64 = pack_sleep_tiers(&[3, 6, 7, 9, 12, 14, 15], &[4, 5, 10, 13, 52, 54, 55], &[2, 11]);
+/// `FW_S3_TYP`: records `\_S3` sleep type (`typ_a | (typ_b << 8)`) from AML.
+pub const FW_S3_TYP: u64 = 27;
+pub const SLEEP_TARGET_S0IX: u64 = 0;
+pub const SLEEP_TARGET_S3: u64 = 3;
+pub const WAKE_LID: u64 = 1 << 0;
+pub const WAKE_PWRBTN: u64 = 1 << 1;
+pub const WAKE_HID: u64 = 1 << 2;
+pub const WAKE_RTC: u64 = 1 << 3;
+pub const WAKE_PME: u64 = 1 << 4;
+pub const WAKE_ALL: u64 = WAKE_LID | WAKE_PWRBTN | WAKE_HID | WAKE_RTC | WAKE_PME;
 /// PCI bus/device/function as 16 bits.
 pub const fn bdf(bus: u8, dev: u8, func: u8) -> u16 { (bus as u16) << 8 | ((dev as u16) & 31) << 3 | (func as u16 & 7) }
 /// A GPU's marketing name, for logs.
@@ -110,6 +164,15 @@ pub const PROFILE: u8 = 16;
 /// May ask for a `RESTART` only (Files still flushes first): Spindle's `restart`, so an
 /// update applied over the tether can be tried without someone at the machine.
 pub const RESTART_ONLY: u8 = 32;
+
+/// Access tier for `RAPL` (PLATYPUS / CVE-2020-8694 mitigation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RaplAccess { Denied, IdleOnly, Full }
+pub const fn rapl_access(rights: u8) -> RaplAccess {
+    if rights & PROFILE != 0 { RaplAccess::Full }
+    else if rights & FIRMWARE != 0 { RaplAccess::IdleOnly }
+    else { RaplAccess::Denied }
+}
 
 /// The message the kernel sends Files (as an IPC call from pd 0) before power changes.
 /// arg0 is the op (`OFF` or `RESTART`). The ACPI service gets it too, and runs `\_PTS`.
@@ -381,6 +444,19 @@ pub const fn pci_address(segment: u16, bus: u8, device: u8, function: u8, offset
 
 pub fn info() -> Result<Info, u64> { Info::decode(call(INFO, 0)) }
 pub fn sensors() -> Result<Sensors, u64> { Sensors::decode(call(SENSORS, 0)) }
+/// Intel/AMD RAPL package energy: `(energy_status_unit_shift, raw_32)`.
+/// Requires `PROFILE` right (PLATYPUS mitigation); returns `Err(UNAVAILABLE)` if no hardware RAPL counter is present.
+pub fn rapl() -> Result<(u32, u32), u64> {
+    let r = call(RAPL, 0);
+    if r[0] != OK { return Err(r[0]); }
+    if r[4] & (RAPL_INTEL | RAPL_AMD) == 0 { return Err(UNAVAILABLE); }
+    Ok(((r[3] >> 32) as u32, r[3] as u32))
+}
+/// Computes wrap-safe microjoule delta between two 32-bit `raw_32` RAPL samples.
+pub fn rapl_delta_uj(raw_before: u32, raw_after: u32, esu: u32) -> u64 {
+    let ticks = raw_after.wrapping_sub(raw_before);
+    ((ticks as u128 * 1_000_000) >> (esu & 0x1F)) as u64
+}
 /// Sends a `CONTROL` word (`control_word(CTL_*, value)`).
 pub fn control(command: u64, value: u8) -> Result<(), u64> {
     match call(CONTROL, control_word(command, value))[0] { OK => Ok(()), e => Err(e) }
@@ -409,10 +485,15 @@ pub fn eisa_id(id: u32) -> [u8; 7] {
 
 /// Reads the two sleep-type values of a `\_S5_` package straight from DSDT bytes, for when
 /// AML cannot run. Bounds-checked; returns None for anything it does not understand.
-pub fn s5_from_dsdt(aml: &[u8]) -> Option<(u8, u8)> {
+pub fn s5_from_dsdt(aml: &[u8]) -> Option<(u8, u8)> { sleep_typ_from_dsdt(aml, b"_S5_") }
+
+/// Reads the two sleep-type values of a `\_S3_` package straight from DSDT bytes.
+pub fn s3_from_dsdt(aml: &[u8]) -> Option<(u8, u8)> { sleep_typ_from_dsdt(aml, b"_S3_") }
+
+pub fn sleep_typ_from_dsdt(aml: &[u8], tag: &[u8; 4]) -> Option<(u8, u8)> {
     let mut i = 0;
     while i + 4 <= aml.len() {
-        if &aml[i..i + 4] == b"_S5_" {
+        if &aml[i..i + 4] == tag {
             // Expect NameOp (0x08) before the name, optionally with a root prefix.
             let named = (i >= 1 && aml[i - 1] == 0x08) || (i >= 2 && aml[i - 1] == b'\\' && aml[i - 2] == 0x08);
             let mut p = i + 4;
@@ -492,5 +573,19 @@ mod tests {
         assert_eq!(Sensors::decode(Sensors::default().encode()), Ok(Sensors::default()));
         let i = Info { flags: CAN_OFF | CAN_RESTART, idle_state: 3, idle_latency_us: 80, batteries: 1, lids: 1, thermal_zones: 2, i2c_hid: 1 };
         assert_eq!(Info::decode(i.encode()), Ok(i));
+        assert_eq!(rapl_delta_uj(100, 164, 14), (64u64 * 1_000_000) >> 14);
+        assert_eq!(rapl_delta_uj(u32::MAX - 9, 6, 14), (16u64 * 1_000_000) >> 14);
+    }
+    #[test]
+    fn rapl_access_blocks_sense_and_request_platypus() {
+        assert_eq!(rapl_access(PROFILE), RaplAccess::Full);
+        assert_eq!(rapl_access(SENSE | PROFILE | RESTART_ONLY), RaplAccess::Full);
+        assert_eq!(rapl_access(FIRMWARE), RaplAccess::IdleOnly);
+        assert_eq!(rapl_access(SENSE), RaplAccess::Denied);
+        assert_eq!(rapl_access(REQUEST | SENSE), RaplAccess::Denied);
+        assert_eq!(rapl_access(REQUEST), RaplAccess::Denied);
+        assert_eq!(rapl_access(FLUSH), RaplAccess::Denied);
+        assert_eq!(rapl_access(RESTART_ONLY), RaplAccess::Denied);
+        assert_eq!(rapl_access(0), RaplAccess::Denied);
     }
 }

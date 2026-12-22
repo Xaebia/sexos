@@ -560,10 +560,32 @@ pub extern "C" fn _start() -> ! {
         // Held keys: the repeat goes ahead of the queue drain below.
         unsafe { key_repeat_poll(); }
         unsafe { access_glue::poll(); }
-        unsafe { workspace_refresh_poll(); shell_lifecycle_poll(); display_scale_poll(); shell_close_poll(); shell_memory_poll(); shell_registration_reply_poll(); clipboard_intake_poll(); clipboard_poll(); app_input_poll(); desktop_state_poll(); launcher_focus_poll(); spindle_view_poll(); document_view_poll(); palette_visibility_poll(); palette_text_poll(); linen_text_poll(); linen_async_poll(); notification_poll(); }
         unsafe { workspace_refresh_poll(); shell_lifecycle_poll(); display_scale_poll(); shell_close_poll(); shell_memory_poll(); shell_registration_reply_poll(); clipboard_intake_poll(); clipboard_poll(); autofill_routes::poll(); app_input_poll(); desktop_state_poll(); launcher_focus_poll(); spindle_view_poll(); document_view_poll(); palette_visibility_poll(); palette_text_poll(); linen_text_poll(); linen_async_poll(); notification_poll(); tray_tick(); laptop_poll(); }
         bt_panel::poll();
-        unsafe { decorations_glue::poll(); silkbar_menus_glue::poll(); ruffle_glue::poll(); bg_apps_glue::poll(); spotlight_glue::poll(); meta_hub_glue::poll(); tray_items_glue::poll(); layouts_glue::poll(); silk_ctl_glue::poll(); hot_corners_glue::poll(); widgets_glue::poll(); weather_glue::poll(); layout_plugin_glue::poll(); space_slide_glue::poll(); visibility_glue::poll(); boot_windows::poll(); startup::poll(); picker_glue::poll(); }
+        unsafe {
+            decorations_glue::poll();
+            silkbar_menus_glue::poll();
+            ruffle_glue::poll();
+            layouts_glue::poll();
+            silk_ctl_glue::poll();
+            hot_corners_glue::poll();
+            layout_plugin_glue::poll();
+            space_slide_glue::poll();
+            visibility_glue::poll();
+            boot_windows::poll();
+            startup::poll();
+            picker_glue::poll();
+            // Defer non-essential background indexing/widgets until Spindle has launched
+            // (unless an overlay is explicitly open), prioritizing desktop & Spindle speed.
+            if !boot_windows::spindle_pending() || spotlight_glue::is_open() || meta_hub_glue::is_open() {
+                bg_apps_glue::poll();
+                spotlight_glue::poll();
+                meta_hub_glue::poll();
+                tray_items_glue::poll();
+                widgets_glue::poll();
+                weather_glue::poll();
+            }
+        }
         unsafe { sound_panel_poll(); share_poll(); }
         // Retain failed notification attempts while continuing normal receives.
         // Success means enqueue only; sexinput validates caller and version.
@@ -921,6 +943,26 @@ pub extern "C" fn _start() -> ! {
         if msg.type_id == sex_pdx::program_memory::OP_PRESSURE && msg.caller_pd == 0 { unsafe { MEMORY_LAST_LOOK = 0; } continue; }
         // The kernel: Denim started again and a program's packed memory was lost.
         if unsafe { denim_notice::receive(&msg) } { continue; }
+        if msg.type_id == sex_init::OP_DESKTOP_SHOWN {
+            if sex_init::authorize_control_op(msg.caller_pd, sex_init::OP_DESKTOP_SHOWN) {
+                unsafe { boot_windows::mark_desktop_shown(msg.arg0.max(sex_pdx::get_ticks())); }
+            } else {
+                sex_pdx::serial_record!("[tantalize.denied] caller_pd={} op={:#x}", msg.caller_pd, msg.type_id);
+            }
+            continue;
+        }
+        if msg.type_id == sex_init::OP_TANTALIZE_STATS {
+            let reply = if sex_init::authorize_control_op(msg.caller_pd, sex_init::OP_TANTALIZE_STATS) {
+                unsafe { boot_windows::tantalize_stats_word() }
+            } else {
+                sex_pdx::serial_record!("[tantalize.denied] caller_pd={} op={:#x}", msg.caller_pd, msg.type_id);
+                sex_init::ERR_DENIED
+            };
+            if msg.caller_pd != 0 {
+                let _ = sex_pdx::pdx_reply(msg.caller_pd, reply);
+            }
+            continue;
+        }
         unsafe {
             if shell_lifecycle_hint(&msg) { continue; }
             if restricted_routes::receive(&msg){continue;}

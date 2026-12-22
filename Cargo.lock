@@ -11430,6 +11430,7 @@ dependencies = [
  "sex-i2c-dw",
  "sex-laptop",
  "sex-pdx",
+ "sex-suspend",
 ]
 
 [[package]]

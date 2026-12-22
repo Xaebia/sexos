@@ -5142,6 +5142,7 @@ pub extern "C" fn _start() -> ! {
         serial_println!("[boot.firstpaint.display_surface] ok=1");
         #[cfg(target_arch = "x86_64")]
         serial_println!("[boot.desktop.shown] tsc={}", unsafe { core::arch::x86_64::_rdtsc() });
+        notify_desktop_shown(sex_pdx::get_ticks());
     }
     // ── Silk glass safe color pass markers ──────────────────────────────
     serial_println!("[silk.glass.color] name=focus_surface argb=0x0089B4FA ok=1");
@@ -7077,6 +7078,7 @@ pub extern "C" fn _start() -> ! {
             // Power-on to the first desktop frame, by the TSC (counts from reset): `score boot`.
             #[cfg(target_arch = "x86_64")]
             sex_pdx::serial_record!("[boot.desktop.shown] tsc={}", unsafe { core::arch::x86_64::_rdtsc() });
+            notify_desktop_shown(sex_pdx::get_ticks());
         }
         let render_cycles=decor::cycles_now().wrapping_sub(render_start);
         let post_now = if published.is_some() { sex_pdx::get_ticks() } else { now };
@@ -7199,6 +7201,13 @@ pub extern "C" fn _start() -> ! {
             }
         }
     }
+}
+
+/// Best-effort non-blocking notice to Shell (`SLOT_SHELL`) when `[boot.desktop.shown]`
+/// paints, matching `sex_init::OP_DESKTOP_SHOWN` (`0x5007`). Never stalls Display.
+fn notify_desktop_shown(now_ms: u64) {
+    const OP_DESKTOP_SHOWN: u64 = 0x5007;
+    let _ = sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, OP_DESKTOP_SHOWN, now_ms, 0, 0);
 }
 
 #[panic_handler]

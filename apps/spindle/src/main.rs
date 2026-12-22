@@ -776,24 +776,155 @@ const CRASHES_DEFAULT_LIMIT: usize = 48;
 /// Acknowledgement watermark `(boot, seq)` for stale crash ring entries (`crashes clear`).
 static mut CRASHES_ACKED: Option<(u64, u32)> = None;
 
+enum CrashesMode {
+    Default,
+    All,
+    Clear,
+    Since(u32),
+}
+
+fn parse_crashes_arg(args: &[u8]) -> Option<CrashesMode> {
+    let trimmed = args.trim_ascii();
+    if trimmed.is_empty() {
+        return Some(CrashesMode::Default);
+    }
+    if trimmed.eq_ignore_ascii_case(b"all") {
+        return Some(CrashesMode::All);
+    }
+    if trimmed.eq_ignore_ascii_case(b"clear") || trimmed.eq_ignore_ascii_case(b"ack") {
+        return Some(CrashesMode::Clear);
+    }
+    let rest = trimmed.strip_prefix(b"since")?;
+    if !matches!(rest.first(), Some(b' ' | b'\t')) {
+        return None;
+    }
+    let num = rest.trim_ascii();
+    if num.is_empty() {
+        return None;
+    }
+    core::str::from_utf8(num).ok()?.parse::<u32>().ok().map(CrashesMode::Since)
+}
+
 fn crash_record_acked(r: &sex_pdx::crash_log::Record, boot: u64) -> bool {
     let Some((ack_boot, ack_seq)) = (unsafe { CRASHES_ACKED }) else { return false };
     if r.boot != boot { return true; }
     ack_boot == boot && r.seq <= ack_seq
 }
 
+fn sleep_command(args: &[u8], sb: &mut Scrollback) {
+    use sex_pdx::silk_ctl::{self as silk, Request};
+    let trimmed = args.trim_ascii();
+    let secs: Option<u64> = if trimmed.is_empty() {
+        Some(3)
+    } else if trimmed.eq_ignore_ascii_case(b"off") || trimmed.eq_ignore_ascii_case(b"wake") {
+        let w = Request::Sleep { enter: false }.wire(0);
+        if sex_pdx::pdx_call_checked(SLOT_SHELL, silk::OP_SILK_CTL, w[0], w[1], w[2]).is_err() {
+            sb.push(b"sleep: err could not reach shell");
+            return;
+        }
+        let _ = sex_pdx::sys_wait_self_ticks(150);
+        let awake = sex_pdx::power::sensors().map_or(false, |s| !s.sleeping);
+        sex_pdx::serial_record!("[spindle.sleep] action=wake awake={}", awake as u8);
+        sb.push(if awake { b"sleep: ok (awake)" } else { b"sleep: wake queued" });
+        return;
+    } else if let Some(n) = core::str::from_utf8(trimmed).ok().and_then(|s| s.parse::<u64>().ok()) {
+        Some(n.clamp(1, 60))
+    } else {
+        sb.push(b"Usage: sleep [SECS] | sleep wake");
+        return;
+    };
+    let secs = secs.unwrap_or(3);
+    let enter_w = Request::Sleep { enter: true }.wire(0);
+    if sex_pdx::pdx_call_checked(SLOT_SHELL, silk::OP_SILK_CTL, enter_w[0], enter_w[1], enter_w[2]).is_err() {
+        sb.push(b"sleep: err could not reach shell");
+        return;
+    }
+    let _ = sex_pdx::sys_wait_self_ticks(200);
+    let entered = sex_pdx::power::sensors().map_or(false, |s| s.sleeping);
+    if !entered {
+        sex_pdx::serial_record!("[spindle.sleep] seconds={} entered=0", secs);
+        sb.push(b"sleep: err shell did not enter suspend-to-idle");
+        return;
+    }
+    let end = sex_pdx::get_ticks().saturating_add(secs * 1000);
+    loop {
+        let now = sex_pdx::get_ticks();
+        if now >= end { break; }
+        let _ = sex_pdx::sys_wait_self_ticks(end.saturating_sub(now).clamp(1, 500));
+    }
+    let exit_w = Request::Sleep { enter: false }.wire(0);
+    if sex_pdx::pdx_call_checked(SLOT_SHELL, silk::OP_SILK_CTL, exit_w[0], exit_w[1], exit_w[2]).is_err() {
+        sb.push(b"sleep: err wake request failed");
+        return;
+    }
+    let _ = sex_pdx::sys_wait_self_ticks(200);
+    let awake = sex_pdx::power::sensors().map_or(false, |s| !s.sleeping);
+    sex_pdx::serial_record!("[spindle.sleep] seconds={} entered=1 awake={}", secs, awake as u8);
+    let mut line = [0u8; MAX_LINE_BYTES];
+    let mut w = Cursor { buf: &mut line, len: 0 };
+    let _ = core::fmt::Write::write_fmt(&mut w, format_args!("sleep: ok ({} s, awake={})", secs, awake as u8));
+    let n = w.len;
+    sb.push(&line[..n]);
+}
+
 fn crashes_command(args: &[u8], sb: &mut Scrollback) {
     use sex_pdx::crash_log as crash;
+    let Some(mode) = parse_crashes_arg(args) else {
+        sb.push(b"Usage: crashes [all|clear|ack|since SEQ]");
+        return;
+    };
     let Some((count, boot)) = crash::status() else { sb.push(b"Crash records are not available here."); return };
-    let arg = args.trim_ascii();
-    if arg.eq_ignore_ascii_case(b"clear") || arg.eq_ignore_ascii_case(b"ack") {
+    if let CrashesMode::Since(cursor) = mode {
+        let mut matched = 0usize;
+        let mut last_seq = 0u32;
+        for index in 0..count {
+            let Some(r) = crash::read(index) else { continue };
+            if r.boot == boot {
+                last_seq = last_seq.max(r.seq);
+            }
+            if (r.boot == boot && r.seq > cursor) || (cursor == 0 && r.boot != boot) {
+                matched += 1;
+            }
+        }
+        let mut hdr = [0u8; MAX_LINE_BYTES];
+        let mut hw = Cursor { buf: &mut hdr, len: 0 };
+        let _ = core::fmt::Write::write_fmt(
+            &mut hw,
+            format_args!("crashes.since cursor={} count={} boot={:#x} matched={} last_seq={}", cursor, count, boot, matched, last_seq),
+        );
+        let hn = hw.len;
+        sb.push(&hdr[..hn]);
+        serial_println!("[spindle.crashes.since] cursor={} count={} boot={:#x} matched={} last_seq={}", cursor, count, boot, matched, last_seq);
+        for index in 0..count {
+            let Some(r) = crash::read(index) else { continue };
+            let earlier = (r.boot != boot) as u8;
+            if !((r.boot == boot && r.seq > cursor) || (cursor == 0 && earlier == 1)) {
+                continue;
+            }
+            let mut line = [0u8; MAX_LINE_BYTES];
+            let mut w = Cursor { buf: &mut line, len: 0 };
+            let _ = core::fmt::Write::write_fmt(
+                &mut w,
+                format_args!("crash seq={} kind={} pd={} uptime_s={} earlier={} msg=", r.seq, r.kind as u8, r.pd, r.uptime_ms / 1000, earlier),
+            );
+            let head = w.len;
+            let msg = r.message();
+            let first = msg.split(|&b| b == b'\n').next().unwrap_or(msg);
+            let take = first.len().min(line.len().saturating_sub(head));
+            line[head..head + take].copy_from_slice(&first[..take]);
+            sb.push(&line[..head + take]);
+            serial_println!("[spindle.crashes.row] seq={} kind={} pd={} earlier={}", r.seq, r.kind as u8, r.pd, earlier);
+        }
+        return;
+    }
+    if matches!(mode, CrashesMode::Clear) {
         let max_seq = (0..count).filter_map(crash::read).filter(|r| r.boot == boot).map(|r| r.seq).max().unwrap_or(0);
         unsafe { CRASHES_ACKED = Some((boot, max_seq)); }
         serial_println!("[spindle.crashes] count={} cleared=1 boot={:#x} seq={} version={}", count, boot, max_seq, env!("CARGO_PKG_VERSION"));
         sb.push(b"Acknowledged existing crash ring entries (`crashes all` still shows them).");
         return;
     }
-    let show_all = arg.eq_ignore_ascii_case(b"all");
+    let show_all = matches!(mode, CrashesMode::All);
     let limit = if show_all { crash::KERNEL_CAPACITY } else { CRASHES_DEFAULT_LIMIT };
     if count == 0 {
         serial_println!("[spindle.crashes] count=0 shown=0 boot={:#x} version={}", boot, env!("CARGO_PKG_VERSION"));
@@ -819,12 +950,29 @@ fn crashes_command(args: &[u8], sb: &mut Scrollback) {
         let when = if r.boot == boot { "this start" } else { "earlier start" };
         let who = crash::domain_name(r.pd);
         let _ = core::fmt::Write::write_fmt(&mut w, format_args!("{}, {} s in [{}]: {}: ", when, r.uptime_ms / 1000, who, r.kind.label()));
-        let head = w.len;
         let msg = r.message();
         let first = msg.split(|&b| b == b'\n').next().unwrap_or(msg);
-        let take = first.len().min(line.len() - head);
-        line[head..head + take].copy_from_slice(&first[..take]);
-        sb.push(&line[..head + take]);
+        if matches!(r.kind, crash::Kind::ServiceFault | crash::Kind::ProgramFault) && !first.is_empty() && !first.windows(8).any(|w| w == b"faulted:") {
+            let reason = core::str::from_utf8(first).unwrap_or("fault");
+            let _ = core::fmt::Write::write_fmt(&mut w, format_args!("{} faulted: {} at {:#x}", crash::domain_name(r.pd), reason, r.rip));
+            if r.vector == 14 { let _ = core::fmt::Write::write_fmt(&mut w, format_args!(" touching {:#x}", r.addr)); }
+            let n = w.len;
+            sb.push(&line[..n]);
+        } else if matches!(r.kind, crash::Kind::ServiceRestart | crash::Kind::ServiceGaveUp) && first.is_empty() {
+            let name = crash::domain_name(r.pd);
+            if r.kind == crash::Kind::ServiceGaveUp {
+                let _ = core::fmt::Write::write_fmt(&mut w, format_args!("{} kept ending ({} restarts) and was left down", name, r.error));
+            } else {
+                let _ = core::fmt::Write::write_fmt(&mut w, format_args!("{} started again (restart {})", name, r.error));
+            }
+            let n = w.len;
+            sb.push(&line[..n]);
+        } else {
+            let head = w.len;
+            let take = first.len().min(line.len() - head);
+            line[head..head + take].copy_from_slice(&first[..take]);
+            sb.push(&line[..head + take]);
+        }
         serial_println!("[spindle.crashes.row] seq={} kind={} pd={} earlier={}", r.seq, r.kind as u8, r.pd, (r.boot != boot) as u8);
         shown += 1;
         if shown == limit { break; }
@@ -937,6 +1085,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
         b"play"=>{unsafe{play_command::PLAY.command(args,sb);}true},
         b"sweep"=>{sweep_command::command(args,sb);true},
         b"power"=>{power_command::power_command(sb);true},
+        b"sleep"=>{sleep_command(args,sb);true},
         b"score"=>{score_command::command(args,sb);true},
         // Restarts the machine (Files flushes first): after `update`, to try the new slot.
         b"restart"=>{match sex_pdx::power::request(sex_pdx::power::RESTART){Ok(())=>{sex_pdx::serial_record!("[spindle.restart] ok=1");sb.push(b"Restarting...");}Err(e)=>{sex_pdx::serial_record!("[spindle.restart] ok=0 status={:#x}",e);sb.push(b"restart: not allowed or busy");}}true},
@@ -987,13 +1136,14 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             sb.push(b"  volume [N|+N|-N|mute|list]  sound volume (ROW N for one program)");
             sb.push(b"  silk windows|focus|move|layout|float|close|events  script the desktop (silk alone: usage)");
             sb.push(b"  Tab          complete a command name");
-            sb.push(b"  crashes      what stopped, this start and earlier ones");
+            sb.push(b"  crashes [all|clear|since SEQ]  what stopped, this start and earlier ones");
             sb.push(b"  hw [all|TEXT|save [PATH]]  hardware report from the boot log; save writes it to a file");
             sb.push(b"  hw record [PATH|off]  rewrite the hardware report every 30 s (two files in turn)");
             sb.push(b"  tether HOST[:PORT]|find|off|sweep  stream Spindle to tether_host.py (find: search the LAN) or run Wi-Fi sweep");
             sb.push(b"  sweep sched|ipc|nvme|all  real-hardware syscall, IPC v2, and NVMe read benchmarks");
             sb.push(b"  power | profile [NAME] | fan  ACPI sensors, AWCC fan RPMs, and thermal profiles");
-            sb.push(b"  score [boot|mem|idle|power|launch NAME TAG]  numbers for the x17 vs Linux scoreboard");
+            sb.push(b"  sleep [SECS] | sleep wake  suspend desktop to idle for SECS (default 3) then wake");
+            sb.push(b"  score [all|boot|mem|idle|power [SECS] [video]|frame|syscalls|launch NAME TAG]");
             sb.push(b"  about        Spindle version + identity");
             sb.push(b"  route        input/surface route info");
             sb.push(b"  close        session lifecycle status");

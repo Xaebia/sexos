@@ -49,11 +49,16 @@ Latest SexOS run: **2026-12-06 10:37 UTC** on image `test/x17-379`. Linux baseli
 | IPC round trip (other process) (ns) | 2,066 | — | — | ↓ lower | `sweep ipc` pdx102 (call + reply to Files) p50 vs pipe ping-pong p50 |
 | Big file read by a program, cold (MiB/s) | — | — | — | ↑ higher | `run zebra info @/data/zebra/model2.gguf` (std::fs::read, direct reads) vs buffered read of a same-size file after drop_caches |
 | Big file read, Files shared-region path (64 KiB pieces) (MiB/s) | 86.5 | — | — | ↑ higher | `sweep disk FILE` (old path, no direct reads); no Linux counterpart |
+| File copy throughput (Loom / sexfs batch) (MiB/s) | — | — | — | ↑ higher | Loom / `sweep copy` 64 MiB batched copy vs `cp` + `fsync` |
 | Small save (create, 4 KiB, rename, sync) (µs) | 1,112 | — | — | ↓ lower | `sweep save` median vs the same steps with fsync, median of 16 |
+| Workspace compile time (sexbuild) (ms) | — | — | — | ↓ lower | `sexbuild bench-compile` vs Linux `cargo build` / `make` |
 | Wi-Fi download (same file, same AP) (MiB/s) | — | — | — | ↑ higher | Spindle `fetch` vs `curl`, both from the Mac on the LAN, written to disk |
 | Desktop frame time p50 (ms) | 7 | — | — | ↓ lower | Display `[display.frame.meter]` p50; Linux: no like-for-like counter yet |
 | Cores idle at the desktop (%) | 86.5 | — | — | ↑ higher | `SYS_STATS` idle cycles over 2 s vs /proc/stat over 2 s |
 | Idle power on battery (mW) | — | — | — | ↓ lower | ACPI `_BST` rate vs `power_now`, mean of the newest minute, same brightness |
+| Video playback power on battery (mW) | — | — | — | ↓ lower | Qupid `--benchmark-loop` vs `mpv --hwdec=no` / `ffplay` on battery (`_BST` vs `power_now`) |
+| RAPL pkg watts (idle) (W) | — | — | — | ↓ lower | Intel `MSR_PKG_ENERGY_STATUS` (`0x611`) vs `intel-rapl:0/energy_uj` over idle window |
+| RAPL pkg watts (video) (W) | — | — | — | ↓ lower | Intel `MSR_PKG_ENERGY_STATUS` (`0x611`) vs `intel-rapl:0/energy_uj` over video playback |
 | Memory in use at the desktop (MiB) | — | — | — | ↓ lower | installed RAM minus free frames vs MemTotal minus MemAvailable |
 
 SexOS ahead on 0 of 0 metrics measured on both. A dash means not measured yet.

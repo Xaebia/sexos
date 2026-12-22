@@ -1,0 +1,46 @@
+# PR 1561 (MW5 N14 Speed race): parallel fast boot (`Tantalize`), zero-copy `sexfs` batch I/O,
+# warm program cache, kernel half-size Slice 2, and x17 speed scoreboard sanity.
+name = "pr-1561"
+about = "x17 speed race (PR #1561): score boot, sweep sched/ipc, score mem, score idle, and clean Spindle/Tantalize boot"
+proof = "P3"
+
+[[step]]
+send = "score boot"
+wait = 10
+expect = [
+  'score boot firmware_ms=\d+ kernel_to_desktop_ms=\d+ desktop_ms=\d+ tsc_mhz=\d+',
+]
+forbid = ['score boot unknown', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "sweep sched"
+wait = 20
+expect = [
+  'null_sys\s+p50=\s*\d+',
+  'sys_yield\s+p50=\s*\d+',
+]
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "sweep ipc"
+wait = 20
+expect = [
+  'pdx102\s+p50=\s*\d+',
+]
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "score mem"
+wait = 8
+expect = [
+  'score mem free_mib=\d+ kernel_heap_kib=\d+',
+]
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "score idle"
+wait = 15
+expect = [
+  'score idle pct_x10=\d+ cores=\d+',
+]
+forbid = ['score idle unknown', '(?i)panic', 'KERNEL PAGE FAULT']

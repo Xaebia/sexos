@@ -275,6 +275,252 @@ fn verify_abi_inputs_and_freeze(
     ))
 }
 
+/// Host compile-speed policy for parallel `cargo_manifest` builds and `BuildCache` reuse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FastCompilePolicy {
+    pub parallel_jobs: usize,
+    pub codegen_units: usize,
+    pub thin_lto: bool,
+    pub use_wild_if_present: bool,
+    pub cache_dir: std::path::PathBuf,
+}
+
+impl FastCompilePolicy {
+    pub fn host_default(root: &Path) -> Self {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 32);
+        Self {
+            parallel_jobs: cpus,
+            codegen_units: cpus.min(16),
+            thin_lto: os::env_var("SEXOS_THIN_LTO").as_deref() == Some("1"),
+            use_wild_if_present: true,
+            cache_dir: root.join("target/sexbuild-cache"),
+        }
+    }
+
+    pub fn rustflags_for(&self, root: &Path, group: &str, base: &str) -> String {
+        let mut flags = String::from(base);
+        flags.push_str(&format!(" -C codegen-units={}", self.codegen_units));
+        if self.thin_lto && group != "std" {
+            flags.push_str(" -C lto=thin");
+        }
+        if self.use_wild_if_present {
+            let wild = root.join("target/wild/bin/ld.wild");
+            if wild.is_file() {
+                flags = format!("-C linker={} {flags}", wild.display());
+            }
+        }
+        flags
+    }
+}
+
+/// Summary returned by [`run_fast_build`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FastBuildReport {
+    pub stages_total: usize,
+    pub cache_hits: usize,
+    pub compiled: usize,
+    pub parallel_waves: usize,
+    pub elapsed_ms: u64,
+}
+
+/// Recursively digests all Rust/build inputs under `dir` in deterministic path order.
+fn hash_tree_inputs(dir: &Path, base: &Path, key_material: &mut Vec<u8>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if matches!(name, "target" | ".git" | "iso_root") {
+            continue;
+        }
+        if path.is_dir() {
+            hash_tree_inputs(&path, base, key_material);
+        } else if path.is_file() {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if matches!(ext, "rs" | "toml" | "s" | "S" | "json" | "ld") {
+                if let Ok(rel) = path.strip_prefix(base) {
+                    key_material.extend_from_slice(rel.to_string_lossy().as_bytes());
+                }
+                if let Ok(bytes) = fs::read(&path) {
+                    key_material.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                    key_material.extend_from_slice(&sex_build::cache::sha256(&bytes).0);
+                }
+            }
+        }
+    }
+}
+
+/// Computes a workspace-wide digest of shared crates, root `Cargo.toml`, and `Cargo.lock`.
+fn workspace_inputs_digest(root: &Path) -> [u8; 32] {
+    let mut buf = Vec::new();
+    for rel in ["Cargo.lock", "Cargo.toml", "sexos_build_spec.toml"] {
+        let p = root.join(rel);
+        if let Ok(bytes) = fs::read(&p) {
+            buf.extend_from_slice(rel.as_bytes());
+            buf.extend_from_slice(&sex_build::cache::sha256(&bytes).0);
+        }
+    }
+    let crates_dir = root.join("crates");
+    if crates_dir.is_dir() {
+        hash_tree_inputs(&crates_dir, root, &mut buf);
+    }
+    sex_build::cache::sha256(&buf).0
+}
+
+/// Executes independent `cargo_manifest` stages in parallel worker waves with a persistent
+/// content-addressed [`sex_build::cache::BuildCache`] (restoring cached artifacts via
+/// hardlink/copy without re-invoking `cargo` or `scan_file` when inputs match).
+pub fn run_fast_build(root: &Path, spec_path: &Path, policy: &FastCompilePolicy) -> Result<FastBuildReport, String> {
+    use sex_build::cache::{sha256, ArtifactKey, BuildCache, CachePolicy, RestoreMode};
+    let t0 = std::time::Instant::now();
+    let spec_text = fs::read_to_string(spec_path)
+        .map_err(|e| format!("[FAIL] read {}: {e}", spec_path.display()))?;
+    let spec = parse_toml(&spec_text)?;
+    let default_target = spec
+        .get("spec")
+        .and_then(|s| s.get("target"))
+        .or_else(|| spec.get("target"))
+        .and_then(Value::as_str)
+        .unwrap_or("x86_64-sex.json");
+    let stages = spec
+        .get("stage")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "[FAIL] no stages declared in spec".to_string())?;
+
+    let blobs_dir = policy.cache_dir.join("blobs");
+    fs::create_dir_all(&blobs_dir).map_err(|e| e.to_string())?;
+    let mut cache = BuildCache::new(CachePolicy {
+        max_bytes: 512 * 1024 * 1024,
+        max_entries: 256,
+        restore_mode: RestoreMode::CoWReflink,
+        allow_hardlink_fallback: true,
+    });
+
+    let mut manifest_stages: Vec<&Table> = Vec::new();
+    for s in stages {
+        if let Some(t) = s.as_table() {
+            if t.get("action").and_then(Value::as_str) == Some("cargo_manifest") {
+                manifest_stages.push(t);
+            }
+        }
+    }
+
+    let workspace_digest = workspace_inputs_digest(root);
+    let mut cache_hits = 0usize;
+    let mut compiled = 0usize;
+    let mut parallel_waves = 0usize;
+    let jobs_str = policy.parallel_jobs.to_string();
+
+    for wave in manifest_stages.chunks(policy.parallel_jobs.max(1)) {
+        parallel_waves += 1;
+        let mut to_build: Vec<(&Table, ArtifactKey, std::path::PathBuf, String, String, String, String, String)> = Vec::new();
+        for stage in wave {
+            let manifest = stage.get("manifest").and_then(Value::as_str).ok_or("[FAIL] missing manifest")?;
+            let src = stage.get("source_artifact").and_then(Value::as_str).ok_or("[FAIL] missing source_artifact")?;
+            let dst = stage.get("dest_artifact").and_then(Value::as_str).ok_or("[FAIL] missing dest_artifact")?;
+            let target = stage.get("target").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(default_target);
+            let profile = stage.get("profile").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("release");
+            let std_arg = stage.get("build_std").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("core,compiler_builtins,alloc");
+            let extra_rf = extract_stage_rustflags(stage)?;
+            let group = match target {
+                "x86_64-sex-app.json" => "programs",
+                "x86_64-sex-std.json" => "std",
+                _ => "servers",
+            };
+            let rf = policy.rustflags_for(root, group, &format!("-C relocation-model=pic -C link-arg=-pie {extra_rf}"));
+            let manifest_path = root.join(manifest);
+            let mut key_material = Vec::new();
+            key_material.extend_from_slice(&workspace_digest);
+            key_material.extend_from_slice(manifest.as_bytes());
+            key_material.extend_from_slice(target.as_bytes());
+            key_material.extend_from_slice(profile.as_bytes());
+            key_material.extend_from_slice(std_arg.as_bytes());
+            key_material.extend_from_slice(rf.as_bytes());
+            if let Some(pkg_dir) = manifest_path.parent() {
+                hash_tree_inputs(pkg_dir, root, &mut key_material);
+            }
+            let key = ArtifactKey(sha256(&key_material));
+            let blob = blobs_dir.join(format!("{}.bin", key.0.to_hex()));
+
+            if blob.is_file() {
+                if let Some(parent) = root.join(dst).parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::remove_file(root.join(dst));
+                if fs::hard_link(&blob, root.join(dst)).is_err() {
+                    fs::copy(&blob, root.join(dst)).map_err(|e| e.to_string())?;
+                }
+                let _ = cache.lookup(&key);
+                cache_hits += 1;
+            } else {
+                to_build.push((stage, key, blob, manifest.to_string(), src.to_string(), dst.to_string(), format!("{target}|{profile}|{std_arg}"), rf));
+            }
+        }
+
+        if !to_build.is_empty() {
+            let results: std::sync::Mutex<Vec<Result<(ArtifactKey, std::path::PathBuf, String, u64), String>>> =
+                std::sync::Mutex::new(Vec::new());
+            std::thread::scope(|s| {
+                for item in &to_build {
+                    let results_ref = &results;
+                    let jobs_ref = jobs_str.as_str();
+                    s.spawn(move || {
+                        let (_, key, blob, manifest, src, dst, meta, rf) = item;
+                        let mut parts = meta.split('|');
+                        let target = parts.next().unwrap_or("x86_64-sex.json");
+                        let profile = parts.next().unwrap_or("release");
+                        let std_arg = parts.next().unwrap_or("core,compiler_builtins,alloc");
+                        let build_std = format!("build-std={std_arg}");
+                        let args = [
+                            "build", "--locked", "-Z", build_std.as_str(),
+                            "-Z", "build-std-features=compiler-builtins-mem",
+                            "--manifest-path", manifest.as_str(),
+                            "--target", target,
+                            "--profile", profile,
+                        ];
+                        let envs = [("RUSTFLAGS", rf.as_str()), ("CARGO_BUILD_JOBS", jobs_ref)];
+                        let res = os::run_tool_streaming("cargo", &args, root, &envs, &["__CARGO_TESTS_ONLY_SRC_ROOT"])
+                            .map_err(|e| format!("[FAIL] cargo build {manifest}: {e}"))
+                            .and_then(|rc| {
+                                if rc != 0 {
+                                    Err(format!("[FAIL] cargo build {manifest} exited {rc}"))
+                                } else {
+                                    copy_artifact(root, src, dst)?;
+                                    let bytes = fs::read(root.join(dst)).unwrap_or_default();
+                                    let _ = fs::write(blob, &bytes);
+                                    Ok((*key, blob.clone(), manifest.clone(), bytes.len() as u64))
+                                }
+                            });
+                        results_ref.lock().unwrap().push(res);
+                    });
+                }
+            });
+            for res in results.into_inner().unwrap() {
+                let (key, _blob, name, len) = res?;
+                cache.insert(key, &name, sex_build::dag::CompileStage::Link, key.0, len, 100);
+                compiled += 1;
+            }
+        }
+    }
+
+    let _ = fs::write(
+        policy.cache_dir.join("telemetry.txt"),
+        cache.telemetry().to_manifest_string(),
+    );
+    Ok(FastBuildReport {
+        stages_total: manifest_stages.len(),
+        cache_hits,
+        compiled,
+        parallel_waves,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+    })
+}
+
 /// Complete pure-Rust equivalent of `./scripts/entrypoint_build.sh`.
 pub fn run_entrypoint(root: &Path) -> Result<(), String> {
     let canon_root = fs::canonicalize(root).map_err(|e| {
@@ -366,10 +612,21 @@ fn extract_stage_rustflags(stage: &Table) -> Result<String, String> {
 }
 
 /// Match the shell driver's opt-in Wild policy. The default keeps RUSTFLAGS byte-for-byte
-/// identical; Wild is selected only for groups named by SEXOS_WILD_GROUPS.
+/// identical; Wild is selected only for groups named by SEXOS_WILD_GROUPS (or when
+/// `SEXOS_LINKER=auto` and `ld.wild` is installed).
 fn apply_linker_hook(root: &Path, group: &str, rustflags: String) -> Result<String, String> {
     let mode = os::env_var("SEXOS_LINKER").unwrap_or_else(|| "rust-lld".to_string());
     if mode == "rust-lld" {
+        return Ok(rustflags);
+    }
+    if mode == "auto" {
+        let binary = os::env_var("SEXOS_WILD_BIN")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join("target/wild/bin/ld.wild"));
+        let binary = if binary.is_absolute() { binary } else { root.join(binary) };
+        if binary.is_file() {
+            return Ok(format!("-C linker={} {rustflags}", binary.display()));
+        }
         return Ok(rustflags);
     }
     if mode != "wild" {
@@ -1123,6 +1380,96 @@ consumed_inputs = ["iso_root/programs/moanplug"]
         )
         .unwrap();
         assert_eq!(rec.get("complete").and_then(|v| v.as_bool()), Some(false));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_build_caches_parallel_cargo_manifest_stages_and_skips_rebuilds() {
+        let dir = std::env::temp_dir().join(format!("sexbuild-fast-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::create_dir_all(dir.join("apps/a/src")).unwrap();
+        fs::create_dir_all(dir.join("apps/b/src")).unwrap();
+        fs::write(dir.join("apps/a/Cargo.toml"), b"[package]\nname=\"a\"\n").unwrap();
+        fs::write(dir.join("apps/b/Cargo.toml"), b"[package]\nname=\"b\"\n").unwrap();
+        fs::write(dir.join("art_a"), b"elf-a").unwrap();
+        fs::write(dir.join("art_b"), b"elf-b").unwrap();
+
+        let calls_log = dir.join("cargo_calls.txt");
+        let mock_cargo = dir.join("bin/cargo");
+        fs::write(
+            &mock_cargo,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$CARGO_BUILD_JOBS\" >> {}\n", calls_log.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&mock_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let spec = r#"
+target = "x86_64-sex.json"
+[[stage]]
+id = "a"
+action = "cargo_manifest"
+manifest = "apps/a/Cargo.toml"
+source_artifact = "art_a"
+dest_artifact = "out/a"
+[[stage]]
+id = "b"
+action = "cargo_manifest"
+manifest = "apps/b/Cargo.toml"
+source_artifact = "art_b"
+dest_artifact = "out/b"
+"#;
+        let spec_path = dir.join("spec.toml");
+        fs::write(&spec_path, spec).unwrap();
+
+        let policy = FastCompilePolicy {
+            parallel_jobs: 4,
+            codegen_units: 8,
+            thin_lto: true,
+            use_wild_if_present: false,
+            cache_dir: dir.join("cache"),
+        };
+        let rf = policy.rustflags_for(&dir, "servers", "-C relocation-model=pic");
+        assert!(rf.contains("-C codegen-units=8"));
+        assert!(rf.contains("-C lto=thin"));
+
+        let orig_path = os::env_var("PATH").unwrap_or_default();
+        std::env::set_var("PATH", format!("{}:{orig_path}", dir.join("bin").display()));
+        let r1 = run_fast_build(&dir, &spec_path, &policy).unwrap();
+        let r2 = run_fast_build(&dir, &spec_path, &policy).unwrap();
+        std::env::set_var("PATH", orig_path.clone());
+
+        assert_eq!(r1.stages_total, 2);
+        assert_eq!(r1.compiled, 2);
+        assert_eq!(r1.cache_hits, 0);
+        assert_eq!(r1.parallel_waves, 1);
+
+        assert_eq!(r2.stages_total, 2);
+        assert_eq!(r2.compiled, 0);
+        assert_eq!(r2.cache_hits, 2);
+        assert_eq!(fs::read(dir.join("out/a")).unwrap(), b"elf-a");
+        assert_eq!(fs::read(dir.join("out/b")).unwrap(), b"elf-b");
+        assert_eq!(fs::read_to_string(&calls_log).unwrap().lines().count(), 2);
+
+        // Editing a `.rs` file inside `apps/a/src` MUST invalidate ONLY `a`'s ArtifactKey.
+        fs::write(dir.join("apps/a/src/lib.rs"), b"pub fn v() -> u32 { 1 }\n").unwrap();
+        std::env::set_var("PATH", format!("{}:{orig_path}", dir.join("bin").display()));
+        let r3 = run_fast_build(&dir, &spec_path, &policy).unwrap();
+        std::env::set_var("PATH", orig_path.clone());
+        assert_eq!(r3.compiled, 1, "modifying a/src/lib.rs must rebuild `a` cleanly");
+        assert_eq!(r3.cache_hits, 1, "unmodified `b` remains a cache hit");
+
+        // Editing `Cargo.lock` must invalidate all packages.
+        fs::write(dir.join("Cargo.lock"), b"# lock v2\n").unwrap();
+        std::env::set_var("PATH", format!("{}:{orig_path}", dir.join("bin").display()));
+        let r4 = run_fast_build(&dir, &spec_path, &policy).unwrap();
+        std::env::set_var("PATH", orig_path);
+        assert_eq!(r4.compiled, 2, "modifying Cargo.lock must invalidate both stages");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -62,6 +62,8 @@ lazy_static! {
         idt[crate::hal::acpi::SCI_VECTOR].set_handler_fn(sci_handler);
         idt[crate::smp::tlb::VECTOR].set_handler_fn(tlb_shootdown_handler);
         idt[crate::smp::WAKE_VECTOR].set_handler_fn(wake_handler);
+        idt[crate::smp::PARK_VECTOR].set_handler_fn(park_handler);
+        idt[0x28].set_handler_fn(rtc_wake_handler);
         idt
     };
 }
@@ -106,22 +108,6 @@ pub fn init_idt() {
 pub struct SyscallRegs {
     pub rax: u64, pub rdi: u64, pub rsi: u64, pub rdx: u64,
     pub r10: u64, pub r8:  u64, pub r9:  u64, pub rcx: u64, pub r11: u64,
-}
-
-
-#[no_mangle]
-pub extern "C" fn syscall_stub_after_swapgs() {
-    serial_println!("syscall.stub.enter.raw");
-}
-
-#[no_mangle]
-pub extern "C" fn syscall_stub_after_kstack_switch() {
-    serial_println!("syscall.stub.after.kstack.switch");
-}
-
-#[no_mangle]
-pub extern "C" fn syscall_stub_before_dispatch() {
-    serial_println!("syscall.stub.before.dispatch");
 }
 
 #[unsafe(naked)]
@@ -538,9 +524,14 @@ pub extern "C" fn timer_interrupt_handler(stack_frame: &mut InterruptStackFrame)
     {
         serial_println!("timer.tick.enter");
     }
-    // One clock for the whole machine, kept by core 0.
+    // One clock for the whole machine, kept by core 0 (caught up from invariant TSC in K4 mode).
     let timekeeper = crate::core_local::CoreLocal::get().core_id == 0;
-    if timekeeper { TICKS.fetch_add(1, Ordering::Relaxed); }
+    if crate::apic::is_tsc_deadline() {
+        crate::apic::sync_ticks();
+        crate::apic::arm_oneshot_ms(1);
+    } else if timekeeper {
+        TICKS.fetch_add(1, Ordering::Relaxed);
+    }
     // Boot-phase guard: skip scheduler tick until SchedulerRunning.
     // Early LAPIC timer interrupts fire before userland PDs are spawned.
     // Accumulate TICKS harmlessly; defer sched.tick() until the boot
@@ -688,15 +679,7 @@ unsafe fn save_user_frame(old_ctx: &mut crate::scheduler::TaskContext, stack_fra
             };
         }
 
-/// Kernel-mode halt loop. Redirect faulted user tasks here so IRETQ
-/// never returns to the faulting RIP (which causes immediate re-fault).
-#[no_mangle]
-pub extern "C" fn faulted_task_halt() -> ! {
-    loop {
-        x86_64::instructions::hlt();
-    }
-}
-
+/// Kernel-mode halt loop is not needed because user faults terminate via `end_user_fault`.
 #[no_mangle]
 pub extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrame, error_code: u64) {
     use x86_64::registers::control::Cr2;
@@ -761,62 +744,29 @@ pub extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrame, erro
     unsafe {
         let current_ctx_ptr = if current_ptr.is_null() { core::ptr::null_mut() }
             else { &mut (*current_ptr).context as *mut crate::scheduler::TaskContext };
+        // Invariant: `context` is an inline field of `Task`, so `current_ctx_ptr` is null
+        // iff `current_ptr` is null; park-or-kill always runs whenever a task exists.
         if !current_ctx_ptr.is_null() {
-            let old_ctx = &mut *current_ctx_ptr;
-            let base = stack_frame as *const _ as *const u64;
-            old_ctx.rip = stack_frame.instruction_pointer.as_u64();
-            old_ctx.cs = stack_frame.code_segment.0 as u64;
-            old_ctx.rflags = stack_frame.cpu_flags.bits();
-            old_ctx.rsp = stack_frame.stack_pointer.as_u64();
-            old_ctx.ss = stack_frame.stack_segment.0 as u64;
-            old_ctx.r15 = *base.offset(-2);
-            old_ctx.r14 = *base.offset(-3);
-            old_ctx.r13 = *base.offset(-4);
-            old_ctx.r12 = *base.offset(-5);
-            old_ctx.r11 = *base.offset(-6);
-            old_ctx.r10 = *base.offset(-7);
-            old_ctx.r9  = *base.offset(-8);
-            old_ctx.r8  = *base.offset(-9);
-            old_ctx.rdi = *base.offset(-10);
-            old_ctx.rsi = *base.offset(-11);
-            old_ctx.rbp = *base.offset(-12);
-            old_ctx.rdx = *base.offset(-13);
-            old_ctx.rcx = *base.offset(-14);
-            old_ctx.rbx = *base.offset(-15);
-            old_ctx.rax = *base.offset(-16);
-            old_ctx.kstack_top = (base as u64) - 128;
-            old_ctx.pkru = if old_ctx.pd_ptr.is_null() {
-                0xFFFF_FFFFu64  // deny-all PKRU (all keys disabled) for broken task
-            } else {
-                (*old_ctx.pd_ptr).current_pkru_mask.load(core::sync::atomic::Ordering::Relaxed) as u64
+            save_user_frame(&mut *current_ctx_ptr, stack_frame);
+            let kill = |reason: &'static str| -> &'static str {
+                (*current_ptr).state.exit();
+                crate::scheduler::purge_handoff_for_task(current_ptr);
+                crate::ipc_v2::syscall::teardown_task(current_ptr, sex_pdx::endpoint::E_RESTARTED);
+                crate::crash_log::fault(cur_pd, 14, fault_rip, fault_addr, error_code, "page fault");
+                reason
             };
-        }
-
-        if !current_ptr.is_null() {
             // This complete frame belongs exclusively to the current owner.
             // Publish nothing until every saved GPR and IRET field is final.
             if recoverable {
                 let parked = (*current_ptr).state.park_fault(core_id);
                 if parked != crate::scheduler::task_ownership::ParkResult::Blocked {
-                    (*current_ptr).state.exit();
-                    crate::scheduler::purge_handoff_for_task(current_ptr);
-                    crate::ipc_v2::syscall::teardown_task(current_ptr, sex_pdx::endpoint::E_RESTARTED);
-                    serial_println!("fault.kill [paging.fault.terminal] pd={} reason=owner_not_parkable", cur_pd);
-                    crate::crash_log::fault(cur_pd, 14, fault_rip, fault_addr, error_code, "page fault");
+                    serial_println!("fault.kill [paging.fault.terminal] pd={} reason={}", cur_pd, kill("owner_not_parkable"));
                 } else if let Err(error) = crate::ipc::pagefault::forward_page_fault(fault_addr, error_code, cur_pd as u64) {
-                    (*current_ptr).state.exit();
-                    crate::scheduler::purge_handoff_for_task(current_ptr);
-                    crate::ipc_v2::syscall::teardown_task(current_ptr, sex_pdx::endpoint::E_RESTARTED);
-                    serial_println!("fault.kill [paging.fault.terminal] pd={} reason=dispatch_failed status={}", cur_pd, error);
-                    crate::crash_log::fault(cur_pd, 14, fault_rip, fault_addr, error_code, "page fault");
+                    serial_println!("fault.kill [paging.fault.terminal] pd={} reason={} status={}", cur_pd, kill("dispatch_failed"), error);
                 }
             } else {
-                (*current_ptr).state.exit();
-                crate::scheduler::purge_handoff_for_task(current_ptr);
-                crate::ipc_v2::syscall::teardown_task(current_ptr, sex_pdx::endpoint::E_RESTARTED);
                 crate::program_workers::faulted(current_ptr);
-                serial_println!("fault.kill [paging.fault.terminal] pd={} reason=ineligible error={:#x}", cur_pd, error_code);
-                crate::crash_log::fault(cur_pd, 14, fault_rip, fault_addr, error_code, "page fault");
+                serial_println!("fault.kill [paging.fault.terminal] pd={} reason={} error={:#x}", cur_pd, kill("ineligible"), error_code);
             }
         } else {
             panic!("USER_PAGE_FAULT_WITHOUT_TASK");
@@ -843,6 +793,15 @@ pub extern "C" fn general_protection_fault_handler(
     if stack_frame.code_segment.0 & 3 == 3 {
         if unsafe { crate::gate::unwind(stack_frame, 13, error_code, 0) } { return; }
         unsafe { end_user_fault(stack_frame, 13, error_code) }
+    }
+    let ip = stack_frame.instruction_pointer.as_u64();
+    if ip == rdmsr_safe_ip as *const () as u64 {
+        unsafe { stack_frame.as_mut().update(|f| f.instruction_pointer = VirtAddr::new(rdmsr_safe_recover as *const () as u64)); }
+        return;
+    }
+    if ip == wrmsr_safe_ip as *const () as u64 {
+        unsafe { stack_frame.as_mut().update(|f| f.instruction_pointer = VirtAddr::new(wrmsr_safe_recover as *const () as u64)); }
+        return;
     }
     #[repr(C, packed)]
     struct Gdtr64 {
@@ -905,6 +864,59 @@ pub extern "C" fn general_protection_fault_handler(
 extern "x86-interrupt" fn wake_handler(_frame: InterruptStackFrame) {
     unsafe { send_eoi(); }
 }
+
+extern "x86-interrupt" fn park_handler(_frame: InterruptStackFrame) {
+    unsafe { send_eoi(); }
+    crate::smp::ap_park_loop();
+}
+
+extern "x86-interrupt" fn rtc_wake_handler(_frame: InterruptStackFrame) {
+    crate::hal::acpi::note_wake(sex_pdx::power::WAKE_RTC as u8);
+    unsafe { send_eoi(); }
+}
+
+core::arch::global_asm!(
+    ".global rdmsr_safe_asm, rdmsr_safe_ip, rdmsr_safe_recover",
+    "rdmsr_safe_asm:",
+    "mov ecx, edi",
+    "rdmsr_safe_ip:",
+    "rdmsr",
+    "shl rdx, 32",
+    "or rax, rdx",
+    "mov byte ptr [rsi], 1",
+    "ret",
+    "rdmsr_safe_recover:",
+    "xor eax, eax",
+    "mov byte ptr [rsi], 0",
+    "ret",
+    ".global wrmsr_safe_asm, wrmsr_safe_ip, wrmsr_safe_recover",
+    "wrmsr_safe_asm:",
+    "mov ecx, edi",
+    "mov eax, esi",
+    "mov rdx, rsi",
+    "shr rdx, 32",
+    "wrmsr_safe_ip:",
+    "wrmsr",
+    "mov eax, 1",
+    "ret",
+    "wrmsr_safe_recover:",
+    "xor eax, eax",
+    "ret",
+);
+extern "C" {
+    fn rdmsr_safe_asm(msr: u32, ok: *mut u8) -> u64;
+    fn rdmsr_safe_ip();
+    fn rdmsr_safe_recover();
+    fn wrmsr_safe_asm(msr: u32, val: u64) -> u8;
+    fn wrmsr_safe_ip();
+    fn wrmsr_safe_recover();
+}
+pub fn rdmsr_safe(msr: u32) -> Option<u64> {
+    let mut ok = 0u8;
+    let val = unsafe { rdmsr_safe_asm(msr, &mut ok) };
+    (ok != 0).then_some(val)
+}
+pub fn wrmsr_safe(msr: u32, val: u64) -> bool { unsafe { wrmsr_safe_asm(msr, val) != 0 } }
 
 extern "x86-interrupt" fn tlb_shootdown_handler(_frame: InterruptStackFrame) {
     crate::smp::tlb::service();
@@ -970,6 +982,8 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStac
 
     // Queued under the port lock (keyboard.rs); discarded if the ring is full.
     if queued {
+        crate::hal::acpi::note_input_activity();
+        crate::hal::acpi::note_wake(sex_pdx::power::WAKE_HID as u8);
         wake_input_listener();
         let enq_n = PS2_ENQUEUE_LOG_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
         if enq_n <= 16 {

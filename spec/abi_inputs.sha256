@@ -40,7 +40,7 @@ b1018b600797885f519a469c00eed0818ed927c1ffaeb0bde47b137541b8c2fa  crates/sex-pdx
 
 b53c3db436bb779972781485e01dc968dd69f83b3e7912b36f17d7d7f10f118b  crates/sex-pdx/src/desktop_style.rs
 
-f5c2c525a209b029c33f51624abcd4237e215885809d5b8565237f5a6a12e978  crates/sex-pdx/src/device.rs
+c1196a263394ae92f60740f4d33c7c65e8b6551bdf067b8d6d70f92cbcc48474  crates/sex-pdx/src/device.rs
 
 45a6319b6280f80bfe45393682407cb3f6135b0b7a35643c7d15fe0705a0c016  crates/sex-pdx/src/display_boot.rs
 
@@ -148,7 +148,9 @@ c831a1da5b8baecb3311f58cf6afb8c4d1d60a27c4de5af875661b2a4bd2efe1  crates/silkbar
 
 f6246b2ba9d3c3aa8354736e5a1f51f9b55972b078efa2008a9e3d0e259125b3  kernel/src/boot_display_state.rs
 
-e017913b26234026d5f4113e01e2b1e890a985979befd4afc314e2c4b9c51e87  kernel/src/boot_memory.rs
+9b8d400bf37785d7c8c97ca3262c13f16c7cf465af986a5edb379bf012b8be48  kernel/src/boot_memory.rs
+
+2fd25f89091106c70503869c40f52cfeb6662fab8ddfcd2c6202d2e04550fe69  kernel/src/boot_network.rs
 
 2fd25f89091106c70503869c40f52cfeb6662fab8ddfcd2c6202d2e04550fe69  kernel/src/boot_network.rs
 
@@ -162,13 +164,13 @@ cd71bd9c948d16a798c409490f9240553f9bb6392311796ef5c6c7fbcb4cd79b  kernel/src/cap
 
 ddda6ecb6219bb1cdad31c61a5401719eaecee79c8e3e218b44034ca45a2cc8f  kernel/src/clock_source.rs
 
-ac7d1b3d4d8d60ab12f3d223dfb6bf80008f18617b04216ff1565dc121052acb  kernel/src/crash_log.rs
+fa5f899acb2eaa7b913047c5401711ff55ce0a589148be7fdfd6c8d90fdb6016  kernel/src/crash_log.rs
 
 3d4409ab3f2238999dbad3988e56cb19e66cd3fae1d78de035617ca4d0cfafe0  kernel/src/entropy_source.rs
 
 cf020f742459f6862a152fbed48da11da00a0b3a12c95e2f755c84ff6441be74  kernel/src/history_recovery.rs
 
-3510a59cb12c4ea45b4942af69ca062e40c541fad92bb420b57ba5ff421e17fa  kernel/src/interrupts.rs
+b9f2f3893c3974b7d3276132f004d760f48825796a16739e705025e22c775bb9  kernel/src/interrupts.rs
 
 f25562e67603fc36890b49da80e63df399abc735214e9c6486594cd49f06b536  kernel/src/ipc.rs
 
@@ -182,7 +184,7 @@ cae67c2ff9adc1e53c84114f80246865f1b7dd70b6a2718098d45738ed846fda  kernel/src/ipc
 
 ebf4f5f735b80f64ec5367fe708805882c764d02a846faa8858a58a28aa45235  kernel/src/svm.rs
 
-a18c9bd19c821f985a178ef3fb4a1460c197ceb09dd0accf4ba950c356b98446  kernel/src/syscalls/mod.rs
+7b5a7f202ef546a9c042005acb1b789bb2e06a5bcbb6c3f91f6c40436bec748e  kernel/src/syscalls/mod.rs
 
 d96aa774f2c9ddf72f5fca8c9aa31e6127d182038f9bff826faa5e55ef8083eb  kernel/src/trust_source.rs
 

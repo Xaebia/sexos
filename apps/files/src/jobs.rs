@@ -21,9 +21,20 @@ use sha2::{Digest, Sha256};
 
 use crate::{at, base, human, join, parent, shown};
 
-/// How much one step moves: one round trip to Files each way.
-const PIECE: usize = 192 * 1024;
+/// Transfer piece size: 1 MiB page-aligned so `sex_app::files::read_at` hits zero-copy
+/// `READ_DIRECT` (`DIRECT_MIN = 1 MiB`) and `write_at` saturates `IO_MAX` (252 KiB).
+const PIECE: usize = 1 << 20;
+const PAGE_ALIGN: usize = 4096;
 static TRANSFER_IDS: AtomicU64 = AtomicU64::new(1);
+
+fn ensure_aligned_buf(buf: &mut Vec<u8>) -> usize {
+    let need = PIECE + PAGE_ALIGN;
+    if buf.len() != need {
+        *buf = vec![0u8; need];
+    }
+    let addr = buf.as_ptr() as usize;
+    (PAGE_ALIGN - (addr % PAGE_ALIGN)) % PAGE_ALIGN
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind { Copy, Move, Delete, Sum }
@@ -198,11 +209,11 @@ impl Job {
                     self.open_part = Some(part.clone());
                 }
                 if *offset < *size {
-                    if self.buf.len() != PIECE { self.buf = vec![0u8; PIECE]; }
+                    let align = ensure_aligned_buf(&mut self.buf);
                     let want = ((*size - *offset) as usize).min(PIECE);
-                    let n = files::read_at(window, &at(from), *offset, &mut self.buf[..want])?;
+                    let n = files::read_at(window, &at(from), *offset, &mut self.buf[align..align + want])?;
                     if n == 0 { return Err(sex_pdx::fs::IO); }
-                    let wrote = files::write_at(window, &at(part), *offset, &self.buf[..n])?;
+                    let wrote = files::write_at(window, &at(part), *offset, &self.buf[align..align + n])?;
                     if wrote < n { return Err(sex_pdx::fs::NO_SPACE); }
                     *offset += n as u64;
                     self.done += n as u64;
@@ -229,12 +240,12 @@ impl Job {
                 self.steps.pop_front();
             }
             Step::Sum { path, size, offset } => {
-                if self.buf.len() != PIECE { self.buf = vec![0u8; PIECE]; }
+                let align = ensure_aligned_buf(&mut self.buf);
                 let want = ((*size - *offset) as usize).min(PIECE);
                 if want > 0 {
-                    let n = files::read_at(window, &at(path), *offset, &mut self.buf[..want])?;
+                    let n = files::read_at(window, &at(path), *offset, &mut self.buf[align..align + want])?;
                     if n == 0 { return Err(sex_pdx::fs::IO); }
-                    self.hash.as_mut().unwrap().update(&self.buf[..n]);
+                    self.hash.as_mut().unwrap().update(&self.buf[align..align + n]);
                     *offset += n as u64;
                     self.done += n as u64;
                 }
