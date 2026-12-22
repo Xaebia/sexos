@@ -202,17 +202,21 @@ fn fixture_elf()->impl Iterator<Item=(u64,u64)>{[(0,4096)].into_iter()}
  interrupts::TICKS.store(200,Ordering::Release);app_resources::poll_exit_notifications();assert!(shell.inbox.take().is_none());
  assert_eq!(app_resources::status(shell,38,0),[0,15,15,31,1]);assert_eq!(app_resources::retire(pager,38),[RETRY,0,0,0]);
  // A holder the kernel has given up on holds nothing of the run: the row does not wait for its ack.
- service_restart::GONE.store(services[4],Ordering::Release);interrupts::TICKS.store(400,Ordering::Release);app_resources::poll_exit_notifications();
+ service_restart::GONE.store(services[4],Ordering::Release);interrupts::TICKS.store(300,Ordering::Release);app_resources::poll_exit_notifications();
  service_restart::GONE.store(0,Ordering::Release);assert_eq!(app_resources::status(shell,38,0),[0,15,15,31,17]);
  for id in &services[1..4]{assert_eq!(app_resources::ack(ipc::DOMAIN_REGISTRY.get(*id).unwrap(),38,15),0);}
  assert_eq!(app_resources::status(shell,38,0),[0,15,15,31,31]);assert_eq!(app_resources::retire(pager,38),[RETRY,0,0,0]);
+ // A watcher still clearing the run (the GPU service unbinding its pins) holds the
+ // release (why=4) until its fourth notice; `other` has had three.
+ paging::CLOSED.store(true,Ordering::Release);assert_eq!(app_resources::retire(pager,38),[RETRY,0,0,0]);
+ interrupts::TICKS.store(400,Ordering::Release);app_resources::poll_exit_notifications();assert_eq!(other.inbox.take(),Some([0x107,0,15,15,1,0]));
  paging::CLOSED.store(true,Ordering::Release);let before=*leaves;leaves[16]^=2;
  assert_eq!(app_resources::retire(pager,38),[DENIED,0,0,0]);assert_eq!(leaves[0],before[0]);assert!(FLUSHES.lock().is_empty());leaves[16]=before[16]|0x60;
  assert!(target.inbox.post([9,13,0,0,0,213],13,||true));assert!(target.inbox.answer([1,13,7,0,0,213]));
  let held=unsafe{&*target.cap_table};for _ in 0..3{held.insert(capability::CapabilityData::Other);}held.seal();assert!(!held.holds_none(|_|true));
  let result=[0,0x9000_0000,17*4096,15];assert_eq!(app_resources::retire(pager,38),result);assert!(vmx::REVOKED.lock().contains(&15),"retire ends the run's VMs");assert_eq!(*leaves,[0;17]);assert_eq!(FLUSHES.lock().len(),17);
  assert_eq!(target.inbox.waiting(),0);assert!(!target.inbox.settle(13),"what the run owed went with it");
- // The row went back although `other` never answered: a watcher gates nothing, and is still told.
+ // The row went back although `other` never answered: after four notices a watcher gates nothing, and is still told.
  other.inbox.clear();interrupts::TICKS.store(100_000,Ordering::Release);app_resources::poll_exit_notifications();
  assert_eq!(other.inbox.take(),Some([0x107,0,15,15,1,0]));assert!(gpu.inbox.take().is_none());
  assert!(held.holds_none(|_|true));for id in 1..=4{assert!(held.find(id).is_none());}
