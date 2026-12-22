@@ -438,10 +438,48 @@ impl<'a> Service<'a> {
 
     /// Put this service on arena lane `lane` (its own ring/status pages).
     #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
-    pub(super) fn on_lane(mut self, lane: usize) -> Self {
+    pub(super) fn set_lane(&mut self, lane: usize) {
         assert!(lane < MAX_LANES);
         self.page_base = lane * MAX_CONTEXTS;
-        self
+    }
+
+    /// The lane's channel died and its RM tree is freed, so the GPU can reach
+    /// nothing of this service. Tell every client its contexts are lost, give
+    /// their pages back and forget them: their old handles answer STALE.
+    /// Returns the next context number, so no old token names a new context.
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn retire(
+        &mut self,
+        session: &mut Session<'_, '_>,
+        bar0: &mut Bar0,
+        clock: &mut GuardClock,
+    ) -> u32 {
+        for k in (0..MAX_CONTEXTS).filter(|&k| self.contexts[k].is_some()) {
+            // SAFETY: the status page is written only by this service.
+            unsafe { addr_of_mut!((*status_page(self.page_base + k)).lost).write_volatile(1) };
+        }
+        if self.boost_clients > 0 {
+            let _ = session.set_perf_boost(bar0, clock, sex_gpu_nv::rm::PERF_BOOST_FLAG_CLEAR, 0);
+        }
+        let (mut returned, mut kept) = (0u32, 0u32);
+        for client in self.clients.iter_mut().filter_map(Option::take) {
+            for pin in self.pins.caller_pins(client.pd).filter(|pin| !pin.is_vram) {
+                match dma_lend::give_back(pin.device_address) {
+                    Ok(_) => returned += 1,
+                    Err(_) => kept += 1,
+                }
+            }
+            if let Some(task) = client.task {
+                let _ = sex_pdx::app_lifecycle::unwatch(client.pd, task);
+            }
+        }
+        log!("{} phase=retired loans_returned={} loans_kept={}", LABEL, returned, kept);
+        self.next_ctx_seq
+    }
+
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn set_next_context(&mut self, seq: u32) {
+        self.next_ctx_seq = seq;
     }
 
     #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
@@ -522,7 +560,7 @@ impl<'a> Service<'a> {
         }
     }
 
-    fn client_idx(&self, caller: u32) -> Option<usize> {
+    pub(super) fn client_idx(&self, caller: u32) -> Option<usize> {
         self.clients.iter().position(|c| c.is_some_and(|c| c.pd == caller))
     }
 

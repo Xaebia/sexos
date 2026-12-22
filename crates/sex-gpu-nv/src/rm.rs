@@ -12,6 +12,7 @@
 use crate::boot::Memory;
 use crate::falcon::GSP;
 use crate::msgq::{self, Queues};
+use crate::program_slot::ProgramSlot;
 use crate::{regs, rd32, rd64, rpc, sequencer, wr32, Clock, Error, Mmio};
 
 pub const FN_FREE: u32 = 10;
@@ -277,7 +278,9 @@ pub struct Session<'m, 'a> {
     pub polls: u32,
     /// Messages that were not the awaited reply (logs, notices, sequencer runs).
     pub other_events: u32,
-    first_fault: Option<FaultNotice>,
+    faults: crate::rc_fault::FaultLedger,
+    /// The program lane being served; its fault checks ignore other lanes.
+    pub lane: Option<ProgramSlot>,
     first_error_log: Option<ErrorLog>,
 }
 
@@ -298,26 +301,21 @@ impl<'m, 'a> Session<'m, 'a> {
         let resume = sequencer::Resume { libos_bus: mem.libos.bus, app_version };
         let mut q = Queues::new(msgq::shared_layout());
         q.seq = cmdq_seq;
-        Session { mem, q, resume, saved: [0; 8], awaiting_reply: false, polls: DEFAULT_POLLS, other_events: 0, first_fault: None, first_error_log: None }
+        Session { mem, q, resume, saved: [0; 8], awaiting_reply: false, polls: DEFAULT_POLLS, other_events: 0, faults: Default::default(), lane: None, first_error_log: None }
     }
 
     /// This sticky record spans this Session only. No drain or health check is
     /// implied; the production owner must preserve observations across calls.
-    pub fn first_fault(&self) -> Option<FaultNotice> { self.first_fault }
+    /// While `lane` is set, only that lane's notice and global ones are seen.
+    pub fn first_fault(&self) -> Option<FaultNotice> { self.faults.first(self.lane) }
 
     /// First firmware error-log event (Xid number and text) seen by this Session.
     pub fn first_error_log(&self) -> Option<ErrorLog> { self.first_error_log }
 
-    /// Consume the sticky first fault notice after the service has classified
-    /// it and quarantined the lane its chid names (`crate::rc_fault::route`).
-    ///
-    /// This forgets only the observation. `awaiting_reply` and any transport
-    /// error stay exactly as they were, and clearing the notice does not prove
-    /// that the faulting channel is idle, that its RM objects are still valid,
-    /// or that a queued MMU fault has been serviced. The caller must gate every
-    /// call on the quarantined lane itself; every other caller may then let a
-    /// new `poll_events` surface the next notice.
-    pub fn take_first_fault(&mut self) -> Option<FaultNotice> { self.first_fault.take() }
+    /// Consume one lane's notice. This forgets only the observation: transport
+    /// errors stay, and nothing says that the faulting channel is idle or its RM
+    /// objects valid. The caller must tear the lane down before using it again.
+    pub fn take_fault(&mut self, lane: ProgramSlot) -> Option<FaultNotice> { self.faults.take(lane) }
 
     /// Service a bounded number of unsolicited GSP messages between RPCs.
     /// Reaching `limit` makes no claim about the rest of the queue. A timeout
@@ -351,8 +349,8 @@ impl<'m, 'a> Session<'m, 'a> {
                      half: usize) -> Result<(), Error> {
         let payload = &self.mem.scratch[half..half + message.len];
         self.other_events = self.other_events.saturating_add(1);
-        if self.first_fault.is_none() {
-            self.first_fault = FaultNotice::decode(message.function, message.result, payload);
+        if let Some(notice) = FaultNotice::decode(message.function, message.result, payload) {
+            self.faults.record(notice);
         }
         if self.first_error_log.is_none() {
             self.first_error_log = ErrorLog::decode(message.function, payload);
@@ -1272,7 +1270,7 @@ mod fault_take_tests {
     }
 
     #[test]
-    fn take_first_fault_forgets_only_the_observation() {
+    fn take_fault_forgets_only_the_observation_and_other_lanes_never_see_it() {
         extern crate std;
         let scratch: &'static mut [u8] =
             std::boxed::Box::leak(std::vec![0u8; 0].into_boxed_slice());
@@ -1287,13 +1285,17 @@ mod fault_take_tests {
         let notice = FaultNotice::Recovery {
             engine: 1, chid: 48, exception: 13, scope: 1, partition: 233,
         };
-        session.first_fault = Some(notice);
-        assert_eq!(session.take_first_fault(), Some(notice));
+        let (mine, other) = (ProgramSlot::new(1).unwrap(), ProgramSlot::new(2));
+        session.faults.record(notice);
+        assert_eq!(session.first_fault(), Some(notice));
+        session.lane = other;
         assert_eq!(session.first_fault(), None);
-        assert_eq!(session.take_first_fault(), None);
+        session.lane = Some(mine);
         // The transport is not declared healthy by consuming the observation.
         session.awaiting_reply = true;
-        assert_eq!(session.take_first_fault(), None);
+        assert_eq!(session.take_fault(mine), Some(notice));
+        assert_eq!(session.first_fault(), None);
+        assert_eq!(session.take_fault(mine), None);
         assert!(session.awaiting_reply);
     }
 }

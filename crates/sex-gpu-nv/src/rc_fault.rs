@@ -11,16 +11,15 @@
 //! So by the time this notice is readable the faulting channel has already been
 //! torn down by firmware. What remains is a service-side decision:
 //!
-//! * the notice names exactly one of our chids -> quarantine that one lane and
-//!   never run on its channel again before a verified teardown/rebuild;
+//! * the notice names exactly one of our chids -> that lane is torn down and
+//!   rebuilt; the other lanes never see the notice;
 //! * anything else (another chid, another engine or exception, a queued MMU
 //!   notice, a malformed notice) -> the global path in `servers/sexgpu-nv`
 //!   (`reset.rs`: FLR + fresh epoch, or D3cold), because nothing here may
 //!   pretend that it can attribute the fault to one lane.
 //!
-//! These tests prove routing arithmetic and state bookkeeping only. Whether
-//! the other lanes really keep completing, and whether a quarantined lane can
-//! be freed and rebuilt, is an x17 hardware experiment, not a unit test.
+//! These tests prove routing and bookkeeping only. On the x17 (2026-12-21) reset
+//! and clear alone never made the channel usable again; teardown and rebuild did.
 
 use crate::program_slot::{ProgramSlot, COUNT};
 use crate::rm::FaultNotice;
@@ -38,10 +37,6 @@ pub const RM_ENGINE_TYPE_GR0: u32 = 1;
 /// `NV906F_CTRL_CMD_RESET_CHANNEL`, aliased as `NVC56F_CTRL_CMD_RESET_CHANNEL`
 /// (535.113.01 `ctrlc36f.h` / `ctrlc56f.h`). A channel-class control.
 pub const CTRL_CHANNEL_RESET: u32 = 0xc36f_0102;
-/// `NV2080_CTRL_CMD_FIFO_CHANNEL_PREEMPTIVE_REMOVAL` (535.113.01
-/// `ctrl2080fifo.h`): remove one channel from its runlist, then initiate RC
-/// recovery after preempting it. A subdevice control taking one `hChannel`.
-pub const CTRL_FIFO_CHANNEL_PREEMPTIVE_REMOVAL: u32 = 0x2080_110a;
 /// `NV2080_CTRL_CMD_FIFO_CLEAR_FAULTED_BIT` (535.113.01 `ctrl2080fifo.h`):
 /// clear ENGINE/PBDMA FAULTED and reschedule the faulted channel.
 pub const CTRL_FIFO_CLEAR_FAULTED_BIT: u32 = 0x2080_1113;
@@ -52,8 +47,8 @@ pub const FIFO_FAULT_TYPE_ENGINE: u32 = 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultRoute {
     /// Xid 13 on a chid and engine that name exactly one program slot.
-    /// GSP-RM has already run the channel teardown; quarantine this lane's
-    /// channel and its clients only. Other lanes must be allowed to continue.
+    /// GSP-RM has already run the channel teardown; only this lane's channel
+    /// and clients are lost.
     Lane(ProgramSlot),
     /// Not attributable to exactly one of our lanes: use the global path.
     Global,
@@ -80,55 +75,43 @@ pub fn route(notice: &FaultNotice) -> FaultRoute {
     }
 }
 
-/// Experiment B's retry gate: the notice must route to exactly `lane`, and the
-/// v3 call that returned `LOST` must have been a `WaitPoint` (re-issuing a
-/// WaitPoint is read-only at the protocol level; re-issuing a Kick would not be).
-pub fn lab_retry_eligible(notice: &FaultNotice, lane: ProgramSlot, waitpoint: bool) -> bool {
-    waitpoint && route(notice) == FaultRoute::Lane(lane)
+/// Fault notices waiting for their owner: one cell per program lane and one for
+/// everything that names no lane. The first notice of an episode wins, as with
+/// the single cell this replaces: while a lane's notice waits, a later global one
+/// is dropped (reset and clear RPCs poll such echoes), and a global notice that
+/// came first blocks every lane.
+#[derive(Default)]
+pub struct FaultLedger {
+    global: Option<FaultNotice>,
+    lanes: [Option<FaultNotice>; COUNT as usize],
 }
 
-/// Per-lane quarantine bookkeeping. This is a model of the routing state a
-/// production service would hold, not a GPU recovery mechanism.
-pub struct LaneQuarantine {
-    quarantined: [bool; COUNT as usize],
-}
-
-impl LaneQuarantine {
-    pub const fn new() -> Self {
-        Self { quarantined: [false; COUNT as usize] }
-    }
-
-    pub fn is_quarantined(&self, slot: ProgramSlot) -> bool {
-        self.quarantined[slot.index() as usize]
-    }
-
-    /// Bits of the lanes still allowed to run. Slot 1 is bit 2.
-    pub fn live_mask(&self) -> u8 {
-        let mut mask = 0u8;
-        for index in 0..COUNT {
-            if ProgramSlot::new(index).is_some_and(|slot| !self.is_quarantined(slot)) {
-                mask |= 1 << index;
-            }
+impl FaultLedger {
+    pub fn record(&mut self, notice: FaultNotice) {
+        if self.global.is_some() {
+            return;
         }
-        mask
-    }
-
-    /// Apply the routing decision. Returns the quarantined slot for a lane
-    /// notice, or `None` for the global path (no lane state is changed).
-    pub fn note(&mut self, notice: &FaultNotice) -> Option<ProgramSlot> {
-        match route(notice) {
+        match route(&notice) {
             FaultRoute::Lane(slot) => {
-                self.quarantined[slot.index() as usize] = true;
-                Some(slot)
+                self.lanes[slot.index() as usize].get_or_insert(notice);
             }
-            FaultRoute::Global => None,
+            FaultRoute::Global if self.first(None).is_none() => self.global = Some(notice),
+            FaultRoute::Global => {}
         }
     }
 
-    /// Call only after a verified lane teardown and rebuild: the bitmap alone
-    /// is not evidence that the channel, RM tree or VRAM are usable again.
-    pub fn clear_after_rebuild(&mut self, slot: ProgramSlot) {
-        self.quarantined[slot.index() as usize] = false;
+    /// What `lane` must react to: its own notice or a global one. Without a
+    /// lane, any notice.
+    pub fn first(&self, lane: Option<ProgramSlot>) -> Option<FaultNotice> {
+        self.global.or_else(|| match lane {
+            Some(slot) => self.lanes[slot.index() as usize],
+            None => self.lanes.iter().flatten().next().copied(),
+        })
+    }
+
+    /// Consume `lane`'s own notice; no other cell changes.
+    pub fn take(&mut self, lane: ProgramSlot) -> Option<FaultNotice> {
+        self.lanes[lane.index() as usize].take()
     }
 }
 
@@ -142,11 +125,6 @@ pub fn channel_reset_params(engine_id: u32, subdevice_instance: u32, reset_reaso
     out[4..8].copy_from_slice(&subdevice_instance.to_le_bytes());
     out[8..12].copy_from_slice(&reset_reason.to_le_bytes());
     out
-}
-
-/// `NV2080_CTRL_FIFO_CHANNEL_PREEMPTIVE_REMOVAL_PARAMS`: one `NvHandle hChannel`.
-pub fn channel_preemptive_removal_params(channel: u32) -> [u8; 4] {
-    channel.to_le_bytes()
 }
 
 /// `NV2080_CTRL_CMD_FIFO_CLEAR_FAULTED_BIT_PARAMS`: `engineType`, `vChid`,
@@ -178,17 +156,6 @@ mod tests {
         let slot = ProgramSlot::new(1).unwrap();
         assert_eq!(route(&OBSERVED_XID13), FaultRoute::Lane(slot));
         assert_eq!(ProgramSlot::from_chid(48), Some(slot));
-
-        let mut quarantine = LaneQuarantine::new();
-        assert_eq!(quarantine.live_mask(), 0xff);
-        assert_eq!(quarantine.note(&OBSERVED_XID13), Some(slot));
-        assert!(quarantine.is_quarantined(slot));
-        assert!(!quarantine.is_quarantined(ProgramSlot::new(0).unwrap()));
-        assert_eq!(quarantine.live_mask(), 0xfd);
-        // A second copy of the same notice changes nothing and touches no
-        // other slot.
-        assert_eq!(quarantine.note(&OBSERVED_XID13), Some(slot));
-        assert_eq!(quarantine.live_mask(), 0xfd);
     }
 
     #[test]
@@ -198,9 +165,6 @@ mod tests {
                 engine: 1, chid, exception: 13, scope: 1, partition: 233,
             };
             assert_eq!(route(&notice), FaultRoute::Global, "chid {chid}");
-            let mut quarantine = LaneQuarantine::new();
-            assert_eq!(quarantine.note(&notice), None, "chid {chid}");
-            assert_eq!(quarantine.live_mask(), 0xff, "chid {chid}");
         }
     }
 
@@ -237,42 +201,57 @@ mod tests {
         assert_eq!(route(&notice), FaultRoute::Lane(ProgramSlot::new(0).unwrap()));
     }
 
-    #[test]
-    fn lab_retry_gate_is_one_lane_and_waitpoint_only() {
-        let slot1 = ProgramSlot::new(1).unwrap();
-        assert!(lab_retry_eligible(&OBSERVED_XID13, slot1, true));
-        // A WaitPoint that returned LOST without this lane's Xid 13 is not
-        // reset-eligible, and a Kick on the right lane is never re-issued.
-        assert!(!lab_retry_eligible(&OBSERVED_XID13, ProgramSlot::new(0).unwrap(), true));
-        assert!(!lab_retry_eligible(&OBSERVED_XID13, slot1, false));
-        let global = FaultNotice::Recovery {
-            engine: 1, chid: 48, exception: 31, scope: 1, partition: 233,
-        };
-        assert!(!lab_retry_eligible(&global, slot1, true));
-        assert!(!lab_retry_eligible(&FaultNotice::MmuFaultQueued, slot1, true));
+    fn xid13(chid: u32) -> FaultNotice {
+        FaultNotice::Recovery { engine: 1, chid, exception: 13, scope: 1, partition: 233 }
     }
 
     #[test]
-    fn quarantine_only_clears_after_an_explicit_rebuild() {
-        let mut quarantine = LaneQuarantine::new();
-        let slot = ProgramSlot::new(1).unwrap();
-        assert_eq!(quarantine.note(&OBSERVED_XID13), Some(slot));
-        quarantine.clear_after_rebuild(slot);
-        assert!(!quarantine.is_quarantined(slot));
-        assert_eq!(quarantine.live_mask(), 0xff);
+    fn each_lane_sees_and_takes_only_its_own_notice() {
+        let (one, two) = (ProgramSlot::new(1).unwrap(), ProgramSlot::new(2).unwrap());
+        let mut ledger = FaultLedger::default();
+        ledger.record(xid13(56));
+        assert_eq!(ledger.first(Some(one)), None);
+        assert_eq!(ledger.take(one), None);
+        ledger.record(xid13(48));
+        assert_eq!(ledger.first(Some(one)), Some(xid13(48)));
+        assert_eq!(ledger.first(None), Some(xid13(48)));
+        assert_eq!(ledger.take(two), Some(xid13(56)));
+        assert_eq!(ledger.first(Some(two)), None);
+        assert_eq!(ledger.take(one), Some(xid13(48)));
+        assert_eq!(ledger.first(None), None);
+    }
+
+    #[test]
+    fn first_notice_of_an_episode_wins() {
+        let (one, two) = (ProgramSlot::new(1).unwrap(), ProgramSlot::new(2).unwrap());
+        let mut ledger = FaultLedger::default();
+        ledger.record(OBSERVED_XID13);
+        ledger.record(FaultNotice::Recovery {
+            engine: 1, chid: 48, exception: 13, scope: 1, partition: 9,
+        });
+        // The echo polled by the reset and clear RPCs (x17 v594) must not
+        // outlive the lane's own notice.
+        ledger.record(FaultNotice::MmuFaultQueued);
+        assert_eq!(ledger.take(one), Some(OBSERVED_XID13));
+        assert_eq!(ledger.first(None), None);
+
+        // A global notice that came first blocks every lane and stays.
+        ledger.record(FaultNotice::MmuFaultQueued);
+        ledger.record(OBSERVED_XID13);
+        assert_eq!(ledger.take(one), None);
+        for lane in [None, Some(one), Some(two)] {
+            assert_eq!(ledger.first(lane), Some(FaultNotice::MmuFaultQueued));
+        }
     }
 
     #[test]
     fn control_numbers_and_parameter_wire_order_match_535() {
         assert_eq!(CTRL_CHANNEL_RESET, 0xc36f_0102);
-        assert_eq!(CTRL_FIFO_CHANNEL_PREEMPTIVE_REMOVAL, 0x2080_110a);
         assert_eq!(CTRL_FIFO_CLEAR_FAULTED_BIT, 0x2080_1113);
         assert_eq!(FIFO_FAULT_TYPE_ENGINE, 1);
 
         let reset = channel_reset_params(1, 0, 0);
         assert_eq!(reset, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        let removal = channel_preemptive_removal_params(0xf1f0_0030);
-        assert_eq!(removal, 0xf1f0_0030u32.to_le_bytes());
         let clear = clear_faulted_bit_params(1, 48, FIFO_FAULT_TYPE_ENGINE);
         assert_eq!(clear[0..4], 1u32.to_le_bytes());
         assert_eq!(clear[4..8], 48u32.to_le_bytes());

@@ -52,6 +52,14 @@ pub fn is_ordinary_client(client: u32) -> bool {
     client == crate::rm_tree::CHILD_CLIENT || ProgramSlot::from_client(client).is_some()
 }
 
+/// The lane for one call. `clients[i]` is lane `i`'s client count, or None if it
+/// cannot serve. A program stays on its own lane, an Open takes the live lane with
+/// the fewest clients, and a stranger's other calls go to any live lane, which
+/// answers STALE.
+pub fn pick_lane(clients: &[Option<usize>], own: Option<usize>) -> Option<usize> {
+    own.or_else(|| (0..clients.len()).filter(|&i| clients[i].is_some()).min_by_key(|&i| clients[i]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,5 +96,16 @@ mod tests {
         assert!(is_ordinary_client(CHILD_CLIENT));
         assert!(!is_ordinary_client(FRESH_CLIENT));
         assert!(!is_ordinary_client(rm::CLIENT));
+    }
+
+    #[test]
+    fn programs_keep_their_lane_and_newcomers_take_the_emptiest_live_one() {
+        assert_eq!(pick_lane(&[Some(0), Some(0)], None), Some(0));
+        assert_eq!(pick_lane(&[Some(1), Some(0)], None), Some(1));
+        assert_eq!(pick_lane(&[Some(1), Some(1)], Some(1)), Some(1));
+        assert_eq!(pick_lane(&[None, Some(3)], None), Some(1));
+        assert_eq!(pick_lane(&[None, None], None), None);
+        // One lane serves several programs, as it always has.
+        assert_eq!(pick_lane(&[Some(1), None], None), Some(0));
     }
 }
