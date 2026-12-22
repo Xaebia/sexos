@@ -74,10 +74,10 @@ class BootPlanTests(unittest.TestCase):
         self.assertEqual(len(rows) - 3, 58)
 
     def test_routes(self):
-        self.assertEqual(len(self.m.routes), 48)
+        self.assertEqual(len(self.m.routes), 50)
         self.assertEqual(
             {t: sum(1 for r in self.m.routes if r.table == t) for t in sorted({r.table for r in self.m.routes})},
-            {"CLOSE": 3, "EARLY": 12, "LATE": 23, "PAGING": 7, "SEALED": 3},
+            {"CLOSE": 3, "EARLY": 12, "LATE": 23, "PAGING": 7, "SEALED": 5},
         )
         # With all 16 services present the tables emit 42 [bootgraph.cap.grant lines;
         # the live v524 NVIDIA boot log has exactly 42.
