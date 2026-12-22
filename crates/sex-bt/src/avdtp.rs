@@ -10,6 +10,7 @@
 //! with bounded size; every parameter from the peer is length-checked, and a malformed
 //! command gets a reject, never a panic.
 
+use crate::aac::{self, AacInfo, OUR_AAC};
 use crate::sbc::{self, Allocation, Mode};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -74,8 +75,11 @@ pub mod category {
 
 pub const MEDIA_AUDIO: u8 = 0x00;
 pub const CODEC_SBC: u8 = 0x00;
-/// Our stream end point.
+pub const CODEC_AAC: u8 = aac::CODEC_AAC;
+/// Our SBC stream end point.
 pub const LOCAL_SEID: u8 = 1;
+/// Our optional MPEG-2,4 AAC-LC stream end point (advertised only when enabled with a real encoder).
+pub const LOCAL_SEID_AAC: u8 = 2;
 /// The largest reassembled message we accept.
 pub const MAX_MESSAGE: usize = 2048;
 /// Sink end points we look at.
@@ -235,6 +239,13 @@ pub enum State {
     Aborting,
 }
 
+/// Negotiated media codec for a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaCodec {
+    Sbc(sbc::Config),
+    Aac(aac::Config),
+}
+
 /// What the host should do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Out {
@@ -244,6 +255,8 @@ pub enum Out {
     OpenMedia,
     /// The stream is configured with this SBC coding.
     Configured(sbc::Config),
+    /// The stream is configured with this MPEG-2,4 AAC-LC coding.
+    ConfiguredAac(aac::Config),
     Streaming,
     Suspended,
     /// The stream is gone (closed or aborted): drop the transport channel.
@@ -252,12 +265,22 @@ pub enum Out {
     Failed(u8),
 }
 
-/// Our A2DP Source end point and the one stream it may have.
+/// Our A2DP Source end point(s) and the one stream they may have.
 pub struct Source {
     pub state: State,
     /// The sink's SEID.
     pub remote: u8,
+    /// Our active local SEID (`LOCAL_SEID` for SBC, `LOCAL_SEID_AAC` for AAC-LC).
+    pub local_seid: u8,
     pub config: Option<sbc::Config>,
+    pub aac_config: Option<aac::Config>,
+    /// Whether AAC-LC SEP (`LOCAL_SEID_AAC`) is advertised and preferred (only set when
+    /// a real `AacFrameEncoder` is attached).
+    pub aac_enabled: bool,
+    /// Preferred remote AAC candidate saved while scanning all Sink SEPs.
+    aac_candidate: Option<(u8, aac::Config, AacInfo)>,
+    /// Preferred remote SBC candidate saved as fallback if AAC is rejected.
+    sbc_candidate: Option<(u8, sbc::Config, SbcInfo)>,
     /// We set the stream up (else the headset did).
     pub initiator: bool,
     label: u8,
@@ -268,9 +291,39 @@ pub struct Source {
 }
 
 impl Source {
-    /// `mtu`: the signaling channel's outgoing MTU.
+    /// `mtu`: the signaling channel's outgoing MTU. Defaults to SBC-only (`LOCAL_SEID`).
     pub fn new(mtu: usize) -> Source {
-        Source { state: State::Idle, remote: 0, config: None, initiator: false, label: 0, pending: None, candidates: Vec::new(), mtu, rx: Reassembly::default() }
+        Source {
+            state: State::Idle,
+            remote: 0,
+            local_seid: LOCAL_SEID,
+            config: None,
+            aac_config: None,
+            aac_enabled: false,
+            aac_candidate: None,
+            sbc_candidate: None,
+            initiator: false,
+            label: 0,
+            pending: None,
+            candidates: Vec::new(),
+            mtu,
+            rx: Reassembly::default(),
+        }
+    }
+
+    /// Enable or disable advertising `LOCAL_SEID_AAC` (MPEG-2,4 AAC-LC). Only enable
+    /// when a real `AacFrameEncoder` is attached so AAC is never advertised falsely.
+    pub fn enable_aac(&mut self, on: bool) {
+        self.aac_enabled = on;
+    }
+
+    /// Active negotiated codec, if configured.
+    pub fn media_codec(&self) -> Option<MediaCodec> {
+        if let Some(c) = self.aac_config {
+            Some(MediaCodec::Aac(c))
+        } else {
+            self.config.map(MediaCodec::Sbc)
+        }
     }
 
     fn command(&mut self, signal: u8, params: &[u8], out: &mut Vec<Out>) {
@@ -364,13 +417,49 @@ impl Source {
 
     fn fail(&mut self, code: u8, out: &mut Vec<Out>) {
         self.state = State::Idle;
+        self.local_seid = LOCAL_SEID;
         self.config = None;
+        self.aac_config = None;
+        self.aac_candidate = None;
+        self.sbc_candidate = None;
         self.pending = None;
         out.push(Out::Failed(code));
     }
 
+    fn send_set_config_aac(&mut self, seid: u8, cfg: aac::Config, info: AacInfo, out: &mut Vec<Out>) {
+        self.remote = seid;
+        self.local_seid = LOCAL_SEID_AAC;
+        self.aac_config = Some(cfg);
+        self.config = None;
+        self.state = State::Configuring;
+        let mut p = vec![seid << 2, LOCAL_SEID_AAC << 2, category::MEDIA_TRANSPORT, 0, category::MEDIA_CODEC, 8];
+        p.extend_from_slice(&info.codec());
+        self.command(signal::SET_CONFIGURATION, &p, out);
+    }
+
+    fn send_set_config_sbc(&mut self, seid: u8, cfg: sbc::Config, info: SbcInfo, out: &mut Vec<Out>) {
+        self.remote = seid;
+        self.local_seid = LOCAL_SEID;
+        self.config = Some(cfg);
+        self.aac_config = None;
+        self.state = State::Configuring;
+        let mut p = vec![seid << 2, LOCAL_SEID << 2, category::MEDIA_TRANSPORT, 0, category::MEDIA_CODEC, 6];
+        p.extend_from_slice(&info.codec());
+        self.command(signal::SET_CONFIGURATION, &p, out);
+    }
+
     fn next_candidate(&mut self, out: &mut Vec<Out>) {
-        if self.candidates.is_empty() { return self.fail(error::NO_CONFIGURATION, out); }
+        if self.candidates.is_empty() {
+            if self.aac_enabled {
+                if let Some((seid, cfg, info)) = self.aac_candidate.take() {
+                    return self.send_set_config_aac(seid, cfg, info, out);
+                }
+            }
+            if let Some((seid, cfg, info)) = self.sbc_candidate.take() {
+                return self.send_set_config_sbc(seid, cfg, info, out);
+            }
+            return self.fail(error::NO_CONFIGURATION, out);
+        }
         self.remote = self.candidates.remove(0);
         self.state = State::Capabilities;
         let p = [self.remote << 2];
@@ -386,25 +475,47 @@ impl Source {
         match (m.signal, self.state) {
             (signal::DISCOVER, State::Discovering) => {
                 if !ok { return self.fail(code(m), out); }
+                self.aac_candidate = None;
+                self.sbc_candidate = None;
                 self.candidates = parse_seps(&m.params).iter().filter(|s| s.sink && s.media == MEDIA_AUDIO && !s.in_use).map(|s| s.seid).collect();
                 if self.candidates.is_empty() { return self.fail(error::NO_SINK, out); }
                 self.next_candidate(out);
             }
             (signal::GET_CAPABILITIES, State::Capabilities) => {
-                let chosen = if ok { parse_capabilities(&m.params).and_then(|caps| {
-                    caps.iter().find(|(c, _)| *c == category::MEDIA_CODEC).and_then(|(_, d)| SbcInfo::from_codec(d)).and_then(|i| i.choose())
-                }) } else { None };
-                let Some((config, info)) = chosen else { return self.next_candidate(out) };
-                self.config = Some(config);
-                self.state = State::Configuring;
-                let mut p = vec![self.remote << 2, LOCAL_SEID << 2, category::MEDIA_TRANSPORT, 0, category::MEDIA_CODEC, 6];
-                p.extend_from_slice(&info.codec());
-                self.command(signal::SET_CONFIGURATION, &p, out);
+                if ok {
+                    if let Some(caps) = parse_capabilities(&m.params) {
+                        if let Some((_, d)) = caps.iter().find(|(c, _)| *c == category::MEDIA_CODEC) {
+                            if self.aac_enabled && self.aac_candidate.is_none() {
+                                if let Some((cfg, info)) = AacInfo::from_codec(d).and_then(|i| i.choose()) {
+                                    self.aac_candidate = Some((self.remote, cfg, info));
+                                    return self.next_candidate(out);
+                                }
+                            }
+                            if let Some((config, info)) = SbcInfo::from_codec(d).and_then(|i| i.choose()) {
+                                if !self.aac_enabled {
+                                    return self.send_set_config_sbc(self.remote, config, info, out);
+                                }
+                                if self.sbc_candidate.is_none() {
+                                    self.sbc_candidate = Some((self.remote, config, info));
+                                }
+                            }
+                        }
+                    }
+                }
+                self.next_candidate(out);
             }
             (signal::SET_CONFIGURATION, State::Configuring) => {
-                if !ok { self.config = None; return self.next_candidate(out); }
+                if !ok {
+                    self.config = None;
+                    self.aac_config = None;
+                    return self.next_candidate(out);
+                }
                 self.state = State::Configured;
-                out.push(Out::Configured(self.config.unwrap()));
+                if let Some(aac_cfg) = self.aac_config {
+                    out.push(Out::ConfiguredAac(aac_cfg));
+                } else {
+                    out.push(Out::Configured(self.config.unwrap()));
+                }
                 self.state = State::Opening;
                 let p = [self.remote << 2];
                 self.command(signal::OPEN, &p, out);
@@ -423,7 +534,9 @@ impl Source {
             }
             (signal::CLOSE, State::Closing) | (signal::ABORT, State::Aborting) => {
                 self.state = State::Idle;
+                self.local_seid = LOCAL_SEID;
                 self.config = None;
+                self.aac_config = None;
                 out.push(Out::Closed);
             }
             _ => {}
@@ -432,24 +545,41 @@ impl Source {
 
     fn on_command(&mut self, m: &Message, out: &mut Vec<Out>) {
         let (l, s, p) = (m.label, m.signal, m.params.as_slice());
-        let ours = |p: &[u8]| p.first().map(|b| b >> 2) == Some(LOCAL_SEID);
+        let is_ours = |seid: u8| seid == LOCAL_SEID || (self.aac_enabled && seid == LOCAL_SEID_AAC);
+        let active_seid = self.local_seid;
+        let ours = |p: &[u8]| p.first().map(|b| is_ours(b >> 2)).unwrap_or(false);
         // Rejects: GET_CAPABILITIES style (error only), SET_CONFIGURATION style
         // (category + error), START/SUSPEND style (SEID + error).
         match s {
             signal::DISCOVER => {
                 let in_use = !matches!(self.state, State::Idle | State::Discovering | State::Capabilities);
-                self.reply(l, kind::ACCEPT, s, &[LOCAL_SEID << 2 | (in_use as u8) << 1, MEDIA_AUDIO << 4], out);
+                let mut r = vec![LOCAL_SEID << 2 | ((in_use && self.local_seid == LOCAL_SEID) as u8) << 1, MEDIA_AUDIO << 4];
+                if self.aac_enabled {
+                    r.extend_from_slice(&[LOCAL_SEID_AAC << 2 | ((in_use && self.local_seid == LOCAL_SEID_AAC) as u8) << 1, MEDIA_AUDIO << 4]);
+                }
+                self.reply(l, kind::ACCEPT, s, &r, out);
             }
             signal::GET_CAPABILITIES | signal::GET_ALL_CAPABILITIES => {
                 if p.is_empty() { return self.reply(l, kind::REJECT, s, &[error::BAD_LENGTH], out); }
                 if !ours(p) { return self.reply(l, kind::REJECT, s, &[error::BAD_ACP_SEID], out); }
-                let mut r = vec![category::MEDIA_TRANSPORT, 0, category::MEDIA_CODEC, 6];
-                r.extend_from_slice(&OUR_SBC.codec());
-                self.reply(l, kind::ACCEPT, s, &r, out);
+                if (p[0] >> 2) == LOCAL_SEID_AAC && self.aac_enabled {
+                    let mut r = vec![category::MEDIA_TRANSPORT, 0, category::MEDIA_CODEC, 8];
+                    r.extend_from_slice(&OUR_AAC.codec());
+                    self.reply(l, kind::ACCEPT, s, &r, out);
+                } else {
+                    let mut r = vec![category::MEDIA_TRANSPORT, 0, category::MEDIA_CODEC, 6];
+                    r.extend_from_slice(&OUR_SBC.codec());
+                    self.reply(l, kind::ACCEPT, s, &r, out);
+                }
             }
             signal::GET_CONFIGURATION => {
                 if p.is_empty() { return self.reply(l, kind::REJECT, s, &[error::BAD_LENGTH], out); }
-                if !ours(p) { return self.reply(l, kind::REJECT, s, &[error::BAD_ACP_SEID], out); }
+                if (p[0] >> 2) != active_seid { return self.reply(l, kind::REJECT, s, &[error::BAD_ACP_SEID], out); }
+                if let Some(c) = self.aac_config {
+                    let mut r = vec![category::MEDIA_TRANSPORT, 0, category::MEDIA_CODEC, 8];
+                    r.extend_from_slice(&AacInfo::from_config(&c).codec());
+                    return self.reply(l, kind::ACCEPT, s, &r, out);
+                }
                 let Some(c) = self.config else { return self.reply(l, kind::REJECT, s, &[error::BAD_STATE], out) };
                 let mut r = vec![category::MEDIA_TRANSPORT, 0, category::MEDIA_CODEC, 6];
                 r.extend_from_slice(&info_of(&c).codec());
@@ -458,33 +588,59 @@ impl Source {
             signal::SET_CONFIGURATION => {
                 if p.len() < 2 { return self.reply(l, kind::REJECT, s, &[0, error::BAD_LENGTH], out); }
                 if !ours(p) { return self.reply(l, kind::REJECT, s, &[0, error::BAD_ACP_SEID], out); }
+                let target_seid = p[0] >> 2;
                 let int = p[1] >> 2;
                 if !matches!(self.state, State::Idle | State::Discovering | State::Capabilities | State::Configuring) || !(1..=0x3E).contains(&int) {
                     return self.reply(l, kind::REJECT, s, &[0, error::SEP_IN_USE], out);
                 }
                 let Some(caps) = parse_capabilities(&p[2..]) else { return self.reply(l, kind::REJECT, s, &[0, error::BAD_PAYLOAD_FORMAT], out) };
                 let mut transport = false;
-                let mut config = None;
+                let mut sbc_cfg = None;
+                let mut aac_cfg = None;
                 for (cat, d) in &caps {
                     match *cat {
                         category::MEDIA_TRANSPORT if d.is_empty() => transport = true,
-                        category::MEDIA_CODEC => match SbcInfo::from_codec(d).and_then(|i| i.config()) {
-                            Some(c) => config = Some(c),
-                            None => return self.reply(l, kind::REJECT, s, &[category::MEDIA_CODEC, error::UNSUPPORTED_CONFIGURATION], out),
-                        },
+                        category::MEDIA_CODEC if target_seid == LOCAL_SEID_AAC && self.aac_enabled => {
+                            if aac_cfg.is_some() || sbc_cfg.is_some() {
+                                return self.reply(l, kind::REJECT, s, &[category::MEDIA_CODEC, error::INVALID_CAPABILITIES], out);
+                            }
+                            match AacInfo::from_codec(d).and_then(|i| i.config()) {
+                                Some(c) => aac_cfg = Some(c),
+                                None => return self.reply(l, kind::REJECT, s, &[category::MEDIA_CODEC, error::UNSUPPORTED_CONFIGURATION], out),
+                            }
+                        }
+                        category::MEDIA_CODEC => {
+                            if aac_cfg.is_some() || sbc_cfg.is_some() {
+                                return self.reply(l, kind::REJECT, s, &[category::MEDIA_CODEC, error::INVALID_CAPABILITIES], out);
+                            }
+                            match SbcInfo::from_codec(d).and_then(|i| i.config()) {
+                                Some(c) => sbc_cfg = Some(c),
+                                None => return self.reply(l, kind::REJECT, s, &[category::MEDIA_CODEC, error::UNSUPPORTED_CONFIGURATION], out),
+                            }
+                        }
                         c => return self.reply(l, kind::REJECT, s, &[c, error::BAD_SERV_CATEGORY], out),
                     }
                 }
-                let (true, Some(c)) = (transport, config) else { return self.reply(l, kind::REJECT, s, &[category::MEDIA_CODEC, error::INVALID_CAPABILITIES], out) };
+                if !transport || (sbc_cfg.is_none() && aac_cfg.is_none()) {
+                    return self.reply(l, kind::REJECT, s, &[category::MEDIA_CODEC, error::INVALID_CAPABILITIES], out);
+                }
                 // The headset sets the stream up: drop our own attempt.
                 self.pending = None;
                 self.candidates.clear();
+                self.aac_candidate = None;
+                self.sbc_candidate = None;
                 self.initiator = false;
                 self.remote = int;
-                self.config = Some(c);
+                self.local_seid = target_seid;
+                self.config = sbc_cfg;
+                self.aac_config = aac_cfg;
                 self.state = State::Configured;
                 self.reply(l, kind::ACCEPT, s, &[], out);
-                out.push(Out::Configured(c));
+                if let Some(c) = aac_cfg {
+                    out.push(Out::ConfiguredAac(c));
+                } else {
+                    out.push(Out::Configured(sbc_cfg.unwrap()));
+                }
             }
             signal::OPEN => {
                 if p.is_empty() { return self.reply(l, kind::REJECT, s, &[error::BAD_LENGTH], out); }
@@ -496,11 +652,11 @@ impl Source {
             }
             signal::START | signal::SUSPEND => {
                 if p.is_empty() { return self.reply(l, kind::REJECT, s, &[0, error::BAD_LENGTH], out); }
-                if let Some(&bad) = p.iter().find(|b| *b >> 2 != LOCAL_SEID) { return self.reply(l, kind::REJECT, s, &[bad & 0xFC, error::BAD_ACP_SEID], out); }
+                if let Some(&bad) = p.iter().find(|b| (*b >> 2) != active_seid) { return self.reply(l, kind::REJECT, s, &[bad & 0xFC, error::BAD_ACP_SEID], out); }
                 let (from, to) = if s == signal::START { (State::Open, State::Streaming) } else { (State::Streaming, State::Open) };
                 // Our own START/SUSPEND crossing theirs: theirs wins.
                 let crossing = (s == signal::START && self.state == State::Starting) || (s == signal::SUSPEND && self.state == State::Suspending);
-                if self.state != from && !crossing { return self.reply(l, kind::REJECT, s, &[LOCAL_SEID << 2, error::BAD_STATE], out); }
+                if self.state != from && !crossing { return self.reply(l, kind::REJECT, s, &[active_seid << 2, error::BAD_STATE], out); }
                 if crossing { self.pending = None; }
                 self.state = to;
                 self.reply(l, kind::ACCEPT, s, &[], out);
@@ -508,21 +664,25 @@ impl Source {
             }
             signal::CLOSE => {
                 if p.is_empty() { return self.reply(l, kind::REJECT, s, &[error::BAD_LENGTH], out); }
-                if !ours(p) { return self.reply(l, kind::REJECT, s, &[error::BAD_ACP_SEID], out); }
+                if (p[0] >> 2) != active_seid { return self.reply(l, kind::REJECT, s, &[error::BAD_ACP_SEID], out); }
                 if !matches!(self.state, State::Configured | State::Opening | State::Open | State::Starting | State::Streaming | State::Suspending) {
                     return self.reply(l, kind::REJECT, s, &[error::BAD_STATE], out);
                 }
                 self.state = State::Idle;
+                self.local_seid = LOCAL_SEID;
                 self.config = None;
+                self.aac_config = None;
                 self.pending = None;
                 self.reply(l, kind::ACCEPT, s, &[], out);
                 out.push(Out::Closed);
             }
             signal::ABORT => {
                 // ABORT is never rejected; a malformed one is ignored.
-                if !ours(p) { return; }
+                if p.is_empty() || (p[0] >> 2) != active_seid { return; }
                 self.state = State::Idle;
+                self.local_seid = LOCAL_SEID;
                 self.config = None;
+                self.aac_config = None;
                 self.pending = None;
                 self.reply(l, kind::ACCEPT, s, &[], out);
                 out.push(Out::Closed);
@@ -543,4 +703,78 @@ pub fn info_of(c: &sbc::Config) -> SbcInfo {
     let sub = if c.subbands == 4 { 0x08 } else { 0x04 };
     let alloc = if c.allocation == Allocation::Snr { 0x02 } else { 0x01 };
     SbcInfo([rate | mode, blocks | sub | alloc, 2, c.bitpool])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd(label: u8, sig: u8, params: &[u8]) -> Vec<u8> {
+        packets(label, kind::COMMAND, sig, params, 64).remove(0)
+    }
+
+    fn set_cfg_aac(label: u8, acp_seid: u8, int_seid: u8, dup_codec: bool) -> Vec<u8> {
+        let cfg = AacInfo::from_config(&aac::Config::HIGH_QUALITY_48K).codec();
+        let mut p = vec![acp_seid << 2, int_seid << 2, category::MEDIA_TRANSPORT, 0];
+        p.extend_from_slice(&[category::MEDIA_CODEC, 8]);
+        p.extend_from_slice(&cfg);
+        if dup_codec {
+            p.extend_from_slice(&[category::MEDIA_CODEC, 8]);
+            p.extend_from_slice(&cfg);
+        }
+        cmd(label, signal::SET_CONFIGURATION, &p)
+    }
+
+    #[test]
+    fn set_config_rejects_duplicate_media_codec_and_ops_require_active_seid() {
+        let mut src = Source::new(672);
+        src.enable_aac(true);
+        // Duplicate MEDIA_CODEC rejected with INVALID_CAPABILITIES.
+        let mut out = src.on_packet(&set_cfg_aac(1, LOCAL_SEID_AAC, 4, true));
+        assert_eq!(src.state, State::Idle);
+        match out.pop().unwrap() {
+            Out::Send(p) => {
+                assert_eq!(p[0] & 3, kind::REJECT);
+                assert_eq!(p[1], signal::SET_CONFIGURATION);
+                assert_eq!(&p[2..], &[category::MEDIA_CODEC, error::INVALID_CAPABILITIES]);
+            }
+            other => panic!("expected reject, got {other:?}"),
+        }
+
+        // Valid SET_CONFIGURATION on LOCAL_SEID_AAC makes local_seid == LOCAL_SEID_AAC.
+        let _ = src.on_packet(&set_cfg_aac(2, LOCAL_SEID_AAC, 4, false));
+        assert_eq!(src.state, State::Configured);
+        assert_eq!(src.local_seid, LOCAL_SEID_AAC);
+
+        // GET_CONFIGURATION targeting inactive LOCAL_SEID must fail with BAD_ACP_SEID.
+        let mut out = src.on_packet(&cmd(3, signal::GET_CONFIGURATION, &[LOCAL_SEID << 2]));
+        match out.pop().unwrap() {
+            Out::Send(p) => assert_eq!((p[0] & 3, p[2]), (kind::REJECT, error::BAD_ACP_SEID)),
+            other => panic!("expected reject, got {other:?}"),
+        }
+        // GET_CONFIGURATION targeting active LOCAL_SEID_AAC succeeds.
+        let mut out = src.on_packet(&cmd(4, signal::GET_CONFIGURATION, &[LOCAL_SEID_AAC << 2]));
+        match out.pop().unwrap() {
+            Out::Send(p) => assert_eq!(p[0] & 3, kind::ACCEPT),
+            other => panic!("expected accept, got {other:?}"),
+        }
+
+        // CLOSE targeting inactive LOCAL_SEID is rejected; state remains Configured.
+        let mut out = src.on_packet(&cmd(5, signal::CLOSE, &[LOCAL_SEID << 2]));
+        assert_eq!(src.state, State::Configured);
+        match out.pop().unwrap() {
+            Out::Send(p) => assert_eq!((p[0] & 3, p[2]), (kind::REJECT, error::BAD_ACP_SEID)),
+            other => panic!("expected reject, got {other:?}"),
+        }
+
+        // ABORT targeting inactive LOCAL_SEID is ignored silently.
+        let out = src.on_packet(&cmd(6, signal::ABORT, &[LOCAL_SEID << 2]));
+        assert_eq!(src.state, State::Configured);
+        assert!(out.is_empty());
+
+        // ABORT targeting active LOCAL_SEID_AAC resets to Idle.
+        let mut out = src.on_packet(&cmd(7, signal::ABORT, &[LOCAL_SEID_AAC << 2]));
+        assert_eq!(src.state, State::Idle);
+        assert!(matches!(out.pop(), Some(Out::Closed)));
+    }
 }

@@ -32,6 +32,8 @@ libsys = { path = "../../sex-src/lib/libsys" }
 sex-net = { path = "../../crates/sex-net" }
 sex-ntp = { path = "../../crates/sex-ntp" }
 sex-wifi = { path = "../../crates/sex-wifi" }
+# WireGuard (megawave 6 lane P4): the tunnel between the IP stack and the link.
+sex-wg = { path = "../../crates/sex-wg" }
 # Hardware trace lines (`wifi trace on`): harness::trace only, no_std.
 harness = { path = "../../crates/harness" }
 sex-tls = { path = "../../crates/sex-tls", features = ["open-web"] }
