@@ -39,7 +39,9 @@ what the web calls them, the desktop's fonts handed over from memory, WebKit's p
 shown through the window. `scripts/build_prism.sh` builds it against the engine;
 `scripts/prism_gate.py` runs `run prism about:check` under QEMU. It is its own workspace
 and not in the image yet. Prism is a working name for the piece that becomes
-Kaleidoscope's page engine; it has no network host yet, so only built-in pages load.
+Kaleidoscope's page engine. Its network (`apps/prism/src/net.rs`) is SexOS's own: one
+`sex_app::net::Exchange` per request, polled from the window's loop, with Kaleidoscope's
+cookie jar (`sex_fetch::Jar`); start it with `run +net prism ADDRESS`.
 
 ## Libraries from the sysroot
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! One window, one page: the loop that carries events in and pixels out.
-use crate::{engine as e, keys};
+use crate::{engine as e, keys, net::Net};
 use core::ffi::{c_char, c_int, c_void, CStr};
 use sex_app::Event;
 use sex_pdx::app_pointer::{Kind, Pointer};
@@ -58,11 +58,15 @@ fn modifiers(shift: bool, control: bool, alt: bool) -> c_int {
 }
 
 pub fn run(start: Option<String>) {
-    let window = sex_std::window();
-    window.title(b"Prism");
+    // The network host reaches the window too (a page's synchronous request runs the
+    // network from inside the engine), so the loop holds it by pointer and borrows it
+    // afresh for each use.
+    let window_at: *mut sex_app::Window = sex_std::window();
+    macro_rules! window { () => { unsafe { &mut *window_at } } }
+    window!().title(b"Prism");
     // Tab, F-keys and friends belong to the page while it has focus.
-    window.want_keys(sex_pdx::app_key::DESKTOP_KEYS);
-    let (mut width, mut height) = window.size();
+    window!().want_keys(sex_pdx::app_key::DESKTOP_KEYS);
+    let (mut width, mut height) = window!().size();
     let (target, task) = sex_std::identity();
 
     let mut told_box = Box::new(Told::default());
@@ -106,16 +110,19 @@ pub fn run(start: Option<String>) {
         _ => load_html(START_PAGE, "about:start"),
     }
 
+    let mut net = Net::install(window_at);
     let mut frames = 0u64;
     let mut titles = 0u32;
     let mut was_loading = false;
     let (mut last_click, mut clicks, mut click_at) = (Instant::now(), 0, (0i32, 0i32));
     let mut pointer = (0i32, 0i32);
     told_box.dirty = true;
+    let mut net_busy = false;
     'run: loop {
         // Up to 8 ms for the first event, then whatever else is already waiting: a burst
         // of pointer moves is handled before one paint, not one paint each.
-        let mut event = window.next_within(8);
+        // While replies are arriving the loop turns every millisecond.
+        let mut event = window!().next_within(if net_busy { 1 } else { 8 });
         let mut handled = 0;
         while let Some(ev) = event {
             match ev {
@@ -170,16 +177,22 @@ pub fn run(start: Option<String>) {
                 _ => {}
             }
             handled += 1;
-            event = if handled < 64 { window.poll() } else { None };
+            event = if handled < 64 { window!().poll() } else { None };
         }
 
+        // The network: start what the engine asked for, hand over what arrived. Again at
+        // once while bytes keep coming, so a fast connection is not held to the loop's pace.
+        for _ in 0..16 {
+            net_busy = net.step(window!());
+            if !net.take_moved() { break; }
+        }
         unsafe { e::sexos_web_pump() };
 
         if let Some(t) = told_box.title.take() {
             titles += 1;
             if titles <= 50 { sex_std::record(&format!("[prism.title] {t}")); }
             let shown = if t.is_empty() { "Prism".to_string() } else { format!("{t} - Prism") };
-            window.title(shown.as_bytes());
+            window!().title(shown.as_bytes());
         }
         if let Some((url, code, message)) = told_box.failed.take() {
             sex_std::record(&format!("[prism.failed] code={code} url={url} message={message}"));
@@ -195,7 +208,8 @@ pub fn run(start: Option<String>) {
                     e::sexos_web_view_title(view, title.as_mut_ptr() as *mut c_char, title.len());
                     e::sexos_web_view_url(view, url.as_mut_ptr() as *mut c_char, url.len());
                 }
-                sex_std::record(&format!("[prism.loaded] title={:?} url={}", text(title.as_ptr() as *const c_char), text(url.as_ptr() as *const c_char)));
+                let (asked, failed) = net.counts();
+                sex_std::record(&format!("[prism.loaded] title={:?} url={} requests={asked} failed={failed}", text(title.as_ptr() as *const c_char), text(url.as_ptr() as *const c_char)));
                 told_box.dirty = true;
             }
             was_loading = on;
@@ -204,7 +218,7 @@ pub fn run(start: Option<String>) {
         if told_box.dirty && width > 0 && height > 0 {
             told_box.dirty = false;
             let began = Instant::now();
-            let pixels = window.frame(width, height);
+            let pixels = window!().frame(width, height);
             if pixels.len() >= width * height {
                 let painted = unsafe { e::sexos_web_view_paint(view, pixels.as_mut_ptr() as *mut u8, width as c_int, height as c_int, (width * 4) as c_int) };
                 if painted != 0 {
@@ -213,7 +227,7 @@ pub fn run(start: Option<String>) {
                         let ink = pixels[..width * height].iter().filter(|&&p| p & 0xff_ffff != 0xff_ffff).count();
                         sex_std::record(&format!("[prism.frame] n={frames} ink={ink} ms={}", began.elapsed().as_millis()));
                     }
-                    window.show_pixels(width, height);
+                    window!().show_pixels(width, height);
                 }
             }
         }

@@ -54,7 +54,7 @@ def main():
    ready=g['wait'](r'\[prism\.ready\] target=(\d+) task=(\d+) fonts=(\d+) size=(\d+)x(\d+)\n',s,600)
    assert int(ready[3])>0,'the engine took none of the fonts'
    g['wait'](r'\[prism\.title\] check 42 1\n',s,600)
-   g['wait'](r'\[prism\.loaded\] title="check 42 1" url=about:check\n',s,600)
+   g["wait"](r"\[prism\.loaded\] title=\"check 42 1\" url=\S* requests=0 failed=0\n",s,600)
    frame=g['wait'](r'\[prism\.frame\] n=\d+ ink=(\d+) ms=(\d+)\n',s,600)
    launch=re.findall(r'\[shell.program.launch\] target=(\d+) task=(\d+) surface=(\d+)',t()[s:])
    surface=int(launch[-1][2]) if launch else None

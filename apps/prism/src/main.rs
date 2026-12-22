@@ -3,14 +3,14 @@
 //! (next) the network are Rust on SexOS's own stack; the page engine is WebKit's C++
 //! (ports/webkit), reached through its small C face.
 //!
-//!   run prism [ADDRESS]
+//!   run +net prism [ADDRESS]        (+net gives the program the network)
 //!
 //! With no address it shows its own start page; `about:check` is a page that answers
 //! typed keys in its title. What it tells the system log:
 //!
 //!   [prism.ready] target=T task=K fonts=N size=WxH
 //!   [prism.title] TITLE                           (the first 50 titles pages set)
-//!   [prism.loaded] title="..." url=...            (each time a page finished loading)
+//!   [prism.loaded] title="..." url=... requests=N failed=F   (each page that finished loading)
 //!   [prism.frame] n=N ink=PIXELS ms=MS            (the first frames, and then every 300th)
 //!   [prism.failed] code=C url=... message=...
 use sex_libc as _;
@@ -20,6 +20,8 @@ mod keys;
 
 #[cfg(webkit)]
 mod engine;
+#[cfg(webkit)]
+mod net;
 #[cfg(webkit)]
 mod view;
 

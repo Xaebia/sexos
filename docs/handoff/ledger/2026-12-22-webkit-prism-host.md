@@ -27,7 +27,10 @@ Date: 2026-12-22. Lane: megawave 6 P6 (issue 1557). Branch `claude/project-threa
 
 ## Known gaps
 
-- No network host yet: Prism loads built-in pages only.
+- Prism's network host (`apps/prism/src/net.rs`: sex_app::net::Exchange per request,
+  sex_fetch::Jar for cookies) is written and links; no page has been loaded over it yet.
+  Bodies that are chunked or compressed arrive whole, not as they come. Cookies are not
+  saved between runs. No cache.
 - `<select>` pop-ups are not drawn; storage (local storage, IndexedDB, cache) is the
   empty provider; public suffix matching is a rule of thumb, not the list.
 - Media, WebGL, WebAssembly, FTL stay off.
