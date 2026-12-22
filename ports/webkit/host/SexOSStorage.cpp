@@ -8,6 +8,13 @@
 #include "config.h"
 #include "SexOSStorage.h"
 
+#if defined(SEXOS_WEB_INDEXED_DATABASE)
+#include "InProcessIDBServer.h"
+#endif
+#include <WebCore/DatabaseProvider.h>
+#include <pal/SessionID.h>
+#include <wtf/NeverDestroyed.h>
+
 #include "sexos_web.h"
 #include <WebCore/Document.h>
 #include <WebCore/LocalFrame.h>
@@ -310,6 +317,31 @@ void saveStorage()
         s_host.write(s_host.context, area->origin().toString().utf8().data(), bytes.span().data(), bytes.size());
     }
 }
+
+#if defined(SEXOS_WEB_INDEXED_DATABASE)
+namespace {
+
+// KNOWN GAP: databases live in memory and end with the program. Keeping them needs a
+// folder for SQLite's files, which a program has (its own folder in Files); not done yet.
+class DatabaseProviderSexOS final : public DatabaseProvider {
+    IDBClient::IDBConnectionToServer& idbConnectionToServerForSession(PAL::SessionID session) final
+    {
+        return m_servers.ensure(session, [&] {
+            return InProcessIDBServer::create(session, String());
+        }).iterator->value->connectionToServer();
+    }
+
+    HashMap<PAL::SessionID, RefPtr<InProcessIDBServer>> m_servers;
+};
+
+}
+
+Ref<DatabaseProvider> createDatabaseProvider()
+{
+    static NeverDestroyed<Ref<DatabaseProvider>> provider = adoptRef(*new DatabaseProviderSexOS);
+    return provider.get().copyRef();
+}
+#endif
 
 }
 

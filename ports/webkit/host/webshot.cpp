@@ -7,6 +7,8 @@
 //   [webshot] click title=<title after a click on the page's button>
 //   [webshot] typed title=<title after two keys typed into the page's text field>
 //   [webshot] storage title=stored b 2 1 seeded=v writes=N   (local and session storage, kept through the host)
+//   [webshot] database title=db 42                             (IndexedDB, the server on its own queue)
+//   [webshot] list title=chose two ink=N                      (a drop-down list drawn by the view, picked by keyboard)
 //   [webshot] told titles=N addresses=N paints=N    (what the view told its host)
 //
 //   webshot [WIDTH HEIGHT]
@@ -16,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // A red square from CSS, text through the font stack, and a title only script can make.
 static const char page[] =
@@ -41,6 +44,19 @@ static int titles, addresses, paints;
 static const char storagePage[] =
     "<!doctype html><script>localStorage.setItem('a','b');sessionStorage.setItem('s','1');"
     "document.title='stored '+localStorage.getItem('a')+' '+localStorage.length+' '+sessionStorage.length+' seeded='+localStorage.getItem('k')</script>";
+// IndexedDB: a database made, a record put and read back, all through the server's queue.
+static const char databasePage[] =
+    "<!doctype html><title>waiting</title><script>var q=indexedDB.open('shots',1);"
+    "q.onupgradeneeded=function(){q.result.createObjectStore('s')};"
+    "q.onerror=function(){document.title='db failed '+q.error};"
+    "q.onsuccess=function(){var t=q.result.transaction('s','readwrite');t.objectStore('s').put({n:42},'k');"
+    "t.oncomplete=function(){var g=q.result.transaction('s').objectStore('s').get('k');"
+    "g.onsuccess=function(){document.title='db '+g.result.n}}}</script>";
+// A drop-down list: the view draws it, the keyboard picks from it.
+static const char listPage[] =
+    "<!doctype html><title>list</title><body style='margin:0'>"
+    "<select style='position:absolute;left:10px;top:10px;width:120px;height:24px' onchange=\"document.title='chose '+this.value\">"
+    "<option>one<option>two<option>three</select>";
 static const uint8_t seeded[] = { 1, 0, 0, 0, 'k', 1, 0, 0, 0, 'v' };
 static int storageWrites;
 static size_t storageRead(void*, const char* origin, uint8_t* out, size_t capacity)
@@ -135,8 +151,53 @@ int main(int argc, char** argv)
     sexos_web_view_title(view, title, sizeof title);
     printf("[webshot] storage title=%s writes=%d\n", title, storageWrites);
     bool stored = !strcmp(title, "stored b 2 1 seeded=v") && storageWrites > 0;
+
+#if defined(SEXOS_WEB_INDEXED_DATABASE)
+    sexos_web_view_load_html(view, databasePage, strlen(databasePage), "https://seeded.test/db");
+    for (int turn = 0; turn < 5000; ++turn) {
+        sexos_web_pump();
+        sexos_web_view_title(view, title, sizeof title);
+        if (!strncmp(title, "db ", 3))
+            break;
+        usleep(2000);
+    }
+    printf("[webshot] database title=%s\n", title);
+    bool kept = !strcmp(title, "db 42");
+#else
+    (void)databasePage;
+    printf("[webshot] database title=off\n");
+    bool kept = true;
+#endif
+
+    sexos_web_view_load_html(view, listPage, strlen(listPage), "https://seeded.test/list");
+    for (int turn = 0; turn < 1000 && sexos_web_view_is_loading(view); ++turn)
+        sexos_web_pump();
+    sexos_web_pump();
+    sexos_web_view_paint(view, pixels, width, height, stride);
+    sexos_web_view_mouse_move(view, 60, 22, SEXOS_WEB_BUTTON_NONE, 0);
+    sexos_web_view_mouse_button(view, 60, 22, SEXOS_WEB_BUTTON_LEFT, 1, 1, 0);
+    sexos_web_view_mouse_button(view, 60, 22, SEXOS_WEB_BUTTON_LEFT, 0, 1, 0);
+    sexos_web_pump();
+    // The open list is ink under the control, where the page itself is blank.
+    sexos_web_view_paint(view, pixels, width, height, stride);
+    unsigned listInk = 0;
+    for (int y = 40; y < height; ++y) {
+        for (int x = 0; x < 140; ++x) {
+            const uint8_t* p = pixels + (y * width + x) * 4;
+            if (p[0] != 255 || p[1] != 255 || p[2] != 255)
+                ++listInk;
+        }
+    }
+    sexos_web_view_key(view, 1, 0x28, "ArrowDown", "ArrowDown", "", 0, 0);
+    sexos_web_view_key(view, 0, 0x28, "ArrowDown", "ArrowDown", "", 0, 0);
+    sexos_web_view_key(view, 1, 0x0D, "Enter", "Enter", "", 0, 0);
+    sexos_web_view_key(view, 0, 0x0D, "Enter", "Enter", "", 0, 0);
+    sexos_web_pump();
+    sexos_web_view_title(view, title, sizeof title);
+    printf("[webshot] list title=%s ink=%u\n", title, listInk);
+    bool chose = !strcmp(title, "chose two") && listInk > 100;
     printf("[webshot] told titles=%d addresses=%d paints=%d\n", titles, addresses, paints);
 
     // The red square is 40x30 = 1200 pixels; text adds ink beyond it.
-    return red == 1200 && ink > 1200 && clicked && typed && stored ? 0 : 1;
+    return red == 1200 && ink > 1200 && clicked && typed && stored && kept && chose ? 0 : 1;
 }

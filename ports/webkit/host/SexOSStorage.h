@@ -8,6 +8,7 @@
 #include <wtf/Ref.h>
 
 namespace WebCore {
+class DatabaseProvider;
 class Page;
 class StorageNamespaceProvider;
 }
@@ -19,5 +20,10 @@ Ref<WebCore::StorageNamespaceProvider> createStorageProvider();
 void forgetSessionStorage(WebCore::Page&);
 // Hands changed local storage to the host. Cheap when nothing changed.
 void saveStorage();
+
+// IndexedDB: one server in this process for the session, its databases in memory.
+#if defined(SEXOS_WEB_INDEXED_DATABASE)
+Ref<WebCore::DatabaseProvider> createDatabaseProvider();
+#endif
 
 }

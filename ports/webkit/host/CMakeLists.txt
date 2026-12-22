@@ -11,8 +11,18 @@ add_library(sexosweb STATIC
     SexOSStrategies.cpp
     SexOSWebView.cpp
 )
+# IndexedDB's server in this process, on its own queue: WebKit's own, from the port that
+# has no second process either. It needs `sendfile` from the C library (libc++'s copy_file,
+# reached from the server's SQLite store).
+option(SEXOS_WEB_INDEXED_DATABASE "IndexedDB through WebKit's in-process server" ON)
+if (SEXOS_WEB_INDEXED_DATABASE)
+    target_sources(sexosweb PRIVATE ${CMAKE_SOURCE_DIR}/Source/WebKitLegacy/Storage/InProcessIDBServer.cpp)
+    target_compile_definitions(sexosweb PUBLIC SEXOS_WEB_INDEXED_DATABASE=1)
+endif ()
+# That file is built with a prefix header where it comes from; here it is told the same.
+set_source_files_properties(${CMAKE_SOURCE_DIR}/Source/WebKitLegacy/Storage/InProcessIDBServer.cpp PROPERTIES COMPILE_OPTIONS "-include;config.h")
 target_include_directories(sexosweb PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_include_directories(sexosweb PRIVATE ${CMAKE_BINARY_DIR})
+target_include_directories(sexosweb PRIVATE ${CMAKE_BINARY_DIR} ${CMAKE_SOURCE_DIR}/Source/WebKitLegacy/Storage)
 target_compile_definitions(sexosweb PRIVATE BUILDING_WITH_CMAKE=1 HAVE_CONFIG_H=1)
 target_link_libraries(sexosweb PUBLIC WebCore)
 # What the static libraries need from each other and CMake's find modules do not say:

@@ -12,6 +12,7 @@
 #include "SexOSPopupMenu.h"
 #include "SexOSStorage.h"
 #include <WebCore/ScriptController.h>
+#include <WebCore/DatabaseProvider.h>
 #include <WebCore/StorageNamespaceProvider.h>
 #include "SexOSWebViewPrivate.h"
 #include <JavaScriptCore/InitializeThreading.h>
@@ -205,6 +206,9 @@ PageConfiguration pageConfiguration(sexos_web_view& view)
     configuration.backForwardClient = BackForwardList::create();
     configuration.cookieJar = CookieJar::create(adoptRef(*new SessionProvider));
     configuration.storageNamespaceProvider = SexOSWeb::createStorageProvider();
+#if defined(SEXOS_WEB_INDEXED_DATABASE)
+    configuration.databaseProvider = SexOSWeb::createDatabaseProvider();
+#endif
     auto* held = &view;
     configuration.mainFrameCreationParameters = PageConfiguration::LocalMainFrameCreationParameters {
         CompletionHandler<UniqueRef<LocalFrameLoaderClient>(LocalFrame&, FrameLoader&)> { [held](auto& frame, auto& loader) -> UniqueRef<LocalFrameLoaderClient> {

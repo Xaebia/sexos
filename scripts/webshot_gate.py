@@ -14,6 +14,9 @@ webshot parses a small page, runs its script, lays it out and paints it with Web
   own handlers (`click title=clicked`, `typed title=typed hi`);
 * local storage reads what the host kept and hands back what a page stored, and session
   storage holds a value (`storage title=stored b 2 1 seeded=v writes=N`);
+* IndexedDB keeps and returns a record (`database title=db 42`; `off` while the build
+  leaves it out), and a drop-down list opens, is drawn and takes the keyboard
+  (`list title=chose two ink=N`);
 * the program ends with status 0.
 
 It reports what the run said even when it fails: a first-run fault is a result."""
@@ -45,7 +48,7 @@ def main():
   s=len(t());g['focus'](153);time.sleep(.5)
   for k in 'run webshot':q.key('spc' if k==' ' else k);time.sleep(.05)
   q.key('ret')
-  wanted=[r'\[std\.out\] \[webshot\] title=script 42 1\n',r'\[std\.out\] \[webshot\] painted 320x120 ink=(?!1200 )\d{4,} red=1200 sum=[0-9a-f]{8}\n',r'\[std\.out\] \[webshot\] click title=clicked\n',r'\[std\.out\] \[webshot\] typed title=typed hi\n',r'\[std\.out\] \[webshot\] storage title=stored b 2 1 seeded=v writes=[1-9]\d*\n',r'\[std\.exit\] target=\d+ task=\d+ status=0\n']
+  wanted=[r'\[std\.out\] \[webshot\] title=script 42 1\n',r'\[std\.out\] \[webshot\] painted 320x120 ink=(?!1200 )\d{4,} red=1200 sum=[0-9a-f]{8}\n',r'\[std\.out\] \[webshot\] click title=clicked\n',r'\[std\.out\] \[webshot\] typed title=typed hi\n',r'\[std\.out\] \[webshot\] storage title=stored b 2 1 seeded=v writes=[1-9]\d*\n',r'\[std\.out\] \[webshot\] database title=(db 42|off)\n',r'\[std\.out\] \[webshot\] list title=chose two ink=\d{3,}\n',r'\[std\.exit\] target=\d+ task=\d+ status=0\n']
   try:
    for pattern in wanted:g['wait'](pattern,s,600)
   except Exception as e:

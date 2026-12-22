@@ -70,8 +70,9 @@ Date: 2026-12-22. Lane: megawave 6 P6 (issue 1557). Branch `claude/project-threa
 - Prism's network host (`apps/prism/src/net.rs`: sex_app::net::Exchange per request,
   sex_fetch::Jar for cookies) is written and links; no page has been loaded over it yet.
   Bodies that are chunked or compressed arrive whole, not as they come. No cache.
-- IndexedDB and the Cache API are still the empty providers. Search fields keep no list
-  of recent searches.
+- IndexedDB works through WebKit's own in-process server (`InProcessIDBServer`, built
+  from the WebKit tree) but keeps its databases in memory; the Cache API is still the
+  empty provider. Search fields keep no list of recent searches.
 - Media, WebGL, WebAssembly, FTL stay off.
 
 ## Programs over the store's size (same day)
