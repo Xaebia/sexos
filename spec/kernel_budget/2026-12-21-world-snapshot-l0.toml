@@ -1,0 +1,2 @@
+change = 540
+reason = "Raised. Moonshot #4 L0 (sequential snapshot/restore of one pure Program record): a 4 KiB leaf-page-table copy, TaskContext 0xD8 + 168-byte restore-frame copy, FPU save/restore, frame reference ledger, and the error-7 COW fault path. This cannot be a server: it writes the record's leaf PTE, replaces the user context and resumes at the snapshot syscall, so it must run in ring 0 before the fault is classified."

@@ -1012,6 +1012,34 @@ fn run_remote(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Eve
 
 static mut HELD: [u8; CMD_MAX] = [0; CMD_MAX];
 static mut HELD_LEN: usize = 0;
+/// The uutils coreutils utilities the `coreutils` program has (apps/coreutils/src/main.rs).
+/// Spindle's own commands of the same name (cat, mkdir, rm, mv, pwd...) come first.
+const COREUTILS: &[&[u8]] = &[
+    b"base32", b"base64", b"basename", b"cat", b"cksum", b"comm", b"cp", b"cut", b"dirname",
+    b"echo", b"expand", b"false", b"fmt", b"fold", b"head", b"join", b"mkdir", b"mktemp",
+    b"mv", b"nl", b"numfmt", b"od", b"paste", b"printf", b"pwd", b"readlink", b"realpath",
+    b"rm", b"rmdir", b"seq", b"shuf", b"sleep", b"sort", b"sum", b"tac", b"tail", b"tee",
+    b"tr", b"true", b"truncate", b"uniq", b"unexpand", b"wc", b"yes",
+];
+
+/// `cp a b` runs `coreutils --sexos-shell @/ @. cp a b`: the person's shell hands the
+/// run the filesystem Spindle's own commands reach (`@/`) and Spindle's working folder
+/// (`@.`, joined like any `@` word); the program spells typed absolute paths as grants.
+fn run_coreutils(util: &[u8], args: &[u8], sb: &mut Scrollback) {
+    let mut line = [0u8; sex_pdx::fs::ARGS_MAX];
+    let head = b"--sexos-shell @/ @. ";
+    let n = head.len() + util.len() + if args.is_empty() { 0 } else { 1 + args.len() };
+    if n > line.len() { sb.push(b"Arguments too long."); return; }
+    line[..head.len()].copy_from_slice(head);
+    line[head.len()..head.len() + util.len()].copy_from_slice(util);
+    if !args.is_empty() {
+        line[head.len() + util.len()] = b' ';
+        line[head.len() + util.len() + 1..n].copy_from_slice(args);
+    }
+    serial_println!("[spindle.coreutils] util={}", core::str::from_utf8(util).unwrap_or("?"));
+    unsafe { fs_commands::FS.submit_program(b"coreutils", &line[..n], 0, 0, sb) }
+}
+
 fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut EventRing) -> bool {
     // A package's first run waits for the person's yes or no.
     if unsafe { pkg_command::PKG.answer(line, sb) } { return true; }
@@ -1093,8 +1121,9 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             sb.push(b"  graft [go] [GIB] [IMG]   put SexOS beside the other systems on this disk; without go, only plans");
             sb.push(b"  graft parts              list GPT partitions (type, size, replaceable status)");
             sb.push(b"  graft replace N [go]     safely replace ONLY partition #N with SexOS A/B + Store");
-            sb.push(b"  update [URL]           get the newest signed release into the other system slot, tried once");
-            sb.push(b"  boot once ENTRY|nvidia start a boot menu entry on the next start only, then restart");
+            sb.push(b"  graft repair [go] [IMG]  scan & repair GPT/ESP/broken slot without touching /store (alias: repair)");
+            sb.push(b"  update [URL|rollback]    install newest signed release, or roll back to previous slot");
+            sb.push(b"  boot once ENTRY|nvidia | boot rollback   one-time boot entry or safe rollback");
             sb.push(b"  firmware nvidia [PATH] put the NVIDIA GPU firmware (fetched to /NVGSP.PAK) on the EFI partition");
             sb.push(b"  gpu nvidia on|off|status power the NVIDIA GPU on or back off (D3cold) without a reboot");
             sb.push(b"  spawn N C    start C background copies of program N");
@@ -1726,7 +1755,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
         b"firmware" => {unsafe{update_command::firmware(args,sb);}true},
         b"pkg" => {unsafe{pkg_command::PKG.command(args,sb);}true},
         b"silk" => {unsafe{(*core::ptr::addr_of_mut!(silk_command::SILK)).command(args,sb);}true},
-        b"cd"|b"pwd"|b"mkdir"|b"rm"|b"mv"|b"cat"|b"sum"|b"write"|b"append"|b"touch"|b"df"|b"graft"|b"install"|b"mount"|b"unmount"|b"organize" => unsafe{fs_commands::FS.submit_line(cmd,args,sb)},
+        b"cd"|b"pwd"|b"mkdir"|b"rm"|b"mv"|b"cat"|b"sum"|b"write"|b"append"|b"touch"|b"df"|b"graft"|b"install"|b"repair"|b"mount"|b"unmount"|b"organize" => unsafe{fs_commands::FS.submit_line(cmd,args,sb)},
         // Dreamroot (formerly Date, program `date`): the calendar window. `run +net dreamroot`
         // adds the network for CalDAV.
         b"dreamroot" => {
@@ -2606,6 +2635,9 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
             serial_println!("[spindle.linen.workflow.command] name=linen-search ok=1 reason=fire_and_forget_op47");
             true
         }
+        // uutils coreutils (program `coreutils`, apps/coreutils): cp, head, sort and the
+        // rest that Spindle has no command of its own for.
+        c if COREUTILS.contains(&c) => { run_coreutils(c, args, sb); true }
         other => { ev.push(EvKind::CmdUnknown, other); false }
     };
     if recognized { ev.push(EvKind::CmdOk, cmd); }

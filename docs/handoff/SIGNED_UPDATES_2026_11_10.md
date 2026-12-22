@@ -31,16 +31,20 @@ cargo run --release --manifest-path tools/sexos-release/Cargo.toml -- verify key
 ```
 
 VERSION is a whole number, higher than every earlier release: systems refuse anything not
-newer than what they run. Attach the three files to a GitHub release, named exactly
-`sexos-update.txt`, `sexos-update.sig` and `sexos-boot.img`. `update` with no URL reads
-`https://github.com/xirtus/sexos/releases/latest/download/`, so the newest non-prerelease
-release is the one offered. `update URL` reads another folder with the same three names.
+newer than what they run. Attach the release files to a GitHub release, named
+`sexos-update.txt`, `sexos-update.sig` and `sexos-boot.img` (plus optional hybrid PQ
+`sexos-update.hsig`, `sexos-update.hpub`, `sexos-update.delegation`, `sexos-update.quorum`,
+and `sexos-update.delta`). `update` with no URL reads
+`https://github.com/Xaebia/sexos/releases/latest/download/`, so the newest non-prerelease
+release is the one offered. `update URL` reads another folder with the same names.
 
 ## What the person sees
 
-`update` prints what it found, downloads the image (256 MiB), and says which slot it wrote.
-After a restart the new system runs. If it never reaches the desktop, the next start goes
-back to the previous one. "SexOS previous system" is always in the boot menu.
+`update` (in Spindle or Settings -> Updates) prints what it found, verifies the signature
+chain, stages the delta or full image (256 MiB slot), and says which slot it wrote.
+After a restart the new system runs with `attempts=2` pre-Files early-boot tries; if it
+fails before Files starts twice, or fails after Files starts before reaching the desktop,
+the next start goes back to the previous one. "SexOS previous system" is always in the boot menu.
 
 ## Gates
 

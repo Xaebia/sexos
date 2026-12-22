@@ -712,6 +712,9 @@ pub extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrame, erro
         crate::console::stop(format_args!("page fault in the kernel touching {:#x} at {:#x} (error {:#x})",
             fault_addr, fault_rip, error_code));
     }
+    // Moonshot #4 L0: a write to a snapshot-armed record page (present+write+user).
+    // Only that record's own leaf is updated; any other error takes the old path.
+    if crate::world_snapshot::handle_cow(cur_pd, fault_addr, error_code) { return; }
     // A service's stack grows on touch: a not-present user read or write in its stack
     // reserve gets a zeroed page and runs again (`service_stack`).
     if error_code & 0b1_0101 == 0b0_0100 {
