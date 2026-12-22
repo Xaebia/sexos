@@ -1,0 +1,33 @@
+# P1 (Category A, required): RTX daily use smoke gate on the x17.
+# Full #1557 proof still requires: 8 h desktop on the RTX, 50 live switches,
+# 0 hangs, and one forced GPU reset recovered without reboot.
+name = "p1-rtx-daily-use"
+about = "RTX daily use: sexacpi GPU state and nvidia.rm.ready present, power telemetry ok, screenshot, no crashes"
+proof = "P3"
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['\[sexacpi\.gpu\] at=.*(action=keep reason=driver_held|action=on ok=1)']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw nvidia.rm.ready"
+wait = 6
+expect = ['\[nvidia\.rm\.ready\] other_events=\d+']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "power"
+wait = 6
+expect = ['power: cpu=', 'thermal: hottest \d+\.\d+ C']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+shot = "p1-rtx-desktop.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+expect = ['Nothing has crashed\.']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexgpu-nv', 'sexdisplay']

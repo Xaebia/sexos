@@ -938,7 +938,13 @@ pub fn begin(kind: u64, why: &str) -> bool {
 }
 
 /// Timer and syscall paths: finish once Files has answered or its time is up.
+/// `TRIAL_WATCH`: the tick at which an updated system that never said healthy is restarted.
+static TRIAL_DEADLINE: AtomicU64 = AtomicU64::new(0);
 pub fn poll() {
+    let trial = TRIAL_DEADLINE.load(Ordering::Acquire);
+    if trial != 0 && crate::interrupts::TICKS.load(Ordering::Relaxed) >= trial && TRIAL_DEADLINE.swap(0, Ordering::AcqRel) != 0 {
+        serial_println!("[acpi.trial_watch] expired=1 restart={}", begin(w::RESTART, "trial_watch") as u8);
+    }
     if STATE.load(Ordering::Acquire) != 1 { return; }
     let late = crate::interrupts::TICKS.load(Ordering::Relaxed) >= DEADLINE.load(Ordering::Acquire);
     if FLUSHED.load(Ordering::Acquire) == 0 && !late { return; }
@@ -1148,6 +1154,10 @@ pub fn invoke(pd: &crate::capability::ProtectionDomain, slot: u64, op: u64, arg:
             if op == w::OFF && info & w::CAN_OFF == 0 { return [w::UNAVAILABLE, 0, 0, 0, 0]; }
             if begin(op, "shell") { [w::OK, 0, 0, 0, 0] } else { [w::BUSY, 0, 0, 0, 0] }
         }
+        w::TRIAL_WATCH if has(w::FLUSH) => {
+            TRIAL_DEADLINE.store(if arg == 0 { 0 } else { crate::interrupts::TICKS.load(Ordering::Relaxed) + arg.min(3600) * 1000 }, Ordering::Release);
+            [w::OK, 0, 0, 0, 0]
+        }
         w::READY if has(w::FLUSH) => {
             if pd.id != FLUSHER.load(Ordering::Acquire) || STATE.load(Ordering::Acquire) != 1 { return [w::INVALID, 0, 0, 0, 0]; }
             FLUSHED.store(if arg != 0 { 1 } else { 3 }, Ordering::Release);
@@ -1177,7 +1187,7 @@ pub fn invoke(pd: &crate::capability::ProtectionDomain, slot: u64, op: u64, arg:
             sensors_reported([arg, arg2, arg3]);
             [w::OK, 0, 0, 0, 0]
         }
-        w::OFF | w::RESTART | w::READY | w::SENSORS | w::CONTROL => denied,
+        w::OFF | w::RESTART | w::READY | w::SENSORS | w::CONTROL | w::TRIAL_WATCH => denied,
         w::FW_TABLE | w::FW_IO | w::FW_MEM | w::FW_PCI | w::FW_INVENTORY | w::FW_IDLE | w::FW_SENSORS | w::FW_DGPU | w::FW_CONTROL | w::FW_HOTPLUG | w::FW_SLEEP_COMMIT | w::FW_S3_TYP => denied,
         _ => [w::INVALID, 0, 0, 0, 0],
     }

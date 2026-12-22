@@ -1,0 +1,30 @@
+# Ozaki II FP64-accurate GEMM on the RTX 3070: needs the NVIDIA entry (`boot once nvidia`)
+# and the GPU service up ([nvidia.rm.ready]) before `run ozakirun`.
+name = "pr-ozaki"
+about = "32x32x32 FP64 GEMM from Bobbin residue slices on the RTX, bit-identical to the CPU Ozaki result"
+proof = "P3"
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['driver_held|rm\.ready']
+
+[[step]]
+send = "run ozakirun"
+wait = 30
+
+[[step]]
+send = "hw ozakirun"
+wait = 6
+expect = [
+  '\[ozakirun\] compiled kernel=residue_gemm bytes=\d+ regs=\d+',
+  '\[ozakirun\] schedule slices=\d+ bits=\d+',
+  '\[ozakirun\] slices=\d+ m=32 n=32 k=32 wrong=0 untouched_bad=0 identical=1024/1024 agree_bits=\d+ imma_wrong=0',
+  '\[ozakirun\] complete fp64_gemm=32x32x32',
+]
+forbid = ['ozakirun\.fatal', '\[ozakirun\] stopped', '(?i)panic']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

@@ -21,10 +21,66 @@ extern "C" {
     fn runtime_entry(argc: i32, argv: *const *const c_char, env: *const *const c_char) -> !;
 }
 
-/// Where the program starts: its thread-local block first (std keeps its state there),
-/// then the words it was started with, then std.
+/// The stack pointer the program was entered with: the top page of the main task's
+/// stack (`main_stack`).
+#[export_name = "__sex_std_start_rsp"]
+static mut START_RSP: usize = 0;
+
+/// Where the program starts: notes the entry stack pointer, then `start`.
+/// Plain exported names, no `sym` operands: Cranelift (the compiler on SexOS) has none.
+#[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn _start() -> ! {
+    core::arch::naked_asm!("mov [rip + __sex_std_start_rsp], rsp", "jmp __sex_std_start");
+}
+
+/// The main task's stack as (lowest address, bytes): the top is the page above the
+/// entry stack pointer, the size the program's own PT_GNU_STACK request as the loader
+/// grants it (0 means 1 MiB, at most 256 MiB, whole pages; kernel app_resources.rs).
+/// Only the top pages exist at first; the rest appear on first touch. None before start.
+pub fn main_stack() -> Option<(usize, usize)> {
+    const STACK_DEFAULT: u64 = 1 << 20;
+    const STACK_MAX: u64 = 256 << 20;
+    const PT_GNU_STACK: u32 = 0x6474_e551;
+    let rsp = unsafe { core::ptr::addr_of!(START_RSP).read() };
+    if rsp == 0 { return None; }
+    let top = (rsp + 4095) & !4095;
+    extern "C" {
+        static __ehdr_start: u8;
+    }
+    let mut asked = 0u64;
+    unsafe {
+        let ehdr = core::ptr::addr_of!(__ehdr_start);
+        if core::slice::from_raw_parts(ehdr, 4) == b"\x7fELF" {
+            let phoff = (ehdr.add(32) as *const u64).read_unaligned() as usize;
+            let phentsize = (ehdr.add(54) as *const u16).read_unaligned() as usize;
+            let phnum = (ehdr.add(56) as *const u16).read_unaligned() as usize;
+            for i in 0..phnum.min(64) {
+                let ph = ehdr.add(phoff + i * phentsize);
+                if (ph as *const u32).read_unaligned() == PT_GNU_STACK {
+                    asked = (ph.add(40) as *const u64).read_unaligned();
+                }
+            }
+        }
+    }
+    let size = (if asked == 0 { STACK_DEFAULT } else { asked.min(STACK_MAX) }).div_ceil(4096) * 4096;
+    Some((top - size as usize, size as usize))
+}
+
+/// C's view of `main_stack` (sex-libc's `pthread_getattr_np` on the main task): 0, or
+/// -ENOSYS before start.
+#[no_mangle]
+pub unsafe extern "C" fn sys_sexos_main_stack(low: *mut usize, bytes: *mut usize) -> i32 {
+    match main_stack() {
+        Some((l, b)) => { unsafe { *low = l; *bytes = b; } 0 }
+        None => -(errno::ENOSYS),
+    }
+}
+
+/// The program proper: its thread-local block first (std keeps its state there), then
+/// the words it was started with, then std.
+#[export_name = "__sex_std_start"]
+unsafe extern "C" fn start() -> ! {
     if !sex_app::tls::init() { sex_pdx::task_finish(3); }
     let mut line = [0u8; w::ARGS_MAX];
     let n = files::args(&mut line);
@@ -822,6 +878,15 @@ pub unsafe extern "C" fn sys_stat(name: *const c_char, out: *mut stat) -> i32 {
     let p = match unsafe { resolve(name) } { Ok(p) => p, Err(e) => return e };
     if p.is_empty() { fill_stat(&files::Stat { dir: true, ..Default::default() }, out); return 0; }
     match files::stat(&p) { Ok(st) => { fill_stat(&st, out); 0 } Err(e) => errno_of(e) }
+}
+/// (total, free) bytes of the disk holding `name` (sex-libc's `statvfs`).
+#[no_mangle]
+pub unsafe extern "C" fn sys_sexos_statfs(name: *const c_char, total: *mut u64, free: *mut u64) -> i32 {
+    let p = match unsafe { resolve(name) } { Ok(p) => p, Err(e) => return e };
+    match files::space(&p) {
+        Ok((t, f)) => { unsafe { *total = t; *free = f; } 0 }
+        Err(e) => errno_of(e),
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn sys_lstat(name: *const c_char, out: *mut stat) -> i32 { unsafe { sys_stat(name, out) } }
