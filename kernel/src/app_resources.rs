@@ -660,8 +660,6 @@ pub fn code(pd:&ProtectionDomain,op:u64,va:u64,want:u64)->[u64;3]{
         }
         // Another core may still hold the writable translation; none may once this returns.
         crate::smp::tlb::flush_pages(want,app.pages[at..at+want].iter().map(|p|p.va));
-        crate::serial_println!("[app.program.code] target={} task={} op={} va={:#x} pages={}",
-            app.target,app.task,if op==c::SEAL{"seal"}else{"open"},va,want);
         Ok([0,0,want as u64])
     })();result.unwrap_or_else(|(e,o)|[e,o,0])
 }
