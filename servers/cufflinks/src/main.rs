@@ -612,8 +612,18 @@ fn run_host(ring: &Shared, generation: u32, packet: &mut [u8], desk: &mut ui::De
                 Note::AudioSink { handle, sink } => log!("[cufflinks.audio.sink] handle={:#06x} psm={:#06x} avdtp={:#06x} a2dp={:#06x} features={:#06x}",
                     handle, sink.psm, sink.avdtp_version, sink.a2dp_version, sink.features),
                 Note::AudioReady { handle, addr, config, frames_per_packet } => {
-                    log!("[cufflinks.audio] addr={} handle={:#06x} rate={} mode={:?} blocks={} subbands={} bitpool={} frame_bytes={} frames_per_packet={}",
+                    log!("[cufflinks.audio] addr={} handle={:#06x} codec=sbc rate={} mode={:?} blocks={} subbands={} bitpool={} frame_bytes={} frames_per_packet={}",
                         addr, handle, config.rate, config.mode, config.blocks, config.subbands, config.bitpool, config.frame_bytes(), frames_per_packet);
+                    sound.ready(handle);
+                    let listed = canon(&h, addr);
+                    requests.done(&listed.0);
+                    desk.set(&listed.0, u::PAIRING, false);
+                    desk.set(&listed.0, u::CONNECTED | u::IN_USE, true);
+                    reconnect.register_paired(listed.0, reconnect::DeviceClass::AudioHeadphones, true, now);
+                }
+                Note::AudioReadyAac { handle, addr, config } => {
+                    log!("[cufflinks.audio] addr={} handle={:#06x} codec=aac mpeg4={} rate={} channels={} vbr={} bitrate={}",
+                        addr, handle, config.mpeg4 as u8, config.rate, config.channels, config.vbr as u8, config.bitrate);
                     sound.ready(handle);
                     let listed = canon(&h, addr);
                     requests.done(&listed.0);
@@ -655,8 +665,9 @@ fn run_host(ring: &Shared, generation: u32, packet: &mut [u8], desk: &mut ui::De
                 Note::RemoteClosed { handle } => { log!("[cufflinks.remote.closed] handle={:#06x}", handle); remote_gone(ring, &mut hid, &mut buttons, handle); }
                 Note::VoiceReady { handle, addr } => { log!("[cufflinks.voice] addr={} handle={:#06x} slc=1", addr, handle); if mic.ready(handle, now) { h.start_voice(handle); } }
                 Note::VoiceOpen { handle, sco, air_mode } => {
-                    log!("[cufflinks.voice.open] handle={:#06x} sco={:#06x} air_mode={}", handle, sco, air_mode);
-                    mic.open(ring, handle, sco, now);
+                    let codec = h.voice_codec(handle).unwrap_or(sex_bt::hfp::CVSD);
+                    log!("[cufflinks.voice.open] handle={:#06x} sco={:#06x} air_mode={} codec={}", handle, sco, air_mode, codec);
+                    mic.open(ring, handle, sco, codec, now);
                 }
                 Note::VoiceClosed { handle } => { log!("[cufflinks.voice.closed] handle={:#06x}", handle); mic.closed(ring, handle); }
                 Note::VoiceFailed { handle, code } => log!("[cufflinks.voice.failed] handle={:#06x} code={:#06x}", handle, code),

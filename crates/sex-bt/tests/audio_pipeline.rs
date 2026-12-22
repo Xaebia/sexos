@@ -12,12 +12,14 @@
 mod common;
 use common::sbc_ref::Decoder;
 use sex_bt::a2dp;
-use sex_bt::avdtp::{self, kind, signal, Source, State};
+use sex_bt::aac::{self, AacFrameEncoder, OUR_AAC};
+use sex_bt::avdtp::{self, kind, signal, MediaCodec, Source, State};
 use sex_bt::avrcp::{self, ctype, op, opcode, pdu, Key, PlaybackStatus, Remote};
 use sex_bt::hci::{self, op as hop, Addr};
 use sex_bt::hfp;
 use sex_bt::host::{code, Host, Note, VOICE_SETTING_MSBC};
 use sex_bt::l2cap::{self, ChanEvent, Channels, Reassembly};
+use sex_bt::msbc;
 use sex_bt::report::{Found, Transport};
 use sex_bt::rfcomm::{self, Session};
 use sex_bt::sbc;
@@ -65,6 +67,7 @@ struct Hf {
     setups: Vec<Vec<u8>>,
     sco: Option<u16>,
     speaker: Vec<i16>,
+    speaker_raw: Vec<u8>,
     refuse_setups: usize,
     reject_first_esco: bool,
 }
@@ -81,6 +84,7 @@ impl Hf {
             setups: vec![],
             sco: None,
             speaker: vec![],
+            speaker_raw: vec![],
             refuse_setups: 0,
             reject_first_esco: false,
         }
@@ -106,6 +110,10 @@ struct Headset {
     avrcp_sets: Vec<u8>,
     avrcp_responses: Vec<Vec<u8>>,
     hf: Option<Hf>,
+    offer_aac: bool,
+    reject_aac: bool,
+    configured_aac: bool,
+    aac_packets: Vec<Vec<u8>>,
 }
 
 impl Headset {
@@ -129,6 +137,10 @@ impl Headset {
             avrcp_sets: vec![],
             avrcp_responses: vec![],
             hf,
+            offer_aac: false,
+            reject_aac: false,
+            configured_aac: false,
+            aac_packets: vec![],
         }
     }
 }
@@ -258,11 +270,37 @@ impl Controller {
         }
         self.hs.commands.push(sig);
         match sig {
-            signal::DISCOVER => self.avdtp(label, kind::ACCEPT, sig, &[5 << 2, 0x08]),
-            signal::GET_CAPABILITIES | signal::GET_ALL_CAPABILITIES => {
-                self.avdtp(label, kind::ACCEPT, sig, &[1, 0, 7, 6, 0x00, 0x00, 0xFF, 0xFF, 2, 53]);
+            signal::DISCOVER => {
+                if self.hs.offer_aac {
+                    self.avdtp(label, kind::ACCEPT, sig, &[5 << 2, 0x08, 6 << 2, 0x08]);
+                } else {
+                    self.avdtp(label, kind::ACCEPT, sig, &[5 << 2, 0x08]);
+                }
             }
-            signal::SET_CONFIGURATION | signal::OPEN => self.avdtp(label, kind::ACCEPT, sig, &[]),
+            signal::GET_CAPABILITIES | signal::GET_ALL_CAPABILITIES => {
+                if self.hs.offer_aac && (p.get(2).copied().unwrap_or(0) >> 2) == 6 {
+                    let mut cap = vec![1, 0, 7, 8];
+                    cap.extend_from_slice(&OUR_AAC.codec());
+                    self.avdtp(label, kind::ACCEPT, sig, &cap);
+                } else {
+                    self.avdtp(label, kind::ACCEPT, sig, &[1, 0, 7, 6, 0x00, 0x00, 0xFF, 0xFF, 2, 53]);
+                }
+            }
+            signal::SET_CONFIGURATION => {
+                let target = p.get(2).copied().unwrap_or(0) >> 2;
+                if self.hs.offer_aac && target == 6 {
+                    if self.hs.reject_aac {
+                        self.avdtp(label, kind::REJECT, sig, &[7, avdtp::error::UNSUPPORTED_CONFIGURATION]);
+                    } else {
+                        self.hs.configured_aac = true;
+                        self.avdtp(label, kind::ACCEPT, sig, &[]);
+                    }
+                } else {
+                    self.hs.configured_aac = false;
+                    self.avdtp(label, kind::ACCEPT, sig, &[]);
+                }
+            }
+            signal::OPEN => self.avdtp(label, kind::ACCEPT, sig, &[]),
             signal::START => { self.hs.streaming = true; self.avdtp(label, kind::ACCEPT, sig, &[]); }
             signal::SUSPEND => { self.hs.streaming = false; self.avdtp(label, kind::ACCEPT, sig, &[]); }
             signal::CLOSE | signal::ABORT => {
@@ -275,6 +313,14 @@ impl Controller {
 
     fn hs_media(&mut self, p: &[u8]) {
         assert!(self.hs.streaming, "media only while streaming");
+        if self.hs.configured_aac {
+            self.hs.aac_packets.push(p.to_vec());
+            let (seq, ts, _, _) = a2dp::parse_aac_rtp(p).expect("valid AAC LATM RTP");
+            self.hs.seqs.push(seq);
+            self.hs.stamps.push(ts);
+            self.hs.frames += 1;
+            return;
+        }
         let (seq, ts, n, mut data) = a2dp::parse(p).expect("valid RTP");
         self.hs.seqs.push(seq);
         self.hs.stamps.push(ts);
@@ -358,6 +404,7 @@ impl Controller {
     fn take(&mut self, p: &[u8]) {
         if p[0] == 0x03 {
             let hf = self.hs.hf.as_mut().expect("SCO");
+            hf.speaker_raw.extend_from_slice(&p[4..]);
             for b in p[4..].chunks(2) { hf.speaker.push(i16::from_le_bytes([b[0], b[1]])); }
             return;
         }
@@ -833,4 +880,193 @@ fn disconnect_and_reconnect_recovery() {
     assert!(h.play(0x000d, &tone(1280)) > 0);
     pump(&mut h, &mut c);
     assert!(c.hs.frames > frames_before);
+}
+
+#[test]
+fn hfp_msbc_two_way_wideband_audio_and_plc_recovery() {
+    let (mut h, mut c, handle) = connect_streaming(Some(Hf::new(true)));
+    assert!(h.voice_ready(handle));
+
+    h.start_voice(handle);
+    let notes = pump(&mut h, &mut c);
+    assert!(notes.contains(&Note::VoiceOpen { handle, sco: SCO_HANDLE, air_mode: 3 }), "{notes:?}");
+    assert_eq!(h.voice_codec(handle), Some(hfp::MSBC));
+    assert_eq!(h.voice_sample_rate(handle), Some(16_000));
+
+    // AG -> headset earpiece TX: real 16 kHz wideband sine encoded into H2-framed 60-byte mSBC packets.
+    let tx_pcm: Vec<i16> = (0..msbc::FRAME_SAMPLES * 6)
+        .map(|i| (((i as f64) * 1000.0 * 2.0 * std::f64::consts::PI / 16_000.0).sin() * 12_000.0) as i16)
+        .collect();
+    assert_eq!(h.speak(handle, &tx_pcm), tx_pcm.len());
+    pump(&mut h, &mut c);
+    let raw = &c.hs.hf.as_ref().unwrap().speaker_raw;
+    assert_eq!(raw.len(), 6 * msbc::PACKET_BYTES);
+    let mut hs_dec = msbc::H2StreamDecoder::new();
+    let mut hs_pcm = Vec::new();
+    hs_dec.push(raw, false, |frame| hs_pcm.extend_from_slice(frame));
+    assert_eq!(hs_dec.rx_frames, 6);
+    assert_eq!(hs_dec.plc_concealed, 0);
+    let peak_tx = hs_pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+    assert!(peak_tx > 8_000, "expected strong decoded wideband earpiece signal, got peak {peak_tx}");
+
+    // Headset mic -> AG RX: feed valid mSBC packets in 48-byte SCO chunks + drop 1 packet + inject status=2 loss.
+    let mut hs_enc = msbc::MsbcEncoder::new();
+    let pkts: Vec<[u8; msbc::PACKET_BYTES]> = tx_pcm
+        .chunks_exact(msbc::FRAME_SAMPLES)
+        .map(|ch| hs_enc.encode_packet(ch.try_into().unwrap()))
+        .collect();
+    let send_sco = |h: &mut Host, status: u16, bytes: &[u8]| {
+        let mut p = Vec::with_capacity(4 + bytes.len());
+        p.push(0x03);
+        p.extend_from_slice(&((SCO_HANDLE & 0xFFF) | (status << 12)).to_le_bytes());
+        p.push(bytes.len() as u8);
+        p.extend_from_slice(bytes);
+        h.on_packet(&p);
+    };
+    send_sco(&mut h, 0, &pkts[0]);
+    // Skip pkt[1] to exercise sequence-gap PLC inside Host::on_sco.
+    send_sco(&mut h, 0, &pkts[2]);
+    // Explicit HCI lost-packet flag (status=2).
+    send_sco(&mut h, 2, &[]);
+    // Split pkt[4] across two arbitrary chunks (17 + 43 bytes).
+    send_sco(&mut h, 0, &pkts[4][..17]);
+    send_sco(&mut h, 0, &pkts[4][17..]);
+
+    let mut mic_out = vec![0i16; msbc::FRAME_SAMPLES * 8];
+    let got = h.mic(handle, &mut mic_out);
+    assert_eq!(got, msbc::FRAME_SAMPLES * 5, "3 decoded + 2 PLC-concealed frames");
+    let peak_rx = mic_out[..got].iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+    assert!(peak_rx > 8_000, "expected strong decoded wideband mic signal, got peak {peak_rx}");
+    let stats = h.voice_stats(handle).unwrap();
+    assert_eq!(stats.codec, hfp::MSBC);
+    assert_eq!(stats.sample_rate_hz, 16_000);
+    assert_eq!(stats.tx_frames, 6);
+    assert_eq!(stats.rx_frames, 3);
+    assert_eq!(stats.plc_concealed, 2);
+}
+
+/// Test-only adapter feeding real pre-encoded AAC-LC access units produced by `ffmpeg`.
+struct PreencodedAac {
+    frames: Vec<Vec<u8>>,
+    idx: usize,
+    configured: Option<aac::Config>,
+    resets: usize,
+}
+
+impl AacFrameEncoder for PreencodedAac {
+    fn configure(&mut self, config: aac::Config) -> bool {
+        self.configured = Some(config);
+        config.rate == 48_000 && config.channels == 2
+    }
+    fn encode(&mut self, pcm: &[[i16; 2]], out: &mut Vec<u8>) -> bool {
+        if pcm.len() != aac::SAMPLES_PER_FRAME || self.frames.is_empty() {
+            return false;
+        }
+        out.extend_from_slice(&self.frames[self.idx % self.frames.len()]);
+        self.idx += 1;
+        true
+    }
+    fn reset(&mut self) {
+        self.resets += 1;
+    }
+}
+
+fn ffmpeg_real_aac_frames() -> Option<Vec<Vec<u8>>> {
+    use std::process::Command;
+    let out = Command::new("ffmpeg")
+        .args([
+            "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.3",
+            "-af", "volume=5.0", "-ac", "2", "-c:a", "aac", "-profile:a", "aac_low", "-b:a", "192k", "-f", "adts", "pipe:1",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut frames = Vec::new();
+    let mut at = 0;
+    while let Some((raw, total)) = aac::strip_adts_frame(&out.stdout[at..]) {
+        frames.push(raw.to_vec());
+        at += total;
+    }
+    (!frames.is_empty()).then_some(frames)
+}
+
+#[test]
+fn a2dp_aac_negotiation_ffmpeg_roundtrip_and_sbc_fallback() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let Some(real_frames) = ffmpeg_real_aac_frames() else {
+        eprintln!("[skip] ffmpeg not available; skipping real AAC round-trip");
+        return;
+    };
+    let n_frames = 6usize.min(real_frames.len());
+
+    // 1. Peer offers AAC + SBC and accepts AAC -> Host negotiates AAC-LC and emits LATM-in-RTP.
+    let mut h = Host::new(Box::new(|b| b.fill(0x55)));
+    h.set_aac_encoder(Some(Box::new(PreencodedAac {
+        frames: real_frames.clone(),
+        idx: 0,
+        configured: None,
+        resets: 0,
+    })));
+    let mut c = Controller::new(None);
+    c.hs.offer_aac = true;
+    while !h.ready() { pump(&mut h, &mut c); }
+    h.connect_audio(&headset_found());
+    let notes = pump(&mut h, &mut c);
+    let handle = notes.iter().find_map(|n| if let Note::Connected { handle, .. } = *n { Some(handle) } else { None }).unwrap();
+    let ready_aac = notes.iter().find_map(|n| if let Note::AudioReadyAac { handle: h2, config, .. } = *n { (h2 == handle).then_some(config) } else { None });
+    let aac_cfg = ready_aac.expect("expected AudioReadyAac when peer offers AAC and real encoder attached");
+    assert_eq!(h.audio_codec(handle), Some(MediaCodec::Aac(aac_cfg)));
+    assert_eq!(h.audio_state(handle), Some(State::Streaming));
+
+    let pcm = tone(aac::SAMPLES_PER_FRAME * n_frames);
+    let used = h.play(handle, &pcm);
+    assert!(used >= aac::SAMPLES_PER_FRAME);
+    pump(&mut h, &mut c);
+    assert!(!c.hs.aac_packets.is_empty());
+
+    // Re-wrap received RFC 3016 LATM-in-RTP access units back into ADTS and decode via ffmpeg!
+    let mut adts_stream = Vec::new();
+    for (i, rtp) in c.hs.aac_packets.iter().enumerate() {
+        let (seq, ts, marker, latm) = a2dp::parse_aac_rtp(rtp).expect("valid LATM RTP");
+        assert_eq!((seq, ts, marker), (i as u16, (i * 1024) as u32, true));
+        if i == 0 {
+            assert_eq!(latm.stream_config, Some((48_000, 2)));
+        }
+        let hdr = aac::adts_header(aac_cfg, latm.raw_access_unit.len()).unwrap();
+        adts_stream.extend_from_slice(&hdr);
+        adts_stream.extend_from_slice(&latm.raw_access_unit);
+    }
+    let mut child = Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "aac", "-i", "pipe:0", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn ffmpeg decoder");
+    child.stdin.as_mut().unwrap().write_all(&adts_stream).unwrap();
+    let dec_out = child.wait_with_output().unwrap();
+    assert!(dec_out.status.success(), "ffmpeg failed to decode round-tripped ADTS");
+    let peak = dec_out.stdout.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap_or(0);
+    assert!(peak > 5_000, "decoded AAC tone peak too quiet: {peak}");
+
+    // 2. Peer offers AAC + SBC but rejects AAC SET_CONFIGURATION -> automatic fallback to SBC!
+    let mut h2 = Host::new(Box::new(|b| b.fill(0x55)));
+    h2.set_aac_encoder(Some(Box::new(PreencodedAac {
+        frames: real_frames,
+        idx: 0,
+        configured: None,
+        resets: 0,
+    })));
+    let mut c2 = Controller::new(None);
+    c2.hs.offer_aac = true;
+    c2.hs.reject_aac = true;
+    while !h2.ready() { pump(&mut h2, &mut c2); }
+    h2.connect_audio(&headset_found());
+    let notes2 = pump(&mut h2, &mut c2);
+    let handle2 = notes2.iter().find_map(|n| if let Note::Connected { handle, .. } = *n { Some(handle) } else { None }).unwrap();
+    assert!(matches!(h2.audio_codec(handle2), Some(MediaCodec::Sbc(_))), "must fall back to SBC");
+    assert_eq!(h2.audio_state(handle2), Some(State::Streaming));
 }
