@@ -18,6 +18,7 @@
 //! own `malloc` or `printf`.
 #![cfg_attr(not(test), no_std)]
 #![feature(c_variadic)]
+#![feature(linkage)]
 #![allow(clippy::missing_safety_doc)]
 #![allow(non_camel_case_types)]
 
