@@ -1614,6 +1614,8 @@ fn run_lang(opts: &sex_bobbin::Options) -> usize {
         for (n, (va, b)) in vas.iter().zip(&case.buffers).enumerate() {
             root.set_buffer(n as u32, *va, (b.len() * 4) as u32).unwrap();
         }
+        let push: Vec<u32> = case.addresses.iter().flat_map(|&s| [vas[s] as u32, (vas[s] >> 32) as u32]).collect();
+        root.set_push(0, &push).unwrap();
         cx.run(&k, &mut root, [1, 1, 1]);
         for (binding, want, tol) in &case.checks {
             let got = cx.read(vas[*binding], want.len());

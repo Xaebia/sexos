@@ -329,6 +329,7 @@ fn shader_language_kernels_compile() {
         ("lang_switches", s::switches()),
         ("lang_int64", s::int64_math()),
         ("lang_descriptor_sets", s::descriptor_sets()),
+        ("lang_buffer_addresses", s::buffer_addresses()),
     ];
     for (name, spv) in &all {
         let k = compile(spv).unwrap_or_else(|e| panic!("{name}: {e:?}"));
@@ -359,6 +360,11 @@ fn shader_language_kernels_compile() {
                 assert_eq!(k.local_bytes, 4 * (8 + 12 + 5), "t, h and lut in local memory");
                 assert!(has(&k, &|o| matches!(o, sm86::Op::Ldl { addr, .. } if *addr != sm86::RZ)), "dynamic LDL");
                 assert!(has(&k, &|o| matches!(o, sm86::Op::Stl { addr, .. } if *addr != sm86::RZ)), "dynamic STL");
+            }
+            "lang_buffer_addresses" => {
+                assert_eq!(k.push_bytes, 16, "two addresses");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Ldg { mem: sm86::Mem::B64, .. })), "a pointer loaded from memory");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Ldg { off: 4, .. })), "q.v[1] as a displacement");
             }
             "lang_descriptor_sets" => {
                 assert_eq!(k.sets, vec![(0, 0, 0), (1, 0, 1), (1, 2, 2), (2, 1, 3)]);

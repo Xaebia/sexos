@@ -33,7 +33,7 @@ enum Ty {
     Vector { n: u32 },
     Array { elem: u32 },
     Struct { members: Vec<u32> },
-    Ptr { pointee: u32 },
+    Ptr { pointee: u32, class: u32 },
     Other,
 }
 
@@ -206,6 +206,8 @@ struct Lower {
     cconsts: BTreeMap<u32, Vec<u32>>,
     /// 64-bit integer constants: (low word, high word).
     consts64: BTreeMap<u32, (u32, u32)>,
+    /// Buffer addresses as (adjacent register pair, displacement); see `addr_of`.
+    addrs: BTreeMap<u32, (VReg, i32)>,
     /// Each vector type's component type.
     elem_ty: BTreeMap<u32, u32>,
     /// Result type of each id (from instructions whose first operand is a type).
@@ -319,8 +321,30 @@ impl Lower {
         }
         Ok(())
     }
+    /// A 64-bit value held as a register pair: a 64-bit integer or a buffer address
+    /// (PhysicalStorageBuffer pointer).
     fn is_i64(&self, ty: u32) -> bool {
-        matches!(self.tys.get(&ty), Some(Ty::Int { width: 64, .. }))
+        matches!(self.tys.get(&ty), Some(Ty::Int { width: 64, .. }) | Some(Ty::Ptr { class: storage::PHYSICAL_STORAGE_BUFFER, .. }))
+    }
+    /// Whether `id` is a buffer address.
+    fn is_addr(&self, id: u32) -> bool {
+        self.id_ty.get(&id).is_some_and(|t| matches!(self.tys.get(t), Some(Ty::Ptr { class: storage::PHYSICAL_STORAGE_BUFFER, .. })))
+    }
+    /// A buffer address as an adjacent register pair plus a byte displacement for
+    /// LDG/STG (access chains with constant offsets keep them out of the pair).
+    fn addr_of(&mut self, id: u32) -> Result<(VReg, i32), Error> {
+        if let Some(&a) = self.addrs.get(&id) {
+            return Ok(a);
+        }
+        let (lo, hi) = self.w64(id)?;
+        if lo.0 == hi.0 && hi.1 == lo.1 + 1 {
+            return Ok((lo, 0));
+        }
+        let v = self.val(2);
+        self.emit(OpR::Mov { d: (v, 0), s: SrcR::Reg(lo) });
+        self.emit(OpR::Mov { d: (v, 1), s: SrcR::Reg(hi) });
+        self.addrs.insert(id, ((v, 0), 0));
+        Ok(((v, 0), 0))
     }
     /// A 64-bit integer value's (low, high) registers.
     fn w64(&mut self, id: u32) -> Result<(VReg, VReg), Error> {
@@ -1032,6 +1056,7 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
         phi_vals: BTreeMap::new(),
         cconsts: BTreeMap::new(),
         consts64: BTreeMap::new(),
+        addrs: BTreeMap::new(),
         elem_ty: BTreeMap::new(),
         id_ty: BTreeMap::new(),
     };
@@ -1121,7 +1146,7 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
                 l.tys.insert(arg(0)?, Ty::Struct { members: a[1..].to_vec() });
             }
             op::TYPE_POINTER => {
-                l.tys.insert(arg(0)?, Ty::Ptr { pointee: arg(2)? });
+                l.tys.insert(arg(0)?, Ty::Ptr { pointee: arg(2)?, class: arg(1)? });
             }
             op::TYPE_FUNCTION => {
                 l.tys.insert(arg(0)?, Ty::Other);
@@ -1531,7 +1556,7 @@ fn plan_unroll(l: &Lower, body: &[(u16, Vec<u32>)], headers: &BTreeMap<u32, u32>
             && a.get(1) == Some(&var)
             && a.get(2) == Some(&storage::FUNCTION)
             && match a.first().and_then(|t| l.tys.get(t)) {
-                Some(Ty::Ptr { pointee }) => matches!(l.tys.get(pointee), Some(Ty::Int { width: 32, .. })),
+                Some(Ty::Ptr { pointee, .. }) => matches!(l.tys.get(pointee), Some(Ty::Int { width: 32, .. })),
                 _ => false,
             }
     });
@@ -2479,7 +2504,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     return Err(Error::Shape("local variable"));
                 }
                 let pointee = match l.tys.get(&ty) {
-                    Some(Ty::Ptr { pointee }) => *pointee,
+                    Some(Ty::Ptr { pointee, .. }) => *pointee,
                     _ => return Err(Error::Shape("variable type")),
                 };
                 if let Some(Ty::Array { .. }) = l.tys.get(&pointee) {
@@ -4153,6 +4178,119 @@ fn int64(l: &mut Lower, opc: u16, a: &[u32]) -> Result<bool, Error> {
     let ty64 = |l: &Lower, n: usize| a.get(n).is_some_and(|&id| l.id_ty.get(&id).is_some_and(|&t| l.is_i64(t)));
     let result64 = a.first().is_some_and(|&t| l.tys.contains_key(&t) && l.is_i64(t));
     match opc {
+        op::CONVERT_U_TO_PTR | op::CONVERT_PTR_TO_U => {
+            let v = l.get(arg(2)?)?;
+            if !matches!(v, Val::Vec { n: 2, .. }) {
+                return Err(Error::Shape("pointer conversion of a non-64-bit value"));
+            }
+            if let Some(&a) = l.addrs.get(&arg(2)?) {
+                l.addrs.insert(arg(1)?, a);
+            }
+            l.vals.insert(arg(1)?, v);
+        }
+        op::ACCESS_CHAIN | op::IN_BOUNDS_ACCESS_CHAIN if l.is_addr(arg(2)?) => {
+            let (id, base) = (arg(1)?, arg(2)?);
+            let mut ty = match l.id_ty.get(&base).and_then(|t| l.tys.get(t)) {
+                Some(Ty::Ptr { pointee, .. }) => *pointee,
+                _ => return Err(Error::Shape("buffer address chain base")),
+            };
+            let (mut pair, mut off) = l.addr_of(base)?;
+            for &ix in &a[3..] {
+                match l.tys.get(&ty).cloned() {
+                    Some(Ty::Struct { members }) => {
+                        let k = *l.consts.get(&ix).ok_or(Error::Shape("struct member index"))?;
+                        off += l.member_offsets.get(&(ty, k)).copied().unwrap_or(0) as i32;
+                        ty = *members.get(k as usize).ok_or(Error::Shape("member"))?;
+                    }
+                    Some(Ty::Array { elem }) => {
+                        let stride = l.decos.get(&ty).and_then(|d| d.stride).ok_or(Error::Shape("ArrayStride"))?;
+                        match l.get(ix)? {
+                            Val::K(k) => {
+                                let k = if l.id_ty.get(&ix).is_some_and(|&t| l.is_signed(t)) { k as i32 as i64 } else { k as i64 };
+                                off = i32::try_from(off as i64 + k * stride as i64).map_err(|_| Error::Shape("buffer address offset"))?;
+                            }
+                            v => {
+                                let r = l.reg(v)?;
+                                let signed = l.id_ty.get(&ix).is_some_and(|&t| l.is_signed(t));
+                                let d = l.val(2);
+                                l.emit(OpR::ImadWide { d: (d, 0), a: r, b: SrcR::Imm(stride), c: pair, signed });
+                                pair = (d, 0);
+                            }
+                        }
+                        ty = elem;
+                    }
+                    Some(Ty::Vector { .. }) => {
+                        let k = *l.consts.get(&ix).ok_or(Error::Shape("vector component index"))?;
+                        off += 4 * k as i32;
+                        ty = *l.elem_ty.get(&ty).ok_or(Error::Shape("vector"))?;
+                    }
+                    _ => return Err(Error::Shape("buffer address chain")),
+                }
+            }
+            if !(-(1 << 23)..1 << 23).contains(&off) {
+                return Err(Error::Shape("buffer address offset of 8 MiB or more"));
+            }
+            l.addrs.insert(id, (pair, off));
+            // The pointer as a value (for phis, stores, conversions); dead code drops it
+            // when only loads and stores use the address.
+            let v = if off == 0 {
+                Val::Vec { n: 2, r: [pair, (pair.0, pair.1 + 1), VRZ, VRZ] }
+            } else {
+                let k = l.reg(Val::K(off as u32))?;
+                let kh = if off < 0 { l.reg(Val::K(u32::MAX))? } else { VRZ };
+                let (lo, hi) = ((l.val(1), 0), (l.val(1), 0));
+                let c = l.new_pred()?;
+                l.emit(OpR::Iadd3Co { d: lo, co: c, a: pair, b: SrcR::Reg(k), neg_b: false });
+                l.emit(OpR::ImadX { d: hi, a: (pair.0, pair.1 + 1), b: SrcR::Imm(1), c: kh, not_c: false, ci: c });
+                Val::Vec { n: 2, r: [lo, hi, VRZ, VRZ] }
+            };
+            l.vals.insert(id, v);
+        }
+        op::LOAD if l.is_addr(arg(2)?) => {
+            let (ty, id, ptr) = (arg(0)?, arg(1)?, arg(2)?);
+            let (addr, off) = l.addr_of(ptr)?;
+            if l.is_i64(ty) {
+                let d = l.val(2);
+                l.emit(OpR::Ldg { d: (d, 0), addr, off, mem: Mem::B64 });
+                l.vals.insert(id, Val::Vec { n: 2, r: [(d, 0), (d, 1), VRZ, VRZ] });
+            } else {
+                l.scalar32_or_f16(ty)?;
+                let mem = match l.narrow(ty) {
+                    Some((8, false)) => Mem::U8,
+                    Some((8, true)) => Mem::S8,
+                    Some((16, true)) => Mem::S16,
+                    Some(_) => Mem::U16,
+                    None if l.is_f16(ty) => Mem::U16,
+                    None => Mem::B32,
+                };
+                let d = (l.val(1), 0);
+                l.emit(OpR::Ldg { d, addr, off, mem });
+                l.vals.insert(id, Val::R(d));
+            }
+        }
+        op::STORE if l.is_addr(arg(0)?) => {
+            let (ptr, obj) = (arg(0)?, arg(1)?);
+            let (addr, off) = l.addr_of(ptr)?;
+            let ty = *l.id_ty.get(&obj).ok_or(Error::Shape("stored value type"))?;
+            if l.is_i64(ty) {
+                let (lo, hi) = l.w64(obj)?;
+                let d = l.val(2);
+                l.emit(OpR::Mov { d: (d, 0), s: SrcR::Reg(lo) });
+                l.emit(OpR::Mov { d: (d, 1), s: SrcR::Reg(hi) });
+                l.emit(OpR::Stg { addr, data: (d, 0), off, mem: Mem::B64 });
+            } else {
+                l.scalar32_or_f16(ty)?;
+                let mem = match l.narrow(ty) {
+                    Some((8, _)) => Mem::U8,
+                    Some(_) => Mem::U16,
+                    None if l.is_f16(ty) => Mem::U16,
+                    None => Mem::B32,
+                };
+                let v = l.get(obj)?;
+                let data = l.reg(v)?;
+                l.emit(OpR::Stg { addr, data, off, mem });
+            }
+        }
         op::I_ADD | op::I_SUB | op::I_MUL | op::BITWISE_AND | op::BITWISE_OR | op::BITWISE_XOR if result64 => {
             let ((xl, xh), (yl, yh)) = (l.w64(arg(2)?)?, l.w64(arg(3)?)?);
             let (lo, hi) = ((l.val(1), 0), (l.val(1), 0));
@@ -4313,6 +4451,17 @@ fn int64(l: &mut Lower, opc: u16, a: &[u32]) -> Result<bool, Error> {
                     let w = l.val(2);
                     l.emit(OpR::Ldg { d: (w, 0), addr, off, mem: Mem::B64 });
                     l.vals.insert(id, Val::Vec { n: 2, r: [(w, 0), (w, 1), VRZ, VRZ] });
+                }
+                Val::PushPtr { offset } => {
+                    // A 64-bit push constant (a buffer address, typically): two words of
+                    // the root table.
+                    if offset % 8 != 0 || offset + 8 > abi::PUSH_MAX {
+                        return Err(Error::Shape("64-bit push constant placement"));
+                    }
+                    l.push_bytes = l.push_bytes.max(offset + 8);
+                    let lo = l.reg(Val::Cb(abi::PUSH + offset as u16))?;
+                    let hi = l.reg(Val::Cb(abi::PUSH + offset as u16 + 4))?;
+                    l.vals.insert(id, Val::Vec { n: 2, r: [lo, hi, VRZ, VRZ] });
                 }
                 Val::VarPtr { .. } | Val::LocalPtr { .. } => return Ok(false),
                 _ => return Err(Error::Shape("64-bit load from this storage")),

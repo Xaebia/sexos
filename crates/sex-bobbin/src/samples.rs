@@ -1029,6 +1029,101 @@ pub fn descriptor_sets() -> Vec<u32> {
     end(c)
 }
 
+/// Buffer device addresses (GL_EXT_buffer_reference), 64 threads. The push constants
+/// hold the GPU addresses of slots 2 and 3 ([`lang::Case::addresses`]):
+/// ```glsl
+/// layout(buffer_reference, std430) buffer Words { uint v[]; };
+/// layout(binding = 0) buffer Ptrs { Words p[]; };
+/// layout(binding = 1) buffer O { uint o[]; };
+/// layout(push_constant) uniform PC { Words src; Words dst; } pc;
+/// uint x = pc.src.v[i];
+/// p[i] = pc.dst; Words d = p[i];          // a pointer through memory
+/// d.v[i] = x * 5 + 1;
+/// Words q = Words(uint64_t(pc.src) + 4ul * i);
+/// Words s = (i & 1) == 0 ? pc.src : d;
+/// o[3i..] = { q.v[1], s.v[i], q.v[0] };
+/// ```
+pub fn buffer_addresses() -> Vec<u32> {
+    let mut c = common(64);
+    let (uint, boolean) = (c.uint, c.boolean);
+    c.b.head(op::CAPABILITY, &[11]); // Int64
+    c.b.head(op::CAPABILITY, &[5347]); // PhysicalStorageBufferAddresses
+    let psb = storage::PHYSICAL_STORAGE_BUFFER;
+    let u64t = c.b.ty(op::TYPE_INT, &[64, 0]);
+    // Words: struct { uint v[]; } at a buffer address.
+    let rta = c.b.ty(op::TYPE_RUNTIME_ARRAY, &[uint]);
+    c.b.deco(op::DECORATE, &[rta, deco::ARRAY_STRIDE, 4]);
+    let words = c.b.ty(op::TYPE_STRUCT, &[rta]);
+    c.b.deco(op::DECORATE, &[words, deco::BLOCK]);
+    c.b.deco(op::MEMBER_DECORATE, &[words, 0, deco::OFFSET, 0]);
+    let pw = c.b.ty(op::TYPE_POINTER, &[psb, words]);
+    let pu = c.b.ty(op::TYPE_POINTER, &[psb, uint]);
+    // Ptrs: buffer { Words p[]; } at binding 0.
+    let rtp = c.b.ty(op::TYPE_RUNTIME_ARRAY, &[pw]);
+    c.b.deco(op::DECORATE, &[rtp, deco::ARRAY_STRIDE, 8]);
+    let ptrs = c.b.ty(op::TYPE_STRUCT, &[rtp]);
+    c.b.deco(op::DECORATE, &[ptrs, deco::BLOCK]);
+    c.b.deco(op::MEMBER_DECORATE, &[ptrs, 0, deco::OFFSET, 0]);
+    let sp = c.b.ty(op::TYPE_POINTER, &[storage::STORAGE_BUFFER, ptrs]);
+    let bp = c.b.id();
+    c.b.global(op::VARIABLE, &[sp, bp, storage::STORAGE_BUFFER]);
+    c.b.deco(op::DECORATE, &[bp, deco::DESCRIPTOR_SET, 0]);
+    c.b.deco(op::DECORATE, &[bp, deco::BINDING, 0]);
+    let sb_pw = c.b.ty(op::TYPE_POINTER, &[storage::STORAGE_BUFFER, pw]);
+    let bo = buffer(&mut c, 1, false);
+    // PC { Words src; Words dst; }
+    let pcs = c.b.ty(op::TYPE_STRUCT, &[pw, pw]);
+    c.b.deco(op::DECORATE, &[pcs, deco::BLOCK]);
+    c.b.deco(op::MEMBER_DECORATE, &[pcs, 0, deco::OFFSET, 0]);
+    c.b.deco(op::MEMBER_DECORATE, &[pcs, 1, deco::OFFSET, 8]);
+    let ppc = c.b.ty(op::TYPE_POINTER, &[storage::PUSH_CONSTANT, pcs]);
+    let pc = c.b.id();
+    c.b.global(op::VARIABLE, &[ppc, pc, storage::PUSH_CONSTANT]);
+    let pc_pw = c.b.ty(op::TYPE_POINTER, &[storage::PUSH_CONSTANT, pw]);
+    let (k1, k3, k5, k2) = (c.b.constant(uint, 1), c.b.constant(uint, 3), c.b.constant(uint, 5), c.b.constant(uint, 2));
+    let k4 = c.b.id();
+    c.b.global(op::CONSTANT, &[u64t, k4, 4, 0]);
+    let k0 = c.c0;
+    begin(&mut c);
+    let i = gid_x(&mut c);
+    let b = &mut c.b;
+    let m = b.val(op::ACCESS_CHAIN, pc_pw, &[pc, k0]);
+    let src = b.val(op::LOAD, pw, &[m]);
+    let m = b.val(op::ACCESS_CHAIN, pc_pw, &[pc, k1]);
+    let dst = b.val(op::LOAD, pw, &[m]);
+    let at = b.val(op::ACCESS_CHAIN, pu, &[src, k0, i]);
+    let x = b.val(op::LOAD, uint, &[at, 2, 4]); // Aligned 4
+    let slot = b.val(op::ACCESS_CHAIN, sb_pw, &[bp, k0, i]);
+    b.code(op::STORE, &[slot, dst]);
+    let d = b.val(op::LOAD, pw, &[slot]);
+    let t = b.val(op::I_MUL, uint, &[x, k5]);
+    let t = b.val(op::I_ADD, uint, &[t, k1]);
+    let at = b.val(op::ACCESS_CHAIN, pu, &[d, k0, i]);
+    b.code(op::STORE, &[at, t, 2, 4]);
+    let a = b.val(op::CONVERT_PTR_TO_U, u64t, &[src]);
+    let i64v = b.val(op::U_CONVERT, u64t, &[i]);
+    let off = b.val(op::I_MUL, u64t, &[k4, i64v]);
+    let a = b.val(op::I_ADD, u64t, &[a, off]);
+    let q = b.val(op::CONVERT_U_TO_PTR, pw, &[a]);
+    let odd = b.val(op::BITWISE_AND, uint, &[i, k1]);
+    let even = b.val(op::I_EQUAL, boolean, &[odd, k0]);
+    let sel = b.val(op::SELECT, pw, &[even, src, d]);
+    let at = b.val(op::ACCESS_CHAIN, pu, &[q, k0, k1]);
+    let o0 = b.val(op::LOAD, uint, &[at, 2, 4]);
+    let at = b.val(op::ACCESS_CHAIN, pu, &[sel, k0, i]);
+    let o1 = b.val(op::LOAD, uint, &[at, 2, 4]);
+    let at = b.val(op::ACCESS_CHAIN, pu, &[q, k0, k0]);
+    let o2 = b.val(op::LOAD, uint, &[at, 2, 4]);
+    let base = b.val(op::I_MUL, uint, &[i, k3]);
+    for (j, (o, kj)) in [(o0, k0), (o1, k1), (o2, k2)].into_iter().enumerate() {
+        let _ = j;
+        let at = c.b.val(op::I_ADD, uint, &[base, kj]);
+        let p = elem(&mut c, bo, at, false);
+        c.b.code(op::STORE, &[p, o]);
+    }
+    end(c)
+}
+
 /// Subgroup operations on 32-lane warps (64 threads = 2 warps; `uint x = a[i]`,
 /// `float y = b[i]`, `lane = gl_SubgroupInvocationID`):
 /// ```glsl
@@ -1356,6 +1451,9 @@ pub mod lang {
         pub buffers: Vec<Vec<u32>>,
         /// (binding, want, tolerance per word).
         pub checks: Vec<(usize, Vec<u32>, Vec<f32>)>,
+        /// Push constants: the GPU address of each listed slot, as (low, high) words
+        /// (buffer device addresses). Empty for most cases.
+        pub addresses: Vec<usize>,
     }
 
     /// Whether `got` passes against `want` under tolerance `tol`.
@@ -1402,7 +1500,8 @@ pub mod lang {
                 if xs == ys || xs <= ys { 100 } else { 200 },
             ]);
         }
-        out.push(Case { name: "lang_logic_select", spirv: super::logic_select(), buffers: vec![x, y, vec![0; 512]], checks: vec![(2, want, vec![EXACT; 512])] });
+        out.push(Case {
+            addresses: Vec::new(), name: "lang_logic_select", spirv: super::logic_select(), buffers: vec![x, y, vec![0; 512]], checks: vec![(2, want, vec![EXACT; 512])] });
 
         // Signed integer math and conversions.
         let xs = [0, 1, -1, 7, -7, 100, -100, i32::MAX, i32::MIN, 12345, -54321, 3];
@@ -1430,7 +1529,8 @@ pub mod lang {
                 fx.abs() as u32,
             ]);
         }
-        out.push(Case { name: "lang_int_math", spirv: super::int_math(), buffers: vec![x, y, vec![0; 768]], checks: vec![(2, want, vec![EXACT; 768])] });
+        out.push(Case {
+            addresses: Vec::new(), name: "lang_int_math", spirv: super::int_math(), buffers: vec![x, y, vec![0; 768]], checks: vec![(2, want, vec![EXACT; 768])] });
 
         // Float math and comparisons.
         let specials = [0.0f32, -0.0, 1.5, -1.5, 2.75, -3.25, 0.1, -0.7, 100.25, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e-3, -2.0, 7.0, 0.5];
@@ -1483,7 +1583,8 @@ pub mod lang {
             want.push(bits.iter().enumerate().map(|(k, &on)| (on as u32) << k).sum());
             tol.push(EXACT);
         }
-        out.push(Case { name: "lang_float_math", spirv: super::float_math(), buffers: vec![x, y, vec![0; 1024]], checks: vec![(2, want, tol)] });
+        out.push(Case {
+            addresses: Vec::new(), name: "lang_float_math", spirv: super::float_math(), buffers: vec![x, y, vec![0; 1024]], checks: vec![(2, want, tol)] });
 
         // Control flow with phis, continue, break and nested ifs.
         let n: Vec<u32> = (0..64).map(|i| i % 21).collect();
@@ -1510,7 +1611,8 @@ pub mod lang {
             }
             want.extend([sum, k]);
         }
-        out.push(Case { name: "lang_control_flow", spirv: super::control_flow(), buffers: vec![n, lim, vec![0; 128]], checks: vec![(2, want, vec![EXACT; 128])] });
+        out.push(Case {
+            addresses: Vec::new(), name: "lang_control_flow", spirv: super::control_flow(), buffers: vec![n, lim, vec![0; 128]], checks: vec![(2, want, vec![EXACT; 128])] });
 
         // Vectors.
         let x: Vec<u32> = (0..64).map(|i| (i as f32 * 0.75 - 20.0).to_bits()).collect();
@@ -1532,7 +1634,8 @@ pub mod lang {
             want.extend(u.iter().map(|t| t.to_bits()));
             want.extend([d.to_bits(), (u[0] + w[3]).to_bits(), m.floor(v[2] * 0.5).to_bits(), (2.0 * a).to_bits()]);
         }
-        out.push(Case { name: "lang_vectors", spirv: super::vectors(), buffers: vec![x, y, vec![0; 512]], checks: vec![(2, want, vec![FLOAT; 512])] });
+        out.push(Case {
+            addresses: Vec::new(), name: "lang_vectors", spirv: super::vectors(), buffers: vec![x, y, vec![0; 512]], checks: vec![(2, want, vec![FLOAT; 512])] });
 
         // Atomics.
         let mut a = vec![0u32; 16];
@@ -1560,6 +1663,7 @@ pub mod lang {
             wo.extend([5000 + i, if i % 2 == 0 { i } else { 0 }]);
         }
         out.push(Case {
+            addresses: Vec::new(),
             name: "lang_atomics",
             spirv: super::atomics(),
             buffers: vec![a, b, vec![0; 128]],
@@ -1589,6 +1693,7 @@ pub mod lang {
         let w8 = bytes(&|i| qf(i).wrapping_mul(3));
         let w16 = halves(&|i| (hf(i) as u32 * 3 + 1) as u16);
         out.push(Case {
+            addresses: Vec::new(),
             name: "lang_narrow_ints",
             spirv: super::narrow_ints(),
             buffers: vec![bytes(&qf), halves(&hf), bytes(&|i| sf(i) as u8), vec![0; 64 * 9], vec![0; 16], vec![0; 32]],
@@ -1598,6 +1703,7 @@ pub mod lang {
         let a: Vec<u32> = (0..64u32).map(|i| i.wrapping_mul(2654435761) ^ 0x5a5a).collect();
         let b: Vec<u32> = (0..64u32).map(|i| i * 40503 + 7).collect();
         out.push(Case {
+            addresses: Vec::new(),
             name: "lang_descriptor_sets",
             spirv: super::descriptor_sets(),
             checks: vec![
@@ -1605,6 +1711,19 @@ pub mod lang {
                 (3, (0..64).map(|i| a[i] ^ b[i]).collect(), vec![EXACT; 64]),
             ],
             buffers: vec![a, b, vec![0; 64], vec![0; 64]],
+        });
+        // Buffer device addresses: slot 2 = src (65 words), slot 3 = dst.
+        let src: Vec<u32> = (0..65u32).map(|i| i * 7919 + 13).collect();
+        let mut o = Vec::new();
+        for i in 0..64usize {
+            o.extend([src[i + 1], if i % 2 == 0 { src[i] } else { src[i] * 5 + 1 }, src[i]]);
+        }
+        out.push(Case {
+            name: "lang_buffer_addresses",
+            addresses: vec![2, 3],
+            spirv: super::buffer_addresses(),
+            checks: vec![(1, o, vec![EXACT; 192]), (3, (0..64).map(|i| src[i] * 5 + 1).collect(), vec![EXACT; 64])],
+            buffers: vec![vec![0; 128], vec![0; 192], src, vec![0; 64]],
         });
         // 64-bit integers.
         let xf = |i: u64| (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (i << 7)).rotate_left(i as u32 % 61);
@@ -1641,6 +1760,7 @@ pub mod lang {
         let xs: Vec<u64> = (0..64).map(xf).collect();
         let ys: Vec<u64> = (0..64).map(yf).collect();
         out.push(Case {
+            addresses: Vec::new(),
             name: "lang_int64",
             spirv: super::int64_math(),
             buffers: vec![words(&xs), words(&ys), vec![0; 64 * 32], vec![0; 64 * 8]],
@@ -1685,6 +1805,7 @@ pub mod lang {
             ]);
         }
         out.push(Case {
+            addresses: Vec::new(),
             name: "lang_subgroups",
             spirv: super::subgroups(),
             buffers: vec![x, y.iter().map(|v| v.to_bits()).collect(), vec![0; 64 * 24]],
@@ -1710,6 +1831,7 @@ pub mod lang {
             want.extend([o0, t[(j + 1) % 8].to_bits(), t[j].to_bits(), h[r][c], h[(r + 1) % 4][c], h[r][(c + 1) % 3], [3, 1, 4, 1, 5][i % 5]]);
         }
         out.push(Case {
+            addresses: Vec::new(),
             name: "lang_local_arrays",
             spirv: super::local_arrays(),
             buffers: vec![x, y.iter().map(|v| v.to_bits()).collect(), vec![0; 64 * 7]],
@@ -1726,7 +1848,8 @@ pub mod lang {
             let acc = x + 1 + 1000 + 3;
             want.extend([r, q, t, acc]);
         }
-        out.push(Case { name: "lang_switches", spirv: super::switches(), buffers: vec![x, vec![0; 64], vec![0; 256]], checks: vec![(2, want, vec![EXACT; 256])] });
+        out.push(Case {
+            addresses: Vec::new(), name: "lang_switches", spirv: super::switches(), buffers: vec![x, vec![0; 64], vec![0; 256]], checks: vec![(2, want, vec![EXACT; 256])] });
         out
     }
 }
