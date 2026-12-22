@@ -488,6 +488,8 @@ struct Player {
     mic_dsp: bool,
     /// The `mixer::inputs` word: which microphones there are and which records.
     inputs: u64,
+    /// True while the primary HDA controller and codec AFG are parked in D3hot.
+    hda_asleep: bool,
 }
 /// The period being mixed, kept off the service's small stack.
 static mut MIX: [[i32; 2]; PERIOD_FRAMES] = [[0; 2]; PERIOD_FRAMES];
@@ -808,7 +810,19 @@ impl Player {
         self.first = 0;
     }
 
+    /// Wakes the primary HDA controller and codec AFG from D3hot back to D0 before
+    /// touching HDA MMIO. Returns the number of codec function groups restored.
+    fn wake_hda(&mut self) -> u32 {
+        if !self.hda_asleep || !matches!(self.card, Card::Hda(_)) { return 0; }
+        let ok = sex_pdx::device::set_power(v::SLOT_SOUND, sex_pdx::device::D0).is_ok();
+        let groups = if let Card::Hda(h) = &mut self.card { h.power(false) } else { 0 };
+        self.hda_asleep = false;
+        sex_pdx::serial_record!("[bell.hda.d3hot] asleep=0 ok={}", ok as u8);
+        groups
+    }
+
     fn pump(&mut self) {
+        self.wake_hda();
         if self.card.follow_jack() { self.forget_flying(); }
         self.listen_pump();
         // Reap finished periods in order; the device returns them as it plays.
@@ -961,7 +975,7 @@ fn player_with(card: Card) -> Player {
         period: [0; PERIOD_BYTES], played: 0, streams: [None; STREAMS], took: [[0; STREAMS]; IN_FLIGHT],
         row_gain_q16: [65_536; STREAMS], output_router, input_router: crate::routing::AudioInputRouter::new(),
         card_fade_in: 0, bt_fade_in: 0, xruns: crate::audio_pipeline::XrunCounter::new(),
-        hearing: false, asked: 0, heard: 0, mic_usb: false, mic_dsp: false, inputs: mixer::inputs(0, 0, 0) }
+        hearing: false, asked: 0, heard: 0, mic_usb: false, mic_dsp: false, inputs: mixer::inputs(0, 0, 0), hda_asleep: false }
 }
 
 fn open() -> Result<Player, &'static str> {
@@ -1305,11 +1319,16 @@ pub fn present() -> bool { usb_check(); player().is_some() }
 
 /// The machine is going to sleep or woke: the HDA codecs go to D3 and back.
 pub fn device_sleep(asleep: bool) -> u32 {
-    match player().map(|p| &mut p.card) {
-        Some(Card::Hda(h)) => h.power(asleep),
-        Some(Card::Acp(a)) => acp_sleep(a, asleep),
+    let Some(p) = player() else { return 0 };
+    if !asleep && p.hda_asleep && matches!(p.card, Card::Hda(_)) {
+        return p.wake_hda();
+    }
+    match &mut p.card {
+        Card::Hda(_) if asleep && p.hda_asleep => 0,
+        Card::Hda(h) => h.power(asleep),
+        Card::Acp(a) => acp_sleep(a, asleep),
         // Two PCI functions: each runs its own sleep sequence.
-        Some(Card::Pair(p)) => acp_sleep(&mut p.laptop, asleep) + p.monitors.power(asleep),
+        Card::Pair(p) => acp_sleep(&mut p.laptop, asleep) + p.monitors.power(asleep),
         _ => 0,
     }
 }
@@ -1415,7 +1434,7 @@ pub fn retire(pd: u32) -> bool {
         settings().mic[k] = false;
     }
     let Some(p) = player() else { return false };
-    p.listen_pump();
+    if !(p.hda_asleep && matches!(p.card, Card::Hda(_))) { p.listen_pump(); }
     // What the microphone put in the ring is the program's alone: wipe it before the
     // row runs another program.
     if let Some(k) = row {
@@ -1496,13 +1515,26 @@ pub fn wait_ticks() -> u64 {
 }
 
 /// Before Bell blocks for a message with nothing playing: the card stops
-/// interrupting, so an idle Bell is never woken by the silent stream.
+/// interrupting, so an idle Bell is never woken by the silent stream, and an
+/// Intel HDA controller + its codec AFG park in D3hot until audio resumes.
 pub fn quiet() {
     let Some(p) = player() else { return };
-    if !p.card.irq() { return; }
-    p.card.arm(false);
-    let _ = sex_pdx::device::irq_take();
-    p.card.ack();
+    if p.hda_asleep && matches!(p.card, Card::Hda(_)) { return; }
+    if p.card.irq() {
+        p.card.arm(false);
+        let _ = sex_pdx::device::irq_take();
+        p.card.ack();
+    }
+    if let Card::Hda(h) = &mut p.card {
+        let _ = h.power(true);
+        let ok = sex_pdx::device::set_power(v::SLOT_SOUND, sex_pdx::device::D3HOT).is_ok();
+        if ok {
+            p.hda_asleep = true;
+        } else {
+            let _ = h.power(false);
+        }
+        sex_pdx::serial_record!("[bell.hda.d3hot] asleep=1 ok={}", ok as u8);
+    }
 }
 
 /// Carries out a mixer request (`sound_mixer`) from a caller Bell has already let ask.
@@ -1548,6 +1580,7 @@ pub fn mixer_request(action: u64, a: u64, b: u64, write: bool) -> u64 {
         }
         mixer::SET_OUTPUTS => {
             let Some(p) = player() else { return mixer::REFUSED };
+            p.wake_hda();
             let (ok, moved) = p.card.select(a);
             if !ok { return mixer::REFUSED; }
             if moved { p.forget_flying(); }
