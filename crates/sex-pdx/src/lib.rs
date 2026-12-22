@@ -1379,3 +1379,5 @@ pub mod meta_hub;
 pub mod pku_callgate;
 pub mod gamepad;
 pub mod sexport_titles;
+
+pub mod world_snapshot;
