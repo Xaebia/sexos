@@ -360,6 +360,38 @@ impl Client {
         }
     }
     /// Starts a command. False only for `ls` with arguments unusable here.
+    fn submit_repair(&mut self, args: &[u8], region: &mut [u8], sb: &mut Scrollback) {
+        let (mut go, mut image): (bool, &[u8]) = (false, b"");
+        let mut rest = args;
+        while !rest.is_empty() {
+            let (word, more) = split(rest);
+            if word == b"go" {
+                go = true;
+            } else if !word.is_empty() {
+                image = word;
+            }
+            rest = more;
+        }
+        let mut path = [0u8; w::PATH_BYTES];
+        let n = if image.is_empty() {
+            0
+        } else {
+            let Some(n) = self.join(image, &mut path) else {
+                sb.push(b"Path too long.");
+                return;
+            };
+            n
+        };
+        region[..n].copy_from_slice(&path[..n]);
+        if go {
+            say!(sb, "Repairing SexOS boot/slot layout (preserving /store)...");
+        } else {
+            say!(sb, "Scanning GPT, ESP, slots, and /store...");
+        }
+        let flags = w::INSTALL_REPAIR | if go { w::INSTALL_GO } else { 0 };
+        self.start(Cmd::Install, w::INSTALL, n, 0, flags);
+    }
+
     pub fn submit_line(&mut self, cmd: &[u8], args: &[u8], sb: &mut Scrollback) -> bool {
         if self.busy() { sb.push(b"The disk is busy with the last command."); return true; }
         if unsafe { crate::play_command::PLAY.busy() } { sb.push(b"Audio playback is reading the disk; run `play stop` first."); return true; }
@@ -370,14 +402,24 @@ impl Client {
             if self.cwd_len == 0 { say!(sb, "/"); } else { say!(sb, "{}", shown(&self.cwd[..self.cwd_len])); }
             return true;
         }
+        // `repair [go] [IMAGE]` is shorthand for `graft repair [go] [IMAGE]`.
+        if cmd == b"repair" {
+            self.submit_repair(args, region, sb);
+            return true;
+        }
         // `graft` puts SexOS on this disk; `install` is its old name, kept as an alias.
         if cmd == b"graft" || cmd == b"install" {
             //   graft parts | graft list         list GPT partitions (type, size, replaceable)
+            //   graft repair [go] [IMAGE]        scan & repair GPT/ESP/broken slot preserving /store
             //   graft replace <N> [go] [IMAGE]   safely replace ONLY partition #N
             //   graft [go] [GIB] [IMAGE]         graft into free space (or whole blank disk)
             if first == b"parts" || first == b"list" {
                 say!(sb, "Scanning GPT partitions...");
                 self.start(Cmd::Install, w::INSTALL, 0, 0, w::INSTALL_LIST);
+                return true;
+            }
+            if first == b"repair" {
+                self.submit_repair(rest, region, sb);
                 return true;
             }
             if first == b"replace" {

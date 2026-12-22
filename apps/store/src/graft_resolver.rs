@@ -12,8 +12,6 @@
 //!   grafted package unless `cascade` is enabled, pruning dependents before dependencies,
 //!   with atomic rollback steps).
 
-#![allow(dead_code)]
-
 extern crate alloc;
 
 use alloc::collections::{BTreeMap, BTreeSet};

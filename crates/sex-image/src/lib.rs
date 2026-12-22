@@ -29,6 +29,7 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 
 mod gif;
+mod simd;
 pub mod view;
 
 /// Largest side any header may announce (the JPEG maximum).
@@ -450,26 +451,5 @@ fn as_bytes(pixels: &mut [u32]) -> &mut [u8] {
 /// last pixel back, so a pixel's 4-byte destination never overlaps an
 /// earlier pixel's still unread source bytes.
 fn expand_in_place(buf: &mut [u8], count: usize, colorspace: ColorSpace) -> Result<(), Error> {
-    let channels = match colorspace {
-        ColorSpace::Luma => 1,
-        ColorSpace::LumaA => 2,
-        ColorSpace::RGB => 3,
-        ColorSpace::RGBA => 4,
-        _ => return Err(Error::Unsupported),
-    };
-    if buf.len() < count * 4 {
-        return Err(Error::Unsupported);
-    }
-    for i in (0..count).rev() {
-        let s = &buf[i * channels..i * channels + channels];
-        let (r, g, b, a) = match channels {
-            1 => (s[0], s[0], s[0], 0xff),
-            2 => (s[0], s[0], s[0], s[1]),
-            3 => (s[0], s[1], s[2], 0xff),
-            _ => (s[0], s[1], s[2], s[3]),
-        };
-        let word = u32::from_be_bytes([a, r, g, b]);
-        buf[i * 4..i * 4 + 4].copy_from_slice(&word.to_ne_bytes());
-    }
-    Ok(())
+    simd::expand_in_place(buf, count, colorspace)
 }
