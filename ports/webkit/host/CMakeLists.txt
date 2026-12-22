@@ -39,6 +39,9 @@ get_filename_component(SEXOS_REPO ${CMAKE_CURRENT_SOURCE_DIR}/../../.. ABSOLUTE)
 set_source_files_properties(webshot_font.c PROPERTIES COMPILE_DEFINITIONS "WEBSHOT_FONT=\"${SEXOS_REPO}/assets/fonts/geist/Geist-Regular.ttf\""
     OBJECT_DEPENDS ${SEXOS_REPO}/assets/fonts/geist/Geist-Regular.ttf)
 target_link_libraries(webshot PRIVATE sexosweb)
+if (ENABLE_VIDEO)
+    target_compile_definitions(webshot PRIVATE SEXOS_WEB_VIDEO=1)
+endif ()
 
 # Everything above as ONE archive, for a host that is not linked by CMake (Prism is a Rust
 # program: apps/prism/build.rs). WebKit keeps parts of WebCore and JavaScriptCore as loose

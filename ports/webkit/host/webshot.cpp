@@ -8,6 +8,7 @@
 //   [webshot] typed title=<title after two keys typed into the page's text field>
 //   [webshot] storage title=stored b 2 1 seeded=v writes=N   (local and session storage, kept through the host)
 //   [webshot] database title=db 42                             (IndexedDB, the server on its own queue)
+//   [webshot] video title=video 64x48 2 playing green=3072 opened=1   (a stream the host decodes: size, length, play, picture)
 //   [webshot] list title=chose two ink=N                      (a drop-down list drawn by the view, picked by keyboard)
 //   [webshot] told titles=N addresses=N paints=N    (what the view told its host)
 //
@@ -57,6 +58,43 @@ static const char listPage[] =
     "<!doctype html><title>list</title><body style='margin:0'>"
     "<select style='position:absolute;left:10px;top:10px;width:120px;height:24px' onchange=\"document.title='chose '+this.value\">"
     "<option>one<option>two<option>three</select>";
+// A stream the host "decodes": 64x48 of pure green, two seconds long. The engine must ask
+// for it, tell the page its size and length, play it and paint its picture.
+static const char videoPage[] =
+    "<!doctype html><title>video</title><body style='margin:0'>"
+    "<video id=v muted width=64 height=48 src='https://seeded.test/clip.mp4' style='display:block'></video>"
+    "<script>var v=document.getElementById('v');"
+    "v.onerror=function(){document.title='video failed '+(v.error&&v.error.code)};"
+    "v.onloadedmetadata=function(){document.title='video '+v.videoWidth+'x'+v.videoHeight+' '+v.duration};"
+    "v.onplaying=function(){document.title+=' playing'};"
+    "v.play().catch(function(e){document.title+=' refused '+e.name})</script>";
+static int mediaOpened, mediaPlaying, mediaClosed;
+static uint64_t mediaOpen(void*, const char* url, const char*)
+{
+    return strstr(url, "/clip.mp4") ? ++mediaOpened : 0;
+}
+static void mediaClose(void*, uint64_t) { ++mediaClosed; }
+static void mediaPlay(void*, uint64_t, int playing) { mediaPlaying = playing; }
+static void mediaSeek(void*, uint64_t, double) { }
+static void mediaVolume(void*, uint64_t, float, int) { }
+static void mediaRate(void*, uint64_t, double) { }
+static void mediaState(void*, uint64_t, sexos_web_media_state* out)
+{
+    static double played;
+    if (mediaPlaying)
+        played += 0.016;
+    *out = { 3, 0, 0, 1, 0, 64, 48, 2.0, played < 2 ? played : 2.0, 2.0, 1 };
+}
+static int mediaFrame(void*, uint64_t, uint8_t* pixels, int width, int height, int stride)
+{
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            uint8_t* p = pixels + y * stride + x * 4;
+            p[0] = 0, p[1] = 255, p[2] = 0, p[3] = 255;
+        }
+    }
+    return 1;
+}
 static const uint8_t seeded[] = { 1, 0, 0, 0, 'k', 1, 0, 0, 0, 'v' };
 static int storageWrites;
 static size_t storageRead(void*, const char* origin, uint8_t* out, size_t capacity)
@@ -83,6 +121,8 @@ int main(int argc, char** argv)
     sexos_web_initialize();
     static const sexos_web_storage_host storage = { nullptr, storageRead, storageWrite };
     sexos_web_set_storage(&storage);
+    static const sexos_web_media_host media = { nullptr, mediaOpen, mediaClose, mediaPlay, mediaSeek, mediaVolume, mediaRate, mediaState, mediaFrame };
+    sexos_web_set_media(&media);
     int faces = sexos_web_add_font(webshot_font, static_cast<size_t>(webshot_font_end - webshot_font));
     printf("[webshot] font faces=%d\n", faces);
     sexos_web_view* view = sexos_web_view_create(width, height);
@@ -196,8 +236,33 @@ int main(int argc, char** argv)
     sexos_web_view_title(view, title, sizeof title);
     printf("[webshot] list title=%s ink=%u\n", title, listInk);
     bool chose = !strcmp(title, "chose two") && listInk > 100;
+
+    sexos_web_view_load_html(view, videoPage, strlen(videoPage), "https://seeded.test/video");
+    for (int turn = 0; turn < 3000; ++turn) {
+        sexos_web_pump();
+        sexos_web_view_title(view, title, sizeof title);
+        if (strstr(title, "playing") || strstr(title, "failed") || strstr(title, "refused"))
+            break;
+        usleep(2000);
+    }
+    sexos_web_view_paint(view, pixels, width, height, stride);
+    unsigned green = 0;
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const uint8_t* p = pixels + y * stride + x * 4;
+            if (p[0] == 0 && p[1] == 255 && p[2] == 0)
+                ++green;
+        }
+    }
+#if defined(SEXOS_WEB_VIDEO)
+    printf("[webshot] video title=%s green=%u opened=%d\n", title, green, mediaOpened);
+    bool played = !strcmp(title, "video 64x48 2 playing") && green == 64 * 48 && mediaOpened == 1;
+#else
+    printf("[webshot] video title=off\n");
+    bool played = true;
+#endif
     printf("[webshot] told titles=%d addresses=%d paints=%d\n", titles, addresses, paints);
 
     // The red square is 40x30 = 1200 pixels; text adds ink beyond it.
-    return red == 1200 && ink > 1200 && clicked && typed && stored && kept && chose ? 0 : 1;
+    return red == 1200 && ink > 1200 && clicked && typed && stored && kept && chose && played ? 0 : 1;
 }

@@ -10,6 +10,7 @@
 #   WEBCORE_LOOKAHEAD  1 = go on although libraries are missing from the sysroot. Only to
 #                      list the other errors early; nothing it builds is a result.
 #   WEBCORE_JIT        0 = interpreter only (default 1: the JIT ports/jsc proved)
+#   WEBCORE_VIDEO      0 = no <video> and <audio> (default 1: played by the host's decoders)
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=${1:-$ROOT/target/webkit}
@@ -35,6 +36,7 @@ fi
 python3 "$ROOT/ports/jsc/sexos.py" "$SRC" "${JIT[@]}"
 python3 "$ROOT/ports/webkit/sexos_port.py" "$SRC"
 
+[[ "${WEBCORE_VIDEO:-1}" == 1 ]] && ENGINE+=(-DENABLE_VIDEO=ON)
 LOOK=()
 [[ "${WEBCORE_LOOKAHEAD:-0}" == 1 ]] && LOOK=(-DSEXOS_ALLOW_MISSING_PACKAGES=ON)
 cmake -G Ninja -S "$SRC" -B "$WORK/build" \
