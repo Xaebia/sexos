@@ -56,6 +56,19 @@ per-crate setup: `.cargo/config.toml` sets `CC_x86_64_sex_std`, `CXX_x86_64_sex_
   `use sex_std as _; use sex_libc as _;` in `main.rs` (as apps/chello does).
 * Proof: `sdk/cc/smoke` (plain `cc::Build`, C and C++), built in `.github/workflows/sysroot.yml`.
 
+## Memory: mmap, munmap, madvise
+
+Anonymous `mmap` hands out first-touch address space from the kernel's RESERVE call
+(`sex_pdx::program_memory`, SYS_PROGRAM_MEMORY 81), through `crates/sex-libc/src/vmspace.rs`.
+Reserving gigabytes costs nothing; a page gets a zeroed frame when it is first touched.
+`munmap` of any page-aligned part, and `madvise(MADV_DONTNEED|MADV_FREE)`, give the frames
+back (DECOMMIT); the range reads zero when touched again. `MAP_FIXED` works inside that
+space. Limits: `mprotect` is accepted and changes nothing (no PROT_NONE guards yet);
+reserved memory is not swapped by Denim and cannot be pinned for DMA or the GPU, so
+memory a driver pins (NVK buffers) must come from the heap (`malloc`), not `mmap`. File
+mappings are still copies read into heap memory, whole mappings only. On a kernel without
+RESERVE, anonymous mappings fall back to zeroed heap memory.
+
 ## Rules for port threads
 
 * Never copy headers or libraries next to the sysroot: `CMAKE_SYSROOT` hides every
