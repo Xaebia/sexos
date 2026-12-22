@@ -35,6 +35,8 @@ fn main() {
     // The C library is sex-libc, linked as a crate: nothing may pull in the sysroot's
     // copy by a "needs libc" note inside an object file.
     println!("cargo:rustc-link-arg=--no-dependent-libraries");
+    // abort() says where it was called from (ports/webkit/host/SexOSAbort.c, in the engine).
+    println!("cargo:rustc-link-arg=--wrap=abort");
     // The engine, then what it stands on (ports/webkit/cmake/OptionsSexOS.cmake names the
     // same set), then C++.
     for l in [

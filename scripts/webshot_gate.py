@@ -26,7 +26,7 @@ import argparse,os,re,shutil,sys,time
 from pathlib import Path
 os.environ.setdefault('SEXOS_GATE_BOUND','2700')
 os.environ.setdefault('SEXOS_GATE_MEMORY','4G')
-from big_program import place
+from big_program import place,until
 from quil_autosave_gate import boot
 def main():
  p=argparse.ArgumentParser();p.add_argument('--iso',required=True,type=Path);p.add_argument('--webshot',required=True,type=Path)
@@ -37,7 +37,7 @@ def main():
  put=place(disk,'webshot',a.webshot)
  g=boot(a.iso,disk,a.out,'webshot',a.resolution);t=g['text'];q=g['q']
  def named(text):
-  at=[x for row in re.findall(r'\[std\.abort\] callers=([0-9a-fx,]+)',text) for x in row.split(',') if x]
+  at=re.findall(r'\[web\.abort\] (?:at|from)=(0x[0-9a-f]+)',text) or [x for row in re.findall(r'\[std\.abort\] callers=([0-9a-fx,]+)',text) for x in row.split(',') if x]
   tool=shutil.which('llvm-symbolizer-20') or shutil.which('llvm-symbolizer')
   if not at or not tool:return
   import subprocess
@@ -52,7 +52,7 @@ def main():
   q.key('ret')
   wanted=[r'\[std\.out\] \[webshot\] title=script 42 1\n',r'\[std\.out\] \[webshot\] painted 320x120 ink=(?!1200 )\d{4,} red=1200 sum=[0-9a-f]{8}\n',r'\[std\.out\] \[webshot\] click title=clicked\n',r'\[std\.out\] \[webshot\] typed title=typed hi\n',r'\[std\.out\] \[webshot\] storage title=stored b 2 1 seeded=v writes=[1-9]\d*\n',r'\[std\.out\] \[webshot\] database title=(db 42|off)\n',r'\[std\.out\] \[webshot\] list title=chose two ink=\d{3,}\n',r'\[std\.out\] \[webshot\] video title=(video 64x48 2 playing green=3072 opened=1|off)\n',r'\[std\.exit\] target=\d+ task=\d+ status=0\n']
   try:
-   for pattern in wanted:g['wait'](pattern,s,600)
+   for pattern in wanted:until(t,pattern,s,600)
   except Exception as e:
    time.sleep(2);said=''.join(l+'\n' for l in t()[s:].split('\n') if keep.search(l))[-8000:]
    print(f'[webshot.gate] FAILED: {type(e).__name__}: {str(e)[:300]}\n--- what the system said ---\n{said}',flush=True)

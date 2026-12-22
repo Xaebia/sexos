@@ -71,7 +71,7 @@ os.environ['SEXOS_GATE_NIC']='-netdev user,id=n0 -device e1000e,netdev=n0'
 from lua_gate import qcodes
 def typed(q,text,gap=.05):
  for ch in text:q.cmd('send-key',{'keys':[{'type':'qcode','data':k} for k in qcodes(ch)],'hold-time':40});time.sleep(gap)
-from big_program import place
+from big_program import place,until
 from quil_autosave_gate import boot
 def main():
  p=argparse.ArgumentParser();p.add_argument('--iso',required=True,type=Path);p.add_argument('--prism',required=True,type=Path)
@@ -83,7 +83,7 @@ def main():
  put=place(disk,'prism',a.prism)
  g=boot(a.iso,disk,a.out,'prism',a.resolution);t=g['text'];q=g['q']
  def named(text):
-  at=[x for row in re.findall(r'\[std\.abort\] callers=([0-9a-fx,]+)',text) for x in row.split(',') if x]
+  at=re.findall(r'\[web\.abort\] (?:at|from)=(0x[0-9a-f]+)',text) or [x for row in re.findall(r'\[std\.abort\] callers=([0-9a-fx,]+)',text) for x in row.split(',') if x]
   tool=shutil.which('llvm-symbolizer-20') or shutil.which('llvm-symbolizer')
   if not at or not tool:return
   import subprocess
@@ -104,7 +104,7 @@ def main():
   typed(q,'run prism about:check')
   q.key('ret')
   try:
-   ready=g['wait'](r'\[prism\.ready\] target=(\d+) task=(\d+) fonts=(\d+) size=(\d+)x(\d+)\n',s,600)
+   ready=until(t,r'\[prism\.ready\] target=(\d+) task=(\d+) fonts=(\d+) size=(\d+)x(\d+)\n',s,600)
    assert int(ready[3])>0,'the engine took none of the fonts'
    g['wait'](r'\[prism\.title\] check 42 1\n',s,600)
    g["wait"](r"\[prism\.loaded\] title=\"check 42 1\" url=\S* requests=0 failed=0\n",s,600)

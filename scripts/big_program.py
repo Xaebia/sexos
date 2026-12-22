@@ -51,3 +51,14 @@ def place(disk,name,path):
   assert got[1].startswith(f'Saved {len(elf)} bytes'),f'/bin/{name}: {got[1]}'
   print(f'[gate.program] {name} saved in {time.time()-began:.0f} s',flush=True)
  return put
+
+def until(text,pattern,start,limit):
+ """Waits for a line of the program, and stops at once if the system says the program ended badly."""
+ import re
+ end=time.time()+limit;bad=re.compile(r'\[std\.abort\]|\[shell\.program\.denied\]|\[app\.program\.rejected\]')
+ while time.time()<end:
+  now=text()[start:];found=re.search(pattern,now)
+  if found:return found
+  if bad.search(now):time.sleep(1);raise RuntimeError('the program stopped before: '+pattern)
+  time.sleep(.5)
+ raise TimeoutError(pattern)

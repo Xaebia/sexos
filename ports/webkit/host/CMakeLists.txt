@@ -33,12 +33,20 @@ foreach (inner pixman-1 expat sharpyuv)
     target_link_libraries(sexosweb PUBLIC ${SEXOS_LIB_${inner}})
 endforeach ()
 target_link_options(sexosweb PUBLIC -Wl,--error-limit=0)
+# abort() says where it was called from (SexOSAbort.c).
+target_sources(sexosweb PRIVATE SexOSAbort.c)
+set_source_files_properties(SexOSAbort.c PROPERTIES COMPILE_OPTIONS "-fexceptions;-funwind-tables")
+target_link_options(sexosweb PUBLIC -Wl,--wrap=abort)
 
 add_executable(webshot webshot.cpp webshot_font.c)
 get_filename_component(SEXOS_REPO ${CMAKE_CURRENT_SOURCE_DIR}/../../.. ABSOLUTE)
 set_source_files_properties(webshot_font.c PROPERTIES COMPILE_DEFINITIONS "WEBSHOT_FONT=\"${SEXOS_REPO}/assets/fonts/geist/Geist-Regular.ttf\""
     OBJECT_DEPENDS ${SEXOS_REPO}/assets/fonts/geist/Geist-Regular.ttf)
 target_link_libraries(webshot PRIVATE sexosweb)
+# A reference to a symbol nobody defines (WebKit's optional start-up hooks of thread-local
+# values) is settled as "absent" at link time: SexOS programs have no run-time linker, and
+# the loader refuses a program that still asks for one.
+target_link_options(webshot PRIVATE -Wl,--no-dynamic-linker)
 if (ENABLE_VIDEO)
     target_compile_definitions(webshot PRIVATE SEXOS_WEB_VIDEO=1)
 endif ()
