@@ -26,7 +26,7 @@ It reports what the run said even when it fails: a first-run fault is a result. 
 screen is kept as prism.png beside the logs."""
 import argparse,gzip,http.server,os,re,shutil,struct,sys,threading,time,zlib
 from pathlib import Path
-os.environ.setdefault('SEXOS_GATE_BOUND','900')
+os.environ.setdefault('SEXOS_GATE_BOUND','2700')
 os.environ.setdefault('SEXOS_GATE_MEMORY','4G')
 def png(w,h,rgb):
  raw=b''.join(b'\0'+bytes(rgb)*w for _ in range(h))
@@ -65,7 +65,7 @@ server=Quiet(('127.0.0.1',0),Handler);PORT=server.server_address[1]
 threading.Thread(target=server.serve_forever,daemon=True).start()
 os.environ['SEXOS_GATE_NIC']='-netdev user,id=n0 -device e1000e,netdev=n0'
 KEYS={' ':'spc',':':'shift-semicolon','/':'slash','.':'dot','+':'shift-equal','-':'minus'}
-from install_program import install
+from big_program import place
 from quil_autosave_gate import boot
 def main():
  p=argparse.ArgumentParser();p.add_argument('--iso',required=True,type=Path);p.add_argument('--prism',required=True,type=Path)
@@ -74,7 +74,7 @@ def main():
  assert len(elf)>(20<<20),'prism is the build without its WebKit engine (it is far too small)'
  print(f'[prism.gate] prism is {len(elf)>>20} MiB',flush=True)
  a.out.mkdir(parents=True,exist_ok=True);disk=a.out/'nvme.img';shutil.copyfile(a.source_disk,disk)
- install(disk,[('prism',elf)])
+ put=place(disk,'prism',a.prism)
  g=boot(a.iso,disk,a.out,'prism',a.resolution);t=g['text'];q=g['q']
  def named(text):
   at=[x for row in re.findall(r'\[std\.abort\] callers=([0-9a-fx,]+)',text) for x in row.split(',') if x]
@@ -93,6 +93,7 @@ def main():
  keep=re.compile(r'\[std\.|\[libc\.|\[paging\.|EXCEPTION|\[app\.program|\[shell\.program|fault|FAULT|panic|\[crash|prism|stack')
  try:
   g['wait'](r'\[app.private.retired\] target=41 ',0,180)
+  put(g)
   s=len(t());g['focus'](153);time.sleep(.5)
   for k in 'run prism about:check':q.key(KEYS.get(k,k));time.sleep(.05)
   q.key('ret')

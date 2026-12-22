@@ -73,3 +73,10 @@ Date: 2026-12-22. Lane: megawave 6 P6 (issue 1557). Branch `claude/project-threa
 - IndexedDB and the Cache API are still the empty providers. Search fields keep no list
   of recent searches.
 - Media, WebGL, WebAssembly, FTL stay off.
+
+## Programs over the store's size (same day)
+
+The first QEMU run of `webshot` stopped before boot: the program is 112 MiB stripped and
+the disk program store holds 63 MiB (64 MiB a program). `scripts/big_program.py` strips a
+gate's program and, when it still does not fit, serves it to the guest, which saves it as
+`/bin/NAME` with Spindle's `fetch`; `run NAME` looks there first. Both gates use it.

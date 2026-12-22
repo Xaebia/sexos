@@ -19,9 +19,9 @@ webshot parses a small page, runs its script, lays it out and paints it with Web
 It reports what the run said even when it fails: a first-run fault is a result."""
 import argparse,os,re,shutil,sys,time
 from pathlib import Path
-os.environ.setdefault('SEXOS_GATE_BOUND','900')
+os.environ.setdefault('SEXOS_GATE_BOUND','2700')
 os.environ.setdefault('SEXOS_GATE_MEMORY','4G')
-from install_program import install
+from big_program import place
 from quil_autosave_gate import boot
 def main():
  p=argparse.ArgumentParser();p.add_argument('--iso',required=True,type=Path);p.add_argument('--webshot',required=True,type=Path)
@@ -29,7 +29,7 @@ def main():
  elf=a.webshot.read_bytes();assert elf[:4]==b'\x7fELF','webshot is not an ELF file'
  print(f'[webshot.gate] webshot is {len(elf)>>20} MiB',flush=True)
  a.out.mkdir(parents=True,exist_ok=True);disk=a.out/'nvme.img';shutil.copyfile(a.source_disk,disk)
- install(disk,[('webshot',elf)])
+ put=place(disk,'webshot',a.webshot)
  g=boot(a.iso,disk,a.out,'webshot',a.resolution);t=g['text'];q=g['q']
  def named(text):
   at=[x for row in re.findall(r'\[std\.abort\] callers=([0-9a-fx,]+)',text) for x in row.split(',') if x]
@@ -41,6 +41,7 @@ def main():
  keep=re.compile(r'\[std\.|\[libc\.|\[paging\.|EXCEPTION|\[app\.program|\[shell\.program|fault|FAULT|panic|\[crash|webshot|stack')
  try:
   g['wait'](r'\[app.private.retired\] target=41 ',0,180)
+  put(g)
   s=len(t());g['focus'](153);time.sleep(.5)
   for k in 'run webshot':q.key('spc' if k==' ' else k);time.sleep(.05)
   q.key('ret')
