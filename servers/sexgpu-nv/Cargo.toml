@@ -110,6 +110,10 @@ nvk-program-service = ["diagnostic-ga104-flush-page"]
 # RESET_CHANNEL 0xc36f0102 then FIFO_CLEAR_FAULTED_BIT 0x20801113, consume
 # the notice, and retry the same WaitPoint once. Not in any default build.
 lab-nvk-fault-reset = []
+# Two independent production NVK lanes (ProgramSlot 1 and 2). Lane 0 owns the
+# single Graphics non-stall MSI vector; lane 1 is unarmed. Off by default so
+# the historical single-lane service remains the default while this is proven.
+nvk-v3-multilane = []
 diagnostic-compute-gr-mesa-add-one = ["diagnostic-compute-gr-fresh-token"]
 diagnostic-compute-gr-vram-add-one = ["diagnostic-compute-gr-fresh-token"]
 nvk-submit-service = ["diagnostic-compute-gr-mesa-add-one"]
