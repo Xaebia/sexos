@@ -21,7 +21,7 @@ use sex_app::Window;
 use sex_episodes::segments::{from_chapters, Chapter, Segment};
 use sex_font::Font;
 use sex_media::audio_dsp::{AudioDspConfig, EqPreset};
-use sex_media::{Player, ScaleMode, Step, ViewportRect};
+use sex_media::{PlaybackTelemetry, Player, PresentAction, ScaleMode, Step, ViewportRect};
 use sex_pdx::app_key::Key;
 use source::MediaSource;
 
@@ -30,8 +30,7 @@ const SEEK_STEP_MS: i64 = 10_000;
 const SOUND_MENU_ROWS: usize = 6;
 /// Hold playback clock if stream bytes starve for >= 300 ms (matches Stream Tube).
 const REBUFFER_STALL_MS: u64 = 300;
-/// Maximum interval without presenting a frame during a catch-up skip burst (100 ms, matches Stream Tube).
-const MAX_SKIP_GAP_US: u64 = 100_000;
+const PERF_LOG_MS: u64 = 5_000;
 
 /// Visual layout mode of an active [`QupidPlayer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,7 +95,7 @@ pub struct QupidPlayer {
     ended: bool,
     stall_since: Option<u64>,
     rebuffering: bool,
-    last_present_us: u64,
+    last_perf_log_ms: u64,
 
     chapters: Vec<Chapter>,
     chapter_starts: Vec<u64>,
@@ -151,7 +150,7 @@ impl QupidPlayer {
             ended: false,
             stall_since: None,
             rebuffering: false,
-            last_present_us: 0,
+            last_perf_log_ms: now,
             chapters: Vec::new(),
             chapter_starts: Vec::new(),
             segments: Vec::new(),
@@ -206,6 +205,11 @@ impl QupidPlayer {
 
     /// Save resume position and cleanly release network + OS fullscreen state.
     pub fn shutdown(&mut self, window: &mut Window) {
+        if let Some(p) = self.player.as_ref() {
+            if p.telemetry().frames_presented > 0 {
+                p.emit_4k60_telemetry("qupid-player");
+            }
+        }
         if self.mode == DisplayMode::Fullscreen {
             window.set_fullscreen(false);
             self.mode = DisplayMode::Inline;
@@ -250,6 +254,11 @@ impl QupidPlayer {
             DisplayMode::PiP
         };
         self.set_mode(window, next)
+    }
+
+    /// Unified `[media.4k60]` telemetry snapshot for the active player.
+    pub fn telemetry(&self) -> Option<PlaybackTelemetry> {
+        self.player.as_ref().map(Player::telemetry)
     }
 
     /// Toggle play/pause and persist resume position on pause.
@@ -329,6 +338,8 @@ impl QupidPlayer {
                         .collect();
                     self.segments = from_chapters(&self.chapters, self.duration_ms);
                     self.chapter_starts = self.chapters.iter().map(|c| c.start_ms).collect();
+                    p.set_drop_late(true);
+                    p.set_panel_refresh_hz(window.panel_refresh_hz());
                     p.set_sound_effects(self.effects);
                     if self.muted {
                         p.set_muted(true);
@@ -337,6 +348,7 @@ impl QupidPlayer {
                         p.seek(self.start_ms);
                     }
                     self.status_msg = String::from("Playing");
+                    self.last_perf_log_ms = sex_pdx::get_ticks();
                     self.player = Some(p);
                     self.touch_hud();
                     return PlayerAction::Redraw;
@@ -374,6 +386,7 @@ impl QupidPlayer {
             let since = *self.stall_since.get_or_insert(now_ms);
             if now_ms.saturating_sub(since) >= REBUFFER_STALL_MS {
                 p.pause();
+                p.record_rebuffer();
                 self.rebuffering = true;
                 self.status_msg = String::from("Buffering...");
                 return PlayerAction::Redraw;
@@ -389,18 +402,18 @@ impl QupidPlayer {
                 if self.duration_ms == 0 {
                     self.duration_ms = p.duration_ms();
                 }
-                // Match Stream Tube & Qupid present gating: never overwrite a busy display
-                // surface (prevents tearing/smearing) and skip late catch-up draws within
-                // MAX_SKIP_GAP_US so decode/audio stays lock-step at 60 fps.
-                let now_us = sex_media::monotonic_us();
-                if !window.ready() {
-                    return PlayerAction::None;
+                // Shared sex-media / sex-scanout-pacing present gate (identical to Stream Tube
+                // and standalone Qupid).
+                match p.evaluate_present(window.ready()) {
+                    PresentAction::Present => {
+                        if now_ms.saturating_sub(self.last_perf_log_ms) >= PERF_LOG_MS {
+                            self.last_perf_log_ms = now_ms;
+                            p.emit_4k60_telemetry("qupid-player");
+                        }
+                        PlayerAction::Redraw
+                    }
+                    PresentAction::SkipLate | PresentAction::DropBusy => PlayerAction::None,
                 }
-                if p.behind() && now_us.saturating_sub(self.last_present_us) < MAX_SKIP_GAP_US {
-                    return PlayerAction::None;
-                }
-                self.last_present_us = now_us;
-                PlayerAction::Redraw
             }
             Step::Wait { .. } => {
                 self.position_ms = p.time_ms().max(0) as u64;
@@ -408,6 +421,7 @@ impl QupidPlayer {
             }
             Step::Paused => PlayerAction::None,
             Step::Ended => {
+                p.emit_4k60_telemetry("qupid-player");
                 self.ended = true;
                 self.paused = true;
                 self.touch_hud();

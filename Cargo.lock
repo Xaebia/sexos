@@ -11220,6 +11220,7 @@ dependencies = [
  "sex-episodes",
  "sex-libc",
  "sex-pdx",
+ "sex-scanout-pacing",
 ]
 
 [[package]]
@@ -11418,6 +11419,10 @@ dependencies = [
  "sex-pdx",
  "sex-satin",
 ]
+
+[[package]]
+name = "sex-scanout-pacing"
+version = "0.1.0"
 
 [[package]]
 name = "sex-scene-gpu"

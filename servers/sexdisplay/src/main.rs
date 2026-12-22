@@ -5265,6 +5265,7 @@ pub extern "C" fn _start() -> ! {
     // panel over with our own flipped buffers (slice L3). Any refusal keeps
     // the firmware framebuffer exactly as it was.
     let intel_present=intel::report();
+    if intel_present{intel::vdbox_report();}
     // Copy engine self-test (GPU acceleration stage G1): only the scanout
     // frames are touched, before the takeover fills them with the boot picture.
     if intel_present&&intel::GPU_ACCEL{let _=intel::gpu_selftest(geometry.width,geometry.height);}

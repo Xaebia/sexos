@@ -1169,6 +1169,16 @@ fn gpu_failed(b: &Blitter, bar: &mut Bar, mem: &mut RegionMem, step: &str) {
     for i in 0..12 { let e = b.csb(mem, i); if e != u64::MAX { sex_pdx::serial_record!("[display.intel.gpu.csb] index={} entry={:#018x}", i, e); } }
 }
 
+/// Media engine receipt on every Intel boot: reads the VDBox/VeBox fuse register
+/// under a short GT forcewake. Only a log line; software decode stays the default.
+pub fn vdbox_report() {
+    let Ok(id) = sex_pdx::device_identity(df::INTEL_SLOT) else { return };
+    let Ok(view) = sex_pdx::memory_region_full_view(df::INTEL_SLOT, m::QUERY_VIEW | m::READ | m::WRITE) else { return };
+    let mut bar = Bar { va: view.virtual_address, len: view.length };
+    let vdbox = sex_gpu_intel::vdbox::HwDecodeProbe::probe_with_forcewake(&mut bar, id.vendor, id.product, 200_000);
+    sex_pdx::serial_record!("[display.intel.vdbox] available={} probe={:?}", vdbox.is_available() as u8, vdbox);
+}
+
 /// Start the copy engine and prove it before anything is on screen: fill
 /// frame 0, copy it to frame 1, check pixels, and time both against the CPU.
 /// Only the two scanout frames are touched, before the takeover copies the

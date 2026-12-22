@@ -33,6 +33,7 @@ pub mod regs;
 pub mod takeover;
 pub mod timing;
 pub mod training;
+pub mod vdbox;
 pub mod watermarks;
 
 /// 32-bit register access to the display MMIO BAR (GTTMMADR, BAR 0).
