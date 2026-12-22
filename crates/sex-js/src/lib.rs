@@ -301,6 +301,8 @@ pub mod op {
     pub const FILE_BYTES: u32 = 103;
     /// Binary WebTransport stream/datagram payloads.
     pub const WEBTRANSPORT_BYTES: u32 = 104;
+    /// WebAuthn (`navigator.credentials.create` / `.get`): `(verb, rp_id, origin, challenge_b64, user_id_b64)`.
+    pub const WEBAUTHN: u32 = 105;
 }
 
 /// What scripts act on. A `None` result is JavaScript `null`.

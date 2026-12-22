@@ -30,7 +30,7 @@
   delete globalThis.__host;
   const OP = { LOG: 1, BY_ID: 2, QUERY: 3, INFO: 4, GET_ATTR: 5, SET_ATTR: 6, REMOVE_ATTR: 7, GET_TEXT: 8, SET_TEXT: 9,
     GET_HTML: 10, SET_HTML: 11, CREATE_ELEMENT: 12, CREATE_TEXT: 13, INSERT: 14, DETACH: 15, PARENT: 16, CHILDREN: 17,
-    ATTR_NAMES: 18, VIEWPORT: 19, NAVIGATE: 20, CLICKABLE: 21, RECT: 22, LOCATION: 23, CANVAS: 24, MEASURE: 25, HIT: 26, VALUE: 27, CARET: 28, MEDIA: 48, GL: 64, GL_QUERY: 65, FETCH: 66, FETCH_BODY: 67, FETCH_ABORT: 97, FETCH_HEAD: 68, COOKIE: 69, MEDIA_APPEND: 70, MSE_TRACE: 92, CANVAS_PIXELS: 93, CLASSIC_SCRIPT: 71, FRAME: 31, POST_MESSAGE: 32, STORAGE: 33, IDB: 34, CAPTURE: 40, RECORDER: 80, PICTURE: 81, RTC: 42, AUDIO: 41, AUDIO_DATA: 77, ADOPTED_STYLES: 35, MATCHES: 36, SVG_CONTEXT: 37, POSITION: 38, HISTORY: 43, FILE_PICK: 44, SERVICE_WORKER: 45, CREDENTIALS: 46, WEBTRANSPORT: 47, WS: 73, WS_TAKE: 74, UTF8_DECODE: 90, UTF8_ENCODE: 91, BASE64_DECODE: 95, GL_FRAME_START: 98, GL_FRAME_END: 99, BITMAP_DECODE: 100, DECOMPRESS: 101, TO_FIXED: 102, FILE_BYTES: 103, WEBTRANSPORT_BYTES: 104 };
+    ATTR_NAMES: 18, VIEWPORT: 19, NAVIGATE: 20, CLICKABLE: 21, RECT: 22, LOCATION: 23, CANVAS: 24, MEASURE: 25, HIT: 26, VALUE: 27, CARET: 28, MEDIA: 48, GL: 64, GL_QUERY: 65, FETCH: 66, FETCH_BODY: 67, FETCH_ABORT: 97, FETCH_HEAD: 68, COOKIE: 69, MEDIA_APPEND: 70, MSE_TRACE: 92, CANVAS_PIXELS: 93, CLASSIC_SCRIPT: 71, FRAME: 31, POST_MESSAGE: 32, STORAGE: 33, IDB: 34, CAPTURE: 40, RECORDER: 80, PICTURE: 81, RTC: 42, AUDIO: 41, AUDIO_DATA: 77, ADOPTED_STYLES: 35, MATCHES: 36, SVG_CONTEXT: 37, POSITION: 38, HISTORY: 43, FILE_PICK: 44, SERVICE_WORKER: 45, CREDENTIALS: 46, WEBTRANSPORT: 47, WS: 73, WS_TAKE: 74, UTF8_DECODE: 90, UTF8_ENCODE: 91, BASE64_DECODE: 95, GL_FRAME_START: 98, GL_FRAME_END: 99, BITMAP_DECODE: 100, DECOMPRESS: 101, TO_FIXED: 102, FILE_BYTES: 103, WEBTRANSPORT_BYTES: 104, WEBAUTHN: 105 };
   // ECMA-262 §21.1.3.3 Number.prototype.toFixed: musl snprintf in quickjs.wasm
   // rounds exact binary ties (e.g. 2.5) to even instead of half-away-from-zero.
   {
@@ -6721,17 +6721,34 @@
     return (verb, a, b, c) => H(OP.SERVICE_WORKER, verb, a == null ? '' : String(a), b == null ? '' : String(b), c == null ? '' : String(c));
   };
 
+  // navigator.credentials: publicKey goes to the security key over WEBAUTHN (Shell -> SexUSB,
+  // real clientDataHash) when the host wires that hook; everything else, and publicKey on a host
+  // without it, goes to the browser's CREDENTIALS service (passkeys, FedCM, autofill).
+  function webauthnAsk(verb, pk) {
+    const rpId = String((verb === 'create' ? pk.rp && pk.rp.id : pk.rpId) || location.hostname || '');
+    const chBytes = pk.challenge ? decodeView(pk.challenge) : new Uint8Array(0);
+    const chB64 = chBytes.length ? btoa(latin1(chBytes, chBytes.length)) : '';
+    let uidB64 = '';
+    if (verb === 'create') {
+      const uidBytes = (pk.user && pk.user.id) ? decodeView(pk.user.id) : new Uint8Array([1]);
+      uidB64 = uidBytes.length ? btoa(latin1(uidBytes, uidBytes.length)) : '';
+    }
+    return H(OP.WEBAUTHN, verb, rpId, String(location.origin || ''), chB64, uidB64);
+  }
+  function credentialsCall(verb, opts, failText) {
+    const pk = opts && opts.publicKey;
+    if (pk) {
+      const r = webauthnAsk(verb, pk);
+      if (r && r[0] === '!') return Promise.reject(domError(r.slice(1) || 'Authenticator unavailable', 'NotAllowedError'));
+      if (r) return Promise.resolve({ type: 'public-key', id: r, rawId: new Uint8Array(0).buffer, response: {} });
+    }
+    const r = H(OP.CREDENTIALS, verb, JSON.stringify(opts || {}));
+    if (!r || r.startsWith('!')) return Promise.reject(domError(r ? r.slice(1) : failText, 'NotAllowedError'));
+    try { return Promise.resolve(JSON.parse(r)); } catch (e) { return Promise.reject(e); }
+  }
   const credentials = {
-    create(opts) {
-      const r = H(OP.CREDENTIALS, 'create', JSON.stringify(opts || {}));
-      if (!r || r.startsWith('!')) return Promise.reject(domError(r ? r.slice(1) : 'WebAuthn create failed', 'NotAllowedError'));
-      try { return Promise.resolve(JSON.parse(r)); } catch (e) { return Promise.reject(e); }
-    },
-    get(opts) {
-      const r = H(OP.CREDENTIALS, 'get', JSON.stringify(opts || {}));
-      if (!r || r.startsWith('!')) return Promise.reject(domError(r ? r.slice(1) : 'Credentials get failed', 'NotAllowedError'));
-      try { return Promise.resolve(JSON.parse(r)); } catch (e) { return Promise.reject(e); }
-    },
+    create(opts) { return credentialsCall('create', opts, 'WebAuthn create failed'); },
+    get(opts) { return credentialsCall('get', opts, 'Credentials get failed'); },
   };
   // Observers: everything counts as on screen and at its laid-out size, once, soon after
   // it is observed (pages use them to start lazy loading and animations).

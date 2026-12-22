@@ -519,7 +519,7 @@ fn run_host(ring: &Shared, generation: u32, packet: &mut [u8], desk: &mut ui::De
                 Note::Disconnected { handle, reason } => {
                     log!("[cufflinks.disconnected] handle={:#06x} reason={:#04x}", handle, reason);
                     sound.gone(handle);
-                    mic.gone(ring, handle);
+                    mic.gone(ring, sound.shared(), handle);
                     remote_gone(ring, &mut hid, &mut buttons, handle);
                     quiet.retain(|q| q.0 != handle);
                     if let Some(at) = links.iter().position(|l| l.0 == handle) {
@@ -653,12 +653,12 @@ fn run_host(ring: &Shared, generation: u32, packet: &mut [u8], desk: &mut ui::De
                 }
                 Note::RemoteNoVolume { handle } => { log!("[cufflinks.remote.volume] handle={:#06x} absolute=0", handle); buttons.no_volume(handle); }
                 Note::RemoteClosed { handle } => { log!("[cufflinks.remote.closed] handle={:#06x}", handle); remote_gone(ring, &mut hid, &mut buttons, handle); }
-                Note::VoiceReady { handle, addr } => { log!("[cufflinks.voice] addr={} handle={:#06x} slc=1", addr, handle); if mic.ready(handle, now) { h.start_voice(handle); } }
+                Note::VoiceReady { handle, addr } => { log!("[cufflinks.voice] addr={} handle={:#06x} slc=1", addr, handle); if mic.ready(handle, now, sound.shared()) { h.start_voice(handle); } }
                 Note::VoiceOpen { handle, sco, air_mode } => {
                     log!("[cufflinks.voice.open] handle={:#06x} sco={:#06x} air_mode={}", handle, sco, air_mode);
-                    mic.open(ring, handle, sco, now);
+                    mic.open(ring, sound.shared(), handle, sco, now);
                 }
-                Note::VoiceClosed { handle } => { log!("[cufflinks.voice.closed] handle={:#06x}", handle); mic.closed(ring, handle); }
+                Note::VoiceClosed { handle } => { log!("[cufflinks.voice.closed] handle={:#06x}", handle); mic.closed(ring, sound.shared(), handle); }
                 Note::VoiceFailed { handle, code } => log!("[cufflinks.voice.failed] handle={:#06x} code={:#06x}", handle, code),
                 Note::VoiceButton { handle, button } => log!("[cufflinks.voice.button] handle={:#06x} button={:?}", handle, button),
                 Note::VoiceGain { handle, mic: is_mic, gain } => log!("[cufflinks.voice.gain] handle={:#06x} mic={} gain={}", handle, is_mic as u8, gain),
@@ -742,7 +742,7 @@ fn run_host(ring: &Shared, generation: u32, packet: &mut [u8], desk: &mut ui::De
         let applies = buttons.absolute && buttons.handle.is_some() && buttons.handle == sound.handle();
         if applies != headset_volume { headset_volume = applies; sound.headset_volume(applies); }
         if sound.pump(&mut h, now) { moved = true; }
-        if mic.pump(ring, &mut h, now) { moved = true; }
+        if mic.pump(ring, sound.shared(), &mut h, now) { moved = true; }
         if !moved {
             serve();
             let wait_ticks = if sound.is_streaming(&h) || mic.is_open() {
@@ -772,6 +772,9 @@ fn run_host(ring: &Shared, generation: u32, packet: &mut [u8], desk: &mut ui::De
         }
     }
     if let Some(handle) = sound.handle() { sound.gone(handle); }
+    if let Some(a) = sound.shared() {
+        a.capture().set_ready(false);
+    }
     ring.set_sco_wanted(0);
     sound.headset_volume(false);
     for device in 1..=8 { if hid.slots[device as usize - 1].is_some() { push_input(ring, HidInput::Gone { device }); } }

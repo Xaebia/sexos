@@ -394,6 +394,37 @@ pub fn parse_media(desc: &[u8]) -> Option<MediaLayout> {
     (out.n > 0).then_some(out)
 }
 
+/// True when a HID report descriptor declares a FIDO Alliance CTAPHID interface
+/// (Usage Page `0xF1D0`, Usage `0x01`).
+pub fn is_fido_ctaphid(desc: &[u8]) -> bool {
+    let mut page = 0u32;
+    let mut i = 0usize;
+    while i < desc.len() {
+        let prefix = desc[i];
+        if prefix == 0xFE {
+            let Some(&len) = desc.get(i + 1) else { break };
+            i += 3 + len as usize;
+            continue;
+        }
+        let len = match prefix & 3 { 3 => 4, n => n as usize };
+        if i + 1 + len > desc.len() { break; }
+        let raw = desc[i + 1..i + 1 + len].iter().rev().fold(0u32, |a, b| (a << 8) | *b as u32);
+        let (kind, tag) = ((prefix >> 2) & 3, prefix >> 4);
+        i += 1 + len;
+        match (kind, tag) {
+            (1, 0) => page = raw,
+            (2, 0) => {
+                let usage = if len == 4 { raw } else { (page << 16) | raw };
+                if usage == 0xF1D0_0001 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,5 +597,22 @@ mod tests {
         let l = parse_pointer(&d).unwrap();
         let p = l.decode(&[0, 0, 0, 0, 0, 0, 0, 0, 5, 6]).unwrap();
         assert_eq!((p.x, p.y), (5, 6));
+    }
+
+    #[test]
+    fn detects_fido2_ctaphid_descriptor() {
+        const FIDO_DESC: &[u8] = &[
+            0x06, 0xD0, 0xF1, // Usage Page (FIDO Alliance 0xF1D0)
+            0x09, 0x01,       // Usage (U2F / CTAPHID)
+            0xA1, 0x01,       // Collection (Application)
+            0x09, 0x20,       //   Usage (Input Report Data)
+            0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x40, 0x81, 0x02,
+            0x09, 0x21,       //   Usage (Output Report Data)
+            0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x40, 0x91, 0x02,
+            0xC0,             // End Collection
+        ];
+        assert!(is_fido_ctaphid(FIDO_DESC));
+        assert!(!is_fido_ctaphid(QEMU_MOUSE));
+        assert!(!is_fido_ctaphid(HEADSET));
     }
 }

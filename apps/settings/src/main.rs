@@ -457,6 +457,34 @@ fn run_install_action(window: &mut Window, gui: &mut GuiState, m: &mut Model, go
 }
 
 /// Bounded-timeout `sexnet` Wi-Fi status RPC (`sex_pdx::wifi_status`).
+fn refresh_monitors_live(gui: &mut GuiState) {
+    if let Some(s) = sex_pdx::display_monitors::query_monitors() {
+        gui.monitor_count = s.count;
+        gui.monitor_vw = s.virtual_w;
+        gui.monitor_vh = s.virtual_h;
+        sex_pdx::serial_record!("[settings.monitors] count={} virtual={}x{}", s.count, s.virtual_w, s.virtual_h);
+    }
+}
+
+fn refresh_hw_auth_live(gui: &mut GuiState) {
+    if let Some(fp) = sex_pdx::usb_auth::query_fingerprint() {
+        gui.fp_ready = fp.ready;
+        gui.fp_enrolled = fp.enrolled_count;
+        gui.fp_matched = fp.last_matched_id;
+    } else {
+        gui.fp_ready = false;
+        gui.fp_enrolled = 0;
+        gui.fp_matched = 0;
+    }
+    if let Some(fido) = sex_pdx::usb_auth::query_fido() {
+        gui.fido_present = fido.present;
+        gui.fido_wink = fido.supports_wink;
+    } else {
+        gui.fido_present = false;
+        gui.fido_wink = false;
+    }
+}
+
 fn wifi_rpc(action: u64, a: u64, b: u64) -> Option<u64> {
     use sex_pdx::wifi_status as ws;
     sex_pdx::pdx_call_checked(sex_pdx::SLOT_NET, ws::OP, action, a, b).ok()?;
@@ -1680,6 +1708,10 @@ pub extern "C" fn _start() -> ! {
                                         load_wifi_conf(&mut window, gui);
                                     }
                                     refresh_wifi_live(gui);
+                                } else if v == SidebarView::Display {
+                                    refresh_monitors_live(gui);
+                                } else if v == SidebarView::Privacy {
+                                    refresh_hw_auth_live(gui);
                                 }
                             }
                             UiAction::FocusSearch => {
@@ -2014,6 +2046,49 @@ pub extern "C" fn _start() -> ! {
                                 load_wifi_conf(&mut window, gui);
                                 refresh_wifi_live(gui);
                                 m.say("Wi-Fi status and /data/wifi.conf refreshed.");
+                            }
+                            UiAction::RefreshMonitors => {
+                                refresh_monitors_live(gui);
+                                m.say("Display topology refreshed.");
+                            }
+                            UiAction::ArrangeSecondary(kind) => {
+                                let arr = sex_pdx::display_monitors::Arrangement::from_u8(kind)
+                                    .unwrap_or(sex_pdx::display_monitors::Arrangement::RightOf);
+                                if sex_pdx::display_monitors::arrange_monitor(u32::MAX, arr, 0, 0, 0) {
+                                    gui.monitor_mirror = arr == sex_pdx::display_monitors::Arrangement::Mirror;
+                                    refresh_monitors_live(gui);
+                                    m.say("Monitor arrangement updated.");
+                                } else {
+                                    m.say("Connect an external display first to arrange it.");
+                                }
+                            }
+                            UiAction::RefreshHardwareAuth => {
+                                refresh_hw_auth_live(gui);
+                                m.say("Fingerprint and security key status refreshed.");
+                            }
+                            UiAction::EnrollFingerprint => {
+                                if sex_pdx::usb_auth::enroll_fingerprint(1) {
+                                    // Record biometric enrollment handle sealed inside Leeloo keychain (never plaintext on disk).
+                                    let _ = sex_app::keychain::add(
+                                        "biometric.fp.1",
+                                        sex_pdx::usb_auth::BIOMETRIC_KEYCHAIN_KIND,
+                                        "",
+                                        "settings,silk-shell",
+                                        "Enrolled USB fingerprint slot 1 (MOC preferred)",
+                                        "enrolled:slot=1",
+                                    );
+                                    refresh_hw_auth_live(gui);
+                                    m.say("Fingerprint enrollment started — touch the sensor 3 times.");
+                                } else {
+                                    m.say("No USB fingerprint sensor detected.");
+                                }
+                            }
+                            UiAction::WinkFidoKey => {
+                                if sex_pdx::usb_auth::fido_request(sex_pdx::usb_auth::FIDO_WINK, 0, 0).is_some() {
+                                    m.say("Sent wink signal to FIDO2 security key.");
+                                } else {
+                                    m.say("No FIDO2 security key with wink support attached.");
+                                }
                             }
                             UiAction::WifiConnectKnown(idx) => {
                                 if idx < gui.wifi.known_count {
