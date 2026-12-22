@@ -320,6 +320,17 @@ impl Exchange {
                     if !redirect::scheme_is_safe(&loc, &url) {
                         return Err(io_err(format!("refusing a redirect from {url} to {loc}")));
                     }
+                    // SexOS: never forward Authorization credentials across origins (scheme/host/port).
+                    if let (Ok(from), Ok(to)) = (parse(&url), parse(&loc)) {
+                        if from.tls != to.tls
+                            || from.port != to.port
+                            || !from.host.eq_ignore_ascii_case(&to.host)
+                        {
+                            self.headers.retain(|h| {
+                                !h.split_once(':').is_some_and(|(n, _)| n.trim().eq_ignore_ascii_case("authorization"))
+                            });
+                        }
+                    }
                     base = redirect::base_url(&loc, &base, url.clone()).map_err(|e| io_err(e.to_string()))?;
                     *self.redirected_base_url.lock().unwrap() = Some(base.clone());
                     url = loc;

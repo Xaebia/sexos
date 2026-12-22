@@ -207,3 +207,126 @@ fn openssh_client_runs_a_command_and_streams_stdin() {
     assert!(out.stdout == data, "cat returned {} of {} bytes", out.stdout.len(), data.len());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn agent_auth_collar_lock_strict_known_hosts_and_pty_resize_round_trip() {
+    use crate::known_hosts::{check_host_key, format_openssh_entry, HostKeyCheck, StrictHostKeyMode};
+    use crate::ssh_agent::{AgentMsg, CollarSignPrompt, KeyConstraint, SshAgent};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // 1. Unlocked SshAgent with ConfirmCollar approved authenticates end-to-end.
+    let seed = [0x51; 32];
+    let agent = Rc::new(RefCell::new(SshAgent::new()));
+    let pub_blob = agent
+        .borrow_mut()
+        .add_ed25519_seed(seed, "dev@x17", &[KeyConstraint::LifetimeSecs(3600), KeyConstraint::ConfirmCollar], 100)
+        .unwrap();
+    let approved = Rc::new(RefCell::new(0usize));
+    let agent_c = agent.clone();
+    let approved_c = approved.clone();
+    let mut s = Server::new(config(false), rng(101));
+    let mut c = Client::new(
+        "andreas",
+        vec![Auth::Agent {
+            public_blob: pub_blob.clone(),
+            sign: Box::new(move |data: &[u8]| {
+                agent_c.borrow_mut().sign_wire(&pub_blob, data, 150, &mut |_p: &CollarSignPrompt<'_>| {
+                    *approved_c.borrow_mut() += 1;
+                    true
+                })
+            }),
+        }],
+        Some(Run::Shell { term: "xterm-256color".into(), cols: 80, rows: 24 }),
+        rng(102),
+    );
+    let mut seen = Vec::new();
+    let mut resized = false;
+    for _ in 0..500 {
+        let to_s = c.output();
+        if !to_s.is_empty() { s.receive(&to_s).unwrap(); }
+        serve_events(&mut s, &mut seen);
+        let to_c = s.output();
+        if !to_c.is_empty() { c.receive(&to_c).unwrap(); }
+        while let Some(e) = c.event() {
+            match e {
+                Event::HostKey { algorithm, blob, .. } => {
+                    // Verify strict known_hosts matches server's real ssh-ed25519 host key.
+                    let known = format_openssh_entry("x17.local", 22, "ssh-ed25519", &config(false).host_key.public_blob());
+                    assert_eq!(check_host_key(&known, "x17.local", 22, &algorithm, &blob, StrictHostKeyMode::Strict), HostKeyCheck::Trusted);
+                    c.accept_host_key().unwrap();
+                }
+                Event::SessionOpen if !resized => {
+                    resized = true;
+                    c.resize(132, 50);
+                    c.resize(132, 50); // duplicate suppressed
+                    c.resize(0, 0);     // clamped to (1, 1)
+                }
+                _ => {}
+            }
+        }
+        if seen.iter().filter(|e| matches!(e, ServerEvent::WindowChange { .. })).count() >= 2 { break; }
+    }
+    assert_eq!(*approved.borrow(), 1);
+    assert!(seen.contains(&ServerEvent::Pty { channel: 0, term: "xterm-256color".into(), cols: 80, rows: 24 }));
+    assert_eq!(
+        seen.iter().filter_map(|e| match e { ServerEvent::WindowChange { cols, rows, .. } => Some((*cols, *rows)), _ => None }).collect::<Vec<_>>(),
+        vec![(132, 50), (1, 1)]
+    );
+
+    // 2. Locked agent refuses signing -> AuthFailed (fail-closed).
+    let locked_blob = agent.borrow_mut().list_identities(150)[0].key_blob.clone();
+    agent.borrow_mut().handle_message(AgentMsg::Lock { passphrase: b"pw".to_vec() }, 150, &mut crate::ssh_agent::DenyAllCollar);
+    let agent_l = agent.clone();
+    let lb = locked_blob.clone();
+    let mut s2 = Server::new(config(false), rng(103));
+    let mut c2 = Client::new(
+        "andreas",
+        vec![Auth::Agent {
+            public_blob: lb.clone(),
+            sign: Box::new(move |data: &[u8]| agent_l.borrow_mut().sign_wire(&lb, data, 150, &mut crate::ssh_agent::AllowAllCollar)),
+        }],
+        Some(Run::Exec("id".into())),
+        rng(104),
+    );
+    let (_, _, seen2, res2) = pump(&mut c2, &mut s2, b"");
+    assert_eq!(res2, Err(Error::AuthFailed));
+    assert!(!seen2.iter().any(|e| matches!(e, ServerEvent::Authenticated { .. })));
+
+    // 3. Expired key fails closed even when agent is unlocked.
+    let agent_e = Rc::new(RefCell::new(SshAgent::new()));
+    let exp_blob = agent_e.borrow_mut().add_ed25519_seed(seed, "exp", &[KeyConstraint::LifetimeSecs(10)], 100).unwrap();
+    let eb = exp_blob.clone();
+    let mut s3 = Server::new(config(false), rng(105));
+    let mut c3 = Client::new(
+        "andreas",
+        vec![Auth::Agent {
+            public_blob: eb.clone(),
+            sign: Box::new(move |data: &[u8]| agent_e.borrow_mut().sign_wire(&eb, data, 200, &mut crate::ssh_agent::AllowAllCollar)),
+        }],
+        Some(Run::Exec("id".into())),
+        rng(106),
+    );
+    let (_, _, _, res3) = pump(&mut c3, &mut s3, b"");
+    assert_eq!(res3, Err(Error::AuthFailed));
+
+    // 4. Mismatched host key in known_hosts triggers reject_host_key() fail-closed.
+    let wrong_known = format_openssh_entry("x17.local", 22, "ssh-ed25519", &Ed25519::from_seed([0x99; 32]).public_blob());
+    let mut s4 = Server::new(config(false), rng(107));
+    let mut c4 = Client::new("andreas", vec![Auth::Ed25519(user_key())], Some(Run::Exec("id".into())), rng(108));
+    let mut rejected = None;
+    for _ in 0..50 {
+        let to_s = c4.output();
+        if !to_s.is_empty() { s4.receive(&to_s).unwrap(); }
+        let to_c = s4.output();
+        if !to_c.is_empty() { c4.receive(&to_c).unwrap(); }
+        if let Some(Event::HostKey { algorithm, blob, .. }) = c4.event() {
+            let chk = check_host_key(&wrong_known, "x17.local", 22, &algorithm, &blob, StrictHostKeyMode::AcceptNew);
+            assert!(matches!(chk, HostKeyCheck::Mismatch { .. }));
+            rejected = Some(c4.reject_host_key());
+            break;
+        }
+    }
+    assert_eq!(rejected, Some(Error::HostKeyRejected));
+    assert!(c4.closed());
+}
