@@ -26,3 +26,17 @@ get_filename_component(SEXOS_REPO ${CMAKE_CURRENT_SOURCE_DIR}/../../.. ABSOLUTE)
 set_source_files_properties(webshot_font.c PROPERTIES COMPILE_DEFINITIONS "WEBSHOT_FONT=\"${SEXOS_REPO}/assets/fonts/geist/Geist-Regular.ttf\""
     OBJECT_DEPENDS ${SEXOS_REPO}/assets/fonts/geist/Geist-Regular.ttf)
 target_link_libraries(webshot PRIVATE sexosweb)
+
+# Everything above as ONE archive, for a host that is not linked by CMake (Prism is a Rust
+# program: apps/prism/build.rs). WebKit keeps parts of WebCore and JavaScriptCore as loose
+# object sets that only a CMake link would pick up; this names them all.
+set(SEXOS_ENGINE_OBJECTS)
+foreach (part sexosweb WebCore WebCoreDOMAndRendering WebCoreInspector WebCoreJSBindings WebCoreStyle
+              JavaScriptCore JavaScriptCoreJIT LowLevelInterpreterLib PAL WTF bmalloc)
+    if (TARGET ${part})
+        list(APPEND SEXOS_ENGINE_OBJECTS $<TARGET_OBJECTS:${part}>)
+    endif ()
+endforeach ()
+add_library(sexosengine STATIC ${SEXOS_ENGINE_OBJECTS})
+set_target_properties(sexosengine PROPERTIES LINKER_LANGUAGE CXX)
+add_dependencies(webshot sexosengine)

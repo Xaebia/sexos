@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Prism: Kaleidoscope's WebKit view. The window, the keys and pointer, the fonts and
+//! (next) the network are Rust on SexOS's own stack; the page engine is WebKit's C++
+//! (ports/webkit), reached through its small C face.
+//!
+//!   run prism [ADDRESS]
+//!
+//! With no address it shows its own start page; `about:check` is a page that answers
+//! typed keys in its title. What it tells the system log:
+//!
+//!   [prism.ready] target=T task=K fonts=N size=WxH
+//!   [prism.title] TITLE                           (the first 50 titles pages set)
+//!   [prism.loaded] title="..." url=...            (each time a page finished loading)
+//!   [prism.frame] n=N ink=PIXELS ms=MS            (the first frames, and then every 300th)
+//!   [prism.failed] code=C url=... message=...
+use sex_libc as _;
+use sex_std as _;
+
+mod keys;
+
+#[cfg(webkit)]
+mod engine;
+#[cfg(webkit)]
+mod view;
+
+#[cfg(webkit)]
+fn main() {
+    view::run(std::env::args().nth(1));
+    std::process::exit(0);
+}
+
+#[cfg(not(webkit))]
+fn main() {
+    println!("Prism was built without its WebKit engine.\nBuild the engine with ports/webkit/build_webcore.sh, then build Prism with SEXOS_WEBKIT_BUILD set (scripts/build_prism.sh does both).");
+}

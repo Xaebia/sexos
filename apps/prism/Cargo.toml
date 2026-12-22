@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Prism: Kaleidoscope's WebKit view. A Rust host (window, input, fonts, network) around
+# the C++ engine built by ports/webkit. Its own workspace: it only links when that engine
+# has been built (SEXOS_WEBKIT_BUILD), which the image build does not do yet, so it stays
+# out of the root workspace and the image until it replaces Kaleidoscope's page engine.
+[package]
+name = "prism"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "prism"
+path = "src/main.rs"
+
+[dependencies]
+sex-std = { path = "../../crates/sex-std" }
+sex-libc = { path = "../../crates/sex-libc" }
+sex-app = { path = "../../crates/sex-app", default-features = false }
+sex-pdx = { path = "../../crates/sex-pdx" }
+sex-font = { path = "../../crates/sex-font" }
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+
+[workspace]

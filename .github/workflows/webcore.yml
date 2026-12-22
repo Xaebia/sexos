@@ -11,6 +11,10 @@ on:
     - 'ports/jsc/sexos.py'
     - 'scripts/sysroot_packages/**'
     - 'scripts/webshot_gate.py'
+    - 'scripts/prism_gate.py'
+    - 'scripts/build_prism.sh'
+    - 'scripts/ci/publish_programs.sh'
+    - 'apps/prism/**'
     - '.github/workflows/webcore.yml'
   workflow_dispatch:
 
@@ -57,6 +61,10 @@ jobs:
       run: |
         set -o pipefail
         WEBCORE_KEEP_GOING=1 bash ports/webkit/build_webcore.sh "$RUNNER_TEMP/webkit" 2>&1 | tee "$RUNNER_TEMP/webcore-build.log" | tail -n 400
+    - name: Build Prism (the Rust window around the engine)
+      run: |
+        SEXOS_WEBKIT_BUILD="$RUNNER_TEMP/webkit/build" bash scripts/build_prism.sh
+        cp apps/prism/target/x86_64-sex-std/release/prism "$RUNNER_TEMP/webkit/build/bin/prism"
     - name: Distinct errors
       if: always()
       run: |
@@ -78,16 +86,20 @@ jobs:
           ${{ runner.temp }}/webcore-errors.txt
           ${{ runner.temp }}/webcore-error-kinds.txt
           ${{ runner.temp }}/webkit/build/bin/webshot
+          ${{ runner.temp }}/webkit/build/bin/prism
         if-no-files-found: ignore
 
   run:
     # webshot (parse, script, layout, paint with WebCore) on SexOS under QEMU. It is one
     # static program, so the image is found the way the jsc run finds it.
-    name: webshot runs on SexOS (QEMU)
+    name: webshot and Prism run on SexOS (QEMU)
     runs-on: ubuntu-26.04
     needs: webcore
     if: ${{ !cancelled() }}
     timeout-minutes: 150
+    permissions:
+      contents: write   # the programs that ran are kept on a vendor/ branch (see the last step)
+      actions: read
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -112,7 +124,7 @@ jobs:
         got() { [ -f "$RUNNER_TEMP/sexos-image/image.tar.zst" ]; }
         same=()
         for c in $(git rev-list --first-parent -n 30 HEAD); do
-          if [ -n "$(git diff --name-only "$c" HEAD -- . ':!ports/jsc' ':!scripts/jsc_gate.py' ':!scripts/webshot_gate.py' ':!.github/workflows/jsc.yml' ':!docs' ':!crates/sex-libc' ':!crates/sex-std' ':!apps/cxxhello' ':!ports/webkit' ':!.github/workflows/webcore.yml')" ]; then break; fi
+          if [ -n "$(git diff --name-only "$c" HEAD -- . ':!ports/jsc' ':!scripts/jsc_gate.py' ':!scripts/webshot_gate.py' ':!.github/workflows/jsc.yml' ':!docs' ':!crates/sex-libc' ':!crates/sex-std' ':!apps/cxxhello' ':!ports/webkit' ':!.github/workflows/webcore.yml' ':!apps/prism' ':!scripts/prism_gate.py' ':!scripts/build_prism.sh' ':!scripts/ci/publish_programs.sh')" ]; then break; fi
           same+=("$c")
         done
         echo "[webshot.run] commits with this system: ${same[*]}"
@@ -144,9 +156,21 @@ jobs:
         truncate -s 1G "$RUNNER_TEMP/blank-webshot.img"
         python3 scripts/webshot_gate.py --iso sexos-v1.0.0.iso --webshot "$(find "$RUNNER_TEMP/webcore-build" -name webshot -type f | head -1)" \
           --source-disk "$RUNNER_TEMP/blank-webshot.img" --out "$RUNNER_TEMP/webshot-run"
+    - name: Prism shows a page and takes keys
+      if: ${{ !cancelled() }}
+      run: |
+        truncate -s 1G "$RUNNER_TEMP/blank-prism.img"
+        python3 scripts/prism_gate.py --iso sexos-v1.0.0.iso --prism "$(find "$RUNNER_TEMP/webcore-build" -name prism -type f | head -1)" \
+          --source-disk "$RUNNER_TEMP/blank-prism.img" --out "$RUNNER_TEMP/prism-run"
+    - name: Keep the programs that ran on vendor/webkit-programs-<commit>
+      # The x17 is fed from git: it cannot fetch CI artifacts.
+      run: bash scripts/ci/publish_programs.sh webkit "$(find "$RUNNER_TEMP/webcore-build" -name webshot -type f | head -1)" "$(find "$RUNNER_TEMP/webcore-build" -name prism -type f | head -1)"
     - uses: actions/upload-artifact@v4
       if: always()
       with:
         name: webshot-run
-        path: ${{ runner.temp }}/webshot-run/*.log
+        path: |
+          ${{ runner.temp }}/webshot-run/*.log
+          ${{ runner.temp }}/prism-run/*.log
+          ${{ runner.temp }}/prism-run/*.png
         if-no-files-found: ignore

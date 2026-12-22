@@ -14,7 +14,8 @@ new WebKit port named `SexOS`, and gives it the pieces of a platform it asks for
 - Drawing is cairo's image surface into memory the host lends. Text is FreeType, HarfBuzz
   and Fontconfig. WebKit gets no compositor of its own and no OpenGL.
 - The window, input, network, storage, hashing and media come from the host, through a
-  small C interface (`ports/webkit/host`, to be written with the Kaleidoscope side).
+  small C interface (`ports/webkit/host/sexos_web.h`; network and cookies through
+  `platform/network/SexOSNetwork.h`, clipboard and screen through `platform/SexOSPlatform.h`).
   No curl. OpenSSL's libcrypto only for Web Crypto and hashes; TLS is the host's.
 - Run loop, threads and files are WTF's generic and POSIX ones on sex-libc.
 
@@ -25,6 +26,20 @@ new WebKit port named `SexOS`, and gives it the pieces of a platform it asks for
 - `platform/` the port's own sources, copied to `Source/WebCore/platform/sexos`.
 - `sexos_port.py` also makes the few edits to WebKit's own files (the port's name,
   `PLATFORM(SEXOS)`, no OpenGL link). `ports/jsc/sexos.py` runs first: its edits are shared.
+
+- `host/` the embedder: `libsexosweb` (page, frame loader, chrome and editor clients,
+  fonts from memory, the C interface), `webshot` (a page parsed, scripted, laid out,
+  painted, clicked and typed into with no window: `scripts/webshot_gate.py`), and
+  `libsexosengine.a`, the whole engine as one archive for a host CMake does not link.
+
+## Prism
+
+`apps/prism` is the Rust host: a SexOS window (sex-std), keys and pointer turned into
+what the web calls them, the desktop's fonts handed over from memory, WebKit's pixels
+shown through the window. `scripts/build_prism.sh` builds it against the engine;
+`scripts/prism_gate.py` runs `run prism about:check` under QEMU. It is its own workspace
+and not in the image yet. Prism is a working name for the piece that becomes
+Kaleidoscope's page engine; it has no network host yet, so only built-in pages load.
 
 ## Libraries from the sysroot
 
