@@ -45,6 +45,8 @@ rustc --edition=2021 --test "$ROOT_DIR/tests/sexdrive_ioq.rs" -o "$TEST_DIR/ioq-
 "$TEST_DIR/ioq-tests"
 rustc --edition=2021 --test "$ROOT_DIR/tests/sexdrive_readahead.rs" -o "$TEST_DIR/readahead-tests"
 "$TEST_DIR/readahead-tests"
+rustc --edition=2021 --test "$ROOT_DIR/tests/sexdrive_early_boot_guard.rs" -o "$TEST_DIR/early-boot-guard-tests"
+"$TEST_DIR/early-boot-guard-tests"
 "$TEST_DIR/ready-tests"
 "$TEST_DIR/completion-tests"
 echo '[gate.sexdrive_dma_host.result] PASS scope=production_lifetime_peer_check_not_device_DMA_containment'

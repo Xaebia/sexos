@@ -1430,6 +1430,18 @@ fn build_reviewed_workspace_patches() -> (TomlValue, TomlValue) {
         ("socket2", "vendor/socket2-0.6.5"),
         ("tokio", "vendor/tokio-1.54.1"),
         // Rust command-line ports (lane L20): no TLS.
+        ("uu_rm", "vendor/uu_rm-0.13.0"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("uu_tail", "vendor/uu_tail-0.13.0"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("uu_cat", "vendor/uu_cat-0.13.0"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("uu_mv", "vendor/uu_mv-0.13.0"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("uu_cp", "vendor/uu_cp-0.13.0"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("uucore", "vendor/uucore-0.13.0"),
+        // Rust command-line ports (lane L20): no TLS.
         ("tempfile", "vendor/tempfile-3.27.0"),
         // Rust command-line ports (lane L20): no TLS.
         ("memmap2", "vendor/memmap2-0.9.12"),

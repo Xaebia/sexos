@@ -34,7 +34,12 @@ cancel() {
 }
 first=1
 while :; do
-  refs="$(git ls-remote origin 'refs/heads/gh-readonly-queue/*')"
+  # A network blip (GitHub 503s, 2026-12-18 ~19:55-21:30Z) must not fail the wait: exit
+  # 128 from ls-remote killed 1542's waiter after an hour. Try again next poll.
+  if ! refs="$(git ls-remote origin 'refs/heads/gh-readonly-queue/*')"; then
+    echo "[merge-group] git ls-remote failed; trying again in ${POLL}s"
+    sleep "$POLL"; continue
+  fi
   mysha="$(awk -v r="$me" '$2 == r {print $1}' <<<"$refs")"
   [ -n "$mysha" ] || cancel "group $REF no longer exists"
   git fetch -q --depth=60 origin "$mysha" 2>/dev/null || true

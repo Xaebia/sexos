@@ -1,3 +1,29 @@
+diff --git a/include/vulkan/vk_icd.h b/include/vulkan/vk_icd.h
+index 59204a3..c828a58 100644
+--- a/include/vulkan/vk_icd.h
++++ b/include/vulkan/vk_icd.h
+@@ -118,6 +118,7 @@ typedef enum {
+     VK_ICD_WSI_PLATFORM_GGP,
+     VK_ICD_WSI_PLATFORM_SCREEN,
+     VK_ICD_WSI_PLATFORM_FUCHSIA,
++    VK_ICD_WSI_PLATFORM_SEXOS,
+ } VkIcdWsiPlatform;
+ 
+ typedef struct {
+@@ -242,3 +243,13 @@ typedef struct {
+   VkIcdSurfaceBase base;
+ } VkIcdSurfaceImagePipe;
+ #endif // VK_USE_PLATFORM_FUCHSIA
++
++#ifdef __sexos__
++typedef struct {
++    VkIcdSurfaceBase base;
++    uint32_t surfaceId;
++    uint64_t displayChannel;
++    void (*close_fn)(void *);
++    void *close_arg;
++} VkIcdSurfaceSexos;
++#endif // __sexos__
 diff --git a/src/nouveau/meson.build b/src/nouveau/meson.build
 index 5fd2839..83cc8a5 100644
 --- a/src/nouveau/meson.build
@@ -12,11 +38,542 @@ index 5fd2839..83cc8a5 100644
  endif
  if with_nouveau_vk
    subdir('compiler')
+diff --git a/src/nouveau/vulkan/bvh/copy.comp b/src/nouveau/vulkan/bvh/copy.comp
+new file mode 100644
+index 0000000..9c6bf01
+--- /dev/null
++++ b/src/nouveau/vulkan/bvh/copy.comp
+@@ -0,0 +1,91 @@
++/*
++ * Copyright © 2022 Konstantin Seurer
++ * Copyright © 2026 SexOS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Copy, serialize and deserialize an NVK acceleration structure.
++ *
++ * Serialized layout: vk_accel_struct_serialization_header, then one BLAS
++ * address per TLAS instance leaf (instance i = leaf i), then the AS bytes.
++ * Instance leaves keep their BLAS address in their first 8 bytes, so the
++ * invocation that copies that word also reads or patches the handle list.
++ */
++
++#version 460
++
++#extension GL_GOOGLE_include_directive : require
++
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_scalar_block_layout : require
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_buffer_reference2 : require
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++#include "nvk_build_interface.h"
++
++layout(push_constant) uniform CONSTS {
++   nvk_copy_args args;
++};
++
++void
++main(void)
++{
++   uint32_t global_id = gl_GlobalInvocationID.x;
++   uint32_t lanes = gl_NumWorkGroups.x * NVK_COPY_LOCAL_SIZE;
++   uint64_t increment = uint64_t(lanes) * 8;
++
++   uint64_t copy_src_addr = args.src_addr;
++   uint64_t copy_dst_addr = args.dst_addr;
++   uint64_t handles = 0;
++
++   if (args.mode == NVK_COPY_MODE_DESERIALIZE) {
++      uint64_t count =
++         DEREF(REF(vk_accel_struct_serialization_header)(args.src_addr)).instance_count;
++      handles = args.src_addr + SIZEOF(vk_accel_struct_serialization_header);
++      copy_src_addr = handles + count * 8;
++   }
++
++   nvk_bvh_header header = DEREF(REF(nvk_bvh_header)(copy_src_addr));
++
++   if (args.mode == NVK_COPY_MODE_SERIALIZE) {
++      handles = args.dst_addr + SIZEOF(vk_accel_struct_serialization_header);
++      copy_dst_addr = handles + uint64_t(header.instance_count) * 8;
++
++      if (global_id == 0) {
++         REF(vk_accel_struct_serialization_header) ser =
++            REF(vk_accel_struct_serialization_header)(args.dst_addr);
++         DEREF(ser).serialization_size = header.serialization_size;
++         DEREF(ser).deserialization_size = header.compacted_size;
++         DEREF(ser).instance_count = header.instance_count;
++         for (uint32_t i = 0; i < VK_UUID_SIZE; i++)
++            DEREF(ser).driver_uuid[i] = args.driver_uuid[i];
++         for (uint32_t i = 0; i < VK_UUID_SIZE; i++)
++            DEREF(ser).accel_struct_compat[i] = args.accel_struct_compat[i];
++      }
++   }
++
++   uint64_t leaf_start = header.leaf_offset;
++   uint64_t leaf_end = leaf_start + uint64_t(header.instance_count) * header.leaf_size;
++
++   for (uint64_t offset = uint64_t(global_id) * 8; offset < header.compacted_size; offset += increment) {
++      uint64_t word = DEREF(REF(uint64_t)(copy_src_addr + offset));
++
++      if (args.mode != NVK_COPY_MODE_COPY && header.instance_count > 0 &&
++          offset >= leaf_start && offset < leaf_end &&
++          (offset - leaf_start) % header.leaf_size == 0) {
++         uint64_t index = (offset - leaf_start) / header.leaf_size;
++         REF(uint64_t) handle = INDEX(uint64_t, handles, index);
++         if (args.mode == NVK_COPY_MODE_SERIALIZE)
++            DEREF(handle) = word;
++         else
++            word = DEREF(handle);
++      }
++
++      DEREF(REF(uint64_t)(copy_dst_addr + offset)) = word;
++   }
++}
+diff --git a/src/nouveau/vulkan/bvh/encode.comp b/src/nouveau/vulkan/bvh/encode.comp
+new file mode 100644
+index 0000000..bcc785e
+--- /dev/null
++++ b/src/nouveau/vulkan/bvh/encode.comp
+@@ -0,0 +1,176 @@
++/*
++ * Copyright © 2022 Konstantin Seurer
++ * Copyright © 2026 SexOS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * IR BVH -> NVK binary BVH (nvk_bvh.h). One invocation per IR internal node.
++ * Box slot k = IR internal node (count - 1 - k), so the root lands at
++ * NVK_BVH_ROOT_NODE_OFFSET and no invocation waits for another. Each leaf has
++ * exactly one parent, which encodes it.
++ */
++
++#version 460
++
++#extension GL_GOOGLE_include_directive : require
++
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_scalar_block_layout : require
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_buffer_reference2 : require
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++#include "nvk_build_interface.h"
++
++layout(push_constant) uniform CONSTS {
++   nvk_encode_args args;
++};
++
++uint32_t
++encode_sbt_offset_and_flags(uint32_t src)
++{
++   uint32_t flags = src >> 24;
++   uint32_t ret = src & 0xffffffu;
++   if ((flags & VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR) != 0)
++      ret |= NVK_INSTANCE_FORCE_OPAQUE;
++   if ((flags & VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR) == 0)
++      ret |= NVK_INSTANCE_NO_FORCE_NOT_OPAQUE;
++   if ((flags & VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR) != 0)
++      ret |= NVK_INSTANCE_TRIANGLE_FACING_CULL_DISABLE;
++   if ((flags & VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR) != 0)
++      ret |= NVK_INSTANCE_TRIANGLE_FLIP_FACING;
++   return ret;
++}
++
++uint32_t
++ir_leaf_size()
++{
++   switch (args.geometry_type) {
++   case VK_GEOMETRY_TYPE_TRIANGLES_KHR:
++      return SIZEOF(vk_ir_triangle_node);
++   case VK_GEOMETRY_TYPE_AABBS_KHR:
++      return SIZEOF(vk_ir_aabb_node);
++   default:
++      return SIZEOF(vk_ir_instance_node);
++   }
++}
++
++/* Writes the leaf at IR byte offset src_offset and returns its NVK node id. */
++uint32_t
++encode_leaf(uint32_t type, uint32_t src_offset)
++{
++   uint32_t index = src_offset / ir_leaf_size();
++   uint32_t dst_offset = args.leaf_offset + index * args.leaf_size;
++   VOID_REF dst = OFFSET(args.output_as, dst_offset);
++
++   if (type == vk_ir_node_triangle) {
++      vk_ir_triangle_node src =
++         DEREF(REF(vk_ir_triangle_node)(OFFSET(args.intermediate_bvh, src_offset)));
++      REF(nvk_bvh_triangle_node) node = REF(nvk_bvh_triangle_node)(dst);
++      DEREF(node).coords = src.coords;
++      DEREF(node).padding = 0;
++      DEREF(node).primitive_id = src.triangle_id;
++      DEREF(node).geometry_id_and_flags = src.geometry_id_and_flags;
++      return dst_offset | nvk_bvh_node_triangle;
++   } else if (type == vk_ir_node_aabb) {
++      vk_ir_aabb_node src =
++         DEREF(REF(vk_ir_aabb_node)(OFFSET(args.intermediate_bvh, src_offset)));
++      REF(nvk_bvh_aabb_node) node = REF(nvk_bvh_aabb_node)(dst);
++      DEREF(node).bounds = src.base.aabb;
++      DEREF(node).primitive_id = src.primitive_id;
++      DEREF(node).geometry_id_and_flags = src.geometry_id_and_flags;
++      return dst_offset | nvk_bvh_node_aabb;
++   } else {
++      vk_ir_instance_node src =
++         DEREF(REF(vk_ir_instance_node)(OFFSET(args.intermediate_bvh, src_offset)));
++      REF(nvk_bvh_instance_node) node = REF(nvk_bvh_instance_node)(dst);
++
++      /* GLSL sees the rows of VkTransformMatrixKHR as columns: transform = M^T. */
++      mat4 transform = mat4(src.otw_matrix);
++      mat4 inv_transform = transpose(inverse(transpose(transform)));
++
++      DEREF(node).bvh_ptr = src.base_ptr;
++      DEREF(node).custom_instance_and_mask = src.custom_instance_and_mask;
++      DEREF(node).sbt_offset_and_flags = encode_sbt_offset_and_flags(src.sbt_offset_and_flags);
++      DEREF(node).wto_matrix = mat3x4(inv_transform);
++      DEREF(node).padding = 0;
++      DEREF(node).instance_id = src.instance_id;
++      DEREF(node).otw_matrix = src.otw_matrix;
++      return dst_offset | nvk_bvh_node_instance;
++   }
++}
++
++void
++write_box(uint32_t slot, vk_aabb bounds[2], uint32_t children[2])
++{
++   REF(nvk_bvh_box_node) node = REF(nvk_bvh_box_node)(
++      OFFSET(args.output_as, NVK_BVH_ROOT_NODE_OFFSET + slot * NVK_BVH_BOX_NODE_SIZE));
++   DEREF(node).bounds = bounds;
++   DEREF(node).children = children;
++}
++
++void
++main()
++{
++   uint32_t internal_count = DEREF(args.header).ir_internal_node_count;
++   uint32_t id = gl_GlobalInvocationID.x;
++
++   vk_aabb empty;
++   empty.min = vec3(uintBitsToFloat(0x7fc00000u));
++   empty.max = vec3(uintBitsToFloat(0x7fc00000u));
++
++   if (internal_count == 0) {
++      /* No active primitive: an empty root, inactive bounds everywhere. */
++      if (id == 0) {
++         vk_aabb bounds[2] = vk_aabb[2](empty, empty);
++         uint32_t children[2] = uint32_t[2](NVK_BVH_INVALID_NODE, NVK_BVH_INVALID_NODE);
++         write_box(0, bounds, children);
++         REF(nvk_bvh_header) header = REF(nvk_bvh_header)(args.output_as);
++         DEREF(header).bounds = empty;
++      }
++      return;
++   }
++
++   if (id >= internal_count)
++      return;
++
++   uint32_t ir_index = internal_count - 1 - id;
++   uint32_t leaves_size = args.leaf_node_count * ir_leaf_size();
++   REF(vk_ir_box_node) src_node =
++      REF(vk_ir_box_node)(OFFSET(args.intermediate_bvh, leaves_size + ir_index * SIZEOF(vk_ir_box_node)));
++   vk_ir_box_node src = DEREF(src_node);
++
++   vk_aabb bounds[2];
++   uint32_t children[2];
++   for (uint32_t i = 0; i < 2; ++i) {
++      uint32_t child = src.children[i];
++      if (child == VK_BVH_INVALID_NODE) {
++         bounds[i] = empty;
++         children[i] = NVK_BVH_INVALID_NODE;
++         continue;
++      }
++
++      uint32_t type = ir_id_to_type(child);
++      uint32_t offset = ir_id_to_offset(child);
++      bounds[i] = DEREF(REF(vk_ir_node)(OFFSET(args.intermediate_bvh, offset))).aabb;
++
++      if (type == vk_ir_node_internal) {
++         uint32_t child_ir_index = (offset - leaves_size) / SIZEOF(vk_ir_box_node);
++         uint32_t slot = internal_count - 1 - child_ir_index;
++         children[i] = (NVK_BVH_ROOT_NODE_OFFSET + slot * NVK_BVH_BOX_NODE_SIZE) | nvk_bvh_node_internal;
++      } else {
++         children[i] = encode_leaf(type, offset);
++      }
++   }
++
++   write_box(id, bounds, children);
++
++   if (id == 0) {
++      REF(nvk_bvh_header) header = REF(nvk_bvh_header)(args.output_as);
++      DEREF(header).bounds = src.base.aabb;
++   }
++}
+diff --git a/src/nouveau/vulkan/bvh/meson.build b/src/nouveau/vulkan/bvh/meson.build
+new file mode 100644
+index 0000000..98a6598
+--- /dev/null
++++ b/src/nouveau/vulkan/bvh/meson.build
+@@ -0,0 +1,39 @@
++# Copyright © 2022 Konstantin Seurer
++# Copyright © 2026 SexOS contributors
++# SPDX-License-Identifier: MIT
++
++# source file, output name, defines
++nvk_bvh_shaders = [
++  ['encode.comp', 'encode', []],
++  ['copy.comp', 'copy', []],
++]
++
++nvk_bvh_include_dir = dir_source_root + '/src/nouveau/vulkan/bvh'
++
++nvk_bvh_includes = files(
++  'nvk_build_helpers.h',
++  'nvk_build_interface.h',
++  'nvk_bvh.h',
++)
++
++nvk_bvh_spv = []
++foreach s : nvk_bvh_shaders
++  command = [
++    prog_glslang, '-V', '-I' + nvk_bvh_include_dir, '-I' + vk_bvh_include_dir,
++    '--target-env', 'spirv1.5', '-x', '-o', '@OUTPUT@', '@INPUT@',
++    glslang_depfile, glslang_quiet,
++  ]
++  foreach define : s[2]
++    command += '-D' + define
++  endforeach
++
++  _bvh_name = '@0@.spv.h'.format(s[1])
++  nvk_bvh_spv += custom_target(
++    _bvh_name,
++    input : s[0],
++    output : _bvh_name,
++    command : command,
++    depfile : f'@_bvh_name@.d',
++    depend_files: [nvk_bvh_includes, vk_bvh_includes],
++  )
++endforeach
+diff --git a/src/nouveau/vulkan/bvh/nvk_build_helpers.h b/src/nouveau/vulkan/bvh/nvk_build_helpers.h
+new file mode 100644
+index 0000000..1b2d05e
+--- /dev/null
++++ b/src/nouveau/vulkan/bvh/nvk_build_helpers.h
+@@ -0,0 +1,18 @@
++/*
++ * Copyright © 2026 SexOS contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef NVK_BVH_BUILD_HELPERS_H
++#define NVK_BVH_BUILD_HELPERS_H
++
++#include "vk_build_helpers.h"
++#include "nvk_bvh.h"
++
++TYPE(nvk_bvh_header, 8);
++TYPE(nvk_bvh_box_node, 4);
++TYPE(nvk_bvh_triangle_node, 4);
++TYPE(nvk_bvh_aabb_node, 4);
++TYPE(nvk_bvh_instance_node, 8);
++
++#endif
+diff --git a/src/nouveau/vulkan/bvh/nvk_build_interface.h b/src/nouveau/vulkan/bvh/nvk_build_interface.h
+new file mode 100644
+index 0000000..75f1fae
+--- /dev/null
++++ b/src/nouveau/vulkan/bvh/nvk_build_interface.h
+@@ -0,0 +1,52 @@
++/*
++ * Copyright © 2026 SexOS contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef NVK_BVH_BUILD_INTERFACE_H
++#define NVK_BVH_BUILD_INTERFACE_H
++
++#ifdef VULKAN
++#include "nvk_build_helpers.h"
++#else
++#include <stdint.h>
++#include "nvk_bvh.h"
++#define REF(type) uint64_t
++#define VOID_REF  uint64_t
++#endif
++
++struct nvk_encode_args {
++   /* Start of the IR BVH (leaves first, then internal nodes). */
++   VOID_REF intermediate_bvh;
++   /* Start of the destination AS (its nvk_bvh_header). */
++   VOID_REF output_as;
++   REF(vk_ir_header) header;
++   uint32_t leaf_node_count;
++   uint32_t geometry_type;
++   /* Byte offset of the first leaf in the destination. */
++   uint32_t leaf_offset;
++   uint32_t leaf_size;
++};
++
++struct nvk_header_args {
++   REF(nvk_bvh_header) dst;
++   uint64_t size;
++   uint32_t instance_count;
++   uint32_t leaf_offset;
++   uint32_t leaf_size;
++   uint32_t padding;
++};
++
++#define NVK_COPY_MODE_COPY        0
++#define NVK_COPY_MODE_SERIALIZE   1
++#define NVK_COPY_MODE_DESERIALIZE 2
++
++struct nvk_copy_args {
++   VOID_REF src_addr;
++   VOID_REF dst_addr;
++   uint32_t mode;
++   uint8_t driver_uuid[VK_UUID_SIZE];
++   uint8_t accel_struct_compat[VK_UUID_SIZE];
++};
++
++#endif
+diff --git a/src/nouveau/vulkan/bvh/nvk_bvh.h b/src/nouveau/vulkan/bvh/nvk_bvh.h
+new file mode 100644
+index 0000000..3510ae7
+--- /dev/null
++++ b/src/nouveau/vulkan/bvh/nvk_bvh.h
+@@ -0,0 +1,109 @@
++/*
++ * Copyright © 2021 Google
++ * Copyright © 2023 Valve Corporation
++ * Copyright © 2026 SexOS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * NVK acceleration structure layout for the software ray-query path.
++ * Shared by C (driver + NIR traversal) and GLSL (build shaders).
++ *
++ * The node format is lavapipe's binary BVH: one box node holds two child
++ * bounds; a node id is (byte offset from the AS start) | node type in the low
++ * two bits. Every node offset is a multiple of 8.
++ *
++ *   [nvk_bvh_header][box nodes, root first][leaf nodes]
++ *
++ * Box node slot k holds IR internal node (ir_internal_node_count - 1 - k), so
++ * the root always sits right after the header and every encoder invocation
++ * knows its own destination without waiting on another one.
++ */
++
++#ifndef NVK_BVH_H
++#define NVK_BVH_H
++
++#include "vk_bvh.h"
++
++#define nvk_bvh_node_triangle 0
++#define nvk_bvh_node_internal 1
++#define nvk_bvh_node_instance 2
++#define nvk_bvh_node_aabb     3
++
++#define NVK_GEOMETRY_OPAQUE (1u << 31)
++
++#define NVK_INSTANCE_FORCE_OPAQUE                 (1u << 31)
++#define NVK_INSTANCE_NO_FORCE_NOT_OPAQUE          (1u << 30)
++#define NVK_INSTANCE_TRIANGLE_FACING_CULL_DISABLE (1u << 29)
++#define NVK_INSTANCE_TRIANGLE_FLIP_FACING         (1u << 28)
++
++#ifndef VULKAN
++typedef struct {
++   float values[3][4];
++} nvk_mat3x4;
++#define NVK_MAT3X4 nvk_mat3x4
++#else
++#define NVK_MAT3X4 mat3x4
++#endif
++
++struct nvk_bvh_triangle_node {
++   float coords[3][3];
++   uint32_t padding;
++   uint32_t primitive_id;
++   /* flags in upper 4 bits */
++   uint32_t geometry_id_and_flags;
++};
++
++struct nvk_bvh_aabb_node {
++   vk_aabb bounds;
++   uint32_t primitive_id;
++   /* flags in upper 4 bits */
++   uint32_t geometry_id_and_flags;
++};
++
++struct nvk_bvh_instance_node {
++   /* Address of the BLAS (its nvk_bvh_header). */
++   uint64_t bvh_ptr;
++   /* lower 24 bits are the custom instance index, upper 8 bits are the mask */
++   uint32_t custom_instance_and_mask;
++   /* lower 24 bits are the sbt offset, upper bits are NVK_INSTANCE_* */
++   uint32_t sbt_offset_and_flags;
++   NVK_MAT3X4 wto_matrix;
++   uint32_t padding;
++   uint32_t instance_id;
++   /* Object to world matrix: the rows of VkTransformMatrixKHR. */
++   NVK_MAT3X4 otw_matrix;
++};
++
++struct nvk_bvh_box_node {
++   vk_aabb bounds[2];
++   uint32_t children[2];
++};
++
++struct nvk_bvh_header {
++   /* Must stay first: vk_acceleration_structure_build_args::bvh_bounds_offset = 0 */
++   vk_aabb bounds;
++   uint32_t instance_count;
++   /* Byte offset of the first leaf node from the AS start. */
++   uint32_t leaf_offset;
++   uint64_t compacted_size;
++   uint64_t serialization_size;
++   uint64_t size;
++   /* Dispatch for copy.comp: local size 64, 8 bytes per invocation per step. */
++   uint32_t copy_dispatch_size[3];
++   uint32_t leaf_size;
++   uint32_t padding[2];
++};
++
++#define NVK_BVH_HEADER_SIZE     80
++#define NVK_BVH_BOX_NODE_SIZE   56
++#define NVK_BVH_TRIANGLE_SIZE   48
++#define NVK_BVH_AABB_SIZE       32
++#define NVK_BVH_INSTANCE_SIZE   120
++
++/* The root node is the first node after the header. */
++#define NVK_BVH_ROOT_NODE_OFFSET NVK_BVH_HEADER_SIZE
++#define NVK_BVH_ROOT_NODE        (NVK_BVH_ROOT_NODE_OFFSET | nvk_bvh_node_internal)
++#define NVK_BVH_INVALID_NODE     0xFFFFFFFFu
++
++#define NVK_COPY_LOCAL_SIZE 64
++
++#endif
 diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
-index f7a4b50..ccd7ba6 100644
+index f7a4b50..24aa786 100644
 --- a/src/nouveau/vulkan/meson.build
 +++ b/src/nouveau/vulkan/meson.build
-@@ -65,16 +65,36 @@ nvk_files = files(
+@@ -50,6 +50,9 @@ nvk_files = files(
+   'nvk_mme.c',
+   'nvk_mme.h',
+   'nvk_nir_lower_descriptors.c',
++  'nvk_nir_lower_ray_queries.c',
++  'nvk_nir_ray_tracing.c',
++  'nvk_nir_ray_tracing.h',
+   'nvk_physical_device.c',
+   'nvk_physical_device.h',
+   'nvk_private.h',
+@@ -65,16 +68,38 @@ nvk_files = files(
    'nvk_upload_queue.h',
    'nvk_wsi.c',
    'nvk_wsi.h',
@@ -44,6 +601,8 @@ index f7a4b50..ccd7ba6 100644
 +    'nvkmd/sexos/sexos_nvk_swapchain.c',
 +    'nvkmd/sexos/sexos_nvk_swapchain.h',
 +    'nvkmd/sexos/sexos_nvk_sync.c',
++    'nvkmd/sexos/sexos_nvk_wsi.c',
++    'nvkmd/sexos/sexos_nvk_wsi.h',
 +  )
 +else
 +  nvk_files += files(
@@ -59,7 +618,7 @@ index f7a4b50..ccd7ba6 100644
  nvk_entrypoints = custom_target(
    'nvk_entrypoints',
    input : [vk_entrypoints_gen, vk_api_xml],
-@@ -98,7 +118,6 @@ if host_machine.system() == 'sexos'
+@@ -98,7 +123,6 @@ if host_machine.system() == 'sexos'
                   '-Wl,--build-id=sha1', '-Wl,-T,' + meson.current_source_dir() / 'sexos-build-id.ld'],
      link_depends : [files('sexos-build-id.ld'), meson.get_external_property('sexos_discovery_archive')],
    )
@@ -67,7 +626,7 @@ index f7a4b50..ccd7ba6 100644
  endif
  
  nvk_deps = [
-@@ -118,6 +137,10 @@ nvk_deps = [
+@@ -118,18 +142,30 @@ nvk_deps = [
  
  nvk_flags = []
  
@@ -78,7 +637,35 @@ index f7a4b50..ccd7ba6 100644
  if with_platform_android
    nvk_deps += [dep_android, idep_u_gralloc]
    nvk_flags += '-DVK_USE_PLATFORM_ANDROID_KHR'
-@@ -144,6 +167,49 @@ libnvk = static_library(
+   nvk_files += files('nvk_android.c')
+ endif
+ 
++# Acceleration structures (VK_KHR_acceleration_structure / VK_KHR_ray_query)
++# build on the common Mesa BVH builder, which needs glslang.
++if not prog_glslang.found()
++  error('NVK needs glslangValidator for its acceleration structure shaders')
++endif
++subdir('bvh')
++
+ libnvk = static_library(
+   'nvk',
+   [
+     nvk_entrypoints,
+     cl_generated,
+     nvk_files,
++    nvk_bvh_spv,
+     sha1_h,
+   ],
+   include_directories : [
+@@ -137,6 +173,7 @@ libnvk = static_library(
+     inc_gallium_aux,
+     inc_include,
+     inc_src,
++    include_directories('../../vulkan/runtime/bvh'),
+   ],
+   link_with : [libnouveau_codegen],
+   dependencies : [nvk_deps, idep_nouveau_codegen],
+@@ -144,6 +181,51 @@ libnvk = static_library(
    gnu_symbol_visibility : 'hidden',
  )
  
@@ -107,8 +694,10 @@ index f7a4b50..ccd7ba6 100644
 +
 +  # Not built by default. The link check proves the archive links into a
 +  # SexOS program with no GPU service; device is Stage N1, compute is Stage N2,
-+  # draw is Stage N3 (3D C797 triangle), and window is Stage N4 (live Silk Shell).
-+  foreach check : ['link', 'device', 'compute', 'draw', 'window']
++  # draw is Stage N3 (3D C797 triangle), window is Stage N4 (live Silk Shell),
++  # scene is a heavier 3D run, swapchain draws through VkSurfaceKHR/VkSwapchainKHR,
++  # rayquery traces the Rays House scene with VK_KHR_ray_query.
++  foreach check : ['link', 'device', 'compute', 'draw', 'window', 'scene', 'swapchain', 'rayquery']
 +    executable(
 +      'nvk_sexos_' + check + '_check',
 +      ['nvkmd/sexos/sexos_nvk_' + check + '_check.c'],
@@ -128,11 +717,1010 @@ index f7a4b50..ccd7ba6 100644
  libvulkan_nouveau = shared_library(
    'vulkan_nouveau',
    link_whole : [libnvk],
+diff --git a/src/nouveau/vulkan/nvk_acceleration_structure.c b/src/nouveau/vulkan/nvk_acceleration_structure.c
+index dba1c1f..9d407ea 100644
+--- a/src/nouveau/vulkan/nvk_acceleration_structure.c
++++ b/src/nouveau/vulkan/nvk_acceleration_structure.c
+@@ -1,9 +1,510 @@
+ /*
+- * Copyright © 2022 Collabora Ltd. and Red Hat Inc.
++ * Copyright © 2024 Valve Corporation
++ * Copyright © 2024 Intel Corporation
++ * Copyright © 2026 SexOS contributors
+  * SPDX-License-Identifier: MIT
++ *
++ * VK_KHR_acceleration_structure for NVK, software ray-query path (SexOS R1).
++ * The common Mesa builder (vk_acceleration_structure.c: leaves, Morton
++ * codes, radix sort, LBVH/PLOC) writes the IR BVH; bvh/encode.comp turns it
++ * into the binary BVH of bvh/nvk_bvh.h, which nvk_nir_lower_ray_queries.c
++ * walks in the shader. Structured after ANV's genX_acceleration_structure.c.
+  */
+ 
++#include "nvk_buffer.h"
++#include "nvk_cmd_buffer.h"
++#include "nvk_device.h"
+ #include "nvk_entrypoints.h"
++#include "nvk_physical_device.h"
++
++#include "vk_acceleration_structure.h"
++#include "vk_common_entrypoints.h"
++#include "vk_meta.h"
++#include "radix_sort/radix_sort_u64.h"
++#include "radix_sort/common/vk/barrier.h"
++
++#include "bvh/nvk_build_interface.h"
++
++static const uint32_t encode_spv[] = {
++#include "bvh/encode.spv.h"
++};
++
++static const uint32_t copy_spv[] = {
++#include "bvh/copy.spv.h"
++};
++
++static_assert(sizeof(struct nvk_bvh_header) == NVK_BVH_HEADER_SIZE, "header size");
++static_assert(sizeof(struct nvk_bvh_box_node) == NVK_BVH_BOX_NODE_SIZE, "box size");
++static_assert(sizeof(struct nvk_bvh_triangle_node) == NVK_BVH_TRIANGLE_SIZE, "triangle size");
++static_assert(sizeof(struct nvk_bvh_aabb_node) == NVK_BVH_AABB_SIZE, "aabb size");
++static_assert(sizeof(struct nvk_bvh_instance_node) == NVK_BVH_INSTANCE_SIZE, "instance size");
++static_assert(offsetof(struct nvk_bvh_header, bounds) == 0, "bounds first");
++
++struct nvk_bvh_layout {
++   uint32_t leaf_offset;
++   uint32_t leaf_size;
++   uint64_t size;
++};
++
++static void
++nvk_get_bvh_layout(VkGeometryTypeKHR geometry_type, uint32_t leaf_count,
++                   struct nvk_bvh_layout *layout)
++{
++   /* An empty build still gets one (empty) root node. */
++   uint32_t internal_count = MAX2(leaf_count, 2) - 1;
++
++   switch (geometry_type) {
++   case VK_GEOMETRY_TYPE_TRIANGLES_KHR:
++      layout->leaf_size = NVK_BVH_TRIANGLE_SIZE;
++      break;
++   case VK_GEOMETRY_TYPE_AABBS_KHR:
++      layout->leaf_size = NVK_BVH_AABB_SIZE;
++      break;
++   case VK_GEOMETRY_TYPE_INSTANCES_KHR:
++      layout->leaf_size = NVK_BVH_INSTANCE_SIZE;
++      break;
++   default:
++      unreachable("Unknown VkGeometryTypeKHR");
++   }
++
++   layout->leaf_offset = NVK_BVH_ROOT_NODE_OFFSET +
++                         internal_count * NVK_BVH_BOX_NODE_SIZE;
++   layout->size = layout->leaf_offset + (uint64_t)leaf_count * layout->leaf_size;
++}
++
++/* Our BVH format version mixed into the driver UUID. */
++static void
++nvk_get_rt_uuid(const struct nvk_physical_device *pdev,
++                uint8_t uuid[VK_UUID_SIZE])
++{
++   static const char tag[VK_UUID_SIZE] = "nvk-bvh-binary-1";
++   memcpy(uuid, pdev->vk.properties.driverUUID, VK_UUID_SIZE);
++   for (unsigned i = 0; i < VK_UUID_SIZE; i++)
++      uuid[i] ^= (uint8_t)tag[i];
++}
++
++static VkResult
++get_pipeline_spv(struct nvk_device *dev, const char *name,
++                 const uint32_t *spv, uint32_t spv_size,
++                 unsigned push_constant_size,
++                 VkPipeline *pipeline, VkPipelineLayout *layout)
++{
++   size_t key_size = strlen(name);
++
++   const VkPushConstantRange pc_range = {
++      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++      .offset = 0,
++      .size = push_constant_size,
++   };
++
++   VkResult result = vk_meta_get_pipeline_layout(&dev->vk, &dev->meta, NULL,
++                                                 &pc_range, name, key_size,
++                                                 layout);
++   if (result != VK_SUCCESS)
++      return result;
++
++   VkPipeline cached = vk_meta_lookup_pipeline(&dev->meta, name, key_size);
++   if (cached != VK_NULL_HANDLE) {
++      *pipeline = cached;
++      return VK_SUCCESS;
++   }
++
++   VkShaderModuleCreateInfo module_info = {
++      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++      .codeSize = spv_size,
++      .pCode = spv,
++   };
++
++   VkPipelineShaderStageCreateInfo shader_stage = {
++      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++      .pNext = &module_info,
++      .stage = VK_SHADER_STAGE_COMPUTE_BIT,
++      .pName = "main",
++   };
++
++   VkComputePipelineCreateInfo pipeline_info = {
++      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
++      .stage = shader_stage,
++      .layout = *layout,
++   };
++
++   return vk_meta_create_compute_pipeline(&dev->vk, &dev->meta, &pipeline_info,
++                                          name, key_size, pipeline);
++}
++
++static void
++nvk_push_args(VkCommandBuffer commandBuffer, VkPipelineLayout layout,
++              const void *args, uint32_t size)
++{
++   VkPushConstantsInfoKHR push_info = {
++      .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
++      .layout = layout,
++      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++      .offset = 0,
++      .size = size,
++      .pValues = args,
++   };
++   nvk_CmdPushConstants2KHR(commandBuffer, &push_info);
++}
++
++/* The builder binds its own compute pipelines and push constants; put the
++ * application's compute shader and push constants back afterwards.
++ */
++struct nvk_as_saved_state {
++   struct nvk_shader *shader;
++   uint8_t push[NVK_MAX_PUSH_SIZE];
++};
++
++static void
++nvk_as_save(struct nvk_cmd_buffer *cmd, struct nvk_as_saved_state *save)
++{
++   save->shader = cmd->state.cs.shader;
++   nvk_descriptor_state_get_root_array(&cmd->state.cs.descriptors, push,
++                                       0, NVK_MAX_PUSH_SIZE, save->push);
++}
++
++static void
++nvk_as_restore(struct nvk_cmd_buffer *cmd, const struct nvk_as_saved_state *save)
++{
++   nvk_cmd_bind_compute_shader(cmd, save->shader);
++   nvk_descriptor_state_set_root_array(cmd, &cmd->state.cs.descriptors, push,
++                                       0, NVK_MAX_PUSH_SIZE, save->push);
++}
++
++static VkDeviceSize
++nvk_get_as_size(VkDevice device,
++                const VkAccelerationStructureBuildGeometryInfoKHR *pBuildInfo,
++                uint32_t leaf_count)
++{
++   struct nvk_bvh_layout layout;
++   nvk_get_bvh_layout(vk_get_as_geometry_type(pBuildInfo), leaf_count, &layout);
++   return layout.size;
++}
++
++static uint32_t
++nvk_get_encode_key(VkAccelerationStructureTypeKHR type,
++                   VkBuildAccelerationStructureFlagBitsKHR flags)
++{
++   return 0;
++}
++
++static VkResult
++nvk_encode_bind_pipeline(VkCommandBuffer commandBuffer, uint32_t key)
++{
++   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
++
++   VkPipeline pipeline;
++   VkPipelineLayout layout;
++   VkResult result = get_pipeline_spv(dev, "nvk-bvh-encode", encode_spv,
++                                      sizeof(encode_spv),
++                                      sizeof(struct nvk_encode_args),
++                                      &pipeline, &layout);
++   if (result != VK_SUCCESS)
++      return result;
++
++   dev->vk.dispatch_table.CmdBindPipeline(commandBuffer,
++                                          VK_PIPELINE_BIND_POINT_COMPUTE,
++                                          pipeline);
++   return VK_SUCCESS;
++}
++
++static void
++nvk_encode_as(VkCommandBuffer commandBuffer,
++              const VkAccelerationStructureBuildGeometryInfoKHR *build_info,
++              const VkAccelerationStructureBuildRangeInfoKHR *build_range_infos,
++              VkDeviceAddress intermediate_as_addr,
++              VkDeviceAddress intermediate_header_addr, uint32_t leaf_count,
++              uint32_t key, struct vk_acceleration_structure *dst)
++{
++   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
++
++   VkGeometryTypeKHR geometry_type = vk_get_as_geometry_type(build_info);
++   struct nvk_bvh_layout bvh_layout;
++   nvk_get_bvh_layout(geometry_type, leaf_count, &bvh_layout);
++
++   VkPipeline pipeline;
++   VkPipelineLayout layout;
++   VkResult result = get_pipeline_spv(dev, "nvk-bvh-encode", encode_spv,
++                                      sizeof(encode_spv),
++                                      sizeof(struct nvk_encode_args),
++                                      &pipeline, &layout);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->vk, result);
++      return;
++   }
++
++   VkDeviceAddress as_addr = vk_acceleration_structure_get_va(dst);
++   const struct nvk_encode_args args = {
++      .intermediate_bvh = intermediate_as_addr,
++      .output_as = as_addr,
++      .header = intermediate_header_addr,
++      .leaf_node_count = leaf_count,
++      .geometry_type = geometry_type,
++      .leaf_offset = bvh_layout.leaf_offset,
++      .leaf_size = bvh_layout.leaf_size,
++   };
++   nvk_push_args(commandBuffer, layout, &args, sizeof(args));
++
++   /* One invocation per IR internal node. There are never more of them
++    * than MAX2(leaf_count, 2) - 1; the shader stops at the real count, and
++    * invocation 0 also handles the empty case.
++    */
++   uint32_t invocations = MAX2(leaf_count, 2) - 1;
++   dev->vk.dispatch_table.CmdDispatch(commandBuffer,
++                                      DIV_ROUND_UP(invocations, 64), 1, 1);
++
++   /* Everything else in the header is known now. The encoder writes only
++    * the bounds (bytes 0..23); the rest comes from the copy engine.
++    */
++   uint32_t instance_count =
++      geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ? leaf_count : 0;
++
++   struct nvk_bvh_header header = {
++      .instance_count = instance_count,
++      .leaf_offset = bvh_layout.leaf_offset,
++      .compacted_size = bvh_layout.size,
++      .serialization_size = bvh_layout.size +
++         sizeof(struct vk_accel_struct_serialization_header) +
++         sizeof(uint64_t) * instance_count,
++      .size = bvh_layout.size,
++      .copy_dispatch_size = {
++         DIV_ROUND_UP(bvh_layout.size, 8 * NVK_COPY_LOCAL_SIZE), 1, 1,
++      },
++      .leaf_size = bvh_layout.leaf_size,
++   };
++
++   const size_t base = offsetof(struct nvk_bvh_header, instance_count);
++   nvk_cmd_write_buffer_cp(commandBuffer, as_addr + base,
++                           (char *)&header + base, sizeof(header) - base);
++}
++
++static const struct vk_acceleration_structure_build_ops nvk_build_ops = {
++   .begin_debug_marker = vk_accel_struct_cmd_begin_debug_marker,
++   .end_debug_marker = vk_accel_struct_cmd_end_debug_marker,
++   .get_as_size = nvk_get_as_size,
++   .get_encode_key = { nvk_get_encode_key },
++   .encode_bind_pipeline = { nvk_encode_bind_pipeline },
++   .encode_as = { nvk_encode_as },
++};
++
++static VkResult
++nvk_device_init_accel_struct_build_state(struct nvk_device *dev)
++{
++   VkResult result = VK_SUCCESS;
++   simple_mtx_lock(&dev->accel_struct_build.mutex);
++
++   if (dev->accel_struct_build.radix_sort)
++      goto exit;
++
++   /* 32-wide subgroups on every NVIDIA GPU. */
++   const struct radix_sort_vk_target_config radix_sort_config = {
++      .keyval_dwords = 2,
++      .init = { .workgroup_size_log2 = 8, },
++      .fill = { .workgroup_size_log2 = 8, .block_rows = 8 },
++      .histogram = {
++         .workgroup_size_log2 = 8,
++         .subgroup_size_log2 = 5,
++         .block_rows = 14,
++      },
++      .prefix = {
++         .workgroup_size_log2 = 8,
++         .subgroup_size_log2 = 5,
++      },
++      .scatter = {
++         .workgroup_size_log2 = 8,
++         .subgroup_size_log2 = 5,
++         .block_rows = 14,
++      },
++   };
++
++   dev->accel_struct_build.radix_sort =
++      vk_create_radix_sort_u64(nvk_device_to_handle(dev), &dev->vk.alloc,
++                               VK_NULL_HANDLE, radix_sort_config);
++   if (dev->accel_struct_build.radix_sort == NULL) {
++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      goto exit;
++   }
++
++   dev->vk.as_build_ops = &nvk_build_ops;
++   dev->vk.write_buffer_cp = nvk_cmd_write_buffer_cp;
++   dev->vk.flush_buffer_write_cp = nvk_cmd_flush_buffer_write_cp;
++   dev->vk.cmd_dispatch_unaligned = nvk_cmd_dispatch_unaligned;
++   dev->vk.cmd_fill_buffer_addr = nvk_cmd_fill_buffer_addr;
++
++   dev->accel_struct_build.build_args =
++      (struct vk_acceleration_structure_build_args) {
++         .subgroup_size = 32,
++         .bvh_bounds_offset = offsetof(struct nvk_bvh_header, bounds),
++         .emit_markers = false,
++         .radix_sort = dev->accel_struct_build.radix_sort,
++      };
++
++exit:
++   simple_mtx_unlock(&dev->accel_struct_build.mutex);
++   return result;
++}
++
++void
++nvk_device_finish_accel_struct_build_state(struct nvk_device *dev)
++{
++   if (dev->accel_struct_build.radix_sort) {
++      radix_sort_vk_destroy(dev->accel_struct_build.radix_sort,
++                            nvk_device_to_handle(dev), &dev->vk.alloc);
++      dev->accel_struct_build.radix_sort = NULL;
++   }
++   simple_mtx_destroy(&dev->accel_struct_build.mutex);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++nvk_GetAccelerationStructureBuildSizesKHR(
++   VkDevice _device, VkAccelerationStructureBuildTypeKHR buildType,
++   const VkAccelerationStructureBuildGeometryInfoKHR *pBuildInfo,
++   const uint32_t *pMaxPrimitiveCounts,
++   VkAccelerationStructureBuildSizesInfoKHR *pSizeInfo)
++{
++   VK_FROM_HANDLE(nvk_device, dev, _device);
++   if (nvk_device_init_accel_struct_build_state(dev) != VK_SUCCESS)
++      return;
++
++   vk_get_as_build_sizes(_device, buildType, pBuildInfo, pMaxPrimitiveCounts,
++                         pSizeInfo, &dev->accel_struct_build.build_args);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++nvk_GetDeviceAccelerationStructureCompatibilityKHR(
++   VkDevice _device, const VkAccelerationStructureVersionInfoKHR *pVersionInfo,
++   VkAccelerationStructureCompatibilityKHR *pCompatibility)
++{
++   VK_FROM_HANDLE(nvk_device, dev, _device);
++   const struct vk_accel_struct_serialization_header *ser =
++      (const void *)pVersionInfo->pVersionData;
++
++   uint8_t uuid[VK_UUID_SIZE];
++   nvk_get_rt_uuid(nvk_device_physical(dev), uuid);
++
++   *pCompatibility =
++      memcmp(ser->accel_struct_compat, uuid, VK_UUID_SIZE) == 0 &&
++      memcmp(ser->driver_uuid, nvk_device_physical(dev)->vk.properties.driverUUID,
++             VK_UUID_SIZE) == 0 ?
++      VK_ACCELERATION_STRUCTURE_COMPATIBILITY_COMPATIBLE_KHR :
++      VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++nvk_CmdBuildAccelerationStructuresKHR(
++   VkCommandBuffer commandBuffer, uint32_t infoCount,
++   const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
++   const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos)
++{
++   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
++
++   VkResult result = nvk_device_init_accel_struct_build_state(dev);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->vk, result);
++      return;
++   }
++
++   struct nvk_as_saved_state saved;
++   nvk_as_save(cmd, &saved);
++
++   vk_cmd_build_acceleration_structures(commandBuffer, &dev->vk, &dev->meta,
++                                        infoCount, pInfos, ppBuildRangeInfos,
++                                        &dev->accel_struct_build.build_args);
++
++   nvk_as_restore(cmd, &saved);
++}
++
++static void
++nvk_cmd_copy_as(struct nvk_cmd_buffer *cmd, uint64_t src, uint64_t dst,
++                uint32_t mode, uint64_t dispatch_addr, uint32_t groups)
++{
++   VkCommandBuffer commandBuffer = nvk_cmd_buffer_to_handle(cmd);
++   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
++   struct nvk_physical_device *pdev = nvk_device_physical(dev);
++
++   VkPipeline pipeline;
++   VkPipelineLayout layout;
++   VkResult result = get_pipeline_spv(dev, "nvk-bvh-copy", copy_spv,
++                                      sizeof(copy_spv),
++                                      sizeof(struct nvk_copy_args),
++                                      &pipeline, &layout);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->vk, result);
++      return;
++   }
++
++   struct nvk_as_saved_state saved;
++   nvk_as_save(cmd, &saved);
++
++   dev->vk.dispatch_table.CmdBindPipeline(commandBuffer,
++                                          VK_PIPELINE_BIND_POINT_COMPUTE,
++                                          pipeline);
++
++   struct nvk_copy_args args = {
++      .src_addr = src,
++      .dst_addr = dst,
++      .mode = mode,
++   };
++   memcpy(args.driver_uuid, pdev->vk.properties.driverUUID, VK_UUID_SIZE);
++   nvk_get_rt_uuid(pdev, args.accel_struct_compat);
++   nvk_push_args(commandBuffer, layout, &args, sizeof(args));
++
++   if (dispatch_addr != 0)
++      nvk_cmd_dispatch_indirect_addr(cmd, dispatch_addr);
++   else
++      dev->vk.dispatch_table.CmdDispatch(commandBuffer, groups, 1, 1);
++
++   nvk_as_restore(cmd, &saved);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++nvk_CmdCopyAccelerationStructureKHR(VkCommandBuffer commandBuffer,
++                                    const VkCopyAccelerationStructureInfoKHR *pInfo)
++{
++   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   VK_FROM_HANDLE(vk_acceleration_structure, src, pInfo->src);
++   VK_FROM_HANDLE(vk_acceleration_structure, dst, pInfo->dst);
++
++   uint64_t src_addr = vk_acceleration_structure_get_va(src);
++   nvk_cmd_copy_as(cmd, src_addr, vk_acceleration_structure_get_va(dst),
++                   NVK_COPY_MODE_COPY,
++                   src_addr + offsetof(struct nvk_bvh_header, copy_dispatch_size), 0);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++nvk_CmdCopyAccelerationStructureToMemoryKHR(
++   VkCommandBuffer commandBuffer,
++   const VkCopyAccelerationStructureToMemoryInfoKHR *pInfo)
++{
++   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   VK_FROM_HANDLE(vk_acceleration_structure, src, pInfo->src);
++
++   uint64_t src_addr = vk_acceleration_structure_get_va(src);
++   nvk_cmd_copy_as(cmd, src_addr, pInfo->dst.deviceAddress,
++                   NVK_COPY_MODE_SERIALIZE,
++                   src_addr + offsetof(struct nvk_bvh_header, copy_dispatch_size), 0);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++nvk_CmdCopyMemoryToAccelerationStructureKHR(
++   VkCommandBuffer commandBuffer,
++   const VkCopyMemoryToAccelerationStructureInfoKHR *pInfo)
++{
++   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   VK_FROM_HANDLE(vk_acceleration_structure, dst, pInfo->dst);
++
++   /* The size lives behind the serialized handles, so the CPU cannot pick
++    * the group count. 512 groups x 64 lanes x 8 bytes = 256 KiB per sweep;
++    * copy.comp strides by that and loops, so any size is covered (a 128 MiB
++    * structure takes 512 sweeps per lane). No upper limit, only time.
++    */
++   nvk_cmd_copy_as(cmd, pInfo->src.deviceAddress,
++                   vk_acceleration_structure_get_va(dst),
++                   NVK_COPY_MODE_DESERIALIZE, 0, 512);
++}
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+ nvk_GetAccelerationStructureOpaqueCaptureDescriptorDataEXT(
+diff --git a/src/nouveau/vulkan/nvk_buffer_view.c b/src/nouveau/vulkan/nvk_buffer_view.c
+index 3f8d03d..f052b5f 100644
+--- a/src/nouveau/vulkan/nvk_buffer_view.c
++++ b/src/nouveau/vulkan/nvk_buffer_view.c
+@@ -11,6 +11,7 @@
+ #include "nvk_format.h"
+ #include "nvk_physical_device.h"
+ 
++#include "vk_acceleration_structure.h"
+ #include "vk_format.h"
+ 
+ #include "clb097.h"
+@@ -24,6 +25,10 @@ nvk_get_buffer_format_features(struct nvk_physical_device *pdev,
+    if (nvk_get_va_format(pdev, vk_format))
+       features |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
+ 
++   if (pdev->vk.supported_extensions.KHR_acceleration_structure &&
++       vk_acceleration_struct_vtx_format_supported(vk_format))
++      features |= VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR;
++
+    enum pipe_format p_format = nvk_format_to_pipe_format(vk_format);
+    if (nil_format_supports_buffer(&pdev->info, p_format)) {
+       features |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
+diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.h b/src/nouveau/vulkan/nvk_cmd_buffer.h
+index 03c5120..efc5a6c 100644
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.h
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.h
+@@ -375,6 +375,20 @@ void nvk_cmd_flush_gfx_dynamic_state(struct nvk_cmd_buffer *cmd);
+ void nvk_cmd_flush_gfx_shaders(struct nvk_cmd_buffer *cmd);
+ void nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd);
+ 
++/* vk_device hooks used by the acceleration structure builder */
++void nvk_cmd_dispatch_unaligned(VkCommandBuffer commandBuffer,
++                                uint32_t invocations_x,
++                                uint32_t invocations_y,
++                                uint32_t invocations_z);
++void nvk_cmd_fill_buffer_addr(VkCommandBuffer commandBuffer,
++                              VkDeviceAddress dst_addr,
++                              VkDeviceSize size, uint32_t data);
++void nvk_cmd_write_buffer_cp(VkCommandBuffer commandBuffer,
++                             VkDeviceAddress addr, void *data, uint32_t size);
++void nvk_cmd_flush_buffer_write_cp(VkCommandBuffer commandBuffer);
++void nvk_cmd_dispatch_indirect_addr(struct nvk_cmd_buffer *cmd,
++                                    uint64_t dispatch_addr);
++
+ void nvk_cmd_dispatch_shader(struct nvk_cmd_buffer *cmd,
+                              struct nvk_shader *shader,
+                              const void *push_data, size_t push_size,
+diff --git a/src/nouveau/vulkan/nvk_cmd_copy.c b/src/nouveau/vulkan/nvk_cmd_copy.c
+index 10fcf8a..2e8515b 100644
+--- a/src/nouveau/vulkan/nvk_cmd_copy.c
++++ b/src/nouveau/vulkan/nvk_cmd_copy.c
+@@ -729,19 +729,10 @@ nvk_CmdCopyImage2(VkCommandBuffer commandBuffer,
+    }
+ }
+ 
+-VKAPI_ATTR void VKAPI_CALL
+-nvk_CmdFillBuffer(VkCommandBuffer commandBuffer,
+-                  VkBuffer dstBuffer,
+-                  VkDeviceSize dstOffset,
+-                  VkDeviceSize size,
+-                  uint32_t data)
++static void
++nvk_cmd_fill_memory(struct nvk_cmd_buffer *cmd, uint64_t dst_addr,
++                    uint64_t size, uint32_t data)
+ {
+-   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+-   VK_FROM_HANDLE(nvk_buffer, dst_buffer, dstBuffer);
+-
+-   uint64_t dst_addr = nvk_buffer_address(dst_buffer, dstOffset);
+-   size = vk_buffer_range(&dst_buffer->vk, dstOffset, size);
+-
+    uint32_t max_dim = 1 << 15;
+ 
+    struct nv_push *p = nvk_cmd_buffer_push(cmd, 7);
+@@ -801,19 +792,43 @@ nvk_CmdFillBuffer(VkCommandBuffer commandBuffer,
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+-nvk_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
+-                    VkBuffer dstBuffer,
+-                    VkDeviceSize dstOffset,
+-                    VkDeviceSize dataSize,
+-                    const void *pData)
++nvk_CmdFillBuffer(VkCommandBuffer commandBuffer,
++                  VkBuffer dstBuffer,
++                  VkDeviceSize dstOffset,
++                  VkDeviceSize size,
++                  uint32_t data)
+ {
+    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+-   VK_FROM_HANDLE(nvk_buffer, dst, dstBuffer);
++   VK_FROM_HANDLE(nvk_buffer, dst_buffer, dstBuffer);
++
++   nvk_cmd_fill_memory(cmd, nvk_buffer_address(dst_buffer, dstOffset),
++                       vk_buffer_range(&dst_buffer->vk, dstOffset, size),
++                       data);
++}
+ 
+-   uint64_t dst_addr = nvk_buffer_address(dst, dstOffset);
++/* vk_device::cmd_fill_buffer_addr */
++void
++nvk_cmd_fill_buffer_addr(VkCommandBuffer commandBuffer,
++                         VkDeviceAddress dst_addr,
++                         VkDeviceSize size,
++                         uint32_t data)
++{
++   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   nvk_cmd_fill_memory(cmd, dst_addr, size, data);
++}
+ 
++static void
++nvk_cmd_update_memory(struct nvk_cmd_buffer *cmd, uint64_t dst_addr,
++                      uint64_t dataSize, const void *pData)
++{
+    uint64_t data_addr;
+-   nvk_cmd_buffer_upload_data(cmd, pData, dataSize, 64, &data_addr);
++   VkResult result = nvk_cmd_buffer_upload_data(cmd, pData, dataSize, 64, &data_addr);
++   if (result != VK_SUCCESS) {
++      /* Never copy from an address the upload did not fill (a BVH header
++       * written from garbage would send traversal anywhere). */
++      vk_command_buffer_set_error(&cmd->vk, result);
++      return;
++   }
+ 
+    struct nv_push *p = nvk_cmd_buffer_push(cmd, 10);
+ 
+@@ -835,3 +850,52 @@ nvk_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
+       .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
+    });
+ }
++
++VKAPI_ATTR void VKAPI_CALL
++nvk_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
++                    VkBuffer dstBuffer,
++                    VkDeviceSize dstOffset,
++                    VkDeviceSize dataSize,
++                    const void *pData)
++{
++   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   VK_FROM_HANDLE(nvk_buffer, dst, dstBuffer);
++
++   nvk_cmd_update_memory(cmd, nvk_buffer_address(dst, dstOffset),
++                         dataSize, pData);
++}
++
++/* vk_device::write_buffer_cp: a small write through the copy engine. */
++void
++nvk_cmd_write_buffer_cp(VkCommandBuffer commandBuffer,
++                        VkDeviceAddress addr, void *data, uint32_t size)
++{
++   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   nvk_cmd_update_memory(cmd, addr, size, data);
++}
++
++/* vk_device::flush_buffer_write_cp: the copy above is NV90B5 DMA.  The
++ * common builder's next barrier has srcStageMask=TOP_OF_PIPE and
++ * srcAccessMask=0, so the NVK barrier translation sees no source access to
++ * order and emits no wait.  Order the transfer write against the builder
++ * compute shaders here, before they read the IR header.
++ */
++void
++nvk_cmd_flush_buffer_write_cp(VkCommandBuffer commandBuffer)
++{
++   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   const VkMemoryBarrier2 barrier = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++      .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
++      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
++      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
++   };
++   const VkDependencyInfo dep = {
++      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++      .memoryBarrierCount = 1,
++      .pMemoryBarriers = &barrier,
++   };
++   nvk_cmd_flush_wait_dep(cmd, &dep, true);
++   nvk_cmd_invalidate_deps(cmd, 1, &dep);
++}
+diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_dispatch.c
+index 1e11684..ec12680 100644
+--- a/src/nouveau/vulkan/nvk_cmd_dispatch.c
++++ b/src/nouveau/vulkan/nvk_cmd_dispatch.c
+@@ -121,6 +121,7 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
+                    const struct nvk_descriptor_state *desc,
+                    const struct nvk_root_descriptor_table *root,
+                    uint32_t global_size[3],
++                   uint32_t partial_block_x,
+                    uint64_t *qmd_addr_out,
+                    uint64_t *root_desc_addr_out)
+ {
+@@ -188,7 +189,18 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
+       }
+ 
+       uint32_t qmd[64];
+-      nak_fill_qmd(&pdev->info, &shader->info, &qmd_info, qmd, sizeof(qmd));
++      if (partial_block_x != 0) {
++         /* A partial workgroup for an unaligned dispatch: the hardware
++          * launches only partial_block_x threads of the block. The shader
++          * still sees its declared workgroup size.
++          */
++         struct nak_shader_info partial = shader->info;
++         assert(partial_block_x < partial.cs.local_size[0]);
++         partial.cs.local_size[0] = partial_block_x;
++         nak_fill_qmd(&pdev->info, &partial, &qmd_info, qmd, sizeof(qmd));
++      } else {
++         nak_fill_qmd(&pdev->info, &shader->info, &qmd_info, qmd, sizeof(qmd));
++      }
+ 
+       result = nvk_cmd_buffer_upload_data(cmd, qmd, sizeof(qmd), 0x100, &qmd_addr);
+       if (unlikely(result != VK_SUCCESS))
+@@ -212,7 +224,7 @@ nvk_cmd_flush_cs_qmd(struct nvk_cmd_buffer *cmd,
+    const struct nvk_descriptor_state *desc = &state->cs.descriptors;
+ 
+    return nvk_cmd_upload_qmd(cmd, state->cs.shader,
+-                             desc, (void *)desc->root, global_size,
++                             desc, (void *)desc->root, global_size, 0,
+                              qmd_addr_out, root_desc_addr_out);
+ }
+ 
+@@ -292,6 +304,72 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
+    }
+ }
+ 
++/* One workgroup at base_group_x that runs only block_x of its threads. */
++static void
++nvk_cmd_dispatch_partial(struct nvk_cmd_buffer *cmd,
++                         uint32_t base_group_x, uint32_t block_x)
++{
++   uint32_t base_workgroup[3] = { base_group_x, 0, 0 };
++   uint32_t global_size[3] = { 1, 1, 1 };
++   nvk_flush_compute_state(cmd, base_workgroup, global_size);
++
++   const struct nvk_descriptor_state *desc = &cmd->state.cs.descriptors;
++   uint64_t qmd_addr = 0;
++   VkResult result = nvk_cmd_upload_qmd(cmd, cmd->state.cs.shader, desc,
++                                        (void *)desc->root, global_size,
++                                        block_x, &qmd_addr, NULL);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->vk, result);
++      return;
++   }
++
++   struct nv_push *p = nvk_cmd_buffer_push(cmd, 7);
++
++   P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_ADD_CS_INVOCATIONS));
++   P_INLINE_DATA(p, 0);
++   P_INLINE_DATA(p, block_x);
++
++   P_MTHD(p, NVA0C0, SEND_PCAS_A);
++   P_NVA0C0_SEND_PCAS_A(p, qmd_addr >> 8);
++
++   if (nvk_cmd_buffer_compute_cls(cmd) <= TURING_COMPUTE_A) {
++      P_IMMD(p, NVA0C0, SEND_SIGNALING_PCAS_B, {
++            .invalidate = INVALIDATE_TRUE,
++            .schedule = SCHEDULE_TRUE
++      });
++   } else {
++      P_IMMD(p, NVC6C0, SEND_SIGNALING_PCAS2_B,
++             PCAS_ACTION_INVALIDATE_COPY_SCHEDULE);
++   }
++}
++
++/* vk_device::cmd_dispatch_unaligned for the acceleration structure builder:
++ * whole workgroups first, then one partial workgroup for the remainder.
++ * The builder only launches 1D grids.
++ */
++void
++nvk_cmd_dispatch_unaligned(VkCommandBuffer commandBuffer,
++                           uint32_t invocations_x,
++                           uint32_t invocations_y,
++                           uint32_t invocations_z)
++{
++   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   const struct nvk_shader *shader = cmd->state.cs.shader;
++
++   assert(invocations_y == 1 && invocations_z == 1);
++   assert(shader->info.cs.local_size[1] == 1 &&
++          shader->info.cs.local_size[2] == 1);
++
++   const uint32_t local = shader->info.cs.local_size[0];
++   const uint32_t full = invocations_x / local;
++   const uint32_t rest = invocations_x % local;
++
++   if (full > 0)
++      nvk_CmdDispatchBase(commandBuffer, 0, 0, 0, full, 1, 1);
++   if (rest > 0)
++      nvk_cmd_dispatch_partial(cmd, full, rest);
++}
++
+ void
+ nvk_cmd_dispatch_shader(struct nvk_cmd_buffer *cmd,
+                         struct nvk_shader *shader,
+@@ -312,7 +390,7 @@ nvk_cmd_dispatch_shader(struct nvk_cmd_buffer *cmd,
+ 
+    uint64_t qmd_addr;
+    VkResult result = nvk_cmd_upload_qmd(cmd, shader, NULL, &root,
+-                                        root.cs.group_count,
++                                        root.cs.group_count, 0,
+                                         &qmd_addr, NULL);
+    if (result != VK_SUCCESS) {
+       vk_command_buffer_set_error(&cmd->vk, result);
+@@ -492,7 +570,13 @@ nvk_CmdDispatchIndirect(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(nvk_buffer, buffer, _buffer);
+ 
+-   uint64_t dispatch_addr = nvk_buffer_address(buffer, offset);
++   nvk_cmd_dispatch_indirect_addr(cmd, nvk_buffer_address(buffer, offset));
++}
++
++void
++nvk_cmd_dispatch_indirect_addr(struct nvk_cmd_buffer *cmd,
++                               uint64_t dispatch_addr)
++{
+ 
+    /* We set these through the MME */
+    uint32_t base_workgroup[3] = { 0, 0, 0 };
+diff --git a/src/nouveau/vulkan/nvk_descriptor_set.c b/src/nouveau/vulkan/nvk_descriptor_set.c
+index b07c229..97852ea 100644
+--- a/src/nouveau/vulkan/nvk_descriptor_set.c
++++ b/src/nouveau/vulkan/nvk_descriptor_set.c
+@@ -12,6 +12,7 @@
+ #include "nvk_format.h"
+ #include "nvk_image_view.h"
+ #include "nvk_physical_device.h"
++#include "vk_acceleration_structure.h"
+ #include "nvk_sampler.h"
+ #include "nvkmd/nvkmd.h"
+ 
+@@ -50,6 +51,30 @@ write_desc(struct nvk_descriptor_set *set, uint32_t binding, uint32_t elem,
+    memcpy(dst, desc_data, desc_size);
+ }
+ 
++static void
++write_accel_struct_desc(struct nvk_descriptor_set *set,
++                        VkAccelerationStructureKHR handle,
++                        uint32_t binding, uint32_t elem)
++{
++   VK_FROM_HANDLE(vk_acceleration_structure, accel_struct, handle);
++   uint64_t addr = accel_struct ? vk_acceleration_structure_get_va(accel_struct) : 0;
++   write_desc(set, binding, elem, &addr, sizeof(addr));
++}
++
++static void
++write_accel_struct_descs(struct nvk_descriptor_set *set,
++                         const VkWriteDescriptorSet *write)
++{
++   const VkWriteDescriptorSetAccelerationStructureKHR *as_write =
++      vk_find_struct_const(write->pNext,
++                           WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
++   assert(as_write != NULL);
++   for (uint32_t j = 0; j < write->descriptorCount; j++) {
++      write_accel_struct_desc(set, as_write->pAccelerationStructures[j],
++                              write->dstBinding, write->dstArrayElement + j);
++   }
++}
++
+ static void
+ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
+                             const VkDescriptorImageInfo *const info,
+@@ -393,6 +418,10 @@ nvk_UpdateDescriptorSets(VkDevice device,
+          break;
+       }
+ 
++      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
++         write_accel_struct_descs(set, write);
++         break;
++
+       default:
+          break;
+       }
+@@ -501,6 +530,10 @@ nvk_push_descriptor_set_update(struct nvk_device *dev,
+          }
+          break;
+ 
++      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
++         write_accel_struct_descs(&set, write);
++         break;
++
+       default:
+          break;
+       }
+@@ -956,6 +989,15 @@ nvk_descriptor_set_write_template(struct nvk_device *dev,
+                     entry->array_count);
+          break;
+ 
++      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
++         for (uint32_t j = 0; j < entry->array_count; j++) {
++            const VkAccelerationStructureKHR *handle =
++               data + entry->offset + j * entry->stride;
++            write_accel_struct_desc(set, *handle, entry->binding,
++                                    entry->array_element + j);
++         }
++         break;
++
+       default:
+          break;
+       }
+@@ -1073,6 +1115,13 @@ nvk_GetDescriptorEXT(VkDevice _device,
+                                   pDescriptor, dataSize);
+       break;
+ 
++   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
++      const uint64_t addr = pDescriptorInfo->data.accelerationStructure;
++      assert(sizeof(addr) <= dataSize);
++      memcpy(pDescriptor, &addr, sizeof(addr));
++      break;
++   }
++
+    default:
+       unreachable("Unknown descriptor type");
+    }
+diff --git a/src/nouveau/vulkan/nvk_descriptor_set_layout.c b/src/nouveau/vulkan/nvk_descriptor_set_layout.c
+index e207560..2b60775 100644
+--- a/src/nouveau/vulkan/nvk_descriptor_set_layout.c
++++ b/src/nouveau/vulkan/nvk_descriptor_set_layout.c
+@@ -66,6 +66,11 @@ nvk_descriptor_stride_align_for_type(const struct nvk_physical_device *pdev,
+       *stride = *alignment = 0; /* These don't take up buffer space */
+       break;
+ 
++   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
++      /* The acceleration structure's device address */
++      *stride = *alignment = sizeof(uint64_t);
++      break;
++
+    case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+       *stride = 1; /* Array size is bytes */
+       *alignment = nvk_min_cbuf_alignment(&pdev->info);
+diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
+index 96cbf61..3644686 100644
+--- a/src/nouveau/vulkan/nvk_device.c
++++ b/src/nouveau/vulkan/nvk_device.c
+@@ -258,6 +258,8 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+    if (result != VK_SUCCESS)
+       goto fail_mem_cache;
+ 
++   simple_mtx_init(&dev->accel_struct_build.mutex, mtx_plain);
++
+    *pDevice = nvk_device_to_handle(dev);
+ 
+    return VK_SUCCESS;
+@@ -304,6 +306,7 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    if (dev->copy_queries)
+       vk_shader_destroy(&dev->vk, &dev->copy_queries->vk, &dev->vk.alloc);
+ 
++   nvk_device_finish_accel_struct_build_state(dev);
+    nvk_device_finish_meta(dev);
+ 
+    vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
+diff --git a/src/nouveau/vulkan/nvk_device.h b/src/nouveau/vulkan/nvk_device.h
+index 737a522..90b5c71 100644
+--- a/src/nouveau/vulkan/nvk_device.h
++++ b/src/nouveau/vulkan/nvk_device.h
+@@ -15,6 +15,8 @@
+ #include "vk_device.h"
+ #include "vk_meta.h"
+ #include "vk_queue.h"
++#include "vk_acceleration_structure.h"
++#include "util/simple_mtx.h"
+ 
+ struct nvk_physical_device;
+ struct nvkmd_dev;
+@@ -54,6 +56,12 @@ struct nvk_device {
+    struct vk_meta_device meta;
+ 
+    struct nvk_shader *copy_queries;
++
++   struct {
++      simple_mtx_t mutex;
++      radix_sort_vk_t *radix_sort;
++      struct vk_acceleration_structure_build_args build_args;
++   } accel_struct_build;
+ };
+ 
+ VK_DEFINE_HANDLE_CASTS(nvk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
+@@ -71,4 +79,6 @@ nvk_device_physical(struct nvk_device *dev)
+ VkResult nvk_device_init_meta(struct nvk_device *dev);
+ void nvk_device_finish_meta(struct nvk_device *dev);
+ 
++void nvk_device_finish_accel_struct_build_state(struct nvk_device *dev);
++
+ #endif
 diff --git a/src/nouveau/vulkan/nvk_instance.c b/src/nouveau/vulkan/nvk_instance.c
-index 43f57a6..d2791e8 100644
+index 43f57a6..3563d6a 100644
 --- a/src/nouveau/vulkan/nvk_instance.c
 +++ b/src/nouveau/vulkan/nvk_instance.c
-@@ -5,12 +5,13 @@
+@@ -5,12 +5,16 @@
  #include "nvk_instance.h"
  
  #include "nvk_entrypoints.h"
@@ -143,11 +1731,48 @@ index 43f57a6..d2791e8 100644
  #include <string.h>
  #else
  #include "nvk_physical_device.h"
++#ifdef NVK_SEXOS_FULL
++#include "nvk_wsi.h"
++#endif
 +#include <string.h>
  #endif
  
  #include "vulkan/wsi/wsi_common.h"
-@@ -105,7 +106,7 @@ nvk_init_debug_flags(struct nvk_instance *instance)
+@@ -83,8 +87,33 @@ nvk_EnumerateInstanceExtensionProperties(const char *pLayerName,
+    if (pLayerName)
+       return vk_error(NULL, VK_ERROR_LAYER_NOT_PRESENT);
+ 
++#ifdef NVK_SEXOS_FULL
++   uint32_t base_count = 0;
++   vk_enumerate_instance_extension_properties(
++      &instance_extensions, &base_count, NULL);
++   if (pProperties == NULL) {
++      *pPropertyCount = base_count + 1;
++      return VK_SUCCESS;
++   }
++   uint32_t cap = *pPropertyCount;
++   uint32_t write_n = cap < base_count ? cap : base_count;
++   VkResult res = vk_enumerate_instance_extension_properties(
++      &instance_extensions, &write_n, pProperties);
++   if (cap > base_count && res == VK_SUCCESS) {
++      VkExtensionProperties *ext = &pProperties[base_count];
++      memset(ext, 0, sizeof(*ext));
++      strncpy(ext->extensionName, VK_SEXOS_SURFACE_EXTENSION_NAME,
++              VK_MAX_EXTENSION_NAME_SIZE - 1);
++      ext->specVersion = VK_SEXOS_SURFACE_SPEC_VERSION;
++      *pPropertyCount = base_count + 1;
++      return VK_SUCCESS;
++   }
++   *pPropertyCount = write_n;
++   return (cap <= base_count) ? VK_INCOMPLETE : res;
++#else
+    return vk_enumerate_instance_extension_properties(
+       &instance_extensions, pPropertyCount, pProperties);
++#endif
+ }
+ 
+ static void
+@@ -105,7 +134,7 @@ nvk_init_debug_flags(struct nvk_instance *instance)
     instance->debug_flags = parse_debug_string(getenv("NVK_DEBUG"), flags);
  }
  
@@ -156,7 +1781,7 @@ index 43f57a6..d2791e8 100644
  static const driOptionDescription nvk_dri_options[] = {
     DRI_CONF_SECTION_PERFORMANCE
        DRI_CONF_ADAPTIVE_SYNC(true)
-@@ -141,7 +142,24 @@ nvk_init_dri_options(struct nvk_instance *instance)
+@@ -141,7 +170,24 @@ nvk_init_dri_options(struct nvk_instance *instance)
  
  #endif
  
@@ -182,7 +1807,7 @@ index 43f57a6..d2791e8 100644
  static VkResult
  nvk_sexos_enumerate(struct vk_instance *instance)
  {
-@@ -180,7 +198,7 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+@@ -180,24 +226,52 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
     vk_instance_dispatch_table_from_entrypoints(&dispatch_table,
                                                 &nvk_instance_entrypoints,
                                                 true);
@@ -191,7 +1816,37 @@ index 43f57a6..d2791e8 100644
     vk_instance_dispatch_table_from_entrypoints(&dispatch_table,
                                                 &wsi_instance_entrypoints,
                                                 false);
-@@ -192,12 +210,15 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+ #endif
+ 
++   VkInstanceCreateInfo filtered_info = *pCreateInfo;
++   const char **filtered_exts = NULL;
++#ifdef NVK_SEXOS_FULL
++   if (pCreateInfo->enabledExtensionCount > 0) {
++      filtered_exts = vk_alloc(pAllocator,
++                               sizeof(char *) * pCreateInfo->enabledExtensionCount,
++                               8, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++      if (!filtered_exts) {
++         result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
++         goto fail_alloc;
++      }
++      uint32_t keep = 0;
++      for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; i++) {
++         if (strcmp(pCreateInfo->ppEnabledExtensionNames[i],
++                    VK_SEXOS_SURFACE_EXTENSION_NAME) != 0) {
++            filtered_exts[keep++] = pCreateInfo->ppEnabledExtensionNames[i];
++         }
++      }
++      filtered_info.enabledExtensionCount = keep;
++      filtered_info.ppEnabledExtensionNames = filtered_exts;
++   }
++#endif
++
+    result = vk_instance_init(&instance->vk, &instance_extensions,
+-                             &dispatch_table, pCreateInfo, pAllocator);
++                             &dispatch_table, &filtered_info, pAllocator);
++   if (filtered_exts)
++      vk_free(pAllocator, filtered_exts);
+    if (result != VK_SUCCESS)
        goto fail_alloc;
  
     nvk_init_debug_flags(instance);
@@ -208,7 +1863,7 @@ index 43f57a6..d2791e8 100644
     /* Linker script locates this image's mapped GNU build-id note. */
     extern const struct {
        uint32_t namesz, descsz, type;
-@@ -272,7 +293,7 @@ nvk_DestroyInstance(VkInstance _instance,
+@@ -272,7 +346,7 @@ nvk_DestroyInstance(VkInstance _instance,
     vk_android_destroy_ugralloc();
  #endif
  
@@ -217,8 +1872,1350 @@ index 43f57a6..d2791e8 100644
     driDestroyOptionCache(&instance->dri_options);
     driDestroyOptionInfo(&instance->available_dri_options);
  #endif
+@@ -284,6 +358,10 @@ nvk_DestroyInstance(VkInstance _instance,
+ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+ nvk_GetInstanceProcAddr(VkInstance _instance, const char *pName)
+ {
++#ifdef NVK_SEXOS_FULL
++   if (pName && strcmp(pName, "vkCreateSexosSurfaceSEX") == 0)
++      return (PFN_vkVoidFunction)nvk_CreateSexosSurfaceSEX;
++#endif
+    VK_FROM_HANDLE(nvk_instance, instance, _instance);
+    return vk_instance_get_proc_addr(&instance->vk,
+                                     &nvk_instance_entrypoints,
+diff --git a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
+index 0c4a7b3..88b5b12 100644
+--- a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
++++ b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
+@@ -750,7 +750,10 @@ load_descriptor_for_idx_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
+    index = nir_iadd(b, index, intrin->src[0].ssa);
+ 
+    const VkDescriptorType desc_type = nir_intrinsic_desc_type(intrin);
+-   if (descriptor_type_is_ubo(desc_type) && ctx->use_bindless_cbuf) {
++   if (desc_type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {
++      /* The descriptor is the acceleration structure's device address. */
++      return load_descriptor(b, 1, 64, set, binding, index, 0, ctx);
++   } else if (descriptor_type_is_ubo(desc_type) && ctx->use_bindless_cbuf) {
+       nir_def *desc = load_descriptor(b, 1, 64, set, binding, index, 0, ctx);
+ 
+       /* The descriptor is just the handle.  NIR also needs an offset. */
+diff --git a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c b/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
+new file mode 100644
+index 0000000..2ccca42
+--- /dev/null
++++ b/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
+@@ -0,0 +1,670 @@
++/*
++ * Copyright © 2023 Valve Corporation
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "nir/nir.h"
++#include "nir/nir_builder.h"
++
++#include "nvk_nir_ray_tracing.h"
++#include "bvh/nvk_bvh.h"
++
++#include "spirv/spirv.h"
++
++#include "util/hash_table.h"
++
++typedef struct {
++   nir_variable *variable;
++   unsigned array_length;
++} rq_variable;
++
++static rq_variable *
++rq_variable_create(void *ctx, nir_shader *shader, unsigned array_length,
++                   const struct glsl_type *type, const char *name)
++{
++   rq_variable *result = ralloc(ctx, rq_variable);
++   result->array_length = array_length;
++
++   const struct glsl_type *variable_type = type;
++   if (array_length != 1)
++      variable_type = glsl_array_type(type, array_length, glsl_get_explicit_stride(type));
++
++   result->variable = nir_variable_create(shader, nir_var_shader_temp, variable_type, name);
++
++   return result;
++}
++
++static nir_def *
++nir_load_array(nir_builder *b, nir_variable *array, nir_def *index)
++{
++   return nir_load_deref(b, nir_build_deref_array(b, nir_build_deref_var(b, array), index));
++}
++
++static void
++nir_store_array(nir_builder *b, nir_variable *array, nir_def *index, nir_def *value,
++                unsigned writemask)
++{
++   nir_store_deref(b, nir_build_deref_array(b, nir_build_deref_var(b, array), index), value,
++                   writemask);
++}
++
++static nir_deref_instr *
++rq_deref_var(nir_builder *b, nir_def *index, rq_variable *var)
++{
++   if (var->array_length == 1)
++      return nir_build_deref_var(b, var->variable);
++
++   return nir_build_deref_array(b, nir_build_deref_var(b, var->variable), index);
++}
++
++static nir_def *
++rq_load_var(nir_builder *b, nir_def *index, rq_variable *var)
++{
++   if (var->array_length == 1)
++      return nir_load_var(b, var->variable);
++
++   return nir_load_array(b, var->variable, index);
++}
++
++static void
++rq_store_var(nir_builder *b, nir_def *index, rq_variable *var, nir_def *value,
++             unsigned writemask)
++{
++   if (var->array_length == 1) {
++      nir_store_var(b, var->variable, value, writemask);
++   } else {
++      nir_store_array(b, var->variable, index, value, writemask);
++   }
++}
++
++static void
++rq_copy_var(nir_builder *b, nir_def *index, rq_variable *dst, rq_variable *src, unsigned mask)
++{
++   rq_store_var(b, index, dst, rq_load_var(b, index, src), mask);
++}
++
++static nir_def *
++rq_load_array(nir_builder *b, nir_def *index, rq_variable *var, nir_def *array_index)
++{
++   if (var->array_length == 1)
++      return nir_load_array(b, var->variable, array_index);
++
++   return nir_load_deref(
++      b,
++      nir_build_deref_array(
++         b, nir_build_deref_array(b, nir_build_deref_var(b, var->variable), index), array_index));
++}
++
++static void
++rq_store_array(nir_builder *b, nir_def *index, rq_variable *var, nir_def *array_index,
++               nir_def *value, unsigned writemask)
++{
++   if (var->array_length == 1) {
++      nir_store_array(b, var->variable, array_index, value, writemask);
++   } else {
++      nir_store_deref(
++         b,
++         nir_build_deref_array(
++            b, nir_build_deref_array(b, nir_build_deref_var(b, var->variable), index), array_index),
++         value, writemask);
++   }
++}
++
++struct ray_query_traversal_vars {
++   rq_variable *origin;
++   rq_variable *direction;
++
++   rq_variable *bvh_base;
++   rq_variable *current_node;
++
++   rq_variable *stack_base;
++   rq_variable *stack_ptr;
++   rq_variable *stack;
++};
++
++struct ray_query_intersection_vars {
++   rq_variable *primitive_id;
++   rq_variable *geometry_id_and_flags;
++   rq_variable *instance_addr;
++   rq_variable *intersection_type;
++   rq_variable *opaque;
++   rq_variable *frontface;
++   rq_variable *sbt_offset_and_flags;
++   rq_variable *barycentrics;
++   rq_variable *t;
++};
++
++struct ray_query_vars {
++   rq_variable *root_bvh_base;
++   rq_variable *flags;
++   rq_variable *cull_mask;
++   rq_variable *origin;
++   rq_variable *tmin;
++   rq_variable *direction;
++
++   rq_variable *incomplete;
++
++   struct ray_query_intersection_vars closest;
++   struct ray_query_intersection_vars candidate;
++
++   struct ray_query_traversal_vars trav;
++};
++
++#define VAR_NAME(name)                                                                             \
++   strcat(strcpy(ralloc_size(ctx, strlen(base_name) + strlen(name) + 1), base_name), name)
++
++static struct ray_query_traversal_vars
++init_ray_query_traversal_vars(void *ctx, nir_shader *shader, unsigned array_length,
++                              const char *base_name)
++{
++   struct ray_query_traversal_vars result;
++
++   const struct glsl_type *vec3_type = glsl_vector_type(GLSL_TYPE_FLOAT, 3);
++
++   result.origin = rq_variable_create(ctx, shader, array_length, vec3_type, VAR_NAME("_origin"));
++   result.direction =
++      rq_variable_create(ctx, shader, array_length, vec3_type, VAR_NAME("_direction"));
++
++   result.bvh_base =
++      rq_variable_create(ctx, shader, array_length, glsl_uint64_t_type(), VAR_NAME("_bvh_base"));
++   result.current_node =
++      rq_variable_create(ctx, shader, array_length, glsl_uint_type(), VAR_NAME("_current_node"));
++   result.stack_base =
++      rq_variable_create(ctx, shader, array_length, glsl_uint_type(), VAR_NAME("_stack_base"));
++   result.stack_ptr = rq_variable_create(ctx, shader, array_length, glsl_uint_type(), VAR_NAME("_stack_ptr"));
++   result.stack = rq_variable_create(ctx, shader, array_length, glsl_array_type(glsl_uint_type(), 24 * 2, 0), VAR_NAME("_stack"));
++   return result;
++}
++
++static struct ray_query_intersection_vars
++init_ray_query_intersection_vars(void *ctx, nir_shader *shader, unsigned array_length,
++                                 const char *base_name)
++{
++   struct ray_query_intersection_vars result;
++
++   const struct glsl_type *vec2_type = glsl_vector_type(GLSL_TYPE_FLOAT, 2);
++
++   result.primitive_id =
++      rq_variable_create(ctx, shader, array_length, glsl_uint_type(), VAR_NAME("_primitive_id"));
++   result.geometry_id_and_flags = rq_variable_create(ctx, shader, array_length, glsl_uint_type(),
++                                                     VAR_NAME("_geometry_id_and_flags"));
++   result.instance_addr = rq_variable_create(ctx, shader, array_length, glsl_uint64_t_type(),
++                                             VAR_NAME("_instance_addr"));
++   result.intersection_type = rq_variable_create(ctx, shader, array_length, glsl_uint_type(),
++                                                 VAR_NAME("_intersection_type"));
++   result.opaque =
++      rq_variable_create(ctx, shader, array_length, glsl_bool_type(), VAR_NAME("_opaque"));
++   result.frontface =
++      rq_variable_create(ctx, shader, array_length, glsl_bool_type(), VAR_NAME("_frontface"));
++   result.sbt_offset_and_flags = rq_variable_create(ctx, shader, array_length, glsl_uint_type(),
++                                                    VAR_NAME("_sbt_offset_and_flags"));
++   result.barycentrics =
++      rq_variable_create(ctx, shader, array_length, vec2_type, VAR_NAME("_barycentrics"));
++   result.t = rq_variable_create(ctx, shader, array_length, glsl_float_type(), VAR_NAME("_t"));
++
++   return result;
++}
++
++static void
++init_ray_query_vars(nir_shader *shader, unsigned array_length, struct ray_query_vars *dst,
++                    const char *base_name)
++{
++   void *ctx = dst;
++   const struct glsl_type *vec3_type = glsl_vector_type(GLSL_TYPE_FLOAT, 3);
++
++   dst->root_bvh_base = rq_variable_create(dst, shader, array_length, glsl_uint64_t_type(),
++                                           VAR_NAME("_root_bvh_base"));
++   dst->flags = rq_variable_create(dst, shader, array_length, glsl_uint_type(), VAR_NAME("_flags"));
++   dst->cull_mask =
++      rq_variable_create(dst, shader, array_length, glsl_uint_type(), VAR_NAME("_cull_mask"));
++   dst->origin = rq_variable_create(dst, shader, array_length, vec3_type, VAR_NAME("_origin"));
++   dst->tmin = rq_variable_create(dst, shader, array_length, glsl_float_type(), VAR_NAME("_tmin"));
++   dst->direction =
++      rq_variable_create(dst, shader, array_length, vec3_type, VAR_NAME("_direction"));
++
++   dst->incomplete =
++      rq_variable_create(dst, shader, array_length, glsl_bool_type(), VAR_NAME("_incomplete"));
++
++   dst->closest = init_ray_query_intersection_vars(dst, shader, array_length, VAR_NAME("_closest"));
++   dst->candidate =
++      init_ray_query_intersection_vars(dst, shader, array_length, VAR_NAME("_candidate"));
++
++   dst->trav = init_ray_query_traversal_vars(dst, shader, array_length, VAR_NAME("_top"));
++}
++
++#undef VAR_NAME
++
++static void
++lower_ray_query(nir_shader *shader, nir_variable *ray_query, struct hash_table *ht)
++{
++   struct ray_query_vars *vars = ralloc(ht, struct ray_query_vars);
++
++   unsigned array_length = 1;
++   if (glsl_type_is_array(ray_query->type))
++      array_length = glsl_get_length(ray_query->type);
++
++   init_ray_query_vars(shader, array_length, vars, ray_query->name == NULL ? "" : ray_query->name);
++
++   _mesa_hash_table_insert(ht, ray_query, vars);
++}
++
++static void
++copy_candidate_to_closest(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
++{
++   rq_copy_var(b, index, vars->closest.barycentrics, vars->candidate.barycentrics, 0x3);
++   rq_copy_var(b, index, vars->closest.geometry_id_and_flags, vars->candidate.geometry_id_and_flags,
++               0x1);
++   rq_copy_var(b, index, vars->closest.instance_addr, vars->candidate.instance_addr, 0x1);
++   rq_copy_var(b, index, vars->closest.intersection_type, vars->candidate.intersection_type, 0x1);
++   rq_copy_var(b, index, vars->closest.opaque, vars->candidate.opaque, 0x1);
++   rq_copy_var(b, index, vars->closest.frontface, vars->candidate.frontface, 0x1);
++   rq_copy_var(b, index, vars->closest.sbt_offset_and_flags, vars->candidate.sbt_offset_and_flags,
++               0x1);
++   rq_copy_var(b, index, vars->closest.primitive_id, vars->candidate.primitive_id, 0x1);
++   rq_copy_var(b, index, vars->closest.t, vars->candidate.t, 0x1);
++}
++
++static void
++insert_terminate_on_first_hit(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
++                              bool break_on_terminate)
++{
++   nir_def *terminate_on_first_hit =
++      nir_test_mask(b, rq_load_var(b, index, vars->flags), SpvRayFlagsTerminateOnFirstHitKHRMask);
++   nir_push_if(b, terminate_on_first_hit);
++   {
++      rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
++      if (break_on_terminate)
++         nir_jump(b, nir_jump_break);
++   }
++   nir_pop_if(b, NULL);
++}
++
++static void
++lower_rq_confirm_intersection(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
++                              struct ray_query_vars *vars)
++{
++   copy_candidate_to_closest(b, index, vars);
++   insert_terminate_on_first_hit(b, index, vars, false);
++}
++
++static void
++lower_rq_generate_intersection(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
++                               struct ray_query_vars *vars)
++{
++   nir_push_if(b, nir_iand(b, nir_fge(b, rq_load_var(b, index, vars->closest.t), instr->src[1].ssa),
++                           nir_fge(b, instr->src[1].ssa, rq_load_var(b, index, vars->tmin))));
++   {
++      copy_candidate_to_closest(b, index, vars);
++      insert_terminate_on_first_hit(b, index, vars, false);
++      rq_store_var(b, index, vars->closest.t, instr->src[1].ssa, 0x1);
++   }
++   nir_pop_if(b, NULL);
++}
++
++enum rq_intersection_type {
++   intersection_type_none,
++   intersection_type_triangle,
++   intersection_type_aabb
++};
++
++static void
++lower_rq_initialize(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
++                    struct ray_query_vars *vars)
++{
++   rq_store_var(b, index, vars->flags, instr->src[2].ssa, 0x1);
++   rq_store_var(b, index, vars->cull_mask, nir_ishl_imm(b, instr->src[3].ssa, 24), 0x1);
++
++   rq_store_var(b, index, vars->origin, instr->src[4].ssa, 0x7);
++   rq_store_var(b, index, vars->trav.origin, instr->src[4].ssa, 0x7);
++
++   rq_store_var(b, index, vars->tmin, instr->src[5].ssa, 0x1);
++
++   rq_store_var(b, index, vars->direction, instr->src[6].ssa, 0x7);
++   rq_store_var(b, index, vars->trav.direction, instr->src[6].ssa, 0x7);
++
++   rq_store_var(b, index, vars->closest.t, instr->src[7].ssa, 0x1);
++   rq_store_var(b, index, vars->closest.intersection_type, nir_imm_int(b, intersection_type_none),
++                0x1);
++
++   nir_def *accel_struct = instr->src[1].ssa;
++   /* NVK lowers acceleration structure descriptors to their 64-bit device
++    * address (nvk_nir_lower_descriptors.c); OpConvertUToAccelerationStructure
++    * gives one directly.
++    */
++   nir_def *bvh_base = accel_struct;
++   assert(bvh_base->bit_size == 64 && bvh_base->num_components == 1);
++
++   rq_store_var(b, index, vars->root_bvh_base, bvh_base, 0x1);
++   rq_store_var(b, index, vars->trav.bvh_base, bvh_base, 1);
++
++   rq_store_var(b, index, vars->trav.current_node, nir_imm_int(b, NVK_BVH_ROOT_NODE), 0x1);
++   rq_store_var(b, index, vars->trav.stack_ptr, nir_imm_int(b, 0), 0x1);
++   rq_store_var(b, index, vars->trav.stack_base, nir_imm_int(b, -1), 0x1);
++
++   rq_store_var(b, index, vars->incomplete, nir_ine_imm(b, bvh_base, 0), 0x1);
++}
++
++static nir_def *
++lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
++              struct ray_query_vars *vars)
++{
++   bool committed = nir_intrinsic_committed(instr);
++   struct ray_query_intersection_vars *intersection = committed ? &vars->closest : &vars->candidate;
++
++   uint32_t column = nir_intrinsic_column(instr);
++
++   nir_ray_query_value value = nir_intrinsic_ray_query_value(instr);
++   switch (value) {
++   case nir_ray_query_value_flags:
++      return rq_load_var(b, index, vars->flags);
++   case nir_ray_query_value_intersection_barycentrics:
++      return rq_load_var(b, index, intersection->barycentrics);
++   case nir_ray_query_value_intersection_candidate_aabb_opaque:
++      return nir_iand(b, rq_load_var(b, index, vars->candidate.opaque),
++                      nir_ieq_imm(b, rq_load_var(b, index, vars->candidate.intersection_type),
++                                  intersection_type_aabb));
++   case nir_ray_query_value_intersection_front_face:
++      return rq_load_var(b, index, intersection->frontface);
++   case nir_ray_query_value_intersection_geometry_index:
++      return nir_iand_imm(b, rq_load_var(b, index, intersection->geometry_id_and_flags), 0xFFFFFF);
++   case nir_ray_query_value_intersection_instance_custom_index: {
++      nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
++      return nir_iand_imm(b,
++                          nir_build_load_global(b, 1, 32,
++                                                nir_iadd_imm(b, instance_node_addr,
++                                                             offsetof(struct nvk_bvh_instance_node,
++                                                                      custom_instance_and_mask))),
++                          0xFFFFFF);
++   }
++   case nir_ray_query_value_intersection_instance_id: {
++      nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
++      return nir_build_load_global(
++         b, 1, 32,
++         nir_iadd_imm(b, instance_node_addr, offsetof(struct nvk_bvh_instance_node, instance_id)));
++   }
++   case nir_ray_query_value_intersection_instance_sbt_index:
++      return nir_iand_imm(b, rq_load_var(b, index, intersection->sbt_offset_and_flags), 0xFFFFFF);
++   case nir_ray_query_value_intersection_object_ray_direction: {
++      nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
++      nir_def *wto_matrix[3];
++      nvk_load_wto_matrix(b, instance_node_addr, wto_matrix);
++      return nvk_mul_vec3_mat(b, rq_load_var(b, index, vars->direction), wto_matrix, false);
++   }
++   case nir_ray_query_value_intersection_object_ray_origin: {
++      nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
++      nir_def *wto_matrix[3];
++      nvk_load_wto_matrix(b, instance_node_addr, wto_matrix);
++      return nvk_mul_vec3_mat(b, rq_load_var(b, index, vars->origin), wto_matrix, true);
++   }
++   case nir_ray_query_value_intersection_object_to_world: {
++      nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
++      nir_def *rows[3];
++      for (unsigned r = 0; r < 3; ++r)
++         rows[r] = nir_build_load_global(
++            b, 4, 32,
++            nir_iadd_imm(b, instance_node_addr,
++                         offsetof(struct nvk_bvh_instance_node, otw_matrix) + r * 16));
++
++      return nir_vec3(b, nir_channel(b, rows[0], column), nir_channel(b, rows[1], column),
++                      nir_channel(b, rows[2], column));
++   }
++   case nir_ray_query_value_intersection_primitive_index:
++      return rq_load_var(b, index, intersection->primitive_id);
++   case nir_ray_query_value_intersection_t:
++      return rq_load_var(b, index, intersection->t);
++   case nir_ray_query_value_intersection_type: {
++      nir_def *intersection_type = rq_load_var(b, index, intersection->intersection_type);
++      if (!committed)
++         intersection_type = nir_iadd_imm(b, intersection_type, -1);
++
++      return intersection_type;
++   }
++   case nir_ray_query_value_intersection_world_to_object: {
++      nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
++
++      nir_def *wto_matrix[3];
++      nvk_load_wto_matrix(b, instance_node_addr, wto_matrix);
++
++      nir_def *vals[3];
++      for (unsigned i = 0; i < 3; ++i)
++         vals[i] = nir_channel(b, wto_matrix[i], column);
++
++      return nir_vec(b, vals, 3);
++   }
++   case nir_ray_query_value_tmin:
++      return rq_load_var(b, index, vars->tmin);
++   case nir_ray_query_value_world_ray_direction:
++      return rq_load_var(b, index, vars->direction);
++   case nir_ray_query_value_world_ray_origin:
++      return rq_load_var(b, index, vars->origin);
++   case nir_ray_query_value_intersection_triangle_vertex_positions:
++      return nvk_load_vertex_position(
++         b, rq_load_var(b, index, intersection->instance_addr),
++         rq_load_var(b, index, intersection->primitive_id), column);
++   default:
++      unreachable("Invalid nir_ray_query_value!");
++   }
++
++   return NULL;
++}
++
++struct traversal_data {
++   struct ray_query_vars *vars;
++   nir_def *index;
++};
++
++static void
++handle_candidate_aabb(nir_builder *b, struct nvk_leaf_intersection *intersection,
++                      const struct nvk_ray_traversal_args *args,
++                      const struct nvk_ray_flags *ray_flags)
++{
++   struct traversal_data *data = args->data;
++   struct ray_query_vars *vars = data->vars;
++   nir_def *index = data->index;
++
++   rq_store_var(b, index, vars->candidate.primitive_id, intersection->primitive_id, 1);
++   rq_store_var(b, index, vars->candidate.geometry_id_and_flags,
++                intersection->geometry_id_and_flags, 1);
++   rq_store_var(b, index, vars->candidate.opaque, intersection->opaque, 0x1);
++   rq_store_var(b, index, vars->candidate.intersection_type, nir_imm_int(b, intersection_type_aabb),
++                0x1);
++
++   nir_jump(b, nir_jump_break);
++}
++
++static void
++handle_candidate_triangle(nir_builder *b, struct nvk_triangle_intersection *intersection,
++                          const struct nvk_ray_traversal_args *args,
++                          const struct nvk_ray_flags *ray_flags)
++{
++   struct traversal_data *data = args->data;
++   struct ray_query_vars *vars = data->vars;
++   nir_def *index = data->index;
++
++   rq_store_var(b, index, vars->candidate.barycentrics, intersection->barycentrics, 3);
++   rq_store_var(b, index, vars->candidate.primitive_id, intersection->base.primitive_id, 1);
++   rq_store_var(b, index, vars->candidate.geometry_id_and_flags,
++                intersection->base.geometry_id_and_flags, 1);
++   rq_store_var(b, index, vars->candidate.t, intersection->t, 0x1);
++   rq_store_var(b, index, vars->candidate.opaque, intersection->base.opaque, 0x1);
++   rq_store_var(b, index, vars->candidate.frontface, intersection->frontface, 0x1);
++   rq_store_var(b, index, vars->candidate.intersection_type,
++                nir_imm_int(b, intersection_type_triangle), 0x1);
++
++   nir_push_if(b, intersection->base.opaque);
++   {
++      copy_candidate_to_closest(b, index, vars);
++      insert_terminate_on_first_hit(b, index, vars, true);
++   }
++   nir_push_else(b, NULL);
++   {
++      nir_jump(b, nir_jump_break);
++   }
++   nir_pop_if(b, NULL);
++}
++
++static nir_def *
++lower_rq_proceed(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
++{
++   nir_variable *inv_dir =
++      nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_FLOAT, 3), "inv_dir");
++   nir_store_var(b, inv_dir, nir_frcp(b, rq_load_var(b, index, vars->trav.direction)), 0x7);
++
++   struct nvk_ray_traversal_vars trav_vars = {
++      .tmax = rq_deref_var(b, index, vars->closest.t),
++      .origin = rq_deref_var(b, index, vars->trav.origin),
++      .dir = rq_deref_var(b, index, vars->trav.direction),
++      .inv_dir = nir_build_deref_var(b, inv_dir),
++      .bvh_base = rq_deref_var(b, index, vars->trav.bvh_base),
++      .current_node = rq_deref_var(b, index, vars->trav.current_node),
++      .stack_ptr = rq_deref_var(b, index, vars->trav.stack_ptr),
++      .stack_base = rq_deref_var(b, index, vars->trav.stack_base),
++      .stack = rq_deref_var(b, index, vars->trav.stack),
++      .instance_addr = rq_deref_var(b, index, vars->candidate.instance_addr),
++      .sbt_offset_and_flags = rq_deref_var(b, index, vars->candidate.sbt_offset_and_flags),
++   };
++
++   struct traversal_data data = {
++      .vars = vars,
++      .index = index,
++   };
++
++   struct nvk_ray_traversal_args args = {
++      .root_bvh_base = rq_load_var(b, index, vars->root_bvh_base),
++      .flags = rq_load_var(b, index, vars->flags),
++      .cull_mask = rq_load_var(b, index, vars->cull_mask),
++      .origin = rq_load_var(b, index, vars->origin),
++      .tmin = rq_load_var(b, index, vars->tmin),
++      .dir = rq_load_var(b, index, vars->direction),
++      .vars = trav_vars,
++      .aabb_cb = handle_candidate_aabb,
++      .triangle_cb = handle_candidate_triangle,
++      .data = &data,
++   };
++
++   nir_push_if(b, rq_load_var(b, index, vars->incomplete));
++   {
++      nir_def *incomplete = nvk_build_ray_traversal(b, &args);
++      rq_store_var(b, index, vars->incomplete,
++                   nir_iand(b, rq_load_var(b, index, vars->incomplete), incomplete), 1);
++   }
++   nir_pop_if(b, NULL);
++
++   return rq_load_var(b, index, vars->incomplete);
++}
++
++static void
++lower_rq_terminate(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
++                   struct ray_query_vars *vars)
++{
++   rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
++}
++
++bool
++nvk_nir_lower_ray_queries(struct nir_shader *shader)
++{
++   bool progress = false;
++   struct hash_table *query_ht = _mesa_pointer_hash_table_create(NULL);
++
++   nir_foreach_variable_in_list (var, &shader->variables) {
++      if (!var->data.ray_query)
++         continue;
++
++      lower_ray_query(shader, var, query_ht);
++
++      progress = true;
++   }
++
++   nir_foreach_function (function, shader) {
++      if (!function->impl)
++         continue;
++
++      nir_builder builder = nir_builder_create(function->impl);
++
++      nir_foreach_variable_in_list (var, &function->impl->locals) {
++         if (!var->data.ray_query)
++            continue;
++
++         lower_ray_query(shader, var, query_ht);
++
++         progress = true;
++      }
++
++      nir_foreach_block (block, function->impl) {
++         nir_foreach_instr_safe (instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++
++            nir_intrinsic_instr *intrinsic = nir_instr_as_intrinsic(instr);
++
++            if (!nir_intrinsic_is_ray_query(intrinsic->intrinsic))
++               continue;
++
++            nir_deref_instr *ray_query_deref =
++               nir_instr_as_deref(intrinsic->src[0].ssa->parent_instr);
++            nir_def *index = NULL;
++
++            if (ray_query_deref->deref_type == nir_deref_type_array) {
++               index = ray_query_deref->arr.index.ssa;
++               ray_query_deref = nir_instr_as_deref(ray_query_deref->parent.ssa->parent_instr);
++            }
++
++            assert(ray_query_deref->deref_type == nir_deref_type_var);
++
++            struct ray_query_vars *vars =
++               (struct ray_query_vars *)_mesa_hash_table_search(query_ht, ray_query_deref->var)
++                  ->data;
++
++            builder.cursor = nir_before_instr(instr);
++
++            nir_def *new_dest = NULL;
++
++            switch (intrinsic->intrinsic) {
++            case nir_intrinsic_rq_confirm_intersection:
++               lower_rq_confirm_intersection(&builder, index, intrinsic, vars);
++               break;
++            case nir_intrinsic_rq_generate_intersection:
++               lower_rq_generate_intersection(&builder, index, intrinsic, vars);
++               break;
++            case nir_intrinsic_rq_initialize:
++               lower_rq_initialize(&builder, index, intrinsic, vars);
++               break;
++            case nir_intrinsic_rq_load:
++               new_dest = lower_rq_load(&builder, index, intrinsic, vars);
++               break;
++            case nir_intrinsic_rq_proceed:
++               new_dest = lower_rq_proceed(&builder, index, vars);
++               break;
++            case nir_intrinsic_rq_terminate:
++               lower_rq_terminate(&builder, index, intrinsic, vars);
++               break;
++            default:
++               unreachable("Unsupported ray query intrinsic!");
++            }
++
++            if (new_dest)
++               nir_def_rewrite_uses(&intrinsic->def, new_dest);
++
++            nir_instr_remove(instr);
++            nir_instr_free(instr);
++
++            progress = true;
++         }
++      }
++
++      nir_metadata_preserve(function->impl, nir_metadata_none);
++   }
++
++   ralloc_free(query_ht);
++
++   if (progress) {
++      NIR_PASS(_, shader, nir_lower_global_vars_to_local);
++      NIR_PASS(_, shader, nir_lower_vars_to_ssa);
++
++      NIR_PASS(_, shader, nir_opt_constant_folding);
++      NIR_PASS(_, shader, nir_opt_cse);
++      NIR_PASS(_, shader, nir_opt_dce);
++   }
++
++   return progress;
++}
+diff --git a/src/nouveau/vulkan/nvk_nir_ray_tracing.c b/src/nouveau/vulkan/nvk_nir_ray_tracing.c
+new file mode 100644
+index 0000000..20ff76a
+--- /dev/null
++++ b/src/nouveau/vulkan/nvk_nir_ray_tracing.c
+@@ -0,0 +1,520 @@
++/*
++ * Copyright © 2021 Google
++ * Copyright © 2023 Valve Corporation
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "nvk_nir_ray_tracing.h"
++#include "bvh/nvk_bvh.h"
++
++#include "compiler/spirv/spirv.h"
++
++#include <float.h>
++#include <math.h>
++
++nir_def *
++nvk_mul_vec3_mat(nir_builder *b, nir_def *vec, nir_def *matrix[], bool translation)
++{
++   nir_def *result_components[3] = {
++      nir_channel(b, matrix[0], 3),
++      nir_channel(b, matrix[1], 3),
++      nir_channel(b, matrix[2], 3),
++   };
++   for (unsigned i = 0; i < 3; ++i) {
++      for (unsigned j = 0; j < 3; ++j) {
++         nir_def *v =
++            nir_fmul(b, nir_channels(b, vec, 1 << j), nir_channels(b, matrix[i], 1 << j));
++         result_components[i] = (translation || j) ? nir_fadd(b, result_components[i], v) : v;
++      }
++   }
++   return nir_vec(b, result_components, 3);
++}
++
++void
++nvk_load_wto_matrix(nir_builder *b, nir_def *instance_addr, nir_def **out)
++{
++   unsigned offset = offsetof(struct nvk_bvh_instance_node, wto_matrix);
++   for (unsigned i = 0; i < 3; ++i) {
++      out[i] = nir_build_load_global(b, 4, 32, nir_iadd_imm(b, instance_addr, offset + i * 16));
++   }
++}
++
++nir_def *
++nvk_load_vertex_position(nir_builder *b, nir_def *instance_addr, nir_def *primitive_id,
++                         uint32_t index)
++{
++   nir_def *bvh_addr = nir_build_load_global(
++      b, 1, 64, nir_iadd_imm(b, instance_addr, offsetof(struct nvk_bvh_instance_node, bvh_ptr)));
++
++   nir_def *leaf_nodes_offset = nir_build_load_global(
++      b, 1, 32, nir_iadd_imm(b, bvh_addr, offsetof(struct nvk_bvh_header, leaf_offset)));
++
++   nir_def *offset = nir_imul_imm(b, primitive_id, sizeof(struct nvk_bvh_triangle_node));
++   offset = nir_iadd(b, offset, leaf_nodes_offset);
++   offset = nir_iadd_imm(b, offset, index * 3 * sizeof(float));
++
++   return nir_build_load_global(b, 3, 32, nir_iadd(b, bvh_addr, nir_u2u64(b, offset)));
++}
++
++static nir_def *
++nvk_build_intersect_ray_box(nir_builder *b, nir_def *node_addr, nir_def *ray_tmax,
++                            nir_def *origin, nir_def *dir, nir_def *inv_dir)
++{
++   const struct glsl_type *vec2_type = glsl_vector_type(GLSL_TYPE_FLOAT, 2);
++   const struct glsl_type *uvec2_type = glsl_vector_type(GLSL_TYPE_UINT, 2);
++
++   nir_variable *distances =
++      nir_variable_create(b->shader, nir_var_shader_temp, vec2_type, "distances");
++   nir_store_var(b, distances, nir_imm_vec2(b, INFINITY, INFINITY), 0xf);
++
++   nir_variable *child_indices =
++      nir_variable_create(b->shader, nir_var_shader_temp, uvec2_type, "child_indices");
++   nir_store_var(b, child_indices, nir_imm_ivec2(b, 0xffffffffu, 0xffffffffu), 0xf);
++
++   inv_dir = nir_bcsel(b, nir_feq_imm(b, dir, 0), nir_imm_float(b, FLT_MAX), inv_dir);
++
++   for (int i = 0; i < 2; i++) {
++      const uint32_t child_offset = offsetof(struct nvk_bvh_box_node, children[i]);
++      const uint32_t coord_offsets[2] = {
++         offsetof(struct nvk_bvh_box_node, bounds[i].min.x),
++         offsetof(struct nvk_bvh_box_node, bounds[i].max.x),
++      };
++
++      nir_def *child_index =
++         nir_build_load_global(b, 1, 32, nir_iadd_imm(b, node_addr, child_offset));
++
++      nir_def *node_coords[2] = {
++         nir_build_load_global(b, 3, 32, nir_iadd_imm(b, node_addr, coord_offsets[0])),
++         nir_build_load_global(b, 3, 32, nir_iadd_imm(b, node_addr, coord_offsets[1])),
++      };
++
++      /* If x of the aabb min is NaN, then this is an inactive aabb.
++       * We don't need to care about any other components being NaN as that is UB.
++       * https://registry.khronos.org/vulkan/specs/latest/html/vkspec.html#acceleration-structure-inactive-prims
++       */
++      nir_def *min_x = nir_channel(b, node_coords[0], 0);
++      nir_def *min_x_is_not_nan =
++         nir_inot(b, nir_fneu(b, min_x, min_x)); /* NaN != NaN -> true */
++
++      nir_def *bound0 = nir_fmul(b, nir_fsub(b, node_coords[0], origin), inv_dir);
++      nir_def *bound1 = nir_fmul(b, nir_fsub(b, node_coords[1], origin), inv_dir);
++
++      nir_def *tmin =
++         nir_fmax(b,
++                  nir_fmax(b, nir_fmin(b, nir_channel(b, bound0, 0), nir_channel(b, bound1, 0)),
++                           nir_fmin(b, nir_channel(b, bound0, 1), nir_channel(b, bound1, 1))),
++                  nir_fmin(b, nir_channel(b, bound0, 2), nir_channel(b, bound1, 2)));
++
++      nir_def *tmax =
++         nir_fmin(b,
++                  nir_fmin(b, nir_fmax(b, nir_channel(b, bound0, 0), nir_channel(b, bound1, 0)),
++                           nir_fmax(b, nir_channel(b, bound0, 1), nir_channel(b, bound1, 1))),
++                  nir_fmax(b, nir_channel(b, bound0, 2), nir_channel(b, bound1, 2)));
++
++      nir_push_if(b,
++                  nir_iand(b, min_x_is_not_nan,
++                           nir_iand(b, nir_fge(b, tmax, nir_fmax(b, nir_imm_float(b, 0.0f), tmin)),
++                                    nir_flt(b, tmin, ray_tmax))));
++      {
++         nir_def *new_child_indices[2] = {child_index, child_index};
++         nir_store_var(b, child_indices, nir_vec(b, new_child_indices, 2), 1u << i);
++
++         nir_def *new_distances[2] = {tmin, tmin};
++         nir_store_var(b, distances, nir_vec(b, new_distances, 2), 1u << i);
++      }
++      nir_pop_if(b, NULL);
++   }
++
++   nir_def *ssa_distances = nir_load_var(b, distances);
++   nir_def *ssa_indices = nir_load_var(b, child_indices);
++   nir_push_if(b, nir_flt(b, nir_channel(b, ssa_distances, 1), nir_channel(b, ssa_distances, 0)));
++   {
++      nir_store_var(b, child_indices,
++                    nir_vec2(b, nir_channel(b, ssa_indices, 1), nir_channel(b, ssa_indices, 0)),
++                    0b11);
++   }
++   nir_pop_if(b, NULL);
++
++   return nir_load_var(b, child_indices);
++}
++
++static nir_def *
++nvk_build_intersect_ray_tri(nir_builder *b, nir_def *node_addr, nir_def *ray_tmax,
++                            nir_def *origin, nir_def *dir, nir_def *inv_dir)
++{
++   const struct glsl_type *vec4_type = glsl_vector_type(GLSL_TYPE_FLOAT, 4);
++
++   const uint32_t coord_offsets[3] = {
++      offsetof(struct nvk_bvh_triangle_node, coords[0]),
++      offsetof(struct nvk_bvh_triangle_node, coords[1]),
++      offsetof(struct nvk_bvh_triangle_node, coords[2]),
++   };
++
++   nir_def *node_coords[3] = {
++      nir_build_load_global(b, 3, 32, nir_iadd_imm(b, node_addr, coord_offsets[0])),
++      nir_build_load_global(b, 3, 32, nir_iadd_imm(b, node_addr, coord_offsets[1])),
++      nir_build_load_global(b, 3, 32, nir_iadd_imm(b, node_addr, coord_offsets[2])),
++   };
++
++   nir_variable *result = nir_variable_create(b->shader, nir_var_shader_temp, vec4_type, "result");
++   nir_store_var(b, result, nir_imm_vec4(b, INFINITY, 1.0f, 0.0f, 0.0f), 0xf);
++
++   /* Based on watertight Ray/Triangle intersection from
++    * http://jcgt.org/published/0002/01/05/paper.pdf */
++
++   /* Calculate the dimension where the ray direction is largest */
++   nir_def *abs_dir = nir_fabs(b, dir);
++
++   nir_def *abs_dirs[3] = {
++      nir_channel(b, abs_dir, 0),
++      nir_channel(b, abs_dir, 1),
++      nir_channel(b, abs_dir, 2),
++   };
++   /* Find index of greatest value of abs_dir and put that as kz. */
++   nir_def *kz = nir_bcsel(
++      b, nir_fge(b, abs_dirs[0], abs_dirs[1]),
++      nir_bcsel(b, nir_fge(b, abs_dirs[0], abs_dirs[2]), nir_imm_int(b, 0), nir_imm_int(b, 2)),
++      nir_bcsel(b, nir_fge(b, abs_dirs[1], abs_dirs[2]), nir_imm_int(b, 1), nir_imm_int(b, 2)));
++   nir_def *kx = nir_imod_imm(b, nir_iadd_imm(b, kz, 1), 3);
++   nir_def *ky = nir_imod_imm(b, nir_iadd_imm(b, kx, 1), 3);
++   nir_def *k_indices[3] = {kx, ky, kz};
++   nir_def *k = nir_vec(b, k_indices, 3);
++
++   /* Swap kx and ky dimensions to preserve winding order */
++   unsigned swap_xy_swizzle[4] = {1, 0, 2, 3};
++   k = nir_bcsel(b, nir_flt_imm(b, nir_vector_extract(b, dir, kz), 0.0f),
++                 nir_swizzle(b, k, swap_xy_swizzle, 3), k);
++
++   kx = nir_channel(b, k, 0);
++   ky = nir_channel(b, k, 1);
++   kz = nir_channel(b, k, 2);
++
++   /* Calculate shear constants */
++   nir_def *sz = nir_frcp(b, nir_vector_extract(b, dir, kz));
++   nir_def *sx = nir_fmul(b, nir_vector_extract(b, dir, kx), sz);
++   nir_def *sy = nir_fmul(b, nir_vector_extract(b, dir, ky), sz);
++
++   /* Calculate vertices relative to ray origin */
++   nir_def *v_a = nir_fsub(b, node_coords[0], origin);
++   nir_def *v_b = nir_fsub(b, node_coords[1], origin);
++   nir_def *v_c = nir_fsub(b, node_coords[2], origin);
++
++   /* Perform shear and scale */
++   nir_def *ax =
++      nir_fsub(b, nir_vector_extract(b, v_a, kx), nir_fmul(b, sx, nir_vector_extract(b, v_a, kz)));
++   nir_def *ay =
++      nir_fsub(b, nir_vector_extract(b, v_a, ky), nir_fmul(b, sy, nir_vector_extract(b, v_a, kz)));
++   nir_def *bx =
++      nir_fsub(b, nir_vector_extract(b, v_b, kx), nir_fmul(b, sx, nir_vector_extract(b, v_b, kz)));
++   nir_def *by =
++      nir_fsub(b, nir_vector_extract(b, v_b, ky), nir_fmul(b, sy, nir_vector_extract(b, v_b, kz)));
++   nir_def *cx =
++      nir_fsub(b, nir_vector_extract(b, v_c, kx), nir_fmul(b, sx, nir_vector_extract(b, v_c, kz)));
++   nir_def *cy =
++      nir_fsub(b, nir_vector_extract(b, v_c, ky), nir_fmul(b, sy, nir_vector_extract(b, v_c, kz)));
++
++   ax = nir_f2f64(b, ax);
++   ay = nir_f2f64(b, ay);
++   bx = nir_f2f64(b, bx);
++   by = nir_f2f64(b, by);
++   cx = nir_f2f64(b, cx);
++   cy = nir_f2f64(b, cy);
++
++   nir_def *u = nir_fsub(b, nir_fmul(b, cx, by), nir_fmul(b, cy, bx));
++   nir_def *v = nir_fsub(b, nir_fmul(b, ax, cy), nir_fmul(b, ay, cx));
++   nir_def *w = nir_fsub(b, nir_fmul(b, bx, ay), nir_fmul(b, by, ax));
++
++   /* Perform edge tests. */
++   nir_def *cond_back = nir_ior(b, nir_ior(b, nir_flt_imm(b, u, 0.0f), nir_flt_imm(b, v, 0.0f)),
++                                    nir_flt_imm(b, w, 0.0f));
++
++   nir_def *cond_front = nir_ior(
++      b, nir_ior(b, nir_fgt_imm(b, u, 0.0f), nir_fgt_imm(b, v, 0.0f)), nir_fgt_imm(b, w, 0.0f));
++
++   nir_def *cond = nir_inot(b, nir_iand(b, cond_back, cond_front));
++
++   nir_push_if(b, cond);
++   {
++      nir_def *det = nir_fadd(b, u, nir_fadd(b, v, w));
++
++      sz = nir_f2f64(b, sz);
++
++      v_a = nir_f2f64(b, v_a);
++      v_b = nir_f2f64(b, v_b);
++      v_c = nir_f2f64(b, v_c);
++
++      nir_def *az = nir_fmul(b, sz, nir_vector_extract(b, v_a, kz));
++      nir_def *bz = nir_fmul(b, sz, nir_vector_extract(b, v_b, kz));
++      nir_def *cz = nir_fmul(b, sz, nir_vector_extract(b, v_c, kz));
++
++      nir_def *t =
++         nir_fadd(b, nir_fadd(b, nir_fmul(b, u, az), nir_fmul(b, v, bz)), nir_fmul(b, w, cz));
++
++      nir_def *t_signed = nir_fmul(b, nir_fsign(b, det), t);
++
++      nir_def *det_cond_front = nir_inot(b, nir_flt_imm(b, t_signed, 0.0f));
++
++      nir_push_if(b, det_cond_front);
++      {
++         t = nir_f2f32(b, nir_fdiv(b, t, det));
++         det = nir_f2f32(b, det);
++         v = nir_fdiv(b, nir_f2f32(b, v), det);
++         w = nir_fdiv(b, nir_f2f32(b, w), det);
++
++         nir_def *indices[4] = {t, det, v, w};
++         nir_store_var(b, result, nir_vec(b, indices, 4), 0xf);
++      }
++      nir_pop_if(b, NULL);
++   }
++   nir_pop_if(b, NULL);
++
++   return nir_load_var(b, result);
++}
++
++static nir_def *
++nvk_build_hit_is_opaque(nir_builder *b, nir_def *sbt_offset_and_flags,
++                        const struct nvk_ray_flags *ray_flags, nir_def *geometry_id_and_flags)
++{
++   nir_def *opaque = nir_uge_imm(b, nir_ior(b, geometry_id_and_flags, sbt_offset_and_flags),
++                                     NVK_INSTANCE_FORCE_OPAQUE | NVK_INSTANCE_NO_FORCE_NOT_OPAQUE);
++   opaque = nir_bcsel(b, ray_flags->force_opaque, nir_imm_true(b), opaque);
++   opaque = nir_bcsel(b, ray_flags->force_not_opaque, nir_imm_false(b), opaque);
++   return opaque;
++}
++
++static void
++nvk_build_triangle_case(nir_builder *b, const struct nvk_ray_traversal_args *args,
++                        const struct nvk_ray_flags *ray_flags, nir_def *result,
++                        nir_def *node_addr)
++{
++   if (!args->triangle_cb)
++      return;
++
++   struct nvk_triangle_intersection intersection;
++   intersection.t = nir_channel(b, result, 0);
++   intersection.barycentrics = nir_channels(b, result, 0xc);
++
++   nir_push_if(b, nir_flt(b, intersection.t, nir_load_deref(b, args->vars.tmax)));
++   {
++      intersection.frontface = nir_fgt_imm(b, nir_channel(b, result, 1), 0);
++      nir_def *switch_ccw = nir_test_mask(b, nir_load_deref(b, args->vars.sbt_offset_and_flags),
++                                              NVK_INSTANCE_TRIANGLE_FLIP_FACING);
++      intersection.frontface = nir_ixor(b, intersection.frontface, switch_ccw);
++
++      nir_def *not_cull = ray_flags->no_skip_triangles;
++      nir_def *not_facing_cull =
++         nir_bcsel(b, intersection.frontface, ray_flags->no_cull_front, ray_flags->no_cull_back);
++
++      not_cull =
++         nir_iand(b, not_cull,
++                  nir_ior(b, not_facing_cull,
++                          nir_test_mask(b, nir_load_deref(b, args->vars.sbt_offset_and_flags),
++                                        NVK_INSTANCE_TRIANGLE_FACING_CULL_DISABLE)));
++
++      nir_push_if(b, nir_iand(b, nir_flt(b, args->tmin, intersection.t), not_cull));
++      {
++         intersection.base.node_addr = node_addr;
++         nir_def *triangle_info = nir_build_load_global(
++            b, 2, 32,
++            nir_iadd_imm(b, intersection.base.node_addr,
++                         offsetof(struct nvk_bvh_triangle_node, primitive_id)));
++         intersection.base.primitive_id = nir_channel(b, triangle_info, 0);
++         intersection.base.geometry_id_and_flags = nir_channel(b, triangle_info, 1);
++         intersection.base.opaque =
++            nvk_build_hit_is_opaque(b, nir_load_deref(b, args->vars.sbt_offset_and_flags), ray_flags,
++                                    intersection.base.geometry_id_and_flags);
++
++         not_cull = nir_bcsel(b, intersection.base.opaque, ray_flags->no_cull_opaque,
++                              ray_flags->no_cull_no_opaque);
++         nir_push_if(b, not_cull);
++         {
++            args->triangle_cb(b, &intersection, args, ray_flags);
++         }
++         nir_pop_if(b, NULL);
++      }
++      nir_pop_if(b, NULL);
++   }
++   nir_pop_if(b, NULL);
++}
++
++static void
++nvk_build_aabb_case(nir_builder *b, const struct nvk_ray_traversal_args *args,
++                           const struct nvk_ray_flags *ray_flags, nir_def *node_addr)
++{
++   if (!args->aabb_cb)
++      return;
++
++   struct nvk_leaf_intersection intersection;
++   intersection.node_addr = node_addr;
++   nir_def *triangle_info = nir_build_load_global(
++      b, 2, 32,
++      nir_iadd_imm(b, intersection.node_addr, offsetof(struct nvk_bvh_aabb_node, primitive_id)));
++   intersection.primitive_id = nir_channel(b, triangle_info, 0);
++   intersection.geometry_id_and_flags = nir_channel(b, triangle_info, 1);
++   intersection.opaque = nvk_build_hit_is_opaque(b, nir_load_deref(b, args->vars.sbt_offset_and_flags),
++                                                 ray_flags, intersection.geometry_id_and_flags);
++
++   nir_def *not_cull =
++      nir_bcsel(b, intersection.opaque, ray_flags->no_cull_opaque, ray_flags->no_cull_no_opaque);
++   not_cull = nir_iand(b, not_cull, ray_flags->no_skip_aabbs);
++   nir_push_if(b, not_cull);
++   {
++      args->aabb_cb(b, &intersection, args, ray_flags);
++   }
++   nir_pop_if(b, NULL);
++}
++
++static void
++nvk_build_push_stack(nir_builder *b, const struct nvk_ray_traversal_args *args, nir_def *node)
++{
++   nir_def *stack_ptr = nir_load_deref(b, args->vars.stack_ptr);
++   nir_store_deref(b, nir_build_deref_array(b, args->vars.stack, stack_ptr), node, 0x1);
++   nir_store_deref(b, args->vars.stack_ptr, nir_iadd_imm(b, nir_load_deref(b, args->vars.stack_ptr), 1), 0x1);
++}
++
++static nir_def *
++nvk_build_pop_stack(nir_builder *b, const struct nvk_ray_traversal_args *args)
++{
++   nir_def *stack_ptr = nir_iadd_imm(b, nir_load_deref(b, args->vars.stack_ptr), -1);
++   nir_store_deref(b, args->vars.stack_ptr, stack_ptr, 0x1);
++   return nir_load_deref(b, nir_build_deref_array(b, args->vars.stack, stack_ptr));
++}
++
++nir_def *
++nvk_build_ray_traversal(nir_builder *b, const struct nvk_ray_traversal_args *args)
++{
++   nir_variable *incomplete = nir_local_variable_create(b->impl, glsl_bool_type(), "incomplete");
++   nir_store_var(b, incomplete, nir_imm_true(b), 0x1);
++
++   nir_def *vec3ones = nir_imm_vec3(b, 1.0, 1.0, 1.0);
++
++   struct nvk_ray_flags ray_flags = {
++      .force_opaque = nir_test_mask(b, args->flags, SpvRayFlagsOpaqueKHRMask),
++      .force_not_opaque = nir_test_mask(b, args->flags, SpvRayFlagsNoOpaqueKHRMask),
++      .terminate_on_first_hit =
++         nir_test_mask(b, args->flags, SpvRayFlagsTerminateOnFirstHitKHRMask),
++      .no_cull_front = nir_ieq_imm(
++         b, nir_iand_imm(b, args->flags, SpvRayFlagsCullFrontFacingTrianglesKHRMask), 0),
++      .no_cull_back =
++         nir_ieq_imm(b, nir_iand_imm(b, args->flags, SpvRayFlagsCullBackFacingTrianglesKHRMask), 0),
++      .no_cull_opaque =
++         nir_ieq_imm(b, nir_iand_imm(b, args->flags, SpvRayFlagsCullOpaqueKHRMask), 0),
++      .no_cull_no_opaque =
++         nir_ieq_imm(b, nir_iand_imm(b, args->flags, SpvRayFlagsCullNoOpaqueKHRMask), 0),
++      .no_skip_triangles =
++         nir_ieq_imm(b, nir_iand_imm(b, args->flags, SpvRayFlagsSkipTrianglesKHRMask), 0),
++      .no_skip_aabbs = nir_ieq_imm(b, nir_iand_imm(b, args->flags, SpvRayFlagsSkipAABBsKHRMask), 0),
++   };
++
++   nir_push_loop(b);
++   {
++      nir_push_if(b, nir_ieq_imm(b, nir_load_deref(b, args->vars.current_node), NVK_BVH_INVALID_NODE));
++      {
++         nir_push_if(b, nir_ieq_imm(b, nir_load_deref(b, args->vars.stack_ptr), 0));
++         {
++            nir_store_var(b, incomplete, nir_imm_false(b), 0x1);
++            nir_jump(b, nir_jump_break);
++         }
++         nir_pop_if(b, NULL);
++
++         nir_push_if(b, nir_ige(b, nir_load_deref(b, args->vars.stack_base), nir_load_deref(b, args->vars.stack_ptr)));
++         {
++            nir_store_deref(b, args->vars.stack_base, nir_imm_int(b, -1), 1);
++
++            nir_store_deref(b, args->vars.bvh_base, args->root_bvh_base, 1);
++            nir_store_deref(b, args->vars.origin, args->origin, 7);
++            nir_store_deref(b, args->vars.dir, args->dir, 7);
++            nir_store_deref(b, args->vars.inv_dir, nir_fdiv(b, vec3ones, args->dir), 7);
++         }
++         nir_pop_if(b, NULL);
++
++         nir_store_deref(b, args->vars.current_node, nvk_build_pop_stack(b, args), 0x1);
++      }
++      nir_pop_if(b, NULL);
++
++      nir_def *bvh_node = nir_load_deref(b, args->vars.current_node);
++      nir_store_deref(b, args->vars.current_node, nir_imm_int(b, NVK_BVH_INVALID_NODE), 0x1);
++
++      nir_def *node_addr = nir_iadd(b, nir_load_deref(b, args->vars.bvh_base), nir_u2u64(b, nir_iand_imm(b, bvh_node, ~3u)));
++
++      nir_def *node_type = nir_iand_imm(b, bvh_node, 3);
++      nir_push_if(b, nir_uge_imm(b, node_type, nvk_bvh_node_internal));
++      {
++         nir_push_if(b, nir_uge_imm(b, node_type, nvk_bvh_node_instance));
++         {
++            nir_push_if(b, nir_ieq_imm(b, node_type, nvk_bvh_node_aabb));
++            {
++               nvk_build_aabb_case(b, args, &ray_flags, node_addr);
++            }
++            nir_push_else(b, NULL);
++            {
++               /* instance */
++               nir_store_deref(b, args->vars.instance_addr, node_addr, 1);
++
++               nir_def *instance_data = nir_build_load_global(
++                  b, 4, 32,
++                  nir_iadd_imm(b, node_addr, offsetof(struct nvk_bvh_instance_node, bvh_ptr)));
++
++               nir_def *wto_matrix[3];
++               nvk_load_wto_matrix(b, node_addr, wto_matrix);
++
++               nir_store_deref(b, args->vars.sbt_offset_and_flags, nir_channel(b, instance_data, 3),
++                               1);
++
++               nir_def *instance_and_mask = nir_channel(b, instance_data, 2);
++               nir_push_if(b, nir_ult(b, nir_iand(b, instance_and_mask, args->cull_mask),
++                                      nir_imm_int(b, 1 << 24)));
++               {
++                  nir_jump(b, nir_jump_continue);
++               }
++               nir_pop_if(b, NULL);
++
++               nir_store_deref(b, args->vars.bvh_base,
++                               nir_pack_64_2x32(b, nir_trim_vector(b, instance_data, 2)), 1);
++
++               nir_store_deref(b, args->vars.stack_base, nir_load_deref(b, args->vars.stack_ptr), 0x1);
++
++               /* Push the instance root node onto the stack */
++               nir_store_deref(b, args->vars.current_node, nir_imm_int(b, NVK_BVH_ROOT_NODE), 0x1);
++
++               /* Transform the ray into object space */
++               nir_store_deref(b, args->vars.origin,
++                               nvk_mul_vec3_mat(b, args->origin, wto_matrix, true), 7);
++               nir_store_deref(b, args->vars.dir,
++                               nvk_mul_vec3_mat(b, args->dir, wto_matrix, false), 7);
++               nir_store_deref(b, args->vars.inv_dir,
++                               nir_fdiv(b, vec3ones, nir_load_deref(b, args->vars.dir)), 7);
++            }
++            nir_pop_if(b, NULL);
++         }
++         nir_push_else(b, NULL);
++         {
++            nir_def *result = nvk_build_intersect_ray_box(
++               b, node_addr, nir_load_deref(b, args->vars.tmax),
++               nir_load_deref(b, args->vars.origin), nir_load_deref(b, args->vars.dir),
++               nir_load_deref(b, args->vars.inv_dir));
++
++            nir_store_deref(b, args->vars.current_node, nir_channel(b, result, 0), 0x1);
++
++            nir_push_if(b, nir_ine_imm(b, nir_channel(b, result, 1), NVK_BVH_INVALID_NODE));
++            {
++               nvk_build_push_stack(b, args, nir_channel(b, result, 1));
++            }
++            nir_pop_if(b, NULL);
++         }
++         nir_pop_if(b, NULL);
++      }
++      nir_push_else(b, NULL);
++      {
++         nir_def *result = nvk_build_intersect_ray_tri(
++            b, node_addr, nir_load_deref(b, args->vars.tmax), nir_load_deref(b, args->vars.origin),
++            nir_load_deref(b, args->vars.dir), nir_load_deref(b, args->vars.inv_dir));
++
++         nvk_build_triangle_case(b, args, &ray_flags, result, node_addr);
++      }
++      nir_pop_if(b, NULL);
++   }
++   nir_pop_loop(b, NULL);
++
++   return nir_load_var(b, incomplete);
++}
+diff --git a/src/nouveau/vulkan/nvk_nir_ray_tracing.h b/src/nouveau/vulkan/nvk_nir_ray_tracing.h
+new file mode 100644
+index 0000000..1520ea2
+--- /dev/null
++++ b/src/nouveau/vulkan/nvk_nir_ray_tracing.h
+@@ -0,0 +1,107 @@
++/*
++ * Copyright © 2021 Google
++ * Copyright © 2023 Valve Corporation
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef NVK_NIR_RAY_TRACING_H
++#define NVK_NIR_RAY_TRACING_H
++
++#include "nir/nir.h"
++#include "nir/nir_builder.h"
++
++nir_def *nvk_mul_vec3_mat(nir_builder *b, nir_def *vec, nir_def *matrix[], bool translation);
++
++void nvk_load_wto_matrix(nir_builder *b, nir_def *instance_addr, nir_def **out);
++
++nir_def *nvk_load_vertex_position(nir_builder *b, nir_def *instance_addr,
++                                  nir_def *primitive_id, uint32_t index);
++
++struct nvk_ray_traversal_args;
++
++struct nvk_ray_flags {
++   nir_def *force_opaque;
++   nir_def *force_not_opaque;
++   nir_def *terminate_on_first_hit;
++   nir_def *no_cull_front;
++   nir_def *no_cull_back;
++   nir_def *no_cull_opaque;
++   nir_def *no_cull_no_opaque;
++   nir_def *no_skip_triangles;
++   nir_def *no_skip_aabbs;
++};
++
++struct nvk_leaf_intersection {
++   nir_def *node_addr;
++   nir_def *primitive_id;
++   nir_def *geometry_id_and_flags;
++   nir_def *opaque;
++};
++
++typedef void (*nvk_aabb_intersection_cb)(nir_builder *b, struct nvk_leaf_intersection *intersection,
++                                         const struct nvk_ray_traversal_args *args,
++                                         const struct nvk_ray_flags *ray_flags);
++
++struct nvk_triangle_intersection {
++   struct nvk_leaf_intersection base;
++
++   nir_def *t;
++   nir_def *frontface;
++   nir_def *barycentrics;
++};
++
++typedef void (*nvk_triangle_intersection_cb)(nir_builder *b,
++                                             struct nvk_triangle_intersection *intersection,
++                                             const struct nvk_ray_traversal_args *args,
++                                             const struct nvk_ray_flags *ray_flags);
++
++struct nvk_ray_traversal_vars {
++   /* For each accepted hit, tmax will be set to the t value. This allows for automatic intersection
++    * culling.
++    */
++   nir_deref_instr *tmax;
++
++   /* Those variables change when entering and exiting BLASes. */
++   nir_deref_instr *origin;
++   nir_deref_instr *dir;
++   nir_deref_instr *inv_dir;
++
++   /* The base address of the current TLAS/BLAS. */
++   nir_deref_instr *bvh_base;
++
++   nir_deref_instr *current_node;
++
++   nir_deref_instr *stack_base;
++   nir_deref_instr *stack_ptr;
++   nir_deref_instr *stack;
++
++   /* Information about the current instance used for culling. */
++   nir_deref_instr *instance_addr;
++   nir_deref_instr *sbt_offset_and_flags;
++};
++
++struct nvk_ray_traversal_args {
++   nir_def *root_bvh_base;
++   nir_def *flags;
++   nir_def *cull_mask;
++   nir_def *origin;
++   nir_def *tmin;
++   nir_def *dir;
++
++   struct nvk_ray_traversal_vars vars;
++
++   nvk_aabb_intersection_cb aabb_cb;
++   nvk_triangle_intersection_cb triangle_cb;
++
++   void *data;
++};
++
++/* Builds the ray traversal loop and returns whether traversal is incomplete, similar to
++ * rayQueryProceedEXT. Traversal will only be considered incomplete, if one of the specified
++ * callbacks breaks out of the traversal loop.
++ */
++nir_def *nvk_build_ray_traversal(nir_builder *b, const struct nvk_ray_traversal_args *args);
++
++bool nvk_nir_lower_ray_queries(struct nir_shader *shader);
++
++#endif
 diff --git a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
-index 4600ee7..a4a785c 100644
+index 4600ee7..8bad695 100644
 --- a/src/nouveau/vulkan/nvk_physical_device.c
 +++ b/src/nouveau/vulkan/nvk_physical_device.c
 @@ -16,7 +16,11 @@
@@ -249,7 +3246,22 @@ index 4600ee7..a4a785c 100644
  
  #include "nv_push.h"
  #include "cl90c0.h"
-@@ -250,7 +258,9 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+@@ -100,8 +108,14 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+                           bool has_tiled_bos,
+                           struct vk_device_extension_table *ext)
+ {
++   /* Software ray queries (bvh/, nvk_nir_lower_ray_queries.c) need NAK. */
++   const bool has_ray_query = nvk_use_nak(info) && info->cls_eng3d >= TURING_A;
++
+    *ext = (struct vk_device_extension_table) {
+       .KHR_8bit_storage = true,
++      .KHR_acceleration_structure = has_ray_query,
++      .KHR_deferred_host_operations = has_ray_query,
++      .KHR_ray_query = has_ray_query,
+       .KHR_16bit_storage = true,
+       .KHR_bind_memory2 = true,
+       .KHR_buffer_device_address = true,
+@@ -250,7 +264,9 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
        .EXT_pipeline_creation_cache_control = true,
        .EXT_pipeline_creation_feedback = true,
        .EXT_pipeline_robustness = true,
@@ -259,7 +3271,51 @@ index 4600ee7..a4a785c 100644
        .EXT_post_depth_coverage = true,
        .EXT_primitive_topology_list_restart = true,
        .EXT_private_data = true,
-@@ -1279,17 +1289,31 @@ nvk_get_vram_heap_available(struct nvk_physical_device *pdev)
+@@ -301,6 +317,17 @@ nvk_get_device_features(const struct nv_device_info *info,
+                         struct vk_features *features)
+ {
+    *features = (struct vk_features) {
++      /* VK_KHR_acceleration_structure */
++      .accelerationStructure = supported_extensions->KHR_acceleration_structure,
++      .accelerationStructureCaptureReplay = false,
++      .accelerationStructureIndirectBuild = false,
++      .accelerationStructureHostCommands = false,
++      .descriptorBindingAccelerationStructureUpdateAfterBind =
++         supported_extensions->KHR_acceleration_structure,
++
++      /* VK_KHR_ray_query */
++      .rayQuery = supported_extensions->KHR_ray_query,
++
+       /* Vulkan 1.0 */
+       .robustBufferAccess = true,
+       .fullDrawIndexUint32 = true,
+@@ -942,6 +969,16 @@ nvk_get_device_properties(const struct nvk_instance *instance,
+       .uniformTexelBufferOffsetSingleTexelAlignment = true,
+       .maxBufferSize = NVK_MAX_BUFFER_SIZE,
+ 
++      /* VK_KHR_acceleration_structure */
++      .maxGeometryCount = (1 << 24) - 1,
++      .maxInstanceCount = (1 << 24) - 1,
++      .maxPrimitiveCount = (1 << 29) - 1,
++      .maxPerStageDescriptorAccelerationStructures = 1 << 20,
++      .maxPerStageDescriptorUpdateAfterBindAccelerationStructures = 1 << 20,
++      .maxDescriptorSetAccelerationStructures = 1 << 20,
++      .maxDescriptorSetUpdateAfterBindAccelerationStructures = 1 << 20,
++      .minAccelerationStructureScratchOffsetAlignment = 128,
++
+       /* Vulkan 1.4 properties */
+       .lineSubPixelPrecisionBits = 8,
+       .maxVertexAttribDivisor = UINT32_MAX,
+@@ -1014,7 +1051,7 @@ nvk_get_device_properties(const struct nvk_instance *instance,
+       .storageBufferDescriptorSize = sizeof(union nvk_buffer_descriptor),
+       .robustStorageBufferDescriptorSize = sizeof(union nvk_buffer_descriptor),
+       .inputAttachmentDescriptorSize = sizeof(struct nvk_sampled_image_descriptor),
+-      .accelerationStructureDescriptorSize = 0,
++      .accelerationStructureDescriptorSize = sizeof(uint64_t),
+       .maxSamplerDescriptorBufferRange = UINT32_MAX,
+       .maxResourceDescriptorBufferRange = UINT32_MAX,
+       .samplerDescriptorBufferAddressSpaceSize = UINT32_MAX,
+@@ -1279,17 +1316,31 @@ nvk_get_vram_heap_available(struct nvk_physical_device *pdev)
     return pdev->info.vram_size_B - used;
  }
  
@@ -291,7 +3347,7 @@ index 4600ee7..a4a785c 100644
     if (result != VK_SUCCESS)
        return result;
  
-@@ -1349,6 +1373,7 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
+@@ -1349,6 +1400,7 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
     nvk_get_device_properties(instance, &nvkmd->dev_info, conformant,
                               &properties);
  
@@ -299,7 +3355,7 @@ index 4600ee7..a4a785c 100644
     if (nvkmd->drm.render_dev) {
        properties.drmHasRender = true;
        properties.drmRenderMajor = major(nvkmd->drm.render_dev);
-@@ -1360,6 +1385,7 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
+@@ -1360,6 +1412,7 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
        properties.drmPrimaryMajor = major(nvkmd->drm.primary_dev);
        properties.drmPrimaryMinor = minor(nvkmd->drm.primary_dev);
     }
@@ -308,7 +3364,7 @@ index 4600ee7..a4a785c 100644
     result = vk_physical_device_init(&pdev->vk, &instance->vk,
                                      &supported_extensions,
 diff --git a/src/nouveau/vulkan/nvk_physical_device.h b/src/nouveau/vulkan/nvk_physical_device.h
-index 74592db..87442a9 100644
+index 74592db..8fff882 100644
 --- a/src/nouveau/vulkan/nvk_physical_device.h
 +++ b/src/nouveau/vulkan/nvk_physical_device.h
 @@ -80,6 +80,10 @@ nvk_physical_device_instance(struct nvk_physical_device *pdev)
@@ -322,6 +3378,726 @@ index 74592db..87442a9 100644
  VkResult nvk_create_drm_physical_device(struct vk_instance *vk_instance,
                                          struct _drmDevice *drm_device,
                                          struct vk_physical_device **pdev_out);
+@@ -92,7 +96,8 @@ VkExtent2D nvk_max_shading_rate(const struct nvk_physical_device *pdev,
+ #if defined(VK_USE_PLATFORM_WAYLAND_KHR) || \
+     defined(VK_USE_PLATFORM_XCB_KHR) || \
+     defined(VK_USE_PLATFORM_XLIB_KHR) || \
+-    defined(VK_USE_PLATFORM_DISPLAY_KHR)
++    defined(VK_USE_PLATFORM_DISPLAY_KHR) || \
++    defined(__sexos__)
+ #define NVK_USE_WSI_PLATFORM
+ #endif
+ 
+diff --git a/src/nouveau/vulkan/nvk_query_pool.c b/src/nouveau/vulkan/nvk_query_pool.c
+index 38643c4..7d7ef10 100644
+--- a/src/nouveau/vulkan/nvk_query_pool.c
++++ b/src/nouveau/vulkan/nvk_query_pool.c
+@@ -15,6 +15,8 @@
+ 
+ #include "vk_common_entrypoints.h"
+ #include "vk_meta.h"
++#include "vk_acceleration_structure.h"
++#include "bvh/nvk_bvh.h"
+ #include "vk_pipeline.h"
+ 
+ #include "compiler/nir/nir.h"
+@@ -24,6 +26,7 @@
+ 
+ #include "nv_push_cl906f.h"
+ #include "nv_push_cl9097.h"
++#include "nv_push_cl90b5.h"
+ #include "nv_push_cla0c0.h"
+ #include "nv_push_clc597.h"
+ 
+@@ -59,6 +62,13 @@ nvk_CreateQueryPool(VkDevice device,
+       reports_per_query = 2;
+       break;
+    case VK_QUERY_TYPE_TIMESTAMP:
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
++      /* Acceleration structure values sit where a timestamp would, so every
++       * result path treats them as one-report timestamp queries.
++       */
+       reports_per_query = 1;
+       break;
+    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+@@ -173,6 +183,10 @@ emit_zero_queries(struct nvk_cmd_buffer *cmd, struct nvk_query_pool *pool,
+    switch (pool->vk.query_type) {
+    case VK_QUERY_TYPE_OCCLUSION:
+    case VK_QUERY_TYPE_TIMESTAMP:
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
+    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
+       for (uint32_t i = 0; i < num_queries; i++) {
+@@ -679,6 +693,10 @@ nvk_GetQueryPoolResults(VkDevice device,
+          break;
+       }
+       case VK_QUERY_TYPE_TIMESTAMP:
++      case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
++      case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
++      case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
++      case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
+          if (write_results)
+             cpu_write_query_result(dst, 0, flags, src->timestamp);
+          break;
+@@ -988,3 +1006,94 @@ nvk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer,
+                                     dst_addr, stride, flags);
+ }
+ 
++/* VK_KHR_acceleration_structure: copy one 64-bit header field of each
++ * acceleration structure (bvh/nvk_bvh.h) into its query's report, then mark
++ * the query available.
++ */
++VKAPI_ATTR void VKAPI_CALL
++nvk_CmdWriteAccelerationStructuresPropertiesKHR(
++   VkCommandBuffer commandBuffer, uint32_t accelerationStructureCount,
++   const VkAccelerationStructureKHR *pAccelerationStructures,
++   VkQueryType queryType, VkQueryPool queryPool, uint32_t firstQuery)
++{
++   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   VK_FROM_HANDLE(nvk_query_pool, pool, queryPool);
++
++   uint32_t field;
++   switch (queryType) {
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
++      field = offsetof(struct nvk_bvh_header, compacted_size);
++      break;
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
++      field = offsetof(struct nvk_bvh_header, serialization_size);
++      break;
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
++      field = offsetof(struct nvk_bvh_header, size);
++      break;
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
++      /* One handle per instance leaf: the count, as instance_count is a
++       * 32-bit field, comes from the header and is copied below.
++       */
++      field = offsetof(struct nvk_bvh_header, instance_count);
++      break;
++   default:
++      unreachable("Unsupported acceleration structure query");
++   }
++
++   for (uint32_t i = 0; i < accelerationStructureCount; i++) {
++      VK_FROM_HANDLE(vk_acceleration_structure, as, pAccelerationStructures[i]);
++      const uint32_t query = firstQuery + i;
++      const uint64_t src = vk_acceleration_structure_get_va(as) + field;
++      const uint64_t dst = nvk_query_report_addr(pool, query) +
++                           offsetof(struct nvk_query_report, timestamp);
++      const uint32_t size =
++         queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR ?
++         sizeof(uint32_t) : sizeof(uint64_t);
++
++      struct nv_push *p = nvk_cmd_buffer_push(cmd, 20);
++
++      if (size == sizeof(uint32_t)) {
++         /* Clear the high word first. */
++         P_MTHD(p, NV9097, SET_REPORT_SEMAPHORE_A);
++         P_NV9097_SET_REPORT_SEMAPHORE_A(p, (dst + 4) >> 32);
++         P_NV9097_SET_REPORT_SEMAPHORE_B(p, (dst + 4));
++         P_NV9097_SET_REPORT_SEMAPHORE_C(p, 0);
++         P_NV9097_SET_REPORT_SEMAPHORE_D(p, {
++            .operation = OPERATION_RELEASE,
++            .release = RELEASE_AFTER_ALL_PRECEEDING_WRITES_COMPLETE,
++            .pipeline_location = PIPELINE_LOCATION_ALL,
++            .structure_size = STRUCTURE_SIZE_ONE_WORD,
++         });
++      }
++
++      P_MTHD(p, NV90B5, OFFSET_IN_UPPER);
++      P_NV90B5_OFFSET_IN_UPPER(p, src >> 32);
++      P_NV90B5_OFFSET_IN_LOWER(p, src & 0xffffffff);
++      P_NV90B5_OFFSET_OUT_UPPER(p, dst >> 32);
++      P_NV90B5_OFFSET_OUT_LOWER(p, dst & 0xffffffff);
++
++      P_MTHD(p, NV90B5, LINE_LENGTH_IN);
++      P_NV90B5_LINE_LENGTH_IN(p, size);
++      P_NV90B5_LINE_COUNT(p, 1);
++
++      P_IMMD(p, NV90B5, LAUNCH_DMA, {
++         .data_transfer_type = DATA_TRANSFER_TYPE_NON_PIPELINED,
++         .multi_line_enable = MULTI_LINE_ENABLE_TRUE,
++         .flush_enable = FLUSH_ENABLE_TRUE,
++         .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
++         .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
++      });
++
++      const uint64_t available_addr = nvk_query_available_addr(pool, query);
++      P_MTHD(p, NV9097, SET_REPORT_SEMAPHORE_A);
++      P_NV9097_SET_REPORT_SEMAPHORE_A(p, available_addr >> 32);
++      P_NV9097_SET_REPORT_SEMAPHORE_B(p, available_addr);
++      P_NV9097_SET_REPORT_SEMAPHORE_C(p, 1);
++      P_NV9097_SET_REPORT_SEMAPHORE_D(p, {
++         .operation = OPERATION_RELEASE,
++         .release = RELEASE_AFTER_ALL_PRECEEDING_WRITES_COMPLETE,
++         .pipeline_location = PIPELINE_LOCATION_ALL,
++         .structure_size = STRUCTURE_SIZE_ONE_WORD,
++      });
++   }
++}
+diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
+index 1d214cc..8d77dc6 100644
+--- a/src/nouveau/vulkan/nvk_shader.c
++++ b/src/nouveau/vulkan/nvk_shader.c
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ #include "nvk_shader.h"
++#include "nvk_nir_ray_tracing.h"
+ 
+ #include "nvk_cmd_buffer.h"
+ #include "nvk_descriptor_set_layout.h"
+@@ -419,6 +420,12 @@ nvk_lower_nir(struct nvk_device *dev, nir_shader *nir,
+                nir->info.tess.tcs_vertices_out, NULL);
+    }
+ 
++   /* VK_KHR_ray_query: software BVH traversal (nvk_nir_lower_ray_queries.c).
++    * Runs before descriptor lowering so the acceleration structure handle is
++    * still a load_vulkan_descriptor when it is captured.
++    */
++   NIR_PASS(_, nir, nvk_nir_lower_ray_queries);
++
+    const struct lower_ycbcr_state ycbcr_state = {
+       .set_layout_count = set_layout_count,
+       .set_layouts = set_layouts,
+diff --git a/src/nouveau/vulkan/nvk_wsi.c b/src/nouveau/vulkan/nvk_wsi.c
+index deaecb7..5b0be74 100644
+--- a/src/nouveau/vulkan/nvk_wsi.c
++++ b/src/nouveau/vulkan/nvk_wsi.c
+@@ -7,6 +7,12 @@
+ #include "nvkmd/nvkmd.h"
+ #include "wsi_common.h"
+ 
++#ifdef NVK_SEXOS_FULL
++#include "vk_alloc.h"
++#include "vk_util.h"
++#include "vulkan/wsi/wsi_common_private.h"
++#endif
++
+ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+ nvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+ {
+@@ -14,6 +20,448 @@ nvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+    return vk_instance_get_proc_addr_unchecked(pdev->vk.instance, pName);
+ }
+ 
++#ifdef NVK_SEXOS_FULL
++struct nvk_sexos_wsi {
++   struct wsi_interface base;
++   struct wsi_device *wsi;
++   const VkAllocationCallbacks *alloc;
++   VkPhysicalDevice physical_device;
++};
++
++struct nvk_sexos_icd_surface {
++   VkIcdSurfaceSexos icd;
++   struct sexos_nvk_surface sexos;
++};
++
++struct nvk_sexos_swapchain {
++   struct wsi_swapchain base;
++   struct sexos_nvk_wsi_swapchain wsi_sc;
++   struct wsi_image images[0];
++};
++
++static void
++nvk_sexos_surface_close_cb(void *arg)
++{
++   sexos_nvk_wsi_close_surface((struct sexos_nvk_surface *)arg);
++}
++
++static VkResult
++nvk_sexos_surface_get_support(VkIcdSurfaceBase *surface,
++                              struct wsi_device *wsi_device,
++                              uint32_t queueFamilyIndex,
++                              VkBool32 *pSupported)
++{
++   (void)surface;
++   (void)wsi_device;
++   (void)queueFamilyIndex;
++   *pSupported = VK_TRUE;
++   return VK_SUCCESS;
++}
++
++static VkResult
++nvk_sexos_surface_get_capabilities(VkIcdSurfaceBase *icd_surface,
++                                   struct wsi_device *wsi_device,
++                                   VkSurfaceCapabilitiesKHR *caps)
++{
++   struct nvk_sexos_icd_surface *sx = (struct nvk_sexos_icd_surface *)icd_surface;
++   uint32_t min_imgs = sx ? sx->sexos.caps.min_image_count : SEXOS_SWAPCHAIN_MIN_IMAGES;
++   uint32_t max_imgs = sx ? sx->sexos.caps.max_image_count : SEXOS_SWAPCHAIN_MAX_IMAGES;
++   uint32_t cur_w = (sx && sx->sexos.width) ? sx->sexos.width : 1280u;
++   uint32_t cur_h = (sx && sx->sexos.height) ? sx->sexos.height : 720u;
++   uint32_t max_w = (sx && sx->sexos.caps.max_width) ? sx->sexos.caps.max_width : wsi_device->maxImageDimension2D;
++   uint32_t max_h = (sx && sx->sexos.caps.max_height) ? sx->sexos.caps.max_height : wsi_device->maxImageDimension2D;
++
++   caps->minImageCount = min_imgs ? min_imgs : 2u;
++   caps->maxImageCount = max_imgs ? max_imgs : 8u;
++   caps->currentExtent = (VkExtent2D) { cur_w, cur_h };
++   caps->minImageExtent = (VkExtent2D) { 1, 1 };
++   caps->maxImageExtent = (VkExtent2D) {
++      MIN2(max_w, wsi_device->maxImageDimension2D),
++      MIN2(max_h, wsi_device->maxImageDimension2D),
++   };
++   caps->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++   caps->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++   caps->maxImageArrayLayers = 1;
++   caps->supportedCompositeAlpha =
++      VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR |
++      VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
++   caps->supportedUsageFlags = wsi_caps_get_image_usage();
++
++   VK_FROM_HANDLE(vk_physical_device, pdevice, wsi_device->pdevice);
++   if (pdevice->supported_extensions.EXT_attachment_feedback_loop_layout)
++      caps->supportedUsageFlags |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++nvk_sexos_surface_get_capabilities2(VkIcdSurfaceBase *surface,
++                                    struct wsi_device *wsi_device,
++                                    const void *info_next,
++                                    VkSurfaceCapabilities2KHR *caps)
++{
++   assert(caps->sType == VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR);
++
++   VkResult result = nvk_sexos_surface_get_capabilities(
++      surface, wsi_device, &caps->surfaceCapabilities);
++   if (result != VK_SUCCESS)
++      return result;
++
++   const VkSurfacePresentModeEXT *present_mode =
++      vk_find_struct_const(info_next, SURFACE_PRESENT_MODE_EXT);
++
++   vk_foreach_struct(ext, caps->pNext) {
++      switch (ext->sType) {
++      case VK_STRUCTURE_TYPE_SURFACE_PROTECTED_CAPABILITIES_KHR: {
++         VkSurfaceProtectedCapabilitiesKHR *prot = (void *)ext;
++         prot->supportsProtected = VK_FALSE;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_EXT: {
++         VkSurfacePresentScalingCapabilitiesEXT *scaling = (void *)ext;
++         scaling->supportedPresentScaling = 0;
++         scaling->supportedPresentGravityX = 0;
++         scaling->supportedPresentGravityY = 0;
++         scaling->minScaledImageExtent = caps->surfaceCapabilities.minImageExtent;
++         scaling->maxScaledImageExtent = caps->surfaceCapabilities.maxImageExtent;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_EXT: {
++         VkSurfacePresentModeCompatibilityEXT *compat = (void *)ext;
++         if (compat->pPresentModes) {
++            if (compat->presentModeCount && present_mode) {
++               compat->pPresentModes[0] = present_mode->presentMode;
++               compat->presentModeCount = 1;
++            }
++         } else {
++            compat->presentModeCount = 1;
++         }
++         break;
++      }
++      default:
++         break;
++      }
++   }
++   return VK_SUCCESS;
++}
++
++static VkResult
++nvk_sexos_surface_get_formats(VkIcdSurfaceBase *icd_surface,
++                              struct wsi_device *wsi_device,
++                              uint32_t *pSurfaceFormatCount,
++                              VkSurfaceFormatKHR *pSurfaceFormats)
++{
++   (void)icd_surface;
++   VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out, pSurfaceFormats, pSurfaceFormatCount);
++
++   /* The window copy shows 8-bit BGRA only. HDR formats come back when the
++    * Display path can take them. */
++   const VkFormat fmts[] = {
++      VK_FORMAT_B8G8R8A8_UNORM,
++      VK_FORMAT_B8G8R8A8_SRGB,
++   };
++   const VkColorSpaceKHR spaces[] = {
++      VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
++      VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
++   };
++
++   (void)wsi_device;
++   for (unsigned i = 0; i < ARRAY_SIZE(fmts); i++) {
++      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f) {
++         f->format = fmts[i];
++         f->colorSpace = spaces[i];
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++nvk_sexos_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
++                               struct wsi_device *wsi_device,
++                               const void *info_next,
++                               uint32_t *pSurfaceFormatCount,
++                               VkSurfaceFormat2KHR *pSurfaceFormats)
++{
++   (void)info_next;
++   (void)icd_surface;
++   VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out, pSurfaceFormats, pSurfaceFormatCount);
++
++   /* The window copy shows 8-bit BGRA only. HDR formats come back when the
++    * Display path can take them. */
++   const VkFormat fmts[] = {
++      VK_FORMAT_B8G8R8A8_UNORM,
++      VK_FORMAT_B8G8R8A8_SRGB,
++   };
++   const VkColorSpaceKHR spaces[] = {
++      VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
++      VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
++   };
++
++   (void)wsi_device;
++   for (unsigned i = 0; i < ARRAY_SIZE(fmts); i++) {
++      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f) {
++         assert(f->sType == VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR);
++         f->surfaceFormat.format = fmts[i];
++         f->surfaceFormat.colorSpace = spaces[i];
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++nvk_sexos_surface_get_present_modes(VkIcdSurfaceBase *surface,
++                                    struct wsi_device *wsi_device,
++                                    uint32_t *pPresentModeCount,
++                                    VkPresentModeKHR *pPresentModes)
++{
++   (void)surface;
++   (void)wsi_device;
++   static const VkPresentModeKHR modes[] = {
++      VK_PRESENT_MODE_MAILBOX_KHR,
++      VK_PRESENT_MODE_FIFO_KHR,
++      VK_PRESENT_MODE_IMMEDIATE_KHR,
++   };
++   if (pPresentModes == NULL) {
++      *pPresentModeCount = ARRAY_SIZE(modes);
++      return VK_SUCCESS;
++   }
++   *pPresentModeCount = MIN2(*pPresentModeCount, ARRAY_SIZE(modes));
++   typed_memcpy(pPresentModes, modes, *pPresentModeCount);
++   return *pPresentModeCount < ARRAY_SIZE(modes) ? VK_INCOMPLETE : VK_SUCCESS;
++}
++
++static VkResult
++nvk_sexos_surface_get_present_rectangles(VkIcdSurfaceBase *icd_surface,
++                                         struct wsi_device *wsi_device,
++                                         uint32_t *pRectCount,
++                                         VkRect2D *pRects)
++{
++   (void)wsi_device;
++   struct nvk_sexos_icd_surface *sx = (struct nvk_sexos_icd_surface *)icd_surface;
++   uint32_t w = (sx && sx->sexos.width) ? sx->sexos.width : UINT32_MAX;
++   uint32_t h = (sx && sx->sexos.height) ? sx->sexos.height : UINT32_MAX;
++   VK_OUTARRAY_MAKE_TYPED(VkRect2D, out, pRects, pRectCount);
++   vk_outarray_append_typed(VkRect2D, &out, rect) {
++      *rect = (VkRect2D) {
++         .offset = { 0, 0 },
++         .extent = { w, h },
++      };
++   }
++   return vk_outarray_status(&out);
++}
++
++static enum sexos_swapchain_format
++vk_format_to_sexos(VkFormat fmt)
++{
++   switch (fmt) {
++   case VK_FORMAT_B8G8R8A8_UNORM:
++      return SEXOS_SWAPCHAIN_FORMAT_XRGB8888;
++   case VK_FORMAT_B8G8R8A8_SRGB:
++      return SEXOS_SWAPCHAIN_FORMAT_ARGB8888;
++   case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
++      return SEXOS_SWAPCHAIN_FORMAT_A2RGB10;
++   case VK_FORMAT_R16G16B16A16_SFLOAT:
++      return SEXOS_SWAPCHAIN_FORMAT_FP16_LINEAR_REC2020;
++   default:
++      return SEXOS_SWAPCHAIN_FORMAT_ARGB8888;
++   }
++}
++
++static enum sexos_present_mode
++vk_present_mode_to_sexos(VkPresentModeKHR mode)
++{
++   switch (mode) {
++   case VK_PRESENT_MODE_IMMEDIATE_KHR:
++      return SEXOS_PRESENT_MODE_IMMEDIATE;
++   case VK_PRESENT_MODE_MAILBOX_KHR:
++      return SEXOS_PRESENT_MODE_MAILBOX;
++   case VK_PRESENT_MODE_FIFO_KHR:
++   default:
++      return SEXOS_PRESENT_MODE_FIFO;
++   }
++}
++
++static struct wsi_image *
++nvk_sexos_swapchain_get_wsi_image(struct wsi_swapchain *wsi_chain,
++                                  uint32_t image_index)
++{
++   struct nvk_sexos_swapchain *chain = (struct nvk_sexos_swapchain *)wsi_chain;
++   return &chain->images[image_index];
++}
++
++static VkResult
++nvk_sexos_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
++                                       const VkAcquireNextImageInfoKHR *info,
++                                       uint32_t *image_index)
++{
++   (void)info;
++   struct nvk_sexos_swapchain *chain = (struct nvk_sexos_swapchain *)wsi_chain;
++   uint32_t idx = 0u;
++   enum sexos_swapchain_status st = sexos_nvk_wsi_acquire(&chain->wsi_sc, &idx);
++   if (st == SEXOS_SWAPCHAIN_ERR_OUT_OF_IMAGES)
++      return VK_NOT_READY;
++   if (st != SEXOS_SWAPCHAIN_OK)
++      return VK_ERROR_SURFACE_LOST_KHR;
++   *image_index = idx;
++   return VK_SUCCESS;
++}
++
++static VkResult
++nvk_sexos_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
++                                  uint32_t image_index,
++                                  uint64_t present_id,
++                                  const VkPresentRegionKHR *damage)
++{
++   (void)present_id;
++   (void)damage;
++   struct nvk_sexos_swapchain *chain = (struct nvk_sexos_swapchain *)wsi_chain;
++   assert(image_index < chain->base.image_count);
++
++   if (chain->base.fences && chain->base.fences[image_index] != VK_NULL_HANDLE) {
++      chain->base.wsi->WaitForFences(chain->base.device, 1,
++                                     &chain->base.fences[image_index],
++                                     VK_TRUE, UINT64_MAX);
++   }
++
++   uint8_t flags = 0u;
++   if (chain->wsi_sc.surface && chain->wsi_sc.surface->caps.supports_direct_scanout)
++      flags |= SEXOS_PRESENT_FLAG_DIRECT_SCANOUT;
++
++   struct sexos_present_token tok;
++   enum sexos_swapchain_status st = sexos_nvk_wsi_present(
++      &chain->wsi_sc, image_index, flags,
++      (const uint32_t *)chain->images[image_index].cpu_map,
++      chain->images[image_index].row_pitches[0], &tok);
++   if (st != SEXOS_SWAPCHAIN_OK)
++      return VK_ERROR_SURFACE_LOST_KHR;
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++nvk_sexos_swapchain_destroy(struct wsi_swapchain *wsi_chain,
++                            const VkAllocationCallbacks *pAllocator)
++{
++   struct nvk_sexos_swapchain *chain = (struct nvk_sexos_swapchain *)wsi_chain;
++   for (uint32_t i = 0; i < chain->base.image_count; i++) {
++      if (chain->images[i].image != VK_NULL_HANDLE)
++         wsi_destroy_image(&chain->base, &chain->images[i]);
++   }
++   sexos_nvk_wsi_destroy_swapchain(&chain->wsi_sc);
++   wsi_swapchain_finish(&chain->base);
++   vk_free(pAllocator, chain);
++   return VK_SUCCESS;
++}
++
++static VkResult
++nvk_sexos_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
++                                   VkDevice device,
++                                   struct wsi_device *wsi_device,
++                                   const VkSwapchainCreateInfoKHR *pCreateInfo,
++                                   const VkAllocationCallbacks *pAllocator,
++                                   struct wsi_swapchain **swapchain_out)
++{
++   struct nvk_sexos_icd_surface *sx = (struct nvk_sexos_icd_surface *)icd_surface;
++   assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR);
++
++   uint32_t num_images = pCreateInfo->minImageCount;
++   if (num_images < SEXOS_SWAPCHAIN_MIN_IMAGES)
++      num_images = SEXOS_SWAPCHAIN_MIN_IMAGES;
++   if (num_images > SEXOS_SWAPCHAIN_MAX_IMAGES)
++      num_images = SEXOS_SWAPCHAIN_MAX_IMAGES;
++
++   size_t size = sizeof(struct nvk_sexos_swapchain) + num_images * sizeof(struct wsi_image);
++   struct nvk_sexos_swapchain *chain =
++      vk_zalloc(pAllocator, size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!chain)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   struct wsi_cpu_image_params cpu_params = {
++      .base.image_type = WSI_IMAGE_TYPE_CPU,
++   };
++   VkResult result = wsi_swapchain_init(wsi_device, &chain->base, device,
++                                        pCreateInfo, &cpu_params.base, pAllocator);
++   if (result != VK_SUCCESS) {
++      vk_free(pAllocator, chain);
++      return result;
++   }
++
++   chain->base.destroy = nvk_sexos_swapchain_destroy;
++   chain->base.get_wsi_image = nvk_sexos_swapchain_get_wsi_image;
++   chain->base.acquire_next_image = nvk_sexos_swapchain_acquire_next_image;
++   chain->base.queue_present = nvk_sexos_swapchain_queue_present;
++   chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, pCreateInfo);
++   chain->base.image_count = num_images;
++
++   uint64_t handles[SEXOS_SWAPCHAIN_MAX_IMAGES] = { 0 };
++   void *cpu_ptrs[SEXOS_SWAPCHAIN_MAX_IMAGES] = { 0 };
++   uint32_t strides[SEXOS_SWAPCHAIN_MAX_IMAGES] = { 0 };
++
++   for (uint32_t i = 0; i < num_images; i++) {
++      result = wsi_create_image(&chain->base, &chain->base.image_info, &chain->images[i]);
++      if (result != VK_SUCCESS) {
++         nvk_sexos_swapchain_destroy(&chain->base, pAllocator);
++         return result;
++      }
++      handles[i] = (uint64_t)(uintptr_t)chain->images[i].image;
++      cpu_ptrs[i] = chain->images[i].cpu_map;
++      strides[i] = chain->images[i].row_pitches[0];
++   }
++
++   enum sexos_swapchain_status st = sexos_nvk_wsi_create_swapchain(
++      &sx->sexos,
++      vk_present_mode_to_sexos(chain->base.present_mode),
++      vk_format_to_sexos(pCreateInfo->imageFormat),
++      (uint16_t)pCreateInfo->imageExtent.width,
++      (uint16_t)pCreateInfo->imageExtent.height,
++      (uint8_t)num_images,
++      handles,
++      cpu_ptrs,
++      strides,
++      &chain->wsi_sc);
++   if (st != SEXOS_SWAPCHAIN_OK) {
++      nvk_sexos_swapchain_destroy(&chain->base, pAllocator);
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++
++   *swapchain_out = &chain->base;
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++nvk_CreateSexosSurfaceSEX(VkInstance _instance,
++                          const VkSexosSurfaceCreateInfo *pCreateInfo,
++                          const VkAllocationCallbacks *pAllocator,
++                          VkSurfaceKHR *pSurface)
++{
++   VK_FROM_HANDLE(vk_instance, instance, _instance);
++   if (!pCreateInfo || !pSurface)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   struct nvk_sexos_icd_surface *surface =
++      vk_zalloc2(&instance->alloc, pAllocator, sizeof(*surface), 8,
++                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!surface)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   surface->icd.base.platform = VK_ICD_WSI_PLATFORM_SEXOS;
++   surface->icd.surfaceId = pCreateInfo->surfaceId;
++   surface->icd.displayChannel = pCreateInfo->displayChannel;
++   surface->icd.close_fn = nvk_sexos_surface_close_cb;
++   surface->icd.close_arg = &surface->sexos;
++
++   enum sexos_swapchain_status st = sexos_nvk_wsi_open_surface(
++      pCreateInfo->surfaceId, pCreateInfo->displayChannel, &surface->sexos);
++   if (st != SEXOS_SWAPCHAIN_OK) {
++      vk_free2(&instance->alloc, pAllocator, surface);
++      return VK_ERROR_SURFACE_LOST_KHR;
++   }
++
++   *pSurface = VkIcdSurfaceBase_to_handle(&surface->icd.base);
++   return VK_SUCCESS;
++}
++#endif /* NVK_SEXOS_FULL */
++
+ VkResult
+ nvk_init_wsi(struct nvk_physical_device *pdev)
+ {
+@@ -31,7 +479,29 @@ nvk_init_wsi(struct nvk_physical_device *pdev)
+    if (result != VK_SUCCESS)
+       return result;
+ 
++#ifdef NVK_SEXOS_FULL
++   struct nvk_sexos_wsi *sexos_wsi =
++      vk_alloc(&pdev->vk.instance->alloc, sizeof(*sexos_wsi), 8,
++               VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
++   if (!sexos_wsi) {
++      wsi_device_finish(&pdev->wsi_device, &pdev->vk.instance->alloc);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++   sexos_wsi->physical_device = nvk_physical_device_to_handle(pdev);
++   sexos_wsi->alloc = &pdev->vk.instance->alloc;
++   sexos_wsi->wsi = &pdev->wsi_device;
++   sexos_wsi->base.get_support = nvk_sexos_surface_get_support;
++   sexos_wsi->base.get_capabilities2 = nvk_sexos_surface_get_capabilities2;
++   sexos_wsi->base.get_formats = nvk_sexos_surface_get_formats;
++   sexos_wsi->base.get_formats2 = nvk_sexos_surface_get_formats2;
++   sexos_wsi->base.get_present_modes = nvk_sexos_surface_get_present_modes;
++   sexos_wsi->base.get_present_rectangles = nvk_sexos_surface_get_present_rectangles;
++   sexos_wsi->base.create_swapchain = nvk_sexos_surface_create_swapchain;
++   pdev->wsi_device.wsi[VK_ICD_WSI_PLATFORM_SEXOS] = &sexos_wsi->base;
++#endif
++   /* SexOS presents by copy for now, so no image is scanned out directly. */
+    pdev->wsi_device.supports_scanout = false;
++
+    pdev->wsi_device.supports_modifiers =
+       pdev->vk.supported_extensions.table.EXT_image_drm_format_modifier;
+ 
+@@ -44,5 +514,12 @@ void
+ nvk_finish_wsi(struct nvk_physical_device *pdev)
+ {
+    pdev->vk.wsi_device = NULL;
++#ifdef NVK_SEXOS_FULL
++   if (pdev->wsi_device.wsi[VK_ICD_WSI_PLATFORM_SEXOS]) {
++      vk_free(&pdev->vk.instance->alloc,
++              pdev->wsi_device.wsi[VK_ICD_WSI_PLATFORM_SEXOS]);
++      pdev->wsi_device.wsi[VK_ICD_WSI_PLATFORM_SEXOS] = NULL;
++   }
++#endif
+    wsi_device_finish(&pdev->wsi_device, &pdev->vk.instance->alloc);
+ }
+diff --git a/src/nouveau/vulkan/nvk_wsi.h b/src/nouveau/vulkan/nvk_wsi.h
+index 6b6a0f6..eb7f82d 100644
+--- a/src/nouveau/vulkan/nvk_wsi.h
++++ b/src/nouveau/vulkan/nvk_wsi.h
+@@ -6,8 +6,19 @@
+ #define NVK_WSI_H 1
+ 
+ #include "nvk_physical_device.h"
++#ifdef NVK_SEXOS_FULL
++#include "nvkmd/sexos/sexos_nvk_wsi.h"
++#endif
+ 
+ VkResult nvk_init_wsi(struct nvk_physical_device *pdev);
+ void nvk_finish_wsi(struct nvk_physical_device *pdev);
+ 
++#ifdef NVK_SEXOS_FULL
++VKAPI_ATTR VkResult VKAPI_CALL
++nvk_CreateSexosSurfaceSEX(VkInstance _instance,
++                          const VkSexosSurfaceCreateInfo *pCreateInfo,
++                          const VkAllocationCallbacks *pAllocator,
++                          VkSurfaceKHR *pSurface);
++#endif
++
+ #endif
 diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.c b/src/nouveau/vulkan/nvkmd/nvkmd.c
 index 5e0572b..b4d397e 100644
 --- a/src/nouveau/vulkan/nvkmd/nvkmd.c
@@ -427,3 +4203,82 @@ index 71dadab..2feb9b1 100644
     /* VK_EXT_drm_format_modifier
      *
      * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index 120aa06..e0a25ab 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -350,6 +350,13 @@ wsi_DestroySurfaceKHR(VkInstance _instance,
+       return;
+    }
+ #endif
++#ifdef __sexos__
++   if (surface->platform == VK_ICD_WSI_PLATFORM_SEXOS) {
++      VkIcdSurfaceSexos *sx = (VkIcdSurfaceSexos *)surface;
++      if (sx->close_fn)
++         sx->close_fn(sx->close_arg);
++   }
++#endif
+ 
+    vk_free2(&instance->alloc, pAllocator, surface);
+ }
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index fee7090..c90568a 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -97,7 +97,7 @@ struct vk_instance;
+ 
+ struct driOptionCache;
+ 
+-#define VK_ICD_WSI_PLATFORM_MAX (VK_ICD_WSI_PLATFORM_METAL + 1)
++#define VK_ICD_WSI_PLATFORM_MAX (VK_ICD_WSI_PLATFORM_SEXOS + 1)
+ 
+ struct wsi_device {
+    /* Allocator for the instance */
+
+diff --git a/src/nouveau/compiler/nak/from_nir.rs b/src/nouveau/compiler/nak/from_nir.rs
+--- a/src/nouveau/compiler/nak/from_nir.rs
++++ b/src/nouveau/compiler/nak/from_nir.rs
+@@ -2491,9 +2491,9 @@
+                     atom_op: atom_op,
+                     atom_type: atom_type,
+                     addr_offset: offset,
+                     mem_space: MemSpace::Global(MemAddrType::A64),
+-                    mem_order: MemOrder::Strong(MemScope::System),
++                    mem_order: MemOrder::Strong(MemScope::GPU),
+                     mem_eviction_priority: MemEvictionPriority::Normal, // Note: no intrinic access
+                 });
+                 self.set_dst(&intrin.def, dst);
+             }
+@@ -2516,9 +2516,9 @@
+                     atom_op: AtomOp::CmpExch(AtomCmpSrc::Separate),
+                     atom_type: atom_type,
+                     addr_offset: offset,
+                     mem_space: MemSpace::Global(MemAddrType::A64),
+-                    mem_order: MemOrder::Strong(MemScope::System),
++                    mem_order: MemOrder::Strong(MemScope::GPU),
+                     mem_eviction_priority: MemEvictionPriority::Normal, // Note: no intrinic access
+                 });
+                 self.set_dst(&intrin.def, dst);
+             }
+
+diff --git a/src/vulkan/runtime/vk_acceleration_structure.c b/src/vulkan/runtime/vk_acceleration_structure.c
+--- a/src/vulkan/runtime/vk_acceleration_structure.c
++++ b/src/vulkan/runtime/vk_acceleration_structure.c
+@@ -243,11 +243,17 @@
+    scratch->header_offset = offset;
+    offset += sizeof(struct vk_ir_header);
+ 
++   offset = (offset + (uint32_t)requirements.keyvals_alignment - 1) &
++            ~((uint32_t)requirements.keyvals_alignment - 1);
++
+    scratch->sort_buffer_offset[0] = offset;
+    offset += requirements.keyvals_size;
+ 
+    scratch->sort_buffer_offset[1] = offset;
+    offset += requirements.keyvals_size;
++
++   offset = (offset + (uint32_t)requirements.internal_alignment - 1) &
++            ~((uint32_t)requirements.internal_alignment - 1);
+ 
+    scratch->sort_internal_offset = offset;
+    /* Internal sorting data is not needed when PLOC/LBVH are invoked,
