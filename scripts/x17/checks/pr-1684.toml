@@ -1,9 +1,9 @@
-# P10 slice 3: Vellum PDF forms and signing (megawave 6 P10). Renamed pr-N.toml once the PR has a number.
+# PR 1684: Vellum PDF forms and signing (megawave 6 P10, slice 3).
 # `vellum --forms-selftest` opens no window: it fills a form "enabled for Adobe Reader"
 # (text field and checkbox), removes the usage rights, adds a signature field, signs it
 # (P-256 test key), saves an incremental update and reads everything back. The line goes
 # to the hardware boot log, read with `hw`.
-name = "pr-p10-forms"
+name = "pr-1684"
 about = "Vellum fills, signs and reads back a Reader-extended PDF form on the x17"
 proof = "P10"
 
