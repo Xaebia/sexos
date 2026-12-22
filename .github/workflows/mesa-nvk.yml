@@ -85,9 +85,10 @@ jobs:
         cd "$RUNNER_TEMP/mesa"
         tar -xf mesa.tar.xz "mesa-${MESA_VERSION}/src/vulkan/registry/vk.xml" "mesa-${MESA_VERSION}/include/vulkan" "mesa-${MESA_VERSION}/include/vk_video"
         bash "$GITHUB_WORKSPACE/crates/sex-crossdress-vk/gen/check.sh" "$RUNNER_TEMP/mesa/mesa-${MESA_VERSION}"
-    - name: A Windows Vulkan triangle through the bridge (host process, then a Crossdress cell)
+    - name: A Windows Vulkan triangle through the bridge (host process, a Crossdress cell, vulkan-1.dll under Wine's loader)
       run: |
         set -o pipefail
+        export CROSSDRESS_WINE_DIR="$(bash scripts/fetch_wine_pe.sh)"
         CROSSDRESS_VK_REQUIRE=1 CROSSDRESS_VK_INCLUDE="$RUNNER_TEMP/mesa/mesa-${MESA_VERSION}/include" \
           cargo test --locked -p sex-crossdress-vk -- --nocapture --test-threads=1 2>&1 | grep -E '^\[vk\.|^SKIP|^test |^test result|FAILED|panicked|^error'
   pilot:

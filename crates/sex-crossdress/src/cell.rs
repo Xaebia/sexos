@@ -112,7 +112,7 @@ impl Map {
 pub struct Lent { pub va: u64, pub pages: u64, pub gpa: u64, pub host: u64, pub write: bool }
 
 /// Where lent host memory appears in the guest.
-pub const LEND_VA: u64 = 0x0000_0300_0000_0000;
+pub const LEND_VA: u64 = 0x0000_0400_0000_0000;
 /// Lent memory gets guest-physical addresses from here up (or from the end of a bigger RAM).
 pub const LEND_GPA: u64 = 1 << 32;
 
@@ -253,9 +253,13 @@ impl Cell {
     /// `read` and `write` do not reach lent memory: the host has it at `Lent::host`.
     pub fn lend(&mut self, host: u64, pages: u64, write: bool) -> Result<u64, Error> {
         let bytes = pages.checked_mul(PAGE).ok_or(Error::BadRange)?;
-        let (va, gpa) = self.next_lend;
+        let (mut va, gpa) = self.next_lend;
+        if pages == 0 || host % PAGE != 0 { return Err(Error::BadRange); }
+        // The range above LEND_VA is the loans' by convention only: step over anything
+        // the program was given there in the meantime.
+        while va.checked_add(bytes).is_some_and(|end| end <= USER_TOP + 1) && self.is_taken(va, bytes) { va += 16 * PAGE; }
         let end = va.checked_add(bytes).ok_or(Error::BadRange)?;
-        if pages == 0 || host % PAGE != 0 || end > USER_TOP + 1 || self.is_taken(va, bytes) { return Err(Error::BadRange); }
+        if end > USER_TOP + 1 { return Err(Error::BadRange); }
         let access = if write { Access::USER_RW } else { Access::USER_RO };
         for i in 0..pages {
             let slot = self.pte(va + i * PAGE)?;

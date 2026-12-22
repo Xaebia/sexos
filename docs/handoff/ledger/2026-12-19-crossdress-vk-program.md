@@ -48,3 +48,14 @@ Megawave 6 lane P12 (#1557). Follows `2026-12-19-crossdress-vulkan-bridge.md`.
 - One window: every surface presents into the program's single window, the HWND is
   not looked at. Wine's window stack in the cell comes with G4.
 - Presents are CPU copies (as for every NVK window today).
+
+## 2026-12-22: vulkan-1.dll under Wine's loader
+
+- `crates/sex-crossdress-vk/guest/build_dll.sh` builds the guest functions as
+  `vulkan-1.dll` (imports nothing) and, for the test, `vk_triangle_dll.exe`, which
+  imports it. `tests/wine.rs` puts the DLL in the cell's `C:\windows\system32`; Wine's
+  ntdll loader finds it and fixes the program's imports, and the triangle passes on
+  lavapipe (224 calls, none refused). This is the way DXVK and VKD3D will reach it.
+- Found by that test: lent memory started at the guest address where Wine's NLS tables
+  are mapped, so vkMapMemory failed in every Wine process. `LEND_VA` moved to
+  0x400_0000_0000 and `Cell::lend` now steps over anything already mapped there.

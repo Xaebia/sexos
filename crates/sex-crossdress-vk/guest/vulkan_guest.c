@@ -33,6 +33,11 @@ void *memcpy(void *d, const void *s, uint64_t n)
     while (n--) *p++ = *q++;
     return d;
 }
+#ifdef CROSSDRESS_VK_DLL
+// The linker wants this from anything that uses floating point; in a program the
+// program's own start file has it.
+int _fltused = 1;
+#endif
 int _DllMainCRTStartup(void *instance, uint32_t reason, void *reserved)
 {
     (void)instance; (void)reason; (void)reserved;
