@@ -918,3 +918,87 @@ fn pypdf_reads_our_output_if_available() {
     assert!(out.status.success(), "pypdf failed: {}", String::from_utf8_lossy(&out.stderr));
     assert!(text.starts_with("8 Ada"), "{text}");
 }
+
+/// A Reader-extended form (`/Perms /UR3`, as on government forms): locked until the
+/// usage rights are dropped, then filled like any form; the update removes only /UR3.
+#[test]
+fn reader_extended_form_fills_after_dropping_usage_rights() {
+    let pdf = fixtures::build(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> /Perms << /UR3 6 0 R >> >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>".into()),
+        (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>".into()),
+        (4, "<< /Type /Annot /Subtype /Widget /T (name) /FT /Tx /Rect [20 20 100 40] /F 4 /P 3 0 R >>".into()),
+        (6, "<< /Type /Sig /ByteRange [0 1 2 3] /Contents <0000> /Reference [<< /TransformMethod /UR3 >>] >>".into()),
+    ], Style::Table, 1);
+    let mut editor = Editor::open(pdf.clone()).unwrap();
+    assert_eq!(editor.edit_rights(), Ok(EditRights::Locked));
+    assert!(editor.set_field("name", FieldValue::Text("x".into())).is_err());
+    assert_eq!(editor.drop_usage_rights(), Ok(true));
+    assert_eq!(editor.drop_usage_rights(), Ok(false));
+    assert_eq!(editor.edit_rights(), Ok(EditRights::Free));
+    editor.set_field("name", FieldValue::Text("Filled".into())).unwrap();
+    let saved = editor.save_incremental().unwrap();
+    assert!(saved.starts_with(&pdf), "an incremental update keeps the original bytes");
+    let back = lopdf::Document::load_mem(&saved).unwrap();
+    assert!(back.catalog().unwrap().get(b"Perms").is_err(), "/Perms went with its only entry");
+    assert_eq!(Editor::open(saved).unwrap().fields().unwrap()[0].value, FieldValue::Text("Filled".into()));
+}
+
+fn certified(p: u8, extra_signed_field: bool) -> Vec<u8> {
+    let fields = if extra_signed_field { "[4 0 R 5 0 R 7 0 R]" } else { "[4 0 R 5 0 R]" };
+    let mut objects = vec![
+        (1, format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields {fields} /SigFlags 3 >> /Perms << /DocMDP 6 0 R >> >>")),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>".into()),
+        (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R 5 0 R] >>".into()),
+        (4, "<< /Type /Annot /Subtype /Widget /T (name) /FT /Tx /Rect [20 20 100 40] /F 4 /P 3 0 R >>".into()),
+        (5, "<< /Type /Annot /Subtype /Widget /T (author) /FT /Sig /V 6 0 R /Rect [0 0 0 0] /F 132 /P 3 0 R >>".into()),
+        (6, format!("<< /Type /Sig /ByteRange [0 1 2 3] /Contents <0000> /Reference [<< /Type /SigRef /TransformMethod /DocMDP /TransformParams << /Type /TransformParams /P {p} /V /1.2 >> >>] >>")),
+    ];
+    if extra_signed_field {
+        objects.push((7, "<< /T (approver) /FT /Sig /V 8 0 R >>".into()));
+        objects.push((8, "<< /Type /Sig /ByteRange [0 1 2 3] /Contents <0000> >>".into()));
+    }
+    fixtures::build(&objects, Style::Table, 1)
+}
+
+/// A certified document allows what its DocMDP level says: P=2 filling and signing,
+/// P=3 also annotations, P=1 nothing; an extra approval signature still locks it.
+#[test]
+fn certification_levels_decide_what_may_change() {
+    let highlight = NewAnnot { kind: AnnotKind::Highlight { rects: vec![[18.0, 145.0, 140.0, 170.0]] }, style: AnnotStyle::default() };
+
+    let mut p2 = Editor::open(certified(2, false)).unwrap();
+    assert_eq!(p2.edit_rights(), Ok(EditRights::FillAndSign { annotations: false }));
+    p2.set_field("name", FieldValue::Text("Filled".into())).unwrap();
+    assert!(p2.add_annotation(0, &highlight).is_err());
+    assert!(p2.add_signature_field(0, "New", [20.0, 50.0, 80.0, 70.0]).is_err(), "new fields change the certified form");
+    let saved = p2.save_incremental().unwrap();
+    assert_eq!(Editor::open(saved).unwrap().fields().unwrap().iter().find(|f| f.name == "name").unwrap().value, FieldValue::Text("Filled".into()));
+
+    let mut p3 = Editor::open(certified(3, false)).unwrap();
+    assert_eq!(p3.edit_rights(), Ok(EditRights::FillAndSign { annotations: true }));
+    p3.add_annotation(0, &highlight).unwrap();
+
+    let mut p1 = Editor::open(certified(1, false)).unwrap();
+    assert_eq!(p1.edit_rights(), Ok(EditRights::Locked));
+    assert!(p1.set_field("name", FieldValue::Text("x".into())).is_err());
+
+    let mut approved = Editor::open(certified(2, true)).unwrap();
+    assert_eq!(approved.edit_rights(), Ok(EditRights::Locked));
+    assert!(approved.set_field("name", FieldValue::Text("x".into())).is_err());
+}
+
+/// Rewriting a page (here: adding a signature widget) keeps its numbers exact.
+#[test]
+fn rewritten_objects_keep_every_digit() {
+    let pdf = fixtures::build(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+        (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.303937007874 841.889763779528] >>".into()),
+    ], Style::Table, 1);
+    let mut editor = Editor::open(pdf).unwrap();
+    editor.add_signature_field(0, "Sig", [36.0, 36.0, 216.0, 72.0]).unwrap();
+    let saved = editor.save_incremental().unwrap();
+    let back = Editor::open(saved).unwrap();
+    assert_eq!(back.page_info(0).unwrap().media_box, [0.0, 0.0, 595.303937007874, 841.889763779528]);
+}

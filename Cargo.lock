@@ -2635,8 +2635,12 @@ version = "0.1.0"
 dependencies = [
  "burlesque-core",
  "gridcraft-engine",
+ "hayro",
+ "lopdf",
+ "p256",
  "roxmltree 0.21.2",
  "serde_json",
+ "vellum-edit",
  "wordcraft-engine",
  "zip 3.0.0",
 ]
