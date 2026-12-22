@@ -110,6 +110,7 @@ pub const DISPLAY: &[Group] = &[
     ] },
     Group { title: "Night Light", note: "", rows: &[
         row(id::NIGHT_LIGHT, "Warmth", "Warmer colours are easier on the eyes at night", Ctl::Slider("Off", "Warm", Fmt::Level)),
+        row(id::NIGHT_SCHEDULE, "When", "Evenings warms up from 7 PM and cools down by 7 AM, by the clock's time zone", Ctl::Seg(&["Always", "Evenings"])),
     ] },
 ];
 
