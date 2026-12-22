@@ -160,6 +160,9 @@ pub(super) struct Service<'a> {
     /// Hotpath counters for rate-limiting serial logs.
     kick_count: u64,
     wait_done_count: u64,
+    /// GPFIFO fetch index last seen with work pending, and since when (ticks).
+    stall_get: u32,
+    stall_since: u64,
 }
 
 struct ServiceRings<'s> {
@@ -244,6 +247,8 @@ impl ServiceGpu<'_, '_> {
 
 /// How long a full ring may take to drain before the batch's context is lost.
 const ROOM_MS: u64 = 1_000;
+/// How long the GPU may fetch nothing while work is published before the channel is lost.
+const STALL_MS: u64 = 5_000;
 
 impl Gpu for ServiceGpu<'_, '_> {
     fn exec(&mut self, _: usize, va: u64, bytes: u32, no_prefetch: bool) -> Result<(), ()> {
@@ -465,6 +470,8 @@ impl<'a> Service<'a> {
             page_base: 0,
             kick_count: 0,
             wait_done_count: 0,
+            stall_get: u32::MAX,
+            stall_since: 0,
         })
     }
 
@@ -1120,6 +1127,24 @@ impl<'a> Service<'a> {
             log!("{} phase=kick_events reason={:?}", LABEL, error);
             return v3::LOST;
         }
+        // A channel whose GPU fetch index stops with work published (x17 v611: head
+        // 106 for 60 s, 4.3 million kicks) is lost after STALL_MS rather than waited
+        // on for good; the line names the entry it is stuck behind.
+        if let Ok((get, put, entry)) = self.channel.fifo_state(bar0) {
+            let now = sex_pdx::get_ticks();
+            if get == put || get != self.stall_get {
+                self.stall_get = if get == put { u32::MAX } else { get };
+                self.stall_since = now;
+            } else if now.wrapping_sub(self.stall_since) > STALL_MS {
+                log!(
+                    "{} phase=channel_stalled get={} put={} entry={:#018x} va={:#x} dwords={} ms={} caller={} slot={}",
+                    LABEL, get, put, entry, (entry & 0xffff_fffc) | (((entry >> 32) & 0xff) << 32),
+                    (entry >> 42) & 0x1f_ffff, now.wrapping_sub(self.stall_since), caller_pd, slot
+                );
+                self.stall_since = now;
+                return v3::LOST;
+            }
+        }
         let mut sealed = [0u64; MAX_CONTEXTS];
         for k in 0..MAX_CONTEXTS {
             if let Some(c) = self.contexts[k] {
@@ -1155,7 +1180,7 @@ impl<'a> Service<'a> {
             }
         }
         self.kick_count = self.kick_count.wrapping_add(1);
-        if self.kick_count <= 4 || self.kick_count % 256 == 0 || matches!(drained, Drain::Lost(_)) {
+        if self.kick_count <= 4 || self.kick_count % 65_536 == 0 || matches!(drained, Drain::Lost(_)) {
             log!(
                 "{} phase=kick slot={} drained={:?} head={:?} sealed={:?} put={} published={} n={}",
                 LABEL,
