@@ -20,7 +20,9 @@ use noir::{
 };
 use sex_app::{files, Event, Window};
 use sex_crossdress::clap::{self, ClapPlugin, ParamChange};
+use sex_crossdress::launch_args::{parse_launch_line, LaunchOptions};
 use sex_crossdress::process::{Host, Stop, WinProcess};
+use sex_crossdress::winevulkan::{SexosKernelPdx, SexosLiveVulkanBackend, VulkanBackend};
 use sex_pdx::app_pointer::Kind as PointerKind;
 use sex_pdx::vm::{self, Exit, State};
 use sex_theme::candy_ui::{fill_rounded_rect, ButtonState, ButtonStyle};
@@ -169,6 +171,8 @@ struct Program<'a> {
     mouse: (i32, i32),
     mouse_down: bool,
     hovered: Option<usize>,
+    launch_opts: LaunchOptions,
+    vk_backend: SexosLiveVulkanBackend<SexosKernelPdx>,
 }
 
 impl Program<'_> {
@@ -428,11 +432,46 @@ impl Host for Program<'_> {
         self.show(b"Crossdress: Windows program running.");
     }
     fn now_ms(&mut self) -> u64 { sex_pdx::get_ticks().saturating_sub(self.t0) }
-    fn sleep(&mut self, ms: u32) { let _ = sex_pdx::sys_wait_self_ticks((ms as u64).clamp(1, 64)); }
+    fn sleep(&mut self, ms: u32) {
+        let _ = self.closing();
+        let _ = sex_pdx::sys_wait_self_ticks((ms as u64).clamp(1, 64));
+        let _ = self.closing();
+    }
     fn keep_going(&mut self) -> bool {
         self.polls = self.polls.wrapping_add(1);
         if self.polls % 64 != 0 { return true; }
         !self.closing()
+    }
+    fn create_window(&mut self, _title: &str, _width: u32, _height: u32, _style: u32) -> u64 {
+        (self.window.task as u64).max(1)
+    }
+    fn present_surface(&mut self, _surface_id: u64, _width: u32, _height: u32, _image_index: u32) {
+        let (w, h) = window_dims(self.window);
+        self.window.show_pixels(w, h);
+    }
+    fn display_metrics(&mut self) -> (u32, u32, u32) {
+        let (w, h) = window_dims(self.window);
+        let refresh_hz = sex_pdx::pdx_call_checked(
+            sex_pdx::SLOT_DISPLAY,
+            sex_pdx::gpu_direct::OP_SWAPCHAIN_QUERY_CAPS,
+            self.window.surface(),
+            0,
+            0,
+        )
+        .ok()
+        .and_then(|packed| {
+            if (packed & (1u64 << 63)) != 0 {
+                None
+            } else {
+                let hz = ((packed >> 48) & 0xFFFF) as u32;
+                (hz > 0).then_some(hz.min(360))
+            }
+        })
+        .unwrap_or(60);
+        (w as u32, h as u32, refresh_hz)
+    }
+    fn vulkan_backend(&mut self) -> Option<&mut dyn VulkanBackend> {
+        Some(&mut self.vk_backend)
     }
 }
 
@@ -478,6 +517,7 @@ fn windows(p: &mut Program, exe: &[u8]) -> Result<Stop, (&'static str, u64)> {
     let cell_mib = p.cell_mib;
     let ram = Ram::new(cell_mib << 20).ok_or(("cell_ram", cell_mib as u64))?;
     let mut proc = WinProcess::load(ram, exe).map_err(|_| ("load", 0))?;
+    proc.configure_launch(&p.launch_opts).map_err(|_| ("launch_env", 0))?;
     p.telemetry.mode = "Win64 PE32+".into();
     p.telemetry.base = proc.base;
     p.telemetry.entry = proc.entry;
@@ -500,6 +540,19 @@ fn windows(p: &mut Program, exe: &[u8]) -> Result<Stop, (&'static str, u64)> {
         Ok(proc.run(&mut vcpu, p))
     })();
     vm::destroy(machine).map_err(|s| ("destroy", s))?;
+    let vk_tel = p.vk_backend.telemetry();
+    p.vk_backend.teardown();
+    if vk_tel.frames_presented > 0 {
+        sex_pdx::serial_record!(
+            "[crossdress.dxvk.telemetry] presents={} on_budget={} avg_us={} max_us={} starved={} supersedes={} teardown=ok",
+            vk_tel.frames_presented,
+            vk_tel.on_budget_frames,
+            vk_tel.avg_frame_us,
+            vk_tel.max_frame_us,
+            vk_tel.starved_acquires,
+            vk_tel.mailbox_supersedes
+        );
+    }
     let stop = result?;
     if !p.line.is_empty() { p.finish_line(); }
     let (why, code) = stop_line(&stop);
@@ -675,7 +728,16 @@ pub extern "C" fn _start() -> ! {
     let mut buf = [0u8; sex_pdx::fs::ARGS_MAX];
     let line = files::args(&mut window, &mut buf).to_vec();
     sex_pdx::serial_record!("[crossdress.start] target={} task={} args_len={}", window.target, window.task, line.len());
-    let path: Vec<u8> = line.split(|&c| c == b' ').find(|w| !w.is_empty()).map(|w| w.to_vec()).unwrap_or_default();
+    let line_str = String::from_utf8_lossy(&line).into_owned();
+    let launch_opts = parse_launch_line(&line_str);
+    let path: Vec<u8> = launch_opts.exe_path.as_bytes().to_vec();
+    sex_pdx::serial_record!(
+        "[crossdress.launch] exe={} profile={:?} env_count={} args_count={}",
+        launch_opts.exe_path,
+        launch_opts.profile,
+        launch_opts.env.len(),
+        launch_opts.exe_args.len()
+    );
 
     let initial_idx = if path == b"plugin" || path.ends_with(b".clap") {
         1
@@ -704,6 +766,8 @@ pub extern "C" fn _start() -> ! {
         mouse: (-1, -1),
         mouse_down: false,
         hovered: None,
+        launch_opts,
+        vk_backend: SexosLiveVulkanBackend::new(SexosKernelPdx),
     };
 
     run_target(&mut p, &path);

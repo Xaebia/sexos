@@ -375,6 +375,10 @@ pub extern "C" fn trampoline_main() {
             if caller==3||msg.arg2==sex_pdx::app_permissions::VERB_GET{let word=crate::program_store::handle_permissions([msg.arg0,msg.arg1],msg.arg2);reply_fast_queued!(caller,word);}
             continue;
         }
+        if let Some(word)=crate::sexport_titles::handle(caller,msg.type_id,msg.arg0,msg.arg1,msg.arg2){
+            reply_fast_queued!(caller,word);
+            continue;
+        }
         if msg.type_id==sex_pdx::document::OP{
             if let Some(r)=sex_pdx::document::Request::decode(msg.arg0,msg.arg1,msg.arg2){
                 let live=document_caller_live(caller);

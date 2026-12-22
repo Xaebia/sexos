@@ -10,7 +10,8 @@
 //!   mixing thread is a sex-libc pthread, so it runs on one of the program's workers.
 //! * timers: sex-libc's `clock_gettime` and `nanosleep`.
 //!
-//! Joysticks, haptics, sensors, HIDAPI, OpenGL/Vulkan and shared objects are off.
+//! Joysticks, USB/BT game controllers (HIDAPI mapping), Vulkan (`VK_SEXOS_surface`),
+//! timers, video and audio are enabled; OpenGL and shared objects are off.
 //!
 //! The C side (crates/sex-sdl/c) calls the `extern "C"` functions below. Nothing here
 //! goes past the program's own window and sound ring, so SDL holds only the authority
@@ -18,6 +19,10 @@
 //!
 //! A program uses it with `use sex_sdl as _;`. Its build script finds SDL's headers in
 //! `DEP_SDL2_INCLUDE` (`#include <SDL.h>`).
+pub mod controller;
+pub mod vulkan;
+
+#[cfg(target_os = "hermit")]
 use sex_libc as _;
 
 #[cfg(target_os = "hermit")]
@@ -59,13 +64,32 @@ mod shim {
     #[no_mangle]
     pub unsafe extern "C" fn sex_sdl_window_size(w: *mut i32, h: *mut i32) {
         let (width, height) = window().size();
+        crate::vulkan::set_drawable_size(width as i32, height as i32);
         unsafe { *w = width as i32; *h = height as i32; }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sex_sdl_window_surface_id() -> u64 {
+        window().surface()
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn sex_sdl_window_drawable_size(w: *mut i32, h: *mut i32) {
+        let (width, height) = window().size();
+        crate::vulkan::set_drawable_size(width as i32, height as i32);
+        if !w.is_null() { unsafe { *w = width as i32 }; }
+        if !h.is_null() { unsafe { *h = height as i32 }; }
     }
 
     static PRESENTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
     #[no_mangle]
     pub extern "C" fn sex_sdl_window_present(w: i32, h: i32) {
+        let now_us = sex_std::sex_pdx::get_ticks().saturating_mul(1000);
+        let wait_us = crate::vulkan::record_window_present(now_us);
+        if wait_us >= 1000 {
+            let _ = sex_std::sex_pdx::sys_wait_self_ticks(wait_us / 1000);
+        }
         let window = window();
         window.show_pixels(w.max(0) as usize, h.max(0) as usize);
         // The first frames and then one in a thousand, so a game does not flood the record.
@@ -80,9 +104,33 @@ mod shim {
         window().title(bytes);
     }
 
+    fn drain_app_gamepads() {
+        while let Some(ev) = sex_app::gamepad::poll() {
+            match ev {
+                sex_app::gamepad::PadEvent::Attach(info) => {
+                    crate::controller::push_live_attach(
+                        info.dev_id,
+                        info.bus,
+                        info.vendor,
+                        info.product,
+                        info.version,
+                    );
+                }
+                sex_app::gamepad::PadEvent::Report { dev_id, len, data } => {
+                    crate::controller::push_live_report(dev_id, data[..len as usize].to_vec());
+                }
+                sex_app::gamepad::PadEvent::Detach(dev_id) => {
+                    crate::controller::detach_live_device(dev_id);
+                }
+            }
+        }
+    }
+
     #[no_mangle]
     pub unsafe extern "C" fn sex_sdl_poll(out: *mut SexSdlEvent) -> i32 {
-        let Some(event) = window().poll() else { return 0 };
+        let polled = window().poll();
+        drain_app_gamepads();
+        let Some(event) = polled else { return 0 };
         let mut e = SexSdlEvent { kind: 0, code: 0, shift: 0, control: 0, text: 0, x: 0, y: 0, buttons: 0, pointer: 0, detail: 0 };
         match event {
             Event::Key(key) => {

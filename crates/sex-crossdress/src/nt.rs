@@ -643,5 +643,11 @@ pub fn unix_call(p: &mut WinProcess, regs: &Regs, host: &mut impl Host) -> Outco
             _ => {}
         }
     }
+    if handle == crate::winevulkan::WINEVULKAN_UNIXLIB {
+        return crate::winevulkan::unix_call(p, code, args, host);
+    }
+    if handle == crate::window::USER32_UNIXLIB {
+        return crate::window::unix_call(p, code, args, host);
+    }
     Outcome::Stop(Stop::Unimplemented { dll: alloc::format!("unixlib#{handle:#x}"), name: alloc::format!("code {code}") })
 }
