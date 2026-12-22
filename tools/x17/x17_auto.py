@@ -21,6 +21,10 @@ Every 20 s:
      stranded x17 needs Andreas at the machine). Table in done/NAME/results.md.
      A models request {"models": true} writes every *.gguf in ~/Projects/Sex/models to the
      x17's /models/ the same way (for Zebra's GPU checks).
+     A stage request NAME.json = {"stage": true} writes every file under
+     sexwork/x17-auto/stage/NAME/{bin,data,models}/ to the same path on the x17, also through
+     the bridge. For test programs over tether push-file's 16 MiB limit. Links are skipped, so
+     only files really placed in that folder leave the Mac.
 Only numbers and booleans are read from a request; nothing in it is run as a command.
 
 Updates: the helper runs from ~/Projects/Sex/sexwork/x17-auto/x17_auto.py. Every 10 minutes it
@@ -42,6 +46,8 @@ BRIDGE_PIN = '482910'  # the pairing PIN the x17's Tether app already knows (And
 STATUS = AUTO / 'status.json'
 RELEASE = AUTO / 'x17_release.py'  # merged master's copy, see update_from_master
 MODELS = SEX / 'models'  # GGUF files copied to the x17's /models/ by a models request
+STAGE = AUTO / 'stage'  # files a stage request copies to the x17
+STAGE_ROOTS = ('bin', 'data', 'models')  # top folders on the x17 a stage request may write
 KIT_ARTIFACT = 'x17-selfbuild-kit'
 # artifact file (inside its work folders) -> path on the x17 (Self-build thread, 12-18)
 KIT_FILES = {
@@ -262,6 +268,47 @@ def handle_models(req: Path, name: str):
     log(f'{name}: exit {rc}')
 
 
+def stage_files(root: Path):
+    """(local, x17 path) for each plain file under root's allowed top folders; links skipped."""
+    found = []
+    if root.is_symlink():
+        return found
+    for top in STAGE_ROOTS:
+        for folder, dirs, files in os.walk(root / top, followlinks=False):
+            folder = Path(folder)
+            if folder.is_symlink():
+                dirs[:] = []
+                continue
+            dirs.sort()
+            for f in sorted(files):
+                local = folder / f
+                if local.is_file() and not local.is_symlink() and not f.startswith('._') and f != '.DS_Store':
+                    found.append((local, '/' + local.relative_to(root).as_posix()))
+    return found
+
+
+def handle_stage(req: Path, name: str):
+    write_status(state='stage', request=name)
+    log(f'{name}: stage')
+    rc = 0
+    with open(DONE / f'{name}.log', 'w') as out:
+        files = stage_files(STAGE / name)
+        if not files:
+            out.write(f'[stage] nothing in {STAGE / name}\n')
+            rc = 1
+        end = time.time() + 900
+        while files and time.time() < end and not bridge_connected():
+            ensure_bridge(); time.sleep(10)
+        for local, remote in files:
+            ok, reply = bridge_write(local, remote)
+            out.write(f'[stage] {remote} {local.stat().st_size} bytes: {"ok" if ok else reply}\n'); out.flush()
+            rc = rc or (0 if ok else 1)
+        out.write(f'[auto] exit {rc}\n')
+    req.rename(DONE / req.name)
+    write_status(state='idle', last=name, last_rc=rc)
+    log(f'{name}: exit {rc}')
+
+
 def handle(req: Path):
     name = req.stem
     try:
@@ -272,6 +319,8 @@ def handle(req: Path):
             return handle_kit(req, name, int(d['run']))
         if d.get('models') is True:
             return handle_models(req, name)
+        if d.get('stage') is True:
+            return handle_stage(req, name)
         run, version = int(d['run']), int(d['version'])
         nvidia, no_programs = bool(d.get('nvidia', False)), bool(d.get('no_programs', False))
         skip_update = bool(d.get('skip_update', False))
