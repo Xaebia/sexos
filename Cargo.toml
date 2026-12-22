@@ -49,6 +49,7 @@ members = [
     "apps/view",
     "apps/wasm",
     "apps/heaptest",
+    "apps/worldprobe",
     "apps/jit",
     "apps/threads",
     "apps/monitor",
