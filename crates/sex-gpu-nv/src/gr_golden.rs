@@ -458,6 +458,19 @@ impl<'a> GoldenContext<'a> {
         self.epoch.borrow().gr_context_slots_used()
     }
 
+    /// Return exact per-lane GR-context slots after the lane's verified
+    /// teardown. See `HostVramEpoch::release_gr_context_slots_after_teardown`
+    /// for the safety precondition (quiescent DMA and no live object access).
+    ///
+    /// # Safety
+    /// Call only after the lane owning these extents has stopped its channel,
+    /// freed its RM tree/VAS and verified all work is quiescent.
+    pub unsafe fn release_child_slots_after_teardown(&self, slots: &[usize])
+        -> Result<(), Error>
+    {
+        self.epoch.borrow_mut().release_gr_context_slots_after_teardown(slots)
+    }
+
     /// Submit golden context promotion only after the caller has mapped all
     /// non-private buffers in this golden channel's VAS. `mapped_va[7]` (ID 10)
     /// must be `None`; every other slot has a private GPU VA. This does not

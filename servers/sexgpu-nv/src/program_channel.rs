@@ -798,6 +798,9 @@ struct OpenedLane {
     tree: RmTree,
     reservation: HostChannelReservation,
     route: GrRoute,
+    /// Exact DisplayVram GR-context slots held by this generation: VAS tables,
+    /// MAIN context, PATCH context, page-table pool, ProgramVram pool.
+    gr_slots: [usize; 5],
 }
 
 /// Live production NVK v3 runtime initialized inside `release_when_asked` /
@@ -821,6 +824,12 @@ pub(super) struct LiveNvkV3<'a> {
     reservation: HostChannelReservation,
     route: GrRoute,
     quarantined: bool,
+    /// DisplayVram GR-context slots owned by the current generation. Returned
+    /// after verified teardown so a rebuild can reuse exactly the same slots.
+    gr_slots: [usize; 5],
+    /// One-shot transition log: a quarantined lane may receive thousands of
+    /// LOST calls, but `lane_quarantined` should appear at most once per state.
+    quarantine_logged: bool,
 }
 
 /// The production NVK v3 surface: one shared boot host and one or two
@@ -857,6 +866,9 @@ impl<'a> LiveNvkV3<'a> {
     pub(super) fn teardown_owned_lane(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0)
         -> Result<ProgramSlot, Error>
     {
+        if self.tree.is_none() {
+            return Err(Error::Gsp("lane teardown already completed or claim is missing"));
+        }
         let client = self.client;
         self.service.set_irq_masked(bar0, true);
         stop_fresh_gr_channel(session, bar0, &mut self.clock, client, self.channel)?;
@@ -885,11 +897,18 @@ impl<'a> LiveNvkV3<'a> {
         };
         let channels = unsafe { &mut *(*self.host).channels };
         channels.release_after_teardown(&self.reservation)?;
+        // The VAS/root FREE replies and their quiet windows are the existing
+        // verified-teardown point. Return the generation's five GR-context
+        // slots before opening a fresh generation on this same ProgramSlot.
+        let released_slots = self.gr_slots;
+        unsafe { (*self.host).golden.release_child_slots_after_teardown(&released_slots)?; }
+        self.gr_slots = [usize::MAX; 5];
+        let gr_slots_used = unsafe { (*self.host).golden.gr_context_slots_used() };
         self.vas_attached = false;
         self.quarantined = true;
         log!(
-            "{} phase=lane_teardown slot={} generation={} freed=object,peers,channel,vas,root userd_released=1 tree_claim_returned=1",
-            LABEL, slot.index(), self.generation
+            "{} phase=lane_teardown slot={} generation={} freed=object,peers,channel,vas,root userd_released=1 tree_claim_returned=1 gr_slots_released={} gr_slots_used={}",
+            LABEL, slot.index(), self.generation, released_slots.len(), gr_slots_used
         );
         Ok(slot)
     }
@@ -904,10 +923,20 @@ impl<'a> LiveNvkV3<'a> {
             return Err(Error::Gsp("lane rebuild requires a completed owned teardown"));
         }
         let generation = self.generation.checked_add(1).ok_or(Error::Gsp("lane generation exhausted"))?;
-        let opened = open_lane_generation(
+        let opened = match open_lane_generation(
             unsafe { &mut *self.host }, session, bar0, &mut self.clock, chip, self.slot,
             generation, self.lane,
-        )?;
+        ) {
+            Ok(opened) => opened,
+            Err(error) => {
+                let gr_slots_used = unsafe { (*self.host).golden.gr_context_slots_used() };
+                log!(
+                    "{} phase=lane_rebuild_open_failed slot={} generation={} error={:?} gr_slots_used={} lane_dead=1",
+                    LABEL, self.slot.index(), generation, error, gr_slots_used
+                );
+                return Err(error);
+            }
+        };
         self.service = opened.service;
         self.client = opened.client;
         self.channel = opened.channel;
@@ -916,8 +945,10 @@ impl<'a> LiveNvkV3<'a> {
         self.tree = Some(opened.tree);
         self.reservation = opened.reservation;
         self.route = opened.route;
+        self.gr_slots = opened.gr_slots;
         self.generation = generation;
         self.quarantined = false;
+        self.quarantine_logged = false;
         Ok(())
     }
 
@@ -1023,8 +1054,11 @@ impl NvkV3Runtime {
             return v3::BUSY;
         };
         if lane.quarantined {
-            log!("{} phase=lane_quarantined lane={} slot={} caller={}",
-                LABEL, lane.lane, lane.slot.index(), m.caller_pd);
+            if !lane.quarantine_logged {
+                log!("{} phase=lane_quarantined lane={} slot={} caller={} repeated=suppressed",
+                    LABEL, lane.lane, lane.slot.index(), m.caller_pd);
+                lane.quarantine_logged = true;
+            }
             return v3::LOST;
         }
         if opening {
@@ -1303,6 +1337,8 @@ pub(super) fn try_open_v3_service(
         reservation: lane.reservation,
         route: lane.route,
         quarantined: false,
+        gr_slots: lane.gr_slots,
+        quarantine_logged: false,
     }));
     #[cfg(feature = "nvk-v3-multilane")]
     {
@@ -1327,6 +1363,8 @@ pub(super) fn try_open_v3_service(
                     reservation: extra.reservation,
                     route: extra.route,
                     quarantined: false,
+                    gr_slots: extra.gr_slots,
+                    quarantine_logged: false,
                 }));
                 log!("{} phase=multilane ready lanes=2", LABEL);
             }
@@ -1383,6 +1421,11 @@ fn open_lane_generation(
         golden_ref.plan().requirements,
         CONTEXT_VA,
     )?);
+    let private_slots = owner_ctx.private_gr_slots();
+    let mut gr_slots = [0usize; 5];
+    gr_slots[0] = tables_b.slot();
+    gr_slots[1] = private_slots[0];
+    gr_slots[2] = private_slots[1];
     let scratch = unsafe { &mut *core::ptr::addr_of_mut!(ZERO_PAGE) };
     unsafe { owner_ctx.stage_private_memory(bar0, scratch)? };
 
@@ -1454,6 +1497,7 @@ fn open_lane_generation(
     wait_child_quiet(session, bar0, clock)?;
 
     let pt_pool_res = golden_ref.reserve_child_buffer(128 * CHUNK, CHUNK)?;
+    gr_slots[3] = pt_pool_res.slot();
     let pt_ext = pt_pool_res.extent();
     let pt_pool = PageTablePool::boxed(pt_ext.addr..pt_ext.end(), slot_b)?;
 
@@ -1462,6 +1506,7 @@ fn open_lane_generation(
         Ok(r) => r,
         Err(_) => golden_ref.reserve_child_buffer(4096 * CHUNK, CHUNK)?,
     };
+    gr_slots[4] = prog_vram_res.slot();
     let prog_vram_ext = prog_vram_res.extent();
     let prog_vram = ProgramVram::boxed(prog_vram_ext.addr..prog_vram_ext.end())?;
 
@@ -1542,5 +1587,6 @@ fn open_lane_generation(
         tree: tree_b,
         reservation,
         route,
+        gr_slots,
     })
 }

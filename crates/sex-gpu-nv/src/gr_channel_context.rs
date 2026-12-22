@@ -175,6 +175,13 @@ impl<'golden, 'epoch, 'dma> ChannelContextOwner<'golden, 'epoch, 'dma> {
 
     pub fn plan(&self) -> &ChannelPlan { &self.plan }
 
+    /// Exact DisplayVram GR-context slots held by this owner's private
+    /// MAIN/PATCH reservations. The caller records them before leasing the
+    /// owner to the V3 channel so a verified teardown can return just these.
+    pub fn private_gr_slots(&self) -> [usize; PRIVATE] {
+        [self._private[0].slot(), self._private[1].slot()]
+    }
+
     /// Zero and read back the private MAIN/PATCH VRAM before GSP may initialize
     /// them. A failed page write leaves this owner permanently uncertain.
     ///

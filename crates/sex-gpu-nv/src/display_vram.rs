@@ -213,7 +213,8 @@ pub struct CopyVramReservation {
 
 /// One pinned GR context extent in the exclusive host VRAM allocator.
 /// Dropping this receipt does not free the slot; `DisplayVram` retains it
-/// until the entire GPU generation has been independently reset/retired.
+/// until either a whole-generation reset or an explicitly verified per-lane
+/// teardown calls the release API with this reservation's exact slot/s.
 #[derive(Debug)]
 pub struct GrVramReservation {
     extent: Range,
@@ -343,17 +344,36 @@ impl<'a> HostVramEpoch<'a> {
             Some(self.inherited), Some(self.firmware.bar1_root), bytes, alignment)
     }
 
-    /// Number of GR-context ranges this owner epoch currently retains. Since
-    /// there is not yet a per-generation release path this value should grow by
-    /// `GR_CONTEXT_SLOTS_PER_LANE_GENERATION` on each lane rebuild (5 at the W5
-    /// audit: VAS tables, MAIN/PATCH context, page-table pool, VRAM pool).
+    /// Number of GR-context ranges this owner epoch currently retains. A lane
+    /// generation adds 5 (VAS tables, MAIN/PATCH context, page-table pool,
+    /// VRAM pool); a verified lane teardown calls the release method to return
+    /// exactly those slots. This is the read-only ceiling measurement used in
+    /// the service_ready / lane_teardown logs.
     pub fn gr_context_slots_used(&self) -> usize {
         self.owner.gr_context.iter().filter(|slot| slot.is_some()).count()
+    }
+
+    /// Return exact GR-context slots after the VAS, C56F channel, RM tree and
+    /// all DMA users of their extents have been verified torn down. The slots
+    /// can then serve a fresh lane generation. A malformed or duplicate slot
+    /// list is rejected before anything is cleared.
+    ///
+    /// # Safety
+    /// The caller must have independently verified all GPU work using these
+    /// extents is quiescent and no live object can still reach them. A mere
+    /// FREE reply is not sufficient. Do not pass slots shared with the golden
+    /// context or any other live lane.
+    pub unsafe fn release_gr_context_slots_after_teardown(&mut self, slots: &[usize])
+        -> Result<(), Error>
+    {
+        self.owner.release_gr_context_slots_after_teardown(slots)
     }
 }
 
 /// Service-owned slot. A successful reservation stays occupied when callers
-/// drop their borrow or a subsequent registration RPC fails.
+/// drop their borrow or a subsequent registration RPC fails. Per-lane slots
+/// are returned only by `release_gr_context_slots_after_teardown`, after the
+/// GPU objects using their extents were verified gone.
 #[derive(Debug)]
 pub struct DisplayVram {
     instance: Option<DisplayInstance>,
@@ -410,6 +430,26 @@ impl DisplayVram {
         let extent = find_extent(info, limit, live, exclusions, bytes, alignment)?;
         self.gr_context[slot] = Some(extent);
         Ok(GrVramReservation { extent, slot })
+    }
+
+    /// Prevalidate every slot before mutating, so a malformed receipt cannot
+    /// partially free the lane's GR-context budget. Callers must have retired
+    /// the VAS/channel/DMA which referenced these extents (the public entry is
+    /// the unsafe HostVramEpoch method).
+    fn release_gr_context_slots_after_teardown(&mut self, slots: &[usize])
+        -> Result<(), Error>
+    {
+        let mut seen = 0u64;
+        for &slot in slots {
+            if slot >= GR_CONTEXT_SLOTS || seen & (1u64 << slot) != 0
+                || self.gr_context[slot].is_none()
+            {
+                return Err(Error::Gsp("invalid GR context slot release"));
+            }
+            seen |= 1u64 << slot;
+        }
+        for &slot in slots { self.gr_context[slot] = None; }
+        Ok(())
     }
 
     /// `firmware_start` is Report.layout.non_wpr_heap.addr, the exclusive upper
@@ -1167,6 +1207,26 @@ mod gr_context_tests {
     use super::*;
     extern crate std;
     use std::vec;
+
+    #[test]
+    fn verified_gr_context_slot_release_is_exact_and_prevalidated() {
+        let mut owner = DisplayVram::default();
+        owner.gr_context[2] = Some(Range { addr: 0x5000_0000, size: 0x2000 });
+        owner.gr_context[7] = Some(Range { addr: 0x6000_0000, size: 0x1000 });
+        owner.gr_context[9] = Some(Range { addr: 0x7000_0000, size: 0x1000 });
+        assert_eq!(owner.gr_context.iter().flatten().count(), 3);
+        // Duplicate or out-of-range receipt leaves every slot untouched.
+        for bad in [&[2usize, 2][..], &[2, 48][..], &[2, 5][..]] {
+            assert!(owner.release_gr_context_slots_after_teardown(bad).is_err());
+            assert_eq!(owner.gr_context.iter().flatten().count(), 3);
+        }
+        owner.release_gr_context_slots_after_teardown(&[2]).unwrap();
+        assert!(owner.gr_context[2].is_none());
+        assert!(owner.gr_context[7].is_some() && owner.gr_context[9].is_some());
+        assert!(owner.release_gr_context_slots_after_teardown(&[2]).is_err());
+        owner.release_gr_context_slots_after_teardown(&[7, 9]).unwrap();
+        assert_eq!(owner.gr_context.iter().flatten().count(), 0);
+    }
 
     #[test]
     fn desktop_ce2_accepts_64_row_strips_and_clipped_tail() {
