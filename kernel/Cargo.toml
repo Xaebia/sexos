@@ -52,4 +52,6 @@ sex-flight-recorder = { path = "../crates/sex-flight-recorder" }
 [features]
 # Lab-only probe: trap ring-3 RDTSC/RDTSCP with CR4.TSD and feed values from the
 # FRX1 time oracle.  Off by default; the normal kernel never enables the bit.
+# Live x17 branch only: enable it by default for the timeprobe image.
+default = ["lab-tsc-trap"]
 lab-tsc-trap = []
