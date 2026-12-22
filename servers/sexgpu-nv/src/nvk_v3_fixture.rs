@@ -214,11 +214,41 @@ impl ServiceGpu<'_, '_> {
     fn index_for_slot(&self, slot: usize) -> Option<usize> {
         self.contexts.iter().position(|c| c.is_some_and(|c| c.slot == slot))
     }
+
+    /// Makes room for one entry plus the batch's release. A batch longer than the
+    /// ring (x17 v607: a wgpu frame, then `drained=Lost(2)`) used to lose its
+    /// context; now what is staged is published and the GPU is given up to a
+    /// second to fetch it.
+    fn room(&mut self) -> Result<(), ()> {
+        let deadline = sex_pdx::get_ticks().saturating_add(ROOM_MS);
+        loop {
+            match self.channel.has_room(self.bar0, 2) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) => {
+                    log!("{} phase=ring_room reason={:?}", LABEL, e);
+                    return Err(());
+                }
+            }
+            // SAFETY: every staged entry names pages whose bindings stay live until
+            // the channel's work has completed (as for `release`).
+            unsafe { self.channel.publish(self.bar0) }.map_err(|_| ())?;
+            if sex_pdx::get_ticks() > deadline {
+                log!("{} phase=ring_full waited_ms={} put={}", LABEL, ROOM_MS, self.channel.put());
+                return Err(());
+            }
+            sex_pdx::sys_yield();
+        }
+    }
 }
+
+/// How long a full ring may take to drain before the batch's context is lost.
+const ROOM_MS: u64 = 1_000;
 
 impl Gpu for ServiceGpu<'_, '_> {
     fn exec(&mut self, _: usize, va: u64, bytes: u32, no_prefetch: bool) -> Result<(), ()> {
         let entry = push::exec_entry(va, bytes, no_prefetch).ok_or(())?;
+        self.room()?;
         self.channel.stage_entry(self.bar0, entry).map_err(|_| ())
     }
 
@@ -237,6 +267,7 @@ impl Gpu for ServiceGpu<'_, '_> {
         let va = self.channel.release_va_for(k).ok_or(())?;
         let payload = ctx.base.wrapping_add(point as u32);
         let words = push::acquire(va, u64::from(payload)).ok_or(())?;
+        self.room()?;
         self.channel.stage_service(self.bar0, &words).map_err(|_| ())
     }
 
@@ -246,6 +277,7 @@ impl Gpu for ServiceGpu<'_, '_> {
         let va = self.channel.release_va_for(k).ok_or(())?;
         let payload = ctx.base.wrapping_add(point as u32);
         let words = push::release(va, u64::from(payload)).ok_or(())?;
+        self.room()?;
         self.channel.stage_service(self.bar0, &words).map_err(|_| ())?;
         // SAFETY: every staged entry names mapped pages whose bindings stay
         // live until the channel's work has completed.
