@@ -36,7 +36,8 @@ new WebKit port named `SexOS`, and gives it the pieces of a platform it asks for
 
 `apps/prism` is the Rust host: a SexOS window (sex-std), keys and pointer turned into
 what the web calls them, the desktop's fonts handed over from memory, WebKit's pixels
-shown through the window. `scripts/build_prism.sh` builds it against the engine;
+shown through the window. Its toolbar (back, forward, reload, address field) is a page
+of its own in a second view (`apps/prism/src/bar.html`). `scripts/build_prism.sh` builds it against the engine;
 `scripts/prism_gate.py` runs `run prism about:check` under QEMU. It is its own workspace
 and not in the image yet. Prism is a working name for the piece that becomes
 Kaleidoscope's page engine. Its network (`apps/prism/src/net.rs`) is SexOS's own: one

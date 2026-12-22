@@ -40,6 +40,14 @@ Date: 2026-12-22. Lane: megawave 6 P6 (issue 1557). Branch `claude/project-threa
   way of a five-byte jump in a block the program sets aside (`sexos_key_stubs`), then
   `key_bytes.py` decides as before. Used for Prism and webshot.
 
+## Toolbar (same day)
+
+- Prism has a toolbar: back, forward, reload or stop, an address field with a progress
+  line. It is a page of Prism's own in a second engine view on top of the window; it
+  speaks to the window through its console (`prism:go ...`) and the window answers
+  through `sexos_web_view_run_script` (new in `sexos_web.h`). Ctrl+L or F6 goes to the
+  field; a typed host name gets https, anything else is searched for.
+
 ## Checked
 
 - Local: `webshot` and `prism` link for SexOS and pass `scripts/key_bytes.py`.

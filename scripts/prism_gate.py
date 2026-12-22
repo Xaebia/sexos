@@ -11,7 +11,9 @@ Puts `prism` into the disk program store, boots, types `run prism about:check` i
 * the first frame has ink, and the screen shows the page's magenta square inside the
   window: WebKit's pixels went through the window to Display;
 * `hi` typed on the keyboard reaches the page's text field (`[prism.title] typed hi`) and
-  F2 arrives as the web names it (`[prism.title] key F2 113`).
+  F2 arrives as the web names it (`[prism.title] key F2 113`);
+* Ctrl+L and an address typed into the toolbar (itself a page the engine draws) take the
+  page there (`[prism.title] Prism 42`, the start page).
 
 Then the network, on SexOS's own stack, against a small site this script serves:
 `run +net prism http://10.0.2.2:PORT/net/`. The address redirects and sets a cookie; the
@@ -115,6 +117,11 @@ def main():
    g['wait'](r'\[prism\.title\] typed hi\n',k,120)
    q.key('f2');g['wait'](r'\[prism\.title\] key F2 113\n',k,60)
    time.sleep(1);shot('prism-typed')
+   # The toolbar is a page too: Ctrl+L puts the keys into its address field, Enter goes.
+   k=len(t());q.key('ctrl-l');time.sleep(.6)
+   for key in 'about:start':q.key(KEYS.get(key,key));time.sleep(.08)
+   q.key('ret');g['wait'](r'\[prism\.title\] Prism 42\n',k,120)
+   time.sleep(1);shot('prism-start')
    # The network.
    n=len(t());g['focus'](153);time.sleep(.5)
    for k in f'run +net prism http://10.0.2.2:{PORT}/net/':q.key(KEYS.get(k,k));time.sleep(.05)

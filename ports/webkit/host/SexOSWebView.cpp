@@ -10,6 +10,7 @@
 #include "SexOSFrameLoaderClient.h"
 #include "SexOSStrategies.h"
 #include "SexOSStorage.h"
+#include <WebCore/ScriptController.h>
 #include <WebCore/StorageNamespaceProvider.h>
 #include "SexOSWebViewPrivate.h"
 #include <JavaScriptCore/InitializeThreading.h>
@@ -311,6 +312,14 @@ void sexos_web_view_load_html(sexos_web_view* view, const char* html, size_t len
     ResourceResponse response(URL { base }, "text/html"_s, static_cast<long long>(length), "UTF-8"_s);
     SubstituteData data(SharedBuffer::create(std::span { reinterpret_cast<const uint8_t*>(html), length }), URL { base }, WTF::move(response), SubstituteData::SessionHistoryVisibility::Visible);
     frame->loader().load(FrameLoadRequest(*frame, ResourceRequest(WTF::move(base)), WTF::move(data)));
+}
+
+void sexos_web_view_run_script(sexos_web_view* view, const char* script, size_t length)
+{
+    RefPtr frame = mainFrame(view);
+    if (!frame || !script)
+        return;
+    frame->script().executeScriptIgnoringException(String::fromUTF8(std::span { script, length }), JSC::SourceTaintedOrigin::Untainted, true);
 }
 
 void sexos_web_view_reload(sexos_web_view* view)

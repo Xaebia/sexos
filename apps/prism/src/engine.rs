@@ -51,6 +51,7 @@ extern "C" {
     pub fn sexos_web_view_resize(view: *mut sexos_web_view, width: c_int, height: c_int);
     pub fn sexos_web_view_load_url(view: *mut sexos_web_view, url: *const c_char);
     pub fn sexos_web_view_load_html(view: *mut sexos_web_view, html: *const c_char, length: usize, base_url: *const c_char);
+    pub fn sexos_web_view_run_script(view: *mut sexos_web_view, script: *const c_char, length: usize);
     pub fn sexos_web_view_reload(view: *mut sexos_web_view);
     pub fn sexos_web_view_stop(view: *mut sexos_web_view);
     pub fn sexos_web_view_can_go(view: *const sexos_web_view, steps: c_int) -> c_int;

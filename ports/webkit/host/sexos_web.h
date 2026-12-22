@@ -87,6 +87,10 @@ void sexos_web_view_load_url(sexos_web_view*, const char* url);
 /* Show a document the host already holds. `base_url` is what relative addresses and the
  * page's origin are taken from; it may be null. */
 void sexos_web_view_load_html(sexos_web_view*, const char* html, size_t length, const char* base_url);
+/* Run a script in the page's main frame, as the browser itself (not as the page's own
+ * script): what a host needs to drive a page it wrote, such as its own toolbar, or to
+ * adjust a site. What the script evaluates to is not returned. */
+void sexos_web_view_run_script(sexos_web_view*, const char* script, size_t length);
 void sexos_web_view_reload(sexos_web_view*);
 void sexos_web_view_stop(sexos_web_view*);
 /* History: steps < 0 back, > 0 forward. can_go answers 1 when that many steps exist. */

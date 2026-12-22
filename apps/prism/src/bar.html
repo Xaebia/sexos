@@ -1,0 +1,50 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #17121f; color: #efe9f7; font: 14px sans-serif; -webkit-user-select: none; }
+  #bar { display: flex; align-items: center; gap: 6px; height: 100%; padding: 0 8px; box-sizing: border-box; border-bottom: 1px solid #2c2340; }
+  button { width: 30px; height: 28px; border: 0; border-radius: 7px; background: transparent; color: #cfc3e6; font: 18px sans-serif; padding: 0; }
+  button:hover { background: #2a2140; }
+  button:disabled { color: #564a6e; background: transparent; }
+  #field { flex: 1; position: relative; height: 28px; }
+  #addr { width: 100%; height: 100%; box-sizing: border-box; border: 1px solid #3a2e55; border-radius: 8px; background: #1f1830; color: inherit; font: inherit; padding: 0 10px; outline: none; -webkit-user-select: text; }
+  #addr:focus { border-color: #ff4fa3; }
+  #prog { position: absolute; left: 8px; bottom: 1px; height: 2px; width: 0; background: linear-gradient(90deg, #ff4fa3, #35d0ff); border-radius: 2px; transition: width .15s; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <button id="back" title="Back" disabled>&#x2039;</button>
+  <button id="forward" title="Forward" disabled>&#x203a;</button>
+  <button id="reload" title="Reload">&#x21bb;</button>
+  <div id="field"><input id="addr" spellcheck="false" autocomplete="off" placeholder="Search or type an address"><div id="prog"></div></div>
+</div>
+<script>
+  // Prism's toolbar is a page of its own. It talks to the window through the console
+  // (lines that begin "prism:"), and the window talks back by calling these functions.
+  var addr = document.getElementById('addr'), prog = document.getElementById('prog');
+  var shown = '', loading = false;
+  function say(what) { console.log('prism:' + what); }
+  function setAddress(a) { shown = a; if (document.activeElement !== addr) addr.value = a; }
+  function setLoading(on, percent) {
+    loading = on;
+    document.getElementById('reload').innerHTML = on ? '&#x2715;' : '&#x21bb;';
+    prog.style.width = on ? 'calc(' + Math.max(8, percent) + '% - 16px)' : '0';
+  }
+  function setNav(back, forward) { document.getElementById('back').disabled = !back; document.getElementById('forward').disabled = !forward; }
+  function focusAddress() { addr.focus(); addr.select(); }
+  function leaveAddress() { addr.value = shown; addr.blur(); }
+  document.getElementById('back').addEventListener('click', function () { say('back'); });
+  document.getElementById('forward').addEventListener('click', function () { say('forward'); });
+  document.getElementById('reload').addEventListener('click', function () { say(loading ? 'stop' : 'reload'); });
+  addr.addEventListener('focus', function () { setTimeout(function () { addr.select(); }, 0); });
+  addr.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { var a = addr.value.trim(); if (a) { shown = a; addr.blur(); say('go ' + a); } }
+    else if (e.key === 'Escape') { leaveAddress(); say('page'); }
+  });
+  say('ready');
+</script>
+</body>
+</html>
