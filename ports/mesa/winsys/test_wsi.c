@@ -50,6 +50,75 @@ mock_display_call(void *user, uint64_t opcode, const uint64_t words[3], uint64_t
    return true;
 }
 
+static unsigned g_target_presents;
+static uint32_t g_target_pixel, g_target_stride;
+static bool
+mock_target_present(void *user, const uint32_t *bgra, uint32_t w, uint32_t h, uint32_t stride_bytes)
+{
+   (void)h;
+   g_target_presents += *(unsigned *)user;
+   g_target_stride = stride_bytes;
+   /* Row 2, column 3, with rows `stride_bytes` apart. */
+   g_target_pixel = *(const uint32_t *)((const uint8_t *)bgra + 2u * stride_bytes + 3u * 4u);
+   return w == 64u;
+}
+
+/* A surface bound to the program's own window opens no window, takes its
+ * size from the target and hands frames over with their real row stride. */
+static void
+test_bound_surface(void)
+{
+   unsigned one = 1u;
+   struct sexos_nvk_wsi_target target = {
+      .width = 64u, .height = 32u, .present = mock_target_present, .user = &one,
+   };
+   assert(!sexos_nvk_wsi_bind_surface(0u, &target));
+   struct sexos_nvk_wsi_target bad = target;
+   bad.present = NULL;
+   assert(!sexos_nvk_wsi_bind_surface(42u, &bad));
+   assert(sexos_nvk_wsi_bind_surface(42u, &target));
+
+   unsigned opened_before = g_opened, presented_before = g_presented, closed_before = g_closed;
+   struct sexos_nvk_surface surface;
+   assert(sexos_nvk_wsi_open_surface(42u, 0u, &surface) == SEXOS_SWAPCHAIN_OK);
+   assert(g_opened == opened_before && surface.has_target && !surface.owns_window);
+   assert(surface.width == 64u && surface.height == 32u);
+
+   /* 80 pixels per row in memory, 64 shown. */
+   static uint32_t fb[2][80 * 32];
+   fb[0][80 * 2 + 3] = 0xFFAA5500u;
+   uint64_t handles[2] = { 0x2001u, 0x2002u };
+   void *ptrs[2] = { fb[0], fb[1] };
+   uint32_t strides[2] = { 80u * 4u, 80u * 4u };
+   struct sexos_nvk_wsi_swapchain sc;
+   assert(sexos_nvk_wsi_create_swapchain(&surface, SEXOS_PRESENT_MODE_FIFO,
+                                         SEXOS_SWAPCHAIN_FORMAT_XRGB8888, 64u, 32u, 2u,
+                                         handles, ptrs, strides, &sc) == SEXOS_SWAPCHAIN_OK);
+   uint32_t idx = 9u;
+   struct sexos_present_token tok;
+   assert(sexos_nvk_wsi_acquire(&sc, &idx) == SEXOS_SWAPCHAIN_OK);
+   assert(sexos_nvk_wsi_present(&sc, idx, 0u, NULL, 0u, &tok) == SEXOS_SWAPCHAIN_OK);
+   assert(g_target_presents == 1u && g_presented == presented_before);
+   assert(g_target_stride == 80u * 4u && g_target_pixel == 0xFFAA5500u);
+
+   sexos_nvk_wsi_destroy_swapchain(&sc);
+   sexos_nvk_wsi_close_surface(&surface);
+   assert(g_closed == closed_before);
+
+   /* Unbound again, the id gets the default window. */
+   assert(sexos_nvk_wsi_bind_surface(42u, NULL));
+   assert(sexos_nvk_wsi_open_surface(42u, 0u, &surface) == SEXOS_SWAPCHAIN_OK);
+   assert(g_opened == opened_before + 1u && !surface.has_target);
+   sexos_nvk_wsi_close_surface(&surface);
+
+   /* The table is finite and says so. */
+   for (uint32_t i = 0; i < SEXOS_NVK_WSI_MAX_TARGETS; i++)
+      assert(sexos_nvk_wsi_bind_surface(100u + i, &target));
+   assert(!sexos_nvk_wsi_bind_surface(999u, &target));
+   for (uint32_t i = 0; i < SEXOS_NVK_WSI_MAX_TARGETS; i++)
+      assert(sexos_nvk_wsi_bind_surface(100u + i, NULL));
+}
+
 int
 main(void)
 {
@@ -120,6 +189,7 @@ main(void)
    sexos_nvk_wsi_destroy_swapchain(&wsi_sc);
    sexos_nvk_wsi_close_surface(&surface);
    assert(g_closed == 1u);
+   test_bound_surface();
    printf("test_wsi PASS: surface/swapchain images + acquire/present + display ops\n");
    return 0;
 }

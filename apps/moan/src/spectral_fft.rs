@@ -185,6 +185,7 @@ pub enum SpectralError {
 }
 
 /// Single-precision complex sample for in-place Radix-2 FFT processing.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Complex {
     pub re: f32,
@@ -291,47 +292,81 @@ fn fft_radix2_inner(buf: &mut [Complex], inverse: bool) -> Result<(), SpectralEr
         }
     }
 
-    // 2. Butterfly stages (twiddles tracked in f64 for < 1e-6 round-trip accuracy)
+    // 2. Butterfly stages (twiddles tracked in f64 for < 1e-6 round-trip accuracy,
+    //    inner butterfly loops dispatched to SIMD when available).
+    const TWIDDLE_TILE: usize = 256;
+    let mut twiddles = [Complex::zero(); TWIDDLE_TILE];
+
     let sign = if inverse { 1.0f64 } else { -1.0f64 };
     let mut len = 2usize;
     while len <= n {
         let half = len >> 1;
-        let angle = sign * TAU_F64 / (len as f64);
-        let wlen_re = cos_f64(angle);
-        let wlen_im = sin_f64(angle);
+        if half == 1 {
+            let mut start = 0usize;
+            while start < n {
+                let u = buf[start];
+                let v = buf[start + 1];
+                buf[start] = u + v;
+                buf[start + 1] = u - v;
+                start += 2;
+            }
+        } else if half == 2 {
+            let sign_f32 = sign as f32;
+            let mut start = 0usize;
+            while start < n {
+                // k = 0: w = (1, 0)
+                let u0 = buf[start];
+                let v0 = buf[start + 2];
+                buf[start] = u0 + v0;
+                buf[start + 2] = u0 - v0;
+                // k = 1: w = (0, sign)
+                let u1 = buf[start + 1];
+                let v1_raw = buf[start + 3];
+                let v1 = Complex {
+                    re: -v1_raw.im * sign_f32,
+                    im: v1_raw.re * sign_f32,
+                };
+                buf[start + 1] = u1 + v1;
+                buf[start + 3] = u1 - v1;
+                start += 4;
+            }
+        } else {
+            let angle = sign * TAU_F64 / (len as f64);
+            let wlen_re = cos_f64(angle);
+            let wlen_im = sin_f64(angle);
 
-        let mut start = 0usize;
-        while start < n {
             let mut w_re = 1.0f64;
             let mut w_im = 0.0f64;
-            for k in 0..half {
-                let u = buf[start + k];
-                let v_raw = buf[start + k + half];
-                let wr = w_re as f32;
-                let wi = w_im as f32;
-                let v = Complex {
-                    re: v_raw.re * wr - v_raw.im * wi,
-                    im: v_raw.re * wi + v_raw.im * wr,
-                };
-                buf[start + k] = u + v;
-                buf[start + k + half] = u - v;
-
-                let next_re = w_re * wlen_re - w_im * wlen_im;
-                let next_im = w_re * wlen_im + w_im * wlen_re;
-                w_re = next_re;
-                w_im = next_im;
+            let mut base = 0usize;
+            while base < half {
+                let tile_len = (half - base).min(TWIDDLE_TILE);
+                for slot in twiddles[..tile_len].iter_mut() {
+                    *slot = Complex::new(w_re as f32, w_im as f32);
+                    let next_re = w_re * wlen_re - w_im * wlen_im;
+                    let next_im = w_re * wlen_im + w_im * wlen_re;
+                    w_re = next_re;
+                    w_im = next_im;
+                }
+                let tw = &twiddles[..tile_len];
+                let mut start = 0usize;
+                while start < n {
+                    let (left, right) = buf[start..start + len].split_at_mut(half);
+                    crate::dsp_simd::fft_butterfly_block(
+                        &mut left[base..base + tile_len],
+                        &mut right[base..base + tile_len],
+                        tw,
+                    );
+                    start += len;
+                }
+                base += tile_len;
             }
-            start += len;
         }
         len <<= 1;
     }
 
     if inverse {
         let inv_n = 1.0f32 / (n as f32);
-        for c in buf.iter_mut() {
-            c.re *= inv_n;
-            c.im *= inv_n;
-        }
+        crate::dsp_simd::scale_complex(buf, inv_n);
     }
 
     Ok(())
@@ -406,9 +441,7 @@ pub fn window_coherent_gain(window: &[f32]) -> f32 {
 
 /// Multiply `samples` in-place by `window` (processes `samples.len().min(window.len())`).
 pub fn apply_window(samples: &mut [f32], window: &[f32]) {
-    for (s, &w) in samples.iter_mut().zip(window.iter()) {
-        *s *= w;
-    }
+    crate::dsp_simd::apply_window_f32(samples, window);
 }
 
 /// Compute one-sided dBFS magnitude spectrum (`0..=N/2`) from a complex FFT buffer.

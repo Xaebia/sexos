@@ -67,6 +67,17 @@ fn lock()->Held{while LOCKED.swap(true,Ordering::Acquire){crate::smp::tlb::servi
 fn try_lock()->Option<Held>{if LOCKED.swap(true,Ordering::Acquire){None}else{Some(Held)}}
 pub fn count()->u32{COUNT.load(Ordering::Relaxed) as u32}
 pub fn is_record(pd:u64)->bool{pd>=BASE as u64&&pd<BASE as u64+COUNT.load(Ordering::Relaxed) as u64}
+/// The leaf table and virtual base of a live record's 2 MiB window, for the L0
+/// snapshot module. Records own their leaf page table outright; other domains have
+/// no such handle. None for a non-record or a record not currently present.
+pub fn world_tenant(pd:u64)->bool{is_record(pd)&&TENANT.load(Ordering::Relaxed)==(pd-BASE as u64) as usize+1}
+pub fn world_window(pd:u64)->Option<(u64,*mut u64)>{
+    if !is_record(pd){return None}
+    let index=(pd-BASE as u64) as usize;
+    let rec=record(index);
+    if rec.state!=State::Live||TENANT.load(Ordering::Relaxed)!=index+1{return None}
+    Some((virtual_page(index,0),rec.leaves))
+}
 fn record(index:usize)->&'static mut Record{unsafe{&mut *RECORDS.add(index)}}
 fn leaf(rec:&Record,page:usize)->*mut u64{unsafe{rec.leaves.add(page)}}
 fn virtual_page(index:usize,page:usize)->u64{ARENA+index as u64*SLICE+page as u64*PAGE}
@@ -157,6 +168,7 @@ fn evict(){
 }
 /// Copy into a record's frames by its page table, as pages need not be contiguous.
 fn free_pages(rec:&mut Record){
+    unsafe { crate::world_snapshot::record_releasing((*rec.pd).id,rec.leaves); }
     for_each_page(rec,|_,entry|unsafe{
         let value=core::ptr::read_volatile(entry);
         if value!=0{pool_give(value&PTE_FRAME);core::ptr::write_volatile(entry,0);}
