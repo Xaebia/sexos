@@ -49,6 +49,13 @@ pub const RAPL_PL1_CLAMPED: u64 = 1 << 5;
 /// unless armed again or cleared with 0. Files arms it when an updated system starts its
 /// trial, so a start that hangs (no healthy mark) falls back to the previous system by itself.
 pub const TRIAL_WATCH: u64 = 7;
+/// `CUT`: a power cut on purpose, for the x17 power-cut loop (megawave 6 P5). No flush,
+/// no `\_PTS`, devices not stopped: the platform is reset cold at once (CF9 full reset,
+/// the PCH drops its sleep rails for seconds, so the disk loses power and its write
+/// cache). `RESTART_ONLY` or `REQUEST` right, and arg must be `CUT_CONFIRM`. Never
+/// returns on success.
+pub const CUT: u64 = 9;
+pub const CUT_CONFIRM: u64 = 0x5EC5_C07_C07;
 /// Firmware window, `FIRMWARE` right only. rdx = arg, r10/r8 = arg2/arg3.
 /// `FW_TABLE`: arg = table index (0 FADT, 1 DSDT, 2.. SSDTs), arg2 = byte offset.
 /// Reply: [OK, length | signature << 32, 24 bytes of the table from offset].
@@ -470,6 +477,8 @@ pub fn request(op: u64) -> Result<(), u64> {
 pub fn trial_watch(seconds: u64) -> u64 { call(TRIAL_WATCH, seconds)[0] }
 /// Files: everything is on the disk (`flushed`), or it could not be (the kernel goes ahead).
 pub fn ready(flushed: bool) -> u64 { call(READY, flushed as u64)[0] }
+/// Cuts the power now (`CUT`); returns only when refused.
+pub fn cut() -> u64 { call(CUT, CUT_CONFIRM)[0] }
 
 /// Decodes a compressed EISA id (an integer `_HID`) as its seven-letter name, e.g. PNP0C0A.
 pub fn eisa_id(id: u32) -> [u8; 7] {

@@ -38,6 +38,8 @@ mod sleep;
 pub(crate) mod eject_guard;
 #[path = "msc.rs"]
 mod msc;
+#[path = "media.rs"]
+mod media;
 #[allow(dead_code)]
 #[path = "ctap2_hid.rs"]
 pub mod ctap2_hid;
@@ -89,13 +91,20 @@ struct Storage {
     read_only: bool,
     name: [u8; 40],
     name_len: usize,
+    /// INQUIRY's removable bit: a card reader (its card can come and go) or a stick
+    /// that says so. Only these are polled for their medium.
+    removable: bool,
+    /// A disk number is given to Files for this device's medium.
+    mounted: bool,
+    poll: media::Poller,
 }
 impl Storage {
     const fn empty() -> Self {
         Storage { active: false, uasp: false, iface: 0, alt: 0, lun: 0, in_ep: 0, out_ep: 0,
             in_dci: 0, out_dci: 0, cmd_dci: 0, sts_dci: 0,
             in_ring: Ring::empty(), out_ring: Ring::empty(), cmd_ring: Ring::empty(), sts_ring: Ring::empty(),
-            io: (0, 0), tag: 1, block: 512, blocks: 0, disk: 0, read_only: false, name: [0; 40], name_len: 0 }
+            io: (0, 0), tag: 1, block: 512, blocks: 0, disk: 0, read_only: false, name: [0; 40], name_len: 0,
+            removable: false, mounted: false, poll: media::Poller::new() }
     }
 }
 
@@ -254,6 +263,7 @@ impl Usb {
     /// PDX wake (UVC command mailbox, BT HCI TX ring, USB Ethernet TX ring, or USB audio).
     pub fn needs_slow_poll(&self) -> bool {
         self.uvc.iter().any(|u| u.is_some()) || self.bt.is_some() || self.ether.is_some() || self.audio.is_some() || self.mic.is_some()
+            || self.card_readers()
     }
     pub fn new(x: Xhci) -> Usb {
         Usb { x, ctl: 0, controllers: 1, parked: [None, None, None, None], dev: [Device::empty(); MAX_DEVICES], slot_dev: [[0; 256]; MAX_CTL], root_pending: [0; MAX_CTL], sent_keys: 0,
@@ -921,17 +931,8 @@ impl Usb {
         self.fingerprint_gone(i);
         self.gamepad_usb_gone(i);
         if self.dev[i].storage.active {
-            let disk = self.dev[i].storage.disk as usize;
-            // Writes acknowledged since the last successful SYNCHRONIZE CACHE may still
-            // have been in the device's cache when it was pulled.
-            if let eject_guard::UnplugOutcome::SurpriseRemoval { was_dirty: true, lost_writes } = self.eject_guard.on_physical_unplug(disk as u32) {
-                log!("[sexusb.storage.unplug.unsynced] disk={} port={} writes={}", disk, self.dev[i].root_port, lost_writes);
-            }
-            if self.disks[disk] == i as u8 + 1 { self.disks[disk] = 0; self.freed |= 1 << disk; }
+            self.unmount_medium(i, "unplugged");
             self.dev[i].storage.active = false;
-            self.generation += 1;
-            self.changed = true;
-            log!("[sexusb.storage.gone] disk={} generation={}", disk, self.generation);
         }
         if slot != 0 {
             self.select(self.dev[i].ctl);
@@ -1217,18 +1218,23 @@ impl Usb {
             return Ok(());
         }
         if self.bounce.0 == 0 { self.bounce = page(&mut self.x.pool, BOUNCE / xhci::PAGE)?; }
-        let st = self.dev[i].storage;
+        let slot = self.dev[i].slot;
         // INQUIRY: a direct-access device, and its names.
         let got = self.scsi(i, &[0x12, 0, 0, 0, 36, 0], true, 36)?;
         let b = self.bounce.1;
         let inq = unsafe { core::slice::from_raw_parts(b as *const u8, 36) };
         if got < 5 || inq[0] & 0x1f != 0 { log!("[sexusb.storage.skip] slot={} type={:#x}", slot, inq[0] & 0x1f); return Ok(()); }
+        let removable = inq[1] & 0x80 != 0;
         let mut name = [0u8; 40];
         let mut n = 0;
         for &c in inq[8..16].iter().chain(b" ".iter()).chain(inq[16..32].iter()) {
             if n < name.len() && (0x20..0x7f).contains(&c) && !(c == b' ' && n > 0 && name[n - 1] == b' ') { name[n] = c; n += 1; }
         }
         while n > 0 && name[n - 1] == b' ' { n -= 1; }
+        {
+            let s = &mut self.dev[i].storage;
+            s.name = name; s.name_len = n; s.removable = removable;
+        }
         if let Ok(rlen) = self.scsi(i, &[0xA0, 0, 0, 0, 0, 0, 0, 0, 0, 72, 0, 0], true, 72) {
             let rl = unsafe { core::slice::from_raw_parts(b as *const u8, (rlen as usize).min(72)) };
             let mut luns = [0u8; 8];
@@ -1237,31 +1243,47 @@ impl Usb {
                 self.dev[i].storage.lun = luns[0];
             }
         }
-        // TEST UNIT READY until the medium is ready (handles card-reader unit-attention & spin-up).
+        // TEST UNIT READY until the medium is ready (sticks report a reset first). An
+        // empty card slot says so at once and is asked again by `media_poll`.
         let mut ready = false;
         let mut no_medium = false;
         for _ in 0..30 {
-            match self.scsi(i, &[0, 0, 0, 0, 0, 0], false, 0) {
-                Ok(_) => { ready = true; break; }
-                Err(Scsi::Check) => {
-                    if let Ok(sn) = self.scsi(i, &[0x03, 0, 0, 0, 18, 0], true, 18) {
-                        if sn >= 14 {
-                            let sense = unsafe { core::slice::from_raw_parts(b as *const u8, 18) };
-                            if msc::decode_sense_action(sense[2] & 0xf, sense[12], sense[13]) == msc::SenseAction::MediaNotPresent {
-                                no_medium = true;
-                                break;
-                            }
-                        }
-                    }
-                    crate::xhci::sleep_ticks(5);
-                }
+            match self.test_unit_ready(i) {
+                Ok(media::Medium::Ready) => { ready = true; break; }
+                Ok(media::Medium::Absent) if removable => break,
+                Ok(_) => crate::xhci::sleep_ticks(5),
                 Err(e) => return Err(e),
             }
         }
+        let now = sex_pdx::get_ticks();
         if !ready {
-            log!("[sexusb.storage.no_medium] slot={} empty_slot={}", slot, no_medium as u8);
+            log!("[sexusb.storage.no_medium] slot={} name=\"{}\" removable={}", slot, core::str::from_utf8(&name[..n]).unwrap_or("?"), removable as u8);
+            self.dev[i].storage.poll.answer(now, media::Medium::Absent);
             return Ok(());
         }
+        self.dev[i].storage.poll.answer(now, media::Medium::Ready);
+        self.mount_medium(i)
+    }
+
+    /// TEST UNIT READY, and on a refusal REQUEST SENSE, read as a [`media::Medium`].
+    fn test_unit_ready(&mut self, i: usize) -> Result<media::Medium, Scsi> {
+        match self.scsi(i, &[0, 0, 0, 0, 0, 0], false, 0) {
+            Ok(_) => Ok(media::Medium::Ready),
+            Err(Scsi::Check) => {
+                // A reader that refuses REQUEST SENSE too says nothing about its medium.
+                let Ok(n) = self.scsi(i, &[0x03, 0, 0, 0, 18, 0], true, 18) else { return Ok(media::Medium::Other) };
+                let n = n as usize;
+                let sense = unsafe { core::slice::from_raw_parts(self.bounce.1 as *const u8, n.min(18)) };
+                Ok(media::classify(sense))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The medium is ready: read its size and write switch, and give it to Files.
+    fn mount_medium(&mut self, i: usize) -> Result<(), Scsi> {
+        let slot = self.dev[i].slot;
+        let b = self.bounce.1;
         self.scsi(i, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], true, 8)?;
         let cap = unsafe { core::slice::from_raw_parts(b as *const u8, 32) };
         let mut last = u32::from_be_bytes([cap[0], cap[1], cap[2], cap[3]]) as u64;
@@ -1288,14 +1310,77 @@ impl Usb {
         self.disks[disk] = i as u8 + 1;
         self.eject_guard.mount(disk as u32, disk as u8);
         let s = &mut self.dev[i].storage;
-        s.block = block; s.blocks = last + 1; s.disk = disk as u8; s.read_only = read_only; s.name = name; s.name_len = n;
+        s.block = block; s.blocks = last + 1; s.disk = disk as u8; s.read_only = read_only; s.mounted = true;
+        s.poll.mounted_now(true);
+        let (name, n, iface, removable) = (s.name, s.name_len, s.iface, s.removable);
         self.generation += 1;
         self.changed = true;
         self.stats.disks += 1;
-        log!("[sexusb.storage] slot={} disk={} name=\"{}\" block={} sectors={} mib={} read_only={} iface={}", slot, disk,
+        log!("[sexusb.storage] slot={} disk={} name=\"{}\" block={} sectors={} mib={} read_only={} iface={} removable={}", slot, disk,
             core::str::from_utf8(&name[..n]).unwrap_or("?"), block, (last + 1) * block as u64 / 512,
-            (last + 1) * block as u64 / (1024 * 1024), read_only as u8, st.iface);
+            (last + 1) * block as u64 / (1024 * 1024), read_only as u8, iface, removable as u8);
         Ok(())
+    }
+
+    /// Take device `i`'s medium away from Files (the card came out, or the device went).
+    fn unmount_medium(&mut self, i: usize, why: &str) {
+        let st = self.dev[i].storage;
+        if !st.mounted { return; }
+        let disk = st.disk as usize;
+        // Writes acknowledged since the last successful SYNCHRONIZE CACHE may still
+        // have been in the device's cache when it was pulled.
+        if let eject_guard::UnplugOutcome::SurpriseRemoval { was_dirty: true, lost_writes } = self.eject_guard.on_physical_unplug(disk as u32) {
+            log!("[sexusb.storage.unplug.unsynced] disk={} port={} writes={}", disk, self.dev[i].root_port, lost_writes);
+        }
+        if self.disks[disk] == i as u8 + 1 { self.disks[disk] = 0; self.freed |= 1 << disk; }
+        self.dev[i].storage.mounted = false;
+        self.dev[i].storage.poll.unmounted_now();
+        self.generation += 1;
+        self.changed = true;
+        log!("[sexusb.storage.gone] disk={} generation={} why={}", disk, self.generation, why);
+    }
+
+    /// A removable device (a card reader) is attached.
+    fn card_readers(&self) -> bool {
+        self.dev.iter().any(|d| d.used && d.storage.active && d.storage.removable)
+    }
+
+    /// Ask every card reader, once a second, whether its card went in or came out.
+    /// Returns true when a card was mounted or unmounted.
+    pub fn media_poll(&mut self) -> bool {
+        if self.suspended.iter().any(|s| *s != 0) { return false; }
+        let now = sex_pdx::get_ticks();
+        let mut moved = false;
+        for i in 0..MAX_DEVICES {
+            let st = self.dev[i].storage;
+            if !(self.dev[i].used && st.active && st.removable && st.poll.due(now)) { continue; }
+            self.select(self.dev[i].ctl);
+            let medium = match self.test_unit_ready(i) {
+                Ok(m) => m,
+                Err(e) => { log!("[sexusb.storage.poll.fail] slot={} reason={:?}", self.dev[i].slot, e); media::Medium::Other }
+            };
+            let action = self.dev[i].storage.poll.answer(now, medium);
+            match action {
+                media::Action::Keep => {}
+                media::Action::Mount => {
+                    if let Err(e) = self.mount_medium(i) {
+                        log!("[sexusb.storage.fail] slot={} reason={:?}", self.dev[i].slot, e);
+                        self.dev[i].storage.poll.mounted_now(false);
+                    }
+                    moved = true;
+                }
+                media::Action::Unmount => {
+                    self.unmount_medium(i, if medium == media::Medium::Absent { "card_out" } else { "card_changed" });
+                    moved = true;
+                }
+            }
+            if action != media::Action::Keep {
+                let p = self.dev[i].storage.poll;
+                log!("[sexusb.storage.media] slot={} medium={:?} mounted={} inserted={} removed={} polls={}",
+                    self.dev[i].slot, medium, p.mounted as u8, p.inserted, p.removed, p.polls);
+            }
+        }
+        moved
     }
 
     /// One SCSI command: dispatches via UASP (`cmd`/`sts` IUs) or BOT (`CBW`/`CSW`).

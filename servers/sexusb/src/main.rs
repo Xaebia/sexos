@@ -410,6 +410,8 @@ pub extern "C" fn _start() -> ! {
         if let Some(b) = bolt.as_mut() { busy |= b.poll(); }
         busy |= usb.drain_events(64);
         usb.service();
+        // Card readers: a card going in or out (polled once a second, removable devices only).
+        busy |= usb.media_poll();
         busy |= usb.ether_pump();
         busy |= usb.bt_pump();
         busy |= usb.bt_hid_pump();

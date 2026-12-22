@@ -437,3 +437,66 @@ fn ctrl_shift_u_unicode_hex_entry_commits_edits_and_rejects_invalid() {
     assert!(!a.unicode.active());
     assert_eq!(a.tab().ed.text(), "é😀".as_bytes());
 }
+
+#[test]
+fn workspace_definition_jump_inline_diagnostics_and_quickfix() {
+    let main_rs = "fn main() {\n    remote_fn();\n}\n";
+    let lib_rs = "// helper\npub fn remote_fn() {  \n}\n";
+    let (mut a, mut h, mut px) = app_with(&[("crates/app/main.rs", main_rs), ("crates/lib/lib.rs", lib_rs)]);
+    assert_eq!(a.sym_index.symbol_count(), 2);
+
+    a.open(b"crates/app/main.rs", &mut h);
+    // Put cursor on `remote_fn` call and press F12 -> jumps to crates/lib/lib.rs line 2.
+    a.tab().ed.set_cursor(main_rs.find("remote_fn").unwrap() + 2);
+    a.run(Command::GotoDefinition, &mut h);
+    assert_eq!(a.tab().path, b"crates/lib/lib.rs");
+    let cur = a.tab().ed.cursor();
+    assert_eq!(a.tab().ed.buf.line_of(cur), Some(1));
+
+    // Workspace symbol picker opens cleanly and lists symbols across files.
+    a.run(Command::WorkspaceSymbol, &mut h);
+    let Overlay::List { items, .. } = &a.overlay else { panic!("ws symbols") };
+    assert!(items.iter().any(|i| i.label == "fn remote_fn" && i.detail == "crates/lib/lib.rs:2"));
+    a.key(KeyIn::named(Named::Esc), &mut h);
+
+    // Non-blocking external rustc diagnostic arrives via Host::poll_diagnostics().
+    let rustc_line = r#"{"reason":"compiler-message","message":{"level":"warning","message":"variable does not need to be mutable","code":{"code":"unused_mut"},"spans":[{"file_name":"crates/lib/lib.rs","line_start":2,"column_start":1,"column_end":4,"is_primary":true}],"children":[{"message":"remove trailing spaces","spans":[{"file_name":"crates/lib/lib.rs","line_start":2,"column_start":20,"column_end":22,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}]}]}}"#;
+    let parsed = quil_core::lsp::parse_compiler_diagnostics(rustc_line);
+    h.incoming_diagnostics.push((parsed[0].0.as_bytes().to_vec(), "rustc".into(), vec![parsed[0].1.clone()]));
+    assert!(a.poll_diagnostics(&mut h));
+    assert!(a.diags.counts().1 >= 1);
+
+    // Draw renders inline gutter marker, underline, virtual message, and status badge without panicking.
+    a.draw(&mut px, W, H);
+    assert!(a.lay.status_items.iter().any(|(_, kind)| *kind == StatusItem::Diagnostics));
+
+    // Problems overlay & F8 step jump work.
+    a.run(Command::Problems, &mut h);
+    let Overlay::List { items, .. } = &a.overlay else { panic!("problems") };
+    assert!(items.iter().any(|i| i.label.contains("Trailing whitespace") || i.label.contains("variable does not need")));
+    a.key(KeyIn::named(Named::Esc), &mut h);
+
+    // Empty batch explicitly clears only the matching source ("rustc"), preserving "quil-syntax".
+    h.incoming_diagnostics.push((b"crates/lib/lib.rs".to_vec(), "rustc".into(), Vec::new()));
+    assert!(a.poll_diagnostics(&mut h));
+    assert!(a.diags.for_file(b"crates/lib/lib.rs").iter().all(|d| d.source != "rustc"));
+    assert!(a.diags.for_file(b"crates/lib/lib.rs").iter().any(|d| d.source == "quil-syntax"));
+
+    // Closing tab 0 and opening another file gets a new monotonic Tab::id and refreshes diagnostics.
+    let old_id = a.tabs.list[a.tabs.active].id;
+    a.close_tab(a.tabs.active, &mut h);
+    a.open(b"crates/lib/lib.rs", &mut h);
+    assert_ne!(a.tabs.list[a.tabs.active].id, old_id);
+    assert!(a.poll_diagnostics(&mut h));
+    // Re-opened file starts at line 0; jump back to line 1 (`pub fn remote_fn() {  `) for quickfix.
+    a.tab().ed.set_cursor(lib_rs.find("pub fn").unwrap());
+
+    // QuickFix (Ctrl+.) applies the fix and Ctrl+Z undoes it cleanly.
+    a.run(Command::QuickFix, &mut h);
+    let Overlay::List { items, .. } = &a.overlay else { panic!("quickfix: {}", a.status) };
+    assert!(!items.is_empty());
+    a.key(KeyIn::named(Named::Enter), &mut h);
+    assert!(!text(&a).contains(") {  \n"), "trailing spaces removed: {:?}", text(&a));
+    a.key(KeyIn::ctrl('z'), &mut h);
+    assert!(text(&a).contains(") {  \n"), "undo restored line: {:?}", text(&a));
+}

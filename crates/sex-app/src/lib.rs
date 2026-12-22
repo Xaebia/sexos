@@ -50,6 +50,13 @@ const MAILBOX_LOOK_TICKS: u64 = 4;
 /// Display's `shown` answer counts too: a task waiting for Files may take it, and the
 /// next [`Window::pixels`] waits for it (see `pages::settle`).
 fn is_answer(m: &sex_pdx::PdxMessage) -> bool { m.type_id == 1 && (m.caller_pd == FILES || m.caller_pd == NET) || launch::is_event(m) || restricted_status::is_event(m) || pages::is_shown(m) }
+/// Display's answer to a window text paint (`sex_pdx::text_batch::Applied`).
+fn text_applied_of(m: &sex_pdx::PdxMessage) -> Option<sex_pdx::text_batch::Applied> {
+    if m.type_id != 1 { return None; }
+    sex_pdx::text_batch::Applied::decode(m.caller_pd, m.arg0)
+}
+/// Owed window text goes again after this long without Display's answer.
+pub const TEXT_RESEND_MS: u64 = 500;
 /// A message from Shell: keys, pointer, resizes and closes for the main task's window.
 fn is_shell(m: &sex_pdx::PdxMessage) -> bool { m.caller_pd == SHELL && !launch::is_event(m) && !restricted_status::is_event(m) }
 
@@ -150,6 +157,14 @@ pub struct Window {
     held: [Option<Event>; 16],
     /// Zero-copy GPU compositor bridge (falls back to CPU `pixel_region` when unbound).
     gpu_present: gpu_present::GpuPresenter,
+    /// Text delivery (see [`Window::show`]): how much of the region the last text holds,
+    /// the paint whose `Applied` answer has not come yet, whether a later paint went out
+    /// while it waited (Display drops a new text until it answered the old one), and when
+    /// text last went out.
+    text_len: usize,
+    text_waiting: Option<u32>,
+    text_owed: bool,
+    text_sent_at: u64,
 }
 
 /// The two pages of the window's pixel region (`sex_pdx::pixel_region`): Display shows
@@ -321,6 +336,11 @@ impl Window {
             fullscreen: false,
             held: [const { None }; 16],
             gpu_present: gpu_present::GpuPresenter::new(identity.target_pd, surface, w, h),
+            text_len: 0,
+            // A combined open's empty paint 1 is Display's until it answers it.
+            text_waiting: if combined { Some(1) } else { None },
+            text_owed: false,
+            text_sent_at: sex_pdx::get_ticks(),
         };
         if !combined {
             // Safe fallback if combined open is refused: surface must be ours
@@ -475,19 +495,50 @@ impl Window {
         sex_pdx::system_stats::set_name(name);
     }
     /// Replaces the window's text. Longer text than the region holds is cut.
+    ///
+    /// Display takes no new text for a window until it has answered (`Applied`) the one
+    /// before, so text shown while an answer is outstanding (a console program printing
+    /// right after its window opened, while the open's empty paint is still Display's)
+    /// is sent again once that answer comes, or after [`TEXT_RESEND_MS`] without one.
+    /// Otherwise the window would stay blank until the program printed again.
     pub fn show(&mut self, text: &[u8]) {
         let text = &text[..text.len().min(sex_pdx::text_region::BYTES as usize)];
         for (i, byte) in text.iter().enumerate() {
             unsafe { core::ptr::write_volatile((self.region as *mut u8).add(i), *byte) };
         }
+        self.text_len = text.len();
+        self.send_text();
+    }
+    /// Sends the text in the region (`text_len` bytes) as a new paint.
+    fn send_text(&mut self) {
+        let len = self.text_len;
+        let text = unsafe { core::slice::from_raw_parts(self.region as *const u8, len) };
         self.sequence = self.sequence.wrapping_add(1).max(1);
         let sequence = self.sequence;
-        let begin = Request::Begin { sequence, len: text.len(), color: sex_pdx::desktop_style::TEXT };
+        if self.text_waiting.is_some() { self.text_owed = true; } else { self.text_waiting = Some(sequence); self.text_owed = false; }
+        self.text_sent_at = sex_pdx::get_ticks();
+        let begin = Request::Begin { sequence, len, color: sex_pdx::desktop_style::TEXT };
         let commit = Request::Commit { sequence, hash: hash(text) };
         for request in [begin, Request::Fill { sequence }, commit] {
             let (op, a, b) = request.wire();
             call(SLOT_DISPLAY, op, self.surface, a, b);
         }
+    }
+    /// Display answered a paint of this window's text: a later one it dropped meanwhile
+    /// goes again.
+    fn text_applied(&mut self, sequence: u32) {
+        if self.text_waiting.is_none() { return; }
+        self.text_waiting = None;
+        if sequence == self.sequence || !self.text_owed { self.text_owed = false; return; }
+        sex_pdx::serial_record!("[app.text.resend] target={} surface={} applied={} latest={} why=answered", self.target, self.surface, sequence, self.sequence);
+        self.send_text();
+    }
+    /// Owed text whose answer never came (taken by another task, or lost) goes again.
+    fn text_resend_due(&mut self) {
+        if !self.text_owed || sex_pdx::get_ticks().saturating_sub(self.text_sent_at) < TEXT_RESEND_MS { return; }
+        sex_pdx::serial_record!("[app.text.resend] target={} surface={} latest={} why=timeout", self.target, self.surface, self.sequence);
+        self.text_waiting = None;
+        self.send_text();
     }
     fn event(&mut self, m: &sex_pdx::PdxMessage) -> Option<Event> {
         // Autofill protocol packets belong to its explicit SDK consumer, never
@@ -499,6 +550,7 @@ impl Window {
         if restricted_status::is_event(m) { mailbox::put(*m); return None; }
         // Another task's answer, taken while this one waited: it looks in the mailbox.
         if pages::told(m) { return None; }
+        if let Some(a) = text_applied_of(m) { if a.surface as u64 == self.surface { self.text_applied(a.sequence); } return None; }
         if is_answer(m) { mailbox::put(*m); return None; }
         if m.caller_pd != SHELL { return None; }
         // Screen sharing answers wait for `screen_share::take`.
@@ -608,6 +660,8 @@ impl Window {
     }
     fn poll_one(&mut self) -> Option<Event> {
         if let Some(slot) = self.held.iter_mut().find(|e| e.is_some()) { return slot.take(); }
+        // An answer another task took and dropped leaves the text owed: send it again.
+        self.text_resend_due();
         while let Some(m) = mailbox::take(|m|is_shell(m)&&!sex_pdx::autofill::response(m.type_id)) {
             if let Some(event) = self.event(&m) { return Some(event); }
         }

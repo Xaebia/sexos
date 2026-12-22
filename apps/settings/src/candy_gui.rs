@@ -2559,6 +2559,18 @@ fn render_privacy(
     draw_sans(buf, w, h, g, x + 14, y + 80, 170, b"Auto-empty Trash", pal.text);
     draw_segmented(buf, w, h, g, gui, pal, x + 190, y + 74, cw - 204, &[b"Off (Never)", b"30 Days"], trash_v, |i| UiAction::SetSettingValue(id::TRASH_AUTO_EMPTY_DAYS, if i == 0 { 0 } else { 30 }));
     y += 130;
+    // Opt-in Crash Telemetry Card (strictly OFF by default).
+    let telemetry_on = m.values.value(id::TELEMETRY_OPT_IN) != 0;
+    draw_noir_card(buf, w, h, x, y, cw, 48, 10, pal);
+    draw_toggle_row(
+        buf, w, h, g, gui, pal, x, y, cw,
+        b"Opt-in anonymized crash reports",
+        b"Off by default. Consent only: nothing is sent yet.",
+        telemetry_on,
+        UiAction::ToggleBoolSetting(id::TELEMETRY_OPT_IN),
+        false,
+    );
+    y += 60;
 
     // Per-App Permissions List (`grants::Row`).
     let rows_h = if gui.grant_count == 0 { 64 } else { 36 + gui.grant_count as i32 * 40 };
