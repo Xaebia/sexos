@@ -221,7 +221,22 @@ impl Ui {
     pub fn tr(&self, id: &str) -> String { self.strings.get(id) }
 
     /// Changes the theme and repaints everything.
-    pub fn set_theme(&mut self, theme: Theme) { self.theme = theme; self.relayout(); self.full_damage = true; }
+    pub fn set_theme(&mut self, theme: Theme) {
+        let geometry_changed = self.theme.font_size != theme.font_size
+            || self.theme.scale != theme.scale
+            || self.theme.density != theme.density;
+        self.theme = theme;
+        if geometry_changed {
+            for i in 0..self.nodes.len() {
+                if let Some(n) = self.nodes[i].as_ref() {
+                    let t = n.taffy;
+                    let _ = self.tree.mark_dirty(t);
+                }
+            }
+        }
+        self.relayout();
+        self.full_damage = true;
+    }
     /// Changes the language: Weft's own strings follow; the program re-sets its texts.
     pub fn set_strings(&mut self, strings: Strings) {
         self.strings = strings;
@@ -674,9 +689,9 @@ fn measure(kind: &Kind, fonts: &Fonts, theme: &Theme, known: Size<Option<f32>>, 
     let s = theme.scale;
     let width_of = |face: Face, size: f32, text: &str| fonts.measure(face, size * s, text) / s;
     let line = |face: Face, size: f32| fonts.line_height(face, size * s) / s;
-    let ch = theme.control_height();
-    let pad = theme.padding();
     let body = theme.font_size;
+    let pad = theme.padding();
+    let ch = theme.control_height().max(libm::ceilf(line(Face::Sans, body) + pad));
     let r = match kind {
         Kind::Label { text, style, wrap, emphasis, .. } => {
             let face = emphasis.map_or(style.face(), |e| style.face().with(e));

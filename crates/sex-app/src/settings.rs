@@ -91,13 +91,21 @@ pub fn appearance() -> Result<(i32, i32), Error> {
     cache_mut().set_appearance(gen, theme, accent);
     Ok((theme, accent))
 }
+/// True when `accessibility.high_contrast` is enabled.
+pub fn high_contrast() -> bool { get(id::HIGH_CONTRAST).is_ok_and(|v| v != 0) }
+/// Clamped UI font scale percentage (`75..=200`, default `100`).
+pub fn font_scale_pct() -> u16 { get(id::FONT_SCALE_PCT).map_or(100, |v| v.clamp(75, 200) as u16) }
 
 /// The theme tokens Settings describes (`sex_theme`), or the defaults when Files
 /// cannot be asked. Programs that draw their own pixels take their colours from here,
 /// and look at [`generation`] now and then to follow a change.
 pub fn theme() -> sex_theme::Tokens {
     let (t, a) = appearance().unwrap_or((0, sex_theme::DEFAULT_ACCENT as i32));
-    sex_theme::from_settings(t, a)
+    let eff_t = if high_contrast() { 2 } else { t };
+    let mut tokens = sex_theme::from_settings(eff_t, a);
+    let pct = font_scale_pct() as u32;
+    tokens.font_size = (tokens.font_size * pct + 50) / 100;
+    tokens
 }
 
 /// Every setting, in schema order, as Files holds it now.

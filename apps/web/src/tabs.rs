@@ -124,6 +124,9 @@ pub struct Tab {
     pub group: Option<usize>,
     /// A restored tab's address, loaded when it is first shown.
     pub restore: Option<String>,
+    a11y_tree: Option<sex_html::A11yTree>,
+    a11y_walker: Option<sex_html::FocusWalker>,
+    a11y_focus_dom: Option<usize>,
     /// The tab agent control drives (at most one). Stays with the slot, like `group`.
     pub agent: bool,
     /// Per-tab isolation fault banner if this tab crashed/trapped/OOM'd.
@@ -148,6 +151,7 @@ impl Tab {
             import_map: Vec::new(), script_scroll: 0, view, frames: Vec::new(), images: Vec::new(), svgs: Vec::new(),
             moving: Vec::new(), frames_shown: 0, find: None, find_at: 0, marks: Vec::new(), title: String::new(), laid_zoom: sex_html::style::zoom(), blocked: 0,
             jar: Default::default(), storage: Default::default(), jarbox: Jarbox::Own, group: None, restore: None, agent: false, fault: None,
+            a11y_tree: None, a11y_walker: None, a11y_focus_dom: None,
         }
     }
 }
@@ -174,6 +178,7 @@ impl Browser {
         swap(&mut self.laid_zoom, &mut t.laid_zoom);
         swap(&mut self.blocked, &mut t.blocked);
         swap(&mut self.jar, &mut t.jar); swap(&mut self.storage, &mut t.storage); swap(&mut self.jarbox, &mut t.jarbox);
+        swap(&mut self.a11y_tree, &mut t.a11y_tree); swap(&mut self.a11y_walker, &mut t.a11y_walker); swap(&mut self.a11y_focus_dom, &mut t.a11y_focus_dom);
     }
 
     /// The colour under each tab: its box's.
@@ -217,6 +222,7 @@ impl Browser {
         self.tab_isolation.note_tab_origin(active_tab_id, &active_url, 8 * 1024 * 1024, true);
         let _ = self.tab_isolation.pku.switch_to_tab(active_tab_id);
         let _ = self.tab_isolation.suspender.activate_tab(active_tab_id, sex_pdx::get_ticks());
+        self.a11y_dirty = true;
         // Its scripts compile under its own site again.
         self.code_site();
         self.editing = None;

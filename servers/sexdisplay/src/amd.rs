@@ -532,17 +532,23 @@ impl Amd {
     }
 
     fn ensure_cursor_image(&mut self, scale: usize, bitmap: &[u8; 16], color: u32) -> bool {
-        if scale == 0 || scale * 16 > 64 { return false; }
-        if scale != self.cursor_scale {
+        // `scale` is a whole multiple (1..=4) or a percentage (50..=400).
+        let pct = if scale <= 4 { scale * 100 } else { scale };
+        if pct < 50 || pct > 400 { return false; }
+        let cw = ((8 * pct + 50) / 100).min(64);
+        let ch = ((16 * pct + 50) / 100).min(64);
+        if pct != self.cursor_scale {
             let image = (self.va + self.place.cursor) as *mut u32;
             for row in 0..64 {
                 for col in 0..64 {
-                    let on = row < 16 * scale && col < 8 * scale && bitmap[row / scale] & (0x80 >> (col / scale)) != 0;
+                    let on = row < ch
+                        && col < cw
+                        && bitmap[(row * 100 / pct).min(15)] & (0x80 >> ((col * 100 / pct).min(7))) != 0;
                     unsafe { image.add(row * 64 + col).write_volatile(if on { 0xff00_0000 | color } else { 0 }); }
                 }
             }
             flush(self.va + self.place.cursor, 64 * 64 * 4);
-            self.cursor_scale = scale;
+            self.cursor_scale = pct;
         }
         true
     }
@@ -553,11 +559,12 @@ impl Amd {
         self.hide_secondary_cursor();
         let Some(_) = self.cursor else { return false };
         if !self.ensure_cursor_image(scale, bitmap, color) { return false; }
+        let pct = self.cursor_scale;
         let (x, y) = (x.min(self.width) as i32, y.min(self.height) as i32);
         let cur = self.cursor.as_mut().unwrap();
         let first = !cur.shown;
         cur.show(&mut self.bar, &self.asic, x, y);
-        if first { sex_pdx::serial_record!("[display.amd.cursor] pipe={} size=64 scale={} x={} y={}", cur.pipe, scale, x, y); }
+        if first { sex_pdx::serial_record!("[display.amd.cursor] pipe={} size=64 pct={} x={} y={}", cur.pipe, pct, x, y); }
         true
     }
 
