@@ -30,7 +30,7 @@ e45f86d95f464bcbefe222acdb7ea565dda7f35301c54dd22ca1a71ba3e86f04  crates/sex-pdx
 
 20511d2ef2946babfeac294a053b920b07c0ed8bcb100a0dad303b9269821025  crates/sex-pdx/src/clock_source.rs
 
-6e709ca65ecda495a9ec2d57f869022b7b50906fcff39da98dbb2fd2ab7a326e  crates/sex-pdx/src/crash_log.rs
+9ea798ee7c50826370c718b5d480496f155db01ca43ee57eec5305574c7b7f7f  crates/sex-pdx/src/crash_log.rs
 
 5e2f7daf24d0d791f70455abfca5d3e4161eb19f3a1736d2964a4dd6305291f7  crates/sex-pdx/src/denim.rs
 
@@ -76,7 +76,7 @@ ea82d42449a115ad8086776a4f7a51d0494d508eccaae0f5ff4f2c7525ff62e9  crates/sex-pdx
 
 ca3473e0758dc253100249326f0e9cb31d48d6bdfa341076f6282b62e29315a8  crates/sex-pdx/src/network_job.rs
 
-ef99c74c0932d37d6fc7bc4c62075a3d96a88d439a6a8579c1ce553d88969708  crates/sex-pdx/src/organs.rs
+6dae0375c1179ff6432bd8040ed0443d9bd1f3f391f8f68b741a3a3e5654f2ed  crates/sex-pdx/src/organs.rs
 
 abdd8e52815f29c8d67e409906f4ddf0e1d5f9c5446d1a314a306da29bf50f26  crates/sex-pdx/src/pagefault.rs
 
@@ -142,15 +142,13 @@ f9bf5f1c92e000b7ed9072fe3e6343e3738ca61ce544f649ec02829e35b1142a  crates/sex-pro
 
 4e9dc65ce2f88f6aeb4949ae1c86e9f10742c6f73c21e44eaf4d6952d857a184  crates/silkbar-model/src/civil_clock.rs
 
-c831a1da5b8baecb3311f58cf6afb8c4d1d60a27c4de5af875661b2a4bd2efe1  crates/silkbar-model/src/lib.rs
+bb26c87962fd27b2fadfa620f3b5292aa6e1eb0cc569cb81e44cea9c3146fdea  crates/silkbar-model/src/lib.rs
 
 5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f  kernel/src/app_resources.rs
 
 f6246b2ba9d3c3aa8354736e5a1f51f9b55972b078efa2008a9e3d0e259125b3  kernel/src/boot_display_state.rs
 
-9b8d400bf37785d7c8c97ca3262c13f16c7cf465af986a5edb379bf012b8be48  kernel/src/boot_memory.rs
-
-2fd25f89091106c70503869c40f52cfeb6662fab8ddfcd2c6202d2e04550fe69  kernel/src/boot_network.rs
+e017913b26234026d5f4113e01e2b1e890a985979befd4afc314e2c4b9c51e87  kernel/src/boot_memory.rs
 
 2fd25f89091106c70503869c40f52cfeb6662fab8ddfcd2c6202d2e04550fe69  kernel/src/boot_network.rs
 
@@ -164,13 +162,13 @@ cd71bd9c948d16a798c409490f9240553f9bb6392311796ef5c6c7fbcb4cd79b  kernel/src/cap
 
 ddda6ecb6219bb1cdad31c61a5401719eaecee79c8e3e218b44034ca45a2cc8f  kernel/src/clock_source.rs
 
-fa5f899acb2eaa7b913047c5401711ff55ce0a589148be7fdfd6c8d90fdb6016  kernel/src/crash_log.rs
+67b6675b3f60e0092dce27ca40648716efb8d0da63dd0cc075729328d6ccb97b  kernel/src/crash_log.rs
 
 3d4409ab3f2238999dbad3988e56cb19e66cd3fae1d78de035617ca4d0cfafe0  kernel/src/entropy_source.rs
 
 cf020f742459f6862a152fbed48da11da00a0b3a12c95e2f755c84ff6441be74  kernel/src/history_recovery.rs
 
-b9f2f3893c3974b7d3276132f004d760f48825796a16739e705025e22c775bb9  kernel/src/interrupts.rs
+d53b6f42c85fb3612f6dcacd1536b9e36d37725f3b6fcac63c8b6b0b5bf10aac  kernel/src/interrupts.rs
 
 f25562e67603fc36890b49da80e63df399abc735214e9c6486594cd49f06b536  kernel/src/ipc.rs
 
@@ -184,7 +182,7 @@ cae67c2ff9adc1e53c84114f80246865f1b7dd70b6a2718098d45738ed846fda  kernel/src/ipc
 
 ebf4f5f735b80f64ec5367fe708805882c764d02a846faa8858a58a28aa45235  kernel/src/svm.rs
 
-7b5a7f202ef546a9c042005acb1b789bb2e06a5bcbb6c3f91f6c40436bec748e  kernel/src/syscalls/mod.rs
+a05a40447290e95a6478dcbdb3e7cc3805dfb8ecfca24a312e0681b485688b0b  kernel/src/syscalls/mod.rs
 
 d96aa774f2c9ddf72f5fca8c9aa31e6127d182038f9bff826faa5e55ef8083eb  kernel/src/trust_source.rs
 

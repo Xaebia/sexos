@@ -1,0 +1,2 @@
+change = 11
+reason = "Crossing merge: master d4817f31f (#1532 GPU compositor frames and later) and #1528 power-suspend each fit the privileged ceiling alone; together the measured kernel-mode total is 11 lines over. No new code in this merge."
