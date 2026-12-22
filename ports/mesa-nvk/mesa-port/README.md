@@ -10,7 +10,7 @@ Run from the repository root. Supply the original tarball, an SDK output from `s
 MESA_WRAP_CACHE=/cache/mesa-wraps ports/mesa-nvk/mesa-port/pilot.sh /cache/mesa-25.0.3.tar.xz /cache/sexos-llvm-out /tmp/nvk-pilot
 ```
 
-Observed host setup was Apple arm64, Homebrew Clang/LLVM/LLD 23.1.5, Meson 1.12.1, Ninja 1.13.2, pkgconf 3.0.10, Python 3.13.14, Mako 1.3.10, packaging 25.0, MarkupSafe 3.0.3, PyYAML 6.0.3 bindgen-cli 0.72.1 and cbindgen 0.28.0. Rust was nightly-2026-07-22 (1.99.0-nightly, 0e29c21d9). The existing LLVM SDK recipe pins LLVM source revision `52ed14fcd56afc30f9cccd8ca8ce237c2eef7e04` and defaults to musl 1.2.5 C headers. C/C++ use the x86-64 freestanding ELF triple; Rust uses the repository's `x86_64-sex-std.json` and `sex-std`. Use the following host-tool preparation before disconnecting if these tools are missing.
+Observed host setup was Apple arm64, Homebrew Clang/LLVM/LLD 23.1.5, Meson 1.12.1, Ninja 1.13.2, pkgconf 3.0.10, Python 3.13.14, Mako 1.3.10, packaging 25.0, MarkupSafe 3.0.3, PyYAML 6.0.3 bindgen-cli 0.72.1 and cbindgen 0.28.0. Rust was nightly-2026-07-22 (1.99.0-nightly, 0e29c21d9). The existing LLVM SDK recipe pins LLVM source revision `52ed14fcd56afc30f9cccd8ca8ce237c2eef7e04` and defaults to musl 1.2.5 C headers. C/C++ use the x86-64 freestanding ELF triple; Rust uses the repository's `x86_64-sex-std.json` and `sex-std`. Building NVK with ray queries also needs `glslangValidator` (Debian/Ubuntu `glslang-tools`, Homebrew `glslang`); `pilot.sh` stops early without it. Use the following host-tool preparation before disconnecting if these tools are missing.
 
 ```sh
 python3.13 -m venv /tmp/nvk-python
