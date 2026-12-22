@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Build a bootable just-enough nvk_rayquery image from a finished SexOS build.
+"""Build a bootable nvk_rayquery *test* image from a finished SexOS build.
 
-This is the entrypoint for the moonshot #6 lean targets.  It deliberately leaves
-the normal build's ``iso_root`` untouched: it composes a new tree, rebuilds the
+The first-class user lean edition is ``scripts/compose_edition.py lean``
+(spec/editions.toml).  This overlay adds Mesa CI's nvk_sexos_rayquery_check, which the
+normal build does not make and the shipped edition does not include.  It deliberately
+leaves the normal build's ``iso_root`` untouched: it composes a new tree, rebuilds the
 boot image from the *composed* limine.cfg, and optionally packs its own ISO.
 
 Examples (after the normal ``scripts/entrypoint_build.sh``):

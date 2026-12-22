@@ -96,6 +96,7 @@ def compose_cfg(cfg, ed, present):
     kernel starts the desktop from those; boot.img is made after compose, so it stays."""
     head, ents = entries(cfg)
     drop = set(ed['menu_drop'])
+    optional = set(ed.get('optional_boot_services', ()))
     unknown = drop - {t for t, _ in ents}
     if unknown:
         raise EditionError(f'menu_drop names entries limine.cfg does not have: {sorted(unknown)}')
@@ -109,6 +110,11 @@ def compose_cfg(cfg, ed, present):
             f = module_file(line)
             if f is None or f == 'boot.img' or f in present:
                 out.append(line)
+            elif f.split('/', 1)[0] in ('servers', 'apps') and f.split('/', 1)[1] in optional:
+                # A named optional driver is left out of every kept entry that mentions
+                # it. The driver is genuinely optional at boot (e.g. the four legacy
+                # hardware stacks in Lean NVK), unlike required desktop services.
+                pass
             elif ed['bootable'] and f.split('/', 1)[0] in ('servers', 'apps'):
                 raise EditionError(f'entry "{title}" starts {f}, which this bootable edition leaves out')
     if not kept:
@@ -118,6 +124,16 @@ def compose_cfg(cfg, ed, present):
 
 def compose(key, ed, root, out):
     """Write the edition's iso_root under OUT; return its report."""
+    optional = set(ed.get('optional_boot_services', ()))
+    if optional:
+        built = set()
+        for folder in ('servers', 'apps'):
+            d = root / folder
+            if d.is_dir():
+                built.update(f.name for f in d.iterdir() if f.is_file())
+        unknown = optional - built
+        if unknown:
+            raise EditionError(f'{key}: optional_boot_services names files the build did not make: {sorted(unknown)}')
     keep, missing = plan(ed, root)
     if missing:
         raise EditionError(f'{key}: the build made no file for ' + ', '.join(missing))
