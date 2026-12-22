@@ -965,7 +965,7 @@ pub fn record_releasing(pd: u32, leaves: *mut u64) {
 /// image over the same 2 MiB window, with all originally-writable pages armed
 /// read-only. The shared frame ledger counts both leaves (refs = 2).
 #[inline(never)]
-unsafe fn fork(regs: &mut SyscallRegs) -> u64 {
+unsafe fn fork_worlds(regs: &mut SyscallRegs) -> u64 {
     let pd = crate::core_local::CoreLocal::get().current_pd();
     if !crate::program_records::is_record(pd as u64) {
         return ERR_DENIED;
@@ -1316,7 +1316,7 @@ pub unsafe fn syscall(regs: &mut SyscallRegs) -> u64 {
                 drop_snapshot(regs)
             }
         }
-        OP_FORK => fork(regs),
+        OP_FORK => fork_worlds(regs),
         OP_SWITCH => switch_world(regs, regs.rsi),
         _ => ERR_INVALID,
     }

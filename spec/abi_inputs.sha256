@@ -188,5 +188,5 @@ d96aa774f2c9ddf72f5fca8c9aa31e6127d182038f9bff826faa5e55ef8083eb  kernel/src/tru
 
 97f731a20f57fee85d3c6f7cc17e55102a781f69f318abf347af92dc9cdfd283  kernel/src/vmx.rs
 
-d87a23b137b9bc8208f930214ad9785b0fa5ec50f7dc107f8af89d3f3c0c8d96  kernel/src/world_snapshot.rs
+373ef22898ef5c7318dfecd2f48baa3f5e0d946595465d1f5f2c43cfbca30ac1  kernel/src/world_snapshot.rs
 
