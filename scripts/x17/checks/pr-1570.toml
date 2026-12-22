@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# PR #1570 (MW5 Lane N5): Kaleidoscope + JSC bridge, downloads, session restore, autofill & extensions.
+name = "pr-1570"
+about = "Kaleidoscope daily-use smoke on x17: JSC bridge probe, selftest, page loads, about:engine & crashes"
+proof = "P3"
+
+[[step]]
+send = "run kaleidoscope --jsc-smoke"
+wait = 12
+expect = ['\[web\.jsc\.smoke\] status=(pass|skipped)']
+forbid = ['\[web\.jsc\.smoke\] status=fail', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run kaleidoscope --selftest --selftest-exit"
+wait = 25
+expect = ['\[web\.selftest\.summary\] passed=\d+ failed=0']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'failed=[1-9]']
+
+[[step]]
+send = "run kaleidoscope https://example.com/"
+wait = 15
+# the reply echoes the command, so don't forbid the program's name here (x17 v527)
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[web\.(fatal|crash)']
+
+[[step]]
+send = "hw web.loaded"
+wait = 6
+expect = ['\[web\.loaded\] items=[1-9]']
+
+[[step]]
+shot = "pr-1570-example.png"
+
+[[step]]
+send = "run kaleidoscope about:engine"
+wait = 12
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+shot = "pr-1570-engine.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope']

@@ -520,7 +520,7 @@ struct Pipe {
 }
 /// What a pipe holds before its writer waits for the reader.
 const PIPE_BYTES: usize = 64 * 1024;
-struct PipeEnd { pipe: Arc<Pipe>, write: bool }
+struct PipeEnd { pipe: Arc<Pipe>, write: bool, nonblocking: core::sync::atomic::AtomicBool }
 impl Drop for PipeEnd {
     fn drop(&mut self) {
         let count = if self.write { &self.pipe.writers } else { &self.pipe.readers };
@@ -530,6 +530,8 @@ impl Drop for PipeEnd {
     }
 }
 impl PipeEnd {
+    fn nonblocking(&self) -> bool { self.nonblocking.load(core::sync::atomic::Ordering::Relaxed) }
+    fn set_nonblocking(&self, on: bool) { self.nonblocking.store(on, core::sync::atomic::Ordering::Relaxed); }
     /// Bytes waiting: None when there are none yet, `Some(0)` once every writer closed.
     fn take(&self, out: &mut [u8]) -> Option<usize> {
         let mut bytes = self.pipe.bytes.lock().unwrap_or_else(|e| e.into_inner());
@@ -545,6 +547,7 @@ impl PipeEnd {
         let mut round = 0;
         loop {
             if let Some(n) = self.take(out) { return n as isize; }
+            if self.nonblocking() { return -errno::EAGAIN as isize; }
             round += 1;
             sex_app::thread::pause(round);
         }
@@ -560,7 +563,10 @@ impl PipeEnd {
             drop(bytes);
             if n > 0 { crate::net_ready::BELL.ring(); }
             done += n;
-            if n == 0 { round += 1; sex_app::thread::pause(round); } else { round = 0; }
+            if n == 0 {
+                if self.nonblocking() { return if done > 0 { done as isize } else { -errno::EAGAIN as isize }; }
+                round += 1; sex_app::thread::pause(round);
+            } else { round = 0; }
         }
         done as isize
     }
@@ -577,8 +583,8 @@ impl PipeEnd {
 pub unsafe extern "C" fn sys_sexos_pipe(fds: *mut i32) -> i32 {
     if fds.is_null() { return -errno::EFAULT; }
     let pipe = Arc::new(Pipe { bytes: Mutex::new(Default::default()), readers: 1.into(), writers: 1.into() });
-    let r = insert(Open::Pipe(Arc::new(PipeEnd { pipe: pipe.clone(), write: false })));
-    let w = insert(Open::Pipe(Arc::new(PipeEnd { pipe, write: true })));
+    let r = insert(Open::Pipe(Arc::new(PipeEnd { pipe: pipe.clone(), write: false, nonblocking: false.into() })));
+    let w = insert(Open::Pipe(Arc::new(PipeEnd { pipe, write: true, nonblocking: false.into() })));
     unsafe { *fds = r; *fds.add(1) = w; }
     0
 }
@@ -1181,6 +1187,13 @@ pub extern "C" fn sys_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 {
         return match cmd {
             abi::F_GETFL => if e.nonblocking() { abi::O_NONBLOCK } else { 0 },
             abi::F_SETFL => { e.set_nonblocking(arg & abi::O_NONBLOCK != 0); 0 }
+            _ => 0,
+        };
+    }
+    if let Some(Some(Open::Pipe(p))) = table().get(fd as usize) {
+        return match cmd {
+            abi::F_GETFL => if p.nonblocking() { abi::O_NONBLOCK } else { 0 },
+            abi::F_SETFL => { p.set_nonblocking(arg & abi::O_NONBLOCK != 0); 0 }
             _ => 0,
         };
     }

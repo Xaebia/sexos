@@ -9,8 +9,8 @@
 //! interpreter. Keys: Up/Down/Space/PgUp/PgDn/Home/End scroll, Right/Left pick a link
 //! or button, Enter opens it, Backspace goes back, `/` types an address, F11 closes.
 //! A page's own key handlers see each key first and may keep it.
-#![no_std]
-#![no_main]
+#![cfg_attr(all(not(target_os = "hermit"), not(test)), no_std)]
+#![cfg_attr(all(not(target_os = "hermit"), not(test)), no_main)]
 
 extern crate alloc;
 
@@ -57,6 +57,8 @@ mod watch_network;
 mod watch_ui;
 mod site_settings;
 mod gpu_info;
+mod webkit_policy;
+mod webkit_backend;
 mod http_mux;
 mod pwa_auth;
 
@@ -66,6 +68,7 @@ use sex_app::{files, nav, net, Event, Nav, Window};
 use sex_web::sex_html::{self, layout::Page, Host};
 use sex_js::{Document, Script};
 use sex_web::{Fonts, BAR};
+use webkit_backend::{EngineMode, JscSession, SexosInputEvent, WebKitSession};
 
 /// Narrowest half of a split view.
 const SPLIT_MIN: i32 = 320;
@@ -172,6 +175,7 @@ impl Pace {
     }
 }
 
+#[cfg(all(not(target_os = "hermit"), not(test)))]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     web_record!("[web.fatal] {}", info);
@@ -204,7 +208,7 @@ struct Serving;
 impl Serving {
     fn arm(browser: &mut Browser) -> Self {
         SERVING.store(browser, core::sync::atomic::Ordering::Relaxed);
-        PICK_WINDOW.store(&mut browser.window, core::sync::atomic::Ordering::Relaxed);
+        PICK_WINDOW.store(&mut *browser.window, core::sync::atomic::Ordering::Relaxed);
         Serving
     }
 }
@@ -444,6 +448,63 @@ struct LayoutPacing {
     owed: bool,
 }
 
+#[cfg(target_os = "hermit")]
+type InnerWindow = &'static mut Window;
+#[cfg(not(target_os = "hermit"))]
+type InnerWindow = Window;
+
+struct BrowserWindow(InnerWindow);
+
+impl BrowserWindow {
+    fn open() -> Self {
+        #[cfg(target_os = "hermit")]
+        {
+            Self(sex_std::window())
+        }
+        #[cfg(not(target_os = "hermit"))]
+        {
+            Self(Window::open())
+        }
+    }
+    fn close(self) -> ! {
+        #[cfg(target_os = "hermit")]
+        {
+            sex_app::launch::exit(0)
+        }
+        #[cfg(not(target_os = "hermit"))]
+        {
+            self.0.close()
+        }
+    }
+}
+
+impl core::ops::Deref for BrowserWindow {
+    type Target = Window;
+    fn deref(&self) -> &Self::Target {
+        #[cfg(target_os = "hermit")]
+        {
+            self.0
+        }
+        #[cfg(not(target_os = "hermit"))]
+        {
+            &self.0
+        }
+    }
+}
+
+impl core::ops::DerefMut for BrowserWindow {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        #[cfg(target_os = "hermit")]
+        {
+            self.0
+        }
+        #[cfg(not(target_os = "hermit"))]
+        {
+            &mut self.0
+        }
+    }
+}
+
 struct Browser {
     fullscreen_video: Option<fullscreen::Video>,
     fullscreen_pending: Option<fullscreen::Request>,
@@ -456,7 +517,7 @@ struct Browser {
     /// Compiled scripts and modules, shared by every page and frame this session
     /// (sex_js::CodeCache): a site's libraries are parsed once, not on each page.
     code_cache: alloc::rc::Rc<core::cell::RefCell<sex_js::CodeCache>>,
-    window: Window,
+    window: BrowserWindow,
     /// Physical pixels within this window's held grant; never swapped into an iframe.
     surface: viewport::Surface,
     reported_size: (usize, usize),
@@ -581,6 +642,12 @@ struct Browser {
     download_failures: Vec<download::Failure>,
     /// Input received while a streaming download owns this task.
     download_events: Vec<Event>,
+    /// Live queue of active, paused, completed, cancelled, and failed downloads.
+    download_queue: sex_web::downloads::DownloadManager,
+    /// Pending downloaded executable/script awaiting explicit user confirmation.
+    pending_download_confirm: Option<String>,
+    /// Downloaded executable/script paths explicitly confirmed for opening this session.
+    confirmed_downloads: Vec<String>,
     /// Web font files loaded, by address, with their font number (None: unreadable).
     web_fonts: Vec<(String, Option<u8>)>,
     download_status: Option<String>,
@@ -644,8 +711,13 @@ struct Browser {
     show_bookmarks_bar: bool,
     /// Persistent 3D / SPIR-V / NVK diagnostics state for `about:gpu`.
     gpu_diag: gpu_info::GpuDiagnostics,
-    /// Login form autofill backed by Chastity, Leeloo Keychain, and `sex_web::autofill_passkey`.
-    autofill: autofill::AutofillManager,
+    /// Active page rendering engine (`WebKit` when linked & enabled, else `RustFallback`).
+    engine: EngineMode,
+    webkit: Option<WebKitSession>,
+    jsc: Option<JscSession>,
+    /// True only when the currently shown top-level page owns a WebKit view (false on
+    /// RustFallback pages like `about:*`, iframes, or POST navigations).
+    page_uses_webkit: bool,
     /// HTTP/2 + HTTP/3/QUIC multiplexer, WebTransport & SSE hub.
     http_mux: http_mux::HttpMux,
     /// Service Worker, PWA Manifest, WebAuthn, Autofill, FedCM & HTTP Auth hub.
@@ -664,6 +736,12 @@ struct Browser {
     a11y_focus_dom: Option<usize>,
     a11y_live_hint: Option<String>,
     a11y_dirty: bool,
+    /// Login form autofill backed by Chastity, Leeloo Keychain, and `sex_web::autofill_passkey`.
+    autofill: autofill::AutofillManager,
+    /// URL currently showing the HTTPS-only interstitial (`about:http?url=` is only accepted from this page).
+    http_interstitial_url: Option<String>,
+    /// Pending navigation requested by a trusted extension message (`open` / `reload-tab`).
+    ext_navigate: Option<String>,
 }
 
 struct AuthPrompt {
@@ -921,6 +999,11 @@ impl Browser {
         self.press_link = None;
         self.focus = None;
         self.relayout();
+        if self.using_webkit() {
+            if let Some(wk) = self.webkit.as_mut() {
+                wk.resize(self.view.0.max(1) as u32, self.view.1.max(1) as u32);
+            }
+        }
         if let Some(script) = self.doc.script() { let _ = script.dispatch("resize"); }
         self.after_script(false);
         self.timers_changed();
@@ -1103,10 +1186,125 @@ impl Browser {
         self.frames.iter().filter_map(|f| f.timer).chain(self.timer).chain(self.waiting_half().and_then(|o| self.tabs[o].timer())).chain(self.profile.due).chain(self.code_store.due).chain(self.ws_due()).chain(self.backgrounds_due()).min()
     }
 
+    fn using_webkit(&self) -> bool {
+        webkit_backend::should_blit_webkit(self.engine, self.page_uses_webkit, self.in_frame.is_some())
+            && self.webkit.is_some()
+    }
+
+    fn eval_with_jsc(&mut self, source: &str, url: &str) -> Result<String, String> {
+        if self.jsc.is_none() {
+            self.jsc = JscSession::new();
+        }
+        let Self { window, jsc, .. } = self;
+        match jsc.as_mut() {
+            Some(vm) => {
+                let res = vm.eval_script(window, source, url);
+                vm.gc();
+                res
+            }
+            None => Err(String::from("JavaScriptCore not linked")),
+        }
+    }
+
+    fn jsc_smoke(&mut self) -> Result<String, String> {
+        let sum = self.eval_with_jsc("1 + 2", "about:engine")?;
+        if sum != "3" {
+            return Err(alloc::format!("unexpected 1+2 result: {sum}"));
+        }
+        let ticks = self.eval_with_jsc("__sexos_host('now_ms', '')", "about:engine")?;
+        if ticks.parse::<u64>().is_err() {
+            return Err(alloc::format!("unexpected now_ms host result: {ticks}"));
+        }
+        let exc_caught = self.eval_with_jsc("throw new Error('jsc-smoke-err')", "about:engine").is_err();
+        if !exc_caught {
+            return Err(String::from("expected JS exception to return Err"));
+        }
+        Ok(alloc::format!(
+            "ver={} host={} full_webcore={} sum={} ticks={}",
+            JscSession::runtime_version(),
+            JscSession::host_platform_status(),
+            JscSession::is_full_webcore_engine(),
+            sum,
+            ticks
+        ))
+    }
+
+    fn engine_page(&mut self) -> String {
+        let jsc_probe = if JscSession::is_linked() {
+            match self.jsc_smoke() {
+                Ok(v) => v,
+                Err(e) => alloc::format!("error: {e}"),
+            }
+        } else {
+            String::from("not linked")
+        };
+        alloc::format!(
+            "<!doctype html><meta charset=utf-8><title>Engine — Kaleidoscope</title>\
+            <style>body{{font-family:sans-serif;max-width:44em;margin:2em auto;padding:0 1em;color:#222}}\
+            code{{background:#f2eff7;padding:2px 6px;border-radius:4px}}</style>\
+            <h1>Kaleidoscope Rendering Engine</h1>\
+            <p>Active mode: <code>{}</code> | WebKit linked: <code>{}</code> | Full WPE WebKit: <code>{}</code> | JavaScriptCore (JSCOnly) linked: <code>{}</code> (<code>{}</code>) | Current tab uses WebKit: <code>{}</code></p>\
+            <p>Override via CLI (<code>--engine=webkit</code> / <code>--engine=rust</code>) or config (<code>KALEIDOSCOPE_WEBKIT=1|0</code>).</p>",
+            self.engine.as_str(),
+            WebKitSession::is_linked(),
+            WebKitSession::is_full_engine(),
+            JscSession::is_linked(),
+            jsc_probe,
+            self.page_uses_webkit
+        )
+    }
+
+    fn fallback_to_rust(&mut self, reason: &str) {
+        if self.engine == EngineMode::RustFallback && !self.page_uses_webkit && self.webkit.is_none() { return; }
+        sex_pdx::serial_record!("[web.engine.fallback] reason={} url={}", reason, self.url);
+        self.engine = EngineMode::RustFallback;
+        self.page_uses_webkit = false;
+        self.webkit = None;
+        for t in &mut self.tabs {
+            t.clear_webkit();
+        }
+        let cur = self.url.clone();
+        if !cur.is_empty() {
+            self.open(&cur, false);
+        }
+    }
+
+    fn key_to_webkit_event(key: sex_pdx::app_key::Key, kind: u32) -> SexosInputEvent {
+        let mut ev = SexosInputEvent {
+            kind,
+            code: key.code as u32,
+            modifiers: (key.shift as u32) | ((key.control as u32) << 1) | ((key.alt as u32) << 2),
+            ..Default::default()
+        };
+        if let Some(ch) = sex_app::text(key) {
+            let mut tmp = [0u8; 4];
+            let s = ch.encode_utf8(&mut tmp);
+            let n = s.len().min(ev.utf8.len());
+            ev.utf8[..n].copy_from_slice(&s.as_bytes()[..n]);
+            ev.utf8_len = n as u32;
+        }
+        ev
+    }
+
     /// Runs the timers that are due, on every page.
     fn tick_all(&mut self) {
         self.ws_poll();
         let now = sex_pdx::get_ticks();
+        if self.using_webkit() {
+            let faulted = {
+                let Self { window, webkit, .. } = self;
+                if let Some(wk) = webkit.as_mut() {
+                    wk.tick(window, now);
+                    wk.webprocess_faulted()
+                } else {
+                    false
+                }
+            };
+            if faulted {
+                self.fallback_to_rust("webprocess_fault");
+                return;
+            }
+        }
         if self.profile.due.is_some_and(|d| d <= now) { self.profile.save(&mut self.window, wall(), false); }
         self.code_store.later(&self.code_cache.borrow());
         if self.code_store.due.is_some_and(|d| d <= now) { self.code_store.save(&mut self.window, &mut self.code_cache.borrow_mut()); }
@@ -1128,7 +1326,10 @@ impl Browser {
         self.sync_fullscreen();
         self.ws_asks();
         self.profile.touched();
-        if self.in_frame.is_none() { self.ext_pump(); }
+        if self.in_frame.is_none() {
+            self.ext_pump();
+            if let Some(ext_url) = self.ext_navigate.take() { self.open(&ext_url, true); }
+        }
         if core::mem::take(&mut self.frames_check) { self.sync_frames(); }
         if !self.frames.is_empty() { self.deliver(); }
         if core::mem::take(&mut self.frame_dirty) { self.draw(); }
@@ -1226,6 +1427,20 @@ impl Browser {
     }
 
     fn go_back(&mut self) {
+        if self.using_webkit() {
+            let went = {
+                let Self { window, webkit, .. } = self;
+                webkit.as_mut().is_some_and(|wk| wk.go_back(window))
+            };
+            if went {
+                if let Some(prev) = self.history.pop() {
+                    self.forward.push(self.url.clone());
+                    self.url = prev;
+                }
+                self.draw();
+                return;
+            }
+        }
         if let Some(prev) = self.history.pop() {
             let here = self.url.clone();
             self.open(&prev, false);
@@ -1234,6 +1449,20 @@ impl Browser {
     }
 
     fn go_forward(&mut self) {
+        if self.using_webkit() {
+            let went = {
+                let Self { window, webkit, .. } = self;
+                webkit.as_mut().is_some_and(|wk| wk.go_forward(window))
+            };
+            if went {
+                if let Some(next) = self.forward.pop() {
+                    self.history.push(self.url.clone());
+                    self.url = next;
+                }
+                self.draw();
+                return;
+            }
+        }
         if let Some(next) = self.forward.pop() {
             let here = self.url.clone();
             self.open(&next, false);
@@ -1242,6 +1471,24 @@ impl Browser {
     }
 
     fn reload_page(&mut self) {
+        if self.using_webkit() {
+            let (reloaded, faulted) = {
+                let Self { window, webkit, .. } = self;
+                if let Some(wk) = webkit.as_mut() {
+                    (wk.reload(window), wk.webprocess_faulted())
+                } else {
+                    (false, false)
+                }
+            };
+            if reloaded {
+                if faulted {
+                    self.fallback_to_rust("webprocess_fault");
+                } else {
+                    self.draw();
+                }
+                return;
+            }
+        }
         let u = self.url.clone();
         self.open(&u, false);
     }
@@ -1437,9 +1684,16 @@ impl Browser {
         if self.visiting {
             let (x, w) = self.pane();
             let bar_h = self.bar_h();
-            let pixels = &mut self.window.pixels()[..self.surface.pixels];
-            if let Some(mut t) = sex_web::column_below(pixels, self.surface.w, self.surface.h, self.scroll, x, w, bar_h) { sex_web::paint(&self.page, &mut self.fonts, &mut t, None); }
-            { FRAMES_SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed); } self.window.show_pixels(self.surface.w as usize, self.surface.h as usize);
+            let show_webkit = self.using_webkit();
+            let (sw, sh, sp) = (self.surface.w, self.surface.h, self.surface.pixels);
+            let pixels = &mut self.window.pixels()[..sp];
+            if let Some(mut t) = sex_web::column_below(pixels, sw, sh, self.scroll, x, w, bar_h) { sex_web::paint(&self.page, &mut self.fonts, &mut t, None); }
+            if show_webkit {
+                if let Some(wk) = self.webkit.as_mut() {
+                    let _ = wk.blit_to_pixels(pixels, sw as usize, sh as usize, x.max(0) as usize, w.max(0) as usize, bar_h.max(0) as usize);
+                }
+            }
+            { FRAMES_SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed); } self.window.show_pixels(sw as usize, sh as usize);
             return;
         }
         let start = sex_pdx::get_ticks();
@@ -1504,12 +1758,21 @@ impl Browser {
             permission: prompt.as_ref(),
             capturing: capturing,
         };
+        let pane_x = if pane.1 > 0 { pane.0.max(0) as usize } else { self.side().max(0) as usize };
+        let pane_w = if pane.1 > 0 { pane.1.max(0) as usize } else { (self.surface.w as usize).saturating_sub(pane_x) };
+        let bar_h = self.bar_h().max(0) as usize;
+        let show_webkit = self.using_webkit();
         let pixels = if pane.1 > 0 {
             &mut self.window.pixels()[..self.surface.pixels]
         } else {
             self.window.frame(self.surface.w as usize, self.surface.h as usize)
         };
         sex_web::frame_with(&self.page, &mut self.fonts, pixels, self.surface.w, self.surface.h, self.scroll, self.focus, &chrome);
+        if show_webkit {
+            if let Some(wk) = self.webkit.as_mut() {
+                let _ = wk.blit_to_pixels(pixels, self.surface.w as usize, self.surface.h as usize, pane_x, pane_w, bar_h);
+            }
+        }
         self.paint_frames();
         self.paint_agent_frame();
         { FRAMES_SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed); } self.window.show_pixels(self.surface.w as usize, self.surface.h as usize);
@@ -2015,22 +2278,52 @@ impl Browser {
         if self.in_frame.is_none() { self.status = Some(text); }
     }
 
+    /// Navigate from untrusted web content (`doc.navigate` or link activation),
+    /// blocking privileged `about:*`, `@`, and `kaleidoscope-extension://` targets.
+    fn open_from_web(&mut self, url: &str, remember: bool) {
+        if !webkit_policy::allow_web_navigation(
+            &self.url,
+            self.in_frame.is_some(),
+            url,
+            self.http_interstitial_url.as_deref(),
+        ) {
+            web_record!("[web.nav.blocked] from={} target={}", self.url, url);
+            return;
+        }
+        self.open(url, remember);
+    }
+
     fn open(&mut self, url: &str, remember: bool) {
-        if self.in_frame.is_none() && self.url == "about:downloads" {
+        let prev_interstitial = self.http_interstitial_url.take();
+        let prev_url = self.url.clone();
+        if self.in_frame.is_none() && prev_url == "about:downloads" {
             if let Some(index) = url.strip_prefix("about:downloads?forget=").and_then(|s| s.parse::<usize>().ok()) {
                 return self.forget_download(index);
             }
+            if let Some(id) = url.strip_prefix("about:downloads?cancel=").and_then(|s| s.parse::<u64>().ok()) {
+                return self.cancel_download(id);
+            }
+            if let Some(id) = url.strip_prefix("about:downloads?retry=").and_then(|s| s.parse::<u64>().ok()) {
+                return self.retry_download(id);
+            }
+            if url == "about:downloads?confirm_open=1" {
+                return self.confirm_open_download();
+            }
         }
-        // "Continue to the site" on the HTTPS-only page: this host may use plain HTTP
-        // for the rest of the run.
+        // "Continue to the site" on the HTTPS-only page: only valid directly from the
+        // active HTTPS-only interstitial in a top-level tab.
         if let Some(target) = url.strip_prefix("about:http?url=") {
+            if self.in_frame.is_some() || prev_interstitial.as_deref() != Some(prev_url.as_str()) {
+                web_record!("[web.https.blocked] from={} url={}", prev_url, url);
+                return;
+            }
             let target = extensions::decode(target);
             if let Ok(u) = sex_fetch::Url::parse(&target) { if !self.http_ok.contains(&u.host) { self.http_ok.push(u.host.clone()); } }
             web_record!("[web.https.allowed] url={}", target);
             return self.open(&target, false);
         }
         // The side panel's address opens it (or changes what it shows) instead.
-        if let Some(what) = url.strip_prefix("about:sidepanel").filter(|_| !self.visiting) {
+        if let Some(what) = url.strip_prefix("about:sidepanel").filter(|_| !self.visiting && self.in_frame.is_none()) {
             let what = what.strip_prefix("?url=").map(extensions::decode).unwrap_or_else(|| String::from(panel::BOOKMARKS));
             return self.panel_show(&what);
         }
@@ -2084,6 +2377,54 @@ impl Browser {
         self.cancel_fetches();
         self.clear_media();
         for mut l in core::mem::take(&mut self.media_loads) { l.ex.cancel(&mut self.window); }
+        if self.engine == EngineMode::WebKit
+            && !webkit_backend::url_uses_rust_fallback(url, self.in_frame.is_some(), post.is_some())
+        {
+            if self.webkit.is_none() {
+                self.webkit = WebKitSession::new(self.view.0.max(1) as u32, self.view.1.max(1) as u32);
+            }
+            if self.webkit.is_none() {
+                self.fallback_to_rust("init_failed");
+                return;
+            }
+            self.page_uses_webkit = true;
+            self.draw();
+            let builtin_html = built_in(url);
+            let (faulted, new_title) = {
+                let Self { window, webkit, .. } = self;
+                if let Some(wk) = webkit.as_mut() {
+                    if let Some(html) = builtin_html {
+                        let _ = wk.load_html(window, html, url);
+                    } else {
+                        let _ = wk.navigate(window, url);
+                    }
+                    let faulted = wk.webprocess_faulted();
+                    let title = if !faulted {
+                        let st = wk.status();
+                        let title_len = st.title.iter().position(|&b| b == 0).unwrap_or(st.title.len());
+                        core::str::from_utf8(&st.title[..title_len]).ok().filter(|t| !t.is_empty()).map(String::from)
+                    } else {
+                        None
+                    };
+                    (faulted, title)
+                } else {
+                    (true, None)
+                }
+            };
+            if faulted {
+                self.fallback_to_rust("webprocess_fault");
+                return;
+            }
+            if let Some(t) = new_title {
+                self.page.title = t;
+            }
+            self.status = None;
+            self.draw();
+            return;
+        }
+        if self.in_frame.is_none() {
+            self.page_uses_webkit = false;
+        }
         self.draw();
         let begun = sex_pdx::get_ticks();
         let referrer = from.as_deref().zip(sex_fetch::Url::parse(url).ok()).and_then(|(f, t)| sex_fetch::referrer(f, &t)).unwrap_or_default();
@@ -2114,23 +2455,43 @@ impl Browser {
             self.last_selftest_failed = Some(summary.failed);
             (html, String::from(url))
         } else if url.starts_with("about:site?") {
-            (self.site_settings_page(url), String::from("about:site"))
+            if self.in_frame.is_some() || !prev_url.starts_with("about:site") {
+                (String::from("<!doctype html><html><body></body></html>"), String::from("about:blank"))
+            } else {
+                (self.site_settings_page(url), String::from("about:site"))
+            }
         } else if url == "about:shields" || url == "about:shields?update" {
-            (self.shields_page(url), String::from("about:shields"))
+            let safe_url = if url == "about:shields?update" && (self.in_frame.is_some() || prev_url != "about:shields") {
+                "about:shields"
+            } else {
+                url
+            };
+            (self.shields_page(safe_url), String::from("about:shields"))
         } else if url == panel::BOOKMARKS {
             (self.bookmarks_page(), String::from(url))
         } else if url == "about:extensions" || url.starts_with("about:extensions?") {
-            (self.extensions_page(url), String::from("about:extensions"))
+            let safe_url = if url.starts_with("about:extensions?") && (self.in_frame.is_some() || prev_url != "about:extensions") {
+                "about:extensions"
+            } else {
+                url
+            };
+            (self.extensions_page(safe_url), String::from("about:extensions"))
         } else if url == "about:gpu" || url.starts_with("about:gpu?") {
             (self.gpu_page(url), String::from("about:gpu"))
+        } else if url == "about:engine" {
+            (self.engine_page(), String::from(url))
         } else if let Some(page) = built_in(if url.is_empty() { "about:welcome" } else { url }) {
             (String::from(page), String::from(if url.is_empty() { "about:welcome" } else { url }))
         } else if let Some(file) = url.strip_prefix('@') {
-            self.buf.resize(SOURCE_MAX, 0);
-            let target = if file.starts_with('/') { url.as_bytes() } else { file.as_bytes() };
-            match files::read(&mut self.window, target, &mut self.buf) {
-                Ok(n) => (text_of(&self.buf[..n]), String::from(url)),
-                Err(e) => (message_page("Can't open that file", core::str::from_utf8(files::message(e)).unwrap_or(""), url), String::from(url)),
+            if let Some(warn_html) = self.check_quarantined_open(file) {
+                (warn_html, String::from("about:downloads"))
+            } else {
+                self.buf.resize(SOURCE_MAX, 0);
+                let target = if file.starts_with('/') { url.as_bytes() } else { file.as_bytes() };
+                match files::read(&mut self.window, target, &mut self.buf) {
+                    Ok(n) => (text_of(&self.buf[..n]), String::from(url)),
+                    Err(e) => (message_page("Can't open that file", core::str::from_utf8(files::message(e)).unwrap_or(""), url), String::from(url)),
+                }
             }
         } else if let Some(target) = url.strip_prefix("about:reader?url=") {
             // Reader view: the page's article on a quiet page of its own.
@@ -2176,6 +2537,7 @@ impl Browser {
                         Err(why) if why == shields::BLOCKED => Err(why),
                         Err(_) => {
                             web_record!("[web.https.unavailable] url={}", url);
+                            self.http_interstitial_url = Some(String::from(url));
                             self.buf = https_only_page(url).into_bytes();
                             Ok((String::from(url), 0..self.buf.len()))
                         }
@@ -2714,10 +3076,24 @@ impl Browser {
                 }
             }
         }
+        if let Some(ext_url) = self.ext_navigate.take() {
+            self.open(&ext_url, true);
+            return true;
+        }
         if let Some(url) = doc.navigate.take() {
+            let is_post = doc.navigate_post.is_some();
             self.post = doc.navigate_post.take().map(|b| (b, core::mem::take(&mut doc.navigate_type)));
+            if is_post {
+                let owner = self.doc.get_ref().owner();
+                let frame_url = self.url.clone();
+                let top_url = self.parent.as_deref().unwrap_or(&frame_url).to_string();
+                let is_private = self.jarbox == profile::Jarbox::Private;
+                if self.autofill.on_form_submitted(owner, &top_url, &frame_url, &self.doc.get_ref().dom, is_private) {
+                    web_record!("[web.autofill.submit_captured] origin={}", autofill::origin_of(&top_url).unwrap_or_default());
+                }
+            }
             self.referrer_next = Some(self.url.clone());
-            self.open(&url, true);
+            self.open_from_web(&url, true);
             return true;
         }
         // Fetches are served on the next tick, once this script has returned.
@@ -2850,7 +3226,7 @@ impl Browser {
                 script.page_mut().stop = Some(script_stop);
                 SERVING_LOADED.store(true, core::sync::atomic::Ordering::Relaxed);
                 SERVING.store(this, core::sync::atomic::Ordering::Relaxed);
-                PICK_WINDOW.store(&mut (*this).window, core::sync::atomic::Ordering::Relaxed);
+                PICK_WINDOW.store(&mut *(*this).window, core::sync::atomic::Ordering::Relaxed);
                 let next = script.dispatch("tick");
                 PICK_WINDOW.store(core::ptr::null_mut(), core::sync::atomic::Ordering::Relaxed);
                 SERVING.store(core::ptr::null_mut(), core::sync::atomic::Ordering::Relaxed);
@@ -3140,6 +3516,21 @@ impl Browser {
                 let now = sex_pdx::get_ticks();
                 self.autofill.start_chastity_request(&self.window, owner, origin, form, now);
                 self.timer = Some(self.timer.map_or(now.saturating_add(1), |t| t.min(now.saturating_add(1))));
+            }
+            autofill::PromptDecision::SaveConfirmed { origin, username, password } => {
+                let host = origin.split_once("://").map(|(_, h)| h).unwrap_or(&origin);
+                let res = sex_app::keychain::add(&origin, "password", host, "web", &username, password.as_str());
+                drop(password);
+                match res {
+                    Ok(()) => {
+                        sex_pdx::serial_record!("[web.autofill.save.done] origin={}", origin);
+                        self.status = Some("Saved login to Leeloo Keychain.");
+                    }
+                    Err(_) => {
+                        sex_pdx::serial_record!("[web.autofill.save.handoff] origin={}", origin);
+                        self.status = Some("Confirm in Chastity / Settings > Keychain to store.");
+                    }
+                }
             }
             autofill::PromptDecision::Dismissed | autofill::PromptDecision::NoAction => {}
         }
@@ -4499,6 +4890,30 @@ impl Browser {
         }
 
         let (x, y) = (wx - px0, wy - bar_h);
+        if self.using_webkit() && y >= 0 {
+            let ev = match p.kind {
+                Kind::Move => SexosInputEvent { kind: webkit_backend::INPUT_POINTER_MOVE, x, y, ..Default::default() },
+                Kind::Down { button } => SexosInputEvent { kind: webkit_backend::INPUT_POINTER_DOWN, button: button as u32, x, y, ..Default::default() },
+                Kind::Up { button } => SexosInputEvent { kind: webkit_backend::INPUT_POINTER_UP, button: button as u32, x, y, ..Default::default() },
+                Kind::Wheel { steps } => SexosInputEvent { kind: webkit_backend::INPUT_SCROLL, x, y, scroll_dx: 0, scroll_dy: -(steps as i32) * 40, ..Default::default() },
+                Kind::Leave => return,
+            };
+            let faulted = {
+                let Self { window, webkit, .. } = self;
+                if let Some(wk) = webkit.as_mut() {
+                    wk.send_input(window, &ev);
+                    wk.webprocess_faulted()
+                } else {
+                    false
+                }
+            };
+            if faulted {
+                self.fallback_to_rust("webprocess_fault");
+            } else {
+                self.draw();
+            }
+            return;
+        }
         let (px, py) = (x, y + self.scroll);
         // Over a frame: the frame's page has the pointer, in its own coordinates.
         if y >= 0 && self.in_frame.is_none() {
@@ -4633,14 +5048,21 @@ impl Browser {
             if kept || navigated || href.is_empty() { return; }
         }
         if href.is_empty() || href.starts_with("javascript:") { return; }
-        let target = if built_in(&href).is_some() { Some(href) } else if self.url.starts_with('@') || self.url.starts_with("about:") {
-            if href.starts_with("http") || href.starts_with('#') { Some(href) } else { None }
-        } else { sex_html::url::resolve(&self.url, &href) };
+        let on_about_or_at = self.url.starts_with('@') || self.url.starts_with("about:");
+        let target = if on_about_or_at && (built_in(&href).is_some() || href.starts_with("about:")) {
+            Some(href)
+        } else if href.starts_with("about:http?url=") && self.http_interstitial_url.as_deref() == Some(self.url.as_str()) {
+            Some(href)
+        } else if on_about_or_at {
+            if href.starts_with("http") || href.starts_with('#') || href.starts_with('@') { Some(href) } else { None }
+        } else {
+            sex_html::url::resolve(&self.url, &href)
+        };
         match target {
             Some(t) if t.starts_with('#') => { let frag = t[1..].to_string(); self.scroll_to(Some(&frag)); }
             // A link in the bookmarks panel opens in the page beside it.
             Some(t) if self.panel_shown() && self.url == panel::BOOKMARKS => self.panel_follow(&t),
-            Some(t) => { self.referrer_next = Some(self.url.clone()); self.open(&t, true) }
+            Some(t) => { self.referrer_next = Some(self.url.clone()); self.open_from_web(&t, true) }
             None => {}
         }
     }
@@ -4677,6 +5099,34 @@ impl Browser {
         if key.control && self.in_frame.is_none() && self.shortcut(key) { return; }
         if self.finding { return self.find_key(key); }
         if self.naming.is_some() { return self.name_key(key); }
+        if self.using_webkit() && self.editing.is_none() {
+            let ev = if key.code == 0x51 {
+                SexosInputEvent { kind: webkit_backend::INPUT_SCROLL, scroll_dy: (view - 40).max(40), ..Default::default() }
+            } else if key.code == 0x49 {
+                SexosInputEvent { kind: webkit_backend::INPUT_SCROLL, scroll_dy: -(view - 40).max(40), ..Default::default() }
+            } else {
+                match nav(key) {
+                    Some(Nav::Down) => SexosInputEvent { kind: webkit_backend::INPUT_SCROLL, scroll_dy: 40, ..Default::default() },
+                    Some(Nav::Up) => SexosInputEvent { kind: webkit_backend::INPUT_SCROLL, scroll_dy: -40, ..Default::default() },
+                    _ => Self::key_to_webkit_event(key, webkit_backend::INPUT_KEY_DOWN),
+                }
+            };
+            let faulted = {
+                let Self { window, webkit, .. } = self;
+                if let Some(wk) = webkit.as_mut() {
+                    wk.send_input(window, &ev);
+                    wk.webprocess_faulted()
+                } else {
+                    false
+                }
+            };
+            if faulted {
+                self.fallback_to_rust("webprocess_fault");
+            } else {
+                self.draw();
+            }
+            return;
+        }
         if self.editing.is_none() && self.page_key(key, "keydown") { return; }
         if fresh_f && self.editing.is_none() {
             let doc = self.doc.get_ref();
@@ -4851,9 +5301,21 @@ fn dev_prelude(window: &mut Window) {
 
 // The stack size is linked in (build.rs): layout recurses per nesting level, and
 // scripts call back into it.
+#[cfg(target_os = "hermit")]
+fn main() {
+    std::panic::set_hook(alloc::boxed::Box::new(|info| {
+        web_record!("[web.fatal] {}", info);
+    }));
+    run_browser(BrowserWindow::open());
+}
+
+#[cfg(all(not(target_os = "hermit"), not(test)))]
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    let mut window = Window::open();
+    run_browser(BrowserWindow::open());
+}
+
+fn run_browser(mut window: BrowserWindow) -> ! {
     sex_app::a11y::ask();
     WINDOW_IS[0].store(window.target, core::sync::atomic::Ordering::Relaxed);
     WINDOW_IS[1].store(window.task, core::sync::atomic::Ordering::Relaxed);
@@ -4862,6 +5324,21 @@ pub extern "C" fn _start() -> ! {
     dev_prelude(&mut window);
     let mut args = [0u8; sex_pdx::fs::ARGS_MAX];
     let given = String::from(core::str::from_utf8(files::args(&mut window, &mut args)).unwrap_or("").trim());
+    let config_webkit = webkit_backend::read_config_webkit(&mut window);
+    let selection = webkit_backend::select_engine(
+        &given,
+        config_webkit,
+        WebKitSession::is_linked(),
+        WebKitSession::is_full_engine(),
+    );
+    sex_pdx::serial_record!(
+        "[web.engine] mode={} requested_webkit={} linked={} full_engine={} jsc_linked={}",
+        selection.mode.as_str(),
+        selection.requested_webkit as u8,
+        selection.linked as u8,
+        selection.full_engine as u8,
+        JscSession::is_linked() as u8
+    );
     let Some(fonts) = Fonts::new() else { window.show(b"Kaleidoscope: the fonts could not be loaded."); loop { if let Event::Close = window.next() { window.close() } } };
     let (width, height) = window.size();
     let surface = viewport::Surface::checked(width, height, window.pixels().len())
@@ -4872,9 +5349,9 @@ pub extern "C" fn _start() -> ! {
     let mut b = Browser { fullscreen_video: None, fullscreen_pending: None, fullscreen_gesture: false, fullscreen_active: false,
         fullscreen_clicks: Default::default(), fullscreen_f_down: false, #[cfg(feature = "baseline-jit")] jit_enabled: !given.split_ascii_whitespace().any(|a| a == "--no-jit"), code_cache: alloc::rc::Rc::new(core::cell::RefCell::new(sex_js::CodeCache::new(CODE_CACHE_BYTES))), window, surface, reported_size: (width, height), fonts, page, doc, sheets: Vec::new(), timer: None, timeline: Default::default(), animating: false, canvases: sex_web::canvas::PageCanvases::new(), media: Vec::new(), media_asked: false, watch_runtime: None, media_loads: Vec::new(), fetch_waiting: Vec::new(), fetch_going: Vec::new(), pictures: Default::default(), url: String::new(), history: Vec::new(), scroll: 0, focus: None, editing: None, status: None, portal_pending: None, page_source: String::new(), buf: Vec::new(), full_redraw: true, jar: Default::default(), storage: Default::default(), jarbox: Default::default(), press_link: None, script_scroll: 0, hover_css: false, post: None, import_map: Vec::new(), view, parent: None, frames: Vec::new(), in_frame: None, frame_dirty: false, referrer_next: None, reader_pending: None, nav_from: None, frames_check: false,
         tabs: Vec::new(), active: 0, forward: Vec::new(), profile: Default::default(), code_store: Default::default(), http_cache: Default::default(), prefetched: Vec::new(), prefetch_going: Vec::new(), suggestions: Vec::new(), chosen: None,
-        find: None, find_at: 0, marks: Vec::new(), finding: false, laid_zoom: 100, layout_pacing: Default::default(), stop: false, stop_looked: 0, backlog: Vec::new(), in_tick: false, sockets: Vec::new(), downloads: Vec::new(), download_resumes: Vec::new(), download_failures: Vec::new(), download_events: Vec::new(), download_status: None, web_fonts: Vec::new(),
-        shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), media_tally: 0, rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new(), autofill: autofill::AutofillManager::new(),
-        http_mux: http_mux::HttpMux::new(), pwa_auth: alloc::rc::Rc::new(core::cell::RefCell::new(pwa_auth::PwaAuthHub::new())), tab_isolation: tabs::TabIsolation::new(), streamed_dom: None, auth_prompt: None, watch_ui_force: given.split_ascii_whitespace().any(|a| a == "--watch-ui"), a11y_tree: None, a11y_walker: None, a11y_focus_dom: None, a11y_live_hint: None, a11y_dirty: false };
+        find: None, find_at: 0, marks: Vec::new(), finding: false, laid_zoom: 100, layout_pacing: Default::default(), stop: false, stop_looked: 0, backlog: Vec::new(), in_tick: false, sockets: Vec::new(), downloads: Vec::new(), download_resumes: Vec::new(), download_failures: Vec::new(), download_events: Vec::new(), download_queue: sex_web::downloads::DownloadManager::new(), pending_download_confirm: None, confirmed_downloads: Vec::new(), download_status: None, web_fonts: Vec::new(),
+        shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), media_tally: 0, rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new(), engine: selection.mode, webkit: None, jsc: None, page_uses_webkit: false,
+        http_mux: http_mux::HttpMux::new(), pwa_auth: alloc::rc::Rc::new(core::cell::RefCell::new(pwa_auth::PwaAuthHub::new())), tab_isolation: tabs::TabIsolation::new(), streamed_dom: None, auth_prompt: None, watch_ui_force: given.split_ascii_whitespace().any(|a| a == "--watch-ui"), autofill: autofill::AutofillManager::new(), http_interstitial_url: None, ext_navigate: None, a11y_tree: None, a11y_walker: None, a11y_focus_dom: None, a11y_live_hint: None, a11y_dirty: false };
     b.profile = profile::Profile::load(&mut b.window, wall());
     b.vertical = profile::vertical_tabs(&mut b.window);
     b.view = b.page_view();
@@ -4902,6 +5379,23 @@ pub extern "C" fn _start() -> ! {
     let selftest_net = given.split_ascii_whitespace().any(|a| a == "--selftest-net");
     let selftest_offline = given.split_ascii_whitespace().any(|a| a == "--selftest");
     let selftest_exit = given.split_ascii_whitespace().any(|a| a == "--selftest-exit");
+    if given.split_ascii_whitespace().any(|a| a == "--jsc-smoke") {
+        if !JscSession::is_linked() {
+            sex_pdx::serial_record!("[web.jsc.smoke] status=skipped reason=not_linked");
+            sex_pdx::task_finish(0);
+        } else {
+            match b.jsc_smoke() {
+                Ok(detail) => {
+                    sex_pdx::serial_record!("[web.jsc.smoke] status=pass {}", detail);
+                    sex_pdx::task_finish(0);
+                }
+                Err(err) => {
+                    sex_pdx::serial_record!("[web.jsc.smoke] status=fail err={}", err);
+                    sex_pdx::task_finish(1);
+                }
+            }
+        }
+    }
     if selftest_net || selftest_offline {
         b.open(if selftest_net { "about:selftest-net" } else { "about:selftest" }, false);
         if selftest_exit {
@@ -4911,7 +5405,7 @@ pub extern "C" fn _start() -> ! {
         }
     } else {
         // Started without an address, Kaleidoscope opens the tabs it had last time.
-        let address = given.split_ascii_whitespace().find(|a| !a.starts_with("--"));
+        let address = given.split_ascii_whitespace().find(|a| !a.starts_with("--") && !a.starts_with("KALEIDOSCOPE_WEBKIT="));
         if address.is_some() || !b.keep_session || b.jarbox == profile::Jarbox::Private || !b.restore_session() {
             let first = address.unwrap_or(first_page()).to_string();
             b.open(&first, false);
@@ -4987,7 +5481,23 @@ pub extern "C" fn _start() -> ! {
             }
             Event::KeyUp(key) => {
                 if key.code == 0x21 { b.fullscreen_f_down = false; }
-                if b.editing.is_none() && !b.finding && b.naming.is_none() { b.page_key(key, "keyup"); }
+                if b.using_webkit() && b.editing.is_none() && !b.finding && b.naming.is_none() {
+                    let ev = Browser::key_to_webkit_event(key, webkit_backend::INPUT_KEY_UP);
+                    let faulted = {
+                        let Browser { window, webkit, .. } = &mut b;
+                        if let Some(wk) = webkit.as_mut() {
+                            wk.send_input(window, &ev);
+                            wk.webprocess_faulted()
+                        } else {
+                            false
+                        }
+                    };
+                    if faulted {
+                        b.fallback_to_rust("webprocess_fault");
+                    }
+                } else if b.editing.is_none() && !b.finding && b.naming.is_none() {
+                    b.page_key(key, "keyup");
+                }
             }
             Event::Menu(m) => b.menu_answer(m),
             Event::Drop { .. } | Event::DragEnded { .. } | Event::Hidden(_) | Event::Shown => {}

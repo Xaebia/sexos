@@ -29,10 +29,15 @@ sysroot instead of each port thread patching `sex-libc`. Interface: `docs/sdk/C_
   ICU, links apps/cxxhello (CMake) and sdk/meson/smoke (Meson + ICU via pkg-config), and
   uploads `sexos-sysroot`. `scripts/program_std_gate.py` runs cxxhello on SexOS with 14
   more checks (46).
-- Known gaps: `long double` is x87 80-bit in the headers but sex-libc's `*l` maths take
-  `double` (wrong ABI for those calls); `errno` is one per program, not per thread;
-  no `pipe`, `epoll`, `eventfd`, `strptime`; JavaScriptCore's signal-based
-  thread suspension needs a SexOS path. List: `<sysroot>/lib/sexos-libc-missing.txt`.
+- Known gaps: `epoll` (list: `<sysroot>/lib/sexos-libc-missing.txt`).
+- WebKit blockers closed (2026-12-18): per-thread `errno` (`__errno_location` via ELF
+  `#[thread_local]` on `x86_64-sex-std` and per-`Thread` slot on `x86_64-sex-app`),
+  `pipe`/`pipe2`, `eventfd`/`eventfd_read`/`eventfd_write`, `strptime`,
+  `clock_nanosleep`/`nanosleep`, `realpath`/`canonicalize_file_name`,
+  `pthread_getattr_np` + `pthread_attr_getstack` on both workers and the main stack +
+  `sexos_jsc_stack_bounds`, SysV x86-64 80-bit `long double` (`%st(0)` / stack) ABI
+  for all `*l` maths (`math.rs`), and non-signal JSC safepoint / Wasm trap hooks in
+  `ports/webkit/sexos_jsc_platform.h`.
 
 Follow-up in the same PR: sex-libc now defines the signal-mask and scheduling
 calls itself, so crates/sex-sdl/c/SDL_sexosstubs.c is gone (it clashed at link

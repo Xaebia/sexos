@@ -72,6 +72,9 @@ extern "C" {
     fn sys_sexos_canonical(name: *const c_char, out: *mut u8, len: usize) -> isize;
     fn sys_yield();
     fn sys_read_entropy(buf: *mut u8, len: usize, flags: u32) -> isize;
+    fn sys_sexos_pipe(fds: *mut i32) -> i32;
+    fn sys_eventfd(initial: u64, flags: i16) -> i32;
+    fn sys_fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
 }
 
 /// A negative error number becomes `errno` and -1.
@@ -89,6 +92,7 @@ pub(crate) fn log_line(bytes: &[u8]) {
 
 /// Runs a C program's `main` with `argv`, then ends the program as `exit` does.
 pub fn run(main: unsafe extern "C" fn(c_int, *mut *mut c_char) -> c_int, argv: &mut [*mut c_char]) -> ! {
+    crate::pthread::init_main_stack();
     unsafe {
         // `environ` starts as the environment the starter handed over (empty for a run
         // the person started).
@@ -255,13 +259,84 @@ pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
     ret(unsafe { sys_sexos_chdir(p.as_ptr(), p.len()) } as i64) as c_int
 }
 #[no_mangle]
+pub unsafe extern "C" fn pipe2(fds: *mut c_int, flags: c_int) -> c_int {
+    if fds.is_null() { set_errno(crate::EFAULT); return -1; }
+    let nonblock = match crate::ipc::validate_pipe2_flags(flags) {
+        Ok(nb) => nb,
+        Err(e) => { set_errno(e); return -1; }
+    };
+    let r = unsafe { sys_sexos_pipe(fds) };
+    if r < 0 { return ret(r as i64) as c_int; }
+    if nonblock {
+        const F_SETFL: i32 = 4;
+        unsafe {
+            sys_fcntl(*fds, F_SETFL, crate::ipc::O_NONBLOCK);
+            sys_fcntl(*fds.add(1), F_SETFL, crate::ipc::O_NONBLOCK);
+        }
+    }
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn pipe(fds: *mut c_int) -> c_int { unsafe { pipe2(fds, 0) } }
+
+#[no_mangle]
+pub extern "C" fn eventfd(initval: crate::c_uint, flags: c_int) -> c_int {
+    use crate::ipc::{EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE};
+    if flags & !(EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC) != 0 {
+        set_errno(crate::EINVAL);
+        return -1;
+    }
+    let kflags = (flags & (EFD_SEMAPHORE | EFD_NONBLOCK)) as i16;
+    ret(unsafe { sys_eventfd(initval as u64, kflags) } as i64) as c_int
+}
+#[no_mangle]
+pub unsafe extern "C" fn eventfd_read(fd: c_int, value: *mut u64) -> c_int {
+    if value.is_null() { set_errno(crate::EFAULT); return -1; }
+    if unsafe { read(fd, value.cast(), 8) } == 8 { 0 } else { -1 }
+}
+#[no_mangle]
+pub unsafe extern "C" fn eventfd_write(fd: c_int, value: u64) -> c_int {
+    if unsafe { write(fd, (&value as *const u64).cast(), 8) } == 8 { 0 } else { -1 }
+}
+#[no_mangle]
 pub unsafe extern "C" fn sleep(seconds: u32) -> u32 { unsafe { sys_usleep(seconds as u64 * 1_000_000) }; 0 }
 #[no_mangle]
 pub unsafe extern "C" fn usleep(us: u32) -> c_int { unsafe { sys_usleep(us as u64) }; 0 }
 #[no_mangle]
-pub unsafe extern "C" fn nanosleep(req: *const [i64; 2], _rem: *mut [i64; 2]) -> c_int {
+pub unsafe extern "C" fn nanosleep(req: *const [i64; 2], rem: *mut [i64; 2]) -> c_int {
+    if req.is_null() { set_errno(crate::EFAULT); return -1; }
     let t = unsafe { *req };
-    unsafe { sys_usleep((t[0] as u64) * 1_000_000 + t[1] as u64 / 1000) };
+    if t[0] < 0 || !(0..1_000_000_000).contains(&t[1]) {
+        set_errno(crate::EINVAL);
+        return -1;
+    }
+    let us = (t[0] as u64).saturating_mul(1_000_000).saturating_add((t[1] as u64).div_ceil(1000));
+    unsafe { sys_usleep(us) };
+    if !rem.is_null() { unsafe { *rem = [0, 0] }; }
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn clock_nanosleep(clock_id: c_int, flags: c_int, req: *const [i64; 2], rem: *mut [i64; 2]) -> c_int {
+    const TIMER_ABSTIME: c_int = 1;
+    if req.is_null() { return crate::EFAULT; }
+    if flags != 0 && flags != TIMER_ABSTIME { return crate::EINVAL; }
+    if !matches!(clock_id, 0 | 1 | 5 | 6 | 7) { return crate::ENOTSUP; }
+    let t = unsafe { *req };
+    if t[0] < 0 || !(0..1_000_000_000).contains(&t[1]) { return crate::EINVAL; }
+    if flags == TIMER_ABSTIME {
+        let mut now = crate::time::timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe { crate::time::clock_gettime(clock_id, &mut now) };
+        let delta_ns = (t[0] as i128 * 1_000_000_000 + t[1] as i128)
+            - (now.tv_sec as i128 * 1_000_000_000 + now.tv_nsec as i128);
+        if delta_ns > 0 {
+            let us = (delta_ns as u128).div_ceil(1000).min(u64::MAX as u128) as u64;
+            unsafe { sys_usleep(us) };
+        }
+        return 0;
+    }
+    let us = (t[0] as u64).saturating_mul(1_000_000).saturating_add((t[1] as u64).div_ceil(1000));
+    unsafe { sys_usleep(us) };
+    if !rem.is_null() { unsafe { *rem = [0, 0] }; }
     0
 }
 
@@ -1037,6 +1112,10 @@ pub unsafe extern "C" fn realpath(path: *const c_char, resolved: *mut c_char) ->
     if out.is_null() { set_errno(12); return null_mut(); }
     unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), out as *mut u8, n as usize + 1) };
     out
+}
+#[no_mangle]
+pub unsafe extern "C" fn canonicalize_file_name(path: *const c_char) -> *mut c_char {
+    unsafe { realpath(path, null_mut()) }
 }
 /// No signal ever arrives, so waiting for one would never end.
 #[no_mangle]

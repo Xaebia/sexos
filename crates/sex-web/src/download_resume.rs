@@ -19,13 +19,22 @@ pub fn empty_orphan_part(name: &[u8], dir: bool, size: u64, valid_ticket: bool, 
     !records.iter().any(|r| r.path.as_bytes().strip_prefix(b"Downloads/") == Some(stem))
 }
 
+fn valid_validator(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 256
+        && !v.starts_with("W/")
+        && !v.starts_with("w/")
+        && !v.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 fn safe(r: &Record) -> bool {
     let Some(name) = r.path.strip_prefix("Downloads/") else { return false };
     !name.is_empty() && name.len() <= 256 && !name.starts_with('.')
         && !name.bytes().any(|b| b == b'/' || b == b'\\' || b < 0x20 || b == 0x7f)
         && r.url.len() <= 2048 && (r.url.starts_with("https://") || r.url.starts_with("http://"))
         && !r.url.bytes().any(|b| b < 0x20 || b == 0x7f)
-        && r.total > 0 && r.total <= 4u64 << 30 && strong(&r.etag)
+        && r.total > 0 && r.total <= 4u64 << 30 && valid_validator(&r.etag)
+        && (!r.etag.starts_with('"') || strong(&r.etag))
 }
 pub fn strong(etag: &str) -> bool {
     etag.len() >= 2 && etag.len() <= 256 && etag.starts_with('"') && etag.ends_with('"')
@@ -33,17 +42,40 @@ pub fn strong(etag: &str) -> bool {
 }
 pub fn eligible(head: &Head, url: &str, path: &str) -> Option<Record> {
     if head.status != 200 || head.get("content-encoding").is_some_and(|v| !v.eq_ignore_ascii_case("identity"))
-        || head.get("transfer-encoding").is_some() || head.all("etag").count() != 1
+        || head.get("transfer-encoding").is_some()
+        || head.all("etag").count() > 1
+        || head.all("last-modified").count() > 1
         || head.all("content-length").count() != 1 { return None; }
+    let validator = if let Some(etag) = head.get("etag") {
+        let etag = etag.trim();
+        if !strong(etag) { return None; }
+        etag
+    } else if let Some(lm) = head.get("last-modified") {
+        let lm = lm.trim();
+        if !valid_validator(lm) { return None; }
+        lm
+    } else {
+        return None;
+    };
     let total: u64 = head.get("content-length")?.parse().ok()?;
-    let r = Record { url: String::from(url), path: String::from(path), etag: String::from(head.get("etag")?), total };
+    let r = Record { url: String::from(url), path: String::from(path), etag: String::from(validator), total };
     safe(&r).then_some(r)
 }
 pub fn appendable(head: &Head, r: &Record, offset: u64) -> bool {
-    if !safe(r) || offset == 0 || offset >= r.total || head.status != 206 || head.get("etag") != Some(r.etag.as_str())
+    if !safe(r) || offset == 0 || offset >= r.total || head.status != 206
         || head.get("content-encoding").is_some_and(|v| !v.eq_ignore_ascii_case("identity"))
-        || head.get("transfer-encoding").is_some() || head.all("etag").count() != 1
+        || head.get("transfer-encoding").is_some()
+        || head.all("etag").count() > 1
+        || head.all("last-modified").count() > 1
         || head.all("content-length").count() != 1 || head.all("content-range").count() != 1 { return false; }
+    let matches_validator = if r.etag.starts_with('"') {
+        head.all("etag").count() == 1 && head.get("etag").map(str::trim) == Some(r.etag.as_str())
+    } else {
+        head.all("etag").count() == 0
+            && head.all("last-modified").count() == 1
+            && head.get("last-modified").map(str::trim) == Some(r.etag.as_str())
+    };
+    if !matches_validator { return false; }
     if head.get("content-length").and_then(|v| v.parse::<u64>().ok()) != Some(r.total - offset) { return false; }
     let Some(range) = head.get("content-range").and_then(|v| v.strip_prefix("bytes ")) else { return false };
     let Some((span, size)) = range.split_once('/') else { return false };
@@ -124,8 +156,18 @@ mod tests {
         assert!(eligible(&head(200, "W/\"v1\"", None, 100), "https://example.test/file", "Downloads/file").is_none());
         let mut dated = head(200, "\"v1\"", None, 100);
         dated.headers.retain(|(k, _)| k != "etag");
-        dated.headers.push(("last-modified".into(), "Wed, 25 Nov 2026 00:00:00 GMT".into()));
+        // Missing both ETag and Last-Modified must be rejected.
         assert!(eligible(&dated, "https://example.test/file", "Downloads/file").is_none());
+        dated.headers.push(("last-modified".into(), "Wed, 25 Nov 2026 00:00:00 GMT".into()));
+        let dated_rec = eligible(&dated, "https://example.test/file", "Downloads/file").expect("Last-Modified eligible");
+        let mut dated_206 = head(206, "\"v1\"", Some("bytes 40-99/100"), 60);
+        dated_206.headers.retain(|(k, _)| k != "etag");
+        dated_206.headers.push(("last-modified".into(), "Wed, 25 Nov 2026 00:00:00 GMT".into()));
+        assert!(appendable(&dated_206, &dated_rec, 40));
+        let mut dated_mismatch = dated_206.clone();
+        dated_mismatch.headers.retain(|(k, _)| k != "last-modified");
+        dated_mismatch.headers.push(("last-modified".into(), "Thu, 26 Nov 2026 00:00:00 GMT".into()));
+        assert!(!appendable(&dated_mismatch, &dated_rec, 40));
         let mut ambiguous = head(206, "\"v1\"", Some("bytes 40-99/100"), 60);
         ambiguous.headers.push(("etag".into(), "\"v2\"".into()));
         assert!(!appendable(&ambiguous, &r, 40));

@@ -694,8 +694,18 @@ impl Browser {
         match t {
             "send" | "tabsend" => {
                 let to = if t == "send" { Realm::Background(id.clone()) } else { self.page_realm(&id) };
+                if t == "tabsend" && is_privileged_url(&self.url) {
+                    self.ext_deliver(&from, &json!({ "k": "reply", "n": n, "e": "Cannot message privileged tab." }));
+                    return;
+                }
+                let can_see_tab = self.extensions.list[ei].manifest.can_query_tab(&self.url);
+                let tab_val = if can_see_tab {
+                    serde_json::from_str::<Value>(&self.ext_tab()).unwrap_or(Value::Null)
+                } else {
+                    json!({ "id": 1, "index": 0, "windowId": 1, "active": true, "highlighted": true, "incognito": false, "status": "complete" })
+                };
                 let sender = match &from {
-                    Realm::Page(..) => json!({ "id": id, "url": self.url, "origin": super::origin_of(&self.url), "frameId": 0, "tab": serde_json::from_str::<Value>(&self.ext_tab()).unwrap_or(Value::Null) }),
+                    Realm::Page(..) => json!({ "id": id, "url": self.url, "origin": super::origin_of(&self.url), "frameId": 0, "tab": tab_val }),
                     Realm::Background(_) => json!({ "id": id, "url": alloc::format!("{}{}/_generated_background_page.html", SCHEME, id) }),
                 };
                 let e = json!({ "k": "msg", "id": id, "n": n, "m": m["m"], "to": from.tag(), "sender": sender });
@@ -716,8 +726,13 @@ impl Browser {
                 if from != bg { self.ext_deliver(&bg, &e); }
             }
             "exec" | "css" => {
-                // Explicit executeScript requests arrive after page load. They
-                // must obey the same exact-origin choice as content scripts.
+                // Explicit executeScript / insertCSS must obey manifest scripting + host permissions
+                // and must never touch privileged browser pages or user-disabled origins.
+                if is_privileged_url(&self.url) || !self.extensions.list[ei].manifest.can_execute_script(&self.url) {
+                    web_record!("[web.extension.permission_denied] id={} op={} url={}", id, t, self.url);
+                    self.ext_answer(&from, n, Value::Null);
+                    return;
+                }
                 if t == "exec" && !self.site_scripts.enabled(&self.url) {
                     web_record!("[web.extension.script.blocked] id={} origin={}", id, super::origin_of(&self.url).unwrap_or_default());
                     self.ext_answer(&from, n, Value::Null);
@@ -749,6 +764,11 @@ impl Browser {
                 self.ext_answer(&from, n, Value::Null);
             }
             "register" => {
+                if !self.extensions.list[ei].manifest.can_register_content_scripts() {
+                    web_record!("[web.extension.permission_denied] id={} op=register", id);
+                    self.ext_answer(&from, n, Value::Null);
+                    return;
+                }
                 let e = &mut self.extensions.list[ei];
                 for s in m["scripts"].as_array().into_iter().flatten() {
                     let sid = s["id"].clone();
@@ -763,6 +783,11 @@ impl Browser {
                 self.ext_answer(&from, n, Value::Null);
             }
             "unregister" => {
+                if !self.extensions.list[ei].manifest.can_register_content_scripts() {
+                    web_record!("[web.extension.permission_denied] id={} op=unregister", id);
+                    self.ext_answer(&from, n, Value::Null);
+                    return;
+                }
                 let e = &mut self.extensions.list[ei];
                 match m["ids"].as_array() { Some(ids) => e.registered.retain(|r| !ids.contains(&r["id"])), None => e.registered.clear() }
                 e.save_state(&mut self.window);
@@ -774,6 +799,11 @@ impl Browser {
                 self.ext_answer(&from, n, Value::Array(list));
             }
             "rulesets" => {
+                if !self.extensions.list[ei].manifest.can_use_dnr() {
+                    web_record!("[web.extension.permission_denied] id={} op=rulesets", id);
+                    self.ext_answer(&from, n, json!([]));
+                    return;
+                }
                 let e = &mut self.extensions.list[ei];
                 if m.get("enable").is_some() || m.get("disable").is_some() {
                     let mut on = e.rulesets_enabled();
@@ -788,6 +818,11 @@ impl Browser {
                 self.ext_answer(&from, n, json!(on));
             }
             "rules" => {
+                if !self.extensions.list[ei].manifest.can_use_dnr() {
+                    web_record!("[web.extension.permission_denied] id={} op=rules", id);
+                    self.ext_answer(&from, n, Value::Array(Vec::new()));
+                    return;
+                }
                 let e = &mut self.extensions.list[ei];
                 let dynamic = m["which"].as_str() != Some("session");
                 if m.get("add").is_some() || m.get("remove").is_some() {
@@ -805,7 +840,11 @@ impl Browser {
             }
             "open" | "reload-tab" => {
                 let url = if t == "open" { String::from(m["url"].as_str().unwrap_or("")) } else { self.url.clone() };
-                if !url.is_empty() { self.doc.get().navigate = Some(url); }
+                if !url.is_empty() && (t == "reload-tab" || Manifest::allows_extension_open(&id, &url)) {
+                    self.ext_navigate = Some(url);
+                } else if !url.is_empty() {
+                    web_record!("[web.extension.open_blocked] id={} url={}", id, url);
+                }
             }
             "reload" => { self.extensions.backgrounds.retain(|b| b.id != id); self.start_background(&id); }
             _ => {}

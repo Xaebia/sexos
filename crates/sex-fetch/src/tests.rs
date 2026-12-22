@@ -375,3 +375,44 @@ fn only_named_internet_hosts_are_upgraded() {
     for h in ["example.com", "www.bbc.co.uk", "neverssl.com"] { assert!(crate::upgradable(h), "{h}"); }
     for h in ["10.0.2.2", "127.0.0.1", "[::1]", "localhost", "printer", "nas.local", "router.lan", "x.home.arpa", "example.test", "crash.invalid", "www.example"] { assert!(!crate::upgradable(h), "{h}"); }
 }
+
+#[test]
+fn content_disposition_and_range_headers_parsed_safely() {
+    let head = Head {
+        status: 200,
+        reason: String::from("OK"),
+        headers: vec![
+            (String::from("content-disposition"), String::from("Attachment; filename=\"../../evil.tar.gz\"; filename*=UTF-8''report%20final.pdf")),
+            (String::from("etag"), String::from("\"abc-123\"")),
+        ],
+    };
+    assert!(head.is_attachment());
+    assert_eq!(head.content_disposition_filename().as_deref(), Some("report final.pdf"));
+    assert_eq!(head.if_range_validator(), Some("\"abc-123\""));
+
+    let encoded_trav = Head {
+        status: 200,
+        reason: String::from("OK"),
+        headers: vec![
+            (String::from("content-disposition"), String::from("attachment; filename=\"%2e%2e%2fetc%2fpasswd\"")),
+        ],
+    };
+    assert_eq!(encoded_trav.content_disposition_filename().as_deref(), Some("%2e%2e%2fetc%2fpasswd"));
+
+    let weak = Head {
+        status: 200,
+        reason: String::from("OK"),
+        headers: vec![
+            (String::from("etag"), String::from("W/\"weak\"")),
+            (String::from("last-modified"), String::from("Wed, 21 Oct 2015 07:28:00 GMT")),
+        ],
+    };
+    assert_eq!(weak.if_range_validator(), Some("Wed, 21 Oct 2015 07:28:00 GMT"));
+
+    let partial = Head {
+        status: 206,
+        reason: String::from("Partial Content"),
+        headers: vec![(String::from("content-range"), String::from("bytes 512-1023/2048"))],
+    };
+    assert_eq!(partial.content_range_bounds(), Some((512, 1023, Some(2048))));
+}
