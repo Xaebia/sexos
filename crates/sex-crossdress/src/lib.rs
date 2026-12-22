@@ -27,12 +27,16 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod bridge;
 pub mod cell;
 pub mod clap;
+pub mod elf;
 pub mod launch_args;
+pub mod linux;
 pub mod nt;
 pub mod pe;
 pub mod process;
+pub mod wayland;
 pub mod win32;
 pub mod window;
 pub mod wine;

@@ -507,8 +507,199 @@ enum Open {
     /// One end of a pipe inside this program (`std::io::pipe`, `pipe`), shared by its
     /// duplicates: the end closes with the last of them.
     Pipe(Arc<PipeEnd>),
+    /// One end of an intra-process `AF_UNIX` `socketpair`, shared by its duplicates.
+    SocketPair(Arc<SocketPairEnd>),
+    /// An `epoll` interest instance.
+    Epoll(Arc<EpollState>),
     /// An `eventfd` (mio's waker), shared by its duplicates.
     Event(Arc<crate::net_ready::EventFd>),
+}
+
+struct SocketPairEnd {
+    rx: Arc<Pipe>,
+    tx: Arc<Pipe>,
+    dgram: bool,
+    nonblocking: core::sync::atomic::AtomicBool,
+    rd_shut: core::sync::atomic::AtomicBool,
+    wr_shut: core::sync::atomic::AtomicBool,
+}
+
+impl Drop for SocketPairEnd {
+    fn drop(&mut self) {
+        if !self.rd_shut.swap(true, core::sync::atomic::Ordering::AcqRel) {
+            self.rx.readers.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+        }
+        if !self.wr_shut.swap(true, core::sync::atomic::Ordering::AcqRel) {
+            self.tx.writers.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+        }
+        crate::net_ready::BELL.ring();
+    }
+}
+
+impl SocketPairEnd {
+    fn pair(dgram: bool, nonblocking: bool) -> (Arc<Self>, Arc<Self>) {
+        let a_to_b = Arc::new(Pipe { bytes: Mutex::new(Default::default()), readers: 1.into(), writers: 1.into() });
+        let b_to_a = Arc::new(Pipe { bytes: Mutex::new(Default::default()), readers: 1.into(), writers: 1.into() });
+        let a = Arc::new(Self {
+            rx: b_to_a.clone(),
+            tx: a_to_b.clone(),
+            dgram,
+            nonblocking: nonblocking.into(),
+            rd_shut: false.into(),
+            wr_shut: false.into(),
+        });
+        let b = Arc::new(Self {
+            rx: a_to_b,
+            tx: b_to_a,
+            dgram,
+            nonblocking: nonblocking.into(),
+            rd_shut: false.into(),
+            wr_shut: false.into(),
+        });
+        (a, b)
+    }
+    fn nonblocking(&self) -> bool { self.nonblocking.load(core::sync::atomic::Ordering::Relaxed) }
+    fn set_nonblocking(&self, on: bool) { self.nonblocking.store(on, core::sync::atomic::Ordering::Relaxed); }
+    fn shutdown(&self, how: i32) -> i32 {
+        match how {
+            0 => {
+                if !self.rd_shut.swap(true, core::sync::atomic::Ordering::AcqRel) {
+                    self.rx.readers.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+                }
+                crate::net_ready::BELL.ring();
+                0
+            }
+            1 => {
+                if !self.wr_shut.swap(true, core::sync::atomic::Ordering::AcqRel) {
+                    self.tx.writers.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+                }
+                crate::net_ready::BELL.ring();
+                0
+            }
+            2 => {
+                if !self.rd_shut.swap(true, core::sync::atomic::Ordering::AcqRel) {
+                    self.rx.readers.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+                }
+                if !self.wr_shut.swap(true, core::sync::atomic::Ordering::AcqRel) {
+                    self.tx.writers.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+                }
+                crate::net_ready::BELL.ring();
+                0
+            }
+            _ => -errno::EINVAL,
+        }
+    }
+    fn take(&self, out: &mut [u8], peek: bool) -> Option<usize> {
+        if self.rd_shut.load(core::sync::atomic::Ordering::Acquire) { return Some(0); }
+        let mut bytes = self.rx.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        if self.dgram {
+            if bytes.len() < 4 {
+                return (self.rx.writers.load(core::sync::atomic::Ordering::Acquire) == 0).then_some(0);
+            }
+            let mut hdr = [0u8; 4];
+            for (i, b) in bytes.iter().take(4).enumerate() { hdr[i] = *b; }
+            let pkt_len = u32::from_le_bytes(hdr) as usize;
+            let avail = bytes.len().saturating_sub(4).min(pkt_len);
+            let n = avail.min(out.len());
+            if peek {
+                for (to, b) in out[..n].iter_mut().zip(bytes.iter().skip(4).take(n)) { *to = *b; }
+            } else {
+                bytes.drain(..4);
+                for (to, b) in out[..n].iter_mut().zip(bytes.drain(..n)) { *to = b; }
+                if avail > n { bytes.drain(..(avail - n)); }
+            }
+            return Some(n);
+        }
+        if bytes.is_empty() {
+            return (out.is_empty() || self.rx.writers.load(core::sync::atomic::Ordering::Acquire) == 0).then_some(0);
+        }
+        let n = out.len().min(bytes.len());
+        if peek {
+            for (to, b) in out[..n].iter_mut().zip(bytes.iter().take(n)) { *to = *b; }
+        } else {
+            for (to, b) in out.iter_mut().zip(bytes.drain(..n)) { *to = b; }
+        }
+        Some(n)
+    }
+    fn read(&self, out: &mut [u8], peek: bool) -> isize {
+        let mut round = 0;
+        loop {
+            if let Some(n) = self.take(out, peek) { return n as isize; }
+            if self.nonblocking() { return -errno::EAGAIN as isize; }
+            round += 1;
+            sex_app::thread::pause(round);
+        }
+    }
+    fn write(&self, data: &[u8]) -> isize {
+        if self.wr_shut.load(core::sync::atomic::Ordering::Acquire) { return -errno::EPIPE as isize; }
+        if self.dgram {
+            let need = match data.len().checked_add(4) { Some(n) if n <= PIPE_BYTES => n, _ => return -errno::EINVAL as isize };
+            let mut round = 0;
+            loop {
+                if self.tx.readers.load(core::sync::atomic::Ordering::Acquire) == 0 { return -errno::EPIPE as isize; }
+                let mut bytes = self.tx.bytes.lock().unwrap_or_else(|e| e.into_inner());
+                if PIPE_BYTES.saturating_sub(bytes.len()) >= need {
+                    bytes.extend(&(data.len() as u32).to_le_bytes());
+                    bytes.extend(data);
+                    drop(bytes);
+                    crate::net_ready::BELL.ring();
+                    return data.len() as isize;
+                }
+                drop(bytes);
+                if self.nonblocking() { return -errno::EAGAIN as isize; }
+                round += 1;
+                sex_app::thread::pause(round);
+            }
+        }
+        let (mut done, mut round) = (0, 0);
+        while done < data.len() {
+            if self.tx.readers.load(core::sync::atomic::Ordering::Acquire) == 0 { return if done > 0 { done as isize } else { -errno::EPIPE as isize }; }
+            let mut bytes = self.tx.bytes.lock().unwrap_or_else(|e| e.into_inner());
+            let n = (data.len() - done).min(PIPE_BYTES.saturating_sub(bytes.len()));
+            bytes.extend(&data[done..done + n]);
+            drop(bytes);
+            if n > 0 { crate::net_ready::BELL.ring(); }
+            done += n;
+            if n == 0 {
+                if self.nonblocking() { return if done > 0 { done as isize } else { -errno::EAGAIN as isize }; }
+                round += 1; sex_app::thread::pause(round);
+            } else { round = 0; }
+        }
+        done as isize
+    }
+    fn poll_events(&self) -> i16 {
+        let mut ev = 0i16;
+        if self.rd_shut.load(core::sync::atomic::Ordering::Acquire) || !self.rx.bytes.lock().unwrap_or_else(|e| e.into_inner()).is_empty() || self.rx.writers.load(core::sync::atomic::Ordering::Acquire) == 0 {
+            ev |= abi::POLLIN;
+        }
+        if self.rx.writers.load(core::sync::atomic::Ordering::Acquire) == 0 {
+            ev |= abi::POLLHUP;
+        }
+        if !self.wr_shut.load(core::sync::atomic::Ordering::Acquire) && self.tx.readers.load(core::sync::atomic::Ordering::Acquire) > 0 && self.tx.bytes.lock().unwrap_or_else(|e| e.into_inner()).len() < PIPE_BYTES {
+            ev |= abi::POLLOUT;
+        }
+        if self.tx.readers.load(core::sync::atomic::Ordering::Acquire) == 0 {
+            ev |= abi::POLLERR;
+        }
+        ev
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EpollItem {
+    fd: i32,
+    events: u32,
+    data: u64,
+    last_ready: u32,
+    armed: bool,
+}
+
+struct EpollState {
+    items: Mutex<Vec<EpollItem>>,
+}
+
+impl EpollState {
+    fn new() -> Self { Self { items: Mutex::new(Vec::new()) } }
 }
 
 /// A pipe inside this program: what was written and not yet read, and how many ends
@@ -587,6 +778,119 @@ pub unsafe extern "C" fn sys_sexos_pipe(fds: *mut i32) -> i32 {
     let w = insert(Open::Pipe(Arc::new(PipeEnd { pipe, write: true, nonblocking: false.into() })));
     unsafe { *fds = r; *fds.add(1) = w; }
     0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sys_sexos_socketpair(domain: i32, kind: i32, protocol: i32, sv: *mut i32) -> i32 {
+    if sv.is_null() { return -errno::EFAULT; }
+    if domain != 1 { return -97; } // AF_UNIX only; EAFNOSUPPORT
+    if protocol != 0 { return -93; } // EPROTONOSUPPORT
+    let base = kind & !(0o4000 | 0o2000000);
+    if base != 1 && base != 2 { return -errno::EINVAL; }
+    let (a, b) = SocketPairEnd::pair(base == 2, kind & 0o4000 != 0);
+    let fd0 = insert(Open::SocketPair(a));
+    let fd1 = insert(Open::SocketPair(b));
+    unsafe { *sv = fd0; *sv.add(1) = fd1; }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn sys_sexos_epoll_create1(flags: i32) -> i32 {
+    if flags & !0o2000000 != 0 { return -errno::EINVAL; }
+    insert(Open::Epoll(Arc::new(EpollState::new())))
+}
+
+#[no_mangle]
+pub extern "C" fn sys_sexos_epoll_ctl(epfd: i32, op: i32, fd: i32, events: u32, data: u64) -> i32 {
+    if fd < 0 || fd == epfd { return -errno::EINVAL; }
+    let ep = {
+        let t = table();
+        if !matches!(t.get(fd as usize), Some(Some(_))) { return -errno::EBADF; }
+        match t.get(epfd as usize) {
+            Some(Some(Open::Epoll(e))) => e.clone(),
+            _ => return -errno::EBADF,
+        }
+    };
+    let mut items = ep.items.lock().unwrap_or_else(|e| e.into_inner());
+    match op {
+        1 => { // EPOLL_CTL_ADD
+            if items.iter().any(|it| it.fd == fd) { return -17; } // EEXIST
+            items.push(EpollItem { fd, events, data, last_ready: 0, armed: true });
+            0
+        }
+        2 => { // EPOLL_CTL_DEL
+            let Some(pos) = items.iter().position(|it| it.fd == fd) else { return -errno::ENOENT };
+            items.swap_remove(pos);
+            0
+        }
+        3 => { // EPOLL_CTL_MOD
+            let Some(it) = items.iter_mut().find(|it| it.fd == fd) else { return -errno::ENOENT };
+            it.events = events;
+            it.data = data;
+            it.last_ready = 0;
+            it.armed = true;
+            0
+        }
+        _ => -errno::EINVAL,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sys_sexos_epoll_wait(epfd: i32, out_events: *mut u32, out_data: *mut u64, maxevents: i32, timeout_ms: i32) -> i32 {
+    if maxevents <= 0 { return -errno::EINVAL; }
+    if out_events.is_null() || out_data.is_null() { return -errno::EFAULT; }
+    let ep = match table().get(epfd as usize) {
+        Some(Some(Open::Epoll(e))) => e.clone(),
+        _ => return -errno::EBADF,
+    };
+    const EPOLLET: u32 = 1 << 31;
+    const EPOLLONESHOT: u32 = 1 << 30;
+    let began = sex_pdx::get_ticks();
+    let mut round = 0u32;
+    loop {
+        let seen = crate::net_ready::BELL.seen();
+        let mut items = ep.items.lock().unwrap_or_else(|e| e.into_inner());
+        let armed: Vec<(usize, i32, i16)> = items.iter().enumerate()
+            .filter(|(_, it)| it.armed)
+            .map(|(i, it)| (i, it.fd, (it.events as i16) & (abi::POLLIN | abi::POLLOUT | abi::POLLERR | abi::POLLHUP)))
+            .collect();
+        let mut pfds: Vec<abi::pollfd> = armed.iter().map(|&(_, fd, ev)| abi::pollfd {
+            fd,
+            events: ev | abi::POLLERR | abi::POLLHUP,
+            revents: 0,
+        }).collect();
+        let n = pfds.len();
+        if n > 0 {
+            let _ = unsafe { sys_poll(pfds.as_mut_ptr(), n, 0) };
+        }
+        let mut count = 0usize;
+        for ((idx, _, _), pfd) in armed.into_iter().zip(pfds.into_iter()) {
+            if count >= maxevents as usize { break; }
+            let it = &mut items[idx];
+            let mask = (it.events & !(EPOLLET | EPOLLONESHOT)) | 0x008 | 0x010;
+            let ready = (pfd.revents as u32) & mask;
+            let fire = if it.events & EPOLLET != 0 { ready & !it.last_ready } else { ready };
+            it.last_ready = ready;
+            if fire != 0 {
+                unsafe {
+                    *out_events.add(count) = ready;
+                    *out_data.add(count) = it.data;
+                }
+                count += 1;
+                if it.events & EPOLLONESHOT != 0 { it.armed = false; }
+            }
+        }
+        drop(items);
+        if count > 0 || timeout_ms == 0 { return count as i32; }
+        let spent = sex_pdx::get_ticks().saturating_sub(began);
+        if timeout_ms > 0 && spent >= timeout_ms as u64 { return 0; }
+        let left = (timeout_ms > 0).then(|| timeout_ms as u64 - spent);
+        match crate::net_ready::round_sleep(round, true, left) {
+            None => sex_pdx::sys_yield(),
+            Some(ms) => crate::net_ready::BELL.sleep(seen, ms),
+        }
+        round = round.saturating_add(1);
+    }
 }
 
 /// What descriptor `fd` has to read now, without waiting: None when nothing yet, `Some(0)`
@@ -775,6 +1079,7 @@ pub unsafe extern "C" fn sys_read(fd: i32, buf: *mut u8, len: usize) -> isize {
             Some(Some(Open::File(f))) if f.read => Some(f.clone()),
             Some(Some(Open::Socket(s))) => { let s = s.clone(); drop(t); return failed(net::recv(&s, out, false)); }
             Some(Some(Open::Pipe(p))) => { let p = p.clone(); drop(t); return failed(p.read(out)); }
+            Some(Some(Open::SocketPair(s))) => { let s = s.clone(); drop(t); return failed(s.read(out, false)); }
             Some(Some(Open::Event(e))) => { let e = e.clone(); drop(t); return failed(event_read(&e, out)); }
             _ => return failed(-errno::EBADF as isize),
         }
@@ -797,6 +1102,7 @@ pub unsafe extern "C" fn sys_write(fd: i32, buf: *const u8, len: usize) -> isize
             Some(Some(Open::File(f))) if f.write => f.clone(),
             Some(Some(Open::Socket(s))) => { let s = s.clone(); drop(t); return failed(net::send(&s, data)); }
             Some(Some(Open::Pipe(p))) => { let p = p.clone(); drop(t); return failed(p.write(data)); }
+            Some(Some(Open::SocketPair(s))) => { let s = s.clone(); drop(t); return failed(s.write(data)); }
             Some(Some(Open::Event(e))) => { let e = e.clone(); drop(t); return failed(event_write(&e, data)); }
             _ => return failed(-errno::EBADF as isize),
         }
@@ -1158,6 +1464,8 @@ pub extern "C" fn sys_dup(fd: i32) -> i32 {
         Some(Some(Open::File(f))) => Open::File(f.clone()),
         Some(Some(Open::Socket(s))) => Open::Socket(s.clone()),
         Some(Some(Open::Pipe(p))) => Open::Pipe(p.clone()),
+        Some(Some(Open::SocketPair(s))) => Open::SocketPair(s.clone()),
+        Some(Some(Open::Epoll(e))) => Open::Epoll(e.clone()),
         Some(Some(Open::Event(e))) => Open::Event(e.clone()),
         Some(Some(Open::Dir(d))) => Open::Dir(d.clone()),
         _ => return failed(-errno::EBADF),
@@ -1194,6 +1502,13 @@ pub extern "C" fn sys_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 {
         return match cmd {
             abi::F_GETFL => if p.nonblocking() { abi::O_NONBLOCK } else { 0 },
             abi::F_SETFL => { p.set_nonblocking(arg & abi::O_NONBLOCK != 0); 0 }
+            _ => 0,
+        };
+    }
+    if let Some(Some(Open::SocketPair(s))) = table().get(fd as usize) {
+        return match cmd {
+            abi::F_GETFL => if s.nonblocking() { abi::O_NONBLOCK } else { 0 },
+            abi::F_SETFL => { s.set_nonblocking(arg & abi::O_NONBLOCK != 0); 0 }
             _ => 0,
         };
     }
@@ -1250,6 +1565,10 @@ pub unsafe extern "C" fn sys_accept(s: i32, addr: *mut abi::sockaddr, len: *mut 
 #[no_mangle]
 pub unsafe extern "C" fn sys_recv(s: i32, buf: *mut u8, len: usize, flags: i32) -> isize {
     let out = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+    if let Some(Some(Open::SocketPair(sp))) = table().get(s as usize).map(|o| o.as_ref().map(|e| e)) {
+        let sp = sp.clone();
+        return failed(sp.read(out, flags & abi::MSG_PEEK != 0));
+    }
     on_sock!(s, k => net::recv(&k, out, flags & abi::MSG_PEEK != 0))
 }
 #[no_mangle]
@@ -1263,6 +1582,10 @@ pub unsafe extern "C" fn sys_recvfrom(s: i32, buf: *mut u8, len: usize, flags: i
 #[no_mangle]
 pub unsafe extern "C" fn sys_send(s: i32, buf: *const core::ffi::c_void, len: usize, _flags: i32) -> isize {
     let data = unsafe { core::slice::from_raw_parts(buf as *const u8, len) };
+    if let Some(Some(Open::SocketPair(sp))) = table().get(s as usize).map(|o| o.as_ref().map(|e| e)) {
+        let sp = sp.clone();
+        return failed(sp.write(data));
+    }
     on_sock!(s, k => net::send(&k, data))
 }
 #[no_mangle]
@@ -1275,7 +1598,13 @@ pub unsafe extern "C" fn sys_sendto(s: i32, buf: *const core::ffi::c_void, len: 
     })
 }
 #[no_mangle]
-pub extern "C" fn sys_shutdown(s: i32, how: i32) -> i32 { on_sock!(s, k => net::shutdown(&k, how)) }
+pub extern "C" fn sys_shutdown(s: i32, how: i32) -> i32 {
+    if let Some(Some(Open::SocketPair(sp))) = table().get(s as usize).map(|o| o.as_ref().map(|e| e)) {
+        let sp = sp.clone();
+        return failed(sp.shutdown(how));
+    }
+    on_sock!(s, k => net::shutdown(&k, how))
+}
 #[no_mangle]
 pub unsafe extern "C" fn sys_getpeername(s: i32, addr: *mut abi::sockaddr, len: *mut abi::socklen_t) -> i32 { on_sock!(s, k => unsafe { net::peer_name(&k, addr, len) }) }
 #[no_mangle]
@@ -1328,10 +1657,11 @@ pub unsafe extern "C" fn sys_poll(fds: *mut abi::pollfd, n: abi::nfds_t, timeout
         let hint_of = |s: &Arc<net::Sock>| socks.iter().position(|x| Arc::ptr_eq(x, s)).and_then(|i| hints[i]);
         for p in fds.iter_mut() {
             p.revents = if p.fd < 0 { 0 } else {
-                enum Is { Sock(Arc<net::Sock>), Pipe(Arc<PipeEnd>), Event(Arc<crate::net_ready::EventFd>), Input, Output, Other }
+                enum Is { Sock(Arc<net::Sock>), Pipe(Arc<PipeEnd>), SocketPair(Arc<SocketPairEnd>), Event(Arc<crate::net_ready::EventFd>), Input, Output, Other }
                 let entry = table().get(p.fd as usize).map(|o| o.as_ref().map(|o| match o {
                     Open::Socket(s) => Is::Sock(s.clone()),
                     Open::Pipe(p) => Is::Pipe(p.clone()),
+                    Open::SocketPair(sp) => Is::SocketPair(sp.clone()),
                     Open::Event(e) => Is::Event(e.clone()),
                     Open::Console(0) => Is::Input,
                     Open::Console(_) => Is::Output,
@@ -1340,6 +1670,10 @@ pub unsafe extern "C" fn sys_poll(fds: *mut abi::pollfd, n: abi::nfds_t, timeout
                 match entry {
                     Some(Some(Is::Sock(s))) => { asks = true; net::ready_hinted(&s, p.events, hint_of(&s)) }
                     Some(Some(Is::Pipe(end))) => if end.ready() { p.events & if end.write { abi::POLLOUT } else { abi::POLLIN } } else { 0 },
+                    Some(Some(Is::SocketPair(sp))) => {
+                        let ev = sp.poll_events();
+                        ev & (p.events | abi::POLLERR | abi::POLLHUP)
+                    }
                     Some(Some(Is::Event(e))) => {
                         let c = e.count();
                         (if c > 0 { p.events & abi::POLLIN } else { 0 }) | (if c < crate::net_ready::EVENT_MAX { p.events & abi::POLLOUT } else { 0 })

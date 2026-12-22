@@ -139,6 +139,47 @@ export_weak! {
     }
 }
 
+// ── Linux auxiliary vector & syscall() bridge ────────────────────────────────
+
+static mut AUX_RANDOM: [u8; 16] = *b"sexos-auxv-rnd!\0";
+static AUX_RANDOM_INIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static AUX_PLATFORM: &[u8] = b"x86_64\0";
+
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+pub extern "C" fn getauxval(kind: crate::c_ulong) -> crate::c_ulong {
+    const AT_PAGESZ: crate::c_ulong = 6;
+    const AT_UID: crate::c_ulong = 11;
+    const AT_EUID: crate::c_ulong = 12;
+    const AT_GID: crate::c_ulong = 13;
+    const AT_EGID: crate::c_ulong = 14;
+    const AT_PLATFORM: crate::c_ulong = 15;
+    const AT_HWCAP: crate::c_ulong = 16;
+    const AT_CLKTCK: crate::c_ulong = 17;
+    const AT_SECURE: crate::c_ulong = 23;
+    const AT_RANDOM: crate::c_ulong = 25;
+    match kind {
+        AT_PAGESZ => 4096,
+        AT_UID | AT_EUID | AT_GID | AT_EGID => 1000,
+        AT_PLATFORM => AUX_PLATFORM.as_ptr() as crate::c_ulong,
+        AT_HWCAP => 0x178b_fbff, // SSE2 / FXSR / FPU baseline
+        AT_CLKTCK => 100,
+        AT_SECURE => 0,
+        AT_RANDOM => {
+            if !AUX_RANDOM_INIT.swap(true, core::sync::atomic::Ordering::AcqRel) {
+                #[cfg(target_os = "hermit")]
+                unsafe {
+                    let _ = crate::posix::getrandom(core::ptr::addr_of_mut!(AUX_RANDOM).cast(), 16, 0);
+                }
+            }
+            core::ptr::addr_of!(AUX_RANDOM) as crate::c_ulong
+        }
+        _ => {
+            crate::set_errno(crate::ENOENT);
+            0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +197,9 @@ mod tests {
         assert_eq!(iswctype('7' as u32, cls), 1);
         assert_eq!(iswctype('x' as u32, cls), 0);
         assert_eq!(unsafe { wctype(c"nope".as_ptr()) }, 0);
+        assert_eq!(getauxval(6), 4096);
+        assert_eq!(getauxval(11), 1000);
+        assert_ne!(getauxval(25), 0);
+        assert_eq!(getauxval(9999), 0);
     }
 }
