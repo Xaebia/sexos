@@ -9,6 +9,7 @@ The whole difference from upstream is `sexos.patch` (`diff -ru` against the crat
 - `wgpu/build.rs`, `wgpu-core/build.rs`: the `vulkan` cfg is also on for `target_os = "hermit"`.
 - `wgpu-core/Cargo.toml`: on hermit, depend on `wgpu-hal` with `vulkan` (upstream does that through `wgpu-core-deps-windows-linux-android`, which hermit does not get).
 - `wgpu-hal/Cargo.toml`: `ash` without default features on hermit.
+- `wgpu/src/util/device.rs`: `create_buffer_init`'s map failure names the buffer (label, size, usage) and the error, for x17 logs.
 - `wgpu-hal/src/vulkan/{mod,instance}.rs`: `sexos_static::vk_icdGetInstanceProcAddr`, used as the entry on hermit.
 
 Used by `apps/fernbank-island` (its own workspace, `[patch.crates-io]`). Other platforms build exactly as upstream. Drop this when upstream wgpu learns a "linked" Vulkan entry.

@@ -69,7 +69,14 @@ impl DeviceExt for crate::Device {
 
             buffer
                 .get_mapped_range_mut(..)
-                .expect("Failed to get mapped range for buffer created with mapped_at_creation")
+                // SexOS: name the buffer and the reason, so an x17 log says what failed.
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "Failed to get mapped range for buffer created with mapped_at_creation: \
+                         label={:?} size={} usage={:?}: {e:?}",
+                        descriptor.label, padded_size, descriptor.usage
+                    )
+                })
                 .slice(..unpadded_size as usize)
                 .copy_from_slice(descriptor.contents);
             buffer.unmap();

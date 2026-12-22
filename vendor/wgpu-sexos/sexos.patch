@@ -10,6 +10,25 @@ diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-30.0.2
              // On Apple platforms, however, we require the `vulkan-portability` feature
              // to explicitly opt-in to Vulkan since it's meant to be used with MoltenVK.
              all(target_vendor = "apple", feature = "vulkan-portability")
+diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-30.0.2/src/util/device.rs vendor/wgpu-sexos/wgpu-30.0.2/src/util/device.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-30.0.2/src/util/device.rs	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-30.0.2/src/util/device.rs	2026-12-22 22:20:28.201062920 +0000
+@@ -69,7 +69,14 @@
+ 
+             buffer
+                 .get_mapped_range_mut(..)
+-                .expect("Failed to get mapped range for buffer created with mapped_at_creation")
++                // SexOS: name the buffer and the reason, so an x17 log says what failed.
++                .unwrap_or_else(|e| {
++                    panic!(
++                        "Failed to get mapped range for buffer created with mapped_at_creation: \
++                         label={:?} size={} usage={:?}: {e:?}",
++                        descriptor.label, padded_size, descriptor.usage
++                    )
++                })
+                 .slice(..unpadded_size as usize)
+                 .copy_from_slice(descriptor.contents);
+             buffer.unmap();
 diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-core-30.0.2/Cargo.toml vendor/wgpu-sexos/wgpu-core-30.0.2/Cargo.toml
 --- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-core-30.0.2/Cargo.toml	2006-07-24 01:21:28.000000000 +0000
 +++ vendor/wgpu-sexos/wgpu-core-30.0.2/Cargo.toml	2026-12-18 23:14:34.678763840 +0000
