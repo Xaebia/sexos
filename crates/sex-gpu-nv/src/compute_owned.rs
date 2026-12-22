@@ -882,6 +882,11 @@ impl V3FixtureChannel<'_> {
         Ok((self.put + V3_RING_ENTRIES - get) % V3_RING_ENTRIES)
     }
 
+    /// Room for `need` more entries now (staged ones count until the GPU fetches them).
+    pub fn has_room(&self, mmio: &mut impl Mmio, need: u32) -> Result<bool, Error> {
+        Ok(self.pending(mmio)? + need < V3_SLOTS)
+    }
+
     /// Stage one GPFIFO entry (not yet published). At most V3_SLOTS - 1
     /// entries may be outstanding, so a service slot is never reused early.
     pub fn stage_entry(&mut self, mmio: &mut impl Mmio, entry: u64) -> Result<(), Error> {
