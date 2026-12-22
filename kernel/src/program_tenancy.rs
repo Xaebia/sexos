@@ -147,5 +147,9 @@ pub fn grant(target: u32, page: PrivatePage) {
 pub fn release(_target: u32) {}
 /// Called before any task runs: its view.
 pub fn before_dispatch(pd: u64) {
+    if let Some(view) = crate::world_snapshot::active_view(pd as u32) {
+        crate::views::enter(view);
+        return;
+    }
     crate::views::enter(u32::try_from(pd).ok().and_then(view_of).unwrap_or(0));
 }

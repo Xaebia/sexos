@@ -12,12 +12,20 @@
 //! the TLB. INVLPG and a CR3 reload reach only the current PCID, so every invalidation
 //! marks this core's other views stale (`invalidate`), and a stale view is flushed, alone,
 //! when this core next enters it. Without PCIDs every entry flushes, which stays correct.
+//!
+//! World views (the last two indices) are a deliberate extension for snapshot fork L2:
+//! they have private *leaf* entries for one record window so two worlds can own
+//! different COW pages. Their path is still copied by `open`; only the final leaf is
+//! replaced by `point_world_leaf` and always invalidated before reuse.
 use crate::views_rules::{self as rules, Tables, FRAME, PRESENT, USER};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 
-pub const COUNT: usize = 1 + crate::program_tenancy::ROWS;
+/// Two reserved views for the two snapshot-fork worlds. Their final leaf is private
+/// to the world; all ordinary views keep leaves shared as above.
+pub const WORLD_VIEWS: [usize; 2] = [1 + crate::program_tenancy::ROWS, 2 + crate::program_tenancy::ROWS];
+pub const COUNT: usize = 1 + crate::program_tenancy::ROWS + 2;
 const _: () = assert!(COUNT <= 64);
 const CORES: usize = 256;
 const WRITABLE: u64 = 1 << 1;
@@ -98,6 +106,29 @@ pub fn open(view: usize, va: u64) -> bool {
     entry.copies.extend(made);
     if let Err(i) = entry.spans.binary_search(&span) { entry.spans.insert(i, span); }
     closed
+}
+
+/// Give a reserved world view its own leaf frame for `va`'s 2 MiB span. The
+/// caller must first `open(view, va)`, which copies the root/path and leaves the
+/// entry present. Returns false unless that path already exists. The caller flushes
+/// all cores after calling this: the old leaf frame may be cached under its PCID.
+pub fn point_world_leaf(view: usize, va: u64, leaf: u64) -> bool {
+    assert!(WORLD_VIEWS.contains(&view), "VIEWS_WORLD_INDEX");
+    let span = va & !(rules::SPAN - 1);
+    let views = VIEWS.lock();
+    if views[view].spans.binary_search(&span).is_err() { return false; }
+    let mut t = hw();
+    let mut table = ROOT[view].load(Ordering::Acquire);
+    for level in [3, 2] {
+        let e = t.read(table, rules::index(va, level));
+        if e & PRESENT == 0 || e & rules::HUGE != 0 { return false; }
+        table = e & FRAME;
+    }
+    let i = rules::index(va, 1);
+    let before = t.read(table, i);
+    if before & PRESENT == 0 { return false; }
+    t.write(table, i, (leaf & FRAME) | (before & !FRAME) | USER);
+    true
 }
 
 /// Every core drops what it caches, in every view (an opening must reach a core already
@@ -231,3 +262,6 @@ pub fn invalidate(va: u64) {
 }
 
 pub fn census() -> (u64, u64) { (SWITCHES.load(Ordering::Relaxed), FLUSHED.load(Ordering::Relaxed)) }
+
+/// The low CR3 tag bits, for world-switch proofs. Only meaningful when PCIDs are on.
+pub fn current_pcid() -> u64 { cr3() & 0xFFF }

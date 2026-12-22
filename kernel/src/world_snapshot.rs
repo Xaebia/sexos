@@ -161,6 +161,11 @@ struct ForkState {
     owner_pd: u32,
     owner_task: u32,
     leaf_va: u64,
+    /// The record's original (world 0) leaf page table.
+    orig_leaves: *mut u64,
+    /// World 1's private leaf page table; `views::WORLD_VIEWS[1]` points to it.
+    shadow_leaves: *mut u64,
+    shadow_frame: u64,
     ksp_base: u64,
     current: usize,
     worlds: [ForkWorld; WORLDS],
@@ -182,6 +187,9 @@ impl ForkState {
             owner_pd: 0,
             owner_task: 0,
             leaf_va: 0,
+            orig_leaves: core::ptr::null_mut(),
+            shadow_leaves: core::ptr::null_mut(),
+            shadow_frame: 0,
             ksp_base: 0,
             current: 0,
             worlds: [ForkWorld::empty(), ForkWorld::empty()],
@@ -196,9 +204,34 @@ impl ForkState {
     }
 }
 
+// The fork state is only touched under FORK; raw leaf pointers are stable
+// kernel/HHDM addresses for the record window's page tables.
+unsafe impl Send for ForkState {}
+
 static FORK: Mutex<ForkState> = Mutex::new(ForkState::empty());
 static FORK_ENABLED: AtomicBool = AtomicBool::new(false);
 static FORK_OWNER: AtomicU32 = AtomicU32::new(0);
+/// The protection view the active fork world runs in; 0 means no world view.
+/// Kept separate from the FORK lock because dispatch can query it from an IRQ
+/// while the lock is held.
+static FORK_VIEW: AtomicU32 = AtomicU32::new(0);
+
+/// The active world's view for `pd`, without taking FORK. `program_tenancy::
+/// before_dispatch` calls this before choosing the ordinary row view.
+pub fn active_view(pd: u32) -> Option<usize> {
+    if !FORK_ENABLED.load(Ordering::Acquire) {
+        return None;
+    }
+    let view = FORK_VIEW.load(Ordering::Acquire) as usize;
+    if view == 0 || FORK_OWNER.load(Ordering::Acquire) != pd {
+        return None;
+    }
+    crate::views::WORLD_VIEWS.contains(&view).then_some(view)
+}
+
+fn hhdm_offset() -> u64 {
+    crate::HHDM_REQUEST.response().expect("WORLD_HHDM").offset
+}
 
 /// The leaf PTE a snapshot leaves armed: present+writable becomes present only.
 fn armed(orig: u64) -> u64 {
@@ -442,6 +475,7 @@ unsafe fn capture_context(
     c.kstack_top = ksp_base;
 }
 
+#[inline(never)]
 unsafe fn snapshot(regs: &mut SyscallRegs) -> u64 {
     let pd = crate::core_local::CoreLocal::get().current_pd();
     if !crate::program_records::is_record(pd as u64) {
@@ -708,6 +742,7 @@ fn restore_leaf(s: &mut WorldSnapshot, leaves: *mut u64) {
     }
 }
 
+#[inline(never)]
 unsafe fn restore(_regs: &mut SyscallRegs, tag: u64) -> u64 {
     if tag & ERR_BIT != 0 {
         return ERR_INVALID;
@@ -773,6 +808,7 @@ unsafe fn restore(_regs: &mut SyscallRegs, tag: u64) -> u64 {
     }
 }
 
+#[inline(never)]
 unsafe fn drop_snapshot(regs: &mut SyscallRegs) -> u64 {
     let _ = regs;
     let pd = crate::core_local::CoreLocal::get().current_pd();
@@ -851,6 +887,16 @@ pub fn record_releasing(pd: u32, leaves: *mut u64) {
         if !s.active || s.owner_pd != pd {
             return;
         }
+        let cur = s.current;
+        let leaf_va = s.leaf_va;
+        let orig_leaves = s.orig_leaves;
+        let shadow_frame = s.shadow_frame;
+        if cur == 1 {
+            unsafe { core::ptr::copy_nonoverlapping(leaves as *const u64, orig_leaves, LEAF_ENTRIES) };
+        }
+        let orig_frame = orig_leaves as u64 - hhdm_offset();
+        let _ = crate::views::point_world_leaf(crate::views::WORLD_VIEWS[0], leaf_va, orig_frame);
+        let _ = crate::views::point_world_leaf(crate::views::WORLD_VIEWS[1], leaf_va, orig_frame);
         let old_len = s.tracked_len;
         for i in 0..old_len {
             let frame = s.tracked[i].frame;
@@ -863,8 +909,24 @@ pub fn record_releasing(pd: u32, leaves: *mut u64) {
         for w in s.worlds.iter_mut() {
             w.valid = false;
         }
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            assert!(crate::program_records::world_set_leaf(pd as u64, orig_leaves).is_some(), "WORLDS_RELEASE_LEAF");
+            FORK_VIEW.store(0, Ordering::Release);
+        });
+        s.shadow_frame = 0;
+        s.shadow_leaves = core::ptr::null_mut();
+        s.orig_leaves = core::ptr::null_mut();
         FORK_ENABLED.store(false, Ordering::Release);
         FORK_OWNER.store(0, Ordering::Release);
+        crate::serial_println!(
+            "[worldsnapshot.release] pd={} world={} shadow_freed=1 lent={}",
+            pd,
+            cur,
+            crate::program_frames::lent()
+        );
+        drop(s);
+        crate::smp::tlb::flush_pages(usize::MAX, core::iter::empty());
+        crate::memory::allocator::GLOBAL_ALLOCATOR.free(shadow_frame, 0);
         return;
     }
     if !ENABLED.load(Ordering::Acquire) {
@@ -902,6 +964,7 @@ pub fn record_releasing(pd: u32, leaves: *mut u64) {
 /// will return 1 the first time it is switched to. Both have a private leaf
 /// image over the same 2 MiB window, with all originally-writable pages armed
 /// read-only. The shared frame ledger counts both leaves (refs = 2).
+#[inline(never)]
 unsafe fn fork(regs: &mut SyscallRegs) -> u64 {
     let pd = crate::core_local::CoreLocal::get().current_pd();
     if !crate::program_records::is_record(pd as u64) {
@@ -928,8 +991,12 @@ unsafe fn fork(regs: &mut SyscallRegs) -> u64 {
     if s.active {
         return ERR_BUSY;
     }
-    s.worlds[0] = ForkWorld::empty();
-    s.worlds[1] = ForkWorld::empty();
+    // In-place reset. Assigning `ForkWorld::empty()` made two ~7.2 KiB
+    // temporaries and overflowed the 16 KiB record kernel stack on entry.
+    s.worlds[0].valid = false;
+    s.worlds[1].valid = false;
+    s.worlds[0].armed = [0; ARM_WORDS];
+    s.worlds[1].armed = [0; ARM_WORDS];
     s.tracked_len = 0;
     let mut present = 0usize;
     for i in 0..LEAF_ENTRIES {
@@ -970,6 +1037,29 @@ unsafe fn fork(regs: &mut SyscallRegs) -> u64 {
     s.worlds[0].valid = true;
     s.worlds[1].valid = true;
     let mut armed_count = 0usize;
+    // L2: both worlds get a real protection view. World 0 keeps the record's
+    // original leaf; world 1 gets a private leaf copy (one page-table frame).
+    // Set the view paths before arming so a failure changes nothing in the leaf.
+    let hhdm = hhdm_offset();
+    if leaf_va & (SPAN_BYTES - 1) != 0 {
+        s.tracked_len = 0;
+        return ERR_STATE;
+    }
+    let Some(shadow_frame) = crate::memory::allocator::GLOBAL_ALLOCATOR.alloc(0) else {
+        s.tracked_len = 0;
+        return ERR_NOMEM;
+    };
+    let shadow_leaves = (shadow_frame + hhdm) as *mut u64;
+    let orig_frame = leaves as u64 - hhdm;
+    let _ = crate::views::open(crate::views::WORLD_VIEWS[0], leaf_va);
+    let _ = crate::views::open(crate::views::WORLD_VIEWS[1], leaf_va);
+    if !crate::views::point_world_leaf(crate::views::WORLD_VIEWS[0], leaf_va, orig_frame)
+        || !crate::views::point_world_leaf(crate::views::WORLD_VIEWS[1], leaf_va, shadow_frame)
+    {
+        crate::memory::allocator::GLOBAL_ALLOCATOR.free(shadow_frame, 0);
+        s.tracked_len = 0;
+        return ERR_STATE;
+    }
     for i in 0..LEAF_ENTRIES {
         let v = s.worlds[0].leaf[i];
         if v & (PRESENT | WRITE) == PRESENT | WRITE {
@@ -980,8 +1070,15 @@ unsafe fn fork(regs: &mut SyscallRegs) -> u64 {
             core::ptr::write_volatile(leaves.add(i), a);
         }
     }
-    s.worlds[1].leaf = s.worlds[0].leaf;
-    s.worlds[1].armed = s.worlds[0].armed;
+    let (w0, w1) = s.worlds.split_at_mut(1);
+    w1[0].leaf.copy_from_slice(&w0[0].leaf);
+    w1[0].armed = w0[0].armed;
+    // Publish the armed leaf to world 1's private table. The two views now
+    // point at distinct leaves and distinct roots, so a switch never copies a leaf.
+    core::ptr::copy_nonoverlapping(leaves as *const u64, shadow_leaves, LEAF_ENTRIES);
+    s.orig_leaves = leaves;
+    s.shadow_leaves = shadow_leaves;
+    s.shadow_frame = shadow_frame;
 
     let ksp_base = (*task).kstack_top.wrapping_sub(168);
     capture_fork_context(regs, task, ksp_base, &mut s.worlds[0]);
@@ -1006,8 +1103,16 @@ unsafe fn fork(regs: &mut SyscallRegs) -> u64 {
     FORK_ENABLED.store(true, Ordering::Release);
     FORK_OWNER.store(pd, Ordering::Release);
     crate::smp::tlb::flush_pages(usize::MAX, core::iter::empty());
+    FORK_VIEW.store(crate::views::WORLD_VIEWS[0] as u32, Ordering::Release);
+    crate::views::enter(crate::views::WORLD_VIEWS[0]);
     crate::serial_println!(
-        "[worldsnapshot.fork] pd={} task={} leaf={:#x} present={} armed={} worlds={} tracked={} forks={} lent={}",
+        "[worldsnapshot.view] pd={} world=0 view={} pcid={}",
+        pd,
+        crate::views::WORLD_VIEWS[0],
+        crate::views::current_pcid()
+    );
+    crate::serial_println!(
+        "[worldsnapshot.fork] pd={} task={} leaf={:#x} present={} armed={} worlds={} tracked={} forks={} lent={} view0={} view1={}",
         pd,
         (*task).id,
         leaf_va,
@@ -1016,13 +1121,16 @@ unsafe fn fork(regs: &mut SyscallRegs) -> u64 {
         WORLDS,
         s.tracked_len,
         s.forks,
-        crate::program_frames::lent()
+        crate::program_frames::lent(),
+        crate::views::WORLD_VIEWS[0],
+        crate::views::WORLD_VIEWS[1]
     );
     0
 }
 
 /// L1 cooperative switch: save the current world's leaf + context + FPU and
 /// resume the target world's saved syscall boundary (rax = its saved value).
+#[inline(never)]
 unsafe fn switch_world(regs: &mut SyscallRegs, target: u64) -> u64 {
     let pd = crate::core_local::CoreLocal::get().current_pd();
     if !crate::program_records::is_record(pd as u64) {
@@ -1058,10 +1166,15 @@ unsafe fn switch_world(regs: &mut SyscallRegs, target: u64) -> u64 {
     core::ptr::copy_nonoverlapping(leaves as *const u64, s.worlds[cur].leaf.as_mut_ptr(), LEAF_ENTRIES);
 
     let tgt = target as usize;
-    core::ptr::copy_nonoverlapping(s.worlds[tgt].leaf.as_ptr(), leaves, LEAF_ENTRIES);
-    crate::smp::tlb::flush_pages(usize::MAX, core::iter::empty());
-    s.current = tgt;
-    s.switches += 1;
+    let tgt_leaves = if tgt == 0 { s.orig_leaves } else { s.shadow_leaves };
+    // The switch is atomic with dispatch: publish the target view and leaf
+    // together. `views::enter` is a CR3/PCID switch, not a leaf copy or flush.
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        s.current = tgt;
+        s.switches += 1;
+        assert!(crate::program_records::world_set_leaf(pd as u64, tgt_leaves).is_some(), "WORLDS_LEAF");
+        FORK_VIEW.store(crate::views::WORLD_VIEWS[tgt] as u32, Ordering::Release);
+    });
     core::ptr::copy_nonoverlapping(s.worlds[tgt].frame.as_ptr(), ksp_base as *mut u64, 21);
     core::ptr::copy_nonoverlapping(
         s.worlds[tgt].ctx.as_ptr(),
@@ -1071,15 +1184,24 @@ unsafe fn switch_world(regs: &mut SyscallRegs, target: u64) -> u64 {
     crate::gdt::update_tss_rsp0(x86_64::VirtAddr::new(ksp_base + 168));
     crate::fpu::restore(&s.worlds[tgt].fpu);
     crate::serial_println!(
-        "[worldsnapshot.switch] pd={} task={} from={} to={} switches={} leaf={:#x}",
+        "[worldsnapshot.switch] pd={} task={} from={} to={} switches={} leaf={:#x} view={}",
         pd,
         (*task).id,
         cur,
         tgt,
         s.switches,
-        leaf_va
+        leaf_va,
+        crate::views::WORLD_VIEWS[tgt]
     );
     drop(s);
+    crate::views::enter(crate::views::WORLD_VIEWS[tgt]);
+    crate::serial_println!(
+        "[worldsnapshot.view] pd={} world={} view={} pcid={}",
+        pd,
+        tgt,
+        crate::views::WORLD_VIEWS[tgt],
+        crate::views::current_pcid()
+    );
     crate::scheduler::Scheduler::switch_to(core::ptr::null_mut(), &(*task).context);
     #[allow(unreachable_code)]
     {
@@ -1090,12 +1212,13 @@ unsafe fn switch_world(regs: &mut SyscallRegs, target: u64) -> u64 {
 /// L1 commit: keep the current world's leaf as the record's live leaf, make
 /// every still-armed page writable again, drop the other world, and return
 /// every frame whose last world reference went away.
+#[inline(never)]
 unsafe fn drop_fork(_regs: &mut SyscallRegs) -> u64 {
     let pd = crate::core_local::CoreLocal::get().current_pd();
     if !crate::program_records::is_record(pd as u64) {
         return ERR_DENIED;
     }
-    let Some((_, leaves)) = crate::program_records::world_window(pd as u64) else {
+    let Some((leaf_va, leaves)) = crate::program_records::world_window(pd as u64) else {
         return ERR_STATE;
     };
     let core = crate::core_local::CoreLocal::get().core_id as usize;
@@ -1110,6 +1233,8 @@ unsafe fn drop_fork(_regs: &mut SyscallRegs) -> u64 {
         return ERR_STATE;
     }
     let cur = s.current;
+    let orig_leaves = s.orig_leaves;
+    let shadow_frame = s.shadow_frame;
     let mut armed = 0usize;
     for i in 0..LEAF_ENTRIES {
         if fw_arm_get(&s.worlds[cur], i) {
@@ -1120,6 +1245,16 @@ unsafe fn drop_fork(_regs: &mut SyscallRegs) -> u64 {
             armed += 1;
         }
     }
+    // Commit whichever world won. World 1's shadow leaf becomes the record's
+    // ordinary leaf (copy just its 512 PTEs, then drop the leaf-table frame).
+    if cur == 1 {
+        core::ptr::copy_nonoverlapping(leaves as *const u64, orig_leaves, LEAF_ENTRIES);
+    }
+    // Leave both reserved views pointing at the committed (original) leaf so
+    // no root still names the shadow page-table frame we are about to free.
+    let orig_frame = orig_leaves as u64 - hhdm_offset();
+    let _ = crate::views::point_world_leaf(crate::views::WORLD_VIEWS[0], leaf_va, orig_frame);
+    let _ = crate::views::point_world_leaf(crate::views::WORLD_VIEWS[1], leaf_va, orig_frame);
     s.worlds[cur].armed = [0; ARM_WORDS];
     crate::smp::tlb::flush_pages(usize::MAX, core::iter::empty());
     let old_len = s.tracked_len;
@@ -1137,10 +1272,14 @@ unsafe fn drop_fork(_regs: &mut SyscallRegs) -> u64 {
     s.active = false;
     s.commits += 1;
     s.freed_frames += freed;
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        assert!(crate::program_records::world_set_leaf(pd as u64, orig_leaves).is_some(), "WORLDS_DROP_LEAF");
+        FORK_VIEW.store(0, Ordering::Release);
+    });
     FORK_ENABLED.store(false, Ordering::Release);
     FORK_OWNER.store(0, Ordering::Release);
     crate::serial_println!(
-        "[worldsnapshot.drop] pd={} world={} commits={} forks={} switches={} cow_faults={} cow_bytes={} freed_frames={} armed_on_commit={} lent={}",
+        "[worldsnapshot.drop] pd={} world={} commits={} forks={} switches={} cow_faults={} cow_bytes={} freed_frames={} armed_on_commit={} lent={} view=0",
         pd,
         cur,
         s.commits,
@@ -1152,6 +1291,17 @@ unsafe fn drop_fork(_regs: &mut SyscallRegs) -> u64 {
         armed,
         crate::program_frames::lent()
     );
+    s.shadow_frame = 0;
+    s.shadow_leaves = core::ptr::null_mut();
+    s.orig_leaves = core::ptr::null_mut();
+    drop(s);
+    crate::views::enter(0);
+    crate::serial_println!(
+        "[worldsnapshot.view] pd={} world=commit view=0 pcid={}",
+        pd,
+        crate::views::current_pcid()
+    );
+    crate::memory::allocator::GLOBAL_ALLOCATOR.free(shadow_frame, 0);
     0
 }
 

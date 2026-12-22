@@ -78,6 +78,19 @@ pub fn world_window(pd:u64)->Option<(u64,*mut u64)>{
     if rec.state!=State::Live||TENANT.load(Ordering::Relaxed)!=index+1{return None}
     Some((virtual_page(index,0),rec.leaves))
 }
+/// L2 snapshot worlds: point this record's live leaf at one world's page table.
+/// The record's own window and page table stay the same; only which leaf the
+/// dispatch/set-present path uses follows. The caller owns both leaves and must
+/// restore the original before the record is freed or reused.
+pub fn world_set_leaf(pd:u64, leaves:*mut u64)->Option<*mut u64>{
+    if !is_record(pd){return None}
+    let index=(pd-BASE as u64) as usize;
+    let rec=record(index);
+    if rec.state!=State::Live{return None}
+    let old=rec.leaves;
+    rec.leaves=leaves;
+    Some(old)
+}
 fn record(index:usize)->&'static mut Record{unsafe{&mut *RECORDS.add(index)}}
 fn leaf(rec:&Record,page:usize)->*mut u64{unsafe{rec.leaves.add(page)}}
 fn virtual_page(index:usize,page:usize)->u64{ARENA+index as u64*SLICE+page as u64*PAGE}

@@ -1,0 +1,2 @@
+change = 188
+reason = "Raised. Moonshot #4 L2 per-world protection views: two reserved views with private leaf tables, view-root/PCID switch and world-leaf teardown/accounting. This must stay in ring 0 because it changes page-table roots and the CR3/PCID switch before dispatch."
