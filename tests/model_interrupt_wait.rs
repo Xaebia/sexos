@@ -19,6 +19,16 @@ include!(concat!(env!("OUT_DIR"), "/register_irq_route.rs"));
 include!(concat!(env!("OUT_DIR"), "/route_interrupt.rs"));
 include!(concat!(env!("OUT_DIR"), "/wake_input_listener.rs"));
 
+// The kernel timer now also polls bounded Notification deadlines. This host model
+// covers the self-wait deadline path; Notification's signal/timeout/cancel state
+// machine is exercised by ipc_v2_notification and the scheduler it wakes is the
+// same unpark_thread stub below. Keep the new timer entry point linkable here.
+mod ipc_v2 {
+    pub mod syscall {
+        pub fn poll_notification_deadlines(_now: u64) {}
+    }
+}
+
 static INPUT_LISTENER: AtomicU32 = AtomicU32::new(0);
 static VECTOR_OWNERS: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
 

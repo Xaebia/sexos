@@ -1,0 +1,2 @@
+change = 157
+reason = "Raised. IPC v2 bounded Notification deadlines: kernel-mode sex-kernel-rules Notification state and its sex-pdx syscall interface must perform the one-winner signal/timeout/cancel claim in ring 0 before waking a Task; the host ledger remains outside the kernel."

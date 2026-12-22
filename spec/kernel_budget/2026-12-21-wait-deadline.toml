@@ -1,0 +1,2 @@
+change = 62
+reason = "Raised. IPC v2 bounded Notification deadlines: one absolute tick deadline shared by signal/timer/cancel, an expiry scan and wake-reason accounting in kernel/src/ipc_v2/syscall.rs + interrupts.rs. This cannot be a server: the timer interrupt must atomically claim the deadline and wake the waiting Task."
