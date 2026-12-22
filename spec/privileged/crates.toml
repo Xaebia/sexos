@@ -28,3 +28,6 @@ count = "all"
 # The kernel only reads the Radeon boot framebuffer placement (boot_memory.rs).
 [sex-gpu-amd]
 count = ["asic", "regs", "readout", "scanout", "vbios"]
+# FRX1 ring/journal + the pure RDTSC/RDTSCP decoder the lab TSC-trap kernel uses.
+[sex-flight-recorder]
+count = "all"

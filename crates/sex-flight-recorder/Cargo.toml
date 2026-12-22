@@ -1,0 +1,15 @@
+[package]
+name = "sex-flight-recorder"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "FRX1 flight-recorder input journal: bounded ring, canonical bytes, strict replay (host prototype)"
+publish = false
+
+[lib]
+name = "sex_flight_recorder"
+path = "src/lib.rs"
+
+[[example]]
+name = "boot_mark"
+path = "examples/boot_mark.rs"

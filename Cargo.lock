@@ -10588,6 +10588,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-flight-recorder"
+version = "0.1.0"
+
+[[package]]
 name = "sex-font"
 version = "0.1.0"
 dependencies = [
@@ -10797,6 +10801,7 @@ dependencies = [
  "rand_hc",
  "raw-cpuid 11.6.0",
  "scopeguard",
+ "sex-flight-recorder",
  "sex-gate",
  "sex-gpu-amd",
  "sex-hotplug",
@@ -13187,6 +13192,13 @@ name = "timeago"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "46c29b13d230e9cd58513d38701a661fc06e1215398937532a2d938ecca6f219"
+
+[[package]]
+name = "timeprobe"
+version = "0.1.0"
+dependencies = [
+ "sex-pdx",
+]
 
 [[package]]
 name = "tiny-skia"

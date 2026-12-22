@@ -47,3 +47,9 @@ sex-idle = { path = "../crates/sex-idle" }
 sex-hwdb = { path = "../crates/sex-hwdb" }
 sex-gpu-amd = { path = "../crates/sex-gpu-amd", default-features = false }
 sex-hotplug = { path = "../crates/sex-hotplug" }
+sex-flight-recorder = { path = "../crates/sex-flight-recorder" }
+
+[features]
+# Lab-only probe: trap ring-3 RDTSC/RDTSCP with CR4.TSD and feed values from the
+# FRX1 time oracle.  Off by default; the normal kernel never enables the bit.
+lab-tsc-trap = []

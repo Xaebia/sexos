@@ -1,0 +1,2 @@
+change = 653
+reason = "Lab-only RDTSC/RDTSCP trap links the existing FRX1 ring crate into the kernel (604 counted lines) and adds the kernel-mode decoder/emulation (50 kernel lines, -5 allowance overlap). The #GP path is synchronous with the faulting task, so it cannot be a server; the feature is off by default."

@@ -841,6 +841,8 @@ pub extern "C" fn general_protection_fault_handler(
     error_code: u64,
 ) {
     if stack_frame.code_segment.0 & 3 == 3 {
+        #[cfg(feature = "lab-tsc-trap")]
+        if unsafe { crate::recorder_trap::emulate_user_tsc(stack_frame, error_code) } { return; }
         if unsafe { crate::gate::unwind(stack_frame, 13, error_code, 0) } { return; }
         unsafe { end_user_fault(stack_frame, 13, error_code) }
     }

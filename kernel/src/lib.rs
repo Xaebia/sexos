@@ -98,6 +98,7 @@ pub mod apic;
 pub mod smp;
 #[cfg(target_arch = "x86_64")]
 pub mod scheduler;
+pub mod recorder_trap;
 pub mod world_snapshot;
 #[cfg(target_arch = "x86_64")]
 pub mod elf;

@@ -1,9 +1,9 @@
-use crate::hal::{HardwareAbstractionLayer, pci::PciDevice};
-use alloc::vec::Vec;
-use crate::serial_println;
 use crate::gdt;
+use crate::hal::{pci::PciDevice, HardwareAbstractionLayer};
 use crate::interrupts;
-use core::sync::atomic::{AtomicU64, AtomicBool, Ordering};
+use crate::serial_println;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use x86_64::registers::control::Cr3;
 
 /// Ring-0 hardening each core turns on (docs/handoff/KERNEL_SECURITY_AUDIT_2026_11_18.md):
@@ -16,31 +16,58 @@ pub fn harden_core() -> (bool, bool, &'static str, bool) {
     let leaf7 = unsafe { __cpuid_count(7, 0) };
     let (smep, umip) = (leaf7.ebx & (1 << 7) != 0, leaf7.ecx & (1 << 2) != 0);
     let mut cr4 = Cr4::read();
-    if smep { cr4.insert(Cr4Flags::SUPERVISOR_MODE_EXECUTION_PROTECTION); }
-    if umip { cr4.insert(Cr4Flags::USER_MODE_INSTRUCTION_PREVENTION); }
-    unsafe { Cr4::write(cr4); }
+    if smep {
+        cr4.insert(Cr4Flags::SUPERVISOR_MODE_EXECUTION_PROTECTION);
+    }
+    if umip {
+        cr4.insert(Cr4Flags::USER_MODE_INSTRUCTION_PREVENTION);
+    }
+    unsafe {
+        Cr4::write(cr4);
+    }
     // IA32_ARCH_CAPABILITIES: bit 0 RDCL_NO (no Meltdown, so no Meltdown-PK), bit 1 IBRS_ALL.
-    let arch = if leaf7.edx & (1 << 29) != 0 { unsafe { Msr::new(0x10A).read() } } else { 0 };
+    let arch = if leaf7.edx & (1 << 29) != 0 {
+        unsafe { Msr::new(0x10A).read() }
+    } else {
+        0
+    };
     let top = unsafe { __cpuid_count(0x8000_0000, 0) }.eax;
     let amd = top >= 0x8000_0021 && unsafe { __cpuid_count(0x8000_0021, 0) }.eax & (1 << 8) != 0;
     let ibrs = unsafe {
-        if arch & 2 != 0 { let mut m = Msr::new(0x48); m.write(m.read() | 1); "enhanced" }
-        else if amd { let mut m = Msr::new(0xC000_0080); m.write(m.read() | (1 << 21)); "auto" }
-        else { "none" }
+        if arch & 2 != 0 {
+            let mut m = Msr::new(0x48);
+            m.write(m.read() | 1);
+            "enhanced"
+        } else if amd {
+            let mut m = Msr::new(0xC000_0080);
+            m.write(m.read() | (1 << 21));
+            "auto"
+        } else {
+            "none"
+        }
     };
     // IBPB: Intel CPUID.7:EDX[26], AMD CPUID.80000008:EBX[12] (audit S14).
-    let amd_ibpb = top >= 0x8000_0008 && unsafe { __cpuid_count(0x8000_0008, 0) }.ebx & (1 << 12) != 0;
-    if leaf7.edx & (1 << 26) != 0 || amd_ibpb { IBPB.store(true, Ordering::Relaxed); }
+    let amd_ibpb =
+        top >= 0x8000_0008 && unsafe { __cpuid_count(0x8000_0008, 0) }.ebx & (1 << 12) != 0;
+    if leaf7.edx & (1 << 26) != 0 || amd_ibpb {
+        IBPB.store(true, Ordering::Relaxed);
+    }
     (smep, umip, ibrs, arch & 1 != 0)
 }
 
 static IBPB: AtomicBool = AtomicBool::new(false);
 /// Whether this CPU can flush indirect branch predictions (IA32_PRED_CMD).
-pub fn has_ibpb() -> bool { IBPB.load(Ordering::Relaxed) }
+pub fn has_ibpb() -> bool {
+    IBPB.load(Ordering::Relaxed)
+}
 /// Flushes indirect branch predictions, so code that runs next cannot be steered by
 /// branch targets trained before. Does nothing on a CPU without IBPB.
 pub fn ibpb() {
-    if has_ibpb() { unsafe { x86_64::registers::model_specific::Msr::new(0x49).write(1); } }
+    if has_ibpb() {
+        unsafe {
+            x86_64::registers::model_specific::Msr::new(0x49).write(1);
+        }
+    }
 }
 
 pub struct X86Hal {
@@ -59,7 +86,6 @@ impl X86Hal {
     pub fn is_paging_ready(&self) -> bool {
         self.paging_ready.load(Ordering::Acquire)
     }
-
 }
 
 impl HardwareAbstractionLayer for X86Hal {
@@ -67,55 +93,95 @@ impl HardwareAbstractionLayer for X86Hal {
         let bsp = !self.is_paging_ready();
         if bsp {
             // Cycles since power-on at kernel entry: boot time without the loader.
-            serial_println!("[boot.kernel_entry] tsc={}", unsafe { core::arch::x86_64::_rdtsc() });
+            serial_println!("[boot.kernel_entry] tsc={}", unsafe {
+                core::arch::x86_64::_rdtsc()
+            });
             serial_println!("X86Hal: Initializing foundation (BSP)...");
-            
+
             // SAS Page Table Sync
             let (p4_frame, _) = Cr3::read();
             let cr3_val = p4_frame.start_address().as_u64();
             self.paging_cr3.store(cr3_val, Ordering::Release);
             self.paging_ready.store(true, Ordering::Release);
-            
+
             serial_println!("X86Hal: SAS Page Tables ready (CR3 = {:#x})", cr3_val);
         } else {
             serial_println!("X86Hal: Initializing foundation (AP)...");
         }
 
         if crate::pku::is_pku_supported() {
-            unsafe { crate::pku::enable_pku(); }
+            unsafe {
+                crate::pku::enable_pku();
+            }
             crate::pku::set_pku_enabled(true);
         } else {
             crate::pku::set_pku_enabled(false);
             serial_println!("PKU: unsupported on this CPU/QEMU path; PKRU ops gated off");
         }
-        if bsp { crate::gate::init(); }
+        if bsp {
+            crate::gate::init();
+        }
 
         // SSE for programs; APs copy CR0/CR4/XCR0/EFER from here.
-        unsafe { crate::fpu::init_core(); }
+        unsafe {
+            crate::fpu::init_core();
+        }
         let (smep, umip, ibrs, rdcl_no) = harden_core();
-        serial_println!("[cpu.hardening] smep={} umip={} ibrs={} rdcl_no={} meltdown_pk={}",
-            smep as u8, umip as u8, ibrs, rdcl_no as u8, if rdcl_no { "no" } else { "possible" });
-        serial_println!("[cpu.ibpb] present={} on=leaving_untrusted_domain", has_ibpb() as u8);
-        { let (files, mode, size) = crate::fpu::describe(); serial_println!("[fpu.ready] sse=1 xsave_state={} save={} bytes={}", files, mode, size); }
+        serial_println!(
+            "[cpu.hardening] smep={} umip={} ibrs={} rdcl_no={} meltdown_pk={}",
+            smep as u8,
+            umip as u8,
+            ibrs,
+            rdcl_no as u8,
+            if rdcl_no { "no" } else { "possible" }
+        );
+        serial_println!(
+            "[cpu.ibpb] present={} on=leaving_untrusted_domain",
+            has_ibpb() as u8
+        );
+        {
+            let (files, mode, size) = crate::fpu::describe();
+            serial_println!(
+                "[fpu.ready] sse=1 xsave_state={} save={} bytes={}",
+                files,
+                mode,
+                size
+            );
+        }
         serial_println!("X86Hal: Initializing GDT/IDT...");
         gdt::init();
 
         interrupts::init_idt();
         // SMAP needs this core's page fault handler first (audit mode, crate::smap).
         let smap = crate::smap::enable_core();
-        serial_println!("[cpu.smap] present={} mode={}", smap as u8, crate::smap::mode());
+        serial_println!(
+            "[cpu.smap] present={} mode={}",
+            smap as u8,
+            crate::smap::mode()
+        );
         serial_println!("[HAL] GDT/TSS + Star MSR locked under Intel MPK/PKEY isolation (10th-gen+ hardware enforced)");
     }
 
     fn init_advanced(&self, rsdp_addr: u64, hhdm_offset: u64) {
-        serial_println!("X86Hal: init_advanced(rsdp={:#x}, hhdm={:#x})", rsdp_addr, hhdm_offset);
+        serial_println!(
+            "X86Hal: init_advanced(rsdp={:#x}, hhdm={:#x})",
+            rsdp_addr,
+            hhdm_offset
+        );
         if rsdp_addr != 0 {
             serial_println!("X86Hal: Initializing APIC and Timer...");
             crate::apic::init_apic(rsdp_addr, x86_64::VirtAddr::new(hhdm_offset));
             crate::apic::init_timer();
             // Route PS/2 keyboard IRQ1 → IDT vector 0x21 (keyboard_interrupt_handler).
             // IOAPIC is enumerated by init_apic; handler installed at idt[0x21] in interrupts::init_idt.
-            unsafe { crate::apic::map_irq(1, 0x21, crate::apic::local_id() as u8, x86_64::VirtAddr::new(hhdm_offset)); }
+            unsafe {
+                crate::apic::map_irq(
+                    1,
+                    0x21,
+                    crate::apic::local_id() as u8,
+                    x86_64::VirtAddr::new(hhdm_offset),
+                );
+            }
             // Power: S5, restart, the power button, sensors, idle and performance states.
             crate::hal::acpi::init(rsdp_addr, hhdm_offset);
         } else {

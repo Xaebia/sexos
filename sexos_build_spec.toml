@@ -473,6 +473,14 @@ source_artifact = "target/x86_64-sex-app/release/worldprobe"
 dest_artifact = "iso_root/programs/worldprobe"
 
 [[stage]]
+id = "build_timeprobe"
+action = "cargo_manifest"
+target = "x86_64-sex-app.json"
+manifest = "apps/timeprobe/Cargo.toml"
+source_artifact = "target/x86_64-sex-app/release/timeprobe"
+dest_artifact = "iso_root/programs/timeprobe"
+
+[[stage]]
 id = "build_bench"
 action = "cargo_manifest"
 target = "x86_64-sex-app.json"

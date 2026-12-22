@@ -1,0 +1,2 @@
+change = 54
+reason = "Lab-only CR4.TSD time trap: #GP emulation of user RDTSC/RDTSCP plus the FRX1 oracle journal. This must be in the kernel because the exception frame and control-register change are kernel mechanisms; feature remains off by default."
