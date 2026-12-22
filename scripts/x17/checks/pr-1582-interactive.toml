@@ -2,8 +2,8 @@
 # Requires a physically paired Bluetooth headset (A2DP + HFP) and an active route
 # switch on x17. Do NOT place inside unattended train runs.
 # Run manually via:
-#   python3 scripts/x17/run_checks.py --check scripts/x17/checks/p3-audio-bt-interactive.toml
-name = "p3-audio-bt-interactive"
+#   python3 scripts/x17/run_checks.py --check scripts/x17/checks/pr-1582-interactive.toml
+name = "pr-1582-interactive"
 about = "Interactive P3 check: A2DP soak ring telemetry, HFP mSBC/CVSD voice codec, Bell glitchless route switch"
 proof = "P3"
 

@@ -1,7 +1,7 @@
 # Megawave 6 Lane P3 (#1557): unattended x17 boot check.
 # Exercises only boot-time and unattended steps that pass without a paired Bluetooth
 # headset. For interactive A2DP soak, HFP mSBC/CVSD voice, and route-switch checks,
-# run: scripts/x17/run_checks.py --check scripts/x17/checks/p3-audio-bt-interactive.toml
+# run: scripts/x17/run_checks.py --check scripts/x17/checks/pr-1582-interactive.toml
 name = "pr-1582"
 about = "Unattended P3 check: Cufflinks audio route region, Moan 64f startup, clean crashes"
 proof = "P3"
