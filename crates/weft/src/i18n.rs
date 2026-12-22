@@ -10,8 +10,29 @@ pub use sex_l10n::{plural, Arg, Catalog, Problem};
 pub const WEFT_EN: &str = include_str!("../i18n/en.ftl");
 pub const WEFT_DE: &str = include_str!("../i18n/de.ftl");
 
-/// Weft's own catalogues by language tag.
-pub const WEFT: &[(&str, &str)] = &[("en", WEFT_EN), ("de", WEFT_DE)];
+/// Weft's own catalogues by language tag (`sh-Cyrl` is respelled automatically from `sh-Latn`).
+pub const WEFT: &[(&str, &str)] = &[
+    ("en", WEFT_EN),
+    ("es", include_str!("../i18n/es.ftl")),
+    ("pt-BR", include_str!("../i18n/pt-BR.ftl")),
+    ("fr", include_str!("../i18n/fr.ftl")),
+    ("de", WEFT_DE),
+    ("it", include_str!("../i18n/it.ftl")),
+    ("sh-Latn", include_str!("../i18n/sh-Latn.ftl")),
+    ("ru", include_str!("../i18n/ru.ftl")),
+    ("ka", include_str!("../i18n/ka.ftl")),
+    ("el", include_str!("../i18n/el.ftl")),
+    ("he", include_str!("../i18n/he.ftl")),
+    ("pl", include_str!("../i18n/pl.ftl")),
+    ("tr", include_str!("../i18n/tr.ftl")),
+    ("ja", include_str!("../i18n/ja.ftl")),
+    ("vi", include_str!("../i18n/vi.ftl")),
+    ("zh-Hans-CN", include_str!("../i18n/zh-Hans-CN.ftl")),
+    ("zh-Hant-TW", include_str!("../i18n/zh-Hant-TW.ftl")),
+    ("ko", include_str!("../i18n/ko.ftl")),
+    ("uk", include_str!("../i18n/uk.ftl")),
+    ("ar", include_str!("../i18n/ar.ftl")),
+];
 
 /// The program's strings: its language's catalogue over English, with Weft's own.
 #[derive(Clone, Debug)]
@@ -115,5 +136,43 @@ braces = Literal {\"{\"} brace
         let mut de = Catalog::default();
         assert!(de.add_ftl(WEFT_DE).is_empty());
         for id in en.ids() { assert!(de.has(id), "{id} lacks German"); }
+    }
+    #[test]
+    fn every_offered_language_has_complete_weft_catalogue_and_plurals() {
+        let mut en = Catalog::default();
+        assert!(en.add_ftl(WEFT_EN).is_empty());
+        for (tag, ftl) in WEFT {
+            if *tag != "en" {
+                assert_eq!(sex_l10n::catalogs::status(ftl), Some("machine-draft"), "{tag}: must declare # status: machine-draft");
+            }
+            let mut c = Catalog::default();
+            let problems = c.add_ftl(ftl);
+            assert!(problems.is_empty(), "{tag}: {problems:?}");
+            for id in en.ids() {
+                assert!(c.has(id), "{tag} lacks {id}");
+                assert_eq!(c.variables(id), en.variables(id), "{tag} {id}: variables differ");
+            }
+            let cats = sex_l10n::plural::categories(tag);
+            for id in ["weft-items", "weft-selected"] {
+                let keys = c.variant_keys(id);
+                for cat in cats.iter().filter(|k| **k != "other") {
+                    assert!(keys.iter().any(|k| k == cat), "{tag} {id}: missing plural [{cat}]");
+                }
+            }
+        }
+        // Every language in sex_l10n::LANGUAGES resolves Weft strings (including sh-Cyrl & ar RTL).
+        for l in sex_l10n::LANGUAGES {
+            let s = Strings::system(l.tag);
+            assert!(s.has_local("weft-save") || l.tag == "en", "{} missing weft-save", l.tag);
+            assert_eq!(s.direction(), l.direction, "{}", l.tag);
+        }
+        let ar = Strings::system("ar");
+        assert_eq!(ar.format("weft-items", &[("count", 0usize.into())]), "لا عناصر");
+        assert_eq!(ar.format("weft-items", &[("count", 1usize.into())]), "عنصر واحد");
+        assert_eq!(ar.format("weft-items", &[("count", 2usize.into())]), "عنصران");
+        assert_eq!(ar.format("weft-items", &[("count", 5usize.into())]), "5 عناصر");
+        assert_eq!(ar.format("weft-items", &[("count", 15usize.into())]), "15 عنصرًا");
+        assert_eq!(ar.format("weft-items", &[("count", 100usize.into())]), "100 عنصر");
+        assert_eq!(Strings::system("sh-Cyrl").get("weft-save"), "Сачувај");
     }
 }

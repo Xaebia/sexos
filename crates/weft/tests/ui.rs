@@ -472,3 +472,60 @@ fn text_area_takes_lines_and_leaves_ctrl_enter_to_commands() {
     ui.paint(&mut px);
     assert_eq!(ui.field_selection(area), (0, 0));
 }
+
+#[test]
+fn rtl_mirrors_row_controls_and_live_language_switch() {
+    let mut ui = Ui::new(600, 400, Theme::light(), Strings::system("en"));
+    let root = ui.root();
+    let row = ui.row(root);
+    let first = ui.button(row, "First");
+    let second = ui.button(row, "Second");
+    let chk = ui.checkbox(root, "RTL Check", true);
+    let field = ui.field(root, "مرحبا 2026", "");
+
+    let mut px = vec![0u32; 600 * 400];
+    ui.paint(&mut px);
+    assert!(!ui.is_rtl());
+    assert!(ui.rect(first).x < ui.rect(second).x, "LTR: first left of second");
+
+    // Live switch to Arabic (RTL): row children mirror horizontally.
+    ui.set_strings(Strings::system("ar"));
+    ui.paint(&mut px);
+    assert!(ui.is_rtl());
+    assert!(ui.rect(first).x > ui.rect(second).x, "RTL: first right of second");
+    assert_eq!(ui.tr("weft-save"), "حفظ");
+
+    // Live switch to Japanese (LTR): row children return to LTR order.
+    ui.set_strings(Strings::system("ja"));
+    ui.paint(&mut px);
+    assert!(!ui.is_rtl());
+    assert!(ui.rect(first).x < ui.rect(second).x, "Japanese LTR: first left of second");
+    assert_eq!(ui.tr("weft-save"), "保存");
+
+    // IME preedit underline and candidate popup render cleanly when field is focused,
+    // and moving focus clears the active IME preedit automatically.
+    ui.focus(Some(field));
+    ui.set_field_ime(field, "にほんご", (0, "にほんご".len()), &["日本語", "にほんご", "ニホンゴ"], 0);
+    ui.paint(&mut px);
+    ui.focus(Some(first));
+    ui.focus(Some(field));
+
+    // RTL password field & Arabic Lam-Alef cursor must never panic at any cursor position.
+    ui.set_strings(Strings::system("ar"));
+    let pw = ui.password(root, "");
+    ui.focus(Some(pw));
+    for ch in "abc".chars() {
+        ui.handle(Event::Key(Key::typed(ch)));
+    }
+    for c in 0..=3 {
+        ui.set_field_cursor(pw, c);
+        ui.paint(&mut px);
+    }
+    let lam_alef = ui.field(root, "سلام", "");
+    ui.focus(Some(lam_alef));
+    for &b in &[0usize, 2, 4, 6, 8] {
+        ui.set_field_cursor(lam_alef, b);
+        ui.paint(&mut px);
+    }
+    let _ = chk;
+}

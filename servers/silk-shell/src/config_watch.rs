@@ -268,6 +268,10 @@ fn take(w: &mut Watch, key: u16, value: i32) {
         id::MUTE => give_mute(w),
         id::NTP => give_network_time(w),
         id::REPEAT_DELAY | id::REPEAT_RATE | id::CAPS_AS_CTRL => keyboard(w),
+        id::LANGUAGE | id::FORMATS => unsafe {
+            crate::spotlight_glue::catalog_changed();
+            crate::meta_hub_glue::mark_dirty();
+        },
         id::BLUETOOTH => crate::bt_panel::set_power(value != 0),
         id::TRACKPAD_SPEED | id::TRACKPAD_ACCEL | id::SCROLL_SPEED | id::NATURAL_SCROLL | id::TAP_TO_CLICK | id::GESTURES | id::MOUSE_SPEED => give_pointer(w),
         id::WIDGETS => unsafe { crate::widgets_glue::set(value != 0) },

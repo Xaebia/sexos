@@ -87,14 +87,24 @@ impl App {
         App { window, ui, frames: 0, tray: Vec::new(), settings_seen, theme_look: now().saturating_add(THEME_LOOK_MS), menu_token: 0 }
     }
 
-    /// Follows a theme or accent change in Settings, looking at most every
-    /// [`THEME_LOOK_MS`]. True when the theme changed.
+    /// Follows a theme, accent, or language change in Settings, looking at most every
+    /// [`THEME_LOOK_MS`]. True when the theme or language changed.
     fn follow_settings(&mut self) -> bool {
         if now() < self.theme_look { return false; }
         self.theme_look = now().saturating_add(THEME_LOOK_MS);
         let Ok(g) = sex_app::settings::generation() else { return false };
         if self.settings_seen == Some(g) { return false; }
         self.settings_seen = Some(g);
+        let mut changed = false;
+        if let Ok(lang_idx) = sex_app::settings::get(sex_app::settings::id::LANGUAGE) {
+            if let Some(&tag) = sex_app::settings::schema::LANGUAGES.get(lang_idx.max(0) as usize) {
+                if self.ui.strings().language != tag {
+                    sex_app::fonts::set_language(tag);
+                    self.ui.set_strings(Strings::system(tag));
+                    changed = true;
+                }
+            }
+        }
         if let Ok((t, a)) = sex_app::settings::appearance() {
             let hc = sex_app::settings::high_contrast();
             let font_pct = sex_app::settings::font_scale_pct();
@@ -104,10 +114,10 @@ impl App {
                 sex_pdx::serial_record!("[weft.theme] mode={} accent={:06x} hc={} font_pct={}", effective_t, a as u32 & 0xFF_FFFF, hc as u8, font_pct);
                 sex_icons::set_dark(theme.mode == crate::theme::Mode::Dark);
                 self.ui.set_theme(theme);
-                return true;
+                changed = true;
             }
         }
-        false
+        changed
     }
 
     /// Paints if anything changed and shows the pixels.

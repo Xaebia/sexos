@@ -91,6 +91,16 @@ pub struct ContextMenu {
     pub divider_after: Option<usize>,
 }
 
+/// Active CJK/Vietnamese IME preedit composition & candidate popup state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImeComposition {
+    pub preedit: String,
+    pub underline: (usize, usize),
+    pub candidates: Vec<String>,
+    pub selected: usize,
+    pub page: usize,
+}
+
 /// Shared high-level text controller backing single-line and multi-line text fields.
 pub struct RichEditor {
     pub doc: Doc,
@@ -102,6 +112,7 @@ pub struct RichEditor {
     pub spell: SpellEngine,
     pub autocorrect: AutocorrectRevert,
     pub context_menu: Option<ContextMenu>,
+    pub ime: Option<ImeComposition>,
     misspelled: Vec<WordSpan>,
     ghost: Option<(usize, WordBuf)>,
     drag_anchor: Option<(usize, usize)>,
@@ -121,6 +132,7 @@ impl RichEditor {
             spell: SpellEngine::new(),
             autocorrect: AutocorrectRevert::new(),
             context_menu: None,
+            ime: None,
             misspelled: Vec::new(),
             ghost: None,
             drag_anchor: None,
@@ -744,6 +756,54 @@ impl RichEditor {
             let clamped = prev_char(self.doc.text(), len);
             self.doc.click_at(clamped, false);
         }
+    }
+
+    /// Sets active IME preedit underline and candidate popup state.
+    pub fn set_ime_composition(&mut self, preedit: &str, underline: (usize, usize), candidates: &[&str], selected: usize, page: usize) {
+        if preedit.is_empty() && candidates.is_empty() {
+            self.ime = None;
+            return;
+        }
+        self.ime = Some(ImeComposition {
+            preedit: String::from(preedit),
+            underline: (underline.0.min(preedit.len()), underline.1.min(preedit.len())),
+            candidates: candidates.iter().map(|s| String::from(*s)).collect(),
+            selected,
+            page,
+        });
+    }
+
+    /// Commits IME text at the cursor and clears the preedit composition.
+    pub fn commit_ime_composition(&mut self, text: &str) {
+        self.ime = None;
+        if !text.is_empty() && !self.read_only {
+            self.doc.insert(text.as_bytes());
+            self.doc.seal();
+            self.refresh_analysis();
+        }
+    }
+
+    /// Cancels active IME preedit composition without inserting text.
+    pub fn clear_ime_composition(&mut self) {
+        self.ime = None;
+    }
+
+    /// Shapes Arabic and reorders `line` visually via UAX #9 BiDi.
+    pub fn visual_line_text(line: &str, base_rtl: bool) -> String {
+        let dir = if base_rtl { sex_font::BaseDirection::Rtl } else { sex_font::BaseDirection::Auto };
+        sex_font::shape_and_reorder_bidi(line, dir)
+    }
+
+    /// Maps a logical byte offset inside `line` to its visual caret slot (`0..=chars`).
+    pub fn visual_cursor_in_line(line: &str, base_rtl: bool, logical_byte: usize) -> usize {
+        let dir = if base_rtl { sex_font::BaseDirection::Rtl } else { sex_font::BaseDirection::Auto };
+        sex_font::logical_to_visual_cursor(line, dir, logical_byte)
+    }
+
+    /// Maps a visual caret slot inside `line` back to its logical UTF-8 byte offset.
+    pub fn logical_cursor_in_line(line: &str, base_rtl: bool, visual_col: usize) -> usize {
+        let dir = if base_rtl { sex_font::BaseDirection::Rtl } else { sex_font::BaseDirection::Auto };
+        sex_font::visual_to_logical_cursor(line, dir, visual_col)
     }
 }
 
