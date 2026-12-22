@@ -17,3 +17,9 @@
 - park() repeats PD53's last 6 log lines; release-busy answers logged 1 per 256.
 - x17 proof (test line on the lanes-on-1539 base): v515 and v531 frames composed on the RTX,
   3x check same_all=223389; v524 cold wake + 5/5 off/on; v530 forced reset recovered.
+
+## dGPU broker retry wait (x17 v606)
+After a holder answered a release busy, mode Off asked again on every broker tick
+(about 4000 driver_busy lines on x17 v606, which pushed earlier lines out of the boot log).
+`Policy::kept` now sets `kept_until = now + KEPT_RETRY_MS` and `idle_over` waits for it in
+every mode. Host test `mode_off_asks_a_busy_holder_again_only_a_minute_later`.
