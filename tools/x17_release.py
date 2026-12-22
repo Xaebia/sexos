@@ -3,9 +3,12 @@
 """Ship one CI build to the x17 over the tether, unattended: system and apps together.
 
   tools/x17_release.py --run CI_RUN_ID --version N [--host 192.168.1.177] [--port 8792]
+  tools/x17_release.py --image-dir lean-image/e2e3 --version N [--nvidia] [--prune-bin]
 
 1. Downloads the run's `sexos-image` artifact and takes `iso_root/boot.img`, every program
    in `iso_root/programs/`, and (for --nvidia) the NVIDIA GSP pack `iso_root/firmware/NVGSP.PAK`.
+   With --image-dir, use a locally composed directory instead (its `iso_root/` is the
+   output of `scripts/lean_image.py`; no GitHub run or download is touched).
 2. Signs the boot image as release N with ~/sexos-release-key/release.key and serves it.
 3. Over the Spindle tether (`sexwork/tether`, tether_host.py serve must be running and the
    x17 connected): `update URL`, then `restart`; waits for the x17 to come back and for
@@ -15,6 +18,15 @@
    release that skipped this would leave stale apps). Through the Tether app's bridge
    (`tether-bridge call fs_write`) when it is connected, else Spindle's push-file (16 MiB
    at most per file).
+
+--prune-bin (for the E3 program-store diet): after writing, delete every extra file in
+the x17's /bin that is not in this image's iso_root/programs.  Requires the Tether
+bridge.  The normal full-image flow must not use it.
+
+--decline (the x17 update loop's failing half, megawave 6 round 0): after the image is in
+the standby slot, `update decline` turns it down before its first start; then `restart`,
+and the x17 must come back by itself on the system it ran before, data disk readable
+(`[files.update.healthy] ... trial=Failed ... unchanged=1`). Implies --no-programs.
 """
 import argparse, atexit, functools, hashlib, http.server, json, os, re, shutil, subprocess, sys, tarfile, tempfile, threading, time
 from pathlib import Path
@@ -127,18 +139,27 @@ def sweep_old_work_dirs(max_age_s=2 * 3600):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument('--run', required=True, help='GitHub Actions run id with a sexos-image artifact')
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument('--run', help='GitHub Actions run id with a sexos-image artifact')
+    source.add_argument('--image-dir', type=Path,
+                        help='locally composed lean-image directory (contains iso_root/); skips the GitHub download')
     p.add_argument('--version', required=True, type=int)
     p.add_argument('--host', default='192.168.1.177', help="this Mac's address as the x17 sees it")
     p.add_argument('--port', type=int, default=8792)
     p.add_argument('--skip-update', action='store_true', help='only push the programs')
+    p.add_argument('--decline', action='store_true',
+                   help='stage the update, turn it down, restart: the x17 must come back on the previous system')
     p.add_argument('--full-programs', action='store_true',
                    help='write every program even if the x17 already has the same bytes')
     p.add_argument('--no-programs', action='store_true',
                    help="test images: leave the x17's /bin alone (only the boot slot changes)")
     p.add_argument('--nvidia', action='store_true',
                    help='afterwards put the GSP pack on the ESP (firmware nvidia), start the "SexOS with NVIDIA GPU" entry once and print its receipt')
+    p.add_argument('--prune-bin', action='store_true',
+                   help='after writing programs, delete other /bin files (lean E3 store diet; needs the Tether bridge)')
     a = p.parse_args()
+    if a.prune_bin and (a.no_programs or a.decline):
+        sys.exit('[release] --prune-bin needs the program-writing step (not --no-programs/--decline)')
 
     sweep_old_work_dirs()
     work = Path(tempfile.mkdtemp(prefix='x17-release-'))
@@ -146,10 +167,20 @@ def main():
     # ~840 MB artifact and its unpacked copy: the Mac must keep its free space.
     atexit.register(shutil.rmtree, work, True)
     print(f'[release] work dir {work}', flush=True)
-    sh('gh', 'run', 'download', a.run, '-R', 'Xaebia/sexos', '-n', 'sexos-image', '-D', str(work))
-    members = ['iso_root/boot.img', 'iso_root/programs'] + (['iso_root/firmware/NVGSP.PAK'] if a.nvidia else [])
-    sh('tar', '--zstd', '-xf', str(work / 'image.tar.zst'), '-C', str(work), *members)
-    (work / 'image.tar.zst').unlink()
+    if a.run:
+        sh('gh', 'run', 'download', a.run, '-R', 'Xaebia/sexos', '-n', 'sexos-image', '-D', str(work))
+        members = ['iso_root/boot.img', 'iso_root/programs'] + (['iso_root/firmware/NVGSP.PAK'] if a.nvidia else [])
+        sh('tar', '--zstd', '-xf', str(work / 'image.tar.zst'), '-C', str(work), *members)
+        (work / 'image.tar.zst').unlink()
+    else:
+        src = a.image_dir.resolve()
+        iso = src if (src / 'boot.img').is_file() else src / 'iso_root'
+        if not (iso / 'boot.img').is_file() or not (iso / 'programs').is_dir():
+            sys.exit(f'[release] --image-dir has no iso_root/boot.img + iso_root/programs: {src}')
+        if a.nvidia and not (iso / 'firmware/NVGSP.PAK').is_file():
+            sys.exit(f'[release] --nvidia needs firmware/NVGSP.PAK in {iso}')
+        os.symlink(iso, work / 'iso_root')
+        print(f'[release] using local composed image {iso}', flush=True)
     image = work / 'iso_root/boot.img'
     ota = work / 'ota'
     ota.mkdir()
@@ -174,6 +205,10 @@ def main():
         if not m or 'is in system slot' not in m[0]:
             sys.exit(f'[release] update failed: {m[0] if m else "no answer in 30 minutes"}')
         print(f'[release] {m[0]}', flush=True)
+        if a.decline:
+            decline_and_come_back(a)
+            finish(a, server, work)
+            return
         since = len(log_text())
         tether('send', 'restart')
         print('[release] restarting; waiting for the x17 to come back on the tether', flush=True)
@@ -184,7 +219,7 @@ def main():
             sys.exit('[release] version did not come up healthy within 15 minutes; the next start falls back by itself')
         print(f'[release] version {a.version} is running and accepted', flush=True)
 
-    if a.no_programs:
+    if a.no_programs or a.decline:
         print('[release] done: boot slot only (--no-programs)', flush=True)
         finish(a, server, work)
         return
@@ -226,8 +261,62 @@ def main():
     if failed:
         shutil.rmtree(work, ignore_errors=True)
         sys.exit(f'[release] programs not written: {", ".join(failed)}')
+    if a.prune_bin:
+        if not use_bridge:
+            sys.exit('[release] --prune-bin requires the connected Tether bridge')
+        names = {prog.name for prog in programs if prog.is_file()}
+        current = x17_bin_sizes()
+        if current is None:
+            sys.exit('[release] --prune-bin: could not list /bin through the Tether bridge')
+        extras = sorted(set(current) - names)
+        for name in extras:
+            r = bridge('fs_delete', {'path': f'/bin/{name}'})
+            if r.get('ok') is not True:
+                sys.exit(f'[release] --prune-bin: delete /bin/{name} failed: {r}')
+            cache.pop(name, None)
+            print(f'[release]   removed /bin/{name}', flush=True)
+        after = x17_bin_sizes()
+        if after is None or names - set(after):
+            sys.exit(f'[release] --prune-bin: missing after prune: '
+                     f'{sorted(names - set(after or {}))}')
+        if set(after) != names:
+            sys.exit(f'[release] --prune-bin: unexpected /bin entries remain: '
+                     f'{sorted(set(after) - names)}')
+        save_bin_cache(cache)
+        print(f'[release] lean /bin: {len(after)} program(s), extras removed={len(extras)}', flush=True)
     print('[release] done: system and every app are from one build', flush=True)
     finish(a, server, work)
+
+
+def decline_and_come_back(a):
+    since = len(log_text())
+    tether('send', 'update decline')
+    # The command answers on Spindle's scrollback ("Declined version N: ...");
+    # the serial record only appears in the tether stream when `hw` asks for it.
+    m = wait_log(r'Declined version \d+:[^\n]*|\[files\.update\.declined\][^\n]*|Not declined[^\n]*', since, 120)
+    if not m or ('Declined version' not in m[0] and 'ok=1' not in m[0]):
+        sys.exit(f'[release] decline: {m[0] if m else "no answer to update decline"}')
+    print(f'[release] {m[0]}', flush=True)
+    if 'Declined version' in m[0]:
+        hw_since = len(log_text())
+        tether('send', 'hw files.update.declined')
+        h = wait_log(r'\[files\.update\.declined\][^\n]*', hw_since, 30)
+        if not h or 'ok=1' not in h[0]:
+            sys.exit(f'[release] decline: {h[0] if h else "no files.update.declined record"}')
+        print(f'[release] {h[0]}', flush=True)
+    before = session_name()
+    tether('send', 'restart')
+    print('[release] declined; restarting, the x17 must come back on the previous system', flush=True)
+    end = time.time() + 900
+    while time.time() < end and session_name() == before:
+        time.sleep(2)
+    if session_name() == before:
+        sys.exit('[release] decline: the x17 did not come back on the tether within 15 minutes')
+    bad = rf'\[files\.update\.unreadable\][^\n]*|\[files\.update\.\w+\] slot=\w trial=\w+ version={a.version} [^\n]*'
+    m = wait_log(rf'\[files\.update\.healthy\] slot=\w trial=Failed version=\d+ unchanged=1[^\n]*|{bad}', 0, max(60, end - time.time()))
+    if not m or 'trial=Failed' not in m[0] or f'version={a.version} ' in m[0]:
+        sys.exit(f'[release] decline: {m[0] if m else "no health line within 15 minutes"}')
+    print(f'[release] back on the previous system, data disk readable: {m[0]}', flush=True)
 
 
 def finish(a, server, work):
