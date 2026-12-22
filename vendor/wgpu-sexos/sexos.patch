@@ -1,0 +1,134 @@
+diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-30.0.2/build.rs vendor/wgpu-sexos/wgpu-30.0.2/build.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-30.0.2/build.rs	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-30.0.2/build.rs	2026-12-18 23:14:34.675094476 +0000
+@@ -17,6 +17,8 @@
+         vulkan: { any(
+             // The `vulkan` feature enables the Vulkan backend only on "native Vulkan" platforms, i.e. Windows/Linux/Android
+             all(any(windows, target_os = "linux", target_os = "android", target_os = "freebsd"), feature = "vulkan"),
++            // SexOS (x86_64-sex-std, target_os = "hermit"): Mesa NVK is linked into the program
++            all(target_os = "hermit", feature = "vulkan"),
+             // On Apple platforms, however, we require the `vulkan-portability` feature
+             // to explicitly opt-in to Vulkan since it's meant to be used with MoltenVK.
+             all(target_vendor = "apple", feature = "vulkan-portability")
+diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-core-30.0.2/Cargo.toml vendor/wgpu-sexos/wgpu-core-30.0.2/Cargo.toml
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-core-30.0.2/Cargo.toml	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-core-30.0.2/Cargo.toml	2026-12-18 23:14:34.678763840 +0000
+@@ -216,6 +216,10 @@
+ version = "30.0.0"
+ optional = true
+ 
++[target.'cfg(target_os = "hermit")'.dependencies.wgpu-hal]
++version = "30.0.0"
++features = ["vulkan"]
++
+ [target.'cfg(not(target_has_atomic = "64"))'.dependencies.portable-atomic]
+ version = "1.10"
+ optional = true
+diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-core-30.0.2/build.rs vendor/wgpu-sexos/wgpu-core-30.0.2/build.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-core-30.0.2/build.rs	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-core-30.0.2/build.rs	2026-12-18 23:14:34.678811065 +0000
+@@ -18,6 +18,7 @@
+         ) },
+         vulkan: { any(
+             all(windows_linux_android, feature = "vulkan"), // Regular Vulkan
++            all(target_os = "hermit", feature = "vulkan"), // SexOS (x86_64-sex-std): Mesa NVK linked in
+             all(target_vendor = "apple", feature = "vulkan-portability") // Vulkan Portability on Apple
+         ) },
+         drm: { all(
+diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-hal-30.0.2/Cargo.toml vendor/wgpu-sexos/wgpu-hal-30.0.2/Cargo.toml
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-hal-30.0.2/Cargo.toml	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-hal-30.0.2/Cargo.toml	2026-12-18 23:14:34.680688227 +0000
+@@ -325,10 +325,17 @@
+ ]
+ default-features = false
+ 
+-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.ash]
++[target.'cfg(not(any(target_arch = "wasm32", target_os = "hermit")))'.dependencies.ash]
+ version = "0.38"
+ optional = true
+ 
++# SexOS: no dynamic loader, the driver is linked in (see vulkan::sexos_static)
++[target.'cfg(target_os = "hermit")'.dependencies.ash]
++version = "0.38"
++optional = true
++default-features = false
++features = ["debug", "std"]
++
+ [target.'cfg(not(target_arch = "wasm32"))'.dependencies.gpu-allocator]
+ version = "0.28"
+ features = ["hashbrown"]
+diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-hal-30.0.2/src/vulkan/instance.rs vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/instance.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-hal-30.0.2/src/vulkan/instance.rs	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/instance.rs	2026-12-19 15:38:18.268094493 +0000
+@@ -579,7 +579,14 @@
+             // a new release can happen.
+             #[cfg(target_env = "ohos")]
+             let loaded = ash::Entry::load_from("libvulkan.so");
+-            #[cfg(not(target_env = "ohos"))]
++            // SexOS has no dynamic loader: the program links Mesa NVK, whose
++            // `vk_icdGetInstanceProcAddr` is the Vulkan entry, plus the
++            // loader's own answers (layers) in `sexos_static`.
++            #[cfg(target_os = "hermit")]
++            let loaded: Result<ash::Entry, core::convert::Infallible> = Ok(ash::Entry::from_static_fn(ash::StaticFn {
++                get_instance_proc_addr: super::sexos_static::get_instance_proc_addr,
++            }));
++            #[cfg(not(any(target_env = "ohos", target_os = "hermit")))]
+             let loaded = ash::Entry::load();
+             loaded
+         }
+diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-hal-30.0.2/src/vulkan/mod.rs vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/mod.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-hal-30.0.2/src/vulkan/mod.rs	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/mod.rs	2026-12-19 15:38:18.267854036 +0000
+@@ -34,6 +34,52 @@
+ mod sampler;
+ mod semaphore_list;
+ mod swapchain;
++#[cfg(target_os = "hermit")]
++mod sexos_static {
++    //! SexOS links the Vulkan driver (Mesa NVK) into each program: no loader,
++    //! no `dlopen`. The ICD's exported entry is the instance proc-addr.
++    use ash::vk;
++    use core::ffi::{c_char, CStr};
++    unsafe extern "system" {
++        fn vk_icdGetInstanceProcAddr(instance: vk::Instance, name: *const c_char) -> vk::PFN_vkVoidFunction;
++    }
++
++    /// The loader's part of `vkGetInstanceProcAddr`: an ICD leaves layer
++    /// enumeration to the loader (Mesa returns null for it), and ash panics on
++    /// a null entry when wgpu asks. There are no layers on SexOS: answer 0.
++    pub unsafe extern "system" fn get_instance_proc_addr(instance: vk::Instance, name: *const c_char) -> vk::PFN_vkVoidFunction {
++        let found = unsafe { vk_icdGetInstanceProcAddr(instance, name) };
++        if found.is_some() || name.is_null() {
++            return found;
++        }
++        let wanted = unsafe { CStr::from_ptr(name) }.to_bytes();
++        // SAFETY: each stub has the signature its name stands for; callers cast back.
++        unsafe {
++            match wanted {
++                b"vkEnumerateInstanceLayerProperties" => Some(core::mem::transmute::<vk::PFN_vkEnumerateInstanceLayerProperties, unsafe extern "system" fn()>(no_instance_layers)),
++                b"vkEnumerateDeviceLayerProperties" => Some(core::mem::transmute::<vk::PFN_vkEnumerateDeviceLayerProperties, unsafe extern "system" fn()>(no_device_layers)),
++                b"vkEnumerateInstanceVersion" => Some(core::mem::transmute::<vk::PFN_vkEnumerateInstanceVersion, unsafe extern "system" fn()>(instance_version)),
++                _ => None,
++            }
++        }
++    }
++
++    unsafe extern "system" fn no_instance_layers(count: *mut u32, _props: *mut vk::LayerProperties) -> vk::Result {
++        unsafe { *count = 0 };
++        vk::Result::SUCCESS
++    }
++
++    unsafe extern "system" fn no_device_layers(_device: vk::PhysicalDevice, count: *mut u32, _props: *mut vk::LayerProperties) -> vk::Result {
++        unsafe { *count = 0 };
++        vk::Result::SUCCESS
++    }
++
++    /// Only when the ICD has no `vkEnumerateInstanceVersion` (a 1.0 driver).
++    unsafe extern "system" fn instance_version(version: *mut u32) -> vk::Result {
++        unsafe { *version = vk::API_VERSION_1_0 };
++        vk::Result::SUCCESS
++    }
++}
+ 
+ pub use adapter::PhysicalDeviceFeatures;
+ 
