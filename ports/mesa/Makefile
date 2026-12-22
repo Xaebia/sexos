@@ -51,3 +51,12 @@ check-scene-host:
 		winsys/sexos_nvk_scene_check.c -lvulkan -o $(OUT)/scene_host
 	$(OUT)/scene_host
 .PHONY: check-scene-host
+
+# Ray-query check (VK_KHR_ray_query on the Rays House scene) on any host
+# Vulkan driver with ray queries (lavapipe in CI and port containers).
+check-rayquery-host:
+	mkdir -p $(OUT)
+	$(CC) -std=c11 -O1 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DSEXOS_NVK_RQ_HOST \
+		winsys/sexos_nvk_rayquery_check.c -lvulkan -lm -o $(OUT)/rayquery_host
+	$(OUT)/rayquery_host
+.PHONY: check-rayquery-host
