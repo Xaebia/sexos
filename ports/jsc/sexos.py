@@ -118,6 +118,9 @@ def jit(wk):
          "JSC_PROTECT_JIT_PAGES")
     edit_all(alloc, "                    mprotect(startAddress + pageSize * first", "                    JSC_PROTECT_JIT_PAGES(startAddress + pageSize * first", "JSC_PROTECT_JIT_PAGES(startAddress + pageSize * firstFirst", 2)
     edit_all(alloc, "                mprotect(startAddress + pageSize * first", "                JSC_PROTECT_JIT_PAGES(startAddress + pageSize * first", "            if (firstLastWriterPage != -1)\n                JSC_PROTECT_JIT_PAGES", 2)
+    # With the JIT on and WebAssembly off nothing else brings this header in first.
+    edit(wk / "Source/JavaScriptCore/bytecode/InlineCacheCompiler.h",
+         "#include \"AccessCase.h\"\n", "#include \"AccessCase.h\"\n#include \"CCallHelpers.h\"\n", "#include \"CCallHelpers.h\"")
     # One thread writes code for now: a page that is open for writing is not executable,
     # so a compiler thread must not open a page the JavaScript thread is running in.
     edit(wk / "Source/JavaScriptCore/runtime/Options.cpp",
