@@ -519,3 +519,41 @@ pub unsafe extern "C" fn statvfs(path: *const c_char, out: *mut statvfs) -> c_in
 /// program opens lives on the one volume).
 #[no_mangle]
 pub unsafe extern "C" fn fstatvfs(_fd: c_int, out: *mut statvfs) -> c_int { unsafe { fill_statvfs(c".".as_ptr(), out) } }
+
+// ---- syslog --------------------------------------------------------------------------
+//
+// There is no system log daemon: each message becomes one `[syslog]` line on the serial
+// log, after the `openlog` name. Priorities masked off by `setlogmask` are dropped.
+
+static mut LOG_IDENT: *const c_char = core::ptr::null();
+static LOG_MASK: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0xff);
+
+#[no_mangle]
+pub unsafe extern "C" fn openlog(ident: *const c_char, _option: c_int, _facility: c_int) {
+    unsafe { LOG_IDENT = ident };
+}
+#[no_mangle]
+pub unsafe extern "C" fn closelog() {
+    unsafe { LOG_IDENT = core::ptr::null() };
+}
+#[no_mangle]
+pub extern "C" fn setlogmask(mask: c_int) -> c_int {
+    use core::sync::atomic::Ordering;
+    if mask == 0 { LOG_MASK.load(Ordering::Relaxed) } else { LOG_MASK.swap(mask, Ordering::Relaxed) }
+}
+#[no_mangle]
+pub unsafe extern "C" fn vsyslog(priority: c_int, fmt: *const c_char, mut ap: VaList) {
+    if LOG_MASK.load(core::sync::atomic::Ordering::Relaxed) & (1 << (priority & 7)) == 0 { return; }
+    struct Text(Vec<u8>);
+    impl crate::format::Sink for Text { fn put(&mut self, b: &[u8]) { self.0.extend_from_slice(b) } }
+    let mut text = Text(Vec::new());
+    crate::format::format(unsafe { c_str(fmt) }, &mut Va(&mut ap), &mut text);
+    let ident = unsafe { LOG_IDENT };
+    let ident = if ident.is_null() { &b"program"[..] } else { unsafe { c_str(ident) } };
+    sex_pdx::serial_record!("[syslog] {}: {}", core::str::from_utf8(ident).unwrap_or("?"),
+        alloc::string::String::from_utf8_lossy(&text.0).trim_end());
+}
+#[no_mangle]
+pub unsafe extern "C" fn syslog(priority: c_int, fmt: *const c_char, ap: ...) {
+    unsafe { vsyslog(priority, fmt, ap) }
+}
