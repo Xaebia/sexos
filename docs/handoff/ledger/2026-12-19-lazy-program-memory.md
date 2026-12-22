@@ -32,3 +32,8 @@ stays on the program_code path.
 ## Proof owed
 x17 run: a program reserves 1 GiB, touches and decommits pages from the main task and a
 worker, free frames return to the starting count, and the run ends clean (acked=31).
+
+## x17 proof (2026-12-19, image v524, normal entry)
+`[heaptest.lazy] task=63 free_start=7771105 free_touched=7770015 free_after=7771055`, then
+`[heaptest.ok]`: touching took 1,090 pages, decommit returned all but 50 (page tables stay).
+No crash entries that start.
