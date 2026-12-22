@@ -532,6 +532,8 @@ impl Rtc {
                     let mut pcm = Vec::new();
                     if d.sound(&f.data, &mut pcm).is_ok() && !pcm.is_empty() {
                         r.frames += 1;
+                        // Same line as G.711 below: the WebRTC gate waits for the first packet.
+                        if r.frames == 1 || r.frames.is_power_of_two() && r.frames >= 64 { sex_pdx::serial_record!("[web.rtc.sound] key={} packets={}", key, r.frames); }
                         if let Some(jb) = r.jitter.as_mut() {
                             let mono: Vec<f32> = pcm.iter().map(|&[l, rw]| ((l as f32) + (rw as f32)) * 0.5 / 32768.0).collect();
                             let _ = jb.push(AudioPacket { seq: f.seq, timestamp: f.timestamp, arrival_ms: now_ms as f64, samples: mono });
