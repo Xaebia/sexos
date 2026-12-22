@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Round-trips 20 real docx/xlsx/pptx files (tools/docroundtrip/corpus.txt, Apache POI test
 # data at a pinned commit) through the engines Assuit, Spreadeagle and Burlesque use, and
-# fails when any file keeps less than MIN_KEPT percent of its facts (default 50: Burlesque
-# has no chart element yet, so bar-chart.pptx keeps 60%) or all of them together less than
-# MIN_TOTAL percent (default 99).
+# fails when any file keeps less than MIN_KEPT percent of its facts (default 95; all 20
+# keep 100% since Burlesque has charts) or all of them together less than MIN_TOTAL
+# percent (default 99). Chart facts include every series name, category and number.
 #   scripts/docroundtrip.sh [OUT_DIR]      report in OUT_DIR/report.md (default docroundtrip-out)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -25,4 +25,4 @@ while read -r sum path; do
     mv "$f.part" "$f"
   fi
 done < "$LIST"
-cargo run --locked --release -q -p docroundtrip -- --out "$OUT" --min-kept "${MIN_KEPT:-50}" --min-total "${MIN_TOTAL:-99}" "$CACHE/$REV"
+cargo run --locked --release -q -p docroundtrip -- --out "$OUT" --min-kept "${MIN_KEPT:-95}" --min-total "${MIN_TOTAL:-99}" "$CACHE/$REV"

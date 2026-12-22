@@ -249,6 +249,7 @@ fn describe_element_target(slide: &Slide, element_index: usize, paragraph_index:
         Some(SlideElement::Image(_)) => format!("Image {}", element_index),
         Some(SlideElement::Table(_)) => format!("Table {}", element_index),
         Some(SlideElement::Code(_)) => format!("Code {}", element_index),
+        Some(SlideElement::Chart(_)) => format!("Chart {}", element_index),
         None => format!("Missing {}", element_index),
     };
     if let Some(p) = paragraph_index {
