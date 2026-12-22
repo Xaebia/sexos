@@ -462,7 +462,7 @@ pub extern "C" fn _start() -> ! {
                 let _ = sex_pdx::pdx_reply(m.caller_pd, if ok { 0 } else { 1 });
                 continue;
             }
-            if m.caller_pd != files || region == 0 {
+            if !crate::usb::eject_guard::eject_caller_allowed(m.caller_pd, files, region) {
                 serial_println!("[sexusb.disks.refused] caller={} op={:#x}", m.caller_pd, m.type_id);
                 let _ = sex_pdx::pdx_reply(m.caller_pd, sex_pdx::usb_disk::INVALID);
                 continue;

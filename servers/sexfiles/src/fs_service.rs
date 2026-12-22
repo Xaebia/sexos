@@ -1620,9 +1620,20 @@ fn picker(program: Option<usize>, r: w::Request, path: &[u8], data: &mut [u8]) -
             let row = r.offset as usize;
             let Some(pick) = picks.get_mut(row).and_then(|p| p.as_mut()).filter(|p| p.ticket as u64 == r.length && p.answer == Answer::Waiting) else { return (w::NOT_FOUND, 0) };
             if path.is_empty() { pick.answer = Answer::Cancelled; sex_pdx::serial_record!("[files.pick.cancelled] row={}", row); return (w::OK, 0); }
-            // The chosen path: absolute, plain, and one the answering run itself holds.
+            // The chosen path: absolute, non-root, plain, and one the answering run itself holds.
             let abs = if path.first() == Some(&b'@') { &path[1..] } else { path };
-            if abs.first() != Some(&b'/') || abs.split(|c| *c == b'/').any(|p| p == b".." || p == b".") || abs.contains(&b' ') || abs.contains(&0) { return (w::NAME, 0); }
+            if abs.len() <= 1 || abs.first() != Some(&b'/') || abs.split(|c| *c == b'/').any(|p| p == b".." || p == b".") || abs.contains(&b' ') || abs.contains(&0) || abs.contains(&b'@') { return (w::NAME, 0); }
+            // Enforce mode (OpenFile = existing file, PickFolder = existing dir, SaveFile = non-dir).
+            if let State::Ready(fs) = unsafe { &mut *core::ptr::addr_of_mut!(STATE) } {
+                match (pick.mode, fs.open(abs)) {
+                    (w::PICK_OPEN, Ok(st)) if st.kind == Kind::Dir => return (w::IS_DIR, 0),
+                    (w::PICK_OPEN, Err(_)) => return (w::NOT_FOUND, 0),
+                    (w::PICK_FOLDER, Ok(st)) if st.kind != Kind::Dir => return (w::NOT_DIR, 0),
+                    (w::PICK_FOLDER, Err(_)) => return (w::NOT_FOUND, 0),
+                    (w::PICK_SAVE, Ok(st)) if st.kind == Kind::Dir => return (w::IS_DIR, 0),
+                    _ => {}
+                }
+            }
             if let Some(k) = program {
                 let b = bindings[k].unwrap();
                 let mut out = [0u8; w::PATH_BYTES];
@@ -1683,6 +1694,82 @@ pub fn give(ticket: u64, rows: u64, hash: u64) {
     if !grant_picked(b, &path[..n]) { return refuse("full"); }
     remember_binding(t, b);
     sex_pdx::serial_record!("[files.dnd.given] from={} to={} path={}", source, target, core::str::from_utf8(&path[..n]).unwrap_or("?"));
+}
+
+static mut PORTAL_GRANT_ASM: sex_pdx::file_chooser::MultiPathAssembler =
+    sex_pdx::file_chooser::MultiPathAssembler::EMPTY;
+
+/// Buffers a `OP_FILE_CHOOSER_DATA` chunk forwarded by Shell (`caller == 3`).
+pub fn portal_data_chunk(args: [u64; 3]) {
+    unsafe {
+        let _ = (*core::ptr::addr_of_mut!(PORTAL_GRANT_ASM)).push(args);
+    }
+}
+
+/// Registers a Shell-minted `@/canonical/path` Collar portal grant on `target_pd`'s
+/// Files binding so subsequent `fs` reads/writes succeed ONLY for that chosen path.
+pub fn grant_portal_path(target_pd: u32, meta: u64, seq: u64) -> u64 {
+    use sex_pdx::file_chooser::{ChooserMode, MAX_REPLY_GRANTS};
+    let mode_u8 = (meta & 0xFF) as u8;
+    let grant_idx = ((meta >> 8) & 0xFF) as usize;
+    let seq_u32 = seq as u32;
+    let Some(mode) = ChooserMode::from_u8(mode_u8) else {
+        return w::INVALID as u64;
+    };
+    if grant_idx >= MAX_REPLY_GRANTS || seq_u32 == 0 {
+        return w::INVALID as u64;
+    }
+    let asm = unsafe { &*core::ptr::addr_of!(PORTAL_GRANT_ASM) };
+    let Some(token) = asm.slot_bytes(seq_u32, grant_idx) else {
+        return w::NOT_FOUND as u64;
+    };
+    let Some(abs) = token.strip_prefix(b"@") else {
+        return w::NAME as u64;
+    };
+    if abs.len() <= 1
+        || abs.first() != Some(&b'/')
+        || abs.split(|c| *c == b'/').any(|p| p.is_empty() || p == b".." || p == b".")
+        || abs.contains(&b' ')
+        || abs.contains(&0)
+        || abs.contains(&b'@')
+    {
+        return w::NAME as u64;
+    }
+    if let State::Ready(fs) = unsafe { &mut *core::ptr::addr_of_mut!(STATE) } {
+        match (mode, fs.open(abs)) {
+            (ChooserMode::OpenFile | ChooserMode::OpenMultiple, Ok(st)) if st.kind == Kind::Dir => {
+                return w::IS_DIR as u64;
+            }
+            (ChooserMode::OpenFile | ChooserMode::OpenMultiple, Err(_)) => {
+                return w::NOT_FOUND as u64;
+            }
+            (ChooserMode::PickFolder, Ok(st)) if st.kind != Kind::Dir => {
+                return w::NOT_DIR as u64;
+            }
+            (ChooserMode::PickFolder, Err(_)) => return w::NOT_FOUND as u64,
+            (ChooserMode::SaveFile, Ok(st)) if st.kind == Kind::Dir => return w::IS_DIR as u64,
+            _ => {}
+        }
+    }
+    let Some(row) = program_index(target_pd) else {
+        return w::NOT_FOUND as u64;
+    };
+    let bindings = unsafe { &mut *core::ptr::addr_of_mut!(BINDINGS) };
+    let Some(target) = bindings[row].as_mut() else {
+        return w::NOT_FOUND as u64;
+    };
+    if !grant_picked(target, abs) {
+        return w::NO_SPACE as u64;
+    }
+    remember_binding(row, target);
+    sex_pdx::serial_record!(
+        "[files.portal.granted] row={} target={} mode={:?} path={}",
+        row,
+        target_pd,
+        mode,
+        core::str::from_utf8(abs).unwrap_or("?")
+    );
+    w::OK as u64
 }
 /// The row is running, and running the very run Shell bound: the kernel names its task.
 /// The run holds `+packages`: Spindle put it in the run's arguments for `run +pkg`, and

@@ -3314,6 +3314,7 @@ version = "0.1.0"
 dependencies = [
  "loom-core",
  "loom-remote",
+ "miniz_oxide 0.9.1",
  "sex-app",
  "sex-archive",
  "sex-config",
@@ -3321,12 +3322,14 @@ dependencies = [
  "sex-font",
  "sex-icons",
  "sex-image",
+ "sex-office",
  "sex-pdx",
  "sex-print",
  "sex-ssh",
  "sex-theme",
  "sex-volumes",
  "sha2 0.10.9",
+ "voyeur",
 ]
 
 [[package]]
@@ -11002,6 +11005,7 @@ version = "0.1.0"
 name = "sex-office"
 version = "0.1.0"
 dependencies = [
+ "sex-archive",
  "sex-font",
  "sex-icons",
  "sex-pdx",
@@ -11525,7 +11529,9 @@ dependencies = [
 name = "sexfs"
 version = "0.1.0"
 dependencies = [
+ "loom-core",
  "sex-pkg",
+ "voyeur",
 ]
 
 [[package]]

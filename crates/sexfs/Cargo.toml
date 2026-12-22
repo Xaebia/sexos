@@ -11,6 +11,8 @@ path = "src/lib.rs"
 repair = []
 
 [dev-dependencies]
+loom-core = { path = "../loom-core" }
+voyeur = { path = "../voyeur" }
 # Host tests compare the vendored hasher with the content-addressed store's
 # implementation.  The library itself has no Cargo dependencies, so the
 # direct-rustc sexfs host gates can compile it as a module.

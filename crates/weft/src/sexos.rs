@@ -212,6 +212,53 @@ impl App {
             if !sex_app::a11y::send_update(&bytes) { sex_pdx::serial_record!("[weft.a11y.send.failed] bytes={}", bytes.len()); }
         }
     }
+
+    /// Opens Loom's Open File dialog and validates the returned `@/canonical/path` grant.
+    pub fn open_file(&mut self) -> Option<Vec<u8>> {
+        sex_app::doc::open_target(&mut self.window).ok()
+    }
+
+    /// Opens Loom's Multi-Open FileChooser portal dialog and returns all validated `@/` grants.
+    pub fn open_multiple(&mut self) -> Vec<Vec<u8>> {
+        let Some(seq) = sex_app::files::start_chooser(
+            &self.window,
+            sex_pdx::file_chooser::ChooserMode::OpenMultiple,
+            b"",
+        ) else {
+            return self.open_file().into_iter().collect();
+        };
+        loop {
+            if let Some((rseq, _mode, status, tokens)) = sex_app::files::take_chooser_reply() {
+                if rseq == seq {
+                    if status == sex_pdx::file_chooser::ChooserStatus::Granted {
+                        return tokens.into_iter().map(|t| t.as_bytes().to_vec()).collect();
+                    }
+                    return Vec::new();
+                }
+            }
+            let ev = self.window.next();
+            if matches!(ev, sex_app::Event::Close) {
+                sex_app::files::cancel_chooser(&self.window, seq);
+                return Vec::new();
+            }
+            if matches!(ev, sex_app::Event::Key(k) if k.code == 0x01 && !k.control && !k.alt) {
+                sex_app::files::cancel_chooser(&self.window, seq);
+                return Vec::new();
+            }
+        }
+    }
+
+    /// Opens Loom's Save File dialog with `suggested_name` and validates the returned `@/` grant.
+    pub fn save_file(&mut self, suggested_name: &[u8]) -> Option<Vec<u8>> {
+        sex_app::doc::save_as_target(&mut self.window, suggested_name).ok()
+    }
+
+    /// Opens Loom's Folder Picker dialog and validates the returned `@/` directory grant.
+    pub fn pick_folder(&mut self) -> Option<Vec<u8>> {
+        let mut out = [0u8; sex_pdx::fs::PATH_BYTES];
+        let picked = sex_app::files::pick(&mut self.window, sex_app::files::Pick::Folder, b"", &mut out).ok()?;
+        sex_app::doc::validate_picked_grant(picked, true, true).ok()
+    }
 }
 
 /// How often a window looks whether Settings' theme changed (ms).

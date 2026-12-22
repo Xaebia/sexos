@@ -919,7 +919,7 @@ impl SidebarView {
             "storage" => return SidebarView::Install,
             "updates" => return SidebarView::Updates,
             "setup" => return SidebarView::About,
-            "privacy" => return SidebarView::Privacy,
+            "privacy" | "files" => return SidebarView::Privacy,
             _ => {}
         }
         KEYS.iter().find(|k| k.section() == sec).and_then(|k| panes::pane_of(k.id)).unwrap_or(SidebarView::SystemPage(idx))
@@ -2399,6 +2399,17 @@ fn render_privacy(
     draw_segmented(buf, w, h, g, gui, pal, x + 150, y + 34, cw - 164, &[b"Ask", b"Deny", b"Allow"], net_v, |i| UiAction::SetSettingValue(id::FIRST_RUN_NETWORK, i as i32));
     draw_sans(buf, w, h, g, x + 14, y + 80, 130, b"Microphone", pal.text);
     draw_segmented(buf, w, h, g, gui, pal, x + 150, y + 74, cw - 164, &[b"Ask", b"Deny", b"Allow"], mic_v, |i| UiAction::SetSettingValue(id::FIRST_RUN_MICROPHONE, i as i32));
+    y += 130;
+
+    // Content Search Indexing & Trash Auto-Empty (files.content_index / files.trash_auto_empty_days).
+    draw_noir_card(buf, w, h, x, y, cw, 118, 10, pal);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 28, 13, b"Search Index & Trash", pal.text);
+    let idx_v = if m.values.flag(id::CONTENT_INDEX) { 1usize } else { 0usize };
+    let trash_v = if m.values.value(id::TRASH_AUTO_EMPTY_DAYS) > 0 { 1usize } else { 0usize };
+    draw_sans(buf, w, h, g, x + 14, y + 40, 170, b"Home content indexing", pal.text);
+    draw_segmented(buf, w, h, g, gui, pal, x + 190, y + 34, cw - 204, &[b"Off", b"On"], idx_v, |i| UiAction::SetSettingValue(id::CONTENT_INDEX, i as i32));
+    draw_sans(buf, w, h, g, x + 14, y + 80, 170, b"Auto-empty Trash", pal.text);
+    draw_segmented(buf, w, h, g, gui, pal, x + 190, y + 74, cw - 204, &[b"Off (Never)", b"30 Days"], trash_v, |i| UiAction::SetSettingValue(id::TRASH_AUTO_EMPTY_DAYS, if i == 0 { 0 } else { 30 }));
     y += 130;
 
     // Per-App Permissions List (`grants::Row`).

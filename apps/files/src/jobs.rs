@@ -42,7 +42,9 @@ pub enum Kind { Copy, Move, Delete, Sum }
 enum Step {
     MakeDir(Vec<u8>),
     /// Copies `from` into `part`, then renames `part` to `to`.
-    CopyFile { from: Vec<u8>, part: Vec<u8>, to: Vec<u8>, size: u64, offset: u64, started: bool },
+    CopyFile { from: Vec<u8>, part: Vec<u8>, to: Vec<u8>, size: u64, offset: u64, started: bool, hash: Option<Sha256> },
+    /// Verifies committed destination size + SHA-256 readback before any move deletes source.
+    VerifyFile { path: Vec<u8>, expected_size: u64, expected_sha256: [u8; 32], offset: u64, hash: Sha256 },
     Remove(Vec<u8>),
     Sum { path: Vec<u8>, size: u64, offset: u64 },
 }
@@ -117,8 +119,9 @@ impl Job {
             let dest = { let mut d = to.to_vec(); d.extend_from_slice(&path[from.len()..]); d };
             if dir { self.steps.push_back(Step::MakeDir(dest)); }
             else {
+                let verify_hash = (self.kind == Kind::Move).then(Sha256::new);
                 self.total += size;
-                self.steps.push_back(Step::CopyFile { from: path, part: part_name(&dest), to: dest, size, offset: 0, started: false });
+                self.steps.push_back(Step::CopyFile { from: path, part: part_name(&dest), to: dest, size, offset: 0, started: false, hash: verify_hash });
             }
         }
         self.transfer.bytes_total = self.total;
@@ -200,11 +203,41 @@ impl Job {
                 self.items_done = self.items_done.saturating_add(1);
                 self.steps.pop_front();
             }
-            Step::CopyFile { from, part, to, size, offset, started } => {
+            Step::CopyFile { from, part, to, size, offset, started, hash } => {
                 if !*started {
-                    // A leftover from an earlier stopped run goes first.
-                    let _ = files::remove(window, &at(part));
-                    files::create(window, &at(part))?;
+                    // Resume from an existing `.part` ONLY when its prefix bytes match `from`;
+                    // otherwise remove and start cleanly from offset 0.
+                    let mut resumed = 0u64;
+                    if let Ok(pst) = files::stat(window, &at(part)) {
+                        if !pst.dir && pst.size > 0 && pst.size <= *size {
+                            if self.buf.len() != PIECE { self.buf = vec![0u8; PIECE]; }
+                            let mut src_check = vec![0u8; PIECE];
+                            let mut pos = 0u64;
+                            let mut ok = true;
+                            let mut h = hash.as_ref().map(|_| Sha256::new());
+                            while pos < pst.size {
+                                let want = ((pst.size - pos) as usize).min(PIECE);
+                                let sn = files::read_at(window, &at(from), pos, &mut src_check[..want]).unwrap_or(0);
+                                let pn = files::read_at(window, &at(part), pos, &mut self.buf[..want]).unwrap_or(0);
+                                if sn == 0 || sn != pn || src_check[..sn] != self.buf[..pn] {
+                                    ok = false;
+                                    break;
+                                }
+                                if let Some(h) = h.as_mut() { h.update(&src_check[..sn]); }
+                                pos += sn as u64;
+                            }
+                            if ok && pos == pst.size {
+                                *hash = h;
+                                resumed = pst.size;
+                            }
+                        }
+                    }
+                    if resumed == 0 {
+                        let _ = files::remove(window, &at(part));
+                        files::create(window, &at(part))?;
+                    }
+                    *offset = resumed;
+                    self.done += resumed;
                     *started = true;
                     self.open_part = Some(part.clone());
                 }
@@ -213,6 +246,7 @@ impl Job {
                     let want = ((*size - *offset) as usize).min(PIECE);
                     let n = files::read_at(window, &at(from), *offset, &mut self.buf[align..align + want])?;
                     if n == 0 { return Err(sex_pdx::fs::IO); }
+                    if let Some(h) = hash.as_mut() { h.update(&self.buf[align..align + n]); }
                     let wrote = files::write_at(window, &at(part), *offset, &self.buf[align..align + n])?;
                     if wrote < n { return Err(sex_pdx::fs::NO_SPACE); }
                     *offset += n as u64;
@@ -220,12 +254,50 @@ impl Job {
                 }
                 if *offset >= *size {
                     files::rename(window, &at(part), &at(to))?;
-                    self.made.push(core::mem::take(to));
+                    let final_to = core::mem::take(to);
+                    self.made.push(final_to.clone());
                     self.open_part = None;
                     self.items_done = self.items_done.saturating_add(1);
+                    let verify_step = if self.kind == Kind::Move {
+                        hash.take().map(|h| {
+                            let expected_sha256: [u8; 32] = h.finalize().into();
+                            Step::VerifyFile { path: final_to, expected_size: *size, expected_sha256, offset: 0, hash: Sha256::new() }
+                        })
+                    } else {
+                        None
+                    };
                     self.steps.pop_front();
-                    // The copy is whole: what is left of a move only removes the source.
-                    if self.kind == Kind::Move && !self.steps.iter().any(|s| matches!(s, Step::CopyFile { .. } | Step::MakeDir(_))) {
+                    if let Some(vs) = verify_step {
+                        self.steps.push_front(vs);
+                    } else if self.kind == Kind::Move && !self.steps.iter().any(|s| matches!(s, Step::CopyFile { .. } | Step::VerifyFile { .. } | Step::MakeDir(_))) {
+                        let _ = files::sync(window);
+                        self.committed = true;
+                    }
+                }
+            }
+            Step::VerifyFile { path, expected_size, expected_sha256, offset, hash } => {
+                if *offset == 0 {
+                    let st = files::stat(window, &at(path))?;
+                    if st.dir || st.size != *expected_size {
+                        return Err(sex_pdx::fs::IO);
+                    }
+                }
+                if *offset < *expected_size {
+                    if self.buf.len() != PIECE { self.buf = vec![0u8; PIECE]; }
+                    let want = ((*expected_size - *offset) as usize).min(PIECE);
+                    let n = files::read_at(window, &at(path), *offset, &mut self.buf[..want])?;
+                    if n == 0 { return Err(sex_pdx::fs::IO); }
+                    hash.update(&self.buf[..n]);
+                    *offset += n as u64;
+                }
+                if *offset >= *expected_size {
+                    let got: [u8; 32] = hash.clone().finalize().into();
+                    if &got != expected_sha256 {
+                        return Err(sex_pdx::fs::IO);
+                    }
+                    self.steps.pop_front();
+                    // Every moved file is now verified (size + SHA-256) before removing any source.
+                    if self.kind == Kind::Move && !self.steps.iter().any(|s| matches!(s, Step::CopyFile { .. } | Step::VerifyFile { .. } | Step::MakeDir(_))) {
                         let _ = files::sync(window);
                         self.committed = true;
                     }

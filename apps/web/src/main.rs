@@ -489,6 +489,8 @@ struct Browser {
     focus: Option<usize>,
     editing: Option<String>,
     status: Option<&'static str>,
+    portal_pending: Option<(u32, sex_pdx::file_chooser::ChooserMode)>,
+    page_source: String,
     buf: Vec<u8>,
     /// The shown tab's cookies, shared with page scripts (`document.cookie`).
     jar: alloc::rc::Rc<core::cell::RefCell<sex_fetch::Jar>>,
@@ -2118,7 +2120,8 @@ impl Browser {
             (String::from(page), String::from(if url.is_empty() { "about:welcome" } else { url }))
         } else if let Some(file) = url.strip_prefix('@') {
             self.buf.resize(SOURCE_MAX, 0);
-            match files::read(&mut self.window, file.as_bytes(), &mut self.buf) {
+            let target = if file.starts_with('/') { url.as_bytes() } else { file.as_bytes() };
+            match files::read(&mut self.window, target, &mut self.buf) {
                 Ok(n) => (text_of(&self.buf[..n]), String::from(url)),
                 Err(e) => (message_page("Can't open that file", core::str::from_utf8(files::message(e)).unwrap_or(""), url), String::from(url)),
             }
@@ -2214,6 +2217,9 @@ impl Browser {
                         watch.id, watch.is_live as u8, html.len());
                 }
             }
+        }
+        if self.in_frame.is_none() {
+            self.page_source = html.clone();
         }
         let dom = if let Some(streamed) = self.streamed_dom.take().filter(|_| !native_watch) {
             streamed
@@ -4726,9 +4732,64 @@ impl Browser {
 const SEARCH_LOOK_MS: u64 = 250;
 
 impl Browser {
+    fn begin_portal_open(&mut self) {
+        if self.portal_pending.is_some() { return; }
+        if let Some(seq) = files::start_chooser(
+            &self.window,
+            sex_pdx::file_chooser::ChooserMode::OpenFile,
+            b"page.html",
+        ) {
+            self.portal_pending = Some((seq, sex_pdx::file_chooser::ChooserMode::OpenFile));
+            web_record!("[web.portal.open] seq={}", seq);
+        }
+    }
+
+    fn begin_portal_save(&mut self) {
+        if self.portal_pending.is_some() { return; }
+        if let Some(seq) = files::start_chooser(
+            &self.window,
+            sex_pdx::file_chooser::ChooserMode::SaveFile,
+            b"page.html",
+        ) {
+            self.portal_pending = Some((seq, sex_pdx::file_chooser::ChooserMode::SaveFile));
+            web_record!("[web.portal.save] seq={}", seq);
+        }
+    }
+
+    fn poll_portal(&mut self) {
+        let Some((seq, mode, status, grants)) = files::take_chooser_reply() else { return; };
+        let Some((expected_seq, expected_mode)) = self.portal_pending else { return; };
+        if seq != expected_seq || mode != expected_mode { return; }
+        self.portal_pending = None;
+        if status != sex_pdx::file_chooser::ChooserStatus::Granted {
+            self.status = Some("File dialog cancelled.");
+            self.draw();
+            return;
+        }
+        let Some(grant) = grants.first() else { return; };
+        let Ok(path_str) = core::str::from_utf8(grant.as_bytes()) else { return; };
+        if mode == sex_pdx::file_chooser::ChooserMode::SaveFile {
+            let body = self.page_source.as_bytes().to_vec();
+            match files::write(&mut self.window, grant.as_bytes(), &body) {
+                Ok(_) => {
+                    self.status = Some("Saved page via Loom portal.");
+                    web_record!("[web.portal.saved] path={} bytes={}", path_str, body.len());
+                }
+                Err(_) => {
+                    self.status = Some("Failed saving page via portal.");
+                }
+            }
+            self.draw();
+        } else {
+            web_record!("[web.portal.opened] path={}", path_str);
+            self.open(path_str, true);
+        }
+    }
+
     /// Voyeur's questions, answered from history and bookmarks; a chosen one opens
     /// here (the Shell has focused this window). Copy is the Shell's.
     fn voyeur(&mut self) {
+        self.poll_portal();
         use sex_app::search as vs;
         while let Some((ticket, query)) = vs::asked() {
             let records: Vec<vs::Record> = self.profile.lookup(&query, vs::RESULTS_MAX).into_iter().filter_map(|(bookmark, url, title)| {
@@ -4791,7 +4852,7 @@ pub extern "C" fn _start() -> ! {
     let page = sex_html::render("", view.0, view.1, &fonts as &dyn Host);
     let doc = Doc::Plain(Document::new(sex_html::dom::Dom::new(), "", view, clock));
     let mut b = Browser { fullscreen_video: None, fullscreen_pending: None, fullscreen_gesture: false, fullscreen_active: false,
-        fullscreen_clicks: Default::default(), fullscreen_f_down: false, #[cfg(feature = "baseline-jit")] jit_enabled: !given.split_ascii_whitespace().any(|a| a == "--no-jit"), code_cache: alloc::rc::Rc::new(core::cell::RefCell::new(sex_js::CodeCache::new(CODE_CACHE_BYTES))), window, surface, reported_size: (width, height), fonts, page, doc, sheets: Vec::new(), timer: None, timeline: Default::default(), animating: false, canvases: sex_web::canvas::PageCanvases::new(), media: Vec::new(), media_asked: false, watch_runtime: None, media_loads: Vec::new(), fetch_waiting: Vec::new(), fetch_going: Vec::new(), pictures: Default::default(), url: String::new(), history: Vec::new(), scroll: 0, focus: None, editing: None, status: None, buf: Vec::new(), full_redraw: true, jar: Default::default(), storage: Default::default(), jarbox: Default::default(), press_link: None, script_scroll: 0, hover_css: false, post: None, import_map: Vec::new(), view, parent: None, frames: Vec::new(), in_frame: None, frame_dirty: false, referrer_next: None, reader_pending: None, nav_from: None, frames_check: false,
+        fullscreen_clicks: Default::default(), fullscreen_f_down: false, #[cfg(feature = "baseline-jit")] jit_enabled: !given.split_ascii_whitespace().any(|a| a == "--no-jit"), code_cache: alloc::rc::Rc::new(core::cell::RefCell::new(sex_js::CodeCache::new(CODE_CACHE_BYTES))), window, surface, reported_size: (width, height), fonts, page, doc, sheets: Vec::new(), timer: None, timeline: Default::default(), animating: false, canvases: sex_web::canvas::PageCanvases::new(), media: Vec::new(), media_asked: false, watch_runtime: None, media_loads: Vec::new(), fetch_waiting: Vec::new(), fetch_going: Vec::new(), pictures: Default::default(), url: String::new(), history: Vec::new(), scroll: 0, focus: None, editing: None, status: None, portal_pending: None, page_source: String::new(), buf: Vec::new(), full_redraw: true, jar: Default::default(), storage: Default::default(), jarbox: Default::default(), press_link: None, script_scroll: 0, hover_css: false, post: None, import_map: Vec::new(), view, parent: None, frames: Vec::new(), in_frame: None, frame_dirty: false, referrer_next: None, reader_pending: None, nav_from: None, frames_check: false,
         tabs: Vec::new(), active: 0, forward: Vec::new(), profile: Default::default(), code_store: Default::default(), http_cache: Default::default(), prefetched: Vec::new(), prefetch_going: Vec::new(), suggestions: Vec::new(), chosen: None,
         find: None, find_at: 0, marks: Vec::new(), finding: false, laid_zoom: 100, layout_pacing: Default::default(), stop: false, stop_looked: 0, backlog: Vec::new(), in_tick: false, sockets: Vec::new(), downloads: Vec::new(), download_resumes: Vec::new(), download_failures: Vec::new(), download_events: Vec::new(), download_status: None, web_fonts: Vec::new(),
         shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), media_tally: 0, rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new(), autofill: autofill::AutofillManager::new(),

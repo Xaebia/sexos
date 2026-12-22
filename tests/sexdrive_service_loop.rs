@@ -23,8 +23,21 @@ fn pdx_reply(caller:u32,value:u64){EFFECTS.lock().unwrap().replies.push((caller,
 // Reply-and-receive (syscall 103) double: the reply lands, nothing waits, so the next turn listens.
 type PdxMessage=Message;
 mod ipc_recv{pub(crate) fn pdx_reply_recv(caller:u32,value:u64)->Result<Option<super::Message>,()>{super::pdx_reply(caller,value);Ok(None)}}
+pub struct MemoryRegionInfo{pub peer_pd:Option<u32>}
+pub fn memory_region_info(slot:u64)->Result<MemoryRegionInfo,u64>{
+ if slot==SLOT_BLOCK_BUFFER{Ok(MemoryRegionInfo{peer_pd:Some(27)})}else{Err(1)}
+}
+static mut HOST_BLOCK_BUF:[u8;4096]=[0;4096];
 fn block_buffer_view(caller:u32,slot:u64,size:u64,_rights:u8)->Option<RegionView>{
- if caller==27&&slot==17&&size>0&&size<=BLOCK_MAX_RUN{Some(RegionView{virtual_address:0x400000})}else{None}
+ if caller==27&&slot==17&&size>0&&size<=BLOCK_MAX_RUN{Some(RegionView{virtual_address:core::ptr::addr_of_mut!(HOST_BLOCK_BUF) as u64})}else{None}
+}
+mod sdhci{
+ pub use super::sdhci_prod::{sd_block_caller_allowed,SdhciError};
+ pub fn status_word()->u64{super::EFFECTS.lock().unwrap().device.push((super::BLOCK_SD_STATUS,0,0));1}
+ pub fn read(offset:u64,buf:&mut [u8])->Result<(),SdhciError>{super::EFFECTS.lock().unwrap().device.push((super::BLOCK_SD_READ,offset,buf.len() as u64));Ok(())}
+ pub fn write(offset:u64,buf:&mut [u8])->Result<(),SdhciError>{super::EFFECTS.lock().unwrap().device.push((super::BLOCK_SD_WRITE,offset,buf.len() as u64));Ok(())}
+ pub fn sync()->Result<(),SdhciError>{super::EFFECTS.lock().unwrap().device.push((super::BLOCK_SD_SYNC,0,0));Ok(())}
+ pub fn eject()->Result<(),SdhciError>{super::EFFECTS.lock().unwrap().device.push((super::BLOCK_SD_EJECT,0,0));Ok(())}
 }
 fn typed_read_handoff(offset:u64,size:u64,_slot:u64,_view:Option<RegionView>)->u64{
  if !unsafe{NVME_IO_STATE.ready}{return BLOCK_ERR_NO_DEVICE}
@@ -137,4 +150,87 @@ fn msg(op:u64)->Message{Message{type_id:op,caller_pd:27,arg0:400*512,arg1:512,ar
  assert_eq!((mmio[0x14/4]>>14)&3,1);
  drop(e);
  unsafe{NVME_SLEEP_CTX=None;NVME_IO_STATE.sleeping=false;NVME_IO_STATE.ready=true;}
+}
+#[test]fn sd_block_ops_enforce_sexfiles_peer_only_and_dispatch(){
+ let _guard=TEST_LOCK.lock().unwrap();let tx=setup();
+ for op in [BLOCK_SD_STATUS,BLOCK_SD_READ,BLOCK_SD_WRITE,BLOCK_SD_SYNC,BLOCK_SD_EJECT]{
+  tx.send(Message{caller_pd:9,..msg(op)}).unwrap();
+  service_next_request(&mut None);
+ }
+ {
+  let e=EFFECTS.lock().unwrap();
+  assert!(e.device.is_empty());
+  assert_eq!(e.replies,[(9,BLOCK_ERR_NO_DEVICE);5]);
+ }
+ *EFFECTS.lock().unwrap()=Effects::default();
+ for op in [BLOCK_SD_STATUS,BLOCK_SD_READ,BLOCK_SD_WRITE,BLOCK_SD_SYNC,BLOCK_SD_EJECT]{
+  tx.send(msg(op)).unwrap();
+  service_next_request(&mut None);
+ }
+ let e=EFFECTS.lock().unwrap();
+ assert_eq!(e.device,[
+  (BLOCK_SD_STATUS,0,0),
+  (BLOCK_SD_READ,400*512,512),
+  (BLOCK_SD_WRITE,400*512,512),
+  (BLOCK_SD_SYNC,0,0),
+  (BLOCK_SD_EJECT,0,0),
+ ]);
+ assert_eq!(e.replies,[(27,1),(27,BLOCK_OK),(27,BLOCK_OK),(27,BLOCK_OK),(27,BLOCK_OK)]);
+}
+#[test]fn nvme_path_is_byte_identical_across_sd_ops_and_eject(){
+ let _guard=TEST_LOCK.lock().unwrap();
+ unsafe{
+  for(idx,b) in HOST_BLOCK_BUF.iter_mut().enumerate(){*b=(idx as u8).wrapping_mul(17)^0x3C;}
+ }
+ // Baseline NVMe path (capacity, read, write, sync) before any SDHCI ops.
+ let tx=setup();
+ for m in [
+  Message{arg0:0,arg1:0,arg2:0,..msg(BLOCK_CAPACITY)},
+  msg(BLOCK_READ),
+  msg(BLOCK_WRITE),
+  Message{arg0:0,arg1:0,arg2:0,..msg(BLOCK_SYNC)},
+ ]{
+  tx.send(m).unwrap();
+  service_next_request(&mut None);
+ }
+ let baseline_replies;
+ let baseline_device;
+ let baseline_buf=unsafe{HOST_BLOCK_BUF};
+ {
+  let e=EFFECTS.lock().unwrap();
+  baseline_replies=e.replies.clone();
+  baseline_device=e.device.clone();
+ }
+ assert_eq!(baseline_replies,[(27,2048),(27,0),(27,0),(27,0)]);
+ assert_eq!(baseline_device,[(BLOCK_READ,400*512,512),(BLOCK_WRITE,400*512,512),(BLOCK_SYNC,0,0)]);
+
+ // Exercise SDHCI reads/writes/sync/eject and rejected unauthorized callers in between.
+ let tx=setup();
+ for m in [
+  Message{caller_pd:9,..msg(BLOCK_SD_WRITE)},
+  msg(BLOCK_SD_STATUS),
+  msg(BLOCK_SD_READ),
+  msg(BLOCK_SD_WRITE),
+  msg(BLOCK_SD_SYNC),
+  msg(BLOCK_SD_EJECT),
+ ]{
+  tx.send(m).unwrap();
+  service_next_request(&mut None);
+ }
+
+ // Re-run the exact same NVMe sequence and verify byte-identical replies, device ops, and buffer bytes.
+ let tx=setup();
+ for m in [
+  Message{arg0:0,arg1:0,arg2:0,..msg(BLOCK_CAPACITY)},
+  msg(BLOCK_READ),
+  msg(BLOCK_WRITE),
+  Message{arg0:0,arg1:0,arg2:0,..msg(BLOCK_SYNC)},
+ ]{
+  tx.send(m).unwrap();
+  service_next_request(&mut None);
+ }
+ let e=EFFECTS.lock().unwrap();
+ assert_eq!(e.replies,baseline_replies);
+ assert_eq!(e.device,baseline_device);
+ assert_eq!(unsafe{HOST_BLOCK_BUF},baseline_buf);
 }

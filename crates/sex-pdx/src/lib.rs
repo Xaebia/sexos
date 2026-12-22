@@ -953,6 +953,17 @@ pub const BLOCK_SHUTDOWN: u64 = 8;
 /// BLOCK_MAX_RUN), arg2 = device address of a waiting program's memory Files lent to
 /// the driver's devices (dma_lend::lend_client). The data goes there and nowhere else.
 pub const BLOCK_READ_DEVICE: u64 = 9;
+/// Removable PCIe/PCH SDHCI card slot status in `sexdrive`:
+/// bit 0 = card present, bit 1 = write-protected, bit 2 = controller ready, bits 8.. = 512-byte sectors.
+pub const BLOCK_SD_STATUS: u64 = 11;
+/// Read SD card sectors: arg0 = byte offset, arg1 = byte length, arg2 = SLOT_BLOCK_BUFFER.
+pub const BLOCK_SD_READ: u64 = 12;
+/// Write SD card sectors: arg0 = byte offset, arg1 = byte length, arg2 = SLOT_BLOCK_BUFFER.
+pub const BLOCK_SD_WRITE: u64 = 13;
+/// Flush SD card writes to medium.
+pub const BLOCK_SD_SYNC: u64 = 14;
+/// Safe-eject SD card (sync and power down slot voltage cleanly).
+pub const BLOCK_SD_EJECT: u64 = 15;
 
 // Block protocol status codes — returned as pdx_reply value.
 pub const BLOCK_OK:           u64 = 0; // Success

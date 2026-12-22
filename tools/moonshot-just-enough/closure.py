@@ -551,7 +551,7 @@ def nvk_rayquery_workload() -> Workload:
             Evidence("apps/spindle/src/fs_commands.rs", "sex_pdx::pdx_call_checked(sex_pdx::SLOT_STORAGE, w::OP, a[0], a[1], a[2])"),
             Evidence("servers/sexgpu-nv/src/nvk_v3_fixture.rs", "life::lend(caller, ring_page(page) as u64, true)"),
             Evidence("kernel/src/boot_memory.rs", "if kind==crate::device_lease::Kind::NvidiaGpu {"),
-            Evidence("kernel/src/devmgr.rs", "Lease::NvidiaGpu => class_lease(&dev, crate::device_lease::Kind::NvidiaGpu, pd, slot, first)"),
+            Evidence("kernel/src/devmgr.rs", "Lease::NvidiaGpu => class_lease(&dev, Kind::NvidiaGpu, pd, slot, first)"),
             Evidence("limine.cfg", "MODULE_PATH=boot:///servers/sexgpu-nv"),
             Evidence("limine.cfg", "MODULE_PATH=boot:///firmware/NVGSP.PAK"),
             Evidence("docs/handoff/ledger/2026-12-17-mesa-nvk-check-programs-for-x17.md", "nvk_sexos_*_check"),
