@@ -260,6 +260,10 @@ pub struct Tether {
     host_len: usize,
     port: u16,
     address: [u8; 4],
+    /// The DHCP subnet broadcast address. FIND goes here: the Mac's UDP socket
+    /// receives the subnet broadcast, while 255.255.255.255 was never answered
+    /// when the host's address changed (x17 log: `search found=0` every time).
+    broadcast: [u8; 4],
     out: [u8; OUT_MAX],
     out_len: usize,
     /// The boot log head's next offset to send; `usize::MAX` once it all went.
@@ -303,13 +307,16 @@ pub struct Tether {
     disc_ask_at: u64,
     /// The search found the Mac (its address is in `host` already).
     disc_hit: bool,
+    /// `tether find` first asks ADDRESSES so its FIND uses the DHCP subnet
+    /// broadcast, then starts the search.
+    find_after_v4: bool,
     /// Searches that found the Mac since Spindle started (`tether` says it).
     found: u32,
 }
 
 pub static mut TETHER: Tether = Tether {
     phase: Phase::Idle, seq: 0, sent: false, sent_at: 0, call: Call::Plain, next_at: 0, deadline: 0, told_v4: false,
-    host: [0; 128], host_len: 0, port: DEFAULT_PORT, address: [0; 4],
+    host: [0; 128], host_len: 0, port: DEFAULT_PORT, address: [0; 4], broadcast: [255; 4],
     out: [0; OUT_MAX], out_len: 0, log_at: 0, log_total: 0, lines_sent: 0,
     inbound: [0; IN_MAX], in_len: 0, queue: [[0; CMD_MAX]; QUEUE], queue_len: [0; QUEUE],
     queue_head: 0, queue_count: 0, empty_receives: 0, recv_turn: false, bytes_out: 0, commands: 0, listening: false,
@@ -328,6 +335,7 @@ pub static mut TETHER: Tether = Tether {
     disc_until: 0,
     disc_ask_at: 0,
     disc_hit: false,
+    find_after_v4: false,
     found: 0,
 };
 
@@ -349,6 +357,14 @@ pub fn numeric(host: &[u8]) -> Option<[u8; 4]> {
     }
     if parts.next().is_some() { return None; }
     Some(out)
+}
+
+/// Broadcast address for an IPv4 interface `addr/prefix` (None for /31 and /32,
+/// which have no directed broadcast).
+fn subnet_broadcast(addr: [u8; 4], prefix: u8) -> Option<[u8; 4]> {
+    if prefix > 30 { return None; }
+    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix as u32) };
+    Some((u32::from_be_bytes(addr) | !mask).to_be_bytes())
 }
 
 /// An IPv6 address in text (`fd00::1`, full or with one `::`).
@@ -417,7 +433,7 @@ pub fn refused(line: &[u8]) -> bool {
     let mut words = line.split(|b| b.is_ascii_whitespace()).filter(|w| !w.is_empty());
     match words.next() {
         // Files runs the graft when `go` is any of its words (`install` is its old name).
-        Some(b"graft") | Some(b"install") => words.any(|w| w == b"go"),
+        Some(b"graft") | Some(b"install") | Some(b"repair") => words.any(|w| w == b"go"),
         Some(b"format") | Some(b"mkfs") => true,
         _ => false,
     }
@@ -581,7 +597,8 @@ impl Tether {
             self.port = DEFAULT_PORT;
             self.connect_attempt = 2;
             self.reset(sb);
-            self.start_search(sex_pdx::get_ticks());
+            self.find_after_v4 = true;
+            self.phase = Phase::V4Wait;
             sb.push(b"tether: asking this network where tether_host.py runs...");
             return;
         }
@@ -997,7 +1014,7 @@ impl Tether {
             Phase::DiscBind => self.net_call_on(DISC_FLOW, w::UDP_BIND, 0, Call::Plain, now),
             Phase::DiscAsk => {
                 let Some(region) = net() else { self.phase = Phase::Idle; sb.push(b"tether: no network here."); return true };
-                w::put_address(region, w::FAMILY_V4, &[255, 255, 255, 255]);
+                w::put_address(region, w::FAMILY_V4, &self.broadcast);
                 region[17..19].copy_from_slice(&disc::DISCOVERY_PORT.to_be_bytes());
                 let n = disc::write_find(disc::SVC_SPINDLE, &mut region[w::ENDPOINT_BYTES..w::ENDPOINT_BYTES + disc::LINE_MAX]);
                 self.net_call_on(DISC_FLOW, w::UDP_SEND, n as u64, Call::Plain, now);
@@ -1135,8 +1152,21 @@ impl Tether {
             Phase::V4Wait => {
                 let Some(region) = net() else { self.phase = Phase::Idle; return true };
                 let n = (value as usize).min(w::REGION_BYTES / (w::ADDRESS_BYTES + 1));
-                let v4 = (0..n).any(|k| region[k * (w::ADDRESS_BYTES + 1)] == w::FAMILY_V4);
-                if v4 { self.phase = Phase::Connect; }
+                let v4 = (0..n).find(|k| region[k * (w::ADDRESS_BYTES + 1)] == w::FAMILY_V4);
+                if let Some(k) = v4 {
+                    let at = k * (w::ADDRESS_BYTES + 1);
+                    let mut addr = [0u8; 4];
+                    addr.copy_from_slice(&region[at + 1..at + 5]);
+                    if let Some(b) = subnet_broadcast(addr, region[at + w::ADDRESS_BYTES]) {
+                        self.broadcast = b;
+                    }
+                    if self.find_after_v4 {
+                        self.find_after_v4 = false;
+                        self.start_search(now);
+                    } else {
+                        self.phase = Phase::Connect;
+                    }
+                }
                 else {
                     if !self.told_v4 { self.told_v4 = true; sb.push(b"tether: waiting for an IPv4 address from the router (DHCP)."); }
                     self.next_at = now + 500;

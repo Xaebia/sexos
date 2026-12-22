@@ -152,16 +152,81 @@ fn bumping_a_generation_revokes_every_copy_at_once() {
 fn destroyed_objects_are_reused_at_a_new_generation() {
     let objs = objects();
     let a = objs.create(5).unwrap();
-    assert!(objs.destroy(a.object));
-    assert!(!objs.destroy(a.object));
+    assert!(objs.destroy(a.object, 5));
+    assert!(!objs.destroy(a.object, 5));
     assert!(!objs.live(&a));
     assert_eq!(objs.owner(a.object), None);
     let b = objs.create(6).unwrap();
     assert_eq!(b.object, a.object, "first free object is reused");
     assert_ne!(b.generation, a.generation, "a reused object never revives old copies");
     assert!(objs.live(&b) && !objs.live(&a));
-    assert!(objs.revoke(4095).is_none() && !objs.destroy(4095), "unowned objects cannot be touched");
+    assert!(objs.revoke(4095).is_none() && !objs.destroy(4095, 5), "unowned objects cannot be touched");
     assert!(!objs.live(&ObjectCap { object: 1 << 20, generation: 1, rights: 0, badge: 0 }));
+}
+
+#[test]
+fn destroy_for_a_stale_owner_cannot_free_a_reused_object() {
+    let objs = objects();
+    let a = objs.create(7).unwrap();
+    assert!(!objs.destroy(a.object, 8), "a different owner cannot destroy it");
+    assert!(objs.live(&a));
+    assert!(objs.destroy(a.object, 7));
+    let b = objs.create(8).unwrap();
+    assert_eq!(b.object, a.object);
+    // A teardown scan that read owner 7 before the object was reused must not
+    // destroy the object now owned by 8.
+    assert!(!objs.destroy(b.object, 7));
+    assert!(objs.live(&b));
+}
+
+#[test]
+fn a_claim_that_loses_its_object_to_teardown_is_not_revived_by_reuse() {
+    let objs = objects();
+    let mut reused = None;
+    let root = objs.create_with_after_claim(1, |objs| {
+        // The creator has claimed object 0 but has not returned its
+        // capability yet. The domain dies, the object is destroyed, and a
+        // second domain immediately reuses it before the creator returns.
+        assert_eq!(objs.end_incarnation(1), 1);
+        reused = Some(objs.create(2).unwrap());
+    }).unwrap();
+    let reused = reused.unwrap();
+    assert_eq!(reused.object, root.object, "the freed object is reused at once");
+    assert_ne!(reused.generation, root.generation, "reuse bumps the generation");
+    assert!(objs.live(&reused));
+    assert_eq!(objs.owner(reused.object), Some(2));
+    assert!(!objs.live(&root), "the old creator's capability must not match the reused object");
+    assert_eq!(objs.end_incarnation(2), 1);
+}
+
+#[test]
+fn concurrent_create_and_teardown_never_revive_a_capability_for_another_owner() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let objs: &'static Generations = Box::leak(Box::new(Generations::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::new();
+    for &pd in &[1u32, 2] {
+        let stop = stop.clone();
+        workers.push(std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let Some(cap) = objs.create(pd) else { continue };
+                if objs.live(&cap) && objs.owner(cap.object) != Some(pd) && objs.live(&cap) {
+                    panic!("capability created for pd {pd} is live on another owner's object");
+                }
+                objs.destroy(cap.object, pd);
+            }
+        }));
+    }
+    for &pd in &[1u32, 2] {
+        let stop = stop.clone();
+        workers.push(std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) { objs.end_incarnation(pd); }
+        }));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    stop.store(true, Ordering::Relaxed);
+    for worker in workers { worker.join().unwrap(); }
 }
 
 #[test]
@@ -281,7 +346,7 @@ fn register_indexes_are_masked_after_their_bounds_check() {
     // load leaves the array. Out-of-range values still answer "absent".
     let source = include_str!("../kernel/src/capability_table.rs");
     assert!(source.contains("Some(&self.slots[spec_clamp((id as usize).wrapping_sub(1), SLOT_COUNT)])"));
-    for raw in ["self.slots[id", "object_owner[object as usize]", "object_generation[object as usize]", ".get(pd as usize)", ".get(object as usize)"] {
+    for raw in ["self.slots[id", "self.object[object as usize]", ".get(pd as usize)", ".get(object as usize)"] {
         assert!(!source.contains(raw), "{raw}");
     }
     let t = table();
@@ -289,7 +354,7 @@ fn register_indexes_are_masked_after_their_bounds_check() {
     let objs = objects();
     for big in [4096u32, 4096 + 1, u32::MAX - 1] {
         assert_eq!(objs.owner(big), None);
-        assert!(objs.revoke(big).is_none() && !objs.destroy(big));
+        assert!(objs.revoke(big).is_none() && !objs.destroy(big, 1));
         assert!(!objs.live(&ObjectCap { object: big, generation: 1, rights: 0, badge: 0 }));
     }
     assert_eq!(objs.incarnation(1024), 0);
