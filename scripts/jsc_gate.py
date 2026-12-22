@@ -8,6 +8,8 @@ Puts `jsc` into the disk program store, boots, and types in Spindle:
 
 * `run jsc -e 6`: the engine starts, evaluates and the program ends with status 0.
 * `run jsc -e print(6*7)`: the answer reaches standard output as `[std.out] 42`.
+* with `--jit`, a hot function whose constant holds bytes the system refuses in code
+  still gives the right sum (its compile is given up, the interpreter carries on);
 * with `--jit`, a hot function: the sum it computes is right and the shell counts at
   least one DFG compile of it.
 
@@ -66,6 +68,12 @@ def main():
    # of DFG compiles of that function is printed after the sum.
    step('run jsc -e (function(f){print(Array.from(Array(200000).keys()).reduce(f,0),numberOfDFGCompiles(f))})(function(a,b){return(a+b)})',
         [r'\[std\.out\] 19999900000 [1-9]\d*\n',r'\[std\.exit\] target=\d+ task=\d+ status=0\n'],600)
+   # A constant whose bytes are XRSTOR's (799936256 is 0x2fae0f00, which holds 0F AE 2F): the system refuses
+   # code pages with those bytes, so the compilers give such a function up and it runs
+   # on in the interpreter. The sum is right, the program does not stop, and jsc says
+   # that it gave a compile up.
+   step('run jsc -e (function(f){print(Array.from(Array(200000).keys()).reduce(f,0))})(function(a,b){return(a+b+799936256)})',
+        [r'\[jsc\.code\.refused\]',r'\[std\.out\] 160007251100000\n',r'\[std\.exit\] target=\d+ task=\d+ status=0\n'],600)
  finally:
   g['stop']()
  if failed:sys.exit('[jsc.gate] failed: '+'; '.join(failed))
