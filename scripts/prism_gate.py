@@ -15,7 +15,7 @@ Puts `prism` into the disk program store, boots, types `run prism about:check` i
 * Ctrl+L and an address typed into the toolbar (itself a page the engine draws) take the
   page there (`[prism.title] Prism 42`, the start page).
 
-Then the network, on SexOS's own stack, against a small site this script serves:
+Then the network and the cache kept in Files (a second visit), on SexOS's own stack, against a small site this script serves:
 `run +net prism http://10.0.2.2:PORT/net/`. The address redirects and sets a cookie; the
 page behind it wants the cookie back and brings a packed style sheet, a script, a
 picture, a request made while the script waits and one made with fetch. The title the
@@ -41,6 +41,7 @@ function done(){fetch('data.json').then(function(r){return r.json()}).then(funct
  .catch(function(e){document.title='net fetch failed '+e})}
 if(img.complete&&img.naturalWidth)done();else{img.onload=done;img.onerror=function(){document.title='net picture failed'}}"""
 asked=[]
+again=[]
 class Handler(http.server.BaseHTTPRequestHandler):
  protocol_version='HTTP/1.1'
  def send(self,code,body=b'',kind='text/html; charset=utf-8',extra=()):
@@ -54,8 +55,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
   if 'seen=1' not in self.headers.get('Cookie',''):return self.send(403,b'<title>net no cookie</title>no cookie came back')
   name=path.removeprefix('/net/site/')
   if name=='page':return self.send(200,PAGE)
-  if name=='style.css':return self.send(200,gzip.compress(b'body{margin-left:7px;background:#fff}'),'text/css',[('Content-Encoding','gzip')])
-  if name=='code.js':return self.send(200,CODE,'text/javascript')
+  if name=='style.css':
+   # Kept by its tag: a second visit asks whether it changed and is told no.
+   if self.headers.get('If-None-Match')=='"v1"':again.append(name);return self.send(304,extra=[('ETag','"v1"')])
+   return self.send(200,gzip.compress(b'body{margin-left:7px;background:#fff}'),'text/css',[('Content-Encoding','gzip'),('ETag','"v1"')])
+  if name=='code.js':return self.send(200,CODE,'text/javascript',[('Cache-Control','max-age=600')])
   if name=='dot.png':return self.send(200,png(3,3,(255,0,0)),'image/png')
   if name=='data.json':return self.send(200,b'{"n":42}','application/json')
   self.send(404,b'not here')
@@ -131,6 +135,17 @@ def main():
     g['wait'](r'\[prism\.title\] net ok css=7px img=3 cookie=seen=1 sync=42 fetch=42\n',n,300)
    finally:
     print(f'[prism.gate] the site was asked for: {asked}',flush=True);time.sleep(1);shot('prism-net')
+   # The cache, kept in Files: a second Prism shows the same page without asking for the
+   # script again (fresh for ten minutes) and is told the style sheet did not change.
+   time.sleep(6);n=len(t());g['focus'](153);time.sleep(.5)
+   for k in f'run +net prism http://10.0.2.2:{PORT}/net/':q.key(KEYS.get(k,k));time.sleep(.05)
+   q.key('ret')
+   try:
+    g['wait'](r'\[prism\.title\] net ok css=7px img=3 cookie=seen=1 sync=42 fetch=42\n',n,300)
+   finally:
+    print(f'[prism.gate] after the second visit the site was asked for: {asked}; not changed: {again}',flush=True)
+   assert asked.count('/net/site/code.js')==1,'the kept script was asked for again'
+   assert again==['style.css'],'the kept style sheet was not asked about with its tag'
    text=t()[s:];assert '[std.abort]' not in text and 'KERNEL PANIC' not in text and 'KERNEL PAGE FAULT' not in text and 'panicked' not in text,'a fault after the checks passed'
   except Exception as e:
    time.sleep(2);shot('prism-failed');said=''.join(l+'\n' for l in t()[s:].split('\n') if keep.search(l))[-8000:]

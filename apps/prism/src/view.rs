@@ -398,8 +398,10 @@ pub fn run(start: Option<String>) {
         }
     }
     if let Some(text) = net.cookies_to_save() { keep.save_cookies(&text); }
+    net.close(window!());
     unsafe { e::sexos_web_view_destroy(page.view); e::sexos_web_view_destroy(bar.view); }
-    sex_std::record(&format!("[prism.closed] kept={}", keep.writes));
+    let (hits, renewed, cached) = net.cache_counts();
+    sex_std::record(&format!("[prism.closed] kept={} cache=hits:{hits},renewed:{renewed},kept:{cached}", keep.writes));
 }
 
 #[cfg(test)]

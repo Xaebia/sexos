@@ -9,6 +9,7 @@
 //! program makes to it, on the same thread. So what it says is only noted down in
 //! [`Shared`]; [`Net::step`] acts on the notes between those calls.
 use core::ffi::{c_char, c_int, c_void, CStr};
+use crate::cache::{self, Cache, Look};
 use sex_app::net::{self, Exchange};
 use sex_app::Window;
 use sex_fetch::{Jar, Request, Url};
@@ -37,7 +38,17 @@ const MAX_BODY: usize = 96 << 20;
 const MAX_GOING: usize = 12;
 
 struct Ask { load: u64, method: String, url: String, headers: Vec<(String, String)>, body: Vec<u8> }
-struct Going { load: u64, url: Url, ex: Exchange, told_head: bool, streamed: bool, seen: usize }
+struct Going {
+    load: u64, url: Url, ex: Exchange, told_head: bool, streamed: bool, seen: usize,
+    /// The address as asked, when the cache may answer for it or keep its answer.
+    key: Option<String>,
+    /// This asks the server whether what the cache holds is still good.
+    asking_again: bool,
+    /// The cache's copy went to the engine (a 304 came): the exchange's own body is nothing.
+    served: bool,
+    /// What to keep when the answer is whole: the plan, the header lines, the body so far.
+    keep: Option<(cache::Plan, String, Vec<u8>)>,
+}
 
 /// What the engine's calls leave for the loop, and the jar both sides read.
 struct Shared {
@@ -50,7 +61,7 @@ struct Shared {
     window: *mut Window,
 }
 
-pub struct Net { shared: *mut Shared, going: Vec<Going>, started: u64, failed: u64, moved: bool, saved: u64 }
+pub struct Net { shared: *mut Shared, going: Vec<Going>, started: u64, failed: u64, moved: bool, saved: u64, cache: Cache }
 
 fn wall() -> u64 { sex_pdx::civil_time_ms().unwrap_or(0) / 1000 }
 fn text(p: *const c_char) -> String { if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() } }
@@ -108,7 +119,7 @@ impl Net {
     /// the program keeps it until it ends.
     pub fn install(window: *mut Window) -> Box<Net> {
         let shared = Box::into_raw(Box::new(Shared { asks: Vec::new(), cancelled: Vec::new(), jar: Jar::new(), delivered: 0, net: core::ptr::null_mut(), window }));
-        let mut net = Box::new(Net { shared, going: Vec::new(), started: 0, failed: 0, moved: false, saved: 0 });
+        let mut net = Box::new(Net { shared, going: Vec::new(), started: 0, failed: 0, moved: false, saved: 0, cache: Cache::new() });
         unsafe { (*shared).net = &mut *net; }
         let host = Box::leak(Box::new(SexOSNetworkHost {
             context: shared as *mut c_void, start: Some(start), cancel: Some(cancel), wait: Some(wait), cookies: Some(cookies), set_cookie: Some(set_cookie),
@@ -128,6 +139,10 @@ impl Net {
         self.saved = now;
         Some(self.shared().jar.save(wall()))
     }
+    /// Answers given from the cache, renewed by a 304, and kept, so far.
+    pub fn cache_counts(&self) -> (u64, u64, u64) { (self.cache.hits, self.cache.renewed, self.cache.kept) }
+    /// The program is ending: the cache's index goes to Files now.
+    pub fn close(&mut self, window: &mut Window) { self.cache.save(window, None); }
     /// Requests started and failed so far, for the log.
     pub fn counts(&self) -> (u64, u64) { (self.started, self.failed) }
     /// Whether bytes came in or a request began or ended since this was last asked: the
@@ -160,15 +175,34 @@ impl Net {
         while self.going.len() < MAX_GOING && !self.shared().asks.is_empty() {
             let ask = self.shared().asks.remove(0);
             let Ok(url) = Url::parse(&ask.url) else { self.fail(ask.load, net::Error::Address); continue };
+            let fits = cache::request_fits(&ask.method, ask.body.is_empty(), &ask.headers);
+            let mut again = Vec::new();
+            if fits && !cache::request_bypasses(&ask.headers) {
+                match self.cache.lookup(window, &ask.url, wall()) {
+                    Look::Fresh(lines, body) => {
+                        self.moved = true;
+                        self.shared().delivered += 1;
+                        unsafe { sexos_network_response(ask.load, 200, c(&lines).as_ptr()) };
+                        if !body.is_empty() && !self.was_cancelled(ask.load) { unsafe { sexos_network_data(ask.load, body.as_ptr(), body.len()) }; }
+                        if !self.was_cancelled(ask.load) { unsafe { sexos_network_finish(ask.load, 0, core::ptr::null()) }; }
+                        continue;
+                    }
+                    Look::Stale(etag, modified) => {
+                        if !etag.is_empty() { again.push(("If-None-Match", etag)); }
+                        if !modified.is_empty() { again.push(("If-Modified-Since", modified)); }
+                    }
+                    Look::Miss => {}
+                }
+            }
             let cookie = self.shared().jar.header(&url, wall());
             let referrer = ask.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("referer")).map(|(_, v)| v.clone());
-            let headers: Vec<(&str, &str)> = ask.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("referer") && !k.eq_ignore_ascii_case("cookie")).map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let headers: Vec<(&str, &str)> = ask.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("referer") && !k.eq_ignore_ascii_case("cookie")).map(|(k, v)| (k.as_str(), v.as_str())).chain(again.iter().map(|(k, v)| (*k, v.as_str()))).collect();
             // The engine is the browser here: the Origin it wrote is the true one.
             let request = Request { method: &ask.method, url: &ask.url, headers: &headers, body: &ask.body, trusted_origin: true, referrer: referrer.as_deref() };
             self.started += 1;
             self.moved = true;
             match Exchange::start(window, &request, cookie.as_deref(), MAX_BODY) {
-                Ok(ex) => self.going.push(Going { load: ask.load, url, ex, told_head: false, streamed: false, seen: 0 }),
+                Ok(ex) => self.going.push(Going { load: ask.load, url, ex, told_head: false, streamed: false, seen: 0, key: fits.then(|| ask.url.clone()), asking_again: !again.is_empty(), served: false, keep: None }),
                 Err(e) => self.fail(ask.load, e),
             }
         }
@@ -196,25 +230,52 @@ impl Net {
                         if matches!(k.as_str(), "content-encoding" | "transfer-encoding" | "content-length" | "set-cookie" | "set-cookie2") { continue; }
                         lines.push_str(k); lines.push_str(": "); lines.push_str(v); lines.push('\n');
                     }
+                    let (status, head_headers) = (head.status, head.headers.clone());
+                    let key = self.going[i].key.clone();
                     self.shared().delivered += 1;
-                    unsafe { sexos_network_response(load, head.status as c_int, c(&lines).as_ptr()) };
+                    if status == 304 && self.going[i].asking_again {
+                        // Still good: the engine gets what is kept, as the 200 it was.
+                        self.going[i].served = true;
+                        match key.and_then(|k| self.cache.renewed(window, &k, &head_headers, now, sex_fetch::parse_http_date)) {
+                            Some((kept_lines, body)) => {
+                                unsafe { sexos_network_response(load, 200, c(&kept_lines).as_ptr()) };
+                                if !body.is_empty() && !self.was_cancelled(load) { unsafe { sexos_network_data(load, body.as_ptr(), body.len()) }; }
+                            }
+                            // The kept copy went missing between the ask and the answer.
+                            None => { let mut g = self.going.remove(i); g.ex.cancel(window); self.fail(load, net::Error::Failed); continue; }
+                        }
+                    } else {
+                        if let Some(plan) = key.and_then(|_| cache::plan(status, &head_headers, now, sex_fetch::parse_http_date)) { self.going[i].keep = Some((plan, lines.clone(), Vec::new())); }
+                        unsafe { sexos_network_response(load, status as c_int, c(&lines).as_ptr()) };
+                    }
                 }
             }
-            if self.going[i].told_head && !self.was_cancelled(load) {
+            if self.going[i].told_head && !self.going[i].served && !self.was_cancelled(load) {
                 let mut piece = Vec::new();
                 if self.going[i].ex.stream(&mut piece).is_some() && !piece.is_empty() {
                     self.going[i].streamed = true;
+                    let over = match &mut self.going[i].keep { Some((_, _, body)) => { body.extend_from_slice(&piece); body.len() > cache::MAX_ENTRY } None => false };
+                    if over { self.going[i].keep = None; }
                     self.shared().delivered += 1;
                     unsafe { sexos_network_data(load, piece.as_ptr(), piece.len()) };
                 }
             }
             if !done { i += 1; continue; }
-            let g = self.going.remove(i);
+            let mut g = self.going.remove(i);
             if self.was_cancelled(load) { continue; }
             if !g.told_head { self.fail(load, net::Error::Failed); continue; }
+            if g.served {
+                self.shared().delivered += 1;
+                unsafe { sexos_network_finish(load, 0, core::ptr::null()) };
+                continue;
+            }
+            let (key, keep, streamed) = (g.key.take(), g.keep.take(), g.streamed);
             match g.ex.finish() {
                 Ok(reply) => {
                     self.shared().delivered += 1;
+                    if let (Some(key), Some((plan, lines, so_far))) = (key, keep) {
+                        self.cache.store(window, &key, &plan, &lines, if streamed { &so_far } else { &reply.body }, wall());
+                    }
                     if !g.streamed && !reply.body.is_empty() { unsafe { sexos_network_data(load, reply.body.as_ptr(), reply.body.len()) }; }
                     if !self.was_cancelled(load) { unsafe { sexos_network_finish(load, 0, core::ptr::null()) }; }
                 }
@@ -223,6 +284,7 @@ impl Net {
                 Err(e) => self.fail(load, e),
             }
         }
+        self.cache.save(window, Some(wall()));
         !self.going.is_empty() || !self.shared().asks.is_empty()
     }
 }

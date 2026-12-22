@@ -33,6 +33,7 @@ mod desk;
 #[cfg(webkit)]
 mod keep;
 #[cfg(webkit)]
+mod cache;
 mod net;
 #[cfg(webkit)]
 mod view;

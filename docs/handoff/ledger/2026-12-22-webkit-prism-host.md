@@ -81,3 +81,12 @@ The first QEMU run of `webshot` stopped before boot: the program is 112 MiB stri
 the disk program store holds 63 MiB (64 MiB a program). `scripts/big_program.py` strips a
 gate's program and, when it still does not fit, serves it to the guest, which saves it as
 `/bin/NAME` with Spindle's `fetch`; `run NAME` looks there first. Both gates use it.
+
+## Page cache (same day)
+
+`apps/prism/src/cache.rs`: an HTTP cache kept in Files under `Prism/cache/` (one file an
+answer, `index.tsv`). GET answers with status 200 are fresh for what the server said
+(`max-age`, `Expires`, or a tenth of the age since `Last-Modified`), then asked about with
+`If-None-Match` / `If-Modified-Since`; a 304 renews the kept copy. Limits: 8 MiB an answer,
+192 MiB and 4096 answers in all, the longest unused go first. The rules are checked on the
+host; the gate visits its site twice and counts what the server was asked.
