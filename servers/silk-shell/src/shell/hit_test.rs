@@ -2,6 +2,17 @@
 //! Hit testing of surfaces and frame chrome.
 use crate::*;
 
+fn compact_resize_px() -> i32 { (chrome_metrics().px_pct(6) as i32).max(FRAME_RESIZE_ZONE_PX) }
+fn compact_top_drag_px() -> i32 { (chrome_metrics().px_pct(10) as i32).max(10) }
+
+/// Whether (x, y) is on the top drag strip of `sid`, a Compact (borderless)
+/// window: the strip that stands in for a title bar, so a double click there
+/// maximises and a right click opens the window menu, as on a Classic title.
+pub(crate) unsafe fn compact_top_strip_at(x: i32, y: i32, sid: u64) -> bool {
+    let Some((sx, sy, sw, sh)) = get_surface_bounds(sid) else { return false };
+    hypr_ux::compact_chrome_hit(x, y, sx, sy, sw, sh, compact_resize_px(), compact_top_drag_px()) == hypr_ux::CompactHit::TopDragStrip
+}
+
 /// Check if (x, y) hits frame chrome (rim or tab strip) for a given surface.
 /// Priority: tab strip > rim > None (content area).
 /// Returns None if the surface has no frame, or point is in content area.
@@ -50,10 +61,9 @@ unsafe fn hit_test_surface_chrome(x: i32, y: i32, sid: u64) -> Option<HitTarget>
 
     // Compact (borderless) mode: 6px*scale resize edges/corners + 10px*scale top drag strip.
     // Content clicks below the top strip pass straight through to the application.
-    let rz = (chrome_metrics().px_pct(6) as i32).max(FRAME_RESIZE_ZONE_PX);
+    let rz = compact_resize_px();
     if !top_bar {
-        let top_drag = (chrome_metrics().px_pct(10) as i32).max(10);
-        return match hypr_ux::compact_chrome_hit(x, y, sx, sy, sw, sh, rz, top_drag) {
+        return match hypr_ux::compact_chrome_hit(x, y, sx, sy, sw, sh, rz, compact_top_drag_px()) {
             hypr_ux::CompactHit::ResizeEdge => Some(HitTarget::FrameChrome { frame_id, kind: FRAME_CHROME_RESIZE }),
             hypr_ux::CompactHit::TopDragStrip => Some(HitTarget::FrameChrome { frame_id, kind: FRAME_CHROME_RIM }),
             hypr_ux::CompactHit::Content => None,

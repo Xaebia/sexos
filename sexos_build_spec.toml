@@ -48,6 +48,8 @@ crates = [
   "apps/nvkpin/Cargo.toml",
   "apps/organza-check/Cargo.toml",
   "apps/bobbinrun/Cargo.toml",
+  "apps/ozakirun/Cargo.toml",
+  "apps/bobbinsuite/Cargo.toml",
   "apps/hello/Cargo.toml",
   "apps/fortune/Cargo.toml",
   "apps/hum/Cargo.toml",
@@ -65,6 +67,7 @@ crates = [
   "apps/talk/Cargo.toml",
   "apps/view/Cargo.toml",
   "apps/heaptest/Cargo.toml",
+  "apps/worldprobe/Cargo.toml",
   "apps/bench/Cargo.toml",
   "apps/wasm/Cargo.toml",
   "apps/monitor/Cargo.toml",
@@ -117,6 +120,7 @@ crates = [
   "apps/tokei/Cargo.toml",
   "apps/hyperfine/Cargo.toml",
   "apps/git/Cargo.toml",
+  "apps/coreutils/Cargo.toml",
   "apps/chastity/Cargo.toml",
   "apps/python/Cargo.toml",
   "apps/store/Cargo.toml",
@@ -352,6 +356,24 @@ manifest = "apps/bobbinrun/Cargo.toml"
 source_artifact = "target/x86_64-sex-app/release/bobbinrun"
 dest_artifact = "iso_root/programs/bobbinrun"
 
+# ozakirun: FP64-accurate GEMM from integer residue products (Ozaki II) on the RTX (`run ozakirun`, RTX entry only).
+[[stage]]
+id = "build_ozakirun"
+action = "cargo_manifest"
+target = "x86_64-sex-app.json"
+manifest = "apps/ozakirun/Cargo.toml"
+source_artifact = "target/x86_64-sex-app/release/ozakirun"
+dest_artifact = "iso_root/programs/ozakirun"
+
+# bobbinsuite: every simulator-proven Bobbin kernel run on the RTX with the same inputs (`run bobbinsuite`, RTX entry only).
+[[stage]]
+id = "build_bobbinsuite"
+action = "cargo_manifest"
+target = "x86_64-sex-app.json"
+manifest = "apps/bobbinsuite/Cargo.toml"
+source_artifact = "target/x86_64-sex-app/release/bobbinsuite"
+dest_artifact = "iso_root/programs/bobbinsuite"
+
 # Voice: types a prompt, asks a host voice worker for a take, saves it under /data/voice.
 [[stage]]
 id = "build_voice"
@@ -442,6 +464,14 @@ target = "x86_64-sex-app.json"
 manifest = "apps/heaptest/Cargo.toml"
 source_artifact = "target/x86_64-sex-app/release/heaptest"
 dest_artifact = "iso_root/programs/heaptest"
+
+[[stage]]
+id = "build_worldprobe"
+action = "cargo_manifest"
+target = "x86_64-sex-app.json"
+manifest = "apps/worldprobe/Cargo.toml"
+source_artifact = "target/x86_64-sex-app/release/worldprobe"
+dest_artifact = "iso_root/programs/worldprobe"
 
 [[stage]]
 id = "build_bench"
@@ -872,6 +902,16 @@ build_std = "std,panic_abort"
 manifest = "apps/git/Cargo.toml"
 source_artifact = "target/x86_64-sex-std/release/git"
 dest_artifact = "iso_root/programs/git"
+# uutils coreutils 0.13.0 as one program (apps/coreutils): cp, head, tail, sort, wc and
+# 39 more; Spindle runs it for those names (`coreutils --sexos-shell @/ @. cp ...`).
+[[stage]]
+id = "build_coreutils"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+manifest = "apps/coreutils/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/release/coreutils"
+dest_artifact = "iso_root/programs/coreutils"
 
 # Chastity, the password vault: KDBX4 vaults (keepass-rs, pure Rust) in its folder.
 [[stage]]
