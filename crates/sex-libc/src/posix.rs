@@ -916,6 +916,36 @@ pub unsafe extern "C" fn dup(fd: c_int) -> c_int {
     if mem_fd(fd) { return mem_ret(objects(|o, _| o.dup(fd).map(|d| d as usize))) as c_int; }
     ret(unsafe { sys_dup(fd) } as i64) as c_int
 }
+/// `sendfile`: copies `count` bytes from `in_fd` to `out_fd` through a buffer. With
+/// `offset`, reads from there and moves `*offset`, not `in_fd`'s position (libc++'s
+/// std::filesystem::copy_file uses it).
+#[no_mangle]
+pub unsafe extern "C" fn sendfile(out_fd: c_int, in_fd: c_int, offset: *mut i64, count: usize) -> isize {
+    let mut buf = alloc::vec![0u8; count.min(256 * 1024).max(1)];
+    let mut done = 0usize;
+    while done < count {
+        let want = (count - done).min(buf.len());
+        let n = if offset.is_null() {
+            unsafe { read(in_fd, buf.as_mut_ptr().cast(), want) }
+        } else {
+            unsafe { pread(in_fd, buf.as_mut_ptr().cast(), want, *offset + done as i64) }
+        };
+        if n < 0 { return if done > 0 { done as isize } else { -1 }; }
+        if n == 0 { break; }
+        let mut put = 0usize;
+        while put < n as usize {
+            let w = unsafe { write(out_fd, buf.as_ptr().add(put).cast(), n as usize - put) };
+            if w <= 0 {
+                if !offset.is_null() { unsafe { *offset += (done + put) as i64 }; }
+                return if done + put > 0 { (done + put) as isize } else { -1 };
+            }
+            put += w as usize;
+        }
+        done += n as usize;
+    }
+    if !offset.is_null() { unsafe { *offset += done as i64 }; }
+    done as isize
+}
 #[no_mangle]
 pub unsafe extern "C" fn fdatasync(fd: c_int) -> c_int { unsafe { fsync(fd) } }
 #[no_mangle]
