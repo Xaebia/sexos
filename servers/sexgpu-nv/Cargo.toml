@@ -6,6 +6,7 @@ license = "GPL-3.0-only"
 description = "sexgpu-nv: SexOS's native NVIDIA GPU service (GSP-RM boot on Ampere/Ada)"
 
 [dependencies]
+organza = { path = "../../crates/organza", optional = true }
 sex-pdx = { path = "../../crates/sex-pdx" }
 sex-gpu-nv = { path = "../../crates/sex-gpu-nv" }
 sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
@@ -110,6 +111,9 @@ nvk-program-service = ["diagnostic-ga104-flush-page"]
 # RESET_CHANNEL 0xc36f0102 then FIFO_CLEAR_FAULTED_BIT 0x20801113, consume
 # the notice, and retry the same WaitPoint once. Not in any default build.
 lab-nvk-fault-reset = []
+# Organza (Display's GPU compositor) on the internal NVK lane (lane 3), driven by
+# the service's own session: self-test at start, then Display's frames.
+organza-service = ["nvk-program-service", "dep:organza"]
 diagnostic-compute-gr-mesa-add-one = ["diagnostic-compute-gr-fresh-token"]
 diagnostic-compute-gr-vram-add-one = ["diagnostic-compute-gr-fresh-token"]
 nvk-submit-service = ["diagnostic-compute-gr-mesa-add-one"]

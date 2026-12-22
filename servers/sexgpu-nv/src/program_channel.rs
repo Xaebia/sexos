@@ -832,6 +832,23 @@ fn free_lane_object(session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut 
 
 #[cfg(feature = "nvk-program-service")]
 impl<'a> LiveNvkV3<'a> {
+    /// `bytes` (page multiple) from the END of the DMA tail, for PD53's own work
+    /// (Organza). The front stays for lane rebuilds. None when the tail is short.
+    #[allow(dead_code)]
+    pub(super) fn take_dma(&mut self, bytes: usize) -> Option<Dma<'static>> {
+        const KEEP: usize = 4 << 20;
+        let tail = self.host.dma_tail.take()?;
+        if bytes % PAGE != 0 || tail.cpu.len() < bytes + KEEP {
+            self.host.dma_tail = Some(tail);
+            return None;
+        }
+        let Dma { cpu, bus } = tail;
+        let cut = cpu.len() - bytes;
+        let (rest, mine) = cpu.split_at_mut(cut);
+        self.host.dma_tail = Some(Dma::new(rest, bus));
+        Some(Dma::new(mine, bus + cut as u64))
+    }
+
         /// Quiesce MSI, stop the live program channel, free its RM objects and
     /// tree in dependency order, and return its ProgramSlot claim only after
     /// every correlated FREE reply matched. On success the lane is left
