@@ -158,7 +158,7 @@ pub struct SavedVersion {
     pub shared_blocks: u64,
 }
 
-fn page_hash(kind: u16, page: u64, bytes: &[u8]) -> [u8; 32] {
+pub(crate) fn page_hash(kind: u16, page: u64, bytes: &[u8]) -> [u8; 32] {
     let mut h = Blake3Hasher::new();
     h.update(PAGE_DOMAIN);
     h.update(&kind.to_le_bytes());
@@ -278,7 +278,7 @@ fn remove_digest_chunks<D: Device>(
     Ok(())
 }
 
-fn checked_record<D: Device>(
+pub(crate) fn checked_record<D: Device>(
     fs: &mut Fs<'_, D>,
     h: &ObjectHandle,
     need: u32,

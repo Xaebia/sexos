@@ -15,7 +15,6 @@
 //! A format 1 volume mounts and stays format 1 until [`Fs::upgrade`] is called, so an
 //! older system can still read it until then.
 #![cfg_attr(not(test), no_std)]
-#[cfg(feature = "repair")]
 extern crate alloc;
 #[cfg(feature = "repair")]
 pub mod check;
@@ -24,6 +23,7 @@ mod powercut;
 
 pub mod organizer;
 pub mod object;
+pub mod object_map;
 mod blake3;
 mod space;
 pub use space::Audit;
