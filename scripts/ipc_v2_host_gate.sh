@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(mktemp -d "${TMPDIR:-/tmp}/sexos-ipc-v2.XXXXXX")"
 trap 'rm -rf "$T"' EXIT
-for t in ipc_v2_endpoint ipc_v2_reply ipc_v2_notification sex_pdx_endpoint; do
+for t in ipc_v2_endpoint ipc_v2_reply ipc_v2_notification wait_declaration_ledger sex_pdx_endpoint; do
   rustc --edition=2021 -O --test "$ROOT_DIR/tests/$t.rs" -o "$T/$t"
   "$T/$t" -q
 done

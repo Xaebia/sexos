@@ -54,6 +54,32 @@ pub fn run() -> Result<[(&'static str, u64, u64); 2], &'static str> {
     let t = tsc();
     for _ in 0..n { let _ = ep::notify(OP_SIGNAL, note, 1); let _ = ep::notify(OP_POLL, note, 0); }
     let signal = tsc() - t;
+    // Wave-4 declared wait: a bounded notification wait must return E_TIMEOUT
+    // without leaving a waiter, then an actual producer thread must signal the
+    // next waiter before its deadline and deliver exactly its bits.
+    let stats0 = ep::notify_wait_stats().map_err(|_| "wait stats before")?;
+    let timed = ep::notify(OP_CREATE, 0, 0).map_err(|_| "create timed notification")? as u32;
+    let t = tsc();
+    if ep::notify_wait_deadline(timed, 2) != Err(E_TIMEOUT) { return Err("notification deadline did not expire"); }
+    let timeout_span = tsc() - t;
+    if ep::notify(OP_POLL, timed, 0) != Ok(0) { return Err("timeout left notification bits"); }
+    let started = sex_pdx::get_ticks();
+    let timed_slot = timed as u64;
+    let producer = sex_app::thread::spawn(move || {
+        while sex_pdx::get_ticks().saturating_sub(started) < 8 { core::hint::spin_loop(); }
+        let _ = ep::notify(OP_SIGNAL, timed_slot as u32, 0b1000);
+    }).map_err(|_| "spawn notification producer")?;
+    let got = ep::notify_wait_deadline(timed, 64).map_err(|_| "signal did not claim deadline wait")?;
+    let wait_ticks = sex_pdx::get_ticks().saturating_sub(started);
+    producer.join();
+    if got != 0b1000 { return Err("deadline wait returned wrong bits"); }
+    let stats1 = ep::notify_wait_stats().map_err(|_| "wait stats after")?;
+    sex_pdx::serial_record!("[bench.ipc2.wait] timeout=1 signal=1 bits=0x{:x} wait_ticks={} timeout_cycles={} entered={}->{} ready={}->{} expired={}->{} spurious={}->{}", got, wait_ticks, timeout_span,
+        stats0[0], stats1[0], stats0[1], stats1[1], stats0[2], stats1[2], stats0[3], stats1[3]);
+    if stats1[0] != stats0[0] + 2 || stats1[1] != stats0[1] + 1 || stats1[2] != stats0[2] + 1 {
+        return Err("deadline wait wake-reason counters did not advance as expected");
+    }
+    ep::notify(OP_DESTROY, timed, 0).map_err(|_| "destroy timed notification")?;
     // Stop the server, then the endpoint is gone for everyone.
     let stop = MessageInfo::new(STOP, 0, 0).map_err(|_| "info")?.raw();
     ep::endpoint(OP_CALL, root, [stop, 0, 0, 0]).map_err(|_| "stop call")?;

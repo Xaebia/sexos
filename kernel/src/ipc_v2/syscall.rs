@@ -13,7 +13,7 @@ use crate::interrupts::SyscallRegs;
 use crate::scheduler::{Task, SCHEDULERS};
 use sex_pdx::endpoint::*;
 use super::endpoint::{CallKind, Endpoint, RecvOutcome, Released, SendOutcome, Sender};
-use super::notification::{Notification, SignalOutcome, WaitOutcome};
+use super::notification::{DeadlineWaitOutcome, Notification, SignalOutcome, WaitOutcome};
 use super::reply::{Incarnations, ReplyCap, ReplySlot};
 use super::TaskId;
 
@@ -29,6 +29,9 @@ static POOL_OF: [AtomicU16; MAX_OBJECTS] = [const { AtomicU16::new(0) }; MAX_OBJ
 /// Counters for `OP_STATS`: rendezvous, queued, waits that slept, E_AGAIN returns.
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 fn count(i: usize) { COUNTS[i].fetch_add(1, Ordering::Relaxed); }
+/// Deadline-notification wake reasons: entered, ready, timeout, spurious.
+static NOTIFY_WAIT_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+fn notify_wait_count(i: usize) { NOTIFY_WAIT_COUNTS[i].fetch_add(1, Ordering::Relaxed); }
 
 /// Per-task IPC v2 state, in `Task`.
 pub struct TaskIpc {
@@ -37,6 +40,9 @@ pub struct TaskIpc {
     ready: AtomicBool,
     /// It slept in a wait: `deliver` writes `result` into its frame.
     parked: AtomicBool,
+    /// This parked task is a bounded Notification wait; `deliver` records a
+    /// signal wake against the deadline wake-reason counters exactly once.
+    deadline_wait: AtomicBool,
     /// Its own message while it is queued on an endpoint: info, payload.
     outbox: [AtomicU64; 4],
     reply: ReplySlot,
@@ -44,7 +50,7 @@ pub struct TaskIpc {
 
 impl TaskIpc {
     pub const fn new() -> Self {
-        Self { result: [const { AtomicU64::new(0) }; 6], ready: AtomicBool::new(false), parked: AtomicBool::new(false),
+        Self { result: [const { AtomicU64::new(0) }; 6], ready: AtomicBool::new(false), parked: AtomicBool::new(false), deadline_wait: AtomicBool::new(false),
                outbox: [const { AtomicU64::new(0) }; 4], reply: ReplySlot::new() }
     }
     /// It sleeps in an IPC v2 wait: an idle core spins briefly for its answer.
@@ -101,7 +107,8 @@ pub unsafe fn deliver(task: *mut Task) {
     // blocked clears `parked` itself), so this is where slept and spurious wakes count.
     if !state.parked.swap(false, Ordering::AcqRel) { return; }
     count(2);
-    if !state.ready.swap(false, Ordering::AcqRel) { count(3); return; }
+    if !state.ready.swap(false, Ordering::AcqRel) { count(3); state.deadline_wait.store(false, Ordering::Release); return; }
+    if state.deadline_wait.swap(false, Ordering::AcqRel) { notify_wait_count(1); }
     let r = state.result.each_ref().map(|w| w.load(Ordering::Relaxed));
     let frame = (*task).context.kstack_top as *mut u64;
     *frame = r[0]; *frame.add(6) = r[1]; *frame.add(5) = r[2]; *frame.add(3) = r[3]; *frame.add(9) = r[4]; *frame.add(7) = r[5];
@@ -376,9 +383,14 @@ pub fn signal_bound(entry: usize, object: u32, generation: u32, bits: u64) -> bo
 pub unsafe fn notify_syscall(regs: &mut SyscallRegs) -> u64 {
     let (op, slot) = (regs.rdi & 0xFF, (regs.rdi >> 8) as u32);
     let me = current();
-    let needed = match op { OP_SIGNAL => rights::WRITE, OP_NOTIFY_WAIT | OP_POLL => rights::READ, _ => 0 };
+    if op == OP_NOTIFY_WAIT_STATS {
+        let c = NOTIFY_WAIT_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
+        regs.rsi = c[0]; regs.rdx = c[1]; regs.r10 = c[2]; regs.r8 = c[3];
+        return 0;
+    }
+    let needed = match op { OP_SIGNAL => rights::WRITE, OP_NOTIFY_WAIT | OP_POLL | OP_NOTIFY_WAIT_DEADLINE => rights::READ, _ => 0 };
     let entry = match op {
-        OP_SIGNAL | OP_NOTIFY_WAIT | OP_POLL => match object(slot, needed, false) { Ok((_, e)) => e, Err(e) => return e },
+        OP_SIGNAL | OP_NOTIFY_WAIT | OP_POLL | OP_NOTIFY_WAIT_DEADLINE => match object(slot, needed, false) { Ok((_, e)) => e, Err(e) => return e },
         _ => 0,
     };
     let n = &NOTIFICATIONS[entry];
@@ -394,10 +406,62 @@ pub unsafe fn notify_syscall(regs: &mut SyscallRegs) -> u64 {
                 WaitOutcome::Busy => E_BUSY,
             }
         }
+        OP_NOTIFY_WAIT_DEADLINE => {
+            let ticks = regs.rsi;
+            if ticks == 0 || ticks > sex_pdx::SELF_WAIT_MAX_TICKS { return E_BADMSG; }
+            notify_wait_count(0);
+            let s = ipc(me);
+            let deadline = crate::interrupts::TICKS.load(Ordering::Relaxed).saturating_add(ticks);
+            loop {
+                if s.ready.swap(false, Ordering::AcqRel) { notify_wait_count(1); return finish(regs, s); }
+                if crate::interrupts::TICKS.load(Ordering::Relaxed) >= deadline {
+                    notify_wait_count(2);
+                    return E_TIMEOUT;
+                }
+                match n.wait_until(me, deadline) {
+                    DeadlineWaitOutcome::Ready(bits) => { notify_wait_count(1); regs.rsi = bits; return 0; }
+                    DeadlineWaitOutcome::Busy => return E_BUSY,
+                    DeadlineWaitOutcome::Expired => { notify_wait_count(2); return E_TIMEOUT; }
+                    DeadlineWaitOutcome::Parked => {
+                        // The direct-resume path through yield_and_switch restores this
+                        // saved rax: timer wake returns E_TIMEOUT, a signal completion
+                        // overwrites it with finish()'s status through deliver().
+                        regs.rax = E_TIMEOUT;
+                        s.parked.store(true, Ordering::Release);
+                        s.deadline_wait.store(true, Ordering::Release);
+                        crate::scheduler::park_current_unless(regs as *const _, || s.ready.load(Ordering::Acquire));
+                        // We only get here when park did not switch away.
+                        s.parked.store(false, Ordering::Relaxed);
+                        s.deadline_wait.store(false, Ordering::Release);
+                        if s.ready.swap(false, Ordering::AcqRel) { notify_wait_count(1); return finish(regs, s); }
+                        if n.take_timeout_claim(me) { return E_TIMEOUT; }
+                        if n.cancel_wait(me) {
+                            // No signal claimed the waiter: this was an early wake. The
+                            // absolute deadline is retained by the loop below.
+                            notify_wait_count(3);
+                            continue;
+                        }
+                        // A signal claimed the waiter but has not completed us yet.
+                        return wait(regs, me);
+                    }
+                }
+            }
+        }
         OP_POLL => { regs.rsi = n.poll(); 0 }
         OP_GRANT => grant(regs, slot, false),
         OP_DERIVE => grant(regs, slot, true),
         OP_DESTROY => destroy(slot, false),
         _ => E_BADMSG,
+    }
+}
+
+/// Timer path for bounded notification waits. Bounded over the fixed object pool;
+/// no allocation and at most one wake per expired single-waiter object.
+pub fn poll_notification_deadlines(now: u64) {
+    for n in &NOTIFICATIONS {
+        if let Some(task) = n.take_expired(now) {
+            notify_wait_count(2);
+            crate::scheduler::unpark_thread(task as *mut Task);
+        }
     }
 }

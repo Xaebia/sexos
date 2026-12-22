@@ -565,6 +565,7 @@ pub extern "C" fn timer_interrupt_handler(stack_frame: &mut InterruptStackFrame)
     if timekeeper {
         crate::scheduler::poll_paging_exit_notifications();
         crate::scheduler::poll_self_wait_deadlines(TICKS.load(Ordering::Relaxed));
+        crate::ipc_v2::syscall::poll_notification_deadlines(TICKS.load(Ordering::Relaxed));
         crate::program_workers::poll(TICKS.load(Ordering::Relaxed));
         crate::console::tick();
         if TICKS.load(Ordering::Relaxed) % 2048 == 0 { crate::scheduler::report_latency(); }

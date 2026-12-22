@@ -32,9 +32,30 @@ pub enum WaitOutcome {
     Busy,
 }
 
+/// A bounded notification wait. `Expired` is returned only when the timer
+/// claimed the deadline before the waiter could block; a timer that wakes a
+/// parked task is observed by the syscall layer as `E_TIMEOUT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeadlineWaitOutcome {
+    /// These bits were pending and are now cleared.
+    Ready(u64),
+    /// The waiter is installed with its deadline and should block.
+    Parked,
+    /// Another thread already waits on this notification, or its deadline is armed.
+    Busy,
+    /// The deadline was claimed before the waiter became parked.
+    Expired,
+}
+
 pub struct Notification {
     word: AtomicU64,
     waiter: AtomicU64,
+    /// Absolute tick deadline, set only while this object's single waiter is a
+    /// timed waiter. Cleared by the winning signal, timer, or waiter cleanup.
+    deadline: AtomicU64,
+    /// task+1 whose timer claimed `deadline` but the task had not yet parked.
+    /// Lets the syscall tell a timer claim from a signal claim without sleeping.
+    timeout_claim: AtomicU64,
 }
 
 impl Default for Notification {
@@ -42,14 +63,18 @@ impl Default for Notification {
 }
 
 impl Notification {
-    pub const fn new() -> Self { Self { word: AtomicU64::new(0), waiter: AtomicU64::new(NO_WAITER) } }
+    pub const fn new() -> Self { Self { word: AtomicU64::new(0), waiter: AtomicU64::new(NO_WAITER), deadline: AtomicU64::new(0), timeout_claim: AtomicU64::new(0) } }
 
     pub fn signal(&self, bits: u64) -> SignalOutcome {
         if bits == 0 {
             return SignalOutcome::Pending;
         }
         self.word.fetch_or(bits, Ordering::AcqRel);
-        match self.waiter.swap(NO_WAITER, Ordering::AcqRel) {
+        let waiter = self.waiter.swap(NO_WAITER, Ordering::AcqRel);
+        // A signal owns the waiter once the swap sees it. Disarm any deadline
+        // before the waiter can resume and reuse its tick slot.
+        self.deadline.store(0, Ordering::Release);
+        match waiter {
             NO_WAITER => SignalOutcome::Pending,
             w => SignalOutcome::Wake(w - 1),
         }
@@ -79,12 +104,81 @@ impl Notification {
         WaitOutcome::Ready(late)
     }
 
+    /// Wait for bits or until absolute tick `deadline`.
+    ///
+    /// The deadline is armed before the waiter is published. A timer poll that
+    /// beats that publication clears the deadline; the post-publish recheck
+    /// makes that case explicit (`Expired`) instead of parking forever. Signal
+    /// owns a waiter only when its swap sees it, and disarms the deadline then.
+    pub fn wait_until(&self, task: TaskId, deadline: u64) -> DeadlineWaitOutcome {
+        debug_assert!(task < u64::MAX);
+        self.timeout_claim.store(0, Ordering::Release);
+        let bits = self.word.swap(0, Ordering::AcqRel);
+        if bits != 0 {
+            self.deadline.store(0, Ordering::Release);
+            return DeadlineWaitOutcome::Ready(bits);
+        }
+        if self.deadline.compare_exchange(0, deadline, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return DeadlineWaitOutcome::Busy;
+        }
+        match self.waiter.compare_exchange(NO_WAITER, task + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {}
+            Err(w) if w == task + 1 => {}
+            Err(_) => {
+                self.deadline.store(0, Ordering::Release);
+                return DeadlineWaitOutcome::Busy;
+            }
+        }
+        let late = self.word.swap(0, Ordering::AcqRel);
+        if late != 0 {
+            let _ = self.waiter.compare_exchange(task + 1, NO_WAITER, Ordering::AcqRel, Ordering::Acquire);
+            self.deadline.store(0, Ordering::Release);
+            return DeadlineWaitOutcome::Ready(late);
+        }
+        if self.deadline.load(Ordering::Acquire) == 0 {
+            // A timer poll saw the armed deadline before the waiter became
+            // visible. It did not wake us, so undo the unreachable waiter.
+            let _ = self.waiter.compare_exchange(task + 1, NO_WAITER, Ordering::AcqRel, Ordering::Acquire);
+            return DeadlineWaitOutcome::Expired;
+        }
+        DeadlineWaitOutcome::Parked
+    }
+
+    /// Timer path. Claim the deadline first, then the waiter it belongs to; a
+    /// competing signal either loses cleanly or already owns the wake.
+    pub fn take_expired(&self, now: u64) -> Option<TaskId> {
+        let at = self.deadline.load(Ordering::Acquire);
+        if at == 0 || now < at {
+            return None;
+        }
+        if self.deadline.compare_exchange(at, 0, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return None;
+        }
+        let w = self.waiter.load(Ordering::Acquire);
+        if w == NO_WAITER {
+            return None;
+        }
+        if self.waiter.compare_exchange(w, NO_WAITER, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return None;
+        }
+        self.timeout_claim.store(w, Ordering::Release);
+        Some(w - 1)
+    }
+
+    /// Did the timer claim this task's notification waiter before it could park?
+    /// The observation is one-shot; the next timed wait clears any stale claim.
+    pub fn take_timeout_claim(&self, task: TaskId) -> bool {
+        self.timeout_claim.compare_exchange(task + 1, 0, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
     /// Takes the pending bits without waiting (zero when none).
     pub fn poll(&self) -> u64 { self.word.swap(0, Ordering::AcqRel) }
 
     /// The waiter stops waiting. False means a signal already claimed it.
     pub fn cancel_wait(&self, task: TaskId) -> bool {
-        self.waiter.compare_exchange(task + 1, NO_WAITER, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        let cancelled = self.waiter.compare_exchange(task + 1, NO_WAITER, Ordering::AcqRel, Ordering::Acquire).is_ok();
+        if cancelled { self.deadline.store(0, Ordering::Release); }
+        cancelled
     }
 
     pub fn waiter(&self) -> Option<TaskId> {
@@ -95,6 +189,8 @@ impl Notification {
     }
 
     pub fn pending(&self) -> u64 { self.word.load(Ordering::Acquire) }
+
+    pub fn armed_deadline(&self) -> u64 { self.deadline.load(Ordering::Acquire) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

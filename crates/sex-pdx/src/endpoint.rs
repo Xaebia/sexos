@@ -158,6 +158,11 @@ pub const OP_STATS: u64 = 10;
 pub const OP_SIGNAL: u64 = 1;
 pub const OP_NOTIFY_WAIT: u64 = 2;
 pub const OP_POLL: u64 = 3;
+/// Timed notification wait: rsi = deadline in ticks (1..=64). Returns the pending bits
+/// with status 0, or `E_TIMEOUT` when the one-waiter declaration expired.
+pub const OP_NOTIFY_WAIT_DEADLINE: u64 = 4;
+/// Four u64 notification wake-reason counters: entries, ready, timeout, spurious.
+pub const OP_NOTIFY_WAIT_STATS: u64 = 5;
 
 pub const E_BADMSG: u64 = 0xFFFF_FFFF_FFFF_FFF0;
 pub const E_RIGHTS: u64 = 0xFFFF_FFFF_FFFF_FFF1;
@@ -172,6 +177,8 @@ pub const E_GONE: u64 = 0xFFFF_FFFF_FFFF_FFF5;
 pub const E_BUSY: u64 = 0xFFFF_FFFF_FFFF_FFF6;
 /// The server restarted before answering; reconnect and retry idempotent calls.
 pub const E_RESTARTED: u64 = 0xFFFF_FFFF_FFFF_FFF7;
+/// A bounded notification wait reached its deadline before any bits were signalled.
+pub const E_TIMEOUT: u64 = 0xFFFF_FFFF_FFFF_FFF8;
 
 /// Capability rights bits matching `kernel::capability_table::rights`.
 pub const RIGHT_READ: u32 = 1 << 0;
@@ -361,4 +368,20 @@ pub fn notify(op: u64, slot: u32, value: u64) -> Result<u64, u64> {
             (e, _) => return Err(e),
         }
     }
+}
+
+/// Wait for notification bits with a bounded deadline (deadline in ticks, not an
+/// absolute tick value). Returns `E_TIMEOUT` on expiry; a signal that wins before
+/// the timer returns its bits. This call never silently re-arms itself.
+#[cfg(target_arch = "x86_64")]
+pub fn notify_wait_deadline(slot: u32, ticks: u64) -> Result<u64, u64> {
+    let (status, got) = raw(SYS_NOTIFY, OP_NOTIFY_WAIT_DEADLINE, slot, [ticks, 0, 0, 0]);
+    if status == 0 { Ok(got.words[0]) } else { Err(status) }
+}
+
+/// Notification deadline wake-reason counters exposed by the IPC v2 host probe.
+#[cfg(target_arch = "x86_64")]
+pub fn notify_wait_stats() -> Result<[u64; 4], u64> {
+    let (status, got) = raw(SYS_NOTIFY, OP_NOTIFY_WAIT_STATS, 0, [0; 4]);
+    if status == 0 { Ok(got.words) } else { Err(status) }
 }
