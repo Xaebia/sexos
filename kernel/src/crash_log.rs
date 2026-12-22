@@ -139,7 +139,7 @@ fn new_record(kind: Kind, pd: u32) -> Record {
 
 /// A service or program faulted and the kernel ended it.
 pub fn fault(pd: u32, vector: u64, rip: u64, addr: u64, error: u64, what: &str) {
-    let kind = if (1..=15).contains(&pd) { Kind::ServiceFault } else { Kind::ProgramFault };
+    let kind = if (1..=15).contains(&pd) || (50..=55).contains(&pd) { Kind::ServiceFault } else { Kind::ProgramFault };
     let mut r = new_record(kind, pd);
     r.vector = vector as u32;
     r.rip = rip;

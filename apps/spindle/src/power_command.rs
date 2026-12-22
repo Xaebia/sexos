@@ -173,7 +173,7 @@ pub fn fan_command(sb: &mut Scrollback) {
 
 /// `gpu nvidia auto|on|off|status|aml|reset`: hybrid graphics for the RTX 3070 the kernel
 /// parked in D3cold at boot. `auto` (the default) powers it while something uses it and
-/// parks it 10 s after the last use; `on` keeps it powered; `off` keeps it parked
+/// parks it 5 s after the last use (1.5 s on saver); `on` keeps it powered; `off` keeps it parked
 /// (integrated graphics only). sexacpi runs the firmware's `_ON`/`_OFF`; the kernel
 /// restores the saved PCI headers. `aml` logs the firmware's power methods. `reset` is
 /// the forced-reset test: the GPU service ends as if it died holding the card, then the
@@ -186,7 +186,7 @@ pub fn gpu_command(args: &[u8], sb: &mut Scrollback) {
     // `aml N`: page N of the firmware dump (in the index bits).
     let page = words.next().and_then(|w| core::str::from_utf8(w).ok()).and_then(|w| w.parse::<u8>().ok()).unwrap_or(0).min(63);
     let (mode, said) = match what {
-        Some(b"auto") => (p::DGPU_AUTO, "Hybrid graphics: the NVIDIA GPU powers on when something uses it and off 10 s after."),
+        Some(b"auto") => (p::DGPU_AUTO, "Hybrid graphics: the NVIDIA GPU powers on when something uses it and off 5 s after."),
         Some(b"on") => (p::DGPU_ON, "Asked the firmware to keep the NVIDIA GPU on."),
         Some(b"off") => (p::DGPU_OFF, "Asked the firmware to keep the NVIDIA GPU off (Intel graphics only)."),
         Some(b"aml") => (p::DGPU_AML | page << 2, "Logged one page of the firmware's GPU power methods: `hw sexacpi.gpu.aml` (the last line says how many pages)."),

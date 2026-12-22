@@ -947,6 +947,18 @@ fn lend_client(pd: &crate::capability::ProtectionDomain, slot: Option<u64>, clie
 }
 
 /// A frame of `pd`'s is lent to a device for a read (its pages must stay where they are).
+pub fn gpu_loans_active() -> bool {
+    let guard = STATE.lock();
+    guard.as_ref().is_some_and(|s| {
+        s.domains.iter().any(|d| {
+            d.pd == sex_pdx::nvidia_gpu::GPU_PD
+                && (d.window.pages_used() != 0
+                    || d.large.as_ref().is_some_and(|w| w.pages_used() != 0)
+                    || !d.loans.is_empty())
+        })
+    })
+}
+
 pub fn client_lent(pd: u32, frame: u64) -> bool {
     let guard = STATE.lock();
     guard.as_ref().is_some_and(|s| s.domains.iter().any(|d| d.loans.iter().any(|l| l.client == pd && l.frames.contains(&frame))))

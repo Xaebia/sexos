@@ -1,0 +1,2 @@
+change = 11
+reason = "Crossing merge: master f9a9dc025 (#1532 GPU compositor frames, #1523) and the mw5 n2-battery-life lane each fit the privileged ceiling alone; together the measured kernel-mode total is 11 lines over. No new code in this merge."

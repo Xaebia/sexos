@@ -83,7 +83,7 @@ pub(crate) unsafe fn laptop_poll() {
 /// off, then sleep entry), the panel goes dark, the CPUs prefer saving energy. The lid
 /// opening or the power button wakes the desktop.
 static mut LAPTOP_SLEEPING: bool = false;
-unsafe fn sleep_enter(by: &str) -> bool {
+pub(crate) unsafe fn sleep_enter(by: &str) -> bool {
     if LAPTOP_SLEEPING { return true; }
     if COMMAND_PALETTE_OPEN { toggle_command_palette(); }
     let r = sex_pdx::power::control(sex_pdx::power::CTL_SLEEP, 1);
@@ -91,7 +91,7 @@ unsafe fn sleep_enter(by: &str) -> bool {
     sex_pdx::serial_record!("[shell.sleep] enter=1 by={} ok={}", by, r.is_ok() as u8);
     r.is_ok()
 }
-unsafe fn sleep_exit(by: &str) {
+pub(crate) unsafe fn sleep_exit(by: &str) {
     if !LAPTOP_SLEEPING { return; }
     let r = sex_pdx::power::control(sex_pdx::power::CTL_SLEEP, 0);
     LAPTOP_SLEEPING = false;

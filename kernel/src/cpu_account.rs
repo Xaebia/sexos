@@ -67,6 +67,15 @@ pub fn core_view(core: usize, t: u64) -> Option<(u64, u32)> {
 
 fn named(pd: usize) -> bool { NAMES[pd][0].load(Ordering::Relaxed) != 0 }
 
+fn idle_wakeups_authorized(caller_pd: u32) -> bool {
+    let Some(pd) = crate::ipc::DOMAIN_REGISTRY.get(caller_pd) else { return false };
+    let rights = match pd.find_capability(sex_pdx::power::SLOT as u32).map(|c| c.data) {
+        Some(crate::capability::CapabilityData::Power(g)) if g.holder_pd == caller_pd => g.rights,
+        _ => 0,
+    };
+    wire::idle_wakeups_allowed(caller_pd, rights)
+}
+
 pub fn syscall(regs: &mut crate::interrupts::SyscallRegs) -> u64 {
     let caller = crate::core_local::CoreLocal::get().current_pd();
     let (op, arg, arg2) = (regs.rdi, regs.rsi, regs.rdx);
@@ -109,6 +118,12 @@ pub fn syscall(regs: &mut crate::interrupts::SyscallRegs) -> u64 {
         }
         wire::OP_KERNEL => crate::memory::kheap::syscall(regs, arg),
         wire::OP_PACKED => { (regs.rsi, regs.rdx) = crate::app_resources::packed(arg as u32); wire::OK }
+        wire::OP_IDLE_WAKEUPS => {
+            if !idle_wakeups_authorized(caller) { return wire::INVALID; }
+            let (entries, deep, irqs) = crate::hal::acpi::idle_wakeups();
+            (regs.rsi, regs.rdx, regs.r10, regs.r8) = (entries, t, deep, irqs);
+            wire::OK
+        }
         wire::OP_SET_NAME => {
             if caller == 0 || caller as usize >= DOMAINS || arg == 0 { return wire::INVALID; }
             NAMES[caller as usize][0].store(arg, Ordering::Relaxed);

@@ -181,8 +181,38 @@ struct Fixed {
     power_button_fixed: bool,
 }
 static FIXED: spin::Once<Fixed> = spin::Once::new();
-/// SLP_TYPa / SLP_TYPb for S5: from the DSDT bytes, or as the ACPI service read `\_S5`.
+/// SLP_TYPa / SLP_TYPb for S5 and S3: from the DSDT bytes, or as the ACPI service read `\_S5`/`\_S3`.
 static S5: AtomicU32 = AtomicU32::new(u32::MAX);
+static S3_TYP: AtomicU32 = AtomicU32::new(u32::MAX);
+static FACS_PHYS: AtomicU64 = AtomicU64::new(0);
+static S3_WAKE_PHYS: AtomicU64 = AtomicU64::new(0);
+static WAKE_MASK: AtomicU8 = AtomicU8::new(w::WAKE_ALL as u8);
+#[repr(align(64))]
+struct WakeLine(AtomicU64);
+static WAKE_LINE: WakeLine = WakeLine(AtomicU64::new(0));
+static LAST_INPUT_TICK: AtomicU64 = AtomicU64::new(0);
+
+/// Reserves one 4 KiB low physical page (`< 1 MiB`) for the ACPI S3 waking vector.
+pub fn s3_wake_usable(memmap: &limine::request::MemmapResponse) -> Option<u64> {
+    for e in memmap.entries().iter().filter(|e| e.type_ == 0) {
+        let start = e.base.max(0x8000);
+        let aligned = (start + 4095) & !4095;
+        let end = (e.base + e.length).min(0x9F000);
+        if aligned + 4096 <= end {
+            S3_WAKE_PHYS.store(aligned, Ordering::Release);
+            return Some(aligned);
+        }
+    }
+    None
+}
+
+pub fn note_input_activity() { LAST_INPUT_TICK.store(crate::apic::sync_ticks(), Ordering::Relaxed); }
+
+pub fn note_wake(bit: u8) {
+    if SLEEPING.load(Ordering::Acquire) && (WAKE_MASK.load(Ordering::Acquire) & bit) != 0 {
+        WAKE_LINE.0.fetch_or(bit as u64, Ordering::AcqRel);
+    }
+}
 static INFO: spin::Mutex<w::Info> = spin::Mutex::new(w::Info { flags: 0, idle_state: 1, idle_latency_us: 1, batteries: 0, lids: 0, thermal_zones: 0, i2c_hid: 0 });
 
 const PM1_PWRBTN: u64 = 1 << 8;
@@ -424,6 +454,7 @@ pub fn cpu_init_local() -> u64 {
                 let (highest, lowest) = (caps & 0xFF, (caps >> 24) & 0xFF);
                 note_highest(highest);
                 let has_epp = eax & (1 << 10) != 0;
+                if core == 0 { HWP_CAPS.store(lowest | (highest << 8) | ((has_epp as u64) << 16), Ordering::Release); }
                 let epp = if has_epp { (PROFILE_EPP[PROFILE.load(Ordering::Relaxed) as usize % 3] as u64) << 24 } else { 0 };
                 Msr::new(0x774).write(lowest | highest << 8 | epp); // IA32_HWP_REQUEST, desired = auto
                 if has_epp { EPP_MSR.store(0x774, Ordering::Relaxed); }
@@ -474,20 +505,63 @@ const PROFILE_EPP: [u8; 3] = [0x00, 0x80, 0xC0];
 static PROFILE: AtomicU8 = AtomicU8::new(w::PROFILE_BALANCED);
 /// The MSR holding the preference (HWP_REQUEST or CPPC_REQUEST), 0 if none.
 static EPP_MSR: AtomicU32 = AtomicU32::new(0);
+static HWP_CAPS: AtomicU64 = AtomicU64::new(0);
+static BOOT_PKG_POWER_LIMIT: AtomicU64 = AtomicU64::new(0);
+static PL1_CLAMPED: AtomicBool = AtomicBool::new(false);
 static PROFILE_EPOCH: AtomicU32 = AtomicU32::new(0);
 static PROFILE_APPLIED: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
-/// Writes the current profile's preference on this core, once per change.
+
+/// Clamps or restores Intel PL1/PL2 (MSR 0x610) when unlocked, plus HWP min/max/desired.
+fn apply_pl1_clamp(saver: bool) {
+    if this_core() != 0 || !is_intel_cpu() { return; }
+    let Some(unit) = crate::interrupts::rdmsr_safe(0x606) else { return };
+    let Some(cur) = crate::interrupts::rdmsr_safe(0x610) else { return };
+    let mut boot = BOOT_PKG_POWER_LIMIT.load(Ordering::Acquire);
+    if boot == 0 {
+        BOOT_PKG_POWER_LIMIT.store(cur, Ordering::Release);
+        boot = cur;
+    }
+    if boot & (1 << 63) != 0 { return; } // locked by firmware
+    if saver {
+        let pwr_unit = unit & 0xF;
+        let pl1_15w = (15u64 << pwr_unit).min(0x7FFF);
+        let pl2_25w = (25u64 << pwr_unit).min(0x7FFF);
+        let cur_pl1 = boot & 0x7FFF;
+        let cur_pl2 = (boot >> 32) & 0x7FFF;
+        let new_pl1 = if cur_pl1 == 0 { pl1_15w } else { cur_pl1.min(pl1_15w) };
+        let new_pl2 = if cur_pl2 == 0 { pl2_25w } else { cur_pl2.min(pl2_25w) };
+        let next = (boot & !(0x7FFF | (0x7FFF << 32))) | new_pl1 | (1 << 15) | (1 << 16) | (new_pl2 << 32) | (1 << 47) | (1 << 48);
+        if crate::interrupts::wrmsr_safe(0x610, next) { PL1_CLAMPED.store(true, Ordering::Release); }
+    } else if PL1_CLAMPED.swap(false, Ordering::AcqRel) {
+        let _ = crate::interrupts::wrmsr_safe(0x610, boot);
+    }
+}
+
+/// Writes the current profile's preference (and HWP min/max/desired + PL1 clamp) on this core.
 fn profile_apply_local() {
     let epoch = PROFILE_EPOCH.load(Ordering::Acquire);
     let slot = &PROFILE_APPLIED[(this_core() as usize) % 64];
     if slot.swap(epoch, Ordering::AcqRel) == epoch { return; }
+    let prof = PROFILE.load(Ordering::Relaxed) as usize % 3;
+    let sleeping = SLEEPING.load(Ordering::Relaxed);
+    let saver = sleeping || prof == w::PROFILE_SAVER as usize;
+    apply_pl1_clamp(saver);
     let msr = EPP_MSR.load(Ordering::Relaxed);
     if msr == 0 { return; }
-    let epp = PROFILE_EPP[PROFILE.load(Ordering::Relaxed) as usize % 3] as u64;
+    let epp = if sleeping { 0xFF } else { PROFILE_EPP[prof] as u64 };
     unsafe {
         let mut m = x86_64::registers::model_specific::Msr::new(msr);
-        let v = m.read();
-        m.write(v & !(0xFF << 24) | epp << 24);
+        let mut v = m.read();
+        v = (v & !(0xFF << 24)) | (epp << 24);
+        if msr == 0x774 {
+            let caps = HWP_CAPS.load(Ordering::Acquire);
+            let (low, high) = (caps & 0xFF, (caps >> 8) & 0xFF);
+            if high > low {
+                let max_perf = if saver { low + ((high - low) * 65) / 100 } else { high };
+                v = (v & !0xFFFF) | low | (max_perf << 8); // desired=0 (auto)
+            }
+        }
+        m.write(v);
     }
 }
 fn set_profile(p: u8) -> [u64; 5] {
@@ -511,6 +585,37 @@ pub fn idle() {
         let v = p.load(Ordering::Relaxed);
         t.add(sex_idle::State { hint: v as u32 & 0xFF, latency_us: (v >> 8) as u32, kind: (v >> 40) as u8 });
     }
+    let tickless = crate::apic::is_tsc_deadline();
+    if tickless {
+        let now = crate::apic::sync_ticks();
+        let earliest = crate::scheduler::earliest_self_wait_deadline();
+        let local_deferred = if core == 0 {
+            crate::program_workers::earliest_deadline()
+        } else if core as u32 == crate::smp::guest_core() {
+            crate::program_records::earliest_deadline()
+        } else {
+            u64::MAX
+        };
+        let max_ms = if core == 0 { sex_idle::IDLE_MAX_TIMEKEEPER_MS } else { sex_idle::IDLE_MAX_AP_MS };
+        let slack = if earliest <= local_deferred { 0 } else { 4 };
+        let sleep_ms = crate::scheduler::self_wait::tickless_sleep_coalesced_ms(
+            now, earliest, local_deferred, max_ms, sex_idle::COALESCE_GRID_MS, slack,
+        );
+        crate::apic::arm_oneshot_ms(sleep_ms);
+        // Dekker closure: re-read EARLIEST_SELF_WAIT after SeqCst store to NEXT_DEADLINE_TSC[0]
+        // so an AP arming a short self-wait never races between our load and arm_oneshot_ms.
+        if core == 0 {
+            let earliest2 = crate::scheduler::earliest_self_wait_deadline();
+            if earliest2 < earliest {
+                let slack2 = if earliest2 <= local_deferred { 0 } else { 4 };
+                let sleep_ms2 = crate::scheduler::self_wait::tickless_sleep_coalesced_ms(
+                    now, earliest2, local_deferred, max_ms, sex_idle::COALESCE_GRID_MS, slack2,
+                );
+                if sleep_ms2 < sleep_ms { crate::apic::arm_oneshot_ms(sleep_ms2); }
+            }
+        }
+    }
+    let tsc0 = if tickless { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
     let before = crate::apic::until_tick_us();
     let limit = PROFILE_IDLE_LIMIT_US[PROFILE.load(Ordering::Relaxed) as usize % 3];
     let pick = if t.is_empty() { None } else { sex_idle::choose(&t, &IDLE_HISTORY[core].lock(), before, limit) };
@@ -525,9 +630,14 @@ pub fn idle() {
             }
         }
     }
-    // The timer is periodic: a later reading above the earlier one means the tick came.
-    let after = crate::apic::until_tick_us();
-    let slept = if after > before { before + crate::apic::TICK_US.saturating_sub(after) } else { before - after };
+    let slept = if tickless {
+        crate::apic::arm_oneshot_ms(1);
+        crate::apic::tsc_to_us(unsafe { core::arch::x86_64::_rdtsc() }.saturating_sub(tsc0))
+    } else {
+        // The timer is periodic: a later reading above the earlier one means the tick came.
+        let after = crate::apic::until_tick_us();
+        if after > before { before + crate::apic::TICK_US.saturating_sub(after) } else { before - after }
+    };
     IDLE_HISTORY[core].lock().record(slept);
     if PHYS_CORE_OF[core].load(Ordering::Relaxed) == u32::MAX { record_phys_core(core); }
     if is_intel_tigerlake() {
@@ -545,6 +655,11 @@ pub fn idle_usage() -> ([u64; sex_idle::MAX + 1], usize) {
     for core in IDLE_USAGE.iter() { for (i, c) in core.iter().enumerate() { sum[i] += c.load(Ordering::Relaxed); } }
     (sum, IDLE_COUNT.load(Ordering::Acquire))
 }
+pub fn idle_wakeups() -> (u64, u64, u64) {
+    let (sum, n) = idle_usage();
+    let (entries, deep) = sex_idle::summarize_usage(&sum, n);
+    (entries, deep, crate::apic::timer_irqs())
+}
 
 static IS_TGL: AtomicU8 = AtomicU8::new(0);
 static PHYS_CORE_OF: [AtomicU32; 64] = [const { AtomicU32::new(u32::MAX) }; 64];
@@ -552,14 +667,81 @@ static CORE_RESIDENCY: [[AtomicU64; 3]; 64] = [const { [const { AtomicU64::new(0
 static PREV_RESIDENCY: spin::Mutex<Option<(u64, [u64; 8])>> = spin::Mutex::new(None);
 static PREV_CORE_C7: spin::Mutex<Option<[u64; 64]>> = spin::Mutex::new(None);
 static LAST_RESIDENCY_TICK: AtomicU64 = AtomicU64::new(0);
+static PREV_RAPL: spin::Mutex<Option<(u64, u64, u64, u64, u64)>> = spin::Mutex::new(None);
+static LAST_RAPL_SAMPLE: spin::Mutex<[u64; 5]> = spin::Mutex::new([w::OK, 0, 0, 0, 0]);
+fn is_intel_cpu() -> bool {
+    let l0 = cpuid(0, 0);
+    l0.ebx == u32::from_le_bytes(*b"Genu") && l0.edx == u32::from_le_bytes(*b"ineI") && l0.ecx == u32::from_le_bytes(*b"ntel")
+}
+fn is_amd_cpu() -> bool {
+    let l0 = cpuid(0, 0);
+    l0.ebx == u32::from_le_bytes(*b"Auth") && l0.edx == u32::from_le_bytes(*b"enti") && l0.ecx == u32::from_le_bytes(*b"cAMD")
+}
+
+fn rapl_idle_only() -> [u64; 5] {
+    let idle_secs = crate::apic::sync_ticks().saturating_sub(LAST_INPUT_TICK.load(Ordering::Relaxed)) / 1000;
+    let clamped = if PL1_CLAMPED.load(Ordering::Relaxed) { w::RAPL_PL1_CLAMPED } else { 0 };
+    [w::OK, 0, 0, 0, clamped | ((idle_secs.min(0xFFFF_FFFF)) << 16)]
+}
+/// Reads Intel RAPL (`0x606, 0x611, 0x639, 0x641, 0x619`) or AMD RAPL (`0xC001_0299..029B`).
+pub fn rapl_read(log_line: bool) -> [u64; 5] {
+    let now = crate::apic::sync_ticks();
+    let mut flags = rapl_idle_only()[4];
+    let (mut pkg_uj, mut pp0_uj, mut pp1_uj, mut dram_uj, mut pkg_raw_esu) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let hypervisor = cpuid(1, 0).ecx & (1 << 31) != 0;
+    let msrs = if !hypervisor && is_intel_cpu() { Some((0x606, 0x611, 0x639, 0x641, 0x619, w::RAPL_INTEL)) }
+        else if !hypervisor && is_amd_cpu() { Some((0xC001_0299, 0xC001_029B, 0xC001_029A, 0, 0, w::RAPL_AMD)) }
+        else { None };
+    if let Some((m_u, m_pkg, m_pp0, m_pp1, m_dram, vflag)) = msrs {
+        if let (Some(u), Some(pkg)) = (crate::interrupts::rdmsr_safe(m_u), crate::interrupts::rdmsr_safe(m_pkg)) {
+            let esu = ((u >> 8) & 0x1F) as u32;
+            let to_uj = |raw: u64| -> u64 { ((raw & 0xFFFF_FFFF) * 1_000_000) >> esu };
+            pkg_uj = to_uj(pkg);
+            pkg_raw_esu = (pkg & 0xFFFF_FFFF) | ((esu as u64) << 32);
+            flags |= vflag;
+            if let Some(v) = crate::interrupts::rdmsr_safe(m_pp0) { pp0_uj = to_uj(v); flags |= w::RAPL_PP0; }
+            if m_pp1 != 0 { if let Some(v) = crate::interrupts::rdmsr_safe(m_pp1) { pp1_uj = to_uj(v); flags |= w::RAPL_PP1; } }
+            if m_dram != 0 { if let Some(v) = crate::interrupts::rdmsr_safe(m_dram) { dram_uj = to_uj(v); flags |= w::RAPL_DRAM; } }
+        }
+    }
+    let mut prev = PREV_RAPL.lock();
+    let (mut pkg_mw, mut pp0_mw, mut pp1_mw, mut dram_mw) = (0u64, 0u64, 0u64, 0u64);
+    if flags & (w::RAPL_INTEL | w::RAPL_AMD) != 0 {
+        if let Some((pt, pp, p0, p1, pd)) = *prev {
+            let dt = now.saturating_sub(pt);
+            if dt >= 50 {
+                pkg_mw = pkg_uj.saturating_sub(pp) / dt;
+                pp0_mw = pp0_uj.saturating_sub(p0) / dt;
+                pp1_mw = pp1_uj.saturating_sub(p1) / dt;
+                dram_mw = dram_uj.saturating_sub(pd) / dt;
+                *prev = Some((now, pkg_uj, pp0_uj, pp1_uj, dram_uj));
+            } else {
+                let last = *LAST_RAPL_SAMPLE.lock();
+                return [w::OK, last[1], last[2], pkg_raw_esu, flags];
+            }
+        } else {
+            *prev = Some((now, pkg_uj, pp0_uj, pp1_uj, dram_uj));
+        }
+        if log_line {
+            let vendor = if flags & w::RAPL_INTEL != 0 { "intel" } else { "amd" };
+            serial_println!(
+                "[acpi.rapl] vendor={} pkg_mw={} pp0_mw={} pp1_mw={} dram_mw={} pl1_clamped={}",
+                vendor, pkg_mw, pp0_mw, pp1_mw, dram_mw, (flags & w::RAPL_PL1_CLAMPED != 0) as u8
+            );
+        }
+    }
+    let out = [w::OK, (pkg_mw & 0xFFFF_FFFF) | ((pp0_mw & 0xFFFF_FFFF) << 32), (pp1_mw & 0xFFFF_FFFF) | ((dram_mw & 0xFFFF_FFFF) << 32), pkg_raw_esu, flags];
+    *LAST_RAPL_SAMPLE.lock() = out;
+    out
+}
+
 fn is_intel_tigerlake() -> bool {
     match IS_TGL.load(Ordering::Relaxed) {
         1 => return false,
         2 => return true,
         _ => {}
     }
-    let l0 = cpuid(0, 0);
-    let intel = l0.ebx == u32::from_le_bytes(*b"Genu") && l0.edx == u32::from_le_bytes(*b"ineI") && l0.ecx == u32::from_le_bytes(*b"ntel");
+    let intel = is_intel_cpu();
     let sig = cpuid(1, 0).eax;
     let fam = (sig >> 8) & 0xF;
     let model = if fam == 6 || fam == 0xF { (((sig >> 16) & 0xF) << 4) | ((sig >> 4) & 0xF) } else { (sig >> 4) & 0xF };
@@ -570,9 +752,10 @@ fn is_intel_tigerlake() -> bool {
 /// Logs per-core (0x3FC/0x3FD/0x3FE) and package (PC2..PC10) residency MSRs plus deltas.
 fn log_idle_residency() {
     let n = IDLE_COUNT.load(Ordering::Acquire);
-    let now = crate::interrupts::TICKS.load(Ordering::Relaxed);
+    let now = crate::apic::sync_ticks();
     let prev = LAST_RESIDENCY_TICK.load(Ordering::Relaxed);
     if now.saturating_sub(prev) < 500 || LAST_RESIDENCY_TICK.compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed).is_err() { return; }
+    let _ = rapl_read(true);
     let (usage, _) = idle_usage();
     if is_intel_tigerlake() {
         use x86_64::registers::model_specific::Msr;
@@ -649,14 +832,16 @@ pub fn init(rsdp: u64, hhdm: u64) {
     let boot_arch = { fadt.iapc_boot_arch };
     crate::pci_power::ASPM_FORBIDDEN.store(boot_arch.dont_enable_pcie_aspm(), Ordering::Release);
 
-    // \_S5 from the DSDT bytes: shut down works even if AML cannot run.
+    // \_S5 and \_S3 from the DSDT bytes: shut down and S3 work even if AML cannot run.
     if let Ok(dsdt) = tables.dsdt() {
         let header = core::mem::size_of::<acpi::sdt::SdtHeader>();
         if dsdt.length as usize > header {
             let bytes = unsafe { core::slice::from_raw_parts(phys::<u8>(dsdt.phys_address + header), dsdt.length as usize - header) };
             if let Some((a, b)) = w::s5_from_dsdt(bytes) { S5.store(a as u32 | (b as u32) << 8, Ordering::Release); }
+            if let Some((a, b)) = w::s3_from_dsdt(bytes) { S3_TYP.store(a as u32 | (b as u32) << 8, Ordering::Release); }
         }
     }
+    if let Ok(facs) = fadt.facs_address() { FACS_PHYS.store(facs as u64, Ordering::Release); }
     drop(fadt);
 
     // ACPI mode: firmware hands the fixed events to us and raises the SCI for them.
@@ -775,12 +960,20 @@ pub fn sci() {
     let status = pm1_status_read(f);
     if status & PM1_PWRBTN != 0 {
         pm1_status_clear(f, PM1_PWRBTN);
+        if SLEEPING.load(Ordering::Acquire) {
+            note_wake(w::WAKE_PWRBTN as u8);
+            return;
+        }
         // The desktop shows its power dialog; a press it never took shuts down anyway.
         let to_desktop = BUTTON_CLAIMED.load(Ordering::Acquire) && !BUTTON_PRESSED.swap(true, Ordering::AcqRel);
         serial_println!("[acpi.power_button] pressed=1 to_desktop={}", to_desktop as u8);
         if to_desktop { wake_desktop(); } else { begin(w::OFF, "power_button"); }
     }
-    if status & PM1_WAK != 0 { pm1_status_clear(f, PM1_WAK); }
+    if status & PM1_WAK != 0 {
+        pm1_status_clear(f, PM1_WAK);
+        note_wake(w::WAKE_LID as u8);
+    }
+    if SLEEPING.load(Ordering::Acquire) { note_wake(w::WAKE_LID as u8); }
 }
 
 fn stop_everything() {
@@ -846,7 +1039,7 @@ fn read_sensors(take_button: bool) -> [u64; 5] {
         Some(words) => [w::OK, words[0], words[1], words[2], 0],
         None => w::Sensors::default().encode(),
     };
-    r[2] = r[2] & !(7 << 20 | 3 << 24) | (PROFILE.load(Ordering::Relaxed) as u64 + 1) << 20 | (SLEEPING.load(Ordering::Relaxed) as u64) << 25;
+    r[2] = r[2] & !(7 << 20 | 3 << 24 | 1 << 34) | (PROFILE.load(Ordering::Relaxed) as u64 + 1) << 20 | (SLEEPING.load(Ordering::Relaxed) as u64) << 25 | ((crate::boot_option("psr=0") || crate::safe_start()) as u64) << 34;
     let pressed = if take_button { BUTTON_PRESSED.swap(false, Ordering::AcqRel) } else { BUTTON_PRESSED.load(Ordering::Acquire) };
     if pressed { r[2] |= 1 << 24; }
     r
@@ -887,15 +1080,25 @@ fn control(caller: u32, word: u64) -> [u64; 5] {
             if SLEEPING.swap(value == 1, Ordering::AcqRel) == (value == 1) { return [w::OK, 0, 0, 0, 0]; }
             PROFILE_EPOCH.fetch_add(1, Ordering::AcqRel);
             profile_apply_local();
-            // Devices go down before the firmware's sleep entry and come back after its exit.
-            if value == 1 { crate::pci_power::tell_drivers(true); }
-            // Without the ACPI service the desktop still sleeps (dark, energy preferred).
+            if value == 1 {
+                if let Err(veto_pd) = crate::pci_power::tell_drivers(true, w::DEFAULT_SLEEP_TIERS) {
+                    SLEEPING.store(false, Ordering::Release);
+                    PROFILE_EPOCH.fetch_add(1, Ordering::AcqRel);
+                    profile_apply_local();
+                    return [w::BUSY, veto_pd as u64, 0, 0, 0];
+                }
+            }
             let queued = queue_control(word)[0] == w::OK;
             serial_println!("[acpi.sleep] enter={} firmware_told={}", value, queued as u8);
-            // Idle entries per state since boot ([hlt, then MWAIT states by latency]).
             let (usage, n) = idle_usage();
             serial_println!("[acpi.idle.usage] states={} entries={:?}", n, &usage[..=n]);
-            if value == 0 { crate::pci_power::tell_drivers(false); }
+            if value == 1 && !queued {
+                let r = sleep_commit(w::SLEEP_TARGET_S0IX, w::WAKE_ALL, w::DEFAULT_SLEEP_TIERS);
+                return r;
+            }
+            if value == 0 {
+                let _ = crate::pci_power::tell_drivers(false, w::DEFAULT_SLEEP_TIERS);
+            }
             [w::OK, 0, 0, 0, 0]
         }
         w::CTL_CHARGE if !w::charge_value_ok(value) => [w::INVALID, 0, 0, 0, 0],
@@ -962,7 +1165,13 @@ pub fn invoke(pd: &crate::capability::ProtectionDomain, slot: u64, op: u64, arg:
             [w::OK, 0, 0, 0, 0]
         }
         w::SENSORS if has(w::SENSE) || has(w::REQUEST) => read_sensors(has(w::REQUEST)),
+        w::RAPL => match w::rapl_access(grant.rights) { w::RaplAccess::Full => rapl_read(false), w::RaplAccess::IdleOnly => rapl_idle_only(), w::RaplAccess::Denied => denied },
         w::CONTROL if has(w::REQUEST) || (has(w::PROFILE) && matches!(arg & 0xFF, w::CTL_PROFILE | w::CTL_THERMAL_PROFILE..=w::CTL_DGPU_USE)) => control(pd.id, arg),
+        w::FW_SLEEP_COMMIT if has(w::FIRMWARE) => sleep_commit(arg, arg2, arg3),
+        w::FW_S3_TYP if has(w::FIRMWARE) => {
+            if arg != u64::MAX { S3_TYP.store((arg & 7) as u32 | (((arg >> 8) & 7) as u32) << 8, Ordering::Release); }
+            [w::OK, (S3_TYP.load(Ordering::Acquire) != u32::MAX && FACS_PHYS.load(Ordering::Acquire) != 0 && S3_WAKE_PHYS.load(Ordering::Acquire) != 0) as u64, 0, 0, 0]
+        }
         w::FW_CONTROL if has(w::FIRMWARE) => fw_control(),
         w::FW_TABLE if has(w::FIRMWARE) => fw_table(arg, arg2),
         w::FW_IO if has(w::FIRMWARE) => fw_io(arg, arg2),
@@ -979,7 +1188,279 @@ pub fn invoke(pd: &crate::capability::ProtectionDomain, slot: u64, op: u64, arg:
             [w::OK, 0, 0, 0, 0]
         }
         w::OFF | w::RESTART | w::READY | w::SENSORS | w::CONTROL | w::TRIAL_WATCH => denied,
-        w::FW_TABLE | w::FW_IO | w::FW_MEM | w::FW_PCI | w::FW_INVENTORY | w::FW_IDLE | w::FW_SENSORS | w::FW_DGPU | w::FW_CONTROL | w::FW_HOTPLUG => denied,
+        w::FW_TABLE | w::FW_IO | w::FW_MEM | w::FW_PCI | w::FW_INVENTORY | w::FW_IDLE | w::FW_SENSORS | w::FW_DGPU | w::FW_CONTROL | w::FW_HOTPLUG | w::FW_SLEEP_COMMIT | w::FW_S3_TYP => denied,
         _ => [w::INVALID, 0, 0, 0, 0],
     }
+}
+
+/// Quiescent s2idle MWAIT loop and ACPI S3 waking vector entry/resume.
+fn sleep_commit(target: u64, wake_mask: u64, tier_order: u64) -> [u64; 5] {
+    if !SLEEPING.swap(true, Ordering::AcqRel) {
+        PROFILE_EPOCH.fetch_add(1, Ordering::AcqRel);
+        profile_apply_local();
+        if let Err(veto_pd) = crate::pci_power::tell_drivers(true, tier_order) {
+            SLEEPING.store(false, Ordering::Release);
+            PROFILE_EPOCH.fetch_add(1, Ordering::AcqRel);
+            profile_apply_local();
+            return [w::BUSY, veto_pd as u64, 0, 0, 0];
+        }
+    }
+    if let Some(veto_pd) = crate::pci_power::check_sleep_veto() {
+        let _ = crate::pci_power::rollback_quiesced();
+        SLEEPING.store(false, Ordering::Release);
+        PROFILE_EPOCH.fetch_add(1, Ordering::AcqRel);
+        profile_apply_local();
+        return [w::BUSY, veto_pd as u64, 0, 0, 0];
+    }
+    let start = crate::apic::sync_ticks();
+    WAKE_MASK.store((wake_mask as u8) & (w::WAKE_ALL as u8), Ordering::Release);
+    WAKE_LINE.0.store(0, Ordering::Release);
+    let _parked = crate::smp::park_aps();
+    crate::apic::stop_local_timer();
+    let s3_ok = target == w::SLEEP_TARGET_S3
+        && S3_TYP.load(Ordering::Acquire) != u32::MAX
+        && FACS_PHYS.load(Ordering::Acquire) != 0
+        && S3_WAKE_PHYS.load(Ordering::Acquire) != 0;
+    let resumed_via_s3 = s3_ok && s3_enter_and_resume();
+    let wake_src = if resumed_via_s3 {
+        let wp = S3_WAKE_PHYS.load(Ordering::Acquire);
+        crate::smp::s3_reset_aps(wp, HHDM.load(Ordering::Relaxed) + wp);
+        w::WAKE_PWRBTN
+    } else {
+        s2idle_mwait_loop()
+    };
+    cpu_init_local();
+    crate::apic::resume_local_timer();
+    if !resumed_via_s3 { crate::smp::unpark_aps(); }
+    SLEEPING.store(false, Ordering::Release);
+    PROFILE_EPOCH.fetch_add(1, Ordering::AcqRel);
+    profile_apply_local();
+    let _ = crate::pci_power::tell_drivers(false, tier_order);
+    note_input_activity();
+    wake_desktop();
+    let elapsed = crate::apic::sync_ticks().saturating_sub(start);
+    serial_println!("[acpi.sleep.wake] target={} wake_src={:#x} elapsed_ms={}", if resumed_via_s3 { "s3" } else { "s0ix" }, wake_src, elapsed);
+    [w::OK, wake_src, elapsed, 0, 0]
+}
+
+fn s2idle_mwait_loop() -> u64 {
+    let n = IDLE_COUNT.load(Ordering::Acquire);
+    let hint = (n > 0).then(|| IDLE_PACKED[n - 1].load(Ordering::Relaxed) as u32 & 0xFF);
+    let line = &WAKE_LINE.0 as *const AtomicU64;
+    x86_64::instructions::interrupts::disable();
+    while WAKE_LINE.0.load(Ordering::Acquire) == 0 && SLEEPING.load(Ordering::Acquire) {
+        if let Some(h) = hint {
+            unsafe { core::arch::asm!("monitor", in("rax") line, in("ecx") 0, in("edx") 0, options(nostack)); }
+            if WAKE_LINE.0.load(Ordering::Acquire) != 0 || !SLEEPING.load(Ordering::Acquire) { break; }
+            unsafe { core::arch::asm!("sti", "mwait", in("eax") h, in("ecx") 1, options(nostack)); }
+        } else {
+            x86_64::instructions::interrupts::enable_and_hlt();
+        }
+        x86_64::instructions::interrupts::disable();
+    }
+    x86_64::instructions::interrupts::enable();
+    WAKE_LINE.0.load(Ordering::Acquire)
+}
+
+extern "C" fn s3_write_hw() {
+    let Some(f) = FIXED.get() else { return };
+    let s3 = S3_TYP.load(Ordering::Acquire);
+    let (a, b) = ((s3 & 7) as u64, ((s3 >> 8) & 7) as u64);
+    pm1_status_clear(f, PM1_WAK);
+    if let Some(g) = &f.sleep_cnt {
+        gas_write(g, (a << 2) | (1 << 5));
+    } else {
+        for en in [0, PM1_SLP_EN] {
+            for (g, typ) in [(f.pm1a_cnt, a), (f.pm1b_cnt, b)] {
+                let Some(g) = g else { continue };
+                let v = gas_read(&g).unwrap_or(0) & !(7 << 10 | PM1_SLP_EN);
+                gas_write(&g, v | typ << 10 | en);
+            }
+        }
+    }
+    stall_us(100_000);
+}
+
+fn s3_enter_and_resume() -> bool {
+    use x86_64::registers::model_specific::Msr;
+    let Some(_f) = FIXED.get() else { return false };
+    let wake_phys = S3_WAKE_PHYS.load(Ordering::Acquire);
+    let facs_phys = FACS_PHYS.load(Ordering::Acquire);
+    let s3 = S3_TYP.load(Ordering::Acquire);
+    if wake_phys == 0 || facs_phys == 0 || s3 == u32::MAX { return false; }
+
+    let hhdm = HHDM.load(Ordering::Relaxed);
+    let mut ioapic_buf = [[0u64; 24]; 4];
+    unsafe { crate::apic::ioapic_snapshot(hhdm, true, &mut ioapic_buf); }
+
+    let (saved_frame, saved_cr3_flags) = x86_64::registers::control::Cr3::read_raw();
+    let saved_cr3 = saved_frame.start_address().as_u64() | (saved_cr3_flags as u64 & 0xFFF);
+    let root_cr3 = crate::views::root_table();
+    let trans_cr3 = if root_cr3 < (1u64 << 32) { root_cr3 } else { crate::smp::saved_cr_regs().1 };
+    if trans_cr3 == 0 || trans_cr3 >= (1u64 << 32) { return false; }
+    let (lstar, star, sfmask, kgs) = unsafe {
+        (Msr::new(0xC000_0082).read(), Msr::new(0xC000_0081).read(), Msr::new(0xC000_0084).read(), Msr::new(0xC000_0102).read())
+    };
+    let (fs_base, gs_base, pat, apic_base) = unsafe {
+        (Msr::new(0xC000_0100).read(), Msr::new(0xC000_0101).read(), Msr::new(0x277).read(), Msr::new(0x1B).read())
+    };
+
+    let wake_va = hhdm + wake_phys;
+    let src = s3_trampoline_16 as *const u8;
+    let len = (s3_trampoline_end as usize).saturating_sub(src as usize);
+    if len > 0x100 { return false; }
+    unsafe {
+        core::ptr::write_bytes(wake_va as *mut u8, 0, 4096);
+        core::ptr::copy_nonoverlapping(src, wake_va as *mut u8, len);
+        core::ptr::write_unaligned((wake_va + 0x110) as *mut u16, 31);
+        core::ptr::write_unaligned((wake_va + 0x112) as *mut u32, (wake_phys + 0x120) as u32);
+        let gdt = (wake_va + 0x120) as *mut u64;
+        *gdt.add(0) = 0;
+        *gdt.add(1) = 0x00CF_9A00_0000_FFFF;
+        *gdt.add(2) = 0x00CF_9200_0000_FFFF;
+        *gdt.add(3) = 0x00AF_9A00_0000_FFFF;
+        core::ptr::write_volatile((wake_va + 0x100) as *mut u64, 0);
+        core::ptr::write_volatile((wake_va + 0x108) as *mut u32, trans_cr3 as u32);
+        core::ptr::write_volatile((wake_va + 0x160) as *mut u64, root_cr3);
+        let facs = (hhdm + facs_phys) as *mut acpi::sdt::facs::Facs;
+        (*facs).firmware_waking_vector = wake_phys as u32;
+        (*facs).x_firmware_waking_vector = 0;
+    }
+
+    x86_64::instructions::interrupts::disable();
+    let resumed = unsafe { s3_save_ctx_and_sleep(wake_va, s3_write_hw) };
+    if resumed == 0 {
+        x86_64::instructions::interrupts::enable();
+        return false;
+    }
+
+    // Returned from S3 waking vector: restore BSP CPU/MSRs/GsBase/GDT/IDT/LAPIC/IOAPIC.
+    unsafe {
+        let (cr0, _, cr4, efer, xcr0) = crate::smp::saved_cr_regs();
+        use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
+        use x86_64::registers::model_specific::{Efer, EferFlags};
+        if efer != 0 { Efer::write(EferFlags::from_bits_truncate(efer)); }
+        if cr0 != 0 { Cr0::write(Cr0Flags::from_bits_truncate(cr0)); }
+        if cr4 != 0 { Cr4::write(Cr4Flags::from_bits_truncate(cr4)); }
+        if xcr0 != 0 {
+            x86_64::registers::xcontrol::XCr0::write(x86_64::registers::xcontrol::XCr0Flags::from_bits_truncate(xcr0));
+        }
+        Msr::new(0x277).write(pat);
+        Msr::new(0xC000_0081).write(star);
+        Msr::new(0xC000_0082).write(lstar);
+        Msr::new(0xC000_0084).write(sfmask);
+        Msr::new(0xC000_0100).write(fs_base);
+        Msr::new(0xC000_0101).write(gs_base);
+        Msr::new(0xC000_0102).write(kgs);
+        core::arch::asm!("mov cr3, {}", in(reg) saved_cr3, options(nostack, preserves_flags));
+        crate::gdt::reload_bsp();
+        crate::interrupts::init_idt();
+        Msr::new(0x1B).write(apic_base);
+        crate::apic::enable_local();
+        crate::apic::ioapic_snapshot(hhdm, false, &mut ioapic_buf);
+        if let Some(f) = FIXED.get() { pm1_status_clear(f, PM1_WAK); }
+    }
+    x86_64::instructions::interrupts::enable();
+    true
+}
+
+core::arch::global_asm!(
+    ".global s3_trampoline_16, s3_trampoline_end, s3_save_ctx_and_sleep",
+    ".code16",
+    "s3_trampoline_16:",
+    "cli",
+    "cld",
+    "mov ax, cs",
+    "mov ds, ax",
+    "mov ss, ax",
+    "mov sp, 0x0f00",
+    "movzx ebx, ax",
+    "shl ebx, 4",
+    "data32 lgdt [0x0110]",
+    "mov eax, cr0",
+    "or eax, 1",
+    "mov cr0, eax",
+    "mov eax, ebx",
+    ".att_syntax prefix",
+    "addl $2f - s3_trampoline_16, %eax",
+    ".intel_syntax noprefix",
+    ".att_syntax prefix",
+    "pushl $0x08",
+    ".intel_syntax noprefix",
+    "push eax",
+    "data32 retf",
+    ".code32",
+    "2:",
+    "mov eax, 0x10",
+    "mov ds, ax",
+    "mov es, ax",
+    "mov ss, ax",
+    "mov eax, cr4",
+    "or eax, 0x20",
+    "mov cr4, eax",
+    "mov eax, [ebx + 0x108]",
+    "mov cr3, eax",
+    "mov ecx, 0xC0000080",
+    "rdmsr",
+    "or eax, 0x900",
+    "wrmsr",
+    "mov eax, cr0",
+    "or eax, 0x80000001",
+    "mov cr0, eax",
+    "mov eax, ebx",
+    // add eax, imm32 (05 id) and push imm8 (6a ib), written as bytes: LLVM's assembler
+    // takes the label difference as a memory operand and emits these 16-bit after .code32.
+    ".byte 0x05",
+    ".long 3f - s3_trampoline_16",
+    ".byte 0x6a, 0x18",
+    "push eax",
+    "retf",
+    ".code64",
+    "3:",
+    "mov ebx, ebx",
+    "mov rax, [rbx + 0x160]",
+    "mov cr3, rax",
+    "mov rdi, [rbx + 0x100]",
+    "test rdi, rdi",
+    "jnz 6f",
+    "mov rsp, [rbx + 0x140]",
+    "mov rax, [rbx + 0x148]",
+    "jmp rax",
+    "6:",
+    "mov rsp, [rbx + 0x150]",
+    "mov rax, [rbx + 0x158]",
+    "jmp rax",
+    "s3_trampoline_end:",
+    "s3_save_ctx_and_sleep:",
+    "pushfq",
+    "push rbx",
+    "push rbp",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "mov [rdi + 0x140], rsp",
+    "lea rax, [rip + 4f]",
+    "mov [rdi + 0x148], rax",
+    "wbinvd",
+    "call rsi",
+    "xor eax, eax",
+    "jmp 5f",
+    "4:",
+    "mov eax, 1",
+    "5:",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbp",
+    "pop rbx",
+    "popfq",
+    "ret",
+);
+
+extern "C" {
+    fn s3_trampoline_16();
+    fn s3_trampoline_end();
+    fn s3_save_ctx_and_sleep(wake_va: u64, write_fn: extern "C" fn()) -> u64;
 }

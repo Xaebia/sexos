@@ -20,6 +20,28 @@
 pub const MAX: usize = 6;
 /// Samples of history per core.
 pub const SAMPLES: usize = 8;
+/// Maximum tickless sleep duration for the timekeeper (core 0) and AP cores (ms).
+/// Caps wakeups when no tighter user/deferred deadline is armed (4 Hz BSP, 1 Hz AP).
+pub const IDLE_MAX_TIMEKEEPER_MS: u64 = 250;
+pub const IDLE_MAX_AP_MS: u64 = 1_000;
+/// 16 ms (~60 Hz frame) coalescing grid so deferred timer polls wake together in PC8/PC10.
+pub const COALESCE_GRID_MS: u64 = 16;
+
+/// Sums `[hlt, table order...]` idle usage counters into `(total_entries, deep_c_entries)`.
+pub fn summarize_usage(counts: &[u64; MAX + 1], active_states: usize) -> (u64, u64) {
+    let top = active_states.min(MAX);
+    let entries: u64 = counts[..=top].iter().sum();
+    let deep = if top >= 2 { counts[2..=top].iter().sum() } else if top == 1 { counts[1] } else { 0 };
+    (entries, deep)
+}
+
+/// Wakeups per second scaled by 100 (e.g. 1250 = 12.50 wakeups/s).
+pub fn wakeups_per_s_x100(delta_wakeups: u64, elapsed_ms: u64) -> u64 {
+    if elapsed_ms == 0 {
+        return 0;
+    }
+    ((delta_wakeups as u128 * 100_000) / elapsed_ms as u128) as u64
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct State {
@@ -188,6 +210,16 @@ mod tests {
         assert_eq!(choose(&t, &h, 100, 500), None);
         // Performance profile limit (100 us): caps at C6 (85 us) even with 1 ms ahead.
         assert_eq!(choose(&t, &h, 1000, 100), Some(0));
+    }
+
+    #[test]
+    fn summarize_usage_totals_and_wakeups_rate() {
+        let counts = [10, 20, 30, 40, 999, 0, 0];
+        assert_eq!(summarize_usage(&counts, 3), (100, 70));
+        assert_eq!(summarize_usage(&counts, 1), (30, 20));
+        assert_eq!(summarize_usage(&counts, 0), (10, 0));
+        assert_eq!(wakeups_per_s_x100(40, 2_000), 2_000);
+        assert_eq!(wakeups_per_s_x100(40, 0), 0);
     }
 
     /// A fixed-size vector for comparing without alloc.

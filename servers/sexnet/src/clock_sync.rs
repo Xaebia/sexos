@@ -2,12 +2,9 @@
 //! Network time (`sex_pdx::network_time`): once the open side is up, ask a time server
 //! over SNTP and set civil time; again every hour, sooner after a failure. The kernel
 //! keeps the CMOS reading and applies the step; sexnet is its one time keeper.
-use crate::jobs::Identity;
 use sex_net::{Address, Engine};
 use sex_pdx::network_time as n;
 
-/// sexnet's own hold on the resolver and on a UDP socket of the open side.
-pub const SELF: Identity = Identity { pd: u32::MAX, task: u32::MAX };
 const RESOLVE_MS: u64 = 5_000;
 const REPLY_MS: u64 = 3_000;
 /// After a failure: 1 min, doubling to the hourly check.
@@ -16,7 +13,7 @@ const RETRY_MS: u64 = 60_000;
 const STEP_MS: i64 = 50;
 
 #[derive(Clone, Copy)]
-enum Stage { Idle, Resolving { since: u64 }, Waiting { socket: usize, query: sex_ntp::Query, sent: u64, since: u64, server: Address } }
+enum Stage { Idle, Resolving { since: u64, query_id: u16 }, Waiting { socket: usize, query: sex_ntp::Query, sent: u64, since: u64, server: Address } }
 pub struct Sync { enabled: bool, stage: Stage, next_at: u64, backoff: u64, state: n::State, step: i64, synced_at: Option<u64> }
 
 impl Sync {
@@ -41,29 +38,24 @@ impl Sync {
         self.backoff = (self.backoff * 2).min(n::RESYNC_MS);
         self.stage = Stage::Idle;
     }
-    /// One turn. `resolving` is the open side's one resolver question; `socket` gives a
+    /// One turn. Uses its own concurrent DNS slot in `engine`; `socket` gives a
     /// UDP socket held for sexnet (and `release` lets it go).
-    pub fn turn(&mut self, engine: &mut Engine<'static>, now: u64, resolving: &mut Option<(Identity, u64)>,
+    pub fn turn(&mut self, engine: &mut Engine<'static>, now: u64,
         socket: &mut dyn FnMut(&mut Engine<'static>) -> Option<usize>, release: &mut dyn FnMut(&mut Engine<'static>, usize)) {
         match self.stage {
             Stage::Idle => {
                 if !self.enabled || now < self.next_at || !engine.open_ready() { return; }
-                // Programs' questions come first: ask when the resolver is free.
-                if resolving.is_some_and(|(o, at)| o != SELF && now.saturating_sub(at) < RESOLVE_MS) { return; }
-                if engine.open_resolve_all(n::SERVER).is_err() { return self.failed(now, "resolve"); }
-                *resolving = Some((SELF, now));
+                let six = engine.open_global6().is_some();
+                let Ok(query_id) = engine.open_resolve_slot(n::SERVER, six) else { return self.failed(now, "resolve"); };
                 self.state = n::State::Asking;
-                self.stage = Stage::Resolving { since: now };
+                self.stage = Stage::Resolving { since: now, query_id };
             }
-            Stage::Resolving { since } => {
-                // A program asked meanwhile and took the resolver: ask again shortly.
-                if resolving.map(|(o, _)| o) != Some(SELF) { self.stage = Stage::Idle; self.next_at = now + 10_000; return; }
-                let found = match engine.open_resolved_all() {
+            Stage::Resolving { since, query_id } => {
+                let found = match engine.open_resolved_slot(query_id) {
                     Ok(None) if now.saturating_sub(since) < RESOLVE_MS => return,
-                    Ok(Some(found)) => found,
-                    _ => { *resolving = None; return self.failed(now, "no_server"); }
+                    Ok(Some(found)) => { engine.open_release_slot(query_id); found }
+                    _ => { engine.open_release_slot(query_id); return self.failed(now, "no_server"); }
                 };
-                *resolving = None;
                 let Some(server) = engine.open_answer_order(found).next() else { return self.failed(now, "no_server") };
                 let Some(k) = socket(engine) else { return self.failed(now, "socket") };
                 if engine.open_udp_bind(k, 0).is_err() { release(engine, k); return self.failed(now, "bind"); }

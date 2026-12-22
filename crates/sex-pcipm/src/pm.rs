@@ -11,13 +11,21 @@ use crate::{find_cap, find_ext_cap, pcie, reg, Bdf, Config};
 
 pub const D0: u8 = 0;
 pub const D3HOT: u8 = 3;
+pub const D3COLD: u8 = 4;
 
 const PMCSR: u16 = 4;
 const PMCSR_STATE: u32 = 3;
 const PMCSR_NO_SOFT_RESET: u32 = 1 << 3;
+const PMCSR_PME_EN: u32 = 1 << 8;
 const PMCSR_PME_STATUS: u32 = 1 << 15;
+const PMC_PME_D3HOT: u32 = 1 << 30;
+const PMC_PME_D3COLD: u32 = 1 << 31;
 /// D0 <-> D3hot recovery time (PCI PM 1.2, table 18).
 pub const D3HOT_DELAY_US: u32 = 10_000;
+/// Link/device stabilization budget after D3cold power-on (PCIe 6.6.1: 100 ms).
+pub const D3COLD_DELAY_US: u32 = 100_000;
+/// Maximum milliseconds to poll for config space readiness after D3cold power-on.
+pub const D3COLD_WAIT_MS: u32 = 1_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -145,4 +153,113 @@ pub fn set_state<C: Config + ?Sized>(c: &mut C, f: Bdf, to: u8, saved: &mut Opti
         if let Some(s) = saved.as_ref() { restore(c, f, s); t.restored = true; }
     }
     Ok(t)
+}
+
+/// True when the function's PMC capability advertises `PME#` generation from D3hot.
+pub fn supports_pme_d3hot<C: Config + ?Sized>(c: &mut C, f: Bdf) -> bool {
+    let Some(at) = find_cap(c, f, reg::CAP_PM) else { return false };
+    c.read(f, at) & PMC_PME_D3HOT != 0
+}
+
+/// True when the function's PMC capability advertises `PME#` generation from D3cold.
+pub fn supports_pme_d3cold<C: Config + ?Sized>(c: &mut C, f: Bdf) -> bool {
+    let Some(at) = find_cap(c, f, reg::CAP_PM) else { return false };
+    c.read(f, at) & PMC_PME_D3COLD != 0
+}
+
+/// Arms or clears `PMCSR.PME_EN` (also clearing any sticky `PME_Status` W1C bit).
+pub fn set_pme<C: Config + ?Sized>(c: &mut C, f: Bdf, enable: bool) -> bool {
+    let Some(at) = find_cap(c, f, reg::CAP_PM) else { return false };
+    let csr = c.read(f, at + PMCSR);
+    let next = if enable { csr | PMCSR_PME_EN } else { csr & !PMCSR_PME_EN } | PMCSR_PME_STATUS;
+    c.write(f, at + PMCSR, next);
+    true
+}
+
+/// Runtime D3hot helper for idle devices: configures `PME_EN` when `pme_wake` is
+/// requested and supported, then moves `f` between D0 and D3hot cleanly.
+pub fn runtime_d3hot<C: Config + ?Sized>(
+    c: &mut C,
+    f: Bdf,
+    enter: bool,
+    pme_wake: bool,
+    saved: &mut Option<Saved>,
+) -> Result<Transition, Error> {
+    if enter {
+        let want_pme = pme_wake && supports_pme_d3hot(c, f);
+        if want_pme {
+            let _ = set_pme(c, f, true);
+        }
+        set_state(c, f, D3HOT, saved)
+    } else {
+        let t = set_state(c, f, D0, saved)?;
+        let _ = set_pme(c, f, false);
+        Ok(t)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColdTransition {
+    pub from: u8,
+    pub to: u8,
+    pub cold: bool,
+    pub restored: bool,
+    pub waited_ms: u32,
+}
+
+/// Moves `f` from D0 to D3cold (saving config, entering D3hot, then calling `cut_power`).
+/// If `cut_power` returns false or the device still answers config cycles, it remains safely in D3hot.
+pub fn enter_d3cold<C: Config + ?Sized>(
+    c: &mut C,
+    f: Bdf,
+    pme_wake: bool,
+    saved: &mut Option<Saved>,
+    mut cut_power: impl FnMut(&mut C) -> bool,
+) -> Result<ColdTransition, Error> {
+    let want_pme = pme_wake && (supports_pme_d3hot(c, f) || supports_pme_d3cold(c, f));
+    if want_pme { let _ = set_pme(c, f, true); }
+    let t = set_state(c, f, D3HOT, saved)?;
+    let cut_ok = cut_power(c);
+    let gone = cut_ok && (c.read(f, 0) & 0xFFFF == 0xFFFF);
+    Ok(ColdTransition {
+        from: t.from,
+        to: if gone { D3COLD } else { D3HOT },
+        cold: gone,
+        restored: false,
+        waited_ms: 0,
+    })
+}
+
+/// Restores `f` from D3cold (or D3hot) back to D0 and replays saved PCIe/L1SS/LTR/MSI state.
+/// Because D3cold resets `PMCSR` back to D0 with wiped config registers, `saved` is always restored.
+pub fn exit_d3cold<C: Config + ?Sized>(
+    c: &mut C,
+    f: Bdf,
+    saved: &mut Option<Saved>,
+    mut restore_power: impl FnMut(&mut C) -> bool,
+) -> Result<ColdTransition, Error> {
+    let was_cold = c.read(f, 0) & 0xFFFF == 0xFFFF;
+    if !restore_power(c) { return Err(Error::Absent); }
+    let mut waited_ms = 0u32;
+    if was_cold {
+        c.delay_us(D3COLD_DELAY_US);
+        while c.read(f, 0) & 0xFFFF == 0xFFFF && waited_ms < D3COLD_WAIT_MS {
+            c.delay_us(1_000);
+            waited_ms += 1;
+        }
+    }
+    if c.read(f, 0) & 0xFFFF == 0xFFFF { return Err(Error::Absent); }
+    let t = set_state(c, f, D0, saved)?;
+    let mut restored = t.restored;
+    if was_cold && !restored {
+        if let Some(s) = saved.as_ref() { restore(c, f, s); restored = true; }
+    }
+    let _ = set_pme(c, f, false);
+    Ok(ColdTransition {
+        from: if was_cold { D3COLD } else { t.from },
+        to: D0,
+        cold: was_cold,
+        restored,
+        waited_ms,
+    })
 }
