@@ -18,6 +18,7 @@ pub const SUBC_COPY: u32 = 4;
 
 pub mod method {
     pub const SET_OBJECT: u32 = 0x0000;
+    pub const WAIT_FOR_IDLE: u32 = 0x0110;
     pub const SET_REPORT_SEMAPHORE_A: u32 = 0x1b00;
     pub const SET_REPORT_SEMAPHORE_B: u32 = 0x1b04;
     pub const SET_REPORT_SEMAPHORE_C: u32 = 0x1b08;
@@ -182,6 +183,12 @@ pub fn compute_setup(p: &mut Push, s: &ComputeSetup) -> Result<(), Error> {
     )?;
     let _ = s.local_memory_bytes;
     Ok(())
+}
+
+/// Waits until all earlier compute work has finished (clc7c0.h `WAIT_FOR_IDLE`, what
+/// NVK sends for a compute-to-compute barrier).
+pub fn wait_for_idle(p: &mut Push) -> Result<(), Error> {
+    p.inc(SUBC_COMPUTE, method::WAIT_FOR_IDLE, &[0])
 }
 
 /// Launch the grid whose QMD is at `qmd` (256-byte aligned).

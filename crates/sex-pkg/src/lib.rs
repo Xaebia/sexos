@@ -338,7 +338,9 @@ pub fn parse_keys(text: &[u8]) -> Vec<[u8; 32]> {
 
 pub mod blake3_cas;
 pub mod build_cache;
+pub mod catalogue;
 pub mod index;
+pub mod journal;
 pub mod lockfile_audit;
 pub mod registry_mirror;
 pub mod repo;

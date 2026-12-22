@@ -1,43 +1,183 @@
-use core::sync::atomic::{AtomicU64, Ordering};
-use spin::Mutex;
+// SPDX-License-Identifier: GPL-3.0-only
+//! Atomic transaction coordinator for the Sexshop package-store service.
+
+use crate::cache::WorkspaceBuildCache;
+use alloc::string::String;
 use alloc::vec::Vec;
-
-pub struct Transactions {
-    pub transaction_id: AtomicU64,
-    pub pending: Mutex<Vec<u64>>, // List of active TX IDs
-}
-
-pub static TRANSACTIONS: Transactions = Transactions {
-    transaction_id: AtomicU64::new(1),
-    pending: Mutex::new(Vec::new()),
+use core::sync::atomic::{AtomicU64, Ordering};
+use sex_pkg::catalogue::{CatalogueError, CatalogueManifest, TrustPolicy};
+use sex_pkg::journal::{
+    GcReport, InstalledMeta, RecoveryReport, StoreBackend, StoreEngine, StoreError, TxReceipt,
 };
 
-impl Transactions {
-    pub fn begin(&self) -> u64 {
-        let id = self.transaction_id.fetch_add(1, Ordering::SeqCst);
-        self.pending.lock().push(id);
-        // PDX Slot 1: VfsOpen("/etc/sexshop/wal/<id>")
-        id
-    }
+/// Aggregate operational counters for the Sexshop service.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServiceStats {
+    pub ops_total: u64,
+    pub denied_ops: u64,
+    pub grafts_committed: u64,
+    pub prunes_committed: u64,
+    pub rollbacks_executed: u64,
+    pub cas_blobs: usize,
+    pub cas_bytes: u64,
+    pub orphan_bytes: u64,
+}
 
-    pub fn commit(&self) -> i32 {
-        let mut pending = self.pending.lock();
-        if let Some(_id) = pending.pop() {
-            // PDX Slot 1: VfsRename("/etc/sexshop/wal/<id>", "/etc/sexshop/commit/<id>")
-            // PDX Slot 1: VfsSync
-            0
-        } else {
-            -1
+/// Stateful Sexshop service backed by any [`StoreBackend`].
+pub struct SexshopService<B: StoreBackend> {
+    engine: StoreEngine<B>,
+    cache: WorkspaceBuildCache,
+    ops_total: AtomicU64,
+    denied_ops: AtomicU64,
+    grafts_committed: AtomicU64,
+    prunes_committed: AtomicU64,
+    rollbacks_executed: AtomicU64,
+}
+
+impl<B: StoreBackend> SexshopService<B> {
+    pub fn new(backend: B) -> Self {
+        Self {
+            engine: StoreEngine::new(backend),
+            cache: WorkspaceBuildCache::default(),
+            ops_total: AtomicU64::new(0),
+            denied_ops: AtomicU64::new(0),
+            grafts_committed: AtomicU64::new(0),
+            prunes_committed: AtomicU64::new(0),
+            rollbacks_executed: AtomicU64::new(0),
         }
     }
 
-    pub fn abort(&self) -> i32 {
-        let mut pending = self.pending.lock();
-        if let Some(_id) = pending.pop() {
-            // PDX Slot 1: VfsUnlink("/etc/sexshop/wal/<id>")
-            0
-        } else {
-            -1
+    pub fn engine(&self) -> &StoreEngine<B> {
+        &self.engine
+    }
+
+    pub fn engine_mut(&mut self) -> &mut StoreEngine<B> {
+        &mut self.engine
+    }
+
+    pub fn cache_mut(&mut self) -> &mut WorkspaceBuildCache {
+        &mut self.cache
+    }
+
+    pub fn record_op(&self) {
+        self.ops_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_denied(&self) {
+        self.denied_ops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Verifies a signed third-party catalogue (Ed25519 or PQ hybrid `Ed25519+ML-DSA-87`)
+    /// and advances the repository's monotonic anti-downgrade epoch floor.
+    pub fn verify_catalogue(
+        &mut self,
+        manifest_bytes: &[u8],
+        sig_bytes: &[u8],
+        policy: TrustPolicy,
+    ) -> Result<CatalogueManifest, StoreError> {
+        self.engine
+            .verify_and_record_catalogue(manifest_bytes, sig_bytes, policy)
+    }
+
+    /// Verifies a catalogue + package payload (SHA-256 + BLAKE3 CAS + Ed25519/PQ)
+    /// strictly against the store's own trusted keys (never trusting caller-supplied
+    /// Ed25519 trust roots) and atomically grafts or upgrades `package_name`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn graft_from_catalogue(
+        &mut self,
+        catalogue_bytes: &[u8],
+        catalogue_sig: &[u8],
+        mut policy: TrustPolicy,
+        package_name: &str,
+        pkg_bytes: &[u8],
+        icon_bytes: Option<&[u8]>,
+        allow_downgrade: bool,
+        keep_previous: bool,
+    ) -> Result<TxReceipt, StoreError> {
+        let store_trusted = self.engine.trusted_keys();
+        if store_trusted.is_empty() {
+            return Err(StoreError::Catalogue(CatalogueError::UntrustedKey));
+        }
+        // Trust roots and the signature suite are the store's, never the caller's: replace
+        // caller-supplied classical AND hybrid keys with the persisted ones, and always
+        // require the CNSA 2.0 `Ed25519 + ML-DSA-87` hybrid catalogue signature (a caller
+        // must not be able to downgrade to classical-only by sending `require_pq: false`,
+        // nor pair a trusted Ed25519 key with an ML-DSA key of its own choosing).
+        policy.trusted_ed25519 = store_trusted.clone();
+        policy.trusted_hybrid = self.engine.trusted_hybrid_keys();
+        policy.require_pq = true;
+        let manifest = self.verify_catalogue(catalogue_bytes, catalogue_sig, policy)?;
+        let entry = manifest
+            .get(package_name)
+            .ok_or_else(|| StoreError::PackageNotFound(String::from(package_name)))?;
+        let res = self.engine.install_from_catalogue(
+            &manifest.repo,
+            manifest.epoch,
+            entry,
+            pkg_bytes,
+            icon_bytes,
+            &store_trusted,
+            allow_downgrade,
+            keep_previous,
+        );
+        match res {
+            Ok(receipt) => {
+                self.grafts_committed.fetch_add(1, Ordering::Relaxed);
+                Ok(receipt)
+            }
+            Err(err @ StoreError::ExtractFailed { rolled_back: true, .. }) => {
+                self.rollbacks_executed.fetch_add(1, Ordering::Relaxed);
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Atomically prunes `name_or_program` and reclaims all unreferenced CAS blobs.
+    pub fn prune(&mut self, name_or_program: &str) -> Result<TxReceipt, StoreError> {
+        let receipt = self.engine.prune(name_or_program)?;
+        self.prunes_committed.fetch_add(1, Ordering::Relaxed);
+        Ok(receipt)
+    }
+
+    /// Rolls back `program` to its recorded `prev/` version.
+    pub fn rollback(&mut self, program: &str) -> Result<TxReceipt, StoreError> {
+        let receipt = self.engine.rollback(program)?;
+        self.rollbacks_executed.fetch_add(1, Ordering::Relaxed);
+        Ok(receipt)
+    }
+
+    /// Recovers/rolls back any incomplete WAL records left on crash.
+    pub fn recover_pending(&mut self) -> Result<RecoveryReport, StoreError> {
+        let report = self.engine.recover_pending()?;
+        self.rollbacks_executed
+            .fetch_add(report.recovered as u64, Ordering::Relaxed);
+        Ok(report)
+    }
+
+    pub fn gc_orphans(&mut self) -> Result<GcReport, StoreError> {
+        self.engine.gc_orphans()
+    }
+
+    pub fn execution_metadata(&self, program: &str) -> Option<InstalledMeta> {
+        self.engine.execution_metadata(program)
+    }
+
+    pub fn list_installed(&self) -> Vec<InstalledMeta> {
+        self.engine.list_installed()
+    }
+
+    pub fn stats(&self) -> ServiceStats {
+        let (cas_blobs, cas_bytes, orphan_bytes) = self.engine.cas_usage();
+        ServiceStats {
+            ops_total: self.ops_total.load(Ordering::Relaxed),
+            denied_ops: self.denied_ops.load(Ordering::Relaxed),
+            grafts_committed: self.grafts_committed.load(Ordering::Relaxed),
+            prunes_committed: self.prunes_committed.load(Ordering::Relaxed),
+            rollbacks_executed: self.rollbacks_executed.load(Ordering::Relaxed),
+            cas_blobs,
+            cas_bytes,
+            orphan_bytes,
         }
     }
 }
