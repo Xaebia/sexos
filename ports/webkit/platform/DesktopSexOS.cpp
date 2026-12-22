@@ -52,6 +52,22 @@ OptionSet<PlatformEvent::Modifier> PlatformKeyboardEvent::currentStateOfModifier
     return s_modifiers;
 }
 
+// The host sends one "key down" with the key and the text it types; WebCore splits it into
+// the keydown and the keypress pages expect.
+void PlatformKeyboardEvent::disambiguateKeyDownEvent(Type type, bool backwardCompatibilityMode)
+{
+    m_type = type;
+    if (backwardCompatibilityMode)
+        return;
+    if (type == Type::RawKeyDown) {
+        m_text = String();
+        m_unmodifiedText = String();
+    } else {
+        m_keyIdentifier = String();
+        m_windowsVirtualKeyCode = 0;
+    }
+}
+
 // CSS `font: caption` and its kin: the desktop's interface font is the page's standard one.
 auto SystemFontDatabase::platformSystemFontShorthandInfo(FontShorthand shorthand) -> SystemFontShorthandInfo
 {

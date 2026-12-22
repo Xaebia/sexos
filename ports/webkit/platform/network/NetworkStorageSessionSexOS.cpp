@@ -7,12 +7,26 @@
 #include "NetworkStorageSession.h"
 
 #include "Cookie.h"
+#include "NetworkingContext.h"
 #include "SexOSNetwork.h"
 #include <wtf/URL.h>
 #include <wtf/text/CString.h>
 #include <wtf/text/MakeString.h>
 
 namespace WebCore {
+
+NetworkStorageSession::NetworkStorageSession(PAL::SessionID sessionID, NetworkingContext* context)
+    : m_sessionID(sessionID)
+    , m_context(context)
+{
+}
+
+NetworkStorageSession::~NetworkStorageSession() = default;
+
+NetworkingContext* NetworkStorageSession::context() const
+{
+    return m_context.get();
+}
 
 static String hostCookies(const URL& firstParty, const URL& url, bool forScript)
 {

@@ -4,6 +4,9 @@
 //
 //   [webshot] title=<document.title after the page's script ran>
 //   [webshot] painted WxH ink=<pixels that are not white> red=<pure red pixels> sum=<checksum>
+//   [webshot] click title=<title after a click on the page's button>
+//   [webshot] typed title=<title after two keys typed into the page's text field>
+//   [webshot] told titles=N addresses=N paints=N    (what the view told its host)
 //
 //   webshot [WIDTH HEIGHT]
 #include "sexos_web.h"
@@ -19,12 +22,18 @@ static const char page[] =
     "body{margin:0;background:white;font:20px sans-serif}"
     "#box{position:absolute;left:10px;top:10px;width:40px;height:30px;background:rgb(255,0,0)}"
     "p{position:absolute;left:10px;top:60px;margin:0;color:black}"
+    "button{position:absolute;left:200px;top:8px;width:100px;height:30px}"
+    "input{position:absolute;left:200px;top:48px;width:100px;height:24px;box-sizing:border-box}"
     "</style></head><body><div id=box></div><p id=t>Hello from WebKit on SexOS</p>"
+    "<button onclick=\"document.title='clicked'\">go</button>"
+    "<input oninput=\"document.title='typed '+this.value\">"
     "<script>document.title='script ' + [6,7].reduce(function(a,b){return a*b}) + ' ' + document.querySelectorAll('div').length</script>"
     "</body></html>";
 
 extern "C" const uint8_t webshot_font[];
 extern "C" const uint8_t webshot_font_end[];
+
+static int titles, addresses, paints;
 
 int main(int argc, char** argv)
 {
@@ -37,6 +46,13 @@ int main(int argc, char** argv)
     int faces = sexos_web_add_font(webshot_font, static_cast<size_t>(webshot_font_end - webshot_font));
     printf("[webshot] font faces=%d\n", faces);
     sexos_web_view* view = sexos_web_view_create(width, height);
+    sexos_web_view_host host = { };
+    host.title = [](void*, const char*) { ++titles; };
+    host.address = [](void*, const char*) { ++addresses; };
+    host.needs_paint = [](void*, int, int, int, int) { ++paints; };
+    host.console = [](void*, int level, const char* message, const char*, int line) { printf("[webshot] console %d line %d: %s\n", level, line, message); };
+    sexos_web_view_set_host(view, &host);
+    sexos_web_view_set_focused(view, 1);
     sexos_web_view_load_html(view, page, strlen(page), "about:blank");
     for (int turn = 0; turn < 1000 && sexos_web_view_is_loading(view); ++turn)
         sexos_web_pump();
@@ -66,6 +82,29 @@ int main(int argc, char** argv)
         }
     }
     printf("[webshot] painted %dx%d ink=%u red=%u sum=%08x\n", width, height, ink, red, sum);
+
+    // The pointer and the keyboard, as the host will send them.
+    sexos_web_view_mouse_move(view, 250, 22, SEXOS_WEB_BUTTON_NONE, 0);
+    sexos_web_view_mouse_button(view, 250, 22, SEXOS_WEB_BUTTON_LEFT, 1, 1, 0);
+    sexos_web_view_mouse_button(view, 250, 22, SEXOS_WEB_BUTTON_LEFT, 0, 1, 0);
+    sexos_web_pump();
+    sexos_web_view_title(view, title, sizeof title);
+    printf("[webshot] click title=%s\n", title);
+    bool clicked = !strcmp(title, "clicked");
+
+    sexos_web_view_mouse_move(view, 250, 60, SEXOS_WEB_BUTTON_NONE, 0);
+    sexos_web_view_mouse_button(view, 250, 60, SEXOS_WEB_BUTTON_LEFT, 1, 1, 0);
+    sexos_web_view_mouse_button(view, 250, 60, SEXOS_WEB_BUTTON_LEFT, 0, 1, 0);
+    sexos_web_view_key(view, 1, 'H', "h", "KeyH", "h", 0, 0);
+    sexos_web_view_key(view, 0, 'H', "h", "KeyH", "", 0, 0);
+    sexos_web_view_key(view, 1, 'I', "i", "KeyI", "i", 0, 0);
+    sexos_web_view_key(view, 0, 'I', "i", "KeyI", "", 0, 0);
+    sexos_web_pump();
+    sexos_web_view_title(view, title, sizeof title);
+    printf("[webshot] typed title=%s\n", title);
+    bool typed = !strcmp(title, "typed hi");
+    printf("[webshot] told titles=%d addresses=%d paints=%d\n", titles, addresses, paints);
+
     // The red square is 40x30 = 1200 pixels; text adds ink beyond it.
-    return red == 1200 && ink > 1200 ? 0 : 1;
+    return red == 1200 && ink > 1200 && clicked && typed ? 0 : 1;
 }

@@ -2,7 +2,10 @@
 # The engine as Kaleidoscope links it (libsexosweb.a over WebCore) and webshot, the first
 # program that runs it. Added to WebKit's build by ports/webkit/sexos_port.py.
 add_library(sexosweb STATIC
+    SexOSChromeClient.cpp
+    SexOSEditorClient.cpp
     SexOSFonts.cpp
+    SexOSFrameLoaderClient.cpp
     SexOSStrategies.cpp
     SexOSWebView.cpp
 )
