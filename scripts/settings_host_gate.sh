@@ -28,6 +28,9 @@ rustc --edition 2021 --test -A dead_code apps/settings/src/updates.rs -o "$out/s
 "$out/settings-updates" -q
 rustc --edition 2021 --test apps/settings/src/a11y_settings.rs -o "$out/settings-a11y"
 "$out/settings-a11y" -q
+# Direct self-update facts/trial/attempts parser & artifact path builders.
+rustc --edition 2021 --test -A dead_code apps/settings/src/updater.rs -o "$out/settings-updater"
+"$out/settings-updater" -q
 rustc --edition 2021 --test -A dead_code --extern sex_config="$out/libsex_config.rlib" tests/shortcuts.rs -o "$out/shortcuts"
 "$out/shortcuts" -q
 rustc --edition 2021 --test -A dead_code tests/screen_state.rs -o "$out/screen-state" && "$out/screen-state" -q
