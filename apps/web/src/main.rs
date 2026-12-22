@@ -4408,7 +4408,7 @@ pub extern "C" fn _start() -> ! {
         } };
         let began = sex_pdx::get_ticks();
         match event {
-            Event::Close => b.quit(),
+            Event::Close => { sex_pdx::serial_record!("[web.close.event] tick={}", sex_pdx::get_ticks()); b.quit() }
             Event::Key(key) => b.key(key),
             Event::Resize { .. } => {
                 b.sync_fullscreen();
