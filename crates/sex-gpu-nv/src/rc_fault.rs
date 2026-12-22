@@ -192,6 +192,21 @@ mod tests {
     }
 
     #[test]
+    fn xid13_on_chid_56_routes_to_program_slot_2_and_leaves_slot_1_live() {
+        let notice = FaultNotice::Recovery {
+            engine: 1, chid: 56, exception: 13, scope: 1, partition: 233,
+        };
+        let slot = ProgramSlot::new(2).unwrap();
+        assert_eq!(ProgramSlot::from_chid(56), Some(slot));
+        assert_eq!(route(&notice), FaultRoute::Lane(slot));
+        let mut quarantine = LaneQuarantine::new();
+        assert_eq!(quarantine.note(&notice), Some(slot));
+        assert!(quarantine.is_quarantined(slot));
+        assert!(!quarantine.is_quarantined(ProgramSlot::new(1).unwrap()));
+        assert_eq!(quarantine.live_mask(), 0xfb);
+    }
+
+    #[test]
     fn chid_zero_and_off_stride_chids_are_never_rounded_to_a_lane() {
         for chid in [0u32, 39, 41, 47, 49, 97, 104, 0xffff_ffff] {
             let notice = FaultNotice::Recovery {

@@ -522,7 +522,7 @@ impl<'a> Service<'a> {
         }
     }
 
-    fn client_idx(&self, caller: u32) -> Option<usize> {
+    pub(super) fn client_idx(&self, caller: u32) -> Option<usize> {
         self.clients.iter().position(|c| c.is_some_and(|c| c.pd == caller))
     }
 
