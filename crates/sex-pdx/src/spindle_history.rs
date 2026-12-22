@@ -6,6 +6,10 @@ pub const COMMIT:u8=4; pub const STAT:u8=5; pub const READ:u8=6; pub const CLOSE
 /// Whole validated snapshot into the caller's existing Files window at [`BULK_AT`],
 /// replacing 1 STAT + ceil(len/4) READ round trips. The reply is the byte length.
 pub const READ_BULK:u8=9;
+/// Whole validated snapshot from the caller's existing Files window at [`BULK_AT`]
+/// into the save staging buffer, replacing ceil(len/4) WRITE round trips. COMMIT
+/// remains separate. The reply is the byte length.
+pub const WRITE_BULK:u8=10;
 /// Start of the Files data window. `fs::PATH_BYTES` is 1024; fs.rs asserts this
 /// offset and MAX fit inside its DATA_MAX window.
 pub const BULK_AT:usize=1024;
@@ -16,7 +20,7 @@ const OK:u64=0x53;const ERROR:u64=0xE3;
 impl Request{
  pub fn header(self)->u64{self.seq as u64|((self.kind as u64)<<24)}
  pub fn decode(header:u64,a:u64,b:u64)->Option<Self>{let seq=(header&0xFF_FFFF)as u32;let kind=(header>>24)as u8;
-  if header>>32!=0||seq==0||!(OPEN_SAVE..=READ_BULK).contains(&kind){return None}Some(Self{seq,kind,a,b})}
+  if header>>32!=0||seq==0||!(OPEN_SAVE..=WRITE_BULK).contains(&kind){return None}Some(Self{seq,kind,a,b})}
 }
 pub fn reply(seq:u32,result:Result<u32,u32>)->u64{let(tag,value)=match result{Ok(v)=>(OK,v),Err(e)=>(ERROR,e)};(tag<<56)|((seq as u64)<<32)|value as u64}
 pub fn decode_reply(value:u64,seq:u32)->Option<Result<u32,u32>>{

@@ -79,6 +79,12 @@ impl Service{
       if len as usize>MAX{return Err(CORRUPT)}s.len=len as usize;Ok(len as u32)},
       READ=>{if s.mode!=Mode::Load||n==0||n>4||offset+n>s.len||r.b!=0{return Err(INVALID)}let mut bytes=[0u8;4];
        if fs.read(handle as u64,offset as u64,&mut bytes[..n],caller).map_err(|_|DENIED)?!=n as u64{return Err(CORRUPT)}Ok(u32::from_le_bytes(bytes))},
+      WRITE_BULK=>{if s.mode!=Mode::Save||offset!=0||n==0||n>MAX||s.len!=0||r.b!=0{return Err(INVALID)}
+       if region.len()<BULK_AT||region.len()-BULK_AT<n{return Err(CORRUPT)}
+       let mut tmp=[0u8;MAX];tmp[..n].copy_from_slice(&region[BULK_AT..BULK_AT+n]);
+       let count=validate(&tmp[..n],caller)?;
+       s.bytes[..n].copy_from_slice(&tmp[..n]);s.len=n;
+       sex_pdx::serial_record!("[files.history.write_bulk] target={} bytes={} count={} seq={}",caller,n,count,r.seq);Ok(n as u32)},
       READ_BULK=>{if s.mode!=Mode::Load||offset!=0||n!=0||r.b!=0{return Err(INVALID)}
        let len=fs.stat(handle as u64,caller).map_err(|_|DENIED)?.0 as usize;
        if len<HEADER||len>MAX||region.len()<BULK_AT||region.len()-BULK_AT<len{return Err(CORRUPT)}

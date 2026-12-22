@@ -1,7 +1,7 @@
 //! One admitted exchange at a time. No inline reply waits or HID consumption.
 use sex_pdx::spindle_history as w;
 use super::History;
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]enum Phase{Idle,OpenSave,Write,Commit,CloseSave,OpenLoad,Stat,Read,Bulk,CloseLoad,CloseFail(u32),Abort,Uncertain,Poison}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]enum Phase{Idle,OpenSave,Write,WriteBulk,Commit,CloseSave,OpenLoad,Stat,Read,Bulk,CloseLoad,CloseFail(u32),Abort,Uncertain,Poison}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Outcome{Saved,Loaded,Missing,Conflict,Failed,Uncertain,Aborted}
 #[derive(Clone,Copy,Debug)]pub struct Event{pub outcome:Outcome,pub handle:u32,pub bytes:usize,pub count:usize,pub hash:u64,pub error:u32}
 // Tick units are kernel ticks, not wall-clock milliseconds. Cooperative turns
@@ -20,6 +20,8 @@ impl Client{
  pub fn fenced(&self)->bool{matches!(self.phase,Phase::Uncertain|Phase::Poison)}
  pub fn blocked(&self)->bool{self.busy()||matches!(self.phase,Phase::Uncertain|Phase::Poison)}
  pub fn bulk_window(&self)->bool{self.phase==Phase::Bulk}
+ pub fn write_bulk_window(&self)->bool{self.phase==Phase::WriteBulk&&!self.awaiting}
+ pub fn fill_bulk_window(&self,region:&mut[u8])->bool{if self.phase!=Phase::WriteBulk||self.len>w::MAX||region.len()<w::BULK_AT+self.len{return false}region[w::BULK_AT..w::BULK_AT+self.len].copy_from_slice(&self.buf[..self.len]);true}
  pub fn mark_dirty(&mut self){if !matches!(self.phase,Phase::Abort|Phase::Uncertain|Phase::Poison){self.retry_ready=false;self.dirty=true}}
  pub fn save(&mut self)->bool{if matches!(self.phase,Phase::Abort|Phase::Uncertain|Phase::Poison){return false}self.retry_ready=false;self.dirty=true;true}
  /// Quiesce only this incarnation's service session. ACK is not rollback.
@@ -47,6 +49,7 @@ impl Client{
    let(kind,a,b)=match self.phase{
     Phase::Abort=>(w::ABORT,0,0),Phase::OpenSave=>(w::OPEN_SAVE,0,0),Phase::OpenLoad=>(w::OPEN_LOAD,0,0),
     Phase::Write=>{let n=(self.len-self.offset).min(4);let mut b=[0;8];b[..n].copy_from_slice(&self.buf[self.offset..self.offset+n]);(w::WRITE,w::io(self.handle,self.offset,n),u64::from_le_bytes(b))},
+    Phase::WriteBulk=>(w::WRITE_BULK,w::io(self.handle,0,self.len),0),
     Phase::Commit=>(w::COMMIT,w::io(self.handle,self.len,0),0),Phase::Stat=>(w::STAT,w::io(self.handle,0,0),0),
     Phase::Read=>(w::READ,w::io(self.handle,self.offset,(self.len-self.offset).min(4)),0),
     Phase::Bulk=>(w::READ_BULK,w::io(self.handle,0,0),0),
@@ -63,8 +66,9 @@ impl Client{
   self.awaiting=false;self.request=None;self.stall=0;let value=match result{Ok(v)=>v,Err(e)=>{if e==w::MISSING&&self.phase==Phase::OpenLoad{return Some(self.finish(Outcome::Missing,e))}return self.fail(e)}};
   match self.phase{
    Phase::Abort=>{if value!=0{return self.fail(w::INVALID)}return Some(self.finish(Outcome::Aborted,0))},
-   Phase::OpenSave|Phase::OpenLoad=>{if value==0{return self.fail(w::INVALID)}self.handle=value;self.phase=if self.phase==Phase::OpenSave{Phase::Write}else{Phase::Bulk};},
+   Phase::OpenSave|Phase::OpenLoad=>{if value==0{return self.fail(w::INVALID)}self.handle=value;self.phase=if self.phase==Phase::OpenSave{Phase::WriteBulk}else{Phase::Bulk};},
    Phase::Write=>{let n=(self.len-self.offset).min(4);if value!=n as u32{return self.fail(w::INVALID)}self.offset+=n;if self.offset==self.len{self.phase=Phase::Commit}},
+   Phase::WriteBulk=>{if value!=self.len as u32{return self.fail(w::INVALID)}self.phase=Phase::Commit},
    Phase::Commit=>{if value!=self.len as u32{return self.fail(w::INVALID)}self.phase=Phase::CloseSave},
    Phase::Stat=>{if(value as usize)<w::HEADER||value as usize>w::MAX{return self.fail(w::CORRUPT)}self.len=value as usize;self.offset=0;self.phase=Phase::Read},
    Phase::Read=>{let n=(self.len-self.offset).min(4);if n<4&&value>>(n*8)!=0{return self.fail(w::CORRUPT)}self.buf[self.offset..self.offset+n].copy_from_slice(&value.to_le_bytes()[..n]);self.offset+=n;
