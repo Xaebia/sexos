@@ -1,0 +1,81 @@
+name: WebCore for SexOS
+
+# WebKit port, stage 2 (ports/webkit/README.md): WebKit's page engine built as static
+# libraries for SexOS from WebKit's own sources. Not part of the merge gate. A long run:
+# the full log and the list of distinct errors are kept as artifacts.
+on:
+  push:
+    branches-ignore: [master]
+    paths:
+    - 'ports/webkit/**'
+    - 'ports/jsc/sexos.py'
+    - 'scripts/sysroot_packages/**'
+    - '.github/workflows/webcore.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webcore-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  webcore:
+    name: WebCore builds for SexOS
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+    - uses: actions/checkout@v4
+    - name: Tools
+      run: |
+        bash scripts/ci/apt_install.sh \
+          clang-20 lld-20 llvm-20 clang lld llvm musl-dev cmake ninja-build meson pkgconf ruby perl gperf
+        rustup show
+    - name: Rust std sources cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: sysroot
+    - name: libc++ cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          target/libcxx/lib
+          target/libcxx/bin
+          target/libcxx/include
+          target/libcxx/include-c
+        key: libcxx-${{ hashFiles('scripts/build_libcxx.sh', 'scripts/sexos_clang.sh') }}
+    - name: Sysroot packages cache
+      uses: actions/cache@v4
+      with:
+        path: target/sysroot-packages
+        key: sysroot-packages-${{ hashFiles('scripts/sysroot_packages/**', 'scripts/build_libcxx.sh', 'scripts/sexos_clang.sh') }}
+    - name: Build the sysroot (with ICU)
+      # The WebCore libraries join this list when the toolchain lane's packages land.
+      run: SEXOS_SYSROOT_PACKAGES="icu" bash scripts/build_sysroot.sh
+    - name: Build WebCore
+      # Look-ahead until those libraries exist: compile what can compile, list the rest.
+      run: |
+        set -o pipefail
+        WEBCORE_LOOKAHEAD=1 WEBCORE_KEEP_GOING=1 bash ports/webkit/build_webcore.sh "$RUNNER_TEMP/webkit" 2>&1 | tee "$RUNNER_TEMP/webcore-build.log" | tail -n 400
+    - name: Distinct errors
+      if: always()
+      run: |
+        log="$RUNNER_TEMP/webcore-build.log"
+        [ -f "$log" ] || exit 0
+        grep -E 'error:|undefined symbol|CMake Error' "$log" | sed -E 's#^.*/(Source|WebKit|DerivedSources)/#\1/#; s#:[0-9]+:[0-9]+:#:#' | sort | uniq -c | sort -rn > "$RUNNER_TEMP/webcore-errors.txt" || true
+        grep -E "error:" "$log" | sed -E 's#^.*error: ##' | sort | uniq -c | sort -rn > "$RUNNER_TEMP/webcore-error-kinds.txt" || true
+        echo "[webcore.steps] $(grep -oE '^\[[0-9]+/[0-9]+\]' "$log" | tail -n 1) reached, $(grep -c '^FAILED:' "$log") failed"
+        echo "[webcore.error-kinds] $(wc -l < "$RUNNER_TEMP/webcore-error-kinds.txt") distinct"; head -n 200 "$RUNNER_TEMP/webcore-error-kinds.txt"
+        echo "[webcore.errors] $(wc -l < "$RUNNER_TEMP/webcore-errors.txt") distinct"; head -n 100 "$RUNNER_TEMP/webcore-errors.txt"
+        { echo "### WebCore build: kinds of error"; echo '```'; head -n 80 "$RUNNER_TEMP/webcore-error-kinds.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: webcore-build
+        retention-days: 7
+        path: |
+          ${{ runner.temp }}/webcore-build.log
+          ${{ runner.temp }}/webcore-errors.txt
+          ${{ runner.temp }}/webcore-error-kinds.txt
+        if-no-files-found: ignore

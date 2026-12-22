@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-3.0-only
+include(platform/ImageDecoders.cmake)
+include(platform/Cairo.cmake)
+include(platform/FreeType.cmake)
+
+list(APPEND WebCore_PRIVATE_INCLUDE_DIRECTORIES
+    ${WEBCORE_DIR}/platform
+    ${WEBCORE_DIR}/platform/generic
+    ${WEBCORE_DIR}/platform/mediacapabilities
+    ${WEBCORE_DIR}/platform/sexos
+)
+
+list(APPEND WebCore_SOURCES
+    platform/ScrollAnimationKinetic.cpp
+    platform/ScrollAnimationSmooth.cpp
+
+    platform/generic/KeyedDecoderGeneric.cpp
+    platform/generic/KeyedEncoderGeneric.cpp
+
+    platform/text/Hyphenation.cpp
+    platform/text/LocaleICU.cpp
+
+    platform/unix/LoggingUnix.cpp
+)

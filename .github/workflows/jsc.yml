@@ -118,7 +118,7 @@ jobs:
         got() { [ -f "$RUNNER_TEMP/sexos-image/image.tar.zst" ]; }
         same=()
         for c in $(git rev-list --first-parent -n 30 HEAD); do
-          if [ -n "$(git diff --name-only "$c" HEAD -- . ':!ports/jsc' ':!scripts/jsc_gate.py' ':!.github/workflows/jsc.yml' ':!docs' ':!crates/sex-libc' ':!crates/sex-std' ':!apps/cxxhello')" ]; then break; fi
+          if [ -n "$(git diff --name-only "$c" HEAD -- . ':!ports/jsc' ':!scripts/jsc_gate.py' ':!.github/workflows/jsc.yml' ':!docs' ':!crates/sex-libc' ':!crates/sex-std' ':!apps/cxxhello' ':!ports/webkit' ':!.github/workflows/webcore.yml')" ]; then break; fi
           same+=("$c")
         done
         echo "[jsc.run] commits with this system: ${same[*]}"

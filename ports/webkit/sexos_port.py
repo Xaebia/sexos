@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Adds the SexOS port to a WebKit checkout that ports/jsc/sexos.py has already edited:
+the port's CMake files (ports/webkit/cmake), its platform sources (ports/webkit/platform,
+copied to Source/WebCore/platform/sexos) and the few edits to WebKit's own files. Run
+again safely.
+
+  sexos_port.py WEBKIT_DIR
+"""
+import shutil
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "jsc"))
+from sexos import edit  # noqa: E402
+
+CMAKE = {
+    "OptionsSexOS.cmake": "Source/cmake/OptionsSexOS.cmake",
+    "WTF.PlatformSexOS.cmake": "Source/WTF/wtf/PlatformSexOS.cmake",
+    "JavaScriptCore.PlatformSexOS.cmake": "Source/JavaScriptCore/PlatformSexOS.cmake",
+    "PAL.PlatformSexOS.cmake": "Source/WebCore/PAL/pal/PlatformSexOS.cmake",
+    "WebCore.PlatformSexOS.cmake": "Source/WebCore/PlatformSexOS.cmake",
+}
+
+
+def put(src, dst):
+    if dst.exists() and dst.read_bytes() == src.read_bytes():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dst)
+    print(f"[webkit.sexos] wrote {dst}")
+
+
+def main():
+    wk = Path(sys.argv[1])
+    for name, where in CMAKE.items():
+        put(HERE / "cmake" / name, wk / where)
+    platform = HERE / "platform"
+    if platform.is_dir():
+        for src in sorted(platform.rglob("*")):
+            if src.is_file():
+                put(src, wk / "Source/WebCore/platform/sexos" / src.relative_to(platform))
+    # The port is one CMake knows by name, and PLATFORM(SEXOS) in the sources.
+    edit(wk / "Source/cmake/WebKitCommon.cmake", "        PlayStation\n        WPE\n",
+         "        PlayStation\n        SexOS\n        WPE\n", "        SexOS\n")
+    edit(wk / "Source/WTF/wtf/PlatformLegacy.h", "#elif defined(BUILDING_WPE__)\n",
+         "#elif defined(BUILDING_SEXOS__)\n#define WTF_PLATFORM_SEXOS 1\n#elif defined(BUILDING_WPE__)\n",
+         "WTF_PLATFORM_SEXOS 1")
+    edit(wk / "Source/bmalloc/bmalloc/BPlatform.h", "#elif defined(BUILDING_WPE__)\n",
+         "#elif defined(BUILDING_SEXOS__)\n#define BPLATFORM_SEXOS 1\n#elif defined(BUILDING_WPE__)\n",
+         "BPLATFORM_SEXOS 1")
+    # No OpenGL: the page is painted by cairo into memory the host lends.
+    edit(wk / "Source/WebCore/CMakeLists.txt",
+         "    list(APPEND WebCore_LIBRARIES Epoxy::Epoxy)\nelse ()\n",
+         "    list(APPEND WebCore_LIBRARIES Epoxy::Epoxy)\nelseif (NOT PORT STREQUAL \"SexOS\")\n",
+         'elseif (NOT PORT STREQUAL "SexOS")')
+
+
+if __name__ == "__main__":
+    main()
