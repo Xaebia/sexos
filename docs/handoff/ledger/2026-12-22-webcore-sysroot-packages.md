@@ -15,3 +15,8 @@
   BIO, one `[syslog]` serial line per message), `asctime(_r)`/`ctime(_r)` (cairo).
 - Proof: `sdk/cmake/packages-smoke` finds every library with find_package/pkg-config and
   links one program (key_bytes clean), in sysroot.yml.
+- shm_open/shm_unlink/memfd_create (WebCore's SharedMemoryUnix): memory objects inside the
+  program (`crates/sex-libc/src/memobj.rs`), descriptors from 1<<24 up; read/write/pread/
+  pwrite/lseek/fstat/ftruncate/dup/fcntl/close work on them; every MAP_SHARED mapping is
+  the object's own first-touch memory (64 MiB address space reserved per object, so it
+  grows in place; it cannot move while mapped: EFBIG). cxxhello check 49.

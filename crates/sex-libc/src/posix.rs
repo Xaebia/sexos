@@ -120,6 +120,7 @@ pub unsafe extern "C" fn creat(path: *const c_char, mode: c_int) -> c_int {
 }
 #[no_mangle]
 pub unsafe extern "C" fn close(fd: c_int) -> c_int {
+    if mem_fd(fd) { return mem_ret(objects(|o, b| o.close(fd, b).map(|_| 0))) as c_int; }
     ret(unsafe { sys_close(fd) } as i64) as c_int
 }
 
@@ -157,21 +158,29 @@ pub unsafe extern "C" fn renameat(from_fd: c_int, from: *const c_char, to_fd: c_
 }
 #[no_mangle]
 pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
+    if mem_fd(fd) { return mem_ret(objects(|o, _| o.read(fd, unsafe { core::slice::from_raw_parts_mut(buf.cast(), n) }, None))) as isize; }
     ret(unsafe { sys_read(fd, buf.cast(), n) } as i64) as isize
 }
 #[no_mangle]
 pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize {
+    if mem_fd(fd) { return mem_ret(objects(|o, b| o.write(fd, unsafe { core::slice::from_raw_parts(buf.cast(), n) }, None, b))) as isize; }
     if fd == 1 || fd == 2 { unsafe { flush_stream(if fd == 1 { core::ptr::addr_of_mut!(STDOUT) } else { core::ptr::addr_of_mut!(STDERR) }); } }
     ret(unsafe { sys_write(fd, buf.cast(), n) } as i64) as isize
 }
 #[no_mangle]
 pub unsafe extern "C" fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64 {
+    if mem_fd(fd) { return mem_ret(objects(|o, _| o.seek(fd, offset, whence as i32))); }
     ret(unsafe { sys_lseek(fd, offset as isize, whence) } as i64)
 }
 #[no_mangle]
-pub unsafe extern "C" fn fsync(fd: c_int) -> c_int { ret(unsafe { sys_fsync(fd) } as i64) as c_int }
+pub unsafe extern "C" fn fsync(fd: c_int) -> c_int { if mem_fd(fd) { return 0; } ret(unsafe { sys_fsync(fd) } as i64) as c_int }
 #[no_mangle]
-pub unsafe extern "C" fn ftruncate(fd: c_int, size: i64) -> c_int { ret(unsafe { sys_ftruncate(fd, size) } as i64) as c_int }
+pub unsafe extern "C" fn ftruncate(fd: c_int, size: i64) -> c_int {
+    if mem_fd(fd) {
+        if size < 0 { set_errno(crate::EINVAL); return -1; }
+        return mem_ret(objects(|o, b| o.truncate(fd, size as usize, b).map(|_| 0))) as c_int;
+    }
+    ret(unsafe { sys_ftruncate(fd, size) } as i64) as c_int }
 #[no_mangle]
 pub unsafe extern "C" fn isatty(fd: c_int) -> c_int { unsafe { sys_isatty(fd) } }
 
@@ -290,6 +299,17 @@ pub unsafe extern "C" fn lstat(path: *const c_char, out: *mut stat) -> c_int { u
 #[no_mangle]
 pub unsafe extern "C" fn fstat(fd: c_int, out: *mut stat) -> c_int {
     let mut h: HStat = unsafe { core::mem::zeroed() };
+    if mem_fd(fd) {
+        return match objects(|o, _| o.stat(fd)) {
+            Ok(st) => {
+                (h.mode, h.size, h.blksize, h.ino, h.nlink) = (0o100600, st.size as i64, 4096, st.id as u64, 1);
+                h.blocks = (st.size as i64 + 511) / 512;
+                to_musl(&h, out);
+                0
+            }
+            Err(e) => { set_errno(e); -1 }
+        };
+    }
     let r = unsafe { sys_fstat(fd, &mut h) };
     if r == 0 { to_musl(&h, out); }
     ret(r as i64) as c_int
@@ -877,14 +897,23 @@ pub unsafe extern "C" fn dprintf(fd: c_int, fmt: *const c_char, ap: ...) -> c_in
 
 #[no_mangle]
 pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, n: usize, offset: i64) -> isize {
+    if mem_fd(fd) {
+        if offset < 0 { set_errno(crate::EINVAL); return -1; }
+        return mem_ret(objects(|o, _| o.read(fd, unsafe { core::slice::from_raw_parts_mut(buf.cast(), n) }, Some(offset as usize)))) as isize;
+    }
     ret(unsafe { sys_pread(fd, buf.cast(), n, offset) } as i64) as isize
 }
 #[no_mangle]
 pub unsafe extern "C" fn pwrite(fd: c_int, buf: *const c_void, n: usize, offset: i64) -> isize {
+    if mem_fd(fd) {
+        if offset < 0 { set_errno(crate::EINVAL); return -1; }
+        return mem_ret(objects(|o, b| o.write(fd, unsafe { core::slice::from_raw_parts(buf.cast(), n) }, Some(offset as usize), b))) as isize;
+    }
     ret(unsafe { sys_pwrite(fd, buf.cast(), n, offset) } as i64) as isize
 }
 #[no_mangle]
 pub unsafe extern "C" fn dup(fd: c_int) -> c_int {
+    if mem_fd(fd) { return mem_ret(objects(|o, _| o.dup(fd).map(|d| d as usize))) as c_int; }
     ret(unsafe { sys_dup(fd) } as i64) as c_int
 }
 #[no_mangle]
@@ -1047,6 +1076,61 @@ pub extern "C" fn __libc_current_sigrtmin() -> c_int { 35 }
 #[no_mangle]
 pub extern "C" fn __libc_current_sigrtmax() -> c_int { 64 }
 
+// ---- memory objects: shm_open, memfd_create (crate::memobj) -------------------------------
+
+static mut OBJECTS: crate::memobj::Objects = crate::memobj::Objects::new();
+static OBJECTS_HELD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Object memory: first-touch space when the kernel has it, else zeroed heap pages.
+struct ObjectMemory;
+impl crate::memobj::Backing for ObjectMemory {
+    fn alloc(&mut self, bytes: usize) -> Option<usize> {
+        match lazy_map(0, bytes, false) {
+            Some(Ok(at)) => Some(at),
+            Some(Err(_)) => None,
+            None => page_layout(bytes).map(|l| unsafe { alloc::alloc::alloc_zeroed(l) } as usize).filter(|p| *p != 0),
+        }
+    }
+    fn free(&mut self, at: usize, bytes: usize) {
+        if in_space(at, bytes) { let (_held, s) = space(); let _ = s.unmap(at, bytes, &mut decommit); }
+        else if let Some(l) = page_layout(bytes) { unsafe { alloc::alloc::dealloc(at as *mut u8, l) } }
+    }
+    fn zero(&mut self, at: usize, bytes: usize) {
+        if in_space(at, bytes) && decommit(at, bytes / crate::posix_util::PAGE).is_ok() { return; }
+        unsafe { core::ptr::write_bytes(at as *mut u8, 0, bytes) }
+    }
+}
+
+/// Runs `f` on the program's memory objects, one caller at a time. Lock order: objects,
+/// then the first-touch space.
+fn objects<R>(f: impl FnOnce(&mut crate::memobj::Objects, &mut ObjectMemory) -> R) -> R {
+    use core::sync::atomic::Ordering;
+    while OBJECTS_HELD.swap(true, Ordering::Acquire) { unsafe { sys_yield() }; }
+    let r = f(unsafe { &mut *core::ptr::addr_of_mut!(OBJECTS) }, &mut ObjectMemory);
+    OBJECTS_HELD.store(false, Ordering::Release);
+    r
+}
+fn mem_fd(fd: c_int) -> bool { crate::memobj::Objects::is_fd(fd) }
+fn mem_ret(r: Result<usize, c_int>) -> i64 { match r { Ok(n) => n as i64, Err(e) => { set_errno(e); -1 } } }
+
+/// `shm_open`: a named memory object inside this program (O_CREAT, O_EXCL, O_TRUNC).
+#[no_mangle]
+pub unsafe extern "C" fn shm_open(name: *const c_char, oflag: c_int, _mode: u32) -> c_int {
+    let name = unsafe { c_str(name) };
+    let writable = oflag & 3 == 2;
+    mem_ret(objects(|o, b| o.open(name, writable, oflag & 0o100 != 0, oflag & 0o200 != 0, oflag & 0o1000 != 0, b).map(|fd| fd as usize))) as c_int
+}
+#[no_mangle]
+pub unsafe extern "C" fn shm_unlink(name: *const c_char) -> c_int {
+    let name = unsafe { c_str(name) };
+    mem_ret(objects(|o, b| o.unlink(name, b).map(|_| 0))) as c_int
+}
+/// `memfd_create`: a nameless memory object (the name is only a label; flags ignored).
+#[no_mangle]
+pub unsafe extern "C" fn memfd_create(_name: *const c_char, _flags: u32) -> c_int {
+    mem_ret(objects(|o, _| o.create().map(|fd| fd as usize))) as c_int
+}
+
 // ---- mmap, as a library ------------------------------------------------------------------
 //
 // There is no paging behind a file here: a program's memory is its own heap, and its
@@ -1159,6 +1243,23 @@ pub unsafe extern "C" fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags:
         }
     }
     if fixed { return fail(95); } // ENOTSUP: fixed placement only inside first-touch space
+    if mem_fd(fd) {
+        let off = offset as usize;
+        if kind & MAP_SHARED != 0 {
+            return match objects(|o, b| o.map_shared(fd, off, pages, b)) { Ok(at) => at as *mut c_void, Err(e) => fail(e) };
+        }
+        // Private: a copy of the object's bytes in fresh memory.
+        let Ok((from, have)) = objects(|o, _| o.contents(fd, off)) else { return fail(9) };
+        let at = match lazy_map(0, pages, false) {
+            Some(Ok(at)) => at as *mut u8,
+            Some(Err(e)) => return fail(e),
+            None => match page_layout(pages) { Some(l) => unsafe { alloc::alloc::alloc_zeroed(l) }, None => null_mut() },
+        };
+        if at.is_null() { return fail(crate::ENOMEM); }
+        unsafe { core::ptr::copy_nonoverlapping(from as *const u8, at, have.min(len)) };
+        if !in_space(at as usize, pages) { let (_held, all) = maps(); all.push(Mapping { addr: at as usize, pages, len, fd: -1, offset: 0 }); }
+        return at as *mut c_void;
+    }
     let Some(layout) = page_layout(pages) else { return fail(crate::ENOMEM) };
     let shared_write = !anonymous && kind & MAP_SHARED != 0 && prot & PROT_WRITE != 0;
     if !anonymous {
@@ -1190,6 +1291,7 @@ pub unsafe extern "C" fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags:
 
 #[no_mangle]
 pub unsafe extern "C" fn munmap(addr: *mut c_void, len: usize) -> c_int {
+    if objects(|o, b| o.unmap(addr as usize, b)) { return 0; }
     let m = {
         let (_held, all) = maps();
         let Some(i) = all.iter().position(|m| m.addr == addr as usize) else {
@@ -1216,7 +1318,7 @@ pub unsafe extern "C" fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c
         all.iter().find(|m| at >= m.addr && end <= m.addr + m.pages).copied()
     };
     let Some(m) = found else {
-        if in_space(at, len) { return 0; } // anonymous: nothing to write back
+        if in_space(at, len) || objects(|o, _| o.mapped(at)) { return 0; } // memory only: nothing to write back
         set_errno(crate::ENOMEM); return -1
     };
     let mut r = unsafe { write_back(&m) };
@@ -1239,6 +1341,8 @@ pub unsafe extern "C" fn madvise(addr: *mut c_void, len: usize, advice: c_int) -
     // when next touched (what Linux gives for private anonymous memory). Other advice,
     // and memory outside that space, is accepted and ignored.
     if advice != MADV_DONTNEED && advice != MADV_FREE { return 0; }
+    // Shared memory objects keep their bytes: dropping a mapping's pages changes nothing.
+    if objects(|o, _| o.mapped(addr as usize)) { return 0; }
     let (at, Some(bytes)) = (addr as usize, crate::posix_util::map_len(len)) else { return 0 };
     if at % crate::posix_util::PAGE != 0 { set_errno(crate::EINVAL); return -1; }
     let (_held, s) = space();

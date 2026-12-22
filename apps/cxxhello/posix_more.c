@@ -3,6 +3,7 @@
 // ICU, CPython) beyond plain stdio: checked here so the shared sysroot keeps them.
 // Each check reports through the C++ side's counter.
 #include <dirent.h>
+#include <fcntl.h>
 #include <fenv.h>
 #include <getopt.h>
 #include <libgen.h>
@@ -19,6 +20,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
@@ -198,4 +200,26 @@ void sysroot_more_checks(check_fn check) {
     lazy = lazy && munmap(r, big) == 0;
   }
   check("first-touch mmap (1 GiB, partial munmap, MAP_FIXED, DONTNEED)", lazy);
+
+  // WebKit's SharedMemoryUnix: a shm object, sized with ftruncate, mapped twice.
+  int shm = shm_open("/cxxhello-shm", O_RDWR | O_CREAT | O_EXCL, 0600);
+  int shared = shm >= 0 && ftruncate(shm, 3 * pg) == 0;
+  if (shared) {
+    unsigned char *m1 = mmap(NULL, 3 * pg, PROT_READ | PROT_WRITE, MAP_SHARED, shm, 0);
+    int again = shm_open("/cxxhello-shm", O_RDWR, 0);
+    unsigned char *m2 = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_SHARED, again, pg);
+    struct stat st;
+    shared = m1 != MAP_FAILED && m2 != MAP_FAILED && fstat(shm, &st) == 0 && st.st_size == (off_t)(3 * pg);
+    if (shared) { m1[pg + 5] = 77; m2[6] = 88; }
+    unsigned char b = 0;
+    shared = shared && m2[5] == 77 && m1[pg + 6] == 88 && pread(again, &b, 1, pg + 5) == 1 && b == 77;
+    int mfd = memfd_create("cxxhello", 0);
+    shared = shared && mfd >= 0 && write(mfd, "abc", 3) == 3 && lseek(mfd, 0, SEEK_END) == 3;
+    shared = shared && shm_unlink("/cxxhello-shm") == 0 && shm_open("/cxxhello-shm", O_RDWR, 0) < 0;
+    if (m1 != MAP_FAILED) munmap(m1, 3 * pg);
+    if (m2 != MAP_FAILED) munmap(m2, pg);
+    close(again); close(mfd);
+  }
+  if (shm >= 0) close(shm);
+  check("shm_open + memfd_create (two MAP_SHARED views)", shared);
 }

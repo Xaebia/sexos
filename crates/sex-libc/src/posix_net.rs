@@ -247,6 +247,10 @@ pub unsafe extern "C" fn poll(fds: *mut pollfd, n: usize, timeout: c_int) -> c_i
 pub unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, mut ap: ...) -> c_int {
     // F_DUPFD (0), F_SETFL (4) and F_DUPFD_CLOEXEC (1030) take an int.
     let arg = if matches!(cmd, 0 | 4 | 1030) { unsafe { ap.next_arg::<c_int>() } } else { 0 };
+    if crate::memobj::Objects::is_fd(fd) {
+        // Memory objects: duplicates are real, flags are kept by nobody; F_GETFL says O_RDWR.
+        return match cmd { 0 | 1030 => unsafe { crate::posix::dup(fd) }, 3 => 2, _ => 0 };
+    }
     ret(unsafe { sys_fcntl(fd, cmd, arg) } as i64) as c_int
 }
 
