@@ -230,8 +230,10 @@ def parse_init_plan(init_rs: str):
 
     # sexacpi is created by its own `if let Some(module) ... create_boot_domain(..., ACPI_SERVICE_PD, ...)`
     # block *before* the spawn_opt() calls; the other five options go through spawn_opt.
-    optional: list[tuple[str, int]] = [("sexacpi", 50 + drivers.index("sexacpi"))]
-    for _suffix, name in _spawn_opt_calls(init_rs):
+    calls = _spawn_opt_calls(init_rs)
+    # (When sexacpi also goes through spawn_opt, it is listed from there.)
+    optional: list[tuple[str, int]] = [] if any(n == "sexacpi" for _, n in calls) else [("sexacpi", 50 + drivers.index("sexacpi"))]
+    for _suffix, name in calls:
         if name not in drivers:
             raise ValueError(f"spawn_opt name {name!r} not in DRIVERS")
         optional.append((name, 50 + drivers.index(name)))
@@ -525,7 +527,7 @@ def nvk_rayquery_workload() -> Workload:
             Seed("sexacpi", "power broker: WAKE_OP reaches the GPU service from caller 50 (v524 log). Without it the service stays dormant on x17", Evidence("servers/sexacpi/src/main.rs", "pdx_call_recv(nv::ACPI_SLOT, op, a0, a1, 0)")),
         ),
         needs=(
-            Need("program#0", "nvidia_gpu::SWEEP_SLOT (265)", "sexgpu-nv", "NVK's platform call does pdx_call_recv(SWEEP_SLOT, ...)", Evidence("kernel/src/init.rs", "pd.grant_capability(sex_pdx::nvidia_gpu::SWEEP_SLOT,crate::capability::CapabilityData::Domain(sexgpu_id));")),
+            Need("program#0", "nvidia_gpu::SWEEP_SLOT (265)", "sexgpu-nv", "NVK's platform call does pdx_call_recv(SWEEP_SLOT, ...)", Evidence("kernel/src/init.rs", "grant_fresh(pd,sex_pdx::nvidia_gpu::SWEEP_SLOT,crate::capability::CapabilityData::Domain(sexgpu_id)")),
             Need("program#0", "SLOT_SHELL (6)", "silk-shell", "program rows get the 3 common successor routes: DISPLAY, STORAGE, SHELL", Evidence("kernel/src/init.rs", "(sex_pdx::SLOT_SHELL,silkshell_id)")),
             Need("program#0", "SLOT_STORAGE (1)", "sexfiles", "same successor route loop", Evidence("kernel/src/init.rs", "(sex_pdx::SLOT_STORAGE,sexfiles_id)")),
             Need("program#0", "SLOT_DISPLAY (5)", "sexdisplay", "same successor route loop", Evidence("kernel/src/init.rs", "(sex_pdx::SLOT_DISPLAY,sexdisp_id)")),
@@ -534,12 +536,12 @@ def nvk_rayquery_workload() -> Workload:
             Need("program#0", "SLOT_BELL (12)", "sexbell", "every Program row gets Bell; not needed by this check", Evidence("kernel/src/init.rs", "BOOT_PROGRAM_BELL_COLLISION")),
             Need("program#0", "app_lifecycle::SELF_CATALOG_SLOT (48)", "program#0", "every catalog target gets its self-lifecycle record; sex-app uses it at startup", Evidence("kernel/src/init.rs", "BOOT_SELF_CATALOG_COLLISION")),
             Need("sexgpu-nv", "SLOT_STORAGE (1)", "sexfiles", "the GPU service reads its firmware pack (purpose=firmware) through Files", Evidence("crates/sex-pdx/src/boot_routes.rs", "route(Gpu, SLOT_STORAGE, \"SLOT_STORAGE\", Files, OPT)")),
-            Need("sexacpi", "ACPI_SLOT (63)", "sexgpu-nv", "the power broker holds the WAKE route to the GPU service (holder is sexacpi)", Evidence("kernel/src/init.rs", "pd.grant_capability(sex_pdx::nvidia_gpu::ACPI_SLOT,crate::capability::CapabilityData::Domain(sexgpu_id));")),
+            Need("sexacpi", "ACPI_SLOT (63)", "sexgpu-nv", "the power broker holds the WAKE route to the GPU service (holder is sexacpi)", Evidence("kernel/src/init.rs", "(sexgpu_id, sex_pdx::nvidia_gpu::ACPI_SLOT, \"gpu.wake\"")),
             Need("sexfiles", "SLOT_BLOCK (15)", "sexdrive", "Files' block/DMA reads of /programs and the firmware pack", Evidence("crates/sex-pdx/src/boot_routes.rs", "route(Files, SLOT_BLOCK, \"SLOT_BLOCK\", Drive, OPT)")),
             Need("silk-shell", "program_store::SHELL_ROUTE_SLOT (256)", "sexfiles", "Shell's program route to Files", Evidence("crates/sex-pdx/src/boot_routes.rs", "route(Shell, crate::program_store::SHELL_ROUTE_SLOT, \"\", Files, QUIET | FRESH)")),
             Need("spindle", "SLOT_SHELL (6)", "silk-shell", "Spindle's Shell route (program launch events)", Evidence("crates/sex-pdx/src/boot_routes.rs", "route(Spindle, SLOT_SHELL, \"SLOT_SHELL\", Shell, OPT)")),
             Need("spindle", "SLOT_STORAGE (1)", "sexfiles", "Spindle's Files route: the PREPARE call", Evidence("crates/sex-pdx/src/boot_routes.rs", "route(Spindle, SLOT_STORAGE, \"SLOT_STORAGE\", Files, OPT)")),
-            Need("spindle", "nvidia_gpu::SWEEP_SLOT (265)", "sexgpu-nv", "Spindle is also given the GPU route (not consumed by the check)", Evidence("kernel/src/init.rs", "matches!(i.app,sex_pdx::app_catalog::App::Program|sex_pdx::app_catalog::App::Spindle)")),
+            Need("spindle", "nvidia_gpu::SWEEP_SLOT (265)", "sexgpu-nv", "Spindle is also given the GPU route (not consumed by the check)", Evidence("kernel/src/init.rs", "matches!(row.app,App::Program|App::Spindle)")),
         ),
         evidence=(
             Evidence("ports/mesa/winsys/sexos_nvk_rayquery_check.c", "Ray-query check for Mesa NVK on SexOS"),
