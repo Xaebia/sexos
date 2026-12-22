@@ -7,7 +7,7 @@
 /// Lines whose first word is one of these always go to Whorl, even where Qlue or a
 /// program has the same word (Qlue's `update` only ever sets a column inside a pipeline,
 /// and `/bin/tether` is the Tether app, started as `tether-gui`).
-pub const WHORL_FIRST: &[&[u8]] = &[b"tether", b"update", b"install", b"pkg", b"graft"];
+pub const WHORL_FIRST: &[&[u8]] = &[b"tether", b"update", b"install", b"pkg", b"graft", b"repair", b"boot"];
 
 /// Programs started under a name of their own because their file's name is a Whorl
 /// command: (typed name, program in /bin).

@@ -30,6 +30,6 @@ PY
   if [[ "$status" != 101 ]]; then cat "$TEST_DIR/$name.log"; echo "[capability.v2.negative] FAIL $name"; exit 1; fi
 }
 mutant widen_rights 'rights & !self.rights != 0' 'false' derivation_narrows_rights_and_keeps_badges
-mutant ignore_generation '&& self.object_generation[object].load(Ordering::Acquire) == cap.generation' '' bumping_a_generation_revokes_every_copy_at_once
+mutant ignore_generation '&& word_generation(word) == cap.generation' '' bumping_a_generation_revokes_every_copy_at_once
 echo '[capability.v2.negative] PASS widen_rights_rejected=1 ignore_generation_rejected=1'
 echo '[capability.v2.result] PASS scope=production_table_inline_slots_derive_install_generations_incarnations_host_threads_not_native_or_cross_core'

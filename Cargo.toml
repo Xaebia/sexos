@@ -35,6 +35,8 @@ members = [
     "crates/organza",
     "apps/organza-check",
     "apps/bobbinrun",
+    "apps/ozakirun",
+    "apps/bobbinsuite",
     "apps/jot",
     "apps/term",
     "apps/files",
@@ -47,6 +49,7 @@ members = [
     "apps/view",
     "apps/wasm",
     "apps/heaptest",
+    "apps/worldprobe",
     "apps/jit",
     "apps/threads",
     "apps/monitor",
@@ -102,7 +105,10 @@ members = [
     "crates/sex-program-rules",
     "crates/sex-gpu-nv",
     "crates/sex-bobbin",
+    "crates/sex-ozaki",
     "crates/sex-satin",
+    "crates/sex-satin-v3",
+    "crates/zebra-satin",
     "crates/sex-vmd",
     "crates/sex-imsm",
     "crates/sex-font",
@@ -231,6 +237,7 @@ members = [
     "apps/fd",
     "apps/bat",
     "apps/jaq",
+    "apps/coreutils",
     "apps/git",
     "apps/hyperfine",
     "apps/tokei",
@@ -311,6 +318,7 @@ members = [
     "servers/patchwork",
     "crates/sex-build",
     "tools/sexbuild",
+    "tools/docroundtrip",
     "crates/sex-media-srv",
     "servers/sex-media-srv",
     "crates/sex-vault",
@@ -551,6 +559,18 @@ tar = { path = "vendor/tar-0.4.46" }
 socket2 = { path = "vendor/socket2-0.6.5" }
 # tokio net on std's Hermit target: hermit treated like WASI where tokio has no Unix fd API (vendor/tokio-1.54.1, `SexOS:` marks).
 tokio = { path = "vendor/tokio-1.54.1" }
+# uutils rm: built for SexOS (hermit)
+uu_rm = { path = "vendor/uu_rm-0.13.0" }
+# uutils tail: SexOS takes WASI's portable branches
+uu_tail = { path = "vendor/uu_tail-0.13.0" }
+# uutils cat: SexOS takes WASI's portable branches
+uu_cat = { path = "vendor/uu_cat-0.13.0" }
+# uutils mv: SexOS has no symbolic links
+uu_mv = { path = "vendor/uu_mv-0.13.0" }
+# uutils cp: SexOS has no symbolic links
+uu_cp = { path = "vendor/uu_cp-0.13.0" }
+# uutils coreutils core: SexOS (hermit) file identity and platform gates
+uucore = { path = "vendor/uucore-0.13.0" }
 # git (L20): tempfile on std's Hermit target with plain std::fs (vendor/tempfile-3.27.0/SEXOS_CHANGES.md).
 tempfile = { path = "vendor/tempfile-3.27.0" }
 # git (L20): memmap2 maps by copying on std's Hermit target instead of failing (vendor/memmap2-0.9.12/SEXOS_CHANGES.md).

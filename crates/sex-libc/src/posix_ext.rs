@@ -461,3 +461,61 @@ pub unsafe extern "C" fn scandir(path: *const c_char, out: *mut *mut *mut c_void
 #[no_mangle] pub unsafe extern "C" fn readlink(_p: *const c_char, _b: *mut c_char, _n: usize) -> isize { set_errno(EINVAL); -1 }
 #[no_mangle] pub unsafe extern "C" fn symlink(_a: *const c_char, _b: *const c_char) -> c_int { set_errno(ENOSYS); -1 }
 #[no_mangle] pub unsafe extern "C" fn link(_a: *const c_char, _b: *const c_char) -> c_int { set_errno(ENOSYS); -1 }
+
+// ── file system space ────────────────────────────────────────────────────────
+
+/// musl's `struct statvfs`.
+#[repr(C)]
+pub struct statvfs {
+    pub f_bsize: u64,
+    pub f_frsize: u64,
+    pub f_blocks: u64,
+    pub f_bfree: u64,
+    pub f_bavail: u64,
+    pub f_files: u64,
+    pub f_ffree: u64,
+    pub f_favail: u64,
+    pub f_fsid: u64,
+    pub f_flag: u64,
+    pub f_namemax: u64,
+    reserved: [c_int; 6],
+}
+
+extern "C" {
+    fn sys_sexos_statfs(name: *const c_char, total: *mut u64, free: *mut u64) -> i32;
+}
+
+unsafe fn fill_statvfs(name: *const c_char, out: *mut statvfs) -> c_int {
+    let (mut total, mut free) = (0u64, 0u64);
+    let r = unsafe { sys_sexos_statfs(name, &mut total, &mut free) };
+    if r < 0 { set_errno(-r); return -1; }
+    let blocks = total / 4096;
+    let avail = free / 4096;
+    unsafe {
+        *out = statvfs {
+            f_bsize: 4096,
+            f_frsize: 4096,
+            f_blocks: blocks,
+            f_bfree: avail,
+            f_bavail: avail,
+            // No inode table: as many files as blocks.
+            f_files: blocks,
+            f_ffree: avail,
+            f_favail: avail,
+            f_fsid: 0,
+            f_flag: 0,
+            f_namemax: 255,
+            reserved: [0; 6],
+        };
+    }
+    0
+}
+
+/// Size and free space of the disk holding `path` (whole 4 KiB blocks; the person's
+/// one sexfs volume for every path a program can name).
+#[no_mangle]
+pub unsafe extern "C" fn statvfs(path: *const c_char, out: *mut statvfs) -> c_int { unsafe { fill_statvfs(path, out) } }
+/// As `statvfs`, for the disk of an open file: the program's folder's disk (every file a
+/// program opens lives on the one volume).
+#[no_mangle]
+pub unsafe extern "C" fn fstatvfs(_fd: c_int, out: *mut statvfs) -> c_int { unsafe { fill_statvfs(c".".as_ptr(), out) } }
