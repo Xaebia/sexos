@@ -30,6 +30,7 @@ path = "src/main.rs"
 
 [dependencies]
 sex-pdx = { path = "../../crates/sex-pdx" }
+silkbar-model = { path = "../../crates/silkbar-model" }
 sex-app = { path = "../../crates/sex-app" }
 sex-web = { path = "../../crates/sex-web" }
 sex-js = { path = "../../crates/sex-js" }
@@ -40,6 +41,8 @@ sex-uvc = { path = "../../crates/sex-uvc" }
 sex-image = { path = "../../crates/sex-image" }
 sex-gl = { path = "../../crates/sex-gl", features = ["native-shaders"] }
 sex-fetch = { path = "../../crates/sex-fetch" }
+sex-http = { path = "../../crates/sex-http" }
+sex-tls = { path = "../../crates/sex-tls", features = ["open-web"] }
 sex-shields = { path = "../../crates/sex-shields" }
 sex-cobrowse = { path = "../../crates/sex-cobrowse" }
 sex-extensions = { path = "../../crates/sex-extensions" }

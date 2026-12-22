@@ -202,6 +202,42 @@ pub enum QuicFrame {
         frame_type: Option<u64>,
         reason: Vec<u8>,
     },
+    HandshakeDone,
+    NewToken {
+        token: Vec<u8>,
+    },
+    NewConnectionId {
+        sequence: u64,
+        retire_prior_to: u64,
+        cid: Vec<u8>,
+        stateless_reset_token: [u8; 16],
+    },
+    RetireConnectionId {
+        sequence: u64,
+    },
+    PathChallenge {
+        data: [u8; 8],
+    },
+    PathResponse {
+        data: [u8; 8],
+    },
+    ResetStream {
+        stream_id: u64,
+        error_code: u64,
+        final_size: u64,
+    },
+    StopSending {
+        stream_id: u64,
+        error_code: u64,
+    },
+    MaxStreams {
+        bidi: bool,
+        max_streams: u64,
+    },
+    Blocked {
+        kind: u64,
+        limit: u64,
+    },
 }
 
 impl QuicFrame {
@@ -263,6 +299,51 @@ impl QuicFrame {
                 }
                 varint::encode(reason.len() as u64, out)?;
                 out.extend_from_slice(reason);
+            }
+            QuicFrame::HandshakeDone => out.push(0x1E),
+            QuicFrame::NewToken { token } => {
+                out.push(0x07);
+                varint::encode(token.len() as u64, out)?;
+                out.extend_from_slice(token);
+            }
+            QuicFrame::NewConnectionId { sequence, retire_prior_to, cid, stateless_reset_token } => {
+                out.push(0x18);
+                varint::encode(*sequence, out)?;
+                varint::encode(*retire_prior_to, out)?;
+                out.push(cid.len() as u8);
+                out.extend_from_slice(cid);
+                out.extend_from_slice(stateless_reset_token);
+            }
+            QuicFrame::RetireConnectionId { sequence } => {
+                out.push(0x19);
+                varint::encode(*sequence, out)?;
+            }
+            QuicFrame::PathChallenge { data } => {
+                out.push(0x1A);
+                out.extend_from_slice(data);
+            }
+            QuicFrame::PathResponse { data } => {
+                out.push(0x1B);
+                out.extend_from_slice(data);
+            }
+            QuicFrame::ResetStream { stream_id, error_code, final_size } => {
+                out.push(0x04);
+                varint::encode(*stream_id, out)?;
+                varint::encode(*error_code, out)?;
+                varint::encode(*final_size, out)?;
+            }
+            QuicFrame::StopSending { stream_id, error_code } => {
+                out.push(0x05);
+                varint::encode(*stream_id, out)?;
+                varint::encode(*error_code, out)?;
+            }
+            QuicFrame::MaxStreams { bidi, max_streams } => {
+                out.push(if *bidi { 0x12 } else { 0x13 });
+                varint::encode(*max_streams, out)?;
+            }
+            QuicFrame::Blocked { kind, limit } => {
+                varint::encode(*kind, out)?;
+                varint::encode(*limit, out)?;
             }
         }
         Ok(())
@@ -369,7 +450,210 @@ impl QuicFrame {
                 at += reason_len;
                 Ok((QuicFrame::ConnectionClose { is_app, error_code, frame_type, reason }, at))
             }
+            0x04 => {
+                let (stream_id, u) = varint::decode(&input[at..])?;
+                at += u;
+                let (error_code, u) = varint::decode(&input[at..])?;
+                at += u;
+                let (final_size, u) = varint::decode(&input[at..])?;
+                at += u;
+                Ok((QuicFrame::ResetStream { stream_id, error_code, final_size }, at))
+            }
+            0x05 => {
+                let (stream_id, u) = varint::decode(&input[at..])?;
+                at += u;
+                let (error_code, u) = varint::decode(&input[at..])?;
+                at += u;
+                Ok((QuicFrame::StopSending { stream_id, error_code }, at))
+            }
+            0x07 => {
+                let (tlen, u) = varint::decode(&input[at..])?;
+                at += u;
+                let tlen = usize::try_from(tlen).map_err(|_| QuicError::MalformedFrame)?;
+                let token = input.get(at..at + tlen).ok_or(QuicError::Incomplete)?.to_vec();
+                at += tlen;
+                Ok((QuicFrame::NewToken { token }, at))
+            }
+            0x12 | 0x13 => {
+                let (max_streams, u) = varint::decode(&input[at..])?;
+                at += u;
+                Ok((QuicFrame::MaxStreams { bidi: kind == 0x12, max_streams }, at))
+            }
+            0x14 | 0x16 | 0x17 => {
+                let (limit, u) = varint::decode(&input[at..])?;
+                at += u;
+                Ok((QuicFrame::Blocked { kind, limit }, at))
+            }
+            0x15 => {
+                let (_stream_id, u1) = varint::decode(&input[at..])?;
+                at += u1;
+                let (limit, u2) = varint::decode(&input[at..])?;
+                at += u2;
+                Ok((QuicFrame::Blocked { kind, limit }, at))
+            }
+            0x18 => {
+                let (sequence, u) = varint::decode(&input[at..])?;
+                at += u;
+                let (retire_prior_to, u) = varint::decode(&input[at..])?;
+                at += u;
+                let cid_len = *input.get(at).ok_or(QuicError::Incomplete)? as usize;
+                at += 1;
+                if cid_len > MAX_CID_LEN {
+                    return Err(QuicError::InvalidCidLength);
+                }
+                let cid = input.get(at..at + cid_len).ok_or(QuicError::Incomplete)?.to_vec();
+                at += cid_len;
+                let tok = input.get(at..at + 16).ok_or(QuicError::Incomplete)?;
+                let mut stateless_reset_token = [0u8; 16];
+                stateless_reset_token.copy_from_slice(tok);
+                at += 16;
+                Ok((QuicFrame::NewConnectionId { sequence, retire_prior_to, cid, stateless_reset_token }, at))
+            }
+            0x19 => {
+                let (sequence, u) = varint::decode(&input[at..])?;
+                at += u;
+                Ok((QuicFrame::RetireConnectionId { sequence }, at))
+            }
+            0x1A | 0x1B => {
+                let slice = input.get(at..at + 8).ok_or(QuicError::Incomplete)?;
+                let mut data = [0u8; 8];
+                data.copy_from_slice(slice);
+                at += 8;
+                Ok((
+                    if kind == 0x1A {
+                        QuicFrame::PathChallenge { data }
+                    } else {
+                        QuicFrame::PathResponse { data }
+                    },
+                    at,
+                ))
+            }
+            0x1E => Ok((QuicFrame::HandshakeDone, at)),
             other => Err(QuicError::UnknownFrame(other)),
         }
+    }
+}
+
+/// RFC 9000 Section 18 QUIC Transport Parameters carried in TLS extension `0x0039`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransportParams {
+    pub initial_scid: Vec<u8>,
+    pub original_dcid: Option<Vec<u8>>,
+    pub max_idle_timeout_ms: u64,
+    pub max_udp_payload_size: u64,
+    pub initial_max_data: u64,
+    pub initial_max_stream_data_bidi_local: u64,
+    pub initial_max_stream_data_bidi_remote: u64,
+    pub initial_max_stream_data_uni: u64,
+    pub initial_max_streams_bidi: u64,
+    pub initial_max_streams_uni: u64,
+    pub disable_active_migration: bool,
+}
+
+impl Default for TransportParams {
+    fn default() -> Self {
+        Self {
+            initial_scid: Vec::new(),
+            original_dcid: None,
+            max_idle_timeout_ms: 30_000,
+            max_udp_payload_size: 1452,
+            initial_max_data: 4 << 20,
+            initial_max_stream_data_bidi_local: 1 << 20,
+            initial_max_stream_data_bidi_remote: 1 << 20,
+            initial_max_stream_data_uni: 512 << 10,
+            initial_max_streams_bidi: 64,
+            initial_max_streams_uni: 16,
+            disable_active_migration: true,
+        }
+    }
+}
+
+impl TransportParams {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let push_varint_param = |id: u64, val: u64, buf: &mut Vec<u8>| {
+            let mut vbuf = Vec::new();
+            let _ = varint::encode(val, &mut vbuf);
+            let _ = varint::encode(id, buf);
+            let _ = varint::encode(vbuf.len() as u64, buf);
+            buf.extend_from_slice(&vbuf);
+        };
+        if let Some(odcid) = &self.original_dcid {
+            let _ = varint::encode(0x00, &mut out);
+            let _ = varint::encode(odcid.len() as u64, &mut out);
+            out.extend_from_slice(odcid);
+        }
+        push_varint_param(0x01, self.max_idle_timeout_ms, &mut out);
+        push_varint_param(0x03, self.max_udp_payload_size, &mut out);
+        push_varint_param(0x04, self.initial_max_data, &mut out);
+        push_varint_param(0x05, self.initial_max_stream_data_bidi_local, &mut out);
+        push_varint_param(0x06, self.initial_max_stream_data_bidi_remote, &mut out);
+        push_varint_param(0x07, self.initial_max_stream_data_uni, &mut out);
+        push_varint_param(0x08, self.initial_max_streams_bidi, &mut out);
+        push_varint_param(0x09, self.initial_max_streams_uni, &mut out);
+        if self.disable_active_migration {
+            let _ = varint::encode(0x0C, &mut out);
+            let _ = varint::encode(0, &mut out);
+        }
+        let _ = varint::encode(0x0F, &mut out);
+        let _ = varint::encode(self.initial_scid.len() as u64, &mut out);
+        out.extend_from_slice(&self.initial_scid);
+        out
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self, QuicError> {
+        let mut p = Self {
+            max_idle_timeout_ms: 0,
+            max_udp_payload_size: 65527,
+            initial_max_data: 0,
+            initial_max_stream_data_bidi_local: 0,
+            initial_max_stream_data_bidi_remote: 0,
+            initial_max_stream_data_uni: 0,
+            initial_max_streams_bidi: 0,
+            initial_max_streams_uni: 0,
+            disable_active_migration: false,
+            ..Self::default()
+        };
+        let mut at = 0usize;
+        while at < input.len() {
+            let (id, u1) = varint::decode(&input[at..])?;
+            at += u1;
+            let (len, u2) = varint::decode(&input[at..])?;
+            at += u2;
+            let len = usize::try_from(len).map_err(|_| QuicError::MalformedFrame)?;
+            let val = input.get(at..at + len).ok_or(QuicError::Incomplete)?;
+            at += len;
+            match id {
+                0x00 => p.original_dcid = Some(val.to_vec()),
+                0x01 => p.max_idle_timeout_ms = varint::decode(val)?.0,
+                0x03 => p.max_udp_payload_size = varint::decode(val)?.0,
+                0x04 => p.initial_max_data = varint::decode(val)?.0,
+                0x05 => p.initial_max_stream_data_bidi_local = varint::decode(val)?.0,
+                0x06 => p.initial_max_stream_data_bidi_remote = varint::decode(val)?.0,
+                0x07 => p.initial_max_stream_data_uni = varint::decode(val)?.0,
+                0x08 => p.initial_max_streams_bidi = varint::decode(val)?.0,
+                0x09 => p.initial_max_streams_uni = varint::decode(val)?.0,
+                0x0C => p.disable_active_migration = true,
+                0x0F => p.initial_scid = val.to_vec(),
+                _ => {}
+            }
+        }
+        Ok(p)
+    }
+}
+
+/// Decodes a truncated QUIC packet number relative to `largest_pn` (RFC 9000 Appendix A.3).
+pub fn decode_packet_number(largest_pn: u64, truncated_pn: u64, pn_nbits: usize) -> u64 {
+    let expected_pn = largest_pn.wrapping_add(1);
+    let pn_win = 1u64 << pn_nbits;
+    let pn_hwin = pn_win / 2;
+    let pn_mask = pn_win - 1;
+    let candidate_pn = (expected_pn & !pn_mask) | truncated_pn;
+    if candidate_pn + pn_hwin <= expected_pn && candidate_pn < (1u64 << 62) - pn_win {
+        candidate_pn + pn_win
+    } else if candidate_pn > expected_pn + pn_hwin && candidate_pn >= pn_win {
+        candidate_pn - pn_win
+    } else {
+        candidate_pn
     }
 }

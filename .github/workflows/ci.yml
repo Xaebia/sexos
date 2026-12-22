@@ -272,7 +272,7 @@ jobs:
     - name: Image codecs (WebP, animated GIF, AVIF, HEIC, 4-quadrant fidelity, 50k fuzzer) on the host
       run: bash scripts/sex_codecs_host_gate.sh
     - name: Aftercare backups (dedup, encryption, restore, prune, check) on the host
-      run: cargo test --locked -p aftercare-core
+      run: cargo test --locked -p aftercare-core && cargo test --locked -p aftercare-core --features std,remote
     - name: Aftercare app (folder store, restore hashes, settings, schedule) on the host
       run: cargo test --locked -p aftercare
     - name: Loom archives (zip, tar, 7z, gz, zst, xz) with Python interop on the host
