@@ -9,6 +9,8 @@
 #include "SexOSEditorClient.h"
 #include "SexOSFrameLoaderClient.h"
 #include "SexOSStrategies.h"
+#include "SexOSStorage.h"
+#include <WebCore/StorageNamespaceProvider.h>
 #include "SexOSWebViewPrivate.h"
 #include <JavaScriptCore/InitializeThreading.h>
 #include <WebCore/BackForwardClient.h>
@@ -200,6 +202,7 @@ PageConfiguration pageConfiguration(sexos_web_view& view)
     configuration.progressTrackerClient = makeUniqueRef<ProgressClient>(view);
     configuration.backForwardClient = BackForwardList::create();
     configuration.cookieJar = CookieJar::create(adoptRef(*new SessionProvider));
+    configuration.storageNamespaceProvider = SexOSWeb::createStorageProvider();
     auto* held = &view;
     configuration.mainFrameCreationParameters = PageConfiguration::LocalMainFrameCreationParameters {
         CompletionHandler<UniqueRef<LocalFrameLoaderClient>(LocalFrame&, FrameLoader&)> { [held](auto& frame, auto& loader) -> UniqueRef<LocalFrameLoaderClient> {
@@ -239,6 +242,7 @@ void sexos_web_initialize(void)
 void sexos_web_pump(void)
 {
     RunLoop::cycle();
+    SexOSWeb::saveStorage();
 }
 
 sexos_web_view* sexos_web_view_create(int width, int height)
@@ -271,6 +275,8 @@ void sexos_web_view_destroy(sexos_web_view* view)
     view->host = { };
     if (RefPtr frame = mainFrame(view))
         frame->loader().detachFromParent();
+    if (view->page)
+        SexOSWeb::forgetSessionStorage(*view->page);
     view->page = nullptr;
     delete view;
 }

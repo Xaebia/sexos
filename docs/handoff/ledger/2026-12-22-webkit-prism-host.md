@@ -20,6 +20,15 @@ Date: 2026-12-22. Lane: megawave 6 P6 (issue 1557). Branch `claude/project-threa
   in 15 MiB parts with SHA256SUMS, because the x17 is fed from git and cannot fetch CI
   artifacts (`scripts/ci/publish_programs.sh`).
 
+## Storage (same day)
+
+- `ports/webkit/host/SexOSStorage.cpp`: localStorage and sessionStorage inside the engine
+  (one shared area per origin, storage events to the other windows, 10 MB an origin);
+  local storage read from and handed back to the host (`sexos_web_set_storage`).
+- `apps/prism/src/keep.rs`: Prism keeps that and its cookies in Files under `Prism/`;
+  a run without Files keeps them in memory and logs `[prism.keep] files=0`.
+- webshot checks storage through a host (`storage title=stored b 2 1 seeded=v writes=N`).
+
 ## Checked
 
 - Local: `webshot` and `prism` link for SexOS and pass `scripts/key_bytes.py`.
@@ -29,8 +38,7 @@ Date: 2026-12-22. Lane: megawave 6 P6 (issue 1557). Branch `claude/project-threa
 
 - Prism's network host (`apps/prism/src/net.rs`: sex_app::net::Exchange per request,
   sex_fetch::Jar for cookies) is written and links; no page has been loaded over it yet.
-  Bodies that are chunked or compressed arrive whole, not as they come. Cookies are not
-  saved between runs. No cache.
-- `<select>` pop-ups are not drawn; storage (local storage, IndexedDB, cache) is the
-  empty provider; public suffix matching is a rule of thumb, not the list.
+  Bodies that are chunked or compressed arrive whole, not as they come. No cache.
+- `<select>` pop-ups are not drawn; IndexedDB and the Cache API are still the empty
+  providers; public suffix matching is a rule of thumb, not the list.
 - Media, WebGL, WebAssembly, FTL stay off.

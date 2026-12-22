@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! One window, one page: the loop that carries events in and pixels out.
-use crate::{engine as e, keys, net::Net};
+use crate::{engine as e, keep::Keep, keys, net::Net};
 use core::ffi::{c_char, c_int, c_void, CStr};
 use sex_app::Event;
 use sex_pdx::app_pointer::{Kind, Pointer};
@@ -69,6 +69,9 @@ pub fn run(start: Option<String>) {
     let (mut width, mut height) = window!().size();
     let (target, task) = sex_std::identity();
 
+    // Before the first view: the engine asks for an origin's storage the first time a
+    // page touches it.
+    let mut keep = Keep::install(window_at);
     let mut told_box = Box::new(Told::default());
     let context = &mut *told_box as *mut Told as *mut c_void;
     let view = unsafe {
@@ -111,6 +114,8 @@ pub fn run(start: Option<String>) {
     }
 
     let mut net = Net::install(window_at);
+    if let Some(text) = keep.cookies() { net.load_cookies(&text); }
+    let mut cookies_checked = Instant::now();
     let mut frames = 0u64;
     let mut titles = 0u32;
     let mut was_loading = false;
@@ -187,6 +192,11 @@ pub fn run(start: Option<String>) {
             if !net.take_moved() { break; }
         }
         unsafe { e::sexos_web_pump() };
+        // Cookies that changed go to Files, at most every two seconds.
+        if cookies_checked.elapsed().as_millis() >= 2000 {
+            cookies_checked = Instant::now();
+            if let Some(text) = net.cookies_to_save() { keep.save_cookies(&text); }
+        }
 
         if let Some(t) = told_box.title.take() {
             titles += 1;
@@ -232,6 +242,7 @@ pub fn run(start: Option<String>) {
             }
         }
     }
+    if let Some(text) = net.cookies_to_save() { keep.save_cookies(&text); }
     unsafe { e::sexos_web_view_destroy(view) };
-    sex_std::record("[prism.closed]");
+    sex_std::record(&format!("[prism.closed] kept={}", keep.writes));
 }

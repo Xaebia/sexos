@@ -26,6 +26,19 @@ void sexos_web_initialize(void);
  * through the generic names (sans-serif, serif, monospace). */
 int sexos_web_add_font(const uint8_t* bytes, size_t length);
 
+/* Where pages' local storage outlives the program. `origin` is "https://example.org"
+ * style text; the bytes are the engine's own packing of that origin's keys and values,
+ * to be kept and given back unchanged. `read` copies up to `capacity` bytes and returns
+ * the full length (0: nothing kept), and is first called with no room to learn it.
+ * `write` is called about a second after a page changed something. Set it before the
+ * first view; without it local storage lasts as long as the program. */
+struct sexos_web_storage_host {
+    void* context;
+    size_t (*read)(void* context, const char* origin, uint8_t* out, size_t capacity);
+    void (*write)(void* context, const char* origin, const uint8_t* bytes, size_t length);
+};
+void sexos_web_set_storage(const struct sexos_web_storage_host* host);
+
 /* One step of the engine's own work: timers, script callbacks, queued loads, animation
  * frames. Returns without waiting. Call it after input or a network answer was handed in,
  * and at least every 8 ms while a view is open (a page's timers have no other clock). */

@@ -50,7 +50,7 @@ struct Shared {
     window: *mut Window,
 }
 
-pub struct Net { shared: *mut Shared, going: Vec<Going>, started: u64, failed: u64, moved: bool }
+pub struct Net { shared: *mut Shared, going: Vec<Going>, started: u64, failed: u64, moved: bool, saved: u64 }
 
 fn wall() -> u64 { sex_pdx::civil_time_ms().unwrap_or(0) / 1000 }
 fn text(p: *const c_char) -> String { if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() } }
@@ -108,7 +108,7 @@ impl Net {
     /// the program keeps it until it ends.
     pub fn install(window: *mut Window) -> Box<Net> {
         let shared = Box::into_raw(Box::new(Shared { asks: Vec::new(), cancelled: Vec::new(), jar: Jar::new(), delivered: 0, net: core::ptr::null_mut(), window }));
-        let mut net = Box::new(Net { shared, going: Vec::new(), started: 0, failed: 0, moved: false });
+        let mut net = Box::new(Net { shared, going: Vec::new(), started: 0, failed: 0, moved: false, saved: 0 });
         unsafe { (*shared).net = &mut *net; }
         let host = Box::leak(Box::new(SexOSNetworkHost {
             context: shared as *mut c_void, start: Some(start), cancel: Some(cancel), wait: Some(wait), cookies: Some(cookies), set_cookie: Some(set_cookie),
@@ -119,6 +119,15 @@ impl Net {
 
     fn shared(&self) -> &mut Shared { unsafe { &mut *self.shared } }
     fn was_cancelled(&self, load: u64) -> bool { self.shared().cancelled.contains(&load) }
+    /// Cookies kept from an earlier run (the jar's own saved text).
+    pub fn load_cookies(&mut self, text: &str) { self.shared().jar = Jar::load(text, wall()); self.saved = self.shared().jar.changes(); }
+    /// The jar's text to save, when cookies changed since the last time this gave one.
+    pub fn cookies_to_save(&mut self) -> Option<String> {
+        let now = self.shared().jar.changes();
+        if now == self.saved { return None; }
+        self.saved = now;
+        Some(self.shared().jar.save(wall()))
+    }
     /// Requests started and failed so far, for the log.
     pub fn counts(&self) -> (u64, u64) { (self.started, self.failed) }
     /// Whether bytes came in or a request began or ended since this was last asked: the

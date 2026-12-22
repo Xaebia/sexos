@@ -6,6 +6,7 @@
 //   [webshot] painted WxH ink=<pixels that are not white> red=<pure red pixels> sum=<checksum>
 //   [webshot] click title=<title after a click on the page's button>
 //   [webshot] typed title=<title after two keys typed into the page's text field>
+//   [webshot] storage title=stored b 2 1 seeded=v writes=N   (local and session storage, kept through the host)
 //   [webshot] told titles=N addresses=N paints=N    (what the view told its host)
 //
 //   webshot [WIDTH HEIGHT]
@@ -35,6 +36,27 @@ extern "C" const uint8_t webshot_font_end[];
 
 static int titles, addresses, paints;
 
+// Web Storage through the host: one origin has a value kept from "last time", and what a
+// page stores must come back out through `write`.
+static const char storagePage[] =
+    "<!doctype html><script>localStorage.setItem('a','b');sessionStorage.setItem('s','1');"
+    "document.title='stored '+localStorage.getItem('a')+' '+localStorage.length+' '+sessionStorage.length+' seeded='+localStorage.getItem('k')</script>";
+static const uint8_t seeded[] = { 1, 0, 0, 0, 'k', 1, 0, 0, 0, 'v' };
+static int storageWrites;
+static size_t storageRead(void*, const char* origin, uint8_t* out, size_t capacity)
+{
+    if (strcmp(origin, "https://seeded.test"))
+        return 0;
+    if (out && capacity >= sizeof seeded)
+        memcpy(out, seeded, sizeof seeded);
+    return sizeof seeded;
+}
+static void storageWrite(void*, const char* origin, const uint8_t*, size_t length)
+{
+    if (!strcmp(origin, "https://seeded.test") && length > sizeof seeded)
+        ++storageWrites;
+}
+
 int main(int argc, char** argv)
 {
     int width = argc > 2 ? atoi(argv[1]) : 320;
@@ -43,6 +65,8 @@ int main(int argc, char** argv)
         return 2;
 
     sexos_web_initialize();
+    static const sexos_web_storage_host storage = { nullptr, storageRead, storageWrite };
+    sexos_web_set_storage(&storage);
     int faces = sexos_web_add_font(webshot_font, static_cast<size_t>(webshot_font_end - webshot_font));
     printf("[webshot] font faces=%d\n", faces);
     sexos_web_view* view = sexos_web_view_create(width, height);
@@ -103,8 +127,16 @@ int main(int argc, char** argv)
     sexos_web_view_title(view, title, sizeof title);
     printf("[webshot] typed title=%s\n", title);
     bool typed = !strcmp(title, "typed hi");
+
+    sexos_web_view_load_html(view, storagePage, strlen(storagePage), "https://seeded.test/");
+    for (int turn = 0; turn < 1000 && sexos_web_view_is_loading(view); ++turn)
+        sexos_web_pump();
+    sexos_web_pump();
+    sexos_web_view_title(view, title, sizeof title);
+    printf("[webshot] storage title=%s writes=%d\n", title, storageWrites);
+    bool stored = !strcmp(title, "stored b 2 1 seeded=v") && storageWrites > 0;
     printf("[webshot] told titles=%d addresses=%d paints=%d\n", titles, addresses, paints);
 
     // The red square is 40x30 = 1200 pixels; text adds ink beyond it.
-    return red == 1200 && ink > 1200 && clicked && typed ? 0 : 1;
+    return red == 1200 && ink > 1200 && clicked && typed && stored ? 0 : 1;
 }

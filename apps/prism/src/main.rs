@@ -21,6 +21,8 @@ mod keys;
 #[cfg(webkit)]
 mod engine;
 #[cfg(webkit)]
+mod keep;
+#[cfg(webkit)]
 mod net;
 #[cfg(webkit)]
 mod view;
