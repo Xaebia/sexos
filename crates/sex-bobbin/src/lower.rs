@@ -193,6 +193,8 @@ struct Lower {
     phi_vals: BTreeMap<u32, Val>,
     /// Vector constants: their component ids.
     cconsts: BTreeMap<u32, Vec<u32>>,
+    /// 64-bit integer constants: (low word, high word).
+    consts64: BTreeMap<u32, (u32, u32)>,
     /// Each vector type's component type.
     elem_ty: BTreeMap<u32, u32>,
     /// Result type of each id (from instructions whose first operand is a type).
@@ -283,6 +285,7 @@ impl Lower {
     /// Bytes a value of this type takes in local memory: 4 per scalar component.
     fn local_size_of(&self, ty: u32) -> Result<u32, Error> {
         match self.tys.get(&ty) {
+            Some(Ty::Int { width: 64, .. }) => Ok(8),
             Some(Ty::Int { .. } | Ty::Float { .. } | Ty::Bool) => Ok(4),
             Some(Ty::Vector { n }) => Ok(4 * n),
             Some(Ty::Array { elem }) => {
@@ -304,6 +307,16 @@ impl Lower {
             }
         }
         Ok(())
+    }
+    fn is_i64(&self, ty: u32) -> bool {
+        matches!(self.tys.get(&ty), Some(Ty::Int { width: 64, .. }))
+    }
+    /// A 64-bit integer value's (low, high) registers.
+    fn w64(&mut self, id: u32) -> Result<(VReg, VReg), Error> {
+        match self.get(id)? {
+            Val::Vec { n: 2, r } => Ok((r[0], r[1])),
+            _ => Err(Error::Shape("64-bit integer value")),
+        }
     }
     fn type_of(&self, id: u32) -> Result<u32, Error> {
         self.id_ty.get(&id).copied().ok_or(Error::Shape("operand type"))
@@ -634,6 +647,7 @@ impl Lower {
                 Val::Vec { n: n as u8, r }
             }
             Some(Ty::Int { width: 8 | 16 | 32, .. } | Ty::Float { width: 16 | 32 }) => Val::R((self.val(1), 0)),
+            Some(Ty::Int { width: 64, .. }) => Val::Vec { n: 2, r: [(self.val(1), 0), (self.val(1), 0), VRZ, VRZ] },
             _ => return Err(Error::Shape("OpPhi of this type")),
         };
         self.phi_vals.insert(id, v);
@@ -1006,6 +1020,7 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
         bconsts: BTreeMap::new(),
         phi_vals: BTreeMap::new(),
         cconsts: BTreeMap::new(),
+        consts64: BTreeMap::new(),
         elem_ty: BTreeMap::new(),
         id_ty: BTreeMap::new(),
     };
@@ -1100,6 +1115,9 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
             op::TYPE_FUNCTION => {
                 l.tys.insert(arg(0)?, Ty::Other);
             }
+            op::CONSTANT if l.is_i64(arg(0)?) => {
+                l.consts64.insert(arg(1)?, (arg(2)?, a.get(3).copied().unwrap_or(0)));
+            }
             op::CONSTANT => {
                 l.consts.insert(arg(1)?, arg(2)?);
             }
@@ -1109,6 +1127,9 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
             op::CONSTANT_NULL => match l.tys.get(&arg(0)?) {
                 Some(Ty::Bool) => {
                     l.bconsts.insert(arg(1)?, false);
+                }
+                Some(Ty::Int { width: 64, .. }) => {
+                    l.consts64.insert(arg(1)?, (0, 0));
                 }
                 Some(Ty::Int { .. } | Ty::Float { .. }) => {
                     l.consts.insert(arg(1)?, 0);
@@ -1194,6 +1215,12 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
             r[k] = l.reg(Val::K(v))?;
         }
         l.vals.insert(id, Val::Vec { n: comps.len() as u8, r });
+    }
+    // 64-bit integers are register pairs, as a two-word vector: low word first.
+    let c64: Vec<(u32, (u32, u32))> = l.consts64.iter().map(|(k, v)| (*k, *v)).collect();
+    for (id, (lo, hi)) in c64 {
+        let r = [l.reg(Val::K(lo))?, l.reg(Val::K(hi))?, VRZ, VRZ];
+        l.vals.insert(id, Val::Vec { n: 2, r });
     }
 
     // Pass 2: the entry function's body, with calls inlined.
@@ -1621,6 +1648,9 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 _ => {}
             }
         }
+        if int64(l, opc, a)? {
+            continue;
+        }
         match opc {
             op::LABEL => {
                 let id = arg(0)?;
@@ -1970,7 +2000,9 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                             (_, 1) => Val::BufPtr { binding, index: Opnd::K(0), stride: 0, offset },
                             (Some(Ty::Array { elem }), 2) => {
                                 let stride = l.decos.get(&mty).and_then(|d| d.stride).ok_or(Error::Shape("ArrayStride"))?;
-                                l.scalar32_or_f16(elem)?;
+                                if !l.is_i64(elem) {
+                                    l.scalar32_or_f16(elem)?;
+                                }
                                 let mut offset = offset;
                                 let index = match l.get(idx[1])? {
                                     Val::K(k) => Opnd::K(k),
@@ -2426,6 +2458,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 let n = match l.tys.get(&pointee) {
                     Some(Ty::Vector { n }) => *n,
                     Some(Ty::Int { width: 8 | 16 | 32, .. }) | Some(Ty::Float { width: 16 | 32 }) => 1,
+                    Some(Ty::Int { width: 64, .. }) => 2,
                     _ => return Err(Error::Shape("local variable of this type (stage V2)")),
                 };
                 if !(1..=4).contains(&n) {
@@ -2734,6 +2767,10 @@ fn dead_code(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>)
                 | OpR::F2iS32 { .. }
                 | OpR::Frnd { .. }
                 | OpR::Ldl { .. }
+                | OpR::Iadd3Co { .. }
+                | OpR::ImadX { .. }
+                | OpR::IsetpEx { .. }
+                | OpR::Shf64 { .. }
         )
     };
     loop {
@@ -2776,7 +2813,7 @@ fn dead_code(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>)
         // A write overwritten in the same block before anything reads it (a variable
         // assigned on every trip of an unrolled loop, its first value never read).
         for i in 0..code.len() {
-            if !removable(&code[i].op) || matches!(code[i].op, OpR::Isetp { .. } | OpR::Fsetp { .. } | OpR::Plop3 { .. }) {
+            if !removable(&code[i].op) || matches!(code[i].op, OpR::Isetp { .. } | OpR::Fsetp { .. } | OpR::Plop3 { .. } | OpR::Iadd3Co { .. } | OpR::IsetpEx { .. }) {
                 continue;
             }
             let mut dst = None;
@@ -3670,6 +3707,8 @@ fn demote_pred(code: &mut Vec<VInstr>, widths: &mut Vec<u8>, label_at: &mut BTre
                 OpR::Isetp { p, a, b, cmp, signed, acc } if acc == victim => OpR::Isetp { p, a, b, cmp, signed, acc: q },
                 OpR::Sel { d, a, b, p, not } if p == victim => OpR::Sel { d, a, b, p: q, not },
                 OpR::Vote { d, p, src, mode } if src.0 == victim => OpR::Vote { d, p, src: (q, src.1), mode },
+                OpR::ImadX { d, a, b, c, not_c, ci } if ci == victim => OpR::ImadX { d, a, b, c, not_c, ci: q },
+                OpR::IsetpEx { p, a, b, cmp, signed, ci } if ci == victim => OpR::IsetpEx { p, a, b, cmp, signed, ci: q },
                 OpR::Plop3 { p, a, b, c, lut } => {
                     let m = |x: (u8, bool)| if x.0 == victim { (q, x.1) } else { x };
                     OpR::Plop3 { p, a: m(a), b: m(b), c: m(c), lut }
@@ -4066,4 +4105,208 @@ fn warp_scan(l: &mut Lower, o: u16, mut v: VReg, exclusive: bool) -> Result<VReg
         v = d;
     }
     Ok(v)
+}
+
+/// 64-bit integers, as register pairs (`Val::Vec { n: 2 }`, low word first), in the
+/// sequences ptxas 13.5 emits for `add.s64`, `mul.lo.s64`, `shl.b64`, `setp.*.u64`...
+/// Returns false for an instruction with no 64-bit integer in it, and for the ones the
+/// generic code already handles word by word (phi, select, copies, function variables
+/// and local memory); refuses any other 64-bit operation rather than lower it as a
+/// two-lane vector.
+fn int64(l: &mut Lower, opc: u16, a: &[u32]) -> Result<bool, Error> {
+    let arg = |n: usize| a.get(n).copied().ok_or(Error::Truncated);
+    let ty64 = |l: &Lower, n: usize| a.get(n).is_some_and(|&id| l.id_ty.get(&id).is_some_and(|&t| l.is_i64(t)));
+    let result64 = a.first().is_some_and(|&t| l.tys.contains_key(&t) && l.is_i64(t));
+    match opc {
+        op::I_ADD | op::I_SUB | op::I_MUL | op::BITWISE_AND | op::BITWISE_OR | op::BITWISE_XOR if result64 => {
+            let ((xl, xh), (yl, yh)) = (l.w64(arg(2)?)?, l.w64(arg(3)?)?);
+            let (lo, hi) = ((l.val(1), 0), (l.val(1), 0));
+            match opc {
+                op::I_ADD | op::I_SUB => {
+                    let c = l.new_pred()?;
+                    let sub = opc == op::I_SUB;
+                    l.emit(OpR::Iadd3Co { d: lo, co: c, a: xl, b: SrcR::Reg(yl), neg_b: sub });
+                    l.emit(OpR::ImadX { d: hi, a: xh, b: SrcR::Imm(1), c: yh, not_c: sub, ci: c });
+                }
+                op::I_MUL => {
+                    // lo*lo in full, plus the two cross products into the high word.
+                    let w = l.val(2);
+                    l.emit(OpR::ImadWide { d: (w, 0), a: xl, b: SrcR::Reg(yl), c: VRZ, signed: false });
+                    // A zero high word (a widened 32-bit value) drops its product.
+                    let mut t2 = VRZ;
+                    if xh != VRZ {
+                        let t = (l.val(1), 0);
+                        l.emit(OpR::Imad { d: t, a: xh, b: SrcR::Reg(yl), c: VRZ, signed: true });
+                        t2 = t;
+                    }
+                    if yh != VRZ {
+                        let t = (l.val(1), 0);
+                        l.emit(OpR::Imad { d: t, a: xl, b: SrcR::Reg(yh), c: t2, signed: true });
+                        t2 = t;
+                    }
+                    l.emit(OpR::Mov { d: lo, s: SrcR::Reg((w, 0)) });
+                    l.emit(OpR::Iadd3 { d: hi, a: (w, 1), b: SrcR::Reg(t2), c: VRZ, neg_b: false });
+                }
+                _ => {
+                    let lut = match opc {
+                        op::BITWISE_AND => 0xc0,
+                        op::BITWISE_OR => 0xfc,
+                        _ => 0x3c,
+                    };
+                    l.emit(OpR::Lop3 { d: lo, a: xl, b: SrcR::Reg(yl), c: VRZ, lut });
+                    l.emit(OpR::Lop3 { d: hi, a: xh, b: SrcR::Reg(yh), c: VRZ, lut });
+                }
+            }
+            l.vals.insert(arg(1)?, Val::Vec { n: 2, r: [lo, hi, VRZ, VRZ] });
+        }
+        op::NOT | op::S_NEGATE if result64 => {
+            let (xl, xh) = l.w64(arg(2)?)?;
+            let (lo, hi) = ((l.val(1), 0), (l.val(1), 0));
+            if opc == op::NOT {
+                l.emit(OpR::Lop3 { d: lo, a: xl, b: SrcR::Imm(0), c: VRZ, lut: 0x0f });
+                l.emit(OpR::Lop3 { d: hi, a: xh, b: SrcR::Imm(0), c: VRZ, lut: 0x0f });
+            } else {
+                let c = l.new_pred()?;
+                l.emit(OpR::Iadd3Co { d: lo, co: c, a: VRZ, b: SrcR::Reg(xl), neg_b: true });
+                l.emit(OpR::ImadX { d: hi, a: VRZ, b: SrcR::Reg(VRZ), c: xh, not_c: true, ci: c });
+            }
+            l.vals.insert(arg(1)?, Val::Vec { n: 2, r: [lo, hi, VRZ, VRZ] });
+        }
+        op::SHIFT_LEFT_LOGICAL | op::SHIFT_RIGHT_LOGICAL | op::SHIFT_RIGHT_ARITHMETIC if result64 => {
+            let (xl, xh) = l.w64(arg(2)?)?;
+            // The shift amount: its low word (SPIR-V leaves 64 and up undefined).
+            let s = if let Some(&(k, _)) = l.consts64.get(&arg(3)?) {
+                Val::K(k & 63)
+            } else if ty64(l, 3) {
+                Val::R(l.w64(arg(3)?)?.0)
+            } else {
+                match l.get(arg(3)?)? {
+                    Val::K(k) => Val::K(k & 63),
+                    v => v,
+                }
+            };
+            let (lo, hi) = ((l.val(1), 0), (l.val(1), 0));
+            let left = opc == op::SHIFT_LEFT_LOGICAL;
+            let signed = opc == op::SHIFT_RIGHT_ARITHMETIC;
+            match s {
+                Val::K(k) if k >= 32 => {
+                    // One word moves across; the other is zero or the sign.
+                    let k = SrcR::Imm(k - 32);
+                    if left {
+                        l.emit(OpR::Shf { d: hi, a: xl, s: k, right: false, signed: false });
+                        l.emit(OpR::Mov { d: lo, s: SrcR::Imm(0) });
+                    } else {
+                        l.emit(OpR::Shf { d: lo, a: xh, s: k, right: true, signed });
+                        if signed {
+                            l.emit(OpR::Shf { d: hi, a: xh, s: SrcR::Imm(31), right: true, signed: true });
+                        } else {
+                            l.emit(OpR::Mov { d: hi, s: SrcR::Imm(0) });
+                        }
+                    }
+                }
+                s => {
+                    // SHF clamps its amount (to 32 for the 32-bit types): ptxas's own pairs.
+                    let s = l.src(s)?;
+                    if left {
+                        l.emit(OpR::Shf { d: lo, a: xl, s, right: false, signed: false });
+                        l.emit(OpR::Shf64 { d: hi, lo: xl, s, hi: xh, mode: 0 });
+                    } else {
+                        l.emit(OpR::Shf64 { d: lo, lo: xl, s, hi: xh, mode: if signed { 2 } else { 1 } });
+                        l.emit(OpR::Shf { d: hi, a: xh, s, right: true, signed });
+                    }
+                }
+            }
+            l.vals.insert(arg(1)?, Val::Vec { n: 2, r: [lo, hi, VRZ, VRZ] });
+        }
+        op::I_EQUAL..=op::S_LESS_THAN_EQUAL if ty64(l, 2) || ty64(l, 3) => {
+            let ((xl, xh), (yl, yh)) = (l.w64(arg(2)?)?, l.w64(arg(3)?)?);
+            // As ptxas: EQ is !NE and LE is !GT; the low words compare unsigned.
+            let (cmp, signed, neg) = match opc {
+                op::I_EQUAL => (Cmp::Ne, false, true),
+                op::I_NOT_EQUAL => (Cmp::Ne, false, false),
+                op::U_GREATER_THAN | op::S_GREATER_THAN => (Cmp::Gt, opc == op::S_GREATER_THAN, false),
+                op::U_GREATER_THAN_EQUAL | op::S_GREATER_THAN_EQUAL => (Cmp::Ge, opc == op::S_GREATER_THAN_EQUAL, false),
+                op::U_LESS_THAN | op::S_LESS_THAN => (Cmp::Lt, opc == op::S_LESS_THAN, false),
+                _ => (Cmp::Gt, opc == op::S_LESS_THAN_EQUAL, true),
+            };
+            let q = l.new_pred()?;
+            l.emit(OpR::Isetp { p: q, a: xl, b: SrcR::Reg(yl), cmp, signed: false, acc: VPT });
+            let p = l.new_pred()?;
+            l.emit(OpR::IsetpEx { p, a: xh, b: SrcR::Reg(yh), cmp, signed, ci: q });
+            l.vals.insert(arg(1)?, Val::P(p, neg));
+        }
+        op::U_CONVERT | op::S_CONVERT if result64 || ty64(l, 2) => {
+            let signed = opc == op::S_CONVERT;
+            let v = match (result64, ty64(l, 2)) {
+                (true, true) => l.get(arg(2)?)?,
+                (true, false) => {
+                    // Narrow values already sit zero- or sign-extended in their word.
+                    let x = l.get(arg(2)?)?;
+                    let lo = l.reg(x)?;
+                    let hi = if signed {
+                        let h = (l.val(1), 0);
+                        l.emit(OpR::Shf { d: h, a: lo, s: SrcR::Imm(31), right: true, signed: true });
+                        h
+                    } else {
+                        VRZ
+                    };
+                    Val::Vec { n: 2, r: [lo, hi, VRZ, VRZ] }
+                }
+                _ => {
+                    let lo = Val::R(l.w64(arg(2)?)?.0);
+                    match l.narrow(arg(0)?) {
+                        Some((bits, s)) => l.extend(lo, bits, s)?,
+                        None => lo,
+                    }
+                }
+            };
+            l.vals.insert(arg(1)?, v);
+        }
+        op::BITCAST if result64 || ty64(l, 2) => {
+            // Between 64-bit integers, or a 64-bit integer and a two-word vector.
+            let v = l.get(arg(2)?)?;
+            if !matches!(v, Val::Vec { n: 2, .. }) {
+                return Err(Error::Shape("bitcast of a 64-bit integer"));
+            }
+            l.vals.insert(arg(1)?, v);
+        }
+        op::LOAD if result64 => {
+            let (ty, id, ptr) = (arg(0)?, arg(1)?, arg(2)?);
+            match l.get(ptr)? {
+                Val::BufPtr { binding, index, stride, offset } => {
+                    let (addr, off) = l.address(binding, index, stride, offset)?;
+                    let w = l.val(2);
+                    l.emit(OpR::Ldg { d: (w, 0), addr, off, mem: Mem::B64 });
+                    l.vals.insert(id, Val::Vec { n: 2, r: [(w, 0), (w, 1), VRZ, VRZ] });
+                }
+                Val::VarPtr { .. } | Val::LocalPtr { .. } => return Ok(false),
+                _ => return Err(Error::Shape("64-bit load from this storage")),
+            }
+            let _ = ty;
+        }
+        op::STORE if ty64(l, 1) => {
+            let (ptr, obj) = (arg(0)?, arg(1)?);
+            match l.get(ptr)? {
+                Val::BufPtr { binding, index, stride, offset } => {
+                    // STG.E.64 takes an aligned register pair.
+                    let (xl, xh) = l.w64(obj)?;
+                    let w = l.val(2);
+                    l.emit(OpR::Mov { d: (w, 0), s: SrcR::Reg(xl) });
+                    l.emit(OpR::Mov { d: (w, 1), s: SrcR::Reg(xh) });
+                    let (addr, off) = l.address(binding, index, stride, offset)?;
+                    l.emit(OpR::Stg { addr, data: (w, 0), off, mem: Mem::B64 });
+                }
+                Val::VarPtr { .. } | Val::LocalPtr { .. } => return Ok(false),
+                _ => return Err(Error::Shape("64-bit store to this storage")),
+            }
+        }
+        op::PHI | op::SELECT | op::VARIABLE | op::LOAD | op::STORE | op::FUNCTION_CALL => return Ok(false),
+        // An operation that reads a 64-bit operand into a 32-bit result (a float
+        // conversion, say) fails in the generic code, which takes no register pair.
+        _ if result64 => {
+            return Err(Error::Shape("this 64-bit integer operation"));
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }

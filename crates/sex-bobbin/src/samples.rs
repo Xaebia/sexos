@@ -863,6 +863,135 @@ pub fn narrow_ints() -> Vec<u32> {
     end(c)
 }
 
+/// 64-bit integers (GL_EXT_shader_explicit_arithmetic_types_int64), 64 threads:
+/// ```glsl
+/// buffer { uint64_t a[]; }; buffer { uint64_t b[]; }; buffer { uint64_t o[]; };
+/// buffer { uint c[]; };
+/// uint64_t x = a[i], y = b[i]; int64_t sx = int64_t(x), sy = int64_t(y); uint s = i;
+/// o[16i..] = { x + y, x - y, x * y, (x & y) | (~y ^ x), x << s, x >> s, uint64_t(sx >> s),
+///   x << 13, x >> 40ul, uint64_t(-sx), x ^ 0x0123456789abcdeful,
+///   uint64_t(i) * 0x100000001ul, uint64_t(int64_t(int(i) - 32)),
+///   x < y ? x : y, uint64_t(sx < sy ? sx : sy), acc };
+/// // acc: for (k = 0; k < i % 5; ++k) acc = acc * 3 + x;  (a 64-bit loop phi)
+/// c[8i..] = { x < y, x == y, sx < sy, x <= y, sx >= sy, x != y, uint(x), uint(x >> 32) };
+/// ```
+pub fn int64_math() -> Vec<u32> {
+    let mut c = common(64);
+    let (uint, boolean) = (c.uint, c.boolean);
+    let u64t = c.b.ty(op::TYPE_INT, &[64, 0]);
+    let i64t = c.b.ty(op::TYPE_INT, &[64, 1]);
+    let i32t = c.b.ty(op::TYPE_INT, &[32, 1]);
+    let ba = typed_buffer(&mut c, 0, u64t, 8);
+    let bb = typed_buffer(&mut c, 1, u64t, 8);
+    let bo = typed_buffer(&mut c, 2, u64t, 8);
+    let bc = buffer(&mut c, 3, false);
+    let p64 = c.b.ty(op::TYPE_POINTER, &[storage::STORAGE_BUFFER, u64t]);
+    let k64 = |c: &mut Common, v: u64| {
+        let id = c.b.id();
+        c.b.global(op::CONSTANT, &[u64t, id, v as u32, (v >> 32) as u32]);
+        id
+    };
+    let (k13, k40, kx, kmul, k3, k0_64) = (c.b.constant(uint, 13), k64(&mut c, 40), k64(&mut c, 0x0123_4567_89ab_cdef), k64(&mut c, 0x1_0000_0001), k64(&mut c, 3), k64(&mut c, 0));
+    let (k16, k8, k32i, k5, k1) = (c.b.constant(uint, 16), c.b.constant(uint, 8), c.b.constant(i32t, 32), c.b.constant(uint, 5), c.b.constant(uint, 1));
+    let k32u = k64(&mut c, 32);
+    let kj: Vec<u32> = (0..16).map(|j| c.b.constant(uint, j)).collect();
+    let k0 = c.c0;
+    begin(&mut c);
+    let i = gid_x(&mut c);
+    let b = &mut c.b;
+    let pa = b.val(op::ACCESS_CHAIN, p64, &[ba, k0, i]);
+    let x = b.val(op::LOAD, u64t, &[pa]);
+    let pb = b.val(op::ACCESS_CHAIN, p64, &[bb, k0, i]);
+    let y = b.val(op::LOAD, u64t, &[pb]);
+    let sx = b.val(op::BITCAST, i64t, &[x]);
+    let sy = b.val(op::BITCAST, i64t, &[y]);
+    let o0 = b.val(op::I_ADD, u64t, &[x, y]);
+    let o1 = b.val(op::I_SUB, u64t, &[x, y]);
+    let o2 = b.val(op::I_MUL, u64t, &[x, y]);
+    let t = b.val(op::BITWISE_AND, u64t, &[x, y]);
+    let ny = b.val(op::NOT, u64t, &[y]);
+    let t2 = b.val(op::BITWISE_XOR, u64t, &[ny, x]);
+    let o3 = b.val(op::BITWISE_OR, u64t, &[t, t2]);
+    let o4 = b.val(op::SHIFT_LEFT_LOGICAL, u64t, &[x, i]);
+    let o5 = b.val(op::SHIFT_RIGHT_LOGICAL, u64t, &[x, i]);
+    let t = b.val(op::SHIFT_RIGHT_ARITHMETIC, i64t, &[sx, i]);
+    let o6 = b.val(op::BITCAST, u64t, &[t]);
+    let o7 = b.val(op::SHIFT_LEFT_LOGICAL, u64t, &[x, k13]);
+    let o8 = b.val(op::SHIFT_RIGHT_LOGICAL, u64t, &[x, k40]);
+    let t = b.val(op::S_NEGATE, i64t, &[sx]);
+    let o9 = b.val(op::BITCAST, u64t, &[t]);
+    let o10 = b.val(op::BITWISE_XOR, u64t, &[x, kx]);
+    let t = b.val(op::U_CONVERT, u64t, &[i]);
+    let o11 = b.val(op::I_MUL, u64t, &[t, kmul]);
+    let ii = b.val(op::BITCAST, i32t, &[i]);
+    let t = b.val(op::I_SUB, i32t, &[ii, k32i]);
+    let t = b.val(op::S_CONVERT, i64t, &[t]);
+    let o12 = b.val(op::BITCAST, u64t, &[t]);
+    let lt = b.val(op::U_LESS_THAN, boolean, &[x, y]);
+    let o13 = b.val(op::SELECT, u64t, &[lt, x, y]);
+    let slt = b.val(op::S_LESS_THAN, boolean, &[sx, sy]);
+    let t = b.val(op::SELECT, i64t, &[slt, sx, sy]);
+    let o14 = b.val(op::BITCAST, u64t, &[t]);
+    // The loop: acc = phi(0, acc * 3 + x), k = phi(0, k + 1) while k < i % 5.
+    let n = b.val(op::U_MOD, uint, &[i, k5]);
+    let entry = {
+        let (mut at, mut last) = (0, 0);
+        while at < b.body.len() {
+            let w = b.body[at];
+            if (w & 0xffff) as u16 == op::LABEL {
+                last = b.body[at + 1];
+            }
+            at += (w >> 16) as usize;
+        }
+        last
+    };
+    let [h, body, cont, merge, acc, kk, acc1, k_next] = core::array::from_fn(|_| b.id());
+    b.code(op::BRANCH, &[h]);
+    b.code(op::LABEL, &[h]);
+    b.code(op::PHI, &[u64t, acc, k0_64, entry, acc1, cont]);
+    b.code(op::PHI, &[uint, kk, k0, entry, k_next, cont]);
+    b.code(op::LOOP_MERGE, &[merge, cont, 0]);
+    let more = b.val(op::U_LESS_THAN, boolean, &[kk, n]);
+    b.code(op::BRANCH_CONDITIONAL, &[more, body, merge]);
+    b.code(op::LABEL, &[body]);
+    let t = b.val(op::I_MUL, u64t, &[acc, k3]);
+    b.code(op::I_ADD, &[u64t, acc1, t, x]);
+    b.code(op::BRANCH, &[cont]);
+    b.code(op::LABEL, &[cont]);
+    b.code(op::I_ADD, &[uint, k_next, kk, k1]);
+    b.code(op::BRANCH, &[h]);
+    b.code(op::LABEL, &[merge]);
+    let o15 = acc;
+    let base = b.val(op::I_MUL, uint, &[i, k16]);
+    for (j, o) in [o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15].into_iter().enumerate() {
+        let b = &mut c.b;
+        let at = b.val(op::I_ADD, uint, &[base, kj[j]]);
+        let p = b.val(op::ACCESS_CHAIN, p64, &[bo, k0, at]);
+        b.code(op::STORE, &[p, o]);
+    }
+    let b = &mut c.b;
+    let eq = b.val(op::I_EQUAL, boolean, &[x, y]);
+    let le = b.val(op::U_LESS_THAN_EQUAL, boolean, &[x, y]);
+    let sge = b.val(op::S_GREATER_THAN_EQUAL, boolean, &[sx, sy]);
+    let ne = b.val(op::I_NOT_EQUAL, boolean, &[x, y]);
+    let lo = b.val(op::U_CONVERT, uint, &[x]);
+    let t = b.val(op::SHIFT_RIGHT_LOGICAL, u64t, &[x, k32u]);
+    let hi = b.val(op::U_CONVERT, uint, &[t]);
+    let base = b.val(op::I_MUL, uint, &[i, k8]);
+    let mut outs = Vec::new();
+    for cnd in [lt, eq, slt, le, sge, ne] {
+        let b = &mut c.b;
+        outs.push(b.val(op::SELECT, uint, &[cnd, k1, k0]));
+    }
+    outs.extend([lo, hi]);
+    for (j, o) in outs.into_iter().enumerate() {
+        let at = c.b.val(op::I_ADD, uint, &[base, kj[j]]);
+        let p = elem(&mut c, bc, at, false);
+        c.b.code(op::STORE, &[p, o]);
+    }
+    end(c)
+}
+
 /// Subgroup operations on 32-lane warps (64 threads = 2 warps; `uint x = a[i]`,
 /// `float y = b[i]`, `lane = gl_SubgroupInvocationID`):
 /// ```glsl
@@ -1426,6 +1555,46 @@ pub mod lang {
             spirv: super::narrow_ints(),
             buffers: vec![bytes(&qf), halves(&hf), bytes(&|i| sf(i) as u8), vec![0; 64 * 9], vec![0; 16], vec![0; 32]],
             checks: vec![(3, want, vec![EXACT; 64 * 9]), (4, w8, vec![EXACT; 16]), (5, w16, vec![EXACT; 32])],
+        });
+        // 64-bit integers.
+        let xf = |i: u64| (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (i << 7)).rotate_left(i as u32 % 61);
+        let yf = |i: u64| if i % 7 == 3 { xf(i) } else { xf(i + 100).wrapping_add(i * 0xffff_0000_1234) };
+        let words = |v: &[u64]| -> Vec<u32> { v.iter().flat_map(|&q| [q as u32, (q >> 32) as u32]).collect() };
+        let (mut w64, mut w32) = (Vec::new(), Vec::new());
+        for i in 0..64u64 {
+            let (x, y) = (xf(i), yf(i));
+            let (sx, sy) = (x as i64, y as i64);
+            let mut acc = 0u64;
+            for _ in 0..i % 5 {
+                acc = acc.wrapping_mul(3).wrapping_add(x);
+            }
+            w64.extend([
+                x.wrapping_add(y),
+                x.wrapping_sub(y),
+                x.wrapping_mul(y),
+                (x & y) | (!y ^ x),
+                x << i,
+                x >> i,
+                (sx >> i) as u64,
+                x << 13,
+                x >> 40,
+                sx.wrapping_neg() as u64,
+                x ^ 0x0123_4567_89ab_cdef,
+                i.wrapping_mul(0x1_0000_0001),
+                (i as i64 - 32) as u64,
+                x.min(y),
+                sx.min(sy) as u64,
+                acc,
+            ]);
+            w32.extend([(x < y) as u32, (x == y) as u32, (sx < sy) as u32, (x <= y) as u32, (sx >= sy) as u32, (x != y) as u32, x as u32, (x >> 32) as u32]);
+        }
+        let xs: Vec<u64> = (0..64).map(xf).collect();
+        let ys: Vec<u64> = (0..64).map(yf).collect();
+        out.push(Case {
+            name: "lang_int64",
+            spirv: super::int64_math(),
+            buffers: vec![words(&xs), words(&ys), vec![0; 64 * 32], vec![0; 64 * 8]],
+            checks: vec![(2, words(&w64), vec![EXACT; 64 * 32]), (3, w32, vec![EXACT; 64 * 8])],
         });
         // Subgroups.
         let x: Vec<u32> = (0..64u32).map(|i| (i * 37 + 11) % 997).collect();
