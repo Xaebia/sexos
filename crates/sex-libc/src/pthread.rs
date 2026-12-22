@@ -227,15 +227,9 @@ pub unsafe extern "C" fn pthread_timedjoin_np(th: pthread_t, result: *mut *mut c
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub unsafe extern "C" fn pthread_getattr_np(th: pthread_t, a: *mut pthread_attr_t) -> c_int {
     if th.is_null() { return crate::EINVAL; }
-    #[allow(unused_mut)]
-    let (mut low, mut bytes) = unsafe { (*th).stack };
-    // The main task: its stack as sex-std saw it at the program's entry.
-    #[cfg(target_os = "hermit")]
-    if bytes == 0 && th == core::ptr::addr_of_mut!(MAIN) {
-        extern "C" { fn sys_sexos_main_stack(low: *mut usize, bytes: *mut usize) -> i32; }
-        if unsafe { sys_sexos_main_stack(&mut low, &mut bytes) } != 0 { bytes = 0; }
-    }
-    if bytes == 0 { return crate::ENOSYS; }
+    // One answer for getattr_np and JSC's stack bounds (`sexos_jsc_stack_bounds`):
+    // a spawned thread's own stack, or the main task's (sys_sexos_main_stack on SexOS).
+    let Some((low, bytes)) = stack_bounds_of(th) else { return crate::ENOSYS };
     unsafe {
         (*a).words = [0; 7];
         (*a).words[0] = bytes as u64;

@@ -558,8 +558,8 @@ mod tests {
         tzset();
         unsafe {
             let tz = &*core::ptr::addr_of!(tzname);
-            let s0 = core::ffi::CStr::from_ptr(tz[0].0.cast_const());
-            let s1 = core::ffi::CStr::from_ptr(tz[1].0.cast_const());
+            let s0 = core::ffi::CStr::from_ptr(tz[0]);
+            let s1 = core::ffi::CStr::from_ptr(tz[1]);
             assert_eq!(s0.to_str().unwrap(), "UTC");
             assert_eq!(s1.to_str().unwrap(), "UTC");
             assert_eq!(core::ptr::addr_of!(daylight).read(), 0);
