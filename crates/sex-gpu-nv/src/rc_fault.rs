@@ -151,18 +151,29 @@ impl FaultLedger {
         Self { global: None, lanes: [None; COUNT as usize] }
     }
 
-    /// Record one decoded notice. A second notice for the same lane (or a
-    /// second global notice) is intentionally coalesced: first observation is
-    /// what routes/quarantines the owner; it does not erase another lane's cell.
+    /// Record one decoded notice under the original "first fault per episode"
+    /// rule, extended only to keep *lane-owned* notices separate.
+    ///
+    /// A lane notice is accepted while no global notice is pending; that lets
+    /// lane 1 and lane 2 both retain their own Xid 13 notice for interleaved
+    /// checks. An unattributable/global notice is accepted only when no lane
+    /// notice is pending: reset/clear RPCs can poll an additional global event
+    /// during an Xid 13 recovery, and the pre-W5 single `first_fault` dropped
+    /// that secondary notice. Keeping it in a second cell made the owner's
+    /// retry/teardown see a fault after it consumed its lane notice (v594
+    /// regression). A global notice that is actually first still blocks all
+    /// lanes. The returned route is the classification, not a retention flag.
     pub fn record(&mut self, notice: FaultNotice) -> FaultRoute {
         let route = route(&notice);
         match route {
             FaultRoute::Lane(slot) => {
                 let cell = &mut self.lanes[slot.index() as usize];
-                if cell.is_none() { *cell = Some(notice); }
+                if self.global.is_none() && cell.is_none() { *cell = Some(notice); }
             }
             FaultRoute::Global => {
-                if self.global.is_none() { self.global = Some(notice); }
+                if self.global.is_none() && !self.lanes.iter().any(Option::is_some) {
+                    self.global = Some(notice);
+                }
             }
         }
         route
@@ -171,6 +182,10 @@ impl FaultLedger {
     pub fn has_any(&self) -> bool {
         self.global.is_some() || self.lanes.iter().any(Option::is_some)
     }
+
+    /// True when a global (unattributable) notice is currently pending. Used by
+    /// diagnostics to distinguish a secondary event dropped during lane retry.
+    pub fn has_global(&self) -> bool { self.global.is_some() }
 
     /// Compatibility view: any pending notice (global first, then lane order).
     /// This is deliberately NOT the per-lane check used by a lane's wait path.
@@ -383,6 +398,45 @@ mod tests {
         assert_eq!(ledger.first_fault_for_slot(slot1), Some(notice1));
         assert_eq!(ledger.take_fault_for_slot(slot1), Some(notice1));
         assert!(!ledger.has_any());
+    }
+
+    #[test]
+    fn xid13_lab_retry_flow_survives_extra_global_notice_polled_by_reset_clear_rpc() {
+        // Mirrors the actual V3 lab sequence: the WaitPoint poll records the
+        // lane-2 Xid13 Recovery; the reset_channel / clear_faulted RPCs can
+        // observe one more (global/unattributable) event in the same episode.
+        // The old single first_fault kept only the first. The ledger must not
+        // let a secondary global notice turn the retry (after taking the own
+        // lane's notice) into LOST or block teardown.
+        let slot2 = ProgramSlot::new(2).unwrap();
+        let xid = FaultNotice::Recovery {
+            engine: 1, chid: 56, exception: 13, scope: 1, partition: 233,
+        };
+        assert_eq!(route(&xid), FaultRoute::Lane(slot2));
+        assert!(lab_retry_eligible(&xid, slot2, true));
+        let mut ledger = FaultLedger::new();
+        ledger.record(xid);
+        assert_eq!(ledger.first_fault_for_slot(slot2), Some(xid));
+        assert_eq!(ledger.first_fault_for_slot(ProgramSlot::new(1).unwrap()), None);
+
+        // Secondary event observed while reset/clear are in flight.
+        ledger.record(FaultNotice::MmuFaultQueued);
+        assert!(!ledger.has_global());
+
+        // After clear the handler takes only its lane notice.
+        assert_eq!(ledger.take_fault_for_slot(slot2), Some(xid));
+        // check_events_for_lane(slot2) on the retried WaitPoint sees nothing,
+        // so it reaches WAIT_AGAIN instead of returning LOST.
+        assert_eq!(ledger.first_fault_for_slot(slot2), None);
+        assert_eq!(ledger.first_fault(), None);
+        assert!(!ledger.has_any());
+
+        // A global fault that really is first still blocks both lanes.
+        let mut fresh = FaultLedger::new();
+        fresh.record(FaultNotice::MmuFaultQueued);
+        assert!(fresh.has_global());
+        assert_eq!(fresh.first_fault_for_slot(slot2), Some(FaultNotice::MmuFaultQueued));
+        assert_eq!(fresh.first_fault_for_slot(ProgramSlot::new(1).unwrap()), Some(FaultNotice::MmuFaultQueued));
     }
 
     #[test]
