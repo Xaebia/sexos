@@ -68,6 +68,7 @@ crates = [
   "apps/view/Cargo.toml",
   "apps/heaptest/Cargo.toml",
   "apps/worldprobe/Cargo.toml",
+  "apps/timeprobe/Cargo.toml",
   "apps/bench/Cargo.toml",
   "apps/wasm/Cargo.toml",
   "apps/monitor/Cargo.toml",
