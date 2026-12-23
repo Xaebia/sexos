@@ -145,6 +145,9 @@ impl sex_bobbin::samples::lang::FloatMath for LibmMath {
     fn log2(&self, x: f32) -> f32 { libm::log2f(x) }
     fn sqrt(&self, x: f32) -> f32 { libm::sqrtf(x) }
     fn tanh(&self, x: f32) -> f32 { libm::tanhf(x) }
+    fn atan2(&self, y: f32, x: f32) -> f32 { libm::atan2f(y, x) }
+    fn sin(&self, x: f32) -> f32 { libm::sinf(x) }
+    fn cos(&self, x: f32) -> f32 { libm::cosf(x) }
 }
 
 struct Case {

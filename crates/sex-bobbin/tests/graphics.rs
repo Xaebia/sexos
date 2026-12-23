@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+//! Vertex and fragment shaders: what they read and write, and the header in front.
+
+use sex_bobbin::{compile_graphics, graphics::Spread, samples, sm86, Options, Stage};
+
+/// `scripts/satin_oracle.py` compares these with nvdisasm.
+fn keep(name: &str, k: &sex_bobbin::Kernel) {
+    if let Ok(dir) = std::env::var("BOBBIN_OUT") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(format!("{dir}/{name}.bin"), &k.bytes).unwrap();
+        std::fs::write(format!("{dir}/{name}.sass"), sm86::listing(&k.code)).unwrap();
+    }
+}
+
+#[test]
+fn a_vertex_shader_declares_its_attributes() {
+    let k = compile_graphics(&samples::scene_vert(), &Options::default()).unwrap();
+    keep("scene_vert", &k);
+    assert_eq!(k.stage, Stage::Vertex);
+    let mut inputs: Vec<u16> = k.io.inputs.iter().map(|i| i.0).collect();
+    inputs.sort_unstable();
+    assert_eq!(inputs, [0x2f8, 0x2fc]);
+    let mut outputs = k.io.outputs.clone();
+    outputs.sort_unstable();
+    assert_eq!(outputs, [0x70, 0x74, 0x78, 0x7c, 0x80, 0x84, 0x88, 0x90, 0x94, 0xa0]);
+}
+
+#[test]
+fn a_fragment_shader_declares_how_its_inputs_spread() {
+    let k = compile_graphics(&samples::scene_frag(), &Options::default()).unwrap();
+    keep("scene_frag", &k);
+    assert_eq!(k.stage, Stage::Fragment);
+    let spread = |addr: u16| k.io.inputs.iter().find(|i| i.0 == addr).map(|i| i.1);
+    assert_eq!(spread(0x80), Some(Spread::Perspective));
+    assert_eq!(spread(0x94), Some(Spread::Perspective));
+    assert_eq!(spread(0xa0), Some(Spread::Constant));
+    assert_eq!(spread(0x78), Some(Spread::Screen));
+    // Nobody reads gl_FragCoord.w.
+    assert_eq!(spread(0x7c), None);
+    assert!(k.io.color && k.io.discards && !k.io.depth);
+}
+
+#[test]
+fn compute_shaders_stay_out() {
+    assert!(compile_graphics(&samples::vector_add(), &Options::default()).is_err());
+    assert!(sex_bobbin::compile(&samples::scene_vert()).is_err());
+}

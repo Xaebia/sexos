@@ -1758,6 +1758,9 @@ impl sex_bobbin::samples::lang::FloatMath for StdMath {
     fn powf(&self, x: f32, y: f32) -> f32 { x.powf(y) }
     fn ln(&self, x: f32) -> f32 { x.ln() }
     fn exp2(&self, x: f32) -> f32 { x.exp2() }
+    fn atan2(&self, y: f32, x: f32) -> f32 { y.atan2(x) }
+    fn sin(&self, x: f32) -> f32 { x.sin() }
+    fn cos(&self, x: f32) -> f32 { x.cos() }
     fn log2(&self, x: f32) -> f32 { x.log2() }
     fn sqrt(&self, x: f32) -> f32 { x.sqrt() }
     fn tanh(&self, x: f32) -> f32 { x.tanh() }

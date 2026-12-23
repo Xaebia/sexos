@@ -19,11 +19,14 @@ use crate::inline::{Funcs, Inliner, REGION_MERGE};
 use crate::abi;
 use crate::sched;
 
+#[path = "expand.rs"]
+mod expand;
 #[path = "images.rs"]
 mod images;
 pub use images::{ImageKind, ImagePair, ImageSlot};
+use crate::graphics::{self, Io, Spread, Stage, HEADER_WORDS};
 use crate::sm86::{self, Fence, Pred, H2, AtomOp, Cmp, Ctl, Instr, Mem, Mufu, OpR, Round, SrcR};
-use crate::spirv::{builtin, deco, glsl, op, storage, Error, Module, EXEC_MODEL_GL_COMPUTE, EXEC_MODE_LOCAL_SIZE, GLSL_COS, GLSL_EXP, GLSL_FMA, GLSL_FMAX, GLSL_INVERSE_SQRT, GLSL_SIN, GLSL_UNPACK_HALF_2X16};
+use crate::spirv::{builtin, deco, glsl, op, storage, Error, Module, EXEC_MODE_LOCAL_SIZE, GLSL_COS, GLSL_EXP, GLSL_FMA, GLSL_FMAX, GLSL_INVERSE_SQRT, GLSL_SIN, GLSL_UNPACK_HALF_2X16};
 
 /// A virtual register: a value and which 32-bit word of it.
 pub type VReg = (u32, u8);
@@ -59,6 +62,8 @@ enum Val {
     BufPtr { binding: u32, index: Opnd, stride: u32, offset: u32 },
     PushPtr { offset: u32 },
     BuiltinPtr { kind: u32 },
+    /// A block of outputs (`gl_PerVertex`), whose members are variables of their own.
+    OutBlock { var: u32 },
     BuiltinCompPtr { kind: u32, comp: u32 },
     /// A function-local variable (or one component of it; `ALL` for the whole).
     VarPtr { var: u32, comp: u32 },
@@ -93,6 +98,9 @@ const VPT: Pred = 0xffff;
 const USER_PREDS: u8 = 4;
 /// log2(e), for exp(x) = 2^(x log2 e).
 const LOG2E: u32 = 0x3fb8_aa3b;
+/// Fragment outputs leave in registers; these stand for their addresses.
+const COLOR_OUT: u16 = 0x1000;
+const DEPTH_OUT: u16 = 0x1001;
 /// 1 / (2 pi): MUFU.SIN and MUFU.COS take revolutions.
 const INV_2PI: u32 = 0x3e22_f983;
 
@@ -125,6 +133,11 @@ pub struct Kernel {
     /// Shared memory per workgroup, and named barriers used (0 or 1).
     pub shared_bytes: u32,
     pub barriers: u32,
+    pub stage: Stage,
+    /// A graphics shader's inputs and outputs, and the header that goes in front of its
+    /// code. Empty and zero for compute.
+    pub io: Io,
+    pub header: [u32; HEADER_WORDS],
     /// Local memory per thread in bytes (register spills); the QMD's
     /// SHADER_LOCAL_MEMORY_LOW_SIZE. 0 when every value fits in registers.
     pub local_bytes: u32,
@@ -199,15 +212,29 @@ struct VInstr {
     target: Option<u32>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Decos {
     binding: Option<u32>,
     set: Option<u32>,
     builtin: Option<u32>,
     stride: Option<u32>,
+    location: Option<u32>,
+    component: Option<u32>,
+    flat: bool,
+    linear: bool,
 }
 
 struct Lower {
+    /// Matrix types; in `tys` they are arrays of their columns.
+    matrices: BTreeSet<u32>,
+    /// Bytes between the columns of a struct's matrix member.
+    matrix_strides: BTreeMap<(u32, u32), u32>,
+    stage: Stage,
+    io: Io,
+    /// Output variables: address, registers' variable, words.
+    outs: Vec<(u16, u32, u32)>,
+    /// Members of an output block that are built-ins: (type, member) -> built-in.
+    member_builtin: BTreeMap<(u32, u32), u32>,
     tys: BTreeMap<u32, Ty>,
     consts: BTreeMap<u32, u32>,
     decos: BTreeMap<u32, Decos>,
@@ -369,6 +396,13 @@ impl Lower {
             Some(Ty::Array { elem }) => {
                 let len = *self.array_len.get(&ty).ok_or(Error::Shape("local array length"))?;
                 len.checked_mul(self.local_size_of(*elem)?).ok_or(Error::Shape("local array size"))
+            }
+            Some(Ty::Struct { members }) => {
+                let mut sum = 0u32;
+                for &m in members {
+                    sum = sum.checked_add(self.local_size_of(m)?).ok_or(Error::Shape("local array size"))?;
+                }
+                Ok(sum)
             }
             _ => Err(Error::Shape("local variable of this type")),
         }
@@ -1230,11 +1264,30 @@ pub fn compile(words: &[u32]) -> Result<Kernel, Error> {
 
 /// [`compile`] under explicit limits.
 pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
+    compile_module(words, opts, false)
+}
+
+/// A vertex or fragment shader; see [`crate::graphics`].
+pub fn compile_graphics(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
+    let k = compile_module(words, opts, true)?;
+    if k.stage == Stage::Compute {
+        return Err(Error::Shape("a compute shader where a graphics one belongs"));
+    }
+    Ok(k)
+}
+
+fn compile_module(words: &[u32], opts: &Options, graphics: bool) -> Result<Kernel, Error> {
     // The count names two registers past the last one used (see `allocate`).
     let limit = opts.max_regs.clamp(16, 255) as usize - 2;
     let load_latency = opts.tuning.map_or(sched::LOAD_LATENCY, |t| t.load_latency as u32);
     let m = Module::parse(words)?;
     let mut l = Lower {
+        matrices: BTreeSet::new(),
+        matrix_strides: BTreeMap::new(),
+        stage: Stage::Compute,
+        io: Io::default(),
+        outs: Vec::new(),
+        member_builtin: BTreeMap::new(),
         tys: BTreeMap::new(),
         consts: BTreeMap::new(),
         decos: BTreeMap::new(),
@@ -1286,6 +1339,10 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
     let mut funcs: Funcs = BTreeMap::new();
     let mut cur = 0u32;
 
+    let mut nulls = Vec::new();
+    // Module variables: the entry function's locals.
+    let mut private: Vec<(u16, Vec<u32>)> = Vec::new();
+
     // Pass 1: everything outside the function body.
     for i in m.insts() {
         let a = i.args;
@@ -1305,7 +1362,11 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
         }
         match i.op {
             op::ENTRY_POINT => {
-                if arg(0)? == EXEC_MODEL_GL_COMPUTE && entry.is_none() {
+                if let (Some(stage), None) = (Stage::of(arg(0)?), entry) {
+                    if stage != Stage::Compute && !graphics {
+                        continue;
+                    }
+                    l.stage = stage;
                     entry = Some(arg(1)?);
                 }
             }
@@ -1329,6 +1390,10 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
                     deco::DESCRIPTOR_SET => d.set = Some(arg(2)?),
                     deco::BUILT_IN => d.builtin = Some(arg(2)?),
                     deco::ARRAY_STRIDE => d.stride = Some(arg(2)?),
+                    deco::LOCATION => d.location = Some(arg(2)?),
+                    deco::COMPONENT => d.component = Some(arg(2)?),
+                    deco::FLAT => d.flat = true,
+                    deco::NO_PERSPECTIVE => d.linear = true,
                     DECO_NO_CONTRACTION => {
                         l.no_contract.insert(arg(0)?);
                     }
@@ -1338,6 +1403,15 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
             op::MEMBER_DECORATE => {
                 if arg(2)? == deco::OFFSET {
                     l.member_offsets.insert((arg(0)?, arg(1)?), arg(3)?);
+                }
+                if arg(2)? == deco::MATRIX_STRIDE {
+                    l.matrix_strides.insert((arg(0)?, arg(1)?), arg(3)?);
+                }
+                if arg(2)? == deco::ROW_MAJOR {
+                    return Err(Error::Shape("row_major matrix"));
+                }
+                if arg(2)? == deco::BUILT_IN {
+                    l.member_builtin.insert((arg(0)?, arg(1)?), arg(3)?);
                 }
             }
             op::TYPE_VOID => {
@@ -1363,7 +1437,23 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
                     l.array_len.insert(arg(0)?, n);
                 }
             }
+            op::TYPE_MATRIX => {
+                l.tys.insert(arg(0)?, Ty::Array { elem: arg(1)? });
+                l.array_len.insert(arg(0)?, arg(2)?);
+                l.matrices.insert(arg(0)?);
+            }
             op::TYPE_STRUCT => {
+                for (k, &m) in a[1..].iter().enumerate() {
+                    let Some(&stride) = l.matrix_strides.get(&(a[0], k as u32)) else { continue };
+                    let mut t = m;
+                    while let (false, Some(Ty::Array { elem })) = (l.matrices.contains(&t), l.tys.get(&t)) {
+                        t = *elem;
+                    }
+                    // The column stride belongs to the type here.
+                    if l.decos.entry(t).or_default().stride.replace(stride).is_some_and(|s| s != stride) {
+                        return Err(Error::Shape("one matrix type with two strides"));
+                    }
+                }
                 l.tys.insert(arg(0)?, Ty::Struct { members: a[1..].to_vec() });
             }
             op::TYPE_POINTER => {
@@ -1400,6 +1490,7 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
                 Some(Ty::Int { .. } | Ty::Float { .. }) => {
                     l.consts.insert(arg(1)?, 0);
                 }
+                Some(Ty::Vector { .. } | Ty::Array { .. } | Ty::Struct { .. }) => nulls.push((arg(1)?, arg(0)?)),
                 _ => return Err(Error::Shape("OpConstantNull of this type")),
             },
             op::CONSTANT_COMPOSITE => {
@@ -1413,6 +1504,12 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
                     Some(Ty::Ptr { pointee, .. }) => *pointee,
                     _ => return Err(Error::Shape("variable type")),
                 };
+                if class == storage::PRIVATE {
+                    let mut v = a.to_vec();
+                    v[2] = storage::FUNCTION;
+                    private.push((op::VARIABLE, v));
+                    continue;
+                }
                 l.vars.insert(id, (pointee, class));
             }
             op::FUNCTION => {
@@ -1490,6 +1587,8 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
             storage::PUSH_CONSTANT => {
                 l.vals.insert(id, Val::PushPtr { offset: 0 });
             }
+            storage::INPUT if l.stage != Stage::Compute => stage_input(&mut l, id, pointee)?,
+            storage::OUTPUT if l.stage != Stage::Compute => stage_output(&mut l, id, pointee)?,
             storage::INPUT => {
                 let kind = d.and_then(|d| d.builtin).ok_or(Error::Shape("input without BuiltIn"))?;
                 l.vals.insert(id, Val::BuiltinPtr { kind });
@@ -1515,6 +1614,10 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
     // `sets` lists the buffers only, as before images.
     sets.retain(|e| !images.iter().any(|i| i.slot == e.2));
 
+    let mut next_id = m.bound;
+    for (id, ty) in nulls {
+        expand::null(&mut l, ty, id, &mut next_id)?;
+    }
     // Vector constants live in registers, made once up front (dead code drops the unused).
     let cc: Vec<(u32, Vec<u32>)> = l.cconsts.iter().map(|(k, v)| (*k, v.clone())).collect();
     for (id, comps) in cc {
@@ -1537,8 +1640,10 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
 
     // Pass 2: the entry function's body, with calls inlined.
     let entry = entry.filter(|e| funcs.contains_key(e)).ok_or(Error::NoComputeEntry)?;
-    let mut inliner = Inliner::new(&funcs, m.bound);
-    let body = inliner.expand(entry, 0)?;
+    let expand = !private.is_empty() || funcs.values().any(|(_, body)| expand::used(&l, body));
+    let mut inliner = Inliner::new(&funcs, next_id);
+    inliner.all = expand;
+    let mut body = inliner.expand(entry, 0)?;
     for &(new, old) in &inliner.copies {
         if l.no_contract.contains(&old) {
             l.no_contract.insert(new);
@@ -1547,8 +1652,14 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
     for &(ptr, pointee) in &inliner.pointers {
         l.tys.insert(ptr, Ty::Ptr { pointee, class: storage::FUNCTION });
     }
+    if expand {
+        let at = body.iter().position(|i| i.0 == op::LABEL).map_or(0, |k| k + 1);
+        body.splice(at..at, private);
+        let mut next = inliner.next_id;
+        body = expand::expand(&mut l, body, &mut next)?;
+    }
     run_body(&mut l, &funcs, &body, false)?;
-    l.code.push(VInstr { pred: None, op: OpR::Exit, target: None });
+    end_shader(&mut l, None)?;
 
     // Twice: copies propagated away show more work to be the same.
     for _ in 0..2 {
@@ -1609,6 +1720,11 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
     let (_, vcode, label_at, mut code, regs, local_bytes) = tried.swap_remove(pick);
     l.code = vcode;
     l.label_at = label_at;
+    for ins in code.iter_mut() {
+        if let OpR::MovOut { slot, s } = ins.op {
+            ins.op = OpR::Mov { d: slot, s: SrcR::Reg(s) };
+        }
+    }
     // Drop the copies propagated away and the moves allocation made no-ops, then point
     // branches at the compacted positions.
     let keep: Vec<bool> = l
@@ -1639,7 +1755,19 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
     let code = schedule(code, load_latency);
     let bytes = sm86::assemble(&code);
     bindings.sort_unstable();
+    let local_bytes = if local_bytes > 0 || l.local_arr_bytes > 0 { l.local_arr_bytes.div_ceil(4) * 4 + local_bytes } else { 0 };
+    let mut header = [0; HEADER_WORDS];
+    if l.stage != Stage::Compute {
+        // Only the inputs whose reads survived count.
+        l.io.inputs.retain(|&(addr, _)| code.iter().any(|i| matches!(i.op, OpR::Ald { addr: a, .. } | OpR::Ipa { addr: a, .. } if a == addr)));
+        let stores = code.iter().any(|i| matches!(i.op, OpR::Stg { .. } | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Red { .. } | OpR::Sust { .. } | OpR::Suatom { .. }));
+        let loads = stores || code.iter().any(|i| matches!(i.op, OpR::Ldg { .. }));
+        header = graphics::header(l.stage, &l.io, local_bytes, loads, stores);
+    }
     Ok(Kernel {
+        stage: l.stage,
+        io: l.io,
+        header,
         code,
         bytes,
         regs,
@@ -1648,11 +1776,133 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
         push_bytes: l.push_bytes,
         shared_bytes: l.shared_bytes,
         barriers: l.barriers,
-        local_bytes: if local_bytes > 0 || l.local_arr_bytes > 0 { l.local_arr_bytes.div_ceil(4) * 4 + local_bytes } else { 0 },
+        local_bytes,
         sets,
         images,
         pairs: l.pairs,
     })
+}
+
+/// The variable that holds member `m` of output block `var`.
+fn out_member(var: u32, m: u32) -> u32 {
+    0x8000_0000 | var << 4 | m
+}
+
+/// How many words a stage's input or output of type `ty` takes.
+fn stage_words(l: &Lower, ty: u32) -> Result<u32, Error> {
+    match l.tys.get(&ty) {
+        Some(Ty::Vector { n }) => Ok(*n),
+        Some(Ty::Int { width: 32, .. } | Ty::Float { width: 32 } | Ty::Bool) => Ok(1),
+        _ => Err(Error::Shape("shader input or output of this type")),
+    }
+}
+
+/// Reads an input into the registers of a variable; dead code drops the words nobody uses.
+fn stage_input(l: &mut Lower, id: u32, ty: u32) -> Result<(), Error> {
+    let d = l.decos.get(&id).copied().unwrap_or_default();
+    let words = stage_words(l, ty)?;
+    let at = graphics::address(l.stage, false, d.builtin, d.location, d.component.unwrap_or(0))?;
+    let spread = match (d.flat, d.linear, d.builtin) {
+        (_, _, Some(builtin::FRONT_FACING)) | (true, _, _) => Spread::Constant,
+        (_, _, Some(_)) | (_, true, _) => Spread::Screen,
+        _ => Spread::Perspective,
+    };
+    let regs: Vec<VReg> = (0..words).map(|_| (l.val(1), 0)).collect();
+    for (k, &r) in regs.iter().enumerate() {
+        let addr = at + 4 * k as u16;
+        l.emit(graphics::read(l.stage, r, addr, spread));
+        l.io.inputs.push((addr, spread));
+    }
+    // FragCoord.w is 1/w, which is what the attribute holds.
+    l.fvars.insert(id, regs);
+    l.vals.insert(id, Val::VarPtr { var: id, comp: ALL });
+    Ok(())
+}
+
+/// Gives an output, or each member of a block of them that has a place, its registers.
+fn stage_output(l: &mut Lower, id: u32, ty: u32) -> Result<(), Error> {
+    let d = l.decos.get(&id).copied().unwrap_or_default();
+    let mut parts = Vec::new();
+    if let Some(Ty::Struct { members }) = l.tys.get(&ty) {
+        for (m, &t) in members.iter().enumerate() {
+            // Clip and cull distances are arrays; blocks list them whether used or not.
+            if matches!(l.tys.get(&t), Some(Ty::Array { .. })) {
+                continue;
+            }
+            let kind = l.member_builtin.get(&(ty, m as u32)).copied();
+            parts.push((out_member(id, m as u32), graphics::address(l.stage, true, kind, None, 0)?, stage_words(l, t)?));
+        }
+        l.vals.insert(id, Val::OutBlock { var: id });
+    } else if l.stage == Stage::Fragment {
+        let words = stage_words(l, ty)?;
+        match (d.builtin, d.location) {
+            (Some(builtin::FRAG_DEPTH), _) => (l.io.depth, _) = (true, parts.push((id, DEPTH_OUT, words))),
+            (None, Some(0)) => (l.io.color, _) = (true, parts.push((id, COLOR_OUT, words))),
+            _ => return Err(Error::Shape("fragment output other than one color and a depth")),
+        }
+        l.vals.insert(id, Val::VarPtr { var: id, comp: ALL });
+    } else {
+        parts.push((id, graphics::address(l.stage, true, d.builtin, d.location, d.component.unwrap_or(0))?, stage_words(l, ty)?));
+        l.vals.insert(id, Val::VarPtr { var: id, comp: ALL });
+    }
+    for (var, at, words) in parts {
+        let regs: Vec<VReg> = (0..words).map(|_| (l.val(1), 0)).collect();
+        l.fvars.insert(var, regs);
+        l.outs.push((at, var, words));
+    }
+    Ok(())
+}
+
+/// Hands the outputs over and ends the shader, for the lanes of `pred`.
+fn end_shader(l: &mut Lower, pred: Option<(Pred, bool)>) -> Result<(), Error> {
+    let written = |l: &Lower, var: u32| {
+        let regs = &l.fvars[&var];
+        l.code.iter().any(|vi| {
+            let mut hit = false;
+            vi.op.regs(&mut |r: VReg, def, _| hit |= def && regs.contains(&r));
+            hit
+        })
+    };
+    let mut results = 0;
+    for (at, var, words) in l.outs.clone() {
+        // A block's members that the shader never touches are not outputs.
+        if !written(l, var) {
+            continue;
+        }
+        let regs = l.fvars[&var].clone();
+        let quad = l.val(4);
+        for k in 0..4 {
+            let s = regs.get(k as usize).copied().unwrap_or(VRZ);
+            if k < words as u8 || at == COLOR_OUT {
+                l.emit(OpR::Mov { d: (quad, k), s: SrcR::Reg(s) });
+            }
+        }
+        match at {
+            COLOR_OUT => {
+                for k in 0..4 {
+                    l.emit(OpR::MovOut { slot: k, s: (quad, k) });
+                }
+                results = results.max(4);
+            }
+            DEPTH_OUT => {
+                // After the color and a word for the sample mask.
+                let slot = if l.io.color { 5 } else { 1 };
+                l.emit(OpR::MovOut { slot, s: (quad, 0) });
+                results = results.max(slot + 1);
+            }
+            _ => {
+                l.emit(OpR::Ast { data: (quad, 0), addr: at, words: words as u8 });
+                for k in 0..words as u16 {
+                    if !l.io.outputs.contains(&(at + 4 * k)) {
+                        l.io.outputs.push(at + 4 * k);
+                    }
+                }
+            }
+        }
+    }
+    let op = if results > 0 { OpR::ExitWith { results } } else { OpR::Exit };
+    l.code.push(VInstr { pred, op, target: None });
+    Ok(())
 }
 
 /// Four 32-bit loads of neighbouring words, 16-byte aligned, from one address under
@@ -2202,10 +2452,22 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
             op::RETURN => {
                 // Inside a loop too: EXIT leaves the convergence barrier's mask.
                 match l.pred {
-                    Some((p, n)) => l.code.push(VInstr { pred: Some((p, n)), op: OpR::Exit, target: None }),
+                    Some((p, n)) => end_shader(l, Some((p, n)))?,
                     // The last block falls into the final EXIT.
-                    None if next.is_some() => l.code.push(VInstr { pred: None, op: OpR::Exit, target: None }),
+                    None if next.is_some() => end_shader(l, None)?,
                     None => {}
+                }
+            }
+            // Demoted fragments may end here: nothing looks at their neighbours' use of
+            // them after this, as derivatives of values made later are not taken.
+            op::KILL | op::TERMINATE_INVOCATION | op::DEMOTE_TO_HELPER => {
+                if l.stage != Stage::Fragment {
+                    return Err(Error::Shape("discard outside a fragment shader"));
+                }
+                l.io.discards = true;
+                l.emit(OpR::Kil);
+                if opc != op::DEMOTE_TO_HELPER {
+                    l.code.push(VInstr { pred: l.pred, op: OpR::Exit, target: None });
                 }
             }
             op::MEMORY_BARRIER => {
@@ -2468,6 +2730,18 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                         let comp = *idx.first().and_then(|i| l.consts.get(i)).ok_or(Error::Shape("built-in index"))?;
                         Val::BuiltinCompPtr { kind, comp }
                     }
+                    Val::OutBlock { var } => {
+                        let m = *idx.first().and_then(|i| l.consts.get(i)).ok_or(Error::Shape("output block member"))?;
+                        let var = out_member(var, m);
+                        if !l.fvars.contains_key(&var) {
+                            return Err(Error::Shape("this member of an output block"));
+                        }
+                        match idx.get(1).map(|&i| l.get(i)).transpose()? {
+                            None => Val::VarPtr { var, comp: ALL },
+                            Some(Val::K(comp)) => Val::VarPtr { var, comp },
+                            Some(v) => Val::VarDyn { var, index: l.reg(v)? },
+                        }
+                    }
                     Val::SharedArr { var } if idx.len() == 1 => {
                         let base = *l.shared.get(&var).ok_or(Error::BadId(var))?;
                         let index = match l.get(idx[0])? {
@@ -2485,6 +2759,15 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     Val::LocalPtr { mut ty, mut off, mut dynamic } => {
                         for &i in idx {
                             let elem = match l.tys.get(&ty) {
+                                Some(Ty::Struct { members }) => {
+                                    let k = *l.consts.get(&i).ok_or(Error::Shape("struct member index"))? as usize;
+                                    let members = members.clone();
+                                    ty = *members.get(k).ok_or(Error::Shape("member"))?;
+                                    for &m in &members[..k] {
+                                        off += l.local_size_of(m)?;
+                                    }
+                                    continue;
+                                }
                                 Some(Ty::Array { elem }) => *elem,
                                 Some(Ty::Vector { .. }) => *l.elem_ty.get(&ty).ok_or(Error::Shape("vector type"))?,
                                 _ => return Err(Error::Shape("access chain into a local of this type")),
@@ -2926,7 +3209,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     Some(Ty::Ptr { pointee, .. }) => *pointee,
                     _ => return Err(Error::Shape("variable type")),
                 };
-                if let Some(Ty::Array { .. }) = l.tys.get(&pointee) {
+                if let Some(Ty::Array { .. } | Ty::Struct { .. }) = l.tys.get(&pointee) {
                     // Arrays live in local memory (LDL/STL), where an index may be dynamic.
                     let bytes = l.local_size_of(pointee)?;
                     let off = l.local_arr_bytes;
@@ -3264,6 +3547,8 @@ fn dead_code(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>)
                 | OpR::F2iU32 { .. }
                 | OpR::Mufu { .. }
                 | OpR::S2r { .. }
+                | OpR::Ald { .. }
+                | OpR::Ipa { .. }
                 | OpR::Ldg { .. }
                 | OpR::Lds { .. }
                 | OpR::Isetp { .. }

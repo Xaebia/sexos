@@ -31,13 +31,15 @@ pub struct Inliner<'a> {
     pub next_id: u32,
     /// Copies made: (new id, the id it copies), oldest first.
     pub copies: Vec<(u32, u32)>,
+    /// Inline single blocks too.
+    pub all: bool,
     /// Pointer types made for the returned values: (type id, pointee).
     pub pointers: Vec<(u32, u32)>,
     done: BTreeMap<u32, Vec<Inst>>,
 }
 
 /// Whether operand `k` names an id (rather than holding a literal).
-fn names_id(o: u16, a: &[u32], k: usize) -> bool {
+pub fn names_id(o: u16, a: &[u32], k: usize) -> bool {
     match o {
         op::VARIABLE => k != 2,
         op::LOAD | op::COMPOSITE_EXTRACT | op::ARRAY_LENGTH => k < 3,
@@ -75,6 +77,9 @@ fn result_at(o: u16) -> Option<usize> {
         | op::SWITCH
         | op::RETURN
         | op::RETURN_VALUE
+        | op::KILL
+        | op::TERMINATE_INVOCATION
+        | op::DEMOTE_TO_HELPER
         | op::UNREACHABLE => None,
         _ => Some(1),
     }
@@ -98,7 +103,7 @@ fn resolve(map: &BTreeMap<u32, u32>, mut id: u32) -> u32 {
 
 impl<'a> Inliner<'a> {
     pub fn new(funcs: &'a Funcs, bound: u32) -> Inliner<'a> {
-        Inliner { funcs, next_id: bound, copies: Vec::new(), pointers: Vec::new(), done: BTreeMap::new() }
+        Inliner { funcs, next_id: bound, all: false, copies: Vec::new(), pointers: Vec::new(), done: BTreeMap::new() }
     }
 
     fn fresh(&mut self) -> Result<u32, Error> {
@@ -141,7 +146,7 @@ impl<'a> Inliner<'a> {
                 op::FUNCTION_CALL => {
                     let callee = a.get(2).copied().ok_or(Error::Truncated)?;
                     let inner = self.expand(callee, depth + 1)?;
-                    if labels(&inner) > 1 {
+                    if self.all || labels(&inner) > 1 {
                         cur = self.splice(&mut out, a, &inner, cur, &mut values)?;
                         ends.insert(own, cur);
                         continue;

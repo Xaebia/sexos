@@ -93,7 +93,7 @@ const RD_SBS: [u8; 2] = [4, 5];
 const ALL_SBS: u8 = 0x3f;
 
 fn is_control(op: &Op) -> bool {
-    matches!(op, OpR::Bra { .. } | OpR::Exit | OpR::Bsync { .. } | OpR::Break { .. } | OpR::BarSync) || is_fence(op)
+    matches!(op, OpR::Bra { .. } | OpR::Exit | OpR::ExitWith { .. } | OpR::Kil | OpR::Bsync { .. } | OpR::Break { .. } | OpR::BarSync) || is_fence(op)
 }
 
 fn is_fence<R>(op: &OpR<R>) -> bool {
@@ -131,6 +131,10 @@ fn uses(i: &Instr) -> Uses {
             if def { u.writes.push(r + k) } else { u.reads.push(r + k) }
         }
     });
+    // The results have to have landed.
+    if let OpR::ExitWith { results } = i.op {
+        u.reads.extend(0..results);
+    }
     if i.pred != PT {
         u.pred_reads.push(i.pred);
     }
@@ -441,7 +445,7 @@ pub fn verify(code: &[Instr]) -> Result<(), String> {
         }
         let mut next = Vec::new();
         match i.op {
-            OpR::Exit if i.pred == PT => {}
+            OpR::Exit | OpR::ExitWith { .. } if i.pred == PT => {}
             OpR::Bra { rel } => {
                 next.push((j as i64 + 1 + rel / 16) as usize);
                 if i.pred != PT {
@@ -502,7 +506,10 @@ fn pinned(i: &Instr) -> bool {
 
 /// Control flow, convergence and barriers never move.
 pub fn pinned_op<R>(op: &OpR<R>) -> bool {
-    matches!(op, OpR::Bra { .. } | OpR::Exit | OpR::Bssy { .. } | OpR::Bsync { .. } | OpR::Break { .. } | OpR::BarSync) || is_fence(op)
+    matches!(
+        op,
+        OpR::Bra { .. } | OpR::Exit | OpR::ExitWith { .. } | OpR::Kil | OpR::MovOut { .. } | OpR::Bssy { .. } | OpR::Bsync { .. } | OpR::Break { .. } | OpR::BarSync
+    ) || is_fence(op)
 }
 
 /// Global (0) or shared (1) memory, and whether the op writes it.

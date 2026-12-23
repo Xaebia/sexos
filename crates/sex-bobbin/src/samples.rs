@@ -1134,6 +1134,14 @@ macro_rules! built {
     )*};
 }
 built! {
+    /// Matrices, whole structs, vectors of conditions.
+    matrices,
+    /// Geometry, trigonometry, bit fields, wide products, packing.
+    math,
+    /// A vertex shader that pulls its vertices from a buffer.
+    scene_vert,
+    /// Its fragment shader: smooth and flat inputs, discard, an early return.
+    scene_frag,
     /// findLSB/findMSB and run-time indices into local vectors.
     vector_index,
     /// Functions with branches and early returns; loops and barriers inside ifs.
@@ -1465,10 +1473,13 @@ pub fn switches() -> Vec<u32> {
 
 #[path = "image_cases.rs"]
 mod image_cases;
+#[path = "math_cases.rs"]
+mod math_cases;
 
 pub mod lang {
     use alloc::vec;
     use alloc::vec::Vec;
+    use super::math_cases::{math, matrices};
 
     pub trait FloatMath {
         fn floor(&self, x: f32) -> f32;
@@ -1481,6 +1492,9 @@ pub mod lang {
         fn log2(&self, x: f32) -> f32;
         fn sqrt(&self, x: f32) -> f32;
         fn tanh(&self, x: f32) -> f32;
+        fn atan2(&self, y: f32, x: f32) -> f32;
+        fn sin(&self, x: f32) -> f32;
+        fn cos(&self, x: f32) -> f32;
     }
 
     /// How a word is compared: bit for bit, as floats (NaN equals NaN), or as floats
@@ -1982,6 +1996,8 @@ pub mod lang {
             checks: vec![(1, o, vec![EXACT; 768]), (2, swapped.collect(), vec![EXACT; 65]), (3, o3, vec![EXACT; 192])],
             buffers: vec![(0..64).flat_map(part).collect(), vec![0; 768], core::iter::once(64).chain((0..64).map(bytes)).collect(), vec![0; 192]],
         });
+        out.push(matrices());
+        out.push(math(m));
         // Atomics. The buffer's last five words are shared by all threads.
         let start = |i: u32| i.wrapping_mul(0x0101_4bb1) ^ 0x55;
         let (mut o, mut t) = (Vec::new(), Vec::new());

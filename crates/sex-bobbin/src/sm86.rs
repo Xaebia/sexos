@@ -418,6 +418,20 @@ pub enum OpR<R> {
     /// names it in a constant buffer (illegal instruction encoding, x17 v621), though
     /// nvdisasm prints it; ptxas only has the form without a result (`sured.b`).
     Suatom { d: R, addr: R, data: R, handle: R, dim: TexDim, op: AtomOp, signed: bool, cas: bool },
+    /// `ALD`: one word of a vertex shader's input. `AST`: 1 to 4 words of its output, from
+    /// consecutive registers. `IPA`: one word of a fragment shader's input, spread over the
+    /// triangle as the header says, or the provoking vertex's. As NAK encodes them (MIT).
+    Ald { d: R, addr: u16 },
+    Ast { data: R, addr: u16, words: u8 },
+    Ipa { d: R, addr: u16, constant: bool },
+    /// `discard`: the fragment ends here for good.
+    Kil,
+    /// A fragment's result: `MOV` into the register the 3D engine takes it from. Only
+    /// allocation knows the other registers, so it writes `slot` behind their back, right
+    /// before the end.
+    MovOut { slot: u8, s: R },
+    /// `EXIT` of a fragment shader whose results are R0 up to `results`.
+    ExitWith { results: u8 },
     /// Memory fence (`fence.acq_rel.cta` / `.gpu`): `MEMBAR.ALL.CTA` or `.GPU`. ptxas
     /// follows the GPU-wide one with ERRBAR and CCTL.IVALL, which drops this SM's
     /// cached global memory so later loads see what other SMs wrote.
@@ -469,6 +483,9 @@ impl<R: Copy> OpR<R> {
                 | OpR::Suld { .. }
                 | OpR::Sust { .. }
                 | OpR::Suatom { .. }
+                | OpR::Ald { .. }
+                | OpR::Ast { .. }
+                | OpR::Ipa { .. }
         )
     }
     /// Predicates the op reads or writes beyond its guard: `(pred, is_def)`. PT (7) and
@@ -524,6 +541,10 @@ impl<R: Copy> OpR<R> {
                 | OpR::Bsync { .. }
                 | OpR::Break { .. }
                 | OpR::Exit
+                | OpR::ExitWith { .. }
+                | OpR::Kil
+                | OpR::MovOut { .. }
+                | OpR::Ast { .. }
                 | OpR::Bra { .. }
                 | OpR::Nop
                 | OpR::Isetp { .. }
@@ -660,7 +681,10 @@ impl<R: Copy> OpR<R> {
                 f(*addr, false, 2);
                 f(*data, false, mem.words())
             }
-            OpR::Exit | OpR::Bra { .. } | OpR::Nop | OpR::Plop3 { .. } => {}
+            OpR::Exit | OpR::ExitWith { .. } | OpR::Kil | OpR::Bra { .. } | OpR::Nop | OpR::Plop3 { .. } => {}
+            OpR::Ald { d, .. } | OpR::Ipa { d, .. } => f(*d, true, 1),
+            OpR::Ast { data, words, .. } => f(*data, false, *words),
+            OpR::MovOut { s, .. } => f(*s, false, 1),
             OpR::Sel { d, a, b: x, .. } | OpR::Imnmx { d, a, b: x, .. } => {
                 f(*a, false, 1);
                 b(x, f);
@@ -785,6 +809,12 @@ impl<R: Copy> OpR<R> {
             OpR::Ldg { d, addr, off, mem } => OpR::Ldg { addr: f(addr), d: f(d), off, mem },
             OpR::Stg { addr, data, off, mem } => OpR::Stg { addr: f(addr), data: f(data), off, mem },
             OpR::Exit => OpR::Exit,
+            OpR::ExitWith { results } => OpR::ExitWith { results },
+            OpR::Kil => OpR::Kil,
+            OpR::Ald { d, addr } => OpR::Ald { d: f(d), addr },
+            OpR::Ast { data, addr, words } => OpR::Ast { data: f(data), addr, words },
+            OpR::Ipa { d, addr, constant } => OpR::Ipa { d: f(d), addr, constant },
+            OpR::MovOut { slot, s } => OpR::MovOut { slot, s: f(s) },
             OpR::Bra { rel } => OpR::Bra { rel },
             OpR::Nop => OpR::Nop,
             OpR::Sel { d, a, b, p, not } => OpR::Sel { a: f(a), b: m(b, &mut f), d: f(d), p, not },
@@ -1363,7 +1393,40 @@ pub fn encode(i: &Instr) -> u128 {
             w.bit(76, true);
             w.bit(84, true);
         }
-        Op::Exit => {
+        Op::Ald { d, addr } => {
+            base = 0x121;
+            form = 1;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, RZ as u64); // no offset
+            w.set(32, 8, RZ as u64); // this vertex
+            w.set(40, 10, addr as u64);
+        }
+        Op::Ast { data, addr, words } => {
+            base = 0x122;
+            form = 1;
+            w.set(24, 8, RZ as u64);
+            w.set(32, 8, data as u64);
+            w.set(40, 10, addr as u64);
+            w.set(64, 8, RZ as u64);
+            w.set(74, 2, words as u64 - 1);
+        }
+        Op::Ipa { d, addr, constant } => {
+            base = 0x126;
+            form = 1;
+            w.set(16, 8, d as u64);
+            w.set(32, 8, RZ as u64); // no offset
+            w.set(64, 8, addr as u64 / 4);
+            w.set(78, 2, constant as u64);
+            w.set(81, 3, PT as u64);
+        }
+        Op::Kil => {
+            base = 0x15b;
+            form = 4;
+            w.set(87, 3, PT as u64);
+        }
+        // `lower` turns these into MOV before they get here.
+        Op::MovOut { .. } => unreachable!("fragment result left as a pseudo instruction"),
+        Op::Exit | Op::ExitWith { .. } => {
             base = 0x14d;
             form = 4;
             w.set(87, 3, PT as u64);
@@ -1861,7 +1924,12 @@ pub fn text(i: &Instr, pc: u64) -> String {
         Op::Break { b } => alloc::format!("BREAK B{b}"),
         Op::Ldg { d, addr: a, off, mem } => alloc::format!("LDG.E{} {}, {}", mem_suffix(mem), reg(d), addr(a, off)),
         Op::Stg { addr: a, data, off, mem } => alloc::format!("STG.E{} {}, {}", mem_suffix(mem), addr(a, off), reg(data)),
-        Op::Exit => "EXIT".into(),
+        Op::Exit | Op::ExitWith { .. } => "EXIT".into(),
+        Op::Ald { d, addr } => alloc::format!("ALD {}, a[{:#x}]", reg(d), addr),
+        Op::Ast { data, addr, words } => alloc::format!("AST a[{:#x}], {}, {}", addr, reg(data), words),
+        Op::Ipa { d, addr, constant } => alloc::format!("IPA{} {}, a[{:#x}]", if constant { ".CONSTANT" } else { "" }, reg(d), addr),
+        Op::Kil => "KIL".into(),
+        Op::MovOut { slot, s } => alloc::format!("MOV R{slot}, {}", reg(s)),
         Op::Bra { rel } => alloc::format!("BRA {:#x}", (pc as i64 + 16 + rel) as u64),
         Op::Nop => "NOP".into(),
         Op::Sel { d, a, b, p, not } => alloc::format!("SEL {}, {}, {}, {}{}", reg(d), reg(a), src(b), if not { "!" } else { "" }, pred(p)),

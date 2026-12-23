@@ -128,6 +128,10 @@ pub mod op {
     pub const BRANCH: u16 = 249;
     pub const BRANCH_CONDITIONAL: u16 = 250;
     pub const RETURN: u16 = 253;
+    /// `discard`, and SPIR-V 1.6's names for it.
+    pub const KILL: u16 = 252;
+    pub const TERMINATE_INVOCATION: u16 = 4416;
+    pub const DEMOTE_TO_HELPER: u16 = 5380;
     pub const UNREACHABLE: u16 = 255;
     // Stage V4: the rest of what llama.cpp's and Magnitude's compute shaders use.
     pub const UNDEF: u16 = 1;
@@ -148,6 +152,27 @@ pub mod op {
     pub const S_MOD: u16 = 139;
     pub const VECTOR_TIMES_SCALAR: u16 = 142;
     pub const DOT: u16 = 148;
+    // Matrices, and what `expand` turns into the rest.
+    pub const TYPE_MATRIX: u16 = 24;
+    pub const COPY_OBJECT: u16 = 83;
+    pub const TRANSPOSE: u16 = 84;
+    pub const COPY_LOGICAL: u16 = 400;
+    pub const F_REM: u16 = 140;
+    pub const F_MOD: u16 = 141;
+    pub const MATRIX_TIMES_SCALAR: u16 = 143;
+    pub const VECTOR_TIMES_MATRIX: u16 = 144;
+    pub const MATRIX_TIMES_VECTOR: u16 = 145;
+    pub const MATRIX_TIMES_MATRIX: u16 = 146;
+    pub const OUTER_PRODUCT: u16 = 147;
+    pub const I_ADD_CARRY: u16 = 149;
+    pub const I_SUB_BORROW: u16 = 150;
+    pub const U_MUL_EXTENDED: u16 = 151;
+    pub const S_MUL_EXTENDED: u16 = 152;
+    pub const ANY: u16 = 154;
+    pub const ALL: u16 = 155;
+    pub const BIT_FIELD_INSERT: u16 = 201;
+    pub const BIT_FIELD_S_EXTRACT: u16 = 202;
+    pub const BIT_FIELD_U_EXTRACT: u16 = 203;
     pub const IS_NAN: u16 = 156;
     pub const IS_INF: u16 = 157;
     pub const LOGICAL_EQUAL: u16 = 164;
@@ -203,8 +228,10 @@ pub mod op {
 pub mod storage {
     pub const UNIFORM_CONSTANT: u32 = 0;
     pub const INPUT: u32 = 1;
+    pub const OUTPUT: u32 = 3;
     pub const UNIFORM: u32 = 2;
     pub const WORKGROUP: u32 = 4;
+    pub const PRIVATE: u32 = 6;
     pub const FUNCTION: u32 = 7;
     pub const PUSH_CONSTANT: u32 = 9;
     pub const STORAGE_BUFFER: u32 = 12;
@@ -214,15 +241,27 @@ pub mod storage {
 
 pub mod deco {
     pub const BLOCK: u32 = 2;
+    pub const ROW_MAJOR: u32 = 4;
+    pub const MATRIX_STRIDE: u32 = 7;
     pub const BUFFER_BLOCK: u32 = 3;
     pub const ARRAY_STRIDE: u32 = 6;
     pub const BUILT_IN: u32 = 11;
+    pub const NO_PERSPECTIVE: u32 = 13;
+    pub const FLAT: u32 = 14;
+    pub const LOCATION: u32 = 30;
+    pub const COMPONENT: u32 = 31;
     pub const BINDING: u32 = 33;
     pub const DESCRIPTOR_SET: u32 = 34;
     pub const OFFSET: u32 = 35;
 }
 
 pub mod builtin {
+    pub const POSITION: u32 = 0;
+    pub const POINT_SIZE: u32 = 1;
+    pub const CLIP_DISTANCE: u32 = 3;
+    pub const FRAG_COORD: u32 = 15;
+    pub const FRONT_FACING: u32 = 17;
+    pub const FRAG_DEPTH: u32 = 22;
     pub const NUM_WORKGROUPS: u32 = 24;
     pub const WORKGROUP_ID: u32 = 26;
     pub const LOCAL_INVOCATION_ID: u32 = 27;
@@ -232,6 +271,8 @@ pub mod builtin {
     pub const NUM_SUBGROUPS: u32 = 38;
     pub const SUBGROUP_ID: u32 = 40;
     pub const SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
+    pub const VERTEX_INDEX: u32 = 42;
+    pub const INSTANCE_INDEX: u32 = 43;
 }
 
 pub const EXEC_MODEL_GL_COMPUTE: u32 = 5;
@@ -248,6 +289,51 @@ pub const GLSL_FMA: u32 = 50;
 pub const GLSL_UNPACK_HALF_2X16: u32 = 62;
 /// More GLSL.std.450 instructions (stage V4).
 pub mod glsl {
+    pub const F_SIGN: u32 = 6;
+    pub const S_SIGN: u32 = 7;
+    pub const RADIANS: u32 = 11;
+    pub const DEGREES: u32 = 12;
+    pub const SIN: u32 = 13;
+    pub const COS: u32 = 14;
+    pub const TAN: u32 = 15;
+    pub const ASIN: u32 = 16;
+    pub const ACOS: u32 = 17;
+    pub const ATAN: u32 = 18;
+    pub const SINH: u32 = 19;
+    pub const COSH: u32 = 20;
+    pub const ASINH: u32 = 22;
+    pub const ACOSH: u32 = 23;
+    pub const ATANH: u32 = 24;
+    pub const ATAN2: u32 = 25;
+    pub const EXP: u32 = 27;
+    pub const INVERSE_SQRT: u32 = 32;
+    pub const DETERMINANT: u32 = 33;
+    pub const MATRIX_INVERSE: u32 = 34;
+    pub const MODF: u32 = 35;
+    pub const MODF_STRUCT: u32 = 36;
+    pub const F_MAX: u32 = 40;
+    pub const STEP: u32 = 48;
+    pub const SMOOTH_STEP: u32 = 49;
+    pub const FMA: u32 = 50;
+    pub const LDEXP: u32 = 53;
+    pub const PACK_SNORM_4X8: u32 = 54;
+    pub const PACK_UNORM_4X8: u32 = 55;
+    pub const PACK_SNORM_2X16: u32 = 56;
+    pub const PACK_UNORM_2X16: u32 = 57;
+    pub const UNPACK_SNORM_2X16: u32 = 60;
+    pub const UNPACK_UNORM_2X16: u32 = 61;
+    pub const UNPACK_SNORM_4X8: u32 = 63;
+    pub const UNPACK_UNORM_4X8: u32 = 64;
+    pub const LENGTH: u32 = 66;
+    pub const DISTANCE: u32 = 67;
+    pub const CROSS: u32 = 68;
+    pub const NORMALIZE: u32 = 69;
+    pub const FACE_FORWARD: u32 = 70;
+    pub const REFLECT: u32 = 71;
+    pub const REFRACT: u32 = 72;
+    pub const N_MIN: u32 = 79;
+    pub const N_MAX: u32 = 80;
+    pub const N_CLAMP: u32 = 81;
     pub const ROUND: u32 = 1;
     pub const ROUND_EVEN: u32 = 2;
     pub const TRUNC: u32 = 3;
