@@ -525,7 +525,7 @@ def nvk_rayquery_workload() -> Workload:
             Seed("sexacpi", "power broker: WAKE_OP reaches the GPU service from caller 50 (v524 log). Without it the service stays dormant on x17", Evidence("servers/sexacpi/src/main.rs", "pdx_call_recv(nv::ACPI_SLOT, op, a0, a1, 0)")),
         ),
         needs=(
-            Need("program#0", "nvidia_gpu::SWEEP_SLOT (265)", "sexgpu-nv", "NVK's platform call does pdx_call_recv(SWEEP_SLOT, ...)", Evidence("kernel/src/init.rs", "pd.grant_capability(slot,crate::capability::CapabilityData::Domain(sexgpu_id));")),
+            Need("program#0", "nvidia_gpu::SWEEP_SLOT (265)", "sexgpu-nv", "NVK's platform call does pdx_call_recv(SWEEP_SLOT, ...)", Evidence("kernel/src/init.rs", "map(|i|(i.target,sex_pdx::nvidia_gpu::SWEEP_SLOT))")),
             Need("program#0", "SLOT_SHELL (6)", "silk-shell", "program rows get the 3 common successor routes: DISPLAY, STORAGE, SHELL", Evidence("kernel/src/init.rs", "(sex_pdx::SLOT_SHELL,silkshell_id)")),
             Need("program#0", "SLOT_STORAGE (1)", "sexfiles", "same successor route loop", Evidence("kernel/src/init.rs", "(sex_pdx::SLOT_STORAGE,sexfiles_id)")),
             Need("program#0", "SLOT_DISPLAY (5)", "sexdisplay", "same successor route loop", Evidence("kernel/src/init.rs", "(sex_pdx::SLOT_DISPLAY,sexdisp_id)")),
