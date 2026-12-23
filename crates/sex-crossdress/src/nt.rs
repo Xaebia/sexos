@@ -615,11 +615,16 @@ fn query_system(p: &mut WinProcess, class: u32, buf: u64, len: u64, ret: u64) ->
     let out: Vec<u8> = match class {
         0 => { // SystemBasicInformation
             let mut b = alloc::vec![0u8; 64];
-            b[8..12].copy_from_slice(&15_625u32.to_le_bytes()); // TimerResolution (100 ns units)
-            b[12..16].copy_from_slice(&(PAGE as u32).to_le_bytes());
-            b[16..20].copy_from_slice(&0x4_0000u32.to_le_bytes()); // physical pages
-            b[24..28].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
-            b[28..32].copy_from_slice(&(process::ALLOCATION_GRANULARITY as u32).to_le_bytes());
+            // unknown u32, KeMaximumIncrement u32, PageSize u32, three physical page
+            // numbers u32, then AllocationGranularity as a pointer-sized value at 24.
+            // (PageSize used to sit one field too far: programs read 15,625 as the page
+            // size, and vkQuake's allocator then failed its first allocation.)
+            b[4..8].copy_from_slice(&15_625u32.to_le_bytes()); // KeMaximumIncrement (100 ns units)
+            b[8..12].copy_from_slice(&(PAGE as u32).to_le_bytes());
+            b[12..16].copy_from_slice(&0x4_0000u32.to_le_bytes()); // physical pages
+            b[16..20].copy_from_slice(&1u32.to_le_bytes()); // lowest physical page
+            b[20..24].copy_from_slice(&0x4_0000u32.to_le_bytes()); // highest physical page
+            b[24..32].copy_from_slice(&process::ALLOCATION_GRANULARITY.to_le_bytes());
             b[32..40].copy_from_slice(&0x1_0000u64.to_le_bytes());
             b[40..48].copy_from_slice(&crate::cell::USER_TOP.to_le_bytes());
             b[48..56].copy_from_slice(&1u64.to_le_bytes()); // ActiveProcessorsAffinityMask
