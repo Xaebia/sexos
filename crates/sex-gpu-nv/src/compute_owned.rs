@@ -892,6 +892,12 @@ impl V3FixtureChannel<'_> {
         Ok((get, put, entry))
     }
 
+    /// The GPFIFO entry written at ring index `index` (for diagnostics).
+    pub fn entry_at(&self, index: u32) -> u64 {
+        let at = RING_OFFSET + (index.wrapping_add(V3_RING_ENTRIES) % V3_RING_ENTRIES) as usize * 8;
+        u64::from(read_owned_word(&self.command, at)) | (u64::from(read_owned_word(&self.command, at + 4)) << 32)
+    }
+
     /// Room for `need` more entries now (staged ones count until the GPU fetches them).
     pub fn has_room(&self, mmio: &mut impl Mmio, need: u32) -> Result<bool, Error> {
         Ok(self.pending(mmio)? + need < V3_SLOTS)
