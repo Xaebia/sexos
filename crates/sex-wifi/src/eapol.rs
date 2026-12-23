@@ -17,9 +17,14 @@ pub const MAX_FRAME: usize = 512;
 const MAX_KEY_DATA: usize = MAX_FRAME - FIXED;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Akm { Psk, Sae }
+pub enum Akm { Psk, Sae, Eap, EapSha256 }
 impl Akm {
-    fn descriptor_version(self) -> u16 { match self { Akm::Psk => 2, Akm::Sae => 0 } }
+    fn descriptor_version(self) -> u16 {
+        match self {
+            Akm::Psk | Akm::Eap => 2,
+            Akm::Sae | Akm::EapSha256 => 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,8 +52,8 @@ pub fn derive_ptk(akm: Akm, pmk: &[u8; 32], aa: &[u8; 6], spa: &[u8; 6], anonce:
     data[44..76].copy_from_slice(nmax);
     let mut out = [0u8; 48];
     match akm {
-        Akm::Psk => prf_sha1(pmk, b"Pairwise key expansion", &data, &mut out),
-        Akm::Sae => kdf_sha256(pmk, b"Pairwise key expansion", &data, &mut out),
+        Akm::Psk | Akm::Eap => prf_sha1(pmk, b"Pairwise key expansion", &data, &mut out),
+        Akm::Sae | Akm::EapSha256 => kdf_sha256(pmk, b"Pairwise key expansion", &data, &mut out),
     }
     let mut ptk = Ptk::default();
     ptk.kck.copy_from_slice(&out[..16]);
@@ -59,8 +64,8 @@ pub fn derive_ptk(akm: Akm, pmk: &[u8; 32], aa: &[u8; 6], spa: &[u8; 6], anonce:
 
 fn mic(akm: Akm, kck: &[u8; 16], frame: &[u8]) -> [u8; 16] {
     match akm {
-        Akm::Psk => { let h = hmac_sha1(kck, &[frame]); let mut m = [0u8; 16]; m.copy_from_slice(&h[..16]); m }
-        Akm::Sae => aes_cmac(kck, &[frame]),
+        Akm::Psk | Akm::Eap => { let h = hmac_sha1(kck, &[frame]); let mut m = [0u8; 16]; m.copy_from_slice(&h[..16]); m }
+        Akm::Sae | Akm::EapSha256 => aes_cmac(kck, &[frame]),
     }
 }
 

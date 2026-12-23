@@ -36,9 +36,11 @@ use crate::archive::{mkdirs, End, Ticker};
 use crate::{at, base, join, shown, App, Undo, BACKSPACE, ENTER, ESC};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Proto { Sftp, WebDav, S3 }
+pub enum Proto { Sftp, WebDav, S3, Smb, Nfs }
 impl Proto {
-    fn name(self) -> &'static str { match self { Proto::Sftp => "SFTP", Proto::WebDav => "WebDAV", Proto::S3 => "S3" } }
+    fn name(self) -> &'static str {
+        match self { Proto::Sftp => "SFTP", Proto::WebDav => "WebDAV", Proto::S3 => "S3", Proto::Smb => "SMB", Proto::Nfs => "NFS" }
+    }
 }
 
 /// A secret typed for this run; wiped when dropped.
@@ -65,8 +67,14 @@ pub struct Saved {
 }
 impl Saved {
     fn label(&self) -> String {
-        let scheme = match self.proto { Proto::Sftp => "sftp", Proto::WebDav => if self.tls { "davs" } else { "dav" }, Proto::S3 => "s3" };
-        let user = if self.user.is_empty() || self.proto == Proto::S3 { String::new() } else { format!("{}@", self.user) };
+        let scheme = match self.proto {
+            Proto::Sftp => "sftp",
+            Proto::WebDav => if self.tls { "davs" } else { "dav" },
+            Proto::S3 => "s3",
+            Proto::Smb => "smb",
+            Proto::Nfs => "nfs",
+        };
+        let user = if self.user.is_empty() || matches!(self.proto, Proto::S3 | Proto::Nfs) { String::new() } else { format!("{}@", self.user) };
         format!("{}://{}{}:{}/{}", scheme, user, self.host, self.port, self.path.trim_start_matches('/'))
     }
 }
@@ -83,6 +91,10 @@ impl Form {
                 f("Path (e.g. /remote.php/dav/files/NAME)", "/", false), f("Password", "", true)],
             Proto::S3 => vec![f("Endpoint host (http:// before it for plain HTTP)", "s3.amazonaws.com", false), f("Port", "443", false),
                 f("Access key", "", false), f("Bucket/prefix", "", false), f("Region", "us-east-1", false), f("Secret key", "", true)],
+            Proto::Smb => vec![f("Host", "", false), f("Port", "445", false), f("User", "", false),
+                f("Share name", "", false), f("Leeloo keychain entry (optional)", "", false), f("Password", "", true)],
+            Proto::Nfs => vec![f("Host", "", false), f("Port", "2049", false), f("Export path", "/export", false),
+                f("NFS version (3 or 4)", "4", false)],
         };
         Form { proto, fields, at: 0 }
     }
@@ -97,6 +109,17 @@ impl Form {
             Proto::Sftp => { s.key_file = v[4].clone(); s.secret.0 = v[5].clone(); }
             Proto::WebDav => s.secret.0 = v[4].clone(),
             Proto::S3 => { s.region = v[4].clone(); s.secret.0 = v[5].clone(); if s.path.trim_matches('/').is_empty() { return Err("a bucket is needed".into()); } }
+            Proto::Smb => {
+                s.key_file = v[4].clone();
+                s.secret.0 = v[5].clone();
+                if s.path.trim_matches('/').is_empty() { return Err("a share name is needed".into()); }
+                if s.user.is_empty() || s.secret.0.is_empty() { return Err("SMB requires a username and password (guest is disabled)".into()); }
+            }
+            Proto::Nfs => {
+                s.path = v[2].clone();
+                s.region = v[3].clone();
+                if !matches!(s.region.trim(), "3" | "4") { return Err("NFS version must be 3 or 4".into()); }
+            }
         }
         Ok(s)
     }
@@ -123,7 +146,13 @@ impl Places {
     pub fn active(&self) -> bool { self.view.is_some() || self.form.is_some() }
 }
 
-const ADD_ROWS: [(&str, Proto); 3] = [("+ Add SFTP place", Proto::Sftp), ("+ Add WebDAV place", Proto::WebDav), ("+ Add S3 place", Proto::S3)];
+const ADD_ROWS: [(&str, Proto); 5] = [
+    ("+ Add SFTP place", Proto::Sftp),
+    ("+ Add WebDAV place", Proto::WebDav),
+    ("+ Add S3 place", Proto::S3),
+    ("+ Add SMB share", Proto::Smb),
+    ("+ Add NFS share", Proto::Nfs),
+];
 
 // --- The network, as loom-remote's byte streams. ---
 
@@ -435,6 +464,30 @@ impl App {
                 let mut s3 = loom_remote::s3::S3::new(http, cfg, creds, clock);
                 s3.list("").map_err(remote_err)?;
                 Ok(Box::new(s3))
+            }
+            Proto::Smb => {
+                let mut creds = sex_share::smb::SmbCredentials::new("", &s.user, s.secret.0.as_bytes());
+                let mut cfg = sex_share::smb::SmbConfig::new(&s.host, s.path.trim_matches('/'), creds.clone());
+                if !s.key_file.is_empty() {
+                    let entries = sex_app::keychain::list().map_err(|_| String::from("Leeloo keychain is unavailable"))?;
+                    let item = entries.into_iter().find(|it| it.name == s.key_file)
+                        .ok_or_else(|| format!("Leeloo keychain has no entry named '{}' for Loom", s.key_file))?;
+                    creds = creds.with_keychain(&s.key_file);
+                    cfg.creds = creds;
+                    cfg.policy.require_keychain = true;
+                    cfg.keychain_hosts = Some(item.hosts.join(","));
+                }
+                cfg.unix_time_secs = sex_pdx::civil_time_ms().map(|ms| ms / 1000).unwrap_or(1_760_000_000);
+                let conn = NetStream::open(&s.host, s.port, false).map_err(remote_err)?;
+                let smb = loom_remote::smb::SmbPlace::connect(conn, cfg).map_err(remote_err)?;
+                Ok(Box::new(smb))
+            }
+            Proto::Nfs => {
+                let ver = if s.region.trim() == "3" { sex_share::nfs::NfsVersion::V3 } else { sex_share::nfs::NfsVersion::V4 };
+                let cfg = sex_share::nfs::NfsConfig { version: ver, export: s.path.clone(), uid: 1000, gid: 1000 };
+                let conn = NetStream::open(&s.host, s.port, false).map_err(remote_err)?;
+                let nfs = loom_remote::nfs::NfsPlace::connect(conn, &cfg).map_err(remote_err)?;
+                Ok(Box::new(nfs))
             }
         }
     }

@@ -15,6 +15,7 @@ use crate::cmdq::{self, CommandQueue};
 use crate::context::{Dma, DmaRead};
 use crate::csr::{self, Registers};
 use crate::devices::Family;
+use crate::eap::{self, EapError, EapState, EapSupplicant};
 use crate::eapol::{self, Akm, Install, Supplicant};
 use crate::hcmd::{self as h, Packet};
 use crate::ieee80211 as w;
@@ -95,6 +96,8 @@ pub enum Refusal {
     Timeout { messages: u8 },
     /// A frame the supplicant rejected for this reason (downgrade, bad MIC...).
     Handshake(eapol::Error),
+    /// 802.1X EAP failure (missing CA, untrusted cert, hostname mismatch, rejected).
+    Eap(EapError),
     /// The AP sent a deauthentication or disassociation with this reason.
     Disconnected(u16),
     NotSent,
@@ -102,6 +105,9 @@ pub enum Refusal {
 
 pub struct Rsna {
     pub step: Step,
+    eap: Option<EapSupplicant>,
+    eap_meta: Option<([u8; 32], alloc::vec::Vec<u8>, alloc::vec::Vec<u8>, Akm)>,
+    eap_start_sent: bool,
     sup: Supplicant,
     pub tx: TxQueue,
     target: Target,
@@ -197,8 +203,22 @@ impl Rsna {
         family: Family, tx: TxQueue, sec_key_cmd: bool, now: u64, akm: Akm) -> Self
     {
         let sup = Supplicant::new(akm, pmk, target.bssid, me, snonce, own_rsn, ap_rsn);
-        Self { step: Step::Handshake, sup, tx, target, me, family, keys: Keys::new(sec_key_cmd, ap.mfpc),
+        Self { step: Step::Handshake, eap: None, eap_meta: None, eap_start_sent: false, sup, tx, target, me, family, keys: Keys::new(sec_key_cmd, ap.mfpc),
             installed: (false, false, false), messages: 0, seq: 0x100, started: now }
+    }
+
+    /// After association with a WPA2/WPA3-Enterprise network: runs 802.1X EAP
+    /// (EAP-TTLS / PEAP with fail-closed certificate validation) and transitions
+    /// to the 4-way handshake once `EapSupplicant` reaches `Authenticated` with MSK.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_eap(eap: EapSupplicant, snonce: [u8; 32], own_rsn: &[u8], ap_rsn: &[u8], ap: &w::Rsn, target: Target, me: [u8; 6],
+        family: Family, tx: TxQueue, sec_key_cmd: bool, now: u64, akm: Akm) -> Self
+    {
+        let sup = Supplicant::new(akm, [0; 32], target.bssid, me, snonce, own_rsn, ap_rsn);
+        let mut r = Self { step: Step::Handshake, eap: Some(eap), eap_meta: None, eap_start_sent: false, sup, tx, target, me, family,
+            keys: Keys::new(sec_key_cmd, ap.mfpc), installed: (false, false, false), messages: 0, seq: 0x100, started: now };
+        r.eap_meta = Some((snonce, own_rsn.to_vec(), ap_rsn.to_vec(), akm));
+        r
     }
     pub fn done(&self) -> bool { !matches!(self.step, Step::Handshake) }
     pub fn target(&self) -> Target { self.target }
@@ -217,6 +237,41 @@ impl Rsna {
 
     fn on_eapol<D: Dma>(&mut self, b: &Bringup, r: &mut impl Registers, dma: &mut D, frame: &[u8]) {
         self.messages = self.messages.saturating_add(1);
+        if let Some(mut eap) = self.eap.take() {
+            if frame.len() >= 2 && frame[1] == eap::EAPOL_TYPE_EAP {
+                let mut reply = [0u8; eapol::MAX_FRAME];
+                match eap.on_eapol(frame, &mut reply) {
+                    Ok(n) => {
+                        if n > 0 && !self.send(b, r, dma, &reply[..n]) {
+                            self.eap = Some(eap);
+                            self.step = Step::Refused(Refusal::NotSent);
+                            return;
+                        }
+                        if eap.state == EapState::Authenticated {
+                            if let (Some(pmk), Some((snonce, own_rsn, ap_rsn, akm))) = (eap.pmk(), self.eap_meta.take()) {
+                                self.sup = Supplicant::new(akm, pmk, self.target.bssid, self.me, snonce, &own_rsn, &ap_rsn);
+                            } else {
+                                self.step = Step::Refused(Refusal::Eap(EapError::UnexpectedState));
+                            }
+                        } else {
+                            self.eap = Some(eap);
+                        }
+                    }
+                    Err(e) => {
+                        self.eap = Some(eap);
+                        self.step = Step::Refused(Refusal::Eap(e));
+                    }
+                }
+                return;
+            }
+            let authed = eap.state == EapState::Authenticated;
+            self.eap = Some(eap);
+            if !authed {
+                // Reject EAPOL-Key arriving before 802.1X EAP finishes (fail-closed).
+                self.step = Step::Refused(Refusal::Eap(EapError::UnexpectedState));
+                return;
+            }
+        }
         let mut reply = [0u8; eapol::MAX_FRAME];
         match self.sup.receive(frame, &mut reply) {
             Ok((n, install)) => {
@@ -246,6 +301,16 @@ impl Rsna {
     /// One step; returns true while more are needed.
     pub fn advance<D: Dma + DmaRead>(&mut self, b: &mut Bringup, cmdq: &mut CommandQueue, r: &mut impl Registers, dma: &mut D, now: u64) -> bool {
         if self.done() { return false; }
+        if self.eap.is_some() && !self.eap_start_sent {
+            let mut start = [0u8; 4];
+            if eap::build_eapol_start(&mut start).is_ok() {
+                if !self.send(b, r, dma, &start) {
+                    self.step = Step::Refused(Refusal::NotSent);
+                    return false;
+                }
+                self.eap_start_sent = true;
+            }
+        }
         let cause = r.read(csr::INT);
         if cause == u32::MAX { self.step = Step::Failed(Failure::Gone); return false; }
         if cause & (csr::INT_SW_ERR | csr::INT_HW_ERR) != 0 { self.step = Step::Failed(Failure::Crashed { cause }); return false; }

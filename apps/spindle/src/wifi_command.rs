@@ -29,6 +29,12 @@ enum Waiting {
     AutoState,
     /// Boot-reconnect walking scanned networks to match `auto_ssid`.
     AutoNetwork { index: u64, part: u64 },
+    /// Querying captive portal status (`ws::PORTAL_STATE` / `ws::PORTAL_PROBE`).
+    PortalState,
+    /// Reading sanitized captive portal login URL chunks (`ws::PORTAL_URL`).
+    PortalUrl { part: u64, len: usize },
+    /// Querying active link summary (`ws::LINK_INFO`).
+    LinkInfo,
 }
 
 pub struct Wifi {
@@ -106,7 +112,7 @@ pub static mut WIFI: Wifi = Wifi {
     auto_pass_len: 0,
 };
 
-const USAGE: &[u8] = b"Use: wifi [scan | join N [PASSPHRASE] | saved | save [SSID [PASS]] | forget [SSID] | leave | ba on|off | replay on|off | trace on|off]";
+const USAGE: &[u8] = b"Use: wifi [scan | join N [PASSPHRASE] | saved | save [SSID [PASS]] | forget [SSID] | leave | portal [probe] | links | ba on|off | replay on|off | trace on|off]";
 
 fn send(action: u64, a: u64, b: u64) -> bool {
     let (status, _) = sex_pdx::pdx_call(sex_pdx::SLOT_NET, ws::OP, action, a, b);
@@ -405,7 +411,8 @@ impl Wifi {
         let repeatable = match self.waiting {
             Waiting::State { scan, join, leave } => !scan && !join && !leave,
             Waiting::Network { .. } | Waiting::Password { .. } | Waiting::Why { .. }
-            | Waiting::AutoState | Waiting::AutoNetwork { .. } => true,
+            | Waiting::AutoState | Waiting::AutoNetwork { .. }
+            | Waiting::PortalState | Waiting::PortalUrl { .. } | Waiting::LinkInfo => true,
             Waiting::Nothing => false,
         };
         if !repeatable || self.tries >= RESENDS {
@@ -490,6 +497,21 @@ impl Wifi {
                     .map(|r| r.trim_ascii())
                     .unwrap_or(b"");
                 unsafe { crate::autoconf::AUTOCONF.queue_forget_wifi(ssid, sb); }
+                return;
+            }
+            (Some(b"portal"), None, _) => {
+                if self.ask(ws::PORTAL_STATE, 0, 0) { self.waiting = Waiting::PortalState; }
+                else { sb.push(b"Wi-Fi: the network service is unreachable."); }
+                return;
+            }
+            (Some(b"portal"), Some(b"probe"), None) => {
+                if self.ask(ws::PORTAL_PROBE, 0, 0) { self.waiting = Waiting::PortalState; }
+                else { sb.push(b"Wi-Fi: the network service is unreachable."); }
+                return;
+            }
+            (Some(b"links"), None, _) => {
+                if self.ask(ws::LINK_INFO, 0, 0) { self.waiting = Waiting::LinkInfo; }
+                else { sb.push(b"Wi-Fi: the network service is unreachable."); }
                 return;
             }
             (Some(b"leave") | Some(b"forget"), None, _) => {
@@ -757,6 +779,78 @@ impl Wifi {
                 if index + 1 < MAX_LISTED && self.ask(ws::NETWORK, index + 1, ws::PART_INFO) {
                     self.waiting = Waiting::Network { index: index + 1, part: ws::PART_INFO };
                 } else { self.ask_why(); }
+            }
+            Waiting::PortalState => {
+                let code = (value & 0xff) as u8;
+                let url_len = ((value >> 8) & 0xffff) as usize;
+                match code {
+                    ws::PORTAL_ONLINE => {
+                        sb.push(b"Portal: online (open internet reached).");
+                        sex_pdx::serial_record!("[spindle.portal] state=online");
+                    }
+                    ws::PORTAL_CAPTIVE => {
+                        sex_pdx::serial_record!("[spindle.portal] state=captive url_len={}", url_len);
+                        if url_len > 0 && self.ask(ws::PORTAL_URL, 0, 0) {
+                            self.waiting = Waiting::PortalUrl { part: 0, len: url_len.min(256) };
+                        } else {
+                            sb.push(b"Portal: captive portal detected (no login URL).");
+                        }
+                    }
+                    _ => {
+                        sb.push(b"Portal: offline (no probe answer yet).");
+                        sex_pdx::serial_record!("[spindle.portal] state=offline");
+                    }
+                }
+            }
+            Waiting::PortalUrl { part, len } => {
+                let from = part as usize * 7;
+                if value != ws::MISSING && from < 256 {
+                    let mut tmp = [0u8; 7];
+                    ws::word_bytes(value, &mut tmp);
+                    let take = (len.saturating_sub(from)).min(7);
+                    // Reuse `ssid` (35) if short, or `password` + `why`? Wait: `why` is 63 bytes;
+                    // print directly in bounded chunks if >63, or store in a static buffer.
+                    static mut URL_BUF: [u8; 256] = [0; 256];
+                    unsafe { URL_BUF[from..from + take].copy_from_slice(&tmp[..take]); }
+                    if from + take < len && part + 1 < ws::PORTAL_URL_PARTS && self.ask(ws::PORTAL_URL, part + 1, 0) {
+                        self.waiting = Waiting::PortalUrl { part: part + 1, len };
+                        return true;
+                    }
+                    let mut at = 0;
+                    put(&mut line, &mut at, b"Portal: captive login URL: ");
+                    let shown_len = len.min(line.len().saturating_sub(at));
+                    unsafe {
+                        for &b in &URL_BUF[..shown_len] {
+                            put(&mut line, &mut at, &[if (0x20..0x7f).contains(&b) { b } else { b'?' }]);
+                        }
+                    }
+                    sb.push(&line[..at]);
+                } else {
+                    sb.push(b"Portal: captive portal detected.");
+                }
+            }
+            Waiting::LinkInfo => {
+                let active = (value & 0xff) as u8;
+                let usb_up = (value >> 8) & 1 != 0;
+                let wifi_up = (value >> 9) & 1 != 0;
+                let eth_up = (value >> 10) & 1 != 0;
+                let name = match active {
+                    ws::LINK_ETHERNET => b"ethernet" as &[u8],
+                    ws::LINK_WIFI => b"wifi",
+                    ws::LINK_USB_TETHER => b"usb-tether",
+                    _ => b"none",
+                };
+                let mut at = 0;
+                put(&mut line, &mut at, b"Links: active=");
+                put(&mut line, &mut at, name);
+                put(&mut line, &mut at, b" eth=");
+                put(&mut line, &mut at, if eth_up { b"1" } else { b"0" });
+                put(&mut line, &mut at, b" wifi=");
+                put(&mut line, &mut at, if wifi_up { b"1" } else { b"0" });
+                put(&mut line, &mut at, b" usb=");
+                put(&mut line, &mut at, if usb_up { b"1" } else { b"0" });
+                sb.push(&line[..at]);
+                sex_pdx::serial_record!("[spindle.links] active={} eth={} wifi={} usb={}", core::str::from_utf8(name).unwrap_or("none"), eth_up as u8, wifi_up as u8, usb_up as u8);
             }
         }
         true

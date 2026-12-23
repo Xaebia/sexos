@@ -54,6 +54,22 @@ pub const ACTIVE: u64 = 10;
 pub const ACTIVE_INFO: u64 = 0;
 pub const ACTIVE_IP4: u64 = 1;
 pub const ACTIVE_SSID: u64 = 2;
+/// Captive portal detection status (`TAG | state | (url_len << 8)`).
+pub const PORTAL_STATE: u64 = 11;
+/// Part `a` (bytes `7a..7a+7` as `bytes_word`) of sanitized captive-portal login URL.
+pub const PORTAL_URL: u64 = 12;
+/// Requests an immediate captive-portal connectivity probe; replies with `PORTAL_STATE`.
+pub const PORTAL_PROBE: u64 = 13;
+/// Active transport link summary (`TAG | active_kind | (flags << 8)`).
+pub const LINK_INFO: u64 = 14;
+pub const PORTAL_URL_PARTS: u64 = 37;
+pub const PORTAL_OFFLINE: u8 = 0;
+pub const PORTAL_ONLINE: u8 = 1;
+pub const PORTAL_CAPTIVE: u8 = 2;
+pub const LINK_NONE: u8 = 0;
+pub const LINK_ETHERNET: u8 = 1;
+pub const LINK_WIFI: u8 = 2;
+pub const LINK_USB_TETHER: u8 = 3;
 /// Receive block-ack reordering: off hands frames up as they arrive.
 pub const TUNE_BA: u64 = 1;
 /// The CCMP replay check on frames received.
@@ -113,9 +129,19 @@ pub const WPA2: u8 = 1;
 pub const WPA3: u8 = 2;
 pub const WPA2_WPA3: u8 = 3;
 pub const UNSUPPORTED: u8 = 4;
+pub const WPA2_ENTERPRISE: u8 = 5;
+pub const WPA3_ENTERPRISE: u8 = 6;
 
 pub const fn security_name(s: u8) -> &'static str {
-    match s { OPEN => "open", WPA2 => "WPA2", WPA3 => "WPA3", WPA2_WPA3 => "WPA2/WPA3", _ => "unsupported" }
+    match s {
+        OPEN => "open",
+        WPA2 => "WPA2",
+        WPA3 => "WPA3",
+        WPA2_WPA3 => "WPA2/WPA3",
+        WPA2_ENTERPRISE => "WPA2-Ent",
+        WPA3_ENTERPRISE => "WPA3-Ent",
+        _ => "unsupported",
+    }
 }
 
 /// `PART_INFO`: channel (bits 0..8), signal in dBm as i8 (8..16), security (16..24),

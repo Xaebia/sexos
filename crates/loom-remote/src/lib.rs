@@ -23,9 +23,11 @@ extern crate std;
 use alloc::{boxed::Box, string::String, vec::Vec};
 
 pub mod http;
+pub mod nfs;
 pub mod s3;
 pub mod sftp;
 pub mod sigv4;
+pub mod smb;
 pub mod text;
 pub mod webdav;
 pub mod xml;

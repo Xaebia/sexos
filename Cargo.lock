@@ -3993,6 +3993,7 @@ dependencies = [
  "sex-icons",
  "sex-image",
  "sex-pdx",
+ "sex-share",
  "sex-ssh",
  "sex-theme",
  "sex-volumes",
@@ -8150,6 +8151,7 @@ dependencies = [
  "base64 0.23.1",
  "hmac 0.12.1",
  "sex-http",
+ "sex-share",
  "sex-ssh",
  "sha2 0.10.9",
 ]
@@ -12640,6 +12642,16 @@ dependencies = [
  "rustybuzz",
  "unicode-bidi",
  "unicode-width 0.2.3",
+]
+
+[[package]]
+name = "sex-share"
+version = "0.1.0"
+dependencies = [
+ "aes 0.8.4",
+ "hmac 0.12.1",
+ "leeloo-keychain",
+ "sha2 0.10.9",
 ]
 
 [[package]]

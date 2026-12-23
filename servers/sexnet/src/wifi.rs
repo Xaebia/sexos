@@ -16,7 +16,7 @@
 extern crate alloc;
 use sex_pdx::wifi_status as ws;
 use sex_pdx::{memory_region as m, pci_command as c};
-use sex_wifi::{bringup::Bringup, context, csr, devices, ieee80211::Security, init::{self, Init}, join::{self, Join}, assoc::{self, Assoc}, rsna::{self, Rsna}, link::{self as wlink, Link}, tx::TxQueue, ieee80211::{self, Bss}, crypto, hcmd, pack::Pack, scan::{self, Scan}, ucode::Firmware, sae};
+use sex_wifi::{bringup::Bringup, context, csr, devices, eap, ieee80211::Security, init::{self, Init}, join::{self, Join}, assoc::{self, Assoc}, rsna::{self, Rsna}, link::{self as wlink, Link}, tx::TxQueue, ieee80211::{self, Bss}, crypto, hcmd, pack::Pack, scan::{self, Scan}, ucode::Firmware, sae, wpa3_sae::{self, ApSecurityOffer, OfferedAkm, PmkidCache, PmkidEntry, SecurityPolicy}};
 
 /// The chip's register window (BAR0 view).
 struct Mmio { base: u64, length: u64 }
@@ -135,6 +135,12 @@ pub struct Wifi {
     why: Why,
     /// True when MSI-X interrupt registers (`0x2800..`) are armed rather than legacy/MSI `CSR_INT`.
     irq_msix: bool,
+    /// LRU PMKID cache for WPA3-SAE fast re-association / roaming.
+    pmkid_cache: PmkidCache,
+    /// SSIDs pinned to WPA3-only (saw WPA3-only or Transition Disable) for downgrade protection.
+    wpa3_pinned: [[u8; 32]; 16],
+    wpa3_pinned_lens: [u8; 16],
+    wpa3_pinned_count: usize,
 }
 
 /// The newest failure's text, cut at `ws::WHY_BYTES`.
@@ -274,6 +280,8 @@ const fn security_to_ws(s: Security) -> u8 {
         Security::Wpa2Personal => ws::WPA2,
         Security::Wpa3Personal => ws::WPA3,
         Security::Wpa3Transition => ws::WPA2_WPA3,
+        Security::Wpa2Enterprise => ws::WPA2_ENTERPRISE,
+        Security::Wpa3Enterprise => ws::WPA3_ENTERPRISE,
         Security::Unsupported => ws::UNSUPPORTED,
     }
 }
@@ -368,7 +376,37 @@ impl Wifi {
         sex_pdx::serial_record!("[wifi.prepared] pool={} used={} rx_pages={} bus={:#x}",
             dma.length, bringup.layout.end, context::RX_BUFFERS, bus);
         Some(Wifi { mmio, trace_next: false, device: identity.product, sub_device, pool, bringup, last: csr::Step::Ready, file, pnvm, hw_rev, rf_id, init: None, last_init: None, scan: None, scans: 0, enabled: true, join: None, joined_ssid: [0; 32], joined_ssid_len: 0, joined_bss: None, joined_rssi: 0, joined_channel: 0, joined_security: 0, dhcp_ip: None, assoc: None, rsna: None, password: [0; ws::PASSWORD_MAX], password_len: 0, link: None, rx: RxQueue::EMPTY, finished: false,
-            saved: None, restart_at: None, want_join: false, attempts: 0, restarts: 0, settle_until: 0, why: Why::NONE, irq_msix: false })
+            saved: None, restart_at: None, want_join: false, attempts: 0, restarts: 0, settle_until: 0, why: Why::NONE, irq_msix: false,
+            pmkid_cache: PmkidCache::new(16), wpa3_pinned: [[0; 32]; 16], wpa3_pinned_lens: [0; 16], wpa3_pinned_count: 0 })
+    }
+
+    fn is_ssid_wpa3_pinned(&self, ssid: &[u8]) -> bool {
+        (0..self.wpa3_pinned_count).any(|k| &self.wpa3_pinned[k][..self.wpa3_pinned_lens[k] as usize] == ssid)
+    }
+
+    fn pin_ssid_wpa3(&mut self, ssid: &[u8]) {
+        if ssid.is_empty() || ssid.len() > 32 || self.is_ssid_wpa3_pinned(ssid) { return; }
+        let slot = self.wpa3_pinned_count % self.wpa3_pinned.len();
+        self.wpa3_pinned[slot][..ssid.len()].copy_from_slice(ssid);
+        self.wpa3_pinned_lens[slot] = ssid.len() as u8;
+        if self.wpa3_pinned_count < self.wpa3_pinned.len() { self.wpa3_pinned_count += 1; }
+    }
+
+    fn negotiated_akm_for(&self, bss: &Bss) -> Result<OfferedAkm, wpa3_sae::SaeError> {
+        let mut akm_buf = [OfferedAkm::Open; 8];
+        let offered = bss.offered_akms(&mut akm_buf);
+        let offer = ApSecurityOffer {
+            offered_akms: offered,
+            mfp_capable: bss.rsn.mfpc,
+            mfp_required: bss.rsn.mfpr,
+            transition_disabled: bss.transition_disabled || self.is_ssid_wpa3_pinned(bss.ssid()),
+        };
+        let policy = match bss.security {
+            Security::Wpa3Personal => SecurityPolicy::Wpa3Only,
+            Security::Wpa3Transition => SecurityPolicy::Wpa3Transition,
+            _ => SecurityPolicy::Wpa2Only,
+        };
+        wpa3_sae::negotiate_akm(policy, &offer)
     }
 
     /// True while the chip is busy (starting, scanning, joining) or recovering.
@@ -472,12 +510,21 @@ impl Wifi {
             }
             return;
         }
+        let mut to_pin = [([0u8; 32], 0usize); 16];
+        let mut pin_n = 0usize;
         for n in sc.networks() {
             let b = &n.bss;
+            if (b.security == Security::Wpa3Personal || b.transition_disabled) && pin_n < to_pin.len() && !b.ssid().is_empty() {
+                to_pin[pin_n].0[..b.ssid().len()].copy_from_slice(b.ssid());
+                to_pin[pin_n].1 = b.ssid().len();
+                pin_n += 1;
+            }
             let ssid = core::str::from_utf8(b.ssid()).unwrap_or("?");
             let security = match b.security {
                 Security::Open => "open", Security::Wpa2Personal => "wpa2", Security::Wpa3Personal => "wpa3",
-                Security::Wpa3Transition => "wpa2/wpa3", Security::Unsupported => "unsupported",
+                Security::Wpa3Transition => "wpa2/wpa3",
+                Security::Wpa2Enterprise => "wpa2-eap", Security::Wpa3Enterprise => "wpa3-eap",
+                Security::Unsupported => "unsupported",
             };
             sex_pdx::serial_record!("[wifi.network] ssid=\"{}\" bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} channel={} rssi={} security={} beacons={}",
                 ssid, b.bssid[0], b.bssid[1], b.bssid[2], b.bssid[3], b.bssid[4], b.bssid[5],
@@ -491,6 +538,9 @@ impl Wifi {
                 self.joined_rssi = best.rssi.clamp(-128, 127) as i8;
             }
         }
+        for (ssid_buf, len) in &to_pin[..pin_n] {
+            self.pin_ssid_wpa3(&ssid_buf[..*len]);
+        }
         if self.want_join { self.join_saved(now_ticks); }
     }
 
@@ -500,8 +550,13 @@ impl Wifi {
         let Some(saved) = self.saved else { return };
         let five_first = self.attempts < FIVE_GHZ_TRIES;
         let best = self.scan.as_ref().and_then(|sc| sc.networks().enumerate()
-            // A network saved with a passphrase never rejoins an open AP of its name.
-            .filter(|(_, n)| n.bss.ssid() == saved.ssid() && (saved.password_len == 0 || n.bss.security != ieee80211::Security::Open))
+            // A network saved with a passphrase never rejoins an open AP of its name,
+            // and a WPA3-pinned SSID rejects downgraded WPA2-only APs.
+            .filter(|(_, n)| {
+                n.bss.ssid() == saved.ssid()
+                    && (saved.password_len == 0 || n.bss.security != ieee80211::Security::Open)
+                    && (!self.is_ssid_wpa3_pinned(saved.ssid()) || matches!(n.bss.security, Security::Wpa3Personal | Security::Wpa3Transition))
+            })
             .max_by_key(|(_, n)| preference(n.rssi as i32, channel_of(n.bss.channel, n.heard_on), five_first)).map(|(k, _)| k as u64));
         let Some(index) = best else {
             sex_pdx::serial_record!("[wifi.rejoin] ssid=\"{}\" heard=0 attempt={}", core::str::from_utf8(saved.ssid()).unwrap_or("?"), self.attempts);
@@ -669,7 +724,23 @@ impl Wifi {
             if let Some(bss) = self.joined_bss {
                 let (mac, family) = (i.mac, self.bringup.boot.chip.family);
                 let (versions, rx_antennas) = (j.versions, i.valid_rx_antennas());
-                let a = if bss.security == Security::Wpa3Personal {
+                let use_sae = match bss.security {
+                    Security::Wpa3Personal | Security::Wpa3Transition => match self.negotiated_akm_for(&bss) {
+                        Ok(akm) => akm.is_wpa3_sae(),
+                        Err(e) => {
+                            self.password = [0; ws::PASSWORD_MAX];
+                            self.password_len = 0;
+                            sex_pdx::serial_record!("[wifi.downgrade.rejected] ssid=\"{}\" reason={:?}", ssid, e);
+                            self.why.set(format_args!("wpa3 policy rejected: {:?}", e));
+                            return self.join_failed(false, now_ticks);
+                        }
+                    },
+                    _ => false,
+                };
+                if bss.security == Security::Wpa3Personal || bss.transition_disabled {
+                    self.pin_ssid_wpa3(bss.ssid());
+                }
+                let a = if use_sae {
                     match self.sae_for(&bss, &mac) {
                         Some(sae) => Assoc::with_sae(bss, t, mac, family, now_ticks * 1000, sae, bss.h2e),
                         None => {
@@ -682,7 +753,7 @@ impl Wifi {
                     }
                 } else { Assoc::new(bss, t, mac, family, now_ticks * 1000) };
                 let a = a.with_phy(versions, rx_antennas);
-                sex_pdx::serial_record!("[wifi.assoc.start] security={:?} step={:?} ticks={}", bss.security, a.step, now_ticks);
+                sex_pdx::serial_record!("[wifi.assoc.start] security={:?} sae={} step={:?} ticks={}", bss.security, use_sae as u8, a.step, now_ticks);
                 self.assoc = Some(a);
                 self.finished = false;
             }
@@ -767,7 +838,31 @@ impl Wifi {
             return;
         };
         let (pmk, akm) = match a.sae_pmk() {
-            Some(pmk) => (pmk, sex_wifi::eapol::Akm::Sae),
+            Some(pmk) => {
+                self.pmkid_cache.insert(PmkidEntry {
+                    bssid: a.bss.bssid,
+                    ssid: a.bss.ssid().to_vec(),
+                    pmkid: crypto::hmac_sha256(&pmk, &[b"PMKID", &a.bss.bssid, &a.me()])[..16].try_into().unwrap(),
+                    pmk,
+                    created_ms: now_ticks,
+                    lifetime_ms: 43_200_000,
+                });
+                (pmk, sex_wifi::eapol::Akm::Sae)
+            }
+            None if matches!(a.bss.security, Security::Wpa2Enterprise | Security::Wpa3Enterprise) => {
+                // Fail-closed: 802.1X Enterprise requires an explicit trusted CA anchor + identity.
+                let policy = eap::ServerCertPolicy { ca_der: &[], expected_server_name: "", now_unix_secs: 0 };
+                if let Err(err) = policy.validate() {
+                    self.password = [0; ws::PASSWORD_MAX];
+                    self.password_len = 0;
+                    sex_pdx::serial_record!("[wifi.eap.refused] reason={:?} fail_closed=1", err);
+                    self.why.set(format_args!("802.1X refused: {:?}", err));
+                    self.assoc = Some(a);
+                    self.join_failed(false, now_ticks);
+                    return;
+                }
+                unreachable!()
+            }
             None => (crypto::psk_from_passphrase(&self.password[..self.password_len], a.bss.ssid()), sex_wifi::eapol::Akm::Psk),
         };
         self.password = [0; ws::PASSWORD_MAX];

@@ -1,0 +1,12 @@
+[package]
+name = "sex-share"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Bounded SMB2/3 (NTLMv2 + Leeloo keychain policy) and read-only NFSv3/v4 share clients for SexOS Loom"
+
+[dependencies]
+aes = { version = "=0.8.4", default-features = false }
+hmac = { version = "=0.12.1", default-features = false }
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
+leeloo-keychain = { path = "../leeloo-keychain" }
