@@ -1,0 +1,2 @@
+change = 6
+reason = "Raised. retire() waits (why=4) for a watcher of the ended run, up to its fourth notice, so the GPU service can unbind a crashed program's pins before the kernel ends their loans. It is a courtesy wait: safety still rests on end_loans/iommu::end_client. It must be in the kernel because retire() is the only place that decides when a run's pages go back."

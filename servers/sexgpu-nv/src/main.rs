@@ -737,6 +737,11 @@ impl boot::Log for BootLog {
     }
 }
 
+/// Set when this run found the card powered off and waited for the power broker's
+/// WAKE (the dormant/hybrid entry). Only then can the broker power-cycle a card this
+/// service leaves dirty, so a forced reset (NVK v3 RESET) is refused otherwise.
+pub(crate) static BROKER_MANAGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     unsafe { ALLOCATOR.lock().init(core::ptr::addr_of_mut!(HEAP) as *mut u8, HEAP_BYTES); }
@@ -750,13 +755,27 @@ pub extern "C" fn _start() -> ! {
     // call at all) until the power broker reports it powered with WAKE.
     let state = c::lease(n::SLOT);
     let state = match state {
-        Ok(s) if !s.held && !s.powered => Ok(await_wake()),
+        Ok(s) if !s.held && !s.powered => {
+            BROKER_MANAGED.store(true, core::sync::atomic::Ordering::Relaxed);
+            Ok(await_wake())
+        }
         other => other,
     };
     match state {
         Ok(state) if !state.held => match c::lease_claim(n::SLOT, state.generation, false) {
             Ok(generation) => log!("[nvidia.lease] claimed=1 generation={} powered={} dirty={}",
                 generation, state.powered as u8, state.dirty as u8),
+            Err((status, generation)) if state.dirty => {
+                // A run before this one died holding the GPU (a forced reset, a hang
+                // the service ended): the lease stays refused until the power broker
+                // cuts the power. Wait dormant for its WAKE at the new generation;
+                // its RELEASE ask meanwhile is answered "not held", so it may cut.
+                log!("[nvidia.reset] phase=restarted dirty=1 status={} generation={} powered={} wanted={} next=await_power_cycle",
+                    status, generation, state.powered as u8, state.wanted as u8);
+                let woke = await_wake();
+                BROKER_MANAGED.store(true, core::sync::atomic::Ordering::Relaxed);
+                log!("[nvidia.reset] phase=power_cycled generation={}", woke.generation);
+            }
             Err((status, generation)) => {
                 log!("[nvidia.lease] claimed=0 status={} generation={} powered={} dirty={} wanted={}",
                     status, generation, state.powered as u8, state.dirty as u8, state.wanted as u8);
