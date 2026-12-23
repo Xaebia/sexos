@@ -55,14 +55,14 @@ struct Fx([u8; 512]);
 
 /// The cell's vCPU on SexOS (as in apps/crossdress): the kernel runs it, this
 /// program keeps the floating-point state of both sides apart.
-struct KernelVcpu { vm: u64, cpu: u64, host_fx: Fx, guest_fx: Fx }
+struct KernelVcpu { vm: u64, cpu: u64, host_fx: Fx, guest_fx: Fx, last: Exit }
 
 impl KernelVcpu {
     fn new(vm: u64, cpu: u64) -> KernelVcpu {
         let mut guest = Fx([0; 512]);
         guest.0[0..2].copy_from_slice(&0x037Fu16.to_le_bytes());
         guest.0[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
-        KernelVcpu { vm, cpu, host_fx: Fx([0; 512]), guest_fx: guest }
+        KernelVcpu { vm, cpu, host_fx: Fx([0; 512]), guest_fx: guest, last: Exit::default() }
     }
 }
 
@@ -89,6 +89,8 @@ impl Vcpu for KernelVcpu {
                 options(nostack),
             );
         }
+        // Kept for the line that explains an exit the run loop did not expect.
+        self.last = *exit;
         if status == vm::OK { Ok(()) } else { Err(status) }
     }
     fn get_state(&mut self, st: &mut State) -> Result<(), u64> { vm::get_state(self.vm, self.cpu, st) }
@@ -554,7 +556,13 @@ fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>
         log(&format!("[crossdress.vk.run] vm={machine} cpu={cpu} pages={pages} wine={}", wine.is_some() as u8));
         stage(5);
         // With Wine in the cell its own loader starts the program (and loads DXVK).
-        Ok::<Stop, String>(if wine.is_some() { sex_crossdress::wine::run(&mut proc, &mut vcpu, &mut p) } else { proc.run(&mut vcpu, &mut p) })
+        let stop = if wine.is_some() { sex_crossdress::wine::run(&mut proc, &mut vcpu, &mut p) } else { proc.run(&mut vcpu, &mut p) };
+        if let Stop::Unexpected { reason, rip } = &stop {
+            let e = &vcpu.last;
+            log(&format!("[crossdress.vk.exit] reason={reason:#x} rip={rip:#x} len={} qualification={:#x} port={:#x} io_size={} io_flags={:#x} rax={:#x} rcx={:#x} rdx={:#x} rsp={:#x} info={:#x} interruption={:#x} linear={:#x}",
+                e.instruction_len, e.qualification, e.port, e.io_size, e.io_flags, e.regs.rax, e.regs.rcx, e.regs.rdx, e.regs.rsp, e.instruction_info, e.interruption_info, e.guest_linear));
+        }
+        Ok::<Stop, String>(stop)
     })();
     // The VM goes before the bridge: its loans of driver memory end with it.
     STAGE.store(6, Relaxed);

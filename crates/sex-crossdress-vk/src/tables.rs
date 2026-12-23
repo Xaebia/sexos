@@ -1667,7 +1667,7 @@ pub static COMMANDS: [Command; 659] = [
 ];
 
 /// Extensions whose every command and structure the bridge can carry, sorted.
-pub static EXTENSIONS: [&str; 320] = [
+pub static EXTENSIONS: [&str; 319] = [
     "VK_AMD_anti_lag",
     "VK_AMD_buffer_marker",
     "VK_AMD_device_coherent_memory",
@@ -1881,7 +1881,6 @@ pub static EXTENSIONS: [&str; 320] = [
     "VK_KHR_pipeline_library",
     "VK_KHR_portability_enumeration",
     "VK_KHR_present_id",
-    "VK_KHR_present_wait",
     "VK_KHR_push_descriptor",
     "VK_KHR_relaxed_block_layout",
     "VK_KHR_sampler_mirror_clamp_to_edge",

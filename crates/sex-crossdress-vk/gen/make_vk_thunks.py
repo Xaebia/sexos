@@ -38,6 +38,12 @@ C_SIZES = {
 }
 
 # Commands the host serves with code of its own (src/lib.rs), whatever their arguments.
+# Extensions the Windows program does not see although the bridge could forward them.
+# VK_KHR_present_wait: the SexOS surface's swap chain has no wait for a present, and
+# Mesa 25.0.3 asserts in vkWaitForPresentKHR (wsi_common.c) where NVK offers the
+# extension all the same. DXVK used it on the x17 and the program aborted.
+HIDE_EXT = {"VK_KHR_present_wait"}
+
 # Commands that wait for the device with a timeout the program gives.
 WAITS = {"vkWaitForFences", "vkWaitSemaphores", "vkWaitSemaphoresKHR", "vkAcquireNextImageKHR"}
 
@@ -592,7 +598,7 @@ def main():
             r = reg.resolve(t)
             if r in bad_structs:
                 ok = False
-        if ok:
+        if ok and x not in HIDE_EXT:
             good_ext.append(x)
     # An extension that needs a hidden one is hidden too (VK_KHR_ray_query without
     # VK_KHR_acceleration_structure made a game enable both). `depends` is an expression:
