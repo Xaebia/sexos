@@ -1,0 +1,2 @@
+change = 41
+reason = "Raised. Crossing: the mw5 rollup (#1675) lowered the budget for cuts it made on the 12-18 tree (n14 slice 2, -103). Master's later kernel cuts (#1669 world snapshot, #1225 dgpu, #1590 boot) shrank and lowered the same areas, so 41 lines of those savings were counted twice. No new kernel code: kernel/src 29,724 after merge."
