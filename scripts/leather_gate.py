@@ -61,6 +61,7 @@ def main():
             assert 0<=x<rw and 0<=y<rh,(control,x,y,rw,rh)
             q.cmd('input-send-event',{'events':[{'type':'abs','data':{'axis':'x','value':round(x*32767/(rw-1))}},{'type':'abs','data':{'axis':'y','value':round(y*32767/(rh-1))}}]});time.sleep(.2)
             for down in (True,False):q.cmd('input-send-event',{'events':[{'type':'btn','data':{'down':down,'button':'left'}}]});time.sleep(.2)
+            return pos[control]
         def close():
             time.sleep(.5);path=out/(name+'.ppm');q.cmd('screendump',{'filename':str(path)});time.sleep(.3)
             n=len(colours(path.read_bytes(),current_tile(t(),surface)));assert n>8,(name,n)
@@ -68,7 +69,10 @@ def main():
         return start,click,close
     try:
         g['wait'](r'\[app.private.retired\] target=41 ',0,180)
-        start,click,close=launch('hello');click('primary');g['wait'](r'\[leather.greet\] ok=1',start);close()
+        start,click,close=launch('hello');at=click('primary');g['wait'](r'\[leather.greet\] ok=1',start)
+        # Shell's late-input page holds the same click: a move, a press and a release at that place.
+        late=g['wait'](r'\[leather.late\] status=0x0 seq=(\d+) x=(-?\d+) y=(-?\d+) buttons=(\d+) tsc=([1-9]\d*)',start,30)
+        seq,lx,ly=map(int,late.groups()[:3]);assert seq>=2 and abs(lx-at[0])<=2 and abs(ly-at[1])<=2,(late[0],at);close()
         start,click,close=launch('stitch');click('content');chord('ctrl','a');type_text('copied leather');g['wait'](r'\[leather.edit\] line=1 lines=1 bytes=14',start,60)
         added=len(t());click('add');g['wait'](r'\[leather.edit\] line=2 lines=2 bytes=15',added,60)
         edited=len(t());type_text('second line');g['wait'](r'\[leather.edit\] line=2 lines=2 bytes=26',edited,60);click('primary')

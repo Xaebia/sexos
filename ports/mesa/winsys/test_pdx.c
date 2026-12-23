@@ -187,6 +187,7 @@ sexos_nvk_platform_yield(void)
    if (finish_after && --finish_after == 0)
       finishing->completed++;
 }
+const void *sexos_nvk_platform_late_page(void) { return NULL; }
 uint64_t sexos_nvk_platform_now_ms(void) { return now_ms; }
 
 int

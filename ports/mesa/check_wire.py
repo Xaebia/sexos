@@ -97,4 +97,15 @@ for rkey, ckey in SWAPCHAIN_MAP.items():
         print(f'gpu_direct.rs {rkey} = {gpu_rs.get(rkey)} but sexos_nvk_swapchain.h {ckey} = {swap_c.get(ckey)}')
         bad += 1
 print(f'gpu_direct.rs == sexos_nvk_swapchain.h: {len(SWAPCHAIN_MAP)} constants')
+# The late-input page: crates/sex-pdx/src/late_input.rs and sexos_nvk_late.h.
+late = (repo / 'crates/sex-pdx/src/late_input.rs').read_text()
+twin = (here / 'winsys/sexos_nvk_late.h').read_text()
+for key, name in (('MAGIC', 'MAGIC'), ('VERSION', 'VERSION'), ('SAMPLES', 'SAMPLES'),
+                  ('SAMPLES_AT', 'SAMPLES_AT'), ('PAGE', 'BYTES')):
+    ours = int(re.search(rf'^pub const {key}: \w+ = (\w+);', late, re.M)[1], 0)
+    theirs = int(re.search(rf'^#define SEXOS_NVK_LATE_{name} (\w+?)u?\b', twin, re.M)[1], 0)
+    if ours != theirs:
+        print(f'late_input.rs {key} = {ours:#x} but sexos_nvk_late.h SEXOS_NVK_LATE_{name} = {theirs:#x}')
+        bad += 1
+print('late_input.rs == sexos_nvk_late.h: 5 constants')
 sys.exit(1 if bad else 0)
