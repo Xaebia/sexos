@@ -83,6 +83,21 @@ pub fn power_cut(group: u8) -> bool { table(|t| t.0.power_cut(group)).unwrap_or(
 /// The group's power is back and its functions answer.
 /// Power is back on the group: its generation, for the driver the broker wakes.
 pub fn power_restored(group: u8) -> u32 { table(|t| t.0.power_restored(group)).unwrap_or(0) }
+/// Restart or off, interrupts off: bus mastering off on every held device (a running RTX),
+/// as Linux's nv_pci_shutdown does before a reboot. Never waits for the table.
+pub fn quiesce_for_reset() -> u32 {
+    if ENROLLED.load(Ordering::Acquire) == 0 { return 0; }
+    let Some(t) = TABLE.try_lock() else { return u32::MAX };
+    let held = t.0.held_rows();
+    for hw in t.1.iter().enumerate().filter(|(i, _)| held & 1 << i != 0).filter_map(|(_, hw)| hw.as_ref()) {
+        let (b, d, f) = hw.at;
+        unsafe {
+            let cmd = crate::hal::pci::pci_config_read(b, d, f, 0x04);
+            crate::hal::pci::pci_config_write(b, d, f, 0x04, cmd & 0xffff & !0x4);
+        }
+    }
+    held
+}
 /// (leases enrolled in the group, one of them held), for the broker's record.
 pub fn group_state(group: u8) -> (bool, bool) { table(|t| t.0.group_state(group)).unwrap_or((false, false)) }
 

@@ -1,0 +1,2 @@
+change = 25
+reason = "Raised. Restart/off turns bus mastering off on every held switched-power device (the running RTX) with interrupts off just before the reset, as Linux's nv_pci_shutdown does (pci_clear_master). It runs after every server has stopped, inside the reset path, so it cannot be a server."

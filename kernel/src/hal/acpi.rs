@@ -785,6 +785,9 @@ pub fn sci() {
 
 fn stop_everything() {
     x86_64::instructions::interrupts::disable();
+    let held = crate::lease_handover::quiesce_for_reset();
+    serial_println!("[acpi.power.quiesce] bus_master_off_rows={:#x}", held);
+    stall_us(1);
 }
 
 pub fn power_off() -> ! {
