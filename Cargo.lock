@@ -10434,6 +10434,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-crossdress-vk"
+version = "0.1.0"
+dependencies = [
+ "drag-vmm",
+ "libc",
+ "sex-crossdress",
+ "sex-pdx",
+]
+
+[[package]]
 name = "sex-crt"
 version = "0.1.0"
 dependencies = [
@@ -11290,6 +11300,10 @@ version = "0.1.0"
 [[package]]
 name = "sex-volumes"
 version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.9.1",
+ "ruzstd",
+]
 
 [[package]]
 name = "sex-vt"

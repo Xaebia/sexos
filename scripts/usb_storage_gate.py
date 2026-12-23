@@ -2,7 +2,8 @@
 """USB sticks: a FAT12 stick on the USB controller mounts itself under /media, is listed,
 read and written from Spindle, unmounts safely, is pulled out and plugged back in (and
 mounts again with the new file on it), and the file is on the stick image afterwards as
-mtools reads it."""
+mtools reads it. Then a card reader: its card comes out and goes back in while the reader
+stays plugged in, and Files unmounts and mounts it again."""
 import argparse,os,re,shutil,struct,subprocess,time
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
@@ -64,6 +65,25 @@ def main():
   expect('cat /media/FLOPPY/from-usb.txt',r'\[spindle.fs.cat\] written over usb')
   # Pulled out while mounted: Files forgets it.
   s=len(t());q.cmd('device_del',{'id':'stick2'});g['wait'](r'\[files\.media\.usb\.gone\] name=FLOPPY disk=0',s,60)
+  # A card reader (the x17 R1's microSD slot is one, Realtek 0bda:0328 on USB): the
+  # reader stays plugged in while its card comes out and goes back in. Only the SCSI
+  # medium changes; sexusb finds it by polling TEST UNIT READY (servers/sexusb/src/media.rs).
+  s=len(t())
+  for _ in range(40):
+   try:q.cmd('device_add',{'driver':'usb-storage','bus':'xhci.0','drive':'stickdrive','id':'reader','removable':True});break
+   except RuntimeError:time.sleep(.5)
+  else:raise RuntimeError('the card reader could not be plugged in')
+  g['wait'](r'\[sexusb\.storage\] slot=\d+ disk=\d+ name="QEMU QEMU HARDDISK" [^\n]*removable=1',s,60)
+  g['wait'](r'\[files\.media\.mounted\] name=FLOPPY format=FAT12 [^\n]*source=usb',s,120)
+  card=next(b['qdev'] for b in q.cmd('query-block') if b.get('inserted',{}).get('node-name')=='stickdrive')
+  s=len(t());q.cmd('blockdev-open-tray',{'id':card});q.cmd('blockdev-remove-medium',{'id':card})
+  g['wait'](r'\[sexusb\.storage\.gone\] disk=\d+ generation=\d+ why=card_out',s,30)
+  g['wait'](r'\[files\.media\.usb\.gone\] name=FLOPPY',s,60)
+  s=len(t());q.cmd('blockdev-insert-medium',{'id':card,'node-name':'stickdrive'});q.cmd('blockdev-close-tray',{'id':card})
+  g['wait'](r'\[sexusb\.storage\.media\] slot=\d+ medium=Ready mounted=1 inserted=2 removed=1',s,30)
+  g['wait'](r'\[files\.media\.mounted\] name=FLOPPY format=FAT12 [^\n]*source=usb',s,120)
+  expect('cat /media/FLOPPY/from-usb.txt',r'\[spindle.fs.cat\] written over usb')
+  s=len(t());q.cmd('device_del',{'id':'reader'});g['wait'](r'\[sexusb\.storage\.gone\] disk=\d+ generation=\d+ why=unplugged',s,60)
   assert 'KERNEL PANIC' not in t() and 'panicked' not in t()
  finally:g['stop']()
  if shutil.which('mtype'):

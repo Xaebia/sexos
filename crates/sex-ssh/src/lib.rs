@@ -18,6 +18,7 @@ pub mod keys;
 pub mod ssh_agent;
 pub mod control_mux;
 pub mod hybrid;
+pub mod known_hosts;
 pub mod authorized;
 pub mod server;
 
@@ -72,7 +73,16 @@ pub enum Event {
     Closed,
 }
 
-pub enum Auth { Ed25519(keys::Ed25519), Password(String) }
+pub enum Auth {
+    Ed25519(keys::Ed25519),
+    /// Delegates signing to an RFC `draft-miller-ssh-agent` backend without exposing
+    /// plaintext private key material to `Client`.
+    Agent {
+        public_blob: Vec<u8>,
+        sign: alloc::boxed::Box<dyn FnMut(&[u8]) -> Option<Vec<u8>>>,
+    },
+    Password(String),
+}
 
 /// What to run once the session is open. `Subsystem` names a server subsystem
 /// such as `sftp` (RFC 4254 section 6.5); its bytes flow like a command's.
@@ -130,6 +140,7 @@ pub struct Client {
     /// EOF asked for while input was still held for the window: sent after it.
     eof_wanted: bool,
     host_key_ok: Option<bool>,
+    last_pty_size: Option<(u32, u32)>,
 }
 
 fn hash(parts: &[&[u8]]) -> [u8; 32] { let mut h = Sha256::new(); for p in parts { h.update(p); } h.finalize().into() }
@@ -142,7 +153,7 @@ impl Client {
         let mut c = Self {
             stage: Stage::Version, out: Vec::new(), input: Vec::new(), events: VecDeque::new(), server_version: Vec::new(),
             send_keys: None, recv_keys: None, pending_send: None, pending_recv: None, session_id: None, kex: None, strict: false, first_kex: true,
-            user: user.into(), auth, run, rng, remote_channel: 0, our_window: WINDOW, their_window: 0, their_max: 0, held: Vec::new(), eof_sent: false, eof_wanted: false, host_key_ok: None,
+            user: user.into(), auth, run, rng, remote_channel: 0, our_window: WINDOW, their_window: 0, their_max: 0, held: Vec::new(), eof_sent: false, eof_wanted: false, host_key_ok: None, last_pty_size: None,
         };
         c.out.extend_from_slice(VERSION);
         c.out.extend_from_slice(b"\r\n");
@@ -414,6 +425,13 @@ impl Client {
                 let sig = key.sign(&signed.finish());
                 w.string(&sig);
             }
+            Auth::Agent { public_blob, mut sign } => {
+                w.string(b"publickey").byte(1).string(b"ssh-ed25519").string(&public_blob);
+                let mut signed = Writer::new();
+                signed.string(&sid).raw(&w.clone_bytes());
+                let Some(sig) = sign(&signed.finish()) else { return self.try_auth() };
+                w.string(&sig);
+            }
         }
         let m = w.finish();
         self.packet(&m);
@@ -433,6 +451,8 @@ impl Client {
             Run::Exec(cmd) => { w.byte(98).u32(self.remote_channel).string(b"exec").byte(1).string(cmd.as_bytes()); }
             Run::Subsystem(name) => { w.byte(98).u32(self.remote_channel).string(b"subsystem").byte(1).string(name.as_bytes()); }
             Run::Shell { term, cols, rows } => {
+                let (cols, rows) = (cols.clamp(1, 65535), rows.clamp(1, 65535));
+                self.last_pty_size = Some((cols, rows));
                 let mut pty = Writer::new();
                 pty.byte(98).u32(self.remote_channel).string(b"pty-req").byte(0).string(term.as_bytes()).u32(cols).u32(rows).u32(0).u32(0).string(&[0]);
                 let m = pty.finish();
@@ -466,10 +486,15 @@ impl Client {
     /// The terminal changed size. Before the session is open there is no channel to tell:
     /// a shell still to be started takes the new size instead.
     pub fn resize(&mut self, cols: u32, rows: u32) {
+        let (cols, rows) = (cols.clamp(1, 65535), rows.clamp(1, 65535));
         if self.stage != Stage::Session {
             if let Some(Run::Shell { cols: c, rows: r, .. }) = self.run.as_mut() { *c = cols; *r = rows; }
             return;
         }
+        if self.last_pty_size == Some((cols, rows)) {
+            return;
+        }
+        self.last_pty_size = Some((cols, rows));
         let mut w = Writer::new();
         w.byte(98).u32(self.remote_channel).string(b"window-change").byte(0).u32(cols).u32(rows).u32(0).u32(0);
         let m = w.finish();
