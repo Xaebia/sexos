@@ -521,6 +521,10 @@ pub enum ImageBacking {
     DmaLend = 1,
     /// RTX 3070 GDDR6 VRAM-resident scanout surface.
     VramDirect = 2,
+    /// The program's own NVK memory object, already pinned or allocated through the
+    /// GPU service: `backing_handle` = object id << 32 | offset in 4 KiB pages. The
+    /// desktop compositor (Organza in PD53) maps it read-only through the service.
+    NvkObject = 3,
 }
 
 impl ImageBacking {
@@ -528,6 +532,7 @@ impl ImageBacking {
         match raw {
             1 => Ok(Self::DmaLend),
             2 => Ok(Self::VramDirect),
+            3 => Ok(Self::NvkObject),
             _ => Err(GpuDirectError::InvalidBacking),
         }
     }
@@ -706,7 +711,11 @@ impl SwapchainImageDesc {
             return Err(GpuDirectError::UnalignedStride);
         }
 
-        if self.backing_handle == 0 || self.backing_handle % PAGE_BYTES != 0 {
+        if self.backing == ImageBacking::NvkObject {
+            if self.backing_handle >> 32 == 0 {
+                return Err(GpuDirectError::UnalignedAddress);
+            }
+        } else if self.backing_handle == 0 || self.backing_handle % PAGE_BYTES != 0 {
             return Err(GpuDirectError::UnalignedAddress);
         }
         if self.byte_len == 0 || self.byte_len % PAGE_BYTES != 0 {
@@ -734,6 +743,14 @@ impl SwapchainImageDesc {
         }
 
         Ok(())
+    }
+
+    /// [`ImageBacking::NvkObject`]: the NVK object id and the byte offset into it.
+    pub const fn nvk_object(&self) -> Option<(u32, u64)> {
+        match self.backing {
+            ImageBacking::NvkObject => Some(((self.backing_handle >> 32) as u32, (self.backing_handle & 0xffff_ffff) * PAGE_BYTES)),
+            _ => None,
+        }
     }
 
     /// Validate that this image descriptor is compatible with the advertised [`SexosSurfaceCaps`].
