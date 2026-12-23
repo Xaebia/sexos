@@ -118,19 +118,92 @@ const FF_EDIT: i64 = 1 << 18;
 const FF_MULTISELECT: i64 = 1 << 21;
 const FF_COMB: i64 = 1 << 24;
 
+/// What a signed or certified document lets this editor change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditRights {
+    /// No signature restricts changes.
+    Free,
+    /// A certification signature (DocMDP P=2 or 3) allows filling fields and signing
+    /// existing signature fields in an incremental update; P=3 also allows annotations.
+    /// New fields are not allowed.
+    FillAndSign { annotations: bool },
+    /// Nothing may change: DocMDP P=1, an approval-signed field (FieldMDP is not
+    /// evaluated), usage rights still present, or permissions that cannot be read.
+    Locked,
+}
+
 impl Editor {
+    /// Whether the catalog carries an Adobe usage-rights signature (`/Perms /UR` or
+    /// `/UR3`, "Reader extensions"). It vouches for no content: it only switches on Adobe
+    /// Reader features, and Reader disowns it after any other tool changes the file.
+    pub fn has_usage_rights(&self) -> Result<bool, Error> {
+        let (_, catalog) = self.catalog()?;
+        Ok(match catalog.get(b"Perms") {
+            Some(perms) => self.dict_of(perms).ok_or(Error::Malformed("bad catalog /Perms"))?
+                .0.iter().any(|(key, _)| matches!(key.as_slice(), b"UR" | b"UR3")),
+            None => false,
+        })
+    }
+
+    /// Removes the usage-rights signature in this update, as other PDF writers do before
+    /// filling a Reader-extended form (Reader would otherwise warn that its extended
+    /// features stopped working). Certification (`/DocMDP`) stays. Returns whether one
+    /// was removed.
+    pub fn drop_usage_rights(&mut self) -> Result<bool, Error> {
+        if !self.has_usage_rights()? { return Ok(false); }
+        let (id, mut catalog) = self.catalog()?;
+        let mut perms = catalog.get(b"Perms").and_then(|p| self.dict_of(p)).ok_or(Error::Malformed("bad catalog /Perms"))?;
+        perms.remove(b"UR");
+        perms.remove(b"UR3");
+        if perms.0.is_empty() { catalog.remove(b"Perms"); } else { catalog.set(b"Perms", Object::Dict(perms)); }
+        self.set_dict(id, catalog);
+        Ok(true)
+    }
+
+    /// What signatures in this document allow (see [`EditRights`]). Malformed
+    /// permissions fail closed.
+    pub fn edit_rights(&self) -> Result<EditRights, Error> {
+        let (_, catalog) = self.catalog()?;
+        if self.has_usage_rights()? { return Ok(EditRights::Locked); }
+        let docmdp = match catalog.get(b"Perms") {
+            Some(perms) => self.dict_of(perms).ok_or(Error::Malformed("bad catalog /Perms"))?.get(b"DocMDP").cloned(),
+            None => None,
+        };
+        let mut certified = None;
+        if let Some(sig) = docmdp {
+            let sig = self.dict_of(&sig).ok_or(Error::Malformed("bad DocMDP signature"))?;
+            // The transform parameters' /P; absent means 2 (ISO 32000-1 12.8.2.2).
+            let p = self.lookup(&sig, b"Reference").and_then(|r| r.as_array().cloned()).and_then(|refs| {
+                refs.iter().filter_map(|r| self.dict_of(r)).find_map(|r| {
+                    if self.lookup(&r, b"TransformMethod")?.as_name()? != b"DocMDP" { return None; }
+                    Some(self.lookup(&r, b"TransformParams").and_then(|p| p.as_dict().and_then(|p| self.lookup(p, b"P")?.as_int())).unwrap_or(2))
+                })
+            });
+            certified = Some(match p {
+                Some(2) => EditRights::FillAndSign { annotations: false },
+                Some(3) => EditRights::FillAndSign { annotations: true },
+                _ => EditRights::Locked,
+            });
+        }
+        if certified == Some(EditRights::Locked) { return Ok(EditRights::Locked); }
+        // A certified document's own signature field is signed by design; other
+        // approval signatures still lock the document (FieldMDP is not evaluated).
+        let cert_sig = docmdp_target(self, &catalog);
+        if self.signed_fields(cert_sig)? { return Ok(EditRights::Locked); }
+        Ok(certified.unwrap_or(EditRights::Free))
+    }
+
     /// A signed field or catalog certification reference needs DocMDP/FieldMDP
     /// evaluation before ordinary form or annotation changes are permitted.
-    /// Malformed permissions fail closed.
+    /// Malformed permissions fail closed. True for anything but [`EditRights::Free`].
     pub fn signed_edit_restricted(&self) -> Result<bool, Error> {
+        Ok(self.edit_rights()? != EditRights::Free)
+    }
+
+    /// Whether any signature field other than `except` (the certification signature) holds
+    /// a signature. Walks the whole field tree or refuses to decide.
+    fn signed_fields(&self, except: Option<ObjId>) -> Result<bool, Error> {
         let (_, catalog) = self.catalog()?;
-        let has_permission_signature = match catalog.get(b"Perms") {
-            Some(perms) => self.dict_of(perms)
-                .ok_or(Error::Malformed("bad catalog /Perms"))?
-                .0.iter().any(|(key, _)| matches!(key.as_slice(), b"DocMDP" | b"UR" | b"UR3")),
-            None => false,
-        };
-        if has_permission_signature { return Ok(true); }
         // `field_nodes` is intentionally tolerant for display, and skips broken
         // or overly deep branches. A mutation guard must inspect the *whole*
         // field tree or refuse to decide: a hidden signed child is still signed.
@@ -152,7 +225,11 @@ impl Editor {
             let is_sig = field.get(b"FT")
                 .map(|ft| self.resolve(ft).as_name() == Some(b"Sig"))
                 .unwrap_or(inherited_sig);
-            if is_sig && field.get(b"V").is_some_and(|v| *v != Object::Null) { return Ok(true); }
+            if is_sig {
+                if let Some(v) = field.get(b"V") {
+                    if *v != Object::Null && (except.is_none() || v.as_ref() != except) { return Ok(true); }
+                }
+            }
             if let Some(kids) = field.get(b"Kids") {
                 let kids = self.resolve(kids).as_array().cloned()
                     .ok_or(Error::Malformed("bad AcroForm Kids"))?;
@@ -317,7 +394,7 @@ impl Editor {
         reserve_bytes: usize,
         sign: impl FnOnce(&[u8], &[u8]) -> Result<Vec<u8>, Error>,
     ) -> Result<Vec<u8>, Error> {
-        if self.signed_edit_restricted()? {
+        if self.edit_rights()? == EditRights::Locked {
             return Err(Error::BadValue("cannot add a signature to a signed PDF".into()));
         }
         const MARKER: &[u8] = b"/ByteRange [0 9999999991 9999999992 9999999993]";
@@ -382,7 +459,7 @@ impl Editor {
         if info.read_only || info.kind == FieldKind::Signature {
             return Err(Error::ReadOnly(name.into()));
         }
-        if self.signed_edit_restricted()? {
+        if self.edit_rights()? == EditRights::Locked {
             return Err(Error::BadValue("cannot fill fields in a signed PDF".into()));
         }
         let mut field = self.get_dict(node.id).ok_or(Error::Malformed("field vanished"))?;
@@ -797,4 +874,10 @@ fn align(q: i64, w: f64, tw: f64) -> f64 {
         2 => (w - 2.0 - tw).max(2.0),
         _ => 2.0,
     }
+}
+
+/// The certification signature dictionary `/Perms /DocMDP` points at, if it is a reference.
+fn docmdp_target(ed: &Editor, catalog: &Dict) -> Option<ObjId> {
+    let perms = ed.dict_of(catalog.get(b"Perms")?)?;
+    perms.get(b"DocMDP")?.as_ref()
 }
