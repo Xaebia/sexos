@@ -809,7 +809,7 @@ impl Client {
             self.cmd = None;
             if status != w::OK { say!(sb, "update status: {}", shown(w::message(status))); return true; }
             let about = self.offset == sex_pdx::facts::ABOUT;
-            let bytes = &region[data_at..data_at + (value as usize).min(w::DATA_MAX)];
+            let bytes = &region[data_at..data_at + (value as usize).min(w::SPINDLE_DATA_MAX)];
             let mut image = false;
             for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
                 // ABOUT repeats slot= and version=; only its image lines are new.
