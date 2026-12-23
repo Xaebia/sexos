@@ -233,6 +233,8 @@ struct Lower {
     io: Io,
     /// Output variables: address, registers' variable, words.
     outs: Vec<(u16, u32, u32)>,
+    /// What the next stage reads, by attribute address, when that is known.
+    next_reads: Option<Vec<u16>>,
     /// Members of an output block that are built-ins: (type, member) -> built-in.
     member_builtin: BTreeMap<(u32, u32), u32>,
     tys: BTreeMap<u32, Ty>,
@@ -1264,19 +1266,40 @@ pub fn compile(words: &[u32]) -> Result<Kernel, Error> {
 
 /// [`compile`] under explicit limits.
 pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
-    compile_module(words, opts, false)
+    compile_module(words, opts, None)
 }
 
-/// A vertex or fragment shader; see [`crate::graphics`].
+/// A vertex or fragment shader by itself; see [`crate::graphics`].
 pub fn compile_graphics(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
-    let k = compile_module(words, opts, true)?;
+    compile_stage(words, opts, Some(None))
+}
+
+/// The two shaders of a pipeline. The vertex shader leaves out what the fragment shader
+/// does not read, and everything that shader reads must be there.
+pub fn compile_pair(vertex: &[u32], fragment: &[u32], opts: &Options) -> Result<(Kernel, Kernel), Error> {
+    let f = compile_stage(fragment, opts, Some(None))?;
+    let reads: Vec<u16> = f.io.inputs.iter().map(|i| i.0).collect();
+    let v = compile_stage(vertex, opts, Some(Some(&reads)))?;
+    if (v.stage, f.stage) != (Stage::Vertex, Stage::Fragment) {
+        return Err(Error::Shape("a pipeline takes a vertex and a fragment shader"));
+    }
+    if reads.iter().any(|a| graphics::is_generic(*a) && !v.io.outputs.contains(a)) {
+        return Err(Error::Shape("the fragment shader reads what the vertex shader does not write"));
+    }
+    Ok((v, f))
+}
+
+fn compile_stage(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>) -> Result<Kernel, Error> {
+    let k = compile_module(words, opts, linked)?;
     if k.stage == Stage::Compute {
         return Err(Error::Shape("a compute shader where a graphics one belongs"));
     }
     Ok(k)
 }
 
-fn compile_module(words: &[u32], opts: &Options, graphics: bool) -> Result<Kernel, Error> {
+/// `linked` is set for graphics shaders; inside, the inputs of the next stage, if known.
+fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>) -> Result<Kernel, Error> {
+    let graphics = linked.is_some();
     // The count names two registers past the last one used (see `allocate`).
     let limit = opts.max_regs.clamp(16, 255) as usize - 2;
     let load_latency = opts.tuning.map_or(sched::LOAD_LATENCY, |t| t.load_latency as u32);
@@ -1287,6 +1310,7 @@ fn compile_module(words: &[u32], opts: &Options, graphics: bool) -> Result<Kerne
         stage: Stage::Compute,
         io: Io::default(),
         outs: Vec::new(),
+        next_reads: linked.flatten().map(<[u16]>::to_vec),
         member_builtin: BTreeMap::new(),
         tys: BTreeMap::new(),
         consts: BTreeMap::new(),
@@ -1867,6 +1891,14 @@ fn end_shader(l: &mut Lower, pred: Option<(Pred, bool)>) -> Result<(), Error> {
     for (at, var, words) in l.outs.clone() {
         // A block's members that the shader never touches are not outputs.
         if !written(l, var) {
+            continue;
+        }
+        // Nor is what the next stage never reads.
+        let words = match &l.next_reads {
+            Some(reads) if graphics::is_generic(at) => (0..words).rev().find(|k| reads.contains(&(at + 4 * *k as u16))).map_or(0, |k| k + 1),
+            _ => words,
+        };
+        if words == 0 {
             continue;
         }
         let regs = l.fvars[&var].clone();

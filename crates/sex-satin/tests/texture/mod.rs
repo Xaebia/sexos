@@ -193,10 +193,7 @@ impl Image {
         // Slabs of blocks, rows of blocks, blocks, slices of a block, GOBs of a slice.
         let (deep, tall) = (1u64 << zlog, 8u64 << ylog);
         let gobs = z / deep * deep * w * h + y / tall * tall * w * deep + x / 64 * 64 * tall * deep + (z % deep) * 64 * tall + (y % tall) / 8 * 512;
-        // TuringColor2D: sixteen-byte pieces, two across and four down, then the same
-        // below them, then the right half.
-        let piece = [[0u64, 0x10, 0x20, 0x30, 0x80, 0x90, 0xa0, 0xb0], [0x40, 0x50, 0x60, 0x70, 0xc0, 0xd0, 0xe0, 0xf0]];
-        start + gobs + x % 64 / 32 * 256 + piece[(x % 32 / 16) as usize][(y % 8) as usize] + x % 16
+        start + gobs + in_gob(x, y)
     }
 
     /// One texel's four channels as 32-bit shader values (0 outside the image).
@@ -388,6 +385,13 @@ fn mix(p: [u32; 4], q: [u32; 4], t: f32) -> [u32; 4] {
     })
 }
 
+/// Where a byte of a row is within its GOB. TuringColor2D: sixteen-byte pieces, two across
+/// and four down, then the same below them, then the right half.
+pub fn in_gob(x: u64, y: u64) -> u64 {
+    let piece = [[0u64, 0x10, 0x20, 0x30, 0x80, 0x90, 0xa0, 0xb0], [0x40, 0x50, 0x60, 0x70, 0xc0, 0xd0, 0xe0, 0xf0]];
+    x % 64 / 32 * 256 + piece[(x % 32 / 16) as usize][(y % 8) as usize] + x % 16
+}
+
 /// Coordinates a filter runs over.
 fn sides(dim: u32) -> usize {
     match dim & 3 {
@@ -397,9 +401,33 @@ fn sides(dim: u32) -> usize {
     }
 }
 
+/// Whether a TEX takes its level from the pixel's neighbours (alone, or with a bias).
+pub fn wants_neighbours(opc: u32, mode: u32) -> bool {
+    opc == 0xb60 && mode & 1 == 0
+}
+
+/// The place a TEX samples in its image or cube face, for its neighbours' level.
+pub fn place(dim: u32, first: u32, reg: &dyn Fn(u32) -> u32) -> [f32; 3] {
+    let coords = if dim & 3 == D1 { 1 } else if dim & 3 >= D3 { 3 } else { 2 };
+    let skip = (dim >= D1_ARRAY) as u32;
+    let u: [f32; 3] = core::array::from_fn(|k| if k < coords { f32::from_bits(reg(first + skip + k as u32)) } else { 0.0 });
+    if dim & 3 == CUBE {
+        let (_, s, t) = face(u);
+        return [s, t, 0.0];
+    }
+    u
+}
+
+/// The level at which neighbouring pixels are one texel apart.
+pub fn level_of(gpu: &Gpu, handle: u32, slopes: [[f32; 3]; 2]) -> f32 {
+    let n = Image::load(gpu, handle).size_at(0);
+    let long = |d: [f32; 3]| (0..3).map(|k| (d[k] * n[k] as f32).powi(2)).sum::<f32>().sqrt();
+    long(slopes[0]).max(long(slopes[1])).log2()
+}
+
 /// One TEX, TLD, TLD4 or TXD: `opc`, its instruction fields `f(low, bits)`, and the
-/// registers.
-pub fn unit(gpu: &Gpu, opc: u32, handle: u32, f: &dyn Fn(u32, u32) -> u32, reg: &dyn Fn(u32) -> u32) -> [u32; 4] {
+/// registers. `near` is the level the neighbours give, for a TEX that wants it.
+pub fn unit(gpu: &Gpu, opc: u32, handle: u32, near: f32, f: &dyn Fn(u32, u32) -> u32, reg: &dyn Fn(u32) -> u32) -> [u32; 4] {
     let m = Image::load(gpu, handle);
     let (dim, scalar, offsets) = (f(61, 3), f(60, 1) == 1, f(76, 1) == 1);
     assert_eq!(dim, m.dim, "the instruction's shape and the header's");
@@ -408,8 +436,10 @@ pub fn unit(gpu: &Gpu, opc: u32, handle: u32, f: &dyn Fn(u32, u32) -> u32, reg: 
     let array = dim >= D1_ARRAY;
     // LZ (1) or LL (3); TLD4 has its component there.
     let mode = f(87, 2);
-    assert!(gather || mode == if grad { 0 } else { mode & 1 | 2 & mode } && (grad || mode & 1 == 1), "level mode");
-    let level = !gather && !grad && mode == 3;
+    let implicit = wants_neighbours(opc, mode);
+    assert!(gather || implicit || if grad { mode == 0 } else { mode & 1 == 1 }, "level mode");
+    // LL's level, or LB's bias.
+    let level = !gather && !grad && mode & 2 == 2;
     assert_eq!(f(77, 1) == 1, fetch && (level || array), ".CL");
     let place = coords + array as usize;
     let extra = level as usize + offsets as usize;
@@ -469,7 +499,7 @@ pub fn unit(gpu: &Gpu, opc: u32, handle: u32, f: &dyn Fn(u32, u32) -> u32, reg: 
         let long = |d: usize| (0..coords).map(|k| (f32::from_bits(b[2 * k + d]) * n[k] as f32).powi(2)).sum::<f32>().sqrt();
         long(0).max(long(1)).log2()
     } else {
-        f32::from_bits(lod)
+        f32::from_bits(lod) + near
     };
     s.sample(gpu, &m, u, layer, lod)
 }

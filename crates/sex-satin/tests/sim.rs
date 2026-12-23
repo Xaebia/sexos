@@ -13,6 +13,7 @@ use sex_satin::qmd::{self, Qmd};
 use sex_satin::ring::{self, Channel, Ring, Timeline};
 use sex_satin::root::Root;
 mod differential;
+mod raster;
 mod texture;
 
 pub(crate) const VA: u64 = 0x1_0000_0000;
@@ -37,11 +38,12 @@ pub(crate) struct Gpu {
     /// whether the running launch had all three.
     invalidated: u32,
     textures_fresh: bool,
+    engine3d: raster::Engine,
 }
 
 impl Gpu {
     pub(crate) fn new() -> Gpu {
-        Gpu { mem: vec![0; SIZE], line_len: 0, dst: 0, inline_at: 0, inline_left: 0, sem: [0; 3], launches: 0, instrs: 0, same: (0, 0), header_pool: (0, 0), sampler_pool: (0, 0), invalidated: 0, textures_fresh: false }
+        Gpu { mem: vec![0; SIZE], line_len: 0, dst: 0, inline_at: 0, inline_left: 0, sem: [0; 3], launches: 0, instrs: 0, same: (0, 0), header_pool: (0, 0), sampler_pool: (0, 0), invalidated: 0, textures_fresh: false, engine3d: Default::default() }
     }
     fn at(&self, va: u64) -> usize {
         assert!(va >= VA && va < VA + SIZE as u64, "GPU fault at {va:#x}");
@@ -75,14 +77,15 @@ impl Gpu {
             let sec = h >> 29;
             let count = (h >> 16) & 0x1fff;
             let mut method = (h & 0xfff) << 2;
+            let subc = h >> 13 & 7;
             i += 1;
             if sec == 4 {
-                self.method(method, count);
+                self.on(subc, method, count);
                 continue;
             }
             for n in 0..count as usize {
                 let v = words[i + n];
-                self.method(method, v);
+                self.on(subc, method, v);
                 match sec {
                     1 => method += 4,
                     5 if n == 0 => method += 4,
@@ -90,6 +93,13 @@ impl Gpu {
                 }
             }
             i += count as usize;
+        }
+    }
+
+    fn on(&mut self, subc: u32, m: u32, v: u32) {
+        match subc {
+            sex_satin::draw::SUBC_3D => raster::method(self, m, v),
+            _ => self.method(m, v),
         }
     }
 
@@ -165,7 +175,7 @@ impl Gpu {
         for gz in 0..groups[2] {
             for gy in 0..groups[1] {
                 for gx in 0..groups[0] {
-                    let env = Env { local_bytes, prog, cb0, cb0_size, regs, ctaid: [gx, gy, gz], uses_bar };
+                    let env = Env { header: None, local_bytes, prog, cb0, cb0_size, regs, ctaid: [gx, gy, gz], uses_bar };
                     self.workgroup(&env, local, shared_bytes);
                 }
             }
@@ -189,13 +199,18 @@ impl Gpu {
                     let n = ths.len() as u32;
                     let mut p = [false; 8];
                     p[7] = true;
-                    ths.push(Th { r: [0; 256], p, pc: env.prog, tid: [tx, ty, tz], lane: n % 32, at: None, done: false, bars: 0, local: Vec::new() });
+                    ths.push(Th { r: [0; 256], p, pc: env.prog, tid: [tx, ty, tz], lane: n % 32, at: None, done: false, bars: 0, local: Vec::new(), pixel: Default::default() });
                 }
             }
         }
+        self.threads(env, &mut ths, &mut shared);
+    }
+
+    /// Runs threads to their end, meeting where they must.
+    fn threads(&mut self, env: &Env, ths: &mut Vec<Th>, shared: &mut [u8]) {
         loop {
             for t in ths.iter_mut().filter(|t| !t.done && t.at.is_none()) {
-                match self.step(t, env, &mut shared) {
+                match self.step(t, env, shared) {
                     Ev::Exit => t.done = true,
                     ev => t.at = Some(ev),
                 }
@@ -203,7 +218,7 @@ impl Gpu {
             if ths.iter().all(|t| t.done) {
                 return;
             }
-            let mut moved = false;
+            let mut moved = raster::neighbours(ths);
             // Shuffles, warp by warp.
             for w in 0..ths.len().div_ceil(32) {
                 let n = ths.len();
@@ -430,6 +445,38 @@ impl Gpu {
             let fl = f32::from_bits;
             match (base, opc) {
                 (_, 0x94d) => out!(Ev::Exit),
+                (_, 0x321) => {
+                    assert_eq!((f(24, 8), f(32, 8), f(74, 2), bit(79)), (255, 255, 0, false), "ALD.32 of this vertex");
+                    set(&mut r, d, env.header.as_ref().expect("a header").input(&th.pixel, f(40, 10) as u32));
+                }
+                (_, 0x322) => {
+                    assert_eq!((f(24, 8), f(64, 8)), (255, 255), "AST without an offset");
+                    let (at, first) = (f(40, 10) as u32, f(32, 8));
+                    for k in 0..f(74, 2) + 1 {
+                        env.header.as_ref().expect("a header").output(&mut th.pixel, at + 4 * k as u32, reg(&r, first + k));
+                    }
+                }
+                (_, 0x326) => {
+                    // IPA.PASS, or IPA.CONSTANT, at the pixel's middle; no offset.
+                    assert_eq!((f(32, 8), f(76, 2), f(79, 2), f(81, 3)), (255, 0, 0, 7), "IPA modifiers");
+                    let v = env.header.as_ref().expect("a header").spread(&th.pixel, 4 * f(64, 8) as u32, bit(78));
+                    set(&mut r, d, v);
+                }
+                (_, 0x95b) => {
+                    assert!(env.header.as_ref().is_some_and(|h| h.kills()), "KIL without its bit in the header");
+                    th.pixel.killed = true;
+                }
+                (_, 0x822) => {
+                    let (ops, lane) = (f(32, 8), th.lane & 3);
+                    assert!(env.header.is_some(), "FSWZADD outside a pixel shader");
+                    let (x, y) = (fl(a), fl(c));
+                    set(&mut r, d, match ops >> (2 * (3 - lane)) & 3 {
+                        0 => x + y,
+                        1 => x - y,
+                        2 => y - x,
+                        _ => x,
+                    }.to_bits());
+                }
                 (_, 0x237) => {
                     // IMMA.16832.S8.S8 (only the ptxas form: modifier bytes 0x5c, 0x40).
                     assert_eq!((f(72, 8), f(80, 8)), (0x5c, 0x40), "IMMA modifiers");
@@ -507,7 +554,18 @@ impl Gpu {
                         }
                         _ => {
                             assert_eq!((f(72, 4), f(81, 4)), (0xf, 0xf), "texture modifiers");
-                            texture::unit(self, opc as u32, handle, &field, &|n| reg(&r, n as _))
+                            let near = if texture::wants_neighbours(opc, field(87, 2)) {
+                                let Some(slopes) = th.pixel.slopes.take() else {
+                                    let place = texture::place(field(61, 3), an as u32, &|n| reg(&r, n as _));
+                                    // Again, once the neighbours are here too.
+                                    pc -= 16;
+                                    out!(Ev::Slopes { pc, place })
+                                };
+                                texture::level_of(self, handle, slopes)
+                            } else {
+                                0.0
+                            };
+                            texture::unit(self, opc as u32, handle, near, &field, &|n| reg(&r, n as _))
                         }
                     };
                     let d2 = f(64, 8);
@@ -1003,6 +1061,8 @@ fn atom_op(op: u32, signed: bool, old: u32, x: u32) -> u32 {
 }
 
 struct Env {
+    /// A graphics shader's header, in front of its code.
+    header: Option<raster::Header>,
     local_bytes: u32,
     prog: u64,
     cb0: u64,
@@ -1016,6 +1076,8 @@ struct Env {
 enum Ev {
     Exit,
     Bar,
+    /// At a TEX that takes its level from the neighbours: where, and what it samples.
+    Slopes { pc: u64, place: [f32; 3] },
     /// At a shuffle: its address, destination register, this lane's value, its lane
     /// operand, the mode (IDX UP DOWN BFLY) and the clamp.
     Shfl { pc: u64, d: u64, val: u32, lane: u32, mode: u32, clamp: u32 },
@@ -1028,6 +1090,7 @@ enum Ev {
 }
 
 struct Th {
+    pixel: raster::Pixel,
     r: [u32; 256],
     p: [bool; 8],
     pc: u64,

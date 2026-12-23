@@ -83,6 +83,11 @@ pub(crate) fn address(stage: Stage, output: bool, kind: Option<u32>, location: O
     }
 }
 
+/// Is `addr` one that `location` names?
+pub(crate) fn is_generic(addr: u16) -> bool {
+    (GENERIC..GENERIC + 16 * LOCATIONS as u16).contains(&addr)
+}
+
 /// The instruction that reads one word of a stage's input.
 pub(crate) fn read<R>(stage: Stage, d: R, addr: u16, spread: Spread) -> OpR<R> {
     match stage {

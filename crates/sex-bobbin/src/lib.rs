@@ -22,7 +22,7 @@ pub mod spirv;
 pub mod tensor;
 
 pub use gfx1151::RadeonKernel;
-pub use lower::{compile, compile_graphics, compile_with, ImageKind, ImagePair, ImageSlot, Kernel, Options, Tuning};
+pub use lower::{compile, compile_graphics, compile_pair, compile_with, ImageKind, ImagePair, ImageSlot, Kernel, Options, Tuning};
 pub use graphics::Stage;
 pub use rdna35::compile_gfx1151;
 

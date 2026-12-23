@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 //! Vertex and fragment shaders: what they read and write, and the header in front.
 
-use sex_bobbin::{compile_graphics, graphics::Spread, samples, sm86, Options, Stage};
+use sex_bobbin::{compile_graphics, compile_pair, graphics::Spread, samples, sm86, Options, Stage};
 
 /// `scripts/satin_oracle.py` compares these with nvdisasm.
 fn keep(name: &str, k: &sex_bobbin::Kernel) {
@@ -55,4 +55,13 @@ fn a_fragment_shader_takes_levels_and_slopes_from_its_neighbours() {
     let count = |f: &dyn Fn(&sm86::Op) -> bool| k.code.iter().filter(|i| f(&i.op)).count();
     assert_eq!(count(&|o| matches!(o, sm86::Op::Fswzadd { .. })), 6);
     assert_eq!(count(&|o| matches!(o, sm86::Op::Tex { op: sm86::TexOp::SampleBias, .. })), 1);
+}
+
+#[test]
+fn a_pipeline_keeps_only_what_its_fragment_shader_reads() {
+    let (v, f) = compile_pair(&samples::scene_vert(), &samples::scene_frag(), &Options::default()).unwrap();
+    assert!(v.io.outputs.contains(&0xa0) && f.io.discards);
+    // This one reads other places than the vertex shader writes.
+    assert!(compile_pair(&samples::scene_vert(), &samples::textured_frag(), &Options::default()).is_err());
+    assert!(compile_pair(&samples::scene_frag(), &samples::scene_vert(), &Options::default()).is_err());
 }

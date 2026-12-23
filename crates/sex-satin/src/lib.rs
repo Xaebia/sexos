@@ -16,12 +16,15 @@ extern crate alloc;
 pub mod device;
 
 pub mod dispatch;
+pub mod draw;
+pub mod draw_check;
 pub mod heap;
 pub mod image;
 pub mod image_check;
 pub mod push;
 pub mod qmd;
 pub mod radeon;
+pub mod render;
 pub mod request_check;
 pub mod requests;
 pub mod ring;

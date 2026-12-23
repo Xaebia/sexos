@@ -1142,6 +1142,8 @@ built! {
     scene_vert,
     /// Its fragment shader: smooth and flat inputs, discard, an early return.
     scene_frag,
+    /// A picture at an implicit level; the second instance darkens it.
+    poster_frag,
     /// Implicit levels, bias, derivatives, a depth of its own.
     textured_frag,
     /// findLSB/findMSB and run-time indices into local vectors.

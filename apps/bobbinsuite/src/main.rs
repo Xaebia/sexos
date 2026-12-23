@@ -753,6 +753,30 @@ pub extern "C" fn _start() -> ! {
         ok
     };
     if images_ok { passed += 1; }
+    // Triangles: a vertex and a pixel shader, depth, blending, textures, three passes.
+    let drawing_ok = {
+        let t0 = sex_pdx::get_ticks();
+        let r = local_area.and_then(|base| {
+            let mut q = V3Queue { base, va: LOCAL_AREA_VA, run: &run_while, point };
+            let r = sex_satin::device::Device::new(&mut q, LOCAL_AREA_VA, LOCAL_AREA_BYTES, setup)
+                .and_then(|mut dev| sex_satin::draw_check::run(&mut dev))
+                .map_err(|e| {
+                    sex_pdx::serial_record!("[bobbinsuite] case=satin_triangles error={:?}", e);
+                    "device"
+                });
+            point = q.point;
+            r
+        });
+        let (r, why) = match r {
+            Ok(r) => (r, "none"),
+            Err(why) => (Default::default(), why),
+        };
+        let ok = why == "none" && r.total() == 0;
+        sex_pdx::serial_record!("[bobbinsuite] case=satin_triangles result={} scene={} depth={} posters={} linear={} error={} ms={}",
+            if ok { "pass" } else { "fail" }, r.scene, r.depth, r.posters, r.linear, why, sex_pdx::get_ticks().saturating_sub(t0));
+        ok
+    };
+    if drawing_ok { passed += 1; }
     // Textures of every shape, with mip levels, in the same place.
     let textures_ok = {
         let t0 = sex_pdx::get_ticks();
@@ -838,7 +862,7 @@ pub extern "C" fn _start() -> ! {
         }
     };
     if shared_ok { passed += 1; }
-    let total = cases.len() + 5 - skipped;
+    let total = cases.len() + 6 - skipped;
     sex_pdx::serial_record!("[bobbinsuite] complete passed={}/{} skipped={} ms={}", passed, total, skipped, sex_pdx::get_ticks().saturating_sub(started));
     sex_pdx::task_finish(if passed == total { 0 } else { 3 });
 }

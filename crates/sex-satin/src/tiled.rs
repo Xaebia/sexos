@@ -180,6 +180,17 @@ impl Shape {
 }
 
 impl Level {
+    /// Bytes from one row of texels to the next, padding included, as the engine that
+    /// draws counts them.
+    pub fn row_bytes(&self) -> u32 {
+        self.across * GOB_WIDTH
+    }
+
+    /// The logarithm of the GOBs down a block.
+    pub fn block_gobs(&self) -> u32 {
+        self.y_log2
+    }
+
     /// Bytes from the level's start to byte `x` of row `y` of slice `z`. Sixteen bytes
     /// from a multiple of 16 on are together in memory.
     pub fn at(&self, x: u32, y: u32, z: u32) -> u64 {
