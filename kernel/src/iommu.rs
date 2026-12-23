@@ -109,6 +109,31 @@ struct State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+/// TEST-ONLY: cycles to write 8192 table entries (32 MiB) and make them visible, as
+/// before (a flush and a fence per entry), with one fence per line, and as now.
+fn sync_cost(frames: &mut KernelFrames) {
+    let Some(table) = frames.alloc() else { return };
+    let tsc = || unsafe { core::arch::x86_64::_rdtsc() };
+    let at = |f: &KernelFrames, i: usize| (f.hhdm + table + i as u64 * 8) as *const u8;
+    for round in 0..3 {
+        let mut cycles = [0u64; 3];
+        for (way, spent) in cycles.iter_mut().enumerate() {
+            let t = tsc();
+            for _ in 0..16 {
+                for i in 0..512 {
+                    frames.write(table, i, 0);
+                    if way == 0 || way == 1 && i % 8 == 7 {
+                        unsafe { core::arch::x86_64::_mm_clflush(at(frames, i)); core::arch::x86_64::_mm_mfence(); }
+                    }
+                }
+                if way == 2 { let was = core::mem::replace(&mut frames.coherent, false); frames.sync(table, 0, 511); frames.coherent = was; }
+            }
+            *spent = tsc() - t;
+        }
+        serial_println!("[iommu.test.sync] TEST-ONLY round={} entries=8192 cycles_per_entry_flush={} per_line_fence={} per_table_fence={}", round, cycles[0], cycles[1], cycles[2]);
+    }
+}
+
 /// Table frames come from one BOOT reservation, sized for the domains found.
 struct KernelFrames { hhdm: u64, coherent: bool, base: u64, next: u64, count: u64 }
 
@@ -588,7 +613,7 @@ pub fn init_boot() {
         let targets = if r.first == r.last { 1 } else { present.iter().filter(|b| covers(r, **b)).count() as u64 };
         need += targets * (2 + range_tables(r.start, r.end.saturating_sub(r.start)));
     }
-    let count = need.next_power_of_two();
+    let count = (need + 1).next_power_of_two(); // TEST-ONLY + 1
     let base = crate::boot_memory::backing(count * PAGE);
     let mut frames = KernelFrames { hhdm, coherent, base, next: 0, count };
     if vendor == Vendor::Amd {
@@ -611,6 +636,7 @@ pub fn init_boot() {
             if let Hw::Vtd { root, .. } = &mut u.hw { *root = table; }
         }
     }
+    sync_cost(&mut frames); // TEST-ONLY
     // The spare page ended runs' loans point at: table frames exist only at BOOT.
     let sink = frames.alloc().expect("IOMMU_SINK");
     unsafe { core::ptr::write_bytes((hhdm + sink) as *mut u8, 0, PAGE as usize); }
@@ -970,7 +996,8 @@ pub fn end_client(pd: u32) {
             if s.domains[i].loans[n].client != pd || pd == 0 { continue; }
             let (address, pages, sink) = (s.domains[i].loans[n].address, s.domains[i].loans[n].pages, s.sink);
             let dom = &mut s.domains[i];
-            dom.table.redirect(&mut s.frames, address, pages * PAGE, sink, WRITE);
+            let moved_pages = dom.table.redirect(&mut s.frames, address, pages * PAGE, sink, WRITE);
+            serial_println!("[iommu.test.sink] TEST-ONLY client={} pd={} pages={} moved={}", pd, dom.pd, pages, moved_pages); // TEST-ONLY
             (dom.loans[n].client, dom.loans[n].frames) = (0, Vec::new());
             moved = true;
         }
