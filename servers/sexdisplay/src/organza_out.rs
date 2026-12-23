@@ -47,7 +47,7 @@ static mut FRAME: Frame = Frame { fb: core::ptr::null_mut(), w: 0, h: 0, runs: D
 
 /// Counters for `[display.organza]`: frames done by the GPU and by the CPU,
 /// runs recorded, runs refused (copied at once), runs handed back to decor.
-static mut STATS: [u64; 8] = [0; 8];
+static mut STATS: [u64; 9] = [0; 9];
 const S_GPU: usize = 0;
 const S_CPU: usize = 1;
 const S_RUNS: usize = 2;
@@ -58,6 +58,8 @@ const S_TAKEN: usize = 4;
 const S_NOSPAN: usize = 5;
 const S_MANY: usize = 6;
 const S_EMPTY: usize = 7;
+/// Full-screen frames drawn by one GPU copy.
+const S_FULL: usize = 8;
 static mut LOGGED_TICK: u64 = 0;
 /// How often the summary line is written while Display draws.
 const LOG_EVERY_MS: u64 = 60_000;
@@ -155,7 +157,7 @@ pub fn finish(span: Option<u8>) {
     if !f.runs.is_empty() {
         let mut pieces = [Piece::EMPTY; organza::wire::MAX_ITEMS];
         let gpu = match (span, f.runs.pieces(&mut pieces)) {
-            (Some(span), Some(n)) => link::submit(span, f.w, f.h, &f.sources[..f.nsrc], &pieces[..n]),
+            (Some(span), Some(n)) => link::submit(span, f.w, f.h, &f.sources[..f.nsrc], &pieces[..n], None),
             (None, _) => { stat(S_NOSPAN, 1); false }
             (_, None) => { stat(S_MANY, 1); false }
         };
@@ -184,8 +186,29 @@ pub fn finish(span: Option<u8>) {
 pub fn log() {
     if !ON { return; }
     let s = unsafe { *core::ptr::addr_of!(STATS) };
-    sex_pdx::serial_record!("[display.organza] gpu={} cpu={} runs={} refused={} taken={} empty={} nospan={} many={} link={} enabled={}",
-        s[S_GPU], s[S_CPU], s[S_RUNS], s[S_REFUSED], s[S_TAKEN], s[S_EMPTY], s[S_NOSPAN], s[S_MANY], link::ready() as u8, link::enabled() as u8);
+    sex_pdx::serial_record!("[display.organza] gpu={} full={} cpu={} runs={} refused={} taken={} empty={} nospan={} many={} link={} enabled={}",
+        s[S_GPU], s[S_FULL], s[S_CPU], s[S_RUNS], s[S_REFUSED], s[S_TAKEN], s[S_EMPTY], s[S_NOSPAN], s[S_MANY], link::ready() as u8, link::enabled() as u8);
+}
+
+/// A full-screen program: one GPU copy of its page (or its own Vulkan
+/// image) onto the whole frame, stretched when the sizes differ, in place of
+/// Display's CPU copy of every pixel. Only once windowed frames proved the
+/// link. False: nothing drawn, the caller paints on the CPU.
+pub fn fullscreen(fb: *mut u32, w: usize, h: usize, span: Option<u8>, owner_pd: u32) -> bool {
+    if !ON || fb.is_null() || !link::enabled() || !link::ready() || unsafe { CHECKED } < CHECK_FRAMES { return false; }
+    let Some(span) = span else { return false };
+    let Some(k) = sex_pdx::pixel_region::index_of(owner_pd) else { return false };
+    let base = crate::pixel_page_base(k);
+    let (pw, ph) = unsafe { (*core::ptr::addr_of!(crate::PIXEL_SIZE))[k] };
+    let page = unsafe { (*core::ptr::addr_of!(crate::PIXEL_PAGE))[k] } as u8;
+    if base == 0 || pw == 0 || ph == 0 || pw > u16::MAX as usize || (pw * 4) % 64 != 0 { return false; }
+    if w == 0 || h == 0 || w > u16::MAX as usize || h > u16::MAX as usize { return false; }
+    let image = shown_image(owner_pd, pw, ph);
+    let sources = [Source { k: k as u16, page, base, width: pw, height: ph, image }];
+    let pieces = [Piece { source: 0, dst: organza::Rect::new(0, 0, w as i32, h as i32), sx: 0, sy: 0 }];
+    let gpu = link::submit(span, w, h, &sources, &pieces, Some((w as u16, h as u16)));
+    stat(if gpu { S_FULL } else { S_CPU }, 1);
+    gpu
 }
 
 /// GPU frames compared word by word with the CPU copy before the link is trusted.
@@ -254,7 +277,9 @@ mod link {
 
     /// Hands one frame's copies to PD53 and waits until the GPU has done
     /// them. False leaves them to the CPU.
-    pub fn submit(span: u8, w: usize, h: usize, sources: &[super::Source], pieces: &[Piece]) -> bool {
+    /// `shown`: every piece is in an image stretched to this size (the full
+    /// screen); None: pieces are in window-page pixels.
+    pub fn submit(span: u8, w: usize, h: usize, sources: &[super::Source], pieces: &[Piece], shown: Option<(u16, u16)>) -> bool {
         if span > 1 || !enabled() || !ready() { return false; }
         let mut wire = [WireSource { kind: SourceKind::AppPage, row: 0, page: 0, opaque: true, width: 0, height: 0, pitch: 0, va: 0, program: 0, offset: 0 };
             organza::wire::MAX_SOURCES];
@@ -275,9 +300,12 @@ mod link {
             // Pieces are in window-page pixels; an image of another size is
             // stretched to the page (sw/sh), else drawn 1:1.
             let s = &sources[p.source as usize];
-            let (sw, sh) = match s.image {
-                Some(i) if i.width as usize != s.width || i.height as usize != s.height => (s.width as u16, s.height as u16),
-                _ => (0, 0),
+            let (iw, ih) = s.image.map_or((s.width, s.height), |i| (i.width as usize, i.height as usize));
+            let (sw, sh) = match shown {
+                Some((sw, sh)) if (sw as usize, sh as usize) != (iw, ih) => (sw, sh),
+                Some(_) => (0, 0),
+                None if (iw, ih) != (s.width, s.height) => (s.width as u16, s.height as u16),
+                None => (0, 0),
             };
             *o = WireItem { source: p.source + 1, op: Op::Copy, alpha: 255, dst: p.dst, sx: p.sx, sy: p.sy, color: 0, sw, sh };
         }
