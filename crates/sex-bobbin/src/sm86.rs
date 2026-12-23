@@ -1719,16 +1719,17 @@ fn float_text(f: f32) -> String {
     if f == (f as i32) as f32 && f.abs() < 1e7 {
         return alloc::format!("{}", f as i32);
     }
-    // nvdisasm 13: 20 decimals (`%.20f`, or `%.20e` for very large or small values),
-    // trailing zeros dropped: 0.15915493667125701904, 5.19229685853482762853e+33.
+    // nvdisasm 13: 20 significant digits (`%.20g`; `%.20e` for very large or small
+    // values), trailing zeros dropped: 0.012000000104308128357, 1.4426950216293334961,
+    // 5.19229685853482762853e+33.
     let x = f as f64;
     let trim = |t: String| -> String {
         if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.').into() } else { t }
     };
     if x.abs() >= 1e-4 && x.abs() < 1e16 {
-        // At or above 1 it keeps 20 significant digits: 1.4426950216293334961.
         let whole = if x.abs() >= 1.0 { alloc::format!("{}", x.abs() as u64).len() } else { 0 };
-        let places = 20usize.saturating_sub(whole);
+        let zeros = [0.1, 0.01, 0.001].iter().filter(|p| x.abs() < **p).count();
+        let places = (20 + zeros).saturating_sub(whole);
         return trim(alloc::format!("{x:.places$}"));
     }
     let e = alloc::format!("{x:.20e}");
