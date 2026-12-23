@@ -45,6 +45,22 @@ A block that fails is read again raw, then through Files' own checked path. If t
 too, the load names the block. The CPU handles 8 bytes of checksum and 4 of verdict for
 every 4096 bytes of file.
 
+### On the x17 (v621, 2026-12-23, 512 MiB of a 929 MiB file, all ways correct)
+
+| Way | Time | Of it reading | Waiting for the GPU |
+|---|---|---|---|
+| today: heap, CPU checksums, CPU copy, GPU copy | 702 and 807 ms | 605 and 712 ms | 51 to 55 ms |
+| 2 slots of 32 MiB | 413 ms | 408 ms | 4 ms |
+| 3 slots of 32 MiB | 414 ms | 410 ms | 3 ms |
+| 1 slot of 32 MiB | 467 ms | 407 ms | 58 ms |
+| 2 slots of 16 MiB | 431 ms | 428 ms | 2 ms |
+| 3 slots of 8 MiB | 470 ms | 466 ms | 2 ms |
+
+Lending a slot to the drive and the GPU at once works, and a flipped bit was found and
+read again. Copy and check cost about 4 ms, so a load is now as slow as its reads: 1240
+MiB/s, and over the whole run the drive itself was 87% of a read. The next gain is in how we drive the disk
+(ideas 6 and 7), not in the GPU or in route B.
+
 ## Route B: straight into video memory (agreed, not built)
 
     drive --DMA--> BAR1 --> video memory --GPU checksum--> verdict
@@ -83,5 +99,5 @@ memory far more, so route B saves memory traffic and a hop, not much time.
 | 12 | One pointer for CPU and GPU: BAR1 mapped into the program at the address the GPU uses | after per-program queues | both read what the other wrote, with no copy |
 | 13 | Load only what is used: map a model, fetch layers when first touched | 10, with Zebra's layer order | first token before the whole file is in |
 
-Order: 1 to 3, then 4 and 5 (they help every big read, not only the GPU's), then 8, then
-12. 11 is the furthest out.
+Order: 1 to 3 (1 and 2 proven), then 6 and 7, then 4 and 5 (all four help every big read,
+not only the GPU's), then 8, then 12. 11 is the furthest out.

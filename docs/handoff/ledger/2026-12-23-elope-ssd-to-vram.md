@@ -21,4 +21,5 @@ Tested: the real shaders on Satin's simulated GA104 with a queue that runs work 
 it may (flipped bits at both ends of a block, short reads, partial last block, a block that
 is bad on the disk); SexDrive's queue against made-up completions.
 
-Not proven: speed and the double loan of a slot on the x17 (`scripts/x17/checks/pr-elope.toml`).
+x17: `elopetest` 8 of 8 on v621, 512 MiB in 413 ms against 702 and 807 ms. v625 ran with
+the SexDrive change in its image. Not seen on hardware: a direct read that fails.

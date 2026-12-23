@@ -329,7 +329,7 @@ mod driver_read {
         NVME_IRQ.store(false,Ordering::SeqCst);crate::device::PENDING.store(0,Ordering::SeqCst);
         let mut r=Rig{sq:vec![0;64*16],cq:vec![0;64*4],db:Box::new([0;2]),
             bounce:(0..bounces).map(|i|vec![0x1111_1111_1111_1111u64*(i as u64+1);((BLOCK_CMD_RUN+PAGE_SIZE)/8)as usize]).collect(),
-            prp:vec![0;ioq::MAX_IN_FLIGHT*32]};
+            prp:vec![0;ioq::MAX_IN_FLIGHT*(PRP_SLOT_BYTES/8)as usize]};
         NVME_CMD_RUN.store(run,Ordering::SeqCst);NVME_LOAN_CMD_RUN.store(run,Ordering::SeqCst);NVME_IO_DEPTH.store(64,Ordering::SeqCst);
         unsafe{
             LENS=Lens::Whole;CLOCK_MODE=0;DELAY=0;WAITS=0;NOW=10;BATCH_WAIT=true;BLOCK_LOAN=0;
@@ -340,8 +340,8 @@ mod driver_read {
             let mut it=leases.into_iter();
             READ_LEASE=it.next().unwrap();WRITE_LEASE=it.next().unwrap();SPARE_BOUNCE=[it.next().unwrap(),it.next().unwrap()];
             for slot in 0..ioq::MAX_IN_FLIGHT{
-                PRP_LEASES[slot]=prp.then(||DmaLease::new(dma_pool::DmaBuffer{virtual_address:r.prp.as_mut_ptr()as u64+slot as u64*256,
-                    physical_address:PRP_PHYS+slot as u64*256,length:256}));
+                PRP_LEASES[slot]=prp.then(||DmaLease::new(dma_pool::DmaBuffer{virtual_address:r.prp.as_mut_ptr()as u64+slot as u64*PRP_SLOT_BYTES,
+                    physical_address:PRP_PHYS+slot as u64*PRP_SLOT_BYTES,length:PRP_SLOT_BYTES}));
             }
             NVME_IO_STATE=NvmeState{sectors:0,ready:true,map_va:r.db.as_mut_ptr()as u64,io_sq_va:r.sq.as_mut_ptr()as u64,
                 io_cq_va:r.cq.as_ptr()as u64,sq1tdbl:0,cq1hdbl:4,sq_tail:0,cq_head:0,cq_phase:1,next_cid:42};
@@ -450,10 +450,40 @@ mod driver_read {
         let mut dest=vec![0xa5u8;128*1024];
         assert_eq!(nvme_read_into_mapped_va(0,128*1024,dest.as_mut_ptr()as u64,loan),0);
         for e in 0..8usize{
-            assert_eq!((prp1(&r,e),prp2(&r,e)),(loan+e as u64*run,PRP_PHYS+e as u64*256));
-            for k in 0..3{assert_eq!(r.prp[e*32+k],loan+e as u64*run+(k as u64+1)*4096);}
+            assert_eq!((prp1(&r,e),prp2(&r,e)),(loan+e as u64*run,PRP_PHYS+e as u64*PRP_SLOT_BYTES));
+            for k in 0..3{assert_eq!(r.prp[e*(PRP_SLOT_BYTES/8)as usize+k],loan+e as u64*run+(k as u64+1)*4096);}
         }
         assert_eq!(*r.db,[8,8]);
+        unrig();
+    }
+    // Lent memory takes commands of 1 MiB where a bounce stops at BLOCK_CMD_RUN: a whole
+    // 32 MiB direct read is one doorbell. The drive's own limit still wins.
+    #[test]fn a_direct_read_uses_the_largest_command_its_list_slot_can_describe(){
+        let _lock=LOCK.lock().unwrap();
+        let loan=0x4000_0000u64;
+        for(drive,run)in[(2u64<<20,1u64<<20),(512<<10,512<<10)]{
+            let mut r=rig(BLOCK_CMD_RUN,2,true);
+            NVME_LOAN_CMD_RUN.store(drive,Ordering::SeqCst);
+            unsafe{BLOCK_LOAN=loan;}
+            let size=32*run;
+            let order:Vec<(u16,u32)>=(42..74u16).map(|c|(c,0)).collect();post(&mut r,&order);
+            assert_eq!(nvme_batch(false,0,size,0x7000_0000,loan),0);
+            assert_eq!(*r.db,[32,32]);
+            let entries=(PRP_SLOT_BYTES/8)as usize;let pages=(run/PAGE_SIZE)as usize;
+            for e in 0..32usize{
+                let at=loan+e as u64*run;
+                assert_eq!((prp1(&r,e),prp2(&r,e),sqe(&r,e,10),sqe(&r,e,12)),(at,PRP_PHYS+e as u64*PRP_SLOT_BYTES,e as u64*run/512,run/512-1));
+                for k in 1..pages{assert_eq!(r.prp[e*entries+k-1],at+k as u64*PAGE_SIZE);}
+            }
+            unrig();
+        }
+        // Without lent memory the same request still goes in bounce-sized commands.
+        let mut r=rig(BLOCK_CMD_RUN,2,true);
+        NVME_LOAN_CMD_RUN.store(2<<20,Ordering::SeqCst);
+        post(&mut r,&[(42,0)]);
+        let mut dest=vec![0u8;BLOCK_CMD_RUN as usize];
+        assert_eq!(nvme_batch(false,0,BLOCK_CMD_RUN,dest.as_mut_ptr()as u64,0),0);
+        assert_eq!(prp1(&r,0),bounce_phys(0));
         unrig();
     }
     #[test]fn batch_error_on_one_command_reaps_the_rest_frees_every_buffer_and_stops_the_queue(){
