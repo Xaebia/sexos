@@ -17,7 +17,7 @@
 # mid-frame forced reset + epoch invalidation, and accelerated 8 h (28,800 s)
 # virtual-clock soaks in `servers/sexdisplay/src/rtx_switch.rs` and
 # `servers/sexgpu-nv/src/hang_watchdog.rs`.
-name = "pr-mw6-p1"
+name = "pr-1726"
 about = "RTX daily use: sexacpi GPU state, RM ready, live switch controller telemetry, non-blocking hang watchdog ready, power telemetry, screenshot, no crashes"
 proof = "P1"
 
