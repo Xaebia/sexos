@@ -115,6 +115,8 @@ pub const ABI_INPUTS: &[&str] = &[
     "kernel/src/vmx.rs",
     "kernel/src/svm.rs",
     "crates/sex-pdx/src/vm.rs",
+    "crates/sex-pdx/src/world_snapshot.rs",
+    "kernel/src/world_snapshot.rs",
 ];
 
 fn validate_contract(root: &Path) -> Result<(), String> {

@@ -1,0 +1,99 @@
+# PR 1586: megawave 6 P2. Every proven row of docs/x17/R1_DEVICES.md, asked again on each image,
+# and the microSD reader polled for its card (sexusb media.rs).
+name = "pr-1586"
+about = "x17 R1 parts list re-proved; microSD reader found and polled for its card"
+proof = "P3"
+
+# the microSD reader (0bda:0328) is found; with a card in, its size and removable=1
+[[step]]
+send = "hw sexusb.storage"
+wait = 6
+expect = ['name="Generic- SD/MMC CRW"']
+forbid = ['(?i)panic', 'storage\.poll\.fail']
+
+# webcam formats
+[[step]]
+send = "hw sexusb.uvc.format"
+wait = 6
+expect = ['format=(mjpeg|yuy2) frames=\d+ max=1280x720']
+forbid = ['(?i)panic', 'storage\.poll\.fail']
+
+# audio DSP firmware runs (built-in mics)
+[[step]]
+send = "hw bell.dsp"
+wait = 6
+expect = ['ready inputs=\d+ outputs=\d+']
+forbid = ['(?i)panic', 'storage\.poll\.fail']
+
+# speakers and jack
+[[step]]
+send = "hw bell.sound.ready"
+wait = 6
+expect = ['card=hda .*rate=48000']
+forbid = ['(?i)panic', 'storage\.poll\.fail']
+
+# iGPU HDMI/DP audio pin
+[[step]]
+send = "hw bell.hda.display"
+wait = 6
+expect = ['kind=DisplayPort']
+forbid = ['(?i)panic', 'storage\.poll\.fail']
+
+# Wi-Fi 6E
+[[step]]
+send = "hw wifi.ready"
+wait = 6
+expect = ['channels=\d+']
+forbid = ['(?i)panic', 'storage\.poll\.fail']
+
+# Bluetooth controller
+[[step]]
+send = "hw cufflinks.firmware"
+wait = 6
+expect = ['state=operational']
+forbid = ['(?i)panic', 'storage\.poll\.fail']
+
+# 2.5 GbE NIC
+[[step]]
+send = "hw sexnet.nic.prepare"
+wait = 6
+expect = ['to=Quiescent']
+forbid = ['(?i)panic', 'storage\.poll\.fail']
+
+# AWCC fans and profiles
+[[step]]
+send = "hw sexacpi.awcc"
+wait = 6
+expect = ['fans=4']
+forbid = ['(?i)panic', 'storage\.poll\.fail']
+
+# battery, AC, lid
+[[step]]
+send = "hw sexacpi.ready"
+wait = 6
+expect = ['batteries=1 ac=1 lids=1']
+forbid = ['(?i)panic', 'storage\.poll\.fail']
+
+# Thunderbolt 4 NHI
+[[step]]
+send = "hw sexusb.thunderbolt"
+wait = 6
+expect = ['nhi=1']
+forbid = ['(?i)panic', 'storage\.poll\.fail']
+
+# both xHCI controllers
+[[step]]
+send = "hw sexusb.controllers"
+wait = 6
+expect = ['held=2 running=2']
+forbid = ['(?i)panic', 'storage\.poll\.fail']
+
+# The reader answers its polls (a line only when a card went in or out; none is a pass).
+[[step]]
+send = "hw sexusb.storage.poll.fail"
+wait = 6
+forbid = ['poll\.fail\] slot']
+
+# Optional, needs a hand (P4): pull the card, then put it back. Expect in the session log
+#   [sexusb.storage.gone] ... why=card_out   then   [sexusb.storage.media] ... medium=Ready mounted=1
+# and Loom showing the card again.

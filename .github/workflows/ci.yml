@@ -39,8 +39,9 @@ jobs:
   changes:
     name: What this change needs
     runs-on: ubuntu-26.04
-    # A merge-queue run may wait here for the deeper entry (the queue's timeout is 150).
-    timeout-minutes: ${{ github.event_name == 'merge_group' && 145 || 5 }}
+    # A merge-queue run may wait here for the deeper entry. 300: deep groups took over
+    # 2 h on 2026-12-18 and the 145 min waiters of 1540 and 1537 were cancelled.
+    timeout-minutes: ${{ github.event_name == 'merge_group' && 300 || 5 }}
     permissions:
       contents: read
       actions: write
@@ -114,7 +115,7 @@ jobs:
     runs-on: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","sexos-mac"]') || 'ubuntu-26.04' }}
     # 23-35 min warm; a cold cargo cache (after a red master) or a slow apt mirror
     # needs more. Rosetta on the Mac is slower.
-    timeout-minutes: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 120 || 60 }}
+    timeout-minutes: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 120 || 90 }}
     steps:
     - uses: actions/checkout@v4
     - uses: ./.github/actions/setup
@@ -246,8 +247,8 @@ jobs:
       run: cargo test --locked -p weft --features color-emoji && cargo test --locked -p abacus --no-default-features && cargo build --locked -p sexport --no-default-features && cargo test --locked -p valentine --no-default-features
     - name: Signed package format and store catalog
       run: cargo test --locked -p sex-pkg
-    - name: Spreadeagle workbook engine and office painting (host)
-      run: cargo test --locked -p spreadeagle -p assuit -p gestalt -p sex-office
+    - name: Spreadeagle workbook engine, office painting and the 20-document round trip (host)
+      run: cargo test --locked -p spreadeagle -p assuit -p gestalt -p sex-office -p docroundtrip && bash scripts/docroundtrip.sh "$RUNNER_TEMP/docroundtrip"
     - name: Disk layouts (GPT, FAT, install beside other systems)
       run: cargo test --locked -p sex-disk --lib
     - name: Keyboard layouts, dead keys and Compose
@@ -474,8 +475,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.scope != 'docs' && needs.changes.outputs.scope != 'mirror'
     runs-on: ubuntu-26.04
-    # 90: an uncached Splicy Studio build alone takes ~18 min.
-    timeout-minutes: 90
+    # 120: a build after a big change (or from an older cache) took 88 min on 12-18
+    # (Splicy Studio 34 min, sexgpu_nv 14 min). The build step stops at 105 so the
+    # master target cache is still saved when it runs out of time.
+    timeout-minutes: 120
     outputs:
       # The jobs that test this image run only when every gate runs.
       full: ${{ needs.changes.outputs.scope == 'full' }}
@@ -490,7 +493,10 @@ jobs:
       with:
         save-cache: "true"
     - name: Build and boot via single entrypoint (mandatory)
+      timeout-minutes: 105
       run: GATE_DIR="$RUNNER_TEMP/sexos-runtime" bash scripts/master_runtime_gate.sh --probe 60 --keep-log
+    - name: Scan built Ring-3 ELF64 binaries for forbidden WRPKRU opcodes
+      run: python3 scripts/check_wrpkru_safety.py --allowlist sexos-kernel -q iso_root
     - name: Pack the image for the gate jobs
       run: |
         mkdir -p "$RUNNER_TEMP/sexos-image"
@@ -503,7 +509,9 @@ jobs:
         compression-level: 0
         retention-days: 2
     - name: Save the cargo target cache for the next runs
-      if: github.ref == 'refs/heads/master'
+      # Also after a failed or timed-out build: what did compile is kept, so the next
+      # master run continues from it instead of starting cold again.
+      if: ${{ always() && github.ref == 'refs/heads/master' }}
       uses: ./.github/actions/save-target
     - name: Preserve the entrypoint gate's evidence
       if: ${{ !cancelled() }}
@@ -765,7 +773,7 @@ jobs:
 
   editions:
     # docs/EDITIONS.md: every edition is cut from the image job's build, same kernel.
-    name: Editions (Ultralight boots at 2 GiB, Server at 1 GiB, every edition within budget)
+    name: Editions (Ultralight boots at 2 GiB, Server at 1 GiB, NVK Lean is 75 PDs, every edition within budget)
     runs-on: ubuntu-26.04
     needs: image
     if: needs.image.outputs.full == 'true'
@@ -782,6 +790,10 @@ jobs:
       run: python3 scripts/ram_sizes_gate.py --iso "$RUNNER_TEMP/editions/ultralight/sexos-ultralight.iso" --sizes 2G --panels '' --memory --out "$RUNNER_TEMP/editions/ram"
     - name: The launcher shows only the programs a machine has
       run: python3 scripts/edition_launcher_gate.py --iso "$RUNNER_TEMP/editions/ultralight/sexos-ultralight.iso" --programs "$RUNNER_TEMP/editions/ultralight/iso_root/programs" --out "$RUNNER_TEMP/editions/launcher"
+    - name: Compose the NVK Lean image
+      run: python3 scripts/compose_edition.py lean --out "$RUNNER_TEMP/editions/lean" --iso
+    - name: NVK Lean is the 75-PD desktop and keeps its NVIDIA entry
+      run: python3 scripts/edition_lean_gate.py --root "$RUNNER_TEMP/editions/lean/iso_root"
     - name: Compose the Server image
       run: python3 scripts/compose_edition.py server --out "$RUNNER_TEMP/editions/server" --iso
     - name: Server boots to its console with 1 GiB of RAM
@@ -793,6 +805,7 @@ jobs:
         path: |
           ${{ runner.temp }}/editions/ultralight/sexos-ultralight.iso
           ${{ runner.temp }}/editions/ram
+          ${{ runner.temp }}/editions/lean/sexos-lean.iso
           ${{ runner.temp }}/editions/server/sexos-server.iso
           ${{ runner.temp }}/editions/ram-server
         if-no-files-found: ignore
@@ -1269,7 +1282,8 @@ jobs:
     runs-on: ubuntu-26.04
     # A Cargo.lock change (crates added or removed) misses the exact build cache and
     # rebuilds cold, which takes ~45 minutes here; 40 left such PRs no way to pass.
-    timeout-minutes: 80
+    # 120: on 2026-12-18 (runners full, cache 1 h old) views and app-resource hit 80.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -1326,7 +1340,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.scope == 'full'
     runs-on: ubuntu-26.04
-    timeout-minutes: 80
+    timeout-minutes: 120
     outputs:
       image: ${{ steps.packed.outputs.image }}
     steps:
@@ -1450,6 +1464,10 @@ jobs:
       run: |
         truncate -s 1G "$RUNNER_TEMP/blank-git.img"
         python3 scripts/git_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-git.img" --out "$RUNNER_TEMP/sexos-runtime/git"
+    - name: coreutils (uutils) runs cp, head, tail, sort and wc typed in Spindle
+      run: |
+        truncate -s 1G "$RUNNER_TEMP/blank-coreutils.img"
+        python3 scripts/coreutils_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-coreutils.img" --out "$RUNNER_TEMP/sexos-runtime/coreutils"
     - name: Python 3.13 interpreter (CPython)
       run: python3 scripts/python_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/python"
     - name: Store program and the +pkg run grant
