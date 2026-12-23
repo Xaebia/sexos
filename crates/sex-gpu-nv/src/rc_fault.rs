@@ -25,7 +25,7 @@
 //! the other lanes really keep completing, and whether a quarantined lane can
 //! be freed and rebuilt, is an x17 hardware experiment, not a unit test.
 
-use crate::program_slot::{ProgramSlot, COUNT};
+use crate::program_slot::ProgramSlot;
 use crate::rm::FaultNotice;
 
 /// `ROBUST_CHANNEL_GR_EXCEPTION` (535.113.01 `nverror.h`), Xid 13.

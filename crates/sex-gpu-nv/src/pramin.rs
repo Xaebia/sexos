@@ -105,6 +105,16 @@ pub unsafe fn zero_range(
     result
 }
 
+/// Read one aligned 32-bit word of owned local VRAM.
+///
+/// # Safety
+/// Exclusive PRAMIN selector.
+pub unsafe fn read_word(mmio: &mut impl Mmio, owned_vram: Range<u64>, address: u64) -> Result<u32, Error> {
+    check_owned_page(owned_vram, address & !(PAGE_BYTES as u64 - 1))?;
+    if address % 4 != 0 { return Err(Error::Gsp("PRAMIN word not 4-byte aligned")); }
+    with_window(mmio, address, |mmio, at| Ok(mmio.read(at)))
+}
+
 /// Read one owned local VRAM page through PRAMIN, then restore the selector.
 ///
 /// # Safety

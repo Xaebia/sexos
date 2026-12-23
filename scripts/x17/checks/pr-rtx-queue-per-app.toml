@@ -11,7 +11,7 @@ expect = ['driver_held|rm\.ready']
 [[step]]
 send = "hw nvidia.nvk.v3"
 wait = 6
-expect = ['phase=lanes count=7']
+expect = ['phase=lanes count=6']
 
 [[step]]
 send = "run gpufault"

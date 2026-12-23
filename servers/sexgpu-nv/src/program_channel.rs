@@ -803,9 +803,10 @@ pub(super) struct V3LaneHost {
 }
 
 /// Program lanes opened by default: slots 1..=LANES, one channel and address space
-/// each (slot 0 stays free). Every program gets one of its own; an eighth is told BUSY.
+/// each (slot 0 stays free). Every program gets one of its own; a seventh is told BUSY.
+/// The slot after them is the service's own lane, which clears free video memory.
 #[cfg(feature = "nvk-program-service")]
-const LANES: usize = super::nvk_v3_fixture::MAX_LANES;
+const LANES: usize = super::nvk_v3_fixture::MAX_LANES - 1;
 /// Events are watched this long after each step of opening or freeing one lane. The
 /// first lane keeps the full QUIET_MS; the others repeat steps it has just proven.
 #[cfg(feature = "nvk-program-service")]
@@ -844,7 +845,7 @@ struct LaneMemory {
 
 #[cfg(feature = "nvk-program-service")]
 impl LaneMemory {
-    fn reserve(host: &mut V3LaneHost, session: &mut Session<'_, '_>, bar0: &mut Bar0,
+    fn reserve(host: &mut V3LaneHost, table_chunks: u64, session: &mut Session<'_, '_>, bar0: &mut Bar0,
         clock: &mut GuardClock) -> Result<Self, Error> {
         use sex_gpu_nv::program_vram::CHUNK;
         let golden = host.golden;
@@ -859,7 +860,7 @@ impl LaneMemory {
         let (block, rest) = tail.cpu.split_at_mut(need);
         host.dma_tail = Some(Dma::new(rest, bus + need as u64));
         let tables = golden.reserve_child_buffer(IMAGE_BYTES as u64, PAGE as u64)?;
-        let page_tables = golden.reserve_child_buffer(128 * CHUNK, CHUNK)?.extent();
+        let page_tables = golden.reserve_child_buffer(table_chunks * CHUNK, CHUNK)?.extent();
         Ok(Self {
             tables: alloc::boxed::Box::leak(alloc::boxed::Box::new(tables)),
             page_tables: page_tables.addr..page_tables.end(),
@@ -892,6 +893,8 @@ struct OpenedLane {
 #[cfg(feature = "nvk-program-service")]
 pub(super) struct LiveNvkV3<'a> {
     lanes: alloc::vec::Vec<Lane<'a>>,
+    /// Clears free video memory. None: allocations are cleared through PRAMIN.
+    washer: Option<Lane<'a>>,
     pub clock: GuardClock,
     host: V3LaneHost,
     /// A page fault was announced at this tick; the notice naming its lane is due.
@@ -1072,10 +1075,15 @@ impl LiveNvkV3<'static> {
 
     pub(super) fn handle(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0,
         m: sex_pdx::PdxMessage) -> u64 {
+        use sex_pdx::nvidia_gpu::v3;
         let Some(index) = self.lane_of(&m) else {
             log!("{} phase=no_lane caller={}", LABEL, m.caller_pd);
-            return sex_pdx::nvidia_gpu::v3::BUSY;
+            return v3::BUSY;
         };
+        let call = v3::Call::decode(v3::Wire { opcode: m.type_id, args: [m.arg0, m.arg1, m.arg2] });
+        if let (Ok(v3::Call::VramAlloc { pages, .. }), Some(washer)) = (call, self.washer.as_mut()) {
+            washer.service.wash_for(bar0, &mut self.clock, pages.saturating_mul(PAGE as u64));
+        }
         let was = self.lanes[index].service.active_client_count();
         let value = self.lanes[index].service.handle(session, bar0, &mut self.clock, m);
         let now = self.lanes[index].service.active_client_count();
@@ -1104,6 +1112,9 @@ impl LiveNvkV3<'static> {
             lane.service.resume_parked(session, bar0, &mut self.clock);
             lane.service.finish_waits(session, bar0, &mut self.clock);
         }
+        if let Some(washer) = &mut self.washer {
+            washer.service.wash_pass(bar0, &mut self.clock);
+        }
         if self.fault_due.is_none() && session.first_fault().is_none() {
             self.reopen_one(session, bar0);
         }
@@ -1112,7 +1123,7 @@ impl LiveNvkV3<'static> {
     /// While work is in flight on any lane its status pages stay current for programs
     /// that only watch them. False: nothing in flight, so the loop sleeps long.
     pub(super) fn idle(&mut self, bar0: &mut Bar0) -> bool {
-        let mut busy = false;
+        let mut busy = self.washer.as_ref().is_some_and(|washer| washer.service.washing());
         for lane in &mut self.lanes {
             busy |= lane.service.refresh_status() | lane.service.has_waiters() | lane.service.is_behind();
         }
@@ -1175,6 +1186,15 @@ impl LiveNvkV3<'static> {
         self.fault_due = None;
         let text = session.take_first_error_log();
         let _ = session.take_first_fault();
+        if let Some(washer) = self.washer.as_mut().filter(|washer| washer.slot == slot && washer.state == LaneState::Live) {
+            // Not opened again: from now on allocations are cleared through PRAMIN.
+            washer.service.mark_dead();
+            washer.state = LaneState::Stopped;
+            washer.reset(&mut self.clock, session, bar0);
+            let freed = washer.teardown(&mut self.host, &mut self.clock, session, bar0);
+            log!("{} phase=wash_stopped reason=fault notice={:?} xid={:?} freed={:?}", LABEL, notice, text, freed);
+            return;
+        }
         let Some(index) = self.lanes.iter().position(|lane| lane.slot == slot) else {
             log!("{} phase=fault_on_unopened_lane slot={} notice={:?}", LABEL, slot.index(), notice);
             return;
@@ -1240,8 +1260,8 @@ impl LiveNvkV3<'static> {
     #[inline(never)]
     pub(super) fn close_for_release(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0) {
         self.set_irq_masked(bar0, true);
-        let Self { lanes, host, clock, .. } = self;
-        for lane in lanes.iter_mut().filter(|lane| lane.state == LaneState::Live) {
+        let Self { lanes, washer, host, clock, .. } = self;
+        for lane in lanes.iter_mut().chain(washer.as_mut()).filter(|lane| lane.state == LaneState::Live) {
             let slot = lane.slot.index();
             match lane.teardown(host, clock, session, bar0) {
                 Ok(()) => log!("{} phase=release_teardown slot={} returned=1", LABEL, slot),
@@ -1363,7 +1383,7 @@ pub(super) fn try_open_v3_service(
         let started = sex_pdx::get_ticks();
         let slot = ProgramSlot::new(1 + index as u8).ok_or(Error::Gsp("program slot missing"))?;
         let quiet = if index == 0 { vtd_guard::QUIET_MS } else { LANE_QUIET_MS };
-        let opened = LaneMemory::reserve(&mut host, session, bar0, &mut clock).and_then(|mut memory| {
+        let opened = LaneMemory::reserve(&mut host, 128, session, bar0, &mut clock).and_then(|mut memory| {
             open_lane_generation(&mut host, session, bar0, &mut clock, slot, 1, index, &mut memory, quiet)
                 .map(|opened| Lane::new(opened, memory, slot, 1))
         });
@@ -1379,10 +1399,28 @@ pub(super) fn try_open_v3_service(
         log!("{} phase=lane_open lane={} slot={} ms={}", LABEL, index, slot.index(),
             sex_pdx::get_ticks().wrapping_sub(started));
     }
+    let washer = open_washer(&mut host, session, bar0, &mut clock);
+    if let Err(error) = &washer {
+        log!("{} phase=wash_skipped reason={:?}", LABEL, error);
+    }
+    let washer = washer.ok();
     log_bar_sizes(bar0);
     vtd_guard::serve_programs();
     log!("{} phase=lanes count={}", LABEL, lanes.len());
-    Ok(Box::new(LiveNvkV3 { lanes, clock, host, fault_due: None, global_said: false }))
+    Ok(Box::new(LiveNvkV3 { lanes, washer, clock, host, fault_due: None, global_said: false }))
+}
+
+#[cfg(feature = "nvk-program-service")]
+#[inline(never)]
+fn open_washer(host: &mut V3LaneHost, session: &mut Session<'_, '_>, bar0: &mut Bar0,
+    clock: &mut GuardClock) -> Result<Lane<'static>, Error> {
+    let slot = ProgramSlot::new(1 + LANES as u8).ok_or(Error::Gsp("no program slot for the washing lane"))?;
+    // Page tables for all of a 4 GiB pool: 2048 leaves of 4 KiB and their directories.
+    let mut memory = LaneMemory::reserve(host, 136, session, bar0, clock)?;
+    let opened = open_lane_generation(host, session, bar0, clock, slot, 1, LANES, &mut memory, LANE_QUIET_MS)?;
+    let mut lane = Lane::new(opened, memory, slot, 1);
+    lane.service.start_washing(bar0)?;
+    Ok(lane)
 }
 
 /// The BAR sizes in force, from the Resizable BAR capability (PCIe id 0x15) in the
