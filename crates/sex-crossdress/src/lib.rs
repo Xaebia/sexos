@@ -33,6 +33,7 @@ pub mod nt;
 pub mod pe;
 pub mod process;
 pub mod threads;
+pub mod files;
 pub mod win32;
 pub mod wine;
 
@@ -74,3 +75,6 @@ pub const MSVC_PASS: &str = "crossdress: msvc checks passed";
 pub static WINE_THREADS_EXE: &[u8] = include_bytes!("../test/wine_threads.exe");
 /// The line it prints when every check passed.
 pub const THREADS_PASS: &str = "crossdress: thread checks passed";
+/// The file access test program (test/wine_files.c) and the line it ends with.
+pub const WINE_FILES_EXE: &[u8] = include_bytes!("../test/wine_files.exe");
+pub const FILES_PASS: &str = "crossdress: file checks passed";

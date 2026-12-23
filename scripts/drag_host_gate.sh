@@ -53,6 +53,7 @@ if command -v clang >/dev/null && command -v lld-link >/dev/null && command -v l
   bash "$CROSS/build_wine_crt.sh" "$TEST_DIR/wine_crt.exe"
   bash "$CROSS/build_wine_msvc.sh" "$TEST_DIR/wine_msvc.exe"
   bash "$CROSS/build_wine_threads.sh" "$TEST_DIR/wine_threads.exe"
+  bash "$CROSS/build_wine_files.sh" "$TEST_DIR/wine_files.exe"
   bash "$CROSS/build_gain_msvc.sh" "$TEST_DIR/gain_msvc.clap"
   # The checked-in .exe is byte-exact only for the LLVM major it was built with
   # (test/LLVM_MAJOR). Another LLVM must still build it, and that build must pass in the
@@ -71,6 +72,8 @@ if command -v clang >/dev/null && command -v lld-link >/dev/null && command -v l
     echo "[drag.host.gate] crossdress MSVC-style test program matches its source"
     cmp "$TEST_DIR/wine_threads.exe" "$CROSS/wine_threads.exe" || { echo "[drag.host.gate] FAIL wine_threads.exe is not what wine_threads.c builds to"; exit 1; }
     echo "[drag.host.gate] crossdress threads test program matches its source"
+    cmp "$TEST_DIR/wine_files.exe" "$CROSS/wine_files.exe" || { echo "[drag.host.gate] FAIL wine_files.exe is not what wine_files.c builds to"; exit 1; }
+    echo "[drag.host.gate] crossdress file access test program matches its source"
     cmp "$TEST_DIR/gain_msvc.clap" "$CROSS/gain_msvc.clap" || { echo "[drag.host.gate] FAIL gain_msvc.clap is not what gain.c builds to"; exit 1; }
     echo "[drag.host.gate] crossdress MSVC C-runtime test plugin matches its source"
   else

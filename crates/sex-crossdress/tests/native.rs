@@ -137,3 +137,28 @@ fn a_program_with_threads_runs_natively() {
     assert_eq!(stop, sex_crossdress::process::Stop::Exited(0));
     assert_eq!(p.threads.len(), 12, "six workers, two consumers, three sleepers and the first thread");
 }
+
+/// Files as a game uses them: its folder is put into the process, the program reads,
+/// lists, writes a save and maps a data file, and the save is there afterwards.
+#[test]
+fn a_program_reads_lists_writes_and_maps_files_natively() {
+    let _one = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut p) = common::wine_process(sex_crossdress::WINE_FILES_EXE, "C:\\game\\wine_files.exe") else { println!("[crossdress.native.files] SKIP no CROSSDRESS_WINE_DIR"); return; };
+    p.nt.add_file("C:\\game\\data\\hello.txt", b"hello, cell\n".to_vec());
+    p.nt.add_file("C:\\game\\data\\b.bin", (0..65536usize).map(|i| (i * 7 + (i >> 8)) as u8).collect());
+    p.nt.add_file("C:\\game\\data\\maps\\one.map", vec![1; 100]);
+    p.nt.add_file("C:\\game\\data\\maps\\two.map", vec![2; 200]);
+    let Some(mut cpu) = Native::new(&mut p.cell) else { println!("[crossdress.native.files] SKIP guest addresses taken"); return; };
+    let mut out = Timed { text: Vec::new(), t0: std::time::Instant::now() };
+    let stop = sex_crossdress::wine::run(&mut p, &mut cpu, &mut out);
+    drop(cpu);
+    let text = String::from_utf8_lossy(&out.text).into_owned();
+    for line in text.lines() { println!("[crossdress.native.files.out] {line}"); }
+    println!("[crossdress.native.files] stop={stop:?} syscalls={} changed={} deleted={:?}", p.counters.syscalls, p.nt.changed.len(), p.nt.deleted);
+    assert!(text.contains(sex_crossdress::FILES_PASS), "the program's file checks passed");
+    assert_eq!(stop, sex_crossdress::process::Stop::Exited(0));
+    let save = p.nt.file("c:\\game\\saves\\slot1.sav").expect("the save file is in the process's files");
+    assert_eq!(p.nt.files[save].1, b"level=7\nlives=2\n");
+    assert!(p.nt.changed.contains(&save), "and is named as changed");
+    assert_eq!(p.nt.deleted, vec![String::from("c:\\game\\saves\\temp.tmp")]);
+}

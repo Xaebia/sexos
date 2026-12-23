@@ -117,6 +117,10 @@ pub fn syscall(p: &mut WinProcess, number: u32, regs: &Regs, host: &mut impl Hos
         if p.nt.trace { host.output(2, match &outcome { Outcome::Return(s) => alloc::format!("[nt]   -> {s:#x}\n"), Outcome::Switch(_) => String::from("[nt]   -> (another thread runs)\n"), _ => String::from("[nt]   -> (stop)\n") }.as_bytes()); }
         return outcome;
     }
+    if let Some(status) = p.file_syscall(&name, &a, host) {
+        if p.nt.trace { host.output(2, alloc::format!("[nt]   -> {status:#x}\n").as_bytes()); }
+        return Outcome::Return(status);
+    }
     let status = match name.as_str() {
         "NtAllocateVirtualMemory" => allocate(p, a[0], a[1], a[3], a[4] as u32, a[5] as u32),
         // Pages are not given back to the cell yet (no unmap): freeing succeeds and the
@@ -129,7 +133,7 @@ pub fn syscall(p: &mut WinProcess, number: u32, regs: &Regs, host: &mut impl Hos
             let ok = put(p, a[0], host.now_ms() * 1000).is_some() && (a[1] == 0 || put(p, a[1], 1_000_000).is_some());
             if ok { STATUS_SUCCESS } else { STATUS_ACCESS_VIOLATION }
         }
-        "NtClose" => { p.nt.handles.remove(&a[0]); STATUS_SUCCESS }
+        "NtClose" => { p.nt.closed(a[0]); p.nt.handles.remove(&a[0]); STATUS_SUCCESS }
         // A second handle to the same object, in this process (there is no other).
         "NtDuplicateObject" => {
             let object = if a[1] == crate::threads::CURRENT_THREAD { Some(Object::Sync(p.thread().object)) } else { p.nt.handles.get(&a[1]).cloned() };
@@ -156,12 +160,12 @@ pub fn syscall(p: &mut WinProcess, number: u32, regs: &Regs, host: &mut impl Hos
             return Outcome::Jump(r);
         }
         "NtOpenFile" => open_file(p, a[0], a[2], a[3], host),
-        "NtCreateFile" => if a[7] == 1 /* FILE_OPEN */ || a[7] == 3 /* FILE_OPEN_IF */ { open_file(p, a[0], a[2], a[3], host) } else { STATUS_ACCESS_DENIED },
+        "NtCreateFile" => if a[7] as u32 == 1 /* FILE_OPEN */ || a[7] as u32 == 3 /* FILE_OPEN_IF */ { open_file(p, a[0], a[2], a[3], host) } else { STATUS_ACCESS_DENIED },
         "NtQueryAttributesFile" => query_attributes(p, a[0], a[1], false),
         "NtQueryFullAttributesFile" => query_attributes(p, a[0], a[1], true),
         "NtCreateSection" => create_section(p, a[0], a[3], a[5] as u32, a[6]),
         "NtQuerySection" => query_section(p, a[0], a[1] as u32, a[2], a[3], a[4]),
-        "NtMapViewOfSection" => map_view(p, a[0], a[1], a[2], a[6]),
+        "NtMapViewOfSection" => map_view(p, a[0], a[1], a[2], a[5], a[6]),
         "NtUnmapViewOfSection" => STATUS_SUCCESS,
         "NtQueryInformationProcess" => query_process(p, a[0], a[1] as u32, a[2], a[3], a[4]),
         "NtQuerySystemInformation" => query_system(p, a[0] as u32, a[1], a[2], a[3]),
@@ -223,6 +227,16 @@ pub struct NtState {
     next_handle: u64,
     /// Events, semaphores, mutants and threads (`threads`); handles name them by index.
     pub sync: Vec<crate::threads::Sync>,
+    /// Folders a program made (the others exist as the prefixes of `files`).
+    pub dirs: Vec<String>,
+    /// Files (indices into `files`) the program created or wrote: what to keep.
+    pub changed: Vec<usize>,
+    /// Paths of files the program deleted.
+    pub deleted: Vec<String>,
+    /// Handles whose file goes when they close (FILE_DELETE_ON_CLOSE).
+    pub delete_on_close: Vec<u64>,
+    /// Folder listings under way, by handle (`files::Scan`).
+    pub scans: alloc::collections::BTreeMap<u64, crate::files::Scan>,
     /// Images mapped in the cell: (base, SizeOfImage).
     pub modules: Vec<(u64, u64)>,
     /// Which file each image view came from (base, index in `files`), so a second
@@ -251,9 +265,10 @@ impl NtState {
         match self.files.iter_mut().find(|f| f.0 == key) { Some(f) => f.1 = data, None => self.files.push((key, data)) }
     }
     pub fn file(&self, path: &str) -> Option<usize> { self.files.iter().position(|f| f.0 == path) }
-    fn is_dir(&self, path: &str) -> bool {
+    pub(crate) fn note_changed(&mut self, file: usize) { if !self.changed.contains(&file) { self.changed.push(file); } }
+    pub(crate) fn is_dir(&self, path: &str) -> bool {
         let p = path.trim_end_matches('\\');
-        p.len() == 2 && p.ends_with(':') || self.files.iter().any(|f| f.0.len() > p.len() + 1 && f.0.starts_with(p) && f.0.as_bytes()[p.len()] == b'\\')
+        p.len() == 2 && p.ends_with(':') || self.dirs.iter().any(|d| d == p || (d.len() > p.len() && d.starts_with(p) && d.as_bytes()[p.len()] == b'\\')) || self.files.iter().any(|f| f.0.len() > p.len() + 1 && f.0.starts_with(p) && f.0.as_bytes()[p.len()] == b'\\')
     }
     pub(crate) fn handle(&mut self, o: Object) -> u64 {
         if self.next_handle == 0 { self.next_handle = 0x100; }
@@ -268,7 +283,7 @@ fn put32(p: &mut WinProcess, va: u64, v: u32) -> Option<()> { p.cell.write_user(
 fn put16(p: &mut WinProcess, va: u64, v: u16) -> Option<()> { p.cell.write_user(va, &v.to_le_bytes()) }
 
 /// A UNICODE_STRING at `va`, as Rust text.
-fn unicode_string(p: &WinProcess, va: u64) -> Option<String> {
+pub(crate) fn unicode_string(p: &WinProcess, va: u64) -> Option<String> {
     let mut h = [0u8; 16];
     p.cell.read_user(va, &mut h)?;
     let len = u16::from_le_bytes([h[0], h[1]]) as usize;
@@ -280,7 +295,7 @@ fn unicode_string(p: &WinProcess, va: u64) -> Option<String> {
 }
 
 /// The normalized path an OBJECT_ATTRIBUTES names (RootDirectory joined).
-fn object_path(p: &WinProcess, oa: u64) -> Option<String> {
+pub(crate) fn object_path(p: &WinProcess, oa: u64) -> Option<String> {
     let root = get(p, oa + 8)?;
     let name = unicode_string(p, get(p, oa + 16)?)?;
     let base = match p.nt.handles.get(&root) { Some(Object::Directory(d)) => alloc::format!("{}\\", d.trim_end_matches('\\')), _ => String::new() };
@@ -371,10 +386,10 @@ fn query_section(p: &mut WinProcess, section: u64, class: u32, buf: u64, len: u6
 /// NtMapViewOfSection(section, process, *base, zero_bits, commit, *offset, *view_size, ...)
 /// for image sections: the image is laid out and relocated in the host, like Wine's
 /// Unix half does, at its preferred base when free.
-fn map_view(p: &mut WinProcess, section: u64, process: u64, base_ptr: u64, size_ptr: u64) -> u64 {
+fn map_view(p: &mut WinProcess, section: u64, process: u64, base_ptr: u64, offset_ptr: u64, size_ptr: u64) -> u64 {
     if process != u64::MAX { return STATUS_INVALID_HANDLE; }
     let Some(Object::Section { file, image }) = p.nt.handles.get(&section).cloned() else { return STATUS_INVALID_HANDLE };
-    if !image { return STATUS_NOT_IMPLEMENTED; }
+    if !image { return p.map_data_view(file, base_ptr, offset_ptr, size_ptr); }
     let data = p.nt.files[file].1.clone();
     let Ok(img) = crate::pe::Image::parse(&data) else { return STATUS_INVALID_IMAGE_FORMAT };
     let size = (img.size_of_image as u64).next_multiple_of(PAGE);

@@ -426,7 +426,52 @@ fn read_wine(dir: &str) -> Result<WineFiles, String> {
     Ok(w)
 }
 
-fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, cell_mib: usize, window: *mut Window) -> Result<bool, String> {
+/// A game's folder on this machine and where the Windows program sees it.
+struct Game { host: String, windows: String, files: Vec<(String, Vec<u8>)> }
+/// Most bytes of game files held in memory (the whole folder is read before the start).
+const GAME_BYTES_MAX: u64 = 3 << 30;
+
+/// Reads every file under `dir` (paths relative to it, with `\`).
+fn read_game(dir: &str) -> Result<Game, String> {
+    let host = dir.trim_end_matches('/').to_string();
+    let name = host.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("game").to_string();
+    let mut game = Game { host: host.clone(), windows: format!("C:\\games\\{name}"), files: Vec::new() };
+    let (mut pending, mut bytes) = (vec![String::new()], 0u64);
+    while let Some(rel) = pending.pop() {
+        let here = if rel.is_empty() { host.clone() } else { format!("{host}/{rel}") };
+        for entry in std::fs::read_dir(&here).map_err(|e| format!("cannot list {here}: {e}"))? {
+            let entry = entry.map_err(|e| format!("cannot list {here}: {e}"))?;
+            let file = entry.file_name().to_string_lossy().into_owned();
+            let rel_file = if rel.is_empty() { file.clone() } else { format!("{rel}/{file}") };
+            let meta = entry.metadata().map_err(|e| format!("cannot look at {rel_file}: {e}"))?;
+            if meta.is_dir() { pending.push(rel_file); continue; }
+            bytes += meta.len();
+            if bytes > GAME_BYTES_MAX { return Err(format!("the game folder holds more than {} MiB", GAME_BYTES_MAX >> 20)); }
+            let data = std::fs::read(format!("{host}/{rel_file}")).map_err(|e| format!("cannot read {rel_file}: {e}"))?;
+            game.files.push((rel_file.replace('/', "\\"), data));
+        }
+    }
+    log(&format!("[crossdress.vk.game] folder={host} as={} files={} mib={}", game.windows, game.files.len(), bytes >> 20));
+    Ok(game)
+}
+
+/// Writes back what the program created or changed in its folder, and removes what it deleted.
+fn save_game(game: &Game, nt: &sex_crossdress::nt::NtState) {
+    let prefix = format!("{}\\", sex_crossdress::nt::normalize(&game.windows));
+    let host_path = |windows: &str| windows.strip_prefix(&prefix).map(|rel| format!("{}/{}", game.host, rel.replace('\\', "/")));
+    let (mut saved, mut failed, mut deleted) = (0, 0, 0);
+    for &f in &nt.changed {
+        let Some(path) = host_path(&nt.files[f].0) else { continue };
+        if let Some((dir, _)) = path.rsplit_once('/') { let _ = std::fs::create_dir_all(dir); }
+        match std::fs::write(&path, &nt.files[f].1) { Ok(()) => saved += 1, Err(e) => { failed += 1; log(&format!("[crossdress.vk.error] cannot write {path}: {e}")); } }
+    }
+    for d in &nt.deleted {
+        if let Some(path) = host_path(d) { if std::fs::remove_file(&path).is_ok() { deleted += 1; } }
+    }
+    log(&format!("[crossdress.vk.saved] files={saved} failed={failed} deleted={deleted}"));
+}
+
+fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>, cell_mib: usize, window: *mut Window) -> Result<bool, String> {
     stage(1);
     let ram = Ram::new(cell_mib << 20).ok_or("no memory for the cell")?;
     let mut proc = match wine {
@@ -434,11 +479,14 @@ fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, cell_mib: usize, wi
         Some(w) => {
             let system32: Vec<(&str, &[u8])> = w.system32.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
             let nls: Vec<(&str, &[u8])> = w.nls.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
-            let path = format!("C:\\games\\{exe_name}");
+            let path = match game { Some(g) => format!("{}\\{exe_name}", g.windows), None => format!("C:\\games\\{exe_name}") };
             let setup = sex_crossdress::wine::WineSetup { ntdll: &w.ntdll, exe, exe_path: &path, system32: &system32, nls: &nls, apiset: w.apiset.as_deref() };
             sex_crossdress::wine::load(ram, &setup).map_err(|e| format!("Wine's loader setup failed: {e:?}"))?
         }
     };
+    if let Some(g) = game {
+        for (rel, data) in &g.files { proc.nt.add_file(&format!("{}\\{rel}", g.windows), data.clone()); }
+    }
     log(&format!("[crossdress.vk.loaded] base={:#x} entry={:#x} imports={} cell_mib={cell_mib}", proc.base, proc.entry, proc.imports.len()));
     match vm::info() {
         Ok((true, _)) => {}
@@ -472,6 +520,7 @@ fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, cell_mib: usize, wi
     let (c, v) = (proc.counters, p.bridge.counters);
     log(&format!("[crossdress.vk.stop] reason={why} code={code:#x} exits={} calls={} syscalls={} threads={} switches={} vk_calls={} refused={} copied={} nulled={} lent={} frames={} ms={}",
         c.exits, c.calls, c.syscalls, proc.threads.len(), c.switches, v.calls, v.refused, v.copied, v.nulled, p.given.len(), FRAMES.load(Relaxed), sex_std::sex_pdx::get_ticks().saturating_sub(p.t0)));
+    if let Some(g) = game { save_game(g, &proc.nt); }
     if let Stop::Unimplemented { dll, name } = &stop { log(&format!("[crossdress.vk.unimplemented] {dll}!{name}")); }
     if let Stop::Unhandled { code, address } = &stop { log(&format!("[crossdress.vk.unhandled] code={code:#x} address={address:#x}")); }
     destroyed.map_err(|s| format!("vm destroy status={s}"))?;
@@ -482,12 +531,15 @@ fn main() {
     let mut path: Option<String> = None;
     let mut cell_mib = 0;
     let mut wine_dir: Option<String> = None;
+    let mut game_dir: Option<String> = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--mib" => cell_mib = it.next().and_then(|v| v.parse().ok()).filter(|m| (16..=4096).contains(m)).unwrap_or(0),
             // The folder with Wine's DLLs: the program starts through Wine's loader.
             "--wine" => wine_dir = it.next(),
+            // The game's folder: the program sees it as C:\games\<name> and its saves are written back.
+            "--game" => game_dir = it.next(),
             _ => path = Some(a),
         }
     }
@@ -532,9 +584,19 @@ fn main() {
         Some(Ok(w)) => Some(w),
         Some(Err(e)) => { log(&format!("[crossdress.vk.error] {e}")); std::process::exit(2); }
     };
-    let exe_name = path.as_deref().and_then(|p| p.rsplit(['/', '\\']).next()).unwrap_or("vk_triangle.exe").to_string();
+    let game = match game_dir.as_deref().map(read_game) {
+        None => None,
+        Some(Ok(g)) => Some(g),
+        Some(Err(e)) => { log(&format!("[crossdress.vk.error] {e}")); std::process::exit(2); }
+    };
+    // The program's name as Windows sees it: its path inside the game folder, or its file name.
+    let exe_name = match (&path, &game) {
+        (Some(p), Some(g)) if p.starts_with(&format!("{}/", g.host)) => p[g.host.len() + 1..].replace('/', "\\"),
+        (Some(p), _) => p.rsplit(['/', '\\']).next().unwrap_or("program.exe").to_string(),
+        (None, _) => "vk_triangle.exe".to_string(),
+    };
     let window: *mut Window = sex_std::window();
-    match run(exe, &exe_name, wine.as_ref(), cell_mib, window) {
+    match run(exe, &exe_name, wine.as_ref(), game.as_ref(), cell_mib, window) {
         Ok(true) => std::process::exit(0),
         Ok(false) => std::process::exit(1),
         Err(e) => { log(&format!("[crossdress.vk.error] {e}")); std::process::exit(2); }
