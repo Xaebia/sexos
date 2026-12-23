@@ -258,6 +258,13 @@ pub fn release_semaphore(p: &mut Push, addr: u64, payload: u32) -> Result<(), Er
     p.inc(SUBC_COMPUTE, method::SET_REPORT_SEMAPHORE_A, &[(addr >> 32) as u32, addr as u32, payload, d])
 }
 
+/// After all prior work: write `payload`, 0 and the GPU's clock in nanoseconds (64 bits) to
+/// the 16 bytes at `addr` (`vkCmdWriteTimestamp`).
+pub fn write_timestamp(p: &mut Push, addr: u64, payload: u32) -> Result<(), Error> {
+    // As above with STRUCTURE_SIZE = FOUR_WORDS (28:28 = 0).
+    p.inc(SUBC_COMPUTE, method::SET_REPORT_SEMAPHORE_A, &[(addr >> 32) as u32, addr as u32, payload, 0])
+}
+
 const CE_VA_LIMIT: u64 = 1 << 49;
 const CE_FLUSH_ENABLE: u32 = 1 << 2;
 const CE_RELEASE_ONE_WORD: u32 = 1 << 3;

@@ -1871,11 +1871,13 @@ fn same(float: bool, got: u32, want: u32) -> bool {
 std::thread_local! {
     /// Registers Bobbin may use (`BOBBIN_FUZZ_MAX_REGS`, default 253); fewer forces spills.
     static MAX_REGS: std::cell::Cell<u32> = std::cell::Cell::new(env("BOBBIN_FUZZ_MAX_REGS").map_or(253, |n| n as u32));
+    /// Choices forced on Bobbin instead of its own.
+    static TUNING: std::cell::Cell<Option<sex_bobbin::Tuning>> = const { std::cell::Cell::new(None) };
 }
 
 fn run(p: &Prog, d: &Data, want: &(Vec<u32>, Vec<u32>)) -> Outcome {
     let words = spirv(p);
-    let opts = sex_bobbin::Options { max_regs: MAX_REGS.with(|m| m.get()) };
+    let opts = sex_bobbin::Options { max_regs: MAX_REGS.with(|m| m.get()), tuning: TUNING.with(|t| t.get()) };
     let result = std::panic::catch_unwind(|| {
         let k = match sex_bobbin::compile_with(&words, &opts) {
             Ok(k) => k,
@@ -2341,7 +2343,7 @@ fn random_shaders_still_compute_it_when_values_spill() {
         let d = data(seed);
         let (p, want, _) = generate(seed, &d);
         let words = spirv(&p);
-        if let Ok(k) = sex_bobbin::compile_with(&words, &sex_bobbin::Options { max_regs: 16 }) {
+        if let Ok(k) = sex_bobbin::compile_with(&words, &sex_bobbin::Options { max_regs: 16, ..Default::default() }) {
             spilled += (k.local_bytes > 0) as u64;
         }
         match run(&p, &d, &want) {
@@ -2352,6 +2354,42 @@ fn random_shaders_still_compute_it_when_values_spill() {
     }
     eprintln!("[bobbin.fuzz.spill] passed={passed} spilled={spilled} of {count} skipped={skips:?}");
     assert!(spilled * 4 >= count, "too few seeds spilled ({spilled} of {count})");
+}
+
+/// The choices a seed is compiled with: up to four steps from the default.
+fn tuning_of(seed: u64) -> sex_bobbin::Tuning {
+    let mut t = sex_bobbin::Tuning::default();
+    let mut r = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for _ in 0..1 + seed % 4 {
+        let near = t.around();
+        t = near[(r >> 32) as usize % near.len()];
+        r = r.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1);
+    }
+    t
+}
+
+/// Whatever Bobbin is told to choose, the result is the same: what lets Satin's `tune`
+/// try kernels on speed alone.
+#[test]
+fn random_shaders_still_compute_it_under_any_tuning() {
+    let (start, count) = (env("BOBBIN_FUZZ_START").unwrap_or(0), env("BOBBIN_FUZZ_SEEDS").unwrap_or(CI_SEEDS / 2));
+    let (mut passed, mut skips) = (0u64, BTreeMap::<String, u64>::new());
+    for seed in start..start + count {
+        if KNOWN_BAD.contains(&seed) {
+            continue;
+        }
+        let t = tuning_of(seed);
+        TUNING.with(|c| c.set(Some(t)));
+        let d = data(seed);
+        let (p, want, _) = generate(seed, &d);
+        match run(&p, &d, &want) {
+            Outcome::Pass => passed += 1,
+            Outcome::Skip(why) => *skips.entry(why).or_default() += 1,
+            Outcome::Fail(kind, msg) => panic!("seed {seed} fails with {t:?} ({kind:?}): {msg}\n{}", show(&p)),
+        }
+    }
+    eprintln!("[bobbin.fuzz.tuning] passed={passed} of {count} skipped={skips:?}");
+    assert!(passed * 10 >= count * 9, "too many refused");
 }
 
 #[test]

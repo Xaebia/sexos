@@ -143,11 +143,51 @@ pub struct Options {
     /// The kernel's register count, as ptxas -maxrregcount: R0..R(max-3) hold values (the
     /// count names two past the last one used); 16 to 255.
     pub max_regs: u32,
+    /// These choices instead of Bobbin's own guess. Every one gives a kernel that
+    /// computes the same bits; which is fastest only the GPU can tell (Satin's `tune`).
+    pub tuning: Option<Tuning>,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { max_regs: 255 }
+        Options { max_regs: 255, tuning: None }
+    }
+}
+
+/// Choices that change a kernel's speed and nothing else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tuning {
+    /// Move an `if`'s loop-invariant work out of the loop too.
+    pub hoist_ifs: bool,
+    /// Schedule an `if`'s arms together.
+    pub join_arms: bool,
+    /// Leave cheap invariant work in the loop where hoisting it would cost a register.
+    pub light: bool,
+    /// Cycles a memory load is taken to need, when ordering instructions.
+    pub load_latency: u16,
+    /// Most trips of a counted loop to unroll; 0 for never.
+    pub unroll: u8,
+}
+
+impl Tuning {
+    /// The choices one step away from this one: a search tries these, keeps the best and
+    /// starts again from it.
+    pub fn around(self) -> Vec<Tuning> {
+        let mut v = alloc::vec![
+            Tuning { hoist_ifs: !self.hoist_ifs, ..self },
+            Tuning { join_arms: !self.join_arms, ..self },
+            Tuning { light: !self.light, ..self },
+        ];
+        v.extend([20, 60, 300, 1000].map(|load_latency| Tuning { load_latency, ..self }));
+        v.extend([0, 4, 8, 16, 32].map(|unroll| Tuning { unroll, ..self }));
+        v.retain(|t| *t != self);
+        v
+    }
+}
+
+impl Default for Tuning {
+    fn default() -> Tuning {
+        Tuning { hoist_ifs: true, join_arms: true, light: false, load_latency: sched::LOAD_LATENCY as u16, unroll: UNROLL_TRIPS as u8 }
     }
 }
 
@@ -210,6 +250,8 @@ struct Lower {
     /// The shader asked for signed zeros to be kept (SignedZeroInfNanPreserve), so
     /// `x + 0.0` stays an add.
     signed_zeros: bool,
+    /// Most trips of a loop to unroll.
+    unroll: u32,
     /// Ids decorated NoContraction (`precise`), and the values they became: no FMA.
     no_contract: BTreeSet<u32>,
     precise: BTreeSet<u32>,
@@ -1185,6 +1227,7 @@ pub fn compile(words: &[u32]) -> Result<Kernel, Error> {
 pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
     // The count names two registers past the last one used (see `allocate`).
     let limit = opts.max_regs.clamp(16, 255) as usize - 2;
+    let load_latency = opts.tuning.map_or(sched::LOAD_LATENCY, |t| t.load_latency as u32);
     let m = Module::parse(words)?;
     let mut l = Lower {
         tys: BTreeMap::new(),
@@ -1218,6 +1261,7 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
         depth: 0,
         known: BTreeMap::new(),
         signed_zeros: false,
+        unroll: opts.tuning.map_or(UNROLL_TRIPS, |t| t.unroll as u32),
         no_contract: BTreeSet::new(),
         precise: BTreeSet::new(),
         sums: BTreeMap::new(),
@@ -1517,14 +1561,18 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
     // past that, latency is hidden by the warps and by the loads issued together.
     let threads: u32 = l.local.iter().product();
     let mut tried = Vec::new();
-    for (predicated, arms) in [(true, true), (false, true), (true, false), (false, false)] {
+    let choices: Vec<(bool, bool, bool)> = match opts.tuning {
+        Some(t) => alloc::vec![(t.hoist_ifs, t.join_arms, t.light)],
+        None => [(true, true), (false, true), (true, false), (false, false)].map(|(h, a)| (h, a, false)).to_vec(),
+    };
+    for (predicated, arms, light) in choices {
         let (mut code, mut label_at, mut loops) = (l.code.clone(), l.label_at.clone(), l.loops.clone());
-        hoist_invariants(&mut code, l.widths.len(), &mut label_at, &mut loops, predicated);
+        hoist_invariants(&mut code, l.widths.len(), &mut label_at, &mut loops, predicated, light);
         // Work hoisted from different blocks now shares one: the same constants and
         // offsets made in each `if` arm become one.
         common_subexpressions(&mut code, l.widths.len(), &label_at, &mut l.precise.clone());
         dead_code(&mut code, l.widths.len(), &label_at);
-        reorder_virtual(&mut code, &label_at, arms);
+        reorder_virtual(&mut code, &label_at, arms, load_latency);
         // Too many conditions live at once: the longest-lived waits in a register.
         let mut widths = l.widths.clone();
         let mut next_pred = l.next_pred;
@@ -1583,7 +1631,7 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
         }
     }
     let code: Vec<Instr> = code.into_iter().zip(&keep).filter(|(_, &k)| k).map(|(c, _)| c).collect();
-    let code = schedule(code);
+    let code = schedule(code, load_latency);
     let bytes = sm86::assemble(&code);
     bindings.sort_unstable();
     Ok(Kernel {
@@ -1837,7 +1885,7 @@ fn plan_unroll(l: &Lower, body: &[(u16, Vec<u32>)], headers: &BTreeMap<u32, u32>
     let mut trips = 0u32;
     while holds(v)? {
         trips += 1;
-        if trips > UNROLL_TRIPS || trips as usize * (end - at) > UNROLL_OPS {
+        if trips > l.unroll || trips as usize * (end - at) > UNROLL_OPS * l.unroll.max(UNROLL_TRIPS) as usize / UNROLL_TRIPS as usize {
             return None;
         }
         v = v.wrapping_add(step);
@@ -3126,7 +3174,7 @@ fn scan(ranges: &[Option<(usize, usize)>], widths: &dyn Fn(usize) -> usize, slot
 /// List scheduling before allocation, where only true dependences constrain the
 /// order (after allocation, reused registers add false ones). Blocks are the runs
 /// between branch targets and control flow, so positions of labels and loops stay.
-fn reorder_virtual(code: &mut [VInstr], label_at: &BTreeMap<u32, usize>, arms: bool) {
+fn reorder_virtual(code: &mut [VInstr], label_at: &BTreeMap<u32, usize>, arms: bool, load_latency: u32) {
     // With `arms`, only branch targets split blocks: an `if`'s arms are predicated
     // straight-line code, so their loads can issue together (the dependences already
     // treat a predicated write as keeping the old value).
@@ -3149,7 +3197,7 @@ fn reorder_virtual(code: &mut [VInstr], label_at: &BTreeMap<u32, usize>, arms: b
         let nodes: Vec<sched::Node> = code[start..end]
             .iter()
             .map(|vi| {
-                let mut n = sched::Node::new(&vi.op);
+                let mut n = sched::Node::new(&vi.op, load_latency);
                 vi.op.regs(&mut |r: VReg, def, w| {
                     if r != VRZ {
                         for k in 0..w {
@@ -3306,6 +3354,40 @@ fn dead_code(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>)
     }
 }
 
+/// code[i], in the loop s..e, has its result read once, and each register it reads is
+/// made before the loop and read again elsewhere in it: then keeping it in the loop costs
+/// no register at all.
+fn stays_cheap(code: &[VInstr], def_at: &[Vec<usize>], i: usize, s: usize, e: usize) -> bool {
+    let mut d = None;
+    let mut ins = Vec::new();
+    code[i].op.regs(&mut |r: VReg, def, _| {
+        if r != VRZ {
+            if def { d = Some(r.0) } else { ins.push(r.0) }
+        }
+    });
+    let Some(d) = d else { return false };
+    let reads = |v: u32, skip: usize| {
+        let mut n = 0;
+        for (k, vi) in code.iter().enumerate() {
+            if k != skip {
+                vi.op.regs(&mut |r: VReg, def, _| n += (!def && r.0 == v && r != VRZ) as usize);
+            }
+        }
+        n
+    };
+    if reads(d, usize::MAX) != 1 {
+        return false;
+    }
+    ins.iter().all(|&v| {
+        def_at[v as usize].iter().all(|&k| k < s)
+            && code[s..=e].iter().enumerate().any(|(k, vi)| {
+                let mut hit = false;
+                vi.op.regs(&mut |r: VReg, def, _| hit |= !def && r.0 == v && r != VRZ);
+                hit && s + k != i
+            })
+    })
+}
+
 /// Loop-invariant code motion: pure ALU work in a loop (predicated or not) whose inputs are
 /// all made outside it (or by work already hoisted) runs once, just before the loop's
 /// BSSY. Repeated so work leaves nested loops one level at a time.
@@ -3335,7 +3417,13 @@ fn read_under_own_pred(code: &[VInstr], i: usize, e: usize) -> bool {
     true
 }
 
-fn hoist_invariants(code: &mut Vec<VInstr>, nvals: usize, label_at: &mut BTreeMap<u32, usize>, loops: &mut Vec<(usize, usize)>, predicated: bool) {
+fn hoist_invariants(code: &mut Vec<VInstr>, nvals: usize, label_at: &mut BTreeMap<u32, usize>, loops: &mut Vec<(usize, usize)>, predicated: bool, light: bool) {
+    // `light`: leave in the loop cheap work read once whose inputs stay live across the
+    // loop anyway. Hoisted, it would hold one more register through the whole loop for
+    // one instruction saved per trip.
+    let cheap = |op: &OpR<VReg>| {
+        matches!(op, OpR::Mov { .. } | OpR::Iadd3 { .. } | OpR::Lop3 { .. } | OpR::Shf { .. } | OpR::Imad { .. })
+    };
     let pure = |op: &OpR<VReg>| {
         matches!(
             op,
@@ -3392,6 +3480,9 @@ fn hoist_invariants(code: &mut Vec<VInstr>, nvals: usize, label_at: &mut BTreeMa
             // reads it ran it, and computing it for every lane before the loop is harmless.
             let vi = code[i];
             if !pure(&vi.op) || (vi.pred.is_some() && !(predicated && read_under_own_pred(code, i, e))) {
+                continue;
+            }
+            if light && cheap(&vi.op) && stays_cheap(code, &def_at, i, s, e) {
                 continue;
             }
             let mut ok = true;
@@ -3860,8 +3951,8 @@ fn live_ranges(code: &[VInstr], widths: &[u8], label_at: &BTreeMap<u32, usize>, 
 /// Conservative scheduling: fixed-latency ops stall long enough for any consumer;
 /// variable-latency ops (S2R, memory) post scoreboards that the next instruction waits on.
 /// A latency-table scheduler replaces this in stage V3.
-fn schedule(code: Vec<Instr>) -> Vec<Instr> {
-    let mut code = crate::sched::schedule(crate::sched::reorder(code));
+fn schedule(code: Vec<Instr>, load_latency: u32) -> Vec<Instr> {
+    let mut code = crate::sched::schedule(crate::sched::reorder(code, load_latency));
     // CUDA's tail: a branch to itself, then NOPs to a 128-byte boundary.
     // Stall 0 with the yield bit set is not a valid encoding (nvdisasm rejects it);
     // CUDA's padding uses stall 0, yield clear.

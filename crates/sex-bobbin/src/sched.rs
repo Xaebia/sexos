@@ -470,11 +470,15 @@ pub fn verify(code: &[Instr]) -> Result<(), String> {
     Ok(())
 }
 
+/// Cycles a load from global memory is taken to need unless a [`Tuning`](crate::Tuning)
+/// says otherwise.
+pub const LOAD_LATENCY: u32 = 300;
+
 /// Expected cycles until a result can be used, for ordering only (the stalls and
 /// scoreboards [`schedule`] sets are what make the code correct).
-fn expected_latency<R: Copy>(op: &OpR<R>) -> u32 {
+fn expected_latency<R: Copy>(op: &OpR<R>, load: u32) -> u32 {
     match op {
-        OpR::Ldg { .. } | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Tex { .. } | OpR::Suld { .. } | OpR::Suatom { .. } => 300,
+        OpR::Ldg { .. } | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Tex { .. } | OpR::Suld { .. } | OpR::Suatom { .. } => load,
         OpR::Ldl { .. } => 100,
         OpR::Atoms { .. } | OpR::AtomsCas { .. } => 30,
         OpR::Lds { .. } | OpR::ShflBfly { .. } | OpR::Shfl { .. } => 30,
@@ -524,7 +528,7 @@ fn memory<R>(op: &OpR<R>) -> Option<(u8, bool)> {
 /// cycles a dependent chain would stall. Register, predicate and memory order is kept
 /// (physical registers, after allocation). Block boundaries and branches stay put, so
 /// branch offsets do not change.
-pub fn reorder(code: Vec<Instr>) -> Vec<Instr> {
+pub fn reorder(code: Vec<Instr>, load_latency: u32) -> Vec<Instr> {
     let targets = labels(&code);
     let mut out = Vec::with_capacity(code.len());
     let mut start = 0;
@@ -538,13 +542,13 @@ pub fn reorder(code: Vec<Instr>) -> Vec<Instr> {
         while end < code.len() && !pinned(&code[end]) && !targets.contains(&end) {
             end += 1;
         }
-        out.extend(reorder_block(&code[start..end]));
+        out.extend(reorder_block(&code[start..end], load_latency));
         start = end;
     }
     out
 }
 
-fn reorder_block(b: &[Instr]) -> Vec<Instr> {
+fn reorder_block(b: &[Instr], load_latency: u32) -> Vec<Instr> {
     let g: Vec<Node> = b
         .iter()
         .map(|i| {
@@ -556,7 +560,7 @@ fn reorder_block(b: &[Instr]) -> Vec<Instr> {
                 pred_writes: u.pred_writes.iter().map(|&p| p as u64).collect(),
                 predicated: i.pred != PT,
                 mem: memory(&i.op),
-                lat: expected_latency(&i.op),
+                lat: expected_latency(&i.op, load_latency),
             }
         })
         .collect();
@@ -576,8 +580,8 @@ pub struct Node {
 }
 
 impl Node {
-    pub fn new<R: Copy>(op: &OpR<R>) -> Node {
-        Node { reads: Vec::new(), writes: Vec::new(), pred_reads: Vec::new(), pred_writes: Vec::new(), predicated: false, mem: memory(op), lat: expected_latency(op) }
+    pub fn new<R: Copy>(op: &OpR<R>, load_latency: u32) -> Node {
+        Node { reads: Vec::new(), writes: Vec::new(), pred_reads: Vec::new(), pred_writes: Vec::new(), predicated: false, mem: memory(op), lat: expected_latency(op, load_latency) }
     }
 }
 

@@ -28,3 +28,4 @@ pub mod submission;
 pub mod texture_check;
 pub mod texels;
 pub mod tiled;
+pub mod tune;

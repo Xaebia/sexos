@@ -501,7 +501,7 @@ fn half_math_compiles_and_goes_to_the_oracle() {
 /// QMD size covers every slot, and the code goes to the nvdisasm oracle.
 #[test]
 fn spills_go_to_local_memory() {
-    let opts = sex_bobbin::Options { max_regs: 16 };
+    let opts = sex_bobbin::Options { max_regs: 16, ..Default::default() };
     let k = sex_bobbin::compile_with(&sex_bobbin::samples::float_math(), &opts).unwrap();
     save("lang_float_math_spilled", &k);
     assert_eq!(k.regs, 16);

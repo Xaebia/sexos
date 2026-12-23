@@ -117,6 +117,14 @@ impl Gpu {
                 let a = (self.sem[0] as u64) << 32 | self.sem[1] as u64;
                 let p = self.sem[2];
                 self.w32(a, p);
+                if v >> 28 & 1 == 0 {
+                    // FOUR_WORDS: the time in nanoseconds at byte 8. This clock only
+                    // knows how many instructions ran.
+                    assert_eq!(a % 16, 0, "a four-word report's address");
+                    self.w32(a + 4, 0);
+                    self.w32(a + 8, self.instrs as u32);
+                    self.w32(a + 12, (self.instrs >> 32) as u32);
+                }
             }
             _ => {}
         }
@@ -1722,7 +1730,7 @@ fn shader_language_kernels_run() {
 /// and every result must still match.
 #[test]
 fn shader_language_kernels_run_with_spills() {
-    let spilled = run_lang(&sex_bobbin::Options { max_regs: 16 });
+    let spilled = run_lang(&sex_bobbin::Options { max_regs: 16, ..Default::default() });
     assert!(spilled >= 3, "only {spilled} kernels spilled");
 }
 
@@ -1959,4 +1967,38 @@ fn zebra_add_adds_in_place() {
     for i in 0..300 {
         assert_eq!(f32::from_bits(got[i]), i as f32 * 0.5 + (1.0 - i as f32), "y[{i}]");
     }
+}
+
+/// Self-tuning on Zebra's Q4_K product: every kernel tried gives the same bits, and the
+/// one kept is not slower by the simulator's clock (instructions run).
+#[test]
+fn tuning_keeps_the_fastest_kernel_that_agrees() {
+    let spirv = sex_bobbin::spirv::words_from_bytes(include_bytes!("zebra/matvec_q4k.spv")).unwrap();
+    let words = |b: &[u8]| -> Vec<u32> { b.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect() };
+    let (w, x) = (words(include_bytes!("zebra/matvec_q4k.w.in.bin")), words(include_bytes!("zebra/matvec_q4k.x.in.bin")));
+    let setup = sex_satin::push::ComputeSetup { local_memory: VA + 0x2f_0000, local_memory_bytes: 0x1_0000, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = sex_satin::device::Device::new(SimQueue(Gpu::new()), VA + 0x1000, 0x2e_0000, setup).unwrap();
+    let before = dev.used();
+    let [wb, xb, out] = [w.len(), x.len(), 8].map(|n| dev.create_buffer(n as u64 * 4).unwrap());
+    dev.write(&wb, 0, &w).unwrap();
+    dev.write(&xb, 0, &x).unwrap();
+    let (p, r) = sex_satin::tune::tune(
+        &mut dev,
+        &spirv,
+        &mut |c, dev, p| c.dispatch(dev, p, &[&wb, &xb, &out], &[512, 6], [2, 1, 1]),
+        &mut |dev| {
+            let mut o = vec![0; 8];
+            dev.read(&out, 0, &mut o)?;
+            Ok(o)
+        },
+    )
+    .unwrap();
+    eprintln!("[satin.tune] {} -> {} instructions run, {:?}, {} tried", r.first.ns, r.kept.ns, r.kept.tuning, r.trials.len());
+    assert!(r.trials.len() >= 6 && r.trials.iter().all(|t| t.same), "{:?}", r.trials);
+    assert!(r.kept.ns <= r.first.ns);
+    dev.destroy_pipeline(p).unwrap();
+    for b in [wb, xb, out] {
+        dev.destroy_buffer(b).unwrap();
+    }
+    assert_eq!(dev.used(), before);
 }

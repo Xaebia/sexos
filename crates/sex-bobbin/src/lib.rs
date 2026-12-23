@@ -21,7 +21,7 @@ pub mod spirv;
 pub mod tensor;
 
 pub use gfx1151::RadeonKernel;
-pub use lower::{compile, compile_with, ImageKind, ImagePair, ImageSlot, Kernel, Options};
+pub use lower::{compile, compile_with, ImageKind, ImagePair, ImageSlot, Kernel, Options, Tuning};
 pub use rdna35::compile_gfx1151;
 
 /// Satin's root constant buffer (bound as c[0x0]) as compiled shaders read it.

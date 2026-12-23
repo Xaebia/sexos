@@ -583,6 +583,21 @@ impl Commands {
         Ok(())
     }
 
+    /// `vkCmdWriteTimestamp` once everything before has finished: the GPU's clock, in
+    /// nanoseconds, goes to words 2 and 3 of the 16 bytes at `at` in `b`; word 0 becomes 1.
+    pub fn timestamp(&mut self, b: &Buffer, at: u64) -> Result<(), Error> {
+        if at % 16 != 0 || b.va % 16 != 0 || at + 16 > b.bytes {
+            return Err(Error::Bindings);
+        }
+        self.barrier()?;
+        let mut buf = [0u32; 8];
+        let mut p = Push::new(&mut buf);
+        push::write_timestamp(&mut p, b.va + at, 1)?;
+        let n = p.len();
+        self.words.extend_from_slice(&buf[..n]);
+        Ok(())
+    }
+
     pub fn len(&self) -> usize {
         self.words.len()
     }
