@@ -39,7 +39,7 @@ use sex_gpu_nv::pte::Aperture;
 use super::{
     compute_child::{command_spans, log_allocation_reply, reserve_route_for, CONTEXT_VA},
     graphics_fresh_vas::{
-        read, stage_pages, stop_fresh_gr_channel,
+        read, stage_pages, stop_fresh_gr_channel, GOLDEN_CHANNEL,
     },
     vtd_guard::{self, check_events, GuardClock},
     Bar0,
@@ -1298,25 +1298,20 @@ impl LiveNvkV3<'static> {
                 Err(error) => log!("{} phase=release_teardown slot={} error={:?} claim=retained", LABEL, slot, error),
             }
         }
+        // The golden GR channel (FRESH_CLIENT) was never torn down, and with it alive
+        // the GSP unload RPC went unanswered (x17 v608). GUESS from that run: RM wants
+        // every client's channel gone before UNLOADING_GUEST_DRIVER.
+        let stop = stop_fresh_gr_channel(session, bar0, &mut self.clock, rm_tree::FRESH_CLIENT, GOLDEN_CHANNEL);
+        let quiet = lane_quiet(session, bar0, &mut self.clock, vtd_guard::QUIET_MS);
+        let root = session.free_receipt(bar0, &mut self.clock, rm_tree::FRESH_CLIENT, rm_tree::FRESH_CLIENT);
+        let freed = root.as_ref().is_ok_and(|r| *r == FreeReply::Object {
+            client: rm_tree::FRESH_CLIENT, object: rm_tree::FRESH_CLIENT });
+        let after = lane_quiet(session, bar0, &mut self.clock, vtd_guard::QUIET_MS);
+        log!("{} phase=release_golden client={:#x} stop={:?} quiet={:?} root={:?} freed={} quiet_after={:?}",
+            LABEL, rm_tree::FRESH_CLIENT, stop, quiet.is_ok(), root, freed as u8, after.is_ok());
     }
 }
 
-/// Moonshot #5 experiment B (lab only): after the observed Xid 13 robust-channel
-/// notice on the program-slot-1 NVK channel, send the cheapest per-channel RM
-/// controls and retry the same v3 WaitPoint once.
-///
-/// Everything here is a measurement, not a recovery claim: the sequence only
-/// runs when `rc_fault::route` names exactly ProgramSlot 1 for a `WaitPoint`
-/// that returned `v3::LOST` while `first_fault` was set. Every outcome is
-/// logged under `[nvidia.nvk.fault.retry]` with the exact RM reason:
-///   phase=notice         route accepted (slot/chid/exception/scope)
-///   phase=reset_channel  cmd=0xc36f0102, ok+reply or err+reason
-///   phase=clear_faulted  cmd=0x20801113, ok+reply or err+reason
-///   phase=retried        reply value after consuming the notice
-/// Any failed step leaves `first_fault` set and returns LOST (the old path).
-/// A successful reset is NOT proof that the channel is usable: the retried
-/// WaitPoint's value (WAIT_DONE=0, WAIT_AGAIN=1, LOST=0xfffffffffffffffb) is the
-/// observation the x17 run is looking for.
 /// Initialize the production NVK v3 channel, dynamic GA104 page-table pool,
 /// GDDR6 VRAM allocator, and `nvk_v3_fixture::Service` on `ProgramSlot::new(1)`
 /// without panicking or parking on unsupported hardware.
