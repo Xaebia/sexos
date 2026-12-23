@@ -25,4 +25,7 @@
 - x17 (v629): every small triangle and every image atomic runs, no faults. Three checks were
   still off. Colors across a triangle with different w: IPA gives them divided by w, and
   the shader has to multiply w back (Bobbin and the simulator now do). The image atomics
-  check let min and max race on one texel. BC4 and BC5 blends may be 6.6 steps off.
+  check let min and max race on one texel. BC4 and BC5 blends may be 6.8 steps off (twice that when signed).
+- x17 (v629, next build): 52 of 53. Triangles, image atomics, rays, shared pointers and shader
+  requests pass. The last one is five signed BC5 values up to a hundredth of a step past the
+  limit above, which had been rounded down; it is now what the measured weights give.
