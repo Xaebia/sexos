@@ -1,0 +1,60 @@
+# PR 1729: Megawave 6 Lane P5 remaining gaps (#1557).
+# Short unattended per-PR check; the full 7-day soak runs via
+#   python3 scripts/x17/soak_7day.py --hours 168 --out x17-checks/p5-7day
+# and scripts/x17/checks/soak-7day.toml.
+name = "pr-1729"
+about = "Spindle score soak telemetry, core service-state, clean crashes, and boot hw report"
+proof = "P5"
+
+[[step]]
+send = "score soak"
+wait = 8
+expect = [
+  'score soak free_frames=\d+ free_pages=\d+ heap_kib=\d+ heap_blocks=\d+',
+  'score soak\.pool lent_pages=\d+ packed_pages=\d+ store_pages=\d+',
+  'score soak\.domains domains=[1-9]\d* pd_mem_pages=\d+ handles=\d+',
+  'score soak\.io open_fds=\d+ restarts=\d+ uptime_ms=\d+',
+]
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'open_fds=na', 'Usage: score']
+
+[[step]]
+send = "score mem"
+wait = 6
+expect = ['score mem free_mib=\d+ kernel_heap_kib=\d+ programs_mib=\d+ programs_peak_mib=\d+']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "service-state shell"
+wait = 6
+expect = ['shell: Live, generation [1-9]\d*']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'unavailable']
+
+[[step]]
+send = "service-state display"
+wait = 6
+expect = ['display: Live, generation [1-9]\d*']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'unavailable']
+
+[[step]]
+send = "service-state files"
+wait = 6
+expect = ['files: Live, generation [1-9]\d*']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'unavailable']
+
+[[step]]
+send = "service-state network"
+wait = 6
+expect = ['network: Live, generation [1-9]\d*']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'unavailable']
+
+[[step]]
+send = "crashes"
+wait = 6
+expect = ['Nothing has crashed\.']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'service fault', 'kernel stopped']
+
+[[step]]
+send = "hw"
+wait = 8
+expect = ['lines from \d+ KiB of the boot log']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'not available']

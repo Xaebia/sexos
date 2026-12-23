@@ -29,8 +29,19 @@ static mut TABLES: Vec<Option<Table<Node>>> = Vec::new();
 fn table(index: usize) -> &'static mut Table<Node> {
     let tables = unsafe { &mut *core::ptr::addr_of_mut!(TABLES) };
     if tables.len() <= index { tables.resize_with(index + 1, || None); }
-    // A table after a restart of Files starts its numbers elsewhere.
-    tables[index].get_or_insert_with(|| Table::new(sex_pdx::get_ticks() as u32))
+    // A table after a restart of Files mixes epoch and ticks so old handles stay dead.
+    tables[index].get_or_insert_with(|| {
+        let seed = crate::handle_table::epoch_seed(
+            sex_pdx::crash_log::restarts(),
+            sex_pdx::get_ticks() as u32,
+        );
+        Table::new(seed)
+    })
+}
+/// Total open file handles currently held across all client tables.
+pub(super) fn total_open() -> usize {
+    let tables = unsafe { &*core::ptr::addr_of!(TABLES) };
+    tables.iter().flatten().map(|t| t.open()).sum()
 }
 /// The client at `index` is a new run: the run before it left nothing open.
 pub(super) fn forget(index: usize) {

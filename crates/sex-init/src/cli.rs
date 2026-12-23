@@ -11,6 +11,7 @@
 //! - `sv boot-plan`
 //! - `sv doctor`
 //! - `sv fix`
+//! - `sv matrix`
 //! - `sv config`
 
 use alloc::format;
@@ -35,6 +36,7 @@ pub enum SvCommand {
     BootPlan,
     Doctor,
     Fix,
+    Matrix,
     Config,
 }
 
@@ -69,7 +71,7 @@ pub fn parse_command(input: &str) -> Result<SvCommand, SvError> {
     }
     let Some(&sub) = parts.first() else {
         return Err(SvError::Usage(
-            "sv <status|enable|disable|up|down|restart|boot-plan|doctor|fix|config> [name]".to_string(),
+            "sv <status|enable|disable|up|down|restart|boot-plan|doctor|fix|matrix|config> [name]".to_string(),
         ));
     };
 
@@ -129,9 +131,10 @@ pub fn parse_command(input: &str) -> Result<SvCommand, SvError> {
         "boot-plan" | "plan" => Ok(SvCommand::BootPlan),
         "doctor" | "check" => Ok(SvCommand::Doctor),
         "fix" | "repair" => Ok(SvCommand::Fix),
+        "matrix" | "restart-matrix" => Ok(SvCommand::Matrix),
         "config" | "dump" => Ok(SvCommand::Config),
         other => Err(SvError::Usage(format!(
-            "unknown subcommand '{}' (expected status|enable|disable|up|down|restart|boot-plan|doctor|fix|config)",
+            "unknown subcommand '{}' (expected status|enable|disable|up|down|restart|boot-plan|doctor|fix|matrix|config)",
             other
         ))),
     }
@@ -213,6 +216,7 @@ pub fn execute(
             let report = Doctor::fix(table, supervisor, quiet_desktop);
             Ok(report.format_repairs())
         }
+        SvCommand::Matrix => Ok(crate::restart_matrix::format_matrix_report(table)),
         SvCommand::Config => Ok(table.to_cfg_string()),
     }
 }

@@ -342,6 +342,19 @@ pub extern "C" fn trampoline_main() {
             reply_fast_queued!(caller,word);
             continue;
         }
+        if msg.type_id==sex_pdx::fs::OP_OPEN_FD_COUNT{
+            let authorized = (caller == 3 || crate::spindle_history::live(caller))
+                && msg.arg0 == 0
+                && msg.arg1 == 0
+                && msg.arg2 == 0;
+            let reply = if authorized {
+                crate::fs_service::open_fd_count()
+            } else {
+                sex_pdx::fs::OP_OPEN_FD_COUNT_DENIED
+            };
+            reply_fast_queued!(caller, reply);
+            continue;
+        }
         if msg.type_id==sex_pdx::autofill::IDENTIFY {
             if caller==3&&msg.caller_task==3&&msg.arg1<6&&msg.arg2==0 {
                 if let Some(subject)=sex_pdx::autofill::Subject::decode(msg.arg0){let word=crate::fs_service::autofill_identity(subject,msg.arg1 as usize);reply_fast_queued!(caller,word);}

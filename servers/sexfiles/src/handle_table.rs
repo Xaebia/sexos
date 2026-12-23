@@ -11,6 +11,13 @@ const INDEX_BITS: u32 = 10;
 const GEN_MASK: u32 = (1 << (24 - INDEX_BITS)) - 1;
 pub const MAX: usize = (1 << INDEX_BITS) - 1;
 
+/// Partitions the 14-bit generation seed into 8 restart-epoch bits (`6..14`) and
+/// 6 sub-second tick bits (`0..6`) so consecutive restarts (`restarts` vs `restarts + 1`)
+/// never collide in 14-bit space regardless of elapsed ticks.
+pub const fn epoch_seed(restarts: u64, ticks: u32) -> u32 {
+    ((restarts as u32) << 6) | (ticks & 0x3F)
+}
+
 struct Slot<N> { gen: u32, node: Option<N> }
 pub struct Table<N> { slots: Vec<Slot<N>>, open: usize, seed: u32 }
 

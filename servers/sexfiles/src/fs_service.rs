@@ -2868,3 +2868,8 @@ pub fn restricted_storage<T>(action:impl FnOnce(&mut Fs<'static,Disk>)->Result<T
     unsafe{UNCOMMITTED=0;}
     action(fs)
 }
+
+/// Total live open file handles across all client tables (for `OP_OPEN_FD_COUNT`).
+pub(crate) fn open_fd_count() -> u64 {
+    handles::total_open() as u64
+}
