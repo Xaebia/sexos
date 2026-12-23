@@ -24,5 +24,11 @@ Removed: the `lab-nvk-fault-reset` build. Its retry never completed on the x17.
 The reset order and reusing a lane's memory come from the kernel lanes thread's rewrite of
 drafts #1658 and #1664 to #1667 (64 forced faults in one boot on the x17, v605).
 
-Checked: host tests and the x86_64-sex build. Not yet run on the x17
+x17 v623: Doom started beside Fernbank 3 of 3 times without a fault, and Fernbank went on
+through two faults of another program. The faulted lanes did not come back (2 of 2): GSP-RM
+announces one fault several times, and a repeat during the teardown counted as a new one.
+Repeats that name a lane under repair are now dropped, and a teardown or reopening fails
+only on its own lane's fault. That fix has not run on the x17 yet
+
+Checked: host tests and the x86_64-sex build
 (`scripts/x17/checks/pr-rtx-queue-per-app.toml`).
