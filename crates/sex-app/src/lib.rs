@@ -358,6 +358,26 @@ impl Window {
     /// The width and height of the window's pixel area, as Shell last reported it
     /// (see [`Event::Resize`]). Pixels shown beyond it are cut off.
     pub fn size(&self) -> (usize, usize) { self.size }
+    /// Query the active display panel's real mode refresh rate in Hz from `sexdisplay`
+    /// (e.g. `360` on x17, `240`, `144`, or `60`), never assuming a fixed 60 Hz.
+    pub fn panel_refresh_hz(&self) -> u32 {
+        if let Ok(word) = pdx_call_checked(
+            SLOT_DISPLAY,
+            sex_pdx::gpu_direct::OP_SWAPCHAIN_QUERY_CAPS,
+            self.surface,
+            0,
+            0,
+        ) {
+            // Error codes set bit 63; valid packed caps pack max_refresh_hz in [63:48].
+            if (word & (1u64 << 63)) == 0 {
+                let hz = ((word >> 48) & 0xffff) as u32;
+                if (30..=u32::from(sex_pdx::gpu_direct::MAX_REFRESH_HZ)).contains(&hz) {
+                    return hz;
+                }
+            }
+        }
+        60
+    }
     /// Asks Shell for keys it otherwise keeps (`sex_pdx::app_key::DESKTOP_KEYS`: Tab,
     /// backtick, F1-F10, F12, Scroll Lock, Insert; F11 stays Shell's) and/or numpad marks
     /// (`KEYPAD`: [`Key::keypad`]). Lasts for this run; ask again to change it.
