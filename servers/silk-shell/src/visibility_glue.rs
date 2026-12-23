@@ -1,7 +1,7 @@
 //! Tells each program when the person can no longer see its window, and when they can
 //! again (`sex_pdx::app_visibility`), so a hidden player or downloader can pause.
 //! Checked a few times a second; a program hears only changes, and a new window starts
-//! shown.
+//! shown. The GPU service hears which program the person is using (`FRONT_OP`).
 use sex_pdx::app_visibility::{self as vis, Why};
 
 /// How often the windows are looked at, in milliseconds.
@@ -10,6 +10,9 @@ static mut LAST_LOOK: u64 = 0;
 /// What each program row was last told: (target, task, hidden-why, delivered).
 const ROWS: usize = sex_pdx::app_lifecycle::SLOTS.len();
 static mut TOLD: [Option<(u32, u32, Option<Why>)>; ROWS] = [None; ROWS];
+
+/// The program the GPU service was last told is in front (0: none).
+static mut FRONT: u32 = 0;
 
 /// Why the window with surface `sid` cannot be seen now, or None when it can.
 unsafe fn hidden_why(sid: u64, alt_sid: Option<u64>) -> Option<Why> {
@@ -37,6 +40,7 @@ pub unsafe fn poll() {
     let now = sex_pdx::get_ticks();
     if now.wrapping_sub(LAST_LOOK) < EVERY_MS { return; }
     LAST_LOOK = now;
+    let mut front = 0;
     let told = &mut *core::ptr::addr_of_mut!(TOLD);
     for (i, slot) in (*core::ptr::addr_of!(crate::APP_CUSTODY)).iter().enumerate().take(ROWS) {
         let Some(e) = slot.filter(|e| !e.dead && !e.retired && !e.close_pending) else { told[i] = None; continue };
@@ -44,6 +48,8 @@ pub unsafe fn poll() {
         // A new run (another target or task in this row) starts shown.
         let before = match told[i] { Some((t, k, why)) if t == e.target && k == e.task => why, _ => None };
         let now_why = hidden_why(e.surface, e.shell_surface());
+        let focus = crate::FOCUSED_SURFACE_ID;
+        if now_why.is_none() && (e.surface == focus || e.shell_surface() == Some(focus)) { front = e.target; }
         if now_why == before { told[i] = Some((e.target, e.task, before)); continue; }
         let (status, _) = crate::pdx_call(row.close_slot, crate::OP_HID_EVENT, vis::wire(now_why), 0, vis::CLASS);
         // A full queue is tried again at the next look.
@@ -51,5 +57,11 @@ pub unsafe fn poll() {
         told[i] = Some((e.target, e.task, now_why));
         sex_pdx::serial_record!("[shell.program.visibility] pd={} task={} shown={} why={} status={}",
             e.target, e.task, now_why.is_none() as u8, now_why.map_or("-", Why::name), status);
+    }
+    if front != FRONT {
+        use sex_pdx::nvidia_gpu as gpu;
+        // Without an NVIDIA GPU there is no route, and nothing to tell.
+        let (status, _) = crate::pdx_call(gpu::SHELL_FRONT_SLOT, gpu::FRONT_OP, front as u64, 0, 0);
+        if status != sex_pdx::ERR_SERVICE_NOT_READY { FRONT = front; }
     }
 }

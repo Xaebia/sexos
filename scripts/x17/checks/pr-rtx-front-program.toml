@@ -1,0 +1,20 @@
+# Needs the NVIDIA entry (`boot once nvidia`) and the GPU service up.
+name = "pr-rtx-front-program"
+about = "The program with the focus gets the GPU first. This checks that the firmware takes the levels. By hand after this: Fernbank and Doom side by side, 30 s with Doom in front and 30 s with Fernbank in front; note both frame rates each time. The front one should lose less than on an image without this change."
+proof = "P3"
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['driver_held|rm\.ready']
+
+[[step]]
+send = "hw phase=front"
+wait = 6
+expect = ['phase=front slot=\d+ level=0 result=Ok']
+forbid = ['phase=front .*result=Err']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

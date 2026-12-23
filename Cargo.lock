@@ -5069,6 +5069,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpufault"
+version = "0.1.0"
+dependencies = [
+ "sex-app",
+ "sex-pdx",
+ "sex-satin",
+ "sex-satin-v3",
+]
+
+[[package]]
 name = "grep"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

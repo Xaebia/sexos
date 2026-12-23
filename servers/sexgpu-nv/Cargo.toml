@@ -105,11 +105,6 @@ diagnostic-nvk-program-irq = ["diagnostic-nvk-program-channels"]
 # Production NVK v3 service integrated into gpu-clean-release / serve_until_release.
 # (The standalone two-program proof remains opt-in under `diagnostic-nvk-program-channels`.)
 nvk-program-service = ["diagnostic-ga104-flush-page"]
-# Moonshot #5 experiment B (lab only, no hardware proof yet): when the
-# observed Xid 13 RC notice arrives on the ProgramSlot 1 NVK channel, try
-# RESET_CHANNEL 0xc36f0102 then FIFO_CLEAR_FAULTED_BIT 0x20801113, consume
-# the notice, and retry the same WaitPoint once. Not in any default build.
-lab-nvk-fault-reset = []
 diagnostic-compute-gr-mesa-add-one = ["diagnostic-compute-gr-fresh-token"]
 diagnostic-compute-gr-vram-add-one = ["diagnostic-compute-gr-fresh-token"]
 nvk-submit-service = ["diagnostic-compute-gr-mesa-add-one"]
