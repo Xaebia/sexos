@@ -166,6 +166,9 @@ pub(super) struct Service<'a> {
     /// GPFIFO fetch index last seen with work pending, and since when (ticks).
     stall_get: u32,
     stall_since: u64,
+    probe_at: u64,
+    behind_since: u64,
+    behind_mark: u64,
 }
 
 struct ServiceRings<'s> {
@@ -252,6 +255,8 @@ impl ServiceGpu<'_, '_> {
 const ROOM_MS: u64 = 1_000;
 /// How long the GPU may fetch nothing while work is published before the channel is lost.
 const STALL_MS: u64 = 5_000;
+/// How often kick() looks at the channel's fetch state and every context's progress.
+const PROBE_MS: u64 = 1_000;
 
 impl Gpu for ServiceGpu<'_, '_> {
     fn exec(&mut self, _: usize, va: u64, bytes: u32, no_prefetch: bool) -> Result<(), ()> {
@@ -475,6 +480,9 @@ impl<'a> Service<'a> {
             wait_done_count: 0,
             stall_get: u32::MAX,
             stall_since: 0,
+            probe_at: 0,
+            behind_since: 0,
+            behind_mark: u64::MAX,
         })
     }
 
@@ -1141,6 +1149,58 @@ impl<'a> Service<'a> {
         0
     }
 
+    /// Once a second while work is outstanding: the channel's fetch state (or why
+    /// it could not be read) and each context's completed/sealed point. When the
+    /// GPU has fetched everything (get == put) yet a context's release word has
+    /// not moved for STALL_MS, the engine is stuck inside the last fetched entry:
+    /// that entry is named and the channel is lost (x17 v613: Fernbank frames=0,
+    /// queue head 106, no channel_stalled line).
+    fn probe(&mut self, bar0: &mut Bar0, now: u64, caller_pd: u32, slot: usize) -> Option<u64> {
+        let mut behind = 0u64;
+        let mut line = alloc::string::String::new();
+        for k in 0..MAX_CONTEXTS {
+            let Some(c) = self.contexts[k] else { continue };
+            let sealed = self.queues.sealed(c.slot).unwrap_or(0);
+            let done = self.completed(k);
+            if done < sealed {
+                behind = behind.wrapping_add(sealed - done).wrapping_add((done & 0xffff) << 16 | k as u64);
+                let _ = core::fmt::Write::write_fmt(&mut line, format_args!(" ctx{}={}/{}", k, done, sealed));
+            }
+        }
+        if behind == 0 {
+            self.behind_mark = u64::MAX;
+            return None;
+        }
+        let state = self.channel.fifo_state(bar0);
+        let fetched_all = matches!(state, Ok((get, put, _)) if get == put);
+        if behind != self.behind_mark || !fetched_all {
+            self.behind_mark = behind;
+            self.behind_since = now;
+        }
+        let ms = now.wrapping_sub(self.behind_since);
+        match state {
+            Ok((get, put, _)) => {
+                let last = self.channel.entry_at(get.wrapping_sub(1));
+                log!(
+                    "{} phase=progress get={} put={} staged_put={} last_entry={:#018x} va={:#x} dwords={} behind_ms={}{} caller={} slot={}",
+                    LABEL, get, put, self.channel.put(), last,
+                    (last & 0xffff_fffc) | (((last >> 32) & 0xff) << 32), (last >> 42) & 0x1f_ffff,
+                    ms, line.as_str(), caller_pd, slot
+                );
+            }
+            Err(error) => log!(
+                "{} phase=progress fifo_state=Err({:?}) staged_put={} behind_ms={}{} caller={} slot={}",
+                LABEL, error, self.channel.put(), ms, line.as_str(), caller_pd, slot
+            ),
+        }
+        if fetched_all && ms > STALL_MS {
+            log!("{} phase=engine_stalled ms={}{} caller={} slot={}", LABEL, ms, line.as_str(), caller_pd, slot);
+            self.behind_mark = u64::MAX;
+            return Some(v3::LOST);
+        }
+        None
+    }
+
     fn kick(
         &mut self,
         session: &mut Session<'_, '_>,
@@ -1156,8 +1216,14 @@ impl<'a> Service<'a> {
         // A channel whose GPU fetch index stops with work published (x17 v611: head
         // 106 for 60 s, 4.3 million kicks) is lost after STALL_MS rather than waited
         // on for good; the line names the entry it is stuck behind.
+        let now = sex_pdx::get_ticks();
+        if now.wrapping_sub(self.probe_at) >= PROBE_MS {
+            self.probe_at = now;
+            if let Some(lost) = self.probe(bar0, now, caller_pd, slot) {
+                return lost;
+            }
+        }
         if let Ok((get, put, entry)) = self.channel.fifo_state(bar0) {
-            let now = sex_pdx::get_ticks();
             if get == put || get != self.stall_get {
                 self.stall_get = if get == put { u32::MAX } else { get };
                 self.stall_since = now;
