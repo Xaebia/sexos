@@ -376,6 +376,12 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
     }
 
     fn exec(&mut self, _: usize, va: u64, bytes: u32, no_prefetch: bool) -> Result<(), ()> {
+        // The GPU would fault fetching it, and GSP-RM's recovery from that has taken a long
+        // job of another program with it (Fernbank, x17 v627 to v631).
+        if self.vas.has_dynamic_pool() && !self.pins.covers(self.caller_pd, va, u64::from(bytes)) {
+            log!("{} phase=exec_refused caller={} va={:#x} bytes={:#x} why=not_bound", LABEL, self.caller_pd, va, bytes);
+            return Err(());
+        }
         let entry = push::exec_entry(va, bytes, no_prefetch).ok_or(())?;
         self.room()?;
         self.channel.stage_entry(self.bar0, entry).map_err(|_| ())
@@ -1885,9 +1891,12 @@ impl<'a> Service<'a> {
         }
 
         if unmap_ok {
-            // SAFETY: the program's work has drained and all its mappings are gone.
-            if let Err(error) = unsafe { self.vas.forget_own(bar0, clock) } {
-                log!("{} phase=own_addresses_kept caller={} reason={}", LABEL, caller, error);
+            // The caller still counts. Its work has drained and its mappings are gone.
+            if self.active_client_count() <= 1 {
+                // SAFETY: as above, and nobody else has anything mapped here.
+                if let Err(error) = unsafe { self.vas.forget_all(bar0, clock) } {
+                    log!("{} phase=tables_kept caller={} reason={}", LABEL, caller, error);
+                }
             }
             let mut objects = [0u64; sex_gpu_nv::vas_map::MAX_PINS];
             let mut count = 0;
