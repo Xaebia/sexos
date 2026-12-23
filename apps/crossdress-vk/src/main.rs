@@ -370,7 +370,7 @@ impl Host for Program {
         VK_LAST.store(args[0], Relaxed);
         let loud = n < LOGGED_CALLS || n % 1000 == 0;
         if loud { log(&format!("[crossdress.vk.call] n={n} {} slots={:#x}", command_name(args[0]), args[1])); }
-        let r = self.bridge.call(&mut CellMem(cell), &mut self.nvk, args[0], args[1]);
+        let r = self.bridge.call_batched(&mut CellMem(cell), &mut self.nvk, args[0], args[1], args[2], args[3]);
         self.give(cell);
         VK_DONE.fetch_add(1, Relaxed);
         if loud { log(&format!("[crossdress.vk.done] n={n} result={r:#x} lent={}", self.given.len())); }

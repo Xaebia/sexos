@@ -45,6 +45,10 @@ use tables::{cmd, BY_STYPE, COMMANDS, EXTENSIONS, STRUCTS};
 pub const QUERY_COMMAND: u64 = 0x8000_0001;
 /// The version of this call interface; the guest DLL refuses to start on another.
 pub const QUERY_VERSION: u64 = 0x8000_0002;
+/// Host call: nothing but the recorded commands that come with it.
+pub const FLUSH: u64 = 0x8000_0003;
+/// The most words of recorded commands one call may bring (the guest's list is 64 Ki words).
+pub const BATCH_WORDS_MAX: u64 = 1 << 20;
 pub const VERSION: u64 = 1;
 
 pub const VK_SUCCESS: i32 = 0;
@@ -84,6 +88,8 @@ pub trait Platform {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
     pub calls: u64,
+    /// Of those, commands the guest recorded and sent along with a later call.
+    pub batched: u64,
     /// Calls refused before they reached the driver (unreadable arguments, no such command).
     pub refused: u64,
     /// Bytes copied out of the cell.
@@ -188,6 +194,26 @@ pub struct Bridge {
 
 impl Bridge {
     pub fn new() -> Bridge { Bridge::default() }
+
+    /// The host side of the guest DLL's call as a cell makes it: first the commands the
+    /// guest recorded since its last call (`words` 8-byte words at `batch_va`: entries of
+    /// {index | slot count << 32, entry length in words}, slots, copied data), in their
+    /// order, then command `index` itself. Returns what goes to RAX.
+    pub fn call_batched(&mut self, mem: &mut impl GuestMem, plat: &mut impl Platform, index: u64, slots_va: u64, batch_va: u64, words: u64) -> u64 {
+        let mut at = 0u64;
+        while at + 2 <= words && words <= BATCH_WORDS_MAX {
+            let mut head = [0u8; 16];
+            if !mem.read(batch_va + at * 8, &mut head) { self.counters.refused += 1; break; }
+            let (first, len) = (u64::from_le_bytes(head[..8].try_into().unwrap()), u64::from_le_bytes(head[8..].try_into().unwrap()));
+            // An entry that does not fit what the guest said it recorded ends the list.
+            if len < 2 + (first >> 32) || at + len > words { self.counters.refused += 1; break; }
+            self.counters.batched += 1;
+            self.call(mem, plat, first & 0xFFFF_FFFF, batch_va + (at + 2) * 8);
+            at += len;
+        }
+        if index == FLUSH { return 0; }
+        self.call(mem, plat, index, slots_va)
+    }
 
     /// The host side of the guest DLL's one call: command `index`, arguments in 8-byte
     /// slots at guest address `slots_va`. Returns what goes to RAX.

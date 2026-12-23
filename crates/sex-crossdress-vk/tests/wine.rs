@@ -26,7 +26,7 @@ impl sex_crossdress::process::Host for Program {
     fn sleep(&mut self, _: u32) {}
     fn callback(&mut self, n: u32, args: [u64; 4], cell: &mut Cell) -> u64 {
         if n != VULKAN_CALLBACK { return 0; }
-        self.bridge.call(&mut CellMem(cell), &mut self.vulkan, args[0], args[1])
+        self.bridge.call_batched(&mut CellMem(cell), &mut self.vulkan, args[0], args[1], args[2], args[3])
     }
 }
 

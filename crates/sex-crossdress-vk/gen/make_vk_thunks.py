@@ -702,6 +702,44 @@ def main():
         w.append("#include \"vulkan_guest.h\"")
         w.append("")
         live = [c for c in cmds if c["kind"] in ("plain", "special")]
+
+        def deferred(c):
+            """For a command the guest may record instead of sending at once: its pointer
+            arguments as (slot, bytes expression). None when it must go at once.
+            Recordable: a plain vkCmd* that returns nothing and whose pointers are inputs of
+            a size the arguments give, to data without pointers of its own."""
+            ps = c["params"]
+            if c["kind"] != "plain" or not c["name"].startswith("vkCmd") or c["ret"] != 0 or "Multi" in c["name"]:
+                return None
+            if not ps or ps[0]["kind"] != ("Val",):
+                return None
+            out = []
+            for k, r in enumerate(ps):
+                kind = r["kind"]
+                if kind[0] in ("Val", "F32"):
+                    continue
+                if kind[0] == "InData":
+                    size = kind[1]
+                elif kind[0] == "InStruct":
+                    st = reg.struct(kind[1])
+                    if st["fixups"]:
+                        return None
+                    size = st["layout"][0]
+                else:
+                    return None
+                n = r["len"]
+                if n[0] == "One":
+                    count = "1"
+                elif n[0] == "Const":
+                    count = str(n[1])
+                elif n[0] == "Param" and ps[n[1]]["kind"] == ("Val",):
+                    count = "(uint64_t)a%d" % n[1] if (n[2], n[3]) == (0, 1) else "((uint64_t)a%d + %d) / %d" % (n[1], n[2], n[3])
+                else:
+                    return None
+                out.append((k, "%dull * (%s)" % (size, count)))
+            return out
+
+        deferred_count = 0
         for c in live:
             i = cmds.index(c)
             args = []
@@ -715,6 +753,16 @@ def main():
                     stores.append("(uint64_t)a%d" % k)
             ret = ctype[c["ret"]]
             body = "uint64_t s[%d] = {%s}; " % (max(1, len(stores)), ", ".join(stores) or "0")
+            copies = deferred(c)
+            if copies is not None:
+                # Recorded in the guest and sent with the next call that is not (one exit
+                # for many commands). The data its pointers name is copied now.
+                deferred_count += 1
+                if copies:
+                    body += "const struct crossdress_vk_copy c[%d] = {%s}; " % (len(copies), ", ".join("{%d, %s}" % x for x in copies))
+                body += "crossdress_vk_defer(%d, s, %d, %s, %d);" % (i, len(stores), "c" if copies else "0", len(copies))
+                w.append("CROSSDRESS_VK_EXPORT %s CROSSDRESS_VK_CALL %s(%s) { %s }" % (ret, c["name"], ", ".join(args) or "void", body))
+                continue
             call = "crossdress_vk_call(%d, s)" % i
             body += ("%s;" % call) if c["ret"] == 0 else ("return (%s)%s;" % (ret, call))
             w.append("CROSSDRESS_VK_EXPORT %s CROSSDRESS_VK_CALL %s(%s) { %s }" % (ret, c["name"], ", ".join(args) or "void", body))
@@ -724,6 +772,8 @@ def main():
             w.append("    {\"%s\", %d, (void (*)(void))%s}," % (c["name"], cmds.index(c), c["name"]))
         w.append("};")
         w.append("const uint32_t crossdress_vk_name_count = %d;" % len(live))
+        if a.report:
+            print("guest: %d of %d commands recorded and sent in batches" % (deferred_count, len(live)))
         open(a.guest, "w").write("\n".join(w) + "\n")
         open(a.guest.rsplit(".", 1)[0] + ".def", "w").write(
             "LIBRARY vulkan-1.dll\nEXPORTS\n" + "".join("    %s\n" % c["name"] for c in live) + "    vkGetInstanceProcAddr\n    vkGetDeviceProcAddr\n")

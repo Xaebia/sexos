@@ -62,7 +62,7 @@ impl sex_crossdress::process::Host for Program {
             self.presents += 1;
             if self.live && self.presents % 10 == 1 { println!("[vk.game] present {} at {} ms, {} Vulkan calls", self.presents, self.t0.elapsed().as_millis(), self.bridge.counters.calls); }
         }
-        self.bridge.call(&mut CellMem(cell), &mut self.vulkan, args[0], args[1])
+        self.bridge.call_batched(&mut CellMem(cell), &mut self.vulkan, args[0], args[1], args[2], args[3])
     }
 }
 
@@ -149,7 +149,7 @@ fn run(exe_name: &str, tag: &str, input: &[(u32, u32, u64, u64)], game: Option<G
     let text = String::from_utf8_lossy(&program.text).into_owned();
     for line in text.lines() { println!("[vk.{tag}.out] {line}"); }
     let c = program.bridge.counters;
-    println!("[vk.{tag}] stop={stop:?} calls={} refused={} threads={} switches={} syscalls={} exits={}", c.calls, c.refused, p.threads.len(), p.counters.switches, p.counters.syscalls, p.counters.exits);
+    println!("[vk.{tag}] stop={stop:?} calls={} batched={} refused={} threads={} switches={} syscalls={} exits={}", c.calls, c.batched, c.refused, p.threads.len(), p.counters.switches, p.counters.syscalls, p.counters.exits);
     for name in &program.stubs { println!("[vk.{tag}.stub] {name}"); }
     if game.is_some() { println!("[vk.{tag}] presents={} last_command={}", program.presents, sex_crossdress_vk::tables::COMMANDS.get(program.last).map_or("?", |c| c.name.trim_end_matches('\0'))); }
     if stop != Stop::Exited(0) { for (base, size) in &p.nt.modules { println!("[vk.{tag}] module {base:#x}+{size:#x}"); } }
