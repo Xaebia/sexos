@@ -16,3 +16,8 @@ Now:
 Kernel-mode code: 39,431 -> 39,435, under the ceiling.
 x17: `scripts/x17/checks/pr-rtx-front-program.toml`, then the frame rates described there.
 No speed measured yet.
+
+Also: `phase=time` now says `kick_us`, the time the service spends on the submits of that
+window. With `kicks` it gives the cost of one submit on the service's side, which decides
+how much a direct submit from the program would save. Today every sealed batch is one call
+that waits for its answer, because `Status.awake` is never set.

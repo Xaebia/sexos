@@ -201,6 +201,8 @@ pub(super) struct Service<'a> {
     time_queue_ms: u64,
     time_room_ms: u64,
     time_kicks: u64,
+    /// TSC ticks spent answering kicks, start to end.
+    time_kick_tsc: u64,
     time_wait_ms: u64,
     time_waits: u64,
     time_late_wakes: u64,
@@ -606,6 +608,7 @@ impl<'a> Service<'a> {
             time_queue_ms: 0,
             time_room_ms: 0,
             time_kicks: 0,
+            time_kick_tsc: 0,
             waiters: [None; MAX_CLIENTS],
             live: false,
             slept_out: false,
@@ -1423,12 +1426,14 @@ impl<'a> Service<'a> {
         if now.wrapping_sub(self.probe_at) >= PROBE_MS {
             if self.time_kicks != 0 {
                 log!(
-                    "{} phase=time window_ms={} bind_ms={} queue_ms={} room_ms={} kicks={} wait_ms={} waits={} late_wakes={}",
+                    "{} phase=time window_ms={} bind_ms={} queue_ms={} room_ms={} kicks={} kick_us={} wait_ms={} waits={} late_wakes={}",
                     LABEL, now.wrapping_sub(self.probe_at), self.time_bind_ms, self.time_queue_ms,
-                    self.time_room_ms, self.time_kicks, self.time_wait_ms, self.time_waits, self.time_late_wakes
+                    self.time_room_ms, self.time_kicks,
+                    self.time_kick_tsc / super::TSC_PER_US.load(super::Ordering::Relaxed).max(1),
+                    self.time_wait_ms, self.time_waits, self.time_late_wakes
                 );
                 (self.time_bind_ms, self.time_queue_ms, self.time_room_ms, self.time_kicks) = (0, 0, 0, 0);
-                (self.time_wait_ms, self.time_waits, self.time_late_wakes) = (0, 0, 0);
+                (self.time_wait_ms, self.time_waits, self.time_late_wakes, self.time_kick_tsc) = (0, 0, 0, 0);
             }
             self.probe_at = now;
             if let Some(lost) = self.probe(bar0, now, caller_pd, slot) {
@@ -1449,7 +1454,9 @@ impl<'a> Service<'a> {
                 return v3::LOST;
             }
         }
+        let began = super::rdtsc();
         let (drained, any_published) = self.drain_slot(session, bar0, clock, caller_pd, slot);
+        self.time_kick_tsc += super::rdtsc().wrapping_sub(began);
         self.kick_count = self.kick_count.wrapping_add(1);
         if self.kick_count <= 4 || self.kick_count % 65_536 == 0 || matches!(drained, Drain::Lost(_)) {
             log!(
