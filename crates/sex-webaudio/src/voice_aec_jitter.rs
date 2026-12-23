@@ -219,6 +219,8 @@ pub struct AdaptiveJitterBuffer {
     /// Whether the previous playout frame was PLC or Silence (triggers smooth
     /// recovery crossfade when real audio resumes).
     last_was_concealed: bool,
+    /// RTP sequence number of the last real (not concealed) frame played, for lip sync.
+    last_played_seq: Option<u16>,
     stats: JitterBufferStats,
 }
 
@@ -247,6 +249,7 @@ impl AdaptiveJitterBuffer {
             last_rx_seq: None,
             started: false,
             jitter_ms: 0.0,
+            last_played_seq: None,
             prev_rtp_timestamp: None,
             prev_arrival_ms: None,
             plc_history: vec![0.0; history_len],
@@ -279,6 +282,11 @@ impl AdaptiveJitterBuffer {
 
     /// Number of packets currently buffered awaiting playout.
     #[inline]
+    /// RTP sequence number of the last real frame [`Self::pop_frame`] played.
+    pub fn last_played_seq(&self) -> Option<u16> {
+        self.last_played_seq
+    }
+
     pub fn buffered_packets(&self) -> usize {
         self.queue.len()
     }
@@ -297,6 +305,7 @@ impl AdaptiveJitterBuffer {
         self.started = false;
         self.jitter_ms = 0.0;
         self.prev_rtp_timestamp = None;
+        self.last_played_seq = None;
         self.prev_arrival_ms = None;
         self.target_delay_ms = self.config.min_delay_ms;
         for s in &mut self.plc_history {
@@ -456,6 +465,7 @@ impl AdaptiveJitterBuffer {
             self.plc_gain = 1.0;
             self.last_output_sample = samples.last().copied().unwrap_or(0.0);
             self.last_was_concealed = false;
+            self.last_played_seq = Some(seq as u16);
             self.stats.packets_played += 1;
             return PlayoutFrame::Audio(samples);
         }
@@ -603,6 +613,12 @@ pub struct NlmsAecConfig {
     pub dtd_step_attenuation: f32,
     /// Minimum far-end energy below which adaptation freezes (default: `1e-6`).
     pub min_far_energy: f32,
+    /// Per-sample multiplicative leakage factor in `(0.9, 1.0]` preventing slow
+    /// weight drift during long calls (default: `0.99995`).
+    pub leakage: f32,
+    /// Maximum allowed L2 norm `||w||_2` for adaptive FIR weights to prevent
+    /// divergence under nonlinear echo or clipping bursts (default: `4.0`).
+    pub max_weight_norm: f32,
 }
 
 impl Default for NlmsAecConfig {
@@ -614,6 +630,8 @@ impl Default for NlmsAecConfig {
             dtd_threshold: 0.95,
             dtd_step_attenuation: 0.02,
             min_far_energy: 1e-6,
+            leakage: 0.99995,
+            max_weight_norm: 4.0,
         }
     }
 }
@@ -667,6 +685,13 @@ impl NlmsEchoCanceller {
         config.dtd_step_attenuation = config.dtd_step_attenuation.clamp(0.0, 1.0);
         if !config.min_far_energy.is_finite() || config.min_far_energy < 0.0 {
             config.min_far_energy = 1e-6;
+        }
+        if !config.leakage.is_finite() {
+            config.leakage = 0.99995;
+        }
+        config.leakage = config.leakage.clamp(0.9, 1.0);
+        if !config.max_weight_norm.is_finite() || config.max_weight_norm <= 0.0 {
+            config.max_weight_norm = 4.0;
         }
 
         let len = config.filter_len;
@@ -742,17 +767,28 @@ impl NlmsEchoCanceller {
             };
             let scale = (mu_eff * e) / (x_energy + self.config.eps);
             if scale.is_finite() {
+                let leak = self.config.leakage;
+                let mut norm_sq = 0.0f32;
                 let mut idx = self.head;
                 for w in &mut self.weights {
-                    let updated = *w + scale * self.ref_ring[idx];
-                    *w = if updated.is_finite() {
+                    let updated = (*w * leak) + scale * self.ref_ring[idx];
+                    let clamped = if updated.is_finite() {
                         updated.clamp(-4.0, 4.0)
                     } else {
                         0.0
                     };
+                    *w = clamped;
+                    norm_sq += clamped * clamped;
                     idx += 1;
                     if idx == len {
                         idx = 0;
+                    }
+                }
+                let max_norm = self.config.max_weight_norm;
+                if norm_sq > max_norm * max_norm && norm_sq.is_finite() {
+                    let inv = max_norm / libm::sqrtf(norm_sq);
+                    for w in &mut self.weights {
+                        *w *= inv;
                     }
                 }
             }
@@ -788,6 +824,16 @@ impl NlmsEchoCanceller {
     #[inline]
     pub fn weights(&self) -> &[f32] {
         &self.weights
+    }
+
+    /// Returns the current L2 norm `||w||_2` of the adaptive FIR filter weights.
+    #[inline]
+    pub fn weight_norm(&self) -> f32 {
+        let mut sum_sq = 0.0f32;
+        for &w in &self.weights {
+            sum_sq += w * w;
+        }
+        libm::sqrtf(sum_sq)
     }
 
     /// Resets filter weights and power estimators to zero.
@@ -1209,6 +1255,32 @@ mod tests {
         }
         assert_eq!(jb.stats().packets_played, 4);
     }
+
+    /// Lip sync reads which packet just played (its RTP timestamp is looked up by sequence).
+    #[test]
+    fn jitter_buffer_names_the_last_real_packet_played() {
+        let cfg = JitterBufferConfig { sample_rate: 48_000, frame_samples: 960, min_delay_ms: 20.0, max_delay_ms: 200.0, ..JitterBufferConfig::default() };
+        let mut jb = AdaptiveJitterBuffer::new(cfg);
+        assert_eq!(jb.last_played_seq(), None);
+        // 65520..=65535 then 1..=20: sequence 0 never comes.
+        let seqs: Vec<u16> = (65520u16..=65535).chain(1..=20).collect();
+        for &seq in &seqs {
+            let n = seq.wrapping_sub(65520) as u32;
+            jb.push(AudioPacket { seq, timestamp: n * 960, arrival_ms: n as f64 * 20.0, samples: vec![0.1; 960] });
+        }
+        let mut played = Vec::new();
+        for _ in 0..80 {
+            match jb.pop_frame() {
+                PlayoutFrame::Audio(_) => played.push(jb.last_played_seq().unwrap()),
+                PlayoutFrame::PlcConcealed(_) => assert_eq!(jb.last_played_seq(), played.last().copied(), "concealment keeps the last real one"),
+                PlayoutFrame::Silence(_) => {}
+            }
+        }
+        assert_eq!(played, seqs, "every real packet named once, in order");
+        jb.reset();
+        assert_eq!(jb.last_played_seq(), None);
+    }
+
 
     #[test]
     fn jitter_buffer_discards_late_and_duplicate_packets() {
@@ -1661,5 +1733,105 @@ mod tests {
             }
             other => panic!("expected recovered Audio frame, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn nlms_aec_stability_clamp_prevents_divergence_on_extreme_bursts() {
+        let cfg = NlmsAecConfig {
+            max_weight_norm: 2.5,
+            leakage: 0.9999,
+            ..NlmsAecConfig::default()
+        };
+        let mut aec = NlmsEchoCanceller::with_config(cfg);
+        let mut out = vec![0.0f32; 480];
+        let mut far = vec![0.0f32; 480];
+        let mut mic = vec![0.0f32; 480];
+
+        // Inject extreme clipping, alternating impulses, NaNs, and Infs.
+        for block in 0..40 {
+            for i in 0..480 {
+                let t = block * 480 + i;
+                far[i] = match t % 17 {
+                    0 => f32::NAN,
+                    1 => f32::INFINITY,
+                    2 => -4.0,
+                    3 => 4.0,
+                    _ => if i % 2 == 0 { 3.5 } else { -3.5 },
+                };
+                mic[i] = if t % 11 == 0 { -f32::INFINITY } else { 4.0 * if (t / 3) % 2 == 0 { 1.0 } else { -1.0 } };
+            }
+            aec.process_frame(&far, &mic, &mut out);
+            assert!(out.iter().all(|v| v.is_finite()), "non-finite AEC output in block {block}");
+            assert!(aec.weights().iter().all(|w| w.is_finite()), "non-finite weight in block {block}");
+            let norm = aec.weight_norm();
+            assert!(norm <= 2.51, "weight norm exceeded stability clamp: {norm}");
+        }
+    }
+
+    #[test]
+    fn voice_pipeline_30_minute_virtual_clock_soak_stays_bounded() {
+        // 1,800 seconds = 90,000 frames of 20 ms each at 48 kHz (decimated frame size 160 for fast debug execution while exercising full 90,000 ticks + seq wrap-around).
+        let cfg = JitterBufferConfig {
+            sample_rate: 48_000,
+            frame_samples: 160,
+            min_delay_ms: 20.0,
+            max_delay_ms: 120.0,
+            max_packets: 32,
+            max_plc_frames: 4,
+            ..JitterBufferConfig::default()
+        };
+        let mut jb = AdaptiveJitterBuffer::new(cfg);
+        let mut aec = NlmsEchoCanceller::with_config(NlmsAecConfig {
+            filter_len: 32,
+            max_weight_norm: 4.0,
+            leakage: 0.99995,
+            ..NlmsAecConfig::default()
+        });
+        let mut vad = VoiceActivityDetector::new(VadConfig::default());
+        let mut ns = NoiseSuppressor::new(NoiseSuppressorConfig::default());
+        let mut cleaned = vec![0.0f32; 160];
+        let far = sine_frame(440.0, 48_000, 160, 0, 0.3);
+        let near: Vec<f32> = far.iter().map(|&x| x * 0.4).collect();
+        let mut max_buffered = 0usize;
+        let mut drops = 0u64;
+
+        for tick in 0..90_000u32 {
+            let seq = tick as u16;
+            let ts = tick.wrapping_mul(960);
+            let arrival = (tick as f64) * 20.0;
+            let outcome = jb.push(AudioPacket {
+                seq,
+                timestamp: ts,
+                arrival_ms: arrival,
+                samples: near.clone(),
+            });
+            if !outcome.is_accepted() {
+                drops += 1;
+            }
+            max_buffered = max_buffered.max(jb.buffered_packets());
+            assert!(jb.buffered_packets() <= cfg.max_packets, "jitter overflow at tick {tick}");
+            let _ = jb.pop_frame();
+
+            // Run AEC + VAD + NS periodically across the full 30-min horizon.
+            if tick % 10 == 0 {
+                aec.process_frame(&far, &near, &mut cleaned);
+                let v = vad.process_frame(&cleaned);
+                ns.process_frame_with_vad(&mut cleaned, v);
+                assert!(aec.weight_norm() <= 4.01, "AEC diverged at tick {tick}");
+                assert!(cleaned.iter().all(|s| s.is_finite()));
+            }
+        }
+        assert_eq!(drops, 0, "unexpected jitter drops under normal 20 ms cadence");
+        assert!(max_buffered <= cfg.max_packets);
+        assert!(jb.stats().overflow_packets_discarded == 0);
+        assert!(jb.stats().late_packets_discarded == 0);
+        assert!(jb.stats().packets_played >= 89_990);
+        assert!(aec.erle_db().is_finite());
+
+        // Instant reset on hangup clears all state cleanly.
+        jb.reset();
+        aec.reset();
+        assert_eq!(jb.buffered_packets(), 0);
+        assert_eq!(aec.weight_norm(), 0.0);
     }
 }

@@ -18,7 +18,7 @@ accounts = ["dep:leeloo-accounts", "leeloo-accounts/wink", "dep:leeloo-wink", "l
 # Files serves backup and restore (`trousseau::Trousseau`).
 trousseau = ["dep:leeloo-trousseau"]
 # Files serves the Leeloo keychain (`keychain::Keychain`).
-keychain = ["dep:leeloo-keychain"]
+keychain = ["dep:leeloo-keychain", "dep:leeloo-accounts"]
 
 [dev-dependencies]
 leeloo-wink = { path = "../leeloo-wink", features = ["software-phone"] }

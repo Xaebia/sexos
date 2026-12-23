@@ -585,7 +585,13 @@ impl Page for Document {
                 return r;
             }
             op::CAPTURE => {
-                let origin = self.page_url()?.origin();
+                // A built-in page (about:meet) has no http origin: its own name stands
+                // for it, as the browser's capture rules expect.
+                let origin = match self.page_url() {
+                    Some(u) => u.origin(),
+                    None if self.url.starts_with("about:") => String::from(self.url.split(['#', '?']).next().unwrap_or("")),
+                    None => return None,
+                };
                 let capture = self.capture.clone();
                 let flag = |i: usize| a.get(i).is_some_and(|v| *v == "1");
                 return match *a.first()? {
@@ -602,13 +608,17 @@ impl Page for Document {
                         if capture.is_none() || self.capture_asks.len() >= 16 { return None; }
                         let id = a.get(1)?.parse().ok()?;
                         let text = |i: usize| String::from(a.get(i).copied().unwrap_or("").trim());
-                        self.capture_asks.push(crate::capture::CaptureAsk { id, origin, audio: flag(2), video: flag(3), audio_device: text(4), video_device: text(5), screen: false });
+                        self.capture_asks.push(crate::capture::CaptureAsk { id, origin, audio: flag(2), video: flag(3), audio_device: text(4), video_device: text(5), screen: false, max_width: 0, max_height: 0, max_fps: 0 });
                         None
                     }
                     "display" => {
                         if capture.is_none() || self.capture_asks.len() >= 16 { return None; }
                         let id = a.get(1)?.parse().ok()?;
-                        self.capture_asks.push(crate::capture::CaptureAsk { id, origin, audio: false, video: true, audio_device: String::new(), video_device: String::new(), screen: true });
+                        let num = |i: usize| a.get(i).and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0);
+                        let max_width = num(2).min(4096) as u16;
+                        let max_height = num(3).min(4096) as u16;
+                        let max_fps = num(4).min(60) as u8;
+                        self.capture_asks.push(crate::capture::CaptureAsk { id, origin, audio: false, video: true, audio_device: String::new(), video_device: String::new(), screen: true, max_width, max_height, max_fps });
                         None
                     }
                     "use" => {

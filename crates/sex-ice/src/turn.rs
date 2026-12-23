@@ -54,6 +54,11 @@ const RTO: u64 = 500;
 const TRIES: u32 = 7;
 /// On a stream there is no retransmission; a request that gets no answer in this long fails.
 const STREAM_TIMEOUT: u64 = 39_500;
+/// Resource caps so a peer or relay cannot drive unbounded heap growth.
+const MAX_PENDING: usize = 32;
+const MAX_PERMISSIONS: usize = 64;
+const MAX_CHANNELS: usize = 64;
+const MAX_OUT_QUEUE: usize = 256;
 
 #[derive(Debug)]
 pub struct Client {
@@ -87,6 +92,8 @@ impl Client {
     pub fn relayed(&self) -> Option<SocketAddr> { self.relayed }
     pub fn mapped(&self) -> Option<SocketAddr> { self.mapped }
     pub fn server(&self) -> SocketAddr { self.config.server }
+    /// True if the TURN TCP/TLS stream violated framing bounds and was reset.
+    pub fn stream_corrupted(&self) -> bool { self.framer.corrupted() }
     pub fn poll_transmit(&mut self) -> Option<Vec<u8>> { self.out.pop_front() }
     pub fn poll_event(&mut self) -> Option<Event> { self.events.pop_front() }
 
@@ -107,14 +114,14 @@ impl Client {
 
     /// Lets `ip` send to the relayed address (and this side send to it).
     pub fn permit(&mut self, now: u64, ip: IpAddr) {
-        if self.permissions.iter().any(|p| p.ip == ip) { return; }
+        if self.permissions.iter().any(|p| p.ip == ip) || self.permissions.len() >= MAX_PERMISSIONS { return; }
         self.permissions.push(Permission { ip, refresh_at: u64::MAX, ready: false });
         if self.state == State::Allocated { self.request(now, Kind::Permission(ip)); }
     }
 
     /// Binds a channel to `peer`, so data to and from it goes in 4-byte headers.
     pub fn bind_channel(&mut self, now: u64, peer: SocketAddr) {
-        if self.channels.iter().any(|c| c.peer == peer) || self.next_channel > 0x4FFF { return; }
+        if self.channels.iter().any(|c| c.peer == peer) || self.next_channel > 0x4FFF || self.channels.len() >= MAX_CHANNELS { return; }
         let number = self.next_channel;
         self.next_channel += 1;
         self.channels.push(Channel { peer, number, refresh_at: u64::MAX, ready: false });
@@ -122,9 +129,9 @@ impl Client {
     }
 
     /// Sends `data` to `peer` through the relay: as ChannelData on a bound channel, else
-    /// in a Send indication. False when there is no allocation yet.
+    /// in a Send indication. False when there is no allocation yet or the queue is full.
     pub fn send_to(&mut self, peer: SocketAddr, data: &[u8]) -> bool {
-        if self.state != State::Allocated { return false; }
+        if self.state != State::Allocated || data.len() > u16::MAX as usize || self.out.len() >= MAX_OUT_QUEUE { return false; }
         let bytes = match self.channels.iter().find(|c| c.peer == peer && c.ready) {
             Some(c) => stun::channel_data(c.number, data, self.config.transport.stream()),
             None => {
@@ -139,10 +146,16 @@ impl Client {
 
     /// Bytes read from the stream to the server. Returns what peers sent.
     pub fn handle_stream(&mut self, now: u64, bytes: &[u8]) -> Vec<(SocketAddr, Vec<u8>)> {
-        self.framer.push(bytes);
+        if !self.framer.try_push(bytes) {
+            self.fail(400, "invalid TURN stream framing");
+            return Vec::new();
+        }
         let mut got = Vec::new();
         while let Some(m) = self.framer.next() {
             if let Some(d) = self.handle(now, &m) { got.push(d); }
+        }
+        if self.framer.corrupted() {
+            self.fail(400, "invalid TURN stream framing");
         }
         got
     }
@@ -205,7 +218,7 @@ impl Client {
                 // A channel also installs a permission for its peer.
                 match self.permissions.iter_mut().find(|p| p.ip == peer.ip()) {
                     Some(p) => { if !p.ready { self.events.push_back(Event::Permitted(peer.ip())); } p.ready = true; p.refresh_at = now + PERMISSION_REFRESH; }
-                    None => {
+                    None => if self.permissions.len() < MAX_PERMISSIONS {
                         self.permissions.push(Permission { ip: peer.ip(), refresh_at: now + PERMISSION_REFRESH, ready: true });
                         self.events.push_back(Event::Permitted(peer.ip()));
                     }
@@ -257,6 +270,7 @@ impl Client {
     }
 
     fn request(&mut self, now: u64, kind: Kind) {
+        if self.pending.len() >= MAX_PENDING || self.out.len() >= MAX_OUT_QUEUE { return; }
         let tid = self.rng.transaction();
         let mut m = match kind {
             Kind::Allocate => {

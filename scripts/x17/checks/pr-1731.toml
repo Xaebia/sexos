@@ -1,0 +1,55 @@
+# PR 1731: Megawave 6 Lane P7 — getDisplayMedia caps/perms, TURN framing bounds,
+# AEC stability clamp, drift controller (|av_drift_ms| <= 40 ms), hangup cleanup.
+# Runs Kaleidoscope about:meet#auto+screen with --fake-media --fake-screen --grant-media
+# through x17 UDP/ICE/DTLS-SRTP/VP8/Opus and reads [web.call] lines via `hw PREFIX`
+# (lines under 100 bytes wrap-safe; no bare status; no post-boot grep).
+name = "pr-1731"
+about = "loopback call + screen share verifies drift_ms, sync=ok, and clean capture"
+proof = "P7"
+
+[[step]]
+send = "run +net kaleidoscope about:meet#auto+screen --fake-media --fake-screen --grant-media"
+wait = 8
+expect = ['Asked for the program']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+sleep = 45
+
+[[step]]
+send = "hw web.capture"
+wait = 6
+expect = ['\[web\.capture\.auto\] origin=\S+ audio=1 video=1']
+
+[[step]]
+send = "hw web.share"
+wait = 6
+expect = ['\[web\.share\.frame\] n=[1-9]']
+forbid = ['\[web\.share\.app_perm\] denied']
+
+[[step]]
+send = "hw web.rtc.event"
+wait = 6
+expect = ['connection connected']
+
+[[step]]
+send = "hw web.call"
+wait = 15
+# Match each fact independently so `hw` line wrapping cannot split a regex.
+expect = ['\[web\.call\] key=rtc:\d+:1 t=\d+s fps=([4-9]|[1-9]\d)\.\d', '\[web\.call\] key=rtc:\d+:2 t=\d+s fps=[1-9]', 'drift_ms=-?\d+', 'sync=ok', '\[web\.call\.sound\] key=rtc:\d+:0', 'played=[1-9]']
+forbid = ['sync=off']
+
+[[step]]
+send = "hw web.console"
+wait = 6
+expect = ['lines from \d+ KiB of the boot log']
+forbid = ['meet error']
+
+[[step]]
+shot = "pr-1731-call.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+expect = ['Nothing has crashed']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'GENERAL PROTECTION']
