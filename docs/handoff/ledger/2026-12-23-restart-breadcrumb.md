@@ -19,3 +19,7 @@
   restarts show the firmware leaves these bytes alone (same values every start, alarm
   interrupt off). The bytes are standard RTC alarm registers, outside the BIOS checksum range
   (0x10-0x2D), but Dell's Auto On may use them, hence the read-only stage.
+- Stage 2: writes ON. Evidence: 5 x17 boots (v620/v621, normal + NVIDIA entry, two after heavy
+  RTX use) all read sec=0x51 min=0x47 hour=0x17 reg_b=0x02 across plain restarts. Not yet
+  shown: a power-button start. The original bytes (0x51/0x47/0x17) are lost once written;
+  they look like a stale alarm time and the alarm interrupt is off.
