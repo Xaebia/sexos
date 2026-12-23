@@ -5069,6 +5069,7 @@ name = "gpufault"
 version = "0.1.0"
 dependencies = [
  "sex-pdx",
+ "sex-satin",
  "sex-satin-v3",
  "talc",
 ]
