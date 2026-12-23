@@ -4,7 +4,7 @@
 # comments spanning paragraphs with XML special characters, round-trips it through WordCraft,
 # exercises add/edit/delete comment, accept-all, reject-all, and DoS/DTD rejection, and logs
 # `[assuit.docx.revisions.selftest] ok=1 ...` to the hardware boot log read by Spindle's `hw`.
-name = "pr-docx-revisions"
+name = "pr-1732"
 about = "Assuit .docx tracked changes and comments round trip on the x17"
 proof = "P10"
 

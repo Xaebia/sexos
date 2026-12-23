@@ -29,7 +29,7 @@
   wired into Assuit's new **Review** menu (`chrome.rs`, `dialogs.rs`, `ui.rs`).
 - `apps/assuit/src/main.rs`: adds `assuit --docx-revisions-selftest` (no window), logging
   `[assuit.docx.revisions.selftest] ok=1 ...` via `sex_std::record` for the x17 check
-  (`scripts/x17/checks/`).
+  (`scripts/x17/checks/pr-1732.toml`).
 - Known upstream nuance: WordCraft canonicalizes a run carrying both `ins` and `del`
   (nested `w:ins` inside `w:del`) as `w:ins > w:del > w:r > w:delText` rather than
   preserving `w:del > w:ins`; the text and revision metadata remain present and are not
