@@ -1,0 +1,48 @@
+# PR 1730: P4 laptop networking leftover gaps (link arbitration, portal detection,
+# WPA3/802.1X hardening, USB CDC-ECM/NCM/RNDIS tethering, and SMB2/3 + NFS in Loom).
+# Grounded in apps/spindle/src/wifi_command.rs & apps/spindle/src/main.rs.
+name = "pr-1730"
+about = "P4 laptop networking: active link arbiter, captive portal detector, and network service live"
+proof = "P4"
+
+[[step]]
+send = "wifi links"
+wait = 6
+expect = ['Links: active=(none|ethernet|wifi|usb-tether) eth=[01] wifi=[01] usb=[01]']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'unreachable']
+
+[[step]]
+send = "hw spindle.links"
+wait = 6
+expect = ['\[spindle\.links\] active=(none|ethernet|wifi|usb-tether) eth=[01] wifi=[01] usb=[01]']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "wifi portal"
+wait = 6
+expect = ['Portal: (online \(open internet reached\)|captive portal detected|offline \(no probe answer yet\))']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'unreachable']
+
+[[step]]
+send = "hw spindle.portal"
+wait = 6
+expect = ['\[spindle\.portal\] state=(online|captive|offline)']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "net-status"
+wait = 6
+expect = ['NET / (idle|pending|verified|unavailable|cancelled|waiting receipt)']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "service-state network"
+wait = 6
+expect = ['network: Live, generation \d+']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "crashes"
+wait = 6
+expect = ['Nothing has crashed\.']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexnet', 'sexusb']
