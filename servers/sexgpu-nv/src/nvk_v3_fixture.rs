@@ -172,6 +172,14 @@ pub(super) struct Service<'a> {
     time_kicks: u64,
     behind_since: u64,
     behind_mark: u64,
+    /// Non-blocking epoch/deadline hang watchdog integrated with `#1673` RESET.
+    watchdog: crate::hang_watchdog::HangWatchdog,
+    /// Monotonic cumulative sealed/retired points across non-bind contexts.
+    /// Kept in one domain so `completed_seq <= submit_seq` always holds.
+    submit_seq: u64,
+    completed_seq: u64,
+    ctx_sealed: [u64; MAX_CONTEXTS],
+    ctx_done: [u64; MAX_CONTEXTS],
 }
 
 struct ServiceRings<'s> {
@@ -555,6 +563,11 @@ impl<'a> Service<'a> {
             time_kicks: 0,
             behind_since: 0,
             behind_mark: u64::MAX,
+            watchdog: crate::hang_watchdog::HangWatchdog::new(epoch),
+            submit_seq: 0,
+            completed_seq: 0,
+            ctx_sealed: [0; MAX_CONTEXTS],
+            ctx_done: [0; MAX_CONTEXTS],
         })
     }
 
@@ -686,6 +699,108 @@ impl<'a> Service<'a> {
     }
 
     /// One v3 call. The caller is the PDX envelope's sender.
+    pub(super) fn poll_watchdog(&mut self, now_ms: u64) -> crate::hang_watchdog::WatchdogAction {
+        let broker_managed = crate::BROKER_MANAGED.load(Ordering::Relaxed);
+        if let Some((epoch, reason)) = self.watchdog.take_pending_reset() {
+            return crate::hang_watchdog::WatchdogAction::TriggerReset {
+                epoch,
+                invalidated_epoch: epoch,
+                seq: self.submit_seq,
+                stalled_ms: 0,
+                reason,
+                broker_managed,
+            };
+        }
+        // Sample live release words even when no client WaitPoint/kick arrives,
+        // so finished/idle/exited contexts never trigger a 15 s false reset.
+        self.note_watchdog_progress(now_ms);
+        self.watchdog.poll(now_ms, broker_managed)
+    }
+
+    pub(super) fn watchdog_telemetry(&self) -> crate::hang_watchdog::WatchdogTelemetry {
+        self.watchdog.telemetry()
+    }
+
+    pub(super) fn record_watchdog_fault(
+        &mut self,
+        now_ms: u64,
+        reason: crate::hang_watchdog::WatchdogReason,
+    ) -> crate::hang_watchdog::WatchdogAction {
+        let broker_managed = crate::BROKER_MANAGED.load(Ordering::Relaxed);
+        let action = self.watchdog.note_fault(now_ms, reason, broker_managed);
+        if matches!(action, crate::hang_watchdog::WatchdogAction::QuarantineDriverHeld { .. }) {
+            crate::reset::report_client_holds(0);
+            log!(
+                "[nvidia.reset] phase=refused by=watchdog reason=driver_held cause={} epoch={}",
+                reason.as_str(),
+                self.epoch
+            );
+        }
+        log!(
+            "[nvidia.watchdog] phase=hang_detected epoch={} reason={} broker_managed={}",
+            self.epoch,
+            reason.as_str(),
+            broker_managed as u8
+        );
+        action
+    }
+
+    fn note_watchdog_submit(&mut self, now_ms: u64) {
+        let mut added = 0u64;
+        for k in 0..MAX_CONTEXTS {
+            let Some(c) = self.contexts[k] else {
+                self.ctx_sealed[k] = 0;
+                self.ctx_done[k] = 0;
+                continue;
+            };
+            if c.is_bind {
+                continue;
+            }
+            let sealed = self.queues.sealed(c.slot).unwrap_or(0);
+            if sealed > self.ctx_sealed[k] {
+                added = added.saturating_add(sealed - self.ctx_sealed[k]);
+                self.ctx_sealed[k] = sealed;
+            }
+        }
+        if added > 0 {
+            self.submit_seq = self.submit_seq.saturating_add(added);
+            self.watchdog.note_submission(self.epoch, self.submit_seq, now_ms);
+        }
+    }
+
+    fn note_watchdog_progress(&mut self, now_ms: u64) {
+        let mut all_caught_up = true;
+        let mut retired = 0u64;
+        for k in 0..MAX_CONTEXTS {
+            let Some(c) = self.contexts[k] else {
+                self.ctx_sealed[k] = 0;
+                self.ctx_done[k] = 0;
+                continue;
+            };
+            if c.is_bind {
+                continue;
+            }
+            let sealed = self.queues.sealed(c.slot).unwrap_or(0);
+            let done = self.completed(k);
+            if done > self.ctx_done[k] {
+                retired = retired.saturating_add(done - self.ctx_done[k]);
+                self.ctx_done[k] = done;
+            }
+            if done < sealed {
+                all_caught_up = false;
+            }
+        }
+        if retired > 0 {
+            self.completed_seq = self.completed_seq.saturating_add(retired).min(self.submit_seq);
+        }
+        if all_caught_up {
+            self.completed_seq = self.submit_seq;
+            self.watchdog.note_complete(self.submit_seq);
+        } else {
+            self.watchdog.note_progress(now_ms, self.completed_seq, self.completed_seq);
+        }
+    }
+
     pub(super) fn handle(
         &mut self,
         session: &mut Session<'_, '_>,
@@ -703,6 +818,11 @@ impl<'a> Service<'a> {
         }
         let is_client = self.client_idx(m.caller_pd).is_some();
         let mine = |epoch: u64| is_client && epoch == self.epoch;
+        if self.watchdog.is_invalidated()
+            && !matches!(call, v3::Call::Reset { .. } | v3::Call::Telemetry { .. })
+        {
+            return v3::LOST;
+        }
         match call {
             v3::Call::Open => {
                 if is_client {
@@ -848,6 +968,7 @@ impl<'a> Service<'a> {
                     log!("[nvidia.reset] phase=refused by={} reason=driver_held", m.caller_pd);
                     return v3::UNSUPPORTED;
                 }
+                crate::reset::report_client_holds(0);
                 log!("[nvidia.reset] phase=forced by={} lanes_open={}", m.caller_pd, (self.epoch != 0) as u8);
                 let _ = sex_pdx::pdx_reply(m.caller_pd, 0);
                 sex_pdx::task_finish(9)
@@ -980,6 +1101,9 @@ impl<'a> Service<'a> {
         self.publish_status();
         self.queues.destroy(c.slot);
         self.contexts[k] = None;
+        self.ctx_sealed[k] = 0;
+        self.ctx_done[k] = 0;
+        self.note_watchdog_progress(sex_pdx::get_ticks());
         if let Some(idx) = self.client_idx(c.owner_pd) {
             if let Some(client) = self.clients[idx].as_mut() {
                 client.active_contexts = client.active_contexts.saturating_sub(1);
@@ -1232,8 +1356,10 @@ impl<'a> Service<'a> {
         }
         if behind == 0 {
             self.behind_mark = u64::MAX;
+            self.note_watchdog_progress(now);
             return None;
         }
+        self.note_watchdog_progress(now);
         let state = self.channel.fifo_state(bar0);
         let fetched_all = matches!(state, Ok((get, put, _)) if get == put);
         if behind != self.behind_mark || !fetched_all {
@@ -1259,6 +1385,7 @@ impl<'a> Service<'a> {
         if fetched_all && ms > STALL_MS {
             log!("{} phase=engine_stalled ms={}{} caller={} slot={}", LABEL, ms, line.as_str(), caller_pd, slot);
             self.behind_mark = u64::MAX;
+            let _ = self.record_watchdog_fault(now, crate::hang_watchdog::WatchdogReason::EngineStall);
             return Some(v3::LOST);
         }
         None
@@ -1274,6 +1401,7 @@ impl<'a> Service<'a> {
     ) -> u64 {
         if let Err(error) = check_events(session, bar0, clock) {
             log!("{} phase=kick_events reason={:?}", LABEL, error);
+            let _ = self.record_watchdog_fault(sex_pdx::get_ticks(), crate::hang_watchdog::WatchdogReason::RmEventError);
             return v3::LOST;
         }
         // A channel whose GPU fetch index stops with work published (x17 v611: head
@@ -1305,6 +1433,7 @@ impl<'a> Service<'a> {
                     (entry >> 42) & 0x1f_ffff, now.wrapping_sub(self.stall_since), caller_pd, slot
                 );
                 self.stall_since = now;
+                let _ = self.record_watchdog_fault(now, crate::hang_watchdog::WatchdogReason::ChannelStall);
                 return v3::LOST;
             }
         }
@@ -1367,6 +1496,9 @@ impl<'a> Service<'a> {
                 self.kick_count
             );
         }
+        if any_published {
+            self.note_watchdog_submit(sex_pdx::get_ticks());
+        }
         self.publish_status();
         match drained {
             Drain::Lost(_) => v3::LOST,
@@ -1423,6 +1555,7 @@ impl<'a> Service<'a> {
         if self.queues.lost(slot).unwrap_or(0) == 0 {
             for i in 0..4096u32 {
                 if (i & 15) == 0 && self.completed(k) >= point {
+                    self.note_watchdog_progress(sex_pdx::get_ticks());
                     self.publish_status();
                     self.wait_done_count = self.wait_done_count.wrapping_add(1);
                     if self.wait_done_count <= 4 || self.wait_done_count % 256 == 0 {
@@ -1449,6 +1582,7 @@ impl<'a> Service<'a> {
             let sealed = self.queues.sealed(slot).unwrap_or(0);
             self.publish_status();
             if completed >= point {
+                self.note_watchdog_progress(sex_pdx::get_ticks());
                 self.wait_done_count = self.wait_done_count.wrapping_add(1);
                 if self.wait_done_count <= 4 || self.wait_done_count % 256 == 0 {
                     let word = self.channel.release_word_for(k).unwrap_or(0);
@@ -1616,9 +1750,12 @@ impl<'a> Service<'a> {
             if self.contexts[k].is_some_and(|c| c.owner_pd == caller) {
                 if let Some(c) = self.contexts[k].take() {
                     self.queues.destroy(c.slot);
+                    self.ctx_sealed[k] = 0;
+                    self.ctx_done[k] = 0;
                 }
             }
         }
+        self.note_watchdog_progress(sex_pdx::get_ticks());
         let unwatched = if let Some(idx) = self.client_idx(caller) {
             self.clients[idx]
                 .take()

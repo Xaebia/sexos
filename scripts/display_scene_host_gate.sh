@@ -89,6 +89,9 @@ lease +=[block(source,'struct PublishedFrame{'),'#[derive(Clone,Copy)]\n'+block(
 # Vulkan swapchains (vk_swapchain.rs) are released on app cleanup; this proof
 # needs only that call to exist, so the registry is a host double here.
 lease.append('struct VkSwapchainsDouble;impl VkSwapchainsDouble{fn release_owner(&mut self,_pd:u32)->usize{0}}static mut VK_SWAPCHAINS:VkSwapchainsDouble=VkSwapchainsDouble;')
+# RTX switch controller (rtx_switch.rs) releases swapchain surface counts on
+# app cleanup; this proof needs only that call to exist, so it is a host double here.
+lease.append('struct RtxSwitchDouble;impl RtxSwitchDouble{fn release_surface(&mut self)->bool{false}}static mut RTX_SWITCH:RtxSwitchDouble=RtxSwitchDouble;')
 lease_source='\n'.join(lease);lease_path=out/'lease.rs';lease_path.write_text(lease_source)
 # Re-resolve ordinary module paths from the canonical repository tests folder,
 # even when a temporary proposed fixture is supplied before promotion.
