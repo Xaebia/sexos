@@ -1993,7 +1993,7 @@ fn tuning_keeps_the_fastest_kernel_that_agrees() {
         },
     )
     .unwrap();
-    eprintln!("[satin.tune] {} -> {} instructions run, {:?}, {} tried", r.first.ns, r.kept.ns, r.kept.tuning, r.trials.len());
+    eprintln!("[satin.tune] {} -> {} instructions run, {:?}, {} tried", r.first.ns, r.kept.ns, r.kept.how, r.trials.len());
     assert!(r.trials.len() >= 6 && r.trials.iter().all(|t| t.same), "{:?}", r.trials);
     assert!(r.kept.ns <= r.first.ns);
     dev.destroy_pipeline(p).unwrap();

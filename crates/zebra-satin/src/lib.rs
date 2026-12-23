@@ -40,6 +40,8 @@ macro_rules! spv {
     };
 }
 
+mod tune;
+
 /// GPU memory: `va..va + bytes`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Region {
@@ -227,6 +229,26 @@ fn groups(n: usize, per: usize) -> [u32; 3] {
     [n.div_ceil(per) as u32, 1, 1]
 }
 
+impl Pipes {
+    fn matvec(&self, ty: GgmlType) -> Option<&Pipeline> {
+        Some(match ty {
+            GgmlType::Q4_K => &self.q4k,
+            GgmlType::Q6_K => &self.q6k,
+            GgmlType::A4_64 => &self.a4,
+            GgmlType::Affine(_) => &self.affine,
+            _ => return None,
+        })
+    }
+}
+
+fn matvec_with<P: Platform>(c: &mut Commands, dev: &mut Device<P>, p: &Pipeline, w: &Wt, x: &Buffer, y: &Buffer) -> Result<(), sex_satin::device::Error> {
+    let mut push = vec![w.cols, w.rows];
+    if let GgmlType::Affine(a) = w.ty {
+        push.extend([a.bits as u32, a.group as u32, a.head as u32]);
+    }
+    c.dispatch(dev, p, &[&w.buf, x, y], &push, groups(w.rows as usize, 4))
+}
+
 
 
 impl St {
@@ -235,17 +257,8 @@ impl St {
     }
 
     fn matvec<P: Platform>(&self, c: &mut Commands, dev: &mut Device<P>, w: &Wt, x: &Buffer, y: &Buffer) -> Result<(), String> {
-        let p = match w.ty {
-            GgmlType::Q4_K => &self.pipes.q4k,
-            GgmlType::Q6_K => &self.pipes.q6k,
-            GgmlType::A4_64 => &self.pipes.a4,
-            GgmlType::Affine(a) => {
-                let push = [w.cols, w.rows, a.bits as u32, a.group as u32, a.head as u32];
-                return c.dispatch(dev, &self.pipes.affine, &[&w.buf, x, y], &push, groups(w.rows as usize, 4)).map_err(e("matvec"));
-            }
-            t => return Err(format!("matvec {t:?}")),
-        };
-        c.dispatch(dev, p, &[&w.buf, x, y], &[w.cols, w.rows], groups(w.rows as usize, 4)).map_err(e("matvec"))
+        let p = self.pipes.matvec(w.ty).ok_or_else(|| format!("matvec {:?}", w.ty))?;
+        matvec_with(c, dev, p, w, x, y).map_err(e("matvec"))
     }
 
     fn norm<P: Platform>(&self, c: &mut Commands, dev: &mut Device<P>, x: &Buffer, w: &Buffer, y: &Buffer, n: usize, vectors: usize) -> Result<(), String> {
@@ -259,31 +272,30 @@ impl St {
 
     /// Records one token's pass at `pos` (embedding already in `x_in`); with `logits`
     /// the output layer too, its result copied to `logits_out`.
-    fn record<P: Platform>(&self, dev: &mut Device<P>, pos: usize, ctx: usize, logits: bool) -> Result<Commands, String> {
+    fn record<P: Platform>(&self, c: &mut Commands, dev: &mut Device<P>, pos: usize, ctx: usize, logits: bool) -> Result<(), String> {
         let s = &self.shape;
         let a = &self.acts;
         let (hd, kvd) = (s.head_dim, s.kvd());
-        let mut c = dev.commands();
-        self.copy(&mut c, dev, a.x, a.x_in, s.dim)?;
+        self.copy(c, dev, a.x, a.x_in, s.dim)?;
         for (li, l) in self.layers.iter().enumerate() {
-            self.norm(&mut c, dev, &a.x, &l.attn_norm, &a.xb, s.dim, 1)?;
-            self.matvec(&mut c, dev, &l.wq, &a.xb, &a.q)?;
-            self.matvec(&mut c, dev, &l.wk, &a.xb, &a.k)?;
-            self.matvec(&mut c, dev, &l.wv, &a.xb, &a.v)?;
+            self.norm(c, dev, &a.x, &l.attn_norm, &a.xb, s.dim, 1)?;
+            self.matvec(c, dev, &l.wq, &a.xb, &a.q)?;
+            self.matvec(c, dev, &l.wk, &a.xb, &a.k)?;
+            self.matvec(c, dev, &l.wv, &a.xb, &a.v)?;
             if let Some(b) = &l.bq {
-                self.add(&mut c, dev, &a.q, b, s.heads * hd)?;
+                self.add(c, dev, &a.q, b, s.heads * hd)?;
             }
             if let Some(b) = &l.bk {
-                self.add(&mut c, dev, &a.k, b, kvd)?;
+                self.add(c, dev, &a.k, b, kvd)?;
             }
             if let Some(b) = &l.bv {
-                self.add(&mut c, dev, &a.v, b, kvd)?;
+                self.add(c, dev, &a.v, b, kvd)?;
             }
             if let Some(w) = &l.q_norm {
-                self.norm(&mut c, dev, &a.q, w, &a.q, hd, s.heads)?;
+                self.norm(c, dev, &a.q, w, &a.q, hd, s.heads)?;
             }
             if let Some(w) = &l.k_norm {
-                self.norm(&mut c, dev, &a.k, w, &a.k, hd, s.kv_heads)?;
+                self.norm(c, dev, &a.k, w, &a.k, hd, s.kv_heads)?;
             }
             for (buf, heads) in [(&a.q, s.heads), (&a.k, s.kv_heads)] {
                 let push = [heads as u32, hd as u32, s.rope_dim as u32, pos as u32, s.rope_mode];
@@ -296,21 +308,21 @@ impl St {
             let push = [hd as u32, (s.heads / s.kv_heads) as u32, kvd as u32, (pos + 1) as u32, ctx as u32, s.scale.to_bits(), base];
             c.dispatch(dev, &self.pipes.attention, &[&a.q, &a.kc, &a.vc, &a.sc, &a.att], &push, [s.heads as u32, 1, 1])
                 .map_err(e("attention"))?;
-            self.matvec(&mut c, dev, &l.wo, &a.att, &a.xb2)?;
-            self.add(&mut c, dev, &a.x, &a.xb2, s.dim)?;
-            self.norm(&mut c, dev, &a.x, &l.ffn_norm, &a.xb, s.dim, 1)?;
-            self.matvec(&mut c, dev, &l.gate, &a.xb, &a.hb)?;
-            self.matvec(&mut c, dev, &l.up, &a.xb, &a.hb2)?;
+            self.matvec(c, dev, &l.wo, &a.att, &a.xb2)?;
+            self.add(c, dev, &a.x, &a.xb2, s.dim)?;
+            self.norm(c, dev, &a.x, &l.ffn_norm, &a.xb, s.dim, 1)?;
+            self.matvec(c, dev, &l.gate, &a.xb, &a.hb)?;
+            self.matvec(c, dev, &l.up, &a.xb, &a.hb2)?;
             c.dispatch(dev, &self.pipes.silu_mul, &[&a.hb, &a.hb2], &[s.ff as u32], groups(s.ff, 256)).map_err(e("silu_mul"))?;
-            self.matvec(&mut c, dev, &l.down, &a.hb, &a.xb2)?;
-            self.add(&mut c, dev, &a.x, &a.xb2, s.dim)?;
+            self.matvec(c, dev, &l.down, &a.hb, &a.xb2)?;
+            self.add(c, dev, &a.x, &a.xb2, s.dim)?;
         }
         if logits {
-            self.norm(&mut c, dev, &a.x, &self.out_norm, &a.xb, s.dim, 1)?;
-            self.matvec(&mut c, dev, &self.output, &a.xb, &a.logits)?;
-            self.copy(&mut c, dev, a.logits_out, a.logits, s.vocab)?;
+            self.norm(c, dev, &a.x, &self.out_norm, &a.xb, s.dim, 1)?;
+            self.matvec(c, dev, &self.output, &a.xb, &a.logits)?;
+            self.copy(c, dev, a.logits_out, a.logits, s.vocab)?;
         }
-        Ok(c)
+        Ok(())
     }
 }
 
@@ -319,7 +331,8 @@ impl<P: Platform> Inner<P> {
         let bits: Vec<u32> = x.iter().map(|v| v.to_bits()).collect();
         let Inner { dev, st, .. } = self;
         dev.write(&st.acts.x_in, 0, &bits).map_err(e("x_in"))?;
-        let c = st.record(dev, pos, ctx, out.is_some())?;
+        let mut c = dev.commands();
+        st.record(&mut c, dev, pos, ctx, out.is_some())?;
         dev.submit(c).map_err(e("submit"))?;
         if let Some(out) = out {
             let mut w = vec![0u32; st.shape.vocab];
@@ -614,7 +627,8 @@ impl<P: Platform> SatinModel<P> {
             c.layers, weight_bytes >> 20, vram_used >> 20, dev.queue.pieces(), ctx, dev.queue.now_ms().saturating_sub(t0)
         );
         dev.queue.log(&line);
-        let st = St { pipes, staging, layers, out_norm, output, freqs, acts, shape };
+        let mut st = St { pipes, staging, layers, out_norm, output, freqs, acts, shape };
+        tune::matvec(&mut dev, &mut st, ctx)?;
         let inner = Inner { dev, st, busy: false, rate: (0, 0) };
         Ok(Arc::new(SatinModel { weight_bytes, inner: Arc::new(Mutex::new(inner)), ctx }))
     }

@@ -16,8 +16,8 @@ use crate::device::{Buffer, Commands, Device, Error, Pipeline, Queue};
 /// One way to compile the shader, measured.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Trial {
-    /// `None`: Bobbin's own guess.
-    pub tuning: Option<Tuning>,
+    /// The default: Bobbin's own guess.
+    pub how: Options,
     /// The median run, in nanoseconds of the GPU's clock.
     pub ns: u64,
     pub regs: u32,
@@ -27,8 +27,8 @@ pub struct Trial {
 }
 
 impl Trial {
-    fn of(tuning: Option<Tuning>, k: &Kernel) -> Trial {
-        Trial { tuning, ns: 0, regs: k.regs, instructions: k.code.len() as u32, same: true }
+    fn of(how: Options, k: &Kernel) -> Trial {
+        Trial { how, ns: 0, regs: k.regs, instructions: k.code.len() as u32, same: true }
     }
 }
 
@@ -80,8 +80,9 @@ fn search<Q: Queue>(
     clock: &Buffer,
 ) -> Result<(Pipeline, Report), Error> {
     let kernel = sex_bobbin::compile(spirv).map_err(|_| Error::Compile)?;
-    let mut first = Trial::of(None, &kernel);
+    let mut first = Trial::of(Options::default(), &kernel);
     let mut seen = alloc::vec![kernel.bytes.clone()];
+    let local = kernel.local_bytes;
     let own = dev.pipeline_from(kernel)?;
     for _ in 0..WARM_UP {
         time(dev, job, &own, clock)?;
@@ -91,26 +92,32 @@ fn search<Q: Queue>(
 
     let mut trials = Vec::new();
     let mut best: Option<Best> = None;
-    let mut at = Tuning::default();
+    let mut at = Options { tuning: Some(Tuning::default()), ..Options::default() };
+    let mut regs = first.regs;
     for step in 0..STEPS {
         let mut moved = false;
         let start = at;
         // The default choices themselves may differ from Bobbin's guess.
         let own_step = (step == 0).then_some(start);
-        for t in own_step.into_iter().chain(start.around()) {
-            let Ok(k) = sex_bobbin::compile_with(spirv, &Options { tuning: Some(t), ..Options::default() }) else { continue };
-            if seen.contains(&k.bytes) {
+        let choices = start.tuning.unwrap_or_default().around();
+        let choices = choices.into_iter().map(|t| Options { tuning: Some(t), ..start });
+        // Fewer registers let more threads run at once, at the price of some code.
+        let tighter = Options { max_regs: regs.saturating_sub(8).max(16), ..start };
+        for how in own_step.into_iter().chain([tighter]).chain(choices) {
+            let Ok(k) = sex_bobbin::compile_with(spirv, &how) else { continue };
+            // A kernel that spills to memory is never the fast one.
+            if k.local_bytes > local || seen.contains(&k.bytes) {
                 continue;
             }
             seen.push(k.bytes.clone());
-            let mut trial = Trial::of(Some(t), &k);
+            let mut trial = Trial::of(how, &k);
             let pipeline = dev.pipeline_from(k)?;
             trial.ns = median(dev, job, &[&pipeline], clock, ROUNDS)?[0];
             trial.same = output(dev)? == want;
             trials.push(trial);
             let to_beat = best.as_ref().map_or(first.ns, |b| b.trial.ns);
             if trial.same && trial.ns < to_beat {
-                (at, moved) = (t, true);
+                (at, regs, moved) = (how, trial.regs, true);
                 if let Some(old) = best.replace(Best { pipeline, trial }) {
                     dev.destroy_pipeline(old.pipeline)?;
                 }
@@ -157,7 +164,8 @@ fn median<Q: Queue>(
 }
 
 /// One run of the job, in nanoseconds between the end of the work before it and its own.
-fn time<Q: Queue>(
+/// `clock` is any 32-byte buffer.
+pub fn time<Q: Queue>(
     dev: &mut Device<Q>,
     job: &mut dyn FnMut(&mut Commands, &mut Device<Q>, &Pipeline) -> Result<(), Error>,
     p: &Pipeline,

@@ -138,7 +138,7 @@ impl Kernel {
 }
 
 /// Compiler limits, for tests that want spills without a 254-register kernel.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     /// The kernel's register count, as ptxas -maxrregcount: R0..R(max-3) hold values (the
     /// count names two past the last one used); 16 to 255.
