@@ -46,7 +46,8 @@ pub struct Sample {
     pub tsc: u64,
 }
 
-#[repr(C)]
+/// Aligned, so also sized, to the page it fills: Shell's pages lie one after the other.
+#[repr(C, align(4096))]
 pub struct Page {
     pub magic: u32,
     pub version: u32,
@@ -58,7 +59,7 @@ pub struct Page {
     pub samples: [Sample; SAMPLES],
 }
 const _: () = assert!(core::mem::size_of::<Sample>() == 32 && core::mem::offset_of!(Page, samples) == SAMPLES_AT
-    && core::mem::size_of::<Page>() <= PAGE as usize);
+    && core::mem::size_of::<Page>() == PAGE as usize);
 
 pub const fn at(x: i16, y: i16) -> u32 { x as u16 as u32 | (y as u16 as u32) << 16 }
 
