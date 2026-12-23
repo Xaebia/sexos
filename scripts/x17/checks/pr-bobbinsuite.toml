@@ -16,7 +16,7 @@ wait = 40
 [[step]]
 send = "hw bobbinsuite"
 wait = 6
-expect = ['\[bobbinsuite\] local_area va=0x120000000', '\[bobbinsuite\] case=lang_local_arrays result=pass', '\[bobbinsuite\] case=satin_api result=pass', '\[bobbinsuite\] case=zebra_attention result=pass', '\[bobbinsuite\] complete passed=33/33 skipped=0']
+expect = ['\[bobbinsuite\] local_area va=0x120000000', '\[bobbinsuite\] case=lang_local_arrays result=pass', '\[bobbinsuite\] case=satin_api result=pass', '\[bobbinsuite\] case=zebra_attention result=pass', '\[bobbinsuite\] case=lang_int64 result=pass', '\[bobbinsuite\] case=lang_descriptor_sets result=pass', '\[bobbinsuite\] case=lang_buffer_addresses result=pass', '\[bobbinsuite\] complete passed=36/36 skipped=0']
 forbid = ['bobbinsuite\.fatal', '\[bobbinsuite\] stopped', 'result=fail', '(?i)panic']
 
 [[step]]
