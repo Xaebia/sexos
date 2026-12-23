@@ -1619,11 +1619,22 @@ impl Browser {
                 Event::Pointer(p) if matches!(p.kind, sex_pdx::app_pointer::Kind::Move) => false,
                 _ => true,
             };
-            if keep && self.backlog.len() < 64 { self.backlog.push(event); }
+            if keep { self.keep_for_later(event); }
             if stop { break; }
         }
         if stop { sex_pdx::serial_record!("[web.stop] script=1 kept={}", self.backlog.len()); }
         stop
+    }
+
+    /// Keeps an event for the main loop. The backlog is bounded, but a close request is
+    /// never dropped: with a call running, scripts can fill the backlog for seconds and the
+    /// Shell then forces the program out instead of letting it save and close.
+    fn keep_for_later(&mut self, event: Event) {
+        if self.backlog.len() < 64 || matches!(event, Event::Close) {
+            self.backlog.push(event);
+        } else {
+            sex_pdx::serial_record!("[web.backlog.full] dropped=1 kept={}", self.backlog.len());
+        }
     }
 
     fn stop_asked(&mut self) -> bool {
@@ -1649,7 +1660,7 @@ impl Browser {
                 Event::Pointer(p) if matches!(p.kind, sex_pdx::app_pointer::Kind::Move) => (false, false),
                 _ => (false, true),
             };
-            if keep && self.backlog.len() < 64 { self.backlog.push(event); }
+            if keep { self.keep_for_later(event); }
             if stop {
                 self.stop = true;
                 web_record!("[web.stop] kept={}", self.backlog.len());
