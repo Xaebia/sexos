@@ -193,15 +193,13 @@ pub unsafe extern "C" fn sexos_nvk_window_open(
     false
 }
 
-static mut LAST_PRESENT_MS: u64 = 0;
-
 /// # Safety
 /// `bgra` points to at least `w * h` readable `u32` pixels in `0xAARRGGBB`
 /// (`VK_FORMAT_B8G8R8A8_UNORM` little-endian) order.
 ///
 /// Uses mailbox cadence (`VK_PRESENT_MODE_MAILBOX_KHR` semantics): the GPU
 /// renders unthrottled (360+ FPS) while `sexdisplay` receives the freshest
-/// completed frame at panel cadence (~60 Hz, every 16 ms), eliminating the
+/// completed frame each time Display has taken the previous one, eliminating the
 /// synchronous compositor IPC stall between frames.
 #[no_mangle]
 pub unsafe extern "C" fn sexos_nvk_window_present_bgra(
@@ -214,12 +212,12 @@ pub unsafe extern "C" fn sexos_nvk_window_present_bgra(
     }
     let slot = &mut *core::ptr::addr_of_mut!(WINDOW);
     let Some(win) = slot.as_mut() else { return false };
-    let now = sex_pdx::get_ticks();
-    let last = *core::ptr::addr_of!(LAST_PRESENT_MS);
-    if last != 0 && now.wrapping_sub(last) < 16 {
+    // Mailbox: skip this frame only while Display has not yet taken the page
+    // shown last (no fixed 16 ms pace, so frames follow the panel, and the one
+    // shown is never older than the last Display took).
+    if !win.ready() {
         return true;
     }
-    *core::ptr::addr_of_mut!(LAST_PRESENT_MS) = now;
     let count = (w as usize).saturating_mul(h as usize);
     let dst = win.pixels();
     let copy_n = count.min(dst.len());
@@ -243,7 +241,9 @@ pub unsafe extern "C" fn sexos_nvk_window_show_only(w: u32, h: u32) -> bool {
     let slot = &mut *core::ptr::addr_of_mut!(WINDOW);
     let Some(win) = slot.as_mut() else { return false };
     if w == 0 || h == 0 || (w as usize) * (h as usize) > win.room() { return false; }
-    win.show_pixels(w as usize, h as usize);
+    // Display already repaints on the present itself; this only tells it the
+    // window has content. Never wait for it (no fixed pace either).
+    if win.ready() { win.show_pixels(w as usize, h as usize); }
     while let Some(ev) = win.poll() {
         match ev {
             sex_app::Event::Close => return false,
