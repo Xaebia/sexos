@@ -91,8 +91,23 @@ impl GuardClock {
     }
 
     pub(super) fn pause_for(&self, ticks: u64) -> Result<(), Error> {
-        reject_unimplemented_requests();
-        self.wait_for(ticks)
+        if !SERVING.load(core::sync::atomic::Ordering::Relaxed) {
+            reject_unimplemented_requests();
+            return self.wait_for(ticks);
+        }
+        // Programs' calls stay in the inbox for the serve loop. Refusing them here threw
+        // away what a game submitted while another program's lane was repaired, and it
+        // waited for that work for good (x17 v625, v627). A waiting call ends each sleep
+        // at once, so the time is counted.
+        let started = sex_pdx::get_ticks();
+        loop {
+            let spent = sex_pdx::get_ticks().wrapping_sub(started);
+            if spent >= ticks {
+                return self.check();
+            }
+            self.wait_for(ticks - spent)?;
+            sex_pdx::sys_yield();
+        }
     }
 
     /// The active NVK dispatcher owns PD53 while waiting for completion.
