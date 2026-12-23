@@ -101,7 +101,11 @@ def main():
   assert len(set(one))>=4,('remote video shows no picture',len(set(one)))
   assert sum(p!=q for p,q in zip(one,two))>=8,'remote picture does not move'
   assert all(max(p)>16 for p in one[:4]) or len(set(one))>8,'remote video is black'
-  s=len(t());g['focus'](surface);time.sleep(.3);q.key('f11');wait(rf'\[web.closed\] target={target} task={task}',s,60)
+  s=len(t());g['focus'](surface);time.sleep(.3);q.key('f11')
+  try:wait(rf'\[web.closed\] target={target} task={task}',s,60)
+  except TimeoutError:
+   # The browser's own lines (call, close, slow turns), which the serial tail above can miss.
+   print('--- webrtc: browser lines before the close timeout ---',*re.findall(r'^.*\[web\.(?:call|close|closing|slow\.loop|backlog|stop|rtc\.sound)\S*\].*$',t(),re.M)[-60:],sep='\n',file=sys.stderr,flush=True);raise
   text=t();assert 'KERNEL PANIC' not in text and '[web.fatal]' not in text and 'panicked' not in text
   print({'ok':True,'stats':stats[-1],'video':(vx,vy,vw,vh)})
  finally:g['stop']()
