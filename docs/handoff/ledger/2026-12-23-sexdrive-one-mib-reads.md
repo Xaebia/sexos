@@ -7,3 +7,6 @@
   for 32 slots, 8 KiB before. Bounced reads and all writes are unchanged.
 - Host proof: `scripts/sexdrive_dma_host_gate.sh`. x17: compare `elopetest` read times with
   v621 (512 MiB in 413 ms, 1240 MiB/s).
+- `sex-app`: a long answer shorter than asked is no longer taken for the end of the file; the
+  next request says so. Found on the x17 (v631): that image's Files had a data area 4 KiB
+  smaller than the one `elopetest` was built with, and every long read came back short.
