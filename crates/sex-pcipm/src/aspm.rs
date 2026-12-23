@@ -82,6 +82,7 @@ pub struct Link {
     child_exp: [u16; MAX_CHILDREN],
     port_l1ss: u16,
     child_l1ss: u16,
+    l12_timing_present: bool,
     l0s_up_ns: u32,
     l0s_dw_ns: u32,
     l1_up_ns: u32,
@@ -209,7 +210,7 @@ pub fn discover<C: Config>(c: &mut C, functions: &[Bdf], r: &mut Report) {
         let mut link = Link {
             port, children: [Bdf::new(0, 0, 0); MAX_CHILDREN], count: 0, parent: None, id: 0, support: 0, capable: 0,
             before: 0, after: 0, skip: None, own: [(Bdf::new(0, 0, 0), 0); MAX_CHILDREN + 1], threshold_us: 0, port_exp, child_exp: [0; MAX_CHILDREN],
-            port_l1ss: 0, child_l1ss: 0, l0s_up_ns: 0, l0s_dw_ns: 0, l1_up_ns: 0, l1_dw_ns: 0,
+            port_l1ss: 0, child_l1ss: 0, l12_timing_present: false, l0s_up_ns: 0, l0s_dw_ns: 0, l1_up_ns: 0, l1_dw_ns: 0,
         };
         for &f in functions.iter().filter(|f| f.bus == secondary && f.dev == 0) {
             if (link.count as usize) < MAX_CHILDREN { link.children[link.count as usize] = f; link.count += 1; }
@@ -278,7 +279,10 @@ fn survey<C: Config>(c: &mut C, r: &mut Report, forbidden: bool) {
             }
             l.port_l1ss = pa;
             l.child_l1ss = ca;
-            l.before |= l1ss_bits_from_ctl(c.read(l.port, pa + reg::L1SS_CTL1) & c.read(l.children[0], ca + reg::L1SS_CTL1));
+            let (p_ctl1, c_ctl1) = (c.read(l.port, pa + reg::L1SS_CTL1), c.read(l.children[0], ca + reg::L1SS_CTL1));
+            l.before |= l1ss_bits_from_ctl(p_ctl1 & c_ctl1);
+            l.l12_timing_present = (p_ctl1 & (reg::L1SS_CTL1_LTR_THRESHOLD | reg::L1SS_CTL1_CM_RESTORE)) != 0
+                || (c_ctl1 & reg::L1SS_CTL1_LTR_THRESHOLD) != 0;
         }
         if forbidden { l.skip = Some(Skip::Forbidden); }
         let class = c.read(l.children[0], 0x08) >> 8;
@@ -389,8 +393,11 @@ pub fn configure<C: Config>(c: &mut C, functions: &[Bdf], policy: Policy, forbid
         if l.skip.is_none() {
             let mut want = l.capable & policy.states;
             if want & L1 == 0 && l.before & L1 == 0 { want &= !L1SS; }
-            // Firmware's own substate timing stays as it is.
-            if l.before & L1SS != 0 { want &= !L1SS; }
+            // Firmware's own L1.2 timing stays as it is; if firmware only enabled L1.1
+            // with zero L1.2 timing, still allow upgrading the link to L1.2.
+            if l.before & (ASPM_L1_2 | PCIPM_L1_2) != 0 || (l.before & L1SS != 0 && l.l12_timing_present) {
+                want &= !L1SS;
+            }
             l.after = l.before | want;
             l.threshold_us = apply(c, &l);
         }

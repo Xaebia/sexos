@@ -63,6 +63,8 @@ pub enum Request {
     /// prepared `wasm layout ...` run (24 bits, never 0) and the plugin's key
     /// ([`plugin_key`] of its path or built-in name, never 0).
     Plugin { workspace: u8, ticket: u32, key: u64 },
+    /// Suspend to idle (`enter = true`) or wake (`enter = false`) via Shell's `power::REQUEST`.
+    Sleep { enter: bool },
 }
 
 const K_LIST: u64 = 1;
@@ -75,6 +77,7 @@ const K_EVENTS: u64 = 7;
 const K_FOLLOW: u64 = 8;
 const K_UNFOLLOW: u64 = 9;
 const K_PLUGIN: u64 = 10;
+const K_SLEEP: u64 = 11;
 
 impl Request {
     /// `tag` names the answer, so a late answer to an earlier request is told apart.
@@ -90,6 +93,7 @@ impl Request {
             Request::Follow { count } => (K_FOLLOW, count as u64, 0),
             Request::Unfollow => (K_UNFOLLOW, 0, 0),
             Request::Plugin { workspace, ticket, key } => (K_PLUGIN, workspace as u64 | (ticket as u64 & TICKET_MAX as u64) << 8, key),
+            Request::Sleep { enter } => (K_SLEEP, enter as u64, 0),
         };
         [kind | (tag as u64) << 8, a, b]
     }
@@ -113,6 +117,7 @@ impl Request {
             K_UNFOLLOW if w[1] == 0 && w[2] == 0 => Request::Unfollow,
             K_PLUGIN if w[1] >> 32 == 0 && w[1] >> 8 != 0 && w[2] != 0 =>
                 Request::Plugin { workspace: ws(w[1] & 0xFF)?, ticket: (w[1] >> 8) as u32, key: w[2] },
+            K_SLEEP if w[1] <= 1 && w[2] == 0 => Request::Sleep { enter: w[1] != 0 },
             _ => return None,
         };
         Some((tag, r))
@@ -130,6 +135,7 @@ impl Request {
             Request::Follow { .. } => "follow",
             Request::Unfollow => "unfollow",
             Request::Plugin { .. } => "layout",
+            Request::Sleep { .. } => "sleep",
         }
     }
 }
@@ -195,6 +201,11 @@ pub fn parse(args: &[u8]) -> Result<Request, &'static str> {
                 _ => return Err("silk: events follow COUNT (up to 65535)"),
             },
             _ => return Err(""),
+        },
+        b"sleep" if b.is_none() => match a {
+            None | Some(b"on" | b"enter" | b"1") => Request::Sleep { enter: true },
+            Some(b"off" | b"wake" | b"exit" | b"0") => Request::Sleep { enter: false },
+            _ => return Err("silk: sleep [on|off]"),
         },
         _ => return Err(""),
     };

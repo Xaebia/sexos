@@ -137,6 +137,10 @@ pub struct Init {
     /// Notifications that were not answers (statistics, debug log, ...).
     pub other: u32,
     pub last_error: Option<FirmwareError>,
+    /// Opt-in firmware D0i3/SRAM power save (`DEVICE_POWER_FLAGS_POWER_SAVE_ENA_MSK`).
+    /// Strictly default-OFF on boot until x17 idle Tether + 100 MiB LAN throughput
+    /// receipts verify zero drops/stalls; enabled via `Init::with_power_save(true)`.
+    pub power_save: bool,
     since: u64,
     sent: bool,
     /// The NIC lock iwx_init_hw holds from the MAC address read to the end.
@@ -188,7 +192,14 @@ impl Init {
             }
         }
         Self { step, chip, features, cmdq: CommandQueue::new(chip.family), pnvm, nvm: None, mac: [0; 6], regulatory: None, channel_flags: [0; 51],
-            pnvm_loaded: false, init_complete: false, answered: 0, other: 0, last_error: None, since: now_us, sent: false, locked: false }
+            pnvm_loaded: false, init_complete: false, answered: 0, other: 0, last_error: None, power_save: false, since: now_us, sent: false, locked: false }
+    }
+
+    /// Opts into firmware device-level D0i3/SRAM power save (`POWER_TABLE_CMD` flags = 1).
+    /// Defaults to `false` (CAM / flags = 0) on first boot.
+    pub fn with_power_save(mut self, enabled: bool) -> Self {
+        self.power_save = enabled;
+        self
     }
 
     pub fn done(&self) -> bool { matches!(self.step, Step::Ready | Step::Failed(_)) }
@@ -394,8 +405,14 @@ impl Init {
                 if !f.capa(u::CAPA_CT_KILL_BY_FW) { return Ok(None); }
                 (h::PHY_OPS_GROUP, h::TEMP_REPORTING_THRESHOLDS_CMD, 4 + 8 * 2)
             }
-            // Device power: no power saving while the driver is young (iwx level 0).
-            Step::Power => (h::LEGACY_GROUP, h::POWER_TABLE_CMD, 4),
+            // Device power: D0i3/SRAM power save (`DEVICE_POWER_FLAGS_POWER_SAVE_ENA_MSK`)
+            // is strictly opt-in (default OFF / flags = 0 on first boot until x17 >1 min
+            // idle Tether and 100 MiB LAN download receipts pass).
+            Step::Power => {
+                let flags: u16 = if self.power_save { 1 } else { 0 };
+                p[0..2].copy_from_slice(&flags.to_le_bytes());
+                (h::LEGACY_GROUP, h::POWER_TABLE_CMD, 4)
+            }
             Step::Mcc => {
                 if !nvm.lar { return Ok(None); }
                 if f.mcc_answer_version.is_some_and(|v| v >= 8) { return Err(Failure::Unsupported("mcc_answer_v8")); }

@@ -61,6 +61,9 @@ pub const TUNE_REPLAY: u64 = 2;
 /// Records the next chip bring-up as `[trace.wifi]` lines (on restarts the chip
 /// now; docs/sdk/HARDWARE_REPLAY.md).
 pub const TUNE_TRACE: u64 = 3;
+/// Opt-in Wi-Fi dynamic 802.11 PS & D0i3 power save (default off on boot;
+/// Spindle `wifi ps on|off`).
+pub const TUNE_PS: u64 = 4;
 pub const WHY_BYTES: usize = 63;
 /// 9 × 7 bytes hold WPA2's 63-character maximum.
 pub const PASSWORD_PARTS: u64 = 9;

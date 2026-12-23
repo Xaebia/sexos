@@ -58,3 +58,20 @@ fn samsung() -> Vec<u8> { id(4, true, &[(false,0,0),(false,0,0),(false,0,0),(tru
     let p=plan(&s,4,false).expect("PS3 is usable");
     assert_eq!(p.deepest,3);assert_eq!(p.table[0],(3<<3)|(100<<8));assert_eq!(p.table[3],0);assert_eq!(p.table[4],0);
 }
+#[test]fn pm9a1_shallow_ps3_keeps_fast_timeout_when_ps4_is_slow(){
+    // Real laptop PM9A1 / SN740 pattern: PS3 = 1.5+1.5 ms (tier 0), PS4 = 10+50 ms (tier 1).
+    let (s, n) = parse(&id(4, true, &[(false,0,0),(false,0,0),(false,0,0),(true,1500,1500),(true,10000,50000)])).unwrap();
+    let p = plan(&s, n, false).unwrap();
+    assert_eq!(p.table[3], (4 << 3) | (2000 << 8));
+    for i in 0..3 { assert_eq!(p.table[i], (3 << 3) | (100 << 8)); }
+    let pb = plan_battery(&s, n, false).unwrap();
+    assert_eq!(pb.table[3], (4 << 3) | (500 << 8));
+    for i in 0..3 { assert_eq!(pb.table[i], (3 << 3) | (50 << 8)); }
+}
+#[test]fn rtd3_latencies_parse_from_identify(){
+    let mut raw = samsung();
+    raw[ID_RTD3R..ID_RTD3R + 4].copy_from_slice(&12_000u32.to_le_bytes());
+    raw[ID_RTD3E..ID_RTD3E + 4].copy_from_slice(&8_000u32.to_le_bytes());
+    assert_eq!(rtd3_latencies(&raw), Some((12_000, 8_000)));
+    assert_eq!(rtd3_latencies(&[0u8; 64]), None);
+}

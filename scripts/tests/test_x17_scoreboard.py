@@ -43,6 +43,12 @@ remote> score mem
 score mem free_mib=30000 kernel_heap_kib=9000 programs_mib=600 programs_peak_mib=700
 remote> score power
 score power mw=9000 samples=6 remaining_mwh=60000 on_battery=1
+[score.power] idle_mw=9000 rapl_mw=3200 samples=6 bright=50 dgpu=off epp=balanced
+[score.power.wifi] wifi_ps=powersave wakeups_per_s=85 deep_c_pct=91
+remote> score power video 30
+score power.video mw=14500 samples=15 remaining_mwh=59800 on_battery=1
+[score.power.video] video_mw=14500 rapl_mw=7800 samples=15 bright=50 dgpu=off epp=balanced
+[score.power.wifi] wifi_ps=powersave wakeups_per_s=140 deep_c_pct=78
 """
 
 LINUX = """[facts] kernel=6.17.0-5-generic distro=Ubuntu_25.10
@@ -66,13 +72,18 @@ LINUX = """[facts] kernel=6.17.0-5-generic distro=Ubuntu_25.10
 [mem] used_mib=2100
 [idle] pct_x10=991
 [idle] wakeups_per_s=420
-[power] mw=11000 samples=12 brightness=200
+[power] mw=11000 samples=12 brightness=200 rapl_mw=4500
+[video_power] mw=18000 samples=12 brightness=200 rapl_mw=10500 player=mpv
 """
 
 
 class X17Scoreboard(unittest.TestCase):
     def test_sexos_log(self):
-        m = scores.parse_sexos(SEXOS)['metrics']
+        r = scores.parse_sexos(SEXOS)
+        m = r['metrics']
+        self.assertEqual(r['extra']['power_wifi_ps'], 'powersave')
+        self.assertEqual(r['extra']['deep_c_pct'], 78)
+        self.assertEqual(m['wakeups_per_s'], 85)
         self.assertEqual(m['boot_ms'], 6000)
         self.assertEqual(m['boot_os_ms'], 1900)
         self.assertEqual(m['launch_editor_ms'], 125.0)
@@ -86,6 +97,9 @@ class X17Scoreboard(unittest.TestCase):
         self.assertEqual(m['frame_p50_ms'], 3)
         self.assertEqual(m['idle_pct'], 98.7)
         self.assertEqual(m['idle_power_mw'], 9000)
+        self.assertEqual(m['video_power_mw'], 14500)
+        self.assertEqual(m['rapl_idle_w'], 3.2)
+        self.assertEqual(m['rapl_video_w'], 7.8)
 
     def test_power_on_ac_is_not_a_reading(self):
         m = scores.parse_sexos('score power mw=40000 samples=6 remaining_mwh=1 on_battery=0\n')['metrics']
@@ -101,6 +115,11 @@ class X17Scoreboard(unittest.TestCase):
         self.assertEqual(m['disk_read_mib_s'], 1861.8)
         self.assertEqual(m['wifi_mib_s'], 32.0)
         self.assertEqual(m['mem_used_mib'], 2100)
+        self.assertEqual(m['idle_power_mw'], 11000)
+        self.assertEqual(m['video_power_mw'], 18000)
+        self.assertEqual(m['rapl_idle_w'], 4.5)
+        self.assertEqual(m['rapl_video_w'], 10.5)
+        self.assertEqual(m['wakeups_per_s'], 420)
         self.assertEqual(r['extra']['mem_total_mib'], 31744)
         self.assertEqual(r['facts']['distro'], 'Ubuntu_25.10')
 
@@ -124,6 +143,10 @@ class X17Scoreboard(unittest.TestCase):
             self.assertIn('| Memory in use at the desktop (MiB) | 1,744 | 2,100 |', text)
             self.assertIn('Big file read by a program, cold (MiB/s) | 520.3 | 1,861.8 | 3.58× behind', text)
             self.assertIn('Files shared-region path (64 KiB pieces) (MiB/s) | 243.8 | — | — |', text)
+            self.assertIn('| Video playback power on battery (mW) | 14,500 | 18,000 | **1.24× ahead** |', text)
+            self.assertIn('| RAPL pkg watts (idle) (W) | 3.20 | 4.50 | **1.41× ahead** |', text)
+            self.assertIn('| RAPL pkg watts (video) (W) | 7.80 | 10.5 | **1.35× ahead** |', text)
+            self.assertIn('| Idle wakeups (/s) | 85 | 420 | **4.94× ahead** |', text)
             alerts = (d / 'a.md').read_text()
             self.assertIn('Power-on to desktop', alerts)
             self.assertIn('Owner: Quiet boot / kernel', alerts)
@@ -131,6 +154,33 @@ class X17Scoreboard(unittest.TestCase):
             self.assertEqual(len((d / 'h.jsonl').read_text().splitlines()), 4)
             scores.main(args[:-3])  # a second board run replaces the section, never doubles it
             self.assertEqual(board.read_text().count(scores.BEGIN), 1)
+
+    def test_upgraded_machine_preserves_existing_scoreboard_history_and_defaults(self):
+        # Rule 1: pre-MW5 logs, partial history entries, and existing KVM rows survive cleanly.
+        legacy_log = (
+            'remote> score power\n'
+            'score power mw=11200 samples=4 remaining_mwh=55000 on_battery=1\n'
+            '[score.power] idle_mw=11200 rapl_mw=4100 samples=4 bright=60 dgpu=off epp=balanced\n'
+            '[score.power.wifi] wifi_ps=unknown(link-only)\n'
+        )
+        parsed = scores.parse_sexos(legacy_log)
+        self.assertEqual(parsed['metrics']['idle_power_mw'], 11200)
+        self.assertEqual(parsed['extra']['power_wifi_ps'], 'unknown(link-only)')
+        self.assertNotIn('wakeups_per_s', parsed['metrics'])
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            parsed.update(when='2026-12-18', image='test/upgrade')
+            (d / 's.json').write_text(json.dumps(parsed))
+            board = d / 'SCOREBOARD.md'
+            board.write_text('# Header\n| Boot | 4.0 |\n')
+            prior = json.dumps({'when': '2026-12-10', 'metrics': {'boot_ms': 6000, 'idle_power_mw': 11000}})
+            (d / 'h.jsonl').write_text(prior + '\n')
+            scores.main(['board', '--sexos', str(d / 's.json'), '--history', str(d / 'h.jsonl'),
+                         '--scoreboard', str(board), '--record'])
+            rows = (d / 'h.jsonl').read_text().splitlines()
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(json.loads(rows[0])['when'], '2026-12-10')
+            self.assertIn('| Boot | 4.0 |', board.read_text())
 
 
 if __name__ == '__main__':

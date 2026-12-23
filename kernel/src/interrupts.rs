@@ -62,6 +62,8 @@ lazy_static! {
         idt[crate::hal::acpi::SCI_VECTOR].set_handler_fn(sci_handler);
         idt[crate::smp::tlb::VECTOR].set_handler_fn(tlb_shootdown_handler);
         idt[crate::smp::WAKE_VECTOR].set_handler_fn(wake_handler);
+        idt[crate::smp::PARK_VECTOR].set_handler_fn(park_handler);
+        idt[0x28].set_handler_fn(rtc_wake_handler);
         idt
     };
 }
@@ -538,9 +540,15 @@ pub extern "C" fn timer_interrupt_handler(stack_frame: &mut InterruptStackFrame)
     {
         serial_println!("timer.tick.enter");
     }
-    // One clock for the whole machine, kept by core 0.
+    crate::apic::record_timer_irq();
+    // One clock for the whole machine, kept by core 0 (caught up from invariant TSC in K4 mode).
     let timekeeper = crate::core_local::CoreLocal::get().core_id == 0;
-    if timekeeper { TICKS.fetch_add(1, Ordering::Relaxed); }
+    if crate::apic::is_tsc_deadline() {
+        crate::apic::sync_ticks();
+        crate::apic::arm_oneshot_ms(1);
+    } else if timekeeper {
+        TICKS.fetch_add(1, Ordering::Relaxed);
+    }
     // Boot-phase guard: skip scheduler tick until SchedulerRunning.
     // Early LAPIC timer interrupts fire before userland PDs are spawned.
     // Accumulate TICKS harmlessly; defer sched.tick() until the boot
@@ -843,6 +851,15 @@ pub extern "C" fn general_protection_fault_handler(
         if unsafe { crate::gate::unwind(stack_frame, 13, error_code, 0) } { return; }
         unsafe { end_user_fault(stack_frame, 13, error_code) }
     }
+    let ip = stack_frame.instruction_pointer.as_u64();
+    if ip == rdmsr_safe_ip as *const () as u64 {
+        unsafe { stack_frame.as_mut().update(|f| f.instruction_pointer = VirtAddr::new(rdmsr_safe_recover as *const () as u64)); }
+        return;
+    }
+    if ip == wrmsr_safe_ip as *const () as u64 {
+        unsafe { stack_frame.as_mut().update(|f| f.instruction_pointer = VirtAddr::new(wrmsr_safe_recover as *const () as u64)); }
+        return;
+    }
     #[repr(C, packed)]
     struct Gdtr64 {
         limit: u16,
@@ -904,6 +921,59 @@ pub extern "C" fn general_protection_fault_handler(
 extern "x86-interrupt" fn wake_handler(_frame: InterruptStackFrame) {
     unsafe { send_eoi(); }
 }
+
+extern "x86-interrupt" fn park_handler(_frame: InterruptStackFrame) {
+    unsafe { send_eoi(); }
+    crate::smp::ap_park_loop();
+}
+
+extern "x86-interrupt" fn rtc_wake_handler(_frame: InterruptStackFrame) {
+    crate::hal::acpi::note_wake(sex_pdx::power::WAKE_RTC as u8);
+    unsafe { send_eoi(); }
+}
+
+core::arch::global_asm!(
+    ".global rdmsr_safe_asm, rdmsr_safe_ip, rdmsr_safe_recover",
+    "rdmsr_safe_asm:",
+    "mov ecx, edi",
+    "rdmsr_safe_ip:",
+    "rdmsr",
+    "shl rdx, 32",
+    "or rax, rdx",
+    "mov byte ptr [rsi], 1",
+    "ret",
+    "rdmsr_safe_recover:",
+    "xor eax, eax",
+    "mov byte ptr [rsi], 0",
+    "ret",
+    ".global wrmsr_safe_asm, wrmsr_safe_ip, wrmsr_safe_recover",
+    "wrmsr_safe_asm:",
+    "mov ecx, edi",
+    "mov eax, esi",
+    "mov rdx, rsi",
+    "shr rdx, 32",
+    "wrmsr_safe_ip:",
+    "wrmsr",
+    "mov eax, 1",
+    "ret",
+    "wrmsr_safe_recover:",
+    "xor eax, eax",
+    "ret",
+);
+extern "C" {
+    fn rdmsr_safe_asm(msr: u32, ok: *mut u8) -> u64;
+    fn rdmsr_safe_ip();
+    fn rdmsr_safe_recover();
+    fn wrmsr_safe_asm(msr: u32, val: u64) -> u8;
+    fn wrmsr_safe_ip();
+    fn wrmsr_safe_recover();
+}
+pub fn rdmsr_safe(msr: u32) -> Option<u64> {
+    let mut ok = 0u8;
+    let val = unsafe { rdmsr_safe_asm(msr, &mut ok) };
+    (ok != 0).then_some(val)
+}
+pub fn wrmsr_safe(msr: u32, val: u64) -> bool { unsafe { wrmsr_safe_asm(msr, val) != 0 } }
 
 extern "x86-interrupt" fn tlb_shootdown_handler(_frame: InterruptStackFrame) {
     crate::smp::tlb::service();
@@ -969,6 +1039,8 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStac
 
     // Queued under the port lock (keyboard.rs); discarded if the ring is full.
     if queued {
+        crate::hal::acpi::note_input_activity();
+        crate::hal::acpi::note_wake(sex_pdx::power::WAKE_HID as u8);
         wake_input_listener();
         let enq_n = PS2_ENQUEUE_LOG_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
         if enq_n <= 16 {

@@ -1267,20 +1267,253 @@ fn listen(window: &mut Window, seconds: u32) {
     sound.listen(false);
 }
 
+struct MemorySource {
+    data: Vec<u8>,
+}
+
+impl Source for MemorySource {
+    fn len(&self) -> Option<u64> { Some(self.data.len() as u64) }
+    fn read_at(&mut self, at: u64, out: &mut [u8]) -> Option<usize> {
+        let pos = at as usize;
+        if pos >= self.data.len() { return Some(0); }
+        let n = out.len().min(self.data.len() - pos);
+        out[..n].copy_from_slice(&self.data[pos..pos + n]);
+        Some(n)
+    }
+}
+
+/// Builds a deterministic 2-second 640x360@30fps Matroska video in memory for `--benchmark-loop`
+/// when no `@FILE` is given on the command line.
+fn build_synthetic_mkv() -> Option<Vec<u8>> {
+    use sex_media::recording::{Config, Drain, Encoder};
+    let (w, h, fps, total_frames) = (640u32, 360u32, 30u32, 60u64);
+    let mut enc = Encoder::new(Config { width: w, height: h, fps }).ok()?;
+    let mut out = Vec::new();
+    let mut pixels = alloc::vec![0u32; (w * h) as usize];
+    let drain_mem = |enc: &mut Encoder, out: &mut Vec<u8>| -> Option<bool> {
+        loop {
+            match enc.output().ok()? {
+                Drain::NeedFrame => return Some(false),
+                Drain::End => return Some(true),
+                Drain::Write(wr) => {
+                    let end = wr.offset as usize + wr.bytes.len();
+                    if out.len() < end { out.resize(end, 0); }
+                    out[wr.offset as usize..end].copy_from_slice(wr.bytes);
+                    enc.acknowledge(wr.token, wr.bytes.len()).ok()?;
+                }
+            }
+        }
+    };
+    drain_mem(&mut enc, &mut out)?;
+    for f in 0..total_frames {
+        let phase = (f * 7) as u32;
+        for y in 0..h {
+            let row = (y * w) as usize;
+            for x in 0..w {
+                let r = ((x + phase) & 0xFF) as u32;
+                let g = ((y * 2 + phase) & 0xFF) as u32;
+                let b = (((x ^ y) + f as u32 * 11) & 0xFF) as u32;
+                pixels[row + x as usize] = (r << 16) | (g << 8) | b;
+            }
+        }
+        enc.frame(&pixels, f * 1000 / fps as u64).ok()?;
+        drain_mem(&mut enc, &mut out)?;
+    }
+    enc.finish().ok()?;
+    if !drain_mem(&mut enc, &mut out)? { return None; }
+    Some(out)
+}
+
+struct BenchmarkOpts<'a> {
+    seconds: u32,
+    headless: bool,
+    target: Option<&'a [u8]>,
+}
+
+fn parse_benchmark_opts<'a>(words: &[&'a [u8]]) -> Option<BenchmarkOpts<'a>> {
+    let mut seconds: Option<u32> = None;
+    let mut headless = false;
+    let mut target: Option<&'a [u8]> = None;
+    let mut i = 0usize;
+    while i < words.len() {
+        let w = words[i];
+        if w == b"--benchmark-loop" {
+            let next = words.get(i + 1).and_then(|s| core::str::from_utf8(s).ok()).and_then(|s| s.parse::<u32>().ok());
+            seconds = Some(next.unwrap_or(30).clamp(1, 3600));
+            if next.is_some() { i += 2; continue; }
+        } else if let Some(rest) = w.strip_prefix(b"--benchmark-loop=") {
+            let parsed = core::str::from_utf8(rest).ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(30);
+            seconds = Some(parsed.clamp(1, 3600));
+        } else if w == b"--headless" {
+            headless = true;
+        } else if !w.starts_with(b"--") && target.is_none() {
+            target = Some(w);
+        }
+        i += 1;
+    }
+    seconds.map(|s| BenchmarkOpts { seconds: s, headless, target })
+}
+
+fn run_benchmark_loop(window: Option<&mut Window>, opts: BenchmarkOpts<'_>) -> ! {
+    let t0 = sex_pdx::get_ticks();
+    let deadline = t0.saturating_add(opts.seconds as u64 * 1000);
+    let mut window = window;
+    let (src_opt, mode): (Option<Box<dyn Source>>, &'static str) = match opts.target {
+        Some(path) if path.starts_with(b"http://") || path.starts_with(b"https://") => {
+            if let Some(w) = window.as_deref_mut() {
+                let url = core::str::from_utf8(path).unwrap_or("");
+                match HttpSource::open(w, url) {
+                    Ok(hs) => (Some(Box::new(hs)), "http"),
+                    Err(why) => { fail(w, why.as_bytes()); sex_pdx::task_finish(1); }
+                }
+            } else {
+                (None, "http_nowin")
+            }
+        }
+        Some(path) => {
+            if let Some(w) = window.as_deref_mut() {
+                let open_path = path.strip_prefix(b"@");
+                let sized = match files::size(w, path) {
+                    Ok(len) => Ok((path.to_vec(), len)),
+                    Err(e) => match open_path {
+                        Some(stripped) => files::size(w, stripped).map(|len| (stripped.to_vec(), len)),
+                        None => Err(e),
+                    },
+                };
+                match sized {
+                    Ok((resolved, len)) => {
+                        let wp: *mut Window = w;
+                        (Some(Box::new(FileSource { window: wp, path: resolved, len, cache: Vec::new(), cache_at: 0 })), "file")
+                    }
+                    Err(e) => { fail(w, files::message(e)); sex_pdx::task_finish(1); }
+                }
+            } else {
+                (None, "file_nowin")
+            }
+        }
+        None => match build_synthetic_mkv() {
+            Some(bytes) => (Some(Box::new(MemorySource { data: bytes })), "synthetic_mkv"),
+            None => (None, "synthetic_raster"),
+        },
+    };
+
+    let (mut loops, mut frames, mut dropped_late, mut dropped_busy) = (1u64, 0u64, 0u64, 0u64);
+    if let Some(src) = src_opt {
+        if let Ok(dec) = Decoder::open(src) {
+            let info = dec.info.clone();
+            let (w, h) = sex_media::fit(info.width as usize, info.height as usize, MAX_W, MAX_H);
+            let mut player = Player::new(dec, w.max(64), h.max(64), true, false);
+            let mut ui = Ui {
+                viewport: Default::default(), last_click: None, subs: None, controls: None, controls_until: 0,
+                item: (0, 1), drawn_ms: 0, chapters: Vec::new(), segments: Vec::new(), card: None,
+                chapter_list_until: 0, muted: true, next_label: None, up_next: None, up_next_left: None,
+                sound_menu: None, effects: AudioDspConfig::default(),
+            };
+            player.set_muted(true);
+            let mut drawn_at = 0u64;
+            while sex_pdx::get_ticks() < deadline {
+                if let Some(win) = window.as_deref_mut() {
+                    if let Some(Outcome::Closed) = keys(win, &mut player, &mut ui) { break; }
+                }
+                match player.step() {
+                    Step::Picture { at_ms, .. } => {
+                        let now = sex_pdx::get_ticks();
+                        if player.behind() && now.saturating_sub(drawn_at) < SKIP_AT_MOST_MS {
+                            dropped_late += 1;
+                        } else if opts.headless {
+                            frames += 1;
+                            drawn_at = now;
+                        } else if let Some(win) = window.as_deref_mut() {
+                            if win.ready() {
+                                present(win, &mut player, &mut ui, at_ms);
+                                frames += 1;
+                                drawn_at = now;
+                            } else {
+                                dropped_busy += 1;
+                            }
+                        } else {
+                            frames += 1;
+                            drawn_at = now;
+                        }
+                    }
+                    Step::Wait { ms } => { let _ = sex_pdx::sys_wait_self_ticks(ms.clamp(1, 16)); }
+                    Step::Paused => { let _ = sex_pdx::sys_wait_self_ticks(16); }
+                    Step::Ended => {
+                        if sex_pdx::get_ticks() >= deadline { break; }
+                        player.seek(0);
+                        player.play();
+                        loops += 1;
+                    }
+                }
+            }
+            let elapsed_ms = sex_pdx::get_ticks().saturating_sub(t0).max(1);
+            sex_pdx::serial_record!(
+                "[play.benchmark] mode={} headless={} seconds={} loops={} frames={} dropped_late={} dropped_busy={} ms={} fps_x100={}",
+                mode, opts.headless as u8, opts.seconds, loops, frames, dropped_late, dropped_busy, elapsed_ms,
+                frames.saturating_mul(100_000) / elapsed_ms
+            );
+            sex_app::launch::exit(0);
+        }
+    }
+
+    // Fallback deterministic 30 Hz synthetic rasterizer if no FFmpeg codec is available.
+    let (rw, rh) = (640usize, 360usize);
+    let mut scratch = if opts.headless || window.is_none() { alloc::vec![0u32; rw * rh] } else { Vec::new() };
+    while sex_pdx::get_ticks() < deadline {
+        if let Some(win) = window.as_deref_mut() {
+            while let Some(e) = win.poll() {
+                if let Event::Close = e { sex_app::launch::exit(0); }
+            }
+            if !opts.headless {
+                let buf = win.frame(rw, rh);
+                let phase = (frames * 7) as u32;
+                for y in 0..rh {
+                    let row = y * rw;
+                    for x in 0..rw {
+                        buf[row + x] = (((x as u32 + phase) & 0xFF) << 16) | (((y as u32 * 2 + phase) & 0xFF) << 8) | ((x as u32 ^ y as u32) & 0xFF);
+                    }
+                }
+                win.show_frame(rw, rh);
+            } else {
+                scratch.fill((frames as u32).wrapping_mul(0x010101));
+            }
+        } else {
+            scratch.fill((frames as u32).wrapping_mul(0x010101));
+        }
+        frames += 1;
+        let _ = sex_pdx::sys_wait_self_ticks(33);
+    }
+    let elapsed_ms = sex_pdx::get_ticks().saturating_sub(t0).max(1);
+    sex_pdx::serial_record!(
+        "[play.benchmark] mode=synthetic_raster headless={} seconds={} loops=1 frames={} dropped_late=0 dropped_busy=0 ms={} fps_x100={}",
+        opts.headless as u8, opts.seconds, frames, elapsed_ms, frames.saturating_mul(100_000) / elapsed_ms
+    );
+    sex_app::launch::exit(0)
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    // `--thumb` runs hidden for Files and Loom: no window, one picture, then the run ends.
+    // `--thumb` and headless `--benchmark-loop` (without `@FILE`) run without opening a window.
     {
         let mut buf = [0u8; sex_pdx::fs::ARGS_MAX];
         let n = sex_app::files::direct::args(&mut buf);
         let words: Vec<&[u8]> = buf[..n].split(|b| *b == b' ').filter(|w| !w.is_empty()).collect();
         if let Some(status) = thumb::run(&words) { sex_app::launch::exit(status); }
+        if let Some(opts) = parse_benchmark_opts(&words) {
+            if opts.headless && opts.target.is_none() {
+                run_benchmark_loop(None, opts);
+            }
+        }
     }
     let mut window = Window::open();
     window.title(b"Qupid");
     let mut args = [0u8; sex_pdx::fs::ARGS_MAX];
     let given = files::args(&mut window, &mut args);
     let words: Vec<&[u8]> = given.split(|b| *b == b' ').filter(|w| !w.is_empty()).collect();
+    if let Some(opts) = parse_benchmark_opts(&words) {
+        sex_pdx::serial_record!("[play.ready] target={} task={}", window.target, window.task);
+        run_benchmark_loop(Some(&mut window), opts);
+    }
     let number = |w: Option<&&[u8]>| w.and_then(|w| core::str::from_utf8(w).ok()).and_then(|t| t.parse::<u32>().ok());
     if words.is_empty() { library::run(&mut window, &[]); }
     if words.first() == Some(&&b"--library"[..]) { library::run(&mut window, &words[1..]); }

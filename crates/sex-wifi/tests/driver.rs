@@ -2486,6 +2486,125 @@ fn block_ack_duplicates_do_not_end_a_session() {
 }
 
 #[test]
+fn dynamic_power_save_command_and_idle_transfer_hysteresis() {
+    let (r, mut sim, _, _, _, mut i, mut b, mut m, mut hw) = x17_connect(b"correct horse", true);
+    let target = r.target();
+
+    // Verify 40-byte legacy dynamic PS command: flags, 100ms rx/tx data timeouts,
+    // uapsd_ac_flags=0 & uapsd_max_sp=0 (matching ax.rs QoS Info=0), no DTIM skip.
+    let mut pkt = [0u8; join::MAC_POWER_BYTES];
+    join::mac_power_save(&mut pkt, &target, &join::PowerSaveConfig::default());
+    let u16_at = |o: usize| u16::from_le_bytes([pkt[o], pkt[o + 1]]);
+    let u32_at = |o: usize| u32::from_le_bytes([pkt[o], pkt[o + 1], pkt[o + 2], pkt[o + 3]]);
+    assert_eq!(u16_at(4), join::POWER_FLAGS_POWER_SAVE_ENA_MSK | join::POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK | join::POWER_FLAGS_ADVANCE_PM_ENA_MSK);
+    assert!(u16_at(6) >= 25);
+    assert_eq!(
+        (u32_at(8), u32_at(12), u32_at(16), u32_at(20), pkt[24], pkt[25], pkt[32], pkt[33]),
+        (100_000, 100_000, 0, 0, 75, 0, 0, 0)
+    );
+
+    let mut link = link::Link::new(r.tx, target, i.mac, b.boot.chip.family, true).with_power_save(true);
+    for _ in 0..3 { link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, 10_000, |_| {}); sim.serve(&mut m, &b.layout, &mut hw); }
+    assert_eq!(link.power_mode(), link::PowerMode::Cam);
+    assert!(!link.idle_quiet(10_000));
+
+    // After PS_IDLE_ENTER_US idle: sends MAC_PM_POWER_TABLE with PS flags and settles into PowerSave.
+    let before = sim.commands.len();
+    link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, 10_000 + link::PS_IDLE_ENTER_US, |_| {});
+    sim.serve(&mut m, &b.layout, &mut hw);
+    link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, 20_000 + link::PS_IDLE_ENTER_US, |_| {});
+    assert_eq!(link.power_mode(), link::PowerMode::PowerSave);
+    assert!(link.idle_quiet(20_000 + link::PS_IDLE_ENTER_US));
+    assert_eq!((sim.commands[before].0, sim.commands[before].1), (hcmd::LONG_GROUP, hcmd::MAC_PM_POWER_TABLE));
+    assert_ne!(u16::from_le_bytes([sim.commands[before].2[4], sim.commands[before].2[5]]), 0);
+    assert_eq!(sim.commands[before].2[32], 0, "no unnegotiated U-APSD");
+
+    // Burst (16 TX frames in 250ms) snaps link right back to CAM so Tether/transfers stay full speed.
+    let frame = [0xaa; 64];
+    for _ in 0..16 { link.send(&b, &mut hw, &mut m, &frame).unwrap(); }
+    let t_burst = 30_000 + link::PS_IDLE_ENTER_US;
+    link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, t_burst, |_| {});
+    sim.serve(&mut m, &b.layout, &mut hw);
+    link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, t_burst + 1_000, |_| {});
+    assert_eq!(link.power_mode(), link::PowerMode::Cam);
+    assert!(!link.idle_quiet(t_burst + 1_000));
+    let last_cmd = sim.commands.last().unwrap();
+    assert_eq!((last_cmd.0, last_cmd.1), (hcmd::LONG_GROUP, hcmd::MAC_PM_POWER_TABLE));
+    assert_eq!(u16::from_le_bytes([last_cmd.2[4], last_cmd.2[5]]), 0, "CAM restores flags=0");
+
+    // After transfer drains + 1s quiet, link returns cleanly to PowerSave.
+    while link.tx.queued > 0 { link.tx.queued -= 1; }
+    let t_quiet = t_burst + 1_000 + link::PS_IDLE_ENTER_US;
+    link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, t_quiet, |_| {});
+    sim.serve(&mut m, &b.layout, &mut hw);
+    link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, t_quiet + 1_000, |_| {});
+    assert_eq!(link.power_mode(), link::PowerMode::PowerSave);
+}
+
+#[test]
+fn default_boot_leaves_wifi_ps_and_d0i3_disabled_until_opt_in() {
+    // 1. Default Init::new leaves firmware D0i3/SRAM PS disabled (POWER_TABLE_CMD flags = 0).
+    let pnvm = pnvm_file(&[(X17_SKU, 0x10d, 0x30)]);
+    let file = init_firmware(false, None);
+    let fw = ucode::Firmware::parse(&file).unwrap();
+    {
+        let (mut b, mut m, mut hw, base) = alive_x17(&fw, X17_SKU);
+        let alive = b.alive.unwrap();
+        let mut init_default = init::Init::new(b.boot.chip, &fw, &alive, Some(&pnvm), &b.layout, base, &mut m, 0x420, X17_RF_ID, hw.now);
+        assert!(!init_default.power_save, "D0i3 must default OFF on boot");
+        let mut sim = Firmware::new(b.boot.chip.family, base, 1);
+        run_init(&mut init_default, &mut b, &mut m, &mut hw, &mut sim);
+        let pwr = sim.commands.iter().find(|x| (x.0, x.1) == (hcmd::LONG_GROUP, hcmd::POWER_TABLE_CMD)).unwrap();
+        assert_eq!(pwr.2, [0, 0, 0, 0], "default boot must keep POWER_TABLE_CMD flags=0");
+    }
+    // 2. Opt-in Init::with_power_save(true) enables D0i3/SRAM PS (POWER_TABLE_CMD flags = 1).
+    {
+        let (mut b, mut m, mut hw, base) = alive_x17(&fw, X17_SKU);
+        let alive = b.alive.unwrap();
+        let mut init_opt_in = init::Init::new(b.boot.chip, &fw, &alive, Some(&pnvm), &b.layout, base, &mut m, 0x420, X17_RF_ID, hw.now)
+            .with_power_save(true);
+        assert!(init_opt_in.power_save);
+        let mut sim = Firmware::new(b.boot.chip.family, base, 1);
+        run_init(&mut init_opt_in, &mut b, &mut m, &mut hw, &mut sim);
+        let pwr = sim.commands.iter().find(|x| (x.0, x.1) == (hcmd::LONG_GROUP, hcmd::POWER_TABLE_CMD)).unwrap();
+        assert_eq!(pwr.2, [1, 0, 0, 0], "opt-in must set DEVICE_POWER_FLAGS_POWER_SAVE_ENA_MSK");
+    }
+
+    // 3. Default Link::new leaves dynamic MAC_PM_POWER_TABLE PS disabled (stays CAM even after 120s idle).
+    let (r, mut sim, _, _, _, mut i, mut b, mut m, mut hw) = x17_connect(b"correct horse", true);
+    let target = r.target();
+    let mut link = link::Link::new(r.tx, target, i.mac, b.boot.chip.family, true);
+    assert!(!link.power_save_enabled(), "dynamic Wi-Fi PS must default OFF on boot");
+    for _ in 0..3 { link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, 10_000, |_| {}); sim.serve(&mut m, &b.layout, &mut hw); }
+    let cmds_before = sim.commands.len();
+    link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, 10_000 + 120_000_000, |_| {});
+    sim.serve(&mut m, &b.layout, &mut hw);
+    link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, 20_000 + 120_000_000, |_| {});
+    assert_eq!(link.power_mode(), link::PowerMode::Cam, "default boot stays CAM over >1 min idle");
+    assert!(!link.idle_quiet(20_000 + 120_000_000));
+    assert_eq!(sim.commands.len(), cmds_before, "zero MAC_PM_POWER_TABLE PS commands sent when opt-in is off");
+
+    // 4. Runtime opt-in enables dynamic PS cleanly; turning it back off immediately restores CAM.
+    link.set_power_save(true);
+    let t_on = 30_000 + 120_000_000;
+    link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, t_on, |_| {});
+    sim.serve(&mut m, &b.layout, &mut hw);
+    link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, t_on + 1_000, |_| {});
+    assert_eq!(link.power_mode(), link::PowerMode::PowerSave);
+    assert!(link.idle_quiet(t_on + 1_000));
+
+    link.set_power_save(false);
+    let t_off = t_on + 2_000;
+    link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, t_off, |_| {});
+    sim.serve(&mut m, &b.layout, &mut hw);
+    link.poll(&mut b, &mut i.cmdq, &mut hw, &mut m, t_off + 1_000, |_| {});
+    assert_eq!(link.power_mode(), link::PowerMode::Cam);
+    let last = sim.commands.last().unwrap();
+    assert_eq!((last.0, last.1), (hcmd::LONG_GROUP, hcmd::MAC_PM_POWER_TABLE));
+    assert_eq!(u16::from_le_bytes([last.2[4], last.2[5]]), 0, "disabling opt-in restores CAM flags=0");
+}
+
+#[test]
 fn beacon_filter_uses_linux_defaults() {
     let mut c = [0u8; sex_wifi::join::BEACON_FILTER_BYTES];
     sex_wifi::join::beacon_filter_on(&mut c);

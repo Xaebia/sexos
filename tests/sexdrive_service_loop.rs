@@ -11,10 +11,10 @@ const SLOT_NVME_HOST:u64=0;const NVME_LBA_BYTES:u64=BLOCK_SECTOR_SIZE;const WRIT
 #[derive(Clone,Copy)]struct RegionView{virtual_address:u64}
 const READ:u8=1;const WRITE:u8=2;
 #[derive(Clone,Copy)]struct Message{type_id:u64,caller_pd:u32,arg0:u64,arg1:u64,arg2:u64}
-struct NvmeState{ready:bool,next_cid:u16,sq_tail:u32}
-static mut NVME_IO_STATE:NvmeState=NvmeState{ready:true,next_cid:1,sq_tail:0};
-#[derive(Default)]struct Effects{replies:Vec<(u32,u64)>,device:Vec<(u64,u64,u64)>,fail_next_read:bool}
-static EFFECTS:Mutex<Effects>=Mutex::new(Effects{replies:Vec::new(),device:Vec::new(),fail_next_read:false});
+struct NvmeState{ready:bool,next_cid:u16,sq_tail:u32,cq_head:u32,cq_phase:u32,sleeping:bool}
+static mut NVME_IO_STATE:NvmeState=NvmeState{ready:true,next_cid:1,sq_tail:0,cq_head:0,cq_phase:1,sleeping:false};
+#[derive(Default)]struct Effects{replies:Vec<(u32,u64)>,device:Vec<(u64,u64,u64)>,admin_cmds:Vec<(u32,u32,u32)>,fail_next_read:bool}
+static EFFECTS:Mutex<Effects>=Mutex::new(Effects{replies:Vec::new(),device:Vec::new(),admin_cmds:Vec::new(),fail_next_read:false});
 static INBOX:Mutex<Option<mpsc::Receiver<Message>>>=Mutex::new(None);
 static TEST_LOCK:Mutex<()>=Mutex::new(());
 fn hot_log()->bool{false}
@@ -48,9 +48,29 @@ fn disk_sectors()->u64{0}
 static POWERED_DOWN:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 fn powered_down()->bool{POWERED_DOWN.load(std::sync::atomic::Ordering::SeqCst)}
 fn block_shutdown()->u64{EFFECTS.lock().unwrap().device.push((BLOCK_SHUTDOWN,0,0));POWERED_DOWN.store(true,std::sync::atomic::Ordering::SeqCst);0}
+// Device sleep (S3/s2idle): the real controller_ready rules; device effects are no-ops, no NVMe
+// sleep context is captured, so a wake without one acks failure.
+use std::sync::atomic::Ordering;
+#[path="../apps/sexdrive/src/controller_ready.rs"]mod controller_ready;
+mod apst{pub const FID_APST:u32=0x0C;}
+mod ahci{pub fn is_sleeping()->bool{false}pub fn sleep(_:bool)->bool{true}}
+pub mod device{pub const D0:u64=0;pub const D3HOT:u64=3;
+ pub fn sleep_ack(_:bool,_:u64)->Result<(),u64>{Ok(())}pub fn set_power(_:u64,_:u64)->Result<u64,u64>{Ok(0)}
+ pub fn irq_mask(_:u64,_:u64)->Result<(),u64>{Ok(())}pub fn irq_unmask(_:u64,_:u64)->Result<(),u64>{Ok(())}}
+pub mod pci_command{pub const NIC_BITS:u16=0x6;}
+pub fn device_command(_:u64,_:u64,_:u64)->u64{0}
+pub fn get_ticks()->u64{0}
+pub fn sys_yield(){}
+static NVME_IRQ:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+static NVME_RTD3E_US:std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(0);
+#[derive(Clone,Copy)]struct NvmeSleepCtx{map_va:u64,asq_phys:u64,acq_phys:u64,asq_va:u64,acq_va:u64,io_sq_phys:u64,io_cq_phys:u64,io_sq_va:u64,io_cq_va:u64,q_entries:u32,io_entries:u32,cq0hdbl:u64,cq_ien:u32,cap_to:u32,apst_phys:u64,sleep_ps:Option<u8>,admin_sq_tail:u32,admin_cq_head:u32,admin_cq_phase:u32}
+static mut NVME_SLEEP_CTX:Option<NvmeSleepCtx>=None;
+fn nvme_sleep_submit_admin(_:&NvmeSleepCtx,sq:&mut u32,cq:&mut u32,ph:&mut u32,_:u16,opc:u32,_:u64,cdw10:u32,cdw11:u32)->bool{
+ *sq+=1;*cq+=1;*ph^=1;EFFECTS.lock().unwrap().admin_cmds.push((opc,cdw10,cdw11));true
+}
 include!(env!("SEXDRIVE_SERVICE_SOURCE"));
 fn setup()->mpsc::Sender<Message>{
- *EFFECTS.lock().unwrap()=Effects::default();unsafe{NVME_IO_STATE.ready=true;}POWERED_DOWN.store(false,std::sync::atomic::Ordering::SeqCst);
+ *EFFECTS.lock().unwrap()=Effects::default();unsafe{NVME_IO_STATE.ready=true;NVME_IO_STATE.sleeping=false;NVME_SLEEP_CTX=None;}POWERED_DOWN.store(false,std::sync::atomic::Ordering::SeqCst);
  let (tx,rx)=mpsc::channel();*INBOX.lock().unwrap()=Some(rx);tx
 }
 fn msg(op:u64)->Message{Message{type_id:op,caller_pd:27,arg0:400*512,arg1:512,arg2:17}}
@@ -106,4 +126,15 @@ fn msg(op:u64)->Message{Message{type_id:op,caller_pd:27,arg0:400*512,arg1:512,ar
  assert_eq!(EFFECTS.lock().unwrap().device,[(BLOCK_SYNC,0,0)]);assert!(EFFECTS.lock().unwrap().replies.is_empty());
  tx.send(Message{type_id:power::OP_DEVICE_SLEEP,caller_pd:0,arg0:0,arg1:0,arg2:0}).unwrap();service_next_request(&mut None);
  assert_eq!(EFFECTS.lock().unwrap().device.len(),1);assert!(EFFECTS.lock().unwrap().replies.is_empty());
+}
+#[test]fn nvme_sleep_submits_set_features_power_state_before_shutdown(){
+ let _guard=TEST_LOCK.lock().unwrap();let tx=setup();
+ let mut mmio=[0u32;16];mmio[0x14/4]=1;mmio[0x1C/4]=controller_ready::SHST_COMPLETE;
+ unsafe{NVME_SLEEP_CTX=Some(NvmeSleepCtx{map_va:mmio.as_mut_ptr() as u64,asq_phys:0,acq_phys:0,asq_va:0,acq_va:0,io_sq_phys:0,io_cq_phys:0,io_sq_va:0,io_cq_va:0,q_entries:16,io_entries:16,cq0hdbl:0x1004,cq_ien:0,cap_to:1,apst_phys:0,sleep_ps:Some(3),admin_sq_tail:2,admin_cq_head:2,admin_cq_phase:1});}
+ tx.send(Message{type_id:power::OP_DEVICE_SLEEP,caller_pd:0,arg0:1,arg1:0,arg2:0}).unwrap();service_next_request(&mut None);
+ let e=EFFECTS.lock().unwrap();
+ assert_eq!(e.admin_cmds,[(0x09,0x02,3)]);
+ assert_eq!((mmio[0x14/4]>>14)&3,1);
+ drop(e);
+ unsafe{NVME_SLEEP_CTX=None;NVME_IO_STATE.sleeping=false;NVME_IO_STATE.ready=true;}
 }

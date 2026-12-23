@@ -13,14 +13,17 @@
 # SAVE_DIR    where the small-save and download tests write (default /tmp)
 # APP         the editor timed to its first window (default: the first of mousepad, kate,
 #             kwrite, gnome-text-editor, gedit, xed, featherpad, leafpad that exists)
-# POWER_S     seconds of battery readings for idle power (default 60; needs AC unplugged)
-# OUT         the log to keep (default ./linux-x17.log); turn it into JSON on any machine with
-#             python3 tools/bench/x17/scores.py linux linux-x17.log > linux-baseline.json
+# POWER_S       seconds of battery/RAPL readings for idle power (default 60; battery needs AC unplugged)
+# VIDEO_POWER_S seconds of battery/RAPL readings for video playback power (default $POWER_S)
+# VIDEO_FILE    video file for playback power (default: deterministic 1280x720@30fps synthetic stream)
+# OUT           the log to keep (default ./linux-x17.log); turn it into JSON on any machine with
+#               python3 tools/bench/x17/scores.py linux linux-x17.log > linux-baseline.json
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 OUT="${OUT:-$PWD/linux-x17.log}"
 SAVE_DIR="${SAVE_DIR:-/tmp}"
 POWER_S="${POWER_S:-60}"
+VIDEO_POWER_S="${VIDEO_POWER_S:-$POWER_S}"
 : > "$OUT"
 say() { echo "$*" | tee -a "$OUT"; }
 user="${SUDO_USER:-$(id -un)}"
@@ -92,17 +95,89 @@ say "[idle] pct_x10=$(( idle*1000/(busy+idle) ))"
 intr1=$(awk '/^intr/{print $2}' /proc/stat); sleep 2; intr2=$(awk '/^intr/{print $2}' /proc/stat)
 say "[idle] wakeups_per_s=$(( (intr2-intr1)/2 ))"
 
-# Idle power: the battery's own draw, the same reading SexOS's `score power` uses.
-bat="$(ls -d /sys/class/power_supply/BAT* 2>/dev/null | head -1)"
-if [[ -n "$bat" && "$(cat "$bat/status" 2>/dev/null)" == "Discharging" ]]; then
-  sum=0; n=0
-  for _ in $(seq 1 $((POWER_S/5))); do
-    if [[ -r "$bat/power_now" ]]; then uw=$(cat "$bat/power_now")
-    else uw=$(( $(cat "$bat/current_now") * $(cat "$bat/voltage_now") / 1000000 )); fi
-    sum=$((sum+uw)); n=$((n+1)); sleep 5
+# Idle & video playback power: battery draw + Intel RAPL pkg energy over matched windows.
+rapl_uj() {
+  local f="/sys/class/powercap/intel-rapl:0/energy_uj"
+  [[ -r "$f" ]] && cat "$f" 2>/dev/null || true
+}
+rapl_mw_delta() {
+  local u0="$1" u1="$2" ms="$3" maxf="/sys/class/powercap/intel-rapl:0/max_energy_range_uj"
+  [[ -n "$u0" && -n "$u1" && "$ms" -gt 0 ]] || return 1
+  local diff=$(( u1 - u0 ))
+  if [[ "$diff" -lt 0 && -r "$maxf" ]]; then
+    diff=$(( $(cat "$maxf" 2>/dev/null || echo 0) - u0 + u1 ))
+  fi
+  [[ "$diff" -ge 0 ]] || return 1
+  echo $(( diff / ms ))
+}
+sample_battery_window() {
+  local secs="$1" bat="$2" sum=0 n=0 uw=0
+  local rounds=$(( secs / 5 ))
+  (( rounds < 1 )) && rounds=1
+  for _ in $(seq 1 "$rounds"); do
+    if [[ -n "$bat" && "$(cat "$bat/status" 2>/dev/null)" == "Discharging" ]]; then
+      if [[ -r "$bat/power_now" ]]; then uw=$(cat "$bat/power_now")
+      else uw=$(( $(cat "$bat/current_now") * $(cat "$bat/voltage_now") / 1000000 )); fi
+      sum=$((sum+uw)); n=$((n+1))
+    fi
+    sleep 5
   done
-  say "[power] mw=$(( sum/n/1000 )) samples=$n brightness=$(cat /sys/class/backlight/*/brightness 2>/dev/null | head -1)"
+  if (( n > 0 )); then echo "$(( sum/n/1000 )) $n"; else echo "0 0"; fi
+}
+
+bat="$(ls -d /sys/class/power_supply/BAT* 2>/dev/null | head -1)"
+bright="$(cat /sys/class/backlight/*/brightness 2>/dev/null | head -1 || true)"
+u0=$(rapl_uj); t0=$(date +%s%3N 2>/dev/null || echo $(( $(date +%s) * 1000 )))
+read -r bat_mw bat_n < <(sample_battery_window "$POWER_S" "$bat")
+u1=$(rapl_uj); t1=$(date +%s%3N 2>/dev/null || echo $(( $(date +%s) * 1000 )))
+rapl_idle_mw=$(rapl_mw_delta "${u0:-}" "${u1:-}" "$(( t1 - t0 ))" || echo "na")
+if (( bat_n > 0 )); then
+  say "[power] mw=$bat_mw samples=$bat_n brightness=${bright:-na} rapl_mw=$rapl_idle_mw"
 else
-  say "[power] skipped (on AC: unplug for the idle power reading)"
+  say "[power] skipped (on AC: unplug for the idle power reading) brightness=${bright:-na} rapl_mw=$rapl_idle_mw"
+fi
+
+# Video playback power: mpv (--hwdec=no) or ffplay playing deterministic video for VIDEO_POWER_S.
+player=""
+if command -v mpv >/dev/null; then player="mpv"
+elif command -v ffplay >/dev/null; then player="ffplay"; fi
+if [[ -n "$player" ]]; then
+  vid="${VIDEO_FILE:-}"
+  gen_vid=""
+  if [[ -z "$vid" && -x "$(command -v ffmpeg 2>/dev/null || true)" ]]; then
+    gen_vid="$SAVE_DIR/bench-video-soak.mp4"
+    ffmpeg -y -loglevel error -f lavfi -i testsrc2=size=1280x720:rate=30 -t 10 -c:v libx264 -pix_fmt yuv420p "$gen_vid" 2>/dev/null || gen_vid=""
+    [[ -n "$gen_vid" ]] && vid="$gen_vid"
+  fi
+  vpid=""
+  if [[ "$player" == "mpv" ]]; then
+    vsrc="${vid:-av://lavfi:testsrc2=size=1280x720:rate=30}"
+    as_user env DISPLAY="${DISPLAY:-:0}" ${WAYLAND_DISPLAY:+WAYLAND_DISPLAY=$WAYLAND_DISPLAY} XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u "$user")}" \
+      mpv --hwdec=no --no-terminal --loop=inf --mute=yes "$vsrc" >/dev/null 2>&1 &
+    vpid=$!
+  else
+    if [[ -n "$vid" ]]; then
+      as_user env DISPLAY="${DISPLAY:-:0}" ${WAYLAND_DISPLAY:+WAYLAND_DISPLAY=$WAYLAND_DISPLAY} XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u "$user")}" \
+        ffplay -nostats -loglevel quiet -an -loop 0 "$vid" >/dev/null 2>&1 &
+    else
+      as_user env DISPLAY="${DISPLAY:-:0}" ${WAYLAND_DISPLAY:+WAYLAND_DISPLAY=$WAYLAND_DISPLAY} XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u "$user")}" \
+        ffplay -nostats -loglevel quiet -an -f lavfi -i testsrc2=size=1280x720:rate=30 >/dev/null 2>&1 &
+    fi
+    vpid=$!
+  fi
+  sleep 2
+  vu0=$(rapl_uj); vt0=$(date +%s%3N 2>/dev/null || echo $(( $(date +%s) * 1000 )))
+  read -r vbat_mw vbat_n < <(sample_battery_window "$VIDEO_POWER_S" "$bat")
+  vu1=$(rapl_uj); vt1=$(date +%s%3N 2>/dev/null || echo $(( $(date +%s) * 1000 )))
+  if [[ -n "$vpid" ]]; then kill "$vpid" 2>/dev/null || true; wait "$vpid" 2>/dev/null || true; fi
+  [[ -n "$gen_vid" ]] && rm -f "$gen_vid"
+  rapl_video_mw=$(rapl_mw_delta "${vu0:-}" "${vu1:-}" "$(( vt1 - vt0 ))" || echo "na")
+  if (( vbat_n > 0 )); then
+    say "[video_power] mw=$vbat_mw samples=$vbat_n brightness=${bright:-na} rapl_mw=$rapl_video_mw player=$player"
+  else
+    say "[video_power] skipped (on AC) brightness=${bright:-na} rapl_mw=$rapl_video_mw player=$player"
+  fi
+else
+  say "[video_power] skipped (neither mpv nor ffplay installed)"
 fi
 say "[done] log in $OUT"

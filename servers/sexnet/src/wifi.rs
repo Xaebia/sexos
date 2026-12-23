@@ -113,6 +113,10 @@ pub struct Wifi {
     /// The passphrase for the next join (`wifi_status::PASSWORD`), wiped when used.
     password: [u8; ws::PASSWORD_MAX],
     password_len: usize,
+    /// Opt-in Wi-Fi dynamic PS + D0i3 (`wifi_status::TUNE_PS`, Spindle `wifi ps on|off`).
+    /// Strictly default-OFF on boot until x17 Tether idle + 100 MiB LAN throughput receipts pass.
+    power_save: bool,
+    last_ps_mode: Option<wlink::PowerMode>,
     /// Stage W5e: the connection as sexnet's Ethernet link.
     link: Option<Link>,
     /// Frames from the air waiting for the IP stack.
@@ -367,7 +371,7 @@ impl Wifi {
         };
         sex_pdx::serial_record!("[wifi.prepared] pool={} used={} rx_pages={} bus={:#x}",
             dma.length, bringup.layout.end, context::RX_BUFFERS, bus);
-        Some(Wifi { mmio, trace_next: false, device: identity.product, sub_device, pool, bringup, last: csr::Step::Ready, file, pnvm, hw_rev, rf_id, init: None, last_init: None, scan: None, scans: 0, enabled: true, join: None, joined_ssid: [0; 32], joined_ssid_len: 0, joined_bss: None, joined_rssi: 0, joined_channel: 0, joined_security: 0, dhcp_ip: None, assoc: None, rsna: None, password: [0; ws::PASSWORD_MAX], password_len: 0, link: None, rx: RxQueue::EMPTY, finished: false,
+        Some(Wifi { mmio, trace_next: false, device: identity.product, sub_device, pool, bringup, last: csr::Step::Ready, file, pnvm, hw_rev, rf_id, init: None, last_init: None, scan: None, scans: 0, enabled: true, join: None, joined_ssid: [0; 32], joined_ssid_len: 0, joined_bss: None, joined_rssi: 0, joined_channel: 0, joined_security: 0, dhcp_ip: None, assoc: None, rsna: None, password: [0; ws::PASSWORD_MAX], password_len: 0, power_save: false, last_ps_mode: None, link: None, rx: RxQueue::EMPTY, finished: false,
             saved: None, restart_at: None, want_join: false, attempts: 0, restarts: 0, settle_until: 0, why: Why::NONE, irq_msix: false })
     }
 
@@ -410,7 +414,7 @@ impl Wifi {
                 // The file parsed in `open`; it is the same read-only bytes.
                 let Ok(fw) = Firmware::parse(self.file) else { self.finished = true; return; };
                 let i = Init::new(self.bringup.boot.chip, &fw, &a, self.pnvm, &self.bringup.layout, self.bringup.base,
-                    &mut self.pool, self.hw_rev, self.rf_id, now_ticks * 1000);
+                    &mut self.pool, self.hw_rev, self.rf_id, now_ticks * 1000).with_power_save(self.power_save);
                 sex_pdx::serial_record!("[wifi.pnvm] source={:?} sections={} bytes={} version={:#x} file={}",
                     i.pnvm.source, i.pnvm.sections, i.pnvm.bytes, i.pnvm.version, self.bringup.boot.chip.pnvm.unwrap_or("none"));
                 self.init = Some(i);
@@ -632,7 +636,7 @@ impl Wifi {
             let _ = csr::stop(&mut self.mmio);
             self.init = None; self.last_init = None; self.scan = None;
             self.join = None; self.assoc = None; self.rsna = None;
-            self.link = None; self.rx = RxQueue::EMPTY; self.joined_bss = None;
+            self.link = None; self.last_ps_mode = None; self.rx = RxQueue::EMPTY; self.joined_bss = None;
             self.joined_ssid = [0; 32]; self.joined_ssid_len = 0;
             self.joined_rssi = 0; self.joined_channel = 0; self.joined_security = 0;
             self.dhcp_ip = None;
@@ -715,7 +719,8 @@ impl Wifi {
                 let family = self.bringup.boot.chip.family;
                 let tx = core::mem::replace(&mut a.tx, TxQueue::new(family));
                 self.rx = RxQueue::EMPTY;
-                self.link = Some(Link::new(tx, a.target, a.me(), family, false).with_rate_control(self.tlc_version()).with_block_ack(self.block_ack_command()));
+                self.link = Some(Link::new(tx, a.target, a.me(), family, false).with_rate_control(self.tlc_version()).with_block_ack(self.block_ack_command()).with_power_save(self.power_save));
+                self.last_ps_mode = None;
                 self.attempts = 0;
                 sex_pdx::serial_record!("[wifi.link.up] security=open rate={:#x}", wlink::DATA_RATE);
             }
@@ -797,8 +802,9 @@ impl Wifi {
         if r.step == rsna::Step::Connected {
             sex_pdx::serial_record!("[wifi.connected] ssid=\"{}\" security=WPA2 ticks={}", ssid, now_ticks);
             self.rx = RxQueue::EMPTY;
-            let (version, command) = (self.tlc_version(), self.block_ack_command());
-            self.link = self.rsna.take().map(|r| r.into_link().with_rate_control(version).with_block_ack(command));
+            let (version, command, power_save) = (self.tlc_version(), self.block_ack_command(), self.power_save);
+            self.link = self.rsna.take().map(|r| r.into_link().with_rate_control(version).with_block_ack(command).with_power_save(power_save));
+            self.last_ps_mode = None;
             self.attempts = 0;
             sex_pdx::serial_record!("[wifi.link.up] security=WPA2 rate={:#x}", wlink::DATA_RATE);
         } else {
@@ -987,6 +993,14 @@ impl Wifi {
             sex_pdx::serial_record!("[wifi.tune] knob=trace on={}", on as u8);
             return;
         }
+        if knob == ws::TUNE_PS {
+            self.power_save = on;
+            if let Some(l) = self.link.as_mut() {
+                l.set_power_save(on);
+            }
+            sex_pdx::serial_record!("[wifi.tune] knob=ps on={}", on as u8);
+            return;
+        }
         let Some(l) = self.link.as_mut() else { return };
         match knob {
             ws::TUNE_BA => l.ba_bypass = !on,
@@ -1069,8 +1083,15 @@ impl Wifi {
         if let Some(yi) = ack_ip { self.dhcp_ip = Some(yi); }
         if !up {
             sex_pdx::serial_record!("[wifi.link.down] reason={:?} sent={} received={} dropped={} overflow={}", l.down, l.sent, l.received, l.dropped, q.overflow);
+            self.last_ps_mode = None;
             *q = RxQueue::EMPTY;
             return false;
+        }
+        let ps_now = l.power_mode();
+        if self.last_ps_mode != Some(ps_now) {
+            self.last_ps_mode = Some(ps_now);
+            let label = match ps_now { wlink::PowerMode::PowerSave => "powersave", wlink::PowerMode::Cam => "cam" };
+            sex_pdx::serial_record!("[wifi.ps] mode={} enabled={}", label, self.power_save as u8);
         }
         if (l.tx_ok, l.tx_failed) != answered {
             let n = l.tx_ok + l.tx_failed;

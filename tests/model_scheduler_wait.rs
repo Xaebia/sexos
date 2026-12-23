@@ -42,7 +42,7 @@ wait_for_local_resume_or_switch: interrupts::disable state.resume_attached
 wait_for_message: interrupts::disable state.park ParkResult::WakeConsumed ParkResult::Blocked yield_and_switch ParkResult::Exited yield_and_switch ParkResult::NotOwner
 park_current_unless: interrupts::disable state.park ParkResult::WakeConsumed ParkResult::Blocked yield_and_switch ParkResult::Exited yield_and_switch ParkResult::NotOwner
 wait_for_message_ticks: interrupts::disable SELF_WAIT_TASKS.contains wait_deadline.cancel wait_deadline.arm state.park ParkResult::WakeConsumed wait_deadline.cancel ParkResult::Blocked yield_and_switch ParkResult::Exited wait_deadline.cancel yield_and_switch ParkResult::NotOwner wait_deadline.cancel
-poll_self_wait_deadlines: SELF_WAIT_TASKS.visit wait_deadline.take_due wake_owned_thread
+poll_self_wait_deadlines: SELF_WAIT_TASKS.visit wait_deadline.take_due wake_owned_thread wait_deadline.peek
 wake_record: wait_deadline.cancel wake_owned_thread
 wake_record_if_due: wait_deadline.take_due wake_owned_thread
 park_current_thread: state.park
@@ -402,4 +402,21 @@ fn purging_an_exited_tasks_handoff_token_ends_it_dead_without_dispatch() {
     assert!(s.exited && s.phase == Phase::Queued);
     assert!(!t.begin_dispatch(0), "an exited token is retired, never dispatched");
     assert_eq!(t.snapshot().phase, Phase::Dead);
+}
+
+#[test]
+fn tickless_coalescing_never_delays_earliest_wait() {
+    for now in [0u64, 1_000] {
+        for wait in [now, now + 1, now + 2, now + 16, now + 30, u64::MAX] {
+            for deferred in [now + 17, now + 29, u64::MAX] {
+                let s = self_wait::tickless_sleep_coalesced_ms(
+                    now, wait, deferred, 250, 16, if wait <= deferred { 0 } else { 4 },
+                );
+                assert!((1..=250).contains(&s));
+                if wait > now && wait < u64::MAX {
+                    assert!(s <= wait - now, "coalescing delayed earliest_wait: wait={wait} now={now} s={s}");
+                }
+            }
+        }
+    }
 }
