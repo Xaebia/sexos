@@ -69,3 +69,21 @@ check-speed-host:
 		winsys/sexos_nvk_speed_check.c -lvulkan -o $(OUT)/speed_host
 	$(OUT)/speed_host 3 32
 .PHONY: check-speed-host
+
+# Ray tracing pipeline check (VK_KHR_ray_tracing_pipeline, every stage kind)
+# against the answers lavapipe gave (winsys/sexos_nvk_rtpipe_check_expect.h).
+check-rtpipe-host:
+	mkdir -p $(OUT)
+	$(CC) -std=c11 -O1 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DSEXOS_NVK_RQ_HOST \
+		winsys/sexos_nvk_rtpipe_check.c -lvulkan -lm -o $(OUT)/rtpipe_host
+	$(OUT)/rtpipe_host
+.PHONY: check-rtpipe-host
+
+# TTU probe plumbing on any host driver (outputs are zero without the NVK
+# probe pass; the real answers come from the RTX 3070, see winsys/TTU_CHECK.md).
+check-ttu-host:
+	mkdir -p $(OUT)
+	$(CC) -std=c11 -O1 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DSEXOS_NVK_TTU_HOST \
+		winsys/sexos_nvk_ttu_check.c -lvulkan -lm -o $(OUT)/ttu_host
+	$(OUT)/ttu_host
+.PHONY: check-ttu-host

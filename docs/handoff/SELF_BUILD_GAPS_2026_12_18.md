@@ -70,8 +70,53 @@ accepts (see 1). Nothing here was run on SexOS yet unless it says so.
     yet supported by Cranelift". It stays a prebuilt part of the staged sysroot
     until a native LLVM backend exists.
 
+## Sweep: every Rust stage of the image with this compiler's backend
+
+Measured on Linux, 2026-12-18 12:00Z: each of the 121 `cargo_manifest` stages of
+`sexos_build_spec.toml` built with its own target, flags and `-Z build-std`, plus
+`-Zcodegen-backend=cranelift` (the only backend the compiler on SexOS has). Under
+30 minutes on 4 cores for all of them.
+
+| Result | Stages | Cause |
+| --- | --- | --- |
+| build and link | 99 | all 23 services, 49 of 60 no-std programs, 27 of 38 std programs |
+| fail | 17 | `crates/sex-libc`: 7 `sym` operands (setjmp.rs 56-71, wide.rs 131/134, locale.rs 119) and about 25 variadic definitions (`printf` family, `open`, `fcntl`, `ioctl`, `syscall`, `err`/`warn`) |
+| fail | 3 | link: git wants `malloc`/`free` (zlib_rs's C-allocator entry), pdf and gestalt want `nearbyint`/`nearbyintf` (pxfm). LLVM drops that unused code; Cranelift keeps it |
+| fail | 2 | build scripts that need the C compiler of the SexOS sysroot, which this machine lacked (blake3 in sexgate, ring in assuit); not a compiler limit. Moan, one of the 17, also wants a prebuilt FFmpeg |
+
+Update 13:00Z: the 17 are closed (ledger 2026-12-18-c-library-builds-with-the-compiler-on-sexos.md): with `sex_plain_va`, which the crate's build script sets on SexOS, 115 of 121 build and link.
+
+So with gap 1 closed, 99 stages built on SexOS as they were. The 17 need one of: the
+few dozen C entry points of sex-libc prebuilt in the staged sysroot (and left out of
+the crate when it is built on SexOS), or variadic entry points written as assembly
+that hand a `va_list` to the Rust bodies. That choice belongs to the C library lane.
+The 3 link failures go away when the runtime in the sysroot answers those four names.
+The kernel (`cargo_pkg`) is gap 2.
+
+Packing: `cargo vendor` cannot pack the tree (one package name and version from two
+git revisions); `scripts/selfbuild/vendor_tree.py` keeps each source in its own folder
+(1,131 packages, 1.3 GB, of which 0.45 GB are Windows-only packages never compiled).
+
 ## Order proposed
 
 1, 6 and 7 are this lane's and come first: with them the services and programs
 build on SexOS. 3 and 4 are small source changes in other lanes. 2 and 5 decide
 whether the kernel itself can be built before a native LLVM backend exists.
+
+## Whole-tree stage (15:45Z)
+
+`scripts/selfbuild/stage_whole_tree.py` packs the tree and all 1,131 outside packages
+(1.6 GB in 5 tar files). Rehearsed on a build machine with
+`sexbuild stages --sysroot` (the cargo line SexOS runs, no network, empty cargo
+home, Cranelift, wild): 116 of 124 Rust stages build from the stage alone. Left:
+kernel (interrupt handlers), Files (needs the scanned Moan plug-in first), git, pdf,
+spreadeagle, gestalt (`malloc`/`free`/`nearbyint` from the runtime), assuit and moan
+(C code). Ledger: 2026-12-18-whole-tree-stage.md.
+
+Update 23:10Z: `libsexrt_answers.a` in the staged sysroot answers `malloc`, `free`,
+`nearbyint` and `nearbyintf`; git, pdf, spreadeagle and gestalt build. 120 of 124.
+Ledger: 2026-12-18-runtime-answers-malloc-nearbyint.md.
+
+Update 23:25Z: `sexbuild stages` now puts each built program where the image keeps
+it (`dest_artifact`), so Files finds the Moan plug-in it pins. 121 of 124. Left:
+kernel (interrupt handlers), assuit and moan (C code).

@@ -7,7 +7,7 @@ use sex_pdx::memory_region::{QUERY_VIEW, READ, WRITE};
 const CWD_MAX: usize = 512;
 const CAT_MAX: u64 = 512 * 1024;
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Cmd { Ls, Cd, Mkdir, Rm, Mv, Cat, Sum, Create, Write, Append(u8), Df, Program(u64, u64), Plugin(u8, u64), Install, Mount, Unmount, Update, Package, Organize, PushOpen, PushWrite, PullStat, PullRead, Desk }
+enum Cmd { Ls, Cd, Mkdir, Rm, Mv, Cat, Sum, Create, Write, Append(u8), Df, Program(u64, u64), Plugin(u8, u64), Install, Mount, Unmount, Update, Package, Organize, PushOpen, PushWrite, PullStat, PullRead, Desk, Facts }
 pub struct Client { sent_at: u64, cmd: Option<Cmd>, seq: u32, kind: u8, path_len: u16, offset: u64, length: u64, sent: bool, cwd: [u8; CWD_MAX], cwd_len: usize, carry: [u8; 160], carry_len: usize, shown: u64, data_len: usize, bare: [u8; 16], bare_len: usize, fnv: u64 }
 /// How Files answered the last update request: OK go on, EXISTS nothing newer, else stop.
 pub static mut UPDATE_STATUS: Option<u8> = None;
@@ -152,6 +152,14 @@ impl Client {
         region[w::PATH_BYTES..w::PATH_BYTES + bytes.len()].copy_from_slice(bytes);
         unsafe { DESK_REPLY = None; }
         self.start(Cmd::Desk, sex_pdx::console_relay::KIND, 0, op, bytes.len() as u64);
+        true
+    }
+    /// Files' read-only facts on `topic` (`sex_pdx::facts`: UPDATES or ABOUT), printed a
+    /// line each: `update status`.
+    pub fn start_facts(&mut self, topic: u64, sb: &mut Scrollback) -> bool {
+        if self.busy() { sb.push(b"The disk is busy with the last command."); return false; }
+        if region().is_none() { sb.push(b"The disk is not available."); return false; }
+        self.start(Cmd::Facts, sex_pdx::facts::KIND, 0, topic, 0);
         true
     }
     /// A desk request carrying only a value (`DESK_DONE`'s exit code).
@@ -792,6 +800,29 @@ impl Client {
             self.organized(status, value, &region[data_at..], sb);
             return true;
         }
+        if cmd == Cmd::Facts {
+            self.cmd = None;
+            if status != w::OK { say!(sb, "update status: {}", shown(w::message(status))); return true; }
+            let about = self.offset == sex_pdx::facts::ABOUT;
+            let bytes = &region[data_at..data_at + (value as usize).min(w::DATA_MAX)];
+            let mut image = false;
+            for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+                // ABOUT repeats slot= and version=; only its image lines are new.
+                if about && !line.starts_with(b"image") { continue; }
+                image |= line.starts_with(b"image");
+                sex_pdx::serial_record!("[spindle.update.status] {}", shown(line));
+                for part in line.chunks(96) { sb.push(part); }
+            }
+            // Only a stick or CD start loads the boot image into memory (`boot:///boot.img`);
+            // an installed system starts from its slot and has none for Files to hash.
+            if about && !image {
+                sex_pdx::serial_record!("[spindle.update.status] image=none");
+                sb.push(b"image=none (started from the disk; the image is hashed only on a stick or CD start)");
+            }
+            // Then the running image's size and hash (`image=hashing N%` until Files is done).
+            if !about { self.cmd = Some(Cmd::Facts); self.next(sex_pdx::facts::KIND, sex_pdx::facts::ABOUT, 0); }
+            return true;
+        }
         if cmd == Cmd::Update {
             // Files' report, whatever it decided.
             self.cmd = None;
@@ -922,7 +953,7 @@ impl Client {
                 }
             }
             Cmd::Unmount => { say!(sb, "Safe to remove."); }
-            Cmd::Update | Cmd::Package | Cmd::Organize | Cmd::PushOpen | Cmd::PushWrite | Cmd::PullStat | Cmd::PullRead | Cmd::Desk => {}
+            Cmd::Update | Cmd::Package | Cmd::Organize | Cmd::PushOpen | Cmd::PushWrite | Cmd::PullStat | Cmd::PullRead | Cmd::Desk | Cmd::Facts => {}
             Cmd::Plugin(workspace, key) => {
                 self.cmd = None;
                 unsafe { (*core::ptr::addr_of_mut!(crate::silk_command::SILK)).plugin(workspace, value, key, sb); }

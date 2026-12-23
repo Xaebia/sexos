@@ -36,7 +36,10 @@ pub const VA_REPLAY_END: u64 = 1 << 39;
 
 pub const MAX_PINS: usize = 256;
 pub const MAX_PIN_PAGES: u64 = 4096;
-pub const MAX_MAPPINGS: usize = 512;
+/// Live VA ranges per session. Fernbank (x17 v616) keeps ~500 binds, mostly
+/// 64 KiB pieces of one object; neighbours of one object are merged, and this
+/// is the ceiling after merging (~160 KiB per lane table).
+pub const MAX_MAPPINGS: usize = 4096;
 pub const MAX_SPARSE: usize = 64;
 
 const MAX_DYNAMIC_PD0: usize = 16;
@@ -243,6 +246,11 @@ impl PinTable {
         }
     }
 
+    /// Live mapping entries (after merging neighbours).
+    pub fn mapping_count(&self) -> usize {
+        MAX_MAPPINGS - self.free_mapping_slots()
+    }
+
     fn free_mapping_slots(&self) -> usize {
         self.mappings.iter().filter(|m| m.is_none()).count()
     }
@@ -323,7 +331,19 @@ impl PinTable {
             return Err(());
         }
         self.carve_mappings(va, end, None)?;
-        if !self.push_mapping(Mapping { caller: pin.caller, start: va, end, object }) {
+        // Merge with a neighbour of the same caller and object (refcounts and
+        // teardown only need the VA range and the object, not the offset).
+        let mut start = va;
+        let mut stop = end;
+        for i in 0..MAX_MAPPINGS {
+            let Some(m) = self.mappings[i] else { continue };
+            if m.caller == pin.caller && m.object == object && (m.end == start || m.start == stop) {
+                start = start.min(m.start);
+                stop = stop.max(m.end);
+                self.mappings[i] = None;
+            }
+        }
+        if !self.push_mapping(Mapping { caller: pin.caller, start, end: stop, object }) {
             return Err(());
         }
         self.adjust_bound(object, (bytes / PAGE) as i64);
@@ -414,8 +434,9 @@ impl PinTable {
 
     /// Clear all mapping and sparse metadata (after hardware PTEs were cleared).
     pub fn clear_all_mappings(&mut self) {
-        self.mappings = [None; MAX_MAPPINGS];
-        self.sparse = [None; MAX_SPARSE];
+        // In place: a `[None; MAX_MAPPINGS]` temporary would be ~160 KiB of stack.
+        for m in self.mappings.iter_mut() { *m = None; }
+        for s in self.sparse.iter_mut() { *s = None; }
         for pin in self.pins.iter_mut().flatten() {
             pin.bound_pages = 0;
         }
@@ -1081,6 +1102,31 @@ mod tests {
     struct FakeClock(u64);
     impl Clock for FakeClock {
         fn delay_us(&mut self, us: u32) { self.0 += u64::from(us); }
+    }
+
+    #[test]
+    fn neighbouring_binds_of_one_object_share_a_mapping() {
+        let mut t = PinTable::boxed();
+        let obj = t.insert(44, 0x1_0000_0000, 4096).unwrap();
+        let piece = 16 * PAGE;
+        for i in 0..2000u64 {
+            t.record_bind(VA_USABLE_START + i * piece, piece, obj).unwrap();
+        }
+        assert_eq!(t.mapping_count(), 1);
+        assert_eq!(t.get(obj).unwrap().bound_pages, 2000 * 16);
+        t.record_unbind(VA_USABLE_START + 100 * piece, piece).unwrap();
+        assert_eq!(t.mapping_count(), 2);
+        assert_eq!(t.get(obj).unwrap().bound_pages, 1999 * 16);
+        t.record_bind(VA_USABLE_START + 100 * piece, piece, obj).unwrap();
+        assert_eq!(t.mapping_count(), 1);
+        // Disjoint binds of many objects still fit up to MAX_MAPPINGS.
+        let mut t = PinTable::boxed();
+        let objs: alloc::vec::Vec<u64> = (0..MAX_PINS).map(|i| t.insert(44, i as u64 * 0x100_0000, 16).unwrap()).collect();
+        for i in 0..MAX_MAPPINGS as u64 {
+            t.record_bind(VA_USABLE_START + i * 2 * PAGE, PAGE, objs[i as usize % MAX_PINS]).unwrap();
+        }
+        assert_eq!(t.mapping_count(), MAX_MAPPINGS);
+        assert!(t.record_bind(VA_USABLE_START + MAX_MAPPINGS as u64 * 2 * PAGE, PAGE, objs[0]).is_err());
     }
 
     #[test]
