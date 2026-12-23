@@ -17,6 +17,10 @@ use alloc::vec::Vec;
 
 use crate::abi;
 use crate::sched;
+
+#[path = "images.rs"]
+mod images;
+pub use images::{ImageKind, ImagePair, ImageSlot};
 use crate::sm86::{self, H2, AtomOp, Cmp, Ctl, Instr, Mem, Mufu, OpR, Round, SrcR};
 use crate::spirv::{builtin, deco, glsl, op, storage, Error, Module, EXEC_MODEL_GL_COMPUTE, EXEC_MODE_LOCAL_SIZE, GLSL_COS, GLSL_EXP, GLSL_FMA, GLSL_FMAX, GLSL_INVERSE_SQRT, GLSL_SIN, GLSL_UNPACK_HALF_2X16};
 
@@ -34,6 +38,10 @@ enum Ty {
     Array { elem: u32 },
     Struct { members: Vec<u32> },
     Ptr { pointee: u32, class: u32 },
+    /// `storage`: written with imageStore, not sampled.
+    Image { dim: u32, arrayed: bool, multisampled: bool, storage: bool },
+    Sampler,
+    SampledImage { image: u32 },
     Other,
 }
 
@@ -51,9 +59,10 @@ enum Val {
     PushPtr { offset: u32 },
     BuiltinPtr { kind: u32 },
     BuiltinCompPtr { kind: u32, comp: u32 },
-    BuiltinVec { kind: u32 },
     /// A function-local variable (or one component of it; `ALL` for the whole).
     VarPtr { var: u32, comp: u32 },
+    /// A function-local vector's component picked at run time.
+    VarDyn { var: u32, index: VReg },
     /// A shared-memory array, or one 32-bit element of it (byte offset + index * 4).
     SharedArr { var: u32 },
     SharedPtr { base: u32, index: Opnd },
@@ -62,6 +71,9 @@ enum Val {
     /// A place in a function-local array in local memory: its type, a byte offset, and
     /// a dynamic byte offset (VRZ for none). Every element takes 4 bytes per component.
     LocalPtr { ty: u32, off: u32, dynamic: VReg },
+    /// An image or sampler variable, and one loaded from it: its root-table slot.
+    ImgPtr { slot: u32 },
+    Img { slot: u32 },
 }
 
 const ALL: u32 = u32::MAX;
@@ -102,6 +114,10 @@ pub struct Kernel {
     /// Set 0's binding `b` is slot `b`; the other sets' buffers take the slots after
     /// set 0's highest binding, in (set, binding) order.
     pub sets: Vec<(u32, u32, u32)>,
+    /// Image and sampler descriptors; their slots follow the same rule as buffers'.
+    pub images: Vec<ImageSlot>,
+    /// Slots that combine a separate texture with a separate sampler.
+    pub pairs: Vec<ImagePair>,
     /// Bytes of push constants read.
     pub push_bytes: u32,
     /// Shared memory per workgroup, and named barriers used (0 or 1).
@@ -212,6 +228,9 @@ struct Lower {
     elem_ty: BTreeMap<u32, u32>,
     /// Result type of each id (from instructions whose first operand is a type).
     id_ty: BTreeMap<u32, u32>,
+    /// Texture and sampler pairs met so far, and the next free root-table slot.
+    pairs: Vec<ImagePair>,
+    next_slot: u32,
 }
 
 impl Lower {
@@ -330,6 +349,112 @@ impl Lower {
     fn is_addr(&self, id: u32) -> bool {
         self.id_ty.get(&id).is_some_and(|t| matches!(self.tys.get(t), Some(Ty::Ptr { class: storage::PHYSICAL_STORAGE_BUFFER, .. })))
     }
+    /// What `id`, a pointer, points at.
+    fn pointee(&self, id: u32) -> Result<u32, Error> {
+        if let Some(v) = self.vars.get(&id) {
+            return Ok(v.0);
+        }
+        match self.id_ty.get(&id).and_then(|t| self.tys.get(t)) {
+            Some(Ty::Ptr { pointee, .. }) => Ok(*pointee),
+            _ => Err(Error::Shape("pointer type")),
+        }
+    }
+    /// Bytes one scalar of `ty` (a scalar or a vector) takes in a buffer.
+    fn scalar_bytes(&self, ty: u32) -> u32 {
+        match self.narrow(ty) {
+            Some((bits, _)) => bits / 8,
+            None if self.is_f16(ty) || self.elem_ty.get(&ty).is_some_and(|&e| self.is_f16(e)) => 2,
+            None => 4,
+        }
+    }
+    /// How LDG/STG move one scalar of `ty` (a scalar or a vector).
+    fn mem_of(&self, ty: u32) -> Mem {
+        match (self.scalar_bytes(ty), self.narrow(ty)) {
+            (1, Some((_, true))) => Mem::S8,
+            (1, _) => Mem::U8,
+            (2, Some((_, true))) => Mem::S16,
+            (2, _) => Mem::U16,
+            _ => Mem::B32,
+        }
+    }
+    /// Scalars in `ty` if a buffer load or store moves it scalar by scalar: 8-, 16- or
+    /// 32-bit, alone or in a vector.
+    fn scalars(&self, ty: u32) -> Result<u32, Error> {
+        match self.tys.get(&ty) {
+            Some(Ty::Vector { n }) if (2..=4).contains(n) => {
+                self.scalar32_or_f16(*self.elem_ty.get(&ty).ok_or(Error::Shape("vector type"))?)?;
+                Ok(*n)
+            }
+            _ => self.scalar32_or_f16(ty).map(|_| 1),
+        }
+    }
+    /// Loads `ty` from `addr + off`, known to be `align`-byte aligned.
+    fn load_mem(&mut self, ty: u32, addr: VReg, off: i32, align: u32) -> Result<Val, Error> {
+        let n = self.scalars(ty)?;
+        let (mem, bytes) = (self.mem_of(ty), self.scalar_bytes(ty));
+        let mut r = [VRZ; 4];
+        if bytes == 4 && ((n == 4 && align >= 16) || (n == 2 && align >= 8)) {
+            let v = self.val(n as u8);
+            self.emit(OpR::Ldg { d: (v, 0), addr, off, mem: if n == 4 { Mem::B128 } else { Mem::B64 } });
+            for (k, x) in r.iter_mut().enumerate().take(n as usize) {
+                *x = (v, k as u8);
+            }
+        } else {
+            for (k, x) in r.iter_mut().enumerate().take(n as usize) {
+                *x = (self.val(1), 0);
+                self.emit(OpR::Ldg { d: *x, addr, off: off + k as i32 * bytes as i32, mem });
+            }
+        }
+        Ok(if n == 1 { Val::R(r[0]) } else { Val::Vec { n: n as u8, r } })
+    }
+    fn store_mem(&mut self, ty: u32, v: Val, addr: VReg, off: i32) -> Result<(), Error> {
+        let n = self.scalars(ty)?;
+        let bytes = self.scalar_bytes(ty);
+        let mem = match bytes {
+            1 => Mem::U8,
+            2 => Mem::U16,
+            _ => Mem::B32,
+        };
+        for k in 0..n {
+            let x = if n == 1 { v } else { Lower::comp(v, k as usize) };
+            let data = self.reg(x)?;
+            self.emit(OpR::Stg { addr, data, off: off + (k * bytes) as i32, mem });
+        }
+        Ok(())
+    }
+    /// Walks an access chain's indices from type `ty`: the type reached, the constant
+    /// byte offset, and the dynamic part as (index, stride, index is signed).
+    fn walk(&mut self, mut ty: u32, idx: &[u32]) -> Result<(u32, i64, Vec<(VReg, u32, bool)>), Error> {
+        let (mut off, mut dynamic) = (0i64, Vec::new());
+        for &ix in idx {
+            let (elem, stride) = match self.tys.get(&ty).cloned() {
+                Some(Ty::Struct { members }) => {
+                    let k = *self.consts.get(&ix).ok_or(Error::Shape("struct member index"))?;
+                    off += self.member_offsets.get(&(ty, k)).copied().unwrap_or(0) as i64;
+                    ty = *members.get(k as usize).ok_or(Error::Shape("member"))?;
+                    continue;
+                }
+                Some(Ty::Array { elem }) => (elem, self.decos.get(&ty).and_then(|d| d.stride).ok_or(Error::Shape("ArrayStride"))?),
+                Some(Ty::Vector { .. }) => (*self.elem_ty.get(&ty).ok_or(Error::Shape("vector"))?, self.scalar_bytes(ty)),
+                _ => return Err(Error::Shape("access chain into this type")),
+            };
+            self.step(ix, stride, &mut off, &mut dynamic)?;
+            ty = elem;
+        }
+        Ok((ty, off, dynamic))
+    }
+    /// One index of `stride` bytes.
+    fn step(&mut self, ix: u32, stride: u32, off: &mut i64, dynamic: &mut Vec<(VReg, u32, bool)>) -> Result<(), Error> {
+        let signed = self.id_ty.get(&ix).is_some_and(|&t| self.is_signed(t));
+        match self.get(ix)? {
+            Val::K(k) => *off += if signed { k as i32 as i64 } else { k as i64 } * stride as i64,
+            v => {
+                let r = self.reg(v)?;
+                dynamic.push((r, stride, signed));
+            }
+        }
+        Ok(())
+    }
     /// A buffer address as an adjacent register pair plus a byte displacement for
     /// LDG/STG (access chains with constant offsets keep them out of the pair).
     fn addr_of(&mut self, id: u32) -> Result<(VReg, i32), Error> {
@@ -343,7 +468,8 @@ impl Lower {
         let v = self.val(2);
         self.emit(OpR::Mov { d: (v, 0), s: SrcR::Reg(lo) });
         self.emit(OpR::Mov { d: (v, 1), s: SrcR::Reg(hi) });
-        self.addrs.insert(id, ((v, 0), 0));
+        // Not remembered: the moves may run under a predicate, and inlined or unrolled
+        // code gives the id a new value.
         Ok(((v, 0), 0))
     }
     /// A 64-bit integer value's (low, high) registers.
@@ -504,6 +630,18 @@ impl Lower {
         Ok(Val::R(d))
     }
 
+    /// Whether a memory scope reaches past the workgroup (Device, QueueFamily).
+    fn gpu_scope(&self, scope: u32) -> bool {
+        !matches!(self.consts.get(&scope), Some(2..=4))
+    }
+    /// A memory fence, as ptxas writes `fence.acq_rel`.
+    fn fence(&mut self, gpu: bool) {
+        self.emit(OpR::Membar { gpu });
+        if gpu {
+            self.emit(OpR::Errbar);
+            self.emit(OpR::CctlIvall);
+        }
+    }
     fn builtin_comp(&mut self, kind: u32, comp: u32) -> Result<Val, Error> {
         if comp > 2 {
             return Err(Error::Shape("built-in component"));
@@ -531,6 +669,33 @@ impl Lower {
             builtin::SUBGROUP_LOCAL_INVOCATION_ID => {
                 let d = (self.val(1), 0);
                 self.emit(OpR::S2r { d, sr: sm86::SR_LANEID });
+                d
+            }
+            // x + size.x * (y + size.y * z), skipping the sides that are 1 long.
+            builtin::LOCAL_INVOCATION_INDEX => {
+                let (mut at, local) = (Val::K(0), self.local);
+                for side in (0..3u32).rev().filter(|&s| local[s as usize] > 1) {
+                    let id = self.builtin_comp(builtin::LOCAL_INVOCATION_ID, side)?;
+                    at = if matches!(at, Val::K(_)) {
+                        id
+                    } else {
+                        let (a, c, d) = (self.reg(at)?, self.reg(id)?, (self.val(1), 0));
+                        self.emit(OpR::Imad { d, a, b: SrcR::Imm(local[side as usize]), c, signed: false });
+                        Val::R(d)
+                    };
+                }
+                match at {
+                    Val::R(d) => d,
+                    v => return Ok(v),
+                }
+            }
+            builtin::SUBGROUP_SIZE => return Ok(Val::K(32)),
+            builtin::NUM_SUBGROUPS => return Ok(Val::K(self.local.iter().product::<u32>().div_ceil(32))),
+            // Warps take the workgroup's threads 32 at a time, in index order.
+            builtin::SUBGROUP_ID => {
+                let index = self.builtin_comp(builtin::LOCAL_INVOCATION_INDEX, 0)?;
+                let (a, d) = (self.reg(index)?, (self.val(1), 0));
+                self.emit(OpR::Shf { d, a, s: SrcR::Imm(5), right: true, signed: false });
                 d
             }
             _ => return Err(Error::Shape("unsupported built-in")),
@@ -1059,6 +1224,8 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
         addrs: BTreeMap::new(),
         elem_ty: BTreeMap::new(),
         id_ty: BTreeMap::new(),
+        pairs: Vec::new(),
+        next_slot: 0,
     };
     let mut entry = None;
     let mut in_fn = false;
@@ -1148,6 +1315,15 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
             op::TYPE_POINTER => {
                 l.tys.insert(arg(0)?, Ty::Ptr { pointee: arg(2)?, class: arg(1)? });
             }
+            op::TYPE_IMAGE => {
+                l.tys.insert(arg(0)?, Ty::Image { dim: arg(2)?, arrayed: arg(4)? != 0, multisampled: arg(5)? != 0, storage: arg(6)? == 2 });
+            }
+            op::TYPE_SAMPLER => {
+                l.tys.insert(arg(0)?, Ty::Sampler);
+            }
+            op::TYPE_SAMPLED_IMAGE => {
+                l.tys.insert(arg(0)?, Ty::SampledImage { image: arg(1)? });
+            }
             op::TYPE_FUNCTION => {
                 l.tys.insert(arg(0)?, Ty::Other);
             }
@@ -1204,7 +1380,7 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
     // follow it in (set, binding) order.
     let mut sets: Vec<(u32, u32, u32)> = Vec::new();
     for (id, (_, class)) in &vars {
-        if matches!(*class, storage::STORAGE_BUFFER | storage::UNIFORM) {
+        if matches!(*class, storage::STORAGE_BUFFER | storage::UNIFORM | storage::UNIFORM_CONSTANT) {
             let d = l.decos.get(id);
             let binding = d.and_then(|d| d.binding).ok_or(Error::Shape("buffer without binding"))?;
             sets.push((d.and_then(|d| d.set).unwrap_or(0), binding, 0));
@@ -1221,6 +1397,8 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
             next += 1;
         }
     }
+    l.next_slot = next;
+    let mut images: Vec<ImageSlot> = Vec::new();
     for (id, (pointee, class)) in vars {
         let d = l.decos.get(&id);
         match class {
@@ -1240,6 +1418,18 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
                 bindings.push(binding);
                 l.vals.insert(id, Val::BufPtr { binding, index: Opnd::K(0), stride: 0, offset: 0 });
                 let _ = pointee;
+            }
+            storage::UNIFORM_CONSTANT => {
+                let (set, binding) = (d.and_then(|d| d.set).unwrap_or(0), d.and_then(|d| d.binding).unwrap_or(0));
+                let slot = sets.iter().find(|e| e.0 == set && e.1 == binding).map(|e| e.2).ok_or(Error::Shape("image without binding"))?;
+                if slot >= abi::MAX_BINDINGS {
+                    return Err(Error::Shape("more than 32 descriptors"));
+                }
+                if images.iter().any(|i| i.slot == slot) {
+                    return Err(Error::Shape("two images share one descriptor binding"));
+                }
+                images.push(ImageSlot { set, binding, slot, kind: images::kind_of(&l, pointee)? });
+                l.vals.insert(id, Val::ImgPtr { slot });
             }
             storage::PUSH_CONSTANT => {
                 l.vals.insert(id, Val::PushPtr { offset: 0 });
@@ -1261,6 +1451,13 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
             _ => return Err(Error::Shape("unsupported variable storage class")),
         }
     }
+
+    images.sort_unstable_by_key(|i| i.slot);
+    if images.iter().any(|i| bindings.contains(&i.slot)) {
+        return Err(Error::Shape("an image and a buffer share one descriptor binding"));
+    }
+    // `sets` lists the buffers only, as before images.
+    sets.retain(|e| !images.iter().any(|i| i.slot == e.2));
 
     // Vector constants live in registers, made once up front (dead code drops the unused).
     let cc: Vec<(u32, Vec<u32>)> = l.cconsts.iter().map(|(k, v)| (*k, v.clone())).collect();
@@ -1383,6 +1580,8 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
         barriers: l.barriers,
         local_bytes: if local_bytes > 0 || l.local_arr_bytes > 0 { l.local_arr_bytes.div_ceil(4) * 4 + local_bytes } else { 0 },
         sets,
+        images,
+        pairs: l.pairs,
     })
 }
 
@@ -1405,7 +1604,7 @@ fn vector_loads(l: &mut Lower) {
         let mut renames: Vec<(u32, u32)> = Vec::new();
         for i in start..end {
             match l.code[i].op {
-                OpR::Stg { .. } | OpR::Sts { .. } | OpR::BarSync | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Red { .. } | OpR::Atoms { .. } | OpR::AtomsCas { .. } => groups.clear(),
+                OpR::Stg { .. } | OpR::Sts { .. } | OpR::BarSync | OpR::Membar { .. } | OpR::CctlIvall | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Red { .. } | OpR::Atoms { .. } | OpR::AtomsCas { .. } | OpR::Sust { .. } => groups.clear(),
                 OpR::Ldg { d, addr, off, mem: Mem::B32 }
                     if aligned(addr) && d.1 == 0 && defs[d.0 as usize] == 1 && !wide[d.0 as usize] =>
                 {
@@ -1708,7 +1907,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 _ => {}
             }
         }
-        if int64(l, opc, a)? {
+        if int64(l, opc, a)? || images::lower(l, opc, a)? {
             continue;
         }
         match opc {
@@ -1891,9 +2090,16 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     None => {}
                 }
             }
+            op::MEMORY_BARRIER => {
+                let gpu = l.gpu_scope(arg(0)?);
+                l.fence(gpu);
+            }
             op::CONTROL_BARRIER => {
                 if l.pred.is_some() {
                     return Err(Error::Shape("barrier() inside an if"));
+                }
+                if l.gpu_scope(arg(1)?) {
+                    l.fence(true);
                 }
                 l.emit_unpredicated(OpR::BarSync);
                 l.barriers = 1;
@@ -1944,32 +2150,41 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 let (ty, id, ptr) = (arg(0)?, arg(1)?, arg(2)?);
                 let v = match l.get(ptr)? {
                     Val::BufPtr { binding, index, stride, offset } => {
-                        l.scalar32_or_f16(ty)?;
-                        let mem = match l.narrow(ty) {
-                            Some((8, false)) => Mem::U8,
-                            Some((8, true)) => Mem::S8,
-                            Some((16, true)) => Mem::S16,
-                            Some(_) => Mem::U16,
-                            None if l.is_f16(ty) => Mem::U16,
-                            None => Mem::B32,
-                        };
                         let (addr, off) = l.address(binding, index, stride, offset)?;
-                        let d = (l.val(1), 0);
-                        l.emit(OpR::Ldg { d, addr, off, mem });
-                        Val::R(d)
+                        l.load_mem(ty, addr, off, 1)?
                     }
                     Val::PushPtr { offset } => {
-                        l.scalar32(ty)?;
-                        if offset + 4 > abi::PUSH_MAX {
+                        let n = l.scalars(ty)?;
+                        if l.scalar_bytes(ty) != 4 {
+                            return Err(Error::Shape("8- or 16-bit push constants"));
+                        }
+                        if offset % 4 != 0 || offset + 4 * n > abi::PUSH_MAX {
                             return Err(Error::Shape("push constants above 128 bytes"));
                         }
-                        l.push_bytes = l.push_bytes.max(offset + 4);
-                        Val::Cb(abi::PUSH + offset as u16)
+                        l.push_bytes = l.push_bytes.max(offset + 4 * n);
+                        let at = abi::PUSH + offset as u16;
+                        if n == 1 {
+                            Val::Cb(at)
+                        } else {
+                            let mut r = [VRZ; 4];
+                            for k in 0..n as usize {
+                                r[k] = l.reg(Val::Cb(at + 4 * k as u16))?;
+                            }
+                            Val::Vec { n: n as u8, r }
+                        }
                     }
-                    Val::BuiltinPtr { kind: builtin::SUBGROUP_LOCAL_INVOCATION_ID } => {
-                        l.builtin_comp(builtin::SUBGROUP_LOCAL_INVOCATION_ID, 0)?
+                    Val::BuiltinPtr { kind } if !matches!(l.tys.get(&ty), Some(Ty::Vector { .. })) => {
+                        l.builtin_comp(kind, 0)?
                     }
-                    Val::BuiltinPtr { kind } => Val::BuiltinVec { kind },
+                    // All of it: dead code drops the components nobody reads.
+                    Val::BuiltinPtr { kind } => {
+                        let mut r = [VRZ; 4];
+                        for (k, x) in r.iter_mut().enumerate().take(3) {
+                            let v = l.builtin_comp(kind, k as u32)?;
+                            *x = l.reg(v)?;
+                        }
+                        Val::Vec { n: 3, r }
+                    }
                     Val::SharedPtr { base, index } => {
                         let (addr, off) = l.shared_address(base, index);
                         let d = (l.val(1), 0);
@@ -1978,6 +2193,10 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     }
                     Val::BuiltinCompPtr { kind, comp } => l.builtin_comp(kind, comp)?,
                     Val::VarPtr { var, comp } => l.load_var(var, comp)?,
+                    Val::VarDyn { var, index } => {
+                        let v = l.load_var(var, ALL)?;
+                        pick(l, v, index)?
+                    }
                     Val::LocalPtr { ty, off, dynamic } => {
                         let n = l.local_size_of(ty)? / 4;
                         if !(1..=4).contains(&n) || matches!(l.tys.get(&ty), Some(Ty::Array { .. })) {
@@ -1999,15 +2218,15 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 match l.get(ptr)? {
                     Val::BufPtr { binding, index, stride, offset } => {
                         let v = l.get(obj)?;
-                        let data = l.reg(v)?;
+                        let ty = l.type_of(obj)?;
                         let (addr, off) = l.address(binding, index, stride, offset)?;
-                        // Only 8- and 16-bit elements have a 1- or 2-byte stride.
-                        let mem = match stride {
-                            1 => Mem::U8,
-                            2 => Mem::U16,
-                            _ => Mem::B32,
-                        };
-                        l.emit(OpR::Stg { addr, data, off, mem });
+                        l.store_mem(ty, v, addr, off)?;
+                    }
+                    Val::VarDyn { var, index } => {
+                        let old = l.load_var(var, ALL)?;
+                        let v = l.get(obj)?;
+                        let new = put(l, old, index, v)?;
+                        l.store_var(var, ALL, new)?;
                     }
                     Val::VarPtr { var, comp } => {
                         let v = l.get(obj)?;
@@ -2048,6 +2267,33 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 let (id, base) = (arg(1)?, arg(2)?);
                 let idx = &a[3..];
                 let v = match l.get(base)? {
+                    // Anything but `struct { scalar data[]; }`: vectors, arrays of
+                    // structs, chains on chains.
+                    Val::BufPtr { binding, index, stride, offset } if !plain_buffer(l, base, idx) => {
+                        let ty = l.pointee(base)?;
+                        let (_, off, mut dynamic) = l.walk(ty, idx)?;
+                        let mut off = off + offset as i64;
+                        match index {
+                            Opnd::K(k) => off += k as i64 * stride as i64,
+                            Opnd::R(r) => dynamic.insert(0, (r, stride, false)),
+                        }
+                        let (index, stride) = match dynamic.as_slice() {
+                            [] => (Opnd::K(0), 0),
+                            [(r, stride, _)] => (Opnd::R(*r), *stride),
+                            // Several run-time indices: their sum in bytes.
+                            many => {
+                                let mut sum = VRZ;
+                                for &(r, stride, _) in many {
+                                    let d = (l.val(1), 0);
+                                    l.emit(OpR::Imad { d, a: r, b: SrcR::Imm(stride), c: sum, signed: false });
+                                    sum = d;
+                                }
+                                (Opnd::R(sum), 1)
+                            }
+                        };
+                        let offset = u32::try_from(off).map_err(|_| Error::Shape("negative buffer offset"))?;
+                        Val::BufPtr { binding, index, stride, offset }
+                    }
                     Val::BufPtr { binding, .. } => {
                         let var_ty = l.vars.get(&base).map(|v| v.0).ok_or(Error::Shape("buffer chain base"))?;
                         let member = *idx.first().and_then(|i| l.consts.get(i)).ok_or(Error::Shape("buffer member"))?;
@@ -2083,14 +2329,13 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                             _ => return Err(Error::Shape("buffer access chain (stage V1: struct { T data[]; })")),
                         }
                     }
-                    Val::PushPtr { .. } => {
-                        let var_ty = l.vars.get(&base).map(|v| v.0).ok_or(Error::Shape("push chain base"))?;
-                        if idx.len() != 1 {
-                            return Err(Error::Shape("push constant chain"));
+                    Val::PushPtr { offset } => {
+                        let ty = l.pointee(base)?;
+                        let (_, off, dynamic) = l.walk(ty, idx)?;
+                        if !dynamic.is_empty() {
+                            return Err(Error::Shape("run-time index into push constants"));
                         }
-                        let member = *l.consts.get(&idx[0]).ok_or(Error::Shape("push member"))?;
-                        let offset = l.member_offsets.get(&(var_ty, member)).copied().unwrap_or(0);
-                        Val::PushPtr { offset }
+                        Val::PushPtr { offset: u32::try_from(off).ok().and_then(|o| o.checked_add(offset)).ok_or(Error::Shape("push constant offset"))? }
                     }
                     Val::BuiltinPtr { kind } => {
                         let comp = *idx.first().and_then(|i| l.consts.get(i)).ok_or(Error::Shape("built-in index"))?;
@@ -2105,8 +2350,10 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                         Val::SharedPtr { base, index }
                     }
                     Val::VarPtr { var, comp: ALL } if idx.len() == 1 => {
-                        let comp = *l.consts.get(&idx[0]).ok_or(Error::Shape("dynamic index into a local vector"))?;
-                        Val::VarPtr { var, comp }
+                        match l.get(idx[0])? {
+                            Val::K(comp) => Val::VarPtr { var, comp },
+                            v => Val::VarDyn { var, index: l.reg(v)? },
+                        }
                     }
                     Val::LocalPtr { mut ty, mut off, mut dynamic } => {
                         for &i in idx {
@@ -2137,7 +2384,6 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 let (id, comp) = (arg(1)?, arg(2)?);
                 let k = arg(3)?;
                 let v = match l.get(comp)? {
-                    Val::BuiltinVec { kind } => l.builtin_comp(kind, k)?,
                     Val::Vec { n, r } if k < n as u32 => Val::R(r[k as usize]),
                     _ => return Err(Error::Shape("composite extract (stage V1: built-ins only)")),
                 };
@@ -2430,6 +2676,43 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 r[k] = l.reg(obj)?;
                 l.vals.insert(arg(1)?, Val::Vec { n, r });
             }
+            op::VECTOR_EXTRACT_DYNAMIC => {
+                let v = l.get(arg(2)?)?;
+                let v = match l.get(arg(3)?)? {
+                    Val::K(k) => match v {
+                        Val::Vec { n, .. } => Lower::comp(v, k.min(n as u32 - 1) as usize),
+                        _ => return Err(Error::Shape("extract from a non-vector")),
+                    },
+                    i => {
+                        let i = l.reg(i)?;
+                        pick(l, v, i)?
+                    }
+                };
+                l.vals.insert(arg(1)?, v);
+            }
+            op::VECTOR_INSERT_DYNAMIC => {
+                let (v, x, i) = (l.get(arg(2)?)?, l.get(arg(3)?)?, l.get(arg(4)?)?);
+                let i = l.reg(i)?;
+                let v = put(l, v, i, x)?;
+                l.vals.insert(arg(1)?, v);
+            }
+            op::ARRAY_LENGTH => {
+                // (bytes bound - the array's offset) / stride.
+                let (base, member) = (arg(2)?, arg(3)?);
+                let Val::BufPtr { binding, .. } = l.get(base)? else { return Err(Error::Shape("arrayLength of this")) };
+                let st = l.pointee(base)?;
+                let arr = match l.tys.get(&st) {
+                    Some(Ty::Struct { members }) => *members.get(member as usize).ok_or(Error::Shape("member"))?,
+                    _ => return Err(Error::Shape("arrayLength of this")),
+                };
+                let stride = l.decos.get(&arr).and_then(|d| d.stride).ok_or(Error::Shape("ArrayStride"))?;
+                let off = l.member_offsets.get(&(st, member)).copied().unwrap_or(0);
+                let size = l.reg(Val::Cb(abi::BUFFER_SIZES + 4 * binding as u16))?;
+                let d = (l.val(1), 0);
+                l.emit(OpR::Iadd3 { d, a: size, b: SrcR::Imm(off.wrapping_neg()), c: VRZ, neg_b: false });
+                let v = udiv(l, Val::R(d), Val::K(stride), false)?;
+                l.vals.insert(arg(1)?, v);
+            }
             op::VECTOR_TIMES_SCALAR => {
                 let (x, y) = (l.get(arg(2)?)?, l.get(arg(3)?)?);
                 let v = l.lanes(x, y, |l, x, y| binop_float(l, op::F_MUL, x, y))?;
@@ -2571,7 +2854,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
             }
             op::CONVERT_U_TO_F => {
                 let v = l.get(arg(2)?)?;
-                let r = l.u32_to_f32(v)?;
+                let r = l.lanes(v, v, |l, x, _| l.u32_to_f32(x))?;
                 l.vals.insert(arg(1)?, r);
             }
             // Debug information.
@@ -2831,6 +3114,9 @@ fn dead_code(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>)
                 | OpR::ImadX { .. }
                 | OpR::IsetpEx { .. }
                 | OpR::Shf64 { .. }
+                | OpR::Tex { .. }
+                | OpR::Txq { .. }
+                | OpR::Suld { .. }
         )
     };
     loop {
@@ -3175,7 +3461,7 @@ fn common_subexpressions(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<
     let clobbers = |op: &OpR<VReg>| {
         matches!(
             op,
-            OpR::Stg { .. } | OpR::Sts { .. } | OpR::BarSync | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Red { .. } | OpR::Atoms { .. } | OpR::AtomsCas { .. }
+            OpR::Stg { .. } | OpR::Sts { .. } | OpR::BarSync | OpR::Membar { .. } | OpR::CctlIvall | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Red { .. } | OpR::Atoms { .. } | OpR::AtomsCas { .. } | OpR::Sust { .. }
         )
     };
     for j in 0..code.len() {
@@ -3453,6 +3739,9 @@ fn glsl_v4(f: u32) -> bool {
     matches!(
         f,
         glsl::TRUNC
+            | glsl::FIND_I_LSB
+            | glsl::FIND_S_MSB
+            | glsl::FIND_U_MSB
             | glsl::F_ABS
             | glsl::S_ABS
             | glsl::FLOOR
@@ -3534,6 +3823,20 @@ fn ext_v4(l: &mut Lower, f: u32, xs: &[Val]) -> Result<Val, Error> {
             Val::K(k) => Val::K(k & 0x7fff_ffff),
             _ => Val::R(unary(l, x, |d, s| OpR::Lop3 { d, a: s, b: SrcR::Imm(0x7fff_ffff), c: VRZ, lut: 0xc0 })?),
         },
+        // All three give -1 when there is no such bit, as FLO does.
+        glsl::FIND_I_LSB => {
+            let r = unary(l, x, |d, s| OpR::Brev { d, s })?;
+            Val::R(unary(l, Val::R(r), |d, s| OpR::Flo { d, s, sh: true })?)
+        }
+        glsl::FIND_U_MSB => Val::R(unary(l, x, |d, s| OpR::Flo { d, s, sh: false })?),
+        // The highest bit unlike the sign bit.
+        glsl::FIND_S_MSB => {
+            let r = l.reg(x)?;
+            let s = sign_mask(l, r);
+            let t = (l.val(1), 0);
+            l.emit(OpR::Lop3 { d: t, a: r, b: SrcR::Reg(s), c: VRZ, lut: 0x3c });
+            Val::R(unary(l, Val::R(t), |d, s| OpR::Flo { d, s, sh: false })?)
+        }
         glsl::S_ABS => match x {
             Val::K(k) => Val::K((k as i32).wrapping_abs() as u32),
             _ => {
@@ -3614,6 +3917,55 @@ fn ext_v4(l: &mut Lower, f: u32, xs: &[Val]) -> Result<Val, Error> {
         }
         _ => return Err(Error::Unsupported(op::EXT_INST)),
     })
+}
+
+/// Whether a chain is `struct { scalar data[]; }` from the buffer variable itself, the
+/// shape whose index arithmetic folds into the address.
+fn plain_buffer(l: &Lower, base: u32, idx: &[u32]) -> bool {
+    let Some(&(st, _)) = l.vars.get(&base) else { return false };
+    let member = idx.first().and_then(|i| l.consts.get(i));
+    let mty = match (l.tys.get(&st), member) {
+        (Some(Ty::Struct { members }), Some(&m)) => members.get(m as usize).copied(),
+        _ => None,
+    };
+    match (mty.and_then(|t| l.tys.get(&t)), idx.len()) {
+        (_, 1) => true,
+        (Some(Ty::Array { elem }), 2) => l.is_i64(*elem) || l.scalar32_or_f16(*elem).is_ok(),
+        _ => false,
+    }
+}
+
+/// `index == k` as a fresh condition.
+fn index_is(l: &mut Lower, index: VReg, k: u32) -> Result<u8, Error> {
+    let p = l.new_pred()?;
+    l.emit(OpR::Isetp { p, a: index, b: SrcR::Imm(k), cmp: Cmp::Eq, signed: false, acc: VPT });
+    Ok(p)
+}
+
+/// `v[index]`, component 0 for an index out of range (undefined in GLSL).
+fn pick(l: &mut Lower, v: Val, index: VReg) -> Result<Val, Error> {
+    let Val::Vec { n, r } = v else { return Err(Error::Shape("run-time index into this value")) };
+    let mut out = r[0];
+    for k in 1..n as usize {
+        let p = index_is(l, index, k as u32)?;
+        let d = (l.val(1), 0);
+        l.emit(OpR::Sel { d, a: r[k], b: SrcR::Reg(out), p, not: false });
+        out = d;
+    }
+    Ok(Val::R(out))
+}
+
+/// `v` with component `index` replaced by `x`.
+fn put(l: &mut Lower, v: Val, index: VReg, x: Val) -> Result<Val, Error> {
+    let Val::Vec { n, mut r } = v else { return Err(Error::Shape("run-time index into this value")) };
+    let x = l.reg(x)?;
+    for k in 0..n as usize {
+        let p = index_is(l, index, k as u32)?;
+        let d = (l.val(1), 0);
+        l.emit(OpR::Sel { d, a: x, b: SrcR::Reg(r[k]), p, not: false });
+        r[k] = d;
+    }
+    Ok(Val::Vec { n, r })
 }
 
 /// `c ? x : y` for one component.
@@ -4183,50 +4535,33 @@ fn int64(l: &mut Lower, opc: u16, a: &[u32]) -> Result<bool, Error> {
             if !matches!(v, Val::Vec { n: 2, .. }) {
                 return Err(Error::Shape("pointer conversion of a non-64-bit value"));
             }
-            if let Some(&a) = l.addrs.get(&arg(2)?) {
-                l.addrs.insert(arg(1)?, a);
-            }
+            match l.addrs.get(&arg(2)?).copied() {
+                Some(a) => l.addrs.insert(arg(1)?, a),
+                None => l.addrs.remove(&arg(1)?),
+            };
             l.vals.insert(arg(1)?, v);
         }
-        op::ACCESS_CHAIN | op::IN_BOUNDS_ACCESS_CHAIN if l.is_addr(arg(2)?) => {
+        op::ACCESS_CHAIN | op::IN_BOUNDS_ACCESS_CHAIN | op::PTR_ACCESS_CHAIN | op::IN_BOUNDS_PTR_ACCESS_CHAIN if l.is_addr(arg(2)?) => {
             let (id, base) = (arg(1)?, arg(2)?);
-            let mut ty = match l.id_ty.get(&base).and_then(|t| l.tys.get(t)) {
-                Some(Ty::Ptr { pointee, .. }) => *pointee,
-                _ => return Err(Error::Shape("buffer address chain base")),
-            };
-            let (mut pair, mut off) = l.addr_of(base)?;
-            for &ix in &a[3..] {
-                match l.tys.get(&ty).cloned() {
-                    Some(Ty::Struct { members }) => {
-                        let k = *l.consts.get(&ix).ok_or(Error::Shape("struct member index"))?;
-                        off += l.member_offsets.get(&(ty, k)).copied().unwrap_or(0) as i32;
-                        ty = *members.get(k as usize).ok_or(Error::Shape("member"))?;
-                    }
-                    Some(Ty::Array { elem }) => {
-                        let stride = l.decos.get(&ty).and_then(|d| d.stride).ok_or(Error::Shape("ArrayStride"))?;
-                        match l.get(ix)? {
-                            Val::K(k) => {
-                                let k = if l.id_ty.get(&ix).is_some_and(|&t| l.is_signed(t)) { k as i32 as i64 } else { k as i64 };
-                                off = i32::try_from(off as i64 + k * stride as i64).map_err(|_| Error::Shape("buffer address offset"))?;
-                            }
-                            v => {
-                                let r = l.reg(v)?;
-                                let signed = l.id_ty.get(&ix).is_some_and(|&t| l.is_signed(t));
-                                let d = l.val(2);
-                                l.emit(OpR::ImadWide { d: (d, 0), a: r, b: SrcR::Imm(stride), c: pair, signed });
-                                pair = (d, 0);
-                            }
-                        }
-                        ty = elem;
-                    }
-                    Some(Ty::Vector { .. }) => {
-                        let k = *l.consts.get(&ix).ok_or(Error::Shape("vector component index"))?;
-                        off += 4 * k as i32;
-                        ty = *l.elem_ty.get(&ty).ok_or(Error::Shape("vector"))?;
-                    }
-                    _ => return Err(Error::Shape("buffer address chain")),
-                }
+            let ty = l.pointee(base)?;
+            let (mut pair, off) = l.addr_of(base)?;
+            let (mut off, mut dynamic, mut idx) = (off as i64, Vec::new(), &a[3..]);
+            if matches!(opc, op::PTR_ACCESS_CHAIN | op::IN_BOUNDS_PTR_ACCESS_CHAIN) {
+                // The first index steps the pointer itself, by its type's ArrayStride.
+                let pt = *l.id_ty.get(&base).ok_or(Error::Shape("pointer type"))?;
+                let stride = l.decos.get(&pt).and_then(|d| d.stride).ok_or(Error::Shape("pointer arithmetic without ArrayStride"))?;
+                l.step(arg(3)?, stride, &mut off, &mut dynamic)?;
+                idx = &a[4..];
             }
+            let (_, k, more) = l.walk(ty, idx)?;
+            off += k;
+            dynamic.extend(more);
+            for (r, stride, signed) in dynamic {
+                let d = l.val(2);
+                l.emit(OpR::ImadWide { d: (d, 0), a: r, b: SrcR::Imm(stride), c: pair, signed });
+                pair = (d, 0);
+            }
+            let off = i32::try_from(off).map_err(|_| Error::Shape("buffer address offset"))?;
             if !(-(1 << 23)..1 << 23).contains(&off) {
                 return Err(Error::Shape("buffer address offset of 8 MiB or more"));
             }
@@ -4254,18 +4589,10 @@ fn int64(l: &mut Lower, opc: u16, a: &[u32]) -> Result<bool, Error> {
                 l.emit(OpR::Ldg { d: (d, 0), addr, off, mem: Mem::B64 });
                 l.vals.insert(id, Val::Vec { n: 2, r: [(d, 0), (d, 1), VRZ, VRZ] });
             } else {
-                l.scalar32_or_f16(ty)?;
-                let mem = match l.narrow(ty) {
-                    Some((8, false)) => Mem::U8,
-                    Some((8, true)) => Mem::S8,
-                    Some((16, true)) => Mem::S16,
-                    Some(_) => Mem::U16,
-                    None if l.is_f16(ty) => Mem::U16,
-                    None => Mem::B32,
-                };
-                let d = (l.val(1), 0);
-                l.emit(OpR::Ldg { d, addr, off, mem });
-                l.vals.insert(id, Val::R(d));
+                // Memory operands: `Aligned n`.
+                let align = if a.get(3).is_some_and(|m| m & 2 != 0) { a.get(4).copied().unwrap_or(1) } else { 1 };
+                let v = l.load_mem(ty, addr, off, align)?;
+                l.vals.insert(id, v);
             }
         }
         op::STORE if l.is_addr(arg(0)?) => {
@@ -4279,16 +4606,8 @@ fn int64(l: &mut Lower, opc: u16, a: &[u32]) -> Result<bool, Error> {
                 l.emit(OpR::Mov { d: (d, 1), s: SrcR::Reg(hi) });
                 l.emit(OpR::Stg { addr, data: (d, 0), off, mem: Mem::B64 });
             } else {
-                l.scalar32_or_f16(ty)?;
-                let mem = match l.narrow(ty) {
-                    Some((8, _)) => Mem::U8,
-                    Some(_) => Mem::U16,
-                    None if l.is_f16(ty) => Mem::U16,
-                    None => Mem::B32,
-                };
                 let v = l.get(obj)?;
-                let data = l.reg(v)?;
-                l.emit(OpR::Stg { addr, data, off, mem });
+                l.store_mem(ty, v, addr, off)?;
             }
         }
         op::I_ADD | op::I_SUB | op::I_MUL | op::BITWISE_AND | op::BITWISE_OR | op::BITWISE_XOR if result64 => {
