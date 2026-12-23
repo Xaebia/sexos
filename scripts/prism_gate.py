@@ -47,7 +47,8 @@ VIDEO=b"""<!doctype html><meta charset=utf-8><title>video waiting</title><body s
 v.onerror=function(){document.title='video failed '+(v.error&&v.error.code)};
 v.onloadedmetadata=function(){size=v.videoWidth+'x'+v.videoHeight;document.title='video meta '+size};
 v.ontimeupdate=function(){if(v.currentTime>0.2&&!v.paused&&v.videoWidth)document.title='video ok '+v.videoWidth+'x'+v.videoHeight+' moving'};
-v.onplaying=function(){console.log('video playing t='+v.currentTime)};v.onended=function(){document.title='video ok '+v.videoWidth+'x'+v.videoHeight+' ended t='+v.currentTime.toFixed(2)};
+['playing','pause','waiting','stalled','suspend','canplay','canplaythrough','timeupdate','seeking','emptied','abort'].forEach(function(n){v.addEventListener(n,function(){console.log('video '+n+' t='+v.currentTime.toFixed(2)+' ready='+v.readyState+' paused='+v.paused)})});
+setTimeout(function(){console.log('video after 6 s t='+v.currentTime.toFixed(2)+' ready='+v.readyState+' paused='+v.paused+' ended='+v.ended+' net='+v.networkState)},6000);v.onended=function(){document.title='video ok '+v.videoWidth+'x'+v.videoHeight+' ended t='+v.currentTime.toFixed(2)};
 v.play().catch(function(e){document.title='video refused '+e.name})</script>"""
 asked=[]
 again=[]

@@ -36,7 +36,8 @@ unsafe extern "C" { fn sexos_web_set_media(host: *const sexos_web_media_host); }
 /// Streams open at once; a page that asks for more is told the next cannot play.
 const MAX_STREAMS: usize = 8;
 
-struct Stream { playback: Playback, state: sexos_web_media_state, wants_play: bool }
+/// `asked` counts the engine's play and pause calls: the first dozen go to the log.
+struct Stream { playback: Playback, state: sexos_web_media_state, wants_play: bool, asked: u32 }
 
 pub struct Media { window: *mut Window, streams: HashMap<u64, Stream>, next: u64, pub opened: u64, pub failed: u64 }
 
@@ -55,7 +56,7 @@ extern "C" fn open(context: *mut c_void, url: *const c_char, _referrer: *const c
     if !playback.paused() { playback.toggle_pause(); }
     m.next += 1;
     m.opened += 1;
-    m.streams.insert(m.next, Stream { playback, state: sexos_web_media_state { has_audio: 1, ..Default::default() }, wants_play: false });
+    m.streams.insert(m.next, Stream { playback, state: sexos_web_media_state { has_audio: 1, ..Default::default() }, wants_play: false, asked: 0 });
     sex_std::record(&format!("[prism.media] open stream={}", m.next));
     m.next
 }
@@ -68,6 +69,8 @@ extern "C" fn close(context: *mut c_void, stream: u64) {
 extern "C" fn play(context: *mut c_void, stream: u64, playing: c_int) {
     if let Some(s) = media(context).streams.get_mut(&stream) {
         s.wants_play = playing != 0;
+        s.asked += 1;
+        if s.asked <= 12 { sex_std::record(&format!("[prism.media] stream={stream} play={playing} at_ms={} ready={}", s.playback.position_ms(), s.state.ready)); }
         if s.playback.paused() == s.wants_play { s.playback.toggle_pause(); }
     }
 }
