@@ -199,7 +199,9 @@ static mut SCREEN_CAPTURE:screen_capture::Server=screen_capture::Server::new();
 mod screen_share;
 static mut SCREEN_SHARE:screen_share::Server=screen_share::Server::new();
 mod vk_swapchain;
+mod rtx_switch;
 static mut VK_SWAPCHAINS: vk_swapchain::SwapchainRegistry = vk_swapchain::SwapchainRegistry::new();
+static mut RTX_SWITCH: rtx_switch::RtxSwitchController = rtx_switch::RtxSwitchController::new();
 fn draw_screen_share(fb:*mut u32,w:usize,h:usize,total:usize,scene:&scene::SceneSnapshot){unsafe{(*core::ptr::addr_of!(SCREEN_SHARE)).draw(fb,w,h,total,scene);}}
 fn screen_share_published(w:usize,h:usize,front:&[u32],scene:&scene::SceneSnapshot){unsafe{(*core::ptr::addr_of_mut!(SCREEN_SHARE)).published(w,h,front,scene,sex_pdx::get_ticks());}}
 mod paint_batch;
@@ -2871,7 +2873,10 @@ fn intel_fallback(reason:&str){
     for y in 0..h{unsafe{core::ptr::copy_nonoverlapping((front+(y*pitch*4) as u64) as *const u32,(boot+(y*boot_pitch*4) as u64) as *mut u32,w);}}
     gpu.hide_cursor();
     gpu.release(reason);
-    unsafe{FB_PTR=boot;FB_PITCH=BOOT_FB_PITCH;CURSOR_UNDER_VALID=false;}
+    unsafe{
+        FB_PTR=boot;FB_PITCH=BOOT_FB_PITCH;CURSOR_UNDER_VALID=false;
+        let _ = (*core::ptr::addr_of_mut!(RTX_SWITCH)).record_display_fault(sex_pdx::get_ticks(), rtx_switch::SwitchReason::ReadyFailed);
+    }
 }
 
 /// AMD's fallback: the same as Intel's, from Display's AMD buffers.
@@ -2883,22 +2888,81 @@ fn amd_fallback(reason:&str){
     for y in 0..h{unsafe{core::ptr::copy_nonoverlapping((front+(y*pitch*4) as u64) as *const u32,(boot+(y*boot_pitch*4) as u64) as *mut u32,w);}}
     gpu.hide_cursor();
     gpu.release(reason);
-    unsafe{FB_PTR=boot;FB_PITCH=BOOT_FB_PITCH;CURSOR_UNDER_VALID=false;}
+    unsafe{
+        FB_PTR=boot;FB_PITCH=BOOT_FB_PITCH;CURSOR_UNDER_VALID=false;
+        let _ = (*core::ptr::addr_of_mut!(RTX_SWITCH)).record_display_fault(sex_pdx::get_ticks(), rtx_switch::SwitchReason::ReadyFailed);
+    }
+}
+
+/// Emit the structured `[display.rtx_switch]` status line used by `hw display.rtx_switch`.
+fn log_rtx_switch_state(ctrl: &mut rtx_switch::RtxSwitchController) {
+    while let Some(notice) = ctrl.pop_rebind_notice() {
+        sex_pdx::serial_record!(
+            "[display.rtx_switch.rebind] invalidated_epoch={} new_gen={} reason={} at={}",
+            notice.invalidated_epoch,
+            notice.new_generation,
+            notice.reason.as_str(),
+            notice.at_ms
+        );
+    }
+    let s = ctrl.snapshot();
+    sex_pdx::serial_record!(
+        "[display.rtx_switch] active={} phase={} gen={} epoch={} flips={} aborted={} leases={} surfaces={} fences={} ok={} rb={} resets={} faults={} rebind_q={}",
+        s.active.as_str(),
+        s.phase_code,
+        s.generation,
+        s.epoch,
+        s.total_flips,
+        s.aborted_flips,
+        s.live_leases,
+        s.live_surfaces,
+        s.live_fences,
+        s.switches_ok,
+        s.switches_rolled_back,
+        s.reset_recoveries,
+        s.total_faults,
+        s.rebind_len
+    );
 }
 
 /// Show rows `first..end` of the scanout buffer: one fenced flip. True without a GPU.
 fn gpu_present(first:usize,end:usize)->bool{
+    let fence = match unsafe { (*core::ptr::addr_of_mut!(RTX_SWITCH)).begin_flip() } {
+        Ok(id) => id,
+        Err(_) => return false,
+    };
     if let Some(gpu)=unsafe{(*core::ptr::addr_of_mut!(AMD)).as_mut()}{
-        if let Err(reason)=gpu.present(first,end){amd_fallback(reason);return false;}
+        if let Err(reason)=gpu.present(first,end){
+            unsafe { let _ = (*core::ptr::addr_of_mut!(RTX_SWITCH)).abort_flip(fence); }
+            amd_fallback(reason);
+            return false;
+        }
+        unsafe { let _ = (*core::ptr::addr_of_mut!(RTX_SWITCH)).complete_flip(fence); }
         return true;
     }
     if let Some(gpu)=unsafe{(*core::ptr::addr_of_mut!(INTEL)).as_mut()}{
-        if let Err(reason)=gpu.present(first,end){intel_fallback(reason);return false;}
+        if let Err(reason)=gpu.present(first,end){
+            unsafe { let _ = (*core::ptr::addr_of_mut!(RTX_SWITCH)).abort_flip(fence); }
+            intel_fallback(reason);
+            return false;
+        }
+        unsafe { let _ = (*core::ptr::addr_of_mut!(RTX_SWITCH)).complete_flip(fence); }
         return true;
     }
-    let Some(gpu)=(unsafe{(*core::ptr::addr_of_mut!(GPU)).as_mut()})else{return true};
-    if gpu.present(first as u32,end as u32).is_err(){return false;}
+    let Some(gpu)=(unsafe{(*core::ptr::addr_of_mut!(GPU)).as_mut()})else{
+        unsafe { let _ = (*core::ptr::addr_of_mut!(RTX_SWITCH)).complete_flip(fence); }
+        return true;
+    };
+    if gpu.present(first as u32,end as u32).is_err(){
+        unsafe {
+            let sw = &mut *core::ptr::addr_of_mut!(RTX_SWITCH);
+            let _ = sw.abort_flip(fence);
+            let _ = sw.record_display_fault(sex_pdx::get_ticks(), rtx_switch::SwitchReason::MidSwitchFault);
+        }
+        return false;
+    }
     virtio_gpu::flip_receipt(gpu,first,end);
+    unsafe { let _ = (*core::ptr::addr_of_mut!(RTX_SWITCH)).complete_flip(fence); }
     true
 }
 
@@ -5048,6 +5112,7 @@ pub extern "C" fn _start() -> ! {
     }
     let (pack, faces) = glyphs::warm();
     sex_pdx::serial_record!("[display.fonts] pack={} faces={}", pack as u8, faces);
+    unsafe { log_rtx_switch_state(&mut *core::ptr::addr_of_mut!(RTX_SWITCH)); }
     // Private frames are packed; publication steps rows at the scanout pitch.
     let frame_layout=sex_pdx::display_frames::Layout::new(geometry.width as u64,geometry.height as u64,geometry.width as u64*4)
         .expect("DISPLAY_FRAME_LAYOUT");
@@ -5211,6 +5276,9 @@ pub extern "C" fn _start() -> ! {
             if now.wrapping_sub(HEARTBEAT_TICK) >= 6000 {
                 HEARTBEAT_TICK = now;
                 sex_pdx::serial_record!("[display.heartbeat] ticks={} loops={} last_op={:#x} last_caller={}", now, display_loop_counter, DISPLAY_LAST_OP, DISPLAY_LAST_CALLER);
+                let sw = &mut *core::ptr::addr_of_mut!(RTX_SWITCH);
+                let _ = sw.step(now, rtx_switch::SwitchEvent::Tick);
+                log_rtx_switch_state(sw);
             }
             static mut HOTPLUG_TICK: u64 = 0;
             if now.wrapping_sub(HOTPLUG_TICK) >= 1000 { HOTPLUG_TICK = now; amd::poll_hotplug(); }
@@ -5550,6 +5618,10 @@ pub extern "C" fn _start() -> ! {
                 let intel = intel::device_sleep(msg.arg0 == 1);
                 sex_pdx::serial_record!("[sexdisplay.sleep] asleep={} intel={}", msg.arg0, intel as u8);
                 let _ = amd::device_sleep(msg.arg0 == 1);
+                let sw = unsafe { &mut *core::ptr::addr_of_mut!(RTX_SWITCH) };
+                if !matches!(sw.on_device_sleep(msg.arg0 == 1, now), rtx_switch::SwitchAction::None) {
+                    log_rtx_switch_state(sw);
+                }
                 continue;
             }
             unsafe {

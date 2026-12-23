@@ -80,6 +80,7 @@ compile_error!("NVK execution preflight requires a standalone diagnostic without
 
 extern crate alloc;
 mod reset;
+mod hang_watchdog;
 mod hdmi_probe;
 mod firmware_files;
 #[cfg(feature = "diagnostic-hdmi-scdc-readback")]
@@ -1460,6 +1461,17 @@ fn serve_until_release(
     mut nvk_rt: Option<&mut program_channel::LiveNvkV3<'static>>,
 ) -> sex_pdx::PdxMessage {
     log!("[nvidia.release] ready holds=0");
+    #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+    if let Some(rt) = nvk_rt.as_deref() {
+        let wt = rt.service.watchdog_telemetry();
+        log!(
+            "[nvidia.watchdog] ready=1 epoch={} stall_ms={} ceiling_ms={} broker_managed={}",
+            wt.epoch,
+            wt.stall_timeout_ms,
+            wt.hard_ceiling_ms,
+            BROKER_MANAGED.load(core::sync::atomic::Ordering::Relaxed) as u8
+        );
+    }
     // Same idle work as serve_rm_events (HDMI hot-plug reports included):
     // this is the default build's serve loop now.
     let mut diagnostics = IdleDiagnostics::new(session);
@@ -1532,16 +1544,70 @@ fn serve_until_release(
             let _ = sex_pdx::pdx_reply(m.caller_pd, n::RELEASE_BUSY);
         }
         if !reset::check_bar0_health(bar0) {
+            #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+            if let Some(rt) = nvk_rt.as_deref_mut() {
+                let _ = rt.service.record_watchdog_fault(sex_pdx::get_ticks(), hang_watchdog::WatchdogReason::Bar0Lost);
+            }
             let outcome = reset::handle_device_fault(reset::FaultKind::Bar0Lost, bar0);
             log!("[nvidia.release] fault=bar0_lost recovery={:?}", outcome);
             park()
         }
         let _ = sex_pdx::device::irq_take();
         if let Err(error) = session.poll_events(bar0, &mut Tsc, 64) {
+            #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+            if let Some(rt) = nvk_rt.as_deref_mut() {
+                let _ = rt.service.record_watchdog_fault(sex_pdx::get_ticks(), hang_watchdog::WatchdogReason::RmEventError);
+            }
             let kind = reset::classify_error(&error);
             let outcome = reset::handle_device_fault(kind, bar0);
             log!("[nvidia.release] stopped events={:?} holding=1 recovery={:?}", error, outcome);
             park()
+        }
+        #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+        if let Some(rt) = nvk_rt.as_deref_mut() {
+            match rt.service.poll_watchdog(sex_pdx::get_ticks()) {
+                hang_watchdog::WatchdogAction::TriggerReset {
+                    epoch,
+                    seq,
+                    stalled_ms,
+                    reason,
+                    ..
+                } => {
+                    reset::report_client_holds(0);
+                    log!(
+                        "[nvidia.reset] phase=forced by=watchdog reason={} epoch={} seq={} stalled_ms={} lanes_open=1",
+                        reason.as_str(),
+                        epoch,
+                        seq,
+                        stalled_ms
+                    );
+                    sex_pdx::task_finish(9)
+                }
+                hang_watchdog::WatchdogAction::QuarantineDriverHeld { epoch, reason, .. } => {
+                    reset::report_client_holds(0);
+                    log!(
+                        "[nvidia.reset] phase=refused by=watchdog reason=driver_held cause={} epoch={}",
+                        reason.as_str(),
+                        epoch
+                    );
+                }
+                hang_watchdog::WatchdogAction::Warn { epoch, seq, stalled_ms } => {
+                    log!(
+                        "[nvidia.watchdog] phase=stall_warn epoch={} seq={} stalled_ms={}",
+                        epoch,
+                        seq,
+                        stalled_ms
+                    );
+                }
+                hang_watchdog::WatchdogAction::StormSuppressed { epoch, resets_in_window } => {
+                    log!(
+                        "[nvidia.watchdog] phase=storm_suppressed epoch={} resets={}",
+                        epoch,
+                        resets_in_window
+                    );
+                }
+                hang_watchdog::WatchdogAction::Healthy => {}
+            }
         }
         diagnostics.tick(session, bar0, hotplug, true);
         if sex_pdx::sys_wait_self_ticks(sex_pdx::SELF_WAIT_MAX_TICKS).is_err() { park() }

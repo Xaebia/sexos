@@ -1,0 +1,61 @@
+# Megawave 6 lane P1 (#1557): RTX daily-use smoke gate (unattended).
+#
+# Full #1557 proof STILL requires attended hardware runs on physical x17:
+#   1. 8 h desktop soak on the RTX (check `[display.rtx_switch]` and
+#      `[nvidia.watchdog]` show `aborted=0`, `rebind_q=0`, `fences=0`, no
+#      monotonic `leases`/`surfaces` growth, and `crashes` stays empty).
+#   2. 50 consecutive live `iGPU <-> RTX` switches via `gpu nvidia on` /
+#      `gpu nvidia off` (or `gpu nvidia auto` with idle park) with 0 hangs
+#      and clean `[sexacpi.gpu]` / `[display.rtx_switch]` receipts.
+#   3. Forced RTX reset mid-frame on a dormant/broker-managed boot
+#      (`CMDLINE gpu=dormant`): run `scripts/x17/checks/pr-gpu-reset.toml`
+#      (`gpu nvidia reset` -> `[nvidia.reset] phase=forced`,
+#      `phase=restarted dirty=1 ... next=await_power_cycle`,
+#      `phase=power_cycled generation=\d+`, and `bobbinrun` passes again).
+#
+# Host stress tests cover 50 live switches with injected mid-switch failures,
+# mid-frame forced reset + epoch invalidation, and accelerated 8 h (28,800 s)
+# virtual-clock soaks in `servers/sexdisplay/src/rtx_switch.rs` and
+# `servers/sexgpu-nv/src/hang_watchdog.rs`.
+name = "pr-mw6-p1"
+about = "RTX daily use: sexacpi GPU state, RM ready, live switch controller telemetry, non-blocking hang watchdog ready, power telemetry, screenshot, no crashes"
+proof = "P1"
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['\[sexacpi\.gpu\] at=.*(action=keep reason=driver_held|action=on ok=1)']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw nvidia.rm.ready"
+wait = 6
+expect = ['\[nvidia\.rm\.ready\] other_events=\d+']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw display.rtx_switch"
+wait = 6
+expect = ['\[display\.rtx_switch\] active=(igpu|rtx) phase=0 gen=\d+ epoch=\d+ flips=\d+ aborted=0 leases=[01] surfaces=\d+ fences=\d+ ok=\d+ rb=\d+ resets=\d+ faults=\d+ rebind_q=0']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[display\.rtx_switch\.rebind\]']
+
+[[step]]
+send = "hw nvidia.watchdog"
+wait = 6
+expect = ['\[nvidia\.watchdog\] ready=1 epoch=\d+ stall_ms=15000 ceiling_ms=60000 broker_managed=[01]']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[nvidia\.watchdog\] phase=hang_detected']
+
+[[step]]
+send = "power"
+wait = 6
+expect = ['power: cpu=', 'thermal: hottest \d+\.\d+ C']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+shot = "p1-rtx-daily-use.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+expect = ['Nothing has crashed\.']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexgpu-nv', 'sexdisplay']
