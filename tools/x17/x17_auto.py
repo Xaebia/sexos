@@ -21,6 +21,10 @@ Every 20 s:
      stranded x17 needs Andreas at the machine). Table in done/NAME/results.md.
      A models request {"models": true} writes every *.gguf in ~/Projects/Sex/models to the
      x17's /models/ the same way (for Zebra's GPU checks).
+     A power-cut request {"powercut": 100, "seed": 5} runs merged master's
+     scripts/x17/powercut_loop.py for that many cycles (megawave 6 P5): the x17 is cut
+     cold mid-write that many times and every committed file must read back. Its
+     results.md and powercut.json go to done/NAME/ and the table to done/NAME.log.
 Only numbers and booleans are read from a request; nothing in it is run as a command.
 
 Updates: the helper runs from ~/Projects/Sex/sexwork/x17-auto/x17_auto.py. Every 10 minutes it
@@ -206,6 +210,44 @@ def handle_kit(req: Path, name: str, run: int):
     log(f'{name}: exit {rc}')
 
 
+POWERCUT_FILES = ('scripts/x17/powercut_loop.py', 'scripts/x17/run_checks.py')
+
+
+def handle_powercut(req: Path, name: str, cycles: int, seed: int):
+    """Runs merged master's power-cut loop; keeps tether serve up while it runs (hours)."""
+    write_status(state='powercut', request=name, cycles=cycles)
+    log(f'{name}: power-cut loop, {cycles} cycles')
+    tools, out_dir = AUTO / 'powercut-tools', DONE / name
+    tools.mkdir(parents=True, exist_ok=True)
+    rc = 0
+    with open(DONE / f'{name}.log', 'w') as out:
+        for rel in POWERCUT_FILES:
+            got = subprocess.run(['git', '-C', str(SEX), 'show', f'origin/master:{rel}'], capture_output=True, timeout=30)
+            if got.returncode != 0 or not got.stdout:
+                out.write(f'[powercut] {rel} is not on merged master yet\n'); rc = 1
+                break
+            compile(got.stdout, rel, 'exec')
+            (tools / Path(rel).name).write_bytes(got.stdout)
+        if rc == 0:
+            cmd = [sys.executable, str(tools / 'powercut_loop.py'), '--cycles', str(cycles), '--seed', str(seed),
+                   '--out', str(out_dir), '--host', str(TETHER / 'tether_host.py'), '--dir', str(TETHER / 'logs')]
+            out.write(f'[auto] {" ".join(cmd)}\n'); out.flush()
+            proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, cwd=str(TETHER))
+            while proc.poll() is None:
+                ensure_tether()
+                try:
+                    done = json.loads((out_dir / 'powercut.json').read_text()).get('done')
+                except (OSError, ValueError):
+                    done = None
+                write_status(state='powercut', request=name, cycles=cycles, done=done)
+                time.sleep(20)
+            rc = proc.returncode
+        out.write(f'[auto] exit {rc}\n')
+    req.rename(DONE / req.name)
+    write_status(state='idle', last=name, last_rc=rc)
+    log(f'{name}: exit {rc}')
+
+
 def handle_ota_loop(req: Path, name: str, cycles: int, run: int, version: int):
     write_status(state='ota_loop', request=name, run=run, cycles=cycles)
     log(f'{name}: update loop, {cycles} cycles from run {run}, versions {version}..{version + cycles - 1}')
@@ -266,6 +308,8 @@ def handle(req: Path):
     name = req.stem
     try:
         d = json.loads(req.read_text())
+        if 'powercut' in d:
+            return handle_powercut(req, name, max(1, min(int(d['powercut']), 1000)), int(d.get('seed', 5)))
         if 'ota_loop' in d:
             return handle_ota_loop(req, name, max(1, min(int(d['ota_loop']), 100)), int(d['run']), int(d['version']))
         if d.get('kit') is True:
