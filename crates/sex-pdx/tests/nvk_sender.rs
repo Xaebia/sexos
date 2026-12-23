@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 //! The GPU service's sender rule: programs make every NVK v3 call, Spindle only
-//! the read-only telemetry call, every other sender none.
+//! the read-only telemetry call and the forced-reset test, every other sender none.
 
 use sex_pdx::app_catalog::{App, INCARNATIONS};
 use sex_pdx::nvidia_gpu::v3::{pd_may, sender_may, Call};
 
-fn every_call() -> [Call; 15] {
+fn every_call() -> [Call; 16] {
     [
         Call::Open,
         Call::Close { epoch: 1 },
@@ -22,14 +22,15 @@ fn every_call() -> [Call; 15] {
         Call::VramUsed { epoch: 1 },
         Call::Telemetry { epoch: 0 },
         Call::Telemetry { epoch: 1 },
+        Call::Reset { magic: sex_pdx::nvidia_gpu::v3::RESET_FORCED },
     ]
 }
 
 #[test]
-fn spindle_reaches_only_telemetry() {
+fn spindle_reaches_only_telemetry_and_reset() {
     for call in every_call() {
-        let telemetry = matches!(call, Call::Telemetry { .. });
-        assert_eq!(sender_may(&call, App::Spindle), telemetry, "{call:?}");
+        let spindle = matches!(call, Call::Telemetry { .. } | Call::Reset { .. });
+        assert_eq!(sender_may(&call, App::Spindle), spindle, "{call:?}");
         assert!(sender_may(&call, App::Program), "{call:?}");
         assert!(!sender_may(&call, App::Quil) && !sender_may(&call, App::Browser), "{call:?}");
     }

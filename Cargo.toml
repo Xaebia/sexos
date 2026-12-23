@@ -32,7 +32,11 @@ members = [
     "apps/hello",
     "apps/fortune",
     "apps/nvkpin",
+    "crates/organza",
+    "apps/organza-check",
     "apps/bobbinrun",
+    "apps/ozakirun",
+    "apps/bobbinsuite",
     "apps/jot",
     "apps/term",
     "apps/files",
@@ -44,7 +48,9 @@ members = [
     "apps/sexbench",
     "apps/view",
     "apps/wasm",
+    "apps/elopetest",
     "apps/heaptest",
+    "apps/worldprobe",
     "apps/jit",
     "apps/threads",
     "apps/monitor",
@@ -55,6 +61,7 @@ members = [
     "apps/drag",
     "crates/drag-vmm",
     "crates/sex-crossdress",
+    "crates/sex-crossdress-vk",
     "apps/crossdress",
     "apps/fuzz",
     "apps/play",
@@ -87,6 +94,7 @@ members = [
     "apps/hum",
     "purple-scanout",
     "crates/sex-pdx",
+    "crates/sex-elope",
     "crates/sex-io-ring",
     "crates/sex-iommu",
     "crates/sex-lanes",
@@ -100,7 +108,10 @@ members = [
     "crates/sex-program-rules",
     "crates/sex-gpu-nv",
     "crates/sex-bobbin",
+    "crates/sex-ozaki",
     "crates/sex-satin",
+    "crates/sex-satin-v3",
+    "crates/zebra-satin",
     "crates/sex-vmd",
     "crates/sex-imsm",
     "crates/sex-font",
@@ -229,6 +240,11 @@ members = [
     "apps/fd",
     "apps/bat",
     "apps/jaq",
+    "apps/yazi",
+    "apps/btm",
+    "apps/delta",
+    "apps/delta/git2-gix",
+    "apps/coreutils",
     "apps/git",
     "apps/hyperfine",
     "apps/tokei",
@@ -310,6 +326,7 @@ members = [
     "servers/patchwork",
     "crates/sex-build",
     "tools/sexbuild",
+    "tools/docroundtrip",
     "crates/sex-media-srv",
     "servers/sex-media-srv",
     "crates/sex-vault",
@@ -536,6 +553,8 @@ acpi = { path = "vendor/acpi-6.1.1" }
 ignore = { path = "vendor/ignore-0.4.34" }
 # bat: console's stand-in terminal on std's Hermit target (vendor/console-0.16.6/src/lib.rs, `SexOS:`).
 console = { path = "vendor/console-0.16.6" }
+# delta (L20): console 0.15 uses the same stand-in terminal on Hermit (vendor/console-0.15.11, `SexOS:`).
+console015 = { path = "vendor/console-0.15.11", package = "console" }
 # bat: path_abs builds on std's Hermit target, without symbolic links (vendor/path_abs-0.5.1/src/dir.rs, `SexOS:`).
 path_abs = { path = "vendor/path_abs-0.5.1" }
 # bat: clircle builds on std's Hermit target, where it identifies no file (vendor/clircle-0.6.1/src/clircle_other.rs).
@@ -549,8 +568,52 @@ tar = { path = "vendor/tar-0.4.46" }
 socket2 = { path = "vendor/socket2-0.6.5" }
 # tokio net on std's Hermit target: hermit treated like WASI where tokio has no Unix fd API (vendor/tokio-1.54.1, `SexOS:` marks).
 tokio = { path = "vendor/tokio-1.54.1" }
+# uutils rm: built for SexOS (hermit)
+uu_rm = { path = "vendor/uu_rm-0.13.0" }
+# uutils tail: SexOS takes WASI's portable branches
+uu_tail = { path = "vendor/uu_tail-0.13.0" }
+# uutils cat: SexOS takes WASI's portable branches
+uu_cat = { path = "vendor/uu_cat-0.13.0" }
+# uutils mv: SexOS has no symbolic links
+uu_mv = { path = "vendor/uu_mv-0.13.0" }
+# uutils cp: SexOS has no symbolic links
+uu_cp = { path = "vendor/uu_cp-0.13.0" }
+# uutils coreutils core: SexOS (hermit) file identity and platform gates
+uucore = { path = "vendor/uucore-0.13.0" }
 # git (L20): tempfile on std's Hermit target with plain std::fs (vendor/tempfile-3.27.0/SEXOS_CHANGES.md).
 tempfile = { path = "vendor/tempfile-3.27.0" }
+# yazi-scheduler 26.5.6: openers run without sh on SexOS
+yazi-scheduler = { path = "vendor/yazi-scheduler-26.5.6" }
+# symlink 0.1.0: no symbolic links on SexOS (yazi's log appender)
+symlink = { path = "vendor/symlink-0.1.0" }
+# yazi-runner-26.5.6: Hermit like Unix (yazi)
+yazi-runner = { path = "vendor/yazi-runner-26.5.6" }
+# yazi-plugin-26.5.6: Hermit like Unix (yazi)
+yazi-plugin = { path = "vendor/yazi-plugin" }
+# yazi-binding-26.5.6: Hermit like Unix (yazi)
+yazi-binding = { path = "vendor/yazi-binding-26.5.6" }
+# yazi-widgets 26.5.6: clipboard on SexOS (yazi)
+yazi-widgets = { path = "vendor/yazi-widgets-26.5.6" }
+# yazi-config-26.5.6: Hermit like Unix (yazi)
+yazi-config = { path = "vendor/yazi-config-26.5.6" }
+# yazi-fs-26.5.6: Hermit like Unix (yazi)
+yazi-fs = { path = "vendor/yazi-fs-26.5.6" }
+# yazi-tty 26.5.9: the console through sex-std (yazi)
+yazi-tty = { path = "vendor/yazi-tty-26.5.9" }
+# yazi-shared-26.5.6: Hermit like Unix (yazi)
+yazi-shared = { path = "vendor/yazi-shared-26.5.6" }
+# typed-path 0.12.4: Hermit paths are Unix paths (yazi)
+typed-path = { path = "vendor/typed-path-0.12.4" }
+# lua-src 550.0.0: builds Lua 5.5 for x86_64-sex-std (yazi through mlua)
+lua-src = { path = "vendor/lua-src-550.0.0" }
+# yazi 26.5.6: SFTP without russh (its rc crypto pins clash with sex-ssh's ml-kem)
+yazi-vfs = { path = "vendor/yazi-vfs-26.5.6" }
+# yazi 26.5.6: SFTP without russh (its rc crypto pins clash with sex-ssh's ml-kem)
+yazi-sftp = { path = "vendor/yazi-sftp-26.5.6" }
+# sysinfo 0.39.6 with a SexOS backend (syscall 87: CPU, memory, program runs)
+sysinfo = { path = "vendor/sysinfo-0.39.6" }
+# crossterm 0.29 with a SexOS console backend (TUI programs)
+crossterm = { path = "vendor/crossterm-0.29.0" }
 # git (L20): memmap2 maps by copying on std's Hermit target instead of failing (vendor/memmap2-0.9.12/SEXOS_CHANGES.md).
 memmap2 = { path = "vendor/memmap2-0.9.12" }
 # git (L20): io-close closes files on std's Hermit target (marked SexOS:).

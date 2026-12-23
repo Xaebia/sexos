@@ -8,8 +8,6 @@
 //! - Exact pre-image (`source_sha256`) and post-image (`target_sha256`) verification
 //!   plus strict target-size bounds before committing a `hotswap` artifact.
 
-#![allow(dead_code)]
-
 extern crate alloc;
 
 use alloc::vec;

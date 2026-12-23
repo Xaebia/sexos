@@ -115,6 +115,11 @@ pub fn export_pdf_with_notes(deck: &Deck, include_notes: bool) -> Result<Vec<u8>
         // 3. Slide Elements
         for elem in &slide.elements {
             match elem {
+                SlideElement::Chart(ch) => {
+                    let pal = &deck.theme.palette;
+                    let mut painter = PdfChart { out: &mut content, page_h };
+                    crate::chart::paint_chart(ch, ch.bounds, 1.0, (pal.primary_accent, pal.secondary_accent), pal.foreground, pal.background, &mut painter);
+                }
                 SlideElement::Shape(s) => {
                     let pdf_y = page_h - s.bounds.y - s.bounds.h;
                     let x = s.bounds.x;
@@ -463,6 +468,51 @@ pub fn export_pdf_with_notes(deck: &Deck, include_notes: bool) -> Result<Vec<u8>
     pdf.finish(catalog_id);
 
     Ok(pdf.buffer)
+}
+
+/// Charts as PDF paths; the page's y grows upward.
+struct PdfChart<'a> {
+    out: &'a mut Vec<u8>,
+    page_h: f32,
+}
+
+fn pdf_rgb(c: Color) -> (f32, f32, f32) {
+    (c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0)
+}
+
+impl crate::chart::ChartPainter for PdfChart<'_> {
+    fn rect(&mut self, r: sex_canvas::Rect, c: Color) {
+        let (cr, cg, cb) = pdf_rgb(c);
+        self.out.extend_from_slice(format!("{:.3} {:.3} {:.3} rg {:.2} {:.2} {:.2} {:.2} re f\n", cr, cg, cb, r.x, self.page_h - r.y - r.h, r.w, r.h).as_bytes());
+    }
+    fn poly(&mut self, pts: &[(f32, f32)], c: Color) {
+        if pts.len() < 3 {
+            return;
+        }
+        let (cr, cg, cb) = pdf_rgb(c);
+        let mut s = format!("{:.3} {:.3} {:.3} rg ", cr, cg, cb);
+        for (i, (x, y)) in pts.iter().enumerate() {
+            s.push_str(&format!("{:.2} {:.2} {} ", x, self.page_h - y, if i == 0 { "m" } else { "l" }));
+        }
+        s.push_str("h f\n");
+        self.out.extend_from_slice(s.as_bytes());
+    }
+    fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, c: Color) {
+        let (cr, cg, cb) = pdf_rgb(c);
+        self.out.extend_from_slice(format!("{:.3} {:.3} {:.3} RG {:.2} w {:.2} {:.2} m {:.2} {:.2} l S\n", cr, cg, cb, w, x0, self.page_h - y0, x1, self.page_h - y1).as_bytes());
+    }
+    fn dot(&mut self, x: f32, y: f32, r: f32, c: Color) {
+        let n = 16;
+        let pts: Vec<(f32, f32)> = (0..n).map(|i| {
+            let a = i as f32 * core::f32::consts::TAU / n as f32;
+            (x + r * libm::cosf(a), y + r * libm::sinf(a))
+        }).collect();
+        self.poly(&pts, c);
+    }
+    fn text(&mut self, s: &str, x: f32, y: f32, size: f32, c: Color, bold: bool) {
+        let (cr, cg, cb) = pdf_rgb(c);
+        self.out.extend_from_slice(format!("BT {} {:.1} Tf {:.3} {:.3} {:.3} rg 1 0 0 1 {:.1} {:.1} Tm ({}) Tj ET\n", if bold { "/F2" } else { "/F1" }, size, cr, cg, cb, x, self.page_h - y, escape_pdf_string(s)).as_bytes());
+    }
 }
 
 fn escape_pdf_string(s: &str) -> String {

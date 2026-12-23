@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# exit watch and lent pages (no observer change), 2026-12-04  # retire returns lazy pixel pages (no observer change), 2026-12-03  # a holder given up on is not waited for (no observer change), 2026-11-30  # program memory grants logged per 64 MiB (no observer change; Zebra #963), 2026-11-30  # exit notice and release-wait log lines say what a row waits for (no observer change), 2026-11-30  # events and answers go through the domain's inbox (no observer change; K1e part 1), 2026-11-30
+PIN = ('observer', 'kernel/src/app_resources.rs', 'a8fdc7c153a9acdc64de30d5f3e4f3e2f21f662b121a89beceae057dd6b045ad')

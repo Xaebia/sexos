@@ -483,14 +483,16 @@ fn take(event: Event) -> Option<Vec<u8>> {
     }
 }
 
-/// When the program ends: a console that showed output stays until the person has read
-/// it and closes the window, with how the program ended as its last line.
 /// The run ends with `code`: a terminal holding its console is told.
 pub(crate) fn ended(code: i32) {
     // A pipe run's starter reads to the end of its output once it hears this.
     if piped_run() || !taken() && attached() { sex_app::files::direct::relay::exit(code as u32 & 0xFFFF); }
 }
-pub(crate) fn finish(how: &str) {
+/// When the program ends: a console that showed output stays until the person has read
+/// it and closes the window, with how the program ended as its last line and `title` in
+/// its title bar, so an ended program's window never looks like a blank running one.
+/// While it waits it still follows resizes and scrolling; typing does nothing.
+pub(crate) fn finish(how: &str, title: &str) {
     flush();
     if attached() { return; }
     let wait = {
@@ -501,7 +503,22 @@ pub(crate) fn finish(how: &str) {
             true
         }
     };
-    if wait {
-        loop { if let Event::Close = window_mut().next() { break; } }
+    if !wait { return; }
+    window_mut().title(&finished_title(NAME.lock().unwrap_or_else(|e| e.into_inner()).as_deref(), title));
+    loop {
+        match window_mut().next() {
+            Event::Close => break,
+            e @ (Event::Resize { .. } | Event::Pointer(_)) => { let _ = take(e); }
+            Event::Key(key) if key.shift && matches!(key.code, 0x49 | 0x68 | 0x51 | 0x6D) => { let _ = take(Event::Key(key)); }
+            _ => {}
+        }
+    }
+}
+/// The title bar of an ended program's window: its name and how it ended when both fit
+/// the sixteen bytes a title holds, else how it ended alone.
+fn finished_title(name: Option<&[u8]>, how: &str) -> Vec<u8> {
+    match name {
+        Some(n) if !n.is_empty() && n.len() + 2 + how.len() <= 16 => [n, b": ", how.as_bytes()].concat(),
+        _ => how.as_bytes().to_vec(),
     }
 }

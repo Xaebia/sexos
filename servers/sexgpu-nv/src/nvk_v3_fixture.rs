@@ -64,7 +64,9 @@ pub const BIND_PAGES: u64 = (LEGACY_BIND_END - LEGACY_BIND_START) / PAGE;
 /// Base of the pages grown from this service's arena (only arena pages can
 /// be lent to a program): 2 pages (ring + status) per context × MAX_CONTEXTS.
 static PAGES: AtomicU64 = AtomicU64::new(0);
-const ARENA_PAGES: u64 = 2 * MAX_CONTEXTS as u64;
+/// Service lanes (one program channel + VAS each) sharing this arena.
+pub(super) const MAX_LANES: usize = 4;
+const ARENA_PAGES: u64 = 2 * (MAX_CONTEXTS * MAX_LANES) as u64;
 
 fn arena_pages() -> Result<u64, u64> {
     let base = PAGES.load(Ordering::Relaxed);
@@ -137,8 +139,8 @@ pub(super) struct Service<'a> {
     epoch: u64,
     clients: [Option<ClientSession>; MAX_CLIENTS],
     contexts: [Option<Context>; MAX_CONTEXTS],
-    pins: PinTable,
-    vas: DynamicVas,
+    pins: alloc::boxed::Box<PinTable>,
+    vas: alloc::boxed::Box<DynamicVas>,
     /// Engines the channel's objects serve (v3::ENGINE_* bits).
     hardware: u64,
     /// Last release payload staged on each context index `k`, across sessions.
@@ -148,18 +150,33 @@ pub(super) struct Service<'a> {
     /// Optional armed Graphics non-stall MSI for `WaitPoint`.
     irq: Option<NonstallIrq>,
     /// Optional local GDDR6 VRAM pool for `DEVICE_LOCAL` allocations.
-    vram: Option<(ProgramVram, ProgramSlot)>,
+    vram: Option<(alloc::boxed::Box<ProgramVram>, ProgramSlot)>,
     /// Optional direct-map VA window + dedicated fence slot for CE2 (`0xC7B5`) async VRAM zeroing.
     ce2_clear: Option<Ce2ClearWindow>,
     /// Reference count of active client sessions holding GSP P0 perf boost.
     boost_clients: u32,
+    /// First arena context page of this lane (lane * MAX_CONTEXTS).
+    page_base: usize,
     /// Hotpath counters for rate-limiting serial logs.
     kick_count: u64,
     wait_done_count: u64,
+    /// GPFIFO fetch index last seen with work pending, and since when (ticks).
+    stall_get: u32,
+    stall_since: u64,
+    probe_at: u64,
+    /// Per-second totals for the phase=time line: ms in drain for bind and
+    /// queue contexts, ms of that spent waiting for ring room, kicks.
+    time_bind_ms: u64,
+    time_queue_ms: u64,
+    time_room_ms: u64,
+    time_kicks: u64,
+    behind_since: u64,
+    behind_mark: u64,
 }
 
 struct ServiceRings<'s> {
     contexts: &'s [Option<Context>; MAX_CONTEXTS],
+    page_base: usize,
 }
 
 impl ServiceRings<'_> {
@@ -172,14 +189,14 @@ impl Rings for ServiceRings<'_> {
     fn tail(&self, slot: usize) -> u32 {
         let Some(k) = self.index_for_slot(slot) else { return 0 };
         // SAFETY: the page is this service's; the program writes it through its loan.
-        unsafe { addr_of!((*ring_page(k)).tail).read_volatile() }
+        unsafe { addr_of!((*ring_page(self.page_base + k)).tail).read_volatile() }
     }
 
     fn copy(&self, slot: usize, index: u32) -> Option<Op> {
         let k = self.index_for_slot(slot)?;
         let at = index as usize % ring::RECORDS;
         // SAFETY: one volatile copy; the record is checked only after it.
-        let record = unsafe { addr_of!((*ring_page(k)).records[at]).read_volatile() };
+        let record = unsafe { addr_of!((*ring_page(self.page_base + k)).records[at]).read_volatile() };
         Some(match record.request()? {
             ring::Request::Exec { va, bytes, no_prefetch } => Op::Exec { va, bytes, no_prefetch },
             ring::Request::Bind { va, object, offset, bytes, kind } => {
@@ -193,8 +210,9 @@ impl Rings for ServiceRings<'_> {
     }
 }
 
-struct ServiceGpu<'s, 'a> {
+struct ServiceGpu<'s, 'a, 'x, 'y> {
     caller_pd: u32,
+    session: &'s mut Session<'x, 'y>,
     channel: &'s mut V3FixtureChannel<'a>,
     bar0: &'s mut Bar0,
     clock: &'s mut GuardClock,
@@ -203,17 +221,106 @@ struct ServiceGpu<'s, 'a> {
     contexts: &'s [Option<Context>; MAX_CONTEXTS],
     sealed: [u64; MAX_CONTEXTS],
     published: [bool; MAX_CONTEXTS],
+    /// Milliseconds this kick spent waiting in room() for the GPU to fetch.
+    room_ms: u64,
 }
 
-impl ServiceGpu<'_, '_> {
+impl ServiceGpu<'_, '_, '_, '_> {
     fn index_for_slot(&self, slot: usize) -> Option<usize> {
         self.contexts.iter().position(|c| c.is_some_and(|c| c.slot == slot))
     }
+
+    /// Makes room for one entry plus the batch's release. A batch longer than the
+    /// ring (x17 v607: a wgpu frame, then `drained=Lost(2)`) used to lose its
+    /// context; now what is staged is published and the GPU is given up to a
+    /// second to fetch it.
+    fn room(&mut self) -> Result<(), ()> {
+        let first = sex_pdx::get_ticks();
+        let mut since = first;
+        let mut said = first;
+        let mut last_get = u32::MAX;
+        loop {
+            match self.channel.has_room(self.bar0, 2) {
+                Ok(true) => {
+                    self.room_ms += sex_pdx::get_ticks().wrapping_sub(first);
+                    return Ok(());
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    log!("{} phase=ring_room reason={:?}", LABEL, e);
+                    return Err(());
+                }
+            }
+            // SAFETY: every staged entry names pages whose bindings stay live until
+            // the channel's work has completed (as for `release`).
+            unsafe { self.channel.publish(self.bar0) }.map_err(|_| ())?;
+            if let Err(error) = check_events(self.session, self.bar0, self.clock) {
+                log!("{} phase=ring_wait_events reason={:?} waited_ms={}", LABEL, error,
+                    sex_pdx::get_ticks().wrapping_sub(first));
+                return Err(());
+            }
+            let now = sex_pdx::get_ticks();
+            let state = self.channel.fifo_state(self.bar0);
+            // The deadline restarts whenever the GPU fetches: a slow frame is not a hang.
+            if let Ok((get, _, _)) = state {
+                if get != last_get {
+                    last_get = get;
+                    since = now;
+                }
+            }
+            if now.wrapping_sub(said) >= PROBE_MS {
+                said = now;
+                self.say_ring("ring_wait", state, now.wrapping_sub(first), now.wrapping_sub(since));
+            }
+            if now.wrapping_sub(since) > ROOM_MS {
+                self.say_ring("ring_full", state, now.wrapping_sub(first), now.wrapping_sub(since));
+                return Err(());
+            }
+            sex_pdx::sys_yield();
+        }
+    }
+
+    /// One line on a ring the service is waiting for: fetch indices, the entry the
+    /// GPU is in, PGRAPH status and every context's completed/sealed point.
+    fn say_ring(&mut self, phase: &str, state: Result<(u32, u32, u64), sex_gpu_nv::Error>, waited: u64, still: u64) {
+        let mut line = alloc::string::String::new();
+        for k in 0..MAX_CONTEXTS {
+            let Some(c) = self.contexts[k] else { continue };
+            if c.is_bind { continue; }
+            let word = self.channel.release_word_for(k).unwrap_or(0);
+            let done = push::extend(self.sealed[k], word.wrapping_sub(c.base));
+            let _ = core::fmt::Write::write_fmt(&mut line, format_args!(" ctx{}={}/{}", k, done, self.sealed[k]));
+        }
+        let pgraph = sex_gpu_nv::Mmio::read(&mut *self.bar0, PGRAPH_STATUS);
+        match state {
+            Ok((get, put, entry)) => log!(
+                "{} phase={} get={} put={} staged_put={} entry={:#018x} va={:#x} dwords={} pgraph_status={:#010x} waited_ms={} unmoved_ms={}{}",
+                LABEL, phase, get, put, self.channel.put(), entry,
+                (entry & 0xffff_fffc) | (((entry >> 32) & 0xff) << 32), (entry >> 42) & 0x1f_ffff,
+                pgraph, waited, still, line.as_str()
+            ),
+            Err(error) => log!(
+                "{} phase={} fifo_state=Err({:?}) staged_put={} pgraph_status={:#010x} waited_ms={}{}",
+                LABEL, phase, error, self.channel.put(), pgraph, waited, line.as_str()
+            ),
+        }
+    }
 }
 
-impl Gpu for ServiceGpu<'_, '_> {
+/// How long a full ring may go without the GPU fetching an entry before the
+/// batch's context is lost (restarts whenever GPFIFO get moves).
+const ROOM_MS: u64 = 10_000;
+/// NV_PGRAPH_STATUS (Nouveau gf100_gr_status): bit 0 busy, rest per unit.
+const PGRAPH_STATUS: u32 = 0x400700;
+/// How long the GPU may fetch nothing while work is published before the channel is lost.
+const STALL_MS: u64 = 5_000;
+/// How often kick() looks at the channel's fetch state and every context's progress.
+const PROBE_MS: u64 = 1_000;
+
+impl Gpu for ServiceGpu<'_, '_, '_, '_> {
     fn exec(&mut self, _: usize, va: u64, bytes: u32, no_prefetch: bool) -> Result<(), ()> {
         let entry = push::exec_entry(va, bytes, no_prefetch).ok_or(())?;
+        self.room()?;
         self.channel.stage_entry(self.bar0, entry).map_err(|_| ())
     }
 
@@ -232,6 +339,7 @@ impl Gpu for ServiceGpu<'_, '_> {
         let va = self.channel.release_va_for(k).ok_or(())?;
         let payload = ctx.base.wrapping_add(point as u32);
         let words = push::acquire(va, u64::from(payload)).ok_or(())?;
+        self.room()?;
         self.channel.stage_service(self.bar0, &words).map_err(|_| ())
     }
 
@@ -241,6 +349,7 @@ impl Gpu for ServiceGpu<'_, '_> {
         let va = self.channel.release_va_for(k).ok_or(())?;
         let payload = ctx.base.wrapping_add(point as u32);
         let words = push::release(va, u64::from(payload)).ok_or(())?;
+        self.room()?;
         self.channel.stage_service(self.bar0, &words).map_err(|_| ())?;
         // SAFETY: every staged entry names mapped pages whose bindings stay
         // live until the channel's work has completed.
@@ -325,11 +434,17 @@ impl Gpu for ServiceGpu<'_, '_> {
             result
         );
         result.map_err(|_| ())?;
-        self.pins.record_bind(va, bytes, object)
+        self.pins.record_bind(va, bytes, object).inspect_err(|()| {
+            log!("{} phase=bind_refused object={} va={:#x} bytes={:#x} mappings={}", LABEL, object, va, bytes,
+                self.pins.mapping_count());
+        })
     }
 
     fn unbind(&mut self, va: u64, bytes: u64) -> Result<(), ()> {
-        self.pins.record_unbind_for(self.caller_pd, va, bytes)?;
+        if self.pins.record_unbind_for(self.caller_pd, va, bytes).is_err() {
+            log!("{} phase=unbind_refused va={:#x} bytes={:#x} mappings={}", LABEL, va, bytes, self.pins.mapping_count());
+            return Err(());
+        }
         let pins = &self.pins;
         let result = unsafe {
             self.vas
@@ -346,7 +461,10 @@ impl Gpu for ServiceGpu<'_, '_> {
     }
 
     fn sparse(&mut self, va: u64, bytes: u64, on: bool) -> Result<(), ()> {
-        self.pins.record_sparse_for(self.caller_pd, va, bytes, on)?;
+        if self.pins.record_sparse_for(self.caller_pd, va, bytes, on).is_err() {
+            log!("{} phase=sparse_refused va={:#x} bytes={:#x} on={}", LABEL, va, bytes, on as u8);
+            return Err(());
+        }
         let pins = &self.pins;
         let result = unsafe {
             self.vas
@@ -365,15 +483,15 @@ impl Gpu for ServiceGpu<'_, '_> {
 }
 
 impl<'a> Service<'a> {
-    pub(super) fn new(
+    pub(super) fn boxed(
         channel: V3FixtureChannel<'a>,
         epoch: u64,
         tables: Tables,
         hardware: u64,
-        pool: Option<PageTablePool>,
+        pool: Option<alloc::boxed::Box<PageTablePool>>,
         irq: Option<NonstallIrq>,
-    ) -> Self {
-        let vas = DynamicVas::new(tables.local.clone(), tables.root, pool);
+    ) -> alloc::boxed::Box<Self> {
+        let vas = DynamicVas::boxed(tables.local.clone(), tables.root, pool);
         let queues = if vas.has_dynamic_pool() {
             Queues::new(Ranges {
                 usable: (VA_USABLE_START, VA_USABLE_END),
@@ -410,13 +528,13 @@ impl<'a> Service<'a> {
             "{} phase=engines hardware={:#x} bind=1 max_contexts={} max_clients={}",
             LABEL, hardware, MAX_CONTEXTS, MAX_CLIENTS
         );
-        Self {
+        alloc::boxed::Box::new(Self {
             channel,
             queues,
             epoch,
             clients: [None; MAX_CLIENTS],
             contexts: [None; MAX_CONTEXTS],
-            pins: PinTable::new(),
+            pins: PinTable::boxed(),
             vas,
             hardware,
             released: [0; MAX_CONTEXTS],
@@ -425,13 +543,31 @@ impl<'a> Service<'a> {
             vram: None,
             ce2_clear: None,
             boost_clients: 0,
+            page_base: 0,
             kick_count: 0,
             wait_done_count: 0,
-        }
+            stall_get: u32::MAX,
+            stall_since: 0,
+            probe_at: 0,
+            time_bind_ms: 0,
+            time_queue_ms: 0,
+            time_room_ms: 0,
+            time_kicks: 0,
+            behind_since: 0,
+            behind_mark: u64::MAX,
+        })
+    }
+
+    /// Put this service on arena lane `lane` (its own ring/status pages).
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn on_lane(mut self, lane: usize) -> Self {
+        assert!(lane < MAX_LANES);
+        self.page_base = lane * MAX_CONTEXTS;
+        self
     }
 
     #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
-    pub(super) fn with_vram_pool(mut self, pool: ProgramVram, slot: ProgramSlot) -> Self {
+    pub(super) fn attach_vram_pool(&mut self, pool: alloc::boxed::Box<ProgramVram>, slot: ProgramSlot) {
         log!(
             "{} phase=vram_pool base={:#x} bytes={:#x}",
             LABEL,
@@ -439,14 +575,13 @@ impl<'a> Service<'a> {
             pool.total_bytes()
         );
         self.vram = Some((pool, slot));
-        self
     }
 
     /// Attach a direct-mapped GPU virtual window over the `ProgramVram` pool
     /// and a dedicated release-word fence slot for hardware CE2 (`0xC7B5`)
     /// async VRAM zeroing on allocations larger than `CE2_MIN_CLEAR_BYTES`.
     #[allow(dead_code)]
-    pub(super) fn with_ce2_clear_window(mut self, va_base: u64, fence_slot: usize) -> Self {
+    pub(super) fn attach_ce2_clear_window(&mut self, va_base: u64, fence_slot: usize) {
         if let Some((pool, _)) = self.vram.as_ref() {
             if self.channel.release_va_for(fence_slot).is_some()
                 && va_base % sex_gpu_nv::program_vram::CHUNK == 0
@@ -467,7 +602,21 @@ impl<'a> Service<'a> {
                 );
             }
         }
-        self
+    }
+
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn set_irq_masked(&mut self, bar0: &mut Bar0, masked: bool) {
+        if let Some(irq) = self.irq {
+            if masked {
+                irq.route.quiesce(bar0);
+                let _ = device::irq_mask(n::SLOT, 0);
+            } else {
+                let _ = irq.route.prepare(bar0);
+                let _ = device::irq_take();
+                irq.route.arm(bar0);
+                let _ = device::irq_unmask(n::SLOT, 0);
+            }
+        }
     }
 
     fn completed(&self, k: usize) -> u64 {
@@ -484,7 +633,7 @@ impl<'a> Service<'a> {
     fn publish_status(&self) {
         for k in 0..MAX_CONTEXTS {
             let Some(c) = &self.contexts[k] else { continue };
-            let s = status_page(k);
+            let s = status_page(self.page_base + k);
             // SAFETY: the status page is written only here; the program's alias is read-only.
             unsafe {
                 addr_of_mut!((*s).head).write_volatile(self.queues.head(c.slot).unwrap_or(0));
@@ -499,7 +648,7 @@ impl<'a> Service<'a> {
         self.clients.iter().position(|c| c.is_some_and(|c| c.pd == caller))
     }
 
-    fn active_client_count(&self) -> usize {
+    pub(super) fn active_client_count(&self) -> usize {
         self.clients.iter().flatten().count()
     }
 
@@ -689,6 +838,20 @@ impl<'a> Service<'a> {
                 }
                 self.vram.as_ref().map_or(0, |(pool, _)| pool.used_bytes())
             }
+            v3::Call::Reset { .. } => {
+                // The forced-reset test: end as a service that died holding the GPU
+                // (the kernel parks the lease dirty and restarts this service, which
+                // waits for the broker's power cycle). Answer first, so Spindle knows.
+                // A driver_held GPU (NVIDIA entry, no broker) would stay dirty until the
+                // next boot, so refuse there and change nothing.
+                if !crate::BROKER_MANAGED.load(Ordering::Relaxed) {
+                    log!("[nvidia.reset] phase=refused by={} reason=driver_held", m.caller_pd);
+                    return v3::UNSUPPORTED;
+                }
+                log!("[nvidia.reset] phase=forced by={} lanes_open={}", m.caller_pd, (self.epoch != 0) as u8);
+                let _ = sex_pdx::pdx_reply(m.caller_pd, 0);
+                sex_pdx::task_finish(9)
+            }
             v3::Call::Telemetry { epoch } => {
                 if epoch != 0 && epoch != self.epoch {
                     return v3::STALE;
@@ -734,10 +897,11 @@ impl<'a> Service<'a> {
         } else {
             self.channel.release_va_for(k).unwrap_or(0)
         };
-        let s = status_page(k);
+        let page = self.page_base + k;
+        let s = status_page(page);
         // SAFETY: two arena pages of this service; neither is lent to `caller` yet.
         unsafe {
-            (ring_page(k) as *mut u8).write_bytes(0, ring::PAGE);
+            (ring_page(page) as *mut u8).write_bytes(0, ring::PAGE);
             (s as *mut u8).write_bytes(0, ring::PAGE);
             addr_of_mut!((*s).magic).write_volatile(ring::MAGIC);
             addr_of_mut!((*s).version).write_volatile(ring::VERSION);
@@ -747,9 +911,9 @@ impl<'a> Service<'a> {
         }
         use sex_pdx::app_lifecycle as life;
         let lent = self.ensure_watch(caller).map_err(|e| ("watch", e)).and_then(|task| {
-            let ring_va = life::lend(caller, ring_page(k) as u64, true).map_err(|e| ("lend_ring", e))?;
+            let ring_va = life::lend(caller, ring_page(page) as u64, true).map_err(|e| ("lend_ring", e))?;
             let status_va =
-                life::lend(caller, status_page(k) as u64, false).map_err(|e| ("lend_status", e))?;
+                life::lend(caller, status_page(page) as u64, false).map_err(|e| ("lend_status", e))?;
             Ok((task, ring_va, status_va))
         });
         match lent {
@@ -1048,6 +1212,58 @@ impl<'a> Service<'a> {
         0
     }
 
+    /// Once a second while work is outstanding: the channel's fetch state (or why
+    /// it could not be read) and each context's completed/sealed point. When the
+    /// GPU has fetched everything (get == put) yet a context's release word has
+    /// not moved for STALL_MS, the engine is stuck inside the last fetched entry:
+    /// that entry is named and the channel is lost (x17 v613: Fernbank frames=0,
+    /// queue head 106, no channel_stalled line).
+    fn probe(&mut self, bar0: &mut Bar0, now: u64, caller_pd: u32, slot: usize) -> Option<u64> {
+        let mut behind = 0u64;
+        let mut line = alloc::string::String::new();
+        for k in 0..MAX_CONTEXTS {
+            let Some(c) = self.contexts[k] else { continue };
+            let sealed = self.queues.sealed(c.slot).unwrap_or(0);
+            let done = self.completed(k);
+            if done < sealed {
+                behind = behind.wrapping_add(sealed - done).wrapping_add((done & 0xffff) << 16 | k as u64);
+                let _ = core::fmt::Write::write_fmt(&mut line, format_args!(" ctx{}={}/{}", k, done, sealed));
+            }
+        }
+        if behind == 0 {
+            self.behind_mark = u64::MAX;
+            return None;
+        }
+        let state = self.channel.fifo_state(bar0);
+        let fetched_all = matches!(state, Ok((get, put, _)) if get == put);
+        if behind != self.behind_mark || !fetched_all {
+            self.behind_mark = behind;
+            self.behind_since = now;
+        }
+        let ms = now.wrapping_sub(self.behind_since);
+        match state {
+            Ok((get, put, _)) => {
+                let last = self.channel.entry_at(get.wrapping_sub(1));
+                log!(
+                    "{} phase=progress get={} put={} staged_put={} last_entry={:#018x} va={:#x} dwords={} behind_ms={}{} caller={} slot={}",
+                    LABEL, get, put, self.channel.put(), last,
+                    (last & 0xffff_fffc) | (((last >> 32) & 0xff) << 32), (last >> 42) & 0x1f_ffff,
+                    ms, line.as_str(), caller_pd, slot
+                );
+            }
+            Err(error) => log!(
+                "{} phase=progress fifo_state=Err({:?}) staged_put={} behind_ms={}{} caller={} slot={}",
+                LABEL, error, self.channel.put(), ms, line.as_str(), caller_pd, slot
+            ),
+        }
+        if fetched_all && ms > STALL_MS {
+            log!("{} phase=engine_stalled ms={}{} caller={} slot={}", LABEL, ms, line.as_str(), caller_pd, slot);
+            self.behind_mark = u64::MAX;
+            return Some(v3::LOST);
+        }
+        None
+    }
+
     fn kick(
         &mut self,
         session: &mut Session<'_, '_>,
@@ -1060,6 +1276,38 @@ impl<'a> Service<'a> {
             log!("{} phase=kick_events reason={:?}", LABEL, error);
             return v3::LOST;
         }
+        // A channel whose GPU fetch index stops with work published (x17 v611: head
+        // 106 for 60 s, 4.3 million kicks) is lost after STALL_MS rather than waited
+        // on for good; the line names the entry it is stuck behind.
+        let now = sex_pdx::get_ticks();
+        if now.wrapping_sub(self.probe_at) >= PROBE_MS {
+            if self.time_kicks != 0 {
+                log!(
+                    "{} phase=time window_ms={} bind_ms={} queue_ms={} room_ms={} kicks={}",
+                    LABEL, now.wrapping_sub(self.probe_at), self.time_bind_ms, self.time_queue_ms,
+                    self.time_room_ms, self.time_kicks
+                );
+                (self.time_bind_ms, self.time_queue_ms, self.time_room_ms, self.time_kicks) = (0, 0, 0, 0);
+            }
+            self.probe_at = now;
+            if let Some(lost) = self.probe(bar0, now, caller_pd, slot) {
+                return lost;
+            }
+        }
+        if let Ok((get, put, entry)) = self.channel.fifo_state(bar0) {
+            if get == put || get != self.stall_get {
+                self.stall_get = if get == put { u32::MAX } else { get };
+                self.stall_since = now;
+            } else if now.wrapping_sub(self.stall_since) > STALL_MS {
+                log!(
+                    "{} phase=channel_stalled get={} put={} entry={:#018x} va={:#x} dwords={} ms={} caller={} slot={}",
+                    LABEL, get, put, entry, (entry & 0xffff_fffc) | (((entry >> 32) & 0xff) << 32),
+                    (entry >> 42) & 0x1f_ffff, now.wrapping_sub(self.stall_since), caller_pd, slot
+                );
+                self.stall_since = now;
+                return v3::LOST;
+            }
+        }
         let mut sealed = [0u64; MAX_CONTEXTS];
         for k in 0..MAX_CONTEXTS {
             if let Some(c) = self.contexts[k] {
@@ -1068,6 +1316,7 @@ impl<'a> Service<'a> {
         }
         let mut gpu = ServiceGpu {
             caller_pd,
+            session,
             channel: &mut self.channel,
             bar0,
             clock,
@@ -1076,8 +1325,18 @@ impl<'a> Service<'a> {
             contexts: &self.contexts,
             sealed,
             published: [false; MAX_CONTEXTS],
+            room_ms: 0,
         };
-        let drained = self.queues.drain(slot, &ServiceRings { contexts: &self.contexts }, &mut gpu);
+        let started = sex_pdx::get_ticks();
+        let drained = self.queues.drain(slot, &ServiceRings { contexts: &self.contexts, page_base: self.page_base }, &mut gpu);
+        let spent = sex_pdx::get_ticks().wrapping_sub(started);
+        if self.contexts.iter().flatten().any(|c| c.slot == slot && c.is_bind) {
+            self.time_bind_ms += spent;
+        } else {
+            self.time_queue_ms += spent;
+        }
+        self.time_room_ms += gpu.room_ms;
+        self.time_kicks += 1;
         let mut any_published = false;
         for k in 0..MAX_CONTEXTS {
             if gpu.published[k] {
@@ -1091,11 +1350,11 @@ impl<'a> Service<'a> {
         for k in 0..MAX_CONTEXTS {
             let Some(c) = self.contexts[k] else { continue };
             if c.is_bind && c.slot != slot && c.owner_pd == caller_pd {
-                let _ = self.queues.drain(c.slot, &ServiceRings { contexts: &self.contexts }, &mut gpu);
+                let _ = self.queues.drain(c.slot, &ServiceRings { contexts: &self.contexts, page_base: self.page_base }, &mut gpu);
             }
         }
         self.kick_count = self.kick_count.wrapping_add(1);
-        if self.kick_count <= 4 || self.kick_count % 256 == 0 || matches!(drained, Drain::Lost(_)) {
+        if self.kick_count <= 4 || self.kick_count % 65_536 == 0 || matches!(drained, Drain::Lost(_)) {
             log!(
                 "{} phase=kick slot={} drained={:?} head={:?} sealed={:?} put={} published={} n={}",
                 LABEL,
@@ -1381,7 +1640,7 @@ impl<'a> Service<'a> {
     }
 
     /// A watched client's run ended (OP_APP_EXIT to this watcher).
-    fn owner_exit(
+    pub(super) fn owner_exit(
         &mut self,
         session: &mut Session<'_, '_>,
         bar0: &mut Bar0,
@@ -1402,9 +1661,72 @@ impl<'a> Service<'a> {
     }
 }
 
+/// Which lane takes a v3 call: the caller's own lane; an Open goes to the
+/// first lane with no client (None = all busy); anything else to lane 0.
+#[cfg(not(feature = "nvk-submit-service"))]
+fn lane_for(lanes: &[Option<alloc::boxed::Box<Service<'_>>>], m: &PdxMessage) -> Option<usize> {
+    let live = |i: usize| lanes[i].as_ref();
+    if let Some(i) = (0..lanes.len()).find(|&i| live(i).is_some_and(|s| s.client_idx(m.caller_pd).is_some())) {
+        return Some(i);
+    }
+    let call = v3::Call::decode(v3::Wire { opcode: m.type_id, args: [m.arg0, m.arg1, m.arg2] });
+    if matches!(call, Ok(v3::Call::Open)) {
+        return (0..lanes.len()).find(|&i| live(i).is_some_and(|s| s.active_client_count() == 0));
+    }
+    Some(0)
+}
+
+/// Serve v3 calls over several program lanes: each Vulkan program gets its
+/// own lane (channel + VAS), so programs are isolated from each other.
+#[cfg(not(feature = "nvk-submit-service"))]
+pub(super) fn serve_lanes(
+    lanes: &mut [Option<alloc::boxed::Box<Service<'_>>>],
+    session: &mut Session<'_, '_>,
+    bar0: &mut Bar0,
+    clock: &mut GuardClock,
+) -> ! {
+    use sex_pdx::app_lifecycle as life;
+    loop {
+        while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
+            if m.type_id == v3::OP {
+                let value = match lane_for(lanes, &m) {
+                    Some(i) => match lanes[i].as_mut() {
+                        Some(service) => service.handle(session, bar0, clock, m),
+                        None => v3::BUSY,
+                    },
+                    None => {
+                        log!("{} phase=lanes_full caller={}", LABEL, m.caller_pd);
+                        v3::BUSY
+                    }
+                };
+                let _ = sex_pdx::pdx_reply(m.caller_pd, value);
+            } else if m.type_id == life::OP_APP_EXIT
+                && m.caller_pd == 0
+                && m.arg2 == life::EXIT_WATCHED
+                && m.arg0 != 0
+                && m.arg0 <= u64::from(u32::MAX)
+                && m.arg1 != 0
+                && m.arg1 <= u64::from(u32::MAX)
+            {
+                let target = m.arg0 as u32;
+                let i = (0..lanes.len())
+                    .find(|&i| lanes[i].as_ref().is_some_and(|s| s.client_idx(target).is_some()))
+                    .unwrap_or(0);
+                if let Some(service) = lanes[i].as_mut() {
+                    service.owner_exit(session, bar0, clock, target, m.arg1 as u32);
+                }
+            } else {
+                super::reply_or_reject(m);
+            }
+        }
+        sex_pdx::sys_wait_self();
+    }
+}
+
 /// Serve v3 calls (and, on the fixture path, the old submit queue's).
+#[inline(never)]
 pub(super) fn serve(
-    mut service: Service<'_>,
+    service: &mut Service<'_>,
     #[cfg(feature = "nvk-submit-service")] queue: &super::nvk_submit::Queue,
     session: &mut Session<'_, '_>,
     bar0: &mut Bar0,
@@ -1412,12 +1734,20 @@ pub(super) fn serve(
 ) -> ! {
     use sex_pdx::app_lifecycle as life;
     loop {
+        if !super::reset::check_bar0_health(bar0) {
+            let _ = super::reset::handle_device_fault(super::reset::FaultKind::Bar0Lost, bar0);
+            super::park();
+        }
         #[cfg(feature = "nvk-submit-service")]
         queue.retry_ack();
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
             #[cfg(feature = "nvk-submit-service")]
             if m.type_id == sex_pdx::nvidia_gpu::submit::OP {
                 queue.answer(m);
+                continue;
+            }
+            if m.type_id == sex_pdx::power::OP_DEVICE_SLEEP && m.caller_pd == 0 {
+                service.set_irq_masked(bar0, m.arg0 == 1);
                 continue;
             }
             if m.type_id == v3::OP {

@@ -1,0 +1,30 @@
+# P8 (Category B, required): Self-hosting baseline gate.
+# Full #1557 proof still requires x17 building master natively, grafting the
+# result as a hotswap, and rebooting into it.
+name = "p8-self-hosting"
+about = "Self-hosting baseline: files and shell services live, free memory reported, zero crashes"
+proof = "P3"
+
+[[step]]
+send = "service-state files"
+wait = 6
+expect = ['files: Live, generation \d+']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "service-state shell"
+wait = 6
+expect = ['shell: Live, generation \d+']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "score mem"
+wait = 6
+expect = ['score mem free_mib=\d+ kernel_heap_kib=\d+ programs_mib=\d+']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "crashes"
+wait = 6
+expect = ['Nothing has crashed\.']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'spindle', 'sexfiles']

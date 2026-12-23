@@ -80,6 +80,29 @@ EXIT
 }
 
 
+/// Ozaki-II residue slice: a real (not unrolled) loop over k with its convergence
+/// barrier, an integer multiply-add per trip. Runs on Satin's simulated GPU too.
+#[test]
+fn residue_gemm_compiles_with_one_loop() {
+    let k = compile(&sex_bobbin::samples::residue_gemm()).unwrap();
+    let count = |f: fn(&sm86::Op) -> bool| k.code.iter().filter(|i| f(&i.op)).count();
+    assert_eq!(count(|o| matches!(o, sm86::Op::Bssy { .. })), 1);
+    assert_eq!(count(|o| matches!(o, sm86::Op::Bsync { .. })), 1);
+    sex_bobbin::sched::verify(&k.code).unwrap();
+    save("residue_gemm", &k);
+}
+
+/// The Ozaki slice on the int8 tensor cores: scheduled safely (IMMA waits 24 cycles,
+/// stretched over the instructions between), and saved for the nvdisasm oracle.
+#[test]
+fn residue_gemm_imma_schedules_and_goes_to_the_oracle() {
+    let k = sex_bobbin::imma::residue_gemm_imma(4).unwrap();
+    sex_bobbin::sched::verify(&k.code).unwrap();
+    assert_eq!(k.code.iter().filter(|i| matches!(i.op, sm86::Op::Imma16832 { .. })).count(), 4);
+    assert!(sex_bobbin::imma::residue_gemm_imma(0).is_none());
+    save("residue_gemm_imma", &k);
+}
+
 #[test]
 fn int_mix_listing() {
     let k = compile(&int_mix()).unwrap();
@@ -285,4 +308,220 @@ fn imad_wide_from_the_constant_bank_matches_ptxas() {
     let ptxas: u128 = 0x000fcc00078e0022 << 64 | 0x0000580003027625;
     let mask = (1u128 << 105) - 1;
     assert_eq!(sm86::encode(&i) & mask, ptxas & mask, "{:#034x}", sm86::encode(&i));
+}
+
+/// Stage V4, the shader language: every kernel compiles to a safe schedule, uses the
+/// instruction its feature needs, and goes to the nvdisasm oracle.
+#[test]
+fn shader_language_kernels_compile() {
+    use sex_bobbin::samples as s;
+    let has = |k: &sex_bobbin::Kernel, f: &dyn Fn(&sm86::Op) -> bool| k.code.iter().any(|i| f(&i.op));
+    let all = [
+        ("lang_logic_select", s::logic_select()),
+        ("lang_int_math", s::int_math()),
+        ("lang_float_math", s::float_math()),
+        ("lang_control_flow", s::control_flow()),
+        ("lang_vectors", s::vectors()),
+        ("lang_atomics", s::atomics()),
+        ("lang_narrow_ints", s::narrow_ints()),
+        ("lang_subgroups", s::subgroups()),
+        ("lang_local_arrays", s::local_arrays()),
+        ("lang_switches", s::switches()),
+        ("lang_int64", s::int64_math()),
+        ("lang_descriptor_sets", s::descriptor_sets()),
+        ("lang_buffer_addresses", s::buffer_addresses()),
+    ];
+    for (name, spv) in &all {
+        let k = compile(spv).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        save(name, &k);
+        match *name {
+            "lang_logic_select" => {
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Sel { .. })), "OpSelect is SEL");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Plop3 { .. })), "logical ops are PLOP3");
+            }
+            "lang_int_math" => {
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Imnmx { .. })), "min/max is IMNMX");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::F2iS32 { .. })), "FToS is F2I.S32");
+            }
+            "lang_float_math" => assert!(has(&k, &|o| matches!(o, sm86::Op::Frnd { .. })), "floor/ceil is FRND"),
+            "lang_control_flow" => assert!(k.code.iter().filter(|i| matches!(i.op, sm86::Op::Bssy { .. })).count() >= 1),
+            "lang_atomics" => {
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Atoms { .. })), "shared atomics are ATOMS");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Red { .. })), "unread global atomics are RED");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::AtomgCas { .. })), "compare-exchange is ATOMG.CAS");
+            }
+            "lang_subgroups" => {
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Vote { .. })), "VOTE");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Shfl { mode: 1, .. })), "SHFL.UP");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Popc { .. })), "POPC");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Flo { sh: true, .. })), "FLO.SH");
+            }
+            "lang_local_arrays" => {
+                assert_eq!(k.local_bytes, 4 * (8 + 12 + 5), "t, h and lut in local memory");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Ldl { addr, .. } if *addr != sm86::RZ)), "dynamic LDL");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Stl { addr, .. } if *addr != sm86::RZ)), "dynamic STL");
+            }
+            "lang_buffer_addresses" => {
+                assert_eq!(k.push_bytes, 16, "two addresses");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Ldg { mem: sm86::Mem::B64, .. })), "a pointer loaded from memory");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Ldg { off: 4, .. })), "q.v[1] as a displacement");
+            }
+            "lang_descriptor_sets" => {
+                assert_eq!(k.sets, vec![(0, 0, 0), (1, 0, 1), (1, 2, 2), (2, 1, 3)]);
+                assert_eq!(k.bindings, vec![0, 1, 2, 3]);
+                assert_eq!(k.slot(2, 1), Some(3));
+            }
+            "lang_int64" => {
+                assert!(has(&k, &|o| matches!(o, sm86::Op::ImadX { .. })), "IMAD.X carries");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::IsetpEx { .. })), "ISETP.EX compares");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Shf64 { .. })), "64-bit funnel shifts");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Ldg { mem: sm86::Mem::B64, .. })), "LDG.E.64");
+            }
+            "lang_narrow_ints" => {
+                for m in [sm86::Mem::U8, sm86::Mem::S8, sm86::Mem::U16] {
+                    assert!(has(&k, &|o| matches!(o, sm86::Op::Ldg { mem, .. } if *mem == m)), "LDG {m:?}");
+                }
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Stg { mem: sm86::Mem::U8, .. })), "STG.U8");
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Every stage-V4 encoding in each of its forms, including those the sample kernels do
+/// not reach (ATOMS.CAS, LDL/STL, every float compare), word for word through nvdisasm.
+#[test]
+fn shader_language_encodings_reach_the_oracle() {
+    use sm86::{AtomOp, Cmp, Instr, Op, Round, Src};
+    let mut ops = vec![
+        Op::Sel { d: 1, a: 2, b: Src::Reg(3), p: 1, not: false },
+        Op::Sel { d: 1, a: 2, b: Src::Imm(7), p: 2, not: true },
+        Op::Plop3 { p: 0, a: (1, false), b: (2, true), c: (sm86::PT, false), lut: 0x80 },
+        Op::Plop3 { p: 3, a: (1, true), b: (sm86::PT, false), c: (sm86::PT, false), lut: 0xf0 },
+        Op::Imnmx { d: 4, a: 5, b: Src::Reg(6), signed: true, max: false },
+        Op::Imnmx { d: 4, a: 5, b: Src::Imm(9), signed: false, max: true },
+        Op::F2iS32 { d: 7, s: 8 },
+        Op::Frnd { d: 7, s: 8, mode: Round::Floor },
+        Op::Frnd { d: 7, s: 8, mode: Round::Ceil },
+        Op::Frnd { d: 7, s: 8, mode: Round::Trunc },
+        Op::Atomg { d: 2, addr: 4, off: 8, data: 6, op: AtomOp::Add, signed: false },
+        Op::Atomg { d: 2, addr: 4, off: 0, data: 6, op: AtomOp::Min, signed: true },
+        Op::Atomg { d: 2, addr: 4, off: 0, data: 6, op: AtomOp::Exch, signed: false },
+        Op::AtomgCas { d: 2, addr: 4, off: 0x10, cmp: 6, new: 7 },
+        Op::Red { addr: 4, data: 6, off: 4, op: AtomOp::Max, signed: true },
+        Op::Atoms { d: 2, addr: 3, off: 0x20, data: 6, op: AtomOp::Max, signed: false },
+        Op::AtomsCas { d: 2, addr: 3, off: 0, cmp: 6, new: 7 },
+        Op::Ldl { d: 9, addr: 255, off: 0x40 },
+        Op::Stl { addr: 255, data: 9, off: 0x44 },
+        Op::Shfl { d: 4, a: 5, lane: Src::Reg(10), mode: 0, clamp: 0x1f },
+        Op::Shfl { d: 4, a: 5, lane: Src::Imm(5), mode: 0, clamp: 0x1f },
+        Op::Shfl { d: 4, a: 5, lane: Src::Imm(1), mode: 1, clamp: 0 },
+        Op::Shfl { d: 4, a: 5, lane: Src::Imm(2), mode: 2, clamp: 0x1f },
+        Op::Shfl { d: 4, a: 5, lane: Src::Reg(10), mode: 3, clamp: 0x1f },
+        Op::Vote { d: 255, p: 1, src: (0, false), mode: 1 },
+        Op::Vote { d: 255, p: 0, src: (2, true), mode: 0 },
+        Op::Vote { d: 7, p: sm86::PT, src: (0, true), mode: 1 },
+        Op::Popc { d: 4, s: 0 },
+        Op::Brev { d: 5, s: 0 },
+        Op::Flo { d: 6, s: 0, sh: false },
+        Op::Flo { d: 7, s: 5, sh: true },
+    ];
+    for cmp in [Cmp::Num, Cmp::Nan, Cmp::Ltu, Cmp::Equ, Cmp::Leu, Cmp::Gtu, Cmp::Neu, Cmp::Geu] {
+        ops.push(Op::Fsetp { p: 1, a: 2, b: Src::Reg(3), cmp });
+    }
+    ops.push(Op::Exit);
+    let code: Vec<Instr> = ops.into_iter().map(|op| Instr { ctl: sm86::Ctl { stall: 2, yield_: false, wr: 7, rd: 7, wait: 0, reuse: 0 }, ..Instr::new(op) }).collect();
+    if let Ok(dir) = std::env::var("BOBBIN_OUT") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(format!("{dir}/lang_encodings.bin"), sm86::assemble(&code)).unwrap();
+        std::fs::write(format!("{dir}/lang_encodings.sass"), sm86::listing(&code)).unwrap();
+    }
+}
+
+/// Half floats: 16-bit loads/stores, HADD2/HMUL2/HFMA2 on low halves, conversions both
+/// ways; scheduled safely and saved for the nvdisasm oracle.
+#[test]
+fn half_math_compiles_and_goes_to_the_oracle() {
+    let k = compile(&sex_bobbin::samples::half_math()).unwrap();
+    let count = |f: fn(&sm86::Op) -> bool| k.code.iter().filter(|i| f(&i.op)).count();
+    assert_eq!(count(|o| matches!(o, sm86::Op::Ldg { mem: sm86::Mem::U16, .. })), 2);
+    assert_eq!(count(|o| matches!(o, sm86::Op::Stg { mem: sm86::Mem::U16, .. })), 1);
+    assert_eq!(count(|o| matches!(o, sm86::Op::Hop2 { .. })), 4);
+    sex_bobbin::sched::verify(&k.code).unwrap();
+    save("half_math", &k);
+}
+
+/// Register spills: in 16 registers the float kernel keeps values in local memory, its
+/// QMD size covers every slot, and the code goes to the nvdisasm oracle.
+#[test]
+fn spills_go_to_local_memory() {
+    let opts = sex_bobbin::Options { max_regs: 16 };
+    let k = sex_bobbin::compile_with(&sex_bobbin::samples::float_math(), &opts).unwrap();
+    save("lang_float_math_spilled", &k);
+    assert_eq!(k.regs, 16);
+    let (mut ldl, mut stl, mut top) = (0, 0, 0);
+    for i in &k.code {
+        match i.op {
+            sm86::Op::Ldl { addr, off, .. } => { ldl += 1; assert_eq!(addr, sm86::RZ); top = top.max(off + 4); }
+            sm86::Op::Stl { addr, off, .. } => { stl += 1; assert_eq!(addr, sm86::RZ); top = top.max(off + 4); }
+            _ => {}
+        }
+    }
+    assert!(ldl > 0 && stl > 0, "spill code");
+    assert_eq!(k.local_bytes, top as u32, "local memory covers every slot");
+    // The default limit never spills these kernels.
+    assert_eq!(compile(&sex_bobbin::samples::float_math()).unwrap().local_bytes, 0);
+}
+
+/// 64-bit integer pieces: each must give ptxas 13.5's own bits (from `add.s64`,
+/// `sub.s64`, `neg.s64`, `setp.*.{u64,s64}`, `shl.b64`, `shr.{u64,s64}`), control bits
+/// aside, and nvdisasm's text through the oracle.
+#[test]
+fn int64_encodings_match_ptxas() {
+    use sm86::{Cmp, Instr, Op, Src};
+    let cases: Vec<(Op, u64)> = vec![
+        // IADD3 R8, P3, R4, R16, RZ
+        (Op::Iadd3Co { d: 8, co: 3, a: 4, b: Src::Reg(16), neg_b: false }, 0x0000001004087210),
+        // IADD3 R6, P4, R4, -R16, RZ
+        (Op::Iadd3Co { d: 6, co: 4, a: 4, b: Src::Reg(16), neg_b: true }, 0x8000001004067210),
+        // IADD3 R32, P1, RZ, -R4, RZ
+        (Op::Iadd3Co { d: 32, co: 1, a: 255, b: Src::Reg(4), neg_b: true }, 0x80000004ff207210),
+        // IMAD.X R9, R5, 0x1, R17, P3
+        (Op::ImadX { d: 9, a: 5, b: Src::Imm(1), c: 17, not_c: false, ci: 3 }, 0x0000000105097824),
+        // IMAD.X R7, R5, 0x1, ~R17, P4
+        (Op::ImadX { d: 7, a: 5, b: Src::Imm(1), c: 17, not_c: true, ci: 4 }, 0x0000000105077824),
+        // IMAD.X R33, RZ, RZ, ~R5, P1
+        (Op::ImadX { d: 33, a: 255, b: Src::Reg(255), c: 5, not_c: true, ci: 1 }, 0x000000ffff217224),
+        // ISETP.LT.U32.AND.EX P0, PT, R5, R17, PT, P0
+        (Op::IsetpEx { p: 0, a: 5, b: Src::Reg(17), cmp: Cmp::Lt, signed: false, ci: 0 }, 0x000000110500720c),
+        // ISETP.GT.AND.EX P1, PT, R5, R17, PT, P1
+        (Op::IsetpEx { p: 1, a: 5, b: Src::Reg(17), cmp: Cmp::Gt, signed: true, ci: 1 }, 0x000000110500720c),
+        // SHF.L.U64.HI R19, R4, c[0x0][0x170], R5
+        (Op::Shf64 { d: 19, lo: 4, s: Src::Cbuf { idx: 0, off: 0x170 }, hi: 5, mode: 0 }, 0x00005c0004137a19),
+        // SHF.R.U64 R20, R4, c[0x0][0x170], R5
+        (Op::Shf64 { d: 20, lo: 4, s: Src::Cbuf { idx: 0, off: 0x170 }, hi: 5, mode: 1 }, 0x00005c0004147a19),
+        // SHF.R.S64 R28, R4, 0x7, R5
+        (Op::Shf64 { d: 28, lo: 4, s: Src::Imm(7), hi: 5, mode: 2 }, 0x00000007041c7819),
+        // SHF.L.U64.HI R25, R4, 0xd, R5
+        (Op::Shf64 { d: 25, lo: 4, s: Src::Imm(13), hi: 5, mode: 0 }, 0x0000000d04197819),
+    ];
+    // The high words, control bits (41..63 of the high word) masked off.
+    let hi: [u64; 12] = [
+        0x0007f7e0ff, 0x0007f9e0ff, 0x0007f3e0ff, 0x00018e0611, 0x00020e0e11, 0x00008e0e05,
+        0x0003f01100, 0x0003f24310, 0x0000010205, 0x0000001205, 0x0000001005, 0x0000010205,
+    ];
+    let mut code = Vec::new();
+    for ((op, lo), h) in cases.into_iter().zip(hi) {
+        let i = Instr { ctl: sm86::Ctl { stall: 2, yield_: false, wr: 7, rd: 7, wait: 0, reuse: 0 }, ..Instr::new(op) };
+        let w = sm86::encode(&i);
+        assert_eq!(w as u64, lo, "{}: low word", sm86::text(&i, 0));
+        assert_eq!((w >> 64) as u64 & ((1u64 << 41) - 1), h, "{}: high word", sm86::text(&i, 0));
+        code.push(i);
+    }
+    code.push(Instr { ctl: sm86::Ctl { stall: 2, yield_: false, wr: 7, rd: 7, wait: 0, reuse: 0 }, ..Instr::new(Op::Exit) });
+    if let Ok(dir) = std::env::var("BOBBIN_OUT") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(format!("{dir}/int64_encodings.bin"), sm86::assemble(&code)).unwrap();
+        std::fs::write(format!("{dir}/int64_encodings.sass"), sm86::listing(&code)).unwrap();
+    }
 }

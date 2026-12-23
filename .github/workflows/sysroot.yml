@@ -80,7 +80,8 @@ jobs:
     - name: cc-rs links C and C++ into a Rust program (sdk/cc/smoke, no per-crate setup)
       run: |
         export __CARGO_TESTS_ONLY_SRC_ROOT="$(python3 scripts/sex_std_source.py)"
-        SEXOS_CC_SMOKE_CXX=1 RUSTFLAGS="-C relocation-model=pic -C link-arg=-pie" cargo build --locked \
+        # No lock file: the smoke follows sex-std/sex-libc as they change, and any cc 1.x.
+        SEXOS_CC_SMOKE_CXX=1 RUSTFLAGS="-C relocation-model=pic -C link-arg=-pie" cargo build \
           -Z build-std=std,panic_abort -Z build-std-features=compiler-builtins-mem \
           --manifest-path sdk/cc/smoke/Cargo.toml --target x86_64-sex-std.json --release
         python3 scripts/key_bytes.py sdk/cc/smoke/target/x86_64-sex-std/release/sexos-cc-smoke

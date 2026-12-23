@@ -1,0 +1,81 @@
+# PR 1581: Megawave 6 Lane P9 — Developer Desk (#1557).
+# Grounded in origin/master's tether_command.rs + hw_command.rs: Spindle streams only its
+# own scrollback (`sb`) over the tether, so program output (`[std.out]`) and readiness
+# lines (`[quil.code.ready]`) are read back from the kernel log ring via `hw <needle>`.
+name = "pr-1581"
+about = "Developer Desk (P9): git (push/diff/branch), ssh strict known_hosts, and Quil IDE launch cleanly on x17"
+proof = "P3"
+
+[[step]]
+send = "run git --version"
+wait = 15
+expect = ['Asked for the program\.']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'Could not reach the shell']
+
+[[step]]
+sleep = 4
+
+[[step]]
+send = "hw std.out"
+wait = 8
+expect = ['gitoxide gix 0\.91']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[std\.abort\]']
+
+[[step]]
+send = "run git --help"
+wait = 8
+expect = ['Asked for the program\.']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'Could not reach the shell']
+
+[[step]]
+sleep = 4
+
+[[step]]
+send = "hw std.out"
+wait = 8
+expect = ['push \[OPTS\]|diff \[--staged\]']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[std\.abort\]']
+
+[[step]]
+send = "run ssh --strict-host-key"
+wait = 8
+expect = ['Asked for the program\.']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'Could not reach the shell']
+
+[[step]]
+sleep = 4
+
+[[step]]
+send = "hw std.out"
+wait = 8
+expect = ['StrictHostKeyChecking=yes']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[std\.abort\]']
+
+[[step]]
+send = "run quil"
+wait = 8
+expect = ['Asked for the program\.']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'Could not reach the shell']
+
+[[step]]
+sleep = 6
+
+[[step]]
+send = "hw quil.code.ready"
+wait = 8
+expect = ['\[quil\.code\.ready\]']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'quil\.code\.fatal']
+
+[[step]]
+shot = "pr-1581-dev-desk-quil.png"
+
+[[step]]
+send = "service-state shell"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "crashes"
+wait = 6
+# Only this start's records: older starts' entries stay in the ring.
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'this start, \d+ s in']

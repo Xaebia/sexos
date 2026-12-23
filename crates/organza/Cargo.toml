@@ -1,0 +1,9 @@
+[package]
+name = "organza"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Organza: SexOS's GPU desktop compositor. Builds RTX 2D engine (class 902D) command streams for desktop layers, with a pixel-exact CPU reference. no_std, host-testable."
+
+[lib]
+path = "src/lib.rs"

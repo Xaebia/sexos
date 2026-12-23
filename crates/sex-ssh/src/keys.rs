@@ -18,7 +18,9 @@ pub fn verify_host(algorithm: &str, blob: &[u8], sig: &[u8], h: &[u8]) -> Result
     match algorithm {
         "ssh-ed25519" => {
             if key_type != b"ssh-ed25519" { return Err(bad); }
-            let pk = ed25519_compact::PublicKey::from_slice(k.string()?).map_err(|_| bad)?;
+            let pk_bytes = k.string()?;
+            if !k.rest().is_empty() || !s.rest().is_empty() { return Err(bad); }
+            let pk = ed25519_compact::PublicKey::from_slice(pk_bytes).map_err(|_| bad)?;
             let sig = ed25519_compact::Signature::from_slice(sig).map_err(|_| bad)?;
             pk.verify(h, &sig).map_err(|_| bad)
         }
@@ -66,14 +68,33 @@ pub fn unbase64(s: &str) -> Option<Vec<u8>> {
         &STANDARD,
         GeneralPurposeConfig::new()
             .with_decode_padding_mode(DecodePaddingMode::Indifferent)
-            .with_decode_allow_trailing_bits(true),
+            .with_decode_allow_trailing_bits(false),
     );
-    let cleaned: Vec<u8> = s
-        .bytes()
-        .filter(|c| !c.is_ascii_whitespace())
-        .take_while(|&c| c != b'=')
-        .collect();
-    ENGINE.decode(&cleaned).ok()
+    let compact: Vec<u8> = s.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
+    if compact.is_empty() {
+        return Some(Vec::new());
+    }
+    let eq_pos = compact.iter().position(|&c| c == b'=');
+    let body = match eq_pos {
+        Some(pos) => {
+            let pad = &compact[pos..];
+            // Reject any non-'=' garbage after padding, >2 '=', or unaligned padded length.
+            if pad.len() > 2 || !pad.iter().all(|&c| c == b'=') || compact.len() % 4 != 0 {
+                return None;
+            }
+            &compact[..pos]
+        }
+        None => {
+            if compact.len() % 4 == 1 {
+                return None;
+            }
+            &compact[..]
+        }
+    };
+    if body.len() % 4 == 1 {
+        return None;
+    }
+    ENGINE.decode(body).ok()
 }
 
 /// An Ed25519 key (a user's, or a server's host key).
@@ -118,6 +139,17 @@ impl Ed25519 {
         out
     }
     pub fn public_blob(&self) -> Vec<u8> { let mut w = Writer::new(); w.string(b"ssh-ed25519").string(&self.key.pk[..]); w.finish() }
+    /// Encodes this key into an `SSH_AGENTC_ADD_IDENTITY` / `ADD_ID_CONSTRAINED` message
+    /// so callers can delegate signing to [`crate::ssh_agent::SshAgent`].
+    pub fn to_agent_add_msg(&self, constraints: alloc::vec::Vec<crate::ssh_agent::KeyConstraint>) -> crate::ssh_agent::AgentMsg {
+        crate::ssh_agent::AgentMsg::AddIdentity {
+            key_type: String::from("ssh-ed25519"),
+            public_key: self.key.pk[..].to_vec(),
+            secret_key: self.key.sk[..].to_vec(),
+            comment: self.comment.clone(),
+            constraints,
+        }
+    }
     /// The line for a server's authorized_keys.
     pub fn authorized_line(&self) -> String { let mut s = String::from("ssh-ed25519 "); s.push_str(&base64(&self.public_blob())); s }
     pub fn sign(&self, data: &[u8]) -> Vec<u8> {

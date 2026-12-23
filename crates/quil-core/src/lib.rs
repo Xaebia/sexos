@@ -17,6 +17,7 @@ pub mod editor;
 pub mod fuzzy;
 pub mod git;
 pub mod highlight;
+pub mod index;
 pub mod keymap;
 pub mod lsp;
 pub mod project;

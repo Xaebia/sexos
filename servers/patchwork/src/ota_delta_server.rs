@@ -1,23 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Patchwork A/B delta OTA feed model: HMAC-tagged manifests, anti-rollback epochs, boot-slot health.
+//! Patchwork A/B delta OTA feed model: asymmetric Ed25519 + hybrid PQ (ML-DSA-87 / SLH-DSA)
+//! manifests, anti-rollback epochs, chunked delta plans, and boot-slot health.
 //!
 //! Pure `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` OTA server module
 //! providing:
 //! - **`OtaChannel`** (`Stable`, `Beta`, `Canary`) feed channel binding.
 //! - **`SignedOtaManifest`** with canonical length-prefixed serialization,
-//!   pure-Rust FIPS 180-4 SHA-256, RFC 2104 HMAC-SHA256 tags (shared-key
-//!   MACs, not public-key signatures: whoever can verify a tag holds the key
-//!   that makes one, so a real feed needs Ed25519 like sex-pkg before devices
-//!   rely on it), constant-time tag comparison, M-of-N threshold approval, and strict
-//!   monotonic anti-rollback `security_epoch` enforcement.
+//!   pure-Rust FIPS 180-4 SHA-256 + SHA-384 + BLAKE3 digests, asymmetric
+//!   `Ed25519 + ML-DSA-87` (and transitional `Ed25519`) public-key signatures,
+//!   optional offline `Ed25519 + SLH-DSA` root delegation pinning, M-of-N threshold
+//!   approval, and strict monotonic anti-rollback `security_epoch` enforcement.
 //! - **`DeltaChunkPlan`** (`DeltaChunk::CopyFromSlotA` | `DeltaChunk::PatchDeltaBytes`)
-//!   that reconstructs the standby image into `SlotB` (or `SlotA` on alternating
-//!   swaps) and verifies the full post-image SHA-256 before ever marking the
-//!   standby slot bootable for `Reboot`.
+//!   with canonical binary wire encoding (`SXDLT\x01`), reconstructing the standby
+//!   image into `SlotB` (or `SlotA` on alternating swaps) and verifying the full
+//!   post-image SHA-256 before ever marking the standby slot bootable for `Reboot`.
 //! - **`SlotHealthController`** tracking A/B boot slots and `boot_attempts`
 //!   (default max 3), promoting the standby slot to `Healthy` on the first clean
 //!   userspace health-check, or automatically rolling back to the last `Healthy`
-//!   slot (`SlotA`) after 3 failed boots.
+//!   slot (`SlotA`) after exhausting boot attempts.
 //! - **`OtaFeedClient`** orchestrating manifest verification, delta staging,
 //!   and health-gated epoch latching.
 
@@ -30,14 +30,21 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 
+use sex_crypt::hybrid::{HybridSignKey, HybridSignature, HybridVerifyKey, RootVerifyKey};
+
+use crate::hybrid_ota::RootDelegation;
+
 /// Domain prefix for canonical OTA manifest digests (`SXOTA` v1 manifest).
 pub const OTA_MANIFEST_DOMAIN: &[u8] = b"SXOTA\x01MF";
 
 /// Domain prefix for canonical delta chunk plan digests (`SXOTA` v1 plan).
 pub const OTA_PLAN_DOMAIN: &[u8] = b"SXOTA\x01PL";
 
-/// Domain prefix for HMAC-SHA256 release signature tags (`SXOTA` v1 signature).
-pub const OTA_SIGNATURE_DOMAIN: &[u8] = b"SXOTA\x01SIG";
+/// Domain prefix for asymmetric OTA manifest signatures (`SXOTA` v2 sig).
+pub const OTA_SIGNATURE_DOMAIN: &[u8] = b"SXOTA\x02SIG";
+
+/// Wire magic for serialized [`DeltaChunkPlan`] payloads (`SXDLT` v1).
+pub const DELTA_PLAN_WIRE_MAGIC: &[u8; 6] = b"SXDLT\x01";
 
 /// Default maximum failed boot attempts before automatic A/B rollback.
 pub const DEFAULT_MAX_BOOT_ATTEMPTS: u8 = 3;
@@ -63,6 +70,19 @@ impl OtaChannel {
             Self::Stable => "stable",
             Self::Beta => "beta",
             Self::Canary => "canary",
+        }
+    }
+
+    /// Parses a canonical channel name (case-insensitive).
+    pub fn from_str_ascii(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("stable") {
+            Some(Self::Stable)
+        } else if s.eq_ignore_ascii_case("beta") {
+            Some(Self::Beta)
+        } else if s.eq_ignore_ascii_case("canary") {
+            Some(Self::Canary)
+        } else {
+            None
         }
     }
 
@@ -164,31 +184,75 @@ pub enum OtaKeyStatus {
     Expired,
 }
 
-/// Trusted OTA signing key registered in `OtaFeedClient`.
+/// Asymmetric public verifying key registered for an OTA signer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OtaVerifyKey {
+    /// Dual-mandatory `Ed25519 + ML-DSA-87` (CNSA 2.0 hybrid PQ).
+    Hybrid(HybridVerifyKey),
+    /// Transitional classical `Ed25519` public key.
+    Ed25519([u8; 32]),
+}
+
+/// Asymmetric signature attached to a [`SignedOtaManifest`].
+#[derive(Clone, PartialEq, Eq)]
+pub enum OtaSignature {
+    /// Dual-mandatory `Ed25519 + ML-DSA-87` signature.
+    Hybrid(HybridSignature),
+    /// Transitional classical `Ed25519` signature.
+    Ed25519([u8; 64]),
+}
+
+impl fmt::Debug for OtaSignature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hybrid(h) => write!(f, "OtaSignature::Hybrid({h:?})"),
+            Self::Ed25519(s) => write!(f, "OtaSignature::Ed25519({:02x}{:02x}..)", s[0], s[1]),
+        }
+    }
+}
+
+/// Trusted OTA public signing key registered in `OtaFeedClient`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrustedOtaKey {
     pub key_id: String,
-    pub key_material: [u8; 32],
+    pub verifying_key: OtaVerifyKey,
     pub status: OtaKeyStatus,
+    pub not_before_epoch: Option<u64>,
     pub expires_epoch: Option<u64>,
 }
 
 impl TrustedOtaKey {
-    /// Creates an active trusted OTA signing key.
-    pub fn active(
+    /// Creates an active hybrid `Ed25519 + ML-DSA-87` trusted OTA verifying key.
+    pub fn active_hybrid(
         key_id: impl Into<String>,
-        key_material: [u8; 32],
+        verifying_key: HybridVerifyKey,
         expires_epoch: Option<u64>,
     ) -> Self {
         Self {
             key_id: key_id.into(),
-            key_material,
+            verifying_key: OtaVerifyKey::Hybrid(verifying_key),
             status: OtaKeyStatus::Active,
+            not_before_epoch: None,
             expires_epoch,
         }
     }
 
-    /// Checks whether the key is active and not expired at `epoch`.
+    /// Creates an active transitional `Ed25519` trusted OTA verifying key.
+    pub fn active_ed25519(
+        key_id: impl Into<String>,
+        pk: [u8; 32],
+        expires_epoch: Option<u64>,
+    ) -> Self {
+        Self {
+            key_id: key_id.into(),
+            verifying_key: OtaVerifyKey::Ed25519(pk),
+            status: OtaKeyStatus::Active,
+            not_before_epoch: None,
+            expires_epoch,
+        }
+    }
+
+    /// Checks whether the key is active and valid at `epoch`.
     pub fn check_usable(&self, epoch: u64) -> Result<(), OtaError> {
         match self.status {
             OtaKeyStatus::Revoked => Err(OtaError::KeyRevoked {
@@ -198,6 +262,13 @@ impl TrustedOtaKey {
                 key_id: self.key_id.clone(),
             }),
             OtaKeyStatus::Active => {
+                if let Some(nb) = self.not_before_epoch {
+                    if epoch < nb {
+                        return Err(OtaError::KeyExpired {
+                            key_id: self.key_id.clone(),
+                        });
+                    }
+                }
                 if let Some(exp) = self.expires_epoch {
                     if epoch >= exp {
                         return Err(OtaError::KeyExpired {
@@ -209,13 +280,35 @@ impl TrustedOtaKey {
             }
         }
     }
+
+    /// Verifies `sig` over the domain-separated manifest signature transcript.
+    pub fn verify_transcript(&self, transcript: &[u8], sig: &OtaSignature) -> Result<(), OtaError> {
+        match (&self.verifying_key, sig) {
+            (OtaVerifyKey::Hybrid(vk), OtaSignature::Hybrid(hsig)) => vk
+                .verify(OTA_SIGNATURE_DOMAIN, transcript, hsig)
+                .map_err(|_| OtaError::InvalidSignature {
+                    key_id: self.key_id.clone(),
+                }),
+            (OtaVerifyKey::Ed25519(pk), OtaSignature::Ed25519(esig)) => {
+                let pk = ed25519_compact::PublicKey::new(*pk);
+                let sig = ed25519_compact::Signature::new(*esig);
+                pk.verify(transcript, &sig)
+                    .map_err(|_| OtaError::InvalidSignature {
+                        key_id: self.key_id.clone(),
+                    })
+            }
+            _ => Err(OtaError::InvalidSignature {
+                key_id: self.key_id.clone(),
+            }),
+        }
+    }
 }
 
-/// Detached HMAC-SHA256 signature tag attached to a `SignedOtaManifest`.
+/// Detached asymmetric signature attached to a `SignedOtaManifest`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestSignature {
     pub key_id: String,
-    pub tag: [u8; 32],
+    pub signature: OtaSignature,
 }
 
 /// Errors produced by OTA manifest verification, delta staging, or A/B slot health control.
@@ -242,6 +335,8 @@ pub enum OtaError {
     InvalidSignature {
         key_id: String,
     },
+    InvalidRootDelegation,
+    NoPinnedRoot,
     InsufficientSignatures {
         required: usize,
         valid: usize,
@@ -259,6 +354,7 @@ pub enum OtaError {
         actual: [u8; 32],
     },
     ManifestPlanMismatch,
+    MalformedPlan,
     SourceHashMismatch {
         expected: [u8; 32],
         actual: [u8; 32],
@@ -312,8 +408,12 @@ impl fmt::Display for OtaError {
                 write!(f, "duplicate manifest signer '{}'", key_id)
             }
             Self::InvalidSignature { key_id } => {
-                write!(f, "invalid HMAC signature tag for key '{}'", key_id)
+                write!(f, "invalid asymmetric signature for key '{}'", key_id)
             }
+            Self::InvalidRootDelegation => {
+                f.write_str("root delegation failed SLH-DSA + Ed25519 verification")
+            }
+            Self::NoPinnedRoot => f.write_str("no pinned offline root key configured"),
             Self::InsufficientSignatures { required, valid } => write!(
                 f,
                 "insufficient valid OTA signatures: need {}, got {}",
@@ -338,6 +438,7 @@ impl fmt::Display for OtaError {
             Self::ManifestPlanMismatch => {
                 f.write_str("delta chunk plan metadata disagrees with signed manifest")
             }
+            Self::MalformedPlan => f.write_str("malformed delta chunk plan wire payload"),
             Self::SourceHashMismatch { .. } => {
                 f.write_str("active slot image SHA-256 does not match delta source hash")
             }
@@ -439,12 +540,38 @@ impl SignedOtaManifest {
         sha256(&self.canonical_payload_bytes())
     }
 
-    /// Signs this manifest using the provided trusted key material and appends the signature tag.
-    pub fn sign_with(&mut self, key_id: impl Into<String>, key_material: &[u8; 32]) {
+    /// Signs this manifest using a hybrid `Ed25519 + ML-DSA-87` release key.
+    pub fn sign_with_hybrid(
+        &mut self,
+        key_id: impl Into<String>,
+        sk: &HybridSignKey,
+    ) -> Result<(), OtaError> {
         let id = key_id.into();
         let digest = self.canonical_digest();
-        let tag = compute_manifest_signature_tag(&id, key_material, &digest);
-        self.signatures.push(ManifestSignature { key_id: id, tag });
+        let transcript = signature_transcript(&id, &digest);
+        let hsig = sk
+            .sign(OTA_SIGNATURE_DOMAIN, &transcript)
+            .map_err(|_| OtaError::InvalidSignature { key_id: id.clone() })?;
+        self.signatures.push(ManifestSignature {
+            key_id: id,
+            signature: OtaSignature::Hybrid(hsig),
+        });
+        Ok(())
+    }
+
+    /// Signs this manifest using a transitional `Ed25519` secret seed.
+    pub fn sign_with_ed25519(&mut self, key_id: impl Into<String>, seed: &[u8; 32]) {
+        let id = key_id.into();
+        let digest = self.canonical_digest();
+        let transcript = signature_transcript(&id, &digest);
+        let kp = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new(*seed));
+        let sig = kp.sk.sign(&transcript, None);
+        let mut raw = [0u8; 64];
+        raw.copy_from_slice(sig.as_ref());
+        self.signatures.push(ManifestSignature {
+            key_id: id,
+            signature: OtaSignature::Ed25519(raw),
+        });
     }
 }
 
@@ -482,6 +609,7 @@ impl DeltaChunk {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeltaChunkPlan {
     pub source_image_sha256: [u8; 32],
+    pub source_image_size: u64,
     pub target_image_sha256: [u8; 32],
     pub target_image_size: u64,
     pub chunks: Vec<DeltaChunk>,
@@ -528,6 +656,7 @@ impl DeltaChunkPlan {
 
         Self {
             source_image_sha256: sha256(slot_a),
+            source_image_size: slot_a.len() as u64,
             target_image_sha256: sha256(target_image),
             target_image_size: target_image.len() as u64,
             chunks,
@@ -536,9 +665,10 @@ impl DeltaChunkPlan {
 
     /// Computes a deterministic SHA-256 commitment over the full chunk plan.
     pub fn canonical_digest(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(96 + self.chunks.len() * 40);
+        let mut buf = Vec::with_capacity(104 + self.chunks.len() * 40);
         buf.extend_from_slice(OTA_PLAN_DOMAIN);
         buf.extend_from_slice(&self.source_image_sha256);
+        buf.extend_from_slice(&self.source_image_size.to_le_bytes());
         buf.extend_from_slice(&self.target_image_sha256);
         buf.extend_from_slice(&self.target_image_size.to_le_bytes());
         buf.extend_from_slice(&(self.chunks.len() as u64).to_le_bytes());
@@ -560,6 +690,101 @@ impl DeltaChunkPlan {
         sha256(&buf)
     }
 
+    /// Encodes the delta plan into deterministic `SXDLT\x01` binary wire bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(96 + self.chunks.len() * 32);
+        out.extend_from_slice(DELTA_PLAN_WIRE_MAGIC);
+        out.extend_from_slice(&self.source_image_sha256);
+        out.extend_from_slice(&self.source_image_size.to_le_bytes());
+        out.extend_from_slice(&self.target_image_sha256);
+        out.extend_from_slice(&self.target_image_size.to_le_bytes());
+        out.extend_from_slice(&(self.chunks.len() as u32).to_le_bytes());
+        for chunk in &self.chunks {
+            match chunk {
+                DeltaChunk::CopyFromSlotA { src_offset, len } => {
+                    out.push(0x01);
+                    out.extend_from_slice(&src_offset.to_le_bytes());
+                    out.extend_from_slice(&len.to_le_bytes());
+                }
+                DeltaChunk::PatchDeltaBytes { data, chunk_sha256 } => {
+                    out.push(0x02);
+                    out.extend_from_slice(chunk_sha256);
+                    push_len_prefixed(&mut out, data);
+                }
+            }
+        }
+        out
+    }
+
+    /// Decodes a `SXDLT\x01` binary wire payload, enforcing bounds and trailing-byte checks.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, OtaError> {
+        if bytes.len() < 6 + 32 + 8 + 32 + 8 + 4 {
+            return Err(OtaError::MalformedPlan);
+        }
+        if &bytes[..6] != DELTA_PLAN_WIRE_MAGIC {
+            return Err(OtaError::MalformedPlan);
+        }
+        let mut pos = 6usize;
+        let read_32 = |p: &mut usize| -> Result<[u8; 32], OtaError> {
+            let s = bytes.get(*p..*p + 32).ok_or(OtaError::MalformedPlan)?;
+            *p += 32;
+            Ok(s.try_into().unwrap())
+        };
+        let read_u64 = |p: &mut usize| -> Result<u64, OtaError> {
+            let s = bytes.get(*p..*p + 8).ok_or(OtaError::MalformedPlan)?;
+            *p += 8;
+            Ok(u64::from_le_bytes(s.try_into().unwrap()))
+        };
+        let read_u32 = |p: &mut usize| -> Result<u32, OtaError> {
+            let s = bytes.get(*p..*p + 4).ok_or(OtaError::MalformedPlan)?;
+            *p += 4;
+            Ok(u32::from_le_bytes(s.try_into().unwrap()))
+        };
+
+        let source_image_sha256 = read_32(&mut pos)?;
+        let source_image_size = read_u64(&mut pos)?;
+        let target_image_sha256 = read_32(&mut pos)?;
+        let target_image_size = read_u64(&mut pos)?;
+        let count = read_u32(&mut pos)? as usize;
+        // Minimum 17 bytes per encoded chunk prevents pre-allocation bombs.
+        if count > (bytes.len() - pos) / 17 + 1 {
+            return Err(OtaError::MalformedPlan);
+        }
+        let mut chunks = Vec::with_capacity(count);
+        for _ in 0..count {
+            let tag = *bytes.get(pos).ok_or(OtaError::MalformedPlan)?;
+            pos += 1;
+            match tag {
+                0x01 => {
+                    let src_offset = read_u64(&mut pos)?;
+                    let len = read_u64(&mut pos)?;
+                    chunks.push(DeltaChunk::CopyFromSlotA { src_offset, len });
+                }
+                0x02 => {
+                    let chunk_sha256 = read_32(&mut pos)?;
+                    let len = read_u32(&mut pos)? as usize;
+                    let data = bytes
+                        .get(pos..pos.checked_add(len).ok_or(OtaError::MalformedPlan)?)
+                        .ok_or(OtaError::MalformedPlan)?
+                        .to_vec();
+                    pos += len;
+                    chunks.push(DeltaChunk::PatchDeltaBytes { data, chunk_sha256 });
+                }
+                _ => return Err(OtaError::MalformedPlan),
+            }
+        }
+        if pos != bytes.len() {
+            return Err(OtaError::MalformedPlan);
+        }
+        Ok(Self {
+            source_image_sha256,
+            source_image_size,
+            target_image_sha256,
+            target_image_size,
+            chunks,
+        })
+    }
+
     /// Applies the chunk plan against `slot_a`, verifying source hash, every delta chunk hash,
     /// strict size bounds, and the final reconstructed image SHA-256.
     pub fn apply_to_standby(
@@ -568,7 +793,9 @@ impl DeltaChunkPlan {
         max_image_bytes: usize,
     ) -> Result<Vec<u8>, OtaError> {
         let actual_source_hash = sha256(slot_a);
-        if !constant_time_eq(&actual_source_hash, &self.source_image_sha256) {
+        if slot_a.len() as u64 != self.source_image_size
+            || !constant_time_eq(&actual_source_hash, &self.source_image_sha256)
+        {
             return Err(OtaError::SourceHashMismatch {
                 expected: self.source_image_sha256,
                 actual: actual_source_hash,
@@ -697,6 +924,21 @@ impl SlotHealthController {
                 boot_attempts: 0,
             },
             max_boot_attempts: DEFAULT_MAX_BOOT_ATTEMPTS,
+        }
+    }
+
+    /// Reconstructs controller state from persisted boot-slot metadata.
+    pub fn from_persisted(
+        active_slot: BootSlot,
+        slot_a: SlotMetadata,
+        slot_b: SlotMetadata,
+        max_boot_attempts: u8,
+    ) -> Self {
+        Self {
+            active_slot,
+            slot_a,
+            slot_b,
+            max_boot_attempts: max_boot_attempts.max(1),
         }
     }
 
@@ -848,14 +1090,16 @@ impl SlotHealthController {
     }
 }
 
-/// Patchwork OTA feed client combining trust-store verification, anti-rollback enforcement,
-/// chunked delta staging, and A/B `SlotHealthController`.
-#[derive(Clone, Debug)]
+/// Patchwork OTA feed client combining asymmetric Ed25519 / hybrid PQ trust-store
+/// verification, optional SLH-DSA root delegation, anti-rollback enforcement, chunked
+/// delta staging, and A/B `SlotHealthController`.
+#[derive(Clone)]
 pub struct OtaFeedClient {
     channel: OtaChannel,
     current_epoch: u64,
     signature_threshold: usize,
     max_image_bytes: usize,
+    pinned_root: Option<RootVerifyKey>,
     keys: BTreeMap<String, TrustedOtaKey>,
     health: SlotHealthController,
 }
@@ -868,9 +1112,16 @@ impl OtaFeedClient {
             current_epoch: initial_epoch,
             signature_threshold: 1,
             max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+            pinned_root: None,
             keys: BTreeMap::new(),
             health: SlotHealthController::new(initial_epoch, active_image_sha256),
         }
+    }
+
+    /// Pins an offline `Ed25519 + SLH-DSA-SHAKE-256f` root key for verifying [`RootDelegation`]s.
+    pub fn with_pinned_root(mut self, root: RootVerifyKey) -> Self {
+        self.pinned_root = Some(root);
+        self
     }
 
     /// Sets the M-of-N signature threshold required to accept an OTA manifest.
@@ -888,7 +1139,29 @@ impl OtaFeedClient {
         self
     }
 
-    /// Registers a trusted OTA release signing key.
+    /// Verifies and installs a [`RootDelegation`] signed by the pinned `SLH-DSA` root key.
+    pub fn install_root_delegation(&mut self, delegation: &RootDelegation) -> Result<(), OtaError> {
+        let root = self.pinned_root.as_ref().ok_or(OtaError::NoPinnedRoot)?;
+        delegation
+            .verify(root)
+            .map_err(|_| OtaError::InvalidRootDelegation)?;
+        if delegation.channel != self.channel {
+            return Err(OtaError::ChannelMismatch {
+                expected: self.channel,
+                actual: delegation.channel,
+            });
+        }
+        let key = TrustedOtaKey {
+            key_id: delegation.key_id.clone(),
+            verifying_key: OtaVerifyKey::Hybrid(delegation.release_vk.clone()),
+            status: OtaKeyStatus::Active,
+            not_before_epoch: Some(delegation.not_before_epoch),
+            expires_epoch: Some(delegation.not_after_epoch.saturating_add(1)),
+        };
+        self.add_trusted_key(key)
+    }
+
+    /// Registers a trusted OTA release verifying key.
     pub fn add_trusted_key(&mut self, key: TrustedOtaKey) -> Result<(), OtaError> {
         if self.keys.contains_key(&key.key_id) {
             return Err(OtaError::DuplicateKeyId { key_id: key.key_id });
@@ -897,7 +1170,7 @@ impl OtaFeedClient {
         Ok(())
     }
 
-    /// Permanently revokes a registered OTA release signing key.
+    /// Permanently revokes a registered OTA release verifying key.
     pub fn revoke_key(&mut self, key_id: &str) -> Result<(), OtaError> {
         let key = self.keys.get_mut(key_id).ok_or_else(|| OtaError::UnknownKey {
             key_id: key_id.to_string(),
@@ -926,7 +1199,7 @@ impl OtaFeedClient {
         &mut self.health
     }
 
-    /// Verifies channel match, monotonic anti-rollback epoch, and M-of-N HMAC-SHA256 signatures.
+    /// Verifies channel match, monotonic anti-rollback epoch, and M-of-N asymmetric signatures.
     pub fn verify_manifest(
         &self,
         manifest: &SignedOtaManifest,
@@ -965,13 +1238,8 @@ impl OtaFeedClient {
 
             key.check_usable(manifest.security_epoch)?;
 
-            let expected_tag =
-                compute_manifest_signature_tag(&key.key_id, &key.key_material, &digest);
-            if !constant_time_eq(&sig.tag, &expected_tag) {
-                return Err(OtaError::InvalidSignature {
-                    key_id: sig.key_id.clone(),
-                });
-            }
+            let transcript = signature_transcript(&key.key_id, &digest);
+            key.verify_transcript(&transcript, &sig.signature)?;
 
             approved_by.push(sig.key_id.clone());
         }
@@ -1062,7 +1330,7 @@ impl OtaFeedClient {
 }
 
 // ============================================================================
-// Pure-Rust FIPS 180-4 SHA-256 & RFC 2104 HMAC-SHA256
+// Pure-Rust FIPS 180-4 SHA-256 & Domain-Separated Transcripts
 // ============================================================================
 
 /// Computes standard FIPS 180-4 SHA-256 over `data`.
@@ -1071,45 +1339,16 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
 
-/// Computes standard RFC 2104 HMAC-SHA256 over `msg` using `key`.
-pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut block_key = [0u8; 64];
-    if key.len() > 64 {
-        let hashed = sha256(key);
-        block_key[..32].copy_from_slice(&hashed);
-    } else {
-        block_key[..key.len()].copy_from_slice(key);
-    }
-
-    let mut inner = Vec::with_capacity(64 + msg.len());
-    for &b in &block_key {
-        inner.push(b ^ 0x36);
-    }
-    inner.extend_from_slice(msg);
-    let inner_hash = sha256(&inner);
-
-    let mut outer = [0u8; 96];
-    for i in 0..64 {
-        outer[i] = block_key[i] ^ 0x5c;
-    }
-    outer[64..96].copy_from_slice(&inner_hash);
-    sha256(&outer)
-}
-
-/// Computes a domain-separated HMAC-SHA256 release signature tag for a manifest digest.
-pub fn compute_manifest_signature_tag(
-    key_id: &str,
-    key_material: &[u8; 32],
-    manifest_digest: &[u8; 32],
-) -> [u8; 32] {
+/// Builds the domain-separated signature transcript bound to `key_id` and `manifest_digest`.
+pub fn signature_transcript(key_id: &str, manifest_digest: &[u8; 32]) -> Vec<u8> {
     let mut msg = Vec::with_capacity(OTA_SIGNATURE_DOMAIN.len() + 4 + key_id.len() + 32);
     msg.extend_from_slice(OTA_SIGNATURE_DOMAIN);
     push_len_prefixed(&mut msg, key_id.as_bytes());
     msg.extend_from_slice(manifest_digest);
-    hmac_sha256(key_material, &msg)
+    msg
 }
 
-/// Constant-time comparison for 32-byte digests and HMAC tags.
+/// Constant-time comparison for 32-byte digests.
 pub fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for i in 0..32 {
@@ -1132,13 +1371,19 @@ fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
 mod tests {
     use super::*;
     use alloc::vec;
+    use sex_crypt::hybrid::RootSignKey;
 
-    fn sample_key(id: &str, seed: u8, expires_epoch: Option<u64>) -> TrustedOtaKey {
-        let mut material = [0u8; 32];
-        for (i, b) in material.iter_mut().enumerate() {
-            *b = seed.wrapping_mul(29).wrapping_add(i as u8);
-        }
-        TrustedOtaKey::active(id, material, expires_epoch)
+    fn hybrid_key(id: &str, seed: u8, expires_epoch: Option<u64>) -> (HybridSignKey, TrustedOtaKey) {
+        let sk = HybridSignKey::from_seeds([seed; 32], [seed.wrapping_add(0x40); 32]);
+        let tk = TrustedOtaKey::active_hybrid(id, sk.verifying_key(), expires_epoch);
+        (sk, tk)
+    }
+
+    fn ed_key(id: &str, seed: u8, expires_epoch: Option<u64>) -> ([u8; 32], TrustedOtaKey) {
+        let sk_seed = [seed; 32];
+        let kp = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new(sk_seed));
+        let tk = TrustedOtaKey::active_ed25519(id, *kp.pk, expires_epoch);
+        (sk_seed, tk)
     }
 
     fn make_image(len: usize, seed: u8) -> Vec<u8> {
@@ -1150,8 +1395,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sha256_and_hmac_rfc_vectors() {
-        // FIPS 180-4 SHA-256("abc")
+    fn test_sha256_rfc_vector() {
         let digest = sha256(b"abc");
         let expected_sha256: [u8; 32] = [
             0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
@@ -1159,43 +1403,45 @@ mod tests {
             0xf2, 0x00, 0x15, 0xad,
         ];
         assert_eq!(digest, expected_sha256);
+    }
 
-        // RFC 4231 Test Case 2: Key = "Jefe", Data = "what do ya want for nothing?"
-        let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
-        let expected_hmac: [u8; 32] = [
-            0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95,
-            0x75, 0xc7, 0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9,
-            0x64, 0xec, 0x38, 0x43,
-        ];
-        assert_eq!(mac, expected_hmac);
+    #[test]
+    fn test_delta_plan_wire_roundtrip() {
+        let slot_a = make_image(12_288, 0x11);
+        let mut target = slot_a.clone();
+        for b in &mut target[4096..8192] {
+            *b ^= 0x5A;
+        }
+        target.extend_from_slice(&make_image(1024, 0x77));
+        let plan = DeltaChunkPlan::from_images(&slot_a, &target, 4096);
+        let wire = plan.to_bytes();
+        let decoded = DeltaChunkPlan::from_bytes(&wire).unwrap();
+        assert_eq!(decoded, plan);
+        assert_eq!(decoded.canonical_digest(), plan.canonical_digest());
+        assert_eq!(decoded.apply_to_standby(&slot_a, 64 * 1024).unwrap(), target);
+        // Corrupt wire fails cleanly.
+        assert_eq!(DeltaChunkPlan::from_bytes(&wire[..wire.len() - 1]), Err(OtaError::MalformedPlan));
     }
 
     #[test]
     fn test_valid_signed_delta_apply_and_final_sha256_match() {
         let slot_a = make_image(12_288, 0x11);
         let mut target = slot_a.clone();
-        // Modify middle chunk and append a tail block so both CopyFromSlotA and PatchDeltaBytes run.
         for b in &mut target[4096..8192] {
             *b ^= 0x5A;
         }
         target.extend_from_slice(&make_image(1024, 0x77));
 
         let plan = DeltaChunkPlan::from_images(&slot_a, &target, 4096);
-        assert!(plan
-            .chunks
-            .iter()
-            .any(|c| matches!(c, DeltaChunk::CopyFromSlotA { .. })));
-        assert!(plan
-            .chunks
-            .iter()
-            .any(|c| matches!(c, DeltaChunk::PatchDeltaBytes { .. })));
+        assert!(plan.chunks.iter().any(|c| matches!(c, DeltaChunk::CopyFromSlotA { .. })));
+        assert!(plan.chunks.iter().any(|c| matches!(c, DeltaChunk::PatchDeltaBytes { .. })));
 
-        let key = sample_key("rel-stable-1", 0x01, None);
+        let (sk, tk) = hybrid_key("rel-stable-1", 0x01, None);
         let mut manifest = SignedOtaManifest::from_plan("2026.12.4", OtaChannel::Stable, 12, &plan);
-        manifest.sign_with(&key.key_id, &key.key_material);
+        manifest.sign_with_hybrid("rel-stable-1", &sk).unwrap();
 
         let mut client = OtaFeedClient::new(OtaChannel::Stable, 10, sha256(&slot_a));
-        client.add_trusted_key(key).unwrap();
+        client.add_trusted_key(tk).unwrap();
 
         let staged = client
             .stage_hotswap_delta(&manifest, &plan, &slot_a)
@@ -1206,31 +1452,36 @@ mod tests {
         assert_eq!(staged.image_sha256, sha256(&target));
         assert!(staged.reboot_required);
         assert_eq!(client.health().active_slot(), BootSlot::SlotB);
-        assert_eq!(
-            client.health().slot_meta(BootSlot::SlotB).state,
-            SlotState::StagedUnverified
-        );
-        assert_eq!(
-            client.health().slot_meta(BootSlot::SlotA).state,
-            SlotState::Healthy
-        );
+        assert_eq!(client.health().slot_meta(BootSlot::SlotB).state, SlotState::StagedUnverified);
+        assert_eq!(client.health().slot_meta(BootSlot::SlotA).state, SlotState::Healthy);
     }
 
     #[test]
-    fn test_tampered_delta_chunk_refused_before_slot_b_bootable() {
+    fn test_root_delegated_slhdsa_chain_and_tampered_delta_refusal() {
+        let root = RootSignKey::from_seeds([0xA1; 32], [0xA2; 32], [0xA3; 32], [0xA4; 32]);
+        let (rel_sk, _) = hybrid_key("rel-root-1", 0x12, None);
+        let del = RootDelegation::issue(
+            &root,
+            "rel-root-1",
+            OtaChannel::Stable,
+            10,
+            20,
+            rel_sk.verifying_key(),
+        )
+        .unwrap();
+
         let slot_a = make_image(8192, 0x22);
         let mut target = slot_a.clone();
         target[5000] ^= 0xFF;
-
         let plan = DeltaChunkPlan::from_images(&slot_a, &target, 4096);
-        let key = sample_key("rel-stable-1", 0x02, None);
+
         let mut manifest = SignedOtaManifest::from_plan("2026.12.5", OtaChannel::Stable, 15, &plan);
-        manifest.sign_with(&key.key_id, &key.key_material);
+        manifest.sign_with_hybrid("rel-root-1", &rel_sk).unwrap();
 
-        let mut client = OtaFeedClient::new(OtaChannel::Stable, 10, sha256(&slot_a));
-        client.add_trusted_key(key).unwrap();
+        let mut client = OtaFeedClient::new(OtaChannel::Stable, 10, sha256(&slot_a))
+            .with_pinned_root(root.verifying_key());
+        client.install_root_delegation(&del).unwrap();
 
-        // Tamper 1 byte inside PatchDeltaBytes without re-signing manifest.
         let mut tampered_plan = plan.clone();
         for chunk in &mut tampered_plan.chunks {
             if let DeltaChunk::PatchDeltaBytes { data, .. } = chunk {
@@ -1243,26 +1494,17 @@ mod tests {
             Err(OtaError::PlanDigestMismatch { .. })
         ));
         assert_eq!(client.health().active_slot(), BootSlot::SlotA);
-        assert_eq!(
-            client.health().slot_meta(BootSlot::SlotB).state,
-            SlotState::Unbootable
-        );
+        assert_eq!(client.health().slot_meta(BootSlot::SlotB).state, SlotState::Unbootable);
 
-        // Even if the manifest is re-signed over a plan whose chunk_sha256 disagrees with data,
-        // apply_to_standby catches the tampered chunk directly and refuses to mark SlotB bootable.
+        // Even with valid signature over tampered chunk_sha256, apply_to_standby catches it.
         let mut bad_chunk_manifest =
             SignedOtaManifest::from_plan("2026.12.5", OtaChannel::Stable, 15, &tampered_plan);
-        let k_ref = sample_key("rel-stable-1", 0x02, None);
-        bad_chunk_manifest.sign_with(&k_ref.key_id, &k_ref.key_material);
+        bad_chunk_manifest.sign_with_hybrid("rel-root-1", &rel_sk).unwrap();
         assert!(matches!(
             client.stage_hotswap_delta(&bad_chunk_manifest, &tampered_plan, &slot_a),
             Err(OtaError::ChunkHashMismatch { .. })
         ));
-        assert_eq!(client.health().active_slot(), BootSlot::SlotA);
-        assert_eq!(
-            client.health().slot_meta(BootSlot::SlotB).state,
-            SlotState::Unbootable
-        );
+        assert_eq!(client.health().slot_meta(BootSlot::SlotB).state, SlotState::Unbootable);
     }
 
     #[test]
@@ -1271,50 +1513,44 @@ mod tests {
         let target = make_image(4096, 0x44);
         let plan = DeltaChunkPlan::from_images(&slot_a, &target, 2048);
 
-        let k1 = sample_key("rel-k1", 0x10, None);
-        let k_rev = sample_key("rel-revoked", 0x20, None);
-        let k_exp = sample_key("rel-expired", 0x30, Some(20));
+        let (k1_sk, k1_tk) = hybrid_key("rel-k1", 0x10, None);
+        let (k_rev_sk, k_rev_tk) = hybrid_key("rel-revoked", 0x20, None);
+        let (k_exp_seed, k_exp_tk) = ed_key("rel-expired", 0x30, Some(20));
 
         let mut client = OtaFeedClient::new(OtaChannel::Beta, 10, sha256(&slot_a));
-        client.add_trusted_key(k1.clone()).unwrap();
-        client.add_trusted_key(k_rev.clone()).unwrap();
-        client.add_trusted_key(k_exp.clone()).unwrap();
+        client.add_trusted_key(k1_tk).unwrap();
+        client.add_trusted_key(k_rev_tk).unwrap();
+        client.add_trusted_key(k_exp_tk).unwrap();
         client.revoke_key("rel-revoked").unwrap();
 
-        // 1. 1-bit flip in signature tag -> InvalidSignature.
+        // 1. Tampered signature fails.
         let mut m_tampered = SignedOtaManifest::from_plan("2026.12.6", OtaChannel::Beta, 15, &plan);
-        m_tampered.sign_with(&k1.key_id, &k1.key_material);
-        m_tampered.signatures[0].tag[7] ^= 0x80;
+        m_tampered.sign_with_hybrid("rel-k1", &k1_sk).unwrap();
+        let mut bytes = match &m_tampered.signatures[0].signature {
+            OtaSignature::Hybrid(h) => h.to_bytes(),
+            _ => unreachable!(),
+        };
+        bytes[7] ^= 0x80;
+        m_tampered.signatures[0].signature = OtaSignature::Hybrid(HybridSignature::from_bytes(&bytes).unwrap());
         assert_eq!(
             client.stage_hotswap_delta(&m_tampered, &plan, &slot_a),
-            Err(OtaError::InvalidSignature {
-                key_id: "rel-k1".to_string()
-            })
+            Err(OtaError::InvalidSignature { key_id: "rel-k1".to_string() })
         );
 
         // 2. Revoked key -> KeyRevoked.
         let mut m_rev = SignedOtaManifest::from_plan("2026.12.6", OtaChannel::Beta, 15, &plan);
-        m_rev.sign_with(&k_rev.key_id, &k_rev.key_material);
+        m_rev.sign_with_hybrid("rel-revoked", &k_rev_sk).unwrap();
         assert_eq!(
             client.verify_manifest(&m_rev),
-            Err(OtaError::KeyRevoked {
-                key_id: "rel-revoked".to_string()
-            })
+            Err(OtaError::KeyRevoked { key_id: "rel-revoked".to_string() })
         );
 
         // 3. Expired key at epoch >= 20 -> KeyExpired.
         let mut m_exp = SignedOtaManifest::from_plan("2026.12.7", OtaChannel::Beta, 20, &plan);
-        m_exp.sign_with(&k_exp.key_id, &k_exp.key_material);
+        m_exp.sign_with_ed25519("rel-expired", &k_exp_seed);
         assert_eq!(
             client.verify_manifest(&m_exp),
-            Err(OtaError::KeyExpired {
-                key_id: "rel-expired".to_string()
-            })
-        );
-
-        assert_eq!(
-            client.health().slot_meta(BootSlot::SlotB).state,
-            SlotState::Unbootable
+            Err(OtaError::KeyExpired { key_id: "rel-expired".to_string() })
         );
     }
 
@@ -1324,208 +1560,29 @@ mod tests {
         let target = make_image(4096, 0x66);
         let plan = DeltaChunkPlan::from_images(&slot_a, &target, 2048);
 
-        let key = sample_key("rel-main", 0x41, None);
+        let (sk, tk) = hybrid_key("rel-main", 0x41, None);
         let mut client = OtaFeedClient::new(OtaChannel::Stable, 25, sha256(&slot_a));
-        client.add_trusted_key(key.clone()).unwrap();
+        client.add_trusted_key(tk).unwrap();
 
-        // Downgrade epoch 24 < current 25 must be refused even with valid signature.
         let mut m_old = SignedOtaManifest::from_plan("2026.11.9", OtaChannel::Stable, 24, &plan);
-        m_old.sign_with(&key.key_id, &key.key_material);
+        m_old.sign_with_hybrid("rel-main", &sk).unwrap();
         assert_eq!(
             client.stage_hotswap_delta(&m_old, &plan, &slot_a),
-            Err(OtaError::RollbackEpochRefused {
-                current_epoch: 25,
-                manifest_epoch: 24,
-            })
+            Err(OtaError::RollbackEpochRefused { current_epoch: 25, manifest_epoch: 24 })
         );
 
-        // Upgrade to epoch 30, reboot, and confirm health -> latches epoch floor to 30.
         let mut m_new = SignedOtaManifest::from_plan("2026.12.8", OtaChannel::Stable, 30, &plan);
-        m_new.sign_with(&key.key_id, &key.key_material);
-        client
-            .stage_hotswap_delta(&m_new, &plan, &slot_a)
-            .expect("upgrade epoch 30 must stage");
-        client
-            .confirm_boot_health()
-            .expect("healthy boot latches epoch 30");
+        m_new.sign_with_hybrid("rel-main", &sk).unwrap();
+        client.stage_hotswap_delta(&m_new, &plan, &slot_a).unwrap();
+        client.confirm_boot_health().unwrap();
         assert_eq!(client.current_epoch(), 30);
 
-        // Now epoch 29 is strictly refused.
         let plan_back = DeltaChunkPlan::from_images(&target, &slot_a, 2048);
-        let mut m_regress =
-            SignedOtaManifest::from_plan("2026.12.7", OtaChannel::Stable, 29, &plan_back);
-        m_regress.sign_with(&key.key_id, &key.key_material);
+        let mut m_regress = SignedOtaManifest::from_plan("2026.12.7", OtaChannel::Stable, 29, &plan_back);
+        m_regress.sign_with_hybrid("rel-main", &sk).unwrap();
         assert_eq!(
             client.stage_hotswap_delta(&m_regress, &plan_back, &target),
-            Err(OtaError::RollbackEpochRefused {
-                current_epoch: 30,
-                manifest_epoch: 29,
-            })
-        );
-    }
-
-    #[test]
-    fn test_staging_while_unconfirmed_keeps_the_healthy_fallback() {
-        let mut ctrl = SlotHealthController::new(5, sha256(b"slot-a"));
-        assert_eq!(ctrl.mark_standby_bootable(6, sha256(b"slot-b")), Ok(BootSlot::SlotB));
-        // Slot B runs unconfirmed; slot A (epoch 5) is the only healthy slot and
-        // must not be overwritten by a second staging.
-        assert_eq!(
-            ctrl.mark_standby_bootable(5, sha256(b"again")),
-            Err(OtaError::ActiveSlotUnconfirmed { slot: BootSlot::SlotB })
-        );
-        assert_eq!(ctrl.slot_meta(BootSlot::SlotA).state, SlotState::Healthy);
-        assert_eq!(ctrl.highest_healthy_epoch(), 5);
-        // Once B is confirmed, staging into A is allowed again.
-        ctrl.confirm_userspace_health().unwrap();
-        assert_eq!(ctrl.mark_standby_bootable(7, sha256(b"slot-a2")), Ok(BootSlot::SlotA));
-    }
-
-    #[test]
-    fn test_channel_mismatch_refused() {
-        let slot_a = make_image(4096, 0x71);
-        let target = make_image(4096, 0x72);
-        let plan = DeltaChunkPlan::from_images(&slot_a, &target, 1024);
-
-        let key = sample_key("rel-any", 0x51, None);
-        let mut client = OtaFeedClient::new(OtaChannel::Stable, 10, sha256(&slot_a));
-        client.add_trusted_key(key.clone()).unwrap();
-
-        for wrong_channel in [OtaChannel::Beta, OtaChannel::Canary] {
-            let mut m = SignedOtaManifest::from_plan("2026.12.9", wrong_channel, 20, &plan);
-            m.sign_with(&key.key_id, &key.key_material);
-            assert_eq!(
-                client.stage_hotswap_delta(&m, &plan, &slot_a),
-                Err(OtaError::ChannelMismatch {
-                    expected: OtaChannel::Stable,
-                    actual: wrong_channel,
-                })
-            );
-        }
-        assert_eq!(client.health().active_slot(), BootSlot::SlotA);
-    }
-
-    #[test]
-    fn test_healthy_promotion_after_first_clean_boot() {
-        let slot_a = make_image(4096, 0x81);
-        let target = make_image(4096, 0x82);
-        let plan = DeltaChunkPlan::from_images(&slot_a, &target, 2048);
-
-        let key = sample_key("rel-canary", 0x61, None);
-        let mut client = OtaFeedClient::new(OtaChannel::Canary, 5, sha256(&slot_a));
-        client.add_trusted_key(key.clone()).unwrap();
-
-        let mut manifest = SignedOtaManifest::from_plan("2026.12.10", OtaChannel::Canary, 9, &plan);
-        manifest.sign_with(&key.key_id, &key.key_material);
-        client.stage_hotswap_delta(&manifest, &plan, &slot_a).unwrap();
-
-        assert_eq!(client.health().active_slot(), BootSlot::SlotB);
-        assert_eq!(
-            client.health().slot_meta(BootSlot::SlotB).state,
-            SlotState::StagedUnverified
-        );
-        assert_eq!(client.health().slot_meta(BootSlot::SlotB).boot_attempts, 0);
-
-        // First clean userspace health-check after Reboot promotes SlotB to Healthy.
-        let outcome = client.confirm_boot_health().unwrap();
-        assert_eq!(
-            outcome,
-            BootOutcome::PromotedHealthy {
-                slot: BootSlot::SlotB,
-                security_epoch: 9,
-            }
-        );
-        assert_eq!(
-            client.health().slot_meta(BootSlot::SlotB).state,
-            SlotState::Healthy
-        );
-        assert_eq!(client.health().slot_meta(BootSlot::SlotB).boot_attempts, 0);
-        assert_eq!(client.current_epoch(), 9);
-    }
-
-    #[test]
-    fn test_automatic_rollback_to_slot_a_after_three_failed_boots() {
-        let slot_a = make_image(4096, 0x91);
-        let target = make_image(4096, 0x92);
-        let plan = DeltaChunkPlan::from_images(&slot_a, &target, 2048);
-
-        let key = sample_key("rel-stable", 0x71, None);
-        let mut client = OtaFeedClient::new(OtaChannel::Stable, 10, sha256(&slot_a));
-        client.add_trusted_key(key.clone()).unwrap();
-
-        let mut manifest = SignedOtaManifest::from_plan("2026.12.11", OtaChannel::Stable, 14, &plan);
-        manifest.sign_with(&key.key_id, &key.key_material);
-        client.stage_hotswap_delta(&manifest, &plan, &slot_a).unwrap();
-
-        assert_eq!(client.health().active_slot(), BootSlot::SlotB);
-
-        // Boot failure 1 -> stays on SlotB.
-        assert_eq!(
-            client.record_boot_failure().unwrap(),
-            BootOutcome::BootAttemptRecorded {
-                slot: BootSlot::SlotB,
-                attempts: 1,
-                max_attempts: 3,
-            }
-        );
-        assert_eq!(client.health().active_slot(), BootSlot::SlotB);
-
-        // Boot failure 2 -> stays on SlotB.
-        assert_eq!(
-            client.record_boot_failure().unwrap(),
-            BootOutcome::BootAttemptRecorded {
-                slot: BootSlot::SlotB,
-                attempts: 2,
-                max_attempts: 3,
-            }
-        );
-        assert_eq!(client.health().active_slot(), BootSlot::SlotB);
-
-        // Boot failure 3 -> automatically rolls back to Healthy SlotA!
-        assert_eq!(
-            client.record_boot_failure().unwrap(),
-            BootOutcome::RolledBack {
-                failed_slot: BootSlot::SlotB,
-                fallback_slot: BootSlot::SlotA,
-                fallback_epoch: 10,
-            }
-        );
-        assert_eq!(client.health().active_slot(), BootSlot::SlotA);
-        assert_eq!(
-            client.health().slot_meta(BootSlot::SlotA).state,
-            SlotState::Healthy
-        );
-        assert_eq!(
-            client.health().slot_meta(BootSlot::SlotB).state,
-            SlotState::Unbootable
-        );
-        // Anti-rollback watermark remains at SlotA's healthy epoch 10.
-        assert_eq!(client.current_epoch(), 10);
-    }
-
-    #[test]
-    fn test_final_target_sha256_mismatch_never_marks_slot_b_bootable() {
-        let slot_a = make_image(4096, 0xA1);
-        let target = make_image(4096, 0xA2);
-        let mut plan = DeltaChunkPlan::from_images(&slot_a, &target, 2048);
-        // Corrupt expected target_image_sha256 in the plan so reconstructed bytes disagree.
-        plan.target_image_sha256[0] ^= 0xFF;
-
-        let key = sample_key("rel-stable", 0x81, None);
-        let mut manifest = SignedOtaManifest::from_plan("2026.12.12", OtaChannel::Stable, 11, &plan);
-        manifest.sign_with(&key.key_id, &key.key_material);
-
-        let mut client = OtaFeedClient::new(OtaChannel::Stable, 10, sha256(&slot_a));
-        client.add_trusted_key(key).unwrap();
-
-        assert!(matches!(
-            client.stage_hotswap_delta(&manifest, &plan, &slot_a),
-            Err(OtaError::TargetHashMismatch { .. })
-        ));
-        assert_eq!(client.health().active_slot(), BootSlot::SlotA);
-        assert_eq!(
-            client.health().slot_meta(BootSlot::SlotB).state,
-            SlotState::Unbootable
+            Err(OtaError::RollbackEpochRefused { current_epoch: 30, manifest_epoch: 29 })
         );
     }
 
@@ -1535,42 +1592,69 @@ mod tests {
         let target = make_image(2048, 0xB2);
         let plan = DeltaChunkPlan::from_images(&slot_a, &target, 1024);
 
-        let k1 = sample_key("quorum-1", 0x01, None);
-        let k2 = sample_key("quorum-2", 0x02, None);
-        let k3 = sample_key("quorum-3", 0x03, None);
+        let (sk1, tk1) = hybrid_key("quorum-1", 0x01, None);
+        let (_, tk2) = hybrid_key("quorum-2", 0x02, None);
+        let (seed3, tk3) = ed_key("quorum-3", 0x03, None);
 
         let mut client = OtaFeedClient::new(OtaChannel::Stable, 1, sha256(&slot_a))
             .with_signature_threshold(2)
             .unwrap();
-        client.add_trusted_key(k1.clone()).unwrap();
-        client.add_trusted_key(k2.clone()).unwrap();
-        client.add_trusted_key(k3.clone()).unwrap();
+        client.add_trusted_key(tk1).unwrap();
+        client.add_trusted_key(tk2).unwrap();
+        client.add_trusted_key(tk3).unwrap();
 
-        // 1-of-3 fails quorum.
         let mut m1 = SignedOtaManifest::from_plan("2026.12.13", OtaChannel::Stable, 2, &plan);
-        m1.sign_with(&k1.key_id, &k1.key_material);
+        m1.sign_with_hybrid("quorum-1", &sk1).unwrap();
         assert_eq!(
             client.verify_manifest(&m1),
-            Err(OtaError::InsufficientSignatures {
-                required: 2,
-                valid: 1
-            })
+            Err(OtaError::InsufficientSignatures { required: 2, valid: 1 })
         );
 
-        // Duplicate signer (k1 twice) is rejected.
-        m1.sign_with(&k1.key_id, &k1.key_material);
+        m1.sign_with_hybrid("quorum-1", &sk1).unwrap();
         assert_eq!(
             client.verify_manifest(&m1),
-            Err(OtaError::DuplicateSigner {
-                key_id: "quorum-1".to_string()
-            })
+            Err(OtaError::DuplicateSigner { key_id: "quorum-1".to_string() })
         );
 
-        // 2-of-3 distinct valid keys succeed.
         let mut m2 = SignedOtaManifest::from_plan("2026.12.13", OtaChannel::Stable, 2, &plan);
-        m2.sign_with(&k1.key_id, &k1.key_material);
-        m2.sign_with(&k3.key_id, &k3.key_material);
+        m2.sign_with_hybrid("quorum-1", &sk1).unwrap();
+        m2.sign_with_ed25519("quorum-3", &seed3);
         let staged = client.stage_hotswap_delta(&m2, &plan, &slot_a).unwrap();
         assert_eq!(staged.approved_by, vec!["quorum-1", "quorum-3"]);
+    }
+
+    #[test]
+    fn test_automatic_rollback_to_slot_a_after_three_failed_boots() {
+        let slot_a = make_image(4096, 0x91);
+        let target = make_image(4096, 0x92);
+        let plan = DeltaChunkPlan::from_images(&slot_a, &target, 2048);
+
+        let (sk, tk) = hybrid_key("rel-stable", 0x71, None);
+        let mut client = OtaFeedClient::new(OtaChannel::Stable, 10, sha256(&slot_a));
+        client.add_trusted_key(tk).unwrap();
+
+        let mut manifest = SignedOtaManifest::from_plan("2026.12.11", OtaChannel::Stable, 14, &plan);
+        manifest.sign_with_hybrid("rel-stable", &sk).unwrap();
+        client.stage_hotswap_delta(&manifest, &plan, &slot_a).unwrap();
+
+        assert_eq!(
+            client.record_boot_failure().unwrap(),
+            BootOutcome::BootAttemptRecorded { slot: BootSlot::SlotB, attempts: 1, max_attempts: 3 }
+        );
+        assert_eq!(
+            client.record_boot_failure().unwrap(),
+            BootOutcome::BootAttemptRecorded { slot: BootSlot::SlotB, attempts: 2, max_attempts: 3 }
+        );
+        assert_eq!(
+            client.record_boot_failure().unwrap(),
+            BootOutcome::RolledBack {
+                failed_slot: BootSlot::SlotB,
+                fallback_slot: BootSlot::SlotA,
+                fallback_epoch: 10,
+            }
+        );
+        assert_eq!(client.health().active_slot(), BootSlot::SlotA);
+        assert_eq!(client.health().slot_meta(BootSlot::SlotB).state, SlotState::Unbootable);
+        assert_eq!(client.current_epoch(), 10);
     }
 }

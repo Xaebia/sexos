@@ -6,10 +6,21 @@ license.workspace = true
 description = "PNG, JPEG, WebP and GIF decoding for confined SexOS programs"
 
 [dependencies]
-# Pure Rust, no_std + alloc, MIT/Apache-2.0/Zlib. Default features pull in
-# std and runtime SIMD detection; SexOS programs are scalar soft-float.
+# Pure Rust, no_std + alloc, MIT/Apache-2.0/Zlib. Base dependencies stay
+# scalar so soft-float SexOS targets (`x86_64-sex.json`, `aarch64-sex.json`)
+# build with zero SIMD instructions.
 zune-core = { version = "0.5", default-features = false }
 zune-jpeg = { version = "0.5", default-features = false }
 zune-png = { version = "0.5", default-features = false }
 # image-webp 0.2.4 (MIT OR Apache-2.0), made no_std in vendor/.
 image-webp = { path = "../../vendor/image-webp-0.2.4" }
+
+# Enable zune's no_std-compatible SIMD decoders automatically on hardware-SIMD
+# targets (x86_64-sex-app, x86_64-sex-std, host x86_64, host aarch64) while
+# keeping soft-float targets strictly scalar.
+[target.'cfg(all(any(target_arch = "x86_64", target_arch = "x86"), target_feature = "sse2"))'.dependencies]
+zune-jpeg = { version = "0.5", default-features = false, features = ["x86"] }
+zune-png = { version = "0.5", default-features = false, features = ["sse"] }
+
+[target.'cfg(all(target_arch = "aarch64", target_feature = "neon"))'.dependencies]
+zune-jpeg = { version = "0.5", default-features = false, features = ["neon"] }

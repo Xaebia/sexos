@@ -725,7 +725,7 @@ pub(crate) unsafe fn program_pointer_button(button:u8,pressed:bool){
     let b=match button{1=>0,2=>2,_=>1};
     let Some((sid,p,x,y,inside))=program_pointer_target() else {if POINTER_BUTTONS&7==0{POINTER_CAPTURE=0;} return};
     if pressed && !inside && POINTER_CAPTURE!=sid {return}
-    if pressed {POINTER_CAPTURE=sid;POINTER_HOVER=sid;}
+    if pressed {POINTER_CAPTURE=sid;POINTER_HOVER=sid;session_used(p.subject.pd,p.subject.task);}
     if !pressed && POINTER_CAPTURE!=sid {return}
     let kind=if pressed{sex_pdx::app_pointer::Kind::Down{button:b}}else{sex_pdx::app_pointer::Kind::Up{button:b}};
     program_pointer_send(p,x,y,kind);

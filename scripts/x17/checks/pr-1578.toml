@@ -1,0 +1,36 @@
+# PR 1578 (Megawave 6 Lane P19): docs, GitHub Pages (#1349), config 0087
+# (TELEMETRY_OPT_IN default 0), and pure no_std crash telemetry scrubbing helpers.
+# Host/CI gates cover site generation, link checks, config round-trip, and scrubbing.
+# This x17 check confirms the baseline diagnostic commands documented in USER.md and
+# TROUBLESHOOTING.md remain healthy with zero crashes or panics.
+name = "pr-1578"
+about = "P19 docs/site/telemetry baseline: Spindle crashes and hw commands healthy, zero panics"
+proof = "P19"
+
+[[step]]
+send = "crashes"
+wait = 6
+expect = ['Nothing has crashed\.|earlier start']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'this start, \d+ s in']
+
+[[step]]
+send = "hw"
+wait = 8
+expect = ['\[hw\.device\]|\[hw\.census\]']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+# Settings (Tatami) gains the privacy.telemetry_opt_in row: it opens and reads every key,
+# the new one included, from Files (failed=0).
+[[step]]
+send = "run tatami"
+wait = 6
+expect = ['Asked for the program']
+
+[[step]]
+sleep = 4
+
+[[step]]
+send = "hw settings.load"
+wait = 6
+expect = ['\[settings\.load\] generation=\d+ failed=0 ']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'settings\.fatal']

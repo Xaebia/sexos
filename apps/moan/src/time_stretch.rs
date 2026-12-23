@@ -372,17 +372,7 @@ fn find_best_offset_mono(
 /// avoiding `sqrt` in the inner search loop.
 #[inline]
 fn ncc_score(a: &[f32], b: &[f32], step: usize) -> f32 {
-    let mut dot = 0.0f32;
-    let mut energy_b = 0.0f32;
-    let mut i = 0;
-    let len = a.len().min(b.len());
-    while i < len {
-        let av = a[i];
-        let bv = b[i];
-        dot += av * bv;
-        energy_b += bv * bv;
-        i += step;
-    }
+    let (dot, energy_b) = crate::dsp_simd::ncc_dot_energy(a, b, step);
     let denom = energy_b + 1e-12;
     if dot >= 0.0 {
         (dot * dot) / denom
@@ -404,11 +394,12 @@ fn overlap_add_mono(
         .len()
         .min(input.len().saturating_sub(in_start))
         .min(out.len().saturating_sub(out_start));
-    for i in 0..max_n {
-        let w = hann[i];
-        out[out_start + i] += input[in_start + i] * w;
-        weights[out_start + i] += w;
-    }
+    crate::dsp_simd::overlap_add_mono_slice(
+        &input[in_start..in_start + max_n],
+        &mut out[out_start..out_start + max_n],
+        &mut weights[out_start..out_start + max_n],
+        &hann[..max_n],
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -428,12 +419,14 @@ fn overlap_add_stereo(
         .min(in_l.len().saturating_sub(in_start))
         .min(in_r.len().saturating_sub(in_start))
         .min(out_l.len().saturating_sub(out_start));
-    for i in 0..max_n {
-        let w = hann[i];
-        out_l[out_start + i] += in_l[in_start + i] * w;
-        out_r[out_start + i] += in_r[in_start + i] * w;
-        weights[out_start + i] += w;
-    }
+    crate::dsp_simd::overlap_add_stereo_slice(
+        &in_l[in_start..in_start + max_n],
+        &in_r[in_start..in_start + max_n],
+        &mut out_l[out_start..out_start + max_n],
+        &mut out_r[out_start..out_start + max_n],
+        &mut weights[out_start..out_start + max_n],
+        &hann[..max_n],
+    );
 }
 
 #[inline]
