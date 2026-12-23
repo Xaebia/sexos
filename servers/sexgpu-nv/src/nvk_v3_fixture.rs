@@ -21,16 +21,18 @@
 //! Receipt lines: `[nvidia.nvk.v3] ...`.
 
 use super::{
-    vtd_guard::{check_events, GuardClock},
+    vtd_guard::{lane_events, GuardClock},
     Bar0,
 };
 use core::ops::Range;
 use core::ptr::{addr_of, addr_of_mut};
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::rc::Rc;
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use sex_gpu_nv::{
     compute_owned::V3FixtureChannel,
     interrupts::{EngineNonstall, NonstallService},
-    nvk_queue::{push, Drain, Gpu, Op, Queues, Ranges, Rings, MAX_CONTEXTS},
+    nvk_queue::{push, Drain, Gpu, Op, Queues, Ranges, Rings, LOST_FAULT, MAX_CONTEXTS},
     program_slot::ProgramSlot,
     program_vram::ProgramVram,
     regs,
@@ -67,6 +69,14 @@ static PAGES: AtomicU64 = AtomicU64::new(0);
 /// Service lanes (one program channel + VAS each) sharing this arena.
 pub(super) const MAX_LANES: usize = 4;
 const ARENA_PAGES: u64 = 2 * (MAX_CONTEXTS * MAX_LANES) as u64;
+
+/// Client sessions on all lanes holding the GSP performance boost: the clocks
+/// belong to the whole GPU, so the last one out turns it off.
+static BOOSTS: AtomicU32 = AtomicU32::new(0);
+
+/// One VRAM pool for every lane: a program takes what it needs, tagged with its
+/// lane's slot, instead of a fixed share.
+pub(super) type SharedVram = Rc<RefCell<alloc::boxed::Box<ProgramVram>>>;
 
 fn arena_pages() -> Result<u64, u64> {
     let base = PAGES.load(Ordering::Relaxed);
@@ -166,11 +176,15 @@ pub(super) struct Service<'a> {
     /// Optional armed Graphics non-stall MSI for `WaitPoint`.
     irq: Option<NonstallIrq>,
     /// Optional local GDDR6 VRAM pool for `DEVICE_LOCAL` allocations.
-    vram: Option<(alloc::boxed::Box<ProgramVram>, ProgramSlot)>,
+    vram: Option<(SharedVram, ProgramSlot)>,
+    /// The lane's program slot, once it serves programs: faults are attributed by it.
+    slot: Option<ProgramSlot>,
+    /// The channel faulted; its programs are told they are lost.
+    dead: bool,
+    /// `dead`, and the channel is verified gone: nothing on the GPU uses its memory.
+    stopped: bool,
     /// Optional direct-map VA window + dedicated fence slot for CE2 (`0xC7B5`) async VRAM zeroing.
     ce2_clear: Option<Ce2ClearWindow>,
-    /// Reference count of active client sessions holding GSP P0 perf boost.
-    boost_clients: u32,
     /// First arena context page of this lane (lane * MAX_CONTEXTS).
     page_base: usize,
     /// Hotpath counters for rate-limiting serial logs.
@@ -233,6 +247,7 @@ struct ServiceGpu<'s, 'a, 'x, 'y> {
     caller_pd: u32,
     session: &'s mut Session<'x, 'y>,
     channel: &'s mut V3FixtureChannel<'a>,
+    lane: Option<ProgramSlot>,
     bar0: &'s mut Bar0,
     clock: &'s mut GuardClock,
     vas: &'s mut DynamicVas,
@@ -273,7 +288,7 @@ impl ServiceGpu<'_, '_, '_, '_> {
             // SAFETY: every staged entry names pages whose bindings stay live until
             // the channel's work has completed (as for `release`).
             unsafe { self.channel.publish(self.bar0) }.map_err(|_| ())?;
-            if let Err(error) = check_events(self.session, self.bar0, self.clock) {
+            if let Err(error) = lane_events(self.session, self.bar0, self.clock, self.lane) {
                 log!("{} phase=ring_wait_events reason={:?} waited_ms={}", LABEL, error,
                     sex_pdx::get_ticks().wrapping_sub(first));
                 return Err(());
@@ -564,7 +579,9 @@ impl<'a> Service<'a> {
             irq,
             vram: None,
             ce2_clear: None,
-            boost_clients: 0,
+            slot: None,
+            dead: false,
+            stopped: false,
             page_base: 0,
             kick_count: 0,
             wait_done_count: 0,
@@ -588,20 +605,22 @@ impl<'a> Service<'a> {
 
     /// Put this service on arena lane `lane` (its own ring/status pages).
     #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
-    pub(super) fn on_lane(mut self, lane: usize) -> Self {
+    pub(super) fn on_lane(mut self: alloc::boxed::Box<Self>, lane: usize) -> alloc::boxed::Box<Self> {
         assert!(lane < MAX_LANES);
         self.page_base = lane * MAX_CONTEXTS;
         self
     }
 
     #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
-    pub(super) fn attach_vram_pool(&mut self, pool: alloc::boxed::Box<ProgramVram>, slot: ProgramSlot) {
+    pub(super) fn attach_vram_pool(&mut self, pool: SharedVram, slot: ProgramSlot) {
         log!(
-            "{} phase=vram_pool base={:#x} bytes={:#x}",
+            "{} phase=vram_pool slot={} base={:#x} bytes={:#x}",
             LABEL,
-            pool.pool().start,
-            pool.total_bytes()
+            slot.index(),
+            pool.borrow().pool().start,
+            pool.borrow().total_bytes()
         );
+        self.slot = Some(slot);
         self.vram = Some((pool, slot));
     }
 
@@ -616,7 +635,7 @@ impl<'a> Service<'a> {
             {
                 self.channel.reset_release_word(fence_slot);
                 self.ce2_clear = Some(Ce2ClearWindow {
-                    phys_base: pool.pool().start,
+                    phys_base: pool.borrow().pool().start,
                     va_base,
                     fence_slot,
                     next_fence: 1,
@@ -625,7 +644,7 @@ impl<'a> Service<'a> {
                     "{} phase=vram_ce2_clear va_base={:#x} phys_base={:#x} fence_slot={}",
                     LABEL,
                     va_base,
-                    pool.pool().start,
+                    pool.borrow().pool().start,
                     fence_slot
                 );
             }
@@ -666,7 +685,8 @@ impl<'a> Service<'a> {
             unsafe {
                 addr_of_mut!((*s).head).write_volatile(self.queues.head(c.slot).unwrap_or(0));
                 addr_of_mut!((*s).completed).write_volatile(self.completed(k));
-                addr_of_mut!((*s).lost).write_volatile(self.queues.lost(c.slot).unwrap_or(0));
+                addr_of_mut!((*s).lost).write_volatile(
+                    if self.dead { LOST_FAULT } else { self.queues.lost(c.slot).unwrap_or(0) });
                 addr_of_mut!((*s).awake).write_volatile(0);
             }
         }
@@ -679,7 +699,7 @@ impl<'a> Service<'a> {
     #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
     pub(super) fn refresh_status(&self) -> bool {
         self.publish_status();
-        (0..MAX_CONTEXTS).any(|k| {
+        !self.dead && (0..MAX_CONTEXTS).any(|k| {
             self.contexts[k].is_some_and(|c| {
                 !c.is_bind && self.completed(k) < self.queues.sealed(c.slot).unwrap_or(0)
             })
@@ -702,7 +722,7 @@ impl<'a> Service<'a> {
             return false;
         };
         let v3::Call::WaitPoint { context, point } = call else { return false };
-        if !self.live || !v3::pd_may(&call, m.caller_pd) {
+        if !self.live || self.dead || !v3::pd_may(&call, m.caller_pd) {
             return false;
         }
         let Some((k, c)) = self.context_for(m, context) else { return false };
@@ -729,7 +749,7 @@ impl<'a> Service<'a> {
         if self.waiters.iter().all(Option::is_none) {
             return;
         }
-        let faulted = check_events(session, bar0, clock).err();
+        let faulted = if self.dead { None } else { lane_events(session, bar0, clock, self.slot).err() };
         if let Some(error) = &faulted {
             log!("{} phase=wait_events reason={:?}", LABEL, error);
         }
@@ -741,7 +761,7 @@ impl<'a> Service<'a> {
                 .find_map(|k| self.contexts[k].filter(|c| c.token == w.token).map(|c| (k, c.slot)));
             let answer = match at {
                 None => v3::STALE,
-                Some(_) if faulted.is_some() => v3::LOST,
+                Some(_) if self.dead || faulted.is_some() => v3::LOST,
                 Some((_, slot)) if self.queues.lost(slot).unwrap_or(1) != 0 => v3::LOST,
                 Some((k, _)) if self.completed(k) >= w.point => {
                     self.time_late_wakes += u64::from(self.slept_out);
@@ -757,18 +777,41 @@ impl<'a> Service<'a> {
         }
     }
 
-    /// The serve loop's sleep while the GPU owes work: up to 1 ms, ended early by
-    /// a message or the completion interrupt. False: nothing in flight, so the
-    /// loop takes its ordinary long sleep.
+    /// This lane's channel faulted. Every program on it learns that it is lost, now,
+    /// from its status page; other lanes are not touched.
     #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
-    pub(super) fn idle(&mut self, bar0: &mut Bar0, clock: &mut GuardClock) -> bool {
-        if !self.refresh_status() && self.waiters.iter().all(Option::is_none) {
-            self.slept_out = false;
-            return false;
-        }
-        let step = self.wait_step(bar0, clock, 1);
-        self.slept_out = step == Some(true);
-        step.is_some()
+    pub(super) fn mark_dead(&mut self) {
+        self.dead = true;
+        self.publish_status();
+    }
+
+    /// The faulted channel is verified stopped and freed: its programs' memory can go back.
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn mark_stopped(&mut self) {
+        self.stopped = true;
+    }
+
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn has_waiters(&self) -> bool {
+        self.waiters.iter().any(Option::is_some)
+    }
+
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn serves(&self, pd: u32) -> bool {
+        self.client_idx(pd).is_some()
+    }
+
+    /// The serve loop's sleep while the GPU owes work: up to 1 ms, ended early by
+    /// a message or the completion interrupt. Some(true): it ran out. None: the
+    /// clock or timer failed.
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn doze(&mut self, bar0: &mut Bar0, clock: &mut GuardClock) -> Option<bool> {
+        self.wait_step(bar0, clock, 1)
+    }
+
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn set_slept_out(&mut self, slept_out: bool) {
+        self.slept_out = slept_out;
     }
 
     fn client_idx(&self, caller: u32) -> Option<usize> {
@@ -830,6 +873,11 @@ impl<'a> Service<'a> {
         }
         let is_client = self.client_idx(m.caller_pd).is_some();
         let mine = |epoch: u64| is_client && epoch == self.epoch;
+        if self.dead && is_client && matches!(call, v3::Call::CtxCreate { .. } | v3::Call::Kick { .. }
+            | v3::Call::WaitPoint { .. } | v3::Call::VramAlloc { .. } | v3::Call::MemPin { .. })
+        {
+            return v3::LOST;
+        }
         match call {
             v3::Call::Open => {
                 if is_client {
@@ -876,7 +924,7 @@ impl<'a> Service<'a> {
                     if let Some(idx) = self.client_idx(m.caller_pd) {
                         let already_boosted = self.clients[idx].is_some_and(|c| c.boosted);
                         if !already_boosted {
-                            let ok = if self.boost_clients == 0 {
+                            let ok = if BOOSTS.load(Ordering::Relaxed) == 0 {
                                 let res = session.set_perf_boost(
                                     bar0,
                                     clock,
@@ -895,7 +943,7 @@ impl<'a> Service<'a> {
                                 if let Some(c) = self.clients[idx].as_mut() {
                                     c.boosted = true;
                                 }
-                                self.boost_clients = self.boost_clients.saturating_add(1);
+                                BOOSTS.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     }
@@ -967,7 +1015,7 @@ impl<'a> Service<'a> {
                 if !mine(epoch) {
                     return v3::STALE;
                 }
-                self.vram.as_ref().map_or(0, |(pool, _)| pool.used_bytes())
+                self.vram.as_ref().map_or(0, |(pool, _)| pool.borrow().used_bytes())
             }
             v3::Call::Telemetry { epoch } => {
                 if epoch != 0 && epoch != self.epoch {
@@ -978,15 +1026,15 @@ impl<'a> Service<'a> {
                     .unwrap_or(0);
                 let (vram_used_mib, vram_total_mib) = match self.vram.as_ref() {
                     Some((pool, _)) => (
-                        (pool.used_bytes() >> 20).min(u64::from(u16::MAX)) as u16,
-                        (pool.total_bytes() >> 20).min(u64::from(u16::MAX)) as u16,
+                        (pool.borrow().used_bytes() >> 20).min(u64::from(u16::MAX)) as u16,
+                        (pool.borrow().total_bytes() >> 20).min(u64::from(u16::MAX)) as u16,
                     ),
                     None => (0, 0),
                 };
                 let (nvdec, nvenc, ofa) = super::video_engines();
                 v3::Telemetry {
                     temp_c,
-                    boosted: (self.boost_clients > 0) as u8,
+                    boosted: (BOOSTS.load(Ordering::Relaxed) > 0) as u8,
                     nvdec: nvdec as u8,
                     nvenc: nvenc as u8,
                     ofa: ofa as u8,
@@ -1074,13 +1122,16 @@ impl<'a> Service<'a> {
         limit_ms: u64,
     ) -> bool {
         let Some(c) = self.contexts[k] else { return true };
-        if c.is_bind {
+        if c.is_bind || self.stopped {
             return true;
+        }
+        if self.dead {
+            return false;
         }
         let sealed = self.queues.sealed(c.slot).unwrap_or(0);
         let started = sex_pdx::get_ticks();
         while self.completed(k) < sealed && sex_pdx::get_ticks().wrapping_sub(started) < limit_ms {
-            let _ = check_events(session, bar0, clock);
+            let _ = lane_events(session, bar0, clock, self.slot);
             let _ = self.wait_step(bar0, clock, WAIT_SLEEP_MS);
         }
         self.completed(k) >= sealed
@@ -1192,12 +1243,13 @@ impl<'a> Service<'a> {
             return v3::DENIED;
         }
         let (dirty, slot) = {
-            let Some((pool, slot)) = self.vram.as_mut() else {
+            let Some((pool, slot)) = self.vram.as_ref() else {
                 return v3::UNSUPPORTED;
             };
             let slot = *slot;
             let bytes = pages * PAGE;
-            match pool.alloc(slot, bytes) {
+            let taken = pool.borrow_mut().alloc(slot, bytes);
+            match taken {
                 Ok(d) => (d, slot),
                 Err(_) => return v3::BUSY,
             }
@@ -1209,8 +1261,8 @@ impl<'a> Service<'a> {
             let ce2 = self.ce2_clear.as_mut().unwrap();
             let fence_slot = ce2.fence_slot;
             let Some(fence_va) = self.channel.release_va_for(fence_slot) else {
-                if let Some((pool, _)) = self.vram.as_mut() {
-                    pool.free_extent(slot, extent.start, bytes);
+                if let Some((pool, _)) = self.vram.as_ref() {
+                    pool.borrow_mut().free_extent(slot, extent.start, bytes);
                 }
                 return v3::LOST;
             };
@@ -1273,8 +1325,8 @@ impl<'a> Service<'a> {
         let alloc = match clear_res {
             Ok(a) => a,
             Err(e) => {
-                if let Some((pool, _)) = self.vram.as_mut() {
-                    pool.free_extent(slot, extent.start, bytes);
+                if let Some((pool, _)) = self.vram.as_ref() {
+                    pool.borrow_mut().free_extent(slot, extent.start, bytes);
                 }
                 log!(
                     "{} phase=vram_refused step=clear mode={} caller={} bytes={:#x} err={:?}",
@@ -1289,12 +1341,12 @@ impl<'a> Service<'a> {
         };
         let alloc_pages = alloc.pages();
         let Some(object) = self.pins.insert_vram(caller, extent.start, alloc_pages) else {
-            if let Some((pool, _)) = self.vram.as_mut() {
-                pool.free_extent(slot, extent.start, bytes);
+            if let Some((pool, _)) = self.vram.as_ref() {
+                pool.borrow_mut().free_extent(slot, extent.start, bytes);
             }
             return v3::BUSY;
         };
-        let used = self.vram.as_ref().map_or(0, |(pool, _)| pool.used_bytes());
+        let used = self.vram.as_ref().map_or(0, |(pool, _)| pool.borrow().used_bytes());
         log!(
             "{} phase=vram_alloc object={} caller={} phys={:#x} pages={} used={:#x} clear={}",
             LABEL,
@@ -1320,11 +1372,11 @@ impl<'a> Service<'a> {
             Err(UnpinError::Stale) => return v3::STALE,
             Err(UnpinError::Busy) => return v3::BUSY,
         };
-        if let Some((pool, slot)) = self.vram.as_mut() {
-            let freed = pool.free_extent(*slot, pin.device_address, pin.pages * PAGE);
+        if let Some((pool, slot)) = self.vram.as_ref() {
+            let freed = pool.borrow_mut().free_extent(*slot, pin.device_address, pin.pages * PAGE);
             log!(
                 "{} phase=vram_free object={} phys={:#x} pages={} chunks={} used={:#x}",
-                LABEL, object, pin.device_address, pin.pages, freed, pool.used_bytes()
+                LABEL, object, pin.device_address, pin.pages, freed, pool.borrow().used_bytes()
             );
         }
         0
@@ -1390,7 +1442,7 @@ impl<'a> Service<'a> {
         caller_pd: u32,
         slot: usize,
     ) -> u64 {
-        if let Err(error) = check_events(session, bar0, clock) {
+        if let Err(error) = lane_events(session, bar0, clock, self.slot) {
             log!("{} phase=kick_events reason={:?}", LABEL, error);
             return v3::LOST;
         }
@@ -1437,6 +1489,7 @@ impl<'a> Service<'a> {
             caller_pd,
             session,
             channel: &mut self.channel,
+            lane: self.slot,
             bar0,
             clock,
             vas: &mut self.vas,
@@ -1590,7 +1643,7 @@ impl<'a> Service<'a> {
             if self.queues.lost(slot).unwrap_or(0) != 0 {
                 return v3::LOST;
             }
-            if let Err(error) = check_events(session, bar0, clock) {
+            if let Err(error) = lane_events(session, bar0, clock, self.slot) {
                 log!("{} phase=wait_events point={} reason={:?}", LABEL, point, error);
                 return v3::LOST;
             }
@@ -1669,8 +1722,7 @@ impl<'a> Service<'a> {
                     c.boosted = false;
                 }
             }
-            self.boost_clients = self.boost_clients.saturating_sub(1);
-            if self.boost_clients == 0 {
+            if BOOSTS.fetch_sub(1, Ordering::Relaxed) == 1 {
                 let res = session.set_perf_boost(
                     bar0,
                     clock,
@@ -1741,8 +1793,8 @@ impl<'a> Service<'a> {
             for &obj in &objects[..count] {
                 if let Some(pin) = self.pins.get(obj) {
                     if pin.is_vram {
-                        if let Some((pool, slot)) = self.vram.as_mut() {
-                            let freed = pool.free_extent(*slot, pin.device_address, pin.pages * PAGE);
+                        if let Some((pool, slot)) = self.vram.as_ref() {
+                            let freed = pool.borrow_mut().free_extent(*slot, pin.device_address, pin.pages * PAGE);
                             log!(
                                 "{} phase=vram_free object={} phys={:#x} pages={} chunks={} why={}",
                                 LABEL, pin.object, pin.device_address, pin.pages, freed, why
@@ -1791,7 +1843,7 @@ impl<'a> Service<'a> {
             caller,
             self.pins.pin_count(),
             self.active_client_count(),
-            self.boost_clients,
+            BOOSTS.load(Ordering::Relaxed),
             unwatched,
             sex_pdx::get_ticks().wrapping_sub(started)
         );

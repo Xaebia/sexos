@@ -12,11 +12,14 @@
 //! torn down by firmware. What remains is a service-side decision:
 //!
 //! * the notice names exactly one of our chids -> quarantine that one lane and
-//!   never run on its channel again before a verified teardown/rebuild;
-//! * anything else (another chid, another engine or exception, a queued MMU
-//!   notice, a malformed notice) -> the global path in `servers/sexgpu-nv`
-//!   (`reset.rs`: FLR + fresh epoch, or D3cold), because nothing here may
-//!   pretend that it can attribute the fault to one lane.
+//!   never run on its channel again before a verified teardown/rebuild. The
+//!   exception number does not matter: Nouveau's `r535_gsp_msg_rc_triggered`
+//!   (Linux 6.13, `nvkm/subdev/gsp/r535.c`) also looks up the channel by chid
+//!   alone and marks only that channel dead, for every exception type;
+//! * a queued MMU notice names nobody. Nouveau ignores it (`r535_gsp_msg_mmu_fault_queued`);
+//!   the robust-channel notice with the chid follows -> wait for that one;
+//! * anything else (a chid that is not ours, a malformed notice) -> the global
+//!   path, because nothing here may pretend that it can attribute the fault.
 //!
 //! These tests prove routing arithmetic and state bookkeeping only. Whether
 //! the other lanes really keep completing, and whether a quarantined lane can
@@ -51,31 +54,30 @@ pub const FIFO_FAULT_TYPE_ENGINE: u32 = 1;
 /// What this service should do with one fault notice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultRoute {
-    /// Xid 13 on a chid and engine that name exactly one program slot.
+    /// A robust-channel notice whose chid names exactly one program slot.
     /// GSP-RM has already run the channel teardown; quarantine this lane's
     /// channel and its clients only. Other lanes must be allowed to continue.
     Lane(ProgramSlot),
+    /// A page fault was queued; the notice naming its channel follows.
+    Pending,
     /// Not attributable to exactly one of our lanes: use the global path.
     Global,
 }
 
-/// Route one notice. Only the exact Xid 13 / GR0 shape on one of our program
-/// chids is lane-scoped. The TSG scope value is accepted because the observed
-/// notice had it: sexgpu-nv allocates one channel per program tree, so a
-/// channel's TSG notification can only name this lane's own channel. Every
-/// other combination is deliberately fail-closed to [`FaultRoute::Global`].
+/// Route one notice by its chid. The scope value (channel or TSG) does not
+/// matter: sexgpu-nv allocates one channel per program tree, so a TSG
+/// notification can only name this lane's own channel.
 pub fn route(notice: &FaultNotice) -> FaultRoute {
     match *notice {
-        FaultNotice::Recovery { engine, chid, exception, scope, .. }
-            if exception == XID_GR_EXCEPTION
-                && engine == RM_ENGINE_TYPE_GR0
-                && (scope == RC_NOTIFIER_SCOPE_CHANNEL || scope == RC_NOTIFIER_SCOPE_TSG) =>
+        FaultNotice::Recovery { chid, scope, .. }
+            if scope == RC_NOTIFIER_SCOPE_CHANNEL || scope == RC_NOTIFIER_SCOPE_TSG =>
         {
             match ProgramSlot::from_chid(chid) {
                 Some(slot) => FaultRoute::Lane(slot),
                 None => FaultRoute::Global,
             }
         }
+        FaultNotice::MmuFaultQueued => FaultRoute::Pending,
         _ => FaultRoute::Global,
     }
 }
@@ -84,7 +86,9 @@ pub fn route(notice: &FaultNotice) -> FaultRoute {
 /// v3 call that returned `LOST` must have been a `WaitPoint` (re-issuing a
 /// WaitPoint is read-only at the protocol level; re-issuing a Kick would not be).
 pub fn lab_retry_eligible(notice: &FaultNotice, lane: ProgramSlot, waitpoint: bool) -> bool {
-    waitpoint && route(notice) == FaultRoute::Lane(lane)
+    let gr = matches!(notice, FaultNotice::Recovery { engine, exception, .. }
+        if *engine == RM_ENGINE_TYPE_GR0 && *exception == XID_GR_EXCEPTION);
+    waitpoint && gr && route(notice) == FaultRoute::Lane(lane)
 }
 
 /// Per-lane quarantine bookkeeping. This is a model of the routing state a
@@ -121,7 +125,7 @@ impl LaneQuarantine {
                 self.quarantined[slot.index() as usize] = true;
                 Some(slot)
             }
-            FaultRoute::Global => None,
+            FaultRoute::Pending | FaultRoute::Global => None,
         }
     }
 
@@ -205,20 +209,18 @@ mod tests {
     }
 
     #[test]
-    fn only_the_engine_one_gr_exception_shape_is_lane_scoped() {
-        let other_engine = FaultNotice::Recovery {
-            engine: 2, chid: 48, exception: 13, scope: 1, partition: 233,
-        };
-        let other_exception = FaultNotice::Recovery {
-            engine: 1, chid: 48, exception: 31, scope: 1, partition: 233,
-        };
+    fn the_chid_alone_names_the_lane() {
+        let slot = ProgramSlot::new(1).unwrap();
+        // 31 = page fault, 32 = bad push buffer, 109 = context switch timeout.
+        for (engine, exception) in [(1, 13), (1, 31), (1, 32), (2, 31), (1, 109)] {
+            let notice = FaultNotice::Recovery { engine, chid: 48, exception, scope: 1, partition: 233 };
+            assert_eq!(route(&notice), FaultRoute::Lane(slot), "{notice:?}");
+        }
         let other_scope = FaultNotice::Recovery {
             engine: 1, chid: 48, exception: 13, scope: 2, partition: 233,
         };
-        for notice in [other_engine, other_exception, other_scope] {
-            assert_eq!(route(&notice), FaultRoute::Global, "{notice:?}");
-        }
-        assert_eq!(route(&FaultNotice::MmuFaultQueued), FaultRoute::Global);
+        assert_eq!(route(&other_scope), FaultRoute::Global);
+        assert_eq!(route(&FaultNotice::MmuFaultQueued), FaultRoute::Pending);
         assert_eq!(route(&FaultNotice::Malformed { event: 0x1004, bytes: 0, result: 1 }),
                    FaultRoute::Global);
         // The x17 Xid 13 error-log record had chid 0xffffffff (and runlist

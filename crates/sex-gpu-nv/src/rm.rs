@@ -319,6 +319,9 @@ impl<'m, 'a> Session<'m, 'a> {
     /// new `poll_events` surface the next notice.
     pub fn take_first_fault(&mut self) -> Option<FaultNotice> { self.first_fault.take() }
 
+    /// Forget the first firmware error log too, so the next fault's text is kept.
+    pub fn take_first_error_log(&mut self) -> Option<ErrorLog> { self.first_error_log.take() }
+
     /// Service a bounded number of unsolicited GSP messages between RPCs.
     /// Reaching `limit` makes no claim about the rest of the queue. A timeout
     /// or protocol error leaves the transport unusable until verified reset.
@@ -351,8 +354,11 @@ impl<'m, 'a> Session<'m, 'a> {
                      half: usize) -> Result<(), Error> {
         let payload = &self.mem.scratch[half..half + message.len];
         self.other_events = self.other_events.saturating_add(1);
-        if self.first_fault.is_none() {
-            self.first_fault = FaultNotice::decode(message.function, message.result, payload);
+        // A page fault arrives as an empty MMU notice and then the robust-channel
+        // notice that names the channel: the one with the name is kept.
+        if matches!(self.first_fault, None | Some(FaultNotice::MmuFaultQueued)) {
+            self.first_fault = FaultNotice::decode(message.function, message.result, payload)
+                .or(self.first_fault);
         }
         if self.first_error_log.is_none() {
             self.first_error_log = ErrorLog::decode(message.function, payload);
