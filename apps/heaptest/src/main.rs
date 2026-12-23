@@ -37,6 +37,54 @@ fn fresh_pages() -> Result<u64, &'static str> {
     Ok(m.base)
 }
 
+/// Worker of `lazy_pages`: the first to touch 16 reserved pages, one word on each.
+static TOUCHED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+extern "C" fn toucher(base: u64) -> ! {
+    for i in 0..16 { unsafe { core::ptr::write_volatile((base + i * memory::PAGE) as *mut u64, 0x7700 + i) } }
+    sex_pdx::program_threads::exit(TOUCHED.as_ptr())
+}
+
+/// First-touch memory: reserving costs no frames, a page is zero when first touched (by
+/// the main task or a worker), keeps what is written, and reads zero again after its
+/// frame is given back. Free pages at the start, after touching and after giving back.
+fn lazy_pages() -> Result<(u64, [u64; 3]), &'static str> {
+    const PAGES: u64 = 16 * 1024; // 64 MiB of address space
+    const STEP: usize = 16;
+    let free = || sex_pdx::system_stats::overview().map_or(0, |o| o.free_pages);
+    let word = |va: u64| va as *mut u64;
+    if memory::reserve(0) != Err(memory::INVALID) { return Err("empty reserve accepted"); }
+    let start = free();
+    let first = memory::reserve(16).map_err(|_| "reserve refused")?;
+    let base = memory::reserve(PAGES).map_err(|_| "64 MiB reserve refused")?;
+    if base + PAGES * memory::PAGE != first { return Err("reserved ranges do not join"); }
+    // A worker is first to touch the upper 16 pages, on a stack from the heap.
+    let stack = alloc::vec![0u8; 64 * 1024];
+    let top = ((stack.as_ptr() as u64 + stack.len() as u64) & !15) - 8;
+    sex_pdx::program_threads::spawn(toucher as usize as u64, top, first).map_err(|_| "no worker")?;
+    while TOUCHED.load(core::sync::atomic::Ordering::Acquire) == 0 { sex_pdx::program_threads::wait_for(TOUCHED.as_ptr(), 0, 100); }
+    TOUCHED.store(0, core::sync::atomic::Ordering::Release);
+    for i in 0..16 { if unsafe { word(first + i * memory::PAGE).read_volatile() } != 0x7700 + i { return Err("worker's first touch lost data"); } }
+    // The main task touches every 16th page of the rest.
+    let pages = || (0..PAGES).step_by(STEP).map(|p| base + p * memory::PAGE);
+    for va in pages() {
+        if unsafe { word(va).read_volatile() } != 0 { return Err("reserved page was not zero"); }
+        unsafe { word(va).write_volatile(va) };
+    }
+    if pages().any(|va| unsafe { word(va).read_volatile() } != va) { return Err("reserved page lost data"); }
+    let touched = free();
+    // Ranges outside the reservation are refused: below it, unaligned, the guard page.
+    let outside = [(base - memory::PAGE, 1), (base + 1, 1), (first + 16 * memory::PAGE, 1), (base, PAGES + 17), (base, 0)];
+    if outside.iter().any(|(va, n)| memory::decommit(*va, *n) != Err(memory::INVALID)) { return Err("decommit outside the reservation accepted"); }
+    // Touched and untouched pages go back together; all read zero and take data again.
+    if memory::decommit(base, PAGES + 16).is_err() { return Err("decommit refused"); }
+    let after = free();
+    if pages().chain((0..16).map(|i| first + i * memory::PAGE)).any(|va| unsafe { word(va).read_volatile() } != 0) { return Err("page not zero after decommit"); }
+    unsafe { word(base).write_volatile(7) };
+    if unsafe { word(base).read_volatile() } != 7 { return Err("page lost data after decommit"); }
+    if memory::decommit(base, PAGES + 16).is_err() || memory::decommit(base, PAGES + 16).is_err() { return Err("second decommit refused"); }
+    Ok((base, [start, touched, after]))
+}
+
 /// MiB a normal run fills: past the old fixed window, and small enough that every
 /// program row can do it at once on a 512 MiB machine.
 const TARGET_MIB: usize = 12;
@@ -62,6 +110,8 @@ fn fill(limit: usize) -> Result<usize, &'static str> {
 fn run(task: u32) -> Result<(String, usize, usize, usize), &'static str> {
     if memory::pressure() > memory::PRESSURE_CRITICAL { return Err("unknown memory pressure"); }
     fresh_pages()?;
+    let (base, free) = lazy_pages()?;
+    sex_pdx::serial_record!("[heaptest.lazy] task={} base={:#x} free_start={} free_touched={} free_after={}", task, base, free[0], free[1], free[2]);
     // Ordinary use: a growing vector, a boxed buffer, a map, formatted text.
     let mut squares: Vec<u64> = Vec::new();
     for i in 0..200_000u64 { squares.push(i * i ^ task as u64); }

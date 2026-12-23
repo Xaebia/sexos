@@ -1562,7 +1562,9 @@ fn clean_release(
     log!("[nvidia.release] begin caller={} generation={}", request.caller_pd, request.arg1);
     RELEASE_CALLER.store(request.caller_pd, core::sync::atomic::Ordering::Relaxed);
     if let Err(error) = reload::unload(session, bar0, chip, baseline, bios, unload) {
-        log!("[nvidia.release] stopped reason={:?} holding=1 pool=retained", error);
+        let (function, client, object, cmd) = sex_gpu_nv::rm::last_timeout();
+        log!("[nvidia.release] stopped reason={:?} holding=1 pool=retained rpc_timeout function={} client={:#x} object={:#x} cmd={:#x}",
+            error, function, client, object, cmd);
         park()
     }
     match c::lease_release(n::SLOT) {

@@ -247,9 +247,9 @@ pub struct pollfd { pub fd: c_int, pub events: i16, pub revents: i16 }
 #[no_mangle]
 pub unsafe extern "C" fn poll(fds: *mut pollfd, n: usize, timeout: c_int) -> c_int { ret(unsafe { sys_poll(fds, n, timeout) } as i64) as c_int }
 
+variadic! { 2; all();
 /// `F_GETFL` / `F_SETFL`, `F_DUPFD*`, `F_GETFD`/`F_SETFD`, and `F_GETLK`/`F_SETLK`/`F_SETLKW`.
-#[no_mangle]
-pub unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, mut ap: ...) -> c_int {
+pub unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int; mut ap) -> c_int {
     const F_GETFD: c_int = 1;
     const F_SETFD: c_int = 2;
     const F_GETLK: c_int = 5;
@@ -283,7 +283,7 @@ pub unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, mut ap: ...) -> c_int {
     // F_DUPFD (0), F_SETFL (4) and F_DUPFD_CLOEXEC (1030) take an int.
     let arg = if matches!(cmd, 0 | 4 | 1030) { unsafe { ap.next_arg::<c_int>() } } else { 0 };
     ret(unsafe { sys_fcntl(fd, cmd, arg) } as i64) as c_int
-}
+} }
 
 #[no_mangle]
 pub unsafe extern "C" fn socketpair(domain: c_int, kind: c_int, protocol: c_int, sv: *mut c_int) -> c_int {

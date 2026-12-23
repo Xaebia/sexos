@@ -116,12 +116,11 @@ pub unsafe extern "C" fn strtof_l(s: *const c_char, end: *mut *mut c_char, _l: l
 pub unsafe extern "C" fn strtold_l(_s: *const c_char, _end: *mut *mut c_char, _l: locale_t) {
     core::arch::naked_asm!(
         "sub rsp, 24",
-        "call {strtod}",
+        "call strtod",
         "movsd qword ptr [rsp], xmm0",
         "fld qword ptr [rsp]",
         "add rsp, 24",
         "ret",
-        strtod = sym crate::stdlib::strtod,
     );
 }
 
@@ -414,9 +413,9 @@ pub unsafe extern "C" fn __assert_fail(expr: *const c_char, file: *const c_char,
     unsafe { crate::abort() }
 }
 
+variadic! { 1; any(target_os = "none", target_os = "hermit");
 /// `syscall()`: futex calls C++'s atomics make plus safe POSIX ports (`clock_gettime`, `gettid`, `epoll_*`, `eventfd`, `pipe2`, `getdents64`, `getrandom`).
-#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
-pub unsafe extern "C" fn syscall(n: c_long, mut args: ...) -> c_long {
+pub unsafe extern "C" fn syscall(n: c_long; mut args) -> c_long {
     const SYS_FUTEX: c_long = 202;
     const SYS_CLOCK_GETTIME: c_long = 228;
     #[cfg(target_os = "hermit")] const SYS_GETTID: c_long = 186;
@@ -508,7 +507,7 @@ pub unsafe extern "C" fn syscall(n: c_long, mut args: ...) -> c_long {
         }
         _ => { crate::set_errno(crate::ENOSYS); -1 }
     }
-}
+} }
 
 #[cfg(test)]
 mod tests {
