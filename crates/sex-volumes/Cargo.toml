@@ -6,3 +6,8 @@ license = "GPL-3.0-only"
 
 [lib]
 path = "src/lib.rs"
+
+[dependencies]
+# btrfs compressed extents (zlib, zstd); LZO is our own (src/lzo.rs).
+miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
+ruzstd = { version = "=0.9.1", default-features = false }

@@ -235,6 +235,7 @@ pub(crate) unsafe fn desktop_shortcut(code:u8,value:u64)->bool {
                     if modifier || value!=1{return true;}
                     // Desktop function keys retain their existing Shell actions.
                     if matches!(code,0x0f|0x29|0x3b..=0x3e|0x41..=0x44|0x46|0x52|0x57|0x58|0x59){return false;}
+                    session_used(destination.subject.pd,destination.subject.task);
                     // Ctrl shortcuts follow the letter on the key under the active layout.
                     let shortcut=if APP_MODIFIERS.key(code).control{keyboard_layout::shortcut_code(code)}else{code};
                     let Some(normalized)=app_input_key_code(destination,shortcut) else{return true};
@@ -273,6 +274,7 @@ pub(crate) unsafe fn desktop_shortcut(code:u8,value:u64)->bool {
                     if modifier&&value==1{program_held_note(code,APP_MODIFIERS.key(code),destination);}
                     if modifier || value!=1{return true;}
                     if desktop_key{return false;}
+                    session_used(destination.subject.pd,destination.subject.task);
                     let shortcut=if APP_MODIFIERS.key(code).control{keyboard_layout::shortcut_code(code)}else{code};
                     if let Some(changed)=keyboard_layout::compose(APP_MODIFIERS.key(shortcut),code,|k|{APP_INPUT.push(app_input::Item{destination,input:app_input::Input::Key(k)});}){
                         if changed{keyboard_preedit_notice();}app_input_poll();return true;
