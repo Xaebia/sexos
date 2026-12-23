@@ -200,6 +200,9 @@ private:
         sexos_web_media_state now { };
         s_host.state(s_host.context, m_stream, &now);
         m_state = now;
+        // The first minutes of a stream leave a trace a second: what the host said last.
+        if (!(++m_polls % 64) && m_polls < 64 * 120)
+            WTFLogAlways("[web.media] poll=%u time=%.2f ready=%d ended=%d frame=%llu paused=%d", m_polls, now.time, now.ready, now.ended, static_cast<unsigned long long>(now.frame), m_paused);
         if (now.failed) {
             fail(now.failed == 2 ? MediaPlayer::NetworkState::NetworkError : (was.ready ? MediaPlayer::NetworkState::DecodeError : MediaPlayer::NetworkState::FormatError));
             return;
@@ -240,6 +243,7 @@ private:
 
     ThreadSafeWeakPtr<MediaPlayer> m_player;
     RunLoop::Timer m_poll;
+    unsigned m_polls { 0 };
     uint64_t m_stream { 0 };
     sexos_web_media_state m_state { };
     MediaPlayer::NetworkState m_networkState { MediaPlayer::NetworkState::Empty };
