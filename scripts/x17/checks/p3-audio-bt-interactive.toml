@@ -16,7 +16,7 @@ expect = ['ok=1 slot=1006']
 send = "hw cufflinks.audio.soak"
 wait = 6
 expect = ['codec=(sbc|aac).*dropouts=0.*underruns=0']
-forbid = ['dropouts=[1-9]', '(?i)panic']
+forbid = ['dropouts=[1-9]', 'underruns=[1-9]', '(?i)panic']
 
 [[step]]
 send = "hw cufflinks.voice.codec"

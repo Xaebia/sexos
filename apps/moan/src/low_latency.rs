@@ -5,7 +5,7 @@
 //! PDC delay lines live inside the pre-compiled [`AudioGraph`] (`max_block_size = 64`),
 //! so [`LowLatencyEngine::process_64`] performs zero heap allocations on the audio path.
 
-use crate::audio_graph::{stereo_to_pcm_frame, AudioGraph, GraphError, NodeId, StereoSample};
+use crate::audio_graph::{AudioGraph, GraphError, NodeId, StereoSample};
 use moan_core::Frame;
 
 /// Low-latency studio buffer quantum (64 stereo frames = ~1.33 ms at 48 kHz).
@@ -215,6 +215,9 @@ impl LowLatencyEngine {
     /// so the parallel dry path's automatic PDC compensation stays phase-coherent.
     pub fn new(config: LowLatencyConfig, extra_fx_latency_samples: usize) -> Result<Self, GraphError> {
         let mut graph = AudioGraph::new();
+        // Unity-gain master pass-through so toggling 64f <-> standard (1024f)
+        // never introduces a loudness step from soft-clipping.
+        graph.set_soft_clip_master(false);
         let input_node = graph.add_node(0);
         let fx_node = graph.add_node(extra_fx_latency_samples);
         let master_node = graph.add_node(0);
@@ -272,14 +275,13 @@ impl LowLatencyEngine {
     }
 
     /// Run one deterministic zero-alloc 64-frame DSP pass through the compiled [`AudioGraph`],
-    /// converting back to soft-clipped S16 stereo PCM and recording xrun/glitch counters.
-    pub fn process_64(
+    /// converting back to linearly clamped S16 stereo PCM (unity gain, matching standard
+    /// playback without soft-clip attenuation).
+    pub fn process_64_dsp(
         &mut self,
         input_pcm: &[Frame; BUFFER_FRAMES_64],
         out_pcm: &mut [Frame; BUFFER_FRAMES_64],
-        ring_room_before: usize,
-        render_ticks: u64,
-    ) -> Result<LowLatencyMetrics, GraphError> {
+    ) -> Result<(), GraphError> {
         for (dst, &[l, r]) in self.scratch_in.iter_mut().zip(input_pcm.iter()) {
             *dst = [l as f32 / 32_768.0, r as f32 / 32_768.0];
         }
@@ -302,8 +304,24 @@ impl LowLatencyEngine {
             }
         })?;
         for (dst, &sample) in out_pcm.iter_mut().zip(master.iter()) {
-            *dst = stereo_to_pcm_frame(sample);
+            *dst = [
+                (sample[0] * 32_768.0).clamp(-32_768.0, 32_767.0) as i16,
+                (sample[1] * 32_768.0).clamp(-32_768.0, 32_767.0) as i16,
+            ];
         }
+        Ok(())
+    }
+
+    /// Run one deterministic zero-alloc 64-frame DSP pass through the compiled [`AudioGraph`],
+    /// converting back to linearly clamped S16 stereo PCM and recording xrun/glitch counters.
+    pub fn process_64(
+        &mut self,
+        input_pcm: &[Frame; BUFFER_FRAMES_64],
+        out_pcm: &mut [Frame; BUFFER_FRAMES_64],
+        ring_room_before: usize,
+        render_ticks: u64,
+    ) -> Result<LowLatencyMetrics, GraphError> {
+        self.process_64_dsp(input_pcm, out_pcm)?;
         let overrun = ring_room_before < BUFFER_FRAMES_64;
         self.metrics
             .record_block(out_pcm, overrun, render_ticks, self.config.budget_ticks);
@@ -430,5 +448,25 @@ mod tests {
         // Consumer drained ring dry with ample write room -> underrun ONLY.
         let m = engine.observe_live_block(&silent, 512, true, 1);
         assert_eq!((m.overruns, m.underruns), (1, 1));
+    }
+
+    #[test]
+    fn process_64_is_unity_passthrough_matching_standard_1024f() {
+        let cfg = authorize_low_latency_session(7, 7, true, 64, 48_000).unwrap();
+        let mut engine = LowLatencyEngine::new(cfg, 0).unwrap();
+        let mut input = [[0i16; 2]; BUFFER_FRAMES_64];
+        // Exercise 0 dBFS, -6 dBFS, -12 dBFS, negative full-scale, and zero.
+        let probe: [i16; 8] = [32_767, -32_768, 16_384, -16_384, 8_192, -8_192, 1_000, 0];
+        for (i, dst) in input.iter_mut().enumerate() {
+            let l = probe[i % probe.len()];
+            let r = probe[(i + 3) % probe.len()];
+            *dst = [l, r];
+        }
+        let mut out = [[0i16; 2]; BUFFER_FRAMES_64];
+        engine.process_64_dsp(&input, &mut out).unwrap();
+        assert_eq!(
+            out, input,
+            "64f low-latency pass-through must be unity gain matching standard 1024f playback"
+        );
     }
 }

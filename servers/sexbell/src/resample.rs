@@ -30,12 +30,13 @@ pub fn outputs(have: usize, frac: u32, step: u64, want: usize) -> usize {
 /// frame `i` through `read(i)`, of which `have` have arrived. Returns (input frames used
 /// up, new phase). Never more than `have` are used up: when downsampling steps past the
 /// end, the rest of the step stays in the phase and is skipped once those frames arrive.
+#[cfg(test)]
 pub fn mix_into(mix: &mut [[i32; 2]], n: usize, have: usize, frac: u32, step: u64, gain: i64, read: impl Fn(usize) -> [i16; 2]) -> (usize, u32) {
     let mut g = gain;
     mix_into_ramped(mix, n, have, frac, step, &mut g, gain, 0, read)
 }
 
-/// Same as [`mix_into`], except `*cur_gain` ramps toward `target_gain` by
+/// Mixes `n` output frames into `mix` while ramping `*cur_gain` toward `target_gain` by
 /// `step_per_sample` on every output frame so resampled streams share the exact same
 /// per-sample click-free ramp rate as native 48 kHz streams.
 #[allow(clippy::too_many_arguments)]

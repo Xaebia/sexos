@@ -536,10 +536,8 @@ mod guest {
             );
             // Poll the existing window with a short bound while sound is active;
             // toolkit App::next can wait indefinitely when there are no UI timers.
-            let responses = if playing || recording.is_some() || plugin.busy() || voice_job.is_some() {
-                app.present();
-                app.ui.tick(weft::sexos::now());
-                let mut out = Vec::new();
+            let responses = {
+                let std_block_frames = block.len();
                 let mut apply_visibility = |shown: bool| {
                     if window_shown == shown {
                         return;
@@ -556,37 +554,42 @@ mod guest {
                     ll_block_frames = if ll_cfg.is_low_latency_64() {
                         moan::low_latency::BUFFER_FRAMES_64
                     } else {
-                        block.len()
+                        std_block_frames
                     };
                     if let Some(eng) = ll_engine.as_mut() {
                         eng.set_enabled_64(ll_cfg.is_low_latency_64());
                     }
                 };
-                if let Some(e) =
-                    app.window
-                        .next_within(if (plugin.busy() || voice_job.is_some()) && !playing && recording.is_none() {
-                            20
-                        } else {
-                            4
-                        })
-                {
-                    match e {
-                        sex_app::Event::Hidden(_) => apply_visibility(false),
-                        sex_app::Event::Shown => apply_visibility(true),
-                        other => if let Some(ev) = weft::sexos::event(other) { out.extend(studio.handle_event(&mut app.ui, ev)); },
+                if playing || recording.is_some() || plugin.busy() || voice_job.is_some() {
+                    app.present();
+                    app.ui.tick(weft::sexos::now());
+                    let mut out = Vec::new();
+                    if let Some(e) =
+                        app.window
+                            .next_within(if (plugin.busy() || voice_job.is_some()) && !playing && recording.is_none() {
+                                20
+                            } else {
+                                4
+                            })
+                    {
+                        match e {
+                            sex_app::Event::Hidden(_) => apply_visibility(false),
+                            sex_app::Event::Shown => apply_visibility(true),
+                            other => if let Some(ev) = weft::sexos::event(other) { out.extend(studio.handle_event(&mut app.ui, ev)); },
+                        }
                     }
-                }
-                for _ in 0..64 {
-                    let Some(e) = app.window.poll() else { break };
-                    match e {
-                        sex_app::Event::Hidden(_) => apply_visibility(false),
-                        sex_app::Event::Shown => apply_visibility(true),
-                        other => if let Some(ev) = weft::sexos::event(other) { out.extend(studio.handle_event(&mut app.ui, ev)); },
+                    for _ in 0..64 {
+                        let Some(e) = app.window.poll() else { break };
+                        match e {
+                            sex_app::Event::Hidden(_) => apply_visibility(false),
+                            sex_app::Event::Shown => apply_visibility(true),
+                            other => if let Some(ev) = weft::sexos::event(other) { out.extend(studio.handle_event(&mut app.ui, ev)); },
+                        }
                     }
+                    out
+                } else {
+                    studio.next_with_visibility(&mut app, apply_visibility)
                 }
-                out
-            } else {
-                studio.next(&mut app)
             };
             let had_responses = !responses.is_empty();
             for r in responses {
@@ -1087,18 +1090,20 @@ mod guest {
                         {
                             if let Some(eng) = ll_engine.as_mut() {
                                 ll_in64.copy_from_slice(&block[..n]);
-                                let render_ticks = weft::sexos::now().saturating_sub(t_start);
-                                if ring_underrun {
-                                    eng.record_underrun(1);
-                                }
-                                let processed = eng
-                                    .process_64(&ll_in64, &mut ll_out64, room_left, render_ticks)
-                                    .is_ok();
+                                let processed = eng.process_64_dsp(&ll_in64, &mut ll_out64).is_ok();
                                 let src = if processed { &ll_out64[..] } else { &block[..n] };
                                 for (index, frame) in src.iter().enumerate() {
                                     history.write(moan::MAX_TRACKS, start + index, *frame);
                                 }
-                                s.write(src)
+                                let wrote = s.write(src);
+                                let render_ticks = weft::sexos::now().saturating_sub(t_start);
+                                eng.observe_live_block(
+                                    &src[..wrote],
+                                    room_left,
+                                    ring_underrun,
+                                    render_ticks,
+                                );
+                                wrote
                             } else {
                                 for (index, frame) in block[..n].iter().enumerate() {
                                     history.write(moan::MAX_TRACKS, start + index, *frame);
