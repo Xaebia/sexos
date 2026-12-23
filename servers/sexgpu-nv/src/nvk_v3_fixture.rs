@@ -39,7 +39,7 @@ use sex_gpu_nv::{
     rm::Session,
     vas_map::{
         DynamicVas, PageTablePool, PinTable, UnpinError, LEGACY_BIND_END, LEGACY_BIND_START,
-        MAX_PIN_PAGES, PAGE, VA_REPLAY_END, VA_REPLAY_START, VA_USABLE_END, VA_USABLE_START,
+        MAX_PIN_PAGES, PAGE, VA_OWN_END, VA_OWN_START, VA_REPLAY_END, VA_REPLAY_START, VA_USABLE_END, VA_USABLE_START,
     },
 };
 use sex_pdx::{
@@ -557,6 +557,7 @@ impl<'a> Service<'a> {
             Queues::new(Ranges {
                 usable: (VA_USABLE_START, VA_USABLE_END),
                 replay: (VA_REPLAY_START, VA_REPLAY_END),
+                own: (VA_OWN_START, VA_OWN_END),
             })
             .with_extra_range((LEGACY_BIND_START, LEGACY_BIND_END))
         } else {
@@ -564,6 +565,7 @@ impl<'a> Service<'a> {
             Queues::new(Ranges {
                 usable: (start, end),
                 replay: (LEGACY_BIND_START, LEGACY_BIND_END),
+                own: (0, 0),
             })
         };
         // Advertise ENGINE_BIND in NVK_DEVICE_INFO so Mesa NVK admits the device.
