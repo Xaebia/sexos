@@ -12,6 +12,7 @@
 use crate::boot::Memory;
 use crate::falcon::GSP;
 use crate::msgq::{self, Queues};
+use crate::program_slot::ProgramSlot;
 use crate::{regs, rd32, rd64, rpc, sequencer, wr32, Clock, Error, Mmio};
 
 /// `NVA06F_CTRL_CMD_SET_INTERLEAVE_LEVEL` (535.113.01 `ctrla06fgpfifo.h`): one level word.
@@ -287,6 +288,8 @@ pub struct Session<'m, 'a> {
     pub other_events: u32,
     first_fault: Option<FaultNotice>,
     first_error_log: Option<ErrorLog>,
+    /// One bit per program slot whose fault is already being dealt with.
+    settled: u8,
 }
 
 impl<'m, 'a> Session<'m, 'a> {
@@ -306,7 +309,7 @@ impl<'m, 'a> Session<'m, 'a> {
         let resume = sequencer::Resume { libos_bus: mem.libos.bus, app_version };
         let mut q = Queues::new(msgq::shared_layout());
         q.seq = cmdq_seq;
-        Session { mem, q, resume, saved: [0; 8], awaiting_reply: false, polls: DEFAULT_POLLS, other_events: 0, first_fault: None, first_error_log: None }
+        Session { mem, q, resume, saved: [0; 8], awaiting_reply: false, polls: DEFAULT_POLLS, other_events: 0, first_fault: None, first_error_log: None, settled: 0 }
     }
 
     /// This sticky record spans this Session only. No drain or health check is
@@ -358,22 +361,44 @@ impl<'m, 'a> Session<'m, 'a> {
         Ok(limit)
     }
 
+    fn latch(&mut self, notice: Option<FaultNotice>) {
+        if matches!(self.first_fault, None | Some(FaultNotice::MmuFaultQueued))
+            && !notice.is_some_and(|notice| self.is_settled(&notice))
+        {
+            self.first_fault = notice.or(self.first_fault);
+        }
+    }
+
+    fn is_settled(&self, notice: &FaultNotice) -> bool {
+        matches!(*notice, FaultNotice::Recovery { chid, .. }
+            if ProgramSlot::from_chid(chid).is_some_and(|slot| self.settled & (1 << slot.index()) != 0))
+    }
+
+    /// While `on`, further notices that name `slot`'s channel are repeats of a fault that
+    /// is being repaired and are dropped, so that they can neither fail the repair nor
+    /// hide another channel's fault (x17 v623: a repeat retired the lane, 2 of 2).
+    pub fn settle_slot(&mut self, slot: ProgramSlot, on: bool) {
+        let bit = 1u8 << slot.index();
+        if on { self.settled |= bit } else { self.settled &= !bit }
+        if self.first_fault.is_some_and(|notice| self.is_settled(&notice)) {
+            self.first_fault = None;
+        }
+    }
+
     fn observe_event(&mut self, m: &mut impl Mmio, c: &mut impl Clock, message: msgq::Rpc,
                      half: usize) -> Result<(), Error> {
         let payload = &self.mem.scratch[half..half + message.len];
         self.other_events = self.other_events.saturating_add(1);
         // A page fault arrives as an empty MMU notice and then the robust-channel
         // notice that names the channel: the one with the name is kept.
-        if matches!(self.first_fault, None | Some(FaultNotice::MmuFaultQueued)) {
-            self.first_fault = FaultNotice::decode(message.function, message.result, payload)
-                .or(self.first_fault);
-        }
+        let notice = FaultNotice::decode(message.function, message.result, payload);
         if self.first_error_log.is_none() {
             self.first_error_log = ErrorLog::decode(message.function, payload);
         }
         if message.function == rpc::EV_GSP_RUN_CPU_SEQUENCER {
             sequencer::run(m, c, payload, &self.resume, &mut self.saved)?;
         }
+        self.latch(notice);
         Ok(())
     }
 
@@ -1317,7 +1342,43 @@ mod fault_take_tests {
         assert_eq!(session.take_first_fault(), None);
         assert!(session.awaiting_reply);
     }
-}
+
+    #[test]
+    fn repeats_of_a_settled_fault_never_latch_or_hide_another_channel() {
+        extern crate std;
+        let scratch: &'static mut [u8] =
+            std::boxed::Box::leak(std::vec![0u8; 0].into_boxed_slice());
+        let mut mem = Memory {
+            fwsec: empty_dma(), booter: empty_dma(), rm_image: empty_dma(),
+            radix3_l0: empty_dma(), radix3_l1: empty_dma(), radix3_l2: empty_dma(),
+            signature: empty_dma(), bootloader: empty_dma(), wpr_meta: empty_dma(),
+            libos: empty_dma(), loginit: empty_dma(), logintr: empty_dma(),
+            logrm: empty_dma(), rmargs: empty_dma(), shm: empty_dma(), scratch,
+        };
+        let mut session = Session::new(&mut mem, 0, 0);
+        let fault = |slot: u8| FaultNotice::Recovery {
+            engine: 1, chid: u32::from(ProgramSlot::new(slot).unwrap().chid()),
+            exception: 31, scope: 1, partition: 233,
+        };
+        let one = ProgramSlot::new(1).unwrap();
+        session.latch(Some(fault(1)));
+        session.settle_slot(one, true);
+        assert_eq!(session.first_fault(), None);
+        session.latch(Some(fault(1)));
+        assert_eq!(session.first_fault(), None);
+        // The repeat's announcement is kept until a name or the serve loop clears it.
+        session.latch(Some(FaultNotice::MmuFaultQueued));
+        session.latch(Some(fault(1)));
+        assert_eq!(session.first_fault(), Some(FaultNotice::MmuFaultQueued));
+        session.latch(Some(fault(2)));
+        session.latch(Some(fault(1)));
+        assert_eq!(session.first_fault(), Some(fault(2)));
+        // A rebuilt channel's own fault counts again.
+        let _ = session.take_first_fault();
+        session.settle_slot(one, false);
+        session.latch(Some(fault(1)));
+        assert_eq!(session.first_fault(), Some(fault(1)));
+    }}
 
 /// Ampere hardware video decode engine (`NVC7B0_VIDEO_DECODER`).
 pub const AMPERE_NVDEC: u32 = 0xc7b0;
