@@ -50,13 +50,17 @@ fn main() {
             None => {
                 let started = std::time::Instant::now();
                 let mut a = app::App::new(true);
-                // `vegavis --server=http://HOST:PORT/v1 [--model=ID] [--soma-dir=DIR] [--quant=Q] [--rtx|--cpu] [--ask=Q] [CHAT.vegavis]`:
-                // the x17 check and Spindle can point it at a server or SOMA model folder without opening Settings.
+                // `vegavis --server=http://HOST:PORT/v1 [--model=ID] [--soma-dir DIR|--soma-dir=DIR] [--quant=Q] [--rtx|--cpu] [--ask=Q] [CHAT.vegavis]`:
+                // the x17 check and Spindle can point it at a server or granted SOMA folder (`--soma-dir @/models`) without opening Settings.
                 let mut soma_dir_changed = false;
                 let mut quant_pref: Option<String> = None;
-                for arg in std::env::args().skip(1) {
+                let mut args = std::env::args().skip(1);
+                while let Some(arg) = args.next() {
                     if let Some(url) = arg.strip_prefix("--server=") { a.set_server(url); }
                     else if let Some(dir) = arg.strip_prefix("--soma-dir=") { a.settings.soma_dir = dir.into(); soma_dir_changed = true; }
+                    else if arg == "--soma-dir" {
+                        if let Some(dir) = args.next() { a.settings.soma_dir = dir; soma_dir_changed = true; }
+                    }
                     else if let Some(q) = arg.strip_prefix("--quant=") { quant_pref = Some(q.into()); }
                     else if arg == "--rtx" || arg == "--backend=rtx" { a.settings.zebra_rtx = true; }
                     else if arg == "--cpu" || arg == "--backend=cpu" { a.settings.zebra_rtx = false; }
