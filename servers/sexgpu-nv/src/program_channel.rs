@@ -39,7 +39,7 @@ use sex_gpu_nv::pte::Aperture;
 use super::{
     compute_child::{command_spans, log_allocation_reply, reserve_route_for, CONTEXT_VA},
     graphics_fresh_vas::{
-        read, stage_pages, stop_fresh_gr_channel, wait_child_quiet,
+        read, stage_pages, stop_fresh_gr_channel, wait_child_quiet, GOLDEN_CHANNEL,
     },
     vtd_guard::{self, check_events, GuardClock},
     Bar0,
@@ -845,6 +845,23 @@ fn free_lane_object(session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut 
 
 #[cfg(feature = "nvk-program-service")]
 impl<'a> LiveNvkV3<'a> {
+    /// `bytes` (page multiple) from the END of the DMA tail, for PD53's own work
+    /// (Organza). The front stays for lane rebuilds. None when the tail is short.
+    #[allow(dead_code)]
+    pub(super) fn take_dma(&mut self, bytes: usize) -> Option<Dma<'static>> {
+        const KEEP: usize = 4 << 20;
+        let tail = self.host.dma_tail.take()?;
+        if bytes % PAGE != 0 || tail.cpu.len() < bytes + KEEP {
+            self.host.dma_tail = Some(tail);
+            return None;
+        }
+        let Dma { cpu, bus } = tail;
+        let cut = cpu.len() - bytes;
+        let (rest, mine) = cpu.split_at_mut(cut);
+        self.host.dma_tail = Some(Dma::new(rest, bus));
+        Some(Dma::new(mine, bus + cut as u64))
+    }
+
         /// Quiesce MSI, stop the live program channel, free its RM objects and
     /// tree in dependency order, and return its ProgramSlot claim only after
     /// every correlated FREE reply matched. On success the lane is left
@@ -935,6 +952,17 @@ impl<'a> LiveNvkV3<'a> {
             Ok(slot) => log!("{} phase=release_teardown slot={} returned=1", LABEL, slot.index()),
             Err(error) => log!("{} phase=release_teardown error={:?} claim=retained", LABEL, error),
         }
+        // The golden GR channel (FRESH_CLIENT) was never torn down, and with it alive
+        // the GSP unload RPC went unanswered (x17 v608). GUESS from that run: RM wants
+        // every client's channel gone before UNLOADING_GUEST_DRIVER.
+        let stop = stop_fresh_gr_channel(session, bar0, &mut self.clock, rm_tree::FRESH_CLIENT, GOLDEN_CHANNEL);
+        let quiet = wait_child_quiet(session, bar0, &mut self.clock);
+        let root = session.free_receipt(bar0, &mut self.clock, rm_tree::FRESH_CLIENT, rm_tree::FRESH_CLIENT);
+        let freed = root.as_ref().is_ok_and(|r| *r == FreeReply::Object {
+            client: rm_tree::FRESH_CLIENT, object: rm_tree::FRESH_CLIENT });
+        let after = wait_child_quiet(session, bar0, &mut self.clock);
+        log!("{} phase=release_golden client={:#x} stop={:?} quiet={:?} root={:?} freed={} quiet_after={:?}",
+            LABEL, rm_tree::FRESH_CLIENT, stop, quiet.is_ok(), root, freed as u8, after.is_ok());
     }
 }
 

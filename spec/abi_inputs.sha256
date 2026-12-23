@@ -44,11 +44,13 @@ f5c2c525a209b029c33f51624abcd4237e215885809d5b8565237f5a6a12e978  crates/sex-pdx
 
 45a6319b6280f80bfe45393682407cb3f6135b0b7a35643c7d15fe0705a0c016  crates/sex-pdx/src/display_boot.rs
 
-927e42426a027d57af49ac8a9fe930405e3cfca9ed8b263431bdb4f5e4d2df07  crates/sex-pdx/src/display_frames.rs
+4303becb21119a3c35034f5dcc32e063b1481f020d0461288e018b21f8f27cdd  crates/sex-pdx/src/display_frames.rs
 
 164249ea4f01c7ffed97bec436f261a03c4a9a12834862eecc52a464dd4ca8ee  crates/sex-pdx/src/display_ready.rs
 
-6d658986cf496618bfdcd64c4e9aa3b153824fc273003da0b6056b0636087fc1  crates/sex-pdx/src/dma_lend.rs
+9b168c355d2d0fc8075ccdb0b35528e10fb802f5822bc33d66da8860c4fe871c  crates/sex-pdx/src/dma_lend.rs
+
+b16768a8983ba57d17b51949bede4bdb4b6dcfd3981d47d64420680edd45f655  crates/sex-pdx/src/document.rs
 
 b16768a8983ba57d17b51949bede4bdb4b6dcfd3981d47d64420680edd45f655  crates/sex-pdx/src/document.rs
 
@@ -144,7 +146,7 @@ f9bf5f1c92e000b7ed9072fe3e6343e3738ca61ce544f649ec02829e35b1142a  crates/sex-pro
 
 bb26c87962fd27b2fadfa620f3b5292aa6e1eb0cc569cb81e44cea9c3146fdea  crates/silkbar-model/src/lib.rs
 
-5b5d6ba00793d6bcf63f583226727362211ee5ec3215bc7d9d864b8e6823a90f  kernel/src/app_resources.rs
+c41a175282c4f21d6c532909d180ebfab15653daaffccb22a54cc5bf7099d55d  kernel/src/app_resources.rs
 
 f6246b2ba9d3c3aa8354736e5a1f51f9b55972b078efa2008a9e3d0e259125b3  kernel/src/boot_display_state.rs
 
@@ -186,7 +188,7 @@ a18c9bd19c821f985a178ef3fb4a1460c197ceb09dd0accf4ba950c356b98446  kernel/src/sys
 
 d96aa774f2c9ddf72f5fca8c9aa31e6127d182038f9bff826faa5e55ef8083eb  kernel/src/trust_source.rs
 
-97f731a20f57fee85d3c6f7cc17e55102a781f69f318abf347af92dc9cdfd283  kernel/src/vmx.rs
+b12ff2c974cd8eb3b81df858537bb124cb3186b4c26698a7c32dc18f333303c8  kernel/src/vmx.rs
 
 a3720eb1c0a37f657445b860f977bf3432a65119dc0e3afa7263c9a5c91fe5e0  kernel/src/world_snapshot.rs
 

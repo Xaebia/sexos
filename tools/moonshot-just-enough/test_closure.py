@@ -74,14 +74,15 @@ class BootPlanTests(unittest.TestCase):
         self.assertEqual(len(rows) - 3, 58)
 
     def test_routes(self):
-        self.assertEqual(len(self.m.routes), 48)
+        self.assertEqual(len(self.m.routes), 49)
         self.assertEqual(
             {t: sum(1 for r in self.m.routes if r.table == t) for t in sorted({r.table for r in self.m.routes})},
-            {"CLOSE": 3, "EARLY": 12, "LATE": 23, "PAGING": 7, "SEALED": 3},
+            {"CLOSE": 3, "EARLY": 12, "LATE": 24, "PAGING": 7, "SEALED": 3},
         )
-        # With all 16 services present the tables emit 42 [bootgraph.cap.grant lines;
-        # the live v524 NVIDIA boot log has exactly 42.
-        self.assertEqual(self.m.route_grant_lines(set(self.m.svc)), 42)
+        # With all 16 services present the tables emit 43 [bootgraph.cap.grant lines:
+        # the 42 of the live v524 NVIDIA boot log, plus Display -> GPU service
+        # (display_frames::GPU_ROUTE_SLOT, a LATE row since PR 1535).
+        self.assertEqual(self.m.route_grant_lines(set(self.m.svc)), 43)
 
     def test_a_route_carries_its_needs(self):
         r = next(r for r in self.m.routes if r.table == "EARLY" and r.holder == "Input" and r.slot == "SLOT_SHELL")
