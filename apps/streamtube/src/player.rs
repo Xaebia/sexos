@@ -980,6 +980,12 @@ impl Playback {
             .then_some((picture, width, height))
     }
 
+    /// The picture's size once the decoder is open, before any frame is shown
+    /// (0 by 0 for sound alone).
+    pub fn size(&self) -> Option<(usize, usize)> {
+        self.player.as_ref().map(Player::size)
+    }
+
     pub fn position_ms(&self) -> u64 {
         self.position
     }

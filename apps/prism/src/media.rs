@@ -128,6 +128,7 @@ impl Media {
             if s.state.failed != 0 { continue; }
             let update = s.playback.step(window);
             let st = &mut s.state;
+            let short = matches!(update, Update::Buffering);
             match update {
                 Update::Failed(why) => {
                     st.failed = 1;
@@ -142,7 +143,17 @@ impl Media {
                 Update::Waiting | Update::Paused => {}
             }
             let duration = s.playback.duration_ms();
-            if duration > 0 && st.ready == 0 { st.ready = 1; }
+            // The decoder is open: the page learns the length and the picture's size together.
+            let size = s.playback.size();
+            if let Some((w, h)) = size.filter(|&(w, h)| w > 0 && h > 0) {
+                if st.has_video == 0 { sex_std::record(&format!("[prism.media] stream={id} size={w}x{h} duration_ms={duration}")); }
+                st.width = w as c_int; st.height = h as c_int; st.has_video = 1;
+            }
+            if duration > 0 && size.is_some() && st.ready == 0 { st.ready = 1; }
+            // The engine only asks a stream to play once it is told there is enough to
+            // begin, and this player only shows a picture once it plays: a paused stream
+            // that is open and not short of bytes has enough.
+            if st.ready >= 1 && !s.wants_play && !short && st.ready < 3 { st.ready = 3; }
             st.duration = duration as f64 / 1000.0;
             st.time = s.playback.position_ms() as f64 / 1000.0;
             // The player does not say how far its pieces reach: no further than is played.
