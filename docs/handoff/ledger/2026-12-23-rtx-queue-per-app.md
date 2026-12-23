@@ -55,3 +55,14 @@ state after each step of a repair. The two fixes have not run on the x17 yet.
 
 Checked: host tests and the x86_64-sex build
 (`scripts/x17/checks/pr-rtx-queue-per-app.toml`).
+
+x17 v628 (both fixes above): Doom drew on through five faults (303 to 341 fps). Fernbank still
+froze at the first one: the engine stood on its channel with the context marked for reload,
+and the later STOP_CHANNEL left GSP-RM silent. Two more changes, not run on the x17 yet:
+
+- Every lane asks for compute preemption between thread groups (`phase=preempt_mode`).
+  Without it the GPU waits for a whole dispatch, tens of ms for Fernbank's ray tracing. That
+  this is why the recovery fails is a guess.
+- A lane that stands still for 10 s has its engine reset (`phase=lane_reset`) instead of
+  being stopped, so that the other programs keep the GPU. `phase=engine` prints the context
+  switcher's registers at that point.
