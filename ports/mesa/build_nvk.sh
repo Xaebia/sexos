@@ -30,7 +30,8 @@ if ninja -C "$out/mesa-build" -k 0 -j "${JOBS:-4}" src/nouveau/vulkan/nvk_sexos_
     src/nouveau/vulkan/nvk_sexos_device_check src/nouveau/vulkan/nvk_sexos_compute_check \
     src/nouveau/vulkan/nvk_sexos_draw_check src/nouveau/vulkan/nvk_sexos_window_check \
     src/nouveau/vulkan/nvk_sexos_scene_check src/nouveau/vulkan/nvk_sexos_swapchain_check \
-    src/nouveau/vulkan/nvk_sexos_rayquery_check > "$out/nvk-link.log" 2>&1; then
+    src/nouveau/vulkan/nvk_sexos_rayquery_check src/nouveau/vulkan/nvk_sexos_rtpipe_check \
+    src/nouveau/vulkan/nvk_sexos_ttu_check > "$out/nvk-link.log" 2>&1; then
     echo "NVK for SexOS links into programs:"
     ls -l "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_link_check" \
           "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_device_check" \
@@ -39,7 +40,9 @@ if ninja -C "$out/mesa-build" -k 0 -j "${JOBS:-4}" src/nouveau/vulkan/nvk_sexos_
           "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_window_check" \
           "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_scene_check" \
           "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_swapchain_check" \
-          "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_rayquery_check"
+          "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_rayquery_check" \
+          "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_rtpipe_check" \
+          "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_ttu_check"
 else
     grep -oE "undefined symbol: .*" "$out/nvk-link.log" | sed 's/undefined symbol: //' | sort -u > "$out/nvk-link-missing.log"
     echo "NVK for SexOS does not link yet: $(wc -l < "$out/nvk-link-missing.log") symbols missing from the program runtime"
