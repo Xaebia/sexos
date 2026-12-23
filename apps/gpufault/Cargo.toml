@@ -9,7 +9,7 @@ name = "gpufault"
 path = "src/main.rs"
 
 [dependencies]
+sex-app = { path = "../../crates/sex-app" }
 sex-pdx = { path = "../../crates/sex-pdx" }
 sex-satin = { path = "../../crates/sex-satin" }
 sex-satin-v3 = { path = "../../crates/sex-satin-v3" }
-talc = { version = "5.1.1", default-features = false }
