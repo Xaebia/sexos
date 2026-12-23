@@ -26,7 +26,7 @@ use sex_gpu_nv::{
     graphics_offscreen::GraphicsObjectReceipt,
     gr_vm::{self, MappedExtent, R535LocalImage},
     pte::Access,
-    program_slot::ProgramSlot,
+    program_slot::{ProgramSlot, COUNT},
     r535_vas::{self, R535Vas},
     rm::{self, FreeReply, Session, StaticInfo},
     rm_tree::{self, RmTree},
@@ -800,6 +800,24 @@ pub(super) struct V3LaneHost {
     vram: Option<super::nvk_v3_fixture::SharedVram>,
     /// Graphics non-stall completion MSI, armed once for all lanes (they share the engine).
     irq: Option<super::nvk_v3_fixture::NonstallIrq>,
+    /// Where the lanes' runlist registers and channel states are, for `log_schedule`.
+    schedule: Option<(u32, u32)>,
+}
+
+/// What the GPU's scheduler says: the runlist's submit, disable and preempt words, the
+/// engine's status, and the state word of every lane's channel (bit 1 enabled, 4 and 5
+/// faulted, 6 and 7 running, 8 work pending). One line per step of a repair, because on
+/// x17 v625 another program's channel never ran again after one.
+/// Offsets: Linux 6.13 `nvkm/engine/fifo/ga100.c`; bits: 535.113.01 `dev_runlist.h`.
+#[cfg(feature = "nvk-program-service")]
+fn log_schedule(schedule: Option<(u32, u32)>, bar0: &mut Bar0, at: &str) {
+    let Some((runlist, channels)) = schedule else { return };
+    let words = [0x08c, 0x094, 0x098, 0x200].map(|offset| bar0.read(runlist + offset));
+    let states: [u32; COUNT as usize - 1] = core::array::from_fn(|k| {
+        ProgramSlot::new(k as u8 + 1).map_or(0, |slot| bar0.read(channels + u32::from(slot.chid()) * 4))
+    });
+    log!("{} phase=schedule at={} submit={:#x} disable={:#x} preempt={:#x} engine={:#x} channels={:x?}",
+        LABEL, at, words[0], words[1], words[2], words[3], states);
 }
 
 /// Program lanes opened by default: slots 1..=LANES, one channel and address space
@@ -923,6 +941,7 @@ struct Lane<'a> {
     /// Interleave level its channel was last given; RM opens every channel at medium.
     level: u32,
     state: LaneState,
+    stall_said: bool,
 }
 
 #[cfg(feature = "nvk-program-service")]
@@ -963,18 +982,8 @@ impl<'a> Lane<'a> {
             memory,
             level: rm::INTERLEAVE_MEDIUM,
             state: LaneState::Live,
+            stall_said: false,
         }
-    }
-
-    /// Reset, then clear, before the teardown: the order that brought back the channel in
-    /// 64 of 64 forced faults on the x17 (v605). A refusal is logged; freeing decides.
-    fn reset(&self, clock: &mut GuardClock, session: &mut Session<'_, '_>, bar0: &mut Bar0) {
-        use sex_gpu_nv::rc_fault as rc;
-        let reset = session.control(bar0, clock, self.client, self.channel,
-            rc::CTRL_CHANNEL_RESET, &rc::channel_reset_params(1, 0, 0)).map(|_| ());
-        let clear = session.control(bar0, clock, self.client, rm::SUBDEVICE, rc::CTRL_FIFO_CLEAR_FAULTED_BIT,
-            &rc::clear_faulted_bit_params(1, u32::from(self.slot.chid()), rc::FIFO_FAULT_TYPE_ENGINE)).map(|_| ());
-        log!("{} phase=lane_reset slot={} reset={:?} clear={:?}", LABEL, self.slot.index(), reset, clear);
     }
 
     /// Takes a stopped lane apart for its memory. Call only after a verified teardown.
@@ -995,6 +1004,11 @@ impl<'a> Lane<'a> {
     {
         let client = self.client;
         let lane = Some(self.slot);
+        // GSP-RM has reset the engine and taken a faulted channel off it before it reports
+        // the fault, so the channel is only freed, as Linux does. This service also sent
+        // RESET_CHANNEL and CLEAR_FAULTED_BIT, which are for a channel that stays in use.
+        let schedule = host.schedule.filter(|_| self.state == LaneState::Stopped);
+        log_schedule(schedule, bar0, "fault");
         match session.control(bar0, clock, client, self.channel, STOP_CHANNEL, &[0]).map(|_| ()) {
             Ok(()) => {}
             // GSP-RM has already torn a faulted channel down; freeing it below is what counts.
@@ -1003,12 +1017,15 @@ impl<'a> Lane<'a> {
             Err(error) => return Err(error),
         }
         lane_quiet(session, bar0, clock, lane, LANE_QUIET_MS)?;
+        log_schedule(schedule, bar0, "stopped");
         free_lane_object(session, bar0, clock, client, self.object, "object")?;
         for handle in rm::QUEUE_PEER_HANDLES.iter().rev().copied().filter(|&h| h != 0) {
             free_lane_object(session, bar0, clock, client, handle, "peer")?;
         }
+        log_schedule(schedule, bar0, "objects_freed");
         free_lane_object(session, bar0, clock, client, self.channel, "channel")?;
         lane_quiet(session, bar0, clock, lane, LANE_QUIET_MS)?;
+        log_schedule(schedule, bar0, "channel_freed");
         if self.vas_attached {
             free_lane_object(session, bar0, clock, client, r535_vas::VAS_HANDLE, "vas")?;
         }
@@ -1017,6 +1034,7 @@ impl<'a> Lane<'a> {
             return Err(Error::Gsp("lane teardown root FREE did not identify the RM tree"));
         }
         lane_quiet(session, bar0, clock, lane, LANE_QUIET_MS)?;
+        log_schedule(schedule, bar0, "root_freed");
         let tree = self.tree.take().ok_or(Error::Gsp("lane teardown has no RmTree claim"))?;
         let slot = match tree.release_program(root) {
             Ok(slot) => slot,
@@ -1115,6 +1133,7 @@ impl LiveNvkV3<'static> {
             lane.service.take_irq(bar0, taken);
         }
         self.settle_fault(session, bar0);
+        self.watch_stalls(session, bar0);
         for lane in &mut self.lanes {
             lane.service.resume_parked(session, bar0, &mut self.clock);
             lane.service.finish_waits(session, bar0, &mut self.clock);
@@ -1153,6 +1172,7 @@ impl LiveNvkV3<'static> {
             return;
         }
         let front = super::FRONT_PROGRAM.load(super::Ordering::Relaxed);
+        let mut changed = false;
         let programs = self.lanes.iter_mut().map(|lane| {
             let level = if front != 0 && lane.service.serves(front) { rm::INTERLEAVE_HIGH } else { rm::INTERLEAVE_MEDIUM };
             (lane, level)
@@ -1168,6 +1188,39 @@ impl LiveNvkV3<'static> {
             let set = session.set_interleave_level(bar0, &mut self.clock, lane.client, lane.channel, level);
             log!("{} phase=front slot={} level={} result={:?} ms={}", LABEL, lane.slot.index(), level, set,
                 sex_pdx::get_ticks().wrapping_sub(started));
+            changed = true;
+        }
+        // After a repair only: the other suspect for x17 v625's channel that stopped running.
+        if changed && self.lanes.iter().any(|lane| lane.generation > 1) {
+            log_schedule(self.host.schedule, bar0, "front");
+        }
+    }
+
+    /// A lane whose GPU work stands still although no fault names it: said once with the
+    /// scheduler's state, its doorbell rung again, and after `LOST_MS` its programs are told
+    /// that it is lost, so that they end or start over instead of waiting for good.
+    fn watch_stalls(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0) {
+        const SAY_MS: u64 = 1_000;
+        const LOST_MS: u64 = 10_000;
+        for index in 0..self.lanes.len() {
+            let lane = &mut self.lanes[index];
+            if lane.state != LaneState::Live {
+                continue;
+            }
+            let ms = lane.service.stuck_ms(bar0);
+            if ms < SAY_MS {
+                lane.stall_said = false;
+            } else if !lane.stall_said {
+                lane.stall_said = true;
+                let rung = lane.service.ring_again(bar0);
+                log!("{} phase=lane_stalled slot={} ms={} fifo={:?} rung={:?}", LABEL, lane.slot.index(), ms,
+                    lane.service.fifo(bar0), rung);
+                log_schedule(self.host.schedule, bar0, "stalled");
+            } else if ms >= LOST_MS {
+                log!("{} phase=lane_lost slot={} ms={}", LABEL, lane.slot.index(), ms);
+                log_schedule(self.host.schedule, bar0, "lost");
+                self.quarantine(session, bar0, index);
+            }
         }
     }
 
@@ -1224,7 +1277,7 @@ impl LiveNvkV3<'static> {
             // Not opened again: from now on allocations are cleared through PRAMIN.
             washer.service.mark_dead();
             washer.state = LaneState::Stopped;
-            washer.reset(&mut self.clock, session, bar0);
+            session.settle_slot(slot, true);
             let freed = washer.teardown(&mut self.host, &mut self.clock, session, bar0);
             log!("{} phase=wash_stopped reason=fault notice={:?} xid={:?} freed={:?}", LABEL, notice, text, freed);
             return;
@@ -1237,15 +1290,20 @@ impl LiveNvkV3<'static> {
             log!("{} phase=fault_again lane={} state={:?} notice={:?}", LABEL, index, self.lanes[index].state, notice);
             return;
         }
+        log!("{} phase=lane_fault lane={} slot={} programs={} notice={:?} xid={:?}", LABEL, index, slot.index(),
+            self.lanes[index].service.active_client_count(), notice, text);
+        self.quarantine(session, bar0, index);
+    }
+
+    /// Tells a lane's programs that it is lost and frees its channel.
+    fn quarantine(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, index: usize) {
+        use sex_gpu_nv::rc_fault::{route, FaultRoute};
         let started = sex_pdx::get_ticks();
         let Self { lanes, host, clock, .. } = self;
         let lane = &mut lanes[index];
         lane.service.mark_dead();
-        log!("{} phase=lane_fault lane={} slot={} programs={} notice={:?} xid={:?}", LABEL, index, slot.index(),
-            lane.service.active_client_count(), notice, text);
         lane.state = LaneState::Stopped;
-        session.settle_slot(slot, true);
-        lane.reset(clock, session, bar0);
+        session.settle_slot(lane.slot, true);
         lane.state = match lane.teardown(host, clock, session, bar0) {
             Ok(()) => {
                 lane.service.mark_stopped();
@@ -1256,7 +1314,7 @@ impl LiveNvkV3<'static> {
                 LaneState::Retired
             }
         };
-        // The reset calls can poll one more announcement of the same page fault (x17 v594).
+        // The calls above can poll one more announcement of the same page fault (x17 v594).
         // Left there, it would count as a new fault that nobody claims.
         if session.first_fault().is_some_and(|notice| route(&notice) == FaultRoute::Pending) {
             let _ = session.take_first_fault();
@@ -1289,6 +1347,7 @@ impl LiveNvkV3<'static> {
                 let mut lane = Lane::new(opened, memory, slot, generation);
                 lane.service.set_live();
                 self.lanes.insert(index, lane);
+                log_schedule(self.host.schedule, bar0, "reopened");
                 log!("{} phase=lane_reopened slot={} generation={} loans_kept={} ms={}", LABEL,
                     slot.index(), generation, loans, sex_pdx::get_ticks().wrapping_sub(started));
             }
@@ -1413,6 +1472,7 @@ pub(super) fn try_open_v3_service(
         chip,
         vram: None,
         irq: None,
+        schedule: None,
     };
     let mut lanes = alloc::vec::Vec::with_capacity(LANES);
     for index in 0..LANES {
@@ -1518,6 +1578,9 @@ fn open_lane_generation(
         reserve_route_for(session, bar0, clock, chip, info_static, channels, chid)?;
     let geometry = route.ga104_geometry(bar0, chip)?;
     let chram = geometry.channel_ram + u32::from(chid) * 4;
+    host.schedule = Some((route.runlist_base, geometry.channel_ram));
+    let schedule = host.schedule.filter(|_| generation > 1);
+    log_schedule(schedule, bar0, "tree");
     // Taken first: after a failure below the GPU may still reach the block, and the
     // missing reservation keeps this lane from ever being opened on it again.
     let private = memory.private.take().ok_or(Error::Gsp("lane context VRAM is not free"))?;
@@ -1556,6 +1619,7 @@ fn open_lane_generation(
     }
     image_b.capture_after_control(|address, page| read(bar0, &image_b, address, page))?;
     lane_events(session, bar0, clock, Some(slot_b))?;
+    log_schedule(schedule, bar0, "vas");
 
     unsafe { owner_ctx.accept_fresh_vas(&tree_b, &vas_b, dma.command, dma.channel, &commands)? };
     if bar0.read(chram) != 0 {
@@ -1567,12 +1631,16 @@ fn open_lane_generation(
     }
     log_allocation_reply(LABEL, reply);
     lane_quiet(session, bar0, clock, Some(slot_b), quiet_ms)?;
+    log_schedule(schedule, bar0, "allocated");
     let bound = unsafe { owner_ctx.bind_channel_fresh(session, bar0, clock)? };
     lane_quiet(session, bar0, clock, Some(slot_b), quiet_ms)?;
+    log_schedule(schedule, bar0, "bound");
     let scheduled = unsafe { session.schedule_gr_channel(bar0, clock, bound)? };
     lane_quiet(session, bar0, clock, Some(slot_b), quiet_ms)?;
+    log_schedule(schedule, bar0, "scheduled");
     unsafe { owner_ctx.promote(session, bar0, clock, rm_tree::FRESH_SUBDEVICE, scheduled)? };
     lane_quiet(session, bar0, clock, Some(slot_b), quiet_ms)?;
+    log_schedule(schedule, bar0, "promoted");
     let promoted = owner_ctx
         .promoted_identity()
         .ok_or(Error::Gsp("program promotion missing"))?;
@@ -1583,6 +1651,7 @@ fn open_lane_generation(
     };
     lane_quiet(session, bar0, clock, Some(slot_b), quiet_ms)?;
 
+    log_schedule(schedule, bar0, "objects");
     let (get, put) = owner_ctx.observe_fresh_compute_userd(&reservation, &route, object)?;
     let before = bar0.read(chram);
     if route.runlist >= 128
