@@ -21,7 +21,6 @@ use sex_iommu::vtd::{self, Cap, Ecap};
 use sex_iommu::Fault;
 use sex_iommu::window::{self, Window};
 use sex_iommu::{Bdf, PAGE};
-use sex_pdx::memory_region::RegionGrant;
 use sex_pdx::dma_lend as abi;
 use spin::Mutex;
 
@@ -757,14 +756,7 @@ fn drain_faults(state: &mut State) -> usize {
 /// Syscall 90: lend memory a service holds to its own devices, or end a loan.
 pub fn call(pd: &crate::capability::ProtectionDomain, op: u64, a: u64, b: u64, c: u64, d: u64) -> [u64; 5] {
     let deny = [abi::DENIED, 0, 0, 0, 0];
-    use sex_iommu::offer::Offer;
-    if op == abi::OP_OFFER { return offer(Offer::own(pd.id, a, b, c as u32, d)); }
-    if op == abi::OP_OFFER_SHOWN {
-        // The caller's read-only view of a program's pixels, for the driver's devices to read.
-        let view = region(pd, a).map(|v| (v.virtual_base, v.length, v.peer_pd));
-        let made = view.and_then(|v| Offer::shown(pd.id, v, b, c, d as u32, abi::DEVICE_READ));
-        return made.map_or(deny, offer);
-    }
+    if op == abi::OP_OFFER { return offer(pd, a, b, c as u32, d); }
     if op == abi::OP_LEND_SELF { return lend_client(pd, None, a as u32, b, c, d); }
     if op == abi::OP_LEND_CLIENT { return lend_client(pd, Some(a), b as u32, c, d, 0); }
     let mut guard = STATE.lock();
@@ -890,23 +882,19 @@ fn end_loan(s: &mut State, i: usize, address: u64) -> Option<Result<u64, u64>> {
 /// may use with `access` (replacing its earlier offer to that lender; 0 bytes withdraws
 /// it). `lender` 0 is Files, for the next direct read: device-write, used up by one loan.
 /// A named lender takes its offer from the front, a step at a time.
-fn offer(offer: sex_iommu::offer::Offer) -> [u64; 5] {
-    let (lender, access) = (offer.lender, offer.access);
+fn offer(pd: &crate::capability::ProtectionDomain, va: u64, bytes: u64, lender: u32, access: u64) -> [u64; 5] {
     let mut guard = STATE.lock();
     let Some(s) = guard.as_mut() else { return [abi::NO_IOMMU, 0, 0, 0, 0] };
     let (most, access) = if lender == 0 { (abi::WINDOW_BYTES, if access == 0 { abi::DEVICE_WRITE } else { 0 }) } else { (abi::LARGE_WINDOW_BYTES, access) };
     let allowed = if lender == 0 || abi::LARGE_PDS.contains(&lender) { abi::DEVICE_READ | abi::DEVICE_WRITE } else { 0 };
-    let offer = sex_iommu::offer::Offer { access, ..offer };
-    let done = s.offers.put(offer, most, allowed);
-    [if done { 0 } else { abi::DENIED }, offer.va, offer.client as u64, 0, 0]
+    let offer = sex_iommu::offer::Offer { client: pd.id, va, bytes, lender, access };
+    if s.offers.put(offer, most, allowed) { [0, 0, 0, 0, 0] } else { [abi::DENIED, 0, 0, 0, 0] }
 }
 
 /// The driver behind region `slot` of the caller (Files' block buffer: SexDrive).
-fn driver_of(pd: &crate::capability::ProtectionDomain, slot: u64) -> Option<u32> { region(pd, slot)?.peer_pd }
-/// Region `slot` of the caller.
-fn region(pd: &crate::capability::ProtectionDomain, slot: u64) -> Option<RegionGrant> {
+fn driver_of(pd: &crate::capability::ProtectionDomain, slot: u64) -> Option<u32> {
     let slot = crate::capability_slot::decode_capability_slot(slot)?;
-    match pd.find_capability(slot)?.data { CapabilityData::Region(grant) => Some(grant), _ => None }
+    match pd.find_capability(slot)?.data { CapabilityData::Region(grant) => grant.peer_pd, _ => None }
 }
 
 /// OP_LEND_CLIENT (`slot`): the caller (Files) lends `bytes` of `client`'s heap at `va`
@@ -922,25 +910,20 @@ fn lend_client(pd: &crate::capability::ProtectionDomain, slot: Option<u64>, clie
     let (driver, lender, access) = match slot {
         Some(slot) => { let Some(driver) = driver_of(pd, slot) else { return deny }; (driver, 0, abi::DEVICE_WRITE) }
         None => {
-            if access == 0 || access & !(abi::DEVICE_READ | abi::DEVICE_WRITE) != 0 { return deny; }
+            if access == 0 || access & !(abi::DEVICE_READ | abi::DEVICE_WRITE) != 0 || !crate::app_resources::watches(pd.id, client) { return deny; }
             (pd.id, pd.id, access)
         }
     };
-    // An offer the service showing the client's pixels made names that service's view
-    // and ends with the run; the client's own offer needs the lender's watch on the run.
-    let by = STATE.lock().as_ref().map_or(0, |s| s.offers.by(client, lender, va, bytes, access));
-    if slot.is_none() && by == 0 && !crate::app_resources::watches(pd.id, client) { return deny; }
     let Some(owner) = crate::ipc::DOMAIN_REGISTRY.get(client) else { return deny };
     let pages = bytes / PAGE;
     let mut frames = Vec::new();
     if frames.try_reserve(pages as usize).is_err() { return [abi::EXHAUSTED, 0, 0, 0, 0]; }
     // The program table stays held until the loan is recorded (`client_lent`, `end_client`).
-    let lent = crate::app_resources::heap_frames(owner, by, va, pages as usize, access & abi::DEVICE_WRITE != 0, &mut frames, |frames| {
+    let lent = crate::app_resources::heap_frames(owner, va, pages as usize, access & abi::DEVICE_WRITE != 0, &mut frames, |frames| {
         let mut guard = STATE.lock();
         let s = guard.as_mut().ok_or(abi::NO_IOMMU)?;
         let i = s.domains.iter().position(|x| x.pd == driver && x.active).ok_or(abi::NO_IOMMU)?;
         let offer = s.offers.find(client, lender, va, bytes, access).ok_or(abi::DENIED)?;
-        if s.offers.by(client, lender, va, bytes, access) != by { return Err(abi::DENIED); }
         let dom = &mut s.domains[i];
         if dom.full() { return Err(abi::EXHAUSTED); }
         let address = if slot.is_some() { dom.window.take(pages) } else {

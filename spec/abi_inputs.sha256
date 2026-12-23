@@ -48,7 +48,7 @@ f5c2c525a209b029c33f51624abcd4237e215885809d5b8565237f5a6a12e978  crates/sex-pdx
 
 164249ea4f01c7ffed97bec436f261a03c4a9a12834862eecc52a464dd4ca8ee  crates/sex-pdx/src/display_ready.rs
 
-9b168c355d2d0fc8075ccdb0b35528e10fb802f5822bc33d66da8860c4fe871c  crates/sex-pdx/src/dma_lend.rs
+1123e336055d1362bae648fa239218200c9b7cff5554b6fdc2e9a57da2b099cf  crates/sex-pdx/src/dma_lend.rs
 
 b16768a8983ba57d17b51949bede4bdb4b6dcfd3981d47d64420680edd45f655  crates/sex-pdx/src/document.rs
 
@@ -82,7 +82,7 @@ abdd8e52815f29c8d67e409906f4ddf0e1d5f9c5446d1a314a306da29bf50f26  crates/sex-pdx
 
 eac0c2eb5f726f3cfac35fc4ce3f4d3d8eb64fedb7879de9d2f9620ab2a48994  crates/sex-pdx/src/paging.rs
 
-04d0affed34c207205ad2e350eb785e6fb52f9f0e35b8420277091c9b8cf773c  crates/sex-pdx/src/program_memory.rs
+f57087a1901a6d3026a254991b4cbfa4094d8ed04c9b95c995bc83559b5afa27  crates/sex-pdx/src/program_memory.rs
 
 4ae3aa64fe8ff756b72ce335f015fda352f2f719b8ad8ef5a06b79e0f246d35c  crates/sex-pdx/src/program_store.rs
 
@@ -144,7 +144,7 @@ f9bf5f1c92e000b7ed9072fe3e6343e3738ca61ce544f649ec02829e35b1142a  crates/sex-pro
 
 bb26c87962fd27b2fadfa620f3b5292aa6e1eb0cc569cb81e44cea9c3146fdea  crates/silkbar-model/src/lib.rs
 
-22e0c5067c7056805bb987c9a6dc1892ae70e4f61f76a23b84786158c843b1b3  kernel/src/app_resources.rs
+27a013c2e1776725ee849165e3addf2b36b7365107a81f2b0b90a52fc5d9639c  kernel/src/app_resources.rs
 
 f6246b2ba9d3c3aa8354736e5a1f51f9b55972b078efa2008a9e3d0e259125b3  kernel/src/boot_display_state.rs
 
@@ -182,11 +182,11 @@ cae67c2ff9adc1e53c84114f80246865f1b7dd70b6a2718098d45738ed846fda  kernel/src/ipc
 
 ebf4f5f735b80f64ec5367fe708805882c764d02a846faa8858a58a28aa45235  kernel/src/svm.rs
 
-a18c9bd19c821f985a178ef3fb4a1460c197ceb09dd0accf4ba950c356b98446  kernel/src/syscalls/mod.rs
+57ce6f45702ee8e210af54fc9b14d025141b1ff4d36ee7ac510447b732434c97  kernel/src/syscalls/mod.rs
 
 d96aa774f2c9ddf72f5fca8c9aa31e6127d182038f9bff826faa5e55ef8083eb  kernel/src/trust_source.rs
 
-b12ff2c974cd8eb3b81df858537bb124cb3186b4c26698a7c32dc18f333303c8  kernel/src/vmx.rs
+97f731a20f57fee85d3c6f7cc17e55102a781f69f318abf347af92dc9cdfd283  kernel/src/vmx.rs
 
 eed3618251f44b4490042ae322739e0f745ba9c06243ba8ef713f5595b05c7b0  kernel/src/world_snapshot.rs
 
