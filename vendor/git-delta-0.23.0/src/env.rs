@@ -1,0 +1,151 @@
+use std::env;
+
+const COLORTERM: &str = "COLORTERM";
+const COLUMNS: &str = "COLUMNS";
+const BAT_THEME: &str = "BAT_THEME";
+const GIT_CONFIG_PARAMETERS: &str = "GIT_CONFIG_PARAMETERS";
+const GIT_PREFIX: &str = "GIT_PREFIX";
+const DELTA_FEATURES: &str = "DELTA_FEATURES";
+const DELTA_NAVIGATE: &str = "DELTA_NAVIGATE";
+const DELTA_EXPERIMENTAL_MAX_LINE_DISTANCE_FOR_NAIVELY_PAIRED_LINES: &str =
+    "DELTA_EXPERIMENTAL_MAX_LINE_DISTANCE_FOR_NAIVELY_PAIRED_LINES";
+const DELTA_PAGER: &str = "DELTA_PAGER";
+pub const DELTA_TERMINAL_COLOR_MODE: &str = "DELTA_TERMINAL_COLOR_MODE";
+
+#[derive(Default, Clone)]
+pub struct DeltaEnv {
+    pub bat_theme: Option<String>,
+    pub colorterm: Option<String>,
+    pub columns: Option<String>,
+    pub current_dir: Option<std::path::PathBuf>,
+    pub experimental_max_line_distance_for_naively_paired_lines: Option<String>,
+    pub features: Option<String>,
+    pub git_config_parameters: Option<String>,
+    pub git_prefix: Option<String>,
+    pub hostname: Option<String>,
+    pub navigate: Option<String>,
+    pub pagers: (Option<String>, Option<String>),
+    /// The terminal's background, `dark` or `light`, as told by a process that could ask the
+    /// terminal when this one cannot.
+    pub terminal_color_mode: Option<String>,
+}
+
+impl DeltaEnv {
+    /// Create a structure with current environment variable
+    pub fn init() -> Self {
+        let bat_theme = env::var(BAT_THEME).ok();
+        let colorterm = env::var(COLORTERM).ok();
+        let columns = env::var(COLUMNS).ok();
+        let experimental_max_line_distance_for_naively_paired_lines =
+            env::var(DELTA_EXPERIMENTAL_MAX_LINE_DISTANCE_FOR_NAIVELY_PAIRED_LINES).ok();
+        let features = env::var(DELTA_FEATURES).ok();
+        let git_config_parameters = env::var(GIT_CONFIG_PARAMETERS).ok();
+        let git_prefix = env::var(GIT_PREFIX).ok();
+        let hostname = hostname();
+        let navigate = env::var(DELTA_NAVIGATE).ok();
+        let terminal_color_mode = env::var(DELTA_TERMINAL_COLOR_MODE).ok();
+
+        let current_dir = env::current_dir().ok();
+        let pagers = (
+            env::var(DELTA_PAGER).ok(),
+            // We're using `bat::config::get_pager_executable` here instead of just returning
+            // the pager from the environment variables, because we want to make sure
+            // that the pager is a valid pager from env and handle the case of
+            // the PAGER being set to something invalid like "most" and "more".
+            // SexOS: bat's copy of this lookup comes only with its `minimal-application`
+            // feature, which needs Oniguruma (C); the same lookup is `bat_pager` below.
+            bat_pager(),
+        );
+
+        Self {
+            bat_theme,
+            colorterm,
+            columns,
+            current_dir,
+            experimental_max_line_distance_for_naively_paired_lines,
+            features,
+            git_config_parameters,
+            git_prefix,
+            hostname,
+            navigate,
+            pagers,
+            terminal_color_mode,
+        }
+    }
+}
+
+fn hostname() -> Option<String> {
+    grep_cli::hostname().ok()?.to_str().map(|s| s.to_string())
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::DeltaEnv;
+    use lazy_static::lazy_static;
+    use std::env;
+    use std::sync::{Arc, Mutex};
+
+    lazy_static! {
+        static ref ENV_ACCESS: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+    }
+
+    #[test]
+    fn test_env_parsing() {
+        let _guard = ENV_ACCESS.lock().unwrap();
+        let feature = "Awesome Feature";
+        env::set_var("DELTA_FEATURES", feature);
+        let env = DeltaEnv::init();
+        assert_eq!(env.features, Some(feature.into()));
+        // otherwise `current_dir` is not used in the test cfg:
+        assert_eq!(env.current_dir, env::current_dir().ok());
+    }
+
+    #[test]
+    fn test_env_parsing_with_pager_set_to_bat() {
+        let _guard = ENV_ACCESS.lock().unwrap();
+        env::set_var("PAGER", "bat");
+        let env = DeltaEnv::init();
+        assert_eq!(
+            env.pagers.1,
+            Some("bat".into()),
+            "Expected env.pagers.1 == Some(bat) but was {:?}",
+            env.pagers.1
+        );
+    }
+
+    #[test]
+    fn test_env_parsing_with_pager_set_to_more() {
+        let _guard = ENV_ACCESS.lock().unwrap();
+        env::set_var("PAGER", "more");
+        let env = DeltaEnv::init();
+        assert_eq!(env.pagers.1, Some("less".into()));
+    }
+
+    #[test]
+    fn test_env_parsing_with_pager_set_to_most() {
+        let _guard = ENV_ACCESS.lock().unwrap();
+        env::set_var("PAGER", "most");
+        let env = DeltaEnv::init();
+        assert_eq!(env.pagers.1, Some("less".into()));
+    }
+}
+
+/// SexOS: bat 0.26's `get_pager_executable(None)`: BAT_PAGER, else PAGER (where `more` and
+/// `most` mean less), else less; the program's name only. An empty variable means none.
+fn bat_pager() -> Option<String> {
+    let (cmd, from_pager) = match env::var("BAT_PAGER") {
+        Ok(v) => (v, false),
+        Err(_) => match env::var("PAGER") {
+            Ok(v) => (v, true),
+            Err(_) => ("less".to_string(), false),
+        },
+    };
+    let words = shell_words::split(&cmd).ok()?;
+    let bin = words.first()?.clone();
+    let name = std::path::Path::new(&bin).file_stem().map(|s| s.to_string_lossy().into_owned());
+    if from_pager && matches!(name.as_deref(), Some("more") | Some("most")) {
+        return Some("less".to_string());
+    }
+    if name.as_deref() == Some("bat") { return None; }
+    Some(bin)
+}
