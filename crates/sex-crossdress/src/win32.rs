@@ -88,9 +88,12 @@ pub enum Outcome {
     Stop(Stop),
     /// Resume the thread with these registers instead of returning (NtContinue).
     Jump(Regs),
+    /// Return this value, but another thread may run first: the caller yielded, waits
+    /// (the value is then replaced by the wait's status) or has ended.
+    Switch(u64),
 }
 
-pub(crate) fn set_last_error(p: &mut WinProcess, code: u32) { let _ = p.cell.write_u32(process::TEB_VA + TEB_LAST_ERROR, code); }
+pub(crate) fn set_last_error(p: &mut WinProcess, code: u32) { let _ = p.cell.write_u32(p.teb() + TEB_LAST_ERROR, code); }
 
 /// Runs import `index` with the Windows x64 arguments in `regs`.
 pub fn call(p: &mut WinProcess, index: usize, regs: &mut Regs, host: &mut impl Host) -> Outcome {
@@ -123,7 +126,7 @@ pub fn call(p: &mut WinProcess, index: usize, regs: &mut Regs, host: &mut impl H
         Api::GetCurrentThreadId => process::THREAD_ID as u64,
         Api::GetCurrentProcessId => process::PROCESS_ID as u64,
         Api::GetTickCount64 => host.now_ms(),
-        Api::GetLastError => { let mut b = [0u8; 4]; let _ = p.cell.read(process::TEB_VA + TEB_LAST_ERROR, &mut b); u32::from_le_bytes(b) as u64 }
+        Api::GetLastError => { let mut b = [0u8; 4]; let _ = p.cell.read(p.teb() + TEB_LAST_ERROR, &mut b); u32::from_le_bytes(b) as u64 }
         Api::SetLastError => { set_last_error(p, a1 as u32); 0 }
         Api::Sleep => { host.sleep(a1 as u32); 0 }
         Api::QueryPerformanceCounter => {

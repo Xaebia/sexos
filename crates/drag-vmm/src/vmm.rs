@@ -42,6 +42,10 @@ pub trait Vcpu {
     /// A vCPU without them (older kernels, test cells) keeps them in the VMM's store only.
     fn get_msrs(&mut self, _m: &mut SyscallMsrs) -> Result<(), u64> { Err(vm::UNAVAILABLE) }
     fn set_msrs(&mut self, _m: &SyscallMsrs) -> Result<(), u64> { Err(vm::UNAVAILABLE) }
+    /// The guest's FXSAVE area, where the program around the vCPU keeps it (the kernel
+    /// switches only the integer state). A VMM that runs several guest threads on one
+    /// vCPU swaps it at a thread switch. None: floating-point state is not switched.
+    fn fx_state(&mut self) -> Option<&mut [u8; 512]> { None }
 }
 
 /// What the machine needs from the program around it.

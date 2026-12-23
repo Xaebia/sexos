@@ -54,12 +54,23 @@ extern "C" fn enter(_: libc::c_int, _: *mut libc::siginfo_t, uc: *mut libc::c_vo
         std::ptr::copy_nonoverlapping(std::ptr::addr_of!(GUEST_FP) as *const u8, fp, 512);
         let guest = GUEST;
         to_gregs(&guest, g);
+        IN_GUEST.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// True from the entry into the guest until it leaves: only then is a timer tick a time slice.
+static IN_GUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// SIGALRM on the guest's thread (a per-thread timer): the end of a time slice, as a VM's
+/// preemption timer gives. Outside the guest it is nothing.
+extern "C" fn tick(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
+    if IN_GUEST.load(std::sync::atomic::Ordering::Relaxed) { leave(sig, info, uc); }
 }
 
 /// SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGTRAP from the guest: back to the host.
 extern "C" fn leave(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
     unsafe {
+        IN_GUEST.store(false, std::sync::atomic::Ordering::Relaxed);
         let g = gregs(uc);
         GUEST = from_gregs(g);
         FAULT = (sig, (*info).si_addr() as u64);
@@ -79,9 +90,12 @@ fn install() {
         let ss = libc::stack_t { ss_sp: stack, ss_flags: 0, ss_size: size };
         assert_eq!(libc::sigaltstack(&ss, std::ptr::null_mut()), 0);
         for (sig, f) in [(libc::SIGUSR1, enter as *const () as usize), (libc::SIGSEGV, leave as *const () as usize), (libc::SIGBUS, leave as *const () as usize),
-            (libc::SIGILL, leave as *const () as usize), (libc::SIGFPE, leave as *const () as usize), (libc::SIGTRAP, leave as *const () as usize)] {
+            (libc::SIGILL, leave as *const () as usize), (libc::SIGFPE, leave as *const () as usize), (libc::SIGTRAP, leave as *const () as usize),
+            (libc::SIGALRM, tick as *const () as usize)] {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = f;
+            // No tick inside another handler: the contexts must swap whole.
+            libc::sigaddset(&mut sa.sa_mask, libc::SIGALRM);
             sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_NODEFER;
             assert_eq!(libc::sigaction(sig, &sa, std::ptr::null_mut()), 0);
         }
@@ -95,7 +109,7 @@ fn install() {
 
 fn restore_default() {
     unsafe {
-        for sig in [libc::SIGUSR1, libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGTRAP] { libc::signal(sig, libc::SIG_DFL); }
+        for sig in [libc::SIGUSR1, libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGTRAP, libc::SIGALRM] { libc::signal(sig, libc::SIG_DFL); }
         let ss = libc::stack_t { ss_sp: std::ptr::null_mut(), ss_flags: libc::SS_DISABLE, ss_size: 0 };
         libc::sigaltstack(&ss, std::ptr::null_mut());
     }
@@ -106,7 +120,7 @@ fn prot(a: Access) -> i32 {
 }
 
 /// A vCPU that runs the cell's user code natively. Holds the address range it mapped.
-pub struct Native { cell: *mut Cell, mapped: Vec<(u64, u64)>, lent: Vec<Loan>, state: State, pending: bool, pub exits: u64 }
+pub struct Native { cell: *mut Cell, mapped: Vec<(u64, u64)>, lent: Vec<Loan>, state: State, pending: bool, pub exits: u64, timer: Option<libc::timer_t> }
 
 /// Lent host memory as this vCPU shows it to the guest: `before` is None when the guest
 /// address is a second mapping of the host's own pages.
@@ -120,9 +134,27 @@ impl Native {
             // GS base = the TEB, as the cell's state sets it.
             if libc::syscall(libc::SYS_arch_prctl, 0x1001 /* ARCH_SET_GS */, TEB_VA) != 0 { return None; }
         }
-        let mut n = Native { cell, mapped: Vec::new(), lent: Vec::new(), state: State::default(), pending: false, exits: 0 };
+        let mut n = Native { cell, mapped: Vec::new(), lent: Vec::new(), state: State::default(), pending: false, exits: 0, timer: None };
         if !n.map_new() { return None; }
         Some(n)
+    }
+
+    /// Time slices of `ms` milliseconds from now on (a timer that signals this thread
+    /// only). Each one costs a whole copy of the cell's memory, so tests that need none
+    /// leave it off.
+    pub fn time_slices(&mut self, ms: u32) {
+        unsafe {
+            let mut ev: libc::sigevent = std::mem::zeroed();
+            ev.sigev_notify = libc::SIGEV_THREAD_ID;
+            ev.sigev_signo = libc::SIGALRM;
+            ev.sigev_notify_thread_id = libc::syscall(libc::SYS_gettid) as i32;
+            let mut t: libc::timer_t = std::mem::zeroed();
+            if libc::timer_create(libc::CLOCK_MONOTONIC, &mut ev, &mut t) != 0 { return; }
+            let step = libc::timespec { tv_sec: (ms / 1000) as _, tv_nsec: ((ms % 1000) * 1_000_000) as _ };
+            let spec = libc::itimerspec { it_interval: step, it_value: step };
+            libc::timer_settime(t, 0, &spec, std::ptr::null_mut());
+            self.timer = Some(t);
+        }
     }
 
     fn cell(&self) -> &mut Cell { unsafe { &mut *self.cell } }
@@ -197,6 +229,7 @@ impl Native {
 
 impl Drop for Native {
     fn drop(&mut self) {
+        if let Some(t) = self.timer.take() { unsafe { libc::timer_delete(t); } }
         for &(va, bytes) in &self.mapped { unsafe { libc::munmap(va as *mut _, bytes as *const () as usize); } }
         restore_default();
     }
@@ -211,7 +244,12 @@ impl Vcpu for Native {
         unsafe {
             GUEST = regs;
             FAULT = (0, 0);
+            // CPUID faults while the guest runs (where the machine can do that), as it
+            // leaves a VT-x guest: the run loop answers it, and the guest sees the same
+            // masked CPU as on SexOS.
+            let faulting = libc::syscall(libc::SYS_arch_prctl, 0x1012 /* ARCH_SET_CPUID */, 0usize) == 0;
             libc::raise(libc::SIGUSR1);
+            if faulting { libc::syscall(libc::SYS_arch_prctl, 0x1012, 1usize); }
         }
         self.copy_out();
         self.exits += 1;
@@ -219,7 +257,12 @@ impl Vcpu for Native {
         *e = Exit { regs, ..Exit::default() };
         let mut op = [0u8; 2];
         let is_out = sig == libc::SIGSEGV && self.cell().read_user(regs.rip, &mut op).is_some() && op == [0xE7, 0xE0];
-        if is_out {
+        if sig == libc::SIGALRM {
+            e.reason = exit::PREEMPTED;
+        } else if sig == libc::SIGSEGV && self.cell().read_user(regs.rip, &mut op).is_some() && op == [0x0F, 0xA2] {
+            e.reason = exit::CPUID;
+            e.instruction_len = 2;
+        } else if is_out {
             e.reason = exit::IO;
             e.port = 0xE0;
             e.io_size = 4;
@@ -227,12 +270,28 @@ impl Vcpu for Native {
             e.instruction_len = 2;
         } else {
             eprintln!("[crossdress.native] guest fault sig={sig} addr={addr:#x} rip={:#x} rsp={:#x}", regs.rip, regs.rsp);
+            // The words at the top of the stack: who called a bad address.
+            let mut top = [0u8; 96];
+            if self.cell().read_user(regs.rsp, &mut top).is_some() {
+                let words: Vec<String> = top.chunks(8).map(|w| format!("{:#x}", u64::from_le_bytes(w.try_into().unwrap()))).collect();
+                eprintln!("[crossdress.native] stack {}", words.join(" "));
+            }
+            eprintln!("[crossdress.native] rax={:#x} rcx={:#x} rdx={:#x} r8={:#x} r9={:#x}", regs.rax, regs.rcx, regs.rdx, regs.r8, regs.r9);
             e.reason = 0xFFFF;
         }
         Ok(())
     }
     fn get_state(&mut self, st: &mut State) -> Result<(), u64> { *st = self.state; st.regs = unsafe { GUEST }; Ok(()) }
-    fn set_state(&mut self, st: &State) -> Result<(), u64> { self.state = *st; self.pending = true; Ok(()) }
+    fn set_state(&mut self, st: &State) -> Result<(), u64> {
+        // GS base = the running thread's TEB.
+        if st.segments[5].base != self.state.segments[5].base && st.segments[5].base != 0 {
+            unsafe { if libc::syscall(libc::SYS_arch_prctl, 0x1001 /* ARCH_SET_GS */, st.segments[5].base) != 0 { return Err(1); } }
+        }
+        self.state = *st;
+        self.pending = true;
+        Ok(())
+    }
+    fn fx_state(&mut self) -> Option<&mut [u8; 512]> { Some(unsafe { &mut *std::ptr::addr_of_mut!(GUEST_FP) }) }
     fn inject(&mut self, _: u8, _: u32, _: Option<u32>) -> Result<(), u64> { Err(1) }
 }
 
