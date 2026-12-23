@@ -1297,10 +1297,20 @@ fn open_lane_generation(
     let pt_ext = pt_pool_res.extent();
     let pt_pool = PageTablePool::boxed(pt_ext.addr..pt_ext.end(), slot_b)?;
 
-    let prog_vram_res = match golden_ref.reserve_child_buffer(32768 * CHUNK, CHUNK) {
-        Ok(r) => Box::leak(Box::new(r)),
-        Err(_) => Box::leak(Box::new(golden_ref.reserve_child_buffer(4096 * CHUNK, CHUNK)?)),
-    };
+    // 4 GiB (Fernbank with ray tracing reached 1.5 GiB of 2 on x17 v617), else
+    // 2 GiB, else 256 MiB.
+    let prog_vram_res = [65536u64, 32768, 4096]
+        .iter()
+        .find_map(|&chunks| match golden_ref.reserve_child_buffer(chunks * CHUNK, CHUNK) {
+            Ok(r) => Some(r),
+            Err(error) => {
+                log!("{} phase=lane_vram_pool wanted_mib={} reason={:?}", LABEL, chunks * CHUNK >> 20, error);
+                None
+            }
+        })
+        .ok_or(sex_gpu_nv::Error::Gsp("no VRAM pool for the program lane"))?;
+    log!("{} phase=lane_vram_pool lane=0 mib={}", LABEL, prog_vram_res.extent().size >> 20);
+    let prog_vram_res = Box::leak(Box::new(prog_vram_res));
     let prog_vram_ext = prog_vram_res.extent();
     let prog_vram = ProgramVram::boxed(prog_vram_ext.addr..prog_vram_ext.end())?;
 
