@@ -3,6 +3,7 @@
 #![no_main]
 mod allocator;
 mod pager;
+mod retire_hint;
 mod workspace;
 use pager::{Backend, CleanupOutcome, Mapping, Outcome, Pager, ReleaseOutcome, WaitOutcome};
 use sex_pdx::{pdx_listen_raw, pdx_try_listen_raw, serial_record, sys_yield};
@@ -229,11 +230,13 @@ pub extern "C" fn _start() -> ! {
         // independent service ACKs. Kernel retries hints; no idle status spin.
         for i in 0..sex_pdx::program_rows::PAGER_SLOTS.len() {
             let Some(n)=app_pending[i] else{continue};
-            match sex_pdx::app_lifecycle::retire(sex_pdx::program_rows::PAGER_SLOTS[i]) {
+            let answer=sex_pdx::app_lifecycle::retire(sex_pdx::program_rows::PAGER_SLOTS[i]);
+            match retire_hint::verdict(n.task_id,answer.map(|pool|(pool.task_id,pool.length))) {
+                retire_hint::Verdict::Wait=>{},
                 // A reusable row keeps its frames for its next run.
-                Ok(pool) if pool.length==0 => { assert_eq!(pool.task_id,n.task_id,"APP_POOL_TASK"); app_pending[i]=None; },
-                Ok(pool)=>{
-                    assert_eq!(pool.task_id,n.task_id,"APP_POOL_TASK");
+                retire_hint::Verdict::Retired(false)=>app_pending[i]=None,
+                retire_hint::Verdict::Retired(true)=>{
+                    let pool=answer.expect("APP_POOL");
                     let mut workspace=unsafe{workspace::Workspace::admit(pool.base,pool.length)};
                     // Exercise overwrite/reuse of the same real backing before
                     // retaining subsequent live-client journal records there.
@@ -243,8 +246,12 @@ pub extern "C" fn _start() -> ! {
                     workspaces[i]=Some(workspace);app_pending[i]=None;
                     serial_record!("[sext.app.pool.ready] target={} task={} bytes={} zeroed={} workspace_records={} reused=1 zero_owner=sext ok=1",n.target_pd,n.task_id,pool.length,pool.length,records);
                 },
-                Err(sex_pdx::app_lifecycle::RETRY)=>{},
-                Err(status)=>panic!("SEXT_APP_RETIRE status={}",status),
+                // A repeated hint read after the row began its next run.
+                retire_hint::Verdict::Stale=>{
+                    serial_record!("[sext.app.hint.stale] target={} task={}",n.target_pd,n.task_id);
+                    app_pending[i]=None;
+                },
+                retire_hint::Verdict::Broken(status)=>panic!("SEXT_APP_RETIRE status={}",status),
             }
         }
         turn ^= 1;
