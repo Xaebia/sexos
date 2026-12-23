@@ -424,6 +424,11 @@ impl Agent {
         got.into_iter().filter_map(|(peer, d)| self.relay_payload(now, server, peer, d)).collect()
     }
 
+    /// True if TURN TCP/TLS stream `server` violated framing bounds and was reset.
+    pub fn turn_stream_corrupted(&self, server: usize) -> bool {
+        self.relays.get(server).is_some_and(|r| r.client.stream_corrupted())
+    }
+
     fn relay_payload(&mut self, now: u64, ri: usize, peer: SocketAddr, d: Vec<u8>) -> Option<(SocketAddr, Vec<u8>)> {
         if stun::is_stun(&d) {
             if let Some(li) = self.relays[ri].candidate { self.handle_stun(now, li, peer, &d); }

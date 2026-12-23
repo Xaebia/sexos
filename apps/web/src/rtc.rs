@@ -411,6 +411,11 @@ impl Rtc {
                 let mut r = self.shared.borrow_mut();
                 r.now = sex_pdx::get_ticks();
                 r.receive_stream(peer, server, &self.buf[..n]);
+                if r.turn_stream_corrupted(peer, server) {
+                    sex_pdx::serial_record!("[web.rtc.turn_stream] peer={} server={} corrupt=1", peer, server);
+                    closed = true;
+                    break;
+                }
             }
             if closed { dead_turns.push(k); }
         }

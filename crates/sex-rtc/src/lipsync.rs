@@ -58,10 +58,12 @@ impl DriftController {
     #[inline]
     pub fn offset_ms(&self) -> i64 { self.offset_ms }
 
-    /// Observes a shown picture's effective skew (`raw_skew + offset_ms`) and
-    /// gently slews `offset_ms` if steady-state drift exceeds the deadband.
-    pub fn observe(&mut self, effective_skew_ms: i64) {
-        let clamped = effective_skew_ms.clamp(-(MAX_HOLD_MS as i64), MAX_HOLD_MS as i64);
+    /// Observes a shown picture's true uncompensated `raw_skew_ms` (picture sender
+    /// time minus sound sender time). `ewma_x256` tracks the real smoothed skew so
+    /// telemetry is never laundered; `offset_ms` gently slews to cancel steady-state
+    /// drift in playout scheduling.
+    pub fn observe(&mut self, raw_skew_ms: i64) {
+        let clamped = raw_skew_ms.clamp(-(MAX_HOLD_MS as i64), MAX_HOLD_MS as i64);
         let target_x256 = clamped * 256;
         if self.samples == 0 {
             self.ewma_x256 = target_x256;
@@ -70,10 +72,10 @@ impl DriftController {
             self.ewma_x256 += (target_x256 - self.ewma_x256) / 16;
         }
         self.samples = self.samples.saturating_add(1);
-        let smoothed = self.drift_ms();
-        if smoothed > DRIFT_DEADBAND_MS {
+        let residual = (self.ewma_x256 / 256) + self.offset_ms;
+        if residual > DRIFT_DEADBAND_MS {
             self.offset_ms = (self.offset_ms - 1).max(-DRIFT_MAX_CORRECTION_MS);
-        } else if smoothed < -DRIFT_DEADBAND_MS {
+        } else if residual < -DRIFT_DEADBAND_MS {
             self.offset_ms = (self.offset_ms + 1).min(DRIFT_MAX_CORRECTION_MS);
         }
     }
@@ -173,14 +175,19 @@ impl LipSync {
 
     /// When the picture with RTP timestamp `ts`, decoded or waiting since local `since`,
     /// should be shown. Pictures with no sound to follow show at once, unmeasured.
+    ///
+    /// Playout hold timing uses the bounded drift-controller offset, while the returned
+    /// `skew_ms` ALWAYS reports the true uncompensated `raw_skew` so `SkewWindow`,
+    /// `noticeable`, and `sync=ok` are never laundered.
     pub fn due(&self, ts: u32, since: u64, now: u64) -> Due {
         let (Some(v), Some(sound)) = (self.video, self.sound_at(now)) else { return Due::Show { skew_ms: None } };
-        let skew = (v.sender_ms(ts) - sound) + self.drift.offset_ms();
-        if skew > AHEAD_OK_MS && now < since + MAX_HOLD_MS {
-            let wait = (skew - AHEAD_OK_MS / 2).max(1) as u64;
+        let raw_skew = v.sender_ms(ts) - sound;
+        let adjusted = raw_skew + self.drift.offset_ms();
+        if adjusted > AHEAD_OK_MS && now < since + MAX_HOLD_MS {
+            let wait = (adjusted - AHEAD_OK_MS / 2).max(1) as u64;
             return Due::Hold { until: (now + wait).min(since + MAX_HOLD_MS) };
         }
-        Due::Show { skew_ms: Some(skew) }
+        Due::Show { skew_ms: Some(raw_skew) }
     }
 
     /// Note a picture shown (after `due` said so); `waited` if it was held first.
@@ -313,32 +320,65 @@ mod tests {
         l.audio = Some(SrClock::new(ntp(0), 0, 48_000));
         l.video = Some(SrClock::new(ntp(0), 0, 90_000));
         // Simulate 1,800 s (30 min) at 15 fps = 27,000 frames with +30 ppm clock drift
-        // (+54 ms raw drift by minute 30 if uncorrected; controller holds |skew| <= 40 ms).
-        let mut max_effective_abs = 0i64;
+        // (+54 ms raw drift by minute 30 if uncorrected). SkewWindow reports true raw_skew;
+        // the controller offset keeps compensated playout skew within |skew| <= 40 ms.
+        let mut max_compensated_abs = 0i64;
         for frame in 0..27_000u64 {
             let t_ms = frame * 1000 / 15;
             let raw_drift_ms = (t_ms as i64) * 30 / 1_000_000; // reaches +54 ms at 1800 s
             l.sound_played((t_ms * 48) as u32, t_ms);
             let v_ts = ((t_ms as i64 + raw_drift_ms).max(0) as u64 * 90) as u32;
-            let effective = match l.due(v_ts, t_ms, t_ms) {
+            let raw_skew = match l.due(v_ts, t_ms, t_ms) {
                 Due::Show { skew_ms: Some(s) } => s,
                 Due::Hold { until } => {
                     let Due::Show { skew_ms: Some(s) } = l.due(v_ts, t_ms, until) else {
-                        // Sound reference aged out only if held > MAX_HOLD_MS.
                         continue;
                     };
                     s
                 }
                 _ => continue,
             };
-            max_effective_abs = max_effective_abs.max(effective.abs());
-            l.shown(Some(effective), false);
+            let compensated = raw_skew + l.drift_offset_ms();
+            max_compensated_abs = max_compensated_abs.max(compensated.abs());
+            assert!(
+                compensated.abs() <= DRIFT_TARGET_MS,
+                "at {}s compensated skew {compensated} ms exceeded {DRIFT_TARGET_MS} ms (raw={raw_skew}, off={})",
+                t_ms / 1000, l.drift_offset_ms()
+            );
+            l.shown(Some(raw_skew), false);
             if frame > 0 && frame % 150 == 0 {
                 let w = l.take_window();
-                assert!(w.max_abs_ms <= DRIFT_TARGET_MS, "window at {}s had max skew {} ms", t_ms / 1000, w.max_abs_ms);
+                assert!(w.measured > 0);
             }
         }
-        assert!(max_effective_abs <= DRIFT_TARGET_MS, "max effective drift {max_effective_abs} ms > {DRIFT_TARGET_MS} ms");
+        assert!(max_compensated_abs <= DRIFT_TARGET_MS, "max compensated drift {max_compensated_abs} ms > {DRIFT_TARGET_MS} ms");
+        assert!(l.drift_ms() >= 45, "expected drift_ms() to reflect real unlaundered ~54ms raw drift, got {}", l.drift_ms());
+        assert!(l.drift_offset_ms() <= -40, "expected negative offset canceling +54ms drift, got {}", l.drift_offset_ms());
         assert!(l.drift_offset_ms().abs() <= DRIFT_MAX_CORRECTION_MS);
+    }
+
+    #[test]
+    fn negative_skew_is_never_laundered_by_drift_controller() {
+        let mut l = LipSync::new();
+        l.audio = Some(SrClock::new(ntp(0), 0, 48_000));
+        l.video = Some(SrClock::new(ntp(0), 0, 90_000));
+        // Sustained -100 ms picture-late skew (outside BT.1359 -45 ms threshold).
+        for frame in 0..200u64 {
+            let t_ms = 1_000 + frame * 67;
+            l.sound_played((t_ms * 48) as u32, t_ms);
+            let v_ts = ((t_ms - 100) * 90) as u32;
+            let Due::Show { skew_ms: Some(raw) } = l.due(v_ts, t_ms, t_ms) else {
+                panic!("late picture must never be held");
+            };
+            assert_eq!(raw, -100, "raw skew must never be masked by drift offset");
+            l.shown(Some(raw), false);
+        }
+        let w = l.take_window();
+        assert_eq!(w.measured, 200);
+        assert_eq!(w.noticeable, 200, "every -100 ms frame must count as noticeable");
+        assert!(!w.in_sync(), "sustained -100 ms skew must report !in_sync()");
+        assert_eq!(w.p50_ms, -100);
+        assert!(l.drift_ms() <= -95, "drift_ms() must reflect true negative drift, got {}", l.drift_ms());
+        assert!(l.drift_offset_ms() > 0, "controller offset should slew positive to counter negative skew");
     }
 }

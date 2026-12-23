@@ -1012,6 +1012,11 @@ impl Peer {
         self.pump(now);
     }
 
+    /// True if TURN TCP/TLS stream `server` violated framing bounds and must be closed.
+    pub fn turn_stream_corrupted(&self, server: usize) -> bool {
+        self.agent.as_ref().is_some_and(|a| a.turn_stream_corrupted(server))
+    }
+
     fn receive_data(&mut self, now: u64, d: &[u8]) {
         let Some(&b) = d.first() else { return };
         if (20..=63).contains(&b) {

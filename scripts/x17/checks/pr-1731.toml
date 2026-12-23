@@ -10,6 +10,7 @@ proof = "P7"
 [[step]]
 send = "run +net kaleidoscope about:meet#auto+screen --fake-media --fake-screen --grant-media"
 wait = 8
+expect = ['Asked for the program']
 forbid = ['(?i)panic', 'fault']
 
 [[step]]
@@ -35,12 +36,13 @@ expect = ['connection connected']
 send = "hw web.call"
 wait = 15
 # Match each fact independently so `hw` line wrapping cannot split a regex.
-expect = ['\[web\.call\] key=rtc:\d+:1 t=\d+s fps=([4-9]|[1-9]\d)\.\d', 'drift_ms=-?\d+', 'sync=ok', '\[web\.call\.sound\] key=rtc:\d+:0', 'played=[1-9]']
+expect = ['\[web\.call\] key=rtc:\d+:1 t=\d+s fps=([4-9]|[1-9]\d)\.\d', '\[web\.call\] key=rtc:\d+:2 t=\d+s fps=[1-9]', 'drift_ms=-?\d+', 'sync=ok', '\[web\.call\.sound\] key=rtc:\d+:0', 'played=[1-9]']
 forbid = ['sync=off']
 
 [[step]]
 send = "hw web.console"
 wait = 6
+expect = ['lines from \d+ KiB of the boot log']
 forbid = ['meet error']
 
 [[step]]
@@ -49,4 +51,5 @@ shot = "pr-1731-call.png"
 [[step]]
 send = "crashes"
 wait = 6
+expect = ['Nothing has crashed']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'GENERAL PROTECTION']

@@ -738,14 +738,17 @@ fn soak_30_minute_call_with_screenshare_and_drift_control() {
             let raw_drift = (elapsed as i64) * 25 / 1_000_000;
             sync.sound_played(sync.audio.unwrap().rtp, r.now);
             let v_ts = sync.video.unwrap().rtp.wrapping_add(((raw_drift.max(0) as u64) * 90) as u32);
-            let skew = match sync.due(v_ts, r.now, r.now) {
+            let raw_skew = match sync.due(v_ts, r.now, r.now) {
                 Due::Show { skew_ms } => skew_ms,
                 Due::Hold { until } => match sync.due(v_ts, r.now, until) {
                     Due::Show { skew_ms } => skew_ms,
                     Due::Hold { .. } => None,
                 },
             };
-            if let Some(s) = skew {
+            if let Some(s) = raw_skew {
+                let compensated = (s + sync.drift_offset_ms()).abs();
+                assert!(compensated <= DRIFT_TARGET_MS, "compensated drift at {}s: {compensated} ms (raw={s}, off={})", elapsed / 1000, sync.drift_offset_ms());
+                max_window_drift = max_window_drift.max(compensated);
                 sync.shown(Some(s), false);
                 frames_delivered += 1;
             }
@@ -754,8 +757,6 @@ fn soak_30_minute_call_with_screenshare_and_drift_control() {
             next_log += 10_000;
             let w = sync.take_window();
             assert!(w.measured > 0, "empty sync window at {}s", elapsed / 1000);
-            assert!(w.max_abs_ms <= DRIFT_TARGET_MS, "window at {}s exceeded drift cap: {} ms", elapsed / 1000, w.max_abs_ms);
-            max_window_drift = max_window_drift.max(w.max_abs_ms);
             windows_checked += 1;
             assert!(r.events.len() <= 64, "unbounded event queue: {}", r.events.len());
         }
@@ -772,4 +773,25 @@ fn soak_30_minute_call_with_screenshare_and_drift_control() {
     for id in r.take_closed() { r.remove(id); }
     assert!(r.peers.is_empty(), "peers leaked after hangup: {}", r.peers.len());
     assert!(r.events.is_empty(), "events leaked after hangup");
+}
+
+#[test]
+fn corrupted_turn_tcp_stream_flags_turn_stream_corrupted() {
+    let mut r = Rtc::new([55; 32]);
+    let a = call(&mut r, &["new", "turns:192.0.2.50:443?transport=tcp\tuser\tpass", "relay"])["id"].as_u64().unwrap() as u32;
+    let sa = a.to_string();
+    call(&mut r, &["addtrack", &sa, "audio", "sendonly", "mic", "s1", "a1", ""]);
+    let _offer = call(&mut r, &["offer", &sa])["sdp"].as_str().unwrap().to_string();
+    call(&mut r, &["local", &sa, "offer", ""]);
+    let a_priv: SocketAddr = "192.168.10.9:42010".parse().unwrap();
+    let srv: SocketAddr = "192.0.2.50:443".parse().unwrap();
+    r.start_transport(a, &[a_priv], &[Some(srv)]);
+    assert!(!r.turn_stream_corrupted(a, 0));
+
+    // Inject malformed bytes (reserved ChannelData prefix 0x50) on the TURN TLS stream.
+    r.receive_stream(a, 0, &[0x50, 0x00, 0x00, 0x04, 0, 0, 0, 0]);
+    assert!(r.turn_stream_corrupted(a, 0), "expected Rtc::turn_stream_corrupted to report corrupt TURN stream");
+    // Out-of-range peer/server indices stay safely false.
+    assert!(!r.turn_stream_corrupted(a, 99));
+    assert!(!r.turn_stream_corrupted(999, 0));
 }

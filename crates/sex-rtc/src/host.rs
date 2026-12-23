@@ -317,6 +317,11 @@ impl Rtc {
         self.collect();
     }
 
+    /// True if peer `id`'s TURN TCP/TLS stream `server` violated framing bounds and should be closed.
+    pub fn turn_stream_corrupted(&self, id: u32, server: usize) -> bool {
+        self.peers.iter().find(|e| e.id == id).is_some_and(|e| e.peer.turn_stream_corrupted(server))
+    }
+
     pub fn handle_timeout(&mut self) {
         let now = self.now;
         for e in self.peers.iter_mut() {

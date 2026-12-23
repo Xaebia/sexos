@@ -312,7 +312,11 @@ impl Capture {
 
     /// The share ends immediately; `tell`: the Shell hears this program no longer wants it.
     fn stop_screen(&mut self, tell: bool) {
-        let had_ask = self.screen_ask.take().is_some();
+        let pending_ask = self.screen_ask.take();
+        let had_ask = pending_ask.is_some();
+        if let Some((owner, ask)) = pending_ask {
+            self.answer(owner, &ask, "denied");
+        }
         let Some(s) = self.screen.take() else {
             if tell && had_ask { let _ = sex_app::screen_share::stop(); }
             self.screen_picture = None;

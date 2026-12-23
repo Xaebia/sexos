@@ -218,7 +218,7 @@ impl Client {
                 // A channel also installs a permission for its peer.
                 match self.permissions.iter_mut().find(|p| p.ip == peer.ip()) {
                     Some(p) => { if !p.ready { self.events.push_back(Event::Permitted(peer.ip())); } p.ready = true; p.refresh_at = now + PERMISSION_REFRESH; }
-                    None => {
+                    None => if self.permissions.len() < MAX_PERMISSIONS {
                         self.permissions.push(Permission { ip: peer.ip(), refresh_at: now + PERMISSION_REFRESH, ready: true });
                         self.events.push_back(Event::Permitted(peer.ip()));
                     }
