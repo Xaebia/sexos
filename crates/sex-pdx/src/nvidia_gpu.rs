@@ -28,6 +28,10 @@ pub const SWEEP_OP: u64 = 0x4e56_5301;
 /// none; the other arguments are zero. Sent when it changes. There is no reply. That
 /// program's GPU queue gets turns between those of all the others.
 pub const FRONT_OP: u64 = 0x4e56_4601;
+/// The Shell's route to the GPU service, for [`FRONT_OP`] only. The Shell can't use
+/// [`SWEEP_SLOT`]: in its table 265 is the first program row's close slot (`program_pool`).
+pub const SHELL_FRONT_SLOT: u64 = 899;
+const _: () = assert!(SHELL_FRONT_SLOT as usize >= crate::program_pool::BASE + 4 * crate::program_pool::ROWS);
 /// The Shell's BOOT domain (`shell_ready::SHELL_PD_ID`), the only sender of [`FRONT_OP`].
 pub const SHELL_PD: u32 = 3;
 /// The domain [`FRONT_OP`] names, or None when the message is not a valid one. Only the
