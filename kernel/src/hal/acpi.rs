@@ -747,6 +747,7 @@ pub fn begin(kind: u64, why: &str) -> bool {
     let told = tell(files);
     let firmware = FIRMWARE_PD.load(Ordering::Acquire);
     let pts = tell(firmware);
+    FW_WAIT.store(if pts { now + w::FIRMWARE_TICKS } else { 0 }, Ordering::Release);
     serial_println!("[acpi.power.begin] kind={} by={} files={} told={} firmware_told={}", what, why, files, told as u8, pts as u8);
     if !told { FLUSHED.store(2, Ordering::Release); }
     true
@@ -755,17 +756,22 @@ pub fn begin(kind: u64, why: &str) -> bool {
 /// Timer and syscall paths: finish once Files has answered or its time is up.
 /// `TRIAL_WATCH`: the tick at which an updated system that never said healthy is restarted.
 static TRIAL_DEADLINE: AtomicU64 = AtomicU64::new(0);
+/// The tick until which the power change waits for the ACPI service's `READY`; 0: not waiting.
+static FW_WAIT: AtomicU64 = AtomicU64::new(0);
 pub fn poll() {
     let trial = TRIAL_DEADLINE.load(Ordering::Acquire);
     if trial != 0 && crate::interrupts::TICKS.load(Ordering::Relaxed) >= trial && TRIAL_DEADLINE.swap(0, Ordering::AcqRel) != 0 {
         serial_println!("[acpi.trial_watch] expired=1 restart={}", begin(w::RESTART, "trial_watch") as u8);
     }
     if STATE.load(Ordering::Acquire) != 1 { return; }
-    let late = crate::interrupts::TICKS.load(Ordering::Relaxed) >= DEADLINE.load(Ordering::Acquire);
+    let now = crate::interrupts::TICKS.load(Ordering::Relaxed);
+    let late = now >= DEADLINE.load(Ordering::Acquire);
     if FLUSHED.load(Ordering::Acquire) == 0 && !late { return; }
+    let fw = FW_WAIT.load(Ordering::Acquire);
+    if fw != 0 && now < fw { return; }
     if STATE.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire).is_err() { return; }
     let flushed = FLUSHED.load(Ordering::Acquire);
-    serial_println!("[acpi.power.flush] files={} late={}", match flushed { 1 => "flushed", 2 => "absent", 3 => "failed", _ => "no_answer" }, late as u8);
+    serial_println!("[acpi.power.flush] files={} late={} firmware={}", match flushed { 1 => "flushed", 2 => "absent", 3 => "failed", _ => "no_answer" }, late as u8, if fw == 0 { "ready" } else { "late" });
     if KIND.load(Ordering::Acquire) == w::RESTART { restart() } else { power_off() }
 }
 
@@ -966,6 +972,12 @@ pub fn invoke(pd: &crate::capability::ProtectionDomain, slot: u64, op: u64, arg:
         }
         w::TRIAL_WATCH if has(w::FLUSH) => {
             TRIAL_DEADLINE.store(if arg == 0 { 0 } else { crate::interrupts::TICKS.load(Ordering::Relaxed) + arg.min(3600) * 1000 }, Ordering::Release);
+            [w::OK, 0, 0, 0, 0]
+        }
+        w::READY if has(w::FIRMWARE) && pd.id == FIRMWARE_PD.load(Ordering::Acquire) => {
+            if STATE.load(Ordering::Acquire) != 1 { return [w::INVALID, 0, 0, 0, 0]; }
+            FW_WAIT.store(0, Ordering::Release);
+            poll();
             [w::OK, 0, 0, 0, 0]
         }
         w::READY if has(w::FLUSH) => {

@@ -137,6 +137,9 @@ pub const OP_DISPLAY_BACKLIGHT: u64 = 0x50F4;
 pub const BACKLIGHT_SET_PERCENT: u64 = 2;
 /// How long the kernel waits for Files, in timer ticks (about a millisecond each).
 pub const FLUSH_TICKS: u64 = 5000;
+/// How long the kernel waits for the ACPI service's `ready` after `OP_PREPARE` (it
+/// releases a running RTX first: GSP unload takes about 5.5 s).
+pub const FIRMWARE_TICKS: u64 = 10_000;
 
 pub const OK: u64 = 0;
 pub const DENIED: u64 = u64::MAX;
@@ -400,6 +403,7 @@ pub fn request(op: u64) -> Result<(), u64> {
 /// Files: restart in `seconds` unless called again (0 clears it), see [`TRIAL_WATCH`].
 pub fn trial_watch(seconds: u64) -> u64 { call(TRIAL_WATCH, seconds)[0] }
 /// Files: everything is on the disk (`flushed`), or it could not be (the kernel goes ahead).
+/// The ACPI service (`FIRMWARE` right): its devices are ready for the power change.
 pub fn ready(flushed: bool) -> u64 { call(READY, flushed as u64)[0] }
 /// Cuts the power now (`CUT`); returns only when refused.
 pub fn cut() -> u64 { call(CUT, CUT_CONFIRM)[0] }
