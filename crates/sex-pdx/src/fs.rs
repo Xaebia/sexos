@@ -11,7 +11,10 @@ pub const PATH_BYTES: usize = 1024;
 /// The region's last 4 KiB hold Files' answers to earlier STATs (`stat_cache`).
 pub const CACHE_BYTES: usize = 4096;
 pub const CACHE_AT: usize = REGION_BYTES - CACHE_BYTES;
-pub const DATA_MAX: usize = CACHE_AT - PATH_BYTES;
+/// The 4 KiB before it carry a Spindle's saved history (`spindle_history`), apart from the
+/// data area, so a save never touches the bytes of a file command already on its way.
+pub const HISTORY_AT: usize = CACHE_AT - crate::spindle_history::MAX;
+pub const DATA_MAX: usize = HISTORY_AT - PATH_BYTES;
 /// The most a READ or WRITE should carry: whole 4 KiB blocks, so a long transfer never
 /// ends a request in the middle of a block (which would cost Files a read-modify-write).
 pub const IO_MAX: usize = DATA_MAX & !4095;

@@ -2923,7 +2923,7 @@ pub extern "C" fn _start() -> ! {
             match sex_pdx::pdx_call_checked(SLOT_SHELL,0xFA,catalog.surface_id,1,(catalog.target_pd as u64)<<8){Ok(_)=>registration_pending=false,Err(sex_pdx::ERR_SERVICE_NOT_READY)=>{},Err(_)=>sex_pdx::task_finish(3)}
         }
         if storage_owner==0{storage_owner=unsafe{storage_probe::choose_owner(HISTORY_IO.busy(),HISTORY_IO.fenced(),STORAGE_PROBE.busy(),STORAGE_PROBE.fenced())};}
-        if storage_owner==1{if let Some(event)=unsafe{HISTORY_IO.step_at(hist,now,|r|sex_pdx::pdx_call_checked(SLOT_STORAGE,sex_pdx::spindle_history::OP,r.header(),r.a,r.b).map(|_|()))}{storage_owner=0;history_event(event,sb);unsafe{content_render(&line,sb);}}}
+        if storage_owner==1{if let Some(event)=unsafe{HISTORY_IO.step_at(hist,now,fs_commands::history_page(),|r|sex_pdx::pdx_call_checked(SLOT_STORAGE,sex_pdx::spindle_history::OP,r.header(),r.a,r.b).map(|_|()))}{storage_owner=0;history_event(event,sb);unsafe{content_render(&line,sb);}}}
         if storage_owner==2{if let Some(e)=unsafe{STORAGE_PROBE.step(now,|r|sex_pdx::pdx_call_checked(SLOT_STORAGE,sex_pdx::spindle_probe::OP,r.header(),r.a,r.b).map(|_|()))}{storage_owner=0;probe_event(e,sb);unsafe{content_render(&line,sb);}}}
         unsafe{HISTORY_STATUS.update(desktop_storage_state(storage_owner));HISTORY_STATUS.poll(|n|{let a=n.args();sex_pdx::pdx_call_checked(SLOT_SHELL,sex_pdx::spindle_status::OP,a[0],a[1],a[2]).map(|_|())});}
         if presentation_pending && !unsafe{DISPLAY_IO.pending()} && sex_pdx::pdx_call_checked(SLOT_DISPLAY,sex_pdx::app_lifecycle::OP_APP_PRESENT,catalog.surface_id,1,0).is_ok(){presentation_pending=false;presentation_sent=true;}
@@ -3063,7 +3063,7 @@ pub extern "C" fn _start() -> ! {
         }
         if msg.type_id==1 && msg.caller_pd==11{
             if let Some(e)=unsafe{STORAGE_PROBE.receive(msg.caller_pd,msg.arg0)}{storage_owner=0;probe_event(e,sb);unsafe{content_render(&line,sb);}}
-            if let Some(event)=unsafe{HISTORY_IO.receive(msg.arg0,hist)}{storage_owner=0;history_event(event,sb);line.hist_nav=None;unsafe{content_render(&line,sb);}}
+            if let Some(event)=unsafe{HISTORY_IO.receive(msg.arg0,hist,fs_commands::history_page())}{storage_owner=0;history_event(event,sb);line.hist_nav=None;unsafe{content_render(&line,sb);}}
             continue;
         }
         if msg.type_id==1 && msg.caller_pd==3 && msg.arg0==catalog.surface_id && incarnation.ordinal!=0{presentation_pending=true;continue}
