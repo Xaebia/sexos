@@ -22,6 +22,7 @@ use sex_gpu_nv::{
     gr_channel_context::ChannelContextOwner,
     gr_child_dma::ChildDma,
     display_vram::GrVramReservation,
+    gr_context,
     gr_golden::GoldenContext,
     graphics_offscreen::GraphicsObjectReceipt,
     gr_vm::{self, MappedExtent, R535LocalImage},
@@ -802,6 +803,8 @@ pub(super) struct V3LaneHost {
     irq: Option<super::nvk_v3_fixture::NonstallIrq>,
     /// Where the lanes' runlist registers and channel states are, for `log_schedule`.
     schedule: Option<(u32, u32)>,
+    /// Sizes of a lane's graphics preemption buffers, as GSP-RM gives them.
+    preemption: Option<gr_context::PreemptionLayout>,
 }
 
 /// What the GPU's scheduler says: the runlist's submit, disable and preempt words, the
@@ -880,6 +883,22 @@ fn preempt_between_groups(session: &mut Session<'_, '_>, bar0: &mut Bar0, clock:
     log!("{} phase=preempt_mode slot={} compute=cta result={:?}", LABEL, slot.index(), set);
 }
 
+/// Lets the GPU take this channel off the engine between two triangles too (GFXP), with the
+/// pass saved in `layout`'s buffers. On x17 v631 and v632 another program's fault still froze
+/// Fernbank for good with only its compute dispatches interruptible. GUESS: GSP-RM's recovery
+/// met one of its long graphics passes. False when refused.
+#[cfg(feature = "nvk-program-service")]
+#[allow(clippy::too_many_arguments)]
+fn preempt_between_triangles(session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock,
+    client: u32, channel: u32, slot: ProgramSlot, layout: &gr_context::PreemptionLayout, start: u64) -> bool {
+    let params = gr_context::encode_preemption_bind(client, channel, start, layout);
+    let bound = session.control(bar0, clock, client, rm_tree::FRESH_SUBDEVICE, gr_context::PREEMPTION_BIND, &params)
+        .map(|_| ());
+    log!("{} phase=preempt_mode slot={} graphics=gfxp compute=cta va={:#x} result={:?}", LABEL,
+        slot.index(), start, bound);
+    bound.is_ok()
+}
+
 /// What the graphics engine's context switcher is doing, for a lane that stands still.
 /// Offsets: Linux 6.13 nouveau `gf100.c` and `ctxgf100.c` (PGRAPH and FECS), reads only.
 #[cfg(feature = "nvk-program-service")]
@@ -946,6 +965,9 @@ struct LaneMemory {
     dma: *mut [u8],
     dma_bus: u64,
     method_bytes: u32,
+    /// Where the engine puts a graphics pass that it stops halfway. None: passes run to
+    /// their end.
+    preemption: Option<GrVramReservation>,
 }
 
 #[cfg(feature = "nvk-program-service")]
@@ -973,7 +995,18 @@ impl LaneMemory {
             dma: block,
             dma_bus: bus,
             method_bytes,
+            preemption: None,
         })
+    }
+
+    /// Adds the buffers that let the engine stop this lane's graphics passes halfway.
+    fn with_preemption(mut self, host: &V3LaneHost) -> Self {
+        let Some(layout) = host.preemption else { return self };
+        match host.golden.reserve_child_buffer(layout.bytes, layout.alignment) {
+            Ok(buffers) => self.preemption = Some(buffers),
+            Err(error) => log!("{} phase=preempt_buffers mib={} reason={:?}", LABEL, layout.bytes >> 20, error),
+        }
+        self
     }
 }
 
@@ -1787,13 +1820,24 @@ pub(super) fn try_open_v3_service(
         vram: None,
         irq: None,
         schedule: None,
+        preemption: None,
     };
+    host.preemption = session
+        .gr_context_info(bar0, &mut clock, info_static.internal_client, info_static.internal_subdevice)
+        .and_then(|reply| gr_context::preemption(reply, 0))
+        .map_err(|error| log!("{} phase=preempt_buffers reason={:?}", LABEL, error))
+        .ok();
+    if let Some(layout) = host.preemption {
+        log!("{} phase=preempt_buffers bytes={:#x} align={:#x} main_spill_pagepool_betacb_rtv={:x?}",
+            LABEL, layout.bytes, layout.alignment, layout.sizes);
+    }
     let mut lanes = alloc::vec::Vec::with_capacity(LANES);
     for index in 0..LANES {
         let started = sex_pdx::get_ticks();
         let slot = ProgramSlot::new(1 + index as u8).ok_or(Error::Gsp("program slot missing"))?;
         let quiet = if index == 0 { vtd_guard::QUIET_MS } else { LANE_QUIET_MS };
-        let opened = LaneMemory::reserve(&mut host, 128, session, bar0, &mut clock).and_then(|mut memory| {
+        let opened = LaneMemory::reserve(&mut host, 128, session, bar0, &mut clock).and_then(|memory| {
+            let mut memory = memory.with_preemption(&host);
             open_lane_generation(&mut host, session, bar0, &mut clock, slot, 1, index, &mut memory, quiet)
                 .map(|opened| Lane::new(opened, memory, slot, 1))
         });
@@ -1847,7 +1891,7 @@ fn open_washer(host: &mut V3LaneHost, session: &mut Session<'_, '_>, bar0: &mut 
 fn open_desktop(host: &mut V3LaneHost, session: &mut Session<'_, '_>, bar0: &mut Bar0,
     clock: &mut GuardClock) -> Result<Lane<'static>, Error> {
     let slot = ProgramSlot::new(1 + LANES as u8).ok_or(Error::Gsp("no program slot for the desktop lane"))?;
-    let mut memory = LaneMemory::reserve(host, 128, session, bar0, clock)?;
+    let mut memory = LaneMemory::reserve(host, 128, session, bar0, clock)?.with_preemption(host);
     let opened = open_lane_generation(host, session, bar0, clock, slot, 1, LANES, &mut memory, LANE_QUIET_MS)?;
     Ok(Lane::new(opened, memory, slot, 1))
 }
@@ -1941,8 +1985,22 @@ fn open_lane_generation(
             context[index - commands.len()].clone()
         }
     });
-    let image_b =
-        gr_vm::stage_r535_local_image(dma.tables.cpu, extent.addr..extent.end(), &spans)?;
+    // The buffers follow the context in the lane's fixed tables, privileged like it: the
+    // engine reaches them and no shader does, so they need no clearing between programs.
+    let preemption = host.preemption.zip(memory.preemption.as_ref()).map(|(layout, buffers)| {
+        let start = (owner_ctx.plan().end_va + layout.alignment - 1) & !(layout.alignment - 1);
+        (layout, buffers.extent(), start)
+    }).filter(|(layout, _, start)| start + layout.bytes <= gr_vm::LOCAL_IMAGE_END);
+    if let Some((layout, buffers, _)) = preemption.filter(|_| generation == 1) {
+        // GUESS: NVIDIA's driver hands these over cleared; the part with the saved state is.
+        unsafe { sex_gpu_nv::pramin::zero_range(bar0, buffers.addr..buffers.end(),
+            buffers.addr..buffers.addr + layout.sizes[0])? };
+    }
+    let image_b = match preemption {
+        Some((_, buffers, start)) => gr_vm::stage_r535_local_image_with(dma.tables.cpu,
+            extent.addr..extent.end(), &spans, start, buffers.addr..buffers.end())?,
+        None => gr_vm::stage_r535_local_image(dma.tables.cpu, extent.addr..extent.end(), &spans)?,
+    };
     stage_pages(bar0, &image_b)?;
     let mut vas_b = Box::new(R535Vas::from_local_image(&tree_b, tables_b_ref, &image_b)?);
     unsafe {
@@ -1983,7 +2041,12 @@ fn open_lane_generation(
         session.alloc_compute_object(bar0, clock, scheduled, promoted, COMPUTE_OBJECT)?
     };
     lane_quiet(session, bar0, clock, Some(slot_b), quiet_ms)?;
-    preempt_between_groups(session, bar0, clock, object.client(), object.channel(), slot_b);
+    let graphics = preemption.is_some_and(|(layout, _, start)| {
+        preempt_between_triangles(session, bar0, clock, object.client(), object.channel(), slot_b, &layout, start)
+    });
+    if !graphics {
+        preempt_between_groups(session, bar0, clock, object.client(), object.channel(), slot_b);
+    }
     lane_quiet(session, bar0, clock, Some(slot_b), quiet_ms)?;
 
     log_schedule(schedule, bar0, "objects");

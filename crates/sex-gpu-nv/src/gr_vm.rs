@@ -20,6 +20,10 @@ const MAX_BASE_SPANS: usize = 17;
 pub const MAX_EXECUTION_RESOURCES: usize = 8;
 const MAX_EXECUTION_SPANS: usize = MAX_BASE_SPANS + MAX_EXECUTION_RESOURCES;
 pub const MAX_WINDOWS: usize = 128;
+/// Where the GPU addresses end that a lane's fixed tables reach.
+pub const LOCAL_IMAGE_END: u64 = MAX_WINDOWS as u64 * WINDOW;
+const MAX_SPAN_PAGES: u64 = 8192;
+const WINDOWS_PER_SPAN: usize = (MAX_SPAN_PAGES * PAGE / WINDOW) as usize;
 pub const TABLE_PAGES: usize = MAX_WINDOWS + 4;
 pub const PD0_INDEX: usize = MAX_WINDOWS;
 pub const PD1_INDEX: usize = MAX_WINDOWS + 1;
@@ -338,6 +342,21 @@ pub fn stage_r535_local_image<'a>(
     stage_r535_image(bytes, local, spans, MAX_BASE_SPANS)
 }
 
+/// [`stage_r535_local_image`] with one more block of privileged video memory from `gpu_va`
+/// on, which may be longer than one span.
+pub fn stage_r535_local_image_with<'a>(
+    bytes: &'a mut [u8], local: Range<u64>, spans: &[MappedExtent], gpu_va: u64, block: Range<u64>,
+) -> Result<R535LocalImage<'a>, Error> {
+    let mut all = alloc::vec::Vec::from(spans);
+    for offset in (0..block.end.saturating_sub(block.start)).step_by((MAX_SPAN_PAGES * PAGE) as usize) {
+        let start = block.start + offset;
+        all.push(MappedExtent { gpu_va: gpu_va + offset,
+            backing: start..block.end.min(start + MAX_SPAN_PAGES * PAGE),
+            aperture: Aperture::LocalVideo, access: Access::ReadWrite, privileged: true });
+    }
+    stage_r535_image(bytes, local, &all, MAX_BASE_SPANS + MAX_WINDOWS / WINDOWS_PER_SPAN)
+}
+
 fn stage_r535_image<'a>(
     bytes: &'a mut [u8], local: Range<u64>, spans: &[MappedExtent], limit: usize,
 ) -> Result<R535LocalImage<'a>, Error> {
@@ -373,7 +392,7 @@ fn validate_spans(
     for (i, span) in spans.iter().enumerate() {
         let pages = span.pages().ok_or(invalid)?;
         let end = span.gpu_va.checked_add(pages * PAGE).ok_or(invalid)?;
-        if span.gpu_va < base || end > base + REGION || pages > 8192
+        if span.gpu_va < base || end > base + REGION || pages > MAX_SPAN_PAGES
             || leaf(span, span.backing.start).is_none()
             || leaf(span, span.backing.end - PAGE).is_none()
             || tables.as_ref().is_some_and(|(aperture, owned)| {
@@ -785,6 +804,25 @@ mod tests {
             ((local.start + small_pte as u64) >> 4) | 2);
         assert_eq!(word(bytes, small_pte), 0x0021_0021);
         assert_eq!(word(bytes, small_pte + 8), 0x0100_00cd);
+    }
+
+    #[test]
+    fn r535_image_maps_a_block_longer_than_one_span() {
+        let mut bytes = std::vec![0; TABLE_PAGES * PAGE as usize];
+        let local = 0x0400_0000..0x0400_0000 + TABLE_PAGES as u64 * PAGE;
+        let span = MappedExtent { gpu_va: 0x0200_0000, backing: 0x0210_0000..0x0210_1000,
+            aperture: Aperture::LocalVideo, access: Access::ReadWrite, privileged: true };
+        let block = 0x1000_0000..0x1000_0000 + (40 << 20);
+        let image = stage_r535_local_image_with(&mut bytes, local.clone(), &[span.clone()],
+            0x0400_0000, block.clone()).unwrap();
+        for offset in [0, (32 << 20) - PAGE, 32 << 20, (40 << 20) - PAGE] {
+            let window = ((0x0400_0000 + offset) / WINDOW * PAGE) as usize;
+            let slot = (offset % WINDOW / PAGE * 8) as usize;
+            assert_eq!(word(image.bytes(), window + slot),
+                pte::gr_context_leaf(block.clone(), block.start + offset, Access::ReadWrite).unwrap());
+        }
+        // Past the 256 MiB that the tables cover.
+        assert!(stage_r535_local_image_with(&mut bytes, local, &[span], 0x0e00_0000, block).is_err());
     }
 
     #[test]

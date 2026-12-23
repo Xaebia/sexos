@@ -1,0 +1,29 @@
+# Needs the NVIDIA entry (`boot once nvidia`) and the GPU service up.
+name = "pr-rtx-graphics-preempt"
+about = "The RTX can stop a graphics pass halfway. By hand after this: start Fernbank, then `run gpufault` twice beside it. Fernbank must go on drawing after all three faults (v632: the semaphore fault froze it); then Doom, whose frame rate must stay what it was. Send `hw phase=preempt_`, `hw phase=schedule`, `hw phase=engine` and `hw phase=lane_`."
+proof = "P3"
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['driver_held|rm\.ready']
+
+[[step]]
+send = "hw phase=preempt_"
+wait = 6
+expect = ['phase=preempt_buffers bytes=', 'phase=preempt_mode slot=1 graphics=gfxp .*result=Ok']
+
+[[step]]
+send = "run bobbinsuite"
+wait = 60
+
+[[step]]
+send = "hw bobbinsuite"
+wait = 6
+expect = ['\[bobbinsuite\] complete passed=']
+forbid = ['bobbinsuite\.fatal', '(?i)panic']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

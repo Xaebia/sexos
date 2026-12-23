@@ -10,8 +10,8 @@ pub const INSTANCE_SIZE: u64 = 65536;
 pub const COPY_BATCH_BYTES: u64 = 8 * 4096;
 /// Maximum single GR context / child-buffer reservation size (4 GiB).
 pub const MAX_GR_CONTEXT_BYTES: u64 = 1 << 32;
-// Golden set (~12), fixture child (3), the shared program pool, and 4 for each of 7 lanes.
-pub const GR_CONTEXT_SLOTS: usize = 48;
+// Golden set (~12), fixture child (3), the shared program pool, and 5 for each of 7 lanes.
+pub const GR_CONTEXT_SLOTS: usize = 56;
 
 // The ONN R535 second-stage stream binds C67E A8R8G8B8 (format 0xcf).
 // Every visible pixel must carry opaque alpha, including the black bar.
