@@ -26,7 +26,7 @@ import argparse,os,re,shutil,sys,time
 from pathlib import Path
 os.environ.setdefault('SEXOS_GATE_BOUND','2700')
 os.environ.setdefault('SEXOS_GATE_MEMORY','4G')
-from big_program import place,until
+from big_program import fault,place,until
 from quil_autosave_gate import boot
 def main():
  p=argparse.ArgumentParser();p.add_argument('--iso',required=True,type=Path);p.add_argument('--webshot',required=True,type=Path)
@@ -37,6 +37,7 @@ def main():
  put=place(disk,'webshot',a.webshot)
  g=boot(a.iso,disk,a.out,'webshot',a.resolution);t=g['text'];q=g['q']
  def named(text):
+  fault(text,a.webshot,'webshot')
   at=re.findall(r'\[web\.abort\] (?:at|from)=(0x[0-9a-f]+)',text) or [x for row in re.findall(r'\[std\.abort\] callers=([0-9a-fx,]+)',text) for x in row.split(',') if x]
   tool=shutil.which('llvm-symbolizer-20') or shutil.which('llvm-symbolizer')
   if not at or not tool:return

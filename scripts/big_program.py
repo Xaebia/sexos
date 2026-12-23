@@ -55,10 +55,21 @@ def place(disk,name,path):
 def until(text,pattern,start,limit):
  """Waits for a line of the program, and stops at once if the system says the program ended badly."""
  import re
- end=time.time()+limit;bad=re.compile(r'\[std\.abort\]|\[shell\.program\.denied\]|\[app\.program\.rejected\]')
+ end=time.time()+limit;bad=re.compile(r'\[std\.abort\]|\[shell\.program\.denied\]|\[app\.program\.rejected\]|\[crash\.record\]')
  while time.time()<end:
   now=text()[start:];found=re.search(pattern,now)
   if found:return found
   if bad.search(now):time.sleep(1);raise RuntimeError('the program stopped before: '+pattern)
   time.sleep(.5)
  raise TimeoutError(pattern)
+
+def fault(text,path,name):
+ """Names the function a page fault of the program happened in: the loader's entry line gives where the image sits."""
+ import re,struct
+ loaded=re.findall(r'\[app\.program\.loaded\][^\n]* entry=0x([0-9a-f]+)',text);rips=re.findall(r'\[(?:paging\.fault\.trap|crash\.record)\][^\n]* rip=0x([0-9a-f]+)',text)
+ sym=shutil.which('llvm-symbolizer-20') or shutil.which('llvm-symbolizer');dump=shutil.which('llvm-objdump-20') or shutil.which('llvm-objdump')
+ if not loaded or not rips or not sym:return
+ base=int(loaded[-1],16)-struct.unpack_from('<Q',Path(path).read_bytes()[:64],24)[0]
+ for at in dict.fromkeys(int(r,16)-base for r in rips[-4:]):
+  print(f'--- where {name} faulted (image offset {at:#x}) ---\n'+subprocess.run([sym,'--obj='+str(path),'-f','-C','-p','-i','--relative-address',hex(at)],capture_output=True,text=True).stdout,flush=True)
+  if dump:print(subprocess.run([dump,'-d','-C','--no-show-raw-insn',f'--start-address={at-40:#x}',f'--stop-address={at+16:#x}',str(path)],capture_output=True,text=True).stdout[-1500:],flush=True)
