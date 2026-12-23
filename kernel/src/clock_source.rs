@@ -32,9 +32,9 @@ unsafe fn snapshot()->w::Raw{
 /// it survives a warm reset and the power button. Values stay valid BCD. Never waits long:
 /// the restart path calls it with interrupts off while other cores run.
 const MARK_TAG:u8=0x57;
-/// Off until x17 boots show the firmware leaves these bytes alone ([`alarm_bytes`] is logged
-/// every start, read only); until then nothing is written.
-const MARK_WRITES:bool=false;
+/// On since 5 x17 boots (v620, v621, normal and NVIDIA entry) showed the firmware leaves these
+/// bytes alone across restarts (sec 0x51 min 0x47 hour 0x17, reg B 0x02).
+const MARK_WRITES:bool=true;
 pub fn mark(stage:u8,flags:u8)->bool{
     if !MARK_WRITES{return false;}
     for _ in 0..10_000{
