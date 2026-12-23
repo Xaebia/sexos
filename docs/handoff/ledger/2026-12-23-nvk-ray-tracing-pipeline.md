@@ -23,7 +23,11 @@
 - `vkCmdTraceRaysKHR` uploads the trace command, puts its address in the
   compute root table (`cs.trace_rays_addr`) and dispatches the pipeline's
   compute shader. The ray tracing bind point shares the compute descriptor
-  sets and push constants.
+  sets and push constants. Spec gap (review 12-23): Vulkan keeps them per
+  bind point, so an app that binds RT sets, dispatches compute with other
+  sets, then traces without rebinding traces with the compute sets. Engines
+  that rebind before each trace (Neptune, Fernbank) are fine. Fix later: own
+  `state.rt.descriptors`, swapped into cs around the dispatch like the shader.
 - Group stack size query answers 4; `vkCmdSetRayTracingPipelineStackSizeKHR`
   does nothing (the stack is sized for the worst case at compile time).
 - New check `nvk_sexos_rtpipe_check` (`ports/mesa/winsys/
