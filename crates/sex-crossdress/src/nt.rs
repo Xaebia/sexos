@@ -113,6 +113,10 @@ pub fn syscall(p: &mut WinProcess, number: u32, regs: &Regs, host: &mut impl Hos
     let mut a = [0u64; 12];
     for (i, v) in a.iter_mut().enumerate() { *v = arg(p, regs, i).unwrap_or(0); }
     if p.nt.trace { host.output(2, alloc::format!("[nt] {name}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x})\n", a[0], a[1], a[2], a[3], a[4], a[5]).as_bytes()); }
+    if let Some(outcome) = p.thread_syscall(&name, &a, host) {
+        if p.nt.trace { host.output(2, match &outcome { Outcome::Return(s) => alloc::format!("[nt]   -> {s:#x}\n"), Outcome::Switch(_) => String::from("[nt]   -> (another thread runs)\n"), _ => String::from("[nt]   -> (stop)\n") }.as_bytes()); }
+        return outcome;
+    }
     let status = match name.as_str() {
         "NtAllocateVirtualMemory" => allocate(p, a[0], a[1], a[3], a[4] as u32, a[5] as u32),
         // Pages are not given back to the cell yet (no unmap): freeing succeeds and the
@@ -126,12 +130,11 @@ pub fn syscall(p: &mut WinProcess, number: u32, regs: &Regs, host: &mut impl Hos
             if ok { STATUS_SUCCESS } else { STATUS_ACCESS_VIOLATION }
         }
         "NtClose" => { p.nt.handles.remove(&a[0]); STATUS_SUCCESS }
-        "NtYieldExecution" | "NtFlushInstructionCache" | "NtSetInformationThread" | "NtSetInformationProcess" | "NtDelayExecution" => STATUS_SUCCESS,
+        "NtFlushInstructionCache" | "NtSetInformationThread" | "NtSetInformationProcess" => STATUS_SUCCESS,
         // Handle 0 ends every other thread of the process (RtlExitUserProcess does that before
         // DllMain(DETACH) flushes the C runtime): with one thread there is nothing to end.
-        "NtTerminateProcess" if a[0] == 0 => STATUS_SUCCESS,
+        "NtTerminateProcess" if a[0] == 0 => { p.end_other_threads(a[1] as u32); STATUS_SUCCESS }
         "NtTerminateProcess" if a[0] == u64::MAX => return Outcome::Stop(Stop::Exited(a[1] as u32)),
-        "NtTerminateThread" if a[0] == 0 || a[0] == u64::MAX - 1 => return Outcome::Stop(Stop::Exited(a[1] as u32)),
         "NtContinue" => {
             let mut c = [0u8; crate::win32::CONTEXT_SIZE as usize];
             if p.cell.read_user(a[0], &mut c).is_none() { return Outcome::Return(STATUS_ACCESS_VIOLATION); }
@@ -155,7 +158,6 @@ pub fn syscall(p: &mut WinProcess, number: u32, regs: &Regs, host: &mut impl Hos
         "NtInitializeNlsFiles" => init_nls(p, a[0], a[1], a[2]),
         "NtGetNlsSectionPtr" => nls_section(p, a[0] as u32, a[1] as u32, a[3], a[4]),
         "NtWriteFile" => write_file(p, a[0], a[4], a[5], a[6] as u32, host),
-        "NtQueryInformationThread" => STATUS_INVALID_PARAMETER,
         "NtQueryInformationToken" => query_token(p, a[1] as u32, a[2], a[3], a[4]),
         "NtQueryVolumeInformationFile" => volume_info(p, a[0], a[1], a[2], a[3], a[4] as u32),
         // Console driver requests (condrv): there is no console device yet, so programs see
@@ -193,7 +195,11 @@ pub const STATUS_INVALID_ADDRESS: u64 = 0xC000_0141;
 
 /// An NT object a handle names.
 #[derive(Clone, Debug)]
-pub enum Object { File { file: usize, pos: u64 }, Directory(String), Section { file: usize, image: bool } }
+pub enum Object {
+    File { file: usize, pos: u64 }, Directory(String), Section { file: usize, image: bool },
+    /// An event, semaphore, mutant or thread: an index into `NtState::sync`.
+    Sync(usize),
+}
 
 /// The NT side of a Wine process: its virtual files, handles and loaded images.
 #[derive(Default)]
@@ -202,6 +208,8 @@ pub struct NtState {
     pub files: Vec<(String, Vec<u8>)>,
     pub handles: alloc::collections::BTreeMap<u64, Object>,
     next_handle: u64,
+    /// Events, semaphores, mutants and threads (`threads`); handles name them by index.
+    pub sync: Vec<crate::threads::Sync>,
     /// Images mapped in the cell: (base, SizeOfImage).
     pub modules: Vec<(u64, u64)>,
     /// Which file each image view came from (base, index in `files`), so a second
@@ -234,7 +242,7 @@ impl NtState {
         let p = path.trim_end_matches('\\');
         p.len() == 2 && p.ends_with(':') || self.files.iter().any(|f| f.0.len() > p.len() + 1 && f.0.starts_with(p) && f.0.as_bytes()[p.len()] == b'\\')
     }
-    fn handle(&mut self, o: Object) -> u64 {
+    pub(crate) fn handle(&mut self, o: Object) -> u64 {
         if self.next_handle == 0 { self.next_handle = 0x100; }
         let h = self.next_handle;
         self.next_handle += 4;

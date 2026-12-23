@@ -113,3 +113,27 @@ fn a_clap_plugin_runs_in_a_wine_process_natively() { wine_clap("wineclap", sex_c
 
 #[test]
 fn an_msvc_crt_clap_plugin_runs_in_a_wine_process_natively() { wine_clap("msvcclap", sex_crossdress::TEST_CLAP_MSVC); }
+
+/// A host with a real clock: waits with timeouts and Sleep need time to pass.
+struct Timed { text: Vec<u8>, t0: std::time::Instant }
+impl sex_crossdress::process::Host for Timed {
+    fn output(&mut self, _: u32, b: &[u8]) { self.text.extend_from_slice(b); }
+    fn now_ms(&mut self) -> u64 { self.t0.elapsed().as_millis() as u64 }
+    fn sleep(&mut self, ms: u32) { std::thread::sleep(std::time::Duration::from_millis(ms as u64)); }
+}
+
+#[test]
+fn a_program_with_threads_runs_natively() {
+    let _one = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut p) = common::wine_process(sex_crossdress::WINE_THREADS_EXE, "C:\\test\\wine_threads.exe") else { println!("[crossdress.native.threads] SKIP no CROSSDRESS_WINE_DIR"); return; };
+    let Some(mut cpu) = Native::new(&mut p.cell) else { println!("[crossdress.native.threads] SKIP guest addresses taken"); return; };
+    let mut out = Timed { text: Vec::new(), t0: std::time::Instant::now() };
+    let stop = sex_crossdress::wine::run(&mut p, &mut cpu, &mut out);
+    drop(cpu);
+    let text = String::from_utf8_lossy(&out.text).into_owned();
+    for line in text.lines() { println!("[crossdress.native.threads.out] {line}"); }
+    println!("[crossdress.native.threads] stop={stop:?} threads={} switches={} syscalls={}", p.threads.len(), p.counters.switches, p.counters.syscalls);
+    assert!(text.contains(sex_crossdress::THREADS_PASS), "the program's thread checks passed");
+    assert_eq!(stop, sex_crossdress::process::Stop::Exited(0));
+    assert_eq!(p.threads.len(), 12, "six workers, two consumers, three sleepers and the first thread");
+}

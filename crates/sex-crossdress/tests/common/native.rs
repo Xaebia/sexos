@@ -232,7 +232,16 @@ impl Vcpu for Native {
         Ok(())
     }
     fn get_state(&mut self, st: &mut State) -> Result<(), u64> { *st = self.state; st.regs = unsafe { GUEST }; Ok(()) }
-    fn set_state(&mut self, st: &State) -> Result<(), u64> { self.state = *st; self.pending = true; Ok(()) }
+    fn set_state(&mut self, st: &State) -> Result<(), u64> {
+        // GS base = the running thread's TEB.
+        if st.segments[5].base != self.state.segments[5].base && st.segments[5].base != 0 {
+            unsafe { if libc::syscall(libc::SYS_arch_prctl, 0x1001 /* ARCH_SET_GS */, st.segments[5].base) != 0 { return Err(1); } }
+        }
+        self.state = *st;
+        self.pending = true;
+        Ok(())
+    }
+    fn fx_state(&mut self) -> Option<&mut [u8; 512]> { Some(unsafe { &mut *std::ptr::addr_of_mut!(GUEST_FP) }) }
     fn inject(&mut self, _: u8, _: u32, _: Option<u32>) -> Result<(), u64> { Err(1) }
 }
 
