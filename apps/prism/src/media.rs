@@ -37,7 +37,7 @@ unsafe extern "C" { fn sexos_web_set_media(host: *const sexos_web_media_host); }
 const MAX_STREAMS: usize = 8;
 
 /// `asked` counts the engine's play and pause calls: the first dozen go to the log.
-struct Stream { playback: Playback, state: sexos_web_media_state, wants_play: bool, asked: u32 }
+struct Stream { playback: Playback, state: sexos_web_media_state, wants_play: bool, asked: u32, rests: bool }
 
 pub struct Media { window: *mut Window, streams: HashMap<u64, Stream>, next: u64, pub opened: u64, pub failed: u64 }
 
@@ -56,7 +56,7 @@ extern "C" fn open(context: *mut c_void, url: *const c_char, _referrer: *const c
     if !playback.paused() { playback.toggle_pause(); }
     m.next += 1;
     m.opened += 1;
-    m.streams.insert(m.next, Stream { playback, state: sexos_web_media_state { has_audio: 1, ..Default::default() }, wants_play: false, asked: 0 });
+    m.streams.insert(m.next, Stream { playback, state: sexos_web_media_state { has_audio: 1, ..Default::default() }, wants_play: false, asked: 0, rests: false });
     sex_std::record(&format!("[prism.media] open stream={}", m.next));
     m.next
 }
@@ -69,6 +69,7 @@ extern "C" fn close(context: *mut c_void, stream: u64) {
 extern "C" fn play(context: *mut c_void, stream: u64, playing: c_int) {
     if let Some(s) = media(context).streams.get_mut(&stream) {
         s.wants_play = playing != 0;
+        if s.wants_play { s.rests = false; }
         s.asked += 1;
         if s.asked <= 12 { sex_std::record(&format!("[prism.media] stream={stream} play={playing} at_ms={} ready={}", s.playback.position_ms(), s.state.ready)); }
         if s.playback.paused() == s.wants_play { s.playback.toggle_pause(); }
@@ -79,6 +80,7 @@ extern "C" fn seek(context: *mut c_void, stream: u64, seconds: f64) {
     if let Some(s) = media(context).streams.get_mut(&stream) {
         s.playback.seek((seconds.max(0.0) * 1000.0) as u64);
         s.state.ended = 0;
+        s.rests = false;
     }
 }
 
@@ -128,7 +130,9 @@ impl Media {
     pub fn step(&mut self, window: &mut Window) -> bool {
         let mut busy = false;
         for (id, s) in self.streams.iter_mut() {
-            if s.state.failed != 0 { continue; }
+            // An ended stream rests until the page plays or seeks it again: the player
+            // would say "ended" (and write its totals to the log) on every turn.
+            if s.state.failed != 0 || s.rests { continue; }
             let update = s.playback.step(window);
             let st = &mut s.state;
             let short = matches!(update, Update::Buffering);
@@ -140,7 +144,7 @@ impl Media {
                     continue;
                 }
                 Update::Frame => { st.frame += 1; st.ready = 3; st.ended = 0; }
-                Update::Ended => { if st.ended == 0 { sex_std::record(&format!("[prism.media] stream={id} ended frames={} at_ms={}", st.frame, s.playback.position_ms())); } st.ended = 1; }
+                Update::Ended => { if st.ended == 0 { sex_std::record(&format!("[prism.media] stream={id} ended frames={} at_ms={}", st.frame, s.playback.position_ms())); } st.ended = 1; s.rests = true; }
                 // Short of bytes: what is shown stays, playing on waits.
                 Update::Buffering => { if st.ready > 2 { st.ready = 2; } }
                 Update::Waiting | Update::Paused => {}
