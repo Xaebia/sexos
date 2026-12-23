@@ -474,7 +474,7 @@ pub fn verify(code: &[Instr]) -> Result<(), String> {
 /// scoreboards [`schedule`] sets are what make the code correct).
 fn expected_latency<R: Copy>(op: &OpR<R>) -> u32 {
     match op {
-        OpR::Ldg { .. } | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Tex { .. } | OpR::Suld { .. } => 300,
+        OpR::Ldg { .. } | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Tex { .. } | OpR::Suld { .. } | OpR::Suatom { .. } => 300,
         OpR::Ldl { .. } => 100,
         OpR::Atoms { .. } | OpR::AtomsCas { .. } => 30,
         OpR::Lds { .. } | OpR::ShflBfly { .. } | OpR::Shfl { .. } => 30,
@@ -514,7 +514,7 @@ fn memory<R>(op: &OpR<R>) -> Option<(u8, bool)> {
         OpR::Stl { .. } => Some((2, true)),
         // Image texels may also be a buffer's bytes: one order for all of global memory.
         OpR::Tex { .. } | OpR::Suld { .. } => Some((0, false)),
-        OpR::Sust { .. } => Some((0, true)),
+        OpR::Sust { .. } | OpR::Suatom { .. } => Some((0, true)),
         _ => None,
     }
 }

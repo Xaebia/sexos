@@ -430,7 +430,7 @@ impl Gpu {
                     out!(Ev::Hmma { pc: pc - 16, d, a: a4, b: b2, c: c4 })
                 }
                 // Texture unit (bound handles, 2D): TEX, TLD, TLD4, TXQ, SULD.P, SUST.P.
-                (_, 0xb60 | 0xb66 | 0xb63 | 0xb6c | 0xb6f | 0xb97 | 0xb9b) => {
+                (_, 0xb60 | 0xb66 | 0xb63 | 0xb6c | 0xb6f | 0xb97 | 0xb9b | 0x593 | 0x595) => {
                     assert!(self.textures_fresh, "texture caches not invalidated before this launch");
                     let off = f(40, 14) as u32 * 4;
                     assert_eq!(f(54, 5), 0, "handle in c[0x0]");
@@ -444,6 +444,22 @@ impl Gpu {
                             let mask = f(72, 4) as u32;
                             assert!(mask.is_power_of_two(), "TXQ mask {mask}");
                             set(&mut r, d, texture::Image::load(self, handle).query(a, mask.trailing_zeros() as usize));
+                            continue;
+                        }
+                        0x593 | 0x595 => {
+                            // SUATOM.D.<op>.STRONG.GPU.IGN / SUATOM.D.CAS, no predicate out.
+                            assert_eq!((f(60, 1), f(64, 9), f(74, 10), bit(84)), (0, 0, 0x3b8, true), "surface atomic modifiers");
+                            let m = texture::Image::load(self, handle);
+                            let at = texture::surface(&m, field(61, 3), an as u32, &|n| reg(&r, n as _));
+                            let x = reg(&r, bn);
+                            let old = if opc == 0x595 {
+                                assert_eq!((bn % 2, f(85, 6)), (0, 0), "CAS takes a register pair");
+                                let new = reg(&r, bn + 1);
+                                m.atomic(self, at, |old| if old == x { new } else { old })
+                            } else {
+                                m.atomic(self, at, |old| atom_op(field(87, 4), bit(73), old, x))
+                            };
+                            set(&mut r, d, old);
                             continue;
                         }
                         0xb97 | 0xb9b => {
@@ -952,6 +968,9 @@ fn atom_op(op: u32, signed: bool, old: u32, x: u32) -> u32 {
         1 => old.min(x),
         2 if signed => (old as i32).max(x as i32) as u32,
         2 => old.max(x),
+        5 => old & x,
+        6 => old | x,
+        7 => old ^ x,
         8 => x,
         o => panic!("atomic op {o}"),
     }
@@ -1671,7 +1690,7 @@ fn the_compute_api_reads_and_writes_tiled_textures() {
     let before = dev.used();
     let wrong = sex_satin::texture_check::run(&mut dev).unwrap();
     assert!(wrong.none() && wrong.rounded == 0, "{wrong:?}");
-    assert_eq!(dev.queue.0.launches, 3);
+    assert_eq!(dev.queue.0.launches, 3 + 2 + 1 + 15 * 3);
     // Only the pools stay.
     assert_eq!(dev.used() - before, 40 << 10);
 }

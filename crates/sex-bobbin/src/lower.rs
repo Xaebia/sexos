@@ -75,6 +75,9 @@ enum Val {
     /// An image or sampler variable, and one loaded from it: its root-table slot.
     ImgPtr { slot: u32, dim: sm86::TexDim },
     Img { slot: u32, dim: sm86::TexDim },
+    /// A texel of a storage image, for atomics (`OpImageTexelPointer`): the registers
+    /// that hold its place.
+    TexelPtr { slot: u32, dim: sm86::TexDim, addr: VReg },
 }
 
 const ALL: u32 = u32::MAX;
@@ -1618,7 +1621,7 @@ fn vector_loads(l: &mut Lower) {
         let mut renames: Vec<(u32, u32)> = Vec::new();
         for i in start..end {
             match l.code[i].op {
-                OpR::Stg { .. } | OpR::Sts { .. } | OpR::BarSync | OpR::Membar { .. } | OpR::CctlIvall | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Red { .. } | OpR::Atoms { .. } | OpR::AtomsCas { .. } | OpR::Sust { .. } => groups.clear(),
+                OpR::Stg { .. } | OpR::Sts { .. } | OpR::BarSync | OpR::Membar { .. } | OpR::CctlIvall | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Red { .. } | OpR::Atoms { .. } | OpR::AtomsCas { .. } | OpR::Sust { .. } | OpR::Suatom { .. } => groups.clear(),
                 OpR::Ldg { d, addr, off, mem: Mem::B32 }
                     if aligned(addr) && d.1 == 0 && defs[d.0 as usize] == 1 && !wide[d.0 as usize] =>
                 {
@@ -2802,9 +2805,15 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 l.vals.insert(arg(1)?, acc);
             }
             op::ATOMIC_I_ADD | op::ATOMIC_I_SUB | op::ATOMIC_S_MIN | op::ATOMIC_U_MIN | op::ATOMIC_S_MAX | op::ATOMIC_U_MAX
-            | op::ATOMIC_EXCHANGE | op::ATOMIC_LOAD => {
+            | op::ATOMIC_EXCHANGE | op::ATOMIC_LOAD | op::ATOMIC_I_INCREMENT | op::ATOMIC_I_DECREMENT | op::ATOMIC_AND | op::ATOMIC_OR
+            | op::ATOMIC_XOR => {
                 l.scalar32(arg(0)?)?;
-                let v = if opc == op::ATOMIC_LOAD { Val::K(0) } else { l.get(arg(5)?)? };
+                let v = match opc {
+                    op::ATOMIC_LOAD => Val::K(0),
+                    op::ATOMIC_I_INCREMENT => Val::K(1),
+                    op::ATOMIC_I_DECREMENT => Val::K(u32::MAX),
+                    _ => l.get(arg(5)?)?,
+                };
                 let (aop, signed, v) = match opc {
                     op::ATOMIC_I_SUB => (AtomOp::Add, false, match v {
                         Val::K(k) => Val::K(k.wrapping_neg()),
@@ -2820,6 +2829,9 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     op::ATOMIC_S_MAX => (AtomOp::Max, true, v),
                     op::ATOMIC_U_MAX => (AtomOp::Max, false, v),
                     op::ATOMIC_EXCHANGE => (AtomOp::Exch, false, v),
+                    op::ATOMIC_AND => (AtomOp::And, false, v),
+                    op::ATOMIC_OR => (AtomOp::Or, false, v),
+                    op::ATOMIC_XOR => (AtomOp::Xor, false, v),
                     _ => (AtomOp::Add, false, v),
                 };
                 let r = atomic(l, arg(2)?, aop, signed, v, None)?;
@@ -3570,7 +3582,7 @@ fn common_subexpressions(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<
     let clobbers = |op: &OpR<VReg>| {
         matches!(
             op,
-            OpR::Stg { .. } | OpR::Sts { .. } | OpR::BarSync | OpR::Membar { .. } | OpR::CctlIvall | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Red { .. } | OpR::Atoms { .. } | OpR::AtomsCas { .. } | OpR::Sust { .. }
+            OpR::Stg { .. } | OpR::Sts { .. } | OpR::BarSync | OpR::Membar { .. } | OpR::CctlIvall | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Red { .. } | OpR::Atoms { .. } | OpR::AtomsCas { .. } | OpR::Sust { .. } | OpR::Suatom { .. }
         )
     };
     for j in 0..code.len() {
@@ -4192,6 +4204,14 @@ fn atomic(l: &mut Lower, ptr: u32, op: AtomOp, signed: bool, v: Val, cmp: Option
         None => None,
     };
     let d = (l.val(1), 0);
+    if l.is_addr(ptr) {
+        let (addr, off) = l.addr_of(ptr)?;
+        l.emit(match cmp {
+            Some(c) => OpR::AtomgCas { d, addr, off, cmp: c, new: data },
+            None => OpR::Atomg { d, addr, off, data, op, signed },
+        });
+        return Ok(Val::R(d));
+    }
     match l.get(ptr)? {
         Val::BufPtr { binding, index, stride, offset } => {
             let (addr, off) = l.address(binding, index, stride, offset)?;
@@ -4207,7 +4227,14 @@ fn atomic(l: &mut Lower, ptr: u32, op: AtomOp, signed: bool, v: Val, cmp: Option
                 None => l.emit(OpR::Atoms { d, addr, off, data, op, signed }),
             }
         }
-        _ => return Err(Error::Shape("atomic on this kind of pointer (storage buffers and shared arrays only)")),
+        Val::TexelPtr { slot, dim, addr } => {
+            let (data, cas) = match cmp {
+                Some(c) => (images::run(l, &[Val::R(c), Val::R(data)])?, true),
+                None => (data, false),
+            };
+            l.emit(OpR::Suatom { d, addr, data, cb: images::handle(slot), dim, op, signed, cas });
+        }
+        _ => return Err(Error::Shape("atomic on this kind of pointer (storage buffers, shared arrays and storage images only)")),
     }
     Ok(Val::R(d))
 }

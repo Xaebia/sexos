@@ -77,6 +77,17 @@ pub const HEADER_VALUES: &[(&str, u32)] = &[
     ("COMPONENTS_SIZES_G8R8", RG8),
     ("COMPONENTS_SIZES_R16", R16),
     ("COMPONENTS_SIZES_R8", R8),
+    ("COMPONENTS_SIZES_A2B10G10R10", RGB10A2),
+    ("COMPONENTS_SIZES_BF10GF11RF11", RG11B10),
+    ("COMPONENTS_SIZES_E5B9G9R9_SHAREDEXP", RGB9E5),
+    ("COMPONENTS_SIZES_DXT1", BC1),
+    ("COMPONENTS_SIZES_DXT23", BC2),
+    ("COMPONENTS_SIZES_DXT45", BC3),
+    ("COMPONENTS_SIZES_DXN1", BC4),
+    ("COMPONENTS_SIZES_DXN2", BC5),
+    ("COMPONENTS_SIZES_BC6H_SF16", BC6S),
+    ("COMPONENTS_SIZES_BC6H_UF16", BC6U),
+    ("COMPONENTS_SIZES_BC7U", BC7),
     ("R_DATA_TYPE_NUM_SNORM", Num::Snorm as u32),
     ("R_DATA_TYPE_NUM_UNORM", Num::Unorm as u32),
     ("R_DATA_TYPE_NUM_SINT", Num::Sint as u32),
@@ -97,6 +108,17 @@ const R32: u32 = 0x0f;
 const RG8: u32 = 0x18;
 const R16: u32 = 0x1b;
 const R8: u32 = 0x1d;
+const RGB10A2: u32 = 0x09;
+const RG11B10: u32 = 0x21;
+const RGB9E5: u32 = 0x20;
+const BC1: u32 = 0x24;
+const BC2: u32 = 0x25;
+const BC3: u32 = 0x26;
+const BC4: u32 = 0x27;
+const BC5: u32 = 0x28;
+const BC6S: u32 = 0x10;
+const BC6U: u32 = 0x11;
+const BC7: u32 = 0x17;
 const IN_ZERO: u32 = 0;
 /// Green, blue and alpha follow.
 const IN_R: u32 = 2;
@@ -113,12 +135,34 @@ pub enum Num {
     Float = 7,
 }
 
+/// How texels are laid out in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pack {
+    /// Every channel has `Format::bits` bits of its own.
+    Plain,
+    /// 32 bits: red lowest, two bits of alpha on top.
+    Rgb10a2,
+    /// 32 bits: red lowest, unsigned floats of 11, 11 and 10 bits.
+    Rg11b10,
+    /// 32 bits: red lowest, 9 bits each and one exponent for all three.
+    Rgb9e5,
+    /// Compressed blocks of 4 by 4 texels; BC1 and BC4 take 8 bytes, the others 16.
+    Bc1,
+    Bc2,
+    Bc3,
+    Bc4,
+    Bc5,
+    Bc6 { signed: bool },
+    Bc7,
+}
+
 /// A texel format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Format {
     pub channels: u32,
-    /// Bits per channel: 8, 16 or 32.
+    /// Bits per channel: 8, 16 or 32; 0 for the packed and compressed formats.
     pub bits: u32,
+    pub pack: Pack,
     pub num: Num,
     /// Red, green and blue are sRGB-encoded (sampled images only).
     pub srgb: bool,
@@ -127,13 +171,33 @@ pub struct Format {
 }
 
 impl Format {
-    /// From a `VkFormat` number: the 1, 2 and 4 channel formats of 8, 16 and 32 bits.
+    /// From a `VkFormat` number: the 1, 2 and 4 channel formats of 8, 16 and 32 bits,
+    /// 10:10:10:2, 11:11:10 and shared-exponent floats, and BC1 to BC7.
     pub fn from_vk(f: u32) -> Option<Format> {
         let by = |base: u32, order: &[Num]| order.get((f - base) as usize).copied();
         // Vulkan's order within a group; the scaled forms have no hardware type here.
         const N8: [Option<Num>; 7] = [Some(Num::Unorm), Some(Num::Snorm), None, None, Some(Num::Uint), Some(Num::Sint), None];
         const N16: [Option<Num>; 7] = [Some(Num::Unorm), Some(Num::Snorm), None, None, Some(Num::Uint), Some(Num::Sint), Some(Num::Float)];
         const N32: [Num; 3] = [Num::Uint, Num::Sint, Num::Float];
+        let packed = |channels, num, pack| Some(Format { channels, bits: 0, pack, num, srgb: matches!(f, 132 | 134 | 136 | 138 | 146), bgra: false });
+        match f {
+            64 => return packed(4, Num::Unorm, Pack::Rgb10a2),
+            68 => return packed(4, Num::Uint, Pack::Rgb10a2),
+            122 => return packed(3, Num::Float, Pack::Rg11b10),
+            123 => return packed(3, Num::Float, Pack::Rgb9e5),
+            // The first pair has no alpha: it reads 1.
+            131 | 132 => return packed(3, Num::Unorm, Pack::Bc1),
+            133 | 134 => return packed(4, Num::Unorm, Pack::Bc1),
+            135 | 136 => return packed(4, Num::Unorm, Pack::Bc2),
+            137 | 138 => return packed(4, Num::Unorm, Pack::Bc3),
+            139 => return packed(1, Num::Unorm, Pack::Bc4),
+            140 => return packed(1, Num::Snorm, Pack::Bc4),
+            141 => return packed(2, Num::Unorm, Pack::Bc5),
+            142 => return packed(2, Num::Snorm, Pack::Bc5),
+            143 | 144 => return packed(3, Num::Float, Pack::Bc6 { signed: f == 144 }),
+            145 | 146 => return packed(4, Num::Unorm, Pack::Bc7),
+            _ => {}
+        }
         let (channels, bits, num) = match f {
             9..=15 => (1, 8, N8[(f - 9) as usize]),
             16..=22 => (2, 8, N8[(f - 16) as usize]),
@@ -150,16 +214,27 @@ impl Format {
         // VK_FORMAT_R8G8B8A8_SRGB, _B8G8R8A8_UNORM, _B8G8R8A8_SRGB.
         let (srgb, bgra) = (matches!(f, 43 | 50), matches!(f, 44 | 50));
         let num = if srgb || bgra { Num::Unorm } else { num? };
-        Some(Format { channels, bits, num, srgb, bgra })
+        Some(Format { channels, bits, pack: Pack::Plain, num, srgb, bgra })
     }
 
-    pub fn texel_bytes(self) -> u32 {
-        self.channels * self.bits / 8
+    /// Bytes of a texel, or of a compressed block.
+    pub fn block_bytes(self) -> u32 {
+        match self.pack {
+            Pack::Plain => self.channels * self.bits / 8,
+            Pack::Rgb10a2 | Pack::Rg11b10 | Pack::Rgb9e5 => 4,
+            Pack::Bc1 | Pack::Bc4 => 8,
+            _ => 16,
+        }
+    }
+
+    /// Texels on a compressed block's side, else 1.
+    pub fn block_side(self) -> u32 {
+        if matches!(self.pack, Pack::Plain | Pack::Rgb10a2 | Pack::Rg11b10 | Pack::Rgb9e5) { 1 } else { 4 }
     }
 
     /// Whether imageLoad and imageStore can use it.
     pub fn storage(self) -> bool {
-        !self.srgb && !self.bgra
+        !self.srgb && !self.bgra && self.block_side() == 1 && self.pack != Pack::Rgb9e5
     }
 
     /// The header words' format fields, the same in every kind of header.
@@ -180,6 +255,20 @@ impl Format {
     }
 
     fn components(self) -> u32 {
+        match self.pack {
+            Pack::Plain => {}
+            Pack::Rgb10a2 => return RGB10A2,
+            Pack::Rg11b10 => return RG11B10,
+            Pack::Rgb9e5 => return RGB9E5,
+            Pack::Bc1 => return BC1,
+            Pack::Bc2 => return BC2,
+            Pack::Bc3 => return BC3,
+            Pack::Bc4 => return BC4,
+            Pack::Bc5 => return BC5,
+            Pack::Bc6 { signed: true } => return BC6S,
+            Pack::Bc6 { signed: false } => return BC6U,
+            Pack::Bc7 => return BC7,
+        }
         match (self.channels, self.bits) {
             (4, 32) => RGBA32,
             (4, 16) => RGBA16,
@@ -203,6 +292,8 @@ pub enum Error {
     Root(root::Error),
     /// A slot the kernel reads has no image or no sampler.
     Unbound(u32),
+    /// Compressed formats need a tiled image.
+    Format,
     /// The view is not a part of the image, or shows it as something it is not.
     View,
     /// The image bound to this slot has another shape than the shader reads.
@@ -228,7 +319,7 @@ pub const PITCH_ALIGN: u32 = 256;
 impl Image2d {
     /// The pitch a new image of this width gets.
     pub fn pitch_for(width: u32, format: Format) -> u32 {
-        (width * format.texel_bytes()).next_multiple_of(PITCH_ALIGN)
+        (width * format.block_bytes()).next_multiple_of(PITCH_ALIGN)
     }
 
     /// The 32-byte texture header (TIC entry).
@@ -236,8 +327,11 @@ impl Image2d {
         if self.va % 32 != 0 || self.va >= 1 << 49 || self.pitch % 32 != 0 {
             return Err(Error::Align);
         }
+        if self.format.block_side() != 1 {
+            return Err(Error::Format);
+        }
         let side = |n: u32| (1..=MAX_SIDE).contains(&n);
-        if !side(self.width) || !side(self.height) || self.pitch < self.width * self.format.texel_bytes() || self.pitch >= 1 << 21 {
+        if !side(self.width) || !side(self.height) || self.pitch < self.width * self.format.block_bytes() || self.pitch >= 1 << 21 {
             return Err(Error::Size);
         }
         let f = self.format;

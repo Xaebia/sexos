@@ -72,13 +72,15 @@ pub(super) fn kind_of(l: &Lower, ty: u32) -> Result<(ImageKind, TexDim), Error> 
 const LOD: u32 = 2;
 const GRAD: u32 = 4;
 const CONST_OFFSET: u32 = 8;
+const OFFSET: u32 = 0x10;
+const CONST_OFFSETS: u32 = 0x20;
 /// NonPrivateTexel, VolatileTexel, SignExtend, ZeroExtend: no operand, no effect here.
 const FLAGS: u32 = 0x400 | 0x800 | 0x1000 | 0x2000;
 /// MakeTexelAvailable / MakeTexelVisible, each with a scope: every access is already
 /// `.STRONG.SM`, and `barrier()` waits for them.
 const SCOPED: u32 = 0x100 | 0x200;
 
-fn handle(slot: u32) -> u16 {
+pub(super) fn handle(slot: u32) -> u16 {
     abi::BUFFERS + 8 * slot as u16
 }
 
@@ -115,20 +117,21 @@ pub(super) fn lower(l: &mut Lower, opc: u16, a: &[u32]) -> Result<bool, Error> {
             let p = Place::sampled(l, arg(3)?, dim)?;
             let o = Operands::parse(l, &a[4..])?;
             if let Some((dx, dy)) = o.grad {
-                gradient(l, a, slot, dim, p, dx, dy, o.offset.is_some())?;
+                gradient(l, a, slot, dim, p, dx, dy, o.offset)?;
             } else {
                 let lod = o.lod.ok_or(Error::Shape("sampling without an explicit level"))?;
                 // Level 0 has the same bits as an integer and as a float.
                 let (op, lod) = if matches!(lod, Val::K(0)) { (TexOp::Sample, None) } else { (TexOp::SampleLod, Some(lod)) };
-                texture(l, a, slot, dim, p, lod, o.offset.map(|o| packed(o, 4)), op)?;
+                let offset = o.packed(l, 4)?;
+                texture(l, a, slot, dim, p, lod, offset, op)?;
             }
         }
         op::IMAGE_FETCH => {
             let (slot, dim) = image_of(l, arg(2)?)?;
             let mut p = Place::texel(l, arg(3)?, dim)?;
             let o = Operands::parse(l, &a[4..])?;
-            for (c, d) in p.coords.iter_mut().zip(o.offset.unwrap_or_default()) {
-                *c = add(l, *c, d)?;
+            for (c, d) in p.coords.iter_mut().zip(o.offset.unwrap_or([Val::K(0); 3])) {
+                *c = binop_int(l, op::I_ADD, a[0], *c, d)?;
             }
             if let Some(layer) = p.layer {
                 p.layer = Some(iminmax(l, layer, Val::K(0xffff), false, false)?);
@@ -150,7 +153,19 @@ pub(super) fn lower(l: &mut Lower, opc: u16, a: &[u32]) -> Result<bool, Error> {
             if o.lod.is_some() || o.grad.is_some() {
                 return Err(Error::Shape("gather with a level"));
             }
-            texture(l, a, slot, dim, p, None, o.offset.map(|o| packed(o, 8)), TexOp::Gather(comp))?;
+            if let Some(offsets) = o.offsets {
+                // Four gathers, each for the texel at the footprint's own corner: the last
+                // of the four it answers.
+                let mut r = [VRZ; 4];
+                for (r, offset) in r.iter_mut().zip(offsets) {
+                    let one = Operands { offset: Some(offset), ..Operands::default() }.packed(l, 8)?;
+                    *r = texels(l, slot, dim, p.clone(), None, one, TexOp::Gather(comp))?[3];
+                }
+                result(l, a, r)?;
+                return Ok(true);
+            }
+            let offset = o.packed(l, 8)?;
+            texture(l, a, slot, dim, p, None, offset, TexOp::Gather(comp))?;
         }
         op::IMAGE_READ => {
             let (slot, dim) = image_of(l, arg(2)?)?;
@@ -169,6 +184,11 @@ pub(super) fn lower(l: &mut Lower, opc: u16, a: &[u32]) -> Result<bool, Error> {
             let v: Vec<Val> = (0..4).map(|k| if k < n { Lower::comp(texel, k) } else { Val::K(0) }).collect();
             let data = run(l, &v)?;
             l.emit(OpR::Sust { addr, data, cb: handle(slot), dim });
+        }
+        op::IMAGE_TEXEL_POINTER => {
+            let Val::ImgPtr { slot, dim } = l.get(arg(2)?)? else { return Err(Error::Shape("texel pointer into something else than an image")) };
+            let addr = Place::address(l, arg(3)?, dim)?;
+            l.vals.insert(arg(1)?, Val::TexelPtr { slot, dim, addr });
         }
         op::IMAGE_QUERY_SIZE | op::IMAGE_QUERY_SIZE_LOD => {
             let (slot, dim) = image_of(l, arg(2)?)?;
@@ -211,9 +231,12 @@ fn image_of(l: &Lower, id: u32) -> Result<(u32, TexDim), Error> {
 }
 
 /// Where in the image an instruction looks.
+#[derive(Clone)]
 struct Place {
     layer: Option<Val>,
     coords: Vec<Val>,
+    /// What a cube's direction was multiplied by.
+    scale: Val,
 }
 
 impl Place {
@@ -226,7 +249,7 @@ impl Place {
             return Err(Error::Shape("image coordinate"));
         }
         let part = |k: usize| if have == 1 { v } else { Lower::comp(v, k) };
-        Ok(Place { layer: dim.arrayed().then(|| part(n)), coords: (0..n).map(part).collect() })
+        Ok(Place { layer: dim.arrayed().then(|| part(n)), coords: (0..n).map(part).collect(), scale: Val::K(0) })
     }
 
     /// Integer texel coordinates.
@@ -254,6 +277,7 @@ impl Place {
                 long = if k == 0 { side } else { fminmax(l, long, side, true)? };
             }
             let scale = unary(l, long, |d, s| OpR::Mufu { d, s, f: Mufu::Rcp })?;
+            p.scale = Val::R(scale);
             for c in &mut p.coords {
                 *c = Val::R(unary(l, *c, |d, s| OpR::Fmul { d, a: s, b: SrcR::Reg(scale) })?);
             }
@@ -271,22 +295,6 @@ impl Place {
     }
 }
 
-/// `offset` in fields of `step` bits, the way AOFFI wants it: 4-bit numbers for a
-/// sample, 6-bit ones in bytes for a gather.
-fn packed(offset: [u32; 3], step: u32) -> Val {
-    let mask = if step == 4 { 0xf } else { 0x3f };
-    Val::K(offset.iter().rev().fold(0, |w, &o| w << step | (o & mask)))
-}
-
-fn add(l: &mut Lower, x: Val, k: u32) -> Result<Val, Error> {
-    if k == 0 {
-        return Ok(x);
-    }
-    let (a, d) = (l.reg(x)?, (l.val(1), 0));
-    l.emit(OpR::Iadd3 { d, a, b: SrcR::Imm(k), c: VRZ, neg_b: false });
-    Ok(Val::R(d))
-}
-
 /// A real register, zero included: NVIDIA's compilers never give the texture unit RZ for
 /// a first operand.
 fn solid(l: &mut Lower, v: Val) -> Result<VReg, Error> {
@@ -302,7 +310,7 @@ fn solid(l: &mut Lower, v: Val) -> Result<VReg, Error> {
 }
 
 /// Values in neighbouring registers; three get a zero for company. None is RZ.
-fn run(l: &mut Lower, v: &[Val]) -> Result<VReg, Error> {
+pub(super) fn run(l: &mut Lower, v: &[Val]) -> Result<VReg, Error> {
     if let &[one] = v {
         return solid(l, one);
     }
@@ -319,35 +327,117 @@ fn run(l: &mut Lower, v: &[Val]) -> Result<VReg, Error> {
     Ok((p, 0))
 }
 
-/// One texture instruction, its values in the unit's order: layer, coordinates, level,
-/// offsets.
+/// One texture instruction and its result.
 #[allow(clippy::too_many_arguments)]
 fn texture(l: &mut Lower, a: &[u32], slot: u32, dim: TexDim, p: Place, lod: Option<Val>, offset: Option<Val>, op: TexOp) -> Result<(), Error> {
+    let r = texels(l, slot, dim, p, lod, offset, op)?;
+    result(l, a, r)
+}
+
+/// One texture instruction, its values in the unit's order: layer, coordinates, level,
+/// offsets.
+fn texels(l: &mut Lower, slot: u32, dim: TexDim, p: Place, lod: Option<Val>, offset: Option<Val>, op: TexOp) -> Result<[VReg; 4], Error> {
     let v: Vec<Val> = p.layer.into_iter().chain(p.coords).chain(lod).chain(offset).collect();
     let first = if op.scalar(dim, offset.is_some()) { v.len().div_ceil(2) } else { dim.arrayed() as usize + dim.coords() as usize };
-    issue(l, a, slot, dim, &v[..first], &v[first..], offset.is_some(), op)
+    issue(l, slot, dim, &v[..first], &v[first..], offset.is_some(), op)
 }
 
-/// `textureGrad`: coordinates then layer, and each coordinate's two derivatives.
+/// `textureGrad`. TXD takes the coordinates then the layer, and each coordinate's two
+/// derivatives. It has no form for 3D and cube images, and packs an offset with the layer
+/// in a way no public compiler shows: those get the level worked out here (as Mesa does
+/// for 3D and cubes).
 #[allow(clippy::too_many_arguments)]
-fn gradient(l: &mut Lower, a: &[u32], slot: u32, dim: TexDim, p: Place, dx: u32, dy: u32, offset: bool) -> Result<(), Error> {
-    if dim.coords() == 3 || offset {
-        return Err(Error::Shape("gradient of a 3D or cube image, or with an offset"));
+fn gradient(l: &mut Lower, a: &[u32], slot: u32, dim: TexDim, p: Place, dx: u32, dy: u32, offset: Option<[Val; 3]>) -> Result<(), Error> {
+    let part = |v: Val, k: usize| if let Val::Vec { .. } = v { Lower::comp(v, k) } else { v };
+    let (dx, dy) = (l.get(dx)?, l.get(dy)?);
+    let n = dim.coords() as usize;
+    if n == 3 || offset.is_some() {
+        let slopes = [dx, dy].map(|d| (0..n).map(|k| part(d, k)).collect::<Vec<Val>>());
+        let lod = level(l, slot, dim, &p, slopes)?;
+        let offset = Operands { offset, ..Operands::default() }.packed(l, 4)?;
+        return texture(l, a, slot, dim, p, Some(lod), offset, TexOp::SampleLod);
     }
     let v: Vec<Val> = p.coords.into_iter().chain(p.layer).collect();
-    let (dx, dy) = (l.get(dx)?, l.get(dy)?);
-    let part = |v: Val, k: usize| if let Val::Vec { .. } = v { Lower::comp(v, k) } else { v };
-    let slopes: Vec<Val> = (0..dim.coords() as usize).flat_map(|k| [part(dx, k), part(dy, k)]).collect();
-    issue(l, a, slot, dim, &v, &slopes, false, TexOp::Grad)
+    let slopes: Vec<Val> = (0..n).flat_map(|k| [part(dx, k), part(dy, k)]).collect();
+    let r = issue(l, slot, dim, &v, &slopes, false, TexOp::Grad)?;
+    result(l, a, r)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn issue(l: &mut Lower, a: &[u32], slot: u32, dim: TexDim, first: &[Val], second: &[Val], offset: bool, op: TexOp) -> Result<(), Error> {
+/// The mip level where the longer of two steps through the image is one texel long
+/// (Vulkan 16.5.7, with the exact lengths).
+fn level(l: &mut Lower, slot: u32, dim: TexDim, p: &Place, slopes: [Vec<Val>; 2]) -> Result<Val, Error> {
+    let zero = solid(l, Val::K(0))?;
+    let mut size = Vec::new();
+    for comp in 0..if dim.cube() { 1 } else { dim.coords() } {
+        let t = (l.val(1), 0);
+        l.emit(OpR::Txq { d: t, lod: zero, cb: handle(slot), comp });
+        size.push(Val::R(unary(l, Val::R(t), |d, s| OpR::I2fp { d, s, signed: false })?));
+    }
+    // A cube's direction: its longest side, with its sign, and that side's own number
+    // (z before y before x, as faces are picked).
+    let mut major = None;
+    if dim.cube() {
+        size[0] = binop_float(l, op::F_MUL, size[0], Val::K(0.5f32.to_bits()))?;
+        let mut side = Vec::new();
+        for &c in &p.coords {
+            side.push(Val::R(unary(l, c, |d, s| OpR::Lop3 { d, a: s, b: SrcR::Imm(0x7fff_ffff), c: VRZ, lut: 0xc0 })?));
+        }
+        let xy = fminmax(l, side[0], side[1], true)?;
+        let ge = |l: &mut Lower, x: Val, y: Val| -> Result<Cond, Error> {
+            let (a, b) = l.ab(x, y)?;
+            let p = l.new_pred()?;
+            l.emit(OpR::Fsetp { p, a, b, cmp: Cmp::Ge });
+            Ok((p, false))
+        };
+        major = Some((ge(l, side[2], xy)?, ge(l, side[1], side[0])?));
+    }
+    let mut longest = None;
+    for d in slopes {
+        let mut d = d;
+        if let Some((z, y)) = major {
+            // The step over the direction's longest side, then what is left of it once
+            // the point is back on the cube: s = x / m, so ds = dx / m - s * dm / m.
+            for c in &mut d {
+                *c = binop_float(l, op::F_MUL, *c, p.scale)?;
+            }
+            let pick = |l: &mut Lower, v: &[Val]| {
+                let xy = select(l, y, v[1], v[0])?;
+                select(l, z, v[2], xy)
+            };
+            let (step, sign) = (pick(l, &d)?, pick(l, &p.coords)?);
+            let along = binop_float(l, op::F_MUL, step, sign)?;
+            for (c, &q) in d.iter_mut().zip(&p.coords) {
+                let back = binop_float(l, op::F_MUL, q, along)?;
+                *c = binop_float(l, op::F_SUB, *c, back)?;
+            }
+        }
+        let mut sum = None;
+        for (k, c) in d.into_iter().enumerate() {
+            let t = binop_float(l, op::F_MUL, c, size[k % size.len()])?;
+            let t = l.reg(t)?;
+            let square = (l.val(1), 0);
+            l.emit(match sum {
+                None => OpR::Fmul { d: square, a: t, b: SrcR::Reg(t) },
+                Some(c) => OpR::Ffma { d: square, a: t, b: SrcR::Reg(t), c },
+            });
+            sum = Some(square);
+        }
+        let sum = Val::R(sum.ok_or(Error::Shape("gradient"))?);
+        longest = Some(match longest {
+            None => sum,
+            Some(x) => fminmax(l, x, sum, true)?,
+        });
+    }
+    let log = unary(l, longest.ok_or(Error::Shape("gradient"))?, |d, s| OpR::Mufu { d, s, f: Mufu::Lg2 })?;
+    binop_float(l, op::F_MUL, Val::R(log), Val::K(0.5f32.to_bits()))
+}
+
+fn issue(l: &mut Lower, slot: u32, dim: TexDim, first: &[Val], second: &[Val], offset: bool, op: TexOp) -> Result<[VReg; 4], Error> {
     let ra = run(l, first)?;
     let rb = if second.is_empty() { VRZ } else { run(l, second)? };
     let (d, d2) = (l.val(2), l.val(2));
     l.emit(OpR::Tex { d: (d, 0), d2: (d2, 0), a: ra, b: rb, cb: handle(slot), op, dim, offset });
-    result(l, a, [(d, 0), (d, 1), (d2, 0), (d2, 1)])
+    Ok([(d, 0), (d, 1), (d2, 0), (d2, 1)])
 }
 
 /// Names the four result registers, as many as the result type has.
@@ -367,7 +457,9 @@ struct Operands {
     lod: Option<Val>,
     /// Ids of the derivatives across and down.
     grad: Option<(u32, u32)>,
-    offset: Option<[u32; 3]>,
+    offset: Option<[Val; 3]>,
+    /// `textureGatherOffsets`: one offset for each of the four texels.
+    offsets: Option<[[Val; 3]; 4]>,
 }
 
 impl Operands {
@@ -375,8 +467,8 @@ impl Operands {
     fn parse(l: &Lower, a: &[u32]) -> Result<Operands, Error> {
         let mut o = Operands::default();
         let Some((&mask, mut rest)) = a.split_first() else { return Ok(o) };
-        if mask & !(LOD | GRAD | CONST_OFFSET | FLAGS | SCOPED) != 0 {
-            return Err(Error::Shape("image operand (bias, run-time offset or sample)"));
+        if mask & !(LOD | GRAD | CONST_OFFSET | OFFSET | CONST_OFFSETS | FLAGS | SCOPED) != 0 {
+            return Err(Error::Shape("image operand (bias, sample or least level)"));
         }
         let mut next = || {
             let (&id, r) = rest.split_first().ok_or(Error::Truncated)?;
@@ -389,19 +481,64 @@ impl Operands {
         if mask & GRAD != 0 {
             o.grad = Some((next()?, next()?));
         }
-        if mask & CONST_OFFSET != 0 {
-            let id = next()?;
-            let mut offset = [0; 3];
+        let fixed = |id: u32| {
+            let k = |id: &u32| l.consts.get(id).map(|&k| Val::K(k)).ok_or(Error::Shape("image offset is not a constant"));
+            let mut offset = [Val::K(0); 3];
             match l.cconsts.get(&id) {
                 Some(c) => {
                     for (o, c) in offset.iter_mut().zip(c) {
-                        *o = l.consts.get(c).copied().ok_or(Error::Shape("image offset is not a constant"))?;
+                        *o = k(c)?;
                     }
                 }
-                None => offset[0] = l.consts.get(&id).copied().ok_or(Error::Shape("image offset is not a constant"))?,
+                None => offset[0] = k(&id)?,
             }
-            o.offset = Some(offset);
+            Ok::<_, Error>(offset)
+        };
+        if mask & CONST_OFFSET != 0 {
+            o.offset = Some(fixed(next()?)?);
+        }
+        if mask & OFFSET != 0 {
+            o.offset = Some(match l.get(next()?)? {
+                Val::Vec { n, r } => core::array::from_fn(|k| if k < n as usize { Val::R(r[k]) } else { Val::K(0) }),
+                v => [v, Val::K(0), Val::K(0)],
+            });
+        }
+        if mask & CONST_OFFSETS != 0 {
+            let four = l.cconsts.get(&next()?).filter(|c| c.len() == 4).ok_or(Error::Shape("gather offsets are not four constants"))?;
+            let mut offsets = [[Val::K(0); 3]; 4];
+            for (o, &id) in offsets.iter_mut().zip(four) {
+                *o = fixed(id)?;
+            }
+            o.offsets = Some(offsets);
         }
         Ok(o)
+    }
+
+    /// The offset the way AOFFI wants it, in fields of `step` bits: 4-bit numbers for a
+    /// sample, 6-bit ones in bytes for a gather.
+    fn packed(&self, l: &mut Lower, step: u32) -> Result<Option<Val>, Error> {
+        let Some(offset) = self.offset else { return Ok(None) };
+        let mask = if step == 4 { 0xf } else { 0x3f };
+        let mut word = Val::K(0);
+        for (k, v) in (0..).zip(offset) {
+            let field = match v {
+                Val::K(v) => Val::K((v & mask) << (k * step)),
+                v => {
+                    let low = unary(l, v, |d, s| OpR::Lop3 { d, a: s, b: SrcR::Imm(mask), c: VRZ, lut: 0xc0 })?;
+                    if k == 0 { Val::R(low) } else { Val::R(unary(l, Val::R(low), |d, a| OpR::Shf { d, a, s: SrcR::Imm(k * step), right: false, signed: false })?) }
+                }
+            };
+            word = match (word, field) {
+                (Val::K(a), Val::K(b)) => Val::K(a | b),
+                (Val::K(0), v) | (v, Val::K(0)) => v,
+                (a, b) => {
+                    let (a, b) = l.ab(a, b)?;
+                    let d = (l.val(1), 0);
+                    l.emit(OpR::Lop3 { d, a, b, c: VRZ, lut: 0xfc });
+                    Val::R(d)
+                }
+            };
+        }
+        Ok(Some(word))
     }
 }

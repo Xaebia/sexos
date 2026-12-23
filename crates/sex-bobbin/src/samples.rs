@@ -1140,6 +1140,8 @@ built! {
     function_branches,
     /// Vectors, structs and arrayLength in bound and addressed buffers.
     buffer_vectors,
+    /// Every 32-bit atomic: bound buffers, buffer addresses and shared memory.
+    buffer_atomics,
     /// OpPtrAccessChain with positive, negative and run-time steps.
     pointer_steps,
     /// Combined image samplers: filtering, wrapping, gather, fetch, sizes.
@@ -1152,6 +1154,12 @@ built! {
     texture_shapes,
     /// Storage images of every shape.
     texture_store,
+    /// Atomics on storage images.
+    texture_atomics,
+    /// Gradients of 3D and cube textures, offsets chosen at run time.
+    texture_gradients,
+    /// Packed and compressed formats.
+    texture_formats,
 }
 
 /// Subgroup operations on 32-lane warps (64 threads = 2 warps; `uint x = a[i]`,
@@ -1969,6 +1977,40 @@ pub mod lang {
             spirv: super::buffer_vectors(),
             checks: vec![(1, o, vec![EXACT; 768]), (2, swapped.collect(), vec![EXACT; 65]), (3, o3, vec![EXACT; 192])],
             buffers: vec![(0..64).flat_map(part).collect(), vec![0; 768], core::iter::once(64).chain((0..64).map(bytes)).collect(), vec![0; 192]],
+        });
+        // Atomics. The buffer's last five words are shared by all threads.
+        let start = |i: u32| i.wrapping_mul(0x0101_4bb1) ^ 0x55;
+        let (mut o, mut t) = (Vec::new(), Vec::new());
+        let mut ends = [0u32, 0, u32::MAX, 0, u32::MAX];
+        let mut shared = [u32::MAX, 0, 0];
+        for i in 0..64u32 {
+            ends[0] |= 1 << (i & 31);
+            ends[1] ^= i * 77;
+            ends[2] &= !(1 << (i & 15));
+            ends[3] = ends[3].max(i * 5);
+            ends[4] = ends[4].min(1000 - i);
+            shared[0] &= !(1 << (i & 7));
+            shared[1] |= 1 << (i >> 2);
+            shared[2] ^= i * 13;
+        }
+        for i in 0..64u32 {
+            let a = start(i);
+            let b = a.wrapping_add(7);
+            let c = b & 0xff;
+            let d = c | i << 8;
+            let e = d ^ 0xf0f0;
+            o.extend([a, b, c, d, e, if e == i { 1 } else { e }, shared[i as usize % 3], i * 3]);
+            t.push(i * 3);
+        }
+        t.extend(ends);
+        out.push(Case {
+            images: Vec::new(),
+            samplers: Vec::new(),
+            name: "lang_buffer_atomics",
+            addresses: vec![1],
+            spirv: super::buffer_atomics(),
+            checks: vec![(0, o, vec![EXACT; 512]), (1, t, vec![EXACT; 69])],
+            buffers: vec![vec![0; 512], (0..64).map(start).chain([0, 0, u32::MAX, 0, u32::MAX]).collect()],
         });
         // Pointer arithmetic over 8-byte pairs: o[i] = pair[i].y + pair[i + 1].x * 3.
         let pairs: Vec<u32> = (0..130u32).map(|k| k * k + 17).collect();

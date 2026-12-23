@@ -1,7 +1,7 @@
 # Every simulator-proven Bobbin kernel on the RTX 3070: needs the NVIDIA entry
 # (`boot once nvidia`) and the GPU service up ([nvidia.rm.ready]) before `run bobbinsuite`.
 name = "pr-bobbinsuite"
-about = "42 Bobbin kernels (the shader language, images and samplers among them) match their simulator references on the RTX, then Satin's compute API runs dependent dispatches over buffers and over images"
+about = "43 Bobbin kernels (the shader language, images and samplers among them) match their simulator references on the RTX, then Satin's compute API runs dependent dispatches over buffers and over images"
 proof = "P3"
 
 [[step]]
@@ -16,7 +16,7 @@ wait = 40
 [[step]]
 send = "hw bobbinsuite"
 wait = 6
-expect = ['\[bobbinsuite\] local_area va=0x120000000', '\[bobbinsuite\] case=lang_local_arrays result=pass', '\[bobbinsuite\] case=satin_api result=pass', '\[bobbinsuite\] case=zebra_attention result=pass', '\[bobbinsuite\] case=lang_int64 result=pass', '\[bobbinsuite\] case=lang_descriptor_sets result=pass', '\[bobbinsuite\] case=lang_buffer_addresses result=pass', '\[bobbinsuite\] case=lang_vector_index result=pass', '\[bobbinsuite\] case=lang_function_branches result=pass', '\[bobbinsuite\] case=lang_buffer_vectors result=pass', '\[bobbinsuite\] case=lang_pointer_steps result=pass', '\[bobbinsuite\] case=image_sample result=pass', '\[bobbinsuite\] case=image_separate result=pass', '\[bobbinsuite\] case=image_store result=pass', '\[bobbinsuite\] case=satin_images result=pass', '\[bobbinsuite\] case=satin_textures result=pass', '\[bobbinsuite\] complete passed=45/45 skipped=0']
+expect = ['\[bobbinsuite\] local_area va=0x120000000', '\[bobbinsuite\] case=lang_local_arrays result=pass', '\[bobbinsuite\] case=satin_api result=pass', '\[bobbinsuite\] case=zebra_attention result=pass', '\[bobbinsuite\] case=lang_int64 result=pass', '\[bobbinsuite\] case=lang_descriptor_sets result=pass', '\[bobbinsuite\] case=lang_buffer_addresses result=pass', '\[bobbinsuite\] case=lang_vector_index result=pass', '\[bobbinsuite\] case=lang_function_branches result=pass', '\[bobbinsuite\] case=lang_buffer_vectors result=pass', '\[bobbinsuite\] case=lang_buffer_atomics result=pass', '\[bobbinsuite\] case=lang_pointer_steps result=pass', '\[bobbinsuite\] case=image_sample result=pass', '\[bobbinsuite\] case=image_separate result=pass', '\[bobbinsuite\] case=image_store result=pass', '\[bobbinsuite\] case=satin_images result=pass', '\[bobbinsuite\] case=satin_textures result=pass', '\[bobbinsuite\] complete passed=46/46 skipped=0']
 forbid = ['bobbinsuite\.fatal', '\[bobbinsuite\] stopped', 'result=fail', '(?i)panic']
 
 [[step]]

@@ -307,8 +307,8 @@ impl<Q: Queue> Device<Q> {
         if i.view { Ok(()) } else { self.destroy_buffer(i.buffer) }
     }
 
-    /// Writes one level of one layer of a texture from the CPU: `texels` packed row
-    /// after row, slice after slice.
+    /// Writes one level of one layer of a texture from the CPU: `texels` (or compressed
+    /// blocks) packed row after row, slice after slice.
     pub fn write_level(&mut self, i: &Image, level: u32, layer: u32, texels: &[u8]) -> Result<(), Error> {
         let (at, l, row) = level_of(i, level, layer, texels.len())?;
         for (n, bytes) in texels.chunks(row).enumerate() {
@@ -468,7 +468,7 @@ fn level_of(i: &Image, level: u32, layer: u32, bytes: usize) -> Result<(u64, til
         return Err(image::Error::View.into());
     }
     let l = t.shape.level(level);
-    let row = l.width as usize * t.shape.format.texel_bytes() as usize;
+    let row = l.width as usize * t.shape.format.block_bytes() as usize;
     if bytes != row * l.height as usize * l.depth as usize {
         return Err(image::Error::Size.into());
     }

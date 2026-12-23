@@ -1,0 +1,52 @@
+#version 460
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// Atomics on storage images of several shapes. Pass 0: every thread changes shared
+// texels, in ways whose end does not depend on the order. Pass 1: each thread works alone
+// on its own texel and writes down every old value.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Out { uint o[]; };
+layout(binding = 1, r32ui) uniform uimage2D plane;       // 16 x 8
+layout(binding = 2, r32i) uniform iimage3D solid;        // 4 x 4 x 4
+layout(binding = 3, r32ui) uniform uimage2DArray own;    // 32 x 32, 2 layers
+layout(binding = 4, r32ui) uniform uimage1D line;        // 8
+layout(binding = 5, r32ui) uniform uimageCube cube;      // 4
+layout(binding = 6, r32ui) uniform uimage1DArray lines;  // 8, 2 layers
+layout(push_constant) uniform Push { uint pass; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (pass == 0u) {
+        ivec2 p = ivec2(i & 15u, (i >> 4) & 7u);
+        imageAtomicAdd(plane, p, i);
+        ivec3 q = ivec3(i & 3u, (i >> 2) & 3u, (i >> 4) & 3u);
+        // Each thread takes a ticket nobody else has.
+        uint ticket = imageAtomicAdd(line, 0, 1u);
+        o[ticket * 12u + 11u] = 1u;
+        if ((i & 64u) == 0u) {
+            imageAtomicMin(solid, q, -int(i));
+        } else {
+            imageAtomicMax(solid, q ^ 1, int(i));
+        }
+        imageAtomicOr(line, 1, 1u << (i & 31u));
+        imageAtomicXor(line, 2, i * 2654435769u);
+        imageAtomicAnd(line, 3, ~(1u << (i & 15u)));
+        imageAtomicMax(line, 4, i ^ 5u);
+        imageAtomicMin(line, 5, i + 100u);
+        imageAtomicAdd(cube, ivec3(q.xy, i % 6u), i);
+        imageAtomicAdd(lines, ivec2(i & 7u, (i >> 3) & 1u), 3u);
+    } else {
+        ivec3 at = ivec3(i & 31u, (i >> 5) & 31u, i >> 10);
+        uint n = i * 12u;
+        o[n + 0] = imageAtomicExchange(own, at, i + 1u);
+        o[n + 1] = imageAtomicAdd(own, at, 10u);
+        o[n + 2] = imageAtomicCompSwap(own, at, i + 11u, i * 3u);
+        o[n + 3] = imageAtomicCompSwap(own, at, 1u << 31, 7u);
+        o[n + 4] = imageAtomicMax(own, at, 5000u);
+        o[n + 5] = imageAtomicMin(own, at, 6000u);
+        o[n + 6] = imageAtomicAnd(own, at, 0xff0u);
+        o[n + 7] = imageAtomicOr(own, at, i << 16);
+        o[n + 8] = imageAtomicXor(own, at, 0xffffu);
+        o[n + 9] = imageLoad(own, at).x;
+        o[n + 10] = uint(imageAtomicAdd(solid, ivec3(i & 3u, (i >> 2) & 3u, (i >> 4) & 3u), 0));
+    }
+}

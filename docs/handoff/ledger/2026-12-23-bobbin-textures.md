@@ -22,5 +22,4 @@ Follows 2026-12-23-bobbin-images-samplers-gaps.md, which had plain 2D images onl
 - Tests: `texture_shapes` (20 vectors a thread, all shapes and levels, exact) and
   `texture_store` (every shape, checked from the CPU too), in the simulator and as
   bobbinsuite's satin_textures.
-- Not yet: gradients of 3D and cube images, bias and implicit derivatives, run-time
-  offsets, multisampled images, image atomics, compressed (BC) formats.
+- The rest of the list is in 2026-12-23-bobbin-image-atomics-formats.md.

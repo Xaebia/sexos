@@ -1,0 +1,61 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// Gradients of 3D and cube textures and with an offset, gathers with offsets chosen at
+// run time or one for each texel. Each texture's level l holds l * 8 in blue.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Out { vec4 o[]; };
+layout(binding = 1) uniform sampler2DArray planes;  // 32 x 16, 5 layers, 3 levels
+layout(binding = 2) uniform sampler3D solid;        // 32 x 16 x 8, 4 levels
+layout(binding = 3) uniform samplerCube cube;       // 16, 5 levels
+layout(binding = 4) uniform samplerCubeArray cubes; // 8, 2 cubes, 2 levels
+
+// The direction through point (s, t) of a face, both from -1 to 1.
+vec3 toward(int face, vec2 p, float side) {
+    if (face == 0) return vec3(side, -p.y, -p.x);
+    if (face == 1) return vec3(-side, -p.y, p.x);
+    if (face == 2) return vec3(p.x, side, p.y);
+    if (face == 3) return vec3(p.x, -side, -p.y);
+    if (face == 4) return vec3(p.x, -p.y, side);
+    return vec3(-p.x, -p.y, -side);
+}
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    uint r = uint(i) * 2654435769u;
+    ivec3 e = ivec3(r >> 24, (r >> 16) & 255u, (r >> 8) & 255u);
+    int n = i * 6;
+    // A step of 2^l texels along one axis, and a shorter one along another.
+    int l = i & 3;
+    int axis = i / 4 % 3;
+    vec3 size = vec3(32.0, 16.0, 8.0);
+    vec3 dx = vec3(0.0), dy = vec3(0.0);
+    dx[axis] = float(1 << l) / size[axis];
+    dy[(axis + 1) % 3] = -0.5 * float(1 << l) / size[(axis + 1) % 3];
+    if ((i & 64) != 0) { vec3 t = dx; dx = dy; dy = t; }
+    // A texel centre of that level.
+    vec3 centre = (vec3(e & ((ivec3(32, 16, 8) >> l) - 1)) + 0.5) * float(1 << l) / size;
+    o[n + 0] = textureGrad(solid, centre, dx, dy);
+    // Cubes: a step that also goes away from the middle, which must not count.
+    l = i % 5;
+    int face = e.z % 6;
+    vec2 c = (vec2(e.xy & (15 >> l)) * 2.0 + 1.0) * (0.0625 * float(1 << l)) - 1.0;
+    float far = 1.0 + float(e.x & 3);
+    vec3 dir = toward(face, c, 1.0);
+    vec3 along = toward(face, vec2(float(1 << l) * 0.125, 0.0), 0.0);
+    vec3 across = toward(face, vec2(0.0, float(1 << l) * 0.0625), 0.0);
+    o[n + 1] = textureGrad(cube, dir * far, along * far + dir * 3.0, across * far - dir);
+    l = i & 1;
+    c = (vec2(e.xy & (7 >> l)) * 2.0 + 1.0) * (0.125 * float(1 << l)) - 1.0;
+    dir = toward(face, c, 1.0);
+    o[n + 2] = textureGrad(cubes, vec4(dir, float(i >> 1 & 1)), dir * 5.0, toward(face, vec2(0.0, float(1 << l) * 0.25), 0.0));
+    // A gradient with an offset, at a texel centre of level 1.
+    vec3 where = vec3((vec2(e.x & 15, e.y & 7) + 0.5) * vec2(0.0625, 0.125), float(e.z % 5));
+    o[n + 3] = textureGradOffset(planes, where, vec2(0.0625, 0.0), vec2(0.0, 0.0625), ivec2(-3, 7));
+    // Gathers around the corner after texel (x, y).
+    vec3 corner = vec3((vec2(e.x & 31, e.y & 15) + 1.0) * vec2(0.03125, 0.0625), float(e.z % 5));
+    ivec2 by = ivec2((i & 63) - 32, 31 - (i >> 3 & 63));
+    o[n + 4] = textureGatherOffset(planes, corner, by, 0);
+    const ivec2 four[4] = ivec2[](ivec2(0, 0), ivec2(-8, 7), ivec2(5, -3), ivec2(1, 2));
+    o[n + 5] = textureGatherOffsets(planes, corner, four, 3);
+}

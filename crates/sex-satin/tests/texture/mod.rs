@@ -3,6 +3,7 @@
 //! shape, read from the 32-byte headers and samplers in memory. It decodes them from clc797tex.h's bit positions on its own, so a
 //! field Satin puts in the wrong place shows up as a wrong texel here.
 use super::Gpu;
+use sex_satin::image::{Num, Pack};
 
 fn field(h: &[u32; 8], hi: u32, lo: u32) -> u32 {
     let w = (lo / 32) as usize;
@@ -37,6 +38,9 @@ pub struct Image {
     bits: usize,
     /// 1 SNORM, 2 UNORM, 3 SINT, 4 UINT, 7 FLOAT.
     num: u32,
+    /// Texels that are not separate channels, and a compressed block's side.
+    pack: Pack,
+    side: i64,
 }
 
 fn half_to_f32(h: u16) -> f32 {
@@ -58,7 +62,26 @@ impl Image {
             v => panic!("HEADER_VERSION {v}"),
         };
         assert_eq!(field(&h, 191, 191), 1, "NORMALIZED_COORDS");
-        let (channels, bits) = match field(&h, 6, 0) {
+        let components = field(&h, 6, 0);
+        // The unit reads these as one 32-bit word, or as blocks of 64 or 128 bits.
+        let (pack, side) = match components {
+            0x09 => (Pack::Rgb10a2, 1),
+            0x20 => (Pack::Rgb9e5, 1),
+            0x21 => (Pack::Rg11b10, 1),
+            0x24 => (Pack::Bc1, 4),
+            0x25 => (Pack::Bc2, 4),
+            0x26 => (Pack::Bc3, 4),
+            0x27 => (Pack::Bc4, 4),
+            0x28 => (Pack::Bc5, 4),
+            0x10 => (Pack::Bc6 { signed: true }, 4),
+            0x11 => (Pack::Bc6 { signed: false }, 4),
+            0x17 => (Pack::Bc7, 4),
+            _ => (Pack::Plain, 1),
+        };
+        let (channels, bits) = match components {
+            0x09 | 0x20 | 0x21 => (1, 32),
+            0x24 | 0x27 => (2, 32),
+            0x10 | 0x11 | 0x17 | 0x25 | 0x26 | 0x28 => (4, 32),
             0x01 => (4, 32),
             0x03 => (4, 16),
             0x04 => (2, 32),
@@ -98,6 +121,8 @@ impl Image {
             channels,
             bits,
             num,
+            pack,
+            side,
         }
     }
 
@@ -136,7 +161,10 @@ impl Image {
     /// Bytes of a level of the image in memory, and the logarithms of its blocks' GOBs
     /// down and back.
     fn blocks(&self, level: u32) -> ([u64; 3], u32, u32) {
-        let n = self.size.map(|n| (n >> level).max(1) as u64);
+        let mut n = self.size.map(|n| (n >> level).max(1) as u64);
+        for n in &mut n[..2] {
+            *n = n.div_ceil(self.side as u64);
+        }
         let (mut y, mut z) = (field(&self.h, 101, 99), field(&self.h, 104, 102));
         // No block is more than twice as large as the level needs.
         while y > 0 && 8u64 << (y - 1) >= n[1] {
@@ -176,6 +204,37 @@ impl Image {
         if !self.inside(level, at) {
             return [0; 4];
         }
+        let source = |v: [f32; 4]| -> [u32; 4] {
+            core::array::from_fn(|c| match field(&self.h, 21 + 3 * c as u32, 19 + 3 * c as u32) {
+                0 => 0,
+                s @ 2..=5 => v[s as usize - 2].to_bits(),
+                7 => 1f32.to_bits(),
+                s => panic!("SOURCE {s} of a packed format"),
+            })
+        };
+        if self.pack != Pack::Plain {
+            let num = match self.num {
+                1 => Num::Snorm,
+                2 => Num::Unorm,
+                4 => Num::Uint,
+                7 => Num::Float,
+                n => panic!("data type {n}"),
+            };
+            let ([x, y, z], layer) = at;
+            let start = self.at(level, ([x / self.side, y / self.side, z], layer), 0);
+            let bytes: Vec<u8> = (0..self.channels as u64).flat_map(|w| gpu.r32(start + 4 * w).to_le_bytes()).collect();
+            let mut v = if self.side == 1 {
+                sex_satin::texels::packed(self.pack, num, gpu.r32(start)).expect("a packed texel")
+            } else {
+                sex_satin::texels::block(self.pack, num, &bytes).expect("a block")[(y % 4 * 4 + x % 4) as usize]
+            };
+            if field(&self.h, 150, 150) == 1 {
+                for v in &mut v[..3] {
+                    *v = if *v <= 0.04045 { *v / 12.92 } else { ((*v + 0.055) / 1.055).powf(2.4) };
+                }
+            }
+            return source(v);
+        }
         let max = (1u64 << self.bits.min(31)) as f32;
         let raw: Vec<u32> = (0..self.channels)
             .map(|c| {
@@ -203,11 +262,24 @@ impl Image {
         })
     }
 
+    /// SUATOM on a 32-bit texel: the old value, or 0 outside the image.
+    pub fn atomic(&self, gpu: &mut Gpu, at: At, new: impl FnOnce(u32) -> u32) -> u32 {
+        assert!(self.channels == 1 && self.bits == 32 && self.pack == Pack::Plain, "atomics need 32-bit texels");
+        if !self.inside(0, at) {
+            return 0;
+        }
+        let va = self.at(0, at, 0);
+        let old = gpu.r32(va);
+        gpu.w32(va, new(old));
+        old
+    }
+
     /// SUST.P: converts and writes the channels the format has; nothing outside.
     pub fn store(&self, gpu: &mut Gpu, at: At, v: [u32; 4]) {
         if !self.inside(0, at) {
             return;
         }
+        assert!(self.pack == Pack::Plain, "stores of packed texels are not simulated");
         let max = (1u64 << self.bits.min(31)) as f32 - 1.0;
         for (c, &v) in v.iter().enumerate().take(self.channels) {
             let f = f32::from_bits(v);

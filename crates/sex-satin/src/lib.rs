@@ -26,4 +26,5 @@ pub mod ring;
 pub mod root;
 pub mod submission;
 pub mod texture_check;
+pub mod texels;
 pub mod tiled;

@@ -131,6 +131,9 @@ pub enum AtomOp {
     Add = 0,
     Min = 1,
     Max = 2,
+    And = 5,
+    Or = 6,
+    Xor = 7,
     Exch = 8,
 }
 
@@ -140,6 +143,9 @@ impl AtomOp {
             AtomOp::Add => "ADD",
             AtomOp::Min => "MIN",
             AtomOp::Max => "MAX",
+            AtomOp::And => "AND",
+            AtomOp::Or => "OR",
+            AtomOp::Xor => "XOR",
             AtomOp::Exch => "EXCH",
         }
     }
@@ -406,6 +412,10 @@ pub enum OpR<R> {
     Suld { d: R, addr: R, cb: u16, dim: TexDim },
     /// Formatted store to a 2D storage image (`sust.p.2d.v4.b32`).
     Sust { addr: R, data: R, cb: u16, dim: TexDim },
+    /// Atomic on a 32-bit texel of a storage image; `d` is the old value. `cas`: compare
+    /// and swap, `data` the texel to expect and `data+1` the new one. NAK's `OpSuAtom`
+    /// (MIT) with a bound handle; ptxas only has the form without a result (`sured.b`).
+    Suatom { d: R, addr: R, data: R, cb: u16, dim: TexDim, op: AtomOp, signed: bool, cas: bool },
     /// Memory fence (`fence.acq_rel.cta` / `.gpu`): `MEMBAR.ALL.CTA` or `.GPU`. ptxas
     /// follows the GPU-wide one with ERRBAR and CCTL.IVALL, which drops this SM's
     /// cached global memory so later loads see what other SMs wrote.
@@ -447,6 +457,7 @@ impl<R: Copy> OpR<R> {
                 | OpR::Txq { .. }
                 | OpR::Suld { .. }
                 | OpR::Sust { .. }
+                | OpR::Suatom { .. }
         )
     }
     /// Predicates the op reads or writes beyond its guard: `(pred, is_def)`. PT (7) and
@@ -699,6 +710,11 @@ impl<R: Copy> OpR<R> {
                 f(*addr, false, dim.address_words());
                 f(*data, false, 4)
             }
+            OpR::Suatom { d, addr, data, dim, cas, .. } => {
+                f(*addr, false, dim.address_words());
+                f(*data, false, 1 + *cas as u8);
+                f(*d, true, 1)
+            }
         }
     }
 
@@ -775,6 +791,7 @@ impl<R: Copy> OpR<R> {
             OpR::Txq { d, lod, cb, comp } => OpR::Txq { lod: f(lod), d: f(d), cb, comp },
             OpR::Suld { d, addr, cb, dim } => OpR::Suld { addr: f(addr), d: f(d), cb, dim },
             OpR::Sust { addr, data, cb, dim } => OpR::Sust { addr: f(addr), data: f(data), cb, dim },
+            OpR::Suatom { d, addr, data, cb, dim, op, signed, cas } => OpR::Suatom { addr: f(addr), data: f(data), d: f(d), cb, dim, op, signed, cas },
         }
     }
 }
@@ -1536,6 +1553,23 @@ pub fn encode(i: &Instr) -> u128 {
             w.set(32, 8, data as u64);
             surface(&mut w, cb, dim);
         }
+        // SUATOM.D.<shape>.<op>.STRONG.GPU.IGN, memory order at 77..79 as in ATOMG.
+        Op::Suatom { d, addr, data, cb, dim, op, signed, cas } => {
+            base = if cas { 0x195 } else { 0x193 };
+            form = 2;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, addr as u64);
+            w.set(32, 8, data as u64);
+            tex_handle(&mut w, cb);
+            w.set(61, 3, dim.surface().0);
+            w.set(77, 3, 7);
+            w.set(81, 3, PT as u64);
+            w.bit(84, true);
+            if !cas {
+                w.bit(73, signed);
+                w.set(87, 4, op as u64);
+            }
+        }
     }
     w.set(0, 12, (form << 9) | base);
     let c = i.ctl;
@@ -1644,14 +1678,10 @@ fn addr64(r: u8, off: i32) -> String {
 
 /// A shared-memory address (32-bit): `[R3]`, `[R3+0x400]`, or `[0x400]` from RZ.
 /// Local memory: nvdisasm spells an RZ base as the bare offset, `[0x40]`.
-fn laddr(r: u8, off: i32) -> String {
-    if r == RZ && off != 0 { alloc::format!("[{off:#x}]") } else { saddr(r, off) }
-}
-
 fn saddr(r: u8, off: i32) -> String {
     match (r == RZ, off) {
         (true, 0) => "[RZ]".into(),
-        (true, o) => alloc::format!("[RZ+{o:#x}]"),
+        (true, o) => alloc::format!("[{o:#x}]"),
         (false, 0) => alloc::format!("[{}]", reg(r)),
         (false, o) if o > 0 => alloc::format!("[{}+{o:#x}]", reg(r)),
         (false, o) => alloc::format!("[{}-{:#x}]", reg(r), -o),
@@ -1865,8 +1895,8 @@ pub fn text(i: &Instr, pc: u64) -> String {
         Op::AtomsCas { d, addr: a, off, cmp, new } => {
             alloc::format!("ATOMS.CAS {}, {}, {}, {}", reg(d), saddr(a, off), reg(cmp), reg(new))
         }
-        Op::Ldl { d, addr: a, off } => alloc::format!("LDL {}, {}", reg(d), laddr(a, off)),
-        Op::Stl { addr: a, data, off } => alloc::format!("STL {}, {}", laddr(a, off), reg(data)),
+        Op::Ldl { d, addr: a, off } => alloc::format!("LDL {}, {}", reg(d), saddr(a, off)),
+        Op::Stl { addr: a, data, off } => alloc::format!("STL {}, {}", saddr(a, off), reg(data)),
         Op::Tex { d, d2, a, b, cb, op, dim, offset } => {
             let name = match op {
                 TexOp::Sample | TexOp::SampleLod => "TEX",
@@ -1892,6 +1922,16 @@ pub fn text(i: &Instr, pc: u64) -> String {
         }
         Op::Suld { d, addr: a, cb, dim } => alloc::format!("SULD.P.{}.STRONG.SM.IGN {}, [{}], 0x0, {:#x}", dim.surface().1, reg(d), reg(a), cb / 4),
         Op::Sust { addr: a, data, cb, dim } => alloc::format!("SUST.P.{}.STRONG.SM.IGN [{}], {}, 0x0, {:#x}", dim.surface().1, reg(a), reg(data), cb / 4),
+        Op::Suatom { d, addr: a, data, cb, dim, op, signed, cas } => alloc::format!(
+            "SUATOM.D.{}.{}{}.STRONG.GPU.IGN {}, [{}], {}, 0x0, {:#x}",
+            dim.surface().1,
+            if cas { "CAS" } else { op.name() },
+            if signed && !cas { ".S32" } else { "" },
+            reg(d),
+            reg(a),
+            reg(data),
+            cb / 4
+        ),
     };
     s.push_str(&body);
     s

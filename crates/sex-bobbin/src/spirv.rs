@@ -171,15 +171,21 @@ pub mod op {
     pub const ATOMIC_STORE: u16 = 228;
     pub const ATOMIC_EXCHANGE: u16 = 229;
     pub const ATOMIC_COMPARE_EXCHANGE: u16 = 230;
+    pub const ATOMIC_I_INCREMENT: u16 = 232;
+    pub const ATOMIC_I_DECREMENT: u16 = 233;
     pub const ATOMIC_I_ADD: u16 = 234;
     pub const ATOMIC_I_SUB: u16 = 235;
     pub const ATOMIC_S_MIN: u16 = 236;
     pub const ATOMIC_U_MIN: u16 = 237;
     pub const ATOMIC_S_MAX: u16 = 238;
     pub const ATOMIC_U_MAX: u16 = 239;
+    pub const ATOMIC_AND: u16 = 240;
+    pub const ATOMIC_OR: u16 = 241;
+    pub const ATOMIC_XOR: u16 = 242;
     pub const PHI: u16 = 245;
     // Images and samplers.
     pub const TYPE_IMAGE: u16 = 25;
+    pub const IMAGE_TEXEL_POINTER: u16 = 60;
     pub const TYPE_SAMPLER: u16 = 26;
     pub const TYPE_SAMPLED_IMAGE: u16 = 27;
     pub const SAMPLED_IMAGE: u16 = 86;

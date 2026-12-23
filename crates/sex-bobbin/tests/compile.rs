@@ -362,12 +362,16 @@ fn shader_language_kernels_compile() {
         ("lang_vector_index", s::vector_index()),
         ("lang_function_branches", s::function_branches()),
         ("lang_buffer_vectors", s::buffer_vectors()),
+        ("lang_buffer_atomics", s::buffer_atomics()),
         ("lang_pointer_steps", s::pointer_steps()),
         ("image_sample", s::image_sample()),
         ("image_separate", s::image_separate()),
         ("image_store", s::image_store()),
         ("texture_shapes", s::texture_shapes()),
         ("texture_store", s::texture_store()),
+        ("texture_atomics", s::texture_atomics()),
+        ("texture_gradients", s::texture_gradients()),
+        ("texture_formats", s::texture_formats()),
     ];
     for (name, spv) in &all {
         let k = compile(spv).unwrap_or_else(|e| panic!("{name}: {e:?}"));
@@ -572,7 +576,7 @@ fn int64_encodings_match_ptxas() {
 /// `txq`, `sust.p`, `suld.p` and `fence.acq_rel`), control bits aside.
 #[test]
 fn image_encodings_match_ptxas() {
-    use sm86::{Instr, Op, TexDim, TexOp};
+    use sm86::{AtomOp, Instr, Op, TexDim, TexOp};
     let tex = |d, d2, a, b, op| Op::Tex { d, d2, a, b, cb: 0x168, op, dim: TexDim::D2, offset: false };
     let shaped = |a, b, op, dim, offset| Op::Tex { d: 4, d2: 6, a, b, cb: 0x168, op, dim, offset };
     // (instruction, low word, high word without control bits)
@@ -598,6 +602,12 @@ fn image_encodings_match_ptxas() {
         (Op::Sust { addr: 8, data: 4, cb: 0x178, dim: TexDim::D1Array }, 0x40005e0408007b9b, 0x0010af00),
         (Op::Sust { addr: 8, data: 4, cb: 0x178, dim: TexDim::D2Array }, 0x80005e0408007b9b, 0x0010af00),
         (Op::Sust { addr: 4, data: 4, cb: 0x178, dim: TexDim::D3 }, 0xa0005e0404007b9b, 0x0010af00),
+        // SUATOM (texels as numbers, .STRONG.GPU, .IGN). ptxas has only the form without a
+        // result; nvdisasm reads these as SUATOM.D.2D.ADD.STRONG.GPU.IGN R4, [R2], R0...
+        (Op::Suatom { d: 4, addr: 2, data: 0, cb: 0x178, dim: TexDim::D2, op: AtomOp::Add, signed: false, cas: false }, 0x60005e0002047593, 0x001ee000),
+        (Op::Suatom { d: 4, addr: 4, data: 0, cb: 0x178, dim: TexDim::D3, op: AtomOp::Min, signed: true, cas: false }, 0xa0005e0004047593, 0x009ee200),
+        (Op::Suatom { d: 4, addr: 2, data: 8, cb: 0x178, dim: TexDim::D1, op: AtomOp::Exch, signed: false, cas: false }, 0x00005e0802047593, 0x041ee000),
+        (Op::Suatom { d: 4, addr: 2, data: 8, cb: 0x178, dim: TexDim::D2, op: AtomOp::Exch, signed: false, cas: true }, 0x60005e0802047595, 0x001ee000),
         // TEX.SCR.LL R6, R4, R4, R6 of 3D, ARRAY_1D, ARRAY_2D, CUBE; .LZ of ARRAY_CUBE
         (shaped(4, 6, TexOp::SampleLod, TexDim::D3, false), 0x50005a0604047b60, 0x019e0f06),
         (shaped(4, 6, TexOp::SampleLod, TexDim::D1Array, false), 0x90005a0604047b60, 0x019e0f06),

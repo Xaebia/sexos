@@ -763,9 +763,9 @@ pub extern "C" fn _start() -> ! {
             sex_pdx::serial_record!("[bobbinsuite] satin_textures miss {} vector={} at={:#x} word={} got={:#x} want={:#x} ({} {})",
                 m.part, m.vector, m.at, m.word, m.got, m.want, f32::from_bits(m.got), f32::from_bits(m.want));
         }
-        sex_pdx::serial_record!("[bobbinsuite] satin_textures rounded={} largest={}", wrong.rounded, wrong.rounding);
-        sex_pdx::serial_record!("[bobbinsuite] case=satin_textures result={} sampled={} vectors={:#x} loaded={} stored={} error={} ms={}",
-            if ok { "pass" } else { "fail" }, wrong.sampled, wrong.sampled_mask, wrong.loaded, wrong.stored, why,
+        sex_pdx::serial_record!("[bobbinsuite] satin_textures rounded={} largest={} blending={}", wrong.rounded, wrong.rounding, wrong.blending);
+        sex_pdx::serial_record!("[bobbinsuite] case=satin_textures result={} sampled={} vectors={:#x} loaded={} stored={} atomics={} gradients={} formats={} error={} ms={}",
+            if ok { "pass" } else { "fail" }, wrong.sampled, wrong.sampled_mask, wrong.loaded, wrong.stored, wrong.atomics, wrong.gradients, wrong.formats, why,
             sex_pdx::get_ticks().saturating_sub(t0));
         ok
     };

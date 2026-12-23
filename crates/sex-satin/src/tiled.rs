@@ -106,6 +106,7 @@ pub struct View {
 pub struct Level {
     pub offset: u64,
     pub bytes: u64,
+    /// In texels, or in blocks of a compressed format.
     pub width: u32,
     pub height: u32,
     pub depth: u32,
@@ -125,7 +126,7 @@ impl Shape {
             && within(self.depth, if flat { 1 } else { MAX_DEPTH })
             && (flat || self.width.max(self.height) <= MAX_DEPTH)
             && within(self.layers, if self.dim == TexDim::D3 { 1 } else { MAX_LAYERS })
-            && (self.dim.coords() > 1 || self.height == 1)
+            && (self.dim.coords() > 1 || self.height == 1 && self.format.block_side() == 1)
             && within(self.levels, 32 - (self.width | self.height | self.depth).leading_zeros());
         if good { Ok(()) } else { Err(Error::Size) }
     }
@@ -143,12 +144,13 @@ impl Shape {
 
     fn sized(&self, l: u32, offset: u64) -> Level {
         let side = |n: u32| (n >> l).max(1);
-        let (width, height, depth) = (side(self.width), side(self.height), side(self.depth));
+        let block = self.format.block_side();
+        let (width, height, depth) = (side(self.width).div_ceil(block), side(self.height).div_ceil(block), side(self.depth));
         let log2 = |n: u32| n.next_power_of_two().trailing_zeros();
         let rows = height.div_ceil(GOB_ROWS);
         let (y, z) = self.block();
         let (y_log2, z_log2) = (y.min(log2(rows)), z.min(log2(depth)));
-        let across = (width * self.format.texel_bytes()).div_ceil(GOB_WIDTH);
+        let across = (width * self.format.block_bytes()).div_ceil(GOB_WIDTH);
         let down = rows.div_ceil(1 << y_log2);
         let back = depth.div_ceil(1 << z_log2);
         let bytes = (u64::from(across) * u64::from(down) * u64::from(back) * GOB_BYTES) << (y_log2 + z_log2);
