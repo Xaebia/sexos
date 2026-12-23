@@ -30,18 +30,24 @@ announces one fault several times, and a repeat during the teardown counted as a
 Repeats that name a lane under repair are now dropped, and a teardown or reopening fails
 only on its own lane's fault. x17 v625: 12 rebuilds in a row, about 600 ms each.
 
-x17 v625 also showed a new fault, 2 of 2: when `gpufault` crashed its lane while Fernbank or
-Doom drew on another, that other program's channel never ran again. The cause is not proven.
-Changed for it:
-- The service no longer sends RESET_CHANNEL and CLEAR_FAULTED_BIT before freeing a faulted
-  channel. Linux sends neither; GSP-RM has already reset the engine by then.
-- A lane that owes work and stands still for 1 s gets its doorbell rung again
-  (`phase=lane_stalled`). After 10 s its programs are told that it is lost
-  (`phase=lane_lost`) and the lane is rebuilt. Before, KICK answered LOST after 5 s, which
-  Mesa does not read, so the program waited for good.
-- `phase=schedule` prints the runlist registers and every lane's channel state after each
-  step of a repair, to name the step that stops the other channel.
-None of this has run on the x17 yet.
+x17 v625 and v627: when `gpufault` crashed its lane, the program drawing on another lane
+froze for good. Two causes:
+- Doom, every time: `pause_for`, used all through a repair, answered every waiting message
+  with a refusal. A KICK sent in those 600 ms was gone, Mesa does not read its answer, and
+  the game waited for a point that was never queued (`point=20912 sealed=20911`). Program
+  exits and new sessions were refused the same way. While programs are served, messages now
+  stay in the inbox. A WAIT_POINT for a point the service has not seen reads the ring again
+  (`phase=kick_missed`).
+- Fernbank, at the second fault: its channel stuck in a context switch, and later GSP-RM
+  stopped answering. The first `phase=schedule` line shows the runlist still switched off by
+  GSP-RM's own recovery when this service sent STOP_CHANNEL. Likely cause, not proven. A
+  faulted channel is now left alone until that recovery is over (`phase=lane_recovery`) and
+  then only freed, as Linux does. RESET_CHANNEL and CLEAR_FAULTED_BIT are gone too.
+
+Also: a lane that owes work and stands still for 1 s gets its doorbell rung again
+(`phase=lane_stalled`); after 10 s its programs are told and the lane is rebuilt
+(`phase=lane_lost`). `phase=schedule` prints the runlist registers and every lane's channel
+state after each step of a repair. The two fixes have not run on the x17 yet.
 
 Checked: host tests and the x86_64-sex build
 (`scripts/x17/checks/pr-rtx-queue-per-app.toml`).

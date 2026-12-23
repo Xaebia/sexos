@@ -851,6 +851,45 @@ fn lane_quiet(session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardC
     }
 }
 
+/// Waits until GSP-RM has finished its own recovery from a fault: the runlist is switched
+/// on again and no preempt or submit is pending, for `CALM_MS` on end. It goes on after
+/// `LIMIT_MS` all the same, since only freeing the channel is left to try.
+#[cfg(feature = "nvk-program-service")]
+fn wait_recovered(schedule: Option<(u32, u32)>, session: &mut Session<'_, '_>, bar0: &mut Bar0,
+    clock: &mut GuardClock, slot: Option<ProgramSlot>) -> Result<(), Error> {
+    const CALM_MS: u64 = 3;
+    const LIMIT_MS: u64 = 2_000;
+    let Some((runlist, _)) = schedule else { return Ok(()) };
+    let started = sex_pdx::get_ticks();
+    let mut calm_since = None;
+    loop {
+        lane_events(session, bar0, clock, slot)?;
+        let now = sex_pdx::get_ticks();
+        // Offsets and bits: Linux 6.13 `ga100.c` (0x8c bit 15, 0x94 bit 0, 0x98 bit 20). GUESS:
+        // bit 21 is the pending preempt of a whole runlist; it was set in v627's bad case.
+        let busy = bar0.read(runlist + 0x08c) & 1 << 15 != 0
+            || bar0.read(runlist + 0x094) & 1 != 0
+            || bar0.read(runlist + 0x098) & 3 << 20 != 0;
+        let calm = if busy { calm_since = None; 0 } else { now.wrapping_sub(*calm_since.get_or_insert(now)) };
+        let waited = now.wrapping_sub(started);
+        if calm >= CALM_MS || waited >= LIMIT_MS {
+            log!("{} phase=lane_recovery calm={} ms={}", LABEL, (calm >= CALM_MS) as u8, waited);
+            return Ok(());
+        }
+        clock.pause_for(1)?;
+    }
+}
+
+/// Why a lane's channel is taken down.
+#[cfg(feature = "nvk-program-service")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Teardown {
+    /// GSP-RM reported its fault and is taking the channel off the engine.
+    Faulted,
+    /// It runs, or stands still without a fault: it must be stopped first.
+    Running,
+}
+
 #[cfg(feature = "nvk-program-service")]
 type Owner = ChannelContextOwner<'static, 'static, 'static>;
 
@@ -1008,21 +1047,25 @@ impl<'a> Lane<'a> {
     /// The other lanes keep running; the shared completion interrupt is not touched.
     #[inline(never)]
     fn teardown(&mut self, host: &mut V3LaneHost, clock: &mut GuardClock,
-        session: &mut Session<'_, '_>, bar0: &mut Bar0) -> Result<(), Error>
+        session: &mut Session<'_, '_>, bar0: &mut Bar0, why: Teardown) -> Result<(), Error>
     {
         let client = self.client;
         let lane = Some(self.slot);
-        // GSP-RM has reset the engine and taken a faulted channel off it before it reports
-        // the fault, so the channel is only freed, as Linux does. This service also sent
-        // RESET_CHANNEL and CLEAR_FAULTED_BIT, which are for a channel that stays in use.
         let schedule = host.schedule.filter(|_| self.state == LaneState::Stopped);
         log_schedule(schedule, bar0, "fault");
-        match session.control(bar0, clock, client, self.channel, STOP_CHANNEL, &[0]).map(|_| ()) {
-            Ok(()) => {}
-            // GSP-RM has already torn a faulted channel down; freeing it below is what counts.
-            Err(Error::Rm { status, .. }) if self.state == LaneState::Stopped =>
-                log!("{} phase=lane_stop_refused slot={} status={:#x}", LABEL, self.slot.index(), status),
-            Err(error) => return Err(error),
+        if why == Teardown::Faulted {
+            // GSP-RM takes a faulted channel down by itself, so it is only freed, as Linux
+            // does. Its notice can come while it still has the runlist switched off for that:
+            // on x17 v627 a STOP_CHANNEL sent then left the other program's channel stuck in
+            // a context switch.
+            wait_recovered(host.schedule, session, bar0, clock, lane)?;
+        } else {
+            match session.control(bar0, clock, client, self.channel, STOP_CHANNEL, &[0]).map(|_| ()) {
+                Ok(()) => {}
+                Err(Error::Rm { status, .. }) if self.state == LaneState::Stopped =>
+                    log!("{} phase=lane_stop_refused slot={} status={:#x}", LABEL, self.slot.index(), status),
+                Err(error) => return Err(error),
+            }
         }
         lane_quiet(session, bar0, clock, lane, LANE_QUIET_MS)?;
         log_schedule(schedule, bar0, "stopped");
@@ -1122,7 +1165,8 @@ impl LiveNvkV3<'static> {
         lane.service.mark_dead();
         lane.state = LaneState::Stopped;
         session.settle_slot(lane.slot, true);
-        let freed = lane.teardown(host, clock, session, bar0);
+        let how = if why == "fault" { Teardown::Faulted } else { Teardown::Running };
+        let freed = lane.teardown(host, clock, session, bar0, how);
         if freed.is_err() {
             lane.state = LaneState::Retired;
         }
@@ -1357,7 +1401,7 @@ impl LiveNvkV3<'static> {
             } else if ms >= LOST_MS {
                 log!("{} phase=lane_lost slot={} ms={}", LABEL, lane.slot.index(), ms);
                 log_schedule(self.host.schedule, bar0, "lost");
-                self.quarantine(session, bar0, index);
+                self.quarantine(session, bar0, index, Teardown::Running);
             }
         }
     }
@@ -1421,7 +1465,7 @@ impl LiveNvkV3<'static> {
             washer.service.mark_dead();
             washer.state = LaneState::Stopped;
             session.settle_slot(slot, true);
-            let freed = washer.teardown(&mut self.host, &mut self.clock, session, bar0);
+            let freed = washer.teardown(&mut self.host, &mut self.clock, session, bar0, Teardown::Faulted);
             log!("{} phase=wash_stopped reason=fault notice={:?} xid={:?} freed={:?}", LABEL, notice, text, freed);
             return;
         }
@@ -1445,11 +1489,11 @@ impl LiveNvkV3<'static> {
         if let Some(text) = text {
             log!("{} phase=lane_xid {:?}", LABEL, text);
         }
-        self.quarantine(session, bar0, index);
+        self.quarantine(session, bar0, index, Teardown::Faulted);
     }
 
     /// Tells a lane's programs that it is lost and frees its channel.
-    fn quarantine(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, index: usize) {
+    fn quarantine(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, index: usize, why: Teardown) {
         use sex_gpu_nv::rc_fault::{route, FaultRoute};
         let started = sex_pdx::get_ticks();
         let Self { lanes, host, clock, .. } = self;
@@ -1457,7 +1501,7 @@ impl LiveNvkV3<'static> {
         lane.service.mark_dead();
         lane.state = LaneState::Stopped;
         session.settle_slot(lane.slot, true);
-        lane.state = match lane.teardown(host, clock, session, bar0) {
+        lane.state = match lane.teardown(host, clock, session, bar0, why) {
             Ok(()) => {
                 lane.service.mark_stopped();
                 LaneState::Stopped
@@ -1520,7 +1564,7 @@ impl LiveNvkV3<'static> {
         let Self { lanes, washer, host, clock, .. } = self;
         for lane in lanes.iter_mut().chain(washer.as_mut()).chain(desktop).filter(|lane| lane.state == LaneState::Live) {
             let slot = lane.slot.index();
-            match lane.teardown(host, clock, session, bar0) {
+            match lane.teardown(host, clock, session, bar0, Teardown::Running) {
                 Ok(()) => log!("{} phase=release_teardown slot={} returned=1", LABEL, slot),
                 Err(error) => log!("{} phase=release_teardown slot={} error={:?} claim=retained", LABEL, slot, error),
             }
