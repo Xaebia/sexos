@@ -1,0 +1,40 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// TTU probe shader (SexOS R2).  NVK's probe pass (nvk_nir_lower_ttu_probe.c)
+// turns the shared array nvk_ttu[] into raw RT-core (TTU) ops: stores are
+// input slots, loads are output slots, one transaction per invocation.
+// Build twice: plain (no root, slot 0x20 never written) and -DTTU_ROOT.
+layout(local_size_x = 32) in;
+
+struct Lane {
+    uvec4 slot_in[5];   // 0x00, 0x04, 0x05, 0x08, 0x20
+    uvec4 slot_out[6];  // 0x30, 0x31, 0x32, 0x38, 0x3c, 0x3d
+};
+
+layout(std430, set = 0, binding = 0) buffer Lanes { Lane lanes[]; };
+
+shared uvec4 nvk_ttu[64];
+
+void main()
+{
+    uint l = gl_GlobalInvocationID.x;
+    nvk_ttu[0x00] = lanes[l].slot_in[0];
+    nvk_ttu[0x04] = lanes[l].slot_in[1];
+    nvk_ttu[0x05] = lanes[l].slot_in[2];
+    nvk_ttu[0x08] = lanes[l].slot_in[3];
+#ifdef TTU_ROOT
+    nvk_ttu[0x20] = lanes[l].slot_in[4];
+#endif
+    uvec4 o30 = nvk_ttu[0x30];
+    uvec4 o31 = nvk_ttu[0x31];
+    uvec4 o32 = nvk_ttu[0x32];
+    uvec4 o38 = nvk_ttu[0x38];
+    uvec4 o3c = nvk_ttu[0x3c];
+    uvec4 o3d = nvk_ttu[0x3d];
+    lanes[l].slot_out[0] = o30;
+    lanes[l].slot_out[1] = o31;
+    lanes[l].slot_out[2] = o32;
+    lanes[l].slot_out[3] = o38;
+    lanes[l].slot_out[4] = o3c;
+    lanes[l].slot_out[5] = o3d;
+}
