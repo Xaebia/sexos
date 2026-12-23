@@ -30,4 +30,4 @@ The language gaps left after 64-bit integers and buffer addresses (#1676).
   across dispatches, 4,000-seed differential fuzz, nvdisasm on every kernel.
 - Not yet: 1D, 3D, cube, array and mipmapped images (they need block-linear memory),
   implicit derivatives, bias, and image atomics.
-- x17: bobbinsuite expects 43/43.
+- x17: bobbinsuite 43/43, three runs in a row, on image v620 (first run 42/43, before the wait fix).
