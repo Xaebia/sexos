@@ -1,0 +1,153 @@
+# git-delta 0.23.0 from crates.io, vendored in vendor/git-delta-0.23.0 (only `src`, licences, build script and
+# data); every SexOS change there is marked `SexOS:`. Dependencies are upstream's list.
+bin = [
+    { name = "delta", path = "../../vendor/git-delta-0.23.0/src/main.rs" },
+]
+
+[package]
+name = "delta-app"
+version = "0.23.0"
+edition = "2018"
+license = "MIT"
+description = "git-delta 0.23.0 (vendor/git-delta-0.23.0) as a SexOS program"
+build = "build.rs"
+
+[features]
+# SexOS: no `gitu` subcommand (an interactive git client) by default.
+default = []
+# SexOS: gitu (a git client with libgit2, C) is not built; the feature stays so cfgs check.
+gitu = []
+
+[dependencies.ansi_colours]
+version = "1.2.1"
+
+[dependencies.ansi_term]
+version = "0.12.1"
+
+[dependencies.anstyle-parse]
+version = "0.2.3"
+
+[dependencies.anyhow]
+version = "1.0.70"
+
+[dependencies.bat]
+version = "0.26.0"
+features = [
+    "paging",
+    # SexOS: fancy-regex (Rust) instead of Oniguruma (C).
+    "regex-fancy",
+]
+default-features = false
+
+[dependencies.bitflags]
+version = "2.2.1"
+
+[dependencies.box_drawing]
+version = "0.1.2"
+
+[dependencies.bytelines]
+version = "2.5.0"
+default-features = false
+
+[dependencies.chrono]
+version = "0.4.26"
+
+[dependencies.chrono-humanize]
+version = "0.2.2"
+
+[dependencies.clap]
+version = "4.3.14"
+features = [
+    "derive",
+    "help",
+    "usage",
+    "error-context",
+]
+
+[dependencies.clap_complete]
+version = "4.4.4"
+
+[dependencies.console]
+version = "0.15.0"
+
+[dependencies.ctrlc]
+version = "3.2.5"
+
+[dependencies.dirs]
+version = "6.0.0"
+
+# SexOS: git config and repository lookup on gitoxide's parser, not libgit2 (C).
+[dependencies.git2]
+package = "delta-git2"
+path = "git2-gix"
+
+[dependencies.grep-cli]
+version = "0.1.8"
+
+[dependencies.itertools]
+version = "0.10.5"
+
+[dependencies.lazy_static]
+version = "1.4"
+
+[dependencies.log]
+version = "0.4"
+optional = true
+
+[dependencies.palette]
+version = "0.7.2"
+
+[dependencies.pathdiff]
+version = "0.2.1"
+
+[dependencies.regex]
+version = "1.7.1"
+
+[dependencies.serde]
+version = "1.0.163"
+features = [
+    "derive",
+]
+
+[dependencies.serde_json]
+version = "1.0.96"
+
+[dependencies.shell-words]
+version = "1.0.0"
+
+[dependencies.simple-logging]
+version = "2.0.2"
+optional = true
+
+[dependencies.smol_str]
+version = "0.1.24"
+
+# SexOS: syntect's pure-Rust regex engine (fancy-regex) instead of Oniguruma (C).
+[dependencies.syntect]
+version = "5.0.0"
+default-features = false
+features = ["default-syntaxes", "default-themes", "parsing", "html", "plist-load", "yaml-load", "dump-load", "dump-create", "regex-fancy"]
+
+[dependencies.sysinfo]
+version = "0.29.0"
+features = []
+default-features = false
+
+[dependencies.terminal-colorsaurus]
+version = "0.4.8"
+
+[dependencies.unicode-segmentation]
+version = "1.10.1"
+
+[dependencies.unicode-width]
+version = ">=0.1.14, <0.2.0"
+
+[dependencies.xdg]
+version = "2.4.1"
+
+# SexOS: `delta file_A file_B` makes the diff itself (no `diff` program on SexOS yet).
+[target."cfg(target_os = \"hermit\")".dependencies.similar]
+version = "2"
+
+[target."cfg(target_os = \"hermit\")".dependencies.sex-std]
+path = "../../crates/sex-std"

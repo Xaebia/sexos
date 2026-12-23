@@ -72,7 +72,8 @@ features = [
 ]
 
 [dependencies.palette]
-version = "=0.7.5"
+# SexOS: upstream pins =0.7.5; ratatui-core (bottom) needs ^0.7.6 and a lock holds one 0.7.x.
+version = "=0.7.6"
 features = [
     "std",
 ]

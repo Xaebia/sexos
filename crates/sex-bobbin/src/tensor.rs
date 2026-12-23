@@ -1029,6 +1029,7 @@ pub fn emit_hmma_tile_kernel(plan: &TileSchedule) -> Kernel {
         shared_bytes: plan.smem_bytes,
         barriers: 1,
         local_bytes: 0,
+        sets: vec![(0, 0, 0), (0, 1, 1), (0, 2, 2)],
     }
 }
 

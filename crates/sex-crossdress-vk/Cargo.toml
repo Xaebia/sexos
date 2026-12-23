@@ -1,0 +1,16 @@
+[package]
+name = "sex-crossdress-vk"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Crossdress Vulkan bridge: carries a Windows program's Vulkan calls from its cell to the host's driver (Mesa NVK), with tables generated from vk.xml"
+
+[dependencies]
+sex-crossdress = { path = "../sex-crossdress" }
+
+[dev-dependencies]
+drag-vmm = { path = "../drag-vmm" }
+sex-pdx = { path = "../sex-pdx" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"

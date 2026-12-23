@@ -1443,6 +1443,37 @@ fn build_reviewed_workspace_patches() -> (TomlValue, TomlValue) {
         ("uucore", "vendor/uucore-0.13.0"),
         // Rust command-line ports (lane L20): no TLS.
         ("tempfile", "vendor/tempfile-3.27.0"),
+        ("yazi-scheduler", "vendor/yazi-scheduler-26.5.6"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("symlink", "vendor/symlink-0.1.0"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("yazi-runner", "vendor/yazi-runner-26.5.6"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("yazi-plugin", "vendor/yazi-plugin"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("yazi-binding", "vendor/yazi-binding-26.5.6"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("yazi-widgets", "vendor/yazi-widgets-26.5.6"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("yazi-config", "vendor/yazi-config-26.5.6"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("yazi-fs", "vendor/yazi-fs-26.5.6"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("yazi-tty", "vendor/yazi-tty-26.5.9"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("yazi-shared", "vendor/yazi-shared-26.5.6"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("typed-path", "vendor/typed-path-0.12.4"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("lua-src", "vendor/lua-src-550.0.0"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("yazi-vfs", "vendor/yazi-vfs-26.5.6"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("yazi-sftp", "vendor/yazi-sftp-26.5.6"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("sysinfo", "vendor/sysinfo-0.39.6"),
+        // Rust command-line ports (lane L20): no TLS.
+        ("crossterm", "vendor/crossterm-0.29.0"),
         // Rust command-line ports (lane L20): no TLS.
         ("memmap2", "vendor/memmap2-0.9.12"),
         // Rust command-line ports (lane L20): no TLS.
@@ -1463,6 +1494,13 @@ fn build_reviewed_workspace_patches() -> (TomlValue, TomlValue) {
         ("dirs-sys", "vendor/dirs-sys-0.5.0"),
     ] {
         crates_io.insert(k.to_string(), path_dep(p));
+    }
+    // delta (lane L20): console 0.15 beside 0.16, the same stand-in terminal on Hermit. No TLS.
+    {
+        let mut t = Table::new();
+        t.insert("path".to_string(), TomlValue::String("vendor/console-0.15.11".to_string()));
+        t.insert("package".to_string(), TomlValue::String("console".to_string()));
+        crates_io.insert("console015".to_string(), TomlValue::Table(t));
     }
     crates_io.insert(
         "krilla".to_string(),

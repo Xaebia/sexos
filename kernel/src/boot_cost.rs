@@ -6,15 +6,22 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy)]
-pub enum Bucket { Spawn = 0, Zero = 1, Serial = 2, PciWalk = 3 }
-const NAMES: [&str; 4] = ["spawn", "zero", "serial", "pci_walk"];
-static CYCLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-static UNITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub enum Bucket { Spawn = 0, Zero = 1, Serial = 2, PciWalk = 3, Log = 4, Services = 5, Memory = 6, Grants = 7, Iommu = 8, Devices = 9, Capture = 10, Records = 11 }
+/// `log` is every logged line (formatting, the log ring, the screen) and lies inside the
+/// others. The rest are consecutive stretches of `init` (`lap`); what they leave
+/// of the window is the hand-over after the DMA domains.
+const NAMES: [&str; 12] =
+    ["spawn", "zero", "serial", "pci_walk", "log", "services", "memory", "grants", "iommu", "devices", "capture", "records"];
+static CYCLES: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static UNITS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 static START: AtomicU64 = AtomicU64::new(0);
+static LAP: AtomicU64 = AtomicU64::new(0);
+/// Ends a stretch of `init`: the cycles since the stretch before it ended go to `bucket`.
+pub fn lap(bucket: Bucket) { add(bucket, LAP.swap(now(), Ordering::Relaxed), 1); }
 static OPEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 #[inline] pub fn now() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
-pub fn begin() { START.store(now(), Ordering::Relaxed); OPEN.store(true, Ordering::Release); }
+pub fn begin() { START.store(now(), Ordering::Relaxed); LAP.store(now(), Ordering::Relaxed); OPEN.store(true, Ordering::Release); }
 /// Adds the cycles since `since` and `units` (pages, bytes, calls) to a bucket while
 /// the window is open; costs nothing after the hand-over.
 #[inline] pub fn add(bucket: Bucket, since: u64, units: u64) {
@@ -25,11 +32,17 @@ pub fn begin() { START.store(now(), Ordering::Relaxed); OPEN.store(true, Orderin
 pub fn report() {
     if !OPEN.swap(false, Ordering::AcqRel) { return; }
     let window = now().saturating_sub(START.load(Ordering::Relaxed));
-    let mut line = crate::console::Text::<320>::new();
     use core::fmt::Write;
-    let _ = write!(line, "[boot.kernel.cost] window_cycles={} shootdowns={}", window, crate::smp::tlb::sent());
-    for (i, name) in NAMES.iter().enumerate() {
-        let _ = write!(line, " {}_cycles={} {}_units={}", name, CYCLES[i].load(Ordering::Relaxed), name, UNITS[i].load(Ordering::Relaxed));
+    // Four parts a line: the log keeps only a line's first 256 bytes.
+    for (n, names) in NAMES.chunks(4).enumerate() {
+        let mut line = crate::console::Text::<320>::new();
+        let _ = match n {
+            0 => write!(line, "[boot.kernel.cost] window_cycles={} shootdowns={}", window, crate::smp::tlb::sent()),
+            _ => write!(line, "[boot.kernel.cost.more]"),
+        };
+        for (i, name) in names.iter().enumerate().map(|(i, name)| (n * 4 + i, name)) {
+            let _ = write!(line, " {}_cycles={} {}_units={}", name, CYCLES[i].load(Ordering::Relaxed), name, UNITS[i].load(Ordering::Relaxed));
+        }
+        crate::serial_println!("{}", core::str::from_utf8(line.as_bytes()).unwrap_or("[boot.kernel.cost] utf8"));
     }
-    crate::serial_println!("{}", core::str::from_utf8(line.as_bytes()).unwrap_or("[boot.kernel.cost] utf8"));
 }
