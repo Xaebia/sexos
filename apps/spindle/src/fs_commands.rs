@@ -117,7 +117,7 @@ impl Client {
         if n == 0 { sb.push(b"Name the file to write."); return false; }
         region[..n].copy_from_slice(&full[..n]);
         // STAT answers into the data area's first 64 bytes, so the text waits past them.
-        let max = max.min(w::DATA_MAX - 64);
+        let max = max.min(w::SPINDLE_DATA_MAX - 64);
         let length = fill(&mut region[w::PATH_BYTES + 64..w::PATH_BYTES + 64 + max]).min(max);
         self.data_len = length;
         self.start(Cmd::Write, w::STAT, n, 0, 0);
@@ -152,7 +152,7 @@ impl Client {
     /// A desk request (`console_relay::DESK_NEXT`, `DESK_OUT`): `bytes` go in the data
     /// area. The answer lands in [`DESK_REPLY`].
     pub fn start_desk(&mut self, op: u64, bytes: &[u8]) -> bool {
-        if self.busy() || bytes.len() > w::DATA_MAX { return false; }
+        if self.busy() || bytes.len() > w::SPINDLE_DATA_MAX { return false; }
         let Some(region) = region() else { return false };
         region[w::PATH_BYTES..w::PATH_BYTES + bytes.len()].copy_from_slice(bytes);
         unsafe { DESK_REPLY = None; }
@@ -169,7 +169,7 @@ impl Client {
     /// The data area's first bytes (the line `DESK_NEXT` gave), into `out`.
     pub fn desk_bytes(out: &mut [u8]) -> bool {
         let Some(region) = region() else { return false };
-        let n = out.len().min(w::DATA_MAX);
+        let n = out.len().min(w::SPINDLE_DATA_MAX);
         out[..n].copy_from_slice(&region[w::PATH_BYTES..w::PATH_BYTES + n]);
         true
     }
@@ -189,7 +189,7 @@ impl Client {
     /// Writes one streamed chunk directly into `sexfiles`'s shared region at `offset`.
     /// Outcome lands in [`PUSHFILE_STATUS`].
     pub fn start_push_write(&mut self, path: &[u8], offset: u64, bytes: &[u8]) -> bool {
-        if self.busy() || bytes.len() > w::DATA_MAX { return false; }
+        if self.busy() || bytes.len() > w::SPINDLE_DATA_MAX { return false; }
         let Some(region) = region() else { return false };
         let mut full = [0u8; w::PATH_BYTES];
         let Some(n) = self.join(path, &mut full) else { return false };
@@ -225,7 +225,7 @@ impl Client {
     /// Reads one chunk of `path` at `offset` (up to `len` bytes) into `sexfiles`'s shared region.
     /// Outcome lands in [`PULLFILE_READ`].
     pub fn start_pull_read(&mut self, path: &[u8], offset: u64, len: u64) -> bool {
-        if self.busy() || len as usize > w::DATA_MAX { return false; }
+        if self.busy() || len as usize > w::SPINDLE_DATA_MAX { return false; }
         let Some(region) = region() else { return false };
         let mut full = [0u8; w::PATH_BYTES];
         let Some(n) = self.join(path, &mut full) else { return false };
@@ -254,7 +254,7 @@ impl Client {
     /// Borrows the `len` bytes placed in the shared region by the last completed `PullRead`.
     pub fn with_pull_bytes<F: FnOnce(&[u8])>(len: usize, f: F) -> bool {
         let Some(region) = region() else { return false };
-        let n = len.min(w::DATA_MAX);
+        let n = len.min(w::SPINDLE_DATA_MAX);
         f(&region[w::PATH_BYTES..w::PATH_BYTES + n]);
         true
     }
@@ -528,7 +528,7 @@ impl Client {
             b"unmount" => { say!(sb, "Writing out {}...", shown(&region[..n])); self.start(Cmd::Unmount, w::UNMOUNT, n, 0, 0) }
             _ => {
                 // Text after the path, with a line ending. Create it if needed.
-                let length = rest.len().min(w::DATA_MAX - 1);
+                let length = rest.len().min(w::SPINDLE_DATA_MAX - 1);
                 let data = &mut region[w::PATH_BYTES..];
                 data[..length].copy_from_slice(&rest[..length]);
                 data[length] = b'\n';
@@ -771,12 +771,12 @@ impl Client {
                 sex_pdx::serial_record!("[spindle.pull.handle_lost] offset={}", self.offset);
                 unsafe { PULL_HANDLE = None; }
             }
-            unsafe { PULLFILE_READ = Some((status, (value as usize).min(w::DATA_MAX))); }
+            unsafe { PULLFILE_READ = Some((status, (value as usize).min(w::SPINDLE_DATA_MAX))); }
             return true;
         }
         if cmd == Cmd::Package {
             self.cmd = None;
-            let bytes = &region[data_at..data_at + (value as usize).min(w::DATA_MAX)];
+            let bytes = &region[data_at..data_at + (value as usize).min(w::SPINDLE_DATA_MAX)];
             let machine = unsafe { &mut *core::ptr::addr_of_mut!(PACKAGE_MACHINE) };
             machine.1 = 0;
             for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
@@ -800,7 +800,7 @@ impl Client {
         if cmd == Cmd::Update {
             // Files' report, whatever it decided.
             self.cmd = None;
-            let bytes = &region[data_at..data_at + (value as usize).min(w::DATA_MAX)];
+            let bytes = &region[data_at..data_at + (value as usize).min(w::SPINDLE_DATA_MAX)];
             for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
                 sex_pdx::serial_record!("[spindle.update.line] {}", shown(line));
                 for part in line.chunks(96) { sb.push(part); }
@@ -911,7 +911,7 @@ impl Client {
             Cmd::Mkdir | Cmd::Rm | Cmd::Mv | Cmd::Create => { say!(sb, "ok"); }
             Cmd::Install => {
                 // Files' report: lines of text, wrapped to the scrollback's width.
-                let bytes = &region[data_at..data_at + (value as usize).min(w::DATA_MAX)];
+                let bytes = &region[data_at..data_at + (value as usize).min(w::SPINDLE_DATA_MAX)];
                 for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
                     sex_pdx::serial_record!("[spindle.install.line] {}", shown(line));
                     for part in line.chunks(96) { sb.push(part); }
