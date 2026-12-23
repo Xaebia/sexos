@@ -1661,7 +1661,7 @@ index 029ecbd0663fb875738194ccbdcefb6e10f4b7d7..4d1df389db45e3964efe534307840bd8
    'vulkan_nouveau',
    link_whole : [libnvk],
 diff --git a/src/nouveau/vulkan/nvk_acceleration_structure.c b/src/nouveau/vulkan/nvk_acceleration_structure.c
-index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..0667321099a06f84148d86af2be03d65f0210fd6 100644
+index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..e745bfa4bb0f4673ae513b6aa969916766203568 100644
 --- a/src/nouveau/vulkan/nvk_acceleration_structure.c
 +++ b/src/nouveau/vulkan/nvk_acceleration_structure.c
 @@ -1,9 +1,467 @@
@@ -2048,7 +2048,7 @@ index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..0667321099a06f84148d86af2be03d65
 +{
 +   VkCommandBuffer commandBuffer = nvk_cmd_buffer_to_handle(cmd);
 +   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
-+   struct nvk_physical_device *pdev = nvk_device_physical(dev);
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
 +
 +   VkPipeline pipeline;
 +   VkPipelineLayout layout;
@@ -4667,10 +4667,10 @@ index 3169dea15f8433543da1219519580db7ef04a816..3c01b7e7ff945c9be8744e276db6d644
 +}
 diff --git a/src/nouveau/vulkan/nvk_rt_pipeline.c b/src/nouveau/vulkan/nvk_rt_pipeline.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..f8160899e0f01612128dbed7f2be73e1b4750174
+index 0000000000000000000000000000000000000000..cedeeced977632ad66006925fc3c07f2a880928d
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_rt_pipeline.c
-@@ -0,0 +1,1663 @@
+@@ -0,0 +1,1664 @@
 +/*
 + * Copyright © 2024 Valve Corporation
 + *
@@ -4854,7 +4854,8 @@ index 0000000000000000000000000000000000000000..f8160899e0f01612128dbed7f2be73e1
 +                    nir_shader **nir_out)
 +{
 +   struct nvk_device *dev = pipeline->device;
-+   struct nvk_physical_device *pdev = nvk_device_physical(dev);
++   struct nvk_physical_device *pdev =
++      (struct nvk_physical_device *)nvk_device_physical(dev);
 +   const mesa_shader_stage stage = vk_to_mesa_shader_stage(stage_info->stage);
 +
 +   struct vk_pipeline_robustness_state rs;
@@ -5882,7 +5883,7 @@ index 0000000000000000000000000000000000000000..f8160899e0f01612128dbed7f2be73e1
 +                                    const VkAllocationCallbacks *alloc)
 +{
 +   struct nvk_device *dev = pipeline->device;
-+   struct nvk_physical_device *pdev = nvk_device_physical(dev);
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
 +
 +   const struct vk_pipeline_robustness_state rs = {
 +      .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
