@@ -960,6 +960,14 @@ impl V3FixtureChannel<'_> {
         Ok(())
     }
 
+    /// Ring the doorbell once more for what is already published.
+    ///
+    /// # Safety
+    /// As [`Self::publish`].
+    pub unsafe fn ring_again(&mut self, mmio: &mut impl Mmio) -> Result<(), Error> {
+        unsafe { self.userd.publish_and_notify(mmio, self.published) }
+    }
+
     /// Publish every staged entry and ring the doorbell.
     ///
     /// # Safety
