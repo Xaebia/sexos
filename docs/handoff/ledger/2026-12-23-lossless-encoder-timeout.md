@@ -8,3 +8,8 @@ caches when the repository's 10 GB fills), so setup took 21 min (8 warm),
 "Independent decoder" 45 min (15 s warm) and the recording candidate 40 min
 (21 warm). A warm run takes 55 min. The limit is now 210 minutes, under the
 queue's 360 minute check timeout.
+
+Same day: this PR's own image build (run 51401689885) found no cache at all:
+target-image, ffmpeg-false and libcxx all missed, and the build step hit its
+105 minute stop. The image job is now 210 minutes, with the build step stopping
+at 195, so a fully cold build finishes and saves the master cache again.
