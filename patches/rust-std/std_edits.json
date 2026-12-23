@@ -353,5 +353,46 @@
       "        pub use unsupported::{Pipe, pipe};",
       "    }"
     ]
+  },
+  {
+    "file": "std/src/sys/env/hermit.rs",
+    "before": [
+      "    let guard = ENV.lock().unwrap();",
+      "    let env = guard.as_ref().unwrap();"
+    ],
+    "after": [
+      "    // SexOS: a std copy whose start never ran (the NVK driver archive's private std,",
+      "    // ports/mesa/bundle_nvk.sh) has no environment: empty, not a panic.",
+      "    let guard = ENV.lock().unwrap();",
+      "    let Some(env) = guard.as_ref() else { return Env::new(Vec::new()) };"
+    ]
+  },
+  {
+    "file": "std/src/sys/env/hermit.rs",
+    "before": [
+      "    ENV.lock().unwrap().as_ref().unwrap().get(k).cloned()"
+    ],
+    "after": [
+      "    // SexOS: no environment yet (see env()) reads as unset.",
+      "    ENV.lock().unwrap().as_ref().and_then(|env| env.get(k).cloned())"
+    ]
+  },
+  {
+    "file": "std/src/sys/env/hermit.rs",
+    "before": [
+      "    ENV.lock().unwrap().as_mut().unwrap().insert(k, v);"
+    ],
+    "after": [
+      "    ENV.lock().unwrap().get_or_insert_with(HashMap::new).insert(k, v);"
+    ]
+  },
+  {
+    "file": "std/src/sys/env/hermit.rs",
+    "before": [
+      "    ENV.lock().unwrap().as_mut().unwrap().remove(k);"
+    ],
+    "after": [
+      "    ENV.lock().unwrap().get_or_insert_with(HashMap::new).remove(k);"
+    ]
   }
 ]

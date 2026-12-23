@@ -4,10 +4,10 @@
 name: Mesa NVK
 on:
   push:
-    branches: [ 'claude/project-thread-dpzlwv', 'claude/rtx-mesa-complete' ]
-    paths: [ 'ports/mesa/**', 'ports/mesa-nvk/**', 'crates/sex-libc/**', 'crates/sex-std/**', 'crates/sex-app/**', 'crates/sex-pdx/**', 'crates/sex-crossdress/**', 'crates/sex-crossdress-vk/**', 'apps/crossdress-vk/**', '.github/workflows/mesa-nvk.yml' ]
+    branches: [ 'claude/project-thread-dpzlwv', 'claude/rtx-mesa-complete', 'claude/project-thread-2bzvg2' ]
+    paths: [ 'ports/mesa/**', 'ports/mesa-nvk/**', 'crates/sex-libc/**', 'crates/sex-std/**', 'crates/sex-app/**', 'crates/sex-pdx/**', 'crates/sex-crossdress/**', 'crates/sex-crossdress-vk/**', 'apps/crossdress-vk/**', 'patches/rust-std/**', 'scripts/sex_std_source.py', '.github/workflows/mesa-nvk.yml' ]
   pull_request:
-    paths: [ 'ports/mesa/**', 'ports/mesa-nvk/**', 'crates/sex-libc/**', 'crates/sex-std/**', 'crates/sex-app/**', 'crates/sex-pdx/**', 'crates/sex-crossdress/**', 'crates/sex-crossdress-vk/**', 'apps/crossdress-vk/**', '.github/workflows/mesa-nvk.yml' ]
+    paths: [ 'ports/mesa/**', 'ports/mesa-nvk/**', 'crates/sex-libc/**', 'crates/sex-std/**', 'crates/sex-app/**', 'crates/sex-pdx/**', 'crates/sex-crossdress/**', 'crates/sex-crossdress-vk/**', 'apps/crossdress-vk/**', 'patches/rust-std/**', 'scripts/sex_std_source.py', '.github/workflows/mesa-nvk.yml' ]
   workflow_dispatch:
 permissions:
   contents: read

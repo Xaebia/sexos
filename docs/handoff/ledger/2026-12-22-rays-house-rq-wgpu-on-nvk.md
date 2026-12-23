@@ -15,3 +15,18 @@
   added to their Vulkan cfgs. Each has a `SEXOS_CHANGES.md`.
 - Proven: same program passes on a Linux host on lavapipe (136/136, 152/152).
   Not yet run on the x17 when this was written.
+
+## 2026-12-23 The driver archive's own Rust std had no environment
+
+- x17 v635: rays-house-rq panicked before its first line at
+  `std-src/library/std/src/sys/env/hermit.rs:60` (getenv unwrap on None).
+  That path is the NVK archive's private std (`ports/mesa/bundle_nvk.sh`
+  keeps it as private copies): its runtime start never runs, so its
+  environment map was never made, and the first Rust `env::var` inside the
+  driver panicked. C programs linked from Mesa's libraries directly use the
+  crt's std, which did start, so the nvk_* checks never hit this.
+- Fix: four std edits (`patches/rust-std/std_edits.json`,
+  `std/src/sys/env/hermit.rs`): no environment yet reads as unset/empty;
+  set/unset create it. Mesa NVK now also builds on changes to
+  `patches/rust-std/**` and `scripts/sex_std_source.py`, because they change
+  the archive's std.
