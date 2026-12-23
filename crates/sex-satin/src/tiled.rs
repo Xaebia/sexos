@@ -14,7 +14,8 @@ use sex_bobbin::sm86::TexDim;
 use crate::image::{fields, put, Error, Field, Format, MAX_SIDE};
 
 /// `NV_MMU_PTE_KIND_GENERIC_MEMORY`: right for tiled images, linear ones and buffers.
-pub const PTE_KIND: u64 = 0x06;
+/// `nvk_ring::OP_BIND` takes it in the record's `flags`.
+pub const PTE_KIND: u32 = 0x06;
 
 const GOB_WIDTH: u32 = 64;
 const GOB_ROWS: u32 = 8;

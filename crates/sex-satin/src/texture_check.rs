@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use sex_bobbin::sm86::TexDim;
 
 use crate::device::{Bound, Device, Error, Image, Queue, SamplerSlot};
-use crate::image::{Address, Format, Pack, Sampler};
+use crate::image::{Address, Format, Num, Pack, Sampler};
 use crate::texels;
 use crate::tiled::{Shape, View};
 
@@ -600,14 +600,22 @@ fn formats<Q: Queue>(dev: &mut Device<Q>, wrong: &mut Wrong) -> Result<(), Error
         dev.submit(c)?;
         let mut got = vec![0u32; count * 4];
         dev.read(&out, 0, &mut got)?;
-        // Blends between a block's ends are only as exact as the hardware makes them:
-        // two steps of eight bits. BC6H, BC7 and the packed floats are exact.
-        let slack = match (f.pack, f.srgb) {
-            (Pack::Rg11b10 | Pack::Rgb9e5 | Pack::Bc6 { .. }, _) => 0.0,
-            (Pack::Rgb10a2 | Pack::Bc7, false) => 1e-6,
-            (_, false) => 2.0 / 255.0,
-            (_, true) => 6.0 / 255.0,
+        // The RTX blends a block's ends with short weights, not exact thirds, fifths and
+        // sevenths. Measured on the x17: BC1-3 green takes about 80/256 for a third (up to
+        // 5.8 steps of eight bits off), BC4 and BC5 take 64ths (12, 24, 40 and 52 for
+        // fifths, up to 3.4 steps, twice that over the signed range). BC6H, BC7 and the
+        // packed formats are exact.
+        let steps = match (f.pack, f.num, f.srgb) {
+            (Pack::Rg11b10 | Pack::Rgb9e5 | Pack::Bc6 { .. }, ..) => 0.0,
+            (Pack::Rgb10a2 | Pack::Bc7, _, false) => 0.0003,
+            (Pack::Bc7, _, true) => 6.0,
+            (Pack::Bc4 | Pack::Bc5, Num::Snorm, _) => 7.0,
+            (Pack::Bc4 | Pack::Bc5, ..) => 3.5,
+            (_, _, false) => 6.0,
+            // The curve is up to 2.3 times as steep.
+            (_, _, true) => 14.0,
         };
+        let slack = steps / 255.0;
         for (k, (&got, &want)) in got.iter().zip(&want).enumerate() {
             let want = if f.srgb && k % 4 != 3 { linear(want) } else { want };
             let off = (f32::from_bits(got) - want).abs();

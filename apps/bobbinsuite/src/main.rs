@@ -465,7 +465,7 @@ impl Gpu {
             return Err(("offer", "kernel"));
         }
         let object = call(v3::Call::MemPin { epoch: self.epoch, address: at, pages }).map_err(|why| ("mem_pin", why))?;
-        let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [va, object, 0, bytes, PTE_KIND, 0, 0] };
+        let bind = ring::Record { op: ring::OP_BIND, flags: PTE_KIND, w: [va, object, 0, bytes, 0, 0, 0] };
         self.run(1, &[bind, seal(point)], point).map_err(|why| ("bind", why))?;
         Ok(object)
     }
@@ -893,7 +893,7 @@ pub extern "C" fn _start() -> ! {
         let t0 = sex_pdx::get_ticks();
         let at = gpu.area.map(|base| base + LOCAL_AREA_BYTES - SHARED_BYTES);
         let bound = at.and_then(|at| {
-            let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [at, gpu.area_object, LOCAL_AREA_BYTES - SHARED_BYTES, SHARED_BYTES, PTE_KIND, 0, 0] };
+            let bind = ring::Record { op: ring::OP_BIND, flags: PTE_KIND, w: [at, gpu.area_object, LOCAL_AREA_BYTES - SHARED_BYTES, SHARED_BYTES, 0, 0, 0] };
             gpu.run(1, &[bind, seal(3)], 3).map(|_| at)
         });
         match bound {

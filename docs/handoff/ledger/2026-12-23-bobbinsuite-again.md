@@ -1,0 +1,18 @@
+# 2026-12-23: bobbinsuite goes on after a fault
+
+- On the x17 (v625) a refused triangle ended the GPU session, and the suite died before
+  its last five cases. Now a fault costs only its own case: the suite closes the session,
+  opens a new one, pins and binds the same two loans again and goes on.
+- The heap also takes 12 MiB of the program's own window. The ray tracing picture (4 MiB
+  of pixels) did not fit in the 2 MiB arena.
+- Kernels may be 16 KiB (`lang_math` is 13.5 KiB; the old room was 12).
+- Nothing outside `apps/bobbinsuite` changes.
+- x17 (v627): works. After each fault the suite opened a new session and went on, to
+  49 of 52. The kernel keeps 16 loan slots a program and the service did not give the
+  ring and status pages back at that time, so a run got four sessions.
+- The page kind now goes where the service reads it, in `OP_BIND`'s `flags`. It was in
+  `w[4]`, which the service ignores, so every tiled image and color target so far was in
+  pages of kind 0 (pitch) instead of 6 (generic). Sampling does not mind; drawing and
+  image atomics may.
+- BC colors: the check now allows what the RTX does. It blends block ends with short
+  weights (measured: 80/256 for a third of green, 64ths for BC4 and BC5).

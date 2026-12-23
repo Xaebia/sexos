@@ -201,8 +201,8 @@ impl Gpu {
         self.pieces
     }
 
-    fn bind(&mut self, va: u64, object: u64, bytes: u64, kind: u64) -> Result<(), &'static str> {
-        let r = ring::Record { op: ring::OP_BIND, flags: 0, w: [va, object, 0, bytes, kind, 0, 0] };
+    fn bind(&mut self, va: u64, object: u64, bytes: u64, kind: u32) -> Result<(), &'static str> {
+        let r = ring::Record { op: ring::OP_BIND, flags: kind, w: [va, object, 0, bytes, 0, 0, 0] };
         self.bind.run(&[r], &mut || true)
     }
 
