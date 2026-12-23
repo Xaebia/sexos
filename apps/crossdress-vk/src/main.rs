@@ -304,7 +304,7 @@ impl Platform for Nvk {
     }
 }
 
-struct Program { machine: u64, bridge: Bridge, nvk: Nvk, line: Vec<u8>, given: u64, given_to: u64, cost: Cost, lend_error: Option<u64>, t0: u64, sound: Option<sex_std::sex_app::sound::Sound>, sound_rate: u32, sound_dropped: u64 }
+struct Program { machine: u64, bridge: Bridge, nvk: Nvk, line: Vec<u8>, given: u64, given_to: u64, cost: Cost, swap: (u64, u64, u64), lend_error: Option<u64>, t0: u64, sound: Option<sex_std::sex_app::sound::Sound>, sound_rate: u32, sound_dropped: u64 }
 
 impl Program {
     fn finish_line(&mut self) {
@@ -339,7 +339,7 @@ impl Program {
 /// Vulkan calls made, the time inside them, the three commands that took most (count,
 /// total and longest call in microseconds), and the memory lent to the cell.
 #[derive(Default)]
-struct Cost { window: Option<std::time::Instant>, calls: u64, us: u64, by: Vec<(u32, u64, u64)>, lends: u64, lend_pages: u64, lend_us: u64 }
+struct Cost { window: Option<std::time::Instant>, calls: u64, us: u64, by: Vec<(u32, u64, u64)>, lends: u64, lend_pages: u64, lend_us: u64, frame: Option<std::time::Instant>, frame_calls: u64, frame_us: u64, frame_worst: (u64, u64), spikes: u64 }
 
 impl Cost {
     fn add(&mut self, index: u64, us: u64) {
@@ -347,13 +347,30 @@ impl Cost {
         self.calls += 1;
         self.us += us;
         if let Some(c) = self.by.get_mut(index as usize) { c.0 += 1; c.1 += us; c.2 = c.2.max(us); }
+        // A frame much longer than a 60 Hz refresh says where its time went: inside
+        // Vulkan calls (and the longest of them) or outside (the program, the cell).
+        self.frame_calls += 1;
+        self.frame_us += us;
+        if us > self.frame_worst.1 { self.frame_worst = (index, us); }
+        if command_name(index) == "vkQueuePresentKHR\0" {
+            let now = std::time::Instant::now();
+            let whole = self.frame.map_or(0, |f| now.duration_since(f).as_micros() as u64);
+            if whole > 20_000 && self.spikes < 4 {
+                self.spikes += 1;
+                log(&format!("[crossdress.vk.spike] frame_us={whole} vk_us={} calls={} worst={}:{}", self.frame_us, self.frame_calls, command_name(self.frame_worst.0).trim_end_matches('\0'), self.frame_worst.1));
+            }
+            self.frame = Some(now);
+            self.frame_calls = 0;
+            self.frame_us = 0;
+            self.frame_worst = (0, 0);
+        }
         let window = *self.window.get_or_insert_with(std::time::Instant::now);
         if window.elapsed().as_millis() < 1000 { return; }
         let mut top: Vec<usize> = (0..self.by.len()).filter(|&i| self.by[i].0 != 0).collect();
         top.sort_by_key(|&i| core::cmp::Reverse(self.by[i].1));
         let top: Vec<String> = top.iter().take(3).map(|&i| format!("{}:{}/{}/{}", command_name(i as u64).trim_end_matches('\0'), self.by[i].0, self.by[i].1, self.by[i].2)).collect();
         log(&format!("[crossdress.vk.cost] calls={} vk_us={} top={} lends={} lend_pages={} lend_us={}", self.calls, self.us, top.join(","), self.lends, self.lend_pages, self.lend_us));
-        *self = Cost { window: Some(std::time::Instant::now()), by: core::mem::take(&mut self.by), ..Cost::default() };
+        *self = Cost { window: Some(std::time::Instant::now()), by: core::mem::take(&mut self.by), frame: self.frame, frame_calls: self.frame_calls, frame_us: self.frame_us, frame_worst: self.frame_worst, ..Cost::default() };
         self.by.iter_mut().for_each(|c| *c = (0, 0, 0));
     }
 }
@@ -436,6 +453,27 @@ impl Host for Program {
         let r = self.bridge.call_batched(&mut CellMem(cell), &mut self.nvk, args[0], args[1], args[2], args[3]);
         self.give(cell);
         self.cost.add(args[0], began.elapsed().as_micros() as u64);
+        // Why a program builds its swap chain anew: what the last acquire and present
+        // answered, the size it asks for now, and the window's size.
+        match command_name(args[0]) {
+            "vkAcquireNextImageKHR\0" | "vkAcquireNextImage2KHR\0" if r != 0 && r != 2 => self.swap.0 = r,
+            "vkQueuePresentKHR\0" if r != 0 => self.swap.1 = r,
+            "vkCreateSwapchainKHR\0" => {
+                self.swap.2 += 1;
+                if self.swap.2 <= 12 {
+                    // VkSwapchainCreateInfoKHR.imageExtent is at byte 44.
+                    let mut slot = [0u8; 16];
+                    let mut extent = [0u8; 8];
+                    let read = cell.read_user(args[1], &mut slot).is_some() && cell.read_user(u64::from_le_bytes(slot[8..16].try_into().unwrap()) + 44, &mut extent).is_some();
+                    let (w, h) = unsafe { (*self.nvk.window).size() };
+                    log(&format!("[crossdress.vk.swapchain] n={} result={r:#x} asked={}x{} read={} window={w}x{h} last_acquire={:#x} last_present={:#x} at_ms={}",
+                        self.swap.2, u32::from_le_bytes(extent[..4].try_into().unwrap()), u32::from_le_bytes(extent[4..].try_into().unwrap()), read as u8, self.swap.0, self.swap.1, self.bridge.now_ms));
+                }
+                self.swap.0 = 0;
+                self.swap.1 = 0;
+            }
+            _ => {}
+        }
         VK_DONE.fetch_add(1, Relaxed);
         if loud { log(&format!("[crossdress.vk.done] n={n} result={r:#x} lent={}", self.given)); }
         r
@@ -574,7 +612,7 @@ fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>
     }
     stage(2);
     let machine = vm::create().map_err(|s| format!("vm create status={s}"))?;
-    let mut p = Program { machine, bridge: { let mut b = Bridge::new(); b.poll_waits = wine.is_some(); b }, nvk: Nvk { window, surfaces: 0 }, line: Vec::new(), given: 0, given_to: 0, cost: Cost::default(), lend_error: None, sound: None, sound_rate: 0, sound_dropped: 0, t0: sex_std::sex_pdx::get_ticks() };
+    let mut p = Program { machine, bridge: { let mut b = Bridge::new(); b.poll_waits = wine.is_some(); b }, nvk: Nvk { window, surfaces: 0 }, line: Vec::new(), given: 0, given_to: 0, cost: Cost::default(), swap: (0, 0, 0), lend_error: None, sound: None, sound_rate: 0, sound_dropped: 0, t0: sex_std::sex_pdx::get_ticks() };
     let result = (|| {
         stage(3);
         let pages = proc.cell.ram.len() / memory::PAGE;

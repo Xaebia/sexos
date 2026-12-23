@@ -431,14 +431,37 @@ nvkmd_sexos_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
       return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
                        "Shared GPU memory is not available on SexOS yet");
 
-   struct nvkmd_sexos_mem *mem = CALLOC_STRUCT(nvkmd_sexos_mem);
-   if (mem == NULL)
-      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
-
    const uint32_t mem_align_B = _dev->pdev->bind_align_B;
    size_B = align64(size_B, mem_align_B);
    assert(util_is_power_of_two_or_zero64(align_B));
    const uint64_t va_align_B = MAX2(mem_align_B, align_B);
+
+   /* An idle object of this size and kind: zeroed like new memory, its GPU
+    * address already bound. */
+   struct nvkmd_sexos_mem *idle = NULL;
+   simple_mtx_lock(&dev->mem_mutex);
+   for (uint32_t i = 0; i < NVKMD_SEXOS_IDLE_MEMS && !idle; i++) {
+      struct nvkmd_sexos_mem *m = dev->idle[i];
+      if (m && m->base.size_B == size_B && m->base.flags == flags &&
+          m->base.va->addr % va_align_B == 0) {
+         idle = m;
+         dev->idle[i] = NULL;
+      }
+   }
+   simple_mtx_unlock(&dev->mem_mutex);
+   if (idle) {
+      struct nvkmd_va *va = idle->base.va;
+      simple_mtx_destroy(&idle->base.map_mutex);
+      nvkmd_mem_init(&dev->base, &idle->base, &nvkmd_sexos_mem_ops, flags, size_B, mem_align_B);
+      idle->base.va = va;
+      memset(idle->mem.map, 0, size_B);
+      *mem_out = &idle->base;
+      return VK_SUCCESS;
+   }
+
+   struct nvkmd_sexos_mem *mem = CALLOC_STRUCT(nvkmd_sexos_mem);
+   if (mem == NULL)
+      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    const bool want_vram =
       (flags & (NVKMD_MEM_LOCAL | NVKMD_MEM_VRAM)) != 0 &&
@@ -519,11 +542,32 @@ nvkmd_sexos_import_dma_buf(struct nvkmd_dev *dev, struct vk_object_base *log_obj
 }
 
 static void
+mem_destroy(struct nvkmd_sexos_dev *dev, struct nvkmd_sexos_mem *mem);
+
+static void
 nvkmd_sexos_mem_free(struct nvkmd_mem *_mem)
 {
    struct nvkmd_sexos_dev *dev = nvkmd_sexos_dev(_mem->dev);
    struct nvkmd_sexos_mem *mem = nvkmd_sexos_mem(_mem);
 
+   /* Mapped system memory of a modest size is kept for the next allocation
+    * like it; the oldest idle one makes room. */
+   if (!mem->is_vram && mem->mem.map && mem->base.size_B <= NVKMD_SEXOS_IDLE_MAX_B) {
+      simple_mtx_lock(&dev->mem_mutex);
+      struct nvkmd_sexos_mem *old = dev->idle[dev->idle_next];
+      dev->idle[dev->idle_next] = mem;
+      dev->idle_next = (dev->idle_next + 1) % NVKMD_SEXOS_IDLE_MEMS;
+      simple_mtx_unlock(&dev->mem_mutex);
+      if (old)
+         mem_destroy(dev, old);
+      return;
+   }
+   mem_destroy(dev, mem);
+}
+
+static void
+mem_destroy(struct nvkmd_sexos_dev *dev, struct nvkmd_sexos_mem *mem)
+{
    /* Unbinds first, so the service is free to let the pages go. */
    nvkmd_va_free(mem->base.va);
 
@@ -594,6 +638,11 @@ nvkmd_sexos_dev_destroy(struct nvkmd_dev *_dev)
 {
    struct nvkmd_sexos_dev *dev = nvkmd_sexos_dev(_dev);
 
+   for (uint32_t i = 0; i < NVKMD_SEXOS_IDLE_MEMS; i++) {
+      if (dev->idle[i])
+         mem_destroy(dev, dev->idle[i]);
+      dev->idle[i] = NULL;
+   }
    if (dev->bind)
       nvkmd_sexos_ctx_destroy(&dev->bind->base);
    simple_mtx_lock(&dev->mem_mutex);

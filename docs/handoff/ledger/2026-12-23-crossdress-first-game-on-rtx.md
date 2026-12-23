@@ -29,3 +29,16 @@ frames in 120 s with 4 swap chains.
 
 Seen and left for later: the x17 counted 58 million time slices in 44 s for that run,
 so a thread of the host waits without sleeping somewhere.
+
+x17 rerun (db5ef93f4): Woof no longer slows down (loans stay at 4), 98 to 131 frames a
+second. The cost line shows one allocate and one free per frame taking 5.4 ms of a
+7.5 ms frame: each is a bind or unbind call to the GPU service and waits for it. The
+NVK back end now keeps up to eight freed system-memory objects (16 MiB each at most)
+whole, with their GPU address still bound, and hands one back, zeroed, to the next
+allocation of the same size and kind (ports/mesa/winsys/nvkmd_sexos.c).
+
+Two more lines: `[crossdress.vk.spike]` for a frame over 20 ms (time inside Vulkan,
+calls, longest call) and `[crossdress.vk.swapchain]` for each new swap chain (size
+asked, window size, what the last acquire and present answered). DevilutionX still
+built a swap chain per frame on the x17 after the window fix; the second line is to
+find out why.
