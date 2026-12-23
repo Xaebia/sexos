@@ -23,3 +23,6 @@ Follows 2026-12-23-bobbin-images-samplers-gaps.md, which had plain 2D images onl
   `texture_store` (every shape, checked from the CPU too), in the simulator and as
   bobbinsuite's satin_textures.
 - The rest of the list is in 2026-12-23-bobbin-image-atomics-formats.md.
+- x17 (v621, RTX 3070): everything exact except 560 of 10,240 filtered 3D words, all off by
+  no more than the texture unit's 1/256 steps in weights explain. The check now allows
+  that much there and nowhere else, and prints the largest.
