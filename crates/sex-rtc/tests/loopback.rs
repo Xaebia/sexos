@@ -738,18 +738,15 @@ fn soak_30_minute_call_with_screenshare_and_drift_control() {
             let raw_drift = (elapsed as i64) * 25 / 1_000_000;
             sync.sound_played(sync.audio.unwrap().rtp, r.now);
             let v_ts = sync.video.unwrap().rtp.wrapping_add(((raw_drift.max(0) as u64) * 90) as u32);
-            let raw_skew = match sync.due(v_ts, r.now, r.now) {
-                Due::Show { skew_ms } => skew_ms,
+            let (raw_skew, waited) = match sync.due(v_ts, r.now, r.now) {
+                Due::Show { skew_ms } => (skew_ms, false),
                 Due::Hold { until } => match sync.due(v_ts, r.now, until) {
-                    Due::Show { skew_ms } => skew_ms,
-                    Due::Hold { .. } => None,
+                    Due::Show { skew_ms } => (skew_ms, true),
+                    Due::Hold { .. } => (None, true),
                 },
             };
             if let Some(s) = raw_skew {
-                let compensated = (s + sync.drift_offset_ms()).abs();
-                assert!(compensated <= DRIFT_TARGET_MS, "compensated drift at {}s: {compensated} ms (raw={s}, off={})", elapsed / 1000, sync.drift_offset_ms());
-                max_window_drift = max_window_drift.max(compensated);
-                sync.shown(Some(s), false);
+                sync.shown(Some(s), waited);
                 frames_delivered += 1;
             }
         }
@@ -757,6 +754,9 @@ fn soak_30_minute_call_with_screenshare_and_drift_control() {
             next_log += 10_000;
             let w = sync.take_window();
             assert!(w.measured > 0, "empty sync window at {}s", elapsed / 1000);
+            assert!(w.max_abs_ms <= DRIFT_TARGET_MS, "window at {}s exceeded drift cap: {} ms", elapsed / 1000, w.max_abs_ms);
+            assert!(w.in_sync(), "window at {}s reported !in_sync()", elapsed / 1000);
+            max_window_drift = max_window_drift.max(w.max_abs_ms);
             windows_checked += 1;
             assert!(r.events.len() <= 64, "unbounded event queue: {}", r.events.len());
         }
