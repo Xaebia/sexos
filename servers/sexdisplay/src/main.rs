@@ -199,6 +199,9 @@ static mut SCREEN_CAPTURE:screen_capture::Server=screen_capture::Server::new();
 mod screen_share;
 static mut SCREEN_SHARE:screen_share::Server=screen_share::Server::new();
 mod vk_swapchain;
+// Dual-included like vk_swapchain: sexdisplay/src/lib.rs declares `extern crate alloc;`
+// while this bin has no `#[global_allocator]`, so lib-only helpers are not imported here.
+#[allow(dead_code)]
 mod rtx_switch;
 static mut VK_SWAPCHAINS: vk_swapchain::SwapchainRegistry = vk_swapchain::SwapchainRegistry::new();
 static mut RTX_SWITCH: rtx_switch::RtxSwitchController = rtx_switch::RtxSwitchController::new();
@@ -2906,8 +2909,9 @@ fn log_rtx_switch_state(ctrl: &mut rtx_switch::RtxSwitchController) {
         );
     }
     let s = ctrl.snapshot();
+    // Keep strictly <= 96 bytes so Spindle `hw_command::push_wrapped` (WRAP=100) never wraps.
     sex_pdx::serial_record!(
-        "[display.rtx_switch] active={} phase={} gen={} epoch={} flips={} aborted={} leases={} surfaces={} fences={} ok={} rb={} resets={} faults={} rebind_q={}",
+        "[display.rtx_switch] g={} p={} gn={} e={} f={} ab={} l={} s={} fn={} ok={} rb={} rs={} rq={}",
         s.active.as_str(),
         s.phase_code,
         s.generation,
@@ -2920,7 +2924,6 @@ fn log_rtx_switch_state(ctrl: &mut rtx_switch::RtxSwitchController) {
         s.switches_ok,
         s.switches_rolled_back,
         s.reset_recoveries,
-        s.total_faults,
         s.rebind_len
     );
 }
@@ -4940,7 +4943,10 @@ fn prepare_app_cleanup(lifecycle: &mut surface_lifecycle::Lifecycle, bar: &mut S
                     FULLSCREEN_SURFACE = 0;
                 }
                 BITMAP_STORES.retire(info.target_pd,info.task_id);
-                (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).release_owner(info.target_pd);
+                let released = (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).release_owner(info.target_pd);
+                for _ in 0..released {
+                    let _ = (*core::ptr::addr_of_mut!(RTX_SWITCH)).release_surface();
+                }
                 for (index,stage) in TEXT_STAGES.iter_mut().enumerate() {
                     stage.retire(info.target_pd,info.task_id);
                     if !SURFACES[index].active { stage.reset(); }
@@ -6929,12 +6935,18 @@ pub extern "C" fn _start() -> ! {
                 sex_pdx::gpu_direct::OP_SWAPCHAIN_REGISTER_IMAGE => {
                     let (fw, fh) = unsafe { (FB_W as u16, FB_H as u16) };
                     let status = unsafe {
-                        (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).handle_register_image(
+                        let sc = &mut *core::ptr::addr_of_mut!(VK_SWAPCHAINS);
+                        let before = sc.active_count();
+                        let st = sc.handle_register_image(
                             msg.caller_pd,
                             [msg.arg0, msg.arg1, msg.arg2],
                             fw,
                             fh,
-                        )
+                        );
+                        if sc.active_count() > before {
+                            let _ = (*core::ptr::addr_of_mut!(RTX_SWITCH)).acquire_surface();
+                        }
+                        st
                     };
                     let _ = sex_pdx::pdx_reply(msg.caller_pd, status);
                 }

@@ -36,7 +36,7 @@ forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 [[step]]
 send = "hw display.rtx_switch"
 wait = 6
-expect = ['\[display\.rtx_switch\] active=(igpu|rtx) phase=0 gen=\d+ epoch=\d+ flips=\d+ aborted=0 leases=[01] surfaces=\d+ fences=\d+ ok=\d+ rb=\d+ resets=\d+ faults=\d+ rebind_q=0']
+expect = ['\[display\.rtx_switch\] g=(igpu|rtx) p=0 gn=\d+ e=\d+ f=\d+ ab=0 l=[01] s=\d+ fn=\d+ ok=\d+ rb=\d+ rs=\d+ rq=0']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[display\.rtx_switch\.rebind\]']
 
 [[step]]

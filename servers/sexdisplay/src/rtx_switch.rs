@@ -26,6 +26,17 @@ pub const FENCE_TIMEOUT_MS: u64 = 2_000;
 /// Bounded re-bind notification ring capacity (O(1) memory across 8h+ soaks).
 pub const REBIND_RING_CAP: usize = 8;
 
+/// Half-space monotonic elapsed time safe against `u64` wraparound and backward jitter.
+#[inline]
+fn elapsed_ms(now: u64, since: u64) -> u64 {
+    let d = now.wrapping_sub(since);
+    if d > u64::MAX / 2 {
+        0
+    } else {
+        d
+    }
+}
+
 /// Which GPU currently owns desktop scanout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveGpu {
@@ -85,13 +96,11 @@ pub enum SwitchPhase {
     Quiescing {
         target: ActiveGpu,
         began_ms: u64,
-        deadline_ms: u64,
         reason: SwitchReason,
     },
     HandingOver {
         target: ActiveGpu,
         began_ms: u64,
-        deadline_ms: u64,
         new_generation: u64,
         lease_ready: bool,
         aperture_ready: bool,
@@ -99,7 +108,6 @@ pub enum SwitchPhase {
     VerifyingFence {
         target: ActiveGpu,
         began_ms: u64,
-        deadline_ms: u64,
         new_generation: u64,
         required_epoch: u64,
     },
@@ -199,6 +207,7 @@ pub struct RtxSwitchController {
     generation: u64,
     epoch: u64,
     next_fence_id: u64,
+    min_valid_fence_id: u64,
     in_flight_flips: u32,
     live_leases: u32,
     pending_rtx_lease: bool,
@@ -226,6 +235,7 @@ impl RtxSwitchController {
             generation: 1,
             epoch: 1,
             next_fence_id: 1,
+            min_valid_fence_id: 1,
             in_flight_flips: 0,
             live_leases: 0,
             pending_rtx_lease: false,
@@ -246,14 +256,17 @@ impl RtxSwitchController {
         }
     }
 
+    #[cfg(test)]
     pub const fn active(&self) -> ActiveGpu {
         self.active
     }
 
+    #[cfg(test)]
     pub const fn generation(&self) -> u64 {
         self.generation
     }
 
+    #[cfg(test)]
     pub const fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -278,8 +291,9 @@ impl RtxSwitchController {
     }
 
     /// Retire a successfully presented flip and its fence.
+    /// Rejects orphaned fences invalidated by an earlier rollback or drain.
     pub fn complete_flip(&mut self, fence_id: u64) -> bool {
-        if fence_id == 0 || self.in_flight_flips == 0 {
+        if fence_id == 0 || fence_id < self.min_valid_fence_id || self.in_flight_flips == 0 {
             return false;
         }
         self.in_flight_flips -= 1;
@@ -288,8 +302,9 @@ impl RtxSwitchController {
     }
 
     /// Abort a failed flip and retire its fence slot cleanly.
+    /// Rejects orphaned fences invalidated by an earlier rollback or drain.
     pub fn abort_flip(&mut self, fence_id: u64) -> bool {
-        if fence_id == 0 || self.in_flight_flips == 0 {
+        if fence_id == 0 || fence_id < self.min_valid_fence_id || self.in_flight_flips == 0 {
             return false;
         }
         self.in_flight_flips -= 1;
@@ -341,7 +356,6 @@ impl RtxSwitchController {
             self.phase = SwitchPhase::Quiescing {
                 target,
                 began_ms: now_ms,
-                deadline_ms: now_ms.saturating_add(QUIESCE_TIMEOUT_MS),
                 reason,
             };
             return SwitchAction::QuiesceFlips { target };
@@ -355,7 +369,6 @@ impl RtxSwitchController {
         self.phase = SwitchPhase::HandingOver {
             target,
             began_ms: now_ms,
-            deadline_ms: now_ms.saturating_add(HANDOVER_TIMEOUT_MS),
             new_generation,
             lease_ready: false,
             aperture_ready: target == ActiveGpu::Igpu,
@@ -377,7 +390,7 @@ impl RtxSwitchController {
             }
             SwitchPhase::Quiescing {
                 target,
-                deadline_ms,
+                began_ms,
                 ..
             } => {
                 if matches!(event, SwitchEvent::MidSwitchFault) {
@@ -385,13 +398,15 @@ impl RtxSwitchController {
                 }
                 if self.in_flight_flips == 0 || matches!(event, SwitchEvent::FlipDrained) {
                     if self.in_flight_flips > 0 {
-                        // Explicit drain signal retires drained flip accounting cleanly.
+                        // Explicit drain signal retires drained flip accounting cleanly
+                        // and invalidates any stale fence tokens issued before this drain.
                         self.live_fences = self.live_fences.saturating_sub(self.in_flight_flips);
                         self.in_flight_flips = 0;
+                        self.min_valid_fence_id = self.next_fence_id;
                     }
                     return self.enter_handover(target, now_ms);
                 }
-                if now_ms >= deadline_ms {
+                if elapsed_ms(now_ms, began_ms) >= QUIESCE_TIMEOUT_MS {
                     return self.rollback(now_ms, SwitchReason::QuiesceTimeout, false);
                 }
                 SwitchAction::None
@@ -399,16 +414,16 @@ impl RtxSwitchController {
             SwitchPhase::HandingOver {
                 target,
                 began_ms,
-                deadline_ms,
-                new_generation,
+                mut new_generation,
                 mut lease_ready,
                 mut aperture_ready,
             } => {
                 match event {
                     SwitchEvent::LeaseGranted { generation } => {
-                        if generation < self.generation {
+                        if generation < new_generation || generation <= self.generation {
                             return self.rollback(now_ms, SwitchReason::LeaseRefused, false);
                         }
+                        new_generation = generation;
                         if target == ActiveGpu::Rtx && !self.pending_rtx_lease {
                             self.pending_rtx_lease = true;
                             self.inc_lease();
@@ -428,7 +443,7 @@ impl RtxSwitchController {
                         return self.rollback(now_ms, SwitchReason::MidSwitchFault, false);
                     }
                     SwitchEvent::Tick => {
-                        if now_ms >= deadline_ms {
+                        if elapsed_ms(now_ms, began_ms) >= HANDOVER_TIMEOUT_MS {
                             let reason = if !lease_ready {
                                 SwitchReason::LeaseRefused
                             } else {
@@ -443,8 +458,7 @@ impl RtxSwitchController {
                     let required_epoch = self.epoch.saturating_add(1);
                     self.phase = SwitchPhase::VerifyingFence {
                         target,
-                        began_ms,
-                        deadline_ms: now_ms.saturating_add(FENCE_TIMEOUT_MS),
+                        began_ms: now_ms,
                         new_generation,
                         required_epoch,
                     };
@@ -457,7 +471,6 @@ impl RtxSwitchController {
                 self.phase = SwitchPhase::HandingOver {
                     target,
                     began_ms,
-                    deadline_ms,
                     new_generation,
                     lease_ready,
                     aperture_ready,
@@ -466,10 +479,9 @@ impl RtxSwitchController {
             }
             SwitchPhase::VerifyingFence {
                 target,
-                deadline_ms,
+                began_ms,
                 new_generation,
                 required_epoch,
-                ..
             } => match event {
                 SwitchEvent::FenceVerified { epoch } if epoch == required_epoch => {
                     self.commit(target, new_generation, required_epoch)
@@ -480,7 +492,7 @@ impl RtxSwitchController {
                 SwitchEvent::MidSwitchFault => {
                     self.rollback(now_ms, SwitchReason::MidSwitchFault, false)
                 }
-                SwitchEvent::Tick if now_ms >= deadline_ms => {
+                SwitchEvent::Tick if elapsed_ms(now_ms, began_ms) >= FENCE_TIMEOUT_MS => {
                     self.rollback(now_ms, SwitchReason::FenceTimeout, false)
                 }
                 _ => SwitchAction::None,
@@ -528,6 +540,7 @@ impl RtxSwitchController {
             self.in_flight_flips = 0;
         }
         self.live_fences = 0;
+        self.min_valid_fence_id = self.next_fence_id;
         let released_surfaces = self.live_surfaces;
         self.live_surfaces = 0;
         self.active = ActiveGpu::Igpu;
@@ -584,6 +597,9 @@ impl RtxSwitchController {
 
     /// Handle system sleep/wake cleanly (`OP_DEVICE_SLEEP`).
     pub fn on_device_sleep(&mut self, asleep: bool, now_ms: u64) -> SwitchAction {
+        if asleep && !matches!(self.phase, SwitchPhase::Idle) {
+            return self.rollback(now_ms, SwitchReason::DeviceSleep, false);
+        }
         if asleep && self.active == ActiveGpu::Rtx {
             return self.request_switch(ActiveGpu::Igpu, now_ms, SwitchReason::DeviceSleep);
         }
@@ -971,5 +987,95 @@ mod tests {
         assert_eq!(s.rebind_len, 0);
         assert!(s.total_flips >= 1_700_000);
         assert_eq!(s.reset_recoveries, 1);
+    }
+
+    #[test]
+    fn clock_wraparound_uses_elapsed_ms_safely() {
+        let mut ctrl = RtxSwitchController::new();
+        let start = u64::MAX - 200;
+        let _f = ctrl.begin_flip().unwrap();
+        let _ = ctrl.request_switch(ActiveGpu::Rtx, start, SwitchReason::DemandStart);
+        // Crossing u64::MAX by +400 ms must NOT falsely time out quiesce.
+        assert_eq!(ctrl.step(start.wrapping_add(400), SwitchEvent::Tick), SwitchAction::None);
+        // Crossing past QUIESCE_TIMEOUT_MS triggers deterministic rollback.
+        let rb = ctrl.step(start.wrapping_add(QUIESCE_TIMEOUT_MS), SwitchEvent::Tick);
+        assert!(matches!(
+            rb,
+            SwitchAction::RollbackToIgpu {
+                reason: SwitchReason::QuiesceTimeout,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn sleep_mid_handover_rolls_back_without_leaking_pending_lease() {
+        let mut ctrl = RtxSwitchController::new();
+        let _ = ctrl.request_switch(ActiveGpu::Rtx, 100, SwitchReason::DemandStart);
+        let gen = ctrl.generation() + 1;
+        let _ = ctrl.step(110, SwitchEvent::LeaseGranted { generation: gen });
+        assert_eq!(ctrl.snapshot().live_leases, 1);
+
+        let rb = ctrl.on_device_sleep(true, 120);
+        assert!(matches!(
+            rb,
+            SwitchAction::RollbackToIgpu {
+                reason: SwitchReason::DeviceSleep,
+                ..
+            }
+        ));
+        assert_eq!(ctrl.active(), ActiveGpu::Igpu);
+        assert_eq!(ctrl.snapshot().live_leases, 0);
+        assert_eq!(ctrl.snapshot().phase_code, 0);
+    }
+
+    #[test]
+    fn lease_granted_rejects_stale_and_commits_real_future_generation() {
+        let mut ctrl = RtxSwitchController::new();
+        let base_gen = ctrl.generation();
+        let _ = ctrl.request_switch(ActiveGpu::Rtx, 10, SwitchReason::UserRequest);
+        // Reject generation equal to current generation (stale/non-advancing).
+        let rb = ctrl.step(20, SwitchEvent::LeaseGranted { generation: base_gen });
+        assert!(matches!(
+            rb,
+            SwitchAction::RollbackToIgpu {
+                reason: SwitchReason::LeaseRefused,
+                ..
+            }
+        ));
+
+        // Accept a higher real generation (e.g. broker skipped a power-cycle gen) and commit it.
+        let _ = ctrl.request_switch(ActiveGpu::Rtx, 30, SwitchReason::UserRequest);
+        let real_gen = ctrl.generation() + 5;
+        let _ = ctrl.step(40, SwitchEvent::LeaseGranted { generation: real_gen });
+        let req_epoch = match ctrl.step(50, SwitchEvent::ApertureMapped) {
+            SwitchAction::VerifyFence { required_epoch, .. } => required_epoch,
+            other => panic!("expected VerifyFence, got {:?}", other),
+        };
+        assert_eq!(
+            ctrl.step(60, SwitchEvent::FenceVerified { epoch: req_epoch }),
+            SwitchAction::CommitScanout {
+                active: ActiveGpu::Rtx,
+                generation: real_gen,
+                epoch: req_epoch,
+            }
+        );
+        assert_eq!(ctrl.generation(), real_gen);
+    }
+
+    #[test]
+    fn orphaned_fence_rejected_after_rollback_and_flip_drained() {
+        let mut ctrl = RtxSwitchController::new();
+        let old_fence = ctrl.begin_flip().unwrap();
+        let _ = ctrl.request_switch(ActiveGpu::Rtx, 100, SwitchReason::UserRequest);
+        let _ = ctrl.step(110, SwitchEvent::FlipDrained);
+        // New flip cannot enter mid-switch; after rollback/commit old_fence stays rejected.
+        let _ = ctrl.step(120, SwitchEvent::MidSwitchFault);
+        let fresh_fence = ctrl.begin_flip().unwrap();
+        assert!(!ctrl.complete_flip(old_fence));
+        assert!(!ctrl.abort_flip(old_fence));
+        assert_eq!(ctrl.snapshot().in_flight_flips, 1);
+        assert!(ctrl.complete_flip(fresh_fence));
+        assert_eq!(ctrl.snapshot().in_flight_flips, 0);
     }
 }

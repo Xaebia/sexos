@@ -174,8 +174,12 @@ pub(super) struct Service<'a> {
     behind_mark: u64,
     /// Non-blocking epoch/deadline hang watchdog integrated with `#1673` RESET.
     watchdog: crate::hang_watchdog::HangWatchdog,
-    /// Monotonic count of published submissions tracked by `watchdog`.
+    /// Monotonic cumulative sealed/retired points across non-bind contexts.
+    /// Kept in one domain so `completed_seq <= submit_seq` always holds.
     submit_seq: u64,
+    completed_seq: u64,
+    ctx_sealed: [u64; MAX_CONTEXTS],
+    ctx_done: [u64; MAX_CONTEXTS],
 }
 
 struct ServiceRings<'s> {
@@ -561,6 +565,9 @@ impl<'a> Service<'a> {
             behind_mark: u64::MAX,
             watchdog: crate::hang_watchdog::HangWatchdog::new(epoch),
             submit_seq: 0,
+            completed_seq: 0,
+            ctx_sealed: [0; MAX_CONTEXTS],
+            ctx_done: [0; MAX_CONTEXTS],
         })
     }
 
@@ -704,6 +711,9 @@ impl<'a> Service<'a> {
                 broker_managed,
             };
         }
+        // Sample live release words even when no client WaitPoint/kick arrives,
+        // so finished/idle/exited contexts never trigger a 15 s false reset.
+        self.note_watchdog_progress(now_ms, 0);
         self.watchdog.poll(now_ms, broker_managed)
     }
 
@@ -720,6 +730,11 @@ impl<'a> Service<'a> {
         let action = self.watchdog.note_fault(now_ms, reason, broker_managed);
         if matches!(action, crate::hang_watchdog::WatchdogAction::QuarantineDriverHeld { .. }) {
             crate::reset::report_client_holds(0);
+            log!(
+                "[nvidia.reset] phase=refused by=watchdog reason=driver_held cause={} epoch={}",
+                reason.as_str(),
+                self.epoch
+            );
         }
         log!(
             "[nvidia.watchdog] phase=hang_detected epoch={} reason={} broker_managed={}",
@@ -730,22 +745,60 @@ impl<'a> Service<'a> {
         action
     }
 
-    fn note_watchdog_progress(&mut self, now_ms: u64, progress_token: u64) {
-        let mut all_caught_up = true;
+    fn note_watchdog_submit(&mut self, now_ms: u64) {
+        let mut added = 0u64;
         for k in 0..MAX_CONTEXTS {
-            let Some(c) = self.contexts[k] else { continue };
+            let Some(c) = self.contexts[k] else {
+                self.ctx_sealed[k] = 0;
+                self.ctx_done[k] = 0;
+                continue;
+            };
             if c.is_bind {
                 continue;
             }
-            if self.completed(k) < self.queues.sealed(c.slot).unwrap_or(0) {
-                all_caught_up = false;
-                break;
+            let sealed = self.queues.sealed(c.slot).unwrap_or(0);
+            if sealed > self.ctx_sealed[k] {
+                added = added.saturating_add(sealed - self.ctx_sealed[k]);
+                self.ctx_sealed[k] = sealed;
             }
         }
+        if added > 0 {
+            self.submit_seq = self.submit_seq.saturating_add(added);
+            self.watchdog.note_submission(self.epoch, self.submit_seq, now_ms);
+        }
+    }
+
+    fn note_watchdog_progress(&mut self, now_ms: u64, progress_token: u64) {
+        let mut all_caught_up = true;
+        let mut retired = 0u64;
+        for k in 0..MAX_CONTEXTS {
+            let Some(c) = self.contexts[k] else {
+                self.ctx_sealed[k] = 0;
+                self.ctx_done[k] = 0;
+                continue;
+            };
+            if c.is_bind {
+                continue;
+            }
+            let sealed = self.queues.sealed(c.slot).unwrap_or(0);
+            let done = self.completed(k);
+            if done > self.ctx_done[k] {
+                retired = retired.saturating_add(done - self.ctx_done[k]);
+                self.ctx_done[k] = done;
+            }
+            if done < sealed {
+                all_caught_up = false;
+            }
+        }
+        if retired > 0 {
+            self.completed_seq = self.completed_seq.saturating_add(retired).min(self.submit_seq);
+        }
         if all_caught_up {
+            self.completed_seq = self.submit_seq;
             self.watchdog.note_complete(self.submit_seq);
         } else {
-            self.watchdog.note_progress(now_ms, 0, progress_token);
+            let token = progress_token.wrapping_add(self.completed_seq);
+            self.watchdog.note_progress(now_ms, self.completed_seq, token);
         }
     }
 
@@ -1049,6 +1102,9 @@ impl<'a> Service<'a> {
         self.publish_status();
         self.queues.destroy(c.slot);
         self.contexts[k] = None;
+        self.ctx_sealed[k] = 0;
+        self.ctx_done[k] = 0;
+        self.note_watchdog_progress(sex_pdx::get_ticks(), 0);
         if let Some(idx) = self.client_idx(c.owner_pd) {
             if let Some(client) = self.clients[idx].as_mut() {
                 client.active_contexts = client.active_contexts.saturating_sub(1);
@@ -1301,10 +1357,10 @@ impl<'a> Service<'a> {
         }
         if behind == 0 {
             self.behind_mark = u64::MAX;
-            self.watchdog.note_complete(self.submit_seq);
+            self.note_watchdog_progress(now, 0);
             return None;
         }
-        self.watchdog.note_progress(now, 0, behind);
+        self.note_watchdog_progress(now, behind);
         let state = self.channel.fifo_state(bar0);
         let fetched_all = matches!(state, Ok((get, put, _)) if get == put);
         if behind != self.behind_mark || !fetched_all {
@@ -1442,8 +1498,7 @@ impl<'a> Service<'a> {
             );
         }
         if any_published {
-            self.submit_seq = self.submit_seq.wrapping_add(1).max(1);
-            self.watchdog.note_submission(self.epoch, self.submit_seq, sex_pdx::get_ticks());
+            self.note_watchdog_submit(sex_pdx::get_ticks());
         }
         self.publish_status();
         match drained {
@@ -1696,9 +1751,12 @@ impl<'a> Service<'a> {
             if self.contexts[k].is_some_and(|c| c.owner_pd == caller) {
                 if let Some(c) = self.contexts[k].take() {
                     self.queues.destroy(c.slot);
+                    self.ctx_sealed[k] = 0;
+                    self.ctx_done[k] = 0;
                 }
             }
         }
+        self.note_watchdog_progress(sex_pdx::get_ticks(), 0);
         let unwatched = if let Some(idx) = self.client_idx(caller) {
             self.clients[idx]
                 .take()

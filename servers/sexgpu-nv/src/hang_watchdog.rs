@@ -2,19 +2,30 @@
 //! Non-blocking GPU hang watchdog for PD 53 (`sexgpu-nv`).
 //!
 //! Tracks active NVK v3 submission `(epoch, sequence)` deadlines without
-//! blocking the `serve_until_release` loop. A slow frame that keeps advancing
-//! its GPU fetch/progress token extends its stall deadline up to
-//! `hard_ceiling_ms`; a truly wedged submission (no progress for
-//! `stall_timeout_ms`, past `hard_ceiling_ms`, or an explicit `ChannelStall` /
-//! `EngineStall` / `RmEventError` / `Bar0Lost` fault) invalidates the active
-//! epoch, enqueues a bounded `RebindNotice`, and hands off to `#1673`'s real
-//! reset recovery path:
-//! - When `broker_managed == true` (dormant/hybrid entry): emits
-//!   `TriggerReset` so `sexgpu-nv` clears `CTL_DGPU_USE` client holds and
-//!   exits dirty (`task_finish(9)`) for the power broker's power cycle.
-//! - When `broker_managed == false` (`driver_held` entry): emits
-//!   `QuarantineDriverHeld` so the service refuses unsafe unbrokered dirty
-//!   restart, invalidates the epoch, and answers subsequent calls `v3::LOST`.
+//! blocking the `serve_until_release` loop:
+//! - A **completed submission** (`completed_seq` strictly advances) resets both
+//!   the stall timer and the hard-ceiling timer (`submitted_ms = now_ms`), so a
+//!   healthy pipelined 60 FPS app that always keeps a next frame queued runs
+//!   indefinitely without ever hitting `hard_ceiling_ms`.
+//! - Forward **progress without completion** (`progress_token` moves while
+//!   `completed_seq` stays flat) extends only the stall deadline; a livelocked
+//!   trickle that never retires a fence is still caught by `hard_ceiling_ms`.
+//! - Any true stall (`stall_timeout_ms` with zero progress, `hard_ceiling_ms`
+//!   with zero completed submissions, or an explicit `ChannelStall` /
+//!   `EngineStall` / `RmEventError` / `Bar0Lost` fault) invalidates the active
+//!   epoch, enqueues a bounded `RebindNotice`, and hands off to `#1673`'s real
+//!   reset recovery path:
+//!   - When `broker_managed == true` (dormant/hybrid entry): emits
+//!     `TriggerReset` so `sexgpu-nv` clears `CTL_DGPU_USE` client holds and
+//!     exits dirty (`task_finish(9)`) for the power broker's power cycle.
+//!   - When `broker_managed == false` (`driver_held` entry): emits
+//!     `QuarantineDriverHeld` so the service refuses unsafe unbrokered dirty
+//!     restart, invalidates the epoch, and answers subsequent calls `v3::LOST`.
+//!
+//! **Storm-guard scope:** The `MAX_RESETS_PER_WINDOW` / `RESET_WINDOW_MS`
+//! guard is strictly **in-process** (within one `sexgpu-nv` incarnation).
+//! Cross-restart reset rate limiting is enforced by kernel/power-broker policy
+//! (e.g., `sex_laptop::dgpu_policy::RETRY_MS`).
 //!
 //! Pure `no_std`, zero heap allocation, fixed-capacity re-bind queue so an
 //! 8-hour desktop soak keeps strictly O(1) memory.
@@ -23,16 +34,27 @@
 /// Strictly larger than `nvk_v3_fixture::ROOM_MS` (10 s) and `STALL_MS` (5 s)
 /// so diagnostic ring waits fire first and slow frames are never misclassified.
 pub const DEFAULT_STALL_TIMEOUT_MS: u64 = 15_000;
-/// Hard ceiling for any single uncompleted submission even if progress trickles.
+/// Hard ceiling for zero completed submissions even if progress trickles.
 pub const DEFAULT_HARD_CEILING_MS: u64 = 60_000;
 /// Cadence for non-fatal stall warnings (matches `nvk_v3_fixture::PROBE_MS`).
 pub const DEFAULT_WARN_INTERVAL_MS: u64 = 1_000;
-/// Maximum resets permitted inside `RESET_WINDOW_MS` before storm suppression.
+/// Maximum in-process resets permitted inside `RESET_WINDOW_MS` before storm suppression.
 pub const MAX_RESETS_PER_WINDOW: u32 = 3;
-/// Sliding window for reset-storm accounting.
+/// Sliding window for in-process reset-storm accounting.
 pub const RESET_WINDOW_MS: u64 = 60_000;
 /// Bounded client re-bind notification ring capacity.
 pub const REBIND_RING_CAP: usize = 8;
+
+/// Half-space monotonic elapsed time safe against `u64` wraparound and backward jitter.
+#[inline]
+fn elapsed_ms(now: u64, since: u64) -> u64 {
+    let d = now.wrapping_sub(since);
+    if d > u64::MAX / 2 {
+        0
+    } else {
+        d
+    }
+}
 
 /// Classified reason the watchdog invalidated an epoch or triggered recovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +136,7 @@ pub struct HangWatchdog {
     invalidated: bool,
     pending_reset: Option<WatchdogReason>,
     active_seq: Option<u64>,
+    last_completed_seq: u64,
     submitted_ms: u64,
     last_progress_ms: u64,
     last_progress_token: u64,
@@ -151,6 +174,7 @@ impl HangWatchdog {
             invalidated: false,
             pending_reset: None,
             active_seq: None,
+            last_completed_seq: 0,
             submitted_ms: 0,
             last_progress_ms: 0,
             last_progress_token: 0,
@@ -166,16 +190,6 @@ impl HangWatchdog {
             rebind_head: 0,
             rebind_len: 0,
         }
-    }
-
-    #[cfg(test)]
-    pub const fn stall_timeout_ms(&self) -> u64 {
-        self.stall_timeout_ms
-    }
-
-    #[cfg(test)]
-    pub const fn hard_ceiling_ms(&self) -> u64 {
-        self.hard_ceiling_ms
     }
 
     pub const fn is_invalidated(&self) -> bool {
@@ -196,7 +210,7 @@ impl HangWatchdog {
 
     /// Record a new live GPU submission on `epoch` with monotonic sequence `seq`.
     pub fn note_submission(&mut self, epoch: u64, seq: u64, now_ms: u64) {
-        if self.invalidated || epoch != self.epoch {
+        if self.invalidated || epoch != self.epoch || seq <= self.last_completed_seq {
             return;
         }
         match self.active_seq {
@@ -207,15 +221,34 @@ impl HangWatchdog {
                 self.last_warn_ms = now_ms;
             }
             Some(cur) if seq > cur => {
-                // Keep original submitted_ms until completion, so hard ceiling holds.
+                // Keep original submitted_ms until a submission completes, so
+                // pipelined frames advance submitted_ms via note_progress while
+                // livelocks remain bounded by hard_ceiling_ms.
                 self.active_seq = Some(seq);
             }
             Some(_) => {}
         }
     }
 
-    /// Observe completion or forward GPU progress (`get` / release word / fence).
+    /// Observe completion (`completed_seq` in the same domain as `seq`) or
+    /// forward GPU progress (`progress_token`: e.g. GPFIFO `get` / release word).
     pub fn note_progress(&mut self, now_ms: u64, completed_seq: u64, progress_token: u64) {
+        if completed_seq > self.last_completed_seq {
+            self.last_completed_seq = completed_seq;
+            self.last_progress_token = progress_token;
+            if let Some(active) = self.active_seq {
+                if completed_seq >= active {
+                    self.active_seq = None;
+                    return;
+                }
+            }
+            // Real submission retirement: reset BOTH stall and hard-ceiling
+            // timers even when newer pipelined work is still queued.
+            self.submitted_ms = now_ms;
+            self.last_progress_ms = now_ms;
+            self.last_warn_ms = now_ms;
+            return;
+        }
         if let Some(active) = self.active_seq {
             if completed_seq >= active {
                 self.active_seq = None;
@@ -224,6 +257,7 @@ impl HangWatchdog {
             }
         }
         if progress_token != self.last_progress_token {
+            // Non-completing progress extends stall timeout only; hard ceiling holds.
             self.last_progress_token = progress_token;
             self.last_progress_ms = now_ms;
             self.last_warn_ms = now_ms;
@@ -232,6 +266,9 @@ impl HangWatchdog {
 
     /// Mark work complete through `completed_seq`; clears active deadline when caught up.
     pub fn note_complete(&mut self, completed_seq: u64) {
+        if completed_seq > self.last_completed_seq {
+            self.last_completed_seq = completed_seq;
+        }
         if let Some(active) = self.active_seq {
             if completed_seq >= active {
                 self.active_seq = None;
@@ -248,7 +285,7 @@ impl HangWatchdog {
     ) -> WatchdogAction {
         let seq = self.active_seq.unwrap_or(0);
         let stalled_ms = if self.active_seq.is_some() {
-            now_ms.wrapping_sub(self.last_progress_ms)
+            elapsed_ms(now_ms, self.last_progress_ms)
         } else {
             0
         };
@@ -263,8 +300,8 @@ impl HangWatchdog {
         let Some(seq) = self.active_seq else {
             return WatchdogAction::Healthy;
         };
-        let stalled_ms = now_ms.wrapping_sub(self.last_progress_ms);
-        let total_ms = now_ms.wrapping_sub(self.submitted_ms);
+        let stalled_ms = elapsed_ms(now_ms, self.last_progress_ms);
+        let total_ms = elapsed_ms(now_ms, self.submitted_ms);
 
         if total_ms >= self.hard_ceiling_ms {
             return self.trip(
@@ -285,7 +322,7 @@ impl HangWatchdog {
             );
         }
         if stalled_ms >= DEFAULT_WARN_INTERVAL_MS
-            && now_ms.wrapping_sub(self.last_warn_ms) >= DEFAULT_WARN_INTERVAL_MS
+            && elapsed_ms(now_ms, self.last_warn_ms) >= DEFAULT_WARN_INTERVAL_MS
         {
             self.last_warn_ms = now_ms;
             self.total_warnings = self.total_warnings.wrapping_add(1);
@@ -309,7 +346,9 @@ impl HangWatchdog {
         if self.invalidated {
             return WatchdogAction::Healthy;
         }
-        if now_ms.wrapping_sub(self.window_start_ms) >= RESET_WINDOW_MS {
+        if self.resets_in_window == 0
+            || elapsed_ms(now_ms, self.window_start_ms) >= RESET_WINDOW_MS
+        {
             self.window_start_ms = now_ms;
             self.resets_in_window = 0;
         }
@@ -383,6 +422,7 @@ impl HangWatchdog {
         self.invalidated = false;
         self.pending_reset = None;
         self.active_seq = None;
+        self.last_completed_seq = 0;
     }
 
     #[cfg(test)]
@@ -489,13 +529,15 @@ mod tests {
     }
 
     #[test]
-    fn storm_guard_bounds_resets_and_ring_stays_fixed() {
+    fn storm_guard_bounds_resets_and_anchors_first_reset_window() {
         let mut wd = HangWatchdog::new(1);
-        for i in 0..5u64 {
-            wd.reset_for_epoch(i + 1);
-            let now = i * 5_000;
+        // First reset at t=55_000 anchors window_start_ms=55_000.
+        // Second at 65_000, third at 75_000, fourth at 85_000 -> StormSuppressed!
+        let times = [55_000u64, 65_000, 75_000, 85_000];
+        for (i, &now) in times.iter().enumerate() {
+            wd.reset_for_epoch(i as u64 + 1);
             let action = wd.note_fault(now, WatchdogReason::EngineStall, true);
-            if i < u64::from(MAX_RESETS_PER_WINDOW) {
+            if i < MAX_RESETS_PER_WINDOW as usize {
                 assert!(matches!(action, WatchdogAction::TriggerReset { .. }));
             } else {
                 assert!(matches!(action, WatchdogAction::StormSuppressed { .. }));
@@ -507,6 +549,74 @@ mod tests {
             let _ = wd.note_fault(RESET_WINDOW_MS * (i + 2), WatchdogReason::RmEventError, true);
         }
         assert_eq!(wd.telemetry().rebind_len as usize, REBIND_RING_CAP);
+    }
+
+    #[test]
+    fn backward_timestamps_and_u64_wraparound_are_safe() {
+        let mut wd = HangWatchdog::new(30);
+        let start = u64::MAX - 5_000;
+        wd.note_submission(30, 1, start);
+        // Backward jitter must not trip stall or hard ceiling.
+        assert_eq!(wd.poll(start - 1_000, true), WatchdogAction::Healthy);
+        // Across u64::MAX wrap by +5_000 ms (< stall_timeout_ms).
+        let after_wrap = start.wrapping_add(10_000);
+        assert!(matches!(
+            wd.poll(after_wrap, true),
+            WatchdogAction::Healthy | WatchdogAction::Warn { .. }
+        ));
+        assert!(!wd.is_invalidated());
+        // Full stall across wrap triggers cleanly.
+        let stalled = start.wrapping_add(DEFAULT_STALL_TIMEOUT_MS);
+        assert!(matches!(
+            wd.poll(stalled, true),
+            WatchdogAction::TriggerReset {
+                reason: WatchdogReason::NoProgress,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn pipelined_double_buffered_eight_hour_soak_never_drains_or_kills() {
+        // Double-buffered 60 FPS workload that ALWAYS has frame N+1 queued when N retires.
+        const EIGHT_HOURS_MS: u64 = 28_800 * 1_000;
+        let mut wd = HangWatchdog::new(40);
+        let mut now = 0u64;
+        let mut seq = 1u64;
+        wd.note_submission(40, seq, now);
+
+        while now < EIGHT_HOURS_MS {
+            now += 16;
+            let next_seq = seq + 1;
+            wd.note_submission(40, next_seq, now);
+            // Retire previous frame while next_seq stays queued (never drains to idle!).
+            wd.note_progress(now, seq, seq);
+            assert_eq!(wd.poll(now, true), WatchdogAction::Healthy);
+            assert_eq!(wd.telemetry().active_seq, Some(next_seq));
+            seq = next_seq;
+        }
+        let tel = wd.telemetry();
+        assert!(!tel.invalidated);
+        assert_eq!(tel.total_warnings, 0);
+        assert_eq!(tel.total_resets, 0);
+        assert_eq!(tel.total_quarantines, 0);
+        assert_eq!(tel.rebind_len, 0);
+    }
+
+    #[test]
+    fn submit_and_poll_completion_without_waitpoint_and_close_cleanup() {
+        let mut wd = HangWatchdog::new(50);
+        wd.note_submission(50, 1, 1_000);
+        // Simulate poll_watchdog sampling completion directly without WaitPoint.
+        wd.note_progress(1_050, 1, 1);
+        assert_eq!(wd.telemetry().active_seq, None);
+        assert_eq!(wd.poll(120_000, true), WatchdogAction::Healthy);
+
+        // Simulate client submitting work then closing/exiting.
+        wd.note_submission(50, 2, 121_000);
+        wd.note_complete(2);
+        assert_eq!(wd.poll(240_000, true), WatchdogAction::Healthy);
+        assert_eq!(wd.telemetry().total_resets, 0);
     }
 
     #[test]
@@ -522,7 +632,6 @@ mod tests {
         assert_eq!(wd.take_pending_reset(), None);
 
         // Accelerated 8-hour (28,800 s) healthy desktop submission soak:
-        // zero false warnings, zero false resets, zero leaked ring entries.
         let mut soak = HangWatchdog::new(22);
         const EIGHT_HOURS_MS: u64 = 28_800 * 1_000;
         let mut seq = 0u64;
@@ -530,8 +639,7 @@ mod tests {
         while now < EIGHT_HOURS_MS {
             seq += 1;
             soak.note_submission(22, seq, now);
-            soak.note_progress(now + 8, 0, seq);
-            soak.note_complete(seq);
+            soak.note_progress(now + 8, seq, seq);
             assert_eq!(soak.poll(now + 16, true), WatchdogAction::Healthy);
             now += 1_000;
         }
