@@ -419,6 +419,8 @@ pub unsafe extern "C" fn __assert_fail(expr: *const c_char, file: *const c_char,
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub unsafe extern "C" fn syscall(n: c_long, mut args: ...) -> c_long {
     const SYS_FUTEX: c_long = 202;
+    const SYS_GETTID: c_long = 186;
+    if n == SYS_GETTID { return crate::pthread::thread_id() as c_long; }
     if n != SYS_FUTEX { crate::set_errno(crate::ENOSYS); return -1; }
     let (addr, op, val) = unsafe { (args.next_arg::<*const u32>(), args.next_arg::<c_int>(), args.next_arg::<u32>()) };
     match op & 0x7F {

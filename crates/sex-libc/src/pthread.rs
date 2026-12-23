@@ -63,6 +63,19 @@ pub extern "C" fn pthread_self() -> pthread_t {
     if slot == 0 { core::ptr::addr_of_mut!(MAIN) } else { slot as pthread_t }
 }
 
+/// A number for the calling thread, different for every live thread and never 0 or -1
+/// (`gettid`, `syscall(SYS_gettid)`: libc++abi's static-init guards tell threads apart
+/// by it). C threads use their creation number (main 1); a task with no C thread
+/// control block (a Rust std thread, or main before C threads exist) uses its thread
+/// pointer, with bit 30 set so the two kinds never meet.
+pub fn thread_id() -> c_int {
+    let p = sex_app::tls::pointer();
+    let slot = if p == 0 { 0 } else { unsafe { *sex_app::tls::slot(SELF_SLOT) } };
+    if slot != 0 { return unsafe { (*(slot as pthread_t)).id } as c_int; }
+    if p == 0 { return 1; }
+    (0x4000_0000 | ((p >> 4) as u32 & 0x3fff_ffff)) as c_int
+}
+
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub extern "C" fn pthread_equal(a: pthread_t, b: pthread_t) -> c_int { (a == b) as c_int }
 
