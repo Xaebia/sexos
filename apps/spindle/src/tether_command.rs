@@ -469,9 +469,10 @@ impl Tether {
     /// Active file push/pull, hotswap, or sweep transfer (holds wake lock).
     pub fn in_transfer(&self) -> bool {
         self.sweep.active
-            || self.hotswap.active
-            || !matches!(self.pullfile.phase, PullPhase::Idle)
-            || !matches!(self.pushfile.phase, PushPhase::Idle)
+            || (self.phase == Phase::Live
+                && (self.hotswap.active
+                    || !matches!(self.pullfile.phase, PullPhase::Idle)
+                    || !matches!(self.pushfile.phase, PushPhase::Idle)))
     }
     /// Running a Wi-Fi benchmark sweep (`tether sweep`).
     pub fn sweeping(&self) -> bool { self.sweep.active }
@@ -827,7 +828,14 @@ impl Tether {
         say!(sb, "tether: {}", why);
         sex_pdx::serial_record!("[spindle.tether.end] reason={} bytes={} commands={}", why, self.bytes_out, self.commands);
         // Listening: a session that ends drops its connection and waits for the next.
-        if self.listening && self.phase == Phase::Live { self.phase = Phase::Drop; self.next_at = 0; return; }
+        if self.listening && self.phase == Phase::Live {
+            self.hotswap_reset();
+            self.pushfile_reset();
+            self.pullfile_reset();
+            self.phase = Phase::Drop;
+            self.next_at = 0;
+            return;
+        }
         // A live tether to the Mac that drops (Wi-Fi blip, the Mac's side restarted)
         // connects again by itself: the tether is how updates arrive.
         if !self.listening && self.phase == Phase::Live && self.host_len > 0 {

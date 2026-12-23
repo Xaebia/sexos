@@ -208,7 +208,7 @@ fn sleep_enter_and_resume_recover_cold_s3_reset_and_warm_d3hot() {
         assert_eq!(sim.afg_power, 0, "AFG back in D0");
         assert!(sim.speaker_pin_ctl & 0x40 != 0, "speaker pin restored");
         assert_eq!(sim.regs[0x80 / 4] & 0x02, 0x02, "capture SD0 resumed");
-        assert_eq!(sim.regs[0xa0 / 4] & 0x02, 0x02, "playback SD1 resumed");
+        assert_eq!(sim.regs[0xa0 / 4] & 0x02, 0, "playback SD1 stays halted until playback starts (#1681)");
     });
 
     // Case B: warm D3hot->D0 with retained controller MMIO
@@ -222,7 +222,7 @@ fn sleep_enter_and_resume_recover_cold_s3_reset_and_warm_d3hot() {
         assert_eq!(sim.regs[0x4c / 4] & 0x02, 0x02);
         assert_eq!(sim.regs[0x5c / 4] & 0x02, 0x02);
         assert_eq!(sim.regs[0x80 / 4] & 0x02, 0x02);
-        assert_eq!(sim.regs[0xa0 / 4] & 0x02, 0x02);
+        assert_eq!(sim.regs[0xa0 / 4] & 0x02, 0, "playback SD1 stays halted until playback starts (#1681)");
     });
     assert!(h.mic_stop());
 }

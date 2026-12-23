@@ -67,4 +67,4 @@ expect = ['sleep: sleeping=0']
 send = "crashes"
 wait = 6
 expect = ['Nothing has crashed\.|earlier start']
-forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'this start']

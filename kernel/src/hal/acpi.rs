@@ -1260,8 +1260,11 @@ fn control(caller: u32, word: u64) -> [u64; 5] {
         w::CTL_SLEEP_POLICY => queue_control(word),
         w::CTL_SLEEP_INHIBIT if value > 3 => [w::INVALID, 0, 0, 0, 0],
         w::CTL_SLEEP_INHIBIT => {
-            if SLEEP_INHIBITORS.swap(value, Ordering::AcqRel) != value {
-                let _ = queue_control(word);
+            if SLEEP_INHIBITORS.load(Ordering::Acquire) != value {
+                if FIRMWARE_PD.load(Ordering::Acquire) != 0 && queue_control(word)[0] == w::BUSY {
+                    return [w::BUSY, 0, 0, 0, 0];
+                }
+                SLEEP_INHIBITORS.store(value, Ordering::Release);
             }
             [w::OK, 0, 0, 0, 0]
         }
