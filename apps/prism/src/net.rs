@@ -48,6 +48,8 @@ struct Going {
     served: bool,
     /// What to keep when the answer is whole: the plan, the header lines, the body so far.
     keep: Option<(cache::Plan, String, Vec<u8>)>,
+    /// The body's length as its head gave it, once the body is taken as it comes.
+    total: Option<u64>,
 }
 
 /// What the engine's calls leave for the loop, and the jar both sides read.
@@ -202,7 +204,7 @@ impl Net {
             self.started += 1;
             self.moved = true;
             match Exchange::start(window, &request, cookie.as_deref(), MAX_BODY) {
-                Ok(ex) => self.going.push(Going { load: ask.load, url, ex, told_head: false, streamed: false, seen: 0, key: fits.then(|| ask.url.clone()), asking_again: !again.is_empty(), served: false, keep: None }),
+                Ok(ex) => self.going.push(Going { load: ask.load, url, ex, told_head: false, streamed: false, seen: 0, key: fits.then(|| ask.url.clone()), asking_again: !again.is_empty(), served: false, keep: None, total: None }),
                 Err(e) => self.fail(ask.load, e),
             }
         }
@@ -252,7 +254,9 @@ impl Net {
             }
             if self.going[i].told_head && !self.going[i].served && !self.was_cancelled(load) {
                 let mut piece = Vec::new();
-                if self.going[i].ex.stream(&mut piece).is_some() && !piece.is_empty() {
+                let length = self.going[i].ex.stream(&mut piece);
+                if let Some(Some(n)) = length { self.going[i].total = Some(n); }
+                if length.is_some() && !piece.is_empty() {
                     self.going[i].streamed = true;
                     let over = match &mut self.going[i].keep { Some((_, _, body)) => { body.extend_from_slice(&piece); body.len() > cache::MAX_ENTRY } None => false };
                     if over { self.going[i].keep = None; }
@@ -269,7 +273,7 @@ impl Net {
                 unsafe { sexos_network_finish(load, 0, core::ptr::null()) };
                 continue;
             }
-            let (key, keep, streamed) = (g.key.take(), g.keep.take(), g.streamed);
+            let (key, keep, streamed, total) = (g.key.take(), g.keep.take(), g.streamed, g.total);
             match g.ex.finish() {
                 Ok(reply) => {
                     self.shared().delivered += 1;
@@ -280,7 +284,14 @@ impl Net {
                     if !self.was_cancelled(load) { unsafe { sexos_network_finish(load, 0, core::ptr::null()) }; }
                 }
                 // A streamed body was taken as it came: nothing is left to decode.
-                Err(_) if g.streamed => { self.shared().delivered += 1; unsafe { sexos_network_finish(load, 0, core::ptr::null()) } }
+                Err(_) if g.streamed => {
+                    self.shared().delivered += 1;
+                    // Kept only when every byte the head promised came.
+                    if let (Some(key), Some((plan, lines, so_far))) = (key, keep) {
+                        if total == Some(so_far.len() as u64) { self.cache.store(window, &key, &plan, &lines, &so_far, wall()); }
+                    }
+                    unsafe { sexos_network_finish(load, 0, core::ptr::null()) }
+                }
                 Err(e) => self.fail(load, e),
             }
         }
