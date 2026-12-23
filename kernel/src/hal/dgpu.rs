@@ -77,6 +77,7 @@ fn nvidia_chip(gpu: Bdf, hhdm: u64) -> Option<(u32, &'static str)> {
     };
     Some((chip, label))
 }
+
 // ── State kept for `power_on` ─────────────────────────────────────────────
 
 struct Off {
