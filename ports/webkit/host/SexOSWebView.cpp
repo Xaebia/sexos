@@ -57,6 +57,7 @@
 #include <wtf/MainThread.h>
 #include <wtf/RunLoop.h>
 #include <wtf/text/CString.h>
+#include <wtf/text/MakeString.h>
 
 using namespace WebCore;
 
@@ -315,6 +316,10 @@ void sexos_web_view_load_html(sexos_web_view* view, const char* html, size_t len
     if (!frame)
         return;
     URL base { baseURL ? String::fromUTF8(baseURL) : "about:blank"_s };
+    // WebKit only loads the about: pages it knows (blank, srcdoc). A host's own about:NAME page
+    // is about:blank#NAME to the engine.
+    if (base.protocolIsAbout() && !base.isAboutBlank() && !base.isAboutSrcDoc())
+        base = URL { makeString("about:blank#"_s, base.path()) };
     ResourceResponse response(URL { base }, "text/html"_s, static_cast<long long>(length), "UTF-8"_s);
     SubstituteData data(SharedBuffer::create(std::span { reinterpret_cast<const uint8_t*>(html), length }), URL { base }, WTF::move(response), SubstituteData::SessionHistoryVisibility::Visible);
     frame->loader().load(FrameLoadRequest(*frame, ResourceRequest(WTF::move(base)), WTF::move(data)));

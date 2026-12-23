@@ -69,6 +69,12 @@ def main():
     # A name for the media player whose decoders are the host's (ports/webkit/host/SexOSMedia.cpp).
     edit(wk / "Source/WebCore/platform/graphics/MediaPlayerEnums.h", "    HolePunch,\n", "    HolePunch,\n    SexOS,\n", "    SexOS,\n")
     edit(wk / "Source/WebCore/platform/graphics/MediaPlayer.h", "    HolePunch,\n", "    HolePunch,\n    SexOS,\n", "    SexOS,\n")
+    # A font list that was never filled says so by name (abort() prints the callers on SexOS)
+    # instead of a bare null read.
+    edit(wk / "Source/WebCore/platform/graphics/FontCascadeInlines.h",
+         "inline const Font& FontCascade::primaryFont() const\n{\n",
+         "inline const Font& FontCascade::primaryFont() const\n{\n    RELEASE_ASSERT(m_fonts); // SexOS: a FontCascade used before update()\n",
+         "SexOS: a FontCascade used before update()")
     # The engine's face to the host and its first program build with WebKit.
     edit(wk / "Source/CMakeLists.txt", "if (ENABLE_WEBKIT_LEGACY)\n",
          "if (SEXOS_WEB_HOST_DIR)\n    add_subdirectory(${SEXOS_WEB_HOST_DIR} ${CMAKE_BINARY_DIR}/SexOSWeb)\nendif ()\n\nif (ENABLE_WEBKIT_LEGACY)\n",
