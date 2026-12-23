@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 if [[ $# -ne 3 ]]; then
-    echo "Usage: $0 MESA_25_0_3_TAR_XZ SEXOS_LLVM_SDK NEW_OUTPUT_DIR" >&2
+    echo "Usage: $0 MESA_26_3_3_TAR_XZ SEXOS_LLVM_SDK NEW_OUTPUT_DIR" >&2
     exit 2
 fi
 here=$(cd "$(dirname "$0")" && pwd)
@@ -22,39 +22,26 @@ python3 - "$archive" <<'PY'
 import hashlib, sys
 with open(sys.argv[1], 'rb') as f:
     digest = hashlib.file_digest(f, 'sha256').hexdigest()
-if digest != '5ff426ed6ce0588fd96d18975bdff451ae2ab2fe98b5d1528842ee71ec66711b':
+if digest != '36d5dd6f96244ceb3ab27e93cd20da63c8c57800151d032955d4d7adc81df025':
     raise SystemExit('unexpected Mesa release digest: ' + digest)
 PY
 tar -xf "$archive" -C "$out"
-src="$out/mesa-25.0.3"
-patch -d "$src" -p1 < "$here/sexos-no-libdl.patch"
-patch -d "$src" -p1 < "$here/sexos-time.patch"
-patch -d "$src" -p1 < "$here/sexos-memory-info.patch"
-patch -d "$src" -p1 < "$here/sexos-process-name.patch"
-patch -d "$src" -p1 < "$here/nak-compiler-bindings.patch"
-patch -d "$src" -p1 < "$here/sexos-fourcc.patch"
-patch -d "$src" -p1 < "$here/sexos-instance.patch"
-patch -d "$src" -p1 < "$here/sexos-nak-env.patch"
-cp "$here"/nvkmd_sexos.{c,h} "$here"/sexos-{enumerate.c,enumerate.h,probe-main.c,build-id.ld} "$src/src/nouveau/vulkan/"
-# The whole driver: NVK with the SexOS GPU service back end (ports/mesa/winsys)
-# in place of the Nouveau one. Built by ports/mesa/build_nvk.sh after this script.
+src="$out/mesa-26.3.3"
+# Every SexOS change to Mesa, as one patch: the platform pieces (time, memory,
+# no libdl) and NVK with the SexOS GPU service back end (ports/mesa/winsys) in
+# place of the Nouveau one. Built by ports/mesa/build_nvk.sh after this script.
 patch -d "$src" -p1 < "$repo/ports/mesa/patches/sexos-nvk-full.patch"
+cp "$here/sexos-build-id.ld" "$src/src/nouveau/vulkan/"
 mkdir "$src/src/nouveau/vulkan/nvkmd/sexos"
 cp "$repo/ports/mesa/loader/sexos_vulkan_api_gen.py" "$src/src/vulkan/util/"
 cp "$here"/../device_info_v2.[ch] "$here"/../identity.h "$src/src/nouveau/vulkan/nvkmd/sexos/"
 cp "$repo"/ports/mesa/winsys/nvkmd_sexos.[ch] "$repo"/ports/mesa/winsys/sexos_nvk_*.[ch] "$src/src/nouveau/vulkan/nvkmd/sexos/"
-mkdir "$src/src/nouveau/vulkan/sexos-pdx"
-cp "$here"/../*.h "$src/src/nouveau/vulkan/sexos-pdx/"
-make -C "$repo/ports/mesa-nvk" TARGET_CC="clang -fPIC" OUT="$out/discovery" "$out/discovery/libsexos_nvk_discovery.a"
 
 # Mesa verifies source_hash in each wrap. An optional pre-fetched cache
 # lets nodownload builds resolve the NAK host proc-macro dependencies.
 if [[ -n ${MESA_WRAP_CACHE:-} ]]; then
     mkdir "$src/subprojects/packagecache"
-    for name in paste proc-macro2 quote syn unicode-ident; do
-        archive_name=$(sed -n 's/^source_filename = //p' "$src/subprojects/$name.wrap")
-        cp "$MESA_WRAP_CACHE/$archive_name" "$src/subprojects/packagecache/"
-    done
+    cp "$MESA_WRAP_CACHE"/* "$src/subprojects/packagecache/"
 fi
 
 # Build an actual Mesa compiler dependency with the same customized std target
@@ -189,7 +176,6 @@ endian = 'little'
 [properties]
 needs_exe_wrapper = true
 sys_root = {q(sdk)}
-sexos_discovery_archive = {q(out/'discovery/libsexos_nvk_discovery.a')}
 pkg_config_libdir = {args([sdk/'lib/pkgconfig', sdk/'share/pkgconfig'])}
 
 [built-in options]
@@ -203,6 +189,19 @@ cpp_link_args = {args(['--sysroot=' + str(sdk), '-L' + str(sdk/'libcxx/lib')])}
 # macros must carry the exact same compiler metadata as target crates.
 (out/'native.ini').write_text('[binaries]\nrust = ' + q(rustc) + '\n')
 PY
+# Mesa's own build-time compilers run on the build machine: mesa_clc turns
+# NVK's OpenCL C helpers into SPIR-V, vtn_bindgen2 turns that into C.
+if ! command -v mesa_clc >/dev/null || ! command -v vtn_bindgen2 >/dev/null; then
+    meson setup "$out/host-tools" "$src" --native-file "$out/native.ini" \
+        --wrap-mode="$wrap_mode" -Dplatforms=[] -Dgallium-drivers=[] -Dvulkan-drivers=[] \
+        -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled \
+        -Dgles2=disabled -Dllvm=enabled -Dmesa-clc=enabled -Dinstall-mesa-clc=true \
+        -Dbuildtype=release -Dbuild-tests=false > "$out/host-tools.log" 2>&1 \
+        || { tail -40 "$out/host-tools.log" >&2; exit 1; }
+    ninja -C "$out/host-tools" src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 \
+        >> "$out/host-tools.log" 2>&1 || { tail -40 "$out/host-tools.log" >&2; exit 1; }
+    export PATH="$out/host-tools/src/compiler/clc:$out/host-tools/src/compiler/spirv:$PATH"
+fi
 unset PKG_CONFIG_PATH CFLAGS CXXFLAGS CPPFLAGS LDFLAGS CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH SDKROOT
 # Meson forwards rustc's JSON target path to libclang as a target triple.
 # Supply Clang's real C ABI and SDK after those generated arguments.
@@ -214,7 +213,7 @@ PYFLAGS
 )
 export BINDGEN_EXTRA_CLANG_ARGS
 printf '%s\n' "$BINDGEN_EXTRA_CLANG_ARGS" > "$out/bindgen-args"
-# Mesa 25.0.3 requires zlib or zstd for its internal disk_cache (`-Dshader-cache=enabled`
+# Mesa requires zlib or zstd for its internal disk_cache (`-Dshader-cache=enabled`
 # fails Meson configure with "Shader Cache requires compression" when both are disabled).
 # Because the SexOS LLVM SDK does not ship zlib/zstd, keep `-Dshader-cache=disabled` here
 # and persist compiled NAK SM86 pipelines via Vulkan's standard VkPipelineCache API
@@ -224,7 +223,8 @@ meson setup "$out/mesa-build" "$src" --cross-file "$out/sexos.ini" --native-file
     -Dvulkan-drivers=nouveau -Dglx=disabled -Degl=disabled -Dgbm=disabled \
     -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled \
     -Dshader-cache=disabled -Dzlib=disabled -Dzstd=disabled -Dexpat=disabled \
-    -Dxmlconfig=disabled -Dbuild-tests=false 2>&1 | tee "$out/configure.log"
+    -Dxmlconfig=disabled -Dbuild-tests=false \
+    -Dmesa-clc=system -Dprecomp-compiler=system 2>&1 | tee "$out/configure.log"
 # Link the exact object built by Mesa so implicit host time symbols cannot pass.
 time_object=src/util/libmesa_util.a.p/os_time.c.o
 ninja -C "$out/mesa-build" "$time_object"
@@ -239,13 +239,3 @@ python3 "$here/cc.py" "$(command -v clang)" \
     -isystem "$sdk/include-c" -mno-red-zone -fPIC "$here/memory-info-smoke.c" \
     "$out/mesa-build/$misc_object" -o "$out/memory-info-smoke"
 ninja -C "$out/mesa-build" -j4 src/nouveau/compiler/libnak_rs.a 2>&1 | tee "$out/nak.log"
-meson compile -C "$out/mesa-build" -j 4 nvk_sexos_probe 2>&1 | tee "$out/build.log"
-
-# Exercise the constructor with Mesa's real NVKMD structures on the build host.
-host_endian=; [[ $(uname) == Darwin ]] || host_endian="-DHAVE_ENDIAN_H -D_GNU_SOURCE -DHAVE_SECURE_GETENV"
-cc -std=gnu11 $host_endian -DHAVE_STRUCT_TIMESPEC -DHAVE_PTHREAD -I"$here/.." \
-    -I"$src/src" -I"$src/include" -I"$src/src/nouveau/vulkan" \
-    -I"$src/src/nouveau/headers" -I"$src/src/vulkan/runtime" -I"$src/src/vulkan/util" \
-    -I"$out/mesa-build/src/vulkan/runtime" -I"$out/mesa-build/src/vulkan/util" \
-    "$here/test-nvkmd.c" "$here/nvkmd_sexos.c" -o "$out/test-nvkmd"
-"$out/test-nvkmd"

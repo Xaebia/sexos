@@ -181,7 +181,9 @@ def main():
     parser.add_argument('--beta', required=True)
     parser.add_argument('--xml', required=True, action='append', dest='xml_files')
     args = parser.parse_args()
-    entrypoints = get_entrypoints_from_xml(args.xml_files, args.beta)
+    # Calls on a CUDA/external compute queue: no Mesa driver makes such a queue.
+    entrypoints = [e for e in get_entrypoints_from_xml(args.xml_files, args.beta)
+                   if e.params[0].type != 'VkExternalComputeQueueNV']
     template = Template(TEMPLATE_SRC)
     with open(args.out_c, 'w', encoding='utf-8') as f:
         f.write(template.render(entrypoints=entrypoints, GLOBAL=GLOBAL))

@@ -4,15 +4,23 @@
  * at device start-up: physical device, device, memory, address space,
  * contexts, pushes, sync objects. */
 #include "nvkmd_sexos.h"
+#include "nv_push.h"
 #include "util/os_time.h"
 #include "vk_device.h"
 #include "vk_log.h"
+#include "vk_physical_device.h"
 
 #include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* nvkmd.c prints command buffers under NVK_DEBUG=push only. */
+void
+vk_push_print(FILE *fp, const struct nv_push *push, const struct nv_device_info *devinfo)
+{
+}
 
 /* ---- what the test needs of Mesa's runtime, without linking all of it ---- */
 VkResult
@@ -172,7 +180,7 @@ static enum sexos_nvk_status svc_open(void *u, struct sexos_nvk_device_facts *f)
    opens++;
    *f = (struct sexos_nvk_device_facts){
       .epoch = 3, .device_id = 0x24dd, .chipset = 0x174,
-      .pci_bus = 1, .sm = 0x86, .gpc_count = 5, .tpc_count = 20, .mp_per_tpc = 2,
+      .pci_bus = 1, .sm = 86, .gpc_count = 5, .tpc_count = 20, .mp_per_tpc = 2,
       .max_warps_per_mp = 64,
       .cls_copy = 0xc7b5, .cls_eng2d = 0x902d, .cls_eng3d = 0xc797, .cls_m2mf = 0xa140,
       .cls_compute = 0xc7c0,
@@ -362,10 +370,13 @@ int main(void)
    assert(nvkmd_ctx_signal(queue, NULL, 1, &sig) == VK_SUCCESS);
    assert(vk_sync_wait(NULL, after, 0, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT);
    /* Wait-any over both returns as soon as the first is done. */
+   const struct vk_sync_type *const sync_types[] = { &nvkmd_sexos_sync_type, NULL };
+   struct vk_physical_device physical = { .supported_sync_types = sync_types };
+   struct vk_device device = { .physical = &physical };
    const struct vk_sync_wait both[2] = { { .sync = after }, { .sync = fence } };
    mu->hold = false;
-   assert(vk_sync_wait_many(NULL, 2, both, VK_SYNC_WAIT_ANY, UINT64_MAX) == VK_SUCCESS);
-   assert(vk_sync_wait_many(NULL, 2, both, VK_SYNC_WAIT_COMPLETE, UINT64_MAX) == VK_SUCCESS);
+   assert(vk_sync_wait_many(&device, 2, both, VK_SYNC_WAIT_ANY, UINT64_MAX) == VK_SUCCESS);
+   assert(vk_sync_wait_many(&device, 2, both, VK_SYNC_WAIT_COMPLETE, UINT64_MAX) == VK_SUCCESS);
    assert(vk_sync_reset(NULL, fence) == VK_SUCCESS);
    assert(vk_sync_wait(NULL, fence, 0, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT);
    assert(vk_sync_signal(NULL, fence, 0) == VK_SUCCESS);

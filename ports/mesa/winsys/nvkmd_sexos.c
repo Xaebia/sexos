@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Mesa NVKMD back end for SexOS.
  *
- * Mirrors src/nouveau/vulkan/nvkmd/nouveau/ (Mesa 25.0.3) operation by
+ * Mirrors src/nouveau/vulkan/nvkmd/nouveau/ (Mesa 26.3.3) operation by
  * operation; where Nouveau issues an ioctl this writes ring records for the
  * GPU service (ports/mesa/NVK_SERVICE_DESIGN.md). */
 #include "nvkmd_sexos.h"
@@ -514,6 +514,9 @@ nvkmd_sexos_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
       }
    }
 
+   /* Every map is the program's own memory, and the GPU snoops the CPU's
+    * caches: NVK must not flush cache lines around it. */
+   flags |= NVKMD_MEM_COHERENT;
    nvkmd_mem_init(&dev->base, &mem->base, &nvkmd_sexos_mem_ops, flags, size_B, mem_align_B);
 
    VkResult result = nvkmd_dev_alloc_va(&dev->base, log_obj, NVKMD_VA_GART, 0 /* pte_kind */,
@@ -752,7 +755,7 @@ nvkmd_sexos_try_create_pdev(struct vk_object_base *log_obj, enum nvk_debug debug
     * 4 GiB of GPU addresses and real engine classes. */
    const bool usable =
       f->epoch != 0 && f->chipset != 0 && f->cls_copy != 0 && f->cls_eng3d != 0 &&
-      f->cls_compute != 0 && f->sm != 0 && f->gpc_count != 0 && f->tpc_count != 0 &&
+      f->cls_compute != 0 && f->sm == 86 /* the limits below */ && f->gpc_count != 0 && f->tpc_count != 0 &&
       f->va_start >= SEXOS_NVK_PAGE && f->va_end > f->va_start &&
       f->va_end - f->va_start >= (UINT64_C(4) << 30) &&
       f->replay_end >= f->replay_start &&
@@ -783,6 +786,13 @@ nvkmd_sexos_try_create_pdev(struct vk_object_base *log_obj, enum nvk_debug debug
       .tpc_count = f->tpc_count,
       .mp_per_tpc = f->mp_per_tpc,
       .max_warps_per_mp = f->max_warps_per_mp,
+      /* SM86 (GA10x), as nouveau_device.c has it: 16 workgroups on one SM and
+       * these shared-memory splits. NAK sizes compute work from the list. */
+      .max_blocks_per_mp = 16,
+      .sm_smem_sizes_kB = { 0, 8, 16, 32, 64, 100 },
+      .sm_smem_size_count = 6,
+      .max_smem_per_wg_kB = 100,
+      .nc_atom_size_B = 64,
       .cls_copy = f->cls_copy,
       .cls_eng2d = f->cls_eng2d,
       .cls_eng3d = f->cls_eng3d,
@@ -803,6 +813,8 @@ nvkmd_sexos_try_create_pdev(struct vk_object_base *log_obj, enum nvk_debug debug
       .has_alloc_tiled = false,
       .has_map_fixed = false,
       .has_overmap = false,
+      /* Needs compressible page kinds on 64 KiB pages from the service. */
+      .has_compression = false,
    };
    pdev->base.bind_align_B = SEXOS_NVK_PAGE;
 
