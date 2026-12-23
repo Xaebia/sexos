@@ -11,7 +11,7 @@ mouse itself when it starts on the frame, with no frame thrown away.
   except the unscaled counts, which go on at the screen's edge. Emptied when a run ends, and
   again if another run is found on it.
 - ABI, new: BOOT memory region 0x4900, slot 268 in every program row (read), slot 898 in
-  Shell (read and write, all 33 rows). Kernel +26 lines, `init_late_input`.
+  Shell (read and write, all 33 rows). Kernel +24 lines, `init_late_input`.
 - `ports/mesa/winsys/sexos_nvk_late.{c,h}`: copies the newest sample into a buffer the
   program made for the GPU, from the driver's wait loop and from a program's own thread. The
   first work of a frame is a small compute shader that takes the sample (pattern:
