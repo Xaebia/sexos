@@ -264,6 +264,20 @@ sexos_web_view* sexos_web_view_create(int width, int height)
     settings.setJavaScriptCanOpenWindowsAutomatically(false);
     settings.setDefaultFontSize(16);
     settings.setDefaultFixedFontSize(13);
+    // Bare WebCore leaves these off; every browser built on it turns them on.
+    settings.setLoadsImagesAutomatically(true);
+    settings.setLocalStorageEnabled(true);
+    settings.setSessionStorageEnabled(true);
+    settings.setLazyImageLoadingEnabled(true);
+    settings.setLazyIframeLoadingEnabled(true);
+    settings.setDownloadAttributeEnabled(true);
+    settings.setInteractiveFormValidationEnabled(true);
+    settings.setNeedsSiteSpecificQuirks(true);
+    settings.setTextAreasAreResizable(true);
+    settings.setUserActivationAPIEnabled(true);
+    settings.setVisualViewportAPIEnabled(true);
+    settings.setCompressionStreamEnabled(true);
+    settings.setMediaCapabilitiesEnabled(true);
 
     RefPtr frame = view->page->localMainFrame();
     frame->createView(view->size, Color::white, { }, false);

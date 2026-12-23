@@ -126,7 +126,7 @@ def main():
    q.key('f2');g['wait'](r'\[prism\.title\] key F2 113\n',k,60)
    time.sleep(1);shot('prism-typed')
    # The toolbar is a page too: Ctrl+L puts the keys into its address field, Enter goes.
-   k=len(t());q.key('ctrl-l');time.sleep(.6)
+   k=len(t());q.cmd('send-key',{'keys':[{'type':'qcode','data':'ctrl'},{'type':'qcode','data':'l'}],'hold-time':40});time.sleep(.6)
    typed(q,'about:start',.08)
    q.key('ret');g['wait'](r'\[prism\.title\] Prism 42\n',k,120)
    time.sleep(1);shot('prism-start')
