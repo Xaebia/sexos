@@ -66,6 +66,7 @@ crates = [
   "apps/shuttle/Cargo.toml",
   "apps/talk/Cargo.toml",
   "apps/view/Cargo.toml",
+  "apps/elopetest/Cargo.toml",
   "apps/heaptest/Cargo.toml",
   "apps/worldprobe/Cargo.toml",
   "apps/bench/Cargo.toml",
@@ -455,6 +456,15 @@ target = "x86_64-sex-app.json"
 manifest = "apps/settings/Cargo.toml"
 source_artifact = "target/x86_64-sex-app/release/settings"
 dest_artifact = "iso_root/programs/tatami"
+
+# elopetest: loads a file into the RTX's memory with and without sex-elope (`run elopetest @/file`, reads only, RTX entry only).
+[[stage]]
+id = "build_elopetest"
+action = "cargo_manifest"
+target = "x86_64-sex-app.json"
+manifest = "apps/elopetest/Cargo.toml"
+source_artifact = "target/x86_64-sex-app/release/elopetest"
+dest_artifact = "iso_root/programs/elopetest"
 
 [[stage]]
 id = "build_heaptest"
