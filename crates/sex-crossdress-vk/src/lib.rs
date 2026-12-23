@@ -263,7 +263,20 @@ impl Bridge {
             "vkWaitSemaphores\0" | "vkWaitSemaphoresKHR\0" | "vkAcquireNextImageKHR\0" => Some(2),
             _ => None,
         };
-        let waited = match wait_slot { Some(w) if self.poll_waits && slots[w] != 0 => Some(core::mem::take(&mut slots[w])), _ => None };
+        // A fence or semaphore wait keeps a short real timeout: a GPU service may publish
+        // how far it got only to a caller that waits (the SexOS NVIDIA service does), and
+        // a wait that only looks would then never see the end. Work the GPU has not
+        // finished does not need the cell's other threads; a wait for something nobody
+        // submitted yet ends after this one millisecond and lets them run.
+        const LOOK_NS: u64 = 1_000_000;
+        let waited = match wait_slot {
+            Some(w) if self.poll_waits && slots[w] != 0 => {
+                let asked = slots[w];
+                slots[w] = if c.name == "vkAcquireNextImageKHR\0" { 0 } else { asked.min(LOOK_NS) };
+                Some(asked)
+            }
+            _ => None,
+        };
         self.retry_ms = None;
         let r = match c.mode {
             Mode::Plain => self.plain(mem, plat, index, &slots),

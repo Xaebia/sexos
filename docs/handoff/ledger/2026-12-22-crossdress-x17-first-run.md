@@ -16,3 +16,11 @@ x17 image v607 ran `crossdress-vk` from fork commit 278bc0b95 on the RTX 3070.
   offer it there.
 - An exit the run loop does not expect now logs `[crossdress.vk.exit]` with its port,
   size, flags, qualification and registers.
+
+Second run, image v611 (523b74e30): the exit and the abort are gone, and waits in
+Wine mode never ended. The bridge turned a program's wait into a look (timeout 0), and
+the NVIDIA service writes a context's completed point to its status page only on a
+kick or inside a held wait call, so a look alone never saw the work finish. Fence and
+semaphore waits now keep one millisecond of real timeout, which takes the held wait
+when the work is on the GPU. Follow-up for the service: publish on completion, so
+`vkGetFenceStatus` alone can see it.
