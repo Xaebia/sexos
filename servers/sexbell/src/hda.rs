@@ -584,7 +584,7 @@ impl Hda {
     }
 
     /// Stops the output stream's DMA engine (`SD_CTL_RUN = 0`), waits for the
-    /// controller to acknowledge the halt, and clears `SD_STS` (W1C).
+    /// controller to acknowledge the halt, and rewinds the ring to its first period.
     pub fn stop_stream(&mut self) -> bool {
         if !self.running { return true; }
         let sd = self.sd;
@@ -595,9 +595,17 @@ impl Hda {
             if i % 64 == 63 { sex_pdx::sys_yield(); }
             core::hint::spin_loop();
         }
-        self.w8(sd + SD_STS, SD_STS_ALL);
-        self.advance();
         self.running = false;
+        // Controllers disagree on where a halted stream goes on: some keep their
+        // place, others begin again at the first period. A stream reset makes both
+        // begin at period 0, where the ring starts over too.
+        if let Err(reason) = self.setup_sd(sd, BDL_AT, RING_AT, PERIODS, STREAM_TAG) {
+            sex_pdx::serial_record!("[bell.hda.dma] rewind=0 reason={}", reason);
+        }
+        self.queued = [false; PERIODS];
+        self.pending = 0;
+        self.tail = 0;
+        self.head = 1;
         if stopped {
             sex_pdx::serial_record!("[bell.hda.dma] run=0");
         } else {
@@ -1004,8 +1012,12 @@ impl Hda {
         true
     }
 
-    /// The period the controller is reading now.
-    fn position(&self) -> usize { (self.r32(self.sd + SD_LPIB) as usize % RING_BYTES) / PERIOD_BYTES }
+    /// The period the controller is reading now. A stopped stream is rewound and will
+    /// begin at period 0, though its position register may still hold the old place.
+    fn position(&self) -> usize {
+        if !self.running { return 0; }
+        (self.r32(self.sd + SD_LPIB) as usize % RING_BYTES) / PERIOD_BYTES
+    }
 
     /// Marks every period the controller has finished as played and zeroes it,
     /// so a ring that runs dry plays silence instead of old sound.
