@@ -276,7 +276,7 @@ impl Vcpu for Native {
                 let words: Vec<String> = top.chunks(8).map(|w| format!("{:#x}", u64::from_le_bytes(w.try_into().unwrap()))).collect();
                 eprintln!("[crossdress.native] stack {}", words.join(" "));
             }
-            eprintln!("[crossdress.native] rax={:#x} rcx={:#x} rdx={:#x} r8={:#x} r9={:#x}", regs.rax, regs.rcx, regs.rdx, regs.r8, regs.r9);
+            eprintln!("[crossdress.native] rax={:#x} rcx={:#x} rdx={:#x} r8={:#x}", regs.rax, regs.rcx, regs.rdx, regs.r8);
             e.reason = 0xFFFF;
         }
         Ok(())
