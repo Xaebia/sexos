@@ -1885,10 +1885,25 @@ index 3f8d03d..f052b5f 100644
     if (nil_format_supports_buffer(&pdev->info, p_format)) {
        features |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
 diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
-index 227e74f..777f1ce 100644
+index 227e74f..f10fc04 100644
 --- a/src/nouveau/vulkan/nvk_cmd_buffer.c
 +++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
-@@ -779,7 +779,7 @@ nvk_CmdBindDescriptorSets2KHR(VkCommandBuffer commandBuffer,
+@@ -398,7 +398,13 @@ nvk_barrier_flushes_waits(VkPipelineStageFlags2 stages,
+       if (vk_pipeline_stage_flags2_has_graphics_shader(stages))
+          barriers |= NVK_BARRIER_RENDER_WFI;
+ 
+-      if (vk_pipeline_stage_flags2_has_compute_shader(stages))
++      /* Ray tracing pipelines and acceleration-structure builds run as
++       * compute dispatches on NVK.
++       */
++      if (vk_pipeline_stage_flags2_has_compute_shader(stages) ||
++          (stages & (VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
++                     VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
++                     VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR)))
+          barriers |= NVK_BARRIER_COMPUTE_WFI;
+    }
+ 
+@@ -779,7 +785,7 @@ nvk_CmdBindDescriptorSets2KHR(VkCommandBuffer commandBuffer,
                                 pBindDescriptorSetsInfo);
     }
  
@@ -1897,7 +1912,7 @@ index 227e74f..777f1ce 100644
        nvk_bind_descriptor_sets(cmd, &cmd->state.cs.descriptors,
                                 pBindDescriptorSetsInfo);
     }
-@@ -845,7 +845,7 @@ nvk_CmdSetDescriptorBufferOffsets2EXT(VkCommandBuffer commandBuffer,
+@@ -845,7 +851,7 @@ nvk_CmdSetDescriptorBufferOffsets2EXT(VkCommandBuffer commandBuffer,
                                          pInfo);
     }
  
@@ -1906,7 +1921,7 @@ index 227e74f..777f1ce 100644
        nvk_set_descriptor_buffer_offsets(cmd, &cmd->state.cs.descriptors,
                                          pInfo);
     }
-@@ -878,7 +878,7 @@ nvk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
+@@ -878,7 +884,7 @@ nvk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
        nvk_bind_embedded_samplers(cmd, &cmd->state.gfx.descriptors, pInfo);
     }
  
@@ -1915,7 +1930,7 @@ index 227e74f..777f1ce 100644
        nvk_bind_embedded_samplers(cmd, &cmd->state.cs.descriptors, pInfo);
     }
  }
-@@ -903,7 +903,7 @@ nvk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
+@@ -903,7 +909,7 @@ nvk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
     if (pPushConstantsInfo->stageFlags & NVK_VK_GRAPHICS_STAGE_BITS)
        nvk_push_constants(cmd, &cmd->state.gfx.descriptors, pPushConstantsInfo);
  
@@ -1924,7 +1939,7 @@ index 227e74f..777f1ce 100644
        nvk_push_constants(cmd, &cmd->state.cs.descriptors, pPushConstantsInfo);
  }
  
-@@ -966,7 +966,7 @@ nvk_CmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer,
+@@ -966,7 +972,7 @@ nvk_CmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer,
                                pPushDescriptorSetInfo);
     }
  
@@ -1933,7 +1948,7 @@ index 227e74f..777f1ce 100644
        nvk_push_descriptor_set(cmd, &cmd->state.cs.descriptors,
                                pPushDescriptorSetInfo);
     }
-@@ -1155,6 +1155,6 @@ nvk_CmdPushDescriptorSetWithTemplate2KHR(
+@@ -1155,6 +1161,6 @@ nvk_CmdPushDescriptorSetWithTemplate2KHR(
  
     /* We don't know the actual set of stages here so assume everything */
     nvk_cmd_dirty_cbufs_for_descriptors(cmd, NVK_VK_GRAPHICS_STAGE_BITS |
