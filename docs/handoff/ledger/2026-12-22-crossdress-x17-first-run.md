@@ -31,3 +31,11 @@ on exit 10: CPUID always leaves a VT-x guest and the run loop had no answer. It 
 gives Drag's CPUID policy (no AVX or XSAVE: only FXSAVE state is switched between a
 cell's threads). The test host's vCPU makes CPUID fault too (ARCH_SET_CPUID), so the
 tests see the same masked CPU.
+
+Later runs (v613, v614): VKD3D asked for `vkEnumerateInstanceLayerProperties`, which a
+bare driver lacks (the bridge answers: no layers). Both games then stopped in
+`vkCreateSwapchainKHR` on Mesa's `reqs.size <= info->linear_size`
+(wsi_common.c): at 850x511 the swap chain's copy buffer is 1,737,400 bytes, not a
+multiple of NVK's 16-byte buffer alignment, and the CPU-image path passes a size
+alignment of 1. On SexOS it is now whole pages (ports/mesa patch). Every earlier
+check used 624x358, whose size happens to divide.
