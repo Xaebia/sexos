@@ -249,7 +249,8 @@ fn sampled(shapes: &[Shape; 7], i: i32) -> ([[f32; 4]; VECTORS], [[f32; 4]; 2]) 
         let place = |k: u32| p.map(|v| (v << l3) >> k);
         let (a, b) = (solid.linear(near, 0, place(near)), solid.linear(near + 1, 0, place(near + 1)));
         let (e, f) = (solid.filter_slack(near, place(near)), solid.filter_slack(near + 1, place(near + 1)));
-        slack[1] = core::array::from_fn(|c| e[c].max(f[c]).max((a[c] - b[c]).abs() / 128.0));
+        // The levels' own errors, then the blend's: its weight has 1/256 steps too.
+        slack[1] = core::array::from_fn(|c| e[c].max(f[c]) + (a[c] - b[c]).abs() / 128.0);
         core::array::from_fn(|c| (a[c] + b[c]) * 0.5)
     };
     let l5 = level % 5;
