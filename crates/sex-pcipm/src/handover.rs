@@ -204,6 +204,8 @@ impl<const N: usize> Table<N> {
     pub fn held_rows(&self) -> u32 {
         self.rows.iter().enumerate().fold(0, |m, (i, r)| if r.as_ref().is_some_and(|r| r.lease.state() == State::Held) { m | 1 << i } else { m })
     }
+    /// Some lease is held: a driver owns its device (the restart path records this).
+    pub fn any_held(&self) -> bool { self.rows.iter().flatten().any(|r| r.lease.state() == State::Held) }
     /// (a lease is enrolled in the group, one of them is held).
     pub fn group_state(&self, group: u8) -> (bool, bool) {
         self.rows.iter().flatten().filter(|r| r.group == group).fold((false, false), |s, r| (true, s.1 || r.lease.state() == State::Held))
@@ -375,5 +377,17 @@ mod tests {
         assert_eq!(t.held_rows(), 0b10);
         t.release(54, 2).unwrap();
         assert_eq!(t.held_rows(), 0);
+    }
+
+    #[test]
+    fn any_held_follows_every_row() {
+        let mut t: Table<4> = Table::new();
+        assert!(!t.any_held());
+        t.enroll(53, 1, 1, false, true).unwrap();
+        assert!(!t.any_held());
+        t.enroll(54, 2, 1, true, true).unwrap();
+        assert!(t.any_held());
+        t.release(54, 2).unwrap();
+        assert!(!t.any_held());
     }
 }
