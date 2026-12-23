@@ -2207,3 +2207,21 @@ fn rays_draw_a_picture() {
     let colors: std::collections::BTreeSet<u32> = p.pixels.iter().map(|w| w >> 4 & 0x0f_0f0f).collect();
     assert!(colors.len() > 100, "{}", colors.len());
 }
+
+/// Test only: every trial runs here, whatever the RTX says to it.
+#[test]
+fn trials_run() {
+    use sex_satin::{device::Device, trials};
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    // The later ones have headers the simulator would not take.
+    for t in &trials::TRIANGLES[..11] {
+        let mut dev = Device::new(SimQueue(Gpu::new()), VA, 6 << 20, setup).unwrap();
+        println!("{} {:?}", t.name, trials::triangle(&mut dev, t));
+    }
+    let n = trials::atomics().unwrap();
+    println!("{n} atomics");
+    for only in [None, Some(n), Some(0), Some(1), Some(n - 1)] {
+        let mut dev = Device::new(SimQueue(Gpu::new()), VA, 6 << 20, setup).unwrap();
+        trials::atomic(&mut dev, trials::Atomics { only, groups: 32 }).unwrap();
+    }
+}

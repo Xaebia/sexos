@@ -1148,6 +1148,20 @@ built! {
     resolve_vert,
     /// Averages four samples a pixel.
     resolve_frag,
+    /// Test only.
+    tiny_vert,
+    /// Test only.
+    tint_vert,
+    /// Test only.
+    tiny_frag,
+    /// Test only.
+    smooth_frag,
+    /// Test only.
+    flat_frag,
+    /// Test only.
+    place_frag,
+    /// Test only.
+    kill_frag,
     /// Three colors of different kinds, and a depth.
     targets_frag,
     /// Implicit levels, bias, derivatives, a depth of its own.

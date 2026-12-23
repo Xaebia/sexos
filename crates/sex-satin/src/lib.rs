@@ -18,6 +18,7 @@ pub mod device;
 pub mod dispatch;
 pub mod draw;
 pub mod draw_check;
+pub mod trials;
 pub mod heap;
 pub mod image;
 pub mod image_check;
