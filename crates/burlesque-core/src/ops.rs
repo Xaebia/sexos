@@ -734,6 +734,27 @@ pub fn inspect_deck_json(deck: &Deck) -> String {
                         .with("cols", tbl.cols)
                         .with("cells", rows_arr);
                 }
+                SlideElement::Chart(ch) => {
+                    let d = &ch.data;
+                    let mut cats = JsonValue::arr();
+                    for c in &d.categories {
+                        cats.push(JsonValue::from(c.as_str()));
+                    }
+                    let mut series = JsonValue::arr();
+                    for sr in &d.series {
+                        let mut vals = JsonValue::arr();
+                        for v in &sr.values {
+                            vals.push(JsonValue::from(*v as f32));
+                        }
+                        series.push(JsonValue::obj().with("name", sr.name.as_str()).with("values", vals));
+                    }
+                    e_obj = e_obj
+                        .with("kind", "chart")
+                        .with("chart_kind", format!("{:?}", d.kind).to_lowercase())
+                        .with("title", d.title.as_deref())
+                        .with("categories", cats)
+                        .with("series", series);
+                }
                 SlideElement::Code(cb) => {
                     e_obj = e_obj
                         .with("kind", "code")

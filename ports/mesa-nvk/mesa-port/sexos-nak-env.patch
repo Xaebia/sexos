@@ -1,0 +1,17 @@
+diff --git a/src/nouveau/compiler/nak/api.rs b/src/nouveau/compiler/nak/api.rs
+index 86dc11d..3c43dd7 100644
+--- a/src/nouveau/compiler/nak/api.rs
++++ b/src/nouveau/compiler/nak/api.rs
+@@ -33,6 +33,12 @@ pub struct Debug {
+ 
+ impl Debug {
+     fn new() -> Debug {
++        // SexOS: the driver archive carries its own private copy of std, whose
++        // environment the program never initialises (its getenv unwraps None and
++        // panics), so NAK takes no flags from the environment there.
++        if cfg!(target_os = "hermit") {
++            return Debug { flags: 0 };
++        }
+         let debug_var = "NAK_DEBUG";
+         let debug_str = match env::var(debug_var) {
+             Ok(s) => s,

@@ -84,7 +84,7 @@ pub struct Task {
     pub(crate) wait_deadline: self_wait::Deadline,
     /// x87/SSE registers while the task is off-core (see crate::fpu). Its own heap
     /// block, so a Task stays small wherever it is built or copied (#427).
-    fpu: alloc::boxed::Box<crate::fpu::FpuState>,
+    fpu: &'static mut crate::fpu::FpuState,
     /// The core this task runs on, when not its domain's (a program's workers);
     /// u32::MAX means `smp::home_core` of its domain.
     pub home: AtomicU32,
@@ -101,18 +101,34 @@ pub struct Task {
 
 static FPU_INIT: crate::fpu::FpuState = crate::fpu::FpuState::INIT;
 /// A reset save area, copied straight into the heap: never a temporary on the stack.
-fn fresh_fpu() -> alloc::boxed::Box<crate::fpu::FpuState> {
-    let mut b = alloc::boxed::Box::<crate::fpu::FpuState>::new_uninit();
-    unsafe { ptr::copy_nonoverlapping(&FPU_INIT, b.as_mut_ptr(), 1); b.assume_init() }
+/// Memory a task keeps for good (its kernel stack, its register area), carved from
+/// 2 MiB blocks. A heap allocation with an alignment for each left a hole in the heap's
+/// free list every time, and every later allocation walked them all: 858 ms of BOOT for
+/// the x17's 4,096 program records (image v532), 264 ms with only the stacks carved (v536).
+fn carve(bytes: u64, align: u64) -> u64 {
+    static BLOCK: spin::Mutex<(u64, u64)> = spin::Mutex::new((0, 0));
+    let mut block = BLOCK.lock();
+    let mut base = block.0.next_multiple_of(align);
+    if block.1 < base + bytes {
+        let size = bytes.max(2 << 20) as usize;
+        let layout = core::alloc::Layout::from_size_align(size, 4096).expect("KSTACK_LAYOUT");
+        base = unsafe { alloc::alloc::alloc_zeroed(layout) } as u64;
+        assert!(base != 0, "KSTACK_OUT_OF_MEMORY");
+        block.1 = base + size as u64;
+    }
+    block.0 = base + bytes;
+    base
+}
+fn fresh_fpu() -> &'static mut crate::fpu::FpuState {
+    let area = carve(core::mem::size_of::<crate::fpu::FpuState>() as u64, 64) as *mut crate::fpu::FpuState;
+    unsafe { ptr::copy_nonoverlapping(&FPU_INIT, area, 1); &mut *area }
 }
 static GUARDED_STACKS: AtomicU32 = AtomicU32::new(0);
 /// A zeroed kernel stack (never freed) with an unmapped page below it: an overflow
 /// faults into the double-fault IST instead of writing over its heap neighbour.
 /// Returns the top. The guard is skipped where the heap is not mapped by 4 KiB leaves.
 fn guarded_kernel_stack(bytes: usize) -> u64 {
-    let layout = core::alloc::Layout::from_size_align(bytes + 4096, 4096).expect("KSTACK_LAYOUT");
-    let base = unsafe { alloc::alloc::alloc_zeroed(layout) } as u64;
-    assert!(base != 0, "KSTACK_OUT_OF_MEMORY");
+    let base = carve(bytes as u64 + 4096, 4096);
     if let Some(leaf) = crate::boot_memory::existing_leaf_address(base) {
         unsafe { ptr::write_volatile(leaf as *mut u64, ptr::read_volatile(leaf as *const u64) & !1); }
         x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(base));
@@ -143,7 +159,7 @@ impl Task {
     /// (`rearm`), which keeps only its kernel stack and FPU block. A field added to `Task`
     /// is therefore reset on a restart without anyone remembering to (K2d).
     fn on_stack(id: u32, entry_point: u64, stack_top: u64, pd: &ProtectionDomain, (cs, ss, rflags): (u64, u64, u64),
-                kstack_alloc_top: u64, kstack_bytes: usize, fpu: alloc::boxed::Box<crate::fpu::FpuState>) -> Self {
+                kstack_alloc_top: u64, kstack_bytes: usize, fpu: &'static mut crate::fpu::FpuState) -> Self {
         let pkru = pd.current_pkru_mask.load(Ordering::SeqCst);
         // Pre-seed kstack with IRETQ frame + Dummy Error + GPR zeros.
         // Layout low→high: [r15=0..rax=0][dummy=0][RIP][CS][RFLAGS][RSP][SS]

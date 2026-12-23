@@ -57,15 +57,18 @@ impl Service {
         source = (ROOT / 'servers/sexnet/src/main.rs').read_text()
         self.assertLess(source.index('restriction.initialize('), source.index('    command_probe();'))
         owner = function(source, 'fn network_owner(')
-        self.assertLess(owner.index('restricted::denied(caller)'), owner.index('for slot'))
+        # The denial check comes before any app lifecycle slot lookup (a slot loop or
+        # the catalog lookup by target).
+        lookup = owner.index('for slot') if 'for slot' in owner else owner.index('by_target(caller)')
+        self.assertLess(owner.index('restricted::denied(caller)'), lookup)
         intake = source.index('        if restriction.message(')
         self.assertLess(intake, source.index('app_custody.reborn', intake))
         self.assertLess(intake, source.index('web.handle(', intake))
         self.assertIn('req.caller_task==3&&!restricted::denied(req.arg0 as u32)', source)
         self.assertIn('let pending=restriction.pending()||preparing||polling||reply_pending||seed.busy();', source)
         self.assertIn('if restricted::denied(pd)||pdx_reply(pd,word)==0', source)
-        # Existing bounded wait is retained (2 ticks active, 16 ticks idle Wi-Fi PS guarded on !restriction.pending()); this hook adds no wait implementation.
-        self.assertIn('if wifi_transport&&!restriction.pending()&&!preparing&&!reply_pending&&!seed.busy()&&wifi.as_ref().is_some_and(|w|w.idle_quiet(sex_pdx::get_ticks())){', source)
+        # Existing bounded wait is retained (2 ticks active, 64 ticks idle Wi-Fi / 10 ticks IRQ-armed guarded on !restriction.pending()); this hook adds no wait implementation.
+        self.assertIn('if wifi_transport&&!restriction.pending()&&!preparing&&!reply_pending&&!seed.busy(){', source)
         self.assertIn('sex_pdx::sys_wait_self_ticks(2).expect("BOOT_SELF_WAIT_AUTHORITY")', source)
         self.assertIn('if timed_waits<=32||timed_waits.is_power_of_two()', source)
 

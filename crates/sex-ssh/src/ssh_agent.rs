@@ -577,6 +577,40 @@ impl SshAgent {
         let reply = self.handle_message(msg, now_secs, consent);
         Ok(encode_reply(&reply))
     }
+
+    /// Lists visible public identities via the agent wire protocol (`SSH_AGENTC_REQUEST_IDENTITIES`).
+    pub fn list_identities(&mut self, now_secs: u64) -> Vec<AgentIdentity> {
+        let req = encode_packet(&AgentMsg::RequestIdentities);
+        let mut deny = DenyAllCollar;
+        let Ok(resp) = self.handle_packet(&req, now_secs, &mut deny) else {
+            return Vec::new();
+        };
+        match decode_reply(&resp) {
+            Ok((AgentReply::IdentitiesAnswer(ids), _)) => ids,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Requests an SSH wire signature via `SSH_AGENTC_SIGN_REQUEST`. Returns `None` if locked,
+    /// expired, unknown, or rejected by `consent`.
+    pub fn sign_wire(
+        &mut self,
+        key_blob: &[u8],
+        data: &[u8],
+        now_secs: u64,
+        consent: &mut dyn CollarConsent,
+    ) -> Option<Vec<u8>> {
+        let req = encode_packet(&AgentMsg::SignRequest {
+            key_blob: key_blob.to_vec(),
+            data: data.to_vec(),
+            flags: 0,
+        });
+        let resp = self.handle_packet(&req, now_secs, consent).ok()?;
+        match decode_reply(&resp).ok()?.0 {
+            AgentReply::SignResponse { signature } => Some(signature),
+            _ => None,
+        }
+    }
 }
 
 /// Frames a raw payload with a 4-byte big-endian length prefix.

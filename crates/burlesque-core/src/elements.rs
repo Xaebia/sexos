@@ -458,6 +458,7 @@ pub enum SlideElement {
     Image(ImageElement),
     Table(TableElement),
     Code(CodeBlock),
+    Chart(crate::chart::ChartElement),
 }
 
 impl SlideElement {
@@ -468,6 +469,7 @@ impl SlideElement {
             SlideElement::Image(img) => img.bounds,
             SlideElement::Table(t) => t.bounds,
             SlideElement::Code(c) => c.bounds,
+            SlideElement::Chart(c) => c.bounds,
         }
     }
 
@@ -478,6 +480,7 @@ impl SlideElement {
             SlideElement::Image(img) => img.bounds = bounds,
             SlideElement::Table(t) => t.bounds = bounds,
             SlideElement::Code(c) => c.bounds = bounds,
+            SlideElement::Chart(c) => c.bounds = bounds,
         }
     }
 
@@ -488,6 +491,7 @@ impl SlideElement {
             SlideElement::Image(img) => img.magic_key.as_deref(),
             SlideElement::Table(t) => t.magic_key.as_deref(),
             SlideElement::Code(c) => c.magic_key.as_deref(),
+            SlideElement::Chart(c) => c.magic_key.as_deref(),
         }
     }
 
@@ -498,6 +502,7 @@ impl SlideElement {
             SlideElement::Image(img) => img.magic_key = key,
             SlideElement::Table(t) => t.magic_key = key,
             SlideElement::Code(c) => c.magic_key = key,
+            SlideElement::Chart(c) => c.magic_key = key,
         }
     }
 

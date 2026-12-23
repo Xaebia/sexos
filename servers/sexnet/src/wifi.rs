@@ -113,6 +113,9 @@ pub struct Wifi {
     /// The passphrase for the next join (`wifi_status::PASSWORD`), wiped when used.
     password: [u8; ws::PASSWORD_MAX],
     password_len: usize,
+    /// Opt-in Wi-Fi dynamic PS + D0i3 (`wifi_status::TUNE_PS`, Spindle `wifi ps on|off`).
+    /// Strictly default-OFF on boot until x17 Tether idle + 100 MiB LAN throughput receipts pass.
+    power_save: bool,
     last_ps_mode: Option<wlink::PowerMode>,
     /// Stage W5e: the connection as sexnet's Ethernet link.
     link: Option<Link>,
@@ -134,6 +137,8 @@ pub struct Wifi {
     /// line says it: Spindle's `wifi` shows it (`wifi_status::WHY`), since the boot
     /// log may have moved past that line by the time anyone asks.
     why: Why,
+    /// True when MSI-X interrupt registers (`0x2800..`) are armed rather than legacy/MSI `CSR_INT`.
+    irq_msix: bool,
 }
 
 /// The newest failure's text, cut at `ws::WHY_BYTES`.
@@ -192,6 +197,9 @@ pub static mut PACE: Pace = Pace { polls: 0, busy: 0, frames: 0, max_batch: 0, p
 pub fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
 /// SAFETY of the PACE accessors: sexnet runs one thread.
 pub fn note_turn(cycles: u64) { let p = unsafe { &mut *core::ptr::addr_of_mut!(PACE) }; p.turns += 1; p.turn_cycles += cycles; }
+/// Messages taken while Wi-Fi carries IP, by caller domain (diagnostics, `[wifi.link.now9]`).
+pub static mut MESSAGES: [u32; 64] = [0; 64];
+pub fn note_message(pd: u32) { let m = unsafe { &mut *core::ptr::addr_of_mut!(MESSAGES) }; m[(pd as usize).min(63)] = m[(pd as usize).min(63)].saturating_add(1); }
 pub fn note_sleep(ticks: u64) { let p = unsafe { &mut *core::ptr::addr_of_mut!(PACE) }; p.sleeps += 1; p.sleep_ticks += ticks; }
 
 /// An Ethernet frame's kind: 1 IPv4, 2 ARP, 3 DHCP (IPv4 UDP to or from port 67/68), 0 other.
@@ -363,8 +371,8 @@ impl Wifi {
         };
         sex_pdx::serial_record!("[wifi.prepared] pool={} used={} rx_pages={} bus={:#x}",
             dma.length, bringup.layout.end, context::RX_BUFFERS, bus);
-        Some(Wifi { mmio, trace_next: false, device: identity.product, sub_device, pool, bringup, last: csr::Step::Ready, file, pnvm, hw_rev, rf_id, init: None, last_init: None, scan: None, scans: 0, enabled: true, join: None, joined_ssid: [0; 32], joined_ssid_len: 0, joined_bss: None, joined_rssi: 0, joined_channel: 0, joined_security: 0, dhcp_ip: None, assoc: None, rsna: None, password: [0; ws::PASSWORD_MAX], password_len: 0, last_ps_mode: None, link: None, rx: RxQueue::EMPTY, finished: false,
-            saved: None, restart_at: None, want_join: false, attempts: 0, restarts: 0, settle_until: 0, why: Why::NONE })
+        Some(Wifi { mmio, trace_next: false, device: identity.product, sub_device, pool, bringup, last: csr::Step::Ready, file, pnvm, hw_rev, rf_id, init: None, last_init: None, scan: None, scans: 0, enabled: true, join: None, joined_ssid: [0; 32], joined_ssid_len: 0, joined_bss: None, joined_rssi: 0, joined_channel: 0, joined_security: 0, dhcp_ip: None, assoc: None, rsna: None, password: [0; ws::PASSWORD_MAX], password_len: 0, power_save: false, last_ps_mode: None, link: None, rx: RxQueue::EMPTY, finished: false,
+            saved: None, restart_at: None, want_join: false, attempts: 0, restarts: 0, settle_until: 0, why: Why::NONE, irq_msix: false })
     }
 
     /// True while the chip is busy (starting, scanning, joining) or recovering.
@@ -406,7 +414,7 @@ impl Wifi {
                 // The file parsed in `open`; it is the same read-only bytes.
                 let Ok(fw) = Firmware::parse(self.file) else { self.finished = true; return; };
                 let i = Init::new(self.bringup.boot.chip, &fw, &a, self.pnvm, &self.bringup.layout, self.bringup.base,
-                    &mut self.pool, self.hw_rev, self.rf_id, now_ticks * 1000);
+                    &mut self.pool, self.hw_rev, self.rf_id, now_ticks * 1000).with_power_save(self.power_save);
                 sex_pdx::serial_record!("[wifi.pnvm] source={:?} sections={} bytes={} version={:#x} file={}",
                     i.pnvm.source, i.pnvm.sections, i.pnvm.bytes, i.pnvm.version, self.bringup.boot.chip.pnvm.unwrap_or("none"));
                 self.init = Some(i);
@@ -517,6 +525,7 @@ impl Wifi {
     /// Stops the chip and starts it again from the beginning; a scan follows its init.
     fn restart(&mut self, now_ticks: u64) {
         self.restart_at = None;
+        self.irq_msix = false;
         let stopped = csr::stop(&mut self.mmio);
         self.init = None; self.last_init = None; self.scan = None; self.join = None; self.assoc = None; self.rsna = None;
         self.link = None; self.rx = RxQueue::EMPTY; self.joined_bss = None; self.dhcp_ip = None;
@@ -623,6 +632,7 @@ impl Wifi {
         if !on {
             if !self.enabled { return; }
             self.enabled = false;
+            self.irq_msix = false;
             let _ = csr::stop(&mut self.mmio);
             self.init = None; self.last_init = None; self.scan = None;
             self.join = None; self.assoc = None; self.rsna = None;
@@ -709,7 +719,8 @@ impl Wifi {
                 let family = self.bringup.boot.chip.family;
                 let tx = core::mem::replace(&mut a.tx, TxQueue::new(family));
                 self.rx = RxQueue::EMPTY;
-                self.link = Some(Link::new(tx, a.target, a.me(), family, false).with_rate_control(self.tlc_version()).with_block_ack(self.block_ack_command()));
+                self.link = Some(Link::new(tx, a.target, a.me(), family, false).with_rate_control(self.tlc_version()).with_block_ack(self.block_ack_command()).with_power_save(self.power_save));
+                self.last_ps_mode = None;
                 self.attempts = 0;
                 sex_pdx::serial_record!("[wifi.link.up] security=open rate={:#x}", wlink::DATA_RATE);
             }
@@ -791,9 +802,9 @@ impl Wifi {
         if r.step == rsna::Step::Connected {
             sex_pdx::serial_record!("[wifi.connected] ssid=\"{}\" security=WPA2 ticks={}", ssid, now_ticks);
             self.rx = RxQueue::EMPTY;
-            let (version, command) = (self.tlc_version(), self.block_ack_command());
-            self.link = self.rsna.take().map(|r| r.into_link().with_rate_control(version).with_block_ack(command));
-            self.last_ps_mode = Some(wlink::PowerMode::Cam);
+            let (version, command, power_save) = (self.tlc_version(), self.block_ack_command(), self.power_save);
+            self.link = self.rsna.take().map(|r| r.into_link().with_rate_control(version).with_block_ack(command).with_power_save(power_save));
+            self.last_ps_mode = None;
             self.attempts = 0;
             sex_pdx::serial_record!("[wifi.link.up] security=WPA2 rate={:#x}", wlink::DATA_RATE);
         } else {
@@ -896,8 +907,23 @@ impl Wifi {
     pub fn link_up(&self) -> bool { self.link.as_ref().is_some_and(|l| l.up()) }
     pub fn link_mac(&self) -> Option<[u8; 6]> { self.link.as_ref().map(|l| l.me()) }
     pub fn link_ready(&self) -> bool { self.link.as_ref().is_some_and(|l| l.ready()) }
-    pub fn idle_quiet(&self, now_ticks: u64) -> bool {
-        !self.pending() && self.link.as_ref().is_some_and(|l| l.idle_quiet(now_ticks * 1000))
+    pub fn has_rx_queued(&self) -> bool { self.rx.count > 0 }
+
+    /// Arms MSI-X (`msix = true`) or MSI (`msix = false`) interrupts on the chip.
+    pub fn arm_interrupts(&mut self, msix: bool) -> bool {
+        if msix && self.mmio.length < csr::CSR_MSIX_MIN_BAR_BYTES { return false; }
+        let ok = csr::enable_interrupts(&mut self.mmio, self.bringup.boot.chip.family, msix);
+        if ok { self.irq_msix = msix; }
+        ok
+    }
+    /// Masks and clears chip interrupts.
+    pub fn disarm_interrupts(&mut self) {
+        csr::disarm_interrupts(&mut self.mmio, self.irq_msix);
+        self.irq_msix = false;
+    }
+    /// Acknowledges pending chip interrupt causes and clears MSI-X automask.
+    pub fn acknowledge_interrupts(&mut self) {
+        let _ = csr::acknowledge_interrupts(&mut self.mmio, self.irq_msix);
     }
     /// Logs the link's counters now (`[wifi.link.now]`, `[wifi.link.now2]`): Spindle's
     /// `wifi` shows them, since typing alone can push older lines out of the log's tail.
@@ -925,6 +951,16 @@ impl Wifi {
             let per = |c: u64, n: u64| if n == 0 { 0 } else { c / n };
             sex_pdx::serial_record!("[wifi.link.now8] polls={} busy={} frames={} max_batch={} poll_cycles={} poll_cycles_per_frame={} turns={} turn_cycles={} turn_cycles_per_frame={} sleeps={} sleep_ticks={}",
                 p.polls, p.busy, p.frames, p.max_batch, per(p.poll_cycles, p.polls), per(p.poll_cycles, p.frames), p.turns, per(p.turn_cycles, p.turns), per(p.turn_cycles, p.frames), p.sleeps, p.sleep_ticks);
+        }
+        {
+            // The four domains that sent sexnet the most messages (pd:count), 63 = 63 and up.
+            let m = unsafe { &*core::ptr::addr_of!(MESSAGES) };
+            let mut top = [(0usize, 0u32); 4];
+            for (pd, &n) in m.iter().enumerate() {
+                if let Some(i) = top.iter().position(|&(_, c)| n > c) { top.copy_within(i..3, i + 1); top[i] = (pd, n); }
+            }
+            let total: u64 = m.iter().map(|&n| n as u64).sum();
+            sex_pdx::serial_record!("[wifi.link.now9] messages={} top={}:{} {}:{} {}:{} {}:{}", total, top[0].0, top[0].1, top[1].0, top[1].1, top[2].0, top[2].1, top[3].0, top[3].1);
         }
         let (status, reorder) = l.last_unicast.unwrap_or((0, 0));
         let mut any = false;
@@ -955,6 +991,14 @@ impl Wifi {
             // The saved network (if any) is joined again after the recorded bring-up.
             if on { self.want_join = self.saved.is_some(); self.restart_at = Some(0); } else { crate::hw_trace::finish(); }
             sex_pdx::serial_record!("[wifi.tune] knob=trace on={}", on as u8);
+            return;
+        }
+        if knob == ws::TUNE_PS {
+            self.power_save = on;
+            if let Some(l) = self.link.as_mut() {
+                l.set_power_save(on);
+            }
+            sex_pdx::serial_record!("[wifi.tune] knob=ps on={}", on as u8);
             return;
         }
         let Some(l) = self.link.as_mut() else { return };
@@ -990,7 +1034,7 @@ impl Wifi {
     /// Reads the air into the receive queue, then offers queued frames, oldest
     /// first, to `submit` (the IP stack) until it refuses one; each leaves the queue
     /// when taken. Returns whether a frame was taken. Logs a link loss.
-    pub fn link_receive(&mut self, mut submit: impl FnMut(&[u8]) -> bool) -> bool {
+    pub fn link_receive(&mut self, now_ticks: u64, mut submit: impl FnMut(&[u8]) -> bool) -> bool {
         let (Some(l), Some(i)) = (self.link.as_mut(), self.init.as_mut()) else { return false };
         let before = (l.received, l.dropped);
         let keys = (l.rekey_messages, l.rekeyed);
@@ -1005,7 +1049,7 @@ impl Wifi {
         // SAFETY: sexnet runs one thread, and only this link touches BA_SLOTS.
         let slots = unsafe { &mut *core::ptr::addr_of_mut!(BA_SLOTS) };
         let (t0, had) = (tsc(), q.count as u64 + q.overflow);
-        let up = l.poll_with(&mut self.bringup, &mut i.cmdq, &mut self.mmio, &mut self.pool, sex_pdx::get_ticks() * 1000, Some(slots), |frame| {
+        let up = l.poll_with(&mut self.bringup, &mut i.cmdq, &mut self.mmio, &mut self.pool, now_ticks * 1000, Some(slots), |frame| {
             // Frames to us alone (not broadcast or multicast): on the x17 none were seen.
             if frame[0] & 1 == 0 {
                 q.unicast_in += 1;
@@ -1047,7 +1091,7 @@ impl Wifi {
         if self.last_ps_mode != Some(ps_now) {
             self.last_ps_mode = Some(ps_now);
             let label = match ps_now { wlink::PowerMode::PowerSave => "powersave", wlink::PowerMode::Cam => "cam" };
-            sex_pdx::serial_record!("[wifi.ps] mode={}", label);
+            sex_pdx::serial_record!("[wifi.ps] mode={} enabled={}", label, self.power_save as u8);
         }
         if (l.tx_ok, l.tx_failed) != answered {
             let n = l.tx_ok + l.tx_failed;

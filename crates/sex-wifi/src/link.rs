@@ -329,6 +329,9 @@ pub struct Link {
     pub ba_sessions: u32,
     pub ba_declined: u32,
     pub ba_flushes: u32,
+    /// Opt-in dynamic 802.11 PS (`MAC_PM_POWER_TABLE`). Default `false` (CAM) on boot
+    /// until x17 >1 min idle Tether and 100 MiB LAN throughput receipts pass.
+    ps_enabled: bool,
     ps_config: PowerSaveConfig,
     ps_state: PowerState,
     ps_cooldown_until: u64,
@@ -435,9 +438,15 @@ impl Link {
             rekey: None, rekey_messages: 0, rekeyed: 0, rekey_error: None, reply: None, rate_control: RateControl::Off, rate: DATA_RATE,
             multicast: Setup::Wanted, missed_beacons: 0,
             ba: [None; ba::SESSIONS], ba_command: None, ba_step: BaStep::Idle, addba: [None; 8], ba_delba: None, ba_moved: [0; ba::SESSIONS], ba_sessions: 0, ba_declined: 0, ba_flushes: 0,
-            ps_config: PowerSaveConfig::default(), ps_state: PowerState::Idle(PowerMode::Cam), ps_cooldown_until: 0,
+            ps_enabled: false, ps_config: PowerSaveConfig::default(), ps_state: PowerState::Idle(PowerMode::Cam), ps_cooldown_until: 0,
             last_traffic_us: None, last_sent_seen: 0, window_start_us: 0, window_frames: 0 }
     }
+    /// Opts into dynamic legacy 802.11 PS on this link (default `false` / CAM).
+    pub fn with_power_save(mut self, enabled: bool) -> Self { self.ps_enabled = enabled; self }
+    /// Toggles dynamic legacy 802.11 PS at runtime (turning off restores CAM on next poll).
+    pub fn set_power_save(&mut self, enabled: bool) { self.ps_enabled = enabled; }
+    /// Whether dynamic 802.11 PS is enabled for this link.
+    pub fn power_save_enabled(&self) -> bool { self.ps_enabled }
     /// Answers later key messages with the handshake's state.
     pub fn with_rekey(mut self, r: Rekey) -> Self { self.rekey = Some(r); self }
     /// Hands data rates to the firmware once the link runs, with this version of
@@ -518,8 +527,10 @@ impl Link {
         if self.down.is_some() { return false; }
         let cause = r.read(csr::INT);
         if cause == u32::MAX { self.down = Some(Down::Failed(Failure::Gone)); return false; }
-        if cause & (csr::INT_SW_ERR | csr::INT_HW_ERR) != 0 { self.down = Some(Down::Failed(Failure::Crashed { cause })); return false; }
-        if cause != 0 { r.write(csr::INT, cause); }
+        if cause & 0xffff_fff0 != 0xa5a5_a5a0 {
+            if cause & (csr::INT_SW_ERR | csr::INT_HW_ERR) != 0 { self.down = Some(Down::Failed(Failure::Crashed { cause })); return false; }
+            if cause != 0 { r.write(csr::INT, cause); }
+        }
         let (family, me, bssid, protected) = (self.family, self.me, self.target.bssid, self.protected);
         let (mut freed, mut gone, mut error, mut rate) = (None, None, None, None);
         let (mut tx_ok, mut tx_failed, mut tx_failure) = (0u64, 0u64, None);
@@ -991,11 +1002,11 @@ impl Link {
                 } else { false }
             }
             PowerState::Idle(mode) => {
-                if cmdq.pending.is_some() || now < self.ps_cooldown_until { return true; }
+                if cmdq.pending.is_some() || (mode == PowerMode::Cam && now < self.ps_cooldown_until) { return true; }
                 let idle_us = self.last_traffic_us.map_or(0, |t| now.saturating_sub(t));
                 let want = match mode {
-                    PowerMode::Cam if self.tx.queued == 0 && idle_us >= PS_IDLE_ENTER_US => PowerMode::PowerSave,
-                    PowerMode::PowerSave if self.window_frames >= PS_BURST_FRAMES => PowerMode::Cam,
+                    PowerMode::Cam if self.ps_enabled && self.tx.queued == 0 && idle_us >= PS_IDLE_ENTER_US => PowerMode::PowerSave,
+                    PowerMode::PowerSave if !self.ps_enabled || self.window_frames >= PS_BURST_FRAMES => PowerMode::Cam,
                     _ => return true,
                 };
                 let mut cmd = [0u8; join::MAC_POWER_BYTES];

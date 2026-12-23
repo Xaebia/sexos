@@ -302,6 +302,7 @@ pub fn import_pptx(bytes: &[u8]) -> Result<Deck> {
         };
 
         let mut img_rels = Vec::new();
+        let mut chart_rels: Vec<(String, String)> = Vec::new();
         let mut notes_slide_path = None;
         let mut layout_path = None;
         if let Some(slide_rels_data) = extract_archive_file(&archive, &slide_rels_path, &mut total_extracted) {
@@ -311,7 +312,9 @@ pub fn import_pptx(bytes: &[u8]) -> Result<Deck> {
                         let id = rel.attr("Id").unwrap_or("");
                         let target = rel.attr("Target").unwrap_or("");
                         let rel_type = rel.attr("Type").unwrap_or("");
-                        if rel_type.ends_with("/image") || target.contains("media/") {
+                        if rel_type.ends_with("/chart") {
+                            chart_rels.push((String::from(id), resolve_relative_path(slide_path, target)));
+                        } else if rel_type.ends_with("/image") || target.contains("media/") {
                             let clean_target = resolve_relative_path(slide_path, target);
                             img_rels.push((String::from(id), clean_target));
                         } else if rel_type.ends_with("/notesSlide") || target.contains("notesSlide") {
@@ -391,6 +394,10 @@ pub fn import_pptx(bytes: &[u8]) -> Result<Deck> {
         let mut gf_nodes = Vec::new();
         slide_xml.find_all("graphicFrame", &mut gf_nodes);
         for gf in gf_nodes {
+            if let Some(chart) = parse_pptx_chart(gf, &chart_rels, &archive, &mut total_extracted, slide_emu_w, slide_emu_h, deck.width(), deck.height()) {
+                slide.add_element(SlideElement::Chart(chart));
+                continue;
+            }
             parse_pptx_graphic_frame(gf, slide_emu_w, slide_emu_h, deck.width(), deck.height(), &mut slide);
         }
 
@@ -719,6 +726,84 @@ fn parse_pptx_shape(
     }
 }
 
+/// The part's relationships file: `a/b/c.xml` -> `a/b/_rels/c.xml.rels`.
+fn rels_path(part: &str) -> String {
+    match part.rsplit_once('/') {
+        Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
+        None => format!("_rels/{part}.rels"),
+    }
+}
+
+/// The `r:id`s a part's XML refers to.
+fn rel_ids(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(i) = rest.find("r:id=\"") {
+        rest = &rest[i + 6..];
+        if let Some(e) = rest.find('"') {
+            out.push(String::from(&rest[..e]));
+            rest = &rest[e..];
+        }
+    }
+    out
+}
+
+/// A `<p:graphicFrame>` holding a chart: its numbers, and the chart part (and the
+/// workbook behind it) kept for a faithful save.
+#[allow(clippy::too_many_arguments)]
+fn parse_pptx_chart(
+    gf: &XmlNode,
+    chart_rels: &[(String, String)],
+    archive: &sex_archive::Archive<&[u8]>,
+    total_extracted: &mut usize,
+    emu_w: f32,
+    emu_h: f32,
+    deck_w: f32,
+    deck_h: f32,
+) -> Option<crate::chart::ChartElement> {
+    let mut charts = Vec::new();
+    gf.find_all("chart", &mut charts);
+    let id = charts.iter().find_map(|c| c.attr("id"))?;
+    let (_, path) = chart_rels.iter().find(|(i, _)| i == id)?;
+    let bytes = extract_archive_file(archive, path, total_extracted)?;
+    let xml = String::from(core::str::from_utf8(&bytes).ok()?);
+    let data = crate::chart::parse_chart_xml(&xml)?;
+    let xfrm = gf.child("xfrm");
+    let n = |a: Option<&XmlNode>, k: &str, d: f32| a.and_then(|o| o.attr(k)).and_then(|v| v.parse::<f32>().ok()).unwrap_or(d);
+    let (off, ext) = (xfrm.and_then(|x| x.child("off")), xfrm.and_then(|x| x.child("ext")));
+    let bounds = Rect::new(
+        emu_to_pixels(n(off, "x", 0.0), emu_w, deck_w),
+        emu_to_pixels(n(off, "y", 0.0), emu_h, deck_h),
+        emu_to_pixels(n(ext, "cx", 1000.0), emu_w, deck_w).max(20.0),
+        emu_to_pixels(n(ext, "cy", 1000.0), emu_h, deck_h).max(20.0),
+    );
+    // The workbook behind the chart (externalData), the only part its XML may name.
+    let mut workbook = None;
+    let mut keep = true;
+    let ids = rel_ids(&xml);
+    if !ids.is_empty() {
+        let rels = extract_archive_file(archive, &rels_path(path), total_extracted).and_then(|b| String::from_utf8(b).ok());
+        let rels = rels.as_deref().and_then(|r| XmlNode::parse(r).ok());
+        let external = XmlNode::parse(&xml).ok().and_then(|root| {
+            let mut e = Vec::new();
+            root.find_all("externalData", &mut e);
+            e.first().and_then(|n| n.attr("id")).map(String::from)
+        });
+        for rid in &ids {
+            let target = rels.as_ref().and_then(|r| r.children_named("Relationship").find(|x| x.attr("Id") == Some(rid.as_str())).map(|x| (String::from(x.attr("Type").unwrap_or("")), String::from(x.attr("Target").unwrap_or("")))));
+            match target {
+                Some((ty, t)) if Some(rid) == external.as_ref() && ty.ends_with("/package") => {
+                    workbook = extract_archive_file(archive, &resolve_relative_path(path, &t), total_extracted);
+                    keep &= workbook.is_some();
+                }
+                _ => keep = false,
+            }
+        }
+    }
+    let source = keep.then(|| crate::chart::ChartSource { xml, workbook, data: data.clone() });
+    Some(crate::chart::ChartElement { bounds, data, magic_key: None, source })
+}
+
 fn parse_pptx_graphic_frame(
     gf: &XmlNode,
     emu_w: f32,
@@ -852,6 +937,16 @@ pub fn export_pptx(deck: &Deck) -> Result<Vec<u8>> {
         }
     }
 
+    // Charts go to ppt/charts/chartN.xml; (slide index, element index, N).
+    let mut charts: Vec<(usize, usize, usize)> = Vec::new();
+    for (si, slide) in deck.slides.iter().enumerate() {
+        for (ei, el) in slide.elements.iter().enumerate() {
+            if let SlideElement::Chart(_) = el {
+                charts.push((si, ei, charts.len() + 1));
+            }
+        }
+    }
+
     // 1. [Content_Types].xml
     let mut ct_defaults = String::new();
     let mut ct = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n<Default Extension=\"xml\" ContentType=\"application/xml\"/>\n<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>\n<Override PartName=\"/ppt/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>\n<Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml\"/>\n<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml\"/>\n<Override PartName=\"/ppt/notesMasters/notesMaster1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml\"/>\n");
@@ -870,6 +965,13 @@ pub fn export_pptx(deck: &Deck) -> Result<Vec<u8>> {
             "<Override PartName=\"/ppt/notesSlides/notesSlide{}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml\"/>\n",
             i
         ));
+    }
+    for (_, _, n) in &charts {
+        ct.push_str(&format!("<Override PartName=\"/ppt/charts/chart{n}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawingml.chart+xml\"/>\n"));
+    }
+    let has_workbook = charts.iter().any(|(si, ei, _)| matches!(&deck.slides[*si].elements[*ei], SlideElement::Chart(c) if c.unchanged_source().is_some_and(|s| s.workbook.is_some())));
+    if has_workbook {
+        ct_push_default(&mut ct_defaults, "xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
     }
     ct.push_str(&ct_defaults);
     ct.push_str("</Types>");
@@ -975,6 +1077,15 @@ pub fn export_pptx(deck: &Deck) -> Result<Vec<u8>> {
                     slide_xml.push_str(&format!(
                         "<p:pic><p:nvPicPr><p:cNvPr id=\"{}\" name=\"Picture {}\"/><p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>\n<p:blipFill><a:blip r:embed=\"rIdImg{}\"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>\n<p:spPr><a:xfrm><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"{}\" cy=\"{}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>\n",
                         sp_id, sp_id, k + 1, off_x, off_y, ext_x, ext_y
+                    ));
+                    sp_id += 1;
+                }
+                SlideElement::Chart(ch) => {
+                    let Some(k) = charts.iter().find(|c| c.0 == i && c.1 == ei).map(|c| c.2) else { continue };
+                    let (off_x, off_y, ext_x, ext_y) = frame(&ch.bounds);
+                    slide_xml.push_str(&format!(
+                        "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"{}\" name=\"Chart {}\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>\n<p:xfrm><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"{}\" cy=\"{}\"/></p:xfrm>\n<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" r:id=\"rIdCh{}\"/></a:graphicData></a:graphic></p:graphicFrame>\n",
+                        sp_id, sp_id, off_x, off_y, ext_x, ext_y, k
                     ));
                     sp_id += 1;
                 }
@@ -1097,6 +1208,7 @@ pub fn export_pptx(deck: &Deck) -> Result<Vec<u8>> {
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide\" Target=\"../notesSlides/notesSlide{}.xml\"/>\n<Relationship Id=\"rIdL\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\n{}</Relationships>",
             slide_num,
             media.iter().enumerate().filter(|(_, m)| m.0 == i).map(|(k, m)| format!("<Relationship Id=\"rIdImg{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/{}\"/>\n", k + 1, m.2)).collect::<String>()
+                + &charts.iter().filter(|c| c.0 == i).map(|c| format!("<Relationship Id=\"rIdCh{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"../charts/chart{}.xml\"/>\n", c.2, c.2)).collect::<String>()
         );
         let notes_rel_bytes = notes_rel.into_bytes();
         let notes_rel_len = notes_rel_bytes.len() as u64;
@@ -1117,6 +1229,23 @@ pub fn export_pptx(deck: &Deck) -> Result<Vec<u8>> {
         let notes_slide_len = notes_slide_bytes.len() as u64;
         let notes_slide_path = format!("ppt/notesSlides/notesSlide{}.xml", slide_num);
         builder.add_file(&notes_slide_path, notes_slide_len, 0, sex_archive::VecReader::new(notes_slide_bytes)).map_err(|_| Error::Io)?;
+    }
+
+    // Chart parts: the file's own part while its numbers are unchanged, else written fresh.
+    let accents = (deck.theme.palette.primary_accent, deck.theme.palette.secondary_accent);
+    for (si, ei, n) in &charts {
+        let SlideElement::Chart(ch) = &deck.slides[*si].elements[*ei] else { continue };
+        let (xml, workbook) = match ch.unchanged_source() {
+            Some(src) => (src.xml.clone(), src.workbook.as_deref()),
+            None => (crate::chart::chart_xml(&ch.data, accents), None),
+        };
+        if let Some(book) = workbook {
+            let rid = rel_ids(&xml).into_iter().next().unwrap_or_else(|| String::from("rId1"));
+            let rels = format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/package\" Target=\"../embeddings/Workbook{n}.xlsx\"/></Relationships>", escape_xml(&rid));
+            builder.add_file(&format!("ppt/charts/_rels/chart{n}.xml.rels"), rels.len() as u64, 0, sex_archive::VecReader::new(rels.into_bytes())).map_err(|_| Error::Io)?;
+            builder.add_file(&format!("ppt/embeddings/Workbook{n}.xlsx"), book.len() as u64, 0, sex_archive::VecReader::new(book.to_vec())).map_err(|_| Error::Io)?;
+        }
+        builder.add_file(&format!("ppt/charts/chart{n}.xml"), xml.len() as u64, 0, sex_archive::VecReader::new(xml.into_bytes())).map_err(|_| Error::Io)?;
     }
 
     for m in &media {
@@ -1175,7 +1304,7 @@ fn escape_xml(s: &str) -> String {
 /// What [`roundtrip_selftest`] found: counts after the round trip and the furthest any
 /// element moved (deck pixels).
 #[derive(Clone, Debug, PartialEq)]
-pub struct RoundtripReport { pub slides: usize, pub text_boxes: usize, pub shapes: usize, pub lines: usize, pub tables: usize, pub pictures: usize, pub notes: usize, pub moved_px: f32, pub bytes: usize }
+pub struct RoundtripReport { pub slides: usize, pub text_boxes: usize, pub shapes: usize, pub lines: usize, pub tables: usize, pub pictures: usize, pub notes: usize, pub moved_px: f32, pub bytes: usize, pub charts: usize }
 
 /// A 2x2 RGB PNG for the self test's picture.
 const SELFTEST_PNG: [u8; 71] = [0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0x00,0x00,0x00,0x0d,0x49,0x48,0x44,0x52,0x00,0x00,0x00,0x02,0x00,0x00,0x00,0x02,0x08,0x02,0x00,0x00,0x00,0xfd,0xd4,0x9a,0x73,0x00,0x00,0x00,0x0e,0x49,0x44,0x41,0x54,0x78,0x9c,0x63,0xf8,0xcf,0xc0,0xc0,0x00,0xc3,0x00,0x17,0xf5,0x02,0xfe,0x7e,0x5e,0xb2,0x98,0x00,0x00,0x00,0x00,0x49,0x45,0x4e,0x44,0xae,0x42,0x60,0x82];
@@ -1206,11 +1335,19 @@ pub fn roundtrip_selftest() -> core::result::Result<RoundtripReport, String> {
         let mut t = TableElement::new(Rect::new(200.0, 200.0, 1200.0, 400.0), 2, 3);
         for (r, row) in t.cells.iter_mut().enumerate() { for (c, cell) in row.iter_mut().enumerate() { cell.text = format!("r{r}c{c}"); } }
         s.add_element(SlideElement::Table(t));
+        let mut sales = crate::chart::ChartSeries::new("Sales", alloc::vec![8.2, 3.2, 1.4, 1.2]);
+        sales.color = Some(Color::rgb(0x1F, 0x77, 0xB4));
+        let mut costs = crate::chart::ChartSeries::new("Costs", alloc::vec![4.0, 2.5, 1.0, 0.5]);
+        costs.color = Some(Color::rgb(0xD6, 0x27, 0x28));
+        let cats = ["Q1", "Q2", "Q3", "Q4"].iter().map(|c| String::from(*c)).collect();
+        let mut chart = crate::chart::ChartElement::new(Rect::new(200.0, 640.0, 900.0, 380.0), crate::chart::ChartKind::Column, cats, alloc::vec![sales, costs]);
+        chart.data.title = Some(String::from("Quarter"));
+        s.add_element(SlideElement::Chart(chart));
         s.set_speaker_notes("Second notes");
     }
     let bytes = deck.export_pptx().map_err(|e| format!("save: {e:?}"))?;
     let back = Deck::open_pptx(&bytes).map_err(|e| format!("open: {e:?}"))?;
-    let mut r = RoundtripReport { slides: back.slide_count(), text_boxes: 0, shapes: 0, lines: 0, tables: 0, pictures: 0, notes: 0, moved_px: 0.0, bytes: bytes.len() };
+    let mut r = RoundtripReport { slides: back.slide_count(), text_boxes: 0, shapes: 0, lines: 0, tables: 0, pictures: 0, notes: 0, moved_px: 0.0, bytes: bytes.len(), charts: 0 };
     if back.slide_count() != 2 { return Err(format!("{} slides came back, not 2", back.slide_count())); }
     for (a, b) in deck.slides.iter().zip(&back.slides) {
         if !b.notes().is_empty() { r.notes += 1; }
@@ -1235,6 +1372,11 @@ pub fn roundtrip_selftest() -> core::result::Result<RoundtripReport, String> {
                 SlideElement::Shape(_) => r.shapes += 1,
                 SlideElement::Table(t) => { r.tables += 1; if t.cells[1][2].text != "r1c2" { return Err(String::from("table text changed")); } }
                 SlideElement::Image(i) => { r.pictures += 1; if i.data != SELFTEST_PNG { return Err(String::from("picture bytes changed")); } }
+                SlideElement::Chart(c) => {
+                    r.charts += 1;
+                    let SlideElement::Chart(was) = ea else { return Err(String::from("chart kind changed")) };
+                    if c.data != was.data { return Err(String::from("chart numbers changed")); }
+                }
                 _ => {}
             }
         }
@@ -1250,7 +1392,7 @@ mod roundtrip_tests {
     #[test]
     fn selftest_keeps_everything_in_place() {
         let r = roundtrip_selftest().unwrap();
-        assert_eq!((r.slides, r.text_boxes, r.shapes, r.lines, r.tables, r.pictures, r.notes), (2, 1, 1, 1, 1, 1, 2), "{r:?}");
+        assert_eq!((r.slides, r.text_boxes, r.shapes, r.lines, r.tables, r.pictures, r.notes, r.charts), (2, 1, 1, 1, 1, 1, 2, 1), "{r:?}");
     }
 
     /// The deck PowerPoint itself makes: a master and a layout listed in the
