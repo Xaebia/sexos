@@ -65,8 +65,16 @@ fn pci_write(address: PciAddress, offset: u16, bytes: u8, value: u32) {
         crate::hal::pci::pci_config_write(b, d, f, at, (old & !(mask << shift)) | ((value & mask) << shift));
     }
 }
-/// About a microsecond: a write to the POST port is an ISA bus cycle.
-pub(crate) fn stall_us(us: u64) { for _ in 0..us { unsafe { Port::<u8>::new(0x80).write(0) } } }
+/// Waits by the TSC where CPUID gives its rate. Otherwise one write to the POST port per
+/// microsecond: an ISA bus cycle on old boards, but slower on the x17, where a lease with
+/// one 10 ms PCI power stall took 68 ms of boot (v540 lease marks).
+pub(crate) fn stall_us(us: u64) {
+    let Some(hz) = crate::apic::cpu_clocks().tsc_hz else {
+        return for _ in 0..us { unsafe { Port::<u8>::new(0x80).write(0) } };
+    };
+    let (start, ticks) = (crate::boot_cost::now(), hz / 1_000_000 * us);
+    while crate::boot_cost::now().wrapping_sub(start) < ticks { core::hint::spin_loop() }
+}
 
 
 impl acpi::Handler for Hw {
