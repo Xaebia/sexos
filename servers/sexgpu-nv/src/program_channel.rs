@@ -39,7 +39,7 @@ use sex_gpu_nv::pte::Aperture;
 use super::{
     compute_child::{command_spans, log_allocation_reply, reserve_route_for, CONTEXT_VA},
     graphics_fresh_vas::{
-        read, stage_pages, stop_fresh_gr_channel,
+        read, stage_pages, stop_fresh_gr_channel, GOLDEN_CHANNEL,
     },
     vtd_guard::{self, check_events, GuardClock},
     Bar0,
@@ -1432,6 +1432,17 @@ impl LiveNvkV3<'static> {
                 Err(error) => log!("{} phase=release_teardown slot={} error={:?} claim=retained", LABEL, slot, error),
             }
         }
+        // The golden GR channel (FRESH_CLIENT) was never torn down, and with it alive
+        // the GSP unload RPC went unanswered (x17 v608). GUESS from that run: RM wants
+        // every client's channel gone before UNLOADING_GUEST_DRIVER.
+        let stop = stop_fresh_gr_channel(session, bar0, &mut self.clock, rm_tree::FRESH_CLIENT, GOLDEN_CHANNEL);
+        let quiet = lane_quiet(session, bar0, &mut self.clock, vtd_guard::QUIET_MS);
+        let root = session.free_receipt(bar0, &mut self.clock, rm_tree::FRESH_CLIENT, rm_tree::FRESH_CLIENT);
+        let freed = root.as_ref().is_ok_and(|r| *r == FreeReply::Object {
+            client: rm_tree::FRESH_CLIENT, object: rm_tree::FRESH_CLIENT });
+        let after = lane_quiet(session, bar0, &mut self.clock, vtd_guard::QUIET_MS);
+        log!("{} phase=release_golden client={:#x} stop={:?} quiet={:?} root={:?} freed={} quiet_after={:?}",
+            LABEL, rm_tree::FRESH_CLIENT, stop, quiet.is_ok(), root, freed as u8, after.is_ok());
     }
 }
 
