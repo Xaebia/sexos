@@ -302,14 +302,15 @@ fn main() {
         if n <= 4 || n % 30 == 0 || (n <= 120 && n % 10 == 0) {
             let ticks = ((session.time() - t_before) * 120.0).round() as u32;
             log(&format!(
-                "[fpkit.frame] n={n} t={:.2} {:.1}ms ticks={ticks} session_ms={:.1} blit_ms={:.1} show_ms={:.1} events_ms={events_ms:.1} audio_ms(prev)={audio_ms:.1} {}",
+                "[fpkit.frame] n={n} t={:.2} {:.1}ms ticks={ticks} session_ms={:.1} blit_ms={:.1} show_ms={:.1} events_ms={events_ms:.1} audio_ms={audio_ms:.1}",
                 session.time(),
                 dt * 1000.0,
                 (t1 - t0).as_secs_f64() * 1000.0,
                 (t2 - t1).as_secs_f64() * 1000.0,
                 (t3 - t2).as_secs_f64() * 1000.0,
-                session.timing()
             ));
+            // the renderer's split, on its own line (long lines get cut in the log)
+            log(&format!("[fpkit.time] n={n} {}", session.timing()));
         }
         let ta = Instant::now();
         if let Some(s) = sound.as_mut() {
