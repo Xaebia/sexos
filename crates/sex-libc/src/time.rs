@@ -11,8 +11,13 @@ pub fn set_clock(clock: fn() -> (i64, u64)) {
     unsafe { WALL = Some(clock) };
 }
 
-/// Sets the clock only if the program set none.
+/// Sets the clock only if the program set none. Does nothing in a sex-std program, whose
+/// real clock is already the default: a library's fallback clock (sex-media's, written
+/// for no_std apps) must not replace it, or every C timer already set stops firing.
 pub fn set_clock_default(clock: fn() -> (i64, u64)) {
+    #[cfg(target_os = "hermit")]
+    { let _ = clock; }
+    #[cfg(not(target_os = "hermit"))]
     unsafe { if (*core::ptr::addr_of!(WALL)).is_none() { WALL = Some(clock) } };
 }
 
