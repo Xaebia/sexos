@@ -1,0 +1,545 @@
+// SPDX-License-Identifier: MIT
+/*
+ * RTX speed check for Mesa NVK on SexOS: does the GPU run at full clocks?
+ *
+ * GSP-RM 535.113.01 has no public control that reads clocks, power or
+ * temperature, so this measures them from the outside, round after round:
+ *  - alu: 8 independent fma() chains per thread (32 FMAs per loop pass). The
+ *    FP32 rate gives an SM clock estimate: GA104 SM = 128 FP32 lanes/clock,
+ *    RTX 3070 Laptop = 40 SMs, so MHz = FMA per second / (40 * 128) / 1e6.
+ *    This is a lower bound (loop and issue overhead, and full only when both
+ *    FP32 halves of each SM partition get work).
+ *  - clock: where the driver has VK_KHR_shader_clock, thread 0 of every alu
+ *    workgroup also reads the SM cycle counter and the GPU nanosecond timer
+ *    around its loop, so sm_mhz is the real SM clock under full load, and
+ *    fma_per_sm_clk (the FP32 issue rate, 128 = both halves busy) follows.
+ *  - mem: a grid-stride 16-byte copy between two device-local buffers; bytes
+ *    read + written per second = VRAM bandwidth (peak 448 GB/s at 14 Gbps).
+ * Each phase is timed with GPU timestamps (on SexOS: the service's PTIMER).
+ * Rounds run back to back, so the log shows the clock ramp after idle and any
+ * drop from heat or power limits as the card warms up.
+ *
+ *   run nvk_sexos_speed_check [rounds] [alu_iters]   (default 60 2048)
+ *
+ * Receipts: `[nvk.speed] ...`. Exit: 0 done, 10 no GPU, others = failing step.
+ * Host build (lavapipe): make -C ports/mesa check-speed-host.
+ */
+#ifndef SEXOS_NVK_SPEED_HOST
+#include "sexos_nvk_pdx.h"
+#endif
+#include "sexos_nvk_speed_check_spv.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <vulkan/vulkan.h>
+
+#ifndef SEXOS_NVK_SPEED_HOST
+const struct sexos_nvk_service *sexos_nvk_service_get(void)
+{
+    return sexos_nvk_pdx_service();
+}
+#endif
+
+#define TAG "[nvk.speed]"
+/* RTX 3070 Laptop (GA104): 20 TPCs x 2 SMs, 128 FP32 lanes per SM. */
+#define SM_COUNT 40u
+#define FP32_LANES_PER_SM 128u
+#define LOCAL_SIZE 256u
+#define ALU_GROUPS (SM_COUNT * 64u)          /* 16 resident warps x 4 waves per SM */
+#define ALU_FMA_PER_PASS 32u
+#define MEM_BYTES (64u << 20)                /* per buffer, well above the 4 MiB L2 */
+#define MEM_GROUPS (SM_COUNT * 32u)
+#define MEM_REPEATS 8u
+#define MAX_ROUNDS 1000u
+#define CLK_BYTES (ALU_GROUPS * 32u)        /* per workgroup: cycles start/end, ns start/end */
+
+#define CHECK(call, step, code)                                          \
+    do {                                                                 \
+        VkResult r_ = (call);                                            \
+        if (r_ != VK_SUCCESS) {                                          \
+            printf(TAG " stopped step=%s result=%d\n", step, (int)r_);   \
+            return code;                                                 \
+        }                                                                \
+    } while (0)
+
+static double now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+}
+
+static uint32_t find_memory_type(const VkPhysicalDeviceMemoryProperties *mem,
+                                 uint32_t type_bits, VkMemoryPropertyFlags want)
+{
+    for (uint32_t i = 0; i < mem->memoryTypeCount; i++) {
+        if ((type_bits & (1u << i)) &&
+            (mem->memoryTypes[i].propertyFlags & want) == want)
+            return i;
+    }
+    return UINT32_MAX;
+}
+
+struct buf {
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    VkMemoryPropertyFlags flags;
+};
+
+/* Device-local first; host-visible as a fallback (then mem measures system
+ * memory over PCIe, and the receipt says so). */
+static VkResult make_buffer(VkDevice dev, const VkPhysicalDeviceMemoryProperties *props,
+                            VkDeviceSize size, VkMemoryPropertyFlags first, struct buf *out)
+{
+    VkBufferCreateInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = size,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkResult r = vkCreateBuffer(dev, &bi, NULL, &out->buffer);
+    if (r != VK_SUCCESS)
+        return r;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(dev, out->buffer, &req);
+    const VkMemoryPropertyFlags tries[2] = {
+        first,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    };
+    r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    for (int t = 0; t < 2 && r != VK_SUCCESS; t++) {
+        uint32_t type = find_memory_type(props, req.memoryTypeBits, tries[t]);
+        if (type == UINT32_MAX)
+            continue;
+        VkMemoryAllocateInfo ai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = req.size,
+            .memoryTypeIndex = type,
+        };
+        r = vkAllocateMemory(dev, &ai, NULL, &out->memory);
+        if (r == VK_SUCCESS)
+            out->flags = props->memoryTypes[type].propertyFlags;
+        else
+            printf(TAG " alloc_refused bytes=%" PRIu64 " type=%u flags=%#x result=%d\n",
+                   (uint64_t)req.size, type, props->memoryTypes[type].propertyFlags, (int)r);
+    }
+    if (r != VK_SUCCESS)
+        return r;
+    return vkBindBufferMemory(dev, out->buffer, out->memory, 0);
+}
+
+struct pipe {
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout layout;
+    VkPipeline pipeline;
+};
+
+static VkResult make_pipe(VkDevice dev, const uint32_t *spv, size_t spv_bytes,
+                          uint32_t bindings, uint32_t push_bytes, struct pipe *out)
+{
+    VkDescriptorSetLayoutBinding b[2];
+    for (uint32_t i = 0; i < bindings; i++) {
+        b[i] = (VkDescriptorSetLayoutBinding){
+            .binding = i,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        };
+    }
+    VkDescriptorSetLayoutCreateInfo dsli = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = bindings,
+        .pBindings = b,
+    };
+    VkResult r = vkCreateDescriptorSetLayout(dev, &dsli, NULL, &out->dsl);
+    if (r != VK_SUCCESS)
+        return r;
+    VkPushConstantRange pc = {
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        .size = push_bytes,
+    };
+    VkPipelineLayoutCreateInfo pli = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1,
+        .pSetLayouts = &out->dsl,
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &pc,
+    };
+    r = vkCreatePipelineLayout(dev, &pli, NULL, &out->layout);
+    if (r != VK_SUCCESS)
+        return r;
+    VkShaderModuleCreateInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = spv_bytes,
+        .pCode = spv,
+    };
+    VkShaderModule module;
+    r = vkCreateShaderModule(dev, &si, NULL, &module);
+    if (r != VK_SUCCESS)
+        return r;
+    VkComputePipelineCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = module,
+            .pName = "main",
+        },
+        .layout = out->layout,
+    };
+    r = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &out->pipeline);
+    vkDestroyShaderModule(dev, module, NULL);
+    return r;
+}
+
+static int cmp_double(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+static double median(double *v, uint32_t n)
+{
+    qsort(v, n, sizeof(double), cmp_double);
+    return n ? v[n / 2] : 0.0;
+}
+
+static uint32_t arg_u32(int argc, char **argv, int i, uint32_t dflt, uint32_t lo, uint32_t hi)
+{
+    if (argc <= i)
+        return dflt;
+    unsigned long v = strtoul(argv[i], NULL, 10);
+    return v < lo ? lo : v > hi ? hi : (uint32_t)v;
+}
+
+static double alu_gflops_of(double ns, uint32_t iters)
+{
+    double fma = (double)ALU_GROUPS * LOCAL_SIZE * iters * ALU_FMA_PER_PASS;
+    return ns > 0 ? 2.0 * fma / ns : 0.0;
+}
+
+/* Median over workgroups of (SM cycles / GPU ns) around each group's loop. */
+static double clock_mhz(const uint32_t *w, double *scratch)
+{
+    uint32_t n = 0;
+    for (uint32_t g = 0; g < ALU_GROUPS; g++) {
+        const uint32_t *c = w + g * 8u;
+        uint64_t c0 = c[0] | (uint64_t)c[1] << 32, c1 = c[2] | (uint64_t)c[3] << 32;
+        uint64_t t0 = c[4] | (uint64_t)c[5] << 32, t1 = c[6] | (uint64_t)c[7] << 32;
+        if (c1 > c0 && t1 > t0)
+            scratch[n++] = (double)(c1 - c0) * 1e3 / (double)(t1 - t0);
+    }
+    return median(scratch, n);
+}
+
+int main(int argc, char **argv)
+{
+    const uint32_t rounds = arg_u32(argc, argv, 1, 60, 1, MAX_ROUNDS);
+    const uint32_t iters = arg_u32(argc, argv, 2, 2048, 16, 1u << 20);
+
+    VkApplicationInfo app = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "nvk-speed-check",
+        .apiVersion = VK_API_VERSION_1_3,
+    };
+    VkInstanceCreateInfo ii = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &app,
+    };
+    VkInstance instance;
+    CHECK(vkCreateInstance(&ii, NULL, &instance), "instance", 1);
+
+    VkPhysicalDevice gpu = VK_NULL_HANDLE;
+    uint32_t count = 1;
+    VkResult er = vkEnumeratePhysicalDevices(instance, &count, &gpu);
+    if (er != VK_SUCCESS && er != VK_INCOMPLETE) {
+        printf(TAG " stopped step=enumerate result=%d\n", (int)er);
+        return 2;
+    }
+    if (count == 0) {
+        printf(TAG " no GPU offered to this program\n");
+        return 10;
+    }
+
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(gpu, &props);
+    VkPhysicalDeviceMemoryProperties mem_props;
+    vkGetPhysicalDeviceMemoryProperties(gpu, &mem_props);
+    VkQueueFamilyProperties qf[8];
+    uint32_t qf_count = 8;
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &qf_count, qf);
+    uint32_t family = UINT32_MAX;
+    for (uint32_t i = 0; i < qf_count && family == UINT32_MAX; i++)
+        if (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT)
+            family = i;
+    if (family == UINT32_MAX) {
+        printf(TAG " stopped step=queue_family families=%u\n", qf_count);
+        return 3;
+    }
+    const uint32_t ts_bits = qf[family].timestampValidBits;
+    const double ts_period = props.limits.timestampPeriod;
+    printf(TAG " device name=\"%s\" vendor=%#x id=%#x ts_period_ns=%.3f ts_bits=%u rounds=%u alu_iters=%u"
+           " sms_assumed=%u\n",
+           props.deviceName, props.vendorID, props.deviceID, ts_period, ts_bits, rounds, iters,
+           SM_COUNT);
+
+    VkPhysicalDeviceShaderClockFeaturesKHR clock_features = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR,
+    };
+    VkPhysicalDeviceFeatures2 features2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = &clock_features,
+    };
+    vkGetPhysicalDeviceFeatures2(gpu, &features2);
+    const int have_clock = clock_features.shaderSubgroupClock && clock_features.shaderDeviceClock;
+    clock_features.pNext = NULL;
+    printf(TAG " shader_clock subgroup=%u device=%u -> %s\n", clock_features.shaderSubgroupClock,
+           clock_features.shaderDeviceClock, have_clock ? "real sm_mhz" : "estimate only");
+
+    float priority = 1.0f;
+    VkDeviceQueueCreateInfo qi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = family,
+        .queueCount = 1,
+        .pQueuePriorities = &priority,
+    };
+    VkDeviceCreateInfo di = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext = have_clock ? &clock_features : NULL,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &qi,
+    };
+    VkDevice dev;
+    CHECK(vkCreateDevice(gpu, &di, NULL, &dev), "device", 4);
+    VkQueue queue;
+    vkGetDeviceQueue(dev, family, 0, &queue);
+
+    struct buf alu_out, src, dst;
+    const VkMemoryPropertyFlags local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    struct buf clk = { 0 };
+    CHECK(make_buffer(dev, &mem_props, (VkDeviceSize)ALU_GROUPS * LOCAL_SIZE * 4u, local, &alu_out),
+          "alu_buffer", 5);
+    CHECK(make_buffer(dev, &mem_props, MEM_BYTES, local, &src), "src_buffer", 6);
+    CHECK(make_buffer(dev, &mem_props, MEM_BYTES, local, &dst), "dst_buffer", 7);
+    const uint32_t *clk_words = NULL;
+    if (have_clock) {
+        CHECK(make_buffer(dev, &mem_props, CLK_BYTES, host, &clk), "clock_buffer", 21);
+        if (!(clk.flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+            printf(TAG " stopped step=clock_buffer_not_host_visible flags=%#x\n", clk.flags);
+            return 22;
+        }
+        void *mapped = NULL;
+        CHECK(vkMapMemory(dev, clk.memory, 0, CLK_BYTES, 0, &mapped), "clock_map", 23);
+        clk_words = mapped;
+    }
+    const int vram = (src.flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                     (dst.flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    printf(TAG " buffers mem_mib=%u each src_flags=%#x dst_flags=%#x mem=%s\n",
+           MEM_BYTES >> 20, src.flags, dst.flags, vram ? "vram" : "host");
+
+    struct pipe alu, mem;
+    if (have_clock)
+        CHECK(make_pipe(dev, speed_aluclk_spv, sizeof(speed_aluclk_spv), 2, 8, &alu), "alu_pipeline", 8);
+    else
+        CHECK(make_pipe(dev, speed_alu_spv, sizeof(speed_alu_spv), 1, 8, &alu), "alu_pipeline", 8);
+    CHECK(make_pipe(dev, speed_mem_spv, sizeof(speed_mem_spv), 2, 4, &mem), "mem_pipeline", 9);
+
+    VkDescriptorPoolSize ps = { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 4 };
+    VkDescriptorPoolCreateInfo dpi = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 2,
+        .poolSizeCount = 1,
+        .pPoolSizes = &ps,
+    };
+    VkDescriptorPool dpool;
+    CHECK(vkCreateDescriptorPool(dev, &dpi, NULL, &dpool), "descriptor_pool", 11);
+    VkDescriptorSetLayout layouts[2] = { alu.dsl, mem.dsl };
+    VkDescriptorSet sets[2];
+    VkDescriptorSetAllocateInfo dsa = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = dpool,
+        .descriptorSetCount = 2,
+        .pSetLayouts = layouts,
+    };
+    CHECK(vkAllocateDescriptorSets(dev, &dsa, sets), "descriptor_sets", 12);
+    /* set 0: alu out (+ clock record), set 1: src, dst */
+    VkDescriptorBufferInfo dbi[4] = {
+        { .buffer = alu_out.buffer, .range = VK_WHOLE_SIZE },
+        { .buffer = src.buffer, .range = VK_WHOLE_SIZE },
+        { .buffer = dst.buffer, .range = VK_WHOLE_SIZE },
+        { .buffer = clk.buffer, .range = VK_WHOLE_SIZE },
+    };
+    const uint32_t set_of[4] = { 0, 1, 1, 0 }, binding_of[4] = { 0, 0, 1, 1 };
+    VkWriteDescriptorSet w[4];
+    for (int i = 0; i < 4; i++) {
+        w[i] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = sets[set_of[i]],
+            .dstBinding = binding_of[i],
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &dbi[i],
+        };
+    }
+    vkUpdateDescriptorSets(dev, have_clock ? 4 : 3, w, 0, NULL);
+
+    /* 4 timestamps: alu begin/end, mem begin/end. */
+    VkQueryPool qp = VK_NULL_HANDLE;
+    if (ts_bits) {
+        VkQueryPoolCreateInfo qpi = {
+            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = VK_QUERY_TYPE_TIMESTAMP,
+            .queryCount = 4,
+        };
+        CHECK(vkCreateQueryPool(dev, &qpi, NULL, &qp), "query_pool", 13);
+    }
+
+    VkCommandPoolCreateInfo cpi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .queueFamilyIndex = family,
+    };
+    VkCommandPool cpool;
+    CHECK(vkCreateCommandPool(dev, &cpi, NULL, &cpool), "command_pool", 14);
+    VkCommandBuffer cmd[2];
+    VkCommandBufferAllocateInfo cba = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = cpool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 2,
+    };
+    CHECK(vkAllocateCommandBuffers(dev, &cba, cmd), "command_buffers", 15);
+
+    const VkMemoryBarrier barrier = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+    };
+    const uint32_t vec4s = MEM_BYTES / 16u;
+    const struct { uint32_t iters; float seed; } alu_push = { iters, 0.5f };
+
+    /* cmd[0] = alu phase, cmd[1] = mem phase: separate submissions so the
+     * CPU-side time of each phase is also known when timestamps are missing. */
+    for (int phase = 0; phase < 2; phase++) {
+        VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        CHECK(vkBeginCommandBuffer(cmd[phase], &bi), "begin", 16);
+        if (qp)
+            vkCmdResetQueryPool(cmd[phase], qp, (uint32_t)phase * 2u, 2);
+        if (qp)
+            vkCmdWriteTimestamp(cmd[phase], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, (uint32_t)phase * 2u);
+        if (phase == 0) {
+            vkCmdBindPipeline(cmd[0], VK_PIPELINE_BIND_POINT_COMPUTE, alu.pipeline);
+            vkCmdBindDescriptorSets(cmd[0], VK_PIPELINE_BIND_POINT_COMPUTE, alu.layout, 0, 1, &sets[0], 0, NULL);
+            vkCmdPushConstants(cmd[0], alu.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(alu_push), &alu_push);
+            vkCmdDispatch(cmd[0], ALU_GROUPS, 1, 1);
+        } else {
+            vkCmdBindPipeline(cmd[1], VK_PIPELINE_BIND_POINT_COMPUTE, mem.pipeline);
+            vkCmdBindDescriptorSets(cmd[1], VK_PIPELINE_BIND_POINT_COMPUTE, mem.layout, 0, 1, &sets[1], 0, NULL);
+            vkCmdPushConstants(cmd[1], mem.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &vec4s);
+            for (uint32_t k = 0; k < MEM_REPEATS; k++) {
+                if (k)
+                    vkCmdPipelineBarrier(cmd[1], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+                vkCmdDispatch(cmd[1], MEM_GROUPS, 1, 1);
+            }
+        }
+        if (qp)
+            vkCmdWriteTimestamp(cmd[phase], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, (uint32_t)phase * 2u + 1u);
+        CHECK(vkEndCommandBuffer(cmd[phase]), "end", 17);
+    }
+
+    double *gflops = calloc(rounds, sizeof(double));
+    double *gbps = calloc(rounds, sizeof(double));
+    double *real_mhz = calloc(rounds, sizeof(double));
+    double *group_mhz = calloc(ALU_GROUPS, sizeof(double));
+    if (!gflops || !gbps || !real_mhz || !group_mhz) {
+        printf(TAG " stopped step=calloc\n");
+        return 18;
+    }
+    const double start = now_ms();
+    for (uint32_t round = 0; round < rounds; round++) {
+        double cpu_ms[2];
+        for (int phase = 0; phase < 2; phase++) {
+            VkSubmitInfo si = {
+                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                .commandBufferCount = 1,
+                .pCommandBuffers = &cmd[phase],
+            };
+            double t0 = now_ms();
+            CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE), "submit", 19);
+            CHECK(vkQueueWaitIdle(queue), "wait_idle", 20);
+            cpu_ms[phase] = now_ms() - t0;
+        }
+        uint64_t ts[4] = { 0, 0, 0, 0 };
+        int have_ts = 0;
+        if (qp) {
+            VkResult qr = vkGetQueryPoolResults(dev, qp, 0, 4, sizeof(ts), ts, sizeof(uint64_t),
+                                                VK_QUERY_RESULT_64_BIT);
+            have_ts = qr == VK_SUCCESS && ts[1] > ts[0] && ts[3] > ts[2];
+        }
+        double alu_ns = have_ts ? (double)(ts[1] - ts[0]) * ts_period : cpu_ms[0] * 1e6;
+        double mem_ns = have_ts ? (double)(ts[3] - ts[2]) * ts_period : cpu_ms[1] * 1e6;
+        gflops[round] = alu_gflops_of(alu_ns, iters);
+        double bytes = 2.0 * (double)MEM_BYTES * MEM_REPEATS;
+        gbps[round] = mem_ns > 0 ? bytes / mem_ns : 0.0;
+        double mhz = gflops[round] * 1e3 / (2.0 * SM_COUNT * FP32_LANES_PER_SM);
+        real_mhz[round] = clk_words ? clock_mhz(clk_words, group_mhz) : 0.0;
+        double per_clk = real_mhz[round] > 0 ? gflops[round] * 1e3 / (2.0 * SM_COUNT * real_mhz[round]) : 0.0;
+        printf(TAG " round=%u t_ms=%.0f clock=%s alu_gpu_us=%.0f alu_gflops=%.0f sm_mhz_est=%.0f"
+               " sm_mhz=%.0f fma_per_sm_clk=%.1f mem_gpu_us=%.0f mem_gbps=%.1f alu_cpu_ms=%.2f mem_cpu_ms=%.2f\n",
+               round, now_ms() - start, have_ts ? "gpu" : "cpu", alu_ns / 1e3, gflops[round], mhz,
+               real_mhz[round], per_clk, mem_ns / 1e3, gbps[round], cpu_ms[0], cpu_ms[1]);
+    }
+
+    /* The values must be used, or a future compiler could drop the FMAs. */
+    double gmax = 0, bmax = 0;
+    for (uint32_t i = 0; i < rounds; i++) {
+        gmax = gflops[i] > gmax ? gflops[i] : gmax;
+        bmax = gbps[i] > bmax ? gbps[i] : bmax;
+    }
+    double cmax = 0;
+    for (uint32_t i = 0; i < rounds; i++)
+        cmax = real_mhz[i] > cmax ? real_mhz[i] : cmax;
+    double cmed = median(real_mhz, rounds), cmin = real_mhz[0];
+    printf(TAG " clock rounds=%u sm_mhz_min=%.0f med=%.0f max=%.0f%s\n", rounds, cmin, cmed, cmax,
+           clk_words ? "" : " (no VK_KHR_shader_clock)");
+    double gmed = median(gflops, rounds), bmed = median(gbps, rounds);
+    double gmin = gflops[0], bmin = gbps[0]; /* median() sorted both arrays */
+    printf(TAG " summary rounds=%u secs=%.1f alu_gflops_min=%.0f med=%.0f max=%.0f sm_mhz_est_med=%.0f max=%.0f"
+           " mem_gbps_min=%.1f med=%.1f max=%.1f mem=%s\n",
+           rounds, (now_ms() - start) / 1e3, gmin, gmed, gmax,
+           gmed * 1e3 / (2.0 * SM_COUNT * FP32_LANES_PER_SM), gmax * 1e3 / (2.0 * SM_COUNT * FP32_LANES_PER_SM),
+           bmin, bmed, bmax, vram ? "vram" : "host");
+    printf(TAG " reference rtx3070_laptop boost_mhz=1290..1620 (by laptop power) fp32_tflops_at_1620=16.6"
+           " mem_peak_gbps=448 (14 Gbps x 256 bit)\n");
+
+    free(gflops);
+    free(gbps);
+    free(real_mhz);
+    free(group_mhz);
+    if (clk_words)
+        vkUnmapMemory(dev, clk.memory);
+    vkDestroyCommandPool(dev, cpool, NULL);
+    if (qp)
+        vkDestroyQueryPool(dev, qp, NULL);
+    vkDestroyDescriptorPool(dev, dpool, NULL);
+    struct pipe *pipes[2] = { &alu, &mem };
+    for (int i = 0; i < 2; i++) {
+        vkDestroyPipeline(dev, pipes[i]->pipeline, NULL);
+        vkDestroyPipelineLayout(dev, pipes[i]->layout, NULL);
+        vkDestroyDescriptorSetLayout(dev, pipes[i]->dsl, NULL);
+    }
+    struct buf *bufs[4] = { &alu_out, &src, &dst, &clk };
+    for (int i = 0; i < (clk_words ? 4 : 3); i++) {
+        vkDestroyBuffer(dev, bufs[i]->buffer, NULL);
+        vkFreeMemory(dev, bufs[i]->memory, NULL);
+    }
+    vkDestroyDevice(dev, NULL);
+    vkDestroyInstance(instance, NULL);
+    printf(TAG " complete\n");
+    return 0;
+}

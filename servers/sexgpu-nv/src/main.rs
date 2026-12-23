@@ -240,6 +240,33 @@ fn await_wake() -> c::LeaseState {
 
 /// The broker waiting on a RELEASE this service has begun (0: none). Every
 /// stop on the way parks, so park answers it BUSY: the broker keeps power on.
+/// The laptop's power source as the ACPI service last reported it (`n::POWER_SOURCE_OP`):
+/// 0 not told yet, 1 AC, 2 battery. GSP-RM is told on each change while it runs, and
+/// again before the first NVK client's perf boost.
+pub(crate) static POWER_SOURCE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+pub(crate) const POWER_UNKNOWN: u8 = 0;
+pub(crate) const POWER_AC: u8 = 1;
+pub(crate) const POWER_BATTERY: u8 = 2;
+
+/// Keep a valid `POWER_SOURCE_OP` from the ACPI service. Returns the new value when it
+/// changed, `None` when unchanged or not a power-source message from the ACPI service.
+fn note_power_source(m: &sex_pdx::PdxMessage) -> Option<u8> {
+    if m.type_id != n::POWER_SOURCE_OP || m.caller_pd != sex_pdx::power::ACPI_SERVICE_PD
+        || m.arg0 != n::POWER_SOURCE_VERSION || m.arg2 != 0
+        || (m.arg1 != n::POWER_SOURCE_AC && m.arg1 != n::POWER_SOURCE_BATTERY)
+    {
+        return None;
+    }
+    let value = if m.arg1 == n::POWER_SOURCE_AC { POWER_AC } else { POWER_BATTERY };
+    let old = POWER_SOURCE.swap(value, Ordering::Relaxed);
+    if old != value {
+        log!("[nvidia.power_source] ac={} was={}", (value == POWER_AC) as u8, old);
+        Some(value)
+    } else {
+        None
+    }
+}
+
 static RELEASE_CALLER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 fn park() -> ! {
@@ -353,6 +380,12 @@ static NVK_IDENTITY: AtomicU64 = AtomicU64::new(0);
 
 fn reply_or_reject(message: sex_pdx::PdxMessage) {
     if message.type_id == sex_pdx::power::OP_DEVICE_SLEEP && message.caller_pd == 0 {
+        return;
+    }
+    // Kept for the next GSP session's boost; this loop cannot reach GSP-RM.
+    if message.type_id == n::POWER_SOURCE_OP {
+        let _ = note_power_source(&message);
+        let _ = sex_pdx::pdx_reply(message.caller_pd, 1);
         return;
     }
     // Hybrid graphics: a run that cannot unload GSP cleanly holds the GPU.
@@ -1483,6 +1516,14 @@ fn serve_until_release(
                     park()
                 }
                 log!("[nvidia.sleep] asleep={}", asleep as u8);
+                continue;
+            }
+            if m.type_id == n::POWER_SOURCE_OP && m.caller_pd == sex_pdx::power::ACPI_SERVICE_PD {
+                if let Some(value) = note_power_source(&m) {
+                    let res = session.set_power_source(bar0, &mut Tsc, value == POWER_AC);
+                    log!("[nvidia.power_source] told_gsp ac={} result={:?}", (value == POWER_AC) as u8, res);
+                }
+                let _ = sex_pdx::pdx_reply(m.caller_pd, 0);
                 continue;
             }
             #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]

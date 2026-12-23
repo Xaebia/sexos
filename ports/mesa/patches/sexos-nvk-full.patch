@@ -697,7 +697,7 @@ index f7a4b50..24aa786 100644
 +  # draw is Stage N3 (3D C797 triangle), window is Stage N4 (live Silk Shell),
 +  # scene is a heavier 3D run, swapchain draws through VkSurfaceKHR/VkSwapchainKHR,
 +  # rayquery traces the Rays House scene with VK_KHR_ray_query.
-+  foreach check : ['link', 'device', 'compute', 'draw', 'window', 'scene', 'swapchain', 'rayquery']
++  foreach check : ['link', 'device', 'compute', 'draw', 'window', 'scene', 'swapchain', 'rayquery', 'speed']
 +    executable(
 +      'nvk_sexos_' + check + '_check',
 +      ['nvkmd/sexos/sexos_nvk_' + check + '_check.c'],

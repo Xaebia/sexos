@@ -53,6 +53,14 @@ pub const PERF_BOOST_FLAG_CUDA: u32 = 0x10;
 /// `NV2080_CTRL_PERF_BOOST_DURATION_*` (seconds).
 pub const PERF_BOOST_DURATION_MAX: u32 = 3600;
 pub const PERF_BOOST_DURATION_INFINITE: u32 = 0xffff_ffff;
+/// `NV2080_CTRL_CMD_PERF_SET_POWERSTATE` (public 2080 control, 4 B:
+/// `NV2080_CTRL_PERF_POWERSTATE_PARAMS.powerState`). NVIDIA's own driver sends it
+/// on laptops at init and on every AC/battery change (`RmPowerSourceChangeEvent`,
+/// osinit.c / osapi.c, 535.113.01); GSP-RM picks its clock and power policy from it.
+pub const CMD_PERF_SET_POWERSTATE: u32 = 0x2080_205b;
+/// `NV2080_CTRL_PERF_POWER_SOURCE_AC` / `_BATTERY`.
+pub const POWER_SOURCE_AC: u32 = 0;
+pub const POWER_SOURCE_BATTERY: u32 = 1;
 
 /// `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` on the application's RM device.
 pub const CTRL_GPU_GET_CLASSLIST_V2: u32 = 0x0080_0292;
@@ -1151,6 +1159,14 @@ impl<'m, 'a> Session<'m, 'a> {
     ) -> Result<(), Error> {
         let params = perf_boost_params(flags, duration_s)?;
         self.control(m, c, CLIENT, SUBDEVICE, CMD_INTERNAL_PERF_BOOST_SET_2X, &params)?;
+        Ok(())
+    }
+
+    /// Tell GSP-RM whether the laptop runs on AC or battery
+    /// (`NV2080_CTRL_CMD_PERF_SET_POWERSTATE` on the opened subdevice).
+    pub fn set_power_source(&mut self, m: &mut impl Mmio, c: &mut impl Clock, on_ac: bool) -> Result<(), Error> {
+        let source = if on_ac { POWER_SOURCE_AC } else { POWER_SOURCE_BATTERY };
+        self.control(m, c, CLIENT, SUBDEVICE, CMD_PERF_SET_POWERSTATE, &source.to_le_bytes())?;
         Ok(())
     }
 
