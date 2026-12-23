@@ -22,7 +22,7 @@ use support::skip;
 
 /// `input`: (after how many asks, message, wParam, lParam), what the person at the host's
 /// window does; `asks` counts the cell's USER32 asking for input.
-struct Program { text: Vec<u8>, bridge: Bridge, vulkan: support::Host, t0: std::time::Instant, input: std::collections::VecDeque<(u32, u32, u64, u64)>, asks: u32, stubs: Vec<String>, live: bool, deadline: Option<std::time::Instant>, presents: u32, last: usize, counts: std::collections::BTreeMap<usize, u32>, recent: std::collections::VecDeque<usize> }
+struct Program { text: Vec<u8>, bridge: Bridge, vulkan: support::Host, t0: std::time::Instant, input: std::collections::VecDeque<(u32, u32, u64, u64)>, asks: u32, stubs: Vec<String>, live: bool, deadline: Option<std::time::Instant>, presents: u32, last: usize, counts: std::collections::BTreeMap<usize, u32>, recent: std::collections::VecDeque<usize>, sound: Option<(u64, u64)>, sound_rate: u64 }
 
 impl sex_crossdress::process::Host for Program {
     fn output(&mut self, _: u32, b: &[u8]) {
@@ -46,6 +46,17 @@ impl sex_crossdress::process::Host for Program {
                 return 0;
             }
             if args[0] == 3 { return 1280 << 32 | 720 << 16 | 60; }
+            // Sound: the test takes frames at the pace a sound card would, and counts them.
+            if args[0] == 5 {
+                let mut b = [0u8; 4];
+                if args[2] == 0 || cell.read_user(args[1] + (args[2].min(1024) - 1) * 4, &mut b).is_none() { return 0; }
+                let (began, taken) = self.sound.get_or_insert((self.t0.elapsed().as_millis() as u64, 0));
+                let due = (args[3] * (self.t0.elapsed().as_millis() as u64 - *began) / 1000 + 2048).saturating_sub(*taken);
+                let n = args[2].min(1024).min(due);
+                *taken += n;
+                self.sound_rate = args[3];
+                return n;
+            }
             if args[0] != 1 { return 0; }
             self.asks += 1;
             let Some(&(after, message, wparam, lparam)) = self.input.front() else { return 0 };
@@ -156,7 +167,7 @@ fn run(exe_name: &str, tag: &str, input: &[(u32, u32, u64, u64)], game: Option<G
     let mut bridge = Bridge::new();
     // Wine processes have threads: Vulkan waits must let them run.
     bridge.poll_waits = true;
-    let mut program = Program { text: Vec::new(), bridge, vulkan, t0: std::time::Instant::now(), input: input.iter().copied().collect(), asks: 0, stubs: Vec::new(), live: game.is_some(), deadline: None, presents: 0, last: 0, counts: Default::default(), recent: Default::default() };
+    let mut program = Program { text: Vec::new(), bridge, vulkan, t0: std::time::Instant::now(), input: input.iter().copied().collect(), asks: 0, stubs: Vec::new(), live: game.is_some(), deadline: None, presents: 0, last: 0, counts: Default::default(), recent: Default::default(), sound: None, sound_rate: 0 };
     if game.is_some() {
         let seconds = std::env::var("CROSSDRESS_GAME_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
         program.deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(seconds));
@@ -218,6 +229,7 @@ fn run(exe_name: &str, tag: &str, input: &[(u32, u32, u64, u64)], game: Option<G
         println!("[vk.{tag}] commands: {}", by.iter().map(|(i, n)| format!("{}={n}", name(i))).collect::<Vec<_>>().join(" "));
         println!("[vk.{tag}] recent: {}", program.recent.iter().map(name).collect::<Vec<_>>().join(" "));
     }
+    if let Some((_, frames)) = program.sound { println!("[vk.{tag}] sound frames={frames} rate={}", program.sound_rate); }
     if game.is_some() { println!("[vk.{tag}] presents={} last_command={}", program.presents, sex_crossdress_vk::tables::COMMANDS.get(program.last).map_or("?", |c| c.name.trim_end_matches('\0'))); }
     if stop != Stop::Exited(0) { for (base, size) in &p.nt.modules { println!("[vk.{tag}] module {base:#x}+{size:#x}"); } }
     Some((stop, text, c))

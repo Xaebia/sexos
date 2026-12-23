@@ -6,9 +6,7 @@ setupapi!SetupDiGetClassDevsA 0xFFFFFFFFFFFFFFFF  # INVALID_HANDLE_VALUE
 setupapi!CM_Locate_DevNodeA 0x13           # CR_FAILURE
 setupapi!CM_Get_Parent 0x13                # CR_FAILURE
 setupapi!CM_Get_Device_IDA 0x13            # CR_FAILURE
-winmm!waveOutOpen 6                        # MMSYSERR_NODRIVER
 winmm!waveInOpen 6                         # MMSYSERR_NODRIVER
-winmm!waveOutGetDevCapsW 2                 # MMSYSERR_BADDEVICEID
 winmm!waveInGetDevCapsW 2                  # MMSYSERR_BADDEVICEID
 shell32!SHGetKnownFolderPath 0x80004005    # E_FAIL
 shell32!ShellExecuteExW 0                  # FALSE

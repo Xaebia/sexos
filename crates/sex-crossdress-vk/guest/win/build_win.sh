@@ -22,6 +22,11 @@ GetModuleFileNameW
 CreateDirectoryW
 QueryPerformanceCounter
 GetFileAttributesW
+CreateThread
+CreateEventW
+SetEvent
+WaitForSingleObject
+CloseHandle
 HeapAlloc
 HeapFree
 GetProcessHeap

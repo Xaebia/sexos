@@ -302,7 +302,7 @@ impl Platform for Nvk {
     }
 }
 
-struct Program { machine: u64, bridge: Bridge, nvk: Nvk, line: Vec<u8>, given: Vec<u64>, lend_error: Option<u64>, t0: u64 }
+struct Program { machine: u64, bridge: Bridge, nvk: Nvk, line: Vec<u8>, given: Vec<u64>, lend_error: Option<u64>, t0: u64, sound: Option<sex_std::sex_app::sound::Sound>, sound_rate: u32, sound_dropped: u64 }
 
 impl Program {
     fn finish_line(&mut self) {
@@ -345,6 +345,31 @@ impl Host for Program {
         if n == WINDOW_CALLBACK {
             let window = unsafe { &mut *self.nvk.window };
             match args[0] {
+                // Sound from the cell's WINMM: `args[2]` 16-bit stereo frames at `args[1]`,
+                // `args[3]` frames a second. Returns how many the program's sound ring took.
+                5 => {
+                    const NO_RING: u32 = u32::MAX;
+                    if self.sound.is_none() && self.sound_rate != NO_RING {
+                        self.sound = sex_std::sex_app::sound::Sound::open();
+                        log(&format!("[crossdress.vk.sound] ring={} rate={}", self.sound.is_some() as u8, args[3]));
+                        if self.sound.is_none() { self.sound_rate = NO_RING; }
+                    }
+                    let Some(sound) = self.sound.as_mut() else {
+                        // No ring: the frames are dropped at the pace they would play.
+                        let now = sex_std::sex_pdx::get_ticks().saturating_sub(self.t0);
+                        let due = (args[3] * now / 1000 + 2048).saturating_sub(self.sound_dropped);
+                        let n = args[2].min(1024).min(due);
+                        self.sound_dropped += n;
+                        return n;
+                    };
+                    if self.sound_rate != args[3] as u32 { self.sound_rate = args[3] as u32; sound.set_rate(self.sound_rate); }
+                    let n = (args[2] as usize).min(1024).min(sound.room());
+                    let mut bytes = [0u8; 1024 * 4];
+                    if n == 0 || cell.read_user(args[1], &mut bytes[..n * 4]).is_none() { return 0; }
+                    let mut frames = [[0i16; 2]; 1024];
+                    for (f, b) in frames[..n].iter_mut().zip(bytes.chunks_exact(4)) { *f = [i16::from_le_bytes([b[0], b[1]]), i16::from_le_bytes([b[2], b[3]])]; }
+                    return sound.write(&frames[..n]) as u64;
+                }
                 // The next input message.
                 1 => {
                     HAS_MESSAGE_LOOP.store(1, Relaxed);
@@ -515,7 +540,7 @@ fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>
     }
     stage(2);
     let machine = vm::create().map_err(|s| format!("vm create status={s}"))?;
-    let mut p = Program { machine, bridge: { let mut b = Bridge::new(); b.poll_waits = wine.is_some(); b }, nvk: Nvk { window, surfaces: 0 }, line: Vec::new(), given: Vec::new(), lend_error: None, t0: sex_std::sex_pdx::get_ticks() };
+    let mut p = Program { machine, bridge: { let mut b = Bridge::new(); b.poll_waits = wine.is_some(); b }, nvk: Nvk { window, surfaces: 0 }, line: Vec::new(), given: Vec::new(), lend_error: None, sound: None, sound_rate: 0, sound_dropped: 0, t0: sex_std::sex_pdx::get_ticks() };
     let result = (|| {
         stage(3);
         let pages = proc.cell.ram.len() / memory::PAGE;
