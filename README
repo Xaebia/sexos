@@ -1,0 +1,2 @@
+Programs for SexOS built from e6fbef6107633712a51ca98dc2aef1b285a4c430 by WebCore for SexOS run 51270686325, after they passed their run under QEMU.
+Put one together: cat NAME.part* > NAME && sha256sum -c --ignore-missing SHA256SUMS
