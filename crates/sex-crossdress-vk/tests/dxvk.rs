@@ -22,7 +22,7 @@ use support::skip;
 
 /// `input`: (after how many asks, message, wParam, lParam), what the person at the host's
 /// window does; `asks` counts the cell's USER32 asking for input.
-struct Program { text: Vec<u8>, bridge: Bridge, vulkan: support::Host, t0: std::time::Instant, input: std::collections::VecDeque<(u32, u32, u64, u64)>, asks: u32 }
+struct Program { text: Vec<u8>, bridge: Bridge, vulkan: support::Host, t0: std::time::Instant, input: std::collections::VecDeque<(u32, u32, u64, u64)>, asks: u32, stubs: Vec<String> }
 
 impl sex_crossdress::process::Host for Program {
     fn output(&mut self, _: u32, b: &[u8]) { self.text.extend_from_slice(b); }
@@ -31,6 +31,14 @@ impl sex_crossdress::process::Host for Program {
     fn sleep(&mut self, ms: u32) { std::thread::sleep(std::time::Duration::from_millis(ms as u64)); }
     fn callback(&mut self, n: u32, args: [u64; 4], cell: &mut Cell) -> u64 {
         if n == WINDOW_CALLBACK {
+            if args[0] == 4 {
+                // A stub of the cell's own DLLs names itself, once per name.
+                let mut name = [0u8; 96];
+                let n = (0..96).take_while(|&i| cell.read_user(args[1] + i as u64, &mut name[i..i + 1]).is_some() && name[i] != 0).count();
+                self.stubs.push(String::from_utf8_lossy(&name[..n]).into_owned());
+                return 0;
+            }
+            if args[0] == 3 { return 1280 << 32 | 720 << 16 | 60; }
             if args[0] != 1 { return 0; }
             self.asks += 1;
             let Some(&(after, message, wparam, lparam)) = self.input.front() else { return 0 };
@@ -68,21 +76,48 @@ fn build() -> Result<Vec<(String, Vec<u8>)>, String> {
     run("guest/build_dll.sh", &[tmp.join("vulkan-1.dll").as_os_str(), inc.as_ref()])?;
     run("guest/win/build_win.sh", &[tmp.as_os_str(), mingw.as_ref()])?;
     run("guest/test/build_d3d11.sh", &[tmp.as_os_str(), tmp.as_os_str(), mingw.as_ref()])?;
+    // Everything built: the bridge's DLL, the cell's own and stub DLLs, the test programs.
     let mut files = Vec::new();
-    for name in ["vulkan-1.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "d3d11_clear.exe", "d3d11_triangle.exe", "d3d11_spin.exe"] {
-        files.push((name.to_string(), std::fs::read(tmp.join(name)).map_err(|e| format!("{name}: {e}"))?));
+    for entry in std::fs::read_dir(&tmp).map_err(|e| e.to_string())? {
+        let name = entry.map_err(|e| e.to_string())?.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".dll") || name.ends_with(".exe") {
+            files.push((name.clone(), std::fs::read(tmp.join(&name)).map_err(|e| format!("{name}: {e}"))?));
+        }
     }
     Ok(files)
 }
 
+/// A game folder on this machine: (folder, program inside it).
+type Game<'a> = (&'a std::path::Path, &'a str);
+
 fn run_program(exe_name: &str, tag: &str, input: &[(u32, u32, u64, u64)]) -> Option<(Stop, String, sex_crossdress_vk::Counters)> {
+    run(exe_name, tag, input, None)
+}
+
+fn run(exe_name: &str, tag: &str, input: &[(u32, u32, u64, u64)], game: Option<Game>) -> Option<(Stop, String, sex_crossdress_vk::Counters)> {
     if std::env::var_os("CROSSDRESS_WINE_DIR").is_none() { skip(tag, "no CROSSDRESS_WINE_DIR (scripts/fetch_wine_pe.sh)"); return None; }
     let Some(dxvk) = std::env::var_os("CROSSDRESS_DXVK_DIR").map(PathBuf::from) else { skip(tag, "no CROSSDRESS_DXVK_DIR (scripts/fetch_dxvk.sh)"); return None; };
     let files = match build() { Ok(b) => b, Err(why) => { skip(tag, &why); return None; } };
     let vulkan = match support::host() { Ok(h) => h, Err(why) => { skip(tag, &why); return None; } };
     let _one = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let exe = &files.iter().find(|(n, _)| n == exe_name).unwrap().1;
-    let Some(mut p) = common::wine_process(exe, &format!("C:\\test\\{exe_name}")) else { skip(tag, "Wine's DLLs are not all there"); return None; };
+    let mut game_files = Vec::new();
+    if let Some((dir, _)) = game {
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(d) = pending.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() { pending.push(path); continue; }
+                let rel = path.strip_prefix(dir).unwrap().to_string_lossy().replace('/', "\\");
+                game_files.push((rel, std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let (exe, path) = match game {
+        Some((_, program)) => (&game_files.iter().find(|(n, _)| n.eq_ignore_ascii_case(program)).expect("the game's program is in its folder").1, format!("C:\\games\\game\\{program}")),
+        None => (&files.iter().find(|(n, _)| n == exe_name).unwrap().1, format!("C:\\test\\{exe_name}")),
+    };
+    let Some(mut p) = common::wine_process(exe, &path) else { skip(tag, "Wine's DLLs are not all there"); return None; };
+    for (rel, bytes) in game_files.iter() { p.nt.add_file(&sex_crossdress::nt::normalize(&format!("C:\\games\\game\\{rel}")), bytes.clone()); }
     for (name, bytes) in files.iter().filter(|(n, _)| n.ends_with(".dll")) {
         p.nt.add_file(&sex_crossdress::nt::normalize(&format!("C:\\windows\\system32\\{name}")), bytes.clone());
     }
@@ -91,13 +126,14 @@ fn run_program(exe_name: &str, tag: &str, input: &[(u32, u32, u64, u64)]) -> Opt
         p.nt.add_file(&sex_crossdress::nt::normalize(&format!("C:\\windows\\system32\\{name}")), bytes);
     }
     let Some(mut cpu) = Native::new(&mut p.cell) else { skip(tag, "the guest addresses are taken in this process"); return None; };
-    let mut program = Program { text: Vec::new(), bridge: Bridge::new(), vulkan, t0: std::time::Instant::now(), input: input.iter().copied().collect(), asks: 0 };
+    let mut program = Program { text: Vec::new(), bridge: Bridge::new(), vulkan, t0: std::time::Instant::now(), input: input.iter().copied().collect(), asks: 0, stubs: Vec::new() };
     let stop = sex_crossdress::wine::run(&mut p, &mut cpu, &mut program);
     drop(cpu);
     let text = String::from_utf8_lossy(&program.text).into_owned();
     for line in text.lines() { println!("[vk.{tag}.out] {line}"); }
     let c = program.bridge.counters;
     println!("[vk.{tag}] stop={stop:?} calls={} refused={} threads={} switches={} syscalls={} exits={}", c.calls, c.refused, p.threads.len(), p.counters.switches, p.counters.syscalls, p.counters.exits);
+    for name in &program.stubs { println!("[vk.{tag}.stub] {name}"); }
     if stop != Stop::Exited(0) { for (base, size) in &p.nt.modules { println!("[vk.{tag}] module {base:#x}+{size:#x}"); } }
     Some((stop, text, c))
 }
@@ -135,4 +171,14 @@ fn a_direct3d_11_program_with_a_message_loop_gets_input_and_closes() {
     let frames: u32 = line.split("frames=").nth(1).and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).unwrap();
     assert!((5..600).contains(&frames), "the close ended the loop early: {frames} frames");
     assert_eq!(c.refused, 0);
+}
+
+/// Runs a game from a folder on this machine, to see how far it gets and which calls it
+/// misses. Not a check: without CROSSDRESS_GAME_DIR (the folder) and CROSSDRESS_GAME_EXE
+/// (the program in it) it does nothing.
+#[test]
+fn a_game_from_a_folder_runs() {
+    let (Some(dir), Ok(exe)) = (std::env::var_os("CROSSDRESS_GAME_DIR").map(PathBuf::from), std::env::var("CROSSDRESS_GAME_EXE")) else { return };
+    let Some((stop, _, c)) = run(&exe, "game", &[], Some((&dir, &exe))) else { return };
+    println!("[vk.game] stop={stop:?} vulkan_calls={} refused={}", c.calls, c.refused);
 }

@@ -39,9 +39,10 @@ const DEFAULT_CELL_MIB: usize = 64;
 /// Wine's DLLs, DXVK and its heaps want more.
 const WINE_CELL_MIB: usize = 256;
 /// What apps/crossdress-vk/bundle_win.sh puts in the Wine folder.
-const BUNDLE: [&str; 23] = ["ntdll.dll", "kernel32.dll", "kernelbase.dll", "ucrtbase.dll", "msvcrt.dll", "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll",
+const BUNDLE: [&str; 31] = ["ntdll.dll", "kernel32.dll", "kernelbase.dll", "ucrtbase.dll", "msvcrt.dll", "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll",
     "apisetschema.dll", "locale.nls", "l_intl.nls", "c_1252.nls", "c_437.nls", "c_20127.nls", "sortdefault.nls", "normnfc.nls", "normnfd.nls",
-    "vulkan-1.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "d3d11.dll", "dxgi.dll"];
+    "vulkan-1.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "d3d11.dll", "dxgi.dll",
+    "imm32.dll", "ole32.dll", "oleaut32.dll", "setupapi.dll", "shell32.dll", "version.dll", "winmm.dll", "ws2_32.dll"];
 const LOAN_PAGES: u64 = 4096;
 static TRIANGLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_triangle.exe"));
 
@@ -353,6 +354,14 @@ impl Host for Program {
                 }
                 // The display a full-screen program sees: this window's pixel area.
                 3 => { let (w, h) = window.size(); return (w as u64) << 32 | ((h as u64) & 0xFFFF) << 16 | 60; }
+                // A stub of the cell's own DLLs names itself, once per name: a call the
+                // program made that nothing implements yet.
+                4 => {
+                    let mut name = [0u8; 96];
+                    let len = (0..96).take_while(|&i| cell.read_user(args[1] + i as u64, &mut name[i..i + 1]).is_some() && name[i] != 0).count();
+                    log(&format!("[crossdress.vk.stub] {}", String::from_utf8_lossy(&name[..len])));
+                    return 0;
+                }
                 _ => return 0,
             }
         }

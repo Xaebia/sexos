@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds the cell's own USER32.dll, GDI32.dll and ADVAPI32.dll (the window, display and
-# registry calls DXVK and VKD3D make) for `C:\windows\system32` in a Crossdress cell.
+# Builds the cell's own USER32.dll, GDI32.dll, ADVAPI32.dll and the stub DLLs of imports.txt
+# (the window, display and registry calls DXVK, VKD3D and games make) for `C:\windows\system32` in a Crossdress cell.
 #   build_win.sh <out directory> [mingw-w64 include directory]
 # clang and lld-link with the mingw-w64 Windows headers (Ubuntu: mingw-w64-common).
 # The DLLs import only KERNEL32.
@@ -21,10 +21,14 @@ llvm-dlltool -m i386:x86-64 -d "$T/kernel32.def" -l "$T/kernel32.lib"
 CC=(clang --target=x86_64-w64-mingw32 -O1 -ffreestanding -fno-builtin -fno-stack-protector -mno-stack-arg-probe
     -mno-avx -Wall -Werror -isystem "$INC")
 base=0x1C0000000
-for d in user32 gdi32 advapi32; do
-  "${CC[@]}" -c "$d.c" -o "$T/$d.obj"
+# The hand-written DLLs plus a named stub for every other call in imports.txt
+# (make_stubs.py; `[crossdress.vk.stub]` lines name the ones a program calls).
+for d in $(python3 make_stubs.py gen imports.txt . "$T"); do
+  objs=()
+  if [ -f "$d.c" ]; then "${CC[@]}" -c "$d.c" -o "$T/$d.obj"; objs+=("$T/$d.obj"); fi
+  "${CC[@]}" -c "$T/${d}_stubs.c" -o "$T/${d}_stubs.obj"; objs+=("$T/${d}_stubs.obj")
   lld-link /nologo /dll /entry:DllMain /nodefaultlib /base:$base /dynamicbase /Brepro \
-    /def:"$d.def" /implib:"$T/$d.lib" /out:"$T/$d.dll" "$T/$d.obj" "$T/kernel32.lib"
+    /def:"$T/$d.def" /implib:"$T/$d.lib" /out:"$T/$d.dll" "${objs[@]}" "$T/kernel32.lib"
   cp "$T/$d.dll" "$OUT/$d.dll"
   cp "$T/$d.lib" "$OUT/$d.lib"
   base=$(printf '0x%X' $((base + 0x1000000)))
