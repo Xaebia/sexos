@@ -1,5 +1,5 @@
 # Megawave 6 Lane P2: x17 R1 hardware sweep (AlienFX, AWCC thermal floor, SOF DMIC, TB4 NHI, eDP EDID/VRR).
-name = "pr-mw6-p2"
+name = "pr-1727"
 about = "x17 R1 hardware sweep: AlienFX, AWCC fans, SOF DMIC route, TB4 NHI, iGPU eDP EDID, no crashes"
 proof = "P2"
 
