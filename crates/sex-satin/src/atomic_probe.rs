@@ -140,3 +140,75 @@ pub fn word(v: &Variant) -> u128 {
     let kernel = sex_bobbin::compile(&sex_bobbin::samples::atomic_probe()).unwrap();
     kernel.bytes.chunks_exact(16).map(|b| u128::from_le_bytes(b.try_into().unwrap())).find(|w| w & 0xfff == CAS as u128).map(|w| v.patch(w)).unwrap()
 }
+
+/// Parts of `texture_atomics.comp`, whose forms all pass alone while the whole faults.
+/// Every atomic but compare-and-swap becomes an unsigned ADD, except the kinds kept.
+pub struct Step {
+    pub name: &'static str,
+    /// (operation, signed) that stay as they are; `None` keeps all.
+    pub keep: Option<&'static [(u32, u32)]>,
+    pub passes: &'static [u32],
+    pub groups: u32,
+    /// The signed image gets the unsigned format.
+    pub plain_format: bool,
+}
+
+const fn step(name: &'static str, keep: Option<&'static [(u32, u32)]>, passes: &'static [u32]) -> Step {
+    Step { name, keep, passes, groups: 32, plain_format: false }
+}
+
+pub const STEPS: [Step; 14] = [
+    step("all_add", Some(&[]), &[0, 1]),
+    step("all_add_pass0", Some(&[]), &[0]),
+    step("all_add_pass1", Some(&[]), &[1]),
+    step("real_pass0", None, &[0]),
+    step("real_pass1", None, &[1]),
+    step("and", Some(&[(5, 0)]), &[0, 1]),
+    step("xor", Some(&[(7, 0)]), &[0, 1]),
+    step("or", Some(&[(6, 0)]), &[0, 1]),
+    step("max_u32", Some(&[(2, 0)]), &[0, 1]),
+    step("min_u32", Some(&[(1, 0)]), &[0, 1]),
+    step("minmax_s32", Some(&[(1, 1), (2, 1)]), &[0, 1]),
+    step("exch", Some(&[(8, 0)]), &[0, 1]),
+    Step { plain_format: true, ..step("real_uint_format", None, &[0, 1]) },
+    Step { groups: 1, ..step("real_one_group", None, &[0, 1]) },
+];
+
+/// Runs one step: that the GPU finished is the answer.
+pub fn run_step<Q: Queue>(dev: &mut Device<Q>, s: &Step) -> Result<(), Error> {
+    let mut kernel = sex_bobbin::compile(&sex_bobbin::samples::texture_atomics()).map_err(|_| Error::Compile)?;
+    for b in kernel.bytes.chunks_exact_mut(16) {
+        let w = u128::from_le_bytes(b.try_into().unwrap_or_default());
+        let what = ((w >> 87) as u32 & 15, (w >> 73) as u32 & 7);
+        if w & 0xfff == ATOM as u128 && s.keep.is_some_and(|k| !k.contains(&what)) {
+            b.copy_from_slice(&(w & !(15 << 87) & !(7 << 73)).to_le_bytes());
+        }
+    }
+    let shape = |dim, [width, height, depth]: [u32; 3], layers, vk| Format::from_vk(vk).map(|format| Shape { dim, width, height, depth, layers, levels: 1, format });
+    let solid = if s.plain_format { 98 } else { 99 };
+    let shapes = [
+        shape(TexDim::D2, [16, 8, 1], 1, 98),
+        shape(TexDim::D3, [4, 4, 4], 1, solid),
+        shape(TexDim::D2Array, [32, 32, 1], 2, 98),
+        shape(TexDim::D1, [8, 1, 1], 1, 98),
+        shape(TexDim::Cube, [4, 4, 1], 6, 98),
+        shape(TexDim::D1Array, [8, 1, 1], 2, 98),
+    ];
+    let pipeline = dev.pipeline_from(kernel)?;
+    let mut views = alloc::vec::Vec::new();
+    for s in shapes {
+        let s = s.ok_or(Error::Bindings)?;
+        let image = dev.create_texture(s)?;
+        let dim = if s.dim.cube() { TexDim::D2Array } else { s.dim };
+        views.push(dev.create_view(&image, &View { dim, ..s.whole() })?);
+    }
+    // Tickets go up to a thread each, or higher when other atomics became ADD.
+    let out = dev.create_buffer(1 << 20)?;
+    let mut set = vec![Bound::Buffer(&out)];
+    set.extend(views.iter().map(Bound::Image));
+    let mut c = dev.commands();
+    for &pass in s.passes {
+        c.dispatch_bound(dev, &pipeline, &[&set], &[pass], [s.groups, 1, 1])?;
+    }
+    dev.submit(c)
+}

@@ -2070,3 +2070,12 @@ fn atomic_probe_words() {
     }
     std::fs::write("/tmp/su/probe.bin", out).unwrap();
 }
+
+#[test]
+fn every_step_of_the_atomics_runs() {
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    for s in &sex_satin::atomic_probe::STEPS {
+        let mut dev = sex_satin::device::Device::new(SimQueue(Gpu::new()), VA, 6 << 20, setup).unwrap();
+        sex_satin::atomic_probe::run_step(&mut dev, s).unwrap_or_else(|e| panic!("{} {e:?}", s.name));
+    }
+}

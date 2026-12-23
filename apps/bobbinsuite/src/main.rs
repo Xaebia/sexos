@@ -752,18 +752,14 @@ pub extern "C" fn _start() -> ! {
     if images_ok { passed += 1; }
     // Test only: one form of image atomic per build (PROBE=0..), as a bad one ends the queue.
     if let Some(n) = option_env!("PROBE").and_then(|n| n.parse::<usize>().ok()) {
-        let v = &sex_satin::atomic_probe::VARIANTS[n];
+        let v = &sex_satin::atomic_probe::STEPS[n];
         let r = local_area.and_then(|base| {
             let mut q = V3Queue { base, va: LOCAL_AREA_VA, run: &run_while, point };
             sex_satin::device::Device::new(&mut q, LOCAL_AREA_VA, LOCAL_AREA_BYTES, setup)
-                .and_then(|mut dev| sex_satin::atomic_probe::run(&mut dev, v))
+                .and_then(|mut dev| sex_satin::atomic_probe::run_step(&mut dev, v))
                 .map_err(|_| "device")
         });
-        match r {
-            Ok(got) => sex_pdx::serial_record!("[bobbinsuite] probe={} name={} result={} old={} after={} texel={}",
-                n, v.name, if v.right(got) { "pass" } else { "wrong" }, got[0], got[1], got[2]),
-            Err(why) => sex_pdx::serial_record!("[bobbinsuite] probe={} name={} result=refused error={}", n, v.name, why),
-        }
+        sex_pdx::serial_record!("[bobbinsuite] step={} name={} result={:?}", n, v.name, r);
         stop("probe", "done");
     }
     // Textures of every shape, with mip levels, in the same place.
