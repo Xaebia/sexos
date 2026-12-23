@@ -1,0 +1,13 @@
+# What a stub returns when 0 would claim success: `dll!Function value  # meaning`.
+# Every other stub returns 0. (make_stubs.py reads this.)
+ole32!CLSIDFromString 0x800401F3           # CO_E_CLASSSTRING
+shell32!SHGetFolderPathW 0x80004005        # E_FAIL
+shell32!ShellExecuteW 2                    # file not found (values up to 32 are errors)
+setupapi!SetupDiGetClassDevsA 0xFFFFFFFFFFFFFFFF  # INVALID_HANDLE_VALUE
+setupapi!CM_Locate_DevNodeA 0x13           # CR_FAILURE
+setupapi!CM_Get_Parent 0x13                # CR_FAILURE
+setupapi!CM_Get_Device_IDA 0x13            # CR_FAILURE
+winmm!waveOutOpen 6                        # MMSYSERR_NODRIVER
+winmm!waveInOpen 6                         # MMSYSERR_NODRIVER
+winmm!waveOutGetDevCapsW 2                 # MMSYSERR_BADDEVICEID
+winmm!waveInGetDevCapsW 2                  # MMSYSERR_BADDEVICEID

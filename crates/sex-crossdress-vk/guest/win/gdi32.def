@@ -1,4 +1,14 @@
 LIBRARY GDI32.dll
 EXPORTS
 CreateCompatibleDC
+CreateDCW
 DeleteDC
+GetDeviceCaps
+CreateDIBSection
+CreateBitmap
+DeleteObject
+SelectObject
+GetDeviceGammaRamp
+SetDeviceGammaRamp
+CreateCompatibleBitmap
+GetDIBits

@@ -454,6 +454,190 @@ LONG WINAPI GetDisplayConfigBufferSizes(UINT32 flags, UINT32 *paths, UINT32 *mod
 LONG WINAPI QueryDisplayConfig(UINT32 flags, UINT32 *np, DISPLAYCONFIG_PATH_INFO *paths, UINT32 *nm, DISPLAYCONFIG_MODE_INFO *modes, DISPLAYCONFIG_TOPOLOGY_ID *topology) { (void)flags; (void)paths; (void)modes; (void)topology; if (np) *np = 0; if (nm) *nm = 0; return ERROR_NOT_SUPPORTED; }
 LONG WINAPI DisplayConfigGetDeviceInfo(DISPLAYCONFIG_DEVICE_INFO_HEADER *packet) { (void)packet; return ERROR_NOT_SUPPORTED; }
 
+// ---- what SDL2's Windows video and input drivers ask for (first game: vkQuake) ----
+BOOL WINAPI EnumDisplayDevicesW(LPCWSTR device, DWORD index, PDISPLAY_DEVICEW out, DWORD flags)
+{
+    (void)flags;
+    if (!out || index != 0) return 0;
+    DWORD cb = out->cb;
+    for (unsigned i = sizeof(DWORD); i < cb && i < sizeof(*out); i++) ((char *)out)[i] = 0;
+    const WCHAR *name = device ? L"\\\\.\\DISPLAY1\\Monitor0" : display_name;
+    const WCHAR *text = device ? L"Crossdress display" : L"Crossdress adapter";
+    for (int i = 0; name[i]; i++) out->DeviceName[i] = name[i];
+    for (int i = 0; text[i]; i++) out->DeviceString[i] = text[i];
+    out->StateFlags = device ? (DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_ATTACHED) : (DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE);
+    return 1;
+}
+UINT WINAPI GetDoubleClickTime(void) { return 500; }
+// Scan codes of the main block of a US keyboard (set 1) for virtual keys, and back.
+static const unsigned char scan_of_vk[][2] = {
+    {VK_ESCAPE,1},{'1',2},{'2',3},{'3',4},{'4',5},{'5',6},{'6',7},{'7',8},{'8',9},{'9',10},{'0',11},{VK_OEM_MINUS,12},{VK_OEM_PLUS,13},{VK_BACK,14},
+    {VK_TAB,15},{'Q',16},{'W',17},{'E',18},{'R',19},{'T',20},{'Y',21},{'U',22},{'I',23},{'O',24},{'P',25},{VK_OEM_4,26},{VK_OEM_6,27},{VK_RETURN,28},
+    {VK_CONTROL,29},{'A',30},{'S',31},{'D',32},{'F',33},{'G',34},{'H',35},{'J',36},{'K',37},{'L',38},{VK_OEM_1,39},{VK_OEM_7,40},{VK_OEM_3,41},
+    {VK_SHIFT,42},{VK_OEM_5,43},{'Z',44},{'X',45},{'C',46},{'V',47},{'B',48},{'N',49},{'M',50},{VK_OEM_COMMA,51},{VK_OEM_PERIOD,52},{VK_OEM_2,53},
+    {VK_MENU,56},{VK_SPACE,57},{VK_CAPITAL,58},{VK_F1,59},{VK_F2,60},{VK_F3,61},{VK_F4,62},{VK_F5,63},{VK_F6,64},{VK_F7,65},{VK_F8,66},{VK_F9,67},{VK_F10,68},
+    {VK_HOME,71},{VK_UP,72},{VK_PRIOR,73},{VK_LEFT,75},{VK_RIGHT,77},{VK_END,79},{VK_DOWN,80},{VK_NEXT,81},{VK_INSERT,82},{VK_DELETE,83},{VK_F11,87},{VK_F12,88},
+};
+static const char unshifted[] = "\0\0331234567890-=\b\tqwertyuiop[]\r\0asdfghjkl;'`\0\\zxcvbnm,./\0\0\0 ";
+static const char shifted[] = "\0\033!@#$%^&*()_+\b\tQWERTYUIOP{}\r\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0\0\0 ";
+static UINT scan_from_vk(UINT vk) { for (unsigned i = 0; i < sizeof scan_of_vk / 2; i++) if (scan_of_vk[i][0] == vk) return scan_of_vk[i][1]; return 0; }
+static UINT vk_from_scan(UINT sc) { for (unsigned i = 0; i < sizeof scan_of_vk / 2; i++) if (scan_of_vk[i][1] == (sc & 0xFF)) return scan_of_vk[i][0]; return 0; }
+UINT WINAPI MapVirtualKeyW(UINT code, UINT type)
+{
+    switch (type) {
+    case MAPVK_VK_TO_VSC: case MAPVK_VK_TO_VSC_EX: return scan_from_vk(code);
+    case MAPVK_VSC_TO_VK: case MAPVK_VSC_TO_VK_EX: return vk_from_scan(code);
+    case MAPVK_VK_TO_CHAR: { UINT sc = scan_from_vk(code); return sc && sc < sizeof unshifted ? (UINT)(unsigned char)shifted[sc] : 0; }
+    }
+    return 0;
+}
+int WINAPI ToUnicode(UINT vk, UINT scan, const BYTE *state, LPWSTR out, int n, UINT flags)
+{
+    (void)flags;
+    UINT sc = scan & 0xFF ? scan & 0xFF : scan_from_vk(vk);
+    if ((scan & 0x8000) || !out || n < 1 || !sc || sc >= sizeof unshifted) return 0;
+    int shift = state && (state[VK_SHIFT] & 0x80);
+    if (state && (state[VK_CAPITAL] & 1) && unshifted[sc] >= 'a' && unshifted[sc] <= 'z') shift = !shift;
+    char c = shift ? shifted[sc] : unshifted[sc];
+    if (!c) return 0;
+    out[0] = (WCHAR)c;
+    return 1;
+}
+HKL WINAPI GetKeyboardLayout(DWORD thread) { (void)thread; return (HKL)(ULONG_PTR)0x04090409; }
+BOOL WINAPI GetKeyboardState(PBYTE out) { if (!out) return 0; for (int i = 0; i < 256; i++) out[i] = keys[i]; return 1; }
+LONG WINAPI GetMessageTime(void) { return (LONG)GetTickCount(); }
+LPARAM WINAPI GetMessageExtraInfo(void) { return 0; }
+HWND WINAPI GetParent(HWND h) { struct window *w = find(h); return w ? w->parent : 0; }
+HMENU WINAPI GetMenu(HWND h) { (void)h; return 0; }
+DWORD WINAPI GetWindowThreadProcessId(HWND h, LPDWORD pid) { if (!find(h)) return 0; if (pid) *pid = GetCurrentProcessId(); return GetCurrentThreadId(); }
+
+// Window properties: SDL keeps its own window record under one.
+#define PROPS 64
+static struct { HWND window; WCHAR name[32]; HANDLE value; } props[PROPS];
+static void prop_name(WCHAR *to, LPCWSTR name)
+{
+    int i = 0;
+    if (is_atom(name)) { to[0] = '#'; to[1] = (WCHAR)(ULONG_PTR)name; i = 2; }
+    else for (; i < 31 && name[i]; i++) to[i] = name[i];
+    to[i] = 0;
+}
+static int find_prop(HWND h, LPCWSTR name)
+{
+    WCHAR n[32];
+    prop_name(n, name);
+    for (int i = 0; i < PROPS; i++) {
+        if (props[i].window != h) continue;
+        int j = 0;
+        while (j < 32 && props[i].name[j] == n[j] && n[j]) j++;
+        if (j < 32 && props[i].name[j] == n[j]) return i;
+    }
+    return -1;
+}
+BOOL WINAPI SetPropW(HWND h, LPCWSTR name, HANDLE value)
+{
+    if (!find(h) || !name) return 0;
+    lock();
+    int i = find_prop(h, name);
+    for (int k = 0; i < 0 && k < PROPS; k++) if (!props[k].window) { i = k; props[k].window = h; prop_name(props[k].name, name); }
+    if (i >= 0) props[i].value = value;
+    unlock();
+    return i >= 0;
+}
+HANDLE WINAPI GetPropW(HWND h, LPCWSTR name) { if (!name) return 0; int i = find_prop(h, name); return i < 0 ? 0 : props[i].value; }
+HANDLE WINAPI RemovePropW(HWND h, LPCWSTR name)
+{
+    if (!name) return 0;
+    lock();
+    int i = find_prop(h, name);
+    HANDLE v = i < 0 ? 0 : props[i].value;
+    if (i >= 0) props[i].window = 0;
+    unlock();
+    return v;
+}
+BOOL WINAPI GetClassInfoExW(HINSTANCE inst, LPCWSTR name, LPWNDCLASSEXW out)
+{
+    (void)inst;
+    struct window_class *c = find_class(name);
+    if (!c || !out) { SetLastError(ERROR_CLASS_DOES_NOT_EXIST); return 0; }
+    UINT cb = out->cbSize;
+    for (unsigned i = 0; i < sizeof *out; i++) ((char *)out)[i] = 0;
+    out->cbSize = cb; out->lpfnWndProc = c->proc; out->hInstance = c->instance; out->lpszClassName = c->name;
+    return 1;
+}
+// There is no device context to draw with: a handle that the GDI32 here knows.
+HDC WINAPI GetDC(HWND h) { (void)h; return (HDC)(ULONG_PTR)0x10040; }
+int WINAPI ReleaseDC(HWND h, HDC dc) { (void)h; (void)dc; return 1; }
+// No timers yet: the id is given, WM_TIMER never comes.
+UINT_PTR WINAPI SetTimer(HWND h, UINT_PTR id, UINT ms, TIMERPROC proc) { (void)h; (void)ms; (void)proc; return id ? id : 1; }
+BOOL WINAPI KillTimer(HWND h, UINT_PTR id) { (void)h; (void)id; return 1; }
+// No raw input devices: programs fall back to window messages for mouse and keys.
+BOOL WINAPI RegisterRawInputDevices(PCRAWINPUTDEVICE devices, UINT n, UINT size) { (void)devices; (void)n; (void)size; SetLastError(ERROR_NOT_SUPPORTED); return 0; }
+UINT WINAPI GetRawInputDeviceList(PRAWINPUTDEVICELIST list, PUINT count, UINT size) { (void)list; (void)size; if (count) *count = 0; return 0; }
+UINT WINAPI GetRawInputData(HRAWINPUT in, UINT what, LPVOID data, PUINT size, UINT header) { (void)in; (void)what; (void)data; (void)size; (void)header; return (UINT)-1; }
+UINT WINAPI GetRawInputDeviceInfoA(HANDLE dev, UINT what, LPVOID data, PUINT size) { (void)dev; (void)what; (void)data; (void)size; return (UINT)-1; }
+UINT WINAPI RegisterWindowMessageA(LPCSTR name) { (void)name; static LONG next = 0xC100; return (UINT)InterlockedIncrement(&next); }
+HDEVNOTIFY WINAPI RegisterDeviceNotificationW(HANDLE to, LPVOID filter, DWORD flags) { (void)to; (void)filter; (void)flags; return (HDEVNOTIFY)(ULONG_PTR)0x10050; }
+BOOL WINAPI UnregisterDeviceNotification(HDEVNOTIFY h) { (void)h; return 1; }
+static HWND capture;
+HWND WINAPI SetCapture(HWND h) { HWND old = capture; capture = h; return old; }
+BOOL WINAPI ReleaseCapture(void) { capture = 0; return 1; }
+BOOL WINAPI TrackMouseEvent(LPTRACKMOUSEEVENT e) { (void)e; return 1; }
+// No settings to read (screen saver, mouse speed, high contrast): the caller keeps its defaults.
+BOOL WINAPI SystemParametersInfoW(UINT what, UINT n, PVOID data, UINT flags) { (void)what; (void)n; (void)data; (void)flags; return 0; }
+BOOL WINAPI SystemParametersInfoA(UINT what, UINT n, PVOID data, UINT flags) { (void)what; (void)n; (void)data; (void)flags; return 0; }
+BOOL WINAPI IntersectRect(LPRECT out, const RECT *a, const RECT *b)
+{
+    if (!out || !a || !b) return 0;
+    RECT r = { a->left > b->left ? a->left : b->left, a->top > b->top ? a->top : b->top, a->right < b->right ? a->right : b->right, a->bottom < b->bottom ? a->bottom : b->bottom };
+    if (r.left >= r.right || r.top >= r.bottom) { out->left = out->top = out->right = out->bottom = 0; return 0; }
+    *out = r;
+    return 1;
+}
+BOOL WINAPI PtInRect(const RECT *r, POINT p) { return r && p.x >= r->left && p.x < r->right && p.y >= r->top && p.y < r->bottom; }
+BOOL WINAPI InvalidateRect(HWND h, const RECT *r, BOOL erase) { (void)h; (void)r; (void)erase; return 1; }
+BOOL WINAPI ValidateRect(HWND h, const RECT *r) { (void)h; (void)r; return 1; }
+BOOL WINAPI GetUpdateRect(HWND h, LPRECT r, BOOL erase) { (void)h; (void)r; (void)erase; return 0; }
+// No other programs' input to hook.
+HHOOK WINAPI SetWindowsHookExW(int id, HOOKPROC proc, HINSTANCE mod, DWORD thread) { (void)id; (void)proc; (void)mod; (void)thread; return (HHOOK)(ULONG_PTR)0x10060; }
+BOOL WINAPI UnhookWindowsHookEx(HHOOK h) { (void)h; return 1; }
+LRESULT WINAPI CallNextHookEx(HHOOK h, int code, WPARAM wp, LPARAM lp) { (void)h; (void)code; (void)wp; (void)lp; return 0; }
+// Icons and cursors are not shown: handles only.
+HANDLE WINAPI CopyImage(HANDLE h, UINT type, int cx, int cy, UINT flags) { (void)type; (void)cx; (void)cy; (void)flags; return h; }
+HICON WINAPI CreateIconIndirect(PICONINFO info) { (void)info; return (HICON)(ULONG_PTR)0x10031; }
+HICON WINAPI CreateIconFromResource(PBYTE bits, DWORD size, BOOL icon, DWORD version) { (void)bits; (void)size; (void)icon; (void)version; return (HICON)(ULONG_PTR)0x10032; }
+BOOL WINAPI DestroyIcon(HICON h) { (void)h; return 1; }
+BOOL WINAPI FlashWindowEx(PFLASHWINFO info) { (void)info; return 0; }
+HWND WINAPI SetActiveWindow(HWND h) { HWND old = foreground; if (find(h)) foreground = h; return old; }
+BOOL WINAPI AttachThreadInput(DWORD from, DWORD to, BOOL attach) { (void)from; (void)to; (void)attach; return 1; }
+BOOL WINAPI SetLayeredWindowAttributes(HWND h, COLORREF key, BYTE alpha, DWORD flags) { (void)h; (void)key; (void)alpha; (void)flags; return 1; }
+int WINAPI SetWindowRgn(HWND h, HRGN region, BOOL redraw) { (void)h; (void)region; (void)redraw; return 1; }
+int WINAPI GetWindowTextLengthW(HWND h) { (void)h; return 0; }
+int WINAPI GetWindowTextW(HWND h, LPWSTR out, int n) { (void)h; if (out && n > 0) out[0] = 0; return 0; }
+BOOL WINAPI GetClipCursor(LPRECT r) { if (!r) return 0; display_rect(r); return 1; }
+// No clipboard yet.
+BOOL WINAPI OpenClipboard(HWND h) { (void)h; return 0; }
+BOOL WINAPI CloseClipboard(void) { return 0; }
+BOOL WINAPI EmptyClipboard(void) { return 0; }
+HANDLE WINAPI GetClipboardData(UINT format) { (void)format; return 0; }
+HANDLE WINAPI SetClipboardData(UINT format, HANDLE data) { (void)format; (void)data; return 0; }
+BOOL WINAPI IsClipboardFormatAvailable(UINT format) { (void)format; return 0; }
+DWORD WINAPI GetClipboardSequenceNumber(void) { return 0; }
+// A message for no window (SDL wakes its loop this way).
+BOOL WINAPI PostThreadMessageW(DWORD thread, UINT msg, WPARAM wp, LPARAM lp) { (void)thread; MSG m = { 0, msg, wp, lp, GetTickCount(), { 0, 0 } }; lock(); push(&m); unlock(); return 1; }
+// Waits for input or the handles: here it looks for input, then sleeps a little.
+DWORD WINAPI MsgWaitForMultipleObjects(DWORD n, const HANDLE *handles, BOOL all, DWORD ms, DWORD mask)
+{
+    (void)all; (void)mask;
+    DWORD start = GetTickCount();
+    for (;;) {
+        take_host_input();
+        if (queue_len || quit_posted) return WAIT_OBJECT_0 + n;
+        if (n) { DWORD r = WaitForMultipleObjects(n, handles, 0, 0); if (r != WAIT_TIMEOUT) return r; }
+        if (ms != INFINITE && GetTickCount() - start >= ms) return WAIT_TIMEOUT;
+        Sleep(1);
+    }
+}
+
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
 {
     (void)inst; (void)reserved;

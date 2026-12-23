@@ -49,6 +49,17 @@ pub const NTDLL_UNIXLIB: u64 = 0x5E05_0001;
 pub enum WineError { NotNtdll, Cell }
 
 /// Makes a process whose module is Wine's ntdll.dll ready to be called: maps
+/// The clock fields of KUSER_SHARED_DATA, which Windows code reads without a system call
+/// (GetTickCount, timeGetTime, GetSystemTimeAsFileTime): interrupt time and system time in
+/// 100 ns units, the tick count in milliseconds. Each is {low, high, high again}. The
+/// process loop calls this at every exit, so the time is as old as the last exit.
+pub fn update_clock(p: &mut WinProcess, now_ms: u64) {
+    let triple = |v: u64| { let mut t = [0u8; 12]; t[..8].copy_from_slice(&v.to_le_bytes()); t[8..].copy_from_slice(&((v >> 32) as u32).to_le_bytes()); t };
+    let _ = p.cell.write(KUSER_VA + 0x08, &triple(now_ms * 10_000));
+    let _ = p.cell.write(KUSER_VA + 0x14, &triple(EPOCH_FILETIME + now_ms * 10_000));
+    let _ = p.cell.write(KUSER_VA + 0x320, &triple(now_ms));
+}
+
 /// KUSER_SHARED_DATA with the syscall flag and dispatcher, and fills the data exports
 /// the Unix half would (`__wine_unix_call_dispatcher`, `__wine_syscall_dispatcher`,
 /// `__wine_unixlib_handle`).
@@ -66,6 +77,7 @@ pub fn prepare_ntdll(p: &mut WinProcess) -> Result<(), WineError> {
     k[0x260..0x264].copy_from_slice(&19045u32.to_le_bytes()); // NtBuildNumber
     k[0x26A..0x26C].copy_from_slice(&0x8664u16.to_le_bytes()); // NativeProcessorArchitecture... (ImageNumberHigh)
     k[0x268..0x26A].copy_from_slice(&0x8664u16.to_le_bytes()); // ImageNumberLow
+    k[0x04..0x08].copy_from_slice(&(1u32 << 24).to_le_bytes()); // TickCountMultiplier: a tick is a millisecond
     k[KUSER_SYSTEM_CALL as usize] = 1;
     p.cell.write(KUSER_VA, &k).ok_or(WineError::Cell)?;
     p.cell.write_u64(KUSER_VA + KUSER_DISPATCHER, process::SYSCALL_DISPATCHER_VA).ok_or(WineError::Cell)?;
@@ -169,7 +181,10 @@ pub fn syscall(p: &mut WinProcess, number: u32, regs: &Regs, host: &mut impl Hos
         "NtUnmapViewOfSection" => STATUS_SUCCESS,
         "NtQueryInformationProcess" => query_process(p, a[0], a[1] as u32, a[2], a[3], a[4]),
         "NtQuerySystemInformation" => query_system(p, a[0] as u32, a[1], a[2], a[3]),
-        "NtOpenKeyEx" | "NtOpenKey" | "NtCreateKey" | "NtOpenSymbolicLinkObject" | "NtOpenDirectoryObject" => STATUS_OBJECT_NAME_NOT_FOUND,
+        // No registry, no object directories and no named sections another process made.
+        "NtOpenKeyEx" | "NtOpenKey" | "NtCreateKey" | "NtOpenSymbolicLinkObject" | "NtOpenDirectoryObject" | "NtOpenSection" => STATUS_OBJECT_NAME_NOT_FOUND,
+        // Keep the display on: nothing here turns it off. The state before was "continuous".
+        "NtSetThreadExecutionState" => { let _ = put32(p, a[1], 0x8000_0000); STATUS_SUCCESS }
         "NtQueryDefaultLocale" => if put32(p, a[1], 0x409).is_some() { STATUS_SUCCESS } else { STATUS_ACCESS_VIOLATION },
         "NtQueryDefaultUILanguage" | "NtQueryInstallUILanguage" => if put16(p, a[0], 0x409).is_some() { STATUS_SUCCESS } else { STATUS_ACCESS_VIOLATION },
         "NtInitializeNlsFiles" => init_nls(p, a[0], a[1], a[2]),

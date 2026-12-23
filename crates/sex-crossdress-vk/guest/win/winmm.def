@@ -1,0 +1,8 @@
+LIBRARY WINMM.dll
+EXPORTS
+timeBeginPeriod
+timeEndPeriod
+timeGetTime
+waveOutGetNumDevs
+waveInGetNumDevs
+joyGetNumDevs

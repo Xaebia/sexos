@@ -16,6 +16,14 @@ EXPORTS
 SetLastError
 GetTickCount
 Sleep
+LocalAlloc
+LocalFree
+HeapAlloc
+HeapFree
+GetProcessHeap
+GetCurrentThreadId
+GetCurrentProcessId
+WaitForMultipleObjects
 D
 llvm-dlltool -m i386:x86-64 -d "$T/kernel32.def" -l "$T/kernel32.lib"
 CC=(clang --target=x86_64-w64-mingw32 -O1 -ffreestanding -fno-builtin -fno-stack-protector -mno-stack-arg-probe
@@ -23,12 +31,13 @@ CC=(clang --target=x86_64-w64-mingw32 -O1 -ffreestanding -fno-builtin -fno-stack
 base=0x1C0000000
 # The hand-written DLLs plus a named stub for every other call in imports.txt
 # (make_stubs.py; `[crossdress.vk.stub]` lines name the ones a program calls).
-for d in $(python3 make_stubs.py gen imports.txt . "$T"); do
+# USER32 first: GDI32 reads its display size.
+for d in $(python3 make_stubs.py gen imports.txt . "$T" | sed "/^user32$/d; 1i user32"); do
   objs=()
   if [ -f "$d.c" ]; then "${CC[@]}" -c "$d.c" -o "$T/$d.obj"; objs+=("$T/$d.obj"); fi
   "${CC[@]}" -c "$T/${d}_stubs.c" -o "$T/${d}_stubs.obj"; objs+=("$T/${d}_stubs.obj")
   lld-link /nologo /dll /entry:DllMain /nodefaultlib /base:$base /dynamicbase /Brepro \
-    /def:"$T/$d.def" /implib:"$T/$d.lib" /out:"$T/$d.dll" "${objs[@]}" "$T/kernel32.lib"
+    /def:"$T/$d.def" /implib:"$T/$d.lib" /out:"$T/$d.dll" "${objs[@]}" "$T/kernel32.lib" $([ "$d" = gdi32 ] && echo "$T/user32.lib")
   cp "$T/$d.dll" "$OUT/$d.dll"
   cp "$T/$d.lib" "$OUT/$d.lib"
   base=$(printf '0x%X' $((base + 0x1000000)))

@@ -1667,7 +1667,7 @@ pub static COMMANDS: [Command; 659] = [
 ];
 
 /// Extensions whose every command and structure the bridge can carry, sorted.
-pub static EXTENSIONS: [&str; 329] = [
+pub static EXTENSIONS: [&str; 320] = [
     "VK_AMD_anti_lag",
     "VK_AMD_buffer_marker",
     "VK_AMD_device_coherent_memory",
@@ -1691,7 +1691,6 @@ pub static EXTENSIONS: [&str; 329] = [
     "VK_AMD_shader_info",
     "VK_AMD_shader_trinary_minmax",
     "VK_AMD_texture_gather_bias_lod",
-    "VK_ARM_pipeline_opacity_micromap",
     "VK_ARM_rasterization_order_attachment_access",
     "VK_ARM_render_pass_striped",
     "VK_ARM_scheduling_controls",
@@ -1710,7 +1709,6 @@ pub static EXTENSIONS: [&str; 329] = [
     "VK_EXT_conditional_rendering",
     "VK_EXT_conservative_rasterization",
     "VK_EXT_custom_border_color",
-    "VK_EXT_debug_marker",
     "VK_EXT_depth_bias_control",
     "VK_EXT_depth_clamp_control",
     "VK_EXT_depth_clamp_zero_one",
@@ -1718,7 +1716,6 @@ pub static EXTENSIONS: [&str; 329] = [
     "VK_EXT_depth_clip_enable",
     "VK_EXT_depth_range_unrestricted",
     "VK_EXT_descriptor_indexing",
-    "VK_EXT_device_address_binding_report",
     "VK_EXT_direct_mode_display",
     "VK_EXT_discard_rectangles",
     "VK_EXT_display_control",
@@ -1767,7 +1764,6 @@ pub static EXTENSIONS: [&str; 329] = [
     "VK_EXT_physical_device_drm",
     "VK_EXT_pipeline_creation_cache_control",
     "VK_EXT_pipeline_creation_feedback",
-    "VK_EXT_pipeline_library_group_handles",
     "VK_EXT_pipeline_protected_access",
     "VK_EXT_pipeline_robustness",
     "VK_EXT_post_depth_coverage",
@@ -1820,7 +1816,6 @@ pub static EXTENSIONS: [&str; 329] = [
     "VK_GOOGLE_user_type",
     "VK_HUAWEI_cluster_culling_shader",
     "VK_HUAWEI_hdr_vivid",
-    "VK_HUAWEI_invocation_mask",
     "VK_HUAWEI_subpass_shading",
     "VK_IMG_filter_cubic",
     "VK_IMG_format_pvrtc",
@@ -1888,9 +1883,6 @@ pub static EXTENSIONS: [&str; 329] = [
     "VK_KHR_present_id",
     "VK_KHR_present_wait",
     "VK_KHR_push_descriptor",
-    "VK_KHR_ray_query",
-    "VK_KHR_ray_tracing_maintenance1",
-    "VK_KHR_ray_tracing_position_fetch",
     "VK_KHR_relaxed_block_layout",
     "VK_KHR_sampler_mirror_clamp_to_edge",
     "VK_KHR_sampler_ycbcr_conversion",
@@ -1970,7 +1962,6 @@ pub static EXTENSIONS: [&str; 329] = [
     "VK_NV_per_stage_descriptor_set",
     "VK_NV_present_barrier",
     "VK_NV_raw_access_chains",
-    "VK_NV_ray_tracing_invocation_reorder",
     "VK_NV_ray_tracing_validation",
     "VK_NV_representative_fragment_test",
     "VK_NV_sample_mask_override_coverage",

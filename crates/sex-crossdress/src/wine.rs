@@ -124,7 +124,8 @@ pub fn load(ram: Ram, setup: &WineSetup) -> Result<WinProcess, LoadError> {
     let image = add(&utf16(setup.exe_path));
     let cmdline = add(&utf16(&alloc::format!("\"{}\"", setup.exe_path)));
     let curdir = add(&utf16(&dir));
-    let dllpath = add(&utf16("C:\\windows\\system32;C:\\windows"));
+    // As on Windows: the program's own folder first, then the system's.
+    let dllpath = add(&utf16(&alloc::format!("{};C:\\windows\\system32;C:\\windows", dir.trim_end_matches('\\'))));
     let desktop = add(&utf16("WinSta0\\Default"));
     let title = add(&utf16(setup.exe_path));
     let env_text = "PATH=C:\\windows\\system32;C:\\windows\0SystemRoot=C:\\windows\0WINEDEBUG=-all\0\0";

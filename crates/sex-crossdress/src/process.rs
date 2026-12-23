@@ -381,6 +381,8 @@ impl WinProcess {
             if let Err(s) = cpu.run(&mut e, load) { return Stop::Hypervisor(s); }
             self.counters.exits += 1;
             load = false;
+            // A Wine process reads the time from shared memory: keep it fresh.
+            if !self.syscall_names.is_empty() { crate::nt::update_clock(self, host.now_ms()); }
             match e.reason {
                 exit::EXTERNAL_INTERRUPT | exit::PREEMPTED | exit::EXCEPTION_NMI => {
                     if !host.keep_going() { return Stop::Host; }

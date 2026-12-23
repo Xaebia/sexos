@@ -22,10 +22,15 @@ use support::skip;
 
 /// `input`: (after how many asks, message, wParam, lParam), what the person at the host's
 /// window does; `asks` counts the cell's USER32 asking for input.
-struct Program { text: Vec<u8>, bridge: Bridge, vulkan: support::Host, t0: std::time::Instant, input: std::collections::VecDeque<(u32, u32, u64, u64)>, asks: u32, stubs: Vec<String> }
+struct Program { text: Vec<u8>, bridge: Bridge, vulkan: support::Host, t0: std::time::Instant, input: std::collections::VecDeque<(u32, u32, u64, u64)>, asks: u32, stubs: Vec<String>, live: bool, deadline: Option<std::time::Instant>, presents: u32, last: usize }
 
 impl sex_crossdress::process::Host for Program {
-    fn output(&mut self, _: u32, b: &[u8]) { self.text.extend_from_slice(b); }
+    fn output(&mut self, _: u32, b: &[u8]) {
+        if self.live { print!("{}", String::from_utf8_lossy(b)); }
+        self.text.extend_from_slice(b);
+    }
+    // A game run ends after its time.
+    fn keep_going(&mut self) -> bool { self.deadline.is_none_or(|d| std::time::Instant::now() < d) }
     // DXVK's threads sleep and wait with timeouts: the real clock.
     fn now_ms(&mut self) -> u64 { self.t0.elapsed().as_millis() as u64 }
     fn sleep(&mut self, ms: u32) { std::thread::sleep(std::time::Duration::from_millis(ms as u64)); }
@@ -36,6 +41,7 @@ impl sex_crossdress::process::Host for Program {
                 let mut name = [0u8; 96];
                 let n = (0..96).take_while(|&i| cell.read_user(args[1] + i as u64, &mut name[i..i + 1]).is_some() && name[i] != 0).count();
                 self.stubs.push(String::from_utf8_lossy(&name[..n]).into_owned());
+                if self.live { println!("[vk.stub] {} at {} ms", self.stubs.last().unwrap(), self.t0.elapsed().as_millis()); }
                 return 0;
             }
             if args[0] == 3 { return 1280 << 32 | 720 << 16 | 60; }
@@ -51,6 +57,11 @@ impl sex_crossdress::process::Host for Program {
             return cell.write_user(args[1], &m).is_some() as u64;
         }
         if n != VULKAN_CALLBACK { return 0; }
+        self.last = args[0] as usize;
+        if sex_crossdress_vk::tables::COMMANDS.get(self.last).is_some_and(|c| c.name == "vkQueuePresentKHR\0") {
+            self.presents += 1;
+            if self.live && self.presents % 10 == 1 { println!("[vk.game] present {} at {} ms, {} Vulkan calls", self.presents, self.t0.elapsed().as_millis(), self.bridge.counters.calls); }
+        }
         self.bridge.call(&mut CellMem(cell), &mut self.vulkan, args[0], args[1])
     }
 }
@@ -126,7 +137,13 @@ fn run(exe_name: &str, tag: &str, input: &[(u32, u32, u64, u64)], game: Option<G
         p.nt.add_file(&sex_crossdress::nt::normalize(&format!("C:\\windows\\system32\\{name}")), bytes);
     }
     let Some(mut cpu) = Native::new(&mut p.cell) else { skip(tag, "the guest addresses are taken in this process"); return None; };
-    let mut program = Program { text: Vec::new(), bridge: Bridge::new(), vulkan, t0: std::time::Instant::now(), input: input.iter().copied().collect(), asks: 0, stubs: Vec::new() };
+    // A game spins and waits between system calls: it needs time slices to be stopped.
+    if game.is_some() { cpu.time_slices(50); }
+    let mut program = Program { text: Vec::new(), bridge: Bridge::new(), vulkan, t0: std::time::Instant::now(), input: input.iter().copied().collect(), asks: 0, stubs: Vec::new(), live: game.is_some(), deadline: None, presents: 0, last: 0 };
+    if game.is_some() {
+        let seconds = std::env::var("CROSSDRESS_GAME_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+        program.deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(seconds));
+    }
     let stop = sex_crossdress::wine::run(&mut p, &mut cpu, &mut program);
     drop(cpu);
     let text = String::from_utf8_lossy(&program.text).into_owned();
@@ -134,6 +151,7 @@ fn run(exe_name: &str, tag: &str, input: &[(u32, u32, u64, u64)], game: Option<G
     let c = program.bridge.counters;
     println!("[vk.{tag}] stop={stop:?} calls={} refused={} threads={} switches={} syscalls={} exits={}", c.calls, c.refused, p.threads.len(), p.counters.switches, p.counters.syscalls, p.counters.exits);
     for name in &program.stubs { println!("[vk.{tag}.stub] {name}"); }
+    if game.is_some() { println!("[vk.{tag}] presents={} last_command={}", program.presents, sex_crossdress_vk::tables::COMMANDS.get(program.last).map_or("?", |c| c.name.trim_end_matches('\0'))); }
     if stop != Stop::Exited(0) { for (base, size) in &p.nt.modules { println!("[vk.{tag}] module {base:#x}+{size:#x}"); } }
     Some((stop, text, c))
 }
@@ -175,7 +193,7 @@ fn a_direct3d_11_program_with_a_message_loop_gets_input_and_closes() {
 
 /// Runs a game from a folder on this machine, to see how far it gets and which calls it
 /// misses. Not a check: without CROSSDRESS_GAME_DIR (the folder) and CROSSDRESS_GAME_EXE
-/// (the program in it) it does nothing.
+/// (the program in it) it does nothing. CROSSDRESS_GAME_SECONDS ends the run (default 60).
 #[test]
 fn a_game_from_a_folder_runs() {
     let (Some(dir), Ok(exe)) = (std::env::var_os("CROSSDRESS_GAME_DIR").map(PathBuf::from), std::env::var("CROSSDRESS_GAME_EXE")) else { return };

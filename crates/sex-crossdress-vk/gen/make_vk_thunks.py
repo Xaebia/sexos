@@ -152,6 +152,7 @@ class Registry:
         self.wanted = {}      # command name -> extension name or None (core)
         self.ext_commands = {}
         self.ext_types = {}
+        self.ext_depends = {}
         self.core_types = set()
         for f in self.root.findall("feature"):
             if API not in f.get("api", "").split(","):
@@ -172,6 +173,7 @@ class Registry:
                 continue
             self.ext_commands[name] = []
             self.ext_types[name] = []
+            self.ext_depends[name] = x.get("depends", "")
             for req in x.findall("require"):
                 if not api_ok(req):
                     continue
@@ -589,6 +591,33 @@ def main():
                 ok = False
         if ok:
             good_ext.append(x)
+    # An extension that needs a hidden one is hidden too (VK_KHR_ray_query without
+    # VK_KHR_acceleration_structure made a game enable both). `depends` is an expression:
+    # `+` and, `,` or, parentheses; a core version or a name vk.xml does not offer here
+    # counts as there.
+    def depends_ok(text, good):
+        toks = re.findall(r"[A-Za-z0-9_:]+|[+,()]", text)
+        pos = [0]
+        def atom():
+            t = toks[pos[0]]; pos[0] += 1
+            if t == "(":
+                v = expr(); pos[0] += 1
+                return v
+            t = t.split("::")[0]
+            return t in good or t not in reg.ext_commands
+        def expr():
+            v = atom()
+            while pos[0] < len(toks) and toks[pos[0]] in "+,":
+                op = toks[pos[0]]; pos[0] += 1
+                r = atom()
+                v = (v and r) if op == "+" else (v or r)
+            return v
+        return expr() if toks else True
+    while True:
+        keep = [x for x in good_ext if depends_ok(reg.ext_depends[x], set(good_ext))]
+        if len(keep) == len(good_ext):
+            break
+        good_ext = keep
 
     if a.report:
         print("commands: %d plain, %d special, %d unsupported" % (
