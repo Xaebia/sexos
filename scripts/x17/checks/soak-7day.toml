@@ -3,7 +3,7 @@
 #   python3 scripts/x17/soak_7day.py --hours 168 --out x17-checks/p5-7day --image <IMAGE>
 # and the 100x pulled-power cut proof via:
 #   python3 scripts/x17/powercut_loop.py --cycles 100 --out x17-checks/p5-powercut
-name = "p5-7day-soak"
+name = "soak-7day"
 about = "P5 7-day soak readiness: score soak telemetry, core service states, clean crashes, and hw lines"
 proof = "P5"
 
@@ -11,8 +11,10 @@ proof = "P5"
 send = "score soak"
 wait = 8
 expect = [
-  'score soak free_frames=\d+ free_pages=\d+ heap_kib=\d+ heap_blocks=\d+ lent_pages=\d+ packed_pages=\d+ store_pages=\d+',
-  'score soak\.domains domains=[1-9]\d* pd_mem_pages=\d+ handles=\d+ open_fds=\d+ restarts=\d+',
+  'score soak free_frames=\d+ free_pages=\d+ heap_kib=\d+ heap_blocks=\d+',
+  'score soak\.pool lent_pages=\d+ packed_pages=\d+ store_pages=\d+',
+  'score soak\.domains domains=[1-9]\d* pd_mem_pages=\d+ handles=\d+',
+  'score soak\.io open_fds=\d+ restarts=\d+ uptime_ms=\d+',
 ]
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'open_fds=na']
 

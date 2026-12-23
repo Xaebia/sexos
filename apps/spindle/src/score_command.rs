@@ -327,6 +327,73 @@ fn service_restart_total() -> u64 {
     total
 }
 
+struct SoakValues {
+    free_frames: u64,
+    free_pages: u64,
+    heap_kib: u64,
+    heap_blocks: u64,
+    lent_pages: u64,
+    packed_pages: u64,
+    store_pages: u64,
+    domains: u32,
+    pd_mem_pages: u64,
+    handles: u64,
+    open_fds: Option<u64>,
+    restarts: u64,
+    uptime_ms: u64,
+}
+
+fn format_soak_lines(v: &SoakValues) -> [Text; 4] {
+    let mut lines = [
+        Text { buf: [0; 160], len: 0 },
+        Text { buf: [0; 160], len: 0 },
+        Text { buf: [0; 160], len: 0 },
+        Text { buf: [0; 160], len: 0 },
+    ];
+    let _ = core::fmt::Write::write_fmt(
+        &mut lines[0],
+        format_args!(
+            "score soak free_frames={} free_pages={} heap_kib={} heap_blocks={}",
+            v.free_frames, v.free_pages, v.heap_kib, v.heap_blocks
+        ),
+    );
+    let _ = core::fmt::Write::write_fmt(
+        &mut lines[1],
+        format_args!(
+            "score soak.pool lent_pages={} packed_pages={} store_pages={}",
+            v.lent_pages, v.packed_pages, v.store_pages
+        ),
+    );
+    let _ = core::fmt::Write::write_fmt(
+        &mut lines[2],
+        format_args!(
+            "score soak.domains domains={} pd_mem_pages={} handles={}",
+            v.domains, v.pd_mem_pages, v.handles
+        ),
+    );
+    match v.open_fds {
+        Some(fds) => {
+            let _ = core::fmt::Write::write_fmt(
+                &mut lines[3],
+                format_args!(
+                    "score soak.io open_fds={} restarts={} uptime_ms={}",
+                    fds, v.restarts, v.uptime_ms
+                ),
+            );
+        }
+        None => {
+            let _ = core::fmt::Write::write_fmt(
+                &mut lines[3],
+                format_args!(
+                    "score soak.io open_fds=na restarts={} uptime_ms={}",
+                    v.restarts, v.uptime_ms
+                ),
+            );
+        }
+    }
+    lines
+}
+
 fn soak(sb: &mut Scrollback) {
     let kern = system_stats::kernel().unwrap_or_default();
     let ov = system_stats::overview().unwrap_or_default();
@@ -334,35 +401,35 @@ fn soak(sb: &mut Scrollback) {
     let (packed_pages, store_pages) = system_stats::packed(0).unwrap_or((0, 0));
     let (domains, pd_mem_pages, handles) = soak_domain_totals();
     let restarts = service_restart_total();
-    let open_fds = sex_pdx::pdx_call_checked(
+    let uptime_ms = sex_pdx::get_ticks();
+    let open_fds = match sex_pdx::pdx_call_checked(
         sex_pdx::SLOT_STORAGE,
         sex_pdx::fs::OP_OPEN_FD_COUNT,
         0,
         0,
         0,
-    );
-    say!(
-        sb,
-        "score soak free_frames={} free_pages={} heap_kib={} heap_blocks={} lent_pages={} packed_pages={} store_pages={}",
-        kern.free_frames,
-        ov.free_pages,
-        kern.heap_used >> 10,
-        kern.heap_blocks,
-        pool.lent_pages,
+    ) {
+        Ok(fds) if fds != sex_pdx::fs::OP_OPEN_FD_COUNT_DENIED => Some(fds),
+        _ => None,
+    };
+    let lines = format_soak_lines(&SoakValues {
+        free_frames: kern.free_frames,
+        free_pages: ov.free_pages,
+        heap_kib: kern.heap_used >> 10,
+        heap_blocks: kern.heap_blocks,
+        lent_pages: pool.lent_pages,
         packed_pages,
-        store_pages
-    );
-    match open_fds {
-        Ok(fds) => say!(
-            sb,
-            "score soak.domains domains={} pd_mem_pages={} handles={} open_fds={} restarts={}",
-            domains, pd_mem_pages, handles, fds, restarts
-        ),
-        Err(_) => say!(
-            sb,
-            "score soak.domains domains={} pd_mem_pages={} handles={} open_fds=na restarts={}",
-            domains, pd_mem_pages, handles, restarts
-        ),
+        store_pages,
+        domains,
+        pd_mem_pages,
+        handles,
+        open_fds,
+        restarts,
+        uptime_ms,
+    });
+    for line in &lines {
+        let s = core::str::from_utf8(&line.buf[..line.len]).unwrap_or("?");
+        say!(sb, "{}", s);
     }
 }
 
@@ -420,5 +487,28 @@ mod tests {
         let (top, n) = top_five_rates(&prev, &cur, 10_000);
         assert_eq!(n, 5);
         assert_eq!(top, [(3, 5000), (5, 3000), (1, 1000), (2, 200), (4, 100)]);
+    }
+
+    #[test]
+    fn soak_lines_stay_within_100_bytes_for_ten_digit_values() {
+        let big = 9_999_999_999u64;
+        let lines = format_soak_lines(&SoakValues {
+            free_frames: big,
+            free_pages: big,
+            heap_kib: big,
+            heap_blocks: big,
+            lent_pages: big,
+            packed_pages: big,
+            store_pages: big,
+            domains: u32::MAX,
+            pd_mem_pages: big,
+            handles: big,
+            open_fds: Some(big),
+            restarts: big,
+            uptime_ms: big,
+        });
+        for line in &lines {
+            assert!(line.len <= 100, "line length {} > 100", line.len);
+        }
     }
 }

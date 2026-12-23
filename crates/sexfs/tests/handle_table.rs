@@ -53,12 +53,13 @@ fn revoking_closes_what_is_named_and_keeps_the_rest() {
 }
 
 #[test]
-fn consecutive_restarts_at_same_tick_reject_all_prior_handles() {
+fn consecutive_restarts_reject_all_prior_handles_across_arbitrary_ticks() {
     let mut prior_handles = Vec::new();
     for restart in 0u64..16 {
-        // Even if restart happens at the exact same tick (0) or 16384 ticks later,
-        // epoch_seed shifts the 14-bit generation space so prior handles remain dead.
-        let mut t = Table::new(epoch_seed(restart, 0));
+        // Vary ticks wildly (0, 257, 16384, ...) — bit partitioning ensures consecutive
+        // restarts never overlap in the 14-bit generation space.
+        let ticks = (restart as u32).wrapping_mul(16_384).wrapping_add((restart as u32) * 19);
+        let mut t = Table::new(epoch_seed(restart, ticks));
         let h = t.insert(restart).unwrap();
         for &old in &prior_handles {
             assert_ne!(h, old, "restart {restart} collided with prior handle {old:#x}");

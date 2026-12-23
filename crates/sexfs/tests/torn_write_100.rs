@@ -59,9 +59,18 @@ impl TornDisk {
         }
     }
 
-    fn apply_tear(mut self, tear: TearKind, target_sb_slot: u64, rng: &mut Rng) -> Vec<[u8; BLOCK]> {
+    fn apply_tear(
+        mut self,
+        tear: TearKind,
+        target_sb_slot: u64,
+        rng: &mut Rng,
+    ) -> (Vec<[u8; BLOCK]>, bool) {
+        let mut saw_target_sb = false;
         for (block, data) in self.volatile.drain(..) {
             let is_target_sb = block == target_sb_slot;
+            if is_target_sb {
+                saw_target_sb = true;
+            }
             match tear {
                 TearKind::PreSuperblockPartial => {
                     if !is_target_sb && rng.below(2) == 0 {
@@ -70,9 +79,10 @@ impl TornDisk {
                 }
                 TearKind::TornSuperblockSector => {
                     if is_target_sb {
-                        // Partial tear strictly inside the 64-byte superblock header (16, 32, or 48 bytes),
-                        // leaving the trailing checksum at bytes [56..64] unwritten/stale.
-                        let partial = (rng.below(3) as usize + 1) * 16;
+                        // Partial tear strictly inside the 64-byte superblock header ([24, 32, 48, 56]),
+                        // crossing past `generation` ([16..24]) while leaving checksum [56..64] torn.
+                        const PARTIALS: [usize; 4] = [24, 32, 48, 56];
+                        let partial = PARTIALS[rng.below(PARTIALS.len() as u64) as usize];
                         self.stable[block as usize][..partial].copy_from_slice(&data[..partial]);
                     } else if rng.below(3) != 0 {
                         self.stable[block as usize] = data;
@@ -101,7 +111,7 @@ impl TornDisk {
                 }
             }
         }
-        self.stable
+        (self.stable, saw_target_sb)
     }
 }
 
@@ -369,7 +379,16 @@ fn randomized_mid_txg_torn_write_100_cycles_zero_lost_files() {
             let mut fs = Fs::mount(&mut fault_disk, store.mem()).unwrap();
             let _ = apply_random_txg(&mut fs, &mut next_model, cycle * 2 + 1, &mut fault_rng);
         }
-        let crashed_image = fault_disk.apply_tear(tear, target_sb_slot, &mut rng);
+        let (crashed_image, saw_target_sb) = fault_disk.apply_tear(tear, target_sb_slot, &mut rng);
+        if matches!(
+            tear,
+            TearKind::TornSuperblockSector | TearKind::CorruptNewSuperblockCrc
+        ) {
+            assert!(
+                saw_target_sb,
+                "cycle {cycle}: superblock write was not intercepted in volatile queue"
+            );
+        }
 
         // 3. Remount cold, verify clean superblock fallback, 0 lost files, 0 corrupt metadata.
         let mut verify_disk = PlainDisk(crashed_image.clone());
@@ -424,7 +443,7 @@ fn randomized_mid_txg_torn_write_100_cycles_zero_lost_files() {
                 TearKind::PreSuperblockPartial | TearKind::TornDataAndDroppedSuperblock => 0,
             };
             assert!(
-                report.bad_superblocks <= allowed_bad_sb
+                report.bad_superblocks == allowed_bad_sb
                     && report.bad_nodes == 0
                     && report.from_older == 0
                     && report.bad_inodes == 0

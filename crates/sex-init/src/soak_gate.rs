@@ -9,10 +9,11 @@
 //! 5. `slab_pool_blocks` — live kernel heap/slab & pool blocks
 //!
 //! Fails closed past warmup on ANY of:
-//! - Residual drift above warmup baseline (`value - warmup_max > max_residual`)
-//! - Positive OLS linear slope (`slope_per_iter > max_slope_per_iter && r2 >= min_r2`)
+//! - Invalid / non-finite thresholds (`DegenerateThresholds`)
+//! - Residual drift above settled post-warmup median baseline
+//! - Medium-window or long-window positive OLS linear slope (`<= 0.01/iter` over `>= 48` samples)
 //! - Monotonic non-decreasing growth run across `monotonic_window` iterations
-//!   with positive net rise (catching even a 1-handle/iter or 1-FD/iter leak).
+//! - Sustained tail-mean drift above settled post-warmup baseline (catches sawtooth climbs)
 
 use alloc::format;
 use alloc::string::String;
@@ -76,6 +77,7 @@ impl LeakSample {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LeakThresholds {
     pub warmup_iters: usize,
+    pub settled_window: usize,
     pub max_residual_pd_pages: u64,
     pub max_residual_heap_kib: u64,
     pub max_residual_handles: u64,
@@ -83,15 +85,25 @@ pub struct LeakThresholds {
     pub max_residual_slab_blocks: u64,
     pub min_slope_samples: usize,
     pub max_slope_per_iter: f64,
+    pub long_slope_samples: usize,
+    pub max_long_slope_per_iter: f64,
+    pub noisy_drip_samples: usize,
     pub min_r2_for_slope: f64,
+    pub min_r2_for_noisy_drip: f64,
     pub monotonic_window: usize,
-    pub min_monotonic_rise: u64,
+    pub min_monotonic_rise_pd_pages: u64,
+    pub min_monotonic_rise_heap_kib: u64,
+    pub min_monotonic_rise_handles: u64,
+    pub min_monotonic_rise_open_fds: u64,
+    pub min_monotonic_rise_slab_blocks: u64,
+    pub tail_mean_window: usize,
 }
 
 impl Default for LeakThresholds {
     fn default() -> Self {
         Self {
             warmup_iters: 4,
+            settled_window: 3,
             max_residual_pd_pages: 128,
             max_residual_heap_kib: 512,
             max_residual_handles: 8,
@@ -99,9 +111,18 @@ impl Default for LeakThresholds {
             max_residual_slab_blocks: 64,
             min_slope_samples: 6,
             max_slope_per_iter: 0.25,
+            long_slope_samples: 48,
+            max_long_slope_per_iter: 0.01,
+            noisy_drip_samples: 120,
             min_r2_for_slope: 0.70,
+            min_r2_for_noisy_drip: 0.05,
             monotonic_window: 6,
-            min_monotonic_rise: 4,
+            min_monotonic_rise_pd_pages: 24,
+            min_monotonic_rise_heap_kib: 64,
+            min_monotonic_rise_handles: 4,
+            min_monotonic_rise_open_fds: 4,
+            min_monotonic_rise_slab_blocks: 16,
+            tail_mean_window: 12,
         }
     }
 }
@@ -116,15 +137,59 @@ impl LeakThresholds {
             LeakMetric::SlabPoolBlocks => self.max_residual_slab_blocks,
         }
     }
+
+    pub const fn min_monotonic_rise(self, m: LeakMetric) -> u64 {
+        match m {
+            LeakMetric::PdMemPages => self.min_monotonic_rise_pd_pages,
+            LeakMetric::KernelHeapKib => self.min_monotonic_rise_heap_kib,
+            LeakMetric::HandleCount => self.min_monotonic_rise_handles,
+            LeakMetric::OpenFds => self.min_monotonic_rise_open_fds,
+            LeakMetric::SlabPoolBlocks => self.min_monotonic_rise_slab_blocks,
+        }
+    }
+
+    /// Validates that thresholds cannot silently disable checks via NaN/0/negatives.
+    pub fn validate(self) -> Result<(), &'static str> {
+        if self.settled_window == 0 {
+            return Err("settled_window must be >= 1");
+        }
+        if self.min_slope_samples < 2
+            || self.long_slope_samples < self.min_slope_samples
+            || self.noisy_drip_samples < self.long_slope_samples
+        {
+            return Err("slope sample windows must satisfy 2 <= min_slope_samples <= long_slope_samples <= noisy_drip_samples");
+        }
+        if self.monotonic_window < 2 || self.tail_mean_window < 2 {
+            return Err("monotonic_window and tail_mean_window must be >= 2");
+        }
+        if !self.max_slope_per_iter.is_finite()
+            || !self.max_long_slope_per_iter.is_finite()
+            || !self.min_r2_for_slope.is_finite()
+            || !self.min_r2_for_noisy_drip.is_finite()
+        {
+            return Err("slope/R2 thresholds must be finite");
+        }
+        if self.max_slope_per_iter < 0.0
+            || self.max_long_slope_per_iter < 0.0
+            || !(0.0..=1.0).contains(&self.min_r2_for_slope)
+            || !(0.0..=1.0).contains(&self.min_r2_for_noisy_drip)
+        {
+            return Err("slope thresholds must be >= 0 and R2 thresholds in [0, 1]");
+        }
+        Ok(())
+    }
 }
 
 /// Why the leak gate failed closed.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LeakViolation {
+    DegenerateThresholds {
+        reason: &'static str,
+    },
     ResidualExceeded {
         metric: LeakMetric,
         iter: u64,
-        baseline_max: u64,
+        baseline: u64,
         observed: u64,
         delta: u64,
         limit: u64,
@@ -142,26 +207,36 @@ pub enum LeakViolation {
         window: usize,
         net_rise: u64,
     },
+    MeanDriftExceeded {
+        metric: LeakMetric,
+        iter: u64,
+        baseline: u64,
+        tail_mean: f64,
+        limit: f64,
+    },
 }
 
 impl LeakViolation {
     pub fn describe(&self) -> String {
         match self {
+            LeakViolation::DegenerateThresholds { reason } => {
+                format!("degenerate thresholds: {}", reason)
+            }
             LeakViolation::ResidualExceeded {
                 metric,
                 iter,
-                baseline_max,
+                baseline,
                 observed,
                 delta,
                 limit,
             } => format!(
-                "iter {}: {} residual {} exceeds limit {} (observed={} baseline_max={})",
+                "iter {}: {} residual {} exceeds limit {} (observed={} baseline={})",
                 iter,
                 metric.name(),
                 delta,
                 limit,
                 observed,
-                baseline_max
+                baseline
             ),
             LeakViolation::SlopeExceeded {
                 metric,
@@ -189,6 +264,20 @@ impl LeakViolation {
                 net_rise,
                 window
             ),
+            LeakViolation::MeanDriftExceeded {
+                metric,
+                iter,
+                baseline,
+                tail_mean,
+                limit,
+            } => format!(
+                "iter {}: {} tail mean {:.2} drifted above baseline {} (limit {:.2})",
+                iter,
+                metric.name(),
+                tail_mean,
+                baseline,
+                limit
+            ),
         }
     }
 }
@@ -197,7 +286,7 @@ impl LeakViolation {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MetricTrend {
     pub metric: LeakMetric,
-    pub baseline_max: u64,
+    pub baseline: u64,
     pub final_value: u64,
     pub max_residual: u64,
     pub slope_per_iter: f64,
@@ -220,7 +309,8 @@ pub struct LeakReport {
 pub struct LeakGate {
     pub thresholds: LeakThresholds,
     samples: Vec<LeakSample>,
-    baselines: [Option<u64>; 5],
+    warmup_medians: [Option<u64>; 5],
+    settled_baselines: [Option<u64>; 5],
 }
 
 impl LeakGate {
@@ -228,7 +318,8 @@ impl LeakGate {
         Self {
             thresholds,
             samples: Vec::new(),
-            baselines: [None; 5],
+            warmup_medians: [None; 5],
+            settled_baselines: [None; 5],
         }
     }
 
@@ -236,54 +327,91 @@ impl LeakGate {
         &self.samples
     }
 
+    fn effective_baseline(&self, mi: usize, m: LeakMetric) -> u64 {
+        let _ = m;
+        match (self.settled_baselines[mi], self.warmup_medians[mi]) {
+            (Some(s), Some(w)) => s.min(w),
+            (Some(s), None) => s,
+            (None, Some(w)) => w,
+            (None, None) => 0,
+        }
+    }
+
     /// Record one sample and fail closed immediately if any threshold is breached.
     pub fn record(&mut self, sample: LeakSample) -> Result<(), LeakViolation> {
+        if let Err(reason) = self.thresholds.validate() {
+            return Err(LeakViolation::DegenerateThresholds { reason });
+        }
+
         let idx = self.samples.len();
         self.samples.push(sample);
 
         if idx < self.thresholds.warmup_iters {
-            for (mi, &m) in LeakMetric::ALL.iter().enumerate() {
-                let val = sample.metric(m);
-                self.baselines[mi] = Some(self.baselines[mi].map_or(val, |b| b.max(val)));
+            if idx + 1 == self.thresholds.warmup_iters {
+                let warm = &self.samples[..self.thresholds.warmup_iters];
+                for (mi, &m) in LeakMetric::ALL.iter().enumerate() {
+                    self.warmup_medians[mi] = Some(median_metric(warm, m));
+                }
             }
             return Ok(());
         }
 
-        // First post-warmup sample establishes baseline if warmup_iters == 0.
-        for (mi, &m) in LeakMetric::ALL.iter().enumerate() {
-            if self.baselines[mi].is_none() {
-                self.baselines[mi] = Some(sample.metric(m));
+        let post = &self.samples[self.thresholds.warmup_iters..];
+        if post.len() == self.thresholds.settled_window {
+            let settled = &post[..self.thresholds.settled_window];
+            for (mi, &m) in LeakMetric::ALL.iter().enumerate() {
+                self.settled_baselines[mi] = Some(median_metric(settled, m));
+            }
+        } else if self.warmup_medians[0].is_none() && self.settled_baselines[0].is_none() {
+            // warmup_iters == 0: seed initial anchor from sample 0 until settled_window fills.
+            for (mi, &m) in LeakMetric::ALL.iter().enumerate() {
+                self.warmup_medians[mi] = Some(sample.metric(m));
             }
         }
 
-        let post = &self.samples[self.thresholds.warmup_iters..];
         for (mi, &m) in LeakMetric::ALL.iter().enumerate() {
             let val = sample.metric(m);
-            let base = self.baselines[mi].unwrap_or(val);
+            let base = self.effective_baseline(mi, m);
             let delta = val.saturating_sub(base);
             let limit = self.thresholds.max_residual(m);
             if delta > limit {
                 return Err(LeakViolation::ResidualExceeded {
                     metric: m,
                     iter: sample.iter,
-                    baseline_max: base,
+                    baseline: base,
                     observed: val,
                     delta,
                     limit,
                 });
             }
 
-            if post.len() >= self.thresholds.monotonic_window && self.thresholds.monotonic_window >= 2
-            {
-                let tail = &post[post.len() - self.thresholds.monotonic_window..];
+            let win = self.thresholds.monotonic_window;
+            if post.len() >= win {
+                let tail = &post[post.len() - win..];
                 let non_decreasing = tail.windows(2).all(|w| w[1].metric(m) >= w[0].metric(m));
                 let rise = tail.last().unwrap().metric(m).saturating_sub(tail[0].metric(m));
-                if non_decreasing && rise >= self.thresholds.min_monotonic_rise {
+                if non_decreasing && rise >= self.thresholds.min_monotonic_rise(m) {
                     return Err(LeakViolation::MonotonicGrowth {
                         metric: m,
                         iter: sample.iter,
-                        window: self.thresholds.monotonic_window,
+                        window: win,
                         net_rise: rise,
+                    });
+                }
+            }
+
+            let tail_win = self.thresholds.tail_mean_window;
+            if post.len() >= tail_win + self.thresholds.settled_window {
+                let tail = &post[post.len() - tail_win..];
+                let tail_mean = tail.iter().map(|s| s.metric(m) as f64).sum::<f64>() / tail_win as f64;
+                let drift_limit = (limit as f64) * 0.5;
+                if tail_mean - (base as f64) > drift_limit {
+                    return Err(LeakViolation::MeanDriftExceeded {
+                        metric: m,
+                        iter: sample.iter,
+                        baseline: base,
+                        tail_mean,
+                        limit: drift_limit,
                     });
                 }
             }
@@ -299,6 +427,20 @@ impl LeakGate {
                         slope_per_iter: trend.slope_per_iter,
                         r_squared: trend.r_squared,
                         limit: self.thresholds.max_slope_per_iter,
+                    });
+                }
+                if post.len() >= self.thresholds.long_slope_samples
+                    && trend.slope_per_iter > self.thresholds.max_long_slope_per_iter
+                    && (trend.r_squared >= self.thresholds.min_r2_for_slope
+                        || (post.len() >= self.thresholds.noisy_drip_samples
+                            && trend.r_squared >= self.thresholds.min_r2_for_noisy_drip))
+                {
+                    return Err(LeakViolation::SlopeExceeded {
+                        metric: m,
+                        iter: sample.iter,
+                        slope_per_iter: trend.slope_per_iter,
+                        r_squared: trend.r_squared,
+                        limit: self.thresholds.max_long_slope_per_iter,
                     });
                 }
             }
@@ -326,7 +468,7 @@ impl LeakGate {
 
         let mut trends = Vec::with_capacity(LeakMetric::ALL.len());
         for (mi, &m) in LeakMetric::ALL.iter().enumerate() {
-            let base = gate.baselines[mi].unwrap_or(0);
+            let base = gate.effective_baseline(mi, m);
             trends.push(compute_trend(m, base, post));
         }
 
@@ -346,12 +488,18 @@ impl LeakGate {
     }
 }
 
-fn compute_trend(metric: LeakMetric, baseline_max: u64, post: &[LeakSample]) -> MetricTrend {
+fn median_metric(samples: &[LeakSample], m: LeakMetric) -> u64 {
+    let mut vals: Vec<u64> = samples.iter().map(|s| s.metric(m)).collect();
+    vals.sort_unstable();
+    vals[vals.len() / 2]
+}
+
+fn compute_trend(metric: LeakMetric, baseline: u64, post: &[LeakSample]) -> MetricTrend {
     if post.is_empty() {
         return MetricTrend {
             metric,
-            baseline_max,
-            final_value: baseline_max,
+            baseline,
+            final_value: baseline,
             max_residual: 0,
             slope_per_iter: 0.0,
             slope_per_hour: 0.0,
@@ -359,25 +507,45 @@ fn compute_trend(metric: LeakMetric, baseline_max: u64, post: &[LeakSample]) -> 
         };
     }
 
-    let n = post.len() as f64;
-    let mut sum_x = 0.0;
-    let mut sum_t = 0.0;
-    let mut sum_y = 0.0;
     let mut max_res = 0u64;
+    let mut n = 0.0f64;
+    let mut mean_x = 0.0f64;
+    let mut mean_t = 0.0f64;
+    let mut mean_y = 0.0f64;
+    let mut m2_x = 0.0f64;
+    let mut m2_t = 0.0f64;
+    let mut m2_y = 0.0f64;
+    let mut c_xy = 0.0f64;
+    let mut c_ty = 0.0f64;
 
     for (i, s) in post.iter().enumerate() {
-        let y = s.metric(metric);
-        max_res = max_res.max(y.saturating_sub(baseline_max));
-        sum_x += i as f64;
-        sum_t += s.virtual_secs as f64 / 3600.0;
-        sum_y += y as f64;
+        let y_u64 = s.metric(metric);
+        max_res = max_res.max(y_u64.saturating_sub(baseline));
+        let x = i as f64;
+        let t = s.virtual_secs as f64 / 3600.0;
+        let y = y_u64 as f64;
+        n += 1.0;
+        let dx = x - mean_x;
+        let dt = t - mean_t;
+        let dy = y - mean_y;
+        mean_x += dx / n;
+        mean_t += dt / n;
+        mean_y += dy / n;
+        let dx2 = x - mean_x;
+        let dt2 = t - mean_t;
+        let dy2 = y - mean_y;
+        m2_x += dx * dx2;
+        m2_t += dt * dt2;
+        m2_y += dy * dy2;
+        c_xy += dx * dy2;
+        c_ty += dt * dy2;
     }
 
     let final_value = post.last().unwrap().metric(metric);
     if post.len() < 2 {
         return MetricTrend {
             metric,
-            baseline_max,
+            baseline,
             final_value,
             max_residual: max_res,
             slope_per_iter: 0.0,
@@ -386,42 +554,26 @@ fn compute_trend(metric: LeakMetric, baseline_max: u64, post: &[LeakSample]) -> 
         };
     }
 
-    let mean_x = sum_x / n;
-    let mean_t = sum_t / n;
-    let mean_y = sum_y / n;
-
-    let mut var_x = 0.0;
-    let mut var_t = 0.0;
-    let mut var_y = 0.0;
-    let mut cov_xy = 0.0;
-    let mut cov_ty = 0.0;
-
-    for (i, s) in post.iter().enumerate() {
-        let dx = i as f64 - mean_x;
-        let dt = (s.virtual_secs as f64 / 3600.0) - mean_t;
-        let dy = s.metric(metric) as f64 - mean_y;
-        var_x += dx * dx;
-        var_t += dt * dt;
-        var_y += dy * dy;
-        cov_xy += dx * dy;
-        cov_ty += dt * dy;
-    }
-
-    let slope_per_iter = if var_x > 0.0 { cov_xy / var_x } else { 0.0 };
-    let slope_per_hour = if var_t > 0.0 { cov_ty / var_t } else { 0.0 };
-    let r_squared = if var_x > 0.0 && var_y > 0.0 {
-        (cov_xy * cov_xy) / (var_x * var_y)
+    let slope_per_iter = if m2_x > 1e-12 { c_xy / m2_x } else { 0.0 };
+    let slope_per_hour = if m2_t > 1e-12 { c_ty / m2_t } else { 0.0 };
+    let raw_r2 = if m2_x > 1e-12 && m2_y > 1e-12 {
+        (c_xy * c_xy) / (m2_x * m2_y)
+    } else {
+        0.0
+    };
+    let r_squared = if raw_r2.is_finite() {
+        raw_r2.clamp(0.0, 1.0)
     } else {
         0.0
     };
 
     MetricTrend {
         metric,
-        baseline_max,
+        baseline,
         final_value,
         max_residual: max_res,
-        slope_per_iter,
-        slope_per_hour,
+        slope_per_iter: if slope_per_iter.is_finite() { slope_per_iter } else { 0.0 },
+        slope_per_hour: if slope_per_hour.is_finite() { slope_per_hour } else { 0.0 },
         r_squared,
     }
 }

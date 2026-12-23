@@ -7,7 +7,7 @@ This runbook covers the remaining P5 verification workflows on Alienware x17 R1 
 Verify `score soak` telemetry, core service states, and clean crash ring via Tether:
 
 ```bash
-python3 scripts/x17/run_checks.py --check scripts/x17/checks/p5-7day-soak.toml
+python3 scripts/x17/run_checks.py --check scripts/x17/checks/soak-7day.toml
 ```
 
 ## 2. Full 7-Day (168h) Reliability Soak on x17
@@ -42,7 +42,7 @@ python3 scripts/x17/powercut_loop.py --cycles 100 --out x17-checks/p5-powercut
 
 | Service / Driver | PD | Kernel Captured | FLR / Device Reset | `OP_KEEP` | Epoch Fenced | Hot-Restartable | Notes |
 |---|---|---|---|---|---|---|---|
-| `sexdisplay` | 1 | yes | no (keeps scanout) | no | yes | **yes** | Cascades on `silk-shell` restart; `self_epoch` fences capture |
+| `sexdisplay` | 1 | yes | no (keeps scanout) | yes | yes | **yes** | Cascades on `silk-shell` restart; `restricted.rs` uses `OP_KEEP`, `self_epoch` fences capture |
 | `sexdrive` | 2 | yes | yes (PCI/IOMMU/FLR) | no | yes | **yes** | Answers callers with `PEER_RESTARTED`; re-probes storage |
 | `silk-shell` | 3 | yes | no | yes | yes | **yes** | Adopts running apps, re-registers WM, cascades `sexdisplay` |
 | `sexinput` | 4 | yes | no | no | yes | **yes** | `restarts() > 0` skips one-shot startup inbox wait |
@@ -52,7 +52,7 @@ python3 scripts/x17/powercut_loop.py --cycles 100 --out x17-checks/p5-powercut
 | `sexfiles` | 11 | yes | no | yes | yes | **yes** | `epoch_seed(restarts, ticks)` shifts 14-bit FD generation space |
 | `sexnet` | 13 | yes | yes (PCI/IOMMU/FLR) | yes | yes | **yes** | Re-initializes NIC/Wi-Fi and restricted provider |
 | `sexacpi` | 50 | yes | no | no | yes | **yes** | Idempotent `FW_INVENTORY`/`FW_IDLE`/`FW_SENSORS` |
-| `denim` | 51 | yes | no | yes | yes | **yes** | Kernel reclaims old arena; `store.keep` retains metadata |
+| `denim` | 51 | yes | no | no | yes | **yes** | Kernel reclaims old arena; `store.keep()` is LZ packing, not `SYS_CRASH_LOG OP_KEEP` |
 | `cufflinks` | 52 | yes | no | no | yes | **yes** | Re-attaches `bt_hci`/`bt_audio`/`bt_ui`, reloads bonds; active BT links drop until reconnect |
 | `sexgpu-nv` | 53 | yes | no (power-broker) | no | yes | **yes** | Dirty fault requires D3cold `WAKE` cycle before reclaim; diagnostic `fresh_vas` requires epoch 1 |
 | `saddle` | 54 | yes | yes (PCI/IOMMU/FLR) | no | yes | **yes** | Re-claims parked Harness device leases at new generation |

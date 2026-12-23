@@ -4,8 +4,9 @@
 
 pub const OP: u64 = 0x54;
 /// Read-only telemetry opcode (`0x374`): returns total live open file handles
-/// held across all client handle tables in `sexfiles`.
+/// held across all client handle tables in `sexfiles` (or `OP_OPEN_FD_COUNT_DENIED`).
 pub const OP_OPEN_FD_COUNT: u64 = 0x374;
+pub const OP_OPEN_FD_COUNT_DENIED: u64 = u64::MAX;
 pub const CLIENT_SLOT: u64 = 258;
 pub const PROVIDER_SLOT_BASE: u64 = 300;
 pub const REGION_ID_BASE: u32 = 0x5000;
