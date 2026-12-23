@@ -128,6 +128,7 @@ pub mod op {
     pub const BRANCH: u16 = 249;
     pub const BRANCH_CONDITIONAL: u16 = 250;
     pub const RETURN: u16 = 253;
+    pub const UNREACHABLE: u16 = 255;
     // Stage V4: the rest of what llama.cpp's and Magnitude's compute shaders use.
     pub const UNDEF: u16 = 1;
     pub const CONSTANT_NULL: u16 = 46;

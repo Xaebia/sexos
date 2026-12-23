@@ -360,6 +360,7 @@ fn shader_language_kernels_compile() {
         ("lang_descriptor_sets", s::descriptor_sets()),
         ("lang_buffer_addresses", s::buffer_addresses()),
         ("lang_vector_index", s::vector_index()),
+        ("lang_function_branches", s::function_branches()),
         ("lang_buffer_vectors", s::buffer_vectors()),
         ("lang_pointer_steps", s::pointer_steps()),
         ("image_sample", s::image_sample()),
@@ -381,6 +382,7 @@ fn shader_language_kernels_compile() {
                 assert!(has(&k, &|o| matches!(o, sm86::Op::F2iS32 { .. })), "FToS is F2I.S32");
             }
             "lang_float_math" => assert!(has(&k, &|o| matches!(o, sm86::Op::Frnd { .. })), "floor/ceil is FRND"),
+            "lang_function_branches" => assert!(has(&k, &|o| matches!(o, sm86::Op::Break { .. })), "a return out of a loop leaves its barrier"),
             "lang_control_flow" => assert!(k.code.iter().filter(|i| matches!(i.op, sm86::Op::Bssy { .. })).count() >= 1),
             "lang_atomics" => {
                 assert!(has(&k, &|o| matches!(o, sm86::Op::Atoms { .. })), "shared atomics are ATOMS");

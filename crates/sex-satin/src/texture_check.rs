@@ -12,8 +12,23 @@ use crate::device::{Bound, Device, Error, Image, Queue, SamplerSlot};
 use crate::image::{Address, Format, Sampler};
 use crate::tiled::{Shape, View};
 
+/// One wrong word: which part of the check, the thread and word in it, and the values
+/// (floats' bits in the sampled part).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Miss {
+    /// `sampled` and `loaded`: the shader's vector. `stored`: the image.
+    pub part: &'static str,
+    pub vector: u32,
+    /// The thread; for `stored`, the level and layer (`level << 16 | layer`).
+    pub at: u32,
+    /// The channel; for `stored`, the texel in the level.
+    pub word: u32,
+    pub got: u32,
+    pub want: u32,
+}
+
 /// Wrong words, by part.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Wrong {
     /// Bit `n`: some thread's vector `n` was wrong (see `texture_shapes.comp`).
     pub sampled_mask: u32,
@@ -21,11 +36,23 @@ pub struct Wrong {
     pub loaded: usize,
     /// Texels in memory, seen from the CPU.
     pub stored: usize,
+    /// Words of 3D filtering that were off by no more than the hardware's rounding of
+    /// its weights (see `filter_slack`), and the most any was off by.
+    pub rounded: usize,
+    pub rounding: f32,
+    /// The first wrong word of each vector or image.
+    pub misses: Vec<Miss>,
 }
 
 impl Wrong {
     pub fn none(&self) -> bool {
-        *self == Wrong::default()
+        self.sampled == 0 && self.loaded == 0 && self.stored == 0
+    }
+
+    fn miss(&mut self, m: Miss) {
+        if !self.misses.iter().any(|o| (o.part, o.vector) == (m.part, m.vector)) {
+            self.misses.push(m);
+        }
     }
 }
 
@@ -92,6 +119,20 @@ impl Tex {
         sum.map(|s| s as f32)
     }
 
+    /// How far a filtered value may be from the exact one: positions and weights are only
+    /// kept to 1/256 of a texel (`subTexelPrecisionBits`), so half of that on each of
+    /// three axes and between two levels, times the texels' spread.
+    fn filter_slack(&self, level: u32, p: [i32; 3]) -> [f32; 4] {
+        let (mut low, mut high) = ([f32::MAX; 4], [f32::MIN; 4]);
+        for corner in 0..8 {
+            let v = self.at(level, 0, core::array::from_fn(|k| (p[k] - 32).div_euclid(64) + (corner >> k & 1)));
+            for c in 0..4 {
+                (low[c], high[c]) = (low[c].min(v[c]), high[c].max(v[c]));
+            }
+        }
+        core::array::from_fn(|c| (high[c] - low[c]) * 4.0 / 512.0)
+    }
+
     /// A gather's four texels around the corner after texel (x, y), of one channel.
     fn gather(&self, layer: u32, [x, y]: [i32; 2], c: usize) -> [f32; 4] {
         [[x, y + 1, 0], [x + 1, y + 1, 0], [x + 1, y, 0], [x, y, 0]].map(|p| self.at(0, layer, p)[c])
@@ -149,12 +190,21 @@ fn sample<Q: Queue>(dev: &mut Device<Q>, wrong: &mut Wrong) -> Result<(), Error>
     let mut got = vec![0u32; threads * VECTORS * 4];
     dev.read(&out, 0, &mut got)?;
     for (i, got) in got.chunks(VECTORS * 4).enumerate() {
-        for (n, (got, want)) in got.chunks(4).zip(sampled(&shapes, i as i32)).enumerate() {
-            let bad = got.iter().zip(want).filter(|(g, w)| **g != w.to_bits()).count();
-            if bad > 0 {
-                wrong.sampled += bad;
-                wrong.sampled_mask |= 1 << n;
+        let (want, slack) = sampled(&shapes, i as i32);
+        for (k, (&got, want)) in got.iter().zip(want.iter().flatten()).enumerate() {
+            if got == want.to_bits() {
+                continue;
             }
+            let (n, word) = (k / 4, k % 4);
+            let off = (f32::from_bits(got) - want).abs();
+            if (11..13).contains(&n) && off <= slack[n - 11][word] {
+                wrong.rounded += 1;
+                wrong.rounding = wrong.rounding.max(off);
+                continue;
+            }
+            wrong.sampled += 1;
+            wrong.sampled_mask |= 1 << n;
+            wrong.miss(Miss { part: "sampled", vector: n as u32, at: i as u32, word: word as u32, got, want: want.to_bits() });
         }
     }
     for i in images {
@@ -167,8 +217,9 @@ fn sample<Q: Queue>(dev: &mut Device<Q>, wrong: &mut Wrong) -> Result<(), Error>
     dev.destroy_pipeline(pipeline)
 }
 
-/// What thread `i` of `texture_shapes.comp` must read.
-fn sampled(shapes: &[Shape; 7], i: i32) -> [[f32; 4]; VECTORS] {
+/// What thread `i` of `texture_shapes.comp` must read, and how far off vectors 11 and 12
+/// (3D filtering, whose weights are products of three) may be.
+fn sampled(shapes: &[Shape; 7], i: i32) -> ([[f32; 4]; VECTORS], [[f32; 4]; 2]) {
     let [line, lines, plane, planes, solid, cube, cubes] = shapes.map(Tex);
     let r = (i as u32).wrapping_mul(2654435769);
     let [x, y, z] = [r >> 24, r >> 16 & 255, r >> 8 & 255].map(|v| v as i32);
@@ -178,14 +229,17 @@ fn sampled(shapes: &[Shape; 7], i: i32) -> [[f32; 4]; VECTORS] {
     let p = [x, y, z].map(|v| v * 8);
     let (three, five, face) = ((z % 3) as u32, (z % 5) as u32, (z % 6) as u32);
     let l3 = level & 3;
+    let mut slack = [solid.filter_slack(l3, p), [0.0; 4]];
     let blend = {
         let near = l3.min(2);
         let place = |k: u32| p.map(|v| (v << l3) >> k);
         let (a, b) = (solid.linear(near, 0, place(near)), solid.linear(near + 1, 0, place(near + 1)));
+        let (e, f) = (solid.filter_slack(near, place(near)), solid.filter_slack(near + 1, place(near + 1)));
+        slack[1] = core::array::from_fn(|c| e[c].max(f[c]).max((a[c] - b[c]).abs() / 128.0));
         core::array::from_fn(|c| (a[c] + b[c]) * 0.5)
     };
     let l5 = level % 5;
-    [
+    let want = [
         line.linear(0, 0, p),
         line.at(level % 6, 0, [x & (31 >> (m % 6)), 0, 0]),
         lines.linear(0, three, p),
@@ -206,7 +260,8 @@ fn sampled(shapes: &[Shape; 7], i: i32) -> [[f32; 4]; VECTORS] {
         [16.0, 8.0, 5.0, 8.0],
         [8.0, 8.0, 2.0, 8.0],
         [16.0, 8.0, 4.0, 3.0],
-    ]
+    ];
+    (want, slack)
 }
 
 const LOADS: usize = 6;
@@ -258,12 +313,17 @@ fn store<Q: Queue>(dev: &mut Device<Q>, wrong: &mut Wrong) -> Result<(), Error> 
             (s.value)([i % w, i / w % h, i / (w * h) % (d * s.shape.layers)])
         });
         let want = [solid, [planes[0], line[0], lines[0], lines[1]], cube, [cubes[0], 4, 4, 2], [10, 6, 4, 8], [37, 21, 5, 3]];
-        wrong.loaded += got.iter().zip(want.iter().flatten()).filter(|(g, w)| g != w).count();
+        for (k, (&got, &want)) in got.iter().zip(want.iter().flatten()).enumerate() {
+            if got != want {
+                wrong.loaded += 1;
+                wrong.miss(Miss { part: "loaded", vector: k as u32 / 4, at: i as u32, word: k as u32 % 4, got, want });
+            }
+        }
     }
-    for (s, image) in all.iter().zip(&images) {
+    for (n, (s, image)) in all.iter().zip(&images).enumerate() {
         for level in 0..s.shape.levels {
             for layer in 0..s.shape.layers {
-                wrong.stored += stored(dev, s, image, level, layer)?;
+                stored(dev, s, image, n as u32, level, layer, wrong)?;
             }
         }
     }
@@ -274,19 +334,24 @@ fn store<Q: Queue>(dev: &mut Device<Q>, wrong: &mut Wrong) -> Result<(), Error> 
     dev.destroy_pipeline(pipeline)
 }
 
-/// Channels in memory that are not what the shader stored, or 0 on a level it did not see.
-fn stored<Q: Queue>(dev: &mut Device<Q>, s: &Stored, image: &Image, level: u32, layer: u32) -> Result<usize, Error> {
+/// Counts channels in memory that are not what the shader stored, or 0 on a level it did
+/// not see.
+fn stored<Q: Queue>(dev: &mut Device<Q>, s: &Stored, image: &Image, n: u32, level: u32, layer: u32, wrong: &mut Wrong) -> Result<(), Error> {
     let [w, h, d] = size(&s.shape, level).map(|v| v as u32);
     let f = s.shape.format;
     let mut bytes = vec![0u8; (w * h * d * f.texel_bytes()) as usize];
     dev.read_level(image, level, layer, &mut bytes)?;
-    let mut bad = 0;
     for (i, texel) in bytes.chunks(f.texel_bytes() as usize).enumerate() {
         let i = i as u32;
         let want = if level == s.level { (s.value)([i % w, i / w % h, i / (w * h) + layer]) } else { [0; 4] };
         for (got, want) in texel.chunks((f.bits / 8) as usize).zip(want) {
-            bad += (got != &want.to_le_bytes()[..got.len()]) as usize;
+            if got != &want.to_le_bytes()[..got.len()] {
+                wrong.stored += 1;
+                let mut word = [0; 4];
+                word[..got.len()].copy_from_slice(got);
+                wrong.miss(Miss { part: "stored", vector: n, at: level << 16 | layer, word: i, got: u32::from_le_bytes(word), want });
+            }
         }
     }
-    Ok(bad)
+    Ok(())
 }

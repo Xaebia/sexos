@@ -753,11 +753,17 @@ pub extern "C" fn _start() -> ! {
             point = q.point;
             r
         });
+        let ran = r.is_ok();
         let (wrong, why) = match r {
             Ok(wrong) => (wrong, "none"),
             Err(why) => (Default::default(), why),
         };
-        let ok = r.is_ok() && wrong.none();
+        let ok = ran && wrong.none();
+        for m in &wrong.misses {
+            sex_pdx::serial_record!("[bobbinsuite] satin_textures miss {} vector={} at={:#x} word={} got={:#x} want={:#x} ({} {})",
+                m.part, m.vector, m.at, m.word, m.got, m.want, f32::from_bits(m.got), f32::from_bits(m.want));
+        }
+        sex_pdx::serial_record!("[bobbinsuite] satin_textures rounded={} largest={}", wrong.rounded, wrong.rounding);
         sex_pdx::serial_record!("[bobbinsuite] case=satin_textures result={} sampled={} vectors={:#x} loaded={} stored={} error={} ms={}",
             if ok { "pass" } else { "fail" }, wrong.sampled, wrong.sampled_mask, wrong.loaded, wrong.stored, why,
             sex_pdx::get_ticks().saturating_sub(t0));

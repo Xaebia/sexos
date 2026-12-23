@@ -17,7 +17,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::sm86::{Ctl, Instr, Op, OpR, PT, RZ};
+use crate::sm86::{Ctl, Instr, Op, OpR, Pred, PT, RZ};
 
 /// Cycles until a fixed-latency result may be read by most instructions: the slowest
 /// pair in NVIDIA's Ampere table, as Mesa publishes it (NAK sm80_instr_latencies.rs,
@@ -93,7 +93,7 @@ const RD_SBS: [u8; 2] = [4, 5];
 const ALL_SBS: u8 = 0x3f;
 
 fn is_control(op: &Op) -> bool {
-    matches!(op, OpR::Bra { .. } | OpR::Exit | OpR::Bsync { .. } | OpR::BarSync) || is_fence(op)
+    matches!(op, OpR::Bra { .. } | OpR::Exit | OpR::Bsync { .. } | OpR::Break { .. } | OpR::BarSync) || is_fence(op)
 }
 
 fn is_fence<R>(op: &OpR<R>) -> bool {
@@ -117,8 +117,8 @@ fn min_stall(op: &Op) -> u8 {
 struct Uses {
     reads: Vec<u8>,
     writes: Vec<u8>,
-    pred_reads: Vec<u8>,
-    pred_writes: Vec<u8>,
+    pred_reads: Vec<Pred>,
+    pred_writes: Vec<Pred>,
 }
 
 fn uses(i: &Instr) -> Uses {
@@ -498,7 +498,7 @@ fn pinned(i: &Instr) -> bool {
 
 /// Control flow, convergence and barriers never move.
 pub fn pinned_op<R>(op: &OpR<R>) -> bool {
-    matches!(op, OpR::Bra { .. } | OpR::Exit | OpR::Bssy { .. } | OpR::Bsync { .. } | OpR::BarSync) || is_fence(op)
+    matches!(op, OpR::Bra { .. } | OpR::Exit | OpR::Bssy { .. } | OpR::Bsync { .. } | OpR::Break { .. } | OpR::BarSync) || is_fence(op)
 }
 
 /// Global (0) or shared (1) memory, and whether the op writes it.

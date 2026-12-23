@@ -11,6 +11,7 @@ extern crate alloc;
 
 pub mod gfx1151;
 pub mod imma;
+mod inline;
 pub mod lower;
 pub mod rdna35;
 pub mod samples;

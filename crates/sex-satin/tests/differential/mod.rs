@@ -6,7 +6,8 @@
 //!
 //! The programs stay inside what Bobbin lowers: one entry point, `local_size_x = 32`,
 //! u32 and f32 storage buffers, 32-bit integer and float arithmetic (unsigned division
-//! and `fma` too), function-local variables, one level of `if`, early `return`, and
+//! and `fma` too), function-local variables, `if`s two deep, loops inside them, early
+//! `return` anywhere, functions (called once or twice, with early returns of their own),
 //! loops two deep: constant bounds counting up and down, at most and more than the 8
 //! trips Bobbin unrolls, limits that differ between invocations, and `for`, `while`,
 //! do-while and step-before-test shapes. In them: accumulators, stores under an `if`,
@@ -210,8 +211,19 @@ enum Stmt {
     Out(Ty, OutIdx, Expr),
     If { cmp: Cmp, a: Expr, b: Expr, then: Vec<Stmt>, els: Vec<Stmt> },
     Loop(Loop),
-    /// `if (a ? b) return;`
+    /// `if (a ? b) return;` (in a function: `return early;`)
     RetIf { cmp: Cmp, a: Expr, b: Expr },
+    Call(Call),
+}
+
+/// `uint f(...) { body; return last; }`, called `times` times, over all the locals (by
+/// pointer): `v = f(...);`, or `f(...);` with nothing returned.
+#[derive(Clone, Debug)]
+struct Call {
+    /// The u32 local assigned, what an early return in the body returns, and the end.
+    ret: Option<(usize, Expr, Expr)>,
+    times: u32,
+    body: Vec<Stmt>,
 }
 
 #[derive(Clone, Debug)]
@@ -353,6 +365,17 @@ fn show_block(out: &mut String, b: &[Stmt], depth: usize) {
             }
             Stmt::RetIf { cmp, a, b } => {
                 let _ = writeln!(out, "{pad}if ({} {} {}) return;", show_expr(a), show_cmp(*cmp), show_expr(b));
+            }
+            Stmt::Call(c) => {
+                let _ = match &c.ret {
+                    Some((v, early, _)) => writeln!(out, "{pad}repeat({}) v{v} = function {{  // `return` in it: return {}", c.times, show_expr(early)),
+                    None => writeln!(out, "{pad}repeat({}) function {{", c.times),
+                };
+                show_block(out, &c.body, depth + 1);
+                if let Some((_, _, last)) = &c.ret {
+                    let _ = writeln!(out, "{pad}    return {};", show_expr(last));
+                }
+                let _ = writeln!(out, "{pad}}}");
             }
             Stmt::If { cmp, a, b, then, els } => {
                 let _ = writeln!(out, "{pad}if ({} {} {}) {{", show_expr(a), show_cmp(*cmp), show_expr(b));
@@ -619,6 +642,15 @@ impl Mach<'_> {
                         return Ok(false);
                     }
                 }
+                Stmt::Call(c) => {
+                    for _ in 0..c.times {
+                        self.fuel = self.fuel.checked_sub(1).ok_or(Bad::Fuel)?;
+                        let end = self.block(&c.body)?;
+                        if let Some((v, early, last)) = &c.ret {
+                            self.loc[*v] = Some(self.expr(if end { last } else { early })?);
+                        }
+                    }
+                }
                 Stmt::If { cmp, a, b, then, els } => {
                     let arm = if compare(*cmp, self.expr(a)?.0, self.expr(b)?.0) { then } else { els };
                     if !self.block(arm)? {
@@ -723,6 +755,10 @@ struct Gen {
     /// Statements to put before the one being made.
     pre: Vec<Stmt>,
     in_if: bool,
+    /// Enclosing `if`s, over all loops; functions around here; functions made.
+    if_depth: u32,
+    in_call: bool,
+    calls: u32,
     loop_depth: u32,
     loops: u32,
 }
@@ -1112,12 +1148,14 @@ impl Gen {
 
     fn if_stmt(&mut self) -> Stmt {
         let (cmp, a, b) = self.cond();
-        self.in_if = true;
+        let was = std::mem::replace(&mut self.in_if, true);
+        self.if_depth += 1;
         let n = 1 + self.r.below(3) as usize;
         let (then, s1) = self.region(|g| g.block(n));
         let n = if self.r.chance(35) { 1 + self.r.below(2) as usize } else { 0 };
         let (els, s2) = self.region(|g| g.block(n));
-        self.in_if = false;
+        self.in_if = was;
+        self.if_depth -= 1;
         self.merge(&[s1, s2]);
         // Sometimes only the false arm has code.
         if els.is_empty() && self.r.chance(15) {
@@ -1230,7 +1268,9 @@ impl Gen {
             self.scope.extend(l.tmp);
         }
         let n = 1 + self.r.below(4) as usize;
+        let was = std::mem::replace(&mut self.in_if, false);
         let (mut body, s) = self.region(|g| g.block(n));
+        self.in_if = was;
         if let Some((t, x, slot)) = snap {
             let ty = self.locals[x];
             body.insert(0, Stmt::Out(ty, OutIdx::Slot(slot), Expr::Tmp(t)));
@@ -1257,12 +1297,42 @@ impl Gen {
         Some(Stmt::Loop(l))
     }
 
+    fn call(&mut self) -> Stmt {
+        self.calls += 1;
+        // A function's body sees none of the caller's SSA values here.
+        let scope = std::mem::take(&mut self.scope);
+        let was = (std::mem::replace(&mut self.in_call, true), std::mem::replace(&mut self.in_if, false));
+        let n = 1 + self.r.below(4) as usize;
+        let (body, s) = self.region(|g| g.block(n));
+        (self.in_call, self.in_if) = was;
+        let before = self.state.clone();
+        self.merge(&[s, before]);
+        let free: Vec<usize> = (0..self.locals.len()).filter(|&v| self.locals[v] == Ty::U && !self.held.contains(&v)).collect();
+        let ret = (!free.is_empty() && self.r.chance(65)).then(|| {
+            let v = self.r.pick(&free);
+            let k = self.r.below(9);
+            let early = self.r.pick(&[0, 1, 2]);
+            let early = [Expr::KU(self.r.below(100)), Expr::Gid, Expr::In(Ty::U, Idx::GidK(k))][early].clone();
+            let last = self.expr(Ty::U, 2);
+            self.state[v] = 2;
+            (v, early, last)
+        });
+        self.scope = scope;
+        Stmt::Call(Call { ret, times: 1 + self.r.chance(25) as u32, body })
+    }
+
     fn block(&mut self, n: usize) -> Vec<Stmt> {
         let mut out = Vec::new();
         let scope = self.scope.len();
         while out.len() < n {
-            let top = self.loop_depth == 0 && !self.in_if;
+            let top = self.loop_depth == 0 && self.if_depth == 0;
             let k = self.r.below(120);
+            if !self.in_call && self.calls < 3 && self.r.chance(6) {
+                let c = self.call();
+                out.append(&mut self.pre);
+                out.push(c);
+                continue;
+            }
             if k >= 116 {
                 out.extend(self.stale());
                 continue;
@@ -1285,12 +1355,12 @@ impl Gen {
                 self.tmps.push(t);
                 self.scope.push(self.tmps.len() - 1);
                 Some(Stmt::Let(self.tmps.len() - 1, e))
-            } else if k < 2 && top {
+            } else if k < (if self.in_call { 9 } else { 2 }) && (top || self.in_call || self.r.chance(30)) {
                 let (cmp, a, b) = self.cond();
                 Some(Stmt::RetIf { cmp, a, b })
-            } else if k < 27 && !self.in_if && self.loop_depth < 2 && self.loops < 4 {
+            } else if k < 27 && (!self.in_if || self.r.chance(50)) && self.loop_depth < 2 && self.loops < 4 {
                 self.loop_stmt()
-            } else if k < (if self.loop_depth > 0 { 55 } else { 40 }) && !self.in_if {
+            } else if k < (if self.loop_depth > 0 { 55 } else { 40 }) && (!self.in_if || (self.if_depth < 3 && self.r.chance(30))) {
                 Some(self.if_stmt())
             } else if k < 78 {
                 self.set()
@@ -1311,7 +1381,7 @@ fn generate_once(seed: u64) -> Prog {
     let mut r = Rng::new(seed);
     let n = 2 + r.below(4) as usize;
     let locals: Vec<Ty> = (0..n).map(|_| r.pick(&[Ty::U, Ty::U, Ty::F])).collect();
-    let mut g = Gen { r, state: vec![0; n], locals, ctrs: Vec::new(), held: Vec::new(), tmps: Vec::new(), scope: Vec::new(), pool: Vec::new(), pre: Vec::new(), in_if: false, loop_depth: 0, loops: 0 };
+    let mut g = Gen { r, state: vec![0; n], locals, ctrs: Vec::new(), held: Vec::new(), tmps: Vec::new(), scope: Vec::new(), pool: Vec::new(), pre: Vec::new(), in_if: false, if_depth: 0, in_call: false, calls: 0, loop_depth: 0, loops: 0 };
     let mut body = Vec::new();
     for v in 0..n {
         if g.r.chance(75) {
@@ -1363,6 +1433,13 @@ struct Emit {
     tmps: Vec<u32>,
     glsl: u32,
     gid: u32,
+    void: u32,
+    ptr_fn: [u32; 2],
+    locals: Vec<Ty>,
+    /// What `return` returns in the function being written.
+    early: Option<Expr>,
+    /// Finished functions, to go after main.
+    functions: Vec<u32>,
 }
 
 impl Emit {
@@ -1582,8 +1659,54 @@ impl Emit {
                     self.b.code(op::SELECTION_MERGE, &[merge, 0]);
                     self.b.code(op::BRANCH_CONDITIONAL, &[c, ret, merge]);
                     self.b.code(op::LABEL, &[ret]);
-                    self.b.code(op::RETURN, &[]);
+                    match self.early.clone() {
+                        Some(e) => {
+                            let v = self.expr(&e);
+                            self.b.code(op::RETURN_VALUE, &[v]);
+                        }
+                        None => self.b.code(op::RETURN, &[]),
+                    }
                     self.b.code(op::LABEL, &[merge]);
+                }
+                Stmt::Call(c) => {
+                    // The function, written apart: the locals as pointers, then g.
+                    let caller = std::mem::take(&mut self.b.body);
+                    let (vars, gid) = (self.vars.clone(), self.gid);
+                    let early = std::mem::replace(&mut self.early, c.ret.as_ref().map(|r| r.1.clone()));
+                    let mut types: Vec<u32> = self.locals.iter().map(|t| self.ptr_fn[(*t == Ty::F) as usize]).collect();
+                    types.push(self.uint);
+                    let result = if c.ret.is_some() { self.uint } else { self.void };
+                    let mut sig = vec![result];
+                    sig.extend(&types);
+                    let fnty = self.b.ty(op::TYPE_FUNCTION, &sig);
+                    let f = self.b.id();
+                    self.b.code(op::FUNCTION, &[result, f, 0, fnty]);
+                    let params: Vec<u32> = types.iter().map(|t| self.b.val(op::FUNCTION_PARAMETER, *t, &[])).collect();
+                    let entry = self.b.id();
+                    self.b.code(op::LABEL, &[entry]);
+                    self.gid = params[vars.len()];
+                    self.vars = params[..vars.len()].to_vec();
+                    self.block(&c.body);
+                    match &c.ret {
+                        Some((_, _, last)) => {
+                            let v = self.expr(last);
+                            self.b.code(op::RETURN_VALUE, &[v]);
+                        }
+                        None => self.b.code(op::RETURN, &[]),
+                    }
+                    self.b.code(op::FUNCTION_END, &[]);
+                    let written = std::mem::replace(&mut self.b.body, caller);
+                    self.functions.extend(written);
+                    (self.vars, self.gid, self.early) = (vars, gid, early);
+                    for _ in 0..c.times {
+                        let mut args = vec![f];
+                        args.extend(&self.vars);
+                        args.push(gid);
+                        let r = self.b.val(op::FUNCTION_CALL, result, &args);
+                        if let Some((v, ..)) = &c.ret {
+                            self.b.code(op::STORE, &[self.vars[*v], r]);
+                        }
+                    }
                 }
                 Stmt::If { cmp, a, b, then, els } => {
                     let (a, b) = (self.expr(a), self.expr(b));
@@ -1711,10 +1834,11 @@ fn spirv(p: &Prog) -> Vec<u32> {
     let gid = b.val(op::LOAD, uint, &[gp]);
     let mut consts = BTreeMap::new();
     consts.insert((Ty::U, 0), c0);
-    let mut e = Emit { b, uint, float, boolean, ptr_sb, consts, bufs, vars, var_tys, tmps: vec![0; p.tmps.len()], glsl, gid };
+    let mut e = Emit { b, uint, float, boolean, ptr_sb, consts, bufs, vars, var_tys, tmps: vec![0; p.tmps.len()], glsl, gid, void, ptr_fn, locals: p.locals.clone(), early: None, functions: Vec::new() };
     e.block(&p.body);
     e.b.code(op::RETURN, &[]);
     e.b.code(op::FUNCTION_END, &[]);
+    e.b.body.append(&mut e.functions);
     e.b.finish()
 }
 
@@ -1950,6 +2074,22 @@ fn cut_block(c: &mut Cut, b: &[Stmt], locals: &Prog) -> Vec<Stmt> {
                 out.push(Stmt::Out(*t, i, cut_expr(c, e, locals)));
             }
             Stmt::RetIf { cmp, a, b } => out.push(Stmt::RetIf { cmp: *cmp, a: cut_expr(c, a, locals), b: cut_expr(c, b, locals) }),
+            Stmt::Call(f) => {
+                if c.hit() {
+                    out.extend(f.body.iter().cloned());
+                    continue;
+                }
+                let mut f = f.clone();
+                if f.times > 1 && c.hit() {
+                    f.times = 1;
+                } else if f.ret.is_some() && c.hit() {
+                    f.ret = None;
+                } else {
+                    f.body = cut_block(c, &f.body, locals);
+                    f.ret = f.ret.map(|(v, early, last)| (v, cut_expr(c, &early, locals), cut_expr(c, &last, locals)));
+                }
+                out.push(Stmt::Call(f));
+            }
             Stmt::If { cmp, a, b, then, els } => {
                 if c.hit() {
                     out.extend(then.iter().cloned());
@@ -2053,6 +2193,8 @@ struct Coverage {
     mul_add: u32,
     precise: u32,
     early_return: u32,
+    calls: u32,
+    loop_in_if: u32,
     dynamic_loops: u32,
     lets: u32,
     tmp_uses: u32,
@@ -2117,6 +2259,10 @@ impl Coverage {
                     self.expr(a);
                     self.expr(b);
                 }
+                Stmt::Call(c) => {
+                    self.calls += 1;
+                    self.block(&c.body, in_loop, in_if);
+                }
                 Stmt::If { a, b, then, els, .. } => {
                     self.ifs += 1;
                     self.if_in_loop += in_loop as u32;
@@ -2128,6 +2274,7 @@ impl Coverage {
                 Stmt::Loop(l) => {
                     self.loops += 1;
                     self.nested_loops += in_loop as u32;
+                    self.loop_in_if += in_if as u32;
                     match counter_trace(l).map(|t| t.len()) {
                         Some(n) if n <= 8 => self.short_loops += 1,
                         _ if l.dyn_limit.is_some() => self.dynamic_loops += 1,
@@ -2257,10 +2404,10 @@ fn random_shaders_compute_what_the_reference_interpreter_says() {
         "bobbin differential coverage: {} loops ({} of <= 8 trips, {} longer, {} counting down, {} step-before-test, {} do-while, {} nested), \
          {} ifs ({} in loops, {} local stores under an if in a loop), {} accumulators in loops, {} loads indexed by a counter, \
          {} read-backs of stored outputs, {} multiply-adds, {} NoContraction ops, {} early returns, {} loops with a per-invocation limit, \
-         {} SSA values kept and {} loop test values ({} uses), {} fma(), {} divisions",
+         {} SSA values kept and {} loop test values ({} uses), {} fma(), {} divisions, {} functions, {} loops in ifs",
         cov.loops, cov.short_loops, cov.long_loops, cov.down_loops, cov.step_first, cov.do_while, cov.nested_loops, cov.ifs, cov.if_in_loop,
         cov.set_under_if_in_loop, cov.accumulators_in_loop, cov.indexed_by_counter, cov.own_reads, cov.mul_add, cov.precise, cov.early_return, cov.dynamic_loops,
-        cov.lets, cov.loop_test_values, cov.tmp_uses, cov.fmas, cov.divisions
+        cov.lets, cov.loop_test_values, cov.tmp_uses, cov.fmas, cov.divisions, cov.calls, cov.loop_in_if
     );
     if !cured.is_empty() {
         eprintln!("bobbin differential: seeds {cured:?} are in KNOWN_BAD and pass now: take them off the list");
@@ -2338,7 +2485,42 @@ fn known_miscompiles() -> Vec<(&'static str, Prog, usize, u32)> {
     let mut l = plain_loop(0, 0, Cmp::ULt, 12, 1, Shape::For, vec![Stmt::Set(1, Expr::Tmp(0))]);
     l.tmp = Some(0);
     let propagation = Prog { locals: vec![Ty::U, Ty::U], tmps: vec![Ty::U], body: vec![Stmt::Loop(l), Stmt::Out(Ty::U, OutIdx::Slot(13), local(1))] };
+    // 4 and 5 were never in a release: found by reading, when loops inside ifs came in.
+    // A variable written only in a loop inside an `if`, on the first outer trip, and read
+    // on all of them. The write has no predicate (the lanes not in the `if` jump over the
+    // loop), so allocation must see the jump to keep the old value, and hoisting must not
+    // move the write above it.
+    //    for (v0 = 0; v0 < 12; v0 += 1) {
+    //        ou[g * 16 + 14] = (iu[g] * 5) ^ (iu[g + 1] * iu[g + 2]);
+    //        if (v0 == 0) for (v1 = 0; v1 < 9; v1 += 1) v2 = v1 * 3 + g;
+    //        ou[g * 16 + v0] = v2;   // 24
+    //    }
+    let bin = |o, a, b| Expr::I(o, Box::new(a), Box::new(b));
+    let first = |start, write: Expr| Stmt::If {
+        cmp: Cmp::Eq,
+        a: local(0),
+        b: Expr::KU(start),
+        then: vec![Stmt::Loop(plain_loop(1, 0, Cmp::ULt, 9, 1, Shape::For, vec![Stmt::Set(2, write)]))],
+        els: vec![],
+    };
+    let load = |k| Expr::In(Ty::U, Idx::GidK(k));
+    let temporaries = Stmt::Out(Ty::U, OutIdx::Slot(14), bin(IOp::Xor, bin(IOp::Mul, load(0), Expr::KU(5)), bin(IOp::Mul, load(1), load(2))));
+    let written = bin(IOp::Add, bin(IOp::Mul, local(1), Expr::KU(3)), Expr::Gid);
+    let show_all = Stmt::Out(Ty::U, OutIdx::Var { var: 0, base: 0 }, local(2));
+    let jumped = Prog {
+        locals: vec![Ty::U; 3],
+        tmps: vec![],
+        body: vec![Stmt::Loop(plain_loop(0, 0, Cmp::ULt, 12, 1, Shape::For, vec![temporaries, first(0, written), show_all.clone()]))],
+    };
+    //    for (v0 = 11; v0 != 0; v0 -= 1) { if (v0 == 11) for (...) v2 = v0; ou[g * 16 + v0] = v2; }   // 11
+    let raised = Prog {
+        locals: vec![Ty::U; 3],
+        tmps: vec![],
+        body: vec![Stmt::Loop(plain_loop(0, 11, Cmp::Ne, 0, 1u32.wrapping_neg(), Shape::For, vec![first(11, local(0)), show_all]))],
+    };
     vec![
+        ("register allocation: written in a loop inside an if", jumped, 11, 24),
+        ("hoisting: written in a loop inside an if", raised, 3, 11),
         ("register allocation: written in a loop, read after it", allocation, 2, 3),
         ("hoisting: assigned under an if in an inner loop", hoisting, 12, 11),
         ("copy propagation: a copy of a loop test's value", propagation, 13, 11),

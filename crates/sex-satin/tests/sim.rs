@@ -168,7 +168,7 @@ impl Gpu {
                     let n = ths.len() as u32;
                     let mut p = [false; 8];
                     p[7] = true;
-                    ths.push(Th { r: [0; 256], p, pc: env.prog, tid: [tx, ty, tz], lane: n % 32, at: None, done: false, local: Vec::new() });
+                    ths.push(Th { r: [0; 256], p, pc: env.prog, tid: [tx, ty, tz], lane: n % 32, at: None, done: false, bars: 0, local: Vec::new() });
                 }
             }
         }
@@ -496,8 +496,18 @@ impl Gpu {
                     let tw = self.r32(t) & 0xfff;
                     assert_eq!(tw, 0x941, "BSSY target is not a BSYNC");
                     assert_eq!((self.r32(t) >> 16) & 0xf, f(16, 4) as u32, "BSSY/BSYNC barrier");
+                    // Lanes that left without BREAK would keep the others waiting.
+                    assert_eq!(th.bars & 1 << f(16, 4), 0, "BSSY of a barrier this thread is still in");
+                    th.bars |= 1 << f(16, 4);
                 }
-                (_, 0x941) => {}
+                (_, 0x941) => {
+                    assert_eq!(th.bars >> f(16, 4), 1, "BSYNC while in an inner barrier, or not in this one");
+                    th.bars &= !(1 << f(16, 4));
+                }
+                (_, 0x942) => {
+                    assert_ne!(th.bars & 1 << f(16, 4), 0, "BREAK of a barrier this thread is not in");
+                    th.bars &= !(1 << f(16, 4));
+                }
                 (_, 0xb1d) => out!(Ev::Bar),
                 (_, 0xf89) | (_, 0x589) => {
                     let val = reg(&r, f(24, 8));
@@ -980,6 +990,8 @@ struct Th {
     lane: u32,
     at: Option<Ev>,
     done: bool,
+    /// Convergence barriers this thread has joined (BSSY) and not left (BSYNC, BREAK).
+    bars: u16,
     /// Local memory (register spills), grown on first touch.
     local: Vec<u8>,
 }
@@ -1658,7 +1670,7 @@ fn the_compute_api_reads_and_writes_tiled_textures() {
     let mut dev = Device::new(SimQueue(Gpu::new()), VA, 6 << 20, setup).unwrap();
     let before = dev.used();
     let wrong = sex_satin::texture_check::run(&mut dev).unwrap();
-    assert!(wrong.none(), "{wrong:?}");
+    assert!(wrong.none() && wrong.rounded == 0, "{wrong:?}");
     assert_eq!(dev.queue.0.launches, 3);
     // Only the pools stay.
     assert_eq!(dev.used() - before, 40 << 10);

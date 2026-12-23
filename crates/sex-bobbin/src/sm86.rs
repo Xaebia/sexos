@@ -12,9 +12,11 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 /// The zero register.
+/// A predicate: P0..P6 and PT here, any number of virtual ones before allocation.
+pub type Pred = u16;
 pub const RZ: u8 = 255;
 /// The always-true predicate.
-pub const PT: u8 = 7;
+pub const PT: Pred = 7;
 
 /// Special registers read by S2R.
 pub const SR_LANEID: u8 = 0x00;
@@ -295,8 +297,8 @@ pub enum OpR<R> {
     Fmul { d: R, a: R, b: SrcR<R> },
     Ffma { d: R, a: R, b: SrcR<R>, c: R },
     /// `p = (a cmp b) && acc`.
-    Isetp { p: u8, a: R, b: SrcR<R>, cmp: Cmp, signed: bool, acc: u8 },
-    Fsetp { p: u8, a: R, b: SrcR<R>, cmp: Cmp },
+    Isetp { p: Pred, a: R, b: SrcR<R>, cmp: Cmp, signed: bool, acc: Pred },
+    Fsetp { p: Pred, a: R, b: SrcR<R>, cmp: Cmp },
     /// Multi-function unit: `d = f(s)`, about 22 bits of precision.
     Mufu { d: R, s: R, f: Mufu },
     /// `d = hi32(a * b + c:c+1)`, unsigned.
@@ -339,6 +341,8 @@ pub enum OpR<R> {
     /// Convergence barrier: threads that split after it reconverge at `rel` (BSYNC).
     Bssy { b: u8, rel: i64 },
     Bsync { b: u8 },
+    /// BREAK: these lanes leave barrier `b` without reaching its BSYNC.
+    Break { b: u8 },
     Ldg { d: R, addr: R, off: i32, mem: Mem },
     Stg { addr: R, data: R, off: i32, mem: Mem },
     Exit,
@@ -348,9 +352,9 @@ pub enum OpR<R> {
     // Stage V4 (shader language coverage): selects, predicate logic, integer min/max,
     // signed conversions, rounding, atomics and local memory.
     /// `d = p ? a : b` (`p` negated when `not`).
-    Sel { d: R, a: R, b: SrcR<R>, p: u8, not: bool },
+    Sel { d: R, a: R, b: SrcR<R>, p: Pred, not: bool },
     /// `p = lut(a, b, c)` over three predicates, each possibly negated.
-    Plop3 { p: u8, a: (u8, bool), b: (u8, bool), c: (u8, bool), lut: u8 },
+    Plop3 { p: Pred, a: (Pred, bool), b: (Pred, bool), c: (Pred, bool), lut: u8 },
     /// `d = max(a, b)` or `min`, signed or unsigned.
     Imnmx { d: R, a: R, b: SrcR<R>, signed: bool, max: bool },
     /// `d = i32(s)`, truncated toward zero (NaN 0, saturating).
@@ -375,18 +379,18 @@ pub enum OpR<R> {
     Shfl { d: R, a: R, lane: SrcR<R>, mode: u8, clamp: u8 },
     /// `VOTE.<ALL|ANY> d, p, [!]src`: mode 0 ALL, 1 ANY. `d` gets the ballot (RZ for
     /// none), `p` the vote (PT for none).
-    Vote { d: R, p: u8, src: (u8, bool), mode: u8 },
+    Vote { d: R, p: Pred, src: (Pred, bool), mode: u8 },
     Popc { d: R, s: R },
     Brev { d: R, s: R },
     /// `FLO.U32`: index of the highest set bit (0xffffffff for 0); `.SH`: 31 - that.
     Flo { d: R, s: R, sh: bool },
     /// 64-bit integer pieces, bits read off ptxas 13.5 (`add.s64`, `setp.lt.u64`,
     /// `shl.b64`...). IADD3 with a carry out: `d = a + b` (b negated), carry into `co`.
-    Iadd3Co { d: R, co: u8, a: R, b: SrcR<R>, neg_b: bool },
+    Iadd3Co { d: R, co: Pred, a: R, b: SrcR<R>, neg_b: bool },
     /// IMAD.X: `d = a * b + c` (`~c` when `not_c`) plus the carry in `ci`.
-    ImadX { d: R, a: R, b: SrcR<R>, c: R, not_c: bool, ci: u8 },
+    ImadX { d: R, a: R, b: SrcR<R>, c: R, not_c: bool, ci: Pred },
     /// The high word of a 64-bit compare, chained on the low word's unsigned result `ci`.
-    IsetpEx { p: u8, a: R, b: SrcR<R>, cmp: Cmp, signed: bool, ci: u8 },
+    IsetpEx { p: Pred, a: R, b: SrcR<R>, cmp: Cmp, signed: bool, ci: Pred },
     /// Funnel shifts of `{hi:lo}` by `s` (0..63): SHF.L.U64.HI (mode 0, the high word),
     /// SHF.R.U64 (1) and SHF.R.S64 (2) (the low word).
     Shf64 { d: R, lo: R, s: SrcR<R>, hi: R, mode: u8 },
@@ -447,7 +451,7 @@ impl<R: Copy> OpR<R> {
     }
     /// Predicates the op reads or writes beyond its guard: `(pred, is_def)`. PT (7) and
     /// the compiler's fixed ones are reported too; callers skip what they do not track.
-    pub fn preds(&self, f: &mut dyn FnMut(u8, bool)) {
+    pub fn preds(&self, f: &mut dyn FnMut(Pred, bool)) {
         match *self {
             OpR::Isetp { p, acc, .. } => {
                 f(acc, false);
@@ -475,7 +479,7 @@ impl<R: Copy> OpR<R> {
         }
     }
     /// The same op with every predicate (beyond the guard) renamed.
-    pub fn map_preds(self, mut m: impl FnMut(u8) -> u8) -> OpR<R> {
+    pub fn map_preds(self, mut m: impl FnMut(Pred) -> Pred) -> OpR<R> {
         match self {
             OpR::Isetp { p, a, b, cmp, signed, acc } => OpR::Isetp { p: m(p), a, b, cmp, signed, acc: m(acc) },
             OpR::Fsetp { p, a, b, cmp } => OpR::Fsetp { p: m(p), a, b, cmp },
@@ -496,6 +500,7 @@ impl<R: Copy> OpR<R> {
                 | OpR::BarSync
                 | OpR::Bssy { .. }
                 | OpR::Bsync { .. }
+                | OpR::Break { .. }
                 | OpR::Exit
                 | OpR::Bra { .. }
                 | OpR::Nop
@@ -624,7 +629,7 @@ impl<R: Copy> OpR<R> {
                 f(*addr, false, 1);
                 f(*data, false, 1)
             }
-            OpR::BarSync | OpR::Bssy { .. } | OpR::Bsync { .. } | OpR::Membar { .. } | OpR::Errbar | OpR::CctlIvall => {}
+            OpR::BarSync | OpR::Bssy { .. } | OpR::Bsync { .. } | OpR::Break { .. } | OpR::Membar { .. } | OpR::Errbar | OpR::CctlIvall => {}
             OpR::Ldg { d, addr, mem, .. } => {
                 f(*addr, false, 2);
                 f(*d, true, mem.words())
@@ -747,6 +752,7 @@ impl<R: Copy> OpR<R> {
             OpR::CctlIvall => OpR::CctlIvall,
             OpR::Bssy { b, rel } => OpR::Bssy { b, rel },
             OpR::Bsync { b } => OpR::Bsync { b },
+            OpR::Break { b } => OpR::Break { b },
             OpR::Fsetp { p, a, b, cmp } => OpR::Fsetp { p, a: f(a), b: m(b, &mut f), cmp },
             OpR::Ldg { d, addr, off, mem } => OpR::Ldg { addr: f(addr), d: f(d), off, mem },
             OpR::Stg { addr, data, off, mem } => OpR::Stg { addr: f(addr), data: f(data), off, mem },
@@ -796,7 +802,7 @@ impl Ctl {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Instr {
     /// Guard predicate and whether it is negated (`@!P0`).
-    pub pred: u8,
+    pub pred: Pred,
     pub pred_not: bool,
     pub op: Op,
     pub ctl: Ctl,
@@ -1293,6 +1299,12 @@ pub fn encode(i: &Instr) -> u128 {
             w.set(34, 30, ((rel >> 2) as u64) & ((1u64 << 30) - 1));
             w.set(87, 3, PT as u64);
         }
+        Op::Break { b } => {
+            base = 0x142;
+            form = 4;
+            w.set(16, 4, b as u64);
+            w.set(87, 3, PT as u64);
+        }
         Op::Bsync { b } => {
             base = 0x141;
             form = 4;
@@ -1593,7 +1605,7 @@ fn float_text(f: f32) -> String {
     alloc::format!("{}e{}{:02}", trim(m.into()), if exp < 0 { '-' } else { '+' }, exp.abs())
 }
 
-fn pred(p: u8) -> String {
+fn pred(p: Pred) -> String {
     if p == PT { "PT".into() } else { alloc::format!("P{p}") }
 }
 
@@ -1804,6 +1816,7 @@ pub fn text(i: &Instr, pc: u64) -> String {
         Op::CctlIvall => "CCTL.IVALL".into(),
         Op::Bssy { b, rel } => alloc::format!("BSSY B{b}, {:#x}", (pc as i64 + 16 + rel) as u64),
         Op::Bsync { b } => alloc::format!("BSYNC B{b}"),
+        Op::Break { b } => alloc::format!("BREAK B{b}"),
         Op::Ldg { d, addr: a, off, mem } => alloc::format!("LDG.E{} {}, {}", mem_suffix(mem), reg(d), addr(a, off)),
         Op::Stg { addr: a, data, off, mem } => alloc::format!("STG.E{} {}, {}", mem_suffix(mem), addr(a, off), reg(data)),
         Op::Exit => "EXIT".into(),
@@ -1811,7 +1824,7 @@ pub fn text(i: &Instr, pc: u64) -> String {
         Op::Nop => "NOP".into(),
         Op::Sel { d, a, b, p, not } => alloc::format!("SEL {}, {}, {}, {}{}", reg(d), reg(a), src(b), if not { "!" } else { "" }, pred(p)),
         Op::Plop3 { p, a, b, c, lut } => {
-            let t = |x: (u8, bool)| alloc::format!("{}{}", if x.1 { "!" } else { "" }, pred(x.0));
+            let t = |x: (Pred, bool)| alloc::format!("{}{}", if x.1 { "!" } else { "" }, pred(x.0));
             alloc::format!("PLOP3.LUT {}, PT, {}, {}, {}, {lut:#x}, 0x0", pred(p), t(a), t(b), t(c))
         }
         Op::Imnmx { d, a, b, signed, max } => alloc::format!(

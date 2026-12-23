@@ -1136,6 +1136,8 @@ macro_rules! built {
 built! {
     /// findLSB/findMSB and run-time indices into local vectors.
     vector_index,
+    /// Functions with branches and early returns; loops and barriers inside ifs.
+    function_branches,
     /// Vectors, structs and arrayLength in bound and addressed buffers.
     buffer_vectors,
     /// OpPtrAccessChain with positive, negative and run-time steps.
@@ -1532,6 +1534,104 @@ pub mod lang {
         (0..64).map(|i| f(i) as u32).collect()
     }
 
+    /// `function_branches.comp`, written again in Rust.
+    fn function_branches_case() -> Case {
+        fn steps(mut x: u32, limit: u32) -> u32 {
+            for n in 0..limit {
+                match x {
+                    1 => return n,
+                    0 => return 1000,
+                    _ => x = if x & 1 != 0 { x.wrapping_mul(3).wrapping_add(1) } else { x >> 1 },
+                }
+            }
+            limit + 500
+        }
+        fn find(mut x: u32) -> u32 {
+            for i in 0..4 {
+                for j in 0..12 {
+                    if ((x >> i) ^ j) % 11 == 3 {
+                        return i * 16 + j;
+                    }
+                    if j > x & 31 {
+                        break;
+                    }
+                }
+                x = x.wrapping_add(i);
+            }
+            77
+        }
+        let odd_bits = |x: u32| x.count_ones() & 1 != 0;
+        let pick = |x: u32| match x & 3 {
+            0 => [1.0f32, 2.0],
+            1 => [(x & 255) as f32, 3.0],
+            _ => [0.5, 0.5],
+        };
+        let both = |x: u32| if x & 4 != 0 { steps(x & 15, 9) + 1 } else { find(x) + if odd_bits(x) { 100 } else { 0 } };
+        let a: Vec<u32> = (0..64u32).map(|i| if i == 9 { 0 } else { i.wrapping_mul(0x9e37_79b9).rotate_left(i) >> (i % 27) }).collect();
+        let mut s = a.clone();
+        let mut seen = [0u32; 64];
+        for k in 0..6 {
+            if a[k] & 1 != 0 {
+                s = (0..64).map(|i| s[(i + k + 1) & 63].wrapping_add(k as u32)).collect();
+            }
+            for (i, v) in seen.iter_mut().enumerate() {
+                *v = v.wrapping_mul(3).wrapping_add(s[63 - i]);
+            }
+        }
+        let mut want = Vec::new();
+        for i in 0..64u32 {
+            let x = a[i as usize];
+            let (v, w) = (pick(x), pick(x >> 2));
+            let (p, q) = (x & 255, i * 4);
+            let (mut sum, mut last) = (0u32, 5u32);
+            for k in 0..10 {
+                if (x >> k) & 1 != 0 {
+                    for j in 0..steps(k + i, 3) % 4 {
+                        if j == 2 {
+                            continue;
+                        }
+                        sum = sum.wrapping_add(both(x.wrapping_add(j))).wrapping_add(k);
+                        last = j + k * 10;
+                    }
+                    sum ^= last;
+                } else if odd_bits(k ^ i) {
+                    let mut y = x | 1;
+                    loop {
+                        y >>= 3;
+                        sum = sum.wrapping_add(y & 7);
+                        if y <= 40 {
+                            break;
+                        }
+                    }
+                }
+                sum = sum.wrapping_add(last);
+            }
+            let t = match x & 3 {
+                0 => (0..i & 15).fold(i, |t, k| t.wrapping_mul(5).wrapping_add(k)),
+                1 => both(i),
+                _ if i > 3 => (i - 1) % 3 + 1,
+                _ => i,
+            };
+            let (mut kept, mut all) = (0u32, 0u32);
+            for k in 0..12 {
+                if k % 3 == i % 3 || k == 0 {
+                    kept = k * 16 + (i & 3);
+                }
+                all = all.wrapping_mul(7).wrapping_add(kept);
+            }
+            want.extend([steps(x & 63, 40), find(x), (v[0] + w[0] + (v[1] + w[1]) * 256.0).to_bits(), p.min(q) * 256 + p.max(q), sum, t, seen[i as usize], all]);
+        }
+        Case {
+            images: Vec::new(),
+            samplers: Vec::new(),
+            name: "lang_function_branches",
+            addresses: Vec::new(),
+            spirv: super::function_branches(),
+            checks: vec![(1, want, vec![EXACT; 512])],
+            buffers: vec![a, vec![0; 512]],
+        }
+    }
+
     pub fn cases(m: &dyn FloatMath) -> Vec<Case> {
         let mut out = Vec::new();
 
@@ -1837,6 +1937,7 @@ pub mod lang {
             checks: vec![(1, want, vec![EXACT; 512])],
             buffers: vec![a, vec![0; 512]],
         });
+        out.push(function_branches_case());
         // Vectors and structs in buffers: 48-byte particles { pos, vel, id, cell[2] }.
         let part = |i: usize| -> [u32; 12] {
             let f = |k: usize| ((i * 7 + k * 3) as f32 * 0.25 - 20.0).to_bits();
