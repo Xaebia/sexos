@@ -38,6 +38,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 const DEFAULT_CELL_MIB: usize = 64;
 /// Wine's DLLs, DXVK and its heaps want more.
 const WINE_CELL_MIB: usize = 256;
+/// The cell of a game from a folder (`--game`).
+const GAME_CELL_MIB: usize = 1024;
 /// What apps/crossdress-vk/bundle_win.sh puts in the Wine folder.
 const BUNDLE: [&str; 31] = ["ntdll.dll", "kernel32.dll", "kernelbase.dll", "ucrtbase.dll", "msvcrt.dll", "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll",
     "apisetschema.dll", "locale.nls", "l_intl.nls", "c_1252.nls", "c_437.nls", "c_20127.nls", "sortdefault.nls", "normnfc.nls", "normnfd.nls",
@@ -414,10 +416,12 @@ fn read_wine(dir: &str) -> Result<WineFiles, String> {
     // The folder's listing, or (where a folder cannot be listed) the names bundle_win.sh puts there.
     let names: Vec<String> = match std::fs::read_dir(dir) {
         Ok(entries) => entries.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect(),
-        Err(e) => {
-            log(&format!("[crossdress.vk.wine] cannot list {dir} ({e}): trying the known names"));
-            BUNDLE.iter().map(|n| n.to_string()).filter(|n| std::fs::metadata(format!("{dir}/{n}")).is_ok()).collect()
-        }
+        // No listing: the list bundle_win.sh wrote into the folder, else the names of
+        // the first bundle.
+        Err(_) => match std::fs::read_to_string(format!("{dir}/files.txt")) {
+            Ok(list) => list.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
+            Err(_) => BUNDLE.iter().map(|n| n.to_string()).filter(|n| std::fs::metadata(format!("{dir}/{n}")).is_ok()).collect(),
+        },
     };
     for file in names {
         let name = file.to_ascii_lowercase();
@@ -480,7 +484,8 @@ fn save_game(game: &Game, nt: &sex_crossdress::nt::NtState) {
     log(&format!("[crossdress.vk.saved] files={saved} failed={failed} deleted={deleted}"));
 }
 
-fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>, cell_mib: usize, window: *mut Window) -> Result<bool, String> {
+/// `args`: the program's command line after its name; `env`: more environment variables.
+fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>, args: &str, env: &[(&str, &str)], cell_mib: usize, window: *mut Window) -> Result<bool, String> {
     stage(1);
     let ram = Ram::new(cell_mib << 20).ok_or("no memory for the cell")?;
     let mut proc = match wine {
@@ -489,7 +494,7 @@ fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>
             let system32: Vec<(&str, &[u8])> = w.system32.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
             let nls: Vec<(&str, &[u8])> = w.nls.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
             let path = match game { Some(g) => format!("{}\\{exe_name}", g.windows), None => format!("C:\\games\\{exe_name}") };
-            let setup = sex_crossdress::wine::WineSetup { ntdll: &w.ntdll, exe, exe_path: &path, system32: &system32, nls: &nls, apiset: w.apiset.as_deref() };
+            let setup = sex_crossdress::wine::WineSetup { ntdll: &w.ntdll, exe, exe_path: &path, system32: &system32, nls: &nls, apiset: w.apiset.as_deref(), args, env };
             sex_crossdress::wine::load(ram, &setup).map_err(|e| format!("Wine's loader setup failed: {e:?}"))?
         }
     };
@@ -541,6 +546,7 @@ fn main() {
     let mut cell_mib = 0;
     let mut wine_dir: Option<String> = None;
     let mut game_dir: Option<String> = None;
+    let (mut env_list, mut args): (Vec<String>, String) = (Vec::new(), String::new());
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -549,10 +555,15 @@ fn main() {
             "--wine" => wine_dir = it.next(),
             // The game's folder: the program sees it as C:\games\<name> and its saves are written back.
             "--game" => game_dir = it.next(),
+            // An environment variable for the Windows program: --env NAME=value.
+            "--env" => if let Some(v) = it.next() { env_list.push(v); },
+            // The first plain word is the program, the rest are its own arguments.
+            _ if path.is_some() => { if !args.is_empty() { args.push(' '); } args.push_str(&a); }
             _ => path = Some(a),
         }
     }
-    if cell_mib == 0 { cell_mib = if wine_dir.is_some() { WINE_CELL_MIB } else { DEFAULT_CELL_MIB }; }
+    // A game gets more than a small Windows program (DevilutionX needs about 1 GiB).
+    if cell_mib == 0 { cell_mib = if game_dir.is_some() { GAME_CELL_MIB } else if wine_dir.is_some() { WINE_CELL_MIB } else { DEFAULT_CELL_MIB }; }
     sex_std::name_window(b"Crossdress");
     log(&format!("[crossdress.vk.start] program={} wine={} nvk={}", path.as_deref().unwrap_or("built-in vk_triangle.exe"), wine_dir.as_deref().unwrap_or("no"), cfg!(feature = "nvk") as u8));
     std::panic::set_hook(Box::new(|info| log(&format!("[crossdress.vk.error] panic {info}"))));
@@ -605,7 +616,8 @@ fn main() {
         (None, _) => "vk_triangle.exe".to_string(),
     };
     let window: *mut Window = sex_std::window();
-    match run(exe, &exe_name, wine.as_ref(), game.as_ref(), cell_mib, window) {
+    let env: Vec<(&str, &str)> = env_list.iter().filter_map(|v| v.split_once('=')).collect();
+    match run(exe, &exe_name, wine.as_ref(), game.as_ref(), &args, &env, cell_mib, window) {
         Ok(true) => std::process::exit(0),
         Ok(false) => std::process::exit(1),
         Err(e) => { log(&format!("[crossdress.vk.error] {e}")); std::process::exit(2); }

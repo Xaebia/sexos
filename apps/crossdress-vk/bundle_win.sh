@@ -15,11 +15,13 @@ mkdir -p "$OUT"
 WINE="$(bash "$ROOT/scripts/fetch_wine_pe.sh")"
 DXVK="$(bash "$ROOT/scripts/fetch_dxvk.sh")"
 cp "$WINE"/*.dll "$WINE"/*.nls "$OUT/"
-cp "$DXVK/d3d11.dll" "$DXVK/dxgi.dll" "$OUT/"
+cp "$DXVK/d3d11.dll" "$DXVK/dxgi.dll" "$DXVK/d3d9.dll" "$OUT/"
 G="$ROOT/crates/sex-crossdress-vk/guest"
 bash "$G/build_dll.sh" "$OUT/vulkan-1.dll" "$VK_INC" "$OUT/vk_triangle_dll.exe"
 bash "$G/win/build_win.sh" "$OUT" "$MINGW_INC"
 bash "$G/test/build_d3d11.sh" "$OUT" "$OUT" "$MINGW_INC"
 rm -f "$OUT"/*.lib
+# The names, for where the folder cannot be listed.
+(cd "$OUT" && ls *.dll *.nls > files.txt)
 (cd "$OUT" && sha256sum *.dll *.nls *.exe > SHA256SUMS)
 echo "crossdress-win: $(ls "$OUT" | wc -l) files, $(du -sk "$OUT" | cut -f1) KiB"

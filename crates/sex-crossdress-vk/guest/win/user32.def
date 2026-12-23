@@ -23,6 +23,8 @@ DispatchMessageW
 DisplayConfigGetDeviceInfo
 EmptyClipboard
 EnumDisplayDevicesW
+EnumDisplayDevicesA
+SetProcessDPIAware
 EnumDisplayMonitors
 EnumDisplaySettingsW
 FlashWindowEx

@@ -18,6 +18,10 @@ GetTickCount
 Sleep
 LocalAlloc
 LocalFree
+GetModuleFileNameW
+CreateDirectoryW
+QueryPerformanceCounter
+GetFileAttributesW
 HeapAlloc
 HeapFree
 GetProcessHeap

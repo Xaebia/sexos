@@ -1,3 +1,5 @@
 LIBRARY SHELL32.dll
 EXPORTS
 CommandLineToArgvW
+SHGetFolderPathW
+SHGetFolderPathA

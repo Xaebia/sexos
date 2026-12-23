@@ -55,3 +55,34 @@ LPWSTR *WINAPI CommandLineToArgvW(LPCWSTR line, int *count)
     *count = n;
     return argv;
 }
+
+// The folders a program keeps its own files in (settings, saves). All of them are one
+// folder next to the program, `userdata`, so that what a game saves lies in its own
+// folder (which is what crossdress-vk writes back to the disk). Made on first ask.
+static int user_folder(WCHAR *out)
+{
+    DWORD n = GetModuleFileNameW(0, out, MAX_PATH - 16);
+    if (!n || n >= MAX_PATH - 16) return 0;
+    while (n && out[n - 1] != '\\') n--;
+    const WCHAR *leaf = L"userdata";
+    for (int i = 0; leaf[i]; i++) out[n++] = leaf[i];
+    out[n] = 0;
+    CreateDirectoryW(out, 0);
+    return 1;
+}
+HRESULT WINAPI SHGetFolderPathW(HWND owner, int folder, HANDLE token, DWORD flags, LPWSTR out)
+{
+    (void)owner; (void)folder; (void)token; (void)flags;
+    return out && user_folder(out) ? S_OK : E_FAIL;
+}
+HRESULT WINAPI SHGetFolderPathA(HWND owner, int folder, HANDLE token, DWORD flags, LPSTR out)
+{
+    (void)owner; (void)folder; (void)token; (void)flags;
+    WCHAR w[MAX_PATH];
+    if (!out || !user_folder(w)) return E_FAIL;
+    // A path with a character outside ASCII has no narrow form here.
+    int i = 0;
+    for (; w[i]; i++) { if (w[i] > 0x7E) return E_FAIL; out[i] = (char)w[i]; }
+    out[i] = 0;
+    return S_OK;
+}

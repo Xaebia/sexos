@@ -178,13 +178,20 @@ pub fn syscall(p: &mut WinProcess, number: u32, regs: &Regs, host: &mut impl Hos
         "NtCreateSection" => create_section(p, a[0], a[3], a[5] as u32, a[6]),
         "NtQuerySection" => query_section(p, a[0], a[1] as u32, a[2], a[3], a[4]),
         "NtMapViewOfSection" => map_view(p, a[0], a[1], a[2], a[5], a[6]),
-        "NtUnmapViewOfSection" => STATUS_SUCCESS,
+        // An image stays where it is (the cell gives no addresses back), marked as
+        // unloaded: loading its file again makes it fresh (map_view).
+        "NtUnmapViewOfSection" => {
+            if p.nt.images.iter().any(|m| m.0 == a[1]) && !p.nt.unloaded.contains(&a[1]) { p.nt.unloaded.push(a[1]); }
+            STATUS_SUCCESS
+        }
         "NtQueryInformationProcess" => query_process(p, a[0], a[1] as u32, a[2], a[3], a[4]),
         "NtQuerySystemInformation" => query_system(p, a[0] as u32, a[1], a[2], a[3]),
         // No registry, no object directories and no named sections another process made.
         "NtOpenKeyEx" | "NtOpenKey" | "NtCreateKey" | "NtOpenSymbolicLinkObject" | "NtOpenDirectoryObject" | "NtOpenSection" => STATUS_OBJECT_NAME_NOT_FOUND,
         // Keep the display on: nothing here turns it off. The state before was "continuous".
         "NtSetThreadExecutionState" => { let _ = put32(p, a[1], 0x8000_0000); STATUS_SUCCESS }
+        // No completion ports yet (overlapped file and socket I/O): refused, by name.
+        "NtCreateIoCompletion" => 0xC000_00BB, // STATUS_NOT_SUPPORTED
         "NtQueryDefaultLocale" => if put32(p, a[1], 0x409).is_some() { STATUS_SUCCESS } else { STATUS_ACCESS_VIOLATION },
         "NtQueryDefaultUILanguage" | "NtQueryInstallUILanguage" => if put16(p, a[0], 0x409).is_some() { STATUS_SUCCESS } else { STATUS_ACCESS_VIOLATION },
         "NtInitializeNlsFiles" => init_nls(p, a[0], a[1], a[2]),
@@ -257,6 +264,8 @@ pub struct NtState {
     /// Which file each image view came from (base, index in `files`), so a second
     /// NtMapViewOfSection of the same file returns the same view.
     pub images: Vec<(u64, usize)>,
+    /// Bases of images the program unloaded (NtUnmapViewOfSection); still mapped.
+    pub unloaded: Vec<u64>,
     pub main_image: Option<(u64, crate::pe::Image)>,
     pub main_entry: u64,
     /// NLS tables by file name, and where each is mapped once asked for.
@@ -413,6 +422,12 @@ fn map_view(p: &mut WinProcess, section: u64, process: u64, base_ptr: u64, offse
         // same view again. Another image at the same preferred base is relocated below.
         let _ = put(p, base_ptr, b);
         let _ = put(p, size_ptr, size);
+        // Unloaded since: a new life, with the file's own data and nothing of the last.
+        if let Some(i) = p.nt.unloaded.iter().position(|&u| u == b) {
+            p.nt.unloaded.swap_remove(i);
+            if p.refresh_image(&data, b).is_err() { return STATUS_NO_MEMORY; }
+            return if b != img.preferred_base { STATUS_IMAGE_NOT_AT_BASE } else { STATUS_SUCCESS };
+        }
         return STATUS_SUCCESS;
     }
     let mut base = img.preferred_base;
@@ -513,6 +528,13 @@ fn query_process(p: &mut WinProcess, process: u64, class: u32, buf: u64, len: u6
             let file = p.nt.files.iter().find(|f| f.0.ends_with(".exe")).map(|f| f.1.clone()).unwrap_or_default();
             image_information(&img, &file, base).to_vec()
         }
+        1 => { // SystemProcessorInformation: one x86-64 processor
+            let mut b = alloc::vec![0u8; 12];
+            b[0..2].copy_from_slice(&9u16.to_le_bytes()); // PROCESSOR_ARCHITECTURE_AMD64
+            b[2..4].copy_from_slice(&6u16.to_le_bytes()); // level (family)
+            b[6..8].copy_from_slice(&1u16.to_le_bytes()); // MaximumProcessors
+            b
+        }
         _ => return STATUS_INVALID_INFO_CLASS,
     };
     if len < out.len() as u64 { return STATUS_INFO_LENGTH_MISMATCH; }
@@ -535,6 +557,13 @@ fn query_system(p: &mut WinProcess, class: u32, buf: u64, len: u64, ret: u64) ->
             b[40..48].copy_from_slice(&crate::cell::USER_TOP.to_le_bytes());
             b[48..56].copy_from_slice(&1u64.to_le_bytes()); // ActiveProcessorsAffinityMask
             b[56] = 1; // NumberOfProcessors
+            b
+        }
+        1 => { // SystemProcessorInformation: one x86-64 processor
+            let mut b = alloc::vec![0u8; 12];
+            b[0..2].copy_from_slice(&9u16.to_le_bytes()); // PROCESSOR_ARCHITECTURE_AMD64
+            b[2..4].copy_from_slice(&6u16.to_le_bytes()); // level (family)
+            b[6..8].copy_from_slice(&1u16.to_le_bytes()); // MaximumProcessors
             b
         }
         _ => return STATUS_INVALID_INFO_CLASS,
@@ -619,6 +648,13 @@ fn volume_info(p: &mut WinProcess, handle: u64, iosb: u64, buf: u64, len: u64, c
             b[0..4].copy_from_slice(&(if stream { 0x11u32 } else { 7 }).to_le_bytes());
             b
         }
+        1 => { // SystemProcessorInformation: one x86-64 processor
+            let mut b = alloc::vec![0u8; 12];
+            b[0..2].copy_from_slice(&9u16.to_le_bytes()); // PROCESSOR_ARCHITECTURE_AMD64
+            b[2..4].copy_from_slice(&6u16.to_le_bytes()); // level (family)
+            b[6..8].copy_from_slice(&1u16.to_le_bytes()); // MaximumProcessors
+            b
+        }
         _ => return STATUS_INVALID_INFO_CLASS,
     };
     if len < out.len() as u64 { return STATUS_INFO_LENGTH_MISMATCH; }
@@ -683,7 +719,8 @@ pub fn unix_call(p: &mut WinProcess, regs: &Regs, host: &mut impl Host) -> Outco
             1 => return Outcome::Return(0xC000_0001), // STATUS_UNSUCCESSFUL
             2 => {
                 let (Some(s), Some(n)) = (get(p, args), get(p, args + 8)) else { return Outcome::Return(STATUS_ACCESS_VIOLATION) };
-                let mut b = alloc::vec![0u8; (n as usize).min(4096)];
+                // The length is an `unsigned int`: the upper half of its slot is not the program's.
+                let mut b = alloc::vec![0u8; (n as u32 as usize).min(4096)];
                 if p.cell.read_user(s, &mut b).is_some() { host.output(2, &b); }
                 return Outcome::Return(STATUS_SUCCESS);
             }

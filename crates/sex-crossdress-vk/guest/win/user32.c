@@ -468,6 +468,21 @@ BOOL WINAPI EnumDisplayDevicesW(LPCWSTR device, DWORD index, PDISPLAY_DEVICEW ou
     out->StateFlags = device ? (DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_ATTACHED) : (DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE);
     return 1;
 }
+// The ANSI form (DXVK's Direct3D 9 lists its adapters by display with it).
+BOOL WINAPI EnumDisplayDevicesA(LPCSTR device, DWORD index, PDISPLAY_DEVICEA out, DWORD flags)
+{
+    (void)flags;
+    if (!out || index != 0) return 0;
+    DWORD cb = out->cb;
+    for (unsigned i = sizeof(DWORD); i < cb && i < sizeof(*out); i++) ((char *)out)[i] = 0;
+    const char *name = device ? "\\\\.\\DISPLAY1\\Monitor0" : "\\\\.\\DISPLAY1";
+    const char *text = device ? "Crossdress display" : "Crossdress adapter";
+    for (int i = 0; name[i]; i++) out->DeviceName[i] = name[i];
+    for (int i = 0; text[i]; i++) out->DeviceString[i] = text[i];
+    out->StateFlags = device ? (DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_ATTACHED) : (DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE);
+    return 1;
+}
+BOOL WINAPI SetProcessDPIAware(void) { return 1; }
 UINT WINAPI GetDoubleClickTime(void) { return 500; }
 // Scan codes of the main block of a US keyboard (set 1) for virtual keys, and back.
 static const unsigned char scan_of_vk[][2] = {

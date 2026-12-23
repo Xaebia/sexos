@@ -132,7 +132,7 @@ fn run(exe_name: &str, tag: &str, input: &[(u32, u32, u64, u64)], game: Option<G
     for (name, bytes) in files.iter().filter(|(n, _)| n.ends_with(".dll")) {
         p.nt.add_file(&sex_crossdress::nt::normalize(&format!("C:\\windows\\system32\\{name}")), bytes.clone());
     }
-    for name in ["d3d11.dll", "dxgi.dll"] {
+    for name in ["d3d11.dll", "dxgi.dll", "d3d9.dll"] {
         let bytes = std::fs::read(dxvk.join(name)).unwrap_or_else(|e| panic!("{name} in CROSSDRESS_DXVK_DIR: {e}"));
         p.nt.add_file(&sex_crossdress::nt::normalize(&format!("C:\\windows\\system32\\{name}")), bytes);
     }
@@ -151,6 +151,48 @@ fn run(exe_name: &str, tag: &str, input: &[(u32, u32, u64, u64)], game: Option<G
     let c = program.bridge.counters;
     println!("[vk.{tag}] stop={stop:?} calls={} batched={} refused={} threads={} switches={} syscalls={} exits={}", c.calls, c.batched, c.refused, p.threads.len(), p.counters.switches, p.counters.syscalls, p.counters.exits);
     for name in &program.stubs { println!("[vk.{tag}.stub] {name}"); }
+    if game.is_some() {
+        // Where each thread is: its instruction and the return addresses on its stack
+        // that lie in a loaded image (image file name + offset).
+        let image_of = |p: &sex_crossdress::process::WinProcess, a: u64| p.nt.images.iter().find(|&&(base, _)| a >= base && p.nt.modules.iter().any(|&(b, n)| b == base && a < b + n))
+            .map(|&(base, f)| format!("{}+{:#x}", p.nt.files[f].0.rsplit('\\').next().unwrap_or(""), a - base));
+        for t in 0..p.threads.len() {
+            let (id, rip, rsp) = (p.threads[t].id, p.threads[t].regs.rip, p.threads[t].regs.rsp);
+            let mut stack = vec![0u8; 8 * 400];
+            let mut frames = Vec::new();
+            if p.cell.read_user(rsp, &mut stack).is_some() {
+                for w in stack.chunks(8) { if let Some(n) = image_of(&p, u64::from_le_bytes(w.try_into().unwrap())) { frames.push(n); } }
+            }
+            println!("[vk.{tag}] thread {id} rip={} stack: {}", image_of(&p, rip).unwrap_or(format!("{rip:#x}")), frames.join(" "));
+            // CROSSDRESS_GAME_PEEK=dll+hex,...: 48 bytes at each (a lock's fields, say).
+            for at in std::env::var("CROSSDRESS_GAME_PEEK").unwrap_or_default().split(',').filter(|x| !x.is_empty()) {
+                let (dll, off) = at.split_once('+').unwrap();
+                let off = u64::from_str_radix(off.trim_start_matches("0x"), 16).unwrap();
+                if let Some(&(base, _)) = p.nt.images.iter().find(|&&(_, f)| p.nt.files[f].0.ends_with(dll)) {
+                    let mut b = [0u8; 48];
+                    if p.cell.read_user(base + off, &mut b).is_some() {
+                        let w: Vec<String> = b.chunks(4).map(|c| format!("{:x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
+                        println!("[vk.{tag}] peek {at}: {}", w.join(" "));
+                    }
+                }
+            }
+            // Saved registers that point into an image: the lock or object waited for.
+            let r = p.threads[t].regs;
+            for (name, v) in [("rbx", r.rbx), ("rsi", r.rsi), ("rdi", r.rdi), ("rbp", r.rbp), ("r12", r.r12), ("r13", r.r13), ("r14", r.r14), ("r15", r.r15)] {
+                let mut b = [0u8; 40];
+                if let (n, Some(())) = (image_of(&p, v).unwrap_or(format!("{v:#x}")), p.cell.read_user(v, &mut b)) {
+                    let w: Vec<String> = b.chunks(8).map(|c| format!("{:#x}", u64::from_le_bytes(c.try_into().unwrap()))).collect();
+                    println!("[vk.{tag}] thread {id} {name}={n}: {}", w.join(" "));
+                }
+            }
+        }
+        // What the game wrote: names, and the text of small logs.
+        for &f in &p.nt.changed {
+            let (name, data) = &p.nt.files[f];
+            println!("[vk.{tag}] wrote {name} ({} bytes)", data.len());
+            if name.ends_with(".log") || name.ends_with(".txt") { for line in String::from_utf8_lossy(&data[..data.len().min(6000)]).lines() { println!("[vk.{tag}.file] {line}"); } }
+        }
+    }
     if game.is_some() { println!("[vk.{tag}] presents={} last_command={}", program.presents, sex_crossdress_vk::tables::COMMANDS.get(program.last).map_or("?", |c| c.name.trim_end_matches('\0'))); }
     if stop != Stop::Exited(0) { for (base, size) in &p.nt.modules { println!("[vk.{tag}] module {base:#x}+{size:#x}"); } }
     Some((stop, text, c))

@@ -1,7 +1,6 @@
 # What a stub returns when 0 would claim success: `dll!Function value  # meaning`.
 # Every other stub returns 0. (make_stubs.py reads this.)
 ole32!CLSIDFromString 0x800401F3           # CO_E_CLASSSTRING
-shell32!SHGetFolderPathW 0x80004005        # E_FAIL
 shell32!ShellExecuteW 2                    # file not found (values up to 32 are errors)
 setupapi!SetupDiGetClassDevsA 0xFFFFFFFFFFFFFFFF  # INVALID_HANDLE_VALUE
 setupapi!CM_Locate_DevNodeA 0x13           # CR_FAILURE
@@ -11,3 +10,34 @@ winmm!waveOutOpen 6                        # MMSYSERR_NODRIVER
 winmm!waveInOpen 6                         # MMSYSERR_NODRIVER
 winmm!waveOutGetDevCapsW 2                 # MMSYSERR_BADDEVICEID
 winmm!waveInGetDevCapsW 2                  # MMSYSERR_BADDEVICEID
+shell32!SHGetKnownFolderPath 0x80004005    # E_FAIL
+shell32!ShellExecuteExW 0                  # FALSE
+bcrypt!BCryptGenRandom 0xC00000BB          # STATUS_NOT_SUPPORTED (0 would be "filled" with nothing written)
+wsock32!WSAStartup 10091                   # WSASYSNOTREADY: no network for Windows programs yet
+wsock32!socket 0xFFFFFFFFFFFFFFFF          # INVALID_SOCKET
+wsock32!accept 0xFFFFFFFFFFFFFFFF          # INVALID_SOCKET
+wsock32!WSAGetLastError 10091              # WSASYSNOTREADY
+wsock32!bind 0xFFFFFFFF                    # SOCKET_ERROR
+wsock32!connect 0xFFFFFFFF                 # SOCKET_ERROR
+wsock32!listen 0xFFFFFFFF                  # SOCKET_ERROR
+wsock32!send 0xFFFFFFFF                    # SOCKET_ERROR
+wsock32!sendto 0xFFFFFFFF                  # SOCKET_ERROR
+wsock32!recv 0xFFFFFFFF                    # SOCKET_ERROR
+wsock32!recvfrom 0xFFFFFFFF                # SOCKET_ERROR
+wsock32!select 0xFFFFFFFF                  # SOCKET_ERROR
+wsock32!setsockopt 0xFFFFFFFF              # SOCKET_ERROR
+wsock32!getsockopt 0xFFFFFFFF              # SOCKET_ERROR
+wsock32!ioctlsocket 0xFFFFFFFF             # SOCKET_ERROR
+wsock32!getsockname 0xFFFFFFFF             # SOCKET_ERROR
+wsock32!getpeername 0xFFFFFFFF             # SOCKET_ERROR
+wsock32!inet_addr 0xFFFFFFFF               # INADDR_NONE
+ws2_32!WSASocketW 0xFFFFFFFFFFFFFFFF       # INVALID_SOCKET
+ws2_32!getaddrinfo 11001                   # WSAHOST_NOT_FOUND
+ws2_32!getnameinfo 11001                   # WSAHOST_NOT_FOUND
+ws2_32!WSASend 0xFFFFFFFF                  # SOCKET_ERROR
+ws2_32!WSARecv 0xFFFFFFFF                  # SOCKET_ERROR
+ws2_32!WSAStringToAddressA 0xFFFFFFFF      # SOCKET_ERROR
+ws2_32!WSAAddressToStringA 0xFFFFFFFF      # SOCKET_ERROR
+iphlpapi!GetAdaptersAddresses 232          # ERROR_NO_DATA
+iphlpapi!GetIpAddrTable 232                # ERROR_NO_DATA
+iphlpapi!GetBestRoute 50                   # ERROR_NOT_SUPPORTED

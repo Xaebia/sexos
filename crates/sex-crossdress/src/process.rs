@@ -291,6 +291,29 @@ impl WinProcess {
     /// Maps another PE image (a DLL or Wine's main executable) at `base`, relocated
     /// there, with per-section rights, without binding its imports (Wine's loader does
     /// that). Returns the parsed image.
+    /// Puts an image that is still mapped at `base` back to what its file says (contents
+    /// and page rights): it was unloaded and is loaded again, and must not keep the data
+    /// of its first life.
+    pub fn refresh_image(&mut self, file: &[u8], base: u64) -> Result<(), LoadError> {
+        let image = Image::parse(file)?;
+        let mem = image.lay_out(file, base)?;
+        let header_pages = pages(image.size_of_headers as u64).max(1);
+        self.cell.write(base, &mem[..(header_pages * PAGE).min(mem.len() as u64) as usize]).ok_or(LoadError::Cell(cell::Error::OutOfMemory))?;
+        self.cell.protect(base, header_pages, Access::USER_RO)?;
+        for s in &image.sections {
+            let size = s.virtual_size.max(s.raw_size) as u64;
+            if size == 0 { continue; }
+            let va = base + s.rva as u64;
+            let end = ((s.rva as u64 + pages(size) * PAGE) as usize).min(mem.len());
+            // Zeros past the file's bytes too (the section's last page, its .bss).
+            let mut fresh = alloc::vec![0u8; (pages(size) * PAGE) as usize];
+            fresh[..end - s.rva as usize].copy_from_slice(&mem[s.rva as usize..end]);
+            self.cell.write(va, &fresh).ok_or(LoadError::Cell(cell::Error::OutOfMemory))?;
+            self.cell.protect(va, pages(size), Access { write: s.writable(), execute: s.executable(), user: true })?;
+        }
+        Ok(())
+    }
+
     pub fn map_image(&mut self, file: &[u8], base: u64) -> Result<Image, LoadError> {
         let image = Image::parse(file)?;
         let mem = image.lay_out(file, base)?;

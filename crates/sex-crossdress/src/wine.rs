@@ -39,6 +39,10 @@ pub struct WineSetup<'a> {
     /// Wine's apisetschema.dll: its `.apiset` section maps `api-ms-win-crt-*` and the other
     /// API set names that MSVC-built programs import onto the DLLs that implement them.
     pub apiset: Option<&'a [u8]>,
+    /// What follows the program's name on its command line ("" for nothing).
+    pub args: &'a str,
+    /// More environment variables (name, value), after PATH, SystemRoot and WINEDEBUG.
+    pub env: &'a [(&'a str, &'a str)],
 }
 
 /// Maps `file` read-only at APISET_VA and returns the address of its `.apiset` section's
@@ -122,14 +126,16 @@ pub fn load(ram: Ram, setup: &WineSetup) -> Result<WinProcess, LoadError> {
     };
     let dir = setup.exe_path.rsplit_once('\\').map(|(d, _)| alloc::format!("{d}\\")).unwrap_or_else(|| String::from("C:\\"));
     let image = add(&utf16(setup.exe_path));
-    let cmdline = add(&utf16(&alloc::format!("\"{}\"", setup.exe_path)));
+    let cmdline = add(&utf16(&if setup.args.is_empty() { alloc::format!("\"{}\"", setup.exe_path) } else { alloc::format!("\"{}\" {}", setup.exe_path, setup.args) }));
     let curdir = add(&utf16(&dir));
     // As on Windows: the program's own folder first, then the system's.
     let dllpath = add(&utf16(&alloc::format!("{};C:\\windows\\system32;C:\\windows", dir.trim_end_matches('\\'))));
     let desktop = add(&utf16("WinSta0\\Default"));
     let title = add(&utf16(setup.exe_path));
-    let env_text = "PATH=C:\\windows\\system32;C:\\windows\0SystemRoot=C:\\windows\0WINEDEBUG=-all\0\0";
-    let env = add(&utf16(env_text));
+    let mut env_text = String::from("PATH=C:\\windows\\system32;C:\\windows\0SystemRoot=C:\\windows\0WINEDEBUG=-all\0");
+    for (name, value) in setup.env { env_text.push_str(&alloc::format!("{name}={value}\0")); }
+    env_text.push('\0');
+    let env = add(&utf16(&env_text));
     let mut prm = alloc::vec![0u8; 0x410];
     let put32 = |b: &mut [u8], at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
     let put64 = |b: &mut [u8], at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
