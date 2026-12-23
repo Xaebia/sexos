@@ -13,6 +13,7 @@ extern crate alloc;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use sex_pdx::nvidia_gpu::{ring_v3 as ring, v3, GPU_PD, SWEEP_SLOT};
+use sex_satin::device::{Device, Error};
 use sex_satin::tiled::PTE_KIND;
 use sex_satin::push::{self, Push};
 use sex_satin::qmd;
@@ -26,7 +27,7 @@ const PAGES: u64 = 16;
 const BYTES: u64 = PAGES * 4096;
 // Layout of the 64 KiB loan, as offsets from BIND_VA.
 const PUSH1_AT: u64 = 0x0000; // pass 1 push (small)
-const PROGRAM1_AT: u64 = 0x2000; // code, written by the CPU (up to 12 KiB)
+const PROGRAM1_AT: u64 = 0x1000; // code, written by the CPU (up to 16 KiB)
 const ROOT1_AT: u64 = 0x5000;
 const QMD1_AT: u64 = 0x5400;
 const FENCE1_AT: u64 = 0x5800;
@@ -56,13 +57,16 @@ const LOCAL_AT: u64 = 0xc000;
 const LOCAL_BYTES: u64 = 0x4000;
 /// RTX 3070 Laptop: 20 TPCs x 2 SMs (x17 device facts tpcs=20).
 const MAX_SM_COUNT: u32 = 40;
+const NO_LOCAL: push::ComputeSetup = push::ComputeSetup {
+    local_memory: BIND_VA + LOCAL_AT, local_memory_bytes: LOCAL_BYTES, local_per_tpc: 0, max_sm_count: MAX_SM_COUNT,
+};
 const QUEUE_COMPUTE: u64 = v3::ENGINE_COPY | v3::ENGINE_3D | v3::ENGINE_COMPUTE;
 const TIMEOUT_MS: u64 = 3000;
 
-// The compiler's heap: talc (MIT) over a static 512 KiB arena (the host measure:
-// compiling a sample allocates ~128 KiB in all). Its own arena, not the program
-// window, so the raw grow of the GPU loan below can't overlap it.
+// The heap: talc (MIT) over a static arena, and once the program runs also over pages of
+// its own window (a picture of a million pixels has to fit).
 const HEAP_BYTES: usize = 2 << 20;
+const MORE_HEAP_PAGES: u64 = 3072;
 static mut ARENA: [u8; HEAP_BYTES] = [0; HEAP_BYTES];
 /// A spin lock (this program runs on one task; talc wants a RawMutex).
 struct Lock(AtomicBool);
@@ -372,14 +376,12 @@ fn cases() -> Vec<Case> {
     v
 }
 
-type RunFn<'a> = dyn Fn(usize, &[ring::Record], u64, &mut dyn FnMut() -> bool) -> Result<u64, &'static str> + 'a;
-
 /// Satin's [`sex_satin::device::Queue`] over this run's loan and its v3 compute context.
 struct V3Queue<'a> {
     /// The loan's address here, and the one it is bound at on the GPU.
     base: u64,
     va: u64,
-    run: &'a RunFn<'a>,
+    gpu: &'a Gpu,
     point: u64,
 }
 
@@ -403,14 +405,151 @@ impl sex_satin::device::Queue for V3Queue<'_> {
         self.point += 1;
         let exec = ring::Record { op: ring::OP_EXEC, flags: 0, w: [va, words as u64 * 4, 0, 0, 0, 0, 0] };
         let seal = ring::Record { op: ring::OP_SEAL, flags: 0, w: [p, 0, 0, 0, 0, 0, 0] };
-        let run = self.run;
-        run(0, &[exec, seal], p, &mut || poll(self)).map(|_| ())
+        let gpu = self.gpu;
+        gpu.run_while(0, &[exec, seal], p, &mut || poll(self)).map(|_| ())
+    }
+}
+
+/// This run's session with the GPU service: one context for work, one for binds, and the
+/// two loans bound. A shader that the GPU refuses ends a session; [`Gpu::again`] starts
+/// the next one over the same memory.
+struct Gpu {
+    /// The two loans' addresses here.
+    base: u64,
+    area_base: Result<u64, &'static str>,
+    /// The second one's, once the GPU has it too.
+    area: Result<u64, &'static str>,
+    area_object: u64,
+    epoch: u64,
+    /// Token, ring page and status page.
+    contexts: [(u64, u64, u64); 2],
+    /// The last point sealed on the first context.
+    point: u64,
+}
+
+fn seal(point: u64) -> ring::Record {
+    ring::Record { op: ring::OP_SEAL, flags: 0, w: [point, 0, 0, 0, 0, 0, 0] }
+}
+
+impl Gpu {
+    /// The step that failed, and why, when there is no session.
+    fn open(base: u64, area_base: Result<u64, &'static str>) -> Result<Gpu, (&'static str, &'static str)> {
+        let at = |step: &'static str| move |why| (step, why);
+        let epoch = call(v3::Call::Open).map_err(at("open"))?;
+        let mut contexts = [(0u64, 0u64, 0u64); 2];
+        for (context, engines) in contexts.iter_mut().zip([QUEUE_COMPUTE, v3::ENGINE_BIND]) {
+            let token = match call(v3::Call::CtxCreate { epoch, engines }) {
+                Err("unsupported") if engines == QUEUE_COMPUTE => call(v3::Call::CtxCreate { epoch, engines: v3::ENGINE_COMPUTE }),
+                other => other,
+            }.map_err(at("ctx_create"))?;
+            let ring_va = call(v3::Call::CtxPage { context: token, which: v3::PAGE_RING }).map_err(at("ring_page"))?;
+            let status_va = call(v3::Call::CtxPage { context: token, which: v3::PAGE_STATUS }).map_err(at("status_page"))?;
+            *context = (token, ring_va, status_va);
+        }
+        let mut gpu = Gpu { base, area_base, area: Err("not_bound"), area_object: 0, epoch, contexts, point: 0 };
+        gpu.lend(base, PAGES, BIND_VA, 1)?;
+        // If any step is refused the suite still runs, without what needs the area.
+        gpu.area = area_base.and_then(|at| {
+            gpu.area_object = gpu.lend(at, LOCAL_AREA_PAGES, LOCAL_AREA_VA, 2).map_err(|(step, _)| step)?;
+            Ok(at)
+        });
+        Ok(gpu)
+    }
+
+    /// Pins pages of this program for the GPU and binds them at `va`: their object.
+    fn lend(&self, at: u64, pages: u64, va: u64, point: u64) -> Result<u64, (&'static str, &'static str)> {
+        let bytes = pages * 4096;
+        let access = sex_pdx::dma_lend::DEVICE_READ | sex_pdx::dma_lend::DEVICE_WRITE;
+        if let Err(status) = sex_pdx::dma_lend::offer_to(GPU_PD, at, bytes, access) {
+            sex_pdx::serial_record!("[bobbinsuite] offer status={:#x}", status);
+            return Err(("offer", "kernel"));
+        }
+        let object = call(v3::Call::MemPin { epoch: self.epoch, address: at, pages }).map_err(|why| ("mem_pin", why))?;
+        let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [va, object, 0, bytes, PTE_KIND, 0, 0] };
+        self.run(1, &[bind, seal(point)], point).map_err(|why| ("bind", why))?;
+        Ok(object)
+    }
+
+    /// A new session after a fault, on whatever queue the service has working by then.
+    fn again(&mut self) {
+        let t0 = sex_pdx::get_ticks();
+        let _ = call(v3::Call::Close { epoch: self.epoch });
+        loop {
+            match Gpu::open(self.base, self.area_base) {
+                Ok(gpu) => {
+                    sex_pdx::serial_record!("[bobbinsuite] session again ms={} area={:?}", sex_pdx::get_ticks().saturating_sub(t0), gpu.area.is_ok());
+                    *self = gpu;
+                    return;
+                }
+                Err((step, why)) if sex_pdx::get_ticks().saturating_sub(t0) > 15_000 => stop(step, why),
+                Err(_) => {
+                    // Not this program's yet, or half open.
+                    let wait = sex_pdx::get_ticks();
+                    while sex_pdx::get_ticks().saturating_sub(wait) < 250 { sex_pdx::sys_yield(); }
+                }
+            }
+        }
+    }
+
+    fn run(&self, n: usize, records: &[ring::Record], point: u64) -> Result<u64, &'static str> {
+        self.run_while(n, records, point, &mut || true)
+    }
+
+    fn run_while(&self, n: usize, records: &[ring::Record], point: u64, poll: &mut dyn FnMut() -> bool) -> Result<u64, &'static str> {
+        let (token, ring_va, status_va) = self.contexts[n];
+        let ring = ring_va as *mut ring::Ring;
+        let status = status_va as *const ring::Status;
+        // SAFETY: the service lent these pages to this run: ring read/write, status read-only.
+        unsafe {
+            let tail = core::ptr::addr_of!((*ring).tail).read_volatile();
+            for (i, r) in records.iter().enumerate() {
+                core::ptr::addr_of_mut!((*ring).records[(tail as usize + i) % ring::RECORDS]).write_volatile(*r);
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            core::ptr::addr_of_mut!((*ring).tail).write_volatile(tail + records.len() as u32);
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        call(v3::Call::Kick { context: token })?;
+        let kicked = sex_pdx::get_ticks();
+        while !poll() && sex_pdx::get_ticks().saturating_sub(kicked) < 5_000 { core::hint::spin_loop(); }
+        let mut answer = Err("timeout");
+        for _ in 0..10 {
+            answer = call(v3::Call::WaitPoint { context: token, point });
+            if answer != Ok(v3::WAIT_AGAIN) { break; }
+        }
+        let completed = unsafe { core::ptr::addr_of!((*status).completed).read_volatile() };
+        let lost = unsafe { core::ptr::addr_of!((*status).lost).read_volatile() };
+        if answer != Ok(v3::WAIT_DONE) {
+            sex_pdx::serial_record!("[bobbinsuite] context={} wait={:?} completed={} lost={}", n, answer, completed, lost);
+            return Err(if lost != 0 { "lost" } else { "not_completed" });
+        }
+        Ok(completed)
+    }
+}
+
+/// Runs `f` on a new device over the big loan: what it returned, or a name for what went
+/// wrong. A fault costs the session, not the cases after it.
+fn on_device<T: Default>(gpu: &mut Gpu, case: &str, bytes: u64, f: impl FnOnce(&mut Device<&mut V3Queue>) -> Result<T, Error>) -> (T, &'static str) {
+    let base = match gpu.area {
+        Ok(base) => base,
+        Err(why) => return (T::default(), why),
+    };
+    let mut q = V3Queue { base, va: LOCAL_AREA_VA, gpu, point: gpu.point + 1 };
+    let r = Device::new(&mut q, LOCAL_AREA_VA, bytes, NO_LOCAL).and_then(|mut dev| f(&mut dev));
+    let point = q.point - 1;
+    gpu.point = point;
+    match r {
+        Ok(r) => (r, "none"),
+        Err(e) => {
+            sex_pdx::serial_record!("[bobbinsuite] case={} error={:?}", case, e);
+            if matches!(e, Error::Queue(_) | Error::Fence { .. }) { gpu.again(); }
+            (T::default(), "device")
+        }
     }
 }
 
 /// Returns how many output values were wrong.
 fn satin_api(q: &mut V3Queue, setup: push::ComputeSetup) -> Result<usize, &'static str> {
-    use sex_satin::device::Device;
     let mut dev = Device::new(q, BIND_VA, LOCAL_AT, setup).map_err(|_| "device")?;
     let add = dev.create_pipeline(&sex_bobbin::samples::vector_add()).map_err(|_| "pipeline_add")?;
     let saxpy = dev.create_pipeline(&sex_bobbin::samples::saxpy()).map_err(|_| "pipeline_saxpy")?;
@@ -459,100 +598,38 @@ fn satin_api(q: &mut V3Queue, setup: push::ComputeSetup) -> Result<usize, &'stat
 pub extern "C" fn _start() -> ! {
     let started = sex_pdx::get_ticks();
     let mut cases = cases();
-    let epoch = call(v3::Call::Open).unwrap_or_else(|e| stop("open", e));
-    let mut contexts = [(0u64, 0u64, 0u64); 2];
-    for (n, engines) in [QUEUE_COMPUTE, v3::ENGINE_BIND].into_iter().enumerate() {
-        let token = match call(v3::Call::CtxCreate { epoch, engines }) {
-            Ok(token) => token,
-            Err("unsupported") if engines == QUEUE_COMPUTE =>
-                call(v3::Call::CtxCreate { epoch, engines: v3::ENGINE_COMPUTE }).unwrap_or_else(|e| stop("ctx_create", e)),
-            Err(e) => stop("ctx_create", e),
-        };
-        let ring_va = call(v3::Call::CtxPage { context: token, which: v3::PAGE_RING }).unwrap_or_else(|e| stop("ring_page", e));
-        let status_va = call(v3::Call::CtxPage { context: token, which: v3::PAGE_STATUS }).unwrap_or_else(|e| stop("status_page", e));
-        contexts[n] = (token, ring_va, status_va);
-    }
-    let base = match sex_pdx::program_memory::grow(PAGES) {
-        Ok(m) if m.pages >= PAGES => m.end() - BYTES,
-        _ => stop("grow", "refused"),
-    };
-    let word = |off: u64| (base + off) as *mut u32;
-    let gpu = |off: u64| BIND_VA + off;
-    // SAFETY: this run's own fresh pages; the GPU sees them only after the pin below.
-    unsafe { core::ptr::write_bytes(base as *mut u8, 0, BYTES as usize); }
-    let access = sex_pdx::dma_lend::DEVICE_READ | sex_pdx::dma_lend::DEVICE_WRITE;
-    if let Err(status) = sex_pdx::dma_lend::offer_to(GPU_PD, base, BYTES, access) {
-        sex_pdx::serial_record!("[bobbinsuite] offer status={:#x}", status);
-        stop("offer", "kernel");
-    }
-    let object = call(v3::Call::MemPin { epoch, address: base, pages: PAGES }).unwrap_or_else(|e| stop("mem_pin", e));
-    let run_while = |n: usize, records: &[ring::Record], point: u64, poll: &mut dyn FnMut() -> bool| -> Result<u64, &'static str> {
-        let (token, ring_va, status_va) = contexts[n];
-        let ring = ring_va as *mut ring::Ring;
-        let status = status_va as *const ring::Status;
-        // SAFETY: the service lent these pages to this run: ring read/write, status read-only.
-        unsafe {
-            let tail = core::ptr::addr_of!((*ring).tail).read_volatile();
-            for (i, r) in records.iter().enumerate() {
-                core::ptr::addr_of_mut!((*ring).records[(tail as usize + i) % ring::RECORDS]).write_volatile(*r);
-            }
-            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-            core::ptr::addr_of_mut!((*ring).tail).write_volatile(tail + records.len() as u32);
-        }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        call(v3::Call::Kick { context: token })?;
-        let kicked = sex_pdx::get_ticks();
-        while !poll() && sex_pdx::get_ticks().saturating_sub(kicked) < 5_000 { core::hint::spin_loop(); }
-        let mut answer = Err("timeout");
-        for _ in 0..10 {
-            answer = call(v3::Call::WaitPoint { context: token, point });
-            if answer != Ok(v3::WAIT_AGAIN) { break; }
-        }
-        let completed = unsafe { core::ptr::addr_of!((*status).completed).read_volatile() };
-        let lost = unsafe { core::ptr::addr_of!((*status).lost).read_volatile() };
-        if answer != Ok(v3::WAIT_DONE) {
-            sex_pdx::serial_record!("[bobbinsuite] context={} wait={:?} completed={} lost={}", n, answer, completed, lost);
-            return Err(if lost != 0 { "lost" } else { "not_completed" });
-        }
-        Ok(completed)
-    };
-    let run = |n: usize, records: &[ring::Record], point: u64| run_while(n, records, point, &mut || true);
-    let seal = |point: u64| ring::Record { op: ring::OP_SEAL, flags: 0, w: [point, 0, 0, 0, 0, 0, 0] };
-    let exec = |at: u64, n: usize| ring::Record { op: ring::OP_EXEC, flags: 0, w: [gpu(at), (n * 4) as u64, 0, 0, 0, 0, 0] };
-    let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [BIND_VA, object, 0, BYTES, PTE_KIND, 0, 0] };
-    if let Err(e) = run(1, &[bind, seal(1)], 1) { stop("bind", e); }
-    // The local-memory area: a second loan, pinned and bound at LOCAL_AREA_VA. If any
-    // step is refused the suite still runs, and local-memory kernels are skipped.
-    let mut area_object = 0;
-    let local_area = (|| -> Result<u64, &'static str> {
-        // One grow call grants at most MAX_PAGES_PER_CALL (256) pages; the window's
-        // pages follow each other, so the last call's end closes the whole area.
-        let mut left = LOCAL_AREA_PAGES;
-        let mut m = None;
+    // One grow call grants at most MAX_PAGES_PER_CALL pages; they follow each other, so the
+    // last call's end closes the whole.
+    let grow = |pages: u64| -> Result<u64, &'static str> {
+        let mut left = pages;
+        let mut end = 0;
         while left > 0 {
             let n = left.min(sex_pdx::program_memory::MAX_PAGES_PER_CALL);
-            m = Some(sex_pdx::program_memory::grow(n).map_err(|_| "grow")?);
+            end = sex_pdx::program_memory::grow(n).map_err(|_| "grow")?.end();
             left -= n;
         }
-        let m = m.ok_or("grow")?;
-        let at = m.end() - LOCAL_AREA_BYTES;
-        sex_pdx::dma_lend::offer_to(GPU_PD, at, LOCAL_AREA_BYTES, access).map_err(|_| "offer")?;
-        let obj = call(v3::Call::MemPin { epoch, address: at, pages: LOCAL_AREA_PAGES })?;
-        area_object = obj;
-        let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [LOCAL_AREA_VA, obj, 0, LOCAL_AREA_BYTES, PTE_KIND, 0, 0] };
-        run(1, &[bind, seal(2)], 2).map(|_| at)
-    })();
-    match local_area {
+        Ok(end - pages * 4096)
+    };
+    let base = grow(PAGES).unwrap_or_else(|_| stop("grow", "refused"));
+    let word = |off: u64| (base + off) as *mut u32;
+    let gpu_at = |off: u64| BIND_VA + off;
+    // SAFETY: this run's own fresh pages; the GPU sees them only after the pin below.
+    unsafe { core::ptr::write_bytes(base as *mut u8, 0, BYTES as usize); }
+    let area = grow(LOCAL_AREA_PAGES);
+    // What is left, after the memory that the cases can't do without.
+    match grow(MORE_HEAP_PAGES) {
+        // SAFETY: fresh pages that nothing else is told about.
+        Ok(at) => { unsafe { HEAP.lock().claim(at as *mut u8, MORE_HEAP_PAGES as usize * 4096) }; }
+        Err(_) => sex_pdx::serial_record!("[bobbinsuite] heap={} no_more", HEAP_BYTES),
+    }
+    let mut gpu = Gpu::open(base, area).unwrap_or_else(|(step, why)| stop(step, why));
+    match gpu.area {
         Ok(_) => sex_pdx::serial_record!("[bobbinsuite] local_area va={:#x} bytes={} tpcs={}", LOCAL_AREA_VA, LOCAL_AREA_BYTES, LOCAL_TPCS),
         Err(why) => sex_pdx::serial_record!("[bobbinsuite] local_area refused step={}", why),
     }
-    let setup = push::ComputeSetup {
-        local_memory: gpu(LOCAL_AT), local_memory_bytes: LOCAL_BYTES, local_per_tpc: 0, max_sm_count: MAX_SM_COUNT,
-    };
-
+    let exec = |at: u64, n: usize| ring::Record { op: ring::OP_EXEC, flags: 0, w: [gpu_at(at), (n * 4) as u64, 0, 0, 0, 0, 0] };
     let mut passed = 0usize;
     let mut skipped = 0usize;
-    let mut point = 0u64;
     for case in cases.iter_mut() {
         let t0 = sex_pdx::get_ticks();
         let k = match case.built.take() {
@@ -570,7 +647,7 @@ pub extern "C" fn _start() -> ! {
         // every TPC; without the area loan, or past its size, it is skipped and left out
         // of the count.
         let per_tpc = qmd::local_per_tpc(k.local_bytes);
-        if k.local_bytes > 0 && (local_area.is_err() || per_tpc * LOCAL_TPCS > LOCAL_AREA_BYTES) {
+        if k.local_bytes > 0 && (gpu.area.is_err() || per_tpc * LOCAL_TPCS > LOCAL_AREA_BYTES) {
             sex_pdx::serial_record!("[bobbinsuite] case={} result=skip reason=local_memory local_bytes={}", case.name, k.local_bytes);
             skipped += 1;
             continue;
@@ -578,7 +655,7 @@ pub extern "C" fn _start() -> ! {
         let setup = if k.local_bytes > 0 {
             push::ComputeSetup { local_memory: LOCAL_AREA_VA, local_memory_bytes: LOCAL_AREA_BYTES, local_per_tpc: per_tpc, max_sm_count: MAX_SM_COUNT }
         } else {
-            push::ComputeSetup { local_memory: setup.local_memory, local_memory_bytes: setup.local_memory_bytes, local_per_tpc: 0, max_sm_count: MAX_SM_COUNT }
+            NO_LOCAL
         };
         if k.bytes.len() as u64 > ROOT1_AT - PROGRAM1_AT {
             sex_pdx::serial_record!("[bobbinsuite] case={} result=fail reason=code_too_big bytes={}", case.name, k.bytes.len());
@@ -587,9 +664,9 @@ pub extern "C" fn _start() -> ! {
         // Lay the buffers out from DATA_AT, 256-byte aligned; cases too big for that
         // (attention over a KV cache) and with no local memory use the local-area loan.
         let need: u64 = case.buffers.iter().map(|b| ((b.len() * 4) as u64 + 255) & !255).sum();
-        let (cpu0, gpu0, end) = match local_area {
+        let (cpu0, gpu0, end) = match gpu.area {
             Ok(la) if need > DATA_END - DATA_AT && k.local_bytes == 0 => (la, LOCAL_AREA_VA, LOCAL_AREA_BYTES),
-            _ => (base + DATA_AT, gpu(DATA_AT), DATA_END - DATA_AT),
+            _ => (base + DATA_AT, gpu_at(DATA_AT), DATA_END - DATA_AT),
         };
         let mut at = 0u64;
         let mut root = Root::default();
@@ -624,9 +701,9 @@ pub extern "C" fn _start() -> ! {
         };
         root.set_groups(case.groups);
         let mut qmd1 = match qmd::build(&qmd::Launch {
-            program: gpu(PROGRAM1_AT), regs: k.regs, local_size: k.local_size, groups: case.groups,
+            program: gpu_at(PROGRAM1_AT), regs: k.regs, local_size: k.local_size, groups: case.groups,
             shared_bytes: k.shared_bytes, barriers: k.barriers,
-            root: gpu(ROOT1_AT), root_bytes: sex_bobbin::abi::ROOT_SIZE, release: None,
+            root: gpu_at(ROOT1_AT), root_bytes: sex_bobbin::abi::ROOT_SIZE, release: None,
         }) {
             Ok(q) => q,
             Err(_) => { sex_pdx::serial_record!("[bobbinsuite] case={} result=fail reason=qmd", case.name); continue; }
@@ -635,21 +712,22 @@ pub extern "C" fn _start() -> ! {
             sex_pdx::serial_record!("[bobbinsuite] case={} result=fail reason=qmd_local", case.name);
             continue;
         }
-        point += 1;
+        gpu.point += 1;
+        let point = gpu.point;
         let fence_word = FENCE_BASE + point as u32;
         let mut pw = [0u32; 64];
         let mut p = Push::new(&mut pw);
         let textures = |p: &mut Push| match &pools {
             None => true,
             Some((h, s)) => push::texture_pools(p, &push::TexturePools {
-                header_pool: gpu(HEADERS_AT), headers: h.len() as u32 / 8,
-                sampler_pool: gpu(SAMPLERS_AT), samplers: s.len() as u32 / 8,
+                header_pool: gpu_at(HEADERS_AT), headers: h.len() as u32 / 8,
+                sampler_pool: gpu_at(SAMPLERS_AT), samplers: s.len() as u32 / 8,
             }).is_ok() && push::invalidate_textures(p).is_ok(),
         };
         let built = push::compute_setup(&mut p, &setup).is_ok()
             && textures(&mut p)
-            && push::dispatch(&mut p, gpu(QMD1_AT)).is_ok()
-            && push::release_semaphore(&mut p, gpu(FENCE1_AT), fence_word).is_ok();
+            && push::dispatch(&mut p, gpu_at(QMD1_AT)).is_ok()
+            && push::release_semaphore(&mut p, gpu_at(FENCE1_AT), fence_word).is_ok();
         if !built { stop("push", case.name); }
         let len = p.len();
         // SAFETY: this run's pinned pages; the GPU reads them only after the kick below.
@@ -671,9 +749,10 @@ pub extern "C" fn _start() -> ! {
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         let t1 = sex_pdx::get_ticks();
-        if let Err(e) = run(0, &[exec(PUSH1_AT, len), seal(point)], point) {
+        if let Err(e) = gpu.run(0, &[exec(PUSH1_AT, len), seal(point)], point) {
             sex_pdx::serial_record!("[bobbinsuite] case={} result=fail reason=gpu_{}", case.name, e);
-            stop("exec", e);
+            gpu.again();
+            continue;
         }
         let gpu_ms = sex_pdx::get_ticks().saturating_sub(t1);
         let fence = unsafe { word(FENCE1_AT).read_volatile() };
@@ -713,11 +792,12 @@ pub extern "C" fn _start() -> ! {
     // dispatches (c = a + b, then d = 2c + d), submitted three times.
     let api_ok = {
         let t0 = sex_pdx::get_ticks();
-        let mut q = V3Queue { base, va: BIND_VA, run: &run_while, point: point + 1 };
+        let mut q = V3Queue { base, va: BIND_VA, gpu: &gpu, point: gpu.point + 1 };
         // SAFETY: the cases are done; nothing on the GPU reads the loan any more.
         unsafe { core::ptr::write_bytes(base as *mut u8, 0, DATA_END as usize); }
-        let r = satin_api(&mut q, setup);
-        point = q.point;
+        let r = satin_api(&mut q, NO_LOCAL);
+        gpu.point = q.point - 1;
+        if matches!(r, Err("lost" | "not_completed" | "fence")) { gpu.again(); }
         let (ok, wrong, why) = match r {
             Ok(wrong) => (wrong == 0, wrong, "none"),
             Err(why) => (false, 0, why),
@@ -733,78 +813,27 @@ pub extern "C" fn _start() -> ! {
     // by now.
     let images_ok = {
         let t0 = sex_pdx::get_ticks();
-        let r = local_area.and_then(|base| {
-            let mut q = V3Queue { base, va: LOCAL_AREA_VA, run: &run_while, point };
-            let r = sex_satin::device::Device::new(&mut q, LOCAL_AREA_VA, LOCAL_AREA_BYTES, setup)
-                .and_then(|mut dev| sex_satin::image_check::run(&mut dev))
-                .map_err(|e| {
-                    sex_pdx::serial_record!("[bobbinsuite] case=satin_images error={:?}", e);
-                    "device"
-                });
-            point = q.point;
-            r
-        });
-        let (ok, wrong, why) = match r {
-            Ok(wrong) => (wrong == 0, wrong, "none"),
-            Err(why) => (false, 0, why),
-        };
+        let (wrong, why) = on_device(&mut gpu, "satin_images", LOCAL_AREA_BYTES, |dev| sex_satin::image_check::run(dev));
+        let ok = why == "none" && wrong == 0;
         sex_pdx::serial_record!("[bobbinsuite] case=satin_images result={} wrong={} error={} ms={}",
             if ok { "pass" } else { "fail" }, wrong, why, sex_pdx::get_ticks().saturating_sub(t0));
         ok
     };
     if images_ok { passed += 1; }
-    // Triangles: a vertex and a pixel shader, depth, blending, textures, three passes.
-    let drawing_ok = {
-        let t0 = sex_pdx::get_ticks();
-        let r = local_area.and_then(|base| {
-            let mut q = V3Queue { base, va: LOCAL_AREA_VA, run: &run_while, point };
-            let r = sex_satin::device::Device::new(&mut q, LOCAL_AREA_VA, LOCAL_AREA_BYTES, setup)
-                .and_then(|mut dev| sex_satin::draw_check::run(&mut dev))
-                .map_err(|e| {
-                    sex_pdx::serial_record!("[bobbinsuite] case=satin_triangles error={:?}", e);
-                    "device"
-                });
-            point = q.point;
-            r
-        });
-        let (r, why) = match r {
-            Ok(r) => (r, "none"),
-            Err(why) => (Default::default(), why),
-        };
-        let ok = why == "none" && r.total() == 0;
-        sex_pdx::serial_record!("[bobbinsuite] case=satin_triangles result={} scene={} depth={} posters={} linear={} targets={} samples={} resolved={} error={} ms={}",
-            if ok { "pass" } else { "fail" }, r.scene, r.depth, r.posters, r.linear, r.targets, r.samples, r.resolved, why, sex_pdx::get_ticks().saturating_sub(t0));
-        ok
-    };
-    if drawing_ok { passed += 1; }
     // Ray queries against the CPU's answers, then pictures made of rays, timed by the GPU.
     let rays_ok = {
         let t0 = sex_pdx::get_ticks();
-        let r = local_area.and_then(|base| {
-            let mut q = V3Queue { base, va: LOCAL_AREA_VA, run: &run_while, point };
-            let r = sex_satin::device::Device::new(&mut q, LOCAL_AREA_VA, LOCAL_AREA_BYTES, setup)
-                .and_then(|mut dev| {
-                    let wrong = sex_satin::rays_check::run(&mut dev)?;
-                    let mut ns = [0; 2];
-                    let mut struck = 0;
-                    for (ns, sky) in ns.iter_mut().zip([0, 8]) {
-                        let p = sex_satin::rays_check::picture(&mut dev, 1024, sky)?;
-                        *ns = p.ns;
-                        struck = p.pixels.iter().filter(|p| **p >> 24 != 0).count() as u64;
-                    }
-                    Ok((wrong, ns, struck))
-                })
-                .map_err(|e| {
-                    sex_pdx::serial_record!("[bobbinsuite] case=satin_rays error={:?}", e);
-                    "device"
-                });
-            point = q.point;
-            r
+        let ((wrong, ns, struck), why) = on_device(&mut gpu, "satin_rays", LOCAL_AREA_BYTES, |dev| {
+            let wrong = sex_satin::rays_check::run(dev)?;
+            let mut ns = [0; 2];
+            let mut struck = 0;
+            for (ns, sky) in ns.iter_mut().zip([0, 8]) {
+                let p = sex_satin::rays_check::picture(dev, 1024, sky)?;
+                *ns = p.ns;
+                struck = p.pixels.iter().filter(|p| **p >> 24 != 0).count() as u64;
+            }
+            Ok((wrong, ns, struck))
         });
-        let ((wrong, ns, struck), why) = match r {
-            Ok(r) => (r, "none"),
-            Err(why) => (Default::default(), why),
-        };
         let ok = why == "none" && (wrong.rays, wrong.leaks) == (0, 0);
         sex_pdx::serial_record!("[bobbinsuite] case=satin_rays result={} wrong={} leaks={} close={} first={:?} error={} ms={}",
             if ok { "pass" } else { "fail" }, wrong.rays, wrong.leaks, wrong.close, wrong.first, why, sex_pdx::get_ticks().saturating_sub(t0));
@@ -818,23 +847,8 @@ pub extern "C" fn _start() -> ! {
     // Textures of every shape, with mip levels, in the same place.
     let textures_ok = {
         let t0 = sex_pdx::get_ticks();
-        let r = local_area.and_then(|base| {
-            let mut q = V3Queue { base, va: LOCAL_AREA_VA, run: &run_while, point };
-            let r = sex_satin::device::Device::new(&mut q, LOCAL_AREA_VA, LOCAL_AREA_BYTES, setup)
-                .and_then(|mut dev| sex_satin::texture_check::run(&mut dev))
-                .map_err(|e| {
-                    sex_pdx::serial_record!("[bobbinsuite] case=satin_textures error={:?}", e);
-                    "device"
-                });
-            point = q.point;
-            r
-        });
-        let ran = r.is_ok();
-        let (wrong, why) = match r {
-            Ok(wrong) => (wrong, "none"),
-            Err(why) => (Default::default(), why),
-        };
-        let ok = ran && wrong.none();
+        let (wrong, why) = on_device(&mut gpu, "satin_textures", LOCAL_AREA_BYTES, |dev| sex_satin::texture_check::run(dev));
+        let ok = why == "none" && wrong.none();
         for m in &wrong.misses {
             sex_pdx::serial_record!("[bobbinsuite] satin_textures miss {} vector={} at={:#x} word={} got={:#x} want={:#x} ({} {})",
                 m.part, m.vector, m.at, m.word, m.got, m.want, f32::from_bits(m.got), f32::from_bits(m.want));
@@ -849,21 +863,7 @@ pub extern "C" fn _start() -> ! {
     // Shaders that ask this program for things, and one that waits for its answer.
     let requests_ok = {
         let t0 = sex_pdx::get_ticks();
-        let r = local_area.and_then(|base| {
-            let mut q = V3Queue { base, va: LOCAL_AREA_VA, run: &run_while, point };
-            let r = sex_satin::device::Device::new(&mut q, LOCAL_AREA_VA, LOCAL_AREA_BYTES, setup)
-                .and_then(|mut dev| sex_satin::request_check::run(&mut dev, true))
-                .map_err(|e| {
-                    sex_pdx::serial_record!("[bobbinsuite] case=satin_requests error={:?}", e);
-                    "device"
-                });
-            point = q.point;
-            r
-        });
-        let (r, why) = match r {
-            Ok(r) => (r, "none"),
-            Err(why) => (Default::default(), why),
-        };
+        let (r, why) = on_device(&mut gpu, "satin_requests", LOCAL_AREA_BYTES, |dev| sex_satin::request_check::run(dev, true));
         let ok = why == "none" && r.wrong == 0 && r.waited.is_some();
         sex_pdx::serial_record!("[bobbinsuite] case=satin_requests result={} wrong={} served={} during={} logged={} skipped={} dropped={} waited={:?} error={} ms={}",
             if ok { "pass" } else { "fail" }, r.wrong, r.served, r.during, r.logged, r.skipped, r.dropped, r.waited, why, sex_pdx::get_ticks().saturating_sub(t0));
@@ -871,51 +871,49 @@ pub extern "C" fn _start() -> ! {
     };
     if requests_ok { passed += 1; }
     // One memory: the end of the area bound a second time, at the very address it has
-    // here, and a tree of Rust references in it walked by the GPU. Late, because a GPU
-    // service without this rule refuses the bind, and may close the context over it.
+    // here, and a tree of Rust references in it walked by the GPU. A GPU service without
+    // this rule refuses the bind, and may close the context over it.
     let shared_ok = {
         let t0 = sex_pdx::get_ticks();
-        let at = local_area.map(|base| base + LOCAL_AREA_BYTES - SHARED_BYTES);
+        let at = gpu.area.map(|base| base + LOCAL_AREA_BYTES - SHARED_BYTES);
         let bound = at.and_then(|at| {
-            let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [at, area_object, LOCAL_AREA_BYTES - SHARED_BYTES, SHARED_BYTES, PTE_KIND, 0, 0] };
-            run(1, &[bind, seal(3)], 3).map(|_| at)
+            let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [at, gpu.area_object, LOCAL_AREA_BYTES - SHARED_BYTES, SHARED_BYTES, PTE_KIND, 0, 0] };
+            gpu.run(1, &[bind, seal(3)], 3).map(|_| at)
         });
-        match (local_area, bound) {
-            (Ok(base), Ok(at)) => {
-                let mut q = V3Queue { base, va: LOCAL_AREA_VA, run: &run_while, point };
+        match bound {
+            Ok(at) => {
                 // SAFETY: the area's last bytes, which the device below does not get; only
                 // the shader uses them besides this slice, and `run` waits for it.
                 let memory = unsafe { core::slice::from_raw_parts_mut(at as *mut u64, SHARED_BYTES as usize / 8) };
-                let r = sex_satin::device::Device::new(&mut q, LOCAL_AREA_VA, LOCAL_AREA_BYTES - SHARED_BYTES, setup)
-                    .and_then(|mut dev| sex_satin::shared_check::run(&mut dev, memory));
-                sex_pdx::serial_record!("[bobbinsuite] case=satin_same_pointers result={} at={:#x} wrong={:?} ms={}",
-                    if r == Ok(0) { "pass" } else { "fail" }, at, r, sex_pdx::get_ticks().saturating_sub(t0));
-                r == Ok(0)
+                let (wrong, why) = on_device(&mut gpu, "satin_same_pointers", LOCAL_AREA_BYTES - SHARED_BYTES, |dev| sex_satin::shared_check::run(dev, memory));
+                let ok = why == "none" && wrong == 0;
+                sex_pdx::serial_record!("[bobbinsuite] case=satin_same_pointers result={} at={:#x} wrong={} error={} ms={}",
+                    if ok { "pass" } else { "fail" }, at, wrong, why, sex_pdx::get_ticks().saturating_sub(t0));
+                ok
             }
-            (_, bound) => {
+            Err(why) => {
                 skipped += 1;
-                sex_pdx::serial_record!("[bobbinsuite] case=satin_same_pointers result=skip at={:#x} bind={:?}", at.unwrap_or(0), bound);
+                sex_pdx::serial_record!("[bobbinsuite] case=satin_same_pointers result=skip at={:#x} bind={}", at.unwrap_or(0), why);
+                if at.is_ok() { gpu.again(); }
                 false
             }
         }
     };
     if shared_ok { passed += 1; }
-    // Atomics on images of every shape. Last: an instruction the GPU refuses ends the queue.
+    // Triangles: a vertex and a pixel shader, depth, blending, textures, three passes.
+    let drawing_ok = {
+        let t0 = sex_pdx::get_ticks();
+        let (r, why) = on_device(&mut gpu, "satin_triangles", LOCAL_AREA_BYTES, |dev| sex_satin::draw_check::run(dev));
+        let ok = why == "none" && r.total() == 0;
+        sex_pdx::serial_record!("[bobbinsuite] case=satin_triangles result={} scene={} depth={} posters={} linear={} targets={} samples={} resolved={} error={} ms={}",
+            if ok { "pass" } else { "fail" }, r.scene, r.depth, r.posters, r.linear, r.targets, r.samples, r.resolved, why, sex_pdx::get_ticks().saturating_sub(t0));
+        ok
+    };
+    if drawing_ok { passed += 1; }
+    // Atomics on images of every shape.
     let atomics_ok = {
         let t0 = sex_pdx::get_ticks();
-        let r = local_area.and_then(|base| {
-            let mut q = V3Queue { base, va: LOCAL_AREA_VA, run: &run_while, point };
-            sex_satin::device::Device::new(&mut q, LOCAL_AREA_VA, LOCAL_AREA_BYTES - SHARED_BYTES, setup)
-                .and_then(|mut dev| sex_satin::texture_check::run_atomics(&mut dev))
-                .map_err(|e| {
-                    sex_pdx::serial_record!("[bobbinsuite] case=satin_image_atomics error={:?}", e);
-                    "device"
-                })
-        });
-        let (wrong, why) = match r {
-            Ok(wrong) => (wrong, "none"),
-            Err(why) => (Default::default(), why),
-        };
+        let (wrong, why) = on_device(&mut gpu, "satin_image_atomics", LOCAL_AREA_BYTES, |dev| sex_satin::texture_check::run_atomics(dev));
         for m in &wrong.misses {
             sex_pdx::serial_record!("[bobbinsuite] satin_image_atomics miss {} vector={} at={:#x} word={} got={:#x} want={:#x}",
                 m.part, m.vector, m.at, m.word, m.got, m.want);
