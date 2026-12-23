@@ -155,6 +155,16 @@ fn main() {
             // SAFETY: still single-threaded here; the engine reads FP_RT later.
             "--no-rt" => unsafe { std::env::set_var("FP_RT", "0") },
             "--frames" => frames_limit = it.next().and_then(|v| v.parse().ok()),
+            // `--env KEY=VALUE` (repeatable): set an engine switch for this run, e.g.
+            // GRASS_OFF=1, FP_NO_CROWD=1, FP_VISBUF=0, FP_NO_CLUSTER_CULL=1, GC_OFF=1,
+            // to find which pass costs the GPU time on the x17.
+            // SAFETY: still single-threaded here.
+            "--env" => {
+                if let Some((k, v)) = it.next().as_deref().and_then(|kv| kv.split_once('=')) {
+                    unsafe { std::env::set_var(k, v) };
+                    log(&format!("[fpkit.env] {k}={v}"));
+                }
+            }
             _ => args.push(a),
         }
     }

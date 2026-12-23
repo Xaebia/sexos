@@ -3,7 +3,7 @@
 # Builds Fernbank Island (apps/fernbank, its own workspace) against Mesa NVK and puts it in
 # iso_root/programs/fernbank so an x17 image carries it (tools/x17_release.py writes
 # iso_root/programs/* to the x17's /bin). The NVK archive comes from the fork branch
-# NVK_LIB_BRANCH (default: 636fe8519, ray queries + NAK env fix) unless NVK_LIB_DIR is set.
+# NVK_LIB_BRANCH (default: 009b02e1f = ray queries + NAK env fix + device-local blocks in VRAM, #1691) unless NVK_LIB_DIR is set.
 # Links again with SEX_LAYOUT_SEED=1,2,... until scripts/key_bytes.py finds no
 # WRPKRU/XRSTOR bytes, then strips it; the program image limit is 32 MiB.
 set -euo pipefail
@@ -12,14 +12,14 @@ root=$PWD
 if [[ -z "${NVK_LIB_DIR:-}" ]]; then
   NVK_LIB_DIR="$(mktemp -d)"
   git -C "$NVK_LIB_DIR" init -q
-  # 636fe8519 = 0da2cb89c's ray queries + NAK not reading the environment on SexOS
+  # 009b02e1f (#1691) puts wgpu's 64-256 MiB device-local blocks in VRAM; 636fe8519 = 0da2cb89c's ray queries + NAK not reading the environment on SexOS
   # (#1680: the archive's private std never gets an environment table). Until that
   # build is pushed, fall back to 0da2cb89c and say so.
-  branch="${NVK_LIB_BRANCH:-vendor/nvk-lib-636fe8519}"
+  branch="${NVK_LIB_BRANCH:-vendor/nvk-lib-009b02e1f}"
   if ! git -C "$NVK_LIB_DIR" fetch -q --depth 1 https://github.com/xirtus/sexos-surculus "refs/heads/$branch"; then
     [[ -z "${NVK_LIB_BRANCH:-}" ]] || exit 1
-    branch=vendor/nvk-lib-0da2cb89c
-    echo "[fernbank] vendor/nvk-lib-636fe8519 not pushed yet: using $branch (NAK_DEBUG panic before the first frame)"
+    branch=vendor/nvk-lib-636fe8519
+    echo "[fernbank] vendor/nvk-lib-009b02e1f not pushed yet: using $branch"
     git -C "$NVK_LIB_DIR" fetch -q --depth 1 https://github.com/xirtus/sexos-surculus "refs/heads/$branch"
   fi
   echo "[fernbank] NVK archive from $branch"
