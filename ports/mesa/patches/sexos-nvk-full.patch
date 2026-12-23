@@ -77,18 +77,6 @@ index 7fe7b53376861d72c956ce58413f05e06c72ef7c..4f52204420e2809b60b51d49895c8652
    if not cc.has_function('dlopen')
      dep_dl = cc.find_library('dl', required : true)
    endif
-diff --git a/src/compiler/__pycache__/builtin_types.cpython-313.pyc b/src/compiler/__pycache__/builtin_types.cpython-313.pyc
-index 7a23d3b6bc0459a12a021f504cee3ca2fc833446..03e858d5ecc0ab19f40df5f7f5db3cb72ebe3087 100644
-Binary files a/src/compiler/__pycache__/builtin_types.cpython-313.pyc and b/src/compiler/__pycache__/builtin_types.cpython-313.pyc differ
-diff --git a/src/compiler/nir/__pycache__/nir_algebraic.cpython-313.pyc b/src/compiler/nir/__pycache__/nir_algebraic.cpython-313.pyc
-index f212d90750d1403c70b9530fe3d58cfbe5bf84d8..8749f49e86ac3b52a2f76ab1be97a16e96c3cf24 100644
-Binary files a/src/compiler/nir/__pycache__/nir_algebraic.cpython-313.pyc and b/src/compiler/nir/__pycache__/nir_algebraic.cpython-313.pyc differ
-diff --git a/src/compiler/nir/__pycache__/nir_intrinsics.cpython-313.pyc b/src/compiler/nir/__pycache__/nir_intrinsics.cpython-313.pyc
-index 3f49d7252bfa6ea3fa1450569b22287f7a02ba34..38656771dc40a82ce40e6e8abb6957f5362bbc08 100644
-Binary files a/src/compiler/nir/__pycache__/nir_intrinsics.cpython-313.pyc and b/src/compiler/nir/__pycache__/nir_intrinsics.cpython-313.pyc differ
-diff --git a/src/compiler/nir/__pycache__/nir_opcodes.cpython-313.pyc b/src/compiler/nir/__pycache__/nir_opcodes.cpython-313.pyc
-index f54f263e3de029ff9d0398f6207bc0be47b3531c..a58d27b1665c927face905dd7087c15f876cb2e8 100644
-Binary files a/src/compiler/nir/__pycache__/nir_opcodes.cpython-313.pyc and b/src/compiler/nir/__pycache__/nir_opcodes.cpython-313.pyc differ
 diff --git a/src/compiler/nir/nir_divergence_analysis.c b/src/compiler/nir/nir_divergence_analysis.c
 index a1b6af96aa323bc628e29c9dbac9d96995ace471..41407c851c167fecbdd21fbec06fd398585ae3b7 100644
 --- a/src/compiler/nir/nir_divergence_analysis.c
@@ -915,9 +903,6 @@ index 1cfc1ba27b0d5c29c470f8f4b6e4b345f0159c25..f5d63a6e5b90c06762b0d0e856c32832
              Op::Vote(_) => CoupledAlu,
              Op::Match(_) => Decoupled,
              Op::S2R(_) => Decoupled,
-diff --git a/src/nouveau/headers/__pycache__/util.cpython-313.pyc b/src/nouveau/headers/__pycache__/util.cpython-313.pyc
-index 770405cd815f22e0d6c65ce7445f6e387ef70f8a..17c3ee2a9df69070c4c9c6bb31ad68641d492846 100644
-Binary files a/src/nouveau/headers/__pycache__/util.cpython-313.pyc and b/src/nouveau/headers/__pycache__/util.cpython-313.pyc differ
 diff --git a/src/nouveau/meson.build b/src/nouveau/meson.build
 index de6d45806b727781a2b855f82c06c9a1545f1279..de31579f72d21f8cfe3c19e6b66aefbef68dc0d9 100644
 --- a/src/nouveau/meson.build
@@ -6997,15 +6982,6 @@ index 3dacb0aeab084a1f90b67d9115a696fad1baa67a..65cdc2a42cc3e36f019c8c5787e1b4e2
  
  VkResult MUST_CHECK
  nvkmd_dev_alloc_mem(struct nvkmd_dev *dev,
-diff --git a/src/util/__pycache__/drirc_gen.cpython-313.pyc b/src/util/__pycache__/drirc_gen.cpython-313.pyc
-index 8d2f987ae9b770d6307116d1fee9c225be042166..48cab78fce254db3e3886ebb27dd003b4dfe6580 100644
-Binary files a/src/util/__pycache__/drirc_gen.cpython-313.pyc and b/src/util/__pycache__/drirc_gen.cpython-313.pyc differ
-diff --git a/src/util/format/__pycache__/u_format_pack.cpython-313.pyc b/src/util/format/__pycache__/u_format_pack.cpython-313.pyc
-index e472a531838753e64f99e8872b19f587a7ea62d7..d9673694f928c975201cf90fd201d980a9b8283f 100644
-Binary files a/src/util/format/__pycache__/u_format_pack.cpython-313.pyc and b/src/util/format/__pycache__/u_format_pack.cpython-313.pyc differ
-diff --git a/src/util/format/__pycache__/u_format_parse.cpython-313.pyc b/src/util/format/__pycache__/u_format_parse.cpython-313.pyc
-index 66a7f065d0463124a45356268a8123a64b17c475..e42b1d2a91a097bdddd8bd5ed3a5f21b70b2681d 100644
-Binary files a/src/util/format/__pycache__/u_format_parse.cpython-313.pyc and b/src/util/format/__pycache__/u_format_parse.cpython-313.pyc differ
 diff --git a/src/util/log.c b/src/util/log.c
 index b594a8f8c30b7c70e3f53ed644a71179e6ae9025..1acef3583e907570bdf28bc322886aa1d9ea79af 100644
 --- a/src/util/log.c
@@ -7211,15 +7187,6 @@ index 4518281076ff86ced2d79891a118ca78f79f805d..e421afcae6f6e7d94c564a3791ca9878
     /* VK_EXT_drm_format_modifier
      *
      * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's
-diff --git a/src/vulkan/util/__pycache__/vk_entrypoints.cpython-313.pyc b/src/vulkan/util/__pycache__/vk_entrypoints.cpython-313.pyc
-index b44020eee99650e48a0f4ae257f9a0392ce62a5d..f1fce7983964a0df6e282d705123a040318d0ec0 100644
-Binary files a/src/vulkan/util/__pycache__/vk_entrypoints.cpython-313.pyc and b/src/vulkan/util/__pycache__/vk_entrypoints.cpython-313.pyc differ
-diff --git a/src/vulkan/util/__pycache__/vk_extensions.cpython-313.pyc b/src/vulkan/util/__pycache__/vk_extensions.cpython-313.pyc
-index 9187c323ae051603c71c875994203b29cb79fa30..d9f3fce4d5d534b2a72a622886def845237ff25e 100644
-Binary files a/src/vulkan/util/__pycache__/vk_extensions.cpython-313.pyc and b/src/vulkan/util/__pycache__/vk_extensions.cpython-313.pyc differ
-diff --git a/src/vulkan/util/__pycache__/vk_physical_device_features_gen.cpython-313.pyc b/src/vulkan/util/__pycache__/vk_physical_device_features_gen.cpython-313.pyc
-index b74d149317f0b99867a38219130e79ad3ccbe66d..9e346f3ee45ed7b711135d13a19d8d23fbd9f854 100644
-Binary files a/src/vulkan/util/__pycache__/vk_physical_device_features_gen.cpython-313.pyc and b/src/vulkan/util/__pycache__/vk_physical_device_features_gen.cpython-313.pyc differ
 diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
 index 2e56b685f45f0f623c0429d74c86edd08e88d431..e435f8e3bb49e5e99386b2d5e04961591abe0530 100644
 --- a/src/vulkan/wsi/wsi_common.c
