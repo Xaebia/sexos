@@ -487,8 +487,10 @@ impl WinProcess {
                             let args = [g.rcx, g.rdx, g.r8, g.r9];
                             let r = host.callback(n, args, &mut self.cell);
                             match if self.threads.is_empty() { None } else { host.callback_again() } {
-                                // RIP stays on the thunk: the thread calls again when its turn comes.
-                                Some(ms) => { if let Err(s) = self.pause(ms, cpu, host, &mut e.regs) { return s; } }
+                                // Back to the thunk's first instruction (`mov eax, code`, five bytes
+                                // before the `out`): the thread calls again when its turn comes, and
+                                // the end of its pause has put a status in RAX by then.
+                                Some(ms) => { e.regs.rip -= 5; if let Err(s) = self.pause(ms, cpu, host, &mut e.regs) { return s; } }
                                 None => { e.regs.rax = r; e.regs.rip = next; }
                             }
                             load = true;

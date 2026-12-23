@@ -22,7 +22,7 @@ use support::skip;
 
 /// `input`: (after how many asks, message, wParam, lParam), what the person at the host's
 /// window does; `asks` counts the cell's USER32 asking for input.
-struct Program { text: Vec<u8>, bridge: Bridge, vulkan: support::Host, t0: std::time::Instant, input: std::collections::VecDeque<(u32, u32, u64, u64)>, asks: u32, stubs: Vec<String>, live: bool, deadline: Option<std::time::Instant>, presents: u32, last: usize, counts: std::collections::BTreeMap<usize, u32>, recent: std::collections::VecDeque<usize>, sound: Option<(u64, u64)>, sound_rate: u64 }
+struct Program { text: Vec<u8>, bridge: Bridge, vulkan: support::Host, t0: std::time::Instant, input: std::collections::VecDeque<(u32, u32, u64, u64)>, asks: u32, stubs: Vec<String>, live: bool, deadline: Option<std::time::Instant>, presents: u32, last: usize, counts: std::collections::BTreeMap<usize, u32>, recent: std::collections::VecDeque<usize>, sound: Option<(u64, u64)>, sound_rate: u64, again: bool, asked_again: bool, agains: u32 }
 
 impl sex_crossdress::process::Host for Program {
     fn output(&mut self, _: u32, b: &[u8]) {
@@ -34,7 +34,7 @@ impl sex_crossdress::process::Host for Program {
     // DXVK's threads sleep and wait with timeouts: the real clock.
     fn now_ms(&mut self) -> u64 { self.t0.elapsed().as_millis() as u64 }
     fn sleep(&mut self, ms: u32) { std::thread::sleep(std::time::Duration::from_millis(ms as u64)); }
-    fn callback_again(&mut self) -> Option<u32> { self.bridge.retry_ms.take() }
+    fn callback_again(&mut self) -> Option<u32> { self.bridge.retry_ms.take().or_else(|| core::mem::take(&mut self.again).then_some(1)) }
     fn callback(&mut self, n: u32, args: [u64; 4], cell: &mut Cell) -> u64 {
         if n == WINDOW_CALLBACK {
             if args[0] == 4 {
@@ -45,7 +45,13 @@ impl sex_crossdress::process::Host for Program {
                 if self.live { println!("[vk.stub] {} at {} ms", self.stubs.last().unwrap(), self.t0.elapsed().as_millis()); }
                 return 0;
             }
-            if args[0] == 3 { return 1280 << 32 | 720 << 16 | 60; }
+            if args[0] == 3 {
+                // Every other ask for the display size is made twice: lavapipe never makes a
+                // Vulkan wait come back early, so this is what tests a host call made again.
+                self.asked_again = !self.asked_again;
+                if self.asked_again { self.again = true; self.agains += 1; }
+                return 1280 << 32 | 720 << 16 | 60;
+            }
             // Sound: the test takes frames at the pace a sound card would, and counts them.
             if args[0] == 5 {
                 let mut b = [0u8; 4];
@@ -167,7 +173,7 @@ fn run(exe_name: &str, tag: &str, input: &[(u32, u32, u64, u64)], game: Option<G
     let mut bridge = Bridge::new();
     // Wine processes have threads: Vulkan waits must let them run.
     bridge.poll_waits = true;
-    let mut program = Program { text: Vec::new(), bridge, vulkan, t0: std::time::Instant::now(), input: input.iter().copied().collect(), asks: 0, stubs: Vec::new(), live: game.is_some(), deadline: None, presents: 0, last: 0, counts: Default::default(), recent: Default::default(), sound: None, sound_rate: 0 };
+    let mut program = Program { text: Vec::new(), bridge, vulkan, t0: std::time::Instant::now(), input: input.iter().copied().collect(), asks: 0, stubs: Vec::new(), live: game.is_some(), deadline: None, presents: 0, last: 0, counts: Default::default(), recent: Default::default(), sound: None, sound_rate: 0, again: false, asked_again: false, agains: 0 };
     if game.is_some() {
         let seconds = std::env::var("CROSSDRESS_GAME_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
         program.deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(seconds));
@@ -179,6 +185,7 @@ fn run(exe_name: &str, tag: &str, input: &[(u32, u32, u64, u64)], game: Option<G
     let c = program.bridge.counters;
     println!("[vk.{tag}] stop={stop:?} calls={} batched={} refused={} threads={} switches={} syscalls={} exits={}", c.calls, c.batched, c.refused, p.threads.len(), p.counters.switches, p.counters.syscalls, p.counters.exits);
     for name in &program.stubs { println!("[vk.{tag}.stub] {name}"); }
+    println!("[vk.{tag}] host calls made again: {}", program.agains);
     if game.is_some() {
         // Where each thread is: its instruction and the return addresses on its stack
         // that lie in a loaded image (image file name + offset).
