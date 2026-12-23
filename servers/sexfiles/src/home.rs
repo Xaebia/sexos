@@ -160,6 +160,7 @@ fn control_here(main: &mut Fs<'static, FsDisk>, kind: u8, mib: u64, secret: &[u8
         h::UNLOCK => unlock(main, secret),
         h::LOCK => lock(main),
         h::CHANGE => change(main, mib as usize, secret),
+        h::RECOVER => recover(main, mib as usize, secret),
         _ => Err(w::INVALID),
     }
 }
@@ -177,7 +178,7 @@ fn setup(main: &mut Fs<'static, FsDisk>, mib: u64, password: &[u8]) -> Result<u3
     let v = vault()?;
     let start = sex_pdx::get_ticks();
     let mut rng = HardwareEntropy;
-    let (header, master) = sex_crypt::header_with_entropy(password, Cost::PASSKEY_DEFAULT, &mut rng).map_err(crypt_status)?;
+    let (header, master, recovery_key) = sex_crypt::header_with_recovery_entropy(password, Cost::PASSKEY_DEFAULT, &mut rng).map_err(crypt_status)?;
     let knot = v.tie_volume_key(FILES_PD, FILES_OWNER, "sexfs:/home", master).map_err(|_| w::NO_SPACE)?;
     let blocks = mib * 1024 * 1024 / BLOCK as u64;
     let now = sex_pdx::civil_time_ms().map(|ms| ms / 1000).unwrap_or(0);
@@ -186,6 +187,7 @@ fn setup(main: &mut Fs<'static, FsDisk>, mib: u64, password: &[u8]) -> Result<u3
         let id = main.create(h::IMAGE, now)?;
         main.write(id, 0, &header[..], now)?;
         main.truncate(id, HomeDev::at(blocks), now)?;
+        escrow_recovery_key(main, &recovery_key, now)?;
         main.commit()?;
         Ok(id)
     })();
@@ -262,6 +264,84 @@ fn change(main: &mut Fs<'static, FsDisk>, old_len: usize, both: &[u8]) -> Result
     let written = main.write(st.id, 0, &next, now).and_then(|_| main.commit());
     if let Err(e) = written { let _ = main.rollback(); return Err(crate::fs_service::status(e)); }
     sex_pdx::serial_record!("[files.home.changed] ms={}", sex_pdx::get_ticks().saturating_sub(start));
+    Ok(0)
+}
+/// Seals the 32-byte `/home` recovery key into `/system/home.recovery.escrow` under the
+/// owner's verified Trousseau backup key when present.
+fn escrow_recovery_key(main: &mut Fs<'static, FsDisk>, recovery_key: &[u8; 32], now: u64) -> Result<(), Error> {
+    let Ok(st) = main.open(sex_config::trousseau::KEY_PATH.as_bytes()) else { return Ok(()) };
+    if st.size != 32 { return Ok(()); }
+    let mut tkey = [0u8; 32];
+    let n = main.read(st.id, 0, &mut tkey)?;
+    if n != 32 {
+        for b in tkey.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) }; }
+        return Ok(());
+    }
+    let mut nonce = [0u8; 16];
+    if random(&mut nonce).is_none() {
+        for b in tkey.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) }; }
+        return Err(Error::Io);
+    }
+    let blob = VolumeVault::seal_recovery_escrow(FILES_PD, FILES_OWNER, &tkey, recovery_key, nonce);
+    for b in tkey.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) }; }
+    let Ok(blob) = blob else { return Err(Error::Corrupt) };
+    if main.open(b"/system").is_err() { let _ = main.mkdir(b"/system", now); }
+    let id = if let Ok(existing) = main.open(h::ESCROW_PATH) {
+        main.truncate(existing.id, 0, now)?;
+        existing.id
+    } else {
+        main.create(h::ESCROW_PATH, now)?
+    };
+    main.write(id, 0, &blob, now)?;
+    sex_pdx::serial_record!("[files.home.escrow.sealed] bytes={}", blob.len());
+    Ok(())
+}
+/// Resets a lost `/home` passphrase using either a raw 32-byte recovery key (`key_len == 32`)
+/// or the Keyholder/Trousseau escrow after proving the 24-word recovery phrase (`key_len == 0`).
+#[inline(never)]
+fn recover(main: &mut Fs<'static, FsDisk>, key_len: usize, both: &[u8]) -> Result<u32, u8> {
+    if key_len > both.len() || (key_len != 0 && key_len != sex_crypt::RECOVERY_KEY_BYTES) {
+        return Err(w::INVALID);
+    }
+    let (raw_key, new_pw) = both.split_at(key_len);
+    if new_pw.len() < h::PASSWORD_MIN { return Err(w::NAME); }
+    let st = main.open(h::IMAGE).map_err(|_| w::NOT_FOUND)?;
+    let mut header = vec![0u8; HEADER];
+    if main.read(st.id, 0, &mut header).map_err(crate::fs_service::status)? != HEADER { return Err(w::CORRUPT); }
+    let mut rec_key = zeroize::Zeroizing::new([0u8; sex_crypt::RECOVERY_KEY_BYTES]);
+    if key_len == sex_crypt::RECOVERY_KEY_BYTES {
+        rec_key.copy_from_slice(raw_key);
+    } else {
+        let mut tkey = crate::trousseau_store::take_verified_phrase_key().ok_or(w::DENIED)?;
+        let est = main.open(h::ESCROW_PATH).map_err(|_| {
+            for b in tkey.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) }; }
+            w::NOT_FOUND
+        })?;
+        let mut blob = vec![0u8; (est.size as usize).min(256)];
+        let n = main.read(est.id, 0, &mut blob).map_err(|e| {
+            for b in tkey.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) }; }
+            crate::fs_service::status(e)
+        })?;
+        let unsealed = VolumeVault::unseal_recovery_escrow(FILES_PD, FILES_OWNER, &tkey, &blob[..n]);
+        for b in tkey.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) }; }
+        match unsealed {
+            Ok(k) => rec_key.copy_from_slice(&*k),
+            Err(_) => return Err(w::DENIED),
+        }
+    }
+    let start = sex_pdx::get_ticks();
+    let mut rng = HardwareEntropy;
+    let next = match sex_crypt::rewrap_with_recovery_entropy(&header, &*rec_key, new_pw, &mut rng) {
+        Ok(h) => h,
+        Err(e) => {
+            sex_pdx::serial_record!("[files.home.recover.refused] why={:?}", e);
+            return Err(crypt_status(e));
+        }
+    };
+    let now = sex_pdx::civil_time_ms().map(|ms| ms / 1000).unwrap_or(0);
+    let written = main.write(st.id, 0, &next, now).and_then(|_| main.commit());
+    if let Err(e) = written { let _ = main.rollback(); return Err(crate::fs_service::status(e)); }
+    sex_pdx::serial_record!("[files.home.recovered] ms={}", sex_pdx::get_ticks().saturating_sub(start));
     Ok(0)
 }
 #[inline(never)]

@@ -1,3 +1,0 @@
-# Grant read-only BOOT_FACTS_SLOT to sexdrive for pre-Files early-boot attempt counter.
-change = 4
-reason = "Raised by 4. Share the existing read-only Limine KERNEL_FILE_REQUEST boot_facts page (BOOT_FACTS_SLOT) with sexdrive in boot_memory::init_boot_facts so the ring-3 block driver can safely verify which GPT slot booted before sexfiles starts and decrement the pre-Files early-boot attempt counter without touching live-USB boots. Capability genesis from Limine boot requests is kernel-only."

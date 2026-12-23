@@ -64,6 +64,8 @@ pub enum CorsetError {
     CryptWrongPassword,
     CryptCorrupt(&'static str),
     CryptNoMemory,
+    CryptNoEntropy,
+    CryptPermissionDenied,
 }
 
 impl fmt::Display for CorsetError {
@@ -104,6 +106,8 @@ impl fmt::Display for CorsetError {
             Self::CryptWrongPassword => write!(f, "Incorrect passphrase for encrypted volume"),
             Self::CryptCorrupt(msg) => write!(f, "Encrypted volume header corrupt: {}", msg),
             Self::CryptNoMemory => write!(f, "Not enough memory for key derivation"),
+            Self::CryptNoEntropy => write!(f, "Hardware entropy unavailable for key operation"),
+            Self::CryptPermissionDenied => write!(f, "Permission denied for encrypted volume"),
         }
     }
 }
@@ -115,6 +119,8 @@ impl From<sex_crypt::Error> for CorsetError {
             sex_crypt::Error::WrongPassword => Self::CryptWrongPassword,
             sex_crypt::Error::Corrupt => Self::CryptCorrupt("corrupt header or invalid parameters"),
             sex_crypt::Error::NoMemory => Self::CryptNoMemory,
+            sex_crypt::Error::NoEntropy => Self::CryptNoEntropy,
+            sex_crypt::Error::PermissionDenied => Self::CryptPermissionDenied,
         }
     }
 }

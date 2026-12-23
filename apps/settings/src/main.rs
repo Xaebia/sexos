@@ -2436,7 +2436,19 @@ pub extern "C" fn _start() -> ! {
                                 m.start_password();
                             }
                             UiAction::HomeEncryptStart => {
-                                m.start_home_encrypt();
+                                let b = gui.account.backup;
+                                if let Err(msg) = security::can_opt_in_home_encryption(
+                                    gui.account.home_state,
+                                    b.is_some_and(|s| s.key),
+                                    b.is_some_and(|s| s.confirmed),
+                                    b.map_or(0, |s| s.sealed),
+                                ) {
+                                    gui.account.home_note = msg;
+                                    gui.account.home_note_bad = true;
+                                    m.say("Verified backup required before encrypting /home.");
+                                } else {
+                                    m.start_home_encrypt();
+                                }
                             }
                             UiAction::HomeChangePasswordStart => {
                                 m.start_home_change();
@@ -2910,7 +2922,7 @@ pub extern "C" fn _start() -> ! {
                         refresh_home_state(&mut window, gui);
                         match res {
                             Ok(()) => {
-                                gui.account.home_note = b"Encrypted /home created (AES-XTS /.home.sexcrypt).";
+                                gui.account.home_note = b"Encrypted /home created (Keyholder/Trousseau recovery escrow active).";
                                 gui.account.home_note_bad = false;
                                 m.say("Encrypted /home created and unlocked.");
                             }

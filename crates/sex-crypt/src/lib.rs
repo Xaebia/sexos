@@ -18,10 +18,14 @@ use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 pub const MAGIC: &[u8; 8] = b"SEXCRYPT";
+pub const RECOVERY_MAGIC: &[u8; 8] = b"SEXRCOV1";
 pub const VERSION: u32 = 1;
 /// Bytes of header at the start of an encrypted volume; data follows.
 pub const HEADER: usize = 4096;
 pub const KEY: usize = 64;
+pub const RECOVERY_KEY_BYTES: usize = 32;
+const RECOVERY_OFF: usize = 160;
+const RECOVERY_END: usize = 264;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -242,6 +246,32 @@ fn check(master: &[u8; KEY]) -> [u8; 32] {
 }
 /// The unit number the wrapped key is encrypted under: never a data block's.
 const WRAP_UNIT: u64 = u64::MAX;
+/// Distinct XTS unit for the optional recovery escrow slot in bytes `160..264`.
+const RECOVERY_WRAP_UNIT: u64 = u64::MAX - 1;
+
+/// Returns `true` when `h` carries a `SEXRCOV1` recovery escrow slot.
+pub fn has_recovery_slot(h: &[u8]) -> bool {
+    h.len() >= HEADER && &h[..8] == MAGIC && &h[RECOVERY_OFF..RECOVERY_OFF + 8] == RECOVERY_MAGIC
+}
+
+fn attach_recovery_slot(
+    h: &mut [u8; HEADER],
+    master: &[u8; KEY],
+    recovery_key: &[u8],
+    recovery_salt: &[u8; 32],
+    cost: Cost,
+) -> Result<(), Error> {
+    if recovery_key.is_empty() {
+        return Err(Error::PermissionDenied);
+    }
+    let mut wrapped = Zeroizing::new(*master);
+    let k = kek(recovery_key, recovery_salt, cost)?;
+    Xts::new(&k).encrypt(RECOVERY_WRAP_UNIT, &mut *wrapped);
+    h[RECOVERY_OFF..RECOVERY_OFF + 8].copy_from_slice(RECOVERY_MAGIC);
+    h[RECOVERY_OFF + 8..RECOVERY_OFF + 40].copy_from_slice(recovery_salt);
+    h[RECOVERY_OFF + 40..RECOVERY_END].copy_from_slice(&*wrapped);
+    Ok(())
+}
 
 /// A new header for `master`, wrapped by `password`. `salt` and `master` must be random.
 pub fn header(password: &[u8], salt: &[u8; 32], master: &[u8; KEY], cost: Cost) -> Result<[u8; HEADER], Error> {
@@ -282,6 +312,28 @@ pub fn header_with_entropy(
     let hdr = header(passkey, &salt, &master, cost)?;
     Ok((hdr, master))
 }
+/// Generates a fresh header with BOTH the primary passkey slot AND a 256-bit
+/// hardware-entropy recovery escrow slot (`SEXRCOV1`), returning `(header, master, recovery_key)`.
+pub fn header_with_recovery_entropy(
+    passkey: &[u8],
+    cost: Cost,
+    rng: &mut dyn EntropySource,
+) -> Result<([u8; HEADER], Zeroizing<[u8; KEY]>, Zeroizing<[u8; RECOVERY_KEY_BYTES]>), Error> {
+    if passkey.is_empty() {
+        return Err(Error::PermissionDenied);
+    }
+    let mut salt = Zeroizing::new([0u8; 32]);
+    let mut master = Zeroizing::new([0u8; KEY]);
+    let mut recovery_key = Zeroizing::new([0u8; RECOVERY_KEY_BYTES]);
+    let mut recovery_salt = Zeroizing::new([0u8; 32]);
+    rng.fill_entropy(&mut *salt)?;
+    rng.fill_entropy(&mut *master)?;
+    rng.fill_entropy(&mut *recovery_key)?;
+    rng.fill_entropy(&mut *recovery_salt)?;
+    let mut hdr = header(passkey, &salt, &master, cost)?;
+    attach_recovery_slot(&mut hdr, &master, &*recovery_key, &recovery_salt, cost)?;
+    Ok((hdr, master, recovery_key))
+}
 /// The cost a header asks for, or why it can't be read.
 pub fn cost(h: &[u8]) -> Result<Cost, Error> {
     if h.len() < HEADER || &h[..8] != MAGIC { return Err(Error::NotEncrypted); }
@@ -307,10 +359,51 @@ pub fn unlock_zeroizing(h: &[u8], password: &[u8]) -> Result<Zeroizing<[u8; KEY]
 pub fn unlock(h: &[u8], password: &[u8]) -> Result<[u8; KEY], Error> {
     unlock_zeroizing(h, password).map(|z| *z)
 }
-/// The same volume key under a new password (and a new salt).
+/// Unlocks the volume's master key using its `SEXRCOV1` recovery escrow key.
+pub fn unlock_with_recovery_zeroizing(h: &[u8], recovery_key: &[u8]) -> Result<Zeroizing<[u8; KEY]>, Error> {
+    let cost = cost(h)?;
+    if recovery_key.is_empty() {
+        return Err(Error::PermissionDenied);
+    }
+    if !has_recovery_slot(h) {
+        return Err(Error::Corrupt);
+    }
+    let recovery_salt: [u8; 32] = h[RECOVERY_OFF + 8..RECOVERY_OFF + 40].try_into().unwrap();
+    let mut master = Zeroizing::new([0u8; KEY]);
+    master.copy_from_slice(&h[RECOVERY_OFF + 40..RECOVERY_END]);
+    let k = kek(recovery_key, &recovery_salt, cost)?;
+    Xts::new(&k).decrypt(RECOVERY_WRAP_UNIT, &mut *master);
+    if check(&master)[..] != h[128..160] {
+        return Err(Error::WrongPassword);
+    }
+    Ok(master)
+}
+/// The same volume key under a new password (and a new salt), preserving any recovery slot.
 pub fn rewrap(h: &[u8], old: &[u8], new: &[u8], salt: &[u8; 32]) -> Result<[u8; HEADER], Error> {
     let master = unlock_zeroizing(h, old)?;
-    header(new, salt, &master, cost(h)?)
+    let mut next = header(new, salt, &master, cost(h)?)?;
+    if has_recovery_slot(h) {
+        next[RECOVERY_OFF..RECOVERY_END].copy_from_slice(&h[RECOVERY_OFF..RECOVERY_END]);
+    }
+    Ok(next)
+}
+/// Rewraps an existing volume header under a new passkey using the recovery key and fail-closed entropy.
+pub fn rewrap_with_recovery_entropy(
+    h: &[u8],
+    recovery_key: &[u8],
+    new_passkey: &[u8],
+    rng: &mut dyn EntropySource,
+) -> Result<[u8; HEADER], Error> {
+    if new_passkey.is_empty() {
+        return Err(Error::PermissionDenied);
+    }
+    let cost = cost(h)?;
+    let master = unlock_with_recovery_zeroizing(h, recovery_key)?;
+    let mut salt = Zeroizing::new([0u8; 32]);
+    rng.fill_entropy(&mut *salt)?;
+    let mut next = header(new_passkey, &salt, &master, cost)?;
+    next[RECOVERY_OFF..RECOVERY_END].copy_from_slice(&h[RECOVERY_OFF..RECOVERY_END]);
+    Ok(next)
 }
 /// Rewraps an existing volume header under a new passkey using fail-closed entropy for the new salt.
 pub fn rewrap_with_entropy(

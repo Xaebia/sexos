@@ -15,6 +15,8 @@ use shibari::{Keeper, Knot, Owner, Refused};
 use zeroize::Zeroizing;
 
 pub const VOLUME_KEY_BYTES: usize = 64;
+pub const RECOVERY_KEY_BYTES: usize = 32;
+pub const RECOVERY_ESCROW_LABEL: &[u8] = b"sexos.home.recovery.escrow/v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VaultError {
@@ -177,6 +179,70 @@ impl VolumeVault {
         wipe(&mut *plain);
         self.tie_volume_key(caller_pd, owner, label, master)
     }
+
+    /// Seals a 32-byte volume recovery key into an authenticated Leeloo Keychain
+    /// Keyholder escrow blob bound to `escrow_secret` (e.g., Trousseau backup key).
+    pub fn seal_recovery_escrow(
+        caller_pd: u32,
+        owner: Owner,
+        escrow_secret: &[u8; 32],
+        recovery_key: &[u8; RECOVERY_KEY_BYTES],
+        nonce_prefix: [u8; 16],
+    ) -> Result<Vec<u8>, VaultError> {
+        authorize_caller(caller_pd, owner)?;
+        let mut seal_key = Zeroizing::new(program_key(escrow_secret, RECOVERY_ESCROW_LABEL));
+        let mut sealer = Sealer::new(&seal_key, nonce_prefix);
+        let mut out = Vec::with_capacity(SEAL_HEADER + RECOVERY_KEY_BYTES + TAG);
+        out.extend_from_slice(sealer.header());
+        let body = sealer.seal(recovery_key, true).map_err(|_| {
+            wipe(&mut *seal_key);
+            VaultError::Damaged
+        })?;
+        out.extend_from_slice(&body);
+        wipe(&mut *seal_key);
+        Ok(out)
+    }
+
+    /// Unseals a Keyholder-escrowed 32-byte volume recovery key inside `Zeroizing`.
+    pub fn unseal_recovery_escrow(
+        caller_pd: u32,
+        owner: Owner,
+        escrow_secret: &[u8; 32],
+        sealed_blob: &[u8],
+    ) -> Result<Zeroizing<[u8; RECOVERY_KEY_BYTES]>, VaultError> {
+        authorize_caller(caller_pd, owner)?;
+        if sealed_blob.len() < SEAL_HEADER + TAG || sealed_blob.len() > SEAL_HEADER + CHUNK + TAG {
+            return Err(VaultError::Damaged);
+        }
+        let mut seal_key = Zeroizing::new(program_key(escrow_secret, RECOVERY_ESCROW_LABEL));
+        let mut opener = Opener::new(&seal_key, &sealed_blob[..SEAL_HEADER]).map_err(|e| {
+            wipe(&mut *seal_key);
+            match e {
+                SealError::WrongKey => VaultError::WrongKey,
+                _ => VaultError::Damaged,
+            }
+        })?;
+        let mut plain = Zeroizing::new(
+            opener
+                .open(&sealed_blob[SEAL_HEADER..], true)
+                .map_err(|e| {
+                    wipe(&mut *seal_key);
+                    match e {
+                        SealError::WrongKey => VaultError::WrongKey,
+                        _ => VaultError::Damaged,
+                    }
+                })?,
+        );
+        wipe(&mut *seal_key);
+        if plain.len() != RECOVERY_KEY_BYTES {
+            wipe(&mut *plain);
+            return Err(VaultError::Damaged);
+        }
+        let mut rec = Zeroizing::new([0u8; RECOVERY_KEY_BYTES]);
+        rec.copy_from_slice(&plain);
+        wipe(&mut *plain);
+        Ok(rec)
+    }
 }
 
 #[cfg(test)]
@@ -239,6 +305,26 @@ mod tests {
         assert_eq!(
             vault.with_volume_key(11, files_owner, restored_knot, |k| *k),
             Ok([0x7Au8; VOLUME_KEY_BYTES])
+        );
+
+        // Recovery escrow seal & unseal roundtrip + rogue caller / wrong key rejection.
+        let rec_key = [0x5Au8; RECOVERY_KEY_BYTES];
+        let escrow_secret = [0x22u8; 32];
+        assert_eq!(
+            VolumeVault::seal_recovery_escrow(42, files_owner, &escrow_secret, &rec_key, [0x11u8; 16]),
+            Err(VaultError::PermissionDenied)
+        );
+        let escrow_blob =
+            VolumeVault::seal_recovery_escrow(11, files_owner, &escrow_secret, &rec_key, [0x11u8; 16])
+                .unwrap();
+        assert_eq!(
+            VolumeVault::unseal_recovery_escrow(11, files_owner, &[0x99u8; 32], &escrow_blob),
+            Err(VaultError::WrongKey)
+        );
+        assert_eq!(
+            *VolumeVault::unseal_recovery_escrow(11, files_owner, &escrow_secret, &escrow_blob)
+                .unwrap(),
+            rec_key
         );
     }
 }

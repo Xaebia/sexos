@@ -120,11 +120,11 @@ pub fn init_boot_image(files: u32) {
     grant(pd, w::BOOT_IMAGE_SLOT, RegionGrant::view(w::BOOT_IMAGE_REGION_ID, virtual_base, length, QUERY_VIEW | READ));
     crate::serial_println!("[boot.image.region] files={} bytes={}", files, data.len());
 }
-/// Where Limine loaded the kernel from, read-only in Files and Drive (see `sex_pdx::fs::BOOT_FACTS_SLOT`).
-pub fn init_boot_facts(files: u32, drive: u32) {
+/// Where Limine loaded the kernel from, read-only in Files (see `sex_pdx::fs::BOOT_FACTS_SLOT`).
+pub fn init_boot_facts(files: u32) {
     use sex_pdx::fs as w;
     require_boot();
-    if files == 0 && drive == 0 { return; }
+    if files == 0 { return; }
     let physical = backing(4096);
     let hhdm = crate::HHDM_REQUEST.response().expect("BOOT_FACTS_NO_HHDM").offset;
     if let Some(file) = crate::KERNEL_FILE_REQUEST.response().map(|r| r.executable_file()) {
@@ -148,13 +148,9 @@ pub fn init_boot_facts(files: u32, drive: u32) {
     let mut dhex = [0u8; 64];
     sex_pdx::crash_log::hex_into(&measured.digest, &mut dhex);
     crate::serial_println!("[boot.measure] status={} modules={} digest={}", measured.status.label(), measured.module_count, core::str::from_utf8(&dhex).unwrap_or("?"));
-    for target in [files, drive] {
-        if target != 0 {
-            let pd = DOMAIN_REGISTRY.get(target).expect("BOOT_FACTS_TARGET");
-            let virtual_base = alias(pd, physical, 4096, false, false);
-            grant(pd, w::BOOT_FACTS_SLOT, RegionGrant::view(w::BOOT_FACTS_REGION_ID, virtual_base, 4096, QUERY_VIEW | READ));
-        }
-    }
+    let pd = DOMAIN_REGISTRY.get(files).expect("BOOT_FACTS_FILES");
+    let virtual_base = alias(pd, physical, 4096, false, false);
+    grant(pd, w::BOOT_FACTS_SLOT, RegionGrant::view(w::BOOT_FACTS_REGION_ID, virtual_base, 4096, QUERY_VIEW | READ));
 }
 fn measure_boot_chain(facts_page: *const u8) -> sex_pdx::crash_log::MeasuredBoot {
     use sex_pdx::crash_log::{MeasureStatus, MeasuredBoot};

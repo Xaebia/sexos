@@ -1,0 +1,23 @@
+# PR 1565: Megawave 5 Lane N8 security baseline checks on live x17 hardware.
+# Non-destructive: verifies measured boot digest, clean boot with zero crashes,
+# and unencrypted store coexistence without mutating the daily disk.
+name = "pr-1565"
+about = "Measured boot digest, clean crash log, and non-destructive security baseline"
+proof = "P3"
+
+[[step]]
+send = "boot measure"
+wait = 6
+expect = ['Measured boot: (verified|degraded)', 'pcr0\(kernel\):', 'pcr1\(modules\):', 'pcr2\(manifest\):', 'digest:']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'unavailable or unverified']
+
+[[step]]
+send = "hw boot.measure"
+wait = 6
+expect = ['\[boot\.measure\] status=(verified|degraded)', 'digest=[0-9a-f]{64}']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

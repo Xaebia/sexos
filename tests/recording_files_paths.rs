@@ -62,8 +62,8 @@ fn confine_allows_policy_paths_only_for_system_tatami(){
 }
 #[test]
 fn may_mutate_security_path_enforces_collar_choke_perms_and_saving(){
- // /system/collar/* is never directly writable/modifiable by user programs (only PDX ops / Files internal `@/`).
- for collar in [b"/system/collar/grants".as_slice(),b"/system/collar/rules",b"/system/collar/diary"]{
+ // /system/collar/* and /system/home.recovery.escrow are never directly writable/modifiable by user programs (only PDX ops / Files internal `@/`).
+ for collar in [b"/system/collar/grants".as_slice(),b"/system/collar/rules",b"/system/collar/diary",b"/system/home.recovery.escrow",b"/system/.home.recovery.escrow.saving"]{
   assert!(!may_mutate_security_path(true,false,collar));
   assert!(!may_mutate_security_path(true,true,collar));
   assert!(may_mutate_security_path(false,false,collar));

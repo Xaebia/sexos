@@ -2144,6 +2144,10 @@ pub mod files {
         exchange(Some(window), sex_pdx::home_lock::CHANGE, b"", old.len() as u64, len as u64,
                  |d| { d[..old.len()].copy_from_slice(old); d[old.len()..len].copy_from_slice(new) }, |_, _| ()).map(|_| ())
     }
+    /// Resets a lost `/home` passphrase via Keyholder/Trousseau escrow after verifying the 24-word recovery phrase.
+    pub fn home_recover(window: &mut Window, new_password: &[u8]) -> Result<(), Error> {
+        home_secret(window, sex_pdx::home_lock::RECOVER, 0, new_password)
+    }
     /// Writes `/home` out and forgets its key.
     pub fn home_lock(window: &mut Window) -> Result<(), Error> { request(window, sex_pdx::home_lock::LOCK, b"", 0, 0).map(|_| ()) }
     pub fn create(window: &mut Window, path: &[u8]) -> Result<(), Error> { request(window, w::CREATE, path, 0, 0).map(|_| ()) }

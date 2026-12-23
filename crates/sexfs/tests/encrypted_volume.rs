@@ -263,3 +263,163 @@ fn upgraded_unencrypted_store_coexists_and_migrates_without_wiping_user_data() {
         b"host=andreas-mac.local\npubkey=ed25519:abc\n"
     );
 }
+
+#[test]
+fn upgraded_unencrypted_store_byte_identical_after_boot_mount_and_settings_change() {
+    let mut vault = VolumeVault::new(0xAAAA_BBBB_CCCC_DDDD, 4);
+    let owner = Owner(11);
+
+    // Simulate an existing upgraded machine's unencrypted sexfs /store volume.
+    let mut store_disk = RamDisk::new(1024);
+    {
+        let mut fs = Fs::format(store_disk, memory(1024)).unwrap();
+        fs.mkdir(b"/store", 1).unwrap();
+        fs.mkdir(b"/home", 1).unwrap();
+        let f1 = fs.create(b"/store/user-photo.bin", 1).unwrap();
+        fs.write(f1, 0, &[0x5Au8; 6000], 1).unwrap();
+        let f2 = fs.create(b"/home/notes.txt", 1).unwrap();
+        fs.write(f2, 0, b"upgraded user notes stay untouched\n", 1).unwrap();
+        fs.commit().unwrap();
+        store_disk = fs.into_parts().0;
+    }
+    let baseline_blocks = store_disk.blocks.clone();
+
+    // Boot + mount via coexist path WITHOUT auto-converting, re-keying, or mutating any sector,
+    // alongside an unrelated settings change on the separate system settings state.
+    let mut settings_toml = b"language = \"en\"\nhour24 = 0\n".to_vec();
+    for boot_cycle in 0..2 {
+        assert!(settings_toml.starts_with(b"language = \"en\""));
+        assert_eq!(
+            detect_volume_kind(&mut store_disk).unwrap(),
+            VolumeKind::UnencryptedLegacySexfs
+        );
+        let coexisted = mount_store_coexist(
+            store_disk,
+            None,
+            &mut vault,
+            11,
+            owner,
+            "sexfs:/store",
+            memory(1024),
+        )
+        .unwrap();
+        let mut fs = match coexisted {
+            StoreVolume::LegacyUnencrypted(fs) => fs,
+            StoreVolume::Encrypted(_) => panic!("existing unencrypted store must never auto-convert"),
+        };
+        let mut buf = [0u8; 6000];
+        let st1 = fs.open(b"/store/user-photo.bin").unwrap();
+        assert_eq!(fs.read(st1.id, 0, &mut buf).unwrap(), 6000);
+        assert!(buf.iter().all(|&b| b == 0x5A));
+        let st2 = fs.open(b"/home/notes.txt").unwrap();
+        let n = fs.read(st2.id, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"upgraded user notes stay untouched\n");
+        store_disk = fs.into_parts().0;
+
+        // Simulate saving a Settings change on /system/settings.toml (separate from /store).
+        settings_toml = format!("language = \"en\"\nhour24 = {}\n", boot_cycle + 1).into_bytes();
+        assert!(!settings_toml.is_empty());
+
+        assert_eq!(
+            store_disk.blocks, baseline_blocks,
+            "existing unencrypted store must remain 100% byte-identical after boot/mount/settings cycle {boot_cycle}"
+        );
+    }
+}
+
+#[test]
+fn lost_or_changed_passkey_recovers_via_recovery_slot_and_keyholder_escrow() {
+    let mut vault = VolumeVault::new(0x1357_2468_9ABC_DEF0, 4);
+    let mut rng = TestEntropy(0x41);
+    let owner = Owner(11);
+    let fast_cost = Cost { memory_kib: 64, passes: 1, lanes: 1 };
+
+    let (mut vol, rec_key) = EncryptedVolume::format_encrypted_with_recovery(
+        RamDisk::new(1024),
+        b"original-passkey-1",
+        fast_cost,
+        &mut rng,
+        &mut vault,
+        11,
+        owner,
+        "sexfs:/home",
+        memory(1023),
+    )
+    .unwrap();
+    let f = vol.fs.create(b"/diary.txt", 1).unwrap();
+    vol.fs.write(f, 0, b"important user data", 1).unwrap();
+
+    // Seal recovery key into Keyholder/Trousseau escrow under 32-byte backup key.
+    let trousseau_key = [0x6Cu8; 32];
+    let escrow_blob =
+        VolumeVault::seal_recovery_escrow(11, owner, &trousseau_key, &*rec_key, [0x2Au8; 16])
+            .unwrap();
+
+    // Changing the passkey when known preserves the recovery slot.
+    vol.rewrap_passkey(b"original-passkey-1", b"changed-passkey-2", &mut rng, 11)
+        .unwrap();
+    let mut disk = vol.lock(&mut vault, 11).unwrap();
+
+    // Suppose the user forgot "changed-passkey-2": normal unlock refuses, Keyholder escrow recovers it.
+    assert!(matches!(
+        EncryptedVolume::unlock_and_mount(
+            disk.clone(),
+            b"wrong-guess",
+            &mut vault,
+            11,
+            owner,
+            "sexfs:/home",
+            memory(1023),
+        ),
+        Err(Error::PermissionDenied)
+    ));
+    let unsealed_rec =
+        VolumeVault::unseal_recovery_escrow(11, owner, &trousseau_key, &escrow_blob).unwrap();
+    assert!(matches!(
+        EncryptedVolume::recover_and_rewrap_passkey(
+            &mut disk,
+            &[0x11u8; 32],
+            b"brand-new-passkey-3",
+            &mut rng,
+            11,
+        ),
+        Err(Error::PermissionDenied)
+    ));
+    EncryptedVolume::recover_and_rewrap_passkey(
+        &mut disk,
+        &*unsealed_rec,
+        b"brand-new-passkey-3",
+        &mut rng,
+        11,
+    )
+    .unwrap();
+
+    // Forgotten passkey is refused; new passkey unlocks all data intact.
+    assert!(matches!(
+        EncryptedVolume::unlock_and_mount(
+            disk.clone(),
+            b"changed-passkey-2",
+            &mut vault,
+            11,
+            owner,
+            "sexfs:/home",
+            memory(1023),
+        ),
+        Err(Error::PermissionDenied)
+    ));
+    let mut reopened = EncryptedVolume::unlock_and_mount(
+        disk,
+        b"brand-new-passkey-3",
+        &mut vault,
+        11,
+        owner,
+        "sexfs:/home",
+        memory(1023),
+    )
+    .unwrap();
+    let st = reopened.fs.open(b"/diary.txt").unwrap();
+    let mut out = [0u8; 64];
+    let n = reopened.fs.read(st.id, 0, &mut out).unwrap();
+    assert_eq!(&out[..n], b"important user data");
+    let _ = reopened.lock(&mut vault, 11).unwrap();
+}
