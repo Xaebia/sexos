@@ -2113,3 +2113,64 @@ fn tuning_keeps_the_fastest_kernel_that_agrees() {
     }
     assert_eq!(dev.used(), before);
 }
+
+/// A pipeline that is improved while it is in use: every frame computes the same bits, no
+/// swap makes a frame longer, and after a while nothing is measured any more.
+#[test]
+fn a_running_program_gets_faster_shaders_between_frames() {
+    use sex_satin::live::Live;
+    let spirv = sex_bobbin::spirv::words_from_bytes(include_bytes!("zebra/matvec_q4k.spv")).unwrap();
+    let words = |b: &[u8]| -> Vec<u32> { b.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect() };
+    let (w, x) = (words(include_bytes!("zebra/matvec_q4k.w.in.bin")), words(include_bytes!("zebra/matvec_q4k.x.in.bin")));
+    let setup = push::ComputeSetup { local_memory: VA + 0x2f_0000, local_memory_bytes: 0x1_0000, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = sex_satin::device::Device::new(SimQueue(Gpu::new()), VA + 0x1000, 0x2e_0000, setup).unwrap();
+    let before = dev.used();
+    let [wb, xb, out] = [w.len(), x.len(), 8].map(|n| dev.create_buffer(n as u64 * 4).unwrap());
+    dev.write(&wb, 0, &w).unwrap();
+    dev.write(&xb, 0, &x).unwrap();
+    let mut live: Live<sex_satin::device::Pipeline> = {
+        // A poor start: no loop unrolled.
+        let poor = sex_bobbin::Tuning { unroll: 0, ..Default::default() };
+        Live::from(&mut dev, spirv.clone(), sex_bobbin::Options { tuning: Some(poor), ..Default::default() }).unwrap()
+    };
+    let mut first = None;
+    let (mut frames, mut swaps) = (0, 0);
+    let mut frame = |dev: &mut sex_satin::device::Device<SimQueue>, live: &mut Live<sex_satin::device::Pipeline>| {
+        let mut c = dev.commands();
+        dev.write(&out, 0, &[0xdead_beef; 8]).unwrap();
+        live.record(dev, &mut c, |c, dev, p| c.dispatch(dev, p, &[&wb, &xb, &out], &[512, 6], [2, 1, 1])).unwrap();
+        dev.submit(c).unwrap();
+        let mut got = [0u32; 8];
+        dev.read(&out, 0, &mut got).unwrap();
+        assert_eq!(*first.get_or_insert(got), got, "a frame differs");
+        live.after(dev).unwrap()
+    };
+    while !live.settled() {
+        assert!(frames < 2000, "never settles");
+        live.step(&mut dev).unwrap();
+        if let Some(s) = frame(&mut dev, &mut live) {
+            assert!(s.after * 1000 <= s.before * 980, "{s:?}");
+            swaps += 1;
+        }
+        frames += 1;
+    }
+    eprintln!("[satin.live] settled after {frames} frames, {swaps} swaps, {:?}", live.how());
+    assert!(swaps > 0);
+
+    // Shaders that do not compile change nothing; new ones start the search again, and a
+    // build of the old ones that comes late is not used.
+    let how = live.how();
+    assert!(live.replace(&mut dev, vec![1, 2, 3]).is_err());
+    assert!(live.settled() && live.how() == how);
+    live.replace(&mut dev, spirv.clone()).unwrap();
+    let late = live.wants().unwrap();
+    live.replace(&mut dev, spirv).unwrap();
+    live.offer(&mut dev, late.build::<sex_satin::device::Pipeline>()).unwrap();
+    assert!(live.wants().is_some(), "a late build is on trial");
+    frame(&mut dev, &mut live);
+    live.destroy(&mut dev).unwrap();
+    for b in [wb, xb, out] {
+        dev.destroy_buffer(b).unwrap();
+    }
+    assert_eq!(dev.used(), before);
+}

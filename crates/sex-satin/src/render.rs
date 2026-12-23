@@ -101,6 +101,11 @@ impl Draw<'_> {
 impl<Q: Queue> Device<Q> {
     pub fn create_graphics_pipeline(&mut self, vertex: &[u32], fragment: &[u32], state: State) -> Result<GraphicsPipeline, Error> {
         let (v, f) = sex_bobbin::compile_pair(vertex, fragment, &Options::default()).map_err(|_| Error::Compile)?;
+        self.graphics_pipeline_from((v, f), state)
+    }
+
+    /// A pipeline from a vertex and a fragment shader compiled together.
+    pub fn graphics_pipeline_from(&mut self, (v, f): (Kernel, Kernel), state: State) -> Result<GraphicsPipeline, Error> {
         let vertex = self.program(v)?;
         match self.program(f) {
             Ok(fragment) => Ok(GraphicsPipeline { vertex, fragment, state }),

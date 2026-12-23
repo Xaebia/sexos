@@ -530,3 +530,46 @@ fn triangles_come_out_as_vulkan_says() {
     }
     assert_eq!(dev.queue.0.engine3d.draws, 8);
 }
+
+/// The same for a pipeline that draws.
+#[test]
+fn a_running_picture_gets_other_shaders_between_frames() {
+    use sex_bobbin::samples;
+    use sex_satin::{device::Device, draw::State, image::Format, live, push::ComputeSetup, render::*, tiled::Shape};
+    let setup = ComputeSetup { local_memory: super::VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = Device::new(super::SimQueue(Gpu::new()), super::VA, 4 << 20, setup).unwrap();
+    let shape = Shape { dim: sex_bobbin::sm86::TexDim::D2, width: 32, height: 32, depth: 1, layers: 1, levels: 1, format: Format::from_vk(37).unwrap() };
+    let target = dev.create_texture(shape).unwrap();
+    // One triangle over the lower left half.
+    let corner = |x: f32, y: f32| [x, y, 0.5, 1.0, 0.25, 0.5, 1.0, 0.0, 0.0].map(f32::to_bits);
+    let data: Vec<u32> = [corner(-1.0, -1.0), corner(-1.0, 1.0), corner(1.0, 1.0)].concat();
+    let vertices = dev.create_buffer(4 * data.len() as u64).unwrap();
+    dev.write(&vertices, 0, &data).unwrap();
+    let source = live::Shaders { vertex: samples::scene_vert(), fragment: samples::scene_frag(), state: State::default() };
+    let mut it: live::Live<GraphicsPipeline> = live::Live::new(&mut dev, source.clone()).unwrap();
+    let mut push = [0u32; 17];
+    (0..4).for_each(|k| push[5 * k] = 1f32.to_bits());
+    let (mut first, mut frames) = (None, 0);
+    while !it.settled() {
+        it.step(&mut dev).unwrap();
+        let mut c = dev.commands();
+        it.record(&mut dev, &mut c, |c, dev, p| {
+            c.begin(&Pass { color: Some((&target).into()), clear_color: Some([0; 4]), ..Pass::default() })?;
+            c.draw(dev, p, &[&[sex_satin::device::Bound::Buffer(&vertices)]], &push, Draw::vertices(3))?;
+            c.end()
+        })
+        .unwrap();
+        dev.submit(c).unwrap();
+        it.after(&mut dev).unwrap();
+        let mut got = vec![0u8; 32 * 32 * 4];
+        dev.read_level(&target, 0, 0, &mut got).unwrap();
+        assert_eq!(got[4 * 32 * 31..][..4], [64, 128, 255, 255], "the lower left corner");
+        assert_eq!(got[4 * 31..][..4], [0; 4], "the upper right one");
+        assert_eq!(*first.get_or_insert(got.clone()), got);
+        frames += 1;
+        assert!(frames < 2000);
+    }
+    let broken = live::Shaders { fragment: samples::textured_frag(), ..source };
+    assert!(it.replace(&mut dev, broken).is_err() && it.settled());
+    it.destroy(&mut dev).unwrap();
+}

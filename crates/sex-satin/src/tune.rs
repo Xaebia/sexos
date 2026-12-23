@@ -67,6 +67,14 @@ pub fn tune<Q: Queue>(
     r
 }
 
+/// The builds one step away from `from`, which came out at `regs` registers.
+pub(crate) fn around(from: Options, regs: u32) -> Vec<Options> {
+    // Fewer registers let more threads run at once, at the price of some code.
+    let mut all = alloc::vec![Options { max_regs: regs.saturating_sub(8).max(16), ..from }];
+    all.extend(from.tuning.unwrap_or_default().around().into_iter().map(|t| Options { tuning: Some(t), ..from }));
+    all
+}
+
 struct Best {
     pipeline: Pipeline,
     trial: Trial,
@@ -99,11 +107,7 @@ fn search<Q: Queue>(
         let start = at;
         // The default choices themselves may differ from Bobbin's guess.
         let own_step = (step == 0).then_some(start);
-        let choices = start.tuning.unwrap_or_default().around();
-        let choices = choices.into_iter().map(|t| Options { tuning: Some(t), ..start });
-        // Fewer registers let more threads run at once, at the price of some code.
-        let tighter = Options { max_regs: regs.saturating_sub(8).max(16), ..start };
-        for how in own_step.into_iter().chain([tighter]).chain(choices) {
+        for how in own_step.into_iter().chain(around(start, regs)) {
             let Ok(k) = sex_bobbin::compile_with(spirv, &how) else { continue };
             // A kernel that spills to memory is never the fast one.
             if k.local_bytes > local || seen.contains(&k.bytes) {

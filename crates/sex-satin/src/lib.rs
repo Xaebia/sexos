@@ -21,6 +21,7 @@ pub mod draw_check;
 pub mod heap;
 pub mod image;
 pub mod image_check;
+pub mod live;
 pub mod push;
 pub mod qmd;
 pub mod radeon;

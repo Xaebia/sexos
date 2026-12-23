@@ -665,6 +665,9 @@ impl Commands {
         if at % 16 != 0 || b.va % 16 != 0 || at + 16 > b.bytes {
             return Err(Error::Bindings);
         }
+        if self.pass.is_some() {
+            return Err(Error::Pass);
+        }
         self.barrier()?;
         let mut buf = [0u32; 8];
         let mut p = Push::new(&mut buf);
