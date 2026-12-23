@@ -13,6 +13,7 @@
   .tab button { width: 18px; height: 18px; font-size: 12px; border-radius: 5px; flex: none; }
   #new { width: 26px; height: 26px; margin-bottom: 1px; flex: none; }
   #bar { display: flex; align-items: center; gap: 6px; height: 44px; padding: 0 8px; box-sizing: border-box; border-bottom: 1px solid #2c2340; }
+  button svg { display: block; margin: auto; pointer-events: none; }
   button { width: 30px; height: 28px; border: 0; border-radius: 7px; background: transparent; color: #cfc3e6; font: 18px sans-serif; padding: 0; }
   button:hover { background: #2a2140; }
   button:disabled { color: #564a6e; background: transparent; }
@@ -23,11 +24,11 @@
 </style>
 </head>
 <body>
-<div id="tabs"><button id="new" title="New tab">+</button></div>
+<div id="tabs"><button id="new" title="New tab"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v10M3 8h10"/></svg></button></div>
 <div id="bar">
-  <button id="back" title="Back" disabled>&#x2039;</button>
-  <button id="forward" title="Forward" disabled>&#x203a;</button>
-  <button id="reload" title="Reload">&#x21bb;</button>
+  <button id="back" title="Back" disabled><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3L5 8l5 5"/></svg></button>
+  <button id="forward" title="Forward" disabled><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3l5 5-5 5"/></svg></button>
+  <button id="reload" title="Reload"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.5v3h-3"/></svg></button>
   <div id="field"><input id="addr" spellcheck="false" autocomplete="off" placeholder="Search or type an address"><div id="prog"></div></div>
 </div>
 <script>
@@ -35,11 +36,13 @@
   // (lines that begin "prism:"), and the window talks back by calling these functions.
   var addr = document.getElementById('addr'), prog = document.getElementById('prog');
   var shown = '', loading = false;
+  // Icons are drawn, not typed: the system's typefaces lack some of the signs.
+  var RELOAD = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.5v3h-3"/></svg>', CROSS = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>';
   function say(what) { console.log('prism:' + what); }
   function setAddress(a) { shown = a; if (document.activeElement !== addr) addr.value = a; }
   function setLoading(on, percent) {
     loading = on;
-    document.getElementById('reload').innerHTML = on ? '&#x2715;' : '&#x21bb;';
+    document.getElementById('reload').innerHTML = on ? CROSS : RELOAD;
     prog.style.width = on ? 'calc(' + Math.max(8, percent) + '% - 16px)' : '0';
   }
   function setNav(back, forward) { document.getElementById('back').disabled = !back; document.getElementById('forward').disabled = !forward; }
@@ -51,9 +54,9 @@
       var tab = document.createElement('div'), name = document.createElement('span'), x = document.createElement('button');
       tab.className = 'tab' + (n === current ? ' on' : '') + (t[1] ? ' busy' : '');
       name.textContent = t[0]; tab.title = t[0];
-      x.textContent = '\u2715'; x.title = 'Close tab';
+      x.innerHTML = CROSS.replace(/16"/g, '11"'); x.title = 'Close tab';
       x.addEventListener('click', function (e) { e.stopPropagation(); say('close ' + n); });
-      tab.addEventListener('mousedown', function (e) { if (e.button === 1) { e.preventDefault(); say('close ' + n); } else if (e.target !== x && n !== current) say('tab ' + n); });
+      tab.addEventListener('mousedown', function (e) { if (e.button === 1) { e.preventDefault(); say('close ' + n); } else if (!x.contains(e.target) && n !== current) say('tab ' + n); });
       tab.appendChild(name); tab.appendChild(x);
       strip.insertBefore(tab, plus);
     });

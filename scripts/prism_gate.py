@@ -51,6 +51,7 @@ v.ontimeupdate=function(){if(v.currentTime>0.2&&!v.paused&&v.videoWidth)document
 setTimeout(function(){console.log('video after 6 s t='+v.currentTime.toFixed(2)+' ready='+v.readyState+' paused='+v.paused+' ended='+v.ended+' net='+v.networkState)},6000);v.onended=function(){document.title='video ok '+v.videoWidth+'x'+v.videoHeight+' ended t='+v.currentTime.toFixed(2)};
 v.play().catch(function(e){document.title='video refused '+e.name})</script>"""
 asked=[]
+sent=[]
 again=[]
 ranges=[]
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -61,6 +62,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
   self.end_headers();self.wfile.write(body)
  def do_GET(self):
   path=self.path.split('?')[0];asked.append(path)
+  if path=='/net/site/page' and not sent:sent.extend(f'{k}: {v}' for k,v in self.headers.items())
   if path=='/net/':return self.send(302,extra=[('Location','/net/site/page'),('Set-Cookie','seen=1; Path=/')])
   if path=='/media/page':return self.send(200,VIDEO)
   if path=='/media/clip.mp4':
@@ -173,7 +175,7 @@ def main():
    try:
     g['wait'](r'\[prism\.title\] net ok css=7px img=3 cookie=seen=1 sync=42 fetch=42\n',n,300)
    finally:
-    print(f'[prism.gate] the site was asked for: {asked}',flush=True);time.sleep(1);shot('prism-net')
+    print(f'[prism.gate] the site was asked for: {asked}',flush=True);print('[prism.gate] a page is asked for with these lines:\n  '+'\n  '.join(sent),flush=True);time.sleep(1);shot('prism-net')
    shut()
    # The cache, kept in Files: a second Prism shows the same page without asking for the
    # script again (fresh for ten minutes) and is told the style sheet did not change.
