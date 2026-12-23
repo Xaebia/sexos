@@ -1108,6 +1108,16 @@ impl<'a> Lane<'a> {
     }
 }
 
+/// One of Display's frames in a program's address space.
+#[cfg(feature = "organza-service")]
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FrameLoan {
+    slot: ProgramSlot,
+    generation: u64,
+    object: u64,
+}
+
 #[cfg(feature = "nvk-program-service")]
 impl LiveNvkV3<'static> {
     /// `bytes` (page multiple) from the END of the DMA tail, for PD53's own work
@@ -1191,6 +1201,57 @@ impl LiveNvkV3<'static> {
         let desktop = self.desktop.as_mut().filter(|lane| lane.state == LaneState::Live).ok_or("no_desktop")?;
         desktop.service.map_shared(bar0, clock, va, memory, pin.is_vram, kind)?;
         Ok(self.shares.add(share))
+    }
+
+    /// Lets a program draw straight into `memory`, a loan PD53 holds (Display's frame spans),
+    /// at `va`, an address in the program's own GPU range that it left free. One frame costs
+    /// no copy then. Take it back with [`Self::frame_back`] when [`Self::rendered`] says the
+    /// program is done with it.
+    #[cfg(feature = "organza-service")]
+    #[allow(dead_code)] // Display's full-screen frames use it next.
+    pub(super) fn lend_frame(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, pd: u32, va: u64,
+        memory: core::ops::Range<u64>) -> Result<FrameLoan, &'static str> {
+        let clock = &mut self.clock;
+        let index = self.lanes.iter().position(|lane| lane.state == LaneState::Live && lane.service.serves(pd))
+            .ok_or("no_program")?;
+        let lane = &mut self.lanes[index];
+        let lent = lane.service.lend_frame(bar0, clock, pd, va, memory);
+        let (slot, generation) = (lane.slot, lane.generation);
+        if lent == Err(super::nvk_v3_fixture::FRAME_STUCK) {
+            self.quarantine(session, bar0, index, Teardown::Running);
+        }
+        lent.map(|object| FrameLoan { slot, generation, object })
+    }
+
+    /// Ok: the program can't reach the frame any more, whatever became of it. Err: it still
+    /// may, so its lane is taken down; ask [`Self::frame_lent`] before the memory is reused.
+    #[cfg(feature = "organza-service")]
+    #[allow(dead_code)]
+    pub(super) fn frame_back(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, loan: FrameLoan)
+        -> Result<(), &'static str> {
+        if !self.frame_lent(loan) {
+            return Ok(());
+        }
+        let clock = &mut self.clock;
+        let Some(index) = self.lanes.iter().position(|lane| lane.slot == loan.slot) else { return Ok(()) };
+        if self.lanes[index].state != LaneState::Live {
+            return Err("lane_lost");
+        }
+        let back = self.lanes[index].service.frame_back(bar0, clock, loan.object);
+        if let Err(error) = back {
+            log!("{} phase=frame_stuck slot={} object={} reason={}", LABEL, loan.slot.index(), loan.object, error);
+            self.quarantine(session, bar0, index, Teardown::Running);
+        }
+        back
+    }
+
+    /// Whether a program's GPU work may still reach this frame. A lane taken down for good
+    /// or opened again has lost its old address space, so its frames are free.
+    #[cfg(feature = "organza-service")]
+    #[allow(dead_code)]
+    pub(super) fn frame_lent(&self, loan: FrameLoan) -> bool {
+        self.lanes.iter().any(|lane| lane.slot == loan.slot && lane.generation == loan.generation
+            && lane.state != LaneState::Stopped && lane.service.frame_lent(loan.object))
     }
 
     /// Whether the GPU has finished `point` of this program's own context. None: the context

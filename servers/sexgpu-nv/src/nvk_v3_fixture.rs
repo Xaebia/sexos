@@ -72,6 +72,9 @@ pub(super) const MAX_LANES: usize = 7;
 /// program is given. Its ring and status pages stay in PD53.
 #[cfg_attr(not(feature = "organza-service"), allow(dead_code))]
 pub(super) const INTERNAL: u32 = n::GPU_PD;
+/// A frame that was not lent but may be partly in reach: the lane has to go.
+#[cfg_attr(not(feature = "organza-service"), allow(dead_code))]
+pub(super) const FRAME_STUCK: &str = "frame_stuck";
 const ARENA_PAGES: u64 = 2 * (MAX_CONTEXTS * MAX_LANES) as u64;
 
 /// Client sessions on all lanes holding the GSP performance boost: the clocks
@@ -1817,6 +1820,10 @@ impl<'a> Service<'a> {
         );
 
         let mut unmap_ok = all_drained;
+        #[cfg(feature = "organza-service")]
+        if all_drained {
+            unmap_ok = self.end_frames(bar0, clock);
+        }
         if all_drained {
             while let Some((start, end)) = self.pins.pop_caller_sparse(caller) {
                 let pins = &self.pins;
@@ -2191,6 +2198,64 @@ impl Service<'_> {
             return None;
         }
         Some(self.completed(k) >= point)
+    }
+
+    /// Lets this lane's program draw into `memory`, a loan PD53 holds (Display's frame
+    /// spans), at `va`, an address the program left free. The answer names it for
+    /// [`Self::frame_back`]; PD53 keeps the loan until [`Self::frame_lent`] is false.
+    pub(super) fn lend_frame(&mut self, bar0: &mut Bar0, clock: &mut GuardClock, pd: u32, va: u64,
+        memory: core::ops::Range<u64>) -> Result<u64, &'static str> {
+        if self.dead || !self.serves(pd) {
+            return Err("no_program");
+        }
+        let bytes = memory.end.checked_sub(memory.start).ok_or("range")?;
+        self.pins.free_for_frame(va, bytes)?;
+        let object = self.pins.insert(INTERNAL, va, memory.start, bytes / PAGE).ok_or("full")?;
+        if self.pins.record_bind(va, bytes, object).is_err() {
+            let _ = self.pins.remove_if_unbound(object);
+            return Err("full");
+        }
+        // SAFETY: the serve loop owns PRAMIN; the loan stays until the frame is back.
+        let mapped = unsafe { self.vas.map_coherent(bar0, clock, va, bytes / PAGE, memory.start, memory, 0) };
+        if let Err(error) = mapped {
+            // Part of it may be mapped. If that can't be undone, the frame stays lent.
+            let undone = self.frame_back(bar0, clock, object);
+            log!("{} phase=frame_refused pd={} va={:#x} reason={} undone={:?}", LABEL, pd, va, error, undone);
+            return Err(if undone.is_ok() { error } else { FRAME_STUCK });
+        }
+        Ok(object)
+    }
+
+    /// Takes a frame out of the program's address space. Only once the program's work on
+    /// it is done ([`Self::rendered`]): a later write faults this lane, and only this one.
+    pub(super) fn frame_back(&mut self, bar0: &mut Bar0, clock: &mut GuardClock, object: u64)
+        -> Result<(), &'static str> {
+        let Some(pin) = self.lent_frame(object) else { return Ok(()) };
+        let bytes = pin.pages * PAGE;
+        let pins = &self.pins;
+        // SAFETY: the serve loop owns PRAMIN; the invalidate ends before the loan does.
+        unsafe { self.vas.unmap_range(bar0, clock, pin.address, pin.pages, |page| pins.is_sparse(page)) }?;
+        self.pins.record_unbind_for(INTERNAL, pin.address, bytes).map_err(|()| "table")?;
+        self.pins.remove_if_unbound(object).map(|_| ()).map_err(|_| "bound")
+    }
+
+    pub(super) fn frame_lent(&self, object: u64) -> bool {
+        self.lent_frame(object).is_some()
+    }
+
+    fn lent_frame(&self, object: u64) -> Option<sex_gpu_nv::vas_map::Pin> {
+        self.pin_of(INTERNAL, object).filter(|pin| pin.address != 0)
+    }
+
+    /// The program is leaving and its work has drained: every frame comes back.
+    fn end_frames(&mut self, bar0: &mut Bar0, clock: &mut GuardClock) -> bool {
+        loop {
+            let Some(pin) = self.pins.caller_pins(INTERNAL).find(|pin| pin.address != 0) else { return true };
+            if let Err(error) = self.frame_back(bar0, clock, pin.object) {
+                log!("{} phase=frame_kept object={} va={:#x} reason={}", LABEL, pin.object, pin.address, error);
+                return false;
+            }
+        }
     }
 
     /// Maps memory another lane's program owns, read only. The caller keeps the list and

@@ -191,6 +191,19 @@ impl PinTable {
             || (!pin.is_vram && pin.address != 0 && pin.address.checked_add(offset) == Some(va))
     }
 
+    /// Whether a frame may be put at `[va, va + bytes)`: Mesa's usable range, nothing bound
+    /// or sparse there.
+    pub fn free_for_frame(&self, va: u64, bytes: u64) -> Result<(), &'static str> {
+        if !valid_va_range(va, bytes) || va < VA_USABLE_START || va + bytes > VA_USABLE_END {
+            return Err("range");
+        }
+        let taken = |(start, end): (u64, u64)| start < va + bytes && va < end;
+        if self.mapped_ranges().any(taken) || self.sparse_ranges().any(taken) {
+            return Err("address_in_use");
+        }
+        Ok(())
+    }
+
     pub fn insert_vram(&mut self, caller: u32, phys_address: u64, pages: u64) -> Option<u64> {
         self.insert_with_kind(caller, 0, phys_address, pages, true)
     }
@@ -1382,6 +1395,30 @@ mod tests {
             unsafe { vas.unmap_range(&mut mmio, &mut clock, va, 2, |_| false) }.unwrap();
             assert_eq!(mmio.read64(at), 0);
         }
+    }
+
+    #[test]
+    fn a_frame_takes_only_free_addresses_and_a_program_cannot_unbind_it() {
+        const FRAME: u64 = 8 * PAGE;
+        let mut t = PinTable::boxed();
+        let at = VA_USABLE_START + 0x10_0000;
+        let mine = t.insert(41, 0x4000_0000_0000, 0x1000, 8).unwrap();
+        t.record_bind(at, FRAME, mine).unwrap();
+        t.record_sparse_for(41, at + 4 * FRAME, FRAME, true).unwrap();
+        assert_eq!(t.free_for_frame(at + FRAME - PAGE, FRAME), Err("address_in_use"));
+        assert_eq!(t.free_for_frame(at + 4 * FRAME, PAGE), Err("address_in_use"));
+        assert_eq!(t.free_for_frame(VA_OWN_START, FRAME), Err("range"));
+        assert_eq!(t.free_for_frame(VA_USABLE_END - PAGE, FRAME), Err("range"));
+        assert_eq!(t.free_for_frame(at + FRAME + 1, FRAME), Err("range"));
+        assert_eq!(t.free_for_frame(at + FRAME, FRAME), Ok(()));
+
+        let frame = t.insert(u32::MAX, at + FRAME, 0x9_0000, 8).unwrap();
+        t.record_bind(at + FRAME, FRAME, frame).unwrap();
+        t.record_unbind_for(41, at, 2 * FRAME).unwrap();
+        assert!(!t.is_mapped(at) && t.is_mapped(at + FRAME));
+        assert_eq!(t.remove_if_unbound(frame), Err(UnpinError::Busy));
+        t.record_unbind_for(u32::MAX, at + FRAME, FRAME).unwrap();
+        assert!(t.remove_if_unbound(frame).is_ok());
     }
 
     #[test]
