@@ -110,6 +110,45 @@ index 7fe7b53376861d72c956ce58413f05e06c72ef7c..3bbf0f577e3725bfcc52d90336d5d97c
    error('NVK requires libelf')
  endif
  
+diff --git a/src/compiler/nir/nir_algebraic.py b/src/compiler/nir/nir_algebraic.py
+index 5668b608c16ad7db9757bdb2cc55318b605047f9..1945a9bbf5fbe249e50b198f2fd4136aa6e9905f 100644
+--- a/src/compiler/nir/nir_algebraic.py
++++ b/src/compiler/nir/nir_algebraic.py
+@@ -1207,12 +1207,31 @@ static const struct per_op_table ${pass_name}_pass_op_table[nir_num_search_ops]
+         num_filtered = len(automaton.rep[op])
+       %>
+       .num_filtered_states = ${num_filtered},
+-      .table = (const uint16_t []) {
+       <%
+         num_srcs = len(next(iter(automaton.table[op])))
++        rows = None
++        states = [automaton.table[op][indices] for indices in
++                  itertools.product(range(num_filtered), repeat=num_srcs)]
++        if num_srcs > 2:
++           # A row is the states for every value of the last source.  With three
++           # sources nearly all rows repeat (5 MB of them for bcsel), so each
++           # different row is stored once and found through its number.
++           numbers = {}
++           rows = [numbers.setdefault(tuple(states[i:i + num_filtered]), len(numbers))
++                   for i in range(0, len(states), num_filtered)]
++           assert len(numbers) <= 0x10000
++           states = [state for row in numbers for state in row]
+       %>
+-      % for indices in itertools.product(range(num_filtered), repeat=num_srcs):
+-         ${automaton.table[op][indices]},
++% if rows is not None:
++      .rows = (const uint16_t []) {
++      % for row in rows:
++         ${row},
++      % endfor
++      },
++% endif
++      .table = (const uint16_t []) {
++      % for state in states:
++         ${state},
+       % endfor
+       },
+    },
 diff --git a/src/compiler/nir/nir_divergence_analysis.c b/src/compiler/nir/nir_divergence_analysis.c
 index a1b6af96aa323bc628e29c9dbac9d96995ace471..41407c851c167fecbdd21fbec06fd398585ae3b7 100644
 --- a/src/compiler/nir/nir_divergence_analysis.c
@@ -158,6 +197,37 @@ index 1c69db147acdff399ba4ba8c5123f54b391ec332..cc43dd9aa5ec41ab86c09856c7a3c5a8
  # NVIDIA-specific Geometry Shader intrinsics.
  # These contain an additional integer source and destination with the primitive handle input/output.
  intrinsic("emit_vertex_nv", dest_comp=1, src_comp=[1], indices=[STREAM_ID])
+diff --git a/src/compiler/nir/nir_search.c b/src/compiler/nir/nir_search.c
+index b4443cd4381e2ec4d67d7cbc4b964890d2ebd953..58df08a58b79a3b2a752472ab21a081fada1f5a7 100644
+--- a/src/compiler/nir/nir_search.c
++++ b/src/compiler/nir/nir_search.c
+@@ -779,6 +779,11 @@ nir_algebraic_automaton(nir_instr *instr, struct util_dynarray *states,
+                                                         alu->src[i].src.ssa->index)];
+       }
+ 
++      if (tbl->rows) {
++         index = tbl->rows[index / tbl->num_filtered_states] * tbl->num_filtered_states +
++                 index % tbl->num_filtered_states;
++      }
++
+       uint16_t *state = util_dynarray_element(states, uint16_t,
+                                               alu->def.index);
+       if (*state != tbl->table[index]) {
+diff --git a/src/compiler/nir/nir_search.h b/src/compiler/nir/nir_search.h
+index 4c7683e34e1a5b31a3994e166ab4db4759f453bf..aae4266cf8465505a13841481ef9ee9af09dac0c 100644
+--- a/src/compiler/nir/nir_search.h
++++ b/src/compiler/nir/nir_search.h
+@@ -161,6 +161,10 @@ typedef struct {
+ struct per_op_table {
+    const uint16_t *filter;
+    unsigned num_filtered_states;
++   /** Number of the row in table[] for all sources but the last, or NULL if
++    * table[] holds every row in order.
++    */
++   const uint16_t *rows;
+    const uint16_t *table;
+ };
+ 
 diff --git a/src/nouveau/compiler/meson.build b/src/nouveau/compiler/meson.build
 index 98d2e46f3d58369dade13e1c579f77962febd8d4..9f1eaaea09840f61956cfeb1ff375e4c7e0c2b74 100644
 --- a/src/nouveau/compiler/meson.build
@@ -7330,7 +7400,7 @@ index 4518281076ff86ced2d79891a118ca78f79f805d..e421afcae6f6e7d94c564a3791ca9878
      *
      * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's
 diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
-index 2e56b685f45f0f623c0429d74c86edd08e88d431..e435f8e3bb49e5e99386b2d5e04961591abe0530 100644
+index 2e56b685f45f0f623c0429d74c86edd08e88d431..f4731e9893dce3aa68cabefeb9bea2a1f3943b35 100644
 --- a/src/vulkan/wsi/wsi_common.c
 +++ b/src/vulkan/wsi/wsi_common.c
 @@ -383,6 +383,13 @@ wsi_DestroySurfaceKHR(VkInstance _instance,
@@ -7347,6 +7417,25 @@ index 2e56b685f45f0f623c0429d74c86edd08e88d431..e435f8e3bb49e5e99386b2d5e0496159
  
     vk_free2(&instance->alloc, pAllocator, surface);
  }
+@@ -3627,9 +3634,17 @@ wsi_configure_cpu_image(const struct wsi_swapchain *chain,
+       return result;
+ 
+    if (chain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
++#ifdef __sexos__
++      /* NVK rounds a buffer's memory requirement up to its alignment: a size
++       * that is not a multiple of it (850x511) would fail the check in
++       * wsi_create_buffer_blit_context. Whole pages always satisfy it. */
++      const uint32_t size_align = 4096;
++#else
++      const uint32_t size_align = 1;
++#endif
+       wsi_configure_buffer_image(chain, pCreateInfo,
+                                  1 /* stride_align */,
+-                                 1 /* size_align */,
++                                 size_align,
+                                  info);
+ 
+       info->select_blit_dst_memory_type = wsi_select_host_memory_type;
 diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
 index cfb921da3b18722da8d5f4fb5e2847631f26af02..f32b22590cdc69bbb280227bfefef4d890dc0b1b 100644
 --- a/src/vulkan/wsi/wsi_common.h
