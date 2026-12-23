@@ -20,12 +20,15 @@ mouse itself when it starts on the frame, with no frame thrown away.
   the sample known when the frame was recorded and for the one the GPU took, in the same
   picture. Its header says what is not in the number (USB, the panel).
 
-Checked on the host: sample tests (Rust; C with a writer at full speed), and the check on
-lavapipe: pictures stand where the GPU's sample puts them, and queued frames use samples
-made after their submit. **No RTX number yet**; host times mean nothing.
+Measured on the x17 (v625, RTX 3070, synthetic 1000 Hz mouse, 3 frames queued): with about
+15 ms of GPU work per frame the shown sample is 47.0 ms old without the latch and 16.2 ms
+with it (p95 48.0 and 16.7), at 64 frames a second both ways. Light frames: 3.9 and 3.4 ms.
+Under the heavy load nearly every frame used a sample made after its submit, so the RTX does see CPU
+writes to pinned coherent memory without a further flush. Every picture matched its sample.
 
-Guess, to be proven by the x17 run: the RTX sees CPU writes to pinned coherent memory after
-the submit without a further flush.
+Not measured: a real mouse (Shell's stamp to the picture). Tether's pointer moves gave no
+samples in three x17 runs, cause not found. `leather_gate.py` now checks that a click
+reaches a program's page.
 
 Open: the copy could go away if the GPU service mapped Shell's page into the program's GPU
 address space. `sexos_nvk_window_present_bgra` drops pictures that come within 16 ms of the
