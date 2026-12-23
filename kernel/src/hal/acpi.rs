@@ -183,6 +183,29 @@ struct Fixed {
 static FIXED: spin::Once<Fixed> = spin::Once::new();
 /// SLP_TYPa / SLP_TYPb for S5: from the DSDT bytes, or as the ACPI service read `\_S5`.
 static S5: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// How the last start ended, kept in the RTC across resets and the power button
+/// (`clock_source::mark`); the next start logs it as `[power.last_end]`.
+mod end { pub const KERNEL: u8 = 0x10; pub const FILES: u8 = 0x20; pub const BEGIN: u8 = 0x30; pub const FLUSHED: u8 = 0x31;
+    pub const RESTART: u8 = 0x40; pub const FADT: u8 = 0x41; pub const CF9: u8 = 0x42; pub const KBC: u8 = 0x43; pub const TRIPLE: u8 = 0x44;
+    pub const OFF: u8 = 0x50; pub const CUT: u8 = 0x51; }
+/// Flags: 1 = a driver held a switched-power device (the RTX) at the mark, 2 = unknown.
+fn end_mark(stage: u8) {
+    let flags = if stage >= end::BEGIN { crate::lease_handover::any_held_now().map_or(2, |h| h as u8) } else { 0 };
+    crate::clock_source::mark(stage, flags);
+}
+fn log_last_end() {
+    let Some((stage, flags)) = crate::clock_source::last_mark() else { serial_println!("[power.last_end] stage=none"); return };
+    let what = match stage {
+        end::KERNEL => "kernel_only: the last start never reached Files (hung in early boot)",
+        end::FILES => "running: the last start ended without a SexOS restart or off (power button, hang, power loss)",
+        end::BEGIN | end::FLUSHED | end::RESTART => "in_restart: stopped inside SexOS before the reset was written",
+        end::FADT | end::CF9 | end::KBC => "reset_written: the CPU stopped after the reset; a hang after this is firmware or loader",
+        end::TRIPLE => "reset_failed: every reset method returned",
+        end::OFF => "off", end::CUT => "cut", _ => "unknown",
+    };
+    serial_println!("[power.last_end] stage={:#x} gpu_held={} what={}", stage, match flags { 0 => "0", 1 => "1", _ => "unknown" }, what);
+}
 static INFO: spin::Mutex<w::Info> = spin::Mutex::new(w::Info { flags: 0, idle_state: 1, idle_latency_us: 1, batteries: 0, lids: 0, thermal_zones: 0, i2c_hid: 0 });
 
 const PM1_PWRBTN: u64 = 1 << 8;
@@ -623,6 +646,8 @@ fn log_idle_residency() {
 
 pub fn init(rsdp: u64, hhdm: u64) {
     HHDM.store(hhdm, Ordering::Release);
+    log_last_end();
+    end_mark(end::KERNEL);
     let tables = match unsafe { AcpiTables::from_rsdp(Hw, rsdp as usize) } {
         Ok(t) => t,
         Err(e) => { serial_println!("[acpi.power] tables=0 error={:?}", e); return; }
@@ -730,7 +755,7 @@ static FLUSHED: AtomicU8 = AtomicU8::new(0);
 /// The domain told before power changes (Files), set by BOOT with its grant.
 static FLUSHER: AtomicU32 = AtomicU32::new(0);
 
-pub fn set_flusher(pd: u32) { FLUSHER.store(pd, Ordering::Release); }
+pub fn set_flusher(pd: u32) { FLUSHER.store(pd, Ordering::Release); end_mark(end::FILES); }
 
 /// Starts a shut down or restart. Files is told first; `poll` finishes it.
 pub fn begin(kind: u64, why: &str) -> bool {
@@ -748,6 +773,7 @@ pub fn begin(kind: u64, why: &str) -> bool {
     let firmware = FIRMWARE_PD.load(Ordering::Acquire);
     let pts = tell(firmware);
     serial_println!("[acpi.power.begin] kind={} by={} files={} told={} firmware_told={}", what, why, files, told as u8, pts as u8);
+    end_mark(end::BEGIN);
     if !told { FLUSHED.store(2, Ordering::Release); }
     true
 }
@@ -766,6 +792,7 @@ pub fn poll() {
     if STATE.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire).is_err() { return; }
     let flushed = FLUSHED.load(Ordering::Acquire);
     serial_println!("[acpi.power.flush] files={} late={}", match flushed { 1 => "flushed", 2 => "absent", 3 => "failed", _ => "no_answer" }, late as u8);
+    end_mark(end::FLUSHED);
     if KIND.load(Ordering::Acquire) == w::RESTART { restart() } else { power_off() }
 }
 
@@ -793,6 +820,7 @@ pub fn power_off() -> ! {
     // \_PTS ran in the ACPI service when it was told OP_PREPARE.
     serial_println!("[acpi.power.off] s5={:#x} entering=1", s5);
     stop_everything();
+    end_mark(end::OFF);
     if let (Some(f), true) = (f, s5 != u32::MAX) {
         let (a, b) = ((s5 & 7) as u64, ((s5 >> 8) & 7) as u64);
         pm1_status_clear(f, PM1_WAK);
@@ -816,6 +844,7 @@ pub fn power_off() -> ! {
 /// `CUT`: a cold reset at once, nothing flushed or stopped (the x17 power-cut loop).
 pub fn cut(by: u32) -> ! {
     serial_println!("[acpi.power.cut] by={} method=port_cf9_full", by);
+    end_mark(end::CUT);
     unsafe {
         Port::<u8>::new(0xCF9).write(0x02);
         stall_us(10);
@@ -828,22 +857,27 @@ pub fn cut(by: u32) -> ! {
 pub fn restart() -> ! {
     serial_println!("[acpi.power.restart] entering=1");
     stop_everything();
+    end_mark(end::RESTART);
     if let Some((g, value)) = FIXED.get().and_then(|f| f.reset) {
         serial_println!("[acpi.power.restart] method=fadt_reset_register");
+        end_mark(end::FADT);
         gas_write(&g, value as u64);
         stall_us(50_000);
     }
     unsafe {
         serial_println!("[acpi.power.restart] method=port_cf9");
+        end_mark(end::CF9);
         Port::<u8>::new(0xCF9).write(0x02);
         stall_us(10);
         Port::<u8>::new(0xCF9).write(0x06);
         stall_us(50_000);
         serial_println!("[acpi.power.restart] method=keyboard_controller");
+        end_mark(end::KBC);
         for _ in 0..10_000 { if Port::<u8>::new(0x64).read() & 2 == 0 { break; } stall_us(10); }
         Port::<u8>::new(0x64).write(0xFE);
         stall_us(50_000);
         serial_println!("[acpi.power.restart] method=triple_fault");
+        end_mark(end::TRIPLE);
         let empty = x86_64::structures::DescriptorTablePointer { limit: 0, base: x86_64::VirtAddr::new(0) };
         x86_64::instructions::tables::lidt(&empty);
         core::arch::asm!("int3");
