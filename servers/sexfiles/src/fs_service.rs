@@ -1860,9 +1860,13 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         // A restarted Files may have lost writes its clients' caches still describe.
         if matches!(state, State::Ready(_)) { forget_stats(None); }
     }
-    // Tatami's Updates, Storage and About pages: read only, the system's `tatami` alone.
+    // Tatami's Updates, Storage and About pages: read only, the system's `tatami` alone,
+    // and the desktop's terminal (Spindle, which may already `update`) for `update status`
+    // (Updates and About only).
     if r.kind == sex_pdx::facts::KIND {
-        if program.is_none() || !program_is(caller, sex_pdx::facts::PROGRAM) { return w::reply(r.seq, w::DENIED, 0); }
+        let terminal = program.is_none() && sex_pdx::app_catalog::SPINDLE_TARGETS.contains(&caller)
+            && matches!(r.offset, sex_pdx::facts::UPDATES | sex_pdx::facts::ABOUT);
+        if !terminal && (program.is_none() || !program_is(caller, sex_pdx::facts::PROGRAM)) { return w::reply(r.seq, w::DENIED, 0); }
         let fs = match state { State::Ready(fs) => Some(fs), _ => None };
         let (st, n) = crate::facts::answer(fs, r.offset, &mut region[w::PATH_BYTES..w::data_end(index)]);
         return w::reply(r.seq, st, n);
