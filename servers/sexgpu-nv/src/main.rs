@@ -223,7 +223,8 @@ mod last_words {
 }
 use core::sync::atomic::{AtomicU64, Ordering};
 
-const HEAP_BYTES: usize = 2 * 1024 * 1024;
+// 4 MiB: each NVK lane boxes a PinTable with 4096 mappings (~180 KiB).
+const HEAP_BYTES: usize = 4 * 1024 * 1024;
 #[repr(align(4096))]
 #[allow(dead_code)]
 struct HeapBytes([u8; HEAP_BYTES]);
@@ -1649,7 +1650,9 @@ fn clean_release(
     log!("[nvidia.release] begin caller={} generation={}", request.caller_pd, request.arg1);
     RELEASE_CALLER.store(request.caller_pd, core::sync::atomic::Ordering::Relaxed);
     if let Err(error) = reload::unload(session, bar0, chip, baseline, bios, unload) {
-        log!("[nvidia.release] stopped reason={:?} holding=1 pool=retained", error);
+        let (function, client, object, cmd) = sex_gpu_nv::rm::last_timeout();
+        log!("[nvidia.release] stopped reason={:?} holding=1 pool=retained rpc_timeout function={} client={:#x} object={:#x} cmd={:#x}",
+            error, function, client, object, cmd);
         park()
     }
     match c::lease_release(n::SLOT) {

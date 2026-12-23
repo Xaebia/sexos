@@ -407,6 +407,16 @@ impl<'m, 'a> Session<'m, 'a> {
                 None => c.delay_us(10),
             }
         }
+        // Name what GSP never answered: the function, and for an RM control its
+        // client, object and command (rpc_gsp_rm_control_v03_00 words 0..2).
+        let tx = &self.mem.scratch[..half];
+        let word = |i: usize| tx.get(i * 4..i * 4 + 4)
+            .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        let body = crate::msgq::ELEM_HDR + crate::msgq::RPC_HDR;
+        LAST_TIMEOUT[0].store(function, core::sync::atomic::Ordering::Relaxed);
+        for i in 0..3 {
+            LAST_TIMEOUT[i + 1].store(word(body / 4 + i), core::sync::atomic::Ordering::Relaxed);
+        }
         Err(Error::Gsp("timed out waiting for an RPC reply"))
     }
 
@@ -2099,4 +2109,19 @@ mod queue_object_tests {
             assert_eq!(&frame[..len], &want[..len]);
         }
     }
+}
+
+/// The last RPC GSP never answered: function, then (for an RM control) client,
+/// object and command. Zero until a timeout; read by the service's stop lines.
+pub static LAST_TIMEOUT: [core::sync::atomic::AtomicU32; 4] = [
+    core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0),
+];
+
+/// [`LAST_TIMEOUT`] as (function, client, object, command).
+pub fn last_timeout() -> (u32, u32, u32, u32) {
+    let w = |i: usize| LAST_TIMEOUT[i].load(core::sync::atomic::Ordering::Relaxed);
+    (w(0), w(1), w(2), w(3))
 }
