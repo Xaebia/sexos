@@ -244,7 +244,12 @@ impl Vcpu for Native {
         unsafe {
             GUEST = regs;
             FAULT = (0, 0);
+            // CPUID faults while the guest runs (where the machine can do that), as it
+            // leaves a VT-x guest: the run loop answers it, and the guest sees the same
+            // masked CPU as on SexOS.
+            let faulting = libc::syscall(libc::SYS_arch_prctl, 0x1012 /* ARCH_SET_CPUID */, 0usize) == 0;
             libc::raise(libc::SIGUSR1);
+            if faulting { libc::syscall(libc::SYS_arch_prctl, 0x1012, 1usize); }
         }
         self.copy_out();
         self.exits += 1;
@@ -254,6 +259,9 @@ impl Vcpu for Native {
         let is_out = sig == libc::SIGSEGV && self.cell().read_user(regs.rip, &mut op).is_some() && op == [0xE7, 0xE0];
         if sig == libc::SIGALRM {
             e.reason = exit::PREEMPTED;
+        } else if sig == libc::SIGSEGV && self.cell().read_user(regs.rip, &mut op).is_some() && op == [0x0F, 0xA2] {
+            e.reason = exit::CPUID;
+            e.instruction_len = 2;
         } else if is_out {
             e.reason = exit::IO;
             e.port = 0xE0;

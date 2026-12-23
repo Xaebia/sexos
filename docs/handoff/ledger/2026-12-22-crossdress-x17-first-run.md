@@ -24,3 +24,10 @@ kick or inside a held wait call, so a look alone never saw the work finish. Fenc
 semaphore waits now keep one millisecond of real timeout, which takes the held wait
 when the work is on the GPU. Follow-up for the service: publish on completion, so
 `vkGetFenceStatus` alone can see it.
+
+Third run, image v613 (0a1a41949): the Wine-loader Vulkan triangle, DXVK's Direct3D 11
+triangle and the spinning triangle (600 frames) pass on the RTX. Both SDL games stopped
+on exit 10: CPUID always leaves a VT-x guest and the run loop had no answer. It now
+gives Drag's CPUID policy (no AVX or XSAVE: only FXSAVE state is switched between a
+cell's threads). The test host's vCPU makes CPUID fault too (ARCH_SET_CPUID), so the
+tests see the same masked CPU.

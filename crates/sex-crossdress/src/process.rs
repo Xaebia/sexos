@@ -137,6 +137,17 @@ pub trait Host {
     fn callback_again(&mut self) -> Option<u32> { None }
 }
 
+/// The machine's own CPUID answer.
+fn host_cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let r = core::arch::x86_64::__cpuid_count(leaf, subleaf);
+        [r.eax, r.ebx, r.ecx, r.edx]
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let _ = (leaf, subleaf); [0; 4] }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters { pub exits: u64, pub calls: u64, pub exceptions: u64, pub handled: u64, pub callbacks: u64, pub syscalls: u64, pub unix_calls: u64, pub spurious: u64, pub switches: u64 }
 
@@ -497,6 +508,15 @@ impl WinProcess {
                         }
                         _ => return Stop::Unexpected { reason: e.reason, rip: e.regs.rip },
                     }
+                }
+                // CPUID always leaves a VT-x guest. The cell gets Drag's answer: what the
+                // hardware has, less what a cell cannot use (AVX and all of XSAVE, since
+                // only FXSAVE state is switched between its threads).
+                exit::CPUID => {
+                    let [a, b, c, d] = drag_vmm::policy::cpuid(e.regs.rax as u32, e.regs.rcx as u32, host_cpuid);
+                    (e.regs.rax, e.regs.rbx, e.regs.rcx, e.regs.rdx) = (a as u64, b as u64, c as u64, d as u64);
+                    e.regs.rip += e.instruction_len as u64;
+                    load = true;
                 }
                 exit::TRIPLE_FAULT => return Stop::TripleFault { rip: e.regs.rip },
                 r => return Stop::Unexpected { reason: r, rip: e.regs.rip },
