@@ -1,0 +1,2 @@
+change = -70
+reason = "Lowered. Reuse sex_pcipm::pm in kernel/src/hal/dgpu.rs while keeping the [gpu.found] chip= boot-log line (zero added Ring-0 crate lines)."

@@ -23,6 +23,9 @@ pub const VRAM_ALLOC: u32 = 11;
 pub const VRAM_FREE: u32 = 12;
 pub const VRAM_USED: u32 = 13;
 pub const TELEMETRY: u32 = 14;
+pub const RESET: u32 = 15;
+/// RESET's one argument, so no stray word ends the service.
+pub const RESET_FORCED: u64 = 0x5245_5345_5446; // "RESETF"
 
 /// CTX_PAGE selectors.
 pub const PAGE_RING: u64 = 0;
@@ -96,17 +99,24 @@ pub enum Call {
     /// `epoch == 0` queries regardless of session ownership (for status tools
     /// such as Spindle `gpu nvidia status`).
     Telemetry { epoch: u64 },
+    /// A forced-reset test (Spindle `gpu nvidia reset`): the service answers 0,
+    /// then ends as if it had died holding the GPU. The kernel parks the lease
+    /// dirty and restarts the service, which waits dormant for the power
+    /// broker's cycle (cut, then WAKE at the next generation) and boots fresh.
+    /// Only for a GPU the broker manages (booted dormant).
+    Reset { magic: u64 },
 }
 
 /// The sender rule for the GPU service. Program rows (Vulkan drivers) may make
-/// every call; Spindle holds the same route at BOOT only for `gpu nvidia
-/// status`, so a Spindle incarnation may make the read-only [`Call::Telemetry`]
-/// and nothing else. Any other sender is refused.
+/// every call; Spindle holds the same route at BOOT for `gpu nvidia status`
+/// and `gpu nvidia reset`, so a Spindle incarnation may make the read-only
+/// [`Call::Telemetry`] and the forced-reset test [`Call::Reset`], nothing else.
+/// Any other sender is refused.
 pub fn sender_may(call: &Call, sender: crate::app_catalog::App) -> bool {
     use crate::app_catalog::App;
     match sender {
         App::Program => true,
-        App::Spindle => matches!(call, Call::Telemetry { .. }),
+        App::Spindle => matches!(call, Call::Telemetry { .. } | Call::Reset { .. }),
         _ => false,
     }
 }
@@ -199,6 +209,7 @@ impl Call {
             Call::VramFree { epoch, object } => (VRAM_FREE, epoch, object),
             Call::VramUsed { epoch } => (VRAM_USED, epoch, 0),
             Call::Telemetry { epoch } => (TELEMETRY, epoch, 0),
+            Call::Reset { magic } => (RESET, magic, 0),
         };
         Wire { opcode: OP, args: [(VERSION << 32) | u64::from(method), a, b] }
     }
@@ -238,6 +249,7 @@ impl Call {
             VRAM_FREE => if b != 0 && b < 1 << 62 { Ok(Call::VramFree { epoch: a, object: b }) } else { Err(INVALID) },
             VRAM_USED => zero(Call::VramUsed { epoch: a }),
             TELEMETRY => zero(Call::Telemetry { epoch: a }),
+            RESET => if a == RESET_FORCED { zero(Call::Reset { magic: a }) } else { Err(INVALID) },
             _ => Err(UNSUPPORTED),
         }
     }
@@ -271,6 +283,7 @@ mod tests {
             Call::VramUsed { epoch: 7 },
             Call::Telemetry { epoch: 0 },
             Call::Telemetry { epoch: 7 },
+            Call::Reset { magic: RESET_FORCED },
         ] {
             let wire = call.wire();
             assert_eq!(wire.opcode, OP);
@@ -285,7 +298,7 @@ mod tests {
         assert_eq!(Call::decode(Wire { opcode: OP - 1, args: [(VERSION << 32) | 1, 0, 0] }), Err(UNSUPPORTED));
         assert_eq!(Call::decode(Wire { opcode: OP, args: [(2 << 32) | 1, 0, 0] }), Err(UNSUPPORTED));
         assert_eq!(Call::decode(w(0, 0, 0)), Err(UNSUPPORTED));
-        assert_eq!(Call::decode(w(15, 0, 0)), Err(UNSUPPORTED));
+        assert_eq!(Call::decode(w(16, 0, 0)), Err(UNSUPPORTED));
         for bad in [
             w(OPEN, 1, 0),
             w(OPEN, 0, 1),
@@ -310,6 +323,8 @@ mod tests {
             assert_eq!(Call::decode(bad), Err(INVALID), "{bad:?}");
         }
         assert!(is_error(BUSY) && is_error(DENIED) && !is_error(u64::MAX - 16) && !is_error(0));
+        assert_eq!(Call::decode(w(RESET, 1, 0)), Err(INVALID));
+        assert_eq!(Call::decode(w(RESET, RESET_FORCED, 1)), Err(INVALID));
     }
 
     #[test]

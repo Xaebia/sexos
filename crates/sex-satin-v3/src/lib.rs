@@ -139,6 +139,16 @@ impl Context {
     }
 }
 
+/// Gives the lane back when the program is done with the GPU, not only when its
+/// window closes (x17 v604: a finished `zebra run` kept 2 GiB of VRAM until then, so
+/// the next program fell back to the CPU). Close comes before the pinned memory
+/// below is freed, so the GPU never sees freed pages.
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        let _ = call(v3::Call::Close { epoch: self.epoch });
+    }
+}
+
 impl Gpu {
     /// Opens a session (the first free program lane) with a compute and a bind context.
     pub fn open() -> Result<Gpu, &'static str> {
@@ -150,6 +160,11 @@ impl Gpu {
         };
         let bind = Context::create(epoch, v3::ENGINE_BIND)?;
         Ok(Gpu { epoch, compute, bind, next_va: VA_START, sysmem: Vec::new(), pieces: 0 })
+    }
+
+    /// Ends the session: the service takes everything back, a lost queue's lane too.
+    pub fn close(self) -> Result<(), &'static str> {
+        call(v3::Call::Close { epoch: self.epoch }).map(|_| ())
     }
 
     /// 16 MiB pieces (pins and VRAM allocations) the session holds.

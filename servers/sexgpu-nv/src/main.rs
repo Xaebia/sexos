@@ -351,7 +351,17 @@ fn nvk_info_epochs() -> Option<nvk_device_info::Epochs> {
 // Snapshot of PCI lease and BOOT0 observations made in this service lifetime.
 static NVK_IDENTITY: AtomicU64 = AtomicU64::new(0);
 
+/// The program the person is using (0: none), as the Shell last said (`FRONT_OP`).
+static FRONT_PROGRAM: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 fn reply_or_reject(message: sex_pdx::PdxMessage) {
+    // The Shell does not wait for a reply. Kept from any loop, so none is lost at start.
+    if message.type_id == n::FRONT_OP {
+        if let Some(pd) = n::front_program(message.type_id, [message.arg0, message.arg1, message.arg2], message.caller_pd) {
+            FRONT_PROGRAM.store(pd, Ordering::Relaxed);
+        }
+        return;
+    }
     if message.type_id == sex_pdx::power::OP_DEVICE_SLEEP && message.caller_pd == 0 {
         return;
     }
@@ -727,6 +737,11 @@ impl boot::Log for BootLog {
     }
 }
 
+/// Set when this run found the card powered off and waited for the power broker's
+/// WAKE (the dormant/hybrid entry). Only then can the broker power-cycle a card this
+/// service leaves dirty, so a forced reset (NVK v3 RESET) is refused otherwise.
+pub(crate) static BROKER_MANAGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     unsafe { ALLOCATOR.lock().init(core::ptr::addr_of_mut!(HEAP) as *mut u8, HEAP_BYTES); }
@@ -740,13 +755,27 @@ pub extern "C" fn _start() -> ! {
     // call at all) until the power broker reports it powered with WAKE.
     let state = c::lease(n::SLOT);
     let state = match state {
-        Ok(s) if !s.held && !s.powered => Ok(await_wake()),
+        Ok(s) if !s.held && !s.powered => {
+            BROKER_MANAGED.store(true, core::sync::atomic::Ordering::Relaxed);
+            Ok(await_wake())
+        }
         other => other,
     };
     match state {
         Ok(state) if !state.held => match c::lease_claim(n::SLOT, state.generation, false) {
             Ok(generation) => log!("[nvidia.lease] claimed=1 generation={} powered={} dirty={}",
                 generation, state.powered as u8, state.dirty as u8),
+            Err((status, generation)) if state.dirty => {
+                // A run before this one died holding the GPU (a forced reset, a hang
+                // the service ended): the lease stays refused until the power broker
+                // cuts the power. Wait dormant for its WAKE at the new generation;
+                // its RELEASE ask meanwhile is answered "not held", so it may cut.
+                log!("[nvidia.reset] phase=restarted dirty=1 status={} generation={} powered={} wanted={} next=await_power_cycle",
+                    status, generation, state.powered as u8, state.wanted as u8);
+                let woke = await_wake();
+                BROKER_MANAGED.store(true, core::sync::atomic::Ordering::Relaxed);
+                log!("[nvidia.reset] phase=power_cycled generation={}", woke.generation);
+            }
             Err((status, generation)) => {
                 log!("[nvidia.lease] claimed=0 status={} generation={} powered={} dirty={} wanted={}",
                     status, generation, state.powered as u8, state.dirty as u8, state.wanted as u8);
@@ -1448,7 +1477,7 @@ fn serve_until_release(
     let mut last_clients = 0u8;
     #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
     if let Some(rt) = nvk_rt.as_deref_mut() {
-        rt.service.set_live();
+        rt.set_live();
     }
     loop {
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
@@ -1456,7 +1485,7 @@ fn serve_until_release(
                 let asleep = m.arg0 == 1;
                 #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
                 if let Some(rt) = nvk_rt.as_deref_mut() {
-                    rt.service.set_irq_masked(bar0, asleep);
+                    rt.set_irq_masked(bar0, asleep);
                 }
                 if !asleep && !reset::check_bar0_health(bar0) {
                     let outcome = reset::handle_device_fault(reset::FaultKind::Bar0Lost, bar0);
@@ -1470,17 +1499,12 @@ fn serve_until_release(
             if m.type_id == n::v3::OP {
                 if let Some(rt) = nvk_rt.as_deref_mut() {
                     // A wait that must wait is answered below, on a later pass, so
-                    // other programs' calls go on meanwhile. (The fault lab resets
-                    // the lane inside its own held wait.)
-                    #[cfg(not(feature = "lab-nvk-fault-reset"))]
-                    if rt.service.defer_wait(&m) {
+                    // other programs' calls go on meanwhile.
+                    if rt.defer_wait(&m) {
                         continue;
                     }
-                    #[cfg(feature = "lab-nvk-fault-reset")]
-                    let value = rt.handle_with_lab_fault_reset(session, bar0, m);
-                    #[cfg(not(feature = "lab-nvk-fault-reset"))]
-                    let value = rt.service.handle(session, bar0, &mut rt.clock, m);
-                    let count = rt.service.active_client_count().min(31) as u8;
+                    let value = rt.handle(session, bar0, m);
+                    let count = rt.active_client_count().min(31) as u8;
                     if count != last_clients {
                         last_clients = count;
                         reset::report_client_holds(count);
@@ -1501,8 +1525,8 @@ fn serve_until_release(
                 && m.arg1 <= u64::from(u32::MAX)
             {
                 if let Some(rt) = nvk_rt.as_deref_mut() {
-                    rt.service.owner_exit(session, bar0, &mut rt.clock, m.arg0 as u32, m.arg1 as u32);
-                    let count = rt.service.active_client_count().min(31) as u8;
+                    rt.owner_exit(session, bar0, m.arg0 as u32, m.arg1 as u32);
+                    let count = rt.active_client_count().min(31) as u8;
                     if count != last_clients {
                         last_clients = count;
                         reset::report_client_holds(count);
@@ -1513,7 +1537,7 @@ fn serve_until_release(
             if m.type_id != n::RELEASE_OP { reply_or_reject(m); continue; }
             let held = c::lease(n::SLOT);
             #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
-            let holds = nvk_rt.as_ref().map_or(0, |rt| rt.service.active_client_count());
+            let holds = nvk_rt.as_ref().map_or(0, |rt| rt.active_client_count());
             #[cfg(not(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels"))))]
             let holds = 0usize;
             let valid = m.arg0 == n::RELEASE_VERSION && m.arg2 == 0
@@ -1531,8 +1555,7 @@ fn serve_until_release(
         let taken = sex_pdx::device::irq_take();
         #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
         if let Some(rt) = nvk_rt.as_deref_mut() {
-            rt.service.take_irq(bar0, taken);
-            rt.service.finish_waits(session, bar0, &mut rt.clock);
+            rt.tend(session, bar0, taken);
         }
         let _ = taken;
         if let Err(error) = session.poll_events(bar0, &mut Tsc, 64) {
@@ -1545,7 +1568,7 @@ fn serve_until_release(
         // While work is in flight the status pages stay current for programs that
         // only watch them, and the completion interrupt ends the short sleep.
         #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
-        if nvk_rt.as_deref_mut().is_some_and(|rt| rt.service.idle(bar0, &mut rt.clock)) {
+        if nvk_rt.as_deref_mut().is_some_and(|rt| rt.idle(bar0)) {
             continue;
         }
         if sex_pdx::sys_wait_self_ticks(sex_pdx::SELF_WAIT_MAX_TICKS).is_err() { park() }
