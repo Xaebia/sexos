@@ -1,0 +1,13 @@
+#version 460
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// Every texel of two layers and three levels of a texture, as the shader sees it.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Out { vec4 o[]; };
+layout(binding = 1) uniform sampler2DArray image;
+layout(push_constant) uniform Push { int level; int first; };
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    ivec3 n = textureSize(image, level);
+    o[first + i] = texelFetch(image, ivec3(i % n.x, i / n.x % n.y, i / (n.x * n.y) % n.z), level);
+}
