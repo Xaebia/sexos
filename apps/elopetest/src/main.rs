@@ -10,6 +10,8 @@
 //! - `seal`: one flipped bit on the way must be seen by the GPU and read again.
 //! Before each way the target is filled with a pattern, and after it the first, middle
 //! and last MiB are copied back and compared with an ordinary read of the file.
+//! `run elopetest @/path/to/a/big/file 5` instead ends the program 5 ms into a direct
+//! read, with the drive still writing into its memory: nothing else may notice.
 //! Receipts: `[elopetest] ...`.
 #![no_std]
 #![no_main]
@@ -17,6 +19,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use sex_app::files::direct;
 use sex_elope::sexos::{buffers, slots, File};
 use sex_elope::{Elope, Got, Report, Source};
@@ -192,12 +195,46 @@ impl Bench<'_> {
     }
 }
 
+/// Ends the program `cycles` after a worker asked for a direct read into `slot`, which
+/// the GPU service has pinned as well.
+fn leave(path: &[u8], slot: &Region, cycles: u64) -> ! {
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    static DONE: AtomicBool = AtomicBool::new(false);
+    let (path, at) = (path.to_vec(), slot.cpu as usize);
+    let worker = sex_app::thread::spawn(move || {
+        // SAFETY: the whole slot is this program's memory, and only this worker uses it.
+        let out = unsafe { core::slice::from_raw_parts_mut(at as *mut u8, SLOT as usize) };
+        let mut sums = alloc::vec![0u8; (SLOT / 4096 * 8) as usize];
+        ASKED.store(true, Ordering::Release);
+        let _ = direct::read_raw(&path, 0, out, &mut sums);
+        DONE.store(true, Ordering::Release);
+    });
+    if worker.is_err() {
+        stop("leave", "no worker");
+    }
+    while !ASKED.load(Ordering::Acquire) {
+        sex_pdx::sys_yield();
+    }
+    let t = tsc();
+    while tsc() - t < cycles {
+        core::hint::spin_loop();
+    }
+    sex_pdx::serial_record!("[elopetest] leaving after_kcycles={} read_done={}", (tsc() - t) >> 10, DONE.load(Ordering::Acquire) as u8);
+    sex_pdx::task_finish(0)
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let (t0, k0) = (tsc(), sex_pdx::get_ticks());
     let mut buf = [0u8; sex_pdx::fs::ARGS_MAX];
     let n = direct::args(&mut buf);
-    let path = buf[..n].trim_ascii();
+    let mut path = buf[..n].trim_ascii();
+    let mut leave_after = None;
+    if let Some(at) = path.iter().rposition(|&b| b == b' ') {
+        if let Some(ms) = core::str::from_utf8(&path[at + 1..]).ok().and_then(|t| t.parse::<u64>().ok()) {
+            (path, leave_after) = (path[..at].trim_ascii(), Some(ms));
+        }
+    }
     if path.is_empty() {
         stop("args", "name a file of 8 MiB or more, as @/models/x.gguf");
     }
@@ -213,6 +250,9 @@ pub extern "C" fn _start() -> ! {
     let mut gpu = Gpu::open().unwrap_or_else(|e| stop("open", e));
     let arena = gpu.sysmem((ARENA + MIB) / 4096).unwrap_or_else(|e| stop("arena", e));
     let slots = slots(&mut gpu, SLOTS, SLOT).unwrap_or_else(|e| stop("slots", e));
+    if let Some(ms) = leave_after {
+        leave(path, &slots[0], ms * (tsc() - t0) / (sex_pdx::get_ticks() - k0).max(1));
+    }
     let k1 = sex_pdx::get_ticks();
     let to = gpu.vram(bytes / 4096).unwrap_or_else(|e| stop("vram", e));
     let vram_ms = sex_pdx::get_ticks() - k1;
