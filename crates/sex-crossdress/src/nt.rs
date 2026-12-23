@@ -142,7 +142,10 @@ pub fn syscall(p: &mut WinProcess, number: u32, regs: &Regs, host: &mut impl Hos
         "NtQueryVirtualMemory" => query_memory(p, a[0], a[1], a[2] as u32, a[3], a[4], a[5]),
         "NtQuerySystemTime" => match put(p, a[0], EPOCH_FILETIME + host.now_ms() * 10_000) { Some(()) => STATUS_SUCCESS, None => STATUS_ACCESS_VIOLATION },
         "NtQueryPerformanceCounter" => {
-            let ok = put(p, a[0], host.now_ms() * 1000).is_some() && (a[1] == 0 || put(p, a[1], 1_000_000).is_some());
+            // In 100 ns units: Wine's RtlQueryPerformanceFrequency never asks, it
+            // answers 10,000,000. (A counter in microseconds made every program that
+            // times itself with it run ten times too slowly.)
+            let ok = put(p, a[0], host.now_100ns()).is_some() && (a[1] == 0 || put(p, a[1], 10_000_000).is_some());
             if ok { STATUS_SUCCESS } else { STATUS_ACCESS_VIOLATION }
         }
         "NtClose" => { p.nt.closed(a[0]); p.nt.handles.remove(&a[0]); STATUS_SUCCESS }

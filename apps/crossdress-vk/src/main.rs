@@ -313,7 +313,7 @@ impl Platform for Nvk {
     }
 }
 
-struct Program { machine: u64, bridge: Bridge, nvk: Nvk, line: Vec<u8>, given: u64, given_to: u64, cost: Cost, swap: (u64, u64, u64), waits: (u64, u64), lend_error: Option<u64>, t0: u64, sound: Option<sex_std::sex_app::sound::Sound>, sound_rate: u32, sound_dropped: u64 }
+struct Program { machine: u64, bridge: Bridge, nvk: Nvk, line: Vec<u8>, given: u64, given_to: u64, cost: Cost, swap: (u64, u64, u64), waits: (u64, u64), fine: Option<(u64, std::time::Instant)>, lend_error: Option<u64>, t0: u64, sound: Option<sex_std::sex_app::sound::Sound>, sound_rate: u32, sound_dropped: u64 }
 
 impl Program {
     fn finish_line(&mut self) {
@@ -395,7 +395,21 @@ impl Host for Program {
         }
     }
     fn now_ms(&mut self) -> u64 { sex_std::sex_pdx::get_ticks().saturating_sub(self.t0) }
-    fn sleep(&mut self, ms: u32) { let _ = sex_std::sex_pdx::sys_wait_self_ticks((ms as u64).clamp(1, 64)); }
+    // The millisecond clock, made finer with the time since the first ask.
+    fn now_100ns(&mut self) -> u64 {
+        let ms = self.now_ms();
+        let (base, since) = *self.fine.get_or_insert((ms, std::time::Instant::now()));
+        let fine = base * 10_000 + since.elapsed().as_nanos() as u64 / 100;
+        // Never apart from the millisecond clock by more than a few milliseconds.
+        fine.clamp((ms * 10_000).saturating_sub(20_000), ms * 10_000 + 29_999)
+    }
+    // A message left in this program's inbox ends the kernel's wait at once, so the
+    // window's messages are taken first: else every sleep returns early and the program
+    // spins while the cell's threads wait.
+    fn sleep(&mut self, ms: u32) {
+        take_window_events(unsafe { &mut *self.nvk.window });
+        let _ = sex_std::sex_pdx::sys_wait_self_ticks((ms as u64).clamp(1, 64));
+    }
     fn keep_going(&mut self) -> bool { SLICES.fetch_add(1, Relaxed); self.lend_error.is_none() && CLOSED.load(Relaxed) == 0 }
     // A Vulkan wait that is not over: the cell's other threads run, then it is asked again.
     fn callback_again(&mut self) -> Option<u32> { self.bridge.retry_ms.take() }
@@ -638,7 +652,7 @@ fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>
     }
     stage(2);
     let machine = vm::create().map_err(|s| format!("vm create status={s}"))?;
-    let mut p = Program { machine, bridge: { let mut b = Bridge::new(); b.poll_waits = wine.is_some(); b }, nvk: Nvk { window, surfaces: 0 }, line: Vec::new(), given: 0, given_to: 0, waits: (0, 0), cost: Cost::default(), swap: (0, 0, 0), lend_error: None, sound: None, sound_rate: 0, sound_dropped: 0, t0: sex_std::sex_pdx::get_ticks() };
+    let mut p = Program { machine, bridge: { let mut b = Bridge::new(); b.poll_waits = wine.is_some(); b }, nvk: Nvk { window, surfaces: 0 }, line: Vec::new(), given: 0, given_to: 0, waits: (0, 0), fine: None, cost: Cost::default(), swap: (0, 0, 0), lend_error: None, sound: None, sound_rate: 0, sound_dropped: 0, t0: sex_std::sex_pdx::get_ticks() };
     let result = (|| {
         stage(3);
         let pages = proc.cell.ram.len() / memory::PAGE;
