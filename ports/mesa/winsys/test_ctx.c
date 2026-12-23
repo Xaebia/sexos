@@ -14,6 +14,7 @@ struct model {
    uint64_t blocked_on;   /* point of the other context this batch waits for */
    unsigned execs, binds, waits;
    uint64_t bound_bytes;
+   uint32_t bind_flags;   /* of the newest BIND */
 };
 static struct model A, B;
 
@@ -27,7 +28,7 @@ static void serve(struct model *m, struct model *other)
       memcpy(&r, &m->ring.records[m->status.head % SEXOS_NVK3_RECORDS], sizeof(r));
       switch (r.op) {
       case SEXOS_NVK3_EXEC: m->execs++; break;
-      case SEXOS_NVK3_BIND: m->binds++; m->bound_bytes += r.w[3]; break;
+      case SEXOS_NVK3_BIND: m->binds++; m->bound_bytes += r.w[3]; m->bind_flags = r.flags; break;
       case SEXOS_NVK3_UNBIND: case SEXOS_NVK3_SPARSE: break;
       case SEXOS_NVK3_WAIT:
          /* Unknown context or unsealed point: refused, context lost. */
@@ -77,7 +78,7 @@ int main(void)
    /* Bad requests never reach the ring. */
    assert(sexos_nvk_ctx_exec(&a, 0x120000002, 64, false) == SEXOS_NVK_INVALID);
    assert(sexos_nvk_ctx_exec(&a, 0x120000000, 1u << 23, false) == SEXOS_NVK_INVALID);
-   assert(sexos_nvk_ctx_bind(&a, 0x120000000, &big, 0, (40u << 20) + 4096, 0) == SEXOS_NVK_INVALID);
+   assert(sexos_nvk_ctx_bind(&a, 0x120000000, &big, 0, (40u << 20) + 4096, 0, false) == SEXOS_NVK_INVALID);
    assert(sexos_nvk_ctx_unbind(&a, 0x120000100, 4096) == SEXOS_NVK_INVALID);
    assert(!a.open_batch);
 
@@ -90,9 +91,17 @@ int main(void)
     * object becomes three records, then a signal on a fence. */
    struct sexos_nvk_sync fence;
    sexos_nvk_sync_init(&fence, 0);
-   assert(sexos_nvk_ctx_bind(&a, 0x120000000, &big, 0, 40u << 20, 0) == SEXOS_NVK_OK);
+   assert(sexos_nvk_ctx_bind(&a, 0x120000000, &big, 0, 40u << 20, 6, true) == SEXOS_NVK_OK);
    assert(sexos_nvk_ctx_signal(&a, &fence, 1) == SEXOS_NVK_OK);
    assert(A.binds == 3 && A.bound_bytes == 40u << 20 && sexos_nvk_sync_value(&fence) == 1);
+   /* Caching is asked for only where the service knows it, and only for memory that may be. */
+   assert(A.bind_flags == 6);
+   A.status.flags = SEXOS_NVK3_STATUS_CACHED_BINDS;
+   uint64_t point;
+   assert(sexos_nvk_ctx_bind(&a, 0x120000000, &big, 0, 4096, 6, true) == SEXOS_NVK_OK);
+   assert(sexos_nvk_ctx_seal(&a, &point) == SEXOS_NVK_OK && A.bind_flags == (6 | SEXOS_NVK3_BIND_CACHED));
+   assert(sexos_nvk_ctx_bind(&a, 0x120000000, &big, 0, 4096, 6, false) == SEXOS_NVK_OK);
+   assert(sexos_nvk_ctx_seal(&a, &point) == SEXOS_NVK_OK && A.bind_flags == 6);
 
    /* B waits for work on A that the GPU has not finished: B's batch is
     * held behind it and completes only after A does. */
@@ -136,7 +145,7 @@ int main(void)
    b_runs = false;
    assert(sexos_nvk_ctx_signal(&b, &late, 1) == SEXOS_NVK_OK);
    B.status.lost = SEXOS_NVK3_LOST_FAULT;
-   uint64_t point;
+   point = 0;
    assert(sexos_nvk_ctx_exec(&b, 0x120000000, 64, false) == SEXOS_NVK_LOST);
    assert(sexos_nvk_ctx_seal(&b, &point) == SEXOS_NVK_LOST);
    sexos_nvk_ctx_finish(&b);

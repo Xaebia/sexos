@@ -179,7 +179,8 @@ nvkmd_sexos_ctx_bind(struct nvkmd_ctx *_ctx, struct vk_object_base *log_obj,
       if (binds[i].op == NVKMD_BIND_OP_BIND) {
          s = sexos_nvk_ctx_bind(&ctx->ctx, addr, &nvkmd_sexos_mem(binds[i].mem)->mem,
                                 binds[i].mem_offset_B, binds[i].range_B,
-                                binds[i].va->pte_kind);
+                                binds[i].va->pte_kind,
+                                binds[i].mem->flags & NVKMD_MEM_CLIENT);
       } else {
          s = sexos_nvk_ctx_unbind(&ctx->ctx, addr, binds[i].range_B);
       }
@@ -392,7 +393,8 @@ nvkmd_sexos_va_bind_mem(struct nvkmd_va *_va, struct vk_object_base *log_obj,
    return dev_bind_now(dev, log_obj,
                        sexos_nvk_ctx_bind(&dev->bind->ctx, _va->addr + va_offset_B,
                                           &nvkmd_sexos_mem(_mem)->mem, mem_offset_B,
-                                          range_B, _va->pte_kind));
+                                          range_B, _va->pte_kind,
+                                          _mem->flags & NVKMD_MEM_CLIENT));
 }
 
 static VkResult

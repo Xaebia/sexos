@@ -50,7 +50,7 @@ mkdir "$out/bitview" "$out/crt"
 python3 - "$out/bitview/Cargo.toml" "$src" "$repo" <<'PY'
 import json, pathlib, sys
 pathlib.Path(sys.argv[1]).write_text('[package]\nname="bitview"\nversion="0.0.0"\nedition="2021"\n'
-    '[lib]\npath=' + json.dumps(sys.argv[2] + '/src/nouveau/compiler/bitview/lib.rs') + '\n'
+    '[lib]\npath=' + json.dumps(sys.argv[2] + '/src/util/rust/bitview.rs') + '\n'
     '[dependencies]\nsex-std={path=' + json.dumps(sys.argv[3] + '/crates/sex-std') + '}\n'
     '[[bin]]\nname="bitview-smoke"\npath="main.rs"\n')
 PY

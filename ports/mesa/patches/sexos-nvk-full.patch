@@ -2569,6 +2569,29 @@ index 5359e663adbe217c4efb37f6d40520fb279d96ee..1b5c8db0713850b861249d260a275be1
 +void nvk_device_finish_accel_struct_build_state(struct nvk_device *dev);
 +
  #endif
+diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_device_memory.c
+index c035c4712694b436dd4c74b6338ce2ea3310b5c3..62e97bab2d33b79cc86cefdd27d2ebaeb235fdb8 100644
+--- a/src/nouveau/vulkan/nvk_device_memory.c
++++ b/src/nouveau/vulkan/nvk_device_memory.c
+@@ -204,7 +204,8 @@ nvk_AllocateMemory(VkDevice device,
+    }
+ 
+    const enum nvkmd_mem_flags flags =
+-      nvk_memory_type_flags(type, handle_types, pinned_to_vram);
++      nvk_memory_type_flags(type, handle_types, pinned_to_vram) |
++      NVKMD_MEM_CLIENT;
+ 
+    const uint64_t aligned_size =
+       align64(pAllocateInfo->allocationSize, alignment);
+@@ -224,7 +225,7 @@ nvk_AllocateMemory(VkDevice device,
+       /* We can't really assert anything for dma-bufs because they could come
+        * in from some other device.
+        */
+-      assert(!(flags & ~mem->mem->flags & ~NVKMD_MEM_PLACEMENT_FLAGS));
++      assert(!(flags & ~mem->mem->flags & ~(NVKMD_MEM_PLACEMENT_FLAGS | NVKMD_MEM_CLIENT)));
+    } else if (pte_kind != 0 || tile_mode != 0) {
+       result = nvkmd_dev_alloc_tiled_mem(dev->nvkmd, &dev->vk.base,
+                                          aligned_size, alignment,
 diff --git a/src/nouveau/vulkan/nvk_instance.c b/src/nouveau/vulkan/nvk_instance.c
 index ce217ce2a2f578e8b458a83650bb91904b2036a9..b77135db03d389e614b35df8120224223a7a7a8a 100644
 --- a/src/nouveau/vulkan/nvk_instance.c
@@ -6982,6 +7005,24 @@ index 3dacb0aeab084a1f90b67d9115a696fad1baa67a..65cdc2a42cc3e36f019c8c5787e1b4e2
  
  VkResult MUST_CHECK
  nvkmd_dev_alloc_mem(struct nvkmd_dev *dev,
+diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.h b/src/nouveau/vulkan/nvkmd/nvkmd.h
+index 06f602f856443272aa80cf38efe55714f39df978..903e28641c9ae8e9402f75c5516440e7c79c0fa0 100644
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.h
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
+@@ -55,6 +55,13 @@ enum nvkmd_mem_flags {
+ 
+    /** This memory object has coherent CPU maps */
+    NVKMD_MEM_COHERENT   = 1 << 5,
++
++   /** Memory the application allocated (VkDeviceMemory)
++    *
++    * The CPU and the GPU see each other's writes to it only from one submit
++    * to the next, so the kernel may let GPU caches keep system memory.
++    */
++   NVKMD_MEM_CLIENT     = 1 << 6,
+ };
+ 
+ #define NVKMD_MEM_PLACEMENT_FLAGS \
 diff --git a/src/util/log.c b/src/util/log.c
 index b594a8f8c30b7c70e3f53ed644a71179e6ae9025..1acef3583e907570bdf28bc322886aa1d9ea79af 100644
 --- a/src/util/log.c
