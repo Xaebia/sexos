@@ -6889,7 +6889,14 @@ pub extern "C" fn _start() -> ! {
                     if outcome.needs_repaint {
                         needs_surface_redraw = true;
                     }
-                    let _ = sex_pdx::pdx_reply(msg.caller_pd, outcome.status);
+                    // Organza draws this image straight from GPU memory: the program skips
+                    // its copy into the window page (it still shows the page's size).
+                    let status = if outcome.status == vk_swapchain::STATUS_OK && organza_out::composes_image(msg.caller_pd) {
+                        vk_swapchain::STATUS_COMPOSED
+                    } else {
+                        outcome.status
+                    };
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, status);
                 }
                 // The Shell's old window snapshot (OP_DISPLAY_SET_SNAPSHOT), still sent on every
                 // key and focus change: Display places windows from surface messages, so it is

@@ -25,8 +25,13 @@ pub const ON: bool = cfg!(feature = "organza-desktop");
 const RUNS: usize = 4096;
 
 #[derive(Clone, Copy)]
-struct Source { k: u16, page: u8, base: u64, width: usize, height: usize }
-impl Source { const EMPTY: Source = Source { k: 0, page: 0, base: 0, width: 0, height: 0 }; }
+struct Source { k: u16, page: u8, base: u64, width: usize, height: usize, image: Option<Image> }
+impl Source { const EMPTY: Source = Source { k: 0, page: 0, base: 0, width: 0, height: 0, image: None }; }
+
+/// A program's own GPU image shown in its window instead of its pixel page
+/// (a Vulkan swapchain image): Organza reads it straight from GPU memory.
+#[derive(Clone, Copy)]
+struct Image { program: u32, object: u32, offset: u64, stride: u32 }
 
 struct Frame {
     fb: *mut u32,
@@ -91,17 +96,36 @@ pub fn record_program_row(row: *mut u32, y: usize, from: usize, to: usize, src: 
     let off = ((src as u64 - base) / 4) as usize;
     let (sx, sy) = (off % pw, off / pw);
     if sy >= ph || sx + (to - from) > pw { return false; }
-    let Some(source) = source_slot(f, k, page, base, pw, ph) else { stat(S_REFUSED, 1); return false };
+    let image = shown_image(owner_pd, pw, ph);
+    let Some(source) = source_slot(f, k, page, base, pw, ph, image) else { stat(S_REFUSED, 1); return false };
     let run = Run { y: y as u16, x0: from as u16, x1: to as u16, source, sx: sx as u16, sy: sy as u16 };
     if f.runs.push(run) { stat(S_RUNS, 1); true } else { stat(S_REFUSED, 1); false }
 }
 
-fn source_slot(f: &mut Frame, k: usize, page: u8, base: u64, width: usize, height: usize) -> Option<u8> {
+/// The swapchain image `owner_pd` presented last, when it has the window page's
+/// size and the GPU link is up (else the page, which the program then fills).
+fn shown_image(owner_pd: u32, width: usize, height: usize) -> Option<Image> {
+    if !link::enabled() || !link::ready() { return None; }
+    let i = unsafe { (*core::ptr::addr_of!(crate::VK_SWAPCHAINS)).shown_image(owner_pd) }?;
+    (i.width as usize == width && i.height as usize == height && i.stride_bytes % 64 == 0 && i.offset <= u32::MAX as u64)
+        .then_some(Image { program: owner_pd, object: i.object, offset: i.offset, stride: i.stride_bytes })
+}
+
+/// Whether Organza draws `owner_pd`'s presented image now: the present reply tells
+/// the program it need not copy the image into its window page.
+pub fn composes_image(owner_pd: u32) -> bool {
+    if !ON { return false; }
+    let (w, h) = sex_pdx::pixel_region::index_of(owner_pd)
+        .map_or((0, 0), |k| unsafe { (*core::ptr::addr_of!(crate::PIXEL_SIZE))[k] });
+    (unsafe { CHECKED }) >= CHECK_FRAMES && shown_image(owner_pd, w, h).is_some()
+}
+
+fn source_slot(f: &mut Frame, k: usize, page: u8, base: u64, width: usize, height: usize, image: Option<Image>) -> Option<u8> {
     if let Some(i) = f.sources[..f.nsrc].iter().position(|s| s.k as usize == k && s.page == page && s.base == base) {
         return Some(i as u8);
     }
     if f.nsrc == f.sources.len() { return None; }
-    f.sources[f.nsrc] = Source { k: k as u16, page, base, width, height };
+    f.sources[f.nsrc] = Source { k: k as u16, page, base, width, height, image };
     f.nsrc += 1;
     Some((f.nsrc - 1) as u8)
 }
@@ -169,6 +193,8 @@ fn check(f: &Frame) -> bool {
     let (mut words, mut same_rgb, mut same_all) = (0u64, 0u64, 0u64);
     for r in f.runs.runs() {
         let s = f.sources[r.source as usize];
+        // A program image is not in Display's reach: the window page check covers the link.
+        if s.image.is_some() { continue; }
         let src = (s.base as *const u32).wrapping_add(r.sy as usize * s.width + r.sx as usize);
         let out = unsafe { f.fb.add(r.y as usize * f.w + r.x0 as usize) };
         for i in 0..r.width() {
@@ -227,6 +253,12 @@ mod link {
         let mut wire = [WireSource { kind: SourceKind::AppPage, row: 0, page: 0, opaque: true, width: 0, height: 0, pitch: 0, va: 0, program: 0, offset: 0 };
             organza::wire::MAX_SOURCES];
         for (o, s) in wire.iter_mut().zip(sources) {
+            if let Some(i) = s.image {
+                *o = WireSource { kind: SourceKind::ClientImage, row: s.k, page: 0, opaque: true,
+                    width: s.width as u16, height: s.height as u16, pitch: i.stride, va: i.object as u64,
+                    program: i.program, offset: i.offset as u32 };
+                continue;
+            }
             let Some((program, va)) = offer(s) else { return false };
             *o = WireSource { kind: SourceKind::AppPage, row: s.k, page: s.page, opaque: true,
                 width: s.width as u16, height: s.height as u16, pitch: (s.width * 4) as u32, va, program, offset: 0 };
