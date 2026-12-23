@@ -894,6 +894,28 @@ impl DynamicVas {
         }
     }
 
+    /// [`Self::map_coherent`] for a program's own memory, which the GPU's L2 cache may keep.
+    /// Without that every read crosses PCIe again (x17 v632: 1.8 us for each of 3,073 cubes
+    /// that share 36 corners). See [`pte::cached`] for what its batches need.
+    ///
+    /// # Safety
+    /// As [`Self::map_coherent`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn map_cached(
+        &mut self,
+        mmio: &mut impl Mmio,
+        clock: &mut impl Clock,
+        va: u64,
+        pages: u64,
+        device_start: u64,
+        owned_iova: Range<u64>,
+        kind: u8,
+    ) -> Result<(), &'static str> {
+        unsafe {
+            self.map_leaves(mmio, clock, Aperture::CoherentSystem, Access::ReadWrite, true, va, pages, device_start, owned_iova, kind)
+        }
+    }
+
     /// Map `pages` local GDDR6 VRAM pages starting at `phys_start` (within `owned_vram`)
     /// at `[va, va + pages * 4096)` with GP100 PTE `kind`, then invalidate the GPU TLB.
     ///
@@ -934,12 +956,30 @@ impl DynamicVas {
         unsafe { self.map_aperture(mmio, clock, aperture, Access::ReadOnly, va, pages, start, owned, kind) }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn map_aperture(
         &mut self,
         mmio: &mut impl Mmio,
         clock: &mut impl Clock,
         aperture: Aperture,
         access: Access,
+        va: u64,
+        pages: u64,
+        phys_start: u64,
+        owned: Range<u64>,
+        kind: u8,
+    ) -> Result<(), &'static str> {
+        unsafe { self.map_leaves(mmio, clock, aperture, access, false, va, pages, phys_start, owned, kind) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn map_leaves(
+        &mut self,
+        mmio: &mut impl Mmio,
+        clock: &mut impl Clock,
+        aperture: Aperture,
+        access: Access,
+        cached: bool,
         va: u64,
         pages: u64,
         phys_start: u64,
@@ -961,7 +1001,7 @@ impl DynamicVas {
                     access,
                     kind,
                 ) {
-                    Some(v) => batch[j] = v,
+                    Some(v) => batch[j] = if cached { pte::cached(v) } else { v },
                     None => {
                         res = Err("leaf");
                         break;
@@ -1301,6 +1341,11 @@ mod tests {
             mmio.read64(leaf_phys),
             pte::program_leaf(Aperture::CoherentSystem, iova.clone(), iova.start, Access::ReadWrite, 6).unwrap()
         );
+
+        // A program's own memory differs only in that the L2 cache may keep it.
+        unsafe { vas.map_cached(&mut mmio, &mut clock, mesa_va, 1, iova.start, iova.clone(), 6) }.unwrap();
+        assert_eq!(mmio.read64(leaf_phys), pte::program_leaf(Aperture::CoherentSystem, iova.clone(), iova.start, Access::ReadWrite, 6).unwrap() ^ 1 << 3);
+        unsafe { vas.map_coherent(&mut mmio, &mut clock, mesa_va, 1, iova.start, iova.clone(), 6) }.unwrap();
 
         // 3. Sparse on/off sets SPARSE_LEAF on unbacked pages without touching mapped ones.
         unsafe {

@@ -271,6 +271,8 @@ struct ServiceGpu<'s, 'a, 'x, 'y> {
     published: [bool; MAX_CONTEXTS],
     /// Milliseconds this kick spent waiting in room() for the GPU to fetch.
     room_ms: u64,
+    /// The batch being staged has begun with [`push::forget_cpu_memory`].
+    batch_open: bool,
     /// The serve loop resumes parked batches (`resume_parked`).
     may_park: bool,
 }
@@ -371,11 +373,11 @@ const PROBE_MS: u64 = 1_000;
 const WAIT_SLEEP_MS: u64 = 2;
 
 impl Gpu for ServiceGpu<'_, '_, '_, '_> {
-    /// One entry and the batch's release fit. If not, what is staged goes to the GPU so
+    /// One entry and what goes around a batch fit. If not, what is staged goes to the GPU so
     /// that it makes room, and the batch goes on when the serve loop comes round again:
     /// the other programs' calls are not kept waiting for this one's full ring.
     fn has_room(&mut self) -> bool {
-        if !self.may_park || !matches!(self.channel.has_room(self.bar0, 2), Ok(false)) {
+        if !self.may_park || !matches!(self.channel.has_room(self.bar0, 4), Ok(false)) {
             return true; // room, or an error that room() reports
         }
         // SAFETY: as in `room`.
@@ -390,6 +392,12 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
             return Err(());
         }
         let entry = push::exec_entry(va, bytes, no_prefetch).ok_or(())?;
+        if !self.batch_open {
+            // The program wrote its data before it handed the batch over.
+            self.room()?;
+            self.channel.stage_service(self.bar0, &push::forget_cpu_memory()).map_err(|_| ())?;
+            self.batch_open = true;
+        }
         self.room()?;
         self.channel.stage_entry(self.bar0, entry).map_err(|_| ())
     }
@@ -419,6 +427,9 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
         let va = self.channel.release_va_for(k).ok_or(())?;
         let payload = ctx.base.wrapping_add(point as u32);
         let words = push::release(va, u64::from(payload)).ok_or(())?;
+        self.room()?;
+        self.channel.stage_service(self.bar0, &push::write_back()).map_err(|_| ())?;
+        self.batch_open = false;
         self.room()?;
         self.channel.stage_service(self.bar0, &words).map_err(|_| ())?;
         // SAFETY: every staged entry names mapped pages whose bindings stay
@@ -485,7 +496,7 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
             }
         } else {
             unsafe {
-                self.vas.map_coherent(
+                self.vas.map_cached(
                     self.bar0,
                     self.clock,
                     va,
@@ -1607,6 +1618,7 @@ impl<'a> Service<'a> {
             sealed,
             published: [false; MAX_CONTEXTS],
             room_ms: 0,
+            batch_open: false,
             may_park: self.live,
         };
         let started = sex_pdx::get_ticks();

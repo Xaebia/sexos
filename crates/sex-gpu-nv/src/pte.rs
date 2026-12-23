@@ -64,6 +64,13 @@ pub fn program_leaf(
     Some(word | (u64::from(kind) << 56))
 }
 
+/// `leaf` for CPU memory, with the GPU's L2 cache allowed to keep it (`VOL = 0`, bit 3).
+/// Whoever maps it must drop those lines before work that reads what the CPU has written
+/// since, and write them back before the CPU reads (`nvk_queue::push`).
+pub const fn cached(leaf: u64) -> u64 {
+    leaf & !(1 << 3)
+}
+
 /// GA104 big-page size (64 KiB, `gp100_vmm_desc_16`).
 pub const BIG_PAGE_BYTES: u64 = 65536;
 
