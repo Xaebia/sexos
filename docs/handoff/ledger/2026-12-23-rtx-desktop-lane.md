@@ -11,5 +11,13 @@ rendered it. The share ends before the program's unpin, free, close or exit take
 back. `is_shared(id)` says whether one is still there; numbers are never used twice. If
 taking one out fails, the desktop's lane is stopped rather than left with the view.
 
+`rendered(pd, token, point)` says from a memory read whether a program's frame is finished, so
+the serve loop, which the completion interrupt wakes, can draw it without asking anyone. The
+desktop's queue does not wait for a game on the GPU: a game that needs 50 ms for a frame would
+hold up every other window for as long.
+
+With the desktop's lane open the interleave levels move down by one: desktop high, front
+program medium, other programs and the memory washer low.
+
 Nothing calls `share` yet: Display and Mesa's window system come from the game-frames thread.
 Contains PR 1674. Host tested; not run on the x17.

@@ -1131,6 +1131,17 @@ impl LiveNvkV3<'static> {
         Ok(self.shares.add(share))
     }
 
+    /// Whether the GPU has finished `point` of this program's own context. None: the context
+    /// is gone or lost, so the point may never come. A memory read, cheap on every pass: the
+    /// serve loop is woken by the completion interrupt, so the desktop can draw a frame the
+    /// moment it is ready without the program or Display being asked.
+    #[cfg(feature = "organza-service")]
+    #[allow(dead_code)] // Display's frames use it next.
+    pub(super) fn rendered(&self, pd: u32, token: u64, point: u64) -> Option<bool> {
+        self.lanes.iter().find(|lane| lane.state == LaneState::Live && lane.service.serves(pd))?
+            .service.rendered(pd, token, point)
+    }
+
     #[cfg(feature = "organza-service")]
     #[allow(dead_code)]
     pub(super) fn is_shared(&self, id: u64) -> bool {
@@ -1269,8 +1280,16 @@ impl LiveNvkV3<'static> {
             return;
         }
         let front = super::FRONT_PROGRAM.load(super::Ordering::Relaxed);
+        let (front_level, other_level) = (rm::INTERLEAVE_HIGH, rm::INTERLEAVE_MEDIUM);
+        // The desktop's lane is above every program, so that a busy game cannot delay it.
+        #[cfg(feature = "organza-service")]
+        let (front_level, other_level) = if self.desktop.as_ref().is_some_and(|lane| lane.state == LaneState::Live) {
+            (rm::INTERLEAVE_MEDIUM, rm::INTERLEAVE_LOW)
+        } else {
+            (front_level, other_level)
+        };
         let programs = self.lanes.iter_mut().map(|lane| {
-            let level = if front != 0 && lane.service.serves(front) { rm::INTERLEAVE_HIGH } else { rm::INTERLEAVE_MEDIUM };
+            let level = if front != 0 && lane.service.serves(front) { front_level } else { other_level };
             (lane, level)
         });
         let washer = self.washer.iter_mut().map(|lane| (lane, rm::INTERLEAVE_LOW));

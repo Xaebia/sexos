@@ -2096,6 +2096,17 @@ impl Service<'_> {
         self.pins.get(object).filter(|pin| pin.caller == pd)
     }
 
+    /// Whether `point` of `pd`'s context is done; None when the context is gone or lost.
+    pub(super) fn rendered(&self, pd: u32, token: u64, point: u64) -> Option<bool> {
+        let (k, slot) = (0..MAX_CONTEXTS).find_map(|k| {
+            self.contexts[k].filter(|c| c.token == token && c.owner_pd == pd).map(|c| (k, c.slot))
+        })?;
+        if self.dead || self.queues.lost(slot).unwrap_or(1) != 0 {
+            return None;
+        }
+        Some(self.completed(k) >= point)
+    }
+
     /// Maps memory another lane's program owns, read only. The caller keeps the list and
     /// unmaps it before that memory goes back.
     pub(super) fn map_shared(&mut self, bar0: &mut Bar0, clock: &mut GuardClock, va: u64,
