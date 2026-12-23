@@ -38,6 +38,8 @@ jobs:
         path: ${{ runner.temp }}/sexos-image
         compression-level: 0
         retention-days: 3
+    - name: Start the NVIDIA entry (no kernel panic)
+      run: python3 scripts/x17/nvidia_entry_boot.py --iso sexos-v1.0.0.iso --out "$RUNNER_TEMP/sexos-runtime/nvidia-entry"
     - name: Keep the entrypoint gate's evidence
       if: ${{ !cancelled() }}
       uses: actions/upload-artifact@v4
