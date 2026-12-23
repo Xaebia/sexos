@@ -122,7 +122,89 @@ pub extern "C" fn _start() -> ! {
     if final_digest != EXPECT_BRANCH[2] {
         fail("final digest", final_digest);
     }
-    sex_pdx::task_finish(0)
+
+    // ---- L1: two persistent leaf worlds over the same record window. ----
+    // Restore the initial three pages, then fork. World 0 returns 0 from the
+    // fork syscall; world 1 wakes at the same instruction with rax = 1. Each
+    // world writes three times (COW), switches to the other world, and checks
+    // that its own digest survived the switch while the other world began at
+    // the initial digest.
+    set_u64(0, SEED);
+    set_u64(4096, SEED ^ 1);
+    set_u64(8192, SEED ^ 2);
+    let l1_initial = digest();
+    if l1_initial != EXPECT_INITIAL {
+        fail("L1 initial digest", l1_initial);
+    }
+    sex_pdx::serial_record!("[worldprobe.l1.init] digest={:#x}", l1_initial);
+
+    let world = unsafe { w::sys_world(w::OP_FORK, 0) };
+    if w::is_error(world) {
+        fail("fork", world);
+    }
+    if world >= 2 {
+        fail("fork returned world", world);
+    }
+    let start = digest();
+    if start != EXPECT_INITIAL {
+        fail("fork start state", start);
+    }
+    sex_pdx::serial_record!(
+        "[worldprobe.enter] world={} digest={:#x} reset=1",
+        world,
+        start
+    );
+
+    if world == 0 {
+        let out = branch(0);
+        sex_pdx::serial_record!("[worldprobe.branch] world=0 digest={:#x}", out);
+        if out != EXPECT_BRANCH[0] {
+            fail("world 0 branch digest", out);
+        }
+        let st = unsafe { w::sys_world(w::OP_SWITCH, 1) };
+        if w::is_error(st) {
+            fail("world 0 switch", st);
+        }
+        // Resumed only after world 1 has run and switched back. Our three
+        // pages must still be world 0's private COW copies.
+        let after = digest();
+        sex_pdx::serial_record!("[worldprobe.resume] world=0 digest={:#x}", after);
+        if after != out {
+            fail("world 0 state lost across switch", after);
+        }
+        // Give world 1 its final run; it commits world 1 and exits.
+        let st2 = unsafe { w::sys_world(w::OP_SWITCH, 1) };
+        fail("world 0 second switch returned", st2);
+    } else {
+        // World 1 starts at the fork boundary; world 0's branch writes must not
+        // be visible here (start was just checked == EXPECT_INITIAL).
+        let out = branch(1);
+        sex_pdx::serial_record!("[worldprobe.branch] world=1 digest={:#x}", out);
+        if out != EXPECT_BRANCH[1] {
+            fail("world 1 branch digest", out);
+        }
+        let st = unsafe { w::sys_world(w::OP_SWITCH, 0) };
+        if w::is_error(st) {
+            fail("world 1 switch", st);
+        }
+        // Resumed after world 0 has run its verification pass; our COW pages
+        // must still be world 1's own copies.
+        let after = digest();
+        sex_pdx::serial_record!("[worldprobe.resume] world=1 digest={:#x}", after);
+        if after != out {
+            fail("world 1 state lost across switch", after);
+        }
+        let status = unsafe { w::sys_world(w::OP_DROP, 0) };
+        if w::is_error(status) {
+            fail("L1 drop", status);
+        }
+        let done = digest();
+        sex_pdx::serial_record!("[worldprobe.l1.done] world=1 digest={:#x}", done);
+        if done != EXPECT_BRANCH[1] {
+            fail("world 1 final digest", done);
+        }
+        sex_pdx::task_finish(0)
+    }
 }
 
 #[panic_handler]

@@ -1,0 +1,12 @@
+# P15 stage 1 (Secure Boot tooling, gate, docs) changes nothing in the x17 image: the
+# train must still boot clean from its unsigned, unlocked slot menu. The Secure Boot proof
+# itself (our db enrolled, a stranger-signed stick refused) is a stick boot at the F2
+# screen, see docs/SECURE_BOOT.md.
+name = "pr-1591"
+about = "Secure Boot tooling leaves the installed boot as it was: no crash records"
+proof = "P3"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
