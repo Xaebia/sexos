@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later OR MIT
-//! Three small pictures drawn through [`crate::render`] and compared, pixel by pixel, with
+//! Four small pictures drawn through [`crate::render`] and compared, pixel by pixel, with
 //! what Vulkan's rules say must be there. Used by the simulator's tests and on the x17.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::device::{Bound, Buffer, Device, Error, Image, Queue};
-use crate::draw::{Area, Blend, Compare, Cull, State};
+use crate::draw::{Area, Blend, Compare, Cull, Index, State, COLORS};
 use crate::image::{Format, Sampler};
-use crate::render::{Draw, Pass};
+use crate::render::{Color, Draw, Pass};
 use crate::tiled::Shape;
 use sex_bobbin::{samples, sm86::TexDim};
 
@@ -157,16 +157,23 @@ pub struct Wrong {
     pub posters: usize,
     /// One triangle into a linear image.
     pub linear: usize,
+    /// Pixels wrong in any of four color targets of different formats drawn at once, or
+    /// in the depth the shader made.
+    pub targets: usize,
 }
 
 impl Wrong {
     pub fn total(&self) -> usize {
-        self.scene + self.depth + self.posters + self.linear
+        self.scene + self.depth + self.posters + self.linear + self.targets
     }
 }
 
 fn picture(dim_levels: u32, side: [u32; 2], format: Format) -> Shape {
     Shape { dim: TexDim::D2, width: side[0], height: side[1], depth: 1, layers: 1, levels: dim_levels, format }
+}
+
+fn on(target: &Image) -> Color<'_> {
+    Color { target: target.into(), clear: Some(CLEAR.map(|v| (v as f32).to_bits())) }
 }
 
 fn push(base: u32) -> [u32; 17] {
@@ -216,23 +223,22 @@ pub fn run<Q: Queue>(dev: &mut Device<Q>) -> Result<Wrong, Error> {
 
     let solid = State { cull: Cull::Back, depth: Some(Compare::Less), ..State::default() };
     let scene_pipe = dev.create_graphics_pipeline(&samples::scene_vert(), &samples::scene_frag(), solid)?;
-    let glass = State { blend: Some(Blend::OVER), ..State::default() };
+    let glass = State { blend: [Some(Blend::OVER); COLORS], ..State::default() };
     let poster_pipe = dev.create_graphics_pipeline(&samples::scene_vert(), &samples::poster_frag(), glass)?;
 
-    let clear = CLEAR.map(|v| (v as f32).to_bits());
     let mut c = dev.commands();
-    c.begin(&Pass { color: Some((&first).into()), depth: Some((&depth).into()), clear_color: Some(clear), clear_depth: Some(1.0) })?;
+    c.begin(&Pass { colors: &[on(&first)], depth: Some((&depth).into()), clear_depth: Some(1.0) })?;
     c.draw(dev, &scene_pipe, &[&[Bound::Buffer(&vertices)]], &push(0), Draw::vertices(12))?;
     c.end()?;
-    c.begin(&Pass { color: Some((&second).into()), clear_color: Some(clear), ..Pass::default() })?;
+    c.begin(&Pass { colors: &[on(&second)], ..Pass::default() })?;
     c.viewport(Area { x: SHIFT[0] as f32, y: SHIFT[1] as f32, width: WIDTH as f32, height: HEIGHT as f32, near: 0.0, far: 1.0 })?;
     c.scissor(Some(CUT))?;
     for (n, image) in [&levels, &first].into_iter().enumerate() {
         let sets = [Bound::Buffer(&vertices), Bound::Combined(image, &sampler)];
-        c.draw(dev, &poster_pipe, &[&sets], &push(squares), Draw { first: 6 * n as u32, count: 6, instances: 2, indices: Some(&indices) })?;
+        c.draw(dev, &poster_pipe, &[&sets], &push(squares), Draw { first: 6 * n as u32, count: 6, instances: 2, indices: Some((&indices, Index::U32)) })?;
     }
     c.end()?;
-    c.begin(&Pass { color: Some((&third).into()), clear_color: Some(clear), ..Pass::default() })?;
+    c.begin(&Pass { colors: &[on(&third)], ..Pass::default() })?;
     c.draw(dev, &scene_pipe, &[&[Bound::Buffer(&vertices)]], &push(0), Draw::vertices(3))?;
     c.end()?;
     dev.submit(c)?;
@@ -268,7 +274,77 @@ pub fn run<Q: Queue>(dev: &mut Device<Q>) -> Result<Wrong, Error> {
     for i in [first, depth, second, third, levels] {
         dev.destroy_image(i)?;
     }
+    wrong.targets = targets(dev)?;
     Ok(wrong)
+}
+
+/// Two instances of a square over four targets: the first adds up in its colors, the
+/// second is only cleared, the third takes integers and the fourth has a mask on alpha,
+/// which it doesn't have. 16-bit indices, an odd number of them before the first.
+fn targets<Q: Queue>(dev: &mut Device<Q>) -> Result<usize, Error> {
+    const SIDE: u32 = 64;
+    // RGBA8, RGBA16F, RG32 of integers, R32F; and the depth.
+    let mut images = Vec::new();
+    for vk in [37, 97, 101, 100, 100] {
+        images.push(dev.create_texture(picture(1, [SIDE, SIDE], Format::from_vk(vk).ok_or(Error::Bindings)?))?);
+    }
+    let corners = square(8.0, 4.0, 48.0);
+    let data = words(&corners, [f64::from(SIDE); 2]);
+    let vertices = dev.create_buffer(4 * data.len() as u64)?;
+    dev.write(&vertices, 0, &data)?;
+    let indices = dev.create_buffer(16)?;
+    let order = [9, 0, 1, 2, 2, 1, 3, 9];
+    dev.write(&indices, 0, &core::array::from_fn::<u32, 4, _>(|k| order[2 * k] | order[2 * k + 1] << 16))?;
+    let mut state = State { depth: Some(Compare::LessEqual), ..State::default() };
+    state.blend[0] = Some(Blend::ADD);
+    // Green stays.
+    (state.keep[0], state.keep[3]) = (2, 8);
+    let pipe = dev.create_graphics_pipeline(&samples::scene_vert(), &samples::targets_frag(), state)?;
+    let clears = [[0f32, 0.2, 0.0, 0.0].map(f32::to_bits), [1f32, -2.0, 0.5, 8.0].map(f32::to_bits), [7, u32::MAX, 0, 0], [3f32.to_bits(); 4]];
+    let colors: [Color; 4] = core::array::from_fn(|k| Color { target: (&images[k]).into(), clear: Some(clears[k]) });
+    let mut c = dev.commands();
+    c.begin(&Pass { colors: &colors, depth: Some((&images[4]).into()), clear_depth: Some(1.0) })?;
+    c.draw(dev, &pipe, &[&[Bound::Buffer(&vertices)]], &push(0), Draw { first: 1, count: 6, instances: 2, indices: Some((&indices, Index::U16)) })?;
+    c.end()?;
+    dev.submit(c)?;
+
+    let mut wrong = vec![false; (SIDE * SIDE) as usize];
+    for (n, image) in images.iter().enumerate() {
+        let size = [4, 8, 8, 4, 4][n];
+        let mut got = vec![0u8; wrong.len() * size];
+        dev.read_level(image, 0, 0, &mut got)?;
+        for (i, texel) in got.chunks_exact(size).enumerate() {
+            let (x, y) = (i as u32 % SIDE, i as u32 / SIDE);
+            let drawn = (8..56).contains(&x) && (4..52).contains(&y);
+            let odd = (x ^ y) & 1 == 1;
+            let want: [u32; 2] = match n {
+                // Blue is 1/4 and alpha is 1/4, twice.
+                0 if drawn => {
+                    let ok = u32::from(texel[0]) == 2 * x && texel[1] == 51 && texel[2].abs_diff(128) <= 1 && texel[3].abs_diff(128) <= 1;
+                    wrong[i] |= !ok;
+                    continue;
+                }
+                0 => [51 << 8, 0],
+                1 => [0xc000_3c00, 0x4800_3800],
+                2 if drawn && odd => [x * y, !x],
+                2 if drawn => [y, x],
+                2 => clears[2][..2].try_into().unwrap_or_default(),
+                3 if drawn => [if odd { -(y as f32) } else { x as f32 * 0.5 }.to_bits(), 0],
+                3 => [3f32.to_bits(), 0],
+                _ if drawn => [if odd { 0.25f32 } else { 0.75 }.to_bits(), 0],
+                _ => [1f32.to_bits(), 0],
+            };
+            wrong[i] |= texel.chunks_exact(4).zip(want).any(|(t, w)| t != w.to_le_bytes());
+        }
+    }
+    dev.destroy_graphics_pipeline(pipe)?;
+    for b in [vertices, indices] {
+        dev.destroy_buffer(b)?;
+    }
+    for i in images {
+        dev.destroy_image(i)?;
+    }
+    Ok(wrong.into_iter().filter(|w| *w).count())
 }
 
 fn poster_pixel(x: u32, y: u32, first: &[u8]) -> [f64; 4] {

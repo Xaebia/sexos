@@ -11,7 +11,7 @@
 use alloc::vec::Vec;
 
 use crate::device::{Bound, Buffer, Commands, Device, Error, Image, Layout, Queue};
-use crate::draw::{self, Area, State, Surface, Targets, PIXEL, VERTEX};
+use crate::draw::{self, Area, Index, State, Surface, Targets, PIXEL, VERTEX};
 use crate::image;
 use crate::push::{self, Push};
 use sex_bobbin::{Kernel, Options};
@@ -72,24 +72,29 @@ impl Attachment<'_> {
     }
 }
 
-/// `VkRenderingInfo`. The depth target is a tiled image of one 32-bit float.
+/// A color target, and what to start from: words of floats, or of integers for an integer
+/// format. `None` keeps what is there.
+#[derive(Clone, Copy, Debug)]
+pub struct Color<'a> {
+    pub target: Attachment<'a>,
+    pub clear: Option<[u32; 4]>,
+}
+
+/// `VkRenderingInfo`. The fragment shader's location n goes to color n. The depth target is a tiled image of one 32-bit float.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Pass<'a> {
-    pub color: Option<Attachment<'a>>,
+    pub colors: &'a [Color<'a>],
     pub depth: Option<Attachment<'a>>,
-    /// What to start from; `None` keeps what is there. Words of floats, or of integers
-    /// for an integer format.
-    pub clear_color: Option<[u32; 4]>,
     pub clear_depth: Option<f32>,
 }
 
-/// `vkCmdDraw`, or `vkCmdDrawIndexed` with 32-bit indices in a buffer.
+/// `vkCmdDraw`, or `vkCmdDrawIndexed` with a buffer of indices.
 #[derive(Clone, Copy, Debug)]
 pub struct Draw<'a> {
     pub first: u32,
     pub count: u32,
     pub instances: u32,
-    pub indices: Option<&'a Buffer>,
+    pub indices: Option<(&'a Buffer, Index)>,
 }
 
 impl Draw<'_> {
@@ -136,14 +141,16 @@ impl Commands {
         if self.dispatches > 0 {
             self.barrier()?;
         }
-        let t = Targets {
-            color: pass.color.map(|a| a.surface()).transpose()?,
-            depth: pass.depth.map(|a| a.surface()).transpose()?,
-            clear_color: pass.clear_color,
-            clear_depth: pass.clear_depth,
-        };
+        let mut t = Targets { depth: pass.depth.map(|a| a.surface()).transpose()?, clear_depth: pass.clear_depth, ..Targets::default() };
+        if pass.colors.len() > draw::COLORS {
+            return Err(Error::Pass);
+        }
+        for (i, c) in pass.colors.iter().enumerate() {
+            t.colors[i] = Some(c.target.surface()?);
+            t.clear_colors[i] = c.clear;
+        }
         self.record(256, |p| draw::begin(p, &t))?;
-        self.pass = Some((t.color.is_some(), t.depth.is_some()));
+        self.pass = Some((pass.colors.len() as u32, t.depth.is_some()));
         self.draws = true;
         Ok(())
     }
@@ -163,12 +170,12 @@ impl Commands {
     /// Both shaders see the same bindings and push constants, as in
     /// [`Commands::dispatch_bound`].
     pub fn draw<Q: Queue>(&mut self, dev: &mut Device<Q>, p: &GraphicsPipeline, sets: &[&[Bound]], push_words: &[u32], d: Draw) -> Result<(), Error> {
-        let (has_color, has_depth) = self.pass.ok_or(Error::Pass)?;
-        if p.fragment.kernel.io.color && !has_color {
+        let (colors, has_depth) = self.pass.ok_or(Error::Pass)?;
+        if u32::from(p.fragment.kernel.io.colors) >> colors != 0 {
             return Err(Error::Pass);
         }
         let indexed = d.indices.is_some();
-        if d.indices.is_some_and(|b| (u64::from(d.first) + u64::from(d.count)) * 4 > b.bytes) {
+        if d.indices.is_some_and(|(b, width)| (u64::from(d.first) + u64::from(d.count)) << (width as u32) > b.bytes) {
             return Err(Error::Bindings);
         }
         for (slot, stage) in [(VERTEX, &p.vertex), (PIXEL, &p.fragment)] {
@@ -186,10 +193,10 @@ impl Commands {
                 draw::constants(pb, slot, at, &root.0)
             })?;
         }
-        self.record(96, |pb| {
+        self.record(160, |pb| {
             draw::state(pb, &p.state, has_depth, p.fragment.kernel.io.depth)?;
-            if let Some(b) = d.indices {
-                draw::index_buffer(pb, b.va, b.bytes)?;
+            if let Some((b, width)) = d.indices {
+                draw::index_buffer(pb, b.va, b.bytes, width)?;
             }
             draw::draw(pb, indexed, d.first, d.count, d.instances)
         })

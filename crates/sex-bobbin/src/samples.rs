@@ -1144,6 +1144,8 @@ built! {
     scene_frag,
     /// A picture at an implicit level; the second instance darkens it.
     poster_frag,
+    /// Three colors of different kinds, and a depth.
+    targets_frag,
     /// Implicit levels, bias, derivatives, a depth of its own.
     textured_frag,
     /// findLSB/findMSB and run-time indices into local vectors.

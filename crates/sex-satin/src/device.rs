@@ -194,8 +194,8 @@ pub struct Commands {
     pub(crate) words: Vec<u32>,
     transient: Vec<(u64, u64)>,
     pub(crate) dispatches: u32,
-    /// Inside a render pass: whether it has a color and a depth target.
-    pub(crate) pass: Option<(bool, bool)>,
+    /// Inside a render pass: how many color targets it has, and whether a depth target.
+    pub(crate) pass: Option<(u32, bool)>,
     pub(crate) draws: bool,
 }
 

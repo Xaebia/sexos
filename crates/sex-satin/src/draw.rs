@@ -209,7 +209,6 @@ pub const FIXED: &[(u32, u32)] = &[
     (SET_DA_PRIMITIVE_RESTART, 0),
     (SET_BLEND_SEPARATE_FOR_ALPHA, 1),
     (SET_BLEND_STATE_PER_TARGET, 1),
-    (SET_SINGLE_CT_WRITE_CONTROL, 1),
     (SET_SINGLE_ROP_CONTROL, 0),
     (SET_TWO_SIDED_STENCIL_TEST, 1),
     (SET_ALPHA_TO_COVERAGE_OVERRIDE, 1),
@@ -386,24 +385,24 @@ pub struct Surface {
     pub tiled: Option<u32>,
 }
 
+/// How many color targets there may be.
+pub const COLORS: usize = 8;
+
 /// Where draws go, and what is there before them.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Targets {
-    pub color: Option<Surface>,
+    /// By location.
+    pub colors: [Option<Surface>; COLORS],
     pub depth: Option<Surface>,
-    /// Words of the color to start from: floats, or integers for integer formats.
-    pub clear_color: Option<[u32; 4]>,
+    /// Words of each color to start from: floats, or integers for integer formats.
+    pub clear_colors: [Option<[u32; 4]>; COLORS],
     pub clear_depth: Option<f32>,
 }
 
 impl Targets {
     /// The area every target covers.
     pub fn size(&self) -> Option<(u32, u32)> {
-        let one = |s: Surface| (s.width, s.height);
-        match (self.color.map(one), self.depth.map(one)) {
-            (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.min(b.1))),
-            (a, b) => a.or(b),
-        }
+        self.colors.iter().flatten().chain(&self.depth).map(|s| (s.width, s.height)).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
     }
 }
 
@@ -414,24 +413,25 @@ pub fn begin(p: &mut Push, t: &Targets) -> Result<(), Error> {
     let (width, height) = t.size().ok_or(bad)?;
     // Vertices, constants and code the CPU or an earlier dispatch wrote.
     p.inc(s, INVALIDATE_SHADER_CACHES_NO_WFI, &[crate::push::INVALIDATE_NO_WFI_ALL])?;
-    for i in 0..8 {
-        let words = match t.color.filter(|_| i == 0) {
+    let count = t.colors.iter().rposition(Option::is_some).map_or(0, |last| last + 1);
+    for (i, color) in t.colors.iter().enumerate() {
+        let words = match color {
             Some(c) => {
                 let format = color_format(c.format).ok_or(bad)?;
                 let memory = match c.tiled {
                     Some(gobs) => gobs << 4,
-                    // PITCH: 128-byte aligned, and no depth beside it.
-                    None if c.va % 128 == 0 && c.stride % 128 == 0 && t.depth.is_none() => 1 << 12,
+                    // PITCH: 128-byte aligned, and nothing beside it.
+                    None if c.va % 128 == 0 && c.stride % 128 == 0 && t.depth.is_none() && t.colors.iter().flatten().count() == 1 => 1 << 12,
                     None => return Err(bad),
                 };
                 [(c.va >> 32) as u32, c.va as u32, c.stride, c.height, format, memory, 1, 0, 0]
             }
             None => [0, 0, 64, 0, 0, 0, 1, 0, 0],
         };
-        p.inc(s, SET_COLOR_TARGET_A + 64 * i, &words)?;
+        p.inc(s, SET_COLOR_TARGET_A + 64 * i as u32, &words)?;
     }
-    // One target, target n at place n.
-    p.inc(s, SET_CT_SELECT, &[(0..8).fold(1, |v, i| v | i << (4 + 3 * i))])?;
+    // Location n goes to target n. Without a color, one that is not there.
+    p.inc(s, SET_CT_SELECT, &[(0..8).fold(count.max(1) as u32, |v, i| v | i << (4 + 3 * i))])?;
     match t.depth {
         Some(z) => {
             let gobs = z.tiled.ok_or(bad)?;
@@ -451,23 +451,39 @@ pub fn begin(p: &mut Push, t: &Targets) -> Result<(), Error> {
     // An earlier pass may have left one.
     scissor(p, None)?;
 
-    let mut what = 0;
-    if let (Some(words), Some(_)) = (t.clear_color, t.color) {
-        p.inc(s, SET_COLOR_CLEAR_VALUE, &words)?;
-        // The write mask holds for clears too.
-        p.inc(s, SET_CT_WRITE, &[0x1111])?;
-        what |= 0xf << 2;
+    let mut clears = Vec::new();
+    for (i, (color, clear)) in t.colors.iter().zip(&t.clear_colors).enumerate() {
+        if let (Some(_), Some(words)) = (color, clear) {
+            // Red, green, blue and alpha of target i.
+            clears.push((0xf << 2 | (i as u32) << 6, SET_COLOR_CLEAR_VALUE, &words[..]));
+        }
     }
-    if let (Some(z), Some(_)) = (t.clear_depth, t.depth) {
-        p.inc(s, SET_Z_CLEAR_VALUE, &[z.to_bits()])?;
-        what |= 1;
+    let depth = [t.clear_depth.unwrap_or(0.0).to_bits()];
+    if t.clear_depth.is_some() && t.depth.is_some() {
+        clears.push((1, SET_Z_CLEAR_VALUE, &depth));
     }
-    if what != 0 {
+    if !clears.is_empty() {
+        // The write masks hold for clears too.
+        write_masks(p, &[0; COLORS])?;
         p.inc(s, SET_CLEAR_SURFACE_CONTROL, &[1 << 4])?; // USE_CLEAR_RECT
         p.inc(s, SET_CLEAR_RECT_HORIZONTAL, &[width << 16, height << 16])?;
+    }
+    for (what, value, words) in clears {
+        p.inc(s, value, words)?;
         p.inc(s, CLEAR_SURFACE, &[what])?;
     }
     Ok(())
+}
+
+/// Which channels of each target draws leave alone: red 1, green 2, blue 4, alpha 8.
+fn write_masks(p: &mut Push, keep: &[u8; COLORS]) -> Result<(), Error> {
+    if keep.iter().any(|&k| k > 0xf) {
+        return Err(Error::FieldOutOfRange("write mask"));
+    }
+    let masks = keep.map(|k| (0..4).fold(0, |v, c| v | u32::from(!k >> c & 1) << (4 * c)));
+    // The first one's holds for all, or each has its own.
+    p.inc(SUBC_3D, SET_SINGLE_CT_WRITE_CONTROL, &[masks.iter().all(|m| *m == masks[0]) as u32])?;
+    p.inc(SUBC_3D, SET_CT_WRITE, &masks)
 }
 
 /// `VkViewport`: where clip space's -1 to 1 lands, in pixels, y down.
@@ -577,7 +593,10 @@ pub struct State {
     pub depth: Option<Compare>,
     /// Leaves the depth target as it was.
     pub depth_read_only: bool,
-    pub blend: Option<Blend>,
+    /// By color target; integer formats have none.
+    pub blend: [Option<Blend>; COLORS],
+    /// Channels of each target that stay as they were: red 1, green 2, blue 4, alpha 8.
+    pub keep: [u8; COLORS],
 }
 
 /// `makes_depth`: the fragment shader decides the depth itself.
@@ -592,13 +611,14 @@ pub fn state(p: &mut Push, st: &State, has_depth: bool, makes_depth: bool) -> Re
     p.inc(s, SET_DEPTH_TEST, &[depth.is_some() as u32])?;
     p.inc(s, SET_DEPTH_WRITE, &[(depth.is_some() && !st.depth_read_only) as u32])?;
     p.inc(s, SET_DEPTH_FUNC, &[depth.unwrap_or(Compare::Always) as u32])?;
-    p.inc(s, SET_CT_WRITE, &[0x1111])?;
-    p.inc(s, SET_BLEND, &[st.blend.is_some() as u32])?;
-    if let Some(b) = st.blend {
+    write_masks(p, &st.keep)?;
+    p.inc(s, SET_BLEND, &st.blend.map(|b| b.is_some() as u32))?;
+    for (i, b) in st.blend.iter().enumerate() {
         const ADD: u32 = 0x8006;
+        let Some(b) = b else { continue };
         p.inc(
             s,
-            SET_BLEND_PER_TARGET_SEPARATE_FOR_ALPHA,
+            SET_BLEND_PER_TARGET_SEPARATE_FOR_ALPHA + 32 * i as u32,
             &[1, ADD, b.color.0 as u32, b.color.1 as u32, ADD, b.alpha.0 as u32, b.alpha.1 as u32],
         )?;
     }
@@ -636,11 +656,18 @@ pub fn invalidate_textures(p: &mut Push) -> Result<(), Error> {
     Ok(())
 }
 
-/// 32-bit indices: address and bytes.
-pub fn index_buffer(p: &mut Push, at: u64, bytes: u64) -> Result<(), Error> {
+/// How wide the numbers in an index buffer are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Index {
+    U8 = 0,
+    U16 = 1,
+    U32 = 2,
+}
+
+pub fn index_buffer(p: &mut Push, at: u64, bytes: u64, width: Index) -> Result<(), Error> {
     p.inc(SUBC_3D, SET_INDEX_BUFFER_A, &[(at >> 32) as u32, at as u32])?;
     p.inc(SUBC_3D, SET_INDEX_BUFFER_SIZE_A, &[(bytes >> 32) as u32, bytes as u32])?;
-    p.inc(SUBC_3D, SET_INDEX_BUFFER_E, &[2])
+    p.inc(SUBC_3D, SET_INDEX_BUFFER_E, &[width as u32])
 }
 
 /// `count` vertices (or indices) from `first` on, `instances` times.

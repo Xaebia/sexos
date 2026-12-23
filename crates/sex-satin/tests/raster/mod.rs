@@ -183,16 +183,20 @@ struct Target {
 }
 
 impl Target {
-    fn color(e: &Engine) -> Option<Target> {
-        let at = |k: u32| e.get(m::SET_COLOR_TARGET_A + 4 * k);
-        assert_eq!(e.get(m::SET_CT_SELECT) & 0x7f, 1, "one target, the first");
+    /// The targets the shader's locations go to.
+    fn colors(e: &Engine) -> Vec<Option<Target>> {
+        let select = e.get(m::SET_CT_SELECT);
+        (0..select & 0xf).map(|i| Target::color(e, select >> (4 + 3 * i) & 7)).collect()
+    }
+    fn color(e: &Engine, i: u32) -> Option<Target> {
+        let at = |k: u32| e.get(m::SET_COLOR_TARGET_A + 64 * i + 4 * k);
         let format = at(4);
         if format == 0 {
             return None;
         }
         let bytes = match format {
             0xc0 => 16,
-            0xca => 8,
+            0xca | 0xcd => 8,
             0xd5 | 0xcf | 0xe5 => 4,
             f => panic!("color format {f:#x} is not simulated"),
         };
@@ -200,7 +204,7 @@ impl Target {
         assert_eq!((memory & 0xffff_e00f, at(6), at(8)), (0, 1, 0), "one plain layer");
         let linear = memory >> 12 & 1 == 1;
         Some(Target {
-            va: e.address(m::SET_COLOR_TARGET_A),
+            va: e.address(m::SET_COLOR_TARGET_A + 64 * i),
             stride: if linear { u64::from(at(2)) } else { u64::from(at(2)) * bytes },
             height: at(3),
             block: (!linear).then_some(1 << (memory >> 4 & 0xf)),
@@ -249,6 +253,8 @@ impl Target {
         match self.format {
             0xc0 => (0..4).for_each(|k| gpu.w32(at + 4 * k as u64, v[k].to_bits())),
             0xe5 => gpu.w32(at, v[0].to_bits()),
+            // Integers come as they are.
+            0xcd => (0..2).for_each(|k| gpu.w32(at + 4 * k as u64, v[k].to_bits())),
             0xca => (0..2).for_each(|k| {
                 let half = |v: f32| u32::from(sex_bobbin::tensor::f32_to_f16(v));
                 gpu.w32(at + 4 * k as u64, half(v[2 * k]) | half(v[2 * k + 1]) << 16);
@@ -273,14 +279,21 @@ fn surface(e: &Engine) -> [std::ops::Range<u32>; 2] {
     })
 }
 
+fn write_mask(e: &Engine, i: u32) -> u32 {
+    let one = e.get(m::SET_SINGLE_CT_WRITE_CONTROL) == 1;
+    e.get(m::SET_CT_WRITE + if one { 0 } else { 4 * i })
+}
+
 fn clear(gpu: &mut Gpu, what: u32) {
     let e = &gpu.engine3d;
     assert_eq!(e.get(m::SET_CLEAR_SURFACE_CONTROL), 1 << 4, "the clear rectangle, and nothing else, limits it");
     let [xs, ys] = [0, 4].map(|k| span(e.get(m::SET_CLEAR_RECT_HORIZONTAL + k)));
     let color: [f32; 4] = core::array::from_fn(|k| e.float(m::SET_COLOR_CLEAR_VALUE + 4 * k as u32));
-    let (c, z) = (Target::color(e), Target::depth(e));
+    let i = what >> 6 & 0xf;
+    let (c, z) = (Target::color(e, i), Target::depth(e));
+    let mask = write_mask(e, i);
     if what >> 2 & 0xf != 0 {
-        assert_eq!((what >> 2 & 0xf, e.get(m::SET_CT_WRITE)), (0xf, 0x1111));
+        assert_eq!((what >> 2 & 0xf, mask), (0xf, 0x1111));
         let c = c.expect("a color to clear");
         ys.clone().for_each(|y| xs.clone().for_each(|x| c.write(gpu, x, y, color)));
     }
@@ -336,7 +349,6 @@ fn draw_all(gpu: &mut Gpu, indexed: bool) {
         (m::SET_FRONT_POLYGON_MODE, 0x1b02),
         (m::SET_PROVOKING_VERTEX, 0),
         (m::SET_SAMPLER_BINDING, 0),
-        (m::SET_CT_WRITE, 0x1111),
         (m::SET_DA_OUTPUT, 1 << 12),
         (m::SET_DRAW_CONTROL_A, 1 << 9),
     ] {
@@ -357,9 +369,10 @@ fn draw_all(gpu: &mut Gpu, indexed: bool) {
         for n in first..first + count {
             let id = if indexed {
                 let e = &gpu.engine3d;
-                assert_eq!(e.get(m::SET_INDEX_BUFFER_E), 2, "32-bit indices");
-                assert!(u64::from(n) * 4 + 4 <= e.address(m::SET_INDEX_BUFFER_SIZE_A), "index past its buffer");
-                gpu.r32(e.address(m::SET_INDEX_BUFFER_A) + 4 * u64::from(n))
+                let size = 1u64 << e.get(m::SET_INDEX_BUFFER_E);
+                assert!((u64::from(n) + 1) * size <= e.address(m::SET_INDEX_BUFFER_SIZE_A), "index past its buffer");
+                let at = e.address(m::SET_INDEX_BUFFER_A) + size * u64::from(n);
+                (u64::from(gpu.r32(at & !3)) >> (8 * (at & 3)) & ((1 << (8 * size)) - 1)) as u32
             } else {
                 n
             };
@@ -429,7 +442,7 @@ fn triangle(gpu: &mut Gpu, env: &Env, corners: [BTreeMap<u32, u32>; 3]) {
         });
         (all, w)
     };
-    let (color, depth) = (Target::color(e), Target::depth(e));
+    let (colors, depth) = (Target::colors(e), Target::depth(e));
     let bounds = |i: usize| {
         let all = at.map(|p| p[i]);
         let (low, high) = (all.iter().min().unwrap() >> 8, all.iter().max().unwrap() >> 8);
@@ -452,7 +465,7 @@ fn triangle(gpu: &mut Gpu, env: &Env, corners: [BTreeMap<u32, u32>; 3]) {
             gpu.threads(env, &mut ths, &mut []);
             for (lane, t) in ths.iter().enumerate() {
                 if covered[lane] && !t.pixel.killed {
-                    output(gpu, env, t, places[lane], color.as_ref(), depth.as_ref());
+                    output(gpu, env, t, places[lane], &colors, depth.as_ref());
                 }
             }
         }
@@ -460,14 +473,14 @@ fn triangle(gpu: &mut Gpu, env: &Env, corners: [BTreeMap<u32, u32>; 3]) {
 }
 
 /// Depth test, blending and the writes of one pixel.
-fn output(gpu: &mut Gpu, env: &Env, t: &Th, (x, y): (i64, i64), color: Option<&Target>, depth: Option<&Target>) {
+fn output(gpu: &mut Gpu, env: &Env, t: &Th, (x, y): (i64, i64), colors: &[Option<Target>], depth: Option<&Target>) {
     let (x, y) = (x as u32, y as u32);
     let e = &gpu.engine3d;
     let header = env.header.as_ref().unwrap();
     let mask = header.bits(576, 32);
     let own_depth = header.bits(609, 1) == 1;
     assert_eq!(e.get(m::SET_ZCULL_BOUNDS), if own_depth { 0x11 } else { 0 });
-    let z = if own_depth { f32::from_bits(t.r[if mask == 0 { 1 } else { 5 }]).clamp(0.0, 1.0) } else { t.pixel.depth };
+    let z = if own_depth { f32::from_bits(t.r[mask.count_ones() as usize + 1]).clamp(0.0, 1.0) } else { t.pixel.depth };
     if e.get(m::SET_DEPTH_TEST) == 1 {
         let d = depth.expect("a depth target to test");
         let (at, func, write) = (d.at(x, y), e.get(m::SET_DEPTH_FUNC), e.get(m::SET_DEPTH_WRITE) == 1);
@@ -481,14 +494,23 @@ fn output(gpu: &mut Gpu, env: &Env, t: &Th, (x, y): (i64, i64), color: Option<&T
             gpu.w32(at, z.to_bits());
         }
     }
-    let Some(c) = color.filter(|_| mask != 0) else { return };
-    assert_eq!(mask, 0xf, "one color of four channels");
-    let new: [f32; 4] = core::array::from_fn(|k| f32::from_bits(t.r[k]));
+    // Registers in fours, for the locations the header names.
+    let named = (0..8usize).filter(|i| mask >> (4 * i) & 0xf != 0);
+    for (n, i) in named.enumerate() {
+        assert_eq!(mask >> (4 * i) & 0xf, 0xf, "colors of four channels");
+        let Some(Some(c)) = colors.get(i) else { continue };
+        let new: [f32; 4] = core::array::from_fn(|k| f32::from_bits(t.r[4 * n + k]));
+        color(gpu, c, i as u32, (x, y), new);
+    }
+}
+
+fn color(gpu: &mut Gpu, c: &Target, i: u32, (x, y): (u32, u32), new: [f32; 4]) {
     let e = &gpu.engine3d;
-    let v = if e.get(m::SET_BLEND) == 0 {
+    let writes = write_mask(e, i);
+    let mut v = if e.get(m::SET_BLEND + 4 * i) == 0 {
         new
     } else {
-        let at = |k: u32| e.get(m::SET_BLEND_PER_TARGET_SEPARATE_FOR_ALPHA + 4 * k);
+        let at = |k: u32| e.get(m::SET_BLEND_PER_TARGET_SEPARATE_FOR_ALPHA + 32 * i + 4 * k);
         assert_eq!((e.get(m::SET_BLEND_STATE_PER_TARGET), at(0), at(1), at(4)), (1, 1, 0x8006, 0x8006), "ADD, alpha apart");
         let old = c.read(gpu, x, y);
         let factor = |f: u32, k: usize| match f {
@@ -509,6 +531,10 @@ fn output(gpu: &mut Gpu, env: &Env, t: &Th, (x, y): (i64, i64), color: Option<&T
             new[k] * factor(s, k) + old[k] * factor(d, k)
         })
     };
+    if writes != 0x1111 {
+        let old = c.read(gpu, x, y);
+        (0..4).filter(|k| writes >> (4 * k) & 1 == 0).for_each(|k| v[k] = old[k]);
+    }
     c.write(gpu, x, y, v);
 }
 
@@ -528,7 +554,7 @@ fn triangles_come_out_as_vulkan_says() {
         assert_eq!(draw_check::run(&mut dev).unwrap(), draw_check::Wrong::default());
         assert_eq!(dev.used(), before, "all memory back");
     }
-    assert_eq!(dev.queue.0.engine3d.draws, 8);
+    assert_eq!(dev.queue.0.engine3d.draws, 10);
 }
 
 /// The same for a pipeline that draws.
@@ -554,7 +580,7 @@ fn a_running_picture_gets_other_shaders_between_frames() {
         it.step(&mut dev).unwrap();
         let mut c = dev.commands();
         it.record(&mut dev, &mut c, |c, dev, p| {
-            c.begin(&Pass { color: Some((&target).into()), clear_color: Some([0; 4]), ..Pass::default() })?;
+            c.begin(&Pass { colors: &[Color { target: (&target).into(), clear: Some([0; 4]) }], ..Pass::default() })?;
             c.draw(dev, p, &[&[sex_satin::device::Bound::Buffer(&vertices)]], &push, Draw::vertices(3))?;
             c.end()
         })

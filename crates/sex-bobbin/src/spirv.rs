@@ -252,6 +252,7 @@ pub mod deco {
     pub const ARRAY_STRIDE: u32 = 6;
     pub const BUILT_IN: u32 = 11;
     pub const NO_PERSPECTIVE: u32 = 13;
+    pub const INDEX: u32 = 32;
     pub const FLAT: u32 = 14;
     pub const LOCATION: u32 = 30;
     pub const COMPONENT: u32 = 31;

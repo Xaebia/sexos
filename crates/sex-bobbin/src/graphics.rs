@@ -59,8 +59,9 @@ pub enum Spread {
 pub struct Io {
     pub inputs: Vec<(u16, Spread)>,
     pub outputs: Vec<u16>,
-    /// Fragment shaders: a color goes out in R0..R3, a depth after it.
-    pub color: bool,
+    /// Fragment shaders: which locations a color goes out to, a bit each. They leave in
+    /// R0..R3, R4..R7 and so on, whatever their locations; a depth comes after them.
+    pub colors: u8,
     pub depth: bool,
     pub discards: bool,
 }
@@ -126,8 +127,8 @@ pub fn header(stage: Stage, io: &Io, local_bytes: u32, loads: bool, stores: bool
         }
     }
     if fragment {
-        if io.color {
-            set(576, 4, 0xf);
+        for at in (0..8).filter(|at| io.colors >> at & 1 == 1) {
+            set(576 + 4 * at, 4, 0xf);
         }
         set(609, 1, io.depth as u32);
         return h;

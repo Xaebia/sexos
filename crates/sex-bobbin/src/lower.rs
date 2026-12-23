@@ -102,7 +102,8 @@ const USER_PREDS: u8 = 7;
 const LOG2E: u32 = 0x3fb8_aa3b;
 /// Fragment outputs leave in registers; these stand for their addresses.
 const COLOR_OUT: u16 = 0x1000;
-const DEPTH_OUT: u16 = 0x1001;
+/// Locations 0 to 7 follow [`COLOR_OUT`].
+const DEPTH_OUT: u16 = 0x1008;
 /// 1 / (2 pi): MUFU.SIN and MUFU.COS take revolutions.
 const INV_2PI: u32 = 0x3e22_f983;
 
@@ -226,6 +227,8 @@ struct Decos {
     stride: Option<u32>,
     location: Option<u32>,
     component: Option<u32>,
+    /// The second color of dual-source blending has 1.
+    index: Option<u32>,
     flat: bool,
     linear: bool,
 }
@@ -1430,6 +1433,7 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
                     deco::ARRAY_STRIDE => d.stride = Some(arg(2)?),
                     deco::LOCATION => d.location = Some(arg(2)?),
                     deco::COMPONENT => d.component = Some(arg(2)?),
+                    deco::INDEX => d.index = Some(arg(2)?),
                     deco::FLAT => d.flat = true,
                     deco::NO_PERSPECTIVE => d.linear = true,
                     DECO_NO_CONTRACTION => {
@@ -1771,11 +1775,7 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
     let (_, vcode, label_at, mut code, regs, local_bytes) = tried.swap_remove(pick);
     l.code = vcode;
     l.label_at = label_at;
-    for ins in code.iter_mut() {
-        if let OpR::MovOut { slot, s } = ins.op {
-            ins.op = OpR::Mov { d: slot, s: SrcR::Reg(s) };
-        }
-    }
+    let regs = place_results(&mut l, &mut code, regs)?;
     // Drop the copies propagated away and the moves allocation made no-ops, then point
     // branches at the compacted positions.
     let keep: Vec<bool> = l
@@ -1834,6 +1834,62 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
     })
 }
 
+/// Turns each run of `MovOut`s, which happen at once, into moves one after the other: one
+/// goes when nobody still waits for what it overwrites, and a ring of them is opened
+/// through a spare register. Returns how many registers the shader needs then.
+fn place_results(l: &mut Lower, code: &mut Vec<Instr>, regs: u32) -> Result<u32, Error> {
+    // The count names two past the last one used, in steps of 8, as in `allocate`.
+    let count = |last: u32| ((last + 3 + 7) & !7).min(255);
+    let mut most = regs;
+    let mut i = 0;
+    while i < code.len() {
+        let mut left: Vec<(u8, u8)> = Vec::new();
+        while let Some(OpR::MovOut { slot, s }) = code.get(i + left.len()).map(|c| c.op) {
+            left.push((slot, s));
+        }
+        if left.is_empty() {
+            i += 1;
+            continue;
+        }
+        let n = left.len();
+        let highest = left.iter().map(|m| u32::from(m.0)).max().unwrap_or(0);
+        most = most.max(count(highest));
+        let spare = (regs - 2).max(highest + 1);
+        let mut moves: Vec<(u8, u8)> = Vec::new();
+        left.retain(|m| m.0 != m.1);
+        while !left.is_empty() {
+            match left.iter().position(|m| left.iter().all(|o| o.1 != m.0)) {
+                Some(k) => moves.push(left.remove(k)),
+                None => {
+                    if spare > 252 {
+                        return Err(Error::Shape(OUT_OF_REGS));
+                    }
+                    most = most.max(count(spare));
+                    let from = left[0].0;
+                    moves.push((spare as u8, from));
+                    left.iter_mut().filter(|m| m.1 == from).for_each(|m| m.1 = spare as u8);
+                }
+            }
+        }
+        let (pred, blank) = (code[i], l.code[i].clone());
+        let mut new: Vec<Instr> = moves.iter().map(|&(d, s)| Instr { op: OpR::Mov { d, s: SrcR::Reg(s) }, ..pred }).collect();
+        // The virtual code keeps its positions, which labels point at: only a run that got
+        // longer moves them.
+        while new.len() < n {
+            new.push(Instr { op: OpR::Mov { d: 0, s: SrcR::Reg(0) }, ..pred });
+        }
+        let more = new.len() - n;
+        if more > 0 {
+            l.code.splice(i + n..i + n, (0..more).map(|_| blank.clone()));
+            l.label_at.values_mut().filter(|at| **at >= i + n).for_each(|at| *at += more);
+        }
+        let len = new.len();
+        code.splice(i..i + n, new);
+        i += len;
+    }
+    Ok(most)
+}
+
 /// The variable that holds member `m` of output block `var`.
 fn out_member(var: u32, m: u32) -> u32 {
     0x8000_0000 | var << 4 | m
@@ -1888,8 +1944,11 @@ fn stage_output(l: &mut Lower, id: u32, ty: u32) -> Result<(), Error> {
         let words = stage_words(l, ty)?;
         match (d.builtin, d.location) {
             (Some(builtin::FRAG_DEPTH), _) => (l.io.depth, _) = (true, parts.push((id, DEPTH_OUT, words))),
-            (None, Some(0)) => (l.io.color, _) = (true, parts.push((id, COLOR_OUT, words))),
-            _ => return Err(Error::Shape("fragment output other than one color and a depth")),
+            (None, Some(at @ 0..8)) if d.component.unwrap_or(0) == 0 && d.index.unwrap_or(0) == 0 && l.io.colors >> at & 1 == 0 => {
+                l.io.colors |= 1 << at;
+                parts.push((id, COLOR_OUT + at as u16, words));
+            }
+            _ => return Err(Error::Shape("fragment output other than eight whole colors and a depth")),
         }
         l.vals.insert(id, Val::VarPtr { var: id, comp: ALL });
     } else {
@@ -1914,10 +1973,17 @@ fn end_shader(l: &mut Lower, pred: Option<(Pred, bool)>) -> Result<(), Error> {
             hit
         })
     };
-    let mut results = 0;
-    for (at, var, words) in l.outs.clone() {
-        // A block's members that the shader never touches are not outputs.
-        if !written(l, var) {
+    // Colors first, in the order of their locations; then a word for the sample mask, and
+    // the depth. All of them are copied to where they go at once ([`place_results`]).
+    let mut results: Vec<(u8, VReg)> = Vec::new();
+    let mut outs = l.outs.clone();
+    outs.sort_by_key(|o| o.0);
+    for (at, var, words) in outs {
+        let color = (COLOR_OUT..COLOR_OUT + 8).contains(&at);
+        // A block's members that the shader never touches are not outputs. A color is one
+        // wherever the shader ends: the next ones' places depend on it.
+        let set = written(l, var);
+        if !set && !color {
             continue;
         }
         // Nor is what the next stage never reads.
@@ -1931,34 +1997,29 @@ fn end_shader(l: &mut Lower, pred: Option<(Pred, bool)>) -> Result<(), Error> {
         let regs = l.fvars[&var].clone();
         let quad = l.val(4);
         for k in 0..4 {
-            let s = regs.get(k as usize).copied().unwrap_or(VRZ);
-            if k < words as u8 || at == COLOR_OUT {
+            let s = regs.get(k as usize).copied().filter(|_| set).unwrap_or(VRZ);
+            if k < words as u8 || color {
                 l.emit(OpR::Mov { d: (quad, k), s: SrcR::Reg(s) });
             }
         }
-        match at {
-            COLOR_OUT => {
-                for k in 0..4 {
-                    l.emit(OpR::MovOut { slot: k, s: (quad, k) });
-                }
-                results = results.max(4);
-            }
-            DEPTH_OUT => {
-                // After the color and a word for the sample mask.
-                let slot = if l.io.color { 5 } else { 1 };
-                l.emit(OpR::MovOut { slot, s: (quad, 0) });
-                results = results.max(slot + 1);
-            }
-            _ => {
-                l.emit(OpR::Ast { data: (quad, 0), addr: at, words: words as u8 });
-                for k in 0..words as u16 {
-                    if !l.io.outputs.contains(&(at + 4 * k)) {
-                        l.io.outputs.push(at + 4 * k);
-                    }
+        if color {
+            let before = (l.io.colors as u32 & ((1 << (at - COLOR_OUT)) - 1)).count_ones() as u8;
+            results.extend((0..4).map(|k| (4 * before + k, (quad, k))));
+        } else if at == DEPTH_OUT {
+            results.push((4 * l.io.colors.count_ones() as u8 + 1, (quad, 0)));
+        } else {
+            l.emit(OpR::Ast { data: (quad, 0), addr: at, words: words as u8 });
+            for k in 0..words as u16 {
+                if !l.io.outputs.contains(&(at + 4 * k)) {
+                    l.io.outputs.push(at + 4 * k);
                 }
             }
         }
     }
+    for &(slot, s) in &results {
+        l.emit(OpR::MovOut { slot, s });
+    }
+    let results = results.last().map_or(0, |r| r.0 + 1);
     let op = if results > 0 { OpR::ExitWith { results } } else { OpR::Exit };
     l.code.push(VInstr { pred, op, target: None });
     Ok(())
