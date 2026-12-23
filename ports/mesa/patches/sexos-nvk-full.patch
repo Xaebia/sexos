@@ -230,7 +230,7 @@ index 0000000000000000000000000000000000000000..965865eba933b265a78c1d97afa7d95b
 +    }
 +}
 diff --git a/src/nouveau/compiler/nak/api.rs b/src/nouveau/compiler/nak/api.rs
-index 6c558fd52a1c0a838d4770448d69e2f5d9d4cc85..d8aa07884a9368265ba91df44b735e95e13c9645 100644
+index 6c558fd52a1c0a838d4770448d69e2f5d9d4cc85..bfa765c244c6314f7a272614c9ebd57bc4a3ae61 100644
 --- a/src/nouveau/compiler/nak/api.rs
 +++ b/src/nouveau/compiler/nak/api.rs
 @@ -36,6 +36,12 @@ pub struct Debug {
@@ -246,7 +246,16 @@ index 6c558fd52a1c0a838d4770448d69e2f5d9d4cc85..d8aa07884a9368265ba91df44b735e95
          let debug_var = "NAK_DEBUG";
          let debug_str = match env::var(debug_var) {
              Ok(s) => s,
-@@ -545,6 +551,10 @@ fn nak_compile_shader_internal(
+@@ -532,6 +538,8 @@ fn nak_compile_shader_internal(
+     pass!(s, opt_out);
+     pass!(s, legalize);
+     pass!(s, opt_dce);
++    pass!(s, opt_const_hoist);
++    pass!(s, opt_dce);
+     pass!(s, opt_instr_sched_prepass);
+     pass!(s, assign_regs);
+     pass!(s, lower_par_copies);
+@@ -545,6 +553,10 @@ fn nak_compile_shader_internal(
      s.remove_annotations();
  
      pass!(s, opt_instr_sched_postpass);
@@ -526,7 +535,7 @@ index a3de98ac3457756cec3d7ef10ddfba6f4741cc8c..628add8c3e390431c3edc213c660ec79
      pub io: ShaderIoInfo,
  }
 diff --git a/src/nouveau/compiler/nak/lib.rs b/src/nouveau/compiler/nak/lib.rs
-index 5f7abd1b5789dbb5f48c434216f1eb8306352c01..36dcdb3321fc2f9810e0536cbaec32c9de227d33 100644
+index 5f7abd1b5789dbb5f48c434216f1eb8306352c01..6a3c9784fa1d248285fe7b3115ffdb6b70b42dc7 100644
 --- a/src/nouveau/compiler/nak/lib.rs
 +++ b/src/nouveau/compiler/nak/lib.rs
 @@ -1,6 +1,7 @@
@@ -537,6 +546,14 @@ index 5f7abd1b5789dbb5f48c434216f1eb8306352c01..36dcdb3321fc2f9810e0536cbaec32c9
  mod api;
  mod assign_regs;
  mod builder;
+@@ -13,6 +14,7 @@ mod liveness;
+ mod lower_copy_swap;
+ mod lower_par_copies;
+ mod opt_bar_prop;
++mod opt_const_hoist;
+ mod opt_copy_prop;
+ mod opt_crs;
+ mod opt_dce;
 diff --git a/src/nouveau/compiler/nak/nvdisasm_tests.rs b/src/nouveau/compiler/nak/nvdisasm_tests.rs
 index 846a1f6bc2646ae45701ca0db1b1796bc1c54d2e..687a819dfb8866ef1fcd812a5feb2ed091d8ce23 100644
 --- a/src/nouveau/compiler/nak/nvdisasm_tests.rs
@@ -549,6 +566,172 @@ index 846a1f6bc2646ae45701ca0db1b1796bc1c54d2e..687a819dfb8866ef1fcd812a5feb2ed0
          stage: ShaderStageInfo::Compute(cs_info),
          io: ShaderIoInfo::None,
      };
+diff --git a/src/nouveau/compiler/nak/opt_const_hoist.rs b/src/nouveau/compiler/nak/opt_const_hoist.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b64b634a4cf66c474c65d3ae45e0ab6c7494529
+--- /dev/null
++++ b/src/nouveau/compiler/nak/opt_const_hoist.rs
+@@ -0,0 +1,160 @@
++// SPDX-License-Identifier: MIT
++
++//! Load a constant once before a loop instead of at every use in it.
++//!
++//! An ALU instruction encodes at most one 32-bit immediate, so legalize()
++//! copies any further constant into a register in front of each instruction
++//! that needs it. In a loop those copies take issue slots every time round.
++//! This pass moves the most used ones in front of the outermost loop, as long
++//! as the extra live registers do not cost the shader any warps.
++
++use crate::{
++    ir::*,
++    liveness::{Liveness, SimpleLiveness},
++    opt_instr_sched_common::estimate_block_weight,
++};
++
++use compiler::cfg::CFG;
++use rustc_hash::FxHashMap;
++
++/// Constants held in registers across one function's loops, at most.
++const MAX_HOISTED: usize = 8;
++
++/// The 32-bit constant this instruction copies into a register of its own.
++fn const_copy(instr: &Instr) -> Option<(SSAValue, u32)> {
++    let Op::Copy(copy) = &instr.op else {
++        return None;
++    };
++    if !instr.pred.is_true() || !copy.src.is_unmodified() {
++        return None;
++    }
++    let SrcRef::Imm32(imm) = copy.src.src_ref else {
++        return None;
++    };
++    let ssa = copy.dst.as_ssa()?;
++    if ssa.comps() == 1 && ssa[0].file() == RegFile::GPR {
++        Some((ssa[0], imm))
++    } else {
++        None
++    }
++}
++
++/// The block in front of the outermost loop around `block`: it dominates the
++/// whole loop and is not inside any loop itself.
++fn preheader(cfg: &CFG<BasicBlock>, mut block: usize) -> Option<usize> {
++    while let Some(header) = cfg.loop_header_index(block) {
++        block = cfg.dom_parent_index(header)?;
++    }
++    Some(block)
++}
++
++/// Calls `f` on every use of a lone SSA value. Members of a vector have to
++/// sit next to each other, so a shared register would only be copied again.
++fn for_each_scalar_use(instr: &mut Instr, mut f: impl FnMut(&mut SSAValue)) {
++    if matches!(&instr.op, Op::PhiSrcs(_)) {
++        return;
++    }
++    for src in instr.srcs_mut() {
++        if let SrcRef::SSA(vec) = &mut src.src_ref {
++            if vec.comps() == 1 {
++                f(&mut vec[0]);
++            }
++        }
++    }
++}
++
++impl Function {
++    fn opt_const_hoist(&mut self, sm: &ShaderModelInfo) {
++        if !self.blocks.has_loop() {
++            return;
++        }
++
++        // Which (loop, constant) each candidate register holds
++        let mut copies = FxHashMap::default();
++        for b_idx in 0..self.blocks.len() {
++            if self.blocks.loop_depth(b_idx) == 0 {
++                continue;
++            }
++            let Some(pre) = preheader(&self.blocks, b_idx) else {
++                continue;
++            };
++            for instr in &self.blocks[b_idx].instrs {
++                if let Some((ssa, imm)) = const_copy(instr) {
++                    copies.insert(ssa, (pre, imm));
++                }
++            }
++        }
++
++        // What moving each of them saves
++        let mut saved: FxHashMap<(usize, u32), u64> = FxHashMap::default();
++        for b_idx in 0..self.blocks.len() {
++            let weight = estimate_block_weight(&self.blocks, b_idx);
++            for instr in &mut self.blocks[b_idx].instrs {
++                for_each_scalar_use(instr, |ssa| {
++                    if let Some(key) = copies.get(ssa) {
++                        *saved.entry(*key).or_default() += weight;
++                    }
++                });
++            }
++        }
++        let mut saved: Vec<_> = saved.into_iter().collect();
++        saved.sort_by_key(|&(key, weight)| (std::cmp::Reverse(weight), key));
++
++        // Every one of them may be live where the pressure is highest. Never
++        // trade warps, which hide latency, for fewer copies.
++        let live = SimpleLiveness::for_function(self);
++        let max_live = live.calc_max_live(self)[RegFile::GPR];
++        let warps = max_warps_per_sm(sm, max_live);
++        let room = (1..=MAX_HOISTED)
++            .take_while(|&n| {
++                max_warps_per_sm(sm, max_live + n as u32) == warps
++            })
++            .count();
++        saved.truncate(room);
++        if saved.is_empty() {
++            return;
++        }
++
++        let mut hoisted = FxHashMap::default();
++        for ((pre, imm), _) in saved {
++            let ssa = self.ssa_alloc.alloc(RegFile::GPR);
++            let block = &mut self.blocks[pre];
++            // In front of the branch, and of the phi sources before it
++            let ip = block
++                .phi_srcs_ip()
++                .or_else(|| block.branch_ip())
++                .unwrap_or(block.instrs.len());
++            block.instrs.insert(
++                ip,
++                Instr::new(OpCopy {
++                    dst: ssa.into(),
++                    src: Src::new_imm_u32(imm),
++                }),
++            );
++            hoisted.insert((pre, imm), ssa);
++        }
++
++        for b in &mut self.blocks {
++            for instr in &mut b.instrs {
++                for_each_scalar_use(instr, |ssa| {
++                    if let Some(new) =
++                        copies.get(ssa).and_then(|key| hoisted.get(key))
++                    {
++                        *ssa = *new;
++                    }
++                });
++            }
++        }
++    }
++}
++
++impl Shader<'_> {
++    /// Runs after legalize(), which makes the copies. The ones left without
++    /// a use need opt_dce() afterwards.
++    pub fn opt_const_hoist(&mut self) {
++        let sm = self.sm;
++        for f in &mut self.functions {
++            f.opt_const_hoist(sm);
++        }
++    }
++}
 diff --git a/src/nouveau/compiler/nak/opt_instr_sched_common.rs b/src/nouveau/compiler/nak/opt_instr_sched_common.rs
 index d1e5553120ba1c11dde78ad57c1e10bb0a93a448..9348298b625343a5a59cf9819a038d69ae9a02e6 100644
 --- a/src/nouveau/compiler/nak/opt_instr_sched_common.rs
