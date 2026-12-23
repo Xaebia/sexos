@@ -41,6 +41,8 @@ pub(crate) struct Document {
     pub startxref: usize,
     pub size: u32,
     objstms: RefCell<HashMap<u32, Rc<ObjStm>>>,
+    /// The standard security handler of an encrypted file (opened with the empty password).
+    pub(crate) security: Option<crate::crypt::Security>,
 }
 
 impl Document {
@@ -56,12 +58,24 @@ impl Document {
             startxref: 0,
             size: 0,
             objstms: RefCell::new(HashMap::new()),
+            security: None,
         };
         if doc.read_xref_chain().is_err() || doc.trailer.get(b"Root").is_none() || !doc.root_ok() {
             doc.repair()?;
         }
-        if doc.trailer.get(b"Encrypt").is_some() {
-            return Err(Error::Encrypted);
+        if let Some(enc) = doc.trailer.get(b"Encrypt").cloned() {
+            let (dict, dict_id) = match &enc {
+                Object::Ref(r) => (doc.get(*r).and_then(|o| o.as_dict().cloned()), Some(r.0)),
+                Object::Dict(d) => (Some(d.clone()), None),
+                _ => (None, None),
+            };
+            let id0 = match doc.trailer.get(b"ID").and_then(Object::as_array).and_then(|a| a.first()) {
+                Some(Object::Str(s)) => s.clone(),
+                _ => Vec::new(),
+            };
+            doc.security = Some(crate::crypt::Security::new(&dict.ok_or(Error::Encrypted)?, &id0, dict_id)?);
+            // Object streams read before the key was known hold encrypted bytes.
+            doc.objstms.borrow_mut().clear();
         }
         let max = doc.xref.keys().next_back().copied().unwrap_or(0) + 1;
         let declared = doc.trailer.get(b"Size").and_then(Object::as_int).unwrap_or(0).max(0) as u32;
@@ -190,8 +204,10 @@ impl Document {
             Entry::Offset(off, _) => {
                 let len = |r: ObjId| self.length_hint(r);
                 let mut p = Parser::new(&self.data, off);
-                let (got, obj) = p.indirect(&len)?;
-                (got.0 == id.0).then_some(obj)
+                let (got, mut obj) = p.indirect(&len)?;
+                if got.0 != id.0 { return None; }
+                if let Some(sec) = &self.security { sec.crypt(got, &mut obj, false); }
+                Some(obj)
             }
             Entry::Compressed(stm, idx) => {
                 let os = self.objstm(stm)?;
