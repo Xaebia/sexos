@@ -2,12 +2,14 @@
 //! Dynamic GA104 multi-level GPU page-table manager and reference-counted
 //! NVK v3 pin/mapping tracker.
 //!
-//! Covers three GPU VA regions without ever touching R535's reserved PD1 slot
+//! Covers four GPU VA regions without ever touching R535's reserved PD1 slot
 //! (`[0x1_0000_0000, 0x1_2000_0000)`):
 //! - Legacy `nvkpin` fixture window `[0x0070_0000, 0x0071_0000)` (in the
 //!   pre-allocated `R535LocalImage` leaf table, zero dynamic allocation).
 //! - Mesa usable VA range `[0x1_2000_0000, 1 << 38)` (`pd1[9..512]`).
 //! - Mesa capture/replay VA range `[1 << 38, 1 << 39)` (`pd2[1] -> pd1 -> pd0`).
+//! - A program's own memory at the address the program itself uses,
+//!   `[1 << 46, 1 << 47)` (`pd2[0x100..0x200]`), so one pointer works on both sides.
 //!
 //! Dynamic page tables (PD1/PD0/2 MiB leaf tables) are allocated on demand
 //! from cleared 64 KiB `ProgramVram` chunks and installed via `pramin` before
@@ -33,6 +35,11 @@ pub const VA_USABLE_START: u64 = 0x1_2000_0000;
 pub const VA_USABLE_END: u64 = 1 << 38;
 pub const VA_REPLAY_START: u64 = 1 << 38;
 pub const VA_REPLAY_END: u64 = 1 << 39;
+/// Where programs' own addresses are. Only a program's own memory goes here, each page at
+/// the address the program sees it at ([`PinTable::may_bind`]). RM opens our address
+/// spaces with the full 49 bits (`gpu_vaspace.c`: `vaLimit` 0 is the format's maximum).
+pub const VA_OWN_START: u64 = 1 << 46;
+pub const VA_OWN_END: u64 = 1 << 47;
 
 pub const MAX_PINS: usize = 256;
 pub const MAX_PIN_PAGES: u64 = 4096;
@@ -43,6 +50,8 @@ pub const MAX_MAPPINGS: usize = 4096;
 pub const MAX_SPARSE: usize = 64;
 
 const MAX_DYNAMIC_PD0: usize = 16;
+/// Replay, and a program's memory across up to three 256 GiB blocks.
+const MAX_DYNAMIC_PD1: usize = 4;
 /// 2048 × 2 MiB leaf tables = 4 GiB of dynamically mapped GPU VA.
 const MAX_DYNAMIC_LEAVES: usize = 2048;
 const PAGES_PER_CHUNK: usize = (CHUNK / PAGE) as usize;
@@ -58,7 +67,7 @@ fn window_batch_len(va: u64, remaining: u64) -> usize {
 }
 
 /// True when `[va, va + bytes)` is non-empty, 4 KiB-aligned, and lies wholly
-/// inside one of the three managed NVK v3 VA regions.
+/// inside one of the four managed NVK v3 VA regions.
 pub fn valid_va_range(va: u64, bytes: u64) -> bool {
     if bytes == 0 || va % PAGE != 0 || bytes % PAGE != 0 {
         return false;
@@ -67,6 +76,7 @@ pub fn valid_va_range(va: u64, bytes: u64) -> bool {
     (va >= LEGACY_BIND_START && end <= LEGACY_BIND_END)
         || (va >= VA_USABLE_START && end <= VA_USABLE_END)
         || (va >= VA_REPLAY_START && end <= VA_REPLAY_END)
+        || (va >= VA_OWN_START && end <= VA_OWN_END)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +87,8 @@ pub struct Pin {
     pub pages: u64,
     pub bound_pages: u64,
     pub is_vram: bool,
+    /// Where the program itself sees the first page; 0 for video memory.
+    pub address: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,17 +179,26 @@ impl PinTable {
         self.get(object).map(|p| p.pages * PAGE)
     }
 
-    pub fn insert(&mut self, caller: u32, device_address: u64, pages: u64) -> Option<u64> {
-        self.insert_with_kind(caller, device_address, pages, false)
+    pub fn insert(&mut self, caller: u32, address: u64, device_address: u64, pages: u64) -> Option<u64> {
+        self.insert_with_kind(caller, address, device_address, pages, false)
+    }
+
+    /// Whether `object` from `offset` on may be bound at `va`. Anywhere managed, except that
+    /// the programs' own addresses take only that program's memory, at its own address.
+    pub fn may_bind(&self, object: u64, va: u64, offset: u64) -> bool {
+        let Some(pin) = self.get(object) else { return false };
+        !(VA_OWN_START..VA_OWN_END).contains(&va)
+            || (!pin.is_vram && pin.address != 0 && pin.address.checked_add(offset) == Some(va))
     }
 
     pub fn insert_vram(&mut self, caller: u32, phys_address: u64, pages: u64) -> Option<u64> {
-        self.insert_with_kind(caller, phys_address, pages, true)
+        self.insert_with_kind(caller, 0, phys_address, pages, true)
     }
 
     fn insert_with_kind(
         &mut self,
         caller: u32,
+        address: u64,
         device_address: u64,
         pages: u64,
         is_vram: bool,
@@ -195,6 +216,7 @@ impl PinTable {
             pages,
             bound_pages: 0,
             is_vram,
+            address,
         });
         Some(object)
     }
@@ -373,7 +395,7 @@ impl PinTable {
 
     /// Record sparse residency on/off for `[va, va + bytes)` owned by `caller`.
     pub fn record_sparse_for(&mut self, caller: u32, va: u64, bytes: u64, on: bool) -> Result<(), ()> {
-        if !valid_va_range(va, bytes) {
+        if !valid_va_range(va, bytes) || va >= VA_OWN_START {
             return Err(());
         }
         let end = va + bytes;
@@ -570,7 +592,7 @@ impl PageTablePool {
 
 #[derive(Clone, Copy)]
 struct Pd0Entry {
-    pd2_idx: u8,
+    pd2_idx: u16,
     pd1_idx: u16,
     phys: u64,
 }
@@ -586,7 +608,10 @@ pub struct DynamicVas {
     local: Range<u64>,
     root: u64,
     pool: Option<alloc::boxed::Box<PageTablePool>>,
-    replay_pd1: Option<u64>,
+    /// PD1 tables below `pd2[1..]`: index and address.
+    pd1s: [Option<(u16, u64)>; MAX_DYNAMIC_PD1],
+    /// Table pages out of use, cleared when taken again.
+    spare: alloc::vec::Vec<u64>,
     pd0s: [Option<Pd0Entry>; MAX_DYNAMIC_PD0],
     leaves: [LeafEntry; MAX_DYNAMIC_LEAVES],
     leaves_len: usize,
@@ -634,7 +659,8 @@ impl DynamicVas {
             core::ptr::addr_of_mut!((*dst).local).write(local);
             core::ptr::addr_of_mut!((*dst).root).write(root);
             core::ptr::addr_of_mut!((*dst).pool).write(pool);
-            core::ptr::addr_of_mut!((*dst).replay_pd1).write(None);
+            core::ptr::addr_of_mut!((*dst).pd1s).write([None; MAX_DYNAMIC_PD1]);
+            core::ptr::addr_of_mut!((*dst).spare).write(alloc::vec::Vec::new());
             let pd0s = core::ptr::addr_of_mut!((*dst).pd0s) as *mut Option<Pd0Entry>;
             for i in 0..MAX_DYNAMIC_PD0 { pd0s.add(i).write(None); }
             core::ptr::write_bytes(
@@ -686,6 +712,59 @@ impl DynamicVas {
         Some((at, pool_extent))
     }
 
+    /// A zeroed page for a table.
+    ///
+    /// # Safety
+    /// Exclusive PRAMIN selector; the pool is owned by this address space.
+    unsafe fn table_page(&mut self, mmio: &mut impl Mmio) -> Result<u64, &'static str> {
+        let pool = self.pool.as_mut().ok_or("no_table_pool")?;
+        let Some(page) = self.spare.pop() else {
+            return unsafe { pool.alloc_zero_page(mmio) }.map_err(|_| "vram_exhausted");
+        };
+        unsafe { pramin::write_entries_batch(mmio, pool.pool_extent(), page, &[0; PAGES_PER_WINDOW as usize]) }
+            .map_err(|_| "pramin")?;
+        Ok(page)
+    }
+
+    /// The program whose own addresses were mapped is gone: takes their directories out, so
+    /// the next program's (elsewhere) find room, and keeps the table pages for reuse.
+    ///
+    /// # Safety
+    /// Exclusive PRAMIN selector; nothing in that range is mapped or used by GPU work.
+    pub unsafe fn forget_own(&mut self, mmio: &mut impl Mmio, clock: &mut impl Clock) -> Result<(), &'static str> {
+        let own = |pd2_idx: u16| u64::from(pd2_idx) << 38 >= VA_OWN_START;
+        if !self.pd1s.iter().flatten().any(|&(index, _)| own(index)) {
+            return Ok(());
+        }
+        for &(index, _) in self.pd1s.iter().flatten().filter(|(index, _)| own(*index)) {
+            let at = self.pd2_addr() + u64::from(index) * 8;
+            unsafe { pramin::write_entries_batch(mmio, self.local.clone(), at, &[0]) }.map_err(|_| "pramin_pd2")?;
+        }
+        // The pages are free only once the GPU holds no directory entry that names them.
+        unsafe { tlb::invalidate_new(mmio, clock, self.root, tlb::Aperture::LocalVram) }.map_err(|_| "tlb")?;
+        for slot in &mut self.pd1s {
+            if let Some((_, page)) = slot.take_if(|(index, _)| own(*index)) {
+                self.spare.push(page);
+            }
+        }
+        for slot in &mut self.pd0s {
+            if let Some(entry) = slot.take_if(|entry| own(entry.pd2_idx)) {
+                self.spare.push(entry.phys);
+            }
+        }
+        let mut at = 0;
+        while at < self.leaves_len {
+            if self.leaves[at].va_2m >= VA_OWN_START {
+                self.spare.push(self.leaves[at].phys);
+                self.leaves_len -= 1;
+                self.leaves[at] = self.leaves[self.leaves_len];
+            } else {
+                at += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// Ensure the 4 KiB leaf table for `va` exists in VRAM and return the
     /// physical address of `va`'s 8-byte PTE slot and the owned VRAM range
     /// containing it.
@@ -713,7 +792,7 @@ impl DynamicVas {
             .ok_or("no_table_pool")?
             .pool_extent();
 
-        let pd2_idx = ((va >> 38) & 0x1ff) as u8;
+        let pd2_idx = ((va >> 38) & 0x1ff) as u16;
         let pd1_idx = ((va >> 29) & 0x1ff) as u16;
         let pd0_idx = ((va >> 21) & 0xff) as u64;
         // Safety guard: never touch PD1[0] (fixed local tables) or PD1[8] (R535 reserved).
@@ -721,30 +800,23 @@ impl DynamicVas {
             return Err("reserved_pde");
         }
 
-        // 1. Ensure PD1 exists for pd2_idx (0 is in self.local, 1 is dynamic).
+        // 1. Ensure PD1 exists for pd2_idx (0 is in self.local, the others are dynamic).
         let (pd1_phys, pd1_owned) = if pd2_idx == 0 {
             (self.pd1_addr(), self.local.clone())
-        } else if pd2_idx == 1 {
-            if let Some(phys) = self.replay_pd1 {
-                (phys, pool_extent.clone())
-            } else {
-                let phys = unsafe {
-                    self.pool
-                        .as_mut()
-                        .ok_or("no_table_pool")?
-                        .alloc_zero_page(mmio)
-                        .map_err(|_| "vram_exhausted")?
-                };
+        } else if let Some((_, phys)) = self.pd1s.iter().flatten().find(|(index, _)| *index == pd2_idx) {
+            (*phys, pool_extent.clone())
+        } else {
+            let slot = self.pd1s.iter().position(Option::is_none).ok_or("pd1_full")?;
+            {
+                let phys = unsafe { self.table_page(mmio) }?;
                 let ptr = pde::directory_pointer(pool_extent.clone(), phys, Aperture::LocalVideo)
                     .ok_or("pde_encode")?;
                 let at = self.pd2_addr() + u64::from(pd2_idx) * 8;
                 unsafe { pramin::replace_entry(mmio, self.local.clone(), at, ptr) }
                     .map_err(|_| "pramin_pd2")?;
-                self.replay_pd1 = Some(phys);
+                self.pd1s[slot] = Some((pd2_idx, phys));
                 (phys, pool_extent.clone())
             }
-        } else {
-            return Err("outside_range");
         };
 
         // 2. Ensure PD0 exists for (pd2_idx, pd1_idx).
@@ -757,13 +829,7 @@ impl DynamicVas {
             entry.phys
         } else {
             let slot = self.pd0s.iter().position(Option::is_none).ok_or("pd0_full")?;
-            let phys = unsafe {
-                self.pool
-                    .as_mut()
-                    .ok_or("no_table_pool")?
-                    .alloc_zero_page(mmio)
-                    .map_err(|_| "vram_exhausted")?
-            };
+            let phys = unsafe { self.table_page(mmio) }?;
             let ptr = pde::directory_pointer(pool_extent.clone(), phys, Aperture::LocalVideo)
                 .ok_or("pde_encode")?;
             let at = pd1_phys + u64::from(pd1_idx) * 8;
@@ -777,13 +843,7 @@ impl DynamicVas {
         if self.leaves_len >= MAX_DYNAMIC_LEAVES {
             return Err("leaves_full");
         }
-        let leaf_phys = unsafe {
-            self.pool
-                .as_mut()
-                .ok_or("no_table_pool")?
-                .alloc_zero_page(mmio)
-                .map_err(|_| "vram_exhausted")?
-        };
+        let leaf_phys = unsafe { self.table_page(mmio) }?;
         let ptr = pde::directory_pointer(pool_extent.clone(), leaf_phys, Aperture::LocalVideo)
             .ok_or("pde_encode")?;
         let at = pd0_phys + pd0_idx * 16 + 8;
@@ -1107,7 +1167,7 @@ mod tests {
     #[test]
     fn neighbouring_binds_of_one_object_share_a_mapping() {
         let mut t = PinTable::boxed();
-        let obj = t.insert(44, 0x1_0000_0000, 4096).unwrap();
+        let obj = t.insert(44, 0, 0x1_0000_0000, 4096).unwrap();
         let piece = 16 * PAGE;
         for i in 0..2000u64 {
             t.record_bind(VA_USABLE_START + i * piece, piece, obj).unwrap();
@@ -1121,7 +1181,7 @@ mod tests {
         assert_eq!(t.mapping_count(), 1);
         // Disjoint binds of many objects still fit up to MAX_MAPPINGS.
         let mut t = PinTable::boxed();
-        let objs: alloc::vec::Vec<u64> = (0..MAX_PINS).map(|i| t.insert(44, i as u64 * 0x100_0000, 16).unwrap()).collect();
+        let objs: alloc::vec::Vec<u64> = (0..MAX_PINS).map(|i| t.insert(44, 0, i as u64 * 0x100_0000, 16).unwrap()).collect();
         for i in 0..MAX_MAPPINGS as u64 {
             t.record_bind(VA_USABLE_START + i * 2 * PAGE, PAGE, objs[i as usize % MAX_PINS]).unwrap();
         }
@@ -1132,8 +1192,8 @@ mod tests {
     #[test]
     fn pin_table_tracks_subrange_binds_splits_and_refcounts() {
         let mut t = PinTable::new();
-        let slab = t.insert(44, 0x1_0000_0000, 4096).unwrap();
-        let other = t.insert(44, 0x1_0100_0000, 16).unwrap();
+        let slab = t.insert(44, 0, 0x1_0000_0000, 4096).unwrap();
+        let other = t.insert(44, 0, 0x1_0100_0000, 16).unwrap();
 
         // Bind two disjoint sub-ranges from the same 16 MiB slab.
         t.record_bind(VA_USABLE_START, 4 * PAGE, slab).unwrap();
@@ -1231,9 +1291,60 @@ mod tests {
     }
 
     #[test]
+    fn a_program_address_takes_only_that_memory_at_that_address() {
+        let mut t = PinTable::new();
+        let own = 0x4053_a9f5_6000u64;
+        let memory = t.insert(44, own, 0x1_0000_0000, 16).unwrap();
+        let video = t.insert_vram(44, 0x5000_0000, 16).unwrap();
+        assert!(t.may_bind(memory, own, 0));
+        assert!(t.may_bind(memory, own + 3 * PAGE, 3 * PAGE));
+        assert!(!t.may_bind(memory, own + PAGE, 0));
+        assert!(!t.may_bind(video, own, 0));
+        assert!(!t.may_bind(99, own, 0));
+        // Mesa's addresses take any object anywhere, as before.
+        assert!(t.may_bind(memory, VA_USABLE_START, 5 * PAGE) && t.may_bind(video, VA_REPLAY_START, 0));
+        assert!(t.record_bind(own, 16 * PAGE, memory).is_ok());
+        assert!(t.record_sparse(own, PAGE, true).is_err());
+        assert!(!valid_va_range(VA_OWN_END - PAGE, 2 * PAGE) && !valid_va_range(VA_OWN_START - PAGE, 2 * PAGE));
+    }
+
+    #[test]
+    fn program_addresses_are_forgotten_and_their_tables_used_again() {
+        let local_base = 0x1000_0000u64;
+        let local = local_base..local_base + gr_vm::TABLE_PAGES as u64 * PAGE;
+        let root = local_base + gr_vm::ROOT_INDEX as u64 * PAGE;
+        let pool = PageTablePool::new(ProgramVram::new(0x2000_0000..0x2040_0000).unwrap(), ProgramSlot::new(1).unwrap());
+        let mut vas = DynamicVas::new(local, root, Some(pool));
+        let (mut mmio, mut clock) = (FakeMmio::new(), FakeClock(0));
+        let iova = 0x1_0000_0000..0x1_0001_0000;
+        let pd2 = |index: u64| local_base + gr_vm::PD2_INDEX as u64 * PAGE + index * 8;
+        let down = |word: u64| (word & !0xf) << 4;
+        unsafe { vas.map_coherent(&mut mmio, &mut clock, VA_REPLAY_START, 1, iova.start, iova.clone(), 0) }.unwrap();
+        let replay = mmio.read64(pd2(1));
+        let mut spare = None;
+        // More programs, each elsewhere, than there are PD1 slots.
+        for program in 0..40u64 {
+            let va = VA_OWN_START + program * (3 << 38) + 0x13_a9f5_6000;
+            let index = va >> 38;
+            unsafe { vas.map_coherent(&mut mmio, &mut clock, va, 2, iova.start, iova.clone(), 0) }.unwrap();
+            // Walk the tables as the GPU does.
+            let pd1 = down(mmio.read64(pd2(index)));
+            let pd0 = down(mmio.read64(pd1 + ((va >> 29) & 0x1ff) * 8));
+            let leaf = down(mmio.read64(pd0 + ((va >> 21) & 0xff) * 16 + 8));
+            assert_eq!(mmio.read64(leaf + ((va >> 12) & 0x1ff) * 8),
+                pte::program_leaf(Aperture::CoherentSystem, iova.clone(), iova.start, Access::ReadWrite, 0).unwrap());
+            unsafe { vas.unmap_range(&mut mmio, &mut clock, va, 2, |_| false) }.unwrap();
+            unsafe { vas.forget_own(&mut mmio, &mut clock) }.unwrap();
+            assert_eq!(mmio.read64(pd2(index)), 0);
+            assert_eq!(*spare.get_or_insert(vas.spare.len()), vas.spare.len());
+        }
+        assert_eq!(mmio.read64(pd2(1)), replay);
+    }
+
+    #[test]
     fn pin_table_isolates_multiple_clients_on_teardown() {
         let mut t = PinTable::new();
-        let a_obj = t.insert(10, 0x1_0000_0000, 16).unwrap();
+        let a_obj = t.insert(10, 0, 0x1_0000_0000, 16).unwrap();
         let b_obj = t.insert_vram(20, 0x2_0000_0000, 32).unwrap();
 
         let va_a = VA_USABLE_START;

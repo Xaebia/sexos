@@ -448,6 +448,10 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
             .get(object)
             .filter(|p| p.caller == self.caller_pd)
             .ok_or(())?;
+        if !self.pins.may_bind(object, va, offset) {
+            log!("{} phase=bind_refused object={} va={:#x} offset={:#x} why=not_its_address", LABEL, object, va, offset);
+            return Err(());
+        }
         let owned = pin.device_address..pin.device_address + pin.pages * PAGE;
         // Record metadata first (validates range & capacity); roll back on HW error.
         let result = if pin.is_vram {
@@ -1226,7 +1230,7 @@ impl<'a> Service<'a> {
         let access = dma_lend::DEVICE_READ | dma_lend::DEVICE_WRITE;
         match dma_lend::lend_self(caller, address, pages * PAGE, access) {
             Ok(loan) if loan.pages == pages => {
-                let Some(object) = self.pins.insert(caller, loan.device_address, pages) else {
+                let Some(object) = self.pins.insert(caller, address, loan.device_address, pages) else {
                     let _ = dma_lend::give_back(loan.device_address);
                     return v3::BUSY;
                 };
@@ -1273,7 +1277,7 @@ impl<'a> Service<'a> {
         );
         if back.is_err() {
             // Re-insert so the service never loses track of a retained loan.
-            let _ = self.pins.insert(pin.caller, pin.device_address, pin.pages);
+            let _ = self.pins.insert(pin.caller, pin.address, pin.device_address, pin.pages);
             return v3::BUSY;
         }
         0
@@ -1778,6 +1782,10 @@ impl<'a> Service<'a> {
         }
 
         if unmap_ok {
+            // SAFETY: the program's work has drained and all its mappings are gone.
+            if let Err(error) = unsafe { self.vas.forget_own(bar0, clock) } {
+                log!("{} phase=own_addresses_kept caller={} reason={}", LABEL, caller, error);
+            }
             let mut objects = [0u64; sex_gpu_nv::vas_map::MAX_PINS];
             let mut count = 0;
             for p in self.pins.caller_pins(caller) {
