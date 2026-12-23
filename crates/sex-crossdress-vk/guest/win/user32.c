@@ -107,6 +107,7 @@ static void refresh_display(void)
     unsigned long long d = HOST(HOST_DISPLAY, 0, 0, 0);
     if (d >> 32 && ((d >> 16) & 0xFFFF)) { crossdress_display[0] = (unsigned)(d >> 32); crossdress_display[1] = (unsigned)(d >> 16) & 0xFFFF; if (d & 0xFFFF) crossdress_display[2] = (unsigned)d & 0xFFFF; }
 }
+static void follow_display(void);
 static int top_level(DWORD style, HWND parent, int w, int h) { return !parent && !(style & WS_CHILD) && w > 0 && h > 0; }
 static void fit(struct window *n)
 {
@@ -126,7 +127,9 @@ static LRESULT call_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 HWND WINAPI CreateWindowExW(DWORD exstyle, LPCWSTR cls, LPCWSTR name, DWORD style, int x, int y, int w, int h, HWND parent, HMENU menu, HINSTANCE inst, LPVOID param)
 {
     if (x == CW_USEDEFAULT) x = y = 0;
-    refresh_display();
+    // (Through follow_display, so that a size that changed is also told to the windows
+    // that exist already.)
+    follow_display();
     if (w == CW_USEDEFAULT) { w = (int)crossdress_display[0]; h = (int)crossdress_display[1]; }
     if (top_level(style, parent, w, h)) { x = y = 0; w = (int)crossdress_display[0]; h = (int)crossdress_display[1]; }
     lock();
