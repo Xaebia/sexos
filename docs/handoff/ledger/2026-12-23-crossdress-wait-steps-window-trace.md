@@ -18,3 +18,18 @@ work did, while 1 ms asks came back at once.
   call 30 op 6: `[crossdress.vk.win] <call> hwnd a b c d at_ms`.
 - Test host knobs: `CROSSDRESS_TEST_DISPLAY=WxH` (first display size answer) and
   `CROSSDRESS_TEST_SURFACE=WxH` (surface and later answers).
+
+## Later the same day: x17 results and the window size fix
+
+- x17 (v619, service fix PR 1692): Woof at a steady 340 to 344 frames a second, longest
+  frame 5 to 7 ms, none over 17 ms. Same with and without the 1 ms steps above, so the
+  service side was what mattered.
+- DevilutionX cause: the host window was 624x358 when the game made its window and
+  850x511 when the surface was made. DXVK's Direct3D 9 compares the window's client
+  size with the swap chain's at each present and built a new one for every frame.
+  `user32.c` `follow_display()`: before taking input, the display size is asked again;
+  when it changed, every top-level window takes the new size and gets
+  WM_WINDOWPOSCHANGED and WM_SIZE. Test host: `CROSSDRESS_TEST_DISPLAY_ASKS=12` gives
+  the old size for the first 12 asks (4 swap chains, 114 presents in 150 s).
+- Still open: the Vulkan surface keeps the size it was made with, so a host window
+  resized after that is followed by the windows but not by the surface.

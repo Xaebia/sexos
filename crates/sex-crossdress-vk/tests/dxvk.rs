@@ -61,7 +61,7 @@ impl sex_crossdress::process::Host for Program {
                 // get the surface's size (see support).
                 let size = |name: &str| std::env::var(name).ok().and_then(|v| { let (w, h) = v.split_once('x')?; Some((w.parse::<u64>().ok()?, h.parse::<u64>().ok()?)) });
                 self.display_asks += 1;
-                let (w, h) = (if self.display_asks == 1 { size("CROSSDRESS_TEST_DISPLAY") } else { None }).or(size("CROSSDRESS_TEST_SURFACE")).unwrap_or((1280, 720));
+                let (w, h) = (if self.display_asks <= std::env::var("CROSSDRESS_TEST_DISPLAY_ASKS").ok().and_then(|v| v.parse().ok()).unwrap_or(1) { size("CROSSDRESS_TEST_DISPLAY") } else { None }).or(size("CROSSDRESS_TEST_SURFACE")).unwrap_or((1280, 720));
                 return w << 32 | h << 16 | 60;
             }
             // Sound: the test takes frames at the pace a sound card would, and counts them.

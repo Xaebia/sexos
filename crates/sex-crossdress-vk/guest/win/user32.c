@@ -292,9 +292,32 @@ static void note_input(const MSG *m)
     }
     if (m->message >= WM_MOUSEFIRST && m->message <= WM_MBUTTONDBLCLK) { cursor.x = (short)LOWORD(m->lParam); cursor.y = (short)HIWORD(m->lParam); }
 }
+// The host's window can change its size while the program runs (a new window is often
+// given its final size only after it opened). The top-level windows follow, and each
+// is told as Windows tells a window that was resized.
+static void follow_display(void)
+{
+    static WINDOWPOS pos;
+    unsigned w0 = crossdress_display[0], h0 = crossdress_display[1];
+    refresh_display();
+    if (crossdress_display[0] == w0 && crossdress_display[1] == h0) return;
+    for (int i = 0; i < WINDOWS; i++) {
+        struct window *n = &windows[i];
+        if (!n->used || !top_level((DWORD)n->style, n->parent, n->rect.right - n->rect.left, n->rect.bottom - n->rect.top)) continue;
+        fit(n);
+        HWND h = (HWND)(ULONG_PTR)(0x20000 + i * 4);
+        pos.hwnd = h; pos.x = pos.y = 0; pos.cx = (int)crossdress_display[0]; pos.cy = (int)crossdress_display[1]; pos.flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+        MSG changed = { h, WM_WINDOWPOSCHANGED, 0, (LPARAM)&pos, GetTickCount(), { cursor.x, cursor.y } };
+        MSG sized = { h, WM_SIZE, SIZE_RESTORED, MAKELPARAM(pos.cx, pos.cy), changed.time, changed.pt };
+        push(&changed);
+        push(&sized);
+        trace("HostResize", h, 0, pos.cx, pos.cy, 0);
+    }
+}
 static void take_host_input(void)
 {
     struct host_message hm;
+    follow_display();
     for (int i = 0; i < 64 && HOST(HOST_NEXT_MESSAGE, (unsigned long long)&hm, 0, 0); i++) {
         MSG m = { foreground, hm.message, hm.wparam, hm.lparam, GetTickCount(), { cursor.x, cursor.y } };
         if (!m.hwnd) continue;
