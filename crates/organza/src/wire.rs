@@ -39,6 +39,11 @@ pub enum SourceKind {
     AppPage = 1,
     /// One of Display's own frame spans (`page` = span 0 or 1).
     FrameSpan = 2,
+    /// A program's own GPU image (a Vulkan swapchain image): `program` = its pd,
+    /// `va` = the NVK object id (MEM_PIN or VRAM_ALLOC answer), `offset` = bytes into
+    /// that object, `row` = Display's image slot. PD53 maps it with the service's
+    /// share call, never through a Display offer.
+    ClientImage = 3,
 }
 
 /// A source image: where its pixels are, in loan terms, and their shape.
@@ -58,6 +63,8 @@ pub struct Source {
     pub va: u64,
     /// The program whose pixels these are (OP_LEND_SELF's client).
     pub program: u32,
+    /// [`SourceKind::ClientImage`]: bytes into the object; 0 otherwise.
+    pub offset: u32,
 }
 
 /// One item: `source == 0` is a fill with `color`; else layer from source
@@ -128,6 +135,7 @@ impl Page {
             b[at + 12] = s.opaque as u8;
             b[at + 16..at + 24].copy_from_slice(&s.va.to_le_bytes());
             put32(b, at + 24, s.program);
+            put32(b, at + 28, s.offset);
         }
         for (i, it) in items.iter().enumerate() {
             let at = I_START + i * I_BYTES;
@@ -166,11 +174,15 @@ impl Page {
             *slot = None;
             if i >= ns { continue; }
             let at = H_BYTES + i * S_BYTES;
-            let kind = match b[at] { 1 => SourceKind::AppPage, 2 => SourceKind::FrameSpan, _ => return None };
+            let kind = match b[at] {
+                1 => SourceKind::AppPage, 2 => SourceKind::FrameSpan, 3 => SourceKind::ClientImage, _ => return None,
+            };
             let s = Source { kind, page: b[at + 1], row: get16(b, at + 2), width: get16(b, at + 4),
                 height: get16(b, at + 6), pitch: get32(b, at + 8), opaque: b[at + 12] != 0,
-                va: u64::from_le_bytes(b[at + 16..at + 24].try_into().ok()?), program: get32(b, at + 24) };
+                va: u64::from_le_bytes(b[at + 16..at + 24].try_into().ok()?), program: get32(b, at + 24),
+                offset: get32(b, at + 28) };
             if s.width == 0 || s.height == 0 || (s.pitch as u64) < s.width as u64 * 4 || s.page > 2 { return None; }
+            if s.kind == SourceKind::ClientImage && (s.program == 0 || s.offset % 4 != 0) { return None; }
             *slot = Some(s);
         }
         for (i, slot) in items.iter_mut().enumerate() {

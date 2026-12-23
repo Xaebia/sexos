@@ -224,12 +224,12 @@ mod link {
     /// them. False leaves them to the CPU.
     pub fn submit(span: u8, w: usize, h: usize, sources: &[super::Source], pieces: &[Piece]) -> bool {
         if span > 1 || !enabled() || !ready() { return false; }
-        let mut wire = [WireSource { kind: SourceKind::AppPage, row: 0, page: 0, opaque: true, width: 0, height: 0, pitch: 0, va: 0, program: 0 };
+        let mut wire = [WireSource { kind: SourceKind::AppPage, row: 0, page: 0, opaque: true, width: 0, height: 0, pitch: 0, va: 0, program: 0, offset: 0 };
             organza::wire::MAX_SOURCES];
         for (o, s) in wire.iter_mut().zip(sources) {
             let Some((program, va)) = offer(s) else { return false };
             *o = WireSource { kind: SourceKind::AppPage, row: s.k, page: s.page, opaque: true,
-                width: s.width as u16, height: s.height as u16, pitch: (s.width * 4) as u32, va, program };
+                width: s.width as u16, height: s.height as u16, pitch: (s.width * 4) as u32, va, program, offset: 0 };
         }
         let mut items = [WireItem { source: 0, op: Op::Copy, alpha: 255, dst: Rect::new(0, 0, 0, 0), sx: 0, sy: 0, color: 0 };
             organza::wire::MAX_ITEMS];
