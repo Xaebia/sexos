@@ -10,4 +10,7 @@
   the same under random tunings.
 - Zebra tunes its matrix kernel on the loaded model's own weights in VRAM. It logs every
   try (`[zebra.gpu] tune`) and a whole token's pass before and after (`[zebra.gpu] tuned`).
-- Bobbin's default output is unchanged. No speed gain is claimed until the x17 shows one.
+- Bobbin's default output is unchanged.
+- x17 v623: no gain on Zebra. Of eight builds of `matvec_affine`, Bobbin's own was the
+  fastest (1.515 ms; the others 1.524 to 1.556 ms), so it stayed. A whole pass read 35.9 ms
+  before and 29.6 ms after with the same kernel, so that change is not from tuning.
