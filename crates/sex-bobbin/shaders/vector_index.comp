@@ -1,0 +1,23 @@
+#version 450
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// Find-bit functions and run-time indices into local vectors (lang_vector_index).
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { uint a[]; };
+layout(std430, binding = 1) buffer O { uint o[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x, x = a[i], at = i * 8;
+    o[at + 0] = uint(findLSB(x));
+    o[at + 1] = uint(findMSB(x));
+    o[at + 2] = uint(findMSB(int(x)));
+    uvec4 v = uvec4(x, x + 1, x * 3, x ^ 0x55u);
+    o[at + 3] = v[i & 3];
+    v[(i >> 2) & 3] = i + 1000;
+    if ((x & 1) != 0) v[(i >> 1) & 3] += 7;
+    o[at + 4] = v.x + v.y * 3 + v.z * 5 + v.w * 7;
+    vec3 f = vec3(1.5, 2.5, 4.0);
+    f[i % 3] *= 2.0;
+    o[at + 5] = floatBitsToUint(f.x + f.y * 10.0 + f.z * 100.0);
+    ivec2 g = findMSB(ivec2(int(i) - 32, int(x >> 9)));
+    o[at + 6] = uint(g.x);
+    o[at + 7] = uint(g.y);
+}

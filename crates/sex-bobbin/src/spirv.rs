@@ -51,6 +51,11 @@ pub mod op {
     pub const COMPOSITE_EXTRACT: u16 = 81;
     pub const BITCAST: u16 = 124;
     pub const CONVERT_PTR_TO_U: u16 = 117;
+    pub const PTR_ACCESS_CHAIN: u16 = 67;
+    pub const ARRAY_LENGTH: u16 = 68;
+    pub const IN_BOUNDS_PTR_ACCESS_CHAIN: u16 = 70;
+    pub const VECTOR_EXTRACT_DYNAMIC: u16 = 77;
+    pub const VECTOR_INSERT_DYNAMIC: u16 = 78;
     pub const CONVERT_U_TO_PTR: u16 = 120;
     pub const I_ADD: u16 = 128;
     pub const F_ADD: u16 = 129;

@@ -330,6 +330,9 @@ fn shader_language_kernels_compile() {
         ("lang_int64", s::int64_math()),
         ("lang_descriptor_sets", s::descriptor_sets()),
         ("lang_buffer_addresses", s::buffer_addresses()),
+        ("lang_vector_index", s::vector_index()),
+        ("lang_buffer_vectors", s::buffer_vectors()),
+        ("lang_pointer_steps", s::pointer_steps()),
     ];
     for (name, spv) in &all {
         let k = compile(spv).unwrap_or_else(|e| panic!("{name}: {e:?}"));
@@ -360,6 +363,9 @@ fn shader_language_kernels_compile() {
                 assert_eq!(k.local_bytes, 4 * (8 + 12 + 5), "t, h and lut in local memory");
                 assert!(has(&k, &|o| matches!(o, sm86::Op::Ldl { addr, .. } if *addr != sm86::RZ)), "dynamic LDL");
                 assert!(has(&k, &|o| matches!(o, sm86::Op::Stl { addr, .. } if *addr != sm86::RZ)), "dynamic STL");
+            }
+            "lang_buffer_vectors" => {
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Ldg { mem: sm86::Mem::B128, .. })), "an aligned vec4 is one load");
             }
             "lang_buffer_addresses" => {
                 assert_eq!(k.push_bytes, 16, "two addresses");
