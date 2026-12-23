@@ -19,7 +19,7 @@ pub const OP_FRAME: u64 = 0x4f5a_4631;
 /// Display -> PD53: forget source id `arg0` (its offer is about to be withdrawn).
 pub const OP_FORGET: u64 = 0x4f5a_4632;
 pub const MAGIC: u32 = 0x415a_524f; // "ORZA"
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const PAGE_BYTES: usize = 8192;
 pub const MAX_SOURCES: usize = 32;
 pub const MAX_ITEMS: usize = 200;
@@ -78,6 +78,11 @@ pub struct WireItem {
     pub sx: i32,
     pub sy: i32,
     pub color: u32,
+    /// Non-zero: the whole source is stretched to `sw` x `sh` and (`sx`, `sy`)
+    /// are positions in the stretched image (free upscaling of a game image
+    /// smaller than its window). Zero: 1:1.
+    pub sw: u16,
+    pub sh: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +151,8 @@ impl Page {
             put16(b, at + 12, it.sx as i16 as u16);
             put16(b, at + 14, it.sy as i16 as u16);
             put32(b, at + 16, it.color);
+            put16(b, at + 20, it.sw);
+            put16(b, at + 22, it.sh);
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         b[8..16].copy_from_slice(&h.sequence.to_le_bytes());
@@ -193,8 +200,10 @@ impl Page {
             if source as usize > ns { return None; }
             let op = match b[at + 1] { 0 => Op::Copy, 1 => Op::Over, _ => return None };
             let it = WireItem { source, op, alpha: b[at + 2], dst: get_rect(b, at + 4),
-                sx: get16(b, at + 12) as i16 as i32, sy: get16(b, at + 14) as i16 as i32, color: get32(b, at + 16) };
+                sx: get16(b, at + 12) as i16 as i32, sy: get16(b, at + 14) as i16 as i32, color: get32(b, at + 16),
+                sw: get16(b, at + 20), sh: get16(b, at + 22) };
             if it.dst.w < 0 || it.dst.h < 0 { return None; }
+            if (it.sw == 0) != (it.sh == 0) || it.sw != 0 && it.source == 0 { return None; }
             *slot = Some(it);
         }
         Some(Header { sequence, target, clip, sources: ns as u8, items: ni as u16 })

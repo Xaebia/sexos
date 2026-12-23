@@ -31,7 +31,7 @@ impl Source { const EMPTY: Source = Source { k: 0, page: 0, base: 0, width: 0, h
 /// A program's own GPU image shown in its window instead of its pixel page
 /// (a Vulkan swapchain image): Organza reads it straight from GPU memory.
 #[derive(Clone, Copy)]
-struct Image { program: u32, object: u32, offset: u64, stride: u32 }
+struct Image { program: u32, object: u32, offset: u64, stride: u32, width: u16, height: u16 }
 
 struct Frame {
     fb: *mut u32,
@@ -102,13 +102,19 @@ pub fn record_program_row(row: *mut u32, y: usize, from: usize, to: usize, src: 
     if f.runs.push(run) { stat(S_RUNS, 1); true } else { stat(S_REFUSED, 1); false }
 }
 
-/// The swapchain image `owner_pd` presented last, when it has the window page's
-/// size and the GPU link is up (else the page, which the program then fills).
+/// The swapchain image `owner_pd` presented last, when the GPU link is up
+/// (else the page, which the program then fills). An image of another size
+/// than the window page is stretched to the page's size by the same GPU copy
+/// (a game rendering below its window size gets upscaled for free).
 fn shown_image(owner_pd: u32, width: usize, height: usize) -> Option<Image> {
-    if !link::enabled() || !link::ready() { return None; }
+    if !link::enabled() || !link::ready() || width == 0 || height == 0 { return None; }
     let i = unsafe { (*core::ptr::addr_of!(crate::VK_SWAPCHAINS)).shown_image(owner_pd) }?;
-    (i.width as usize == width && i.height as usize == height && i.stride_bytes % 64 == 0 && i.offset <= u32::MAX as u64)
-        .then_some(Image { program: owner_pd, object: i.object, offset: i.offset, stride: i.stride_bytes })
+    let fits = i.width != 0 && i.height != 0 && (i.stride_bytes as u64) >= i.width as u64 * 4;
+    // The engine steps the source in 32.32: keep the ratio well inside it.
+    let sane = (i.width as usize) <= width * 16 && (i.height as usize) <= height * 16;
+    (fits && sane && i.stride_bytes % 64 == 0 && i.offset <= u32::MAX as u64)
+        .then_some(Image { program: owner_pd, object: i.object, offset: i.offset, stride: i.stride_bytes,
+            width: i.width, height: i.height })
 }
 
 /// Whether Organza draws `owner_pd`'s presented image now: the present reply tells
@@ -255,7 +261,7 @@ mod link {
         for (o, s) in wire.iter_mut().zip(sources) {
             if let Some(i) = s.image {
                 *o = WireSource { kind: SourceKind::ClientImage, row: s.k, page: 0, opaque: true,
-                    width: s.width as u16, height: s.height as u16, pitch: i.stride, va: i.object as u64,
+                    width: i.width, height: i.height, pitch: i.stride, va: i.object as u64,
                     program: i.program, offset: i.offset as u32 };
                 continue;
             }
@@ -263,10 +269,17 @@ mod link {
             *o = WireSource { kind: SourceKind::AppPage, row: s.k, page: s.page, opaque: true,
                 width: s.width as u16, height: s.height as u16, pitch: (s.width * 4) as u32, va, program, offset: 0 };
         }
-        let mut items = [WireItem { source: 0, op: Op::Copy, alpha: 255, dst: Rect::new(0, 0, 0, 0), sx: 0, sy: 0, color: 0 };
+        let mut items = [WireItem { source: 0, op: Op::Copy, alpha: 255, dst: Rect::new(0, 0, 0, 0), sx: 0, sy: 0, color: 0, sw: 0, sh: 0 };
             organza::wire::MAX_ITEMS];
         for (o, p) in items.iter_mut().zip(pieces) {
-            *o = WireItem { source: p.source + 1, op: Op::Copy, alpha: 255, dst: p.dst, sx: p.sx, sy: p.sy, color: 0 };
+            // Pieces are in window-page pixels; an image of another size is
+            // stretched to the page (sw/sh), else drawn 1:1.
+            let s = &sources[p.source as usize];
+            let (sw, sh) = match s.image {
+                Some(i) if i.width as usize != s.width || i.height as usize != s.height => (s.width as u16, s.height as u16),
+                _ => (0, 0),
+            };
+            *o = WireItem { source: p.source + 1, op: Op::Copy, alpha: 255, dst: p.dst, sx: p.sx, sy: p.sy, color: 0, sw, sh };
         }
         let Some(page) = scene_page() else { return false };
         let sequence = unsafe { SEQUENCE = SEQUENCE.wrapping_add(1); SEQUENCE };

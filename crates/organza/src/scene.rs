@@ -19,11 +19,45 @@ pub struct Layer {
     pub alpha: u8,
 }
 
+/// A whole image stretched to `shown_w` x `shown_h` (a game rendering at a
+/// lower size than its window: the scaling rides on the copy the desktop
+/// makes anyway). Only `dst` of the stretched image is drawn; (`ox`, `oy`) is
+/// where `dst`'s top-left lies in the stretched image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scaled {
+    pub src: Surface,
+    pub shown_w: u32,
+    pub shown_h: u32,
+    pub dst: Rect,
+    pub ox: i32,
+    pub oy: i32,
+    pub op: Op,
+    pub alpha: u8,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
     /// Replace `rect` with a premultiplied colour.
     Fill { rect: Rect, color: u32 },
     Layer(Layer),
+    Scaled(Scaled),
+}
+
+impl Scaled {
+    /// 32.32 source steps per destination pixel.
+    pub fn steps(&self) -> (u64, u64) {
+        if self.shown_w == 0 || self.shown_h == 0 { return (0, 0); }
+        (((self.src.width as u64) << 32) / self.shown_w as u64, ((self.src.height as u64) << 32) / self.shown_h as u64)
+    }
+
+    /// The frame rectangle drawn and the stretched-image position of its
+    /// top-left, clipped to the stretched image and `bounds`.
+    pub fn placed(&self, bounds: &Rect) -> Option<(Rect, i32, i32)> {
+        let image = Rect::new(self.dst.x - self.ox, self.dst.y - self.oy, self.shown_w as i32, self.shown_h as i32);
+        let r = self.dst.intersect(&image).intersect(bounds);
+        if r.is_empty() || self.shown_w == 0 || self.shown_h == 0 || self.alpha == 0 && self.op == Op::Over { return None; }
+        Some((r, self.ox + (r.x - self.dst.x), self.oy + (r.y - self.dst.y)))
+    }
 }
 
 impl Layer {
@@ -53,6 +87,13 @@ pub fn encode(e: &mut TwoD, p: &mut Push, target: &Surface, clip: Rect, items: &
                 if let Some((r, sx, sy)) = l.placed(&bounds) {
                     e.src(p, &l.src);
                     e.blit(p, r, sx, sy, l.op, l.alpha);
+                }
+            }
+            Item::Scaled(sc) => {
+                if let Some((r, ox, oy)) = sc.placed(&bounds) {
+                    let (du, dv) = sc.steps();
+                    e.src(p, &sc.src);
+                    e.blit_scaled_fixed(p, r, ox as u64 * du, oy as u64 * dv, du, dv, sc.op, sc.alpha);
                 }
             }
         }

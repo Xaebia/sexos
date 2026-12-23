@@ -17,7 +17,7 @@
 
 use super::{nvk_v3_fixture::{InternalCtx, Service}, vtd_guard::GuardClock, Bar0};
 
-use organza::{cpu, push::Push, scene::{encode, Item, Layer}, twod::{Format, Op, Rect, Surface, TwoD}, wire};
+use organza::{cpu, push::Push, scene::{encode, Item, Layer, Scaled}, twod::{Format, Op, Rect, Surface, TwoD}, wire};
 use sex_gpu_nv::{rm::Session, Dma};
 use sex_pdx::{nvidia_gpu::{ring_v3 as ring, v3}, serial_record as log, PdxMessage};
 
@@ -529,8 +529,13 @@ impl Organza {
                 let Some(s) = sources[it.source as usize - 1] else { return wire::UNKNOWN_SOURCE };
                 let src = Surface { va: at[it.source as usize - 1], pitch: s.pitch, width: s.width as u32, height: s.height as u32,
                     format: Format::Xrgb8888 };
-                Item::Layer(Layer { src, from: Rect::new(it.sx, it.sy, it.dst.w, it.dst.h), x: it.dst.x, y: it.dst.y,
-                    op: it.op, alpha: it.alpha })
+                if it.sw != 0 {
+                    Item::Scaled(Scaled { src, shown_w: it.sw as u32, shown_h: it.sh as u32, dst: it.dst,
+                        ox: it.sx, oy: it.sy, op: it.op, alpha: it.alpha })
+                } else {
+                    Item::Layer(Layer { src, from: Rect::new(it.sx, it.sy, it.dst.w, it.dst.h), x: it.dst.x, y: it.dst.y,
+                        op: it.op, alpha: it.alpha })
+                }
             };
             n += 1;
         }
