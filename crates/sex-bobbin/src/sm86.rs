@@ -12,9 +12,11 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 /// The zero register.
+/// A predicate: P0..P6 and PT here, any number of virtual ones before allocation.
+pub type Pred = u16;
 pub const RZ: u8 = 255;
 /// The always-true predicate.
-pub const PT: u8 = 7;
+pub const PT: Pred = 7;
 
 /// Special registers read by S2R.
 pub const SR_LANEID: u8 = 0x00;
@@ -129,6 +131,9 @@ pub enum AtomOp {
     Add = 0,
     Min = 1,
     Max = 2,
+    And = 5,
+    Or = 6,
+    Xor = 7,
     Exch = 8,
 }
 
@@ -138,6 +143,9 @@ impl AtomOp {
             AtomOp::Add => "ADD",
             AtomOp::Min => "MIN",
             AtomOp::Max => "MAX",
+            AtomOp::And => "AND",
+            AtomOp::Or => "OR",
+            AtomOp::Xor => "XOR",
             AtomOp::Exch => "EXCH",
         }
     }
@@ -146,31 +154,122 @@ impl AtomOp {
 /// FRND rounding modes (bits 78..79).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Round {
+    /// To nearest, ties to even.
+    Even = 0,
     Floor = 1,
     Ceil = 2,
     Trunc = 3,
 }
 
-/// What the texture unit does with a bound 2D texture ([`OpR::Tex`]).
+/// What a texture or image instruction is told about the shape of its image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TexDim {
+    D1 = 0,
+    D2 = 1,
+    D3 = 2,
+    Cube = 3,
+    D1Array = 4,
+    D2Array = 5,
+    CubeArray = 7,
+}
+
+impl TexDim {
+    pub fn arrayed(self) -> bool {
+        matches!(self, TexDim::D1Array | TexDim::D2Array | TexDim::CubeArray)
+    }
+    pub fn cube(self) -> bool {
+        matches!(self, TexDim::Cube | TexDim::CubeArray)
+    }
+    /// Coordinates without the layer.
+    pub fn coords(self) -> u8 {
+        match self {
+            TexDim::D1 | TexDim::D1Array => 1,
+            TexDim::D2 | TexDim::D2Array => 2,
+            _ => 3,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            TexDim::D1 => "1D",
+            TexDim::D2 => "2D",
+            TexDim::D3 => "3D",
+            TexDim::Cube => "CUBE",
+            TexDim::D1Array => "ARRAY_1D",
+            TexDim::D2Array => "ARRAY_2D",
+            TexDim::CubeArray => "ARRAY_CUBE",
+        }
+    }
+    /// SULD and SUST number the shapes differently, and see a cube as an array of its
+    /// faces: (field value, name).
+    fn surface(self) -> (u64, &'static str) {
+        match self {
+            TexDim::D1 => (0, "1D"),
+            TexDim::D1Array => (2, "1D_ARRAY"),
+            TexDim::D2 => (3, "2D"),
+            TexDim::D3 => (5, "3D"),
+            _ => (4, "2D_ARRAY"),
+        }
+    }
+    /// Registers in a SULD or SUST address: the coordinates, then the layer. A quad has
+    /// a spare fourth.
+    pub fn address_words(self) -> u8 {
+        match self {
+            TexDim::D1 => 1,
+            TexDim::D2 | TexDim::D1Array => 2,
+            _ => 4,
+        }
+    }
+}
+
+/// What the texture unit does with a bound texture ([`OpR::Tex`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TexOp {
     /// `TEX.SCR.LZ`: filtered sample at level 0, float coordinates.
     Sample,
     /// `TEX.SCR.LL`: filtered sample at the level in `b`.
     SampleLod,
+    /// `TEX.SCR`: filtered sample at the level the neighbouring pixels' places ask for
+    /// (fragment shaders).
+    SampleAuto,
+    /// `TEX.SCR.LB`: that level plus the one in `b`.
+    SampleBias,
     /// `TLD.SCR.LZ`: one texel of level 0, integer coordinates.
     Fetch,
     /// `TLD.SCR.LL.CL`: one texel of the level in `b`.
     FetchLod,
     /// `TLD4.SCR.<R|G|B|A>`: one component of the four texels a linear filter would use.
     Gather(u8),
+    /// `TXD`: filtered sample at the level the gradients in `b` ask for.
+    Grad,
 }
 
 impl TexOp {
-    /// Registers in operand `a`: with a level, x and y share it and `b` is the level;
-    /// without one, `a` is x and `b` is y.
-    pub fn a_words(self) -> u8 {
-        if matches!(self, TexOp::SampleLod | TexOp::FetchLod) { 2 } else { 1 }
+    /// `.CL`, which ptxas gives every fetch that has a level or a layer to clamp.
+    fn clamps(self, dim: TexDim) -> bool {
+        self == TexOp::FetchLod || (self == TexOp::Fetch && dim.arrayed())
+    }
+    fn has_level(self) -> bool {
+        matches!(self, TexOp::SampleLod | TexOp::SampleBias | TexOp::FetchLod)
+    }
+    /// How many values the instruction takes: layer, coordinates, level, packed offsets.
+    /// Up to four go in two scalar operands (`.SCR`), the first half in `a`; five do not
+    /// fit, and `a` holds the layer and coordinates alone.
+    pub fn scalar(self, dim: TexDim, offset: bool) -> bool {
+        self != TexOp::Grad && dim.arrayed() as u8 + dim.coords() + self.has_level() as u8 + offset as u8 <= 4
+    }
+    /// Registers in operands `a` and `b` (0 = RZ). Three values take a quad.
+    pub fn words(self, dim: TexDim, offset: bool) -> (u8, u8) {
+        let quad = |n: u8| if n == 3 { 4 } else { n };
+        let place = dim.arrayed() as u8 + dim.coords();
+        if self == TexOp::Grad {
+            return (quad(place), 2 * dim.coords());
+        }
+        let extra = self.has_level() as u8 + offset as u8;
+        if !self.scalar(dim, offset) {
+            return (quad(place), extra);
+        }
+        let n = place + extra;
+        (n.div_ceil(2), n / 2)
     }
 }
 
@@ -209,8 +308,8 @@ pub enum OpR<R> {
     Fmul { d: R, a: R, b: SrcR<R> },
     Ffma { d: R, a: R, b: SrcR<R>, c: R },
     /// `p = (a cmp b) && acc`.
-    Isetp { p: u8, a: R, b: SrcR<R>, cmp: Cmp, signed: bool, acc: u8 },
-    Fsetp { p: u8, a: R, b: SrcR<R>, cmp: Cmp },
+    Isetp { p: Pred, a: R, b: SrcR<R>, cmp: Cmp, signed: bool, acc: Pred },
+    Fsetp { p: Pred, a: R, b: SrcR<R>, cmp: Cmp },
     /// Multi-function unit: `d = f(s)`, about 22 bits of precision.
     Mufu { d: R, s: R, f: Mufu },
     /// `d = hi32(a * b + c:c+1)`, unsigned.
@@ -253,6 +352,8 @@ pub enum OpR<R> {
     /// Convergence barrier: threads that split after it reconverge at `rel` (BSYNC).
     Bssy { b: u8, rel: i64 },
     Bsync { b: u8 },
+    /// BREAK: these lanes leave barrier `b` without reaching its BSYNC.
+    Break { b: u8 },
     Ldg { d: R, addr: R, off: i32, mem: Mem },
     Stg { addr: R, data: R, off: i32, mem: Mem },
     Exit,
@@ -262,9 +363,9 @@ pub enum OpR<R> {
     // Stage V4 (shader language coverage): selects, predicate logic, integer min/max,
     // signed conversions, rounding, atomics and local memory.
     /// `d = p ? a : b` (`p` negated when `not`).
-    Sel { d: R, a: R, b: SrcR<R>, p: u8, not: bool },
+    Sel { d: R, a: R, b: SrcR<R>, p: Pred, not: bool },
     /// `p = lut(a, b, c)` over three predicates, each possibly negated.
-    Plop3 { p: u8, a: (u8, bool), b: (u8, bool), c: (u8, bool), lut: u8 },
+    Plop3 { p: Pred, a: (Pred, bool), b: (Pred, bool), c: (Pred, bool), lut: u8 },
     /// `d = max(a, b)` or `min`, signed or unsigned.
     Imnmx { d: R, a: R, b: SrcR<R>, signed: bool, max: bool },
     /// `d = i32(s)`, truncated toward zero (NaN 0, saturating).
@@ -289,38 +390,71 @@ pub enum OpR<R> {
     Shfl { d: R, a: R, lane: SrcR<R>, mode: u8, clamp: u8 },
     /// `VOTE.<ALL|ANY> d, p, [!]src`: mode 0 ALL, 1 ANY. `d` gets the ballot (RZ for
     /// none), `p` the vote (PT for none).
-    Vote { d: R, p: u8, src: (u8, bool), mode: u8 },
+    Vote { d: R, p: Pred, src: (Pred, bool), mode: u8 },
     Popc { d: R, s: R },
     Brev { d: R, s: R },
     /// `FLO.U32`: index of the highest set bit (0xffffffff for 0); `.SH`: 31 - that.
     Flo { d: R, s: R, sh: bool },
     /// 64-bit integer pieces, bits read off ptxas 13.5 (`add.s64`, `setp.lt.u64`,
     /// `shl.b64`...). IADD3 with a carry out: `d = a + b` (b negated), carry into `co`.
-    Iadd3Co { d: R, co: u8, a: R, b: SrcR<R>, neg_b: bool },
+    Iadd3Co { d: R, co: Pred, a: R, b: SrcR<R>, neg_b: bool },
     /// IMAD.X: `d = a * b + c` (`~c` when `not_c`) plus the carry in `ci`.
-    ImadX { d: R, a: R, b: SrcR<R>, c: R, not_c: bool, ci: u8 },
+    ImadX { d: R, a: R, b: SrcR<R>, c: R, not_c: bool, ci: Pred },
     /// The high word of a 64-bit compare, chained on the low word's unsigned result `ci`.
-    IsetpEx { p: u8, a: R, b: SrcR<R>, cmp: Cmp, signed: bool, ci: u8 },
+    IsetpEx { p: Pred, a: R, b: SrcR<R>, cmp: Cmp, signed: bool, ci: Pred },
     /// Funnel shifts of `{hi:lo}` by `s` (0..63): SHF.L.U64.HI (mode 0, the high word),
     /// SHF.R.U64 (1) and SHF.R.S64 (2) (the low word).
     Shf64 { d: R, lo: R, s: SrcR<R>, hi: R, mode: u8 },
-    /// 2D texture access; bits read off ptxas 13.5 (`tex.2d`, `tex.level.2d`,
-    /// `tld4.r.2d`). Red and green land in `d:d+1`, blue and alpha in `d2:d2+1`. The
+    /// Texture access; bits read off ptxas 13.5 (`tex.2d`, `tex.level.3d`, `tld4.r.2d`,
+    /// `tex.grad.a2d`...). `offset`: the last value is a packed texel offset. Red and green land in `d:d+1`, blue and alpha in `d2:d2+1`. The
     /// handle (texture header index | sampler index << 20) is read from `c[0x0][cb]`.
-    Tex { d: R, d2: R, a: R, b: R, cb: u16, op: TexOp },
-    /// `TXQ` of a 2D image's size at level `lod`: width (`comp` 0) or height (1).
+    Tex { d: R, d2: R, a: R, b: R, cb: u16, op: TexOp, dim: TexDim, offset: bool },
+    /// `TXQ` of an image's size at level `lod`: width (`comp` 0), height (1), depth or
+    /// layers (2; a cube's layers are its faces / 6), or the number of levels (3).
     Txq { d: R, lod: R, cb: u16, comp: u8 },
     /// Formatted load from a 2D storage image: `d:d+3 = image[addr, addr+1]`. ptxas has
     /// no such instruction; the bits are SUST.P's with NAK's opcode (MIT, `OpSuLd`).
-    Suld { d: R, addr: R, cb: u16 },
+    Suld { d: R, addr: R, cb: u16, dim: TexDim },
     /// Formatted store to a 2D storage image (`sust.p.2d.v4.b32`).
-    Sust { addr: R, data: R, cb: u16 },
+    Sust { addr: R, data: R, cb: u16, dim: TexDim },
+    /// Atomic on a 32-bit texel of a storage image; `d` is the old value. `cas`: compare
+    /// and swap, `data` the texel to expect and `data+1` the new one. NAK's `OpSuAtom`
+    /// (MIT): the image's `handle` comes in a register. The RTX refuses the form that
+    /// names it in a constant buffer (illegal instruction encoding, x17 v621), though
+    /// nvdisasm prints it; ptxas only has the form without a result (`sured.b`).
+    Suatom { d: R, addr: R, data: R, handle: R, dim: TexDim, op: AtomOp, signed: bool, cas: bool },
+    /// `FSWZADD`: in lane k of a quad, a + b, a - b (1), b - a (2) or a (3), as the k-th pair
+    /// of bits of `ops` from the top says.
+    Fswzadd { d: R, a: R, b: R, ops: u8 },
+    /// `ALD`: one word of a vertex shader's input. `AST`: 1 to 4 words of its output, from
+    /// consecutive registers. `IPA`: one word of a fragment shader's input, spread over the
+    /// triangle as the header says, or the provoking vertex's. As NAK encodes them (MIT).
+    Ald { d: R, addr: u16 },
+    Ast { data: R, addr: u16, words: u8 },
+    Ipa { d: R, addr: u16, constant: bool },
+    /// `discard`: the fragment ends here for good.
+    Kil,
+    /// A fragment's result: `MOV` into the register the 3D engine takes it from. Only
+    /// allocation knows the other registers, so it writes `slot` behind their back, right
+    /// before the end.
+    MovOut { slot: u8, s: R },
+    /// `EXIT` of a fragment shader whose results are R0 up to `results`.
+    ExitWith { results: u8 },
     /// Memory fence (`fence.acq_rel.cta` / `.gpu`): `MEMBAR.ALL.CTA` or `.GPU`. ptxas
     /// follows the GPU-wide one with ERRBAR and CCTL.IVALL, which drops this SM's
     /// cached global memory so later loads see what other SMs wrote.
-    Membar { gpu: bool },
+    Membar { scope: Fence },
     Errbar,
     CctlIvall,
+}
+
+/// Who must see the memory written before a fence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fence {
+    Workgroup = 0,
+    Gpu = 2,
+    /// The CPU too, while the dispatch still runs.
+    System = 3,
 }
 
 pub type Op = OpR<u8>;
@@ -356,11 +490,15 @@ impl<R: Copy> OpR<R> {
                 | OpR::Txq { .. }
                 | OpR::Suld { .. }
                 | OpR::Sust { .. }
+                | OpR::Suatom { .. }
+                | OpR::Ald { .. }
+                | OpR::Ast { .. }
+                | OpR::Ipa { .. }
         )
     }
     /// Predicates the op reads or writes beyond its guard: `(pred, is_def)`. PT (7) and
     /// the compiler's fixed ones are reported too; callers skip what they do not track.
-    pub fn preds(&self, f: &mut dyn FnMut(u8, bool)) {
+    pub fn preds(&self, f: &mut dyn FnMut(Pred, bool)) {
         match *self {
             OpR::Isetp { p, acc, .. } => {
                 f(acc, false);
@@ -388,7 +526,7 @@ impl<R: Copy> OpR<R> {
         }
     }
     /// The same op with every predicate (beyond the guard) renamed.
-    pub fn map_preds(self, mut m: impl FnMut(u8) -> u8) -> OpR<R> {
+    pub fn map_preds(self, mut m: impl FnMut(Pred) -> Pred) -> OpR<R> {
         match self {
             OpR::Isetp { p, a, b, cmp, signed, acc } => OpR::Isetp { p: m(p), a, b, cmp, signed, acc: m(acc) },
             OpR::Fsetp { p, a, b, cmp } => OpR::Fsetp { p: m(p), a, b, cmp },
@@ -409,7 +547,12 @@ impl<R: Copy> OpR<R> {
                 | OpR::BarSync
                 | OpR::Bssy { .. }
                 | OpR::Bsync { .. }
+                | OpR::Break { .. }
                 | OpR::Exit
+                | OpR::ExitWith { .. }
+                | OpR::Kil
+                | OpR::MovOut { .. }
+                | OpR::Ast { .. }
                 | OpR::Bra { .. }
                 | OpR::Nop
                 | OpR::Isetp { .. }
@@ -537,7 +680,7 @@ impl<R: Copy> OpR<R> {
                 f(*addr, false, 1);
                 f(*data, false, 1)
             }
-            OpR::BarSync | OpR::Bssy { .. } | OpR::Bsync { .. } | OpR::Membar { .. } | OpR::Errbar | OpR::CctlIvall => {}
+            OpR::BarSync | OpR::Bssy { .. } | OpR::Bsync { .. } | OpR::Break { .. } | OpR::Membar { .. } | OpR::Errbar | OpR::CctlIvall => {}
             OpR::Ldg { d, addr, mem, .. } => {
                 f(*addr, false, 2);
                 f(*d, true, mem.words())
@@ -546,7 +689,15 @@ impl<R: Copy> OpR<R> {
                 f(*addr, false, 2);
                 f(*data, false, mem.words())
             }
-            OpR::Exit | OpR::Bra { .. } | OpR::Nop | OpR::Plop3 { .. } => {}
+            OpR::Exit | OpR::ExitWith { .. } | OpR::Kil | OpR::Bra { .. } | OpR::Nop | OpR::Plop3 { .. } => {}
+            OpR::Fswzadd { d, a, b, .. } => {
+                f(*a, false, 1);
+                f(*b, false, 1);
+                f(*d, true, 1);
+            }
+            OpR::Ald { d, .. } | OpR::Ipa { d, .. } => f(*d, true, 1),
+            OpR::Ast { data, words, .. } => f(*data, false, *words),
+            OpR::MovOut { s, .. } => f(*s, false, 1),
             OpR::Sel { d, a, b: x, .. } | OpR::Imnmx { d, a, b: x, .. } => {
                 f(*a, false, 1);
                 b(x, f);
@@ -586,9 +737,12 @@ impl<R: Copy> OpR<R> {
                 f(*addr, false, 1);
                 f(*data, false, 1)
             }
-            OpR::Tex { d, d2, a, b, op, .. } => {
-                f(*a, false, op.a_words());
-                f(*b, false, 1);
+            OpR::Tex { d, d2, a, b, op, dim, offset, .. } => {
+                let (na, nb) = op.words(*dim, *offset);
+                f(*a, false, na);
+                if nb > 0 {
+                    f(*b, false, nb);
+                }
                 f(*d, true, 2);
                 f(*d2, true, 2)
             }
@@ -596,13 +750,19 @@ impl<R: Copy> OpR<R> {
                 f(*lod, false, 1);
                 f(*d, true, 1)
             }
-            OpR::Suld { d, addr, .. } => {
-                f(*addr, false, 2);
+            OpR::Suld { d, addr, dim, .. } => {
+                f(*addr, false, dim.address_words());
                 f(*d, true, 4)
             }
-            OpR::Sust { addr, data, .. } => {
-                f(*addr, false, 2);
+            OpR::Sust { addr, data, dim, .. } => {
+                f(*addr, false, dim.address_words());
                 f(*data, false, 4)
+            }
+            OpR::Suatom { d, addr, data, handle, dim, cas, .. } => {
+                f(*handle, false, 1);
+                f(*addr, false, dim.address_words());
+                f(*data, false, 1 + *cas as u8);
+                f(*d, true, 1)
             }
         }
     }
@@ -652,15 +812,23 @@ impl<R: Copy> OpR<R> {
             OpR::Lds { d, addr, off } => OpR::Lds { addr: f(addr), d: f(d), off },
             OpR::Sts { addr, data, off } => OpR::Sts { addr: f(addr), data: f(data), off },
             OpR::BarSync => OpR::BarSync,
-            OpR::Membar { gpu } => OpR::Membar { gpu },
+            OpR::Membar { scope } => OpR::Membar { scope },
             OpR::Errbar => OpR::Errbar,
             OpR::CctlIvall => OpR::CctlIvall,
             OpR::Bssy { b, rel } => OpR::Bssy { b, rel },
             OpR::Bsync { b } => OpR::Bsync { b },
+            OpR::Break { b } => OpR::Break { b },
             OpR::Fsetp { p, a, b, cmp } => OpR::Fsetp { p, a: f(a), b: m(b, &mut f), cmp },
             OpR::Ldg { d, addr, off, mem } => OpR::Ldg { addr: f(addr), d: f(d), off, mem },
             OpR::Stg { addr, data, off, mem } => OpR::Stg { addr: f(addr), data: f(data), off, mem },
             OpR::Exit => OpR::Exit,
+            OpR::ExitWith { results } => OpR::ExitWith { results },
+            OpR::Kil => OpR::Kil,
+            OpR::Fswzadd { d, a, b, ops } => OpR::Fswzadd { a: f(a), b: f(b), d: f(d), ops },
+            OpR::Ald { d, addr } => OpR::Ald { d: f(d), addr },
+            OpR::Ast { data, addr, words } => OpR::Ast { data: f(data), addr, words },
+            OpR::Ipa { d, addr, constant } => OpR::Ipa { d: f(d), addr, constant },
+            OpR::MovOut { slot, s } => OpR::MovOut { slot, s: f(s) },
             OpR::Bra { rel } => OpR::Bra { rel },
             OpR::Nop => OpR::Nop,
             OpR::Sel { d, a, b, p, not } => OpR::Sel { a: f(a), b: m(b, &mut f), d: f(d), p, not },
@@ -675,10 +843,11 @@ impl<R: Copy> OpR<R> {
             OpR::AtomsCas { d, addr, off, cmp, new } => OpR::AtomsCas { addr: f(addr), cmp: f(cmp), new: f(new), d: f(d), off },
             OpR::Ldl { d, addr, off } => OpR::Ldl { addr: f(addr), d: f(d), off },
             OpR::Stl { addr, data, off } => OpR::Stl { addr: f(addr), data: f(data), off },
-            OpR::Tex { d, d2, a, b, cb, op } => OpR::Tex { a: f(a), b: f(b), d: f(d), d2: f(d2), cb, op },
+            OpR::Tex { d, d2, a, b, cb, op, dim, offset } => OpR::Tex { a: f(a), b: f(b), d: f(d), d2: f(d2), cb, op, dim, offset },
             OpR::Txq { d, lod, cb, comp } => OpR::Txq { lod: f(lod), d: f(d), cb, comp },
-            OpR::Suld { d, addr, cb } => OpR::Suld { addr: f(addr), d: f(d), cb },
-            OpR::Sust { addr, data, cb } => OpR::Sust { addr: f(addr), data: f(data), cb },
+            OpR::Suld { d, addr, cb, dim } => OpR::Suld { addr: f(addr), d: f(d), cb, dim },
+            OpR::Sust { addr, data, cb, dim } => OpR::Sust { addr: f(addr), data: f(data), cb, dim },
+            OpR::Suatom { d, addr, data, handle, dim, op, signed, cas } => OpR::Suatom { addr: f(addr), data: f(data), handle: f(handle), d: f(d), dim, op, signed, cas },
         }
     }
 }
@@ -706,7 +875,7 @@ impl Ctl {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Instr {
     /// Guard predicate and whether it is negated (`@!P0`).
-    pub pred: u8,
+    pub pred: Pred,
     pub pred_not: bool,
     pub op: Op,
     pub ctl: Ctl,
@@ -766,10 +935,10 @@ fn tex_handle(w: &mut W, cb: u16) {
     debug_assert!(cb % 4 == 0);
     w.set(40, 14, cb as u64 / 4);
 }
-/// SULD.P and SUST.P: 2D, all four components, `.STRONG.SM.IGN`.
-fn image_2d(w: &mut W, cb: u16) {
+/// SULD.P and SUST.P: all four components, `.STRONG.SM.IGN`.
+fn surface(w: &mut W, cb: u16, dim: TexDim) {
     tex_handle(w, cb);
-    w.set(61, 3, 3);
+    w.set(61, 3, dim.surface().0);
     w.set(72, 4, 0xf);
     w.bit(77, true);
     w.bit(79, true);
@@ -1179,10 +1348,10 @@ pub fn encode(i: &Instr) -> u128 {
             form = 5;
             w.bit(80, true);
         }
-        Op::Membar { gpu } => {
+        Op::Membar { scope } => {
             base = 0x192;
             form = 4;
-            w.set(76, 3, if gpu { 2 } else { 0 });
+            w.set(76, 3, scope as u64);
             w.bit(79, true); // .ALL
         }
         Op::Errbar => {
@@ -1201,6 +1370,12 @@ pub fn encode(i: &Instr) -> u128 {
             debug_assert!(rel % 4 == 0);
             w.set(16, 4, b as u64);
             w.set(34, 30, ((rel >> 2) as u64) & ((1u64 << 30) - 1));
+            w.set(87, 3, PT as u64);
+        }
+        Op::Break { b } => {
+            base = 0x142;
+            form = 4;
+            w.set(16, 4, b as u64);
             w.set(87, 3, PT as u64);
         }
         Op::Bsync { b } => {
@@ -1232,7 +1407,48 @@ pub fn encode(i: &Instr) -> u128 {
             w.bit(76, true);
             w.bit(84, true);
         }
-        Op::Exit => {
+        Op::Fswzadd { d, a, b, ops } => {
+            base = 0x022;
+            form = 4;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, a as u64);
+            w.set(32, 8, ops as u64);
+            w.set(64, 8, b as u64);
+        }
+        Op::Ald { d, addr } => {
+            base = 0x121;
+            form = 1;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, RZ as u64); // no offset
+            w.set(32, 8, RZ as u64); // this vertex
+            w.set(40, 10, addr as u64);
+        }
+        Op::Ast { data, addr, words } => {
+            base = 0x122;
+            form = 1;
+            w.set(24, 8, RZ as u64);
+            w.set(32, 8, data as u64);
+            w.set(40, 10, addr as u64);
+            w.set(64, 8, RZ as u64);
+            w.set(74, 2, words as u64 - 1);
+        }
+        Op::Ipa { d, addr, constant } => {
+            base = 0x126;
+            form = 1;
+            w.set(16, 8, d as u64);
+            w.set(32, 8, RZ as u64); // no offset
+            w.set(64, 8, addr as u64 / 4);
+            w.set(78, 2, constant as u64);
+            w.set(81, 3, PT as u64);
+        }
+        Op::Kil => {
+            base = 0x15b;
+            form = 4;
+            w.set(87, 3, PT as u64);
+        }
+        // `lower` turns these into MOV before they get here.
+        Op::MovOut { .. } => unreachable!("fragment result left as a pseudo instruction"),
+        Op::Exit | Op::ExitWith { .. } => {
             base = 0x14d;
             form = 4;
             w.set(87, 3, PT as u64);
@@ -1383,28 +1599,32 @@ pub fn encode(i: &Instr) -> u128 {
             w.set(73, 3, Mem::B32 as u64);
             w.bit(84, true);
         }
-        Op::Tex { d, d2, a, b, cb, op } => {
+        Op::Tex { d, d2, a, b, cb, op, dim, offset } => {
             base = match op {
-                TexOp::Sample | TexOp::SampleLod => 0x160,
+                TexOp::Sample | TexOp::SampleLod | TexOp::SampleAuto | TexOp::SampleBias => 0x160,
                 TexOp::Fetch | TexOp::FetchLod => 0x166,
                 TexOp::Gather(_) => 0x163,
+                TexOp::Grad => 0x16c,
             };
             form = 5;
             w.set(16, 8, d as u64);
             w.set(24, 8, a as u64);
             w.set(32, 8, b as u64);
             tex_handle(&mut w, cb);
-            w.bit(60, true); // .SCR: scalar operands
-            w.set(61, 3, 1); // 2D
+            w.bit(60, op.scalar(dim, offset)); // .SCR: scalar operands
+            w.set(61, 3, dim as u64);
             w.set(64, 8, d2 as u64);
             w.set(72, 4, 0xf);
-            w.bit(77, op == TexOp::FetchLod); // .CL
+            w.bit(76, offset); // .AOFFI
+            w.bit(77, op.clamps(dim)); // .CL
             w.set(81, 3, PT as u64);
             w.bit(84, true);
             w.set(87, 2, match op {
                 TexOp::Sample | TexOp::Fetch => 1,
                 TexOp::SampleLod | TexOp::FetchLod => 3,
+                TexOp::SampleBias => 2,
                 TexOp::Gather(c) => c as u64,
+                TexOp::SampleAuto | TexOp::Grad => 0,
             });
         }
         Op::Txq { d, lod, cb, comp } => {
@@ -1416,20 +1636,37 @@ pub fn encode(i: &Instr) -> u128 {
             w.set(64, 8, RZ as u64);
             w.set(72, 4, 1 << comp);
         }
-        Op::Suld { d, addr, cb } => {
+        Op::Suld { d, addr, cb, dim } => {
             base = 0x197;
             form = 5;
             w.set(16, 8, d as u64);
             w.set(24, 8, addr as u64);
-            image_2d(&mut w, cb);
+            surface(&mut w, cb, dim);
             w.set(81, 3, PT as u64);
         }
-        Op::Sust { addr, data, cb } => {
+        Op::Sust { addr, data, cb, dim } => {
             base = 0x19b;
             form = 5;
             w.set(24, 8, addr as u64);
             w.set(32, 8, data as u64);
-            image_2d(&mut w, cb);
+            surface(&mut w, cb, dim);
+        }
+        // SUATOM.D.<shape>.<op>.STRONG.GPU.IGN, memory order at 77..79 as in ATOMG.
+        Op::Suatom { d, addr, data, handle, dim, op, signed, cas } => {
+            base = if cas { 0x196 } else { 0x194 };
+            form = 1;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, addr as u64);
+            w.set(32, 8, data as u64);
+            w.set(64, 8, handle as u64);
+            w.set(61, 3, dim.surface().0);
+            w.set(77, 3, 7);
+            w.set(81, 3, PT as u64);
+            w.bit(84, true);
+            if !cas {
+                w.bit(73, signed);
+                w.set(87, 4, op as u64);
+            }
         }
     }
     w.set(0, 12, (form << 9) | base);
@@ -1482,16 +1719,17 @@ fn float_text(f: f32) -> String {
     if f == (f as i32) as f32 && f.abs() < 1e7 {
         return alloc::format!("{}", f as i32);
     }
-    // nvdisasm 13: 20 decimals (`%.20f`, or `%.20e` for very large or small values),
-    // trailing zeros dropped: 0.15915493667125701904, 5.19229685853482762853e+33.
+    // nvdisasm 13: 20 significant digits (`%.20g`; `%.20e` for very large or small
+    // values), trailing zeros dropped: 0.012000000104308128357, 1.4426950216293334961,
+    // 5.19229685853482762853e+33.
     let x = f as f64;
     let trim = |t: String| -> String {
         if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.').into() } else { t }
     };
     if x.abs() >= 1e-4 && x.abs() < 1e16 {
-        // At or above 1 it keeps 20 significant digits: 1.4426950216293334961.
         let whole = if x.abs() >= 1.0 { alloc::format!("{}", x.abs() as u64).len() } else { 0 };
-        let places = 20usize.saturating_sub(whole);
+        let zeros = [0.1, 0.01, 0.001].iter().filter(|p| x.abs() < **p).count();
+        let places = (20 + zeros).saturating_sub(whole);
         return trim(alloc::format!("{x:.places$}"));
     }
     let e = alloc::format!("{x:.20e}");
@@ -1500,7 +1738,7 @@ fn float_text(f: f32) -> String {
     alloc::format!("{}e{}{:02}", trim(m.into()), if exp < 0 { '-' } else { '+' }, exp.abs())
 }
 
-fn pred(p: u8) -> String {
+fn pred(p: Pred) -> String {
     if p == PT { "PT".into() } else { alloc::format!("P{p}") }
 }
 
@@ -1539,14 +1777,10 @@ fn addr64(r: u8, off: i32) -> String {
 
 /// A shared-memory address (32-bit): `[R3]`, `[R3+0x400]`, or `[0x400]` from RZ.
 /// Local memory: nvdisasm spells an RZ base as the bare offset, `[0x40]`.
-fn laddr(r: u8, off: i32) -> String {
-    if r == RZ && off != 0 { alloc::format!("[{off:#x}]") } else { saddr(r, off) }
-}
-
 fn saddr(r: u8, off: i32) -> String {
     match (r == RZ, off) {
         (true, 0) => "[RZ]".into(),
-        (true, o) => alloc::format!("[RZ+{o:#x}]"),
+        (true, o) => alloc::format!("[{o:#x}]"),
         (false, 0) => alloc::format!("[{}]", reg(r)),
         (false, o) if o > 0 => alloc::format!("[{}+{o:#x}]", reg(r)),
         (false, o) => alloc::format!("[{}-{:#x}]", reg(r), -o),
@@ -1591,7 +1825,11 @@ pub fn text(i: &Instr, pc: u64) -> String {
                 if signed { "" } else { ".U32" },
                 reg(d),
                 reg(a),
-                src(b),
+                match b {
+                    // A signed multiply's constant prints with its sign.
+                    SrcR::Imm(k) if signed && k > i32::MAX as u32 => alloc::format!("-{:#x}", k.wrapping_neg()),
+                    b => src(b),
+                },
                 reg(c)
             )
         }
@@ -1702,19 +1940,30 @@ pub fn text(i: &Instr, pc: u64) -> String {
         Op::Lds { d, addr: a, off } => alloc::format!("LDS {}, {}", reg(d), saddr(a, off)),
         Op::Sts { addr: a, data, off } => alloc::format!("STS {}, {}", saddr(a, off), reg(data)),
         Op::BarSync => "BAR.SYNC.DEFER_BLOCKING 0x0".into(),
-        Op::Membar { gpu } => alloc::format!("MEMBAR.ALL.{}", if gpu { "GPU" } else { "CTA" }),
+        Op::Membar { scope } => alloc::format!("MEMBAR.ALL.{}", ["CTA", "", "GPU", "SYS"][scope as usize]),
         Op::Errbar => "ERRBAR".into(),
         Op::CctlIvall => "CCTL.IVALL".into(),
         Op::Bssy { b, rel } => alloc::format!("BSSY B{b}, {:#x}", (pc as i64 + 16 + rel) as u64),
         Op::Bsync { b } => alloc::format!("BSYNC B{b}"),
+        Op::Break { b } => alloc::format!("BREAK B{b}"),
         Op::Ldg { d, addr: a, off, mem } => alloc::format!("LDG.E{} {}, {}", mem_suffix(mem), reg(d), addr(a, off)),
         Op::Stg { addr: a, data, off, mem } => alloc::format!("STG.E{} {}, {}", mem_suffix(mem), addr(a, off), reg(data)),
-        Op::Exit => "EXIT".into(),
+        Op::Exit | Op::ExitWith { .. } => "EXIT".into(),
+        Op::Fswzadd { d, a, b, ops } => {
+            // P is +, N is -, for each operand of each lane.
+            let sign: String = (0..4).map(|k| ["PP", "PN", "NP", "ZP"][ops as usize >> (6 - 2 * k) & 3]).collect();
+            alloc::format!("FSWZADD {}, {}, {}, {sign}", reg(d), reg(a), reg(b))
+        }
+        Op::Ald { d, addr } => alloc::format!("ALD {}, a[{:#x}]", reg(d), addr),
+        Op::Ast { data, addr, words } => alloc::format!("AST{} a[{:#x}], {}", ["", ".64", ".96", ".128"][words as usize - 1 & 3], addr, reg(data)),
+        Op::Ipa { d, addr, constant } => alloc::format!("IPA{} {}, a[{:#x}]", if constant { ".CONSTANT" } else { ".PASS" }, reg(d), addr),
+        Op::Kil => "KILL".into(),
+        Op::MovOut { slot, s } => alloc::format!("MOV R{slot}, {}", reg(s)),
         Op::Bra { rel } => alloc::format!("BRA {:#x}", (pc as i64 + 16 + rel) as u64),
         Op::Nop => "NOP".into(),
         Op::Sel { d, a, b, p, not } => alloc::format!("SEL {}, {}, {}, {}{}", reg(d), reg(a), src(b), if not { "!" } else { "" }, pred(p)),
         Op::Plop3 { p, a, b, c, lut } => {
-            let t = |x: (u8, bool)| alloc::format!("{}{}", if x.1 { "!" } else { "" }, pred(x.0));
+            let t = |x: (Pred, bool)| alloc::format!("{}{}", if x.1 { "!" } else { "" }, pred(x.0));
             alloc::format!("PLOP3.LUT {}, PT, {}, {}, {}, {lut:#x}, 0x0", pred(p), t(a), t(b), t(c))
         }
         Op::Imnmx { d, a, b, signed, max } => alloc::format!(
@@ -1728,11 +1977,12 @@ pub fn text(i: &Instr, pc: u64) -> String {
         Op::F2iS32 { d, s } => alloc::format!("F2I.TRUNC.NTZ {}, {}", reg(d), reg(s)),
         Op::Frnd { d, s, mode } => {
             let m = match mode {
-                Round::Floor => "FLOOR",
-                Round::Ceil => "CEIL",
-                Round::Trunc => "TRUNC",
+                Round::Even => "",
+                Round::Floor => ".FLOOR",
+                Round::Ceil => ".CEIL",
+                Round::Trunc => ".TRUNC",
             };
-            alloc::format!("FRND.{m} {}, {}", reg(d), reg(s))
+            alloc::format!("FRND{m} {}, {}", reg(d), reg(s))
         }
         Op::Atomg { d, addr: a, off, data, op, signed } => alloc::format!(
             "ATOMG.E.{}{}.STRONG.GPU PT, {}, {}, {}",
@@ -1754,23 +2004,44 @@ pub fn text(i: &Instr, pc: u64) -> String {
         Op::AtomsCas { d, addr: a, off, cmp, new } => {
             alloc::format!("ATOMS.CAS {}, {}, {}, {}", reg(d), saddr(a, off), reg(cmp), reg(new))
         }
-        Op::Ldl { d, addr: a, off } => alloc::format!("LDL {}, {}", reg(d), laddr(a, off)),
-        Op::Stl { addr: a, data, off } => alloc::format!("STL {}, {}", laddr(a, off), reg(data)),
-        Op::Tex { d, d2, a, b, cb, op } => {
+        Op::Ldl { d, addr: a, off } => alloc::format!("LDL {}, {}", reg(d), saddr(a, off)),
+        Op::Stl { addr: a, data, off } => alloc::format!("STL {}, {}", saddr(a, off), reg(data)),
+        Op::Tex { d, d2, a, b, cb, op, dim, offset } => {
             let name = match op {
-                TexOp::Sample => "TEX.SCR.LZ",
-                TexOp::SampleLod => "TEX.SCR.LL",
-                TexOp::Fetch => "TLD.SCR.LZ",
-                TexOp::FetchLod => "TLD.SCR.LL.CL",
-                TexOp::Gather(c) => ["TLD4.SCR.R", "TLD4.SCR.G", "TLD4.SCR.B", "TLD4.SCR.A"][c as usize & 3],
+                TexOp::Sample | TexOp::SampleLod | TexOp::SampleAuto | TexOp::SampleBias => "TEX",
+                TexOp::Fetch | TexOp::FetchLod => "TLD",
+                TexOp::Gather(_) => "TLD4",
+                TexOp::Grad => "TXD",
             };
-            alloc::format!("{name} {}, {}, {}, {}, 0x0, {:#x}, 2D", reg(d2), reg(d), reg(a), reg(b), cb / 4)
+            let mode = match op {
+                TexOp::Sample | TexOp::Fetch => ".LZ",
+                TexOp::SampleLod | TexOp::FetchLod => ".LL",
+                TexOp::Gather(c) => [".R", ".G", ".B", ".A"][c as usize & 3],
+                TexOp::SampleBias => ".LB",
+                TexOp::SampleAuto | TexOp::Grad => "",
+            };
+            let scr = if op.scalar(dim, offset) { ".SCR" } else { "" };
+            let off = if offset { ".AOFFI" } else { "" };
+            let cl = if op.clamps(dim) { ".CL" } else { "" };
+            // An operand that is not there is not printed.
+            let b = if b == RZ { String::new() } else { alloc::format!(", {}", reg(b)) };
+            alloc::format!("{name}{scr}{mode}{off}{cl} {}, {}, {}{b}, 0x0, {:#x}, {}", reg(d2), reg(d), reg(a), cb / 4, dim.name())
         }
         Op::Txq { d, lod, cb, comp } => {
             alloc::format!("TXQ RZ, {}, {}, TEX_HEADER_DIMENSION, 0x0, {:#x}, {:#x}", reg(d), reg(lod), cb / 4, 1u32 << comp)
         }
-        Op::Suld { d, addr: a, cb } => alloc::format!("SULD.P.2D.STRONG.SM.IGN {}, [{}], 0x0, {:#x}", reg(d), reg(a), cb / 4),
-        Op::Sust { addr: a, data, cb } => alloc::format!("SUST.P.2D.STRONG.SM.IGN [{}], {}, 0x0, {:#x}", reg(a), reg(data), cb / 4),
+        Op::Suld { d, addr: a, cb, dim } => alloc::format!("SULD.P.{}.STRONG.SM.IGN {}, [{}], 0x0, {:#x}", dim.surface().1, reg(d), reg(a), cb / 4),
+        Op::Sust { addr: a, data, cb, dim } => alloc::format!("SUST.P.{}.STRONG.SM.IGN [{}], {}, 0x0, {:#x}", dim.surface().1, reg(a), reg(data), cb / 4),
+        Op::Suatom { d, addr: a, data, handle, dim, op, signed, cas } => alloc::format!(
+            "SUATOM.D.{}.{}{}.STRONG.GPU.IGN {}, [{}], {}, {}",
+            dim.surface().1,
+            if cas { "CAS" } else { op.name() },
+            if signed && !cas { ".S32" } else { "" },
+            reg(d),
+            reg(a),
+            reg(data),
+            reg(handle)
+        ),
     };
     s.push_str(&body);
     s
