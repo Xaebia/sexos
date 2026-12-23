@@ -204,8 +204,9 @@ impl Rings for ServiceRings<'_> {
     }
 }
 
-struct ServiceGpu<'s, 'a> {
+struct ServiceGpu<'s, 'a, 'x, 'y> {
     caller_pd: u32,
+    session: &'s mut Session<'x, 'y>,
     channel: &'s mut V3FixtureChannel<'a>,
     bar0: &'s mut Bar0,
     clock: &'s mut GuardClock,
@@ -216,7 +217,7 @@ struct ServiceGpu<'s, 'a> {
     published: [bool; MAX_CONTEXTS],
 }
 
-impl ServiceGpu<'_, '_> {
+impl ServiceGpu<'_, '_, '_, '_> {
     fn index_for_slot(&self, slot: usize) -> Option<usize> {
         self.contexts.iter().position(|c| c.is_some_and(|c| c.slot == slot))
     }
@@ -226,7 +227,10 @@ impl ServiceGpu<'_, '_> {
     /// context; now what is staged is published and the GPU is given up to a
     /// second to fetch it.
     fn room(&mut self) -> Result<(), ()> {
-        let deadline = sex_pdx::get_ticks().saturating_add(ROOM_MS);
+        let first = sex_pdx::get_ticks();
+        let mut since = first;
+        let mut said = first;
+        let mut last_get = u32::MAX;
         loop {
             match self.channel.has_room(self.bar0, 2) {
                 Ok(true) => return Ok(()),
@@ -239,23 +243,70 @@ impl ServiceGpu<'_, '_> {
             // SAFETY: every staged entry names pages whose bindings stay live until
             // the channel's work has completed (as for `release`).
             unsafe { self.channel.publish(self.bar0) }.map_err(|_| ())?;
-            if sex_pdx::get_ticks() > deadline {
-                log!("{} phase=ring_full waited_ms={} put={}", LABEL, ROOM_MS, self.channel.put());
+            if let Err(error) = check_events(self.session, self.bar0, self.clock) {
+                log!("{} phase=ring_wait_events reason={:?} waited_ms={}", LABEL, error,
+                    sex_pdx::get_ticks().wrapping_sub(first));
+                return Err(());
+            }
+            let now = sex_pdx::get_ticks();
+            let state = self.channel.fifo_state(self.bar0);
+            // The deadline restarts whenever the GPU fetches: a slow frame is not a hang.
+            if let Ok((get, _, _)) = state {
+                if get != last_get {
+                    last_get = get;
+                    since = now;
+                }
+            }
+            if now.wrapping_sub(said) >= PROBE_MS {
+                said = now;
+                self.say_ring("ring_wait", state, now.wrapping_sub(first), now.wrapping_sub(since));
+            }
+            if now.wrapping_sub(since) > ROOM_MS {
+                self.say_ring("ring_full", state, now.wrapping_sub(first), now.wrapping_sub(since));
                 return Err(());
             }
             sex_pdx::sys_yield();
         }
     }
+
+    /// One line on a ring the service is waiting for: fetch indices, the entry the
+    /// GPU is in, PGRAPH status and every context's completed/sealed point.
+    fn say_ring(&mut self, phase: &str, state: Result<(u32, u32, u64), sex_gpu_nv::Error>, waited: u64, still: u64) {
+        let mut line = alloc::string::String::new();
+        for k in 0..MAX_CONTEXTS {
+            let Some(c) = self.contexts[k] else { continue };
+            if c.is_bind { continue; }
+            let word = self.channel.release_word_for(k).unwrap_or(0);
+            let done = push::extend(self.sealed[k], word.wrapping_sub(c.base));
+            let _ = core::fmt::Write::write_fmt(&mut line, format_args!(" ctx{}={}/{}", k, done, self.sealed[k]));
+        }
+        let pgraph = sex_gpu_nv::Mmio::read(&mut *self.bar0, PGRAPH_STATUS);
+        match state {
+            Ok((get, put, entry)) => log!(
+                "{} phase={} get={} put={} staged_put={} entry={:#018x} va={:#x} dwords={} pgraph_status={:#010x} waited_ms={} unmoved_ms={}{}",
+                LABEL, phase, get, put, self.channel.put(), entry,
+                (entry & 0xffff_fffc) | (((entry >> 32) & 0xff) << 32), (entry >> 42) & 0x1f_ffff,
+                pgraph, waited, still, line.as_str()
+            ),
+            Err(error) => log!(
+                "{} phase={} fifo_state=Err({:?}) staged_put={} pgraph_status={:#010x} waited_ms={}{}",
+                LABEL, phase, error, self.channel.put(), pgraph, waited, line.as_str()
+            ),
+        }
+    }
 }
 
-/// How long a full ring may take to drain before the batch's context is lost.
-const ROOM_MS: u64 = 1_000;
+/// How long a full ring may go without the GPU fetching an entry before the
+/// batch's context is lost (restarts whenever GPFIFO get moves).
+const ROOM_MS: u64 = 10_000;
+/// NV_PGRAPH_STATUS (Nouveau gf100_gr_status): bit 0 busy, rest per unit.
+const PGRAPH_STATUS: u32 = 0x400700;
 /// How long the GPU may fetch nothing while work is published before the channel is lost.
 const STALL_MS: u64 = 5_000;
 /// How often kick() looks at the channel's fetch state and every context's progress.
 const PROBE_MS: u64 = 1_000;
 
-impl Gpu for ServiceGpu<'_, '_> {
+impl Gpu for ServiceGpu<'_, '_, '_, '_> {
     fn exec(&mut self, _: usize, va: u64, bytes: u32, no_prefetch: bool) -> Result<(), ()> {
         let entry = push::exec_entry(va, bytes, no_prefetch).ok_or(())?;
         self.room()?;
@@ -1219,6 +1270,7 @@ impl<'a> Service<'a> {
         }
         let mut gpu = ServiceGpu {
             caller_pd,
+            session,
             channel: &mut self.channel,
             bar0,
             clock,
