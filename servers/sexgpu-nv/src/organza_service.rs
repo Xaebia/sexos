@@ -2,7 +2,7 @@
 //! Organza inside the GPU service: the desktop compositor for Display.
 //!
 //! Display is a service, not a program row, so it cannot be an NVK v3 client
-//! itself. PD53 keeps the last lane for Organza and drives it through the
+//! itself. PD53 keeps a lane for Organza that no program gets and drives it through the
 //! lane's own session ([`Service::open_internal`]): ring and status pages stay
 //! in PD53, memory comes from device addresses PD53 already reaches (its DMA
 //! pool now; Display's frame spans and offered app pages once the kernel
@@ -70,7 +70,7 @@ pub(super) struct Frames {
 
 pub(super) struct Organza {
     /// The internal lane's service: owned by LiveNvkV3 for the whole serve
-    /// loop (its lanes never move once opened); app calls never reach lane 3,
+    /// loop (its lanes never move once opened); app calls never reach this lane,
     /// and the loop runs Organza and the lanes one at a time.
     lane: *mut Service<'static>,
     draw: InternalCtx,
@@ -110,10 +110,11 @@ impl Organza {
     /// unaffected either way.
     pub(super) fn start(rt: &mut super::program_channel::LiveNvkV3<'static>, session: &mut Session<'_, '_>, bar0: &mut Bar0) -> Option<Self> {
         let Some(dma) = rt.take_dma(DMA_BYTES) else { log!("{} stopped step=dma want={}", LABEL, DMA_BYTES); return None };
+        let Some(lane) = rt.desktop().map(|lane| lane as *mut Service<'static>) else {
+            log!("{} stopped step=lane", LABEL);
+            return None;
+        };
         let clock = &mut rt.clock;
-        // Master runs one NVK lane: Organza is an internal client of it.
-        let lane: *mut Service<'static> = &mut *rt.service;
-        let clock = clock;
         if dma.len() < DMA_BYTES || dma.bus % PAGE != 0 {
             log!("{} stopped step=dma bytes={} bus={:#x}", LABEL, dma.len(), dma.bus);
             return None;
@@ -333,12 +334,15 @@ impl Organza {
         self.handle(session, bar0, &mut rt.clock, m)
     }
 
-    /// The lane rebuilt under Organza: no unbind is possible (its address space
-    /// is gone with the old channel), so the loans go straight back.
+    /// The lane stopped under Organza: its address space went with its channel, so the
+    /// loans go straight back, unless the channel could not be proven gone.
     fn check_lane(&mut self, rt: &mut super::program_channel::LiveNvkV3<'static>) {
-        let now: *mut Service<'static> = &mut *rt.service;
-        if self.dead || now == self.lane { return; }
+        if self.dead || rt.desktop().is_some() { return; }
         self.dead = true;
+        if !rt.desktop_freed() {
+            log!("{} stopped step=lane_lost returned=0", LABEL);
+            return;
+        }
         let mut returned = 0;
         for k in 0..LOANS {
             if let Some(loan) = self.loans[k].take() {
@@ -346,7 +350,7 @@ impl Organza {
             }
         }
         if let Some(f) = self.frames.take() { let _ = sex_pdx::dma_lend::give_back(f.device); returned += 1; }
-        log!("{} stopped step=lane_rebuilt returned={}", LABEL, returned);
+        log!("{} stopped step=lane_stopped returned={}", LABEL, returned);
     }
 
     /// Before the GPU is given back (see [`Self::close`]), checking the lane first.

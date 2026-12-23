@@ -1,0 +1,54 @@
+# Needs the NVIDIA entry (`boot once nvidia`) and the GPU service up.
+name = "pr-rtx-queue-per-app"
+about = "Every GPU program has its own queue and address space. gpufault crashes the GPU on purpose, twice; its lane is rebuilt and Bobbin's suite still passes. By hand after this: Doom started beside Fernbank (page fault 3 of 3 times on v621), and gpufault while Fernbank runs, which must keep drawing."
+proof = "P3"
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['driver_held|rm\.ready']
+
+[[step]]
+send = "hw nvidia.nvk.v3"
+wait = 6
+expect = ['phase=lanes count=6']
+
+[[step]]
+send = "run gpufault"
+wait = 15
+
+[[step]]
+send = "hw gpufault"
+wait = 6
+expect = ['\[gpufault\] complete first=.* pass=1']
+
+[[step]]
+send = "hw phase=lane_"
+wait = 6
+expect = ['phase=lane_fault', 'phase=lane_quarantined .*state=Stopped', 'phase=lane_reopened .*generation=2 loans_kept=0']
+forbid = ['phase=lane_retired', 'phase=lane_gone']
+
+[[step]]
+send = "run gpufault"
+wait = 15
+
+[[step]]
+send = "hw phase=lane_"
+wait = 6
+expect = ['phase=lane_reopened .*generation=3 loans_kept=0']
+forbid = ['phase=lane_retired', 'phase=lane_gone']
+
+[[step]]
+send = "run bobbinsuite"
+wait = 60
+
+[[step]]
+send = "hw bobbinsuite"
+wait = 6
+expect = ['\[bobbinsuite\] complete passed=']
+forbid = ['bobbinsuite\.fatal', '(?i)panic']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

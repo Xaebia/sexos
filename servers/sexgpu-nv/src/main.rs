@@ -400,7 +400,17 @@ fn nvk_info_epochs() -> Option<nvk_device_info::Epochs> {
 // Snapshot of PCI lease and BOOT0 observations made in this service lifetime.
 static NVK_IDENTITY: AtomicU64 = AtomicU64::new(0);
 
+/// The program the person is using (0: none), as the Shell last said (`FRONT_OP`).
+static FRONT_PROGRAM: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 fn reply_or_reject(message: sex_pdx::PdxMessage) {
+    // The Shell does not wait for a reply. Kept from any loop, so none is lost at start.
+    if message.type_id == n::FRONT_OP {
+        if let Some(pd) = n::front_program(message.type_id, [message.arg0, message.arg1, message.arg2], message.caller_pd) {
+            FRONT_PROGRAM.store(pd, Ordering::Relaxed);
+        }
+        return;
+    }
     if message.type_id == sex_pdx::power::OP_DEVICE_SLEEP && message.caller_pd == 0 {
         return;
     }
@@ -1531,7 +1541,7 @@ fn serve_until_release(
     let mut last_clients = 0u8;
     #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
     if let Some(rt) = nvk_rt.as_deref_mut() {
-        rt.service.set_live();
+        rt.set_live();
     }
     loop {
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
@@ -1544,7 +1554,7 @@ fn serve_until_release(
                 let asleep = m.arg0 == 1;
                 #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
                 if let Some(rt) = nvk_rt.as_deref_mut() {
-                    rt.service.set_irq_masked(bar0, asleep);
+                    rt.set_irq_masked(bar0, asleep);
                 }
                 if !asleep && !reset::check_bar0_health(bar0) {
                     let outcome = reset::handle_device_fault(reset::FaultKind::Bar0Lost, bar0);
@@ -1558,17 +1568,12 @@ fn serve_until_release(
             if m.type_id == n::v3::OP {
                 if let Some(rt) = nvk_rt.as_deref_mut() {
                     // A wait that must wait is answered below, on a later pass, so
-                    // other programs' calls go on meanwhile. (The fault lab resets
-                    // the lane inside its own held wait.)
-                    #[cfg(not(feature = "lab-nvk-fault-reset"))]
-                    if rt.service.defer_wait(&m) {
+                    // other programs' calls go on meanwhile.
+                    if rt.defer_wait(&m) {
                         continue;
                     }
-                    #[cfg(feature = "lab-nvk-fault-reset")]
-                    let value = rt.handle_with_lab_fault_reset(session, bar0, m);
-                    #[cfg(not(feature = "lab-nvk-fault-reset"))]
-                    let value = rt.service.handle(session, bar0, &mut rt.clock, m);
-                    let count = rt.service.active_client_count().min(31) as u8;
+                    let value = rt.handle(session, bar0, m);
+                    let count = rt.active_client_count().min(31) as u8;
                     if count != last_clients {
                         last_clients = count;
                         reset::report_client_holds(count);
@@ -1589,8 +1594,8 @@ fn serve_until_release(
                 && m.arg1 <= u64::from(u32::MAX)
             {
                 if let Some(rt) = nvk_rt.as_deref_mut() {
-                    rt.service.owner_exit(session, bar0, &mut rt.clock, m.arg0 as u32, m.arg1 as u32);
-                    let count = rt.service.active_client_count().min(31) as u8;
+                    rt.owner_exit(session, bar0, m.arg0 as u32, m.arg1 as u32);
+                    let count = rt.active_client_count().min(31) as u8;
                     if count != last_clients {
                         last_clients = count;
                         reset::report_client_holds(count);
@@ -1601,7 +1606,7 @@ fn serve_until_release(
             if m.type_id != n::RELEASE_OP { reply_or_reject(m); continue; }
             let held = c::lease(n::SLOT);
             #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
-            let holds = nvk_rt.as_ref().map_or(0, |rt| rt.service.active_client_count());
+            let holds = nvk_rt.as_ref().map_or(0, |rt| rt.active_client_count());
             #[cfg(not(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels"))))]
             let holds = 0usize;
             let valid = m.arg0 == n::RELEASE_VERSION && m.arg2 == 0
@@ -1619,8 +1624,7 @@ fn serve_until_release(
         let taken = sex_pdx::device::irq_take();
         #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
         if let Some(rt) = nvk_rt.as_deref_mut() {
-            rt.service.take_irq(bar0, taken);
-            rt.service.finish_waits(session, bar0, &mut rt.clock);
+            rt.tend(session, bar0, taken);
         }
         let _ = taken;
         if let Err(error) = session.poll_events(bar0, &mut Tsc, 64) {
@@ -1633,7 +1637,7 @@ fn serve_until_release(
         // While work is in flight the status pages stay current for programs that
         // only watch them, and the completion interrupt ends the short sleep.
         #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
-        if nvk_rt.as_deref_mut().is_some_and(|rt| rt.service.idle(bar0, &mut rt.clock)) {
+        if nvk_rt.as_deref_mut().is_some_and(|rt| rt.idle(bar0)) {
             continue;
         }
         if sex_pdx::sys_wait_self_ticks(sex_pdx::SELF_WAIT_MAX_TICKS).is_err() { park() }

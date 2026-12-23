@@ -38,8 +38,43 @@ fn drained_snapshot(label: &str) -> Result<Option<VtdFaultCounts>, Error> {
 
 pub(super) struct GuardClock(pub(super) VtdFaultCounts, pub(super) &'static str);
 
+/// Set once programs are being served. Before that every blocked access means a
+/// driver bug and stops the diagnostic. Afterwards the GPU runs programs' work: an
+/// access the IOMMU blocked (x17 v607: a program died while the GPU still read its
+/// memory) hurt nobody, and must not stop every other program. It is logged; if the
+/// GPU cannot go on with it, RM's robust-channel notice names the lane.
+static SERVING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+pub(super) fn serve_programs() {
+    SERVING.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
 impl GuardClock {
+    fn check_serving(&self) -> Result<(), Error> {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let counts = match dma_lend::drained_vtd_fault_counts() {
+            Ok(counts) => counts,
+            Err(dma_lend::VTD_PENDING) => return Ok(()),
+            Err(_) => return Err(Error::Gsp("Intel VT-d drained fault classification unavailable")),
+        };
+        if counts.domain != self.0.domain {
+            return Err(Error::Gsp("VT-d domain changed while serving programs"));
+        }
+        let new = counts.drained.wrapping_sub(self.0.drained);
+        if new != SEEN.swap(new, Ordering::Relaxed) && SAID.fetch_add(1, Ordering::Relaxed) < 32 {
+            log!("{} phase=blocked_access total={} page_zero={} overflows={:?} serving=1",
+                self.1, new, counts.page_zero_reads, counts.unit_overflows);
+        }
+        Ok(())
+    }
+
     pub(super) fn check(&self) -> Result<(), Error> {
+        if SERVING.load(core::sync::atomic::Ordering::Relaxed) {
+            return self.check_serving();
+        }
         let current = snapshot(self.1)?;
         if current != self.0 {
             log!("{} vtd_changed did={}->{} drained={}->{} zero={}->{} pfo={:?}->{:?}",
@@ -99,6 +134,27 @@ pub(super) fn check_events(
         return Err(Error::Gsp("RM fault or event backlog during GPU diagnostic"));
     }
     clock.check()
+}
+
+/// [`check_events`] for one program lane: a notice that names another lane, or
+/// names nobody yet, is left for the serve loop and is not this lane's error.
+#[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+pub(super) fn lane_events(
+    session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock,
+    slot: Option<sex_gpu_nv::program_slot::ProgramSlot>,
+) -> Result<(), Error> {
+    use sex_gpu_nv::rc_fault::{route, FaultRoute};
+    let Some(slot) = slot else { return check_events(session, bar0, clock) };
+    // A longer backlog (a fault brings a burst of log messages) goes on at the next call.
+    session.poll_events(bar0, clock, EVENT_BUDGET)?;
+    match session.first_fault().map(|notice| route(&notice)) {
+        Some(FaultRoute::Lane(named)) if named == slot => Err(Error::Gsp("this lane's channel faulted")),
+        Some(FaultRoute::Global) => {
+            report_first_fault(session);
+            Err(Error::Gsp("GPU fault that names no lane"))
+        }
+        _ => clock.check(),
+    }
 }
 
 /// Once per boot: what GSP-RM said about the first fault (the robust-channel notice

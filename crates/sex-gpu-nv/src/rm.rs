@@ -14,6 +14,14 @@ use crate::falcon::GSP;
 use crate::msgq::{self, Queues};
 use crate::{regs, rd32, rd64, rpc, sequencer, wr32, Clock, Error, Mmio};
 
+/// `NVA06F_CTRL_CMD_SET_INTERLEAVE_LEVEL` (535.113.01 `ctrla06fgpfifo.h`): one level word.
+pub const CTRL_SET_INTERLEAVE_LEVEL: u32 = 0xa06f_0109;
+/// `NVA06C_CTRL_INTERLEAVE_LEVEL_*` (`ctrla06c.h`). A new channel is at medium
+/// (`kernel_channel_group_api.c`).
+pub const INTERLEAVE_LOW: u32 = 0;
+pub const INTERLEAVE_MEDIUM: u32 = 1;
+pub const INTERLEAVE_HIGH: u32 = 2;
+
 pub const FN_FREE: u32 = 10;
 pub const FN_GET_GSP_STATIC_INFO: u32 = 65;
 pub const FN_GSP_RM_CONTROL: u32 = 76;
@@ -319,6 +327,9 @@ impl<'m, 'a> Session<'m, 'a> {
     /// new `poll_events` surface the next notice.
     pub fn take_first_fault(&mut self) -> Option<FaultNotice> { self.first_fault.take() }
 
+    /// Forget the first firmware error log too, so the next fault's text is kept.
+    pub fn take_first_error_log(&mut self) -> Option<ErrorLog> { self.first_error_log.take() }
+
     /// Service a bounded number of unsolicited GSP messages between RPCs.
     /// Reaching `limit` makes no claim about the rest of the queue. A timeout
     /// or protocol error leaves the transport unusable until verified reset.
@@ -351,8 +362,11 @@ impl<'m, 'a> Session<'m, 'a> {
                      half: usize) -> Result<(), Error> {
         let payload = &self.mem.scratch[half..half + message.len];
         self.other_events = self.other_events.saturating_add(1);
-        if self.first_fault.is_none() {
-            self.first_fault = FaultNotice::decode(message.function, message.result, payload);
+        // A page fault arrives as an empty MMU notice and then the robust-channel
+        // notice that names the channel: the one with the name is kept.
+        if matches!(self.first_fault, None | Some(FaultNotice::MmuFaultQueued)) {
+            self.first_fault = FaultNotice::decode(message.function, message.result, payload)
+                .or(self.first_fault);
         }
         if self.first_error_log.is_none() {
             self.first_error_log = ErrorLog::decode(message.function, payload);
@@ -732,6 +746,13 @@ impl<'m, 'a> Session<'m, 'a> {
             Some(status) => Err(Error::Rm { what: cmd, status }),
             None => Err(Error::Gsp("RM_CONTROL reply too short")),
         }
+    }
+
+    /// How often a live channel's turn comes round (`INTERLEAVE_*`). May change while the
+    /// channel runs.
+    pub fn set_interleave_level(&mut self, m: &mut impl Mmio, c: &mut impl Clock, client: u32, channel: u32,
+        level: u32) -> Result<(), Error> {
+        self.control(m, c, client, channel, CTRL_SET_INTERLEAVE_LEVEL, &level.to_le_bytes()).map(|_| ())
     }
 
     /// Inventory the dedicated R535 NV40_I2C object's physical ports. This
