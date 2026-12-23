@@ -18,3 +18,14 @@ Found by reading, not yet measured on the x17:
   kept as a spare (ports/mesa/winsys/sexos_nvk_mem.c).
 - New line once a second, `[crossdress.vk.cost] calls= vk_us= top=name:count/total_us/max_us,...
   lends= lend_pages= lend_us=`, to see where the host's time goes.
+
+DevilutionX on the x17 (v617): draws and opens sound, at 1.5 frames a second, with a
+new swap chain for every frame. The game asked for a 624x358 window while the host's
+window (and so the Vulkan surface) was 850x511, and DXVK's Direct3D 9 rebuilds the
+swap chain when it is not the size of the window. The cell's user32 now makes a
+top-level window as large as the host's window, whatever the program asks for, and
+asks the host for that size again at each such call. On the test host: 101 shown
+frames in 120 s with 4 swap chains.
+
+Seen and left for later: the x17 counted 58 million time slices in 44 s for that run,
+so a thread of the host waits without sleeping somewhere.

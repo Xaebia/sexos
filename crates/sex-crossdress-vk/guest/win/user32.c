@@ -88,6 +88,22 @@ static BOOL remove_class(const WCHAR *name) { lock(); struct window_class *c = f
 BOOL WINAPI UnregisterClassW(LPCWSTR name, HINSTANCE inst) { (void)inst; return remove_class(name); }
 BOOL WINAPI UnregisterClassA(LPCSTR name, HINSTANCE inst) { (void)inst; WCHAR n[CLASS_NAME]; if (is_atom(name)) return remove_class((const WCHAR *)name); widen(n, name); return remove_class(n); }
 
+// The host shows the cell in one window, and a Vulkan surface has that window's size.
+// So a top-level window with a size is as large as the host's window, whatever the
+// program asked for: a program that draws at another size than its window's makes
+// Direct3D build a new swap chain for every frame.
+static void refresh_display(void)
+{
+    unsigned long long d = HOST(HOST_DISPLAY, 0, 0, 0);
+    if (d >> 32 && ((d >> 16) & 0xFFFF)) { crossdress_display[0] = (unsigned)(d >> 32); crossdress_display[1] = (unsigned)(d >> 16) & 0xFFFF; if (d & 0xFFFF) crossdress_display[2] = (unsigned)d & 0xFFFF; }
+}
+static int top_level(DWORD style, HWND parent, int w, int h) { return !parent && !(style & WS_CHILD) && w > 0 && h > 0; }
+static void fit(struct window *n)
+{
+    if (!top_level((DWORD)n->style, n->parent, n->rect.right - n->rect.left, n->rect.bottom - n->rect.top)) return;
+    n->rect.left = n->rect.top = 0; n->rect.right = (LONG)crossdress_display[0]; n->rect.bottom = (LONG)crossdress_display[1];
+}
+
 static LRESULT call_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     struct window *w = find(h);
@@ -100,7 +116,9 @@ static LRESULT call_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 HWND WINAPI CreateWindowExW(DWORD exstyle, LPCWSTR cls, LPCWSTR name, DWORD style, int x, int y, int w, int h, HWND parent, HMENU menu, HINSTANCE inst, LPVOID param)
 {
     if (x == CW_USEDEFAULT) x = y = 0;
+    refresh_display();
     if (w == CW_USEDEFAULT) { w = (int)crossdress_display[0]; h = (int)crossdress_display[1]; }
+    if (top_level(style, parent, w, h)) { x = y = 0; w = (int)crossdress_display[0]; h = (int)crossdress_display[1]; }
     lock();
     struct window_class *c = find_class(cls);
     HWND hwnd = 0;
@@ -170,6 +188,7 @@ BOOL WINAPI MoveWindow(HWND h, int x, int y, int cx, int cy, BOOL repaint)
     struct window *w = find(h);
     if (!w) { SetLastError(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     w->rect.left = x; w->rect.top = y; w->rect.right = x + cx; w->rect.bottom = y + cy;
+    fit(w);
     return 1;
 }
 BOOL WINAPI SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)
@@ -181,6 +200,7 @@ BOOL WINAPI SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT 
     if (!(flags & SWP_NOMOVE)) { w->rect.left = x; w->rect.top = y; }
     if (!(flags & SWP_NOSIZE)) { ww = cx; wh = cy; }
     w->rect.right = w->rect.left + ww; w->rect.bottom = w->rect.top + wh;
+    fit(w);
     return 1;
 }
 BOOL WINAPI SetRect(LPRECT r, int l, int t, int rr, int b) { if (!r) return 0; r->left = l; r->top = t; r->right = rr; r->bottom = b; return 1; }
@@ -663,8 +683,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
 {
     (void)inst; (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
-        unsigned long long d = HOST(HOST_DISPLAY, 0, 0, 0);
-        if (d >> 32 && ((d >> 16) & 0xFFFF)) { crossdress_display[0] = (unsigned)(d >> 32); crossdress_display[1] = (unsigned)(d >> 16) & 0xFFFF; if (d & 0xFFFF) crossdress_display[2] = (unsigned)d & 0xFFFF; }
+        refresh_display();
     }
     return 1;
 }
