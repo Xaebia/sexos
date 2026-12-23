@@ -604,10 +604,10 @@ fn image_encodings_match_ptxas() {
         (Op::Sust { addr: 4, data: 4, cb: 0x178, dim: TexDim::D3 }, 0xa0005e0404007b9b, 0x0010af00),
         // SUATOM (texels as numbers, .STRONG.GPU, .IGN). ptxas has only the form without a
         // result; nvdisasm reads these as SUATOM.D.2D.ADD.STRONG.GPU.IGN R4, [R2], R0...
-        (Op::Suatom { d: 4, addr: 2, data: 0, cb: 0x178, dim: TexDim::D2, op: AtomOp::Add, signed: false, cas: false }, 0x60005e0002047593, 0x001ee000),
-        (Op::Suatom { d: 4, addr: 4, data: 0, cb: 0x178, dim: TexDim::D3, op: AtomOp::Min, signed: true, cas: false }, 0xa0005e0004047593, 0x009ee200),
-        (Op::Suatom { d: 4, addr: 2, data: 8, cb: 0x178, dim: TexDim::D1, op: AtomOp::Exch, signed: false, cas: false }, 0x00005e0802047593, 0x041ee000),
-        (Op::Suatom { d: 4, addr: 2, data: 8, cb: 0x178, dim: TexDim::D2, op: AtomOp::Exch, signed: false, cas: true }, 0x60005e0802047595, 0x001ee000),
+        (Op::Suatom { d: 4, addr: 2, data: 0, handle: 6, dim: TexDim::D2, op: AtomOp::Add, signed: false, cas: false }, 0x6000000002047394, 0x001ee006),
+        (Op::Suatom { d: 4, addr: 4, data: 0, handle: 6, dim: TexDim::D3, op: AtomOp::Min, signed: true, cas: false }, 0xa000000004047394, 0x009ee206),
+        (Op::Suatom { d: 4, addr: 2, data: 8, handle: 6, dim: TexDim::D1, op: AtomOp::Exch, signed: false, cas: false }, 0x0000000802047394, 0x041ee006),
+        (Op::Suatom { d: 4, addr: 2, data: 8, handle: 6, dim: TexDim::D2, op: AtomOp::Exch, signed: false, cas: true }, 0x6000000802047396, 0x001ee006),
         // TEX.SCR.LL R6, R4, R4, R6 of 3D, ARRAY_1D, ARRAY_2D, CUBE; .LZ of ARRAY_CUBE
         (shaped(4, 6, TexOp::SampleLod, TexDim::D3, false), 0x50005a0604047b60, 0x019e0f06),
         (shaped(4, 6, TexOp::SampleLod, TexDim::D1Array, false), 0x90005a0604047b60, 0x019e0f06),

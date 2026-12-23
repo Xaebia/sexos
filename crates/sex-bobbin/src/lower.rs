@@ -4323,7 +4323,8 @@ fn atomic(l: &mut Lower, ptr: u32, op: AtomOp, signed: bool, v: Val, cmp: Option
                 Some(c) => (images::run(l, &[Val::R(c), Val::R(data)])?, true),
                 None => (data, false),
             };
-            l.emit(OpR::Suatom { d, addr, data, cb: images::handle(slot), dim, op, signed, cas });
+            let handle = l.reg(Val::Cb(images::handle(slot)))?;
+            l.emit(OpR::Suatom { d, addr, data, handle, dim, op, signed, cas });
         }
         _ => return Err(Error::Shape("atomic on this kind of pointer (storage buffers, shared arrays and storage images only)")),
     }

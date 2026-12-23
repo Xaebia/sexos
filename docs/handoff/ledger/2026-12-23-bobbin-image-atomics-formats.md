@@ -21,3 +21,6 @@ Follows 2026-12-23-bobbin-textures.md.
 - Not yet: bias and implicit derivatives, multisampled images, 64-bit and float atomics,
   gradients with anisotropic filtering for 3D, cube and offset forms, BC6H and BC7 modes
   other than one each in the reference decoder.
+- x17 (v621, RTX 3070), first try: "Illegal Instruction Encoding". The SUATOM form that
+  names its image in a constant buffer (0x593) is printed by nvdisasm but refused by the
+  RTX. Now the handle goes in a register (0x394, compare and swap 0x396), the form NAK uses.
