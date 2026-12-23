@@ -847,7 +847,7 @@ impl Service {
                 Some(k)
             };
             let mut give = |e: &mut Engine<'static>, k: usize| { e.open_udp_close(k); };
-            self.time.turn(engine, sex_pdx::get_ticks(), &mut take, &mut give);
+            self.time.turn(engine, now, &mut take, &mut give);
             // The socket given back is free again.
             if matches!(self.time.idle(), true) { for s in self.sockets.iter_mut() { if s.is_some_and(|(o, _)| o == TIME_SOCKET_OWNER) { *s = None; } } }
         }
@@ -1721,7 +1721,7 @@ mod tests {
         sex_pdx::set_ticks(now);
         // Attach open side via a Spindle caller (PD 12).
         let spindle = Identity { pd: 12, task: 12 };
-        let rep = svc.handle(spindle, w::request(1, w::UP), 0, Some(&mut engine));
+        let rep = svc.handle(spindle, w::request(1, w::UP), 0, Some(&mut engine), sex_pdx::get_ticks());
         assert_eq!(w::decode_reply(rep), Some((1, w::WAIT, 0)));
 
         // Complete DHCPDISCOVER -> DHCPOFFER -> DHCPREQUEST -> DHCPACK.
@@ -1852,7 +1852,7 @@ mod tests {
             let who = caller_id(k);
             let name = format!("p{}.example.test", k);
             let len = write_host(who, name.as_bytes());
-            let rep = svc.handle(who, w::request(10 + k as u32, w::RESOLVE), len, Some(&mut engine));
+            let rep = svc.handle(who, w::request(10 + k as u32, w::RESOLVE), len, Some(&mut engine), sex_pdx::get_ticks());
             assert_eq!(w::decode_reply(rep), Some((10 + k as u32, w::WAIT, 0)));
         }
         assert_eq!(svc.plain_resolves.len(), 16);
@@ -1860,14 +1860,14 @@ mod tests {
         // 17th distinct hostname hits BUSY (16-slot engine cap).
         let c16 = caller_id(16);
         let len16 = write_host(c16, b"p16.example.test");
-        let rep16 = svc.handle(c16, w::request(26, w::RESOLVE), len16, Some(&mut engine));
+        let rep16 = svc.handle(c16, w::request(26, w::RESOLVE), len16, Some(&mut engine), sex_pdx::get_ticks());
         assert_eq!(w::decode_reply(rep16), Some((26, w::BUSY, 0)));
 
         // Deduplicating on an already in-flight hostname succeeds (WAIT) and shares the slot.
         for k in 16..32usize {
             let who = caller_id(k);
             let len = write_host(who, b"p0.example.test");
-            let rep = svc.handle(who, w::request(50 + k as u32, w::RESOLVE), len, Some(&mut engine));
+            let rep = svc.handle(who, w::request(50 + k as u32, w::RESOLVE), len, Some(&mut engine), sex_pdx::get_ticks());
             assert_eq!(w::decode_reply(rep), Some((50 + k as u32, w::WAIT, 0)));
         }
         assert_eq!(svc.plain_resolves.len(), MAX_RESOLVE_WAITERS);
@@ -1880,7 +1880,7 @@ mod tests {
         // 33rd waiter hits MAX_RESOLVE_WAITERS cap.
         let c32 = caller_id(32);
         let len32 = write_host(c32, b"p0.example.test");
-        let rep32 = svc.handle(c32, w::request(99, w::RESOLVE), len32, Some(&mut engine));
+        let rep32 = svc.handle(c32, w::request(99, w::RESOLVE), len32, Some(&mut engine), sex_pdx::get_ticks());
         assert_eq!(w::decode_reply(rep32), Some((99, w::BUSY, 0)));
     }
 
@@ -1895,6 +1895,7 @@ mod tests {
             w::request(1, w::DNS_MODE),
             w::DNS_MODE_DOH_CLOUDFLARE as u64,
             Some(&mut engine),
+            sex_pdx::get_ticks(),
         );
         assert_eq!(w::decode_reply(rep), Some((1, w::OK, w::DNS_MODE_DOH_CLOUDFLARE)));
 
@@ -1903,7 +1904,7 @@ mod tests {
             let who = caller_id(k);
             let name = format!("s{}.example.test", k);
             let len = write_host(who, name.as_bytes());
-            let rep = svc.handle(who, w::request(10 + k as u32, w::RESOLVE), len, Some(&mut engine));
+            let rep = svc.handle(who, w::request(10 + k as u32, w::RESOLVE), len, Some(&mut engine), sex_pdx::get_ticks());
             assert_eq!(w::decode_reply(rep), Some((10 + k as u32, w::WAIT, 0)));
         }
         assert_eq!(svc.secure_resolves.len(), MAX_RESOLVE_SLOTS);
@@ -1916,13 +1917,13 @@ mod tests {
         // 17th distinct name returns BUSY.
         let c16 = caller_id(16);
         let len16 = write_host(c16, b"s16.example.test");
-        let rep16 = svc.handle(c16, w::request(30, w::RESOLVE), len16, Some(&mut engine));
+        let rep16 = svc.handle(c16, w::request(30, w::RESOLVE), len16, Some(&mut engine), sex_pdx::get_ticks());
         assert_eq!(w::decode_reply(rep16), Some((30, w::BUSY, 0)));
 
         // Same-name dedup (case-insensitive) joins existing SecureResolve waiter list!
         let c17 = caller_id(17);
         let len17 = write_host(c17, b"S0.EXAMPLE.TEST");
-        let rep17 = svc.handle(c17, w::request(31, w::RESOLVE), len17, Some(&mut engine));
+        let rep17 = svc.handle(c17, w::request(31, w::RESOLVE), len17, Some(&mut engine), sex_pdx::get_ticks());
         assert_eq!(w::decode_reply(rep17), Some((31, w::WAIT, 0)));
         assert_eq!(svc.secure_resolves.len(), MAX_RESOLVE_SLOTS);
         assert_eq!(svc.secure_resolves[0].waiters, alloc::vec![c0, c17]);
@@ -1945,12 +1946,13 @@ mod tests {
             w::request_on(1, w::CONNECT, 0),
             w::address_port([93, 184, 216, 34], 80),
             Some(&mut engine),
+            sex_pdx::get_ticks(),
         );
         assert_eq!(w::decode_reply(r_conn), Some((1, w::OK, 0)));
-        let r_udp = svc.handle(who, w::request_on(2, w::UDP_BIND, 1), 0, Some(&mut engine));
+        let r_udp = svc.handle(who, w::request_on(2, w::UDP_BIND, 1), 0, Some(&mut engine), sex_pdx::get_ticks());
         assert_eq!(w::decode_reply(r_udp).map(|(s, st, _)| (s, st)), Some((2, w::OK)));
         let len = write_host(who, b"retire.example.test");
-        let r_res = svc.handle(who, w::request(3, w::RESOLVE), len, Some(&mut engine));
+        let r_res = svc.handle(who, w::request(3, w::RESOLVE), len, Some(&mut engine), sex_pdx::get_ticks());
         assert_eq!(w::decode_reply(r_res), Some((3, w::WAIT, 0)));
         assert_eq!(svc.plain_resolves.len(), 1);
 
@@ -1969,6 +1971,7 @@ mod tests {
                 w::request_on(4, w::CONNECT, 0),
                 w::address_port([93, 184, 216, 34], 443),
                 Some(&mut engine),
+                sex_pdx::get_ticks(),
             )),
             Some((4, w::OK, 0))
         );
@@ -1978,12 +1981,13 @@ mod tests {
                 w::request(5, w::DNS_MODE),
                 w::DNS_MODE_DOH_QUAD9 as u64,
                 Some(&mut engine),
+                sex_pdx::get_ticks(),
             )),
             Some((5, w::OK, w::DNS_MODE_DOH_QUAD9))
         );
         let len2 = write_host(who2, b"quarantine.example.test");
         assert_eq!(
-            w::decode_reply(svc.handle(who2, w::request(6, w::RESOLVE), len2, Some(&mut engine))),
+            w::decode_reply(svc.handle(who2, w::request(6, w::RESOLVE), len2, Some(&mut engine), sex_pdx::get_ticks())),
             Some((6, w::WAIT, 0))
         );
         assert_eq!(svc.secure_resolves.len(), 1);
@@ -1993,7 +1997,7 @@ mod tests {
         assert!(svc.secure_resolves.is_empty());
         // Bound task cleared -> further calls from `who2` are DENIED.
         assert_eq!(
-            w::decode_reply(svc.handle(who2, w::request(7, w::UP), 0, Some(&mut engine))),
+            w::decode_reply(svc.handle(who2, w::request(7, w::UP), 0, Some(&mut engine), sex_pdx::get_ticks())),
             Some((7, w::DENIED, 0))
         );
     }
@@ -2015,7 +2019,7 @@ mod tests {
         );
 
         let len = write_host(c0, b"CACHED.EXAMPLE.TEST.");
-        let rep = svc.handle(c0, w::request(1, w::RESOLVE), len, Some(&mut engine));
+        let rep = svc.handle(c0, w::request(1, w::RESOLVE), len, Some(&mut engine), sex_pdx::get_ticks());
         assert_eq!(w::decode_reply(rep), Some((1, w::OK, 0)));
         assert_eq!(&provider_region_mut(c0)[..4], &[203, 0, 113, 42]);
 
@@ -2036,12 +2040,12 @@ mod tests {
             now,
         );
         let nlen = write_host(c0, b"neg.example.test");
-        let nrep = svc.handle(c0, w::request(2, w::RESOLVE), nlen, Some(&mut engine));
+        let nrep = svc.handle(c0, w::request(2, w::RESOLVE), nlen, Some(&mut engine), sex_pdx::get_ticks());
         assert_eq!(w::decode_reply(nrep), Some((2, w::NO_NAME, 0)));
         assert!(svc.plain_resolves.is_empty());
 
         // DNS_STATS reflects cache hits.
-        let srep = svc.handle(c0, w::request(3, w::DNS_STATS), 0, Some(&mut engine));
+        let srep = svc.handle(c0, w::request(3, w::DNS_STATS), 0, Some(&mut engine), sex_pdx::get_ticks());
         assert_eq!(w::decode_reply(srep).map(|(s, st, _)| (s, st)), Some((3, w::OK)));
         let hits = u64::from_le_bytes(provider_region_mut(c0)[0..8].try_into().unwrap());
         assert!(hits >= 2);
@@ -2051,7 +2055,7 @@ mod tests {
         sex_pdx::set_ticks(now);
         engine.advance(now);
         let mlen = write_host(c0, b"cached.example.test");
-        let mrep = svc.handle(c0, w::request(4, w::RESOLVE), mlen, Some(&mut engine));
+        let mrep = svc.handle(c0, w::request(4, w::RESOLVE), mlen, Some(&mut engine), sex_pdx::get_ticks());
         assert_eq!(w::decode_reply(mrep), Some((4, w::WAIT, 0)));
         assert_eq!(svc.plain_resolves.len(), 1);
     }
@@ -2068,12 +2072,13 @@ mod tests {
             w::request(1, w::DNS_MODE),
             w::DNS_MODE_DOH_CLOUDFLARE as u64,
             Some(&mut engine),
+            sex_pdx::get_ticks(),
         );
         assert_eq!(w::decode_reply(rep), Some((1, w::OK, w::DNS_MODE_DOH_CLOUDFLARE)));
 
         let len = write_host(c0, b"failover.example.test");
         assert_eq!(
-            w::decode_reply(svc.handle(c0, w::request(2, w::RESOLVE), len, Some(&mut engine))),
+            w::decode_reply(svc.handle(c0, w::request(2, w::RESOLVE), len, Some(&mut engine), sex_pdx::get_ticks())),
             Some((2, w::WAIT, 0))
         );
         assert_eq!(svc.secure_resolves.len(), 1);
@@ -2096,7 +2101,7 @@ mod tests {
         engine.open_close(failed_flow);
         now += 10;
         sex_pdx::set_ticks(now);
-        svc.pump(&mut engine);
+        svc.pump(&mut engine, now);
 
         assert_eq!(svc.secure_resolves.len(), 1);
         let sr = &svc.secure_resolves[0];
@@ -2115,7 +2120,7 @@ mod tests {
         // Next lookup selects healthy Quad9 (idx 3) directly instead of degraded Cloudflare (idx 0)!
         let len2 = write_host(c1, b"second.example.test");
         assert_eq!(
-            w::decode_reply(svc.handle(c1, w::request(3, w::RESOLVE), len2, Some(&mut engine))),
+            w::decode_reply(svc.handle(c1, w::request(3, w::RESOLVE), len2, Some(&mut engine), sex_pdx::get_ticks())),
             Some((3, w::WAIT, 0))
         );
         assert_eq!(svc.secure_resolves[1].upstream_idx, Some(3));
@@ -2214,7 +2219,7 @@ mod tests {
             host.len() as u64
         };
         let len = write_host(r1, b"hallway.local");
-        assert_eq!(w::decode_reply(svc.handle(c1, w::request(1, w::RESOLVE), len, Some(&mut engine))), Some((1, w::OK, 0)));
+        assert_eq!(w::decode_reply(svc.handle(c1, w::request(1, w::RESOLVE), len, Some(&mut engine), sex_pdx::get_ticks())), Some((1, w::OK, 0)));
         let v = sex_pdx::memory_region_view(r1, 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE).unwrap();
         let buf = unsafe { core::slice::from_raw_parts(v.virtual_address as *const u8, w::REGION_BYTES) };
         assert_eq!(&buf[..4], &[192, 168, 1, 55]);
@@ -2225,21 +2230,21 @@ mod tests {
         assert_eq!(svc.mdns_cache.printers(now).len(), 0);
         let len2 = write_host(r1, b"hallway.local");
         // Starts an async multicast mDNS lookup (WAIT) since cache expired.
-        assert_eq!(w::decode_reply(svc.handle(c1, w::request(2, w::RESOLVE), len2, Some(&mut engine))), Some((2, w::WAIT, 0)));
+        assert_eq!(w::decode_reply(svc.handle(c1, w::request(2, w::RESOLVE), len2, Some(&mut engine), sex_pdx::get_ticks())), Some((2, w::WAIT, 0)));
         assert_eq!(svc.mdns_resolves.len(), 1);
         svc.retire(c1, Some(&mut engine));
         assert_eq!(svc.mdns_resolves.len(), 0);
 
         // Unauthorized callers (unknown PD or unbound program row) are denied before `.local` resolution.
         let unknown = Identity { pd: 9999, task: 1 };
-        assert_eq!(w::decode_reply(svc.handle(unknown, w::request(3, w::RESOLVE), len2, Some(&mut engine))), Some((3, w::DENIED, 0)));
+        assert_eq!(w::decode_reply(svc.handle(unknown, w::request(3, w::RESOLVE), len2, Some(&mut engine), sex_pdx::get_ticks())), Some((3, w::DENIED, 0)));
         let prog_target = sex_pdx::app_catalog::INCARNATIONS
             .iter()
             .find(|i| i.app == sex_pdx::app_catalog::App::Program)
             .unwrap()
             .target;
         let unbound = Identity { pd: prog_target, task: 1 };
-        assert_eq!(w::decode_reply(svc.handle(unbound, w::request(4, w::RESOLVE), len2, Some(&mut engine))), Some((4, w::DENIED, 0)));
+        assert_eq!(w::decode_reply(svc.handle(unbound, w::request(4, w::RESOLVE), len2, Some(&mut engine), sex_pdx::get_ticks())), Some((4, w::DENIED, 0)));
 
         // Public/cloud IP mDNS advertisements are rejected by sexnet's cache and never resolved.
         let cloud_pkt = dnssd::Packet::parse(&dnssd::advertise_service(
