@@ -314,7 +314,9 @@ impl Remote {
                 }
                 continue;
             }
-            if response.head.status == 416 && cache_ref.live {
+            // Past the end: a live stream's end moves, and a file shorter than two pieces is
+            // asked for its second piece before its length is known.
+            if response.head.status == 416 {
                 if let Some(size) = response
                     .head
                     .get("content-range")

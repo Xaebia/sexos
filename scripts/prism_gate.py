@@ -46,7 +46,7 @@ VIDEO=b"""<!doctype html><meta charset=utf-8><title>video waiting</title><body s
 <video id=v muted playsinline width=320 src="/media/clip.mp4"></video><script>var v=document.getElementById('v'),size='';
 v.onerror=function(){document.title='video failed '+(v.error&&v.error.code)};
 v.onloadedmetadata=function(){size=v.videoWidth+'x'+v.videoHeight;document.title='video meta '+size};
-v.ontimeupdate=function(){if(v.currentTime>0.2&&!v.paused)document.title='video ok '+size+' moving'};
+v.ontimeupdate=function(){if(v.currentTime>0.2&&!v.paused&&v.videoWidth)document.title='video ok '+v.videoWidth+'x'+v.videoHeight+' moving'};
 v.play().catch(function(e){document.title='video refused '+e.name})</script>"""
 asked=[]
 again=[]

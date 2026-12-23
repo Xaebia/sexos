@@ -58,3 +58,10 @@ Both programs are kept as whole files on the prerelease `programs-for-x17`
 A real clip through FFmpeg in Prism (gate step added with this note, result pending),
 Media Source, media controls, IndexedDB and Cache API kept on disk, the JIT's patches
 of pointers into sealed code, concurrent JIT, Prism inside Kaleidoscope, the x17 run.
+
+## Short files in the streaming player
+
+`apps/streamtube/src/player.rs` (shared with Stream Tube) asks for a file's first two
+512 KiB pieces at once. For a file shorter than one piece the second ask is answered 416
+with `Content-Range: bytes */N`; that answer now tells the length for any stream, not
+only a live one (it used to end playback with "Media server returned HTTP 416").
