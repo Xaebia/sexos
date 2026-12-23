@@ -2,8 +2,8 @@
 #
 # Full #1557 proof STILL requires attended hardware runs on physical x17:
 #   1. 8 h desktop soak on the RTX (check `[display.rtx_switch]` and
-#      `[nvidia.watchdog]` show `aborted=0`, `rebind_q=0`, `fences=0`, no
-#      monotonic `leases`/`surfaces` growth, and `crashes` stays empty).
+#      `[nvidia.watchdog]` show `ab=0`, `rq=0`, `fn=0`, no monotonic `l`/`s`
+#      growth, and `crashes` stays empty).
 #   2. 50 consecutive live `iGPU <-> RTX` switches via `gpu nvidia on` /
 #      `gpu nvidia off` (or `gpu nvidia auto` with idle park) with 0 hangs
 #      and clean `[sexacpi.gpu]` / `[display.rtx_switch]` receipts.

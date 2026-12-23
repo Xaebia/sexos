@@ -713,7 +713,7 @@ impl<'a> Service<'a> {
         }
         // Sample live release words even when no client WaitPoint/kick arrives,
         // so finished/idle/exited contexts never trigger a 15 s false reset.
-        self.note_watchdog_progress(now_ms, 0);
+        self.note_watchdog_progress(now_ms);
         self.watchdog.poll(now_ms, broker_managed)
     }
 
@@ -768,7 +768,7 @@ impl<'a> Service<'a> {
         }
     }
 
-    fn note_watchdog_progress(&mut self, now_ms: u64, progress_token: u64) {
+    fn note_watchdog_progress(&mut self, now_ms: u64) {
         let mut all_caught_up = true;
         let mut retired = 0u64;
         for k in 0..MAX_CONTEXTS {
@@ -797,8 +797,7 @@ impl<'a> Service<'a> {
             self.completed_seq = self.submit_seq;
             self.watchdog.note_complete(self.submit_seq);
         } else {
-            let token = progress_token.wrapping_add(self.completed_seq);
-            self.watchdog.note_progress(now_ms, self.completed_seq, token);
+            self.watchdog.note_progress(now_ms, self.completed_seq, self.completed_seq);
         }
     }
 
@@ -1104,7 +1103,7 @@ impl<'a> Service<'a> {
         self.contexts[k] = None;
         self.ctx_sealed[k] = 0;
         self.ctx_done[k] = 0;
-        self.note_watchdog_progress(sex_pdx::get_ticks(), 0);
+        self.note_watchdog_progress(sex_pdx::get_ticks());
         if let Some(idx) = self.client_idx(c.owner_pd) {
             if let Some(client) = self.clients[idx].as_mut() {
                 client.active_contexts = client.active_contexts.saturating_sub(1);
@@ -1357,10 +1356,10 @@ impl<'a> Service<'a> {
         }
         if behind == 0 {
             self.behind_mark = u64::MAX;
-            self.note_watchdog_progress(now, 0);
+            self.note_watchdog_progress(now);
             return None;
         }
-        self.note_watchdog_progress(now, behind);
+        self.note_watchdog_progress(now);
         let state = self.channel.fifo_state(bar0);
         let fetched_all = matches!(state, Ok((get, put, _)) if get == put);
         if behind != self.behind_mark || !fetched_all {
@@ -1556,7 +1555,7 @@ impl<'a> Service<'a> {
         if self.queues.lost(slot).unwrap_or(0) == 0 {
             for i in 0..4096u32 {
                 if (i & 15) == 0 && self.completed(k) >= point {
-                    self.note_watchdog_progress(sex_pdx::get_ticks(), point);
+                    self.note_watchdog_progress(sex_pdx::get_ticks());
                     self.publish_status();
                     self.wait_done_count = self.wait_done_count.wrapping_add(1);
                     if self.wait_done_count <= 4 || self.wait_done_count % 256 == 0 {
@@ -1583,7 +1582,7 @@ impl<'a> Service<'a> {
             let sealed = self.queues.sealed(slot).unwrap_or(0);
             self.publish_status();
             if completed >= point {
-                self.note_watchdog_progress(sex_pdx::get_ticks(), completed);
+                self.note_watchdog_progress(sex_pdx::get_ticks());
                 self.wait_done_count = self.wait_done_count.wrapping_add(1);
                 if self.wait_done_count <= 4 || self.wait_done_count % 256 == 0 {
                     let word = self.channel.release_word_for(k).unwrap_or(0);
@@ -1756,7 +1755,7 @@ impl<'a> Service<'a> {
                 }
             }
         }
-        self.note_watchdog_progress(sex_pdx::get_ticks(), 0);
+        self.note_watchdog_progress(sex_pdx::get_ticks());
         let unwatched = if let Some(idx) = self.client_idx(caller) {
             self.clients[idx]
                 .take()
