@@ -7,24 +7,9 @@
 #![no_std]
 #![no_main]
 
-use core::sync::atomic::{AtomicBool, Ordering};
-
-const HEAP_BYTES: usize = 256 << 10;
-static mut ARENA: [u8; HEAP_BYTES] = [0; HEAP_BYTES];
-/// A spin lock (this program runs on one task; talc wants a RawMutex).
-struct Lock(AtomicBool);
-unsafe impl talc::lock_api::RawMutex for Lock {
-    #[allow(clippy::declare_interior_mutable_const)]
-    const INIT: Self = Lock(AtomicBool::new(false));
-    type GuardMarker = talc::lock_api::GuardSend;
-    fn lock(&self) { while !self.try_lock() { core::hint::spin_loop(); } }
-    fn try_lock(&self) -> bool { self.0.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() }
-    unsafe fn unlock(&self) { self.0.store(false, Ordering::Release); }
-}
-#[global_allocator]
-// SAFETY: ARENA is only ever touched through this allocator.
-static HEAP: talc::TalcLock<Lock, talc::source::Claim> =
-    talc::TalcLock::new(unsafe { talc::source::Claim::array(&raw mut ARENA) });
+// The heap: the RTX service pins memory from it, so it must be memory that this program
+// may lend. A static array is not ("lend_self" refuses it).
+use sex_app as _;
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
