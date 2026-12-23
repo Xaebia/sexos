@@ -1,0 +1,2 @@
+change = 95
+reason = "Raised. Restart breadcrumb (x17 warm-restart hangs after RTX use): the restart path marks each reset step in the RTC alarm bytes with interrupts off, after which no server runs, and the next start logs how the last one ended before any server exists. It must sit in the reset path itself, so it cannot be a server."
