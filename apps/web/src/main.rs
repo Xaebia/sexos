@@ -4389,7 +4389,15 @@ pub extern "C" fn _start() -> ! {
     // after each key so the next key is taken at once, not behind page work
     // (for at most a second in a row, so the page is never starved).
     let (mut bar_until, mut bar_since) = (0u64, 0u64);
+    let mut loop_top = sex_pdx::get_ticks();
     loop {
+        // A turn of this loop that takes over a second means window events (Close too)
+        // waited that long: say how long and how much was waiting.
+        let top = sex_pdx::get_ticks();
+        if top.saturating_sub(loop_top) > 1000 {
+            sex_pdx::serial_record!("[web.slow.loop] ms={} backlog={}", top - loop_top, b.backlog.len());
+        }
+        loop_top = top;
         b.stop = false;
         SCRIPT_STOP.store(false, core::sync::atomic::Ordering::Relaxed);
         b.settle();
