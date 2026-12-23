@@ -1008,6 +1008,7 @@ impl Ui {
                 Ok(id) => {
                     self.ask = None;
                     self.invalidate();
+                    self.note_edit();
                     self.message = format!("Added comment {id}");
                 }
                 Err(e) => self.message = e,
@@ -1019,6 +1020,7 @@ impl Ui {
                 Ok(id) => {
                     self.ask = None;
                     self.invalidate();
+                    self.note_edit();
                     self.message = format!("Updated comment {id}");
                 }
                 Err(e) => self.message = e,
@@ -1718,16 +1720,19 @@ impl Ui {
             }
             Act::App(chrome::TRACK_CHANGES) => {
                 match self.book.toggle_track_changes() {
-                    Ok(on) => self.message = if on { "Track Changes on".into() } else { "Track Changes off".into() },
+                    Ok(on) => {
+                        self.note_edit();
+                        self.message = if on { "Track Changes on".into() } else { "Track Changes off".into() };
+                    }
                     Err(e) => self.message = e,
                 }
                 self.invalidate(); self.draw(window); false
             }
-            Act::App(chrome::NEW_COMMENT) => { self.ask = Some(Ask::Comment(String::new())); self.draw(window); false }
-            Act::App(chrome::EDIT_COMMENT) => { self.ask = Some(Ask::CommentEdit(String::new())); self.draw(window); false }
+            Act::App(chrome::NEW_COMMENT) => { self.ask = Some(Ask::Comment(String::new())); self.promote_ask(); self.draw(window); false }
+            Act::App(chrome::EDIT_COMMENT) => { self.ask = Some(Ask::CommentEdit(String::new())); self.promote_ask(); self.draw(window); false }
             Act::App(chrome::DELETE_COMMENT) => {
                 match self.book.delete_comment_at_caret() {
-                    Ok(()) => self.message = "Deleted comment".into(),
+                    Ok(()) => { self.note_edit(); self.message = "Deleted comment".into(); }
                     Err(e) => self.message = e,
                 }
                 self.invalidate(); self.draw(window); false
@@ -1742,28 +1747,28 @@ impl Ui {
             }
             Act::App(chrome::ACCEPT_CHANGE) => {
                 match self.book.accept_change() {
-                    Ok(()) => self.message = "Accepted change".into(),
+                    Ok(()) => { self.note_edit(); self.message = "Accepted change".into(); }
                     Err(e) => self.message = e,
                 }
                 self.invalidate(); self.draw(window); false
             }
             Act::App(chrome::REJECT_CHANGE) => {
                 match self.book.reject_change() {
-                    Ok(()) => self.message = "Rejected change".into(),
+                    Ok(()) => { self.note_edit(); self.message = "Rejected change".into(); }
                     Err(e) => self.message = e,
                 }
                 self.invalidate(); self.draw(window); false
             }
             Act::App(chrome::ACCEPT_ALL_CHANGES) => {
                 match self.book.accept_all_changes() {
-                    Ok(()) => self.message = "Accepted all changes".into(),
+                    Ok(()) => { self.note_edit(); self.message = "Accepted all changes".into(); }
                     Err(e) => self.message = e,
                 }
                 self.invalidate(); self.draw(window); false
             }
             Act::App(chrome::REJECT_ALL_CHANGES) => {
                 match self.book.reject_all_changes() {
-                    Ok(()) => self.message = "Rejected all changes".into(),
+                    Ok(()) => { self.note_edit(); self.message = "Rejected all changes".into(); }
                     Err(e) => self.message = e,
                 }
                 self.invalidate(); self.draw(window); false

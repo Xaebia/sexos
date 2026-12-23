@@ -137,6 +137,37 @@ pub fn docx(pkg: &Package) -> Result<Facts, String> {
         // External link targets are not in `rels` (TargetMode External): note the text.
         push(&mut f, "links", format!("{} -> {}", snip(&text), if target.is_some() { "internal" } else { "external" }));
     }
+    // Also detect HYPERLINK complex fields (`w:fldChar` + `w:instrText HYPERLINK`) outside
+    // `<w:hyperlink>` so a silently dropped hyperlink field is caught in `links`.
+    for p in d.descendants().filter(|n| is(n, W, "p")) {
+        let mut stack: Vec<(String, bool, String)> = Vec::new();
+        for n in p.descendants() {
+            if n.ancestors().any(|a| is(&a, W, "hyperlink")) { continue; }
+            if is(&n, W, "fldChar") {
+                match wattr(&n, W, "fldCharType") {
+                    Some("begin") => stack.push((String::new(), false, String::new())),
+                    Some("separate") => { if let Some(top) = stack.last_mut() { top.1 = true; } }
+                    Some("end") => {
+                        if let Some((instr, _, result)) = stack.pop() {
+                            if instr.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case("HYPERLINK")) {
+                                let kind = if instr.contains("\\l ") { "internal" } else { "external" };
+                                push(&mut f, "links", format!("{} -> {kind}", snip(&result)));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else if is(&n, W, "instrText") {
+                if let Some((instr, false, _)) = stack.last_mut() {
+                    if let Some(t) = n.text() { instr.push_str(t); }
+                }
+            } else if is(&n, W, "t") {
+                if let Some((_, true, result)) = stack.last_mut() {
+                    if let Some(t) = n.text() { result.push_str(t); }
+                }
+            }
+        }
+    }
     if let Some(sx) = pkg.text("word/settings.xml") {
         if let Some(sd) = parse(&sx) {
             if sd.descendants().any(|n| is(&n, W, "trackRevisions") && on(&n)) {
@@ -179,6 +210,19 @@ fn collect_rev_text(n: &roxmltree::Node, want_del: bool, out: &mut String, has_d
 }
 
 fn word_revisions(d: &roxmltree::Document, f: &mut Facts) {
+    // Document-level structural property changes (outside paragraphs).
+    for n in d.descendants().filter(|n| n.is_element() && n.tag_name().namespace() == Some(W)) {
+        for tag in ["tblPrChange", "trPrChange", "tcPrChange", "sectPrChange"] {
+            if n.tag_name().name() == tag {
+                let author = wattr(&n, W, "author").unwrap_or("").trim();
+                let date = wattr(&n, W, "date").unwrap_or("").trim();
+                if wattr(&n, W, "id").is_none_or(|v| v.trim().is_empty()) {
+                    push(f, "revisions", format!("{tag} missing-id author={author}"));
+                }
+                push(f, "revisions", format!("{tag} author={author} date={date}"));
+            }
+        }
+    }
     // Tracked revision spans inside paragraphs, coalescing adjacent spans with the same
     // (kind, author, date) because writers may split or merge runs inside w:ins / w:del.
     for p in d.descendants().filter(|n| is(n, W, "p")) {
@@ -190,7 +234,7 @@ fn word_revisions(d: &roxmltree::Document, f: &mut Facts) {
                 t if t.namespace() == Some(W) && t.name() == "ins" => Some(("ins", false)),
                 t if t.namespace() == Some(W) && t.name() == "del" => Some(("del", true)),
                 t if t.namespace() == Some(W) && t.name() == "moveTo" => Some(("moveTo", false)),
-                t if t.namespace() == Some(W) && t.name() == "moveFrom" => Some(("moveFrom", false)),
+                t if t.namespace() == Some(W) && t.name() == "moveFrom" => Some(("moveFrom", true)),
                 _ => None,
             };
             if let Some((k, want_del)) = kind {
@@ -218,7 +262,7 @@ fn word_revisions(d: &roxmltree::Document, f: &mut Facts) {
                 }
                 continue;
             }
-            for tag in ["rPrChange", "pPrChange", "tblPrChange", "trPrChange", "tcPrChange", "sectPrChange"] {
+            for tag in ["rPrChange", "pPrChange"] {
                 if is(&n, W, tag) {
                     let author = wattr(&n, W, "author").unwrap_or("").trim();
                     let date = wattr(&n, W, "date").unwrap_or("").trim();

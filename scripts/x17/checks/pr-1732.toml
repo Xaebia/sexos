@@ -11,6 +11,7 @@ proof = "P10"
 [[step]]
 send = "run assuit --docx-revisions-selftest"
 wait = 8
+expect = ['Asked for the program\.']
 forbid = ['(?i)panic', 'fault']
 
 [[step]]
@@ -19,9 +20,10 @@ sleep = 3
 [[step]]
 send = "hw assuit.docx.revisions"
 wait = 6
-expect = ['\[assuit\.docx\.revisions\.selftest\] ok=1 ins=[1-9][0-9]* del=[1-9][0-9]* prop_changes=[2-9][0-9]* comments=[3-9][0-9]* xml_escaped=1 accepted=1 rejected=1 dos_rejected=1 bytes=[1-9][0-9]*']
+expect = ['\[assuit\.docx\.revisions\.selftest\] ok=1 ', 'ins=[1-9][0-9]* del=[1-9][0-9]* ', 'prop=[2-9][0-9]* cmt=[3-9][0-9]* ', 'esc=1 acc=1 rej=1 dos=1 b=[1-9][0-9]*']
 
 [[step]]
 send = "crashes"
 wait = 6
-forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'GENERAL PROTECTION']
+expect = ['Nothing has crashed\.']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'GENERAL PROTECTION', 'assuit']

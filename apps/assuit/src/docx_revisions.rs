@@ -30,8 +30,45 @@ pub const MAX_PART_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 /// Upper bound on XML nodes parsed per part.
 pub const MAX_XML_NODES: u32 = 1_000_000;
+/// Upper bound on XML element nesting depth checked iteratively before parsing.
+pub const MAX_XML_DEPTH: usize = 256;
 /// Upper bound on characters in a comment created or edited through Assuit.
 pub const MAX_COMMENT_CHARS: usize = 4_000;
+
+const OLE2_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+const ZIP_MAGIC: [u8; 4] = *b"PK\x03\x04";
+
+/// Returns `true` when `name` has an OOXML WordprocessingML extension.
+pub fn is_ooxml_word_ext(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".docx", ".docm", ".dotx", ".dotm"].iter().any(|e| lower.ends_with(e))
+}
+
+/// Returns `true` when `bytes` should be validated as an OOXML ZIP package.
+/// Covers `.docx`/`.docm`/`.dotx`/`.dotm` whenever not OLE2/CFB, and any non-ODT
+/// file carrying a `PK\x03\x04` header (e.g. misnamed `.doc`/`.dot` or unknown extension).
+pub fn should_validate_ooxml_bytes(name: &str, bytes: &[u8]) -> bool {
+    if bytes.starts_with(&OLE2_MAGIC) {
+        return false;
+    }
+    if is_ooxml_word_ext(name) {
+        return true;
+    }
+    !name.to_ascii_lowercase().ends_with(".odt") && bytes.starts_with(&ZIP_MAGIC)
+}
+
+/// Read up to `max_bytes` from `path` without allocating unbounded memory for oversized files.
+pub fn read_file_bounded(path: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("Could not open {path}: {e}"))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Could not read {path}: {e}"))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("{path} exceeds maximum supported size ({max_bytes} bytes)"));
+    }
+    Ok(buf)
+}
 
 /// Validate user-supplied comment text before passing it to WordCraft so empty strings,
 /// oversized payloads, and illegal XML 1.0 control characters are rejected up front.
@@ -74,10 +111,156 @@ pub fn xml_escape(s: &str) -> String {
 
 /// Reject XML bytes containing a DTD declaration (`<!DOCTYPE` / `<!ENTITY`) to prevent
 /// billion-laughs entity expansion or XXE regardless of parser settings.
+/// Handles UTF-8/ASCII as well as UTF-16LE and UTF-16BE (with or without BOM).
 pub fn reject_dtd_payload(xml: &[u8], part_name: &str) -> Result<(), String> {
+    let has_forbidden = |ascii: &[u8]| {
+        contains_subslice(ascii, b"<!doctype") || contains_subslice(ascii, b"<!entity")
+    };
     let lower = xml.to_ascii_lowercase();
-    if contains_subslice(&lower, b"<!doctype") || contains_subslice(&lower, b"<!entity") {
+    if has_forbidden(&lower) {
         return Err(format!("{part_name} contains a forbidden DTD/ENTITY declaration"));
+    }
+    if let Some(rest) = xml.strip_prefix(&[0xFF, 0xFE]) {
+        let folded = fold_utf16_ascii_lower(rest, true);
+        if has_forbidden(&folded) {
+            return Err(format!("{part_name} contains a forbidden UTF-16LE DTD/ENTITY declaration"));
+        }
+    } else if let Some(rest) = xml.strip_prefix(&[0xFE, 0xFF]) {
+        let folded = fold_utf16_ascii_lower(rest, false);
+        if has_forbidden(&folded) {
+            return Err(format!("{part_name} contains a forbidden UTF-16BE DTD/ENTITY declaration"));
+        }
+    } else if xml.len() >= 4 && (contains_subslice(xml, b"<\0!\0") || contains_subslice(xml, b"\0<\0!")) {
+        let le = fold_utf16_ascii_lower(xml, true);
+        let be = fold_utf16_ascii_lower(xml, false);
+        if has_forbidden(&le) || has_forbidden(&be) {
+            return Err(format!("{part_name} contains a forbidden UTF-16 DTD/ENTITY declaration"));
+        }
+    }
+    Ok(())
+}
+
+fn fold_utf16_ascii_lower(bytes: &[u8], little_endian: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let unit = if little_endian {
+            u16::from_le_bytes([pair[0], pair[1]])
+        } else {
+            u16::from_be_bytes([pair[0], pair[1]])
+        };
+        if unit < 0x80 {
+            out.push((unit as u8).to_ascii_lowercase());
+        } else {
+            out.push(b'?');
+        }
+    }
+    out
+}
+
+fn is_xml_part(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".xml") || lower.ends_with(".rels")
+}
+
+fn normalize_part_name(raw: &str) -> Result<String, String> {
+    let normalized = raw.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err(format!("invalid docx part name: {raw}"));
+    }
+    if trimmed.split('/').any(|seg| seg == "..") {
+        return Err(format!("invalid docx part path traversal: {raw}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn decode_xml_text(bytes: &[u8], part_name: &str) -> Result<String, String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        if rest.len() % 2 != 0 {
+            return Err(format!("{part_name} has truncated UTF-16LE data"));
+        }
+        let units = rest.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]]));
+        return char::decode_utf16(units)
+            .collect::<Result<String, _>>()
+            .map_err(|e| format!("{part_name} is not valid UTF-16LE: {e}"));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        if rest.len() % 2 != 0 {
+            return Err(format!("{part_name} has truncated UTF-16BE data"));
+        }
+        let units = rest.chunks_exact(2).map(|p| u16::from_be_bytes([p[0], p[1]]));
+        return char::decode_utf16(units)
+            .collect::<Result<String, _>>()
+            .map_err(|e| format!("{part_name} is not valid UTF-16BE: {e}"));
+    }
+    std::str::from_utf8(bytes)
+        .map(|s| s.trim_start_matches('\u{feff}').to_string())
+        .map_err(|e| format!("{part_name} is not valid UTF-8: {e}"))
+}
+
+/// Iteratively verify XML element nesting depth stays within `max_depth` before invoking
+/// `roxmltree`, preventing deep-nesting stack overflows.
+fn check_xml_depth(text: &str, part_name: &str, max_depth: usize) -> Result<(), String> {
+    let b = text.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < b.len() {
+        if b[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if b[i..].starts_with(b"<!--") {
+            match b[i + 4..].windows(3).position(|w| w == b"-->") {
+                Some(end) => i += 4 + end + 3,
+                None => return Err(format!("unterminated XML comment in {part_name}")),
+            }
+            continue;
+        }
+        if b[i..].starts_with(b"<![CDATA[") {
+            match b[i + 9..].windows(3).position(|w| w == b"]]>") {
+                Some(end) => i += 9 + end + 3,
+                None => return Err(format!("unterminated CDATA section in {part_name}")),
+            }
+            continue;
+        }
+        if b[i..].starts_with(b"<?") {
+            match b[i + 2..].windows(2).position(|w| w == b"?>") {
+                Some(end) => i += 2 + end + 2,
+                None => return Err(format!("unterminated processing instruction in {part_name}")),
+            }
+            continue;
+        }
+        let closing = b.get(i + 1) == Some(&b'/');
+        let mut j = i + if closing { 2 } else { 1 };
+        let mut quote: Option<u8> = None;
+        let mut last_non_ws = b' ';
+        while j < b.len() {
+            let c = b[j];
+            if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                }
+            } else if c == b'"' || c == b'\'' {
+                quote = Some(c);
+            } else if c == b'>' {
+                break;
+            } else if !c.is_ascii_whitespace() {
+                last_non_ws = c;
+            }
+            j += 1;
+        }
+        if j >= b.len() {
+            return Err(format!("unterminated XML tag in {part_name}"));
+        }
+        if closing {
+            depth = depth.saturating_sub(1);
+        } else if last_non_ws != b'/' {
+            depth += 1;
+            if depth > max_depth {
+                return Err(format!("{part_name} exceeds max XML depth ({max_depth})"));
+            }
+        }
+        i = j + 1;
     }
     Ok(())
 }
@@ -94,15 +277,16 @@ pub fn read_docx_parts_bounded(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>
         return Err(format!("docx exceeds max entry count ({MAX_DOCX_ENTRIES})"));
     }
     let mut parts = BTreeMap::new();
+    let mut seen_lower = BTreeSet::new();
     let mut total: u64 = 0;
     for i in 0..archive.len() {
         let entry = archive.by_index(i).map_err(|e| format!("zip entry {i}: {e}"))?;
         if entry.is_dir() {
             continue;
         }
-        let name = entry.name().trim_start_matches('/').to_string();
-        if name.contains("..") || name.len() > 512 {
-            return Err(format!("invalid docx part name: {name}"));
+        let name = normalize_part_name(entry.name())?;
+        if !seen_lower.insert(name.to_ascii_lowercase()) {
+            return Err(format!("duplicate docx zip entry: {name}"));
         }
         let limit = MAX_PART_BYTES.min(MAX_TOTAL_BYTES.saturating_sub(total));
         let mut buf = Vec::new();
@@ -114,7 +298,7 @@ pub fn read_docx_parts_bounded(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>
             return Err(format!("docx part {name} exceeds uncompressed size limit"));
         }
         total = total.saturating_add(buf.len() as u64);
-        if name.ends_with(".xml") || name.ends_with(".rels") {
+        if is_xml_part(&name) {
             reject_dtd_payload(&buf, &name)?;
         }
         parts.insert(name, buf);
@@ -125,14 +309,14 @@ pub fn read_docx_parts_bounded(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>
 /// Validate a `.docx` file's ZIP and XML safety limits before handing it to WordCraft.
 pub fn validate_docx_bytes(bytes: &[u8]) -> Result<(), String> {
     let parts = read_docx_parts_bounded(bytes)?;
-    if !parts.contains_key("word/document.xml") {
+    if !parts.keys().any(|k| k.eq_ignore_ascii_case("word/document.xml")) {
         return Err("missing word/document.xml".into());
     }
     for (name, data) in &parts {
-        if name.ends_with(".xml") || name.ends_with(".rels") {
-            let text = std::str::from_utf8(data)
-                .map_err(|e| format!("{name} is not valid UTF-8: {e}"))?;
-            parse_xml(text.trim_start_matches('\u{feff}'), name)?;
+        if is_xml_part(name) {
+            let text = decode_xml_text(data, name)?;
+            check_xml_depth(&text, name, MAX_XML_DEPTH)?;
+            parse_xml(&text, name)?;
         }
     }
     Ok(())
@@ -326,28 +510,27 @@ fn record_rev_meta(
 
 fn direct_rev_text(n: &roxmltree::Node, want_del: bool) -> String {
     let mut out = String::new();
-    fn walk(n: &roxmltree::Node, want_del: bool, out: &mut String) {
-        for c in n.children() {
-            if !c.is_element() {
-                continue;
+    let mut stack: Vec<roxmltree::Node> = n.children().collect();
+    stack.reverse();
+    while let Some(c) = stack.pop() {
+        if !c.is_element() || is_w(&c, "ins") || is_w(&c, "del") {
+            continue;
+        }
+        if want_del && is_w(&c, "delText") {
+            if let Some(t) = c.text() {
+                out.push_str(t);
             }
-            if is_w(&c, "ins") || is_w(&c, "del") {
-                continue;
+        } else if !want_del && is_w(&c, "t") {
+            if let Some(t) = c.text() {
+                out.push_str(t);
             }
-            if want_del && is_w(&c, "delText") {
-                if let Some(t) = c.text() {
-                    out.push_str(t);
-                }
-            } else if !want_del && is_w(&c, "t") {
-                if let Some(t) = c.text() {
-                    out.push_str(t);
-                }
-            } else {
-                walk(&c, want_del, out);
+        } else {
+            let kids: Vec<roxmltree::Node> = c.children().collect();
+            for k in kids.into_iter().rev() {
+                stack.push(k);
             }
         }
     }
-    walk(n, want_del, &mut out);
     out
 }
 

@@ -48,7 +48,7 @@ fn main() {
         match docx_revisions::run_docx_revisions_selftest() {
             Ok(r) => {
                 sex_std::record(&format!(
-                    "[assuit.docx.revisions.selftest] ok=1 ins={} del={} prop_changes={} comments={} xml_escaped={} accepted={} rejected={} dos_rejected={} bytes={}",
+                    "[assuit.docx.revisions.selftest] ok=1 ins={} del={} prop={} cmt={} esc={} acc={} rej={} dos={} b={}",
                     r.ins, r.del, r.prop_changes, r.comments,
                     r.xml_escaped as u8, r.accepted_ok as u8, r.rejected_ok as u8,
                     r.dos_rejected as u8, r.bytes

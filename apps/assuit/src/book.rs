@@ -83,16 +83,25 @@ impl Book {
 
     /// Opens a docx, doc, odt, rtf, html, md or txt file.
     pub fn open(path: &str) -> Result<Book, String> {
-        // Validate zip/XML safety bounds on unencrypted OOXML .docx packages before opening.
-        if path.to_ascii_lowercase().ends_with(".docx") {
-            if let Ok(mut file) = std::fs::File::open(path) {
-                let mut sig = [0u8; 4];
-                if file.read_exact(&mut sig).is_ok() && sig == *b"PK\x03\x04" {
-                    let bytes = std::fs::read(path).map_err(|e| format!("Could not read {path}: {e}"))?;
-                    crate::docx_revisions::validate_docx_bytes(&bytes)?;
-                    return Self::open_bytes(path, &bytes);
-                }
+        // Validate zip/XML safety bounds on unencrypted OOXML packages (and any non-ODT
+        // zip disguised under .doc/.dot/unknown extensions) before handing bytes to WordCraft.
+        let lower = path.to_ascii_lowercase();
+        let maybe_zip = if let Ok(mut file) = std::fs::File::open(path) {
+            let mut sig = [0u8; 8];
+            let n = file.read(&mut sig).unwrap_or(0);
+            crate::docx_revisions::should_validate_ooxml_bytes(&lower, &sig[..n])
+        } else {
+            false
+        };
+        if maybe_zip {
+            let bytes = crate::docx_revisions::read_file_bounded(
+                path,
+                crate::docx_revisions::MAX_TOTAL_BYTES,
+            )?;
+            if crate::docx_revisions::should_validate_ooxml_bytes(path, &bytes) {
+                crate::docx_revisions::validate_docx_bytes(&bytes)?;
             }
+            return Self::open_bytes_inner(path, &bytes);
         }
         let (doc, _) = wordcraft_engine::io::open_path_with(Path::new(path), None)?;
         let mut session = Session::new(doc);
@@ -105,11 +114,15 @@ impl Book {
         Ok(book)
     }
 
-    /// Opens an in-memory document (validating `.docx` zip/XML safety bounds first).
+    /// Opens an in-memory document (validating OOXML zip/XML safety bounds first).
     pub fn open_bytes(name: &str, bytes: &[u8]) -> Result<Book, String> {
-        if name.to_ascii_lowercase().ends_with(".docx") && bytes.starts_with(b"PK\x03\x04") {
+        if crate::docx_revisions::should_validate_ooxml_bytes(name, bytes) {
             crate::docx_revisions::validate_docx_bytes(bytes)?;
         }
+        Self::open_bytes_inner(name, bytes)
+    }
+
+    fn open_bytes_inner(name: &str, bytes: &[u8]) -> Result<Book, String> {
         let doc = wordcraft_engine::io::open_bytes(name, bytes)?;
         let mut session = Session::new(doc);
         session.path = Some(name.into());
@@ -3164,6 +3177,98 @@ mod tests {
             "word/comments.xml"
         ).is_err());
         assert!(crate::docx_revisions::validate_docx_bytes(b"not a zip").is_err());
+
+        // UTF-16LE BOM and UTF-16BE BOM DTD/ENTITY declarations rejected
+        let utf16_payload = "<?xml version=\"1.0\" encoding=\"UTF-16\"?><!DOCTYPE x [<!ENTITY lol \"boom\">]><w:comments/>";
+        let mut utf16le = vec![0xFFu8, 0xFEu8];
+        for u in utf16_payload.encode_utf16() { utf16le.extend_from_slice(&u.to_le_bytes()); }
+        assert!(crate::docx_revisions::reject_dtd_payload(&utf16le, "word/comments.xml").is_err());
+        let mut utf16be = vec![0xFEu8, 0xFFu8];
+        for u in utf16_payload.encode_utf16() { utf16be.extend_from_slice(&u.to_be_bytes()); }
+        assert!(crate::docx_revisions::reject_dtd_payload(&utf16be, "word/comments.xml").is_err());
+
+        // Helper for crafting zip archives in regression tests
+        let make_zip = |files: &[(&str, &[u8])]| -> Vec<u8> {
+            use std::io::Write;
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            for (n, b) in files {
+                zw.start_file(*n, opts).unwrap();
+                zw.write_all(b).unwrap();
+            }
+            zw.finish().unwrap().into_inner()
+        };
+        let min_doc = br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/></w:body></w:document>"#;
+
+        // Duplicate normalized ZIP entries (backslash vs slash & casefold) rejected
+        let dup_zip = make_zip(&[
+            ("word/document.xml", min_doc),
+            ("word\\comments.xml", b"<w:comments/>"),
+            ("word/COMMENTS.XML", b"<w:comments/>"),
+        ]);
+        assert!(crate::docx_revisions::validate_docx_bytes(&dup_zip).is_err());
+
+        // Case-insensitive .XML suffix DTD check rejected
+        let upper_dtd = make_zip(&[
+            ("word/document.xml", min_doc),
+            ("word/COMMENTS.XML", br#"<!ENTITY x "y"><w:comments/>"#),
+        ]);
+        assert!(crate::docx_revisions::validate_docx_bytes(&upper_dtd).is_err());
+
+        // Deep XML nesting (> MAX_XML_DEPTH) rejected iteratively before roxmltree recursion
+        let depth = crate::docx_revisions::MAX_XML_DEPTH + 10;
+        let mut deep = String::from(r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#);
+        for _ in 0..depth { deep.push_str("<w:r>"); }
+        for _ in 0..depth { deep.push_str("</w:r>"); }
+        deep.push_str("</w:document>");
+        let deep_zip = make_zip(&[("word/document.xml", deep.as_bytes())]);
+        assert!(crate::docx_revisions::validate_docx_bytes(&deep_zip).is_err());
+
+        // Deflated zip-bomb exceeding MAX_PART_BYTES rejected cleanly
+        let bomb_xml = vec![b' '; (crate::docx_revisions::MAX_PART_BYTES + 1024) as usize];
+        let bomb_zip = make_zip(&[("word/document.xml", min_doc), ("word/padding.xml", &bomb_xml)]);
+        assert!(crate::docx_revisions::validate_docx_bytes(&bomb_zip).is_err());
+
+        // .docm/.dotx/.dotm and disguised PK\x03\x04 (.doc / unknown ext) validated; OLE2 skipped
+        assert!(crate::docx_revisions::should_validate_ooxml_bytes("evil.docm", b"not-ole2"));
+        assert!(crate::docx_revisions::should_validate_ooxml_bytes("evil.dotx", b"PK\x03\x04"));
+        assert!(crate::docx_revisions::should_validate_ooxml_bytes("evil.dotm", b"PK\x03\x04"));
+        assert!(crate::docx_revisions::should_validate_ooxml_bytes("fake.doc", b"PK\x03\x04"));
+        assert!(crate::docx_revisions::should_validate_ooxml_bytes("noext", b"PK\x03\x04"));
+        assert!(!crate::docx_revisions::should_validate_ooxml_bytes("ok.odt", b"PK\x03\x04"));
+        assert!(!crate::docx_revisions::should_validate_ooxml_bytes(
+            "enc.docx",
+            &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
+        ));
+        let evil_dtd_zip = make_zip(&[("word/document.xml", min_doc), ("word/comments.xml", br#"<!DOCTYPE a [<!ENTITY b "c">]>"#)]);
+        assert!(Book::open_bytes("evil.docm", &evil_dtd_zip).is_err());
+        assert!(Book::open_bytes("fake.doc", &evil_dtd_zip).is_err());
+        assert!(Book::open_bytes("noext", &evil_dtd_zip).is_err());
+
+        // Bounded file read rejects oversized files before allocation
+        let big_path = temp("assuit-bounded-read.bin");
+        std::fs::write(&big_path, vec![0u8; 64]).unwrap();
+        assert!(crate::docx_revisions::read_file_bounded(&big_path, 32).is_err());
+        assert_eq!(crate::docx_revisions::read_file_bounded(&big_path, 64).unwrap().len(), 64);
+
+        // Mutating Review commands mark edits counter / dirty flag for autosave
+        let fixture = crate::docx_revisions::build_fixture_docx().unwrap();
+        let mut rv = Book::open_bytes("autosave.docx", &fixture).unwrap();
+        let e0 = rv.edits;
+        rv.toggle_track_changes().unwrap();
+        assert!(rv.edits > e0);
+        let e1 = rv.edits;
+        let cid = rv.add_comment("Autosave check").unwrap();
+        assert!(rv.edits > e1 && rv.dirty());
+        let e2 = rv.edits;
+        rv.edit_comment(cid, "Autosave edited").unwrap();
+        assert!(rv.edits > e2);
+        let e3 = rv.edits;
+        rv.delete_comment(cid).unwrap();
+        assert!(rv.edits > e3);
+        let e4 = rv.edits;
+        rv.accept_all_changes().unwrap();
+        assert!(rv.edits > e4);
     }
 
 }
