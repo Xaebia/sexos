@@ -175,7 +175,8 @@ use sex_pdx::pci_command as c;
 use sex_pdx::serial_record as log;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-const HEAP_BYTES: usize = 2 * 1024 * 1024;
+// 4 MiB: each NVK lane boxes a PinTable with 4096 mappings (~180 KiB).
+const HEAP_BYTES: usize = 4 * 1024 * 1024;
 #[repr(align(4096))]
 #[allow(dead_code)]
 struct HeapBytes([u8; HEAP_BYTES]);
