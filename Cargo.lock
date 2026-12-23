@@ -2922,6 +2922,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "elopetest"
+version = "0.1.0"
+dependencies = [
+ "sex-app",
+ "sex-elope",
+ "sex-pdx",
+ "sex-satin",
+ "sex-satin-v3",
+]
+
+[[package]]
 name = "emath"
 version = "0.37.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10569,6 +10580,17 @@ dependencies = [
  "sex-spell",
  "sex-std",
  "sex-theme",
+]
+
+[[package]]
+name = "sex-elope"
+version = "0.1.0"
+dependencies = [
+ "sex-app",
+ "sex-bobbin",
+ "sex-pdx",
+ "sex-satin",
+ "sex-satin-v3",
 ]
 
 [[package]]

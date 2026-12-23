@@ -468,6 +468,29 @@ mod driver_read {
         assert_eq!(lease_states(),[Some(true);4],"error CQEs still prove DMA finished: nothing quarantined");
         unrig();
     }
+    // A direct read names its memory by device address alone. An error there may be the
+    // target's, so it ends that read and the queue goes on with the next one.
+    #[test]fn a_failed_read_into_program_memory_leaves_the_queue_running(){
+        let _lock=LOCK.lock().unwrap();
+        let mut r=rig(4096,0,true);
+        let lent=0x4000_0000u64;
+        post(&mut r,&[(42,0),(43,4),(45,0),(44,0),(46,0),(47,0)]);
+        assert_eq!(nvme_batch(false,0,4*4096,lent,lent),BLOCK_ERR_NO_DEVICE,"the read itself fails");
+        unsafe{assert_eq!((NVME_IO_STATE.cq_head,NVME_IO_STATE.ready),(4,true),"every CQE reaped");}
+        assert_eq!(nvme_batch(false,0,2*4096,lent,lent),0,"the next read runs");
+        // One command by itself, failed and then good.
+        let mut r=rig(4096,1,true);
+        post(&mut r,&[(42,4),(43,0)]);
+        assert_eq!(nvme_read_into_mapped_va(0,4096,lent,lent),BLOCK_ERR_NO_DEVICE);
+        unsafe{assert_eq!((NVME_IO_STATE.cq_head,NVME_IO_STATE.ready),(1,true));}
+        assert_eq!(nvme_read_into_mapped_va(0,4096,lent,lent),0);
+        // The block buffer has its own address here: an error there still stops the queue.
+        let mut r=rig(4096,0,true);unsafe{BLOCK_LOAN=lent;}
+        post(&mut r,&[(42,0),(43,4)]);
+        assert_eq!(nvme_batch(false,0,2*4096,0x7000_0000,lent),BLOCK_ERR_NO_DEVICE);
+        unsafe{assert!(!NVME_IO_STATE.ready);}
+        unrig();
+    }
     #[test]fn batch_timeout_quarantines_only_the_commands_still_out(){
         let _lock=LOCK.lock().unwrap();
         let run=32*1024usize;let mut r=rig(run as u64,4,false);

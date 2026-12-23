@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Fills binding 0 with words no file is likely to hold in this order.
+// Build: glslangValidator -V --target-env vulkan1.3 -o wipe.spv wipe.comp
+#version 460
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint words; } p;
+layout(binding = 0) writeonly buffer D { uint d[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < p.words) d[i] = i * 0x9e3779b9u + 0x5e1f0000u;
+}

@@ -1,0 +1,16 @@
+[package]
+name = "elopetest"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "elopetest"
+path = "src/main.rs"
+
+[dependencies]
+sex-pdx = { path = "../../crates/sex-pdx" }
+sex-app = { path = "../../crates/sex-app" }
+sex-satin = { path = "../../crates/sex-satin" }
+sex-satin-v3 = { path = "../../crates/sex-satin-v3" }
+sex-elope = { path = "../../crates/sex-elope", features = ["sexos"] }
