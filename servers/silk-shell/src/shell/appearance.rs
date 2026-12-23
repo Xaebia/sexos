@@ -498,7 +498,7 @@ pub(crate) unsafe fn desktop_look_apply(wallpaper: u8, night: u8) -> bool {
     let ok = pdx_call(SLOT_DISPLAY, look::OP_DESKTOP_LOOK, next.0 as u64, night, word).0 == 0;
     if ok { DESKTOP_LOOK = next; meta_hub_glue::mark_dirty(); }
     theme_glue::sent(theme, ok);
-    sex_pdx::serial_record!("[shell.look] wallpaper={} name={} night={} scheduled={} ok={}", next.0, look::WALLPAPERS[next.0 as usize].0, next.1, scheduled as u8, ok as u8);
+    sex_pdx::serial_record!("[shell.look] wallpaper={} name={} night={} ok={} scheduled={}", next.0, look::WALLPAPERS[next.0 as usize].0, next.1, ok as u8, scheduled as u8);
     ok
 }
 const FRAME_TINT_SHIFT: u32 = 24;

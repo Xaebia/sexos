@@ -8,7 +8,7 @@ proof = "P3"
 [[step]]
 keys = "super+shift+n"
 [[step]]
-grep = '\[shell\.look\] wallpaper=\d+ name=\S+ night=\d scheduled=[01] ok=1'
+grep = '\[shell\.look\] wallpaper=\d+ name=\S+ night=\d ok=1 scheduled=[01]'
 within = 5
 [[step]]
 grep = '\[display\.look\] wallpaper=\d+ night=\d scheduled=[01] now=\d'
