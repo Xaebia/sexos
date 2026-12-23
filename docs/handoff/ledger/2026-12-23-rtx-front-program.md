@@ -21,3 +21,7 @@ Also: `phase=time` now says `kick_us`, the time the service spends on the submit
 window. With `kicks` it gives the cost of one submit on the service's side, which decides
 how much a direct submit from the program would save. Today every sealed batch is one call
 that waits for its answer, because `Status.awake` is never set.
+
+x17 v624: the kernel stopped at boot on the NVIDIA entry (BOOT_PROGRAM_GPU_COLLISION). The
+Shell was given slot 265 for the GPU service, which in its own table is the first program
+row's close route. It now has 899, and a host test compares it with all its other routes.
