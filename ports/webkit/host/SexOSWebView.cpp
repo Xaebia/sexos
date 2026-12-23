@@ -239,8 +239,8 @@ void sexos_web_initialize(void)
     done = true;
     sexos_web_prepare_fonts();
     JSC::initialize();
+    // Also makes this thread's run loop the main one (a second RunLoop::initializeMain() is a crash).
     WTF::initializeMainThread();
-    RunLoop::initializeMain();
     WebCore::populateJITOperations();
     SexOSWeb::installStrategies();
 }
