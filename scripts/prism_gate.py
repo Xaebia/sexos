@@ -48,7 +48,6 @@ v.onerror=function(){document.title='video failed '+(v.error&&v.error.code)};
 v.onloadedmetadata=function(){size=v.videoWidth+'x'+v.videoHeight;document.title='video meta '+size};
 v.ontimeupdate=function(){if(v.currentTime>0.2&&!v.paused&&v.videoWidth)document.title='video ok '+v.videoWidth+'x'+v.videoHeight+' moving'};
 ['playing','pause','waiting','stalled','suspend','canplay','canplaythrough','timeupdate','seeking','emptied','abort'].forEach(function(n){v.addEventListener(n,function(){console.log('video '+n+' t='+v.currentTime.toFixed(2)+' ready='+v.readyState+' paused='+v.paused)})});
-var ticks=0;setInterval(function(){if(++ticks<=16)console.log('tick '+ticks+' t='+v.currentTime.toFixed(2)+' ready='+v.readyState)},500);
 setTimeout(function(){console.log('video after 6 s t='+v.currentTime.toFixed(2)+' ready='+v.readyState+' paused='+v.paused+' ended='+v.ended+' net='+v.networkState)},6000);v.onended=function(){document.title='video ok '+v.videoWidth+'x'+v.videoHeight+' ended t='+v.currentTime.toFixed(2)};
 v.play().catch(function(e){document.title='video refused '+e.name})</script>"""
 asked=[]
@@ -197,7 +196,7 @@ def main():
    try:
     g['wait'](r'\[prism\.title\] video ok 320x240 (moving|ended t=2\.00)\n',n,240)
     # Pictures were shown, not only counted past: the player says how many when it ends.
-    shown=int(g['wait'](r'\[prism\.media\] stream=1 ended frames=(\d+) at_ms=\d+ ',n,60)[1])
+    shown=int(g['wait'](r'\[prism\.media\] stream=1 ended frames=(\d+) at_ms=\d+\n',n,60)[1])
     assert shown>=5,f'the clip ended after {shown} pictures'
    finally:
     print(f'[prism.gate] the clip was asked for with: {ranges[:12]} ({len(ranges)} asks)',flush=True);time.sleep(1);shot('prism-video')

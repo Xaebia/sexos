@@ -62,6 +62,17 @@ mod view;
 fn main() {
     // C and C++ parts of the engine set themselves up in constructors (pixman picks its
     // drawing routines in one); a Rust program runs them itself, before any engine call.
+    // The engine's clock, set before anything reads it. Left unset, the media code sets
+    // one of its own on the first stream (no date, another start for the steady clock),
+    // and every timer the engine had set stops with it.
+    fn clock() -> (i64, u64) {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let steady = START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64;
+        let date = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64);
+        (date, steady)
+    }
+    clock();
+    sex_libc::time::set_clock(clock);
     unsafe { sex_libc::cxx::run_constructors() };
     view::run(std::env::args().nth(1));
     std::process::exit(0);

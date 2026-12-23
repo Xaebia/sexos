@@ -224,7 +224,6 @@ pub fn run(start: Option<String>) {
     // The view a held button belongs to: a drag that began in the page stays the page's.
     let mut held: Option<Part> = None;
     let mut net_busy = false;
-    let (mut probes, mut probed) = (0u32, Instant::now());
     // The last tab was closed: the window goes with it.
     let mut quit = false;
     // Bring tab `$to` to the front: the old one loses the keys, the toolbar is told anew.
@@ -381,12 +380,6 @@ pub fn run(start: Option<String>) {
         // Streams a page plays: decode what is due, fetch what comes next.
         net_busy |= media.step(window!());
         unsafe { e::sexos_web_pump() };
-        // While the first stream of a run is looked into: once a second the page says
-        // whether its script runs and what its clocks read.
-        if media.opened > 0 && probes < 12 && probed.elapsed().as_millis() >= 1000 {
-            probes += 1; probed = Instant::now();
-            tabs[cur].run("console.log('probe '+performance.now().toFixed(0)+' '+Date.now())");
-        }
         // Cookies that changed go to Files, at most every two seconds.
         if cookies_checked.elapsed().as_millis() >= 2000 {
             cookies_checked = Instant::now();

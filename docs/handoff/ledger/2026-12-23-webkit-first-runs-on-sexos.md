@@ -73,3 +73,16 @@ page grew a tab strip (`bar.html`, `setTabs`, words `new`, `tab N`, `close N`). 
 Ctrl+T, Ctrl+W, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+1 to 9. A page asking for a new window gets
 a new tab. The window closes with its last tab. Records: `[prism.tab] opened|closed`.
 Tabs behind the front one keep running; nothing throttles them yet.
+
+## A clip in a page: what stopped it
+
+In order: a 28 KiB file answered 416 for its second piece (player now takes the length
+from that answer); four tiled Prism windows left the page no room (the gate closes each
+with Ctrl+W); WebKit plays a stream only once told there is enough, the player showed a
+picture only once playing (an open, paused stream now reports enough); after the end the
+player wrote its totals every turn (an ended stream rests); and the one that took longest:
+`sex-media` sets sex-libc's clock on the first stream when the program set none
+(`set_clock_default`: date 0, steady clock from ticks). In a sex-std program that replaces
+the real clock, the steady clock jumps back, and every timer the engine had set never
+fires: the page's script went silent the moment playback began. Prism sets the clock
+itself first thing in `main`. Any other sex-std program that uses sex-media has the same trap.

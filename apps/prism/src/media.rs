@@ -71,7 +71,7 @@ extern "C" fn play(context: *mut c_void, stream: u64, playing: c_int) {
         s.wants_play = playing != 0;
         if s.wants_play { s.rests = false; }
         s.asked += 1;
-        if s.asked <= 12 { sex_std::record(&format!("[prism.media] stream={stream} play={playing} at_ms={} ready={} thread={:#x}", s.playback.position_ms(), s.state.ready, sex_app::tls::pointer())); }
+        if s.asked <= 12 { sex_std::record(&format!("[prism.media] stream={stream} play={playing} at_ms={} ready={}", s.playback.position_ms(), s.state.ready)); }
         if s.playback.paused() == s.wants_play { s.playback.toggle_pause(); }
     }
 }
@@ -144,7 +144,7 @@ impl Media {
                     continue;
                 }
                 Update::Frame => { st.frame += 1; st.ready = 3; st.ended = 0; }
-                Update::Ended => { if st.ended == 0 { sex_std::record(&format!("[prism.media] stream={id} ended frames={} at_ms={} thread={:#x}", st.frame, s.playback.position_ms(), sex_app::tls::pointer())); } st.ended = 1; s.rests = true; }
+                Update::Ended => { if st.ended == 0 { sex_std::record(&format!("[prism.media] stream={id} ended frames={} at_ms={}", st.frame, s.playback.position_ms())); } st.ended = 1; s.rests = true; }
                 // Short of bytes: what is shown stays, playing on waits.
                 Update::Buffering => { if st.ready > 2 { st.ready = 2; } }
                 Update::Waiting | Update::Paused => {}
