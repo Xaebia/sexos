@@ -522,6 +522,7 @@ impl Gpu {
                         0x394 | 0x396 => {
                             // SUATOM.D.<op>.STRONG.GPU.IGN / SUATOM.D.CAS, no predicate out.
                             assert_eq!((f(60, 1), f(72, 1), f(74, 10), bit(84)), (0, 0, 0x3b8, true), "surface atomic modifiers");
+                            assert_ne!(bn, 255, "the RTX refuses a surface atomic with RZ as its data");
                             let m = texture::Image::load(self, handle);
                             let at = texture::surface(&m, field(61, 3), an as u32, &|n| reg(&r, n as _));
                             let x = reg(&r, bn);
