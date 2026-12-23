@@ -73,6 +73,11 @@ macro_rules! say { ($sb:expr, $($arg:tt)*) => {{
 }}}
 fn shown(bytes: &[u8]) -> &str { core::str::from_utf8(bytes).unwrap_or("?") }
 
+/// The history page of the Files window (`w::HISTORY_AT`), which no file command uses.
+pub fn history_page() -> Option<&'static mut sex_pdx::spindle_history::Page> {
+    (&mut region()?[w::HISTORY_AT..w::CACHE_AT]).try_into().ok()
+}
+
 impl Client {
     pub fn busy(&self) -> bool { self.cmd.is_some() }
     /// `path` made absolute against the working directory, without `.` and `..`.
