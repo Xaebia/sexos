@@ -124,5 +124,6 @@ pub fn tile_mma(kind: Mma, k_steps: u32) -> Option<Kernel> {
         shared_bytes: 0,
         barriers: 0,
         local_bytes: 0,
+        sets: vec![(0, 0, 0), (0, 1, 1), (0, 2, 2)],
     })
 }

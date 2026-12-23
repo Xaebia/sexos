@@ -335,6 +335,48 @@ pub(crate) fn render_single_element(
         SlideElement::Code(c) => {
             render_code_block(c, rect, theme, sx, sy, canvas.pixels_mut(), target_w, target_h);
         }
+        SlideElement::Chart(c) => {
+            let pal = &theme.palette;
+            let font = sex_font::resolve_font(false, Weight::Regular, false);
+            let mut painter = CanvasChart { canvas, font, target_w, target_h };
+            crate::chart::paint_chart(c, rect, sy, (pal.primary_accent, pal.secondary_accent), pal.foreground, pal.background, &mut painter);
+        }
+    }
+}
+
+/// Charts drawn on the slide canvas.
+struct CanvasChart<'a, 'b, F> {
+    canvas: &'a mut Canvas<'b>,
+    font: Option<F>,
+    target_w: u32,
+    target_h: u32,
+}
+
+impl<'f, 'a, 'b> crate::chart::ChartPainter for CanvasChart<'a, 'b, Font<'f>> {
+    fn rect(&mut self, r: Rect, c: Color) {
+        self.canvas.fill_rect(r, c);
+    }
+    fn poly(&mut self, pts: &[(f32, f32)], c: Color) {
+        let mut pb = sex_canvas::tiny_skia::PathBuilder::new();
+        for (i, (x, y)) in pts.iter().enumerate() {
+            if i == 0 { pb.move_to(*x, *y) } else { pb.line_to(*x, *y) }
+        }
+        pb.close();
+        if let Some(path) = pb.finish() {
+            self.canvas.fill_path(&path, c);
+        }
+    }
+    fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, c: Color) {
+        self.canvas.line(x0, y0, x1, y1, w, c);
+    }
+    fn dot(&mut self, x: f32, y: f32, r: f32, c: Color) {
+        self.canvas.fill_circle(x, y, r, c);
+    }
+    fn text(&mut self, s: &str, x: f32, y: f32, size: f32, c: Color, bold: bool) {
+        if let Some(font) = &self.font {
+            let (w, h) = (self.target_w, self.target_h);
+            draw_text_run(font, s, size.max(6.0), x, y, c, bold, false, self.canvas.pixels_mut(), w, h);
+        }
     }
 }
 
