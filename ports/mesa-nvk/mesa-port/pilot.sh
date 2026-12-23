@@ -222,7 +222,8 @@ print(shlex.join(['--target=x86_64-unknown-none-elf', '--sysroot=' + sys.argv[1]
 PYFLAGS
 )
 export BINDGEN_EXTRA_CLANG_ARGS
-printf '%s\n' "$BINDGEN_EXTRA_CLANG_ARGS" > "$out/bindgen-args"
+# build_nvk.sh runs bindgen again, for the rest of the driver.
+export -p | grep -E '^declare -x (BINDGEN_EXTRA_CLANG_ARGS|LIBCLANG_PATH|CLANG_PATH)=' > "$out/bindgen-env"
 # Mesa requires zlib or zstd for its internal disk_cache (`-Dshader-cache=enabled`
 # fails Meson configure with "Shader Cache requires compression" when both are disabled).
 # Because the SexOS LLVM SDK does not ship zlib/zstd, keep `-Dshader-cache=disabled` here

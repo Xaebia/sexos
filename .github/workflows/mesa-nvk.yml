@@ -94,13 +94,14 @@ jobs:
         ln -s "$PWD/target/libcxx" "$RUNNER_TEMP/sdk/libcxx"
     - name: Pilot build
       run: PILOT_ONLINE=1 bash ports/mesa-nvk/mesa-port/pilot.sh "$RUNNER_TEMP/mesa/mesa.tar.xz" "$RUNNER_TEMP/sdk" "$RUNNER_TEMP/nvk-pilot"
+    - name: Whole NVK driver for SexOS (static archive, SexOS GPU service back end)
+      run: NVK_LINK_REQUIRED=1 bash ports/mesa/build_nvk.sh "$RUNNER_TEMP/nvk-pilot"
+    # After the driver: the tests need Vulkan headers that its build generates.
     - name: SexOS back end host tests (ring, memory, sync, contexts, NVKMD against Mesa)
       run: |
         make -C ports/mesa check SANITIZE=-fsanitize=address,undefined CC=gcc
         make -C ports/mesa check-mesa SANITIZE=-fsanitize=address,undefined CC=gcc \
           MESA_SRC="$RUNNER_TEMP/nvk-pilot/mesa-26.3.3" MESA_GEN="$RUNNER_TEMP/nvk-pilot/mesa-build"
-    - name: Whole NVK driver for SexOS (static archive, SexOS GPU service back end)
-      run: NVK_LINK_REQUIRED=1 bash ports/mesa/build_nvk.sh "$RUNNER_TEMP/nvk-pilot"
     - name: One archive of the driver for Rust programs (libvulkan_nouveau.a)
       run: bash ports/mesa/bundle_nvk.sh "$RUNNER_TEMP/nvk-pilot" "$RUNNER_TEMP/sdk"
     # Port threads compile-check their Mesa-side files in containers that cannot run
