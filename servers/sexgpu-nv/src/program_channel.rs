@@ -1419,6 +1419,7 @@ impl LiveNvkV3<'static> {
             // Not opened again: from now on allocations are cleared through PRAMIN.
             washer.service.mark_dead();
             washer.state = LaneState::Stopped;
+            session.settle_slot(slot, true);
             let freed = washer.teardown(&mut self.host, &mut self.clock, session, bar0);
             log!("{} phase=wash_stopped reason=fault notice={:?} xid={:?} freed={:?}", LABEL, notice, text, freed);
             return;
