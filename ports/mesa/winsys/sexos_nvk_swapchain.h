@@ -90,6 +90,9 @@ enum sexos_present_mode {
 enum sexos_image_backing {
    SEXOS_IMAGE_BACKING_DMA_LEND    = 1,
    SEXOS_IMAGE_BACKING_VRAM_DIRECT = 2,
+   /* The program's own NVK memory object: backing_handle = object id << 32 |
+    * offset in 4 KiB pages. The desktop compositor reads it straight. */
+   SEXOS_IMAGE_BACKING_NVK_OBJECT  = 3,
 };
 
 enum sexos_swapchain_status {

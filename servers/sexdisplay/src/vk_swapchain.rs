@@ -182,9 +182,10 @@ pub struct ShownImage {
     pub height: u16,
 }
 
-/// Present reply (not an error): the desktop compositor draws this image straight
-/// from GPU memory, so the program need not copy it into its window page.
-pub const STATUS_COMPOSED: u64 = 1;
+/// Present reply (not an error, tagged "SWCC" so a program tells it from Display's
+/// other answers): the desktop compositor draws this image straight from GPU
+/// memory, so the program need not copy it into its window page.
+pub const STATUS_COMPOSED: u64 = 0x5357_4343_0000_0001;
 
 /// Latest presented image and Vulkan timeline semaphore points for a swapchain surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

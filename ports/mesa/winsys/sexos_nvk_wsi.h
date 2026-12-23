@@ -19,7 +19,14 @@ struct sexos_nvk_wsi_ops {
    void (*close_window)(void);
    bool (*display_call)(void *user, uint64_t opcode, const uint64_t words[3], uint64_t *out_reply);
    void *user;
+   /* Shows the window's page at w x h without copying pixels into it: Display
+    * draws the presented GPU image there instead (present reply COMPOSED). */
+   bool (*show_only)(uint32_t w, uint32_t h);
 };
+
+/* Present reply from Display: the desktop compositor draws the image straight
+ * from GPU memory, so no CPU copy into the window is needed. */
+#define SEXOS_NVK_WSI_PRESENT_COMPOSED UINT64_C(0x5357434300000001)
 
 /* A window the program already owns (an SDL window, a Windows program's
  * window in Crossdress). Bound to a surface id before the surface is created,
@@ -51,6 +58,10 @@ struct sexos_nvk_wsi_swapchain {
    uint64_t image_handles[SEXOS_SWAPCHAIN_MAX_IMAGES];
    void *image_ptrs[SEXOS_SWAPCHAIN_MAX_IMAGES];
    uint32_t stride_bytes[SEXOS_SWAPCHAIN_MAX_IMAGES];
+   /* Images registered as NVK objects (sexos_nvk_wsi_set_image_object). */
+   bool gpu_object[SEXOS_SWAPCHAIN_MAX_IMAGES];
+   /* Display's answer to the last message sent (0 when there is no Display link). */
+   uint64_t last_reply;
 };
 
 void sexos_nvk_wsi_set_ops(const struct sexos_nvk_wsi_ops *ops);
@@ -95,6 +106,14 @@ sexos_nvk_wsi_present(struct sexos_nvk_wsi_swapchain *wsi_sc,
                       const uint32_t *pixels_override,
                       uint32_t stride_bytes,
                       struct sexos_present_token *out_token);
+
+/* Names image `image_index`'s memory by its NVK object id and byte offset (a
+ * whole 4 KiB page), so the desktop compositor can read it straight from GPU
+ * memory instead of a CPU copy. False leaves the image on the copy path. */
+bool sexos_nvk_wsi_set_image_object(struct sexos_nvk_wsi_swapchain *wsi_sc,
+                                    uint32_t image_index,
+                                    uint64_t object,
+                                    uint64_t offset);
 
 void sexos_nvk_wsi_destroy_swapchain(struct sexos_nvk_wsi_swapchain *wsi_sc);
 

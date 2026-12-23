@@ -576,6 +576,18 @@ nvkmd_sexos_mem_log_handle(struct nvkmd_mem *_mem)
    return (uint32_t)mem->chunks[0]->handle;
 }
 
+extern const struct nvkmd_mem_ops nvkmd_sexos_mem_ops;
+
+bool
+nvkmd_sexos_mem_object(struct nvkmd_mem *_mem, uint64_t offset, uint64_t bytes,
+                       uint64_t *object, uint64_t *object_offset)
+{
+   if (_mem == NULL || _mem->ops != &nvkmd_sexos_mem_ops || bytes == 0)
+      return false;
+   const struct sexos_nvk_mem *mem = &nvkmd_sexos_mem(_mem)->mem;
+   return sexos_nvk_mem_piece(mem, offset, bytes, object, object_offset) >= bytes;
+}
+
 const struct nvkmd_mem_ops nvkmd_sexos_mem_ops = {
    .free = nvkmd_sexos_mem_free,
    .map = nvkmd_sexos_mem_map,
