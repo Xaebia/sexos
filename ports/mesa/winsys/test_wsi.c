@@ -101,6 +101,21 @@ test_bound_surface(void)
    assert(g_target_presents == 1u && g_presented == presented_before);
    assert(g_target_stride == 80u * 4u && g_target_pixel == 0xFFAA5500u);
 
+   /* Resize the bound window after the surface and swapchain were created. */
+   struct sexos_nvk_wsi_target resized = {
+      .width = 96u, .height = 48u, .present = mock_target_present, .user = &one,
+   };
+   assert(sexos_nvk_wsi_bind_surface(42u, &resized));
+   assert(sexos_nvk_wsi_acquire(&sc, &idx) == SEXOS_SWAPCHAIN_ERR_OUT_OF_DATE);
+   assert(surface.width == 96u && surface.height == 48u);
+
+   /* A resize observed during present returns OUT_OF_DATE without presenting stale pixels. */
+   assert(sexos_nvk_wsi_bind_surface(42u, &target));
+   assert(sexos_nvk_wsi_acquire(&sc, &idx) == SEXOS_SWAPCHAIN_OK);
+   assert(sexos_nvk_wsi_bind_surface(42u, &resized));
+   assert(sexos_nvk_wsi_present(&sc, idx, 0u, NULL, 0u, &tok) == SEXOS_SWAPCHAIN_ERR_OUT_OF_DATE);
+   assert(g_target_presents == 1u);
+
    sexos_nvk_wsi_destroy_swapchain(&sc);
    sexos_nvk_wsi_close_surface(&surface);
    assert(g_closed == closed_before);
