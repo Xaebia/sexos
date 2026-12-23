@@ -1064,9 +1064,24 @@ impl<'a> Service<'a> {
                 self.kick(session, bar0, clock, c.owner_pd, c.slot)
             }
             v3::Call::WaitPoint { context, point } => {
-                let Some((k, _)) = self.context_for(&m, context) else {
+                let Some((k, c)) = self.context_for(&m, context) else {
                     return v3::STALE;
                 };
+                // A point this service has not seen, with records waiting in the ring: the
+                // KICK did not get here (Mesa cannot tell), so the ring is read now.
+                if self.live
+                    && point > self.queues.sealed(c.slot).unwrap_or(0)
+                    && self.queues.head(c.slot).is_some_and(|head| {
+                        ServiceRings { contexts: &self.contexts, page_base: self.page_base }.tail(c.slot) != head
+                    })
+                {
+                    log!("{} phase=kick_missed context={} point={} sealed={:?}", LABEL, k, point,
+                        self.queues.sealed(c.slot));
+                    return match self.kick(session, bar0, clock, c.owner_pd, c.slot) {
+                        0 => v3::WAIT_AGAIN,
+                        refused => refused,
+                    };
+                }
                 let started = sex_pdx::get_ticks();
                 let answer = self.wait(session, bar0, clock, k, point);
                 self.time_wait_ms += sex_pdx::get_ticks().wrapping_sub(started);
