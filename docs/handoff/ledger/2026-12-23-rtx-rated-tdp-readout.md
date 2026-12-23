@@ -15,3 +15,12 @@
   starting the power controllers (platform handshake), not overriding the limit.
   inputs: 0 default, 1 force exceed, 2 force limit, 3 force lock, 4 force floor.
 - Host test: crates/sex-gpu-nv/tests/ga104_perf_rpc_large.rs session_reads_rated_tdp_without_changing_it.
+
+## x17 v628 result
+- `client=0..4 input=Ok(0)`: every RATED_TDP client asks DEFAULT, so nothing forces the
+  rated-TDP limit. This lead is ruled out.
+- `status=Err(Rm { what: 0x2080206d, status: 0x56 })`: GSP refuses the guessed status
+  command (not supported). Kept as a harmless read; the per-client reads are the answer.
+- Clock still 1121 MHz flat at full load. sexacpi shows the Alienware firmware profile is
+  `balanced` (`[sexacpi.awcc.reading] ... profile=balanced`, CPU 98 C). Next test: Spindle
+  `profile performance` / G-Mode, then the speed check again.

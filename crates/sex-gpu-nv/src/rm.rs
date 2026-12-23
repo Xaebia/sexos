@@ -70,7 +70,8 @@ pub const CMD_PERF_RATED_TDP_GET_CONTROL: u32 = 0x2080_206e;
 /// `rm.clientActiveMask` u32, `rm.bRegkeyLimitRatedTdp` u8 + pad, `output` u32,
 /// `inputs[5]` u32. NVIDIA: when no power controller is active
 /// (`clientActiveMask == 0`) the RM client asks FORCE_LIMIT, which holds the clocks
-/// at the RATED_TDP point (about base clock). Read only.
+/// at the RATED_TDP point (about base clock). Read only. x17 v628: GSP answers
+/// 0x56 (not supported); use the per-client reads.
 pub const CMD_PERF_RATED_TDP_GET_STATUS: u32 = 0x2080_206d;
 pub const RATED_TDP_CLIENTS: u32 = 5;
 pub const RATED_TDP_STATUS_BYTES: usize = 32;
