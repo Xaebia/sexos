@@ -6,7 +6,7 @@
 use sex_gpu_nv::boot::{Memory, Sizes};
 use sex_gpu_nv::msgq::{self, Queues, ELEM_HDR, MAX_MSG, MAX_RPC_PAYLOAD, PAGE, RPC_HDR, RPC_HEADER_VERSION, RPC_SIGNATURE};
 use sex_gpu_nv::regs::{self, falcon as F};
-use sex_gpu_nv::rm::{
+use sex_gpu_nv::rm::{CMD_PERF_RATED_TDP_GET_CONTROL, CMD_PERF_RATED_TDP_GET_STATUS, RATED_TDP_STATUS_BYTES, 
     self, Session, CLIENT, CMD_INTERNAL_PERF_BOOST_SET_2X, CONTROL_HDR, FN_GSP_RM_CONTROL,
     PERF_BOOST_DURATION_INFINITE, PERF_BOOST_DURATION_MAX, PERF_BOOST_FLAG_BOOST,
     PERF_BOOST_FLAG_CLEAR, PERF_BOOST_SET_2X_SIZE, SUBDEVICE, CMD_PERF_SET_POWERSTATE,
@@ -233,6 +233,47 @@ fn session_set_power_source_sends_ac_or_battery() {
     assert_eq!(sim.seen_controls.len(), 3);
     assert_eq!(sim.seen_controls[0], (CLIENT, SUBDEVICE, CMD_PERF_SET_POWERSTATE, vec![0, 0, 0, 0]));
     assert_eq!(sim.seen_controls[1], (CLIENT, SUBDEVICE, CMD_PERF_SET_POWERSTATE, vec![1, 0, 0, 0]));
+}
+
+#[test]
+fn session_reads_rated_tdp_without_changing_it() {
+    let l = msgq::shared_layout();
+    let sizes = Sizes {
+        booter: PAGE,
+        rm_image: PAGE,
+        radix3_l2: PAGE,
+        signature: PAGE,
+        bootloader: PAGE,
+        shm: l.total,
+        fwsec_max: PAGE,
+    };
+    let mut pool = vec![0u8; sizes.total()];
+    let mut scratch = vec![0u8; 2 * MAX_MSG];
+    let mut mem = Memory::carve(&mut pool, 0x1000_0000, &sizes, &mut scratch).unwrap();
+    msgq::init_shared(&mut mem.shm).unwrap();
+    let mut sim = PerfBoostSim {
+        shm_ptr: mem.shm.cpu.as_mut_ptr(),
+        shm_len: mem.shm.cpu.len(),
+        cmd_read: 0,
+        msg_slot: 0,
+        reply_status: 0,
+        seen_controls: Vec::new(),
+    };
+    let mut clk = NoopClock;
+    let mut s = Session::new(&mut mem, 0, 0);
+    s.polls = 10;
+
+    assert_eq!(s.rated_tdp_control(&mut sim, &mut clk, 2), Ok(0));
+    assert_eq!(s.rated_tdp_status(&mut sim, &mut clk), Ok((0, 0, 0, [0; 5])));
+    assert_eq!(sim.seen_controls[0], (CLIENT, SUBDEVICE, CMD_PERF_RATED_TDP_GET_CONTROL, vec![2, 0, 0, 0, 0, 0, 0, 0]));
+    assert_eq!(sim.seen_controls[1], (CLIENT, SUBDEVICE, CMD_PERF_RATED_TDP_GET_STATUS, vec![0; RATED_TDP_STATUS_BYTES]));
+    sim.reply_status = 0x22; // NV_ERR_NOT_SUPPORTED
+    assert_eq!(
+        s.rated_tdp_status(&mut sim, &mut clk),
+        Err(Error::Rm { what: CMD_PERF_RATED_TDP_GET_STATUS, status: 0x22 })
+    );
+    // Only reads: no SET control was sent.
+    assert!(sim.seen_controls.iter().all(|c| c.2 != 0x2080_206f));
 }
 
 // ---------------------------------------------------------------------------

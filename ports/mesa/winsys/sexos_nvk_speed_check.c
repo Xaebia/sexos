@@ -19,7 +19,10 @@
  * Rounds run back to back, so the log shows the clock ramp after idle and any
  * drop from heat or power limits as the card warms up.
  *
- *   run nvk_sexos_speed_check [rounds] [alu_iters]   (default 60 2048)
+ *   run nvk_sexos_speed_check [rounds] [alu_iters] [alu_groups]   (default 60 2048 2560)
+ *
+ * alu_groups below the default runs a light load (e.g. 40 = one 256-thread group
+ * per SM): a power or heat limit lets the clock rise there, a fixed clock cap does not.
  *
  * Receipts: `[nvk.speed] ...`. Exit: 0 done, 10 no GPU, others = failing step.
  * Host build (lavapipe): make -C ports/mesa check-speed-host.
@@ -215,9 +218,11 @@ static uint32_t arg_u32(int argc, char **argv, int i, uint32_t dflt, uint32_t lo
     return v < lo ? lo : v > hi ? hi : (uint32_t)v;
 }
 
+static uint32_t alu_groups = ALU_GROUPS;
+
 static double alu_gflops_of(double ns, uint32_t iters)
 {
-    double fma = (double)ALU_GROUPS * LOCAL_SIZE * iters * ALU_FMA_PER_PASS;
+    double fma = (double)alu_groups * LOCAL_SIZE * iters * ALU_FMA_PER_PASS;
     return ns > 0 ? 2.0 * fma / ns : 0.0;
 }
 
@@ -225,7 +230,7 @@ static double alu_gflops_of(double ns, uint32_t iters)
 static double clock_mhz(const uint32_t *w, double *scratch)
 {
     uint32_t n = 0;
-    for (uint32_t g = 0; g < ALU_GROUPS; g++) {
+    for (uint32_t g = 0; g < alu_groups; g++) {
         const uint32_t *c = w + g * 8u;
         uint64_t c0 = c[0] | (uint64_t)c[1] << 32, c1 = c[2] | (uint64_t)c[3] << 32;
         uint64_t t0 = c[4] | (uint64_t)c[5] << 32, t1 = c[6] | (uint64_t)c[7] << 32;
@@ -239,6 +244,7 @@ int main(int argc, char **argv)
 {
     const uint32_t rounds = arg_u32(argc, argv, 1, 60, 1, MAX_ROUNDS);
     const uint32_t iters = arg_u32(argc, argv, 2, 2048, 16, 1u << 20);
+    alu_groups = arg_u32(argc, argv, 3, ALU_GROUPS, 1, ALU_GROUPS);
 
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -282,9 +288,9 @@ int main(int argc, char **argv)
     const uint32_t ts_bits = qf[family].timestampValidBits;
     const double ts_period = props.limits.timestampPeriod;
     printf(TAG " device name=\"%s\" vendor=%#x id=%#x ts_period_ns=%.3f ts_bits=%u rounds=%u alu_iters=%u"
-           " sms_assumed=%u\n",
+           " alu_groups=%u sms_assumed=%u\n",
            props.deviceName, props.vendorID, props.deviceID, ts_period, ts_bits, rounds, iters,
-           SM_COUNT);
+           alu_groups, SM_COUNT);
 
     VkPhysicalDeviceShaderClockFeaturesKHR clock_features = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR,
@@ -435,7 +441,7 @@ int main(int argc, char **argv)
             vkCmdBindPipeline(cmd[0], VK_PIPELINE_BIND_POINT_COMPUTE, alu.pipeline);
             vkCmdBindDescriptorSets(cmd[0], VK_PIPELINE_BIND_POINT_COMPUTE, alu.layout, 0, 1, &sets[0], 0, NULL);
             vkCmdPushConstants(cmd[0], alu.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(alu_push), &alu_push);
-            vkCmdDispatch(cmd[0], ALU_GROUPS, 1, 1);
+            vkCmdDispatch(cmd[0], alu_groups, 1, 1);
         } else {
             vkCmdBindPipeline(cmd[1], VK_PIPELINE_BIND_POINT_COMPUTE, mem.pipeline);
             vkCmdBindDescriptorSets(cmd[1], VK_PIPELINE_BIND_POINT_COMPUTE, mem.layout, 0, 1, &sets[1], 0, NULL);
