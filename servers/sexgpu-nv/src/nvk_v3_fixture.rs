@@ -1202,8 +1202,10 @@ impl<'a> Service<'a> {
         use sex_pdx::app_lifecycle as life;
         let lent = self.ensure_watch(caller).map_err(|e| ("watch", e)).and_then(|task| {
             let ring_va = life::lend(caller, ring_page(page) as u64, true).map_err(|e| ("lend_ring", e))?;
-            let status_va =
-                life::lend(caller, status_page(page) as u64, false).map_err(|e| ("lend_status", e))?;
+            let status_va = life::lend(caller, status_page(page) as u64, false).map_err(|e| {
+                take_page_back(caller, ring_va);
+                ("lend_status", e)
+            })?;
             Ok((task, ring_va, status_va))
         });
         match lent {
@@ -1273,6 +1275,7 @@ impl<'a> Service<'a> {
         self.publish_status();
         self.queues.destroy(c.slot);
         self.contexts[k] = None;
+        take_context_back(&c);
         if let Some(idx) = self.client_idx(c.owner_pd) {
             if let Some(client) = self.clients[idx].as_mut() {
                 client.active_contexts = client.active_contexts.saturating_sub(1);
@@ -1979,6 +1982,7 @@ impl<'a> Service<'a> {
             if self.contexts[k].is_some_and(|c| c.owner_pd == caller) {
                 if let Some(c) = self.contexts[k].take() {
                     self.queues.destroy(c.slot);
+                    take_context_back(&c);
                 }
             }
         }
@@ -2022,6 +2026,26 @@ impl<'a> Service<'a> {
         }
         self.close_session(session, bar0, clock, target, "owner_exit");
     }
+}
+
+/// Ends the loans of a context's ring and status page. A program has only
+/// `app_lifecycle::LOANS` of them, and the lane's next program gets the same two pages.
+/// After the program's exit the kernel has ended them already; its refusal is fine.
+fn take_context_back(c: &Context) {
+    take_page_back(c.owner_pd, c.ring_va);
+    take_page_back(c.owner_pd, c.status_va);
+}
+
+fn take_page_back(caller: u32, va: u64) {
+    use sex_pdx::app_lifecycle as life;
+    for _ in 0..64 {
+        // RETRY: the kernel's table was in use.
+        if life::take_back(caller, va) != Err(life::RETRY) {
+            return;
+        }
+        sex_pdx::sys_yield();
+    }
+    log!("{} phase=loan_kept caller={} va={:#x}", LABEL, caller, va);
 }
 
 /// Which lane takes a v3 call: the caller's own lane; an Open goes to the

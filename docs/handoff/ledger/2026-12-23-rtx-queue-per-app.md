@@ -44,6 +44,10 @@ froze for good. Two causes:
   faulted channel is now left alone until that recovery is over (`phase=lane_recovery`) and
   then only freed, as Linux does. RESET_CHANNEL and CLEAR_FAULTED_BIT are gone too.
 
+Closing a session or context now ends the loans of its ring and status pages. Before, a
+program could open four sessions in one run and the fifth was refused (its 16 loans were
+used up), and it still saw the pages that the lane's next program got.
+
 Also: a lane that owes work and stands still for 1 s gets its doorbell rung again
 (`phase=lane_stalled`); after 10 s its programs are told and the lane is rebuilt
 (`phase=lane_lost`). `phase=schedule` prints the runlist registers and every lane's channel
