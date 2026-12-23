@@ -284,7 +284,10 @@ impl Net {
                 Err(e) => self.fail(load, e),
             }
         }
-        self.cache.save(window, Some(wall()));
-        !self.going.is_empty() || !self.shared().asks.is_empty()
+        // Nothing may run after the last load ends, so the index is written then; while
+        // loads go on, at most every few seconds.
+        let busy = !self.going.is_empty() || !self.shared().asks.is_empty();
+        self.cache.save(window, if busy { Some(wall()) } else { None });
+        busy
     }
 }

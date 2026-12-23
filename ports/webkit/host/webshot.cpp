@@ -67,6 +67,8 @@ static const char videoPage[] =
     "v.onerror=function(){document.title='video failed '+(v.error&&v.error.code)};"
     "v.onloadedmetadata=function(){document.title='video '+v.videoWidth+'x'+v.videoHeight+' '+v.duration};"
     "v.onplaying=function(){document.title+=' playing'};"
+    "v.onplay=function(){console.log('video play event')};"
+    "setTimeout(function(){console.log('video state paused='+v.paused+' ready='+v.readyState+' net='+v.networkState+' time='+v.currentTime+' ended='+v.ended)},1500);"
     "v.play().catch(function(e){document.title+=' refused '+e.name})</script>";
 static int mediaOpened, mediaPlaying, mediaClosed;
 static uint64_t mediaOpen(void*, const char* url, const char*)
@@ -245,6 +247,7 @@ int main(int argc, char** argv)
             break;
         usleep(2000);
     }
+    printf("[webshot] video host asked to play=%d opened=%d closed=%d\n", mediaPlaying, mediaOpened, mediaClosed);
     sexos_web_view_paint(view, pixels, width, height, stride);
     unsigned green = 0;
     for (int y = 0; y < height; ++y) {

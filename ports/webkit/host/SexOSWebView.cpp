@@ -200,7 +200,8 @@ PageConfiguration pageConfiguration(sexos_web_view& view)
 {
     // WebCore's empty set for the many clients a browser view does not need (speech,
     // payment, model players); ours for the ones that make a page live.
-    auto configuration = pageConfigurationWithEmptyClients(std::nullopt, PAL::SessionID::defaultSessionID());
+    auto configuration = pageConfigurationWithEmptyClients(PageIdentifier::generate(), PAL::SessionID::defaultSessionID());
+    // (A page without an identifier gets no media session manager, and play() never starts.)
     configuration.chromeClient = makeUniqueRef<ChromeClientSexOS>(view);
     configuration.editorClient = makeUniqueRef<EditorClientSexOS>(view);
     configuration.progressTrackerClient = makeUniqueRef<ProgressClient>(view);
