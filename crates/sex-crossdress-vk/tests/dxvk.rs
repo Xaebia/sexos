@@ -22,7 +22,7 @@ use support::skip;
 
 /// `input`: (after how many asks, message, wParam, lParam), what the person at the host's
 /// window does; `asks` counts the cell's USER32 asking for input.
-struct Program { text: Vec<u8>, bridge: Bridge, vulkan: support::Host, t0: std::time::Instant, input: std::collections::VecDeque<(u32, u32, u64, u64)>, asks: u32, stubs: Vec<String>, live: bool, deadline: Option<std::time::Instant>, presents: u32, last: usize, counts: std::collections::BTreeMap<usize, u32>, recent: std::collections::VecDeque<usize>, sound: Option<(u64, u64)>, sound_rate: u64, again: bool, asked_again: bool, agains: u32 }
+struct Program { text: Vec<u8>, bridge: Bridge, vulkan: support::Host, t0: std::time::Instant, input: std::collections::VecDeque<(u32, u32, u64, u64)>, asks: u32, stubs: Vec<String>, live: bool, deadline: Option<std::time::Instant>, presents: u32, last: usize, counts: std::collections::BTreeMap<usize, u32>, recent: std::collections::VecDeque<usize>, sound: Option<(u64, u64)>, sound_rate: u64, again: bool, asked_again: bool, agains: u32, display_asks: u32 }
 
 impl sex_crossdress::process::Host for Program {
     fn output(&mut self, _: u32, b: &[u8]) {
@@ -45,12 +45,24 @@ impl sex_crossdress::process::Host for Program {
                 if self.live { println!("[vk.stub] {} at {} ms", self.stubs.last().unwrap(), self.t0.elapsed().as_millis()); }
                 return 0;
             }
+            if args[0] == 6 {
+                // A window call the cell's user32 reports (see `trace` in user32.c).
+                let mut name = [0u8; 32];
+                let n = (0..32).take_while(|&i| cell.read_user(args[1] + i as u64, &mut name[i..i + 1]).is_some() && name[i] != 0).count();
+                if self.live { println!("[vk.win] {} hwnd={:#x} a={} b={} c={} d={:#x} presents={} at {} ms", String::from_utf8_lossy(&name[..n]), args[2] >> 32, args[2] as u32 as i32, (args[3] >> 48) as u16 as i16, (args[3] >> 32) as u16 as i16, args[3] as u32, self.presents, self.t0.elapsed().as_millis()); }
+                return 0;
+            }
             if args[0] == 3 {
                 // Every other ask for the display size is made twice: lavapipe never makes a
                 // Vulkan wait come back early, so this is what tests a host call made again.
                 self.asked_again = !self.asked_again;
                 if self.asked_again { self.again = true; self.agains += 1; }
-                return 1280 << 32 | 720 << 16 | 60;
+                // CROSSDRESS_TEST_DISPLAY=WxH: the size the first ask gets; later asks
+                // get the surface's size (see support).
+                let size = |name: &str| std::env::var(name).ok().and_then(|v| { let (w, h) = v.split_once('x')?; Some((w.parse::<u64>().ok()?, h.parse::<u64>().ok()?)) });
+                self.display_asks += 1;
+                let (w, h) = (if self.display_asks == 1 { size("CROSSDRESS_TEST_DISPLAY") } else { None }).or(size("CROSSDRESS_TEST_SURFACE")).unwrap_or((1280, 720));
+                return w << 32 | h << 16 | 60;
             }
             // Sound: the test takes frames at the pace a sound card would, and counts them.
             if args[0] == 5 {
@@ -173,7 +185,7 @@ fn run(exe_name: &str, tag: &str, input: &[(u32, u32, u64, u64)], game: Option<G
     let mut bridge = Bridge::new();
     // Wine processes have threads: Vulkan waits must let them run.
     bridge.poll_waits = true;
-    let mut program = Program { text: Vec::new(), bridge, vulkan, t0: std::time::Instant::now(), input: input.iter().copied().collect(), asks: 0, stubs: Vec::new(), live: game.is_some(), deadline: None, presents: 0, last: 0, counts: Default::default(), recent: Default::default(), sound: None, sound_rate: 0, again: false, asked_again: false, agains: 0 };
+    let mut program = Program { text: Vec::new(), bridge, vulkan, t0: std::time::Instant::now(), input: input.iter().copied().collect(), asks: 0, stubs: Vec::new(), live: game.is_some(), deadline: None, presents: 0, last: 0, counts: Default::default(), recent: Default::default(), sound: None, sound_rate: 0, again: false, asked_again: false, agains: 0, display_asks: 0 };
     if game.is_some() {
         let seconds = std::env::var("CROSSDRESS_GAME_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
         program.deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(seconds));

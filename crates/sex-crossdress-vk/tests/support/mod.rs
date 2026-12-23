@@ -14,7 +14,12 @@ impl Platform for Host {
     fn proc_addr(&mut self, instance: u64, name: &CStr) -> usize { unsafe { (self.get)(instance, name.as_ptr()) } }
     fn surface_extension(&self) -> Option<&'static CStr> { self.surface }
     // The headless surface has no size: the size of the test's display.
-    fn surface_extent(&mut self) -> Option<(u32, u32)> { Some((1280, 720)) }
+    // CROSSDRESS_TEST_SURFACE=WxH: a surface of another size than the first display size
+    // (a host window that was resized after the program started).
+    fn surface_extent(&mut self) -> Option<(u32, u32)> {
+        let e = std::env::var("CROSSDRESS_TEST_SURFACE").ok().and_then(|v| { let (w, h) = v.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) });
+        Some(e.unwrap_or((1280, 720)))
+    }
     fn create_surface(&mut self, instance: u64, hinstance: u64, hwnd: u64) -> Result<u64, i32> {
         self.window = (hinstance, hwnd);
         // VkHeadlessSurfaceCreateInfoEXT { sType = 1000256000, pNext, flags }.

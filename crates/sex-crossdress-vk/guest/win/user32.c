@@ -21,6 +21,16 @@ typedef unsigned long long (*host_call_t)(unsigned long long, unsigned long long
 #define HOST ((host_call_t)0x7FF7FFF00250ULL)
 #define HOST_NEXT_MESSAGE 1
 #define HOST_DISPLAY 3
+#define HOST_TRACE 6
+// The first calls that make, move, size, show or end a window or change the display
+// mode go to the host's log: what a program does to its window between two frames.
+static volatile LONG traced;
+static void trace(const char *what, HWND h, int a, int b, int c, int d)
+{
+    if (traced >= 160) return;
+    traced++;
+    HOST(HOST_TRACE, (unsigned long long)(ULONG_PTR)what, (unsigned long long)(ULONG_PTR)h << 32 | (unsigned)a, ((unsigned long long)(unsigned short)b << 48) | ((unsigned long long)(unsigned short)c << 32) | (unsigned)d);
+}
 struct host_message { UINT message; UINT reserved; WPARAM wparam; LPARAM lparam; };
 
 #define WINDOWS 32
@@ -140,6 +150,7 @@ HWND WINAPI CreateWindowExW(DWORD exstyle, LPCWSTR cls, LPCWSTR name, DWORD styl
             return 0;
         }
     }
+    trace("CreateWindowEx", hwnd, x, w, h, (int)style);
     if (!foreground) foreground = hwnd;
     return hwnd;
 }
@@ -153,6 +164,7 @@ HWND WINAPI CreateWindowExA(DWORD exstyle, LPCSTR cls, LPCSTR name, DWORD style,
 }
 BOOL WINAPI DestroyWindow(HWND h)
 {
+    trace("DestroyWindow", h, 0, 0, 0, 0);
     if (!find(h)) { SetLastError(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     call_proc(h, WM_DESTROY, 0, 0);
     call_proc(h, WM_NCDESTROY, 0, 0);
@@ -184,6 +196,7 @@ BOOL WINAPI GetClientRect(HWND h, LPRECT r)
 BOOL WINAPI AdjustWindowRectEx(LPRECT r, DWORD style, BOOL menu, DWORD exstyle) { (void)style; (void)menu; (void)exstyle; return r != 0; }
 BOOL WINAPI MoveWindow(HWND h, int x, int y, int cx, int cy, BOOL repaint)
 {
+    trace("MoveWindow", h, x, cx, cy, y);
     (void)repaint;
     struct window *w = find(h);
     if (!w) { SetLastError(ERROR_INVALID_WINDOW_HANDLE); return 0; }
@@ -193,6 +206,7 @@ BOOL WINAPI MoveWindow(HWND h, int x, int y, int cx, int cy, BOOL repaint)
 }
 BOOL WINAPI SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)
 {
+    trace("SetWindowPos", h, x, cx, cy, (int)flags);
     (void)after;
     struct window *w = find(h);
     if (!w) { SetLastError(ERROR_INVALID_WINDOW_HANDLE); return 0; }
@@ -236,6 +250,7 @@ static LONG_PTR set_long(HWND h, int index, LONG_PTR v)
     LONG_PTR *s = slot(w, index);
     if (!s) { SetLastError(ERROR_INVALID_INDEX); return 0; }
     old = *s; *s = v;
+    if (index == GWL_STYLE || index == GWL_EXSTYLE) trace("SetWindowLong", h, index, 0, 0, (int)v);
     return old;
 }
 LONG WINAPI GetWindowLongW(HWND h, int i) { return (LONG)get_long(h, i); }
@@ -359,6 +374,7 @@ LRESULT WINAPI CallWindowProcA(WNDPROC proc, HWND h, UINT msg, WPARAM wp, LPARAM
 // The first show tells the window what a new window on Windows is told.
 BOOL WINAPI ShowWindow(HWND h, int how)
 {
+    trace("ShowWindow", h, how, 0, 0, 0);
     struct window *w = find(h);
     if (!w) return 0;
     int was = w->shown;
@@ -463,6 +479,7 @@ BOOL WINAPI EnumDisplaySettingsW(LPCWSTR device, DWORD mode, DEVMODEW *dm)
 // the display cannot do.
 LONG WINAPI ChangeDisplaySettingsExW(LPCWSTR device, DEVMODEW *dm, HWND h, DWORD flags, LPVOID param)
 {
+    trace("ChangeDisplaySettingsEx", h, dm ? (int)dm->dmPelsWidth : -1, dm ? (int)dm->dmPelsHeight : -1, 0, (int)flags);
     (void)device; (void)h; (void)flags; (void)param;
     if (!dm) return DISP_CHANGE_SUCCESSFUL;
     if ((dm->dmFields & DM_PELSWIDTH) && dm->dmPelsWidth != crossdress_display[0]) return DISP_CHANGE_BADMODE;

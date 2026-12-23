@@ -152,19 +152,28 @@ fn frame_shown() {
     }
 }
 
+/// Time in the two host parts of showing a frame since the last cost line: the copy
+/// into the window's pixels and the window's show call.
+static COPY_US: AtomicU64 = AtomicU64::new(0);
+static SHOW_US: AtomicU64 = AtomicU64::new(0);
+
 /// A presented frame (B8G8R8A8 rows `stride` bytes apart) into this program's window.
 unsafe extern "C" fn present(user: *mut c_void, bgra: *const u32, w: u32, h: u32, stride: u32) -> bool {
     let window = unsafe { &mut *(user as *mut Window) };
     let (ww, wh) = window.size();
     let (w, h) = ((w as usize).min(ww), (h as usize).min(wh));
     if bgra.is_null() || w == 0 || h == 0 || (stride as usize) < w * 4 { return false; }
+    let began = std::time::Instant::now();
     let page = window.pixels();
     if page.len() < w * h { return false; }
     for y in 0..h {
         let row = unsafe { core::slice::from_raw_parts((bgra as *const u8).add(y * stride as usize) as *const u32, w) };
         page[y * w..(y + 1) * w].copy_from_slice(row);
     }
+    let copied = began.elapsed().as_micros() as u64;
     window.show_pixels(w, h);
+    SHOW_US.fetch_add(began.elapsed().as_micros() as u64 - copied, Relaxed);
+    COPY_US.fetch_add(copied, Relaxed);
     FRAMES.fetch_add(1, Relaxed);
     frame_shown();
     take_window_events(window);
@@ -369,7 +378,7 @@ impl Cost {
         let mut top: Vec<usize> = (0..self.by.len()).filter(|&i| self.by[i].0 != 0).collect();
         top.sort_by_key(|&i| core::cmp::Reverse(self.by[i].1));
         let top: Vec<String> = top.iter().take(3).map(|&i| format!("{}:{}/{}/{}", command_name(i as u64).trim_end_matches('\0'), self.by[i].0, self.by[i].1, self.by[i].2)).collect();
-        log(&format!("[crossdress.vk.cost] calls={} vk_us={} top={} lends={} lend_pages={} lend_us={}", self.calls, self.us, top.join(","), self.lends, self.lend_pages, self.lend_us));
+        log(&format!("[crossdress.vk.cost] calls={} vk_us={} top={} lends={} lend_pages={} lend_us={} copy_us={} show_us={}", self.calls, self.us, top.join(","), self.lends, self.lend_pages, self.lend_us, COPY_US.swap(0, Relaxed), SHOW_US.swap(0, Relaxed)));
         *self = Cost { window: Some(std::time::Instant::now()), by: core::mem::take(&mut self.by), frame: self.frame, frame_calls: self.frame_calls, frame_us: self.frame_us, frame_worst: self.frame_worst, ..Cost::default() };
         self.by.iter_mut().for_each(|c| *c = (0, 0, 0));
     }
@@ -418,6 +427,15 @@ impl Host for Program {
                     let mut frames = [[0i16; 2]; 1024];
                     for (f, b) in frames[..n].iter_mut().zip(bytes.chunks_exact(4)) { *f = [i16::from_le_bytes([b[0], b[1]]), i16::from_le_bytes([b[2], b[3]])]; }
                     return sound.write(&frames[..n]) as u64;
+                }
+                // A window call the cell's user32 reports (the first ones only): name,
+                // window, and four numbers (see `trace` in user32.c).
+                6 => {
+                    let mut name = [0u8; 32];
+                    let len = (0..32).take_while(|&i| cell.read_user(args[1] + i as u64, &mut name[i..i + 1]).is_some() && name[i] != 0).count();
+                    log(&format!("[crossdress.vk.win] {} hwnd={:#x} a={} b={} c={} d={:#x} at_ms={}", String::from_utf8_lossy(&name[..len]), args[2] >> 32, args[2] as u32 as i32,
+                        (args[3] >> 48) as u16 as i16, (args[3] >> 32) as u16 as i16, args[3] as u32, sex_std::sex_pdx::get_ticks().saturating_sub(self.t0)));
+                    return 0;
                 }
                 // The next input message.
                 1 => {

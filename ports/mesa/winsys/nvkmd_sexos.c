@@ -91,7 +91,7 @@ ctx_wait_point(struct nvkmd_sexos_ctx *ctx, struct vk_object_base *log_obj, uint
    while (!sexos_nvk3_passed(&ctx->ctx.writer, point)) {
       if (sexos_nvk3_lost(&ctx->ctx.writer))
          return vk_errorf(log_obj, VK_ERROR_DEVICE_LOST, "GPU context lost");
-      if (dev->service->wait_point(dev->service->user, context, point, UINT64_MAX) ==
+      if (dev->service->wait_point(dev->service->user, context, point, NVKMD_SEXOS_WAIT_STEP_NS) ==
           SEXOS_NVK_WAIT_LOST)
          return vk_errorf(log_obj, VK_ERROR_DEVICE_LOST, "GPU context lost");
    }
@@ -974,8 +974,13 @@ nvkmd_sexos_sync_wait_many(struct vk_device *device, uint32_t wait_count,
        * be what ends the wait, so look again shortly. */
       const uint32_t open = wait_count - done;
       if (block_on != NULL && blockable == open && (!any || open == 1)) {
+         /* Ask in short steps and look again: on the x17 a long wait in the
+          * service ended up to 20 ms after the work did (the present path's
+          * fence wait, about 30 times a second in a game), while 1 ms asks
+          * came back at once. The loop above ends the wait either way. */
          const uint64_t left = abs_timeout_ns == UINT64_MAX ? UINT64_MAX : abs_timeout_ns - now;
-         service->wait_point(service->user, block_on->context, block_point, left);
+         service->wait_point(service->user, block_on->context, block_point,
+                             left < NVKMD_SEXOS_WAIT_STEP_NS ? left : NVKMD_SEXOS_WAIT_STEP_NS);
       } else {
          service->yield(service->user);
       }

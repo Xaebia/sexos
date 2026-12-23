@@ -27,6 +27,8 @@ struct nvkmd_sexos_ctx {
 };
 
 struct nvkmd_sexos_mem;
+/* Longest single wait asked of the service; a longer wait is asked again. */
+#define NVKMD_SEXOS_WAIT_STEP_NS 1000000ull
 #define NVKMD_SEXOS_IDLE_MEMS 8
 #define NVKMD_SEXOS_IDLE_MAX_B (UINT64_C(16) << 20)
 
