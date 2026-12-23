@@ -1499,7 +1499,7 @@ impl<'a> Service<'a> {
                 );
                 return v3::WAIT_AGAIN;
             }
-            let rem = WAIT_BOUND_MS.saturating_sub(elapsed).min(20);
+            let rem = WAIT_BOUND_MS.saturating_sub(elapsed).min(1);
             if !self.wait_step(bar0, clock, rem) {
                 return v3::LOST;
             }
