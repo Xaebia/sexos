@@ -59,6 +59,12 @@ pub const CALLBACKS: u32 = 32;
 /// The callback the guest vulkan-1.dll calls (crates/sex-crossdress-vk): RCX = command
 /// number, RDX = address of the argument slots. Its address is part of that DLL.
 pub const VULKAN_CALLBACK: u32 = 31;
+/// The callback the cell's own USER32.dll calls (crates/sex-crossdress-vk/guest/win):
+/// RCX = 1: the next input message of the host's window into the 24 bytes at RDX
+/// (message u32, pad u32, wParam u64, lParam u64), 1 when there was one; RCX = 3: the
+/// display as width << 32 | height << 16 | hertz (0: unknown). Its address is part of
+/// that DLL.
+pub const WINDOW_CALLBACK: u32 = 30;
 const FIRST_IMPORT: u64 = FIRST_CALLBACK + CALLBACKS as u64;
 /// The shim: loads XMM0-XMM3 from [R11] and jumps to R10, so a host call can pass
 /// `double` and `float` arguments (Windows x64 passes them by position in XMM0-XMM3).

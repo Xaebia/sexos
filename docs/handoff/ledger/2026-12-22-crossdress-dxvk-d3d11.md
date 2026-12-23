@@ -49,3 +49,25 @@ driver through the bridge. Proven on the test host (lavapipe); not yet on the x1
 - x17 command: `run crossdress-vk --wine /data/crossdress-win /data/crossdress-win/d3d11_triangle.exe`,
   pass = `[crossdress.vk.out] [d3d11.triangle] PASS triangle=1 frames=8` and
   `[crossdress.vk.stop] reason=exited code=0x0`. Not run yet.
+
+## Message loop and input
+
+- The cell's `USER32.dll` now has window classes (`RegisterClass*`), `WM_NCCREATE` /
+  `WM_CREATE` / `WM_DESTROY`, the first-show messages, one message queue for the
+  process (`PeekMessage`, `GetMessage`, `PostMessage`, `PostQuitMessage`,
+  `DispatchMessage`, `SendMessage`, `DefWindowProc`), key and cursor state
+  (`GetKeyState`, `GetAsyncKeyState`, `GetCursorPos`), `GetSystemMetrics`, cursor and
+  icon handles, `MessageBox` (answers the default button, shows nothing).
+- Input reaches it through a second host callback, `process::WINDOW_CALLBACK` (30):
+  1 = next input message of the host's window, 3 = the display size.
+- `apps/crossdress-vk` turns its SexOS window's keys, pointer and close into
+  `WM_KEYDOWN`/`WM_KEYUP`/`WM_CHAR`, the mouse messages and `WM_CLOSE` (a program with a
+  message loop gets 3 s to close by itself). The key table for keys beyond the main
+  block is a guess from one known code (right Control 0x61), named in the source.
+- `[crossdress.vk.frames] n= fps= avg_us= max_us= over_17ms= over_33ms=` once a second:
+  the time from one shown frame to the next.
+- `guest/test/d3d11_spin.c`: window class, window procedure, message loop, a turning
+  triangle with `Present(1)`, ends on close or after 600 frames. Host test with
+  scripted input: `PASS frames=7 created=1 sized=1 keys_down=1 keys_up=1 clicks=1 closed=1`.
+- Not there: timers, `WM_PAINT`, child windows, raw input, XInput, clipboard, IME,
+  per-thread queues, window text, cursor shapes, relative mouse mode.

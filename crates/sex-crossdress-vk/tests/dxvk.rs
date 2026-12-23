@@ -8,7 +8,7 @@
 //! headers and a Vulkan loader. SKIPs without them.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use sex_crossdress::cell::Cell;
-use sex_crossdress::process::{Stop, VULKAN_CALLBACK};
+use sex_crossdress::process::{Stop, VULKAN_CALLBACK, WINDOW_CALLBACK};
 use sex_crossdress_vk::cell::CellMem;
 use sex_crossdress_vk::Bridge;
 use std::path::PathBuf;
@@ -20,7 +20,9 @@ mod support;
 use common::native::{Native, NATIVE};
 use support::skip;
 
-struct Program { text: Vec<u8>, bridge: Bridge, vulkan: support::Host, t0: std::time::Instant }
+/// `input`: (after how many asks, message, wParam, lParam), what the person at the host's
+/// window does; `asks` counts the cell's USER32 asking for input.
+struct Program { text: Vec<u8>, bridge: Bridge, vulkan: support::Host, t0: std::time::Instant, input: std::collections::VecDeque<(u32, u32, u64, u64)>, asks: u32 }
 
 impl sex_crossdress::process::Host for Program {
     fn output(&mut self, _: u32, b: &[u8]) { self.text.extend_from_slice(b); }
@@ -28,6 +30,18 @@ impl sex_crossdress::process::Host for Program {
     fn now_ms(&mut self) -> u64 { self.t0.elapsed().as_millis() as u64 }
     fn sleep(&mut self, ms: u32) { std::thread::sleep(std::time::Duration::from_millis(ms as u64)); }
     fn callback(&mut self, n: u32, args: [u64; 4], cell: &mut Cell) -> u64 {
+        if n == WINDOW_CALLBACK {
+            if args[0] != 1 { return 0; }
+            self.asks += 1;
+            let Some(&(after, message, wparam, lparam)) = self.input.front() else { return 0 };
+            if self.asks < after { return 0; }
+            self.input.pop_front();
+            let mut m = [0u8; 24];
+            m[0..4].copy_from_slice(&message.to_le_bytes());
+            m[8..16].copy_from_slice(&wparam.to_le_bytes());
+            m[16..24].copy_from_slice(&lparam.to_le_bytes());
+            return cell.write_user(args[1], &m).is_some() as u64;
+        }
         if n != VULKAN_CALLBACK { return 0; }
         self.bridge.call(&mut CellMem(cell), &mut self.vulkan, args[0], args[1])
     }
@@ -55,13 +69,13 @@ fn build() -> Result<Vec<(String, Vec<u8>)>, String> {
     run("guest/win/build_win.sh", &[tmp.as_os_str(), mingw.as_ref()])?;
     run("guest/test/build_d3d11.sh", &[tmp.as_os_str(), tmp.as_os_str(), mingw.as_ref()])?;
     let mut files = Vec::new();
-    for name in ["vulkan-1.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "d3d11_clear.exe", "d3d11_triangle.exe"] {
+    for name in ["vulkan-1.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "d3d11_clear.exe", "d3d11_triangle.exe", "d3d11_spin.exe"] {
         files.push((name.to_string(), std::fs::read(tmp.join(name)).map_err(|e| format!("{name}: {e}"))?));
     }
     Ok(files)
 }
 
-fn run_program(exe_name: &str, tag: &str) -> Option<(Stop, String, sex_crossdress_vk::Counters)> {
+fn run_program(exe_name: &str, tag: &str, input: &[(u32, u32, u64, u64)]) -> Option<(Stop, String, sex_crossdress_vk::Counters)> {
     if std::env::var_os("CROSSDRESS_WINE_DIR").is_none() { skip(tag, "no CROSSDRESS_WINE_DIR (scripts/fetch_wine_pe.sh)"); return None; }
     let Some(dxvk) = std::env::var_os("CROSSDRESS_DXVK_DIR").map(PathBuf::from) else { skip(tag, "no CROSSDRESS_DXVK_DIR (scripts/fetch_dxvk.sh)"); return None; };
     let files = match build() { Ok(b) => b, Err(why) => { skip(tag, &why); return None; } };
@@ -77,7 +91,7 @@ fn run_program(exe_name: &str, tag: &str) -> Option<(Stop, String, sex_crossdres
         p.nt.add_file(&sex_crossdress::nt::normalize(&format!("C:\\windows\\system32\\{name}")), bytes);
     }
     let Some(mut cpu) = Native::new(&mut p.cell) else { skip(tag, "the guest addresses are taken in this process"); return None; };
-    let mut program = Program { text: Vec::new(), bridge: Bridge::new(), vulkan, t0: std::time::Instant::now() };
+    let mut program = Program { text: Vec::new(), bridge: Bridge::new(), vulkan, t0: std::time::Instant::now(), input: input.iter().copied().collect(), asks: 0 };
     let stop = sex_crossdress::wine::run(&mut p, &mut cpu, &mut program);
     drop(cpu);
     let text = String::from_utf8_lossy(&program.text).into_owned();
@@ -90,7 +104,7 @@ fn run_program(exe_name: &str, tag: &str) -> Option<(Stop, String, sex_crossdres
 
 #[test]
 fn dxvk_clears_and_presents_a_direct3d_11_back_buffer() {
-    let Some((stop, text, c)) = run_program("d3d11_clear.exe", "dxvk") else { return };
+    let Some((stop, text, c)) = run_program("d3d11_clear.exe", "dxvk", &[]) else { return };
     if stop == Stop::Exited(10) { return skip("dxvk", "DXVK finds no usable Vulkan device on this host"); }
     assert_eq!(stop, Stop::Exited(0), "the Direct3D 11 program's checks passed");
     assert!(text.contains("[d3d11.clear] PASS clear=1 frames=4"));
@@ -99,9 +113,26 @@ fn dxvk_clears_and_presents_a_direct3d_11_back_buffer() {
 
 #[test]
 fn dxvk_draws_a_direct3d_11_triangle() {
-    let Some((stop, text, c)) = run_program("d3d11_triangle.exe", "dxvk.triangle") else { return };
+    let Some((stop, text, c)) = run_program("d3d11_triangle.exe", "dxvk.triangle", &[]) else { return };
     if stop == Stop::Exited(10) { return skip("dxvk.triangle", "DXVK finds no usable Vulkan device on this host"); }
     assert_eq!(stop, Stop::Exited(0), "the Direct3D 11 program's checks passed");
     assert!(text.contains("[d3d11.triangle] PASS triangle=1 frames=8"));
+    assert_eq!(c.refused, 0);
+}
+
+/// A program built like a game: window class, window procedure, message loop, a frame
+/// per turn. The host's window sends a key, a click and then a close.
+#[test]
+#[allow(non_snake_case)]
+fn a_direct3d_11_program_with_a_message_loop_gets_input_and_closes() {
+    let (WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN): (u32, u32, u32, u32) = (0x10, 0x100, 0x101, 0x201);
+    let input = [(5, WM_KEYDOWN, 0x41, 0x001E_0001), (5, WM_KEYUP, 0x41, 0xC01E_0001), (8, WM_LBUTTONDOWN, 1, 100 | 50 << 16), (14, WM_CLOSE, 0, 0)];
+    let Some((stop, text, c)) = run_program("d3d11_spin.exe", "dxvk.spin", &input) else { return };
+    if stop == Stop::Exited(10) { return skip("dxvk.spin", "DXVK finds no usable Vulkan device on this host"); }
+    assert_eq!(stop, Stop::Exited(0), "the Direct3D 11 program's checks passed");
+    let line = text.lines().find(|l| l.starts_with("[d3d11.spin] PASS")).expect("the program's result line");
+    assert!(line.contains(" created=1 sized=1 keys_down=1 keys_up=1 clicks=1 closed=1"), "{line}");
+    let frames: u32 = line.split("frames=").nth(1).and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).unwrap();
+    assert!((5..600).contains(&frames), "the close ended the loop early: {frames} frames");
     assert_eq!(c.refused, 0);
 }

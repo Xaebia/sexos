@@ -26,7 +26,7 @@ mod nvk_platform;
 use drag_vmm::memory::{self, Ram};
 use drag_vmm::vmm::Vcpu;
 use sex_crossdress::cell::Cell;
-use sex_crossdress::process::{Host, Stop, WinProcess, VULKAN_CALLBACK};
+use sex_crossdress::process::{Host, Stop, WinProcess, VULKAN_CALLBACK, WINDOW_CALLBACK};
 use sex_crossdress_vk::cell::CellMem;
 use sex_crossdress_vk::{Bridge, Platform};
 use sex_libc as _;
@@ -121,6 +121,32 @@ fn stage(i: u64) {
     log(&format!("[crossdress.vk.stage] {}", STAGES[i as usize]));
 }
 
+/// Frame times: the time from one shown frame to the next, summed up once a second as
+/// `[crossdress.vk.frames]` (the lane's 60 fps proof reads these lines).
+struct FrameTimes { start: std::time::Instant, last_us: u64, window_us: u64, n: u64, sum_us: u64, max_us: u64, over_17ms: u64, over_33ms: u64 }
+static FRAME_TIMES: std::sync::Mutex<Option<FrameTimes>> = std::sync::Mutex::new(None);
+
+fn frame_shown() {
+    let Ok(mut guard) = FRAME_TIMES.lock() else { return };
+    let t = guard.get_or_insert_with(|| FrameTimes { start: std::time::Instant::now(), last_us: 0, window_us: 0, n: 0, sum_us: 0, max_us: 0, over_17ms: 0, over_33ms: 0 });
+    let now = t.start.elapsed().as_micros() as u64;
+    if t.last_us != 0 {
+        let d = now - t.last_us;
+        t.n += 1;
+        t.sum_us += d;
+        t.max_us = t.max_us.max(d);
+        // One and two refreshes of a 60 Hz display, with a little slack.
+        t.over_17ms += (d > 17_000) as u64;
+        t.over_33ms += (d > 33_600) as u64;
+    }
+    t.last_us = now;
+    if now - t.window_us >= 1_000_000 && t.n > 0 {
+        let span = now - t.window_us;
+        log(&format!("[crossdress.vk.frames] n={} fps={} avg_us={} max_us={} over_17ms={} over_33ms={}", t.n, t.n * 1_000_000 / span, t.sum_us / t.n, t.max_us, t.over_17ms, t.over_33ms));
+        (t.window_us, t.n, t.sum_us, t.max_us, t.over_17ms, t.over_33ms) = (now, 0, 0, 0, 0, 0);
+    }
+}
+
 /// A presented frame (B8G8R8A8 rows `stride` bytes apart) into this program's window.
 unsafe extern "C" fn present(user: *mut c_void, bgra: *const u32, w: u32, h: u32, stride: u32) -> bool {
     let window = unsafe { &mut *(user as *mut Window) };
@@ -135,10 +161,96 @@ unsafe extern "C" fn present(user: *mut c_void, bgra: *const u32, w: u32, h: u32
     }
     window.show_pixels(w, h);
     FRAMES.fetch_add(1, Relaxed);
-    while let Some(e) = window.poll() {
-        if matches!(e, Event::Close) { CLOSED.store(1, Relaxed); }
-    }
+    frame_shown();
+    take_window_events(window);
     CLOSED.load(Relaxed) == 0
+}
+
+/// Input for the Windows program, as Windows messages (message, wParam, lParam), from
+/// this program's window. The cell's USER32.dll fetches them through WINDOW_CALLBACK.
+static INPUT: std::sync::Mutex<std::collections::VecDeque<(u32, u64, u64)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+/// Set once the cell's USER32 asked for input: the program has a message loop, so
+/// closing the window is first a WM_CLOSE it can answer.
+static HAS_MESSAGE_LOOP: AtomicU64 = AtomicU64::new(0);
+/// When the person closed the window (ms since start, 0: not yet).
+static CLOSE_ASKED_MS: AtomicU64 = AtomicU64::new(0);
+/// How long a program gets to end by itself after WM_CLOSE.
+const CLOSE_GRACE_MS: u64 = 3000;
+
+const WM_CLOSE: u32 = 0x10;
+const WM_KEYDOWN: u32 = 0x100;
+const WM_KEYUP: u32 = 0x101;
+const WM_CHAR: u32 = 0x102;
+const WM_MOUSEMOVE: u32 = 0x200;
+const WM_MOUSEWHEEL: u32 = 0x20A;
+
+/// The Windows virtual-key code for a SexOS key code. SexOS key codes are PC scan codes
+/// for the main block; the keys beyond it are mapped both as the scan codes they share
+/// with the numpad and as the Linux-style codes Input uses for right Control (0x61) and
+/// its neighbours. That second half is a guess from that one known code, named here.
+fn virtual_key(code: u8, keypad: bool) -> u64 {
+    const ROWS: [(u8, &[u8]); 4] = [(0x02, b"1234567890"), (0x10, b"QWERTYUIOP"), (0x1E, b"ASDFGHJKL"), (0x2C, b"ZXCVBNM")];
+    for (first, keys) in ROWS {
+        if code >= first && ((code - first) as usize) < keys.len() { return keys[(code - first) as usize] as u64; }
+    }
+    if (0x3B..=0x44).contains(&code) { return 0x70 + (code - 0x3B) as u64; } // F1..F10
+    if keypad {
+        match code {
+            0x47..=0x49 => return 0x67 + (code - 0x47) as u64, 0x4B..=0x4D => return 0x64 + (code - 0x4B) as u64,
+            0x4F..=0x51 => return 0x61 + (code - 0x4F) as u64, 0x52 => return 0x60, 0x53 => return 0x6E, _ => {}
+        }
+    }
+    match code {
+        0x01 => 0x1B, 0x0C => 0xBD, 0x0D => 0xBB, 0x0E => 0x08, 0x0F => 0x09, 0x1A => 0xDB, 0x1B => 0xDD, 0x1C | 0x60 => 0x0D,
+        0x1D | 0x61 => 0x11, 0x27 => 0xBA, 0x28 => 0xDE, 0x29 => 0xC0, 0x2A | 0x36 => 0x10, 0x2B => 0xDC, 0x33 => 0xBC, 0x34 => 0xBE,
+        0x35 => 0xBF, 0x37 => 0x6A, 0x38 | 0x64 => 0x12, 0x39 => 0x20, 0x3A => 0x14, 0x45 => 0x90, 0x46 => 0x91, 0x4A => 0x6D, 0x4E => 0x6B,
+        0x57 => 0x7A, 0x58 => 0x7B,
+        0x47 | 0x66 => 0x24, 0x48 | 0x67 => 0x26, 0x49 | 0x68 => 0x21, 0x4B | 0x69 => 0x25, 0x4D | 0x6A => 0x27,
+        0x4F | 0x6B => 0x23, 0x50 | 0x6C => 0x28, 0x51 | 0x6D => 0x22, 0x52 | 0x6E => 0x2D, 0x53 | 0x6F => 0x2E,
+        _ => 0,
+    }
+}
+
+/// Takes what happened at this program's window: input becomes Windows messages for
+/// the cell; closing the window ends a program without a message loop at once and asks
+/// one with a message loop to close (WM_CLOSE), ending it after a grace time.
+fn take_window_events(window: &mut Window) {
+    use sex_std::sex_pdx::app_pointer::Kind;
+    let Ok(mut q) = INPUT.lock() else { return };
+    let mut push = |m: u32, w: u64, l: u64| { if q.len() < 256 { q.push_back((m, w, l)); } };
+    while let Some(e) = window.poll() {
+        match e {
+            Event::Close => {
+                if HAS_MESSAGE_LOOP.load(Relaxed) == 0 { CLOSED.store(1, Relaxed); }
+                else if CLOSE_ASKED_MS.load(Relaxed) == 0 { CLOSE_ASKED_MS.store(sex_std::sex_pdx::get_ticks().max(1), Relaxed); push(WM_CLOSE, 0, 0); }
+            }
+            Event::Key(k) | Event::KeyUp(k) => {
+                let down = matches!(e, Event::Key(_));
+                let vk = virtual_key(k.code, k.keypad);
+                // lParam: repeat count 1, scan code, and for a release the two top bits.
+                let l = 1 | (k.code as u64) << 16 | if down { 0 } else { 0xC000_0000 };
+                if vk != 0 { push(if down { WM_KEYDOWN } else { WM_KEYUP }, vk, l); }
+                if down { if let Some(c) = k.char() { push(WM_CHAR, c as u64, l); } }
+            }
+            Event::Pointer(p) => {
+                // MK_LBUTTON 1, MK_RBUTTON 2, MK_SHIFT 4, MK_CONTROL 8, MK_MBUTTON 0x10.
+                let held = (p.buttons & 1) as u64 | ((p.buttons >> 1) & 1) as u64 * 2 | ((p.buttons >> 2) & 1) as u64 * 0x10 | (p.mods & 1) as u64 * 4 | ((p.mods >> 1) & 1) as u64 * 8;
+                let at = (p.x as u16 as u64) | (p.y as u16 as u64) << 16;
+                match p.kind {
+                    Kind::Move => push(WM_MOUSEMOVE, held, at),
+                    // WM_LBUTTONDOWN 0x201, WM_MBUTTONDOWN 0x207, WM_RBUTTONDOWN 0x204; the release is one more.
+                    Kind::Down { button } => push([0x201, 0x207, 0x204][(button as usize).min(2)], held, at),
+                    Kind::Up { button } => push([0x202, 0x208, 0x205][(button as usize).min(2)], held, at),
+                    Kind::Wheel { steps } => push(WM_MOUSEWHEEL, held | ((steps as i16 * 120) as u16 as u64) << 16, at),
+                    Kind::Leave => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    drop(q);
+    let asked = CLOSE_ASKED_MS.load(Relaxed);
+    if asked != 0 && sex_std::sex_pdx::get_ticks().saturating_sub(asked) > CLOSE_GRACE_MS { CLOSED.store(1, Relaxed); }
 }
 
 #[repr(C)]
@@ -225,6 +337,25 @@ impl Host for Program {
     fn sleep(&mut self, ms: u32) { let _ = sex_std::sex_pdx::sys_wait_self_ticks((ms as u64).clamp(1, 64)); }
     fn keep_going(&mut self) -> bool { SLICES.fetch_add(1, Relaxed); self.lend_error.is_none() && CLOSED.load(Relaxed) == 0 }
     fn callback(&mut self, n: u32, args: [u64; 4], cell: &mut Cell) -> u64 {
+        if n == WINDOW_CALLBACK {
+            let window = unsafe { &mut *self.nvk.window };
+            match args[0] {
+                // The next input message.
+                1 => {
+                    HAS_MESSAGE_LOOP.store(1, Relaxed);
+                    take_window_events(window);
+                    let Some((message, wparam, lparam)) = INPUT.lock().ok().and_then(|mut q| q.pop_front()) else { return 0 };
+                    let mut m = [0u8; 24];
+                    m[0..4].copy_from_slice(&message.to_le_bytes());
+                    m[8..16].copy_from_slice(&wparam.to_le_bytes());
+                    m[16..24].copy_from_slice(&lparam.to_le_bytes());
+                    return cell.write_user(args[1], &m).is_some() as u64;
+                }
+                // The display a full-screen program sees: this window's pixel area.
+                3 => { let (w, h) = window.size(); return (w as u64) << 32 | ((h as u64) & 0xFFFF) << 16 | 60; }
+                _ => return 0,
+            }
+        }
         if n != VULKAN_CALLBACK { return 0; }
         let n = VK_BEGUN.fetch_add(1, Relaxed);
         VK_LAST.store(args[0], Relaxed);

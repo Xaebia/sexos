@@ -25,7 +25,7 @@ llvm-dlltool -m i386:x86-64 -d "$T/kernel32.def" -l "$T/kernel32.lib"
 llvm-dlltool -m i386:x86-64 -d "$T/d3d11.def" -l "$T/d3d11.lib"
 CC=(clang --target=x86_64-w64-mingw32 -O1 -ffreestanding -fno-builtin -fno-stack-protector -mno-stack-arg-probe
     -mno-avx -Wall -Werror -isystem "$INC")
-for p in d3d11_clear d3d11_triangle; do
+for p in d3d11_clear d3d11_triangle d3d11_spin; do
   "${CC[@]}" -c "$p.c" -o "$T/$p.obj"
   "${CC[@]}" -c mem.c -o "$T/mem.obj"
   lld-link /nologo /entry:start /subsystem:console /nodefaultlib /base:0x140000000 /dynamicbase /Brepro \

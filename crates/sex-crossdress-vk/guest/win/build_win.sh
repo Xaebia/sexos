@@ -14,6 +14,8 @@ cat > "$T/kernel32.def" <<'D'
 LIBRARY KERNEL32.dll
 EXPORTS
 SetLastError
+GetTickCount
+Sleep
 D
 llvm-dlltool -m i386:x86-64 -d "$T/kernel32.def" -l "$T/kernel32.lib"
 CC=(clang --target=x86_64-w64-mingw32 -O1 -ffreestanding -fno-builtin -fno-stack-protector -mno-stack-arg-probe
