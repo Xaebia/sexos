@@ -8,7 +8,7 @@ Now:
 - `serve_until_release` keeps a `WAIT_POINT` that must wait in a table (one per client) and
   goes on serving. `Service::finish_waits` answers it on the pass after the completion
   interrupt; `Service::idle` is the loop's sleep while work is in flight (1 ms at most).
-- Status page: the word after `lost` is now `flags`. Bit 0, `STATUS_LIVE`, says the service
+- Status page: the word after `lost` (`reserved` in Rust, `flags` in the winsys) now holds flags. Bit 0, `STATUS_LIVE`, says the service
   keeps `completed` current by itself. Same size and offsets; older programs ignore it, and
   a newer program on an older service reads 0 and calls `WAIT_POINT` as before.
 - The NVK client watches a live page instead of calling: no call and no lock. After 1 s
