@@ -1475,6 +1475,10 @@ jobs:
       run: |
         truncate -s 1G "$RUNNER_TEMP/blank-git.img"
         python3 scripts/git_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-git.img" --out "$RUNNER_TEMP/sexos-runtime/git"
+    - name: bottom (btm) grafts from Patchwork and runs full screen in Term (crossterm + sysinfo on SexOS)
+      run: |
+        truncate -s 1G "$RUNNER_TEMP/blank-tui-ports.img"
+        python3 scripts/tui_ports_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-tui-ports.img" --out "$RUNNER_TEMP/sexos-runtime/tui-ports"
     - name: coreutils (uutils) runs cp, head, tail, sort and wc typed in Spindle
       run: |
         truncate -s 1G "$RUNNER_TEMP/blank-coreutils.img"
