@@ -506,3 +506,317 @@ fn nfsv3_and_nfsv4_loopback_mount_browse_and_read() {
 fn data_len() -> u64 {
     b"NFSv4 compound payload!".len() as u64
 }
+
+#[test]
+fn smb_enforces_signing_dots_page_continuation_and_name_sanitization() {
+    // 1. require_signing=true MUST reject an unsigned TREE_CONNECT response (downgrade bypass).
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let h1 = thread::spawn(move || {
+        let (mut s, _) = l1.accept().unwrap();
+        for step in 0..4 {
+            let req = read_nb(&mut s);
+            let cmd = u16::from_le_bytes([req[12], req[13]]);
+            let msg_id = u64::from_le_bytes(req[24..32].try_into().unwrap());
+            let sess_id = u64::from_le_bytes(req[40..48].try_into().unwrap());
+            match (step, cmd) {
+                (0, CMD_NEGOTIATE) => {
+                    let mut resp = smb2_resp_hdr(cmd, STATUS_SUCCESS, msg_id, 0, 0).to_vec();
+                    let mut body = vec![0u8; 64];
+                    body[0..2].copy_from_slice(&65u16.to_le_bytes());
+                    body[2..4].copy_from_slice(&0x0003u16.to_le_bytes()); // SIGNING_ENABLED | REQUIRED
+                    body[4..6].copy_from_slice(&DIALECT_302.to_le_bytes());
+                    body[32..36].copy_from_slice(&65536u32.to_le_bytes());
+                    resp.extend_from_slice(&body);
+                    write_nb(&mut s, &resp);
+                }
+                (1, CMD_SESSION_SETUP) => {
+                    let mut ch = vec![0u8; 48];
+                    ch[0..8].copy_from_slice(b"NTLMSSP\0");
+                    ch[8..12].copy_from_slice(&2u32.to_le_bytes());
+                    ch[24..32].copy_from_slice(&[9; 8]);
+                    let mut resp = smb2_resp_hdr(cmd, STATUS_MORE_PROCESSING_REQUIRED, msg_id, 0x99, 0).to_vec();
+                    let mut body = vec![0u8; 8 + ch.len()];
+                    body[0..2].copy_from_slice(&9u16.to_le_bytes());
+                    body[4..6].copy_from_slice(&72u16.to_le_bytes());
+                    body[6..8].copy_from_slice(&(ch.len() as u16).to_le_bytes());
+                    body[8..].copy_from_slice(&ch);
+                    resp.extend_from_slice(&body);
+                    write_nb(&mut s, &resp);
+                }
+                (2, CMD_SESSION_SETUP) => {
+                    let mut resp = smb2_resp_hdr(cmd, STATUS_SUCCESS, msg_id, sess_id, 0).to_vec();
+                    resp.extend_from_slice(&[9, 0, 0, 0, 0, 0, 0, 0]);
+                    write_nb(&mut s, &resp);
+                }
+                (3, CMD_TREE_CONNECT) => {
+                    // Unsigned reply (flags lack SMB2_FLAGS_SIGNED) despite require_signing!
+                    let mut resp = smb2_resp_hdr(cmd, STATUS_SUCCESS, msg_id, sess_id, 7).to_vec();
+                    resp.extend_from_slice(&vec![0u8; 16]);
+                    write_nb(&mut s, &resp);
+                }
+                _ => break,
+            }
+        }
+    });
+    let mut cfg = SmbConfig::new("nas.lab.example", "public", SmbCredentials::new("", "alice", b"secret"));
+    cfg.policy.require_signing = true;
+    assert_eq!(SmbClient::connect(TcpBridge(TcpStream::connect(a1).unwrap()), cfg).err(), Some(ShareError::AuthFailed));
+    h1.join().unwrap();
+
+    // 2. `.` / `..`-only first QueryDirectory page continues to page 2; hostile `../pwn` name rejected.
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a2 = l2.local_addr().unwrap();
+    let h2 = thread::spawn(move || {
+        let (mut s, _) = l2.accept().unwrap();
+        let mut dir_page = 0usize;
+        loop {
+            let mut nb = [0u8; 4];
+            if s.read_exact(&mut nb).is_err() {
+                break;
+            }
+            let len = ((nb[1] as usize) << 16) | ((nb[2] as usize) << 8) | (nb[3] as usize);
+            let mut req = vec![0u8; len];
+            s.read_exact(&mut req).unwrap();
+            let cmd = u16::from_le_bytes([req[12], req[13]]);
+            let msg_id = u64::from_le_bytes(req[24..32].try_into().unwrap());
+            let sess_id = u64::from_le_bytes(req[40..48].try_into().unwrap());
+            let tree_id = u32::from_le_bytes(req[36..40].try_into().unwrap());
+            match cmd {
+                CMD_NEGOTIATE => {
+                    let mut resp = smb2_resp_hdr(cmd, STATUS_SUCCESS, msg_id, 0, 0).to_vec();
+                    let mut body = vec![0u8; 64];
+                    body[0..2].copy_from_slice(&65u16.to_le_bytes());
+                    body[2..4].copy_from_slice(&SMB2_NEGOTIATE_SIGNING_ENABLED.to_le_bytes());
+                    body[4..6].copy_from_slice(&DIALECT_302.to_le_bytes());
+                    body[32..36].copy_from_slice(&65536u32.to_le_bytes());
+                    resp.extend_from_slice(&body);
+                    write_nb(&mut s, &resp);
+                }
+                CMD_SESSION_SETUP => {
+                    let sec_off = u16::from_le_bytes([req[64 + 12], req[64 + 13]]) as usize;
+                    let sec_len = u16::from_le_bytes([req[64 + 14], req[64 + 15]]) as usize;
+                    let ntlm = &req[sec_off..sec_off + sec_len];
+                    if u32::from_le_bytes(ntlm[8..12].try_into().unwrap()) == 1 {
+                        let mut ch = vec![0u8; 48];
+                        ch[0..8].copy_from_slice(b"NTLMSSP\0");
+                        ch[8..12].copy_from_slice(&2u32.to_le_bytes());
+                        ch[24..32].copy_from_slice(&[1; 8]);
+                        let mut resp = smb2_resp_hdr(cmd, STATUS_MORE_PROCESSING_REQUIRED, msg_id, 0x10, 0).to_vec();
+                        let mut body = vec![0u8; 8 + ch.len()];
+                        body[0..2].copy_from_slice(&9u16.to_le_bytes());
+                        body[4..6].copy_from_slice(&72u16.to_le_bytes());
+                        body[6..8].copy_from_slice(&(ch.len() as u16).to_le_bytes());
+                        body[8..].copy_from_slice(&ch);
+                        resp.extend_from_slice(&body);
+                        write_nb(&mut s, &resp);
+                    } else {
+                        let mut resp = smb2_resp_hdr(cmd, STATUS_SUCCESS, msg_id, sess_id, 0).to_vec();
+                        resp.extend_from_slice(&[9, 0, 0, 0, 0, 0, 0, 0]);
+                        write_nb(&mut s, &resp);
+                    }
+                }
+                CMD_TREE_CONNECT => {
+                    let mut resp = smb2_resp_hdr(cmd, STATUS_SUCCESS, msg_id, sess_id, 7).to_vec();
+                    resp.extend_from_slice(&vec![0u8; 16]);
+                    write_nb(&mut s, &resp);
+                }
+                CMD_CREATE => {
+                    let mut resp = smb2_resp_hdr(cmd, STATUS_SUCCESS, msg_id, sess_id, tree_id).to_vec();
+                    let mut body = vec![0u8; 88];
+                    body[0..2].copy_from_slice(&89u16.to_le_bytes());
+                    body[56..60].copy_from_slice(&0x10u32.to_le_bytes());
+                    body[64] = 1;
+                    resp.extend_from_slice(&body);
+                    write_nb(&mut s, &resp);
+                }
+                CMD_QUERY_DIRECTORY => {
+                    let page_names: Option<&[&str]> = match dir_page {
+                        0 => Some(&[".", ".."]),
+                        1 => Some(&["real.txt"]),
+                        2 => {
+                            let mut resp = smb2_resp_hdr(cmd, STATUS_NO_MORE_FILES, msg_id, sess_id, tree_id).to_vec();
+                            resp.extend_from_slice(&vec![0u8; 8]);
+                            write_nb(&mut s, &resp);
+                            dir_page += 1;
+                            continue;
+                        }
+                        3 => Some(&["../pwn"]),
+                        _ => {
+                            let mut resp = smb2_resp_hdr(cmd, STATUS_NO_MORE_FILES, msg_id, sess_id, tree_id).to_vec();
+                            resp.extend_from_slice(&vec![0u8; 8]);
+                            write_nb(&mut s, &resp);
+                            dir_page += 1;
+                            continue;
+                        }
+                    };
+                    dir_page += 1;
+                    if let Some(names) = page_names {
+                        let mut d = Vec::new();
+                        for (idx, name) in names.iter().enumerate() {
+                            let n16 = utf16(name);
+                            let elen = if idx + 1 == names.len() { 104 + n16.len() } else { (104 + n16.len() + 7) & !7 };
+                            let mut ent = vec![0u8; elen];
+                            if idx + 1 < names.len() {
+                                ent[0..4].copy_from_slice(&(elen as u32).to_le_bytes());
+                            }
+                            ent[56..60].copy_from_slice(&0x80u32.to_le_bytes());
+                            ent[60..64].copy_from_slice(&(n16.len() as u32).to_le_bytes());
+                            ent[104..104 + n16.len()].copy_from_slice(&n16);
+                            d.extend_from_slice(&ent);
+                        }
+                        let mut resp = smb2_resp_hdr(cmd, STATUS_SUCCESS, msg_id, sess_id, tree_id).to_vec();
+                        let mut body = vec![0u8; 8 + d.len()];
+                        body[0..2].copy_from_slice(&9u16.to_le_bytes());
+                        body[2..4].copy_from_slice(&72u16.to_le_bytes());
+                        body[4..8].copy_from_slice(&(d.len() as u32).to_le_bytes());
+                        body[8..].copy_from_slice(&d);
+                        resp.extend_from_slice(&body);
+                        write_nb(&mut s, &resp);
+                    }
+                }
+                CMD_CLOSE | CMD_TREE_DISCONNECT => {
+                    let mut resp = smb2_resp_hdr(cmd, STATUS_SUCCESS, msg_id, sess_id, tree_id).to_vec();
+                    resp.extend_from_slice(&vec![0u8; 60]);
+                    write_nb(&mut s, &resp);
+                    if cmd == CMD_TREE_DISCONNECT {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    });
+    let mut c2 = SmbClient::connect(
+        TcpBridge(TcpStream::connect(a2).unwrap()),
+        SmbConfig::new("nas.lab.example", "public", SmbCredentials::new("", "alice", b"secret")),
+    ).unwrap();
+    let list_ok = c2.list("").unwrap();
+    assert_eq!(list_ok.len(), 1);
+    assert_eq!(list_ok[0].name, "real.txt");
+    assert_eq!(c2.list(""), Err(ShareError::InvalidPath));
+    c2.disconnect().unwrap();
+    h2.join().unwrap();
+}
+
+#[test]
+fn nfs_guards_overflow_nonadvancing_cookie_and_hostile_names() {
+    // 1. XdrReader::fixed overflow guard
+    let mut xr = XdrReader::new(&[0u8; 8]);
+    assert_eq!(xr.fixed(usize::MAX - 1), Err(ShareError::Protocol("XDR length overflow")));
+
+    // 2. NFSv3 READDIRPLUS non-advancing cookie fails cleanly instead of looping forever.
+    let l3 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a3 = l3.local_addr().unwrap();
+    let h3 = thread::spawn(move || {
+        let (mut s, _) = l3.accept().unwrap();
+        while let Some(msg) = read_rpc(&mut s) {
+            let mut r = XdrReader::new(&msg);
+            let xid = r.u32().unwrap();
+            let _ = (r.u32().unwrap(), r.u32().unwrap());
+            let prog = r.u32().unwrap();
+            let _vers = r.u32().unwrap();
+            let proc_id = r.u32().unwrap();
+            let mut w = XdrWriter::new();
+            match (prog, proc_id) {
+                (PROG_MOUNT, MOUNTPROC3_MNT) => {
+                    w.u32(0);
+                    w.opaque(b"fh");
+                }
+                (PROG_NFS, NFSPROC3_READDIRPLUS) => {
+                    w.u32(0);
+                    w.bool(false);
+                    w.fixed_opaque(&[1; 8]);
+                    w.bool(true);
+                    w.u64(1);
+                    w.string("entry");
+                    w.u64(0); // cookie never advances from 0!
+                    w.bool(false);
+                    w.bool(false);
+                    w.bool(false);
+                    w.bool(false); // eof=false
+                }
+                _ => break,
+            }
+            write_rpc_reply(&mut s, xid, &w.into_vec());
+            if proc_id == NFSPROC3_READDIRPLUS {
+                break;
+            }
+        }
+    });
+    let mut nfs3 = NfsV3Client::mount(TcpBridge(TcpStream::connect(a3).unwrap()), &NfsConfig::v3("export")).unwrap();
+    assert_eq!(nfs3.list(""), Err(ShareError::Protocol("NFSv3 readdirplus failed to advance")));
+    h3.join().unwrap();
+
+    // 3. NFSv4 rejects oversized attr bitmap (> 8), clamps 1<<32 read length, and rejects '/' in entry names.
+    let l4 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a4 = l4.local_addr().unwrap();
+    let h4 = thread::spawn(move || {
+        let (mut s, _) = l4.accept().unwrap();
+        let mut saw_read = false;
+        while let Some(msg) = read_rpc(&mut s) {
+            let mut r = XdrReader::new(&msg);
+            let xid = r.u32().unwrap();
+            let _ = (r.u32().unwrap(), r.u32().unwrap(), r.u32().unwrap(), r.u32().unwrap(), r.u32().unwrap());
+            let _ = (r.u32().unwrap(), r.opaque(400).unwrap(), r.u32().unwrap(), r.opaque(400).unwrap());
+            let _tag = r.string(256).unwrap();
+            let _minor = r.u32().unwrap();
+            let op_count = r.u32().unwrap();
+            let mut ops = Vec::new();
+            for _ in 0..op_count {
+                let op = r.u32().unwrap();
+                match op {
+                    OP4_LOOKUP => { let _ = r.string(255).unwrap(); }
+                    OP4_READDIR => {
+                        let _ = (r.u64().unwrap(), r.fixed(8).unwrap(), r.u32().unwrap(), r.u32().unwrap());
+                        let n = r.u32().unwrap();
+                        for _ in 0..n { let _ = r.u32().unwrap(); }
+                    }
+                    OP4_READ => {
+                        let _ = (r.fixed(16).unwrap(), r.u64().unwrap());
+                        assert_eq!(r.u32().unwrap(), 65_536);
+                        saw_read = true;
+                    }
+                    _ => {}
+                }
+                ops.push(op);
+            }
+            let mut w = XdrWriter::new();
+            w.u32(0);
+            w.string("sexos");
+            w.u32(ops.len() as u32);
+            for op in ops {
+                w.u32(op);
+                w.u32(0);
+                if op == OP4_READ {
+                    w.bool(true);
+                    w.opaque(b"ok");
+                } else if op == OP4_READDIR {
+                    w.fixed_opaque(&[1; 8]);
+                    w.bool(true);
+                    w.u64(1);
+                    w.string(if saw_read { "../escape" } else { "good" });
+                    if saw_read {
+                        // Valid bitmap, hostile name
+                        w.u32(0);
+                        w.opaque(&[]);
+                    } else {
+                        // Oversized bitmap (> 8 words)
+                        w.u32(12);
+                        for _ in 0..12 { w.u32(0); }
+                        w.opaque(&[]);
+                    }
+                    w.bool(false);
+                    w.bool(true);
+                }
+            }
+            write_rpc_reply(&mut s, xid, &w.into_vec());
+        }
+    });
+    let mut nfs4 = NfsV4Client::connect(TcpBridge(TcpStream::connect(a4).unwrap()), &NfsConfig::v4("export")).unwrap();
+    assert_eq!(nfs4.list(""), Err(ShareError::Protocol("NFSv4 attr bitmap too large")));
+    assert_eq!(nfs4.read("file.bin", 0, 1u64 << 32).unwrap(), b"ok");
+    assert_eq!(nfs4.list(""), Err(ShareError::InvalidPath));
+    drop(nfs4);
+    h4.join().unwrap();
+}

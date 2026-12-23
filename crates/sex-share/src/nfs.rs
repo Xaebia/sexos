@@ -9,7 +9,10 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::{validate_share_name, validate_share_path, EntryKind, Result, ShareEntry, ShareError, ShareStream, MAX_SHARE_ENTRIES};
+use crate::{
+    validate_entry_name, validate_share_name, validate_share_path, EntryKind, Result, ShareEntry,
+    ShareError, ShareStream, MAX_SHARE_ENTRIES,
+};
 
 pub const MAX_RPC_RECORD: usize = 128 * 1024;
 pub const MAX_FHANDLE: usize = 128;
@@ -161,7 +164,7 @@ impl<'a> XdrReader<'a> {
     }
 
     pub fn fixed(&mut self, len: usize) -> Result<&'a [u8]> {
-        let padded = (len + 3) & !3;
+        let padded = len.checked_add(3).ok_or(ShareError::Protocol("XDR length overflow"))? & !3;
         if self.at.checked_add(padded).is_none_or(|e| e > self.buf.len()) {
             return Err(ShareError::Protocol("XDR truncated fixed"));
         }
@@ -411,7 +414,14 @@ impl<S: ShareStream> NfsV3Client<S> {
         let mut out = Vec::new();
         let mut cookie = 0u64;
         let mut verf = [0u8; 8];
+        let mut pages = 0usize;
         loop {
+            pages += 1;
+            if pages > 256 {
+                return Err(ShareError::Protocol("NFSv3 readdirplus exceeded page limit"));
+            }
+            let prev_cookie = cookie;
+            let mut page_entries = 0usize;
             let mut args = XdrWriter::new();
             args.opaque(&fh);
             args.u64(cookie);
@@ -436,7 +446,9 @@ impl<S: ShareStream> NfsV3Client<S> {
                 if has_fh {
                     let _ = r.opaque(MAX_FHANDLE)?;
                 }
+                page_entries += 1;
                 if name != "." && name != ".." {
+                    validate_entry_name(&name)?;
                     let (kind, size, mtime_secs) = attr.map_or((EntryKind::Other, 0, None), |a| (a.kind, a.size, a.mtime_secs));
                     out.push(ShareEntry { name, kind, size, mtime_secs });
                 }
@@ -444,6 +456,9 @@ impl<S: ShareStream> NfsV3Client<S> {
             let eof = r.bool()?;
             if eof || out.len() >= MAX_SHARE_ENTRIES {
                 break;
+            }
+            if page_entries == 0 || cookie == prev_cookie {
+                return Err(ShareError::Protocol("NFSv3 readdirplus failed to advance"));
             }
         }
         out.sort_by(|a, b| (a.kind != EntryKind::Dir, &a.name).cmp(&(b.kind != EntryKind::Dir, &b.name)));
@@ -601,6 +616,7 @@ impl<S: ShareStream> NfsV4Client<S> {
                     let name = r.string(255)?;
                     let attr = decode_fattr4(&mut r)?;
                     if name != "." && name != ".." {
+                        validate_entry_name(&name)?;
                         out.push(ShareEntry { name, kind: attr.kind, size: attr.size, mtime_secs: attr.mtime_secs });
                     }
                 }
@@ -613,7 +629,7 @@ impl<S: ShareStream> NfsV4Client<S> {
 
     pub fn read(&mut self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
         let (mut w, count) = self.encode_path_ops(path, 1)?;
-        let want = (len as u32).min(MAX_READ_CHUNK);
+        let want = len.min(MAX_READ_CHUNK as u64) as u32;
         w.u32(OP4_READ);
         w.fixed_opaque(&[0u8; 16]); // anonymous stateid (16 bytes)
         w.u64(offset);
@@ -645,9 +661,12 @@ fn encode_attr_bitmap(w: &mut XdrWriter) {
 
 fn decode_fattr4(r: &mut XdrReader<'_>) -> Result<Fattr> {
     let bm_len = r.u32()? as usize;
+    if bm_len > 8 {
+        return Err(ShareError::Protocol("NFSv4 attr bitmap too large"));
+    }
     let mut w0 = 0u32;
     let mut w1 = 0u32;
-    for i in 0..bm_len.min(8) {
+    for i in 0..bm_len {
         let val = r.u32()?;
         if i == 0 { w0 = val; }
         if i == 1 { w1 = val; }

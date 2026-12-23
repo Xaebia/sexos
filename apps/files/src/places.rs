@@ -468,6 +468,8 @@ impl App {
             Proto::Smb => {
                 let mut creds = sex_share::smb::SmbCredentials::new("", &s.user, s.secret.0.as_bytes());
                 let mut cfg = sex_share::smb::SmbConfig::new(&s.host, s.path.trim_matches('/'), creds.clone());
+                let mut rng = random().ok_or("this computer has no hardware random generator for NTLMv2")?;
+                rng(&mut cfg.client_challenge);
                 if !s.key_file.is_empty() {
                     let entries = sex_app::keychain::list().map_err(|_| String::from("Leeloo keychain is unavailable"))?;
                     let item = entries.into_iter().find(|it| it.name == s.key_file)

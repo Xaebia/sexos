@@ -257,7 +257,7 @@ impl Assoc {
                         self.refuse(Refusal::Sae(sae::Error::BadCommit));
                         return;
                     }
-                    let token = body.get(2..).map(|t| if s.h2e && t.len() >= 3 && t[0] == 255 && t[2] == 93 { &t[3..] } else { t }).unwrap_or(&[]);
+                    let token = parse_anti_clogging_token(body, s.h2e).unwrap_or(&[]);
                     if token.is_empty() || token.len() > TOKEN_BYTES || s.token_retries >= MAX_ANTI_CLOGGING_RETRIES {
                         self.refuse(Refusal::Status { frame: name, status });
                         return;
@@ -270,19 +270,10 @@ impl Assoc {
                     self.refuse(Refusal::Status { frame: name, status });
                     return;
                 } else {
-                    match crate::wpa3_sae::SaeCommitPayload::decode(body) {
-                        Ok(parsed) => {
-                            let canonical = parsed.canonical_body();
-                            match s.sae.process_commit(&canonical) {
-                                // Our confirm goes at once.
-                                Ok(()) => { self.go(Step::SaeConfirm, now); return self.frames(b, r, dma, None, &[], None, now); }
-                                Err(e) => { self.refuse(Refusal::Sae(e)); return; }
-                            }
-                        }
-                        Err(_) => match s.sae.process_commit(body) {
-                            Ok(()) => { self.go(Step::SaeConfirm, now); return self.frames(b, r, dma, None, &[], None, now); }
-                            Err(e) => { self.refuse(Refusal::Sae(e)); return; }
-                        }
+                    match s.sae.process_commit(body) {
+                        // Our confirm goes at once.
+                        Ok(()) => { self.go(Step::SaeConfirm, now); return self.frames(b, r, dma, None, &[], None, now); }
+                        Err(e) => { self.refuse(Refusal::Sae(e)); return; }
                     }
                 }
             }
@@ -407,5 +398,54 @@ impl Assoc {
             cmdq.abandon();
             self.step = Step::Failed(Failure::Timeout { group: s.group, opcode: s.opcode });
         }
+    }
+}
+
+fn parse_anti_clogging_token(body: &[u8], h2e: bool) -> Option<&[u8]> {
+    let t = body.get(2..)?;
+    if h2e && t.len() >= 3 && t[0] == 255 && t[2] == 93 {
+        let ie_len = t[1] as usize;
+        if ie_len >= 1 {
+            t.get(3..2 + ie_len)
+        } else {
+            None
+        }
+    } else {
+        Some(t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h2e_anti_clogging_token_container_respects_ie_length_and_trailing_ies() {
+        // group(19) + H2E container (id=255, len=5, ext=93, 4-byte token) + trailing IE
+        let body = [
+            19, 0,
+            255, 5, 93, 0xaa, 0xbb, 0xcc, 0xdd,
+            255, 3, 33, 1, 2,
+        ];
+        assert_eq!(parse_anti_clogging_token(&body, true), Some(&[0xaa, 0xbb, 0xcc, 0xdd][..]));
+
+        // ie_len == 0 must not underflow/slice garbage
+        let bad_zero = [19, 0, 255, 0, 93, 0x11];
+        assert_eq!(parse_anti_clogging_token(&bad_zero, true), None);
+
+        // truncated IE length exceeding frame must return None
+        let bad_trunc = [19, 0, 255, 10, 93, 0x11, 0x22];
+        assert_eq!(parse_anti_clogging_token(&bad_trunc, true), None);
+    }
+
+    #[test]
+    fn sae_commit_with_trailing_ies_preserves_scalar_and_element() {
+        let pwe = sae::pwe_hunt_and_peck(&[2; 6], &[3; 6], b"correct-horse").unwrap();
+        let mut sta = Sae::new(pwe, &[0x11; 32], &[0x22; 32]).unwrap();
+        let ap = Sae::new(pwe, &[0x33; 32], &[0x44; 32]).unwrap();
+        let mut commit_with_ies = ap.commit().to_vec();
+        // Append trailing Password Identifier / Rejected Groups extension IEs after COMMIT_LEN (98).
+        commit_with_ies.extend_from_slice(&[255, 6, 33, b'i', b'd', b'-', b'1', b'2']);
+        assert_eq!(sta.process_commit(&commit_with_ies), Ok(()));
     }
 }

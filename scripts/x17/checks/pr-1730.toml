@@ -20,7 +20,7 @@ forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
 [[step]]
 send = "wifi portal"
 wait = 6
-expect = ['Portal: (online \(open internet reached\)|captive portal detected|offline \(no probe answer yet\))']
+expect = ['Portal: (online \(open internet reached\)|captive (portal detected|login URL:)|offline \(no probe answer yet\))']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'unreachable']
 
 [[step]]

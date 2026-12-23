@@ -16,7 +16,7 @@ use sex_wifi::eap::{
 };
 use sex_wifi::eapol::{self, Akm, GroupKey, Supplicant};
 use sex_wifi::ieee80211::{self as w, OwnAkm, Security};
-use sex_wifi::wpa3_sae::{negotiate_akm, ApSecurityOffer, OfferedAkm, SaeError, SecurityPolicy};
+use sex_wifi::wpa3_sae::{negotiate_akm, ApSecurityOffer, OfferedAkm, SaeError, SecurityPolicy, Wpa3PinCache};
 
 struct SigningKey {
     d: Scalar,
@@ -223,12 +223,79 @@ fn wpa3_transition_mode_prefers_sae_and_rejects_downgrade_and_transition_disable
 }
 
 #[test]
+fn wpa3_pin_cache_rotates_fifo_and_blocks_downgrade_bypass() {
+    let mut pins = Wpa3PinCache::new();
+    for i in 0..16u8 {
+        let ssid = format!("net-{:02}", i);
+        pins.pin(ssid.as_bytes());
+    }
+    assert!(pins.is_pinned(b"net-00"));
+    assert!(pins.is_pinned(b"net-15"));
+
+    // 17th pin evicts net-00 (slot 0); 18th evicts net-01 (slot 1), keeping net-16.
+    pins.pin(b"net-16");
+    assert!(!pins.is_pinned(b"net-00"));
+    assert!(pins.is_pinned(b"net-01"));
+    assert!(pins.is_pinned(b"net-16"));
+
+    pins.pin(b"net-17");
+    assert!(!pins.is_pinned(b"net-01"));
+    assert!(pins.is_pinned(b"net-16"));
+    assert!(pins.is_pinned(b"net-17"));
+
+    let make_beacon = |ssid: &[u8], rsn: Option<&[u8]>| -> w::Bss {
+        let mut frame = vec![0u8; 24 + 12];
+        frame[0] = 0x80;
+        frame[16..22].copy_from_slice(&[0xbb; 6]);
+        if rsn.is_some() {
+            frame[34..36].copy_from_slice(&0x0011u16.to_le_bytes());
+        }
+        frame.push(0);
+        frame.push(ssid.len() as u8);
+        frame.extend_from_slice(ssid);
+        frame.extend_from_slice(&[3, 1, 36]);
+        if let Some(body) = rsn {
+            frame.push(48);
+            frame.push(body.len() as u8);
+            frame.extend_from_slice(body);
+        }
+        w::parse_bss(&frame).unwrap()
+    };
+
+    // Pinned SSID downgraded to Open beacon must be rejected!
+    let evil_open = make_beacon(b"net-17", None);
+    assert_eq!(pins.evaluate_bss(&evil_open), Err(SaeError::DowngradeRejected));
+
+    // Pinned SSID downgraded to WPA2-Personal beacon must be rejected!
+    let wpa2_rsn: &[u8] = &[1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0x80, 0x00];
+    let evil_wpa2 = make_beacon(b"net-17", Some(wpa2_rsn));
+    assert_eq!(pins.evaluate_bss(&evil_wpa2), Err(SaeError::DowngradeRejected));
+
+    // Pinned SSID claiming WPA3-Transition without MFPR must be rejected!
+    let trans_no_mfpr: &[u8] = &[
+        1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4,
+        2, 0, 0x00, 0x0f, 0xac, 2, 0x00, 0x0f, 0xac, 8, 0x80, 0x00,
+    ];
+    let evil_trans = make_beacon(b"net-17", Some(trans_no_mfpr));
+    assert_eq!(pins.evaluate_bss(&evil_trans), Err(SaeError::MfpRequired));
+
+    // Pinned SSID with SAE + MFPR succeeds and selects SAE!
+    let trans_mfpr: &[u8] = &[
+        1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4,
+        2, 0, 0x00, 0x0f, 0xac, 2, 0x00, 0x0f, 0xac, 8, 0xc0, 0x00,
+    ];
+    let ok_trans = make_beacon(b"net-17", Some(trans_mfpr));
+    assert_eq!(pins.evaluate_bss(&ok_trans), Ok(true));
+}
+
+#[test]
 fn eap_cert_boundary_fails_closed_without_trusted_ca_or_bad_cert() {
     let ca_key = SigningKey::from_slice(&[0x11; 32]).unwrap();
     let foreign_key = SigningKey::from_slice(&[0x22; 32]).unwrap();
     let srv_key = SigningKey::from_slice(&[0x33; 32]).unwrap();
 
     let ca_der = build_cert("SexOS Root CA", "SexOS Root CA", "250101000000Z", "300101000000Z", &ca_key, &ca_key, true, None);
+    let ca_expired_der = build_cert("SexOS Root CA", "SexOS Root CA", "200101000000Z", "220101000000Z", &ca_key, &ca_key, true, None);
     let leaf_valid = build_cert("radius.corp.example", "SexOS Root CA", "250101000000Z", "300101000000Z", &srv_key, &ca_key, false, Some("radius.corp.example"));
     let leaf_foreign = build_cert("radius.corp.example", "Evil CA", "250101000000Z", "300101000000Z", &srv_key, &foreign_key, false, Some("radius.corp.example"));
     let leaf_expired = build_cert("radius.corp.example", "SexOS Root CA", "200101000000Z", "220101000000Z", &srv_key, &ca_key, false, Some("radius.corp.example"));
@@ -244,6 +311,19 @@ fn eap_cert_boundary_fails_closed_without_trusted_ca_or_bad_cert() {
             now_unix_secs: now,
         }).err(),
         Some(EapError::MissingTrustedCa)
+    );
+
+    // 1b. Expired trusted CA fails closed even when leaf certificate is valid.
+    assert_eq!(
+        sex_wifi::eap::verify_server_cert(
+            &ServerCertPolicy {
+                ca_der: &ca_expired_der,
+                expected_server_name: "radius.corp.example",
+                now_unix_secs: now,
+            },
+            &leaf_valid,
+        ),
+        Err(EapError::CertificateExpired)
     );
 
     // 2. Foreign CA, expired cert, wrong SAN all fail closed and block Phase 2 credentials.

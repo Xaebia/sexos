@@ -468,6 +468,9 @@ const OID_SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
 
 fn parse_x509_time(tlv: &Tlv<'_>) -> Result<u64, EapError> {
     let s = core::str::from_utf8(tlv.value).map_err(|_| EapError::InvalidCertificate)?;
+    if !s.is_ascii() {
+        return Err(EapError::InvalidCertificate);
+    }
     let (year, rest): (u64, &str) = match tlv.tag {
         0x17 => {
             // UTCTime: YYMMDDHHMMSSZ
@@ -521,7 +524,12 @@ fn parse_x509<'a>(der: &'a [u8]) -> Result<ParsedCert<'a>, EapError> {
     }
     let (sig_alg_outer, rest) = read_tlv(rest)?;
     let (sig_bits, trail) = read_tlv(rest)?;
-    if sig_alg_outer.tag != 0x30 || sig_bits.tag != 0x03 || sig_bits.value.is_empty() || !trail.is_empty() {
+    if sig_alg_outer.tag != 0x30
+        || sig_bits.tag != 0x03
+        || sig_bits.value.is_empty()
+        || sig_bits.value[0] != 0
+        || !trail.is_empty()
+    {
         return Err(EapError::InvalidCertificate);
     }
     let (sig_oid, _) = read_tlv(sig_alg_outer.value)?;
@@ -706,8 +714,11 @@ fn dns_name_matches(pattern: &str, host: &str) -> bool {
         return true;
     }
     if let Some(suffix) = pattern.strip_prefix("*.") {
-        if let Some((_, rest)) = host.split_once('.') {
-            return !rest.is_empty() && suffix.eq_ignore_ascii_case(rest);
+        if !suffix.contains('.') || suffix.starts_with('.') {
+            return false;
+        }
+        if let Some((left, rest)) = host.split_once('.') {
+            return !left.is_empty() && suffix.eq_ignore_ascii_case(rest);
         }
     }
     false
@@ -722,6 +733,9 @@ pub fn verify_server_cert(policy: &ServerCertPolicy<'_>, leaf_der: &[u8]) -> Res
     let ca = parse_x509(policy.ca_der)?;
     if !ca.is_ca {
         return Err(EapError::UntrustedCa);
+    }
+    if policy.now_unix_secs < ca.not_before || policy.now_unix_secs > ca.not_after {
+        return Err(EapError::CertificateExpired);
     }
     let ca_pk = ca.spki_p256.ok_or(EapError::UntrustedCa)?;
     let leaf = parse_x509(leaf_der)?;
@@ -928,5 +942,57 @@ impl EapSupplicant {
             }
             _ => Err(EapError::MalformedPacket),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn der_tlv(tag: u8, val: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if val.len() < 128 {
+            out.push(val.len() as u8);
+        } else if val.len() < 256 {
+            out.push(0x81);
+            out.push(val.len() as u8);
+        } else {
+            out.push(0x82);
+            out.extend_from_slice(&(val.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(val);
+        out
+    }
+
+    #[test]
+    fn parse_x509_time_rejects_non_ascii_without_panicking() {
+        // Multi-byte UTF-8 sequence with exact byte length 13 ending in 'Z'
+        let utf8_13 = "2601\u{00e9}000000Z";
+        assert_eq!(utf8_13.len(), 13);
+        let tlv = Tlv { tag: 0x17, header_len: 2, value: utf8_13.as_bytes(), raw: utf8_13.as_bytes() };
+        assert_eq!(parse_x509_time(&tlv), Err(EapError::InvalidCertificate));
+
+        let utf8_15 = "202601\u{00e9}000000Z";
+        assert_eq!(utf8_15.len(), 15);
+        let tlv18 = Tlv { tag: 0x18, header_len: 2, value: utf8_15.as_bytes(), raw: utf8_15.as_bytes() };
+        assert_eq!(parse_x509_time(&tlv18), Err(EapError::InvalidCertificate));
+    }
+
+    #[test]
+    fn parse_x509_rejects_nonzero_unused_bits_in_signature() {
+        let tbs = der_tlv(0x30, &[0x02, 0x01, 0x01]);
+        let alg = der_tlv(0x30, &der_tlv(0x06, OID_ECDSA_SHA256));
+        let sig_bits = der_tlv(0x03, &[0x01, 0x30, 0x00]); // unused_bits = 1 != 0
+        let cert = der_tlv(0x30, &[tbs, alg, sig_bits].concat());
+        assert!(matches!(parse_x509(&cert), Err(EapError::InvalidCertificate)));
+    }
+
+    #[test]
+    fn dns_name_matches_blocks_tld_wildcards_and_empty_left_labels() {
+        assert!(dns_name_matches("*.corp.example", "radius.corp.example"));
+        assert!(!dns_name_matches("*.com", "evil.com"));
+        assert!(!dns_name_matches("*.corp.example", ".corp.example"));
+        assert!(!dns_name_matches("*..example.com", "a..example.com"));
     }
 }

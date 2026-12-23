@@ -499,8 +499,9 @@ impl Service {
         self.pump_portal_probe(engine, now);
         if self.attached {
             if !self.portal_auto_probed && engine.open_lease().is_some() {
-                self.portal_auto_probed = true;
-                let _ = self.start_portal_probe(Some(engine), now);
+                if self.start_portal_probe(Some(engine), now) {
+                    self.portal_auto_probed = true;
+                }
             }
             let sockets = &mut self.sockets;
             let mut take = |e: &mut Engine<'static>| -> Option<usize> {

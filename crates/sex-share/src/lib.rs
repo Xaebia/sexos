@@ -103,6 +103,22 @@ pub fn validate_share_name(name: &str) -> Result<&str> {
     Ok(trimmed)
 }
 
+/// Rejects remote directory entry names returned by a server that attempt path
+/// traversal (`..`) or embed separators/NUL/control characters.
+pub fn validate_entry_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.bytes().any(|b| b < 0x20)
+    {
+        return Err(ShareError::InvalidPath);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

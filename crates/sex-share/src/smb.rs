@@ -17,7 +17,10 @@ use aes::Aes128;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-use crate::{validate_share_name, validate_share_path, EntryKind, Result, ShareEntry, ShareError, ShareStream, MAX_SHARE_ENTRIES};
+use crate::{
+    validate_entry_name, validate_share_name, validate_share_path, EntryKind, Result, ShareEntry,
+    ShareError, ShareStream, MAX_SHARE_ENTRIES,
+};
 
 pub const MAX_SMB_MESSAGE: usize = 128 * 1024;
 pub const MAX_READ_CHUNK: u32 = 65_536;
@@ -252,7 +255,13 @@ impl<S: ShareStream> SmbClient<S> {
         let (fid, _) = self.smb_create(&rel_win, true)?;
         let mut out = Vec::new();
         let mut restart = true;
+        let mut pages = 0usize;
         loop {
+            pages += 1;
+            if pages > 512 {
+                let _ = self.smb_close(fid);
+                return Err(ShareError::Protocol("SMB2 directory listing exceeded page limit"));
+            }
             let (status, body) = self.smb_query_dir(fid, restart)?;
             restart = false;
             if status == STATUS_NO_MORE_FILES {
@@ -262,9 +271,7 @@ impl<S: ShareStream> SmbClient<S> {
                 let _ = self.smb_close(fid);
                 return Err(map_status(status));
             }
-            if !parse_dir_entries(&body, &mut out)? {
-                break;
-            }
+            parse_dir_entries(&body, &mut out)?;
             if out.len() >= MAX_SHARE_ENTRIES {
                 break;
             }
@@ -396,14 +403,16 @@ impl<S: ShareStream> SmbClient<S> {
         let resp_sess = u64::from_le_bytes(resp[40..48].try_into().unwrap());
         let resp_sig: [u8; 16] = resp[48..64].try_into().unwrap();
 
-        if use_sig && (resp_flags & SMB2_FLAGS_SIGNED != 0) {
-            if let Some(key) = self.signing_key {
-                let mut verify_buf = resp.clone();
-                verify_buf[48..64].fill(0);
-                let expected = compute_smb_signature(self.dialect, &key, &verify_buf);
-                if expected != resp_sig {
-                    return Err(ShareError::AuthFailed);
-                }
+        if use_sig {
+            let key = self.signing_key.ok_or(ShareError::AuthFailed)?;
+            if resp_flags & SMB2_FLAGS_SIGNED == 0 {
+                return Err(ShareError::AuthFailed);
+            }
+            let mut verify_buf = resp.clone();
+            verify_buf[48..64].fill(0);
+            let expected = compute_smb_signature(self.dialect, &key, &verify_buf);
+            if expected.iter().zip(resp_sig.iter()).fold(0u8, |a, (x, y)| a | (x ^ y)) != 0 {
+                return Err(ShareError::AuthFailed);
             }
         }
 
@@ -480,6 +489,9 @@ impl<S: ShareStream> SmbClient<S> {
     }
 
     fn send_session_setup(&mut self, sec_blob: &[u8]) -> Result<(u32, u16, u64, u32, Vec<u8>)> {
+        if sec_blob.len() > u16::MAX as usize {
+            return Err(ShareError::Protocol("SMB2 security blob exceeds u16::MAX"));
+        }
         let sec_off = (SMB2_HEADER_LEN + 24) as u16;
         let mut body = vec![0u8; 24 + sec_blob.len()];
         body[0..2].copy_from_slice(&25u16.to_le_bytes()); // StructureSize = 25
@@ -493,6 +505,9 @@ impl<S: ShareStream> SmbClient<S> {
     fn tree_connect(&mut self) -> Result<()> {
         let unc = format!("\\\\{}\\{}", self.config.host, self.config.share.trim_matches('/'));
         let unc16 = utf16le(&unc);
+        if unc16.len() > u16::MAX as usize {
+            return Err(ShareError::InvalidPath);
+        }
         let path_off = (SMB2_HEADER_LEN + 8) as u16;
         let mut body = vec![0u8; 8 + unc16.len()];
         body[0..2].copy_from_slice(&9u16.to_le_bytes()); // StructureSize = 9
@@ -509,6 +524,9 @@ impl<S: ShareStream> SmbClient<S> {
 
     fn smb_create(&mut self, rel_win: &str, is_dir: bool) -> Result<([u8; 16], CreateFileInfo)> {
         let name16 = utf16le(rel_win);
+        if name16.len() > u16::MAX as usize {
+            return Err(ShareError::InvalidPath);
+        }
         let name_off = (SMB2_HEADER_LEN + 56) as u16;
         let pad = if name16.is_empty() { 1 } else { 0 };
         let mut body = vec![0u8; 56 + name16.len() + pad];
@@ -586,6 +604,9 @@ impl<S: ShareStream> SmbClient<S> {
         }
         let data_off = resp[2] as usize;
         let data_len = u32::from_le_bytes([resp[4], resp[5], resp[6], resp[7]]) as usize;
+        if data_len > len as usize {
+            return Err(ShareError::Protocol("SMB2 Read exceeded requested length"));
+        }
         let rel = data_off.checked_sub(SMB2_HEADER_LEN).ok_or(ShareError::Protocol("bad read offset"))?;
         let slice = resp.get(rel..rel.saturating_add(data_len)).ok_or(ShareError::Protocol("read out of bounds"))?;
         Ok(Some(slice.to_vec()))
@@ -628,38 +649,42 @@ fn parse_session_setup_secbuf(resp: &[u8]) -> Result<&[u8]> {
     resp.get(rel..rel.saturating_add(len)).ok_or(ShareError::Protocol("security buffer out of bounds"))
 }
 
-fn parse_dir_entries(buf: &[u8], out: &mut Vec<ShareEntry>) -> Result<bool> {
+fn parse_dir_entries(buf: &[u8], out: &mut Vec<ShareEntry>) -> Result<()> {
     if buf.is_empty() {
-        return Ok(false);
+        return Err(ShareError::Protocol("empty SMB2 directory buffer"));
     }
     let mut at = 0usize;
-    let mut added = false;
-    while at + 104 <= buf.len() && out.len() < MAX_SHARE_ENTRIES {
+    while at.checked_add(104).is_some_and(|e| e <= buf.len()) && out.len() < MAX_SHARE_ENTRIES {
         let next_off = u32::from_le_bytes(buf[at..at + 4].try_into().unwrap()) as usize;
         let last_write = u64::from_le_bytes(buf[at + 24..at + 32].try_into().unwrap());
         let end_of_file = u64::from_le_bytes(buf[at + 40..at + 48].try_into().unwrap());
         let attrs = u32::from_le_bytes(buf[at + 56..at + 60].try_into().unwrap());
         let name_len = u32::from_le_bytes(buf[at + 60..at + 64].try_into().unwrap()) as usize;
-        let name_bytes = buf.get(at + 104..at + 104 + name_len).ok_or(ShareError::Protocol("dir entry name OOB"))?;
+        let name_end = at
+            .checked_add(104)
+            .and_then(|v| v.checked_add(name_len))
+            .ok_or(ShareError::Protocol("dir entry name overflow"))?;
+        let name_bytes = buf.get(at + 104..name_end).ok_or(ShareError::Protocol("dir entry name OOB"))?;
         let name = decode_utf16le(name_bytes)?;
         if name != "." && name != ".." && !name.is_empty() {
+            validate_entry_name(&name)?;
             out.push(ShareEntry {
                 name,
                 kind: if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 { EntryKind::Dir } else { EntryKind::File },
                 size: end_of_file,
                 mtime_secs: filetime_to_unix(last_write),
             });
-            added = true;
         }
         if next_off == 0 {
             break;
         }
-        if next_off < 104 || at + next_off > buf.len() {
+        let next_at = at.checked_add(next_off).ok_or(ShareError::Protocol("dir entry offset overflow"))?;
+        if next_off < 104 || next_at > buf.len() {
             return Err(ShareError::Protocol("invalid NextEntryOffset"));
         }
-        at += next_off;
+        at = next_at;
     }
-    Ok(added)
+    Ok(())
 }
 
 fn filetime_to_unix(ft: u64) -> Option<u64> {

@@ -117,3 +117,45 @@ fn rndis_packet_and_control_round_trip_and_bounds() {
     q_c[24..30].copy_from_slice(&[0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
     assert_eq!(parse_rndis_mac_c(&q_c, 2), Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]));
 }
+
+#[test]
+fn rejects_ep0_endpoints_cyclic_ntb16_and_zero_rndis_msg_len() {
+    // Bulk IN with endpoint 0x80 (EP0 IN!) must be ignored so parse() fails instead of using EP0.
+    let ep0_in_cfg: &[u8] = &[
+        9, 2, 46, 0, 2, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 1, 0xE0, 0x01, 0x03, 0,
+        9, 4, 1, 0, 2, 0x0A, 0, 0, 0,
+        7, 5, 0x80, 2, 0x00, 0x02, 0, // invalid EP0 IN!
+        7, 5, 0x03, 2, 0x00, 0x02, 0,
+    ];
+    assert!(parse(ep0_in_cfg).is_none());
+
+    // Bulk OUT with endpoint 0x00 must also be rejected.
+    let ep0_out_cfg: &[u8] = &[
+        9, 2, 46, 0, 2, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 1, 0xE0, 0x01, 0x03, 0,
+        9, 4, 1, 0, 2, 0x0A, 0, 0, 0,
+        7, 5, 0x81, 2, 0x00, 0x02, 0,
+        7, 5, 0x00, 2, 0x00, 0x02, 0, // invalid EP0 OUT!
+    ];
+    assert!(parse(ep0_out_cfg).is_none());
+
+    // Cyclic next_ndp pointing back to itself terminates cleanly (via MAX_NCM_DATAGRAMS / MAX_NDP_CHAIN).
+    let frame = [0x33u8; 64];
+    let mut wire = [0u8; 512];
+    let n = encode_ntb16(1, &frame, &mut wire).unwrap();
+    wire[NTB16_HDR_LEN + 6..NTB16_HDR_LEN + 8].copy_from_slice(&(NTB16_HDR_LEN as u16).to_le_bytes());
+    let mut frames = 0usize;
+    assert_eq!(decode_ntb16(&wire[..n], MAX_FRAME, |_| frames += 1), Some(MAX_NDP_CHAIN));
+    assert_eq!(frames, MAX_NDP_CHAIN);
+
+    // Cyclic next_ndp with empty datagram table still terminates via MAX_NDP_CHAIN.
+    wire[NTB16_HDR_LEN + 8..NTB16_HDR_LEN + 12].fill(0);
+    assert_eq!(decode_ntb16(&wire[..n], MAX_FRAME, |_| {}), Some(0));
+
+    // Zero-length RNDIS msg_len terminates immediately without looping.
+    let mut bad_rndis = [0u8; 64];
+    bad_rndis[0..4].copy_from_slice(&RNDIS_MSG_PACKET.to_le_bytes());
+    bad_rndis[4..8].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(decode_rndis_packet(&bad_rndis, MAX_FRAME, |_| {}), None);
+}

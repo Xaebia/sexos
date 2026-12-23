@@ -108,11 +108,15 @@ pub fn parse(cfg: &[u8]) -> Option<Found> {
                 if data.is_some_and(|d| d != (iface, alt)) { at += len; continue; }
                 data = Some((iface, alt));
                 let addr = cfg[at + 2];
+                if addr & 0x0f == 0 {
+                    at += len;
+                    continue;
+                }
                 let mps = clamp_mps(u16::from_le_bytes([cfg[at + 4], cfg[at + 5]]));
                 if addr & 0x80 != 0 {
                     input = (addr, mps, 0);
                     last_in = Some(true);
-                } else if addr != 0 {
+                } else {
                     output = (addr, mps, 0);
                     last_in = Some(false);
                 }
