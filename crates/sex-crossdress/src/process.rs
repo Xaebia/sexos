@@ -56,6 +56,9 @@ const UNIX_CALL_SLOT: u64 = 6;
 const FIRST_CALLBACK: u64 = 7;
 /// How many host callbacks (`Host::callback`) a process offers.
 pub const CALLBACKS: u32 = 32;
+/// The callback the guest vulkan-1.dll calls (crates/sex-crossdress-vk): RCX = command
+/// number, RDX = address of the argument slots. Its address is part of that DLL.
+pub const VULKAN_CALLBACK: u32 = 31;
 const FIRST_IMPORT: u64 = FIRST_CALLBACK + CALLBACKS as u64;
 /// The shim: loads XMM0-XMM3 from [R11] and jumps to R10, so a host call can pass
 /// `double` and `float` arguments (Windows x64 passes them by position in XMM0-XMM3).

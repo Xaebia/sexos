@@ -58,6 +58,8 @@ pub use sex_program_rules::app_catalog_state;
 #[cfg(target_arch = "x86_64")]
 pub use sex_program_rules::program_pool as program_pool_state;
 #[cfg(target_arch = "x86_64")]
+pub use sex_program_rules::lazy as lazy_state;
+#[cfg(target_arch = "x86_64")]
 pub mod app_resources;
 pub use sex_pdx::program_image;
 pub mod program_records;

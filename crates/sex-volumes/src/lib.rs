@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Other systems' filesystems, as Files sees them: FAT12/16/32, exFAT and ext4 (with
-//! extents) read and write; ext2/3 and NTFS read only. USB sticks, SD cards and disks from other machines mount
+//! extents) read and write; ext2/3, btrfs and NTFS read only. USB sticks, SD cards and disks from other machines mount
 //! under `/media`; until USB mass storage lands, an image file on the SexOS filesystem
 //! stands in for the stick.
 //!
@@ -20,6 +20,9 @@ pub mod fat;
 pub mod exfat;
 pub mod ext4;
 pub mod ntfs;
+pub mod diagnose;
+pub mod btrfs;
+mod lzo;
 
 pub const SECTOR: usize = 512;
 
@@ -66,6 +69,55 @@ impl Disk for Slice<'_> {
         self.disk.write(self.start + lba, buf)
     }
     fn flush(&mut self) -> Result<()> { self.disk.flush() }
+}
+
+/// A disk that can only be read: every write is refused before it reaches the device.
+pub struct NoWrite<'a>(pub &'a mut dyn Disk);
+impl Disk for NoWrite<'_> {
+    fn sectors(&self) -> u64 { self.0.sectors() }
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> { self.0.read(lba, buf) }
+    fn write(&mut self, _: u64, _: &[u8]) -> Result<()> { Err(Error::ReadOnly) }
+    fn flush(&mut self) -> Result<()> { Ok(()) }
+}
+
+/// Sectors a locked volume "wrote", kept in memory only. Linux volumes on removable
+/// disks are mounted and used through [`Shadowed`]: a journal Linux left unfinished is
+/// replayed into this, so reads see what Linux would show, while the device itself is
+/// never written. Bounded: past [`Shadow::MAX`] sectors a write fails as read only.
+#[derive(Default)]
+pub struct Shadow(alloc::collections::BTreeMap<u64, Box<[u8; SECTOR]>>);
+impl Shadow {
+    /// 64 MiB, more than any journal replay needs.
+    pub const MAX: usize = 128 * 1024;
+    pub fn sectors(&self) -> usize { self.0.len() }
+}
+/// A disk seen through a [`Shadow`]: reads come from the shadow where it holds a sector,
+/// writes go only to the shadow. Holds no way to write the disk underneath.
+pub struct Shadowed<'a> { disk: NoWrite<'a>, shadow: &'a mut Shadow }
+impl<'a> Shadowed<'a> {
+    pub fn new(disk: &'a mut dyn Disk, shadow: &'a mut Shadow) -> Self { Self { disk: NoWrite(disk), shadow } }
+}
+impl Disk for Shadowed<'_> {
+    fn sectors(&self) -> u64 { self.disk.sectors() }
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
+        self.disk.read(lba, buf)?;
+        let n = (buf.len() / SECTOR) as u64;
+        for (at, s) in self.shadow.0.range(lba..lba.saturating_add(n)) {
+            let i = (at - lba) as usize * SECTOR;
+            buf[i..i + SECTOR].copy_from_slice(&s[..]);
+        }
+        Ok(())
+    }
+    fn write(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
+        let n = buf.len() / SECTOR;
+        if lba.saturating_add(n as u64) > self.sectors() { return Err(Error::Io); }
+        if self.shadow.0.len() + n > Shadow::MAX { return Err(Error::ReadOnly); }
+        for (k, c) in buf.chunks_exact(SECTOR).enumerate() {
+            self.shadow.0.insert(lba + k as u64, Box::new(c.try_into().unwrap()));
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<()> { Ok(()) }
 }
 
 /// Reads `buf.len()` bytes at byte `offset`, whatever the alignment.
@@ -127,10 +179,10 @@ pub struct Stat {
 pub struct Entry { pub name: String, pub kind: Kind, pub size: u64 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format { Fat12, Fat16, Fat32, ExFat, Ext4, Ntfs }
+pub enum Format { Fat12, Fat16, Fat32, ExFat, Ext4, Ntfs, Btrfs }
 impl Format {
     pub fn name(self) -> &'static str {
-        match self { Format::Fat12 => "FAT12", Format::Fat16 => "FAT16", Format::Fat32 => "FAT32", Format::ExFat => "exFAT", Format::Ext4 => "ext4", Format::Ntfs => "NTFS" }
+        match self { Format::Fat12 => "FAT12", Format::Fat16 => "FAT16", Format::Fat32 => "FAT32", Format::ExFat => "exFAT", Format::Ext4 => "ext4", Format::Ntfs => "NTFS", Format::Btrfs => "btrfs" }
     }
 }
 
@@ -187,23 +239,49 @@ pub fn probe(disk: &mut dyn Disk) -> Result<Box<dyn Volume>> {
         disk.read(2, &mut sb)?;
         if u16::from_le_bytes([sb[56], sb[57]]) == 0xEF53 { return Ok(Box::new(ext4::Ext4::mount(disk)?)); }
     }
+    if disk.sectors() > 0x10000 / SECTOR as u64 + 8 {
+        let mut sb = [0u8; SECTOR];
+        disk.read(0x10000 / SECTOR as u64, &mut sb)?;
+        if &sb[0x40..0x48] == b"_BHRfS_M" { return Ok(Box::new(btrfs::Btrfs::mount(disk)?)); }
+    }
     if boot[510] == 0x55 && boot[511] == 0xAA && fat::looks_like_fat(&boot) { return Ok(Box::new(fat::Fat::mount(disk)?)); }
     Err(Error::Unsupported)
 }
 
 /// A volume found on a disk, and where.
-pub struct Found { pub start: u64, pub len: u64, pub volume: Box<dyn Volume> }
+pub struct Found {
+    pub start: u64,
+    pub len: u64,
+    pub volume: Box<dyn Volume>,
+    /// Some: mounted locked, through [`Shadowed`] with this shadow; every later use must
+    /// go through it too.
+    pub shadow: Option<Shadow>,
+}
 
 /// Every volume SexOS can read on a disk: the partitions of an MBR or GPT disk, or the
 /// whole disk when it has no partition table (a "superfloppy" stick).
-pub fn scan(disk: &mut dyn Disk) -> Result<Vec<Found>> {
+pub fn scan(disk: &mut dyn Disk) -> Result<Vec<Found>> { scan_guarded(disk, |_| false) }
+
+/// [`scan`], but a volume whose magic (see [`diagnose::sniff`]) names a kind `lock`
+/// picks is mounted locked: through [`Shadowed`], so nothing, mount included, can write
+/// to the disk. It comes back with its [`Shadow`].
+pub fn scan_guarded(disk: &mut dyn Disk, lock: impl Fn(&str) -> bool) -> Result<Vec<Found>> {
     let mut found = Vec::new();
     let sectors = disk.sectors();
+    let one = |d: &mut dyn Disk| -> Option<(Box<dyn Volume>, Option<Shadow>)> {
+        if lock(diagnose::sniff(&mut NoWrite(&mut *d))) {
+            let mut shadow = Shadow::default();
+            let v = probe(&mut Shadowed::new(d, &mut shadow)).ok()?;
+            Some((v, Some(shadow)))
+        } else {
+            probe(d).ok().map(|v| (v, None))
+        }
+    };
     // A FAT boot sector also ends in 55 AA, so try the whole disk as a volume first.
-    if let Ok(volume) = probe(disk) { found.push(Found { start: 0, len: sectors, volume }); return Ok(found); }
+    if let Some((volume, shadow)) = one(disk) { found.push(Found { start: 0, len: sectors, volume, shadow }); return Ok(found); }
     for p in partition::table(disk)? {
         let mut slice = Slice { disk: &mut *disk, start: p.start, len: p.len };
-        if let Ok(volume) = probe(&mut slice) { found.push(Found { start: p.start, len: p.len, volume }); }
+        if let Some((volume, shadow)) = one(&mut slice) { found.push(Found { start: p.start, len: p.len, volume, shadow }); }
     }
     Ok(found)
 }

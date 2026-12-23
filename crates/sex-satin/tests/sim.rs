@@ -357,7 +357,7 @@ impl Gpu {
             let opc = f(0, 12) as u32;
             let base = opc & 0x1ff;
             let form = opc >> 9;
-            let reg = |r: &[u32; 256], n: u64| if n == 255 { 0 } else { r[n as usize] };
+            let reg = |r: &[u32; 256], n: u64| if n >= 255 { 0 } else { r[n as usize] };
             let cbuf = |gpu: &Gpu| -> u32 {
                 let off = f(38, 16) as u32;
                 assert_eq!(f(54, 5), 0, "only c[0x0]");
@@ -492,7 +492,14 @@ impl Gpu {
                     set(&mut r, d, v);
                 }
                 (0x024, _) => {
-                    let v = a.wrapping_mul(src_b(&r, self)).wrapping_add(c);
+                    let v = if bit(74) {
+                        // IMAD.X: c (or ~c) plus the carry in bits 87..89.
+                        let c = if bit(75) { !c } else { c };
+                        let ci = p[f(87, 3) as usize] as u32;
+                        a.wrapping_mul(src_b(&r, self)).wrapping_add(c).wrapping_add(ci)
+                    } else {
+                        a.wrapping_mul(src_b(&r, self)).wrapping_add(c)
+                    };
                     set(&mut r, d, v);
                 }
                 (_, 0x625) => {
@@ -517,11 +524,15 @@ impl Gpu {
                     set(&mut r, d + 1, (v >> 32) as u32);
                 }
                 (0x010, _) => {
-                    let mut b = src_b(&r, self);
-                    if form != 4 && bit(63) {
-                        b = b.wrapping_neg();
+                    let b = src_b(&r, self);
+                    // A negated b is ~b + 1 in 33 bits, so a - b carries when a >= b.
+                    let b = if form != 4 && bit(63) { (!b) as u64 + 1 } else { b as u64 };
+                    let sum = a as u64 + b + c as u64;
+                    set(&mut r, d, sum as u32);
+                    let co = f(81, 3) as usize;
+                    if co != 7 {
+                        p[co] = sum >> 32 != 0;
                     }
-                    set(&mut r, d, a.wrapping_add(b).wrapping_add(c));
                 }
                 (0x012, _) => {
                     let b = src_b(&r, self);
@@ -534,15 +545,17 @@ impl Gpu {
                     set(&mut r, d, v);
                 }
                 (0x019, _) => {
-                    let s = src_b(&r, self) & 31;
+                    // A funnel shift of {c:a}, the amount clamped (no .W): to 32 for the
+                    // 32-bit types (S32 2, U32 3), to 64 for S64 (0) and U64 (1).
                     let ty = f(73, 3);
-                    let v = if bit(76) {
-                        assert!(bit(80), ".HI");
-                        if ty == 2 { ((c as i32) >> s) as u32 } else { c >> s }
+                    let s = src_b(&r, self).min(if ty < 2 { 64 } else { 32 });
+                    let x = (c as u64) << 32 | a as u64;
+                    let v: u64 = if bit(76) {
+                        if ty == 0 || ty == 2 { ((x as i64 as i128) >> s) as u64 } else { ((x as u128) >> s) as u64 }
                     } else {
-                        a << s
+                        ((x as u128) << s) as u64
                     };
-                    set(&mut r, d, v);
+                    set(&mut r, d, if bit(80) { (v >> 32) as u32 } else { v as u32 });
                 }
                 (0x021, _) => {
                     let mut b = fl(src_b(&r, self));
@@ -572,7 +585,17 @@ impl Gpu {
                         Some(a.cmp(&b))
                     };
                     use core::cmp::Ordering::*;
+                    // .EX: the high word of a 64-bit compare; bits 68..70 carry the low
+                    // word's (unsigned) result, which decides when the high words tie.
+                    let ex = !float && bit(72);
+                    let ci = p[f(68, 3) as usize];
                     let v = match (cmp, ord) {
+                        (2, Some(o)) if ex => o == Equal && ci,
+                        (5, Some(o)) if ex => o != Equal || ci,
+                        (1, Some(o)) if ex => o == Less || (o == Equal && ci),
+                        (3, Some(o)) if ex => o == Less || (o == Equal && ci),
+                        (4, Some(o)) if ex => o == Greater || (o == Equal && ci),
+                        (6, Some(o)) if ex => o == Greater || (o == Equal && ci),
                         (7, o) => o.is_some(),
                         (8, o) => o.is_none(),
                         (9..=14, None) => true,
@@ -799,6 +822,7 @@ impl Gpu {
                     let half = size < 4;
                     let words = match size {
                         0..=4 => 1,
+                        5 => 2,
                         6 if opc == 0x381 => 4,
                         m => panic!("memory size {m}"),
                     };
@@ -831,8 +855,11 @@ impl Gpu {
                             set(&mut r, d + k, v);
                         }
                     } else {
-                        let v = reg(&r, f(32, 8));
-                        self.w32(va, v);
+                        assert!(va % (4 * words) == 0, "STG at {va:#x} not aligned to its size");
+                        for k in 0..words {
+                            let v = reg(&r, f(32, 8) + k);
+                            self.w32(va + 4 * k, v);
+                        }
                     }
                 }
                 _ => panic!("unknown instruction {opc:#x} at {:#x}", pc - 16),
@@ -1514,6 +1541,33 @@ fn the_compute_api_runs_dependent_dispatches_and_frees_its_memory() {
     assert_eq!(dev.queue.0.launches, 6);
 }
 
+/// Descriptor sets through the compute API: each buffer goes to the slot the kernel
+/// gave its (set, binding).
+#[test]
+fn the_compute_api_binds_descriptor_sets() {
+    use sex_satin::device::Device;
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = Device::new(SimQueue(Gpu::new()), VA, 4 << 20, setup).unwrap();
+    let p = dev.create_pipeline(&samples::descriptor_sets()).unwrap();
+    let a: Vec<u32> = (0..64u32).map(|i| i * 11 + 3).collect();
+    let b: Vec<u32> = (0..64u32).map(|i| 1000 - i).collect();
+    let bufs: Vec<_> = (0..5).map(|_| dev.create_buffer(256).unwrap()).collect();
+    dev.write(&bufs[0], 0, &a).unwrap();
+    dev.write(&bufs[1], 0, &b).unwrap();
+    let mut c = dev.commands();
+    // set 1 binding 1 is unused by the kernel; any buffer may sit there.
+    let sets: [&[&sex_satin::device::Buffer]; 3] = [&[&bufs[0]], &[&bufs[1], &bufs[4], &bufs[2]], &[&bufs[4], &bufs[3]]];
+    c.dispatch_sets(&mut dev, &p, &sets, &[], [1, 1, 1]).unwrap();
+    dev.submit(c).unwrap();
+    let (mut o, mut q) = (vec![0u32; 64], vec![0u32; 64]);
+    dev.read(&bufs[2], 0, &mut o).unwrap();
+    dev.read(&bufs[3], 0, &mut q).unwrap();
+    for i in 0..64 {
+        assert_eq!(o[i], a[i] * 3 + b[i], "o[{i}]");
+        assert_eq!(q[i], a[i] ^ b[i], "p[{i}]");
+    }
+}
+
 /// std's float math for the stage V4 references.
 struct StdMath;
 impl sex_bobbin::samples::lang::FloatMath for StdMath {
@@ -1560,6 +1614,8 @@ fn run_lang(opts: &sex_bobbin::Options) -> usize {
         for (n, (va, b)) in vas.iter().zip(&case.buffers).enumerate() {
             root.set_buffer(n as u32, *va, (b.len() * 4) as u32).unwrap();
         }
+        let push: Vec<u32> = case.addresses.iter().flat_map(|&s| [vas[s] as u32, (vas[s] >> 32) as u32]).collect();
+        root.set_push(0, &push).unwrap();
         cx.run(&k, &mut root, [1, 1, 1]);
         for (binding, want, tol) in &case.checks {
             let got = cx.read(vas[*binding], want.len());

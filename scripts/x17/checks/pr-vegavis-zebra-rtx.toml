@@ -1,0 +1,52 @@
+# Megawave 6 lane P11 (#1557): Vegavis answers a question with Zebra on the RTX 3070,
+# from SOMA's model, no llama.cpp, at a measured rate. `zebra serve` takes the GPU
+# (Satin + Bobbin through PD53's NVK lane) and the OpenAI API on 127.0.0.1:8080;
+# Vegavis finds it, asks once its models are listed (--ask), and logs one
+# [vegavis.answer] line: prompt_tokens, tokens, ttft_ms, decode_ms, tok_s.
+# Zebra's own [zebra.gpu] rate lines say the positions ran on the GPU.
+# Needs the NVIDIA entry (`boot once nvidia`) and /models/qwen3-1.7b-fnords.gguf
+# (the x17 helper's models request copies the Mac's Sex/models/*.gguf).
+name = "pr-vegavis-zebra-rtx"
+about = "Vegavis answers on the RTX through zebra serve, tokens per second logged"
+proof = "P11"
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['driver_held|rm\.ready']
+
+[[step]]
+send = "run +net zebra serve @/models/qwen3-1.7b-fnords.gguf"
+wait = 6
+
+[[step]]
+sleep = 90
+
+[[step]]
+send = "hw zebra.gpu"
+wait = 6
+expect = ['\[zebra\.gpu\] loaded layers=28']
+forbid = ['\[zebra\.gpu\] fail', '(?i)panic']
+
+[[step]]
+send = "run +net vegavis --server=http://127.0.0.1:8080/v1 \"--ask=In one sentence: what is the capital of France?\""
+wait = 6
+
+[[step]]
+sleep = 240
+
+[[step]]
+send = "hw vegavis"
+wait = 6
+expect = ['\[vegavis\.ask\] server=http://127\.0\.0\.1:8080', '\[vegavis\.answer\] .*tokens=[1-9][0-9]* .*tok_s=[0-9.]+ ok=1']
+
+[[step]]
+send = "hw zebra.gpu"
+wait = 6
+expect = ['\[zebra\.gpu\] rate positions=']
+forbid = ['\[zebra\.gpu\] fail', '(?i)panic']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

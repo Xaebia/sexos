@@ -103,6 +103,7 @@ pub const COMMANDS: &[&[u8]] = &[
     b"pd",
     b"pkg",
     b"power",
+    b"powercut",
     b"probe-cancel",
     b"probe-help",
     b"probe-retry",

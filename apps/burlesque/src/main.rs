@@ -387,8 +387,8 @@ mod program {
                 // x17 check (megawave 6 P10): every element kind through .pptx and back.
                 if clean == "--pptx-selftest" {
                     match burlesque_core::pptx::roundtrip_selftest() {
-                        Ok(r) => sex_pdx::serial_record!("[burlesque.pptx.selftest] ok=1 slides={} text={} shapes={} lines={} tables={} pictures={} notes={} moved_px={} bytes={}",
-                            r.slides, r.text_boxes, r.shapes, r.lines, r.tables, r.pictures, r.notes, r.moved_px as u32, r.bytes),
+                        Ok(r) => sex_pdx::serial_record!("[burlesque.pptx.selftest] ok=1 slides={} text={} shapes={} lines={} tables={} pictures={} notes={} moved_px={} bytes={} charts={}",
+                            r.slides, r.text_boxes, r.shapes, r.lines, r.tables, r.pictures, r.notes, r.moved_px as u32, r.bytes, r.charts),
                         Err(e) => sex_pdx::serial_record!("[burlesque.pptx.selftest] ok=0 error={}", e),
                     }
                 }

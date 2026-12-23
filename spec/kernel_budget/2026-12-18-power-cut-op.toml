@@ -1,0 +1,2 @@
+change = 9
+reason = "Raised. SYS_POWER CUT (megawave 6 P5): a cold CF9 reset on purpose, with no flush, for the x17 power-cut loop that proves sexfs keeps every committed file. It cannot be a server: a server asking for a restart goes through the kernel's flush handshake with Files, which is exactly what a power cut must skip, and the reset port is the kernel's."

@@ -1,0 +1,37 @@
+# Crossdress with Vulkan: a Windows program in a Drag cell whose Vulkan calls go
+# to Mesa NVK on the RTX 3070 (megawave 6 lane P12, step G3). Its own workspace:
+# the NVK archive it links is built by the Mesa workflow, not by the image build.
+[package]
+name = "crossdress-vk"
+version = "0.1.0"
+# 2021: the NVK platform shim (ports/mesa/service/nvk_platform.rs) is 2021 code
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "crossdress-vk"
+path = "src/main.rs"
+
+[features]
+# Link Mesa NVK (static archive `libvulkan_nouveau.a` from SEXOS_NVK_LIB_DIR).
+# Without it the program says that this build has no Vulkan driver.
+nvk = []
+
+[dependencies]
+sex-std = { path = "../../crates/sex-std" }
+sex-libc = { path = "../../crates/sex-libc" }
+# for the NVK platform shim
+sex-pdx = { path = "../../crates/sex-pdx" }
+sex-app = { path = "../../crates/sex-app", default-features = false }
+drag-vmm = { path = "../../crates/drag-vmm" }
+sex-crossdress = { path = "../../crates/sex-crossdress" }
+sex-crossdress-vk = { path = "../../crates/sex-crossdress-vk" }
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+debug = false
+panic = "abort"
