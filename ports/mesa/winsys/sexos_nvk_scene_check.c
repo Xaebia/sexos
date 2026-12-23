@@ -873,6 +873,9 @@ int main(void)
     };
     VkDeviceSize zero = 0;
 
+    /* When each hundredth frame was done: a slow start (clocks, page tables)
+     * looks different from slow frames. */
+    uint32_t hundreds[SCENE_FRAMES / 100u];
     const uint64_t t0 = now_ms();
     for (uint32_t f = 0; f < SCENE_FRAMES; f++) {
         r = vkBeginCommandBuffer(cmd, &begin);
@@ -901,8 +904,15 @@ int main(void)
             printf("[nvk.scene] stopped step=frame frame=%u result=%d\n", f, (int)r);
             return 26;
         }
+        if ((f + 1u) % 100u == 0)
+            hundreds[f / 100u] = (uint32_t)(now_ms() - t0);
     }
     const uint64_t ms_total = now_ms() - t0;
+
+    printf("[nvk.scene] done_ms");
+    for (uint32_t h = 0; h < SCENE_FRAMES / 100u; h++)
+        printf(" %u=%" PRIu32, (h + 1u) * 100u, hundreds[h]);
+    printf("\n");
 
     /* Where a frame's time goes: the GPU's own time and the whole round trip,
      * for only the clears, one cube, and all of them; then all of them with the
