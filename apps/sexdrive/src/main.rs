@@ -662,6 +662,14 @@ fn nvme_read_into_bounce(offset: u64, size: u64) -> u64 {
     0u64
 }
 
+/// Whether a read goes straight into a program's lent memory: `device_read` and
+/// `device_read_runs` know that memory by its device address alone, so they pass it for
+/// both. Such a read may fail for a reason that says nothing about the drive (the target
+/// refused the write), and Files then reads the same blocks through its own buffer. So
+/// its error ends the request and leaves the queue running, once every command of it has
+/// completed; an ordinary read or a write that fails still stops the queue.
+fn into_program(va: u64, loan: u64) -> bool { loan != 0 && va == loan }
+
 // Called only with the peer-checked BOOT view from typed command admission.
 // The public block contract permits one page, not only the early 512-byte demo.
 /// Files' direct read (BLOCK_READ_DEVICE): the drive writes straight to `address`, memory
@@ -984,15 +992,17 @@ fn nvme_read_into_mapped_va(offset: u64, size: u64, dst_va: u64, loan: u64) -> u
     let sf = (dw3 >> 17) & 0x7FFF;
     let sc = sf & 0xFF;
     let sct = (sf >> 8) & 0x7;
-    if sc != 0 || sct != 0 {
-        unsafe { NVME_IO_STATE.ready = false; } // CQ error completed DMA; stop stale queue state.
+    let failed = sc != 0 || sct != 0;
+    if failed {
+        // CQ error completed DMA; stop stale queue state.
+        if !into_program(dst_va, loan) { unsafe { NVME_IO_STATE.ready = false; } }
         let sqhd = dw2 & 0xFFFF;
         let sqid = (dw2 >> 16) & 0xFFFF;
         serial_println!(
             "[sexdrive.block.read.handoff.err] reason=status_fail cid={} sc={} sct={} sqhd={} sqid={} dw3={:#x}",
             cid as u64, sc as u64, sct as u64, sqhd as u64, sqid as u64, dw3 as u64
         );
-        return BLOCK_ERR_NO_DEVICE;
+        if !into_program(dst_va, loan) { return BLOCK_ERR_NO_DEVICE; }
     }
 
     cq_head = (cq_head + 1) % io_qdepth();
@@ -1006,6 +1016,7 @@ fn nvme_read_into_mapped_va(offset: u64, size: u64, dst_va: u64, loan: u64) -> u
         NVME_IO_STATE.cq_phase = cq_phase;
     }
 
+    if failed { return BLOCK_ERR_NO_DEVICE; }
     // The CQE was observed (acquire) above, so the device's data is complete.
     if zero_copy {
         unsafe { if !ZERO_COPY_SEEN { ZERO_COPY_SEEN = true;
@@ -1133,8 +1144,9 @@ fn nvme_batch_runs(write: bool, runs: usize, place: impl Fn(usize) -> (u64, u64)
         }
     }
     if let Some((cid, sf)) = batch.first_error() {
-        unsafe { NVME_IO_STATE.ready = false; } // as for one command: stop on a CQ error.
-        serial_println!("[sexdrive.nvme.batch.stopped] errors={} first_cid={} first_status={:#x} ready=0", batch.errors(), cid, sf);
+        let ready = into_program(va, loan);
+        if !ready { unsafe { NVME_IO_STATE.ready = false; } } // as for one command.
+        serial_println!("[sexdrive.nvme.batch.stopped] errors={} first_cid={} first_status={:#x} ready={}", batch.errors(), cid, sf, ready as u32);
         return BLOCK_ERR_NO_DEVICE;
     }
     if status != 0 || !batch.succeeded() { return if status != 0 { status } else { BLOCK_ERR_NO_DEVICE }; }

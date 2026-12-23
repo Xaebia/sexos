@@ -1,0 +1,15 @@
+[package]
+name = "delta-git2"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "The part of git2's API that delta 0.23 uses (config reads, repository discovery, origin URL), on gitoxide's config parser instead of libgit2 (C)"
+
+[lib]
+name = "git2"
+
+[dependencies]
+gix-config = { version = "0.63", default-features = false }
+# gix-config needs a hash kind to build at all.
+gix-hash = { version = "0.29", default-features = false, features = ["sha1"] }
+regex = "1"
