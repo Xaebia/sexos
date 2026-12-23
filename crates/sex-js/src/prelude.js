@@ -1778,10 +1778,20 @@
       const exact = v => v && typeof v === 'object' && (v.min !== undefined || v.exact !== undefined);
       if (c.video && typeof c.video === 'object' && Object.values(c.video).some(exact)) return Promise.reject(new TypeError("Failed to execute 'getDisplayMedia' on 'MediaDevices': min and exact are not allowed"));
       if (H(OP.CAPTURE, 'secure') !== '1') return Promise.reject(domError('Permission denied', 'NotAllowedError'));
+      const cap = v => {
+        if (typeof v === 'number' && isFinite(v) && v > 0) return Math.floor(v);
+        if (v && typeof v === 'object') {
+          const n = v.max !== undefined ? v.max : v.ideal;
+          if (typeof n === 'number' && isFinite(n) && n > 0) return Math.floor(n);
+        }
+        return 0;
+      };
+      const vc = c.video && typeof c.video === 'object' ? c.video : {};
+      const maxW = cap(vc.width), maxH = cap(vc.height), maxFps = cap(vc.frameRate);
       const id = ++captureSeq;
       return new Promise((resolve, reject) => {
         captureAsks.set(id, { resolve, reject, a: false, v: true, c: { video: c.video }, screen: true });
-        H(OP.CAPTURE, 'display', String(id));
+        H(OP.CAPTURE, 'display', String(id), String(maxW), String(maxH), String(maxFps));
       });
     }
   }

@@ -67,6 +67,10 @@ struct Screen {
     buf: Vec<u32>,
     frames: u32,
     next_fake: u64,
+    /// Requested resolution and frame-rate caps (clamped to device/compositor limits).
+    cap_w: usize,
+    cap_h: usize,
+    cap_fps: u32,
     /// The page's question, answered once the first picture came (its size).
     ask: Option<(u64, CaptureAsk)>,
     since: u64,
@@ -113,7 +117,7 @@ pub struct Capture {
     fake_screen: bool,
     /// `--grant-media`: test-pattern devices are allowed without the card.
     pub auto_grant: bool,
-    app_media_override: Option<(bool, bool)>,
+    app_media_override: Option<(bool, bool, bool)>,
     /// A `getDisplayMedia` waiting for the person's pick in the Shell.
     screen_ask: Option<(u64, CaptureAsk)>,
     screen: Option<Screen>,
@@ -172,8 +176,8 @@ impl Capture {
     }
 
     /// Checks `/system/app-permissions.cfg` (via `app_permissions::OP` `VERB_GET`) for
-    /// Kaleidoscope's effective `(camera, microphone)` allowance before any capture begins.
-    pub fn app_media_allowed(&self) -> (bool, bool) {
+    /// Kaleidoscope's effective `(camera, microphone, screen)` allowance before any capture begins.
+    pub fn app_media_allowed(&self) -> (bool, bool, bool) {
         if let Some(ov) = self.app_media_override {
             return ov;
         }
@@ -194,7 +198,7 @@ impl Capture {
             if status == 0 {
                 if let Some(rep) = sex_pdx::app_permissions::decode_reply(reply) {
                     if rep.ok {
-                        return (rep.effective_cam, rep.effective_mic);
+                        return (rep.effective_cam, rep.effective_mic, rep.effective_screen);
                     }
                 }
             }
@@ -202,21 +206,27 @@ impl Capture {
         (
             sex_pdx::app_permissions::default_cam("kaleidoscope"),
             sex_pdx::app_permissions::default_mic("kaleidoscope"),
+            sex_pdx::app_permissions::default_screen("kaleidoscope"),
         )
     }
 
+    /// True while a granted screen or window share is actively running.
+    pub fn sharing(&self) -> bool {
+        self.screen.as_ref().is_some_and(|s| s.ask.is_none())
+    }
+
     #[cfg(test)]
-    pub fn set_app_media_policy(&mut self, cam: bool, mic: bool) {
-        self.app_media_override = Some((cam, mic));
+    pub fn set_app_media_policy(&mut self, cam: bool, mic: bool, screen: bool) {
+        self.app_media_override = Some((cam, mic, screen));
     }
 
     /// A page's `getUserMedia` calls. `framed`: it came from inside an iframe, which
     /// may not ask (no `allow=` delegation yet).
     pub fn take(&mut self, owner: u64, asks: Vec<CaptureAsk>, framed: bool) -> bool {
         let mut shown = false;
-        let (app_cam, app_mic) = self.app_media_allowed();
+        let (app_cam, app_mic, app_screen) = self.app_media_allowed();
         for ask in asks {
-            if ask.screen { self.take_screen(owner, ask, framed); continue; }
+            if ask.screen { self.take_screen(owner, ask, framed, app_screen); continue; }
             sex_pdx::serial_record!("[web.capture.ask] id={} origin={} audio={} video={} framed={}", ask.id, ask.origin, ask.audio as u8, ask.video as u8, framed as u8);
             if (ask.video && !app_cam) || (ask.audio && !app_mic) {
                 sex_pdx::serial_record!("[web.capture.app_perm] denied origin={} cam={} mic={}", ask.origin, app_cam as u8, app_mic as u8);
@@ -249,16 +259,21 @@ impl Capture {
     }
 
     /// A `getDisplayMedia`: the Shell asks the person, not this browser.
-    fn take_screen(&mut self, owner: u64, ask: CaptureAsk, framed: bool) {
+    fn take_screen(&mut self, owner: u64, ask: CaptureAsk, framed: bool, app_screen: bool) {
         let secure = self.shared.borrow().secure(&ask.origin);
-        sex_pdx::serial_record!("[web.share.ask] id={} origin={} framed={} fake={}", ask.id, ask.origin, framed as u8, self.fake_screen as u8);
+        sex_pdx::serial_record!("[web.share.ask] id={} origin={} framed={} fake={} cap={}x{}@{}", ask.id, ask.origin, framed as u8, self.fake_screen as u8, ask.max_width, ask.max_height, ask.max_fps);
+        if !app_screen {
+            sex_pdx::serial_record!("[web.share.app_perm] denied origin={} screen=0", ask.origin);
+            return self.answer(owner, &ask, "denied");
+        }
         if framed || !secure { return self.answer(owner, &ask, "denied"); }
         if self.screen_ask.is_some() { return self.answer(owner, &ask, "busy"); }
         if self.owner != owner { self.stop(); self.owner = owner; }
+        let (cap_w, cap_h, cap_fps) = screen_caps(&ask);
         if self.fake_screen {
             self.stop_screen(false);
             let now = sex_pdx::get_ticks();
-            self.screen = Some(Screen { bank: None, session: 0, kind: sex_app::screen_share::SCREEN, last_seq: 0, buf: Vec::new(), frames: 0, next_fake: now, ask: Some((owner, ask)), since: now });
+            self.screen = Some(Screen { bank: None, session: 0, kind: sex_app::screen_share::SCREEN, last_seq: 0, buf: Vec::new(), frames: 0, next_fake: now, cap_w, cap_h, cap_fps, ask: Some((owner, ask)), since: now });
             return;
         }
         if !sex_app::screen_share::ask() { return self.answer(owner, &ask, "busy"); }
@@ -278,7 +293,8 @@ impl Capture {
                     if self.screen.as_ref().is_some_and(|s| s.ask.is_none()) { self.stop_screen(false); self.answers.push((owner, String::from("capturegone\tscreen"))); }
                     let bank = sex_app::screen_share::bank();
                     if bank.is_none() { let _ = sex_app::screen_share::stop(); self.answer(owner, &ask, "busy"); continue; }
-                    self.screen = Some(Screen { bank, session, kind, last_seq: 0, buf: Vec::new(), frames: 0, next_fake: 0, ask: Some((owner, ask)), since: now });
+                    let (cap_w, cap_h, cap_fps) = screen_caps(&ask);
+                    self.screen = Some(Screen { bank, session, kind, last_seq: 0, buf: Vec::new(), frames: 0, next_fake: 0, cap_w, cap_h, cap_fps, ask: Some((owner, ask)), since: now });
                 }
                 Event::Denied | Event::Busy => {
                     if let Some((owner, ask)) = self.screen_ask.take() { self.answer(owner, &ask, if e == Event::Busy { "busy" } else { "denied" }); }
@@ -294,9 +310,14 @@ impl Capture {
         }
     }
 
-    /// The share ends; `tell`: the Shell hears this program no longer wants it.
+    /// The share ends immediately; `tell`: the Shell hears this program no longer wants it.
     fn stop_screen(&mut self, tell: bool) {
-        let Some(s) = self.screen.take() else { return };
+        let had_ask = self.screen_ask.take().is_some();
+        let Some(s) = self.screen.take() else {
+            if tell && had_ask { let _ = sex_app::screen_share::stop(); }
+            self.screen_picture = None;
+            return;
+        };
         if tell && s.session != 0 { let _ = sex_app::screen_share::stop(); }
         sex_pdx::serial_record!("[web.share.stop] frames={} told={}", s.frames, (tell && s.session != 0) as u8);
         self.screen_picture = None;
@@ -311,15 +332,18 @@ impl Capture {
     fn screen_step(&mut self, now: u64) -> bool {
         let me = self.me;
         let Some(s) = self.screen.as_mut() else { return false };
+        if now < s.next_fake { return false; }
+        let frame_interval = (1000 / s.cap_fps.max(1) as u64).max(1);
         let img = if s.session == 0 {
             // The test screen: bands and a moving box, at a screen's shape.
-            if now < s.next_fake { return false; }
-            s.next_fake = now + 1000 / 15;
-            let (w, h) = (sex_app::screen_share::MAX_W, sex_app::screen_share::MAX_H);
+            s.next_fake = now + frame_interval;
+            let (base_w, base_h) = (sex_app::screen_share::MAX_W, sex_app::screen_share::MAX_H);
+            let (w, h) = if base_w > s.cap_w || base_h > s.cap_h { sex_media::fit(base_w, base_h, s.cap_w, s.cap_h) } else { (base_w, base_h) };
+            let (w, h) = (w.max(16), h.max(16));
             s.buf.resize(w * h, 0);
-            let x0 = (s.frames as usize * 8) % (w - 64);
+            let x0 = (s.frames as usize * 8) % (w.saturating_sub(32).max(1));
             for y in 0..h { for x in 0..w {
-                s.buf[y * w + x] = if x >= x0 && x < x0 + 64 && y >= 200 && y < 264 { 0xFFFF_FFFF } else { [0xFF20_60C0, 0xFF30_A040, 0xFFC0_4040, 0xFFE0_C040][(x * 4 / w + y / 135) % 4] };
+                s.buf[y * w + x] = if x >= x0 && x < x0 + 32 && y >= h / 3 && y < h / 3 + 32 { 0xFFFF_FFFF } else { [0xFF20_60C0, 0xFF30_A040, 0xFFC0_4040, 0xFFE0_C040][(x * 4 / w + y * 4 / h) % 4] };
             } }
             Image { width: w, height: h, pixels: s.buf.clone() }
         } else {
@@ -328,11 +352,13 @@ impl Capture {
             if !bank.info().is_some_and(|i| i.target == me && i.session == s.session) { return false; }
             s.buf.resize(sex_app::screen_share::MAX_PIXELS, 0);
             let Some(f) = bank.read(s.last_seq, &mut s.buf) else { return false };
+            s.next_fake = now + frame_interval;
             s.last_seq = f.seq;
             let (mut w, mut h) = (f.width, f.height);
             let mut px = s.buf[..w * h].to_vec();
-            if w > MAX_W || h > MAX_H {
-                let (fw, fh) = sex_media::fit(w, h, MAX_W, MAX_H);
+            let (lim_w, lim_h) = (MAX_W.min(s.cap_w), MAX_H.min(s.cap_h));
+            if w > lim_w || h > lim_h {
+                let (fw, fh) = sex_media::fit(w, h, lim_w, lim_h);
                 let mut out = alloc::vec![0u32; fw * fh];
                 sex_uvc::pixel::scale_argb_fit(&px, w, h, &mut out, fw, fh);
                 (w, h, px) = (fw, fh, out);
@@ -353,13 +379,14 @@ impl Capture {
         let Some(s) = self.screen.as_mut() else { return };
         if s.ask.is_none() || (self.screen_picture.is_none() && now.saturating_sub(s.since) < 3000) { return; }
         let Some((owner, ask)) = s.ask.take() else { return };
-        let (w, h) = self.screen_picture.as_ref().map_or((sex_app::screen_share::MAX_W, sex_app::screen_share::MAX_H), |p| (p.width, p.height));
+        let (w, h) = self.screen_picture.as_ref().map_or((s.cap_w.min(sex_app::screen_share::MAX_W), s.cap_h.min(sex_app::screen_share::MAX_H)), |p| (p.width, p.height));
+        let fps = s.cap_fps;
         let title = s.bank.and_then(|b| b.info()).filter(|i| i.target == me && i.session == s.session)
             .map(|i| String::from_utf8_lossy(i.title()).replace(['\t', '\n'], " "));
         let label = if s.session == 0 { String::from("SexOS test screen") } else { title.filter(|t| !t.is_empty()).unwrap_or_else(|| String::from("Screen")) };
         let surface = if s.kind == sex_app::screen_share::WINDOW { "window" } else { "monitor" };
-        sex_pdx::serial_record!("[web.capture.result] id={} result=ok screen={} label={} size={}x{}", ask.id, surface, label, w, h);
-        self.answers.push((owner, alloc::format!("capture\t{}\tok\t\t\t{label}\tscreen\t{w}\t{h}\t15\t{surface}", ask.id)));
+        sex_pdx::serial_record!("[web.capture.result] id={} result=ok screen={} label={} size={}x{}@{}", ask.id, surface, label, w, h, fps);
+        self.answers.push((owner, alloc::format!("capture\t{}\tok\t\t\t{label}\tscreen\t{w}\t{h}\t{fps}\t{surface}", ask.id)));
     }
 
     fn log_prompt(&self) {
@@ -419,7 +446,7 @@ impl Capture {
 
     /// Starts what `ask` wants and answers the page.
     fn grant(&mut self, owner: u64, ask: &CaptureAsk) {
-        let (app_cam, app_mic) = self.app_media_allowed();
+        let (app_cam, app_mic, _) = self.app_media_allowed();
         if (ask.video && !app_cam) || (ask.audio && !app_mic) {
             return self.answer(owner, ask, "denied");
         }
@@ -612,6 +639,13 @@ impl Capture {
         if text == self.saved { return; }
         if files::write(window, SITES, text.as_bytes()).is_ok() { self.saved = text; }
     }
+}
+
+fn screen_caps(ask: &CaptureAsk) -> (usize, usize, u32) {
+    let w = if ask.max_width > 0 { (ask.max_width as usize).clamp(160, MAX_W) } else { sex_app::screen_share::MAX_W.min(MAX_W) };
+    let h = if ask.max_height > 0 { (ask.max_height as usize).clamp(120, MAX_H) } else { sex_app::screen_share::MAX_H.min(MAX_H) };
+    let fps = if ask.max_fps > 0 { (ask.max_fps as u32).clamp(1, 30) } else { 15 };
+    (w, h, fps)
 }
 
 fn camera_bank() -> Option<usb_uvc::FrameBank> {

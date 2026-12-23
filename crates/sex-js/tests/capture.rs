@@ -171,3 +171,31 @@ fn the_built_in_meet_page_may_ask_with_its_fragment() {
     s.eval("navigator.mediaDevices.getUserMedia({ video: true }).catch(e => console.log(e.name))", "t.js").unwrap();
     assert_eq!(logs(&mut s), ["0:NotAllowedError"]);
 }
+
+#[test]
+fn get_display_media_passes_resolution_and_fps_caps_and_revokes_on_stop() {
+    let mut s = page("https://meet.example/room", "<video id=v autoplay muted></video>", Some(shared()));
+    s.eval(r#"
+        navigator.mediaDevices.getDisplayMedia({
+          video: { width: { max: 1280 }, height: { ideal: 720 }, frameRate: { max: 10 } }
+        }).then(st => {
+          window.sh = st;
+          document.getElementById('v').srcObject = st;
+          const t = st.getVideoTracks()[0];
+          console.log('share', t.kind, t.readyState, t.getSettings().frameRate, t.getSettings().displaySurface);
+        }, e => console.log('err', e.name));
+    "#, "t.js").unwrap();
+    let asks = std::mem::take(&mut s.page_mut().capture_asks);
+    assert_eq!(asks.len(), 1);
+    assert!(asks[0].screen);
+    assert_eq!((asks[0].max_width, asks[0].max_height, asks[0].max_fps), (1280, 720, 10));
+    s.dispatch(&format!("capture\t{}\tok\t\t\tDisplay\tscreen\t1280\t720\t10\tmonitor", asks[0].id)).unwrap();
+    assert_eq!(logs(&mut s), ["0:share video live 10 monitor"]);
+    assert_eq!(s.page().screen_use, Some(true));
+    s.eval("sh.getVideoTracks()[0].stop(); console.log(sh.getVideoTracks()[0].readyState)", "t.js").unwrap();
+    assert_eq!(logs(&mut s), ["0:ended"]);
+    assert_eq!(s.page().screen_use, Some(false));
+    // min/exact constraints remain disallowed per W3C Screen Capture spec.
+    s.eval("navigator.mediaDevices.getDisplayMedia({ video: { width: { exact: 640 } } }).catch(e => console.log(e.name))", "t.js").unwrap();
+    assert_eq!(logs(&mut s), ["0:TypeError"]);
+}

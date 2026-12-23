@@ -179,9 +179,15 @@ fn test_media_capture_tracker_prevents_cross_pd_spoof_and_suppression() {
 
     // High-word alias, out-of-range mask, nonzero b, or PD 0 must be rejected.
     assert_eq!(tracker.apply(&mut bar, 7, kind | (1 << 32), 0, 0), Err(()));
-    assert_eq!(tracker.apply(&mut bar, 7, kind, 4, 0), Err(()));
+    assert_eq!(tracker.apply(&mut bar, 7, kind, 8, 0), Err(()));
     assert_eq!(tracker.apply(&mut bar, 7, kind, 0, 1), Err(()));
     assert_eq!(tracker.apply(&mut bar, 0, kind, 1, 0), Err(()));
+    assert_eq!(bar.bell_state.media_capture_mask, 3);
+
+    // Screen share (bit 2 = 4) aggregates cleanly alongside cam (1) and mic (2).
+    assert_eq!(tracker.apply(&mut bar, 7, kind, 7, 0), Ok(true));
+    assert_eq!(bar.bell_state.media_capture_mask, 7);
+    assert_eq!(tracker.apply(&mut bar, 7, kind, 3, 0), Ok(true));
     assert_eq!(bar.bell_state.media_capture_mask, 3);
 
     // Multi-owner aggregation: PD 7 drops to cam-only (1), PD 12 adds mic (2) -> 3.

@@ -48,7 +48,6 @@ struct TurnStream {
     server: usize,
     stream: TcpStream,
     sent: u32,
-    unsent: u32,
     got: u32,
 }
 
@@ -346,7 +345,7 @@ impl Rtc {
                         match tls_ok {
                             Ok(()) => {
                                 sex_pdx::serial_record!("[web.rtc.turn_stream] peer={} server={} transport={:?} addr={} ok=1", id, agent_turn_idx, tr, addr);
-                                self.turn_streams.push(TurnStream { peer: id, server: agent_turn_idx, stream, sent: 0, unsent: 0, got: 0 });
+                                self.turn_streams.push(TurnStream { peer: id, server: agent_turn_idx, stream, sent: 0, got: 0 });
                             }
                             Err(e) => {
                                 sex_pdx::serial_record!("[web.rtc.turn_stream] peer={} server={} tls=fail error={:?}", id, agent_turn_idx, e);
@@ -390,13 +389,22 @@ impl Rtc {
             }
         }
         // TURN TCP/TLS streams in.
+        let mut dead_turns = Vec::new();
         for k in 0..self.turn_streams.len() {
+            let mut closed = false;
             for _ in 0..64 {
                 let ts = &mut self.turn_streams[k];
                 let n = match ts.stream.read(window, &mut self.buf) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        if ts.stream.is_closed(window).unwrap_or(true) { closed = true; }
+                        break;
+                    }
                     Ok(n) => n,
-                    Err(_) => break,
+                    Err(e) => {
+                        sex_pdx::serial_record!("[web.rtc.turn_stream] peer={} server={} read=fail error={:?}", ts.peer, ts.server, e);
+                        closed = true;
+                        break;
+                    }
                 };
                 ts.got += 1;
                 let (peer, server) = (ts.peer, ts.server);
@@ -404,6 +412,12 @@ impl Rtc {
                 r.now = sex_pdx::get_ticks();
                 r.receive_stream(peer, server, &self.buf[..n]);
             }
+            if closed { dead_turns.push(k); }
+        }
+        for k in dead_turns.into_iter().rev() {
+            let ts = self.turn_streams.swap_remove(k);
+            sex_pdx::serial_record!("[web.rtc.turn_stream] peer={} server={} closed=1 sent={} got={}", ts.peer, ts.server, ts.sent, ts.got);
+            ts.stream.close(window);
         }
         // Real time: after a slow turn only the newest sound is sent. Encoding a backlog
         // would make the next turn slower still (a CI VM fell 7 s behind this way and
@@ -497,10 +511,15 @@ impl Rtc {
                         }
                     }
                     sex_ice::Route::Stream { server } => {
-                        if let Some(ts) = self.turn_streams.iter_mut().find(|s| s.peer == id && s.server == server) {
-                            match ts.stream.write_all(window, &data) {
-                                Ok(()) => ts.sent += 1,
-                                Err(e) => { ts.unsent += 1; if ts.unsent <= 4 { sex_pdx::serial_record!("[web.rtc.turn_unsent] peer={} server={} bytes={} err={:?}", id, server, data.len(), e); } }
+                        if let Some(pos) = self.turn_streams.iter().position(|s| s.peer == id && s.server == server) {
+                            let res = self.turn_streams[pos].stream.write_all(window, &data);
+                            match res {
+                                Ok(()) => self.turn_streams[pos].sent += 1,
+                                Err(e) => {
+                                    let ts = self.turn_streams.swap_remove(pos);
+                                    sex_pdx::serial_record!("[web.rtc.turn_unsent] peer={} server={} bytes={} err={:?}", id, server, data.len(), e);
+                                    ts.stream.close(window);
+                                }
                             }
                         }
                     }
@@ -684,9 +703,10 @@ impl Rtc {
                 continue;
             }
             let w = r.sync.take_window();
+            let drift = r.sync.drift_ms();
             let sync = if w.measured == 0 { "unmeasured" } else if w.in_sync() { "ok" } else { "off" };
-            sex_pdx::serial_record!("[web.call] key={} t={}s fps={}.{} shown={} waited={} measured={} skew_p50_ms={} skew_p95_ms={} skew_max_ms={} noticeable={} errors={} sync={}",
-                r.key, secs, fps10 / 10, fps10 % 10, w.shown, w.held, w.measured, w.p50_ms, w.p95_abs_ms, w.max_abs_ms, w.noticeable, r.errors, sync);
+            sex_pdx::serial_record!("[web.call] key={} t={}s fps={}.{} shown={} waited={} measured={} skew_p50_ms={} skew_p95_ms={} skew_max_ms={} drift_ms={} noticeable={} errors={} sync={}",
+                r.key, secs, fps10 / 10, fps10 % 10, w.shown, w.held, w.measured, w.p50_ms, w.p95_abs_ms, w.max_abs_ms, drift, w.noticeable, r.errors, sync);
         }
     }
 

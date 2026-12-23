@@ -452,7 +452,8 @@ pub enum UpdateKind {
     /// Versioned source-bound UTC snapshots; only the exact-metadata receiver
     /// may apply this form. Generic apply_update deliberately rejects it.
     SetCivilClock = 11,
-    /// Active camera/microphone capture mask (`a = bit 0 camera | bit 1 mic`).
+    /// Active camera/microphone/screen capture mask
+    /// (`a = bit 0 camera | bit 1 mic | bit 2 screen share`).
     SetMediaCapture = 12,
 }
 
@@ -630,7 +631,7 @@ impl MediaCaptureTracker {
         let mut i = 0;
         while i < MAX_MEDIA_CAPTURE_OWNERS {
             if self.owners[i].0 != 0 {
-                mask |= self.owners[i].1 & 0x3;
+                mask |= self.owners[i].1 & 0x7;
             }
             i += 1;
         }
@@ -654,12 +655,12 @@ impl MediaCaptureTracker {
     ) -> Result<bool, ()> {
         if caller_pd == 0
             || raw_arg0 != UpdateKind::SetMediaCapture as u64
-            || raw_mask > 0x3
+            || raw_mask > 0x7
             || raw_b != 0
         {
             return Err(());
         }
-        let m = (raw_mask & 0x3) as u8;
+        let m = (raw_mask & 0x7) as u8;
         let prev_agg = bar.bell_state.media_capture_mask;
         if m == 0 {
             for slot in &mut self.owners {

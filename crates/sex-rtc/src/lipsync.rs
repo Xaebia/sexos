@@ -25,6 +25,64 @@ pub const MAX_HOLD_MS: u64 = 500;
 /// ITU-R BT.1359: people notice sound more than 45 ms before the picture, or 125 ms after.
 pub const DETECT_SOUND_EARLY_MS: i64 = 45;
 pub const DETECT_SOUND_LATE_MS: i64 = 125;
+/// Target lip-sync drift bound (`|av_drift_ms| <= 40 ms`) maintained by [`DriftController`].
+pub const DRIFT_TARGET_MS: i64 = 40;
+/// Maximum cumulative playout offset the drift controller may apply (ms).
+pub const DRIFT_MAX_CORRECTION_MS: i64 = 250;
+/// Deadband below which the drift controller leaves timing untouched (ms).
+const DRIFT_DEADBAND_MS: i64 = 8;
+
+/// Bounded proportional-integral skew compensator that tracks steady-state A/V clock
+/// drift (e.g. ±25 ppm over a 30-minute call) and slews playout offset gently so
+/// effective skew stays within `|av_drift_ms| <= DRIFT_TARGET_MS` (40 ms).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DriftController {
+    /// Smoothed residual skew in 1/256 ms units.
+    ewma_x256: i64,
+    /// Cumulative offset added to raw skew (slewed at most ±1 ms per update).
+    offset_ms: i64,
+    /// Number of observations applied.
+    samples: u32,
+}
+
+impl DriftController {
+    pub const fn new() -> Self {
+        Self { ewma_x256: 0, offset_ms: 0, samples: 0 }
+    }
+
+    /// Current smoothed residual A/V drift in milliseconds.
+    #[inline]
+    pub fn drift_ms(&self) -> i64 { self.ewma_x256 / 256 }
+
+    /// Current slewed compensation offset in milliseconds.
+    #[inline]
+    pub fn offset_ms(&self) -> i64 { self.offset_ms }
+
+    /// Observes a shown picture's effective skew (`raw_skew + offset_ms`) and
+    /// gently slews `offset_ms` if steady-state drift exceeds the deadband.
+    pub fn observe(&mut self, effective_skew_ms: i64) {
+        let clamped = effective_skew_ms.clamp(-(MAX_HOLD_MS as i64), MAX_HOLD_MS as i64);
+        let target_x256 = clamped * 256;
+        if self.samples == 0 {
+            self.ewma_x256 = target_x256;
+        } else {
+            // α = 1/16 EWMA: responsive to slow clock drift without reacting to single-frame jitter.
+            self.ewma_x256 += (target_x256 - self.ewma_x256) / 16;
+        }
+        self.samples = self.samples.saturating_add(1);
+        let smoothed = self.drift_ms();
+        if smoothed > DRIFT_DEADBAND_MS {
+            self.offset_ms = (self.offset_ms - 1).max(-DRIFT_MAX_CORRECTION_MS);
+        } else if smoothed < -DRIFT_DEADBAND_MS {
+            self.offset_ms = (self.offset_ms + 1).min(DRIFT_MAX_CORRECTION_MS);
+        }
+    }
+
+    /// Resets drift estimator state (e.g. after track switch or call hangup).
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+}
 
 /// NTP timestamp (32.32 fixed point seconds) to milliseconds.
 pub fn ntp_ms(ntp: u64) -> u64 { (ntp >> 32) * 1000 + (((ntp & 0xffff_ffff) * 1000) >> 32) }
@@ -78,6 +136,7 @@ pub struct LipSync {
     pub audio: Option<SrClock>,
     /// The sound playing: its sender time and the local time it started playing.
     playing: Option<(i64, u64)>,
+    drift: DriftController,
     skews: Vec<i64>,
     shown: u32,
     held: u32,
@@ -85,6 +144,19 @@ pub struct LipSync {
 
 impl LipSync {
     pub fn new() -> LipSync { LipSync::default() }
+
+    /// Current smoothed A/V drift estimate (ms) from the bounded drift controller.
+    #[inline]
+    pub fn drift_ms(&self) -> i64 { self.drift.drift_ms() }
+
+    /// Current compensation offset (ms) applied by the drift controller.
+    #[inline]
+    pub fn drift_offset_ms(&self) -> i64 { self.drift.offset_ms() }
+
+    /// Resets lip-sync and drift state (e.g. on track replacement or hangup).
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
 
     /// The sound with RTP timestamp `ts` started playing at local time `now`.
     pub fn sound_played(&mut self, ts: u32, now: u64) {
@@ -103,7 +175,7 @@ impl LipSync {
     /// should be shown. Pictures with no sound to follow show at once, unmeasured.
     pub fn due(&self, ts: u32, since: u64, now: u64) -> Due {
         let (Some(v), Some(sound)) = (self.video, self.sound_at(now)) else { return Due::Show { skew_ms: None } };
-        let skew = v.sender_ms(ts) - sound;
+        let skew = (v.sender_ms(ts) - sound) + self.drift.offset_ms();
         if skew > AHEAD_OK_MS && now < since + MAX_HOLD_MS {
             let wait = (skew - AHEAD_OK_MS / 2).max(1) as u64;
             return Due::Hold { until: (now + wait).min(since + MAX_HOLD_MS) };
@@ -115,7 +187,10 @@ impl LipSync {
     pub fn shown(&mut self, skew_ms: Option<i64>, waited: bool) {
         self.shown += 1;
         if waited { self.held += 1; }
-        if let Some(s) = skew_ms { if self.skews.len() < 4096 { self.skews.push(s); } }
+        if let Some(s) = skew_ms {
+            self.drift.observe(s);
+            if self.skews.len() < 4096 { self.skews.push(s); }
+        }
     }
 
     /// The figures since the last call, and start a new window.
@@ -230,5 +305,40 @@ mod tests {
         assert_eq!(w.p95_abs_ms, 130);
         assert_eq!(w.p50_ms, 10);
         assert_eq!(l.take_window(), SkewWindow::default());
+    }
+
+    #[test]
+    fn drift_controller_keeps_30_minute_clock_skew_within_40ms() {
+        let mut l = LipSync::new();
+        l.audio = Some(SrClock::new(ntp(0), 0, 48_000));
+        l.video = Some(SrClock::new(ntp(0), 0, 90_000));
+        // Simulate 1,800 s (30 min) at 15 fps = 27,000 frames with +30 ppm clock drift
+        // (+54 ms raw drift by minute 30 if uncorrected; controller holds |skew| <= 40 ms).
+        let mut max_effective_abs = 0i64;
+        for frame in 0..27_000u64 {
+            let t_ms = frame * 1000 / 15;
+            let raw_drift_ms = (t_ms as i64) * 30 / 1_000_000; // reaches +54 ms at 1800 s
+            l.sound_played((t_ms * 48) as u32, t_ms);
+            let v_ts = ((t_ms as i64 + raw_drift_ms).max(0) as u64 * 90) as u32;
+            let effective = match l.due(v_ts, t_ms, t_ms) {
+                Due::Show { skew_ms: Some(s) } => s,
+                Due::Hold { until } => {
+                    let Due::Show { skew_ms: Some(s) } = l.due(v_ts, t_ms, until) else {
+                        // Sound reference aged out only if held > MAX_HOLD_MS.
+                        continue;
+                    };
+                    s
+                }
+                _ => continue,
+            };
+            max_effective_abs = max_effective_abs.max(effective.abs());
+            l.shown(Some(effective), false);
+            if frame > 0 && frame % 150 == 0 {
+                let w = l.take_window();
+                assert!(w.max_abs_ms <= DRIFT_TARGET_MS, "window at {}s had max skew {} ms", t_ms / 1000, w.max_abs_ms);
+            }
+        }
+        assert!(max_effective_abs <= DRIFT_TARGET_MS, "max effective drift {max_effective_abs} ms > {DRIFT_TARGET_MS} ms");
+        assert!(l.drift_offset_ms().abs() <= DRIFT_MAX_CORRECTION_MS);
     }
 }

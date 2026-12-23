@@ -142,3 +142,39 @@ fn stream_framing() {
     m.add_xor_address(attr::XOR_PEER_ADDRESS, addr);
     assert_eq!(Message::decode(&m.encode(None, false)).unwrap().xor_address(attr::XOR_PEER_ADDRESS), Some(addr));
 }
+
+#[test]
+fn stream_framer_rejects_corrupt_oversized_and_overflow() {
+    // Bad STUN magic cookie drops stream immediately.
+    let mut f = Framer::default();
+    let mut bad = Message::request(method::ALLOCATE, [4; 12]).encode(None, false);
+    bad[4] ^= 0xFF;
+    assert!(f.try_push(&bad));
+    assert!(f.next().is_none());
+    assert!(f.corrupted());
+    assert!(!f.try_push(&[0u8; 4]));
+
+    // Oversized STUN body (> MAX_STUN_BODY_LEN) is rejected.
+    let mut f = Framer::default();
+    let mut hdr = [0u8; 8];
+    hdr[0] = 0x00;
+    hdr[1] = 0x01;
+    let big = (stun::MAX_STUN_BODY_LEN as u16) + 4;
+    hdr[2..4].copy_from_slice(&big.to_be_bytes());
+    hdr[4..8].copy_from_slice(&0x2112_A442u32.to_be_bytes());
+    f.push(&hdr);
+    assert!(f.next().is_none());
+    assert!(f.corrupted());
+
+    // Reserved ChannelData range (0x5000..=0x7FFF) is rejected.
+    let mut f = Framer::default();
+    f.push(&[0x50, 0x00, 0x00, 0x04, 0, 0, 0, 0]);
+    assert!(f.next().is_none());
+    assert!(f.corrupted());
+
+    // Buffer cap (MAX_STREAM_BUFFER) prevents unbounded growth.
+    let mut f = Framer::default();
+    assert!(!f.try_push(&vec![0u8; stun::MAX_STREAM_BUFFER + 1]));
+    assert!(f.corrupted());
+    assert_eq!(f.buffered_len(), 0);
+}

@@ -320,21 +320,70 @@ pub fn read_channel_data(b: &[u8]) -> Option<(u16, &[u8])> {
     Some((u16::from_be_bytes([b[0], b[1]]), b.get(4..4 + n)?))
 }
 
+/// Maximum buffered bytes retained by [`Framer`] for a single TURN TCP/TLS stream.
+pub const MAX_STREAM_BUFFER: usize = 128 * 1024;
+/// Maximum STUN body length accepted over a TURN TCP/TLS stream.
+pub const MAX_STUN_BODY_LEN: usize = 16 * 1024;
+
 /// Cuts a TCP or TLS byte stream to a TURN server into whole STUN and ChannelData
-/// messages (RFC 6544-style framing, as RFC 8656 uses on streams).
+/// messages (RFC 6544-style framing, as RFC 8656 uses on streams). Bounded against
+/// oversized bodies, invalid magic cookies, and unbounded buffer growth.
 #[derive(Default, Debug)]
-pub struct Framer { buf: Vec<u8> }
+pub struct Framer {
+    buf: Vec<u8>,
+    corrupted: bool,
+}
+
 impl Framer {
-    pub fn push(&mut self, bytes: &[u8]) { self.buf.extend_from_slice(bytes); }
+    /// True once the stream violated framing bounds or magic cookie checks.
+    pub fn corrupted(&self) -> bool { self.corrupted }
+    /// Bytes currently buffered waiting for a complete frame.
+    pub fn buffered_len(&self) -> usize { self.buf.len() }
+    /// Appends stream bytes while enforcing [`MAX_STREAM_BUFFER`]. Returns `false`
+    /// if the stream overflowed or was already corrupted.
+    pub fn try_push(&mut self, bytes: &[u8]) -> bool {
+        if self.corrupted { return false; }
+        if self.buf.len().saturating_add(bytes.len()) > MAX_STREAM_BUFFER {
+            self.buf.clear();
+            self.corrupted = true;
+            return false;
+        }
+        self.buf.extend_from_slice(bytes);
+        true
+    }
+    pub fn push(&mut self, bytes: &[u8]) { let _ = self.try_push(bytes); }
     /// The next whole message, if the stream holds one.
     pub fn next(&mut self) -> Option<Vec<u8>> {
-        if self.buf.len() < 4 { return None; }
+        if self.corrupted || self.buf.len() < 4 { return None; }
         let n = u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize;
         let (take, keep) = match self.buf[0] >> 6 {
-            0 => (HEADER + n, HEADER + n),
-            1 => ((4 + n + 3) / 4 * 4, 4 + n),
+            0 => {
+                if n % 4 != 0 || n > MAX_STUN_BODY_LEN {
+                    self.buf.clear();
+                    self.corrupted = true;
+                    return None;
+                }
+                if self.buf.len() >= 8 && self.buf[4..8] != MAGIC.to_be_bytes() {
+                    self.buf.clear();
+                    self.corrupted = true;
+                    return None;
+                }
+                (HEADER + n, HEADER + n)
+            }
+            1 => {
+                if !(0x40..=0x4F).contains(&self.buf[0]) {
+                    self.buf.clear();
+                    self.corrupted = true;
+                    return None;
+                }
+                ((4 + n + 3) / 4 * 4, 4 + n)
+            }
             // Not a TURN stream: drop it rather than read garbage forever.
-            _ => { self.buf.clear(); return None; }
+            _ => {
+                self.buf.clear();
+                self.corrupted = true;
+                return None;
+            }
         };
         if self.buf.len() < take { return None; }
         let mut msg: Vec<u8> = self.buf.drain(..take).collect();

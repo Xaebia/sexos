@@ -149,4 +149,9 @@ pub struct CaptureAsk {
     /// `getDisplayMedia`: the screen or a window, which the Shell asks the person for
     /// (the browser shows no card of its own), rather than the camera.
     pub screen: bool,
+    /// Optional resolution and frame-rate caps requested by `getDisplayMedia`
+    /// (`0` means unconstrained / browser default).
+    pub max_width: u16,
+    pub max_height: u16,
+    pub max_fps: u8,
 }

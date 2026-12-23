@@ -1391,8 +1391,10 @@ impl Browser {
             let seen = CAPTURING.load(core::sync::atomic::Ordering::Relaxed);
             (seen & 1 != 0, seen & 2 != 0)
         } else {
-            let now = if self.capture.owner() == self.doc.get().owner() { self.capture.using } else { (false, false) };
-            CAPTURING.store(now.0 as u8 | (now.1 as u8) << 1, core::sync::atomic::Ordering::Relaxed);
+            let is_owner = self.capture.owner() == self.doc.get().owner();
+            let now = if is_owner { self.capture.using } else { (false, false) };
+            let scr = if is_owner { self.capture.sharing() } else { false };
+            CAPTURING.store(now.0 as u8 | (now.1 as u8) << 1 | (scr as u8) << 2, core::sync::atomic::Ordering::Relaxed);
             now
         };
         if SERVING.load(core::sync::atomic::Ordering::Relaxed).is_null() {
@@ -2640,6 +2642,7 @@ impl Browser {
         let screen = doc.screen_use.take();
         if let Some((a, v)) = uses { self.capture.uses(owner, a, v); }
         if let Some(on) = screen { self.capture.uses_screen(owner, on); }
+        if uses.is_some() || screen.is_some() { self.sync_media_tally(); }
         if asks.is_empty() && uses.is_none() && screen.is_none() { return; }
         let shown = self.capture.take(owner, asks, framed);
         if let Some(card) = self.capture.prompt().filter(|_| shown) {
@@ -2654,7 +2657,9 @@ impl Browser {
     /// Answers the page, shows the camera in its stream elements, and keeps the
     /// microphone flowing. Returns how soon to come back.
     fn sync_media_tally(&mut self) {
-        let mask = (self.capture.using.0 as u8) | ((self.capture.using.1 as u8) << 1);
+        let mask = (self.capture.using.0 as u8)
+            | ((self.capture.using.1 as u8) << 1)
+            | ((self.capture.sharing() as u8) << 2);
         if mask != self.media_tally {
             self.media_tally = mask;
             #[cfg(target_os = "none")]

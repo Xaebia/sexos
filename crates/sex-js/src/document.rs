@@ -608,13 +608,17 @@ impl Page for Document {
                         if capture.is_none() || self.capture_asks.len() >= 16 { return None; }
                         let id = a.get(1)?.parse().ok()?;
                         let text = |i: usize| String::from(a.get(i).copied().unwrap_or("").trim());
-                        self.capture_asks.push(crate::capture::CaptureAsk { id, origin, audio: flag(2), video: flag(3), audio_device: text(4), video_device: text(5), screen: false });
+                        self.capture_asks.push(crate::capture::CaptureAsk { id, origin, audio: flag(2), video: flag(3), audio_device: text(4), video_device: text(5), screen: false, max_width: 0, max_height: 0, max_fps: 0 });
                         None
                     }
                     "display" => {
                         if capture.is_none() || self.capture_asks.len() >= 16 { return None; }
                         let id = a.get(1)?.parse().ok()?;
-                        self.capture_asks.push(crate::capture::CaptureAsk { id, origin, audio: false, video: true, audio_device: String::new(), video_device: String::new(), screen: true });
+                        let num = |i: usize| a.get(i).and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0);
+                        let max_width = num(2).min(4096) as u16;
+                        let max_height = num(3).min(4096) as u16;
+                        let max_fps = num(4).min(60) as u8;
+                        self.capture_asks.push(crate::capture::CaptureAsk { id, origin, audio: false, video: true, audio_device: String::new(), video_device: String::new(), screen: true, max_width, max_height, max_fps });
                         None
                     }
                     "use" => {

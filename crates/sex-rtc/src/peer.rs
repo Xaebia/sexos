@@ -1162,7 +1162,7 @@ impl Peer {
     }
 
     /// Whether media can flow now.
-    pub fn media_ready(&self) -> bool { self.srtp_tx.is_some() && self.agent.as_ref().is_some_and(|a| a.selected().is_some()) }
+    pub fn media_ready(&self) -> bool { !self.closed && self.srtp_tx.is_some() && self.agent.as_ref().is_some_and(|a| a.selected().is_some()) }
 
     /// The bitrate the video encoder should aim at for transceiver `i`.
     pub fn target_bps(&self, i: usize) -> u32 {
@@ -1218,11 +1218,14 @@ impl Peer {
     pub fn poll_event(&mut self) -> Option<Event> { self.events.pop_front() }
     /// A datagram to send: from the host socket at `from` to `to`, or on TURN stream N.
     pub fn poll_transmit(&mut self) -> Option<(Route, Vec<u8>)> { self.out.pop_front() }
+    /// True while outbound datagrams or TURN frames are still queued.
+    pub fn has_pending_transmit(&self) -> bool { !self.out.is_empty() }
 
     /// The ICE agent's candidate and pair counts, for diagnostics (see sex-ice).
     pub fn ice_counts(&self) -> Option<(usize, usize, [usize; 4])> { self.agent.as_ref().map(|a| a.pair_counts()) }
     pub fn poll_timeout(&self) -> Option<u64> {
         let mut t = self.agent.as_ref().and_then(|a| a.poll_timeout());
+        if self.closed { return t; }
         let d = self.dtls.as_ref().and_then(|d| d.poll_timeout());
         t = match (t, d) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) };
         if self.media_ready() { t = Some(t.map_or(self.next_nack, |x| x.min(self.next_nack))); }

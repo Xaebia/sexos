@@ -292,7 +292,7 @@ impl Rtc {
 
     /// Peers that are closed and have nothing left to send.
     pub fn take_closed(&mut self) -> Vec<u32> {
-        let gone: Vec<u32> = self.peers.iter().filter(|e| e.peer.closed && e.peer.poll_timeout().is_none()).map(|e| e.id).collect();
+        let gone: Vec<u32> = self.peers.iter().filter(|e| e.peer.closed && e.peer.poll_timeout().is_none() && !e.peer.has_pending_transmit()).map(|e| e.id).collect();
         gone
     }
     pub fn remove(&mut self, id: u32) { self.peers.retain(|e| e.id != id); }
