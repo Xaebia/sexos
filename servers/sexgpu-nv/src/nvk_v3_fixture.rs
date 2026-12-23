@@ -39,7 +39,7 @@ use sex_gpu_nv::{
     rm::Session,
     vas_map::{
         DynamicVas, PageTablePool, PinTable, UnpinError, LEGACY_BIND_END, LEGACY_BIND_START,
-        MAX_PIN_PAGES, PAGE, VA_REPLAY_END, VA_REPLAY_START, VA_USABLE_END, VA_USABLE_START,
+        MAX_PIN_PAGES, PAGE, VA_OWN_END, VA_OWN_START, VA_REPLAY_END, VA_REPLAY_START, VA_USABLE_END, VA_USABLE_START,
     },
 };
 use sex_pdx::{
@@ -561,6 +561,7 @@ impl<'a> Service<'a> {
             Queues::new(Ranges {
                 usable: (VA_USABLE_START, VA_USABLE_END),
                 replay: (VA_REPLAY_START, VA_REPLAY_END),
+                own: (VA_OWN_START, VA_OWN_END),
             })
             .with_extra_range((LEGACY_BIND_START, LEGACY_BIND_END))
         } else {
@@ -568,6 +569,7 @@ impl<'a> Service<'a> {
             Queues::new(Ranges {
                 usable: (start, end),
                 replay: (LEGACY_BIND_START, LEGACY_BIND_END),
+                own: (0, 0),
             })
         };
         // Advertise ENGINE_BIND in NVK_DEVICE_INFO so Mesa NVK admits the device.
@@ -1191,8 +1193,10 @@ impl<'a> Service<'a> {
                 return Ok((task, ring_page(page) as u64, status_page(page) as u64));
             }
             let ring_va = life::lend(caller, ring_page(page) as u64, true).map_err(|e| ("lend_ring", e))?;
-            let status_va =
-                life::lend(caller, status_page(page) as u64, false).map_err(|e| ("lend_status", e))?;
+            let status_va = life::lend(caller, status_page(page) as u64, false).map_err(|e| {
+                take_page_back(caller, ring_va);
+                ("lend_status", e)
+            })?;
             Ok((task, ring_va, status_va))
         });
         match lent {
@@ -1262,6 +1266,7 @@ impl<'a> Service<'a> {
         self.publish_status();
         self.queues.destroy(c.slot);
         self.contexts[k] = None;
+        take_context_back(&c);
         if let Some(idx) = self.client_idx(c.owner_pd) {
             if let Some(client) = self.clients[idx].as_mut() {
                 client.active_contexts = client.active_contexts.saturating_sub(1);
@@ -1901,6 +1906,7 @@ impl<'a> Service<'a> {
             if self.contexts[k].is_some_and(|c| c.owner_pd == caller) {
                 if let Some(c) = self.contexts[k].take() {
                     self.queues.destroy(c.slot);
+                    take_context_back(&c);
                 }
             }
         }
@@ -1944,6 +1950,26 @@ impl<'a> Service<'a> {
         }
         self.close_session(session, bar0, clock, target, "owner_exit");
     }
+}
+
+/// Ends the loans of a context's ring and status page. A program has only
+/// `app_lifecycle::LOANS` of them, and the lane's next program gets the same two pages.
+/// After the program's exit the kernel has ended them already; its refusal is fine.
+fn take_context_back(c: &Context) {
+    take_page_back(c.owner_pd, c.ring_va);
+    take_page_back(c.owner_pd, c.status_va);
+}
+
+fn take_page_back(caller: u32, va: u64) {
+    use sex_pdx::app_lifecycle as life;
+    for _ in 0..64 {
+        // RETRY: the kernel's table was in use.
+        if life::take_back(caller, va) != Err(life::RETRY) {
+            return;
+        }
+        sex_pdx::sys_yield();
+    }
+    log!("{} phase=loan_kept caller={} va={:#x}", LABEL, caller, va);
 }
 
 /// Which lane takes a v3 call: the caller's own lane; an Open goes to the
