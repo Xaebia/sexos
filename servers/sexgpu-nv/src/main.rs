@@ -378,7 +378,17 @@ fn nvk_info_epochs() -> Option<nvk_device_info::Epochs> {
 // Snapshot of PCI lease and BOOT0 observations made in this service lifetime.
 static NVK_IDENTITY: AtomicU64 = AtomicU64::new(0);
 
+/// The program the person is using (0: none), as the Shell last said (`FRONT_OP`).
+static FRONT_PROGRAM: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 fn reply_or_reject(message: sex_pdx::PdxMessage) {
+    // The Shell does not wait for a reply. Kept from any loop, so none is lost at start.
+    if message.type_id == n::FRONT_OP {
+        if let Some(pd) = n::front_program(message.type_id, [message.arg0, message.arg1, message.arg2], message.caller_pd) {
+            FRONT_PROGRAM.store(pd, Ordering::Relaxed);
+        }
+        return;
+    }
     if message.type_id == sex_pdx::power::OP_DEVICE_SLEEP && message.caller_pd == 0 {
         return;
     }

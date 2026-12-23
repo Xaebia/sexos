@@ -145,13 +145,8 @@ struct Waiter {
     since: u64,
 }
 
-#[derive(Clone, Copy)]
-struct Ce2ClearWindow {
-    phys_base: u64,
-    va_base: u64,
-    fence_slot: usize,
-    next_fence: u32,
-}
+#[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+mod wash;
 
 pub(super) struct Service<'a> {
     channel: V3FixtureChannel<'a>,
@@ -189,7 +184,8 @@ pub(super) struct Service<'a> {
     /// `dead`, and the channel is verified gone: nothing on the GPU uses its memory.
     stopped: bool,
     /// Optional direct-map VA window + dedicated fence slot for CE2 (`0xC7B5`) async VRAM zeroing.
-    ce2_clear: Option<Ce2ClearWindow>,
+    /// Set on the one lane that clears free video memory.
+    wash: Option<wash::Wash>,
     /// First arena context page of this lane (lane * MAX_CONTEXTS).
     page_base: usize,
     /// Hotpath counters for rate-limiting serial logs.
@@ -205,6 +201,8 @@ pub(super) struct Service<'a> {
     time_queue_ms: u64,
     time_room_ms: u64,
     time_kicks: u64,
+    /// TSC ticks spent answering kicks, start to end.
+    time_kick_tsc: u64,
     time_wait_ms: u64,
     time_waits: u64,
     time_late_wakes: u64,
@@ -450,6 +448,10 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
             .get(object)
             .filter(|p| p.caller == self.caller_pd)
             .ok_or(())?;
+        if !self.pins.may_bind(object, va, offset) {
+            log!("{} phase=bind_refused object={} va={:#x} offset={:#x} why=not_its_address", LABEL, object, va, offset);
+            return Err(());
+        }
         let owned = pin.device_address..pin.device_address + pin.pages * PAGE;
         // Record metadata first (validates range & capacity); roll back on HW error.
         let result = if pin.is_vram {
@@ -596,7 +598,7 @@ impl<'a> Service<'a> {
             next_ctx_seq: 1,
             irq,
             vram: None,
-            ce2_clear: None,
+            wash: None,
             slot: None,
             dead: false,
             stopped: false,
@@ -610,6 +612,7 @@ impl<'a> Service<'a> {
             time_queue_ms: 0,
             time_room_ms: 0,
             time_kicks: 0,
+            time_kick_tsc: 0,
             waiters: [None; MAX_CLIENTS],
             live: false,
             slept_out: false,
@@ -643,33 +646,6 @@ impl<'a> Service<'a> {
         );
         self.slot = Some(slot);
         self.vram = Some((pool, slot));
-    }
-
-    /// Attach a direct-mapped GPU virtual window over the `ProgramVram` pool
-    /// and a dedicated release-word fence slot for hardware CE2 (`0xC7B5`)
-    /// async VRAM zeroing on allocations larger than `CE2_MIN_CLEAR_BYTES`.
-    #[allow(dead_code)]
-    pub(super) fn attach_ce2_clear_window(&mut self, va_base: u64, fence_slot: usize) {
-        if let Some((pool, _)) = self.vram.as_ref() {
-            if self.channel.release_va_for(fence_slot).is_some()
-                && va_base % sex_gpu_nv::program_vram::CHUNK == 0
-            {
-                self.channel.reset_release_word(fence_slot);
-                self.ce2_clear = Some(Ce2ClearWindow {
-                    phys_base: pool.borrow().pool().start,
-                    va_base,
-                    fence_slot,
-                    next_fence: 1,
-                });
-                log!(
-                    "{} phase=vram_ce2_clear va_base={:#x} phys_base={:#x} fence_slot={}",
-                    LABEL,
-                    va_base,
-                    pool.borrow().pool().start,
-                    fence_slot
-                );
-            }
-        }
     }
 
     #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
@@ -1283,7 +1259,7 @@ impl<'a> Service<'a> {
         let access = dma_lend::DEVICE_READ | dma_lend::DEVICE_WRITE;
         match dma_lend::lend_self(caller, address, pages * PAGE, access) {
             Ok(loan) if loan.pages == pages => {
-                let Some(object) = self.pins.insert(caller, loan.device_address, pages) else {
+                let Some(object) = self.pins.insert(caller, address, loan.device_address, pages) else {
                     let _ = dma_lend::give_back(loan.device_address);
                     return v3::BUSY;
                 };
@@ -1330,7 +1306,7 @@ impl<'a> Service<'a> {
         );
         if back.is_err() {
             // Re-insert so the service never loses track of a retained loan.
-            let _ = self.pins.insert(pin.caller, pin.device_address, pin.pages);
+            let _ = self.pins.insert(pin.caller, pin.address, pin.device_address, pin.pages);
             return v3::BUSY;
         }
         0
@@ -1347,108 +1323,33 @@ impl<'a> Service<'a> {
             log!("{} phase=vram_refused step=watch caller={} status={:#x}", LABEL, caller, status);
             return v3::DENIED;
         }
-        let (dirty, slot) = {
-            let Some((pool, slot)) = self.vram.as_ref() else {
-                return v3::UNSUPPORTED;
-            };
-            let slot = *slot;
-            let bytes = pages * PAGE;
-            let taken = pool.borrow_mut().alloc(slot, bytes);
-            match taken {
-                Ok(d) => (d, slot),
-                Err(_) => return v3::BUSY,
-            }
+        let Some((pool, slot)) = self.vram.as_ref().map(|(pool, slot)| (pool.clone(), *slot)) else {
+            return v3::UNSUPPORTED;
         };
-        let extent = dirty.extent();
-        let bytes = extent.end - extent.start;
-        let use_ce2 = dirty.prefers_ce2() && self.ce2_clear.is_some();
-        let clear_res = if use_ce2 {
-            let ce2 = self.ce2_clear.as_mut().unwrap();
-            let fence_slot = ce2.fence_slot;
-            let Some(fence_va) = self.channel.release_va_for(fence_slot) else {
-                if let Some((pool, _)) = self.vram.as_ref() {
-                    pool.borrow_mut().free_extent(slot, extent.start, bytes);
-                }
-                return v3::LOST;
-            };
-            let dst_va = ce2.va_base.wrapping_add(extent.start.wrapping_sub(ce2.phys_base));
-            let chunks = bytes.div_ceil(sex_gpu_nv::program_vram::CE2_MAX_CHUNK_BYTES) as u32;
-            if ce2.next_fence == 0 || ce2.next_fence.checked_add(chunks.saturating_sub(1)).is_none() {
-                self.channel.reset_release_word(fence_slot);
-                ce2.next_fence = 1;
-            }
-            let base_payload = ce2.next_fence;
-            let channel = &mut self.channel;
-            let res = unsafe {
-                dirty.clear_with_ce2(dst_va, fence_va, base_payload, |plan| {
-                    const MAX_BATCH: usize = 8;
-                    const CE2_CLEAR_TIMEOUT_MS: u64 = 50;
-                    let mut staged = 0usize;
-                    let mut last_payload = 0u32;
-                    for pkt in plan {
-                        channel.stage_service(bar0, &pkt.words)?;
-                        staged += 1;
-                        last_payload = pkt.fence_payload;
-                        if staged >= MAX_BATCH {
-                            channel.publish(bar0)?;
-                            let started = sex_pdx::get_ticks();
-                            while channel.release_word_for(fence_slot).unwrap_or(0) != last_payload {
-                                if sex_pdx::get_ticks().wrapping_sub(started) >= CE2_CLEAR_TIMEOUT_MS {
-                                    return Err(sex_gpu_nv::Error::Timeout {
-                                        reg: 0,
-                                        last: channel.release_word_for(fence_slot).unwrap_or(0),
-                                    });
-                                }
-                                core::hint::spin_loop();
-                            }
-                            staged = 0;
-                        }
+        let clean = pool.borrow_mut().alloc_clean(slot, pages * PAGE);
+        let washed = clean.is_some();
+        let alloc = match clean {
+            Some(alloc) => alloc,
+            // The washing lane is lost or was never opened: clear it by hand.
+            None => {
+                let Ok(dirty) = pool.borrow_mut().alloc(slot, pages * PAGE) else { return v3::BUSY };
+                let extent = dirty.extent();
+                // SAFETY: the serve loop owns PRAMIN, and nothing maps these chunks yet.
+                match unsafe { dirty.clear(bar0) } {
+                    Ok(alloc) => alloc,
+                    Err(error) => {
+                        pool.borrow_mut().free_extent(slot, extent.start, extent.end - extent.start);
+                        log!("{} phase=vram_refused step=clear caller={} bytes={:#x} err={:?}", LABEL, caller,
+                            extent.end - extent.start, error);
+                        return v3::LOST;
                     }
-                    if staged > 0 {
-                        channel.publish(bar0)?;
-                        let started = sex_pdx::get_ticks();
-                        while channel.release_word_for(fence_slot).unwrap_or(0) != last_payload {
-                            if sex_pdx::get_ticks().wrapping_sub(started) >= CE2_CLEAR_TIMEOUT_MS {
-                                return Err(sex_gpu_nv::Error::Timeout {
-                                    reg: 0,
-                                    last: channel.release_word_for(fence_slot).unwrap_or(0),
-                                });
-                            }
-                            core::hint::spin_loop();
-                        }
-                    }
-                    Ok(channel.release_word_for(fence_slot).unwrap_or(0))
-                })
-            };
-            if res.is_ok() {
-                ce2.next_fence = base_payload.wrapping_add(chunks).max(1);
-            }
-            res
-        } else {
-            unsafe { dirty.clear(bar0) }
-        };
-        let alloc = match clear_res {
-            Ok(a) => a,
-            Err(e) => {
-                if let Some((pool, _)) = self.vram.as_ref() {
-                    pool.borrow_mut().free_extent(slot, extent.start, bytes);
                 }
-                log!(
-                    "{} phase=vram_refused step=clear mode={} caller={} bytes={:#x} err={:?}",
-                    LABEL,
-                    if use_ce2 { "ce2" } else { "pramin" },
-                    caller,
-                    bytes,
-                    e
-                );
-                return v3::LOST;
             }
         };
+        let extent = alloc.extent();
         let alloc_pages = alloc.pages();
         let Some(object) = self.pins.insert_vram(caller, extent.start, alloc_pages) else {
-            if let Some((pool, _)) = self.vram.as_ref() {
-                pool.borrow_mut().free_extent(slot, extent.start, bytes);
-            }
+            pool.borrow_mut().free_extent(slot, extent.start, extent.end - extent.start);
             return v3::BUSY;
         };
         let used = self.vram.as_ref().map_or(0, |(pool, _)| pool.borrow().used_bytes());
@@ -1460,7 +1361,7 @@ impl<'a> Service<'a> {
             extent.start,
             alloc_pages,
             used,
-            if use_ce2 { "ce2" } else { "pramin" }
+            if washed { "before" } else { "pramin" }
         );
         object
     }
@@ -1558,12 +1459,14 @@ impl<'a> Service<'a> {
         if now.wrapping_sub(self.probe_at) >= PROBE_MS {
             if self.time_kicks != 0 {
                 log!(
-                    "{} phase=time window_ms={} bind_ms={} queue_ms={} room_ms={} kicks={} wait_ms={} waits={} late_wakes={}",
+                    "{} phase=time window_ms={} bind_ms={} queue_ms={} room_ms={} kicks={} kick_us={} wait_ms={} waits={} late_wakes={}",
                     LABEL, now.wrapping_sub(self.probe_at), self.time_bind_ms, self.time_queue_ms,
-                    self.time_room_ms, self.time_kicks, self.time_wait_ms, self.time_waits, self.time_late_wakes
+                    self.time_room_ms, self.time_kicks,
+                    self.time_kick_tsc / super::TSC_PER_US.load(super::Ordering::Relaxed).max(1),
+                    self.time_wait_ms, self.time_waits, self.time_late_wakes
                 );
                 (self.time_bind_ms, self.time_queue_ms, self.time_room_ms, self.time_kicks) = (0, 0, 0, 0);
-                (self.time_wait_ms, self.time_waits, self.time_late_wakes) = (0, 0, 0);
+                (self.time_wait_ms, self.time_waits, self.time_late_wakes, self.time_kick_tsc) = (0, 0, 0, 0);
             }
             self.probe_at = now;
             if let Some(lost) = self.probe(bar0, now, caller_pd, slot) {
@@ -1584,7 +1487,9 @@ impl<'a> Service<'a> {
                 return v3::LOST;
             }
         }
+        let began = super::rdtsc();
         let (drained, any_published) = self.drain_slot(session, bar0, clock, caller_pd, slot);
+        self.time_kick_tsc += super::rdtsc().wrapping_sub(began);
         self.kick_count = self.kick_count.wrapping_add(1);
         if self.kick_count <= 4 || self.kick_count % 65_536 == 0 || matches!(drained, Drain::Lost(_)) {
             log!(
@@ -1906,6 +1811,10 @@ impl<'a> Service<'a> {
         }
 
         if unmap_ok {
+            // SAFETY: the program's work has drained and all its mappings are gone.
+            if let Err(error) = unsafe { self.vas.forget_own(bar0, clock) } {
+                log!("{} phase=own_addresses_kept caller={} reason={}", LABEL, caller, error);
+            }
             let mut objects = [0u64; sex_gpu_nv::vas_map::MAX_PINS];
             let mut count = 0;
             for p in self.pins.caller_pins(caller) {

@@ -14,6 +14,14 @@ use crate::falcon::GSP;
 use crate::msgq::{self, Queues};
 use crate::{regs, rd32, rd64, rpc, sequencer, wr32, Clock, Error, Mmio};
 
+/// `NVA06F_CTRL_CMD_SET_INTERLEAVE_LEVEL` (535.113.01 `ctrla06fgpfifo.h`): one level word.
+pub const CTRL_SET_INTERLEAVE_LEVEL: u32 = 0xa06f_0109;
+/// `NVA06C_CTRL_INTERLEAVE_LEVEL_*` (`ctrla06c.h`). A new channel is at medium
+/// (`kernel_channel_group_api.c`).
+pub const INTERLEAVE_LOW: u32 = 0;
+pub const INTERLEAVE_MEDIUM: u32 = 1;
+pub const INTERLEAVE_HIGH: u32 = 2;
+
 pub const FN_FREE: u32 = 10;
 pub const FN_GET_GSP_STATIC_INFO: u32 = 65;
 pub const FN_GSP_RM_CONTROL: u32 = 76;
@@ -756,6 +764,13 @@ impl<'m, 'a> Session<'m, 'a> {
             Some(status) => Err(Error::Rm { what: cmd, status }),
             None => Err(Error::Gsp("RM_CONTROL reply too short")),
         }
+    }
+
+    /// How often a live channel's turn comes round (`INTERLEAVE_*`). May change while the
+    /// channel runs.
+    pub fn set_interleave_level(&mut self, m: &mut impl Mmio, c: &mut impl Clock, client: u32, channel: u32,
+        level: u32) -> Result<(), Error> {
+        self.control(m, c, client, channel, CTRL_SET_INTERLEAVE_LEVEL, &level.to_le_bytes()).map(|_| ())
     }
 
     /// Inventory the dedicated R535 NV40_I2C object's physical ports. This
