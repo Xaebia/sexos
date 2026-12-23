@@ -580,6 +580,27 @@ fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>
     Ok(matches!(stop, Stop::Exited(0)))
 }
 
+fn abort_exit(code: i32) -> ! {
+    let last = VK_LAST.load(Relaxed);
+    let here = main as usize;
+    let sp: usize;
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack)) };
+    let mut callers = String::new();
+    let mut found = 0;
+    for i in 0..1024 {
+        // SAFETY: the words above the stack pointer of a thread deep in a Vulkan call.
+        let w = unsafe { ((sp + i * 8) as *const usize).read_volatile() };
+        if w.abs_diff(here) < 48 << 20 && w != here {
+            callers.push_str(&format!(" {:+#x}", w as i64 - here as i64));
+            found += 1;
+            if found == 40 { break; }
+        }
+    }
+    log(&format!("[crossdress.vk.abort] code={code} last={} callers(main{:+#x})={callers}",
+        if last == u64::MAX { "none" } else { command_name(last) }, 0));
+    std::process::exit(code)
+}
+
 fn main() {
     let mut path: Option<String> = None;
     let mut cell_mib = 0;
@@ -607,6 +628,9 @@ fn main() {
     if cell_mib == 0 { cell_mib = if game_dir.is_some() { GAME_CELL_MIB } else if wine_dir.is_some() { WINE_CELL_MIB } else { DEFAULT_CELL_MIB }; }
     sex_std::name_window(b"Crossdress");
     log(&format!("[crossdress.vk.start] program={} wine={} nvk={}", path.as_deref().unwrap_or("built-in vk_triangle.exe"), wine_dir.as_deref().unwrap_or("no"), cfg!(feature = "nvk") as u8));
+    // C code under the bridge (Mesa) that calls abort(): say during which command, and
+    // which return addresses are on the stack (as offsets from `main`, for a symbol table).
+    sex_libc::set_exit(abort_exit);
     std::panic::set_hook(Box::new(|info| log(&format!("[crossdress.vk.error] panic {info}"))));
     // A watch thread: a run that hangs still says where it is.
     let _ = std::thread::Builder::new().name("crossdress-watch".into()).spawn(|| loop {

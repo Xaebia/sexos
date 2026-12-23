@@ -245,6 +245,8 @@ impl Bridge {
             if matches!(i as u32, cmd::vkCreateWin32SurfaceKHR | cmd::vkGetPhysicalDeviceWin32PresentationSupportKHR) {
                 return (self.instance != 0 && plat.surface_extension().is_some()) as u64;
             }
+            // A loader's command that a bare driver lacks: the bridge answers it itself.
+            if COMMANDS[i as usize].name == "vkEnumerateInstanceLayerProperties\0" { return 1; }
             return (self.proc(plat, i as u32) != 0) as u64;
         }
         if index >= COMMANDS.len() as u64 { self.counters.refused += 1; return result(VK_ERROR_UNKNOWN); }
@@ -255,6 +257,10 @@ impl Bridge {
         let mut raw = [0u8; 14 * 8];
         if n > 0 && !mem.read(slots_va, &mut raw[..n * 8]) { self.counters.refused += 1; return result(VK_ERROR_UNKNOWN); }
         for (i, s) in slots.iter_mut().enumerate().take(n) { *s = u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap()); }
+        // No layers, when the host is a driver without a loader in front (NVK on SexOS).
+        if c.name == "vkEnumerateInstanceLayerProperties\0" && self.proc(plat, index) == 0 {
+            return if slots[0] != 0 && mem.write(slots[0], &0u32.to_le_bytes()) { 0 } else { result(VK_ERROR_UNKNOWN) };
+        }
         self.arena.reset();
         self.backs.clear();
         // The slot of a waiting command's timeout (nanoseconds).
