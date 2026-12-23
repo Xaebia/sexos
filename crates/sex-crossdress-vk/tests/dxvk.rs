@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Direct3D 11 in a cell: a Windows program calls DXVK's d3d11.dll, DXVK calls Vulkan
+//! through the bridge's vulkan-1.dll, and the test host's driver (lavapipe) draws.
+//! DXVK's threads run on the cell's thread support; its window and registry calls go to
+//! the cell's own USER32, GDI32 and ADVAPI32 (guest/win).
+//! Needs Wine's PE DLLs (CROSSDRESS_WINE_DIR, scripts/fetch_wine_pe.sh), DXVK's DLLs
+//! (CROSSDRESS_DXVK_DIR, scripts/fetch_dxvk.sh), clang, lld-link, the mingw-w64 Windows
+//! headers and a Vulkan loader. SKIPs without them.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use sex_crossdress::cell::Cell;
+use sex_crossdress::process::{Stop, VULKAN_CALLBACK};
+use sex_crossdress_vk::cell::CellMem;
+use sex_crossdress_vk::Bridge;
+use std::path::PathBuf;
+use std::process::Command;
+
+#[path = "../../sex-crossdress/tests/common/mod.rs"]
+mod common;
+mod support;
+use common::native::{Native, NATIVE};
+use support::skip;
+
+struct Program { text: Vec<u8>, bridge: Bridge, vulkan: support::Host, t0: std::time::Instant }
+
+impl sex_crossdress::process::Host for Program {
+    fn output(&mut self, _: u32, b: &[u8]) { self.text.extend_from_slice(b); }
+    // DXVK's threads sleep and wait with timeouts: the real clock.
+    fn now_ms(&mut self) -> u64 { self.t0.elapsed().as_millis() as u64 }
+    fn sleep(&mut self, ms: u32) { std::thread::sleep(std::time::Duration::from_millis(ms as u64)); }
+    fn callback(&mut self, n: u32, args: [u64; 4], cell: &mut Cell) -> u64 {
+        if n != VULKAN_CALLBACK { return 0; }
+        self.bridge.call(&mut CellMem(cell), &mut self.vulkan, args[0], args[1])
+    }
+}
+
+/// The files for `C:\windows\system32` and the test programs, built into the target's
+/// temporary folder: (name, bytes).
+fn build() -> Result<Vec<(String, Vec<u8>)>, String> {
+    let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dxvk");
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    for tool in ["clang", "lld-link", "llvm-dlltool"] {
+        if Command::new(tool).arg("--version").output().is_err() { return Err(format!("no {tool}")); }
+    }
+    let inc = std::env::var("CROSSDRESS_VK_INCLUDE").unwrap_or_else(|_| "/usr/include".into());
+    if !std::path::Path::new(&inc).join("vulkan/vulkan_core.h").exists() { return Err("no Vulkan headers".into()); }
+    let mingw = std::env::var("CROSSDRESS_MINGW_INCLUDE").unwrap_or_else(|_| "/usr/share/mingw-w64/include".into());
+    if !std::path::Path::new(&mingw).join("d3d11.h").exists() { return Err("no mingw-w64 Windows headers".into()); }
+    let run = |script: &str, args: &[&std::ffi::OsStr]| {
+        let o = Command::new("bash").arg(here.join(script)).args(args).output().map_err(|e| e.to_string())?;
+        assert!(o.status.success(), "{script} fails:\n{}", String::from_utf8_lossy(&o.stderr));
+        Ok::<(), String>(())
+    };
+    run("guest/build_dll.sh", &[tmp.join("vulkan-1.dll").as_os_str(), inc.as_ref()])?;
+    run("guest/win/build_win.sh", &[tmp.as_os_str(), mingw.as_ref()])?;
+    run("guest/test/build_d3d11.sh", &[tmp.as_os_str(), tmp.as_os_str(), mingw.as_ref()])?;
+    let mut files = Vec::new();
+    for name in ["vulkan-1.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "d3d11_clear.exe", "d3d11_triangle.exe"] {
+        files.push((name.to_string(), std::fs::read(tmp.join(name)).map_err(|e| format!("{name}: {e}"))?));
+    }
+    Ok(files)
+}
+
+fn run_program(exe_name: &str, tag: &str) -> Option<(Stop, String, sex_crossdress_vk::Counters)> {
+    if std::env::var_os("CROSSDRESS_WINE_DIR").is_none() { skip(tag, "no CROSSDRESS_WINE_DIR (scripts/fetch_wine_pe.sh)"); return None; }
+    let Some(dxvk) = std::env::var_os("CROSSDRESS_DXVK_DIR").map(PathBuf::from) else { skip(tag, "no CROSSDRESS_DXVK_DIR (scripts/fetch_dxvk.sh)"); return None; };
+    let files = match build() { Ok(b) => b, Err(why) => { skip(tag, &why); return None; } };
+    let vulkan = match support::host() { Ok(h) => h, Err(why) => { skip(tag, &why); return None; } };
+    let _one = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let exe = &files.iter().find(|(n, _)| n == exe_name).unwrap().1;
+    let Some(mut p) = common::wine_process(exe, &format!("C:\\test\\{exe_name}")) else { skip(tag, "Wine's DLLs are not all there"); return None; };
+    for (name, bytes) in files.iter().filter(|(n, _)| n.ends_with(".dll")) {
+        p.nt.add_file(&sex_crossdress::nt::normalize(&format!("C:\\windows\\system32\\{name}")), bytes.clone());
+    }
+    for name in ["d3d11.dll", "dxgi.dll"] {
+        let bytes = std::fs::read(dxvk.join(name)).unwrap_or_else(|e| panic!("{name} in CROSSDRESS_DXVK_DIR: {e}"));
+        p.nt.add_file(&sex_crossdress::nt::normalize(&format!("C:\\windows\\system32\\{name}")), bytes);
+    }
+    let Some(mut cpu) = Native::new(&mut p.cell) else { skip(tag, "the guest addresses are taken in this process"); return None; };
+    let mut program = Program { text: Vec::new(), bridge: Bridge::new(), vulkan, t0: std::time::Instant::now() };
+    let stop = sex_crossdress::wine::run(&mut p, &mut cpu, &mut program);
+    drop(cpu);
+    let text = String::from_utf8_lossy(&program.text).into_owned();
+    for line in text.lines() { println!("[vk.{tag}.out] {line}"); }
+    let c = program.bridge.counters;
+    println!("[vk.{tag}] stop={stop:?} calls={} refused={} threads={} switches={} syscalls={} exits={}", c.calls, c.refused, p.threads.len(), p.counters.switches, p.counters.syscalls, p.counters.exits);
+    if stop != Stop::Exited(0) { for (base, size) in &p.nt.modules { println!("[vk.{tag}] module {base:#x}+{size:#x}"); } }
+    Some((stop, text, c))
+}
+
+#[test]
+fn dxvk_clears_and_presents_a_direct3d_11_back_buffer() {
+    let Some((stop, text, c)) = run_program("d3d11_clear.exe", "dxvk") else { return };
+    if stop == Stop::Exited(10) { return skip("dxvk", "DXVK finds no usable Vulkan device on this host"); }
+    assert_eq!(stop, Stop::Exited(0), "the Direct3D 11 program's checks passed");
+    assert!(text.contains("[d3d11.clear] PASS clear=1 frames=4"));
+    assert_eq!(c.refused, 0);
+}
+
+#[test]
+fn dxvk_draws_a_direct3d_11_triangle() {
+    let Some((stop, text, c)) = run_program("d3d11_triangle.exe", "dxvk.triangle") else { return };
+    if stop == Stop::Exited(10) { return skip("dxvk.triangle", "DXVK finds no usable Vulkan device on this host"); }
+    assert_eq!(stop, Stop::Exited(0), "the Direct3D 11 program's checks passed");
+    assert!(text.contains("[d3d11.triangle] PASS triangle=1 frames=8"));
+    assert_eq!(c.refused, 0);
+}

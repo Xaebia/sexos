@@ -66,4 +66,5 @@ fn wines_loader_loads_vulkan_1_dll_and_the_triangle_runs() {
     assert_eq!(stop, Stop::Exited(0), "the Windows program's checks passed");
     assert!(text.contains(if headless { "[vk.triangle] PASS triangle=1 swapchain=1" } else { "[vk.triangle] PASS triangle=1 swapchain=0" }));
     assert_eq!(c.refused, 0);
+    if headless { assert_eq!(program.vulkan.window, (0x1_4000_0000, 0x10042), "the Windows handles reach the host as given"); }
 }

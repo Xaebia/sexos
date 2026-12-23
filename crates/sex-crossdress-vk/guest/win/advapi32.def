@@ -1,0 +1,9 @@
+LIBRARY ADVAPI32.dll
+EXPORTS
+AllocateLocallyUniqueId
+RegCloseKey
+RegNotifyChangeKeyValue
+RegOpenKeyExA
+RegOpenKeyExW
+RegQueryValueExA
+RegQueryValueExW

@@ -1,0 +1,37 @@
+# Crossdress: Direct3D 11 through DXVK in a cell (2026-12-22)
+
+Lane P12 (issue 1557), step G4. A Windows program's Direct3D 11 calls now run through
+DXVK 2.5.3 (unmodified release DLLs) in a Crossdress cell and reach the host's Vulkan
+driver through the bridge. Proven on the test host (lavapipe); not yet on the x17.
+
+## What is new
+
+- `crates/sex-crossdress-vk/guest/win/`: the cell's own `USER32.dll` (windows as
+  rectangles with window longs, one display `DISPLAY1` with one mode, exported
+  `crossdress_display` for the host to set), `GDI32.dll` (no device contexts) and
+  `ADVAPI32.dll` (an empty registry, `AllocateLocallyUniqueId`). Exactly what DXVK's
+  `d3d11.dll` and `dxgi.dll` import, plus `CreateWindowEx`/`DestroyWindow` for the test
+  programs. Built by `build_win.sh` with clang, lld-link and the mingw-w64 headers.
+- `scripts/fetch_dxvk.sh`: DXVK 2.5.3's release archive, SHA-256 pinned
+  (`CROSSDRESS_DXVK_DIR`). Listed in `docs/BRIDGE_LEDGER.md` section 5.
+- `guest/test/d3d11_clear.c`, `d3d11_triangle.c`, `build_d3d11.sh`: device and swap
+  chain on a window, clear, a triangle from a vertex buffer with vertex and pixel
+  shader and a constant buffer, read back every frame, present.
+  `d3d11_shaders.h` holds the two compiled shaders (from Wine's tests, LGPL, source in
+  comments): the build has no HLSL compiler (Ubuntu's vkd3d-compiler 1.2 has none).
+- `tests/dxvk.rs`: both programs in a cell on the native test vCPU. Results here:
+  clear 953 Vulkan calls, 4 threads; triangle 1,238 Vulkan calls, 5 threads; 0 refused.
+- `crates/sex-crossdress`: `NtDuplicateObject`; a relocated image's header now names
+  its new base (Windows does this; without it Wine's loader relocated the image a
+  second time, which is why no relocated DLL had worked under Wine before: vulkan-1.dll
+  was the first, once ucrtbase took its preferred base).
+- CI: `mesa-nvk.yml` job `bridge` installs `mingw-w64-common` and fetches DXVK.
+
+## Not covered, named
+
+- The x17: `apps/crossdress-vk` still runs only the built-in Vulkan triangle. It needs
+  Wine's DLLs, DXVK and these DLLs staged and the Wine start path.
+- USER32 has no window classes, messages, input or cursor: a real game needs them.
+- One display mode; `ChangeDisplaySettingsExW` refuses other modes.
+- Present goes to a headless surface in the tests; frame pacing is unmeasured.
+- Every Vulkan call is one exit from the cell (no batching yet).

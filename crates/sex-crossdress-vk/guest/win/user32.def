@@ -1,0 +1,33 @@
+LIBRARY USER32.dll
+EXPORTS
+AdjustWindowRectEx
+ChangeDisplaySettingsExW
+CreateWindowExA
+CreateWindowExW
+DestroyWindow
+DisplayConfigGetDeviceInfo
+EnumDisplayMonitors
+EnumDisplaySettingsW
+GetClientRect
+GetDisplayConfigBufferSizes
+GetForegroundWindow
+GetMonitorInfoW
+GetWindowLongA
+GetWindowLongPtrA
+GetWindowLongPtrW
+GetWindowLongW
+GetWindowRect
+IsWindow
+MonitorFromPoint
+MonitorFromRect
+MonitorFromWindow
+MoveWindow
+OffsetRect
+QueryDisplayConfig
+SetRect
+SetWindowLongA
+SetWindowLongPtrA
+SetWindowLongPtrW
+SetWindowLongW
+SetWindowPos
+crossdress_display DATA

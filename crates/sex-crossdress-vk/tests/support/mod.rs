@@ -7,13 +7,14 @@ use std::ffi::{c_char, CStr};
 
 pub type GetProc = unsafe extern "C" fn(u64, *const c_char) -> usize;
 
-pub struct Host { pub get: GetProc, pub surface: Option<&'static CStr>, pub surfaces: u32 }
+/// `window`: the Windows handles the last surface was made for.
+pub struct Host { pub get: GetProc, pub surface: Option<&'static CStr>, pub surfaces: u32, pub window: (u64, u64) }
 
 impl Platform for Host {
     fn proc_addr(&mut self, instance: u64, name: &CStr) -> usize { unsafe { (self.get)(instance, name.as_ptr()) } }
     fn surface_extension(&self) -> Option<&'static CStr> { self.surface }
     fn create_surface(&mut self, instance: u64, hinstance: u64, hwnd: u64) -> Result<u64, i32> {
-        assert_eq!((hinstance, hwnd), (0x1_4000_0000, 0x10042), "the Windows handles reach the host as given");
+        self.window = (hinstance, hwnd);
         // VkHeadlessSurfaceCreateInfoEXT { sType = 1000256000, pNext, flags }.
         let info: [u64; 3] = [1000256000, 0, 0];
         let mut surface = 0u64;
@@ -49,6 +50,6 @@ pub fn host() -> Result<Host, String> {
         let mut list = vec![0u8; n as usize * 260];
         enumerate(std::ptr::null(), &mut n, list.as_mut_ptr());
         let headless = list.chunks(260).take(n as usize).any(|e| CStr::from_ptr(e.as_ptr() as *const c_char).to_bytes() == b"VK_EXT_headless_surface");
-        Ok(Host { get, surface: headless.then_some(c"VK_EXT_headless_surface"), surfaces: 0 })
+        Ok(Host { get, surface: headless.then_some(c"VK_EXT_headless_surface"), surfaces: 0, window: (0, 0) })
     }
 }

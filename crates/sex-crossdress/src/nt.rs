@@ -130,6 +130,19 @@ pub fn syscall(p: &mut WinProcess, number: u32, regs: &Regs, host: &mut impl Hos
             if ok { STATUS_SUCCESS } else { STATUS_ACCESS_VIOLATION }
         }
         "NtClose" => { p.nt.handles.remove(&a[0]); STATUS_SUCCESS }
+        // A second handle to the same object, in this process (there is no other).
+        "NtDuplicateObject" => {
+            let object = if a[1] == crate::threads::CURRENT_THREAD { Some(Object::Sync(p.thread().object)) } else { p.nt.handles.get(&a[1]).cloned() };
+            match object {
+                None => STATUS_INVALID_HANDLE,
+                Some(o) => {
+                    // DUPLICATE_CLOSE_SOURCE
+                    if a[6] & 1 != 0 { p.nt.handles.remove(&a[1]); }
+                    let h = p.nt.handle(o);
+                    if a[3] == 0 || p.cell.write_user(a[3], &h.to_le_bytes()).is_some() { STATUS_SUCCESS } else { p.nt.handles.remove(&h); STATUS_ACCESS_VIOLATION }
+                }
+            }
+        }
         "NtFlushInstructionCache" | "NtSetInformationThread" | "NtSetInformationProcess" => STATUS_SUCCESS,
         // Handle 0 ends every other thread of the process (RtlExitUserProcess does that before
         // DllMain(DETACH) flushes the C runtime): with one thread there is nothing to end.

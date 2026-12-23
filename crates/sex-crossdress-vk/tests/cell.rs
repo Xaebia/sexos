@@ -73,6 +73,7 @@ fn a_windows_vulkan_triangle_runs_in_a_cell() {
     assert_eq!(stop, Stop::Exited(0), "the Windows program's checks passed");
     assert!(text.contains(if headless { "[vk.triangle] PASS triangle=1 swapchain=1" } else { "[vk.triangle] PASS triangle=1 swapchain=0" }));
     assert_eq!(c.refused, 0);
+    if headless { assert_eq!(program.vulkan.window, (0x1_4000_0000, 0x10042), "the Windows handles reach the host as given"); }
     assert_eq!(program.lent_most, 1, "the mapped buffer was lent into the cell");
     assert!(p.cell.lent().is_empty(), "and taken back at vkUnmapMemory");
 }

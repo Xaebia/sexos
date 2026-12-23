@@ -78,7 +78,7 @@ jobs:
         path: ${{ runner.temp }}/mesa
     - name: Host tools
       run: |
-        bash scripts/ci/apt_install.sh clang lld llvm libvulkan-dev mesa-vulkan-drivers
+        bash scripts/ci/apt_install.sh clang lld llvm libvulkan-dev mesa-vulkan-drivers mingw-w64-common
         rustup show
     - name: Generated tables are fresh; structure layouts hold for Linux and Windows x64
       run: |
@@ -89,6 +89,7 @@ jobs:
       run: |
         set -o pipefail
         export CROSSDRESS_WINE_DIR="$(bash scripts/fetch_wine_pe.sh)"
+        export CROSSDRESS_DXVK_DIR="$(bash scripts/fetch_dxvk.sh)"
         CROSSDRESS_VK_REQUIRE=1 CROSSDRESS_VK_INCLUDE="$RUNNER_TEMP/mesa/mesa-${MESA_VERSION}/include" \
           cargo test --locked -p sex-crossdress-vk -- --nocapture --test-threads=1 2>&1 | grep -E '^\[vk\.|^SKIP|^test |^test result|FAILED|panicked|^error'
   pilot:
