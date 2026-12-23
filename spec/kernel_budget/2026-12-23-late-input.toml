@@ -1,0 +1,2 @@
+change = 6
+reason = "Raised by 6, after 20 lines of room, for the 26 lines (as CI formats them) of `boot_memory.rs::init_late_input` and its call. One late-input page per program row: Shell writes the newest mouse state, the row's program reads it, so a queued game frame can still take it. BOOT memory grants are made only by the kernel; a page lent by Shell instead would vanish under a running game each time Shell restarts."

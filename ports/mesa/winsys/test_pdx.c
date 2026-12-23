@@ -176,8 +176,19 @@ sexos_nvk_platform_offer(void *pages, uint64_t bytes)
    return 0;
 }
 
-void sexos_nvk_platform_yield(void) {}
-uint64_t sexos_nvk_platform_now_ms(void) { return 0; }
+/* Yields let the model's clock run and, when asked, its GPU finish. */
+static uint64_t now_ms;
+static unsigned finish_after;
+static struct sexos_nvk3_status *finishing;
+void
+sexos_nvk_platform_yield(void)
+{
+   now_ms++;
+   if (finish_after && --finish_after == 0)
+      finishing->completed++;
+}
+const void *sexos_nvk_platform_late_page(void) { return NULL; }
+uint64_t sexos_nvk_platform_now_ms(void) { return now_ms; }
 
 int
 main(void)
@@ -228,6 +239,20 @@ main(void)
    assert(s->wait_point(s->user, 101, 1, UINT64_MAX) == SEXOS_NVK_WAIT_DONE && m.calls == before);
    assert(s->wait_point(s->user, 101, 2, UINT64_MAX) == SEXOS_NVK_WAIT_TIMEOUT); /* ask again */
    assert(s->wait_point(s->user, 555, 1, UINT64_MAX) == SEXOS_NVK_WAIT_LOST);
+   /* A live status page: the wait watches it and makes no call. */
+   m.ctx[1].status->flags = SEXOS_NVK3_STATUS_LIVE;
+   finishing = m.ctx[1].status;
+   finish_after = 5;
+   before = m.calls;
+   assert(s->wait_point(s->user, 101, 2, UINT64_MAX) == SEXOS_NVK_WAIT_DONE && m.calls == before);
+   /* Its own deadline ends it, also without a call. */
+   assert(s->wait_point(s->user, 101, 3, 3000000) == SEXOS_NVK_WAIT_TIMEOUT && m.calls == before);
+   /* No progress for long: the service is asked, which is how a fault shows. */
+   assert(s->wait_point(s->user, 101, 3, UINT64_MAX) == SEXOS_NVK_WAIT_TIMEOUT && m.calls == before + 1);
+   /* A context that dies while watched is lost. */
+   m.ctx[1].status->lost = SEXOS_NVK3_LOST_FAULT;
+   assert(s->wait_point(s->user, 101, 3, UINT64_MAX) == SEXOS_NVK_WAIT_LOST);
+   m.ctx[1].status->lost = 0;
    assert(s->gpu_timestamp(s->user) == 123456789);
 
    /* Memory: consent, then pin; a refused pin leaves nothing offered. */

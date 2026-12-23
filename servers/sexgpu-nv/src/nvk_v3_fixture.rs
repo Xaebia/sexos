@@ -125,6 +125,16 @@ struct Context {
     base: u32,
 }
 
+/// A WAIT_POINT whose reply is owed: the serve loop answers it, so one program's
+/// wait never keeps the others' calls waiting.
+#[derive(Clone, Copy)]
+struct Waiter {
+    caller: u32,
+    token: u64,
+    point: u64,
+    since: u64,
+}
+
 #[derive(Clone, Copy)]
 struct Ce2ClearWindow {
     phys_base: u64,
@@ -139,6 +149,12 @@ pub(super) struct Service<'a> {
     epoch: u64,
     clients: [Option<ClientSession>; MAX_CLIENTS],
     contexts: [Option<Context>; MAX_CONTEXTS],
+    /// At most one owed WAIT_POINT reply per client.
+    waiters: [Option<Waiter>; MAX_CLIENTS],
+    /// The serve loop keeps status pages current (ring::STATUS_LIVE).
+    live: bool,
+    /// The last sleep ran out without a completion interrupt.
+    slept_out: bool,
     pins: alloc::boxed::Box<PinTable>,
     vas: alloc::boxed::Box<DynamicVas>,
     /// Engines the channel's objects serve (v3::ENGINE_* bits).
@@ -160,6 +176,21 @@ pub(super) struct Service<'a> {
     /// Hotpath counters for rate-limiting serial logs.
     kick_count: u64,
     wait_done_count: u64,
+    /// GPFIFO fetch index last seen with work pending, and since when (ticks).
+    stall_get: u32,
+    stall_since: u64,
+    probe_at: u64,
+    /// Per-second totals for the phase=time line: ms in drain for bind and
+    /// queue contexts, ms of that spent waiting for ring room, kicks.
+    time_bind_ms: u64,
+    time_queue_ms: u64,
+    time_room_ms: u64,
+    time_kicks: u64,
+    time_wait_ms: u64,
+    time_waits: u64,
+    time_late_wakes: u64,
+    behind_since: u64,
+    behind_mark: u64,
 }
 
 struct ServiceRings<'s> {
@@ -198,8 +229,9 @@ impl Rings for ServiceRings<'_> {
     }
 }
 
-struct ServiceGpu<'s, 'a> {
+struct ServiceGpu<'s, 'a, 'x, 'y> {
     caller_pd: u32,
+    session: &'s mut Session<'x, 'y>,
     channel: &'s mut V3FixtureChannel<'a>,
     bar0: &'s mut Bar0,
     clock: &'s mut GuardClock,
@@ -208,17 +240,109 @@ struct ServiceGpu<'s, 'a> {
     contexts: &'s [Option<Context>; MAX_CONTEXTS],
     sealed: [u64; MAX_CONTEXTS],
     published: [bool; MAX_CONTEXTS],
+    /// Milliseconds this kick spent waiting in room() for the GPU to fetch.
+    room_ms: u64,
 }
 
-impl ServiceGpu<'_, '_> {
+impl ServiceGpu<'_, '_, '_, '_> {
     fn index_for_slot(&self, slot: usize) -> Option<usize> {
         self.contexts.iter().position(|c| c.is_some_and(|c| c.slot == slot))
     }
+
+    /// Makes room for one entry plus the batch's release. A batch longer than the
+    /// ring (x17 v607: a wgpu frame, then `drained=Lost(2)`) used to lose its
+    /// context; now what is staged is published and the GPU is given up to a
+    /// second to fetch it.
+    fn room(&mut self) -> Result<(), ()> {
+        let first = sex_pdx::get_ticks();
+        let mut since = first;
+        let mut said = first;
+        let mut last_get = u32::MAX;
+        loop {
+            match self.channel.has_room(self.bar0, 2) {
+                Ok(true) => {
+                    self.room_ms += sex_pdx::get_ticks().wrapping_sub(first);
+                    return Ok(());
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    log!("{} phase=ring_room reason={:?}", LABEL, e);
+                    return Err(());
+                }
+            }
+            // SAFETY: every staged entry names pages whose bindings stay live until
+            // the channel's work has completed (as for `release`).
+            unsafe { self.channel.publish(self.bar0) }.map_err(|_| ())?;
+            if let Err(error) = check_events(self.session, self.bar0, self.clock) {
+                log!("{} phase=ring_wait_events reason={:?} waited_ms={}", LABEL, error,
+                    sex_pdx::get_ticks().wrapping_sub(first));
+                return Err(());
+            }
+            let now = sex_pdx::get_ticks();
+            let state = self.channel.fifo_state(self.bar0);
+            // The deadline restarts whenever the GPU fetches: a slow frame is not a hang.
+            if let Ok((get, _, _)) = state {
+                if get != last_get {
+                    last_get = get;
+                    since = now;
+                }
+            }
+            if now.wrapping_sub(said) >= PROBE_MS {
+                said = now;
+                self.say_ring("ring_wait", state, now.wrapping_sub(first), now.wrapping_sub(since));
+            }
+            if now.wrapping_sub(since) > ROOM_MS {
+                self.say_ring("ring_full", state, now.wrapping_sub(first), now.wrapping_sub(since));
+                return Err(());
+            }
+            sex_pdx::sys_yield();
+        }
+    }
+
+    /// One line on a ring the service is waiting for: fetch indices, the entry the
+    /// GPU is in, PGRAPH status and every context's completed/sealed point.
+    fn say_ring(&mut self, phase: &str, state: Result<(u32, u32, u64), sex_gpu_nv::Error>, waited: u64, still: u64) {
+        let mut line = alloc::string::String::new();
+        for k in 0..MAX_CONTEXTS {
+            let Some(c) = self.contexts[k] else { continue };
+            if c.is_bind { continue; }
+            let word = self.channel.release_word_for(k).unwrap_or(0);
+            let done = push::extend(self.sealed[k], word.wrapping_sub(c.base));
+            let _ = core::fmt::Write::write_fmt(&mut line, format_args!(" ctx{}={}/{}", k, done, self.sealed[k]));
+        }
+        let pgraph = sex_gpu_nv::Mmio::read(&mut *self.bar0, PGRAPH_STATUS);
+        match state {
+            Ok((get, put, entry)) => log!(
+                "{} phase={} get={} put={} staged_put={} entry={:#018x} va={:#x} dwords={} pgraph_status={:#010x} waited_ms={} unmoved_ms={}{}",
+                LABEL, phase, get, put, self.channel.put(), entry,
+                (entry & 0xffff_fffc) | (((entry >> 32) & 0xff) << 32), (entry >> 42) & 0x1f_ffff,
+                pgraph, waited, still, line.as_str()
+            ),
+            Err(error) => log!(
+                "{} phase={} fifo_state=Err({:?}) staged_put={} pgraph_status={:#010x} waited_ms={}{}",
+                LABEL, phase, error, self.channel.put(), pgraph, waited, line.as_str()
+            ),
+        }
+    }
 }
 
-impl Gpu for ServiceGpu<'_, '_> {
+/// How long a full ring may go without the GPU fetching an entry before the
+/// batch's context is lost (restarts whenever GPFIFO get moves).
+const ROOM_MS: u64 = 10_000;
+/// NV_PGRAPH_STATUS (Nouveau gf100_gr_status): bit 0 busy, rest per unit.
+const PGRAPH_STATUS: u32 = 0x400700;
+/// How long the GPU may fetch nothing while work is published before the channel is lost.
+const STALL_MS: u64 = 5_000;
+/// How often kick() looks at the channel's fetch state and every context's progress.
+const PROBE_MS: u64 = 1_000;
+/// Longest single sleep of a held wait or drain; the completion interrupt
+/// normally ends it sooner.
+const WAIT_SLEEP_MS: u64 = 2;
+
+impl Gpu for ServiceGpu<'_, '_, '_, '_> {
     fn exec(&mut self, _: usize, va: u64, bytes: u32, no_prefetch: bool) -> Result<(), ()> {
         let entry = push::exec_entry(va, bytes, no_prefetch).ok_or(())?;
+        self.room()?;
         self.channel.stage_entry(self.bar0, entry).map_err(|_| ())
     }
 
@@ -237,6 +361,7 @@ impl Gpu for ServiceGpu<'_, '_> {
         let va = self.channel.release_va_for(k).ok_or(())?;
         let payload = ctx.base.wrapping_add(point as u32);
         let words = push::acquire(va, u64::from(payload)).ok_or(())?;
+        self.room()?;
         self.channel.stage_service(self.bar0, &words).map_err(|_| ())
     }
 
@@ -246,6 +371,7 @@ impl Gpu for ServiceGpu<'_, '_> {
         let va = self.channel.release_va_for(k).ok_or(())?;
         let payload = ctx.base.wrapping_add(point as u32);
         let words = push::release(va, u64::from(payload)).ok_or(())?;
+        self.room()?;
         self.channel.stage_service(self.bar0, &words).map_err(|_| ())?;
         // SAFETY: every staged entry names mapped pages whose bindings stay
         // live until the channel's work has completed.
@@ -330,11 +456,17 @@ impl Gpu for ServiceGpu<'_, '_> {
             result
         );
         result.map_err(|_| ())?;
-        self.pins.record_bind(va, bytes, object)
+        self.pins.record_bind(va, bytes, object).inspect_err(|()| {
+            log!("{} phase=bind_refused object={} va={:#x} bytes={:#x} mappings={}", LABEL, object, va, bytes,
+                self.pins.mapping_count());
+        })
     }
 
     fn unbind(&mut self, va: u64, bytes: u64) -> Result<(), ()> {
-        self.pins.record_unbind_for(self.caller_pd, va, bytes)?;
+        if self.pins.record_unbind_for(self.caller_pd, va, bytes).is_err() {
+            log!("{} phase=unbind_refused va={:#x} bytes={:#x} mappings={}", LABEL, va, bytes, self.pins.mapping_count());
+            return Err(());
+        }
         let pins = &self.pins;
         let result = unsafe {
             self.vas
@@ -351,7 +483,10 @@ impl Gpu for ServiceGpu<'_, '_> {
     }
 
     fn sparse(&mut self, va: u64, bytes: u64, on: bool) -> Result<(), ()> {
-        self.pins.record_sparse_for(self.caller_pd, va, bytes, on)?;
+        if self.pins.record_sparse_for(self.caller_pd, va, bytes, on).is_err() {
+            log!("{} phase=sparse_refused va={:#x} bytes={:#x} on={}", LABEL, va, bytes, on as u8);
+            return Err(());
+        }
         let pins = &self.pins;
         let result = unsafe {
             self.vas
@@ -433,6 +568,21 @@ impl<'a> Service<'a> {
             page_base: 0,
             kick_count: 0,
             wait_done_count: 0,
+            stall_get: u32::MAX,
+            stall_since: 0,
+            probe_at: 0,
+            time_bind_ms: 0,
+            time_queue_ms: 0,
+            time_room_ms: 0,
+            time_kicks: 0,
+            waiters: [None; MAX_CLIENTS],
+            live: false,
+            slept_out: false,
+            time_wait_ms: 0,
+            time_waits: 0,
+            time_late_wakes: 0,
+            behind_since: 0,
+            behind_mark: u64::MAX,
         })
     }
 
@@ -520,6 +670,105 @@ impl<'a> Service<'a> {
                 addr_of_mut!((*s).awake).write_volatile(0);
             }
         }
+    }
+
+    /// Republishes every context's status page from the GPU's release words, for
+    /// clients that only poll it (vkGetFenceStatus, zero-timeout waits: DXVK and
+    /// VKD3D) and never kick or WAIT_POINT again. Returns whether any hardware
+    /// context still has work in flight, so the serve loop can look again soon.
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn refresh_status(&self) -> bool {
+        self.publish_status();
+        (0..MAX_CONTEXTS).any(|k| {
+            self.contexts[k].is_some_and(|c| {
+                !c.is_bind && self.completed(k) < self.queues.sealed(c.slot).unwrap_or(0)
+            })
+        })
+    }
+
+    /// Called once by a serve loop that runs [`Self::finish_waits`] and
+    /// [`Self::idle`] on every pass: contexts made from here on tell their
+    /// program it may watch the status page instead of calling WAIT_POINT.
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn set_live(&mut self) {
+        self.live = true;
+    }
+
+    /// Takes a WAIT_POINT that must wait; `finish_waits` replies to it. False:
+    /// not such a call, or it can be answered now, so [`Self::handle`] takes it.
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn defer_wait(&mut self, m: &PdxMessage) -> bool {
+        let Ok(call) = v3::Call::decode(v3::Wire { opcode: m.type_id, args: [m.arg0, m.arg1, m.arg2] }) else {
+            return false;
+        };
+        let v3::Call::WaitPoint { context, point } = call else { return false };
+        if !self.live || !v3::pd_may(&call, m.caller_pd) {
+            return false;
+        }
+        let Some((k, c)) = self.context_for(m, context) else { return false };
+        if self.queues.lost(c.slot).unwrap_or(1) != 0
+            || point > self.queues.sealed(c.slot).unwrap_or(0)
+            || self.completed(k) >= point
+            || self.waiters.iter().flatten().any(|w| w.caller == m.caller_pd)
+        {
+            return false;
+        }
+        let Some(free) = self.waiters.iter_mut().find(|w| w.is_none()) else { return false };
+        *free = Some(Waiter { caller: m.caller_pd, token: context, point, since: sex_pdx::get_ticks() });
+        true
+    }
+
+    /// Answers every owed WAIT_POINT that is done, lost or past its bound.
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn finish_waits(
+        &mut self,
+        session: &mut Session<'_, '_>,
+        bar0: &mut Bar0,
+        clock: &mut GuardClock,
+    ) {
+        if self.waiters.iter().all(Option::is_none) {
+            return;
+        }
+        let faulted = check_events(session, bar0, clock).err();
+        if let Some(error) = &faulted {
+            log!("{} phase=wait_events reason={:?}", LABEL, error);
+        }
+        self.publish_status();
+        for i in 0..MAX_CLIENTS {
+            let Some(w) = self.waiters[i] else { continue };
+            let waited = sex_pdx::get_ticks().wrapping_sub(w.since);
+            let at = (0..MAX_CONTEXTS)
+                .find_map(|k| self.contexts[k].filter(|c| c.token == w.token).map(|c| (k, c.slot)));
+            let answer = match at {
+                None => v3::STALE,
+                Some(_) if faulted.is_some() => v3::LOST,
+                Some((_, slot)) if self.queues.lost(slot).unwrap_or(1) != 0 => v3::LOST,
+                Some((k, _)) if self.completed(k) >= w.point => {
+                    self.time_late_wakes += u64::from(self.slept_out);
+                    v3::WAIT_DONE
+                }
+                Some(_) if waited >= WAIT_BOUND_MS => v3::WAIT_AGAIN,
+                Some(_) => continue,
+            };
+            self.waiters[i] = None;
+            self.time_wait_ms += waited;
+            self.time_waits += 1;
+            let _ = sex_pdx::pdx_reply(w.caller, answer);
+        }
+    }
+
+    /// The serve loop's sleep while the GPU owes work: up to 1 ms, ended early by
+    /// a message or the completion interrupt. False: nothing in flight, so the
+    /// loop takes its ordinary long sleep.
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn idle(&mut self, bar0: &mut Bar0, clock: &mut GuardClock) -> bool {
+        if !self.refresh_status() && self.waiters.iter().all(Option::is_none) {
+            self.slept_out = false;
+            return false;
+        }
+        let step = self.wait_step(bar0, clock, 1);
+        self.slept_out = step == Some(true);
+        step.is_some()
     }
 
     fn client_idx(&self, caller: u32) -> Option<usize> {
@@ -675,7 +924,11 @@ impl<'a> Service<'a> {
                 let Some((k, _)) = self.context_for(&m, context) else {
                     return v3::STALE;
                 };
-                self.wait(session, bar0, clock, k, point)
+                let started = sex_pdx::get_ticks();
+                let answer = self.wait(session, bar0, clock, k, point);
+                self.time_wait_ms += sex_pdx::get_ticks().wrapping_sub(started);
+                self.time_waits += 1;
+                answer
             }
             v3::Call::MemPin { epoch, address, pages } => {
                 if !mine(epoch) {
@@ -771,6 +1024,7 @@ impl<'a> Service<'a> {
             addr_of_mut!((*s).version).write_volatile(ring::VERSION);
             addr_of_mut!((*s).epoch).write_volatile(self.epoch);
             addr_of_mut!((*s).context).write_volatile(token);
+            addr_of_mut!((*s).reserved).write_volatile(if self.live { ring::STATUS_LIVE } else { 0 });
             addr_of_mut!((*s).release_va).write_volatile(release_va);
         }
         use sex_pdx::app_lifecycle as life;
@@ -827,7 +1081,7 @@ impl<'a> Service<'a> {
         let started = sex_pdx::get_ticks();
         while self.completed(k) < sealed && sex_pdx::get_ticks().wrapping_sub(started) < limit_ms {
             let _ = check_events(session, bar0, clock);
-            self.wait_step(bar0, clock, 10);
+            let _ = self.wait_step(bar0, clock, WAIT_SLEEP_MS);
         }
         self.completed(k) >= sealed
     }
@@ -1076,6 +1330,58 @@ impl<'a> Service<'a> {
         0
     }
 
+    /// Once a second while work is outstanding: the channel's fetch state (or why
+    /// it could not be read) and each context's completed/sealed point. When the
+    /// GPU has fetched everything (get == put) yet a context's release word has
+    /// not moved for STALL_MS, the engine is stuck inside the last fetched entry:
+    /// that entry is named and the channel is lost (x17 v613: Fernbank frames=0,
+    /// queue head 106, no channel_stalled line).
+    fn probe(&mut self, bar0: &mut Bar0, now: u64, caller_pd: u32, slot: usize) -> Option<u64> {
+        let mut behind = 0u64;
+        let mut line = alloc::string::String::new();
+        for k in 0..MAX_CONTEXTS {
+            let Some(c) = self.contexts[k] else { continue };
+            let sealed = self.queues.sealed(c.slot).unwrap_or(0);
+            let done = self.completed(k);
+            if done < sealed {
+                behind = behind.wrapping_add(sealed - done).wrapping_add((done & 0xffff) << 16 | k as u64);
+                let _ = core::fmt::Write::write_fmt(&mut line, format_args!(" ctx{}={}/{}", k, done, sealed));
+            }
+        }
+        if behind == 0 {
+            self.behind_mark = u64::MAX;
+            return None;
+        }
+        let state = self.channel.fifo_state(bar0);
+        let fetched_all = matches!(state, Ok((get, put, _)) if get == put);
+        if behind != self.behind_mark || !fetched_all {
+            self.behind_mark = behind;
+            self.behind_since = now;
+        }
+        let ms = now.wrapping_sub(self.behind_since);
+        match state {
+            Ok((get, put, _)) => {
+                let last = self.channel.entry_at(get.wrapping_sub(1));
+                log!(
+                    "{} phase=progress get={} put={} staged_put={} last_entry={:#018x} va={:#x} dwords={} behind_ms={}{} caller={} slot={}",
+                    LABEL, get, put, self.channel.put(), last,
+                    (last & 0xffff_fffc) | (((last >> 32) & 0xff) << 32), (last >> 42) & 0x1f_ffff,
+                    ms, line.as_str(), caller_pd, slot
+                );
+            }
+            Err(error) => log!(
+                "{} phase=progress fifo_state=Err({:?}) staged_put={} behind_ms={}{} caller={} slot={}",
+                LABEL, error, self.channel.put(), ms, line.as_str(), caller_pd, slot
+            ),
+        }
+        if fetched_all && ms > STALL_MS {
+            log!("{} phase=engine_stalled ms={}{} caller={} slot={}", LABEL, ms, line.as_str(), caller_pd, slot);
+            self.behind_mark = u64::MAX;
+            return Some(v3::LOST);
+        }
+        None
+    }
+
     fn kick(
         &mut self,
         session: &mut Session<'_, '_>,
@@ -1088,6 +1394,39 @@ impl<'a> Service<'a> {
             log!("{} phase=kick_events reason={:?}", LABEL, error);
             return v3::LOST;
         }
+        // A channel whose GPU fetch index stops with work published (x17 v611: head
+        // 106 for 60 s, 4.3 million kicks) is lost after STALL_MS rather than waited
+        // on for good; the line names the entry it is stuck behind.
+        let now = sex_pdx::get_ticks();
+        if now.wrapping_sub(self.probe_at) >= PROBE_MS {
+            if self.time_kicks != 0 {
+                log!(
+                    "{} phase=time window_ms={} bind_ms={} queue_ms={} room_ms={} kicks={} wait_ms={} waits={} late_wakes={}",
+                    LABEL, now.wrapping_sub(self.probe_at), self.time_bind_ms, self.time_queue_ms,
+                    self.time_room_ms, self.time_kicks, self.time_wait_ms, self.time_waits, self.time_late_wakes
+                );
+                (self.time_bind_ms, self.time_queue_ms, self.time_room_ms, self.time_kicks) = (0, 0, 0, 0);
+                (self.time_wait_ms, self.time_waits, self.time_late_wakes) = (0, 0, 0);
+            }
+            self.probe_at = now;
+            if let Some(lost) = self.probe(bar0, now, caller_pd, slot) {
+                return lost;
+            }
+        }
+        if let Ok((get, put, entry)) = self.channel.fifo_state(bar0) {
+            if get == put || get != self.stall_get {
+                self.stall_get = if get == put { u32::MAX } else { get };
+                self.stall_since = now;
+            } else if now.wrapping_sub(self.stall_since) > STALL_MS {
+                log!(
+                    "{} phase=channel_stalled get={} put={} entry={:#018x} va={:#x} dwords={} ms={} caller={} slot={}",
+                    LABEL, get, put, entry, (entry & 0xffff_fffc) | (((entry >> 32) & 0xff) << 32),
+                    (entry >> 42) & 0x1f_ffff, now.wrapping_sub(self.stall_since), caller_pd, slot
+                );
+                self.stall_since = now;
+                return v3::LOST;
+            }
+        }
         let mut sealed = [0u64; MAX_CONTEXTS];
         for k in 0..MAX_CONTEXTS {
             if let Some(c) = self.contexts[k] {
@@ -1096,6 +1435,7 @@ impl<'a> Service<'a> {
         }
         let mut gpu = ServiceGpu {
             caller_pd,
+            session,
             channel: &mut self.channel,
             bar0,
             clock,
@@ -1104,8 +1444,18 @@ impl<'a> Service<'a> {
             contexts: &self.contexts,
             sealed,
             published: [false; MAX_CONTEXTS],
+            room_ms: 0,
         };
+        let started = sex_pdx::get_ticks();
         let drained = self.queues.drain(slot, &ServiceRings { contexts: &self.contexts, page_base: self.page_base }, &mut gpu);
+        let spent = sex_pdx::get_ticks().wrapping_sub(started);
+        if self.contexts.iter().flatten().any(|c| c.slot == slot && c.is_bind) {
+            self.time_bind_ms += spent;
+        } else {
+            self.time_queue_ms += spent;
+        }
+        self.time_room_ms += gpu.room_ms;
+        self.time_kicks += 1;
         let mut any_published = false;
         for k in 0..MAX_CONTEXTS {
             if gpu.published[k] {
@@ -1123,7 +1473,7 @@ impl<'a> Service<'a> {
             }
         }
         self.kick_count = self.kick_count.wrapping_add(1);
-        if self.kick_count <= 4 || self.kick_count % 256 == 0 || matches!(drained, Drain::Lost(_)) {
+        if self.kick_count <= 4 || self.kick_count % 65_536 == 0 || matches!(drained, Drain::Lost(_)) {
             log!(
                 "{} phase=kick slot={} drained={:?} head={:?} sealed={:?} put={} published={} n={}",
                 LABEL,
@@ -1145,33 +1495,63 @@ impl<'a> Service<'a> {
 
     /// Sleep briefly for GPU completion: uses the armed Graphics non-stall MSI
     /// interrupt (5–8 µs wake) when available, otherwise `clock.wait()`.
-    fn wait_step(&mut self, bar0: &mut Bar0, clock: &mut GuardClock, max_ms: u64) -> bool {
-        if let Some(irq) = self.irq {
-            let _ = sex_pdx::sys_wait_self_ticks(max_ms.max(1));
-            let taken = device::irq_take();
-            if taken & irq.bits != 0 {
-                match irq.route.service(bar0) {
-                    Ok(NonstallService::Completed | NonstallService::Spurious) => {}
-                    Ok(NonstallService::Unexpected { top, leaves }) => {
-                        log!(
-                            "{} phase=irq_unexpected top={:#x} leaves={:#x},{:#x}; falling back to poll",
-                            LABEL, top, leaves[0], leaves[1]
-                        );
-                        let _ = device::irq_mask(n::SLOT, 0);
-                        irq.route.quiesce(bar0);
-                        self.irq = None;
-                    }
-                    Err(e) => {
-                        log!("{} phase=irq_err reason={:?}; falling back to poll", LABEL, e);
-                        let _ = device::irq_mask(n::SLOT, 0);
-                        irq.route.quiesce(bar0);
-                        self.irq = None;
-                    }
-                }
+    /// One step of a held wait: Some(timed_out) to look again, None when the
+    /// channel is unusable. An interrupt already pending is serviced without
+    /// sleeping (a completion MSI between the caller's completed() check and the
+    /// sleep used to be slept through: x17 v618, a steady 20 ms in Doom's
+    /// vkQueuePresentKHR and Fernbank's waits), and no sleep lasts longer than
+    /// WAIT_SLEEP_MS, so a lost wakeup costs at most that.
+    fn wait_step(&mut self, bar0: &mut Bar0, clock: &mut GuardClock, max_ms: u64) -> Option<bool> {
+        let Some(irq) = self.irq else {
+            // Lanes without an MSI poll; GuardClock::wait's 10 ms slice made two
+            // of them a 20 ms present (x17 v618).
+            let slept = sex_pdx::sys_wait_self_ticks(max_ms.clamp(1, WAIT_SLEEP_MS)).is_ok();
+            return (slept && clock.check().is_ok()).then_some(true);
+        };
+        let early = device::irq_take();
+        if early & irq.bits != 0 {
+            self.service_irq(bar0);
+            return Some(false);
+        }
+        let _ = sex_pdx::sys_wait_self_ticks(max_ms.clamp(1, WAIT_SLEEP_MS));
+        let taken = device::irq_take();
+        if taken & irq.bits != 0 {
+            self.service_irq(bar0);
+            return Some(false);
+        }
+        Some(true)
+    }
+
+    /// Interrupt bits the serve loop took: a completion MSI among them is serviced
+    /// (acked and re-armed). Dropping it instead left the GPU unable to raise the
+    /// next one, so held waits slept until their timeout (x17 v619: late_wakes
+    /// on nearly every wait).
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn take_irq(&mut self, bar0: &mut Bar0, taken: u64) {
+        if self.irq.is_some_and(|irq| taken & irq.bits != 0) {
+            self.service_irq(bar0);
+        }
+    }
+
+    fn service_irq(&mut self, bar0: &mut Bar0) {
+        let Some(irq) = self.irq else { return };
+        match irq.route.service(bar0) {
+            Ok(NonstallService::Completed | NonstallService::Spurious) => {}
+            Ok(NonstallService::Unexpected { top, leaves }) => {
+                log!(
+                    "{} phase=irq_unexpected top={:#x} leaves={:#x},{:#x}; falling back to poll",
+                    LABEL, top, leaves[0], leaves[1]
+                );
+                let _ = device::irq_mask(n::SLOT, 0);
+                irq.route.quiesce(bar0);
+                self.irq = None;
             }
-            true
-        } else {
-            clock.wait().is_ok()
+            Err(e) => {
+                log!("{} phase=irq_err reason={:?}; falling back to poll", LABEL, e);
+                let _ = device::irq_mask(n::SLOT, 0);
+                irq.route.quiesce(bar0);
+                self.irq = None;
+            }
         }
     }
 
@@ -1247,9 +1627,13 @@ impl<'a> Service<'a> {
                 );
                 return v3::WAIT_AGAIN;
             }
-            let rem = WAIT_BOUND_MS.saturating_sub(elapsed).min(20);
-            if !self.wait_step(bar0, clock, rem) {
-                return v3::LOST;
+            let rem = WAIT_BOUND_MS.saturating_sub(elapsed).min(WAIT_SLEEP_MS);
+            match self.wait_step(bar0, clock, rem) {
+                None => return v3::LOST,
+                // A sleep that ran out with the point already done: the
+                // completion interrupt did not wake us (counted in phase=time).
+                Some(true) if self.completed(k) >= point => self.time_late_wakes += 1,
+                Some(_) => {}
             }
         }
     }
@@ -1262,6 +1646,11 @@ impl<'a> Service<'a> {
         caller: u32,
         why: &str,
     ) {
+        for w in &mut self.waiters {
+            if w.is_some_and(|w| w.caller == caller) {
+                *w = None;
+            }
+        }
         let started = sex_pdx::get_ticks();
         let mut all_drained = true;
         for k in 0..MAX_CONTEXTS {

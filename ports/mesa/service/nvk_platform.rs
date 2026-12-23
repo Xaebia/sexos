@@ -145,6 +145,12 @@ pub extern "C" fn sexos_nvk_platform_offer(pages: *mut c_void, bytes: u64) -> u6
     }
 }
 
+/// This program's late-input page, or null on a system without one.
+#[no_mangle]
+pub extern "C" fn sexos_nvk_platform_late_page() -> *const c_void {
+    sex_pdx::late_input::client().map_or(core::ptr::null(), |page| page.cast())
+}
+
 #[no_mangle]
 pub extern "C" fn sexos_nvk_platform_yield() {
     sex_pdx::sys_yield();
@@ -234,6 +240,39 @@ pub unsafe extern "C" fn sexos_nvk_window_present_bgra(
         }
     }
     true
+}
+
+/// As `sexos_nvk_window_present_bgra` without its 16 ms pace: 1 shown, 0 Display is still
+/// busy with the last picture (nothing copied), -1 the window is closed.
+///
+/// # Safety
+/// `bgra` points to at least `w * h` readable pixels.
+#[no_mangle]
+pub unsafe extern "C" fn sexos_nvk_window_show_bgra(bgra: *const u32, w: u32, h: u32) -> i32 {
+    let Some(win) = (*core::ptr::addr_of_mut!(WINDOW)).as_mut() else { return -1 };
+    if bgra.is_null() || w == 0 || h == 0 {
+        return -1;
+    }
+    while let Some(ev) = win.poll() {
+        if matches!(ev, sex_app::Event::Close) {
+            return -1;
+        }
+    }
+    if !win.ready() {
+        return 0;
+    }
+    let (w, h) = (w as usize, h as usize);
+    let dst = win.frame(w, h);
+    let n = dst.len();
+    dst.copy_from_slice(core::slice::from_raw_parts(bgra, n));
+    win.show_frame(w, h);
+    1
+}
+
+/// True once Display draws the picture shown last.
+#[no_mangle]
+pub unsafe extern "C" fn sexos_nvk_window_shown() -> bool {
+    (*core::ptr::addr_of!(WINDOW)).as_ref().is_some_and(|win| win.ready())
 }
 
 #[no_mangle]

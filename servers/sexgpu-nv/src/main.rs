@@ -175,7 +175,8 @@ use sex_pdx::pci_command as c;
 use sex_pdx::serial_record as log;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-const HEAP_BYTES: usize = 2 * 1024 * 1024;
+// 4 MiB: each NVK lane boxes a PinTable with 4096 mappings (~180 KiB).
+const HEAP_BYTES: usize = 4 * 1024 * 1024;
 #[repr(align(4096))]
 #[allow(dead_code)]
 struct HeapBytes([u8; HEAP_BYTES]);
@@ -1445,6 +1446,10 @@ fn serve_until_release(
     let mut diagnostics = IdleDiagnostics::new(session);
     #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
     let mut last_clients = 0u8;
+    #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+    if let Some(rt) = nvk_rt.as_deref_mut() {
+        rt.service.set_live();
+    }
     loop {
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
             if m.type_id == sex_pdx::power::OP_DEVICE_SLEEP && m.caller_pd == 0 {
@@ -1464,6 +1469,13 @@ fn serve_until_release(
             #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
             if m.type_id == n::v3::OP {
                 if let Some(rt) = nvk_rt.as_deref_mut() {
+                    // A wait that must wait is answered below, on a later pass, so
+                    // other programs' calls go on meanwhile. (The fault lab resets
+                    // the lane inside its own held wait.)
+                    #[cfg(not(feature = "lab-nvk-fault-reset"))]
+                    if rt.service.defer_wait(&m) {
+                        continue;
+                    }
                     #[cfg(feature = "lab-nvk-fault-reset")]
                     let value = rt.handle_with_lab_fault_reset(session, bar0, m);
                     #[cfg(not(feature = "lab-nvk-fault-reset"))]
@@ -1516,7 +1528,13 @@ fn serve_until_release(
             log!("[nvidia.release] fault=bar0_lost recovery={:?}", outcome);
             park()
         }
-        let _ = sex_pdx::device::irq_take();
+        let taken = sex_pdx::device::irq_take();
+        #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+        if let Some(rt) = nvk_rt.as_deref_mut() {
+            rt.service.take_irq(bar0, taken);
+            rt.service.finish_waits(session, bar0, &mut rt.clock);
+        }
+        let _ = taken;
         if let Err(error) = session.poll_events(bar0, &mut Tsc, 64) {
             let kind = reset::classify_error(&error);
             let outcome = reset::handle_device_fault(kind, bar0);
@@ -1524,6 +1542,12 @@ fn serve_until_release(
             park()
         }
         diagnostics.tick(session, bar0, hotplug, true);
+        // While work is in flight the status pages stay current for programs that
+        // only watch them, and the completion interrupt ends the short sleep.
+        #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+        if nvk_rt.as_deref_mut().is_some_and(|rt| rt.service.idle(bar0, &mut rt.clock)) {
+            continue;
+        }
         if sex_pdx::sys_wait_self_ticks(sex_pdx::SELF_WAIT_MAX_TICKS).is_err() { park() }
     }
 }

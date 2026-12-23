@@ -145,6 +145,7 @@ pub(crate) unsafe fn send_cursor_checked(x: i32, y: i32, source: &str) {
 pub(crate) unsafe fn apply_rel_pointer(dx_raw: i32, dy_raw: i32) -> (i32, i32) {
     // Mark that real relative input has been seen.
     REAL_POINTER_SEEN = true;
+    late_raw(dx_raw, dy_raw);
 
     // ── Conservative REL transfer (no acceleration) ──
     // (ABS_SEEN_VALID gate removed: USB tablet path now exclusively uses
@@ -304,6 +305,7 @@ pub(crate) fn normalize_abs_coord(raw: i32, screen_dim: i32) -> i32 {
 /// then accepts all absolute coordinates for predictable targeting.
 pub(crate) unsafe fn process_abs_tablet(raw_x: i32, raw_y: i32) {
     ABS_SAMPLE_COUNT = ABS_SAMPLE_COUNT.saturating_add(1);
+    late_raw(0, 0);
     let sx = normalize_abs_coord(raw_x, desktop_width());
     let sy = normalize_abs_coord(raw_y, desktop_height());
     let last_x = LAST_VALID_ABS_X;
@@ -469,6 +471,9 @@ unsafe fn program_pointer_target()->Option<(u64,sex_pdx::clipboard::Participant,
     Some((sid,p,lx.clamp(i16::MIN as i32,i16::MAX as i32) as i16,ly.clamp(i16::MIN as i32,i16::MAX as i32) as i16,inside))
 }
 unsafe fn program_pointer_send(p:sex_pdx::clipboard::Participant,x:i16,y:i16,kind:sex_pdx::app_pointer::Kind)->bool{
+    let raw=if matches!(kind,sex_pdx::app_pointer::Kind::Move){late_take_raw()}else{(0,0)};
+    let wheel=if let sex_pdx::app_pointer::Kind::Wheel{steps}=kind{steps as i32}else{0};
+    late_note(&p,x,y,(raw.0,raw.1,wheel));
     let word=sex_pdx::app_pointer::Pointer{x,y,buttons:POINTER_BUTTONS&7,kind,mods:APP_MODIFIERS.pointer()}.wire();
     let accepted=APP_INPUT.push_move(app_input::Item{destination:p,input:app_input::Input::Pointer(word)},is_pointer_move);
     app_input_poll();
@@ -725,7 +730,7 @@ pub(crate) unsafe fn program_pointer_button(button:u8,pressed:bool){
     let b=match button{1=>0,2=>2,_=>1};
     let Some((sid,p,x,y,inside))=program_pointer_target() else {if POINTER_BUTTONS&7==0{POINTER_CAPTURE=0;} return};
     if pressed && !inside && POINTER_CAPTURE!=sid {return}
-    if pressed {POINTER_CAPTURE=sid;POINTER_HOVER=sid;}
+    if pressed {POINTER_CAPTURE=sid;POINTER_HOVER=sid;session_used(p.subject.pd,p.subject.task);}
     if !pressed && POINTER_CAPTURE!=sid {return}
     let kind=if pressed{sex_pdx::app_pointer::Kind::Down{button:b}}else{sex_pdx::app_pointer::Kind::Up{button:b}};
     program_pointer_send(p,x,y,kind);

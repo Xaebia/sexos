@@ -5,6 +5,7 @@
 #include "sexos_nvk_pdx.h"
 
 #include "device_info_v2.h"
+#include "sexos_nvk_late.h"
 #include "sexos_nvk_platform.h"
 #include "sexos_nvk_wire.h"
 
@@ -15,6 +16,8 @@
 #define CALL_TIMEOUT_MS 4000u
 /* A held WaitPoint may legitimately take the service's own bound to answer. */
 #define WAIT_TIMEOUT_MS 10000u
+/* How long a wait watches a live status page before it asks the service. */
+#define WATCH_MS 1000u
 #define MAX_CONTEXTS 16u
 
 struct context_row {
@@ -216,6 +219,25 @@ pdx_wait_point(void *user, uint64_t context, uint64_t point, uint64_t timeout_ns
       return SEXOS_NVK_WAIT_DONE;
    if (timeout_ns == 0)
       return SEXOS_NVK_WAIT_TIMEOUT;
+   /* A live status page shows the point by itself. Watching it takes no call and
+    * no lock, so this program's other threads can submit meanwhile. */
+   if (sexos_nvk3_load32(&row->status->flags) & SEXOS_NVK3_STATUS_LIVE) {
+      const uint64_t start = sexos_nvk_platform_now_ms();
+      uint64_t waited;
+      while ((waited = sexos_nvk_platform_now_ms() - start) < WATCH_MS) {
+         for (unsigned i = 0; i < 64; i++) {
+            if (sexos_nvk3_load64(&row->status->completed) >= point)
+               return SEXOS_NVK_WAIT_DONE;
+            if (sexos_nvk3_load32(&row->status->lost))
+               return SEXOS_NVK_WAIT_LOST;
+            __builtin_ia32_pause();
+         }
+         if (waited * UINT64_C(1000000) >= timeout_ns)
+            return SEXOS_NVK_WAIT_TIMEOUT;
+         sexos_nvk_late_pump();
+         sexos_nvk_platform_yield();
+      }
+   }
    /* One held call; the back end re-checks its own deadline and asks again. */
    uint64_t answer;
    enum sexos_nvk_status s = call(SEXOS_NVK3_WAIT_POINT, row->token, point, WAIT_TIMEOUT_MS, &answer);
