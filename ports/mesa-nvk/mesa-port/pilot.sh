@@ -192,7 +192,11 @@ PY
 # Mesa's own build-time compilers run on the build machine: mesa_clc turns
 # NVK's OpenCL C helpers into SPIR-V, vtn_bindgen2 turns that into C.
 if ! command -v mesa_clc >/dev/null || ! command -v vtn_bindgen2 >/dev/null; then
-    meson setup "$out/host-tools" "$src" --native-file "$out/native.ini" \
+    # The machine's newest LLVM may lack its development files (GitHub's runner
+    # has 20); the SPIR-V translator and libclc come from 18.
+    printf "[binaries]\nllvm-config = '%s'\n" "$(command -v llvm-config-18 || command -v llvm-config)" \
+        > "$out/host-tools.ini"
+    meson setup "$out/host-tools" "$src" --native-file "$out/native.ini" --native-file "$out/host-tools.ini" \
         --wrap-mode="$wrap_mode" -Dplatforms=[] -Dgallium-drivers=[] -Dvulkan-drivers=[] \
         -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled \
         -Dgles2=disabled -Dllvm=enabled -Dmesa-clc=enabled -Dinstall-mesa-clc=true \
