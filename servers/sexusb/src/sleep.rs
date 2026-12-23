@@ -34,7 +34,8 @@ impl Usb {
 
     /// The machine is going to sleep (true) or has woken. Returns the ports changed.
     pub fn device_sleep(&mut self, asleep: bool) -> u32 {
-        if !asleep { return self.resume_all(); }
+        if asleep { self.alienfx_sleep(true); }
+        if !asleep { let n = self.resume_all(); self.alienfx_sleep(false); return n; }
         let mut n = 0;
         for i in 0..MAX_DEVICES {
             if !self.may_suspend(i) { continue; }

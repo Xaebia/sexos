@@ -755,8 +755,8 @@
    "group": "Realtek",
    "model": "RTS525A PCIe card reader",
    "seen": [],
-   "service": "Drive",
-   "support": "Planned",
+   "service": "Saddle",
+   "support": "InProgress",
    "vendor": "10ec",
    "vendor_name": "Realtek"
   },
@@ -765,8 +765,8 @@
    "group": "Realtek",
    "model": "RTS522A PCIe card reader",
    "seen": [],
-   "service": "Drive",
-   "support": "Planned",
+   "service": "Saddle",
+   "support": "InProgress",
    "vendor": "10ec",
    "vendor_name": "Realtek"
   },

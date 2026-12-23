@@ -40,8 +40,6 @@ No real-machine report yet. The first will come from the Alienware x17 R1 (`docs
 | Intel Volume Management Device (Raptor Lake, RST RAID) | `8086:a77f` | planned |  |
 | Intel Volume Management Device (Tiger Lake, RST RAID) | `8086:9a0b` | planned |  |
 | QEMU NVMe controller (QEMU) | `1b36:0010` | driven |  |
-| Realtek RTS522A PCIe card reader | `10ec:522a` | planned |  |
-| Realtek RTS525A PCIe card reader | `10ec:525a` | planned |  |
 | SK hynix NVMe SSD (PC711/Gold P31) | `1c5c:174a` | driven |  |
 | Samsung NVMe SSD (970 EVO/PM981) | `144d:a808` | driven |  |
 | Samsung NVMe SSD (980 PRO/PM9A1) | `144d:a80a` | driven |  |
@@ -150,6 +148,8 @@ No real-machine report yet. The first will come from the Alienware x17 R1 (`docs
 | Device | PCI id | Support | Seen on |
 |---|---|---|---|
 | QEMU/Bochs edu teaching device (QEMU, Harness template driver) | `1234:11e8` | driven |  |
+| Realtek RTS522A PCIe card reader | `10ec:522a` | in_progress |  |
+| Realtek RTS525A PCIe card reader | `10ec:525a` | in_progress |  |
 
 ## Platform (`kernel`)
 

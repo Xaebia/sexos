@@ -10,7 +10,6 @@ mod eq;
 mod convolver;
 #[allow(dead_code)]
 mod compressor_bus;
-#[allow(dead_code)]
 mod routing;
 #[allow(dead_code)]
 mod audio_pipeline;
@@ -23,6 +22,7 @@ mod hda;
 mod hw_trace;
 mod dsp;
 mod hdmi;
+mod hdmi_route;
 mod pair;
 mod acp;
 

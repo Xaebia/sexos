@@ -54,3 +54,53 @@ pub fn pin_control(device: u32, caps: u32) -> u32 {
     let vref = caps >> 8 & 0xff;
     IN_ENABLE | if vref & 1 << 4 != 0 { 4 } else if vref & 1 << 5 != 0 { 5 } else if vref & 1 << 1 != 0 { 1 } else { 0 }
 }
+
+/// Active built-in or external capture route chosen for Bell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureSource {
+    None,
+    UsbMic,
+    HeadsetJack,
+    SofDmic,
+    InternalCodecMic,
+    LineIn,
+}
+
+/// Snapshot of which microphone inputs exist on the current machine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureAvailability {
+    pub usb_mic: bool,
+    pub headset_jack: bool,
+    pub sof_dmic: bool,
+    pub codec_mic_count: usize,
+    pub codec_line_in_only: bool,
+}
+
+/// Chooses the highest-priority capture route:
+/// `UsbMic > HeadsetJack > SofDmic > InternalCodecMic > LineIn > None`.
+pub const fn select_capture_source(avail: CaptureAvailability) -> CaptureSource {
+    if avail.usb_mic {
+        CaptureSource::UsbMic
+    } else if avail.headset_jack {
+        CaptureSource::HeadsetJack
+    } else if avail.sof_dmic {
+        CaptureSource::SofDmic
+    } else if avail.codec_mic_count > 0 {
+        if avail.codec_line_in_only {
+            CaptureSource::LineIn
+        } else {
+            CaptureSource::InternalCodecMic
+        }
+    } else {
+        CaptureSource::None
+    }
+}
+
+/// Combined capture input count reported in `[bell.mic.card]`: on Tiger Lake cAVS
+/// systems (like the Alienware x17 R1), the ALC289 codec has no analog mic pins
+/// (`codec_mics == -1`), while the SOF DSP provides the built-in DMIC (`sof_dmic == true`).
+pub const fn card_mic_count(codec_mics: i64, sof_dmic: bool) -> i64 {
+    let codec = if codec_mics > 0 { codec_mics } else { 0 };
+    let total = codec + if sof_dmic { 1 } else { 0 };
+    if total == 0 { -1 } else { total }
+}

@@ -166,6 +166,11 @@ pub fn report() -> bool {
                 // Every timing (base block and CTA extension), kept for refresh changes.
                 let panel = unsafe { &mut *core::ptr::addr_of_mut!(PANEL) };
                 panel.count = timing::edid_timings(&edid[..len], &mut panel.timings);
+                panel.vrr_range = timing::edid_vrr_range(&edid[..len]);
+                if let Some(vrr) = panel.vrr_range {
+                    sex_pdx::serial_record!("[display.intel.vrr] port={} min_hz={} max_hz={}",
+                        regs::port_name(port), vrr.min_hz, vrr.max_hz);
+                }
                 for t in &panel.timings[..panel.count] {
                     sex_pdx::serial_record!("[display.intel.edid.timing] port={} width={} height={} refresh_mhz={} clock_khz={} h={},{},{},{} v={},{},{},{} flags={}",
                         regs::port_name(port), t.h[0], t.v[0], t.refresh_mhz(), t.clock_khz, t.h[0], t.h[1], t.h[2], t.h[3], t.v[0], t.v[1], t.v[2], t.v[3], t.flags);
@@ -295,13 +300,19 @@ pub fn take_over(width: u32, height: u32, boot_fb: u64, boot_pitch_px: u32) -> R
         (b'A' + chain.pipe as u8) as char, width, height, layout.stride, buffers[0], buffers[1], chain.saved.surf, cursor.is_some() as u8);
     let mut intel = Intel { bar, chain, cursor, cursor_scale: 0, va: so.virtual_address, layout, width: w, height: h, behind: (0, 0), refresh: None };
     intel.refresh = intel.panel_refresh();
-    if intel.refresh.is_some() { let _ = intel.set_refresh(0); }
+    if intel.refresh.is_some() {
+        let _ = intel.set_refresh(0);
+        if let Ok(plan) = intel.plan_adaptive_sync(intel.active_refresh_mhz()) {
+            sex_pdx::serial_record!("[display.intel.vrr.plan] min_hz={} max_hz={} clamped_mhz={} vtotal={}",
+                plan.range.min_hz, plan.range.max_hz, plan.clamped_mhz, plan.vtotal);
+        }
+    }
     Ok(intel)
 }
 
 /// The eDP panel's EDID timings and the refresh each pipe measured at boot.
-struct Panel { timings: [Timing; 12], count: usize, measured_mhz: [u32; 4] }
-static mut PANEL: Panel = Panel { timings: [Timing { clock_khz: 0, h: [0; 4], v: [0; 4], flags: 0 }; 12], count: 0, measured_mhz: [0; 4] };
+struct Panel { timings: [Timing; 12], count: usize, measured_mhz: [u32; 4], vrr_range: Option<timing::VrrRange> }
+static mut PANEL: Panel = Panel { timings: [Timing { clock_khz: 0, h: [0; 4], v: [0; 4], flags: 0 }; 12], count: 0, measured_mhz: [0; 4], vrr_range: None };
 
 /// Refresh control on the taken-over pipe: firmware's mode and watermarks,
 /// and the mode running now.
@@ -439,6 +450,24 @@ impl Intel {
         Some(Refresh { boot, running, psr: r.psr })
     }
 
+    /// Adaptive-Sync VRR range decoded from the panel EDID, when present.
+    pub fn vrr_range(&self) -> Option<timing::VrrRange> {
+        unsafe { (*core::ptr::addr_of!(PANEL)).vrr_range }
+    }
+
+    /// Computes a clamped Adaptive-Sync VRR timing plan for `target_mhz` on the
+    /// active eDP/DP pipe, validating DPCD `MSA_TIMING_PAR_IGNORED` (`0x0007[6]`).
+    pub fn plan_adaptive_sync(&mut self, target_mhz: u32) -> Result<refresh::AdaptiveSyncPlan, &'static str> {
+        let rf = self.refresh.ok_or("no_refresh_control")?;
+        let range = self.vrr_range().ok_or("no_vrr_range")?;
+        let r = readout::read_pipe(&mut self.bar, self.chain.pipe);
+        let port = r.port.ok_or("no_port")?;
+        let mut downspread = [0u8; 1];
+        aux::dpcd_read(&mut self.bar, port, refresh::DPCD_DOWNSPREAD_CTRL, &mut downspread).map_err(|_| "dpcd")?;
+        let msa_ignored = (downspread[0] & refresh::DPCD_MSA_TIMING_PAR_IGNORED) != 0;
+        refresh::plan_vrr(&rf.running, range, target_mhz, msa_ignored).map_err(|e| e.name())
+    }
+
     /// Refresh rates the panel offers without a modeset, millihertz.
     pub fn active_refresh_mhz(&self) -> u32 {
         self.refresh.map_or(60_000, |rf| rf.running.refresh_mhz())
@@ -459,6 +488,7 @@ impl Intel {
     /// M/N and watermarks come back. Returns the refresh now running.
     pub fn set_refresh(&mut self, mhz: u32) -> Result<u32, &'static str> {
         let Some(rf) = self.refresh else { return Err("no_refresh_control") };
+        let mhz = if mhz == 0 { 0 } else { self.vrr_range().map_or(mhz, |r| r.clamp_mhz(mhz)) };
         let panel = unsafe { &*core::ptr::addr_of!(PANEL) };
         // Every mode at the panel's own resolution: same raster ones switch
         // seamlessly, the others need a modeset (same size, so the desktop

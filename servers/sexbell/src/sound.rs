@@ -456,6 +456,8 @@ struct Player {
     inputs: u64,
     /// True while the primary HDA controller and codec AFG are parked in D3hot.
     hda_asleep: bool,
+    /// Deterministic output failover & glitch-free fade-in router (`routing.rs`).
+    router: crate::routing::AudioRouter,
 }
 /// The period being mixed, kept off the service's small stack.
 static mut MIX: [[i32; 2]; PERIOD_FRAMES] = [[0; 2]; PERIOD_FRAMES];
@@ -572,6 +574,7 @@ impl Player {
                 sex_pdx::serial_record!("[bell.sound.stream.closed] row={} taken={}", i, taken);
             }
         }
+        self.router.apply_fade_in(mix);
         for (frame, [l, r]) in mix.iter().enumerate() {
             let (l, r) = ((*l).clamp(-32768, 32767) as i16, (*r).clamp(-32768, 32767) as i16);
             let at = frame * FRAME_BYTES;
@@ -597,6 +600,13 @@ impl Player {
         let dsp = crate::dsp::get().is_some();
         let card = self.card.has_input();
         let jack = card && self.jack_mic();
+        let default_source = crate::mic::select_capture_source(crate::mic::CaptureAvailability {
+            usb_mic: usb.is_some(),
+            headset_jack: jack,
+            sof_dmic: dsp,
+            codec_mic_count: if card && !jack { 1 } else { 0 },
+            codec_line_in_only: false,
+        });
         let mut present = 0u8;
         if usb.is_some() { present |= 1 << mixer::INPUT_USB; }
         if jack { present |= 1 << mixer::INPUT_HEADSET; }
@@ -605,8 +615,13 @@ impl Player {
         let asked = (0..STREAMS).filter(|&i| self.listener(i))
             .map(|i| self.streams[i].map_or(0, |st| st.ring.load(ring::INPUT)) as u8).find(|&k| has(k));
         let chosen = settings().input;
-        let kind = asked.or(Some(chosen).filter(|&k| has(k))).unwrap_or_else(|| {
-            [mixer::INPUT_USB, mixer::INPUT_HEADSET, mixer::INPUT_BUILT_IN].into_iter().find(|&k| has(k)).unwrap_or(mixer::INPUT_AUTO)
+        let kind = asked.or(Some(chosen).filter(|&k| has(k))).unwrap_or_else(|| match default_source {
+            crate::mic::CaptureSource::UsbMic => mixer::INPUT_USB,
+            crate::mic::CaptureSource::HeadsetJack => mixer::INPUT_HEADSET,
+            crate::mic::CaptureSource::SofDmic
+            | crate::mic::CaptureSource::InternalCodecMic
+            | crate::mic::CaptureSource::LineIn => mixer::INPUT_BUILT_IN,
+            crate::mic::CaptureSource::None => mixer::INPUT_AUTO,
         });
         let (use_usb, use_dsp) = (kind == mixer::INPUT_USB, kind == mixer::INPUT_BUILT_IN && dsp);
         // The ACP's RT721 records from either its headset mic or the built-in mics.
@@ -775,6 +790,7 @@ impl Player {
                 let on = bt.sink();
                 if on != bt_was_on() {
                     unsafe { *core::ptr::addr_of_mut!(BT_ON) = on };
+                    let _ = self.router.set_connected(crate::routing::AudioOutput::BluetoothHeadphones, on);
                     sex_pdx::serial_record!("[bell.bt.sink] on={} sinks={} dropped={}", on as u8, bt.sinks(), bt.dropped());
                 }
                 if on { bt.push_bytes(&period); period = [0; PERIOD_BYTES]; }
@@ -837,9 +853,21 @@ pub fn init() {
 }
 
 fn player_with(card: Card) -> Player {
+    let mut router = crate::routing::AudioRouter::new();
+    let out_word = card.outputs();
+    let n = mixer::outputs_count(out_word);
+    for k in 0..n {
+        let dev = match mixer::output_kind(out_word, k as usize) {
+            mixer::HEADPHONES => crate::routing::AudioOutput::HeadphoneJack,
+            mixer::HDMI | mixer::DISPLAYPORT => crate::routing::AudioOutput::HdmiAudio,
+            mixer::USB => crate::routing::AudioOutput::UsbDac,
+            _ => crate::routing::AudioOutput::InternalSpeakers,
+        };
+        let _ = router.set_connected(dev, true);
+    }
     Player { card, started: false, notes: [Note { hz: 0, frames: 0, volume: 0 }; NOTES],
         head: 0, len: 0, done: 0, phase: 0, pcm_head: 0, pcm_len: 0, tokens: [0; IN_FLIGHT], first: 0, flying: 0,
-        period: [0; PERIOD_BYTES], played: 0, streams: [None; STREAMS], took: [[0; STREAMS]; IN_FLIGHT], hearing: false, asked: 0, heard: 0, mic_usb: false, mic_dsp: false, inputs: mixer::inputs(0, 0, 0), hda_asleep: false }
+        period: [0; PERIOD_BYTES], played: 0, streams: [None; STREAMS], took: [[0; STREAMS]; IN_FLIGHT], hearing: false, asked: 0, heard: 0, mic_usb: false, mic_dsp: false, inputs: mixer::inputs(0, 0, 0), hda_asleep: false, router }
 }
 
 fn open() -> Result<Player, &'static str> {
@@ -850,6 +878,30 @@ fn open() -> Result<Player, &'static str> {
     if info.rights != m::QUERY_VIEW | m::READ | m::WRITE || info.peer_pd.is_some() { return Err("lease_rights"); }
     let view = sex_pdx::memory_region_full_view(v::SLOT_SOUND, m::QUERY_VIEW | m::READ | m::WRITE).map_err(|_| "no_view")?;
     let identity = sex_pdx::device_identity(v::SLOT_SOUND).map_err(|_| "no_identity")?;
+    if crate::hdmi_route::is_nvidia_display_audio(identity.vendor, identity.product) {
+        let peer_poll = match sex_pdx::crash_log::peer_state(sex_pdx::nvidia_gpu::BELL_GPU_STATE_SLOT) {
+            Ok(p) => crate::hdmi_route::check_peer(
+                Ok(crate::hdmi_route::PeerSnapshot { live: p.live(), epoch: p.epoch }),
+                p.epoch,
+            ),
+            Err(status) => crate::hdmi_route::check_peer(Err(status), 0),
+        };
+        let gpu_live = matches!(peer_poll, crate::hdmi_route::PeerPoll::Live);
+        let boundary = crate::hdmi_route::IsolationBoundary {
+            vendor: identity.vendor,
+            device: identity.product,
+            eld_verified: false,
+            gpu_live,
+            dedicated_dma_region_ok: false,
+            dma_peer_pd_none: true,
+            dma_address_present: false,
+            route_already_active: false,
+        };
+        if let Err(refusal) = boundary.validate() {
+            sex_pdx::serial_record!("[bell.hdmi.nv.deferred] vendor={:#06x} device={:#06x} peer={:?} reason={:?} owner=rtx-1415",
+                identity.vendor, identity.product, peer_poll, refusal);
+        }
+    }
     if identity.vendor != v::VENDOR { return open_hda(view, identity.vendor); }
     if identity.product != v::SOUND { return Err("not_sound"); }
     let layout = v::layout(v::SLOT_SOUND).map_err(|_| "no_layout")?;
@@ -915,7 +967,9 @@ fn open_hda(view: m::RegionView, pci_vendor: u16) -> Result<Player, &'static str
     }
     sex_pdx::serial_record!("[bell.hda.ready] vendor={:#010x} dac={} pins={} periods={} period_bytes={}",
         h.vendor, h.dac, h.pins, crate::hda::PERIODS, crate::hda::PERIOD_BYTES);
-    sex_pdx::serial_record!("[bell.mic.card] input={}", h.mic_inputs());
+    let sof_ready = crate::dsp::get().is_some();
+    let mic_count = crate::mic::card_mic_count(h.mic_inputs(), sof_ready);
+    sex_pdx::serial_record!("[bell.mic.card] input={} codec={} sof_dmic={}", mic_count, h.mic_inputs(), sof_ready as u8);
     Ok(player_with(Card::Hda(h)))
 }
 
@@ -1137,6 +1191,7 @@ fn usb_check() {
                     let mut old = core::mem::replace(&mut p.card, card);
                     let stopped = old.stop_idle();
                     if !matches!(old, Card::Usb { .. }) { *parked = Some((old, p.started && !stopped)); }
+                    let _ = p.router.set_connected(crate::routing::AudioOutput::UsbDac, true);
                     // Periods still with the old card play out there; counting starts again.
                     p.forget_flying(); p.started = false;
                 }
@@ -1150,6 +1205,7 @@ fn usb_check() {
             let back = parked.take();
             sex_pdx::serial_record!("[bell.usb.gone] generation={} back={}", *seen, back.as_ref().map_or("none", |(c, _)| c.name()));
             if let Some((card, started)) = back { p.card = card; p.started = started; }
+            let _ = p.router.set_connected(crate::routing::AudioOutput::UsbDac, false);
             p.forget_flying();
             *seen = 0;
         }
@@ -1427,6 +1483,20 @@ pub fn mixer_request(action: u64, a: u64, b: u64, write: bool) -> u64 {
             p.wake_hda();
             let (ok, moved) = p.card.select(a);
             if !ok { return mixer::REFUSED; }
+            if a == mixer::AUTO {
+                let _ = p.router.clear_pin();
+            } else {
+                let out_word = p.card.outputs();
+                let bit = (a & 0xFF).trailing_zeros() as usize;
+                let dev = match mixer::output_kind(out_word, bit) {
+                    mixer::HEADPHONES => crate::routing::AudioOutput::HeadphoneJack,
+                    mixer::HDMI | mixer::DISPLAYPORT => crate::routing::AudioOutput::HdmiAudio,
+                    mixer::USB => crate::routing::AudioOutput::UsbDac,
+                    _ => crate::routing::AudioOutput::InternalSpeakers,
+                };
+                let _ = p.router.set_connected(dev, true);
+                let _ = p.router.pin_output(dev);
+            }
             if moved { p.forget_flying(); }
             sex_pdx::serial_record!("[bell.outputs] on={:#x}", a);
             p.card.outputs()

@@ -14,7 +14,7 @@
 //! share of the link the stream uses: it must stay below one.
 
 use crate::regs::*;
-use crate::timing::Timing;
+use crate::timing::{Timing, VrrRange};
 use crate::watermarks::{self as wm, Which, Wm};
 use crate::{Error, Mmio};
 
@@ -94,15 +94,48 @@ pub enum Refusal {
     Watermarks,
     /// Pixel rate above what CDCLK can feed (two pixels per CDCLK on Gen11+).
     Cdclk,
+    /// Panel or EDID Adaptive-Sync VRR range is invalid.
+    VrrRange,
+    /// Sink DPCD does not advertise Adaptive-Sync (`MSA_TIMING_PAR_IGNORED`).
+    VrrUnsupported,
     Device(Error),
 }
 impl Refusal {
     pub fn name(&self) -> &'static str {
         match self {
             Refusal::NotDp => "not_dp", Refusal::Raster => "different_raster", Refusal::Link => "link_bandwidth",
-            Refusal::Watermarks => "watermarks", Refusal::Cdclk => "cdclk", Refusal::Device(_) => "device",
+            Refusal::Watermarks => "watermarks", Refusal::Cdclk => "cdclk",
+            Refusal::VrrRange => "vrr_range", Refusal::VrrUnsupported => "vrr_unsupported",
+            Refusal::Device(_) => "device",
         }
     }
+}
+
+/// DPCD `DOWNSPREAD_CTRL` (`0x0007`) bit 6: sink accepts variable vertical total without MSA timing match.
+pub const DPCD_DOWNSPREAD_CTRL: u32 = 0x0007;
+pub const DPCD_MSA_TIMING_PAR_IGNORED: u8 = 1 << 6;
+
+/// Validated Adaptive-Sync VRR timing plan for a single frame/mode window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdaptiveSyncPlan {
+    pub range: VrrRange,
+    pub requested_mhz: u32,
+    pub clamped_mhz: u32,
+    pub vtotal: u16,
+}
+
+/// Validates Adaptive-Sync support, clamps `requested_mhz` into `[range.min_hz, range.max_hz]`,
+/// and computes the stretched `VTOTAL` for Gen12 eDP/DP transcoders.
+pub fn plan_vrr(running: &Timing, range: VrrRange, requested_mhz: u32, dpcd_msa_ignored: bool) -> Result<AdaptiveSyncPlan, Refusal> {
+    if !dpcd_msa_ignored {
+        return Err(Refusal::VrrUnsupported);
+    }
+    if !range.is_valid() {
+        return Err(Refusal::VrrRange);
+    }
+    let clamped_mhz = range.clamp_mhz(requested_mhz);
+    let vtotal = running.vtotal_for_refresh_mhz(clamped_mhz).ok_or(Refusal::Raster)?;
+    Ok(AdaptiveSyncPlan { range, requested_mhz, clamped_mhz, vtotal })
 }
 
 /// CDCLK in kHz from CDCLK_CTL's decimal field (PRM: (freq - 1 MHz) / 0.5 MHz).

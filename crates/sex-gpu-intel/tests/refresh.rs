@@ -226,3 +226,48 @@ fn combo_pll_readout_and_enable_sequence() {
     dpll::map_port(&mut r, 1, 1).unwrap();
     assert_eq!(dpll::port_pll(&mut r, 1), Some(1));
 }
+
+#[test]
+fn adaptive_sync_360hz_edid_range_and_vrr_clamping() {
+    // 1920x1080 @ 360 Hz eDP timing (clock ~892,500 kHz, htotal=2080, vtotal=1192 -> 359,972 mHz)
+    let t360 = Timing {
+        clock_khz: 892_500,
+        h: [1920, 1968, 2000, 2080],
+        v: [1080, 1083, 1088, 1192],
+        flags: 3,
+    };
+    let mut edid = [0u8; 128];
+    // Slot 1 at byte 72: Display Range Limits (0xFD) for 48..=360 Hz (max offset +255 via byte 4 bit 3 = 0x08).
+    edid[72..80].copy_from_slice(&[0x00, 0x00, 0x00, 0xFD, 0x08, 48, 105, 10]);
+    let range = timing::edid_vrr_range(&edid).expect("EDID range 48..=360 Hz");
+    assert_eq!(range, timing::VrrRange { min_hz: 48, max_hz: 360 });
+    assert_eq!(range.clamp_hz(24), 48);
+    assert_eq!(range.clamp_hz(500), 360);
+    assert_eq!(range.clamp_hz(165), 165);
+
+    // Refuses when DPCD MSA_TIMING_PAR_IGNORED is clear.
+    assert_eq!(refresh::plan_vrr(&t360, range, 240_000, false), Err(Refusal::VrrUnsupported));
+    // Refuses invalid range (min > max).
+    assert_eq!(
+        refresh::plan_vrr(&t360, timing::VrrRange { min_hz: 120, max_hz: 60 }, 90_000, true),
+        Err(Refusal::VrrRange)
+    );
+
+    // Clamps above-ceiling 500 Hz to 360 Hz (vtotal=1192) and validates 120 Hz stretching (vtotal=3576).
+    let p_high = refresh::plan_vrr(&t360, range, 500_000, true).unwrap();
+    assert_eq!(p_high.clamped_mhz, 360_000);
+    assert_eq!(p_high.vtotal, 1192);
+
+    let p_120 = refresh::plan_vrr(&t360, range, 120_000, true).unwrap();
+    assert_eq!(p_120.clamped_mhz, 120_000);
+    assert!(p_120.vtotal >= 3570 && p_120.vtotal <= 3580);
+
+    // 48 Hz at 892.5 MHz clock requires VTOTAL=8939 (> 8191 13-bit Gen12 limit) -> cleanly refused.
+    assert_eq!(refresh::plan_vrr(&t360, range, 20_000, true), Err(Refusal::Raster));
+
+    // With a 60..=360 Hz panel range, clamping 20 Hz -> 60 Hz produces VTOTAL=7151 <= 8191.
+    let range_60_360 = timing::VrrRange { min_hz: 60, max_hz: 360 };
+    let p_60 = refresh::plan_vrr(&t360, range_60_360, 20_000, true).unwrap();
+    assert_eq!(p_60.clamped_mhz, 60_000);
+    assert!(p_60.vtotal <= 8191 && p_60.vtotal >= 7140);
+}

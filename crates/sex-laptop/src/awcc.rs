@@ -212,9 +212,14 @@ pub struct Reading {
 }
 
 impl Reading {
+    /// The hottest plausible temperature sensor reading in degrees Celsius.
+    pub fn hottest_celsius(&self) -> Option<u8> {
+        self.celsius.iter().flatten().copied().max()
+    }
+
     /// The hottest sensor, in tenths of a kelvin (the unit ACPI thermal zones use).
     pub fn hottest_decikelvin(&self) -> Option<u32> {
-        self.celsius.iter().flatten().max().map(|c| *c as u32 * 10 + 2732)
+        self.hottest_celsius().map(|c| c as u32 * 10 + 2732)
     }
 }
 
@@ -242,6 +247,169 @@ pub fn activate(fw: &mut impl Firmware, inv: &Inventory, id: u8) -> bool {
 pub fn set_boost(fw: &mut impl Firmware, inv: &Inventory, fan: u8, boost: u8) -> bool {
     if !inv.fans().iter().any(|f| f.id == fan) { return false; }
     call(fw, METHOD_THERMAL_CONTROL, args(OP_SET_FAN_BOOST, fan, boost, 0)).is_some()
+}
+
+/// Temperature (°C) at and above which AWCC fans are NEVER permitted to stop (0% / 0 RPM).
+pub const SAFETY_FLOOR_TEMP_C: u8 = 60;
+pub const MAX_CURVE_POINTS: usize = 8;
+
+/// Strict minimum safe PWM duty percentage for `temp_c` (°C).
+/// Below `60°C`, zero-RPM silent idle is permitted; at `>= 60°C`, a monotonically
+/// rising safety floor ensures fans can never be stalled at high temperature.
+pub const fn min_safe_duty_pct(temp_c: u8) -> u8 {
+    if temp_c < SAFETY_FLOOR_TEMP_C { 0 }
+    else if temp_c < 70 { 20 }
+    else if temp_c < 80 { 35 }
+    else if temp_c < 90 { 60 }
+    else if temp_c < 95 { 85 }
+    else { 100 }
+}
+
+/// Converts a duty percentage (`0..=100`) to AWCC boost (`0..=255`).
+pub const fn duty_to_boost(duty_pct: u8) -> u8 {
+    let pct = if duty_pct > 100 { 100 } else { duty_pct };
+    ((pct as u16 * 255 + 50) / 100) as u8
+}
+
+/// Clamps a requested AWCC boost (`0..=255`) up to the strict thermal safety floor for `temp_c`.
+pub const fn safe_boost_for_temp(requested_boost: u8, temp_c: u8) -> u8 {
+    let floor = duty_to_boost(min_safe_duty_pct(temp_c));
+    if requested_boost < floor { floor } else { requested_boost }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CurveError {
+    Empty,
+    TooManyPoints,
+    NotStrictlyAscending,
+    DutyOutOfRange,
+    DecreasingDuty,
+    UnsafeThermalFloor { temp_c: u8, min_duty_pct: u8 },
+    RpmOutOfBounds { rpm: u16, min_rpm: u16, max_rpm: u16 },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CurvePoint { pub temp_c: u8, pub duty_pct: u8 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RpmPoint { pub temp_c: u8, pub rpm: u16 }
+
+/// Validated piecewise-linear AWCC fan curve with a strict thermal safety floor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AwccFanCurve {
+    points: [CurvePoint; MAX_CURVE_POINTS],
+    len: usize,
+}
+
+impl AwccFanCurve {
+    pub fn from_points(pts: &[CurvePoint]) -> Result<Self, CurveError> {
+        if pts.is_empty() { return Err(CurveError::Empty); }
+        if pts.len() > MAX_CURVE_POINTS { return Err(CurveError::TooManyPoints); }
+        let mut out = [CurvePoint { temp_c: 0, duty_pct: 0 }; MAX_CURVE_POINTS];
+        for (i, &p) in pts.iter().enumerate() {
+            if p.duty_pct > 100 { return Err(CurveError::DutyOutOfRange); }
+            if i > 0 {
+                if p.temp_c <= pts[i - 1].temp_c { return Err(CurveError::NotStrictlyAscending); }
+                if p.duty_pct < pts[i - 1].duty_pct { return Err(CurveError::DecreasingDuty); }
+            }
+            let min_safe = min_safe_duty_pct(p.temp_c);
+            if p.duty_pct < min_safe {
+                return Err(CurveError::UnsafeThermalFloor { temp_c: p.temp_c, min_duty_pct: min_safe });
+            }
+            out[i] = p;
+        }
+        // Also validate interpolated temperatures between points against the safety floor.
+        for tc in SAFETY_FLOOR_TEMP_C..=100 {
+            let min_safe = min_safe_duty_pct(tc);
+            let eval = eval_points(&out[..pts.len()], tc);
+            if eval < min_safe {
+                return Err(CurveError::UnsafeThermalFloor { temp_c: tc, min_duty_pct: min_safe });
+            }
+        }
+        Ok(Self { points: out, len: pts.len() })
+    }
+
+    pub fn default_balanced() -> Self {
+        Self::from_points(&[
+            CurvePoint { temp_c: 40, duty_pct: 0 },
+            CurvePoint { temp_c: 55, duty_pct: 20 },
+            CurvePoint { temp_c: 65, duty_pct: 35 },
+            CurvePoint { temp_c: 75, duty_pct: 55 },
+            CurvePoint { temp_c: 85, duty_pct: 80 },
+            CurvePoint { temp_c: 95, duty_pct: 100 },
+        ]).expect("built-in balanced AWCC curve is safe")
+    }
+
+    pub fn points(&self) -> &[CurvePoint] { &self.points[..self.len] }
+
+    /// Evaluates the curve at `temp_c`, always enforcing `min_safe_duty_pct(temp_c)`.
+    pub fn eval_duty(&self, temp_c: u8) -> u8 {
+        eval_points(self.points(), temp_c).max(min_safe_duty_pct(temp_c))
+    }
+}
+
+fn eval_points(pts: &[CurvePoint], temp_c: u8) -> u8 {
+    if temp_c <= pts[0].temp_c { return pts[0].duty_pct; }
+    let last = pts[pts.len() - 1];
+    if temp_c >= last.temp_c { return last.duty_pct; }
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if temp_c <= b.temp_c {
+            let dt = (b.temp_c - a.temp_c) as u32;
+            let num = (temp_c - a.temp_c) as u32 * (b.duty_pct - a.duty_pct) as u32;
+            return (a.duty_pct as u32 + (num + dt / 2) / dt).min(100) as u8;
+        }
+    }
+    last.duty_pct
+}
+
+/// Validates an RPM-target fan curve against a hardware `Fan` descriptor's
+/// `[min_rpm, max_rpm]` limits and the strict thermal safety floor at `>= 60°C`.
+pub fn validate_rpm_curve(pts: &[RpmPoint], fan: &Fan) -> Result<(), CurveError> {
+    if pts.is_empty() { return Err(CurveError::Empty); }
+    if pts.len() > MAX_CURVE_POINTS { return Err(CurveError::TooManyPoints); }
+    for (i, &p) in pts.iter().enumerate() {
+        if i > 0 {
+            if p.temp_c <= pts[i - 1].temp_c { return Err(CurveError::NotStrictlyAscending); }
+            if p.rpm < pts[i - 1].rpm { return Err(CurveError::DecreasingDuty); }
+        }
+        if p.rpm < fan.min_rpm || (fan.max_rpm > 0 && p.rpm > fan.max_rpm) {
+            return Err(CurveError::RpmOutOfBounds { rpm: p.rpm, min_rpm: fan.min_rpm, max_rpm: fan.max_rpm });
+        }
+        let min_duty = min_safe_duty_pct(p.temp_c);
+        if min_duty > 0 {
+            let min_safe_rpm = if fan.max_rpm > 0 {
+                ((fan.max_rpm as u32 * min_duty as u32) / 100).max(fan.min_rpm as u32) as u16
+            } else { 1 };
+            if p.rpm < min_safe_rpm || p.rpm == 0 {
+                return Err(CurveError::UnsafeThermalFloor { temp_c: p.temp_c, min_duty_pct: min_duty });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sets fan boost while clamping to the strict thermal safety floor for `temp_c`.
+pub fn set_boost_safe(fw: &mut impl Firmware, inv: &Inventory, fan: u8, requested_boost: u8, temp_c: u8) -> bool {
+    let safe = safe_boost_for_temp(requested_boost, temp_c);
+    set_boost(fw, inv, fan, safe)
+}
+
+/// Evaluates `curve` at the hottest plausible sensor temperature and applies the
+/// resulting safe boost to every AWCC fan in `inv`.
+pub fn apply_curve(fw: &mut impl Firmware, inv: &Inventory, reading: &Reading, curve: &AwccFanCurve) -> Option<u8> {
+    if inv.fans().is_empty() { return None; }
+    let temp_c = reading.hottest_celsius()?;
+    let duty = curve.eval_duty(temp_c);
+    let boost = safe_boost_for_temp(duty_to_boost(duty), temp_c);
+    if reading.profile != Some(PROFILE_CUSTOM) && !activate(fw, inv, PROFILE_CUSTOM) {
+        return None;
+    }
+    let mut ok = true;
+    for f in inv.fans() {
+        ok &= set_boost(fw, inv, f.id, boost);
+    }
+    ok.then_some(boost)
 }
 
 #[cfg(test)]
@@ -382,5 +550,61 @@ mod tests {
         assert_eq!(plausible_celsius(0), None);
         assert_eq!(plausible_celsius(255), None);
         assert_eq!(kind(0x42), None);
+    }
+
+    #[test]
+    fn thermal_safety_floor_prevents_zero_fan_at_high_temp_and_validates_rpm_curves() {
+        // Rejects curves that try to set 0% fan at >= 60 C.
+        assert!(matches!(
+            AwccFanCurve::from_points(&[
+                CurvePoint { temp_c: 40, duty_pct: 0 },
+                CurvePoint { temp_c: 70, duty_pct: 0 },
+                CurvePoint { temp_c: 90, duty_pct: 100 },
+            ]),
+            Err(CurveError::UnsafeThermalFloor { temp_c: 70, .. })
+        ));
+        // Rejects out-of-order or decreasing points.
+        assert_eq!(
+            AwccFanCurve::from_points(&[
+                CurvePoint { temp_c: 70, duty_pct: 50 },
+                CurvePoint { temp_c: 65, duty_pct: 60 },
+            ]),
+            Err(CurveError::NotStrictlyAscending)
+        );
+        assert_eq!(
+            AwccFanCurve::from_points(&[
+                CurvePoint { temp_c: 65, duty_pct: 70 },
+                CurvePoint { temp_c: 75, duty_pct: 50 },
+            ]),
+            Err(CurveError::DecreasingDuty)
+        );
+
+        let fan = Fan { id: 0x32, min_rpm: 0, max_rpm: 5600 };
+        assert!(matches!(
+            validate_rpm_curve(&[RpmPoint { temp_c: 45, rpm: 0 }, RpmPoint { temp_c: 75, rpm: 0 }], &fan),
+            Err(CurveError::UnsafeThermalFloor { temp_c: 75, .. })
+        ));
+        assert!(matches!(
+            validate_rpm_curve(&[RpmPoint { temp_c: 60, rpm: 6000 }], &fan),
+            Err(CurveError::RpmOutOfBounds { rpm: 6000, .. })
+        ));
+        assert!(validate_rpm_curve(
+            &[RpmPoint { temp_c: 45, rpm: 0 }, RpmPoint { temp_c: 65, rpm: 2200 }, RpmPoint { temp_c: 85, rpm: 4800 }],
+            &fan
+        ).is_ok());
+
+        // Safe boost helper clamps 0 boost at high temperature up to the thermal safety floor.
+        let mut fw = fake::X17::default();
+        let inv = probe(&mut fw).unwrap();
+        assert!(activate(&mut fw, &inv, PROFILE_CUSTOM));
+        assert!(set_boost_safe(&mut fw, &inv, 0x32, 0, 82));
+        assert!(fw.boost[0] >= duty_to_boost(60));
+
+        // Curve application drives all fans safely from the hottest sensor (61 C in fake::X17).
+        let curve = AwccFanCurve::default_balanced();
+        let reading = read(&mut fw, &inv);
+        let boost = apply_curve(&mut fw, &inv, &reading, &curve).unwrap();
+        assert!(boost >= duty_to_boost(min_safe_duty_pct(61)));
+        assert_eq!(fw.boost, [boost, boost]);
     }
 }
