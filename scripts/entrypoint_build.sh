@@ -168,8 +168,10 @@ actual_contract_hash="$(sha256sum sexos_contract.toml | awk '{print $1}')"
 # scripts/update_abi_hashes.sh after a deliberate ABI change.
 ABI_MANIFEST="$ROOT_DIR/spec/abi_inputs.sha256"
 [[ -f "$ABI_MANIFEST" ]] || fail "missing spec/abi_inputs.sha256"
-expected_abi="$(grep -v '^$' "$ABI_MANIFEST" | sort -k2)"
-actual_abi="$(sha256sum "${ABI_INPUTS[@]}" | sort -k2)"
+# Identical duplicate lines are ignored: two branches that both move a pin (the file
+# was once sorted under another locale) merge into two copies of the same line.
+expected_abi="$(grep -v '^$' "$ABI_MANIFEST" | LC_ALL=C sort -u | LC_ALL=C sort -k2)"
+actual_abi="$(sha256sum "${ABI_INPUTS[@]}" | LC_ALL=C sort -k2)"
 if [[ "$expected_abi" != "$actual_abi" ]]; then
   diff <(printf '%s\n' "$expected_abi") <(printf '%s\n' "$actual_abi") >&2 || true
   fail "ABI inputs differ from spec/abi_inputs.sha256 (run scripts/update_abi_hashes.sh if the ABI change is deliberate)"
