@@ -350,6 +350,18 @@ pub fn review_deck(deck: &Deck) -> ReviewReport {
                         }
                     }
                 }
+                SlideElement::Chart(ch) => {
+                    if ch.data.series.iter().all(|sr| sr.values.is_empty()) {
+                        issues.push(ReviewIssue {
+                            severity: IssueSeverity::Warning,
+                            kind: ReviewIssueKind::EmptyPlaceholder,
+                            slide_index: slide_idx,
+                            element_index: Some(elem_idx),
+                            message: format!("Chart {} has no numbers", elem_idx),
+                            contrast_ratio: None,
+                        });
+                    }
+                }
                 SlideElement::Table(tbl) => {
                     let all_empty = tbl.rows == 0
                         || tbl.cols == 0

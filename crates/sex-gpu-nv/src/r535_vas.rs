@@ -81,10 +81,13 @@ fn disjoint(levels: &[Level]) -> bool {
     })
 }
 
-/// The owner borrows the fresh RM tree and every directory reservation across
-/// both RPCs, including a timeout or malformed reply. Drop never sends FREE.
+/// The owner borrows every directory reservation across both RPCs, including
+/// a timeout or malformed reply. The RM tree is retained separately by the
+/// caller and its identity is copied here, so the VAS can outlive that borrow
+/// without keeping the whole tree alive. Drop never sends FREE.
 pub struct R535Vas<'a> {
-    tree: &'a RmTree,
+    client: u32,
+    device: u32,
     reserved: Range<u64>,
     directories: [Option<Directory<'a>>; 3],
     count: usize,
@@ -96,7 +99,7 @@ impl<'a> R535Vas<'a> {
     /// the entire hierarchy, including the lower directories and tables.
     /// The caller still verifies VRAM readback before attempting `stage`.
     pub fn from_local_image(
-        tree: &'a RmTree,
+        tree: &RmTree,
         reservation: &'a GrVramReservation,
         image: &R535LocalImage<'_>,
     ) -> Result<Self, Error> {
@@ -108,10 +111,10 @@ impl<'a> R535Vas<'a> {
         Self::new(tree, image.reserved_interval(), root?, pd2?, Some(pd1?))
     }
 
-    pub fn new(tree: &'a RmTree, reserved: Range<u64>,
+    pub fn new(tree: &RmTree, reserved: Range<u64>,
         first: Directory<'a>, second: Directory<'a>, third: Option<Directory<'a>>,
     ) -> Result<Self, Error> {
-        let (client, _, _) = tree.identity()
+        let (client, device, _) = tree.identity()
             .ok_or(Error::Gsp("fresh RM tree not ready for VAS"))?;
         let directories = [Some(first), Some(second), third];
         let count = if third.is_some() { 3 } else { 2 };
@@ -124,7 +127,7 @@ impl<'a> R535Vas<'a> {
         if !disjoint(&levels[..count]) {
             return Err(Error::Gsp("overlapping reserved PDE level extents"));
         }
-        Ok(Self { tree, reserved, directories, count, phase: Phase::New })
+        Ok(Self { client, device, reserved, directories, count, phase: Phase::New })
     }
 
     pub fn phase(&self) -> Phase { self.phase }
@@ -139,10 +142,7 @@ impl<'a> R535Vas<'a> {
     /// response. It is still not a proof of physical PTE contents or a license
     /// to publish a C56F channel.
     pub fn attached_identity(&self) -> Option<(u32, u32)> {
-        (self.phase == Phase::Ready).then(|| {
-            let (client, _, _) = self.tree.identity().unwrap();
-            (client, VAS_HANDLE)
-        })
+        (self.phase == Phase::Ready).then_some((self.client, VAS_HANDLE))
     }
 
     /// Physical root descriptor from the retained, acknowledged handoff.
@@ -153,8 +153,7 @@ impl<'a> R535Vas<'a> {
     }
 
     fn frame(&self) -> Result<reserved_pdes::Frame, Error> {
-        let (client, _, _) = self.tree.identity()
-            .ok_or(Error::Gsp("fresh RM tree lost VAS parent"))?;
+        let client = self.client;
         let levels = [self.directories[0].unwrap().level,
             self.directories[1].unwrap().level,
             self.directories[2].map(|directory| directory.level)
@@ -209,7 +208,7 @@ impl<'a> R535Vas<'a> {
             return Err(Error::Gsp("GSP fault before reserved PDE VAS stage"));
         }
         let frame = self.frame()?;
-        let (client, device, _) = self.tree.identity().unwrap();
+        let (client, device) = (self.client, self.device);
         let mut verify = Some(verify);
         run_steps(&mut self.phase, |step| match step {
             Step::Allocate => {

@@ -36,7 +36,10 @@ pub const VA_REPLAY_END: u64 = 1 << 39;
 
 pub const MAX_PINS: usize = 256;
 pub const MAX_PIN_PAGES: u64 = 4096;
-pub const MAX_MAPPINGS: usize = 512;
+/// Live VA ranges per session. Fernbank (x17 v616) keeps ~500 binds, mostly
+/// 64 KiB pieces of one object; neighbours of one object are merged, and this
+/// is the ceiling after merging (~160 KiB per lane table).
+pub const MAX_MAPPINGS: usize = 4096;
 pub const MAX_SPARSE: usize = 64;
 
 const MAX_DYNAMIC_PD0: usize = 16;
@@ -114,6 +117,37 @@ impl PinTable {
             mappings: [None; MAX_MAPPINGS],
             sparse: [None; MAX_SPARSE],
             next_object: 1,
+        }
+    }
+
+    /// Allocate and initialize [`PinTable`] directly on the heap, avoiding any stack temporary.
+    pub fn boxed() -> alloc::boxed::Box<Self> {
+        let layout = core::alloc::Layout::new::<Self>();
+        // SAFETY: `Self` is non-zero-sized.
+        let raw = unsafe { alloc::alloc::alloc(layout) as *mut Self };
+        if raw.is_null() {
+            alloc::alloc::handle_alloc_error(layout);
+        }
+        // SAFETY: `raw` points to valid, aligned, writable memory for `Self`.
+        unsafe { Self::init_in_place(raw) };
+        // SAFETY: `init_in_place` initialized all fields.
+        unsafe { alloc::boxed::Box::from_raw(raw) }
+    }
+
+    /// Initialize [`PinTable`] directly into `dst` (e.g. static BSS or heap `Box`),
+    /// avoiding a ~22 KiB stack temporary.
+    ///
+    /// # Safety
+    /// `dst` must be valid, writable, and properly aligned for `PinTable`.
+    pub unsafe fn init_in_place(dst: *mut Self) {
+        unsafe {
+            let pins = core::ptr::addr_of_mut!((*dst).pins) as *mut Option<Pin>;
+            for i in 0..MAX_PINS { pins.add(i).write(None); }
+            let mappings = core::ptr::addr_of_mut!((*dst).mappings) as *mut Option<Mapping>;
+            for i in 0..MAX_MAPPINGS { mappings.add(i).write(None); }
+            let sparse = core::ptr::addr_of_mut!((*dst).sparse) as *mut Option<SparseRange>;
+            for i in 0..MAX_SPARSE { sparse.add(i).write(None); }
+            core::ptr::addr_of_mut!((*dst).next_object).write(1);
         }
     }
 
@@ -212,6 +246,11 @@ impl PinTable {
         }
     }
 
+    /// Live mapping entries (after merging neighbours).
+    pub fn mapping_count(&self) -> usize {
+        MAX_MAPPINGS - self.free_mapping_slots()
+    }
+
     fn free_mapping_slots(&self) -> usize {
         self.mappings.iter().filter(|m| m.is_none()).count()
     }
@@ -292,7 +331,19 @@ impl PinTable {
             return Err(());
         }
         self.carve_mappings(va, end, None)?;
-        if !self.push_mapping(Mapping { caller: pin.caller, start: va, end, object }) {
+        // Merge with a neighbour of the same caller and object (refcounts and
+        // teardown only need the VA range and the object, not the offset).
+        let mut start = va;
+        let mut stop = end;
+        for i in 0..MAX_MAPPINGS {
+            let Some(m) = self.mappings[i] else { continue };
+            if m.caller == pin.caller && m.object == object && (m.end == start || m.start == stop) {
+                start = start.min(m.start);
+                stop = stop.max(m.end);
+                self.mappings[i] = None;
+            }
+        }
+        if !self.push_mapping(Mapping { caller: pin.caller, start, end: stop, object }) {
             return Err(());
         }
         self.adjust_bound(object, (bytes / PAGE) as i64);
@@ -383,8 +434,9 @@ impl PinTable {
 
     /// Clear all mapping and sparse metadata (after hardware PTEs were cleared).
     pub fn clear_all_mappings(&mut self) {
-        self.mappings = [None; MAX_MAPPINGS];
-        self.sparse = [None; MAX_SPARSE];
+        // In place: a `[None; MAX_MAPPINGS]` temporary would be ~160 KiB of stack.
+        for m in self.mappings.iter_mut() { *m = None; }
+        for s in self.sparse.iter_mut() { *s = None; }
         for pin in self.pins.iter_mut().flatten() {
             pin.bound_pages = 0;
         }
@@ -456,6 +508,42 @@ impl PageTablePool {
         Self { vram, slot, current: None }
     }
 
+    /// Allocate and initialize [`PageTablePool`] directly on the heap, avoiding any
+    /// 32 KiB `ProgramVram` stack allocation.
+    pub fn boxed(pool: Range<u64>, slot: ProgramSlot) -> Result<alloc::boxed::Box<Self>, Error> {
+        let layout = core::alloc::Layout::new::<Self>();
+        // SAFETY: `Self` is non-zero-sized.
+        let raw = unsafe { alloc::alloc::alloc(layout) as *mut Self };
+        if raw.is_null() {
+            alloc::alloc::handle_alloc_error(layout);
+        }
+        // SAFETY: `raw` points to valid, aligned, writable memory for `Self`.
+        if let Err(e) = unsafe { Self::init_in_place(raw, pool, slot) } {
+            unsafe { alloc::alloc::dealloc(raw as *mut u8, layout) };
+            return Err(e);
+        }
+        // SAFETY: `init_in_place` initialized all fields.
+        Ok(unsafe { alloc::boxed::Box::from_raw(raw) })
+    }
+
+    /// Initialize [`PageTablePool`] directly into `dst`, avoiding a 32 KiB
+    /// `ProgramVram` stack temporary on no_std service threads.
+    ///
+    /// # Safety
+    /// `dst` must be valid, writable, and properly aligned for `PageTablePool`.
+    pub unsafe fn init_in_place(
+        dst: *mut Self,
+        pool: Range<u64>,
+        slot: ProgramSlot,
+    ) -> Result<(), Error> {
+        unsafe {
+            ProgramVram::init_in_place(core::ptr::addr_of_mut!((*dst).vram), pool)?;
+            core::ptr::addr_of_mut!((*dst).slot).write(slot);
+            core::ptr::addr_of_mut!((*dst).current).write(None);
+        }
+        Ok(())
+    }
+
     pub fn pool_extent(&self) -> Range<u64> {
         self.vram.pool()
     }
@@ -497,7 +585,7 @@ struct LeafEntry {
 pub struct DynamicVas {
     local: Range<u64>,
     root: u64,
-    pool: Option<PageTablePool>,
+    pool: Option<alloc::boxed::Box<PageTablePool>>,
     replay_pd1: Option<u64>,
     pd0s: [Option<Pd0Entry>; MAX_DYNAMIC_PD0],
     leaves: [LeafEntry; MAX_DYNAMIC_LEAVES],
@@ -506,14 +594,55 @@ pub struct DynamicVas {
 
 impl DynamicVas {
     pub fn new(local: Range<u64>, root: u64, pool: Option<PageTablePool>) -> Self {
-        Self {
-            local,
-            root,
-            pool,
-            replay_pd1: None,
-            pd0s: [None; MAX_DYNAMIC_PD0],
-            leaves: [LeafEntry { va_2m: 0, phys: 0 }; MAX_DYNAMIC_LEAVES],
-            leaves_len: 0,
+        let mut uninit = core::mem::MaybeUninit::<Self>::uninit();
+        // SAFETY: `uninit` points to valid, aligned storage for `Self`.
+        unsafe { Self::init_in_place(uninit.as_mut_ptr(), local, root, pool.map(alloc::boxed::Box::new)) };
+        // SAFETY: `init_in_place` initialized every field.
+        unsafe { uninit.assume_init() }
+    }
+
+    /// Allocate and initialize [`DynamicVas`] directly on the heap (zero stack temporaries).
+    pub fn boxed(
+        local: Range<u64>,
+        root: u64,
+        pool: Option<alloc::boxed::Box<PageTablePool>>,
+    ) -> alloc::boxed::Box<Self> {
+        let layout = core::alloc::Layout::new::<Self>();
+        // SAFETY: `Self` is non-zero-sized.
+        let raw = unsafe { alloc::alloc::alloc(layout) as *mut Self };
+        if raw.is_null() {
+            alloc::alloc::handle_alloc_error(layout);
+        }
+        // SAFETY: `raw` points to valid, aligned, writable memory for `Self`.
+        unsafe { Self::init_in_place(raw, local, root, pool) };
+        // SAFETY: `init_in_place` initialized all fields.
+        unsafe { alloc::boxed::Box::from_raw(raw) }
+    }
+
+    /// Initialize [`DynamicVas`] directly into `dst` (e.g. static BSS or heap `Box`),
+    /// avoiding a ~33 KiB stack temporary.
+    ///
+    /// # Safety
+    /// `dst` must be valid, writable, and properly aligned for `DynamicVas`.
+    pub unsafe fn init_in_place(
+        dst: *mut Self,
+        local: Range<u64>,
+        root: u64,
+        pool: Option<alloc::boxed::Box<PageTablePool>>,
+    ) {
+        unsafe {
+            core::ptr::addr_of_mut!((*dst).local).write(local);
+            core::ptr::addr_of_mut!((*dst).root).write(root);
+            core::ptr::addr_of_mut!((*dst).pool).write(pool);
+            core::ptr::addr_of_mut!((*dst).replay_pd1).write(None);
+            let pd0s = core::ptr::addr_of_mut!((*dst).pd0s) as *mut Option<Pd0Entry>;
+            for i in 0..MAX_DYNAMIC_PD0 { pd0s.add(i).write(None); }
+            core::ptr::write_bytes(
+                core::ptr::addr_of_mut!((*dst).leaves) as *mut u8,
+                0,
+                MAX_DYNAMIC_LEAVES * core::mem::size_of::<LeafEntry>(),
+            );
+            core::ptr::addr_of_mut!((*dst).leaves_len).write(0);
         }
     }
 
@@ -973,6 +1102,31 @@ mod tests {
     struct FakeClock(u64);
     impl Clock for FakeClock {
         fn delay_us(&mut self, us: u32) { self.0 += u64::from(us); }
+    }
+
+    #[test]
+    fn neighbouring_binds_of_one_object_share_a_mapping() {
+        let mut t = PinTable::boxed();
+        let obj = t.insert(44, 0x1_0000_0000, 4096).unwrap();
+        let piece = 16 * PAGE;
+        for i in 0..2000u64 {
+            t.record_bind(VA_USABLE_START + i * piece, piece, obj).unwrap();
+        }
+        assert_eq!(t.mapping_count(), 1);
+        assert_eq!(t.get(obj).unwrap().bound_pages, 2000 * 16);
+        t.record_unbind(VA_USABLE_START + 100 * piece, piece).unwrap();
+        assert_eq!(t.mapping_count(), 2);
+        assert_eq!(t.get(obj).unwrap().bound_pages, 1999 * 16);
+        t.record_bind(VA_USABLE_START + 100 * piece, piece, obj).unwrap();
+        assert_eq!(t.mapping_count(), 1);
+        // Disjoint binds of many objects still fit up to MAX_MAPPINGS.
+        let mut t = PinTable::boxed();
+        let objs: alloc::vec::Vec<u64> = (0..MAX_PINS).map(|i| t.insert(44, i as u64 * 0x100_0000, 16).unwrap()).collect();
+        for i in 0..MAX_MAPPINGS as u64 {
+            t.record_bind(VA_USABLE_START + i * 2 * PAGE, PAGE, objs[i as usize % MAX_PINS]).unwrap();
+        }
+        assert_eq!(t.mapping_count(), MAX_MAPPINGS);
+        assert!(t.record_bind(VA_USABLE_START + MAX_MAPPINGS as u64 * 2 * PAGE, PAGE, objs[0]).is_err());
     }
 
     #[test]

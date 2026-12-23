@@ -1,0 +1,2 @@
+change = 54
+reason = "Raised. Capability table create/teardown race (PR 1647, moonshot 12): generation and owner live in one AtomicU64 so a FREE->owner claim cannot race a generation bump. Authority-table transitions stay in the kernel; the code cannot move to a server."

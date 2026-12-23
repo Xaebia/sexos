@@ -19,9 +19,6 @@ pub const GPU_SLOT:u64=92;
 pub const SCENE_SLOT:u64=93;
 pub const SCENE_REGION_ID:u32=0x4214;
 pub const SCENE_BYTES:u64=8192;
-/// Display's route to the GPU service for the compositor's calls (frame, forget), made
-/// by BOOT with the rest (`boot_routes`). Absent: Display draws on the CPU.
-pub const GPU_ROUTE_SLOT:u64=91;
 /// Scanout buffer BOOT adds beside the frames when Display holds a virtio-gpu:
 /// one packed frame, DMA-addressable, the host resource's backing.
 pub const SCANOUT_SLOT:u64=26;

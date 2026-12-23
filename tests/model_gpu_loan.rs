@@ -71,7 +71,7 @@ proptest! {
         for s in steps {
             match s {
                 Step::Offer { client, lender, page, pages, access, skew } => {
-                    let offer = Offer { client: CLIENTS[client], va: page * PAGE + skew, bytes: pages * PAGE, lender: LENDERS[lender], access, by: 0 };
+                    let offer = Offer { client: CLIENTS[client], va: page * PAGE + skew, bytes: pages * PAGE, lender: LENDERS[lender], access };
                     let ok = real.put(offer, MOST, R | W);
                     prop_assert_eq!(ok, reference.put(offer, R | W));
                     // Accepted or refused, the earlier consent to this lender is over.
@@ -124,7 +124,7 @@ proptest! {
 #[test]
 fn withdraw_replace_and_exit_between_steps() {
     let mut t: Offers<ROWS> = Offers::new();
-    let gpu = |va, bytes, access| Offer { client: 41, va, bytes, lender: 53, access, by: 0 };
+    let gpu = |va, bytes, access| Offer { client: 41, va, bytes, lender: 53, access };
     // Two steps of four pages from a twelve-page offer, then the program withdraws the rest.
     assert!(t.put(gpu(0x10_0000, 12 * PAGE, R | W), MOST, R | W));
     for n in 0..2 { let at = t.find(41, 53, 0x10_0000 + n * 4 * PAGE, 4 * PAGE, R | W).unwrap(); t.take(at, 4 * PAGE); }
@@ -138,7 +138,7 @@ fn withdraw_replace_and_exit_between_steps() {
     assert!(t.find(41, 53, 0x40_0000, PAGE, R | W).is_none());
     assert!(t.find(41, 53, 0x40_0000, 2 * PAGE, R).is_some());
     // The run ends between two steps: nothing more can be taken, for any lender.
-    assert!(t.put(Offer { client: 41, va: 0x90_0000, bytes: PAGE, lender: 0, access: W, by: 0 }, MOST, R | W));
+    assert!(t.put(Offer { client: 41, va: 0x90_0000, bytes: PAGE, lender: 0, access: W }, MOST, R | W));
     t.end(41);
     assert!(t.find(41, 53, 0x40_0000, PAGE, R).is_none());
     assert!(t.find(41, 0, 0x90_0000, PAGE, W).is_none());

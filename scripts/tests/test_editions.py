@@ -46,9 +46,9 @@ class Editions(unittest.TestCase):
         ce.same_files(self.root, out / 'iso_root')
         return r, out / 'iso_root'
 
-    def test_three_editions_with_stable_ids(self):
-        self.assertEqual(set(self.editions), {'flagship', 'ultralight', 'server'})
-        self.assertEqual(len({e['channel'] for e in self.editions.values()}), 3)
+    def test_editions_with_stable_ids(self):
+        self.assertEqual(set(self.editions), {'flagship', 'ultralight', 'lean', 'server'})
+        self.assertEqual(len({e['channel'] for e in self.editions.values()}), 4)
 
     def test_flagship_is_the_build_unchanged(self):
         _, dest = self.compose('flagship')
@@ -87,6 +87,37 @@ class Editions(unittest.TestCase):
             self.assertFalse((dest / 'programs' / gone).exists(), gone)
         for kept in ('ssh', 'zebra', 'drag', 'python'):
             self.assertTrue((dest / 'programs' / kept).exists(), kept)
+
+    def test_lean_nvk_keeps_lite_apps_and_the_nvidia_entry_but_not_optional_drivers(self):
+        _, dest = self.compose('lean')
+        cfg = (dest / 'limine.cfg').read_text()
+        self.assertIn(':SexOS with NVIDIA GPU', cfg)
+        self.assertIn('boot:///firmware/NVGSP.PAK', cfg)
+        for gone in ('denim', 'cufflinks', 'sexuvc', 'saddle'):
+            self.assertNotIn(f'boot:///servers/{gone}', cfg, gone)
+            self.assertFalse((dest / 'servers' / gone).exists(), gone)
+        # Each surviving entry loses exactly its four optional-driver MODULE_PATHs:
+        # the ordinary entries go 26 -> 22 and the NVIDIA entry 28 -> 24.
+        _, ents = ce.entries(cfg)
+        _, before = ce.entries((self.root / 'limine.cfg').read_text())
+        before = dict(before)
+        self.assertTrue(ents)
+        for title, lines in ents:
+            dropped = sum(ce.module_file(line) in
+                          {'servers/denim', 'servers/cufflinks', 'servers/sexuvc', 'servers/saddle'}
+                          for line in before[title])
+            self.assertEqual(sum(ce.module_file(line) is not None for line in lines),
+                             sum(ce.module_file(line) is not None for line in before[title]) - dropped, title)
+        nvidia = dict(ents)['SexOS with NVIDIA GPU']
+        self.assertEqual(sum(ce.module_file(line) is not None for line in nvidia), 24)
+        self.assertEqual({f.name for f in (dest / 'programs').iterdir()},
+                         set(self.editions['ultralight']['programs']))
+        self.assertIn('tether', {f.name for f in (dest / 'programs').iterdir()})
+
+    def test_lean_optional_boot_services_must_be_built_files(self):
+        ed = dict(self.editions['lean'], optional_boot_services=['not-a-driver'])
+        with self.assertRaisesRegex(ce.EditionError, 'not-a-driver'):
+            ce.compose('lean', ed, self.root, Path(self.tmp.name) / 'broken')
 
     def test_bootable_edition_may_not_drop_a_boot_service_its_menu_starts(self):
         ed = dict(self.editions['ultralight'], boot_services=['*', '-silk-shell'])

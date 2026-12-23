@@ -1705,7 +1705,75 @@ fn encode_element(w: &mut BinWriter, elem: &SlideElement) {
             w.write_bool(c.show_line_numbers);
             w.write_opt_str(c.magic_key.as_deref());
         }
+        SlideElement::Chart(c) => {
+            w.write_u8(5);
+            w.write_rect(c.bounds);
+            encode_chart_data(w, &c.data);
+            w.write_opt_str(c.magic_key.as_deref());
+            match &c.source {
+                None => w.write_u8(0),
+                Some(src) => {
+                    w.write_u8(1);
+                    w.write_str(&src.xml);
+                    w.write_opt_bytes(src.workbook.as_deref());
+                    encode_chart_data(w, &src.data);
+                }
+            }
+        }
     }
+}
+
+fn encode_chart_data(w: &mut BinWriter, d: &crate::chart::ChartData) {
+    use crate::chart::{ChartGrouping, ChartKind};
+    w.write_u8(match d.kind { ChartKind::Bar => 0, ChartKind::Column => 1, ChartKind::Line => 2, ChartKind::Area => 3, ChartKind::Pie => 4, ChartKind::Doughnut => 5, ChartKind::Scatter => 6 });
+    w.write_u8(match d.grouping { ChartGrouping::Clustered => 0, ChartGrouping::Stacked => 1, ChartGrouping::PercentStacked => 2 });
+    w.write_opt_str(d.title.as_deref());
+    w.write_bool(d.legend);
+    w.write_u32(d.categories.len() as u32);
+    for c in &d.categories {
+        w.write_str(c);
+    }
+    w.write_u32(d.series.len() as u32);
+    for s in &d.series {
+        w.write_str(&s.name);
+        w.write_opt_color(s.color);
+        for vals in [&s.values, &s.x_values] {
+            w.write_u32(vals.len() as u32);
+            for v in vals.iter() {
+                w.write_u64(v.to_bits());
+            }
+        }
+    }
+}
+
+fn decode_chart_data(r: &mut BinReader<'_>) -> Result<crate::chart::ChartData, JournalError> {
+    use crate::chart::{ChartData, ChartGrouping, ChartKind, ChartSeries};
+    let kind = match r.read_u8()? { 0 => ChartKind::Bar, 1 => ChartKind::Column, 2 => ChartKind::Line, 3 => ChartKind::Area, 4 => ChartKind::Pie, 5 => ChartKind::Doughnut, 6 => ChartKind::Scatter, _ => return Err(JournalError::CorruptRecord) };
+    let grouping = match r.read_u8()? { 0 => ChartGrouping::Clustered, 1 => ChartGrouping::Stacked, 2 => ChartGrouping::PercentStacked, _ => return Err(JournalError::CorruptRecord) };
+    let title = r.read_opt_string()?;
+    let legend = r.read_bool()?;
+    let n = r.read_len()?;
+    let mut categories = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        categories.push(r.read_string()?);
+    }
+    let n = r.read_len()?;
+    let mut series = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        let name = r.read_string()?;
+        let color = r.read_opt_color()?;
+        let mut lists = [Vec::new(), Vec::new()];
+        for list in lists.iter_mut() {
+            let k = r.read_len()?;
+            list.reserve(k.min(4096));
+            for _ in 0..k {
+                list.push(f64::from_bits(r.read_u64()?));
+            }
+        }
+        let [values, x_values] = lists;
+        series.push(ChartSeries { name, values, x_values, color });
+    }
+    Ok(ChartData { kind, grouping, title, categories, series, legend })
 }
 
 fn decode_element(r: &mut BinReader<'_>) -> Result<SlideElement, JournalError> {
@@ -1873,6 +1941,22 @@ fn decode_element(r: &mut BinReader<'_>) -> Result<SlideElement, JournalError> {
                 show_line_numbers,
                 magic_key,
             }))
+        }
+        5 => {
+            let bounds = r.read_rect()?;
+            let data = decode_chart_data(r)?;
+            let magic_key = r.read_opt_string()?;
+            let source = match r.read_u8()? {
+                0 => None,
+                1 => {
+                    let xml = r.read_string()?;
+                    let workbook = r.read_opt_bytes()?;
+                    let data = decode_chart_data(r)?;
+                    Some(crate::chart::ChartSource { xml, workbook, data })
+                }
+                _ => return Err(JournalError::CorruptRecord),
+            };
+            Ok(SlideElement::Chart(crate::chart::ChartElement { bounds, data, magic_key, source }))
         }
         _ => Err(JournalError::CorruptRecord),
     }

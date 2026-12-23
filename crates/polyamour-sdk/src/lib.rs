@@ -8,10 +8,22 @@
 #![no_std]
 extern crate alloc;
 
+pub mod asset_arena;
 pub mod math;
 pub mod transport;
 pub mod wire;
 
+pub use asset_arena::{
+    blake3_hash, ArenaError, ArenaStats, AssetArena, AssetArenaConfig, AssetKind, ComputeCapToken,
+    ContentDigest, GpuAssetDescriptor, GpuDirectHandoff, GpuNodeId, GpuNodeProfile, LanTileOffload,
+    MeshAssetBundle, OffloadError, OffloadStats, PeerHealth, PkuAssetSlab, PkuPerm,
+    RenderTilePacket, RoutingEstimate, SlabConfig, SlabKind, TextureFormat, TileAssignment,
+    TileCompletion, TileRect, TimeoutFallback, AMPERE_DMA_COPY_B_CLASS, CACHE_LINE_BYTES,
+    CAP_RIGHT_GPU_COMPUTE, CAP_RIGHT_LAN_OFFLOAD, CAP_RIGHT_VRAM_RO_MAP, DESC_FLAG_GDS_READY,
+    DESC_FLAG_REVOKED, DESC_FLAG_RO_SEALED, DESC_FLAG_VRAM_RESIDENT, GDS_FLAG_BYPASS_L2,
+    GDS_FLAG_CE2_ASYNC, GDS_FLAG_FENCE_AFTER, GDS_PAGE_BYTES, HASH_URI_PREFIX,
+    TILE_PACKET_MAGIC, TILE_PACKET_VERSION, TILE_PACKET_WIRE_BYTES,
+};
 pub use math::{Color, Euler, Quat, Vec2, Vec3};
 pub use transport::{BufferTransport, SdkError, Transport};
 pub use wire::{MeshData, VERSION};
@@ -473,6 +485,58 @@ impl<T: Transport> Client<T> {
         self.transport.write_line(&format!("mesh_set {obj_or_mesh} {opts}"))
     }
 
+    /// Bind a content-addressed `hash://blake3:` RO-sealed PKU [`GpuAssetDescriptor`]
+    /// to a scene object or datablock without transferring CPU copies or POSIX paths.
+    pub fn bind_gpu_asset(&mut self, target: &str, desc: &GpuAssetDescriptor) -> Result<(), SdkError> {
+        self.ensure_open()?;
+        if !desc.is_ro_sealed() || desc.is_revoked() {
+            return Err(SdkError::Wire(
+                "GpuAssetDescriptor must be RO-sealed (WD=1, AD=0) and not revoked".into(),
+            ));
+        }
+        self.transport.write_line(&format!(
+            "asset_bind {} uri={} gpu_va=0x{:x} offset={} bytes={} pku_key={} loan={}",
+            quote(target),
+            desc.uri(),
+            desc.gpu_va,
+            desc.slab_offset,
+            desc.byte_len,
+            desc.pku_key,
+            desc.dma_loan_object,
+        ))
+    }
+
+    /// Emit a capability-gated (`CAP_RIGHT_GPU_COMPUTE`) tile offload command referencing
+    /// a [`RenderTilePacket`] and target [`GpuNodeId`].
+    pub fn dispatch_render_tile(
+        &mut self,
+        assignment: &TileAssignment,
+        now_ms: u64,
+    ) -> Result<(), SdkError> {
+        self.ensure_open()?;
+        assignment
+            .packet
+            .cap_token
+            .validate_gpu_compute(now_ms)
+            .map_err(|e| SdkError::Protocol(format!("{e}")))?;
+        let p = &assignment.packet;
+        self.transport.write_line(&format!(
+            "tile_dispatch tile={} frame={} node={} rect={},{},{},{} spp={} bounces={} scene={} cap={} rights=0x{:x}",
+            p.tile_id,
+            p.frame_id,
+            assignment.assigned_node.0,
+            p.rect.x,
+            p.rect.y,
+            p.rect.width,
+            p.rect.height,
+            p.samples_per_pixel,
+            p.max_bounces,
+            p.scene_digest.to_uri(),
+            p.cap_token.cap_id,
+            p.cap_token.rights,
+        ))
+    }
+
     pub fn shade_smooth(&mut self, obj: &ObjectRef, smooth: bool) -> Result<(), SdkError> {
         self.ensure_open()?;
         let op = if smooth { "shade_smooth" } else { "shade_flat" };
@@ -738,5 +802,46 @@ mod tests {
         assert!((euler.x - back.x).abs() < 1e-5);
         assert!((euler.y - back.y).abs() < 1e-5);
         assert!((euler.z - back.z).abs() < 1e-5);
+    }
+
+    #[test]
+    fn client_binds_ro_sealed_gpu_asset_and_dispatches_capability_tile() {
+        let mut arena = AssetArena::with_defaults();
+        let tex_digest = arena
+            .insert_texture(2, 2, TextureFormat::Rgba8Srgb, &[0xCCu8; 16])
+            .unwrap();
+        let unsealed_desc = *arena.lookup_digest(&tex_digest).unwrap();
+
+        let mut client = Client::open(BufferTransport::new()).unwrap();
+        // Unsealed descriptor must be rejected before RO-sealing.
+        assert!(client.bind_gpu_asset("HeroMat", &unsealed_desc).is_err());
+
+        let _pkru = arena.seal_all_ro(0xFFFF_FFFC).unwrap();
+        let sealed_desc = *arena.lookup_digest(&tex_digest).unwrap();
+        client.bind_gpu_asset("HeroMat", &sealed_desc).unwrap();
+
+        let mut offload = LanTileOffload::new(GpuNodeProfile::x17_rtx3070_local()).unwrap();
+        let cap = ComputeCapToken::new_gpu_compute(7, 2, CAP_RIGHT_LAN_OFFLOAD, 5_000);
+        let pkt = RenderTilePacket::new(
+            1,
+            1,
+            TileRect { x: 0, y: 0, width: 64, height: 64 },
+            16,
+            4,
+            tex_digest,
+            cap,
+            100,
+        )
+        .unwrap();
+        offload.enqueue_tile(pkt, 100).unwrap();
+        let assigned = offload.schedule_next(100).unwrap();
+        client.dispatch_render_tile(&assigned, 100).unwrap();
+
+        let t = client.finish().unwrap();
+        let program = t.program();
+        assert!(program.contains("asset_bind HeroMat uri=hash://blake3:"));
+        assert!(program.contains("pku_key=6"));
+        assert!(program.contains("tile_dispatch tile=1 frame=1 node=0"));
+        assert!(program.contains("scene=hash://blake3:"));
     }
 }

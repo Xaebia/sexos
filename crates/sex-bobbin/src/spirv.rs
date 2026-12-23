@@ -50,6 +50,8 @@ pub mod op {
     pub const MEMBER_DECORATE: u16 = 72;
     pub const COMPOSITE_EXTRACT: u16 = 81;
     pub const BITCAST: u16 = 124;
+    pub const CONVERT_PTR_TO_U: u16 = 117;
+    pub const CONVERT_U_TO_PTR: u16 = 120;
     pub const I_ADD: u16 = 128;
     pub const F_ADD: u16 = 129;
     pub const I_SUB: u16 = 130;
@@ -179,6 +181,8 @@ pub mod storage {
     pub const FUNCTION: u32 = 7;
     pub const PUSH_CONSTANT: u32 = 9;
     pub const STORAGE_BUFFER: u32 = 12;
+    /// Buffer device addresses (SPV_KHR_physical_storage_buffer).
+    pub const PHYSICAL_STORAGE_BUFFER: u32 = 5349;
 }
 
 pub mod deco {

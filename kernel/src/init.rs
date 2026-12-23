@@ -17,7 +17,7 @@ fn browser_source_grants(holder:&crate::capability::ProtectionDomain,plan:sex_pd
     assert_eq!(row.lifecycle_slot,plan.lifecycle_slot(),"BOOT_SOURCE_LIFECYCLE_SLOT");
     let consumer=crate::ipc::DOMAIN_REGISTRY.get(plan.target()).expect("BOOT_SOURCE_CONSUMER");
     let(ht,ct)=(browser_source_task(holder),browser_source_task(consumer));
-    assert_eq!(crate::app_resources::status(holder,plan.lifecycle_slot() as u64,1,0),
+    assert_eq!(crate::app_resources::status(holder,plan.lifecycle_slot() as u64,1),
         [0,plan.target() as u64,ct as u64,plan.surface(),3],"BOOT_SOURCE_HELD_CATALOG");
     (sex_pdx::entropy_source::Grant{holder:sex_pdx::entropy_source::Identity{pd:holder.id,task:ht},consumer:sex_pdx::entropy_source::Identity{pd:plan.target(),task:ct},source:sex_pdx::entropy_source::RDSEED},
      sex_pdx::clock_source::Grant{holder:sex_pdx::clock_source::Identity{pd:holder.id,task:ht},consumer:sex_pdx::clock_source::Identity{pd:plan.target(),task:ct},source:sex_pdx::clock_source::CMOS_UTC},
@@ -238,7 +238,6 @@ pub fn init() {
 
     // Discrete GPUs no driver owns yet are powered off before leases are made.
     crate::hal::dgpu::init(sexgpu_id != 0);
-    crate::boot_cost::lap(crate::boot_cost::Bucket::Dgpu);
 
     // Hardware discovery and driver lease routing.
     // Includes XHCI discovery + lease to sexusb (slot SLOT_USB_HOST) when present.
@@ -246,7 +245,6 @@ pub fn init() {
         crate::devmgr::init(sexdrive_id, sexdisp_id, sexusb_id, sexnet_id, sexbell_id, sexinput_id, sexgpu_id);
     }
 
-    crate::boot_cost::lap(crate::boot_cost::Bucket::Devmgr);
     grant_routes(&sex_pdx::boot_routes::LATE, &service_ids);
     serial_println!("[kernel.sexnet.passive] spawned={} id={} slot_net_grant=0 browser_network=0",
         if sexnet_id != 0 { 1u64 } else { 0u64 }, sexnet_id as u64);
@@ -254,7 +252,6 @@ pub fn init() {
     // sexnet asks the network for the time (SNTP) and alone may set civil time.
     crate::clock_source::KEEPER.store(sexnet_id,core::sync::atomic::Ordering::Release);
     crate::boot_network::init(sexnet_id);
-    crate::boot_cost::lap(crate::boot_cost::Bucket::Network);
 
     // Hand framebuffer to sexdisplay: Limine fb.address is ALREADY VIRTUAL.
     if sexdisp_id != 0 {

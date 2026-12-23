@@ -28,6 +28,53 @@ sexos_nvk_wsi_set_ops(const struct sexos_nvk_wsi_ops *ops)
    }
 }
 
+static struct {
+   uint32_t surface_id;
+   struct sexos_nvk_wsi_target target;
+} g_targets[SEXOS_NVK_WSI_MAX_TARGETS];
+
+bool
+sexos_nvk_wsi_bind_surface(uint32_t surface_id, const struct sexos_nvk_wsi_target *target)
+{
+   if (surface_id == 0u)
+      return false;
+   if (target && (!target->present || target->width == 0u || target->height == 0u ||
+                  target->width > SEXOS_SWAPCHAIN_MAX_WIDTH ||
+                  target->height > SEXOS_SWAPCHAIN_MAX_HEIGHT))
+      return false;
+   unsigned free_slot = SEXOS_NVK_WSI_MAX_TARGETS;
+   for (unsigned i = 0; i < SEXOS_NVK_WSI_MAX_TARGETS; i++) {
+      if (g_targets[i].surface_id == surface_id) {
+         if (target)
+            g_targets[i].target = *target;
+         else
+            memset(&g_targets[i], 0, sizeof(g_targets[i]));
+         return true;
+      }
+      if (g_targets[i].surface_id == 0u && free_slot == SEXOS_NVK_WSI_MAX_TARGETS)
+         free_slot = i;
+   }
+   if (!target)
+      return true;
+   if (free_slot == SEXOS_NVK_WSI_MAX_TARGETS)
+      return false;
+   g_targets[free_slot].surface_id = surface_id;
+   g_targets[free_slot].target = *target;
+   return true;
+}
+
+static const struct sexos_nvk_wsi_target *
+wsi_target_for(uint32_t surface_id)
+{
+   if (surface_id == 0u)
+      return NULL;
+   for (unsigned i = 0; i < SEXOS_NVK_WSI_MAX_TARGETS; i++) {
+      if (g_targets[i].surface_id == surface_id)
+         return &g_targets[i].target;
+   }
+   return NULL;
+}
+
 static bool
 wsi_transport_send(void *user, uint64_t opcode, const uint64_t words[3])
 {
@@ -64,7 +111,14 @@ sexos_nvk_wsi_open_surface(uint32_t surface_id,
 
    uint32_t w = 1280u;
    uint32_t h = 720u;
-   if (g_ops.open_window) {
+   const struct sexos_nvk_wsi_target *target = wsi_target_for(surface_id);
+   if (target) {
+      /* The program's own window: no second one. */
+      out_surface->has_target = true;
+      out_surface->target = *target;
+      w = target->width;
+      h = target->height;
+   } else if (g_ops.open_window) {
       uint32_t ow = 0u, oh = 0u;
       if (g_ops.open_window("SexOS Vulkan", &ow, &oh)) {
          out_surface->owns_window = true;
@@ -254,7 +308,11 @@ sexos_nvk_wsi_present(struct sexos_nvk_wsi_swapchain *wsi_sc,
    uint32_t w = wsi_sc->sc.width;
    uint32_t h = wsi_sc->sc.height;
 
-   if (src && g_ops.present_bgra && w > 0u && h > 0u) {
+   const struct sexos_nvk_surface *surface = wsi_sc->surface;
+   if (src && surface && surface->has_target && w > 0u && h > 0u) {
+      if (!surface->target.present(surface->target.user, src, w, h, pitch ? pitch : w * 4u))
+         return SEXOS_SWAPCHAIN_ERR_TRANSPORT;
+   } else if (src && g_ops.present_bgra && w > 0u && h > 0u) {
       uint32_t tight_pitch = w * 4u;
       if (pitch == 0u || pitch == tight_pitch) {
          if (!g_ops.present_bgra(src, w, h))

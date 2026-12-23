@@ -89,8 +89,6 @@ fn a_full_boot_logs_what_it_always_did() {
         "[bootgraph.cap.grant from=kernel to=11 slot=SLOT_BLOCK target=2 ok=1 optional=1]",
         "[kernel.cap.storage.gpu] sexgpu-nv->sexfiles slot=1 purpose=firmware",
         "[bootgraph.cap.grant from=kernel to=16 slot=SLOT_STORAGE target=11 ok=1 optional=1]",
-        "[kernel.cap.gpu.frames] sexdisplay->sexgpu-nv slot=91 purpose=compositor",
-        "[bootgraph.cap.grant from=kernel to=1 slot=GPU_ROUTE_SLOT target=16 ok=1 optional=1]",
         "[slot.net.grant.browser.begin] target=kaleidoscope slot=18 pd=15",
         "[slot.net.grant.browser.ok] slot=18 kaleido_pd=15",
     ]);

@@ -21,6 +21,19 @@ struct sexos_nvk_wsi_ops {
    void *user;
 };
 
+/* A window the program already owns (an SDL window, a Windows program's
+ * window in Crossdress). Bound to a surface id before the surface is created,
+ * it receives every presented frame; the surface then opens no window of its
+ * own. Rows are `stride_bytes` apart, pixels are B8G8R8A8. */
+struct sexos_nvk_wsi_target {
+   uint32_t width;
+   uint32_t height;
+   bool (*present)(void *user, const uint32_t *bgra, uint32_t w, uint32_t h, uint32_t stride_bytes);
+   void *user;
+};
+
+#define SEXOS_NVK_WSI_MAX_TARGETS 16u
+
 struct sexos_nvk_surface {
    uint32_t surface_id;
    uint64_t display_channel;
@@ -28,6 +41,8 @@ struct sexos_nvk_surface {
    uint32_t width;
    uint32_t height;
    bool owns_window;
+   bool has_target;
+   struct sexos_nvk_wsi_target target;
 };
 
 struct sexos_nvk_wsi_swapchain {
@@ -39,6 +54,11 @@ struct sexos_nvk_wsi_swapchain {
 };
 
 void sexos_nvk_wsi_set_ops(const struct sexos_nvk_wsi_ops *ops);
+
+/* Bind (or with NULL, unbind) the program's own window to a nonzero surface
+ * id; pass that id as VkSexosSurfaceCreateInfo.surfaceId. False when the id is
+ * zero, the target has no size or present call, or the table is full. */
+bool sexos_nvk_wsi_bind_surface(uint32_t surface_id, const struct sexos_nvk_wsi_target *target);
 
 enum sexos_swapchain_status
 sexos_nvk_wsi_open_surface(uint32_t surface_id,
