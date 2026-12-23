@@ -62,6 +62,7 @@ members = [
     "apps/drag",
     "crates/drag-vmm",
     "crates/sex-crossdress",
+    "crates/sex-crossdress-vk",
     "apps/crossdress",
     "apps/fuzz",
     "apps/play",
