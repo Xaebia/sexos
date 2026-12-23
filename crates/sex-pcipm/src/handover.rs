@@ -200,10 +200,6 @@ impl<const N: usize> Table<N> {
         let mut rows = self.rows.iter().flatten().filter(|r| r.owner == owner).peekable();
         rows.peek().is_some() && rows.all(|r| r.lease.state() == State::Parked && !r.lease.dirty())
     }
-    /// Bit i set = row i is held: a driver may still be running its device.
-    pub fn held_rows(&self) -> u32 {
-        self.rows.iter().enumerate().fold(0, |m, (i, r)| if r.as_ref().is_some_and(|r| r.lease.state() == State::Held) { m | 1 << i } else { m })
-    }
     /// Some lease is held: a driver owns its device (the restart path records this).
     pub fn any_held(&self) -> bool { self.rows.iter().flatten().any(|r| r.lease.state() == State::Held) }
     /// (a lease is enrolled in the group, one of them is held).
@@ -366,17 +362,6 @@ mod tests {
         let mut t: Table<1> = Table::new();
         assert_eq!(t.enroll(1, 1, 0, true, true), Some(0));
         assert_eq!(t.enroll(1, 2, 0, true, true), None);
-    }
-
-    #[test]
-    fn held_rows_names_each_held_row() {
-        let mut t: Table<4> = Table::new();
-        assert_eq!(t.held_rows(), 0);
-        t.enroll(53, 1, 1, false, true).unwrap();
-        t.enroll(54, 2, 1, true, true).unwrap();
-        assert_eq!(t.held_rows(), 0b10);
-        t.release(54, 2).unwrap();
-        assert_eq!(t.held_rows(), 0);
     }
 
     #[test]
