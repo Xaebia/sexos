@@ -61,7 +61,7 @@ pub unsafe fn poll() {
     if front != FRONT {
         use sex_pdx::nvidia_gpu as gpu;
         // Without an NVIDIA GPU there is no route, and nothing to tell.
-        let (status, _) = crate::pdx_call(gpu::SWEEP_SLOT, gpu::FRONT_OP, front as u64, 0, 0);
+        let (status, _) = crate::pdx_call(gpu::SHELL_FRONT_SLOT, gpu::FRONT_OP, front as u64, 0, 0);
         if status != sex_pdx::ERR_SERVICE_NOT_READY { FRONT = front; }
     }
 }
