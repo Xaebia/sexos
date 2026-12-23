@@ -917,6 +917,8 @@ struct Lane<'a> {
     reservation: HostChannelReservation,
     owner: *mut Owner,
     memory: LaneMemory,
+    /// Interleave level its channel was last given; RM opens every channel at medium.
+    level: u32,
     state: LaneState,
 }
 
@@ -956,6 +958,7 @@ impl<'a> Lane<'a> {
             reservation: opened.reservation,
             owner: opened.owner,
             memory,
+            level: rm::INTERLEAVE_MEDIUM,
             state: LaneState::Live,
         }
     }
@@ -1112,6 +1115,7 @@ impl LiveNvkV3<'static> {
             lane.service.resume_parked(session, bar0, &mut self.clock);
             lane.service.finish_waits(session, bar0, &mut self.clock);
         }
+        self.favour_front(session, bar0);
         if let Some(washer) = &mut self.washer {
             washer.service.wash_pass(bar0, &mut self.clock);
         }
@@ -1135,6 +1139,32 @@ impl LiveNvkV3<'static> {
             lane.service.set_slept_out(dozed == Some(true));
         }
         dozed.is_some()
+    }
+
+    /// Gives the front program's channel the high interleave level, so the GPU's own
+    /// scheduler puts one of its turns between those of every other channel. The memory
+    /// washer goes last.
+    fn favour_front(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0) {
+        if self.fault_due.is_some() || session.first_fault().is_some() {
+            return;
+        }
+        let front = super::FRONT_PROGRAM.load(super::Ordering::Relaxed);
+        let programs = self.lanes.iter_mut().map(|lane| {
+            let level = if front != 0 && lane.service.serves(front) { rm::INTERLEAVE_HIGH } else { rm::INTERLEAVE_MEDIUM };
+            (lane, level)
+        });
+        let washer = self.washer.iter_mut().map(|lane| (lane, rm::INTERLEAVE_LOW));
+        for (lane, level) in programs.chain(washer) {
+            if lane.state != LaneState::Live || level == lane.level {
+                continue;
+            }
+            // Asked once per change: a refusal costs speed, not correctness.
+            lane.level = level;
+            let started = sex_pdx::get_ticks();
+            let set = session.set_interleave_level(bar0, &mut self.clock, lane.client, lane.channel, level);
+            log!("{} phase=front slot={} level={} result={:?} ms={}", LABEL, lane.slot.index(), level, set,
+                sex_pdx::get_ticks().wrapping_sub(started));
+        }
     }
 
     fn settle_fault(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0) {
