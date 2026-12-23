@@ -1403,6 +1403,17 @@ impl<'a> Service<'a> {
         Some(true)
     }
 
+    /// Interrupt bits the serve loop took: a completion MSI among them is serviced
+    /// (acked and re-armed). Dropping it instead left the GPU unable to raise the
+    /// next one, so held waits slept until their timeout (x17 v619: late_wakes
+    /// on nearly every wait).
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn take_irq(&mut self, bar0: &mut Bar0, taken: u64) {
+        if self.irq.is_some_and(|irq| taken & irq.bits != 0) {
+            self.service_irq(bar0);
+        }
+    }
+
     fn service_irq(&mut self, bar0: &mut Bar0) {
         let Some(irq) = self.irq else { return };
         match irq.route.service(bar0) {

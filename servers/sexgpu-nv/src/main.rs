@@ -1517,7 +1517,12 @@ fn serve_until_release(
             log!("[nvidia.release] fault=bar0_lost recovery={:?}", outcome);
             park()
         }
-        let _ = sex_pdx::device::irq_take();
+        let taken = sex_pdx::device::irq_take();
+        #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+        if let Some(rt) = nvk_rt.as_deref_mut() {
+            rt.service.take_irq(bar0, taken);
+        }
+        let _ = taken;
         if let Err(error) = session.poll_events(bar0, &mut Tsc, 64) {
             let kind = reset::classify_error(&error);
             let outcome = reset::handle_device_fault(kind, bar0);
