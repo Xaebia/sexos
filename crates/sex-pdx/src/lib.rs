@@ -1271,6 +1271,7 @@ pub mod dma_lend;
 pub mod virtio;
 pub mod device;
 pub mod lease_kind;
+pub mod late_input;
 pub mod usb_disk;
 pub mod usb_net;
 pub mod bt_hci;

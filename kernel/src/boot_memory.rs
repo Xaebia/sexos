@@ -619,6 +619,21 @@ pub fn init_pixel_regions(display: u32) {
     crate::serial_println!("[boot.pixel.regions] display={} bytes={} whole_pages=1 rows={} lazy=1 runtime_mint=0", display, length, rows);
 }
 
+/// One late-input page per program row: Shell writes them all, each row reads its own.
+pub fn init_late_input(shell: u32) {
+    use sex_pdx::late_input::{CLIENT_SLOT, PAGE, REGION_ID, ROWS, SHELL_SLOT};
+    let writer = DOMAIN_REGISTRY.get(shell).expect("BOOT_LATE_SHELL_MISSING");
+    let length = PAGE * ROWS as u64;
+    let physical = backing(length);
+    let va = alias(writer, physical, length, true, false);
+    grant(writer, SHELL_SLOT, RegionGrant::view(REGION_ID, va, length, QUERY_VIEW | READ | WRITE));
+    for (k, target) in sex_pdx::program_pool::TARGETS.into_iter().enumerate() {
+        let Some(row) = DOMAIN_REGISTRY.get(target) else { continue };
+        let va = alias(row, physical + k as u64 * PAGE, PAGE, false, false);
+        grant(row, CLIENT_SLOT, RegionGrant::view(REGION_ID, va, PAGE, QUERY_VIEW | READ).peer(shell));
+    }
+}
+
 /// One sound ring per program row: the program writes sound, Bell mixes and plays it
 /// and writes back how far it got.
 /// USB sound cards: Bell's mix goes to SexUSB through this region (sex_pdx::usb_audio).
