@@ -1,6 +1,6 @@
 # Needs the NVIDIA entry (`boot once nvidia`) and the GPU service up.
 name = "pr-rtx-queue-per-app"
-about = "Every GPU program has its own queue and address space. gpufault crashes the GPU on purpose, twice; its lane is rebuilt and Bobbin's suite still passes. By hand after this: Doom started beside Fernbank (page fault 3 of 3 times on v621), and gpufault while Fernbank runs, which must keep drawing."
+about = "Every GPU program has its own queue and address space. gpufault crashes the GPU on purpose, twice; its lane is rebuilt and Bobbin's suite still passes. By hand after this: Doom started beside Fernbank (page fault 3 of 3 times on v621), and gpufault while Fernbank runs, then while Doom runs, which must keep drawing (v625: froze 2 of 2; send all `hw phase=schedule`, `hw phase=lane_` lines)."
 proof = "P3"
 
 [[step]]
@@ -11,7 +11,7 @@ expect = ['driver_held|rm\.ready']
 [[step]]
 send = "hw nvidia.nvk.v3"
 wait = 6
-expect = ['phase=lanes count=7']
+expect = ['phase=lanes count=[67]']
 
 [[step]]
 send = "run gpufault"

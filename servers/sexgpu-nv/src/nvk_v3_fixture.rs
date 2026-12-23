@@ -198,6 +198,10 @@ pub(super) struct Service<'a> {
     /// GPFIFO fetch index last seen with work pending, and since when (ticks).
     stall_get: u32,
     stall_since: u64,
+    /// Work owed at the last pass, and since when the GPU has not moved on with it.
+    stuck_at: (u32, u64),
+    stuck_since: u64,
+    wait_agains: u32,
     probe_at: u64,
     /// Per-second totals for the phase=time line: ms in drain for bind and
     /// queue contexts, ms of that spent waiting for ring room, kicks.
@@ -605,6 +609,9 @@ impl<'a> Service<'a> {
             wait_done_count: 0,
             stall_get: u32::MAX,
             stall_since: 0,
+            stuck_at: (u32::MAX, 0),
+            stuck_since: 0,
+            wait_agains: 0,
             probe_at: 0,
             time_bind_ms: 0,
             time_queue_ms: 0,
@@ -860,6 +867,32 @@ impl<'a> Service<'a> {
     #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
     pub(super) fn loans(&self) -> usize {
         self.pins.pin_count()
+    }
+
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn fifo(&self, bar0: &mut Bar0) -> Option<(u32, u32, u64)> {
+        self.channel.fifo_state(bar0).ok()
+    }
+
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn ring_again(&mut self, bar0: &mut Bar0) -> Result<(), sex_gpu_nv::Error> {
+        // SAFETY: names only entries that are already published.
+        unsafe { self.channel.ring_again(bar0) }
+    }
+
+    /// How long this lane has owed work without the GPU fetching an entry or finishing a
+    /// point; 0 when it owes nothing.
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn stuck_ms(&mut self, bar0: &mut Bar0) -> u64 {
+        let owes = self.refresh_status();
+        let done = (0..MAX_CONTEXTS).fold(0u64, |sum, k| sum.wrapping_add(self.completed(k)));
+        let at = (self.fifo(bar0).map_or(u32::MAX, |(get, ..)| get), done);
+        let now = sex_pdx::get_ticks();
+        if !owes || at != self.stuck_at {
+            self.stuck_at = at;
+            self.stuck_since = now;
+        }
+        now.wrapping_sub(self.stuck_since)
     }
 
     #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
@@ -1537,8 +1570,13 @@ impl<'a> Service<'a> {
                 (self.time_wait_ms, self.time_waits, self.time_late_wakes) = (0, 0, 0);
             }
             self.probe_at = now;
+            // A program lane is judged by `watch_stalls`, which tells its programs through
+            // the status page. Refusing the batch here told nobody: Mesa does not read a
+            // KICK's answer, so the program waited for a point that was never queued.
             if let Some(lost) = self.probe(bar0, now, caller_pd, slot) {
-                return lost;
+                if !self.live {
+                    return lost;
+                }
             }
         }
         if let Ok((get, put, entry)) = self.channel.fifo_state(bar0) {
@@ -1552,7 +1590,9 @@ impl<'a> Service<'a> {
                     (entry >> 42) & 0x1f_ffff, now.wrapping_sub(self.stall_since), caller_pd, slot
                 );
                 self.stall_since = now;
-                return v3::LOST;
+                if !self.live {
+                    return v3::LOST;
+                }
             }
         }
         let (drained, any_published) = self.drain_slot(session, bar0, clock, caller_pd, slot);
@@ -1762,15 +1802,20 @@ impl<'a> Service<'a> {
             }
             let elapsed = sex_pdx::get_ticks().wrapping_sub(started);
             if point > sealed || elapsed >= WAIT_BOUND_MS {
-                log!(
-                    "{} phase=wait_again context={} point={} completed={} sealed={} pending={:?}",
-                    LABEL,
-                    k,
-                    point,
-                    completed,
-                    sealed,
-                    self.channel.pending(bar0)
-                );
+                // Said ever more rarely: 17,000 of these once filled the whole log (x17 v625).
+                self.wait_agains = self.wait_agains.wrapping_add(1);
+                if self.wait_agains.is_power_of_two() {
+                    log!(
+                        "{} phase=wait_again context={} point={} completed={} sealed={} pending={:?} n={}",
+                        LABEL,
+                        k,
+                        point,
+                        completed,
+                        sealed,
+                        self.channel.pending(bar0),
+                        self.wait_agains
+                    );
+                }
                 return v3::WAIT_AGAIN;
             }
             let rem = WAIT_BOUND_MS.saturating_sub(elapsed).min(WAIT_SLEEP_MS);
