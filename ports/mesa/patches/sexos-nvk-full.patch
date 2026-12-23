@@ -138,10 +138,10 @@ index 0000000..4328bbf
 +    }
 +}
 diff --git a/src/nouveau/compiler/nak/api.rs b/src/nouveau/compiler/nak/api.rs
-index 86dc11d..db91a73 100644
+index 3c43dd7..fd4032d 100644
 --- a/src/nouveau/compiler/nak/api.rs
 +++ b/src/nouveau/compiler/nak/api.rs
-@@ -427,6 +427,10 @@ fn nak_compile_shader_internal(
+@@ -433,6 +433,10 @@ fn nak_compile_shader_internal(
  
      s.remove_annotations();
  
@@ -2310,6 +2310,76 @@ index 1e11684..ec12680 100644
  
     /* We set these through the MME */
     uint32_t base_workgroup[3] = { 0, 0, 0 };
+diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
+index 45f0f01..5a994e3 100644
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c
+@@ -3815,6 +3815,33 @@ nvk_mme_emit_view_index(struct mme_builder *b, struct mme_value view_index)
+    mme_emit(b, view_index);
+ }
+ 
++/* Turing and later draw all instances with one command, instead of one
++ * BEGIN/END pair from the macro for each (as upstream Mesa does now).
++ * SCRATCH_DRAW_BEGIN keeps the topology where SET_DRAW_CONTROL_A has it.
++ */
++static void
++nvk_mme_build_set_draw_control(struct mme_builder *b,
++                               struct mme_value begin,
++                               struct mme_value instance_count)
++{
++   STATIC_ASSERT(DRF_LO(NVC597_SET_DRAW_CONTROL_A_TOPOLOGY) ==
++                 DRF_LO(NV9097_BEGIN_OP));
++   uint32_t flags;
++   V_NVC597_SET_DRAW_CONTROL_A(flags, {
++      .topology = TOPOLOGY_POINTS,
++      .primitive_id = PRIMITIVE_ID_FIRST,
++      .instance_id = INSTANCE_ID_FIRST,
++      .split_mode = SPLIT_MODE_NORMAL_BEGIN_NORMAL_END,
++      .instance_iterate_enable = true,
++   });
++
++   struct mme_value control = mme_merge(b, mme_imm(flags), begin, 0, 4, 0);
++   mme_mthd(b, NVC597_SET_DRAW_CONTROL_A);
++   mme_emit(b, control);
++   mme_emit(b, instance_count);
++   mme_free_reg(b, control);
++}
++
+ static void
+ nvk_mme_build_draw_loop(struct mme_builder *b,
+                         struct mme_value instance_count,
+@@ -3823,6 +3850,15 @@ nvk_mme_build_draw_loop(struct mme_builder *b,
+ {
+    struct mme_value begin = nvk_mme_load_scratch(b, DRAW_BEGIN);
+ 
++   if (b->devinfo->cls_eng3d >= TURING_A) {
++      nvk_mme_build_set_draw_control(b, begin, instance_count);
++      mme_mthd(b, NVC597_DRAW_VERTEX_ARRAY_BEGIN_END_A);
++      mme_emit(b, first_vertex);
++      mme_emit(b, vertex_count);
++      mme_free_reg(b, begin);
++      return;
++   }
++
+    mme_loop(b, instance_count) {
+       mme_mthd(b, NV9097_BEGIN);
+       mme_emit(b, begin);
+@@ -3959,6 +3995,15 @@ nvk_mme_build_draw_indexed_loop(struct mme_builder *b,
+ {
+    struct mme_value begin = nvk_mme_load_scratch(b, DRAW_BEGIN);
+ 
++   if (b->devinfo->cls_eng3d >= TURING_A) {
++      nvk_mme_build_set_draw_control(b, begin, instance_count);
++      mme_mthd(b, NVC597_DRAW_INDEX_BUFFER_BEGIN_END_A);
++      mme_emit(b, first_index);
++      mme_emit(b, index_count);
++      mme_free_reg(b, begin);
++      return;
++   }
++
+    mme_loop(b, instance_count) {
+       mme_mthd(b, NV9097_BEGIN);
+       mme_emit(b, begin);
 diff --git a/src/nouveau/vulkan/nvk_descriptor_set.c b/src/nouveau/vulkan/nvk_descriptor_set.c
 index b07c229..97852ea 100644
 --- a/src/nouveau/vulkan/nvk_descriptor_set.c
