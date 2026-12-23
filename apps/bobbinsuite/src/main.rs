@@ -47,6 +47,8 @@ const FENCE_BASE: u32 = 0xb0b5_0000;
 const LOCAL_AREA_VA: u64 = 0x1_2000_0000;
 const LOCAL_AREA_PAGES: u64 = 4096;
 const LOCAL_AREA_BYTES: u64 = LOCAL_AREA_PAGES * 4096;
+/// The part of it that the GPU also gets at this program's own address.
+const SHARED_BYTES: u64 = 64 * 1024;
 /// TPCs the area is sized for: the RTX 3070 Laptop has 20 (device facts); 24 leaves margin
 /// for floorswept parts that number TPCs past the enabled count.
 const LOCAL_TPCS: u64 = 24;
@@ -518,6 +520,7 @@ pub extern "C" fn _start() -> ! {
     if let Err(e) = run(1, &[bind, seal(1)], 1) { stop("bind", e); }
     // The local-memory area: a second loan, pinned and bound at LOCAL_AREA_VA. If any
     // step is refused the suite still runs, and local-memory kernels are skipped.
+    let mut area_object = 0;
     let local_area = (|| -> Result<u64, &'static str> {
         // One grow call grants at most MAX_PAGES_PER_CALL (256) pages; the window's
         // pages follow each other, so the last call's end closes the whole area.
@@ -532,6 +535,7 @@ pub extern "C" fn _start() -> ! {
         let at = m.end() - LOCAL_AREA_BYTES;
         sex_pdx::dma_lend::offer_to(GPU_PD, at, LOCAL_AREA_BYTES, access).map_err(|_| "offer")?;
         let obj = call(v3::Call::MemPin { epoch, address: at, pages: LOCAL_AREA_PAGES })?;
+        area_object = obj;
         let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [LOCAL_AREA_VA, obj, 0, LOCAL_AREA_BYTES, PTE_KIND, 0, 0] };
         run(1, &[bind, seal(2)], 2).map(|_| at)
     })();
@@ -782,12 +786,14 @@ pub extern "C" fn _start() -> ! {
         let t0 = sex_pdx::get_ticks();
         let r = local_area.and_then(|base| {
             let mut q = V3Queue { base, va: LOCAL_AREA_VA, run: &run_while, point };
-            sex_satin::device::Device::new(&mut q, LOCAL_AREA_VA, LOCAL_AREA_BYTES, setup)
+            let r = sex_satin::device::Device::new(&mut q, LOCAL_AREA_VA, LOCAL_AREA_BYTES, setup)
                 .and_then(|mut dev| sex_satin::request_check::run(&mut dev, true))
                 .map_err(|e| {
                     sex_pdx::serial_record!("[bobbinsuite] case=satin_requests error={:?}", e);
                     "device"
-                })
+                });
+            point = q.point;
+            r
         });
         let (r, why) = match r {
             Ok(r) => (r, "none"),
@@ -799,7 +805,37 @@ pub extern "C" fn _start() -> ! {
         ok
     };
     if requests_ok { passed += 1; }
-    let total = cases.len() + 4 - skipped;
+    // One memory: the end of the area bound a second time, at the very address it has
+    // here, and a tree of Rust references in it walked by the GPU. Last, because a GPU
+    // service without this rule refuses the bind, and may close the context over it.
+    let shared_ok = {
+        let t0 = sex_pdx::get_ticks();
+        let at = local_area.map(|base| base + LOCAL_AREA_BYTES - SHARED_BYTES);
+        let bound = at.and_then(|at| {
+            let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [at, area_object, LOCAL_AREA_BYTES - SHARED_BYTES, SHARED_BYTES, PTE_KIND, 0, 0] };
+            run(1, &[bind, seal(3)], 3).map(|_| at)
+        });
+        match (local_area, bound) {
+            (Ok(base), Ok(at)) => {
+                let mut q = V3Queue { base, va: LOCAL_AREA_VA, run: &run_while, point };
+                // SAFETY: the area's last bytes, which the device below does not get; only
+                // the shader uses them besides this slice, and `run` waits for it.
+                let memory = unsafe { core::slice::from_raw_parts_mut(at as *mut u64, SHARED_BYTES as usize / 8) };
+                let r = sex_satin::device::Device::new(&mut q, LOCAL_AREA_VA, LOCAL_AREA_BYTES - SHARED_BYTES, setup)
+                    .and_then(|mut dev| sex_satin::shared_check::run(&mut dev, memory));
+                sex_pdx::serial_record!("[bobbinsuite] case=satin_same_pointers result={} at={:#x} wrong={:?} ms={}",
+                    if r == Ok(0) { "pass" } else { "fail" }, at, r, sex_pdx::get_ticks().saturating_sub(t0));
+                r == Ok(0)
+            }
+            (_, bound) => {
+                skipped += 1;
+                sex_pdx::serial_record!("[bobbinsuite] case=satin_same_pointers result=skip at={:#x} bind={:?}", at.unwrap_or(0), bound);
+                false
+            }
+        }
+    };
+    if shared_ok { passed += 1; }
+    let total = cases.len() + 5 - skipped;
     sex_pdx::serial_record!("[bobbinsuite] complete passed={}/{} skipped={} ms={}", passed, total, skipped, sex_pdx::get_ticks().saturating_sub(started));
     sex_pdx::task_finish(if passed == total { 0 } else { 3 });
 }

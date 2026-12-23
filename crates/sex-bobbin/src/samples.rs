@@ -1162,6 +1162,8 @@ built! {
     texture_formats,
     /// Requests to the program through a ring (`requests.glsl`).
     requests,
+    /// A tree of the CPU's, walked through the CPU's own pointers.
+    shared_tree,
 }
 
 /// Subgroup operations on 32-lane warps (64 threads = 2 warps; `uint x = a[i]`,

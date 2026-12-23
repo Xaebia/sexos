@@ -28,6 +28,8 @@ pub(crate) struct Gpu {
     sem: [u32; 3],
     pub launches: u32,
     pub instrs: u64,
+    /// Memory of this test itself, bound on the GPU at its own address: start and bytes.
+    pub same: (u64, u64),
     /// Texture header and sampler pools: address and last index.
     header_pool: (u64, u32),
     sampler_pool: (u64, u32),
@@ -39,17 +41,28 @@ pub(crate) struct Gpu {
 
 impl Gpu {
     pub(crate) fn new() -> Gpu {
-        Gpu { mem: vec![0; SIZE], line_len: 0, dst: 0, inline_at: 0, inline_left: 0, sem: [0; 3], launches: 0, instrs: 0, header_pool: (0, 0), sampler_pool: (0, 0), invalidated: 0, textures_fresh: false }
+        Gpu { mem: vec![0; SIZE], line_len: 0, dst: 0, inline_at: 0, inline_left: 0, sem: [0; 3], launches: 0, instrs: 0, same: (0, 0), header_pool: (0, 0), sampler_pool: (0, 0), invalidated: 0, textures_fresh: false }
     }
     fn at(&self, va: u64) -> usize {
         assert!(va >= VA && va < VA + SIZE as u64, "GPU fault at {va:#x}");
         (va - VA) as usize
     }
+    fn is_same(&self, va: u64) -> bool {
+        va >= self.same.0 && va + 4 <= self.same.0 + self.same.1
+    }
     pub(crate) fn r32(&self, va: u64) -> u32 {
+        if self.is_same(va) {
+            // SAFETY: the test keeps this memory alive and out of its own hands meanwhile.
+            return unsafe { (va as *const u32).read_volatile() };
+        }
         let i = self.at(va);
         u32::from_le_bytes(self.mem[i..i + 4].try_into().unwrap())
     }
     pub(crate) fn w32(&mut self, va: u64, v: u32) {
+        if self.is_same(va) {
+            // SAFETY: as in `r32`.
+            return unsafe { (va as *mut u32).write_volatile(v) };
+        }
         let i = self.at(va);
         self.mem[i..i + 4].copy_from_slice(&v.to_le_bytes());
     }
@@ -1706,6 +1719,18 @@ fn shaders_ask_the_program_for_things() {
     assert_eq!((r.wrong, r.during, r.waited), (0, 0, None));
     assert!(r.logged >= 64 && r.dropped > 0 && r.served > 576);
     assert_eq!(dev.used(), before);
+}
+
+/// A tree of Rust references, walked by a shader through the same references.
+#[test]
+fn a_shader_walks_the_cpus_own_tree() {
+    use sex_satin::{device::Device, shared_check};
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut memory = vec![0u64; shared_check::BYTES.div_ceil(8)];
+    let mut gpu = Gpu::new();
+    gpu.same = (memory.as_ptr() as u64, shared_check::BYTES as u64);
+    let mut dev = Device::new(SimQueue(gpu), VA, 4 << 20, setup).unwrap();
+    assert_eq!(shared_check::run(&mut dev, &mut memory), Ok(0));
 }
 
 /// Every texture shape through the compute API: filtering, levels, layers and faces, and

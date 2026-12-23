@@ -26,6 +26,7 @@ pub mod request_check;
 pub mod requests;
 pub mod ring;
 pub mod root;
+pub mod shared_check;
 pub mod submission;
 pub mod texture_check;
 pub mod texels;

@@ -2938,7 +2938,8 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     Some(Ty::Vector { n }) => *n,
                     // A condition is kept as 0 or 1.
                     Some(Ty::Int { width: 8 | 16 | 32, .. }) | Some(Ty::Float { width: 16 | 32 }) | Some(Ty::Bool) => 1,
-                    Some(Ty::Int { width: 64, .. }) => 2,
+                    // 64-bit integers and buffer addresses.
+                    _ if l.is_i64(pointee) => 2,
                     _ => return Err(Error::Shape("local variable of this type (stage V2)")),
                 };
                 if !(1..=4).contains(&n) {
