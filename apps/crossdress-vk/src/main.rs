@@ -36,6 +36,12 @@ use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const DEFAULT_CELL_MIB: usize = 64;
+/// Wine's DLLs, DXVK and its heaps want more.
+const WINE_CELL_MIB: usize = 256;
+/// What apps/crossdress-vk/bundle_win.sh puts in the Wine folder.
+const BUNDLE: [&str; 23] = ["ntdll.dll", "kernel32.dll", "kernelbase.dll", "ucrtbase.dll", "msvcrt.dll", "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll",
+    "apisetschema.dll", "locale.nls", "l_intl.nls", "c_1252.nls", "c_437.nls", "c_20127.nls", "sortdefault.nls", "normnfc.nls", "normnfd.nls",
+    "vulkan-1.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "d3d11.dll", "dxgi.dll"];
 const LOAN_PAGES: u64 = 4096;
 static TRIANGLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_triangle.exe"));
 
@@ -258,10 +264,50 @@ fn stop_line(stop: &Stop) -> (&'static str, u64) {
     }
 }
 
-fn run(exe: &[u8], cell_mib: usize, window: *mut Window) -> Result<bool, String> {
+/// Wine's Windows side for the cell, read from one folder: `ntdll.dll`, the DLLs for
+/// `C:\windows\system32` (Wine's, DXVK's, the bridge's vulkan-1.dll and the cell's own
+/// USER32, GDI32 and ADVAPI32), the NLS tables and `apisetschema.dll`.
+struct WineFiles { ntdll: Vec<u8>, system32: Vec<(String, Vec<u8>)>, nls: Vec<(String, Vec<u8>)>, apiset: Option<Vec<u8>> }
+
+fn read_wine(dir: &str) -> Result<WineFiles, String> {
+    let mut w = WineFiles { ntdll: Vec::new(), system32: Vec::new(), nls: Vec::new(), apiset: None };
+    // The folder's listing, or (where a folder cannot be listed) the names bundle_win.sh puts there.
+    let names: Vec<String> = match std::fs::read_dir(dir) {
+        Ok(entries) => entries.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect(),
+        Err(e) => {
+            log(&format!("[crossdress.vk.wine] cannot list {dir} ({e}): trying the known names"));
+            BUNDLE.iter().map(|n| n.to_string()).filter(|n| std::fs::metadata(format!("{dir}/{n}")).is_ok()).collect()
+        }
+    };
+    for file in names {
+        let name = file.to_ascii_lowercase();
+        if !(name.ends_with(".dll") || name.ends_with(".nls")) { continue; }
+        let bytes = std::fs::read(format!("{dir}/{file}")).map_err(|e| format!("cannot read {name}: {e}"))?;
+        match name.as_str() {
+            "ntdll.dll" => w.ntdll = bytes,
+            "apisetschema.dll" => w.apiset = Some(bytes),
+            n if n.ends_with(".nls") => w.nls.push((name, bytes)),
+            _ => w.system32.push((name, bytes)),
+        }
+    }
+    if w.ntdll.is_empty() { return Err(format!("no ntdll.dll in {dir}")); }
+    log(&format!("[crossdress.vk.wine] dir={dir} dlls={} nls={} apiset={}", w.system32.len() + 1, w.nls.len(), w.apiset.is_some() as u8));
+    Ok(w)
+}
+
+fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, cell_mib: usize, window: *mut Window) -> Result<bool, String> {
     stage(1);
     let ram = Ram::new(cell_mib << 20).ok_or("no memory for the cell")?;
-    let mut proc = WinProcess::load(ram, exe).map_err(|_| "not a 64-bit Windows program this cell can load")?;
+    let mut proc = match wine {
+        None => WinProcess::load(ram, exe).map_err(|_| "not a 64-bit Windows program this cell can load")?,
+        Some(w) => {
+            let system32: Vec<(&str, &[u8])> = w.system32.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
+            let nls: Vec<(&str, &[u8])> = w.nls.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
+            let path = format!("C:\\games\\{exe_name}");
+            let setup = sex_crossdress::wine::WineSetup { ntdll: &w.ntdll, exe, exe_path: &path, system32: &system32, nls: &nls, apiset: w.apiset.as_deref() };
+            sex_crossdress::wine::load(ram, &setup).map_err(|e| format!("Wine's loader setup failed: {e:?}"))?
+        }
+    };
     log(&format!("[crossdress.vk.loaded] base={:#x} entry={:#x} imports={} cell_mib={cell_mib}", proc.base, proc.entry, proc.imports.len()));
     match vm::info() {
         Ok((true, _)) => {}
@@ -281,9 +327,10 @@ fn run(exe: &[u8], cell_mib: usize, window: *mut Window) -> Result<bool, String>
         let cpu = vm::vcpu_create(machine).map_err(|s| format!("vcpu status={s}"))?;
         vm::set_state(machine, cpu, &proc.initial_state()).map_err(|s| format!("set_regs status={s}"))?;
         let mut vcpu = KernelVcpu::new(machine, cpu);
-        log(&format!("[crossdress.vk.run] vm={machine} cpu={cpu} pages={pages}"));
+        log(&format!("[crossdress.vk.run] vm={machine} cpu={cpu} pages={pages} wine={}", wine.is_some() as u8));
         stage(5);
-        Ok::<Stop, String>(proc.run(&mut vcpu, &mut p))
+        // With Wine in the cell its own loader starts the program (and loads DXVK).
+        Ok::<Stop, String>(if wine.is_some() { sex_crossdress::wine::run(&mut proc, &mut vcpu, &mut p) } else { proc.run(&mut vcpu, &mut p) })
     })();
     // The VM goes before the bridge: its loans of driver memory end with it.
     STAGE.store(6, Relaxed);
@@ -292,8 +339,8 @@ fn run(exe: &[u8], cell_mib: usize, window: *mut Window) -> Result<bool, String>
     if !p.line.is_empty() { p.finish_line(); }
     let (why, code) = stop_line(&stop);
     let (c, v) = (proc.counters, p.bridge.counters);
-    log(&format!("[crossdress.vk.stop] reason={why} code={code:#x} exits={} calls={} vk_calls={} refused={} copied={} nulled={} lent={} frames={} ms={}",
-        c.exits, c.calls, v.calls, v.refused, v.copied, v.nulled, p.given.len(), FRAMES.load(Relaxed), sex_std::sex_pdx::get_ticks().saturating_sub(p.t0)));
+    log(&format!("[crossdress.vk.stop] reason={why} code={code:#x} exits={} calls={} syscalls={} threads={} switches={} vk_calls={} refused={} copied={} nulled={} lent={} frames={} ms={}",
+        c.exits, c.calls, c.syscalls, proc.threads.len(), c.switches, v.calls, v.refused, v.copied, v.nulled, p.given.len(), FRAMES.load(Relaxed), sex_std::sex_pdx::get_ticks().saturating_sub(p.t0)));
     if let Stop::Unimplemented { dll, name } = &stop { log(&format!("[crossdress.vk.unimplemented] {dll}!{name}")); }
     if let Stop::Unhandled { code, address } = &stop { log(&format!("[crossdress.vk.unhandled] code={code:#x} address={address:#x}")); }
     destroyed.map_err(|s| format!("vm destroy status={s}"))?;
@@ -302,16 +349,20 @@ fn run(exe: &[u8], cell_mib: usize, window: *mut Window) -> Result<bool, String>
 
 fn main() {
     let mut path: Option<String> = None;
-    let mut cell_mib = DEFAULT_CELL_MIB;
+    let mut cell_mib = 0;
+    let mut wine_dir: Option<String> = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--mib" => cell_mib = it.next().and_then(|v| v.parse().ok()).filter(|m| (16..=4096).contains(m)).unwrap_or(DEFAULT_CELL_MIB),
+            "--mib" => cell_mib = it.next().and_then(|v| v.parse().ok()).filter(|m| (16..=4096).contains(m)).unwrap_or(0),
+            // The folder with Wine's DLLs: the program starts through Wine's loader.
+            "--wine" => wine_dir = it.next(),
             _ => path = Some(a),
         }
     }
+    if cell_mib == 0 { cell_mib = if wine_dir.is_some() { WINE_CELL_MIB } else { DEFAULT_CELL_MIB }; }
     sex_std::name_window(b"Crossdress");
-    log(&format!("[crossdress.vk.start] program={} nvk={}", path.as_deref().unwrap_or("built-in vk_triangle.exe"), cfg!(feature = "nvk") as u8));
+    log(&format!("[crossdress.vk.start] program={} wine={} nvk={}", path.as_deref().unwrap_or("built-in vk_triangle.exe"), wine_dir.as_deref().unwrap_or("no"), cfg!(feature = "nvk") as u8));
     std::panic::set_hook(Box::new(|info| log(&format!("[crossdress.vk.error] panic {info}"))));
     // A watch thread: a run that hangs still says where it is.
     let _ = std::thread::Builder::new().name("crossdress-watch".into()).spawn(|| loop {
@@ -345,8 +396,14 @@ fn main() {
         log("[crossdress.vk.error] no program given and none built in");
         std::process::exit(2);
     }
+    let wine = match wine_dir.as_deref().map(read_wine) {
+        None => None,
+        Some(Ok(w)) => Some(w),
+        Some(Err(e)) => { log(&format!("[crossdress.vk.error] {e}")); std::process::exit(2); }
+    };
+    let exe_name = path.as_deref().and_then(|p| p.rsplit(['/', '\\']).next()).unwrap_or("vk_triangle.exe").to_string();
     let window: *mut Window = sex_std::window();
-    match run(exe, cell_mib, window) {
+    match run(exe, &exe_name, wine.as_ref(), cell_mib, window) {
         Ok(true) => std::process::exit(0),
         Ok(false) => std::process::exit(1),
         Err(e) => { log(&format!("[crossdress.vk.error] {e}")); std::process::exit(2); }

@@ -35,3 +35,17 @@ driver through the bridge. Proven on the test host (lavapipe); not yet on the x1
 - One display mode; `ChangeDisplaySettingsExW` refuses other modes.
 - Present goes to a headless surface in the tests; frame pacing is unmeasured.
 - Every Vulkan call is one exit from the cell (no batching yet).
+
+## Later the same day: the x17 path
+
+- `apps/crossdress-vk`: `--wine <dir>` starts the program through Wine's loader
+  (`sex_crossdress::wine::load` and `run`) with every DLL and NLS table of that folder;
+  256 MiB cell by default in that mode; the stop line also gives syscalls, threads and
+  thread switches. Line `[crossdress.vk.wine] dir=... dlls=... nls=... apiset=...`.
+- `apps/crossdress-vk/bundle_win.sh`: puts the folder together (Wine's DLLs, DXVK,
+  vulkan-1.dll, the cell's DLLs, `vk_triangle_dll.exe`, `d3d11_clear.exe`,
+  `d3d11_triangle.exe`, SHA256SUMS; 27 files, 36 MiB). The Mesa workflow publishes it as
+  `crossdress-win/` on the fork's `vendor/nvk-programs-<commit>` branch.
+- x17 command: `run crossdress-vk --wine /data/crossdress-win /data/crossdress-win/d3d11_triangle.exe`,
+  pass = `[crossdress.vk.out] [d3d11.triangle] PASS triangle=1 frames=8` and
+  `[crossdress.vk.stop] reason=exited code=0x0`. Not run yet.
