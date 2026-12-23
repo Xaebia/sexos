@@ -146,6 +146,7 @@ fn main() {
     let mut args = Vec::new();
     let mut frames_limit: Option<u64> = None;
     let mut fixed_dt: Option<f64> = None;
+    let mut no_copy = false;
     let mut fullscreen = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -159,6 +160,8 @@ fn main() {
             // `--fixed-dt S`: step the game by S seconds a frame instead of wall time
             // (0 = render only, no simulation ticks; 0.008333 = one 120 Hz tick).
             "--fixed-dt" => fixed_dt = it.next().and_then(|v| v.parse().ok()),
+            // Still render, submit and wait, but don't copy the pixels out (black screen).
+            "--no-readback-copy" => no_copy = true,
             // `--env KEY=VALUE` (repeatable): set an engine switch for this run, e.g.
             // GRASS_OFF=1, FP_NO_CROWD=1, FP_VISBUF=0, FP_NO_CLUSTER_CULL=1, GC_OFF=1,
             // to find which pass costs the GPU time on the x17.
@@ -228,6 +231,7 @@ fn main() {
             return;
         }
     };
+    session.set_skip_readback_copy(no_copy);
     let (sw, sh) = session.size();
     log(&format!("[fpkit.ready] {sw}x{sh} rate={} {}", session.sample_rate(), session.gpu_summary()));
 
@@ -294,12 +298,13 @@ fn main() {
         if n <= 4 || n % 30 == 0 || (n <= 120 && n % 10 == 0) {
             let ticks = ((session.time() - t_before) * 120.0).round() as u32;
             log(&format!(
-                "[fpkit.frame] n={n} t={:.2} {:.1}ms ticks={ticks} session_ms={:.1} blit_ms={:.1} show_ms={:.1}",
+                "[fpkit.frame] n={n} t={:.2} {:.1}ms ticks={ticks} session_ms={:.1} blit_ms={:.1} show_ms={:.1} {}",
                 session.time(),
                 dt * 1000.0,
                 (t1 - t0).as_secs_f64() * 1000.0,
                 (t2 - t1).as_secs_f64() * 1000.0,
-                (t3 - t2).as_secs_f64() * 1000.0
+                (t3 - t2).as_secs_f64() * 1000.0,
+                session.timing()
             ));
         }
         if let Some(s) = sound.as_mut() {
