@@ -145,6 +145,7 @@ fn main() {
     // Flags this program reads; the rest go to the engine unchanged.
     let mut args = Vec::new();
     let mut frames_limit: Option<u64> = None;
+    let mut fixed_dt: Option<f64> = None;
     let mut fullscreen = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -155,6 +156,9 @@ fn main() {
             // SAFETY: still single-threaded here; the engine reads FP_RT later.
             "--no-rt" => unsafe { std::env::set_var("FP_RT", "0") },
             "--frames" => frames_limit = it.next().and_then(|v| v.parse().ok()),
+            // `--fixed-dt S`: step the game by S seconds a frame instead of wall time
+            // (0 = render only, no simulation ticks; 0.008333 = one 120 Hz tick).
+            "--fixed-dt" => fixed_dt = it.next().and_then(|v| v.parse().ok()),
             // `--env KEY=VALUE` (repeatable): set an engine switch for this run, e.g.
             // GRASS_OFF=1, FP_NO_CROWD=1, FP_VISBUF=0, FP_NO_CLUSTER_CULL=1, GC_OFF=1,
             // to find which pass costs the GPU time on the x17.
@@ -274,14 +278,29 @@ fn main() {
         let dt = now.duration_since(last).as_secs_f64();
         last = now;
         let (fw, fh) = session.size();
-        let img = session.frame(dt);
+        // Where the frame goes: game step + render + readback (session.frame), copy
+        // into the window page (blit), hand the page to the compositor (show).
+        let t0 = Instant::now();
+        let t_before = session.time();
+        let img = session.frame(fixed_dt.unwrap_or(dt));
+        let t1 = Instant::now();
         let page = window.frame(fw as usize, fh as usize);
         blit(img.as_raw(), page);
+        let t2 = Instant::now();
         window.show_frame(fw as usize, fh as usize);
+        let t3 = Instant::now();
         n += 1;
         FRAMES.store(n, Relaxed);
-        if n <= 4 || n % 30 == 0 {
-            log(&format!("[fpkit.frame] n={n} t={:.2} {:.1}ms", session.time(), dt * 1000.0));
+        if n <= 4 || n % 30 == 0 || (n <= 120 && n % 10 == 0) {
+            let ticks = ((session.time() - t_before) * 120.0).round() as u32;
+            log(&format!(
+                "[fpkit.frame] n={n} t={:.2} {:.1}ms ticks={ticks} session_ms={:.1} blit_ms={:.1} show_ms={:.1}",
+                session.time(),
+                dt * 1000.0,
+                (t1 - t0).as_secs_f64() * 1000.0,
+                (t2 - t1).as_secs_f64() * 1000.0,
+                (t3 - t2).as_secs_f64() * 1000.0
+            ));
         }
         if let Some(s) = sound.as_mut() {
             let want = s.room().min(mix.len());
