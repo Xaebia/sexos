@@ -17,13 +17,13 @@ const MAX_RESUMES: u8 = 10;
 const NO_LENGTH: u64 = u64::MAX;
 pub struct Fetch {
     phase: Phase, seq: u32, sent: bool, to_files: bool, next_at: u64, deadline: u64, host: [u8; 256], host_len: usize, port: u16, address: [u8; 4],
-    request: [u8; 900], request_len: usize, request_sent: usize, path_len: usize, head: [u8; HEAD_MAX], head_len: usize, in_body: bool,
+    request: [u8; 2400], request_len: usize, request_sent: usize, path_len: usize, head: [u8; HEAD_MAX], head_len: usize, in_body: bool,
     written: u64, chunk: usize, fs_seq: u32, peer_done: bool, status: u32, tls: bool,
     /// Network's run when the pending call went out, and when it did: a call the old
     /// run took is never answered after a restart, so the download ends instead of waiting.
     net_epoch: u64, sent_at: u64,
     /// Where a redirect said to go next ("URL FILE"), and how many were followed.
-    redirect: [u8; 1024], redirect_len: usize, hops: u8,
+    redirect: [u8; 2048], redirect_len: usize, hops: u8,
     /// How the last download ended, for `update`: Some(true) saved, Some(false) failed.
     pub result: Option<bool>,
     /// The file's whole length when the server said it (Content-Length, or a 206's
@@ -39,11 +39,11 @@ pub struct Fetch {
     /// `Range` sends the file from its start).
     chunk_pending: bool,
     /// The "URL FILE" line the current attempt runs (after any redirect), for a resume.
-    again: [u8; 1024], again_len: usize,
+    again: [u8; 2048], again_len: usize,
     /// When `start` ran (ms ticks): the scoreboard's download time.
     started: u64,
 }
-pub static mut FETCH: Fetch = Fetch { phase: Phase::Idle, seq: 0, sent: false, to_files: false, next_at: 0, deadline: 0, host: [0; 256], host_len: 0, port: 80, address: [0; 4], request: [0; 900], request_len: 0, request_sent: 0, path_len: 0, head: [0; HEAD_MAX], head_len: 0, in_body: false, written: 0, chunk: 0, fs_seq: 0x80_0000, peer_done: false, status: 0, tls: false, net_epoch: 0, sent_at: 0, redirect: [0; 1024], redirect_len: 0, hops: 0, result: None, expected: NO_LENGTH, from: 0, aborted: false, resumes: 0, resume_next: false, chunk_pending: false, again: [0; 1024], again_len: 0, started: 0 };
+pub static mut FETCH: Fetch = Fetch { phase: Phase::Idle, seq: 0, sent: false, to_files: false, next_at: 0, deadline: 0, host: [0; 256], host_len: 0, port: 80, address: [0; 4], request: [0; 2400], request_len: 0, request_sent: 0, path_len: 0, head: [0; HEAD_MAX], head_len: 0, in_body: false, written: 0, chunk: 0, fs_seq: 0x80_0000, peer_done: false, status: 0, tls: false, net_epoch: 0, sent_at: 0, redirect: [0; 2048], redirect_len: 0, hops: 0, result: None, expected: NO_LENGTH, from: 0, aborted: false, resumes: 0, resume_next: false, chunk_pending: false, again: [0; 2048], again_len: 0, started: 0 };
 
 fn net() -> Option<&'static mut [u8]> {
     let view = sex_pdx::memory_region_view(w::CLIENT_SLOT, 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE).ok()?;
@@ -279,7 +279,7 @@ impl Fetch {
             let location = find(&self.head[..end], b"ocation: ").map(|at| { let v = &self.head[at + 9..end]; &v[..find(v, b"\r\n").unwrap_or(v.len())] });
             if let (Some(loc), Some(region)) = (location, files()) {
                 let mut at = 0;
-                let mut put = |bytes: &[u8], buf: &mut [u8; 1024]| { let ok = at + bytes.len() <= buf.len(); if ok { buf[at..at + bytes.len()].copy_from_slice(bytes); at += bytes.len(); } ok };
+                let mut put = |bytes: &[u8], buf: &mut [u8; 2048]| { let ok = at + bytes.len() <= buf.len(); if ok { buf[at..at + bytes.len()].copy_from_slice(bytes); at += bytes.len(); } ok };
                 let mut port = [0u8; 6];
                 let port_len = { let mut t = Text { buf: [0; 160], len: 0 }; let _ = core::fmt::Write::write_fmt(&mut t, format_args!(":{}", self.port)); port[..t.len.min(6)].copy_from_slice(&t.buf[..t.len.min(6)]); t.len.min(6) };
                 let mut ok = true;
