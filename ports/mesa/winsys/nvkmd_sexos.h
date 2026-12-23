@@ -26,6 +26,12 @@ struct nvkmd_sexos_ctx {
    bool is_bind;
 };
 
+struct nvkmd_sexos_mem;
+/* Longest single wait asked of the service; a longer wait is asked again. */
+#define NVKMD_SEXOS_WAIT_STEP_NS 1000000ull
+#define NVKMD_SEXOS_IDLE_MEMS 8
+#define NVKMD_SEXOS_IDLE_MAX_B (UINT64_C(16) << 20)
+
 struct nvkmd_sexos_dev {
    struct nvkmd_dev base;
    const struct sexos_nvk_service *service;
@@ -37,6 +43,13 @@ struct nvkmd_sexos_dev {
 
    simple_mtx_t mem_mutex;
    struct sexos_nvk_heap mem_heap;
+
+   /* Freed system-memory objects kept whole, with their GPU address still
+    * bound, for the next allocation of the same size and kind: binding and
+    * unbinding are calls to the service, and a Direct3D layer allocates and
+    * frees an upload buffer every frame. Under mem_mutex. */
+   struct nvkmd_sexos_mem *idle[NVKMD_SEXOS_IDLE_MEMS];
+   uint32_t idle_next;
 
    /* Address-space changes Mesa expects to be complete on return
     * (nvkmd_va_bind_mem, sparse ranges) go through this private context. */
