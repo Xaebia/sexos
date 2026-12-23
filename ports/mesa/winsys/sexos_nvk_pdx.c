@@ -69,6 +69,33 @@ device_name(uint16_t device)
    }
 }
 
+/* Device facts 17-20 (servers/sexgpu-nv/src/nvk_device_info.rs, zcull_words). A
+ * service without them answers 0. It answers all four or none, and it has
+ * checked them against what Mesa's nil_zcull_new divides by. */
+static void
+read_zcull(uint64_t epoch, struct sexos_nvk_device_facts *facts)
+{
+   uint64_t w[4];
+   for (unsigned i = 0; i < 4; i++) {
+      const uint64_t selector = 17 + i;
+      if (sexos_nvk_platform_call(SEXOS_NVK_INFO_OPCODE, SEXOS_NVK_INFO_VERSION, selector, epoch,
+                                  CALL_TIMEOUT_MS, &w[i]) != SEXOS_NVK_PLATFORM_OK ||
+          w[i] >> 48 != (SEXOS_NVK_INFO_TAG | selector))
+         return;
+   }
+   facts->zcull.width_align = (uint16_t)w[0];
+   facts->zcull.height_align = (uint16_t)(w[0] >> 16);
+   facts->zcull.subregion_count = (uint16_t)(w[0] >> 32);
+   facts->zcull.pixel_squares_by_aliquots = w[1] & 0xffffff;
+   facts->zcull.aliquot_total = (w[1] >> 24) & 0xffffff;
+   facts->zcull.region_byte_multiplier = (uint16_t)w[2];
+   facts->zcull.region_header_size = (uint16_t)(w[2] >> 16);
+   facts->zcull.subregion_header_size = (uint16_t)(w[2] >> 32);
+   facts->zcull.subregion_width_align = (uint16_t)w[3];
+   facts->zcull.subregion_height_align = (uint16_t)(w[3] >> 16);
+   facts->has_zcull = true;
+}
+
 static bool
 read_facts(uint64_t epoch, struct sexos_nvk_device_facts *facts)
 {
@@ -108,6 +135,7 @@ read_facts(uint64_t epoch, struct sexos_nvk_device_facts *facts)
       snprintf(facts->device_name, sizeof(facts->device_name), "%s", name);
    else
       snprintf(facts->device_name, sizeof(facts->device_name), "NVIDIA GPU (%04x)", d.device);
+   read_zcull(epoch, facts);
    return true;
 }
 

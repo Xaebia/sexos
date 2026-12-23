@@ -802,6 +802,19 @@ nvkmd_sexos_try_create_pdev(struct vk_object_base *log_obj, enum nvk_debug debug
       .cls_compute = f->cls_compute,
       .vram_size_B = f->vram_bytes,
       .bar_size_B = f->bar_bytes,
+      .has_zcull_info = f->has_zcull,
+      .zcull_info = {
+         .width_align_pixels = f->zcull.width_align,
+         .height_align_pixels = f->zcull.height_align,
+         .pixel_squares_by_aliquots = f->zcull.pixel_squares_by_aliquots,
+         .aliquot_total = f->zcull.aliquot_total,
+         .zcull_region_byte_multiplier = f->zcull.region_byte_multiplier,
+         .zcull_region_header_size = f->zcull.region_header_size,
+         .zcull_subregion_header_size = f->zcull.subregion_header_size,
+         .subregion_count = f->zcull.subregion_count,
+         .subregion_width_align_pixels = f->zcull.subregion_width_align,
+         .subregion_height_align_pixels = f->zcull.subregion_height_align,
+      },
    };
    STATIC_ASSERT(sizeof(pdev->base.dev_info.device_name) == sizeof(f->device_name));
    memcpy(pdev->base.dev_info.device_name, f->device_name, sizeof(f->device_name));
