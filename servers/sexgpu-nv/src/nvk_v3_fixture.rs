@@ -653,6 +653,20 @@ impl<'a> Service<'a> {
         }
     }
 
+    /// Republishes every context's status page from the GPU's release words, for
+    /// clients that only poll it (vkGetFenceStatus, zero-timeout waits: DXVK and
+    /// VKD3D) and never kick or WAIT_POINT again. Returns whether any hardware
+    /// context still has work in flight, so the serve loop can look again soon.
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn refresh_status(&self) -> bool {
+        self.publish_status();
+        (0..MAX_CONTEXTS).any(|k| {
+            self.contexts[k].is_some_and(|c| {
+                !c.is_bind && self.completed(k) < self.queues.sealed(c.slot).unwrap_or(0)
+            })
+        })
+    }
+
     fn client_idx(&self, caller: u32) -> Option<usize> {
         self.clients.iter().position(|c| c.is_some_and(|c| c.pd == caller))
     }
