@@ -33,7 +33,7 @@ enum Ty {
     Vector { n: u32 },
     Array { elem: u32 },
     Struct { members: Vec<u32> },
-    Ptr { pointee: u32 },
+    Ptr { pointee: u32, class: u32 },
     Other,
 }
 
@@ -96,8 +96,12 @@ pub struct Kernel {
     /// Registers per thread for the QMD.
     pub regs: u32,
     pub local_size: [u32; 3],
-    /// Storage-buffer bindings in descriptor set 0 the root table must fill.
+    /// Root-table buffer slots the kernel reads, sorted.
     pub bindings: Vec<u32>,
+    /// Where each buffer's descriptor lives: (set, binding, root-table slot), sorted.
+    /// Set 0's binding `b` is slot `b`; the other sets' buffers take the slots after
+    /// set 0's highest binding, in (set, binding) order.
+    pub sets: Vec<(u32, u32, u32)>,
     /// Bytes of push constants read.
     pub push_bytes: u32,
     /// Shared memory per workgroup, and named barriers used (0 or 1).
@@ -106,6 +110,13 @@ pub struct Kernel {
     /// Local memory per thread in bytes (register spills); the QMD's
     /// SHADER_LOCAL_MEMORY_LOW_SIZE. 0 when every value fits in registers.
     pub local_bytes: u32,
+}
+
+impl Kernel {
+    /// The root-table slot of descriptor (`set`, `binding`), if the kernel reads it.
+    pub fn slot(&self, set: u32, binding: u32) -> Option<u32> {
+        self.sets.iter().find(|e| e.0 == set && e.1 == binding).map(|e| e.2)
+    }
 }
 
 /// Compiler limits, for tests that want spills without a 254-register kernel.
@@ -193,6 +204,10 @@ struct Lower {
     phi_vals: BTreeMap<u32, Val>,
     /// Vector constants: their component ids.
     cconsts: BTreeMap<u32, Vec<u32>>,
+    /// 64-bit integer constants: (low word, high word).
+    consts64: BTreeMap<u32, (u32, u32)>,
+    /// Buffer addresses as (adjacent register pair, displacement); see `addr_of`.
+    addrs: BTreeMap<u32, (VReg, i32)>,
     /// Each vector type's component type.
     elem_ty: BTreeMap<u32, u32>,
     /// Result type of each id (from instructions whose first operand is a type).
@@ -283,6 +298,7 @@ impl Lower {
     /// Bytes a value of this type takes in local memory: 4 per scalar component.
     fn local_size_of(&self, ty: u32) -> Result<u32, Error> {
         match self.tys.get(&ty) {
+            Some(Ty::Int { width: 64, .. }) => Ok(8),
             Some(Ty::Int { .. } | Ty::Float { .. } | Ty::Bool) => Ok(4),
             Some(Ty::Vector { n }) => Ok(4 * n),
             Some(Ty::Array { elem }) => {
@@ -304,6 +320,38 @@ impl Lower {
             }
         }
         Ok(())
+    }
+    /// A 64-bit value held as a register pair: a 64-bit integer or a buffer address
+    /// (PhysicalStorageBuffer pointer).
+    fn is_i64(&self, ty: u32) -> bool {
+        matches!(self.tys.get(&ty), Some(Ty::Int { width: 64, .. }) | Some(Ty::Ptr { class: storage::PHYSICAL_STORAGE_BUFFER, .. }))
+    }
+    /// Whether `id` is a buffer address.
+    fn is_addr(&self, id: u32) -> bool {
+        self.id_ty.get(&id).is_some_and(|t| matches!(self.tys.get(t), Some(Ty::Ptr { class: storage::PHYSICAL_STORAGE_BUFFER, .. })))
+    }
+    /// A buffer address as an adjacent register pair plus a byte displacement for
+    /// LDG/STG (access chains with constant offsets keep them out of the pair).
+    fn addr_of(&mut self, id: u32) -> Result<(VReg, i32), Error> {
+        if let Some(&a) = self.addrs.get(&id) {
+            return Ok(a);
+        }
+        let (lo, hi) = self.w64(id)?;
+        if lo.0 == hi.0 && hi.1 == lo.1 + 1 {
+            return Ok((lo, 0));
+        }
+        let v = self.val(2);
+        self.emit(OpR::Mov { d: (v, 0), s: SrcR::Reg(lo) });
+        self.emit(OpR::Mov { d: (v, 1), s: SrcR::Reg(hi) });
+        self.addrs.insert(id, ((v, 0), 0));
+        Ok(((v, 0), 0))
+    }
+    /// A 64-bit integer value's (low, high) registers.
+    fn w64(&mut self, id: u32) -> Result<(VReg, VReg), Error> {
+        match self.get(id)? {
+            Val::Vec { n: 2, r } => Ok((r[0], r[1])),
+            _ => Err(Error::Shape("64-bit integer value")),
+        }
     }
     fn type_of(&self, id: u32) -> Result<u32, Error> {
         self.id_ty.get(&id).copied().ok_or(Error::Shape("operand type"))
@@ -634,6 +682,7 @@ impl Lower {
                 Val::Vec { n: n as u8, r }
             }
             Some(Ty::Int { width: 8 | 16 | 32, .. } | Ty::Float { width: 16 | 32 }) => Val::R((self.val(1), 0)),
+            Some(Ty::Int { width: 64, .. }) => Val::Vec { n: 2, r: [(self.val(1), 0), (self.val(1), 0), VRZ, VRZ] },
             _ => return Err(Error::Shape("OpPhi of this type")),
         };
         self.phi_vals.insert(id, v);
@@ -1006,6 +1055,8 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
         bconsts: BTreeMap::new(),
         phi_vals: BTreeMap::new(),
         cconsts: BTreeMap::new(),
+        consts64: BTreeMap::new(),
+        addrs: BTreeMap::new(),
         elem_ty: BTreeMap::new(),
         id_ty: BTreeMap::new(),
     };
@@ -1095,10 +1146,13 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
                 l.tys.insert(arg(0)?, Ty::Struct { members: a[1..].to_vec() });
             }
             op::TYPE_POINTER => {
-                l.tys.insert(arg(0)?, Ty::Ptr { pointee: arg(2)? });
+                l.tys.insert(arg(0)?, Ty::Ptr { pointee: arg(2)?, class: arg(1)? });
             }
             op::TYPE_FUNCTION => {
                 l.tys.insert(arg(0)?, Ty::Other);
+            }
+            op::CONSTANT if l.is_i64(arg(0)?) => {
+                l.consts64.insert(arg(1)?, (arg(2)?, a.get(3).copied().unwrap_or(0)));
             }
             op::CONSTANT => {
                 l.consts.insert(arg(1)?, arg(2)?);
@@ -1109,6 +1163,9 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
             op::CONSTANT_NULL => match l.tys.get(&arg(0)?) {
                 Some(Ty::Bool) => {
                     l.bconsts.insert(arg(1)?, false);
+                }
+                Some(Ty::Int { width: 64, .. }) => {
+                    l.consts64.insert(arg(1)?, (0, 0));
                 }
                 Some(Ty::Int { .. } | Ty::Float { .. }) => {
                     l.consts.insert(arg(1)?, 0);
@@ -1143,16 +1200,39 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
     // Variables become pointer values; buffer base addresses load once up front.
     let mut bindings = Vec::new();
     let vars: Vec<(u32, (u32, u32))> = l.vars.iter().map(|(k, v)| (*k, *v)).collect();
+    // Descriptor sets: set 0 keeps slot = binding (the stage V1 ABI); the other sets
+    // follow it in (set, binding) order.
+    let mut sets: Vec<(u32, u32, u32)> = Vec::new();
+    for (id, (_, class)) in &vars {
+        if matches!(*class, storage::STORAGE_BUFFER | storage::UNIFORM) {
+            let d = l.decos.get(id);
+            let binding = d.and_then(|d| d.binding).ok_or(Error::Shape("buffer without binding"))?;
+            sets.push((d.and_then(|d| d.set).unwrap_or(0), binding, 0));
+        }
+    }
+    sets.sort_unstable();
+    sets.dedup_by_key(|e| (e.0, e.1));
+    let mut next = sets.iter().filter(|e| e.0 == 0).map(|e| e.1 + 1).max().unwrap_or(0);
+    for e in sets.iter_mut() {
+        if e.0 == 0 {
+            e.2 = e.1;
+        } else {
+            e.2 = next;
+            next += 1;
+        }
+    }
     for (id, (pointee, class)) in vars {
         let d = l.decos.get(&id);
         match class {
             storage::STORAGE_BUFFER | storage::UNIFORM => {
-                let binding = d.and_then(|d| d.binding).ok_or(Error::Shape("buffer without binding"))?;
-                if d.and_then(|d| d.set).unwrap_or(0) != 0 {
-                    return Err(Error::Shape("only descriptor set 0 (stage V1)"));
-                }
+                let (set, b) = (d.and_then(|d| d.set).unwrap_or(0), d.and_then(|d| d.binding).unwrap_or(0));
+                // From here on `binding` names the root-table slot.
+                let binding = sets.iter().find(|e| e.0 == set && e.1 == b).map(|e| e.2).ok_or(Error::Shape("buffer without binding"))?;
                 if binding >= abi::MAX_BINDINGS {
-                    return Err(Error::Shape("binding above 31"));
+                    return Err(Error::Shape("more than 32 buffers across descriptor sets"));
+                }
+                if bindings.contains(&binding) {
+                    return Err(Error::Shape("two buffers share one descriptor binding"));
                 }
                 // The base stays in the root table: each address reads it as an
                 // IMAD.WIDE constant operand, so no register pair holds it all kernel.
@@ -1194,6 +1274,12 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
             r[k] = l.reg(Val::K(v))?;
         }
         l.vals.insert(id, Val::Vec { n: comps.len() as u8, r });
+    }
+    // 64-bit integers are register pairs, as a two-word vector: low word first.
+    let c64: Vec<(u32, (u32, u32))> = l.consts64.iter().map(|(k, v)| (*k, *v)).collect();
+    for (id, (lo, hi)) in c64 {
+        let r = [l.reg(Val::K(lo))?, l.reg(Val::K(hi))?, VRZ, VRZ];
+        l.vals.insert(id, Val::Vec { n: 2, r });
     }
 
     // Pass 2: the entry function's body, with calls inlined.
@@ -1296,6 +1382,7 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
         shared_bytes: l.shared_bytes,
         barriers: l.barriers,
         local_bytes: if local_bytes > 0 || l.local_arr_bytes > 0 { l.local_arr_bytes.div_ceil(4) * 4 + local_bytes } else { 0 },
+        sets,
     })
 }
 
@@ -1469,7 +1556,7 @@ fn plan_unroll(l: &Lower, body: &[(u16, Vec<u32>)], headers: &BTreeMap<u32, u32>
             && a.get(1) == Some(&var)
             && a.get(2) == Some(&storage::FUNCTION)
             && match a.first().and_then(|t| l.tys.get(t)) {
-                Some(Ty::Ptr { pointee }) => matches!(l.tys.get(pointee), Some(Ty::Int { width: 32, .. })),
+                Some(Ty::Ptr { pointee, .. }) => matches!(l.tys.get(pointee), Some(Ty::Int { width: 32, .. })),
                 _ => false,
             }
     });
@@ -1620,6 +1707,9 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 op::LOOP_MERGE | op::BRANCH_CONDITIONAL | op::BRANCH => continue,
                 _ => {}
             }
+        }
+        if int64(l, opc, a)? {
+            continue;
         }
         match opc {
             op::LABEL => {
@@ -1970,7 +2060,9 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                             (_, 1) => Val::BufPtr { binding, index: Opnd::K(0), stride: 0, offset },
                             (Some(Ty::Array { elem }), 2) => {
                                 let stride = l.decos.get(&mty).and_then(|d| d.stride).ok_or(Error::Shape("ArrayStride"))?;
-                                l.scalar32_or_f16(elem)?;
+                                if !l.is_i64(elem) {
+                                    l.scalar32_or_f16(elem)?;
+                                }
                                 let mut offset = offset;
                                 let index = match l.get(idx[1])? {
                                     Val::K(k) => Opnd::K(k),
@@ -2412,7 +2504,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     return Err(Error::Shape("local variable"));
                 }
                 let pointee = match l.tys.get(&ty) {
-                    Some(Ty::Ptr { pointee }) => *pointee,
+                    Some(Ty::Ptr { pointee, .. }) => *pointee,
                     _ => return Err(Error::Shape("variable type")),
                 };
                 if let Some(Ty::Array { .. }) = l.tys.get(&pointee) {
@@ -2426,6 +2518,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 let n = match l.tys.get(&pointee) {
                     Some(Ty::Vector { n }) => *n,
                     Some(Ty::Int { width: 8 | 16 | 32, .. }) | Some(Ty::Float { width: 16 | 32 }) => 1,
+                    Some(Ty::Int { width: 64, .. }) => 2,
                     _ => return Err(Error::Shape("local variable of this type (stage V2)")),
                 };
                 if !(1..=4).contains(&n) {
@@ -2734,6 +2827,10 @@ fn dead_code(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>)
                 | OpR::F2iS32 { .. }
                 | OpR::Frnd { .. }
                 | OpR::Ldl { .. }
+                | OpR::Iadd3Co { .. }
+                | OpR::ImadX { .. }
+                | OpR::IsetpEx { .. }
+                | OpR::Shf64 { .. }
         )
     };
     loop {
@@ -2776,7 +2873,7 @@ fn dead_code(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>)
         // A write overwritten in the same block before anything reads it (a variable
         // assigned on every trip of an unrolled loop, its first value never read).
         for i in 0..code.len() {
-            if !removable(&code[i].op) || matches!(code[i].op, OpR::Isetp { .. } | OpR::Fsetp { .. } | OpR::Plop3 { .. }) {
+            if !removable(&code[i].op) || matches!(code[i].op, OpR::Isetp { .. } | OpR::Fsetp { .. } | OpR::Plop3 { .. } | OpR::Iadd3Co { .. } | OpR::IsetpEx { .. }) {
                 continue;
             }
             let mut dst = None;
@@ -3670,6 +3767,8 @@ fn demote_pred(code: &mut Vec<VInstr>, widths: &mut Vec<u8>, label_at: &mut BTre
                 OpR::Isetp { p, a, b, cmp, signed, acc } if acc == victim => OpR::Isetp { p, a, b, cmp, signed, acc: q },
                 OpR::Sel { d, a, b, p, not } if p == victim => OpR::Sel { d, a, b, p: q, not },
                 OpR::Vote { d, p, src, mode } if src.0 == victim => OpR::Vote { d, p, src: (q, src.1), mode },
+                OpR::ImadX { d, a, b, c, not_c, ci } if ci == victim => OpR::ImadX { d, a, b, c, not_c, ci: q },
+                OpR::IsetpEx { p, a, b, cmp, signed, ci } if ci == victim => OpR::IsetpEx { p, a, b, cmp, signed, ci: q },
                 OpR::Plop3 { p, a, b, c, lut } => {
                     let m = |x: (u8, bool)| if x.0 == victim { (q, x.1) } else { x };
                     OpR::Plop3 { p, a: m(a), b: m(b), c: m(c), lut }
@@ -4066,4 +4165,332 @@ fn warp_scan(l: &mut Lower, o: u16, mut v: VReg, exclusive: bool) -> Result<VReg
         v = d;
     }
     Ok(v)
+}
+
+/// 64-bit integers, as register pairs (`Val::Vec { n: 2 }`, low word first), in the
+/// sequences ptxas 13.5 emits for `add.s64`, `mul.lo.s64`, `shl.b64`, `setp.*.u64`...
+/// Returns false for an instruction with no 64-bit integer in it, and for the ones the
+/// generic code already handles word by word (phi, select, copies, function variables
+/// and local memory); refuses any other 64-bit operation rather than lower it as a
+/// two-lane vector.
+fn int64(l: &mut Lower, opc: u16, a: &[u32]) -> Result<bool, Error> {
+    let arg = |n: usize| a.get(n).copied().ok_or(Error::Truncated);
+    let ty64 = |l: &Lower, n: usize| a.get(n).is_some_and(|&id| l.id_ty.get(&id).is_some_and(|&t| l.is_i64(t)));
+    let result64 = a.first().is_some_and(|&t| l.tys.contains_key(&t) && l.is_i64(t));
+    match opc {
+        op::CONVERT_U_TO_PTR | op::CONVERT_PTR_TO_U => {
+            let v = l.get(arg(2)?)?;
+            if !matches!(v, Val::Vec { n: 2, .. }) {
+                return Err(Error::Shape("pointer conversion of a non-64-bit value"));
+            }
+            if let Some(&a) = l.addrs.get(&arg(2)?) {
+                l.addrs.insert(arg(1)?, a);
+            }
+            l.vals.insert(arg(1)?, v);
+        }
+        op::ACCESS_CHAIN | op::IN_BOUNDS_ACCESS_CHAIN if l.is_addr(arg(2)?) => {
+            let (id, base) = (arg(1)?, arg(2)?);
+            let mut ty = match l.id_ty.get(&base).and_then(|t| l.tys.get(t)) {
+                Some(Ty::Ptr { pointee, .. }) => *pointee,
+                _ => return Err(Error::Shape("buffer address chain base")),
+            };
+            let (mut pair, mut off) = l.addr_of(base)?;
+            for &ix in &a[3..] {
+                match l.tys.get(&ty).cloned() {
+                    Some(Ty::Struct { members }) => {
+                        let k = *l.consts.get(&ix).ok_or(Error::Shape("struct member index"))?;
+                        off += l.member_offsets.get(&(ty, k)).copied().unwrap_or(0) as i32;
+                        ty = *members.get(k as usize).ok_or(Error::Shape("member"))?;
+                    }
+                    Some(Ty::Array { elem }) => {
+                        let stride = l.decos.get(&ty).and_then(|d| d.stride).ok_or(Error::Shape("ArrayStride"))?;
+                        match l.get(ix)? {
+                            Val::K(k) => {
+                                let k = if l.id_ty.get(&ix).is_some_and(|&t| l.is_signed(t)) { k as i32 as i64 } else { k as i64 };
+                                off = i32::try_from(off as i64 + k * stride as i64).map_err(|_| Error::Shape("buffer address offset"))?;
+                            }
+                            v => {
+                                let r = l.reg(v)?;
+                                let signed = l.id_ty.get(&ix).is_some_and(|&t| l.is_signed(t));
+                                let d = l.val(2);
+                                l.emit(OpR::ImadWide { d: (d, 0), a: r, b: SrcR::Imm(stride), c: pair, signed });
+                                pair = (d, 0);
+                            }
+                        }
+                        ty = elem;
+                    }
+                    Some(Ty::Vector { .. }) => {
+                        let k = *l.consts.get(&ix).ok_or(Error::Shape("vector component index"))?;
+                        off += 4 * k as i32;
+                        ty = *l.elem_ty.get(&ty).ok_or(Error::Shape("vector"))?;
+                    }
+                    _ => return Err(Error::Shape("buffer address chain")),
+                }
+            }
+            if !(-(1 << 23)..1 << 23).contains(&off) {
+                return Err(Error::Shape("buffer address offset of 8 MiB or more"));
+            }
+            l.addrs.insert(id, (pair, off));
+            // The pointer as a value (for phis, stores, conversions); dead code drops it
+            // when only loads and stores use the address.
+            let v = if off == 0 {
+                Val::Vec { n: 2, r: [pair, (pair.0, pair.1 + 1), VRZ, VRZ] }
+            } else {
+                let k = l.reg(Val::K(off as u32))?;
+                let kh = if off < 0 { l.reg(Val::K(u32::MAX))? } else { VRZ };
+                let (lo, hi) = ((l.val(1), 0), (l.val(1), 0));
+                let c = l.new_pred()?;
+                l.emit(OpR::Iadd3Co { d: lo, co: c, a: pair, b: SrcR::Reg(k), neg_b: false });
+                l.emit(OpR::ImadX { d: hi, a: (pair.0, pair.1 + 1), b: SrcR::Imm(1), c: kh, not_c: false, ci: c });
+                Val::Vec { n: 2, r: [lo, hi, VRZ, VRZ] }
+            };
+            l.vals.insert(id, v);
+        }
+        op::LOAD if l.is_addr(arg(2)?) => {
+            let (ty, id, ptr) = (arg(0)?, arg(1)?, arg(2)?);
+            let (addr, off) = l.addr_of(ptr)?;
+            if l.is_i64(ty) {
+                let d = l.val(2);
+                l.emit(OpR::Ldg { d: (d, 0), addr, off, mem: Mem::B64 });
+                l.vals.insert(id, Val::Vec { n: 2, r: [(d, 0), (d, 1), VRZ, VRZ] });
+            } else {
+                l.scalar32_or_f16(ty)?;
+                let mem = match l.narrow(ty) {
+                    Some((8, false)) => Mem::U8,
+                    Some((8, true)) => Mem::S8,
+                    Some((16, true)) => Mem::S16,
+                    Some(_) => Mem::U16,
+                    None if l.is_f16(ty) => Mem::U16,
+                    None => Mem::B32,
+                };
+                let d = (l.val(1), 0);
+                l.emit(OpR::Ldg { d, addr, off, mem });
+                l.vals.insert(id, Val::R(d));
+            }
+        }
+        op::STORE if l.is_addr(arg(0)?) => {
+            let (ptr, obj) = (arg(0)?, arg(1)?);
+            let (addr, off) = l.addr_of(ptr)?;
+            let ty = *l.id_ty.get(&obj).ok_or(Error::Shape("stored value type"))?;
+            if l.is_i64(ty) {
+                let (lo, hi) = l.w64(obj)?;
+                let d = l.val(2);
+                l.emit(OpR::Mov { d: (d, 0), s: SrcR::Reg(lo) });
+                l.emit(OpR::Mov { d: (d, 1), s: SrcR::Reg(hi) });
+                l.emit(OpR::Stg { addr, data: (d, 0), off, mem: Mem::B64 });
+            } else {
+                l.scalar32_or_f16(ty)?;
+                let mem = match l.narrow(ty) {
+                    Some((8, _)) => Mem::U8,
+                    Some(_) => Mem::U16,
+                    None if l.is_f16(ty) => Mem::U16,
+                    None => Mem::B32,
+                };
+                let v = l.get(obj)?;
+                let data = l.reg(v)?;
+                l.emit(OpR::Stg { addr, data, off, mem });
+            }
+        }
+        op::I_ADD | op::I_SUB | op::I_MUL | op::BITWISE_AND | op::BITWISE_OR | op::BITWISE_XOR if result64 => {
+            let ((xl, xh), (yl, yh)) = (l.w64(arg(2)?)?, l.w64(arg(3)?)?);
+            let (lo, hi) = ((l.val(1), 0), (l.val(1), 0));
+            match opc {
+                op::I_ADD | op::I_SUB => {
+                    let c = l.new_pred()?;
+                    let sub = opc == op::I_SUB;
+                    l.emit(OpR::Iadd3Co { d: lo, co: c, a: xl, b: SrcR::Reg(yl), neg_b: sub });
+                    l.emit(OpR::ImadX { d: hi, a: xh, b: SrcR::Imm(1), c: yh, not_c: sub, ci: c });
+                }
+                op::I_MUL => {
+                    // lo*lo in full, plus the two cross products into the high word.
+                    let w = l.val(2);
+                    l.emit(OpR::ImadWide { d: (w, 0), a: xl, b: SrcR::Reg(yl), c: VRZ, signed: false });
+                    // A zero high word (a widened 32-bit value) drops its product.
+                    let mut t2 = VRZ;
+                    if xh != VRZ {
+                        let t = (l.val(1), 0);
+                        l.emit(OpR::Imad { d: t, a: xh, b: SrcR::Reg(yl), c: VRZ, signed: true });
+                        t2 = t;
+                    }
+                    if yh != VRZ {
+                        let t = (l.val(1), 0);
+                        l.emit(OpR::Imad { d: t, a: xl, b: SrcR::Reg(yh), c: t2, signed: true });
+                        t2 = t;
+                    }
+                    l.emit(OpR::Mov { d: lo, s: SrcR::Reg((w, 0)) });
+                    l.emit(OpR::Iadd3 { d: hi, a: (w, 1), b: SrcR::Reg(t2), c: VRZ, neg_b: false });
+                }
+                _ => {
+                    let lut = match opc {
+                        op::BITWISE_AND => 0xc0,
+                        op::BITWISE_OR => 0xfc,
+                        _ => 0x3c,
+                    };
+                    l.emit(OpR::Lop3 { d: lo, a: xl, b: SrcR::Reg(yl), c: VRZ, lut });
+                    l.emit(OpR::Lop3 { d: hi, a: xh, b: SrcR::Reg(yh), c: VRZ, lut });
+                }
+            }
+            l.vals.insert(arg(1)?, Val::Vec { n: 2, r: [lo, hi, VRZ, VRZ] });
+        }
+        op::NOT | op::S_NEGATE if result64 => {
+            let (xl, xh) = l.w64(arg(2)?)?;
+            let (lo, hi) = ((l.val(1), 0), (l.val(1), 0));
+            if opc == op::NOT {
+                l.emit(OpR::Lop3 { d: lo, a: xl, b: SrcR::Imm(0), c: VRZ, lut: 0x0f });
+                l.emit(OpR::Lop3 { d: hi, a: xh, b: SrcR::Imm(0), c: VRZ, lut: 0x0f });
+            } else {
+                let c = l.new_pred()?;
+                l.emit(OpR::Iadd3Co { d: lo, co: c, a: VRZ, b: SrcR::Reg(xl), neg_b: true });
+                l.emit(OpR::ImadX { d: hi, a: VRZ, b: SrcR::Reg(VRZ), c: xh, not_c: true, ci: c });
+            }
+            l.vals.insert(arg(1)?, Val::Vec { n: 2, r: [lo, hi, VRZ, VRZ] });
+        }
+        op::SHIFT_LEFT_LOGICAL | op::SHIFT_RIGHT_LOGICAL | op::SHIFT_RIGHT_ARITHMETIC if result64 => {
+            let (xl, xh) = l.w64(arg(2)?)?;
+            // The shift amount: its low word (SPIR-V leaves 64 and up undefined).
+            let s = if let Some(&(k, _)) = l.consts64.get(&arg(3)?) {
+                Val::K(k & 63)
+            } else if ty64(l, 3) {
+                Val::R(l.w64(arg(3)?)?.0)
+            } else {
+                match l.get(arg(3)?)? {
+                    Val::K(k) => Val::K(k & 63),
+                    v => v,
+                }
+            };
+            let (lo, hi) = ((l.val(1), 0), (l.val(1), 0));
+            let left = opc == op::SHIFT_LEFT_LOGICAL;
+            let signed = opc == op::SHIFT_RIGHT_ARITHMETIC;
+            match s {
+                Val::K(k) if k >= 32 => {
+                    // One word moves across; the other is zero or the sign.
+                    let k = SrcR::Imm(k - 32);
+                    if left {
+                        l.emit(OpR::Shf { d: hi, a: xl, s: k, right: false, signed: false });
+                        l.emit(OpR::Mov { d: lo, s: SrcR::Imm(0) });
+                    } else {
+                        l.emit(OpR::Shf { d: lo, a: xh, s: k, right: true, signed });
+                        if signed {
+                            l.emit(OpR::Shf { d: hi, a: xh, s: SrcR::Imm(31), right: true, signed: true });
+                        } else {
+                            l.emit(OpR::Mov { d: hi, s: SrcR::Imm(0) });
+                        }
+                    }
+                }
+                s => {
+                    // SHF clamps its amount (to 32 for the 32-bit types): ptxas's own pairs.
+                    let s = l.src(s)?;
+                    if left {
+                        l.emit(OpR::Shf { d: lo, a: xl, s, right: false, signed: false });
+                        l.emit(OpR::Shf64 { d: hi, lo: xl, s, hi: xh, mode: 0 });
+                    } else {
+                        l.emit(OpR::Shf64 { d: lo, lo: xl, s, hi: xh, mode: if signed { 2 } else { 1 } });
+                        l.emit(OpR::Shf { d: hi, a: xh, s, right: true, signed });
+                    }
+                }
+            }
+            l.vals.insert(arg(1)?, Val::Vec { n: 2, r: [lo, hi, VRZ, VRZ] });
+        }
+        op::I_EQUAL..=op::S_LESS_THAN_EQUAL if ty64(l, 2) || ty64(l, 3) => {
+            let ((xl, xh), (yl, yh)) = (l.w64(arg(2)?)?, l.w64(arg(3)?)?);
+            // As ptxas: EQ is !NE and LE is !GT; the low words compare unsigned.
+            let (cmp, signed, neg) = match opc {
+                op::I_EQUAL => (Cmp::Ne, false, true),
+                op::I_NOT_EQUAL => (Cmp::Ne, false, false),
+                op::U_GREATER_THAN | op::S_GREATER_THAN => (Cmp::Gt, opc == op::S_GREATER_THAN, false),
+                op::U_GREATER_THAN_EQUAL | op::S_GREATER_THAN_EQUAL => (Cmp::Ge, opc == op::S_GREATER_THAN_EQUAL, false),
+                op::U_LESS_THAN | op::S_LESS_THAN => (Cmp::Lt, opc == op::S_LESS_THAN, false),
+                _ => (Cmp::Gt, opc == op::S_LESS_THAN_EQUAL, true),
+            };
+            let q = l.new_pred()?;
+            l.emit(OpR::Isetp { p: q, a: xl, b: SrcR::Reg(yl), cmp, signed: false, acc: VPT });
+            let p = l.new_pred()?;
+            l.emit(OpR::IsetpEx { p, a: xh, b: SrcR::Reg(yh), cmp, signed, ci: q });
+            l.vals.insert(arg(1)?, Val::P(p, neg));
+        }
+        op::U_CONVERT | op::S_CONVERT if result64 || ty64(l, 2) => {
+            let signed = opc == op::S_CONVERT;
+            let v = match (result64, ty64(l, 2)) {
+                (true, true) => l.get(arg(2)?)?,
+                (true, false) => {
+                    // Narrow values already sit zero- or sign-extended in their word.
+                    let x = l.get(arg(2)?)?;
+                    let lo = l.reg(x)?;
+                    let hi = if signed {
+                        let h = (l.val(1), 0);
+                        l.emit(OpR::Shf { d: h, a: lo, s: SrcR::Imm(31), right: true, signed: true });
+                        h
+                    } else {
+                        VRZ
+                    };
+                    Val::Vec { n: 2, r: [lo, hi, VRZ, VRZ] }
+                }
+                _ => {
+                    let lo = Val::R(l.w64(arg(2)?)?.0);
+                    match l.narrow(arg(0)?) {
+                        Some((bits, s)) => l.extend(lo, bits, s)?,
+                        None => lo,
+                    }
+                }
+            };
+            l.vals.insert(arg(1)?, v);
+        }
+        op::BITCAST if result64 || ty64(l, 2) => {
+            // Between 64-bit integers, or a 64-bit integer and a two-word vector.
+            let v = l.get(arg(2)?)?;
+            if !matches!(v, Val::Vec { n: 2, .. }) {
+                return Err(Error::Shape("bitcast of a 64-bit integer"));
+            }
+            l.vals.insert(arg(1)?, v);
+        }
+        op::LOAD if result64 => {
+            let (ty, id, ptr) = (arg(0)?, arg(1)?, arg(2)?);
+            match l.get(ptr)? {
+                Val::BufPtr { binding, index, stride, offset } => {
+                    let (addr, off) = l.address(binding, index, stride, offset)?;
+                    let w = l.val(2);
+                    l.emit(OpR::Ldg { d: (w, 0), addr, off, mem: Mem::B64 });
+                    l.vals.insert(id, Val::Vec { n: 2, r: [(w, 0), (w, 1), VRZ, VRZ] });
+                }
+                Val::PushPtr { offset } => {
+                    // A 64-bit push constant (a buffer address, typically): two words of
+                    // the root table.
+                    if offset % 8 != 0 || offset + 8 > abi::PUSH_MAX {
+                        return Err(Error::Shape("64-bit push constant placement"));
+                    }
+                    l.push_bytes = l.push_bytes.max(offset + 8);
+                    let lo = l.reg(Val::Cb(abi::PUSH + offset as u16))?;
+                    let hi = l.reg(Val::Cb(abi::PUSH + offset as u16 + 4))?;
+                    l.vals.insert(id, Val::Vec { n: 2, r: [lo, hi, VRZ, VRZ] });
+                }
+                Val::VarPtr { .. } | Val::LocalPtr { .. } => return Ok(false),
+                _ => return Err(Error::Shape("64-bit load from this storage")),
+            }
+            let _ = ty;
+        }
+        op::STORE if ty64(l, 1) => {
+            let (ptr, obj) = (arg(0)?, arg(1)?);
+            match l.get(ptr)? {
+                Val::BufPtr { binding, index, stride, offset } => {
+                    // STG.E.64 takes an aligned register pair.
+                    let (xl, xh) = l.w64(obj)?;
+                    let w = l.val(2);
+                    l.emit(OpR::Mov { d: (w, 0), s: SrcR::Reg(xl) });
+                    l.emit(OpR::Mov { d: (w, 1), s: SrcR::Reg(xh) });
+                    let (addr, off) = l.address(binding, index, stride, offset)?;
+                    l.emit(OpR::Stg { addr, data: (w, 0), off, mem: Mem::B64 });
+                }
+                Val::VarPtr { .. } | Val::LocalPtr { .. } => return Ok(false),
+                _ => return Err(Error::Shape("64-bit store to this storage")),
+            }
+        }
+        op::PHI | op::SELECT | op::VARIABLE | op::LOAD | op::STORE | op::FUNCTION_CALL => return Ok(false),
+        // An operation that reads a 64-bit operand into a 32-bit result (a float
+        // conversion, say) fails in the generic code, which takes no register pair.
+        _ if result64 => {
+            return Err(Error::Shape("this 64-bit integer operation"));
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }

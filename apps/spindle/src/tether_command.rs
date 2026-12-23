@@ -1172,8 +1172,10 @@ impl Tether {
                     self.next_at = now + 500;
                 }
             }
-            Phase::ResolveAsk => { self.phase = Phase::ResolveWait; self.next_at = now + POLL_MS; }
-            Phase::ResolveWait => {
+            // A cached name is answered at once (OK with the address) and leaves no question open
+            // to ask about, so only a WAIT goes on to ask for the answer.
+            Phase::ResolveAsk if status == w::WAIT => { self.phase = Phase::ResolveWait; self.next_at = now + POLL_MS; }
+            Phase::ResolveAsk | Phase::ResolveWait => {
                 if status == w::WAIT { self.next_at = now + POLL_MS; return true; }
                 let Some(region) = net() else { self.phase = Phase::Idle; return true };
                 self.address.copy_from_slice(&region[..4]);

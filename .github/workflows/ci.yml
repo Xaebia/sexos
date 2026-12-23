@@ -169,6 +169,8 @@ jobs:
       run: bash scripts/sof_host_gate.sh
     - name: AMD audio coprocessor (ACP) power-up, PDM microphones and SoundWire on the host
       run: bash scripts/acp_host_gate.sh
+    - name: Forked program record pages (SYS_WORLD) on the host
+      run: bash scripts/world_leaf_host_gate.sh
     - name: Laptop parts (Realtek codec fixups and LEDs, touchpad variants, sensors) on the host
       run: bash scripts/laptop_parts_host_gate.sh
     - name: Intel audio DSP lease (sex_pdx::audio_dsp slots, regions, firmware names) on the host
@@ -790,6 +792,12 @@ jobs:
       run: python3 scripts/ram_sizes_gate.py --iso "$RUNNER_TEMP/editions/ultralight/sexos-ultralight.iso" --sizes 2G --panels '' --memory --out "$RUNNER_TEMP/editions/ram"
     - name: The launcher shows only the programs a machine has
       run: python3 scripts/edition_launcher_gate.py --iso "$RUNNER_TEMP/editions/ultralight/sexos-ultralight.iso" --programs "$RUNNER_TEMP/editions/ultralight/iso_root/programs" --out "$RUNNER_TEMP/editions/launcher"
+    - name: Secure Boot with our own keys (signed starts; unsigned, other keys, changed menu or kernel refused)
+      run: |
+        bash scripts/ci/apt_install.sh efitools sbsigntool ovmf gdisk mtools
+        python3 -m pip install --quiet --break-system-packages virt-firmware
+        if [ -e /dev/kvm ]; then sudo chmod a+rw /dev/kvm || true; fi
+        python3 scripts/secureboot_gate.py --tree iso_root --out "$RUNNER_TEMP/editions/secureboot"
     - name: Compose the NVK Lean image
       run: python3 scripts/compose_edition.py lean --out "$RUNNER_TEMP/editions/lean" --iso
     - name: NVK Lean is the 75-PD desktop and keeps its NVIDIA entry
@@ -808,6 +816,7 @@ jobs:
           ${{ runner.temp }}/editions/lean/sexos-lean.iso
           ${{ runner.temp }}/editions/server/sexos-server.iso
           ${{ runner.temp }}/editions/ram-server
+          ${{ runner.temp }}/editions/secureboot/*/serial.log
         if-no-files-found: ignore
         retention-days: 2
 
@@ -847,6 +856,8 @@ jobs:
       run: |
         truncate -s 1G "$RUNNER_TEMP/blank-programs.img"
         python3 scripts/program_std_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/programs-std"
+    - name: A program record snapshots, rewinds, forks and commits
+      run: python3 scripts/world_snapshot_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/world-snapshot"
     - name: sexgate serves SFTP to the real OpenSSH client and xsh to the real xsh client, held to the key's caps
       run: python3 scripts/sexgate_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --out "$RUNNER_TEMP/sexos-runtime/sexgate"
     - name: Zebra LLM engine (pull over the network, info, OpenAI API serve)
@@ -1464,6 +1475,10 @@ jobs:
       run: |
         truncate -s 1G "$RUNNER_TEMP/blank-git.img"
         python3 scripts/git_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-git.img" --out "$RUNNER_TEMP/sexos-runtime/git"
+    - name: bottom (btm) grafts from Patchwork and runs full screen in Term (crossterm + sysinfo on SexOS)
+      run: |
+        truncate -s 1G "$RUNNER_TEMP/blank-tui-ports.img"
+        python3 scripts/tui_ports_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-tui-ports.img" --out "$RUNNER_TEMP/sexos-runtime/tui-ports"
     - name: coreutils (uutils) runs cp, head, tail, sort and wc typed in Spindle
       run: |
         truncate -s 1G "$RUNNER_TEMP/blank-coreutils.img"

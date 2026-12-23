@@ -124,7 +124,13 @@ pub fn write_object(out: &mut Vec<u8>, obj: &Object) {
         Object::Null => out.extend_from_slice(b"null"),
         Object::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
         Object::Int(i) => out.extend_from_slice(i.to_string().as_bytes()),
-        Object::Real(r) => out.extend_from_slice(fmt_num(*r).as_bytes()),
+        // Few digits where that is exact; a number read from the file keeps all of its
+        // digits when an object is rewritten (page boxes, positions).
+        Object::Real(r) => {
+            let short = fmt_num(*r);
+            let exact = !r.is_finite() || short.parse::<f64>().is_ok_and(|v| v == *r);
+            out.extend_from_slice(if exact { short } else { format!("{r}") }.as_bytes())
+        }
         Object::Str(s) => write_string(out, s),
         Object::Name(n) => write_name(out, n),
         Object::Array(a) => {

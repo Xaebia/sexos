@@ -1,0 +1,5 @@
+name=yazi
+program=yazi
+version=26.5.6
+summary=yazi: a terminal file manager with Lua plugins (in Term type ^yazi; plain yazi is Term's own)
+license=MIT

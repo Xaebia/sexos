@@ -12,6 +12,7 @@
 //! file keeps less than --min-kept percent of its facts, or all files together less than
 //! --min-total percent (defaults 0: report only).
 mod fingerprint;
+mod pdf;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -42,10 +43,11 @@ fn save_with_engine(path: &Path, bytes: &[u8]) -> Result<Vec<u8>, String> {
 
 fn run(path: &Path, out: &Path) -> Row {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
-    let kind = match name.rsplit('.').next().map(|e| e.to_ascii_lowercase()).as_deref() { Some("docx") => "Assuit", Some("xlsx") => "Spreadeagle", Some("pptx") => "Burlesque", _ => "?" };
+    let kind = match name.rsplit('.').next().map(|e| e.to_ascii_lowercase()).as_deref() { Some("docx") => "Assuit", Some("xlsx") => "Spreadeagle", Some("pptx") => "Burlesque", Some("pdf") => "Vellum", _ => "?" };
     let mut row = Row { name: name.clone(), kind, error: None, total: 0, kept: 0, cats: Vec::new(), bytes: (0, 0), ms: 0 };
     let bytes = match std::fs::read(path) { Ok(b) => b, Err(e) => { row.error = Some(e.to_string()); return row } };
     row.bytes.0 = bytes.len();
+    if kind == "Vellum" { return run_pdf(row, &bytes, out); }
     let before = match fingerprint::of(&name, &bytes) { Ok(f) => f, Err(e) => { row.error = Some(format!("reading the original: {e}")); return row } };
     let t = std::time::Instant::now();
     // An engine that panics on a file is a failed open, not a crash of the report.
@@ -60,6 +62,33 @@ fn run(path: &Path, out: &Path) -> Row {
         row.total += n;
         row.kept += n - lost.len();
         row.cats.push((cat.to_string(), n, lost, added.len()));
+    }
+    row
+}
+
+/// PDF forms: fill, save incrementally and sign with Vellum's engine, then compare what
+/// lopdf and hayro find in the result with what should be there.
+fn run_pdf(mut row: Row, bytes: &[u8], out: &Path) -> Row {
+    let t = std::time::Instant::now();
+    let filled = std::panic::catch_unwind(|| pdf::fill_and_sign(bytes)).unwrap_or_else(|_| Err(String::from("panic")));
+    row.ms = t.elapsed().as_millis();
+    let filled = match filled { Ok(f) => f, Err(e) => { row.error = Some(format!("fill/sign: {e}")); return row } };
+    row.bytes.1 = filled.saved.len();
+    let _ = std::fs::create_dir_all(out.join("saved"));
+    let _ = std::fs::write(out.join("saved").join(&row.name), &filled.saved);
+    let (before, after) = match (pdf::expected(bytes, &filled), pdf::actual(bytes, &filled)) {
+        (Ok(b), Ok(a)) => (b, a),
+        (Err(e), _) | (_, Err(e)) => { row.error = Some(e); return row }
+    };
+    for (cat, (n, lost, added)) in fingerprint::diff(&before, &after) {
+        row.total += n;
+        row.kept += n - lost.len();
+        row.cats.push((cat.to_string(), n, lost, added.len()));
+    }
+    // A field the engine refused to fill counts as lost.
+    if !filled.skipped.is_empty() {
+        row.total += filled.skipped.len();
+        row.cats.push((String::from("fill"), filled.skipped.len(), filled.skipped, 0));
     }
     row
 }
@@ -83,7 +112,7 @@ fn main() {
             f => {
                 let p = PathBuf::from(f);
                 if p.is_dir() {
-                    let mut v: Vec<PathBuf> = std::fs::read_dir(&p).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| matches!(e.to_str(), Some("docx" | "xlsx" | "pptx")))).collect();
+                    let mut v: Vec<PathBuf> = std::fs::read_dir(&p).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| matches!(e.to_str(), Some("docx" | "xlsx" | "pptx" | "pdf")))).collect();
                     v.sort();
                     files.extend(v);
                 } else { files.push(p) }

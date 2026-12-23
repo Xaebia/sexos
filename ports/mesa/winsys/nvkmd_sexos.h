@@ -47,8 +47,10 @@ NVKMD_DECL_SUBCLASS(dev, sexos);
 struct nvkmd_sexos_mem {
    struct nvkmd_mem base;
    struct sexos_nvk_mem mem;
-   struct sexos_nvk_chunk vram_chunk;
-   struct sexos_nvk_chunk *vram_chunks[1];
+   /* VRAM objects: one service allocation per 16 MiB piece, in order. */
+   struct sexos_nvk_chunk *vram_chunk;
+   struct sexos_nvk_chunk **vram_chunks;
+   uint32_t vram_count;
    bool is_vram;
 };
 NVKMD_DECL_SUBCLASS(mem, sexos);
