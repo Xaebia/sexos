@@ -175,6 +175,7 @@ pub(super) struct Service<'a> {
     time_kicks: u64,
     time_wait_ms: u64,
     time_waits: u64,
+    time_late_wakes: u64,
     behind_since: u64,
     behind_mark: u64,
 }
@@ -321,6 +322,9 @@ const PGRAPH_STATUS: u32 = 0x400700;
 const STALL_MS: u64 = 5_000;
 /// How often kick() looks at the channel's fetch state and every context's progress.
 const PROBE_MS: u64 = 1_000;
+/// Longest single sleep of a held wait or drain; the completion interrupt
+/// normally ends it sooner.
+const WAIT_SLEEP_MS: u64 = 2;
 
 impl Gpu for ServiceGpu<'_, '_, '_, '_> {
     fn exec(&mut self, _: usize, va: u64, bytes: u32, no_prefetch: bool) -> Result<(), ()> {
@@ -560,6 +564,7 @@ impl<'a> Service<'a> {
             time_kicks: 0,
             time_wait_ms: 0,
             time_waits: 0,
+            time_late_wakes: 0,
             behind_since: 0,
             behind_mark: u64::MAX,
         })
@@ -983,7 +988,7 @@ impl<'a> Service<'a> {
         let started = sex_pdx::get_ticks();
         while self.completed(k) < sealed && sex_pdx::get_ticks().wrapping_sub(started) < limit_ms {
             let _ = check_events(session, bar0, clock);
-            self.wait_step(bar0, clock, 10);
+            let _ = self.wait_step(bar0, clock, WAIT_SLEEP_MS);
         }
         self.completed(k) >= sealed
     }
@@ -1303,12 +1308,12 @@ impl<'a> Service<'a> {
         if now.wrapping_sub(self.probe_at) >= PROBE_MS {
             if self.time_kicks != 0 {
                 log!(
-                    "{} phase=time window_ms={} bind_ms={} queue_ms={} room_ms={} kicks={} wait_ms={} waits={}",
+                    "{} phase=time window_ms={} bind_ms={} queue_ms={} room_ms={} kicks={} wait_ms={} waits={} late_wakes={}",
                     LABEL, now.wrapping_sub(self.probe_at), self.time_bind_ms, self.time_queue_ms,
-                    self.time_room_ms, self.time_kicks, self.time_wait_ms, self.time_waits
+                    self.time_room_ms, self.time_kicks, self.time_wait_ms, self.time_waits, self.time_late_wakes
                 );
                 (self.time_bind_ms, self.time_queue_ms, self.time_room_ms, self.time_kicks) = (0, 0, 0, 0);
-                (self.time_wait_ms, self.time_waits) = (0, 0);
+                (self.time_wait_ms, self.time_waits, self.time_late_wakes) = (0, 0, 0);
             }
             self.probe_at = now;
             if let Some(lost) = self.probe(bar0, now, caller_pd, slot) {
@@ -1397,33 +1402,52 @@ impl<'a> Service<'a> {
 
     /// Sleep briefly for GPU completion: uses the armed Graphics non-stall MSI
     /// interrupt (5–8 µs wake) when available, otherwise `clock.wait()`.
-    fn wait_step(&mut self, bar0: &mut Bar0, clock: &mut GuardClock, max_ms: u64) -> bool {
-        if let Some(irq) = self.irq {
-            let _ = sex_pdx::sys_wait_self_ticks(max_ms.max(1));
-            let taken = device::irq_take();
-            if taken & irq.bits != 0 {
-                match irq.route.service(bar0) {
-                    Ok(NonstallService::Completed | NonstallService::Spurious) => {}
-                    Ok(NonstallService::Unexpected { top, leaves }) => {
-                        log!(
-                            "{} phase=irq_unexpected top={:#x} leaves={:#x},{:#x}; falling back to poll",
-                            LABEL, top, leaves[0], leaves[1]
-                        );
-                        let _ = device::irq_mask(n::SLOT, 0);
-                        irq.route.quiesce(bar0);
-                        self.irq = None;
-                    }
-                    Err(e) => {
-                        log!("{} phase=irq_err reason={:?}; falling back to poll", LABEL, e);
-                        let _ = device::irq_mask(n::SLOT, 0);
-                        irq.route.quiesce(bar0);
-                        self.irq = None;
-                    }
-                }
+    /// One step of a held wait: Some(timed_out) to look again, None when the
+    /// channel is unusable. An interrupt already pending is serviced without
+    /// sleeping (a completion MSI between the caller's completed() check and the
+    /// sleep used to be slept through: x17 v618, a steady 20 ms in Doom's
+    /// vkQueuePresentKHR and Fernbank's waits), and no sleep lasts longer than
+    /// WAIT_SLEEP_MS, so a lost wakeup costs at most that.
+    fn wait_step(&mut self, bar0: &mut Bar0, clock: &mut GuardClock, max_ms: u64) -> Option<bool> {
+        let Some(irq) = self.irq else {
+            // Lanes without an MSI poll; GuardClock::wait's 10 ms slice made two
+            // of them a 20 ms present (x17 v618).
+            let slept = sex_pdx::sys_wait_self_ticks(max_ms.clamp(1, WAIT_SLEEP_MS)).is_ok();
+            return (slept && clock.check().is_ok()).then_some(true);
+        };
+        let early = device::irq_take();
+        if early & irq.bits != 0 {
+            self.service_irq(bar0);
+            return Some(false);
+        }
+        let _ = sex_pdx::sys_wait_self_ticks(max_ms.clamp(1, WAIT_SLEEP_MS));
+        let taken = device::irq_take();
+        if taken & irq.bits != 0 {
+            self.service_irq(bar0);
+            return Some(false);
+        }
+        Some(true)
+    }
+
+    fn service_irq(&mut self, bar0: &mut Bar0) {
+        let Some(irq) = self.irq else { return };
+        match irq.route.service(bar0) {
+            Ok(NonstallService::Completed | NonstallService::Spurious) => {}
+            Ok(NonstallService::Unexpected { top, leaves }) => {
+                log!(
+                    "{} phase=irq_unexpected top={:#x} leaves={:#x},{:#x}; falling back to poll",
+                    LABEL, top, leaves[0], leaves[1]
+                );
+                let _ = device::irq_mask(n::SLOT, 0);
+                irq.route.quiesce(bar0);
+                self.irq = None;
             }
-            true
-        } else {
-            clock.wait().is_ok()
+            Err(e) => {
+                log!("{} phase=irq_err reason={:?}; falling back to poll", LABEL, e);
+                let _ = device::irq_mask(n::SLOT, 0);
+                irq.route.quiesce(bar0);
+                self.irq = None;
+            }
         }
     }
 
@@ -1499,9 +1523,13 @@ impl<'a> Service<'a> {
                 );
                 return v3::WAIT_AGAIN;
             }
-            let rem = WAIT_BOUND_MS.saturating_sub(elapsed).min(20);
-            if !self.wait_step(bar0, clock, rem) {
-                return v3::LOST;
+            let rem = WAIT_BOUND_MS.saturating_sub(elapsed).min(WAIT_SLEEP_MS);
+            match self.wait_step(bar0, clock, rem) {
+                None => return v3::LOST,
+                // A sleep that ran out with the point already done: the
+                // completion interrupt did not wake us (counted in phase=time).
+                Some(true) if self.completed(k) >= point => self.time_late_wakes += 1,
+                Some(_) => {}
             }
         }
     }
