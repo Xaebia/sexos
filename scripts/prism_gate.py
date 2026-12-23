@@ -197,7 +197,7 @@ def main():
    try:
     g['wait'](r'\[prism\.title\] video ok 320x240 (moving|ended t=2\.00)\n',n,240)
     # Pictures were shown, not only counted past: the player says how many when it ends.
-    shown=int(g['wait'](r'\[prism\.media\] stream=1 ended frames=(\d+) at_ms=\d+\n',n,60)[1])
+    shown=int(g['wait'](r'\[prism\.media\] stream=1 ended frames=(\d+) at_ms=\d+ ',n,60)[1])
     assert shown>=5,f'the clip ended after {shown} pictures'
    finally:
     print(f'[prism.gate] the clip was asked for with: {ranges[:12]} ({len(ranges)} asks)',flush=True);time.sleep(1);shot('prism-video')
