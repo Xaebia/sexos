@@ -22,7 +22,7 @@ use crate::sched;
 #[path = "images.rs"]
 mod images;
 pub use images::{ImageKind, ImagePair, ImageSlot};
-use crate::sm86::{self, Pred, H2, AtomOp, Cmp, Ctl, Instr, Mem, Mufu, OpR, Round, SrcR};
+use crate::sm86::{self, Fence, Pred, H2, AtomOp, Cmp, Ctl, Instr, Mem, Mufu, OpR, Round, SrcR};
 use crate::spirv::{builtin, deco, glsl, op, storage, Error, Module, EXEC_MODEL_GL_COMPUTE, EXEC_MODE_LOCAL_SIZE, GLSL_COS, GLSL_EXP, GLSL_FMA, GLSL_FMAX, GLSL_INVERSE_SQRT, GLSL_SIN, GLSL_UNPACK_HALF_2X16};
 
 /// A virtual register: a value and which 32-bit word of it.
@@ -676,14 +676,19 @@ impl Lower {
         Ok(Val::R(d))
     }
 
-    /// Whether a memory scope reaches past the workgroup (Device, QueueFamily).
-    fn gpu_scope(&self, scope: u32) -> bool {
-        !matches!(self.consts.get(&scope), Some(2..=4))
+    /// How far a memory scope reaches. CrossDevice is past what Vulkan's own shaders may
+    /// ask for; Satin's request ring uses it to talk to the CPU.
+    fn fence_scope(&self, scope: u32) -> Fence {
+        match self.consts.get(&scope) {
+            Some(0) => Fence::System,
+            Some(2..=4) => Fence::Workgroup,
+            _ => Fence::Gpu,
+        }
     }
     /// A memory fence, as ptxas writes `fence.acq_rel`.
-    fn fence(&mut self, gpu: bool) {
-        self.emit(OpR::Membar { gpu });
-        if gpu {
+    fn fence(&mut self, scope: Fence) {
+        self.emit(OpR::Membar { scope });
+        if scope != Fence::Workgroup {
             self.emit(OpR::Errbar);
             self.emit(OpR::CctlIvall);
         }
@@ -2204,12 +2209,13 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 }
             }
             op::MEMORY_BARRIER => {
-                let gpu = l.gpu_scope(arg(0)?);
-                l.fence(gpu);
+                let scope = l.fence_scope(arg(0)?);
+                l.fence(scope);
             }
             op::CONTROL_BARRIER => {
-                if l.gpu_scope(arg(1)?) {
-                    l.fence(true);
+                let scope = l.fence_scope(arg(1)?);
+                if scope != Fence::Workgroup {
+                    l.fence(scope);
                 }
                 // Inside an `if`: GLSL wants the condition the same for the whole
                 // workgroup, so every lane waits here or none does.

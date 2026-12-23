@@ -421,9 +421,18 @@ pub enum OpR<R> {
     /// Memory fence (`fence.acq_rel.cta` / `.gpu`): `MEMBAR.ALL.CTA` or `.GPU`. ptxas
     /// follows the GPU-wide one with ERRBAR and CCTL.IVALL, which drops this SM's
     /// cached global memory so later loads see what other SMs wrote.
-    Membar { gpu: bool },
+    Membar { scope: Fence },
     Errbar,
     CctlIvall,
+}
+
+/// Who must see the memory written before a fence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fence {
+    Workgroup = 0,
+    Gpu = 2,
+    /// The CPU too, while the dispatch still runs.
+    System = 3,
 }
 
 pub type Op = OpR<u8>;
@@ -766,7 +775,7 @@ impl<R: Copy> OpR<R> {
             OpR::Lds { d, addr, off } => OpR::Lds { addr: f(addr), d: f(d), off },
             OpR::Sts { addr, data, off } => OpR::Sts { addr: f(addr), data: f(data), off },
             OpR::BarSync => OpR::BarSync,
-            OpR::Membar { gpu } => OpR::Membar { gpu },
+            OpR::Membar { scope } => OpR::Membar { scope },
             OpR::Errbar => OpR::Errbar,
             OpR::CctlIvall => OpR::CctlIvall,
             OpR::Bssy { b, rel } => OpR::Bssy { b, rel },
@@ -1295,10 +1304,10 @@ pub fn encode(i: &Instr) -> u128 {
             form = 5;
             w.bit(80, true);
         }
-        Op::Membar { gpu } => {
+        Op::Membar { scope } => {
             base = 0x192;
             form = 4;
-            w.set(76, 3, if gpu { 2 } else { 0 });
+            w.set(76, 3, scope as u64);
             w.bit(79, true); // .ALL
         }
         Op::Errbar => {
@@ -1844,7 +1853,7 @@ pub fn text(i: &Instr, pc: u64) -> String {
         Op::Lds { d, addr: a, off } => alloc::format!("LDS {}, {}", reg(d), saddr(a, off)),
         Op::Sts { addr: a, data, off } => alloc::format!("STS {}, {}", saddr(a, off), reg(data)),
         Op::BarSync => "BAR.SYNC.DEFER_BLOCKING 0x0".into(),
-        Op::Membar { gpu } => alloc::format!("MEMBAR.ALL.{}", if gpu { "GPU" } else { "CTA" }),
+        Op::Membar { scope } => alloc::format!("MEMBAR.ALL.{}", ["CTA", "", "GPU", "SYS"][scope as usize]),
         Op::Errbar => "ERRBAR".into(),
         Op::CctlIvall => "CCTL.IVALL".into(),
         Op::Bssy { b, rel } => alloc::format!("BSSY B{b}, {:#x}", (pc as i64 + 16 + rel) as u64),

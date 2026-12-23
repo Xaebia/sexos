@@ -576,7 +576,7 @@ fn int64_encodings_match_ptxas() {
 /// `txq`, `sust.p`, `suld.p` and `fence.acq_rel`), control bits aside.
 #[test]
 fn image_encodings_match_ptxas() {
-    use sm86::{AtomOp, Instr, Op, TexDim, TexOp};
+    use sm86::{AtomOp, Fence, Instr, Op, TexDim, TexOp};
     let tex = |d, d2, a, b, op| Op::Tex { d, d2, a, b, cb: 0x168, op, dim: TexDim::D2, offset: false };
     let shaped = |a, b, op, dim, offset| Op::Tex { d: 4, d2: 6, a, b, cb: 0x168, op, dim, offset };
     // (instruction, low word, high word without control bits)
@@ -638,8 +638,9 @@ fn image_encodings_match_ptxas() {
         (shaped(4, 8, TexOp::Grad, TexDim::D2Array, false), 0xa0005a0804047b6c, 0x001e0f06),
         (shaped(4, 6, TexOp::Grad, TexDim::D1Array, false), 0x80005a0604047b6c, 0x001e0f06),
         // MEMBAR.ALL.CTA, MEMBAR.ALL.GPU
-        (Op::Membar { gpu: false }, 0x0000000000007992, 0x00008000),
-        (Op::Membar { gpu: true }, 0x0000000000007992, 0x0000a000),
+        (Op::Membar { scope: Fence::Workgroup }, 0x0000000000007992, 0x00008000),
+        (Op::Membar { scope: Fence::Gpu }, 0x0000000000007992, 0x0000a000),
+        (Op::Membar { scope: Fence::System }, 0x0000000000007992, 0x0000b000),
         // CCTL.IVALL
         (Op::CctlIvall, 0x00000000ff00798f, 0x02000000),
     ];

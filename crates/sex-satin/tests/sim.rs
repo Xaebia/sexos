@@ -1693,6 +1693,21 @@ fn the_compute_api_stores_and_samples_images() {
     assert_eq!(dev.queue.0.launches, 6);
 }
 
+/// Shaders ask the program for pieces of a file and log lines, in rings with room and
+/// without; places they take and leave empty are passed over.
+#[test]
+fn shaders_ask_the_program_for_things() {
+    use sex_satin::device::Device;
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = Device::new(SimQueue(Gpu::new()), VA, 4 << 20, setup).unwrap();
+    let before = dev.used();
+    let r = sex_satin::request_check::run(&mut dev, false).unwrap();
+    eprintln!("{r:?}");
+    assert_eq!((r.wrong, r.during, r.waited), (0, 0, None));
+    assert!(r.logged >= 64 && r.dropped > 0 && r.served > 576);
+    assert_eq!(dev.used(), before);
+}
+
 /// Every texture shape through the compute API: filtering, levels, layers and faces, and
 /// stores the CPU then finds where the layout says.
 #[test]

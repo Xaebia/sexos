@@ -367,7 +367,7 @@ fn cases() -> Vec<Case> {
     v
 }
 
-type RunFn<'a> = dyn Fn(usize, &[ring::Record], u64) -> Result<u64, &'static str> + 'a;
+type RunFn<'a> = dyn Fn(usize, &[ring::Record], u64, &mut dyn FnMut() -> bool) -> Result<u64, &'static str> + 'a;
 
 /// Satin's [`sex_satin::device::Queue`] over this run's loan and its v3 compute context.
 struct V3Queue<'a> {
@@ -390,12 +390,16 @@ impl sex_satin::device::Queue for V3Queue<'_> {
         for (i, w) in out.iter_mut().enumerate() { *w = unsafe { at.add(i).read_volatile() }; }
     }
     fn execute(&mut self, va: u64, words: u32) -> Result<(), &'static str> {
+        self.execute_while(va, words, &mut |_| true)
+    }
+    fn execute_while(&mut self, va: u64, words: u32, poll: &mut dyn FnMut(&mut dyn sex_satin::device::Queue) -> bool) -> Result<(), &'static str> {
         core::sync::atomic::fence(Ordering::SeqCst);
         let p = self.point;
         self.point += 1;
         let exec = ring::Record { op: ring::OP_EXEC, flags: 0, w: [va, words as u64 * 4, 0, 0, 0, 0, 0] };
         let seal = ring::Record { op: ring::OP_SEAL, flags: 0, w: [p, 0, 0, 0, 0, 0, 0] };
-        (self.run)(0, &[exec, seal], p).map(|_| ())
+        let run = self.run;
+        run(0, &[exec, seal], p, &mut || poll(self)).map(|_| ())
     }
 }
 
@@ -477,7 +481,7 @@ pub extern "C" fn _start() -> ! {
         stop("offer", "kernel");
     }
     let object = call(v3::Call::MemPin { epoch, address: base, pages: PAGES }).unwrap_or_else(|e| stop("mem_pin", e));
-    let run = |n: usize, records: &[ring::Record], point: u64| -> Result<u64, &'static str> {
+    let run_while = |n: usize, records: &[ring::Record], point: u64, poll: &mut dyn FnMut() -> bool| -> Result<u64, &'static str> {
         let (token, ring_va, status_va) = contexts[n];
         let ring = ring_va as *mut ring::Ring;
         let status = status_va as *const ring::Status;
@@ -492,6 +496,8 @@ pub extern "C" fn _start() -> ! {
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         call(v3::Call::Kick { context: token })?;
+        let kicked = sex_pdx::get_ticks();
+        while !poll() && sex_pdx::get_ticks().saturating_sub(kicked) < 5_000 { core::hint::spin_loop(); }
         let mut answer = Err("timeout");
         for _ in 0..10 {
             answer = call(v3::Call::WaitPoint { context: token, point });
@@ -505,6 +511,7 @@ pub extern "C" fn _start() -> ! {
         }
         Ok(completed)
     };
+    let run = |n: usize, records: &[ring::Record], point: u64| run_while(n, records, point, &mut || true);
     let seal = |point: u64| ring::Record { op: ring::OP_SEAL, flags: 0, w: [point, 0, 0, 0, 0, 0, 0] };
     let exec = |at: u64, n: usize| ring::Record { op: ring::OP_EXEC, flags: 0, w: [gpu(at), (n * 4) as u64, 0, 0, 0, 0, 0] };
     let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [BIND_VA, object, 0, BYTES, PTE_KIND, 0, 0] };
@@ -699,7 +706,7 @@ pub extern "C" fn _start() -> ! {
     // dispatches (c = a + b, then d = 2c + d), submitted three times.
     let api_ok = {
         let t0 = sex_pdx::get_ticks();
-        let mut q = V3Queue { base, va: BIND_VA, run: &run, point: point + 1 };
+        let mut q = V3Queue { base, va: BIND_VA, run: &run_while, point: point + 1 };
         // SAFETY: the cases are done; nothing on the GPU reads the loan any more.
         unsafe { core::ptr::write_bytes(base as *mut u8, 0, DATA_END as usize); }
         let r = satin_api(&mut q, setup);
@@ -720,7 +727,7 @@ pub extern "C" fn _start() -> ! {
     let images_ok = {
         let t0 = sex_pdx::get_ticks();
         let r = local_area.and_then(|base| {
-            let mut q = V3Queue { base, va: LOCAL_AREA_VA, run: &run, point };
+            let mut q = V3Queue { base, va: LOCAL_AREA_VA, run: &run_while, point };
             let r = sex_satin::device::Device::new(&mut q, LOCAL_AREA_VA, LOCAL_AREA_BYTES, setup)
                 .and_then(|mut dev| sex_satin::image_check::run(&mut dev))
                 .map_err(|e| {
@@ -743,7 +750,7 @@ pub extern "C" fn _start() -> ! {
     let textures_ok = {
         let t0 = sex_pdx::get_ticks();
         let r = local_area.and_then(|base| {
-            let mut q = V3Queue { base, va: LOCAL_AREA_VA, run: &run, point };
+            let mut q = V3Queue { base, va: LOCAL_AREA_VA, run: &run_while, point };
             let r = sex_satin::device::Device::new(&mut q, LOCAL_AREA_VA, LOCAL_AREA_BYTES, setup)
                 .and_then(|mut dev| sex_satin::texture_check::run(&mut dev))
                 .map_err(|e| {
@@ -770,7 +777,29 @@ pub extern "C" fn _start() -> ! {
         ok
     };
     if textures_ok { passed += 1; }
-    let total = cases.len() + 3 - skipped;
+    // Shaders that ask this program for things, and one that waits for its answer.
+    let requests_ok = {
+        let t0 = sex_pdx::get_ticks();
+        let r = local_area.and_then(|base| {
+            let mut q = V3Queue { base, va: LOCAL_AREA_VA, run: &run_while, point };
+            sex_satin::device::Device::new(&mut q, LOCAL_AREA_VA, LOCAL_AREA_BYTES, setup)
+                .and_then(|mut dev| sex_satin::request_check::run(&mut dev, true))
+                .map_err(|e| {
+                    sex_pdx::serial_record!("[bobbinsuite] case=satin_requests error={:?}", e);
+                    "device"
+                })
+        });
+        let (r, why) = match r {
+            Ok(r) => (r, "none"),
+            Err(why) => (Default::default(), why),
+        };
+        let ok = why == "none" && r.wrong == 0 && r.waited.is_some();
+        sex_pdx::serial_record!("[bobbinsuite] case=satin_requests result={} wrong={} served={} during={} logged={} skipped={} dropped={} waited={:?} error={} ms={}",
+            if ok { "pass" } else { "fail" }, r.wrong, r.served, r.during, r.logged, r.skipped, r.dropped, r.waited, why, sex_pdx::get_ticks().saturating_sub(t0));
+        ok
+    };
+    if requests_ok { passed += 1; }
+    let total = cases.len() + 4 - skipped;
     sex_pdx::serial_record!("[bobbinsuite] complete passed={}/{} skipped={} ms={}", passed, total, skipped, sex_pdx::get_ticks().saturating_sub(started));
     sex_pdx::task_finish(if passed == total { 0 } else { 3 });
 }

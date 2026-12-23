@@ -32,6 +32,8 @@ const PIECE_PAGES: u64 = v3::PIN_MAX_PAGES;
 const CALL_MS: u64 = 5000;
 /// How long a submit may run before it counts as lost.
 const WAIT_ROUNDS: u32 = 200;
+/// The longest a submit is watched before the service is asked to wait for it.
+const POLL_MS: u64 = 5_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Region {
@@ -48,6 +50,7 @@ impl Region {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Context {
     token: u64,
     ring: *mut ring::Ring,
@@ -140,7 +143,8 @@ impl Context {
     }
 
     /// Queues `records` and a seal, kicks, and waits for the seal's point.
-    fn run(&mut self, records: &[ring::Record]) -> Result<(), &'static str> {
+    /// Until then it calls `poll`, which returns true once there is nothing left to see.
+    fn run(&mut self, records: &[ring::Record], poll: &mut dyn FnMut() -> bool) -> Result<(), &'static str> {
         self.point += 1;
         let p = self.point;
         let seal = ring::Record { op: ring::OP_SEAL, flags: 0, w: [p, 0, 0, 0, 0, 0, 0] };
@@ -157,6 +161,10 @@ impl Context {
         }
         fence(Ordering::SeqCst);
         call(v3::Call::Kick { context: self.token })?;
+        let started = sex_pdx::get_ticks();
+        while !poll() && sex_pdx::get_ticks().saturating_sub(started) < POLL_MS {
+            core::hint::spin_loop();
+        }
         let mut answer = Err("timeout");
         for _ in 0..WAIT_ROUNDS {
             answer = call(v3::Call::WaitPoint { context: self.token, point: p });
@@ -195,7 +203,7 @@ impl Gpu {
 
     fn bind(&mut self, va: u64, object: u64, bytes: u64, kind: u64) -> Result<(), &'static str> {
         let r = ring::Record { op: ring::OP_BIND, flags: 0, w: [va, object, 0, bytes, kind, 0, 0] };
-        self.bind.run(&[r])
+        self.bind.run(&[r], &mut || true)
     }
 
     /// `pages` of zeroed host memory the GPU can read and write, at the next free GPU
@@ -250,7 +258,18 @@ impl Gpu {
     pub fn exec(&mut self, va: u64, words: u32) -> Result<(), &'static str> {
         fence(Ordering::SeqCst);
         let r = ring::Record { op: ring::OP_EXEC, flags: 0, w: [va, words as u64 * 4, 0, 0, 0, 0, 0] };
-        self.compute.run(&[r])
+        self.compute.run(&[r], &mut || true)
+    }
+
+    /// [`Gpu::exec`], calling `poll` while the GPU works, until it returns true.
+    pub fn exec_while(&mut self, va: u64, words: u32, poll: &mut dyn FnMut(&mut Gpu) -> bool) -> Result<(), &'static str> {
+        fence(Ordering::SeqCst);
+        let r = ring::Record { op: ring::OP_EXEC, flags: 0, w: [va, words as u64 * 4, 0, 0, 0, 0, 0] };
+        // A copy: `poll` needs the rest of `self` meanwhile.
+        let mut compute = self.compute;
+        let done = compute.run(&[r], &mut || poll(self));
+        self.compute = compute;
+        done
     }
 
     /// The CPU address of `va..va + bytes`, when it lies in one sysmem region.
@@ -259,25 +278,43 @@ impl Gpu {
     }
 }
 
-/// A [`Gpu`] as the queue of a `sex_satin::device::Device`.
-pub struct Queue(pub Gpu);
-
-impl sex_satin::device::Queue for Queue {
+impl sex_satin::device::Queue for Gpu {
     fn write(&mut self, va: u64, words: &[u32]) {
-        let at = self.0.cpu(va, words.len() as u64 * 4).expect("write outside sysmem");
+        let at = self.cpu(va, words.len() as u64 * 4).expect("write outside sysmem");
         // SAFETY: inside one of this session's zeroed, pinned host regions.
         for (i, w) in words.iter().enumerate() {
             unsafe { at.add(i).write_volatile(*w) };
         }
     }
     fn read(&mut self, va: u64, out: &mut [u32]) {
-        let at = self.0.cpu(va, out.len() as u64 * 4).expect("read outside sysmem");
+        let at = self.cpu(va, out.len() as u64 * 4).expect("read outside sysmem");
         // SAFETY: as above.
         for (i, w) in out.iter_mut().enumerate() {
             *w = unsafe { at.add(i).read_volatile() };
         }
     }
     fn execute(&mut self, va: u64, words: u32) -> Result<(), &'static str> {
+        self.exec(va, words)
+    }
+    fn execute_while(&mut self, va: u64, words: u32, poll: &mut dyn FnMut(&mut dyn sex_satin::device::Queue) -> bool) -> Result<(), &'static str> {
+        self.exec_while(va, words, &mut |g| poll(g))
+    }
+}
+
+/// A [`Gpu`] as the queue of a `sex_satin::device::Device`.
+pub struct Queue(pub Gpu);
+
+impl sex_satin::device::Queue for Queue {
+    fn write(&mut self, va: u64, words: &[u32]) {
+        self.0.write(va, words)
+    }
+    fn read(&mut self, va: u64, out: &mut [u32]) {
+        self.0.read(va, out)
+    }
+    fn execute(&mut self, va: u64, words: u32) -> Result<(), &'static str> {
         self.0.exec(va, words)
+    }
+    fn execute_while(&mut self, va: u64, words: u32, poll: &mut dyn FnMut(&mut dyn sex_satin::device::Queue) -> bool) -> Result<(), &'static str> {
+        self.0.execute_while(va, words, poll)
     }
 }

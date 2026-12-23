@@ -1160,6 +1160,8 @@ built! {
     texture_gradients,
     /// Packed and compressed formats.
     texture_formats,
+    /// Requests to the program through a ring (`requests.glsl`).
+    requests,
 }
 
 /// Subgroup operations on 32-lane warps (64 threads = 2 warps; `uint x = a[i]`,

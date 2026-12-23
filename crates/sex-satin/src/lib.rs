@@ -22,6 +22,8 @@ pub mod image_check;
 pub mod push;
 pub mod qmd;
 pub mod radeon;
+pub mod request_check;
+pub mod requests;
 pub mod ring;
 pub mod root;
 pub mod submission;

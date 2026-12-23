@@ -39,6 +39,12 @@ pub trait Queue {
     /// Runs `words` push-buffer words found at `va` and returns once the GPU has
     /// finished them (all earlier work on this queue included).
     fn execute(&mut self, va: u64, words: u32) -> Result<(), &'static str>;
+    /// `execute`, calling `poll` again and again while the GPU works, until it returns
+    /// true. A queue that cannot look while it waits never calls it.
+    fn execute_while(&mut self, va: u64, words: u32, poll: &mut dyn FnMut(&mut dyn Queue) -> bool) -> Result<(), &'static str> {
+        let _ = poll;
+        self.execute(va, words)
+    }
 }
 
 impl<T: Queue + ?Sized> Queue for &mut T {
@@ -50,6 +56,9 @@ impl<T: Queue + ?Sized> Queue for &mut T {
     }
     fn execute(&mut self, va: u64, words: u32) -> Result<(), &'static str> {
         (**self).execute(va, words)
+    }
+    fn execute_while(&mut self, va: u64, words: u32, poll: &mut dyn FnMut(&mut dyn Queue) -> bool) -> Result<(), &'static str> {
+        (**self).execute_while(va, words, poll)
     }
 }
 
@@ -404,14 +413,20 @@ impl<Q: Queue> Device<Q> {
     /// its fence word arrived. The command buffer's transient memory is freed whatever
     /// the outcome.
     pub fn submit(&mut self, c: Commands) -> Result<(), Error> {
-        let r = self.run(&c);
+        self.submit_while(c, &mut |_| {})
+    }
+
+    /// [`Device::submit`], calling `serve` while the GPU works where the queue can. Call
+    /// it once more afterwards: the last look may come before the GPU's last word.
+    pub fn submit_while(&mut self, c: Commands, serve: &mut dyn FnMut(&mut dyn Queue)) -> Result<(), Error> {
+        let r = self.run(&c, serve);
         for &(va, bytes) in &c.transient {
             let _ = self.heap.free(va, bytes);
         }
         r
     }
 
-    fn run(&mut self, c: &Commands) -> Result<(), Error> {
+    fn run(&mut self, c: &Commands, serve: &mut dyn FnMut(&mut dyn Queue)) -> Result<(), Error> {
         self.point = self.point.wrapping_add(1);
         let want = FENCE_BASE.wrapping_add(self.point);
         let mut head = [0u32; 32];
@@ -446,7 +461,13 @@ impl<Q: Queue> Device<Q> {
         let bytes = seg.len() as u64 * 4;
         let at = self.heap.alloc(bytes, SLOT_ALIGN)?;
         self.queue.write(at, &seg);
-        let r = self.queue.execute(at, seg.len() as u32);
+        let fence = self.fence;
+        let r = self.queue.execute_while(at, seg.len() as u32, &mut |q| {
+            serve(q);
+            let mut got = [0u32];
+            q.read(fence, &mut got);
+            got[0] == want
+        });
         let _ = self.heap.free(at, bytes);
         r.map_err(Error::Queue)?;
         self.set_up = true;
