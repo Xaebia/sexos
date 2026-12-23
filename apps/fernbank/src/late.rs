@@ -68,6 +68,7 @@ pub struct Late {
     /// Pictures whose sample was taken before we waited for them, and pictures shown
     /// when the GPU was already through the next frame too.
     early_taken: u32,
+    picture_early: u32,
     next_done: u32,
     since: Instant,
     since_tsc: u64,
@@ -124,6 +125,7 @@ impl Late {
             newer: 0,
             feed: Vec::new(),
             early_taken: 0,
+            picture_early: 0,
             next_done: 0,
             since: Instant::now(),
             since_tsc: tsc(),
@@ -173,6 +175,7 @@ impl Late {
             self.late.push(now.saturating_sub(t));
             self.feed.push(self.newest().map_or(0, |s| now.saturating_sub(s.tsc)));
             self.early_taken += session.late_early() as u32;
+            self.picture_early += session.picture_early() as u32;
             self.next_done += (behind > 0 && session.late_record(0).is_some()) as u32;
         }
         if self.since.elapsed() < Duration::from_secs(5) || self.early.len() < 30 {
@@ -189,10 +192,10 @@ impl Late {
         let n = self.early.len();
         let (early, late, feed) = (stat(&mut self.early), stat(&mut self.late), stat(&mut self.feed));
         let line = format!(
-            "[fpkit.late] source={} pictures={n} newer={} begin_age_ms {early} shown_age_ms {late} feed_age_ms {feed} early={} next_done={}",
-            if self.test { "swing" } else { "shell" }, self.newer, self.early_taken, self.next_done,
+            "[fpkit.late] source={} pictures={n} newer={} begin_age_ms {early} shown_age_ms {late} feed_age_ms {feed} early={} picture_early={} next_done={}",
+            if self.test { "swing" } else { "shell" }, self.newer, self.early_taken, self.picture_early, self.next_done,
         );
-        (self.newer, self.early_taken, self.next_done) = (0, 0, 0);
+        (self.newer, self.early_taken, self.picture_early, self.next_done) = (0, 0, 0, 0);
         self.since = Instant::now();
         self.since_tsc = tsc();
         Some(line)
