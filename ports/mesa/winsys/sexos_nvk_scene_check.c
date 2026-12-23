@@ -245,6 +245,7 @@ static const uint32_t scene_frag_spv[] = {
 #define SCENE_ROWS 48u
 #define SCENE_INSTANCES (1u + SCENE_COLS * SCENE_ROWS)
 #define SCENE_FRAMES 600u
+#define SCENE_PART_FRAMES 200u
 #define SCENE_TEX 256u
 #define SCENE_CLEAR UINT32_C(0xff112233)
 /* The middle of the texture, as the B8G8R8A8 target stores it. */
@@ -882,6 +883,58 @@ int main(void)
         }
     }
     const uint64_t ms_total = now_ms() - t0;
+
+    /* Where a frame's time goes: the GPU's own time and the whole round trip,
+     * for only the clears, one cube, and all of them. */
+    VkPhysicalDeviceProperties dev_props;
+    vkGetPhysicalDeviceProperties(gpu, &dev_props);
+    VkQueryPoolCreateInfo qp_info = {
+        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP,
+        .queryCount = 2,
+    };
+    VkQueryPool stamps = VK_NULL_HANDLE;
+    r = vkCreateQueryPool(device, &qp_info, NULL, &stamps);
+    if (r != VK_SUCCESS)
+        STOP(27, "query_pool", r);
+    static const uint32_t part_instances[] = { 0u, 1u, SCENE_INSTANCES / 4u, SCENE_INSTANCES };
+    for (uint32_t p = 0; p < sizeof(part_instances) / sizeof(part_instances[0]); p++) {
+        const uint32_t instances = part_instances[p];
+        uint64_t gpu_ticks = 0;
+        const uint64_t part_start = now_ms();
+        for (uint32_t f = 0; f < SCENE_PART_FRAMES; f++) {
+            r = vkBeginCommandBuffer(cmd, &begin);
+            if (r != VK_SUCCESS)
+                STOP(28, "part_begin", r);
+            vkCmdResetQueryPool(cmd, stamps, 0, 2);
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stamps, 0);
+            vkCmdBeginRenderPass(cmd, &rpb, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &dset, 0, NULL);
+            vkCmdBindVertexBuffers(cmd, 0, 1, &vertices.buffer, &zero);
+            vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+            if (instances != 0)
+                vkCmdDraw(cmd, 36, instances, 0, 0);
+            vkCmdEndRenderPass(cmd);
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stamps, 1);
+            r = vkEndCommandBuffer(cmd);
+            if (r == VK_SUCCESS)
+                r = run(device, queue, cmd, fence);
+            uint64_t t[2] = {0};
+            if (r == VK_SUCCESS)
+                r = vkGetQueryPoolResults(device, stamps, 0, 2, sizeof(t), t, sizeof(t[0]),
+                                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            if (r != VK_SUCCESS)
+                STOP(29, "part_frame", r);
+            gpu_ticks += t[1] - t[0];
+        }
+        const uint64_t part_us = (now_ms() - part_start) * 1000u / SCENE_PART_FRAMES;
+        const uint64_t gpu_us =
+            (uint64_t)((double)gpu_ticks * dev_props.limits.timestampPeriod / 1000.0) / SCENE_PART_FRAMES;
+        printf("[nvk.scene] part instances=%u frames=%u gpu_us=%" PRIu64 " frame_us=%" PRIu64 "\n",
+               instances, SCENE_PART_FRAMES, gpu_us, part_us);
+    }
+    vkDestroyQueryPool(device, stamps, NULL);
 
     const uint32_t *px = readback.map;
     const uint32_t corner = px[0];
