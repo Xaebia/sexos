@@ -526,6 +526,27 @@ impl<'a> Service<'a> {
         self.clients.iter().position(|c| c.is_some_and(|c| c.pd == caller))
     }
 
+    /// Closes every client session (their contexts drain for at most
+    /// EXIT_DRAIN_MS each, then pins, binds and the boost go), for a release the
+    /// system needs before power goes off or the machine restarts. Returns how
+    /// many sessions were closed.
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn close_all_clients(
+        &mut self,
+        session: &mut Session<'_, '_>,
+        bar0: &mut Bar0,
+        clock: &mut GuardClock,
+        why: &str,
+    ) -> usize {
+        let mut closed = 0;
+        for i in 0..MAX_CLIENTS {
+            let Some(c) = self.clients[i] else { continue };
+            self.close_session(session, bar0, clock, c.pd, why);
+            closed += 1;
+        }
+        closed
+    }
+
     pub(super) fn active_client_count(&self) -> usize {
         self.clients.iter().flatten().count()
     }

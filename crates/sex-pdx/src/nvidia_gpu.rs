@@ -90,13 +90,21 @@ pub const WAKE_STARTED: u64 = 0;
 /// The ACPI service's route to PD53, for `WAKE_OP` (BOOT grants it when both run).
 pub const ACPI_SLOT: u64 = 63;
 /// Power broker -> PD53: give the GPU back so its power can be cut. arg0 =
-/// RELEASE_VERSION, arg1 = the generation it was woken with, arg2 = 0. PD53 answers
-/// RELEASE_BUSY while it has a hold (a lit HDMI screen, an open session); otherwise it
+/// RELEASE_VERSION, arg1 = the generation it was woken with, arg2 = why
+/// (RELEASE_FOR_USER, RELEASE_FOR_OFF, RELEASE_FOR_RESTART). For USER, PD53 answers
+/// RELEASE_BUSY while it has a hold (a lit HDMI screen, an open session); for OFF and
+/// RESTART it first closes every program's GPU session. Otherwise it
 /// unloads GSP, checks WPR2 is down, calls `lease_release`, answers RELEASED and ends
 /// (the kernel starts it again, dormant). PD53 answers WAKE and RELEASE with a message
 /// of its own (type 1, arg0 = answer), not in the call's status.
 pub const RELEASE_OP: u64 = 0x4e56_524c;
 pub const RELEASE_VERSION: u64 = 1;
+/// RELEASE arg2: a person turned the GPU off (`gpu nvidia off`); open sessions refuse it.
+pub const RELEASE_FOR_USER: u64 = 0;
+/// RELEASE arg2: the system powers off; sessions are closed first.
+pub const RELEASE_FOR_OFF: u64 = 1;
+/// RELEASE arg2: the system restarts; sessions are closed first.
+pub const RELEASE_FOR_RESTART: u64 = 2;
 pub const RELEASED: u64 = 0;
 pub const RELEASE_BUSY: u64 = u64::MAX - 3;
 /// A sequence occupies 47 bits of a status receipt, below the reply tag.

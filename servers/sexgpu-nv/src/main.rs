@@ -1504,8 +1504,21 @@ fn serve_until_release(
             let holds = nvk_rt.as_ref().map_or(0, |rt| rt.service.active_client_count());
             #[cfg(not(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels"))))]
             let holds = 0usize;
-            let valid = m.arg0 == n::RELEASE_VERSION && m.arg2 == 0
+            let valid = m.arg0 == n::RELEASE_VERSION && m.arg2 <= n::RELEASE_FOR_RESTART
                 && held.is_ok_and(|s| s.held && u64::from(s.generation) == m.arg1);
+            // Power off and restart don't wait for programs: their GPU sessions are
+            // closed first (like Linux's nv_pci_shutdown tearing the driver down).
+            #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+            let holds = if valid && holds != 0 && m.arg2 != n::RELEASE_FOR_USER {
+                if let Some(rt) = nvk_rt.as_deref_mut() {
+                    let why = if m.arg2 == n::RELEASE_FOR_RESTART { "system_restart" } else { "system_off" };
+                    let closed = rt.service.close_all_clients(session, bar0, &mut rt.clock, why);
+                    log!("[nvidia.release] closed_clients={} reason={}", closed, why);
+                }
+                nvk_rt.as_ref().map_or(0, |rt| rt.service.active_client_count())
+            } else {
+                holds
+            };
             if valid && holds == 0 { return m; }
             log!("[nvidia.release] refused caller={} version={} generation={} holds={} lease={:?}",
                 m.caller_pd, m.arg0, m.arg1, holds, held);
@@ -1539,7 +1552,8 @@ fn clean_release(
     bios: &Vbios, unload: &[u8], request: sex_pdx::PdxMessage,
 ) -> ! {
     let started = sex_pdx::get_ticks();
-    log!("[nvidia.release] begin caller={} generation={}", request.caller_pd, request.arg1);
+    log!("[nvidia.release] begin caller={} generation={} reason={}", request.caller_pd, request.arg1,
+        match request.arg2 { n::RELEASE_FOR_OFF => "off", n::RELEASE_FOR_RESTART => "restart", _ => "user" });
     RELEASE_CALLER.store(request.caller_pd, core::sync::atomic::Ordering::Relaxed);
     if let Err(error) = reload::unload(session, bar0, chip, baseline, bios, unload) {
         log!("[nvidia.release] stopped reason={:?} holding=1 pool=retained", error);
