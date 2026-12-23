@@ -49,6 +49,17 @@ pub const NTDLL_UNIXLIB: u64 = 0x5E05_0001;
 pub enum WineError { NotNtdll, Cell }
 
 /// Makes a process whose module is Wine's ntdll.dll ready to be called: maps
+/// The clock fields of KUSER_SHARED_DATA, which Windows code reads without a system call
+/// (GetTickCount, timeGetTime, GetSystemTimeAsFileTime): interrupt time and system time in
+/// 100 ns units, the tick count in milliseconds. Each is {low, high, high again}. The
+/// process loop calls this at every exit, so the time is as old as the last exit.
+pub fn update_clock(p: &mut WinProcess, now_ms: u64) {
+    let triple = |v: u64| { let mut t = [0u8; 12]; t[..8].copy_from_slice(&v.to_le_bytes()); t[8..].copy_from_slice(&((v >> 32) as u32).to_le_bytes()); t };
+    let _ = p.cell.write(KUSER_VA + 0x08, &triple(now_ms * 10_000));
+    let _ = p.cell.write(KUSER_VA + 0x14, &triple(EPOCH_FILETIME + now_ms * 10_000));
+    let _ = p.cell.write(KUSER_VA + 0x320, &triple(now_ms));
+}
+
 /// KUSER_SHARED_DATA with the syscall flag and dispatcher, and fills the data exports
 /// the Unix half would (`__wine_unix_call_dispatcher`, `__wine_syscall_dispatcher`,
 /// `__wine_unixlib_handle`).
@@ -66,6 +77,7 @@ pub fn prepare_ntdll(p: &mut WinProcess) -> Result<(), WineError> {
     k[0x260..0x264].copy_from_slice(&19045u32.to_le_bytes()); // NtBuildNumber
     k[0x26A..0x26C].copy_from_slice(&0x8664u16.to_le_bytes()); // NativeProcessorArchitecture... (ImageNumberHigh)
     k[0x268..0x26A].copy_from_slice(&0x8664u16.to_le_bytes()); // ImageNumberLow
+    k[0x04..0x08].copy_from_slice(&(1u32 << 24).to_le_bytes()); // TickCountMultiplier: a tick is a millisecond
     k[KUSER_SYSTEM_CALL as usize] = 1;
     p.cell.write(KUSER_VA, &k).ok_or(WineError::Cell)?;
     p.cell.write_u64(KUSER_VA + KUSER_DISPATCHER, process::SYSCALL_DISPATCHER_VA).ok_or(WineError::Cell)?;
@@ -113,6 +125,14 @@ pub fn syscall(p: &mut WinProcess, number: u32, regs: &Regs, host: &mut impl Hos
     let mut a = [0u64; 12];
     for (i, v) in a.iter_mut().enumerate() { *v = arg(p, regs, i).unwrap_or(0); }
     if p.nt.trace { host.output(2, alloc::format!("[nt] {name}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x})\n", a[0], a[1], a[2], a[3], a[4], a[5]).as_bytes()); }
+    if let Some(outcome) = p.thread_syscall(&name, &a, host) {
+        if p.nt.trace { host.output(2, match &outcome { Outcome::Return(s) => alloc::format!("[nt]   -> {s:#x}\n"), Outcome::Switch(_) => String::from("[nt]   -> (another thread runs)\n"), _ => String::from("[nt]   -> (stop)\n") }.as_bytes()); }
+        return outcome;
+    }
+    if let Some(status) = p.file_syscall(&name, &a, host) {
+        if p.nt.trace { host.output(2, alloc::format!("[nt]   -> {status:#x}\n").as_bytes()); }
+        return Outcome::Return(status);
+    }
     let status = match name.as_str() {
         "NtAllocateVirtualMemory" => allocate(p, a[0], a[1], a[3], a[4] as u32, a[5] as u32),
         // Pages are not given back to the cell yet (no unmap): freeing succeeds and the
@@ -122,16 +142,31 @@ pub fn syscall(p: &mut WinProcess, number: u32, regs: &Regs, host: &mut impl Hos
         "NtQueryVirtualMemory" => query_memory(p, a[0], a[1], a[2] as u32, a[3], a[4], a[5]),
         "NtQuerySystemTime" => match put(p, a[0], EPOCH_FILETIME + host.now_ms() * 10_000) { Some(()) => STATUS_SUCCESS, None => STATUS_ACCESS_VIOLATION },
         "NtQueryPerformanceCounter" => {
-            let ok = put(p, a[0], host.now_ms() * 1000).is_some() && (a[1] == 0 || put(p, a[1], 1_000_000).is_some());
+            // In 100 ns units: Wine's RtlQueryPerformanceFrequency never asks, it
+            // answers 10,000,000. (A counter in microseconds made every program that
+            // times itself with it run ten times too slowly.)
+            let ok = put(p, a[0], host.now_100ns()).is_some() && (a[1] == 0 || put(p, a[1], 10_000_000).is_some());
             if ok { STATUS_SUCCESS } else { STATUS_ACCESS_VIOLATION }
         }
-        "NtClose" => { p.nt.handles.remove(&a[0]); STATUS_SUCCESS }
-        "NtYieldExecution" | "NtFlushInstructionCache" | "NtSetInformationThread" | "NtSetInformationProcess" | "NtDelayExecution" => STATUS_SUCCESS,
+        "NtClose" => { p.nt.closed(a[0]); p.nt.handles.remove(&a[0]); STATUS_SUCCESS }
+        // A second handle to the same object, in this process (there is no other).
+        "NtDuplicateObject" => {
+            let object = if a[1] == crate::threads::CURRENT_THREAD { Some(Object::Sync(p.thread().object)) } else { p.nt.handles.get(&a[1]).cloned() };
+            match object {
+                None => STATUS_INVALID_HANDLE,
+                Some(o) => {
+                    // DUPLICATE_CLOSE_SOURCE
+                    if a[6] & 1 != 0 { p.nt.handles.remove(&a[1]); }
+                    let h = p.nt.handle(o);
+                    if a[3] == 0 || p.cell.write_user(a[3], &h.to_le_bytes()).is_some() { STATUS_SUCCESS } else { p.nt.handles.remove(&h); STATUS_ACCESS_VIOLATION }
+                }
+            }
+        }
+        "NtFlushInstructionCache" | "NtSetInformationThread" | "NtSetInformationProcess" => STATUS_SUCCESS,
         // Handle 0 ends every other thread of the process (RtlExitUserProcess does that before
         // DllMain(DETACH) flushes the C runtime): with one thread there is nothing to end.
-        "NtTerminateProcess" if a[0] == 0 => STATUS_SUCCESS,
+        "NtTerminateProcess" if a[0] == 0 => { p.end_other_threads(a[1] as u32); STATUS_SUCCESS }
         "NtTerminateProcess" if a[0] == u64::MAX => return Outcome::Stop(Stop::Exited(a[1] as u32)),
-        "NtTerminateThread" if a[0] == 0 || a[0] == u64::MAX - 1 => return Outcome::Stop(Stop::Exited(a[1] as u32)),
         "NtContinue" => {
             let mut c = [0u8; crate::win32::CONTEXT_SIZE as usize];
             if p.cell.read_user(a[0], &mut c).is_none() { return Outcome::Return(STATUS_ACCESS_VIOLATION); }
@@ -140,22 +175,43 @@ pub fn syscall(p: &mut WinProcess, number: u32, regs: &Regs, host: &mut impl Hos
             return Outcome::Jump(r);
         }
         "NtOpenFile" => open_file(p, a[0], a[2], a[3], host),
-        "NtCreateFile" => if a[7] == 1 /* FILE_OPEN */ || a[7] == 3 /* FILE_OPEN_IF */ { open_file(p, a[0], a[2], a[3], host) } else { STATUS_ACCESS_DENIED },
+        "NtCreateFile" => if a[7] as u32 == 1 /* FILE_OPEN */ || a[7] as u32 == 3 /* FILE_OPEN_IF */ { open_file(p, a[0], a[2], a[3], host) } else { STATUS_ACCESS_DENIED },
         "NtQueryAttributesFile" => query_attributes(p, a[0], a[1], false),
         "NtQueryFullAttributesFile" => query_attributes(p, a[0], a[1], true),
         "NtCreateSection" => create_section(p, a[0], a[3], a[5] as u32, a[6]),
         "NtQuerySection" => query_section(p, a[0], a[1] as u32, a[2], a[3], a[4]),
-        "NtMapViewOfSection" => map_view(p, a[0], a[1], a[2], a[6]),
-        "NtUnmapViewOfSection" => STATUS_SUCCESS,
+        "NtMapViewOfSection" => map_view(p, a[0], a[1], a[2], a[5], a[6]),
+        // An image stays where it is (the cell gives no addresses back), marked as
+        // unloaded: loading its file again makes it fresh (map_view).
+        "NtUnmapViewOfSection" => {
+            if p.nt.images.iter().any(|m| m.0 == a[1]) && !p.nt.unloaded.contains(&a[1]) { p.nt.unloaded.push(a[1]); }
+            STATUS_SUCCESS
+        }
         "NtQueryInformationProcess" => query_process(p, a[0], a[1] as u32, a[2], a[3], a[4]),
         "NtQuerySystemInformation" => query_system(p, a[0] as u32, a[1], a[2], a[3]),
-        "NtOpenKeyEx" | "NtOpenKey" | "NtCreateKey" | "NtOpenSymbolicLinkObject" | "NtOpenDirectoryObject" => STATUS_OBJECT_NAME_NOT_FOUND,
+        // No registry, no object directories and no named sections another process made.
+        // The registry is the few values the host set (`NtState::registry`); nothing else is there.
+        "NtOpenKeyEx" | "NtOpenKey" => open_key(p, a[0], a[2]),
+        "NtQueryValueKey" => query_value_key(p, a[0], a[1], a[2] as u32, a[3], a[4] as u32, a[5]),
+        "NtCreateKey" | "NtOpenSymbolicLinkObject" | "NtOpenDirectoryObject" | "NtOpenSection" => STATUS_OBJECT_NAME_NOT_FOUND,
+        // Keep the display on: nothing here turns it off. The state before was "continuous".
+        "NtSetThreadExecutionState" => { let _ = put32(p, a[1], 0x8000_0000); STATUS_SUCCESS }
+        // No completion ports yet (overlapped file and socket I/O): refused, by name.
+        "NtCreateIoCompletion" => 0xC000_00BB, // STATUS_NOT_SUPPORTED
+        // The clock's step in 100 ns units: least, greatest, current. One millisecond here.
+        "NtQueryTimerResolution" => { for v in [a[0], a[1], a[2]] { let _ = put32(p, v, 10_000); } STATUS_SUCCESS }
+        "NtSetTimerResolution" => { let _ = put32(p, a[2], 10_000); STATUS_SUCCESS }
+        // Two addresses are of the same file when they lie in one mapped image
+        // (Wine's loader asks before it takes a second view for a loaded DLL).
+        "NtAreMappedFilesTheSame" => {
+            let of = |va: u64| p.nt.modules.iter().position(|&(base, size)| va >= base && va < base + size);
+            match (of(a[0]), of(a[1])) { (Some(x), Some(y)) if x == y => STATUS_SUCCESS, _ => 0xC000_00D4 } // STATUS_NOT_SAME_DEVICE
+        }
         "NtQueryDefaultLocale" => if put32(p, a[1], 0x409).is_some() { STATUS_SUCCESS } else { STATUS_ACCESS_VIOLATION },
         "NtQueryDefaultUILanguage" | "NtQueryInstallUILanguage" => if put16(p, a[0], 0x409).is_some() { STATUS_SUCCESS } else { STATUS_ACCESS_VIOLATION },
         "NtInitializeNlsFiles" => init_nls(p, a[0], a[1], a[2]),
         "NtGetNlsSectionPtr" => nls_section(p, a[0] as u32, a[1] as u32, a[3], a[4]),
         "NtWriteFile" => write_file(p, a[0], a[4], a[5], a[6] as u32, host),
-        "NtQueryInformationThread" => STATUS_INVALID_PARAMETER,
         "NtQueryInformationToken" => query_token(p, a[1] as u32, a[2], a[3], a[4]),
         "NtQueryVolumeInformationFile" => volume_info(p, a[0], a[1], a[2], a[3], a[4] as u32),
         // Console driver requests (condrv): there is no console device yet, so programs see
@@ -193,7 +249,13 @@ pub const STATUS_INVALID_ADDRESS: u64 = 0xC000_0141;
 
 /// An NT object a handle names.
 #[derive(Clone, Debug)]
-pub enum Object { File { file: usize, pos: u64 }, Directory(String), Section { file: usize, image: bool } }
+pub enum Object {
+    File { file: usize, pos: u64 }, Directory(String), Section { file: usize, image: bool },
+    /// An event, semaphore, mutant or thread: an index into `NtState::sync`.
+    Sync(usize),
+    /// A registry key by its path (`hkcu\software\wine`).
+    Key(String),
+}
 
 /// The NT side of a Wine process: its virtual files, handles and loaded images.
 #[derive(Default)]
@@ -202,11 +264,30 @@ pub struct NtState {
     pub files: Vec<(String, Vec<u8>)>,
     pub handles: alloc::collections::BTreeMap<u64, Object>,
     next_handle: u64,
+    /// Events, semaphores, mutants and threads (`threads`); handles name them by index.
+    pub sync: Vec<crate::threads::Sync>,
+    /// The registry: (key path in lower case, as `hkcu\\software\\wine`; value name in lower case; text).
+    /// Wine reads `Version` (`win7`, `win10`...) of `hkcu\\software\\wine` for the Windows version it reports.
+    pub registry: Vec<(String, String, String)>,
+    /// The waitable timers among `sync`.
+    pub timers: Vec<usize>,
+    /// Folders a program made (the others exist as the prefixes of `files`).
+    pub dirs: Vec<String>,
+    /// Files (indices into `files`) the program created or wrote: what to keep.
+    pub changed: Vec<usize>,
+    /// Paths of files the program deleted.
+    pub deleted: Vec<String>,
+    /// Handles whose file goes when they close (FILE_DELETE_ON_CLOSE).
+    pub delete_on_close: Vec<u64>,
+    /// Folder listings under way, by handle (`files::Scan`).
+    pub scans: alloc::collections::BTreeMap<u64, crate::files::Scan>,
     /// Images mapped in the cell: (base, SizeOfImage).
     pub modules: Vec<(u64, u64)>,
     /// Which file each image view came from (base, index in `files`), so a second
     /// NtMapViewOfSection of the same file returns the same view.
     pub images: Vec<(u64, usize)>,
+    /// Bases of images the program unloaded (NtUnmapViewOfSection); still mapped.
+    pub unloaded: Vec<u64>,
     pub main_image: Option<(u64, crate::pe::Image)>,
     pub main_entry: u64,
     /// NLS tables by file name, and where each is mapped once asked for.
@@ -230,11 +311,12 @@ impl NtState {
         match self.files.iter_mut().find(|f| f.0 == key) { Some(f) => f.1 = data, None => self.files.push((key, data)) }
     }
     pub fn file(&self, path: &str) -> Option<usize> { self.files.iter().position(|f| f.0 == path) }
-    fn is_dir(&self, path: &str) -> bool {
+    pub(crate) fn note_changed(&mut self, file: usize) { if !self.changed.contains(&file) { self.changed.push(file); } }
+    pub(crate) fn is_dir(&self, path: &str) -> bool {
         let p = path.trim_end_matches('\\');
-        p.len() == 2 && p.ends_with(':') || self.files.iter().any(|f| f.0.len() > p.len() + 1 && f.0.starts_with(p) && f.0.as_bytes()[p.len()] == b'\\')
+        p.len() == 2 && p.ends_with(':') || self.dirs.iter().any(|d| d == p || (d.len() > p.len() && d.starts_with(p) && d.as_bytes()[p.len()] == b'\\')) || self.files.iter().any(|f| f.0.len() > p.len() + 1 && f.0.starts_with(p) && f.0.as_bytes()[p.len()] == b'\\')
     }
-    fn handle(&mut self, o: Object) -> u64 {
+    pub(crate) fn handle(&mut self, o: Object) -> u64 {
         if self.next_handle == 0 { self.next_handle = 0x100; }
         let h = self.next_handle;
         self.next_handle += 4;
@@ -247,7 +329,7 @@ fn put32(p: &mut WinProcess, va: u64, v: u32) -> Option<()> { p.cell.write_user(
 fn put16(p: &mut WinProcess, va: u64, v: u16) -> Option<()> { p.cell.write_user(va, &v.to_le_bytes()) }
 
 /// A UNICODE_STRING at `va`, as Rust text.
-fn unicode_string(p: &WinProcess, va: u64) -> Option<String> {
+pub(crate) fn unicode_string(p: &WinProcess, va: u64) -> Option<String> {
     let mut h = [0u8; 16];
     p.cell.read_user(va, &mut h)?;
     let len = u16::from_le_bytes([h[0], h[1]]) as usize;
@@ -258,8 +340,53 @@ fn unicode_string(p: &WinProcess, va: u64) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
+/// NtOpenKey: a key is there when the host set a value in it or below it.
+fn open_key(p: &mut WinProcess, handle_ptr: u64, oa: u64) -> u64 {
+    let (Some(root), Some(name_va)) = (get(p, oa + 8), get(p, oa + 16)) else { return STATUS_ACCESS_VIOLATION };
+    let Some(name) = unicode_string(p, name_va) else { return STATUS_ACCESS_VIOLATION };
+    let name = name.to_lowercase();
+    let path = match p.nt.handles.get(&root) {
+        Some(Object::Key(k)) => alloc::format!("{k}\\{}", name.trim_matches('\\')),
+        // `\Registry\User\<sid>` is the current user's tree, `\Registry\Machine` the machine's.
+        _ => match name.strip_prefix("\\registry\\user\\") {
+            Some(rest) => alloc::format!("hkcu{}", rest.find('\\').map_or("", |i| &rest[i..])),
+            None => match name.strip_prefix("\\registry\\machine") {
+                Some(rest) => alloc::format!("hklm{rest}"),
+                // No root and no full path: Wine could not open the user's key (the cell has
+                // no user tokens) and asks relative to it all the same.
+                None if !name.starts_with('\\') => alloc::format!("hkcu\\{name}"),
+                None => return STATUS_OBJECT_NAME_NOT_FOUND,
+            },
+        },
+    };
+    let path = String::from(path.trim_end_matches('\\'));
+    let there = p.nt.registry.iter().any(|(k, _, _)| k == &path || (k.starts_with(path.as_str()) && k.as_bytes().get(path.len()) == Some(&b'\\')));
+    if !there { return STATUS_OBJECT_NAME_NOT_FOUND; }
+    let h = p.nt.handle(Object::Key(path));
+    if put(p, handle_ptr, h).is_none() { return STATUS_ACCESS_VIOLATION; }
+    STATUS_SUCCESS
+}
+
+/// NtQueryValueKey, class KeyValuePartialInformation (2): a text value (REG_SZ).
+fn query_value_key(p: &mut WinProcess, key: u64, name_va: u64, class: u32, out: u64, len: u32, result_len: u64) -> u64 {
+    let Some(Object::Key(path)) = p.nt.handles.get(&key).cloned() else { return STATUS_INVALID_HANDLE };
+    let Some(name) = unicode_string(p, name_va) else { return STATUS_ACCESS_VIOLATION };
+    let name = name.to_lowercase();
+    let Some(text) = p.nt.registry.iter().find(|(k, v, _)| k == &path && v == &name).map(|e| e.2.clone()) else { return STATUS_OBJECT_NAME_NOT_FOUND };
+    if class != 2 { return STATUS_INVALID_PARAMETER; }
+    // TitleIndex, Type (REG_SZ = 1), DataLength, then the text with its end mark.
+    let data: Vec<u8> = text.encode_utf16().chain(Some(0)).flat_map(|u| u.to_le_bytes()).collect();
+    let mut b = Vec::with_capacity(12 + data.len());
+    b.extend_from_slice(&0u32.to_le_bytes()); b.extend_from_slice(&1u32.to_le_bytes()); b.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    b.extend_from_slice(&data);
+    if result_len != 0 { let _ = put32(p, result_len, b.len() as u32); }
+    if (len as usize) < b.len() { return 0x8000_0005; } // STATUS_BUFFER_OVERFLOW
+    if p.cell.write_user(out, &b).is_none() { return STATUS_ACCESS_VIOLATION; }
+    STATUS_SUCCESS
+}
+
 /// The normalized path an OBJECT_ATTRIBUTES names (RootDirectory joined).
-fn object_path(p: &WinProcess, oa: u64) -> Option<String> {
+pub(crate) fn object_path(p: &WinProcess, oa: u64) -> Option<String> {
     let root = get(p, oa + 8)?;
     let name = unicode_string(p, get(p, oa + 16)?)?;
     let base = match p.nt.handles.get(&root) { Some(Object::Directory(d)) => alloc::format!("{}\\", d.trim_end_matches('\\')), _ => String::new() };
@@ -350,10 +477,10 @@ fn query_section(p: &mut WinProcess, section: u64, class: u32, buf: u64, len: u6
 /// NtMapViewOfSection(section, process, *base, zero_bits, commit, *offset, *view_size, ...)
 /// for image sections: the image is laid out and relocated in the host, like Wine's
 /// Unix half does, at its preferred base when free.
-fn map_view(p: &mut WinProcess, section: u64, process: u64, base_ptr: u64, size_ptr: u64) -> u64 {
+fn map_view(p: &mut WinProcess, section: u64, process: u64, base_ptr: u64, offset_ptr: u64, size_ptr: u64) -> u64 {
     if process != u64::MAX { return STATUS_INVALID_HANDLE; }
     let Some(Object::Section { file, image }) = p.nt.handles.get(&section).cloned() else { return STATUS_INVALID_HANDLE };
-    if !image { return STATUS_NOT_IMPLEMENTED; }
+    if !image { return p.map_data_view(file, base_ptr, offset_ptr, size_ptr); }
     let data = p.nt.files[file].1.clone();
     let Ok(img) = crate::pe::Image::parse(&data) else { return STATUS_INVALID_IMAGE_FORMAT };
     let size = (img.size_of_image as u64).next_multiple_of(PAGE);
@@ -362,6 +489,12 @@ fn map_view(p: &mut WinProcess, section: u64, process: u64, base_ptr: u64, size_
         // same view again. Another image at the same preferred base is relocated below.
         let _ = put(p, base_ptr, b);
         let _ = put(p, size_ptr, size);
+        // Unloaded since: a new life, with the file's own data and nothing of the last.
+        if let Some(i) = p.nt.unloaded.iter().position(|&u| u == b) {
+            p.nt.unloaded.swap_remove(i);
+            if p.refresh_image(&data, b).is_err() { return STATUS_NO_MEMORY; }
+            return if b != img.preferred_base { STATUS_IMAGE_NOT_AT_BASE } else { STATUS_SUCCESS };
+        }
         return STATUS_SUCCESS;
     }
     let mut base = img.preferred_base;
@@ -462,6 +595,13 @@ fn query_process(p: &mut WinProcess, process: u64, class: u32, buf: u64, len: u6
             let file = p.nt.files.iter().find(|f| f.0.ends_with(".exe")).map(|f| f.1.clone()).unwrap_or_default();
             image_information(&img, &file, base).to_vec()
         }
+        1 => { // SystemProcessorInformation: one x86-64 processor
+            let mut b = alloc::vec![0u8; 12];
+            b[0..2].copy_from_slice(&9u16.to_le_bytes()); // PROCESSOR_ARCHITECTURE_AMD64
+            b[2..4].copy_from_slice(&6u16.to_le_bytes()); // level (family)
+            b[6..8].copy_from_slice(&1u16.to_le_bytes()); // MaximumProcessors
+            b
+        }
         _ => return STATUS_INVALID_INFO_CLASS,
     };
     if len < out.len() as u64 { return STATUS_INFO_LENGTH_MISMATCH; }
@@ -484,6 +624,13 @@ fn query_system(p: &mut WinProcess, class: u32, buf: u64, len: u64, ret: u64) ->
             b[40..48].copy_from_slice(&crate::cell::USER_TOP.to_le_bytes());
             b[48..56].copy_from_slice(&1u64.to_le_bytes()); // ActiveProcessorsAffinityMask
             b[56] = 1; // NumberOfProcessors
+            b
+        }
+        1 => { // SystemProcessorInformation: one x86-64 processor
+            let mut b = alloc::vec![0u8; 12];
+            b[0..2].copy_from_slice(&9u16.to_le_bytes()); // PROCESSOR_ARCHITECTURE_AMD64
+            b[2..4].copy_from_slice(&6u16.to_le_bytes()); // level (family)
+            b[6..8].copy_from_slice(&1u16.to_le_bytes()); // MaximumProcessors
             b
         }
         _ => return STATUS_INVALID_INFO_CLASS,
@@ -568,6 +715,13 @@ fn volume_info(p: &mut WinProcess, handle: u64, iosb: u64, buf: u64, len: u64, c
             b[0..4].copy_from_slice(&(if stream { 0x11u32 } else { 7 }).to_le_bytes());
             b
         }
+        1 => { // SystemProcessorInformation: one x86-64 processor
+            let mut b = alloc::vec![0u8; 12];
+            b[0..2].copy_from_slice(&9u16.to_le_bytes()); // PROCESSOR_ARCHITECTURE_AMD64
+            b[2..4].copy_from_slice(&6u16.to_le_bytes()); // level (family)
+            b[6..8].copy_from_slice(&1u16.to_le_bytes()); // MaximumProcessors
+            b
+        }
         _ => return STATUS_INVALID_INFO_CLASS,
     };
     if len < out.len() as u64 { return STATUS_INFO_LENGTH_MISMATCH; }
@@ -632,7 +786,8 @@ pub fn unix_call(p: &mut WinProcess, regs: &Regs, host: &mut impl Host) -> Outco
             1 => return Outcome::Return(0xC000_0001), // STATUS_UNSUCCESSFUL
             2 => {
                 let (Some(s), Some(n)) = (get(p, args), get(p, args + 8)) else { return Outcome::Return(STATUS_ACCESS_VIOLATION) };
-                let mut b = alloc::vec![0u8; (n as usize).min(4096)];
+                // The length is an `unsigned int`: the upper half of its slot is not the program's.
+                let mut b = alloc::vec![0u8; (n as u32 as usize).min(4096)];
                 if p.cell.read_user(s, &mut b).is_some() { host.output(2, &b); }
                 return Outcome::Return(STATUS_SUCCESS);
             }

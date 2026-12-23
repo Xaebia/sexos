@@ -219,7 +219,11 @@ main(void)
    assert(f.va_start == UINT64_C(0x120000000) && f.va_end == UINT64_C(1) << 38);
    assert(f.replay_start == UINT64_C(1) << 38 && f.replay_end == UINT64_C(1) << 39);
    assert(!strcmp(f.device_name, "NVIDIA GeForce RTX 3070 Laptop GPU"));
-   assert(s->open(s->user, &f) == SEXOS_NVK_BUSY); /* one session per program */
+   /* A second Vulkan instance of the program shares the session. */
+   struct sexos_nvk_device_facts f2;
+   assert(s->open(s->user, &f2) == SEXOS_NVK_OK && f2.epoch == EPOCH && f2.device_id == 0x24dd);
+   s->close(s->user);
+   assert(m.open); /* the first holder still has it */
 
    /* Two contexts; the ring writer runs on the lent pages. */
    struct sexos_nvk3_ring *ring[2];
