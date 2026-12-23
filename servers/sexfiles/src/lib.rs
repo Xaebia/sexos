@@ -4,6 +4,7 @@ extern crate alloc;
 extern crate spin;
 
 mod defer_queue;
+mod reply_queue;
 pub mod pdx;
 pub mod vfs;
 pub mod spindle_history;

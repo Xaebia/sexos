@@ -194,6 +194,10 @@ DISKFS_SECTOR_WRITE_SOURCE="$TEST_DIR/sector_write.rs" DOCUMENT_EXTENT_SOURCE="$
 "$TEST_DIR/document-extent" --test-threads=1
 rustc --edition=2021 --test tests/sexfiles_deferred.rs -o "$TEST_DIR/deferred"
 "$TEST_DIR/deferred"
+rustc --edition=2021 --test tests/sexfiles_replies.rs -o "$TEST_DIR/replies"
+"$TEST_DIR/replies"
+# The exit is acknowledged only after what the run was owed is gone.
+grep -q 'fs_service::forget_replies(notice.target_pd)' servers/sexfiles/src/trampoline.rs
 python3 - "$TEST_DIR" <<'PYSTAMP'
 from pathlib import Path
 import subprocess,sys
