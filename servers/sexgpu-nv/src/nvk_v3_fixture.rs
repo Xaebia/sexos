@@ -1069,6 +1069,21 @@ impl<'a> Service<'a> {
                         let already_boosted = self.clients[idx].is_some_and(|c| c.boosted);
                         if !already_boosted {
                             let ok = if BOOSTS.load(Ordering::Relaxed) == 0 {
+                                // NVIDIA's driver tells GSP-RM AC or battery at init on
+                                // laptops; GSP picks its clock and power policy from it.
+                                // The ACPI service reports it (POWER_SOURCE_OP). Not told
+                                // yet: leave GSP's own default.
+                                let source = crate::POWER_SOURCE.load(core::sync::atomic::Ordering::Relaxed);
+                                if source != crate::POWER_UNKNOWN {
+                                    let on_ac = source == crate::POWER_AC;
+                                    let src = session.set_power_source(bar0, clock, on_ac);
+                                    log!(
+                                        "{} phase=power_source ac={} caller={} result={:?}",
+                                        LABEL, on_ac as u8, m.caller_pd, src
+                                    );
+                                } else {
+                                    log!("{} phase=power_source unknown caller={}", LABEL, m.caller_pd);
+                                }
                                 let res = session.set_perf_boost(
                                     bar0,
                                     clock,
@@ -1079,6 +1094,15 @@ impl<'a> Service<'a> {
                                     "{} phase=perf_boost state=on caller={} result={:?}",
                                     LABEL, m.caller_pd, res
                                 );
+                                // Read-only: is GSP holding the clocks at the RATED_TDP
+                                // point (about base clock)? x17 v625 ran at 1000-1121 MHz
+                                // at every load.
+                                let st = session.rated_tdp_status(bar0, clock);
+                                log!("[nvidia.perf.rated_tdp] status={:?}", st);
+                                for client in 0..sex_gpu_nv::rm::RATED_TDP_CLIENTS {
+                                    let a = session.rated_tdp_control(bar0, clock, client);
+                                    log!("[nvidia.perf.rated_tdp] client={} input={:?}", client, a);
+                                }
                                 res.is_ok()
                             } else {
                                 true

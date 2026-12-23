@@ -114,6 +114,15 @@ pub const RELEASE_OP: u64 = 0x4e56_524c;
 pub const RELEASE_VERSION: u64 = 1;
 pub const RELEASED: u64 = 0;
 pub const RELEASE_BUSY: u64 = u64::MAX - 3;
+/// ACPI service -> PD53: the laptop's power source, sent when it changes and again
+/// every minute (PD53 may start after it). arg0 = POWER_SOURCE_VERSION, arg1 =
+/// POWER_SOURCE_AC or POWER_SOURCE_BATTERY, arg2 = 0. PD53 keeps it and tells GSP-RM
+/// (`NV2080_CTRL_CMD_PERF_SET_POWERSTATE`), which picks its clock and power policy from
+/// it; it answers one word (type 1 message): 0 told, 1 kept for the next GSP session.
+pub const POWER_SOURCE_OP: u64 = 0x4e56_5053;
+pub const POWER_SOURCE_VERSION: u64 = 1;
+pub const POWER_SOURCE_BATTERY: u64 = 0;
+pub const POWER_SOURCE_AC: u64 = 1;
 /// A sequence occupies 47 bits of a status receipt, below the reply tag.
 pub const SWEEP_MAX_SEQUENCE: u64 = (1 << 47) - 1;
 const SWEEP_STATUS_TAG: u64 = 1 << 63;
