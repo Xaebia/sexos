@@ -83,12 +83,39 @@ impl Book {
 
     /// Opens a docx, doc, odt, rtf, html, md or txt file.
     pub fn open(path: &str) -> Result<Book, String> {
+        // Validate zip/XML safety bounds on unencrypted OOXML .docx packages before opening.
+        if path.to_ascii_lowercase().ends_with(".docx") {
+            if let Ok(mut file) = std::fs::File::open(path) {
+                let mut sig = [0u8; 4];
+                if file.read_exact(&mut sig).is_ok() && sig == *b"PK\x03\x04" {
+                    let bytes = std::fs::read(path).map_err(|e| format!("Could not read {path}: {e}"))?;
+                    crate::docx_revisions::validate_docx_bytes(&bytes)?;
+                    return Self::open_bytes(path, &bytes);
+                }
+            }
+        }
         let (doc, _) = wordcraft_engine::io::open_path_with(Path::new(path), None)?;
         let mut session = Session::new(doc);
         session.path = Some(path.into());
         session.dirty = false;
         #[allow(unused_mut)] // the SexOS build loads the app-owned dictionary below
         let mut book = Book { session, path: path.to_string(), edits: 0, note_return: None };
+        #[cfg(target_os = "hermit")]
+        book.load_dictionary(Path::new(Self::DICTIONARY));
+        Ok(book)
+    }
+
+    /// Opens an in-memory document (validating `.docx` zip/XML safety bounds first).
+    pub fn open_bytes(name: &str, bytes: &[u8]) -> Result<Book, String> {
+        if name.to_ascii_lowercase().ends_with(".docx") && bytes.starts_with(b"PK\x03\x04") {
+            crate::docx_revisions::validate_docx_bytes(bytes)?;
+        }
+        let doc = wordcraft_engine::io::open_bytes(name, bytes)?;
+        let mut session = Session::new(doc);
+        session.path = Some(name.into());
+        session.dirty = false;
+        #[allow(unused_mut)]
+        let mut book = Book { session, path: name.to_string(), edits: 0, note_return: None };
         #[cfg(target_os = "hermit")]
         book.load_dictionary(Path::new(Self::DICTIONARY));
         Ok(book)
@@ -1052,6 +1079,82 @@ impl Book {
     /// Extracts the hierarchical H1..H6 document outline with jump targets.
     pub fn outline(&self) -> Vec<crate::outline_export::OutlineNode> {
         crate::outline_export::extract_outline(&self.session.doc)
+    }
+
+    /// Returns whether WordCraft Track Changes is currently enabled on this document.
+    pub fn track_changes(&self) -> bool { self.session.doc.settings.track_changes }
+
+    /// Toggles Track Changes on or off and returns the new state.
+    pub fn toggle_track_changes(&mut self) -> Result<bool, String> {
+        let r = self.run("review.trackChanges", json!({}))?;
+        Ok(r["value"].as_bool().unwrap_or(self.session.doc.settings.track_changes))
+    }
+
+    /// Accepts the tracked change at the caret/selection.
+    pub fn accept_change(&mut self) -> Result<(), String> {
+        self.run("review.accept", json!({ "next": true })).map(|_| ())
+    }
+
+    /// Rejects the tracked change at the caret/selection.
+    pub fn reject_change(&mut self) -> Result<(), String> {
+        self.run("review.reject", json!({ "next": true })).map(|_| ())
+    }
+
+    /// Accepts every tracked change in the document.
+    pub fn accept_all_changes(&mut self) -> Result<(), String> {
+        self.run("review.acceptAll", json!({})).map(|_| ())
+    }
+
+    /// Rejects every tracked change in the document.
+    pub fn reject_all_changes(&mut self) -> Result<(), String> {
+        self.run("review.rejectAll", json!({})).map(|_| ())
+    }
+
+    /// Moves selection to the next or previous tracked change.
+    pub fn step_change(&mut self, next: bool) -> Result<(), String> {
+        self.run(if next { "review.nextChange" } else { "review.previousChange" }, json!({})).map(|_| ())
+    }
+
+    /// Adds an anchored comment at the current selection (or word at caret).
+    pub fn add_comment(&mut self, text: &str) -> Result<u32, String> {
+        let clean = crate::docx_revisions::validate_comment_text(text)?;
+        let r = self.run("review.newComment", json!({ "text": clean }))?;
+        r["id"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| "Comment returned no ID".into())
+    }
+
+    /// Replaces the text of an existing comment (or reply) by ID.
+    pub fn edit_comment(&mut self, id: u32, text: &str) -> Result<(), String> {
+        let clean = crate::docx_revisions::validate_comment_text(text)?;
+        self.run("review.editComment", json!({ "id": id, "text": clean })).map(|_| ())
+    }
+
+    /// Replaces the text of the comment anchored at the caret.
+    pub fn edit_comment_at_caret(&mut self, text: &str) -> Result<u32, String> {
+        let clean = crate::docx_revisions::validate_comment_text(text)?;
+        let id = wordcraft_engine::cmd::review::comment_range_at_caret(&self.session)
+            .ok_or_else(|| "Place the caret inside a comment range first".to_string())?;
+        self.run("review.editComment", json!({ "id": id, "text": clean }))?;
+        Ok(id)
+    }
+
+    /// Deletes a comment (and its reply thread) by ID.
+    pub fn delete_comment(&mut self, id: u32) -> Result<(), String> {
+        self.run("review.deleteComment", json!({ "id": id })).map(|_| ())
+    }
+
+    /// Deletes the comment anchored at the caret (and its reply thread).
+    pub fn delete_comment_at_caret(&mut self) -> Result<(), String> {
+        self.run("review.deleteComment", json!({})).map(|_| ())
+    }
+
+    /// Lists all tracked changes via WordCraft's `review.changes` command.
+    pub fn revisions_summary(&mut self) -> Result<Value, String> {
+        self.run("review.changes", json!({}))
+    }
+
+    /// Lists all comments via WordCraft's `review.comments` command.
+    pub fn comments_summary(&mut self) -> Result<Value, String> {
+        self.run("review.comments", json!({}))
     }
 
     /// Computes live document statistics (words, chars, paragraphs, reading time).
@@ -3025,6 +3128,42 @@ mod tests {
         let mut again = Book::blank(&temp("manager-reopen.docx"));
         again.load_dictionary(Path::new(&path));
         assert!(!again.dictionary_words().contains(&word.to_string()));
+    }
+
+    #[test]
+    fn docx_revisions_and_comments_round_trip_selftest() {
+        let r = crate::docx_revisions::run_docx_revisions_selftest().expect("selftest should pass");
+        assert!(r.ins >= 1 && r.del >= 1 && r.prop_changes >= 2 && r.comments >= 3);
+        assert!(r.xml_escaped && r.accepted_ok && r.rejected_ok && r.dos_rejected);
+
+        let fixture = crate::docx_revisions::build_fixture_docx().unwrap();
+        let mut book = Book::open_bytes("review-api.docx", &fixture).unwrap();
+        assert!(book.track_changes());
+        assert_eq!(book.toggle_track_changes().unwrap(), false);
+        assert_eq!(book.toggle_track_changes().unwrap(), true);
+        let revs = book.revisions_summary().unwrap();
+        assert!(!revs.is_null());
+        let comments = book.comments_summary().unwrap();
+        assert!(!comments.is_null());
+        book.step_change(true).unwrap();
+        book.step_change(false).unwrap();
+    }
+
+    #[test]
+    fn docx_revisions_rejects_malicious_payloads() {
+        // Oversized comment rejected
+        let mut book = Book::blank(&temp("bad-comment.docx"));
+        let too_long = "x".repeat(crate::docx_revisions::MAX_COMMENT_CHARS + 1);
+        assert!(book.add_comment(&too_long).is_err());
+        assert!(book.add_comment("   ").is_err());
+        assert!(book.add_comment("nul\0byte").is_err());
+
+        // Zip/DTD payload rejected before opening
+        assert!(crate::docx_revisions::reject_dtd_payload(
+            br#"<!DOCTYPE foo [<!ENTITY x "y">]>"#,
+            "word/comments.xml"
+        ).is_err());
+        assert!(crate::docx_revisions::validate_docx_bytes(b"not a zip").is_err());
     }
 
 }

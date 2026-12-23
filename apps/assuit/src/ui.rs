@@ -179,6 +179,10 @@ pub(crate) enum Ask {
     Contents(String),
     /// Ctrl+Shift+K: document proofing language.
     Language(String),
+    /// Review › New Comment: anchored comment text for selection or word at caret.
+    Comment(String),
+    /// Review › Edit Comment: replacement text for the comment anchored at caret.
+    CommentEdit(String),
 }
 
 /// Unsaved changes are copied aside after this long without a key (milliseconds).
@@ -527,6 +531,8 @@ impl Ui {
                 Ask::Link(link) => format!("Link: {link}_   {}", said("Edit address here, Ctrl+A clears it; optional display text follows a space")),
                 Ask::Contents(action) => format!("Contents: {action}_   {}", said("insert 1–9 heading levels, update, or remove")),
                 Ask::Language(lang) => format!("Default proofing language: {lang}_   {}", said("English, installed ll-RR dictionary, or none (DOCX); applies to selection")),
+                Ask::Comment(text) => format!("New comment: {text}_   {}", said("Enter adds a comment on the selection or word")),
+                Ask::CommentEdit(text) => format!("Edit comment: {text}_   {}", said("Enter updates the comment at the caret")),
             }
         } else if let Some((styles, at)) = &self.table_gallery {
             format!("Table styles: {} of {}  ·  {}", at + 1, styles.len(), styles[*at].name)
@@ -672,7 +678,7 @@ impl Ui {
     fn ask_key(&mut self, key: Key) {
         let Some(ask) = &mut self.ask else { return };
         let link_prompt = matches!(ask, Ask::Link(_));
-        let text = match ask { Ask::Open(t) | Ask::SaveAs(t) | Ask::GoTo(t) | Ask::Table(t) | Ask::TableEdit(t) | Ask::List(t) | Ask::Picture(t) | Ask::PictureAlt(t) | Ask::PictureWidth(t) | Ask::PictureCrop(t) | Ask::PictureWrap(t) | Ask::PrintRange(t) | Ask::Paper(t) | Ask::Margins(t) | Ask::PageNumbers(t) | Ask::SectionRunning(t) | Ask::Spacing(t) | Ask::Indents(t) | Ask::Footnote(t) | Ask::Endnote(t) | Ask::NoteConvert(t) | Ask::NoteOptions(t) | Ask::Link(t) | Ask::Contents(t) | Ask::Language(t) => t };
+        let text = match ask { Ask::Open(t) | Ask::SaveAs(t) | Ask::GoTo(t) | Ask::Table(t) | Ask::TableEdit(t) | Ask::List(t) | Ask::Picture(t) | Ask::PictureAlt(t) | Ask::PictureWidth(t) | Ask::PictureCrop(t) | Ask::PictureWrap(t) | Ask::PrintRange(t) | Ask::Paper(t) | Ask::Margins(t) | Ask::PageNumbers(t) | Ask::SectionRunning(t) | Ask::Spacing(t) | Ask::Indents(t) | Ask::Footnote(t) | Ask::Endnote(t) | Ask::NoteConvert(t) | Ask::NoteOptions(t) | Ask::Link(t) | Ask::Contents(t) | Ask::Language(t) | Ask::Comment(t) | Ask::CommentEdit(t) => t };
         match key.code {
             code::ESC => { self.ask = None; self.message.clear(); return; }
             code::BACKSPACE => { text.pop(); self.message.clear(); return; }
@@ -992,6 +998,28 @@ impl Ui {
                     self.invalidate();
                     sex_std::record(&format!("[assuit.contents] {typed}"));
                     self.message = format!("Table of contents: {typed}");
+                }
+                Err(e) => self.message = e,
+            }
+            return;
+        }
+        if matches!(ask, Ask::Comment(_)) {
+            match self.book.add_comment(&typed) {
+                Ok(id) => {
+                    self.ask = None;
+                    self.invalidate();
+                    self.message = format!("Added comment {id}");
+                }
+                Err(e) => self.message = e,
+            }
+            return;
+        }
+        if matches!(ask, Ask::CommentEdit(_)) {
+            match self.book.edit_comment_at_caret(&typed) {
+                Ok(id) => {
+                    self.ask = None;
+                    self.invalidate();
+                    self.message = format!("Updated comment {id}");
                 }
                 Err(e) => self.message = e,
             }
@@ -1687,6 +1715,58 @@ impl Ui {
             Act::App(chrome::NEW) => {
                 if self.book.dirty() { self.unsaved = Some(Then::New); self.draw(window); false }
                 else { self.new_document(); self.draw(window); false }
+            }
+            Act::App(chrome::TRACK_CHANGES) => {
+                match self.book.toggle_track_changes() {
+                    Ok(on) => self.message = if on { "Track Changes on".into() } else { "Track Changes off".into() },
+                    Err(e) => self.message = e,
+                }
+                self.invalidate(); self.draw(window); false
+            }
+            Act::App(chrome::NEW_COMMENT) => { self.ask = Some(Ask::Comment(String::new())); self.draw(window); false }
+            Act::App(chrome::EDIT_COMMENT) => { self.ask = Some(Ask::CommentEdit(String::new())); self.draw(window); false }
+            Act::App(chrome::DELETE_COMMENT) => {
+                match self.book.delete_comment_at_caret() {
+                    Ok(()) => self.message = "Deleted comment".into(),
+                    Err(e) => self.message = e,
+                }
+                self.invalidate(); self.draw(window); false
+            }
+            Act::App(chrome::PREV_CHANGE) => {
+                if let Err(e) = self.book.step_change(false) { self.message = e; }
+                self.invalidate(); self.draw(window); false
+            }
+            Act::App(chrome::NEXT_CHANGE) => {
+                if let Err(e) = self.book.step_change(true) { self.message = e; }
+                self.invalidate(); self.draw(window); false
+            }
+            Act::App(chrome::ACCEPT_CHANGE) => {
+                match self.book.accept_change() {
+                    Ok(()) => self.message = "Accepted change".into(),
+                    Err(e) => self.message = e,
+                }
+                self.invalidate(); self.draw(window); false
+            }
+            Act::App(chrome::REJECT_CHANGE) => {
+                match self.book.reject_change() {
+                    Ok(()) => self.message = "Rejected change".into(),
+                    Err(e) => self.message = e,
+                }
+                self.invalidate(); self.draw(window); false
+            }
+            Act::App(chrome::ACCEPT_ALL_CHANGES) => {
+                match self.book.accept_all_changes() {
+                    Ok(()) => self.message = "Accepted all changes".into(),
+                    Err(e) => self.message = e,
+                }
+                self.invalidate(); self.draw(window); false
+            }
+            Act::App(chrome::REJECT_ALL_CHANGES) => {
+                match self.book.reject_all_changes() {
+                    Ok(()) => self.message = "Rejected all changes".into(),
+                    Err(e) => self.message = e,
+                }
+                self.invalidate(); self.draw(window); false
             }
             Act::Key(..) => match chrome::key_for(act) { Some(key) => self.on_key(key, window), None => false },
             Act::App(_) => false,

@@ -27,6 +27,7 @@ mod ai_writing_assist;
 mod book;
 mod comments_track;
 mod crdt_doc;
+mod docx_revisions;
 mod outline_export;
 #[cfg(target_os = "hermit")]
 mod chrome;
@@ -43,6 +44,23 @@ const MARK: &[u8] = include_bytes!("../../../assets/brand/sexos-lips-badge-64.pn
 
 #[cfg(target_os = "hermit")]
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--docx-revisions-selftest") {
+        match docx_revisions::run_docx_revisions_selftest() {
+            Ok(r) => {
+                sex_std::record(&format!(
+                    "[assuit.docx.revisions.selftest] ok=1 ins={} del={} prop_changes={} comments={} xml_escaped={} accepted={} rejected={} dos_rejected={} bytes={}",
+                    r.ins, r.del, r.prop_changes, r.comments,
+                    r.xml_escaped as u8, r.accepted_ok as u8, r.rejected_ok as u8,
+                    r.dos_rejected as u8, r.bytes
+                ));
+                std::process::exit(0);
+            }
+            Err(e) => {
+                sex_std::record(&format!("[assuit.docx.revisions.selftest] ok=0 error={e}"));
+                std::process::exit(1);
+            }
+        }
+    }
     let name = std::env::args().nth(1).unwrap_or_else(|| {
         if std::fs::metadata("welcome.docx").is_err() {
             if let Err(e) = std::fs::write("welcome.docx", WELCOME) { eprintln!("Could not write welcome.docx: {e}"); }
