@@ -34,3 +34,6 @@ Open: the copy could go away if the GPU service mapped Shell's page into the pro
 address space. `sexos_nvk_window_present_bgra` drops pictures that come within 16 ms of the
 last, which can add up to 16 ms; the check uses the new `sexos_nvk_window_show_bgra`.
 No game uses the latch yet.
+
+## Shell's pages, fixed after v625
+`Page` was 2112 bytes, so Shell's row N started at N * 2112 instead of N * 4096: only row 0 got its samples (`source=shell measured=0` on v625; the Leather gate shows it in QEMU). `Page` is now aligned and sized to 4096, asserted, with a test.
