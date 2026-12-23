@@ -10,11 +10,11 @@
 
 use alloc::vec::Vec;
 
-use crate::device::{Bound, Buffer, Commands, Device, Error, Image, Layout, Queue};
-use crate::draw::{self, Area, Index, State, Surface, Targets, PIXEL, VERTEX};
+use crate::device::{Bound, Buffer, Commands, Device, Error, Image, Layout, Queue, SamplerSlot};
+use crate::draw::{self, Area, Index, Samples, State, Surface, Targets, PIXEL, VERTEX};
 use crate::image;
 use crate::push::{self, Push};
-use sex_bobbin::{Kernel, Options};
+use sex_bobbin::{samples, Kernel, Options};
 
 /// One stage in GPU memory: its header, then its code.
 struct Program {
@@ -86,6 +86,15 @@ pub struct Pass<'a> {
     pub colors: &'a [Color<'a>],
     pub depth: Option<Attachment<'a>>,
     pub clear_depth: Option<f32>,
+    /// With [`Samples::Four`], edges come out smooth once [`Commands::resolve`] has made
+    /// one pixel of every four texels.
+    pub samples: Samples,
+}
+
+/// What [`Commands::resolve`] draws with.
+pub struct Resolver {
+    pipeline: GraphicsPipeline,
+    sampler: SamplerSlot,
 }
 
 /// `vkCmdDraw`, or `vkCmdDrawIndexed` with a buffer of indices.
@@ -126,6 +135,22 @@ impl<Q: Queue> Device<Q> {
         Ok(self.heap.free(p.fragment.at, p.fragment.bytes)?)
     }
 
+    pub fn create_resolver(&mut self) -> Result<Resolver, Error> {
+        let pipeline = self.create_graphics_pipeline(&samples::resolve_vert(), &samples::resolve_frag(), State::default())?;
+        match self.create_sampler(&image::Sampler { linear: true, ..image::Sampler::NEAREST }) {
+            Ok(sampler) => Ok(Resolver { pipeline, sampler }),
+            Err(e) => {
+                self.destroy_graphics_pipeline(pipeline)?;
+                Err(e)
+            }
+        }
+    }
+
+    pub fn destroy_resolver(&mut self, r: Resolver) -> Result<(), Error> {
+        self.destroy_sampler(r.sampler);
+        self.destroy_graphics_pipeline(r.pipeline)
+    }
+
     fn program(&mut self, kernel: Kernel) -> Result<Program, Error> {
         let (at, bytes) = self.upload_code(&kernel.header, &kernel.bytes)?;
         Ok(Program { kernel, at, bytes })
@@ -141,7 +166,7 @@ impl Commands {
         if self.dispatches > 0 {
             self.barrier()?;
         }
-        let mut t = Targets { depth: pass.depth.map(|a| a.surface()).transpose()?, clear_depth: pass.clear_depth, ..Targets::default() };
+        let mut t = Targets { depth: pass.depth.map(|a| a.surface()).transpose()?, clear_depth: pass.clear_depth, samples: pass.samples, ..Targets::default() };
         if pass.colors.len() > draw::COLORS {
             return Err(Error::Pass);
         }
@@ -200,6 +225,18 @@ impl Commands {
             }
             draw::draw(pb, indexed, d.first, d.count, d.instances)
         })
+    }
+
+    /// `vkCmdResolveImage`, averaging: a picture of [`Samples::Four`] into one half as wide
+    /// and half as high. Not inside a pass. The format is one a sampler can blend.
+    pub fn resolve<Q: Queue>(&mut self, dev: &mut Device<Q>, r: &Resolver, from: &Image, to: Attachment) -> Result<(), Error> {
+        let (big, small) = (Attachment::from(from).surface()?, to.surface()?);
+        if (big.width, big.height) != (2 * small.width, 2 * small.height) {
+            return Err(image::Error::Size.into());
+        }
+        self.begin(&Pass { colors: &[Color { target: to, clear: None }], ..Pass::default() })?;
+        self.draw(dev, &r.pipeline, &[&[Bound::Combined(from, &r.sampler)]], &[], Draw::vertices(3))?;
+        self.end()
     }
 
     /// Ends the pass; later work sees what it drew.

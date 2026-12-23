@@ -772,8 +772,8 @@ pub extern "C" fn _start() -> ! {
             Err(why) => (Default::default(), why),
         };
         let ok = why == "none" && r.total() == 0;
-        sex_pdx::serial_record!("[bobbinsuite] case=satin_triangles result={} scene={} depth={} posters={} linear={} targets={} error={} ms={}",
-            if ok { "pass" } else { "fail" }, r.scene, r.depth, r.posters, r.linear, r.targets, why, sex_pdx::get_ticks().saturating_sub(t0));
+        sex_pdx::serial_record!("[bobbinsuite] case=satin_triangles result={} scene={} depth={} posters={} linear={} targets={} samples={} resolved={} error={} ms={}",
+            if ok { "pass" } else { "fail" }, r.scene, r.depth, r.posters, r.linear, r.targets, r.samples, r.resolved, why, sex_pdx::get_ticks().saturating_sub(t0));
         ok
     };
     if drawing_ok { passed += 1; }

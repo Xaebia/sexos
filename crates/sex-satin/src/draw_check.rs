@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later OR MIT
-//! Four small pictures drawn through [`crate::render`] and compared, pixel by pixel, with
+//! Five small pictures drawn through [`crate::render`] and compared, pixel by pixel, with
 //! what Vulkan's rules say must be there. Used by the simulator's tests and on the x17.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::device::{Bound, Buffer, Device, Error, Image, Queue};
-use crate::draw::{Area, Blend, Compare, Cull, Index, State, COLORS};
+use crate::draw::{Area, Blend, Compare, Cull, Index, Samples, State, COLORS};
 use crate::image::{Format, Sampler};
 use crate::render::{Color, Draw, Pass};
 use crate::tiled::Shape;
@@ -79,28 +79,25 @@ fn words(corners: &[Corner], size: [f64; 2]) -> Vec<u32> {
     out
 }
 
-/// The weights of a front's corners at a pixel's middle, if the pixel is the triangle's:
+/// The weights of a front's corners at a place, and whether the place is the triangle's:
 /// one on an edge belongs to the triangle below or to the right of it.
-fn weights(t: &[Corner; 3], x: u32, y: u32) -> Option<[f64; 3]> {
-    let p = [f64::from(x) + 0.5, f64::from(y) + 0.5];
+fn weights(t: &[Corner; 3], p: [f64; 2]) -> Option<([f64; 3], bool)> {
     // Twice the area of p, a, b; positive when the three go clockwise as seen.
     let side = |a: [f64; 2], b: [f64; 2]| (a[0] - p[0]) * (b[1] - p[1]) - (b[0] - p[0]) * (a[1] - p[1]);
     let area = (t[1].at[0] - t[0].at[0]) * (t[2].at[1] - t[0].at[1]) - (t[2].at[0] - t[0].at[0]) * (t[1].at[1] - t[0].at[1]);
     if area >= 0.0 {
         return None;
     }
-    let mut out = [0.0; 3];
+    let (mut out, mut inside) = ([0.0; 3], true);
     for k in 0..3 {
         // Seen counterclockwise: from b to a goes clockwise.
         let (a, b) = (t[(k + 1) % 3].at, t[(k + 2) % 3].at);
         let e = -side(a, b);
         let owns = (a[1] == b[1] && a[0] > b[0]) || a[1] < b[1];
-        if e < 0.0 || e == 0.0 && !owns {
-            return None;
-        }
+        inside &= e > 0.0 || e == 0.0 && owns;
         out[k] = e / -area;
     }
-    Some(out)
+    Some((out, inside))
 }
 
 /// What a pixel must hold: red, green, blue, alpha, and its depth. `None` where a hair's
@@ -109,10 +106,18 @@ type Pixel = Option<([f64; 4], f64)>;
 
 /// A pixel after the first `count` triangles.
 fn scene_pixel(x: u32, y: u32, count: usize) -> Pixel {
+    scene_sample(x, y, [0.5; 2], count)
+}
+
+/// The same at one place of the pixel. The shader still sees the pixel's middle, even
+/// where that is not the triangle's.
+fn scene_sample(x: u32, y: u32, at: [f64; 2], count: usize) -> Pixel {
+    let [middle, place] = [[0.5; 2], at].map(|p| [f64::from(x) + p[0], f64::from(y) + p[1]]);
     let (mut color, mut depth) = (CLEAR, 1.0);
     for (n, t) in scene().iter().take(count).enumerate() {
-        let Some(b) = weights(t, x, y) else { continue };
-        let z: f64 = (0..3).map(|k| b[k] * t[k].z).sum();
+        let (Some((here, true)), Some((b, _))) = (weights(t, place), weights(t, middle)) else { continue };
+        let deep = |b: [f64; 3]| (0..3).map(|k| b[k] * t[k].z).sum::<f64>();
+        let z = deep(here);
         let over_w: f64 = (0..3).map(|k| b[k] / t[k].w).sum();
         let spread = |v: &dyn Fn(&Corner) -> f64| (0..3).map(|k| b[k] / t[k].w * v(&t[k])).sum::<f64>() / over_w;
         let place = [spread(&|c| c.place[0]), spread(&|c| c.place[1])];
@@ -125,7 +130,7 @@ fn scene_pixel(x: u32, y: u32, count: usize) -> Pixel {
         }
         depth = z;
         let part = |v: u32| f64::from(v % 8) / 8.0 + 0.0625;
-        color = if n == 1 { [part(x), part(y), z, 1.0] } else { [spread(&|c| c.color[0]), spread(&|c| c.color[1]), spread(&|c| c.color[2]), 1.0] };
+        color = if n == 1 { [part(x), part(y), deep(b), 1.0] } else { [spread(&|c| c.color[0]), spread(&|c| c.color[1]), spread(&|c| c.color[2]), 1.0] };
     }
     Some((color, depth))
 }
@@ -160,11 +165,15 @@ pub struct Wrong {
     /// Pixels wrong in any of four color targets of different formats drawn at once, or
     /// in the depth the shader made.
     pub targets: usize,
+    /// The first picture with four samples a pixel: wrong samples, then pixels that are
+    /// not the middle of theirs.
+    pub samples: usize,
+    pub resolved: usize,
 }
 
 impl Wrong {
     pub fn total(&self) -> usize {
-        self.scene + self.depth + self.posters + self.linear + self.targets
+        self.scene + self.depth + self.posters + self.linear + self.targets + self.samples + self.resolved
     }
 }
 
@@ -227,7 +236,7 @@ pub fn run<Q: Queue>(dev: &mut Device<Q>) -> Result<Wrong, Error> {
     let poster_pipe = dev.create_graphics_pipeline(&samples::scene_vert(), &samples::poster_frag(), glass)?;
 
     let mut c = dev.commands();
-    c.begin(&Pass { colors: &[on(&first)], depth: Some((&depth).into()), clear_depth: Some(1.0) })?;
+    c.begin(&Pass { colors: &[on(&first)], depth: Some((&depth).into()), clear_depth: Some(1.0), ..Pass::default() })?;
     c.draw(dev, &scene_pipe, &[&[Bound::Buffer(&vertices)]], &push(0), Draw::vertices(12))?;
     c.end()?;
     c.begin(&Pass { colors: &[on(&second)], ..Pass::default() })?;
@@ -262,16 +271,43 @@ pub fn run<Q: Queue>(dev: &mut Device<Q>) -> Result<Wrong, Error> {
     wrong.posters = compare(&got, |x, y| Some(poster_pixel(x, y, &drawn)));
     let mut row = vec![0u32; got.len() / 4];
     read_linear(dev, &third, &mut row)?;
-    let got: Vec<u8> = row.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut got: Vec<u8> = row.iter().flat_map(|w| w.to_le_bytes()).collect();
     wrong.linear = compare(&got, |x, y| scene_pixel(x, y, 1).map(|p| p.0));
 
+    let [smooth, smooth_depth] = [rgba8, float].map(|f| dev.create_texture(picture(1, [2 * WIDTH, 2 * HEIGHT], f)));
+    let (smooth, smooth_depth) = (smooth?, smooth_depth?);
+    let resolver = dev.create_resolver()?;
+    let mut c = dev.commands();
+    c.begin(&Pass { colors: &[on(&smooth)], depth: Some((&smooth_depth).into()), clear_depth: Some(1.0), samples: Samples::Four })?;
+    c.draw(dev, &scene_pipe, &[&[Bound::Buffer(&vertices)]], &push(0), Draw::vertices(12))?;
+    c.end()?;
+    c.resolve(dev, &resolver, &smooth, (&first).into())?;
+    dev.submit(c)?;
+    let mut each = vec![0u8; 4 * got.len()];
+    dev.read_level(&smooth, 0, 0, &mut each)?;
+    dev.read_level(&first, 0, 0, &mut got)?;
+    for (i, px) in got.chunks_exact(4).enumerate() {
+        let (x, y) = (i as u32 % WIDTH, i as u32 / WIDTH);
+        let mut sum = [0u32; 4];
+        for (n, at) in [[0.375, 0.125], [0.875, 0.375], [0.125, 0.625], [0.625, 0.875]].into_iter().enumerate() {
+            let n = n as u32;
+            let texel = &each[4 * ((2 * y + n / 2) * 2 * WIDTH + 2 * x + n % 2) as usize..][..4];
+            (0..4).for_each(|c| sum[c] += u32::from(texel[c]));
+            // A color past the triangle's own is cut to what the format holds.
+            let bad = |want: [f64; 4]| (0..4).any(|c| !near(f64::from(texel[c]), want[c].clamp(0.0, 1.0) * 255.0, 1.51));
+            wrong.samples += scene_sample(x, y, at, 4).is_some_and(|w| bad(w.0)) as usize;
+        }
+        wrong.resolved += (0..4).any(|c| !near(f64::from(px[c]), f64::from(sum[c]) / 4.0, 1.51)) as usize;
+    }
+
+    dev.destroy_resolver(resolver)?;
     dev.destroy_graphics_pipeline(scene_pipe)?;
     dev.destroy_graphics_pipeline(poster_pipe)?;
     dev.destroy_sampler(sampler);
     for b in [vertices, indices] {
         dev.destroy_buffer(b)?;
     }
-    for i in [first, depth, second, third, levels] {
+    for i in [first, depth, second, third, levels, smooth, smooth_depth] {
         dev.destroy_image(i)?;
     }
     wrong.targets = targets(dev)?;
@@ -303,7 +339,7 @@ fn targets<Q: Queue>(dev: &mut Device<Q>) -> Result<usize, Error> {
     let clears = [[0f32, 0.2, 0.0, 0.0].map(f32::to_bits), [1f32, -2.0, 0.5, 8.0].map(f32::to_bits), [7, u32::MAX, 0, 0], [3f32.to_bits(); 4]];
     let colors: [Color; 4] = core::array::from_fn(|k| Color { target: (&images[k]).into(), clear: Some(clears[k]) });
     let mut c = dev.commands();
-    c.begin(&Pass { colors: &colors, depth: Some((&images[4]).into()), clear_depth: Some(1.0) })?;
+    c.begin(&Pass { colors: &colors, depth: Some((&images[4]).into()), clear_depth: Some(1.0), ..Pass::default() })?;
     c.draw(dev, &pipe, &[&[Bound::Buffer(&vertices)]], &push(0), Draw { first: 1, count: 6, instances: 2, indices: Some((&indices, Index::U16)) })?;
     c.end()?;
     dev.submit(c)?;

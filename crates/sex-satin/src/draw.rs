@@ -194,8 +194,11 @@ pub struct Slot {
 
 const F1: u32 = 0x3f80_0000;
 const POLICY_EVICT_NORMAL: u32 = 1 << 4;
-/// Every sample where a single one is: the pixel's middle, 8/16 each way.
+/// Where the samples are, in sixteenths of a pixel, x before y from the lowest bits up.
+/// A single one is in the pixel's middle, four where Vulkan's standard has them: (6, 2),
+/// (14, 6), (2, 10) and (10, 14).
 const CENTERS: u32 = 0x8888_8888;
+const FOUR: u32 = 0xeaa2_6e26;
 
 /// State that no Satin draw changes; (method, value).
 pub const FIXED: &[(u32, u32)] = &[
@@ -250,8 +253,7 @@ pub const FIXED: &[(u32, u32)] = &[
     (SET_ANTI_ALIASED_POINT, 0),
     (SET_FILL_VIA_TRIANGLE, 0),
     (SET_POLY_SMOOTH, 0),
-    // One sample per pixel, one pass.
-    (SET_ANTI_ALIAS, 0),
+    // One pass, whatever the number of samples: the shader runs once a pixel.
     (SET_ANTI_ALIAS_ENABLE, 1),
     (SET_HYBRID_ANTI_ALIAS_CONTROL, 1),
     (SET_ANTI_ALIAS_ALPHA_CONTROL, 0),
@@ -314,7 +316,6 @@ pub fn setup(p: &mut Push, local: Option<(u64, u64, u32)>) -> Result<(), Error> 
     p.inc(s, SET_FRONT_POLYGON_MODE, &[0x1b02; 2])?; // FILL, front and back
     p.inc(s, SET_POLY_OFFSET_POINT, &[0; 3])?;
     p.inc(s, SET_SAMPLE_MASK_X0_Y0, &[0xffff; 4])?;
-    p.inc(s, SET_ANTI_ALIAS_SAMPLE_POSITIONS, &[CENTERS; 4])?;
     p.inc(s, SET_COLOR_COMPRESSION, &[0; 8])?;
     p.inc(s, SET_ROOT_TABLE_VISIBILITY, &[0; 8])?;
     for i in 0..16 {
@@ -397,10 +398,21 @@ pub struct Targets {
     /// Words of each color to start from: floats, or integers for integer formats.
     pub clear_colors: [Option<[u32; 4]>; COLORS],
     pub clear_depth: Option<f32>,
+    pub samples: Samples,
+}
+
+/// How many places of a pixel a triangle's edge and depth are looked at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Samples {
+    #[default]
+    One,
+    /// The targets are twice as wide and twice as high as the picture; sample n of a pixel
+    /// is the texel n % 2 to the right and n / 2 down.
+    Four,
 }
 
 impl Targets {
-    /// The area every target covers.
+    /// The area every target covers, in texels.
     pub fn size(&self) -> Option<(u32, u32)> {
         self.colors.iter().flatten().chain(&self.depth).map(|s| (s.width, s.height)).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
     }
@@ -410,7 +422,21 @@ impl Targets {
 pub fn begin(p: &mut Push, t: &Targets) -> Result<(), Error> {
     let s = SUBC_3D;
     let bad = Error::FieldOutOfRange("render target");
-    let (width, height) = t.size().ok_or(bad)?;
+    let (width, height) = match (t.size().ok_or(bad)?, t.samples) {
+        (all, Samples::One) => all,
+        ((w, h), Samples::Four) => {
+            // Texels that belong to no pixel would stay as they are.
+            let mut each = t.colors.iter().flatten().chain(&t.depth);
+            if each.any(|s| s.width % 2 != 0 || s.height % 2 != 0 || s.tiled.is_none()) {
+                return Err(bad);
+            }
+            (w / 2, h / 2)
+        }
+    };
+    // MODE_1X1 or MODE_2X2.
+    let (mode, places) = if t.samples == Samples::Four { (2, FOUR) } else { (0, CENTERS) };
+    p.inc(s, SET_ANTI_ALIAS, &[mode])?;
+    p.inc(s, SET_ANTI_ALIAS_SAMPLE_POSITIONS, &[places; 4])?;
     // Vertices, constants and code the CPU or an earlier dispatch wrote.
     p.inc(s, INVALIDATE_SHADER_CACHES_NO_WFI, &[crate::push::INVALIDATE_NO_WFI_ALL])?;
     let count = t.colors.iter().rposition(Option::is_some).map_or(0, |last| last + 1);

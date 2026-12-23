@@ -80,3 +80,11 @@ fn colors_leave_in_the_order_of_their_locations() {
         assert!(k.regs >= 16);
     }
 }
+
+#[test]
+fn the_resolve_shaders_compile() {
+    let (v, f) = compile_pair(&samples::resolve_vert(), &samples::resolve_frag(), &Options::default()).unwrap();
+    keep("resolve_vert", &v);
+    keep("resolve_frag", &f);
+    assert_eq!((v.io.outputs.len(), f.io.colors), (4, 1));
+}

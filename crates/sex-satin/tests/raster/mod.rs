@@ -279,6 +279,18 @@ fn surface(e: &Engine) -> [std::ops::Range<u32>; 2] {
     })
 }
 
+/// The samples of a pixel: where each is, in 256ths, and its place among the texels.
+fn samples(e: &Engine) -> Vec<([i64; 2], [u32; 2])> {
+    let count = match e.get(m::SET_ANTI_ALIAS) {
+        0 => 1,
+        2 => 4,
+        mode => panic!("sample layout {mode} is not simulated"),
+    };
+    let places = e.get(m::SET_ANTI_ALIAS_SAMPLE_POSITIONS);
+    assert!((1..4).all(|k| e.get(m::SET_ANTI_ALIAS_SAMPLE_POSITIONS + 4 * k) == places));
+    (0..count).map(|n| ([0, 4].map(|b| i64::from(places >> (8 * n + b) & 15) * 16), [n & 1, n >> 1])).collect()
+}
+
 fn write_mask(e: &Engine, i: u32) -> u32 {
     let one = e.get(m::SET_SINGLE_CT_WRITE_CONTROL) == 1;
     e.get(m::SET_CT_WRITE + if one { 0 } else { 4 * i })
@@ -292,6 +304,9 @@ fn clear(gpu: &mut Gpu, what: u32) {
     let i = what >> 6 & 0xf;
     let (c, z) = (Target::color(e, i), Target::depth(e));
     let mask = write_mask(e, i);
+    // The rectangle counts pixels.
+    let side = if samples(e).len() == 4 { 2 } else { 1 };
+    let [xs, ys] = [xs, ys].map(|r| r.start * side..r.end * side);
     if what >> 2 & 0xf != 0 {
         assert_eq!((what >> 2 & 0xf, mask), (0xf, 0x1111));
         let c = c.expect("a color to clear");
@@ -343,7 +358,9 @@ fn draw_all(gpu: &mut Gpu, indexed: bool) {
         (m::SET_LOGIC_OP, 0),
         (m::SET_WINDOW_ORIGIN, 0),
         (m::SET_WINDOW_OFFSET_X, 0),
-        (m::SET_ANTI_ALIAS, 0),
+        (m::SET_ANTI_ALIAS_ENABLE, 1),
+        (m::SET_HYBRID_ANTI_ALIAS_CONTROL, 1),
+        (m::SET_SAMPLE_MASK_X0_Y0, 0xffff),
         (m::SET_CT_MRT_ENABLE, 1),
         (m::SET_VIEWPORT_SCALE_OFFSET, 1),
         (m::SET_FRONT_POLYGON_MODE, 0x1b02),
@@ -429,8 +446,8 @@ fn triangle(gpu: &mut Gpu, env: &Env, corners: [BTreeMap<u32, u32>; 3]) {
         limits.extend([4, 8].map(|k| span(e.get(m::SET_SCISSOR_ENABLE + k))));
     }
     let allowed = |x: i64, y: i64| limits.chunks(2).all(|l| l[0].contains(&(x as u32)) && l[1].contains(&(y as u32))) && x >= 0 && y >= 0;
-    let inside = |x: i64, y: i64| -> (bool, [f32; 3]) {
-        let p = [x * 256 + 128, y * 256 + 128];
+    let inside = |x: i64, y: i64, at_pixel: [i64; 2]| -> (bool, [f32; 3]) {
+        let p = [x * 256 + at_pixel[0], y * 256 + at_pixel[1]];
         let mut all = true;
         let w = core::array::from_fn(|k| {
             let (a, b) = (at[(k + 1) % 3], at[(k + 2) % 3]);
@@ -443,6 +460,8 @@ fn triangle(gpu: &mut Gpu, env: &Env, corners: [BTreeMap<u32, u32>; 3]) {
         (all, w)
     };
     let (colors, depth) = (Target::colors(e), Target::depth(e));
+    let samples = samples(e);
+    let scale = if samples.len() == 4 { 2 } else { 1 };
     let bounds = |i: usize| {
         let all = at.map(|p| p[i]);
         let (low, high) = (all.iter().min().unwrap() >> 8, all.iter().max().unwrap() >> 8);
@@ -451,36 +470,45 @@ fn triangle(gpu: &mut Gpu, env: &Env, corners: [BTreeMap<u32, u32>; 3]) {
     for y in bounds(1) {
         for x in bounds(0) {
             let places = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)];
-            let covered = places.map(|(x, y)| inside(x, y).0 && allowed(x, y));
-            if covered == [false; 4] {
+            // Each sample's depth, where the triangle has it.
+            let covered = places.map(|(x, y)| -> Vec<Option<f32>> {
+                let one = |s: &([i64; 2], [u32; 2])| {
+                    let (yes, w) = inside(x, y, s.0);
+                    (yes && allowed(x, y)).then(|| (0..3).map(|k| w[k] * z[k]).sum())
+                };
+                samples.iter().map(one).collect()
+            });
+            if covered.iter().flatten().all(Option::is_none) {
                 continue;
             }
             let mut ths: Vec<Th> = Vec::new();
             for (lane, (x, y)) in places.into_iter().enumerate() {
-                let weights = inside(x, y).1;
+                let weights = inside(x, y, [128; 2]).1;
                 let near = (0..3).map(|k| weights[k] * z[k]).sum();
                 let p = Pixel { corners: corners.clone(), weights, depth: near, front, at: [x as f32 + 0.5, y as f32 + 0.5], ..Pixel::default() };
                 ths.push(thread(env, lane as u32, p));
             }
             gpu.threads(env, &mut ths, &mut []);
             for (lane, t) in ths.iter().enumerate() {
-                if covered[lane] && !t.pixel.killed {
-                    output(gpu, env, t, places[lane], &colors, depth.as_ref());
+                let (x, y) = (places[lane].0 as u32, places[lane].1 as u32);
+                for (s, near) in samples.iter().zip(&covered[lane]) {
+                    if let (Some(near), false) = (near, t.pixel.killed) {
+                        output(gpu, env, t, *near, [x * scale + s.1[0], y * scale + s.1[1]], &colors, depth.as_ref());
+                    }
                 }
             }
         }
     }
 }
 
-/// Depth test, blending and the writes of one pixel.
-fn output(gpu: &mut Gpu, env: &Env, t: &Th, (x, y): (i64, i64), colors: &[Option<Target>], depth: Option<&Target>) {
-    let (x, y) = (x as u32, y as u32);
+/// Depth test, blending and the writes of one sample, at a texel of the targets.
+fn output(gpu: &mut Gpu, env: &Env, t: &Th, near: f32, [x, y]: [u32; 2], colors: &[Option<Target>], depth: Option<&Target>) {
     let e = &gpu.engine3d;
     let header = env.header.as_ref().unwrap();
     let mask = header.bits(576, 32);
     let own_depth = header.bits(609, 1) == 1;
     assert_eq!(e.get(m::SET_ZCULL_BOUNDS), if own_depth { 0x11 } else { 0 });
-    let z = if own_depth { f32::from_bits(t.r[mask.count_ones() as usize + 1]).clamp(0.0, 1.0) } else { t.pixel.depth };
+    let z = if own_depth { f32::from_bits(t.r[mask.count_ones() as usize + 1]).clamp(0.0, 1.0) } else { near };
     if e.get(m::SET_DEPTH_TEST) == 1 {
         let d = depth.expect("a depth target to test");
         let (at, func, write) = (d.at(x, y), e.get(m::SET_DEPTH_FUNC), e.get(m::SET_DEPTH_WRITE) == 1);
@@ -554,7 +582,7 @@ fn triangles_come_out_as_vulkan_says() {
         assert_eq!(draw_check::run(&mut dev).unwrap(), draw_check::Wrong::default());
         assert_eq!(dev.used(), before, "all memory back");
     }
-    assert_eq!(dev.queue.0.engine3d.draws, 10);
+    assert_eq!(dev.queue.0.engine3d.draws, 14);
 }
 
 /// The same for a pipeline that draws.
