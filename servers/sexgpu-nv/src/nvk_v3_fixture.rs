@@ -768,6 +768,15 @@ impl<'a> Service<'a> {
                         let already_boosted = self.clients[idx].is_some_and(|c| c.boosted);
                         if !already_boosted {
                             let ok = if self.boost_clients == 0 {
+                                // GSP-RM keeps a laptop's clocks on its battery policy
+                                // until told the power source (NVIDIA's driver does this
+                                // at init). Guess, to be proven on the x17: AC always;
+                                // follow sexacpi's AC state once it reaches this service.
+                                let src = session.set_power_source(bar0, clock, true);
+                                log!(
+                                    "{} phase=power_source ac=1 caller={} result={:?}",
+                                    LABEL, m.caller_pd, src
+                                );
                                 let res = session.set_perf_boost(
                                     bar0,
                                     clock,
