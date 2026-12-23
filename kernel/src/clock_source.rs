@@ -32,7 +32,11 @@ unsafe fn snapshot()->w::Raw{
 /// it survives a warm reset and the power button. Values stay valid BCD. Never waits long:
 /// the restart path calls it with interrupts off while other cores run.
 const MARK_TAG:u8=0x57;
+/// Off until x17 boots show the firmware leaves these bytes alone ([`alarm_bytes`] is logged
+/// every start, read only); until then nothing is written.
+const MARK_WRITES:bool=false;
 pub fn mark(stage:u8,flags:u8)->bool{
+    if !MARK_WRITES{return false;}
     for _ in 0..10_000{
         if let Some(_g)=CMOS.try_lock(){
             unsafe{
@@ -51,8 +55,13 @@ pub fn mark(stage:u8,flags:u8)->bool{
 /// The breadcrumb the last start left: Some((stage, flags)), None when the alarm bytes hold
 /// something else (never written, or firmware rewrote them).
 pub fn last_mark()->Option<(u8,u8)>{
+    let b=alarm_bytes();
+    (b[0]==MARK_TAG).then(||(b[1],b[2]))
+}
+/// [alarm sec, alarm min, alarm hour, register B], read only.
+pub fn alarm_bytes()->[u8;4]{
     let _g=CMOS.lock();
-    unsafe{(register(0x01)==MARK_TAG).then(||(register(0x03),register(0x05)))}
+    unsafe{[register(0x01),register(0x03),register(0x05),register(0x0b)]}
 }
 
 pub fn invoke(pd:&ProtectionDomain,slot:u64,kind:u64,a:u64,b:u64,c:u64)->[u64;5]{

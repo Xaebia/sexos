@@ -195,6 +195,8 @@ fn end_mark(stage: u8) {
     crate::clock_source::mark(stage, flags);
 }
 fn log_last_end() {
+    let b = crate::clock_source::alarm_bytes();
+    serial_println!("[power.cmos_alarm] sec={:#04x} min={:#04x} hour={:#04x} reg_b={:#04x}", b[0], b[1], b[2], b[3]);
     let Some((stage, flags)) = crate::clock_source::last_mark() else { serial_println!("[power.last_end] stage=none"); return };
     let what = match stage {
         end::KERNEL => "kernel_only: the last start never reached Files (hung in early boot)",

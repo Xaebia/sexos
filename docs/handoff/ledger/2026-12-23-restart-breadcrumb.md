@@ -14,3 +14,8 @@
   loader; 0x30-0x40 = stuck inside SexOS's restart; 0x10 = the next boot hung in the kernel;
   0x20 = it ran and never restarted.
 - sex-pcipm `Table::any_held` + `lease_handover::any_held_now` (try_lock, never waits).
+- Stage 1 (this PR): writes are OFF (`MARK_WRITES = false`). Every start logs
+  `[power.cmos_alarm] sec min hour reg_b` read only. Turn writes on only after several x17
+  restarts show the firmware leaves these bytes alone (same values every start, alarm
+  interrupt off). The bytes are standard RTC alarm registers, outside the BIOS checksum range
+  (0x10-0x2D), but Dell's Auto On may use them, hence the read-only stage.
