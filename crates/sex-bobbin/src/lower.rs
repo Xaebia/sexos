@@ -240,6 +240,8 @@ struct Lower {
     matrix_strides: BTreeMap<(u32, u32), u32>,
     stage: Stage,
     io: Io,
+    /// A fragment shader's w, once an input needed it.
+    frag_w: Option<VReg>,
     /// Output variables: address, registers' variable, words.
     outs: Vec<(u16, u32, u32)>,
     /// What the next stage reads, by attribute address, when that is known.
@@ -1324,6 +1326,7 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
         matrix_strides: BTreeMap::new(),
         stage: Stage::Compute,
         io: Io::default(),
+        frag_w: None,
         outs: Vec::new(),
         next_reads: linked.flatten().map(<[u16]>::to_vec),
         member_builtin: BTreeMap::new(),
@@ -1917,8 +1920,25 @@ fn stage_input(l: &mut Lower, id: u32, ty: u32) -> Result<(), Error> {
     let regs: Vec<VReg> = (0..words).map(|_| (l.val(1), 0)).collect();
     for (k, &r) in regs.iter().enumerate() {
         let addr = at + 4 * k as u16;
-        l.emit(graphics::read(l.stage, r, addr, spread));
         l.io.inputs.push((addr, spread));
+        if l.stage != Stage::Fragment || spread != Spread::Perspective {
+            l.emit(graphics::read(l.stage, r, addr, spread));
+            continue;
+        }
+        // IPA gives a perspective input divided by w (NAK multiplies it back too).
+        let w = match l.frag_w {
+            Some(w) => w,
+            None => {
+                let (over_w, w) = ((l.val(1), 0), (l.val(1), 0));
+                l.emit(graphics::read(l.stage, over_w, graphics::OVER_W, Spread::Screen));
+                l.io.inputs.push((graphics::OVER_W, Spread::Screen));
+                l.emit(OpR::Mufu { d: w, s: over_w, f: Mufu::Rcp });
+                *l.frag_w.insert(w)
+            }
+        };
+        let part = (l.val(1), 0);
+        l.emit(graphics::read(l.stage, part, addr, spread));
+        l.emit(OpR::Fmul { d: r, a: part, b: SrcR::Reg(w) });
     }
     // FragCoord.w is 1/w, which is what the attribute holds.
     l.fvars.insert(id, regs);

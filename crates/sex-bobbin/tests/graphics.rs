@@ -35,8 +35,8 @@ fn a_fragment_shader_declares_how_its_inputs_spread() {
     assert_eq!(spread(0x94), Some(Spread::Perspective));
     assert_eq!(spread(0xa0), Some(Spread::Constant));
     assert_eq!(spread(0x78), Some(Spread::Screen));
-    // Nobody reads gl_FragCoord.w.
-    assert_eq!(spread(0x7c), None);
+    // Multiplies the perspective inputs back.
+    assert_eq!(spread(0x7c), Some(Spread::Screen));
     assert!(k.io.colors == 1 && k.io.discards && !k.io.depth);
 }
 

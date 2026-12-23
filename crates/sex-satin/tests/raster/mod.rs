@@ -140,8 +140,8 @@ impl Header {
             // The first vertex decides.
             1 => v(0),
             2 => {
-                let part: [f32; 3] = core::array::from_fn(|k| p.weights[k] / f32::from_bits(p.corners[k][&0x7c]));
-                ((0..3).map(|k| part[k] * f(k)).sum::<f32>() / part.iter().sum::<f32>()).to_bits()
+                // Still divided by w: the shader multiplies it back.
+                (0..3).map(|k| p.weights[k] / f32::from_bits(p.corners[k][&0x7c]) * f(k)).sum::<f32>().to_bits()
             }
             3 => (0..3).map(|k| p.weights[k] * f(k)).sum::<f32>().to_bits(),
             _ => panic!("input {addr:#x} not in the header"),

@@ -22,3 +22,7 @@
 - Image atomics: "Illegal Instruction Encoding", even with every one switched off by
   its predicate. One had RZ as its data (add 0). Mesa's NAK never does that either; the
   data is now always in a real register, and the simulator refuses RZ there.
+- x17 (v629): every small triangle and every image atomic runs, no faults. Three checks were
+  still off. Colors across a triangle with different w: IPA gives them divided by w, and
+  the shader has to multiply w back (Bobbin and the simulator now do). The image atomics
+  check let min and max race on one texel. BC4 and BC5 blends may be 6.6 steps off.

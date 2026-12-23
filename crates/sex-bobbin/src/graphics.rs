@@ -18,6 +18,8 @@ pub const HEADER_WORDS: usize = 32;
 
 const POINT_SIZE: u16 = 0x6c;
 const POSITION: u16 = 0x70;
+/// What a fragment shader reads as the position's w: 1/w.
+pub(crate) const OVER_W: u16 = POSITION + 12;
 const GENERIC: u16 = 0x80;
 const CLIP_DISTANCE: u16 = 0x2c0;
 const INSTANCE_ID: u16 = 0x2f8;

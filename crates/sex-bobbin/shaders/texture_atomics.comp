@@ -18,14 +18,15 @@ void main() {
     if (pass == 0u) {
         ivec2 p = ivec2(i & 15u, (i >> 4) & 7u);
         imageAtomicAdd(plane, p, i);
-        ivec3 q = ivec3(i & 3u, (i >> 2) & 3u, (i >> 4) & 3u);
+        // Smallest and largest in different halves: on one texel their order would count.
+        ivec3 q = ivec3(i & 3u, (i >> 2) & 3u, (i >> 4) & 1u | (i >> 5) & 2u);
         // Each thread takes a ticket nobody else has.
         uint ticket = imageAtomicAdd(line, 0, 1u);
         o[ticket * 12u + 11u] = 1u;
         if ((i & 64u) == 0u) {
             imageAtomicMin(solid, q, -int(i));
         } else {
-            imageAtomicMax(solid, q ^ 1, int(i));
+            imageAtomicMax(solid, q, int(i));
         }
         imageAtomicOr(line, 1, 1u << (i & 31u));
         imageAtomicXor(line, 2, i * 2654435769u);

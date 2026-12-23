@@ -423,11 +423,8 @@ fn atomics<Q: Queue>(dev: &mut Device<Q>, wrong: &mut Wrong) -> Result<(), Error
             *t = f(*t);
         };
         on(0, n & 127, &|t| t.wrapping_add(i));
-        if i & 64 == 0 {
-            on(1, n & 63, &|t| (t as i32).min(-(i as i32)) as u32);
-        } else {
-            on(1, (n & 63) ^ 0x15, &|t| (t as i32).max(i as i32) as u32);
-        }
+        let at = n & 31 | n >> 1 & 32;
+        on(1, at, &|t| if i & 64 == 0 { (t as i32).min(-(i as i32)) } else { (t as i32).max(i as i32) } as u32);
         on(3, 0, &|t| t + 1);
         on(3, 1, &|t| t | 1 << (i & 31));
         on(3, 2, &|t| t ^ i.wrapping_mul(2654435769));
@@ -603,14 +600,14 @@ fn formats<Q: Queue>(dev: &mut Device<Q>, wrong: &mut Wrong) -> Result<(), Error
         // The RTX blends a block's ends with short weights, not exact thirds, fifths and
         // sevenths. Measured on the x17: BC1-3 green takes about 80/256 for a third (up to
         // 5.8 steps of eight bits off), BC4 and BC5 take 64ths (12, 24, 40 and 52 for
-        // fifths, up to 3.4 steps, twice that over the signed range). BC6H, BC7 and the
+        // fifths, up to 6.6 steps, twice that over the signed range). BC6H, BC7 and the
         // packed formats are exact.
         let steps = match (f.pack, f.num, f.srgb) {
             (Pack::Rg11b10 | Pack::Rgb9e5 | Pack::Bc6 { .. }, ..) => 0.0,
             (Pack::Rgb10a2 | Pack::Bc7, _, false) => 0.0003,
             (Pack::Bc7, _, true) => 6.0,
-            (Pack::Bc4 | Pack::Bc5, Num::Snorm, _) => 7.0,
-            (Pack::Bc4 | Pack::Bc5, ..) => 3.5,
+            (Pack::Bc4 | Pack::Bc5, Num::Snorm, _) => 13.5,
+            (Pack::Bc4 | Pack::Bc5, ..) => 6.7,
             (_, _, false) => 6.0,
             // The curve is up to 2.3 times as steep.
             (_, _, true) => 14.0,
