@@ -202,74 +202,6 @@ pub fn parse(reply: &[u8], engine: u8) -> Result<ContextRequirements, Error> {
     Ok(ContextRequirements { engine, buffers, total_bytes })
 }
 
-/// `NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND` (535.113.01 `ctrl2080gr.h`).
-pub const PREEMPTION_BIND: u32 = 0x2080_1211;
-pub const PREEMPTION_BUFFERS: usize = 5;
-const PREEMPTION_BIND_BYTES: usize = 104;
-/// The most video memory one channel may spend on these buffers.
-const PREEMPTION_LIMIT: u64 = 128 << 20;
-
-/// Where the engine saves a graphics pass that it stops between two triangles: one block
-/// of video memory, in the order of `NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS`
-/// (MAIN, SPILL, PAGEPOOL, BETACB, RTV).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PreemptionLayout {
-    pub offsets: [u64; PREEMPTION_BUFFERS],
-    pub sizes: [u64; PREEMPTION_BUFFERS],
-    pub bytes: u64,
-    pub alignment: u64,
-}
-
-/// The sizes come from the same reply as [`parse`]'s. An engine that names no size for one
-/// of the buffers cannot stop inside a graphics pass.
-pub fn preemption(reply: &[u8], engine: u8) -> Result<PreemptionLayout, Error> {
-    // NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_GRAPHICS_*: PREEMPT, SPILL,
-    // PAGEPOOL, BETACB, RTV.
-    const SOURCES: [usize; PREEMPTION_BUFFERS] = [0x0b, 0x0c, 0x0d, 0x0e, 0x0f];
-    /// The page size Nouveau gives context buffers of this size.
-    const BLOCK: u64 = 1 << 16;
-    if reply.len() != QUERY_BYTES || usize::from(engine) >= ENGINES {
-        return Err(Error::Gsp("invalid R535 GR context info reply"));
-    }
-    let mut layout = PreemptionLayout { offsets: [0; PREEMPTION_BUFFERS],
-        sizes: [0; PREEMPTION_BUFFERS], bytes: 0, alignment: BLOCK };
-    for (index, source) in SOURCES.into_iter().enumerate() {
-        let at = (usize::from(engine) * ENGINE_IDS + source) * 8;
-        let size = u32::from_le_bytes(reply[at..at + 4].try_into().unwrap());
-        let alignment = u64::from(u32::from_le_bytes(reply[at + 4..at + 8].try_into().unwrap())).max(BLOCK);
-        if size == 0 || !alignment.is_power_of_two() || alignment > PREEMPTION_LIMIT {
-            return Err(Error::Gsp("no graphics preemption buffer size"));
-        }
-        layout.alignment = layout.alignment.max(alignment);
-        layout.offsets[index] = (layout.bytes + alignment - 1) & !(alignment - 1);
-        layout.sizes[index] = (u64::from(size) + BLOCK - 1) & !(BLOCK - 1);
-        layout.bytes = layout.offsets[index] + layout.sizes[index];
-    }
-    if layout.bytes > PREEMPTION_LIMIT {
-        return Err(Error::Gsp("graphics preemption buffers too large"));
-    }
-    Ok(layout)
-}
-
-/// Parameters of [`PREEMPTION_BIND`]: graphics may be stopped between triangles (GFXP) and
-/// compute between thread groups (CTA), with the buffers at `start` and on.
-pub fn encode_preemption_bind(client: u32, channel: u32, start: u64, layout: &PreemptionLayout)
-    -> [u8; PREEMPTION_BIND_BYTES] {
-    const BOTH_MODES: u32 = 3;
-    const GRAPHICS_GFXP: u32 = 1;
-    const COMPUTE_CTA: u32 = 1;
-    let mut params = [0; PREEMPTION_BIND_BYTES];
-    params[0..4].copy_from_slice(&BOTH_MODES.to_le_bytes());
-    params[4..8].copy_from_slice(&client.to_le_bytes());
-    params[8..12].copy_from_slice(&channel.to_le_bytes());
-    for (index, offset) in layout.offsets.iter().enumerate() {
-        params[16 + index * 8..24 + index * 8].copy_from_slice(&(start + offset).to_le_bytes());
-    }
-    params[80..84].copy_from_slice(&GRAPHICS_GFXP.to_le_bytes());
-    params[84..88].copy_from_slice(&COMPUTE_CTA.to_le_bytes());
-    params
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,31 +237,6 @@ mod tests {
         assert_eq!(requirements.buffers[4].align_shift, 13);
         assert!(requirements.buffers[7].read_only);
         assert_eq!(requirements.total_bytes, 0x42000 + 8 * 0x1100);
-    }
-
-    #[test]
-    fn preemption_buffers_follow_the_reply_and_fill_the_bind() {
-        let mut raw = reply();
-        assert!(preemption(&raw, 0).is_err());
-        for (source, size, alignment) in [(0x0b, 0x21_0000u32, 0x1000u32), (0x0c, 0x1, 0x100),
-            (0x0d, 0x2_0000, 0x1000), (0x0e, 0x30_0000, 0x20_0000), (0x0f, 0x1_0001, 0)] {
-            raw[source * 8..source * 8 + 4].copy_from_slice(&size.to_le_bytes());
-            raw[source * 8 + 4..source * 8 + 8].copy_from_slice(&alignment.to_le_bytes());
-        }
-        let layout = preemption(&raw, 0).unwrap();
-        assert_eq!(layout.offsets, [0, 0x21_0000, 0x22_0000, 0x40_0000, 0x70_0000]);
-        assert_eq!(layout.sizes, [0x21_0000, 0x1_0000, 0x2_0000, 0x30_0000, 0x2_0000]);
-        assert_eq!((layout.bytes, layout.alignment), (0x72_0000, 0x20_0000));
-
-        let params = encode_preemption_bind(0xc1d0_0001, 0xf1f0_0000, 0x0400_0000, &layout);
-        let word = |at: usize| u32::from_le_bytes(params[at..at + 4].try_into().unwrap());
-        assert_eq!([word(0), word(4), word(8), word(12)], [3, 0xc1d0_0001, 0xf1f0_0000, 0]);
-        assert_eq!([word(16), word(24), word(48)], [0x0400_0000, 0x0421_0000, 0x0470_0000]);
-        assert!(params[56..80].iter().chain(&params[88..]).all(|byte| *byte == 0));
-        assert_eq!([word(80), word(84)], [1, 1]);
-
-        raw[0x0e * 8..0x0e * 8 + 4].copy_from_slice(&(200u32 << 20).to_le_bytes());
-        assert!(preemption(&raw, 0).is_err());
     }
 
     #[test]
