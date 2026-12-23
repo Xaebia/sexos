@@ -61,6 +61,19 @@ pub const CMD_PERF_SET_POWERSTATE: u32 = 0x2080_205b;
 /// `NV2080_CTRL_PERF_POWER_SOURCE_AC` / `_BATTERY`.
 pub const POWER_SOURCE_AC: u32 = 0;
 pub const POWER_SOURCE_BATTERY: u32 = 1;
+/// `NV2080_CTRL_CMD_PERF_RATED_TDP_GET_CONTROL` (public, 8 B: `client`, `input`):
+/// one RATED_TDP arbitration client's requested action. Read only.
+pub const CMD_PERF_RATED_TDP_GET_CONTROL: u32 = 0x2080_206e;
+/// RATED_TDP status, `NV2080_CTRL_PERF_RATED_TDP_STATUS_PARAMS` (message id 0x6d in
+/// ctrl2080perf.h, 535.113.01). The header names no command for it; 0x2080206d is
+/// the finn rule `(0x20 << 8) | 0x6d` (GUESS: GSP may refuse it). 32 B:
+/// `rm.clientActiveMask` u32, `rm.bRegkeyLimitRatedTdp` u8 + pad, `output` u32,
+/// `inputs[5]` u32. NVIDIA: when no power controller is active
+/// (`clientActiveMask == 0`) the RM client asks FORCE_LIMIT, which holds the clocks
+/// at the RATED_TDP point (about base clock). Read only.
+pub const CMD_PERF_RATED_TDP_GET_STATUS: u32 = 0x2080_206d;
+pub const RATED_TDP_CLIENTS: u32 = 5;
+pub const RATED_TDP_STATUS_BYTES: usize = 32;
 
 /// `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` on the application's RM device.
 pub const CTRL_GPU_GET_CLASSLIST_V2: u32 = 0x0080_0292;
@@ -1152,6 +1165,32 @@ impl<'m, 'a> Session<'m, 'a> {
         let source = if on_ac { POWER_SOURCE_AC } else { POWER_SOURCE_BATTERY };
         self.control(m, c, CLIENT, SUBDEVICE, CMD_PERF_SET_POWERSTATE, &source.to_le_bytes())?;
         Ok(())
+    }
+
+    /// One RATED_TDP client's requested action (0 default, 1 force exceed,
+    /// 2 force limit, 3 force lock, 4 force floor). Read only.
+    pub fn rated_tdp_control(&mut self, m: &mut impl Mmio, c: &mut impl Clock, client: u32) -> Result<u32, Error> {
+        let mut p = [0u8; 8];
+        p[..4].copy_from_slice(&client.to_le_bytes());
+        let r = self.control(m, c, CLIENT, SUBDEVICE, CMD_PERF_RATED_TDP_GET_CONTROL, &p)?;
+        rd32(r, 4).ok_or(Error::Gsp("RATED_TDP reply too short"))
+    }
+
+    /// RATED_TDP status: (`clientActiveMask`, `bRegkeyLimitRatedTdp`, `output`,
+    /// `inputs`). Read only; see [`CMD_PERF_RATED_TDP_GET_STATUS`].
+    pub fn rated_tdp_status(&mut self, m: &mut impl Mmio, c: &mut impl Clock)
+        -> Result<(u32, u8, u32, [u32; RATED_TDP_CLIENTS as usize]), Error>
+    {
+        let r = self.control(m, c, CLIENT, SUBDEVICE, CMD_PERF_RATED_TDP_GET_STATUS, &[0u8; RATED_TDP_STATUS_BYTES])?;
+        let short = Error::Gsp("RATED_TDP status too short");
+        let mask = rd32(r, 0).ok_or(short)?;
+        let regkey = *r.get(4).ok_or(Error::Gsp("RATED_TDP status too short"))?;
+        let output = rd32(r, 8).ok_or(Error::Gsp("RATED_TDP status too short"))?;
+        let mut inputs = [0u32; RATED_TDP_CLIENTS as usize];
+        for (i, v) in inputs.iter_mut().enumerate() {
+            *v = rd32(r, 12 + 4 * i).ok_or(Error::Gsp("RATED_TDP status too short"))?;
+        }
+        Ok((mask, regkey, output, inputs))
     }
 
     pub fn fifo_devices(&mut self, m: &mut impl Mmio, c: &mut impl Clock,

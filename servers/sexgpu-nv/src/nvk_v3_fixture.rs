@@ -653,6 +653,15 @@ impl<'a> Service<'a> {
                                     "{} phase=perf_boost state=on caller={} result={:?}",
                                     LABEL, m.caller_pd, res
                                 );
+                                // Read-only: is GSP holding the clocks at the RATED_TDP
+                                // point (about base clock)? x17 v625 ran at 1000-1121 MHz
+                                // at every load.
+                                let st = session.rated_tdp_status(bar0, clock);
+                                log!("[nvidia.perf.rated_tdp] status={:?}", st);
+                                for client in 0..sex_gpu_nv::rm::RATED_TDP_CLIENTS {
+                                    let a = session.rated_tdp_control(bar0, clock, client);
+                                    log!("[nvidia.perf.rated_tdp] client={} input={:?}", client, a);
+                                }
                                 res.is_ok()
                             } else {
                                 true
