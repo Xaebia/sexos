@@ -4822,7 +4822,8 @@ fn atomic(l: &mut Lower, ptr: u32, op: AtomOp, signed: bool, v: Val, cmp: Option
         Val::TexelPtr { slot, dim, addr } => {
             let (data, cas) = match cmp {
                 Some(c) => (images::run(l, &[Val::R(c), Val::R(data)])?, true),
-                None => (data, false),
+                // Not RZ: the RTX refuses that as an illegal encoding (x17 v628).
+                None => (images::run(l, &[Val::R(data)])?, false),
             };
             let handle = l.reg(Val::Cb(images::handle(slot)))?;
             l.emit(OpR::Suatom { d, addr, data, handle, dim, op, signed, cas });

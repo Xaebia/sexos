@@ -16,3 +16,9 @@
   image atomics may.
 - BC colors: the check now allows what the RTX does. It blends block ends with short
   weights (measured: 80/256 for a third of green, 64ths for BC4 and BC5).
+- Triangles: the x17 (v628) refused every one with "Shader Program Header 11 Error". Of 28
+  small variants only the one whose fragment header names the position's w ran, and drew
+  its 2,016 pixels. The header now always names it.
+- Image atomics: "Illegal Instruction Encoding", even with every one switched off by
+  its predicate. One had RZ as its data (add 0). Mesa's NAK never does that either; the
+  data is now always in a real register, and the simulator refuses RZ there.

@@ -93,6 +93,7 @@ impl Header {
         assert_eq!(at % 128, 0);
         let h = Header { w: core::array::from_fn(|i| gpu.r32(at + 4 * i as u64)), fragment };
         assert_eq!((h.bits(0, 5), h.bits(5, 5), h.bits(10, 4)), if fragment { (2, 4, 5) } else { (1, 4, 1) }, "SPH type, version, stage");
+        assert!(!fragment || h.bits(191, 1) == 1, "SPH error 11: the position's w is not in the header");
         h
     }
     fn bits(&self, at: usize, n: usize) -> u32 {

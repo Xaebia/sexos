@@ -127,6 +127,9 @@ pub fn header(stage: Stage, io: &Io, local_bytes: u32, loads: bool, stores: bool
         }
     }
     if fragment {
+        // The position's w, read or not: without it every triangle is refused with
+        // "Shader Program Header 11 Error" (x17 v628).
+        set(191, 1, 1);
         for at in (0..8).filter(|at| io.colors >> at & 1 == 1) {
             set(576 + 4 * at, 4, 0xf);
         }
