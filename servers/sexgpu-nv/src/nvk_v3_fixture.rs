@@ -167,6 +167,12 @@ pub(super) struct Service<'a> {
     stall_get: u32,
     stall_since: u64,
     probe_at: u64,
+    /// Per-second totals for the phase=time line: ms in drain for bind and
+    /// queue contexts, ms of that spent waiting for ring room, kicks.
+    time_bind_ms: u64,
+    time_queue_ms: u64,
+    time_room_ms: u64,
+    time_kicks: u64,
     behind_since: u64,
     behind_mark: u64,
 }
@@ -218,6 +224,8 @@ struct ServiceGpu<'s, 'a, 'x, 'y> {
     contexts: &'s [Option<Context>; MAX_CONTEXTS],
     sealed: [u64; MAX_CONTEXTS],
     published: [bool; MAX_CONTEXTS],
+    /// Milliseconds this kick spent waiting in room() for the GPU to fetch.
+    room_ms: u64,
 }
 
 impl ServiceGpu<'_, '_, '_, '_> {
@@ -236,7 +244,10 @@ impl ServiceGpu<'_, '_, '_, '_> {
         let mut last_get = u32::MAX;
         loop {
             match self.channel.has_room(self.bar0, 2) {
-                Ok(true) => return Ok(()),
+                Ok(true) => {
+                    self.room_ms += sex_pdx::get_ticks().wrapping_sub(first);
+                    return Ok(());
+                }
                 Ok(false) => {}
                 Err(e) => {
                     log!("{} phase=ring_room reason={:?}", LABEL, e);
@@ -426,11 +437,17 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
             result
         );
         result.map_err(|_| ())?;
-        self.pins.record_bind(va, bytes, object)
+        self.pins.record_bind(va, bytes, object).inspect_err(|()| {
+            log!("{} phase=bind_refused object={} va={:#x} bytes={:#x} mappings={}", LABEL, object, va, bytes,
+                self.pins.mapping_count());
+        })
     }
 
     fn unbind(&mut self, va: u64, bytes: u64) -> Result<(), ()> {
-        self.pins.record_unbind_for(self.caller_pd, va, bytes)?;
+        if self.pins.record_unbind_for(self.caller_pd, va, bytes).is_err() {
+            log!("{} phase=unbind_refused va={:#x} bytes={:#x} mappings={}", LABEL, va, bytes, self.pins.mapping_count());
+            return Err(());
+        }
         let pins = &self.pins;
         let result = unsafe {
             self.vas
@@ -447,7 +464,10 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
     }
 
     fn sparse(&mut self, va: u64, bytes: u64, on: bool) -> Result<(), ()> {
-        self.pins.record_sparse_for(self.caller_pd, va, bytes, on)?;
+        if self.pins.record_sparse_for(self.caller_pd, va, bytes, on).is_err() {
+            log!("{} phase=sparse_refused va={:#x} bytes={:#x} on={}", LABEL, va, bytes, on as u8);
+            return Err(());
+        }
         let pins = &self.pins;
         let result = unsafe {
             self.vas
@@ -532,6 +552,10 @@ impl<'a> Service<'a> {
             stall_get: u32::MAX,
             stall_since: 0,
             probe_at: 0,
+            time_bind_ms: 0,
+            time_queue_ms: 0,
+            time_room_ms: 0,
+            time_kicks: 0,
             behind_since: 0,
             behind_mark: u64::MAX,
         })
@@ -1269,6 +1293,14 @@ impl<'a> Service<'a> {
         // on for good; the line names the entry it is stuck behind.
         let now = sex_pdx::get_ticks();
         if now.wrapping_sub(self.probe_at) >= PROBE_MS {
+            if self.time_kicks != 0 {
+                log!(
+                    "{} phase=time window_ms={} bind_ms={} queue_ms={} room_ms={} kicks={}",
+                    LABEL, now.wrapping_sub(self.probe_at), self.time_bind_ms, self.time_queue_ms,
+                    self.time_room_ms, self.time_kicks
+                );
+                (self.time_bind_ms, self.time_queue_ms, self.time_room_ms, self.time_kicks) = (0, 0, 0, 0);
+            }
             self.probe_at = now;
             if let Some(lost) = self.probe(bar0, now, caller_pd, slot) {
                 return lost;
@@ -1305,8 +1337,18 @@ impl<'a> Service<'a> {
             contexts: &self.contexts,
             sealed,
             published: [false; MAX_CONTEXTS],
+            room_ms: 0,
         };
+        let started = sex_pdx::get_ticks();
         let drained = self.queues.drain(slot, &ServiceRings { contexts: &self.contexts, page_base: self.page_base }, &mut gpu);
+        let spent = sex_pdx::get_ticks().wrapping_sub(started);
+        if self.contexts.iter().flatten().any(|c| c.slot == slot && c.is_bind) {
+            self.time_bind_ms += spent;
+        } else {
+            self.time_queue_ms += spent;
+        }
+        self.time_room_ms += gpu.room_ms;
+        self.time_kicks += 1;
         let mut any_published = false;
         for k in 0..MAX_CONTEXTS {
             if gpu.published[k] {
