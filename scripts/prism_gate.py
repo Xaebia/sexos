@@ -40,8 +40,17 @@ function done(){fetch('data.json').then(function(r){return r.json()}).then(funct
  document.title='net ok css='+getComputedStyle(document.body).marginLeft+' img='+img.naturalWidth+' cookie='+document.cookie+' sync='+sync+' fetch='+d.n})
  .catch(function(e){document.title='net fetch failed '+e})}
 if(img.complete&&img.naturalWidth)done();else{img.onload=done;img.onerror=function(){document.title='net picture failed'}}"""
+# A real clip for the page's <video>: Prism's player fetches it itself, by range.
+CLIP=(Path(__file__).resolve().parent.parent/'apps/play/tests/clip.mp4').read_bytes()
+VIDEO=b"""<!doctype html><meta charset=utf-8><title>video waiting</title><body style="margin:0;background:#fff">
+<video id=v muted playsinline width=320 src="/media/clip.mp4"></video><script>var v=document.getElementById('v'),size='';
+v.onerror=function(){document.title='video failed '+(v.error&&v.error.code)};
+v.onloadedmetadata=function(){size=v.videoWidth+'x'+v.videoHeight;document.title='video meta '+size};
+v.ontimeupdate=function(){if(v.currentTime>0.2&&!v.paused)document.title='video ok '+size+' moving'};
+v.play().catch(function(e){document.title='video refused '+e.name})</script>"""
 asked=[]
 again=[]
+ranges=[]
 class Handler(http.server.BaseHTTPRequestHandler):
  protocol_version='HTTP/1.1'
  def send(self,code,body=b'',kind='text/html; charset=utf-8',extra=()):
@@ -51,6 +60,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
  def do_GET(self):
   path=self.path.split('?')[0];asked.append(path)
   if path=='/net/':return self.send(302,extra=[('Location','/net/site/page'),('Set-Cookie','seen=1; Path=/')])
+  if path=='/media/page':return self.send(200,VIDEO)
+  if path=='/media/clip.mp4':
+   want=self.headers.get('Range','');ranges.append(want)
+   m=re.fullmatch(r'bytes=(\d+)-(\d*)',want)
+   if not m:return self.send(200,CLIP,'video/mp4',[('Accept-Ranges','bytes')])
+   a=int(m[1]);b=min(int(m[2]) if m[2] else len(CLIP)-1,len(CLIP)-1)
+   if a>b:return self.send(416,extra=[('Content-Range',f'bytes */{len(CLIP)}')])
+   return self.send(206,CLIP[a:b+1],'video/mp4',[('Accept-Ranges','bytes'),('Content-Range',f'bytes {a}-{b}/{len(CLIP)}')])
   if not path.startswith('/net/site/'):return self.send(404,b'not here')
   if 'seen=1' not in self.headers.get('Cookie',''):return self.send(403,b'<title>net no cookie</title>no cookie came back')
   name=path.removeprefix('/net/site/')
@@ -63,6 +80,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
   if name=='dot.png':return self.send(200,png(3,3,(255,0,0)),'image/png')
   if name=='data.json':return self.send(200,b'{"n":42}','application/json')
   self.send(404,b'not here')
+ def do_HEAD(self):
+  if self.path.split('?')[0]=='/media/clip.mp4':
+   self.send_response(200);self.send_header('Content-Type','video/mp4');self.send_header('Content-Length',str(len(CLIP)));self.send_header('Accept-Ranges','bytes');self.end_headers();return
+  self.send_response(404);self.send_header('Content-Length','0');self.end_headers()
  def log_message(self,*a):pass
 class Quiet(http.server.ThreadingHTTPServer):daemon_threads=True
 server=Quiet(('127.0.0.1',0),Handler);PORT=server.server_address[1]
@@ -149,6 +170,14 @@ def main():
     print(f'[prism.gate] after the second visit the site was asked for: {asked}; not changed: {again}',flush=True)
    assert asked.count('/net/site/code.js')==1,'the kept script was asked for again'
    assert again==['style.css'],'the kept style sheet was not asked about with its tag'
+   # A real clip in a page: the engine's <video> on Prism's own player and decoders.
+   n=len(t());g['focus'](153);time.sleep(.5)
+   typed(q,f'run +net prism http://10.0.2.2:{PORT}/media/page')
+   q.key('ret')
+   try:
+    g['wait'](r'\[prism\.title\] video ok \d+x\d+ moving\n',n,240)
+   finally:
+    print(f'[prism.gate] the clip was asked for with: {ranges[:12]} ({len(ranges)} asks)',flush=True);time.sleep(1);shot('prism-video')
    text=t()[s:];assert '[std.abort]' not in text and 'KERNEL PANIC' not in text and 'KERNEL PAGE FAULT' not in text and 'panicked' not in text,'a fault after the checks passed'
   except Exception as e:
    time.sleep(2);shot('prism-failed');said=''.join(l+'\n' for l in t()[s:].split('\n') if keep.search(l) and '[app.program.code]' not in l and 'eligible=1' not in l)[-8000:]

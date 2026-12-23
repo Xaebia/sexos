@@ -1,0 +1,60 @@
+# WebKit's page engine and Prism run on SexOS (QEMU)
+
+Date: 2026-12-23. Branch `claude/project-thread-78amkp`, PR 1585. Follows
+`2026-12-22-webkit-prism-host.md`.
+
+## What ran
+
+Commit e6fbef61, workflow "WebCore for SexOS", job "webshot and Prism run on SexOS (QEMU)":
+
+- `webshot` (the engine with no window), every line it checks:
+  `title=script 42 1`, `painted 320x120 ink=5987 red=1200`, `click title=clicked`,
+  `typed title=typed hi`, `storage title=stored b 2 1 seeded=v writes=1`,
+  `database title=db 42`, `list title=chose two`,
+  `video title=video 64x48 2 playing green=3072 opened=1`. The JIT is on.
+- `prism` (the Rust window): its test page, typed keys and F2, the toolbar's address
+  field, a page from the gate's site over our network stack (style sheet, picture,
+  script, cookie, synchronous request, fetch), and a second visit that asks the server
+  for nothing it kept. Frames after the first take 6 to 14 ms.
+
+Both programs are kept as whole files on the prerelease `programs-for-x17`
+(`webshot-e6fbef610`, `prism-e6fbef610`) for a run on the x17; that run is not done yet.
+
+## What stood in the way (in the order found)
+
+1. The loader refused `webshot` (`reason=Relocation`): two references to an optional
+   thread-local start-up hook were left for a run-time linker. `webshot` links with
+   `--no-dynamic-linker`.
+2. `RunLoop::initializeMain()` was called after `WTF::initializeMainThread()`, which
+   already does it (a RELEASE_ASSERT).
+3. `Page::setActivityState` before `LocalFrame::init`: the focus controller read the
+   selection of a document that did not exist.
+4. WebKit loads only the `about:` addresses it knows; a host's own `about:NAME` page is
+   given to the engine as `about:blank#NAME`.
+5. `PopupMenuSexOS::show` kept a font out of a temporary `PopupMenuStyle`.
+6. A Rust program must run C constructors itself (`sex_libc::cxx::run_constructors`);
+   without them pixman has no drawing routines.
+7. A page given as text starts and ends loading in one engine turn; Prism only saw the end.
+8. Bare WebCore leaves off what every browser turns on: local and session storage,
+   automatic image loading, lazy loading, form validation, site quirks and more. They are
+   set in `sexos_web_view_create`.
+9. A page without a `PageIdentifier` has no media session manager: `play()` never starts.
+10. Replies streamed to the engine were never stored in Prism's cache; the cache index
+    was only written while loads were going.
+
+## Tools added for this
+
+- `ports/webkit/host/SexOSAbort.c`: programs holding the engine link with `--wrap=abort`;
+  an abort prints `[web.abort] at=` and the unwound callers. `[std.abort] callers` is of
+  no use in C++ code (no frame pointers).
+- The gates name a fault: the `[crash.record]` address less the image base (from
+  `[app.program.loaded] entry=`) through llvm-symbolizer, with the instructions around
+  it. They stop waiting as soon as the program is refused, aborts or faults.
+- `sexos_port.py` adds `RELEASE_ASSERT(m_fonts)` to `FontCascade::primaryFont`, so an
+  unfilled font list is an abort with callers, not a bare null read.
+
+## Still open
+
+A real clip through FFmpeg in Prism (gate step added with this note, result pending),
+Media Source, media controls, IndexedDB and Cache API kept on disk, the JIT's patches
+of pointers into sealed code, concurrent JIT, Prism inside Kaleidoscope, the x17 run.
