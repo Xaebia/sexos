@@ -1254,8 +1254,12 @@ impl LiveNvkV3<'static> {
             log!("{} phase=fault_again lane={} state={:?} notice={:?}", LABEL, index, self.lanes[index].state, notice);
             return;
         }
-        log!("{} phase=lane_fault lane={} slot={} programs={} notice={:?} xid={:?}", LABEL, index, slot.index(),
-            self.lanes[index].service.active_client_count(), notice, text);
+        log!("{} phase=lane_fault lane={} slot={} programs={} notice={:?}", LABEL, index, slot.index(),
+            self.lanes[index].service.active_client_count(), notice);
+        // On its own line: together they were cut off in the Xid's text (x17 v625).
+        if let Some(text) = text {
+            log!("{} phase=lane_xid {:?}", LABEL, text);
+        }
         self.quarantine(session, bar0, index);
     }
 
