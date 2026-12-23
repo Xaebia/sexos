@@ -17,6 +17,9 @@
 #define WAIT_TIMEOUT_MS 10000u
 /* How long a wait watches a live status page before it asks the service. */
 #define WATCH_MS 1000u
+/* Rounds of 64 looks before the first yield, about 0.2 ms: a short batch is done
+ * by then, and a yield can hand the core to another program for milliseconds. */
+#define KEEP_CORE_ROUNDS 64u
 #define MAX_CONTEXTS 16u
 
 struct context_row {
@@ -251,6 +254,7 @@ pdx_wait_point(void *user, uint64_t context, uint64_t point, uint64_t timeout_ns
    if (sexos_nvk3_load32(&row->status->flags) & SEXOS_NVK3_STATUS_LIVE) {
       const uint64_t start = sexos_nvk_platform_now_ms();
       uint64_t waited;
+      uint32_t rounds = 0;
       while ((waited = sexos_nvk_platform_now_ms() - start) < WATCH_MS) {
          for (unsigned i = 0; i < 64; i++) {
             if (sexos_nvk3_load64(&row->status->completed) >= point)
@@ -261,7 +265,8 @@ pdx_wait_point(void *user, uint64_t context, uint64_t point, uint64_t timeout_ns
          }
          if (waited * UINT64_C(1000000) >= timeout_ns)
             return SEXOS_NVK_WAIT_TIMEOUT;
-         sexos_nvk_platform_yield();
+         if (++rounds > KEEP_CORE_ROUNDS)
+            sexos_nvk_platform_yield();
       }
    }
    /* One held call; the back end re-checks its own deadline and asks again. */

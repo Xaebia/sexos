@@ -2422,7 +2422,7 @@ index 8c57b2a77c9ebfbec12ba59d80161df07c29e8e6..05bc16962b75fb7f23107d0637cbe717
 +   nvk_cmd_invalidate_deps(cmd, 1, &dep);
 +}
 diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_dispatch.c
-index beaa59cc679795cf5cfb116f52e21efc779cf541..9c82d0f3f0b6d864f69af6996576be12192defd1 100644
+index beaa59cc679795cf5cfb116f52e21efc779cf541..0714f20d87bf24e3a1f9d0bbd7188faa04b9de9c 100644
 --- a/src/nouveau/vulkan/nvk_cmd_dispatch.c
 +++ b/src/nouveau/vulkan/nvk_cmd_dispatch.c
 @@ -162,6 +162,7 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
@@ -2460,7 +2460,7 @@ index beaa59cc679795cf5cfb116f52e21efc779cf541..9c82d0f3f0b6d864f69af6996576be12
                               qmd_addr_out, root_desc_addr_out);
  }
  
-@@ -352,6 +362,72 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
+@@ -352,6 +362,82 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
     }
  }
  
@@ -2483,12 +2483,22 @@ index beaa59cc679795cf5cfb116f52e21efc779cf541..9c82d0f3f0b6d864f69af6996576be12
 +      return;
 +   }
 +
-+   struct nv_push *p = nvk_cmd_buffer_push(cmd, 7);
++   /* As in nvk_CmdDispatchBase: one group of block_x invocations. */
++   if (cmd->state.cs.active_compute_invocations_query ||
++       cmd->state.inherited_pipeline_statistics &
++          VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT) {
++      struct nv_push *p = nvk_cmd_buffer_push(cmd, 5);
++      if (nvk_cmd_buffer_compute_cls(cmd) >= AMPERE_COMPUTE_B)
++         P_1INC(p, NVC7C0, CALL_MME_MACRO(NVK_MME_ADD_CS_INVOCATIONS));
++      else
++         P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_ADD_CS_INVOCATIONS));
++      P_INLINE_DATA(p, 1);
++      P_INLINE_DATA(p, 1);
++      P_INLINE_DATA(p, 1);
++      P_INLINE_DATA(p, block_x);
++   }
 +
-+   P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_ADD_CS_INVOCATIONS));
-+   P_INLINE_DATA(p, 0);
-+   P_INLINE_DATA(p, block_x);
-+
++   struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
 +   P_MTHD(p, NVA0C0, SEND_PCAS_A);
 +   P_NVA0C0_SEND_PCAS_A(p, qmd_addr >> 8);
 +
@@ -2533,7 +2543,7 @@ index beaa59cc679795cf5cfb116f52e21efc779cf541..9c82d0f3f0b6d864f69af6996576be12
  void
  nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
                             struct nvk_shader *shader,
-@@ -368,7 +444,7 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
+@@ -368,7 +454,7 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
     uint64_t qmd_addr;
     VkResult result = nvk_cmd_upload_qmd(cmd, shader, NULL,
                                          root, root_size,
@@ -2542,7 +2552,7 @@ index beaa59cc679795cf5cfb116f52e21efc779cf541..9c82d0f3f0b6d864f69af6996576be12
                                          &qmd_addr, NULL);
     if (result != VK_SUCCESS) {
        vk_command_buffer_set_error(&cmd->vk, result);
-@@ -559,3 +635,17 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -559,3 +645,17 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
               PCAS_ACTION_INVALIDATE_COPY_SCHEDULE);
     }
  }
