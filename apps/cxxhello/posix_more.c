@@ -23,6 +23,7 @@
 #include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
 #include <threads.h>
@@ -31,6 +32,8 @@
 #include <wctype.h>
 
 typedef void (*check_fn)(const char *name, int ok);
+
+static void *tid_of_thread(void *out) { *(long *)out = syscall(SYS_gettid); return NULL; }
 
 static sem_t ready;
 static pthread_barrier_t meet;
@@ -233,4 +236,12 @@ void sysroot_more_checks(check_fn check) {
   if (src >= 0) close(src);
   if (dst >= 0) close(dst);
   check("sendfile", sent);
+
+  // libc++abi's static-init guards tell threads apart with syscall(SYS_gettid).
+  pthread_t tt;
+  long other = 0;
+  int tids = pthread_create(&tt, NULL, tid_of_thread, &other) == 0 && pthread_join(tt, NULL) == 0;
+  long mine = syscall(SYS_gettid);
+  tids = tids && mine > 0 && other > 0 && mine != other && mine == gettid();
+  check("gettid differs per thread", tids);
 }

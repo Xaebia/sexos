@@ -100,7 +100,8 @@ pub extern "C" fn get_nprocs_conf() -> c_int { get_nprocs() }
 #[no_mangle] pub extern "C" fn issetugid() -> c_int { 0 }
 #[no_mangle] pub extern "C" fn getpgrp() -> c_int { unsafe { crate::posix_process::getpid() } }
 #[no_mangle] pub extern "C" fn getsid(_pid: c_int) -> c_int { unsafe { crate::posix_process::getpid() } }
-#[no_mangle] pub extern "C" fn gettid() -> c_int { unsafe { crate::posix_process::getpid() } }
+/// The calling thread's number (crate::pthread::thread_id), as Linux's per-thread id.
+#[no_mangle] pub extern "C" fn gettid() -> c_int { crate::pthread::thread_id() }
 #[no_mangle]
 pub unsafe extern "C" fn getgroups(size: c_int, list: *mut u32) -> c_int {
     if size > 0 { unsafe { *list = UID } }
