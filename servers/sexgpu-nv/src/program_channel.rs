@@ -1121,6 +1121,7 @@ impl LiveNvkV3<'static> {
         shares.clear();
         lane.service.mark_dead();
         lane.state = LaneState::Stopped;
+        session.settle_slot(lane.slot, true);
         let freed = lane.teardown(host, clock, session, bar0);
         if freed.is_err() {
             lane.state = LaneState::Retired;
