@@ -41,7 +41,7 @@ use super::{
     graphics_fresh_vas::{
         read, stage_pages, stop_fresh_gr_channel, GOLDEN_CHANNEL,
     },
-    vtd_guard::{self, check_events, GuardClock},
+    vtd_guard::{self, check_events, lane_events, GuardClock},
     Bar0,
 };
 #[cfg(feature = "diagnostic-nvk-program-channels")]
@@ -814,15 +814,18 @@ const WASHER: usize = super::nvk_v3_fixture::MAX_LANES - 1;
 /// first lane keeps the full QUIET_MS; the others repeat steps it has just proven.
 #[cfg(feature = "nvk-program-service")]
 const LANE_QUIET_MS: u64 = 5;
+/// `NVA06F_CTRL_CMD_STOP_CHANNEL` (535.113.01 `ctrla06fgpfifo.h`).
+#[cfg(feature = "nvk-program-service")]
+const STOP_CHANNEL: u32 = 0xa06f_0112;
 
 #[cfg(feature = "nvk-program-service")]
-fn lane_quiet(session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock, ms: u64)
+fn lane_quiet(session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock,
+    slot: Option<ProgramSlot>, ms: u64)
     -> Result<(), Error> {
     let started = sex_pdx::get_ticks();
     loop {
-        // Another lane's fault is the serve loop's business, but nothing may be opened
-        // or freed on top of an unread one.
-        check_events(session, bar0, clock)?;
+        // Another lane's fault waits for the serve loop and fails nothing here.
+        lane_events(session, bar0, clock, slot)?;
         if sex_pdx::get_ticks().wrapping_sub(started) >= ms {
             return Ok(());
         }
@@ -971,10 +974,6 @@ impl<'a> Lane<'a> {
         }
     }
 
-    /// Stop the lane's channel, free its RM objects and tree in dependency order, and
-    /// return its ProgramSlot claim only after every correlated FREE reply matched.
-    /// The other lanes keep running; the shared completion interrupt is not touched.
-    #[inline(never)]
     /// Reset, then clear, before the teardown: the order that brought back the channel in
     /// 64 of 64 forced faults on the x17 (v605). A refusal is logged; freeing decides.
     fn reset(&self, clock: &mut GuardClock, session: &mut Session<'_, '_>, bar0: &mut Bar0) {
@@ -995,24 +994,29 @@ impl<'a> Lane<'a> {
         memory
     }
 
+    /// Stop the lane's channel, free its RM objects and tree in dependency order, and
+    /// return its ProgramSlot claim only after every correlated FREE reply matched.
+    /// The other lanes keep running; the shared completion interrupt is not touched.
+    #[inline(never)]
     fn teardown(&mut self, host: &mut V3LaneHost, clock: &mut GuardClock,
         session: &mut Session<'_, '_>, bar0: &mut Bar0) -> Result<(), Error>
     {
         let client = self.client;
-        match stop_fresh_gr_channel(session, bar0, clock, client, self.channel) {
+        let lane = Some(self.slot);
+        match session.control(bar0, clock, client, self.channel, STOP_CHANNEL, &[0]).map(|_| ()) {
             Ok(()) => {}
             // GSP-RM has already torn a faulted channel down; freeing it below is what counts.
             Err(Error::Rm { status, .. }) if self.state == LaneState::Stopped =>
                 log!("{} phase=lane_stop_refused slot={} status={:#x}", LABEL, self.slot.index(), status),
             Err(error) => return Err(error),
         }
-        lane_quiet(session, bar0, clock, LANE_QUIET_MS)?;
+        lane_quiet(session, bar0, clock, lane, LANE_QUIET_MS)?;
         free_lane_object(session, bar0, clock, client, self.object, "object")?;
         for handle in rm::QUEUE_PEER_HANDLES.iter().rev().copied().filter(|&h| h != 0) {
             free_lane_object(session, bar0, clock, client, handle, "peer")?;
         }
         free_lane_object(session, bar0, clock, client, self.channel, "channel")?;
-        lane_quiet(session, bar0, clock, LANE_QUIET_MS)?;
+        lane_quiet(session, bar0, clock, lane, LANE_QUIET_MS)?;
         if self.vas_attached {
             free_lane_object(session, bar0, clock, client, r535_vas::VAS_HANDLE, "vas")?;
         }
@@ -1020,7 +1024,7 @@ impl<'a> Lane<'a> {
         if root != (FreeReply::Object { client, object: client }) {
             return Err(Error::Gsp("lane teardown root FREE did not identify the RM tree"));
         }
-        lane_quiet(session, bar0, clock, LANE_QUIET_MS)?;
+        lane_quiet(session, bar0, clock, lane, LANE_QUIET_MS)?;
         let tree = self.tree.take().ok_or(Error::Gsp("lane teardown has no RmTree claim"))?;
         let slot = match tree.release_program(root) {
             Ok(slot) => slot,
@@ -1370,6 +1374,7 @@ impl LiveNvkV3<'static> {
         log!("{} phase=lane_fault lane={} slot={} programs={} notice={:?} xid={:?}", LABEL, index, slot.index(),
             lane.service.active_client_count(), notice, text);
         lane.state = LaneState::Stopped;
+        session.settle_slot(slot, true);
         lane.reset(clock, session, bar0);
         lane.state = match lane.teardown(host, clock, session, bar0) {
             Ok(()) => {
@@ -1397,9 +1402,15 @@ impl LiveNvkV3<'static> {
             lane.state == LaneState::Stopped && lane.service.active_client_count() == 0
         }) else { return };
         let started = sex_pdx::get_ticks();
+        // The old channel's last repeats are read before the new one's faults count.
+        let slot = self.lanes[index].slot;
+        if lane_quiet(session, bar0, &mut self.clock, Some(slot), LANE_QUIET_MS).is_err() {
+            return;
+        }
+        session.settle_slot(slot, false);
         let lane = self.lanes.remove(index);
         let loans = lane.service.loans();
-        let (slot, generation) = (lane.slot, lane.generation + 1);
+        let generation = lane.generation + 1;
         let mut memory = lane.into_memory();
         match open_lane_generation(&mut self.host, session, bar0, &mut self.clock, slot, generation,
             usize::from(slot.index()) - 1, &mut memory, LANE_QUIET_MS)
@@ -1436,11 +1447,11 @@ impl LiveNvkV3<'static> {
         // the GSP unload RPC went unanswered (x17 v608). GUESS from that run: RM wants
         // every client's channel gone before UNLOADING_GUEST_DRIVER.
         let stop = stop_fresh_gr_channel(session, bar0, &mut self.clock, rm_tree::FRESH_CLIENT, GOLDEN_CHANNEL);
-        let quiet = lane_quiet(session, bar0, &mut self.clock, vtd_guard::QUIET_MS);
+        let quiet = lane_quiet(session, bar0, &mut self.clock, None, vtd_guard::QUIET_MS);
         let root = session.free_receipt(bar0, &mut self.clock, rm_tree::FRESH_CLIENT, rm_tree::FRESH_CLIENT);
         let freed = root.as_ref().is_ok_and(|r| *r == FreeReply::Object {
             client: rm_tree::FRESH_CLIENT, object: rm_tree::FRESH_CLIENT });
-        let after = lane_quiet(session, bar0, &mut self.clock, vtd_guard::QUIET_MS);
+        let after = lane_quiet(session, bar0, &mut self.clock, None, vtd_guard::QUIET_MS);
         log!("{} phase=release_golden client={:#x} stop={:?} quiet={:?} root={:?} freed={} quiet_after={:?}",
             LABEL, rm_tree::FRESH_CLIENT, stop, quiet.is_ok(), root, freed as u8, after.is_ok());
     }
@@ -1651,7 +1662,7 @@ fn open_lane_generation(
     let golden_ref: &'static GoldenContext<'static> = host.golden;
     let info_static: &'static StaticInfo = host.info;
     let channels: &'static mut HostCopyChannels = unsafe { &mut *host.channels };
-    check_events(session, bar0, clock)?;
+    lane_events(session, bar0, clock, Some(slot_b))?;
     let mut tree_b = RmTree::claim_program(slot_b)?;
     tree_b.open(session, bar0, clock)?;
     let tables_b_ref = memory.tables;
@@ -1697,7 +1708,7 @@ fn open_lane_generation(
         })?;
     }
     image_b.capture_after_control(|address, page| read(bar0, &image_b, address, page))?;
-    check_events(session, bar0, clock)?;
+    lane_events(session, bar0, clock, Some(slot_b))?;
 
     unsafe { owner_ctx.accept_fresh_vas(&tree_b, &vas_b, dma.command, dma.channel, &commands)? };
     if bar0.read(chram) != 0 {
@@ -1708,13 +1719,13 @@ fn open_lane_generation(
         owner_ctx.allocate_channel_fresh(session, bar0, clock, &reservation, &route, &mut reply)?;
     }
     log_allocation_reply(LABEL, reply);
-    lane_quiet(session, bar0, clock, quiet_ms)?;
+    lane_quiet(session, bar0, clock, Some(slot_b), quiet_ms)?;
     let bound = unsafe { owner_ctx.bind_channel_fresh(session, bar0, clock)? };
-    lane_quiet(session, bar0, clock, quiet_ms)?;
+    lane_quiet(session, bar0, clock, Some(slot_b), quiet_ms)?;
     let scheduled = unsafe { session.schedule_gr_channel(bar0, clock, bound)? };
-    lane_quiet(session, bar0, clock, quiet_ms)?;
+    lane_quiet(session, bar0, clock, Some(slot_b), quiet_ms)?;
     unsafe { owner_ctx.promote(session, bar0, clock, rm_tree::FRESH_SUBDEVICE, scheduled)? };
-    lane_quiet(session, bar0, clock, quiet_ms)?;
+    lane_quiet(session, bar0, clock, Some(slot_b), quiet_ms)?;
     let promoted = owner_ctx
         .promoted_identity()
         .ok_or(Error::Gsp("program promotion missing"))?;
@@ -1723,7 +1734,7 @@ fn open_lane_generation(
     let object = unsafe {
         session.alloc_compute_object(bar0, clock, scheduled, promoted, COMPUTE_OBJECT)?
     };
-    lane_quiet(session, bar0, clock, quiet_ms)?;
+    lane_quiet(session, bar0, clock, Some(slot_b), quiet_ms)?;
 
     let (get, put) = owner_ctx.observe_fresh_compute_userd(&reservation, &route, object)?;
     let before = bar0.read(chram);
@@ -1739,7 +1750,7 @@ fn open_lane_generation(
     if token != 0 && token != candidate {
         return Err(Error::Gsp("RM token differs from runlist/CHID"));
     }
-    lane_quiet(session, bar0, clock, quiet_ms)?;
+    lane_quiet(session, bar0, clock, Some(slot_b), quiet_ms)?;
 
     let page_tables = memory.page_tables.clone();
     let pt_pool = PageTablePool::boxed(page_tables.clone(), slot_b)?;
