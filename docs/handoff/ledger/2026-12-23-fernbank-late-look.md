@@ -7,7 +7,9 @@
 - x17: scripts/x17/checks/pr-late-fernbank.toml. x17 v627, steady windows: steering in the shown
   picture 48.4 ms old (p95 53.6) with late look, 93 to 96 ms without, 43 to 45 ms a frame both ways.
   One earlier start lost the GPU while the engine loaded, before late look is on; two later starts were fine.
-- Open: about 5 ms was expected, 48 is a whole frame more. The mouse read now waits for the finished picture
-  (it had no ordering against the scene), and `[fpkit.late]` says where the age comes from: `feed_age_ms` (newest
-  sample the CPU had), `early` (sample taken before we waited for the picture), `next_done` (the GPU was already
-  through the next frame when we showed this one).
+- Why it was a frame too old: Foreplay handed out the previous picture while the next one rendered
+  (`pipelined_readback`). With late look on it now hands each picture out when it is done
+  (Foreplay d605bff5; `--env FP_READBACK_SYNC=0` brings the queued frame back).
+- x17 v631, `--late-test`: steering in the shown picture 1.7 ms old (p95 2.1), 47.6 without late look.
+  47 ms a frame both ways with the swinging camera. With a still camera and the queued frame,
+  35.5 ms a frame, the same as Fernbank without this change; still camera without the queued frame: not measured.
