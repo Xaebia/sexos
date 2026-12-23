@@ -3,6 +3,9 @@
 #![allow(dead_code)]
 use drag_vmm::vmm::Vcpu;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod native;
+
 /// A host with no console of interest.
 pub struct Quiet;
 impl sex_crossdress::process::Host for Quiet {
