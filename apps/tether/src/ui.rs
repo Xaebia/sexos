@@ -264,6 +264,7 @@ impl TetherUi {
         wave_review: Option<&PendingWaveReview>,
         input: &mut RichTextInput,
         status_line: &str,
+        installer: (tether_proto::link::Tone, &str),
         scroll_lines: usize,
     ) {
         let (w, h) = window.size();
@@ -823,7 +824,17 @@ impl TetherUi {
         let sy = h as i32 - status_h;
         Self::fill_rect(buf, w, h, 0, sy, w as i32, status_h, BG_PANE);
         Self::fill_rect(buf, w, h, 0, sy, w as i32, 1, BORDER_SUBTLE);
-        self.draw_text(buf, w, h, 12, sy + 5, w as i32 - 24, 11, status_line, TEXT_MUTED);
+        // Right half: the installer link (Whorl's tether on port 7177), dot coloured by state.
+        let half = w as i32 / 2;
+        self.draw_text(buf, w, h, 12, sy + 5, half - 24, 11, status_line, TEXT_MUTED);
+        let dot = match installer.0 {
+            tether_proto::link::Tone::Good => COL_EMERALD,
+            tether_proto::link::Tone::Busy => COL_AMBER,
+            tether_proto::link::Tone::Bad => COL_ROSE,
+            tether_proto::link::Tone::Off => TEXT_MUTED,
+        };
+        fill_rounded_rect(buf, w, h, half, sy + 8, 8, 8, 4, dot);
+        self.draw_text(buf, w, h, half + 14, sy + 5, half - 26, 11, installer.1, TEXT_PRIMARY);
 
         let mut menu_pal = TextFieldPalette::noir();
         menu_pal.bg = BG_INPUT;

@@ -49,6 +49,11 @@ pub const MIN_SECTORS: u64 = BASE_LBA + 262144;
 pub const TETHER_HOST: &[u8] = b"/system/tether.host";
 /// How a program spells [`TETHER_HOST`] (a path outside its own folder).
 pub const TETHER_HOST_SPELLED: &[u8] = b"@/system/tether.host";
+/// The installer link's state (`tether_proto::link`): written by the Whorl window that
+/// holds the tether, readable by every program as `@/system/tether.link` (read only), so
+/// the Tether app shows it and a new Whorl window knows whether to pick the tether up.
+pub const TETHER_LINK: &[u8] = b"/system/tether.link";
+pub const TETHER_LINK_SPELLED: &[u8] = b"@/system/tether.link";
 pub const STAT: u8 = 1;
 pub const LIST: u8 = 2;
 pub const MKDIR: u8 = 3;

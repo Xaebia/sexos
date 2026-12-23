@@ -2061,6 +2061,10 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
             // Every program may read where the tether's computer is (and nothing else there).
             own[..w::TETHER_HOST.len()].copy_from_slice(w::TETHER_HOST);
             w::TETHER_HOST.len()
+        } else if &raw[..path_len] == w::TETHER_LINK_SPELLED && matches!(r.kind, w::STAT | w::READ) {
+            // And the installer link's state (the Tether app shows it).
+            own[..w::TETHER_LINK.len()].copy_from_slice(w::TETHER_LINK);
+            w::TETHER_LINK.len()
         } else {
             let Some(n) = confine(&binding, &raw[..path_len], &mut own) else { return w::reply(r.seq, w::NAME, 0) };
             n

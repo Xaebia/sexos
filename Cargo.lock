@@ -12142,6 +12142,7 @@ dependencies = [
  "sex-graphics",
  "sex-pdx",
  "sex-time",
+ "spindle-shell",
  "tether-proto",
 ]
 

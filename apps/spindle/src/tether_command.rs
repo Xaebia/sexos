@@ -34,13 +34,15 @@ use sex_pdx::crash_log as log;
 use sex_pdx::memory_region::{QUERY_VIEW, READ, WRITE};
 use sex_pdx::web as w;
 use tether_proto::discovery as disc;
+use tether_proto::link;
+pub use spindle_shell::tether_words::{numeric, numeric6, parse_target, understand, Said, DEFAULT_PORT, SAID_MAX};
+use spindle_shell::tether_words::{parse_port, trim};
 
 const FLOW: u8 = 1;
 /// `tether listen`: the listening flow (the connection it accepts becomes `FLOW`).
 const LISTEN_FLOW: u8 = 2;
 /// Between asks whether the Mac has connected.
 const ACCEPT_MS: u64 = 250;
-pub const DEFAULT_PORT: u16 = 7177;
 /// Between receives while nothing arrives.
 const POLL_MS: u64 = 50;
 const OUT_MAX: usize = 16 * 1024;
@@ -312,6 +314,11 @@ pub struct Tether {
     find_after_v4: bool,
     /// Searches that found the Mac since Spindle started (`tether` says it).
     found: u32,
+    /// The installer link's state last written to `/system/tether.link`, and when.
+    link_last: Option<link::State>,
+    link_at: u64,
+    /// The person typed `tether off` (the record says `off`, not `ended`).
+    typed_off: bool,
 }
 
 pub static mut TETHER: Tether = Tether {
@@ -337,26 +344,14 @@ pub static mut TETHER: Tether = Tether {
     disc_hit: false,
     find_after_v4: false,
     found: 0,
+    link_last: None,
+    link_at: 0,
+    typed_off: false,
 };
 
 fn net() -> Option<&'static mut [u8]> {
     let view = sex_pdx::memory_region_view(w::CLIENT_SLOT, 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE).ok()?;
     Some(unsafe { core::slice::from_raw_parts_mut(view.virtual_address as *mut u8, w::REGION_BYTES) })
-}
-
-/// `a.b.c.d` -> its four bytes.
-pub fn numeric(host: &[u8]) -> Option<[u8; 4]> {
-    let mut out = [0u8; 4];
-    let mut parts = host.split(|b| *b == b'.');
-    for slot in out.iter_mut() {
-        let part = parts.next()?;
-        if part.is_empty() || part.len() > 3 || !part.iter().all(u8::is_ascii_digit) { return None; }
-        let value = part.iter().fold(0u32, |v, b| v * 10 + (*b - b'0') as u32);
-        if value > 255 { return None; }
-        *slot = value as u8;
-    }
-    if parts.next().is_some() { return None; }
-    Some(out)
 }
 
 /// Broadcast address for an IPv4 interface `addr/prefix` (None for /31 and /32,
@@ -367,66 +362,6 @@ fn subnet_broadcast(addr: [u8; 4], prefix: u8) -> Option<[u8; 4]> {
     Some((u32::from_be_bytes(addr) | !mask).to_be_bytes())
 }
 
-/// An IPv6 address in text (`fd00::1`, full or with one `::`).
-pub fn numeric6(host: &[u8]) -> Option<[u8; 16]> {
-    let groups = |part: &[u8], out: &mut [u16; 8]| -> Option<usize> {
-        if part.is_empty() { return Some(0); }
-        let mut n = 0;
-        for g in part.split(|b| *b == b':') {
-            if n == 8 || g.is_empty() || g.len() > 4 { return None; }
-            let mut v = 0u16;
-            for b in g { v = v << 4 | (*b as char).to_digit(16)? as u16; }
-            out[n] = v; n += 1;
-        }
-        Some(n)
-    };
-    let (mut head, mut tail) = ([0u16; 8], [0u16; 8]);
-    let words = match host.windows(2).position(|w| w == b"::") {
-        Some(i) => {
-            let (h, t) = (groups(&host[..i], &mut head)?, groups(&host[i + 2..], &mut tail)?);
-            if h + t > 7 { return None; }
-            let mut all = [0u16; 8];
-            all[..h].copy_from_slice(&head[..h]);
-            all[8 - t..].copy_from_slice(&tail[..t]);
-            all
-        }
-        None => { if groups(host, &mut head)? != 8 { return None; } head }
-    };
-    let mut out = [0u8; 16];
-    for (k, w) in words.iter().enumerate() { out[2 * k..2 * k + 2].copy_from_slice(&w.to_be_bytes()); }
-    Some(out)
-}
-
-/// `HOST[:PORT]` -> (host, port). IPv6: `[ADDRESS]:PORT`, or a bare address (port 7177).
-pub fn parse_target(arg: &[u8]) -> Option<(&[u8], u16)> {
-    if let Some(rest) = arg.strip_prefix(b"[") {
-        let close = rest.iter().position(|b| *b == b']')?;
-        let port = match &rest[close + 1..] { b"" => DEFAULT_PORT, [b':', digits @ ..] => parse_port(digits)?, _ => return None };
-        let host = &rest[..close];
-        numeric6(host)?;
-        return Some((host, port));
-    }
-    if arg.iter().filter(|b| **b == b':').count() > 1 { numeric6(arg)?; return Some((arg, DEFAULT_PORT)); }
-    let (host, port) = match arg.iter().rposition(|b| *b == b':') {
-        Some(i) => {
-            let digits = &arg[i + 1..];
-            if digits.is_empty() || digits.len() > 5 || !digits.iter().all(u8::is_ascii_digit) { return None; }
-            let p = digits.iter().fold(0u32, |v, b| v * 10 + (*b - b'0') as u32);
-            if !(1..=65535).contains(&p) { return None; }
-            (&arg[..i], p as u16)
-        }
-        None => (arg, DEFAULT_PORT),
-    };
-    if host.is_empty() || host.len() > 127 || host.iter().any(|b| *b <= b' ') { return None; }
-    Some((host, port))
-}
-
-fn parse_port(digits: &[u8]) -> Option<u16> {
-    if digits.is_empty() || digits.len() > 5 || !digits.iter().all(u8::is_ascii_digit) { return None; }
-    let p = digits.iter().fold(0u32, |v, b| v * 10 + (*b - b'0') as u32);
-    if (1..=65535).contains(&p) { Some(p as u16) } else { None }
-}
-
 /// Commands the tether may not run: they write disks or boot entries unchecked. (`update`
 /// is not one: its image must carry the release signature, and a failed try falls back.)
 pub fn refused(line: &[u8]) -> bool {
@@ -435,6 +370,8 @@ pub fn refused(line: &[u8]) -> bool {
         // Files runs the graft when `go` is any of its words (`install` is its old name).
         Some(b"graft") | Some(b"install") | Some(b"repair") => words.any(|w| w == b"go"),
         Some(b"format") | Some(b"mkfs") => true,
+        // Turning Tether's hands back on is the person's (turning them off is not refused).
+        Some(b"tether") => words.next() == Some(b"input") && words.next() == Some(b"on"),
         _ => false,
     }
 }
@@ -464,6 +401,9 @@ impl Tether {
 
     /// Connecting or connected.
     pub fn active(&self) -> bool { self.phase != Phase::Idle }
+    /// A live control tether (lines from the other computer run here): Tether's hands
+    /// may be held (`silk_command::Silk::hands`).
+    pub fn live_control(&self) -> bool { self.phase == Phase::Live && !self.sweep.active }
     /// Running a Wi-Fi benchmark sweep (`tether sweep`).
     pub fn sweeping(&self) -> bool { self.sweep.active }
     /// Has a network call out (the shared region is in use).
@@ -516,8 +456,63 @@ impl Tether {
             && sb.total_lines.saturating_sub(self.lines_sent) >= 512
     }
 
+    /// The installer link's state now, for `/system/tether.link`; `None` while closing
+    /// (the state after the close is what counts) or idle.
+    fn link_state(&self) -> Option<link::State> {
+        Some(match self.phase {
+            Phase::Idle => return None,
+            Phase::Close | Phase::CloseListener | Phase::Drop => return None,
+            Phase::Live if !self.listening => link::State::Up,
+            Phase::RetryWait | Phase::RetryClose => link::State::Retrying,
+            Phase::DiscBind | Phase::DiscAsk | Phase::DiscListen | Phase::DiscClose => link::State::Searching,
+            _ if self.connect_attempt > 1 => link::State::Retrying,
+            _ => link::State::Connecting,
+        })
+    }
+
+    /// A record for `/system/tether.link` when one is due: on every change of state and
+    /// every `link::HEARTBEAT_MS` while the tether runs, so a Whorl window opened later
+    /// knows this one (`me`) holds it, and once more when it ends.
+    pub fn link_report(&mut self, me: u32, now: u64, out: &mut [u8; link::RECORD_BYTES]) -> bool {
+        let state = match self.link_state() {
+            Some(state) => state,
+            None if self.phase == Phase::Idle && self.link_last.is_some_and(link::State::holds) => {
+                if self.typed_off { link::State::Off } else { link::State::Ended }
+            }
+            None => return false,
+        };
+        if self.link_last == Some(state) && (!state.holds() || now.saturating_sub(self.link_at) < link::HEARTBEAT_MS) { return false; }
+        self.link_last = Some(state);
+        self.link_at = now;
+        let tries = if state == link::State::Up { 0 } else { self.connect_attempt as u16 };
+        link::format(&link::Link { owner: me, at: now, state, host: &self.host[..self.host_len], port: self.port, tries }, out);
+        true
+    }
+
     pub fn command(&mut self, args: &[u8], sb: &mut Scrollback, fetch_busy: bool) {
-        let args = trim(args);
+        let mut said = [0u8; SAID_MAX];
+        let args = match understand(trim(args), self.active(), &mut said) {
+            Said::Line(n) => &said[..n],
+            Said::Status => &said[..0],
+            Said::Help => { help(sb); return; }
+            Said::Off => b"off",
+            Said::Saved => {
+                // Bare `tether` with nothing running: the saved Mac, or a search for one.
+                self.typed_off = false;
+                if unsafe { (*core::ptr::addr_of_mut!(crate::autoconf::AUTOCONF)).start_saved_tether() } {
+                    sb.push(b"tether: reconnecting to the saved Mac (/data/tether.conf); with none saved it searches this network.");
+                } else {
+                    sb.push(b"tether: already reading the saved Mac; one moment.");
+                }
+                return;
+            }
+            Said::Bad(why) => {
+                say!(sb, "tether: {}", why);
+                sb.push(b"  Try: tether 192.168.1.236   (the Mac's IP; port 7177 unless you add :PORT)");
+                sb.push(b"       tether                 (the saved Mac, or a search)   tether help");
+                return;
+            }
+        };
         if args.is_empty() {
             if self.phase == Phase::Live {
                 say!(sb, "tether: up to {}:{}, {} bytes sent, {} commands run", core::str::from_utf8(&self.host[..self.host_len]).unwrap_or("?"), self.port, self.bytes_out, self.commands);
@@ -531,15 +526,25 @@ impl Tether {
             } else if self.active() {
                 sb.push(b"tether: connecting.");
             } else {
-                sb.push(b"Usage: tether HOST[:PORT] (default port 7177), tether find, tether off");
-                sb.push(b"If HOST stops answering (the Mac got a new address), tether asks the network where it went.");
-                sb.push(b"Wi-Fi test run: tether sweep HOST [ROUNDS] (results in /media/Ventoy/wifi-sweep.txt)");
-                sb.push(b"On the other computer: python3 scripts/tether_host.py");
+                sb.push(b"tether: not running. Type tether to reconnect the saved Mac, or tether 192.168.1.236 (tether help).");
             }
             return;
         }
-        if args == b"off" || args == b"stop" {
-            // A saved tether the boot reconnect was about to start stays off too.
+        // Tether's hands: whether the tether may type and click (keys and pointer).
+        if args == b"input" || args.starts_with(b"input ") {
+            let silk = unsafe { &mut *core::ptr::addr_of_mut!(crate::silk_command::SILK) };
+            match trim(&args[5..]) {
+                b"on" => { silk.allow_hands(true); sb.push(b"tether: input on (while the tether is live it may type and click; the panel shows TH)."); }
+                b"off" => { silk.allow_hands(false); sb.push(b"tether: input off (the tether no longer types or clicks)."); }
+                b"" => sb.push(if silk.hands_held() { &b"tether: input on, hands held (TH in the panel)."[..] } else if silk.hands_allowed() { &b"tether: input on (hands are taken while a tether is live)."[..] } else { &b"tether: input off."[..] }),
+                _ => sb.push(b"Usage: tether input [on|off]"),
+            }
+            return;
+        }
+        if args == b"off" {
+            // A saved tether the boot reconnect was about to start stays off too, and no
+            // other Whorl window picks it up (`/system/tether.link` says off).
+            self.typed_off = true;
             unsafe { (*core::ptr::addr_of_mut!(crate::autoconf::AUTOCONF)).cancel_saved_tether(); }
             self.next_len = 0;
             sex_pdx::serial_record!("[spindle.tether.off] phase={:?} attempt={}", self.phase, self.connect_attempt);
@@ -705,7 +710,10 @@ impl Tether {
             say!(sb, "tether: waiting for the network, then listening on port {}", port);
             return;
         }
-        let Some((host, port)) = parse_target(args) else { sb.push(b"Usage: tether HOST[:PORT] | tether listen [PORT] | tether sweep HOST [ROUNDS]"); return };
+        let Some((host, port)) = parse_target(args) else {
+            sb.push(b"tether: that is not an address. Try tether 192.168.1.236 (port 7177 unless you add :PORT), or tether help.");
+            return;
+        };
         self.listening = false;
         self.connect_attempt = 1;
         self.host[..host.len()].copy_from_slice(host);
@@ -713,11 +721,16 @@ impl Tether {
         self.port = port;
         self.reset(sb);
         self.phase = Phase::Up;
-        say!(sb, "tether: connecting to {}:{}", core::str::from_utf8(host).unwrap_or("?"), port);
+        if port == DEFAULT_PORT && !args.ends_with(b":7177") {
+            say!(sb, "tether: connecting to {}:{} (the installer port; add :PORT for another)", core::str::from_utf8(host).unwrap_or("?"), port);
+        } else {
+            say!(sb, "tether: connecting to {}:{}", core::str::from_utf8(host).unwrap_or("?"), port);
+        }
     }
 
     /// A fresh session: the boot log head and Spindle's retained lines go first.
     fn reset(&mut self, sb: &Scrollback) {
+        self.typed_off = false;
         self.out_len = 0;
         self.in_len = 0;
         self.queue_count = 0;
@@ -2011,11 +2024,16 @@ impl Tether {
     }
 }
 
-fn trim(mut s: &[u8]) -> &[u8] {
-    while let [b' ' | b'\t', rest @ ..] = s { s = rest; }
-    while let [rest @ .., b' ' | b'\t'] = s { s = rest; }
-    s
+fn help(sb: &mut Scrollback) {
+    sb.push(b"tether                  reconnect the saved Mac (or search this network for one)");
+    sb.push(b"tether 192.168.1.236    connect to that Mac on port 7177 (the installer link); HOST:PORT or HOST PORT for another");
+    sb.push(b"tether find             search this network for tether_host.py (UDP 7176)");
+    sb.push(b"tether off              stop it; it stays off until you ask again (also: stop, end, quit)");
+    sb.push(b"tether status           what it is doing now");
+    sb.push(b"It reconnects by itself: after Wi-Fi drops, when the Mac moves address, and in a new Whorl window when the old one closes.");
+    sb.push(b"More: tether listen [PORT], tether sweep HOST [ROUNDS], tether id. On the Mac: python3 scripts/tether_host.py");
 }
+
 
 /// `hotswap <server_name>`: shows hot-swap target info and host push command.
 pub fn hotswap_command(args: &[u8], sb: &mut Scrollback) {
