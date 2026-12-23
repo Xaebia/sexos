@@ -26,7 +26,9 @@
 //! keyboard reference; Escape closes it.
 //!
 //! `vellum --thumb @IN @OUT SIZE` opens no window: it writes the first page, on white, as
-//! a thumbnail (the format is in the `thumb` module).
+//! a thumbnail (the format is in the `thumb` module). `vellum --forms-selftest` opens no
+//! window either: it fills, signs and reads back a Reader-extended form in memory and logs
+//! `[vellum.forms.selftest] ok=1 ...` (the x17 check of megawave 6 P10).
 mod sample;
 #[cfg_attr(not(target_os = "hermit"), allow(dead_code))]
 mod marks;

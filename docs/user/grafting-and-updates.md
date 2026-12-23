@@ -78,6 +78,14 @@ Or specify a custom update mirror:
 update https://releases.sexos.dev/nightly/update.bin
 ```
 
+To see where the system stands without changing anything:
+```text
+update status
+```
+It prints the running slot (`a`, `b`, or `none` when started from a stick), the version
+that passed its trial, the candidate, the trial state, whether the other slot can start,
+whether this build takes signed updates, and the boot image's SHA-256.
+
 ### The Update Lifecycle
 1. **Fetch & Verification**: Spindle downloads the update package and validates its cryptographic signature against trusted public keys.
 2. **Standby Staging**: The payload is written into the inactive partition slot. Your running system is completely untouched.

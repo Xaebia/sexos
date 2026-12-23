@@ -48,6 +48,10 @@ pub trait Host {
     fn save_document(&mut self, _path: &[u8], _data: &[u8], _auto: bool) -> Option<Result<(), Err>> { None }
     /// Whether saved documents save changes on their own (on by default in SexOS).
     fn autosave(&self) -> bool { false }
+    /// Non-blocking poll for externally produced diagnostics `(path, source, diagnostics)`.
+    /// An empty `diagnostics` vec explicitly clears stale diagnostics from `source` on `path`.
+    /// Returns `None` when nothing new arrived.
+    fn poll_diagnostics(&mut self) -> Option<Vec<(Vec<u8>, String, Vec<quil_core::lsp::Diagnostic>)>> { None }
 }
 
 /// The project folder through the host, for `quil_core::project`.
