@@ -871,7 +871,7 @@ impl DynamicVas {
         kind: u8,
     ) -> Result<(), &'static str> {
         unsafe {
-            self.map_aperture(mmio, clock, Aperture::CoherentSystem, va, pages, device_start, owned_iova, kind)
+            self.map_aperture(mmio, clock, Aperture::CoherentSystem, Access::ReadWrite, va, pages, device_start, owned_iova, kind)
         }
     }
 
@@ -891,8 +891,28 @@ impl DynamicVas {
         kind: u8,
     ) -> Result<(), &'static str> {
         unsafe {
-            self.map_aperture(mmio, clock, Aperture::LocalVideo, va, pages, phys_start, owned_vram, kind)
+            self.map_aperture(mmio, clock, Aperture::LocalVideo, Access::ReadWrite, va, pages, phys_start, owned_vram, kind)
         }
+    }
+
+    /// Map memory that belongs to another address space's program, for reading only.
+    ///
+    /// # Safety
+    /// Exclusive PRAMIN selector; `owned` stays that program's until unmapped and TLB-flushed.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn map_read_only(
+        &mut self,
+        mmio: &mut impl Mmio,
+        clock: &mut impl Clock,
+        va: u64,
+        pages: u64,
+        start: u64,
+        owned: Range<u64>,
+        vram: bool,
+        kind: u8,
+    ) -> Result<(), &'static str> {
+        let aperture = if vram { Aperture::LocalVideo } else { Aperture::CoherentSystem };
+        unsafe { self.map_aperture(mmio, clock, aperture, Access::ReadOnly, va, pages, start, owned, kind) }
     }
 
     unsafe fn map_aperture(
@@ -900,6 +920,7 @@ impl DynamicVas {
         mmio: &mut impl Mmio,
         clock: &mut impl Clock,
         aperture: Aperture,
+        access: Access,
         va: u64,
         pages: u64,
         phys_start: u64,
@@ -918,7 +939,7 @@ impl DynamicVas {
                     aperture,
                     owned.clone(),
                     phys_start + page_idx * PAGE,
-                    Access::ReadWrite,
+                    access,
                     kind,
                 ) {
                     Some(v) => batch[j] = v,
@@ -1339,6 +1360,28 @@ mod tests {
             assert_eq!(*spare.get_or_insert(vas.spare.len()), vas.spare.len());
         }
         assert_eq!(mmio.read64(pd2(1)), replay);
+    }
+
+    #[test]
+    fn another_programs_memory_is_mapped_for_reading_only() {
+        let local_base = 0x1000_0000u64;
+        let local = local_base..local_base + gr_vm::TABLE_PAGES as u64 * PAGE;
+        let root = local_base + gr_vm::ROOT_INDEX as u64 * PAGE;
+        let pool = PageTablePool::new(ProgramVram::new(0x2000_0000..0x2040_0000).unwrap(), ProgramSlot::new(1).unwrap());
+        let mut vas = DynamicVas::new(local, root, Some(pool));
+        let (mut mmio, mut clock) = (FakeMmio::new(), FakeClock(0));
+        for (va, memory, vram, aperture) in [
+            (VA_USABLE_START, 0x1_0000_0000..0x1_0000_2000u64, false, Aperture::CoherentSystem),
+            (VA_USABLE_START + WINDOW, 0x3000_0000..0x3000_2000, true, Aperture::LocalVideo),
+        ] {
+            unsafe { vas.map_read_only(&mut mmio, &mut clock, va, 2, memory.start, memory.clone(), vram, 0) }.unwrap();
+            let (at, _) = vas.lookup_leaf_entry(va + PAGE).unwrap();
+            let word = mmio.read64(at);
+            assert_eq!(word, pte::program_leaf(aperture, memory.clone(), memory.start + PAGE, Access::ReadOnly, 0).unwrap());
+            assert_ne!(word, pte::program_leaf(aperture, memory.clone(), memory.start + PAGE, Access::ReadWrite, 0).unwrap());
+            unsafe { vas.unmap_range(&mut mmio, &mut clock, va, 2, |_| false) }.unwrap();
+            assert_eq!(mmio.read64(at), 0);
+        }
     }
 
     #[test]

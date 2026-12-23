@@ -253,7 +253,7 @@ fn production_uses_owned_live_route_both_paint_branches_and_terminal_cleanup() {
     assert!(load.find("bitmap_binding::Binding::from_catalog(slot,c)").unwrap()<load.find("BITMAP_STORES.initialize_once(binding)").unwrap());
     assert!(load.contains("assert!(unsafe { BITMAP_STORES.initialize_once(binding) },"));
     assert!(load.contains("assert_eq!(unsafe { BITMAP_STORES.initialized_count() },sex_pdx::app_catalog::count(sex_pdx::app_catalog::App::Browser),"));
-    assert!(source.find("let mut lifecycle = load_lifecycle_catalog();").unwrap()<source.find("let Some(msg) = sex_pdx::pdx_try_listen_raw(0)").unwrap());
+    assert!(source.find("let mut lifecycle = load_lifecycle_catalog();").unwrap()<source.find("let Some(msg) = organza_out::stashed().or_else(|| sex_pdx::pdx_try_listen_raw(0))").unwrap());
     let branch=&source[source.find("                sex_pdx::bitmap_batch::BEGIN |").unwrap()..];
     let branch=&branch[..branch.find("                sex_pdx::text_batch::BEGIN |").unwrap()];
     assert!(branch.find("BITMAP_STORES.binding_for(msg.caller_pd,msg.arg0)").unwrap()<branch.find("binding.admits(msg.caller_pd,msg.caller_task,msg.arg0)").unwrap());
