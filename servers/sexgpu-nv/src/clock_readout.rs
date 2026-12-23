@@ -1,9 +1,10 @@
 //! What the firmware says about clocks, P-state and temperature while Vulkan
 //! programs run (`[nvidia.clock]`). Reads only; nothing here sets a clock or limit.
 
-use crate::{log, Bar0};
+use crate::Bar0;
 use sex_gpu_nv::rm::{ClockNow, Session, CLK_DOMAIN_GRAPHICS, CLK_DOMAIN_MEMORY};
 use sex_gpu_nv::Clock;
+use sex_pdx::serial_record as log;
 
 const EVERY_MS: u64 = 2_000;
 /// Half an hour of Vulkan use per start, then the readout ends.
