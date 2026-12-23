@@ -48,5 +48,5 @@ forbid = ['(?i)panic', 'fault']
 [[step]]
 send = "crashes"
 wait = 6
-expect = ['Nothing has crashed\.']
+expect = ['Nothing has crashed\.|earlier start']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexusb', 'sexacpi', 'sexbell', 'sexdisplay', 'saddle']

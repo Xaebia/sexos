@@ -363,8 +363,24 @@ fn eval_points(pts: &[CurvePoint], temp_c: u8) -> u8 {
     last.duty_pct
 }
 
+fn eval_rpm_points(pts: &[RpmPoint], temp_c: u8) -> u16 {
+    if temp_c <= pts[0].temp_c { return pts[0].rpm; }
+    let last = pts[pts.len() - 1];
+    if temp_c >= last.temp_c { return last.rpm; }
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if temp_c <= b.temp_c {
+            let dt = (b.temp_c - a.temp_c) as u32;
+            let num = (temp_c - a.temp_c) as u32 * (b.rpm - a.rpm) as u32;
+            return (a.rpm as u32 + (num + dt / 2) / dt).min(u16::MAX as u32) as u16;
+        }
+    }
+    last.rpm
+}
+
 /// Validates an RPM-target fan curve against a hardware `Fan` descriptor's
-/// `[min_rpm, max_rpm]` limits and the strict thermal safety floor at `>= 60°C`.
+/// `[min_rpm, max_rpm]` limits and the strict thermal safety floor across all
+/// interpolated high temperatures (`60°C..=100°C`).
 pub fn validate_rpm_curve(pts: &[RpmPoint], fan: &Fan) -> Result<(), CurveError> {
     if pts.is_empty() { return Err(CurveError::Empty); }
     if pts.len() > MAX_CURVE_POINTS { return Err(CurveError::TooManyPoints); }
@@ -386,8 +402,24 @@ pub fn validate_rpm_curve(pts: &[RpmPoint], fan: &Fan) -> Result<(), CurveError>
             }
         }
     }
+    // Validate interpolated RPM across every temperature >= 60°C so sparse or
+    // low-temperature-only curves cannot bypass the high-temperature safety floor.
+    for tc in SAFETY_FLOOR_TEMP_C..=100 {
+        let min_duty = min_safe_duty_pct(tc);
+        let min_safe_rpm = if fan.max_rpm > 0 {
+            ((fan.max_rpm as u32 * min_duty as u32) / 100).max(fan.min_rpm as u32) as u16
+        } else { 1 };
+        let rpm = eval_rpm_points(pts, tc);
+        if rpm < min_safe_rpm || rpm == 0 {
+            return Err(CurveError::UnsafeThermalFloor { temp_c: tc, min_duty_pct: min_duty });
+        }
+    }
     Ok(())
 }
+
+/// Conservative failsafe temperature (°C) used if all thermal sensors fail to
+/// report while a custom AWCC curve is active (`min_safe_duty_pct(80) == 60%`).
+pub const FAILSAFE_BLIND_TEMP_C: u8 = 80;
 
 /// Sets fan boost while clamping to the strict thermal safety floor for `temp_c`.
 pub fn set_boost_safe(fw: &mut impl Firmware, inv: &Inventory, fan: u8, requested_boost: u8, temp_c: u8) -> bool {
@@ -396,10 +428,12 @@ pub fn set_boost_safe(fw: &mut impl Firmware, inv: &Inventory, fan: u8, requeste
 }
 
 /// Evaluates `curve` at the hottest plausible sensor temperature and applies the
-/// resulting safe boost to every AWCC fan in `inv`.
+/// resulting safe boost to every AWCC fan in `inv`. When no plausible temperature
+/// sensor reading is available, fails safe to [`FAILSAFE_BLIND_TEMP_C`] rather
+/// than leaving `boost = 0` latched.
 pub fn apply_curve(fw: &mut impl Firmware, inv: &Inventory, reading: &Reading, curve: &AwccFanCurve) -> Option<u8> {
     if inv.fans().is_empty() { return None; }
-    let temp_c = reading.hottest_celsius()?;
+    let temp_c = reading.hottest_celsius().unwrap_or(FAILSAFE_BLIND_TEMP_C);
     let duty = curve.eval_duty(temp_c);
     let boost = safe_boost_for_temp(duty_to_boost(duty), temp_c);
     if reading.profile != Some(PROFILE_CUSTOM) && !activate(fw, inv, PROFILE_CUSTOM) {
@@ -584,12 +618,27 @@ mod tests {
             validate_rpm_curve(&[RpmPoint { temp_c: 45, rpm: 0 }, RpmPoint { temp_c: 75, rpm: 0 }], &fan),
             Err(CurveError::UnsafeThermalFloor { temp_c: 75, .. })
         ));
+        // Single-point curve below 60 C would hold 0 RPM at high temp -> rejected.
+        assert!(matches!(
+            validate_rpm_curve(&[RpmPoint { temp_c: 45, rpm: 0 }], &fan),
+            Err(CurveError::UnsafeThermalFloor { temp_c: 60, .. })
+        ));
+        // Sparse 55 C -> 100 C curve interpolates below 20% at 60 C -> rejected.
+        assert!(matches!(
+            validate_rpm_curve(&[RpmPoint { temp_c: 55, rpm: 0 }, RpmPoint { temp_c: 100, rpm: 5600 }], &fan),
+            Err(CurveError::UnsafeThermalFloor { temp_c: 60, .. })
+        ));
         assert!(matches!(
             validate_rpm_curve(&[RpmPoint { temp_c: 60, rpm: 6000 }], &fan),
             Err(CurveError::RpmOutOfBounds { rpm: 6000, .. })
         ));
         assert!(validate_rpm_curve(
-            &[RpmPoint { temp_c: 45, rpm: 0 }, RpmPoint { temp_c: 65, rpm: 2200 }, RpmPoint { temp_c: 85, rpm: 4800 }],
+            &[
+                RpmPoint { temp_c: 45, rpm: 0 },
+                RpmPoint { temp_c: 65, rpm: 2200 },
+                RpmPoint { temp_c: 85, rpm: 4800 },
+                RpmPoint { temp_c: 95, rpm: 5600 },
+            ],
             &fan
         ).is_ok());
 
@@ -606,5 +655,11 @@ mod tests {
         let boost = apply_curve(&mut fw, &inv, &reading, &curve).unwrap();
         assert!(boost >= duty_to_boost(min_safe_duty_pct(61)));
         assert_eq!(fw.boost, [boost, boost]);
+
+        // Sensor loss (all celsius == None) fails safe to FAILSAFE_BLIND_TEMP_C instead of 0 boost.
+        let blind = Reading { rpm: [Some(0); MAX_RESOURCES], celsius: [None; MAX_RESOURCES], profile: Some(PROFILE_CUSTOM) };
+        let blind_boost = apply_curve(&mut fw, &inv, &blind, &curve).unwrap();
+        assert!(blind_boost >= duty_to_boost(min_safe_duty_pct(FAILSAFE_BLIND_TEMP_C)));
+        assert_eq!(fw.boost, [blind_boost, blind_boost]);
     }
 }

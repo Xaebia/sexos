@@ -25,11 +25,11 @@ impl VrrRange {
     pub const MIN_SUPPORTED_HZ: u16 = 20;
     pub const MAX_SUPPORTED_HZ: u16 = 1000;
 
-    /// Returns `true` when `[min_hz, max_hz]` is non-empty and within display hardware bounds.
+    /// Returns `true` when `[min_hz, max_hz]` is a non-degenerate VRR range within display hardware bounds.
     pub const fn is_valid(&self) -> bool {
         self.min_hz >= Self::MIN_SUPPORTED_HZ
             && self.max_hz <= Self::MAX_SUPPORTED_HZ
-            && self.min_hz <= self.max_hz
+            && self.min_hz < self.max_hz
     }
 
     /// Clamps `hz` into `[min_hz, max_hz]`.
@@ -88,17 +88,28 @@ impl Timing {
 }
 
 /// Decodes EDID Display Range Limits (`0xFD`) from the base block's four
-/// 18-byte descriptor slots, including EDID 1.4 >255 Hz rate offsets (e.g. 360 Hz).
+/// 18-byte descriptor slots, including EDID 1.4 >255 Hz vertical rate offsets (e.g. 360 Hz).
 pub fn edid_vrr_range(edid: &[u8]) -> Option<VrrRange> {
     if edid.len() < 128 {
         return None;
     }
+    // VESA E-EDID 1.4+ (version 1, revision >= 4) defines byte 4 rate-offset flags.
+    let edid_14 = edid[18] == 1 && edid[19] >= 4;
     for d in edid[54..126].chunks(18) {
         if d.len() == 18 && d[0] == 0 && d[1] == 0 && d[2] == 0 && d[3] == 0xFD {
-            // EDID 1.4 Section 3.10.3.3: byte 4 bits 1:0 = min vertical offset (+255 when bit 1 set),
-            // bits 3:2 = max vertical offset (+255 when bit 3 set).
-            let min_off = if (d[4] & 0x02) != 0 { 255u16 } else { 0 };
-            let max_off = if (d[4] & 0x08) != 0 { 255u16 } else { 0 };
+            // E-EDID 1.4 Section 3.10.3.3: byte 4 bits 1:0 = vertical rate offsets:
+            // 00 = none, 01 = reserved, 10 = max +255 Hz, 11 = min & max +255 Hz.
+            let (min_off, max_off) = if edid_14 {
+                match d[4] & 0x03 {
+                    0x00 => (0u16, 0u16),
+                    0x01 => continue,
+                    0x02 => (0u16, 255u16),
+                    0x03 => (255u16, 255u16),
+                    _ => unreachable!(),
+                }
+            } else {
+                (0u16, 0u16)
+            };
             let range = VrrRange {
                 min_hz: d[5] as u16 + min_off,
                 max_hz: d[6] as u16 + max_off,

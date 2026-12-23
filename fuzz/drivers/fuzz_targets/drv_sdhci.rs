@@ -6,11 +6,11 @@
 use sexos_driver_fuzz::{tick, Src};
 use std::cell::{Cell, RefCell};
 
-struct FuzzRegs {
-    src: RefCell<Src<'static>>,
+struct FuzzRegs<'a> {
+    src: RefCell<Src<'a>>,
 }
 
-impl harness::Regs for FuzzRegs {
+impl harness::Regs for FuzzRegs<'_> {
     fn read32(&mut self, _offset: u32) -> u32 {
         tick();
         let mut s = self.src.borrow_mut();
@@ -34,8 +34,7 @@ impl harness::Clock for FuzzClock {
 }
 
 fn run(d: &[u8]) {
-    let leaked: &'static [u8] = Box::leak(d.to_vec().into_boxed_slice());
-    let mut s = Src::new(leaked);
+    let mut s = Src::new(d);
     let mask = s.u32();
     let _ = sex_sdhci::select_best_tuning_phase(mask);
     let addr = s.u64();
@@ -44,7 +43,7 @@ fn run(d: &[u8]) {
     let _ = sex_sdhci::build_sg_table(&[(addr, len)], sex_sdhci::DEFAULT_DMA_LIMIT, &mut table);
 
     let mut clock = FuzzClock(Cell::new(0));
-    let mut sink = harness::record::Sink::new(|_| {});
+    let mut sink = harness::record::Quiet;
     let kind = if s.u8() & 1 == 0 { sex_sdhci::ChipKind::Rts525a } else { sex_sdhci::ChipKind::Rts522a };
     let regs = FuzzRegs { src: RefCell::new(s) };
     if let Ok(mut cr) = sex_sdhci::CardReader::start(regs, kind, &mut clock, &mut sink) {
@@ -57,4 +56,4 @@ fn seeds() -> Vec<Vec<u8>> {
     vec![vec![0xFF; 64], vec![0x00; 64], vec![0xAA; 128]]
 }
 
-sexos_driver_fuzz::fuzz!(run, seeds);
+sexos_driver_fuzz::driver_target!(run, seeds);

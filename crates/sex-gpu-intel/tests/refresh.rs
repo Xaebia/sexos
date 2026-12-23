@@ -237,13 +237,42 @@ fn adaptive_sync_360hz_edid_range_and_vrr_clamping() {
         flags: 3,
     };
     let mut edid = [0u8; 128];
-    // Slot 1 at byte 72: Display Range Limits (0xFD) for 48..=360 Hz (max offset +255 via byte 4 bit 3 = 0x08).
-    edid[72..80].copy_from_slice(&[0x00, 0x00, 0x00, 0xFD, 0x08, 48, 105, 10]);
-    let range = timing::edid_vrr_range(&edid).expect("EDID range 48..=360 Hz");
+    edid[18] = 1;
+    edid[19] = 4; // EDID 1.4
+    // Slot 1 at byte 72: Display Range Limits (0xFD) for 48..=360 Hz (d[4] & 0x03 == 0x02 -> max +255).
+    edid[72..80].copy_from_slice(&[0x00, 0x00, 0x00, 0xFD, 0x02, 48, 105, 10]);
+    let range = timing::edid_vrr_range(&edid).expect("EDID 1.4 range 48..=360 Hz");
     assert_eq!(range, timing::VrrRange { min_hz: 48, max_hz: 360 });
     assert_eq!(range.clamp_hz(24), 48);
     assert_eq!(range.clamp_hz(500), 360);
     assert_eq!(range.clamp_hz(165), 165);
+
+    // Horizontal offset bits (0x08) combine with vertical max offset (0x02) -> d[4] = 0x0A.
+    edid[76] = 0x0A;
+    assert_eq!(timing::edid_vrr_range(&edid), Some(timing::VrrRange { min_hz: 48, max_hz: 360 }));
+
+    // d[4] = 0x03 adds +255 to both min and max vertical rates.
+    edid[72..80].copy_from_slice(&[0x00, 0x00, 0x00, 0xFD, 0x03, 5, 105, 10]);
+    assert_eq!(timing::edid_vrr_range(&edid), Some(timing::VrrRange { min_hz: 260, max_hz: 360 }));
+
+    // d[4] = 0x01 is reserved and must be skipped.
+    edid[72..80].copy_from_slice(&[0x00, 0x00, 0x00, 0xFD, 0x01, 48, 105, 10]);
+    assert_eq!(timing::edid_vrr_range(&edid), None);
+
+    // EDID 1.3 (revision 3) ignores byte-4 offset flags.
+    edid[19] = 3;
+    edid[72..80].copy_from_slice(&[0x00, 0x00, 0x00, 0xFD, 0x02, 48, 105, 10]);
+    assert_eq!(timing::edid_vrr_range(&edid), Some(timing::VrrRange { min_hz: 48, max_hz: 105 }));
+
+    // Degenerate fixed-refresh 60..60 is NOT a valid VRR range.
+    edid[19] = 4;
+    edid[72..80].copy_from_slice(&[0x00, 0x00, 0x00, 0xFD, 0x00, 60, 60, 10]);
+    assert_eq!(timing::edid_vrr_range(&edid), None);
+    assert!(!timing::VrrRange { min_hz: 60, max_hz: 60 }.is_valid());
+    assert_eq!(
+        refresh::plan_vrr(&t360, timing::VrrRange { min_hz: 60, max_hz: 60 }, 60_000, true),
+        Err(Refusal::VrrRange)
+    );
 
     // Refuses when DPCD MSA_TIMING_PAR_IGNORED is clear.
     assert_eq!(refresh::plan_vrr(&t360, range, 240_000, false), Err(Refusal::VrrUnsupported));

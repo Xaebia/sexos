@@ -109,10 +109,20 @@ impl Awcc {
             let inv = self.inventory;
             if let Some(boost) = awcc::apply_curve(&mut self.fw(aml), &inv, &r, &curve) {
                 r.profile = Some(awcc::PROFILE_CUSTOM);
-                if self.reads % 60 == 0 {
-                    serial_println!("[sexacpi.awcc.curve] temp_c={} boost={} fans={}",
-                        r.hottest_celsius().unwrap_or(0), boost, inv.fan_count);
+                if self.reads % 60 == 0 || r.hottest_celsius().is_none() {
+                    serial_println!("[sexacpi.awcc.curve] temp_c={} boost={} fans={} blind={}",
+                        r.hottest_celsius().unwrap_or(awcc::FAILSAFE_BLIND_TEMP_C),
+                        boost,
+                        inv.fan_count,
+                        r.hottest_celsius().is_none() as u8);
                 }
+            } else {
+                self.curve = None;
+                if let Some(fallback) = awcc::for_profile(Profile::Balanced, inv.profiles()) {
+                    let _ = awcc::activate(&mut self.fw(aml), &inv, fallback);
+                    r.profile = Some(fallback);
+                }
+                serial_println!("[sexacpi.awcc.curve] fallback=balanced reason=apply_failed");
             }
         }
         self.reads = self.reads.wrapping_add(1);

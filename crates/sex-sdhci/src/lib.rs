@@ -544,10 +544,17 @@ impl<R: Regs> CardReader<R> {
             return Err(Error::BadRequest);
         }
         let bytes = (sectors as usize) * SECTOR_SIZE;
-        if bytes > data_buf.len() || cmd_buf.len() < 36 || sg_buf.len() < core::mem::size_of::<SgDesc>() {
+        let sg_bytes = core::mem::size_of::<SgDesc>();
+        if bytes > data_buf.len() || cmd_buf.len() < 36 || sg_buf.len() < sg_bytes {
             return Err(Error::BadRequest);
         }
-        if cmd_buf.bus >= self.dma_limit || sg_buf.bus >= self.dma_limit || data_buf.bus + bytes as u64 > self.dma_limit {
+        if cmd_buf.bus % 4 != 0 || sg_buf.bus % 4 != 0 || data_buf.bus % 4 != 0 {
+            return Err(Error::BadRequest);
+        }
+        if cmd_buf.bus.checked_add(36).is_none_or(|e| e > self.dma_limit)
+            || sg_buf.bus.checked_add(sg_bytes as u64).is_none_or(|e| e > self.dma_limit)
+            || data_buf.bus.checked_add(bytes as u64).is_none_or(|e| e > self.dma_limit)
+        {
             return Err(Error::BadRequest);
         }
 
@@ -559,7 +566,12 @@ impl<R: Regs> CardReader<R> {
         } else {
             17u8
         };
-        let addr_arg = if card.sdhc_sdxc { lba as u32 } else { (lba as u32).saturating_mul(SECTOR_SIZE as u32) };
+        let lba32 = u32::try_from(lba).map_err(|_| Error::BadRequest)?;
+        let addr_arg = if card.sdhc_sdxc {
+            lba32
+        } else {
+            lba32.checked_mul(SECTOR_SIZE as u32).ok_or(Error::BadRequest)?
+        };
         let cmds = [
             HostCmd::write_reg(internal::SD_CMD0, 0xFF, 0x40 | cmd_opcode),
             HostCmd::write_reg(internal::SD_CMD1, 0xFF, (addr_arg >> 24) as u8),

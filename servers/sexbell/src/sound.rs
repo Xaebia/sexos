@@ -900,6 +900,7 @@ fn open() -> Result<Player, &'static str> {
         if let Err(refusal) = boundary.validate() {
             sex_pdx::serial_record!("[bell.hdmi.nv.deferred] vendor={:#06x} device={:#06x} peer={:?} reason={:?} owner=rtx-1415",
                 identity.vendor, identity.product, peer_poll, refusal);
+            return Err("nv_hdmi_deferred");
         }
     }
     if identity.vendor != v::VENDOR { return open_hda(view, identity.vendor); }

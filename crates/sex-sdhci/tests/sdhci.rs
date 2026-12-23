@@ -254,3 +254,77 @@ fn card_removal_ocp_fault_and_gone_device_fail_safely() {
     assert_eq!(r4.poll_card_detect(&mut out), CardState::Removed);
     assert!(r4.card.is_none());
 }
+
+#[test]
+fn transfer_blocks_rejects_dma_overflow_straddling_unaligned_rings_and_sdsc_overflow() {
+    let mut clock = MockClock::new();
+    let mut out = Lines::new();
+    let mut reader = CardReader::start(ModelRegs::new(Rts525aModel::new(true)), ChipKind::Rts525a, &mut clock, &mut out).unwrap();
+    let _ = reader.probe_card(&mut clock, &mut out).unwrap();
+
+    let mut cmd_raw = [0u8; 64];
+    let mut sg_raw = [0u8; 64];
+    let mut data_raw = [0u8; 512];
+    let mut cmd_buf = DmaBuf { cpu: &mut cmd_raw, bus: 0x0010_0000 };
+    let mut sg_buf = DmaBuf { cpu: &mut sg_raw, bus: 0x0010_1000 };
+    let mut data_buf = DmaBuf { cpu: &mut data_raw, bus: 0x0010_2000 };
+
+    // u64::MAX addition overflow must return BadRequest instead of panicking.
+    data_buf.bus = u64::MAX - 128;
+    assert_eq!(
+        reader.transfer_blocks(false, 0, 1, &mut cmd_buf, &mut sg_buf, &data_buf, &mut clock, Wait::<NoIrq>::Poll, &mut out),
+        Err(Error::BadRequest)
+    );
+    data_buf.bus = 0x0010_2000;
+
+    // Straddling dma_limit (dma_limit - 4) on cmd_buf (36B), sg_buf (16B), and data_buf (512B).
+    cmd_buf.bus = DEFAULT_DMA_LIMIT - 4;
+    assert_eq!(
+        reader.transfer_blocks(false, 0, 1, &mut cmd_buf, &mut sg_buf, &data_buf, &mut clock, Wait::<NoIrq>::Poll, &mut out),
+        Err(Error::BadRequest)
+    );
+    cmd_buf.bus = 0x0010_0000;
+
+    sg_buf.bus = DEFAULT_DMA_LIMIT - 4;
+    assert_eq!(
+        reader.transfer_blocks(false, 0, 1, &mut cmd_buf, &mut sg_buf, &data_buf, &mut clock, Wait::<NoIrq>::Poll, &mut out),
+        Err(Error::BadRequest)
+    );
+    sg_buf.bus = 0x0010_1000;
+
+    data_buf.bus = DEFAULT_DMA_LIMIT - 4;
+    assert_eq!(
+        reader.transfer_blocks(false, 0, 1, &mut cmd_buf, &mut sg_buf, &data_buf, &mut clock, Wait::<NoIrq>::Poll, &mut out),
+        Err(Error::BadRequest)
+    );
+    data_buf.bus = 0x0010_2000;
+
+    // Unaligned cmd_buf / sg_buf addresses must be rejected.
+    cmd_buf.bus = 0x0010_0002;
+    assert_eq!(
+        reader.transfer_blocks(false, 0, 1, &mut cmd_buf, &mut sg_buf, &data_buf, &mut clock, Wait::<NoIrq>::Poll, &mut out),
+        Err(Error::BadRequest)
+    );
+    cmd_buf.bus = 0x0010_0000;
+
+    sg_buf.bus = 0x0010_1002;
+    assert_eq!(
+        reader.transfer_blocks(false, 0, 1, &mut cmd_buf, &mut sg_buf, &data_buf, &mut clock, Wait::<NoIrq>::Poll, &mut out),
+        Err(Error::BadRequest)
+    );
+    sg_buf.bus = 0x0010_1000;
+
+    // SDSC byte-address LBA * 512 overflow (> u32::MAX) must be refused cleanly.
+    reader.card = Some(CardInfo {
+        rca: 1,
+        sdhc_sdxc: false,
+        uhs_1v8: false,
+        block_count: 1 << 25,
+        block_size: 512,
+        tuning_phase: None,
+    });
+    assert_eq!(
+        reader.transfer_blocks(false, 1 << 23, 1, &mut cmd_buf, &mut sg_buf, &data_buf, &mut clock, Wait::<NoIrq>::Poll, &mut out),
+        Err(Error::BadRequest)
+    );
+}
