@@ -18,6 +18,8 @@ pub const TETHER_CONF_PATH: &[u8] = b"/data/tether.conf";
 /// The tether host every program may read (`sex_pdx::fs::TETHER_HOST`), kept equal to
 /// tether.conf: written when that is saved and when it is read at boot.
 pub const TETHER_HOST_PATH: &[u8] = sex_pdx::fs::TETHER_HOST;
+/// The installer link's state (`tether_proto::link`): which Whorl window holds the tether.
+pub const TETHER_LINK_PATH: &[u8] = sex_pdx::fs::TETHER_LINK;
 pub const SYSTEM_DIR: &[u8] = b"/system";
 pub const DEFAULT_TETHER_PORT: u16 = 7177;
 
@@ -360,7 +362,11 @@ mod runtime {
     const WAIT_WIFI_MS: u64 = 150_000;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum BootPhase { NotYet, ReadWifi, ReadTether, WaitWifi, Done }
+    enum BootPhase { NotYet, ReadWifi, ReadTether, WaitWifi, Done,
+        /// A Whorl window opened after boot: who holds the installer link?
+        ReadLink,
+        /// Another window holds it: look again at `watch_at` (take over once it is gone).
+        Watch }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum IoPhase {
@@ -368,6 +374,7 @@ mod runtime {
         ReadingWifi,
         LoadingWifiForOp,
         ReadingTether,
+        ReadingLink,
         MkdirData,
         StatFile,
         CreateFile,
@@ -414,6 +421,16 @@ mod runtime {
         no_tether: bool,
         /// `/system/tether.host` still to be written with these bytes.
         share_tether: PendingTetherWrite,
+        /// `/system/tether.link` still to be written (the installer link's state).
+        link: PendingTetherWrite,
+        /// This run wrote `/system/tether.link` once: later writes go straight over it.
+        link_ready: bool,
+        /// This window's program (its catalog target).
+        me: u32,
+        /// Opened after boot: picks up a saved tether no other window holds.
+        relaunch: bool,
+        watch_at: u64,
+        told_watch: bool,
     }
 
     pub static mut AUTOCONF: AutoConf = AutoConf::new();
@@ -483,15 +500,36 @@ mod runtime {
                 wait_tether_until: 0,
                 no_tether: false,
                 share_tether: TETHER_WRITE_NONE,
+                link: TETHER_WRITE_NONE,
+                link_ready: false,
+                me: 0,
+                relaunch: false,
+                watch_at: 0,
+                told_watch: false,
             }
         }
 
-        /// Only the boot terminal performs automatic boot-time reconnect.
+        /// The boot window joins Wi-Fi and starts the saved tether. A Whorl window opened
+        /// later (the one holding the tether was closed, 2026-12-19 on the x17) picks the
+        /// saved tether back up unless another window holds it (`/system/tether.link`);
+        /// it never touches Wi-Fi, which is already up.
         pub fn init(&mut self, me: u32) {
-            self.boot_on = sex_pdx::app_catalog::SPINDLE_TARGETS.first() == Some(&me);
+            self.me = me;
+            let targets = &sex_pdx::app_catalog::SPINDLE_TARGETS;
+            self.boot_on = targets.first() == Some(&me);
             if !self.boot_on {
-                self.boot = BootPhase::Done;
+                self.relaunch = targets.contains(&me);
+                self.boot_on = self.relaunch;
+                self.boot = if self.relaunch { BootPhase::ReadLink } else { BootPhase::Done };
             }
+        }
+
+        /// Queues `/system/tether.link` (one `tether_proto::link` record).
+        pub fn queue_link(&mut self, record: &[u8]) {
+            let n = record.len().min(self.link.buf.len());
+            self.link.buf[..n].copy_from_slice(&record[..n]);
+            self.link.len = n;
+            self.link.active = true;
         }
 
         /// In-memory view of saved known Wi-Fi networks (MRU first).
@@ -509,6 +547,7 @@ mod runtime {
                 || !matches!(self.pending_op, PendingWifiOp::None)
                 || self.save_tether.active
                 || self.share_tether.active
+                || self.link.active
                 || (self.boot_on && self.boot != BootPhase::Done)
                 || self.boot == BootPhase::WaitWifi
         }
@@ -522,13 +561,17 @@ mod runtime {
             if self.boot == BootPhase::WaitWifi {
                 return Some(self.wait_tether_until.saturating_sub(now).clamp(1, 64));
             }
+            if self.boot == BootPhase::Watch && !self.link.active && !self.save_tether.active && !self.share_tether.active
+                && !self.save_wifi_pending && matches!(self.pending_op, PendingWifiOp::None) {
+                return Some(self.watch_at.saturating_sub(now).clamp(1, 1_000));
+            }
             Some(4)
         }
 
         /// `tether off`: a saved tether waiting for Wi-Fi to start is not started.
         pub fn cancel_saved_tether(&mut self) {
             self.pending_tether_len = 0;
-            if self.boot == BootPhase::WaitWifi { self.boot = BootPhase::Done; }
+            if matches!(self.boot, BootPhase::WaitWifi | BootPhase::Watch) { self.boot = BootPhase::Done; }
             if self.boot != BootPhase::Done { self.no_tether = true; }
         }
 
@@ -544,6 +587,18 @@ mod runtime {
             self.no_tether = false;
             self.boot = BootPhase::ReadWifi;
             sb.push(b"boot-reconnect: checking /data/wifi.conf and /data/tether.conf...");
+        }
+
+        /// Bare `tether`: start the saved tether now (no Wi-Fi step). False when the saved
+        /// settings are being read already.
+        pub fn start_saved_tether(&mut self) -> bool {
+            if self.io != IoPhase::Idle || matches!(self.boot, BootPhase::ReadWifi | BootPhase::ReadTether | BootPhase::ReadLink) { return false; }
+            self.boot_on = true;
+            self.verbose = true;
+            self.pending_tether_len = 0;
+            self.no_tether = false;
+            self.boot = BootPhase::ReadTether;
+            true
         }
 
         /// Queues a non-blocking upsert to `/data/wifi.conf` (MRU first, up to 16 networks).
@@ -635,7 +690,7 @@ mod runtime {
         }
 
         fn active_path(&self) -> &'static [u8] {
-            match self.saving_which { 1 => WIFI_CONF_PATH, 3 => TETHER_HOST_PATH, _ => TETHER_CONF_PATH }
+            match self.saving_which { 1 => WIFI_CONF_PATH, 3 => TETHER_HOST_PATH, 4 => TETHER_LINK_PATH, _ => TETHER_CONF_PATH }
         }
 
         /// Queues `/system/tether.host` with `line` (tether.conf's text).
@@ -725,6 +780,22 @@ mod runtime {
                 }
                 return;
             }
+            if self.link.active {
+                self.saving_which = 4;
+                self.saving_verbose = false;
+                self.saving_kind = 1;
+                self.link.active = false;
+                if self.link_ready {
+                    // The record has a fixed length: one write over the last one.
+                    let (buf, n) = (self.link.buf, self.link.len);
+                    if self.send_fs(w::WRITE, TETHER_LINK_PATH, 0, n as u64, Some(&buf[..n])) {
+                        self.io = IoPhase::WriteFile;
+                    }
+                } else if self.send_fs(w::MKDIR, SYSTEM_DIR, 0, 0, None) {
+                    self.io = IoPhase::MkdirData;
+                }
+                return;
+            }
 
             // Priority 2: boot-time (or manual `boot-reconnect`) config reads.
             if !self.boot_on { return; }
@@ -744,6 +815,18 @@ mod runtime {
                     if self.send_fs(w::READ, TETHER_CONF_PATH, 0, 256, None) {
                         self.io = IoPhase::ReadingTether;
                     }
+                }
+                BootPhase::ReadLink | BootPhase::Watch if unsafe { crate::tether_command::TETHER.active() } => {
+                    // The person started a tether in this window meanwhile.
+                    self.boot = BootPhase::Done;
+                }
+                BootPhase::ReadLink => {
+                    if self.send_fs(w::READ, TETHER_LINK_PATH, 0, tether_proto::link::RECORD_BYTES as u64, None) {
+                        self.io = IoPhase::ReadingLink;
+                    }
+                }
+                BootPhase::Watch => {
+                    if now >= self.watch_at { self.boot = BootPhase::ReadLink; }
                 }
                 BootPhase::WaitWifi | BootPhase::Done => {}
             }
@@ -839,9 +922,15 @@ mod runtime {
                                     self.boot = BootPhase::WaitWifi;
                                     started_tether = true;
                                 } else if unsafe { !crate::tether_command::TETHER.active() } {
-                                    sb.push(b"boot-reconnect: starting saved tether...");
-                                    sex_pdx::serial_record!("[spindle.tether.boot] auto=1");
-                                    open_tether_app();
+                                    if self.relaunch {
+                                        // The Tether app is open since boot; only the link moved windows.
+                                        sb.push(b"tether: picking up the saved tether (the window that held it closed)...");
+                                        sex_pdx::serial_record!("[spindle.tether.boot] auto=1 relaunch=1");
+                                    } else {
+                                        sb.push(b"boot-reconnect: starting saved tether...");
+                                        sex_pdx::serial_record!("[spindle.tether.boot] auto=1");
+                                        open_tether_app();
+                                    }
                                     unsafe {
                                         let busy = crate::fetch_command::FETCH.busy()
                                             || crate::update_command::UPDATE.busy()
@@ -859,8 +948,44 @@ mod runtime {
                     }
                     if !started_tether {
                         self.boot = BootPhase::Done;
+                        // Asked by hand (bare `tether`, `boot-reconnect`) with no Mac saved:
+                        // search this network for one instead of stopping there.
+                        if self.verbose && !self.no_tether && status != w::OK && unsafe { !crate::tether_command::TETHER.active() } {
+                            unsafe { (*core::ptr::addr_of_mut!(crate::tether_command::TETHER)).command(b"find", sb, false); }
+                        }
                     }
                     self.verbose = false;
+                    self.relaunch = false;
+                }
+                IoPhase::ReadingLink => {
+                    let now = sex_pdx::get_ticks();
+                    let mut copy = [0u8; tether_proto::link::RECORD_BYTES];
+                    let mut n = 0;
+                    if status == w::OK && value > 0 {
+                        if let Some(reg) = region() {
+                            n = (value as usize).min(copy.len()).min(w::DATA_MAX);
+                            copy[..n].copy_from_slice(&reg[w::PATH_BYTES..w::PATH_BYTES + n]);
+                        }
+                    }
+                    match tether_proto::link::parse(&copy[..n]) {
+                        Some(link) if link.turned_off(now) => {
+                            sex_pdx::serial_record!("[spindle.tether.pickup] skip=off owner={}", link.owner);
+                            self.boot = BootPhase::Done;
+                            self.relaunch = false;
+                        }
+                        Some(link) if link.held_by_other(self.me, now) => {
+                            if !self.told_watch {
+                                self.told_watch = true;
+                                sex_pdx::serial_record!("[spindle.tether.pickup] wait=1 owner={} state={}", link.owner, link.state.word());
+                            }
+                            self.boot = BootPhase::Watch;
+                            self.watch_at = now + tether_proto::link::HEARTBEAT_MS + tether_proto::link::HEARTBEAT_MS / 2;
+                        }
+                        other => {
+                            sex_pdx::serial_record!("[spindle.tether.pickup] take=1 had_record={}", other.is_some() as u8);
+                            self.boot = BootPhase::ReadTether;
+                        }
+                    }
                 }
                 IoPhase::MkdirData => {
                     // Ignore EXISTS (or OK); proceed to STAT the target file.
@@ -893,6 +1018,10 @@ mod runtime {
                             let n = self.share_tether.len.min(KNOWN_CONF_MAX);
                             buf[..n].copy_from_slice(&self.share_tether.buf[..n]);
                             n
+                        } else if self.saving_which == 4 {
+                            let n = self.link.len.min(KNOWN_CONF_MAX);
+                            buf[..n].copy_from_slice(&self.link.buf[..n]);
+                            n
                         } else {
                             let n = self.save_tether.len.min(KNOWN_CONF_MAX);
                             buf[..n].copy_from_slice(&self.save_tether.buf[..n]);
@@ -913,6 +1042,13 @@ mod runtime {
                     } else if self.saving_verbose {
                         sb.push(b"Wi-Fi: could not create /data/wifi.conf.");
                     }
+                }
+                IoPhase::WriteFile if self.saving_which == 4 => {
+                    // Every 10 s while the tether runs: log only what changes.
+                    if self.link_ready != (status == w::OK) {
+                        sex_pdx::serial_record!("[spindle.tether.link_saved] status={}", status);
+                    }
+                    self.link_ready = status == w::OK;
                 }
                 IoPhase::WriteFile => {
                     sex_pdx::serial_record!("[spindle.autoconf.saved] which={} status={} bytes={}", self.saving_which, status, value);
