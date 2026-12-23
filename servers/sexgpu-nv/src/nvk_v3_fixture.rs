@@ -170,6 +170,8 @@ pub(super) struct Service<'a> {
     time_queue_ms: u64,
     time_room_ms: u64,
     time_kicks: u64,
+    time_wait_ms: u64,
+    time_waits: u64,
     behind_since: u64,
     behind_mark: u64,
 }
@@ -553,6 +555,8 @@ impl<'a> Service<'a> {
             time_queue_ms: 0,
             time_room_ms: 0,
             time_kicks: 0,
+            time_wait_ms: 0,
+            time_waits: 0,
             behind_since: 0,
             behind_mark: u64::MAX,
         })
@@ -797,7 +801,11 @@ impl<'a> Service<'a> {
                 let Some((k, _)) = self.context_for(&m, context) else {
                     return v3::STALE;
                 };
-                self.wait(session, bar0, clock, k, point)
+                let started = sex_pdx::get_ticks();
+                let answer = self.wait(session, bar0, clock, k, point);
+                self.time_wait_ms += sex_pdx::get_ticks().wrapping_sub(started);
+                self.time_waits += 1;
+                answer
             }
             v3::Call::MemPin { epoch, address, pages } => {
                 if !mine(epoch) {
@@ -1269,11 +1277,12 @@ impl<'a> Service<'a> {
         if now.wrapping_sub(self.probe_at) >= PROBE_MS {
             if self.time_kicks != 0 {
                 log!(
-                    "{} phase=time window_ms={} bind_ms={} queue_ms={} room_ms={} kicks={}",
+                    "{} phase=time window_ms={} bind_ms={} queue_ms={} room_ms={} kicks={} wait_ms={} waits={}",
                     LABEL, now.wrapping_sub(self.probe_at), self.time_bind_ms, self.time_queue_ms,
-                    self.time_room_ms, self.time_kicks
+                    self.time_room_ms, self.time_kicks, self.time_wait_ms, self.time_waits
                 );
                 (self.time_bind_ms, self.time_queue_ms, self.time_room_ms, self.time_kicks) = (0, 0, 0, 0);
+                (self.time_wait_ms, self.time_waits) = (0, 0);
             }
             self.probe_at = now;
             if let Some(lost) = self.probe(bar0, now, caller_pd, slot) {
