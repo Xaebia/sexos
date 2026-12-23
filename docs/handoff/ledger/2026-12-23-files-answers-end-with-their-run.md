@@ -9,3 +9,8 @@ there, a 13 ms read "done" after 10 ms, and a short first read; the run after th
 Files now drops what an ended run was owed before it acknowledges the exit, and the row cannot run
 again before that. The queue is its own file (`servers/sexfiles/src/reply_queue.rs`) with host tests.
 A dropped answer is logged as `[files.fs.reply.forgotten]`.
+
+Not changed: the kernel lets a service answer a caller once per accepted call, and dropping an answer
+does not lower that count, so Files keeps a spare right to answer the row's next run. Files is trusted
+and drops the answer. The kernel thread owns the follow-up: clear what is owed to a row when its run is
+retired, together with a "gone, drop it" result of the reply call that every retry loop knows.
