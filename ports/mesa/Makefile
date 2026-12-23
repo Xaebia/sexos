@@ -60,3 +60,12 @@ check-rayquery-host:
 		winsys/sexos_nvk_rayquery_check.c -lvulkan -lm -o $(OUT)/rayquery_host
 	$(OUT)/rayquery_host
 .PHONY: check-rayquery-host
+
+# RTX speed check (SM clock estimate from the FP32 rate, VRAM bandwidth) on any
+# host Vulkan driver; on lavapipe it only proves the program runs (3 short rounds).
+check-speed-host:
+	mkdir -p $(OUT)
+	$(CC) -std=c11 -O1 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DSEXOS_NVK_SPEED_HOST \
+		winsys/sexos_nvk_speed_check.c -lvulkan -o $(OUT)/speed_host
+	$(OUT)/speed_host 3 32
+.PHONY: check-speed-host
