@@ -169,6 +169,7 @@ pub(crate) unsafe fn shell_lifecycle_poll() {
             CLIPBOARD.retire(subject);
             autofill_routes::retire(sex_pdx::autofill::Subject{pd:subject.pd,task:subject.task});
             APP_INPUT.retire(subject);
+            late_retire(entry.target);
             CLIPBOARD_INTAKE.retire(subject);
             let mut removed = shell_retire_app_surface(entry.surface);
             if let Some(alias) = entry.shell_surface() { removed += shell_retire_app_surface(alias); }

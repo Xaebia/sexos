@@ -1,0 +1,41 @@
+#version 450
+/* The latch: the first work of a frame. Takes the newest mouse sample from the
+ * late-input mirror (sexos_nvk_late.h) and keeps it for the whole frame, so every
+ * later shader of the frame sees the same camera. */
+layout(local_size_x = 1) in;
+
+struct Sample {
+    uint seq, buttons;
+    int dx, dy, wheel;
+    uint at, tsc_lo, tsc_hi;
+};
+layout(std430, set = 0, binding = 0) coherent volatile readonly buffer Mirror {
+    uint magic, version, head, reserved;
+    uint reserved2[12];
+    Sample samples[64];
+} mirror;
+
+struct Frame {
+    int dx;
+    uint seq, tsc_lo, tsc_hi;
+};
+layout(std430, set = 0, binding = 1) buffer Frames { Frame frames[]; };
+layout(push_constant) uniform Push { uint slot; float aspect; uint work; } pc;
+
+void main()
+{
+    /* The frame holds the sample known when it was recorded until a newer one is
+     * read whole. */
+    for (int i = 0; i < 4; i++) {
+        uint head = mirror.head;
+        if (head == 0u)
+            return;
+        uint at = (head - 1u) % 64u;
+        uint seq = mirror.samples[at].seq;
+        Frame f = Frame(mirror.samples[at].dx, seq, mirror.samples[at].tsc_lo, mirror.samples[at].tsc_hi);
+        if (seq == head && mirror.head - head < 63u) {
+            frames[pc.slot] = f;
+            return;
+        }
+    }
+}

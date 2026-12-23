@@ -1,0 +1,2 @@
+change = 10
+reason = "Raised by 10, after 16 lines of room. The same 26 lines as spec/kernel_budget/2026-12-23-late-input.toml; everything that writes or reads the page runs in Shell and in programs."
