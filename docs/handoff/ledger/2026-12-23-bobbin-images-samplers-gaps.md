@@ -22,8 +22,8 @@ The language gaps left after 64-bit integers and buffer addresses (#1676).
   instruction; Ampere needs 5 for anything but another FADD, FMUL or FFMA, and 7 for
   HMMA/IMMA sources. The first x17 run (42/43) caught it: FMUL then SEL read the old
   value in lang_vector_index. Waits now follow the Ampere table Mesa publishes, and the
-  schedule checker refuses shorter ones. 13 older kernels, most of Zebra's among them,
-  had such waits without a wrong result seen.
+  schedule checker refuses shorter ones. The schedules of 19 older kernels
+  changed, ten of Zebra's among them; none had shown a wrong result.
 - Simulator: a texture unit (pitch-linear 2D, bilinear and nearest, four address modes);
   it refuses a dispatch whose texture caches were not invalidated.
 - Tests: three image shaders with exact expected values, Satin storing and sampling
