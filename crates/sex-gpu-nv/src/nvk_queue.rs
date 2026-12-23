@@ -209,6 +209,11 @@ impl Queues {
         }
         let batch = match copies[..pending as usize].iter().rposition(|op| matches!(op, Some(Op::Seal { .. }))) {
             Some(last) => last + 1,
+            // A full ring with no Seal yet (a batch of more than RECORDS records,
+            // x17 v613/v614 Fernbank): the program spins until the head moves and
+            // so can never write its Seal. Run what is there as a partial batch;
+            // its GPU entries stay staged (or room() publishes them) until the Seal.
+            None if pending as usize == RECORDS => RECORDS,
             None => {
                 // Nothing sealed yet. A bad record is refused only when
                 // it would run, so the program can still finish the batch.
@@ -412,6 +417,24 @@ mod tests {
         r.push(a, Op::Seal { point: 3 });
         assert_eq!(q.drain(a, &r, &mut g), Drain::Lost(LOST_RECORD));
         assert_eq!(q.drain(a, &r, &mut g), Drain::Lost(LOST_RECORD));
+    }
+
+    #[test]
+    fn a_full_ring_without_a_seal_runs_as_a_partial_batch() {
+        let (mut q, mut r, mut g) = (Queues::new(RANGES), FakeRings::default(), FakeGpu::default());
+        let a = q.create(11, 0x15).unwrap();
+        for _ in 0..RECORDS - 1 { r.push(a, exec()); }
+        assert_eq!(q.drain(a, &r, &mut g), Drain::Consumed(0));
+        r.push(a, exec());
+        assert_eq!(q.drain(a, &r, &mut g), Drain::Consumed(RECORDS as u32));
+        assert_eq!((q.head(a), q.sealed(a)), (Some(RECORDS as u32), Some(0)));
+        assert!(!g.log.iter().any(|e| e.1 == "release"));
+        r.push(a, exec());
+        r.push(a, Op::Seal { point: 1 });
+        assert_eq!(q.drain(a, &r, &mut g), Drain::Consumed(2));
+        assert_eq!(g.log.len(), RECORDS + 2);
+        assert_eq!(g.log[RECORDS + 1], (a, "release", 1));
+        assert_eq!(q.sealed(a), Some(1));
     }
 
     #[test]
