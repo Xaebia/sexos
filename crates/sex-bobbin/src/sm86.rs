@@ -151,6 +151,29 @@ pub enum Round {
     Trunc = 3,
 }
 
+/// What the texture unit does with a bound 2D texture ([`OpR::Tex`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TexOp {
+    /// `TEX.SCR.LZ`: filtered sample at level 0, float coordinates.
+    Sample,
+    /// `TEX.SCR.LL`: filtered sample at the level in `b`.
+    SampleLod,
+    /// `TLD.SCR.LZ`: one texel of level 0, integer coordinates.
+    Fetch,
+    /// `TLD.SCR.LL.CL`: one texel of the level in `b`.
+    FetchLod,
+    /// `TLD4.SCR.<R|G|B|A>`: one component of the four texels a linear filter would use.
+    Gather(u8),
+}
+
+impl TexOp {
+    /// Registers in operand `a`: with a level, x and y share it and `b` is the level;
+    /// without one, `a` is x and `b` is y.
+    pub fn a_words(self) -> u8 {
+        if matches!(self, TexOp::SampleLod | TexOp::FetchLod) { 2 } else { 1 }
+    }
+}
+
 pub type Src = SrcR<u8>;
 
 /// Packed half operation of [`OpR::Hop2`].
@@ -281,6 +304,23 @@ pub enum OpR<R> {
     /// Funnel shifts of `{hi:lo}` by `s` (0..63): SHF.L.U64.HI (mode 0, the high word),
     /// SHF.R.U64 (1) and SHF.R.S64 (2) (the low word).
     Shf64 { d: R, lo: R, s: SrcR<R>, hi: R, mode: u8 },
+    /// 2D texture access; bits read off ptxas 13.5 (`tex.2d`, `tex.level.2d`,
+    /// `tld4.r.2d`). Red and green land in `d:d+1`, blue and alpha in `d2:d2+1`. The
+    /// handle (texture header index | sampler index << 20) is read from `c[0x0][cb]`.
+    Tex { d: R, d2: R, a: R, b: R, cb: u16, op: TexOp },
+    /// `TXQ` of a 2D image's size at level `lod`: width (`comp` 0) or height (1).
+    Txq { d: R, lod: R, cb: u16, comp: u8 },
+    /// Formatted load from a 2D storage image: `d:d+3 = image[addr, addr+1]`. ptxas has
+    /// no such instruction; the bits are SUST.P's with NAK's opcode (MIT, `OpSuLd`).
+    Suld { d: R, addr: R, cb: u16 },
+    /// Formatted store to a 2D storage image (`sust.p.2d.v4.b32`).
+    Sust { addr: R, data: R, cb: u16 },
+    /// Memory fence (`fence.acq_rel.cta` / `.gpu`): `MEMBAR.ALL.CTA` or `.GPU`. ptxas
+    /// follows the GPU-wide one with ERRBAR and CCTL.IVALL, which drops this SM's
+    /// cached global memory so later loads see what other SMs wrote.
+    Membar { gpu: bool },
+    Errbar,
+    CctlIvall,
 }
 
 pub type Op = OpR<u8>;
@@ -312,6 +352,10 @@ impl<R: Copy> OpR<R> {
                 | OpR::Popc { .. }
                 | OpR::Brev { .. }
                 | OpR::Flo { .. }
+                | OpR::Tex { .. }
+                | OpR::Txq { .. }
+                | OpR::Suld { .. }
+                | OpR::Sust { .. }
         )
     }
     /// Predicates the op reads or writes beyond its guard: `(pred, is_def)`. PT (7) and
@@ -374,6 +418,10 @@ impl<R: Copy> OpR<R> {
                 | OpR::Plop3 { .. }
                 | OpR::Red { .. }
                 | OpR::Stl { .. }
+                | OpR::Sust { .. }
+                | OpR::Membar { .. }
+                | OpR::Errbar
+                | OpR::CctlIvall
         )
     }
 
@@ -489,7 +537,7 @@ impl<R: Copy> OpR<R> {
                 f(*addr, false, 1);
                 f(*data, false, 1)
             }
-            OpR::BarSync | OpR::Bssy { .. } | OpR::Bsync { .. } => {}
+            OpR::BarSync | OpR::Bssy { .. } | OpR::Bsync { .. } | OpR::Membar { .. } | OpR::Errbar | OpR::CctlIvall => {}
             OpR::Ldg { d, addr, mem, .. } => {
                 f(*addr, false, 2);
                 f(*d, true, mem.words())
@@ -537,6 +585,24 @@ impl<R: Copy> OpR<R> {
             OpR::Stl { addr, data, .. } => {
                 f(*addr, false, 1);
                 f(*data, false, 1)
+            }
+            OpR::Tex { d, d2, a, b, op, .. } => {
+                f(*a, false, op.a_words());
+                f(*b, false, 1);
+                f(*d, true, 2);
+                f(*d2, true, 2)
+            }
+            OpR::Txq { d, lod, .. } => {
+                f(*lod, false, 1);
+                f(*d, true, 1)
+            }
+            OpR::Suld { d, addr, .. } => {
+                f(*addr, false, 2);
+                f(*d, true, 4)
+            }
+            OpR::Sust { addr, data, .. } => {
+                f(*addr, false, 2);
+                f(*data, false, 4)
             }
         }
     }
@@ -586,6 +652,9 @@ impl<R: Copy> OpR<R> {
             OpR::Lds { d, addr, off } => OpR::Lds { addr: f(addr), d: f(d), off },
             OpR::Sts { addr, data, off } => OpR::Sts { addr: f(addr), data: f(data), off },
             OpR::BarSync => OpR::BarSync,
+            OpR::Membar { gpu } => OpR::Membar { gpu },
+            OpR::Errbar => OpR::Errbar,
+            OpR::CctlIvall => OpR::CctlIvall,
             OpR::Bssy { b, rel } => OpR::Bssy { b, rel },
             OpR::Bsync { b } => OpR::Bsync { b },
             OpR::Fsetp { p, a, b, cmp } => OpR::Fsetp { p, a: f(a), b: m(b, &mut f), cmp },
@@ -606,6 +675,10 @@ impl<R: Copy> OpR<R> {
             OpR::AtomsCas { d, addr, off, cmp, new } => OpR::AtomsCas { addr: f(addr), cmp: f(cmp), new: f(new), d: f(d), off },
             OpR::Ldl { d, addr, off } => OpR::Ldl { addr: f(addr), d: f(d), off },
             OpR::Stl { addr, data, off } => OpR::Stl { addr: f(addr), data: f(data), off },
+            OpR::Tex { d, d2, a, b, cb, op } => OpR::Tex { a: f(a), b: f(b), d: f(d), d2: f(d2), cb, op },
+            OpR::Txq { d, lod, cb, comp } => OpR::Txq { lod: f(lod), d: f(d), cb, comp },
+            OpR::Suld { d, addr, cb } => OpR::Suld { addr: f(addr), d: f(d), cb },
+            OpR::Sust { addr, data, cb } => OpR::Sust { addr: f(addr), data: f(data), cb },
         }
     }
 }
@@ -686,6 +759,21 @@ fn pt_dst(w: &mut W) {
 fn not_pt_src(w: &mut W, at: u32) {
     w.set(at, 3, PT as u64);
     w.bit(at + 3, true);
+}
+
+/// A texture or image handle in constant buffer 0: its word index.
+fn tex_handle(w: &mut W, cb: u16) {
+    debug_assert!(cb % 4 == 0);
+    w.set(40, 14, cb as u64 / 4);
+}
+/// SULD.P and SUST.P: 2D, all four components, `.STRONG.SM.IGN`.
+fn image_2d(w: &mut W, cb: u16) {
+    tex_handle(w, cb);
+    w.set(61, 3, 3);
+    w.set(72, 4, 0xf);
+    w.bit(77, true);
+    w.bit(79, true);
+    w.bit(84, true);
 }
 
 pub fn encode(i: &Instr) -> u128 {
@@ -1091,6 +1179,22 @@ pub fn encode(i: &Instr) -> u128 {
             form = 5;
             w.bit(80, true);
         }
+        Op::Membar { gpu } => {
+            base = 0x192;
+            form = 4;
+            w.set(76, 3, if gpu { 2 } else { 0 });
+            w.bit(79, true); // .ALL
+        }
+        Op::Errbar => {
+            base = 0x1ab;
+            form = 4;
+        }
+        Op::CctlIvall => {
+            base = 0x18f;
+            form = 4;
+            w.set(24, 8, RZ as u64);
+            w.set(87, 4, 4);
+        }
         Op::Bssy { b, rel } => {
             base = 0x145;
             form = 4;
@@ -1278,6 +1382,54 @@ pub fn encode(i: &Instr) -> u128 {
             w.set(40, 24, (off as u32 & 0xff_ffff) as u64);
             w.set(73, 3, Mem::B32 as u64);
             w.bit(84, true);
+        }
+        Op::Tex { d, d2, a, b, cb, op } => {
+            base = match op {
+                TexOp::Sample | TexOp::SampleLod => 0x160,
+                TexOp::Fetch | TexOp::FetchLod => 0x166,
+                TexOp::Gather(_) => 0x163,
+            };
+            form = 5;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, a as u64);
+            w.set(32, 8, b as u64);
+            tex_handle(&mut w, cb);
+            w.bit(60, true); // .SCR: scalar operands
+            w.set(61, 3, 1); // 2D
+            w.set(64, 8, d2 as u64);
+            w.set(72, 4, 0xf);
+            w.bit(77, op == TexOp::FetchLod); // .CL
+            w.set(81, 3, PT as u64);
+            w.bit(84, true);
+            w.set(87, 2, match op {
+                TexOp::Sample | TexOp::Fetch => 1,
+                TexOp::SampleLod | TexOp::FetchLod => 3,
+                TexOp::Gather(c) => c as u64,
+            });
+        }
+        Op::Txq { d, lod, cb, comp } => {
+            base = 0x16f;
+            form = 5;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, lod as u64);
+            tex_handle(&mut w, cb);
+            w.set(64, 8, RZ as u64);
+            w.set(72, 4, 1 << comp);
+        }
+        Op::Suld { d, addr, cb } => {
+            base = 0x197;
+            form = 5;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, addr as u64);
+            image_2d(&mut w, cb);
+            w.set(81, 3, PT as u64);
+        }
+        Op::Sust { addr, data, cb } => {
+            base = 0x19b;
+            form = 5;
+            w.set(24, 8, addr as u64);
+            w.set(32, 8, data as u64);
+            image_2d(&mut w, cb);
         }
     }
     w.set(0, 12, (form << 9) | base);
@@ -1550,6 +1702,9 @@ pub fn text(i: &Instr, pc: u64) -> String {
         Op::Lds { d, addr: a, off } => alloc::format!("LDS {}, {}", reg(d), saddr(a, off)),
         Op::Sts { addr: a, data, off } => alloc::format!("STS {}, {}", saddr(a, off), reg(data)),
         Op::BarSync => "BAR.SYNC.DEFER_BLOCKING 0x0".into(),
+        Op::Membar { gpu } => alloc::format!("MEMBAR.ALL.{}", if gpu { "GPU" } else { "CTA" }),
+        Op::Errbar => "ERRBAR".into(),
+        Op::CctlIvall => "CCTL.IVALL".into(),
         Op::Bssy { b, rel } => alloc::format!("BSSY B{b}, {:#x}", (pc as i64 + 16 + rel) as u64),
         Op::Bsync { b } => alloc::format!("BSYNC B{b}"),
         Op::Ldg { d, addr: a, off, mem } => alloc::format!("LDG.E{} {}, {}", mem_suffix(mem), reg(d), addr(a, off)),
@@ -1601,6 +1756,21 @@ pub fn text(i: &Instr, pc: u64) -> String {
         }
         Op::Ldl { d, addr: a, off } => alloc::format!("LDL {}, {}", reg(d), laddr(a, off)),
         Op::Stl { addr: a, data, off } => alloc::format!("STL {}, {}", laddr(a, off), reg(data)),
+        Op::Tex { d, d2, a, b, cb, op } => {
+            let name = match op {
+                TexOp::Sample => "TEX.SCR.LZ",
+                TexOp::SampleLod => "TEX.SCR.LL",
+                TexOp::Fetch => "TLD.SCR.LZ",
+                TexOp::FetchLod => "TLD.SCR.LL.CL",
+                TexOp::Gather(c) => ["TLD4.SCR.R", "TLD4.SCR.G", "TLD4.SCR.B", "TLD4.SCR.A"][c as usize & 3],
+            };
+            alloc::format!("{name} {}, {}, {}, {}, 0x0, {:#x}, 2D", reg(d2), reg(d), reg(a), reg(b), cb / 4)
+        }
+        Op::Txq { d, lod, cb, comp } => {
+            alloc::format!("TXQ RZ, {}, {}, TEX_HEADER_DIMENSION, 0x0, {:#x}, {:#x}", reg(d), reg(lod), cb / 4, 1u32 << comp)
+        }
+        Op::Suld { d, addr: a, cb } => alloc::format!("SULD.P.2D.STRONG.SM.IGN {}, [{}], 0x0, {:#x}", reg(d), reg(a), cb / 4),
+        Op::Sust { addr: a, data, cb } => alloc::format!("SUST.P.2D.STRONG.SM.IGN [{}], {}, 0x0, {:#x}", reg(a), reg(data), cb / 4),
     };
     s.push_str(&body);
     s

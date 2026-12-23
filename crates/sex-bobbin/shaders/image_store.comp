@@ -1,0 +1,28 @@
+#version 460
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// Storage images: loads and stores through four formats, a store in one arm of an `if`,
+// and a neighbour's store read back after a barrier.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Out { uvec4 o[]; };
+// Slots 1 to 4 hold the texels.
+layout(binding = 5, rgba8) uniform readonly image2D source;
+layout(binding = 6, rgba8) uniform writeonly image2D inverted;
+layout(binding = 7, r32ui) uniform uimage2D words;
+layout(binding = 8, rgba16f) uniform writeonly image2D halves;
+
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    ivec2 at = ivec2(i & 7u, i >> 3u);
+    vec4 c = imageLoad(source, at);
+    imageStore(inverted, at, vec4(1.0) - c.bgra);
+    if (i % 3u == 0u) {
+        imageStore(halves, at, vec4(float(i) * 0.25, -float(i), 0.5, 1.0));
+    }
+    uint before = imageLoad(words, at).x;
+    imageStore(words, at, uvec4(before * 3u + i));
+    memoryBarrierImage();
+    barrier();
+    uint after = imageLoad(words, ivec2(7) - at).x;
+    o[i * 2u + 0u] = uvec4(c * 255.0 + 0.5);
+    o[i * 2u + 1u] = uvec4(before, after, imageSize(words));
+}

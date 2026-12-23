@@ -17,6 +17,10 @@ use alloc::vec::Vec;
 
 use crate::abi;
 use crate::sched;
+
+#[path = "images.rs"]
+mod images;
+pub use images::{ImageKind, ImagePair, ImageSlot};
 use crate::sm86::{self, H2, AtomOp, Cmp, Ctl, Instr, Mem, Mufu, OpR, Round, SrcR};
 use crate::spirv::{builtin, deco, glsl, op, storage, Error, Module, EXEC_MODEL_GL_COMPUTE, EXEC_MODE_LOCAL_SIZE, GLSL_COS, GLSL_EXP, GLSL_FMA, GLSL_FMAX, GLSL_INVERSE_SQRT, GLSL_SIN, GLSL_UNPACK_HALF_2X16};
 
@@ -34,6 +38,10 @@ enum Ty {
     Array { elem: u32 },
     Struct { members: Vec<u32> },
     Ptr { pointee: u32, class: u32 },
+    /// `storage`: written with imageStore, not sampled.
+    Image { dim: u32, arrayed: bool, multisampled: bool, storage: bool },
+    Sampler,
+    SampledImage { image: u32 },
     Other,
 }
 
@@ -51,7 +59,6 @@ enum Val {
     PushPtr { offset: u32 },
     BuiltinPtr { kind: u32 },
     BuiltinCompPtr { kind: u32, comp: u32 },
-    BuiltinVec { kind: u32 },
     /// A function-local variable (or one component of it; `ALL` for the whole).
     VarPtr { var: u32, comp: u32 },
     /// A function-local vector's component picked at run time.
@@ -64,6 +71,9 @@ enum Val {
     /// A place in a function-local array in local memory: its type, a byte offset, and
     /// a dynamic byte offset (VRZ for none). Every element takes 4 bytes per component.
     LocalPtr { ty: u32, off: u32, dynamic: VReg },
+    /// An image or sampler variable, and one loaded from it: its root-table slot.
+    ImgPtr { slot: u32 },
+    Img { slot: u32 },
 }
 
 const ALL: u32 = u32::MAX;
@@ -104,6 +114,10 @@ pub struct Kernel {
     /// Set 0's binding `b` is slot `b`; the other sets' buffers take the slots after
     /// set 0's highest binding, in (set, binding) order.
     pub sets: Vec<(u32, u32, u32)>,
+    /// Image and sampler descriptors; their slots follow the same rule as buffers'.
+    pub images: Vec<ImageSlot>,
+    /// Slots that combine a separate texture with a separate sampler.
+    pub pairs: Vec<ImagePair>,
     /// Bytes of push constants read.
     pub push_bytes: u32,
     /// Shared memory per workgroup, and named barriers used (0 or 1).
@@ -214,6 +228,9 @@ struct Lower {
     elem_ty: BTreeMap<u32, u32>,
     /// Result type of each id (from instructions whose first operand is a type).
     id_ty: BTreeMap<u32, u32>,
+    /// Texture and sampler pairs met so far, and the next free root-table slot.
+    pairs: Vec<ImagePair>,
+    next_slot: u32,
 }
 
 impl Lower {
@@ -613,6 +630,18 @@ impl Lower {
         Ok(Val::R(d))
     }
 
+    /// Whether a memory scope reaches past the workgroup (Device, QueueFamily).
+    fn gpu_scope(&self, scope: u32) -> bool {
+        !matches!(self.consts.get(&scope), Some(2..=4))
+    }
+    /// A memory fence, as ptxas writes `fence.acq_rel`.
+    fn fence(&mut self, gpu: bool) {
+        self.emit(OpR::Membar { gpu });
+        if gpu {
+            self.emit(OpR::Errbar);
+            self.emit(OpR::CctlIvall);
+        }
+    }
     fn builtin_comp(&mut self, kind: u32, comp: u32) -> Result<Val, Error> {
         if comp > 2 {
             return Err(Error::Shape("built-in component"));
@@ -640,6 +669,33 @@ impl Lower {
             builtin::SUBGROUP_LOCAL_INVOCATION_ID => {
                 let d = (self.val(1), 0);
                 self.emit(OpR::S2r { d, sr: sm86::SR_LANEID });
+                d
+            }
+            // x + size.x * (y + size.y * z), skipping the sides that are 1 long.
+            builtin::LOCAL_INVOCATION_INDEX => {
+                let (mut at, local) = (Val::K(0), self.local);
+                for side in (0..3u32).rev().filter(|&s| local[s as usize] > 1) {
+                    let id = self.builtin_comp(builtin::LOCAL_INVOCATION_ID, side)?;
+                    at = if matches!(at, Val::K(_)) {
+                        id
+                    } else {
+                        let (a, c, d) = (self.reg(at)?, self.reg(id)?, (self.val(1), 0));
+                        self.emit(OpR::Imad { d, a, b: SrcR::Imm(local[side as usize]), c, signed: false });
+                        Val::R(d)
+                    };
+                }
+                match at {
+                    Val::R(d) => d,
+                    v => return Ok(v),
+                }
+            }
+            builtin::SUBGROUP_SIZE => return Ok(Val::K(32)),
+            builtin::NUM_SUBGROUPS => return Ok(Val::K(self.local.iter().product::<u32>().div_ceil(32))),
+            // Warps take the workgroup's threads 32 at a time, in index order.
+            builtin::SUBGROUP_ID => {
+                let index = self.builtin_comp(builtin::LOCAL_INVOCATION_INDEX, 0)?;
+                let (a, d) = (self.reg(index)?, (self.val(1), 0));
+                self.emit(OpR::Shf { d, a, s: SrcR::Imm(5), right: true, signed: false });
                 d
             }
             _ => return Err(Error::Shape("unsupported built-in")),
@@ -1168,6 +1224,8 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
         addrs: BTreeMap::new(),
         elem_ty: BTreeMap::new(),
         id_ty: BTreeMap::new(),
+        pairs: Vec::new(),
+        next_slot: 0,
     };
     let mut entry = None;
     let mut in_fn = false;
@@ -1257,6 +1315,15 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
             op::TYPE_POINTER => {
                 l.tys.insert(arg(0)?, Ty::Ptr { pointee: arg(2)?, class: arg(1)? });
             }
+            op::TYPE_IMAGE => {
+                l.tys.insert(arg(0)?, Ty::Image { dim: arg(2)?, arrayed: arg(4)? != 0, multisampled: arg(5)? != 0, storage: arg(6)? == 2 });
+            }
+            op::TYPE_SAMPLER => {
+                l.tys.insert(arg(0)?, Ty::Sampler);
+            }
+            op::TYPE_SAMPLED_IMAGE => {
+                l.tys.insert(arg(0)?, Ty::SampledImage { image: arg(1)? });
+            }
             op::TYPE_FUNCTION => {
                 l.tys.insert(arg(0)?, Ty::Other);
             }
@@ -1313,7 +1380,7 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
     // follow it in (set, binding) order.
     let mut sets: Vec<(u32, u32, u32)> = Vec::new();
     for (id, (_, class)) in &vars {
-        if matches!(*class, storage::STORAGE_BUFFER | storage::UNIFORM) {
+        if matches!(*class, storage::STORAGE_BUFFER | storage::UNIFORM | storage::UNIFORM_CONSTANT) {
             let d = l.decos.get(id);
             let binding = d.and_then(|d| d.binding).ok_or(Error::Shape("buffer without binding"))?;
             sets.push((d.and_then(|d| d.set).unwrap_or(0), binding, 0));
@@ -1330,6 +1397,8 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
             next += 1;
         }
     }
+    l.next_slot = next;
+    let mut images: Vec<ImageSlot> = Vec::new();
     for (id, (pointee, class)) in vars {
         let d = l.decos.get(&id);
         match class {
@@ -1349,6 +1418,18 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
                 bindings.push(binding);
                 l.vals.insert(id, Val::BufPtr { binding, index: Opnd::K(0), stride: 0, offset: 0 });
                 let _ = pointee;
+            }
+            storage::UNIFORM_CONSTANT => {
+                let (set, binding) = (d.and_then(|d| d.set).unwrap_or(0), d.and_then(|d| d.binding).unwrap_or(0));
+                let slot = sets.iter().find(|e| e.0 == set && e.1 == binding).map(|e| e.2).ok_or(Error::Shape("image without binding"))?;
+                if slot >= abi::MAX_BINDINGS {
+                    return Err(Error::Shape("more than 32 descriptors"));
+                }
+                if images.iter().any(|i| i.slot == slot) {
+                    return Err(Error::Shape("two images share one descriptor binding"));
+                }
+                images.push(ImageSlot { set, binding, slot, kind: images::kind_of(&l, pointee)? });
+                l.vals.insert(id, Val::ImgPtr { slot });
             }
             storage::PUSH_CONSTANT => {
                 l.vals.insert(id, Val::PushPtr { offset: 0 });
@@ -1370,6 +1451,13 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
             _ => return Err(Error::Shape("unsupported variable storage class")),
         }
     }
+
+    images.sort_unstable_by_key(|i| i.slot);
+    if images.iter().any(|i| bindings.contains(&i.slot)) {
+        return Err(Error::Shape("an image and a buffer share one descriptor binding"));
+    }
+    // `sets` lists the buffers only, as before images.
+    sets.retain(|e| !images.iter().any(|i| i.slot == e.2));
 
     // Vector constants live in registers, made once up front (dead code drops the unused).
     let cc: Vec<(u32, Vec<u32>)> = l.cconsts.iter().map(|(k, v)| (*k, v.clone())).collect();
@@ -1492,6 +1580,8 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
         barriers: l.barriers,
         local_bytes: if local_bytes > 0 || l.local_arr_bytes > 0 { l.local_arr_bytes.div_ceil(4) * 4 + local_bytes } else { 0 },
         sets,
+        images,
+        pairs: l.pairs,
     })
 }
 
@@ -1514,7 +1604,7 @@ fn vector_loads(l: &mut Lower) {
         let mut renames: Vec<(u32, u32)> = Vec::new();
         for i in start..end {
             match l.code[i].op {
-                OpR::Stg { .. } | OpR::Sts { .. } | OpR::BarSync | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Red { .. } | OpR::Atoms { .. } | OpR::AtomsCas { .. } => groups.clear(),
+                OpR::Stg { .. } | OpR::Sts { .. } | OpR::BarSync | OpR::Membar { .. } | OpR::CctlIvall | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Red { .. } | OpR::Atoms { .. } | OpR::AtomsCas { .. } | OpR::Sust { .. } => groups.clear(),
                 OpR::Ldg { d, addr, off, mem: Mem::B32 }
                     if aligned(addr) && d.1 == 0 && defs[d.0 as usize] == 1 && !wide[d.0 as usize] =>
                 {
@@ -1817,7 +1907,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 _ => {}
             }
         }
-        if int64(l, opc, a)? {
+        if int64(l, opc, a)? || images::lower(l, opc, a)? {
             continue;
         }
         match opc {
@@ -2000,9 +2090,16 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     None => {}
                 }
             }
+            op::MEMORY_BARRIER => {
+                let gpu = l.gpu_scope(arg(0)?);
+                l.fence(gpu);
+            }
             op::CONTROL_BARRIER => {
                 if l.pred.is_some() {
                     return Err(Error::Shape("barrier() inside an if"));
+                }
+                if l.gpu_scope(arg(1)?) {
+                    l.fence(true);
                 }
                 l.emit_unpredicated(OpR::BarSync);
                 l.barriers = 1;
@@ -2076,10 +2173,18 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                             Val::Vec { n: n as u8, r }
                         }
                     }
-                    Val::BuiltinPtr { kind: builtin::SUBGROUP_LOCAL_INVOCATION_ID } => {
-                        l.builtin_comp(builtin::SUBGROUP_LOCAL_INVOCATION_ID, 0)?
+                    Val::BuiltinPtr { kind } if !matches!(l.tys.get(&ty), Some(Ty::Vector { .. })) => {
+                        l.builtin_comp(kind, 0)?
                     }
-                    Val::BuiltinPtr { kind } => Val::BuiltinVec { kind },
+                    // All of it: dead code drops the components nobody reads.
+                    Val::BuiltinPtr { kind } => {
+                        let mut r = [VRZ; 4];
+                        for (k, x) in r.iter_mut().enumerate().take(3) {
+                            let v = l.builtin_comp(kind, k as u32)?;
+                            *x = l.reg(v)?;
+                        }
+                        Val::Vec { n: 3, r }
+                    }
                     Val::SharedPtr { base, index } => {
                         let (addr, off) = l.shared_address(base, index);
                         let d = (l.val(1), 0);
@@ -2279,7 +2384,6 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 let (id, comp) = (arg(1)?, arg(2)?);
                 let k = arg(3)?;
                 let v = match l.get(comp)? {
-                    Val::BuiltinVec { kind } => l.builtin_comp(kind, k)?,
                     Val::Vec { n, r } if k < n as u32 => Val::R(r[k as usize]),
                     _ => return Err(Error::Shape("composite extract (stage V1: built-ins only)")),
                 };
@@ -2750,7 +2854,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
             }
             op::CONVERT_U_TO_F => {
                 let v = l.get(arg(2)?)?;
-                let r = l.u32_to_f32(v)?;
+                let r = l.lanes(v, v, |l, x, _| l.u32_to_f32(x))?;
                 l.vals.insert(arg(1)?, r);
             }
             // Debug information.
@@ -3010,6 +3114,9 @@ fn dead_code(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>)
                 | OpR::ImadX { .. }
                 | OpR::IsetpEx { .. }
                 | OpR::Shf64 { .. }
+                | OpR::Tex { .. }
+                | OpR::Txq { .. }
+                | OpR::Suld { .. }
         )
     };
     loop {
@@ -3354,7 +3461,7 @@ fn common_subexpressions(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<
     let clobbers = |op: &OpR<VReg>| {
         matches!(
             op,
-            OpR::Stg { .. } | OpR::Sts { .. } | OpR::BarSync | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Red { .. } | OpR::Atoms { .. } | OpR::AtomsCas { .. }
+            OpR::Stg { .. } | OpR::Sts { .. } | OpR::BarSync | OpR::Membar { .. } | OpR::CctlIvall | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Red { .. } | OpR::Atoms { .. } | OpR::AtomsCas { .. } | OpR::Sust { .. }
         )
     };
     for j in 0..code.len() {

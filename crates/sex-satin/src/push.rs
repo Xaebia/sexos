@@ -42,6 +42,11 @@ pub mod method {
     pub const SET_SHADER_LOCAL_MEMORY_WINDOW_A: u32 = 0x07b0;
     pub const SET_SHADER_LOCAL_MEMORY_WINDOW_B: u32 = 0x07b4;
     pub const INVALIDATE_SHADER_CACHES_NO_WFI: u32 = 0x1698;
+    pub const SET_TEX_SAMPLER_POOL_A: u32 = 0x155c;
+    pub const SET_TEX_HEADER_POOL_A: u32 = 0x1574;
+    pub const INVALIDATE_SAMPLER_CACHE_NO_WFI: u32 = 0x1424;
+    pub const INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI: u32 = 0x0244;
+    pub const INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI: u32 = 0x1288;
 }
 
 /// `SEND_SIGNALING_PCAS2_B.PCAS_ACTION = INVALIDATE_COPY_SCHEDULE`.
@@ -147,6 +152,7 @@ pub fn try_gp_entry(addr: u64, words: u32) -> Option<u64> {
 
 /// Per-channel compute state, sent once after the channel is made: bind the class and
 /// place the shared- and local-memory windows and the local-memory (scratch) buffer.
+#[derive(Clone, Copy, Debug)]
 pub struct ComputeSetup {
     pub local_memory: u64,
     pub local_memory_bytes: u64,
@@ -189,6 +195,39 @@ pub fn compute_setup(p: &mut Push, s: &ComputeSetup) -> Result<(), Error> {
 /// NVK sends for a compute-to-compute barrier).
 pub fn wait_for_idle(p: &mut Push) -> Result<(), Error> {
     p.inc(SUBC_COMPUTE, method::WAIT_FOR_IDLE, &[0])
+}
+
+/// Where the texture headers and samplers that image handles index are: 32 bytes each,
+/// `headers` and `samplers` of them.
+pub struct TexturePools {
+    pub header_pool: u64,
+    pub headers: u32,
+    pub sampler_pool: u64,
+    pub samplers: u32,
+}
+
+/// Binds the pools for every later dispatch on the channel.
+pub fn texture_pools(p: &mut Push, t: &TexturePools) -> Result<(), Error> {
+    // clc7c0.h: OFFSET_UPPER 16:0, MAXIMUM_INDEX 21:0 (headers) and 19:0 (samplers).
+    for (method, pool, n, bits) in [
+        (method::SET_TEX_HEADER_POOL_A, t.header_pool, t.headers, 22),
+        (method::SET_TEX_SAMPLER_POOL_A, t.sampler_pool, t.samplers, 20),
+    ] {
+        if pool >= 1 << 49 || pool % 32 != 0 || n == 0 || n > 1 << bits {
+            return Err(Error::FieldOutOfRange("texture pool"));
+        }
+        p.inc(SUBC_COMPUTE, method, &[(pool >> 32) as u32, pool as u32, n - 1])?;
+    }
+    Ok(())
+}
+
+/// Before a dispatch that uses images: forget cached headers, samplers and texels
+/// (the CPU, or an earlier dispatch's imageStore, may have changed them).
+pub fn invalidate_textures(p: &mut Push) -> Result<(), Error> {
+    // LINES = ALL (0) for each.
+    p.inc(SUBC_COMPUTE, method::INVALIDATE_SAMPLER_CACHE_NO_WFI, &[0])?;
+    p.inc(SUBC_COMPUTE, method::INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, &[0])?;
+    p.inc(SUBC_COMPUTE, method::INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, &[0])
 }
 
 /// Launch the grid whose QMD is at `qmd` (256-byte aligned).

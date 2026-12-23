@@ -67,6 +67,7 @@ pub mod op {
     pub const F_DIV: u16 = 136;
     pub const LOOP_MERGE: u16 = 246;
     pub const CONTROL_BARRIER: u16 = 224;
+    pub const MEMORY_BARRIER: u16 = 225;
     pub const GROUP_NON_UNIFORM_F_ADD: u16 = 350;
     pub const GROUP_NON_UNIFORM_ELECT: u16 = 333;
     pub const GROUP_NON_UNIFORM_ALL: u16 = 334;
@@ -176,6 +177,19 @@ pub mod op {
     pub const ATOMIC_S_MAX: u16 = 238;
     pub const ATOMIC_U_MAX: u16 = 239;
     pub const PHI: u16 = 245;
+    // Images and samplers.
+    pub const TYPE_IMAGE: u16 = 25;
+    pub const TYPE_SAMPLER: u16 = 26;
+    pub const TYPE_SAMPLED_IMAGE: u16 = 27;
+    pub const SAMPLED_IMAGE: u16 = 86;
+    pub const IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+    pub const IMAGE_FETCH: u16 = 95;
+    pub const IMAGE_GATHER: u16 = 96;
+    pub const IMAGE_READ: u16 = 98;
+    pub const IMAGE_WRITE: u16 = 99;
+    pub const IMAGE: u16 = 100;
+    pub const IMAGE_QUERY_SIZE_LOD: u16 = 103;
+    pub const IMAGE_QUERY_SIZE: u16 = 104;
 }
 
 pub mod storage {
@@ -205,6 +219,10 @@ pub mod builtin {
     pub const WORKGROUP_ID: u32 = 26;
     pub const LOCAL_INVOCATION_ID: u32 = 27;
     pub const GLOBAL_INVOCATION_ID: u32 = 28;
+    pub const LOCAL_INVOCATION_INDEX: u32 = 29;
+    pub const SUBGROUP_SIZE: u32 = 36;
+    pub const NUM_SUBGROUPS: u32 = 38;
+    pub const SUBGROUP_ID: u32 = 40;
     pub const SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
 }
 

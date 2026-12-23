@@ -1140,6 +1140,12 @@ built! {
     buffer_vectors,
     /// OpPtrAccessChain with positive, negative and run-time steps.
     pointer_steps,
+    /// Combined image samplers: filtering, wrapping, gather, fetch, sizes.
+    image_sample,
+    /// Textures and samplers in separate bindings and sets.
+    image_separate,
+    /// Storage image loads and stores in four formats.
+    image_store,
 }
 
 /// Subgroup operations on 32-lane warps (64 threads = 2 warps; `uint x = a[i]`,
@@ -1439,6 +1445,9 @@ pub fn switches() -> Vec<u32> {
     end(s.c)
 }
 
+#[path = "image_cases.rs"]
+mod image_cases;
+
 pub mod lang {
     use alloc::vec;
     use alloc::vec::Vec;
@@ -1472,6 +1481,32 @@ pub mod lang {
         /// Push constants: the GPU address of each listed slot, as (low, high) words
         /// (buffer device addresses). Empty for most cases.
         pub addresses: Vec<usize>,
+        /// Images over some of the buffers, and samplers.
+        pub images: Vec<Image>,
+        pub samplers: Vec<Sampler>,
+    }
+
+    /// A linear 2D image whose texels are one of the case's buffers.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Image {
+        pub slot: u32,
+        pub texels: usize,
+        pub width: u32,
+        pub height: u32,
+        /// Bytes from row to row.
+        pub pitch: u32,
+        /// `VkFormat`.
+        pub format: u32,
+    }
+
+    /// A sampler, in its own slot or in its combined image's.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Sampler {
+        pub slot: u32,
+        pub linear: bool,
+        /// `VkSamplerAddressMode`, across and down.
+        pub address: [u32; 2],
+        pub border: [u32; 4],
     }
 
     /// Whether `got` passes against `want` under tolerance `tol`.
@@ -1519,6 +1554,8 @@ pub mod lang {
             ]);
         }
         out.push(Case {
+            images: Vec::new(),
+            samplers: Vec::new(),
             addresses: Vec::new(), name: "lang_logic_select", spirv: super::logic_select(), buffers: vec![x, y, vec![0; 512]], checks: vec![(2, want, vec![EXACT; 512])] });
 
         // Signed integer math and conversions.
@@ -1548,6 +1585,8 @@ pub mod lang {
             ]);
         }
         out.push(Case {
+            images: Vec::new(),
+            samplers: Vec::new(),
             addresses: Vec::new(), name: "lang_int_math", spirv: super::int_math(), buffers: vec![x, y, vec![0; 768]], checks: vec![(2, want, vec![EXACT; 768])] });
 
         // Float math and comparisons.
@@ -1602,6 +1641,8 @@ pub mod lang {
             tol.push(EXACT);
         }
         out.push(Case {
+            images: Vec::new(),
+            samplers: Vec::new(),
             addresses: Vec::new(), name: "lang_float_math", spirv: super::float_math(), buffers: vec![x, y, vec![0; 1024]], checks: vec![(2, want, tol)] });
 
         // Control flow with phis, continue, break and nested ifs.
@@ -1630,6 +1671,8 @@ pub mod lang {
             want.extend([sum, k]);
         }
         out.push(Case {
+            images: Vec::new(),
+            samplers: Vec::new(),
             addresses: Vec::new(), name: "lang_control_flow", spirv: super::control_flow(), buffers: vec![n, lim, vec![0; 128]], checks: vec![(2, want, vec![EXACT; 128])] });
 
         // Vectors.
@@ -1653,6 +1696,8 @@ pub mod lang {
             want.extend([d.to_bits(), (u[0] + w[3]).to_bits(), m.floor(v[2] * 0.5).to_bits(), (2.0 * a).to_bits()]);
         }
         out.push(Case {
+            images: Vec::new(),
+            samplers: Vec::new(),
             addresses: Vec::new(), name: "lang_vectors", spirv: super::vectors(), buffers: vec![x, y, vec![0; 512]], checks: vec![(2, want, vec![FLOAT; 512])] });
 
         // Atomics.
@@ -1681,6 +1726,8 @@ pub mod lang {
             wo.extend([5000 + i, if i % 2 == 0 { i } else { 0 }]);
         }
         out.push(Case {
+            images: Vec::new(),
+            samplers: Vec::new(),
             addresses: Vec::new(),
             name: "lang_atomics",
             spirv: super::atomics(),
@@ -1711,6 +1758,8 @@ pub mod lang {
         let w8 = bytes(&|i| qf(i).wrapping_mul(3));
         let w16 = halves(&|i| (hf(i) as u32 * 3 + 1) as u16);
         out.push(Case {
+            images: Vec::new(),
+            samplers: Vec::new(),
             addresses: Vec::new(),
             name: "lang_narrow_ints",
             spirv: super::narrow_ints(),
@@ -1721,6 +1770,8 @@ pub mod lang {
         let a: Vec<u32> = (0..64u32).map(|i| i.wrapping_mul(2654435761) ^ 0x5a5a).collect();
         let b: Vec<u32> = (0..64u32).map(|i| i * 40503 + 7).collect();
         out.push(Case {
+            images: Vec::new(),
+            samplers: Vec::new(),
             addresses: Vec::new(),
             name: "lang_descriptor_sets",
             spirv: super::descriptor_sets(),
@@ -1737,6 +1788,8 @@ pub mod lang {
             o.extend([src[i + 1], if i % 2 == 0 { src[i] } else { src[i] * 5 + 1 }, src[i]]);
         }
         out.push(Case {
+            images: Vec::new(),
+            samplers: Vec::new(),
             name: "lang_buffer_addresses",
             addresses: vec![2, 3],
             spirv: super::buffer_addresses(),
@@ -1772,6 +1825,8 @@ pub mod lang {
             ]);
         }
         out.push(Case {
+            images: Vec::new(),
+            samplers: Vec::new(),
             name: "lang_vector_index",
             addresses: Vec::new(),
             spirv: super::vector_index(),
@@ -1802,6 +1857,8 @@ pub mod lang {
             u32::from_le_bytes([e[3], e[2], e[1], e[0].wrapping_add(1)])
         }));
         out.push(Case {
+            images: Vec::new(),
+            samplers: Vec::new(),
             name: "lang_buffer_vectors",
             addresses: vec![0, 3],
             spirv: super::buffer_vectors(),
@@ -1811,6 +1868,8 @@ pub mod lang {
         // Pointer arithmetic over 8-byte pairs: o[i] = pair[i].y + pair[i + 1].x * 3.
         let pairs: Vec<u32> = (0..130u32).map(|k| k * k + 17).collect();
         out.push(Case {
+            images: Vec::new(),
+            samplers: Vec::new(),
             name: "lang_pointer_steps",
             addresses: vec![0],
             spirv: super::pointer_steps(),
@@ -1852,6 +1911,8 @@ pub mod lang {
         let xs: Vec<u64> = (0..64).map(xf).collect();
         let ys: Vec<u64> = (0..64).map(yf).collect();
         out.push(Case {
+            images: Vec::new(),
+            samplers: Vec::new(),
             addresses: Vec::new(),
             name: "lang_int64",
             spirv: super::int64_math(),
@@ -1897,6 +1958,8 @@ pub mod lang {
             ]);
         }
         out.push(Case {
+            images: Vec::new(),
+            samplers: Vec::new(),
             addresses: Vec::new(),
             name: "lang_subgroups",
             spirv: super::subgroups(),
@@ -1923,6 +1986,8 @@ pub mod lang {
             want.extend([o0, t[(j + 1) % 8].to_bits(), t[j].to_bits(), h[r][c], h[(r + 1) % 4][c], h[r][(c + 1) % 3], [3, 1, 4, 1, 5][i % 5]]);
         }
         out.push(Case {
+            images: Vec::new(),
+            samplers: Vec::new(),
             addresses: Vec::new(),
             name: "lang_local_arrays",
             spirv: super::local_arrays(),
@@ -1941,7 +2006,10 @@ pub mod lang {
             want.extend([r, q, t, acc]);
         }
         out.push(Case {
+            images: Vec::new(),
+            samplers: Vec::new(),
             addresses: Vec::new(), name: "lang_switches", spirv: super::switches(), buffers: vec![x, vec![0; 64], vec![0; 256]], checks: vec![(2, want, vec![EXACT; 256])] });
+        out.extend(super::image_cases::cases());
         out
     }
 }

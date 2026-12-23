@@ -48,13 +48,19 @@ const RD_SBS: [u8; 2] = [4, 5];
 const ALL_SBS: u8 = 0x3f;
 
 fn is_control(op: &Op) -> bool {
-    matches!(op, OpR::Bra { .. } | OpR::Exit | OpR::Bsync { .. } | OpR::BarSync)
+    matches!(op, OpR::Bra { .. } | OpR::Exit | OpR::Bsync { .. } | OpR::BarSync) || is_fence(op)
+}
+
+fn is_fence<R>(op: &OpR<R>) -> bool {
+    matches!(op, OpR::Membar { .. } | OpR::Errbar | OpR::CctlIvall)
 }
 
 /// The fewest cycles an instruction holds the issue slot (ptxas: branches, EXIT, BSYNC
 /// and BAR 5; ops that set a scoreboard 2, so the next instruction may wait on it).
 fn min_stall(op: &Op) -> u8 {
-    if is_control(op) {
+    if matches!(op, OpR::Membar { .. }) {
+        6
+    } else if is_control(op) {
         5
     } else if op.variable_latency() {
         2
@@ -183,6 +189,10 @@ pub fn schedule(code: Vec<Instr>) -> Vec<Instr> {
         if targets.contains(&j) {
             // Arrivals from a branch: every result is ready and every scoreboard clear.
             need = need.max(max_ready);
+            wait = ALL_SBS;
+        }
+        if matches!(code[j].op, OpR::CctlIvall) {
+            // As ptxas: only once every earlier access has finished.
             wait = ALL_SBS;
         }
         if j > 0 && matches!(code[j - 1].op, OpR::Bra { .. }) {
@@ -409,7 +419,7 @@ pub fn verify(code: &[Instr]) -> Result<(), String> {
 /// scoreboards [`schedule`] sets are what make the code correct).
 fn expected_latency<R: Copy>(op: &OpR<R>) -> u32 {
     match op {
-        OpR::Ldg { .. } | OpR::Atomg { .. } | OpR::AtomgCas { .. } => 300,
+        OpR::Ldg { .. } | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Tex { .. } | OpR::Suld { .. } => 300,
         OpR::Ldl { .. } => 100,
         OpR::Atoms { .. } | OpR::AtomsCas { .. } => 30,
         OpR::Lds { .. } | OpR::ShflBfly { .. } | OpR::Shfl { .. } => 30,
@@ -433,7 +443,7 @@ fn pinned(i: &Instr) -> bool {
 
 /// Control flow, convergence and barriers never move.
 pub fn pinned_op<R>(op: &OpR<R>) -> bool {
-    matches!(op, OpR::Bra { .. } | OpR::Exit | OpR::Bssy { .. } | OpR::Bsync { .. } | OpR::BarSync)
+    matches!(op, OpR::Bra { .. } | OpR::Exit | OpR::Bssy { .. } | OpR::Bsync { .. } | OpR::BarSync) || is_fence(op)
 }
 
 /// Global (0) or shared (1) memory, and whether the op writes it.
@@ -447,6 +457,9 @@ fn memory<R>(op: &OpR<R>) -> Option<(u8, bool)> {
         OpR::Atoms { .. } | OpR::AtomsCas { .. } => Some((1, true)),
         OpR::Ldl { .. } => Some((2, false)),
         OpR::Stl { .. } => Some((2, true)),
+        // Image texels may also be a buffer's bytes: one order for all of global memory.
+        OpR::Tex { .. } | OpR::Suld { .. } => Some((0, false)),
+        OpR::Sust { .. } => Some((0, true)),
         _ => None,
     }
 }

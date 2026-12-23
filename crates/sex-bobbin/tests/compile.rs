@@ -333,6 +333,9 @@ fn shader_language_kernels_compile() {
         ("lang_vector_index", s::vector_index()),
         ("lang_buffer_vectors", s::buffer_vectors()),
         ("lang_pointer_steps", s::pointer_steps()),
+        ("image_sample", s::image_sample()),
+        ("image_separate", s::image_separate()),
+        ("image_store", s::image_store()),
     ];
     for (name, spv) in &all {
         let k = compile(spv).unwrap_or_else(|e| panic!("{name}: {e:?}"));
@@ -530,4 +533,44 @@ fn int64_encodings_match_ptxas() {
         std::fs::write(format!("{dir}/int64_encodings.bin"), sm86::assemble(&code)).unwrap();
         std::fs::write(format!("{dir}/int64_encodings.sass"), sm86::listing(&code)).unwrap();
     }
+}
+
+/// Texture, image and fence instructions: ptxas 13.5's own bits (from `tld4`, `tex.level`,
+/// `txq`, `sust.p`, `suld.p` and `fence.acq_rel`), control bits aside.
+#[test]
+fn image_encodings_match_ptxas() {
+    use sm86::{Instr, Op, TexOp};
+    let tex = |d, d2, a, b, op| Op::Tex { d, d2, a, b, cb: 0x168, op };
+    // (instruction, low word, high word without control bits)
+    let cases: [(Op, u64, u64); 12] = [
+        // TEX.SCR.LL R6, R4, R4, R6, 0x0, 0x5a, 2D
+        (tex(4, 6, 4, 6, TexOp::SampleLod), 0x30005a0604047b60, 0x019e0f06),
+        // TLD.SCR.LZ R6, R4, R5, R4, 0x0, 0x5a, 2D
+        (tex(4, 6, 5, 4, TexOp::Fetch), 0x30005a0405047b66, 0x009e0f06),
+        // TLD.SCR.LL.CL R6, R4, R5, R4, 0x0, 0x5a, 2D
+        (tex(4, 6, 5, 4, TexOp::FetchLod), 0x30005a0405047b66, 0x019e2f06),
+        // TLD4.SCR.R / .G / .A R6, R4, R4, R5, 0x0, 0x5a, 2D
+        (tex(4, 6, 4, 5, TexOp::Gather(0)), 0x30005a0504047b63, 0x001e0f06),
+        (tex(4, 6, 4, 5, TexOp::Gather(1)), 0x30005a0504047b63, 0x009e0f06),
+        (tex(4, 6, 4, 5, TexOp::Gather(3)), 0x30005a0504047b63, 0x019e0f06),
+        // TXQ RZ, R5, R5, TEX_HEADER_DIMENSION, 0x0, 0x5a, 0x1
+        (Op::Txq { d: 5, lod: 5, cb: 0x168, comp: 0 }, 0x00005a0005057b6f, 0x000001ff),
+        // SUST.P.2D.RGBA.IGN [R4], R4, 0x0, 0x5e
+        (Op::Sust { addr: 4, data: 4, cb: 0x178 }, 0x60005e0404007b9b, 0x0010af00),
+        // SULD.P.2D.RGBA.IGN R4, [R4], 0x0, 0x5e
+        (Op::Suld { d: 4, addr: 4, cb: 0x178 }, 0x60005e0004047b97, 0x001eaf00),
+        // MEMBAR.ALL.CTA, MEMBAR.ALL.GPU
+        (Op::Membar { gpu: false }, 0x0000000000007992, 0x00008000),
+        (Op::Membar { gpu: true }, 0x0000000000007992, 0x0000a000),
+        // CCTL.IVALL
+        (Op::CctlIvall, 0x00000000ff00798f, 0x02000000),
+    ];
+    for (op, lo, hi) in cases {
+        let i = Instr::new(op);
+        let w = sm86::encode(&i);
+        assert_eq!(w as u64, lo, "{}: low word {:#018x}", sm86::text(&i, 0), w as u64);
+        let got = (w >> 64) as u64 & ((1u64 << 41) - 1);
+        assert_eq!(got, hi, "{}: high word {got:#012x}", sm86::text(&i, 0));
+    }
+    assert_eq!(sm86::encode(&Instr::new(Op::Errbar)) as u64, 0x79ab);
 }
