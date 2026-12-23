@@ -1969,7 +1969,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.scope == 'full' && !contains(needs.changes.outputs.skip, ',recording,')
     runs-on: ubuntu-26.04
-    timeout-minutes: 120
+    # Cold (no recording cache: it is saved only by master runs and GitHub evicts it
+    # when the 10 GB cache fills) this job needs ~2 h 20 min: FFmpeg, the decoder and
+    # the recording candidate all rebuild. 120 cancelled whole queue groups (12-23).
+    timeout-minutes: 210
     steps:
     - uses: actions/checkout@v4
       with:
