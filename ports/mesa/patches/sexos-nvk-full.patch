@@ -3582,7 +3582,7 @@ index deaecb7..5b0be74 100644
  static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
  nvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
  {
-@@ -14,6 +20,448 @@ nvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+@@ -14,6 +20,456 @@ nvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
     return vk_instance_get_proc_addr_unchecked(pdev->vk.instance, pName);
  }
  
@@ -3630,6 +3630,8 @@ index deaecb7..5b0be74 100644
 +                                   VkSurfaceCapabilitiesKHR *caps)
 +{
 +   struct nvk_sexos_icd_surface *sx = (struct nvk_sexos_icd_surface *)icd_surface;
++   if (sx)
++      sexos_nvk_wsi_sync_surface_size(&sx->sexos);
 +   uint32_t min_imgs = sx ? sx->sexos.caps.min_image_count : SEXOS_SWAPCHAIN_MIN_IMAGES;
 +   uint32_t max_imgs = sx ? sx->sexos.caps.max_image_count : SEXOS_SWAPCHAIN_MAX_IMAGES;
 +   uint32_t cur_w = (sx && sx->sexos.width) ? sx->sexos.width : 1280u;
@@ -3804,6 +3806,8 @@ index deaecb7..5b0be74 100644
 +{
 +   (void)wsi_device;
 +   struct nvk_sexos_icd_surface *sx = (struct nvk_sexos_icd_surface *)icd_surface;
++   if (sx)
++      sexos_nvk_wsi_sync_surface_size(&sx->sexos);
 +   uint32_t w = (sx && sx->sexos.width) ? sx->sexos.width : UINT32_MAX;
 +   uint32_t h = (sx && sx->sexos.height) ? sx->sexos.height : UINT32_MAX;
 +   VK_OUTARRAY_MAKE_TYPED(VkRect2D, out, pRects, pRectCount);
@@ -3866,6 +3870,8 @@ index deaecb7..5b0be74 100644
 +   enum sexos_swapchain_status st = sexos_nvk_wsi_acquire(&chain->wsi_sc, &idx);
 +   if (st == SEXOS_SWAPCHAIN_ERR_OUT_OF_IMAGES)
 +      return VK_NOT_READY;
++   if (st == SEXOS_SWAPCHAIN_ERR_OUT_OF_DATE)
++      return VK_ERROR_OUT_OF_DATE_KHR;
 +   if (st != SEXOS_SWAPCHAIN_OK)
 +      return VK_ERROR_SURFACE_LOST_KHR;
 +   *image_index = idx;
@@ -3898,6 +3904,8 @@ index deaecb7..5b0be74 100644
 +      &chain->wsi_sc, image_index, flags,
 +      (const uint32_t *)chain->images[image_index].cpu_map,
 +      chain->images[image_index].row_pitches[0], &tok);
++   if (st == SEXOS_SWAPCHAIN_ERR_OUT_OF_DATE)
++      return VK_ERROR_OUT_OF_DATE_KHR;
 +   if (st != SEXOS_SWAPCHAIN_OK)
 +      return VK_ERROR_SURFACE_LOST_KHR;
 +

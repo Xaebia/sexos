@@ -119,6 +119,7 @@ enum sexos_swapchain_status {
    SEXOS_SWAPCHAIN_ERR_IMAGE_NOT_ACQUIRED,
    SEXOS_SWAPCHAIN_ERR_IMAGE_NOT_REGISTERED,
    SEXOS_SWAPCHAIN_ERR_TRANSPORT,
+   SEXOS_SWAPCHAIN_ERR_OUT_OF_DATE,
 };
 
 /* ── Wire Descriptors ───────────────────────────────────────────────────── */

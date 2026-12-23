@@ -57,6 +57,8 @@ pub const VK_ERROR_OUT_OF_HOST_MEMORY: i32 = -1;
 pub const VK_ERROR_MEMORY_MAP_FAILED: i32 = -5;
 pub const VK_ERROR_EXTENSION_NOT_PRESENT: i32 = -7;
 pub const VK_ERROR_UNKNOWN: i32 = -13;
+pub const VK_SUBOPTIMAL_KHR: i32 = 1000001003;
+pub const VK_ERROR_OUT_OF_DATE_KHR: i32 = -1000001004;
 const VK_WHOLE_SIZE: u64 = !0;
 const WIN32_SURFACE: &str = "VK_KHR_win32_surface";
 /// VkExtensionProperties: a 256-byte name and a version.
@@ -185,8 +187,12 @@ pub struct Bridge {
     backs: Vec<Back>,
     /// Host function per command: 0 not looked up yet, 1 the driver has none.
     procs: Vec<usize>,
-    /// The instance the commands are looked up with (the newest one).
+    /// The instance the commands are looked up with (the newest live one).
     instance: u64,
+    /// Live instances in creation order, so destroying the newest falls back to an older one.
+    instances: Vec<u64>,
+    /// Live VkSwapchainKHR -> extent `(width, height)` it was created with.
+    swapchains: BTreeMap<u64, (u32, u32)>,
     /// VkDeviceMemory -> allocation size, for vkMapMemory with VK_WHOLE_SIZE.
     allocations: BTreeMap<u64, u64>,
     /// VkDeviceMemory -> the guest address its mapping was given.
@@ -284,23 +290,100 @@ impl Bridge {
             _ => None,
         };
         self.retry_ms = None;
-        let r = match c.mode {
+        // A swapchain created before a host window resize is out of date: return
+        // VK_ERROR_OUT_OF_DATE_KHR before calling the driver so no semaphore or fence is
+        // signaled for an acquire the program will discard.
+        if !self.swapchains.is_empty() && matches!(c.name, "vkAcquireNextImageKHR\0" | "vkAcquireNextImage2KHR\0") {
+            let sc = if c.name == "vkAcquireNextImageKHR\0" {
+                Some(slots[1])
+            } else {
+                let mut b = [0u8; 8];
+                mem.read(slots[1].wrapping_add(16), &mut b).then(|| u64::from_le_bytes(b))
+            };
+            if let Some(&(sw, sh)) = sc.and_then(|h| self.swapchains.get(&h)) {
+                if let Some((ww, wh)) = plat.surface_extent().filter(|&(w, h)| w > 0 && h > 0) {
+                    if (sw, sh) != (ww, wh) {
+                        self.waits.remove(&slots_va);
+                        return result(VK_ERROR_OUT_OF_DATE_KHR);
+                    }
+                }
+            }
+        }
+        let mut r = match c.mode {
             Mode::Plain => self.plain(mem, plat, index, &slots),
             Mode::Special => self.special(mem, plat, index, &slots),
             Mode::Unsupported | Mode::Guest => None,
         };
         self.backs.clear();
-        // A Windows surface always has a size: fill it in where the host's has none.
-        let caps = match c.name { "vkGetPhysicalDeviceSurfaceCapabilitiesKHR\0" => Some(slots[2]), "vkGetPhysicalDeviceSurfaceCapabilities2KHR\0" => Some(slots[2] + 16), _ => None };
+        match c.name {
+            "vkCreateSwapchainKHR\0" if r == Some(0) && slots[1] != 0 && slots[3] != 0 => {
+                let mut ext = [0u8; 8];
+                let mut sc = [0u8; 8];
+                if mem.read(slots[1].wrapping_add(44), &mut ext) && mem.read(slots[3], &mut sc) {
+                    let h = u64::from_le_bytes(sc);
+                    if h != 0 {
+                        self.swapchains.insert(h, (u32::from_le_bytes(ext[..4].try_into().unwrap()), u32::from_le_bytes(ext[4..].try_into().unwrap())));
+                    }
+                }
+            }
+            "vkDestroySwapchainKHR\0" => { self.swapchains.remove(&slots[1]); }
+            "vkQueuePresentKHR\0" if !self.swapchains.is_empty() && slots[1] != 0 && matches!(r, Some(v) if v == 0 || v == result(VK_SUBOPTIMAL_KHR)) => {
+                // Report out-of-date *after* the driver's present ran so wait semaphores
+                // were consumed properly.
+                if let Some((ww, wh)) = plat.surface_extent().filter(|&(w, h)| w > 0 && h > 0) {
+                    let mut info = [0u8; 32];
+                    if mem.read(slots[1].wrapping_add(32), &mut info) {
+                        let count = u32::from_le_bytes(info[0..4].try_into().unwrap()).min(16) as u64;
+                        let list = u64::from_le_bytes(info[8..16].try_into().unwrap());
+                        let results = u64::from_le_bytes(info[24..32].try_into().unwrap());
+                        let mut ood = false;
+                        for i in 0..count {
+                            let mut sc_b = [0u8; 8];
+                            if list == 0 || !mem.read(list + i * 8, &mut sc_b) { break; }
+                            let sc = u64::from_le_bytes(sc_b);
+                            if let Some(&(sw, sh)) = self.swapchains.get(&sc) {
+                                if (sw, sh) != (ww, wh) {
+                                    ood = true;
+                                    if results != 0 { let _ = mem.write(results + i * 4, &VK_ERROR_OUT_OF_DATE_KHR.to_le_bytes()); }
+                                }
+                            }
+                        }
+                        if ood { r = Some(result(VK_ERROR_OUT_OF_DATE_KHR)); }
+                    }
+                }
+            }
+            _ => {}
+        }
+        // Keep the reported surface size in sync with the host window: fill it in for a
+        // headless surface (0xFFFF_FFFF) and update it if the host window was resized
+        // after the surface was created.
+        let caps = match c.name { "vkGetPhysicalDeviceSurfaceCapabilitiesKHR\0" => Some(slots[2]), "vkGetPhysicalDeviceSurfaceCapabilities2KHR\0" => Some(slots[2].wrapping_add(16)), _ => None };
         if let (Some(caps), Some(0)) = (caps, r) {
-            let mut cur = [0u8; 4];
-            if mem.read(caps + 8, &mut cur) && cur == [0xFF; 4] {
-                if let Some((w, h)) = plat.surface_extent() {
+            let mut cur = [0u8; 8];
+            if caps != 0 && mem.read(caps + 8, &mut cur) {
+                let (cur_w, cur_h) = (u32::from_le_bytes(cur[..4].try_into().unwrap()), u32::from_le_bytes(cur[4..].try_into().unwrap()));
+                if let Some((w, h)) = plat.surface_extent().filter(|&(w, h)| w > 0 && h > 0) {
                     let mut e = [0u8; 8];
                     e[..4].copy_from_slice(&w.to_le_bytes());
                     e[4..].copy_from_slice(&h.to_le_bytes());
-                    // currentExtent, minImageExtent, maxImageExtent.
-                    for at in [8, 16, 24] { let _ = mem.write(caps + at, &e); }
+                    if cur_w == u32::MAX {
+                        // Headless surface: currentExtent, minImageExtent, maxImageExtent.
+                        for at in [8, 16, 24] { let _ = mem.write(caps + at, &e); }
+                    } else if (cur_w, cur_h) != (w, h) {
+                        let _ = mem.write(caps + 8, &e);
+                        let mut mm = [0u8; 16];
+                        if mem.read(caps + 16, &mut mm) {
+                            let min_w = u32::from_le_bytes(mm[0..4].try_into().unwrap()).min(w);
+                            let min_h = u32::from_le_bytes(mm[4..8].try_into().unwrap()).min(h);
+                            let max_w = u32::from_le_bytes(mm[8..12].try_into().unwrap()).max(w);
+                            let max_h = u32::from_le_bytes(mm[12..16].try_into().unwrap()).max(h);
+                            mm[0..4].copy_from_slice(&min_w.to_le_bytes());
+                            mm[4..8].copy_from_slice(&min_h.to_le_bytes());
+                            mm[8..12].copy_from_slice(&max_w.to_le_bytes());
+                            mm[12..16].copy_from_slice(&max_h.to_le_bytes());
+                            let _ = mem.write(caps + 16, &mm);
+                        }
+                    }
                 }
             }
         }
@@ -560,7 +643,9 @@ impl Bridge {
                 }
                 let r = unsafe { invoke(f, &a) };
                 if r as u32 as i32 == VK_SUCCESS && a.ints[2] != 0 {
-                    self.instance = unsafe { (a.ints[2] as *const u64).read_unaligned() };
+                    let inst = unsafe { (a.ints[2] as *const u64).read_unaligned() };
+                    if !self.instances.contains(&inst) { self.instances.push(inst); }
+                    self.instance = inst;
                     self.forget_procs();
                 }
                 self.finish(mem);
@@ -568,7 +653,17 @@ impl Bridge {
             }
             cmd::vkDestroyInstance => {
                 let r = self.plain(mem, plat, index, slots);
-                if slots[0] == self.instance { self.instance = 0; self.forget_procs(); self.allocations.clear(); self.mapped.clear(); self.templates.clear(); }
+                self.instances.retain(|&i| i != slots[0]);
+                if slots[0] == self.instance {
+                    self.instance = self.instances.last().copied().unwrap_or(0);
+                    self.forget_procs();
+                }
+                if self.instances.is_empty() {
+                    self.allocations.clear();
+                    self.mapped.clear();
+                    self.templates.clear();
+                    self.swapchains.clear();
+                }
                 r
             }
             cmd::vkEnumerateInstanceExtensionProperties => self.extensions(mem, plat, index, None, slots[0], slots[1], slots[2]),
@@ -810,5 +905,272 @@ mod tests {
         info[20..24].copy_from_slice(&1u32.to_le_bytes());
         info[24..32].copy_from_slice(&(entry.as_ptr() as u64).to_le_bytes());
         assert_eq!(unsafe { template_bytes(info.as_ptr()) }, 104);
+    }
+
+    struct Mem { base: u64, bytes: Vec<u8> }
+    impl Mem {
+        fn new(size: usize) -> Self { Self { base: 0x10_0000, bytes: alloc::vec![0u8; size] } }
+        fn put_bytes(&mut self, off: usize, data: &[u8]) { self.bytes[off..off + data.len()].copy_from_slice(data); }
+        fn put_u32(&mut self, off: usize, v: u32) { self.put_bytes(off, &v.to_le_bytes()); }
+        fn put_i32(&mut self, off: usize, v: i32) { self.put_bytes(off, &v.to_le_bytes()); }
+        fn put_u64(&mut self, off: usize, v: u64) { self.put_bytes(off, &v.to_le_bytes()); }
+        fn get_u32(&self, off: usize) -> u32 { u32::from_le_bytes(self.bytes[off..off + 4].try_into().unwrap()) }
+        fn get_i32(&self, off: usize) -> i32 { i32::from_le_bytes(self.bytes[off..off + 4].try_into().unwrap()) }
+        fn get_u64(&self, off: usize) -> u64 { u64::from_le_bytes(self.bytes[off..off + 8].try_into().unwrap()) }
+        fn va(&self, off: usize) -> u64 { self.base + off as u64 }
+    }
+    impl GuestMem for Mem {
+        fn read(&self, va: u64, out: &mut [u8]) -> bool {
+            let Some(off) = va.checked_sub(self.base).and_then(|o| usize::try_from(o).ok()) else { return false };
+            let Some(end) = off.checked_add(out.len()) else { return false };
+            if end > self.bytes.len() { return false; }
+            out.copy_from_slice(&self.bytes[off..end]);
+            true
+        }
+        fn write(&mut self, va: u64, data: &[u8]) -> bool {
+            let Some(off) = va.checked_sub(self.base).and_then(|o| usize::try_from(o).ok()) else { return false };
+            let Some(end) = off.checked_add(data.len()) else { return false };
+            if end > self.bytes.len() { return false; }
+            self.bytes[off..end].copy_from_slice(data);
+            true
+        }
+        fn expose(&mut self, _: *mut u8, _: u64) -> Option<u64> { None }
+    }
+
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+    static MOCK_NEXT_INST: AtomicU64 = AtomicU64::new(0x1111);
+    static MOCK_NEXT_SC: AtomicU64 = AtomicU64::new(0xA001);
+    static MOCK_DESTROYED_INST: AtomicU64 = AtomicU64::new(0);
+    static MOCK_ACQUIRE_CALLS: AtomicU32 = AtomicU32::new(0);
+    static MOCK_PRESENT_CALLS: AtomicU32 = AtomicU32::new(0);
+    static MOCK_CAPS_W: AtomicU32 = AtomicU32::new(640);
+    static MOCK_CAPS_H: AtomicU32 = AtomicU32::new(480);
+
+    unsafe extern "C" fn mock_create_instance(_info: u64, _alloc: u64, out: *mut u64) -> i32 {
+        *out = MOCK_NEXT_INST.fetch_add(0x1111, Relaxed);
+        0
+    }
+    unsafe extern "C" fn mock_destroy_instance(inst: u64, _alloc: u64) {
+        MOCK_DESTROYED_INST.store(inst, Relaxed);
+    }
+    unsafe extern "C" fn mock_create_swapchain(_dev: u64, _info: u64, _alloc: u64, out: *mut u64) -> i32 {
+        *out = MOCK_NEXT_SC.fetch_add(1, Relaxed);
+        0
+    }
+    unsafe extern "C" fn mock_destroy_swapchain(_dev: u64, _sc: u64, _alloc: u64) {}
+    unsafe extern "C" fn mock_acquire(_dev: u64, _sc: u64, _to: u64, _sem: u64, _fence: u64, out: *mut u32) -> i32 {
+        MOCK_ACQUIRE_CALLS.fetch_add(1, Relaxed);
+        *out = 0;
+        0
+    }
+    unsafe extern "C" fn mock_acquire2(_dev: u64, _info: u64, out: *mut u32) -> i32 {
+        MOCK_ACQUIRE_CALLS.fetch_add(1, Relaxed);
+        *out = 0;
+        0
+    }
+    unsafe extern "C" fn mock_present(_q: u64, _info: u64) -> i32 {
+        MOCK_PRESENT_CALLS.fetch_add(1, Relaxed);
+        0
+    }
+    unsafe extern "C" fn mock_caps(_pd: u64, _surf: u64, caps: *mut u8) -> i32 {
+        let (w, h) = (MOCK_CAPS_W.load(Relaxed), MOCK_CAPS_H.load(Relaxed));
+        core::ptr::write_unaligned(caps.add(8) as *mut u32, w);
+        core::ptr::write_unaligned(caps.add(12) as *mut u32, h);
+        core::ptr::write_unaligned(caps.add(16) as *mut u32, 320);
+        core::ptr::write_unaligned(caps.add(20) as *mut u32, 240);
+        core::ptr::write_unaligned(caps.add(24) as *mut u32, 800);
+        core::ptr::write_unaligned(caps.add(28) as *mut u32, 600);
+        0
+    }
+    unsafe extern "C" fn mock_caps2(_pd: u64, _info: u64, caps2: *mut u8) -> i32 {
+        mock_caps(0, 0, caps2.add(16))
+    }
+
+    struct MockPlat { extent: (u32, u32) }
+    impl Platform for MockPlat {
+        fn proc_addr(&mut self, _inst: u64, name: &CStr) -> usize {
+            match name.to_bytes() {
+                b"vkCreateInstance" => mock_create_instance as *const () as usize,
+                b"vkDestroyInstance" => mock_destroy_instance as *const () as usize,
+                b"vkCreateSwapchainKHR" => mock_create_swapchain as *const () as usize,
+                b"vkDestroySwapchainKHR" => mock_destroy_swapchain as *const () as usize,
+                b"vkAcquireNextImageKHR" => mock_acquire as *const () as usize,
+                b"vkAcquireNextImage2KHR" => mock_acquire2 as *const () as usize,
+                b"vkQueuePresentKHR" => mock_present as *const () as usize,
+                b"vkGetPhysicalDeviceSurfaceCapabilitiesKHR" => mock_caps as *const () as usize,
+                b"vkGetPhysicalDeviceSurfaceCapabilities2KHR" => mock_caps2 as *const () as usize,
+                _ => 0,
+            }
+        }
+        fn surface_extension(&self) -> Option<&'static CStr> { Some(c"VK_SEXOS_surface") }
+        fn create_surface(&mut self, _: u64, _: u64, _: u64) -> Result<u64, i32> { Ok(0x5001) }
+        fn surface_extent(&mut self) -> Option<(u32, u32)> { Some(self.extent) }
+    }
+
+    fn cmd_index(name: &str) -> u64 {
+        COMMANDS.iter().position(|c| c.name == name).unwrap() as u64
+    }
+
+    #[test]
+    fn resize_after_surface_create_updates_caps_and_returns_out_of_date() {
+        MOCK_NEXT_INST.store(0x1111, Relaxed);
+        MOCK_NEXT_SC.store(0xA001, Relaxed);
+        MOCK_ACQUIRE_CALLS.store(0, Relaxed);
+        MOCK_PRESENT_CALLS.store(0, Relaxed);
+        MOCK_CAPS_W.store(640, Relaxed);
+        MOCK_CAPS_H.store(480, Relaxed);
+
+        let mut b = Bridge::new();
+        let mut m = Mem::new(4096);
+        let mut plat = MockPlat { extent: (640, 480) };
+
+        let slots = m.va(0);
+        // Create instance.
+        m.put_u32(0x100, 1); // VkInstanceCreateInfo sType (dummy)
+        m.put_u64(0x00, m.va(0x100));
+        m.put_u64(0x08, 0);
+        m.put_u64(0x10, m.va(0x200));
+        assert_eq!(b.call(&mut m, &mut plat, cmd::vkCreateInstance as u64, slots), 0);
+
+        // Create swapchain at initial 640x480.
+        m.put_u32(0x300, 1000001000);
+        m.put_u32(0x300 + 44, 640);
+        m.put_u32(0x300 + 48, 480);
+        m.put_u64(0x00, 0xD001);
+        m.put_u64(0x08, m.va(0x300));
+        m.put_u64(0x10, 0);
+        m.put_u64(0x18, m.va(0x208));
+        assert_eq!(b.call(&mut m, &mut plat, cmd_index("vkCreateSwapchainKHR\0"), slots), 0);
+        let sc1 = m.get_u64(0x208);
+
+        // Matching size: acquire and present succeed.
+        m.put_u64(0x00, 0xD001);
+        m.put_u64(0x08, sc1);
+        m.put_u64(0x10, 0);
+        m.put_u64(0x18, 0);
+        m.put_u64(0x20, 0);
+        m.put_u64(0x28, m.va(0x210));
+        assert_eq!(b.call(&mut m, &mut plat, cmd_index("vkAcquireNextImageKHR\0"), slots), 0);
+        assert_eq!(MOCK_ACQUIRE_CALLS.load(Relaxed), 1);
+
+        // Resize host window to 1024x768 after surface & swapchain creation.
+        plat.extent = (1024, 768);
+
+        // vkQueuePresentKHR still invokes driver (consumes wait semaphores) and returns OUT_OF_DATE.
+        m.put_u64(0x400, sc1);
+        m.put_u32(0x410, 0);
+        m.put_i32(0x420, 0);
+        m.put_u32(0x500, 1000001001);
+        m.put_u32(0x500 + 32, 1);
+        m.put_u64(0x500 + 40, m.va(0x400));
+        m.put_u64(0x500 + 48, m.va(0x410));
+        m.put_u64(0x500 + 56, m.va(0x420));
+        m.put_u64(0x00, 0x9001);
+        m.put_u64(0x08, m.va(0x500));
+        assert_eq!(b.call(&mut m, &mut plat, cmd_index("vkQueuePresentKHR\0"), slots), result(VK_ERROR_OUT_OF_DATE_KHR));
+        assert_eq!(MOCK_PRESENT_CALLS.load(Relaxed), 1);
+        assert_eq!(m.get_i32(0x420), VK_ERROR_OUT_OF_DATE_KHR);
+
+        // vkAcquireNextImageKHR returns OUT_OF_DATE without calling driver.
+        m.put_u64(0x00, 0xD001);
+        m.put_u64(0x08, sc1);
+        m.put_u64(0x28, m.va(0x210));
+        assert_eq!(b.call(&mut m, &mut plat, cmd_index("vkAcquireNextImageKHR\0"), slots), result(VK_ERROR_OUT_OF_DATE_KHR));
+        assert_eq!(MOCK_ACQUIRE_CALLS.load(Relaxed), 1);
+
+        // vkAcquireNextImage2KHR also returns OUT_OF_DATE without calling driver.
+        m.put_u32(0x600, 1000060010);
+        m.put_u64(0x600 + 16, sc1);
+        m.put_u64(0x00, 0xD001);
+        m.put_u64(0x08, m.va(0x600));
+        m.put_u64(0x10, m.va(0x210));
+        assert_eq!(b.call(&mut m, &mut plat, cmd_index("vkAcquireNextImage2KHR\0"), slots), result(VK_ERROR_OUT_OF_DATE_KHR));
+        assert_eq!(MOCK_ACQUIRE_CALLS.load(Relaxed), 1);
+
+        // Capabilities report new size 1024x768 and widen maxImageExtent accordingly.
+        m.put_u64(0x00, 0xB001);
+        m.put_u64(0x08, 0x5001);
+        m.put_u64(0x10, m.va(0x700));
+        assert_eq!(b.call(&mut m, &mut plat, cmd_index("vkGetPhysicalDeviceSurfaceCapabilitiesKHR\0"), slots), 0);
+        assert_eq!((m.get_u32(0x708), m.get_u32(0x70C)), (1024, 768));
+        assert_eq!((m.get_u32(0x710), m.get_u32(0x714)), (320, 240));
+        assert_eq!((m.get_u32(0x718), m.get_u32(0x71C)), (1024, 768));
+
+        // Capabilities2KHR also updates surfaceCapabilities at +16.
+        m.put_u32(0x800, 1000119001);
+        m.put_u32(0x880, 1000119000);
+        m.put_u64(0x00, 0xB001);
+        m.put_u64(0x08, m.va(0x880));
+        m.put_u64(0x10, m.va(0x800));
+        assert_eq!(b.call(&mut m, &mut plat, cmd_index("vkGetPhysicalDeviceSurfaceCapabilities2KHR\0"), slots), 0);
+        assert_eq!((m.get_u32(0x818), m.get_u32(0x81C)), (1024, 768));
+
+        // Recreate swapchain at 1024x768: acquire & present succeed again.
+        m.put_u32(0x300 + 44, 1024);
+        m.put_u32(0x300 + 48, 768);
+        m.put_u64(0x00, 0xD001);
+        m.put_u64(0x08, m.va(0x300));
+        m.put_u64(0x18, m.va(0x208));
+        assert_eq!(b.call(&mut m, &mut plat, cmd_index("vkCreateSwapchainKHR\0"), slots), 0);
+        let sc2 = m.get_u64(0x208);
+        assert_ne!(sc1, sc2);
+
+        m.put_u64(0x00, 0xD001);
+        m.put_u64(0x08, sc2);
+        m.put_u64(0x28, m.va(0x210));
+        assert_eq!(b.call(&mut m, &mut plat, cmd_index("vkAcquireNextImageKHR\0"), slots), 0);
+        assert_eq!(MOCK_ACQUIRE_CALLS.load(Relaxed), 2);
+
+        m.put_u64(0x400, sc2);
+        m.put_i32(0x420, 0);
+        m.put_u64(0x00, 0x9001);
+        m.put_u64(0x08, m.va(0x500));
+        assert_eq!(b.call(&mut m, &mut plat, cmd_index("vkQueuePresentKHR\0"), slots), 0);
+        assert_eq!(m.get_i32(0x420), 0);
+
+        // Destroy swapchain clears tracking entry.
+        m.put_u64(0x00, 0xD001);
+        m.put_u64(0x08, sc2);
+        m.put_u64(0x10, 0);
+        b.call(&mut m, &mut plat, cmd_index("vkDestroySwapchainKHR\0"), slots);
+        assert!(!b.swapchains.contains_key(&sc2));
+    }
+
+    #[test]
+    fn multi_instance_destroy_preserves_older_instance() {
+        MOCK_NEXT_INST.store(0x2000, Relaxed);
+        MOCK_DESTROYED_INST.store(0, Relaxed);
+
+        let mut b = Bridge::new();
+        let mut m = Mem::new(1024);
+        let mut plat = MockPlat { extent: (640, 480) };
+
+        let slots = m.va(0);
+        // Create instance A, then instance B (matches DXGI + VKD3D-Proton in Woof).
+        m.put_u32(0x100, 1);
+        m.put_u64(0x00, m.va(0x100));
+        m.put_u64(0x08, 0);
+        m.put_u64(0x10, m.va(0x200));
+        assert_eq!(b.call(&mut m, &mut plat, cmd::vkCreateInstance as u64, slots), 0);
+        let inst_a = m.get_u64(0x200);
+        assert_eq!(b.call(&mut m, &mut plat, cmd::vkCreateInstance as u64, slots), 0);
+        let inst_b = m.get_u64(0x200);
+        assert_ne!(inst_a, inst_b);
+        assert_eq!(b.instance, inst_b);
+
+        // Destroying newest instance (B) first falls back to A rather than 0.
+        m.put_u64(0x00, inst_b);
+        m.put_u64(0x08, 0);
+        assert_eq!(b.call(&mut m, &mut plat, cmd::vkDestroyInstance as u64, slots), 0);
+        assert_eq!(MOCK_DESTROYED_INST.load(Relaxed), inst_b);
+        assert_eq!(b.instance, inst_a);
+
+        // Destroying older instance (A) still reaches the driver and then clears state.
+        m.put_u64(0x00, inst_a);
+        m.put_u64(0x08, 0);
+        assert_eq!(b.call(&mut m, &mut plat, cmd::vkDestroyInstance as u64, slots), 0);
+        assert_eq!(MOCK_DESTROYED_INST.load(Relaxed), inst_a);
+        assert_eq!(b.instance, 0);
+        assert!(b.instances.is_empty());
     }
 }
