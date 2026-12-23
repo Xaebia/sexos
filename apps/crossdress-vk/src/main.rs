@@ -157,6 +157,25 @@ fn frame_shown() {
 static COPY_US: AtomicU64 = AtomicU64::new(0);
 static SHOW_US: AtomicU64 = AtomicU64::new(0);
 
+/// What a few presented frames hold, for a game whose window stays empty: frames 1,
+/// 100, then every 2,000th. Of a 16 by 16 grid of pixels: how many differ from the
+/// first, how many have no opacity, and five of them (corners and middle).
+fn look(bgra: *const u32, w: usize, h: usize, stride: usize) {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let n = SEEN.fetch_add(1, Relaxed) + 1;
+    if n != 1 && n != 100 && n % 2000 != 0 { return; }
+    let at = |x: usize, y: usize| unsafe { *((bgra as *const u8).add(y * stride) as *const u32).add(x) };
+    let first = at(0, 0);
+    let (mut differ, mut clear) = (0, 0);
+    for gy in 0..16 { for gx in 0..16 {
+        let p = at(gx * (w - 1) / 15, gy * (h - 1) / 15);
+        differ += (p != first) as u32;
+        clear += (p >> 24 == 0) as u32;
+    } }
+    log(&format!("[crossdress.vk.pixels] frame={n} size={w}x{h} stride={stride} differ={differ}/256 clear={clear}/256 corners={:#010x},{:#010x},{:#010x},{:#010x} middle={:#010x}",
+        first, at(w - 1, 0), at(0, h - 1), at(w - 1, h - 1), at(w / 2, h / 2)));
+}
+
 /// A presented frame (B8G8R8A8 rows `stride` bytes apart) into this program's window.
 unsafe extern "C" fn present(user: *mut c_void, bgra: *const u32, w: u32, h: u32, stride: u32) -> bool {
     let window = unsafe { &mut *(user as *mut Window) };
@@ -166,6 +185,7 @@ unsafe extern "C" fn present(user: *mut c_void, bgra: *const u32, w: u32, h: u32
     let began = std::time::Instant::now();
     let page = window.pixels();
     if page.len() < w * h { return false; }
+    look(bgra, w, h, stride as usize);
     for y in 0..h {
         let row = unsafe { core::slice::from_raw_parts((bgra as *const u8).add(y * stride as usize) as *const u32, w) };
         page[y * w..(y + 1) * w].copy_from_slice(row);
