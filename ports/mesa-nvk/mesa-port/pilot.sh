@@ -207,11 +207,11 @@ if ! command -v mesa_clc >/dev/null || ! command -v vtn_bindgen2 >/dev/null; the
     export PATH="$out/host-tools/src/compiler/clc:$out/host-tools/src/compiler/spirv:$PATH"
 fi
 unset PKG_CONFIG_PATH CFLAGS CXXFLAGS CPPFLAGS LDFLAGS CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH SDKROOT
-# bindgen takes its headers from `clang`, so it must load the libclang of the same version:
-# with both LLVM 18 and 20 installed it picked 20 and failed on 18's mmintrin.h.
-libclang_dir=$(dirname "$(readlink -f "$(command -v clang)")")/../lib
-if [ -z "${LIBCLANG_PATH:-}" ] && ls "$libclang_dir"/libclang*.so* >/dev/null 2>&1; then
-    export LIBCLANG_PATH=$libclang_dir
+# bindgen loads one libclang and asks one `clang` for its headers; both must be the same
+# version. On the GitHub runner it paired libclang 20 with 18's mmintrin.h and failed.
+llvm18=/usr/lib/llvm-18
+if [ -x "$llvm18/bin/clang" ] && [ -e "$llvm18/lib/libclang.so" ]; then
+    export LIBCLANG_PATH=$llvm18/lib CLANG_PATH=$llvm18/bin/clang
 fi
 # Meson forwards rustc's JSON target path to libclang as a target triple.
 # Supply Clang's real C ABI and SDK after those generated arguments.
