@@ -1,0 +1,2 @@
+change = 6
+reason = "Raised with spec/kernel_budget/2026-12-18-mw3-s3-trampoline-asm.toml: S3 wake trampoline assembler fix (real-mode wake code cannot be a server)."

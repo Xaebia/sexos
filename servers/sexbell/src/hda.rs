@@ -123,7 +123,7 @@ const POOL_NEEDS: usize = MIC_RING_AT + MIC_RING_BYTES;
 
 /// How long one controller or codec step may take before it counts as broken.
 const SPIN: u32 = 200_000;
-/// Bounded spin limit when waiting for `SD_CTL_RUN` to clear on stop.
+/// Bounded spin limit when halting streams or CORB/RIRB DMA on stop/suspend.
 const STOP_SPIN: u32 = 5_000;
 
 pub struct Hda {
@@ -135,6 +135,8 @@ pub struct Hda {
     rirb_rp: u16,
     codec: u32,
     sd: u32,
+    /// True if capture (`mic_on`) was active before system sleep and should restart on wake.
+    mic_resume: bool,
     /// Whether the output stream's DMA engine (`SD_CTL_RUN`) is running.
     running: bool,
     /// Period the controller was reading at the last look.
@@ -658,6 +660,7 @@ impl Hda {
         if (dma.length as usize) < POOL_NEEDS { return Err("dma_small"); }
         let mut h = Hda { mmio: view.virtual_address as usize, length: view.length as usize,
             dma_va: dma.virtual_address as usize, dma_pa, corb_wp: 0, rirb_rp: 0, codec: 0, sd: 0,
+            mic_resume: false,
             running: false,
             tail: 0, head: 1, queued: [false; PERIODS], pending: 0, vendor: 0, dac: 0, pins: 0,
             routes: [None; MAX_OUTPUTS], outputs: 0, on: 0, home: 0, auto: true,
@@ -1083,5 +1086,62 @@ impl Hda {
         self.codec = home;
         sex_pdx::serial_record!("[bell.hda.power] asleep={} groups={} reached={}", asleep as u8, n, reached);
         reached
+    }
+
+    /// Bounded suspend sequence for system sleep: disarms interrupts, halts active
+    /// output/capture streams, parks codec AFGs in D3, and stops CORB/RIRB DMA.
+    pub fn sleep_enter(&mut self) -> u32 {
+        self.arm(false);
+        let _ = self.ack();
+        let _ = self.stop_stream();
+        self.w8(self.sd + SD_STS, SD_STS_ALL);
+        if self.mic_on.is_some() {
+            self.mic_resume = true;
+            let _ = self.mic_stop();
+        }
+        let groups = self.power(true);
+        self.w8(CORBCTL, 0);
+        self.w8(RIRBCTL, 0);
+        for i in 0..STOP_SPIN {
+            if (self.r8(CORBCTL) & 0x02) == 0 && (self.r8(RIRBCTL) & 0x02) == 0 { break; }
+            if i % 64 == 63 { sex_pdx::sys_yield(); }
+            core::hint::spin_loop();
+        }
+        groups
+    }
+
+    /// Resumes controller, CORB/RIRB, codec AFGs, and capture stream after
+    /// D3hot or S3 controller reset. Output DMA stays halted (`running = false`,
+    /// matching `#1681`) until playback starts it again. Returns `(groups_woken, controller_was_reset)`.
+    pub fn sleep_resume(&mut self) -> (u32, bool) {
+        let was_reset = (self.r32(GCTL) & 1) == 0
+            || self.r32(CORBLBASE) == 0
+            || self.r32(RIRBLBASE) == 0;
+        if was_reset {
+            if self.reset().is_err() || self.rings().is_err() {
+                sex_pdx::serial_record!("[bell.hda.resume.fail] reset=1");
+                return (0, true);
+            }
+        } else {
+            self.w8(RIRBSTS, 0x05);
+            self.w8(CORBCTL, 0x02);
+            self.w8(RIRBCTL, 0x03);
+        }
+        let groups = self.power(false);
+        self.select(self.on);
+        self.follow_jack();
+        if was_reset {
+            let _ = self.stream();
+            self.queued = [false; PERIODS];
+            self.pending = 0;
+            self.tail = 0;
+            self.head = 1;
+            self.running = false;
+        }
+        if core::mem::take(&mut self.mic_resume) {
+            let _ = self.mic_start();
+        }
+        sex_pdx::serial_record!("[bell.hda.resume] reset={} groups={}", was_reset as u8, groups);
+        (groups, was_reset)
     }
 }

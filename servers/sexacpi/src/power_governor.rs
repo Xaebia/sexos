@@ -200,6 +200,12 @@ pub struct GovernorConfig {
     pub idle_sleep_target: SleepTarget,
     /// Whether automatic idle-sleep is enabled when `idle_secs >= idle_sleep_timeout_secs`.
     pub auto_idle_sleep: bool,
+    /// Whether idle-sleep is allowed on AC power (first-boot default `false`: never idle-sleep on AC).
+    pub auto_idle_sleep_on_ac: bool,
+    /// Whether closing the lid initiates sleep (opt-in `false` until 100-cycle soak passes).
+    pub lid_close_sleep: bool,
+    /// Whether an attached external display inhibits lid-close sleep (clamshell mode).
+    pub ignore_lid_when_docked: bool,
 }
 
 impl GovernorConfig {
@@ -213,6 +219,9 @@ impl GovernorConfig {
             lid_close_target: SleepTarget::S3,
             idle_sleep_target: SleepTarget::S0ix,
             auto_idle_sleep: true,
+            auto_idle_sleep_on_ac: false,
+            lid_close_sleep: false,
+            ignore_lid_when_docked: true,
         }
     }
 }
@@ -250,6 +259,12 @@ pub struct GovernorInput {
     pub full_mwh: u64,
     /// Continuous user-idle duration in seconds.
     pub idle_secs: u16,
+    /// True when an external monitor is attached (docked clamshell mode).
+    pub external_display_connected: bool,
+    /// True when a Spindle/host Tether session is active (`INHIBIT_TETHER`).
+    pub tether_connected: bool,
+    /// Number of active program wake locks (downloads, builds, active GPU jobs).
+    pub wake_lock_count: u16,
 }
 
 impl Default for GovernorInput {
@@ -267,7 +282,40 @@ impl Default for GovernorInput {
             remaining_mwh: 60_000,
             full_mwh: 60_000,
             idle_secs: 0,
+            external_display_connected: false,
+            tether_connected: false,
+            wake_lock_count: 0,
         }
+    }
+}
+
+/// Active sleep-inhibition state evaluated per tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SleepInhibitors {
+    pub tether_connected: bool,
+    pub ac_external_display: bool,
+    pub wake_lock: bool,
+    pub docked_clamshell: bool,
+    pub ac_idle_disabled: bool,
+}
+
+impl SleepInhibitors {
+    pub const fn blocks_lid_sleep(&self) -> bool {
+        self.tether_connected
+            || self.ac_external_display
+            || self.wake_lock
+            || self.docked_clamshell
+    }
+
+    pub const fn blocks_idle_sleep(&self) -> bool {
+        self.tether_connected
+            || self.ac_external_display
+            || self.wake_lock
+            || self.ac_idle_disabled
+    }
+
+    pub const fn any(&self) -> bool {
+        self.blocks_lid_sleep() || self.blocks_idle_sleep()
     }
 }
 
@@ -358,6 +406,12 @@ pub struct GovernorSnapshot {
     pub low_battery_saver_active: bool,
     /// `true` when critical battery (`<= 3%` discharging) is active.
     pub critical_battery_active: bool,
+    /// `true` when lid-close suspend is suppressed due to a docked display or inhibitor.
+    pub lid_suspend_suppressed: bool,
+    /// `true` when any automatic sleep inhibitor is active.
+    pub sleep_inhibited: bool,
+    /// Latest evaluated sleep inhibitors.
+    pub inhibitors: SleepInhibitors,
     /// Current ACPI sleep state machine state.
     pub power_state: PowerState,
     /// Cumulative sleep/resume/abort/watchdog telemetry counters.
@@ -387,6 +441,9 @@ pub struct AcpiPowerGovernor {
     eta: EwmaRateEstimator,
     on_ac: Option<bool>,
     lid_open: Option<bool>,
+    external_display_connected: bool,
+    lid_suspend_suppressed: bool,
+    last_inhibitors: SleepInhibitors,
     battery_percent: Option<u8>,
     low_battery_saver_active: bool,
     critical_battery_active: bool,
@@ -419,6 +476,9 @@ impl AcpiPowerGovernor {
             eta: EwmaRateEstimator::new(),
             on_ac: None,
             lid_open: None,
+            external_display_connected: false,
+            lid_suspend_suppressed: false,
+            last_inhibitors: SleepInhibitors::default(),
             battery_percent: None,
             low_battery_saver_active: false,
             critical_battery_active: false,
@@ -478,6 +538,32 @@ impl AcpiPowerGovernor {
     /// Registers a device in the topological sleep quiesce/resume registry.
     pub fn register_sleep_device(&mut self, device: SleepDevice) -> Result<(), SleepError> {
         self.sleep.register_device(device)
+    }
+
+    /// Applies user sleep settings synced from `sex-config` (`SLEEP_ON_LID_CLOSE`,
+    /// `SLEEP_DOCKED_LID_OVERRIDE`, `SLEEP_TARGET`).
+    pub fn set_sleep_policy(
+        &mut self,
+        lid_close_sleep: bool,
+        ignore_lid_when_docked: bool,
+        preferred_target: u8,
+        s3_ready: bool,
+    ) {
+        self.config.lid_close_sleep = lid_close_sleep;
+        self.config.ignore_lid_when_docked = ignore_lid_when_docked;
+        let target = match preferred_target {
+            1 => SleepTarget::S0ix,
+            2 => if s3_ready { SleepTarget::S3 } else { SleepTarget::S0ix },
+            _ => if s3_ready { SleepTarget::S3 } else { SleepTarget::S0ix },
+        };
+        self.config.lid_close_target = target;
+        self.config.idle_sleep_target = target;
+    }
+
+    /// Synchronizes tracked lid state after an external `CTL_SLEEP` cycle so the next
+    /// periodic governor poll does not re-trigger a second suspend for the same closure.
+    pub fn note_lid_state(&mut self, lid_open: Option<bool>) {
+        self.lid_open = lid_open;
     }
 
     /// Switches the user-requested [`PowerProfile`], immediately coordinating
@@ -621,9 +707,25 @@ impl AcpiPowerGovernor {
         if input.lid_open.is_some() {
             self.lid_open = input.lid_open;
         }
+        self.external_display_connected = input.external_display_connected;
 
         let lid_just_closed = prev_lid_open != Some(false) && input.lid_open == Some(false);
         let lid_just_opened = prev_lid_open == Some(false) && input.lid_open == Some(true);
+        let inhibitors = SleepInhibitors {
+            tether_connected: input.tether_connected,
+            ac_external_display: self.on_ac == Some(true) && input.external_display_connected,
+            wake_lock: input.wake_lock_count > 0,
+            docked_clamshell: self.config.ignore_lid_when_docked && input.external_display_connected,
+            ac_idle_disabled: self.on_ac == Some(true) && !self.config.auto_idle_sleep_on_ac,
+        };
+        self.last_inhibitors = inhibitors;
+        let lid_inhibited = inhibitors.blocks_lid_sleep();
+        let idle_inhibited = inhibitors.blocks_idle_sleep();
+        if lid_just_closed && lid_inhibited {
+            self.lid_suspend_suppressed = true;
+        } else if lid_just_opened || !lid_inhibited {
+            self.lid_suspend_suppressed = false;
+        }
 
         let mut action = GovernorAction::None;
 
@@ -639,8 +741,8 @@ impl AcpiPowerGovernor {
                         on_resume,
                     );
                 }
-                // Priority 2: Lid closed -> S0ix / S3 suspend.
-                else if lid_just_closed {
+                // Priority 2: Lid closed -> S0ix / S3 suspend (opt-in and uninhibited).
+                else if lid_just_closed && self.config.lid_close_sleep && !lid_inhibited {
                     action = self.initiate_sleep(
                         self.config.lid_close_target,
                         SleepReason::LidClosed,
@@ -649,8 +751,9 @@ impl AcpiPowerGovernor {
                         on_resume,
                     );
                 }
-                // Priority 3: Profile idle-sleep timeout -> S0ix / S3 suspend.
+                // Priority 3: Profile idle-sleep timeout -> S0ix / S3 suspend (uninhibited & allowed on AC/battery).
                 else if self.config.auto_idle_sleep
+                    && !idle_inhibited
                     && input.idle_secs >= self.active_profile.budget().idle_sleep_timeout_secs
                 {
                     action = self.initiate_sleep(
@@ -726,6 +829,9 @@ impl AcpiPowerGovernor {
             time_to_full_min: self.last_time_to_full_min,
             low_battery_saver_active: self.low_battery_saver_active,
             critical_battery_active: self.critical_battery_active,
+            lid_suspend_suppressed: self.lid_suspend_suppressed,
+            sleep_inhibited: self.last_inhibitors.any(),
+            inhibitors: self.last_inhibitors,
             power_state: self.sleep.state(),
             sleep_telemetry: self.sleep.telemetry(),
             timestamp_ms: self.last_timestamp_ms,
@@ -796,7 +902,12 @@ mod tests {
     use sleep_state::DeviceClass;
 
     fn sample_governor() -> AcpiPowerGovernor {
-        let mut gov = AcpiPowerGovernor::new();
+        let mut cfg = GovernorConfig::default_config();
+        // Existing state-machine tests verify enabled lid/idle mechanics explicitly;
+        // dedicated inhibitor tests construct `AcpiPowerGovernor::new()` directly.
+        cfg.lid_close_sleep = true;
+        cfg.auto_idle_sleep_on_ac = true;
+        let mut gov = AcpiPowerGovernor::with_config(PowerProfile::Balanced, cfg);
         // Register out of topological order to verify Apps -> NetUsb -> Storage -> Display -> Platform.
         gov.register_sleep_device(SleepDevice::new(50, "acpi_platform", DeviceClass::Platform))
             .unwrap();
@@ -1185,6 +1296,57 @@ mod tests {
     }
 
     #[test]
+    fn docked_external_display_overrides_lid_close_suspend() {
+        let mut gov = sample_governor();
+        // Open lid with external display attached.
+        let t0 = gov.update(
+            GovernorInput {
+                now_ms: 1_000,
+                lid_open: Some(true),
+                external_display_connected: true,
+                ..GovernorInput::default()
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        assert_eq!(t0.action, GovernorAction::None);
+        assert!(!t0.snapshot.lid_suspend_suppressed);
+
+        // Close lid while docked: stays Working and marks lid_suspend_suppressed.
+        let t_closed = gov.update(
+            GovernorInput {
+                now_ms: 2_000,
+                lid_open: Some(false),
+                external_display_connected: true,
+                ..GovernorInput::default()
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        assert_eq!(t_closed.action, GovernorAction::None);
+        assert_eq!(t_closed.snapshot.power_state, PowerState::Working);
+        assert!(t_closed.snapshot.lid_suspend_suppressed);
+
+        // Explicit sleep request still works even while docked.
+        let explicit = gov.request_sleep(SleepTarget::S0ix, 3_000, |_, _| Ok(()), |_, _| Ok(()));
+        assert!(matches!(explicit, GovernorAction::EnteredSleep { reason: SleepReason::UserRequested, .. }));
+        let _ = gov.wake_and_resume(WakeSource::UsbHid, 4_000, |_, _| Ok(()));
+
+        // Disconnecting external display + new lid close suspends normally.
+        let _ = gov.update(
+            GovernorInput { now_ms: 5_000, lid_open: Some(true), external_display_connected: false, ..GovernorInput::default() },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        let t_undocked = gov.update(
+            GovernorInput { now_ms: 6_000, lid_open: Some(false), external_display_connected: false, ..GovernorInput::default() },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        assert!(matches!(t_undocked.action, GovernorAction::EnteredSleep { reason: SleepReason::LidClosed, .. }));
+    }
+
+    #[test]
     fn idle_timeout_respects_profile_and_aborted_quiesce_rolls_back_cleanly() {
         let mut gov = sample_governor();
         gov.set_profile(PowerProfile::BatterySaver); // 300s idle timeout
@@ -1255,6 +1417,9 @@ mod tests {
                     remaining_mwh: 30_000,
                     full_mwh: 60_000,
                     idle_secs: 0,
+                    external_display_connected: false,
+                    tether_connected: false,
+                    wake_lock_count: 0,
                 },
                 |_, _| Ok(()),
                 |_, _| Ok(()),
@@ -1284,5 +1449,352 @@ mod tests {
             );
         }
         assert_eq!(PowerProfile::from_u8(3), None);
+    }
+
+    #[test]
+    fn sleep_policy_disables_lid_close_suspend_and_respects_target() {
+        let mut gov = sample_governor();
+        // Start with lid open, then configure SLEEP_ON_LID_CLOSE = 0 and SLEEP_TARGET = 1 (s0ix).
+        let _ = gov.update(
+            GovernorInput {
+                now_ms: 1_000,
+                dt_ms: 1_000,
+                temp_mc: 45 * MC_PER_C,
+                on_ac: Some(true),
+                lid_open: Some(true),
+                battery_percent: Some(90),
+                charging: false,
+                discharging: false,
+                rate_mw: 0,
+                remaining_mwh: 0,
+                full_mwh: 0,
+                idle_secs: 0,
+                external_display_connected: false,
+                tether_connected: false,
+                wake_lock_count: 0,
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+
+        gov.set_sleep_policy(false, true, 1, true);
+        assert_eq!(gov.config().lid_close_sleep, false);
+        assert_eq!(gov.config().lid_close_target, SleepTarget::S0ix);
+
+        // Lid closes while SLEEP_ON_LID_CLOSE == 0: governor must NOT enter sleep.
+        let tick = gov.update(
+            GovernorInput {
+                now_ms: 2_000,
+                dt_ms: 1_000,
+                temp_mc: 45 * MC_PER_C,
+                on_ac: Some(true),
+                lid_open: Some(false),
+                battery_percent: Some(90),
+                charging: false,
+                discharging: false,
+                rate_mw: 0,
+                remaining_mwh: 0,
+                full_mwh: 0,
+                idle_secs: 0,
+                external_display_connected: false,
+                tether_connected: false,
+                wake_lock_count: 0,
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        assert_eq!(tick.action, GovernorAction::None);
+        assert_eq!(gov.power_state(), PowerState::Working);
+
+        // Re-open lid, enable lid_close_sleep with preferred S0ix target, and close again.
+        let _ = gov.update(
+            GovernorInput {
+                now_ms: 3_000,
+                dt_ms: 1_000,
+                temp_mc: 45 * MC_PER_C,
+                on_ac: Some(true),
+                lid_open: Some(true),
+                battery_percent: Some(90),
+                charging: false,
+                discharging: false,
+                rate_mw: 0,
+                remaining_mwh: 0,
+                full_mwh: 0,
+                idle_secs: 0,
+                external_display_connected: false,
+                tether_connected: false,
+                wake_lock_count: 0,
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        gov.set_sleep_policy(true, true, 1, true);
+        let tick2 = gov.update(
+            GovernorInput {
+                now_ms: 4_000,
+                dt_ms: 1_000,
+                temp_mc: 45 * MC_PER_C,
+                on_ac: Some(true),
+                lid_open: Some(false),
+                battery_percent: Some(90),
+                charging: false,
+                discharging: false,
+                rate_mw: 0,
+                remaining_mwh: 0,
+                full_mwh: 0,
+                idle_secs: 0,
+                external_display_connected: false,
+                tether_connected: false,
+                wake_lock_count: 0,
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        assert!(matches!(
+            tick2.action,
+            GovernorAction::EnteredSleep {
+                target: SleepTarget::S0ix,
+                reason: SleepReason::LidClosed,
+                ..
+            }
+        ));
+
+        // Explicit target selection rejects S3 when s3_ready == false (no silent downgrade).
+        assert_eq!(
+            resolve_sleep_target(Some(SleepTarget::S3), 0, false),
+            Err("s3_unavailable")
+        );
+        assert_eq!(
+            resolve_sleep_target(None, 2, false),
+            Err("s3_unavailable")
+        );
+        assert_eq!(
+            resolve_sleep_target(None, 1, true),
+            Ok(SleepTarget::S0ix)
+        );
+        assert_eq!(
+            resolve_sleep_target(None, 0, true),
+            Ok(SleepTarget::S3)
+        );
+    }
+
+    #[test]
+    fn inhibitor_ac_default_no_idle_sleep() {
+        // Default first-boot governor: never idle-sleep on AC and opt-in lid sleep off.
+        let mut gov = AcpiPowerGovernor::new();
+        gov.register_sleep_device(SleepDevice::new(10, "silk_shell", DeviceClass::Apps))
+            .unwrap();
+        assert!(!gov.config().auto_idle_sleep_on_ac);
+        assert!(!gov.config().lid_close_sleep);
+
+        let ac_idle = gov.update(
+            GovernorInput {
+                now_ms: 1_000,
+                on_ac: Some(true),
+                idle_secs: 1800,
+                ..GovernorInput::default()
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        assert_eq!(ac_idle.action, GovernorAction::None);
+        assert!(ac_idle.snapshot.inhibitors.ac_idle_disabled);
+        assert_eq!(gov.power_state(), PowerState::Working);
+
+        // Lid close on default first boot stays awake too (opt-in until 100-cycle soak passes).
+        let _ = gov.update(
+            GovernorInput { now_ms: 2_000, on_ac: Some(false), lid_open: Some(true), ..GovernorInput::default() },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        let lid_closed = gov.update(
+            GovernorInput { now_ms: 3_000, on_ac: Some(false), lid_open: Some(false), ..GovernorInput::default() },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        assert_eq!(lid_closed.action, GovernorAction::None);
+        assert_eq!(gov.power_state(), PowerState::Working);
+
+        // On battery (unplugged), idle timeout CAN trigger when uninhibited.
+        let _ = gov.update(
+            GovernorInput { now_ms: 4_000, on_ac: Some(false), lid_open: Some(true), ..GovernorInput::default() },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        let bat_idle = gov.update(
+            GovernorInput {
+                now_ms: 5_000,
+                on_ac: Some(false),
+                idle_secs: 600,
+                ..GovernorInput::default()
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        assert!(matches!(
+            bat_idle.action,
+            GovernorAction::EnteredSleep { reason: SleepReason::IdleTimeout, .. }
+        ));
+    }
+
+    #[test]
+    fn inhibitor_tether_connected_blocks_idle_and_lid_sleep() {
+        let mut gov = sample_governor();
+        let _ = gov.update(
+            GovernorInput {
+                now_ms: 1_000,
+                lid_open: Some(true),
+                tether_connected: true,
+                ..GovernorInput::default()
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+
+        let idle = gov.update(
+            GovernorInput {
+                now_ms: 2_000,
+                on_ac: Some(false),
+                idle_secs: 3600,
+                tether_connected: true,
+                ..GovernorInput::default()
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        assert_eq!(idle.action, GovernorAction::None);
+        assert!(idle.snapshot.inhibitors.tether_connected);
+
+        let lid = gov.update(
+            GovernorInput {
+                now_ms: 3_000,
+                on_ac: Some(false),
+                lid_open: Some(false),
+                tether_connected: true,
+                ..GovernorInput::default()
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        assert_eq!(lid.action, GovernorAction::None);
+        assert!(lid.snapshot.lid_suspend_suppressed);
+        assert_eq!(gov.power_state(), PowerState::Working);
+    }
+
+    #[test]
+    fn inhibitor_ac_external_display_blocks_idle_and_lid_sleep() {
+        let mut gov = sample_governor();
+        // Even if ignore_lid_when_docked is turned off, AC + external display inhibits both.
+        let mut cfg = gov.config();
+        cfg.ignore_lid_when_docked = false;
+        gov.set_config(cfg);
+
+        let _ = gov.update(
+            GovernorInput {
+                now_ms: 1_000,
+                on_ac: Some(true),
+                lid_open: Some(true),
+                external_display_connected: true,
+                ..GovernorInput::default()
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+
+        let idle = gov.update(
+            GovernorInput {
+                now_ms: 2_000,
+                on_ac: Some(true),
+                idle_secs: 3600,
+                external_display_connected: true,
+                ..GovernorInput::default()
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        assert_eq!(idle.action, GovernorAction::None);
+        assert!(idle.snapshot.inhibitors.ac_external_display);
+
+        let lid = gov.update(
+            GovernorInput {
+                now_ms: 3_000,
+                on_ac: Some(true),
+                lid_open: Some(false),
+                external_display_connected: true,
+                ..GovernorInput::default()
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        assert_eq!(lid.action, GovernorAction::None);
+        assert!(lid.snapshot.lid_suspend_suppressed);
+        assert_eq!(gov.power_state(), PowerState::Working);
+    }
+
+    #[test]
+    fn inhibitor_wake_lock_blocks_idle_and_lid_sleep() {
+        let mut gov = sample_governor();
+        let _ = gov.update(
+            GovernorInput {
+                now_ms: 1_000,
+                lid_open: Some(true),
+                wake_lock_count: 1,
+                ..GovernorInput::default()
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+
+        let idle = gov.update(
+            GovernorInput {
+                now_ms: 2_000,
+                on_ac: Some(false),
+                idle_secs: 3600,
+                wake_lock_count: 2,
+                ..GovernorInput::default()
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        assert_eq!(idle.action, GovernorAction::None);
+        assert!(idle.snapshot.inhibitors.wake_lock);
+
+        let lid = gov.update(
+            GovernorInput {
+                now_ms: 3_000,
+                on_ac: Some(false),
+                lid_open: Some(false),
+                wake_lock_count: 1,
+                ..GovernorInput::default()
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        assert_eq!(lid.action, GovernorAction::None);
+        assert!(lid.snapshot.lid_suspend_suppressed);
+        assert_eq!(gov.power_state(), PowerState::Working);
+    }
+}
+
+/// Resolves the sleep target honoring explicit soak/command request or `SLEEP_TARGET` policy.
+/// Never silently downgrades an explicit S3 request to S0ix when firmware lacks S3 support.
+pub fn resolve_sleep_target(
+    explicit: Option<sleep_state::SleepTarget>,
+    policy_target: u8,
+    s3_ready: bool,
+) -> Result<sleep_state::SleepTarget, &'static str> {
+    use sleep_state::SleepTarget;
+    match explicit {
+        Some(SleepTarget::S3) => {
+            if s3_ready { Ok(SleepTarget::S3) } else { Err("s3_unavailable") }
+        }
+        Some(other) => Ok(other),
+        None => match policy_target {
+            1 => Ok(SleepTarget::S0ix),
+            2 => {
+                if s3_ready { Ok(SleepTarget::S3) } else { Err("s3_unavailable") }
+            }
+            _ => Ok(if s3_ready { SleepTarget::S3 } else { SleepTarget::S0ix }),
+        },
     }
 }

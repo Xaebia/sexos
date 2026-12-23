@@ -5213,7 +5213,16 @@ pub extern "C" fn _start() -> ! {
                 sex_pdx::serial_record!("[display.heartbeat] ticks={} loops={} last_op={:#x} last_caller={}", now, display_loop_counter, DISPLAY_LAST_OP, DISPLAY_LAST_CALLER);
             }
             static mut HOTPLUG_TICK: u64 = 0;
-            if now.wrapping_sub(HOTPLUG_TICK) >= 1000 { HOTPLUG_TICK = now; amd::poll_hotplug(); }
+            static mut LAST_DOCKED: u8 = u8::MAX;
+            if now.wrapping_sub(HOTPLUG_TICK) >= 1000 {
+                HOTPLUG_TICK = now;
+                amd::poll_hotplug();
+                let docked = (intel::has_external_display() || amd::has_external_display()) as u8;
+                if docked != LAST_DOCKED {
+                    LAST_DOCKED = docked;
+                    let _ = sex_pdx::power::control(sex_pdx::power::CTL_DOCKED_DISPLAY, docked);
+                }
+            }
         }
         // ── Per-cycle flags ──
         unsafe { REPAINT_SEEN=0; REPAINT_DRAINED=0; REPAINT_UPSERTS=0; REPAINT_FITTED_NOOPS=0; }
@@ -5546,10 +5555,17 @@ pub extern "C" fn _start() -> ! {
                 }
                 continue;
             }
-            if msg.type_id == sex_pdx::power::OP_DEVICE_SLEEP && msg.caller_pd == 0 {
-                let intel = intel::device_sleep(msg.arg0 == 1);
-                sex_pdx::serial_record!("[sexdisplay.sleep] asleep={} intel={}", msg.arg0, intel as u8);
-                let _ = amd::device_sleep(msg.arg0 == 1);
+            if msg.type_id == sex_pdx::power::OP_DEVICE_SLEEP && sex_pdx::power::device_sleep_caller_allowed(msg.caller_pd) {
+                let asleep = msg.arg0 == 1;
+                let (intel_present, intel_ok) = intel::device_sleep(asleep);
+                let (amd_present, amd_ok) = amd::device_sleep(asleep);
+                let ok = (!intel_present || intel_ok) && (!amd_present || amd_ok);
+                sex_pdx::serial_record!(
+                    "[sexdisplay.sleep] asleep={} ok={} intel={} amd={}",
+                    msg.arg0, ok as u8, (intel_present && intel_ok) as u8, (amd_present && amd_ok) as u8
+                );
+                let _ = sex_pdx::device::sleep_ack(asleep, if ok { 0 } else { 1 });
+                if !asleep { needs_full_redraw = true; }
                 continue;
             }
             unsafe {

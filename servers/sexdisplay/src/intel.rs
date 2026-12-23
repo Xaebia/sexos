@@ -684,13 +684,39 @@ pub fn backlight_set_percent(pct: u32) -> Option<u32> {
 
 static mut BEFORE_SLEEP: Option<backlight::Backlight> = None;
 
-/// The machine is going to sleep (true) or woke: the eDP panel's backlight goes off
-/// and the panel to DPCD D3 (eDP 1.4 SET_POWER, 0x600), and back. False when no
-/// Intel display engine was leased.
-pub fn device_sleep(asleep: bool) -> bool {
+const PCI_NIC_BITS: u64 = (1 << 0) | (1 << 1) | (1 << 2);
+
+/// Returns `true` when an Intel external display (non-eDP port) is currently connected.
+pub fn has_external_display() -> bool {
     let Ok(id) = sex_pdx::device_identity(df::INTEL_SLOT) else { return false };
     if !sex_gpu_intel::supported(id.vendor, id.product) { return false; }
     let Ok(view) = sex_pdx::memory_region_full_view(df::INTEL_SLOT, m::QUERY_VIEW | m::READ | m::WRITE) else { return false };
+    let mut bar = Bar { va: view.virtual_address, len: view.length };
+    if (0..regs::PIPES).map(|p| readout::read_pipe(&mut bar, p)).any(|r| r.enabled && matches!(r.port, Some(p) if p != 0)) {
+        return true;
+    }
+    let live = hotplug::scan(&mut bar);
+    PORTS.iter().enumerate().any(|(i, &p)| p != 0 && (live & (1 << i)) != 0)
+}
+
+/// The machine is going to sleep (true) or woke: the eDP panel's backlight goes off
+/// and the panel to DPCD D3 (eDP 1.4 SET_POWER, 0x600), and back, plus D3hot/D0
+/// + PCI COMMAND restore across S3 reset. Returns `(leased, ok)`.
+pub fn device_sleep(asleep: bool) -> (bool, bool) {
+    let Ok(id) = sex_pdx::device_identity(df::INTEL_SLOT) else { return (false, true) };
+    if !sex_gpu_intel::supported(id.vendor, id.product) { return (false, true); }
+    let (d0_ok, cmd_ok) = if !asleep {
+        (
+            sex_pdx::device::set_power(df::INTEL_SLOT, 0).is_ok(),
+            sex_pdx::device_command(df::INTEL_SLOT, PCI_NIC_BITS, 0).is_ok(),
+        )
+    } else {
+        (true, true)
+    };
+    let Ok(view) = sex_pdx::memory_region_full_view(df::INTEL_SLOT, m::QUERY_VIEW | m::READ | m::WRITE) else {
+        sex_pdx::serial_record!("[display.intel.sleep] asleep={} ok=0 edp=0 panel_power=0 backlight=0", asleep as u8);
+        return (true, false);
+    };
     let mut bar = Bar { va: view.virtual_address, len: view.length };
     let edp = (0..regs::PIPES).map(|p| readout::read_pipe(&mut bar, p))
         .any(|r| r.enabled && r.port == Some(0) && r.mode_select == regs::FUNC_MODE_DP_SST);
@@ -699,16 +725,19 @@ pub fn device_sleep(asleep: bool) -> bool {
     let panel = if asleep {
         *saved = backlight::sleep(&mut bar);
         lit = saved.is_some();
-        edp && aux::dpcd_write(&mut bar, 0, 0x600, &[2]).is_ok()
+        let off_ok = !edp || aux::dpcd_write(&mut bar, 0, 0x600, &[2]).is_ok();
+        let _ = sex_pdx::device::set_power(df::INTEL_SLOT, 3);
+        off_ok
     } else {
         // The sink needs up to 1 ms to wake; the AUX layer retries a deferring sink.
-        let ok = edp && aux::dpcd_write(&mut bar, 0, 0x600, &[1]).is_ok();
+        let wake_ok = !edp || aux::dpcd_write(&mut bar, 0, 0x600, &[1]).is_ok();
         if let Some(b) = saved.take() { backlight::wake(&mut bar, b); }
-        ok
+        wake_ok
     };
-    sex_pdx::serial_record!("[display.intel.sleep] asleep={} edp={} panel_power={} backlight={}",
-        asleep as u8, edp as u8, panel as u8, lit as u8);
-    true
+    let ok = d0_ok && cmd_ok && panel;
+    sex_pdx::serial_record!("[display.intel.sleep] asleep={} ok={} edp={} panel_power={} backlight={}",
+        asleep as u8, ok as u8, edp as u8, panel as u8, lit as u8);
+    (true, ok)
 }
 
 // ---- GPU acceleration: the copy engine (BCS0), stage G1 ----

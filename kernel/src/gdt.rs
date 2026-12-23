@@ -75,7 +75,7 @@ pub fn debug_tss_rsp0() -> u64 {
 
 /// A started core's own GDT and TSS. A TSS is marked busy when loaded, so no two
 /// cores can share one, and each needs its own stack for double faults.
-pub fn init_core() -> *mut TaskStateSegment {
+pub fn init_core() -> (*mut TaskStateSegment, u64, u16) {
     use x86_64::instructions::segmentation::{CS, DS, ES, FS, GS, SS};
     use x86_64::instructions::tables::load_tss;
     let stack = alloc::vec![0u8; 32 * 1024].leak();
@@ -95,6 +95,7 @@ pub fn init_core() -> *mut TaskStateSegment {
     gdt.append(Descriptor::user_code_segment());
     gdt.append(unsafe { Descriptor::tss_segment(&*pointer) });
     let gdt: &'static GlobalDescriptorTable = alloc::boxed::Box::leak(alloc::boxed::Box::new(gdt));
+    let (gdt_base, gdt_limit) = (gdt.entries().as_ptr() as u64, gdt.limit());
     gdt.load();
     let selectors = get_selectors();
     unsafe {
@@ -106,7 +107,7 @@ pub fn init_core() -> *mut TaskStateSegment {
         GS::set_reg(selectors.kernel_ss);
         load_tss(selectors.tss);
     }
-    pointer
+    (pointer, gdt_base, gdt_limit)
 }
 
 static mut DOUBLE_FAULT_STACK: [u8; 32 * 1024] = [0; 32 * 1024];
@@ -148,4 +149,27 @@ pub fn init() {
         // Load TSS
         load_tss(selectors.tss);
     }
+}
+
+/// Reloads the BSP GDT and TSS after ACPI S3 resume (clearing the TSS busy bit first).
+pub unsafe fn reload_bsp() {
+    let gdt_ptr = &*GDT;
+    reload_ap(gdt_ptr.entries().as_ptr() as u64, gdt_ptr.limit());
+}
+
+/// Reloads an AP's own GDT and TSS after ACPI S3 resume (clearing the TSS busy bit first).
+pub unsafe fn reload_ap(gdt_base: u64, gdt_limit: u16) {
+    use x86_64::instructions::segmentation::{CS, DS, ES, FS, GS, SS};
+    use x86_64::instructions::tables::{lgdt, load_tss};
+    use x86_64::structures::DescriptorTablePointer;
+    *(gdt_base as *mut u64).add(6) &= !(1u64 << 41);
+    lgdt(&DescriptorTablePointer { limit: gdt_limit, base: VirtAddr::new(gdt_base) });
+    let s = get_selectors();
+    CS::set_reg(s.kernel_cs);
+    SS::set_reg(s.kernel_ss);
+    DS::set_reg(s.kernel_ss);
+    ES::set_reg(s.kernel_ss);
+    FS::set_reg(s.kernel_ss);
+    GS::set_reg(s.kernel_ss);
+    load_tss(s.tss);
 }

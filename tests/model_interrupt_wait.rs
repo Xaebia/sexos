@@ -25,6 +25,12 @@ static VECTOR_OWNERS: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static TIMER_TICK_LOG_BUDGET: AtomicU64 = AtomicU64::new(64);
 
+pub mod apic {
+    pub fn is_tsc_deadline() -> bool { false }
+    pub fn sync_ticks() -> u64 { super::TICKS.load(super::Ordering::Relaxed) }
+    pub fn arm_oneshot_ms(_: u64) {}
+}
+
 type InterruptStackFrame = ();
 
 macro_rules! serial_println {
@@ -126,6 +132,7 @@ mod scheduler {
     }
 
     pub static SELF_WAIT_TASKS: self_wait::BootInventory<Task, 2> = self_wait::BootInventory::new();
+    pub static EARLIEST_SELF_WAIT: AtomicU64 = AtomicU64::new(0);
     static TIMER_WAKES: AtomicU64 = AtomicU64::new(0);
     static TASK_WAKES: () = ();
 

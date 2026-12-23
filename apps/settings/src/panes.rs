@@ -183,6 +183,11 @@ pub const POWER: &[Group] = &[
         row(id::DIM_AFTER, "Dim the screen after", "", Ctl::Slider("", "", Fmt::Minutes)),
         row(id::BLANK_AFTER, "Turn the screen off after", "", Ctl::Slider("", "", Fmt::Minutes)),
     ] },
+    Group { title: "Lid & Sleep", note: "", rows: &[
+        row(id::SLEEP_ON_LID_CLOSE, "Sleep when lid closes", "", Ctl::Toggle),
+        row(id::SLEEP_DOCKED_LID_OVERRIDE, "Stay awake on external display", "Keep awake when lid closes while docked", Ctl::Toggle),
+        row(id::SLEEP_TARGET, "Sleep mode", "", Ctl::Seg(&["Auto", "S0ix", "S3"])),
+    ] },
 ];
 
 pub const DATE_TIME: &[Group] = &[

@@ -7,4 +7,5 @@ edition = "2021"
 sex-pdx = { path = "../../crates/sex-pdx" }
 sex-graphics = { path = "../../crates/sex-graphics" }
 sex-time = { path = "../../crates/sex-time" }
+sex-suspend = { path = "../../crates/sex-suspend" }
 tether-proto = { path = "../../crates/tether-proto" }

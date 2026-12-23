@@ -23,6 +23,8 @@ const U3: u32 = 3;
 const RESUME: u32 = 15;
 /// Stop Endpoint's Suspend flag: the endpoint is stopped for a suspend.
 const SUSPEND_FLAG: u32 = 1 << 23;
+/// PORTSC remote-wakeup enable bits: Wake on Connect, Disconnect, Over-current.
+const PORT_WAKE_BITS: u32 = (1 << 25) | (1 << 26) | (1 << 27);
 
 impl Usb {
     /// May this device's root port be suspended while the machine sleeps?
@@ -32,9 +34,36 @@ impl Usb {
             && !self.ether.as_ref().is_some_and(|e| e.dev == i) && !self.bt.as_ref().is_some_and(|b| b.dev == i)
     }
 
-    /// The machine is going to sleep (true) or has woken. Returns the ports changed.
-    pub fn device_sleep(&mut self, asleep: bool) -> u32 {
-        if !asleep { return self.resume_all(); }
+    /// Arms or clears root-port remote wakeup bits (`WCE|WDE|WOE`) on wake-capable ports.
+    fn set_port_wake(&mut self, enable: bool) {
+        for c in 0..self.controllers {
+            self.select(c);
+            for p in 1..=self.x.ports {
+                let s = self.x.portsc(p);
+                if s & 1 == 0 { continue; }
+                let next = if enable { (s & xhci::PORT_KEEP) | PORT_WAKE_BITS } else { (s & xhci::PORT_KEEP) & !PORT_WAKE_BITS };
+                self.x.set_portsc(p, next);
+            }
+        }
+    }
+
+    /// The machine is going to sleep (true) or has woken. Returns `(ports_touched, ok)`.
+    pub fn device_sleep(&mut self, asleep: bool) -> (u32, bool) {
+        if !asleep {
+            let mut all_ok = true;
+            for c in 0..self.controllers {
+                self.select(c);
+                let slot = self.x.lease_slot;
+                let d0_ok = sex_pdx::device::set_power(slot, sex_pdx::device::D0 | sex_pdx::device::PME_WAKE).is_ok();
+                let cmd_ok = sex_pdx::device_command(slot, sex_pdx::pci_command::NIC_BITS as u64, 0).is_ok();
+                let running = self.x.resume_controller();
+                all_ok &= d0_ok && cmd_ok && running;
+            }
+            self.set_port_wake(false);
+            let n = self.resume_all();
+            self.ack_interrupts();
+            return (n, all_ok);
+        }
         let mut n = 0;
         for i in 0..MAX_DEVICES {
             if !self.may_suspend(i) { continue; }
@@ -58,7 +87,14 @@ impl Usb {
             log!("[sexusb.suspend] port={} slot={} id={:04x}:{:04x} storage={} flushed={} ok={}",
                 port, slot, self.dev[i].vendor, self.dev[i].product, st.active as u8, flushed as u8, ok as u8);
         }
-        n
+        self.set_port_wake(true);
+        for c in 0..self.controllers {
+            self.select(c);
+            let _ = self.x.suspend_controller();
+            let pme = sex_pdx::device::set_power(self.x.lease_slot, sex_pdx::device::D3HOT | sex_pdx::device::PME_WAKE).is_ok();
+            log!("[sexusb.ctl.sleep] ctl={} pme_d3hot={}", c, pme as u8);
+        }
+        (n, true)
     }
 
     /// Resume every port suspended for sleep.

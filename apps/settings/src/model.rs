@@ -139,7 +139,7 @@ impl TrackpadProfile {
     }
 }
 pub const QUERY_MAX: usize = 24;
-pub const PAGE_MAX: usize = 20;
+pub const PAGE_MAX: usize = 24;
 /// The Privacy page's program rows as text, one line each (`grants.rs` writes them).
 pub const EXTRA_MAX: usize = 2048;
 /// The page that shows program rows after its settings.
@@ -161,7 +161,7 @@ pub fn page_title(section: &str) -> &str {
         "session" => "Lock & idle", "setup" => "About", "open" => "Default apps",
         "startup" => "Startup programs", "shortcuts" => "Shortcuts", "notifications" => "Notifications",
         "accessibility" => "Accessibility",
-        "privacy" => "Privacy and grants", "bluetooth" => "Bluetooth", "locale" => "Language & Region", "updates" => "Updates", "storage" => "Storage", other => other,
+        "privacy" => "Privacy and grants", "bluetooth" => "Bluetooth", "locale" => "Language & Region", "sleep" => "Sleep & power", "updates" => "Updates", "storage" => "Storage", other => other,
     }
 }
 
@@ -705,7 +705,7 @@ mod tests {
     #[test]
     fn pages_follow_the_schema() {
         let (p, n) = pages();
-        assert_eq!(&p[..n], &["appearance", "desktop", "display", "keyboard", "pointer", "sound", "time", "session", "accessibility", "setup", "open", "startup", "shortcuts", "notifications", "privacy", "bluetooth", "locale", "updates", "storage"]);
+        assert_eq!(&p[..n], &["appearance", "desktop", "display", "keyboard", "pointer", "sound", "time", "session", "accessibility", "setup", "open", "startup", "shortcuts", "notifications", "privacy", "bluetooth", "locale", "sleep", "updates", "storage"]);
     }
 
     #[test]
