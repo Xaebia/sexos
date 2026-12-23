@@ -2365,6 +2365,10 @@ fn tuning_of(seed: u64) -> sex_bobbin::Tuning {
         t = near[(r >> 32) as usize % near.len()];
         r = r.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1);
     }
+    // Random shaders have short arms: branch over every one of them now and then.
+    if seed % 3 == 0 {
+        t.long_if = 0;
+    }
     t
 }
 

@@ -25,6 +25,8 @@ pub mod live;
 pub mod push;
 pub mod qmd;
 pub mod radeon;
+pub mod rays;
+pub mod rays_check;
 pub mod render;
 pub mod request_check;
 pub mod requests;

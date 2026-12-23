@@ -14,6 +14,7 @@ pub mod graphics;
 pub mod imma;
 mod inline;
 pub mod lower;
+mod rays;
 pub mod rdna35;
 pub mod samples;
 pub mod sched;

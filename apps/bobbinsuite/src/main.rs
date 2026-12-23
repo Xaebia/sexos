@@ -777,6 +777,44 @@ pub extern "C" fn _start() -> ! {
         ok
     };
     if drawing_ok { passed += 1; }
+    // Ray queries against the CPU's answers, then pictures made of rays, timed by the GPU.
+    let rays_ok = {
+        let t0 = sex_pdx::get_ticks();
+        let r = local_area.and_then(|base| {
+            let mut q = V3Queue { base, va: LOCAL_AREA_VA, run: &run_while, point };
+            let r = sex_satin::device::Device::new(&mut q, LOCAL_AREA_VA, LOCAL_AREA_BYTES, setup)
+                .and_then(|mut dev| {
+                    let wrong = sex_satin::rays_check::run(&mut dev)?;
+                    let mut ns = [0; 2];
+                    let mut struck = 0;
+                    for (ns, sky) in ns.iter_mut().zip([0, 8]) {
+                        let p = sex_satin::rays_check::picture(&mut dev, 1024, sky)?;
+                        *ns = p.ns;
+                        struck = p.pixels.iter().filter(|p| **p >> 24 != 0).count() as u64;
+                    }
+                    Ok((wrong, ns, struck))
+                })
+                .map_err(|e| {
+                    sex_pdx::serial_record!("[bobbinsuite] case=satin_rays error={:?}", e);
+                    "device"
+                });
+            point = q.point;
+            r
+        });
+        let ((wrong, ns, struck), why) = match r {
+            Ok(r) => (r, "none"),
+            Err(why) => (Default::default(), why),
+        };
+        let ok = why == "none" && (wrong.rays, wrong.leaks) == (0, 0);
+        sex_pdx::serial_record!("[bobbinsuite] case=satin_rays result={} wrong={} leaks={} close={} first={:?} error={} ms={}",
+            if ok { "pass" } else { "fail" }, wrong.rays, wrong.leaks, wrong.close, wrong.first, why, sex_pdx::get_ticks().saturating_sub(t0));
+        // Eight more rays a struck pixel, for the sky: millions a second.
+        let mrays = 8 * struck * 1000 / ns[1].saturating_sub(ns[0]).max(1);
+        sex_pdx::serial_record!("[bobbinsuite] rays picture=1024x1024 struck={} us={} with_sky_us={} sky_mrays_per_s={}",
+            struck, ns[0] / 1000, ns[1] / 1000, mrays);
+        ok
+    };
+    if rays_ok { passed += 1; }
     // Textures of every shape, with mip levels, in the same place.
     let textures_ok = {
         let t0 = sex_pdx::get_ticks();
@@ -833,7 +871,7 @@ pub extern "C" fn _start() -> ! {
     };
     if requests_ok { passed += 1; }
     // One memory: the end of the area bound a second time, at the very address it has
-    // here, and a tree of Rust references in it walked by the GPU. Last, because a GPU
+    // here, and a tree of Rust references in it walked by the GPU. Late, because a GPU
     // service without this rule refuses the bind, and may close the context over it.
     let shared_ok = {
         let t0 = sex_pdx::get_ticks();
@@ -862,7 +900,33 @@ pub extern "C" fn _start() -> ! {
         }
     };
     if shared_ok { passed += 1; }
-    let total = cases.len() + 6 - skipped;
+    // Atomics on images of every shape. Last: an instruction the GPU refuses ends the queue.
+    let atomics_ok = {
+        let t0 = sex_pdx::get_ticks();
+        let r = local_area.and_then(|base| {
+            let mut q = V3Queue { base, va: LOCAL_AREA_VA, run: &run_while, point };
+            sex_satin::device::Device::new(&mut q, LOCAL_AREA_VA, LOCAL_AREA_BYTES - SHARED_BYTES, setup)
+                .and_then(|mut dev| sex_satin::texture_check::run_atomics(&mut dev))
+                .map_err(|e| {
+                    sex_pdx::serial_record!("[bobbinsuite] case=satin_image_atomics error={:?}", e);
+                    "device"
+                })
+        });
+        let (wrong, why) = match r {
+            Ok(wrong) => (wrong, "none"),
+            Err(why) => (Default::default(), why),
+        };
+        for m in &wrong.misses {
+            sex_pdx::serial_record!("[bobbinsuite] satin_image_atomics miss {} vector={} at={:#x} word={} got={:#x} want={:#x}",
+                m.part, m.vector, m.at, m.word, m.got, m.want);
+        }
+        let ok = why == "none" && wrong.none();
+        sex_pdx::serial_record!("[bobbinsuite] case=satin_image_atomics result={} wrong={} error={} ms={}",
+            if ok { "pass" } else { "fail" }, wrong.atomics, why, sex_pdx::get_ticks().saturating_sub(t0));
+        ok
+    };
+    if atomics_ok { passed += 1; }
+    let total = cases.len() + 8 - skipped;
     sex_pdx::serial_record!("[bobbinsuite] complete passed={}/{} skipped={} ms={}", passed, total, skipped, sex_pdx::get_ticks().saturating_sub(started));
     sex_pdx::task_finish(if passed == total { 0 } else { 3 });
 }

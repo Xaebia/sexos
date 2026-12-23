@@ -371,6 +371,8 @@ fn shader_language_kernels_compile() {
         ("texture_store", s::texture_store()),
         ("texture_atomics", s::texture_atomics()),
         ("texture_gradients", s::texture_gradients()),
+        ("ray_queries", s::ray_queries()),
+        ("ray_picture", s::ray_picture()),
         ("texture_formats", s::texture_formats()),
     ];
     for (name, spv) in &all {

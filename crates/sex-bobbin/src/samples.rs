@@ -1168,6 +1168,10 @@ built! {
     texture_store,
     /// Atomics on storage images.
     texture_atomics,
+    /// Every ray query instruction.
+    ray_queries,
+    /// A picture made of rays: camera, shadows, open sky.
+    ray_picture,
     /// Gradients of 3D and cube textures, offsets chosen at run time.
     texture_gradients,
     /// Packed and compressed formats.

@@ -1806,6 +1806,8 @@ fn the_compute_api_reads_and_writes_tiled_textures() {
     let before = dev.used();
     let wrong = sex_satin::texture_check::run(&mut dev).unwrap();
     assert!(wrong.none() && wrong.rounded == 0, "{wrong:?}");
+    let wrong = sex_satin::texture_check::run_atomics(&mut dev).unwrap();
+    assert!(wrong.none(), "{wrong:?}");
     assert_eq!(dev.queue.0.launches, 3 + 2 + 1 + 15 * 3);
     // Only the pools stay.
     assert_eq!(dev.used() - before, 40 << 10);
@@ -2173,4 +2175,35 @@ fn a_running_program_gets_faster_shaders_between_frames() {
         dev.destroy_buffer(b).unwrap();
     }
     assert_eq!(dev.used(), before);
+}
+
+/// Every ray query instruction, against a walk through the whole scene.
+#[test]
+fn ray_queries_find_what_the_cpu_finds() {
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = sex_satin::device::Device::new(SimQueue(Gpu::new()), VA, 6 << 20, setup).unwrap();
+    let wrong = sex_satin::rays_check::run(&mut dev).unwrap();
+    println!("{wrong:?}");
+    assert_eq!((wrong.rays, wrong.leaks), (0, 0), "{wrong:?}");
+    assert!(wrong.close < 100, "{wrong:?}");
+}
+
+/// The ray traced picture: a floor, balls, sky, and shadows on the floor.
+#[test]
+fn rays_draw_a_picture() {
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = sex_satin::device::Device::new(SimQueue(Gpu::new()), VA, 6 << 20, setup).unwrap();
+    let size = std::env::var("RAY_PICTURE_SIZE").map_or(48, |s| s.parse().unwrap());
+    let p = sex_satin::rays_check::picture(&mut dev, size, 4).unwrap();
+    if let Ok(path) = std::env::var("RAY_PICTURE") {
+        let rgb: Vec<u8> = p.pixels.iter().flat_map(|w| w.to_le_bytes()[..3].to_vec()).collect();
+        std::fs::write(path, [format!("P6 {size} {size} 255\n").as_bytes(), &rgb].concat()).unwrap();
+    }
+    let at = |x: u32, y: u32| p.pixels[(y * size / 48 * size + x * size / 48) as usize].to_le_bytes();
+    // Sky is blue; the floor in front is grey, no channel far from the others.
+    let (sky, floor) = (at(24, 1), at(24, 46));
+    assert!(sky[2] > sky[0] + 20, "{sky:?}");
+    assert!(floor[0].abs_diff(floor[2]) < 40 && floor[0] > 60, "{floor:?}");
+    let colors: std::collections::BTreeSet<u32> = p.pixels.iter().map(|w| w >> 4 & 0x0f_0f0f).collect();
+    assert!(colors.len() > 100, "{}", colors.len());
 }

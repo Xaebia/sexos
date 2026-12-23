@@ -1,0 +1,94 @@
+#version 460
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// Every ray query instruction, over a scene of triangles and boxes: `sex-satin`'s
+// `rays_check.rs` compares each word with a walk through all the scene on the CPU.
+#extension GL_EXT_ray_query : require
+layout(local_size_x = 64) in;
+
+struct Ray {
+    vec3 origin;
+    float tmin;
+    vec3 dir;
+    float tmax;
+    uint flags;
+    uint mask;
+    uint odd; // take only candidates with an odd primitive number
+    uint pad;
+};
+struct Hit {
+    uint kind;
+    float t;
+    int custom, instance;
+    int geometry, primitive;
+    vec2 uv;
+    uint front, sbt, candidates, boxes;
+    vec3 object_origin;
+    float tmin;
+    vec3 object_dir;
+    uint flags;
+    vec3 point; // the hit, there and back through the instance's matrices
+    uint sum; // of what the candidates said
+};
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
+layout(std430, set = 0, binding = 1) readonly buffer Rays { Ray rays[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Hits { Hit hits[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    Ray r = rays[i];
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, scene, r.flags, r.mask, r.origin, r.tmin, r.dir, r.tmax);
+    Hit h;
+    h.candidates = 0u;
+    h.boxes = 0u;
+    h.sum = 0u;
+    while (rayQueryProceedEXT(q)) {
+        uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false));
+        bool take = (prim & r.odd) == r.odd;
+        h.sum += (prim + 1u) * uint(rayQueryGetIntersectionInstanceIdEXT(q, false) + 1);
+        if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            h.candidates++;
+            if (take) rayQueryConfirmIntersectionEXT(q);
+        } else {
+            // A ball in the box, of the radius of half its height.
+            h.boxes += rayQueryGetIntersectionCandidateAABBOpaqueEXT(q) ? 0x10001u : 1u;
+            vec3 o = rayQueryGetIntersectionObjectRayOriginEXT(q, false), d = rayQueryGetIntersectionObjectRayDirectionEXT(q, false);
+            vec3 c = vec3(float(prim) * 2.0, 0.0, 0.0) - o;
+            float a = dot(d, d), b = dot(c, d), e = dot(c, c) - 0.25;
+            float disc = b * b - a * e;
+            if (disc >= 0.0 && take) {
+                float t = (b - sqrt(disc)) / a;
+                if (t >= rayQueryGetRayTMinEXT(q) && t <= rayQueryGetIntersectionTEXT(q, true)) rayQueryGenerateIntersectionEXT(q, t);
+            }
+        }
+        if (h.candidates == 100u) rayQueryTerminateEXT(q);
+    }
+    h.kind = rayQueryGetIntersectionTypeEXT(q, true);
+    h.t = rayQueryGetIntersectionTEXT(q, true);
+    h.tmin = rayQueryGetRayTMinEXT(q);
+    h.flags = rayQueryGetRayFlagsEXT(q);
+    h.custom = -1;
+    h.instance = -1;
+    h.geometry = -1;
+    h.primitive = -1;
+    h.uv = vec2(0.0);
+    h.front = 0u;
+    h.sbt = 0u;
+    h.object_origin = rayQueryGetWorldRayOriginEXT(q);
+    h.object_dir = rayQueryGetWorldRayDirectionEXT(q);
+    h.point = vec3(0.0);
+    if (h.kind != gl_RayQueryCommittedIntersectionNoneEXT) {
+        h.custom = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+        h.instance = rayQueryGetIntersectionInstanceIdEXT(q, true);
+        h.geometry = rayQueryGetIntersectionGeometryIndexEXT(q, true);
+        h.primitive = rayQueryGetIntersectionPrimitiveIndexEXT(q, true);
+        h.uv = rayQueryGetIntersectionBarycentricsEXT(q, true);
+        h.front = rayQueryGetIntersectionFrontFaceEXT(q, true) ? 1u : 0u;
+        h.sbt = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true);
+        h.object_origin = rayQueryGetIntersectionObjectRayOriginEXT(q, true);
+        h.object_dir = rayQueryGetIntersectionObjectRayDirectionEXT(q, true);
+        vec3 p = rayQueryGetIntersectionObjectToWorldEXT(q, true) * vec4(h.object_origin + h.t * h.object_dir, 1.0);
+        h.point = p + rayQueryGetIntersectionWorldToObjectEXT(q, true) * vec4(p, 1.0);
+    }
+    hits[i] = h;
+}

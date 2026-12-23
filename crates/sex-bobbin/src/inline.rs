@@ -148,7 +148,9 @@ impl<'a> Inliner<'a> {
                     let inner = self.expand(callee, depth + 1)?;
                     if self.all || labels(&inner) > 1 {
                         cur = self.splice(&mut out, a, &inner, cur, &mut values)?;
-                        ends.insert(own, cur);
+                        if cur != own {
+                            ends.insert(own, cur);
+                        }
                         continue;
                     }
                 }

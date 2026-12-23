@@ -73,6 +73,12 @@ pub fn run<Q: Queue>(dev: &mut Device<Q>) -> Result<Wrong, Error> {
     store(dev, &mut wrong)?;
     gradients(dev, &mut wrong)?;
     formats(dev, &mut wrong)?;
+    Ok(wrong)
+}
+
+/// Atomics on images of every shape.
+pub fn run_atomics<Q: Queue>(dev: &mut Device<Q>) -> Result<Wrong, Error> {
+    let mut wrong = Wrong::default();
     atomics(dev, &mut wrong)?;
     Ok(wrong)
 }
