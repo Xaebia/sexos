@@ -246,7 +246,10 @@ fn main() {
     let mut held = (false, false);
     let mut last = Instant::now();
     let mut n: u64 = 0;
+    // time outside session/blit/show, from the previous frame: window events, audio mix
+    let (mut events_ms, mut audio_ms) = (0.0f64, 0.0f64);
     'run: loop {
+        let te = Instant::now();
         while let Some(event) = window.poll() {
             match event {
                 Event::Close => break 'run,
@@ -279,6 +282,7 @@ fn main() {
             }
         }
         let now = Instant::now();
+        events_ms = (now - te).as_secs_f64() * 1000.0;
         let dt = now.duration_since(last).as_secs_f64();
         last = now;
         let (fw, fh) = session.size();
@@ -298,7 +302,7 @@ fn main() {
         if n <= 4 || n % 30 == 0 || (n <= 120 && n % 10 == 0) {
             let ticks = ((session.time() - t_before) * 120.0).round() as u32;
             log(&format!(
-                "[fpkit.frame] n={n} t={:.2} {:.1}ms ticks={ticks} session_ms={:.1} blit_ms={:.1} show_ms={:.1} {}",
+                "[fpkit.frame] n={n} t={:.2} {:.1}ms ticks={ticks} session_ms={:.1} blit_ms={:.1} show_ms={:.1} events_ms={events_ms:.1} audio_ms(prev)={audio_ms:.1} {}",
                 session.time(),
                 dt * 1000.0,
                 (t1 - t0).as_secs_f64() * 1000.0,
@@ -307,6 +311,7 @@ fn main() {
                 session.timing()
             ));
         }
+        let ta = Instant::now();
         if let Some(s) = sound.as_mut() {
             let want = s.room().min(mix.len());
             let got = session.audio(&mut mix[..want]);
@@ -314,6 +319,7 @@ fn main() {
             pcm.extend(mix[..got].iter().map(|f| [(f[0].clamp(-1.0, 1.0) * 32767.0) as i16, (f[1].clamp(-1.0, 1.0) * 32767.0) as i16]));
             s.write(&pcm);
         }
+        audio_ms = ta.elapsed().as_secs_f64() * 1000.0;
         if frames_limit.is_some_and(|l| n >= l) {
             break;
         }
