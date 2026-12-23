@@ -1,19 +1,20 @@
-# RTX: the GPU caches programs' CPU memory
+# RTX: the GPU may cache CPU memory that a program asks it to
 
-- A program's CPU memory was mapped for the GPU as volatile, so every read went over
-  PCIe again. It is now mapped so that the GPU's L2 cache may keep it.
-- Around each batch: before its first commands L2_SYSMEM_INVALIDATE drops clean lines,
-  so the GPU sees what the program wrote before handing the batch over; after its last,
-  WFI and L2_FLUSH_DIRTY write back what the batch wrote before the fence is released.
-- When a lane's channel is freed, NV_UFLUSH_L2_FLUSH_DIRTY (0x070010) writes back what a
-  crashed batch left, before its pages can go to another program.
-- Memory that the service lends (frame buffers, read-only shares) stays uncached.
-- Why: the scene check draws 3,073 cubes from the same 36 corners in 5.6 ms on SexOS and
-  in about 0.15 ms a frame under Linux with the same firmware and clock (x17, nouveau
-  run of 12-23). On Linux those corners are in video memory.
-- Measured on v632: with those corners in video memory the same frame takes the GPU
-  131 us instead of 5,697 us, so reading them over PCIe is the whole gap.
-- GUESS until the x17 run: that the L2 cache brings nearly the same, and that its
-  operations cost less than they save for programs that send many small batches.
-- x17 check: nvk_sexos_scene_check (fps, pixel_ok=1), empty frame (instances=0
-  frame_us, 70 before), Doom's fps, Fernbank's frame time, bobbinsuite, Zebra's speed.
+- Every read of a program's CPU memory went over PCIe again, because the GPU mapped it
+  as volatile. A BIND may now carry `BIND_CACHED` (flags bit 8): the GPU's L2 cache may
+  keep that memory. A context's status page says whether the service knows it
+  (`STATUS_CACHED_BINDS`, bit 1 of `Status::reserved`).
+- Once a program has bound memory that way, each batch begins with L2_SYSMEM_INVALIDATE
+  (the GPU sees what the program wrote before handing the batch over) and ends with WFI and
+  L2_FLUSH_DIRTY before the fence. Programs that never ask get the same words as before.
+- After an unbind, at the end of a session and when a lane's channel is freed, the L2 cache
+  writes back and forgets CPU memory, so its pages can go to another program.
+- Mesa asks for it for memory the application allocated (`VkDeviceMemory`) and for nothing
+  else: not command buffers, events or query results.
+- Measured, x17 v634, with ALL CPU memory cached: the scene check went from 170 to about
+  2,030 fps (GPU 5,697 to 141 us a frame), Doom and Fernbank unchanged. But Satin's compute
+  programs lost their channel (exception 32, bobbinsuite 48 of 53) and Zebra with them.
+- GUESS: the GPU fetches command lists ahead, before the invalidate in front of them runs,
+  so a program that reuses its command memory was fed old words. Command memory is no
+  longer cached, which also takes any other cause out of the programs that broke.
+- Needs a Mesa that asks for it: programs built before keep the old speed and still run.

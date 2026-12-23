@@ -1,6 +1,6 @@
 # Needs the NVIDIA entry (`boot once nvidia`) and the GPU service up.
 name = "pr-rtx-cached-cpu-memory"
-about = "The RTX keeps programs' CPU memory in its cache instead of reading it over PCIe each time. By hand after this: nvk_sexos_scene_check from x17-kits/scene-43c89fe2 twice (v632: 171 fps, vertices=cpu gpu_us 5697, instances=0 frame_us 70), Doom's fps, Fernbank's frame time and picture, Zebra's tokens per second and answer. Any wrong or flickering picture counts as a failure."
+about = "The RTX keeps CPU memory in its cache where a program asks for it (Mesa: memory the application allocated). By hand after this, with programs built on the new Mesa (x17-kits/mesa-26): nvk_sexos_scene_check twice (v632: 171 fps, vertices=cpu gpu_us 5697, instances=0 frame_us 70), Doom's fps, Fernbank's frame time and picture. Zebra's tokens per second and answer (v632: 27 to 33) and bobbinsuite 53 of 53 must be as before. Any wrong or flickering picture counts as a failure."
 proof = "P3"
 
 [[step]]

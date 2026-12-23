@@ -920,21 +920,32 @@ fn wait_recovered(schedule: Option<(u32, u32)>, session: &mut Session<'_, '_>, b
     }
 }
 
-/// What a stopped channel's last batch wrote to CPU memory leaves the GPU's L2 cache now.
-/// Later it could land in pages that belong to another program by then.
-/// `NV_UFLUSH_L2_FLUSH_DIRTY` (535.113.01 `dev_flush.h`, `kmemsysDoCacheOp_GM107`); bits 0
-/// and 1 stay set until it is done.
+/// The GPU's L2 cache writes back what batches wrote to CPU memory, then forgets that memory.
+/// Afterwards the pages can go to another program, or to a mapping that must not be cached.
+/// `NV_UFLUSH_L2_FLUSH_DIRTY` and `NV_VIRTUAL_FUNCTION_PRIV_L2_SYSMEM_INVALIDATE`
+/// (535.113.01 `kmemsysDoCacheOp_GM107`, `kmemsysWriteL2SysmemInvalidateReg_TU102`); bits 0
+/// and 1 stay set until each is done.
 #[cfg(feature = "nvk-program-service")]
-fn write_back_l2(bar0: &mut Bar0, clock: &mut GuardClock) -> Result<(), Error> {
+pub(super) fn empty_l2(bar0: &mut Bar0, clock: &mut GuardClock) -> Result<(), Error> {
     const FLUSH_DIRTY: u32 = 0x07_0010;
+    const SYSMEM_INVALIDATE: u32 = 0xb8_0f00;
     const LIMIT_MS: u64 = 100;
-    bar0.write(FLUSH_DIRTY, 1);
-    let started = sex_pdx::get_ticks();
-    while bar0.read(FLUSH_DIRTY) & 3 != 0 {
-        if sex_pdx::get_ticks().wrapping_sub(started) > LIMIT_MS {
-            return Err(Error::Gsp("the L2 cache did not write back"));
+    /// Reads before the first pause: it is usually done within microseconds.
+    const QUICK_READS: u32 = 256;
+    for register in [FLUSH_DIRTY, SYSMEM_INVALIDATE] {
+        bar0.write(register, 1);
+        let started = sex_pdx::get_ticks();
+        let mut reads = 0u32;
+        while bar0.read(register) & 3 != 0 {
+            reads += 1;
+            if reads < QUICK_READS {
+                continue;
+            }
+            if sex_pdx::get_ticks().wrapping_sub(started) > LIMIT_MS {
+                return Err(Error::Gsp("the L2 cache did not empty"));
+            }
+            clock.pause_for(1)?;
         }
-        clock.pause_for(1)?;
     }
     Ok(())
 }
@@ -1147,7 +1158,7 @@ impl<'a> Lane<'a> {
         free_lane_object(session, bar0, clock, client, self.channel, "channel")?;
         lane_quiet(session, bar0, clock, lane, LANE_QUIET_MS)?;
         log_schedule(schedule, bar0, "channel_freed");
-        write_back_l2(bar0, clock)?;
+        empty_l2(bar0, clock)?;
         if self.vas_attached {
             free_lane_object(session, bar0, clock, client, r535_vas::VAS_HANDLE, "vas")?;
         }
