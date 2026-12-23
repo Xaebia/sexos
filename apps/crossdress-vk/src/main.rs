@@ -304,17 +304,20 @@ impl Platform for Nvk {
     }
 }
 
-struct Program { machine: u64, bridge: Bridge, nvk: Nvk, line: Vec<u8>, given: Vec<u64>, lend_error: Option<u64>, t0: u64, sound: Option<sex_std::sex_app::sound::Sound>, sound_rate: u32, sound_dropped: u64 }
+struct Program { machine: u64, bridge: Bridge, nvk: Nvk, line: Vec<u8>, given: u64, given_to: u64, cost: Cost, lend_error: Option<u64>, t0: u64, sound: Option<sex_std::sex_app::sound::Sound>, sound_rate: u32, sound_dropped: u64 }
 
 impl Program {
     fn finish_line(&mut self) {
         let line = core::mem::take(&mut self.line);
         log(&format!("[crossdress.vk.out] {}", String::from_utf8_lossy(&line)));
     }
-    /// Gives the VM what the bridge lent the cell during the last call.
+    /// Gives the VM what the bridge lent the cell during the last call. New loans get
+    /// rising guest-physical addresses; memory lent again keeps the one it had.
     fn give(&mut self, cell: &Cell) {
-        for l in cell.lent() {
-            if self.given.contains(&l.gpa) { continue; }
+        let to = self.given_to;
+        if !cell.lent().iter().any(|l| l.gpa >= to) { return; }
+        let began = std::time::Instant::now();
+        for l in cell.lent().iter().filter(|l| l.gpa >= to) {
             let access = if l.write { vm::READ | vm::WRITE } else { vm::READ };
             for (first, n) in memory::loans(l.pages, LOAN_PAGES) {
                 if let Err(s) = lend_pages(self.machine, l.host + first * memory::PAGE, l.gpa + first * memory::PAGE, n, access) {
@@ -323,8 +326,35 @@ impl Program {
                     return;
                 }
             }
-            self.given.push(l.gpa);
+            self.given += 1;
+            self.given_to = self.given_to.max(l.gpa + l.pages * memory::PAGE);
+            self.cost.lends += 1;
+            self.cost.lend_pages += l.pages;
         }
+        self.cost.lend_us += began.elapsed().as_micros() as u64;
+    }
+}
+
+/// Where the host's time goes, summed up once a second as `[crossdress.vk.cost]`: the
+/// Vulkan calls made, the time inside them, the three commands that took most (count,
+/// total and longest call in microseconds), and the memory lent to the cell.
+#[derive(Default)]
+struct Cost { window: Option<std::time::Instant>, calls: u64, us: u64, by: Vec<(u32, u64, u64)>, lends: u64, lend_pages: u64, lend_us: u64 }
+
+impl Cost {
+    fn add(&mut self, index: u64, us: u64) {
+        if self.by.is_empty() { self.by = vec![(0, 0, 0); sex_crossdress_vk::tables::COMMANDS.len()]; }
+        self.calls += 1;
+        self.us += us;
+        if let Some(c) = self.by.get_mut(index as usize) { c.0 += 1; c.1 += us; c.2 = c.2.max(us); }
+        let window = *self.window.get_or_insert_with(std::time::Instant::now);
+        if window.elapsed().as_millis() < 1000 { return; }
+        let mut top: Vec<usize> = (0..self.by.len()).filter(|&i| self.by[i].0 != 0).collect();
+        top.sort_by_key(|&i| core::cmp::Reverse(self.by[i].1));
+        let top: Vec<String> = top.iter().take(3).map(|&i| format!("{}:{}/{}/{}", command_name(i as u64).trim_end_matches('\0'), self.by[i].0, self.by[i].1, self.by[i].2)).collect();
+        log(&format!("[crossdress.vk.cost] calls={} vk_us={} top={} lends={} lend_pages={} lend_us={}", self.calls, self.us, top.join(","), self.lends, self.lend_pages, self.lend_us));
+        *self = Cost { window: Some(std::time::Instant::now()), by: core::mem::take(&mut self.by), ..Cost::default() };
+        self.by.iter_mut().for_each(|c| *c = (0, 0, 0));
     }
 }
 
@@ -402,10 +432,12 @@ impl Host for Program {
         let loud = n < LOGGED_CALLS || n % 1000 == 0;
         if loud { log(&format!("[crossdress.vk.call] n={n} {} slots={:#x}", command_name(args[0]), args[1])); }
         self.bridge.now_ms = sex_std::sex_pdx::get_ticks().saturating_sub(self.t0);
+        let began = std::time::Instant::now();
         let r = self.bridge.call_batched(&mut CellMem(cell), &mut self.nvk, args[0], args[1], args[2], args[3]);
         self.give(cell);
+        self.cost.add(args[0], began.elapsed().as_micros() as u64);
         VK_DONE.fetch_add(1, Relaxed);
-        if loud { log(&format!("[crossdress.vk.done] n={n} result={r:#x} lent={}", self.given.len())); }
+        if loud { log(&format!("[crossdress.vk.done] n={n} result={r:#x} lent={}", self.given)); }
         r
     }
 }
@@ -542,7 +574,7 @@ fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>
     }
     stage(2);
     let machine = vm::create().map_err(|s| format!("vm create status={s}"))?;
-    let mut p = Program { machine, bridge: { let mut b = Bridge::new(); b.poll_waits = wine.is_some(); b }, nvk: Nvk { window, surfaces: 0 }, line: Vec::new(), given: Vec::new(), lend_error: None, sound: None, sound_rate: 0, sound_dropped: 0, t0: sex_std::sex_pdx::get_ticks() };
+    let mut p = Program { machine, bridge: { let mut b = Bridge::new(); b.poll_waits = wine.is_some(); b }, nvk: Nvk { window, surfaces: 0 }, line: Vec::new(), given: 0, given_to: 0, cost: Cost::default(), lend_error: None, sound: None, sound_rate: 0, sound_dropped: 0, t0: sex_std::sex_pdx::get_ticks() };
     let result = (|| {
         stage(3);
         let pages = proc.cell.ram.len() / memory::PAGE;
@@ -572,7 +604,7 @@ fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>
     let (why, code) = stop_line(&stop);
     let (c, v) = (proc.counters, p.bridge.counters);
     log(&format!("[crossdress.vk.stop] reason={why} code={code:#x} exits={} calls={} syscalls={} threads={} switches={} vk_calls={} refused={} copied={} nulled={} lent={} frames={} ms={}",
-        c.exits, c.calls, c.syscalls, proc.threads.len(), c.switches, v.calls, v.refused, v.copied, v.nulled, p.given.len(), FRAMES.load(Relaxed), sex_std::sex_pdx::get_ticks().saturating_sub(p.t0)));
+        c.exits, c.calls, c.syscalls, proc.threads.len(), c.switches, v.calls, v.refused, v.copied, v.nulled, p.given, FRAMES.load(Relaxed), sex_std::sex_pdx::get_ticks().saturating_sub(p.t0)));
     if let Some(g) = game { save_game(g, &proc.nt); }
     if let Stop::Unimplemented { dll, name } = &stop { log(&format!("[crossdress.vk.unimplemented] {dll}!{name}")); }
     if let Stop::Unhandled { code, address } = &stop { log(&format!("[crossdress.vk.unhandled] code={code:#x} address={address:#x}")); }
