@@ -264,13 +264,14 @@ sexos_web_view* sexos_web_view_create(int width, int height)
     settings.setDefaultFontSize(16);
     settings.setDefaultFixedFontSize(13);
 
-    // A view is a shown, active window until the host says otherwise: timers and animation
-    // frames run at full rate.
-    view->page->setActivityState({ ActivityState::IsVisible, ActivityState::IsInWindow, ActivityState::WindowIsActive, ActivityState::IsFocused });
-
     RefPtr frame = view->page->localMainFrame();
     frame->createView(view->size, Color::white, { }, false);
     frame->init();
+
+    // A view is a shown, active window until the host says otherwise: timers and animation
+    // frames run at full rate. Said once the frame has its first document: the focus
+    // controller tells that document's selection.
+    view->page->setActivityState({ ActivityState::IsVisible, ActivityState::IsInWindow, ActivityState::WindowIsActive, ActivityState::IsFocused });
     return view;
 }
 
